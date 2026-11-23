@@ -38,6 +38,8 @@ pub struct ParsedArgs {
     pub startuptime: bool,
     /// `--readonly`：以只读方式打开（R6 才真正生效，本阶段仅记录并传给 core）。
     pub readonly: bool,
+    /// `--quit-after-first-frame`（隐藏）：首帧提交后立即退出，供基准重复测 T1。
+    pub quit_after_first_frame: bool,
 }
 
 /// 参数错误。
@@ -78,6 +80,7 @@ where
 {
     let mut startuptime = false;
     let mut readonly = false;
+    let mut quit_after_first_frame = false;
     let mut want_help = false;
     let mut want_version = false;
     let mut ignored: Vec<String> = Vec::new();
@@ -101,6 +104,8 @@ where
             "-V" | "--version" | "version" => want_version = true,
             "--startuptime" => startuptime = true,
             "--readonly" => readonly = true,
+            // 隐藏选项（刻意不进 --help，见 main.rs 的说明）：给基准重复测 T1 用。
+            "--quit-after-first-frame" => quit_after_first_frame = true,
             // SPEC §9.2 已认可、本阶段未实现：接受并忽略。
             "--diff" | "--wait" | "--json" => {
                 // `--wait <文件>` 的取值在下一次迭代会作为位置参数被收进 ignored，无需特殊处理。
@@ -138,6 +143,7 @@ where
         action,
         startuptime,
         readonly,
+        quit_after_first_frame,
     })
 }
 

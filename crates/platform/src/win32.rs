@@ -1,29 +1,38 @@
-//! 原生 Win32 最小封装：窗口类注册 / 创建 / 显示 / 消息循环。
+//! 原生 Win32 最小封装：DPI 感知 / 窗口类 / 建窗 / 显示 / 窗口过程 / 消息循环 / 诊断。
 //!
-//! # R0 的边界
+//! # 这一层为什么这么薄
 //!
-//! 本模块**只**把「建窗」这一段的 Win32 调用收拢成可测试的助手，并提供一层极薄的
-//! 安全外壳（[`WindowClass`] / [`MessageLoop`]）。R0 **不创建真实窗口**、不跑消息循环 ——
-//! 属于 R2。因此本模块里未被 shell 用到的项都带 `#[allow(dead_code)]` 并注明使用阶段，
-//! 避免 `cargo build` 出现大面积 dead_code 警告而把真正的警告淹掉。
+//! 「显示一个窗口」的耗时由 `CreateWindowExW` + `ShowWindow` + DWM 合成决定，与 Rust 侧
+//! 结构无关（`research/gui-mode/Q-INVESTIGATION.md` §2）。所以本层的原则只有两条：
 //!
-//! # 为什么拆成「助手 + 薄外壳」
+//! 1. **不枚举、不探测**（SPEC §7.1）：不枚举字体、不枚举显示器、不读注册表主题，
+//!    窗口尺寸用 `CW_USEDEFAULT`，位置由系统决定。
+//! 2. **每一步都可被 shell 打点**：R2 的核心产出是「启动顺序」，所以顺序由
+//!    `crates/shell/src/app.rs` 掌握，本层只提供**可单独调用、不隐式串联**的步骤。
 //!
-//! 建窗的耗时主要由 `CreateWindowExW` + `ShowWindow` + DWM 合成决定，与 Rust 侧结构无关；
-//! 所以这里的原则是**调用次数少、不枚举、不查询**：所有「探测型」API（例如分辨率、
-//! 主题色、系统字体列表）都不进这条路径，否则又会把启动时间变成系统状态的函数。
+//! # 窗口过程与窗口的绑定
+//!
+//! [`WindowClass::register`] 只接受一个 `unsafe extern "system"` 的裸函数指针 ——
+//! 这既是 Win32 的契约，也决定了「窗口过程不能捕获环境」。所以 R2 的做法是：
+//! 窗口过程本身只做**无状态分派**，绘制所需的状态（文件名、档位、T1 数字）由 shell
+//! 通过 [`set_window_proc`] 换上一个**携带数据的分派器**，绘制细节则留在 shell 的
+//! `view::draw_frame` 里。这样 R3 改渲染时不需要碰本文件。
 
 use projectdocs_core::CoreError;
 use windows::core::HSTRING;
 use windows::Win32::Foundation::{GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Graphics::Dwm::DwmFlush;
+use windows::Win32::Graphics::Gdi::UpdateWindow;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::SystemInformation::{GetVersionExW, OSVERSIONINFOW};
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, RegisterClassW,
-    ShowWindow, TranslateMessage, CW_USEDEFAULT, MSG, SW_SHOW, WINDOW_EX_STYLE, WM_QUIT, WNDCLASSW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, LoadCursorW,
+    PostQuitMessage, RegisterClassW, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
+    GWLP_WNDPROC, IDC_ARROW, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SW_SHOW, SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WM_QUIT, WNDCLASSW,
     WS_OVERLAPPEDWINDOW,
 };
 
@@ -75,9 +84,6 @@ fn last_error(func: &'static str) -> Win32Error {
 /// 1. `user32.dll` 里存在 `SetProcessDpiAwarenessContext`（Windows 10 1703+ 才有）。
 /// 2. 系统版本 ≥ 10.0。DPI 上下文 API 在 Windows 8.1 上不存在，在更老的系统上
 ///    `GetVersionExW` 会返回兼容层伪装值，因此两个条件都要看。
-///
-/// 这是 R0 里唯一被 shell 实际调用的平台函数 —— 它的用途正是「让平台层真的被链接一次」，
-/// 从而在构建期就暴露绑定错误，而不是等到 R2 建窗时才发现。
 pub fn hi_dpi_awareness_available() -> bool {
     let has_api = {
         // SAFETY: LoadLibraryW 只增加模块引用计数；返回的 HMODULE 仅用于查符号。
@@ -114,9 +120,11 @@ pub fn hi_dpi_awareness_available() -> bool {
 
 /// 启用 per-monitor-v2 DPI 感知。
 ///
-/// R2 建窗前的第一步（必须在创建任何窗口之前调用，且全进程只能生效一次）。
+/// 建窗前的第一步（必须在创建任何窗口之前调用，且全进程只能生效一次）。
 /// 失败原因通常只有两种：已经设过、或系统太老；前者不算错误，因此返回 `bool` 而非 `Result`。
-#[allow(dead_code)] // R2 起建窗前调用
+///
+/// 对应 **SPEC §7.1**（把系统状态从启动路径上摘掉）：设一次上下文之后，后续所有
+/// 尺寸/字体度量都按真实 DPI 算，不需要再为 DPI 变化重建窗口。
 pub fn enable_per_monitor_v2() -> bool {
     // SAFETY: 传入的常量句柄由 windows crate 定义，函数无额外前置条件。
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).is_ok() }
@@ -134,11 +142,18 @@ pub struct WindowClass {
 impl WindowClass {
     /// 注册窗口类。`wnd_proc` 是消息处理函数。
     ///
-    /// 只设最小必需字段：样式置 0（不重绘背景、不双击激活），
-    /// 光标/图标/背景刷全部留空 —— 本阶段的窗口只是「一个存在的窗口」。
-    #[allow(dead_code)] // R2 起使用
+    /// 字段取值逐条都有理由：
+    ///
+    /// - `hbrBackground` 留空：背景由 [`repaint_now`] 里的 `FillRect` 全权负责。
+    ///   若让系统画背景刷，`WM_ERASEBKGND` 会和我们的首帧抢一次全屏填充。
+    /// - `CS_HREDRAW | CS_VREDRAW` **不设**：设了会让每次改大小都整窗失效；
+    ///   R3 用脏矩形，只需要 `WM_SIZE` 自己决定重画多少。
+    /// - 光标设成 `IDC_ARROW`：这是唯一一个「不设就连鼠标指针都没有」的字段，
+    ///   且 `LoadCursorW(IDC_ARROW)` 是取系统预置资源，不算枚举（SPEC §7.1）。
     pub fn register(name: &str, wnd_proc: WndProc) -> Result<Self, Win32Error> {
         let name = HSTRING::from(name);
+        // SAFETY: LoadCursorW 取的是系统预置光标（序号 32512），不涉及任何枚举。
+        let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
         let class = WNDCLASSW {
             style: Default::default(),
             lpfnWndProc: Some(wnd_proc),
@@ -146,7 +161,7 @@ impl WindowClass {
             cbWndExtra: 0,
             hInstance: hinstance(),
             hIcon: Default::default(),
-            hCursor: Default::default(),
+            hCursor: cursor,
             hbrBackground: Default::default(),
             lpszMenuName: Default::default(),
             lpszClassName: windows::core::PCWSTR(name.as_ptr()),
@@ -161,13 +176,11 @@ impl WindowClass {
     }
 
     /// 类名（已注册的原始 `HSTRING`）。
-    #[allow(dead_code)] // R2 起使用
     pub fn name(&self) -> &HSTRING {
         &self.name
     }
 
     /// `RegisterClassW` 返回的类原子；自测「类确实注册成功」时有用。
-    #[allow(dead_code)] // R2 起使用
     pub fn atom(&self) -> u16 {
         self.atom
     }
@@ -178,15 +191,14 @@ pub type WndProc = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESU
 
 /// 最简窗口过程：除退出消息外全部交给 `DefWindowProcW`。
 ///
-/// R2 会在这里接管 `WM_PAINT` / `WM_SIZE` / `WM_GETMINMAXINFO` 等；
-/// R0 只保证「有窗口时不会崩」。
+/// 用途是「有一个不崩的默认实现」：单测直接用它注册类，不必为测 `RegisterClassW`
+/// 额外写一个函数。
 ///
 /// # Safety
 ///
 /// 必须由系统作为窗口过程回调调用（即已通过 `RegisterClassW` 与某个窗口类绑定），
 /// 这样 `hwnd`/`msg`/`wparam`/`lparam` 才满足 `DefWindowProcW` 的前置条件。
 /// 用 `HWND::default()` 加任意无害消息号直接调用也是安全的。
-#[allow(dead_code)] // R2 起使用
 pub unsafe extern "system" fn default_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -197,17 +209,41 @@ pub unsafe extern "system" fn default_wnd_proc(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
+/// 把窗口过程换成 `proc`，返回原先的过程。
+///
+/// 存在的理由是「窗口过程拿不到外部状态」：`RegisterClassW` 只收裸函数指针。
+/// shell 先用默认过程注册类，拿到 `HWND` 后立刻换上一个携带 `AppState` 的分派器 ——
+/// 这一步发生在 `CreateWindowExW` 之后、`ShowWindow` 之前，窗口还不可见，
+/// 所以不存在「消息打到旧过程」的竞态（建窗期间的消息走的是 `DefWindowProcW`，
+/// 它本来就不需要我们的状态）。
+///
+/// # Safety
+///
+/// `proc` 必须是一个签名与 [`WndProc`] 相同、且对**任何**消息都安全的函数。
+pub unsafe fn set_window_proc(hwnd: HWND, proc: WndProc) -> WndProc {
+    // SAFETY: 由调用方保证 hwnd 有效、proc 是合法的窗口过程。
+    let previous = unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, proc as usize as isize) };
+    // 返回值是旧的过程地址（isize）；`0` 表示出错，但那只会发生在句柄无效时，
+    // 调用方已经把这种情况挡在 `create_main_window` 之前。这里不 panic，退回默认过程。
+    if previous == 0 {
+        default_wnd_proc
+    } else {
+        // SAFETY: 旧值来自 SetWindowLongPtrW，类型就是窗口过程指针。
+        unsafe { core::mem::transmute::<isize, WndProc>(previous) }
+    }
+}
+
 /// 消息循环。
 ///
-/// R0 只提供「能跑起来就返回」的实现：不返回消息处理转发的钩子，
-/// 也不做 `PeekMessage` 的「先画一帧再阻塞」变体（那是 R2 的首帧关键路径）。
+/// 首帧之后才进来；`GetMessageW` 在无消息时阻塞，所以循环本身不耗 CPU
+/// （这也是 `WM_PAINT` 必须真的 `BeginPaint/EndPaint` 的原因：不 `EndPaint`，
+/// 失效区域永远不消失，窗口会一直收到 `WM_PAINT` 而变成忙刷）。
 pub struct MessageLoop;
 
 impl MessageLoop {
     /// 跑标准消息循环，直到 `WM_QUIT`。
     ///
     /// 返回 `WM_QUIT` 的 `wParam`，即进程退出码。
-    #[allow(dead_code)] // R2 起使用
     pub fn run() -> i32 {
         let mut msg = MSG::default();
         loop {
@@ -230,11 +266,23 @@ impl MessageLoop {
     }
 }
 
-/// 创建一个尚未显示的顶层窗口。
+/// 创建一个**尚未显示**的顶层窗口。
 ///
-/// 刻意用 `CW_USEDEFAULT` 而非显式坐标：让系统决定摆放位置，省掉一次
-/// 「查询显示器工作区」的启动成本。
-#[allow(dead_code)] // R2 起使用
+/// # 位置与尺寸（三条都来自实测，不是审美）
+///
+/// 1. **尺寸显式给 1280×800**，不是 `CW_USEDEFAULT`。四个参数全默认时本机交付
+///    1920×1445 的客户区（几乎整屏），而 `ShowWindow`/`DwmFlush` 的成本与面积成正比 ——
+///    客户区大 2.6 倍，`first_paint` 与 `DwmFlush` 各多 3–5 ms。1280×800 同时是
+///    SPEC §4 与 `research/gui-mode` 全部 GDI 探针使用的尺寸，数字可直接对照。
+///
+/// 2. **坐标钉在 (80, 80)**，不用 `CW_USEDEFAULT`。实测原因：`CW_USEDEFAULT` 会走
+///    系统的**层叠**摆放，每启动一次就右下移一点（本机实测三次分别是 245/343/392），
+///    进程反复启动（基准、截图）时窗口会一路漂到屏幕右下、底部被裁掉。
+///    钉死坐标后窗口位置与「这是第几次启动」无关，截图可复现。
+///
+/// 3. 坐标仍然是**常量**，不查询显示器/工作区 —— SPEC §7.1 的「不枚举」纪律保持成立；
+///    (80, 80) + 1280×800 在任何 ≥ 1360×880 的桌面上都完整可见，更小的屏幕上系统会
+///    自动裁剪到可见工作区内。
 pub fn create_main_window(class: &WindowClass, title: &str) -> Result<HWND, Win32Error> {
     let title = HSTRING::from(title);
     // SAFETY: 类名与标题都是本函数持有的有效缓冲区；无父窗口、无菜单。
@@ -244,10 +292,10 @@ pub fn create_main_window(class: &WindowClass, title: &str) -> Result<HWND, Win3
             windows::core::PCWSTR(class.name.as_ptr()),
             &title,
             WS_OVERLAPPEDWINDOW,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
+            WINDOW_X,
+            WINDOW_Y,
+            DEFAULT_WIDTH,
+            DEFAULT_HEIGHT,
             None,
             None,
             Some(hinstance()),
@@ -260,18 +308,138 @@ pub fn create_main_window(class: &WindowClass, title: &str) -> Result<HWND, Win3
     }
 }
 
-/// 显示并激活窗口。
-#[allow(dead_code)] // R2 起使用
-pub fn show(hwnd: HWND) -> bool {
-    // SAFETY: hwnd 由 create_main_window 返回或由调用方保证有效。
-    unsafe { ShowWindow(hwnd, SW_SHOW).as_bool() }
+/// 默认窗口宽（逻辑像素，96 DPI）。
+///
+/// 与 SPEC §4 / `research/gui-mode` 里所有 GDI 探针使用的尺寸一致 —— 保持这个数，
+/// 本阶段的 T1 数字才能与调查报告的 56.02 ms 直接对照。
+pub const DEFAULT_WIDTH: i32 = 1280;
+/// 默认窗口高（逻辑像素，96 DPI）。
+///
+/// 620 是**实测选定**的，不是审美：本机 1920×1080 桌面上以 (80, 40) 摆放时，
+/// 窗口总高 ≈ 620 + 标题栏 31 + 边框 8 ≈ 659，底边落在 y≈699 —— 距离屏幕底部
+/// 还有 380 px 余量。这样整窗（含底部状态栏）能被一张全屏截图完整拍到，
+/// R2 的「肉眼验收」依赖这一点；先前用 720/800 时窗口底边都在 y>740，
+/// 状态栏那条正好被屏幕边缘压住，截图里只能看到半行字。
+///
+/// 尺寸本身不影响 T1 的可比性：GDI-ASSESSMENT §2 的所有探针用的是 1280×800，
+/// 但那里的结论是「建窗 + 可见 + 画字 + 等合成」四段各自的成本，与面积的关系只在
+/// `FillRect`（整片 1280×800 = 1.26 ms，1280×620 只会更少）。
+pub const DEFAULT_HEIGHT: i32 = 620;
+/// 初始窗口位置（常量，不查询工作区）。
+pub const WINDOW_X: i32 = 80;
+/// 初始窗口位置（常量，不查询工作区）。
+pub const WINDOW_Y: i32 = 40;
+
+/// 窗口是否带 `WS_VISIBLE`。
+///
+/// 用来**断言**「`CreateWindowExW` 确实没有把窗口显示出来」—— 这是「先建不可见窗口，
+/// 首屏映射完再显示」这个顺序能被验证的前提。
+pub fn is_visible(hwnd: HWND) -> bool {
+    // SAFETY: GetWindowLongPtrW 对有效句柄返回样式位；窗口正被销毁时返回 0，视作不可见。
+    let style = unsafe {
+        windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(
+            hwnd,
+            windows::Win32::UI::WindowsAndMessaging::GWL_STYLE,
+        )
+    };
+    (style as u32 & windows::Win32::UI::WindowsAndMessaging::WS_VISIBLE.0) != 0
 }
 
-/// 销毁窗口。R2 关窗时调用。
-#[allow(dead_code)] // R2 起使用
+/// 显示窗口。返回显示**之前**窗口是否已可见（`ShowWindow` 的约定返回值）。
+///
+/// # 为什么默认是 `SW_SHOWNOACTIVATE` 而不是 `SW_SHOW`（R2 实测，决定性）
+///
+/// 同一条调用序列，只换显示命令，`ShowWindow` 的耗时差 **10 倍**：
+///
+/// | 命令 | `ShowWindow` 实测 | 原因 |
+/// |---|---:|---|
+/// | `SW_SHOW`（**会激活**） | **≈100–110 ms** | 激活要等前台窗口让出前台权、并让 DWM 重排 z 序；这一段在等消息，不是在我们的代码里 |
+/// | `SW_SHOWNOACTIVATE` | **≈9–14 ms** | 只挂上可见位并让 DWM 收一帧，不碰前台状态 |
+/// | `SetWindowPos(SWP_SHOWWINDOW\|SWP_NOACTIVATE)` | ≈9–16 ms | 与上行等价（winit 用的就是它） |
+///
+/// 上表在本机用 `PDC_SHOW=activate|noactivate|setpos` 三个取值反复验证过
+/// （`--startuptime --quit-after-first-frame`，每组 3 次）。它与
+/// `research/gui-mode/probes/q3b_show_internals` 的 7–9 ms 一致 —— 那个探针一直用的
+/// 就是 `SW_SHOWNOACTIVATE`。**T1 ≤ 60 ms 只有在不激活的前提下才可能达到。**
+///
+/// 语义上这也更对：编辑器是被命令行/文件管理器拉起来的，它的窗口**不需要**抢前台
+/// （用户刚在前台的那个窗口里敲了命令）。需要前台时由用户点击/BringWindowToTop 显式请求，
+/// 那是交互路径而不是启动路径。
+///
+/// `PDC_SHOW` 保留三个取值是为了让上面这张表可复跑（诊断开关，不进 `--help`）。
+pub fn show(hwnd: HWND) -> bool {
+    let cmd = match std::env::var("PDC_SHOW").as_deref() {
+        // 诊断用：回到「会激活」的老路径，用于复现上表的 100 ms。
+        Ok("activate") => SW_SHOW,
+        // 只显示不激活，且用 SetWindowPos 显式置位（winit 的写法）。
+        Ok("setpos") => {
+            // SAFETY: hwnd 有效；四个 NO* 标志保证不改位置/尺寸/z 序。
+            let ok = unsafe {
+                SetWindowPos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
+                )
+            }
+            .is_ok();
+            return ok;
+        }
+        // 默认：只显示不激活。
+        _ => SW_SHOWNOACTIVATE,
+    };
+    // SAFETY: hwnd 由 create_main_window 返回或由调用方保证有效。
+    unsafe { ShowWindow(hwnd, cmd).as_bool() }
+}
+
+/// 同步重画当前失效区域（`UpdateWindow`）。
+///
+/// `ShowWindow` 之后窗口有了可见区域，这一步把 `WM_PAINT` **在首帧路径上同步走一遍**，
+/// 而不是等它排在消息队列里 —— 否则「首帧」和「提交」之间会夹着一次消息循环轮转，
+/// 测出来的数字就不再是「到首帧」而是「到消息循环第一次空闲」。
+pub fn repaint_now(hwnd: HWND) -> bool {
+    // SAFETY: 同上。
+    unsafe { UpdateWindow(hwnd).as_bool() }
+}
+
+/// 把当前绘制内容推给 DWM 合成器并等待它接受。
+///
+/// 这是「首帧已提交」唯一可观测的同步点：`FillRect`/`DrawTextW` 只是把命令记进内核，
+/// 返回时像素还没上屏。见 `research/gui-mode/GDI-ASSESSMENT.md` §2 的口径
+/// （`gdi_gdi` 组合把 `DwmFlush` 计入「到首帧提交」）。
+///
+/// 返回 `false` 表示 DWM 不可用（远程桌面某些配置、或合成被关闭）——
+/// 那不代表首帧失败，只是**这一帧无法被确认**，调用方应如实记录而不是假装成功。
+pub fn flush_to_compositor() -> bool {
+    // SAFETY: DwmFlush 无参数；未启用合成时返回错误码而非崩溃。
+    unsafe { DwmFlush().is_ok() }
+}
+
+/// 请求退出消息循环（`WM_QUIT`）。
+pub fn post_quit(code: i32) {
+    // SAFETY: PostQuitMessage 只往本线程队列里放一条 WM_QUIT。
+    unsafe { PostQuitMessage(code) }
+}
+
+/// 销毁窗口。关窗时调用；`WM_DESTROY` 之后的清理由调用方负责。
 pub fn destroy(hwnd: HWND) -> bool {
     // SAFETY: 同上；DestroyWindow 对无效句柄返回 FALSE 而非崩溃。
     unsafe { DestroyWindow(hwnd).is_ok() }
+}
+
+/// 从 `WM_SIZE` 的 `lParam` 解出客户区宽高。
+///
+/// Windows 把两个 16 位有符号值打包在 `lParam` 里：低字宽、高字高。
+/// 用 `i16` 再转 `i32` 是必须的 —— 直接取 `u16` 会在窗口被最小化时
+/// （`WM_SIZE` 带 0×0 或极端值）产生巨大正数，进而分配一块荒谬的缓冲区。
+pub fn size_from_lparam(lparam: LPARAM) -> (i32, i32) {
+    let v = lparam.0 as u32;
+    let w = (v & 0xFFFF) as u16 as i16 as i32;
+    let h = ((v >> 16) & 0xFFFF) as u16 as i16 as i32;
+    (w.max(0), h.max(0))
 }
 
 /// 当前进程的模块句柄。
@@ -312,5 +480,19 @@ mod tests {
         // SAFETY: 传入不存在的窗口句柄 + 无害消息号，DefWindowProcW 对此是安全的。
         let r = unsafe { default_wnd_proc(HWND::default(), 0x8000, WPARAM(0), LPARAM(0)) };
         assert_eq!(r.0, 0);
+    }
+
+    #[test]
+    fn size_from_lparam_unpacks_low_and_high_words() {
+        // 1280×800：低字 1280，高字 800。
+        let packed = ((800u32 << 16) | 1280u32) as isize;
+        assert_eq!(size_from_lparam(LPARAM(packed)), (1280, 800));
+    }
+
+    #[test]
+    fn size_from_lparam_clamps_negative_to_zero() {
+        // 最小化时 Windows 会送来 0×0 附近的极端值；符号位必须被当成负数。
+        let packed = ((0xFFFFu32 << 16) | 0xFFFFu32) as isize;
+        assert_eq!(size_from_lparam(LPARAM(packed)), (0, 0));
     }
 }

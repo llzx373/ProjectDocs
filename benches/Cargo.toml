@@ -22,6 +22,11 @@ path = "src/bin/gen.rs"
 name = "open"
 path = "src/bin/open.rs"
 
+# `startup`：T1（main → 首帧提交）的跨进程测量 —— 每轮一个新进程，两种启动顺序对比（SPEC §13）。
+[[bin]]
+name = "startup"
+path = "src/bin/startup.rs"
+
 [dependencies]
 projectdocs-core.workspace = true
 projectdocs-text.workspace = true

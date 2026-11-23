@@ -68,6 +68,7 @@
 | 扩展方式 | 外部命令管道 | 零启动成本 |
 | **GUI 形态** | **自建 Shell，不采用现成 GUI 框架** | 所有现成编辑器控件都强制持有连续字符串与自有行模型，与片段树冲突 |
 | **窗口** | **原生 Win32**（已决定，放弃 winit 的跨平台便利） | 建窗+可见 原生 31.64 ms vs winit 189.50 ms；winit 达不到 T1 ≤ 60 ms |
+| **窗口显示命令** | **`SW_SHOWNOACTIVATE`**，不抢前台 | R2 实测同序列只换显示命令：`SW_SHOW` ≈ 100–110 ms，`SW_SHOWNOACTIVATE` ≈ 9–14 ms（差 10 倍）。激活要等前台窗口让出前台权 + DWM 重排 z 序。编辑器由命令行拉起，不需要抢前台 |
 | **文本栈** | `fontique` + `skrifa`（`harfrust` 整形） | 实测首次「找字体+回退+解析」8.75 ms；CJK 回退可靠但**必须显式按 script 调 `set_fallbacks`** |
 | **启动策略** | 分层：先像素（GDI），后 GPU 上下文；首帧图形路径优先 **WARP** | 硬件设备创建 265.52 ms，WARP 只要 5.39 ms（49 倍） |
 
@@ -114,6 +115,8 @@
 ```powershell
 .\run.ps1 -Build                  # cargo build --release（产物在仓库根 target\release\）
 .\run.ps1 -Test                   # cargo test --workspace
+.\run.ps1 -Open benchdata\s1g.bin # 弹出窗口并打开该文件（R2 的肉眼验收入口）
+.\run.ps1 -Probe startup          # T1（main → 首帧提交）跨进程测量，两种启动顺序各 20 次
 .\run.ps1 -Run --version          # 运行 editor，参数原样透传
 .\run.ps1 -Run --startuptime --version
 .\run.ps1 -Run --startuptime benchdata\s1g.bin   # 打开文件并看各阶段耗时
@@ -121,6 +124,24 @@
 
 脚本会显式设置 `CARGO_TARGET_DIR` 指向**仓库根**的 `target/`，所以无论从哪个目录调用，
 产物位置都一致。
+
+### 启动顺序（R2 起，**顺序本身是需求**）
+
+```
+DPI 感知 → RegisterClassW → CreateWindowExW(不可见) → 【映射首屏 + 建 Document】
+        → ShowWindow → 首帧 GDI（FillRect + 状态栏一行）→ DwmFlush → 消息循环
+```
+
+`PDC_LAYER=eager`（缺省，上面这个顺序，依 SPEC §6.1）与 `PDC_LAYER=lazy`（先显示再映射，
+依调研报告的 T1 口径）都能跑；本机实测两者 T1 p50 只差 0.5 ms（52.5 vs 53.0 ms），
+说明「把打开放进首帧路径」的代价测不出来。
+
+> `--startuptime` 的报告写 **stderr**（各阶段 elapsed 与 delta，单位 µs），stdout 保持干净，
+> 脚本可直接解析 `--version`。窗口路径下它在**首帧提交之后**输出，含
+> `dpi_aware / window_class / window_created / window_shown / first_paint /
+> first_frame_committed`，末尾一行是 `T1 <µs>` 与状态栏的绘制事实（码元数 / 像素宽度）；
+> 短路径（`--version` 等）仍在退出前输出。打开一个大文件时，`map_open` 与 `doc_ready`
+> 之间只差 1–2 µs —— 那正是「建片段树是 O(1)」的直接证据。
 
 ### 手动命令
 
@@ -131,11 +152,6 @@ cargo test --workspace
 cargo run -p projectdocs-shell --release -- --version
 cargo run -p projectdocs-shell --release -- --startuptime --version
 ```
-
-> `--startuptime` 的报告写 **stderr**（`proc_start / main_enter / args_parsed / map_open /
-> doc_ready / first_screen_scan / exit` 各阶段 elapsed 与 delta，单位 µs），stdout 保持干净，
-> 脚本可直接解析 `--version`。打开一个大文件时，`map_open` 与 `doc_ready` 之间只差 1–2 µs ——
-> 那正是「建片段树是 O(1)」的直接证据。
 
 ### 打开耗时基准（R1 起的核心回归）
 

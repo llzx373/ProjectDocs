@@ -45,23 +45,6 @@ pub struct OpenReport {
     pub total_us: u64,
 }
 
-impl OpenReport {
-    /// 打印一行诊断到 stderr。
-    ///
-    /// 格式（R1 的验收口径）：
-    /// `打开 <path>：<len> 字节，首屏 <n> 字节，耗时 <map_us> µs（映射）/ <total_us> µs（总计）`
-    pub fn print(&self, path: &Path) {
-        eprintln!(
-            "打开 {}：{} 字节，首屏 {} 字节，耗时 {} µs（映射）/ {} µs（总计）",
-            path.display(),
-            self.file_bytes,
-            self.first_screen_bytes,
-            self.map_us,
-            self.total_us,
-        );
-    }
-}
-
 impl fmt::Display for OpenReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -84,23 +67,23 @@ impl fmt::Display for OpenReport {
 /// 一次装箱换来成功路径的紧凑，划算。
 pub type OpenFailure = (String, Box<CoreError>);
 
-/// 打开 `path` 并做首屏扫描，返回耗时报告。
+/// 打开 `path` 并做首屏扫描，把 `Document` 的**所有权**一并交出去。
 ///
-/// 这是 shell 里**唯一**会碰文件的地方。
-pub fn open_and_report(
+/// 为什么不是「只返回统计值」：R2 的窗口必须在首帧之后继续持有 `Document` ——
+/// 映射一释放，首屏窗口（`WindowSlice`）也就没了，而 R3 的正文本要读那 64 KiB。
+pub fn open_owned(
     path: &str,
     options: OpenOptions,
     trace: &mut StartupTrace,
-) -> Result<OpenReport, OpenFailure> {
+) -> Result<(OpenReport, Document), OpenFailure> {
     let path_ref = Path::new(path);
-    let doc = Document::open_with(path_ref, options, Some(trace))
+    let mut doc = Document::open_with(path_ref, options, Some(trace))
         .map_err(|e| (path.to_string(), Box::new(e)))?;
 
     let file_bytes = doc.len();
     let piece_count = doc.piece_count();
 
     // 首屏扫描（SPEC §6.1 步骤 5）：只读前 64 KiB，不统计行数、不建索引。
-    let mut doc = doc;
     let first_screen_bytes = {
         let window = doc
             .first_line_window_traced(FIRST_SCREEN_BYTES, trace)
@@ -114,14 +97,17 @@ pub fn open_and_report(
         .delta_us_between(TRACE_DOC_READY, TRACE_FIRST_SCREEN_SCAN)
         .unwrap_or(0);
 
-    Ok(OpenReport {
-        file_bytes,
-        first_screen_bytes,
-        piece_count,
-        map_us,
-        first_screen_us,
-        total_us,
-    })
+    Ok((
+        OpenReport {
+            file_bytes,
+            first_screen_bytes,
+            piece_count,
+            map_us,
+            first_screen_us,
+            total_us,
+        },
+        doc,
+    ))
 }
 
 #[cfg(test)]
@@ -141,7 +127,8 @@ mod tests {
     fn opens_and_reports_all_three_timings() {
         let path = temp("ok", &vec![b'a'; 100_000]);
         let mut trace = StartupTrace::new(std::time::Instant::now());
-        let report = open_and_report(path.to_str().unwrap(), OpenOptions::new(), &mut trace)
+        let report = open_owned(path.to_str().unwrap(), OpenOptions::new(), &mut trace)
+            .map(|(r, _doc)| r)
             .expect("应能打开");
         assert_eq!(report.file_bytes, 100_000);
         assert_eq!(report.piece_count, 1);
@@ -158,8 +145,9 @@ mod tests {
     fn small_file_first_screen_is_whole_file() {
         let path = temp("small", b"hello");
         let mut trace = StartupTrace::new(std::time::Instant::now());
-        let report =
-            open_and_report(path.to_str().unwrap(), OpenOptions::new(), &mut trace).unwrap();
+        let report = open_owned(path.to_str().unwrap(), OpenOptions::new(), &mut trace)
+            .map(|(r, _doc)| r)
+            .unwrap();
         assert_eq!(report.file_bytes, 5);
         assert_eq!(report.first_screen_bytes, 5);
         let _ = std::fs::remove_file(&path);
@@ -169,8 +157,9 @@ mod tests {
     fn empty_file_opens_with_zero_first_screen() {
         let path = temp("empty", b"");
         let mut trace = StartupTrace::new(std::time::Instant::now());
-        let report =
-            open_and_report(path.to_str().unwrap(), OpenOptions::new(), &mut trace).unwrap();
+        let report = open_owned(path.to_str().unwrap(), OpenOptions::new(), &mut trace)
+            .map(|(r, _doc)| r)
+            .unwrap();
         assert_eq!(report.file_bytes, 0);
         assert_eq!(report.first_screen_bytes, 0);
         let _ = std::fs::remove_file(&path);
@@ -179,8 +168,8 @@ mod tests {
     #[test]
     fn missing_file_returns_error_with_path() {
         let mut trace = StartupTrace::new(std::time::Instant::now());
-        let (p, err) = open_and_report("不存在-r1-shell.bin", OpenOptions::new(), &mut trace)
-            .expect_err("应失败");
+        let (p, err) =
+            open_owned("不存在-r1-shell.bin", OpenOptions::new(), &mut trace).expect_err("应失败");
         assert_eq!(p, "不存在-r1-shell.bin");
         assert!(matches!(*err, CoreError::Io { .. }), "{err:?}");
     }

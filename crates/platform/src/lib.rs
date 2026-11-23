@@ -14,7 +14,7 @@
 //! 这就是 NFR-5.4 的做法：**留抽象，暂不实现**。跨平台不是本阶段的交付物，
 //! 但「非 Windows 上根本编译不过」会污染 CI 与开发者的第一天体验，所以保留存根。
 //!
-//! R0 只到「绑定层可编译、可被引用、可单测」为止：不建窗口，不跑消息循环。
+//! R0 只到「绑定层可编译、可被引用、可单测」为止；R2 起 `win32` 真的建窗、跑消息循环。
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
@@ -22,7 +22,11 @@
 pub mod win32;
 
 #[cfg(windows)]
-pub use win32::{hi_dpi_awareness_available, MessageLoop, Win32Error, WindowClass};
+pub use win32::{
+    create_main_window, destroy, enable_per_monitor_v2, flush_to_compositor,
+    hi_dpi_awareness_available, is_visible, post_quit, repaint_now, set_window_proc, show,
+    size_from_lparam, MessageLoop, Win32Error, WindowClass, WndProc,
+};
 
 /// 非 Windows 平台上的统一存根。
 ///

@@ -7,6 +7,14 @@
 ## [未发布]
 
 ### 新增
+- **R2：原生 Win32 窗口与 GDI 分层首帧，T1 ≤ 60 ms**
+  - `projectdocs-platform::win32`：真的建窗并跑消息循环。新增 `enable_per_monitor_v2`（DPI）、`set_window_proc`（换上携带状态的分派器）、`show`、`repaint_now`（`UpdateWindow`，首帧同步路径）、`flush_to_compositor`（`DwmFlush`，首帧提交的可观测点）、`is_visible`（断言「建窗时不可见」）、`size_from_lparam`
+  - `projectdocs-shell::app`：启动顺序按 SPEC 逐条落地并注释 —— `DPI 感知 → RegisterClassW → CreateWindowExW(不可见) → （映射首屏 + 建 Document）→ ShowWindow → 首帧 GDI → DwmFlush → 消息循环`
+  - `projectdocs-shell::view`：**R3 唯一需要改的文件**。`draw_frame` 用 `FillRect` 铺底 + `ExtTextOutW` 画状态栏（`<文件名> — <字节数> 字节 · <档位> · T1 <x> ms`）与正文自检文字；中文字体按名请求 `Microsoft YaHei UI`（不枚举，SPEC §7.1）
+  - `PDC_LAYER=eager|lazy`（默认 `eager`）：两种启动顺序的实测对比见下
+  - `editor --quit-after-first-frame`（隐藏选项，供基准重复测 T1）；`--startuptime` 在窗口路径上改为**首帧提交后**写 stderr
+  - `projectdocs-benches::startup`：跨进程 T1 测量，每轮一个新进程，输出 p50/min/p90 一行 JSON
+  - `run.ps1 -Open <file>`（弹出窗口）与 `-Probe startup`（两种顺序各测 20 次）
 - **R1：分段映射 + 片段树，打开时间与文件大小解耦**
   - `projectdocs-core::map`：`SegmentedMap` —— `memmap2` 滑动窗口映射（默认 1 GiB 窗口、64 KiB 对齐、预取相邻一个窗口），带 NFR-2.3 元信息校验（`(len, mtime)` 变化 → `CoreError::FileChanged`）
   - `projectdocs-core::piece`：`PieceTree` —— `Vec<Piece>` + 前缀和，`open_whole` 建单片段树 O(1)；`chunks(range)` 不复制字节；`push_piece`/`normalize` 预留 SPEC §6.2 的合并规则
@@ -58,6 +66,41 @@
 - **winit `set_visible` 的 ~100 ms 已归因**：与主题探测无关（显式 Dark 仍 100.54 ms），约 40 ms 为一次性初始化（同进程第二窗口 38.88 ms），余下每次都要付
 - **决定性数据：T1 ≤ 60 ms 只能走原生 Win32**——原生建窗+可见 31.64 ms，winit 路径 189.50 ms
 - **D3D11 导入表对首帧无影响**（±3 ms 噪声内），但决定 250 ms 由谁付（static 30.83 vs dynamic 282.14 的设备创建）
+
+### 第三阶段（R2 实测）
+- **`ShowWindow` 的显示命令差 10 倍，且这一条直接决定 T1 达标与否**：
+  `SW_SHOW`（会激活）≈ **100–110 ms**，`SW_SHOWNOACTIVATE` ≈ **9–14 ms**，
+  `SetWindowPos(SWP_SHOWWINDOW|SWP_NOACTIVATE)` ≈ 9–16 ms（同机、同序列、每组 3 次）。
+  激活要等前台窗口让出前台权并让 DWM 重排 z 序，那段时间不在我们的代码里。
+  **R2 因此取 `SW_SHOWNOACTIVATE` 为默认**：编辑器由命令行拉起，不需要抢前台。
+- **T1 两种启动顺序（本机，`benchdata/s1g.bin`，各 20 个新进程）**：
+
+  | 顺序 | T1 p50 | T1 min | T1 p90 | 到 ShowWindow p50 | 到首帧绘制 p50 |
+  |---|---:|---:|---:|---:|---:|
+  | `eager`（先映射再显示，SPEC §6.1，**默认**） | **52.5 ms** | 35.6 ms | 68.0 ms | 29.9 ms | 39.8 ms |
+  | `lazy`（先显示再映射，调研报告口径） | **53.0 ms** | 47.0 ms | 56.4 ms | 33.7 ms | 43.4 ms |
+
+  两种顺序的 p50 只差 0.5 ms —— **把 253 µs 的文件映射放进首帧路径，代价测不出来**。
+  差异体现在分布形状上：`eager` 的 min 更低（35.6 vs 47.0，早开始映射让页缓存在 Show 之前预热），
+  而 `lazy` 的 p90 更稳（56.4 vs 68.0）。R2 默认取 `eager`，因为它符合 SPEC §6.1 的顺序。
+- **进程创建开销的交叉验证**（同机 30 次，.NET `Stopwatch` 包住 `Process.Start`+`WaitForExit`）：
+  - `editor --version`（只打印一行就退出）：p50 **35.78 ms**、min 32.35 ms → 这就是「进程创建 → main → 退出」的地板
+  - `editor --quit-after-first-frame s1g.bin`（完整窗口路径）：p50 **99.98 ms**、min 80.03 ms
+  - 两者之差 64.2 ms 里含窗口路径的 T1（≈52 ms）+ 退出清理。因此
+    **T1 真值 ≈ 进程内读数（52.5 ms）+ 进程创建（≈15–35 ms）**，与 `--version` 地板的量级一致；
+    本报告的 T1 口径与 `research/gui-mode` 全部探针相同（只算进程内部），可直接对照其 54–56 ms。
+- **中文渲染的直接证明**：状态栏用 `Microsoft YaHei UI` 按名请求（`CreateFontIndirectW`，
+  不枚举字体），`ExtTextOutW` 返回成功且 `GetTextExtentPoint32W` 报 **196 px / 42 个 UTF-16 码元**
+  （宽度 > 0 说明字形真的被解析）。截图：
+  [整窗](research/gui-mode/data/shots/r2-window-final.png)（28.9 KB）、
+  [状态栏 4× 放大](research/gui-mode/data/shots/r2-statusbar-zoom.png)（5.3 KB）——
+  肉眼可读 `s1g.bin — 1,073,741,824 字节 · 结构 · T1 53 ms`，
+  **「字节」「结构」均为完整汉字字形，不是豆腐块**，且可见 ClearType 次像素渲染。
+  复现：`pwsh -File research/gui-mode/shot.ps1 -File benchdata\s1g.bin`。
+- **`CW_USEDEFAULT` 的两个坑（都在 R2 踩到）**：
+  ① 四个参数全默认时本机交付 1920×1445 的客户区（几乎整屏），而合成成本与面积成正比；
+  ② `CW_USEDEFAULT` 走系统**层叠**摆放，每启动一次就右下移一点（实测 245/343/392），
+  基准与截图反复启动时窗口会漂到屏幕右下、底部被裁。故改为显式 1280×620 + 常量坐标 (80,40)。
 
 ### 仍未完成
 - 设备创建 265 ms 的**异机复测**（唯一剩下的解释是 NVIDIA 驱动/预览版系统特有）

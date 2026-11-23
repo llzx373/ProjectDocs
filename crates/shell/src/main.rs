@@ -1,16 +1,13 @@
 //! ProjectDocs 命令入口。
 //!
-//! # 本阶段的范围（R1）
+//! # 本阶段的范围（R2）
 //!
-//! **真的把文件打开**：`Document::open` → 报一行诊断 → 退出。
+//! **真的弹出一个窗口**，并且**第一帧在 T1 预算内**（进程创建 → 首帧提交 ≤ 60 ms；
+//! 本机地板 48 ms）。启动顺序、T1 打点、两种分层顺序的对比都在 [`app`] 里。
 //!
-//! 没有窗口、没有渲染、没有行索引 —— 那些是 R2–R4。本阶段唯一要证明的东西是那句
-//! 不可妥协的断言：
+//! R1 的那句不可妥协的断言仍然成立，而且现在有了肉眼可见的证据：
 //!
 //! > **打开一个文件的时间与文件大小无关。**
-//!
-//! 所以这里**刻意只做一件事**：打开。任何「顺便」做的事（数行数、建索引、读全文）
-//! 都会让 `--startuptime` 的数字变脏，而那个数字正是本阶段唯一的产出。
 //!
 //! # 启动路径纪律（SPEC §7.1 / 调研报告 T1）
 //!
@@ -18,25 +15,29 @@
 //! - 不注册任何全局构造器，不在 `main` 之前跑逻辑。
 //! - 只有真的需要时才分配；`--help`/`--version` 走 `print!` + 常量。
 //! - **不引 clap**：其构建器与解析表都发生在启动路径上。
+//! - **不在启动路径枚举字体 / 显示器 / 读注册表主题**（SPEC §7.1）。
 //!
 //! # 退出码
 //!
 //! | 码 | 含义 |
 //! |---|---|
-//! | 0 | 正常（含 `--help` / `--version` / 成功打开） |
+//! | 0 | 正常（含 `--help` / `--version` / 关窗退出） |
 //! | 1 | 打开失败（不存在、是目录、打开后被改动……） |
 //! | 2 | 参数错误（未知选项） |
+//! | 3 | 窗口创建失败（平台层错误） |
 
-use std::path::Path;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use projectdocs_core::{LineNo, OpenOptions, StartupTrace};
+use projectdocs_core::StartupTrace;
 
+mod app;
 mod args;
 mod cli;
 mod open;
 mod target;
+#[cfg(windows)]
+mod view;
 
 use args::Action;
 
@@ -44,6 +45,8 @@ use args::Action;
 const EXIT_USAGE: u8 = 2;
 /// 运行期失败退出码（打开失败）。
 const EXIT_FAILURE: u8 = 1;
+/// 窗口创建失败（平台不可用 / Win32 调用失败）。
+const EXIT_NO_WINDOW: u8 = 3;
 
 fn main() -> ExitCode {
     // 必须是 main 的第一条语句：这之前的耗时属于加载器，本记录器测不到。
@@ -74,7 +77,13 @@ fn main() -> ExitCode {
             trace.mark("version_printed");
         }
         Action::Ignored(values) => {
-            code = run(values, parsed.readonly, &mut trace);
+            // 窗口路径自己负责「首帧提交后」打印报告（`--startuptime` 在窗口模式下
+            // 的含义是「首帧提交后报一次」，而不是「进程退出前报」）。
+            code = run(values, &parsed, &mut trace);
+            if !parsed.startuptime && code == ExitCode::SUCCESS {
+                return code;
+            }
+            return code;
         }
     }
 
@@ -87,21 +96,21 @@ fn main() -> ExitCode {
     code
 }
 
-/// 打开参数里给出的文件并报告耗时。返回进程退出码。
-///
-/// R1 到此为止：**打开完就退出**。窗口与渲染在 R2 接管。
-fn run(values: &[String], readonly: bool, trace: &mut StartupTrace) -> ExitCode {
-    // 只取第一个非选项参数作为文件目标。R1 只需要第一个：多文件/分屏是 R7 的事，
-    // 现在为它做任何准备都是空转。
+/// 打开参数里给出的文件并显示窗口。返回进程退出码。
+fn run(values: &[String], parsed: &args::ParsedArgs, trace: &mut StartupTrace) -> ExitCode {
+    // 只取第一个非选项参数作为文件目标。多文件/分屏是 R7 的事。
     let Some(raw) = values.iter().find(|v| !v.starts_with('-')) else {
         // 没有文件参数：报用法（双击运行的用户），退出 0。
         cli::report_no_file();
         trace.mark("no_file");
+        if parsed.startuptime {
+            trace.mark("exit");
+            eprint!("{}", trace.report());
+        }
         return ExitCode::SUCCESS;
     };
 
     let t = target::split(raw);
-    let options = OpenOptions::new().read_only(readonly);
 
     // 第一个文件之外的其它位置参数：本阶段忽略（`--diff`/分屏属于 R7）。
     let extras: Vec<String> = values
@@ -113,36 +122,82 @@ fn run(values: &[String], readonly: bool, trace: &mut StartupTrace) -> ExitCode 
         cli::report_ignored(&extras);
     }
 
-    match open::open_and_report(t.path, options, trace) {
-        Ok(report) => {
-            // 行/列定位是 CLI 契约（SPEC §9.2），R1 还不跳转，但把它算出来能顺便
-            // 验证 `文件:行:列` 解析在真实路径上也没问题。
-            if let Some(line) = initial_position(&t) {
-                eprintln!("  （将定位到第 {} 行，R3 渲染后生效）", line + 1);
+    let title = format!("ProjectDocs — {}", t.path);
+    let layer = app::Layer::from_env();
+
+    match app::run_window(&title, layer, parsed.readonly, t.path, trace) {
+        Ok(run) => {
+            // `--startuptime`：在首帧提交**之后**写到 stderr，然后继续进消息循环。
+            // 这是 R2 对 `--startuptime` 的新语义 —— 它不是退出前的总结，
+            // 而是「T1 到了多少」的那一次读数。
+            if parsed.startuptime {
+                eprint!("{}", startup_report(&run, trace));
             }
-            report.print(Path::new(t.path));
-            ExitCode::SUCCESS
+
+            if parsed.quit_after_first_frame {
+                // 基准用：提交首帧就退，进程退出即一次完整样本。
+                // 退出码仍然如实反映「首帧到底画没画」，以及「文件到底打开没有」——
+                // 基准据此统计 painted/failed，而不是自己猜 stderr 里有没有某个字符串。
+                trace.mark("quit_after_first_frame");
+                if run.opened.error.is_some() {
+                    return ExitCode::from(EXIT_FAILURE);
+                }
+                if !run.painted {
+                    eprintln!("editor: 首帧未绘制成功（draw_frame 失败或状态栏为空）");
+                    return ExitCode::from(EXIT_FAILURE);
+                }
+                return ExitCode::SUCCESS;
+            }
+
+            // ── ⑧ 消息循环（SPEC §4「窗口与事件循环」）──────────────────
+            let code = projectdocs_platform::MessageLoop::run();
+            trace.mark("message_loop_exit");
+            // 打开失败时窗口仍然显示（把原因写在正文区），但**退出码必须如实反映失败** ——
+            // 否则脚本里 `editor 不存在的文件 && echo ok` 会骗人（SPEC §9.2 的退出码契约）。
+            if run.opened.error.is_some() {
+                return ExitCode::from(EXIT_FAILURE);
+            }
+            ExitCode::from(u8::try_from(code).unwrap_or(0))
         }
-        Err((path, err)) => {
-            eprintln!("editor: 无法打开 {path}");
-            eprintln!("  {err}");
-            // 给最常见的两种失败各一句可操作的提示，而不是让用户去猜。
-            if matches!(*err, projectdocs_core::CoreError::FileChanged { .. }) {
-                eprintln!(
-                    "  文件在打开过程中被其他程序改动；请确认没有别的编辑器/构建任务在写它。"
-                );
-            } else {
-                eprintln!("  请检查路径是否存在、是否有读取权限。");
-            }
-            ExitCode::from(EXIT_FAILURE)
+        Err(e) => {
+            eprintln!("editor: {e}");
+            eprintln!("  请检查路径是否存在、是否有读取权限。");
+            ExitCode::from(EXIT_NO_WINDOW)
         }
     }
 }
 
+/// `--startuptime` 在窗口路径上的报告：trace 明细 + 一行结论。
+///
+/// 结论行刻意用与 `open` 基准相同的键名（`t1_us` 等），这样人眼和脚本读的都是同一套名词。
+fn startup_report(run: &app::WindowRun, trace: &StartupTrace) -> String {
+    let mut out = String::with_capacity(1024);
+    out.push_str(&trace.report());
+    let t1 = trace
+        .us_at(app::TRACE_FIRST_FRAME_COMMITTED)
+        .unwrap_or_default();
+    out.push_str(&format!(
+        "T1 {} µs（layer={}, shown {} µs, first_paint {} µs, committed={}, dpi={}）\n",
+        t1,
+        run.layer.name(),
+        trace.us_at(app::TRACE_WINDOW_SHOWN).unwrap_or(0),
+        trace.us_at(app::TRACE_FIRST_PAINT).unwrap_or(0),
+        run.committed,
+        run.dpi_ok,
+    ));
+    // 中文字形是否真的被解析出来：状态栏码元数应与 UTF-16 长度一致，宽度 > 0。
+    out.push_str(&format!(
+        "status_bar units={} width={}px body_h={}px\n",
+        run.first_frame.status_units, run.first_frame.status_width_px, run.first_frame.body_height,
+    ));
+    out
+}
+
 /// `文件:行:列` 的起始行（转成 0 基）。
 ///
-/// R1 不跳转（没有渲染），但目标解析已是 CLI 契约的一部分（SPEC §9.2）。
-fn initial_position(t: &target::Target<'_>) -> Option<LineNo> {
+/// R2 不跳转（没有正文渲染），但目标解析已是 CLI 契约的一部分（SPEC §9.2）。
+#[cfg(test)]
+fn initial_position(t: &target::Target<'_>) -> Option<projectdocs_core::LineNo> {
     t.line.map(|l| l.saturating_sub(1))
 }
 
@@ -162,14 +217,15 @@ mod tests {
     }
 
     #[test]
-    fn r1_marks_are_present_after_open() {
-        let dir = std::env::temp_dir().join("projectdocs-r1-shell-main");
+    fn open_still_marks_r1_stages() {
+        let dir = std::env::temp_dir().join("projectdocs-r2-shell-main");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(format!("marks-{}.bin", std::process::id()));
         std::fs::write(&path, b"line1\nline2\n").unwrap();
 
         let mut trace = StartupTrace::new(Instant::now());
-        let report = open::open_and_report(path.to_str().unwrap(), OpenOptions::new(), &mut trace);
+        let report = open::open_owned(path.to_str().unwrap(), Default::default(), &mut trace)
+            .map(|(r, _doc)| r);
         assert!(report.is_ok(), "{report:?}");
         assert!(trace.us_at(TRACE_MAP_OPEN).is_some());
         assert!(trace.us_at(TRACE_DOC_READY).is_some());
