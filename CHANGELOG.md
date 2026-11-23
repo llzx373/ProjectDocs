@@ -7,6 +7,13 @@
 ## [未发布]
 
 ### 新增
+- **项目骨架：workspace + 可运行的 `editor` 二进制**
+  - `projectdocs-core`：`ByteOffset`/`LineNo` 统一 `u64`、`BufferId`、零依赖 `StartupTrace`、手写 `CoreError`
+  - `projectdocs-text`：`newline_len`（LF/CRLF/CR 0/1/2）与 `TextStats` 字节统计，零第三方依赖
+  - `projectdocs-platform`：原生 Win32 最小封装（窗口类/建窗/显示/消息循环 + DPI 探测），非 Windows 为存根
+  - `projectdocs-shell`：`editor` 二进制，支持 `--version`/`-V`/`--help`/`-h`/`--startuptime`（报告写 stderr）
+  - `projectdocs-benches`：`probe`（进程内启动地板，输出一行 JSON）
+  - `run.ps1`（`-Build`/`-Run`/`-Test`）与 `.hidden/cargo-config.toml`（受限网络代理示例）
 - 需求与设计说明书（SPEC.md），包含功能需求、非功能需求、架构设计、实施计划
 - 项目 README
 - 已验证的技术事实清单（打开成本、索引吞吐、大文件偏移运算等）

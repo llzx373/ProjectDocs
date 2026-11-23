@@ -1,0 +1,10 @@
+[package]
+name = "projectdocs-text"
+description = "ProjectDocs 文本层：换行判定与字节统计"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+projectdocs-core.workspace = true

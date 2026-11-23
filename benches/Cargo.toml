@@ -1,0 +1,16 @@
+[package]
+name = "projectdocs-benches"
+description = "ProjectDocs 基准套件：每个 bin 只回答一个问题（SPEC §13）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+# 本 crate 刻意没有 lib target，纯粹是一组可执行基准。
+[[bin]]
+name = "probe"
+path = "src/bin/probe.rs"
+
+[dependencies]
+projectdocs-core.workspace = true

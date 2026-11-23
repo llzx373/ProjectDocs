@@ -1,0 +1,9 @@
+[package]
+name = "projectdocs-core"
+description = "ProjectDocs 基础设施：偏移类型、启动耗时追踪、错误类型"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]

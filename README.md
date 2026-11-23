@@ -14,7 +14,8 @@
 
 ## 当前状态
 
-**设计阶段 + GUI 选型调查已完成**。尚无产品实现代码，但已有可复跑的启动基准与选型结论。
+**设计与 GUI 选型已定；R0 脚手架已落地**：工作区可编译、`editor` 二进制可运行、`--startuptime` 骨架就位。
+尚无渲染、打开文件与索引实现（属于 R1 起）。
 
 | 目标 | 数值 | 状态 |
 |---|---|---|
@@ -93,6 +94,87 @@
 | Rust | stable（1.80+）|
 | 目标三元组 | `x86_64-pc-windows-msvc` |
 | 操作系统 | Windows 10 1809+ / Windows 11 |
+
+`rust-toolchain.toml` 只钉 `channel = "stable"`，不钉小版本——避免本机没装那个具体版本时
+`cargo` 直接拒绝工作。`rust-version = "1.80"` 写在 `[workspace.package]` 里，才是真正的下限约束。
+
+## 构建与运行
+
+### 一键脚本
+
+```powershell
+.\run.ps1 -Build                  # cargo build --release（产物在仓库根 target\release\）
+.\run.ps1 -Test                   # cargo test --workspace
+.\run.ps1 -Run --version          # 运行 editor，参数原样透传
+.\run.ps1 -Run --startuptime --version
+```
+
+脚本会显式设置 `CARGO_TARGET_DIR` 指向**仓库根**的 `target/`，所以无论从哪个目录调用，
+产物位置都一致。
+
+### 手动命令
+
+```powershell
+$env:CARGO_HOME = "C:\Users\<you>\AppData\Local\Temp\pdc"
+cargo build --release
+cargo test --workspace
+cargo run -p projectdocs-shell --release -- --version
+cargo run -p projectdocs-shell --release -- --startuptime --version
+```
+
+> `--startuptime` 的报告写 **stderr**（`proc_start / main_enter / args_parsed / …` 各阶段
+> elapsed 与 delta，单位 µs），stdout 保持干净，脚本可直接解析 `--version`。
+
+### 本机构建（网络受限）
+
+本机直连 crates.io 会 **DNS 失败**，必须走本地代理 `http://127.0.0.1:7890`。
+cargo 的代理配置只从 **`$CARGO_HOME/config.toml`**（或工作目录下的 `.cargo/config.toml`）读取，
+因此做法是**把配置放进一个独立的 `CARGO_HOME`**，而不是提交进仓库：
+
+```powershell
+# 1. 建一个专用 CARGO_HOME（示例路径，可自选）
+$env:CARGO_HOME = "C:\Users\<you>\AppData\Local\Temp\pdc"
+
+# 2. 把示例配置拷进去
+New-Item -ItemType Directory -Force $env:CARGO_HOME
+Copy-Item .hidden\cargo-config.toml (Join-Path $env:CARGO_HOME 'config.toml')
+
+# 3. 之后所有 cargo 命令都在这个 shell 里跑
+cargo build --release
+```
+
+示例配置内容（提交在 [.hidden/cargo-config.toml](.hidden/cargo-config.toml)）：
+
+```toml
+[http]
+proxy = "http://127.0.0.1:7890"
+```
+
+**为什么不提交到仓库根的 `.cargo/config.toml`**：cargo 只认 `.cargo/config.toml`，
+一旦提交，所有克隆这个仓库的人（包括 CI 和其他机器）都会被强制走一个他们没有的代理，
+而且 cargo 不会回退到直连。把网络环境留在 `CARGO_HOME` 里，仓库本身保持网络中立。
+
+> `.hidden/` 已被 git 正常追踪（已验证 `git check-ignore -v .hidden/cargo-config.toml` 不命中它），
+> 所以示例配置可以直接提交在这里。
+
+## 目录结构
+
+```
+ProjectDocs/
+├── Cargo.toml              # [workspace] + [workspace.package] + release profile
+├── rust-toolchain.toml     # channel = "stable"
+├── run.ps1                 # 一键 Build / Run / Test
+├── .hidden/cargo-config.toml  # 受限网络下的 cargo 代理示例
+├── crates/
+│   ├── core/               # projectdocs-core：偏移类型 / 启动追踪 / CoreError
+│   ├── text/               # projectdocs-text：换行判定与字节统计
+│   ├── platform/           # projectdocs-platform：原生 Win32 最小封装（非 Windows 为存根）
+│   └── shell/              # projectdocs-shell：bin `editor`
+└── benches/                # projectdocs-benches：[[bin]] probe
+```
+
+依赖方向：`core ← text ← shell`、`core ← platform ← shell`。`core` 不依赖任何本地 crate，
+也不依赖任何第三方 crate——它必须永远保持在启动路径上是免费的。
 
 ## 许可
 

@@ -1,0 +1,16 @@
+[package]
+name = "projectdocs-shell"
+description = "ProjectDocs 外壳：editor 命令行入口与（R2 起的）窗口主循环"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "editor"
+path = "src/main.rs"
+
+[dependencies]
+projectdocs-core.workspace = true
+projectdocs-text.workspace = true
+projectdocs-platform.workspace = true

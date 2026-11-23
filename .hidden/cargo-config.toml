@@ -1,0 +1,11 @@
+# 本机构建用的 cargo 配置模板（网络受限环境）。
+#
+# 用法：把本文件拷到你的 CARGO_HOME 根目录并命名为 config.toml，然后设 CARGO_HOME 再跑 cargo：
+#   $env:CARGO_HOME = "C:\Users\<you>\AppData\Local\Temp\pdc"
+#   cargo build --release
+# 详见 README.md「构建与运行 › 本机构建（网络受限）」。
+#
+# 为什么不放在仓库根：cargo 只认 <工作目录>/.cargo/config.toml，而它会被 git 追踪，
+# 一提交就污染其他人的网络设置（他们可能根本没有这个代理）。
+[http]
+proxy = "http://127.0.0.1:7890"

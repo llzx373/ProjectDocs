@@ -1,0 +1,64 @@
+//! ProjectDocs 平台层：**原生 Win32**，不用 winit。
+//!
+//! # 为什么是原生 Win32（已定的结论，不再权衡）
+//!
+//! 实测「进程创建 → 窗口可见」原生 31.64 ms vs winit 189.50 ms，
+//! 而 T1 目标是 ≤ 60 ms —— winit 在数字上就不可能达标。
+//! 详见 `research/gui-mode/` 与 README 的「关键设计决策」表。
+//!
+//! # 结构
+//!
+//! - [`win32`]：仅 Windows 编译的真实实现（模块内部 `#![cfg(windows)]`）。
+//! - 非 Windows：只提供 [`unsupported`] 存根，编译通过但运行时返回 [`CoreError::Unsupported`]。
+//!
+//! 这就是 NFR-5.4 的做法：**留抽象，暂不实现**。跨平台不是本阶段的交付物，
+//! 但「非 Windows 上根本编译不过」会污染 CI 与开发者的第一天体验，所以保留存根。
+//!
+//! R0 只到「绑定层可编译、可被引用、可单测」为止：不建窗口，不跑消息循环。
+
+#![deny(unsafe_op_in_unsafe_fn)]
+
+#[cfg(windows)]
+pub mod win32;
+
+#[cfg(windows)]
+pub use win32::{hi_dpi_awareness_available, MessageLoop, Win32Error, WindowClass};
+
+/// 非 Windows 平台上的统一存根。
+///
+/// 调用方拿到的是 [`CoreError::Unsupported`]，`Display` 输出「平台暂不支持：<what>」，
+/// 因此上层不需要为「这个平台没有窗口」准备第二套错误处理。
+#[cfg(not(windows))]
+pub fn unsupported(what: &'static str) -> projectdocs_core::CoreError {
+    projectdocs_core::CoreError::unsupported(what)
+}
+
+/// 平台名，用于 `--version` / 启动报告里标注当前构建。
+pub const fn platform_name() -> &'static str {
+    if cfg!(windows) {
+        "windows"
+    } else if cfg!(target_os = "linux") {
+        "linux"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "unknown"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn platform_name_is_never_empty() {
+        assert!(!platform_name().is_empty());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unsupported_says_so() {
+        let e = unsupported("窗口创建");
+        assert!(e.to_string().contains("平台暂不支持"));
+    }
+}

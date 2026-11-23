@@ -1,0 +1,243 @@
+//! 命令行解析。
+//!
+//! # 设计约束
+//!
+//! - **手写，不引 clap**：见 `main.rs` 的启动路径纪律。
+//! - **只做一次线性扫描**：参数总量是个位数，任何「先收集再二遍」的写法都没有意义。
+//! - **未知参数是错误（退出码 2）**，但 SPEC §9.2 里已经定下来的那些
+//!   （文件路径、`--diff`、`--wait`、`--json`）属于「已认可、本阶段未实现」，
+//!   所以它们**被接受并忽略**，而不是报错。区分这两类的唯一依据是：SPEC 里有没有。
+//!
+//! # 为什么 `startuptime` 是独立字段而不是 `Action` 的变体
+//!
+//! `--startuptime` 是**修饰符**：它可以和 `--version` 同时出现
+//! （`editor --startuptime --version` 就是验收命令之一），也可以和文件路径同时出现。
+//! 放进 `Action` 会让「版本」和「跑一遍启动报告」变成互斥的二选一。
+
+use std::ffi::OsString;
+
+use projectdocs_core::CoreError;
+
+/// 解析后的动作。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    /// `--help` / `-h` / `help`
+    Help,
+    /// `--version` / `-V` / `version`
+    Version,
+    /// 本阶段接受但忽略的参数（文件路径、`--diff` 等）。
+    Ignored(Vec<String>),
+}
+
+/// 完整解析结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedArgs {
+    /// 要执行的动作。
+    pub action: Action,
+    /// 是否输出启动耗时报告。
+    pub startuptime: bool,
+}
+
+/// 参数错误。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArgError {
+    /// 未知选项。
+    Unknown(String),
+    /// 已知选项缺少取值。
+    MissingValue(&'static str),
+}
+
+impl core::fmt::Display for ArgError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Unknown(a) => write!(f, "未知参数：{a}"),
+            Self::MissingValue(opt) => write!(f, "参数 {opt} 缺少取值"),
+        }
+    }
+}
+
+impl std::error::Error for ArgError {}
+
+impl From<ArgError> for CoreError {
+    fn from(e: ArgError) -> Self {
+        CoreError::unsupported(match e {
+            ArgError::Unknown(_) => "未知命令行参数",
+            ArgError::MissingValue(_) => "命令行参数缺少取值",
+        })
+    }
+}
+
+/// 扫描参数里携带的字节，回答「这些参数里有没有换行」。
+///
+/// SPEC §7.1 把「打开只建结构，不读内容」写成铁律，同一条原则也适用于命令行：
+/// 参数内容**已经在进程地址空间里**了，判断「这是不是一个多行的大块文本」只应该
+/// 扫一遍字节，而不是复制一份再处理。
+///
+/// 这里返回换行统计，供 shell 在「参数被忽略」的提示里给出更有用的诊断
+/// （例如用户把整个文件内容当成参数贴进来了）。扫描用 [`projectdocs_text::stats`]，
+/// 不走 I/O、不分配。
+pub fn scan_arg_bytes(args: &[String]) -> projectdocs_text::TextStats {
+    let total: usize = args.iter().map(|a| a.len()).sum();
+    let mut joined = Vec::with_capacity(total);
+    for a in args {
+        joined.extend_from_slice(a.as_bytes());
+    }
+    projectdocs_text::stats(&joined)
+}
+
+/// 解析命令行。
+///
+/// `args` 不含 argv[0]。
+pub fn parse<I>(args: I) -> Result<ParsedArgs, ArgError>
+where
+    I: IntoIterator<Item = OsString>,
+{
+    let mut startuptime = false;
+    let mut want_help = false;
+    let mut want_version = false;
+    let mut ignored: Vec<String> = Vec::new();
+
+    let mut iter = args.into_iter();
+    while let Some(raw) = iter.next() {
+        // 非 UTF-8 参数（Windows 上很常见的怪异路径）按「路径」处理而不是报错：
+        // 本阶段不打开文件，所以只需保留其存在性。
+        let arg = raw.to_string_lossy().into_owned();
+
+        if arg == "--" {
+            // `--` 之后一律是位置参数（路径）。
+            for rest in iter.by_ref() {
+                ignored.push(rest.to_string_lossy().into_owned());
+            }
+            break;
+        }
+
+        match arg.as_str() {
+            "-h" | "--help" | "help" => want_help = true,
+            "-V" | "--version" | "version" => want_version = true,
+            "--startuptime" => startuptime = true,
+            // SPEC §9.2 已认可、本阶段未实现：接受并忽略。
+            "--diff" | "--wait" | "--json" => {
+                // `--wait <文件>` 的取值在下一次迭代会作为位置参数被收进 ignored，无需特殊处理。
+                ignored.push(arg);
+            }
+            _ if arg.starts_with("--startuptime=") => {
+                // 与 `--startuptime` 等价。`=` 后面预留为将来可能的分级名，本阶段静默接受 ——
+                // 现在报错只会挡住将来加功能。
+                startuptime = true;
+            }
+            _ if arg.starts_with("--json=") => {
+                ignored.push(arg);
+            }
+            _ if is_known_with_value(&arg) => {
+                // `--diff=`/`--wait=` 形式
+                ignored.push(arg);
+            }
+            _ if arg.starts_with('-') && arg.len() > 1 => {
+                return Err(ArgError::Unknown(arg));
+            }
+            _ => ignored.push(arg),
+        }
+    }
+
+    // `--help` 优先于 `--version`：想先看用法的人不该只拿到一行版本号。
+    let action = if want_help {
+        Action::Help
+    } else if want_version {
+        Action::Version
+    } else {
+        Action::Ignored(ignored)
+    };
+
+    Ok(ParsedArgs {
+        action,
+        startuptime,
+    })
+}
+
+/// `--xxx=yyy` 形式的已知选项。
+fn is_known_with_value(arg: &str) -> bool {
+    matches!(
+        arg.split_once('=').map(|(k, _)| k),
+        Some("--diff") | Some("--wait") | Some("--json")
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(args: &[&str]) -> Result<ParsedArgs, ArgError> {
+        parse(args.iter().map(OsString::from))
+    }
+
+    #[test]
+    fn long_and_short_version() {
+        for a in ["--version", "-V", "version"] {
+            let got = p(&[a]).unwrap();
+            assert_eq!(got.action, Action::Version, "arg={a}");
+            assert!(!got.startuptime);
+        }
+    }
+
+    #[test]
+    fn long_and_short_help() {
+        for a in ["--help", "-h", "help"] {
+            assert_eq!(p(&[a]).unwrap().action, Action::Help, "arg={a}");
+        }
+    }
+
+    #[test]
+    fn startuptime_is_a_modifier_not_an_action() {
+        let got = p(&["--startuptime", "--version"]).unwrap();
+        assert!(got.startuptime);
+        assert_eq!(got.action, Action::Version);
+
+        let got = p(&["--startuptime=deep", "-V"]).unwrap();
+        assert!(got.startuptime, "--startuptime=deep 也应开启报告");
+        assert_eq!(got.action, Action::Version);
+    }
+
+    #[test]
+    fn help_wins_over_version() {
+        assert_eq!(p(&["--version", "--help"]).unwrap().action, Action::Help);
+        assert_eq!(p(&["--help", "--version"]).unwrap().action, Action::Help);
+    }
+
+    #[test]
+    fn paths_are_accepted_and_ignored() {
+        let got = p(&["a.txt"]).unwrap();
+        assert_eq!(got.action, Action::Ignored(vec!["a.txt".into()]));
+    }
+
+    #[test]
+    fn spec_options_are_accepted_and_ignored() {
+        let got = p(&["--diff", "a.txt", "b.txt"]).unwrap();
+        assert_eq!(
+            got.action,
+            Action::Ignored(vec!["--diff".into(), "a.txt".into(), "b.txt".into()])
+        );
+        assert!(!got.startuptime);
+    }
+
+    #[test]
+    fn double_dash_passes_everything_through() {
+        let got = p(&["--", "--version"]).unwrap();
+        assert_eq!(got.action, Action::Ignored(vec!["--version".into()]));
+    }
+
+    #[test]
+    fn unknown_option_is_an_error() {
+        assert_eq!(
+            p(&["--nope"]).unwrap_err(),
+            ArgError::Unknown("--nope".into())
+        );
+        assert_eq!(p(&["-x"]).unwrap_err(), ArgError::Unknown("-x".into()));
+        // 单独一个 `-` 是位置参数（传统上表示 stdin），不算未知选项。
+        assert_eq!(p(&["-"]).unwrap().action, Action::Ignored(vec!["-".into()]));
+    }
+
+    #[test]
+    fn empty_args_is_ignored_with_nothing() {
+        assert_eq!(p(&[]).unwrap().action, Action::Ignored(vec![]));
+    }
+}
