@@ -96,7 +96,11 @@ pub const MAX_PIECE_LEN: u64 = u32::MAX as u64;
 pub struct PieceTree {
     pieces: Vec<Piece>,
     /// `prefix[i] = Σ pieces[0..i].len`。长度 `pieces.len() + 1`。
-    prefix: Vec<u64>,
+    ///
+    /// `pub(crate)`：R4 的行索引要按片段边界切分扫描（一个 L1 区间可能横跨
+    /// 多个片段），而它只需要读这张表，不需要**改**片段序列 —— 所以放开可见性
+    /// 到 crate 内，而不是给 `PieceTree` 加一个只会被索引用到的公开方法。
+    pub(crate) prefix: Vec<u64>,
 }
 
 impl PieceTree {

@@ -13,7 +13,12 @@
 # 编辑器临时文件
 *.swp
 *~
-.dshindex
+
+# 行索引侧车（R4，SPEC §5.2）。SPEC 原文写 `.dshindex`，项目改名后统一 `.pdindex`；
+# 两者都忽略，因为老仓库里可能还留着前者。
+*.pdindex
+*.dshindex
+*.pdindex.tmp.*
 
 # 测试数据（体积大，按需生成）
 *.bin
@@ -28,4 +33,5 @@ desktop.ini
 # 本地配置
 .env
 *.local
+
 

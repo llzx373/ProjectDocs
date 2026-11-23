@@ -29,11 +29,11 @@ use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, LoadCursorW,
-    PostQuitMessage, RegisterClassW, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-    GWLP_WNDPROC, IDC_ARROW, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SW_SHOW, SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WM_QUIT, WNDCLASSW,
-    WS_OVERLAPPEDWINDOW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer,
+    LoadCursorW, PostQuitMessage, RegisterClassW, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, TranslateMessage, GWLP_WNDPROC, IDC_ARROW, MSG, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_SHOW, SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WM_QUIT,
+    WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 
 /// Win32 调用失败。
@@ -240,11 +240,63 @@ pub unsafe fn set_window_proc(hwnd: HWND, proc: WndProc) -> WndProc {
 /// 失效区域永远不消失，窗口会一直收到 `WM_PAINT` 而变成忙刷）。
 pub struct MessageLoop;
 
+/// 一个一次性/周期性定时器句柄（`Drop` 时 `KillTimer`）。
+///
+/// R4 的用途：索引在后台跑的那 100–300 ms 里，每 [`INDEX_POLL_MS`] 让主线程醒一次
+/// 去取结果。索引完成后立刻 `Drop` —— 所以「空闲时不烧 CPU」在这里是**可证明**的：
+/// 定时器只在 `Building` 状态下存在。
+pub struct Timer {
+    hwnd: HWND,
+    id: usize,
+}
+
+impl Timer {
+    /// 每 `interval_ms` 向 `hwnd` 投递一次 `WM_TIMER`。
+    pub fn every(hwnd: HWND, id: usize, interval_ms: u32) -> Option<Self> {
+        // SAFETY: hwnd 是本线程的窗口；回调传 None 表示「用 WM_TIMER 消息，
+        // 不用回调函数」——那是 Win32 的标准约定。
+        let ok = unsafe { SetTimer(Some(hwnd), id, interval_ms.max(1), None) };
+        (ok != 0).then_some(Self { hwnd, id })
+    }
+}
+
+impl Drop for Timer {
+    fn drop(&mut self) {
+        // SAFETY: 句柄与本结构一一对应，只在这里杀一次。
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), self.id);
+        }
+    }
+}
+
 impl MessageLoop {
     /// 跑标准消息循环，直到 `WM_QUIT`。
     ///
     /// 返回 `WM_QUIT` 的 `wParam`，即进程退出码。
     pub fn run() -> i32 {
+        Self::run_with_pump(|_| {})
+    }
+
+    /// 带**空闲检查点**的消息循环（R4）。
+    ///
+    /// `on_msg` 在每处理完一条消息之后被调用一次 —— 它就是「找到一个可以干点杂事、
+    /// 但绝不能阻塞的时机」。R4 用它检查后台索引是否完成，然后回填状态栏。
+    ///
+    /// # 为什么是「每条消息之后」而不是「定时器」或「另一个线程 PostMessage」
+    ///
+    /// - **定时器**（`SetTimer`）会在空闲的编辑器里每 16–100 ms 醒一次，白烧 CPU；
+    /// - **后台线程 `PostMessage`** 要传一个裸 `HWND` 给工作线程，而窗口可能在你
+    ///   投递的瞬间被销毁 —— 那是一次经典的 use-after-free；
+    /// - **每条消息之后检查**只在「用户/系统已经在动」的时候花一次原子读（几纳秒），
+    ///   完全空闲时一次都不花。索引在 300 ms 内就建完，而这段时间必然有消息
+    ///   （`WM_PAINT`、鼠标、输入法、甚至系统的 IME 状态通知）。
+    ///
+    /// 万一真的一条消息都没有，窗口在空闲时也就没有「需要看到行数」的紧迫性 ——
+    /// 用户一碰鼠标，状态栏就更新了。
+    pub fn run_with_pump<F>(mut on_msg: F) -> i32
+    where
+        F: FnMut(&MSG),
+    {
         let mut msg = MSG::default();
         loop {
             // SAFETY: msg 由本函数拥有；无窗口时 GetMessageW 也可以阻塞等待线程消息。
@@ -261,6 +313,7 @@ impl MessageLoop {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+            on_msg(&msg);
         }
         msg.wParam.0 as i32
     }

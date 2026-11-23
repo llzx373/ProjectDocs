@@ -272,6 +272,84 @@ impl Document {
     ) -> impl Iterator<Item = PieceRef> + '_ {
         self.pieces.chunks(start, end)
     }
+
+    /// 映射器（R4 的行索引要 `share()` 出 N 个独立读取器）。
+    #[inline]
+    pub fn map(&self) -> &SegmentedMap {
+        &self.map
+    }
+
+    /// 可变的映射器：侧车哈希要顺序读首 1 MiB（`read_at` 会换窗口，因此要 `&mut`）。
+    #[inline]
+    pub fn map_mut(&mut self) -> &mut SegmentedMap {
+        &mut self.map
+    }
+
+    /// 读一段**来源坐标**的字节（不跨片段拼装）。
+    ///
+    /// 与 [`read_range`](Self::read_range) 的区别：那个收的是**文档偏移**并且会把跨片段
+    /// 的字节拼进一个 `Vec`；本函数收的是**来源偏移**，只读 `[src, src+len)` 这一段，
+    /// 交给调用方自己决定怎么拼。
+    ///
+    /// # 为什么行索引需要它
+    ///
+    /// 索引按 [`original_runs`](Self::original_runs) 给出的连续区间流式扫描：一个
+    /// 64 MiB 的 L1 区间可能要分成好几段，每段几 MiB 地读。如果每段都走
+    /// `read_range`（内部 `reserve` + `resize` + `copy`），一次 1 GiB 的索引扫描
+    /// 就要多拷 1 GiB 的字节。
+    ///
+    /// 它**只读原文件来源**（`Source::Original`）：R4 的索引建立于打开之后、
+    /// 编辑生效之前，因此索引只对原文件负责（见 `index` 模块文档）。
+    pub fn source_read_at(&mut self, src: ByteOffset, dst: &mut [u8]) -> Result<usize, CoreError> {
+        let mut pos = src;
+        let mut done = 0usize;
+        while done < dst.len() {
+            let end = self.pieces.total_bytes();
+            if pos >= end {
+                break;
+            }
+            let want = (dst.len() - done).min(min_u32(end - pos) as usize);
+            let n = self.map.read_at(pos, &mut dst[done..done + want])?;
+            if n == 0 {
+                break;
+            }
+            done += n;
+            pos += n as u64;
+        }
+        Ok(done)
+    }
+
+    /// 建一个与本文档共享文件句柄与文件代际的独立映射器（并行索引用）。
+    ///
+    /// 见 [`SegmentedMap::share`]：每个线程一个，各自滑动窗口，互不干扰。
+    pub fn map_share(&self) -> crate::map::SegmentReader {
+        self.map.share()
+    }
+
+    /// 把 `[start, end)` 切成若干**按片段边界对齐**的连续字节区间：`(来源偏移, 长度)`。
+    ///
+    /// # 为什么索引需要它（而不是直接 `read_range`）
+    ///
+    /// [`Document::read_range`] 会把跨片段/跨窗口的字节**复制**进一个 `Vec`。
+    /// 对 64 MiB 的一个 L1 区间来说，那是一次 64 MiB 的分配 + 拷贝 —— 而索引只需要
+    /// 「顺序看到这段字节」，不需要它们在内存里连续。
+    ///
+    /// 本函数给出的是「原文件里的连续区间」，调用方可以对**每一段**各自流式读取
+    /// （配合 [`Document::source_read_at`]，每段几 MiB），分配量恒定。
+    ///
+    /// 片段表目前恒为 1 片（只读文档，见 [`PieceTree::open_whole`]），所以本函数
+    /// 现在总是返回 1 个区间；写成循环是为了 R2 的编辑生效后不必改索引。
+    pub fn original_runs(&self, start: ByteOffset, end: ByteOffset) -> Vec<(ByteOffset, u64)> {
+        let mut out = Vec::new();
+        for chunk in self.pieces.chunks(start, end) {
+            debug_assert_eq!(chunk.source, Source::Original, "索引只扫原文件片段");
+            if chunk.len == 0 {
+                continue;
+            }
+            out.push((chunk.offset, u64::from(chunk.len)));
+        }
+        out
+    }
 }
 
 #[cfg(test)]

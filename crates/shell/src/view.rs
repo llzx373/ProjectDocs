@@ -587,18 +587,33 @@ pub fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
 
-/// 拼状态栏：`<文件名> — <字节数> 字节 · 行 <top+1> · T1 <x> ms`。
+/// 拼状态栏：`<文件名> — <字节数> 字节 · 共 <n> 行 · T1 <x> ms`（R4）。
 ///
-/// R2 的格式是 `<文件名> — <字节数> 字节 · <档位> · T1 <x> ms`；R3 把「档位」换成
-/// 「行 <top+1>」—— 首屏渲染之后，用户能看到的第一个有意义的数字是**现在看的是第几行**。
-/// 高亮档位是 R5 的事（§8.2 的档位在 R3 还没有实际含义）。
-pub fn status_text(file_name: &str, bytes: u64, top_line: u64, t1_ms: u64) -> Vec<u16> {
-    let mut s = String::with_capacity(file_name.len() + 64);
+/// `lines` 是索引给出的行数段；`None` 表示「还不知道」（`--no-index` 或首帧时
+/// 索引尚未就绪）—— 此时整段省略，而不是显示 `0 行` 或 `? 行`。
+///
+/// R4 的格式演进：
+///
+/// | 阶段 | 状态栏 |
+/// |---|---|
+/// | R2 | `<名> — <字节> 字节 · <档位> · T1 <x> ms` |
+/// | R3 | `<名> — <字节> 字节 · 行 <top+1> · T1 <x> ms` |
+/// | **R4** | `<名> — <字节> 字节 · **共 <n> 行** · T1 <x> ms` |
+///
+/// 为什么 R4 把「行 1」换成「共 N 行」：R3 那个 `行 1` 只是「首屏顶行的行号」，
+/// 恒为 1，没有信息量。R4 有了索引之后，「共 N 行」才是用户真正想知道的数字 ——
+/// 也正是 SPEC §5.2 里 `≈ N 行` 那一条的落点。
+pub fn status_text(file_name: &str, bytes: u64, lines: Option<&str>, t1_ms: u64) -> Vec<u16> {
+    let mut s = String::with_capacity(file_name.len() + 80);
     s.push_str(file_name);
     s.push_str(" — ");
     push_grouped(&mut s, bytes);
-    s.push_str(" 字节 · 行 ");
-    s.push_str(&(top_line + 1).to_string());
+    s.push_str(" 字节");
+    if let Some(seg) = lines {
+        s.push_str(" · 共 ");
+        s.push_str(seg);
+        s.push_str(" 行");
+    }
     s.push_str(" · T1 ");
     s.push_str(&t1_ms.to_string());
     s.push_str(" ms");
@@ -623,15 +638,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn status_line_format_follows_r3_spec() {
-        let s = String::from_utf16(&status_text("s1g.bin", 1_073_741_824, 0, 57)).unwrap();
+    fn status_line_format_follows_r4_spec() {
+        // R4：`<名> — <字节> 字节 · 共 <n> 行 · T1 <x> ms`
+        let s = String::from_utf16(&status_text(
+            "s1g.bin",
+            1_073_741_824,
+            Some("8,947,849"),
+            57,
+        ))
+        .unwrap();
         assert!(s.starts_with("s1g.bin — "), "{s}");
         assert!(s.contains("1,073,741,824 字节"), "{s}");
-        assert!(s.contains("行 1"), "行号是 1 基：{s}");
+        assert!(s.contains("共 8,947,849 行"), "{s}");
         assert!(s.contains("T1 57 ms"), "{s}");
         assert!(s.contains('·'), "各段用 · 分隔：{s}");
-        let s = String::from_utf16(&status_text("a", 10, 41, 60)).unwrap();
-        assert!(s.contains("行 42"), "{s}");
+    }
+
+    #[test]
+    fn status_line_omits_the_line_segment_when_unknown() {
+        // `--no-index` 或索引未就绪：整段省略，不显示 `0 行` / `? 行`。
+        let s = String::from_utf16(&status_text("a.bin", 10, None, 60)).unwrap();
+        assert_eq!(s, "a.bin — 10 字节 · T1 60 ms");
+        assert!(!s.contains("行"));
+    }
+
+    #[test]
+    fn status_line_can_show_an_estimate() {
+        // 索引未完成时显示 `≈ N 行`（SPEC §5.2）。
+        let s = String::from_utf16(&status_text("a.bin", 10, Some("≈ 1234"), 60)).unwrap();
+        assert!(s.contains("共 ≈ 1234 行"), "{s}");
     }
 
     #[test]
@@ -641,7 +676,7 @@ mod tests {
             (1000, "1,000 字节"),
             (1_073_741_824, "1,073,741,824 字节"),
         ] {
-            let s = String::from_utf16(&status_text("a", v, 0, 60)).unwrap();
+            let s = String::from_utf16(&status_text("a", v, None, 60)).unwrap();
             assert!(s.contains(want), "{s}");
         }
     }

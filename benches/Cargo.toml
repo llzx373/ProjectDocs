@@ -27,6 +27,14 @@ path = "src/bin/open.rs"
 name = "startup"
 path = "src/bin/startup.rs"
 
+# `bw`：扫描吞吐与线程扩展性 —— SPEC §7.3「索引必须并行」的直接验证。
+[[bin]]
+name = "bw"
+path = "src/bin/bw.rs"
+
 [dependencies]
 projectdocs-core.workspace = true
 projectdocs-text.workspace = true
+# 基准要能指定线程数（SPEC §7.3 的加速比表就是这么测出来的）。
+rayon.workspace = true
+

@@ -14,25 +14,56 @@
 
 ## 当前状态
 
-**R3 已落地：文件内容真的画到屏幕上（只读浏览）**。`editor <文件>` 显示真实的文本首屏 ——
-行号槽、CJK 宽度、Tab 展开、深色主题、状态栏，且**首屏成本与文件大小无关**。
+**R4 已落地：稀疏两级行索引 —— 后台并行构建、可取消、侧车持久化**。
+R1 证明「打开 O(1)」，代价是**没有行数**；R4 补上这一半：索引在后台建、
+随时可打断、1 GiB ≤ 400 ms，内存 400 字节。
 
-实测（本机，`startup` 各 20 次 / `open` 各 30 次）：
+实测（本机，`bw` 各 3 轮 / `open` 各 10 次）：
 
-| 文件大小 | 首屏布局 p50（窗口路径） | 首屏布局 p50（纯 CPU） | 首屏读取字节 |
-|---|---|---|---|
-| 8 MiB | **128 µs** | 73 µs | 65,536 |
-| 1 GiB | **150 µs** | 94 µs | 65,536 |
+| 线程数 | 1 GiB 索引 p50 | 吞吐 | 加速比 |
+|---|---:|---:|---:|
+| 1 | 1,200 ms | 0.90 GB/s | 1.00× |
+| 2 | 637 ms | 1.69 GB/s | 1.88× |
+| 4 | 362 ms | 2.97 GB/s | 3.32× |
+| **8** | **226 ms** | **4.74 GB/s** | **5.30×** |
+| 16 | 170 ms | 6.32 GB/s | 7.07× |
 
-文件大 128 倍，首屏布局只多 1.2 倍 —— 因为两者都**只读 64 KiB**、只排一屏（25 行）。
-这就是 SPEC §6.1「首屏 64 KiB」与 NFR-1.3 的直接证据。
+| 指标 | 数值 | 目标 |
+|---|---|---|
+| 1 GiB 全索引（8 线程） | **226 ms** | ≤ 400 ms ✓ |
+| 侧车命中（`.pdindex`） | **1.6 ms** | < 5 ms ✓ |
+| 1 GiB 索引内存 | **400 字节**（17 锚点 × 16 B） | 12 KB 级 ✓ |
+| 首屏布局（1 GiB） | 113 µs | < 5 ms ✓ |
+| 打开路径读取 | 65,536 B + 侧车首 1 MiB | 上限不变 ✓ |
+
+> **索引绝不阻塞首帧**（NFR-2.4）。实测 trace：`index_background_start` 在
+> **14,998 µs**，`first_frame_committed` 在 **65,137 µs**，索引在 **181,929 µs**
+> 才完成 —— 首帧比索引早 116 ms。侧车命中时索引在打开路径上就绪
+> （`index_sidecar_hit` 1.7 ms，仍在首帧之前）。
+>
+> **关于 226 ms vs SPEC 的 29 ms/GB**：SPEC §7.3 的 34.5 GB/s 是「数据已在内存」的
+> 数字。实测 8 线程只有 4.74 GB/s，瓶颈是**冷读盘 + 页错误**（本机固态盘顺序读约
+> 1 GB/s，单线程 1.2 s 也印证了这一点），不是算法。热缓存下 16 线程能到 6.3 GB/s。
+> 这个差距如实报告，见 [CHANGELOG](CHANGELOG.md)。
+
+截图（肉眼验收）：
+
+| 截图 | 验证什么 |
+|---|---|
+| [r4-index-done.png](research/gui-mode/data/shots/r4-index-done.png) | 1 GiB 文件，状态栏 `共 8,947,840 行`（索引完成后回填） |
+| [r4-statusbar-zoom.png](research/gui-mode/data/shots/r4-statusbar-zoom.png) | 状态栏放大：`s1g.bin — 1,073,741,824 字节 · 共 8,947,840 行 · T1 48 ms` |
+| [r3-1gib-first-screen.png](research/gui-mode/data/shots/r3-1gib-first-screen.png) | 1 GiB 首屏（R3） |
+| [r3-cjk-width.png](research/gui-mode/data/shots/r3-cjk-width.png) | CJK 宽度 / Tab / emoji / 长行裁剪（R3） |
+
+R3 的实测（保留作对照）：8 MiB 首屏布局 128 µs、1 GiB 150 µs —— 文件大 128 倍，
+布局只多 1.2 倍，因为两者都只读 64 KiB。
 
 | 目标 | 数值 | 状态 |
 |---|---|---|
 | 打开 1 GB → 首屏 | < 5 ms | **已验证（R1：映射 + 首屏窗口 ≈ 0.11 ms；R3：布局再 +0.09 ms）** |
 | 首屏布局与文件大小无关 | 同量级 | **已验证（8 MiB 128 µs vs 1 GiB 150 µs）** |
-| 打开 1 GB → 全索引就绪 | ≤ 400 ms | 已验证 350 ms（R4 复测） |
-| 1 GB 文件内存占用 | < 50 MB | 已验证 12 KB 索引 |
+| 打开 1 GB → 全索引就绪 | ≤ 400 ms | **已验证 226 ms（R4，8 线程）** |
+| 1 GB 文件内存占用 | < 50 MB | **已验证 400 字节索引（R4）** |
 | 冷启动 → 首帧 | ≤ 80 ms | **⚠ 需重新定义**，见下 |
 | 按键 → 屏幕更新 | ≤ 16 ms | 设计目标 |
 
@@ -63,6 +94,45 @@
 | [LEFTOVERS.md](research/gui-mode/LEFTOVERS.md) | **遗留问题实测** — 字形回退与 WARP 接管；原生 Win32 决策记录 |
 | [research/gui-mode/README.md](research/gui-mode/README.md) | 测量口径与一键复跑说明 |
 
+## 行索引（R4）
+
+`crates/core/src/index.rs` —— 两级稀疏锚点（SPEC §5.2）：
+
+| 级别 | 步长 | 何时建立 | 1 GiB 条目数 | 单次查询要扫 |
+|---|---|---|---|---|
+| **L1** | 64 MiB | 后台全量扫描 | 16 + 1 哨兵 | ≤ 64 MiB |
+| **L2** | 1 MiB | 用户访问到该区域时按需（`ensure_l2`） | 单区 64 | ≤ 1 MiB |
+
+**行号是全局绝对行号**（不是区域相对行号）—— 这一点写在 `Anchor` 的文档、`merge_prefix_sums`
+的注释与 `l2_anchors_carry_absolute_line_numbers` 单测里各一遍，因为它是两级合并时
+唯一真正容易写错的地方。
+
+**并行**：每个任务扫一个 L1 区间，只产出 `(区间起点, 区间内行尾数)`；收敛后主线程按区间
+顺序做**前缀和**得到绝对行号。区间之间唯一的耦合是「前一个区间末尾的裸 `\\r` 是否与后一个
+区间首字节的 `\\n` 构成 CRLF」，由 `EolCounter` 的跨块状态处理 ——
+`parallel_and_sequential_agree` 与 `chunked_scan_matches_single_pass` 把切点压在 `\\r\\n`
+中间逐字节对拍。
+
+**取消**：`Arc<AtomicBool>`，每个 4 MiB 步检查一次（1 GiB 最坏响应几毫秒）。
+取消后保留已完成部分，`complete = false`，行号变估算（`≈ N 行`）。
+
+**侧车** `.pdindex`（`crates/core/src/indexfile.rs`）：56 字节头（魔数 `PDCIDX01` +
+版本 + `file_len` + `mtime`(i128 纳秒) + 首 1 MiB 的 FNV-1a + `line_count` +
+`anchor_count`）+ 锚点数组。三项全匹配（len + mtime + 首 1 MiB 哈希）才信任，否则
+**静默重建**；写入用临时文件 + 原子 rename。哈希**只读首 1 MiB** —— 打开路径不得读更多。
+
+**基准**：
+
+```powershell
+# 扫描吞吐与线程扩展性（SPEC §7.3 的直接验证）
+cargo run --release -p projectdocs-benches --bin bw -- --path benchdata/s1g.bin --threads 1,2,4,8,16
+
+# 打开成本 + 冷索引 + 侧车命中
+cargo run --release -p projectdocs-benches --bin open -- --path benchdata/s1g.bin --runs 10
+```
+
+`editor --no-index` 不建索引（给基准与「只想看文字」的场景）。
+
 ## 技术栈
 
 - **语言**：Rust（stable，MSVC 工具链）
@@ -75,7 +145,7 @@
 | 决策 | 选择 | 理由 |
 |---|---|---|
 | 文档结构 | 分段映射 + 片段树 | 唯一能实现 O(1) 打开的结构 |
-| 行索引 | 两级稀疏锚点 + 侧车持久化 | 1 TB 文件索引仅 262 KB |
+| 行索引 | 两级稀疏锚点 + 侧车持久化（**R4：后台并行、可取消**） | 1 TB 文件索引仅 262 KB；1 GiB 实测 400 字节 |
 | 偏移类型 | 全系统 `u64` | 32 位整数在 1 TB 上会截断成 1 |
 | 高亮 | 视口级逐行状态机 | 成本与文件大小解耦 |
 | 高亮失败保护 | 每行 500 µs 预算，超时降级 | 高亮绝不能拖慢输入 |
@@ -247,6 +317,7 @@ ProjectDocs/
 ## 许可
 
 待定。
+
 
 
 

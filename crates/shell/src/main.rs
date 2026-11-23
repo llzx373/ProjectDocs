@@ -34,6 +34,7 @@ use projectdocs_core::StartupTrace;
 mod app;
 mod args;
 mod cli;
+mod index_worker;
 mod open;
 mod target;
 #[cfg(windows)]
@@ -126,7 +127,14 @@ fn run(values: &[String], parsed: &args::ParsedArgs, trace: &mut StartupTrace) -
     let title = format!("ProjectDocs — {}", t.path);
     let layer = app::Layer::from_env();
 
-    match app::run_window(&title, layer, parsed.readonly, t.path, trace) {
+    match app::run_window(
+        &title,
+        layer,
+        parsed.readonly,
+        !parsed.no_index,
+        t.path,
+        trace,
+    ) {
         Ok(run) => {
             // `--startuptime`：在首帧提交**之后**写到 stderr，然后继续进消息循环。
             // 这是 R2 对 `--startuptime` 的新语义 —— 它不是退出前的总结，
@@ -151,7 +159,18 @@ fn run(values: &[String], parsed: &args::ParsedArgs, trace: &mut StartupTrace) -
             }
 
             // ── ⑧ 消息循环（SPEC §4「窗口与事件循环」）──────────────────
-            let code = projectdocs_platform::MessageLoop::run();
+            //
+            // R4：索引在后台跑。主线程在**消息循环的空闲点**检查它是否完成 ——
+            // 不轮询、不 sleep、不阻塞：`GetMessageW` 在等待输入时也让出 CPU。
+            // 完成时把行数回填状态栏，并且**只重绘状态栏那一条矩形**。
+            let mut run = run;
+            let code = projectdocs_platform::MessageLoop::run_with_pump(|_msg| {
+                // R4：`WM_TIMER` 只置了一个标志；真正的轮询在这里做（此时
+                // `run` 是本函数的局部变量，可以安全地可变借用）。
+                if app::take_index_timer_hit() {
+                    app::poll_index(run.hwnd, &mut run, trace);
+                }
+            });
             trace.mark("message_loop_exit");
             // 打开失败时窗口仍然显示（把原因写在正文区），但**退出码必须如实反映失败** ——
             // 否则脚本里 `editor 不存在的文件 && echo ok` 会骗人（SPEC §9.2 的退出码契约）。

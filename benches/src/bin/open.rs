@@ -25,7 +25,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use projectdocs_core::{
-    Document, OpenOptions, StartupTrace, FIRST_SCREEN_BYTES, TRACE_DOC_READY,
+    Document, IndexBuild, OpenOptions, StartupTrace, FIRST_SCREEN_BYTES, TRACE_DOC_READY,
     TRACE_FIRST_SCREEN_SCAN, TRACE_MAP_OPEN,
 };
 use projectdocs_text::TextView;
@@ -44,11 +44,14 @@ fn main() -> ExitCode {
 struct Args {
     path: String,
     runs: u32,
+    /// `--no-index`：跳过索引测量（R1/R3 的老口径，只看首屏）。
+    no_index: bool,
 }
 
 fn parse(args: &[String]) -> Result<Args, String> {
     let mut path = None;
     let mut runs = 10u32;
+    let mut no_index = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -66,6 +69,10 @@ fn parse(args: &[String]) -> Result<Args, String> {
                 }
                 i += 2;
             }
+            "--no-index" => {
+                no_index = true;
+                i += 1;
+            }
             "--help" | "-h" => {
                 print_help();
                 std::process::exit(0);
@@ -76,26 +83,30 @@ fn parse(args: &[String]) -> Result<Args, String> {
     Ok(Args {
         path: path.ok_or("缺少 --path")?,
         runs,
+        no_index,
     })
 }
 
 fn print_help() {
     println!(
         "\
-open — 打开成本分解（映射 / 首屏 / 总计）
+open — 打开成本分解（映射 / 首屏 / 索引）
 
 用法：
-  open --path <文件> [--runs <N>]
+  open --path <文件> [--runs <N>] [--no-index]
 
 选项：
   --path <文件>   要打开的文件
   --runs <N>      重复次数，默认 10
+  --no-index      不测索引（R1/R3 的老口径）
 
 输出：一行 JSON 到 stdout
   {{\"probe\":\"open\",\"file_bytes\":N,\"runs\":N,
     \"map_us_p50\":..,\"map_us_min\":..,
     \"first_screen_us_p50\":..,
-    \"total_us_p50\":..,\"total_us_min\":..}}"
+    \"total_us_p50\":..,\"total_us_min\":..,
+    \"index_us_p50\":..,\"index_us_warm_p50\":..,
+    \"index_anchors\":..,\"index_bytes\":..,\"sidecar\":..}}"
     );
 }
 
@@ -142,13 +153,35 @@ fn run(args: &[String]) -> Result<(), String> {
     let rows: Vec<u64> = samples.iter().map(|s| s.rows as u64).collect();
     let lines: Vec<u64> = samples.iter().map(|s| s.scanned_lines).collect();
 
+    // ── R4：索引耗时（冷 = 无侧车；热 = 侧车命中）───────────────────────
+    //
+    // 冷与热是两个**不同的问题**：
+    //   `index_us_p50`       建一次索引要多久（后台扫描，SPEC §6.1 步骤 7）
+    //   `index_us_warm_p50`  侧车命中要多久（打开路径上真正会走的那条）
+    // 所以分两个字段报，不相加、不取平均。
+    let mut index_cold = 0u64;
+    let mut index_warm = 0u64;
+    let mut index_anchors = 0usize;
+    let mut index_bytes = 0usize;
+    let mut sidecar = "skipped";
+    if !a.no_index {
+        let ic = measure_index(path, &samples).map_err(|e| format!("索引测量失败: {e}"))?;
+        index_cold = ic.cold_us;
+        index_warm = ic.warm_us;
+        index_anchors = ic.anchors;
+        index_bytes = ic.bytes;
+        sidecar = ic.sidecar;
+    }
+
     // 一行 JSON 到 stdout。
     println!(
         concat!(
             "{{\"probe\":\"open\",\"file_bytes\":{},\"runs\":{},\"read_bytes\":{},",
             "\"map_us_p50\":{},\"map_us_min\":{},",
             "\"first_screen_us_p50\":{},\"layout_us_p50\":{},\"layout_us_min\":{},\"layout_us_p90\":{},",
-            "\"rows_p50\":{},\"scanned_lines_p50\":{},\"total_us_p50\":{},\"total_us_min\":{}}}"
+            "\"rows_p50\":{},\"scanned_lines_p50\":{},\"total_us_p50\":{},\"total_us_min\":{},",
+            "\"index_us_p50\":{},\"index_us_warm_p50\":{},",
+            "\"index_anchors\":{},\"index_bytes\":{},\"sidecar\":\"{}\"}}"
         ),
         file_bytes,
         a.runs,
@@ -163,8 +196,81 @@ fn run(args: &[String]) -> Result<(), String> {
         percentile(&lines, 50),
         percentile(&total_us, 50),
         min(&total_us),
+        index_cold,
+        index_warm,
+        index_anchors,
+        index_bytes,
+        sidecar,
     );
     Ok(())
+}
+
+/// 索引测量的结果。
+struct IndexMeasurement {
+    /// 冷索引耗时（µs）：删掉侧车后建一次。
+    cold_us: u64,
+    /// 侧车命中的加载耗时（µs）。
+    warm_us: u64,
+    /// L1 锚点数。
+    anchors: usize,
+    /// 索引内存占用（字节，`size_of` 精确算）。
+    bytes: usize,
+    /// 侧车状态（`saved` / `write_failed`）。
+    sidecar: &'static str,
+}
+
+/// 测「冷索引」与「侧车命中」。
+///
+/// # 为什么冷的只测一次
+///
+/// 冷索引要真的扫完整个文件（1 GiB 约 300 ms）。测 10 次就是 3 秒，而且**第一次之后
+/// 页缓存已经热了**，后面 9 次测的是内存带宽而不是「打开一个文件」的现实。
+/// 所以冷只取一次、如实报告；热（侧车）是微秒级，取 `runs` 次的中位数才有意义。
+fn measure_index(path: &Path, samples: &[Sample]) -> Result<IndexMeasurement, String> {
+    let sidecar = projectdocs_core::indexfile::sidecar_path(path);
+    // 保证从「无侧车」开始。
+    let _ = std::fs::remove_file(&sidecar);
+
+    // ── 冷 ────────────────────────────────────────────────────────────
+    let mut doc = Document::open(path).map_err(|e| e.to_string())?;
+    let build = IndexBuild::new();
+    let t0 = Instant::now();
+    let idx = build.build(&mut doc, None).map_err(|e| e.to_string())?;
+    let cold_us = t0.elapsed().as_micros() as u64;
+    if !idx.is_complete() {
+        return Err("索引没有完成（不应发生：没有取消）".into());
+    }
+    let anchors = idx.anchor_count();
+    let bytes = idx.memory_bytes();
+
+    // 写侧车（下次打开就能命中）。
+    let hash =
+        projectdocs_core::indexfile::first_mib_hash(doc.map_mut()).map_err(|e| e.to_string())?;
+    let wrote = projectdocs_core::indexfile::save(path, &idx, hash).map_err(|e| e.to_string())?;
+    drop(doc);
+
+    // ── 热：侧车命中 ──────────────────────────────────────────────────
+    // 与打开路径完全一致：开映射 → 读侧车头 → 三项信任判断（含首 1 MiB 哈希）。
+    let mut warm = Vec::with_capacity(samples.len());
+    for _ in 0..samples.len().max(1) {
+        let mut map =
+            projectdocs_core::SegmentedMap::open(path, None).map_err(|e| e.to_string())?;
+        let t0 = Instant::now();
+        let loaded =
+            projectdocs_core::indexfile::load(path, &mut map).map_err(|e| e.to_string())?;
+        warm.push(t0.elapsed().as_micros() as u64);
+        if !loaded.trust.is_trusted() {
+            return Err(format!("侧车未被信任：{:?}", loaded.trust));
+        }
+    }
+
+    Ok(IndexMeasurement {
+        cold_us,
+        warm_us: percentile(&warm, 50),
+        anchors,
+        bytes,
+        sidecar: if wrote { "saved" } else { "write_failed" },
+    })
 }
 
 /// 一次干净的「打开 + 首屏布局」：新 Document → 借 64 KiB → 切行 + 排版一屏。
@@ -283,6 +389,8 @@ mod tests {
         assert!(parse(&s(&["--path", "a", "--runs", "0"])).is_err());
         assert!(parse(&s(&["--path", "a", "--runs", "x"])).is_err());
         assert_eq!(parse(&s(&["--path", "a"])).unwrap().runs, 10);
+        assert!(!parse(&s(&["--path", "a"])).unwrap().no_index);
+        assert!(parse(&s(&["--path", "a", "--no-index"])).unwrap().no_index);
         assert_eq!(parse(&s(&["--path", "a", "--runs", "3"])).unwrap().runs, 3);
     }
 }

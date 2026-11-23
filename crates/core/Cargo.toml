@@ -1,6 +1,6 @@
 [package]
 name = "projectdocs-core"
-description = "ProjectDocs 基础设施：分段映射、片段树、文档打开、偏移类型、启动耗时追踪"
+description = "ProjectDocs 基础设施：分段映射、片段树、文档打开、稀疏行索引、偏移类型、启动耗时追踪"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,3 +8,7 @@ license.workspace = true
 
 [dependencies]
 memmap2.workspace = true
+
+# 后台并行建行索引（R4，SPEC §7.3）。**只有本 crate 用**：`text` 依赖 core，
+# 若让 `text` 也拿到 rayon，就会出现「谁是并行扫描的唯一实现」的第二种答案。
+rayon.workspace = true

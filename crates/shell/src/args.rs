@@ -38,6 +38,10 @@ pub struct ParsedArgs {
     pub startuptime: bool,
     /// `--readonly`：以只读方式打开（R6 才真正生效，本阶段仅记录并传给 core）。
     pub readonly: bool,
+    /// `--no-index`：不建行索引（给基准与「只想看文字」的场景）。
+    ///
+    /// 打开路径上少了「读侧车」与「起后台线程」两件事，因此状态栏永远不显示行数。
+    pub no_index: bool,
     /// `--quit-after-first-frame`（隐藏）：首帧提交后立即退出，供基准重复测 T1。
     pub quit_after_first_frame: bool,
 }
@@ -80,6 +84,7 @@ where
 {
     let mut startuptime = false;
     let mut readonly = false;
+    let mut no_index = false;
     let mut quit_after_first_frame = false;
     let mut want_help = false;
     let mut want_version = false;
@@ -104,6 +109,8 @@ where
             "-V" | "--version" | "version" => want_version = true,
             "--startuptime" => startuptime = true,
             "--readonly" => readonly = true,
+            // R4：不建行索引。打开路径因此不做侧车读取、不起后台线程。
+            "--no-index" => no_index = true,
             // 隐藏选项（刻意不进 --help，见 main.rs 的说明）：给基准重复测 T1 用。
             "--quit-after-first-frame" => quit_after_first_frame = true,
             // SPEC §9.2 已认可、本阶段未实现：接受并忽略。
@@ -143,6 +150,7 @@ where
         action,
         startuptime,
         readonly,
+        no_index,
         quit_after_first_frame,
     })
 }
@@ -243,5 +251,17 @@ mod tests {
         // 与 --startuptime 可共存
         let got = p(&["--startuptime", "--readonly", "a.txt"]).unwrap();
         assert!(got.startuptime && got.readonly);
+    }
+
+    #[test]
+    fn no_index_is_a_modifier() {
+        // `--no-index` 是 R4 的「不建索引」开关（给基准与只想看文字的场景）。
+        assert!(!p(&["a.txt"]).unwrap().no_index, "默认建索引");
+        let got = p(&["--no-index", "a.txt"]).unwrap();
+        assert!(got.no_index);
+        assert_eq!(got.action, Action::Ignored(vec!["a.txt".into()]));
+        // 与其它修饰符可共存
+        let got = p(&["--no-index", "--readonly", "--startuptime", "a.txt"]).unwrap();
+        assert!(got.no_index && got.readonly && got.startuptime);
     }
 }

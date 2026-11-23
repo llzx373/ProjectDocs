@@ -35,6 +35,7 @@
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use memmap2::Mmap;
@@ -109,7 +110,10 @@ impl Window {
 /// 预取在读取越过「活动窗口最后 1/8」时触发 —— 一次 `mmap` 只花几微秒，
 /// 却把「滚到窗口边界卡一下」从常态变成例外。
 pub struct SegmentedMap {
-    file: File,
+    /// 文件句柄。`Arc` 而不是裸 `File`：R4 的并行索引需要把只读映射借给多个线程，
+    /// 而 `File` 在 Windows 上复用同一个内核文件对象才能让 `memmap2` 的
+    /// 「偏移 → 映射」语义保持一致（见 [`SegmentedMap::share`]）。
+    file: Arc<File>,
     path: PathBuf,
     /// 建立映射时记录的大小（NFR-2.3）。
     len: u64,
@@ -170,7 +174,7 @@ impl SegmentedMap {
         let mtime = mtime_nanos(&meta);
 
         let mut map = Self {
-            file,
+            file: Arc::new(file),
             path: path.to_path_buf(),
             len,
             mtime,
@@ -209,6 +213,48 @@ impl SegmentedMap {
     /// 活动窗口的 `(起点, 长度)`，诊断与测试用。
     pub fn active_window(&self) -> Option<(u64, u64)> {
         self.active.as_ref().map(|w| (w.start, w.len))
+    }
+
+    /// 建立映射时记录的修改时间（纳秒，自 UNIX epoch）；`None` 表示文件系统不提供。
+    ///
+    /// R4 的侧车索引要拿它做信任条件（SPEC §5.2：`(大小, 修改时间, 首 1 MiB 哈希)`
+    /// 三者全匹配）。**必须与映射用的是同一次 `stat`** —— 重新 `stat` 一次再比对，
+    /// 等于在「打开」和「写侧车」之间开了一个文件可能被改动的窗口。
+    #[inline]
+    pub fn mtime_nanos(&self) -> Option<i128> {
+        self.mtime
+    }
+
+    /// 建一个**与 `self` 共享同一个文件句柄与文件代际**的只读映射器。
+    ///
+    /// # 为什么并行索引需要它
+    ///
+    /// 一个 `SegmentedMap` 是「一个活动窗口 + 一个预取窗口 + 内部可变状态」，
+    /// 天生不是给多线程同时读的。但索引扫描的并行单位是「一个 64 MiB 的 L1 区间」——
+    /// 每个线程会从**完全不同的偏移**开始读，如果共用同一个映射器，
+    /// 换窗口的 `&mut` 会互相把对方的窗口换掉（既错又慢）。
+    ///
+    /// 所以每个线程拿一个**自己的**映射器，但：
+    ///
+    /// - 共享同一个 `File`（`Arc`）：Windows 上重复 `CreateFile` 会拿到不同的文件对象，
+    ///   文件在两次打开之间被替换时会出现「同一份文档的两个版本」；共享句柄杜绝这一点。
+    /// - 共享 `len` / `mtime`：即共享**文件代际**。任一线程察觉到变化，
+    ///   返回的都是同一个 [`CoreError::FileChanged`]，不会有一半区块读到新内容。
+    ///
+    /// 返回的映射器**还没有建立任何窗口**（`active == None`），第一次
+    /// [`SegmentReader::read_at`] 才映射 —— 因此这个调用本身的成本是几次 `Arc::clone`。
+    pub fn share(&self) -> SegmentReader {
+        SegmentReader {
+            map: Self {
+                file: Arc::clone(&self.file),
+                path: self.path.clone(),
+                len: self.len,
+                mtime: self.mtime,
+                window_size: self.window_size,
+                active: None,
+                prefetch: None,
+            },
+        }
     }
 
     /// 预取窗口的 `(起点, 长度)`，诊断与测试用。
@@ -440,7 +486,7 @@ impl SegmentedMap {
             memmap2::MmapOptions::new()
                 .offset(start)
                 .len(len as usize)
-                .map(&self.file)
+                .map(&*self.file)
                 .map_err(|e| io_err(&self.path, e))?
         };
         Ok(Window {
@@ -449,6 +495,69 @@ impl SegmentedMap {
             at_end,
             map,
         })
+    }
+}
+
+/// 一个**独立**的只读映射器，与创建它的 [`SegmentedMap`] 共享文件句柄与文件代际。
+///
+/// 存在的唯一理由是 R4 的并行索引：N 个线程各持一个，各自从不同偏移滑动窗口，
+/// 互不干扰（见 [`SegmentedMap::share`]）。
+///
+/// # 为什么它是 `Send` 但**不是** `Sync`
+///
+/// 内部窗口是「活动 + 预取 + 内部可变」，跨线程共享必然出错（`read_at` 收 `&mut self`，
+/// 编译器已经挡住了）。而「一个线程一个」正是并行的用法，所以只要 `Send` 就够。
+///
+/// 它**只**提供顺序读接口，没有 `slice`：借出一个跨越窗口的切片需要「窗口不被换出」的
+/// 生命周期，那与「自己换窗口」的灵活性冲突，而索引扫描不需要零拷贝借用。
+pub struct SegmentReader {
+    map: SegmentedMap,
+}
+
+impl SegmentReader {
+    /// 文件大小（与父映射器一致）。
+    #[inline]
+    pub fn len(&self) -> u64 {
+        self.map.len()
+    }
+
+    /// 文件是否为空。
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    /// 把 `[offset, offset + dst.len())` 读进 `dst`，返回实际读到的字节数。
+    ///
+    /// 语义与 [`SegmentedMap::read_at`] 完全一致（按文件尾裁剪、读不满不报错），
+    /// 因为内部就是同一个实现 —— 这里只是换了个能在别的线程上持有的门面。
+    #[inline]
+    pub fn read_at(&mut self, offset: ByteOffset, dst: &mut [u8]) -> Result<usize, CoreError> {
+        self.map.read_at(offset, dst)
+    }
+
+    /// 再建一个独立的映射器（与 `self` 共享文件句柄与文件代际）。
+    ///
+    /// 后台索引线程已经持有 *一个* [`SegmentReader`]（它不能拿 `Document`），
+    /// 而 rayon 的每个工作线程还要各要一个 —— 这个方法就是那一步：
+    /// 几次 `Arc::clone` + 一次 `PathBuf` 拷贝，没有任何系统调用。
+    pub fn share(&self) -> SegmentReader {
+        self.map.share()
+    }
+
+    /// 活动窗口的 `(起点, 长度)`，诊断与测试用。
+    #[inline]
+    pub fn active_window(&self) -> Option<(u64, u64)> {
+        self.map.active_window()
+    }
+}
+
+impl std::fmt::Debug for SegmentReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SegmentReader")
+            .field("len", &self.map.len)
+            .field("window", &self.map.active_window())
+            .finish()
     }
 }
 

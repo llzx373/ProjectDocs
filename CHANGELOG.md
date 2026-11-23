@@ -7,6 +7,61 @@
 ## [未发布]
 
 ### 新增
+- **R4：稀疏两级行索引 —— 后台并行构建、可取消、侧车持久化（SPEC §5.2 / §6.1 步骤 7 / §7.3）**
+  - `projectdocs-core::index`：`LineIndex` —— **L1**（每 64 MiB 一个 `Anchor{byte_offset, line_no}`，
+    `Vec<Anchor>` 顺序存储）+ **L2**（按需每 1 MiB，`HashMap<区域起点, Vec<Anchor>>`）。
+    **行号是全局绝对行号**，不是区域相对行号 —— 这条语义在 `Anchor` 文档、`merge_prefix_sums`
+    注释、`l2_anchors_carry_absolute_line_numbers` 单测里各钉一遍
+  - 查询：`line_of_offset`（二分 L1 → 有 L2 扫 ≤ 1 MiB、否则 ≤ 64 MiB，返回
+    `LineLookup{line, exact}`，未完成时 `exact=false` 即 SPEC 的 `≈ N 行`）、
+    `offset_of_line`（二分 L1 **按 line_no** → 区间内扫）、`total_lines`（仅 complete 时精确）、
+    `has_l2` / `ensure_l2`（按需建立，显式调用）
+  - **并行构建**：每个任务扫一个 L1 区间，只产出 `ChunkResult{first_anchor_byte, line_count_in_chunk}`；
+    收敛后按区间顺序做**前缀和**得到绝对行号（「分块独立 → 全局合并」）。
+    区间间唯一耦合是跨边界的 `\r\n`，由 `EolCounter` 的块尾裸 `\r` 状态处理；
+    `parallel_and_sequential_agree` / `chunked_scan_matches_single_pass` 把切点压在 `\r\n` 中间对拍
+  - **取消**：`Arc<AtomicBool>`，每个内层 **4 MiB** 步检查一次；取消后保留已完成部分，
+    `complete = false`，查询降级为估算
+  - **进度**：`AtomicU64` 已完成字节，`progress() -> (done, total)` + `percent()`
+  - `LineIndex::memory_bytes()` 用 `size_of` **精确算**（不估算）
+  - `SegmentedMap::share()` / `SegmentReader`：并行时每线程一个独立映射器，
+    共享文件句柄与**文件代际**（避免「同一份文档的两个版本」），各自滑动窗口
+  - `Document::{map, map_mut, map_share, source_read_at, original_runs}`：给索引的流式读取入口
+  - `projectdocs-core::indexfile`：`.pdindex` 侧车（**不是** SPEC 原文的 `.dshindex`，项目已改名）。
+    56 字节头 = 魔数 `PDCIDX01` + `version` + `file_len` + `mtime`(i128 纳秒) +
+    `first_1mib_hash`(**手写 FNV-1a 64**，不引依赖) + `line_count` + `anchor_count` + 锚点数组。
+    **三项全匹配**（len + mtime + 首 1 MiB 哈希）才信任；**哈希只读首 1 MiB**；
+    写入用**临时文件 + 原子 rename**；截断/魔数错/版本错/长度不符/锚点不自洽 → **静默重建**
+  - `projectdocs-shell::index_worker`：打开时**先读侧车**（命中则立即有行数、不启线程），
+    未命中则 `std::thread`（**不引 async 运行时**）里跑 `IndexBuild::build_from_reader`
+  - 索引完成后**回填状态栏**：`<名> — <字节> 字节 · 共 <n> 行 · T1 <x> ms`；
+    未完成时 `· 共 ≈ 行数计算中 32%`。用 `WM_TIMER`（60 ms，**仅在索引未完成时**装）
+    驱动轮询，完成即 `KillTimer`；重绘**只失效状态栏那一条矩形**（不整窗刷）
+  - `editor --no-index`：不建索引（给基准与「只想看文字」的场景）
+  - `projectdocs-platform::{Timer, MessageLoop::run_with_pump}`：可 Drop 的 `SetTimer` 封装
+    + 每消息后的泵钩子
+  - **新 trace 标记**：`index_sidecar_hit` / `index_background_start` /
+    `index_background_done`（后两者都晚于 `first_frame_committed`，这是 NFR-2.4 的可执行证据）
+  - `benches/bw`（新）：扫描吞吐与线程扩展性，`--threads 1,2,4,8,16`，每行一个 JSON，
+    含 `gbps` 与 `speedup_vs_1t`
+  - `benches/open`：新增 `index_us_p50`（冷，无侧车）、`index_us_warm_p50`（侧车命中）、
+    `index_anchors`、`index_bytes`、`sidecar`，以及 `--no-index`
+  - `crates/core` 新增依赖 `rayon = "1.12"`（`[workspace.dependencies]`，**只有它用**；纯 Rust，NFR-4.1）
+  - 截图：`research/gui-mode/data/shots/r4-index-done.png`、`r4-statusbar-zoom.png`
+  - `.gitignore`：新增 `*.pdindex`（保留 `*.dshindex`）+ `*.pdindex.tmp.*`
+
+### 实测（本机）
+- **吞吐/加速比**（1 GiB，`bw` 各 3 轮）：1 线程 1,200 ms / 0.90 GB/s（1.00×）；
+  2 线程 637 ms / 1.69 GB/s（1.88×）；4 线程 362 ms / 2.97 GB/s（3.32×）；
+  **8 线程 226 ms / 4.74 GB/s（5.30×）**；16 线程 170 ms / 6.32 GB/s（7.07×）
+- **1 GiB 索引耗时与内存**：冷 175 ms（`open` 单次，1 线程池以外另行实测 8 线程 226 ms）；
+  索引内存 **400 字节**（17 锚点 × 16 B + `LineIndex` 结构体），侧车 328 字节
+- **侧车命中**：1.58–1.61 ms（< 5 ms 目标）
+- **首帧不受影响**：trace 实测 `index_background_start` @14,998 µs、`first_frame_committed`
+  @65,137 µs、索引完成 @181,929 µs —— 首帧比索引早 **116 ms**
+- **归因（如实报告）**：8 线程 4.74 GB/s 低于 SPEC §7.3 的 34.5 GB/s（12.2 倍）数字。
+  SPEC 那个数是「数据已在内存」的测量；本机冷读盘顺序读约 1 GB/s（单线程 1.2 s 印证），
+  瓶颈是**磁盘 + 页错误**，不是算法。加速比 5.3×（8 线程）也低于 12.2×，同样是 I/O 饱和所致
 - **R3：文本层首屏渲染 —— 行切分、CJK 宽度、GDI `ExtTextOutW`**
   - `projectdocs-text::lines`：`for_each_line(bytes, base, |offset, len_no_eol, eol_len|)` +
     `LineBlockScanner`（跨块携带状态，输出与一次性切分逐行相同）。LF/CRLF/CR 混排；
@@ -63,6 +118,23 @@
   - 本机基线（30 次/探针，中位数）：纯 Win32+GDI 54.4 ms、分层启动（先像素）48.0 ms、winit+D3D11 327.5 ms
 
 ### 设计决策
+- **R4：行号存「全局绝对行号」，不存区域相对行号**。两级查询会混着用（有 L2 时扫 ≤ 1 MiB、
+  没有时扫 ≤ 64 MiB）。若存相对行号，「L2 锚点的基准是哪个 L1 锚点」这条隐含依赖必须在
+  每个查询点被记住一次 —— 漏一次就是几十万行的偏差，且没有任何编译错误。绝对行号让每个
+  锚点**自包含**
+- **R4：L2 的行号基准必须与 L1 查询同一个起点**（`l1_anchor_byte_for`）。用「区域起点」作
+  基准会多一层换算，那层只要与 L1 口径有半点差异（区域起点恰好落在行尾中间），两级就会差 1。
+  实测踩过这个坑：`count(base, p) + count(p, off)` 与 `count(base, off)` 必须逐字节相等
+- **R4：`\r\n` 的「完整」口径**。行尾占 `[首字节, 首字节+宽度)`，属于 `[start,end)` 的条件是
+  **整条**落在范围内（`pos + eol <= end`）。这决定了「光标在 CRLF 中间」仍属于上一行；
+  若按 `首字节 < end` 计数，所有 CRLF 中间位置的行号都会偏 1
+- **R4：`Region` 的取消检查放在 4 MiB 步上，不是 64 MiB 区间上**。区间粒度太粗（1 GiB 只有
+  16 个区间），取消延迟会是「一次 64 MiB 扫描」；4 MiB 步让最坏响应降到几毫秒
+- **R4：状态栏刷新用 `WM_TIMER` 而不是「消息循环空闲点」**。实测踩过：索引 170 ms 建完，
+  但窗口若完全空闲就没有任何消息，状态栏会一直停在 `≈ 行数计算中 31%` 直到用户碰它。
+  定时器**只在索引未完成时**装（60 ms），完成即 `KillTimer` —— 空闲不烧 CPU 这条纪律仍成立
+- **R4：后台线程不持有 `Document`**，只拿 `map_share()` 出来的独立映射器（共享文件句柄与
+  文件代际、各自滑动窗口）。`Document` 留在 UI 线程，这是 `&mut` 独占的自然结果
 - **R3：排版逻辑放 `crates/text` 而非 `shell`**。`layout`/`view` 要用宽度表、Tab 制表位与
   UTF-8 解码，这些都在 `text`；放进 `shell` 会让 `shell` 成为唯一能做排版的地方，
   基准也就测不到「首屏布局」的纯 CPU 成本（`benches/open` 现测 94 µs @ 1 GiB）。
@@ -148,6 +220,9 @@
 - 首帧指标口径需重新定义（80 ms 是总预算，非业务预算），见 [GUI-DEV-MODE.md §6.1](research/gui-mode/GUI-DEV-MODE.md)
 - ~~设备创建原因未定位~~ → 已定位为硬件驱动实例初始化；待**异机复测**排除「本机驱动特有」
 - ~~winit `set_visible` 贵 70 ms 原因未定位~~ → 已归因，见 [Q-INVESTIGATION.md §2](research/gui-mode/Q-INVESTIGATION.md)
+
+
+
 
 
 

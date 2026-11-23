@@ -48,15 +48,20 @@
 
 use std::sync::Mutex;
 
-use projectdocs_core::{Document, OpenOptions, StartupTrace};
+use std::sync::atomic::AtomicBool;
+
+use projectdocs_core::{Document, LineIndex, OpenOptions, StartupTrace};
+use projectdocs_platform::Timer;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, InvalidateRect, UpdateWindow, HDC, PAINTSTRUCT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, GetClientRect, PostQuitMessage, WM_CLOSE, WM_DESTROY, WM_PAINT, WM_SIZE,
+    WM_TIMER,
 };
 
+use crate::index_worker::{self, InitialIndex};
 use crate::open;
 use crate::view::{self, Frame, FrameStats};
 use projectdocs_text::{RenderedRow, TextView};
@@ -144,6 +149,11 @@ pub struct OpenResult {
     /// R3 没有任何代码 `match` 这个字段，**必须持有**：它的价值在 Drop 时机。
     #[allow(dead_code)]
     pub doc: Option<Document>,
+    /// **R4**：行索引状态（`--no-index` / 侧车命中 / 后台在建）。
+    ///
+    /// 它**不是**在打开路径上等出来的：`Disabled` 与 `Ready` 都不花时间，
+    /// `Building` 只是「后台已经在跑」的标记。所以首帧不受它影响（NFR-2.4）。
+    pub index: IndexState,
 }
 
 impl OpenResult {
@@ -164,6 +174,7 @@ impl OpenResult {
             view: TextView::new(),
             layout_us: 0,
             doc: None,
+            index: IndexState::Disabled,
         }
     }
 }
@@ -175,10 +186,27 @@ impl OpenResult {
 ///
 /// 失败时窗口仍然要显示（把原因写在正文区）—— 这是「双击一个不存在的文件」时
 /// 用户唯一能得到的反馈。
+/// [`open_file_indexed`] 的简写：建索引（缺省行为）。
+#[cfg(test)]
 pub fn open_file(
     path: &str,
     readonly: bool,
     visible_rows: usize,
+    trace: &mut StartupTrace,
+) -> OpenResult {
+    open_file_indexed(path, readonly, visible_rows, true, trace)
+}
+
+/// [`open_file`] 的完整版本：`index_enabled == false` 时等价于 `--no-index`。
+///
+/// 索引初始化放在**首屏布局之后、返回之前**：它只读侧车头（≤ 56 字节 + 锚点）
+/// 与首 1 MiB，命中就立刻有行数；未命中则起后台线程，**立即返回**。
+/// 两者都不阻塞首帧（NFR-2.4）。
+pub fn open_file_indexed(
+    path: &str,
+    readonly: bool,
+    visible_rows: usize,
+    index_enabled: bool,
     trace: &mut StartupTrace,
 ) -> OpenResult {
     let file_name = std::path::Path::new(path)
@@ -210,6 +238,15 @@ pub fn open_file(
         )
         .unwrap_or(0);
 
+    // ── R4：行索引（侧车命中 / 后台在建 / 不建）──────────────────────
+    // **这一步不等待任何后台工作**：`init` 要么命中侧车（微秒级读），
+    // 要么起一个线程就走。它必须在首帧之前完成，但它的成本与首帧无关。
+    let index = match index_worker::init(&mut doc, index_enabled, trace) {
+        InitialIndex::Ready(idx) => IndexState::Ready(idx),
+        InitialIndex::Background(b) => IndexState::Building(b),
+        InitialIndex::Disabled => IndexState::Disabled,
+    };
+
     OpenResult {
         tier: decide_tier(report.file_bytes),
         report,
@@ -218,6 +255,7 @@ pub fn open_file(
         view,
         layout_us,
         doc: Some(doc),
+        index,
     }
 }
 
@@ -248,6 +286,48 @@ pub fn decide_tier(bytes: u64) -> &'static str {
 // `WndProc` 是裸函数指针，拿不到环境，所以状态只能放全局。窗口只在主线程创建与绘制，
 // 访问天然串行；用 `Mutex` 只是为了让「可变」合法（`static mut` 在 Rust 里不安全）。
 
+/// 当前索引状态（R4）。
+///
+/// | 状态 | 状态栏行数段 | 何时重画状态栏 |
+/// |---|---|---|
+/// | `Disabled` | 无（`--no-index`） | 从不 |
+/// | `Ready` | `共 N 行` 或 `≈ N 行` | 首帧自带 |
+/// | `Building` | `≈ 行数计算中 p%` | 完成时**只重画状态栏矩形** |
+pub enum IndexState {
+    /// `--no-index`：不建索引，状态栏不显示行数。
+    Disabled,
+    /// 索引就绪（侧车命中，或后台已完成）。
+    Ready(LineIndex),
+    /// 后台正在建（首帧不等它，NFR-2.4）。
+    Building(index_worker::BackgroundIndex),
+}
+
+impl IndexState {
+    /// 后台是否已完成（需要主线程取结果）。
+    fn background_done(&self) -> bool {
+        matches!(self, Self::Building(b) if b.is_done())
+    }
+}
+
+/// 状态栏里的行数段（`None` 表示不显示）。
+///
+/// # 为什么状态栏只认「一个字符串」而不是整个 `LineIndex`
+///
+/// 全局窗口状态（`AppState`）由 `WndProc` 访问，而 `WndProc` 拿不到环境。
+/// 把 `LineIndex` 放进去意味着窗口过程能看到索引 —— 那会让「谁拥有索引」变得模糊。
+/// 反过来，索引留在主线程的 [`OpenResult`] 里，每次需要时把「显示成什么字」
+/// 交给状态栏，责任就很清楚：**索引归主线程，状态栏只收一行字**。
+fn status_segment(index: &IndexState) -> Option<String> {
+    match index {
+        IndexState::Disabled => None,
+        IndexState::Ready(idx) => Some(index_worker::format_lines(
+            idx.total_lines(),
+            idx.approx_total_lines(),
+        )),
+        IndexState::Building(b) => Some(index_worker::progress_text(b.percent())),
+    }
+}
+
 /// 窗口过程能看到的全部状态。
 struct AppState {
     /// 状态栏文字（UTF-16，已格式化）。
@@ -260,16 +340,34 @@ struct AppState {
     message: Option<Vec<u16>>,
     /// 首帧是否已画过。
     first_painted: bool,
+    /// R4：状态栏文字的各段（重组状态栏时用）。
+    status_parts: StatusParts,
+}
+
+/// 状态栏的静态部分：文件名 / 字节数 / T1。行数段每次刷新时重拼。
+#[derive(Debug, Clone, Default)]
+struct StatusParts {
+    file_name: String,
+    bytes: u64,
+    t1_ms: u64,
+}
+
+impl StatusParts {
+    /// 用当前的行数段重组一行状态栏。
+    fn render(&self, segment: Option<&str>) -> Vec<u16> {
+        view::status_text(&self.file_name, self.bytes, segment, self.t1_ms)
+    }
 }
 
 impl AppState {
-    fn new(status: Vec<u16>) -> Self {
+    fn new(status: Vec<u16>, parts: StatusParts) -> Self {
         Self {
             status,
             rows: Vec::new(),
             top_line: 0,
             message: None,
             first_painted: false,
+            status_parts: parts,
         }
     }
 }
@@ -324,6 +422,8 @@ pub struct WindowRun {
     pub first_frame: FrameStats,
     /// `DwmFlush` 是否成功（`false` = 合成器不可用；数字仍有效但无法确认上屏）。
     pub committed: bool,
+    /// **R4**：索引进度定时器。`Some` 时每 60 ms 醒一次；索引完成后置 `None` → `KillTimer`。
+    pub index_timer: Option<Timer>,
 }
 
 /// 跑一次完整的窗口启动：建窗 →（映射）→ 显示 → 首帧 → 提交。
@@ -331,6 +431,7 @@ pub fn run_window(
     title: &str,
     layer: Layer,
     readonly: bool,
+    index_enabled: bool,
     path: &str,
     trace: &mut StartupTrace,
 ) -> Result<WindowRun, String> {
@@ -383,7 +484,7 @@ pub fn run_window(
         Layer::Eager => {
             // SPEC §6.1 步骤 1–6：映射 + 片段树 + 首屏 64 KiB + R3 的行切分与布局，
             // 全部在窗口可见之前完成 —— 所以窗口出现时第一帧就已经有内容。
-            let r = open_file(path, readonly, rows, trace);
+            let r = open_file_indexed(path, readonly, rows, index_enabled, trace);
             set_content(&r, t1_hint_ms());
             // ── ⑤ ShowWindow ──────────────────────────────────────────
             projectdocs_platform::show(hwnd);
@@ -395,14 +496,14 @@ pub fn run_window(
             // 装一个明确的「正在读取」状态：Show 会**同步**派发一次 WM_PAINT，
             // 若状态为空就成了一次空帧。
             set_message(
-                view::status_text("正在读取…", 0, 0, t1_hint_ms()),
+                view::status_text("正在读取…", 0, None, t1_hint_ms()),
                 view::to_wide("正在打开…"),
             );
             projectdocs_platform::show(hwnd);
             trace.mark(TRACE_WINDOW_SHOWN);
 
             // ── ④ 映射 + 建 Document（在可见之后）──────────────────────
-            let r = open_file(path, readonly, rows, trace);
+            let r = open_file_indexed(path, readonly, rows, index_enabled, trace);
             // 首帧在下面才发生（repaint_now），所以这里换真实内容仍然公平：
             // 两种顺序的「首帧」画的都是真实内容。
             set_content(&r, t1_hint_ms());
@@ -424,6 +525,18 @@ pub fn run_window(
     // ── ⑦ DwmFlush：首帧提交 ──────────────────────────────────────────
     let committed = projectdocs_platform::flush_to_compositor();
     trace.mark(TRACE_FIRST_FRAME_COMMITTED);
+
+    // ── ⑦.5 索引进度定时器（R4）───────────────────────────────────────
+    //
+    // **必须在首帧提交之后**装：装定时器本身要一次系统调用，而且它会立刻投递一条
+    // `WM_TIMER` —— 那条消息若在首帧之前到达，就会插进首帧路径里。
+    //
+    // 只在「后台在建」时装；`Disabled` / `Ready` 两种状态一次都不装。
+    // 索引完成后由 `poll_index` 返回 `true` → 主线程 `Drop` 掉持有者 → `KillTimer`。
+    let timer = match &opened.index {
+        IndexState::Building(_) => Timer::every(hwnd, INDEX_TIMER_ID, INDEX_POLL_MS),
+        _ => None,
+    };
 
     let (first_frame, painted) = with_cell(|c| {
         (
@@ -461,6 +574,7 @@ pub fn run_window(
         painted,
         first_frame,
         committed,
+        index_timer: timer,
     })
 }
 
@@ -469,10 +583,18 @@ fn status_line(r: &OpenResult, t1_ms: u64) -> Vec<u16> {
     if let Some(err) = &r.error {
         return view::to_wide(&format!("{} — 打开失败：{err}", r.file_name));
     }
-    view::status_text(&r.file_name, r.report.file_bytes, r.view.top_line(), t1_ms)
+    view::status_text(
+        &r.file_name,
+        r.report.file_bytes,
+        status_segment(&r.index).as_deref(),
+        t1_ms,
+    )
 }
 
 /// 装上打开结果：状态栏 + 首屏行（或错误提示）。
+///
+/// 索引不搬进全局状态（见 `status_segment` 的注释）：它留在 [`OpenResult`] 里，
+/// 由主线程持有；状态栏只收它算出来的那一段文字。
 fn set_content(r: &OpenResult, t1_ms: u64) {
     let status = status_line(r, t1_ms);
     let message = r
@@ -481,19 +603,29 @@ fn set_content(r: &OpenResult, t1_ms: u64) {
         .map(|err| view::to_wide(&format!("打不开这个文件：{err}")));
     let rows = r.view.rows().to_vec();
     let top_line = r.view.top_line();
+    let parts = StatusParts {
+        file_name: r.file_name.clone(),
+        bytes: r.report.file_bytes,
+        t1_ms,
+    };
     with_cell(|c| {
-        let s = c.state.get_or_insert_with(|| AppState::new(status.clone()));
+        let s = c
+            .state
+            .get_or_insert_with(|| AppState::new(status.clone(), parts.clone()));
         s.status = status;
         s.rows = rows;
         s.top_line = top_line;
         s.message = message;
+        s.status_parts = parts;
     });
 }
 
 /// 只装一段提示（`lazy` 顺序在「正在打开」时用）：正文区不显示文本行。
 fn set_message(status: Vec<u16>, message: Vec<u16>) {
     with_cell(|c| {
-        let s = c.state.get_or_insert_with(|| AppState::new(status.clone()));
+        let s = c
+            .state
+            .get_or_insert_with(|| AppState::new(status.clone(), StatusParts::default()));
         s.status = status;
         s.rows.clear();
         s.top_line = 0;
@@ -531,6 +663,142 @@ fn t1_hint_ms() -> u64 {
         .unwrap_or(60)
 }
 
+// ── R4：后台索引的收尾与状态栏回填 ────────────────────────────────────────
+
+/// 索引进度定时器的 id（Win32 允许 1..=0x7FFF，取一个不与系统冲突的值）。
+const INDEX_TIMER_ID: usize = 1;
+
+/// 轮询间隔（毫秒）。
+///
+/// 60 ms ≈ 16 Hz 的三分之一：状态栏的百分比数字肉眼看得出在走，而对 170 ms 的索引
+/// 只需醒 3 次。再密（16 ms）只是多唤醒几次；再疏（250 ms）会让 170 ms 的索引
+/// **一次都轮不到**，状态栏从「31%」直接跳到「完成」—— 那反而看不出进度。
+const INDEX_POLL_MS: u32 = 60;
+
+/// `WM_TIMER` 到达时置位的标志：**只标记，不做活**。
+///
+/// 为什么用一个 `static` 而不是把状态塞进 `WndProc`：`WndProc` 是裸函数指针，
+/// 拿不到 `WindowRun`；而轮询需要 `&mut WindowRun`，它那时正被 `main` 借走。
+/// 所以协议是：`WndProc` 只置标志，真正的轮询由主线程在消息派发的间隙做。
+static INDEX_TIMER_HIT: AtomicBool = AtomicBool::new(false);
+
+/// 主线程侧：取一次「该轮询了」标志并清掉。
+pub fn take_index_timer_hit() -> bool {
+    INDEX_TIMER_HIT.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `WM_TIMER` 的处理：只置标志。
+///
+/// 与 `WM_PAINT` 同一条纪律：窗口过程只做分派，**不做重活**。
+fn note_index_timer(id: usize) {
+    if id == INDEX_TIMER_ID {
+        INDEX_TIMER_HIT.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// 后台索引完成时被调用的检查点。
+///
+/// 这个函数做三件事，顺序不能换：
+///
+/// 1. 取结果（若还没完成就直接返回 —— 它会被反复调用，必须是廉价的）；
+/// 2. 把索引写回侧车（下次打开就命中，SPEC §5.2 的持久化）；
+/// 3. 重组状态栏文字 → `SetWindowText` + **只失效状态栏那一条矩形**。
+///
+/// # 为什么只失效状态栏
+///
+/// 整窗 `InvalidateRect(None)` 会让 `WM_PAINT` 重画 25 行正文（每行一次
+/// `ExtTextOutW`）—— 那是几毫秒的无谓工作，而且用户会看到正文闪一下。
+/// 状态栏的矩形是 `[0, h - STATUS_BAR_HEIGHT) .. (w, h)`，只有那一条需要重画。
+///
+/// 返回 `true` 表示后台已完成（调用方据此 `KillTimer`）。
+pub fn poll_index(hwnd: HWND, run: &mut WindowRun, trace: &mut StartupTrace) -> bool {
+    if !run.opened.index.background_done() {
+        return false;
+    }
+    let IndexState::Building(mut bg) =
+        std::mem::replace(&mut run.opened.index, IndexState::Ready(LineIndex::new()))
+    else {
+        return true;
+    };
+    let outcome = bg.take();
+    let elapsed_us = bg.elapsed_us();
+    drop(bg);
+
+    trace.mark(index_worker::TRACE_INDEX_BACKGROUND_DONE);
+    match outcome {
+        Some(Ok(idx)) => {
+            // 侧车：只在**完整**索引时写（`persist` 内部再守一道）。
+            let wrote = run
+                .opened
+                .doc
+                .as_mut()
+                .map(|doc| index_worker::persist(doc, &idx))
+                .unwrap_or(false);
+            if std::env::var("PDC_DEBUG_INDEX").is_ok() {
+                eprintln!(
+                    "debug_index: anchors={} bytes={} elapsed={}us sidecar={}",
+                    idx.anchor_count(),
+                    idx.memory_bytes(),
+                    elapsed_us,
+                    if wrote { "saved" } else { "write_failed" },
+                );
+            }
+            run.opened.index = IndexState::Ready(idx);
+        }
+        Some(Err(e)) => {
+            // 后台失败不影响编辑正确性（NFR-2.5）：退回「不显示行数」。
+            if std::env::var("PDC_DEBUG_INDEX").is_ok() {
+                eprintln!("debug_index: failed {e}");
+            }
+            run.opened.index = IndexState::Disabled;
+        }
+        None => {
+            run.opened.index = IndexState::Disabled;
+        }
+    }
+
+    // ── 状态栏回填 ────────────────────────────────────────────────────
+    let segment = status_segment(&run.opened.index);
+    let ok = with_cell(|c| {
+        let Some(s) = c.state.as_mut() else {
+            return false;
+        };
+        s.status = s.status_parts.render(segment.as_deref());
+        true
+    });
+    // 关掉定时器：`KillTimer` 在这里发生（`Timer` 的 `Drop`），
+    // 之后主线程不再被唤醒 —— 「索引完成后空闲不烧 CPU」就此成立。
+    run.index_timer = None;
+    if ok {
+        repaint_status_bar(hwnd);
+    }
+    true
+}
+
+/// 只重画状态栏那一条矩形。
+///
+/// 与 [`finalize_t1`] 的区别：那个是「整窗失效」（首帧之后重新排版一次不值得省），
+/// 这个是「索引完成后只改一行字」，所以**绝不整窗刷**。
+fn repaint_status_bar(hwnd: HWND) {
+    let (w, h) = client_size(hwnd);
+    // SAFETY: hwnd 有效；rect 是栈上结构，且只覆盖状态栏那一条。
+    unsafe {
+        let _ = InvalidateRect(
+            Some(hwnd),
+            Some(&RECT {
+                left: 0,
+                top: (h - view::STATUS_BAR_HEIGHT).max(0),
+                right: w,
+                bottom: h,
+            }),
+            false,
+        );
+        // `UpdateWindow` 同步走一遍 `WM_PAINT`，这样状态栏在这一次调用返回时就已更新，
+        // 不必等消息循环轮转（与首帧同一个理由）。
+        let _ = UpdateWindow(hwnd);
+    }
+}
+
 /// 窗口过程。
 ///
 /// **不做任何阻塞操作**：没有 IO、没有格式化、没有跨线程等待。`WM_PAINT` 里的
@@ -554,6 +822,11 @@ unsafe extern "system" fn wnd_proc(
                 // 必须 EndPaint：否则失效区域永不消失，窗口会无限收到 WM_PAINT（忙刷）。
                 let _ = EndPaint(hwnd, &ps);
             }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            // R4：只标记「该轮询索引进度了」，真正的轮询在主线程的消息间隙里做。
+            note_index_timer(wparam.0);
             LRESULT(0)
         }
         WM_SIZE => {

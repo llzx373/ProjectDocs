@@ -25,7 +25,7 @@ pub mod win32;
 pub use win32::{
     create_main_window, destroy, enable_per_monitor_v2, flush_to_compositor,
     hi_dpi_awareness_available, is_visible, post_quit, repaint_now, set_window_proc, show,
-    size_from_lparam, MessageLoop, Win32Error, WindowClass, WndProc,
+    size_from_lparam, MessageLoop, Timer, Win32Error, WindowClass, WndProc,
 };
 
 /// 非 Windows 平台上的统一存根。

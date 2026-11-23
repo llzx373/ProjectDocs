@@ -8,6 +8,8 @@
 //! - [`map`]：`SegmentedMap` —— 只读原文件的滑动窗口映射（SPEC §5.1 / §5.4）。
 //! - [`piece`]：`PieceTree` —— 引用不可变来源的片段序列，打开 O(1)（SPEC §5.1）。
 //! - [`document`]：`Document` —— 前两者的组合，把「打开时间与文件大小无关」变成代码（SPEC §6.1）。
+//! - [`index`]：`LineIndex` / `IndexBuild` —— 稀疏两级行索引，后台并行、可取消（SPEC §5.2）。
+//! - [`indexfile`]：`.pdindex` 侧车持久化，三项信任条件（SPEC §5.2）。
 //!
 //! # R1 的唯一承诺
 //!
@@ -19,10 +21,19 @@
 //! （[`map::TRACE_MAP_OPEN`]、[`document::TRACE_DOC_READY`]、
 //! [`document::TRACE_FIRST_SCREEN_SCAN`]），shell 只负责传入 `&mut StartupTrace` ——
 //! 本 crate 因此**不依赖 shell**，方向始终是 `shell → core`。
+//!
+//! # R4 的补账
+//!
+//! 打开 O(1) 的代价是「不知道有多少行」。R4 用 [`index::LineIndex`] 补上：
+//! 索引在**后台**建（[`index::IndexBuild`]，rayon 并行、每 4 MiB 检查一次取消），
+//! 建成的结果可以写进 `.pdindex` 侧车（[`indexfile`]），下次打开**只读首 1 MiB**
+//! 就能信任它。打开路径仍然只碰 64 KiB + 侧车首 1 MiB（NFR-2.4）。
 
 pub mod document;
 pub mod error;
 pub mod ids;
+pub mod index;
+pub mod indexfile;
 pub mod map;
 pub mod piece;
 pub mod trace;
@@ -32,6 +43,11 @@ pub use document::{
 };
 pub use error::CoreError;
 pub use ids::{BufferId, ByteOffset, LineNo};
-pub use map::{SegmentedMap, WindowSlice, ALIGN, TRACE_MAP_OPEN, WINDOW_SIZE};
+pub use index::{
+    Anchor, ChunkResult, IndexBuild, LineIndex, LineLookup, L1_STEP, L2_STEP, QUERY_CHUNK,
+    READ_CHUNK,
+};
+pub use indexfile::{IndexFileHeader, IndexTrust, SIDECAR_EXT};
+pub use map::{SegmentReader, SegmentedMap, WindowSlice, ALIGN, TRACE_MAP_OPEN, WINDOW_SIZE};
 pub use piece::{Piece, PieceRef, PieceTree, Source};
 pub use trace::StartupTrace;

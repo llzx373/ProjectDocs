@@ -26,6 +26,10 @@ memmap2 = "0.9"
 # 行切分的 SIMD 扫描（R3）。只在 `crates/text` 使用；纯 Rust 参考实现留在测试里对拍。
 memchr = "2.8"
 
+# 并行建行索引（R4，SPEC §7.3「索引必须并行」）。只在 `crates/core` 使用。
+# 纯 Rust（NFR-4.1）；默认线程池未初始化时不会被拉起来，所以「不建索引」路径零成本。
+rayon = "1.12"
+
 # 发行配置（SPEC §7.1）：panic=abort + lto=fat + codegen-units=1
 # 目的不是「跑得更快」，而是减小体积与页错误数 → 缩短冷启动。
 [profile.release]
