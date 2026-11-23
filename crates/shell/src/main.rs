@@ -34,11 +34,11 @@ use projectdocs_core::StartupTrace;
 mod app;
 mod args;
 mod cli;
+mod dirty;
 mod index_worker;
 mod open;
+mod scroll;
 mod target;
-#[cfg(windows)]
-#[cfg(windows)]
 mod view;
 
 use args::Action;
@@ -164,11 +164,42 @@ fn run(values: &[String], parsed: &args::ParsedArgs, trace: &mut StartupTrace) -
             // 不轮询、不 sleep、不阻塞：`GetMessageW` 在等待输入时也让出 CPU。
             // 完成时把行数回填状态栏，并且**只重绘状态栏那一条矩形**。
             let mut run = run;
+
+            // ── R5：`--goto-line N` = 打开后立刻按 Ctrl+G 输入 N 再回车 ────
+            //
+            // 走的是与键盘**完全相同**的路径（`ScrollRequest::ToLine`），所以用它
+            // 截出来的图能证明 `Ctrl+G` 可用；而「启动时直接把 top_line 设成 N」那种
+            // 做法是另一条路径，截出来的图什么也证明不了。
+            if parsed.goto_end {
+                app::apply_scroll(run.hwnd, &mut run, scroll::ScrollRequest::ToEnd);
+                projectdocs_platform::repaint_now(run.hwnd);
+            }
+            if let Some(line) = parsed.goto_line {
+                app::apply_scroll(
+                    run.hwnd,
+                    &mut run,
+                    scroll::ScrollRequest::ToLine(line.saturating_sub(1)),
+                );
+                // 同步走一遍 `WM_PAINT`：截图脚本等的是「窗口已画出目标行」，
+                // 而不是「消息队列里排着一个 WM_PAINT」。
+                projectdocs_platform::repaint_now(run.hwnd);
+            }
+
             let code = projectdocs_platform::MessageLoop::run_with_pump(|_msg| {
                 // R4：`WM_TIMER` 只置了一个标志；真正的轮询在这里做（此时
                 // `run` 是本函数的局部变量，可以安全地可变借用）。
                 if app::take_index_timer_hit() {
                     app::poll_index(run.hwnd, &mut run, trace);
+                }
+                // R5：窗口过程把滚动/跳转/输入条动作投进邮箱，真正的读取与重排在这里做。
+                //
+                // 循环到空为止：一次按键可能产生多个动作（例如「输入 3 个数字」
+                // 是三条 `WM_CHAR`），而且每个动作都可能再投后续动作。
+                // 每个动作内部都是**有界**的（≤ 128 KiB 读取 + 一次重绘），
+                // 所以这个循环不会把主线程拖住。
+                let hwnd = run.hwnd;
+                while let Some(op) = app::take_op() {
+                    app::run_op(hwnd, &mut run, op);
                 }
             });
             trace.mark("message_loop_exit");

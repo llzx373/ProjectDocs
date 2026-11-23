@@ -57,14 +57,15 @@ use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, InvalidateRect, UpdateWindow, HDC, PAINTSTRUCT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, GetClientRect, PostQuitMessage, WM_CLOSE, WM_DESTROY, WM_PAINT, WM_SIZE,
-    WM_TIMER,
+    DefWindowProcW, GetClientRect, PostQuitMessage, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_KEYDOWN,
+    WM_MOUSEWHEEL, WM_PAINT, WM_SIZE, WM_TIMER, WM_VSCROLL,
 };
 
+use crate::dirty::DirtyRegion;
 use crate::index_worker::{self, InitialIndex};
 use crate::open;
 use crate::view::{self, Frame, FrameStats};
-use projectdocs_text::{RenderedRow, TextView};
+use projectdocs_text::TextView;
 
 // ── trace 标记名 ───────────────────────────────────────────────────────────
 //
@@ -154,6 +155,11 @@ pub struct OpenResult {
     /// 它**不是**在打开路径上等出来的：`Disabled` 与 `Ready` 都不花时间，
     /// `Building` 只是「后台已经在跑」的标记。所以首帧不受它影响（NFR-2.4）。
     pub index: IndexState,
+    /// **R5**：打开时按窗口高度算出的可见行数。
+    ///
+    /// 滚动逻辑要它来算 `PageDown` 的步长。它随 `WM_SIZE` 变化（见 `wnd_proc`），
+    /// 这里的初值只用于「窗口刚建好、还没收到 `WM_SIZE`」的那一小段时间。
+    pub initial_rows: usize,
 }
 
 impl OpenResult {
@@ -175,6 +181,7 @@ impl OpenResult {
             layout_us: 0,
             doc: None,
             index: IndexState::Disabled,
+            initial_rows: 1,
         }
     }
 }
@@ -256,6 +263,7 @@ pub fn open_file_indexed(
         layout_us,
         doc: Some(doc),
         index,
+        initial_rows: visible_rows,
     }
 }
 
@@ -332,16 +340,112 @@ fn status_segment(index: &IndexState) -> Option<String> {
 struct AppState {
     /// 状态栏文字（UTF-16，已格式化）。
     status: Vec<u16>,
-    /// 首屏排好版的行（R3）。`WM_PAINT` 只读它，不再碰 `Document`。
-    rows: Vec<RenderedRow>,
-    /// 首屏第一个可见行的行号。
-    top_line: u64,
+    /// **R5**：视口（`top_line` / 已排版行 / 是否精确 / 本次读量）。
+    viewport: crate::scroll::Viewport,
     /// 打开失败时的提示（画在正文区，替代文本内容）。
     message: Option<Vec<u16>>,
     /// 首帧是否已画过。
     first_painted: bool,
     /// R4：状态栏文字的各段（重组状态栏时用）。
     status_parts: StatusParts,
+    /// **R5**：本帧的脏区域。每次请求重画时由主线程写入，`WM_PAINT` 读完清空。
+    pending: DirtyRegion,
+    /// **R5**：上一帧画过的脏区域 —— `WM_PAINT` 实际使用的那个。
+    ///
+    /// 与 `pending` 分开的理由：`BeginPaint` 拿到的失效矩形才是**真正要画的**，
+    /// 而我们自己记的 `pending` 只是「我们请求过什么」。两者在同一次同步重绘里相同，
+    /// 但在消息队列里排着的 `WM_PAINT` 可能对应更早的请求 —— 用 `pending` 更保守
+    /// （宁可多画一块，也不能少画）。
+    last_painted: DirtyRegion,
+    /// **R5**：`Ctrl+G` 输入条的状态。`None` = 不在输入模式。
+    prompt: Option<PromptState>,
+    /// **R5**：视口能显示多少行（`WM_SIZE` 之后重算）。
+    page_rows: usize,
+    /// **R5**：正文列数上限（由字体与窗口宽度决定）。
+    columns: u32,
+    /// **R5**：状态栏里的「共 N 行」段（索引给的）。
+    ///
+    /// 它必须**独立保存**：滚动时我们只改「行 M」，不能顺手把这个段丢掉 ——
+    /// 早期版本正是用一个字段同时装两者，结果显示成「共 5000000 行」。
+    total_segment: Option<String>,
+}
+
+/// `Ctrl+G` 输入条的状态（极简：只收数字，Enter 确认、Esc 取消）。
+#[derive(Debug, Clone, Default)]
+struct PromptState {
+    /// 已输入的数字（十进制字符串；空 = 还没输入）。
+    digits: String,
+    /// 输入条上要显示的文字（含提示语），每次按键重算。
+    display: Vec<u16>,
+}
+
+impl PromptState {
+    /// 提示语：`跳转到行：[___]`。
+    const HINT: &'static str = "跳转到行：";
+
+    /// 新建一个空的输入条。
+    fn new() -> Self {
+        Self {
+            digits: String::new(),
+            display: view::to_wide(Self::HINT),
+        }
+    }
+
+    /// 追加一个字符（非数字一律忽略）。
+    ///
+    /// 返回 `true` 表示内容变了（需要重画输入条）。
+    fn push(&mut self, ch: char) -> bool {
+        if !ch.is_ascii_digit() {
+            return false;
+        }
+        // 上界：u64 的十进制是 20 位。超了就忽略，而不是让数字饱和成一个假行号。
+        if self.digits.len() >= 20 {
+            return false;
+        }
+        // 前导 0 没有意义（除了单独一个 "0"）。
+        if self.digits.is_empty() && ch == '0' {
+            self.digits.push('0');
+        } else if self.digits == "0" {
+            self.digits.clear();
+            self.digits.push(ch);
+        } else {
+            self.digits.push(ch);
+        }
+        self.refresh();
+        true
+    }
+
+    /// 退格。返回 `true` 表示内容变了。
+    fn backspace(&mut self) -> bool {
+        if self.digits.pop().is_some() {
+            self.refresh();
+            return true;
+        }
+        false
+    }
+
+    /// 重算显示文字：`跳转到行：123▏`。
+    ///
+    /// 末尾那个 `▏` 是**静态光标**：没有真正的插入符闪烁（那要 `SetTimer` + 两次重绘），
+    /// 一个竖线字符已经足够告诉用户「这里在等你打字」。
+    fn refresh(&mut self) {
+        let mut s = String::with_capacity(Self::HINT.len() + self.digits.len() + 2);
+        s.push_str(Self::HINT);
+        if self.digits.is_empty() {
+            s.push_str("（输入行号，Enter 确认，Esc 取消）");
+        } else {
+            s.push_str(&self.digits);
+        }
+        s.push('▏');
+        self.display = view::to_wide(&s);
+    }
+
+    /// 解析成 0 基行号（None = 还没输入）。
+    ///
+    /// 用户输入的是 **1 基**行号（`1000000` = 第 100 万行），转成 0 基减 1。
+    fn target_line(&self) -> Option<u64> {
+        self.digits.parse::<u64>().ok().map(|n| n.saturating_sub(1))
+    }
 }
 
 /// 状态栏的静态部分：文件名 / 字节数 / T1。行数段每次刷新时重拼。
@@ -353,9 +457,12 @@ struct StatusParts {
 }
 
 impl StatusParts {
-    /// 用当前的行数段重组一行状态栏。
-    fn render(&self, segment: Option<&str>) -> Vec<u16> {
-        view::status_text(&self.file_name, self.bytes, segment, self.t1_ms)
+    /// **R5**：行数段 + 视口行号段一起重组。
+    ///
+    /// 两个段是**独立**的（见 `view::render_status` 的注释）：
+    /// 「共 N 行」由索引给，「行 M」由视口给。滚动只影响后者，索引完成只影响前者。
+    fn render_with_position(&self, lines: Option<&str>, position: Option<&str>) -> Vec<u16> {
+        view::render_status(&self.file_name, self.bytes, lines, position, self.t1_ms)
     }
 }
 
@@ -363,12 +470,24 @@ impl AppState {
     fn new(status: Vec<u16>, parts: StatusParts) -> Self {
         Self {
             status,
-            rows: Vec::new(),
-            top_line: 0,
+            viewport: crate::scroll::Viewport::new(1, LAYOUT_MAX_COLUMNS),
             message: None,
             first_painted: false,
             status_parts: parts,
+            pending: DirtyRegion::whole(),
+            last_painted: DirtyRegion::none(),
+            prompt: None,
+            page_rows: 1,
+            columns: LAYOUT_MAX_COLUMNS,
+            total_segment: None,
         }
+    }
+
+    /// 把视口的行搬进来（首屏与每次滚动都走这里）。
+    fn set_viewport(&mut self, vp: crate::scroll::Viewport) {
+        self.page_rows = vp.page_rows;
+        self.columns = vp.columns;
+        self.viewport = vp;
     }
 }
 
@@ -588,31 +707,33 @@ pub fn run_window(
     })
 }
 
-/// 状态栏那行（含 T1 占位或真值）。
-fn status_line(r: &OpenResult, t1_ms: u64) -> Vec<u16> {
-    if let Some(err) = &r.error {
-        return view::to_wide(&format!("{} — 打开失败：{err}", r.file_name));
-    }
-    view::status_text(
-        &r.file_name,
-        r.report.file_bytes,
-        status_segment(&r.index).as_deref(),
-        t1_ms,
-    )
-}
-
-/// 装上打开结果：状态栏 + 首屏行（或错误提示）。
-///
-/// 索引不搬进全局状态（见 `status_segment` 的注释）：它留在 [`OpenResult`] 里，
 /// 由主线程持有；状态栏只收它算出来的那一段文字。
 fn set_content(r: &OpenResult, t1_ms: u64) {
-    let status = status_line(r, t1_ms);
+    let total_segment = status_segment(&r.index);
+    let position = position_segment(0, r.view.top_line() == 0);
+    let status = if let Some(err) = &r.error {
+        view::to_wide(&format!("{} — 打开失败：{err}", r.file_name))
+    } else {
+        view::render_status(
+            &r.file_name,
+            r.report.file_bytes,
+            total_segment.as_deref(),
+            Some(&position),
+            t1_ms,
+        )
+    };
     let message = r
         .error
         .as_ref()
         .map(|err| view::to_wide(&format!("打不开这个文件：{err}")));
-    let rows = r.view.rows().to_vec();
-    let top_line = r.view.top_line();
+    let vp = crate::scroll::Viewport {
+        top_line: r.view.top_line(),
+        rows: r.view.rows().to_vec(),
+        exact: r.view.top_line() == 0,
+        bytes_read: r.view.bytes_read(),
+        page_rows: r.initial_rows.max(1),
+        columns: LAYOUT_MAX_COLUMNS,
+    };
     let parts = StatusParts {
         file_name: r.file_name.clone(),
         bytes: r.report.file_bytes,
@@ -623,11 +744,25 @@ fn set_content(r: &OpenResult, t1_ms: u64) {
             .state
             .get_or_insert_with(|| AppState::new(status.clone(), parts.clone()));
         s.status = status;
-        s.rows = rows;
-        s.top_line = top_line;
         s.message = message;
         s.status_parts = parts;
+        s.total_segment = total_segment;
+        s.set_viewport(vp);
+        // 首屏 / 重新装内容：整窗重画。
+        s.pending = DirtyRegion::whole();
     });
+}
+
+/// 状态栏的「行 M」段：视口第一行的 1 基行号，估算时带 `≈`。
+fn position_segment(top_line: u64, exact: bool) -> String {
+    // 与字节数、总行数用同一套分组（`8,947,849` / `5,000,000`）：状态栏里并排出现的
+    // 三串数字必须同一种可读性，否则读者会以为量纲不同。
+    let n = index_worker::grouped(top_line.saturating_add(1));
+    if exact {
+        n
+    } else {
+        format!("≈ {n}")
+    }
 }
 
 /// 只装一段提示（`lazy` 顺序在「正在打开」时用）：正文区不显示文本行。
@@ -637,9 +772,10 @@ fn set_message(status: Vec<u16>, message: Vec<u16>) {
             .state
             .get_or_insert_with(|| AppState::new(status.clone(), StatusParts::default()));
         s.status = status;
-        s.rows.clear();
-        s.top_line = 0;
+        s.viewport.rows.clear();
+        s.viewport.top_line = 0;
         s.message = Some(message);
+        s.pending = DirtyRegion::whole();
     });
 }
 
@@ -773,7 +909,12 @@ pub fn poll_index(hwnd: HWND, run: &mut WindowRun, trace: &mut StartupTrace) -> 
         let Some(s) = c.state.as_mut() else {
             return false;
         };
-        s.status = s.status_parts.render(segment.as_deref());
+        // 索引完成只改「共 N 行」那一段；「行 M」保持不动（用户可能已经滚到别处）。
+        s.total_segment = segment.clone();
+        let position = position_segment(s.viewport.top_line, s.viewport.exact);
+        s.status = s
+            .status_parts
+            .render_with_position(segment.as_deref(), Some(&position));
         true
     });
     // 关掉定时器：`KillTimer` 在这里发生（`Timer` 的 `Drop`），
@@ -813,7 +954,9 @@ fn repaint_status_bar(hwnd: HWND) {
 /// 窗口过程。
 ///
 /// **不做任何阻塞操作**：没有 IO、没有格式化、没有跨线程等待。`WM_PAINT` 里的
-/// `draw_frame` 只做 GDI 调用（两行字，实测文字部分 ≈ 7.9 ms，GDI-ASSESSMENT §2.1）。
+/// `draw_frame` 只做 GDI 调用；R5 的滚动/跳转请求**只进邮箱**，真正的读取与重排
+/// 由主线程在消息间隙执行（见 [`apply_scroll`]）。
+///
 /// 其余消息一律交回 `DefWindowProcW` —— 包括 `WM_NCHITTEST` 这类「不处理就没法拖窗口」
 /// 的系统消息，自己接管只会引入偏差。
 unsafe extern "system" fn wnd_proc(
@@ -840,11 +983,56 @@ unsafe extern "system" fn wnd_proc(
             note_index_timer(wparam.0);
             LRESULT(0)
         }
+        // ── R5：三个滚动入口，全部只投邮箱 ────────────────────────────────
+        WM_MOUSEWHEEL => {
+            if let Some(req) = wheel_request(wparam) {
+                post_request(ScrollOp::Scroll(req));
+            }
+            LRESULT(0)
+        }
+        WM_VSCROLL => {
+            if let Some(req) = vscroll_request(wparam) {
+                post_request(ScrollOp::Scroll(req));
+            }
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            handle_key(wparam, lparam);
+            LRESULT(0)
+        }
+        WM_CHAR => {
+            // 输入条模式下收字符（数字）；不在输入条模式时一律忽略 ——
+            // R5 不做编辑，正文区的按键没有语义。
+            let ch = (wparam.0 & 0xFFFF) as u16;
+            if let Some(c) = char::from_u32(u32::from(ch)) {
+                if c.is_control() {
+                    // Enter / Esc / Backspace 走 `WM_KEYDOWN`：`WM_CHAR` 里的
+                    // `\r` 与 `\x08` 在中文输入法下语义不稳定，统一由按键处理。
+                } else {
+                    post_request(ScrollOp::Char(c));
+                }
+            }
+            LRESULT(0)
+        }
         WM_SIZE => {
-            // 只让系统重排边框/客户区；重绘由随后的 WM_PAINT 负责。
-            // 这里**不**调用 InvalidateRect：系统已经为本消息失效了新增区域，
-            // 再失效一次会让「拖动改大小」变成每次两帧。
-            // SAFETY: 交给系统默认处理。
+            // 尺寸变了：视口行数要重算，整窗重绘。
+            //
+            // R5 的改动只有一点：`page_rows` 从新的客户区高度重新算出来，
+            // 否则 `PageDown` 会一直按「窗口刚建时那么大」翻页。
+            let (_, h) = projectdocs_platform::size_from_lparam(lparam);
+            let scale = projectdocs_platform::dpi_scale(hwnd);
+            let rows = crate::scroll::rows_for_height(
+                (h - view::scaled_status_bar_height(scale)).max(0),
+                view::scaled_line_height(scale),
+            );
+            with_cell(|c| {
+                if let Some(s) = c.state.as_mut() {
+                    s.page_rows = rows;
+                    s.viewport.page_rows = rows;
+                    s.pending = DirtyRegion::whole();
+                }
+            });
+            // SAFETY: 交给系统默认处理（它负责重排边框/客户区并失效新增区域）。
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_CLOSE => {
@@ -862,6 +1050,215 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
+/// 窗口过程投给主线程的一次「导航动作」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollOp {
+    /// 滚动或跳转。
+    Scroll(crate::scroll::ScrollRequest),
+    /// `Ctrl+G`：打开输入条。
+    OpenPrompt,
+    /// 输入条模式下输入了一个字符。
+    Char(char),
+    /// 输入条模式下按了退格。
+    Backspace,
+    /// 输入条模式下按了 Enter（确认跳转）。
+    Confirm,
+    /// 输入条模式下按了 Esc（取消）。
+    Cancel,
+}
+
+/// 按键 → 导航动作，翻译在这里完成（`WM_KEYDOWN` 里只查表、不干活）。
+///
+/// # `Ctrl+Home` / `Ctrl+End` 与裸 `Home` / `End` 的区别
+///
+/// | 键 | 语义 | 为什么 |
+/// |---|---|---|
+/// | `Home` / `End` | 跳到**当前视口**的首/末行（滚动一屏） | 与所有编辑器的「行内首尾」不同，这里没有光标，**视口**才是导航单位 |
+/// | `Ctrl+Home` / `Ctrl+End` | 跳到**文件**首/末 | 需求点名要「跳转到末尾」 |
+///
+/// 只读阶段没有光标，所以 `Home` 的常规含义（行首）无处可施；把它解释成
+/// 「视口首行」是这一步唯一自洽的选择，也让 `Ctrl+Home` 有了明确的对照。
+fn key_ops(vk: u16, ctrl: bool, prompt_open: bool) -> Vec<ScrollOp> {
+    use windows::Win32::UI::Input::KeyboardAndMouse;
+    if prompt_open {
+        // 输入条模式下只认三个键；其余一律吞掉（不让它们去滚动正文）。
+        return match vk {
+            v if v == KeyboardAndMouse::VK_RETURN.0 => vec![ScrollOp::Confirm],
+            v if v == KeyboardAndMouse::VK_ESCAPE.0 => vec![ScrollOp::Cancel],
+            v if v == KeyboardAndMouse::VK_BACK.0 => vec![ScrollOp::Backspace],
+            _ => Vec::new(),
+        };
+    }
+    use crate::scroll::ScrollRequest as R;
+    let mut out = Vec::with_capacity(1);
+    if ctrl {
+        match vk {
+            v if v == KeyboardAndMouse::VK_END.0 => out.push(ScrollOp::Scroll(R::ToEnd)),
+            v if v == KeyboardAndMouse::VK_HOME.0 => out.push(ScrollOp::Scroll(R::ToLine(0))),
+            v if v == KeyboardAndMouse::VK_G.0 => out.push(ScrollOp::OpenPrompt),
+            _ => {}
+        }
+        return out;
+    }
+    match vk {
+        v if v == KeyboardAndMouse::VK_UP.0 => out.push(ScrollOp::Scroll(R::Lines(-1))),
+        v if v == KeyboardAndMouse::VK_DOWN.0 => out.push(ScrollOp::Scroll(R::Lines(1))),
+        v if v == KeyboardAndMouse::VK_PRIOR.0 => out.push(ScrollOp::Scroll(R::Page(-1))),
+        v if v == KeyboardAndMouse::VK_NEXT.0 => out.push(ScrollOp::Scroll(R::Page(1))),
+        // 裸 Home / End：视口首/末（见本函数文档的对照表）。
+        v if v == KeyboardAndMouse::VK_HOME.0 => out.push(ScrollOp::Scroll(R::Page(-1_000))),
+        v if v == KeyboardAndMouse::VK_END.0 => out.push(ScrollOp::Scroll(R::Page(1_000))),
+        _ => {}
+    }
+    out
+}
+
+/// `WM_KEYDOWN` 的处理：查表 → 投邮箱。**不做任何读文件的事**。
+fn handle_key(wparam: WPARAM, _lparam: LPARAM) {
+    let vk = (wparam.0 & 0xFFFF) as u16;
+    // `GetKeyState(VK_CONTROL)` 的**最高位**才是「当前按下」；低位的「toggle」位
+    // 对 Ctrl 没有意义（那是 CapsLock 之类）。用 `GetKeyState` 而不是 `GetAsyncKeyState`：
+    // 前者对「正在处理这条按键消息」的上下文给出的答案与我们在处理的那次按键一致。
+    // SAFETY: GetKeyState 无前置条件，任何线程可调。
+    let ctrl = (unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x11) } as u16
+        & 0x8000)
+        != 0;
+    let prompt_open = with_cell(|c| c.state.as_ref().is_some_and(|s| s.prompt.is_some()));
+    for op in key_ops(vk, ctrl, prompt_open) {
+        post_request(op);
+    }
+}
+
+/// 请求邮箱：窗口过程投、主线程取。
+///
+/// 用一个 `Mutex<VecDeque>` 而不是「一个原子变量」：R5 的动作不是幂等的
+/// （输入条要按顺序收字符），合并成「最后一个」会把「1」「2」「3」压成「3」。
+/// 但**滚动**确实可以合并，所以取队列时滚动请求只保留最后一个（见 [`take_op`]）。
+fn post_request(op: ScrollOp) {
+    REQUESTS.lock().unwrap_or_else(|e| e.into_inner()).push(op);
+}
+
+static REQUESTS: Mutex<Vec<ScrollOp>> = Mutex::new(Vec::new());
+
+/// 取一个待处理动作（滚动请求会被合并：连续 5 次 PageDown 只执行最后一次）。
+///
+/// 合并的理由：连续滚动的**中间帧**用户看不到（DWM 只合成最后一帧），
+/// 重排 5 次等于白烧 4 次 128 KiB 的读取与 4 次 26 行的排版。
+pub fn take_op() -> Option<ScrollOp> {
+    let mut q = REQUESTS.lock().unwrap_or_else(|e| e.into_inner());
+    if q.is_empty() {
+        return None;
+    }
+    // 从头找：跳过前面连续的滚动，只留最后一个；一遇到非滚动就停（保序）。
+    let mut last_scroll = None;
+    for (i, op) in q.iter().enumerate() {
+        match op {
+            ScrollOp::Scroll(_) => last_scroll = Some(i),
+            _ => {
+                if let Some(idx) = last_scroll.take() {
+                    // 前面那段滚动合并成第 idx 个。
+                    let merged = q[idx];
+                    q.drain(0..=idx);
+                    return Some(merged);
+                }
+                return Some(q.remove(0));
+            }
+        }
+    }
+    let idx = last_scroll.unwrap_or(0);
+    let op = q[idx];
+    q.drain(0..=idx);
+    Some(op)
+}
+
+/// 主线程执行一个动作。
+pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
+    match op {
+        ScrollOp::Scroll(req) => apply_scroll(hwnd, run, req),
+        ScrollOp::OpenPrompt => open_prompt(hwnd),
+        ScrollOp::Char(c) => prompt_char(hwnd, c),
+        ScrollOp::Backspace => prompt_backspace(hwnd),
+        ScrollOp::Confirm => confirm_prompt(hwnd, run),
+        ScrollOp::Cancel => close_prompt(hwnd),
+    }
+}
+
+/// 打开 `Ctrl+G` 输入条。
+fn open_prompt(hwnd: HWND) {
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            if s.prompt.is_none() {
+                s.prompt = Some(PromptState::new());
+                // 输入条在正文区顶部 → 正文区脏。
+                s.pending = DirtyRegion::body_only();
+            }
+        }
+    });
+    invalidate(hwnd, DirtyRegion::body_only());
+}
+
+/// 关掉输入条（Esc / 确认之后共用）。
+fn close_prompt(hwnd: HWND) {
+    let changed = with_cell(|c| {
+        let Some(s) = c.state.as_mut() else {
+            return false;
+        };
+        s.prompt.take().is_some()
+    });
+    if changed {
+        invalidate(hwnd, DirtyRegion::body_only());
+    }
+}
+
+/// 输入条收一个字符。
+fn prompt_char(hwnd: HWND, ch: char) {
+    let changed = with_cell(|c| {
+        let Some(s) = c.state.as_mut() else {
+            return false;
+        };
+        match s.prompt.as_mut() {
+            Some(p) => p.push(ch),
+            None => false,
+        }
+    });
+    if changed {
+        invalidate(hwnd, DirtyRegion::body_only());
+    }
+}
+
+/// 输入条退格。
+fn prompt_backspace(hwnd: HWND) {
+    let changed = with_cell(|c| {
+        let Some(s) = c.state.as_mut() else {
+            return false;
+        };
+        match s.prompt.as_mut() {
+            Some(p) => p.backspace(),
+            None => false,
+        }
+    });
+    if changed {
+        invalidate(hwnd, DirtyRegion::body_only());
+    }
+}
+
+/// 输入条按 Enter：解析行号并跳转。
+///
+/// **没输入任何数字时按 Enter = 直接关掉**（等同于 Esc）：用户可能是误触 `Ctrl+G`。
+fn confirm_prompt(hwnd: HWND, run: &mut WindowRun) {
+    let target = with_cell(|c| {
+        c.state
+            .as_ref()
+            .and_then(|s| s.prompt.as_ref())
+            .and_then(|p| p.target_line())
+    });
+    close_prompt(hwnd);
+    // 没输入任何数字时按 Enter = 直接关掉（用户可能是误触 Ctrl+G）。
+    if let Some(line) = target {
+        apply_scroll(hwnd, run, crate::scroll::ScrollRequest::ToLine(line));
+    }
+}
+
 /// 一次 `WM_PAINT` 的绘制：取客户区尺寸 → `draw_frame` → 记录首帧事实与标记。
 ///
 /// **不碰 `Document`**：首屏的字节在 `open_file` 里就已经切分并排版好了，
@@ -874,13 +1271,21 @@ fn paint(hwnd: HWND, hdc: HDC) {
     let (w, h) = client_size(hwnd);
     // 先在锁内把要画的东西 clone 出来，再在锁外绘制 —— GDI 调用要几毫秒，
     // 绝不能握着锁做（窗口过程会在同一线程上重入）。
-    let Some((status, rows, top_line, message)) = with_cell(|c| {
+    let Some((status, rows, top_line, message, dirty, prompt)) = with_cell(|c| {
         c.state.as_ref().map(|s| {
+            // 本帧的脏区域 = 上次请求的；画过一次就清空（下一次请求会重新写）。
+            let dirty = if s.pending.is_empty() {
+                s.last_painted
+            } else {
+                s.pending
+            };
             (
                 s.status.clone(),
-                s.rows.clone(),
-                s.top_line,
+                s.viewport.rows.clone(),
+                s.viewport.top_line,
                 s.message.clone(),
+                dirty,
+                s.prompt.as_ref().map(|p| p.display.clone()),
             )
         })
     }) else {
@@ -894,11 +1299,31 @@ fn paint(hwnd: HWND, hdc: HDC) {
         // 只读阶段的静态光标固定在 (0, 0)。
         caret_col: 0,
         caret_row: 0,
+        dirty,
+        prompt: prompt.as_deref(),
     };
-    let Ok(stats) = view::draw_frame(hdc, w, h, projectdocs_platform::dpi_scale(hwnd), &frame)
-    else {
+    // ── R5：滚动帧计时（只在 `PDC_DEBUG_SCROLL=1` 时记）────────────────
+    //
+    // 热路径上不能无条件取时钟：`QueryPerformanceCounter` 一次几十纳秒，
+    // 而一帧的预算是 8 ms —— 万分之一，但「调试开关存在」这件事本身就该是免费的。
+    // 所以整个计时块被一个 env 判断包住，判断结果缓存在 `OnceLock` 里。
+    let timing = scroll_debug();
+    let t0 = timing.then(std::time::Instant::now);
+    let drawn = view::draw_frame(hdc, w, h, projectdocs_platform::dpi_scale(hwnd), &frame);
+    let elapsed_us = t0.map(|t| t.elapsed().as_micros() as u64).unwrap_or(0);
+    let Ok(stats) = drawn else {
         return;
     };
+    if timing {
+        SCROLL_SAMPLES.with(|v| {
+            let mut v = v.borrow_mut();
+            if v.len() < 4096 {
+                v.push(elapsed_us);
+            }
+        });
+        // 单帧也打一行 stderr，这样「跑一次、看一行」就能确认冻结/滚动没有异常。
+        eprintln!("scroll_frame {elapsed_us} us bytes={}", bytes_read_now());
+    }
 
     let is_first = with_cell(|c| {
         let first = match c.state.as_mut() {
@@ -908,6 +1333,11 @@ fn paint(hwnd: HWND, hdc: HDC) {
             }
             _ => false,
         };
+        if let Some(s) = c.state.as_mut() {
+            s.last_painted = frame.dirty;
+            // 画完之后清空待画集合：下一次请求重画时会重新置位。
+            s.pending = DirtyRegion::none();
+        }
         if first && c.first_stats.is_none() {
             c.first_stats = Some(stats);
         }
@@ -929,6 +1359,25 @@ fn paint(hwnd: HWND, hdc: HDC) {
             );
         }
     }
+}
+
+/// `PDC_DEBUG_SCROLL=1` 是否启用（结果缓存一次，热路径上只读一个 `bool`）。
+fn scroll_debug() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PDC_DEBUG_SCROLL").is_ok_and(|v| v == "1"))
+}
+
+thread_local! {
+    /// 本次会话累计的滚动帧耗时（只有 `PDC_DEBUG_SCROLL=1` 时才有内容）。
+    ///
+    /// 用 `thread_local` 而不是全局 `Mutex`：窗口过程只在主线程跑，
+    /// 而 `Mutex` 在每帧都要加锁 —— 那是本模块最不该有的开销。
+    static SCROLL_SAMPLES: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// 当前视口最后一次读取的字节数（滚动帧诊断用）。
+fn bytes_read_now() -> u32 {
+    with_cell(|c| c.state.as_ref().map(|s| s.viewport.bytes_read).unwrap_or(0))
 }
 
 /// 首帧绘制完成时往当前 trace 打 `first_paint`。
@@ -961,6 +1410,195 @@ impl Drop for TraceGuard {
 fn install_trace(trace: &mut StartupTrace) -> TraceGuard {
     with_cell(|c| c.trace = Some(trace as *mut StartupTrace as usize));
     TraceGuard
+}
+
+// ── R5：滚动 / 跳转 / 输入条 ──────────────────────────────────────────────
+
+/// 滚轮一格几行（需求的取值）。
+const WHEEL_LINES: i32 = 3;
+
+/// 一次滚动/跳转请求的入口：**主线程调用**（不是窗口过程）。
+///
+/// # 为什么不在窗口过程里直接干
+///
+/// 滚动要动 `Document`（读 128 KiB）。`Document` 由主线程独占（`&mut`），而窗口
+/// 过程是裸函数指针、拿不到它。所以协议与 R4 的索引轮询一致：
+///
+/// - 窗口过程（`WM_MOUSEWHEEL` / `WM_KEYDOWN` / `WM_VSCROLL`）只把请求**记进
+///   一个 `AtomicU32` 形式的邮箱**，然后返回；
+/// - 主线程在消息循环的消息间隙取走邮箱、执行滚动、再 `InvalidateRect`。
+///
+/// 这样做的额外好处是**滚动天然被合并**：连按五次 PageDown 只会产生一次重排与一次重绘
+/// （邮箱里只留最后一个请求），而不会画五次中间帧。
+pub fn apply_scroll(hwnd: HWND, run: &mut WindowRun, request: crate::scroll::ScrollRequest) {
+    let (page_rows, columns, current) = with_cell(|c| {
+        let s = match c.state.as_ref() {
+            Some(s) => s,
+            None => {
+                return (
+                    1usize,
+                    LAYOUT_MAX_COLUMNS,
+                    crate::scroll::Viewport::default(),
+                )
+            }
+        };
+        (s.page_rows, s.columns, s.viewport.clone())
+    });
+    let Some(doc) = run.opened.doc.as_mut() else {
+        return;
+    };
+    let file_len = doc.len();
+    // 索引按 `&mut` 借出去：滚动要建立当前 L1 区间的 L2 细锚点。
+    // 没有 L2 时每次滚动要从 64 MiB 的锚点扫到目标行（实测 77 ms/帧）。
+    let index = match &mut run.opened.index {
+        IndexState::Ready(idx) => Some(idx),
+        // 索引还在后台建：「已扫过的部分」仍然可以精确回答，所以照样传进去 ——
+        // `locate_line_cached` 会在没覆盖到的地方自动退化成估算。
+        IndexState::Building(_) | IndexState::Disabled => None,
+    };
+    let mut ctx = crate::scroll::ScrollContext {
+        doc,
+        index,
+        file_len,
+    };
+    let out = crate::scroll::scroll(&current, &mut ctx, request, WHEEL_LINES);
+    let new_top = out.viewport.top_line;
+    let bytes = out.viewport.bytes_read;
+    // 状态栏的「行号段」是否变了：变了才重画状态栏那一条。
+    let status_changed = with_cell(|c| {
+        let Some(s) = c.state.as_mut() else {
+            return false;
+        };
+        let before = s.viewport.top_line;
+        let was_exact = s.viewport.exact;
+        s.set_viewport(out.viewport);
+        let changed = before != new_top || was_exact != s.viewport.exact;
+        if changed {
+            // 只换「行 M」那一段 —— **不能**碰 `total_segment`。
+            // 早期版本把两者塞进同一个槽位，结果状态栏显示成「共 5000000 行」：
+            // 总行数被当前行号顶掉了。见 `view::render_status` 的注释。
+            let position = position_segment(s.viewport.top_line, s.viewport.exact);
+            let total = s.total_segment.clone();
+            s.status = s
+                .status_parts
+                .render_with_position(total.as_deref(), Some(&position));
+        }
+        changed
+    });
+    // 脏区域：正文区永远脏（GDI 没有纹理平移）；状态栏只在文字变了时脏。
+    let dirty = if status_changed {
+        DirtyRegion::body_and_status()
+    } else {
+        DirtyRegion::body_only()
+    };
+    invalidate(hwnd, dirty);
+    if scroll_debug() {
+        eprintln!("scroll move: top_line={new_top} bytes={bytes} status_changed={status_changed}");
+    }
+    let _ = (page_rows, columns);
+}
+
+/// 把脏区域翻译成 `InvalidateRect` 并同步重绘（`UpdateWindow`）。
+///
+/// # 为什么同步
+///
+/// 不同步的话，一帧的耗时会分散到「消息循环什么时候轮到这个 `WM_PAINT`」上，
+/// 而「滚动帧 ≤ 8 ms」这条验收测的是**绘制本身**。`UpdateWindow` 让
+/// `WM_PAINT` 在这次调用内走完，于是 `PDC_DEBUG_SCROLL` 的 `scroll_frame`
+/// 读到的就是真实的一帧。
+///
+/// 唯一的例外也是首帧：那里同样用 `repaint_now`，理由相同。
+fn invalidate(hwnd: HWND, dirty: DirtyRegion) {
+    // 先记进全局状态：`WM_PAINT` 会读它决定画哪几块。
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.pending = dirty;
+        }
+    });
+    let (w, h) = client_size(hwnd);
+    let scale = projectdocs_platform::dpi_scale(hwnd);
+    let status_h = view::scaled_status_bar_height(scale).min(h);
+    let mut rects: Vec<RECT> = Vec::with_capacity(2);
+    if dirty.whole_window {
+        rects.push(RECT {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        });
+    } else {
+        if dirty.body {
+            rects.push(RECT {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: (h - status_h).max(0),
+            });
+        }
+        if dirty.status_bar {
+            rects.push(RECT {
+                left: 0,
+                top: (h - status_h).max(0),
+                right: w,
+                bottom: h,
+            });
+        }
+    }
+    // SAFETY: hwnd 有效；每个 rect 都是栈上结构的值的引用，只在本次调用期间有效。
+    unsafe {
+        for r in &rects {
+            let _ = InvalidateRect(Some(hwnd), Some(r), false);
+        }
+        let _ = UpdateWindow(hwnd);
+    }
+}
+
+/// `WM_MOUSEWHEEL`：`GET_WHEEL_DELTA_WPARAM(wparam)` 的正负决定方向。
+///
+/// 一格 = `WHEEL_DELTA`（120）。用整数除法而不是浮点：触控板会给出 40、80 这种
+/// 分数格，`delta / 120` 会得到 0（不动）或 1，反正是「按格滚」的语义。
+fn wheel_request(wparam: WPARAM) -> Option<crate::scroll::ScrollRequest> {
+    let raw = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+    let lines = raw / 120;
+    if lines == 0 {
+        // 小于一格：按格的符号滚一格，否则触控板的细滚动会完全没反应。
+        return (raw != 0).then_some(crate::scroll::ScrollRequest::Lines(if raw > 0 {
+            1
+        } else {
+            -1
+        }));
+    }
+    Some(crate::scroll::ScrollRequest::Lines(lines))
+}
+
+/// `WM_VSCROLL` 的 `LOWORD(wparam)` 翻译成滚动语义。
+fn vscroll_request(wparam: WPARAM) -> Option<crate::scroll::ScrollRequest> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SB_BOTTOM, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK,
+        SB_TOP,
+    };
+    let code = (wparam.0 & 0xFFFF) as u16 as i32;
+    if code == SB_LINEUP.0 {
+        Some(crate::scroll::ScrollRequest::Lines(-1))
+    } else if code == SB_LINEDOWN.0 {
+        Some(crate::scroll::ScrollRequest::Lines(1))
+    } else if code == SB_PAGEUP.0 {
+        Some(crate::scroll::ScrollRequest::Page(-1))
+    } else if code == SB_PAGEDOWN.0 {
+        Some(crate::scroll::ScrollRequest::Page(1))
+    } else if code == SB_TOP.0 {
+        Some(crate::scroll::ScrollRequest::ToLine(0))
+    } else if code == SB_BOTTOM.0 {
+        Some(crate::scroll::ScrollRequest::ToEnd)
+    } else if code == SB_THUMBTRACK.0 || code == SB_THUMBPOSITION.0 {
+        // 拖动滑块：`HIWORD` 是**位置**（不是行号）。没有滚动的可滚动范围信息
+        // （R5 不画真滚动条，见 `wnd_proc` 里 `WM_VSCROLL` 的注释），所以把它当成
+        // 「相对方向」用 —— 这是「不显示滚动条」这一决定下的最小合理行为。
+        let pos = ((wparam.0 >> 16) & 0xFFFF) as i32;
+        Some(crate::scroll::ScrollRequest::Lines(pos.signum()))
+    } else {
+        None
+    }
 }
 
 /// 客户区尺寸。
@@ -1029,10 +1667,10 @@ mod tests {
         set_content(&r, 60);
         with_cell(|c| {
             let s = c.state.as_ref().unwrap();
-            assert_eq!(s.rows.len(), 2);
-            assert_eq!(s.top_line, 0);
+            assert_eq!(s.viewport.rows.len(), 2);
+            assert_eq!(s.viewport.top_line, 0);
             assert!(s.message.is_none());
-            let text = String::from_utf16(&s.rows[0].line.units).unwrap();
+            let text = String::from_utf16(&s.viewport.rows[0].line.units).unwrap();
             assert_eq!(text, "alpha");
             assert!(!s.first_painted);
         });
@@ -1082,7 +1720,7 @@ mod tests {
         set_content(&r, 60);
         with_cell(|c| {
             let s = c.state.as_ref().unwrap();
-            assert!(s.rows.is_empty());
+            assert!(s.viewport.rows.is_empty());
             let msg = String::from_utf16(s.message.as_ref().unwrap()).unwrap();
             assert!(msg.contains("打不开这个文件"), "{msg}");
             let status = String::from_utf16(&s.status).unwrap();

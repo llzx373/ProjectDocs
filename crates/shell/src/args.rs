@@ -44,6 +44,16 @@ pub struct ParsedArgs {
     pub no_index: bool,
     /// `--quit-after-first-frame`（隐藏）：首帧提交后立即退出，供基准重复测 T1。
     pub quit_after_first_frame: bool,
+    /// `--goto-line <N>`（隐藏）：打开后直接跳到第 N 行（1 基）。
+    ///
+    /// 它走的**就是 `Ctrl+G` 那条路径**（`ScrollRequest::ToLine`），所以截图验收与
+    /// 手动操作演示的是同一段代码。早期版本做成「启动时把 `top_line` 设成 N」，
+    /// 那是另一条路径 —— 用它截出来的图不能证明 `Ctrl+G` 能用。
+    pub goto_line: Option<u64>,
+    /// `--goto-end`（隐藏）：打开后直接跳到文件末尾（= 按 `Ctrl+End`）。
+    ///
+    /// 同样走真实路径（`ScrollRequest::ToEnd` → `core::last_lines`）。
+    pub goto_end: bool,
 }
 
 /// 参数错误。
@@ -86,6 +96,8 @@ where
     let mut readonly = false;
     let mut no_index = false;
     let mut quit_after_first_frame = false;
+    let mut goto_line = None;
+    let mut goto_end = false;
     let mut want_help = false;
     let mut want_version = false;
     let mut ignored: Vec<String> = Vec::new();
@@ -113,6 +125,16 @@ where
             "--no-index" => no_index = true,
             // 隐藏选项（刻意不进 --help，见 main.rs 的说明）：给基准重复测 T1 用。
             "--quit-after-first-frame" => quit_after_first_frame = true,
+            // R5 的截图验收用：等价于打开后按 Ctrl+G 输入 N 再回车。
+            "--goto-end" => goto_end = true,
+            "--goto-line" => {
+                let v = iter.next().ok_or(ArgError::MissingValue("--goto-line"))?;
+                let v = v.to_string_lossy().into_owned();
+                let n = v
+                    .parse::<u64>()
+                    .map_err(|_| ArgError::Unknown(format!("--goto-line {v}")))?;
+                goto_line = Some(n.max(1));
+            }
             // SPEC §9.2 已认可、本阶段未实现：接受并忽略。
             "--diff" | "--wait" | "--json" => {
                 // `--wait <文件>` 的取值在下一次迭代会作为位置参数被收进 ignored，无需特殊处理。
@@ -152,6 +174,8 @@ where
         readonly,
         no_index,
         quit_after_first_frame,
+        goto_line,
+        goto_end,
     })
 }
 

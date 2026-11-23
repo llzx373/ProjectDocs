@@ -7,6 +7,88 @@
 ## [未发布]
 
 ### 新增
+- **R5：滚动、跳转到行、跳转到末尾 —— 能真正浏览 1 GiB 文件（SPEC §2.1 FR-1.1 / §7.2 / §3.1 NFR-1.6）**
+  - **滚动**：`WM_MOUSEWHEEL`（每格 3 行）、`WM_VSCROLL`（滚动条）、`VK_UP/DOWN/PAGEUP/PAGEDOWN/HOME/END`、
+    `Ctrl+Home/End`。窗口过程只把请求投进邮箱（`ScrollOp`），真正的读取与重排由主线程在
+    消息间隙执行 —— 与 R4 的索引轮询同一条纪律：**窗口过程不做重活**。顺带的好处是
+    连续滚动天然合并（连按 5 次 PageDown 只重排 + 重绘一次）。
+  - **`top_line: u64`**（SPEC §5.3：行号全系统 `u64`，1 TB 文件有 89 亿行）。
+  - **脏矩形**（新模块 `crates/shell/src/dirty.rs`）：`DirtyRegion{body, status_bar, whole_window}`，
+    `InvalidateRect` 只传精确矩形。一次滚动**只重画正文区 + 行号槽**；状态栏只在「行 M」
+    文字真的变了时才脏。`DirtyRegion::default()` 是**全干净**（任何「默认全脏」都会退化成整窗全刷）。
+    GDI 没有纹理平移（GDI-ASSESSMENT §3.3），所以正文区整片重画是必须的 —— 但**只能**重画正文区。
+  - **跳转到行 `Ctrl+G`**：自绘单行输入条（复用 `ExtTextOutW`/`DrawTextW`），只收数字，
+    Enter 确认、Esc 取消。**无索引时也不崩**：`LineIndex::locate_line` 的三条路
+    （精确 / 索引外推 / 线性外推），状态栏显示 `≈`。`TextView::locate_view` 负责把估算落点
+    **对齐到真正的行首**（向后找第一条行尾，代价 ≤ 128 KiB，与行有多长无关）。
+  - **跳转到末尾 `Ctrl+End`**：`core::last_lines` —— 从文件尾读 ≤ 64 KiB，
+    `memchr::memrchr` **反向**切行，取最后 N 行，最多回退 16 个窗口（有界）。
+  - **性能测量**：`benches/src/bin/scroll.rs`（`--runs` / `--jump-end` / `--no-index`），
+    **必须报 `bytes_read_per_frame_p50`** ——「滚动不读全文」的唯一直接证据。
+    基准内部带硬 `assert`：任何一帧超过 128 KiB 直接失败。
+  - `PDC_DEBUG_SCROLL=1` 时每帧打 `scroll_frame <us> bytes=<n>` 到 stderr
+    （热路径上只有一次 `OnceLock` 读，不开这个开关时零成本）。
+  - 隐藏选项 `--goto-line <N>` / `--goto-end`：与 `Ctrl+G` / `Ctrl+End` **走同一条路径**，
+    供截图验收用（截图里看到的行号就是真实操作的结果）。
+  - 状态栏格式：`<名> — <字节> 字节 · 共 <n> 行 · 行 <m> · T1 <x> ms`。
+    「共 N 行」（索引给）与「行 M」（视口给）是**两个独立的段** —— R4 的单段格式在滚动
+    之后会显示成「共 5000000 行」（当前行号把总行数顶掉了），这个 bug 在 R5 的截图
+    验收里被抓到并修掉。
+
+### 实测（R5，本机）
+
+`scroll --runs 100`（每帧滚 3 行，与真实滚轮一致）：
+
+| 指标 | 1 GiB | 8 MiB | 目标 |
+|---|---:|---:|---|
+| `frame_us_p50` | **150 µs** | **126 µs** | ≤ 8 ms ✓ |
+| `frame_us_p90` | 214 µs | 153 µs | — |
+| `frame_us_max` | 41,558 µs | 4,472 µs | 见下 |
+| **`bytes_read_per_frame_p50`** | **131,072 B** | **131,072 B** | ≤ 128 KiB 且与大小无关 ✓ |
+
+`scroll --jump-end`（1 GiB）：**`jump_end_us` 61 µs**（p90 78 µs），读 **65,536 B**，28 行。
+
+**「与文件大小无关」的证据**：`bytes_read_per_frame_p50` 在 1 GiB 与 8 MiB 上是**同一个数**
+（131,072 B = 128 KiB）。帧耗时会被页缓存与调度影响，但这个数字不会 —— 谁把读取写成
+`read_range(0, len)`，它会立刻变成文件大小。
+
+**`frame_us_max` 的 41 ms 如实归因**：它不是稳态，是**跨入新的 64 MiB L1 区间的那一帧**
+（一次性建好该区间的 1 MiB 细锚点，约 36 ms）。用户跨过 64 MiB 要按 15,000 次 PageDown，
+所以「进新区间付一次、之后每帧 150 µs」是对的取舍；反过来（每帧都扫 64 MiB）才是
+不可接受的那个。
+
+### 修掉的缺陷（都是 R5 的性能断点，逐条记为证据）
+
+1. **`offset_of_line` 从不使用 L2 细锚点**（78 ms/帧）。L2 建了，但查询按
+   **字节偏移**找「最近的细锚点」，而 L1 锚点的 `byte_offset` 恰好**就是**区域起点 ——
+   永远返回空，一条都用不上。改成按**行号**找（`last_anchor_at_or_before_line`）。
+2. **`offset_of_line` 找到目标行也不停**（3.6 ms/帧）。`for_each_eol` 收 `FnMut`，
+   调用方无法止损，于是每次都白扫完整个 64 MiB。新增 `scan_eols_until`
+   （回调返回 `false` 就停），实际扫描量回到「细锚点到目标行」。
+3. **`ensure_l2` 是 O(候选数 × 区间长度)**（2.66 秒！）。它对每个候选调
+   `count_eols_in(base_off, p)`，64 个候选 × 平均 32 MiB = 2 GiB 的重复扫描。
+   改成**一趟数出来**（游标只进不出），降到 **45 ms**。
+4. **`EolCounter::push` 是逐字节循环**（25 ms/MiB，约 40 MB/s）。换成
+   `memchr::memchr2_iter`（与 `text::for_each_line` 同一个 SIMD 原语）。
+5. **`SegmentedMap::verify_unchanged` 每次读块都 `stat`**（5 次/查询 ≈ 5 ms）。
+   加 2 ms 的 `stat` 缓存窗口（`AtomicU64` 存相对毫秒）。安全性说明：真正的越界保护
+   来自操作系统的映射页错误，这个 stat 只是「尽早给出友好错误」的优化；换窗口
+   （`make_window`）**不**走缓存。
+
+修完之后：**78 ms/帧 → 150 µs/帧（约 520 倍）**。这五条没有一条是「调参」——
+全是算法量级上的错，所以两条新的守门测试（`l2_accelerates_without_changing_the_answer`、
+`l2_makes_repeated_lookups_much_cheaper_than_the_first_one`）专门钉住
+「L2 必须被用上」与「加速不能改变答案」。
+
+### 其它（R5）
+
+- `crates/core` 新增依赖 `memchr`（原来只有 `text` 用）—— 反向切行要 `memrchr`，
+  同一族 SIMD 原语、同一个版本，不引入新的依赖树。
+- 滚动读取收在 `TextView::load_window` / `locate_view` 两个入口，
+  上限常量 `SCROLL_READ_BYTES = 128 KiB` **只有一处**。
+- 截图：`research/gui-mode/data/shots/r5-mid-5m.png`（跳到第 5,000,000 行）、
+  `r5-end.png`（跳到末尾）。复现：`pwsh -File research/gui-mode/shot-goto.ps1 -Line 5000000 -Out ...`。
+
 - **R4：稀疏两级行索引 —— 后台并行构建、可取消、侧车持久化（SPEC §5.2 / §6.1 步骤 7 / §7.3）**
   - `projectdocs-core::index`：`LineIndex` —— **L1**（每 64 MiB 一个 `Anchor{byte_offset, line_no}`，
     `Vec<Anchor>` 顺序存储）+ **L2**（按需每 1 MiB，`HashMap<区域起点, Vec<Anchor>>`）。

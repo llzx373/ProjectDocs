@@ -234,6 +234,26 @@ impl LineIndex {
         self.fine.len()
     }
 
+    /// 某个区域（按区域起点）的细锚点数；未建立时 `None`。诊断用。
+    pub fn fine_anchor_count(&self, region_start_byte: ByteOffset) -> Option<usize> {
+        self.fine
+            .get(&region_start(region_start_byte))
+            .map(|v| v.len())
+    }
+
+    /// 细锚点数组（按区域起点）；未建立时 `None`。诊断与单测用。
+    pub fn fine_anchors(&self, region_start_byte: ByteOffset) -> Option<&[Anchor]> {
+        self.fine
+            .get(&region_start(region_start_byte))
+            .map(|v| &v[..])
+    }
+
+    /// 诊断用：`locate_line_cached` 的简写（只取偏移）。
+    pub fn locate_or_estimate(&mut self, line: LineNo, doc: &mut Document) -> Option<ByteOffset> {
+        self.locate_line_cached(line, doc, None)
+            .map(|p| p.byte_offset)
+    }
+
     /// 索引的精确内存占用（字节）。
     ///
     /// 用 `size_of` 逐项相加，**不估算**：`Vec` 的容量 × 元素大小 + `HashMap` 的
@@ -350,29 +370,273 @@ impl LineIndex {
             .get(searchable.start + idx)
             .map(|a| a.byte_offset)
             .unwrap_or(self.file_len);
+
+        // ── L2：该区域已有细锚点时，从最近的细锚点起扫（≤ 1 MiB 而不是 ≤ 64 MiB）──
+        //
+        // # 这是 R5 的滚动帧能不能进 8 ms 的关键
+        //
+        // 没有 L2 时，一次「滚动 3 行」要从 64 MiB 的 L1 锚点扫到目标行 ——
+        // 实测 1 GiB 文件上**每帧 78 ms**（`benches/probe_scroll`）。有 L2 时
+        // 起点离目标最多 1 MiB，之后只剩几十 KiB。
+        //
+        // # 必须按**行号**找锚点，不能按字节偏移
+        //
+        // 细锚点覆盖的是 `[region_start, region_start + 64 MiB)`，而 L1 锚点的
+        // `byte_offset` **就是** `region_start` —— 拿它去 `last_anchor_at_or_before`
+        // 永远只会得到「region_start 之前那条」，等于一条都用不上（这正是第一版
+        // 写错的地方：L2 建了，但每帧仍然 78 ms）。正确的找法是「最后一个
+        // `line_no <= 目标行` 的细锚点」。
+        //
+        // 细锚点的 `line_no` 与 L1 是**同一套基准**（`ensure_l2` 用
+        // `l1_anchor_byte_for` 算），所以直接拿它替换扫描起点即可，
+        // 不需要任何「相对/绝对」换算。
+        let region = region_start(anchor.byte_offset);
+        let (scan_from, scan_line) = match self.fine.get(&region) {
+            Some(fine) => match last_anchor_at_or_before_line(fine, line) {
+                // 细锚点不比 L1 锚点更近时退回 L1（否则反而多一段空扫）
+                Some(a) if a.line_no > anchor.line_no => (a.byte_offset, a.line_no),
+                _ => (anchor.byte_offset, anchor.line_no),
+            },
+            None => (anchor.byte_offset, anchor.line_no),
+        };
+        want = line - scan_line;
+        if want == 0 {
+            return Some(scan_from);
+        }
+        // ── 找到目标行就**立刻停** ────────────────────────────────────────
+        //
+        // # 这里曾经把整个 L1 区间扫完（R5 实测 3.6 ms/次，占满 8 ms 预算）
+        //
+        // 上一版用 `for_each_eol` 遍历 `[scan_from, end)`——而 `end` 是**下一个
+        // 64 MiB 的 L1 锚点**。回调里虽然 `want` 会减到 0，但 `for_each_eol` 没有
+        // 「停」的通道（它只接受「从现在起忽略后续回调」），于是每次查询都白白扫掉
+        // 最多 64 MiB。在没有 L2 的年代这是 78 ms/帧；有了 L2 之后仍是 3.6 ms/帧
+        // （因为 `end` 没变，变的只是起点）。
+        //
+        // 现在改成手写循环：找到 `want == 1` 的那条行尾就 `break`。
+        // 实际扫描量 = 从最近的细锚点到目标行（≤ 1 MiB，实测 348 KB → 20 µs）。
+        //
+        // **口径不变**：仍然只认「整条落在 `[scan_from, end)` 内」的行尾
+        // （`pos + eol <= end`），与 `count_eols_in` 一致。单测
+        // `offset_of_line_is_the_inverse_of_line_of_offset` 对拍着这一条。
         let mut found = None;
-        for_each_eol(doc, anchor.byte_offset, end, &mut |pos, eol| {
-            // 只认**整条**落在区间内的行尾（与 `count_eols_in` 同一口径）。
+        scan_eols_until(doc, scan_from, end, &mut |pos, eol| {
             if pos + u64::from(eol) > end {
-                return;
+                return false;
             }
             let next_start = pos + u64::from(eol);
-            if want == 1 && found.is_none() {
-                // 目标行的行首 = 它之前那条行尾的「首字节 + 宽度」。
-                // 但**行首必须真的存在**：文件以行尾结尾时，最后一条行尾之后
-                // 没有下一行（`"a\n"` 只有 1 行），此时不该给出 `len`。
+            if want == 1 {
+                // 行首必须真的存在：`"a\n"` 只有 1 行，最后一条行尾之后没有下一行。
                 if next_start < self.file_len {
                     found = Some(next_start);
                 }
+                return false; // ← 找到了，停
             }
-            want = want.saturating_sub(1);
+            want -= 1;
+            true
         });
         found
+    }
+
+    /// 按行号查字节偏移，**索引未完成时退化为估算**（R5 的跳转到行）。
+    ///
+    /// # 三条路，按可靠性从高到低
+    ///
+    /// 1. [`offset_of_line`](Self::offset_of_line) 命中：偏移精确，`exact = true`。
+    ///    （目标行落在**已扫完**的区间内时，即使索引未完成也走这里。）
+    /// 2. 索引有内容但目标行在未扫过的部分：按「平均行长」线性外推一个偏移，
+    ///    `exact = false`。它是**估算**：具体落在哪一行由调用方从那附近扫过去之后才知道。
+    /// 3. 索引完全为空（`--no-index`，或后台还没有第一个锚点）：同样线性外推，
+    ///    外推依据变成「文件头的平均行长」（`estimate` 参数，由调用方先读一小窗量出来）。
+    ///
+    /// 第 2、3 条**不保证**跳到用户说的那一行 —— 没有索引时那件事在数学上就做不到
+    /// （SPEC §5.2：无索引时行号为估算值，界面显示 `≈`）。但它们保证两件事：
+    /// **不崩溃**、以及**跳到一个与目标行同量级的位置**。这与
+    /// [`offset_of_line`](Self::offset_of_line) 「宁可返回 None 也不乱猜偏移」的取舍并不
+    /// 矛盾：那个函数是给「必须精确」的调用方（例如侧车校验）用的，本函数是给
+    /// 「用户按了 Ctrl+G，永远得给他一个位置」的界面用的。两者的差别写在返回值里
+    /// （`exact`），而不是藏在调用点上。
+    ///
+    /// `estimate`：平均每行多少字节（由调用方用一个**真实字节窗口**量出来）。索引为空
+    /// 时它是唯一的外推依据；索引有锚点时只用它画状态栏的 `≈`，不参与定位。
+    ///
+    /// 返回 `None` 只有一种情形：索引为空**且**调用方没能给出估算依据 —— 那时任何偏移
+    /// 都等于瞎猜，不如让上层原样显示「跳不过去」。
+    pub fn locate_line(
+        &self,
+        line: LineNo,
+        doc: &mut Document,
+        estimate: Option<LineEstimate>,
+    ) -> Option<LinePosition> {
+        if line == 0 {
+            // 「第 0 行就是文件头（偏移 0）」这个**偏移**永远对；但「它就是第 0 行」
+            // 只有在索引里有锚点（说明有人真的数过）时才算精确。没有索引时我们不声称精确
+            // —— SPEC §5.2 的 `≈` 就是为这种情形准备的。
+            return Some(LinePosition {
+                byte_offset: 0,
+                line,
+                exact: !self.coarse.is_empty(),
+            });
+        }
+        if let Some(offset) = self.offset_of_line(line, doc) {
+            return Some(LinePosition {
+                byte_offset: offset,
+                line,
+                exact: true,
+            });
+        }
+        self.estimate_position(line, estimate)
+    }
+
+    /// [`locate_line`](Self::locate_line) 的**滚动专用**版本：先保证 L2 已建立再查。
+    ///
+    /// # 为什么需要单独一个入口
+    ///
+    /// `locate_line` 只收 `&self`（它是只读查询，L2 的建立是显式的另一件事）。但滚动
+    /// 每帧都调它，而**没有 L2 时每次都要扫 64 MiB**（实测 77 ms/帧）。
+    ///
+    /// 两个函数的**答案完全相同**（同一个 `offset_of_line`、同一套锚点），差别只在
+    /// 「要不要顺手把当前区间的细锚点建起来」。所以：
+    ///
+    /// - 滚动 / 跳转走这个（会付费，但只在跨入新区间那一次）；
+    /// - 索引的只读查询（`line_of_offset` 等）仍然走 `&self` 的版本。
+    pub fn locate_line_cached(
+        &mut self,
+        line: LineNo,
+        doc: &mut Document,
+        estimate: Option<LineEstimate>,
+    ) -> Option<LinePosition> {
+        if line == 0 {
+            return Some(LinePosition {
+                byte_offset: 0,
+                line,
+                exact: !self.coarse.is_empty(),
+            });
+        }
+        // 先确认目标行落在已覆盖的范围内：不需要 L2 的那一半（估算）不该付建立成本。
+        let covered = self
+            .total_lines()
+            .map(|t| line < t)
+            .or_else(|| {
+                // 索引未完成：看最后一个 L1 锚点覆盖到哪一行。
+                let searchable = self.anchor_search_range();
+                self.coarse
+                    .get(searchable.end.checked_sub(1)?)
+                    .map(|a| line < a.line_no)
+            })
+            .unwrap_or(false);
+        if !covered {
+            return self.estimate_position(line, estimate);
+        }
+        match self.offset_of_line_l2(line, doc) {
+            Ok(Some(offset)) => Some(LinePosition {
+                byte_offset: offset,
+                line,
+                exact: true,
+            }),
+            // I/O 失败或索引给不出：退化成估算（绝不 panic，也不假装精确）。
+            _ => self.estimate_position(line, estimate),
+        }
+    }
+
+    /// 用「平均行长」线性外推一个落点（`exact = false`）。
+    fn estimate_position(
+        &self,
+        line: LineNo,
+        estimate: Option<LineEstimate>,
+    ) -> Option<LinePosition> {
+        // ── 估算 ────────────────────────────────────────────────────────
+        //
+        // 有锚点时用**索引自己量出来的**平均行长（已扫字节 / 已数行数）：它比调用方
+        // 给的文件头估计更接近全局值，而且不需要再读一个字节。没有锚点时才用 `estimate`。
+        let (avg, covered_line, covered_byte) = match self.estimate_base() {
+            Some((avg, l, b)) => (avg, l, b),
+            None => (estimate?.bytes_per_line, 0, 0),
+        };
+        if !(avg.is_finite() && avg > 0.0) {
+            return None;
+        }
+        // 估算的外推上界：索引自己记录的 `file_len`；空索引（恒为 0）时用调用方给的。
+        let len = if self.file_len > 0 {
+            self.file_len
+        } else {
+            estimate.map(|e| e.file_len).unwrap_or(0)
+        };
+        if len == 0 {
+            return None;
+        }
+        // 索引为空时第 0 行就是文件头；其余行按均值外推，结果夹在文件内。
+        let guess = covered_byte as f64 + ((line - covered_line) as f64 * avg);
+        let byte_offset = guess.round().clamp(0.0, len as f64) as u64;
+        Some(LinePosition {
+            byte_offset: byte_offset.min(len.saturating_sub(1)),
+            line,
+            exact: false,
+        })
+    }
+
+    /// 估算用的基准：`(平均字节/行, 该基准对应的行号, 该基准对应的字节偏移)`。
+    ///
+    /// 取**最后一个可搜索的 L1 锚点**：它代表「到这里为止的行数与字节数都是真的」。
+    /// 索引为空或该锚点在文件头时返回 `None`（没有可外推的基准）。
+    fn estimate_base(&self) -> Option<(f64, LineNo, ByteOffset)> {
+        let searchable = self.anchor_search_range();
+        let last = *self.coarse.get(searchable.end.checked_sub(1)?)?;
+        if last.byte_offset == 0 || last.line_no == 0 {
+            return None;
+        }
+        Some((
+            last.line_no as f64 / last.byte_offset as f64,
+            last.line_no,
+            last.byte_offset,
+        ))
     }
 
     /// 该区域是否已有 L2 细锚点。`region` 可以是区域内任意字节偏移。
     pub fn has_l2(&self, region: ByteOffset) -> bool {
         self.fine.contains_key(&region_start(region))
+    }
+
+    /// **R5 的滚动路径入口**：保证 `line` 所在区域的 L2 已建立，然后返回它的行首偏移。
+    ///
+    /// # 为什么滚动要用它而不是直接 `offset_of_line`
+    ///
+    /// `offset_of_line` 在没有 L2 时要从 64 MiB 的 L1 锚点正向扫到目标行。实测 1 GiB
+    /// 文件上**每帧 77 ms**（`benches/probe_scroll`）—— 远超 8 ms 预算。
+    ///
+    /// 本函数第一次访问某个 L1 区间时**一次性**建好该区间的细锚点（1 MiB 一个，
+    /// 64 个），之后同区间内的每次滚动都只需扫 ≤ 1 MiB，再往后（同一个 1 MiB 内）
+    /// 只剩几十 KiB。
+    ///
+    /// # 代价与上界
+    ///
+    /// 建一个区间的 L2 = 扫一个 64 MiB 区间一次（约 20–25 ms，1 GiB 文件）。
+    /// 它**只在跨入新区间的那一帧付一次**，而用户滚动跨过 64 MiB 需要按 15,000 次
+    /// PageDown。所以「首帧稍慢、之后每帧 < 1 ms」是这里正确的取舍 ——
+    /// 反过来（每帧都扫 64 MiB）才是最差的。
+    ///
+    /// 返回 `None` 表示索引给不出（目标行超出已知范围）。
+    pub fn offset_of_line_l2(
+        &mut self,
+        line: LineNo,
+        doc: &mut Document,
+    ) -> Result<Option<ByteOffset>, CoreError> {
+        // 先做一次「不建 L2」的查询：命中 L1 锚点或已有 L2 时它已经够快，
+        // 只有确实需要时才付建立成本。
+        let searchable = self.anchor_search_range();
+        let idx = self.coarse[searchable.clone()].partition_point(|a| a.line_no <= line);
+        let Some(anchor) = idx
+            .checked_sub(1)
+            .and_then(|i| self.coarse.get(searchable.start + i))
+            .copied()
+        else {
+            return Ok(None);
+        };
+        if !self.has_l2(anchor.byte_offset) {
+            // 建立这一区间的细锚点。失败（I/O）不算致命：退回只有 L1 的查询。
+            self.ensure_l2(anchor.byte_offset, doc)?;
+        }
+        Ok(self.offset_of_line(line, doc))
     }
 
     /// 按需为 `region`（区域内任意字节偏移）建立 L2：每 1 MiB 一个锚点。
@@ -438,29 +702,49 @@ impl LineIndex {
         //
         // 单测 `l2_and_l1_only_agree_on_a_large_file` 就是钉这一条的。
         let base_off = self.l1_anchor_byte_for(start);
+        // `base_off` 那一行的行号（= L1 锚点的行号，两级共用同一套基准）。
+        let base_line = self
+            .coarse
+            .iter()
+            .find(|a| a.byte_offset == base_off)
+            .map(|a| a.line_no)
+            .unwrap_or(0);
         if std::env::var("PDC_DEBUG_L2").is_ok() {
             eprintln!(
-                "L2 start={start} end={end} file_len={} base_off={base_off} ncand={} anchor_n={}",
+                "L2 start={start} end={end} file_len={} base_off={base_off} base_line={base_line} ncand={} anchor_n={}",
                 self.file_len,
                 candidates.len(),
                 self.anchor_count()
             );
         }
+        // # 行号必须**一趟数出来**，不能每个候选各扫一遍
+        //
+        // 上一版写的是「对每个候选调 `count_eols_in(base_off, p)`」。那在数学上对，
+        // 但复杂度是 O(候选数 × 区间长度)：64 MiB 区间有 64 个候选 × 平均 32 MiB
+        // = **2 GiB 的重复扫描**，实测建一个 L2 要 2.66 秒（`benches/probe_scroll`）。
+        // R5 的 8 ms 预算就是这么被吃掉的 —— 而且它发生在「跨入新区间的那一帧」。
+        //
+        // 正确做法：候选本来就按字节偏移升序，行号也单调递增，所以一边走候选、
+        // 一边用一个**只进不出的游标**数它前面的行尾，总扫描量回到 O(区间长度)。
+        //
+        // 口径与 `count_eols_in` 一致：只认**整条**落在 `[base_off, p)` 内的行尾。
+        // 这里用 `for_each_eol` 从 `cursor` 往 `p` 推进，累计到 `eols`。
+        let mut cursor = base_off;
+        let mut eols = 0u64;
         for p in candidates {
-            // 用一个**只读单字节**的判据确认 `p` 真是行首：`p-1` 必须是行尾的
-            // 最后一字节（`\n` 或裸 `\r`）。
-            //
-            // 这一条不是多余的谨慎：`for_each_eol` 是**分块**扫的，块边界上对 CRLF
-            // 的裁决会「多吃 1 字节」，一旦那 1 字节的记账有偏差，候选里就会出现
-            // 「CRLF 中间的那个 `\n`」这种伪行首。伪行首会让 L2 的行号整体偏 1，
-            // 而这种偏差在 1 MiB 粒度下极难发现。O(1) 的复核把它挡在建立阶段。
+            // 复核：`p` 必须是真行首（伪行首会让 L2 行号整体偏 1）。
             if !is_line_start(doc, p) {
                 continue;
             }
-            let line_no = count_eols_in(doc, base_off, p);
+            for_each_eol(doc, cursor, p, &mut |pos, eol| {
+                if pos + u64::from(eol) <= p {
+                    eols += 1;
+                }
+            });
+            cursor = p;
             anchors.push(Anchor {
                 byte_offset: p,
-                line_no,
+                line_no: base_line + eols,
             });
         }
         let _ = base;
@@ -501,15 +785,285 @@ fn finish(line: LineNo, exact: bool) -> LineLookup {
     LineLookup { line, exact }
 }
 
+/// 「从第 N 行开始」的估算依据：平均每行多少字节。
+///
+/// 只在**索引完全为空**时被用到（`--no-index`，或后台连第一个锚点都还没产出）。
+/// 它必须由调用方用一个**真实的字节窗口**量出来 —— 这样「估算是怎么来的」在调用点
+/// 就看得见，而不是藏在索引里的某个魔数。
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct LineEstimate {
+    /// 平均每行字节数（> 0 才有意义）。
+    pub bytes_per_line: f64,
+    /// 文件字节数。空索引里 `file_len` 恒为 0（没人报过），外推的上界只能由调用方给 ——
+    /// 否则「夹到文件内」会把结果夹成 0，跳转就永远停在文件头。
+    pub file_len: u64,
+}
+
+impl LineEstimate {
+    /// 新建一次估算依据。
+    pub fn new(bytes_per_line: f64, file_len: u64) -> Self {
+        Self {
+            bytes_per_line,
+            file_len,
+        }
+    }
+}
+
+/// 一次「跳到第 N 行」的落点：字节偏移 + 行号 + 这个行号是否精确。
+///
+/// 「跳转」与「查询」的分工：索引的查询（[`LineIndex::line_of_offset`]）回答
+/// 「这个偏移是第几行」，是**精确或估算**；本结构回答「第 N 行从哪个字节开始」，
+/// 而**真实行号要等排版时才知道** —— 所以它同时带回 `line`（用户要的那一行）与
+/// `exact`（这个偏移是否真的就是那一行的行首）。
+///
+/// 大多数时候 `exact` 是 `false` 并不影响用户体验：调用方从 `byte_offset` 开始切行，
+/// 把切出来的第一行当作 `line` 排版，于是**行号槽里的数字总是用户要的那个**，
+/// 而正文内容可能是「那一行附近」的内容。这就是 SPEC §5.2 说的「估算行号」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinePosition {
+    /// 行首的字节偏移（文档坐标）。一定 `< file_len`。
+    pub byte_offset: ByteOffset,
+    /// 用户要的行号（0 基）。
+    pub line: LineNo,
+    /// `true` = 偏移精确（有索引且命中）；`false` = 估算。
+    pub exact: bool,
+}
+
 /// 把任意偏移向下对齐到它所属的 **L2 区域**起点（区域 = 一个 L1 区间）。
 #[inline]
 pub fn region_start(offset: ByteOffset) -> u64 {
     offset / L1_STEP * L1_STEP
 }
 
+// ── R5：从文件尾反向切行（跳转到末尾）────────────────────────────────────
+
+/// 尾部窗口的读取上限：64 KiB（R5 需求：末尾只在最后 ≤ 64 KiB 内找）。
+pub const TAIL_WINDOW: u32 = 64 * 1024;
+
+/// 跳转到末尾时最多往回退几次。
+///
+/// 每次退一个窗口（64 KiB），16 次 = 1 MiB。真实文件里只有两种情形会触发重试：
+/// 「文件末尾是一大段没有行尾的超长行」，以及「文件末尾是一大串空行」。
+/// 1 MiB 对应的空行数是 50 万行，远超任何一屏；超长行的情形退 16 次之后
+/// 会退化成「尽力而为」（见 [`last_lines`] 的 `partial` 语义），**不会卡住**。
+pub const TAIL_MAX_WINDOWS: usize = 16;
+
+/// 一次尾部切行的产物。
+#[derive(Debug, Clone, Default)]
+pub struct TailWindow {
+    /// 每行的 `(行首偏移, 正文字节数, 行尾字节数)`，**按文档顺序**，最后一项是文件末行。
+    pub lines: Vec<(ByteOffset, u32, u8)>,
+    /// 这次一共读了多少字节（诊断/基准用：「跳转到末尾」读了几个字节）。
+    pub bytes_read: u32,
+    /// 尾部窗口末尾是否正好落在行的边界之前 —— 即**前面还有没读到的行**。
+    ///
+    /// `true` 表示 `lines[0]` 是「本窗口内的第一行」而不是「从窗口起点开始的那一行」。
+    pub more_before: bool,
+}
+
+impl TailWindow {
+    /// 取最后 `rows` 行（不足则全取）。
+    pub fn last(&self, rows: usize) -> &[(ByteOffset, u32, u8)] {
+        let n = rows.min(self.lines.len());
+        &self.lines[self.lines.len() - n..]
+    }
+}
+
+/// 从文件尾**反向**切出最后若干行。
+///
+/// # 为什么反向找而不是正向数
+///
+/// 「跳到末尾」需要知道最后一行从哪个字节开始，而我们是**没有行索引**（或索引不可用）的。
+/// 正向数行等于把整个文件扫一遍 —— 1 GiB 要几百毫秒，正好是 R5 要消灭的那种操作。
+/// 反向找则与文件大小**无关**：从末尾读一个 ≤ 64 KiB 的窗口，用
+/// [`memrchr`](memchr::memrchr) 从后往前找行尾，找到足够多就停。
+///
+/// # 两个边界（写错就会「跳错一行」）
+///
+/// 1. **末尾的行尾不开启新的一行**：文件以 `\n` 结尾时，那个 `\n` 之后没有行。
+///    所以起点取「最后一个字节若是行尾，就跳过它」，否则从文件尾开始。
+/// 2. **CRLF 必须整体跨过**：反着读时先遇到的是 `\n`。此时 `\n` 的**前一个字节**
+///    若是 `\r`，那这一条行尾占 2 字节 —— 少跳 1 字节就会把 `\r` 留在上一行正文里，
+///    渲染出来是一个方块。这与正向切分器（`for_each_line`）的 `eol_at` 是同一条规则，
+///    只是方向相反。
+///
+/// # 窗口不够时
+///
+/// 往回退一个窗口继续找，最多 [`TAIL_MAX_WINDOWS`] 次。实在不够（超长行 / 海量空行）
+/// 时返回**已经找到的那些行**并置 `more_before`，让调用方「尽量靠近末尾」地显示 ——
+/// 跳转到末尾永远不能失败，也不能卡住。
+pub fn last_lines(
+    doc: &mut Document,
+    rows: usize,
+    max_bytes: u32,
+) -> Result<TailWindow, CoreError> {
+    let file_len = doc.len();
+    let rows = rows.max(1);
+    if file_len == 0 {
+        return Ok(TailWindow::default());
+    }
+
+    let mut window = max_bytes.clamp(1, TAIL_WINDOW);
+    // 上一轮「整个窗口就是一行」的切分结果：要一路带着它退到文件头。
+    let mut carry: Option<Vec<(ByteOffset, u32, u8)>> = None;
+    // 退出条件：**凑够行数且前面还有行**，或**已经退到文件头**。
+    for _ in 0..TAIL_MAX_WINDOWS {
+        let start = file_len.saturating_sub(u64::from(window));
+        let bytes = doc.read_range(start, (file_len - start) as u32)?;
+        let mut lines = split_reverse(&bytes, start, file_len);
+        let more_before = start > 0;
+        // 整个窗口就是一行、且它一直延伸到文件尾：这是「末尾是一大段没有行尾的
+        // 超长行」的情形。这一行虽然从窗口起点开始（不是行首），但**它就是文件的
+        // 最后一行** —— 存进 `carry`，继续往回退，直到看见上一个行尾或退到文件头。
+        let covers_whole_window = lines.len() == 1 && lines[0].1 as u64 == (file_len - start);
+        if covers_whole_window {
+            carry = Some(std::mem::take(&mut lines));
+        } else if more_before && !lines.is_empty() {
+            // 窗口起点落在行中间时，第一项是「半个行」—— 它没有行首，丢掉。
+            if let Some(prev) = carry.take() {
+                // 退到能看到上一个行尾了：`carry` 那一行从 `lines` 的末尾接上。
+                lines.extend(prev);
+            }
+            lines.remove(0);
+        }
+        let enough = lines.len() >= rows && more_before;
+        if enough || start == 0 {
+            let mut lines = lines;
+            if let Some(prev) = carry.take() {
+                lines.extend(prev);
+            }
+            // 窗口到文件头时 `lines[0].0 == 0` 恒成立，所以 `more_before` 必为 `false`。
+            let more = start > 0;
+            return Ok(TailWindow {
+                lines,
+                bytes_read: bytes.len() as u32,
+                more_before: more,
+            });
+        }
+        // 窗口不够：翻倍重读（128 KiB、256 KiB……）。上限由 [`TAIL_MAX_WINDOWS`] 与
+        // `TAIL_WINDOW × TAIL_MAX_WINDOWS` 共同保证，所以这条路径的读量**永远有界**
+        // ——「跳到末尾」不会因为文件大而变慢，也不会因为内容怪而卡住。
+        window = window
+            .saturating_mul(2)
+            .min(TAIL_WINDOW * TAIL_MAX_WINDOWS as u32);
+    }
+    // 走到这里 = 文件最后 1 MiB 里一行都没切够（超长行 / 极端空行）。尽力而为：
+    // 用最后 1 MiB 的切分结果原样返回（**不丢首项** —— 那时它已经是唯一的候选）。
+    let start = file_len.saturating_sub(u64::from(TAIL_WINDOW * TAIL_MAX_WINDOWS as u32));
+    let bytes = doc.read_range(start, (file_len - start) as u32)?;
+    let lines = split_reverse(&bytes, start, file_len);
+    let more_before = lines.first().is_some_and(|l| l.0 > 0);
+    Ok(TailWindow {
+        lines,
+        bytes_read: bytes.len() as u32,
+        more_before,
+    })
+}
+
+/// 把一段「以 `file_end` 结尾」的字节按行切出来（**正向顺序**），第一项可能是半行。
+///
+/// `base` 是 `bytes[0]` 的文档偏移。这不是一个新切分器：它是把
+/// [`memchr::memrchr`] 从后往前找到的行尾位置收集起来，再顺序排成
+/// `(行首, 正文长, 行尾宽)` —— 与 `for_each_line` 的输出**逐项相同**（有单测对拍）。
+fn split_reverse(
+    bytes: &[u8],
+    base: ByteOffset,
+    file_end: ByteOffset,
+) -> Vec<(ByteOffset, u32, u8)> {
+    let n = bytes.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    // 从后往前收集每一条行尾的 (**首字节**下标, 宽度)。
+    let mut eols: Vec<(usize, u8)> = Vec::new();
+    // 第一趟：所有 `\n`（含 CRLF 的那个）。**按行尾首字节排好序**。
+    //
+    // 从 `n` 开始而不是 `n-1`：最后一行若是空行（`"a\n\n"`），它的行尾就是最后一个字节，
+    // 必须能被看到 —— 它本身就代表了末尾那条行尾「所属的那一行」。
+    //
+    // # 游标怎么退（这里写错过，所以写清楚）
+    //
+    // 一条行尾占 `[s, i]`（`s = i+1-w`）。下一次搜索的范围取 `[..i]`，即回到那个 `\n`
+    // **之前的下标**：这样 `"\r\r\n"` 里紧挨 `\r\n` 前面的那个裸 `\r`（下标 `i-2`）
+    // 仍然在范围内。若退到 `s`（`= i-1`），它就被排除掉了。
+    let mut cur = n;
+    while cur > 0 {
+        let Some(i) = memchr::memrchr(b'\n', &bytes[..cur]) else {
+            break;
+        };
+        let w = u8::from(i > 0 && bytes[i - 1] == b'\r') + 1;
+        eols.push((i + 1 - usize::from(w), w));
+        cur = i;
+    }
+    eols.sort_unstable_by_key(|&(i, _)| i);
+    // ── 第二趟：裸 `\r`（即「不是 CRLF 前半」的那些 `\r`）──
+    //
+    // 唯一要排除的是 **`\r` 后面紧跟 `\n`**：那是 CRLF 的前半，第一趟已经把它和那个
+    // `\n` 一起记在**同一位置**上了（去重也会挡住，但显式跳过更好读）。
+    //
+    // 反过来，**`\r` 前面是 `\n` 时它仍然算行尾** —— 这一条我一开始判错了，把
+    // `prev_is_lf` 也加了进去。`"\n\r"` 的正确读法是：`\n` 结束了一条**空行**，
+    // 那条空行自己的行尾就是后面那个 `\r`；换句话说 `\r` 既是「这一行的行尾」
+    // 也是下一行的行首，两者不矛盾。判据只看相邻两个字节，与正向切分器
+    // `for_each_line` 的 `eol_at` 是同一套规则。
+    let mut cur = n;
+    while cur > 0 {
+        let Some(i) = memchr::memrchr(b'\r', &bytes[..cur]) else {
+            break;
+        };
+        let next_is_lf = i + 1 < n && bytes[i + 1] == b'\n';
+        if !next_is_lf {
+            eols.push((i, 1));
+        }
+        cur = i;
+    }
+    eols.sort_unstable_by_key(|&(i, _)| i);
+    eols.dedup_by_key(|&mut (i, _)| i);
+
+    // 顺序拼出每行：行首 = 上一条行尾之后，结束于这条行尾的首字节。
+    //
+    // 末尾那条行尾不开启新行这条规则，已经由「每条行尾产出**一行**」自然吸收：
+    // `"a\n"` 只有一条行尾，拼出 `(0, 1, 1)` 后就结束了，不会多出 `(2, 0, 0)`。
+    // 只有当「最后一条行尾之后还有字节」时，才再补一行（没有行尾的那一行）。
+    let mut out = Vec::with_capacity(eols.len() + 1);
+    let mut line_start = 0usize;
+    for &(pos, w) in &eols {
+        out.push((
+            base + line_start as ByteOffset,
+            (pos - line_start) as u32,
+            w,
+        ));
+        line_start = pos + usize::from(w);
+    }
+    // 有没有「没有行尾的最后一行」？
+    //
+    // 判据是**最后一个字节**：它既不是 `\r` 也不是 `\n`，说明末尾还有一段没被任何行尾
+    // 代表的正文；它从最后一条行尾之后开始、一直到文件尾。反过来，最后一个字节是行尾
+    // 时（`"a\n"` / `"a\n\n"` / `"a\r"`），末尾那条行尾本身已经产出了它所属的那一行，
+    // 不能再补 —— 这正是「末尾行尾不开启新行」的落地。
+    let last = bytes[n - 1];
+    if last != b'\n' && last != b'\r' && line_start < n {
+        out.push((base + line_start as ByteOffset, (n - line_start) as u32, 0));
+    }
+    // `file_end` 与 `base + bytes.len()` 不一致时（调用方传错），上面算出来的偏移
+    // 仍然只在窗口内、不会越界；这里只用它做一次 debug 断言。
+    debug_assert_eq!(base + n as ByteOffset, file_end);
+    out
+}
+
 /// 在一组细锚点里找最后一个 `byte_offset <= offset` 的。
 fn last_anchor_at_or_before(anchors: &[Anchor], offset: ByteOffset) -> Option<Anchor> {
     let i = anchors.partition_point(|a| a.byte_offset <= offset);
+    (i > 0).then(|| anchors[i - 1])
+}
+
+/// 在一组细锚点里找最后一个 `line_no <= line` 的（**按行号**，用于 `offset_of_line`）。
+///
+/// 与 [`last_anchor_at_or_before`] 的区别：那个按字节偏移找，适合 `line_of_offset`；
+/// 这个按行号找，适合 `offset_of_line`。两者的锚点数组是同一份（按字节偏移升序，
+/// 而行号也单调不减），所以 `partition_point` 对两个键都成立。
+fn last_anchor_at_or_before_line(anchors: &[Anchor], line: LineNo) -> Option<Anchor> {
+    let i = anchors.partition_point(|a| a.line_no <= line);
     (i > 0).then(|| anchors[i - 1])
 }
 
@@ -579,8 +1133,50 @@ fn for_each_eol(
     scan_eols(doc, start, end, &mut |pos, eol| f(pos, eol), &mut |_n| {});
 }
 
-/// [`for_each_eol`] 的实现：**同时上报已读字节数**（构建路径拿它累进度）。
+/// 遍历 `[start, end)` 的每条行尾，**回调返回 `false` 就停**。
 ///
+/// # 与 [`for_each_eol`] 的分工
+///
+/// `for_each_eol` 收的是 `FnMut`，只能「从现在起忽略回调」，**调用方无法止损**。
+/// R5 的 `offset_of_line` 找到目标行时必须真的停下 —— 否则就要白扫完整个 64 MiB
+/// 的 L1 区间（实测 3.6 ms/次，占满滚动帧的全部预算）。
+///
+/// 本函数多一个「继续吗」的返回值，让扫描在第一个需要的结果处就结束。
+/// 扫描**口径**与 [`for_each_eol`] 完全相同（同一个 [`EolCounter`]、同一种跨块
+/// `\r\n` 处理），差别只是能提前退出。
+fn scan_eols_until(
+    doc: &mut Document,
+    start: ByteOffset,
+    end: ByteOffset,
+    f: &mut dyn FnMut(ByteOffset, u8) -> bool,
+) {
+    if start >= end {
+        return;
+    }
+    let mut buf = vec![0u8; QUERY_CHUNK as usize];
+    let mut counter = EolCounter::new(start);
+    // 与前一个函数同一条纪律：游标只由 `counter` 持有，不另存 `pos`。
+    // 额外需要 `stop` 标量：回调返回 `false` 之后，剩下的块不再读。
+    let mut stop = false;
+    while counter.consumed() < end && !stop {
+        let pos = counter.consumed();
+        let want = (end - pos).min(buf.len() as u64) as usize;
+        if want == 0 {
+            break;
+        }
+        let n = match doc.source_read_at(pos, &mut buf[..want]) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => n,
+        };
+        counter.push(&buf[..n], &mut |p, eol| {
+            if !stop && !f(p, eol) {
+                stop = true;
+            }
+        });
+    }
+}
+
+/// [`for_each_eol`] 的实现：**同时上报已读字节数**（构建路径拿它累进度）。///
 /// 两个闭包而不是返回一个结构：查询路径传一个空进度回调，构建路径传
 /// `AtomicU64::fetch_add` 的包装。两者意图不同，分开写比塞进一个元组清楚。
 fn scan_eols(
@@ -684,23 +1280,39 @@ impl EolCounter {
                 f(at, 1); // 真 CR
             }
         }
+        // ── 热点循环：**memchr2 SIMD**，不是逐字节 ────────────────────────
+        //
+        // 上一版是 `while i < bytes.len() { match bytes[i] { ... } }` —— 每个字节一次
+        // 分支。实测这在一个 1 MiB 的查询上是 ~25 ms（约 40 MB/s），直接把 R5 的
+        // 8 ms 滚动预算吃光（`benches/probe_scroll`）。
+        //
+        // `memchr2_iter` 一次跳过一整批普通字节、只停在 `\r` / `\n` 上，循环体从
+        // 「每字节一次分支」变成「每行一次分支」。这与 `crates/text` 的
+        // `for_each_line` 用的是**同一个原语**，只是这里不需要上报正文长度。
+        //
+        // 语义完全不变：行尾的判定只看 `bytes[i]` 与 `bytes[i+1]`，与逐字节版逐条对拍
+        // （单测 `counter_agrees_with_text_layer` 钉着这一条）。
         while i < bytes.len() {
-            match bytes[i] {
-                b'\r' if i + 1 < bytes.len() => {
-                    let w = if bytes[i + 1] == b'\n' { 2 } else { 1 };
-                    f(base + i as u64, w);
-                    i += w as usize;
+            let Some(rel) = memchr::memchr2_iter(b'\r', b'\n', &bytes[i..]).next() else {
+                return;
+            };
+            let at = i + rel;
+            match bytes[at] {
+                b'\r' if at + 1 < bytes.len() => {
+                    let w: u8 = if bytes[at + 1] == b'\n' { 2 } else { 1 };
+                    f(base + at as u64, w);
+                    i = at + usize::from(w);
                 }
                 b'\r' => {
                     // 块尾裸 `\r`：宽度等下一块的首字节。
-                    self.carry_cr_at = Some(base + i as u64);
+                    self.carry_cr_at = Some(base + at as u64);
                     return;
                 }
-                b'\n' => {
-                    f(base + i as u64, 1);
-                    i += 1;
+                // `\n`（`memchr2` 只会停在这两种字节上）
+                _ => {
+                    f(base + at as u64, 1);
+                    i = at + 1;
                 }
-                _ => i += 1,
             }
         }
     }

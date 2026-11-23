@@ -76,6 +76,7 @@ dependencies = [
 name = "projectdocs-core"
 version = "0.1.0"
 dependencies = [
+ "memchr",
  "memmap2",
  "rayon",
 ]

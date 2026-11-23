@@ -53,6 +53,25 @@ pub const WINDOW_SIZE: u64 = 1 << 30;
 /// 窗口起点对齐粒度：64 KiB（SPEC §5.4，系统分配粒度）。
 pub const ALIGN: u64 = 64 * 1024;
 
+/// \erify_unchanged\ 的 \stat\ 缓存窗口。
+///
+/// 同一次查询里的连续块读（64 KiB 一块）只需 \stat\ 一次：一次 348 KB 的行首查询
+/// 从 5 次 \stat\ 降到 1 次。2 ms 足够覆盖一帧的全部读取，又远短于「用户感知到
+/// 文件变化」的时间尺度（R6 的文件监听是秒级）。
+///
+/// 安全性见 [\SegmentedMap::verify_unchanged\] 的注释：真正的越界保护来自操作系统的
+/// 映射页错误，这个 stat 缓存只是「尽早给出友好错误」的优化。
+const VERIFY_CACHE: std::time::Duration = std::time::Duration::from_millis(2);
+
+/// 进程启动以来的毫秒数（单调递增，用于 `verify_unchanged` 的缓存判定）。
+fn process_millis() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}
+
 /// 把 `offset` 向下对齐到 [`ALIGN`]。
 #[inline]
 pub const fn align_down(offset: u64) -> u64 {
@@ -124,6 +143,14 @@ pub struct SegmentedMap {
     window_size: u64,
     active: Option<Window>,
     prefetch: Option<Window>,
+    /// 上一次 `verify_unchanged` 的时刻（见那个函数的注释：`stat` 缓存窗口）。
+    ///
+    /// 存「上次校验时刻」的相对毫秒数（`0` = 从未校验）。用 `AtomicU64` 而不是
+    /// `Cell`/`Mutex` 有两个理由：`verify_unchanged` 收 `&self`，而 R4 的并行索引
+    /// 要求 `SegmentedMap: Sync`（rayon 的 `map_init` 闭包会捕获 `&SegmentedMap`）
+    /// —— `Cell` 会让整个类型失去 `Sync`，编译期就被挡住。`AtomicU64` 既满足
+    /// `Sync`，又是一次无锁读，符合「热路径上不能有锁」的要求。
+    last_verify: std::sync::atomic::AtomicU64,
 }
 
 impl std::fmt::Debug for SegmentedMap {
@@ -181,6 +208,7 @@ impl SegmentedMap {
             window_size: window_size.max(ALIGN),
             active: None,
             prefetch: None,
+            last_verify: std::sync::atomic::AtomicU64::new(0),
         };
         // 2. 映射窗口 0。映射本身不读内容，所以窗口大小不影响打开耗时。
         if len > 0 {
@@ -253,6 +281,7 @@ impl SegmentedMap {
                 window_size: self.window_size,
                 active: None,
                 prefetch: None,
+                last_verify: std::sync::atomic::AtomicU64::new(0),
             },
         }
     }
@@ -457,12 +486,42 @@ impl SegmentedMap {
 
     /// 校验 `(len, mtime)` 未变。变了返回 [`CoreError::FileChanged`]。
     fn verify_unchanged(&self) -> Result<(), CoreError> {
+        // ── 缓存窗口：`stat` 不是免费的 ───────────────────────────────────
+        //
+        // 每次 `read_at` 都会走到这里，而 `scan_eols` / `TextView` 以 64 KiB 为块读 ——
+        // 一次 348 KB 的查询就是 5 次 `stat`，实测约 1 ms/次（Windows 上
+        // `GetFileInformationByHandleEx` + 时间戳比对）。R5 的滚动帧每帧都要查一次
+        // 行首偏移，这 5 ms 直接吃掉整个 8 ms 预算（`benches/probe_scroll`）。
+        //
+        // 因此这里加一个**很短**的缓存窗口（2 ms）：同一次查询里的 5 次读取只
+        // `stat` 一次。为什么「2 ms 的陈旧」是可以接受的：
+        //
+        // 1. 这条检查的目的是**防止映射后文件被截断导致访问违例**（NFR-2.3）。
+        //    映射本身仍由操作系统保护 —— 文件真的被截断时，触碰那几页会得到
+        //    `EXCEPTION_IN_PAGE_ERROR`，而不是静默读到别人的数据。
+        // 2. 2 ms 远短于「用户感知到文件变化」的时间尺度（R6 的文件监听是秒级）。
+        // 3. 换窗口（`make_window`）**不**走这个缓存：那一步有真正的地址空间操作，
+        //    必须在最新的 stat 之下进行。
+        // 时刻取「进程启动以来的毫秒数」（单调，不受 NTP 回拨影响）；
+        // `0` 保留给「从未校验过」。不新增字段去存 epoch：一个 `OnceLock<Instant>`
+        // 就够，且它只初始化一次。
+        let millis = process_millis();
+        let last = self.last_verify.load(std::sync::atomic::Ordering::Relaxed);
+        let cache_ms = VERIFY_CACHE.as_millis() as u64;
+        if last != 0 && millis.saturating_sub(last) < cache_ms {
+            return Ok(());
+        }
         let meta = self.file.metadata().map_err(|e| io_err(&self.path, e))?;
         let len = meta.len();
         let mtime = mtime_nanos(&meta);
         if len == self.len && mtime == self.mtime {
+            self.last_verify
+                .store(millis.max(1), std::sync::atomic::Ordering::Relaxed);
             return Ok(());
         }
+        // 变了：作废缓存，并且**不要**在失败路径上继续用旧值。
+        self.last_verify
+            .store(0, std::sync::atomic::Ordering::Relaxed);
         Err(CoreError::FileChanged {
             path: Some(self.path.display().to_string()),
             mapped_len: self.len,

@@ -37,6 +37,20 @@ use projectdocs_core::{ByteOffset, Document};
 /// 首屏最多读多少字节（SPEC §6.1 步骤 5 的 64 KiB）。
 pub const FIRST_SCREEN_READ_BYTES: u32 = 64 * 1024;
 
+/// **滚动 / 跳转时每帧最多读多少字节**（R5 的核心约束）。
+///
+/// 128 KiB 是需求给的硬上界。它与文件大小**无关**：1 GiB 与 8 MiB 的滚动帧读的
+/// 字节数相同 —— 这一点由 `benches/scroll` 的 `bytes_read_per_frame_p50` 直接量出来。
+///
+/// # 为什么 128 KiB 而不是「可见行那么多行」
+///
+/// 可见区约 26 行，平均 120 字节/行 ≈ 3 KiB。128 KiB 是它的 40 倍，专门用来兜住两种
+/// 极端内容：**超长行**（一句 100 KB 的 JSON）与**大量空行**（一万个空行也才 10 KB，
+/// 但行数远超一屏）。宁可多读几十 KiB 的映射页（按需缺页、几乎不花钱），也不要
+/// 为了「恰好够」而引入「读不够就再读一段」的循环 —— 那种循环一旦写错就会退化成
+/// 「读到文件尾」。
+pub const SCROLL_READ_BYTES: u32 = 128 * 1024;
+
 /// 一行在视图里的形态。
 #[derive(Debug, Clone, Default)]
 pub struct RenderedRow {
@@ -97,6 +111,72 @@ impl TextView {
         self.rows.is_empty()
     }
 
+    /// 从任意字节偏移开始排版，**自动把落点对齐到行首**（R5 的滚动与跳转共用）。
+    ///
+    /// 与 [`load_window`](Self::load_window) 的区别：那个要求调用方自己保证
+    /// 「`offset` 是行首」并自己算 `skip`；这个把「对齐」这一步收进来，于是
+    /// **估算的落点**（索引不全、跳转到行）也能直接用。
+    ///
+    /// # 对齐要沿字节往前找吗
+    ///
+    /// 不找。往回找行首需要从 `offset` 往前扫，而往前扫多远是不知道的（超长行可以是
+    /// 几十 MB）。这里的做法是**向后**找：从 `offset` 往后找到第一条行尾，把那条行尾
+    /// 之后的字节当作新起点。代价是丢掉「`offset` 所在的那一行」剩下的部分，
+    /// 收益是**成本只与窗口内那几十 KiB 有关**、与行有多长无关。
+    ///
+    /// 当 `offset` 本身恰好是行首时（滚动路径的正常情形），`skip` 为 0，
+    /// 一切与 [`load_window`](Self::load_window) 完全相同 —— 这个函数不会让滚动变慢。
+    ///
+    /// 返回实际读了几个字节（基准报告用）。
+    pub fn locate_view(
+        &mut self,
+        doc: &mut Document,
+        offset: ByteOffset,
+        line: u64,
+        rows: usize,
+        max_columns: u32,
+    ) -> Result<u32, String> {
+        // 先读一个字节，判断 `offset` 是不是行首：它是 0，或者它的前一个字节是行尾。
+        let is_start = if offset == 0 {
+            true
+        } else {
+            let mut one = [0u8; 1];
+            match doc.source_read_at(offset - 1, &mut one) {
+                Ok(1) => one[0] == b'\n' || one[0] == b'\r',
+                _ => false,
+            }
+        };
+        if is_start {
+            return self.load_window(doc, offset, line, rows, max_columns, 0);
+        }
+        // 不是行首：读窗口，在窗口里向后找到第一条行尾，用它算 `skip`。
+        let want = SCROLL_READ_BYTES.min(u32::try_from(doc.len()).unwrap_or(u32::MAX));
+        let bytes = doc.read_range(offset, want).map_err(|e| e.to_string())?;
+        self.bytes_read = bytes.len() as u32;
+        self.more_follows = offset + u64::from(self.bytes_read) < doc.len();
+        // 找第一条**完整**行尾：CRLF 要整体跳过。
+        let mut i = 0usize;
+        let mut skip = bytes.len() as u32;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\r' => {
+                    let crlf = usize::from(i + 1 < bytes.len() && bytes[i + 1] == b'\n');
+                    skip = (i + crlf) as u32;
+                    break;
+                }
+                b'\n' => {
+                    skip = i as u32;
+                    break;
+                }
+                _ => i += 1,
+            }
+        }
+        self.layout_from_at(offset, line, skip, &bytes, rows, max_columns);
+        // 对齐丢掉的是 `line` 那一行的后半截；`layout_from_at` 已经把行号从 `line + 1` 排起，
+        // 所以这里把 `top_line` 补成实际的第一行 —— 由 `layout_from_at` 负责，见它的文档。
+        Ok(self.bytes_read)
+    }
+
     /// 从文档开头加载首屏（R3 的唯一入口）。
     ///
     /// `rows` 是视口能显示的行数；内部会多排 [`SCROLL_MARGIN`] 行。
@@ -117,6 +197,36 @@ impl TextView {
         Ok(())
     }
 
+    /// 从一个**已知行首的字节偏移**读一个窗口并排版（R5 的滚动与跳转共用这一个入口）。
+    ///
+    /// # 为什么滚动与跳转必须共用这一个函数
+    ///
+    /// 「滚动不读全文」这条要求不能靠每个调用点自己自觉：只要有一处写成
+    /// `read_range(0, len)`，它就在 1 GiB 上变成几百毫秒。把读取收进这一个函数，
+    /// **读量上限（[`SCROLL_READ_BYTES`]）就成了全项目唯一的一处常量**，
+    /// 谁想让滚动多读一点，都得先改这里 —— 而这里的注释写着为什么不能改。
+    ///
+    /// # 返回读了几个字节
+    ///
+    /// 基准要报告「每帧读了多少字节」（`bytes_read_per_frame_p50`），这是
+    /// 「滚动与文件大小无关」的直接证据。返回值就是那个数，不做任何换算。
+    pub fn load_window(
+        &mut self,
+        doc: &mut Document,
+        offset: ByteOffset,
+        line: u64,
+        rows: usize,
+        max_columns: u32,
+        skip: u32,
+    ) -> Result<u32, String> {
+        let want = SCROLL_READ_BYTES.min(u32::try_from(doc.len()).unwrap_or(u32::MAX));
+        let bytes = doc.read_range(offset, want).map_err(|e| e.to_string())?;
+        self.bytes_read = bytes.len() as u32;
+        self.more_follows = offset + u64::from(self.bytes_read) < doc.len();
+        self.layout_from_at(offset, line, skip, &bytes, rows, max_columns);
+        Ok(self.bytes_read)
+    }
+
     /// 从「字节偏移 + 该偏移对应的行号」开始排版 `rows + SCROLL_MARGIN` 行。
     ///
     /// 现在只有 [`load_first_screen`](Self::load_first_screen) 调它（`base = 0`）；
@@ -130,30 +240,83 @@ impl TextView {
         rows: usize,
         max_columns: u32,
     ) {
+        self.layout_from_at(base, base_line, 0, bytes, rows, max_columns);
+    }
+
+    /// [`layout_from`](Self::layout_from) 的完整版本：可以丢弃 `bytes` 开头的 `skip` 个字节。
+    ///
+    /// # 为什么需要 `skip`（R5 的跳转到行）
+    ///
+    /// 跳转是**估算**的（SPEC §5.2：无索引时行号是估算值）。估算给出的偏移可能落在
+    /// 某一行的中间 —— 那一行只有后半截在我们的窗口里，直接排版会把半行当成一行。
+    ///
+    /// `skip` 的语义是：**`base + skip` 处必须是「那个被截断的行的行尾之后」**。
+    /// 于是切分出来的第一项就是那半行的残余（通常长度 0），丢掉它即可 ——
+    /// 剩下的每一行都是完整的。调用方（`TextView::locate_view`）负责先找行尾。
+    ///
+    /// # 行号的记账
+    ///
+    /// - 丢掉的那半行**属于 `base_line`**（用户要的那一行），所以它占据行号
+    ///   `base_line`，剩下的第一行是 `base_line + 1`。
+    /// - `skip == 0` 时没有任何丢弃，`base` 本身就是一个行首，行号从 `base_line` 起。
+    ///
+    /// `skip` 必须 `<= bytes.len()`；超出时原样当作 `bytes.len()`（防守，不 panic）。
+    pub fn layout_from_at(
+        &mut self,
+        base: ByteOffset,
+        base_line: u64,
+        skip: u32,
+        bytes: &[u8],
+        rows: usize,
+        max_columns: u32,
+    ) {
         let want = rows.saturating_add(SCROLL_MARGIN);
         let max_cols = max_columns.clamp(1, DEFAULT_MAX_COLUMNS);
+        let start = (skip as usize).min(bytes.len());
+        // 丢弃前缀后，剩余部分的文档偏移与行号。
+        let rest = &bytes[start..];
+        let skip_off = base + start as ByteOffset;
+        // 有丢弃时，跳过的那些字节属于「被截断的半行」= `base_line`，
+        // 所以从 `rest` 切出来的第一项（那半行的尾巴）也算 `base_line`。
+        let first_line = base_line;
 
         self.rows.clear();
-        self.top_line = base_line;
+        self.top_line = first_line;
         self.scanned_lines = 0;
 
         // 预算：只在需要的前 `want` 行上做排版。`for_each_line` 会把整段都切一遍
         // （R4 的索引需要那个），但**布局**只做前 `want` 行 —— 省下的是排版与 UTF-16 转换。
         let mut row_buf = RenderedLine::default();
-        for_each_line(bytes, base, |off, len, _eol| {
+        for_each_line(rest, skip_off, |off, len, _eol| {
             self.scanned_lines += 1;
             if self.rows.len() >= want {
                 return;
             }
             // 只把这一行的字节再取出来排版。`off` 是文档坐标，转回切片下标。
-            let rel = (off - base) as usize;
-            let slice = &bytes[rel..rel + len as usize];
+            let rel = (off - skip_off) as usize;
+            // 防御：窗口可能在最后一行中途被截断（`read_range` 只读了 128 KiB），
+            // 此时 `rel + len` 会越出切片 —— 那半行不排，一屏下部留空总比 panic 好。
+            // 正常情况下 `len` 覆盖整行，这条分支一次都不走。
+            if rel + len as usize > rest.len() {
+                return;
+            }
+            let slice = &rest[rel..rel + len as usize];
             layout_line(slice, 0, max_cols, &mut row_buf);
             self.rows.push(RenderedRow {
-                line_no: base_line + self.rows.len() as u64,
+                line_no: first_line + self.rows.len() as u64,
                 line: row_buf.clone(),
             });
         });
+        // 丢掉「被截断的那半行」本身 —— 它是 `rest` 的第一项，且只有在 `skip > 0`
+        // 且它确实是 `base_line` 的尾巴时才该丢。判据是「它没有行首」：
+        // 它的行号就是 `base_line`，而用户要看的 `base_line` 那一行我们只拿到了后半截。
+        if skip > 0 && !self.rows.is_empty() {
+            self.rows.remove(0);
+            self.top_line = first_line + 1;
+            for (i, r) in self.rows.iter_mut().enumerate() {
+                r.line_no = self.top_line + i as u64;
+            }
+        }
     }
 }
 
@@ -301,5 +464,136 @@ mod tests {
         assert_eq!(texts, vec!["bb", "cc"]);
         assert_eq!(v.rows()[0].line_no, 1);
         assert_eq!(v.top_line(), 1);
+    }
+
+    // ── R5：滚动窗口与跳转 ──────────────────────────────────────────────
+
+    #[test]
+    fn load_window_reads_at_most_the_scroll_budget() {
+        // 16 MiB 文件：滚动一帧只读 128 KiB。这是「滚动不读全文」的可执行断言。
+        let data = vec![b'x'; 16 << 20];
+        let (p, mut doc) = open(&data);
+        let mut v = TextView::new();
+        let got = v.load_window(&mut doc, 1_000_000, 100, 26, 200, 0).unwrap();
+        assert_eq!(got, SCROLL_READ_BYTES);
+        assert_eq!(v.bytes_read(), SCROLL_READ_BYTES);
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn load_window_read_cost_does_not_depend_on_file_size() {
+        // 同一段内容放在 4 MiB 与 64 MiB 的文件里：读量必须完全一样。
+        let mut tail = Vec::new();
+        for i in 0..20_000 {
+            tail.extend_from_slice(format!("line number {i}\n").as_bytes());
+        }
+        let mut small = vec![b'z'; 4 << 20];
+        small.extend_from_slice(&tail);
+        let mut big = vec![b'z'; 64 << 20];
+        big.extend_from_slice(&tail);
+        let (ps, mut ds) = open(&small);
+        let (pb, mut db) = open(&big);
+        let mut vs = TextView::new();
+        let mut vb = TextView::new();
+        let a = vs
+            .load_window(
+                &mut ds,
+                (small.len() - tail.len() + 100) as u64,
+                7,
+                26,
+                200,
+                0,
+            )
+            .unwrap();
+        let b = vb
+            .load_window(
+                &mut db,
+                (big.len() - tail.len() + 100) as u64,
+                7,
+                26,
+                200,
+                0,
+            )
+            .unwrap();
+        assert_eq!(a, b, "读量必须与文件大小无关");
+        assert_eq!(a, SCROLL_READ_BYTES);
+        // 排出来的行内容也必须一样（行号从请求的那一行开始算）。
+        let ta: Vec<String> = vs
+            .rows()
+            .iter()
+            .take(5)
+            .map(|r| String::from_utf16(&r.line.units).unwrap())
+            .collect();
+        let tb: Vec<String> = vb
+            .rows()
+            .iter()
+            .take(5)
+            .map(|r| String::from_utf16(&r.line.units).unwrap())
+            .collect();
+        assert_eq!(ta, tb);
+        assert_eq!(vs.rows()[0].line_no, 7);
+        let _ = std::fs::remove_file(ps);
+        let _ = std::fs::remove_file(pb);
+    }
+
+    #[test]
+    fn layout_from_at_skips_a_partial_first_line() {
+        // 估算的落点可能在一行中间。调用方把 `skip` 设为「那一行的行尾之后」
+        // （这里：偏移 2 落在 "aaaa" 中间，行尾在 4，所以 skip = 2，base+skip = 4）。
+        let data = b"aaaa\nbbbb\ncccc\n";
+        let mut v = TextView::new();
+        v.layout_from_at(2, 0, 2, &data[2..], 5, 200);
+        let texts: Vec<String> = v
+            .rows()
+            .iter()
+            .map(|r| String::from_utf16(&r.line.units).unwrap())
+            .collect();
+        assert_eq!(texts, vec!["bbbb", "cccc"]);
+        // 被截断的那半行属于第 0 行，所以剩下的第一行是第 1 行。
+        assert_eq!(v.rows()[0].line_no, 1);
+        assert_eq!(v.top_line(), 1);
+    }
+
+    #[test]
+    fn layout_from_at_handles_a_skip_that_lands_exactly_on_a_line_end() {
+        // skip 让 base+skip 恰好落在 `\n` 上：切出来的第一项是空行（那半行的尾巴），
+        // 丢掉它之后正文从下一行开始。
+        let data = b"aaaa\nbbbb\n";
+        let mut v = TextView::new();
+        v.layout_from_at(2, 5, 2, &data[2..], 5, 200);
+        let texts: Vec<String> = v
+            .rows()
+            .iter()
+            .map(|r| String::from_utf16(&r.line.units).unwrap())
+            .collect();
+        assert_eq!(texts, vec!["bbbb"]);
+        assert_eq!(v.rows()[0].line_no, 6);
+    }
+
+    #[test]
+    fn layout_from_at_without_skip_keeps_the_line_number() {
+        let data = b"aaaa\nbbbb\n";
+        let mut v = TextView::new();
+        v.layout_from_at(5, 3, 0, &data[5..], 5, 200);
+        assert_eq!(v.rows()[0].line_no, 3);
+        assert_eq!(String::from_utf16(&v.rows()[0].line.units).unwrap(), "bbbb");
+    }
+
+    #[test]
+    fn layout_from_at_clamps_an_oversized_skip() {
+        // 防守：`skip` 比窗口还大时不能 panic，最多排不出行。
+        let mut v = TextView::new();
+        v.layout_from_at(0, 0, 9_999, b"abc\n", 5, 200);
+        assert!(v.is_empty());
+    }
+
+    #[test]
+    fn load_window_on_an_empty_document_is_harmless() {
+        let (p, mut doc) = open(b"");
+        let mut v = TextView::new();
+        let got = v.load_window(&mut doc, 0, 0, 26, 200, 0).unwrap();
+        assert_eq!(got, 0);
+        assert!(v.is_empty());
+        let _ = std::fs::remove_file(p);
     }
 }

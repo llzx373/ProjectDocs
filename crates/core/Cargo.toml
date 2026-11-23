@@ -12,3 +12,8 @@ memmap2.workspace = true
 # 后台并行建行索引（R4，SPEC §7.3）。**只有本 crate 用**：`text` 依赖 core，
 # 若让 `text` 也拿到 rayon，就会出现「谁是并行扫描的唯一实现」的第二种答案。
 rayon.workspace = true
+
+# 从文件尾**反向**找行尾（R5 的跳转到末尾）。正向切分器在 `text` 里用的是
+# `memchr2_iter`，这里需要的是反向的 `memrchr` —— 同一族 SIMD 原语、同一个版本，
+# 不引入任何新的依赖树（它本来就在 `Cargo.lock` 里）。
+memchr.workspace = true

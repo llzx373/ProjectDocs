@@ -23,5 +23,8 @@ projectdocs-platform.workspace = true
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    # R5：GetKeyState（Ctrl 是否按着）与 VK_* 虚拟键常量 ——
+    # 键盘滚动（↑↓/PgUp/PgDn/Home/End）与 Ctrl+G 都要它们。
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }

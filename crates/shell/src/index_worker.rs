@@ -214,12 +214,29 @@ pub fn persist(doc: &mut Document, idx: &LineIndex) -> bool {
 /// 行号显示：精确 `n`，估算 `≈ n`（SPEC §5.2），未知 `?`。
 pub fn format_lines(total: Option<LineNo>, approx: Option<LineNo>) -> String {
     match (total, approx) {
-        (Some(n), _) => n.to_string(),
-        (None, Some(a)) => format!("≈ {a}"),
+        (Some(n), _) => grouped(n),
+        (None, Some(a)) => format!("≈ {}", grouped(a)),
         (None, None) => "?".to_string(),
     }
 }
 
+/// **R5**：行号的十进制分组（`8,947,849`）。
+///
+/// 与字节数用**同一套**分组规则：状态栏里同时出现「1,073,741,824 字节」与
+/// 「8,947,849 行」时，两串数字的可读性必须一致 —— 否则读者会以为行数是另一个量纲。
+/// 仍然手写而不用 `{:,}`：后者依赖 locale，而状态栏必须是确定格式（截图比对靠它）。
+pub fn grouped(value: u64) -> String {
+    let digits = value.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    let n = digits.len();
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (n - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
 /// 状态栏里「索引进行中」那一段。
 pub fn progress_text(percent: u32) -> String {
     format!("≈ 行数计算中 {percent}%")

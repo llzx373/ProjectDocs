@@ -14,9 +14,30 @@
 
 ## 当前状态
 
-**R4 已落地：稀疏两级行索引 —— 后台并行构建、可取消、侧车持久化**。
-R1 证明「打开 O(1)」，代价是**没有行数**；R4 补上这一半：索引在后台建、
-随时可打断、1 GiB ≤ 400 ms，内存 400 字节。
+**R5 已落地：滚动、跳转到行、跳转到末尾 —— 能真正浏览 1 GiB 文件**。
+首屏只能看 12 行；R5 让它变成可滚动、可跳转的浏览器，且**滚动帧 150 µs**
+（目标 ≤ 8 ms），**每帧只读 128 KiB**、与文件大小无关。
+
+| 指标 | 1 GiB | 8 MiB | 目标 |
+|---|---:|---:|---|
+| 滚动帧 p50（`scroll --runs 100`） | **150 µs** | **126 µs** | ≤ 8 ms ✓ |
+| 滚动帧 p90 | 214 µs | 153 µs | — |
+| **每帧读取量 p50** | **131,072 B** | **131,072 B** | ≤ 128 KiB 且与大小无关 ✓ |
+| 跳到最后一行（`--jump-end`） | **61 µs** | — | < 5 ms ✓ |
+| 跳到末尾读量 | 65,536 B | — | ≤ 64 KiB ✓ |
+
+> **「与文件大小无关」的直接证据**就是那张表的 `bytes_read_per_frame_p50`：
+> 1 GiB 与 8 MiB 报出**同一个数**（131,072 B = 128 KiB）。帧耗时会被缓存与调度影响，
+> 但「这一帧读了几个字节」是一个硬事实 —— 谁把读取写成 `read_range(0, len)`，
+> 这个数字会立刻变成文件大小。
+>
+> **如实归因**：`frame_us_max` 的 41 ms 不是稳态 —— 它是**跨入新的 64 MiB L1 区间
+> 的那一帧**（一次性建好该区间的 1 MiB 细锚点）。用户跨过 64 MiB 需要按 15,000 次
+> PageDown，所以「首帧稍慢、之后每帧 150 µs」是正确的取舍；反过来（每帧都扫
+> 64 MiB）才是不可接受的。详见 [CHANGELOG](CHANGELOG.md) 里的 R5 条目。
+
+R4 的索引结论保持不变（它是 R5 的前提）：1 GiB 全索引 **226 ms**（≤ 400 ms）、
+索引内存 **400 字节**、侧车命中 **1.6 ms**、首帧比索引早 116 ms。
 
 实测（本机，`bw` 各 3 轮 / `open` 各 10 次）：
 
@@ -50,6 +71,8 @@ R1 证明「打开 O(1)」，代价是**没有行数**；R4 补上这一半：�
 
 | 截图 | 验证什么 |
 |---|---|
+| [r5-mid-5m.png](research/gui-mode/data/shots/r5-mid-5m.png) | 1 GiB 跳到**第 5,000,000 行**：行号槽 `5000000`–`5000011`，状态栏 `共 8,947,849 行 · 行 5,000,000` |
+| [r5-end.png](research/gui-mode/data/shots/r5-end.png) | `Ctrl+End` 跳到**末尾**：行号 `8947834`–`8947845`，状态栏 `行 8,947,834`（28 行视口，最后一行 8,947,849 在屏幕下沿） |
 | [r4-index-done.png](research/gui-mode/data/shots/r4-index-done.png) | 1 GiB 文件，状态栏 `共 8,947,840 行`（索引完成后回填） |
 | [r4-statusbar-zoom.png](research/gui-mode/data/shots/r4-statusbar-zoom.png) | 状态栏放大：`s1g.bin — 1,073,741,824 字节 · 共 8,947,840 行 · T1 48 ms` |
 | [r3-1gib-first-screen.png](research/gui-mode/data/shots/r3-1gib-first-screen.png) | 1 GiB 首屏（R3） |
@@ -129,9 +152,24 @@ cargo run --release -p projectdocs-benches --bin bw -- --path benchdata/s1g.bin 
 
 # 打开成本 + 冷索引 + 侧车命中
 cargo run --release -p projectdocs-benches --bin open -- --path benchdata/s1g.bin --runs 10
+
+# R5：连续滚动 100 帧（每帧 3 行）—— 报每帧耗时与**每帧读取量**
+cargo run --release -p projectdocs-benches --bin scroll -- --path benchdata/s1g.bin --runs 100
+cargo run --release -p projectdocs-benches --bin scroll -- --path benchdata/s8m.bin --runs 100
+
+# R5：跳到最后一行
+cargo run --release -p projectdocs-benches --bin scroll -- --path benchdata/s1g.bin --jump-end
 ```
 
+`scroll` 的输出里 **`bytes_read_per_frame_p50` 是「滚动不读全文」的唯一直接证据**：
+1 GiB 与 8 MiB 必须报出同一个数（131,072 B）。基准内部还有一条 `assert`——
+任何一帧超过 128 KiB 就直接失败，而不是只把数字印出来让人扫一眼。
+
 `editor --no-index` 不建索引（给基准与「只想看文字」的场景）。
+
+**R5 的隐藏选项**（截图验收用，不进 `--help`）：`--goto-line <N>`（等价于按 `Ctrl+G`
+输入 N 回车）与 `--goto-end`（等价于 `Ctrl+End`）。两者走的都是真实路径 ——
+用它截出来的图才证明得了键盘操作能用。
 
 ## 技术栈
 
@@ -156,6 +194,9 @@ cargo run --release -p projectdocs-benches --bin open -- --path benchdata/s1g.bi
 | **窗口显示命令** | **`SW_SHOWNOACTIVATE`**，不抢前台 | R2 实测同序列只换显示命令：`SW_SHOW` ≈ 100–110 ms，`SW_SHOWNOACTIVATE` ≈ 9–14 ms（差 10 倍）。激活要等前台窗口让出前台权 + DWM 重排 z 序。编辑器由命令行拉起，不需要抢前台 |
 | **文本栈** | `fontique` + `skrifa`（`harfrust` 整形） | 实测首次「找字体+回退+解析」8.75 ms；CJK 回退可靠但**必须显式按 script 调 `set_fallbacks`** |
 | **启动策略** | 分层：先像素（GDI），后 GPU 上下文；首帧图形路径优先 **WARP** | 硬件设备创建 265.52 ms，WARP 只要 5.39 ms（49 倍） |
+| **滚动重绘（R5）** | GDI 无纹理平移 → 正文区整片重画，但**只重画正文区 + 行号槽**，状态栏只在文字变了时才脏 | GDI-ASSESSMENT §3.3：`ExtTextOutW` 26 行 ≈ 2.2 ms，在 8 ms 内；整窗 `InvalidateRect(None)` 会让 DWM 合成整个客户区（每帧闪烁） |
+| **滚动查偏移（R5）** | `locate_line_cached`：L1 二分 + **L2 细锚点**，跨入新 64 MiB 区间时一次性建好该区间的细锚点 | 没有 L2 时每帧要从 64 MiB 的 L1 锚点扫到目标行 —— 实测 **78 ms/帧**（超标 10 倍）；有 L2 后 **150 µs** |
+| **跳转到末尾（R5）** | 从文件尾读 ≤ 64 KiB，`memrchr` **反向**切行 | 正向数行 = 全文扫描 = 分钟级操作，正是「打开 O(1)」要消灭的东西。实测 61 µs |
 
 ## 四条铁律
 
@@ -301,7 +342,7 @@ ProjectDocs/
 │   ├── text/               # projectdocs-text：行切分（memchr）/ 字宽表 / Tab / UTF-8 流式解码 / 行布局 / 首屏视图
 │   ├── platform/           # projectdocs-platform：原生 Win32 最小封装（非 Windows 为存根）
 │   └── shell/              # projectdocs-shell：bin `editor`，GDI 渲染（ExtTextOutW 逐行）
-└── benches/                # projectdocs-benches：[[bin]] gen / open / probe / startup
+└── benches/                # projectdocs-benches：[[bin]] gen / open / probe / startup / bw / scroll
 ```
 
 依赖方向：`core ← text ← shell`、`core ← text ← benches`、`core ← platform ← shell`。

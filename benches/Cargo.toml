@@ -32,6 +32,12 @@ path = "src/bin/startup.rs"
 name = "bw"
 path = "src/bin/bw.rs"
 
+# `scroll`：滚动帧成本与跳转到末尾 —— R5 的验收（NFR-1.6 / SPEC §7.2）。
+# 它必须报「每帧读了几个字节」，那是「滚动不读全文」的唯一直接证据。
+[[bin]]
+name = "scroll"
+path = "src/bin/scroll.rs"
+
 [dependencies]
 projectdocs-core.workspace = true
 projectdocs-text.workspace = true

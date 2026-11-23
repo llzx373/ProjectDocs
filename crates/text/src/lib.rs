@@ -33,7 +33,9 @@ pub mod width;
 
 pub use layout::{layout_line, LayoutStats, RenderedLine, DEFAULT_MAX_COLUMNS};
 pub use lines::{count_lines, for_each_line, nth_line, LineBlockScanner, LineFn, ScanState};
-pub use view::{visible_rows, RenderedRow, TextView, FIRST_SCREEN_READ_BYTES, SCROLL_MARGIN};
+pub use view::{
+    visible_rows, RenderedRow, TextView, FIRST_SCREEN_READ_BYTES, SCROLL_MARGIN, SCROLL_READ_BYTES,
+};
 pub use width::{char_width, decode_lossy, next_char, tab_advance, Decoded, Utf8Stream, TAB_WIDTH};
 
 /// 判定 `b` 作为行尾首字节时**至少**占多少字节。

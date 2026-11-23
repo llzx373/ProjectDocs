@@ -44,8 +44,8 @@ pub use document::{
 pub use error::CoreError;
 pub use ids::{BufferId, ByteOffset, LineNo};
 pub use index::{
-    Anchor, ChunkResult, IndexBuild, LineIndex, LineLookup, L1_STEP, L2_STEP, QUERY_CHUNK,
-    READ_CHUNK,
+    last_lines, Anchor, ChunkResult, IndexBuild, LineEstimate, LineIndex, LineLookup, LinePosition,
+    TailWindow, L1_STEP, L2_STEP, QUERY_CHUNK, READ_CHUNK, TAIL_MAX_WINDOWS, TAIL_WINDOW,
 };
 pub use indexfile::{IndexFileHeader, IndexTrust, SIDECAR_EXT};
 pub use map::{SegmentReader, SegmentedMap, WindowSlice, ALIGN, TRACE_MAP_OPEN, WINDOW_SIZE};

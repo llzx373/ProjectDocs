@@ -70,6 +70,10 @@ const STATUS_BG: u32 = 0x00CC_7A00;
 const STATUS_FG: u32 = 0x00FF_FFFF;
 /// 光标颜色（白）。
 const CARET_FG: u32 = 0x00FF_FFFF;
+/// **R5**：`Ctrl+G` 输入条的底色（比正文略亮，像一个「浮层」）。
+const PROMPT_BG: u32 = 0x002D_2D30;
+/// **R5**：输入条底部的强调线（用状态栏那个蓝，与「这是 UI 控件」呼应）。
+const PROMPT_EDGE: u32 = 0x00CC_7A00;
 
 // ── 度量 ───────────────────────────────────────────────────────────────
 /// 正文字体名（等宽首选）。
@@ -97,6 +101,8 @@ const TEXT_LEFT_PAD: i32 = 6;
 const TEXT_TOP_PAD: i32 = 4;
 /// 光标宽度（像素）。
 const CARET_WIDTH: i32 = 2;
+/// **R5**：`Ctrl+G` 输入条的高度（逻辑像素，96 DPI）。
+const PROMPT_HEIGHT: i32 = 28;
 /// ASCII 字符宽度兜底值（拿不到字体度量时才用）。
 const FALLBACK_CHAR_W: i32 = 8;
 
@@ -150,6 +156,17 @@ pub struct Frame<'a> {
     pub caret_col: u32,
     /// 光标所在行（相对可见区，0 基）。
     pub caret_row: u32,
+    /// **R5**：脏区域。只画这些区域，其余区域一个 GDI 调用都不发。
+    ///
+    /// 这是「滚动只重画正文区 + 行号槽，不重画标题栏/状态栏」的执行点。
+    /// `Frame::whole()` 用于首帧（所有区域都脏）。
+    pub dirty: crate::dirty::DirtyRegion,
+    /// **R5**：`Ctrl+G` 的输入条内容（`None` = 不显示输入条）。
+    ///
+    /// 它画在**正文区顶部**（盖住第一行），而不是弹一个子窗口：
+    /// 子窗口要多一次 `CreateWindowExW` + 焦点管理 + 自己的窗口过程，
+    /// 而需求只要「一个自绘的单行输入框」。
+    pub prompt: Option<&'a [u16]>,
 }
 
 /// 字体对象（`Drop` 时删除）。
@@ -222,6 +239,8 @@ struct Resources {
     current_edge: Brush,
     status_bg: Brush,
     caret: Brush,
+    prompt_bg: Brush,
+    prompt_edge: Brush,
     body_font: Font,
     gutter_font: Font,
     status_font: Font,
@@ -254,6 +273,10 @@ impl Resources {
                 .ok_or(DrawFault::NoResource("CreateSolidBrush(status)"))?,
             caret: Brush::solid(CARET_FG)
                 .ok_or(DrawFault::NoResource("CreateSolidBrush(caret)"))?,
+            prompt_bg: Brush::solid(PROMPT_BG)
+                .ok_or(DrawFault::NoResource("CreateSolidBrush(prompt_bg)"))?,
+            prompt_edge: Brush::solid(PROMPT_EDGE)
+                .ok_or(DrawFault::NoResource("CreateSolidBrush(prompt_edge)"))?,
             body_font: Font::new(BODY_FACE, body_h, true)
                 .ok_or(DrawFault::NoResource("CreateFontIndirectW(body)"))?,
             gutter_font: Font::new(BODY_FACE, gutter_h, true)
@@ -393,18 +416,38 @@ pub fn draw_frame(
 
     let res = Resources::new(scale)?;
 
-    // ── 1) 整片背景（一次 FillRect 覆盖客户区）────────────────────────
-    if !fill(
-        hdc,
-        &res.bg,
-        RECT {
-            left: 0,
-            top: 0,
-            right: w,
-            bottom: h,
-        },
-    ) {
-        return Err(DrawFault::FillFailed);
+    // ── 1) 背景：**只填脏区域** ────────────────────────────────────────
+    //
+    // R5 之前这里是一次覆盖整窗的 `FillRect`。那在滚动路径上是纯浪费：
+    // 状态栏那一条 34 px 高、整宽，每帧都要被刷一次再被状态栏自己盖一次。
+    // 现在按 `frame.dirty` 分片填 —— 见 `dirty` 模块对「为什么必须精确」的说明。
+    if frame.dirty.whole_window {
+        if !fill(
+            hdc,
+            &res.bg,
+            RECT {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: h,
+            },
+        ) {
+            return Err(DrawFault::FillFailed);
+        }
+    } else if frame.dirty.body {
+        // 只刷正文区（含行号槽），不碰状态栏。
+        if !fill(
+            hdc,
+            &res.bg,
+            RECT {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: body_h,
+            },
+        ) {
+            return Err(DrawFault::FillFailed);
+        }
     }
 
     let mut stats = FrameStats {
@@ -414,11 +457,15 @@ pub fn draw_frame(
         ..Default::default()
     };
 
+    // 只画脏了的区域：`draw_body` 与「状态栏」各由自己的开关守着。
+    let draw_body = frame.dirty.body || frame.dirty.whole_window;
+    let draw_status = frame.dirty.status_bar || frame.dirty.whole_window;
+
     // SAFETY: 所有 GDI 调用都在同一个有效 HDC 上；每个 `SelectObject` 的旧对象都会被选回。
     unsafe {
         let _ = SetBkMode(hdc, TRANSPARENT);
 
-        if body_h > 0 {
+        if body_h > 0 && draw_body {
             // **顺序关键**：必须先 `SelectObject` 正文字体，再 `GetTextMetricsW` 量几何。
             //
             // R4 实测的坑：`GetTextMetricsW` 取的是**当前选入 HDC 的字体**的度量。
@@ -562,8 +609,56 @@ pub fn draw_frame(
             }
         }
 
+        // ── R5：`Ctrl+G` 的输入条 ─────────────────────────────────────
+        //
+        // 画在正文区顶部，盖住第一行。用的是与状态栏同一套 `DrawTextW + DT_VCENTER`
+        // （一行字、每次一次调用，DrawText 的多行分析成本在这里等于 0）。
+        //
+        // 它是**正文区的一部分**：所以只在 `draw_body` 时画，脏矩形也由正文区覆盖 ——
+        // 不需要为它单开一个区域。
+        if let (Some(prompt), true) = (frame.prompt, draw_body) {
+            let bar_h = scale_px(PROMPT_HEIGHT, scale).min(body_h);
+            let bar = RECT {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: bar_h,
+            };
+            let _ = fill(hdc, &res.prompt_bg, bar);
+            // 底部强调线：一条 2 px，让「这是输入条」一眼可见（否则会像"第一行没了"）。
+            let _ = fill(
+                hdc,
+                &res.prompt_edge,
+                RECT {
+                    left: 0,
+                    top: (bar_h - scale_px(2, scale)).max(0),
+                    right: w,
+                    bottom: bar_h,
+                },
+            );
+            let old = SelectObject(hdc, res.status_font.0);
+            let _ = SetTextColor(hdc, COLORREF(STATUS_FG));
+            let mut rc = RECT {
+                left: scale_px(10, scale),
+                top: 0,
+                right: w.max(scale_px(10, scale)),
+                bottom: bar_h,
+            };
+            let mut buf: Vec<u16> = prompt.to_vec();
+            let _ = DrawTextW(
+                hdc,
+                &mut buf[..],
+                &mut rc,
+                DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
+            );
+            SelectObject(hdc, old);
+        }
+
         // ── 状态栏 ────────────────────────────────────────────────────
-        if status_h > 0 {
+        //
+        // R5：只有 `dirty.status_bar` 才画。滚动时它通常是干净的 —— 状态栏文字
+        // 只在行号段的文字真的变了时才需要重画，而那是 `app.rs` 比对出来的。
+        if status_h > 0 && draw_status {
             let _ = fill(
                 hdc,
                 &res.status_bg,
@@ -658,7 +753,34 @@ pub fn to_wide(s: &str) -> Vec<u16> {
 /// 恒为 1，没有信息量。R4 有了索引之后，「共 N 行」才是用户真正想知道的数字 ——
 /// 也正是 SPEC §5.2 里 `≈ N 行` 那一条的落点。
 pub fn status_text(file_name: &str, bytes: u64, lines: Option<&str>, t1_ms: u64) -> Vec<u16> {
-    let mut s = String::with_capacity(file_name.len() + 80);
+    render_status(file_name, bytes, lines, None, t1_ms)
+}
+
+/// **R5** 的状态栏：多一段「当前视口第一行」。
+///
+/// # 为什么「共 N 行」与「行 M」是两段，而不是一段
+///
+/// R4 的「共 N 行」回答「这个文件有多大」（索引给出，滚动不会改变它）；
+/// R5 的「行 M」回答「我现在看到的是第几行」（视口给出，每次滚动都变）。
+/// 早期我把它们挤进同一个槽位（滚动时用 `top_line + 1` 覆盖 `lines`），
+/// 结果状态栏显示「共 5000000 行」——**总行数被当前行号顶掉了**。
+/// 那是把两个不同的问题塞进一个字段的必然结果，所以这里分开：
+///
+/// | 段 | 来源 | 何时变 |
+/// |---|---|---|
+/// | `共 <n> 行` | `LineIndex::total_lines` / 进度 | 索引完成时 |
+/// | `行 <m>` | `viewport.top_line + 1` | 每次滚动/跳转 |
+///
+/// `position` 为 `None` 时整段省略（首帧之前、或打开失败）。
+/// 它自带 `≈` 前缀（估算时），与 R4 的 `≈ N 行` 是同一条纪律。
+pub fn render_status(
+    file_name: &str,
+    bytes: u64,
+    lines: Option<&str>,
+    position: Option<&str>,
+    t1_ms: u64,
+) -> Vec<u16> {
+    let mut s = String::with_capacity(file_name.len() + 96);
     s.push_str(file_name);
     s.push_str(" — ");
     push_grouped(&mut s, bytes);
@@ -667,6 +789,10 @@ pub fn status_text(file_name: &str, bytes: u64, lines: Option<&str>, t1_ms: u64)
         s.push_str(" · 共 ");
         s.push_str(seg);
         s.push_str(" 行");
+    }
+    if let Some(pos) = position {
+        s.push_str(" · 行 ");
+        s.push_str(pos);
     }
     s.push_str(" · T1 ");
     s.push_str(&t1_ms.to_string());

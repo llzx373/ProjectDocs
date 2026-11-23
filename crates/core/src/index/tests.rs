@@ -684,3 +684,374 @@ fn one_gib_file_total_lines_is_plausible() {
     assert_eq!(idx.anchor_count(), 17);
     assert!(idx.memory_bytes() < 1024, "{}", idx.memory_bytes());
 }
+
+// ── R5：跳转到行（locate_line）与跳转到末尾（last_lines）─────────────
+
+/// 索引完整时，`locate_line` 必须与参考实现给出**同一个行首**，且 `exact == true`。
+#[test]
+fn locate_line_is_exact_with_a_complete_index() {
+    let data = random_text(&mut Rng::new(0x0005_0000_0000_0001), 200_000);
+    let f = TempFile::new("locate-exact", &data);
+    let mut doc = Document::open(f.path()).unwrap();
+    let idx = build(&mut doc);
+    let total = idx.total_lines().unwrap();
+    assert!(total > 100);
+    for line in [0u64, 1, 2, total / 2, total - 1] {
+        let got = idx
+            .locate_line(line, &mut doc, None)
+            .expect("完整索引必须能定位");
+        assert!(got.exact, "line={line} 应精确");
+        assert_eq!(got.line, line);
+        assert_eq!(
+            Some(got.byte_offset),
+            reference_offset_of_line(&data, line),
+            "line={line}"
+        );
+    }
+}
+
+/// 索引**完全为空**时（`--no-index`），`locate_line` 仍然返回一个落点：不崩、边界合法、
+/// 且 `exact == false`（绝不冒充精确值）。
+#[test]
+fn locate_line_without_any_index_is_an_estimate_that_never_panics() {
+    let data = random_text(&mut Rng::new(0x0005_0000_0000_0002), 100_000);
+    let f = TempFile::new("locate-empty", &data);
+    let mut doc = Document::open(f.path()).unwrap();
+    let empty = LineIndex::new();
+
+    // 有估算依据：线性外推，落在文件内。
+    let est = LineEstimate::new(
+        data.len() as f64 / reference_total_lines(&data) as f64,
+        data.len() as u64,
+    );
+    for line in [0u64, 1, 1000, 5000, 1_000_000] {
+        let got = empty
+            .locate_line(line, &mut doc, Some(est))
+            .expect("有估算依据时必须给出落点");
+        assert!(!got.exact, "无索引时绝不能声称精确");
+        assert_eq!(got.line, line);
+        assert!(got.byte_offset < doc.len(), "{got:?} 越界");
+    }
+    // 目标行越远，估算偏移越大（单调），这是外推的基本性质。
+    // 取两个都还没触到文件尾的行号（100,000 字节的文件装不下 10,000 行 × 24 字节）。
+    let near = empty.locate_line(10, &mut doc, Some(est)).unwrap();
+    let far = empty.locate_line(1_000, &mut doc, Some(est)).unwrap();
+    assert!(
+        far.byte_offset > near.byte_offset,
+        "near={near:?} far={far:?}"
+    );
+
+    // 目标行远超文件行数：外推结果被夹在文件尾，仍然合法（不越界、不 panic）。
+    let beyond = empty.locate_line(9_999_999, &mut doc, Some(est)).unwrap();
+    assert!(beyond.byte_offset < doc.len());
+
+    // 没有任何估算依据：第 0 行给出偏移 0（但**不声称精确**），其余行给 None。
+    // 注意 `total_lines()` 对空索引报 `Some(0)`（哨兵缺失时按 0 算），所以这里用
+    // 「索引里有没有锚点」来区分「第 0 行能不能被精确回答」。
+    assert!(empty.anchors().is_empty());
+    let zero = empty.locate_line(0, &mut doc, None).unwrap();
+    assert_eq!(zero.byte_offset, 0);
+    assert!(!zero.exact, "空的索引给不出「第 1 行就是这里」的精确答案");
+    assert!(empty.locate_line(5, &mut doc, None).is_none());
+}
+
+/// 索引**未完成**（取消后）时：已扫过的区间仍然精确，未扫到的部分退化为估算。
+#[test]
+fn locate_line_falls_back_to_estimate_when_the_index_is_incomplete() {
+    let data = random_text(&mut Rng::new(0x0005_0000_0000_0003), 3 << 20);
+    let f = TempFile::new("locate-partial", &data);
+    let mut doc = Document::open(f.path()).unwrap();
+    let idx = build(&mut doc);
+    // 伪造一个「取消后」的索引：只保留前两个 L1 锚点，complete = false。
+    let mut anchors: Vec<Anchor> = idx.anchors().to_vec();
+    anchors.truncate(2);
+    if let Some(a) = anchors.last_mut() {
+        a.line_no = a.line_no.max(1);
+    }
+    let partial = LineIndex::from_anchors(anchors, false, doc.len(), None);
+
+    // 已覆盖的区域：精确。
+    let first = partial
+        .locate_line(1, &mut doc, None)
+        .expect("第 1 行必须能定位");
+    assert!(first.exact, "已扫过的区间应精确");
+    // 未覆盖的区域：估算，不 panic、不越界。
+    let file_len = doc.len();
+    let far = partial
+        .locate_line(1_000_000, &mut doc, Some(LineEstimate::new(30.0, file_len)))
+        .expect("未覆盖区域应退化为估算");
+    assert!(!far.exact);
+    assert!(far.byte_offset < doc.len());
+}
+
+/// `split_reverse` 与正向切分器逐行相同（这是「跳转到末尾不跳错一行」的唯一守卫）。
+#[test]
+fn split_reverse_matches_forward_splitter() {
+    let cases: &[&[u8]] = &[
+        b"",
+        b"a",
+        b"a\n",
+        b"a\r\n",
+        b"a\r",
+        b"\n\n\n",
+        b"a\nb\r\nc\rd",
+        b"x\r\ny\r\n",
+        b"\r\n\r\n",
+        b"line1\nline2\nline3\n",
+    ];
+    for case in cases {
+        let got = split_reverse(case, 0, case.len() as u64);
+        let mut want = Vec::new();
+        forward_lines(case, &mut want);
+        assert_eq!(got, want, "case={case:?}");
+    }
+    // 随机字节流再对拍 200 例（含跨窗口的半行情形由下面的 last_lines 测试覆盖）
+    let mut rng = Rng::new(0x0005_0000_0000_0004);
+    for _ in 0..200 {
+        let n = rng.below(300);
+        let data = random_text(&mut rng, n);
+        let got = split_reverse(&data, 0, data.len() as u64);
+        let mut want = Vec::new();
+        forward_lines(&data, &mut want);
+        assert_eq!(got, want, "data={data:?}");
+    }
+}
+
+/// 正向参考切分（与 `for_each_line` 同口径），测试专用。
+fn forward_lines(data: &[u8], out: &mut Vec<(u64, u32, u8)>) {
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < data.len() {
+        let w: u8 = match data[i] {
+            b'\r' if i + 1 < data.len() && data[i + 1] == b'\n' => 2,
+            b'\r' | b'\n' => 1,
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        out.push((start as u64, (i - start) as u32, w));
+        i += usize::from(w);
+        start = i;
+    }
+    if start < data.len() {
+        out.push((start as u64, (data.len() - start) as u32, 0));
+    }
+}
+
+/// `last_lines` 取到的末尾几行，必须与「完整切分后的最后几行」完全相同。
+#[test]
+fn last_lines_returns_the_true_tail_of_the_file() {
+    let mut rng = Rng::new(0x0005_0000_0000_0005);
+    for _ in 0..50 {
+        let n = 10_000 + rng.below(60_000);
+        let data = random_text(&mut rng, n);
+        let f = TempFile::new("tail", &data);
+        let mut doc = Document::open(f.path()).unwrap();
+        let mut want = Vec::new();
+        forward_lines(&data, &mut want);
+        for rows in [1usize, 5, 26, 100] {
+            if rows > want.len() {
+                continue;
+            }
+            let tail = last_lines(&mut doc, rows, TAIL_WINDOW).unwrap();
+            let got = tail.last(rows);
+            assert_eq!(got, &want[want.len() - rows..], "rows={rows}");
+            assert!(
+                tail.bytes_read as u64 <= u64::from(TAIL_WINDOW),
+                "首次读取不得超过一个窗口：{}",
+                tail.bytes_read
+            );
+        }
+    }
+}
+
+/// 「读取量与文件大小无关」：同一段尾部内容放在 8 MiB 与 1 GiB 的文件里，
+/// `last_lines` 读的字节数必须一样。
+#[test]
+fn last_lines_read_cost_is_independent_of_file_size() {
+    let mut rng = Rng::new(0x0005_0000_0000_0006);
+    let tail_part = random_text(&mut rng, 40_000);
+    let mut small = vec![b'z'; 4 << 20];
+    small.extend_from_slice(&tail_part);
+    let mut big = vec![b'z'; 8 << 20];
+    big.extend_from_slice(&tail_part);
+    let fs = TempFile::new("tail-small", &small);
+    let fb = TempFile::new("tail-big", &big);
+    let mut ds = Document::open(fs.path()).unwrap();
+    let mut db = Document::open(fb.path()).unwrap();
+    let a = last_lines(&mut ds, 26, TAIL_WINDOW).unwrap();
+    let b = last_lines(&mut db, 26, TAIL_WINDOW).unwrap();
+    assert_eq!(a.bytes_read, b.bytes_read, "读量必须与文件大小无关");
+    assert_eq!(a.bytes_read, TAIL_WINDOW);
+    // 末尾 26 行内容相同，但**行首偏移**不同（文件起点不同）——这正是「与大小无关」的意思。
+    assert_eq!(a.last(26).len(), b.last(26).len());
+}
+
+/// 文件末尾是一大段空行 + 超长行：`last_lines` 必须能返回，不能卡住、不能 panic。
+#[test]
+fn last_lines_survives_pathological_tails() {
+    // ① 末尾 10 万个空行
+    let mut data = vec![b'\n'; 100_000];
+    data.extend_from_slice(b"last-line\n");
+    let f = TempFile::new("tail-blank", &data);
+    let mut doc = Document::open(f.path()).unwrap();
+    let tail = last_lines(&mut doc, 26, TAIL_WINDOW).unwrap();
+    assert_eq!(tail.last(1).len(), 1);
+    // 最末那行正文是 "last-line"（没有行尾的那一行不存在：文件以 \n 结尾）
+    let last_but_real = &tail.last(2);
+    assert!(!last_but_real.is_empty());
+
+    // ② 末尾是一段 2 MiB 没有行尾的超长行：整份文件只有一行。
+    //
+    // 这一例钉住的是「**有界重试**」而不是「一定退到文件头」：窗口上限
+    // `TAIL_WINDOW × TAIL_MAX_WINDOWS` = 1 MiB < 2 MiB，所以我们会停在一个
+    // 已知近似的起点（1 MiB 处），并如实把 `more_before` 标成真。跳转到末尾
+    // **永远不能**为了求精确而退化成「把整份文件扫一遍」—— 那正是 R5 要消灭的操作。
+    let mut data = vec![b'a'; 2 << 20];
+    data.extend_from_slice(b"no-eol-at-all");
+    let f = TempFile::new("tail-long", &data);
+    let mut doc = Document::open(f.path()).unwrap();
+    let tail = last_lines(&mut doc, 26, TAIL_WINDOW).unwrap();
+    assert!(!tail.lines.is_empty(), "超长行也必须给出至少一行");
+    assert_eq!(tail.lines.len(), 1, "一个行尾都没有 → 只能是一行");
+    assert!(tail.more_before, "停在中途时必须如实说明前面还有内容");
+    assert!(
+        tail.bytes_read as u32 <= TAIL_WINDOW * TAIL_MAX_WINDOWS as u32,
+        "重试总量必须有上界：{}",
+        tail.bytes_read
+    );
+    assert!(
+        tail.lines[0].0 <= u64::from(TAIL_WINDOW * TAIL_MAX_WINDOWS as u32) + 64,
+        "起点必须落在「一个有界的尾部窗口」里：{:?}",
+        tail.lines[0]
+    );
+    assert_eq!(
+        tail.lines[0].1 as u64,
+        doc.len() - tail.lines[0].0,
+        "这一行的正文必须一直延伸到文件尾"
+    );
+
+    // ③ 同样的超长行，但窗口能覆盖到文件头：必须精确报到偏移 0。
+    let mut data = vec![b'a'; 300 * 1024];
+    data.extend_from_slice(b"no-eol");
+    let f = TempFile::new("tail-long-short", &data);
+    let mut doc = Document::open(f.path()).unwrap();
+    let tail = last_lines(&mut doc, 26, TAIL_WINDOW).unwrap();
+    assert_eq!(tail.lines.len(), 1);
+    assert_eq!(tail.lines[0].0, 0, "退到文件头时首行必须从 0 开始");
+    assert_eq!(tail.lines[0].1 as u64, doc.len());
+    assert!(!tail.more_before);
+}
+
+/// `TailWindow::last` 的边界。
+#[test]
+fn tail_window_last_clamps() {
+    let w = TailWindow {
+        lines: vec![(0, 1, 1), (2, 1, 1), (4, 1, 0)],
+        bytes_read: 5,
+        more_before: false,
+    };
+    assert_eq!(w.last(0).len(), 0);
+    assert_eq!(w.last(1), &[(4, 1, 0)]);
+    assert_eq!(w.last(99).len(), 3);
+    assert_eq!(w.last(99)[0], (0, 1, 1));
+}
+
+// ── R5：L2 细锚点让「跳到第 N 行」与文件大小无关 ──────────────────────
+
+/// `ensure_l2` 建出来的细锚点，必须让 `offset_of_line` 给出**与没有 L2 时相同**的答案。
+///
+/// 这是「加速不能改变结果」的守门测试：L2 只是把扫描起点挪近了，行号基准与 L1
+/// 必须完全一致（`ensure_l2` 用 `l1_anchor_byte_for` 算基准）。
+#[test]
+fn l2_accelerates_without_changing_the_answer() {
+    // 3 MiB（> 3 个 L2 区间）的随机文本。
+    let data = random_text(&mut Rng::new(0x0005_0000_0000_000A), 3 << 20);
+    let f = TempFile::new("l2-answer", &data);
+    let mut doc = Document::open(f.path()).unwrap();
+    let mut idx = build(&mut doc);
+    let total = idx.total_lines().unwrap();
+
+    // 先在没有 L2 的情况下取样（每个区间的几个行号）。
+    let probes: Vec<u64> = (0..total).step_by((total / 7).max(1) as usize).collect();
+    let without: Vec<Option<u64>> = probes
+        .iter()
+        .map(|&l| idx.offset_of_line(l, &mut doc))
+        .collect();
+
+    // 给所有 L2 区间建好细锚点，再问同样的行。
+    for region in 0..3u64 {
+        idx.ensure_l2(region << 20, &mut doc).unwrap();
+    }
+    assert!(idx.fine_region_count() >= 1);
+    let with: Vec<Option<u64>> = probes
+        .iter()
+        .map(|&l| idx.offset_of_line(l, &mut doc))
+        .collect();
+    assert_eq!(without, with, "L2 不能改变 offset_of_line 的答案");
+    let _ = f;
+}
+
+/// 有 L2 时，`offset_of_line` 的耗时必须与「离细锚点有多远」有关，而不是与区间大小有关。
+///
+/// 这条测试不测绝对耗时（那会被 CI 机器影响），只测**相对**：建好 L2 后的 1000 次
+/// 查询必须比「冷启动时第一次查询」快一个数量级上。它就是「滚动帧 ≤ 8 ms」的
+/// 可执行形式 —— 没有它，L2 迟早会被某次重构悄悄绕过（本轮就绕过过一次：
+/// 细锚点建了，但查询按字节偏移去找，一条都用不上）。
+#[test]
+fn l2_makes_repeated_lookups_much_cheaper_than_the_first_one() {
+    let data = random_text(&mut Rng::new(0x0005_0000_0000_000B), 8 << 20);
+    let f = TempFile::new("l2-speed", &data);
+    let mut doc = Document::open(f.path()).unwrap();
+    let mut idx = build(&mut doc);
+    let total = idx.total_lines().unwrap();
+    let mid = total / 2;
+
+    // 冷：第一次（没有 L2，L1 区间内正向扫）
+    let t0 = std::time::Instant::now();
+    let first = idx.offset_of_line(mid, &mut doc);
+    let cold = t0.elapsed();
+
+    // 建 L2（一次性成本）
+    idx.ensure_l2(first.unwrap_or(0), &mut doc).unwrap();
+
+    // 热：同一 1 MiB 内连续 200 次
+    let t0 = std::time::Instant::now();
+    for k in 0..200u64 {
+        let _ = idx.offset_of_line(mid + k % 1000, &mut doc).unwrap();
+    }
+    let warm_each = t0.elapsed() / 200;
+
+    assert_eq!(idx.offset_of_line(mid, &mut doc), first, "L2 不能改变答案");
+    assert!(
+        warm_each < cold,
+        "有 L2 的查询（{warm_each:?}）必须比冷查询（{cold:?}）快"
+    );
+    // 实测是 100× 以上；这里只要求 5×，给 CI 抖动留余量。
+    assert!(
+        warm_each * 5 < cold,
+        "有 L2 的查询（{warm_each:?}）应显著快于冷查询（{cold:?}）"
+    );
+    let _ = f;
+}
+
+/// 小的 `ensure_l2` × `offset_of_line` 与「一次性全扫」的答案必须逐行一致。
+#[test]
+fn l2_and_l1_agree_on_every_line() {
+    let data = random_text(&mut Rng::new(0x0005_0000_0000_000C), 2 << 20);
+    let f = TempFile::new("l2-all", &data);
+    let mut doc = Document::open(f.path()).unwrap();
+    let mut idx = build(&mut doc);
+    let total = idx.total_lines().unwrap().min(5_000);
+    idx.ensure_l2(0, &mut doc).unwrap();
+    for line in 0..total {
+        let got = idx.offset_of_line(line, &mut doc);
+        assert_eq!(
+            got,
+            reference_offset_of_line(&data, line),
+            "line={line}（有 L2）"
+        );
+    }
+    let _ = f;
+}
