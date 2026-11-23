@@ -1,0 +1,510 @@
+{
+  "runs": 30,
+  "stamp": "20261123_232029",
+  "machine": {
+    "cpu": "AMD Ryzen 9 3950X 16-Core Processor            ",
+    "gpu": "GameViewer Virtual Display Adapter / NVIDIA GeForce RTX 3090",
+    "os": "Microsoft Windows 11 专业版 build 26300",
+    "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)"
+  },
+  "accounting_convention": "进程创建 -> 首帧提交/可见，仅进程内部",
+  "summary": {
+    "r1_gdi_gdi": {
+      "register_ms": {
+        "n": 30,
+        "min": 0.04,
+        "p50": 0.19,
+        "mean": 0.27,
+        "max": 1.4
+      },
+      "create_window_ms": {
+        "n": 30,
+        "min": 14.54,
+        "p50": 20.87,
+        "mean": 22.51,
+        "max": 68.73
+      },
+      "show_ms": {
+        "n": 30,
+        "min": 7.35,
+        "p50": 9.8,
+        "mean": 10.87,
+        "max": 21.02
+      },
+      "getdc_ms": {
+        "n": 30,
+        "min": 0.02,
+        "p50": 0.04,
+        "mean": 0.04,
+        "max": 0.08
+      },
+      "clear_ms": {
+        "n": 30,
+        "min": 0.09,
+        "p50": 0.12,
+        "mean": 0.12,
+        "max": 0.16
+      },
+      "text_draw_ms": {
+        "n": 30,
+        "min": 6.57,
+        "p50": 7.91,
+        "mean": 7.92,
+        "max": 9.29
+      },
+      "gdi_flush_ms": {
+        "n": 30,
+        "min": 0.0,
+        "p50": 0.0,
+        "mean": 0.01,
+        "max": 0.01
+      },
+      "dwm_flush_ms": {
+        "n": 30,
+        "min": 4.19,
+        "p50": 12.46,
+        "mean": 12.64,
+        "max": 20.23
+      },
+      "internal_ms": {
+        "n": 30,
+        "min": 40.35,
+        "p50": 56.02,
+        "mean": 54.38,
+        "max": 94.42
+      }
+    },
+    "r1_gdi_gdiplus": {
+      "register_ms": {
+        "n": 30,
+        "min": 0.04,
+        "p50": 0.16,
+        "mean": 0.22,
+        "max": 0.82
+      },
+      "create_window_ms": {
+        "n": 30,
+        "min": 15.04,
+        "p50": 22.46,
+        "mean": 21.67,
+        "max": 34.69
+      },
+      "show_ms": {
+        "n": 30,
+        "min": 21.71,
+        "p50": 26.16,
+        "mean": 27.39,
+        "max": 40.06
+      },
+      "getdc_ms": {
+        "n": 30,
+        "min": 0.02,
+        "p50": 0.04,
+        "mean": 0.06,
+        "max": 0.2
+      },
+      "gdip_startup_ms": {
+        "n": 30,
+        "min": 0.41,
+        "p50": 0.64,
+        "mean": 0.74,
+        "max": 3.13
+      },
+      "clear_ms": {
+        "n": 30,
+        "min": 0.05,
+        "p50": 0.06,
+        "mean": 0.06,
+        "max": 0.1
+      },
+      "text_draw_ms": {
+        "n": 30,
+        "min": 6.33,
+        "p50": 7.27,
+        "mean": 7.89,
+        "max": 21.5
+      },
+      "gdi_flush_ms": {
+        "n": 30,
+        "min": 0.0,
+        "p50": 0.0,
+        "mean": 0.0,
+        "max": 0.01
+      },
+      "dwm_flush_ms": {
+        "n": 30,
+        "min": 4.6,
+        "p50": 11.05,
+        "mean": 10.75,
+        "max": 18.56
+      },
+      "internal_ms": {
+        "n": 30,
+        "min": 50.61,
+        "p50": 65.4,
+        "mean": 68.05,
+        "max": 99.74
+      }
+    },
+    "r1_gdiplus_gdi": {
+      "register_ms": {
+        "n": 30,
+        "min": 0.04,
+        "p50": 0.05,
+        "mean": 0.2,
+        "max": 1.85
+      },
+      "create_window_ms": {
+        "n": 30,
+        "min": 15.15,
+        "p50": 16.8,
+        "mean": 17.41,
+        "max": 22.73
+      },
+      "show_ms": {
+        "n": 30,
+        "min": 20.11,
+        "p50": 22.13,
+        "mean": 22.28,
+        "max": 27.07
+      },
+      "getdc_ms": {
+        "n": 30,
+        "min": 0.02,
+        "p50": 0.04,
+        "mean": 0.05,
+        "max": 0.17
+      },
+      "gdip_startup_ms": {
+        "n": 30,
+        "min": 0.42,
+        "p50": 0.56,
+        "mean": 0.56,
+        "max": 0.71
+      },
+      "gdip_get_graphics_ms": {
+        "n": 30,
+        "min": 0.21,
+        "p50": 0.39,
+        "mean": 0.38,
+        "max": 0.55
+      },
+      "clear_ms": {
+        "n": 30,
+        "min": 0.04,
+        "p50": 0.05,
+        "mean": 0.05,
+        "max": 0.07
+      },
+      "text_draw_ms": {
+        "n": 30,
+        "min": 28.84,
+        "p50": 29.72,
+        "mean": 29.78,
+        "max": 31.22
+      },
+      "gdi_flush_ms": {
+        "n": 30,
+        "min": 0.01,
+        "p50": 0.01,
+        "mean": 0.01,
+        "max": 0.02
+      },
+      "dwm_flush_ms": {
+        "n": 30,
+        "min": 2.3,
+        "p50": 8.83,
+        "mean": 9.92,
+        "max": 19.58
+      },
+      "internal_ms": {
+        "n": 30,
+        "min": 70.67,
+        "p50": 76.15,
+        "mean": 80.09,
+        "max": 95.98
+      }
+    },
+    "r1_gdiplus_gdiplus": {
+      "register_ms": {
+        "n": 30,
+        "min": 0.04,
+        "p50": 0.06,
+        "mean": 0.16,
+        "max": 1.1
+      },
+      "create_window_ms": {
+        "n": 30,
+        "min": 14.1,
+        "p50": 17.27,
+        "mean": 18.03,
+        "max": 26.27
+      },
+      "show_ms": {
+        "n": 30,
+        "min": 20.52,
+        "p50": 22.76,
+        "mean": 23.4,
+        "max": 31.36
+      },
+      "getdc_ms": {
+        "n": 30,
+        "min": 0.02,
+        "p50": 0.04,
+        "mean": 0.05,
+        "max": 0.21
+      },
+      "gdip_startup_ms": {
+        "n": 30,
+        "min": 0.48,
+        "p50": 0.59,
+        "mean": 0.68,
+        "max": 2.8
+      },
+      "gdip_get_graphics_ms": {
+        "n": 30,
+        "min": 0.28,
+        "p50": 0.44,
+        "mean": 0.48,
+        "max": 0.88
+      },
+      "clear_ms": {
+        "n": 30,
+        "min": 0.65,
+        "p50": 1.16,
+        "mean": 1.2,
+        "max": 1.82
+      },
+      "text_draw_ms": {
+        "n": 30,
+        "min": 29.21,
+        "p50": 30.19,
+        "mean": 30.31,
+        "max": 32.29
+      },
+      "gdi_flush_ms": {
+        "n": 30,
+        "min": 0.01,
+        "p50": 0.01,
+        "mean": 0.01,
+        "max": 0.02
+      },
+      "dwm_flush_ms": {
+        "n": 30,
+        "min": 2.25,
+        "p50": 11.11,
+        "mean": 10.84,
+        "max": 19.38
+      },
+      "internal_ms": {
+        "n": 30,
+        "min": 72.31,
+        "p50": 86.08,
+        "mean": 84.5,
+        "max": 99.27
+      }
+    },
+    "r2_text": {
+      "gdi_font_ms": {
+        "n": 30,
+        "min": 0.01,
+        "p50": 0.02,
+        "mean": 0.02,
+        "max": 0.04
+      },
+      "dib_setup_ms": {
+        "n": 30,
+        "min": 0.06,
+        "p50": 0.07,
+        "mean": 0.07,
+        "max": 0.09
+      },
+      "gdi_first_draw_ms": {
+        "n": 30,
+        "min": 9.36,
+        "p50": 9.91,
+        "mean": 10.22,
+        "max": 14.01
+      },
+      "gdi_measure_ms": {
+        "n": 30,
+        "min": 0.16,
+        "p50": 0.17,
+        "mean": 0.17,
+        "max": 0.27
+      },
+      "text_width_px": {
+        "n": 30,
+        "min": 400.0,
+        "p50": 400.0,
+        "mean": 400.0,
+        "max": 400.0
+      },
+      "gdi_batch_opaque_ms": {
+        "n": 30,
+        "min": 1.08,
+        "p50": 1.26,
+        "mean": 1.3,
+        "max": 1.63
+      },
+      "gdi_batch_200_lines_ms": {
+        "n": 30,
+        "min": 16.41,
+        "p50": 16.76,
+        "mean": 16.89,
+        "max": 18.63
+      },
+      "gdi_batch_drawtext_block_ms": {
+        "n": 30,
+        "min": 24.95,
+        "p50": 25.67,
+        "mean": 26.26,
+        "max": 30.78
+      },
+      "gdi_glyph_outline_gray8_ms": {
+        "n": 30,
+        "min": 0.11,
+        "p50": 0.12,
+        "mean": 0.12,
+        "max": 0.18
+      },
+      "gdi_glyph_outline_gray8_bytes": {
+        "n": 30,
+        "min": 240.0,
+        "p50": 240.0,
+        "mean": 240.0,
+        "max": 240.0
+      },
+      "gdi_glyph_outline_native_bytes": {
+        "n": 30,
+        "min": 508.0,
+        "p50": 508.0,
+        "mean": 508.0,
+        "max": 508.0
+      },
+      "gdi_glyph_outline_native_ms": {
+        "n": 30,
+        "min": 0.05,
+        "p50": 0.05,
+        "mean": 0.05,
+        "max": 0.07
+      },
+      "gdip_startup_ms": {
+        "n": 30,
+        "min": 1.6,
+        "p50": 1.83,
+        "mean": 1.87,
+        "max": 2.36
+      },
+      "gdip_enum_families_ms": {
+        "n": 30,
+        "min": 0.0,
+        "p50": 0.0,
+        "mean": 0.0,
+        "max": 0.0
+      },
+      "gdip_family_by_name_ms": {
+        "n": 30,
+        "min": 28.26,
+        "p50": 29.16,
+        "mean": 29.29,
+        "max": 31.48
+      },
+      "gdip_bitmap_gc_ms": {
+        "n": 30,
+        "min": 0.3,
+        "p50": 0.39,
+        "mean": 0.41,
+        "max": 0.98
+      },
+      "gdip_font_create_ms": {
+        "n": 30,
+        "min": 0.04,
+        "p50": 0.05,
+        "mean": 0.05,
+        "max": 0.06
+      },
+      "gdip_first_drawstring_ms": {
+        "n": 30,
+        "min": 4.64,
+        "p50": 5.04,
+        "mean": 5.13,
+        "max": 6.67
+      },
+      "gdip_batch_200_drawstring_ms": {
+        "n": 30,
+        "min": 4.97,
+        "p50": 5.43,
+        "mean": 5.46,
+        "max": 6.94
+      },
+      "gdip_addstring_path_ms": {
+        "n": 30,
+        "min": 0.21,
+        "p50": 0.23,
+        "mean": 0.23,
+        "max": 0.33
+      },
+      "gdip_path_points": {
+        "n": 30,
+        "min": 2034.0,
+        "p50": 2034.0,
+        "mean": 2034.0,
+        "max": 2034.0
+      },
+      "gdip_path_width_px": {
+        "n": 30,
+        "min": 419.8,
+        "p50": 419.8,
+        "mean": 419.8,
+        "max": 419.8
+      }
+    },
+    "r3_layout_dw": {
+      "dwrite_factory_ms": {
+        "n": 30,
+        "min": 0.08,
+        "p50": 0.1,
+        "mean": 0.1,
+        "max": 0.15
+      },
+      "dwrite_create_text_format_ms": {
+        "n": 30,
+        "min": 1.38,
+        "p50": 1.48,
+        "mean": 1.48,
+        "max": 1.57
+      },
+      "dwrite_create_text_layout_ms": {
+        "n": 30,
+        "min": 0.01,
+        "p50": 0.01,
+        "mean": 0.01,
+        "max": 0.01
+      },
+      "dwrite_layout_total_ms": {
+        "n": 30,
+        "min": 1.49,
+        "p50": 1.6,
+        "mean": 1.6,
+        "max": 1.68
+      }
+    },
+    "r6_probe": {
+      "gdip_isavailable_text_ms": {
+        "n": 30,
+        "min": 0.61,
+        "p50": 0.67,
+        "mean": 0.73,
+        "max": 1.67
+      },
+      "gdip_isavailable_bin_ms": {
+        "n": 30,
+        "min": 0.5,
+        "p50": 0.54,
+        "mean": 0.56,
+        "max": 0.7
+      }
+    }
+  }
+}

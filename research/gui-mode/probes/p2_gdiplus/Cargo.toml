@@ -1,0 +1,18 @@
+[package]
+name = "p2_gdiplus"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "GDI 与 GDI+ 文字路径实测：首帧、冷启字体枚举、批量绘制、批量排版、格式探测"
+
+# 零依赖：只用 Rust 标准库 + 系统 DLL 的 FFI 声明（与 p1c_scanout 一致）。
+[dependencies]
+
+# 这些 GDI+ 函数没有导入库，只能运行时 LoadLibrary + GetProcAddress（Q5 的同一课）。
+
+[profile.release]
+opt-level = 2
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
