@@ -1,0 +1,25 @@
+[package]
+name = "q5_fonts"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "字形回退与首次排版耗时：fontique(enumerate) / skrifa(load) / DirectWrite 三路对照"
+
+[dependencies]
+# fontique 枚举系统字体并做字形回退；关掉 system feature 以避免 Linux 的 fontconfig。
+fontique = "0.13"
+# skrifa 只读字体文件、取字形轮廓与度量，不做整形。
+skrifa = "0.50"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_DirectWrite",
+] }
+
+[profile.release]
+opt-level = 2
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

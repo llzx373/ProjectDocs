@@ -20,9 +20,11 @@ const here = dirname(fileURLToPath(import.meta.url));
 
 const BASE = JSON.parse(readFileSync(join(here, 'data/gui-baseline-20261123_215823.json'), 'utf8'));
 const Q = JSON.parse(readFileSync(join(here, 'data/q-20261123_221705.json'), 'utf8'));
+const L = JSON.parse(readFileSync(join(here, 'data/q-20261123_223137.json'), 'utf8'));
 
 const report1 = readFileSync(join(here, 'GUI-DEV-MODE.md'), 'utf8');
 const report2 = readFileSync(join(here, 'Q-INVESTIGATION.md'), 'utf8');
+const report3 = readFileSync(join(here, 'LEFTOVERS.md'), 'utf8');
 
 function getter(summary, label) {
   return (probe, field, kind) => {
@@ -35,6 +37,7 @@ function getter(summary, label) {
 }
 const B = getter(BASE.summary, 'baseline');
 const Qq = getter(Q.summary, 'q');
+const Ll = getter(L.summary, 'latest');
 
 const r2 = (x) => Math.round(x * 100) / 100;
 
@@ -121,8 +124,23 @@ checks.push(
   { docs: [d2], label: 'Q3 第二个窗口快 N 倍', text: '2.7 倍', data: `${(Qq('q3_second','set_visible_call_ms','p50') / Qq('q3_second','second_window_set_visible_ms','p50')).toFixed(1)} 倍` },
 );
 
+// ======================= 第三阶段报告（LEFTOVERS.md）=======================
+const d3 = 'LEFTOVERS.md';
+checks.push(
+  { docs: [d3], label: 'Q5 Collection 枚举', text: '2.18', data: Ll('q5_fonts', 'collection_ms', 'p50') },
+  { docs: [d3], label: 'Q5 逐字符回退', text: '6.44', data: Ll('q5_fonts', 'query_ms', 'p50') },
+  { docs: [d3], label: 'Q5 skrifa 解析', text: '0.13', data: Ll('q5_fonts', 'parse_ms', 'p50') },
+  { docs: [d3], label: 'Q5 纯 Rust 合计', text: '8.75', data: Ll('q5_fonts', 'total_ms', 'p50') },
+  { docs: [d3], label: 'Q5 DirectWrite', text: '0.01', data: Ll('q5_fonts_dw', 'directwrite_ms', 'p50') },
+  { docs: [d3], label: 'Q6 WARP 设备', text: '4.69', data: Ll('q6_warp_swap', 'warp_device_ms', 'p50') },
+  { docs: [d3], label: 'Q6 WARP 交换链', text: '4.66', data: Ll('q6_warp_swap', 'warp_swapchain_ms', 'p50') },
+  { docs: [d3], label: 'Q6 到 WARP 首帧', text: '53.23', data: Ll('q6_warp_swap', 'to_warp_first_frame_ms', 'p50') },
+  { docs: [d3], label: 'Q6 硬件设备', text: '260.96', data: Ll('q6_warp_swap', 'hw_device_ms', 'p50') },
+  { docs: [d3], label: 'Q6 硬件交换链', text: '2.84', data: Ll('q6_warp_swap', 'hw_swapchain_ms', 'p50') },
+  { docs: [d3], label: 'Q6 到硬件首帧', text: '342.47', data: Ll('q6_warp_swap', 'to_hw_first_frame_ms', 'p50') },
+);
 // ---- 执行 ----
-const docs = { 'GUI-DEV-MODE.md': report1, 'Q-INVESTIGATION.md': report2 };
+const docs = { 'GUI-DEV-MODE.md': report1, 'Q-INVESTIGATION.md': report2, 'LEFTOVERS.md': report3 };
 
 const nums = (s) => (String(s).match(/\d+(?:\.\d+)?/g) ?? []).map(Number);
 
@@ -150,7 +168,11 @@ for (const c of checks) {
 }
 
 console.log('');
-console.log(`数据源：gui-baseline-20261123_215823.json + q-20261123_221705.json`);
+console.log(`数据源：gui-baseline-20261123_215823.json + q-20261123_221705.json + q-20261123_223137.json`);
 console.log(`共检查 ${checks.length} 条 × ${Object.keys(docs).length} 份文档，失败 ${failed} 项。`);
 process.exit(failed === 0 ? 0 : 1);
+
+
+
+
 

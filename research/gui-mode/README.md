@@ -6,9 +6,10 @@
 |---|---|
 | [GUI-DEV-MODE.md](GUI-DEV-MODE.md) | **第一阶段报告**：选型结论、本机启动实测、待验项、开工建议 |
 | [Q-INVESTIGATION.md](Q-INVESTIGATION.md) | **第二阶段报告**：自建 UI 的未决问题实测（推翻了两条第一阶段结论） |
+| [LEFTOVERS.md](LEFTOVERS.md) | **第三阶段报告**：遗留问题实测（字形回退、WARP 接管）与原生 Win32 决策记录 |
 | [data/](data/) | 实测原始数据（CSV）+ 聚合统计（JSON） |
 | [probes/](probes/) | 九个测量探针 + 两个统一脚本 + 一个 PE 导入表读取器 |
-| [verify_claims.mjs](verify_claims.mjs) | 把两份报告里的每个数字对回数据文件 |
+| [verify_claims.mjs](verify_claims.mjs) | 把三份报告里的每个数字对回数据文件（71 条 × 3） |
 
 ## 测量口径（读数据前必看）
 
@@ -56,8 +57,8 @@ pwsh -File research/gui-mode/probes/run_q.ps1 -Runs 30
 | 九个探针全部 `cargo build --release` 零错误 | ✅ | 2026-11-23 验证 |
 | **隔离 `CARGO_HOME` + 全新 `CARGO_TARGET_DIR` 从零构建** | ✅ 2.4 s | 依赖解析、下载、编译全链路走通（新机器可复现，不依赖本机缓存） |
 | 重建后数值与已提交基线同量级 | ✅ | `p1c_scanout` 重建后 43.9–60.9 ms vs 基线 p50 54.37 ms |
-| 内部链接全部可解析 | ✅ 28/28 | 两份报告 + 本文件的相对链接逐条 `Test-Path` |
-| **报告数字与数据一致** | ✅ 120/120 | `node verify_claims.mjs`：60 条声明 × 2 份文档 |
+| 内部链接全部可解析 | ✅ | 三份报告 + 本文件的相对链接逐条 `Test-Path` |
+| **报告数字与数据一致** | ✅ 213/213 | `node verify_claims.mjs`：71 条声明 × 3 份文档 |
 
 > **噪声量级**：`p1c_scanout` 的「到首帧提交」在 30 次内为 40.9–77.8 ms，主因是 `CreateWindowExW`（14.7–33.9 ms）
 > 与等 DWM 合成（3.0–21.7 ms）的系统侧抖动。**比较两次结果时只比 p50，不要比单次值。**
@@ -82,6 +83,8 @@ pwsh -File research/gui-mode/probes/run_q.ps1 -Runs 30
 | `q3_winit_show` | winit `set_visible` 的 ~100 ms 是什么？ | `winit` 0.30.13 |
 | `q3b_show_internals` | 同样的事用纯 Win32 做要多少？（对照） | 无（裸 FFI） |
 | `q4_devattr` | 设备创建 265 ms 归因：**并发创建 vs 释放后重建** | 无（裸 FFI） |
+| `q5_fonts` | 字形回退与首次排版：fontique+skrifa vs DirectWrite | `fontique` 0.13 + `skrifa` 0.50 + `windows` 0.62 |
+| `q6_warp_swap` | WARP 首帧 + 硬件接管能否不重建窗口 | 无（裸 FFI） |
 | `pe_imports.mjs` | 任意 exe 的导入表里有哪些 DLL、各多少个函数 | Node.js 内置 |
 
 **新增探针的规矩**：先写清「它回答哪一个问题」，再写实现；输出一行 JSON，字段以 `_ms` / `_us` 结尾，脚本会自动识别并聚合。
@@ -93,3 +96,4 @@ pwsh -File research/gui-mode/probes/run_q.ps1 -Runs 30
 - **Defender 关闭**：本机实时保护处于 Passive Mode，数字不含病毒扫描开销；真实用户机器更慢。
 - **`DwmFlush` ≠ `Present`**：两条路径的「到首帧提交」不能直接横向相减，第一阶段报告 §3.1 已给出对照说明。
 - **裸 FFI 的坑**：`D3D11CreateDevice` 是 10 个参数（漏 `FeatureLevels` 会得到 `E_INVALIDARG`）；`IDXGIAdapter1::GetDesc1` 在 vtable 是 slot 10 不是 12。第一版探针曾因此测出假数据，详见 [Q-INVESTIGATION.md §7](Q-INVESTIGATION.md)。
+

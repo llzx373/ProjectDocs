@@ -1,12 +1,15 @@
-# run_q.ps1 — 跑「第二阶段：自建 UI 尚未确定情况」的实验矩阵。
+# run_q.ps1 — 跑「自建 UI 未决问题」的实验矩阵。
 #
 # 与 run_all.ps1 的分工：
-#   run_all.ps1  已发布的基线，结果冻结在 data/gui-baseline-*.json
+#   run_all.ps1  已发布的启动基线，结果冻结在 data/gui-baseline-*.json
 #   run_q.ps1    调查中的开放问题，输出 data/q-<stamp>.csv / .json
 #
-# 当前覆盖的问题：
-#   Q2  D3D11 的链接方式（导入表预加载 vs 运行时按需）对首帧的影响
+# 覆盖的问题：
+#   Q2  D3D11 链接方式（导入表预加载 vs 运行时按需）
 #   Q3  winit set_visible 的成本归属（主题 / 建窗 / 可见化 / 首次初始化）
+#   Q4  设备创建归因（硬件 / WARP / 并发 vs 释放后重建）
+#   Q5  字形回退与首次排版（fontique+skrifa vs DirectWrite）
+#   Q6  WARP 首帧 + 硬件接管能否不重建窗口
 #
 # 用法：pwsh -File run_q.ps1 -Runs 30
 
@@ -31,13 +34,20 @@ $matrix = [ordered]@{
     "q3_dark"        = @{ exe = "q3_winit_show\target\release\q3_winit_show.exe"; args = @("--case", "dark") }
     "q3_second"      = @{ exe = "q3_winit_show\target\release\q3_winit_show.exe"; args = @("--case", "second") }
 
-    # ---- Q4：设备创建成本归因 ----
+    # ---- Q4：设备创建归因 ----
     "q4_hardware"    = @{ exe = "q4_devattr\target\release\q4_devattr.exe"; args = @("--variant", "hardware") }
     "q4_warp"        = @{ exe = "q4_devattr\target\release\q4_devattr.exe"; args = @("--variant", "warp") }
     "q4_no_bgra"     = @{ exe = "q4_devattr\target\release\q4_devattr.exe"; args = @("--variant", "no_bgra") }
     "q4_unknown_gpu" = @{ exe = "q4_devattr\target\release\q4_devattr.exe"; args = @("--variant", "unknown_gpu") }
 
-    # ---- Q3 原生对照：同样的事用纯 Win32 做 ----
+    # ---- Q5：字形回退与首次排版 ----
+    "q5_fonts"       = @{ exe = "q5_fonts\target\release\q5_fonts.exe"; args = @() }
+    "q5_fonts_dw"    = @{ exe = "q5_fonts\target\release\q5_fonts.exe"; args = @("--dw") }
+
+    # ---- Q6：WARP 首帧 + 硬件接管 ----
+    "q6_warp_swap"   = @{ exe = "q6_warp_swap\target\release\q6_warp_swap.exe"; args = @() }
+
+    # ---- Q3 原生对照 ----
     "n_show"         = @{ exe = "q3b_show_internals\target\release\q3b_show_internals.exe"; args = @("--case", "plain") }
     "n_setpos"       = @{ exe = "q3b_show_internals\target\release\q3b_show_internals.exe"; args = @("--case", "setpos") }
     "n_theme"        = @{ exe = "q3b_show_internals\target\release\q3b_show_internals.exe"; args = @("--case", "theme") }
@@ -54,23 +64,13 @@ function Invoke-Probe([string]$exe, [string[]]$argv) {
     $p = [System.Diagnostics.Process]::new()
     $p.StartInfo = $psi
     [void]$p.Start()
-    # 探针可能先打印一行辅助信息（例如 second_window_set_visible_ms），取最后一行 JSON
+    # 探针可能先打印辅助行（--show 走 stderr），主结果在 stdout 最后一行 JSON
     $lines = @()
     while ($null -ne ($l = $p.StandardOutput.ReadLine())) { if ($l.Trim()) { $lines += $l } }
     $err = $p.StandardError.ReadToEnd()
     [void]$p.WaitForExit()
     if ($lines.Count -eq 0) { throw "探针 $exe 无输出。stderr: $err" }
-    $aux = @{}
-    $main = $lines[-1] | ConvertFrom-Json
-    foreach ($l in $lines[0..($lines.Count - 2)]) {
-        try { $o = $l | ConvertFrom-Json; foreach ($pr in $o.PSObject.Properties) { $aux[$pr.Name] = $pr.Value } } catch { }
-    }
-    foreach ($k in $aux.Keys) {
-        if (-not ($main.PSObject.Properties.Name -contains $k)) {
-            $main | Add-Member -NotePropertyName $k -NotePropertyValue $aux[$k] -Force
-        }
-    }
-    return $main
+    return ($lines[-1] | ConvertFrom-Json)
 }
 
 $rows = New-Object System.Collections.Generic.List[object]
@@ -139,15 +139,24 @@ Write-Host ""
 Write-Host "CSV:  $csv" -ForegroundColor Cyan
 Write-Host "JSON: $json" -ForegroundColor Cyan
 Write-Host ""
-Write-Host "关键指标（p50，ms）" -ForegroundColor Yellow
-foreach ($f in @("gdi_to_commit_ms","to_device_ready_ms","device_create_ms","device_create_2nd_ms","device_create_after_release_ms","dll_load_ms",
-                 "window_create_ms","pre_show_gap_ms","set_visible_call_ms","to_visible_ms",
-                 "second_window_set_visible_ms","show_ms","theme_ms","dwm_ms")) {
+
+# 关键指标：逐项打印，避免把字段名写成超长一行而破坏语法
+$fields = @(
+    "gdi_to_commit_ms", "to_device_ready_ms",
+    "device_create_ms", "device_create_2nd_ms", "device_create_after_release_ms", "dll_load_ms",
+    "collection_ms", "query_ms", "parse_ms", "directwrite_ms", "total_ms",
+    "warp_device_ms", "warp_swapchain_ms", "warp_total_ms",
+    "hw_device_ms", "hw_swapchain_ms", "hw_total_ms",
+    "to_warp_first_frame_ms", "to_hw_first_frame_ms",
+    "window_create_ms", "pre_show_gap_ms", "set_visible_call_ms", "to_visible_ms",
+    "second_window_set_visible_ms", "show_ms", "theme_ms", "dwm_ms"
+)
+Write-Host "关键指标（p50 / min / max，ms）" -ForegroundColor Yellow
+foreach ($f in $fields) {
     foreach ($c in $summary.Keys) {
         if ($summary[$c].Contains($f)) {
             $s = $summary[$c][$f]
-            "  {0,-14} {1,-28} p50={2,8:N2}  min={3,8:N2}  max={4,8:N2}" -f $c, $f, $s.p50, $s.min, $s.max
+            "  {0,-14} {1,-30} p50={2,8:N2}  min={3,8:N2}  max={4,8:N2}" -f $c, $f, $s.p50, $s.min, $s.max
         }
     }
 }
-

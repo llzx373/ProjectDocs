@@ -35,6 +35,7 @@
 | [SPEC.md](SPEC.md) | **需求与设计说明书** — 需求、架构、数据模型、性能设计、实施计划 |
 | [GUI-DEV-MODE.md](research/gui-mode/GUI-DEV-MODE.md) | **GUI 开发模式调查报告** — 选型结论、本机启动实测、待验项、开工建议 |
 | [Q-INVESTIGATION.md](research/gui-mode/Q-INVESTIGATION.md) | **自建 UI 未决问题实测** — 推翻 2 条第一阶段结论，新增 WARP 路径 |
+| [LEFTOVERS.md](research/gui-mode/LEFTOVERS.md) | **遗留问题实测** — 字形回退与 WARP 接管；原生 Win32 决策记录 |
 | [research/gui-mode/README.md](research/gui-mode/README.md) | 测量口径与一键复跑说明 |
 
 ## 技术栈
@@ -56,8 +57,8 @@
 | 大文件保存 | 等长原位写 / 区间复制 / 全量重写 | 按改动规模分层 |
 | 扩展方式 | 外部命令管道 | 零启动成本 |
 | **GUI 形态** | **自建 Shell，不采用现成 GUI 框架** | 所有现成编辑器控件都强制持有连续字符串与自有行模型，与片段树冲突 |
-| **窗口** | **原生 Win32 `ShowWindow`**（winit 仅在跨平台需要时保留） | 决定性数据：建窗+可见 原生 31.64 ms vs winit 189.50 ms，后者达不到 T1 ≤ 60 ms |
-| **文本栈** | `harfrust` + `skrifa`（替代已停更的 `rustybuzz`） | 当前纯 Rust 文本栈的事实标准 |
+| **窗口** | **原生 Win32**（已决定，放弃 winit 的跨平台便利） | 建窗+可见 原生 31.64 ms vs winit 189.50 ms；winit 达不到 T1 ≤ 60 ms |
+| **文本栈** | `fontique` + `skrifa`（`harfrust` 整形） | 实测首次「找字体+回退+解析」8.75 ms；CJK 回退可靠但**必须显式按 script 调 `set_fallbacks`** |
 | **启动策略** | 分层：先像素（GDI），后 GPU 上下文；首帧图形路径优先 **WARP** | 硬件设备创建 265.52 ms，WARP 只要 5.39 ms（49 倍） |
 
 ## 四条铁律
@@ -96,6 +97,7 @@
 ## 许可
 
 待定。
+
 
 
 
