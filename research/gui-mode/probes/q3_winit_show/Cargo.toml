@@ -1,0 +1,16 @@
+[package]
+name = "q3_winit_show"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "定位 winit set_visible 的成本：主题探测 / 建窗 / 可见化 三段拆解"
+
+[dependencies]
+winit = "=0.30.13"
+
+[profile.release]
+opt-level = 2
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

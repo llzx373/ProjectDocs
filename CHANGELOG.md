@@ -28,8 +28,32 @@
 - **否决 `tree-sitter`**：硬依赖 `cc`（C 编译器），破坏 NFR-4.1
 - **否决 `d3d11` crate**：其 `present()` 吞掉 `Err`，设备丢失会被静默忽略
 
+### 第二阶段调查（自建 UI 未决问题）
+- **报告**：[Q-INVESTIGATION.md](research/gui-mode/Q-INVESTIGATION.md)，验证 4 个开放问题，其中 2 条结论被推翻
+- **探针**：`q2_d3d11_link`（链接方式）、`q3_winit_show` + `q3b_show_internals`（可见化成本）、`q4_devattr`（设备创建归因）、`pe_imports.mjs`（导入表读取）
+- **脚本**：`run_q.ps1` 跑开放问题矩阵，与 `run_all.ps1`（基线）分离
+- **数据**：`data/q-20261123_221705.*`，15 组 × 30 次
+
+### 被推翻的第一阶段结论
+- **设备创建「每次都要付 205 ms」→ 区分场景**：并发创建 **29.70 ms**，释放后重建 **184.88 ms**。真实场景（关窗再开）属于后者
+- **`DXGI_ADAPTER_FLAG_SOFTWARE` 把 RTX 3090 标成 software → 撤销**：是探针 vtable 序号错误（用 12，应为 10）读到垃圾，真实值为 `false`
+
+### 第二阶段关键发现
+- **WARP 设备创建 5.39 ms vs 硬件 265.52 ms（49 倍）**：为「首帧用 WARP、硬件后台热切换」提供了可行路径
+- **winit `set_visible` 的 ~100 ms 已归因**：与主题探测无关（显式 Dark 仍 100.54 ms），约 40 ms 为一次性初始化（同进程第二窗口 38.88 ms），余下每次都要付
+- **决定性数据：T1 ≤ 60 ms 只能走原生 Win32**——原生建窗+可见 31.64 ms，winit 路径 189.50 ms
+- **D3D11 导入表对首帧无影响**（±3 ms 噪声内），但决定 250 ms 由谁付（static 30.83 vs dynamic 282.14 的设备创建）
+
+### 仍未完成
+- 设备创建 265 ms 的**异机复测**（唯一剩下的解释是 NVIDIA 驱动/预览版系统特有）
+- **CJK + emoji 字形回退与首次排版耗时**（fontique vs DirectWrite）——自建文本层唯一没有答案的部分
+- WARP 首帧方案可行性（swapchain 能否在设备切换时不重建窗口）
+
 ### 待办/待验
-- 首帧指标口径需重新定义（80 ms 是总预算，非业务预算），见调查报告 §6.1
-- 240 ms 设备创建的原因未定位（三个候选假设）
-- winit `set_visible(true)` 比原生 `ShowWindow` 贵约 70 ms，原因未定位
+- 首帧指标口径需重新定义（80 ms 是总预算，非业务预算），见 [GUI-DEV-MODE.md §6.1](research/gui-mode/GUI-DEV-MODE.md)
+- ~~设备创建原因未定位~~ → 已定位为硬件驱动实例初始化；待**异机复测**排除「本机驱动特有」
+- ~~winit `set_visible` 贵 70 ms 原因未定位~~ → 已归因，见 [Q-INVESTIGATION.md §2](research/gui-mode/Q-INVESTIGATION.md)
+
+
+
 

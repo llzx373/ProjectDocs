@@ -1,0 +1,13 @@
+[package]
+name = "q4_devattr"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "D3D11 设备创建成本归因：驱动类型 / 适配器 / 第二次创建"
+[dependencies]
+[profile.release]
+opt-level = 2
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

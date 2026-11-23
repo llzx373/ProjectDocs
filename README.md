@@ -34,6 +34,7 @@
 |---|---|
 | [SPEC.md](SPEC.md) | **需求与设计说明书** — 需求、架构、数据模型、性能设计、实施计划 |
 | [GUI-DEV-MODE.md](research/gui-mode/GUI-DEV-MODE.md) | **GUI 开发模式调查报告** — 选型结论、本机启动实测、待验项、开工建议 |
+| [Q-INVESTIGATION.md](research/gui-mode/Q-INVESTIGATION.md) | **自建 UI 未决问题实测** — 推翻 2 条第一阶段结论，新增 WARP 路径 |
 | [research/gui-mode/README.md](research/gui-mode/README.md) | 测量口径与一键复跑说明 |
 
 ## 技术栈
@@ -55,9 +56,9 @@
 | 大文件保存 | 等长原位写 / 区间复制 / 全量重写 | 按改动规模分层 |
 | 扩展方式 | 外部命令管道 | 零启动成本 |
 | **GUI 形态** | **自建 Shell，不采用现成 GUI 框架** | 所有现成编辑器控件都强制持有连续字符串与自有行模型，与片段树冲突 |
-| **窗口** | `winit` 0.30 精确锁版本（待验：可能直接走 Win32） | 0.31 仍是 beta 且生态未跟进 |
+| **窗口** | **原生 Win32 `ShowWindow`**（winit 仅在跨平台需要时保留） | 决定性数据：建窗+可见 原生 31.64 ms vs winit 189.50 ms，后者达不到 T1 ≤ 60 ms |
 | **文本栈** | `harfrust` + `skrifa`（替代已停更的 `rustybuzz`） | 当前纯 Rust 文本栈的事实标准 |
-| **启动策略** | 分层：先像素（GDI），后 GPU 上下文 | 设备创建固定消耗 241 ms，不能阻塞首帧 |
+| **启动策略** | 分层：先像素（GDI），后 GPU 上下文；首帧图形路径优先 **WARP** | 硬件设备创建 265.52 ms，WARP 只要 5.39 ms（49 倍） |
 
 ## 四条铁律
 
@@ -95,5 +96,6 @@
 ## 许可
 
 待定。
+
 
 

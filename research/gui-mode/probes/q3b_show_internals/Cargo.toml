@@ -1,0 +1,15 @@
+[package]
+name = "q3b_show_internals"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "ShowWindow vs SetWindowPos vs 主题调用的可见化成本拆解"
+
+[dependencies]
+
+[profile.release]
+opt-level = 2
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

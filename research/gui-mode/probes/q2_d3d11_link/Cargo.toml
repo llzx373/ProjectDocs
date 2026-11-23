@@ -1,0 +1,21 @@
+[package]
+name = "q2_d3d11_link"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "同程序不同 D3D11 链接方式（static/dynamic/none）的首帧对比"
+
+[features]
+# 记住：决定"是否进导入表"的是**链接器是否看到对 d3d11.dll / dxgi.dll 里符号的引用**，
+# 只写 #[link] 属性不会产生导入项（MSVC 的 .drectve 只对 /DEFAULTLIB 生效）。
+# 所以这里控制的是「是否写一句引用 D3D11CreateDevice 的哨兵代码」。
+link_static = []
+
+[dependencies]
+
+[profile.release]
+opt-level = 2
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
