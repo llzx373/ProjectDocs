@@ -5,6 +5,10 @@
 *.pdb
 *.exe
 *.dll
+*.obj
+*.lib
+*.ilk
+*.exp
 
 # 编辑器临时文件
 *.swp
