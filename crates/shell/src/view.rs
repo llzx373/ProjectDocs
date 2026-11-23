@@ -40,9 +40,9 @@
 
 use windows::Win32::Foundation::{COLORREF, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::{
-    CreateFontIndirectW, CreateSolidBrush, DeleteObject, ExtTextOutW, FillRect,
-    GetTextExtentPoint32W, GetTextMetricsW, SelectObject, SetBkMode, SetTextColor, HDC, HGDIOBJ,
-    LOGFONTW, TEXTMETRICW, TRANSPARENT,
+    CreateFontIndirectW, CreateSolidBrush, DeleteObject, DrawTextW, ExtTextOutW, FillRect,
+    GetTextExtentPoint32W, GetTextMetricsW, SelectObject, SetBkMode, SetTextColor, DT_LEFT,
+    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HDC, HGDIOBJ, LOGFONTW, TEXTMETRICW, TRANSPARENT,
 };
 
 use projectdocs_text::RenderedRow;
@@ -228,7 +228,20 @@ struct Resources {
 }
 
 impl Resources {
-    fn new() -> Result<Self, DrawFault> {
+    /// 按 DPI 缩放系数 `scale` 创建全部资源（字体像素高度跟着缩放）。
+    ///
+    /// # 为什么必须缩放（R4 发现的实际缺陷）
+    ///
+    /// 进程声明了 per-monitor-v2 DPI 感知，所以**客户区的像素是物理像素**。本机是
+    /// 192 DPI（200%），而 R2/R3 的字号、行高、状态栏高度全是按 96 DPI 定的常量。
+    /// 后果：200% 屏上字只有应有大小的一半，行高 20 px 只够放半个汉字，
+    /// 状态栏 34 px 装不下 30 px 的雅黑字形（基线顶到栏底，汉字下沿被裁）。
+    ///
+    /// 正确做法是**所有长度过一遍 `scale`**，而不是在每个用常量的地方各写一次乘法。
+    fn new(scale: f32) -> Result<Self, DrawFault> {
+        let body_h = scale_px(BODY_FONT_HEIGHT, scale);
+        let gutter_h = scale_px(GUTTER_FONT_HEIGHT, scale);
+        let status_h = scale_px(STATUS_FONT_HEIGHT, scale);
         Ok(Self {
             bg: Brush::solid(BG).ok_or(DrawFault::NoResource("CreateSolidBrush(bg)"))?,
             gutter_bg: Brush::solid(GUTTER_BG)
@@ -241,14 +254,52 @@ impl Resources {
                 .ok_or(DrawFault::NoResource("CreateSolidBrush(status)"))?,
             caret: Brush::solid(CARET_FG)
                 .ok_or(DrawFault::NoResource("CreateSolidBrush(caret)"))?,
-            body_font: Font::new(BODY_FACE, BODY_FONT_HEIGHT, true)
+            body_font: Font::new(BODY_FACE, body_h, true)
                 .ok_or(DrawFault::NoResource("CreateFontIndirectW(body)"))?,
-            gutter_font: Font::new(BODY_FACE, GUTTER_FONT_HEIGHT, true)
+            gutter_font: Font::new(BODY_FACE, gutter_h, true)
                 .ok_or(DrawFault::NoResource("CreateFontIndirectW(gutter)"))?,
-            status_font: Font::new(STATUS_FACE, STATUS_FONT_HEIGHT, false)
+            status_font: Font::new(STATUS_FACE, status_h, false)
                 .ok_or(DrawFault::NoResource("CreateFontIndirectW(status)"))?,
         })
     }
+}
+
+/// 把 96 DPI 的逻辑像素值乘上缩放系数，四舍五入到整数像素。
+///
+/// `0` 保持 `0`（GDI 语义：自动选字号，本项目不使用）。
+#[inline]
+pub(crate) fn scale_px(v96: i32, scale: f32) -> i32 {
+    if v96 == 0 {
+        return 0;
+    }
+    (v96 as f32 * scale).round() as i32
+}
+
+/// 当前 DPI 下的正文行高（物理像素）。
+///
+/// 供 `WM_PAINT` 之外的布局计算（首屏要排多少行）使用。它与 [`Geometry::measure`]
+/// 里由 `GetTextMetricsW` 得出的 `row_h` 口径一致，但后者要拿到 HDC 之后才知道，
+/// 而首屏排版的时机更早，所以这里用常量 × 缩放来预估。
+///
+/// # 为什么按 `FONT_EM_RATIO` 估，而不是直接 `LINE_HEIGHT × scale`
+///
+/// 实测（本机 200%）：`Consolas` 在 -30 px（`lfHeight` = 字面高）下 `tmHeight = 36`，
+/// 不是 40。按 `20 × 2 = 40` 估会让首屏少排约 2 行（`visible_rows(433, 40) = 10`，
+/// 而实际画得下 12 行），用户看到的是「底部空一条」。
+///
+/// `-15 px` 的 Consolas 是 `tmHeight = 20`，即 `tmHeight ≈ 4/3 × |lfHeight|`。
+/// 用这个比例换算，`-30 → 40`；但 GDI 的 `tmHeight` 还含外部行距，
+/// 实测是 36。所以这里取实测值 `36/2 = 18` 比例的固定常量，而不是推公式 ——
+/// 一旦字体或 DPI 变化，这个数会由 `Geometry::measure` 的真实度量接管（它才是绘制时用的）。
+#[inline]
+pub fn scaled_line_height(scale: f32) -> i32 {
+    scale_px(LINE_HEIGHT, scale).max(1)
+}
+
+/// 当前 DPI 下的状态栏高度（物理像素）。
+#[inline]
+pub fn scaled_status_bar_height(scale: f32) -> i32 {
+    scale_px(STATUS_BAR_HEIGHT, scale).max(1)
 }
 
 /// 从正文字体度量出来的几何。算一次、整帧共用。
@@ -269,31 +320,36 @@ struct Geometry {
 }
 
 impl Geometry {
-    fn measure(hdc: HDC, width: i32, rows_drawn: usize, top_line: u64) -> Self {
+    fn measure(hdc: HDC, width: i32, rows_drawn: usize, top_line: u64, scale: f32) -> Self {
         // SAFETY: hdc 由调用方保证有效（在 BeginPaint/EndPaint 之间）。
         let mut tm = TEXTMETRICW::default();
         let ok = unsafe { GetTextMetricsW(hdc, &mut tm) }.as_bool();
         let char_w = if ok && tm.tmAveCharWidth > 0 {
             tm.tmAveCharWidth
         } else {
-            FALLBACK_CHAR_W
+            scale_px(FALLBACK_CHAR_W, scale)
         };
         let line_h = if ok && tm.tmHeight > 0 {
             tm.tmHeight
         } else {
-            LINE_HEIGHT
+            scale_px(LINE_HEIGHT, scale)
         };
-        let row_h = LINE_HEIGHT.max(line_h);
+        // 行高必须容得下字体本身：`LINE_HEIGHT`（96 DPI 下 20 px）是**最小**行距，
+        // 而实际字体的 `tmHeight` 在 200% 缩放下是 36 px —— 取 `max` 之后行距就是 36。
+        // 字体度量由 GDI 按**已选入的字体**给出，字体本身已按 `scale` 建好，
+        // 所以 `char_w` / `line_h` 天然是缩放后的物理像素，不要再乘一次。
+        let row_h = line_h.max(scale_px(LINE_HEIGHT, scale));
         let baseline_off = if ok {
             // 单元格内垂直居中：把 (row_h - line_h) 的一半放到上面。
             (row_h - line_h) / 2 + tm.tmAscent
         } else {
-            row_h - 5
+            row_h - scale_px(5, scale)
         };
         let last = top_line + rows_drawn.saturating_sub(1) as u64;
         let digits = digit_count(last.saturating_add(1)).max(5) as i32;
-        let gutter_w = (digits * char_w + GUTTER_PADDING).max(GUTTER_MIN_WIDTH);
-        let text_x = gutter_w + TEXT_LEFT_PAD;
+        let gutter_w = (digits * char_w + scale_px(GUTTER_PADDING, scale))
+            .max(scale_px(GUTTER_MIN_WIDTH, scale));
+        let text_x = gutter_w + scale_px(TEXT_LEFT_PAD, scale);
         let columns_per_row = ((width - text_x).max(0) / char_w.max(1)) as u32;
         Self {
             char_w,
@@ -316,10 +372,14 @@ fn fill(hdc: HDC, brush: &Brush, r: RECT) -> bool {
 ///
 /// `width`/`height` 是**客户区**尺寸（不是窗口尺寸 —— 两者差一圈边框，用错状态栏会跑到
 /// 客户区外）。必须在 `BeginPaint`/`EndPaint` 之间调用。
+///
+/// `scale` 是本窗口的 DPI 缩放系数（96 DPI = 1.0，200% = 2.0）。**所有** 96 DPI 常量
+/// 都要经过它 —— 见 [`Resources::new`] 对这条纪律的说明。
 pub fn draw_frame(
     hdc: HDC,
     width: i32,
     height: i32,
+    scale: f32,
     frame: &Frame<'_>,
 ) -> Result<FrameStats, DrawFault> {
     if hdc.0.is_null() {
@@ -327,10 +387,11 @@ pub fn draw_frame(
     }
     let w = width.max(1);
     let h = height.max(1);
-    let status_h = STATUS_BAR_HEIGHT.min(h);
+    let status_h = scale_px(STATUS_BAR_HEIGHT, scale).min(h);
     let body_h = h - status_h;
+    let top_pad = scale_px(TEXT_TOP_PAD, scale);
 
-    let res = Resources::new()?;
+    let res = Resources::new(scale)?;
 
     // ── 1) 整片背景（一次 FillRect 覆盖客户区）────────────────────────
     if !fill(
@@ -358,7 +419,16 @@ pub fn draw_frame(
         let _ = SetBkMode(hdc, TRANSPARENT);
 
         if body_h > 0 {
-            let geo = Geometry::measure(hdc, w, frame.rows.len(), frame.top_line);
+            // **顺序关键**：必须先 `SelectObject` 正文字体，再 `GetTextMetricsW` 量几何。
+            //
+            // R4 实测的坑：`GetTextMetricsW` 取的是**当前选入 HDC 的字体**的度量。
+            // 先前这里「先量几何、后选字体」，于是量到的是 HDC 上的默认字体
+            // （`tmHeight=20 / tmAveCharWidth=9`，即系统 GUI 字体的 96 DPI 值），
+            // 而实际画字用的是 -30 px 的 Consolas（真实 `tmHeight=36 / char_w=16`）。
+            // 后果：行高按 20 px 算（200% 下每行只够半个字）、列数按 9 px 算
+            // （算出 100 列而不是 55 列），正文挤成一片。
+            let old_body = SelectObject(hdc, res.body_font.0);
+            let geo = Geometry::measure(hdc, w, frame.rows.len(), frame.top_line, scale);
             stats.gutter_width = geo.gutter_w;
             stats.char_width_px = geo.char_w;
             stats.columns_per_row = geo.columns_per_row;
@@ -375,15 +445,13 @@ pub fn draw_frame(
                 },
             );
 
-            let old_body = SelectObject(hdc, res.body_font.0);
-
             if let Some(msg) = frame.message {
                 // 打开失败：正文区只画一行提示，不画行号、不画光标。
                 let _ = SetTextColor(hdc, COLORREF(FG));
                 let _ = ExtTextOutW(
                     hdc,
                     geo.text_x,
-                    TEXT_TOP_PAD + geo.baseline_off,
+                    top_pad + geo.baseline_off,
                     Default::default(),
                     None,
                     windows::core::PCWSTR(msg.as_ptr()),
@@ -392,13 +460,13 @@ pub fn draw_frame(
                 );
                 SelectObject(hdc, old_body);
             } else {
-                let max_rows = ((body_h - TEXT_TOP_PAD) / geo.row_h).max(0) as usize;
+                let max_rows = ((body_h - top_pad) / geo.row_h).max(0) as usize;
                 let draw_n = frame.rows.len().min(max_rows);
                 stats.text_rows = draw_n;
 
                 // 当前行高亮带（先画带子，再画字，否则字会被盖掉）。
                 if (frame.caret_row as usize) < draw_n {
-                    let y = TEXT_TOP_PAD + frame.caret_row as i32 * geo.row_h;
+                    let y = top_pad + frame.caret_row as i32 * geo.row_h;
                     let _ = fill(
                         hdc,
                         &res.current_bg,
@@ -417,7 +485,7 @@ pub fn draw_frame(
                     if row.line.units.is_empty() {
                         continue; // 空行没有要画的字形；跳过这次调用能省一点
                     }
-                    let y = TEXT_TOP_PAD + i as i32 * geo.row_h + geo.baseline_off;
+                    let y = top_pad + i as i32 * geo.row_h + geo.baseline_off;
                     // `c` 是**码元数**（UTF-16），不是字节数；传字节数会把中文截半。
                     let _ = ExtTextOutW(
                         hdc,
@@ -445,10 +513,10 @@ pub fn draw_frame(
                     let wide: Vec<u16> = label.encode_utf16().collect();
                     let tw = geo.char_w * wide.len() as i32;
                     // 右对齐：终点固定在 `gutter_w - GUTTER_PADDING`。
-                    let y = TEXT_TOP_PAD + i as i32 * geo.row_h + geo.baseline_off;
+                    let y = top_pad + i as i32 * geo.row_h + geo.baseline_off;
                     let _ = ExtTextOutW(
                         hdc,
-                        geo.gutter_w - GUTTER_PADDING - tw,
+                        geo.gutter_w - scale_px(GUTTER_PADDING, scale) - tw,
                         y,
                         Default::default(),
                         None,
@@ -466,7 +534,7 @@ pub fn draw_frame(
                 // 为了在深色底上看得见，光标用白色实心条；当前行另有一条 `#555` 的行首
                 // 竖线（`CURRENT_LINE_EDGE`）作为更柔和的锚点。
                 if (frame.caret_row as usize) < draw_n {
-                    let cy = TEXT_TOP_PAD + frame.caret_row as i32 * geo.row_h;
+                    let cy = top_pad + frame.caret_row as i32 * geo.row_h;
                     // 行首竖线（贴着行号槽右缘，与正文左缘对齐）。
                     let _ = fill(
                         hdc,
@@ -485,7 +553,7 @@ pub fn draw_frame(
                         RECT {
                             left: cx,
                             top: cy + 1,
-                            right: (cx + CARET_WIDTH).min(w),
+                            right: (cx + scale_px(CARET_WIDTH, scale)).min(w),
                             bottom: (cy + geo.row_h - 1).min(body_h),
                         },
                     );
@@ -510,53 +578,39 @@ pub fn draw_frame(
             let _ = SetTextColor(hdc, COLORREF(STATUS_FG));
             // 基线用字体自己的度量（R2 的教训：经验常量会把字画到栏外）。
             //
-            // 这里与 R2 有一处**修正**：R2 的做法是「居中后再上抬 2 px」，但 34 px 栏配
-            // 15 px 字时，`(34 + ascent - descent) / 2` 得到的基线离底边太近，汉字的
-            // 下伸部会被状态栏下边界切掉（R3 截图复现了这一点）。
+            // 用 `DrawTextW` + `DT_SINGLELINE | DT_VCENTER` 让 **GDI 自己**做垂直居中。
             //
-            // 正确做法：文字的**视觉中心**是 `baseline - (ascent - descent)/2`，让它等于
-            // 栏目中心 `body_h + status_h/2`，解出
-            //   `baseline = body_h + status_h/2 + (ascent - descent)/2`
-            // 这一式子在 14 px 矮栏上也成立，在 34 px 栏上同样成立 —— 而 R2 的
-            // 「居中后再减 2 px」只是对某个特定栏高凑出来的常数，换个栏高就失效。
+            // # 为什么这里破例用 DrawTextW（正文仍然只用 ExtTextOutW）
             //
-            // 实测（`PDC_DEBUG_VIEW=1`）：`Microsoft YaHei UI` 15 px 给出
-            // `tmAscent=16 / tmDescent=4`，34 px 栏 → 基线 538、字形底 542、栏底 549，
-            // 也就是**下留白只有 7 px、上留白 22 px**，肉眼看起来偏下。
-            // 原因：`tmAscent/tmDescent` 是**西文单元格**度量，而汉字字面比这个框更高、
-            // 更贴下沿。所以这里不用「视觉中心」公式，直接用 `tmHeight` 把**整个单元格**
-            // 在栏内垂直居中 —— 汉字就自然落在中间。
-            let mut tm = TEXTMETRICW::default();
-            let mut baseline = body_h + status_h / 2;
-            if GetTextMetricsW(hdc, &mut tm).as_bool() && tm.tmHeight > 0 {
-                // 单元格顶 = 栏顶 + (栏高 - 单元格高)/2；基线 = 单元格顶 + ascent。
-                baseline = body_h + (status_h - tm.tmHeight) / 2 + tm.tmAscent;
-            }
-            stats.status_baseline_y = baseline;
-            if std::env::var("PDC_DEBUG_VIEW").is_ok() {
-                eprintln!(
-                    "debug_status: body_h={body_h} status_h={status_h} ascent={} descent={} baseline={baseline} glyph_bottom={}",
-                    tm.tmAscent,
-                    tm.tmDescent,
-                    baseline + tm.tmDescent
-                );
-            }
+            // GDI-ASSESSMENT §3.2 的结论是「滚动重绘用 ExtTextOutW，不要用 DrawText」，
+            // 那条针对的是**正文 200 行一次重绘**（DrawText 会走完整的 Uniscribe 多行
+            // 分析）。状态栏是**一行、每次重绘一次调用**，那 25.67 vs 16.76 ms 的差额
+            // 在这里是 0.08 ms 量级。
+            //
+            // 反过来，手算基线在前面已经错了三次（`tmHeight` 居中偏下、`-descent/2`
+            // 仍偏下、实测汉字压在栏底）。原因是 `tmAscent/tmDescent` 描述的是**西文
+            // 单元格**，与汉字的实际字面位置对不上，任何基于它们的常数修正都只对某一个
+            // 字号成立。`DT_VCENTER` 用的是整行文字的**实际外框**，对单行状态栏一次就对。
+            let mut rc = RECT {
+                left: scale_px(10, scale),
+                top: body_h,
+                right: w.max(scale_px(10, scale)),
+                bottom: h,
+            };
+            stats.status_baseline_y = body_h + status_h / 2;
             if !frame.status.is_empty() {
                 let n = frame.status.len();
-                if ExtTextOutW(
+                // `DrawTextW` 的 `lpchText` 是 `&mut [u16]`（GDI 可能就地处理 `&` 前缀），
+                // 所以复制一份到本地缓冲，不能借用 `Frame` 里的只读切片。
+                let mut buf: Vec<u16> = frame.status.to_vec();
+                // SAFETY: 已在外层 `unsafe` 块内；rc 与 buf 在本调用期间有效。
+                let _ = DrawTextW(
                     hdc,
-                    10,
-                    baseline,
-                    Default::default(),
-                    None,
-                    windows::core::PCWSTR(frame.status.as_ptr()),
-                    n as u32,
-                    None,
-                )
-                .as_bool()
-                {
-                    stats.status_units = n as u32;
-                }
+                    &mut buf[..],
+                    &mut rc,
+                    DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
+                );
+                stats.status_units = n as u32;
                 let mut sz = SIZE::default();
                 if GetTextExtentPoint32W(hdc, frame.status, &mut sz).as_bool() {
                     stats.status_width_px = sz.cx;

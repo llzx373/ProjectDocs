@@ -23,7 +23,7 @@ pub mod win32;
 
 #[cfg(windows)]
 pub use win32::{
-    create_main_window, destroy, enable_per_monitor_v2, flush_to_compositor,
+    create_main_window, destroy, dpi_scale, enable_per_monitor_v2, flush_to_compositor,
     hi_dpi_awareness_available, is_visible, post_quit, repaint_now, set_window_proc, show,
     size_from_lparam, MessageLoop, Timer, Win32Error, WindowClass, WndProc,
 };

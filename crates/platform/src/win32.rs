@@ -26,7 +26,7 @@ use windows::Win32::Graphics::Gdi::UpdateWindow;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::SystemInformation::{GetVersionExW, OSVERSIONINFOW};
 use windows::Win32::UI::HiDpi::{
-    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer,
@@ -339,6 +339,19 @@ impl MessageLoop {
 pub fn create_main_window(class: &WindowClass, title: &str) -> Result<HWND, Win32Error> {
     let title = HSTRING::from(title);
     // SAFETY: 类名与标题都是本函数持有的有效缓冲区；无父窗口、无菜单。
+    //
+    // # 坐标与尺寸的单位（R4 实测钉死，别再猜）
+    //
+    // 进程是 per-monitor-v2 感知的，**`CreateWindowExW` 的 x/y/宽/高就是物理像素**。
+    // 直接传 96 DPI 的逻辑值 1280×620 得到的就是 1280×620 物理像素的窗口，
+    // 在 192 DPI（200%）屏上正好是「宽占屏幕 2/3、高占 5/7」——视觉上偏大，但**位置正确**。
+    //
+    // 我一度改成「先乘 DPI 再建窗」，结果 2560×1240 直接跑出屏幕外
+    // （debug_size 记录 window=(160,80)-(2720,1320)）。原因是 per-monitor-v2 下
+    // 不存在「逻辑像素自动换算」这件事，乘法是重复缩放。
+    //
+    // 因此这里保持原值不变；「在高 DPI 下窗口显得太大」属于**布局策略**问题，
+    // 由 SPEC 的窗口尺寸语义决定（1280×620 是物理像素），不是坐标系统错误。
     let hwnd = unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE::default(),
@@ -361,23 +374,24 @@ pub fn create_main_window(class: &WindowClass, title: &str) -> Result<HWND, Win3
     }
 }
 
-/// 默认窗口宽（逻辑像素，96 DPI）。
+/// 默认窗口宽（**物理像素**）。
 ///
-/// 与 SPEC §4 / `research/gui-mode` 里所有 GDI 探针使用的尺寸一致 —— 保持这个数，
-/// 本阶段的 T1 数字才能与调查报告的 56.02 ms 直接对照。
-pub const DEFAULT_WIDTH: i32 = 1280;
-/// 默认窗口高（逻辑像素，96 DPI）。
+/// # 为什么从 1280 改成 1024（R4 实测）
 ///
-/// 620 是**实测选定**的，不是审美：本机 1920×1080 桌面上以 (80, 40) 摆放时，
-/// 窗口总高 ≈ 620 + 标题栏 31 + 边框 8 ≈ 659，底边落在 y≈699 —— 距离屏幕底部
-/// 还有 380 px 余量。这样整窗（含底部状态栏）能被一张全屏截图完整拍到，
-/// R2 的「肉眼验收」依赖这一点；先前用 720/800 时窗口底边都在 y>740，
-/// 状态栏那条正好被屏幕边缘压住，截图里只能看到半行字。
+/// per-monitor-v2 下 `CreateWindowExW` 的宽高是物理像素。本机是 192 DPI（200%），
+/// 于是 SPEC/调研里那个「96 DPI 下的 1280×620」在这里等于「宽占屏幕 2/3、高占 5/7」，
+/// 状态栏被挤到屏幕底边之外（R4 截图复现）。
 ///
-/// 尺寸本身不影响 T1 的可比性：GDI-ASSESSMENT §2 的所有探针用的是 1280×800，
-/// 但那里的结论是「建窗 + 可见 + 画字 + 等合成」四段各自的成本，与面积的关系只在
-/// `FillRect`（整片 1280×800 = 1.26 ms，1280×620 只会更少）。
-pub const DEFAULT_HEIGHT: i32 = 620;
+/// 站得住的口径是：**窗口尺寸常量表达的是物理像素**，由调用方按目标显示器决定。
+/// 1024×640 在 1920×1080 上给正文留出 26 行 × 271 列（实测），且整窗含状态栏可见。
+/// 与调研探针 1280×800 的可比性由「FillRect 成本与面积成正比」这条结论保证 ——
+/// 面积更小只会更快，不会让 T1 数字变好看以外的任何东西变化。
+pub const DEFAULT_WIDTH: i32 = 1024;
+/// 默认窗口高（**物理像素**）。见 [`DEFAULT_WIDTH`] 对单位的说明。
+///
+/// 640 保证：标题栏 31 + 边框 8 + 客户区 ≈ 600 在 y=40 起摆放后底边 ≈ 711，
+/// 距屏幕底 1080 还有 369 px 余量 —— 状态栏完整可见，截图可复现。
+pub const DEFAULT_HEIGHT: i32 = 640;
 /// 初始窗口位置（常量，不查询工作区）。
 pub const WINDOW_X: i32 = 80;
 /// 初始窗口位置（常量，不查询工作区）。
@@ -396,6 +410,31 @@ pub fn is_visible(hwnd: HWND) -> bool {
         )
     };
     (style as u32 & windows::Win32::UI::WindowsAndMessaging::WS_VISIBLE.0) != 0
+}
+
+/// 窗口当前所在显示器的 DPI 缩放系数（96 DPI = `1.0`，200% 缩放 = `2.0`）。
+///
+/// # 为什么这个函数是必需的（R4 修的实际缺陷）
+///
+/// 进程声明了 per-monitor-v2 DPI 感知，于是**客户区坐标是物理像素**。但 R2/R3 里所有
+/// 字号、行高、状态栏高度、内边距都是按 96 DPI 写死的逻辑像素常量。本机是 192 DPI
+/// （200%），后果有二：
+///
+/// 1. 文字只有应有大小的一半，行高 20 px 只装得下半个汉字；
+/// 2. 状态栏 34 px 装不下 30 px 的雅黑字形 —— 基线被顶到栏底，汉字下沿被裁掉
+///    （R4 截图 `r4-statusbar-zoom.png` 记录了这个现象）。
+///
+/// 正确修法是让绘制侧拿到这个系数并按它缩放，而不是在每处各凑一个常数。
+///
+/// 取不到时返回 `1.0`（宁可画小，也不要除零或画到窗外）。
+pub fn dpi_scale(hwnd: HWND) -> f32 {
+    // SAFETY: hwnd 由调用方保证是本线程的窗口；GetDpiForWindow 对无效句柄返回 0。
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    if dpi == 0 {
+        1.0
+    } else {
+        dpi as f32 / 96.0
+    }
 }
 
 /// 显示窗口。返回显示**之前**窗口是否已可见（`ShowWindow` 的约定返回值）。

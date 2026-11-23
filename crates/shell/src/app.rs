@@ -476,9 +476,19 @@ pub fn run_window(
     //
     // 两种顺序都需要「视口能显示多少行」才能排版首屏。先量一次客户区：
     // 建窗（不可见）之后客户区尺寸就已经确定了，所以 `lazy` 也能在显示之后立刻量到。
+    //
+    // 尺寸全部是**物理像素**（进程是 per-monitor-v2 感知），所以行高与状态栏高度
+    // 也必须按 DPI 缩放后再参与除法 —— 否则 200% 缩放下会算成「26 行」而实际只画得下 13 行。
     let (_, ch) = client_size(hwnd);
-    let rows =
-        projectdocs_text::visible_rows(ch - view::STATUS_BAR_HEIGHT.min(ch), view::LINE_HEIGHT);
+    let scale = projectdocs_platform::dpi_scale(hwnd);
+    // 多排 2 行作为余量：`scaled_line_height` 是用常量估的，而真实 `row_h`
+    // 取自 `max(LINE_HEIGHT, tmHeight)`（200% 下是 36 px，估算是 40 px）。
+    // 估算偏大将导致首屏少排 1–2 行、底部露出空带。多排几行的代价是首屏多切
+    // 两行字节（几十字节），绘制侧本来就会按 `max_rows` 裁掉多余的。
+    let rows = projectdocs_text::visible_rows(
+        ch - view::scaled_status_bar_height(scale).min(ch),
+        view::scaled_line_height(scale),
+    ) + 2;
 
     let opened = match layer {
         Layer::Eager => {
@@ -781,13 +791,14 @@ pub fn poll_index(hwnd: HWND, run: &mut WindowRun, trace: &mut StartupTrace) -> 
 /// 这个是「索引完成后只改一行字」，所以**绝不整窗刷**。
 fn repaint_status_bar(hwnd: HWND) {
     let (w, h) = client_size(hwnd);
+    let status_h = view::scaled_status_bar_height(projectdocs_platform::dpi_scale(hwnd));
     // SAFETY: hwnd 有效；rect 是栈上结构，且只覆盖状态栏那一条。
     unsafe {
         let _ = InvalidateRect(
             Some(hwnd),
             Some(&RECT {
                 left: 0,
-                top: (h - view::STATUS_BAR_HEIGHT).max(0),
+                top: (h - status_h).max(0),
                 right: w,
                 bottom: h,
             }),
@@ -884,7 +895,8 @@ fn paint(hwnd: HWND, hdc: HDC) {
         caret_col: 0,
         caret_row: 0,
     };
-    let Ok(stats) = view::draw_frame(hdc, w, h, &frame) else {
+    let Ok(stats) = view::draw_frame(hdc, w, h, projectdocs_platform::dpi_scale(hwnd), &frame)
+    else {
         return;
     };
 
