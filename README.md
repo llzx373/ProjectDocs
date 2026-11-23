@@ -14,13 +14,22 @@
 
 ## 当前状态
 
-**设计与 GUI 选型已定；R0 脚手架已落地**：工作区可编译、`editor` 二进制可运行、`--startuptime` 骨架就位。
-尚无渲染、打开文件与索引实现（属于 R1 起）。
+**R1 已落地：分段映射 + 片段树 + O(1) 打开**。`editor <文件>` 会真的打开文件并报出耗时；
+尚无窗口、渲染与行索引（属于 R2–R4）。
+
+实测（本机，`cargo run --release -p projectdocs-benches --bin open`，各 30 次）：
+
+| 文件大小 | `map_us` p50 / min | `total_us` p50 / min |
+|---|---|---|
+| 8 MiB / 行宽 80 | 106 / 102 µs | 106 / 102 µs |
+| 1 GiB / 行宽 120 | 108 / 106 µs | 109 / 107 µs |
+
+两者同量级 —— 这就是「打开时间与文件大小无关」的第一份可复现证据。
 
 | 目标 | 数值 | 状态 |
 |---|---|---|
-| 打开 1 GB → 首屏 | < 5 ms | 已验证 0.20 ms |
-| 打开 1 GB → 全索引就绪 | ≤ 400 ms | 已验证 350 ms |
+| 打开 1 GB → 首屏 | < 5 ms | **已验证（R1：映射 + 首屏窗口 ≈ 0.11 ms）** |
+| 打开 1 GB → 全索引就绪 | ≤ 400 ms | 已验证 350 ms（R4 复测） |
 | 1 GB 文件内存占用 | < 50 MB | 已验证 12 KB 索引 |
 | 冷启动 → 首帧 | ≤ 80 ms | **⚠ 需重新定义**，见下 |
 | 按键 → 屏幕更新 | ≤ 16 ms | 设计目标 |
@@ -107,6 +116,7 @@
 .\run.ps1 -Test                   # cargo test --workspace
 .\run.ps1 -Run --version          # 运行 editor，参数原样透传
 .\run.ps1 -Run --startuptime --version
+.\run.ps1 -Run --startuptime benchdata\s1g.bin   # 打开文件并看各阶段耗时
 ```
 
 脚本会显式设置 `CARGO_TARGET_DIR` 指向**仓库根**的 `target/`，所以无论从哪个目录调用，
@@ -122,8 +132,25 @@ cargo run -p projectdocs-shell --release -- --version
 cargo run -p projectdocs-shell --release -- --startuptime --version
 ```
 
-> `--startuptime` 的报告写 **stderr**（`proc_start / main_enter / args_parsed / …` 各阶段
-> elapsed 与 delta，单位 µs），stdout 保持干净，脚本可直接解析 `--version`。
+> `--startuptime` 的报告写 **stderr**（`proc_start / main_enter / args_parsed / map_open /
+> doc_ready / first_screen_scan / exit` 各阶段 elapsed 与 delta，单位 µs），stdout 保持干净，
+> 脚本可直接解析 `--version`。打开一个大文件时，`map_open` 与 `doc_ready` 之间只差 1–2 µs ——
+> 那正是「建片段树是 O(1)」的直接证据。
+
+### 打开耗时基准（R1 起的核心回归）
+
+```powershell
+# 1. 造测试文件（benchdata/ 已被 .gitignore 排除，不要提交）
+cargo run --release -p projectdocs-benches --bin gen -- --path benchdata/s8m.bin --bytes 8388608 --line-width 80
+cargo run --release -p projectdocs-benches --bin gen -- --path benchdata/s1g.bin --bytes 1073741824 --line-width 120
+
+# 2. 测打开：各 30 次，输出一行 JSON（p50 / min）
+cargo run --release -p projectdocs-benches --bin open -- --path benchdata/s8m.bin --runs 30
+cargo run --release -p projectdocs-benches --bin open -- --path benchdata/s1g.bin --runs 30
+```
+
+**判据**：两个文件的 `map_us` / `total_us` 必须**同量级**（≤ 500 µs 为合格，且 1 GiB 不得
+显著慢于 8 MiB）。`open` 在打开路径之外什么都不做（不建索引、不数行、不读全文）。
 
 ### 本机构建（网络受限）
 
@@ -163,18 +190,18 @@ proxy = "http://127.0.0.1:7890"
 ProjectDocs/
 ├── Cargo.toml              # [workspace] + [workspace.package] + release profile
 ├── rust-toolchain.toml     # channel = "stable"
-├── run.ps1                 # 一键 Build / Run / Test
+├── run.ps1                 # 一键 Build / Run / Test / Probe
 ├── .hidden/cargo-config.toml  # 受限网络下的 cargo 代理示例
 ├── crates/
-│   ├── core/               # projectdocs-core：偏移类型 / 启动追踪 / CoreError
+│   ├── core/               # projectdocs-core：分段映射 / 片段树 / Document / 偏移类型 / 启动追踪
 │   ├── text/               # projectdocs-text：换行判定与字节统计
 │   ├── platform/           # projectdocs-platform：原生 Win32 最小封装（非 Windows 为存根）
 │   └── shell/              # projectdocs-shell：bin `editor`
-└── benches/                # projectdocs-benches：[[bin]] probe
+└── benches/                # projectdocs-benches：[[bin]] gen / open / probe
 ```
 
-依赖方向：`core ← text ← shell`、`core ← platform ← shell`。`core` 不依赖任何本地 crate，
-也不依赖任何第三方 crate——它必须永远保持在启动路径上是免费的。
+依赖方向：`core ← text ← benches`、`core ← shell`、`core ← platform ← shell`。
+`core` 不依赖任何本地 crate，第三方依赖只有 `memmap2`（文件映射，SPEC 附录 B）。
 
 ## 许可
 

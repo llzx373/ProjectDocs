@@ -19,6 +19,7 @@ ProjectDocs editor {VERSION} — 启动极快、打开时间与文件大小无�
   -h, --help             显示本帮助并退出
   -V, --version          显示版本号并退出
       --startuptime      输出启动各阶段耗时（写到 stderr，不污染 stdout）
+      --readonly         以只读方式打开（R6 实现；当前仅记录）
 
 已接受但本阶段未实现（出现时不报错，仅提示已忽略）：
   --diff <a> <b>         并排对比两个文件
@@ -27,9 +28,10 @@ ProjectDocs editor {VERSION} — 启动极快、打开时间与文件大小无�
 
 退出码：
   0    正常
+  1    打开失败
   2    参数错误
 
-当前阶段：R0（脚手架）。尚未实现打开文件与渲染。
+当前阶段：R1（分段映射 + 片段树）。已能打开文件并报出耗时；窗口与渲染在 R2 起。
 "
     );
 }
@@ -42,22 +44,25 @@ pub fn print_version() {
     println!("platform: {}", projectdocs_platform::platform_name());
 }
 
-/// 报告「参数被接受但忽略」。
+/// 报告「参数被接受但本阶段忽略」。
 ///
 /// 写 stderr：这是诊断说明而非程序输出，脚本可以放心把 stdout 当机器可读流。
 pub fn report_ignored(values: &[String]) {
     if values.is_empty() {
-        // 空参数：打印指引而不是静默退出，便于双击运行的用户。
-        eprintln!("editor {VERSION}（R0 脚手架）：尚未实现窗口与文件打开，因此没有可显示的内容。");
-        eprintln!("用 `editor --version` 查看版本，`editor --help` 查看用法。");
         return;
     }
+    eprintln!(
+        "editor {VERSION}（R1）：以下参数已接受但本阶段未实现，已忽略：{}",
+        values.join(" ")
+    );
+}
 
-    eprintln!("editor {VERSION}（R0 脚手架）：以下参数已接受但暂未实现，已忽略：");
-    for v in values {
-        eprintln!("  {v}");
-    }
-    eprintln!("打开文件与渲染将在 R1/R2 实现。");
+/// 没有给文件参数时的提示（双击运行的用户看到的第一句话）。
+pub fn report_no_file() {
+    eprintln!("editor {VERSION}（R1）：没有指定文件。");
+    eprintln!("用法：editor [选项] <文件[:行[:列]]>");
+    eprintln!("用 `editor --help` 查看全部选项。");
+    eprintln!("（窗口与渲染将在 R2 实现；本阶段只打开并报告耗时。）");
 }
 
 /// 把 [`Action`] 转成一句稳定的说明（测试用，避免测试去抓 stderr）。

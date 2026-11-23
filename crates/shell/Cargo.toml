@@ -12,5 +12,4 @@ path = "src/main.rs"
 
 [dependencies]
 projectdocs-core.workspace = true
-projectdocs-text.workspace = true
 projectdocs-platform.workspace = true

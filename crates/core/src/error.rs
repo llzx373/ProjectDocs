@@ -32,6 +32,23 @@ pub enum CoreError {
         /// 可用长度。
         len: ByteOffset,
     },
+    /// 文件在映射之后被外部改动（大小或修改时间变化）。
+    ///
+    /// 这条错误存在的全部意义是 **NFR-2.3**：映射前校验元信息，变化就拒绝换窗口。
+    /// 没有它，一个被截断的文件会让进程访问已不存在的页 —— 那是访问违例（崩溃），
+    /// 不是可恢复错误。所以这里宁可返回错误，也绝不让映射越界。
+    FileChanged {
+        /// 出错的路径（若知道）。
+        path: Option<String>,
+        /// 建立映射时记录的大小。
+        mapped_len: ByteOffset,
+        /// 现在看到的大小。
+        current_len: ByteOffset,
+        /// 建立映射时记录的修改时间（纳秒，自 UNIX epoch；`None` 表示文件系统不提供）。
+        mapped_mtime: Option<i128>,
+        /// 现在看到的修改时间。
+        current_mtime: Option<i128>,
+    },
 }
 
 impl CoreError {
@@ -60,6 +77,25 @@ impl fmt::Display for CoreError {
             Self::Io { path: None, source } => write!(f, "I/O 失败: {source}"),
             Self::OffsetOutOfRange { offset, len } => {
                 write!(f, "偏移越界：offset={offset} len={len}")
+            }
+            Self::FileChanged {
+                path,
+                mapped_len,
+                current_len,
+                mapped_mtime,
+                current_mtime,
+            } => {
+                match path {
+                    Some(p) => write!(f, "文件在打开后被修改 {p}：")?,
+                    None => write!(f, "文件在打开后被修改：")?,
+                }
+                if mapped_len != current_len {
+                    write!(f, "大小 {mapped_len} → {current_len} 字节；")?;
+                }
+                if mapped_mtime != current_mtime {
+                    write!(f, "修改时间已变化；")?;
+                }
+                write!(f, "已停止读取，请重新打开")
             }
         }
     }
@@ -100,5 +136,19 @@ mod tests {
         let e = CoreError::io_with_path("a.txt", io::Error::other("boom"));
         assert!(e.to_string().contains("a.txt"));
         assert!(e.source().is_some());
+    }
+
+    #[test]
+    fn file_changed_says_what_changed() {
+        let e = CoreError::FileChanged {
+            path: Some("big.bin".into()),
+            mapped_len: 1024,
+            current_len: 512,
+            mapped_mtime: Some(1),
+            current_mtime: Some(1),
+        };
+        let s = e.to_string();
+        assert!(s.contains("big.bin"), "{s}");
+        assert!(s.contains("1024 → 512"), "{s}");
     }
 }

@@ -34,12 +34,17 @@
 .PARAMETER Probe
     构建并运行 benches 的 `probe`（进程内启动地板，输出一行 JSON）。
 
+.PARAMETER Bench
+    构建并运行 `gen` + `open`：造 8 MiB / 1 GiB 测试文件并测打开耗时（R1 的核心回归）。
+
 .EXAMPLE
     .\run.ps1 -Build
     .\run.ps1 -Test
     .\run.ps1 -Probe
+    .\run.ps1 -Bench
     .\run.ps1 -Run --version
     .\run.ps1 -Run --startuptime --version
+    .\run.ps1 -Run --startuptime benchdata\s1g.bin
 #>
 [CmdletBinding(DefaultParameterSetName = 'None')]
 param(
@@ -51,6 +56,9 @@ param(
 
     [Parameter(ParameterSetName = 'Probe')]
     [switch]$Probe,
+
+    [Parameter(ParameterSetName = 'Bench')]
+    [switch]$Bench,
 
     # 注意：这里刻意用 `[Parameter(ValueFromRemainingArguments = $true)]`，
     # 且**不加** ParameterSetName —— 加 SetName 会让 PowerShell 试探性绑定参数时报
@@ -147,6 +155,28 @@ if ($Probe) {
     exit $LASTEXITCODE
 }
 
+if ($Bench) {
+    $didSomething = $true
+    Invoke-Cargo @('build', '--release', '-p', 'projectdocs-benches')
+
+    $genExe = Join-Path $env:CARGO_TARGET_DIR 'release/gen.exe'
+    $openExe = Join-Path $env:CARGO_TARGET_DIR 'release/open.exe'
+    $dataDir = Join-Path $repoRoot 'benchdata'
+    New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
+
+    $s8m = Join-Path $dataDir 's8m.bin'
+    $s1g = Join-Path $dataDir 's1g.bin'
+
+    & $genExe --path $s8m --bytes 8388608 --line-width 80
+    & $genExe --path $s1g --bytes 1073741824 --line-width 120
+    Write-Host '--- open: 8 MiB ---' -ForegroundColor Cyan
+    & $openExe --path $s8m --runs 30
+    Write-Host '--- open: 1 GiB ---' -ForegroundColor Cyan
+    & $openExe --path $s1g --runs 30
+    Write-Host '判据：两者的 map_us / total_us 必须同量级（<= 500 us），且 1 GiB 不得显著慢于 8 MiB。' -ForegroundColor Yellow
+    exit $LASTEXITCODE
+}
+
 if (-not $didSomething) {
     Write-Host @"
 ProjectDocs 构建脚本
@@ -155,8 +185,10 @@ ProjectDocs 构建脚本
   .\run.ps1 -Build                 以 release 构建整个工作区
   .\run.ps1 -Test                  cargo test --workspace
   .\run.ps1 -Probe                 构建并运行启动地板探针
+  .\run.ps1 -Bench                 gen + open：测 8 MiB / 1 GiB 的打开耗时
   .\run.ps1 -Run --version         运行 editor 并透传参数
   .\run.ps1 -Run --startuptime --version
+  .\run.ps1 -Run --startuptime benchdata\s1g.bin
   .\run.ps1 -Run --help
   .\run.ps1 -Run a.txt:12:3
 

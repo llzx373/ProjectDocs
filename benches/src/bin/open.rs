@@ -1,0 +1,236 @@
+//! `open` — 打开成本分解（SPEC §13）。
+//!
+//! **回答的问题**：打开一个文件要多久？它与文件大小有关吗？
+//!
+//! **口径**（这一行字决定了整个基准的可信度）：
+//!
+//! - 每次 `run` 都是**一次干净的打开**：新的 `Document`、新的映射、新的片段树。
+//! - 计时用进程内 `Instant`，从「开始 open」到「首屏扫完」（`first_screen_scan` 标记）。
+//! - **打开路径之外什么都不做**：不建索引、不数行数、不读全文、不落盘。
+//! - 报 p50 与 min：p50 是典型值，min 是「没有干扰时能到多快」。两者一起看，
+//!   才能区分「本来就慢」与「被调度/缺页拖慢」。
+//!
+//! **用法**：`open --path <p> --runs <N>`
+//!
+//! **输出**：一行 JSON 到 stdout，其余诊断走 stderr。
+//!
+//! # 为什么还要报 `first_screen_us`
+//!
+//! 「打开快」有两种含义：结构建得快（`map_us`），和首屏有内容可画（`total_us`）。
+//! 把两者分开报，才能看出将来谁会成为瓶颈 —— 也让「1 GiB 与 8 MiB 同量级」
+//! 这个断言有具体的数字可对照。
+
+use std::path::Path;
+use std::process::ExitCode;
+use std::time::Instant;
+
+use projectdocs_core::{
+    Document, OpenOptions, StartupTrace, FIRST_SCREEN_BYTES, TRACE_DOC_READY,
+    TRACE_FIRST_SCREEN_SCAN, TRACE_MAP_OPEN,
+};
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match run(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("open: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+struct Args {
+    path: String,
+    runs: u32,
+}
+
+fn parse(args: &[String]) -> Result<Args, String> {
+    let mut path = None;
+    let mut runs = 10u32;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--path" => {
+                path = Some(args.get(i + 1).cloned().ok_or("--path 缺少取值")?);
+                i += 2;
+            }
+            "--runs" => {
+                let v = args.get(i + 1).ok_or("--runs 缺少取值")?;
+                runs = v
+                    .parse::<u32>()
+                    .map_err(|_| format!("--runs 需要正整数，得到 {v:?}"))?;
+                if runs == 0 {
+                    return Err("--runs 至少为 1".into());
+                }
+                i += 2;
+            }
+            "--help" | "-h" => {
+                print_help();
+                std::process::exit(0);
+            }
+            other => return Err(format!("未知参数：{other}")),
+        }
+    }
+    Ok(Args {
+        path: path.ok_or("缺少 --path")?,
+        runs,
+    })
+}
+
+fn print_help() {
+    println!(
+        "\
+open — 打开成本分解（映射 / 首屏 / 总计）
+
+用法：
+  open --path <文件> [--runs <N>]
+
+选项：
+  --path <文件>   要打开的文件
+  --runs <N>      重复次数，默认 10
+
+输出：一行 JSON 到 stdout
+  {{\"probe\":\"open\",\"file_bytes\":N,\"runs\":N,
+    \"map_us_p50\":..,\"map_us_min\":..,
+    \"first_screen_us_p50\":..,
+    \"total_us_p50\":..,\"total_us_min\":..}}"
+    );
+}
+
+/// 一次打开的测量结果。
+#[derive(Debug, Clone, Copy)]
+struct Sample {
+    map_us: u64,
+    first_screen_us: u64,
+    total_us: u64,
+}
+
+fn run(args: &[String]) -> Result<(), String> {
+    let a = parse(args)?;
+    let path = Path::new(&a.path);
+
+    // 先确认路径可用，否则后面 N 次都失败、错误还会重复 N 遍。
+    let file_bytes = std::fs::metadata(path)
+        .map_err(|e| format!("无法读取 {}: {e}", a.path))?
+        .len();
+
+    // 预热一次（不计入统计）：让路径字符串、清单一类的一次性分配、以及
+    // 文件系统的首次目录项缓存发生在测量之外。**映射页本身**不算预热 ——
+    // 每次 run 都是一个全新的 Document，页是否已在缓存里由操作系统决定，
+    // 这正是我们要观察的现实。
+    let _ = measure(path).map_err(|e| format!("预热失败: {e}"))?;
+
+    let mut samples = Vec::with_capacity(a.runs as usize);
+    for i in 0..a.runs {
+        let s = measure(path).map_err(|e| format!("第 {} 次失败: {e}", i + 1))?;
+        samples.push(s);
+    }
+
+    let map_us: Vec<u64> = samples.iter().map(|s| s.map_us).collect();
+    let fs_us: Vec<u64> = samples.iter().map(|s| s.first_screen_us).collect();
+    let total_us: Vec<u64> = samples.iter().map(|s| s.total_us).collect();
+
+    // 一行 JSON 到 stdout。
+    println!(
+        "{{\"probe\":\"open\",\"file_bytes\":{},\"runs\":{},\"map_us_p50\":{},\"map_us_min\":{},\"first_screen_us_p50\":{},\"total_us_p50\":{},\"total_us_min\":{}}}",
+        file_bytes,
+        a.runs,
+        percentile(&map_us, 50),
+        min(&map_us),
+        percentile(&fs_us, 50),
+        percentile(&total_us, 50),
+        min(&total_us),
+    );
+    Ok(())
+}
+
+/// 一次干净的打开：新 Document → 首屏扫描 → 取 trace 三个标记。
+fn measure(path: &Path) -> Result<Sample, String> {
+    let mut trace = StartupTrace::new(Instant::now());
+    trace.mark("bench_start");
+
+    let mut doc = Document::open_with(path, OpenOptions::new(), Some(&mut trace))
+        .map_err(|e| e.to_string())?;
+    let _window = doc
+        .first_line_window_traced(FIRST_SCREEN_BYTES, &mut trace)
+        .map_err(|e| e.to_string())?;
+
+    // 关键：读数取自 trace 标记，而不是在这里另起计时。
+    // 这样 `--startuptime` 与基准报的是同一个口径。
+    let map_us = trace.us_at(TRACE_MAP_OPEN).ok_or("缺少 map_open 标记")?;
+    let total_us = trace
+        .us_at(TRACE_FIRST_SCREEN_SCAN)
+        .ok_or("缺少 first_screen_scan 标记")?;
+    let doc_ready = trace.us_at(TRACE_DOC_READY).ok_or("缺少 doc_ready 标记")?;
+
+    Ok(Sample {
+        map_us,
+        first_screen_us: total_us.saturating_sub(doc_ready),
+        total_us,
+    })
+}
+
+/// 最近秩百分位（`values` 会被排序副本处理）。
+fn percentile(values: &[u64], p: u32) -> u64 {
+    if values.is_empty() {
+        return 0;
+    }
+    let mut v = values.to_vec();
+    v.sort_unstable();
+    // 最近秩：ceil(p/100 * n) - 1，夹到 [0, n-1]
+    let n = v.len();
+    let rank = ((p as usize * n).div_ceil(100)).max(1).min(n);
+    v[rank - 1]
+}
+
+fn min(values: &[u64]) -> u64 {
+    values.iter().copied().min().unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percentile_is_nearest_rank() {
+        let v = [10u64, 20, 30, 40, 50];
+        assert_eq!(percentile(&v, 50), 30);
+        assert_eq!(percentile(&v, 0), 10);
+        assert_eq!(percentile(&v, 100), 50);
+        assert_eq!(percentile(&v, 1), 10);
+        assert_eq!(min(&v), 10);
+        assert_eq!(percentile(&[], 50), 0);
+    }
+
+    #[test]
+    fn percentile_sorts_its_input_copy() {
+        let v = [50u64, 10, 40, 20, 30];
+        assert_eq!(percentile(&v, 50), 30);
+        // 原数组不变
+        assert_eq!(v[0], 50);
+    }
+
+    #[test]
+    fn measure_reports_three_numbers_in_order() {
+        let dir = std::env::temp_dir().join("projectdocs-r1-open");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("m-{}.bin", std::process::id()));
+        std::fs::write(&path, vec![b'a'; 200_000]).unwrap();
+        let s = measure(&path).unwrap();
+        assert!(s.total_us >= s.map_us, "{s:?}");
+        assert!(s.total_us >= s.first_screen_us, "{s:?}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn parse_requires_path_and_positive_runs() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert!(parse(&s(&[])).is_err());
+        assert!(parse(&s(&["--path"])).is_err());
+        assert!(parse(&s(&["--path", "a", "--runs", "0"])).is_err());
+        assert!(parse(&s(&["--path", "a", "--runs", "x"])).is_err());
+        assert_eq!(parse(&s(&["--path", "a"])).unwrap().runs, 10);
+        assert_eq!(parse(&s(&["--path", "a", "--runs", "3"])).unwrap().runs, 3);
+    }
+}

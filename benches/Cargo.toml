@@ -12,5 +12,16 @@ publish = false
 name = "probe"
 path = "src/bin/probe.rs"
 
+# `gen`：生成指定大小/行密度的测试文件（SPEC §13）。
+[[bin]]
+name = "gen"
+path = "src/bin/gen.rs"
+
+# `open`：打开成本分解 —— 映射 / 首屏 / 总计（SPEC §13）。
+[[bin]]
+name = "open"
+path = "src/bin/open.rs"
+
 [dependencies]
 projectdocs-core.workspace = true
+projectdocs-text.workspace = true

@@ -36,6 +36,8 @@ pub struct ParsedArgs {
     pub action: Action,
     /// 是否输出启动耗时报告。
     pub startuptime: bool,
+    /// `--readonly`：以只读方式打开（R6 才真正生效，本阶段仅记录并传给 core）。
+    pub readonly: bool,
 }
 
 /// 参数错误。
@@ -67,24 +69,6 @@ impl From<ArgError> for CoreError {
     }
 }
 
-/// 扫描参数里携带的字节，回答「这些参数里有没有换行」。
-///
-/// SPEC §7.1 把「打开只建结构，不读内容」写成铁律，同一条原则也适用于命令行：
-/// 参数内容**已经在进程地址空间里**了，判断「这是不是一个多行的大块文本」只应该
-/// 扫一遍字节，而不是复制一份再处理。
-///
-/// 这里返回换行统计，供 shell 在「参数被忽略」的提示里给出更有用的诊断
-/// （例如用户把整个文件内容当成参数贴进来了）。扫描用 [`projectdocs_text::stats`]，
-/// 不走 I/O、不分配。
-pub fn scan_arg_bytes(args: &[String]) -> projectdocs_text::TextStats {
-    let total: usize = args.iter().map(|a| a.len()).sum();
-    let mut joined = Vec::with_capacity(total);
-    for a in args {
-        joined.extend_from_slice(a.as_bytes());
-    }
-    projectdocs_text::stats(&joined)
-}
-
 /// 解析命令行。
 ///
 /// `args` 不含 argv[0]。
@@ -93,6 +77,7 @@ where
     I: IntoIterator<Item = OsString>,
 {
     let mut startuptime = false;
+    let mut readonly = false;
     let mut want_help = false;
     let mut want_version = false;
     let mut ignored: Vec<String> = Vec::new();
@@ -115,6 +100,7 @@ where
             "-h" | "--help" | "help" => want_help = true,
             "-V" | "--version" | "version" => want_version = true,
             "--startuptime" => startuptime = true,
+            "--readonly" => readonly = true,
             // SPEC §9.2 已认可、本阶段未实现：接受并忽略。
             "--diff" | "--wait" | "--json" => {
                 // `--wait <文件>` 的取值在下一次迭代会作为位置参数被收进 ignored，无需特殊处理。
@@ -151,6 +137,7 @@ where
     Ok(ParsedArgs {
         action,
         startuptime,
+        readonly,
     })
 }
 
@@ -239,5 +226,16 @@ mod tests {
     #[test]
     fn empty_args_is_ignored_with_nothing() {
         assert_eq!(p(&[]).unwrap().action, Action::Ignored(vec![]));
+    }
+
+    #[test]
+    fn readonly_is_a_modifier() {
+        let got = p(&["--readonly", "a.txt"]).unwrap();
+        assert!(got.readonly);
+        assert_eq!(got.action, Action::Ignored(vec!["a.txt".into()]));
+        assert!(!p(&["a.txt"]).unwrap().readonly, "默认不是只读");
+        // 与 --startuptime 可共存
+        let got = p(&["--startuptime", "--readonly", "a.txt"]).unwrap();
+        assert!(got.startuptime && got.readonly);
     }
 }

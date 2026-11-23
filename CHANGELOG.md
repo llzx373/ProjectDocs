@@ -7,6 +7,14 @@
 ## [未发布]
 
 ### 新增
+- **R1：分段映射 + 片段树，打开时间与文件大小解耦**
+  - `projectdocs-core::map`：`SegmentedMap` —— `memmap2` 滑动窗口映射（默认 1 GiB 窗口、64 KiB 对齐、预取相邻一个窗口），带 NFR-2.3 元信息校验（`(len, mtime)` 变化 → `CoreError::FileChanged`）
+  - `projectdocs-core::piece`：`PieceTree` —— `Vec<Piece>` + 前缀和，`open_whole` 建单片段树 O(1)；`chunks(range)` 不复制字节；`push_piece`/`normalize` 预留 SPEC §6.2 的合并规则
+  - `projectdocs-core::document`：`Document::open` 只做 stat → 映射首窗口 → 建单片段树（**不读全文、不建索引、不数行**）；`read_range` / `first_line_window`；`OpenOptions` 为 R6 的 `--readonly` 预留
+  - `projectdocs-core` 新增 `--startuptime` 标记常量：`map_open`、`doc_ready`、`first_screen_scan`
+  - `projectdocs-shell`：`editor <文件>` 真的打开文件，stderr 报「打开 <path>：<len> 字节，首屏 <n> 字节，耗时 <map_us> µs（映射）/ <total_us> µs（总计）」；打开失败退出码 1
+  - `projectdocs-benches`：`gen`（生成指定大小/行密度的测试文件）、`open`（打开成本分解，输出一行 JSON，含 p50/min）
+  - `run.ps1 -Bench`：一键 gen + open（8 MiB / 1 GiB）
 - **项目骨架：workspace + 可运行的 `editor` 二进制**
   - `projectdocs-core`：`ByteOffset`/`LineNo` 统一 `u64`、`BufferId`、零依赖 `StartupTrace`、手写 `CoreError`
   - `projectdocs-text`：`newline_len`（LF/CRLF/CR 0/1/2）与 `TextStats` 字节统计，零第三方依赖
