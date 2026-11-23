@@ -14,21 +14,23 @@
 
 ## 当前状态
 
-**R1 已落地：分段映射 + 片段树 + O(1) 打开**。`editor <文件>` 会真的打开文件并报出耗时；
-尚无窗口、渲染与行索引（属于 R2–R4）。
+**R3 已落地：文件内容真的画到屏幕上（只读浏览）**。`editor <文件>` 显示真实的文本首屏 ——
+行号槽、CJK 宽度、Tab 展开、深色主题、状态栏，且**首屏成本与文件大小无关**。
 
-实测（本机，`cargo run --release -p projectdocs-benches --bin open`，各 30 次）：
+实测（本机，`startup` 各 20 次 / `open` 各 30 次）：
 
-| 文件大小 | `map_us` p50 / min | `total_us` p50 / min |
-|---|---|---|
-| 8 MiB / 行宽 80 | 106 / 102 µs | 106 / 102 µs |
-| 1 GiB / 行宽 120 | 108 / 106 µs | 109 / 107 µs |
+| 文件大小 | 首屏布局 p50（窗口路径） | 首屏布局 p50（纯 CPU） | 首屏读取字节 |
+|---|---|---|---|
+| 8 MiB | **128 µs** | 73 µs | 65,536 |
+| 1 GiB | **150 µs** | 94 µs | 65,536 |
 
-两者同量级 —— 这就是「打开时间与文件大小无关」的第一份可复现证据。
+文件大 128 倍，首屏布局只多 1.2 倍 —— 因为两者都**只读 64 KiB**、只排一屏（25 行）。
+这就是 SPEC §6.1「首屏 64 KiB」与 NFR-1.3 的直接证据。
 
 | 目标 | 数值 | 状态 |
 |---|---|---|
-| 打开 1 GB → 首屏 | < 5 ms | **已验证（R1：映射 + 首屏窗口 ≈ 0.11 ms）** |
+| 打开 1 GB → 首屏 | < 5 ms | **已验证（R1：映射 + 首屏窗口 ≈ 0.11 ms；R3：布局再 +0.09 ms）** |
+| 首屏布局与文件大小无关 | 同量级 | **已验证（8 MiB 128 µs vs 1 GiB 150 µs）** |
 | 打开 1 GB → 全索引就绪 | ≤ 400 ms | 已验证 350 ms（R4 复测） |
 | 1 GB 文件内存占用 | < 50 MB | 已验证 12 KB 索引 |
 | 冷启动 → 首帧 | ≤ 80 ms | **⚠ 需重新定义**，见下 |
@@ -37,6 +39,19 @@
 > **首帧目标已发现口径问题**：本机实测「进程创建 → 首帧提交」的地板是 **47.98 ms**（分层启动：GDI 先出像素），
 > 其中主要是建窗与 DWM 合成成本，与图形框架选谁无关；D3D11 设备创建另需 **241 ms**，且不能阻塞首帧。
 > 80 ms 不是「留给业务的预算」，而是总预算。修订建议见 [GUI-DEV-MODE.md](research/gui-mode/GUI-DEV-MODE.md#61-修订-spec-的启动指标)。
+
+> **R3 对 T1 的观察**：R3 的首帧要画 25 行正文 + 25 个行号（R2 只有一行自检文字），
+> 但 `first_paint` 的 delta 仍在 **11–15 ms**，与 R2 的 **10–13 ms** 同档 —— GDI 的
+> `ExtTextOutW` 每行约 0.084 ms（[GDI-ASSESSMENT §3.2](research/gui-mode/GDI-ASSESSMENT.md)），
+> 25 行约 2 ms，被冷启字形栅格化掩盖了。T1 的波动主要来自 `window_shown`（26–42 ms，
+> 系统合成延迟），不是正文渲染。
+
+截图（肉眼验收，见 [research/gui-mode/data/shots/](research/gui-mode/data/shots/)）：
+
+| 截图 | 验证什么 |
+|---|---|
+| [r3-1gib-first-screen.png](research/gui-mode/data/shots/r3-1gib-first-screen.png) | 1 GiB 文件首屏：真实文本、行号 1–25、状态栏 `1,073,741,824 字节 · 行 1` |
+| [r3-cjk-width.png](research/gui-mode/data/shots/r3-cjk-width.png) | CJK 宽度（每字 2 列）、Tab 制表位（4 列）、emoji、长行裁剪、深色主题 |
 
 ## 文档
 
@@ -115,7 +130,8 @@
 ```powershell
 .\run.ps1 -Build                  # cargo build --release（产物在仓库根 target\release\）
 .\run.ps1 -Test                   # cargo test --workspace
-.\run.ps1 -Open benchdata\s1g.bin # 弹出窗口并打开该文件（R2 的肉眼验收入口）
+.\run.ps1 -Open benchdata\s1g.bin # 弹出窗口并打开该文件（肉眼验收入口；R3 起显示真实文本首屏）
+.\run.ps1 -Open sample\hello.md   # 小样例：CJK 宽度 / Tab / emoji / 长行裁剪
 .\run.ps1 -Probe startup          # T1（main → 首帧提交）跨进程测量，两种启动顺序各 20 次
 .\run.ps1 -Run --version          # 运行 editor，参数原样透传
 .\run.ps1 -Run --startuptime --version
@@ -128,8 +144,9 @@
 ### 启动顺序（R2 起，**顺序本身是需求**）
 
 ```
-DPI 感知 → RegisterClassW → CreateWindowExW(不可见) → 【映射首屏 + 建 Document】
-        → ShowWindow → 首帧 GDI（FillRect + 状态栏一行）→ DwmFlush → 消息循环
+DPI 感知 → RegisterClassW → CreateWindowExW(不可见) → 【映射首屏 + 建 Document
+        + 行切分 + 布局一屏】→ ShowWindow → 首帧 GDI（FillRect + 逐行 ExtTextOutW
+        + 行号 + 状态栏）→ DwmFlush → 消息循环
 ```
 
 `PDC_LAYER=eager`（缺省，上面这个顺序，依 SPEC §6.1）与 `PDC_LAYER=lazy`（先显示再映射，
@@ -207,17 +224,25 @@ ProjectDocs/
 ├── Cargo.toml              # [workspace] + [workspace.package] + release profile
 ├── rust-toolchain.toml     # channel = "stable"
 ├── run.ps1                 # 一键 Build / Run / Test / Probe
+├── sample/hello.md         # 肉眼验收用的 2 KB 样例（CJK / Tab / emoji / 长行）
 ├── .hidden/cargo-config.toml  # 受限网络下的 cargo 代理示例
 ├── crates/
 │   ├── core/               # projectdocs-core：分段映射 / 片段树 / Document / 偏移类型 / 启动追踪
-│   ├── text/               # projectdocs-text：换行判定与字节统计
+│   ├── text/               # projectdocs-text：行切分（memchr）/ 字宽表 / Tab / UTF-8 流式解码 / 行布局 / 首屏视图
 │   ├── platform/           # projectdocs-platform：原生 Win32 最小封装（非 Windows 为存根）
-│   └── shell/              # projectdocs-shell：bin `editor`
-└── benches/                # projectdocs-benches：[[bin]] gen / open / probe
+│   └── shell/              # projectdocs-shell：bin `editor`，GDI 渲染（ExtTextOutW 逐行）
+└── benches/                # projectdocs-benches：[[bin]] gen / open / probe / startup
 ```
 
-依赖方向：`core ← text ← benches`、`core ← shell`、`core ← platform ← shell`。
-`core` 不依赖任何本地 crate，第三方依赖只有 `memmap2`（文件映射，SPEC 附录 B）。
+依赖方向：`core ← text ← shell`、`core ← text ← benches`、`core ← platform ← shell`。
+`core` 不依赖任何本地 crate，第三方依赖只有 `memmap2`（文件映射，SPEC 附录 B）；
+`text` 另加 `memchr`（行切分的 SIMD 扫描，**只有它用**）；
+`shell` 在 Windows 上用 `windows` crate 直接调 GDI。
+
+**排版为什么在 `text` 而不在 `shell`**：`layout` / `view` 需要宽度表、Tab 制表位与 UTF-8
+解码，这些都在 `text`；放进 `shell` 会让 `shell` 成为唯一能做排版的地方，基准就测不到
+「首屏布局」的纯 CPU 成本（`benches/open` 现测 94 µs @ 1 GiB）。附带结果是
+`shell/view.rs` 里**没有任何字符循环**——它只负责把 `(x, y, &[u16])` 交给 GDI。
 
 ## 许可
 

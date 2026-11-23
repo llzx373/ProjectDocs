@@ -28,6 +28,7 @@ use projectdocs_core::{
     Document, OpenOptions, StartupTrace, FIRST_SCREEN_BYTES, TRACE_DOC_READY,
     TRACE_FIRST_SCREEN_SCAN, TRACE_MAP_OPEN,
 };
+use projectdocs_text::TextView;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -102,7 +103,14 @@ open — 打开成本分解（映射 / 首屏 / 总计）
 #[derive(Debug, Clone, Copy)]
 struct Sample {
     map_us: u64,
+    bytes_read: u32,
     first_screen_us: u64,
+    /// 首屏切分 + 布局耗时（µs）。R3 新增：这是「要画什么已经定了」的成本。
+    layout_us: u64,
+    /// 排出来的行数（证明只排一屏）。
+    rows: usize,
+    /// 切出来的总行数（在 64 KiB 之内）。
+    scanned_lines: u64,
     total_us: u64,
 }
 
@@ -129,47 +137,91 @@ fn run(args: &[String]) -> Result<(), String> {
 
     let map_us: Vec<u64> = samples.iter().map(|s| s.map_us).collect();
     let fs_us: Vec<u64> = samples.iter().map(|s| s.first_screen_us).collect();
+    let layout_us: Vec<u64> = samples.iter().map(|s| s.layout_us).collect();
     let total_us: Vec<u64> = samples.iter().map(|s| s.total_us).collect();
+    let rows: Vec<u64> = samples.iter().map(|s| s.rows as u64).collect();
+    let lines: Vec<u64> = samples.iter().map(|s| s.scanned_lines).collect();
 
     // 一行 JSON 到 stdout。
     println!(
-        "{{\"probe\":\"open\",\"file_bytes\":{},\"runs\":{},\"map_us_p50\":{},\"map_us_min\":{},\"first_screen_us_p50\":{},\"total_us_p50\":{},\"total_us_min\":{}}}",
+        concat!(
+            "{{\"probe\":\"open\",\"file_bytes\":{},\"runs\":{},\"read_bytes\":{},",
+            "\"map_us_p50\":{},\"map_us_min\":{},",
+            "\"first_screen_us_p50\":{},\"layout_us_p50\":{},\"layout_us_min\":{},\"layout_us_p90\":{},",
+            "\"rows_p50\":{},\"scanned_lines_p50\":{},\"total_us_p50\":{},\"total_us_min\":{}}}"
+        ),
         file_bytes,
         a.runs,
+        samples.first().map(|s| s.bytes_read).unwrap_or(0),
         percentile(&map_us, 50),
         min(&map_us),
         percentile(&fs_us, 50),
+        percentile(&layout_us, 50),
+        min(&layout_us),
+        percentile(&layout_us, 90),
+        percentile(&rows, 50),
+        percentile(&lines, 50),
         percentile(&total_us, 50),
         min(&total_us),
     );
     Ok(())
 }
 
-/// 一次干净的打开：新 Document → 首屏扫描 → 取 trace 三个标记。
+/// 一次干净的「打开 + 首屏布局」：新 Document → 借 64 KiB → 切行 + 排版一屏。
+///
+/// **不开窗口**：这个基准要证明的是「首屏布局的 CPU 成本与文件大小无关」，
+/// 任何窗口/合成器的开销都会把微秒级的差异埋掉。
 fn measure(path: &Path) -> Result<Sample, String> {
     let mut trace = StartupTrace::new(Instant::now());
     trace.mark("bench_start");
 
     let mut doc = Document::open_with(path, OpenOptions::new(), Some(&mut trace))
         .map_err(|e| e.to_string())?;
-    let _window = doc
-        .first_line_window_traced(FIRST_SCREEN_BYTES, &mut trace)
-        .map_err(|e| e.to_string())?;
+    // 借出来的 64 KiB 只用来量长度；`WindowSlice` 借用 `doc`，所以在排版之前
+    // 必须先放开它（`drop` 对 `Copy` 类型是空操作，用块作用域才真的结束借用）。
+    let read_bytes = {
+        let window = doc
+            .first_line_window_traced(FIRST_SCREEN_BYTES, &mut trace)
+            .map_err(|e| e.to_string())?;
+        window.len()
+    };
+
+    // ── R3：真正的首屏布局（切行 + 排版一屏）───────────────────────────
+    // 用固定值而不是真实窗口高度：这个基准要比的是**文件大小**的影响，
+    // 视口行数必须每次都一样。屏高取 29 行（1280×620 客户区正文区的典型值）。
+    let mut view = TextView::new();
+    view.load_first_screen(&mut doc, BENCH_ROWS, BENCH_COLUMNS)?;
+    trace.mark("first_screen_layout");
 
     // 关键：读数取自 trace 标记，而不是在这里另起计时。
     // 这样 `--startuptime` 与基准报的是同一个口径。
     let map_us = trace.us_at(TRACE_MAP_OPEN).ok_or("缺少 map_open 标记")?;
     let total_us = trace
+        .us_at("first_screen_layout")
+        .ok_or("缺少 first_screen_layout 标记")?;
+    let doc_ready = trace.us_at(TRACE_DOC_READY).ok_or("缺少 doc_ready 标记")?;
+    let scan_us = trace
         .us_at(TRACE_FIRST_SCREEN_SCAN)
         .ok_or("缺少 first_screen_scan 标记")?;
-    let doc_ready = trace.us_at(TRACE_DOC_READY).ok_or("缺少 doc_ready 标记")?;
+    let layout_us = trace
+        .delta_us_between(TRACE_FIRST_SCREEN_SCAN, "first_screen_layout")
+        .ok_or("缺少 first_screen_layout 标记")?;
 
     Ok(Sample {
         map_us,
-        first_screen_us: total_us.saturating_sub(doc_ready),
+        first_screen_us: scan_us.saturating_sub(doc_ready),
+        layout_us,
+        rows: view.rows().len(),
+        scanned_lines: view.scanned_lines(),
+        bytes_read: read_bytes,
         total_us,
     })
 }
+
+/// 基准里固定的视口行数（与真实窗口无关，见 `measure` 的注释）。
+const BENCH_ROWS: usize = 29;
+/// 基准里固定的列数上限（400 列，与 `app::LAYOUT_MAX_COLUMNS` 一致）。
+const BENCH_COLUMNS: u32 = 400;
 
 /// 最近秩百分位（`values` 会被排序副本处理）。
 fn percentile(values: &[u64], p: u32) -> u64 {

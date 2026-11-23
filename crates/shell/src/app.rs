@@ -27,14 +27,24 @@
 //! | `lazy` | ③ 建窗（不可见）→ ⑤ 显示 → ④ 映射 + 建 Document | 调研报告口径：T1 只问「窗口何时可见」，打开文件的成本不应挡在可见性前面 |
 //!
 //! 两种顺序的 T1 差多少，就是「把打开放进首帧路径」的真实代价 —— 这个数字由
-//! `benches/src/bin/startup.rs` 分别测出，是本需求的结论。
+//! `benches/src/bin/startup.rs` 分别测出。
+//!
+//! # R3 新增的两个 trace 标记
+//!
+//! | 标记 | 含义 | 为什么单独一格 |
+//! |---|---|---|
+//! | `first_screen_scan` | 首屏 64 KiB **借出来**（R1 的口径） | 它只证明「字节可零拷贝借用」 |
+//! | `first_screen_layout` | 64 KiB **切分 + 布局完成**（R3 的口径） | 它才证明「屏幕上要画什么已经定了」 |
+//! | `first_frame_committed` | `DwmFlush` 返回（R2 沿用） | T1 的可测终点 |
+//!
+//! 验收口径（本需求）：`first_screen_layout` 在 8 MiB 与 1 GiB 上必须**同量级** ——
+//! 因为两者都只读 64 KiB，与文件大小无关。
 //!
 //! # 首帧那一行的 T1 数字
 //!
-//! 首帧绘制时 T1 还没算出来（它自己就在被计时的这段区间里）。做法与
-//! `research/gui-mode/probes/p1c_scanout` 一致：先用 `PDC_T1_HINT_MS`（缺省 60，
-//! 即 T1 预算）画一个占位数字，`DwmFlush` 返回后由 [`finalize_t1`] 把真值补上。
-//! 那一次重绘发生在首帧**之后**，不影响 T1 读数。
+//! 首帧绘制时 T1 还没算出来（它自己就在被计时的这段区间里）。做法与 R2 一致：先用
+//! `PDC_T1_HINT_MS`（缺省 60）画一个占位数字，`DwmFlush` 返回后由 [`finalize_t1`]
+//! 把真值补上。那一次重绘发生在首帧**之后**，不影响 T1 读数。
 
 use std::sync::Mutex;
 
@@ -49,6 +59,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::open;
 use crate::view::{self, Frame, FrameStats};
+use projectdocs_text::{RenderedRow, TextView};
 
 // ── trace 标记名 ───────────────────────────────────────────────────────────
 //
@@ -64,6 +75,12 @@ pub const TRACE_WINDOW_CREATED: &str = "window_created";
 pub const TRACE_WINDOW_SHOWN: &str = "window_shown";
 /// 首帧绘制完成（`draw_frame` 返回）。
 pub const TRACE_FIRST_PAINT: &str = "first_paint";
+/// **R3**：首屏行切分 + 布局完成（从 `first_screen_scan` 起算）。
+///
+/// 与 `first_screen_scan` 的分工：那个标记只说明「64 KiB 借出来了」（R1），
+/// 这个标记说明「要画的每一行的字符与列宽都算好了」（R3）。「首屏成本与文件大小无关」
+/// 这个断言，看的就是这一步。
+pub const TRACE_FIRST_SCREEN_LAYOUT: &str = "first_screen_layout";
 /// `DwmFlush` 返回 —— **T1 的可测终点**。
 pub const TRACE_FIRST_FRAME_COMMITTED: &str = "first_frame_committed";
 
@@ -99,29 +116,38 @@ impl Layer {
 
 /// 「映射 + 建 Document」的产物。
 ///
-/// 比 `open::OpenReport` 多带三件窗口要用的东西：档位、短文件名、
-/// 以及**持有到首帧之后**的 `Document`（映射一释放，首屏窗口就没了）。
+/// 比 `open::OpenReport` 多带窗口要用的东西：档位、短文件名、**首屏文本视图**，
+/// 以及**持有到首帧之后**的 `Document`（映射一释放，首屏视图里的字节来源就没了）。
 pub struct OpenResult {
     /// 一遍打开的报告（字节数 / 首屏 / 三段耗时）。
     pub report: open::OpenReport,
-    /// 状态栏用的档位名（SPEC §8.2 的四档；R2 只按大小判，高亮是 R5 的事）。
+    /// 状态栏用的档位名（SPEC §8.2 的四档；R3 只按大小判，高亮是 R5 的事）。
+    ///
+    /// R3 的状态栏把「档位」换成了「行 N」（见 `view::status_text`），所以这个字段
+    /// 现在**只被 `--startuptime` 报告使用**，不再进状态栏。保留它是因为
+    /// 「打开时一次性决定档位、永不反悔」是 SPEC §8.2 的硬约束，R5 要靠它。
     pub tier: &'static str,
     /// 文件短名（状态栏只用文件名，不显示完整路径）。
     pub file_name: String,
     /// 打开失败时的说明；`None` 表示成功。
     pub error: Option<String>,
-    /// 持有 `Document`：R2 不渲染正文，但映射必须活到首帧之后 ——
-    /// 一旦释放，首屏窗口（`WindowSlice`）也就没了，R3 的正文本要读那 64 KiB。
+    /// 首屏文本视图：已经切分 + 排版好的可见行（R3 的核心产物）。
+    pub view: TextView,
+    /// 行切分 + 布局耗时（µs），从 `first_screen_scan` 到 `first_screen_layout`。
     ///
-    /// 现在没有任何代码 `match` 这个字段（R2 不渲染），但**必须持有**：
-    /// 它的价值在于 Drop 时机，而不是被读取。因此显式标注 `allow(dead_code)`
-    /// 并写清原因，而不是删掉它 —— 删掉会让首屏映射在首帧前就被释放。
+    /// 单独存一份而不是每次从 trace 里查：状态栏与 `--startuptime` 都要报它，
+    /// 而 trace 只在启动路径上存在。
+    pub layout_us: u64,
+    /// 持有 `Document`：首屏视图里存的是**排好的 UTF-16**，字节已经拷出来了；
+    /// 但映射仍必须活到首帧之后 —— R4 的行索引、R5 的滚动都要继续从这里读。
+    ///
+    /// R3 没有任何代码 `match` 这个字段，**必须持有**：它的价值在 Drop 时机。
     #[allow(dead_code)]
     pub doc: Option<Document>,
 }
 
 impl OpenResult {
-    /// 打开失败时的占位结果：窗口照常显示（能显示错误也是一种可用性）。
+    /// 选一个可见行数仍未知时的缺省值（`lazy` 顺序会先建结果、后知道窗口尺寸）。
     fn failed(file_name: String, error: String) -> Self {
         Self {
             report: open::OpenReport {
@@ -135,40 +161,72 @@ impl OpenResult {
             tier: "—",
             file_name,
             error: Some(error),
+            view: TextView::new(),
+            layout_us: 0,
             doc: None,
-        }
-    }
-
-    /// 打开成功。
-    fn ok(report: open::OpenReport, file_name: String, doc: Document) -> Self {
-        Self {
-            tier: decide_tier(report.file_bytes),
-            report,
-            file_name,
-            error: None,
-            doc: Some(doc),
         }
     }
 }
 
-/// 打开文件（含首屏扫描）并**保留 Document 的所有权**。
+/// 打开文件、建首屏视图，并**保留 Document 的所有权**。
 ///
-/// 为什么不是直接复用 `open::open_and_report`：那个函数把 `Document` 消费掉、
-/// 只返回统计值，而窗口需要在首帧之后继续持有映射（否则首屏窗口没了）。
-/// 失败时窗口仍然要显示（把原因写在正文区）—— 这是「双击一个不存在的文件」
-/// 时用户唯一能得到的反馈。
-pub fn open_file(path: &str, readonly: bool, trace: &mut StartupTrace) -> OpenResult {
+/// `visible_rows` 是视口能显示的行数：首屏只排这么多行（+2 行滚动余量），
+/// 因此排版成本与**窗口高度**相关，与**文件大小**无关。
+///
+/// 失败时窗口仍然要显示（把原因写在正文区）—— 这是「双击一个不存在的文件」时
+/// 用户唯一能得到的反馈。
+pub fn open_file(
+    path: &str,
+    readonly: bool,
+    visible_rows: usize,
+    trace: &mut StartupTrace,
+) -> OpenResult {
     let file_name = std::path::Path::new(path)
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.to_string());
 
     let options = OpenOptions::new().read_only(readonly);
-    match open::open_owned(path, options, trace) {
-        Ok((report, doc)) => OpenResult::ok(report, file_name, doc),
-        Err((_, e)) => OpenResult::failed(file_name, e.to_string()),
+    let (report, mut doc) = match open::open_owned(path, options, trace) {
+        Ok(pair) => pair,
+        Err((_, e)) => return OpenResult::failed(file_name, e.to_string()),
+    };
+
+    // ── R3：首屏切分 + 布局（本需求的核心测量点）───────────────────────
+    // 到这一步为止 trace 里已经有 `doc_ready` 与 `first_screen_scan`（R1 打的）。
+    // 这里再做两件事：切行、排版。**仍然只碰首屏那 64 KiB。**
+    let mut view = TextView::new();
+    let mut error = None;
+    // 列数上限先给一个保守值：真实值要等 `draw_frame` 里量出字体宽度才知道。
+    // 1280 px / 8 px ≈ 160 列，这里给 400 列（含 2 倍余量），超长行照样被截断。
+    if let Err(e) = view.load_first_screen(&mut doc, visible_rows, LAYOUT_MAX_COLUMNS) {
+        error = Some(e);
+    }
+    trace.mark(TRACE_FIRST_SCREEN_LAYOUT);
+    let layout_us = trace
+        .delta_us_between(
+            projectdocs_core::TRACE_FIRST_SCREEN_SCAN,
+            TRACE_FIRST_SCREEN_LAYOUT,
+        )
+        .unwrap_or(0);
+
+    OpenResult {
+        tier: decide_tier(report.file_bytes),
+        report,
+        file_name,
+        error,
+        view,
+        layout_us,
+        doc: Some(doc),
     }
 }
+
+/// 首屏排版的列数上限。
+///
+/// 与 `draw_frame` 里用真实字体度量算出的 `columns_per_row` 是**两层保护**：
+/// 这里先按「窗口最宽也不太可能超过 400 列」截断（防止超长行被整行格式化，
+/// SPEC §8.3），绘制时再按真实宽度决定画多少列。两层都不依赖文件大小。
+const LAYOUT_MAX_COLUMNS: u32 = 400;
 
 /// 按 SPEC §8.2 在打开时一次性决定初始档位（构造时决策，永不反悔）。
 ///
@@ -194,10 +252,26 @@ pub fn decide_tier(bytes: u64) -> &'static str {
 struct AppState {
     /// 状态栏文字（UTF-16，已格式化）。
     status: Vec<u16>,
-    /// 正文区文字（UTF-16）。R2 是自检文字，R3 换成渲染结果。
-    body: Vec<u16>,
+    /// 首屏排好版的行（R3）。`WM_PAINT` 只读它，不再碰 `Document`。
+    rows: Vec<RenderedRow>,
+    /// 首屏第一个可见行的行号。
+    top_line: u64,
+    /// 打开失败时的提示（画在正文区，替代文本内容）。
+    message: Option<Vec<u16>>,
     /// 首帧是否已画过。
     first_painted: bool,
+}
+
+impl AppState {
+    fn new(status: Vec<u16>) -> Self {
+        Self {
+            status,
+            rows: Vec::new(),
+            top_line: 0,
+            message: None,
+            first_painted: false,
+        }
+    }
 }
 
 /// 状态 + 窗口句柄 + trace 指针，一把锁护住。
@@ -298,11 +372,19 @@ pub fn run_window(
     }
 
     // ── ④ / ⑤：顺序在这里分叉 ─────────────────────────────────────────
+    //
+    // 两种顺序都需要「视口能显示多少行」才能排版首屏。先量一次客户区：
+    // 建窗（不可见）之后客户区尺寸就已经确定了，所以 `lazy` 也能在显示之后立刻量到。
+    let (_, ch) = client_size(hwnd);
+    let rows =
+        projectdocs_text::visible_rows(ch - view::STATUS_BAR_HEIGHT.min(ch), view::LINE_HEIGHT);
+
     let opened = match layer {
         Layer::Eager => {
-            // SPEC §6.1 步骤 1–6：映射窗口 + 片段树 + 首屏 64 KiB，全部在窗口可见之前。
-            let r = open_file(path, readonly, trace);
-            set_text(status_line(&r, t1_hint_ms()), body_text(&r));
+            // SPEC §6.1 步骤 1–6：映射 + 片段树 + 首屏 64 KiB + R3 的行切分与布局，
+            // 全部在窗口可见之前完成 —— 所以窗口出现时第一帧就已经有内容。
+            let r = open_file(path, readonly, rows, trace);
+            set_content(&r, t1_hint_ms());
             // ── ⑤ ShowWindow ──────────────────────────────────────────
             projectdocs_platform::show(hwnd);
             trace.mark(TRACE_WINDOW_SHOWN);
@@ -312,18 +394,18 @@ pub fn run_window(
             // ── ⑤ ShowWindow（先显示，此时还不知道文件是什么）──────────
             // 装一个明确的「正在读取」状态：Show 会**同步**派发一次 WM_PAINT，
             // 若状态为空就成了一次空帧。
-            set_text(
-                view::status_text("正在读取…", 0, "读取中", t1_hint_ms()),
+            set_message(
+                view::status_text("正在读取…", 0, 0, t1_hint_ms()),
                 view::to_wide("正在打开…"),
             );
             projectdocs_platform::show(hwnd);
             trace.mark(TRACE_WINDOW_SHOWN);
 
             // ── ④ 映射 + 建 Document（在可见之后）──────────────────────
-            let r = open_file(path, readonly, trace);
-            // 首帧在下面才发生（repaint_now），所以这里换真实内容仍然是公平的：
-            // 两种顺序的「首帧」画的都是真实状态栏。
-            set_text(status_line(&r, t1_hint_ms()), body_text(&r));
+            let r = open_file(path, readonly, rows, trace);
+            // 首帧在下面才发生（repaint_now），所以这里换真实内容仍然公平：
+            // 两种顺序的「首帧」画的都是真实内容。
+            set_content(&r, t1_hint_ms());
             r
         }
     };
@@ -345,17 +427,13 @@ pub fn run_window(
 
     let (first_frame, painted) = with_cell(|c| {
         (
-            c.first_stats,
-            c.first_stats.map(|s| s.status_units > 0).unwrap_or(false),
+            c.first_stats.unwrap_or_default(),
+            // 「真的画了」的判据：状态栏被 GDI 接受**且**正文本至少画了一行。
+            // 只判状态栏不足以证明正文渲染成功（R2 时正文只有一行自检文字）。
+            c.first_stats
+                .map(|s| s.status_units > 0 && (s.text_rows > 0 || !s.filled))
+                .unwrap_or(false),
         )
-    });
-    let first_frame = first_frame.unwrap_or(FrameStats {
-        status_units: 0,
-        status_width_px: 0,
-        body_height: 0,
-        filled: false,
-        status_baseline_y: 0,
-        status_bar_height: 0,
     });
 
     // 尺寸诊断（`PDC_DEBUG_SIZE=1`）：`CW_USEDEFAULT` 交付的客户区与预期不符时，
@@ -391,31 +469,35 @@ fn status_line(r: &OpenResult, t1_ms: u64) -> Vec<u16> {
     if let Some(err) = &r.error {
         return view::to_wide(&format!("{} — 打开失败：{err}", r.file_name));
     }
-    view::status_text(&r.file_name, r.report.file_bytes, r.tier, t1_ms)
+    view::status_text(&r.file_name, r.report.file_bytes, r.view.top_line(), t1_ms)
 }
 
-/// 正文区文字。R2 是自检文字；打开失败时把原因写在这里（窗口仍然显示）。
-fn body_text(r: &OpenResult) -> Vec<u16> {
-    match &r.error {
-        Some(err) => view::to_wide(&format!("打不开这个文件：{err}")),
-        None => view::to_wide(view::BODY_PLACEHOLDER),
-    }
+/// 装上打开结果：状态栏 + 首屏行（或错误提示）。
+fn set_content(r: &OpenResult, t1_ms: u64) {
+    let status = status_line(r, t1_ms);
+    let message = r
+        .error
+        .as_ref()
+        .map(|err| view::to_wide(&format!("打不开这个文件：{err}")));
+    let rows = r.view.rows().to_vec();
+    let top_line = r.view.top_line();
+    with_cell(|c| {
+        let s = c.state.get_or_insert_with(|| AppState::new(status.clone()));
+        s.status = status;
+        s.rows = rows;
+        s.top_line = top_line;
+        s.message = message;
+    });
 }
 
-/// 换状态栏 / 正文文字。
-fn set_text(status: Vec<u16>, body: Vec<u16>) {
-    with_cell(|c| match c.state.as_mut() {
-        Some(s) => {
-            s.status = status;
-            s.body = body;
-        }
-        None => {
-            c.state = Some(AppState {
-                status,
-                body,
-                first_painted: false,
-            })
-        }
+/// 只装一段提示（`lazy` 顺序在「正在打开」时用）：正文区不显示文本行。
+fn set_message(status: Vec<u16>, message: Vec<u16>) {
+    with_cell(|c| {
+        let s = c.state.get_or_insert_with(|| AppState::new(status.clone()));
+        s.status = status;
+        s.rows.clear();
+        s.top_line = 0;
+        s.message = Some(message);
     });
 }
 
@@ -423,7 +505,7 @@ fn set_text(status: Vec<u16>, body: Vec<u16>) {
 ///
 /// 这一次重绘发生在首帧**之后**，不影响 T1；它让用户看到的数字是真的而非占位值。
 pub fn finalize_t1(hwnd: HWND, r: &OpenResult, t1_us: u64) {
-    set_text(status_line(r, t1_us.div_ceil(1000)), body_text(r));
+    set_content(r, t1_us.div_ceil(1000));
     if std::env::var("PDC_DEBUG_SIZE").is_ok() {
         let (w, h) = client_size(hwnd);
         let mut wr = RECT::default();
@@ -497,21 +579,37 @@ unsafe extern "system" fn wnd_proc(
 }
 
 /// 一次 `WM_PAINT` 的绘制：取客户区尺寸 → `draw_frame` → 记录首帧事实与标记。
+///
+/// **不碰 `Document`**：首屏的字节在 `open_file` 里就已经切分并排版好了，
+/// 这里只画那份结果。这是「重绘不读文件」这条纪律的执行点 —— 拖动窗口、遮挡恢复、
+/// 状态栏刷新都不会触发任何一次 `read_range`。
 fn paint(hwnd: HWND, hdc: HDC) {
     if hdc.0.is_null() {
         return;
     }
     let (w, h) = client_size(hwnd);
-    // 先在锁内取出文字（clone 一次两行 UTF-16，几十字节，不值得为它设计借用方案），
-    // 再在锁外绘制 —— GDI 调用要 7–8 ms，绝不能握着锁做。
-    let Some((status, body)) =
-        with_cell(|c| c.state.as_ref().map(|s| (s.status.clone(), s.body.clone())))
-    else {
+    // 先在锁内把要画的东西 clone 出来，再在锁外绘制 —— GDI 调用要几毫秒，
+    // 绝不能握着锁做（窗口过程会在同一线程上重入）。
+    let Some((status, rows, top_line, message)) = with_cell(|c| {
+        c.state.as_ref().map(|s| {
+            (
+                s.status.clone(),
+                s.rows.clone(),
+                s.top_line,
+                s.message.clone(),
+            )
+        })
+    }) else {
         return;
     };
     let frame = Frame {
         status: &status,
-        body: &body,
+        rows: &rows,
+        top_line,
+        message: message.as_deref(),
+        // 只读阶段的静态光标固定在 (0, 0)。
+        caret_col: 0,
+        caret_row: 0,
     };
     let Ok(stats) = view::draw_frame(hdc, w, h, &frame) else {
         return;
@@ -533,6 +631,18 @@ fn paint(hwnd: HWND, hdc: HDC) {
     if is_first {
         // 首帧绘制完成 → `first_paint`（与 `first_frame_committed` 配对的中间点）。
         mark_paint();
+        if std::env::var("PDC_DEBUG_VIEW").is_ok() {
+            eprintln!(
+                "debug_view: rows={} text_rows={} cols/row={} char_w={}px gutter={}px status_units={} status_w={}px",
+                rows.len(),
+                stats.text_rows,
+                stats.columns_per_row,
+                stats.char_width_px,
+                stats.gutter_width,
+                stats.status_units,
+                stats.status_width_px,
+            );
+        }
     }
 }
 
@@ -603,6 +713,8 @@ mod tests {
         assert_eq!(TRACE_WINDOW_CREATED, "window_created");
         assert_eq!(TRACE_WINDOW_SHOWN, "window_shown");
         assert_eq!(TRACE_FIRST_PAINT, "first_paint");
+        // R3 新增的两格
+        assert_eq!(TRACE_FIRST_SCREEN_LAYOUT, "first_screen_layout");
         assert_eq!(TRACE_FIRST_FRAME_COMMITTED, "first_frame_committed");
     }
 
@@ -620,15 +732,76 @@ mod tests {
     }
 
     #[test]
-    fn set_text_installs_and_replaces_state() {
-        set_text(view::to_wide("first"), view::to_wide("body"));
+    fn set_content_installs_rows_and_status() {
+        let path = std::env::temp_dir().join(format!("pdc-r3-app-{}.txt", std::process::id()));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "alpha\nbeta\n").unwrap();
+        let mut trace = StartupTrace::new(std::time::Instant::now());
+        let r = open_file(path.to_str().unwrap(), false, 10, &mut trace);
+        assert!(r.error.is_none(), "{:?}", r.error);
+        assert_eq!(r.view.rows().len(), 2);
+
+        set_content(&r, 60);
         with_cell(|c| {
-            assert_eq!(c.state.as_ref().unwrap().status, view::to_wide("first"));
-            assert!(!c.state.as_ref().unwrap().first_painted);
+            let s = c.state.as_ref().unwrap();
+            assert_eq!(s.rows.len(), 2);
+            assert_eq!(s.top_line, 0);
+            assert!(s.message.is_none());
+            let text = String::from_utf16(&s.rows[0].line.units).unwrap();
+            assert_eq!(text, "alpha");
+            assert!(!s.first_painted);
         });
-        set_text(view::to_wide("second"), view::to_wide("body2"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn open_file_marks_first_screen_layout() {
+        // R3 的核心可测点：`first_screen_layout` 必须在 `first_screen_scan` 之后打出来，
+        // 且 `layout_us` 是一个真实测量值（不是 0 占位）。
+        let path = std::env::temp_dir().join(format!("pdc-r3-layout-{}.txt", std::process::id()));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut data = Vec::new();
+        for i in 0..5000 {
+            data.extend_from_slice(format!("line {i}\n").as_bytes());
+        }
+        std::fs::write(&path, &data).unwrap();
+
+        let mut trace = StartupTrace::new(std::time::Instant::now());
+        let r = open_file(path.to_str().unwrap(), false, 30, &mut trace);
+        let report = trace.report();
+        let names: Vec<&str> = report
+            .lines()
+            .map(|l| l.split_whitespace().next().unwrap())
+            .collect();
+        let scan = names.iter().position(|n| *n == "first_screen_scan");
+        let layout = names.iter().position(|n| *n == "first_screen_layout");
+        assert!(scan.is_some() && layout.is_some(), "{report}");
+        assert!(layout > scan, "布局必须在借出首屏之后：{report}");
+        assert!(trace
+            .delta_us_between(
+                projectdocs_core::TRACE_FIRST_SCREEN_SCAN,
+                TRACE_FIRST_SCREEN_LAYOUT
+            )
+            .is_some());
+        // 只排了 视口行数 + 余量，没有把 5000 行全排
+        assert_eq!(r.view.rows().len(), 30 + projectdocs_text::SCROLL_MARGIN);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn open_failure_shows_a_message_instead_of_rows() {
+        let mut trace = StartupTrace::new(std::time::Instant::now());
+        let r = open_file("此文件不存在-r3.bin", false, 10, &mut trace);
+        assert!(r.error.is_some());
+        assert!(r.view.is_empty());
+        set_content(&r, 60);
         with_cell(|c| {
-            assert_eq!(c.state.as_ref().unwrap().status, view::to_wide("second"));
+            let s = c.state.as_ref().unwrap();
+            assert!(s.rows.is_empty());
+            let msg = String::from_utf16(s.message.as_ref().unwrap()).unwrap();
+            assert!(msg.contains("打不开这个文件"), "{msg}");
+            let status = String::from_utf16(&s.status).unwrap();
+            assert!(status.contains("打开失败"), "{status}");
         });
     }
 

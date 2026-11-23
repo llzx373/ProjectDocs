@@ -37,6 +37,7 @@ mod cli;
 mod open;
 mod target;
 #[cfg(windows)]
+#[cfg(windows)]
 mod view;
 
 use args::Action;
@@ -171,7 +172,7 @@ fn run(values: &[String], parsed: &args::ParsedArgs, trace: &mut StartupTrace) -
 ///
 /// 结论行刻意用与 `open` 基准相同的键名（`t1_us` 等），这样人眼和脚本读的都是同一套名词。
 fn startup_report(run: &app::WindowRun, trace: &StartupTrace) -> String {
-    let mut out = String::with_capacity(1024);
+    let mut out = String::with_capacity(1200);
     out.push_str(&trace.report());
     let t1 = trace
         .us_at(app::TRACE_FIRST_FRAME_COMMITTED)
@@ -185,10 +186,29 @@ fn startup_report(run: &app::WindowRun, trace: &StartupTrace) -> String {
         run.committed,
         run.dpi_ok,
     ));
+    // R3 的核心数字：首屏切分 + 布局。它必须与文件大小无关（只读 64 KiB）。
+    out.push_str(&format!(
+        "first_screen_layout {} µs（读 {} 字节 / 排 {} 行 / 切出 {} 行 / 空文件={} / 后续还有内容={} / 档位={}）\n",
+        run.opened.layout_us,
+        run.opened.view.bytes_read(),
+        run.opened.view.rows().len(),
+        run.opened.view.scanned_lines(),
+        run.opened.view.is_empty(),
+        run.opened.view.more_follows(),
+        run.opened.tier,
+    ));
     // 中文字形是否真的被解析出来：状态栏码元数应与 UTF-16 长度一致，宽度 > 0。
+    // 正文行数 > 0 则是「真的画了文件内容」的证据。
     out.push_str(&format!(
         "status_bar units={} width={}px body_h={}px\n",
         run.first_frame.status_units, run.first_frame.status_width_px, run.first_frame.body_height,
+    ));
+    out.push_str(&format!(
+        "text text_rows={} cols_per_row={} char_w={}px gutter={}px\n",
+        run.first_frame.text_rows,
+        run.first_frame.columns_per_row,
+        run.first_frame.char_width_px,
+        run.first_frame.gutter_width,
     ));
     out
 }

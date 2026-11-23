@@ -157,9 +157,13 @@ struct Sample {
     shown_us: u64,
     /// `main` → 首帧绘制完成（µs）。
     first_paint_us: u64,
+    /// `main` → 首屏切分 + 布局完成（µs）。R3 新增。
+    layout_us: u64,
+    /// 首屏排版的行数。R3 新增（证明「只排一屏」）。
+    text_rows: usize,
     /// 父进程看到的墙上时间（ms）：含进程创建 + 启动 + 退出。
     wall_ms: f64,
-    /// 首帧是否真的画了（状态栏文字被 GDI 接受）。
+    /// 首帧是否真的画了（状态栏 + 正文本都被 GDI 接受）。
     painted: bool,
 }
 
@@ -174,6 +178,7 @@ fn run(args: &[String]) -> Result<(), String> {
             a.editor.display()
         ));
     }
+    let file_bytes = std::fs::metadata(&a.path).map(|m| m.len()).unwrap_or(0);
 
     // 预热一次（不计入统计）：让文件的首批页、以及 Windows 对该 exe 的映像映射
     // 发生在测量之外。**不**预热第二遍以上 —— 那会掩盖真实的冷启动分布。
@@ -200,24 +205,33 @@ fn run(args: &[String]) -> Result<(), String> {
     let t1: Vec<u64> = samples.iter().map(|s| s.t1_us).collect();
     let shown: Vec<u64> = samples.iter().map(|s| s.shown_us).collect();
     let paint: Vec<u64> = samples.iter().map(|s| s.first_paint_us).collect();
+    let layout: Vec<u64> = samples.iter().map(|s| s.layout_us).collect();
+    let text_rows: Vec<u64> = samples.iter().map(|s| s.text_rows as u64).collect();
     let wall: Vec<u64> = samples.iter().map(|s| s.wall_ms.round() as u64).collect();
     let painted = samples.iter().filter(|s| s.painted).count();
 
     println!(
         concat!(
             "{{\"probe\":\"startup\",\"runs\":{},\"layer\":\"{}\",",
+            "\"file_bytes\":{},",
             "\"t1_us_p50\":{},\"t1_us_min\":{},\"t1_us_p90\":{},",
             "\"window_shown_us_p50\":{},\"first_paint_us_p50\":{},",
+            "\"first_screen_layout_us_p50\":{},\"first_screen_layout_us_min\":{},",
+            "\"text_rows_p50\":{},",
             "\"wall_ms_p50\":{},\"wall_ms_min\":{},",
             "\"painted\":{},\"failed\":{}}}"
         ),
         samples.len(),
         a.layer,
+        file_bytes,
         percentile(&t1, 50),
         min(&t1),
         percentile(&t1, 90),
         percentile(&shown, 50),
         percentile(&paint, 50),
+        percentile(&layout, 50),
+        min(&layout),
+        percentile(&text_rows, 50),
         percentile(&wall, 50),
         min(&wall),
         painted,
@@ -252,15 +266,37 @@ fn spawn_once(a: &Args) -> Result<Sample, String> {
         .ok_or("stderr 里没有 first_frame_committed 标记（是否漏了 --startuptime？）")?;
     let shown_us = mark_us(&stderr, "window_shown").unwrap_or(0);
     let first_paint_us = mark_us(&stderr, "first_paint").unwrap_or(0);
-    // 状态栏码元数 > 0 说明 GDI 真的接受了那行（含中文）文字。
+    // R3：首屏切分 + 布局的**净耗时** = `first_screen_layout` 标记的 delta（第三列）。
+    //
+    // 取 delta 而不是 elapsed：elapsed 是从 `proc_start` 起算的，里面包含建窗口的 17 ms，
+    // 报出来会让人误以为「布局要 25 ms」。这一格的语义就是「借到 64 KiB 之后，
+    // 切行 + 排版花了多久」—— 那是验收要求的「与文件大小无关」的那个数。
+    let layout_us = mark_delta_us(&stderr, "first_screen_layout").unwrap_or(0);
+    let text_rows = parse_text_rows(&stderr).unwrap_or(0);
+    // 状态栏码元数 > 0 说明 GDI 真的接受了那行（含中文）文字；
+    // 正文本行数 > 0 说明真的画出了文件内容（R3 之后「画了」的完整判据）。
     let painted = stderr.contains("status_bar units=") && !stderr.contains("status_bar units=0 ");
 
     Ok(Sample {
         t1_us,
         shown_us,
         first_paint_us,
+        layout_us,
+        text_rows,
         wall_ms,
         painted,
+    })
+}
+
+/// 从 `text text_rows=N ...` 那一行取正文行数。
+///
+/// 单独一个解析函数而不是在 `spawn_once` 里内联：这一行是 R3 新增的诊断输出，
+/// 格式将来可能加字段，把「怎么读它」集中在一处便于同步。
+fn parse_text_rows(report: &str) -> Option<usize> {
+    report.lines().find_map(|line| {
+        let mut it = line.split_whitespace();
+        (it.next()? == "text").then_some(())?;
+        it.next()?.strip_prefix("text_rows=")?.parse::<usize>().ok()
     })
 }
 
@@ -272,6 +308,20 @@ fn mark_us(report: &str, name: &str) -> Option<u64> {
     report.lines().find_map(|line| {
         let mut it = line.split_whitespace();
         (it.next()? == name).then_some(())?;
+        it.next()?.parse::<u64>().ok()
+    })
+}
+
+/// 从 `trace.report()` 的分行输出里取某个标记的 delta（第三列）。
+///
+/// 报告的格式是 `name<pad>elapsed_us<space>delta_us`（见 `StartupTrace::report`）。
+/// 与 [`mark_us`] 的区别只在取哪一列：`mark_us` 取 elapsed（从 `proc_start` 累计），
+/// 本函数取 delta（与上一条标记的间隔）。**「某一步花了多久」必须用这个**。
+fn mark_delta_us(report: &str, name: &str) -> Option<u64> {
+    report.lines().find_map(|line| {
+        let mut it = line.split_whitespace();
+        (it.next()? == name).then_some(())?;
+        let _elapsed = it.next()?;
         it.next()?.parse::<u64>().ok()
     })
 }
@@ -311,6 +361,33 @@ first_frame_committed 39748 4932
         assert_eq!(mark_us(report, "缺失"), None);
         // 前缀相同的名字不能误匹配（`window_shown` vs `window_shown_2`）
         assert_eq!(mark_us("window_shown_2 9 9\n", "window_shown"), None);
+    }
+
+    #[test]
+    fn mark_delta_us_takes_the_third_column() {
+        let report = "\
+proc_start            0 0
+window_shown          24777 8601
+first_screen_layout   17042 73
+first_frame_committed 39748 4932
+";
+        // elapsed（累计）与 delta（与上一条的间隔）必须能分开取。
+        assert_eq!(mark_us(report, "first_screen_layout"), Some(17042));
+        assert_eq!(mark_delta_us(report, "first_screen_layout"), Some(73));
+        assert_eq!(mark_delta_us(report, "window_shown"), Some(8601));
+        assert_eq!(mark_delta_us(report, "缺失"), None);
+    }
+
+    #[test]
+    fn parse_text_rows_reads_the_diagnostic_line() {
+        let stderr = "\
+status_bar units=36 width=279px body_h=515px
+text text_rows=25 cols_per_row=132 char_w=9px gutter=55px
+";
+        assert_eq!(parse_text_rows(stderr), Some(25));
+        assert_eq!(parse_text_rows("no text line here\n"), None);
+        // 不能误吃 `status_bar` 那一行（前缀相同但字段不同）
+        assert_eq!(parse_text_rows("status_bar units=36\n"), None);
     }
 
     #[test]

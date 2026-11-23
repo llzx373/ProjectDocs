@@ -1,168 +1,176 @@
-//! 首帧绘制 —— **R3 只会改这一个文件**。
+//! 首帧与重绘：**真的把文件内容画到屏幕上**（R3）。
 //!
-//! R2 的交付物是「窗口 + 一帧」，不是「编辑器」。所以这里刻意把两处将来一定会被替换的
-//! 文字集中在一个函数里（[`draw_frame`]）：
+//! # 绘制路径（与 `research/gui-mode/GDI-ASSESSMENT.md` 的结论一一对应）
 //!
-//! | 区域 | R2 内容 | R3 接管后 |
+//! | 步骤 | 用什么 | 依据 |
 //! |---|---|---|
-//! | 正文区 | 一行自检文字 `首屏已就绪（渲染层待 R3）` | 真正的行渲染（`ExtTextOutW` 逐行 + 脏矩形） |
-//! | 状态栏 | `<文件名> — <字节数> 字节 · <档位> · T1 <x> ms` | 同格式，数字改为活值（光标位置、行数……） |
+//! | 整片背景 | `FillRect`（正文 1 次 + 行号槽 1 次 + 状态栏 1 次） | §3.2「整片 1280×800 覆盖 1.26 ms」 |
+//! | 逐行正文 | **`ExtTextOutW`**，一行一次调用 | §3.2「200 行逐行 `ExtTextOutW` 16.76 ms」 vs「`DrawText` 多行 25.67 ms」—— **滚动重绘用 `ExtTextOutW`，不要用 `DrawText`** |
+//! | 行号 | 同一套 `ExtTextOutW`，换一次字体、改一次颜色 | 行号字号略小，字体只 `SelectObject` 一次 |
+//! | 光标 | `FillRect` 一个 2 px 宽的竖条 | 只读阶段的静态光标，不处理输入（R5） |
 //!
-//! 其余一切（窗口过程、消息循环、启动顺序、T1 打点）都在 `app.rs` / `platform`，
-//! R3 不需要碰。
+//! **为什么不用 `DrawText`**：GDI 评估 §3.2 实测 `DrawText` 走更完整的 Uniscribe 分析流程，
+//! 200 行成本 25.67 ms，比逐行 `ExtTextOutW` 的 16.76 ms 慢 53%。更关键的是 `DrawText`
+//! 会做自己的换行与对齐，而我们**已经**在 `crates/text` 里排好版了（列宽、Tab、CJK 宽度都算过）
+//! —— 再让它排一遍等于把同一件事做两次，还可能不一致。
 //!
-//! # 为什么状态栏用 `ExtTextOutW` 而正文自检也用 `ExtTextOutW`
+//! # 字体与中文回退：**复用 R2 已验证的结论，不重新发明**
 //!
-//! `research/gui-mode/GDI-ASSESSMENT.md` §3.2 实测：`DrawTextW` 单行 39 字首次绘制
-//! 7.91 ms，而 `GetTextExtentPoint32W` 探宽只要 0.17 ms；`DrawTextW` 走的是更完整的
-//! Uniscribe 分析流程。首帧只有两行字，两者差异不大，但**统一用 `ExtTextOutW`** 有两个
-//! 好处：① 不引入第二条文字路径，R3 不必再决定「滚动时该用哪个」；② 顺势拿到
-//! 「逐字宽度」，可以据此判断中文有没有被画成豆腐块（见 [`FrameStats`]）。
+//! - `Consolas`，`CreateFontIndirectW` 按名创建（实测 0.02 ms，§3.1；不枚举系统字体，
+//!   SPEC §7.1）。
+//! - **中文回退交给 GDI**：`lfCharSet = DEFAULT_CHARSET` + `ExtTextOutW`，GDI 的 font linking
+//!   （注册表里的视觉兼容族链）与 font fallback 会把汉字落到雅黑。R2 的窗口已实测证明这条路
+//!   在本机可用；GDI 评估 §4.1（`data/coverage/gdi.png`）还证明它连彩色 emoji 都能画。
+//!   所以本阶段**不做任何显式的字体回退逻辑**——那是 [LEFTOVERS.md](../../../research/gui-mode/LEFTOVERS.md)
+//!   Q5 里「纯 Rust 文本栈」（fontique + 按 script 调 `set_fallbacks`）才需要操心的事，
+//!   属于 T2+ 的备选路线。
 //!
-//! # 字体
+//! # 颜色（深色主题，取自 VS Code Dark+）
 //!
-//! 两个字体对象，都按名字创建，**不枚举**（SPEC §7.1）：
+//! | 区域 | 颜色 | `COLORREF` |
+//! |---|---|---|
+//! | 背景 | `#1E1E1E` | `0x001E1E1E` |
+//! | 前景 | `#D4D4D4` | `0x00D4D4D4` |
+//! | 行号 | `#858585` | `0x00858585` |
+//! | 当前行高亮带 | `#282828` | `0x00282828` |
+//! | 状态栏底 | `#007ACC` | `0x00CC7A00` |
 //!
-//! - 正文：`"Consolas"`，等宽首选。GDI 的 `CreateFontIndirectW` 只是登记请求，
-//!   真正解析延迟到第一次绘制（实测 0.02 ms，GDI-ASSESSMENT §3.1）。
-//! - 状态栏：`"Microsoft YaHei UI"`，因为这一行**含中文**。Consolas 没有汉字，
-//!   走系统回退能画出来但字形与西文不同宽、基线也不一致；显式给中文字体更稳。
-//!   两者都是「按名字请求」，找不到时 GDI 自己回退到系统默认，不会失败。
+//! **`COLORREF` 是 `0x00BBGGRR`，不是 RGB。** `#007ACC` 的 R=00 G=7A B=CC，写进 `COLORREF`
+//! 就是 `0x00CC7A00`。这一条写错会让状态栏变成橙色，是很常见的坑（单测钉住了它）。
 
-use windows::Win32::Foundation::RECT;
-use windows::Win32::Foundation::SIZE;
+use windows::Win32::Foundation::{COLORREF, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::{
-    CreateFontIndirectW, CreateSolidBrush, DeleteObject, DrawTextW, ExtTextOutW, FillRect,
+    CreateFontIndirectW, CreateSolidBrush, DeleteObject, ExtTextOutW, FillRect,
     GetTextExtentPoint32W, GetTextMetricsW, SelectObject, SetBkMode, SetTextColor, HDC, HGDIOBJ,
     LOGFONTW, TEXTMETRICW, TRANSPARENT,
 };
 
-/// 正文区背景（深色，与状态栏区分开）。
-const BG_COLOR: u32 = 0x001A_1412;
-/// 状态栏背景（比正文略亮，形成一条分隔）。
-const STATUS_BG_COLOR: u32 = 0x0026_2220;
-/// 正文文字色。
-const FG_COLOR: u32 = 0x00E8_E0D8;
-/// 状态栏文字色。
-const STATUS_FG_COLOR: u32 = 0x00C8_C0B4;
+use projectdocs_text::RenderedRow;
 
-/// 正文区自检文字。**R3 会删掉它**（连同正文区的纯色填充）。
-pub const BODY_PLACEHOLDER: &str = "首屏已就绪（渲染层待 R3）";
-// 字体名与行高放在一处，方便 R3 直接改成 DPI 相关值而不必翻文件。
+// ── 颜色（COLORREF = 0x00BBGGRR）────────────────────────────────────────
+/// 正文背景 `#1E1E1E`。
+const BG: u32 = 0x001E_1E1E;
+/// 正文前景 `#D4D4D4`。
+const FG: u32 = 0x00D4_D4D4;
+/// 行号 `#858585`。
+const GUTTER_FG: u32 = 0x0085_8585;
+/// 行号槽背景（比正文略深，形成一条视觉分隔）。
+const GUTTER_BG: u32 = 0x0015_1515;
+/// 当前行高亮带 `#282828`。
+///
+/// 它比背景 `#1E1E1E` 只亮一点点（VS Code 就是这么做的）。但在**首帧次像素级**的对比里
+/// 那个差别太弱，肉眼几乎看不出「当前行是哪一行」。所以另加一个 `CURRENT_LINE_EDGE`：
+/// 在行首画一条 1 px 的竖线，作为「光标在这里」的可见锚点。
+const CURRENT_LINE_BG: u32 = 0x0028_2828;
+/// 当前行的行首竖线（比行号色更亮，作为光标位置的可视锚点）。
+const CURRENT_LINE_EDGE: u32 = 0x0055_5555;
+/// 状态栏底 `#007ACC`（R=00 G=7A B=CC → `COLORREF` 0x00CC7A00）。
+const STATUS_BG: u32 = 0x00CC_7A00;
+/// 状态栏文字 `#FFFFFF`。
+const STATUS_FG: u32 = 0x00FF_FFFF;
+/// 光标颜色（白）。
+const CARET_FG: u32 = 0x00FF_FFFF;
+
+// ── 度量 ───────────────────────────────────────────────────────────────
 /// 正文字体名（等宽首选）。
 const BODY_FACE: &str = "Consolas";
-/// 状态栏字体名（必须覆盖中文，否则汉字靠系统回退，字宽与基线会跳）。
+/// 状态栏字体名（必须自己覆盖中文）。
 const STATUS_FACE: &str = "Microsoft YaHei UI";
-/// 正文行高（逻辑像素，96 DPI 下）。
-const BODY_LINE_HEIGHT: i32 = 20;
-/// 状态栏高度（逻辑像素）。
-///
-/// 28 是最初的值，实测**装不下汉字**：`Microsoft YaHei UI` 15 px 的外框高度
-/// （`tmHeight = tmAscent + tmDescent`）约 20 px，汉字还首尾都贴着 em 框，
-/// 28 px 的栏扣掉居中留白后字形下伸部会被窗框裁掉（截图里能看到字的底部被切平）。
-/// 34 px 给汉字留出上下各 ~7 px 的呼吸空间；这个高度与 VS Code / Sublime 的状态栏
-/// 同量级，不显突兀。
-const STATUS_BAR_HEIGHT: i32 = 34;
-/// 状态栏字号（逻辑像素高）。
-const STATUS_FONT_HEIGHT: i32 = 15;
-/// 兜底 ascent（`GetTextMetricsW` 不可用时才用）。
-///
-/// 早期版本直接拿经验常量当基线，把字画到了栏外；现在基线以 `GetTextMetricsW`
-/// 的真实度量为准，这两个常量只是「拿不到度量时别崩」的退路。
-const STATUS_ASCENT: i32 = 14;
-/// 兜底 descent（同上）。
-const STATUS_DESCENT: i32 = 6;
+/// 正文行高（逻辑像素，96 DPI）。
+pub const LINE_HEIGHT: i32 = 20;
+/// 正文字号：**负值**表示「字面高度」而非「单元格高度」。正值会被 GDI 解释成单元格总高
+/// （含行距），它会挑一个更小的字号来凑 —— 请求 15 px 画出 ~13 px 的字。
+const BODY_FONT_HEIGHT: i32 = -15;
+/// 行号字号（略小，视觉上不喧宾夺主）。
+const GUTTER_FONT_HEIGHT: i32 = -13;
+/// 状态栏高度（R2 实测：34 px 才装得下汉字，见 R2 的 `STATUS_BAR_HEIGHT` 注释）。
+pub const STATUS_BAR_HEIGHT: i32 = 34;
+/// 状态栏字号。
+const STATUS_FONT_HEIGHT: i32 = -15;
+/// 行号槽最少宽度（需求给的是「5 列宽」，按 8 px/列折算）。
+const GUTTER_MIN_WIDTH: i32 = 5 * 8;
+/// 行号槽右侧内边距。
+const GUTTER_PADDING: i32 = 10;
+/// 正文区左侧内边距（行号槽之后）。
+const TEXT_LEFT_PAD: i32 = 6;
+/// 正文区顶部内边距。
+const TEXT_TOP_PAD: i32 = 4;
+/// 光标宽度（像素）。
+const CARET_WIDTH: i32 = 2;
+/// ASCII 字符宽度兜底值（拿不到字体度量时才用）。
+const FALLBACK_CHAR_W: i32 = 8;
 
-/// 一帧绘制完成后回报的事实。
-///
-/// 存在的理由：首帧里「中文有没有画成豆腐块」不能靠肉眼看日志，必须有一个**可断言**的量。
-/// [`FrameStats::status_units`] 就是状态栏文字在 GDI 里的**码元数**（`WM_GETTEXT` 口径）：
-/// 如果汉字被逐字节或按无效字符处理，这个数会小于我们期望的 UTF-16 码元数。
-/// [`FrameStats::status_width_px`] 则给出真实像素宽度 —— 0 或极小值说明 GDI 根本没解析出字形。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// 一帧的布局事实（首帧与每次重绘都返回，供断言与诊断）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FrameStats {
-    /// 状态栏文字在 GDI 里被接受的码元数（UTF-16 code units）。
+    /// 画出来的正文行数。
+    pub text_rows: usize,
+    /// 状态栏文字在 GDI 里被接受的码元数（R2 的「中文不是豆腐块」断言，保留）。
     pub status_units: u32,
-    /// 状态栏文字的像素宽度（`ExtTextOutW` 后取值，用于判定字形是否真的被解析）。
+    /// 状态栏文字的像素宽度。
     pub status_width_px: i32,
     /// 正文区高度（像素）。
     pub body_height: i32,
-    /// 是否真的画到了窗口上（`FillRect` 成功）。
-    pub filled: bool,
-    /// 状态栏文字基线的 y（客户区坐标）。
-    ///
-    /// 把它报出来是为了让「文字有没有落在状态栏里」变成可断言的事实，而不是靠截图肉眼判断：
-    /// 断言 `baseline > body_height && baseline < body_height + status_height` 即可。
-    pub status_baseline_y: i32,
     /// 状态栏高度（像素）。
     pub status_bar_height: i32,
+    /// 状态栏文字基线的 y（客户区坐标）。
+    pub status_baseline_y: i32,
+    /// 行号槽宽度（像素）。
+    pub gutter_width: i32,
+    /// 单列的像素宽度（等宽字体的 `tmAveCharWidth`）。
+    pub char_width_px: i32,
+    /// 每行能显示多少列。
+    pub columns_per_row: u32,
+    /// 是否真的画到了窗口上。
+    pub filled: bool,
 }
 
-/// 绘制顺序里的一次失败：拿到 HDC / 建字体失败时**不 panic** ——
-/// 首帧画不出来应该是「窗口空着但进程活着」，而不是进程崩掉。
+/// 绘制失败的原因（**不 panic**：画不出来应当是「窗口空着但进程活着」）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DrawFault {
     /// `BeginPaint` 没给出 HDC。
     NoDc,
-    /// 字体或画刷创建失败。
+    /// GDI 资源创建失败。
     NoResource(&'static str),
     /// `FillRect` 失败。
     FillFailed,
 }
 
 /// 一帧要画什么。
-///
-/// 只含**已经格式化好**的字符串：`draw_frame` 在 `WM_PAINT` 里被调用，那里不能做
-/// 分配量不可控的事（例如再查一次文件元信息）。字符串由 `app.rs` 在首帧前拼好，
-/// 之后每次重绘复用同一份。
 pub struct Frame<'a> {
-    /// 状态栏那一行（已含文件名 / 字节数 / 档位 / T1）。
+    /// 状态栏那一行（已格式化好的 UTF-16）。
     pub status: &'a [u16],
-    /// 正文区自检文字。
-    pub body: &'a [u16],
+    /// 要画的行。
+    pub rows: &'a [RenderedRow],
+    /// 首屏第一个可见行的行号（行号槽显示它 + 1）。
+    pub top_line: u64,
+    /// 打开失败时的提示：画在正文区，替代文本内容。
+    pub message: Option<&'a [u16]>,
+    /// 光标所在列（0 基）。只读阶段恒为 0。
+    pub caret_col: u32,
+    /// 光标所在行（相对可见区，0 基）。
+    pub caret_row: u32,
 }
 
-/// 把 `&str` 转成 UTF-16（GDI 的 `W` 系列接口要的就是这个）。
-///
-/// 单独成函数而不是在绘制路径上 `encode_utf16().collect()`：转换只发生一次
-/// （首帧前），之后每帧只是借一份现成的 `Vec<u16>`。
-pub fn to_wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().collect()
-}
-
-/// 字体对象。持有一个 `HFONT`，超出作用域时删除。
+/// 字体对象（`Drop` 时删除）。
 struct Font(HGDIOBJ);
 
 impl Font {
-    /// 按名字 + 逻辑像素高创建字体。
-    ///
-    /// `face` 走 `lfFaceName`（最多 32 个 UTF-16 码元，含结尾 NUL）。
-    /// 字符集用 `DEFAULT_CHARSET` —— 这正好是「系统默认 + 按内容回退」的语义：
-    /// `CONSOLAS` 遇到汉字时由 GDI 的字体链接（font linking）补齐，
-    /// 而 `Microsoft YaHei UI` 自己就有汉字。
-    fn new(face: &str, height: i32) -> Option<Self> {
+    fn new(face: &str, height: i32, fixed_pitch: bool) -> Option<Self> {
         let mut lf = LOGFONTW {
             lfHeight: height,
             lfWidth: 0,
-            lfEscapement: 0,
-            lfOrientation: 0,
             lfWeight: 400, // FW_NORMAL
-            lfItalic: 0,
-            lfUnderline: 0,
-            lfStrikeOut: 0,
             lfCharSet: windows::Win32::Graphics::Gdi::DEFAULT_CHARSET,
-            lfOutPrecision: Default::default(),
-            lfClipPrecision: Default::default(),
-            lfQuality: Default::default(),
-            // FF_DONTCARE | FIXED_PITCH：等宽优先但不强制（状态栏用的是比例字体）。
-            lfPitchAndFamily: 0x01,
+            // FF_MODERN 0x30 = 等宽族；与字体名一起给 GDI 一个更强的提示。
+            lfPitchAndFamily: if fixed_pitch { 0x30 } else { 0x00 },
             lfFaceName: [0; 32],
+            ..Default::default()
         };
-        // 复制名字，截断到 31 个码元（32 里留一个 NUL）。
         for (dst, src) in lf.lfFaceName.iter_mut().zip(face.encode_utf16().take(31)) {
             *dst = src;
         }
-        // SAFETY: lf 是有效的栈上结构；CreateFontIndirectW 只读它。
+        // SAFETY: lf 是有效的栈上结构，CreateFontIndirectW 只读它。
         let h = unsafe { CreateFontIndirectW(&lf) };
         if h.0.is_null() {
             None
@@ -174,20 +182,20 @@ impl Font {
 
 impl Drop for Font {
     fn drop(&mut self) {
-        // SAFETY: 句柄由 CreateFontIndirectW 创建、且只在这里删除一次。
+        // SAFETY: 句柄由 CreateFontIndirectW 创建，只在这里删除一次。
         unsafe {
             let _ = DeleteObject(self.0);
         }
     }
 }
 
-/// 画刷对象。
+/// 画刷对象（`Drop` 时删除）。
 struct Brush(HGDIOBJ);
 
 impl Brush {
     fn solid(color: u32) -> Option<Self> {
         // SAFETY: CreateSolidBrush 无前置条件。
-        let h = unsafe { CreateSolidBrush(windows::Win32::Foundation::COLORREF(color)) };
+        let h = unsafe { CreateSolidBrush(COLORREF(color)) };
         if h.0.is_null() {
             None
         } else {
@@ -205,13 +213,109 @@ impl Drop for Brush {
     }
 }
 
-/// 在 `hdc` 上画一帧：纯色背景 + 正文自检文字 + 底部状态栏。
+/// 一帧里所有 GDI 资源的持有者。字段顺序即析构顺序，但 GDI 对象与 HDC 无关，
+/// 所以顺序不影响正确性。
+struct Resources {
+    bg: Brush,
+    gutter_bg: Brush,
+    current_bg: Brush,
+    current_edge: Brush,
+    status_bg: Brush,
+    caret: Brush,
+    body_font: Font,
+    gutter_font: Font,
+    status_font: Font,
+}
+
+impl Resources {
+    fn new() -> Result<Self, DrawFault> {
+        Ok(Self {
+            bg: Brush::solid(BG).ok_or(DrawFault::NoResource("CreateSolidBrush(bg)"))?,
+            gutter_bg: Brush::solid(GUTTER_BG)
+                .ok_or(DrawFault::NoResource("CreateSolidBrush(gutter)"))?,
+            current_bg: Brush::solid(CURRENT_LINE_BG)
+                .ok_or(DrawFault::NoResource("CreateSolidBrush(current_line)"))?,
+            current_edge: Brush::solid(CURRENT_LINE_EDGE)
+                .ok_or(DrawFault::NoResource("CreateSolidBrush(current_edge)"))?,
+            status_bg: Brush::solid(STATUS_BG)
+                .ok_or(DrawFault::NoResource("CreateSolidBrush(status)"))?,
+            caret: Brush::solid(CARET_FG)
+                .ok_or(DrawFault::NoResource("CreateSolidBrush(caret)"))?,
+            body_font: Font::new(BODY_FACE, BODY_FONT_HEIGHT, true)
+                .ok_or(DrawFault::NoResource("CreateFontIndirectW(body)"))?,
+            gutter_font: Font::new(BODY_FACE, GUTTER_FONT_HEIGHT, true)
+                .ok_or(DrawFault::NoResource("CreateFontIndirectW(gutter)"))?,
+            status_font: Font::new(STATUS_FACE, STATUS_FONT_HEIGHT, false)
+                .ok_or(DrawFault::NoResource("CreateFontIndirectW(status)"))?,
+        })
+    }
+}
+
+/// 从正文字体度量出来的几何。算一次、整帧共用。
+#[derive(Debug, Clone, Copy)]
+struct Geometry {
+    /// 单列宽度（px）。
+    char_w: i32,
+    /// 行高（px）。
+    row_h: i32,
+    /// 单元格顶部到基线的距离。
+    baseline_off: i32,
+    /// 行号槽宽度（px）。
+    gutter_w: i32,
+    /// 正文文字起始 x。
+    text_x: i32,
+    /// 每行能放多少列。
+    columns_per_row: u32,
+}
+
+impl Geometry {
+    fn measure(hdc: HDC, width: i32, rows_drawn: usize, top_line: u64) -> Self {
+        // SAFETY: hdc 由调用方保证有效（在 BeginPaint/EndPaint 之间）。
+        let mut tm = TEXTMETRICW::default();
+        let ok = unsafe { GetTextMetricsW(hdc, &mut tm) }.as_bool();
+        let char_w = if ok && tm.tmAveCharWidth > 0 {
+            tm.tmAveCharWidth
+        } else {
+            FALLBACK_CHAR_W
+        };
+        let line_h = if ok && tm.tmHeight > 0 {
+            tm.tmHeight
+        } else {
+            LINE_HEIGHT
+        };
+        let row_h = LINE_HEIGHT.max(line_h);
+        let baseline_off = if ok {
+            // 单元格内垂直居中：把 (row_h - line_h) 的一半放到上面。
+            (row_h - line_h) / 2 + tm.tmAscent
+        } else {
+            row_h - 5
+        };
+        let last = top_line + rows_drawn.saturating_sub(1) as u64;
+        let digits = digit_count(last.saturating_add(1)).max(5) as i32;
+        let gutter_w = (digits * char_w + GUTTER_PADDING).max(GUTTER_MIN_WIDTH);
+        let text_x = gutter_w + TEXT_LEFT_PAD;
+        let columns_per_row = ((width - text_x).max(0) / char_w.max(1)) as u32;
+        Self {
+            char_w,
+            row_h,
+            baseline_off,
+            gutter_w,
+            text_x,
+            columns_per_row,
+        }
+    }
+}
+
+/// 用一把画刷填一个矩形。
+fn fill(hdc: HDC, brush: &Brush, r: RECT) -> bool {
+    // SAFETY: hdc 由调用方保证在 BeginPaint/EndPaint 之间；r 是栈上结构。
+    unsafe { FillRect(hdc, &r, windows::Win32::Graphics::Gdi::HBRUSH(brush.0 .0)) != 0 }
+}
+
+/// 画一帧。
 ///
-/// `width` / `height` 是**客户区**尺寸（`WM_SIZE` / `GetClientRect` 给的），
-/// 不是窗口尺寸 —— 两者差一圈边框，用错了状态栏会跑到客户区外面。
-///
-/// 调用约定：必须在 `BeginPaint` / `EndPaint` 之间调用。函数自身不碰
-/// 失效区域（那是 `EndPaint` 的职责），所以「画完但没 `EndPaint`」会导致忙刷。
+/// `width`/`height` 是**客户区**尺寸（不是窗口尺寸 —— 两者差一圈边框，用错状态栏会跑到
+/// 客户区外）。必须在 `BeginPaint`/`EndPaint` 之间调用。
 pub fn draw_frame(
     hdc: HDC,
     width: i32,
@@ -221,175 +325,288 @@ pub fn draw_frame(
     if hdc.0.is_null() {
         return Err(DrawFault::NoDc);
     }
-
     let w = width.max(1);
     let h = height.max(1);
-    // 窗口被缩得比状态栏还矮时，状态栏吃掉全部高度、正文区为 0。
     let status_h = STATUS_BAR_HEIGHT.min(h);
     let body_h = h - status_h;
 
-    let bg = Brush::solid(BG_COLOR).ok_or(DrawFault::NoResource("CreateSolidBrush"))?;
-    let status_bg =
-        Brush::solid(STATUS_BG_COLOR).ok_or(DrawFault::NoResource("CreateSolidBrush"))?;
-    let body_font = Font::new(BODY_FACE, BODY_LINE_HEIGHT)
-        .ok_or(DrawFault::NoResource("CreateFontIndirectW"))?;
-    let status_font = Font::new(STATUS_FACE, STATUS_FONT_HEIGHT)
-        .ok_or(DrawFault::NoResource("CreateFontIndirectW"))?;
+    let res = Resources::new()?;
 
-    // ── 1) 两块纯色背景 ────────────────────────────────────────────────
-    // 先铺满整个客户区，再单独铺状态栏：一次 FillRect 覆盖全屏（1280×800 实测
-    // 1.26 ms，GDI-ASSESSMENT §3.2），比「正文一块 + 状态栏一块」少一次着色器设置。
-    let full = RECT {
-        left: 0,
-        top: 0,
-        right: w,
-        bottom: h,
-    };
-    // SAFETY: hdc 有效（调用方保证在 BeginPaint/EndPaint 之间），rect 是栈上结构。
-    let filled = unsafe { FillRect(hdc, &full, windows::Win32::Graphics::Gdi::HBRUSH(bg.0 .0)) };
-    if filled == 0 {
-        return Err(DrawFault::FillFailed);
-    }
-    if body_h > 0 {
-        let bar = RECT {
+    // ── 1) 整片背景（一次 FillRect 覆盖客户区）────────────────────────
+    if !fill(
+        hdc,
+        &res.bg,
+        RECT {
             left: 0,
-            top: body_h,
+            top: 0,
             right: w,
             bottom: h,
-        };
-        // SAFETY: 同上。
-        unsafe {
-            FillRect(
+        },
+    ) {
+        return Err(DrawFault::FillFailed);
+    }
+
+    let mut stats = FrameStats {
+        body_height: body_h,
+        status_bar_height: status_h,
+        filled: true,
+        ..Default::default()
+    };
+
+    // SAFETY: 所有 GDI 调用都在同一个有效 HDC 上；每个 `SelectObject` 的旧对象都会被选回。
+    unsafe {
+        let _ = SetBkMode(hdc, TRANSPARENT);
+
+        if body_h > 0 {
+            let geo = Geometry::measure(hdc, w, frame.rows.len(), frame.top_line);
+            stats.gutter_width = geo.gutter_w;
+            stats.char_width_px = geo.char_w;
+            stats.columns_per_row = geo.columns_per_row;
+
+            // 行号槽底色（全高的一条竖带）。
+            let _ = fill(
                 hdc,
-                &bar,
-                windows::Win32::Graphics::Gdi::HBRUSH(status_bg.0 .0),
+                &res.gutter_bg,
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: geo.gutter_w,
+                    bottom: body_h,
+                },
             );
+
+            let old_body = SelectObject(hdc, res.body_font.0);
+
+            if let Some(msg) = frame.message {
+                // 打开失败：正文区只画一行提示，不画行号、不画光标。
+                let _ = SetTextColor(hdc, COLORREF(FG));
+                let _ = ExtTextOutW(
+                    hdc,
+                    geo.text_x,
+                    TEXT_TOP_PAD + geo.baseline_off,
+                    Default::default(),
+                    None,
+                    windows::core::PCWSTR(msg.as_ptr()),
+                    msg.len() as u32,
+                    None,
+                );
+                SelectObject(hdc, old_body);
+            } else {
+                let max_rows = ((body_h - TEXT_TOP_PAD) / geo.row_h).max(0) as usize;
+                let draw_n = frame.rows.len().min(max_rows);
+                stats.text_rows = draw_n;
+
+                // 当前行高亮带（先画带子，再画字，否则字会被盖掉）。
+                if (frame.caret_row as usize) < draw_n {
+                    let y = TEXT_TOP_PAD + frame.caret_row as i32 * geo.row_h;
+                    let _ = fill(
+                        hdc,
+                        &res.current_bg,
+                        RECT {
+                            left: geo.gutter_w,
+                            top: y,
+                            right: w,
+                            bottom: (y + geo.row_h).min(body_h),
+                        },
+                    );
+                }
+
+                // ── 正文：逐行 ExtTextOutW（GDI 评估 §3.2 的结论）──────────
+                let _ = SetTextColor(hdc, COLORREF(FG));
+                for (i, row) in frame.rows.iter().take(draw_n).enumerate() {
+                    if row.line.units.is_empty() {
+                        continue; // 空行没有要画的字形；跳过这次调用能省一点
+                    }
+                    let y = TEXT_TOP_PAD + i as i32 * geo.row_h + geo.baseline_off;
+                    // `c` 是**码元数**（UTF-16），不是字节数；传字节数会把中文截半。
+                    let _ = ExtTextOutW(
+                        hdc,
+                        geo.text_x,
+                        y,
+                        Default::default(),
+                        None,
+                        windows::core::PCWSTR(row.line.units.as_ptr()),
+                        row.line.units.len() as u32,
+                        None,
+                    );
+                }
+
+                // ── 行号：换一次字体，整列画完再换回 ──────────────────────
+                // 与正文分开两轮，是为了让正文那轮每行只有 1 次调用、0 次状态切换。
+                //
+                // 右对齐的偏移**用算术算**，不调 `GetTextExtentPoint32W`：行号字体是等宽的，
+                // 每个数字的宽度都是 `tmAveCharWidth`，所以「N 位数」的宽度就是
+                // `N * char_w`。这样省掉的是**每行一次** GDI 调用（25 行就是 25 次），
+                // 而结果完全相同 —— 前提是字体确实等宽，所以 `Font::new` 里给了 FF_MODERN。
+                let old_gutter = SelectObject(hdc, res.gutter_font.0);
+                let _ = SetTextColor(hdc, COLORREF(GUTTER_FG));
+                for (i, row) in frame.rows.iter().take(draw_n).enumerate() {
+                    let label = (row.line_no + 1).to_string();
+                    let wide: Vec<u16> = label.encode_utf16().collect();
+                    let tw = geo.char_w * wide.len() as i32;
+                    // 右对齐：终点固定在 `gutter_w - GUTTER_PADDING`。
+                    let y = TEXT_TOP_PAD + i as i32 * geo.row_h + geo.baseline_off;
+                    let _ = ExtTextOutW(
+                        hdc,
+                        geo.gutter_w - GUTTER_PADDING - tw,
+                        y,
+                        Default::default(),
+                        None,
+                        windows::core::PCWSTR(wide.as_ptr()),
+                        wide.len() as u32,
+                        None,
+                    );
+                }
+                SelectObject(hdc, old_gutter);
+
+                // ── 静态光标：2 px 竖条，位于 (caret_row, caret_col) ───────
+                //
+                // 它画在**字之前**的位置上（col 0 就是第一个字符的左边），所以会和第一个
+                // 字形重叠 —— 这是所有编辑器的正常行为（光标压在字符左缘）。
+                // 为了在深色底上看得见，光标用白色实心条；当前行另有一条 `#555` 的行首
+                // 竖线（`CURRENT_LINE_EDGE`）作为更柔和的锚点。
+                if (frame.caret_row as usize) < draw_n {
+                    let cy = TEXT_TOP_PAD + frame.caret_row as i32 * geo.row_h;
+                    // 行首竖线（贴着行号槽右缘，与正文左缘对齐）。
+                    let _ = fill(
+                        hdc,
+                        &res.current_edge,
+                        RECT {
+                            left: geo.gutter_w,
+                            top: cy,
+                            right: geo.gutter_w + 2,
+                            bottom: (cy + geo.row_h).min(body_h),
+                        },
+                    );
+                    let cx = geo.text_x + frame.caret_col as i32 * geo.char_w;
+                    let _ = fill(
+                        hdc,
+                        &res.caret,
+                        RECT {
+                            left: cx,
+                            top: cy + 1,
+                            right: (cx + CARET_WIDTH).min(w),
+                            bottom: (cy + geo.row_h - 1).min(body_h),
+                        },
+                    );
+                }
+                SelectObject(hdc, old_body);
+            }
+        }
+
+        // ── 状态栏 ────────────────────────────────────────────────────
+        if status_h > 0 {
+            let _ = fill(
+                hdc,
+                &res.status_bg,
+                RECT {
+                    left: 0,
+                    top: body_h,
+                    right: w,
+                    bottom: h,
+                },
+            );
+            let old = SelectObject(hdc, res.status_font.0);
+            let _ = SetTextColor(hdc, COLORREF(STATUS_FG));
+            // 基线用字体自己的度量（R2 的教训：经验常量会把字画到栏外）。
+            //
+            // 这里与 R2 有一处**修正**：R2 的做法是「居中后再上抬 2 px」，但 34 px 栏配
+            // 15 px 字时，`(34 + ascent - descent) / 2` 得到的基线离底边太近，汉字的
+            // 下伸部会被状态栏下边界切掉（R3 截图复现了这一点）。
+            //
+            // 正确做法：文字的**视觉中心**是 `baseline - (ascent - descent)/2`，让它等于
+            // 栏目中心 `body_h + status_h/2`，解出
+            //   `baseline = body_h + status_h/2 + (ascent - descent)/2`
+            // 这一式子在 14 px 矮栏上也成立，在 34 px 栏上同样成立 —— 而 R2 的
+            // 「居中后再减 2 px」只是对某个特定栏高凑出来的常数，换个栏高就失效。
+            //
+            // 实测（`PDC_DEBUG_VIEW=1`）：`Microsoft YaHei UI` 15 px 给出
+            // `tmAscent=16 / tmDescent=4`，34 px 栏 → 基线 538、字形底 542、栏底 549，
+            // 也就是**下留白只有 7 px、上留白 22 px**，肉眼看起来偏下。
+            // 原因：`tmAscent/tmDescent` 是**西文单元格**度量，而汉字字面比这个框更高、
+            // 更贴下沿。所以这里不用「视觉中心」公式，直接用 `tmHeight` 把**整个单元格**
+            // 在栏内垂直居中 —— 汉字就自然落在中间。
+            let mut tm = TEXTMETRICW::default();
+            let mut baseline = body_h + status_h / 2;
+            if GetTextMetricsW(hdc, &mut tm).as_bool() && tm.tmHeight > 0 {
+                // 单元格顶 = 栏顶 + (栏高 - 单元格高)/2；基线 = 单元格顶 + ascent。
+                baseline = body_h + (status_h - tm.tmHeight) / 2 + tm.tmAscent;
+            }
+            stats.status_baseline_y = baseline;
+            if std::env::var("PDC_DEBUG_VIEW").is_ok() {
+                eprintln!(
+                    "debug_status: body_h={body_h} status_h={status_h} ascent={} descent={} baseline={baseline} glyph_bottom={}",
+                    tm.tmAscent,
+                    tm.tmDescent,
+                    baseline + tm.tmDescent
+                );
+            }
+            if !frame.status.is_empty() {
+                let n = frame.status.len();
+                if ExtTextOutW(
+                    hdc,
+                    10,
+                    baseline,
+                    Default::default(),
+                    None,
+                    windows::core::PCWSTR(frame.status.as_ptr()),
+                    n as u32,
+                    None,
+                )
+                .as_bool()
+                {
+                    stats.status_units = n as u32;
+                }
+                let mut sz = SIZE::default();
+                if GetTextExtentPoint32W(hdc, frame.status, &mut sz).as_bool() {
+                    stats.status_width_px = sz.cx;
+                }
+            }
+            SelectObject(hdc, old);
         }
     }
 
-    // SAFETY: 下面全部在同一个 HDC 上做「选中对象 → 绘制 → 恢复」，
-    // 每个 SelectObject 的旧对象都在作用域结束时选回，避免泄漏到调用方。
-    let (status_units, status_width_px, status_baseline) = unsafe {
-        let _ = SetBkMode(hdc, TRANSPARENT);
-
-        // ── 2) 正文区自检文字（R3 替换）────────────────────────────────
-        let old = SelectObject(hdc, HGDIOBJ(body_font.0 .0));
-        let _ = SetTextColor(hdc, windows::Win32::Foundation::COLORREF(FG_COLOR));
-        if body_h > 0 && !frame.body.is_empty() {
-            // 用 DrawTextW 只是为了「自动垂直居中 + 不裁剪到 0 宽」的便利；
-            // 它每帧只有一行字，成本可忽略（正文逐行渲染是 R3 的事）。
-            let mut r = RECT {
-                left: 16,
-                top: 16,
-                right: w - 16,
-                bottom: body_h,
-            };
-            let _ = DrawTextW(
-                hdc,
-                // DrawTextW 要 `&mut [u16]`；DT_NOPREFIX 等标志下它不会写回，
-                // 但签名要求可变借用，所以这里复制到栈外的一个小缓冲。
-                &mut frame.body.to_vec(),
-                &mut r,
-                windows::Win32::Graphics::Gdi::DT_LEFT
-                    | windows::Win32::Graphics::Gdi::DT_SINGLELINE
-                    | windows::Win32::Graphics::Gdi::DT_TOP,
-            );
-        }
-        SelectObject(hdc, old);
-
-        // ── 3) 状态栏那一行 ────────────────────────────────────────────
-        let old = SelectObject(hdc, HGDIOBJ(status_font.0 .0));
-        let _ = SetTextColor(hdc, windows::Win32::Foundation::COLORREF(STATUS_FG_COLOR));
-        let mut units = 0u32;
-        let mut px_width = 0i32;
-        // 基线：把文字**在状态栏内垂直居中**，用**字体自己的度量**而不是猜常量。
-        //
-        // `ExtTextOutW` 的 y 是文字基线。字体的 ascent/descent 只有 `GetTextMetricsW`
-        // 说得准 —— 早期两个版本分别用了「栏高一半 + 12」和「栏高一半 + 字高*35%」
-        // 两个经验值，两次都把字画到了栏外（截图里只剩背景条 / 字被窗框裁掉）。
-        // 一次 `GetTextMetricsW` 是一次内存读，对首帧成本无影响（GDI-ASSESSMENT §3.2
-        // 实测同类查询 0.17 ms），换来的是「不等式成立」而不是「看起来大概对」。
-        let mut status_baseline = body_h + (status_h + STATUS_ASCENT - STATUS_DESCENT) / 2;
-        let mut ascent = STATUS_ASCENT;
-        let mut descent = STATUS_DESCENT;
-        if !frame.status.is_empty() {
-            let mut tm = TEXTMETRICW::default();
-            if GetTextMetricsW(hdc, &mut tm).as_bool() {
-                ascent = tm.tmAscent;
-                descent = tm.tmDescent;
-                // 居中后再上移 2 px：GDI 报告的 tmAscent/tmDescent 是**西文单元格**度量
-                // （15 px 请求实测 11/3），而汉字的字面比这个框更高、更贴下沿。
-                // 实测截图里汉字的底部会压到状态栏的下边界上，所以整体上抬 2 px，
-                // 让中文的上下留白看起来一致。
-                status_baseline = body_h + (status_h + tm.tmAscent - tm.tmDescent) / 2 - 2;
-            }
-        }
-        if std::env::var("PDC_DEBUG_VIEW").is_ok() {
-            eprintln!(
-                "debug_view: body_h={body_h} status_h={status_h} ascent={ascent} descent={descent} baseline={status_baseline} glyph_top={} glyph_bottom={}",
-                status_baseline - ascent,
-                status_baseline + descent
-            );
-        }
-        if status_h > 0 && !frame.status.is_empty() {
-            let x = 10;
-            // ExtTextOutW 的 `c` 是码元数：传 UTF-16 长度而非字节长度，
-            // 否则中文会被截成「前 n/2 个字符」。
-            let n = frame.status.len();
-            let ok = ExtTextOutW(
-                hdc,
-                x,
-                status_baseline,
-                Default::default(),
-                None,
-                windows::core::PCWSTR(frame.status.as_ptr()),
-                n as u32,
-                None,
-            );
-            if ok.as_bool() {
-                units = n as u32;
-            }
-            // 报告真实像素宽度：0 说明 GDI 没解析出任何字形（例如字体缺失且回退失败）。
-            let mut sz = SIZE::default();
-            if GetTextExtentPoint32W(hdc, frame.status, &mut sz).as_bool() {
-                px_width = sz.cx;
-            }
-        }
-        SelectObject(hdc, old);
-        (units, px_width, status_baseline)
-    };
-
-    Ok(FrameStats {
-        status_units,
-        status_width_px,
-        body_height: body_h,
-        filled: filled != 0,
-        status_baseline_y: status_baseline,
-        status_bar_height: status_h,
-    })
+    Ok(stats)
 }
 
-/// 拼状态栏那一行：`<文件名> — <字节数> 字节 · <档位> · T1 <x> ms`。
+/// 十进制位数（`0` → 1，`1000` → 4）。
+fn digit_count(mut n: u64) -> u32 {
+    if n == 0 {
+        return 1;
+    }
+    let mut d = 0;
+    while n > 0 {
+        d += 1;
+        n /= 10;
+    }
+    d
+}
+
+/// 把 `&str` 转成 UTF-16（GDI 的 `W` 系列接口要这个）。
+pub fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().collect()
+}
+
+/// 拼状态栏：`<文件名> — <字节数> 字节 · 行 <top+1> · T1 <x> ms`。
 ///
-/// 单独成函数是为了让它的格式能被单测钉住 —— 这是 R2 唯一的「用户可见契约」，
-/// R3 会替换数字来源但**不该改格式**（改了就要同步改测试）。
-pub fn status_text(file_name: &str, bytes: u64, tier: &str, t1_ms: u64) -> Vec<u16> {
+/// R2 的格式是 `<文件名> — <字节数> 字节 · <档位> · T1 <x> ms`；R3 把「档位」换成
+/// 「行 <top+1>」—— 首屏渲染之后，用户能看到的第一个有意义的数字是**现在看的是第几行**。
+/// 高亮档位是 R5 的事（§8.2 的档位在 R3 还没有实际含义）。
+pub fn status_text(file_name: &str, bytes: u64, top_line: u64, t1_ms: u64) -> Vec<u16> {
     let mut s = String::with_capacity(file_name.len() + 64);
     s.push_str(file_name);
     s.push_str(" — ");
     push_grouped(&mut s, bytes);
-    s.push_str(" 字节 · ");
-    s.push_str(tier);
+    s.push_str(" 字节 · 行 ");
+    s.push_str(&(top_line + 1).to_string());
     s.push_str(" · T1 ");
     s.push_str(&t1_ms.to_string());
     s.push_str(" ms");
     to_wide(&s)
 }
 
-/// 十进制分组（`1,073,741,824`）。
-///
-/// 手写而不用格式化宏：`{:,}` 的本地化行为依赖 locale，而状态栏必须是确定的格式
-/// （截图比对、日志 grep 都靠它）。
+/// 十进制分组（`1,073,741,824`）。手写而不用 `{:,}`：后者依赖 locale，
+/// 而状态栏必须是确定格式（截图比对、日志 grep 都靠它）。
 fn push_grouped(out: &mut String, value: u64) {
     let digits = value.to_string();
     let n = digits.len();
@@ -406,46 +623,75 @@ mod tests {
     use super::*;
 
     #[test]
-    fn to_wide_uses_utf16_units_not_bytes() {
-        // 「中文」两个汉字 = 2 个 UTF-16 码元（6 个 UTF-8 字节）。
-        // 这条断言是整个「中文不是豆腐块」链路上最容易出错的一环：
-        // 若某处按字节数算长度，汉字会被截断。
-        let w = to_wide("中文");
-        assert_eq!(w.len(), 2);
-        assert_eq!(w, vec![0x4E2D, 0x6587]);
-        assert_eq!(to_wide("abc"), "abc".encode_utf16().collect::<Vec<_>>());
-    }
-
-    #[test]
-    fn status_line_format_matches_spec() {
-        // 状态栏文本的格式约定（R3 会沿用同一格式，只把数字换成活值）：
-        //   <文件名> — <字节数> 字节 · <档位> · T1 <x> ms
-        // 注意字节数是**分组**的（1,073,741,824）—— 见下面的分组测试。
-        let line = status_text("s1g.bin", 1_073_741_824, "视口", 57);
-        let s = String::from_utf16(&line).unwrap();
+    fn status_line_format_follows_r3_spec() {
+        let s = String::from_utf16(&status_text("s1g.bin", 1_073_741_824, 0, 57)).unwrap();
         assert!(s.starts_with("s1g.bin — "), "{s}");
         assert!(s.contains("1,073,741,824 字节"), "{s}");
-        assert!(s.contains("视口"), "档位必须可见：{s}");
+        assert!(s.contains("行 1"), "行号是 1 基：{s}");
         assert!(s.contains("T1 57 ms"), "{s}");
-        assert!(s.contains('·'), "各段之间用 · 分隔：{s}");
+        assert!(s.contains('·'), "各段用 · 分隔：{s}");
+        let s = String::from_utf16(&status_text("a", 10, 41, 60)).unwrap();
+        assert!(s.contains("行 42"), "{s}");
     }
 
     #[test]
-    fn byte_count_is_grouped_for_readability() {
-        // 1 GiB 应显示成 1,073,741,824：状态栏是一行文字，分组比裸数字好读。
-        let s = String::from_utf16(&status_text("a", 1_073_741_824, "完整", 60)).unwrap();
-        assert!(s.contains("1,073,741,824 字节"), "{s}");
-        assert!(s.contains("T1 60 ms"), "{s}");
-        // 边界：三位以内不分组
-        let s = String::from_utf16(&status_text("a", 999, "完整", 60)).unwrap();
-        assert!(s.contains("999 字节"), "{s}");
-        let s = String::from_utf16(&status_text("a", 1000, "完整", 60)).unwrap();
-        assert!(s.contains("1,000 字节"), "{s}");
+    fn byte_count_is_grouped() {
+        for (v, want) in [
+            (999u64, "999 字节"),
+            (1000, "1,000 字节"),
+            (1_073_741_824, "1,073,741,824 字节"),
+        ] {
+            let s = String::from_utf16(&status_text("a", v, 0, 60)).unwrap();
+            assert!(s.contains(want), "{s}");
+        }
+    }
+
+    #[test]
+    fn colors_are_bgr_not_rgb() {
+        // 给未来的自己：`COLORREF` 是 0x00BBGGRR。`#007ACC` 若按 RGB 写成 0x00007ACC，
+        // 状态栏会变成橙色。
+        assert_eq!(STATUS_BG, 0x00CC_7A00);
+        assert_eq!(BG, 0x001E_1E1E);
+        assert_eq!(FG, 0x00D4_D4D4);
+        assert_eq!(GUTTER_FG, 0x0085_8585);
+        assert_eq!(CURRENT_LINE_BG, 0x0028_2828);
+    }
+
+    #[test]
+    fn colour_constants_have_zero_high_byte() {
+        // COLORREF 最高字节保留为 0；非 0 会被 GDI 当成「系统颜色索引」。
+        for c in [
+            BG,
+            FG,
+            GUTTER_FG,
+            GUTTER_BG,
+            CURRENT_LINE_BG,
+            STATUS_BG,
+            STATUS_FG,
+            CARET_FG,
+        ] {
+            assert_eq!(c >> 24, 0, "COLORREF 高字节必须为 0：{c:#010x}");
+        }
+    }
+
+    #[test]
+    fn digit_count_is_decimal() {
+        assert_eq!(digit_count(0), 1);
+        assert_eq!(digit_count(9), 1);
+        assert_eq!(digit_count(10), 2);
+        assert_eq!(digit_count(999), 3);
+        assert_eq!(digit_count(1000), 4);
+        assert_eq!(digit_count(u64::MAX), 20);
+    }
+
+    #[test]
+    fn to_wide_counts_utf16_units_not_bytes() {
+        assert_eq!(to_wide("中文").len(), 2);
+        assert_eq!(to_wide("中文"), vec![0x4E2D, 0x6587]);
     }
 
     #[test]
     fn draw_faults_are_distinct() {
-        // 三个失败原因必须可区分：日志里要能看出是哪一步失败。
         assert_ne!(DrawFault::NoDc, DrawFault::FillFailed);
         assert_ne!(DrawFault::NoResource("x"), DrawFault::NoResource("y"));
     }

@@ -8,3 +8,7 @@ license.workspace = true
 
 [dependencies]
 projectdocs-core.workspace = true
+
+# 行切分的热点循环（SPEC §7.3：单线程扫描目标 2.83 GB/s）。**只在本 crate 用**，
+# 不让 core / shell 直接依赖它 —— 这样「谁在做逐字节扫描」在依赖图上就是唯一答案。
+memchr.workspace = true

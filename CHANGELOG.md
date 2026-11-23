@@ -7,6 +7,30 @@
 ## [未发布]
 
 ### 新增
+- **R3：文本层首屏渲染 —— 行切分、CJK 宽度、GDI `ExtTextOutW`**
+  - `projectdocs-text::lines`：`for_each_line(bytes, base, |offset, len_no_eol, eol_len|)` +
+    `LineBlockScanner`（跨块携带状态，输出与一次性切分逐行相同）。LF/CRLF/CR 混排；
+    热点循环换 `memchr::memchr2_iter`（SIMD），**纯 Rust 参考实现保留在 `#[cfg(test)]` 里做
+    property 式对拍**（随机字节流 + 随机 `\r`/`\n`，500 例；随机分块 200 例；每一刀的切点全比一遍）
+  - `projectdocs-text::width`：`char_width(c) -> u8`（表驱动、区间二分）。CJK 表意文字/假名/
+    韩文音节/全角标点/全角字母 → 2；控制符与零宽格式符 → 0；其余 → 1。另含 `tab_advance`
+    （4 列制表位）与 `Utf8Stream`/`next_char`（**流式** UTF-8 解码，非法字节 → U+FFFD，
+    用 `from_utf8` 的 `error_len()` 定位，与 `String::from_utf8_lossy` 逐串对拍 300 例，不 panic）
+  - `projectdocs-text::layout`：`layout_line` 把一行字节排成 `Vec<u16>` + 列数 + 是否截断；
+    Tab 按 x 位置展开（不改字节）、CJK 占 2 列、超长行按视口列数截断（不格式化整行，SPEC §8.3）
+  - `projectdocs-text::view`：`TextView` —— 从 `Document` 只 `read_range(0, 64 KiB)`、
+    只排 `视口行数 + 2` 行。接口按 R4 的形状写成 `layout_from(base, base_line, bytes, rows, cols)`
+  - `projectdocs-shell::view`：**真的渲染文件内容**。整片 `FillRect` + **逐行 `ExtTextOutW`**
+    （不用 `DrawText`，见 GDI-ASSESSMENT §3.2）；Consolas 按名创建，中文回退交给 GDI 的
+    font linking（复用 R2 的结论，未引入任何纯 Rust 字体栈）；行号槽右对齐、光标竖条、当前行带；
+    深色主题 `#1E1E1E`/`#D4D4D4`/`#858585`/`#282828`，状态栏 `#007ACC` 底白字
+  - 状态栏格式改为 `<文件名> — <字节数> 字节 · 行 <top+1> · T1 <x> ms`
+  - 新 trace 标记 **`first_screen_layout`**（从 `first_screen_scan` 起算的 delta）：首屏切分 + 布局
+  - `benches/startup` 输出 `first_screen_layout_us_p50/min` 与 `text_rows_p50`；
+    `benches/open` 增加 `layout_us_p50/min/p90` 与 `read_bytes`（**不开窗口**，纯 CPU 证明与文件大小无关）
+  - `sample/hello.md`（< 1 KB）：CJK 宽度、Tab 制表位、emoji、长行裁剪的一屏样例
+  - `crates/text` 新增依赖 `memchr = "2.8"`（`[workspace.dependencies]`，**只有它用**）
+  - 截图：`research/gui-mode/data/shots/r3-1gib-first-screen.png`、`r3-cjk-width.png`
 - **R2：原生 Win32 窗口与 GDI 分层首帧，T1 ≤ 60 ms**
   - `projectdocs-platform::win32`：真的建窗并跑消息循环。新增 `enable_per_monitor_v2`（DPI）、`set_window_proc`（换上携带状态的分派器）、`show`、`repaint_now`（`UpdateWindow`，首帧同步路径）、`flush_to_compositor`（`DwmFlush`，首帧提交的可观测点）、`is_visible`（断言「建窗时不可见」）、`size_from_lparam`
   - `projectdocs-shell::app`：启动顺序按 SPEC 逐条落地并注释 —— `DPI 感知 → RegisterClassW → CreateWindowExW(不可见) → （映射首屏 + 建 Document）→ ShowWindow → 首帧 GDI → DwmFlush → 消息循环`
@@ -39,6 +63,19 @@
   - 本机基线（30 次/探针，中位数）：纯 Win32+GDI 54.4 ms、分层启动（先像素）48.0 ms、winit+D3D11 327.5 ms
 
 ### 设计决策
+- **R3：排版逻辑放 `crates/text` 而非 `shell`**。`layout`/`view` 要用宽度表、Tab 制表位与
+  UTF-8 解码，这些都在 `text`；放进 `shell` 会让 `shell` 成为唯一能做排版的地方，
+  基准也就测不到「首屏布局」的纯 CPU 成本（`benches/open` 现测 94 µs @ 1 GiB）。
+  附带结果：`shell/view.rs` 里没有任何字符循环，它只把 `(x, y, &[u16])` 交给 GDI
+- **R3：滚动/重绘一律用 `ExtTextOutW`，不用 `DrawText`**。GDI-ASSESSMENT §3.2：200 行
+  逐行 `ExtTextOutW` 16.76 ms vs 一次 `DrawText` 多行 25.67 ms；且 `DrawText` 会做自己的
+  换行/对齐，而列宽、Tab、CJK 宽度**已经在 `text` 里算过了**，让它再排一遍等于做两次
+- **R3：中文回退交给 GDI，不引入纯 Rust 字体栈**。`lfCharSet=DEFAULT_CHARSET` +
+  `ExtTextOutW` 走 font linking（复用 R2 的实测结论）。LEFTOVERS Q5 的
+  fontique+`set_fallbacks` 路线是 T2+ 的备选，本阶段不用
+- **R3：emoji 记 1 列**。终端多按 2 列画，但那依赖终端自身规则；GDI 给的是回退字体的
+  自然宽度。若这里记 2 而屏幕上是 1，光标就会偏 —— 所以本阶段**不承诺 emoji 的精确列宽**，
+  只保证不 panic、不崩溃。R6 引入 `unicode-width` 时只改 `char_width` 一个函数
 - 文档结构采用分段映射 + 片段树，实现打开时间与文件大小的解耦
 - 行索引采用两级稀疏锚点，兼顾内存与查询速度
 - 全系统偏移统一为 64 位整数

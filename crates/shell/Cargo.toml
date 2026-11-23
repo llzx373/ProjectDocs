@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 projectdocs-core.workspace = true
+projectdocs-text.workspace = true
 projectdocs-platform.workspace = true
 
 # 窗口层的 Win32 调用刻意**不经过 platform 包装**的一部分放在 shell 里：

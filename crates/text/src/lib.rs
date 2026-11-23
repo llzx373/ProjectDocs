@@ -7,12 +7,34 @@
 //! 2. [`TextStats`]：对一段字节统计 `\r` / `\n` / `\r\n` 出现次数，用来自检
 //!    「行数 = LF + CR + CRLF - CRLF」这类恒等式，也是 R1 行索引的先行验证。
 //!
-//! 本阶段刻意**零第三方依赖**（包括零 `memchr`）：扫描逻辑先在纯 Rust 上把语义测对，
-//! R1 再把热点循环换成 `memchr::memchr_iter`（SIMD），届时用同一批单元测试做等价性回归。
+//! R3 在本 crate 上长出四件事：
+//!
+//! 3. [`lines`]：**行切分器**（`for_each_line` / `LineBlockScanner`）。热点循环换成
+//!    `memchr::memchr2_iter`（SIMD），纯 Rust 版本保留为测试里的参考实现并逐字节对拍。
+//! 4. [`width`]：`char_width`（East Asian Width 近似表）+ Tab 制表位 + **流式 UTF-8 解码**
+//!    （非法字节 → U+FFFD，不 panic、不为整行分配）。
+//! 5. [`layout`]：把「一行的字节 → UTF-16 单元序列」这一步固定下来（Tab 展开、CJK 2 列、
+//!    按视口列数截断）。
+//! 6. [`view`]：首屏文本视图 —— 从 `Document` **只读可见区那点字节**，排成可以直接交给 GDI
+//!    的行。它放在 `text` 而不是 `shell`，是为了让基准（`benches/open`）能测「首屏布局」的
+//!    纯 CPU 成本而不必开窗口。
+//!
+//! R0 的「零第三方依赖」纪律在 R3 被**有理由地**打破一次：`memchr` 是本 crate 唯一的依赖，
+//! 且只出现在 `lines` 的热点循环里（SPEC §7.3 的扫描吞吐目标决定了必须 SIMD）。
 
 #![forbid(unsafe_code)]
 
 use projectdocs_core::ByteOffset;
+
+pub mod layout;
+pub mod lines;
+pub mod view;
+pub mod width;
+
+pub use layout::{layout_line, LayoutStats, RenderedLine, DEFAULT_MAX_COLUMNS};
+pub use lines::{count_lines, for_each_line, nth_line, LineBlockScanner, LineFn, ScanState};
+pub use view::{visible_rows, RenderedRow, TextView, FIRST_SCREEN_READ_BYTES, SCROLL_MARGIN};
+pub use width::{char_width, decode_lossy, next_char, tab_advance, Decoded, Utf8Stream, TAB_WIDTH};
 
 /// 判定 `b` 作为行尾首字节时**至少**占多少字节。
 ///
