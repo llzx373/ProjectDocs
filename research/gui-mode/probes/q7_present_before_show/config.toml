@@ -1,0 +1,11 @@
+# 本机网络说明：直连 crates.io 的 api.crates.io / static.crates.io 会 DNS 失败，
+# 必须走 127.0.0.1:7890 的 HTTP 代理。cargo 读取 http.proxy。
+[http]
+proxy = "http://127.0.0.1:7890"
+
+# 走官方 sparse 索引（index.crates.io 经代理实测 200 OK）。
+# 若日后需要换镜像，取消下面注释：
+# [source.crates-io]
+# replace-with = "rsproxy-sparse"
+# [source.rsproxy-sparse]
+# registry = "sparse+https://rsproxy.cn/index/"

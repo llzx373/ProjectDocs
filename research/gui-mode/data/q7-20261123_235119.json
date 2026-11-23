@@ -1,0 +1,132 @@
+{
+  "machine": {
+    "os": "Microsoft Windows 11 专业版 build 26300",
+    "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+    "gpu": "GameViewer Virtual Display Adapter / NVIDIA GeForce RTX 3090",
+    "cpu": "AMD Ryzen 9 3950X 16-Core Processor            "
+  },
+  "caveat": "content_visible 恒为 false 是探针未绘制所致，不代表窗口空白；详见探针文档",
+  "stamp": "20261123_235119",
+  "accounting_convention": "建窗 -> ShowWindow 返回 或 Present 完成，仅进程内部",
+  "runs": 30,
+  "summary": {
+    "q7_show_first": {
+      "factory_ms": {
+        "n": 30,
+        "min": 13.96,
+        "p50": 16.09,
+        "mean": 16.32,
+        "max": 19.93
+      },
+      "create_window_ms": {
+        "n": 30,
+        "min": 14.51,
+        "p50": 18.33,
+        "mean": 19.86,
+        "max": 36.49
+      },
+      "build_before_show_ms": {
+        "n": 30,
+        "min": 10.02,
+        "p50": 10.82,
+        "mean": 10.86,
+        "max": 12.0
+      },
+      "show_ms": {
+        "n": 30,
+        "min": 5.75,
+        "p50": 7.28,
+        "mean": 7.87,
+        "max": 12.93
+      },
+      "total_ms": {
+        "n": 30,
+        "min": 48.69,
+        "p50": 55.42,
+        "mean": 57.72,
+        "max": 76.78
+      },
+      "device_ms": {
+        "n": 30,
+        "min": 4.41,
+        "p50": 5.16,
+        "mean": 5.12,
+        "max": 5.68
+      },
+      "swapchain_ms": {
+        "n": 30,
+        "min": 4.92,
+        "p50": 5.42,
+        "mean": 5.51,
+        "max": 6.22
+      },
+      "present_ms": {
+        "n": 30,
+        "min": 0.04,
+        "p50": 0.07,
+        "mean": 0.08,
+        "max": 0.21
+      },
+      "content_visible_count": 0
+    },
+    "q7_present_first": {
+      "factory_ms": {
+        "n": 30,
+        "min": 13.68,
+        "p50": 16.06,
+        "mean": 16.39,
+        "max": 20.6
+      },
+      "create_window_ms": {
+        "n": 30,
+        "min": 14.66,
+        "p50": 22.93,
+        "mean": 21.04,
+        "max": 28.26
+      },
+      "build_before_show_ms": {
+        "n": 30,
+        "min": 8.17,
+        "p50": 9.11,
+        "mean": 9.42,
+        "max": 14.78
+      },
+      "show_ms": {
+        "n": 30,
+        "min": 6.42,
+        "p50": 7.67,
+        "mean": 7.97,
+        "max": 13.05
+      },
+      "total_ms": {
+        "n": 30,
+        "min": 48.54,
+        "p50": 57.26,
+        "mean": 56.95,
+        "max": 74.87
+      },
+      "device_ms": {
+        "n": 30,
+        "min": 3.72,
+        "p50": 4.3,
+        "mean": 4.57,
+        "max": 7.66
+      },
+      "swapchain_ms": {
+        "n": 30,
+        "min": 4.04,
+        "p50": 4.53,
+        "mean": 4.65,
+        "max": 6.8
+      },
+      "present_ms": {
+        "n": 30,
+        "min": 0.02,
+        "p50": 0.07,
+        "mean": 0.07,
+        "max": 0.17
+      },
+      "content_visible_count": 0
+    }
+  }
+}

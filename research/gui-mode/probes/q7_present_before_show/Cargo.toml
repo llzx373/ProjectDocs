@@ -1,0 +1,16 @@
+[package]
+name = "q7_present_before_show"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "WARP 首帧能否在 ShowWindow 之前 Present 完成（Ghostty 的 IOSurfaceLayer 手法）"
+
+# 零依赖：裸 FFI，与 q6_warp_swap 同风格。
+[dependencies]
+
+[profile.release]
+opt-level = 2
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

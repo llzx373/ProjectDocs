@@ -234,6 +234,7 @@ Avalonia 的 [PR #16035](https://github.com/AvaloniaUI/Avalonia/pull/16035) 报�
 | 7 | **DirectComposition 对首帧的收益** | 未测 |
 | 8 | **ETW 事件层级对齐** | 需让探针在每次创建设备前后写带 QPC 的时间戳，再与 ETL 同一时刻的事件对照，才能确认 ID 1/4/40 各对应什么 |
 | 9 | **GDI / GDI+ 方案评估** | ✅ **已测**，见 [GDI-ASSESSMENT.md](GDI-ASSESSMENT.md)：GDI 可作 T1 与降级路径（首帧 56.02 ms），GDI+ 否决（首帧 76–86 ms、冷启字体慢 1458×、emoji 豆腐块）。其中原第 3 项「emoji/彩色字形」**在 GDI 路线上自动解决** |
+| 10 | **「帧先画好再显示」是否可行**（Ghostty 手法） | ⚠️ **部分验证**，见 [probes/q7_present_before_show](probes/q7_present_before_show)。已证实：隐藏窗口上能建 flip 链并 Present（30/30，hr=0），两种顺序总耗时无差别（59.29 vs 61.89 ms）。**未证实**「Show 之后内容还在」——探针没能把后备缓冲填成已知色（RTV 槽位未打通），`content_visible` 两组都是 0/30。**要补齐：先取得正确的 `CreateRenderTargetView` 槽位**（照抄已验证探针或写 C++ 取偏移），再重跑 |
 
 ---
 
