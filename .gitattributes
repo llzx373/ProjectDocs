@@ -1,0 +1,18 @@
+# 统一使用 LF 存储，避免跨平台行尾污染
+* text=auto eol=lf
+
+# 显式声明文本类型
+*.md      text eol=lf
+*.rs      text eol=lf
+*.toml    text eol=lf
+*.json    text eol=lf
+*.yml     text eol=lf
+*.yaml    text eol=lf
+
+# 二进制文件不参与转换
+*.bin     binary
+*.exe     binary
+*.dll     binary
+*.pdb     binary
+*.png     binary
+*.ico     binary

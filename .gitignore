@@ -1,0 +1,25 @@
+# 构建产物
+/target/
+**/target/
+*.pdb
+*.exe
+*.dll
+
+# 编辑器临时文件
+*.swp
+*~
+.dshindex
+
+# 测试数据（体积大，按需生成）
+*.bin
+testdata/
+benchdata/
+*.txt
+
+# 系统文件
+Thumbs.db
+desktop.ini
+
+# 本地配置
+.env
+*.local
