@@ -1,0 +1,22 @@
+[package]
+name = "p1d_lazy"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "分层启动探针：GDI 首帧先行 + D3D11 上下文延后（验证 SPEC 的降级对策）"
+
+[dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+] }
+
+[profile.release]
+opt-level = 2
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

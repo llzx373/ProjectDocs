@@ -1,0 +1,15 @@
+[package]
+name = "p0_baseline"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "进程启动地板探针：进程创建 → 首帧提交（进程内口径）"
+
+[dependencies]
+
+[profile.release]
+opt-level = 2
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

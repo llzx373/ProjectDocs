@@ -1,0 +1,16 @@
+[package]
+name = "p1c_scanout"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "纯 Win32 + GDI 扫描输出探针：首帧成本与 winit 的对照基准"
+
+# 零依赖：只用 Rust 标准库 + 系统 DLL 的 FFI 声明。
+[dependencies]
+
+[profile.release]
+opt-level = 2
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

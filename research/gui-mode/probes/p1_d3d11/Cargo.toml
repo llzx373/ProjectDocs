@@ -1,0 +1,29 @@
+[package]
+name = "p1_d3d11"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "D3D11 + winit 启动与首帧成本分解探针（纯 Rust 零 C 依赖）"
+
+[dependencies]
+# 0.30.13 是 2026-03 的 Latest；0.31 仍是 beta（拆成 winit-win32 等子 crate）。
+# 选 0.30 是因为生态（wgpu/egui 系）仍在 0.30 上。
+winit = "0.30.13"
+# windows crate 只取需要的 API 分组，编译期与体积都可控。
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dwm",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_LibraryLoader",
+] }
+
+[profile.release]
+opt-level = 2
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

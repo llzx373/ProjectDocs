@@ -1,0 +1,22 @@
+[package]
+name = "p1b_devsel"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "D3D11 设备创建成本归因：适配器选择与第二次创建"
+
+[dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+] }
+
+[profile.release]
+opt-level = 2
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
