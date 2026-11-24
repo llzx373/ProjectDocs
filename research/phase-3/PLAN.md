@@ -6,10 +6,11 @@
 > [../phase-2/RESULTS.md](../phase-2/RESULTS.md)；未做项的原始清单在
 > [phase-2/RESULTS.md §17](../phase-2/RESULTS.md#17-未完成项供下一步决策p10-整理)。
 >
-> **状态（2026-11-25 更新）：批次 0、1、2 已全部交付。** 实测与遗留见
+> **状态（2026-11-25 更新）：批次 0、1、2、3 已全部交付。** 实测与遗留见
 > [RESULTS.md](RESULTS.md)（批次 0）、[RESULTS-batch-1.md](RESULTS-batch-1.md)（批次 1）、
-> [RESULTS-batch-2.md](RESULTS-batch-2.md)（批次 2），以及两份细部核实
-> [RESULTS-1.3.md](RESULTS-1.3.md)、[RESULTS-2.2.md](RESULTS-2.2.md)。
+> [RESULTS-batch-2.md](RESULTS-batch-2.md)（批次 2）、[RESULTS-batch-3.md](RESULTS-batch-3.md)
+> （批次 3），以及两份细部核实 [RESULTS-1.3.md](RESULTS-1.3.md)、[RESULTS-2.2.md](RESULTS-2.2.md)。
+> 剩下批次 4（Markdown 自绘预览）。
 > 下面 §2–§6 保留当时排期时的原样，不改写成「已完成」——
 > 计划与成果分开，才看得出「当初怎么想的」和「实际发生了什么」的差。
 >
