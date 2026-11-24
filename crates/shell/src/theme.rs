@@ -116,6 +116,30 @@ pub struct UiColours {
     /// 未保存的改动」，它在 5 套主题里都必须跳出来（否则用户会以为存过了）。
     /// 取各主题自己最醒目的那一档（`#FFFFFF` / `#000000` / 强调蓝 / 纯白 / 橙）。
     pub tab_dirty_fg: u32,
+    /// **批次 2.1（FR-6.1）**：文件树侧边栏的底。
+    ///
+    /// # 为什么它复用标签栏那一档而不是新开一个颜色
+    ///
+    /// 侧边栏与标签栏是**同一类东西**：它们都是「围绕正文的 chrome」
+    /// （`Frame::tree` 的文档里叫垂直通道与水平通道）。两者用同一个底色，
+    /// 用户在 `Ctrl+B` 之后看到的是一块与标签栏连贯的界面，而不是三块互不相干的
+    /// 色块。所以本字段在 5 套主题里**恒等于 `tabbar_bg`**，理由与 `fg` 必须
+    /// 等于 `syntax.default_fg()` 同属一类：这两个值的相等是设计意图，不是巧合。
+    pub tree_bg: u32,
+    /// 文件树的文字（目录与文件同一档 —— 它们的信息量相同）。
+    ///
+    /// 取 `ui.fg` 而不是 `gutter_fg`：树里的名字是**用户要读的内容**（他正在找
+    /// 那个文件），不是「行号」那种辅助信息。与 `tab_active_fg` 取 `fg` 同一条理由。
+    ///
+    /// `tree_fg` 在 5 套主题里恒等于 `fg`，由 `tree_colours_follow_the_theme` 断言。
+    pub tree_fg: u32,
+    /// 文件树里「打不开」那一行的文字色。
+    ///
+    /// 必须是一个**醒目且不与语法色撞车**的强调色：它表示「这里出错了」，
+    /// 而用户看到的可能只是一行字 —— 唯一能让他注意到的方式就是颜色。
+    /// 取与 `tab_dirty_fg` 相同的口径（各主题自己最醒目的那一档），
+    /// 因为「脏」与「出错」在本项目里是同一等级的「需要你注意」。
+    pub tree_error_fg: u32,
 }
 
 impl UiColours {
@@ -144,6 +168,11 @@ impl UiColours {
         tab_active_fg: 0x00D4_D4D4,   // #D4D4D4（= fg）
         tab_fg: 0x0085_8585,          // #858585（= gutter_fg）
         tab_dirty_fg: 0x00FF_FFFF,    // #FFFFFF
+        // 批次 2.1：文件树 = 标签栏同一档（两者都是 chrome）；错误色取纯白
+        // （深色主题里最醒目）；字色 = 正文色。
+        tree_bg: 0x0026_2525,         // #252526（= tabbar_bg）
+        tree_fg: 0x00D4_D4D4,         // #D4D4D4（= fg）
+        tree_error_fg: 0x00FF_FFFF,   // #FFFFFF
     };
 
     /// **VS Code Light+** 的界面色。
@@ -180,6 +209,10 @@ impl UiColours {
         tab_active_fg: 0x0000_0000,   // #000000（= fg）
         tab_fg: 0x006E_6E6E,          // #6E6E6E
         tab_dirty_fg: 0x0000_0000,    // #000000
+        // 批次 2.1：浅色主题里「醒目」= 黑（白在 #ECECEC 底上看不见）。
+        tree_bg: 0x00EC_ECEC,         // #ECECEC（= tabbar_bg）
+        tree_fg: 0x0000_0000,         // #000000（= fg）
+        tree_error_fg: 0x0000_0000,   // #000000
     };
 
     /// **Solarized Dark** 的界面色（十六色表里的 `base03` / `base02` / `base01` / `base0`）。
@@ -211,6 +244,11 @@ impl UiColours {
         tab_active_fg: 0x00A1_8394,   // #839496 base0（= fg）
         tab_fg: 0x00A1_9189,          // #8991A1 base1（= gutter_fg）
         tab_dirty_fg: 0x0000_89B5,    // #B58900 yellow 的 BGR
+        // 批次 2.1：底取 base02（与标签栏一致），错误色取 Solarized 的 red `#DC322F`
+        // —— 它是这套主题里唯一「表示坏消息」的色，与 yellow 的脏标记分得开。
+        tree_bg: 0x0042_3607,         // #073642 base02（= tabbar_bg）
+        tree_fg: 0x00A1_8394,         // #839496 base0（= fg）
+        tree_error_fg: 0x002F_32DC,   // #DC322F red 的 BGR
     };
 
     /// **VS Code Dark High Contrast** 的界面色：纯黑底 + 纯白字 + 一条白框感的
@@ -238,6 +276,9 @@ impl UiColours {
         tab_active_fg: 0x00FF_FFFF,   // #FFFFFF
         tab_fg: 0x0080_8080,          // #808080
         tab_dirty_fg: 0x00FF_FFFF,    // #FFFFFF
+        tree_bg: 0x0000_0000,         // #000000（= tabbar_bg）
+        tree_fg: 0x00FF_FFFF,         // #FFFFFF（= fg）
+        tree_error_fg: 0x00FF_FFFF,   // #FFFFFF
     };
 
     /// **Monokai** 的界面色（Monokai 的 `background` / `foreground` / `selection`）。
@@ -275,6 +316,12 @@ impl UiColours {
         tab_active_fg: 0x00F8_F8F2,   // #F8F8F2（= fg）
         tab_fg: 0x005E_7175,          // #75715E（= gutter_fg）
         tab_dirty_fg: 0x001F_97FD,    // #FD971F（Monokai 的橙）
+        // 批次 2.1：树底取 `#1E1F1C`（与标签栏同一档）。错误色不能用橙
+        // （那是脏标记），改用 Monokai 的 pink `#F92672` —— 这套主题里
+        // 标点/强调的色，一眼看得出「不一样」。
+        tree_bg: 0x001C_1F1E,         // #1E1F1C（= tabbar_bg）
+        tree_fg: 0x00F8_F8F2,         // #F8F8F2（= fg）
+        tree_error_fg: 0x0072_26F9,   // #F92672 pink 的 BGR
     };
 }
 

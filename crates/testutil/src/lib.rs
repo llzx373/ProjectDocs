@@ -171,6 +171,70 @@ impl std::fmt::Debug for TempPath {
     }
 }
 
+/// 一个测试用的临时**目录**：创建时建好，`Drop` 时**递归**删掉。
+///
+/// # 为什么现在才需要它
+///
+/// 批次 2.1（文件树）第一次有测试要「一个目录里有什么」，而 [`TempPath`] 只建
+/// 单个文件。用 `TempPath` 拼出来的路径（`…-42.bin`）当目录名也能工作，但它的
+/// `Drop` 只 `remove_file` —— 目录会留下来，而且 `.pdc-tmp/` 会一次次积累空目录。
+///
+/// # 为什么名字以 `.dir` 结尾
+///
+/// 与 [`TempPath::with_name`] 的 `.bin` 同一个作用：让「这是一个目录」在
+/// `ls .pdc-tmp/<crate>/` 的输出里就能看出来。它同时保证不会与同名的文件撞。
+pub struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    /// 在 `<root>/<sub>/` 下建一个**唯一**的空目录。
+    pub fn new(sub: &str, name: &str) -> Self {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = process_dir(sub).join(format!("{name}-{}-{n}.dir", std::process::id()));
+        std::fs::create_dir_all(&path)
+            .unwrap_or_else(|e| panic!("建不出测试目录 {}: {e}", path.display()));
+        Self { path }
+    }
+
+    /// 目录路径。
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// 在这个目录里建一个子目录并返回它的路径（`create_dir_all`，允许多层）。
+    pub fn subdir(&self, rel: &str) -> PathBuf {
+        let p = self.path.join(rel);
+        std::fs::create_dir_all(&p)
+            .unwrap_or_else(|e| panic!("建不出子目录 {}: {e}", p.display()));
+        p
+    }
+
+    /// 在这个目录里写一个文件（内容可以是空的）。
+    pub fn write(&self, rel: &str, bytes: &[u8]) -> PathBuf {
+        let p = self.path.join(rel);
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent)
+                .unwrap_or_else(|e| panic!("建不出父目录 {}: {e}", parent.display()));
+        }
+        std::fs::write(&p, bytes).unwrap_or_else(|e| panic!("写不出测试文件 {}: {e}", p.display()));
+        p
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        // `remove_dir_all` 对已不存在的路径返回 Err，忽略即可（测试可能自己删过）。
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+impl std::fmt::Debug for TempDir {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("TempDir").field(&self.path).finish()
+    }
+}
+
 /// 可复现的小 PRNG（xorshift64*）。种子固定，失败可原样复跑。
 ///
 /// 不引 `rand`：单测要的是「同种子同序列」，而不是密码学随机；多一个依赖会让

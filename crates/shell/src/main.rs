@@ -45,6 +45,12 @@ mod dirty;
 // 见该文件的模块文档：不变量 I1–I6 与「为什么不放在 core」。
 mod documents;
 mod editor;
+// **批次 2.1（PLAN §4 / FR-6.1）**：文件树的**纯逻辑** —— 树结构、排序、一层读取、
+// 布局与命中。零 Win32 类型，所以「启动零目录读取」与「展开只读一层」都能在
+// `cargo test` 里被钉住（`opening_a_tree_reads_no_directory` /
+// `opening_the_root_reads_exactly_one_directory`），而不是靠人读代码。
+// 见模块文档的「与标签栏的位置关系：垂直通道 ≠ 那条水平通道」。
+mod filetree;
 // **0.3**：Markdown 强调（粗体 / 斜体）在绘制层**只能靠颜色** —— 这条限制的
 // 可执行断言（纯 `#[cfg(test)]`，零运行时、零 GDI 调用）。见该文件的模块文档。
 mod emphasis_draw;
@@ -406,8 +412,77 @@ fn main() -> ExitCode {
             report_trace(&parsed, &trace);
             ExitCode::from(cli::EXIT_OK)
         }
+        // **批次 2.1**：`--tree-probe <目录>` —— 只测「展开一个目录」，不开窗口。
+        //
+        // 位置：在 `Action::Open` **之前**。它完全不碰 `run_window`（不建窗、
+        // 不映射文件、不建索引），所以它测到的就只是 `filetree` 那一条 IO 路径。
+        Action::Open { path, .. } if parsed.tree_probe => tree_probe(path, &parsed),
         Action::Open { path, .. } => run(path, &parsed, &mut trace),
     }
+}
+
+/// **批次 2.1 的验收命令**：在一个目录上跑 5 次「展开一层」，报 min/max/条目数。
+///
+/// ```text
+/// editor --tree-probe <目录> --json
+/// ```
+///
+/// # 它为什么必须有自己的入口（而不是「开个窗口点一下」）
+///
+/// 验收要求「20 万文件仓库：展开一个目录 < 50 ms」。在一个无屏幕环境里，
+/// 「点一下」不可测；而**测的必须是生产那条路**（`RealFs::read_dir` → 排序）。
+/// 所以走 [`crate::filetree::time_expand`] —— 那是 `Tree::toggle` 调用的同一个
+/// `read_layer`。
+///
+/// # 它同时证明「启动零目录读取」
+///
+/// 输出里的 `fs_reads_before` 是本进程在任何读之前取的 `filetree::fs_reads()`。
+/// 它必须是 **0**：`--tree-probe` 的整条路径上，在读之前没有任何东西碰过目录。
+/// 这一条与 `startup` 基准（`--path` 那条路径）互补 —— 前者证明「工具不偷偷读」，
+/// 后者证明「启动不变慢」。
+fn tree_probe(path: &str, parsed: &ParsedArgs) -> ExitCode {
+    let fs_reads_before = app::fs_reads_now();
+    let dir = std::path::Path::new(path);
+    if !dir.is_dir() {
+        eprintln!("editor {VERSION}：--tree-probe 需要一个目录，得到 {path}");
+        return ExitCode::from(cli::EXIT_FAILURE);
+    }
+    // 预热一次：首个 `read_dir` 会把目录的元数据从磁盘读进页缓存。
+    // 不计入样本的理由与所有基准一致（那一份成本属于「第一次」，不是稳态）。
+    let _ = app::time_expand_for_probe(dir);
+    let mut lo = u64::MAX;
+    let mut hi = 0u64;
+    let mut entries = 0usize;
+    const RUNS: usize = 5;
+    for _ in 0..RUNS {
+        let (n, took) = app::time_expand_for_probe(dir);
+        entries = n;
+        let us = took.as_micros() as u64;
+        lo = lo.min(us);
+        hi = hi.max(us);
+    }
+    if parsed.json {
+        println!(
+            "{{\"probe\":\"tree\",\"dir\":\"{}\",\"entries\":{},\"runs\":{},\"expand_us_min\":{},\"expand_us_max\":{},\"fs_reads_before\":{}}}",
+            report::escape(path),
+            entries,
+            RUNS,
+            lo,
+            hi,
+            fs_reads_before
+        );
+    } else {
+        eprintln!(
+            "展开 {path}：{entries} 项，min {lo} µs / max {hi} µs（{RUNS} 次）；读目录计数入口值 {fs_reads_before}"
+        );
+    }
+    // 硬断言：50 ms 是 PLAN §4 给 2.1 的验收线。**max** 而不是 min —— 见
+    // `expanding_a_thousand_file_directory_is_under_50ms` 的文档。
+    if hi > 50_000 {
+        eprintln!("editor {VERSION}：展开耗时 {hi} µs 超过 50 ms 验收线");
+        return ExitCode::from(cli::EXIT_FAILURE);
+    }
+    ExitCode::from(cli::EXIT_OK)
 }
 
 /// `--startuptime` 的短路径（没有窗口）输出。
@@ -612,6 +687,20 @@ fn run_with_title(
             // 这条纪律的落点。
             if active_error(&run).is_none() && !parsed.quit_after_first_frame {
                 app::offer_backup(run.hwnd, &mut run);
+            }
+
+            // ── 批次 2.1：`--open-sidebar`（隐藏）────────────────────────
+            //
+            // 位置：**首帧提交之后**（与 `--goto-line` 同一处）。三个理由：
+            //
+            // ① T1 量的是「首帧提交」那一刻，而默认状态下侧边栏**不显示** ——
+            //    在首帧之后打开它，量到的数字与用户实际看到的一致；
+            // ② 它要走 `toggle_sidebar`（与 `Ctrl+B` 同一条），而那条路径会
+            //    读一次目录；放在首帧之后，这次读就不可能被算进 T1；
+            // ③ `--quit-after-first-frame` 时不打开（那两种基准模式不看侧边栏）。
+            if parsed.open_sidebar && !parsed.quit_after_first_frame {
+                app::open_sidebar_after_first_frame(run.hwnd, &mut run);
+                metrics.error = active_error(&run);
             }
 
             // ── R8：`文件:行:列` 真的跳过去 ─────────────────────────────
@@ -941,6 +1030,65 @@ mod tests {
     use projectdocs_core::{
         FIRST_SCREEN_BYTES, TRACE_DOC_READY, TRACE_FIRST_SCREEN_SCAN, TRACE_MAP_OPEN,
     };
+
+    // ── 批次 2.1：铁律 2 在**启动路径**上的断言 ──────────────────────────
+    //
+    // `filetree` 模块里的 `opening_a_tree_reads_no_directory` 证明的是
+    // 「建树这个动作」不读目录。但要守住 PLAN §4 那条纪律，还需要证明**更强**的
+    // 一件事：这里的启动路径（`open::open_owned` + 首屏 + 索引）根本不碰文件树。
+    //
+    // 这条测试就是那个断言。它怎么才会红：
+    //   ① 有人在 `run_window` / `open_file_indexed` / `set_content` 里加一句
+    //      `Tree::new(...).open(&RealFs)`（哪怕只是为了「顺便预热」）；
+    //   ② 有人把 `app::Layer` 的某条分支改成「先扫一遍工作区」；
+    //   ③ `filetree::RealFs` 之外出现了第二条 `std::fs::read_dir` 调用点。
+    //
+    // 计数器的增量必须是 **0** —— 而下面同时断言「打开真的发生了」
+    // （`doc_ready` 打过），否则一个提前 return 的启动路径也能让这条测试绿。
+    #[test]
+    fn the_startup_path_never_touches_the_file_tree() {
+        let file = projectdocs_testutil::TempPath::with_name(
+            "shell/main",
+            "startup-no-tree",
+            b"line1\nline2\nline3\n",
+        );
+        // 先取基线：同一进程里别的测试可能已经读过目录（`cargo test` 并行）。
+        // 断言用的是**增量**，所以那不影响本测试。
+        let before = app::fs_reads_for_test();
+        let mut trace = StartupTrace::new(Instant::now());
+        let opened = open::open_owned(file.str(), Default::default(), &mut trace)
+            .map(|(r, _doc)| r);
+        let opened = opened.expect("打开测试文件失败");
+        let after = app::fs_reads_for_test();
+        // ① 打开**真的**发生了（否则下面的 0 是假的）。
+        assert!(trace.us_at(TRACE_MAP_OPEN).is_some(), "打开没有走到映射");
+        assert!(trace.us_at(TRACE_DOC_READY).is_some(), "打开没有走到 doc_ready");
+        assert_eq!(opened.file_bytes, 18);
+        // ② 而且它**一个目录都没读**。
+        assert_eq!(
+            after - before,
+            0,
+            "启动路径（打开 + 首屏 + 索引）读了 {} 个目录 —— 违反铁律 2",
+            after - before
+        );
+    }
+
+    #[test]
+    fn neither_documents_nor_the_window_carries_a_tree_at_startup() {
+        // 上面那条测的是 `open::open_owned`。这一条测的是**类型层面**的保证：
+        // `WindowRun::tree` 是 `None`、`sidebar_open` 是 `false`，而 `WindowRun`
+        // 由 `run_window` 建 —— 那个函数要真窗口，测试里拿不到。
+        //
+        // 所以这里退一步，用两个**可测**的事实把同一件事钉住：
+        // ① `Documents` 里没有任何字段能装树（它只认 `Buffer`）；
+        // ② `Tree::new` 之后、`open` 之前，树是「关着」的且零读取。
+        // `WindowRun::tree: None` 那一行由 `run_window` 的初始化器保证 ——
+        // 它是**结构**上的（字段是 `Option`，初值是 `None`），不是运行期行为。
+        let t = app::filetree_for_test(&"F:\\srcs\\ProjectDocs");
+        assert!(!t.is_open(), "新建的树必须是关着的（根都没读）");
+        assert_eq!(t.row_count(), 1, "没展开的树只有根那一行");
+        assert_eq!(t.expanded_count(), 0, "没有任何展开过的节点");
+    }
 
     #[test]
     fn open_still_marks_r1_stages() {

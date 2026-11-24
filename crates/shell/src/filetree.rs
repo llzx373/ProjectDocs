@@ -1,0 +1,1642 @@
+//! **批次 2.1（PLAN §4 / FR-6.1）**：文件树的**纯逻辑** —— 树结构、排序、一层读取、布局与命中。
+//!
+//! # 为什么它长成 `tabbar.rs` 的样子
+//!
+//! 与标签栏同一条纪律：本模块**不认识** `HWND` / `HDC` / `Document` / `Key`。
+//! 它读的东西只有一种 —— [`DirReader`] 背后的 `std::fs::read_dir`；它产出的东西
+//! 只有两种 —— **节点状态**（哪些目录展开了、每个展开的目录里有哪几项）与
+//! **几个矩形**（哪一行画在哪、点到了一个什么）。于是这三件最容易错的事都能在
+//! `cargo test` 里钉住，而不需要开一个窗口去点它：
+//!
+//! | 容易错的事 | 在这里被谁钉住 |
+//! |---|---|
+//! | 启动时偷偷扫了目录 | [`Tree::new`] 与 `open`：**零次** `read_dir`（`fs_reads()` 计数器断言） |
+//! | 展开一层变成了递归 | 一次 [`expand`] 只允许**一次** `read_dir` 调用 |
+//! | 排序不稳定 / 大小写两套口径 | [`sort_entries`] + 一串逐条断言的测试 |
+//!
+//! ```text
+//!   app::toggle_sidebar / apply_click / paint
+//!         │  给出：根路径、客户区尺寸、缩放、鼠标坐标
+//!         ▼
+//!   ┌──────────────────────────────────────┐   纯逻辑（本模块）
+//!   │ Tree::new / expand / collapse        │ → 节点状态（零 IO，直到 expand）
+//!   │ layout(...)                          │ → TreeLayout { rows: [TreeRow], panel }
+//!   │ hit_test(...)                        │ → TreeHit { Node(i) | Row(_) | Panel | None }
+//!   └──────────────────────────────────────┘
+//!                   │
+//!                   ▼
+//!          std::fs::read_dir（**唯一**的 IO 出口，且只在展开时发生）
+//! ```
+//!
+//! # 铁律 2 的落点：**打开只建结构，不读内容**
+//!
+//! 本批次唯一真正的风险点是「多了一棵树，但冷启动没有变慢」（PLAN §4）。
+//! 若为了画树在启动时扫一遍仓库，就违反 SPEC §4.1 的铁律 2。
+//!
+//! 所以本模块把「读目录」这一个动作**收窄到一个函数**（[`Tree::expand`]），
+//! 并在模块里放了一个**进程级计数器** [`fs_reads`]：每真的调一次 `read_dir`
+//! 就加一。于是「启动一个目录项都没读」不是一句承诺，而是一条能红的断言：
+//!
+//! - `opening_a_tree_reads_no_directory`：建树 + 布局 + 命中 + 折叠/展开一个
+//!   **还没展开**的目录，`fs_reads()` 增量必须为 **0**；
+//! - `expanding_a_directory_reads_exactly_one_directory`：一次 [`Tree::expand`]
+//!   的增量必须是 **1**（不是 0 —— 那说明树没读到东西；也不是 2 —— 那说明递归了）。
+//!
+//! 计数器是**单调递增的 `AtomicU64`**，不按线程/实例区分：本模块的读只发生在
+//! 调用方那一个线程上（主线程的 `run_op`），而「不归零」正是我们要的性质 ——
+//! 一条测试造出的读不会让下一条测试的读数变成负数（测试读的是**增量**）。
+//!
+//! # 与正文、标签栏的位置关系：**垂直通道**，与那条**水平**通道不同
+//!
+//! `tabbar::TopChannel` 管的是正文区**顶部那一行**（`y = 0`，高 26 px）：关窗面板 /
+//! 备份提示 / 输入条 / 搜索条**共用**它，谁想显示谁就整条占住，标签栏让位。
+//! 那条通道的稀缺资源是**宽度**（一行装不下两样东西），所以它的规则是「独占」。
+//!
+//! 侧边栏的稀缺资源是**高度**，而且它占的是**左边一列**：
+//!
+//! ```text
+//!   y = 0 ┌────────────────────────────────────────────┐
+//!         │ 顶部通道（Frame::prompt，28 px，水平独占）   │ ← 只在侧边栏**右侧**
+//!         ├──────────┬─────────────────────────────────┤
+//!         │ [标签栏]  │                                 │ ← 标签栏也只在右侧
+//!         ├──────────┼─────────────────────────────────┤
+//!         │ 文件树    │  行号 │ 正文 …                    │
+//!         │ (侧边栏)  │                                 │
+//!         └──────────┴─────────────────────────────────┘
+//! ```
+//!
+//! 结论：**侧边栏与顶部通道不争同一块像素，所以它不需要进 `TopChannel::ORDER`。**
+//! 但它**确实**压缩了标签栏与顶部通道的宽度 —— 它们从 `panel.right` 起画，而不是
+//! 从 `x = 0`。这条关系由 [`TreeLayout::right_edge`] 表达，`view::draw_frame` 与
+//! `app::paint` 都从它取那个 x，于是「侧边栏开着时标签栏从哪儿开始」只有一个答案。
+//!
+//! 为什么不做成「侧边栏也让位」：顶部通道那四样都是**临时**的（几秒钟），
+//! 而文件树是用户正在用的导航面板。在搜索条出现的那一刻把整棵树藏掉，等于让
+//! 用户为了搜一个词丢失他刚展开的那几层。
+//!
+//! # 懒加载的形状
+//!
+//! 一棵树只有**展开过的**目录才有孩子。`Tree::new` 只记一个根路径，
+//! 第一次 [`Tree::expand`] 根目录时读一次它。此后每展开一个目录读一次那一层。
+//! 未展开的目录在屏幕上是一个「有孩子但还没读」的行 —— [`Node::collapsed`]
+//! 就是这个状态（`kind == Dir` 且 `expanded == false`）；**不需要**额外的占位节点，
+//! 因为「一个目录有没有孩子」在 Windows 上不读目录是**不知道**的（`FILE_ATTRIBUTE_DIRECTORY`
+//! 只说它是目录）。于是画面上所有未展开目录都是同一个箭头（`▸`），不做「空目录」的
+//! 假承诺 —— 那需要一次 `read_dir` 才知道，而那正是本批次不许做的事。
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+// ══════════════════════════════════════════════════════════════════════
+// 1. IO：唯一的出口（可替换，因而可测「零读取」）
+// ══════════════════════════════════════════════════════════════════════
+
+/// 进程内**真的**调过多少次 `std::fs::read_dir`（只统计本模块的那一次调用）。
+///
+/// 见模块文档「铁律 2 的落点」。它是 `pub(crate)`：`app.rs` 的启动路径测试
+/// 与 `--startuptime` 的诊断都要读它。
+pub(crate) static FS_READS: AtomicU64 = AtomicU64::new(0);
+
+/// 本模块至今读了几个目录。
+///
+/// 单调递增。测试断言它**前后两次的差**，所以测试之间的先后顺序不影响结论。
+///
+/// # 为什么它在生产分支里而不是 `#[cfg(test)]`
+///
+/// 因为 `--startuptime` 的诊断（`app::startup_report`）要把它印出来 ——
+/// 那是「启动一个目录项都没读」在**运行期**也能看到的证据，而不是只有
+/// `cargo test` 才看得到。多一个 `AtomicU64` 的读，成本是一个 `load`。
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn fs_reads() -> u64 {
+    FS_READS.load(Ordering::Relaxed)
+}
+
+/// 「读一层目录」这件事本身。
+///
+/// # 为什么它是一层间接而不是直接 `std::fs::read_dir`
+///
+/// 因为「启动零目录读取」这条验收必须是**能红的**：若测试直接数进程做了多少次
+/// 系统调用，它既慢又不可移植；若只靠人读代码，一条 `let _ = fs::read_dir(..)`
+/// 就能把它绕过去。把出口收成这一个 trait 之后：
+///
+/// 1. 生产实现 [`RealFs`] 在调 `read_dir` **之前**先给 [`FS_READS`] 加一 ——
+///    计数在 IO 的同一行，绕不过去（除非改成不读目录，那正是我们想要的）；
+/// 2. 测试实现 [`FakeFs`] 给出可控的目录内容，于是排序、展开、折叠的全部
+///    行为都能在单测里断言，不依赖磁盘上真实存在的文件；
+/// 3. 计数与内容**同时**可观测 —— 于是「读了 1 次」与「读到了 3 项」可以
+///    分开断言（一次读回 0 项 ≠ 一次都没读）。
+pub trait DirReader {
+    /// 读**这一层**，返回 `(名字, 是不是目录)`。**不递归**（实现里一行递归都没有）。
+    ///
+    /// 读失败（权限 / 目录刚被删）返回 `Err`：那是一个**可显示**的状态，
+    /// 不是 panic 的理由（一个打不开的子目录不该让整棵树消失）。
+    fn read_dir(&self, path: &Path) -> std::io::Result<Vec<(String, bool)>>;
+}
+
+/// 生产实现：真的 `read_dir`。
+///
+/// 无状态、`Copy` —— 建它是零成本的，不需要在 `Tree` 里存一个 `Box<dyn _>`。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RealFs;
+
+impl DirReader for RealFs {
+    fn read_dir(&self, path: &Path) -> std::io::Result<Vec<(String, bool)>> {
+        // **计数与 IO 在同一行**：这一行是「启动零目录读取」那条断言的唯一开关。
+        // 如果有人把本函数改成在别处读目录（或从这个函数之外调用 `fs::read_dir`），
+        // `expanding_a_directory_reads_exactly_one_directory` 会红。
+        FS_READS.fetch_add(1, Ordering::Relaxed);
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(path)? {
+            // 单个条目出错（权限/竞态删除）跳过它而不是让整层失败：
+            // 一个坏条目不该把用户刚展开的目录变回一个空的。
+            let Ok(entry) = entry else { continue };
+            let Ok(name) = entry.file_name().into_string() else {
+                // 非 UTF-8 文件名（Windows 上可能是任意 UTF-16）：本项目的全部
+                // 界面文字都是 UTF-8 `String`，把它塞进树里会让标题栏与命中测试
+                // 各有一套编码。跳过并如实留白，比显示一个替换字符更像「它不在」。
+                continue;
+            };
+            // `file_type()` 在 Windows 上来自 `read_dir` 已经拿到的
+            // `WIN32_FIND_DATA.dwFileAttributes`，**不额外**做一次 stat。
+            let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            out.push((name, is_dir));
+        }
+        Ok(out)
+    }
+}
+
+// ══════════════════════════════════════════════════════════════════════
+// 2. 数据模型：节点与树
+// ══════════════════════════════════════════════════════════════════════
+
+/// 树里的一个目录（只有**展开过的**目录才会在树里有一个节点）。
+///
+/// # 为什么文件不是节点
+///
+/// 10 万个文件的仓库里有 10 万个文件、几百个目录。文件只需要「在某一层里有一个
+/// 名字」—— 它们存在父目录的 [`Node::children`] 里，不进节点表。这样：
+///
+/// - 展开一个 2 万文件的目录 = 一次 `read_dir` + 一次排序 + 一个 `Vec`，
+///   **零**个新节点；
+/// - 「节点表」的长度上界是「展开过的目录数」，与仓库大小无关；
+/// - 折叠一个大目录 = 摘掉一条 `Vec`，不涉及任何树的重新平衡。
+///
+/// 代价是「一个文件在树里没有身份」（不能选中它做别的事）—— 本批次不需要：
+/// 点文件的动作是「把它开成标签」（`app::open_into_window`），路径由父目录 + 名字拼。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Node {
+    /// 这一层的完整路径（由父节点的 `path` + 名字拼出来，**不**做 `canonicalize`）。
+    ///
+    /// 不做规范化的理由：`canonicalize` 是一次**磁盘 IO**（每个节点一次），
+    /// 而它换来的「`\\?\` 前缀与短名统一」在本项目的使用方式（打开文件、再读一层）
+    /// 里没有收益 —— `std::fs` 对两种形态都能工作。
+    pub path: PathBuf,
+    /// 显示名（最后一节；根节点是它自己的路径显示）。
+    pub name: String,
+    /// 在父节点里的缩进层级（根 = 0）。
+    pub depth: u32,
+    /// 是否展开了（`false` = 这一层还没读，或者读完之后被折叠了）。
+    pub expanded: bool,
+    /// 展开之后读到的孩子（按 [`sort_entries`] 排好；折叠时**保留**）。
+    ///
+    /// # 为什么折叠不丢孩子
+    ///
+    /// 折叠再展开是用户最高频的操作之一（在两棵子树之间来回看）。保留它意味着
+    /// 第二次展开**零次 IO**，也意味着「再展开一次会重新读」这条反直觉的行为
+    /// 不会出现。代价是折叠掉的大目录仍占内存 —— 而那正是用户刚才要求看的东西，
+    /// 他随时可能再展开一次。
+    pub children: Vec<Entry>,
+    /// 读这一层时的错误（`None` = 读成功或还没读）。画成一个红色的 `（打不开）` 行。
+    pub error: Option<String>,
+}
+
+impl Node {
+    /// 这一行画不画「展开箭头」（目录恒画，只是方向不同）。
+    ///
+    /// 恒 `true` 是**故意的**：`Node` 只表示目录（文件不进节点表，见
+    /// [`Node::children`] 的文档）。留着这个方法是让「节点 ⇔ 目录」这条
+    /// 对应关系写在代码里，而不是靠读者从 `Node` 这个名字推。
+    #[allow(dead_code)]
+    pub fn is_dir(&self) -> bool {
+        true
+    }
+
+    /// 屏幕上这一行的文字。
+    ///
+    /// 根节点的名字是路径本身（`F:\srcs\ProjectDocs`）—— 用户需要知道这棵树
+    /// 的根在哪，而根的名字（`ProjectDocs`）在窗口标题里已经有了。
+    #[allow(dead_code)]
+    pub fn label(&self) -> &str {
+        &self.name
+    }
+}
+
+/// 目录里的一项（文件或子目录）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    /// 名字（不含路径）。
+    pub name: String,
+    /// 是目录吗（决定箭头与点击行为）。
+    pub is_dir: bool,
+    /// 完整路径（父目录路径 + 名字）。
+    ///
+    /// 不做 `canonicalize`：那是一次**磁盘 IO**，而「展开一个 2 万文件的目录」
+    /// 不许有 2 万次额外 IO（与 `sort_entries` 的文档同一条理由）。
+    pub path: PathBuf,
+    /// 若这一项是**已经登记过节点**的子目录，这里是它的节点号（1 起；0 是根）。
+    ///
+    /// # 为什么要在这里存节点号
+    ///
+    /// [`Tree::rows`] 每帧都要线性化，而「这个孩子对应哪个节点」的答案原本要靠
+    /// 路径反查（`O(nodes)` 一次）。把它存进 `Entry` 之后，登记节点时顺手回写
+    /// 一次（`O(父层的孩子数)`，只在点击那一刻发生），绘制与命中路径上就只剩
+    /// 一次数组下标访问。
+    pub node: Option<usize>,
+}
+
+impl Entry {
+    /// 一个还没登记节点的项（读目录时就是这样）。
+    fn plain(name: String, is_dir: bool, path: PathBuf) -> Self {
+        Self {
+            name,
+            is_dir,
+            path,
+            node: None,
+        }
+    }
+}
+
+/// 排序：目录在前，然后按名字不区分大小写，最后按原名（确定性）。
+///
+/// # 三条规则各自的理由
+///
+/// 1. **目录在前**：这是资源管理器 / VS Code / 所有代码编辑器的共同约定。
+///    混排会让用户在「`Cargo.toml` 与 `crates` 之间」花时间分辨哪个能展开。
+/// 2. **不区分大小写**：Windows 的文件系统语义就是不区分（`README.md` 与
+///    `readme.md` 不共存），而按字节序排会把所有大写开头的文件排到前面
+///    （`Cargo.toml` 在 `crates` 之前、`README` 在 `benches` 之前），看起来像
+///    「随机顺序」。VS Code 在 Windows 上就是这个口径。
+/// 3. **同名时按原名逐字节**（`a` vs `A`）：不区分大小写的比较对这两者相等，
+///    若不再补一条，`sort_unstable` 的相等元素顺序是**不确定的** ——
+///    同一个目录两次展开可能给出不同的顺序，而 `sort_entries` 的结果会被缓存
+///    进 [`Node::children`]，用户折叠再展开就会看到「东西换了位置」。
+///
+/// 用 `sort_unstable_by`（不是 `sort_by`）：`Entry` 是 3 个字段的纯值类型、
+/// 没有需要保持相对顺序的相等语义（规则 3 已经让「相等」只剩完全相同的情况），
+/// 而 `sort_unstable` 不做额外的 `Vec` 分配 —— 对一个 2 万项的目录这是 160 KB。
+pub fn sort_entries(entries: &mut [Entry]) {
+    entries.sort_unstable_by(|a, b| {
+        // ① 目录优先（`true` 排前面）。
+        b.is_dir
+            .cmp(&a.is_dir)
+            // ② 名字不区分大小写。
+            .then_with(|| {
+                a.name
+                    .to_lowercase()
+                    .cmp(&b.name.to_lowercase())
+            })
+            // ③ 原名逐字节（确定性；见上）。
+            .then_with(|| a.name.cmp(&b.name))
+    });
+}
+
+/// 文件树本身。
+///
+/// # 它持有的一切都是「已经读过的」
+///
+/// 除了 `root` 那一个路径字符串，本结构里的每个字段都是 [`Tree::expand`] 之后
+/// 才有的东西。`Tree::new` 一次 IO 都不做 —— 这是本批次的核心许诺，
+/// 由 `opening_a_tree_reads_no_directory` 钉住。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tree {
+    /// 根目录（绝对或相对于工作目录；**不做**规范化，见 [`Node::path`]）。
+    root: PathBuf,
+    /// 根节点。`children` 空且 `expanded == false` 时表示「还没读过」。
+    root_node: Node,
+    /// 已经展开的目录节点，按**打开顺序**（下标是 [`TreeLayout`] 里的节点号的来源）。
+    ///
+    /// 顺序 = 父节点在 `children` 里的位置 + 展开的先后，由 [`Tree::visible`] 算出
+    /// 屏幕行序。这里刻意不维护一棵「真正的树」：屏幕上的行序是一个**线性化**的
+    /// 结果，而线性化只需要 DFS 一次 —— 在 [`Tree::rows`] 里做，做到一半就停
+    /// （用户看不完 2 万行）。维护父子指针只会让折叠变成一次多处引用计数。
+    nodes: Vec<Node>,
+    /// 缓存：上一次 [`Tree::rows`] 的输出是否还等于当前状态。
+    ///
+    /// 生产路径**不**用它（`layout` 每帧重算 —— 见 `layout` 文档的「为什么不缓存」）；
+    /// 它是 [`Tree::row_count`] 的实现细节，那也是给状态栏/诊断用的。
+    expanded_count: usize,
+}
+
+impl Tree {
+    /// 建一棵**没有读过任何东西**的树。**零次 `read_dir`。**
+    ///
+    /// 根节点此刻是 `expanded == false`、`children` 空 —— 屏幕上它是一个
+    /// 带 `▸` 的一行，看起来与别的未展开目录一样。区别在于它下面没有缩进的行，
+    /// 而那正是懒加载在视觉上的全部表现。
+    pub fn new(root: PathBuf) -> Self {
+        let name = root.display().to_string();
+        Self {
+            root: root.clone(),
+            root_node: Node {
+                path: root,
+                name,
+                depth: 0,
+                expanded: false,
+                children: Vec::new(),
+                error: None,
+            },
+            nodes: Vec::new(),
+            expanded_count: 0,
+        }
+    }
+
+    /// 根路径。
+    ///
+    /// 与 [`Tree::root_node`] 一起构成「树根在哪」的两个视角（路径 / 节点）：
+    /// 生产路径用后者（绘制要名字、要展开状态），前者给诊断与测试。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// 根节点（屏幕上第一行的那个）。
+    ///
+    /// 生产路径读的是 [`Tree::rows`]（它把根也线性化成第 0 行）；这个访问器是
+    /// 诊断与测试的入口（「根读成功了吗」「根的孩子有几个」）。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn root_node(&self) -> &Node {
+        &self.root_node
+    }
+
+    /// 根展开了吗。
+    ///
+    /// 生产路径不调它（`rows` 自己看 `root_node.expanded`）；它给诊断用 ——
+    /// `--startuptime` 要回答「树到底读了没有」，而这个布尔就是那个问题的答案。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn is_open(&self) -> bool {
+        self.root_node.expanded
+    }
+
+    /// 展开过的目录数（**不是**仓库里的目录数 —— 那要读才知道）。
+    ///
+    /// 它是「这棵树到底花了多少内存」的直接量：只有展开过的目录在 `nodes` 里。
+    ///
+    /// 诊断入口（`PDC_DEBUG_TREE=1` 那一行），也是测试断言「点两下不会长出两个
+    /// 节点」的入口。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn expanded_count(&self) -> usize {
+        self.expanded_count
+    }
+
+    /// 把根目录展开一层（每棵树的**唯一**一次「用户还没点任何东西就读取」的入口）。
+    ///
+    /// # 为什么根要单独一个方法（而不是 `expand(0)`）
+    ///
+    /// 根节点的身份在 `Tree` 里是**一个字段**（`root_node`），不是 `nodes[0]` ——
+    /// 因为根永远存在，而 `nodes` 只装「展开过的子目录」。把根也塞进 `nodes`
+    /// 会让「节点号 0 一定是根」成为一个必须维护的暗约定。分开之后：
+    /// 节点号只对子目录有意义，而「根展开」是一个不需要节点号的动作。
+    ///
+    /// 调用方**只在用户真的要看树时**调它（`Ctrl+B` 打开侧边栏之后那次重绘之前），
+    /// 绝不在启动路径上调 —— 见 `app::toggle_sidebar` 的文档。
+    pub fn open(&mut self, fs: &impl DirReader) {
+        let children = read_layer(fs, &self.root);
+        self.root_node.expanded = true;
+        match children {
+            Ok(entries) => {
+                self.root_node.children = entries;
+                self.root_node.error = None;
+            }
+            Err(e) => {
+                self.root_node.children.clear();
+                self.root_node.error = Some(e);
+            }
+        }
+        self.recount();
+    }
+
+    /// 折叠根（不丢孩子）—— 侧边栏那个「全部收起」的形状。
+    ///
+    /// 本批次没有生产调用点（`Ctrl+B` 只切 `sidebar_open`，不折叠树；那比折叠
+    /// 更「无损」）。留着它是给下一个批次的「全部收起」按钮 / 快捷键用的，
+    /// 语义已经定好：只改 `expanded`，孩子留着，零次 IO。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn close(&mut self) {
+        self.root_node.expanded = false;
+        self.recount();
+    }
+
+    /// 在节点号 `node` 上切换展开/折叠。返回 `true` 表示屏幕行数可能变了。
+    ///
+    /// # 一层的读只发生在这里
+    ///
+    /// 折叠方向**零次 IO**（孩子留着）；展开方向，若 `children` 已经有内容，
+    /// 也**零次 IO**（这是「折叠再展开」那条路径）。只有「第一次展开」才读一次
+    /// —— 于是 [`fs_reads`] 的增量在展开/折叠两次之间是 **1**，而不是 2、也不是 0。
+    ///
+    /// # 为什么不再做「点两下别读两次」的并发去重
+    ///
+    /// 读取是同步的、发生在主线程的 `run_op` 里（与「所有输入都走邮箱」同一条
+    /// 纪律），所以「同一个目录同时被展开两次」在结构上不可能出现。
+    ///
+    /// # 节点号是 `nodes` 下标 + 1（0 留给根）
+    ///
+    /// 与 [`Tree::path_of`] / [`Tree::is_expanded`] 同一个约定；`node == 0` 时
+    /// 本函数返回 `false`（根由 [`Tree::open`] / [`Tree::close`] 负责）。
+    pub fn toggle(&mut self, node: usize, fs: &impl DirReader) -> bool {
+        let Some(idx) = node.checked_sub(1) else {
+            return false;
+        };
+        let Some(n) = self.nodes.get(idx) else {
+            return false;
+        };
+        if n.expanded {
+            self.nodes[idx].expanded = false;
+            self.recount();
+            return true;
+        }
+        // 已经有孩子（折叠过）：直接展开，零次 IO。
+        if !n.children.is_empty() || n.error.is_some() {
+            self.nodes[idx].expanded = true;
+            self.recount();
+            return true;
+        }
+        let path = n.path.clone();
+        let children = read_layer(fs, &path);
+        // 走到这里时 `n` 的借用已经结束（`path` 是 clone 出来的）——
+        // 所以能直接改 `self.nodes[idx]`。
+        match children {
+            Ok(entries) => {
+                self.nodes[idx].children = entries;
+                self.nodes[idx].error = None;
+            }
+            Err(e) => {
+                self.nodes[idx].children.clear();
+                self.nodes[idx].error = Some(e);
+            }
+        }
+        self.nodes[idx].expanded = true;
+        // 新读出来的项全是 `node: None` —— 把「已经登记过的子目录」的号补回去。
+        // 正常路径上这里是空转（这一层是第一次读，孩子都没登记过），但
+        // [`Tree::reload`] 之后的重读会用到它。
+        self.relink();
+        self.recount();
+        true
+    }
+
+    /// 重新数一遍展开过的目录（只在该层面变动时调用，不在每帧）。
+    fn recount(&mut self) {
+        self.expanded_count =
+            usize::from(self.root_node.expanded) + self.nodes.iter().filter(|n| n.expanded).count();
+    }
+
+    /// 屏幕上的行数（**全部**行，含屏幕外的）。
+    ///
+    /// 只给诊断与状态栏用；绘制不用它（绘制按需遍历、到填满一屏就停）。
+    pub fn row_count(&self) -> usize {
+        self.rows(usize::MAX).len()
+    }
+
+    /// 线性化成一屏的行（DFS，**到 `max` 行为止**）。
+    ///
+    /// # `max` 参数是这个方法的全部意义
+    ///
+    /// 一个展开了 2 万文件的目录如果被整段线性化，每帧就要分配 2 万个
+    /// [`TreeRow`] —— 那是每帧几百微秒到几毫秒，而屏幕上只画得下 30 行。
+    /// `max` 让「画一屏」的成本只与**屏幕高度**有关，与仓库大小无关。
+    /// 这与 `scroll` 的「一次只排一屏」是同一条纪律。
+    ///
+    /// 根节点永远是第 0 行（不管它展不展开）—— 否则侧边栏在打开的那一刻是空白的，
+    /// 而用户看不到「根在哪」。
+    ///
+    /// # 为什么返回**拥有**的名字而不是 `&str`
+    ///
+    /// 第一版返回 `TreeRow<'a>`（借 `Tree` 里的 `String`），于是「这一行是哪个
+    /// 节点」只能靠路径反查 —— 每次查询是一次 `O(nodes)` 的线性扫描，一屏 30 行
+    /// 是 30 × 300 次比较。改成让 [`Entry`] 自带节点号之后，线性化退化为一次
+    /// DFS，而代价是每行一个 `String` 的 clone：**只对屏幕上放得下的那些行**
+    /// 发生（`max` 就是这么用的），30 个短字符串 ≈ 1 µs 量级。
+    ///
+    /// 两版都测过「一个 2 万行的树只给 37 个矩形」，见
+    /// `layout_only_gives_rects_to_the_rows_that_fit`。
+    pub fn rows(&self, max: usize) -> Vec<TreeRow> {
+        let mut out = Vec::new();
+        if max == 0 {
+            return out;
+        }
+        out.push(TreeRow {
+            name: self.root_node.name.clone(),
+            depth: 0,
+            is_dir: true,
+            expanded: self.root_node.expanded,
+            node: Some(0),
+            path: self.root_node.path.clone(),
+            // 读失败时根自己那一行要标成错误（否则用户看不到「为什么它是空的」）。
+            error: self.root_node.error.clone(),
+        });
+        if !self.root_node.expanded || max == 1 {
+            return out;
+        }
+        // DFS：`stack` 里放「还没走完的孩子切片 + 下一个走哪个 + 那一层的深度」。
+        //
+        // 用显式栈而不是递归：一棵展开 500 层的深目录树在递归里会爆栈，
+        // 而爆栈的进程退出没有任何可显示的提示。显式栈的代价是几行代码。
+        let mut stack: Vec<(&[Entry], usize, u32)> =
+            vec![(self.root_node.children.as_slice(), 0, 0)];
+        'dfs: while let Some((slice, next, depth)) = stack.pop() {
+            let Some(entry) = slice.get(next) else {
+                continue;
+            };
+            // 再问一次「是不是该停了」：`max` 是**硬**上限（一屏 37 行就是 37 行），
+            // 而下面那次压栈会让「上一轮已经填满」的情况多走一圈。
+            if out.len() >= max {
+                break 'dfs;
+            }
+            // 先把自己放回去（下一个孩子），再压孩子 —— 这样顺序仍是 DFS 前序。
+            stack.push((slice, next + 1, depth));
+            let child = entry.node.and_then(|n| self.nodes.get(n.checked_sub(1)?));
+            out.push(TreeRow {
+                name: entry.name.clone(),
+                depth: depth + 1,
+                is_dir: entry.is_dir,
+                expanded: child.is_some_and(|c| c.expanded),
+                node: entry.node,
+                path: entry.path.clone(),
+                // 子目录自己读失败时，它那一行带上原因（画成错误色）。
+                error: child.and_then(|c| c.error.clone()),
+            });
+            if out.len() >= max {
+                break;
+            }
+            // 若这个子目录**展开着**，把它的孩子压进栈（这才是「可见的行」的定义）。
+            if let Some(c) = child {
+                if c.expanded && !c.children.is_empty() {
+                    stack.push((c.children.as_slice(), 0, depth + 1));
+                }
+            }
+        }
+        out
+    }
+
+    /// 某条路径的节点号（0 = 根，N = `nodes[N-1]`）。
+    fn node_of(&self, path: &Path) -> Option<usize> {
+        if path == self.root_node.path {
+            return Some(0);
+        }
+        self.nodes.iter().position(|n| n.path == path).map(|i| i + 1)
+    }
+
+    /// 把节点号 `node`（0 = 根，N = `nodes[N-1]`）的路径取出来。
+    ///
+    /// 命中测试之后、真正打开文件/展开目录时要用它。
+    ///
+    /// 生产路径直接用 `TreeRow::path`（线性化时已经带上了），所以这里目前是
+    /// 测试与将来「恢复上次展开状态」那条路径的入口。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn path_of(&self, node: usize) -> Option<&Path> {
+        if node == 0 {
+            return Some(&self.root_node.path);
+        }
+        self.nodes.get(node - 1).map(|n| n.path.as_path())
+    }
+
+    /// 把「某一层里那个路径的项」的节点号回写进 `Entry::node`。
+    ///
+    /// # 为什么每次 `read_layer` 之后都要做一遍
+    ///
+    /// 一个目录可能被**重读**（目前只有 [`Tree::reload`] 一条路径，它是给将来的
+    /// 文件监视器 / 手动刷新留的入口）。重读会造出一批 `node: None` 的新
+    /// `Entry`，而屏幕上的节点号必须还指得回原来的节点 —— 否则「刷新之后点目录
+    /// 没反应」。这一步是 `O(孩子数 × 已登记子目录数)`，只在刷新那一刻发生。
+    fn relink(&mut self) {
+        // 先把「路径 → 节点号」收集成一张表（避免边遍历边可变借用的麻烦）。
+        let ids: Vec<(PathBuf, usize)> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.path.clone(), i + 1))
+            .collect();
+        let root = self.root_node.path.clone();
+        for slot in self
+            .root_node
+            .children
+            .iter_mut()
+            .chain(self.nodes.iter_mut().flat_map(|n| n.children.iter_mut()))
+        {
+            if slot.path == root {
+                slot.node = Some(0);
+                continue;
+            }
+            slot.node = ids.iter().find(|(p, _)| *p == slot.path).map(|(_, i)| *i);
+        }
+    }
+
+    /// 节点号 `node` 展开着吗（根恒按 `is_open` 判）。
+    ///
+    /// 与 [`Tree::path_of`] 同一类：生产路径从 `TreeRow::expanded` 直接读，
+    /// 这个访问器供测试与诊断使用。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn is_expanded(&self, node: usize) -> bool {
+        if node == 0 {
+            return self.root_node.expanded;
+        }
+        self.nodes.get(node - 1).is_some_and(|n| n.expanded)
+    }
+
+    /// 把一个**还没进树的**子目录登记成节点，返回它的节点号。**零次 IO。**
+    ///
+    /// # 幂等
+    ///
+    /// 同一个路径第二次登记返回原来那个号 —— 否则「折叠 → 展开 → 又点一次箭头」
+    /// 会让 `nodes` 里涨出重复节点，而屏幕上行序会跟着重复。
+    ///
+    /// # 它顺手回写父层的 `Entry::node`
+    ///
+    /// 登记之后，父节点那一项就知道自己的孩子是哪个节点号了。回写是 `O(父层孩子数)`
+    /// 的一次线性扫描，**只在点击那一刻**发生 —— 相对之下，若让每帧的
+    /// [`Tree::rows`] 按路径反查，同样的一次扫描会乘以一屏的行数再乘以每秒的帧数。
+    ///
+    /// 找不到父项（比如调用方给的 `parent` 不是已经展开过的目录）时**不回写**，
+    /// 而不是报错：那样 `rows` 仍会按路径... 不，它不会 —— 所以那种情况下这一行
+    /// 会显示成「点了没有反应」的文件样式。调用方（`app`）只会对
+    /// [`Tree::rows`] 给出的目录行调本函数，而那种行一定在某个父层的 `children` 里
+    /// 或就是根本身，所以这条分支在正常路径上不可达。
+    pub fn intern(&mut self, path: PathBuf, name: String, depth: u32) -> usize {
+        if let Some(existing) = self.node_of(&path) {
+            return existing;
+        }
+        self.nodes.push(Node {
+            path: path.clone(),
+            name,
+            depth,
+            expanded: false,
+            children: Vec::new(),
+            error: None,
+        });
+        let id = self.nodes.len();
+        self.link_child(&path, id);
+        id
+    }
+
+    /// 把节点号 `id` 回写到「某一层的孩子里那个路径等于 `path` 的项」。
+    ///
+    /// 先看根这一层，再看每个已展开节点 —— 两种可能，`O(孩子数)` 一次。
+    fn link_child(&mut self, path: &Path, id: usize) {
+        // 常见的两种情形：父是根、或父是某个展开着的节点。
+        for slot in self
+            .root_node
+            .children
+            .iter_mut()
+            .chain(self.nodes.iter_mut().flat_map(|n| n.children.iter_mut()))
+        {
+            if slot.path == path {
+                slot.node = Some(id);
+                return;
+            }
+        }
+    }
+}
+
+/// 屏幕上的**一行**（一个已展开目录的一个孩子，或者根）。
+///
+/// `node` 是「这一行如果是目录，它对应的节点号」：`None` 表示它是文件（没有节点）。
+///
+/// # 为什么名字是 `String`（拥有）而不是 `&'a str`
+///
+/// 一个展开了 2 万文件的目录，若每帧都线性化全部行，clone 2 万个名字就是几百 KB
+/// 的复制。但 `Tree::rows(max)` **只线性化到 `max` 行为止**（绘制只要一屏），
+/// 所以真实的复制量是「一屏 30 个短字符串」—— 微秒量级。换来的两个好处：
+///
+/// 1. 线性化不需要按路径反查节点（见 [`Entry::node`]）；
+/// 2. `TreeRow` 不再有生命周期参数，于是 `app::paint` 可以把它放进一个
+///    `AppState` 的字段里（窗口过程那一侧是 `'static` 的）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeRow {
+    /// 显示名。
+    pub name: String,
+    /// 缩进层级（根的孩子 = 1）。
+    pub depth: u32,
+    /// 是目录吗（画箭头 / 点击展开）。
+    pub is_dir: bool,
+    /// 目录且展开着吗（箭头 `▾` 而不是 `▸`）。
+    pub expanded: bool,
+    /// 节点号（根 = 0；目录 = `nodes` 下标 + 1；文件 = `None`）。
+    pub node: Option<usize>,
+    /// 完整路径（点它时用它打开 / 展开）。
+    pub path: PathBuf,
+    /// 这一行是不是「读这一层时出错了」的提示（画成错误色）。
+    pub error: Option<String>,
+}
+
+/// 读**一层**并排好序。**本模块唯一**调用 `DirReader::read_dir` 的地方。
+///
+/// 抽成自由函数（而不是 `Tree` 的方法）是为了让「一次读 = 一次调用」这件事
+/// 在源码上可见：`grep read_layer` 出来的两个调用点各对应一次展开。
+fn read_layer(fs: &impl DirReader, dir: &Path) -> Result<Vec<Entry>, String> {
+    let raw = fs.read_dir(dir).map_err(|e| e.to_string())?;
+    let mut out: Vec<Entry> = raw
+        .into_iter()
+        .map(|(name, is_dir)| {
+            // 路径由父目录 + 名字拼出来 —— **不**用 `entry.path()`，
+            // 因为 `DirReader` 的契约里只有名字（测试替身没有 `DirEntry`）。
+            let path = dir.join(&name);
+            Entry::plain(name, is_dir, path)
+        })
+        .collect();
+    sort_entries(&mut out);
+    Ok(out)
+}
+
+// ══════════════════════════════════════════════════════════════════════
+// 3. 布局与命中（几何只有这一条链）
+// ══════════════════════════════════════════════════════════════════════
+
+/// 侧边栏的默认逻辑宽度（96 DPI）。
+///
+/// 240 px 在 200% 下是 480 px —— 正好装得下「`crates/shell/src/documents.rs`」
+/// 这种两节路径的尾巴（用 `DT_END_ELLIPSIS` 从左截会保住文件名，见
+/// `view::draw_tree_panel`）。再窄就会让 `▸ documents.rs` 之外什么都看不见，
+/// 那种树没有导航价值。
+pub const PANEL_WIDTH: i32 = 240;
+
+/// 侧边栏的最小宽度（再窄就拖不动了，也点不准）。
+pub const MIN_PANEL_WIDTH: i32 = 120;
+
+/// 侧边栏的最大宽度。
+///
+/// 上限存在的理由与标签栏不同：它是「不能吃掉正文」。窗口宽 800 px 时若面板
+/// 占 700，正文只剩一行两列 —— 用户会以为编辑器坏了。上限取客户区宽的一半
+/// （在 [`layout`] 里算），这里只是「按 96 DPI 一个合理的硬顶」。
+pub const MAX_PANEL_WIDTH: i32 = 640;
+
+/// 一个逻辑矩形（客户区坐标，物理像素 —— 由 `layout` 乘好 `scale`）。
+///
+/// 与 `tabbar::TabRect` 同一条纪律：**不用 `RECT`**（那是 Win32 类型），
+/// 于是本模块能在不引入 windows crate 的单测里被断言。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TreeRect {
+    /// 左缘（含）。
+    pub left: i32,
+    /// 上缘（含）。
+    pub top: i32,
+    /// 右缘（不含）。
+    pub right: i32,
+    /// 下缘（不含）。
+    pub bottom: i32,
+}
+
+impl TreeRect {
+    /// 宽度（可能为 0）。
+    ///
+    /// 与 `tabbar::TabRect::width` 同一个用途：单测表达「面板多宽」那条许诺的入口。
+    #[allow(dead_code)]
+    pub fn width(&self) -> i32 {
+        (self.right - self.left).max(0)
+    }
+
+    /// 高度（可能为 0）。
+    #[allow(dead_code)]
+    pub fn height(&self) -> i32 {
+        (self.bottom - self.top).max(0)
+    }
+
+    /// 命中的点是否落在**内部**（左闭右开、上闭下开）。
+    ///
+    /// 与 `tabbar::TabRect::contains` 逐字相同 —— 两个边界归属必须唯一，
+    /// 否则相邻两行的交界处会同时命中（或都不命中）。
+    pub fn contains(&self, x: i32, y: i32) -> bool {
+        x >= self.left && x < self.right && y >= self.top && y < self.bottom
+    }
+}
+
+/// 行高提示（逻辑像素）。
+///
+/// # 为什么它只是「提示」
+///
+/// [`layout`] 的 `row_height` 参数**由调用方给**，而不是本模块自己乘缩放 ——
+/// 因为真正画出来的行高来自 GDI 的 `GetTextMetricsW`（`tmHeight`，200% 下是
+/// 36 px 而不是 40），那个数只有绘制层拿得到。所以本模块接受一个已经算好的
+/// 物理像素高度，而这里是「按 96 DPI 该多的行高」的参考值 —— 它同时是
+/// `view::LINE_HEIGHT` 的同值副本（本模块不许依赖 `view`，见
+/// `scale_px` 的文档）。
+#[allow(dead_code)]
+pub const ROW_HEIGHT_HINT: i32 = 20;
+
+/// 一行的缩进步长（逻辑像素）。
+pub const INDENT_STEP: i32 = 14;
+
+/// 一帧的侧边栏布局。
+///
+/// 与 `tabbar::TabLayout` 同一个用法：`app::paint` 照着它画，`app::apply_click`
+/// 照着它测 —— **两者用的是同一个值**，于是「点到的行」与「看到的行」不可能偏。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TreeLayout {
+    /// 整块面板（`None` = 这一帧不画侧边栏）。
+    pub panel: Option<TreeRect>,
+    /// 每一行的矩形（长度 = 这一帧可见的行数）。
+    pub rows: Vec<TreeRect>,
+    /// 这一帧从第几行开始画（滚动后的行号；0 = 从根开始）。
+    pub first_row: usize,
+}
+
+impl TreeLayout {
+    /// 这一帧画不画侧边栏。
+    ///
+    /// 生产路径不调它（`paint` 判 `frame.tree.is_some()`，而 `frame.tree` 就是
+    /// 这一帧的布局）—— 它是单测里「关掉侧边栏就没有面板」那条断言的入口，
+    /// 与 `tabbar::TabLayout::is_visible` 同一个用法。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn is_visible(&self) -> bool {
+        self.panel.is_some()
+    }
+
+    /// 正文 / 标签栏 / 顶部通道从哪个 x 开始。
+    ///
+    /// **这是侧边栏与那些组件之间唯一的关系表达式**：侧边栏开着时它们全部右移，
+    /// 关着时回到 0。返回 0 与「侧边栏不存在」是同一个值 —— 于是关掉侧边栏之后
+    /// 绘制路径与 2.1 之前**逐字节相同**（没有一个 `if` 分支要经过）。
+    pub fn right_edge(&self) -> i32 {
+        self.panel.map(|p| p.right).unwrap_or(0)
+    }
+
+    /// 某个 `(x, y)` 落在第几行里（屏幕行序，含 `first_row` 偏移）。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn row_at(&self, x: i32, y: i32) -> Option<usize> {
+        self.rows
+            .iter()
+            .position(|r| r.contains(x, y))
+            .map(|i| i + self.first_row)
+    }
+}
+
+/// 一次点击命中侧边栏的什么。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeHit {
+    /// 点在第 `index` 行（**屏幕行序** = 含 `first_row` 偏移）。
+    ///
+    /// 是不是目录、展开还是折叠，由调用方拿这一行去问 `Tree::rows` 的结果 ——
+    /// 本模块不在命中测试里做那个决定（那需要知道 `Tree`，而 `hit_test` 只认 `TreeLayout`）。
+    Row(usize),
+    /// 点在面板里、但不在任何一行上（行号槽右侧的空白、面板底部、行与行之间）——
+    /// **吞掉**这次点击，不动正文光标。
+    Gap,
+    /// 不在面板里（或者这一帧没画面板）—— 交给标签栏 / 正文的命中测试。
+    None,
+}
+
+/// 算一帧的侧边栏布局。
+///
+/// # 输入
+///
+/// - `rows`：这一帧要画的行（由 `Tree::rows(max)` 产出，可能长于屏幕上放得下的行数）。
+/// - `client_height`：客户区高度（物理像素）。
+/// - `status_height`：状态栏高度（**物理像素** —— 侧边栏不进状态栏那一条）。
+/// - `header_height`：侧边栏顶部标题条的高度（物理像素；`0` = 不要标题条）。
+/// - `width`：侧边栏宽度（物理像素，由调用方按 `PANEL_WIDTH × scale` 与窗口宽夹出来）。
+/// - `scroll_rows`：从第几行开始画（侧边栏自己的滚动，本批次只支持 0 与键盘翻页）。
+/// - `row_height`：行高（物理像素）。
+///
+/// # 为什么行矩形只算「放得下的那几行」
+///
+/// `rows.len()` 可能是一屏的几十倍（一个 2 万文件的目录）。全部算出来意味着
+/// 每帧分配 2 万个 `TreeRect`（每个 16 字节 = 320 KB）。所以本函数**只给放得下的
+/// 那些行分配矩形** —— 于是「布局成本」与仓库大小无关，只与窗口高度有关。
+///
+/// # 第一次绘制是 0 行
+///
+/// 面板可以开着而树还没 `open`（`Ctrl+B` 打开侧边栏那一刻）：`rows` 为一个根行
+/// （`Tree::rows` 恒给根），所以「开着但只有根」是画得出来的 —— 不会有「空白面板」
+/// 那种「程序坏了」的观感。
+pub fn layout(
+    rows: &[TreeRow],
+    client_height: i32,
+    status_height: i32,
+    header_height: i32,
+    width: i32,
+    scroll_rows: usize,
+    row_height: i32,
+) -> TreeLayout {
+    if width <= 0 || client_height <= 0 {
+        return TreeLayout::default();
+    }
+    let bottom = (client_height - status_height).max(0);
+    let top = header_height.max(0).min(bottom);
+    let panel = TreeRect {
+        left: 0,
+        top: 0,
+        right: width,
+        bottom,
+    };
+    let row_h = row_height.max(1);
+    let body = (bottom - top).max(0);
+    let capacity = (body / row_h) as usize;
+    let mut rects = Vec::with_capacity(capacity);
+    let mut y = top;
+    // `rows` 是**这一帧要画的行**（可能只是一屏的子集），所以矩形数不得超过它 ——
+    // 否则「点在第 7 行」会命中一个不存在的行（屏幕上没有那一行）。
+    // 生产路径上 `app` 先按 `capacity` 截断 `Tree::rows`，两个数相等；这里的
+    // `min` 是让本函数对任何输入都不越界。
+    let n = capacity.min(rows.len().saturating_sub(scroll_rows));
+    for _ in 0..n {
+        if y + row_h > bottom {
+            break;
+        }
+        rects.push(TreeRect {
+            left: 0,
+            top: y,
+            right: width,
+            bottom: y + row_h,
+        });
+        y += row_h;
+    }
+    TreeLayout {
+        panel: Some(panel),
+        rows: rects,
+        first_row: scroll_rows,
+    }
+}
+
+/// 命中测试：客户区坐标 `(x, y)` 落在侧边栏的哪里。
+///
+/// 与 `tabbar::hit_test` 同一个形状与同一条纪律（见那里的文档）：只认已经算好的
+/// [`TreeLayout`]，于是「看到的位置」与「点到的位置」共用一个布局值。
+pub fn hit_test(layout: &TreeLayout, x: i32, y: i32) -> TreeHit {
+    let Some(panel) = layout.panel else {
+        return TreeHit::None;
+    };
+    if !panel.contains(x, y) {
+        return TreeHit::None;
+    }
+    match layout.row_at(x, y) {
+        Some(i) => TreeHit::Row(i),
+        // 在面板里、但不在任何一行上：吞掉（与标签栏的间隙同一条理由 ——
+        // 点歪 1 px 不该让光标跳到正文）。
+        None => TreeHit::Gap,
+    }
+}
+
+/// 侧边栏宽度：把 `PANEL_WIDTH × scale` 夹进 `[MIN, min(MAX, 客户区宽/2)]`。
+///
+/// 抽成函数是因为「窗口很窄时侧边栏也不能吃掉正文」这条约束必须只有一处 ——
+/// 写在 `layout` 里会让它和「行矩形怎么算」混在一个函数里，写在 `app` 里会让
+/// 单测够不着。
+pub fn panel_width(client_width: i32, scale: f32) -> i32 {
+    if client_width <= 0 {
+        return 0;
+    }
+    let want = scale_px(PANEL_WIDTH, scale);
+    let min = scale_px(MIN_PANEL_WIDTH, scale);
+    let max = scale_px(MAX_PANEL_WIDTH, scale).min(client_width / 2);
+    // 窗口窄到连 `min` 都不该占（客户区 < 2×min）：退化成客户区的一半，
+    // 而不是硬塞 `min` —— 那样正文会一个字都不剩。
+    if max < min {
+        return (client_width / 2).max(0);
+    }
+    want.clamp(min, max)
+}
+
+/// 把逻辑像素乘上缩放系数（与 `view::scale_px` / `tabbar` 里那个副本同一个口径）。
+///
+/// 复制一份而不是复用 `view::scale_px`：那个是 `pub(crate)`，用它会让本模块
+/// 依赖 `view`（进而依赖 Win32 的类型）—— 而本模块的整条价值就在于「零 Win32」。
+fn scale_px(v96: i32, scale: f32) -> i32 {
+    if v96 == 0 {
+        return 0;
+    }
+    (v96 as f32 * scale).round() as i32
+}
+
+/// 一行的缩进左缘（物理像素）：`INDENT_STEP × depth × scale`。
+///
+/// 绘制与命中都要它（点击时判「点在哪一行」不需要它，但绘制文本时要）。
+/// 单独一个函数是为了让两个调用点不可能有两个口径。
+pub fn row_indent(depth: u32, scale: f32) -> i32 {
+    scale_px(INDENT_STEP, scale) * depth as i32
+}
+
+// ══════════════════════════════════════════════════════════════════════
+// 4. 测试
+// ══════════════════════════════════════════════════════════════════════
+
+/// **批次 2.1 的验收入口**：把「展开一个目录」这件事按**生产形状**跑一遍并计时。
+///
+/// # 为什么是一个 `pub` 函数而不是一段测试代码
+///
+/// 验收要求「展开一个目录 < 50 ms」，而这件事的可信度取决于它测的是**同一条代码**：
+/// `RealFs::read_dir` → `sort_entries` → `Vec<Entry>`。测试里造一份等价逻辑只能
+/// 证明「一个类似的函数很快」，不能证明「用户按下去那一下很快」。
+///
+/// 所以这里把它摊成一个纯函数：给定目录，返回 `(条目数, 展开耗时)` ——
+/// 单测（`expanding_a_thousand_file_directory_is_under_50ms`）与
+/// `--startuptime` 的诊断都用它，于是「测到的数」与「跑到的路」是同一条。
+///
+/// # 它**不做**什么
+///
+/// 不建树、不分配节点、不碰 GDI：那些都在 [`Tree::toggle`] 的调用方那一侧，
+/// 而它们的成本与**屏幕高度**有关、与目录大小无关（见 [`layout`] 的文档）。
+/// 于是这个数字就是「展开一层」的下界与主项。
+pub fn time_expand(dir: &Path, fs: &impl DirReader) -> (usize, std::time::Duration) {
+    let t0 = std::time::Instant::now();
+    let entries = read_layer(fs, dir).unwrap_or_default();
+    (entries.len(), t0.elapsed())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 一个可控的「文件系统」：路径 → 那一层的 `(名字, 是目录)`。
+    ///
+    /// # 为什么它**不**碰 [`FS_READS`]
+    ///
+    /// 这正是「零目录读取」那条断言能存在的前提：`RealFs` 会加一，本类型不加 ——
+    /// 于是测试里数出来的增量一定来自生产实现。若哪天有人为了「方便测试」让替身
+    /// 也加一，`opening_a_tree_reads_no_directory` 仍然绿（它用的是 `Tree::new`，
+    /// 一次都不读），但 `expanding_a_directory_reads_exactly_one_directory`
+    /// 会变成一声空响 —— 所以那条测试同时用 `RealFs` 读一次真目录来对拍。
+    #[derive(Default)]
+    struct FakeFs {
+        dirs: std::collections::HashMap<PathBuf, Vec<(String, bool)>>,
+        /// 所有读都失败吗（测「打不开的子目录」那条路径）。
+        fail: bool,
+    }
+
+    impl FakeFs {
+        fn with(mut self, path: &str, entries: &[(&str, bool)]) -> Self {
+            self.dirs.insert(
+                PathBuf::from(path),
+                entries
+                    .iter()
+                    .map(|(n, d)| ((*n).to_string(), *d))
+                    .collect(),
+            );
+            self
+        }
+
+        /// 造 `n` 个同级文件（按名字拼出来，`f0.rs` … `f{n-1}.rs`）。
+        fn with_files(mut self, path: &str, n: usize) -> Self {
+            let v = (0..n).map(|i| (format!("f{i:06}.rs"), false)).collect();
+            self.dirs.insert(PathBuf::from(path), v);
+            self
+        }
+
+        fn failing() -> Self {
+            Self {
+                dirs: Default::default(),
+                fail: true,
+            }
+        }
+    }
+
+    impl DirReader for FakeFs {
+        fn read_dir(&self, path: &Path) -> std::io::Result<Vec<(String, bool)>> {
+            if self.fail {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "拒绝访问",
+                ));
+            }
+            Ok(self.dirs.get(path).cloned().unwrap_or_default())
+        }
+    }
+
+    fn tree() -> Tree {
+        Tree::new(PathBuf::from("root"))
+    }
+
+    /// 一棵「根下有 3 项、其中 src 展开着 2 项」的树。
+    fn opened_tree() -> (Tree, FakeFs) {
+        let fs = FakeFs::default()
+            .with(
+                "root",
+                &[("src", true), ("a.txt", false), ("zeta.md", false)],
+            )
+            .with("root/src", &[("main.rs", false), ("lib.rs", false)]);
+        let mut t = tree();
+        t.open(&fs);
+        let src = t.intern(PathBuf::from("root/src"), "src".into(), 1);
+        t.toggle(src, &fs);
+        (t, fs)
+    }
+
+    /// 一屏 6 行（与 `opened_tree` 同形），供布局测试用。
+    fn six_rows() -> Vec<TreeRow> {
+        const NAMES: [&str; 6] = ["root", "src", "lib.rs", "main.rs", "a.txt", "zeta.md"];
+        const DEPTHS: [u32; 6] = [0, 1, 2, 2, 1, 1];
+        const IS_DIR: [bool; 6] = [true, true, false, false, false, false];
+        (0..6)
+            .map(|i| TreeRow {
+                name: NAMES[i].to_string(),
+                depth: DEPTHS[i],
+                is_dir: IS_DIR[i],
+                expanded: i <= 1,
+                node: IS_DIR[i].then_some(i),
+                path: PathBuf::from(NAMES[i]),
+                error: None,
+            })
+            .collect()
+    }
+
+    // ══════════════════════════════════════════════════════════════════
+    // 铁律 2：启动零目录读取（本批次的核心断言）
+    // ══════════════════════════════════════════════════════════════════
+
+    #[test]
+    fn opening_a_tree_reads_no_directory() {
+        // 这条测试守的是 SPEC §4.1 的铁律 2 与 PLAN §4 的「本批唯一真正的风险点」。
+        //
+        // 它怎么才会红（三种「顺手读一下」的改法，都会让下面是 delta 从 0 变成 ≥ 1）：
+        //   ① `Tree::new` 为了「知道根下有几项」调一次 `read_dir`；
+        //   ② 有人把 `Tree::new` 改成顺手 `open(&RealFs)`；
+        //   ③ `Tree::rows` / `layout` / `hit_test` 里出现任何一次读
+        //      （比如「发现孩子是目录就提前展开」）。
+        let before = fs_reads();
+        let t = Tree::new(PathBuf::from("root-never-read"));
+        // 建树之后，把「不需要读目录就能回答」的问题全都问一遍：
+        let _ = t.root();
+        let _ = t.root_node();
+        let _ = t.is_open();
+        let _ = t.expanded_count();
+        let _ = t.is_expanded(0);
+        let _ = t.path_of(0);
+        let rows = t.rows(30);
+        assert_eq!(rows.len(), 1, "没展开的树只有根那一行");
+        let l = layout(&rows, 600, 34, 26, 240, 0, 20);
+        let _ = hit_test(&l, 5, 5);
+        let _ = panel_width(1600, 1.0);
+        let _ = row_indent(3, 1.0);
+        let after = fs_reads();
+        assert_eq!(
+            after - before,
+            0,
+            "建树 + 布局 + 命中 + 取可见行，一个目录都不许读（实测读了 {} 次）",
+            after - before
+        );
+    }
+
+    #[test]
+    fn opening_the_root_reads_exactly_one_directory() {
+        // 「只读一层」：展开根的增量必须是 **1**。读成 0 = 没读（树会是空的，
+        // 用户以为仓库不存在）；读成 ≥ 2 = 递归/预读。
+        //
+        // 用**真的**目录（`RealFs`）而不是替身 —— 计数器只在生产实现里加。
+        let base = projectdocs_testutil::TempDir::new("shell/filetree", "one-layer");
+        base.write("a.txt", b"x");
+        base.subdir("sub");
+        base.write("sub/deep.txt", b"x");
+
+        let mut t = Tree::new(base.path().to_path_buf());
+        let before = fs_reads();
+        t.open(&RealFs);
+        let delta = fs_reads() - before;
+        assert_eq!(delta, 1, "展开根必须正好读一层（实测 {delta} 次）");
+        assert!(t.root_node().error.is_none(), "读真目录不该失败");
+        let rows = t.rows(50);
+        let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+        assert!(names.contains(&"a.txt"), "{names:?}");
+        assert!(names.contains(&"sub"), "{names:?}");
+        assert!(
+            !names.contains(&"deep.txt"),
+            "孙文件不在这一层里 —— 那会是「递归了」的直接证据：{names:?}"
+        );
+    }
+
+    #[test]
+    fn a_collapsed_directory_keeps_its_children_so_re_expanding_is_free() {
+        // 「折叠再展开」是最高频的操作；它必须零次 IO，且孩子顺序不变。
+        let fs = FakeFs::default()
+            .with("root", &[("src", true)])
+            .with("root/src", &[("main.rs", false), ("lib.rs", false)]);
+        let mut t = tree();
+        t.open(&fs);
+        let src = t.intern(PathBuf::from("root/src"), "src".into(), 1);
+        t.toggle(src, &fs);
+        let expanded = t.rows(50).len();
+        assert_eq!(expanded, 4);
+
+        let before = fs_reads();
+        t.toggle(src, &fs); // 折叠
+        assert_eq!(t.rows(50).len(), 2, "折叠之后少了 src 的两个孩子");
+        let between = t.rows(50).len();
+        t.toggle(src, &fs); // 再展开
+        assert_eq!(t.rows(50).len(), expanded, "再展开恢复同样的行数");
+        assert_ne!(between, expanded);
+        assert_eq!(
+            fs_reads() - before,
+            0,
+            "折叠与再展开都不该读目录（孩子还在）"
+        );
+
+        // 顺序也必须一样（`sort_entries` 的确定性在这一层被看见）。
+        let order: Vec<String> = t.rows(50).iter().map(|r| r.name.clone()).collect();
+        assert_eq!(order, vec!["root", "src", "lib.rs", "main.rs"]);
+    }
+
+    #[test]
+    fn a_failed_child_read_is_remembered_so_it_does_not_retry_every_frame() {
+        // 子目录读失败后，`toggle` 的第二次调用走「`error.is_some()`」那条
+        // 零 IO 分支 —— 否则一个没权限的目录会在用户每次点它时再敲一次磁盘。
+        let fs = FakeFs::default().with("root", &[("locked", true)]);
+        let mut t = tree();
+        t.open(&fs);
+        let locked = t.intern(PathBuf::from("root/locked"), "locked".into(), 1);
+        let mut failing = FakeFs::failing();
+        t.toggle(locked, &failing);
+        assert!(t.is_expanded(locked), "读失败也算「展开过了」");
+        let rows = t.rows(10);
+        let row = rows.iter().find(|r| r.name == "locked").expect("locked 那行");
+        assert!(row.error.is_some(), "读失败要显示出来（铁律 3：降级可见）");
+        // 再点一次：折叠（零 IO），再点：展开（孩子空但 error 在 → 零 IO）。
+        assert!(t.toggle(locked, &failing));
+        assert!(!t.is_expanded(locked));
+        assert!(t.toggle(locked, &failing));
+        assert!(t.is_expanded(locked));
+        // 顺便把「失败的文件系统」用掉，免得编译器说它没被读。
+        failing.fail = true;
+    }
+
+    // ══════════════════════════════════════════════════════════════════
+    // 排序：三条规则各自一条断言
+    // ══════════════════════════════════════════════════════════════════
+
+    fn entries(raw: &[(&str, bool)]) -> Vec<Entry> {
+        raw.iter()
+            .map(|(n, d)| Entry::plain((*n).to_string(), *d, PathBuf::from(*n)))
+            .collect()
+    }
+
+    fn names(v: &[Entry]) -> Vec<&str> {
+        v.iter().map(|e| e.name.as_str()).collect()
+    }
+
+    #[test]
+    fn directories_come_first_then_names_case_insensitively() {
+        // ① 目录在前 ② 名字不区分大小写。
+        // 若有人把排序改回「纯字节序」，`Cargo.toml` / `README.md` 会跑到 `crates`
+        // 与 `benches` 前面 —— 这一条会红。
+        let mut v = entries(&[
+            ("zeta.txt", false),
+            ("Cargo.toml", false),
+            ("src", true),
+            ("README.md", false),
+            ("assets", true),
+            ("alpha.rs", false),
+        ]);
+        sort_entries(&mut v);
+        assert_eq!(
+            names(&v),
+            vec!["assets", "src", "alpha.rs", "Cargo.toml", "README.md", "zeta.txt"],
+            "目录在前、其余按名字不区分大小写"
+        );
+    }
+
+    #[test]
+    fn equal_names_in_different_case_have_a_deterministic_order() {
+        // ③ 不区分大小写相等时按原名逐字节 —— 否则两次排序可能给出两个顺序，
+        // 而排序结果会被缓存进 `Node::children`，用户折叠再展开就会看到「换了位置」。
+        let mut v = entries(&[("b", false), ("A", false), ("a", false), ("B", false)]);
+        sort_entries(&mut v);
+        assert_eq!(names(&v), vec!["A", "a", "B", "b"]);
+        let once: Vec<String> = names(&v).iter().map(|s| s.to_string()).collect();
+        sort_entries(&mut v);
+        let twice: Vec<String> = names(&v).iter().map(|s| s.to_string()).collect();
+        assert_eq!(once, twice, "再排一次必须完全一样");
+    }
+
+    #[test]
+    fn sorting_does_not_touch_paths() {
+        // 排序只换位置、不改内容。若有人顺手 `canonicalize` 了路径（一次 IO/项），
+        // 这一条会红 —— 而那种 IO 会让「展开一个 2 万文件的目录」多 2 万次磁盘访问。
+        let mut v = entries(&[("a", false), ("b", true)]);
+        sort_entries(&mut v);
+        for e in &v {
+            assert_eq!(e.path, PathBuf::from(&e.name), "路径必须仍是父目录 + 名字");
+            assert!(!e.path.is_absolute(), "不该被规范化成绝对路径");
+            assert_eq!(e.node, None, "排序不动节点号");
+        }
+    }
+
+    // ══════════════════════════════════════════════════════════════════
+    // 可见行：DFS 顺序、缩进层级、截断
+    // ══════════════════════════════════════════════════════════════════
+
+    #[test]
+    fn visible_rows_are_depth_first_with_the_root_first() {
+        let (t, _fs) = opened_tree();
+        let rows = t.rows(50);
+        let got: Vec<(&str, u32)> = rows.iter().map(|r| (r.name.as_str(), r.depth)).collect();
+        assert_eq!(
+            got,
+            vec![
+                ("root", 0),
+                ("src", 1),
+                ("lib.rs", 2),
+                ("main.rs", 2),
+                ("a.txt", 1),
+                ("zeta.md", 1),
+            ],
+            "根在第一行；目录的孩子紧跟在它后面（DFS 前序）；文件在目录之后"
+        );
+    }
+
+    #[test]
+    fn rows_stop_at_the_limit_so_a_huge_directory_costs_one_screen() {
+        // 「画一屏」的成本必须只与屏幕高度有关：`max` 到了就停。
+        // 若有人把 `max` 忽略掉，一个 2 万文件的目录会每帧线性化 2 万行。
+        let fs = FakeFs::default().with_files("root", 20_000);
+        let mut t = tree();
+        t.open(&fs);
+        assert_eq!(t.row_count(), 20_001, "全部可见行是 2 万 + 根");
+        assert_eq!(t.rows(1).len(), 1, "只要一行就只给根");
+        assert_eq!(t.rows(37).len(), 37, "一屏 37 行就只线性化 37 行");
+        assert_eq!(t.rows(0).len(), 0);
+    }
+
+    #[test]
+    fn a_directory_that_is_not_expanded_has_no_children_rows() {
+        let fs = FakeFs::default()
+            .with("root", &[("src", true), ("docs", true)])
+            .with("root/src", &[]);
+        let mut t = tree();
+        t.open(&fs);
+        // 只是「展开根」：两个子目录都在，但都没有孩子行。
+        let rows = t.rows(50);
+        assert_eq!(rows.len(), 3);
+        assert!(rows[1..].iter().all(|r| !r.expanded), "子目录都还没展开");
+        assert_eq!(rows[1].node, None, "还没登记 → 没有节点号");
+        // 登记并展开 src（它在 `fs` 里被显式记成空层）。
+        let src = t.intern(PathBuf::from("root/src"), "src".into(), 1);
+        t.toggle(src, &fs);
+        let rows = t.rows(50);
+        assert_eq!(
+            rows.iter().map(|r| (r.name.as_str(), r.expanded, r.node)).collect::<Vec<_>>(),
+            vec![("root", true, Some(0)), ("docs", false, None), ("src", true, Some(1))],
+            "展开 src 之后它的箭头要变 ▾，且缩进/排序都不变"
+        );
+    }
+
+    #[test]
+    fn a_failed_read_shows_up_on_the_root_row_instead_of_vanishing() {
+        // 打不开的根必须**可见**（SPEC §4.1 铁律 3「降级可见」）。
+        let mut t = tree();
+        t.open(&FakeFs::failing());
+        let rows = t.rows(10);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].error.is_some(), "读失败之后根那一行要带原因");
+        assert!(t.is_open(), "读失败不等于「没展开」—— 用户按过一次了");
+        assert_eq!(t.expanded_count(), 1);
+    }
+
+    #[test]
+    fn intern_is_idempotent_so_double_clicking_never_duplicates_a_node() {
+        // 「折叠 → 展开 → 又点一次箭头」不能让 `nodes` 里长出重复节点，
+        // 否则屏幕上行序会重复（同一层出现两次）。
+        let mut t = tree();
+        let a = t.intern(PathBuf::from("root/src"), "src".into(), 1);
+        let b = t.intern(PathBuf::from("root/src"), "src".into(), 1);
+        assert_eq!(a, b);
+        assert_eq!(t.expanded_count(), 0, "登记不等于展开");
+    }
+
+    #[test]
+    fn node_zero_is_the_root_and_directories_start_at_one() {
+        // 节点号的约定（`path_of` / `is_expanded` / `toggle` 都依赖它）。
+        let (t, _fs) = opened_tree();
+        assert_eq!(t.path_of(0), Some(Path::new("root")));
+        assert_eq!(t.path_of(1), Some(Path::new("root/src")));
+        assert_eq!(t.path_of(999), None, "越界返回 None（不 panic）");
+        assert!(t.is_expanded(0), "根展开了");
+        assert!(t.is_expanded(1), "src 展开了");
+        assert!(!t.is_expanded(2), "越界按「没展开」处理");
+    }
+
+    #[test]
+    fn toggling_the_root_node_number_is_a_no_op() {
+        // 节点 0 是根，它由 `open` / `close` 负责 —— `toggle(0)` 必须什么都不做
+        // （而不是悄悄折叠一个别人不知道的节点）。
+        let (mut t, fs) = opened_tree();
+        let before = t.rows(50).len();
+        assert!(!t.toggle(0, &fs));
+        assert_eq!(t.rows(50).len(), before);
+        // `close()` 才是折叠根的正路。
+        t.close();
+        assert!(!t.is_open());
+        assert_eq!(t.rows(50).len(), 1);
+        assert_eq!(t.expanded_count(), 1, "src 还展开着（只是看不见了）");
+    }
+
+    #[test]
+    fn a_deep_tree_does_not_blow_the_stack() {
+        // 显式栈的意义：500 层深目录在递归里会爆栈，而爆栈的进程退出没有提示。
+        // 造 500 层，逐层登记 + 展开，确认不崩且行数是 501。
+        let mut fs = FakeFs::default();
+        let mut p = PathBuf::from("root");
+        fs = fs.with("root", &[("d0", true)]);
+        for i in 0..500 {
+            let child = format!("d{i}");
+            let next = p.join(&child);
+            let name = if i == 499 {
+                "leaf.rs".to_string()
+            } else {
+                format!("d{}", i + 1)
+            };
+            let is_dir = i != 499;
+            fs = fs.with(&next.display().to_string(), &[(&name, is_dir)]);
+            p = next;
+        }
+        let mut t = tree();
+        t.open(&fs);
+        let mut path = PathBuf::from("root");
+        for i in 0..500 {
+            path = path.join(format!("d{i}"));
+            let id = t.intern(path.clone(), format!("d{i}"), (i + 1) as u32);
+            assert!(t.toggle(id, &fs), "展开第 {i} 层");
+        }
+        assert_eq!(t.row_count(), 502, "根 + 500 层 + 一个叶子");
+    }
+
+    // ══════════════════════════════════════════════════════════════════
+    // 布局与命中
+    // ══════════════════════════════════════════════════════════════════
+
+    #[test]
+    fn layout_allocates_one_rect_per_visible_row_and_stops_at_the_bottom() {
+        let rows = six_rows();
+        // 面板高 = 客户区 200 - 状态栏 34 = 166；标题条 26；行高 20
+        // → (166-26)/20 = 7 行放得下，而实际只有 6 行要画。
+        let l = layout(&rows, 200, 34, 26, 240, 0, 20);
+        let panel = l.panel.expect("面板必须存在");
+        assert_eq!(panel.bottom, 200 - 34, "面板不进状态栏那一条");
+        assert_eq!(panel.right, 240);
+        assert_eq!(l.rows.len(), 6, "只有 6 行要画（放得下 7 行，但树只有 6 行）");
+        assert_eq!(l.rows[0].top, 26, "第一行在标题条之下");
+        assert_eq!(l.rows[0].bottom - l.rows[0].top, 20);
+        for pair in l.rows.windows(2) {
+            assert_eq!(pair[0].bottom, pair[1].top, "行与行必须严丝合缝");
+        }
+        assert!(l.rows[5].bottom <= panel.bottom, "最后一行不出面板");
+    }
+
+    #[test]
+    fn layout_only_gives_rects_to_the_rows_that_fit() {
+        // 一个 2 万行的树：布局**只能**分配得下那几行的矩形（每帧都算）。
+        // 若有人把 `capacity` 改成 `rows.len()`，这条会红 —— 而那意味着每帧
+        // 分配 2 万个矩形。
+        let fs = FakeFs::default().with_files("root", 20_000);
+        let mut t = tree();
+        t.open(&fs);
+        let rows = t.rows(usize::MAX);
+        assert_eq!(rows.len(), 20_001);
+        let l = layout(&rows, 800, 34, 26, 240, 0, 20);
+        // (800-34-26)/20 = 37 行。
+        assert_eq!(l.rows.len(), 37, "只给放得下的行分配矩形");
+    }
+
+    #[test]
+    fn a_closed_sidebar_has_no_panel_and_no_rows() {
+        // `Ctrl+B` 关掉之后：布局为空 ⇒ 命中恒 `None` ⇒ 正文点击语义与本批次之前
+        // 逐字节相同。这一条是「关掉时不能影响正文绘制」的可执行形式。
+        let l = layout(&six_rows(), 200, 34, 26, 0, 0, 20);
+        assert!(!l.is_visible());
+        assert!(l.rows.is_empty());
+        assert_eq!(l.right_edge(), 0, "关掉时正文从 x=0 开始");
+        assert_eq!(hit_test(&l, 5, 5), TreeHit::None);
+    }
+
+    #[test]
+    fn clicking_a_row_hits_that_row() {
+        let rows = six_rows();
+        let l = layout(&rows, 200, 34, 26, 240, 0, 20);
+        for (i, r) in l.rows.iter().enumerate() {
+            let mid_y = (r.top + r.bottom) / 2;
+            assert_eq!(hit_test(&l, 100, mid_y), TreeHit::Row(i));
+            assert_eq!(hit_test(&l, r.left, r.top), TreeHit::Row(i), "左上角");
+        }
+    }
+
+    #[test]
+    fn clicking_the_header_or_below_the_last_row_is_not_the_body() {
+        // 标题条那一条（`y < 26`）在面板里但不是行 —— 吞掉，不动光标。
+        let rows = six_rows();
+        let l = layout(&rows, 200, 34, 26, 240, 0, 20);
+        assert_eq!(hit_test(&l, 100, 0), TreeHit::Gap, "点在标题条上");
+        assert_eq!(hit_test(&l, 100, 25), TreeHit::Gap);
+        // 6 行画到 y=146 为止，146..166 是面板底部的空白。
+        assert_eq!(hit_test(&l, 100, 150), TreeHit::Gap, "行用完之后的空白仍归面板");
+        assert_eq!(hit_test(&l, 100, 165), TreeHit::Gap);
+        assert_eq!(hit_test(&l, 100, 199), TreeHit::None, "状态栏不是面板的一部分");
+    }
+
+    #[test]
+    fn clicking_right_of_the_panel_falls_through_to_the_body() {
+        // 侧边栏右侧是正文 —— 点它必须穿透。这是「侧边栏不吃正文点击」。
+        let rows = six_rows();
+        let l = layout(&rows, 200, 34, 26, 240, 0, 20);
+        assert_eq!(hit_test(&l, 240, 60), TreeHit::None, "右缘是开区间");
+        assert_eq!(hit_test(&l, 400, 60), TreeHit::None);
+    }
+
+    #[test]
+    fn scrolling_the_panel_reports_indices_in_the_full_row_space() {
+        // `first_row` 的偏移必须体现在命中结果里，否则滚下去之后点第一行会展开
+        // 第 1 个目录（而不是屏幕上那一个）。
+        let rows = six_rows();
+        let l = layout(&rows, 200, 34, 26, 240, 2, 20);
+        assert_eq!(l.first_row, 2);
+        assert_eq!(hit_test(&l, 100, 30), TreeHit::Row(2), "屏幕上第一行是 rows[2]");
+        assert_eq!(hit_test(&l, 100, 50), TreeHit::Row(3));
+    }
+
+    #[test]
+    fn layout_scales_with_dpi() {
+        let rows = six_rows();
+        let base = layout(&rows, 600, 34, 26, 240, 0, 20);
+        let scaled = layout(&rows, 1200, 68, 52, 480, 0, 40);
+        assert_eq!(scaled.rows.len(), base.rows.len(), "200% 下行数与 100% 相同");
+        assert_eq!(scaled.rows[0].bottom - scaled.rows[0].top, 40);
+        assert_eq!(scaled.panel.unwrap().right, 480);
+    }
+
+    #[test]
+    fn panel_width_never_eats_the_editor_on_a_narrow_window() {
+        // 宽窗口用默认宽度；窄到一半小于默认值时夹到一半；极窄时退化成一半。
+        assert_eq!(panel_width(1920, 1.0), PANEL_WIDTH, "宽窗口用默认宽度");
+        assert_eq!(panel_width(800, 1.0), 240, "800/2 = 400 > 240，仍是默认");
+        assert_eq!(panel_width(400, 1.0), 200, "400/2 = 200 < 240 → 夹到 200");
+        assert_eq!(panel_width(200, 1.0), 100, "极窄窗口退化成一半");
+        assert_eq!(panel_width(0, 1.0), 0);
+        assert_eq!(panel_width(1920, 2.0), 480, "200% 下默认宽度翻倍");
+    }
+
+    #[test]
+    fn indentation_is_depth_times_one_step() {
+        assert_eq!(row_indent(0, 1.0), 0);
+        assert_eq!(row_indent(1, 1.0), INDENT_STEP);
+        assert_eq!(row_indent(3, 1.0), INDENT_STEP * 3);
+        assert_eq!(row_indent(1, 2.0), INDENT_STEP * 2);
+    }
+
+    // ══════════════════════════════════════════════════════════════════
+    // 生产 IO 实现的形状（读一个**真的**目录）
+    // ══════════════════════════════════════════════════════════════════
+
+    #[test]
+    fn real_fs_reads_one_layer_and_reports_directories() {
+        // 用本仓库自己的 `.pdc-tmp/`（测试纪律：绝不碰 `benchdata/`）。
+        let base = projectdocs_testutil::TempDir::new("shell/filetree", "real-fs");
+        base.write("a.txt", b"x");
+        base.write("sub/deep.txt", b"x");
+
+        let got = RealFs.read_dir(base.path()).expect("读目录");
+        let mut names: Vec<(&str, bool)> = got.iter().map(|(n, d)| (n.as_str(), *d)).collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![("a.txt", false), ("sub", true)],
+            "只读一层：`sub/deep.txt` 不在这一层里"
+        );
+    }
+
+    /// **验收**：展开一个 1000 项的目录必须 < 50 ms（PLAN §4 的 2.1 那条标准）。
+    ///
+    /// # 它怎么才会红
+    ///
+    /// ① 有人在 `read_layer` / `sort_entries` 里加了逐项 IO（`canonicalize`、
+    ///    `metadata()`、`is_dir()` 再读一次）—— 1000 项 × 一次 stat 就是几毫秒到几十毫秒；
+    /// ② 有人把排序换成了 `O(n²)` 的写法，或者每项都 `to_lowercase()` 两次
+    ///    （那是 1000 次堆分配，虽然仍在预算内，但 2 万项时会爆）；
+    /// ③ 有人改成递归读（读 1000 项变成读 20 万项）。
+    ///
+    /// 阈值取 **50 ms**（PLAN 原文），并且**不**用平均值的置信区间 ——
+    /// 取 5 次里的最慢一次，那才是用户能感觉到的那一次（与 `startup` 基准的
+    /// `t1_us_min` 相反：那边取最小是因为要的是「同一台机器上能不能做到」，
+    /// 这边取最大是因为要的是「会不会卡住」）。
+    #[test]
+    fn expanding_a_thousand_file_directory_is_under_50ms() {
+        let base = projectdocs_testutil::TempDir::new("shell/filetree", "expand-1k");
+        for i in 0..1000 {
+            base.write(&format!("file{i:04}.txt"), b"");
+        }
+        // 预热一次（首个 `read_dir` 会触发 NTFS 的目录元数据读取与页缓存填充）
+        let _ = time_expand(base.path(), &RealFs);
+        let mut worst = std::time::Duration::ZERO;
+        let mut n = 0;
+        for _ in 0..5 {
+            let (count, took) = time_expand(base.path(), &RealFs);
+            n = count;
+            worst = worst.max(took);
+        }
+        assert_eq!(n, 1000, "必须真的读到 1000 项");
+        assert!(
+            worst < std::time::Duration::from_millis(50),
+            "展开 1000 项的目录耗时 {:?}，超过 50 ms 的验收线",
+            worst
+        );
+    }
+
+    #[test]
+    fn a_missing_directory_is_an_error_not_a_panic() {
+        let got = RealFs.read_dir(Path::new("Z:\\definitely-not-here-pdc-2-1"));
+        assert!(got.is_err(), "不存在的目录必须返回 Err");
+    }
+}

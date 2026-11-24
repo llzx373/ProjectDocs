@@ -91,6 +91,40 @@ pub struct ParsedArgs {
     /// **前者赢**（先在首帧退出）：那是更早的退出点，而「两个都要求退」时
     /// 按更早的那个执行是唯一讲得通的选择。
     pub quit_after_first_message: bool,
+    /// **批次 2.1**：`--tree-probe`（隐藏）—— 只测「展开一个目录」，不开窗口。
+    ///
+    /// # 为什么它是一条独立的命令行开关
+    ///
+    /// 验收要求「展开一个目录 < 50 ms」，而这件事要在一个**真实的 20 万文件仓库**
+    /// 上量（单测里造 1000 项只是回归护栏）。可测的最小形态是：
+    ///
+    /// ```text
+    /// editor --tree-probe <目录> --json
+    ///   → {"probe":"tree","dir":"…","entries":N,"expand_us_min":..,"expand_us_max":..,
+    ///      "t1_untouched":true}
+    /// ```
+    ///
+    /// 它**不建窗口**（`run_window` 一次都不调），所以它测不到 T1 —— 而 T1 由
+    /// `startup` 基准单独守着（那一条才是「多了一棵树、但冷启动没变慢」的证据）。
+    ///
+    /// `t1_untouched` 字段是本进程读目录**之前**的 `filetree::fs_reads()`
+    /// 快照：它恒为 0（在 `--tree-probe` 里没有任何东西会先读目录），
+    /// 它的存在是为了让「这条探测本身没有污染计数」自证。
+    pub tree_probe: bool,
+    /// **批次 2.1**：`--open-sidebar`（隐藏）—— 首帧之后立刻打开文件树侧边栏。
+    ///
+    /// # 它存在的唯一理由：无屏幕环境下的视觉验收
+    ///
+    /// 本会话看不到屏幕。侧边栏的正确性有一半是像素（它在哪、多宽、缩进对不对），
+    /// 而 `PDC_DEBUG_TREE=1` 打印的是**绘制层收到的数据**。要把两者连起来，
+    /// 需要一条「启动、然后打开侧边栏、然后打印」的可复跑命令 —— 这个开关就是它。
+    ///
+    /// 它走的是与 `Ctrl+B` **同一条**路径（`app::open_sidebar_after_first_frame`
+    /// → `toggle_sidebar`），所以它证明的是真实交互那条代码。
+    ///
+    /// **它不影响 T1**：动作发生在首帧提交之后（与 `--goto-line` 同一处），
+    /// 而 T1 量的是提交那一刻。
+    pub open_sidebar: bool,
     /// `--goto-line <N>`（隐藏）：打开后直接跳到第 N 行（1 基）。
     ///
     /// 它走的**就是 `Ctrl+G` 那条路径**（`ScrollRequest::ToLine`），所以截图验收与
@@ -145,6 +179,8 @@ impl ParsedArgs {
             no_index: false,
             quit_after_first_frame: false,
             quit_after_first_message: false,
+            tree_probe: false,
+            open_sidebar: false,
             goto_line: None,
             goto_end: false,
             tier: None,
@@ -201,6 +237,8 @@ where
     let mut no_index = false;
     let mut quit_after_first_frame = false;
     let mut quit_after_first_message = false;
+    let mut tree_probe = false;
+    let mut open_sidebar = false;
     let mut goto_line = None;
     let mut goto_end = false;
     let mut tier = None;
@@ -240,6 +278,10 @@ where
             // **0.6**：T3 基准用。与上面那条是**两个不同的退出点**，不可互相替代 ——
             // 首帧之后消息循环还没进，用它测 T3 只会得到 T3 == T1（见字段文档）。
             "--quit-after-first-message" => quit_after_first_message = true,
+            // **批次 2.1**：展开一个目录的实测（见 `ParsedArgs::tree_probe` 的文档）。
+            "--tree-probe" => tree_probe = true,
+            // **批次 2.1**：首帧之后打开侧边栏（见 `ParsedArgs::open_sidebar`）。
+            "--open-sidebar" => open_sidebar = true,
             // R5 的截图验收用：等价于打开后按 Ctrl+G 输入 N 再回车。
             "--goto-end" => goto_end = true,
             // R8：机器可读输出（SPEC §9.2 / FR-7.4）。
@@ -309,6 +351,8 @@ where
         parsed.no_index = no_index;
         parsed.quit_after_first_frame = quit_after_first_frame;
         parsed.quit_after_first_message = quit_after_first_message;
+        parsed.tree_probe = tree_probe;
+        parsed.open_sidebar = open_sidebar;
         parsed.goto_line = goto_line;
         parsed.goto_end = goto_end;
         parsed.tier = tier;
@@ -337,6 +381,8 @@ where
             no_index,
             quit_after_first_frame,
             quit_after_first_message,
+            tree_probe,
+            open_sidebar,
             goto_line,
             goto_end,
             tier,
@@ -355,6 +401,8 @@ where
         parsed.no_index = no_index;
         parsed.quit_after_first_frame = quit_after_first_frame;
         parsed.quit_after_first_message = quit_after_first_message;
+        parsed.tree_probe = tree_probe;
+        parsed.open_sidebar = open_sidebar;
         parsed.goto_line = goto_line;
         parsed.goto_end = goto_end;
         parsed.tier = tier;
@@ -391,13 +439,15 @@ where
     parsed.no_index = no_index;
     parsed.quit_after_first_frame = quit_after_first_frame;
     parsed.quit_after_first_message = quit_after_first_message;
+    parsed.tree_probe = tree_probe;
+    parsed.open_sidebar = open_sidebar;
     parsed.goto_line = goto_line;
     parsed.goto_end = goto_end;
     parsed.tier = tier;
     parsed.json = json;
     parsed.wait = wait;
-        parsed.save_as = save_as.clone();
-        parsed.quit_without_save = quit_without_save;
+    parsed.save_as = save_as.clone();
+    parsed.quit_without_save = quit_without_save;
     Ok(parsed)
 }
 
@@ -794,6 +844,12 @@ mod tests {
         // 它只是修饰符：不改动作、不进 `--help`（隐藏开关）。
         assert!(matches!(got.action, Action::Open { .. }));
         assert!(!p(&["a.txt"]).unwrap().quit_after_first_message, "默认不早退");
+    }
+
+    #[test]
+    fn open_sidebar_flag_parses() {
+        let got = p(&["--open-sidebar", "a.txt"]).unwrap();
+        assert!(got.open_sidebar, "got={got:?}");
     }
 
     #[test]

@@ -136,6 +136,14 @@ const TAB_TEXT_PAD: i32 = 6;
 /// 都不影响文件名的起始位置（五个标签的文件名因此左对齐成一列）、② 省掉
 /// 每个标签一次 `GetTextExtentPoint32W`。
 const TAB_DIRTY_SLOT: i32 = 12;
+
+/// **批次 2.1**：文件树里「展开箭头」那一格的宽度（逻辑像素，96 DPI）。
+///
+/// 固定宽度与 [`TAB_DIRTY_SLOT`] 同一条理由：有没有箭头都不影响名字的起始列
+/// （一列名字左对齐成一列），且省掉每行一次 `GetTextExtentPoint32W`。
+/// 14 px 在 96 DPI 下装得下 13 px 的 `▸` 与两侧各 1–2 px 的呼吸。
+const TREE_ARROW_SLOT: i32 = 14;
+
 /// ASCII 字符宽度兜底值（拿不到字体度量时才用）。
 const FALLBACK_CHAR_W: i32 = 8;
 
@@ -176,6 +184,18 @@ pub struct FrameStats {
     /// `debug_view` 用它回答「屏幕上真的有几个标签」。这也是本会话无法做视觉验收
     /// 时能给出的最强证据（见 `app::paint` 的 `PDC_DEBUG_TABS`）。
     pub tabs_drawn: usize,
+    /// **批次 2.1**：这一帧画出来的文件树行数（0 = 没画侧边栏）。
+    ///
+    /// 与 `tabs_drawn` 同一条理由：它记的是**画出来的**那个数，
+    /// 而 `Frame::tree` 说的是**想画的**那个数。两者在正常路径上相等，
+    /// 但 `PDC_DEBUG_TREE=1` 的证据链要的是前者。
+    pub tree_rows_drawn: usize,
+    /// **批次 2.1**：这一帧侧边栏占了多宽（0 = 没画）。
+    ///
+    /// 它就是正文 / 标签栏 / 顶部通道的**左缘**。放进 `FrameStats` 是为了让
+    /// 「侧边栏开着时正文真的右移了」这件事在无屏幕环境里也能被读出来 ——
+    /// 与 `tab_bar_height` 同一个用法。
+    pub tree_panel_width: i32,
 }
 
 /// 绘制失败的原因（**不 panic**：画不出来应当是「窗口空着但进程活着」）。
@@ -277,6 +297,33 @@ pub struct Frame<'a> {
     /// 只要有一处不同（比如点击那一刻正好 `top_channel` 变了），用户就会
     /// 「点到标签却跳了光标」。传进来一个值，就没有第二次计算的机会。
     pub tabs: Option<&'a TabStrip>,
+    /// **批次 2.1（PLAN §4 / FR-6.1）**：这一帧的文件树侧边栏（`None` = 不画）。
+    ///
+    /// # 与 `tabs` 的关系：**垂直通道 vs 水平通道**
+    ///
+    /// 标签栏占的是正文区**顶部一行**（`y ∈ [0, 26)`），与关窗面板 / 备份提示 /
+    /// 输入条 / 搜索条共用那一条通道，规则是「独占」（见 `tabbar` 模块文档）。
+    /// 侧边栏占的是**左边一列**（`x ∈ [0, panel.right)`，全高），与它们**不争
+    /// 同一块像素** —— 所以它不进 `tabbar::TopChannel::ORDER`。
+    ///
+    /// 但它确实压缩了另外两样东西的宽度：本帧的标签栏与顶部通道都从
+    /// [`crate::filetree::TreeLayout::right_edge`] 起画，正文的行号槽也从那个 x
+    /// 起（而不是从 0）。这条关系只由那一个函数表达，见它的文档。
+    ///
+    /// # 为什么是已经算好的布局 + 已经线性化的行
+    ///
+    /// 与 `tabs` 同一条纪律：绘制与命中测试必须用**同一个布局值**。而「哪些行
+    /// 可见」也要是同一个值 —— 否则「点到的行」与「看到的行」会差一行
+    /// （滚动之后尤其明显）。所以 `rows` 由 `app::paint` 线性化好传进来，
+    /// 绘制层只照着画，一次 `Tree` 都不碰。
+    pub tree: Option<&'a TreePanel>,
+    /// **批次 2.1**：正文 / 标签栏 / 顶部通道的左缘（物理像素）。
+    ///
+    /// 侧边栏关着时是 **0** —— 于是整条绘制路径与 2.1 之前**逐字节相同**
+    /// （没有一个 `if` 分支要经过，见 [`Frame::tree`] 的文档）。
+    /// 它不是 `tree` 的推论而是**单独一个值**：`app` 用
+    /// `TreeLayout::right_edge()` 算它，于是「谁右移」这件事只有一个答案。
+    pub left_edge: i32,
 }
 
 /// **批次 1.2**：标签栏这一帧要画的东西（与 `tabbar::TabLayout` 配对）。
@@ -318,6 +365,34 @@ pub struct TabStrip {
     /// `Buffer::is_dirty()` 直接填，不经过任何字符串拼装 —— 于是它不可能与
     /// 标题栏那个 `*` 的口径分叉（两者都读同一个 `Document::is_dirty`）。
     pub dirty: Vec<bool>,
+}
+
+/// **批次 2.1**：文件树侧边栏这一帧要画的东西（与 `filetree::TreeLayout` 配对）。
+///
+/// 与 [`TabStrip`] 完全同一个形状与同一条分工：`layout` 说**画哪儿**，
+/// `rows` 说**画什么**。分开的理由也一样 —— `TreeLayout` 是纯几何（可以只用
+/// 数字构造），而 `rows` 里有 UTF-16 文本（GDI 要的形态）。
+///
+/// # 为什么 `rows` 在这里已经是 `Vec<Vec<u16>>` 而不是 `TreeRow`
+///
+/// 因为绘制层**不该**知道 `filetree::TreeRow`（那是模型层的类型）。把
+/// `(缩进, 文字, 是目录, 展开着, 出错了)` 摊平成绘制需要的五条平行信息之后，
+/// `view` 与「树是怎么读出来的」彻底无关 —— 与 `Frame::colours` 是「与 rows
+/// 平行的旁路切片」同一条纪律。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreePanel {
+    /// 这一帧的几何（`layout.rows[i]` 对应 `names[i]`）。
+    pub layout: crate::filetree::TreeLayout,
+    /// 每一行的显示文字（UTF-16，`DT_END_ELLIPSIS` 会从**右**截断）。
+    pub names: Vec<Vec<u16>>,
+    /// 每一行的缩进层级（根 = 0）。
+    pub depths: Vec<u32>,
+    /// 每一行是不是目录（决定画不画箭头）。
+    pub is_dir: Vec<bool>,
+    /// 每一行如果是目录，展开着吗（箭头 `▾` / `▸`）。
+    pub expanded: Vec<bool>,
+    /// 每一行的错误文案（`Some` = 这一行画成错误色，并把原因拼在名字后面）。
+    pub errors: Vec<Option<String>>,
 }
 
 /// 字体对象（`Drop` 时删除）。
@@ -402,6 +477,18 @@ struct Resources {
     /// **独立字段**（高对比主题下它等于底带的黑，浅色主题下它是纯白）。
     /// 一个独立画刷让「主题想怎么配」不受绘制顺序的约束。
     tab_active_bg: Brush,
+    /// **批次 2.1**：文件树侧边栏的底（`ui.tree_bg`）。
+    ///
+    /// 与 `tabbar_bg` 同一条纪律：常驻建出来，即使这一帧不画侧边栏 ——
+    /// `Resources::new` 的形状不能随「这一帧画什么」变化，否则就成了第二个
+    /// 「哪些资源可用」的判据。多建 1 个画刷 = 1 次 GDI 调用。
+    tree_bg: Brush,
+    /// **批次 2.1**：侧边栏与正文之间那条 1 px 的分隔线。
+    ///
+    /// 它就是 `ui.current_line_edge` —— 那个颜色在正文里是「行首竖线」，
+    /// 语义上正是「一条竖直的分隔」，两处共用同一个字段比新开一个更像
+    /// 「它本来就是干这个的」。
+    tree_edge: Brush,
     body_font: Font,
     gutter_font: Font,
     status_font: Font,
@@ -455,6 +542,11 @@ impl Resources {
                 .ok_or(DrawFault::NoResource("CreateSolidBrush(tabbar_bg)"))?,
             tab_active_bg: Brush::solid(ui.tab_active_bg)
                 .ok_or(DrawFault::NoResource("CreateSolidBrush(tab_active_bg)"))?,
+            // **批次 2.1**：两把侧边栏画刷（底 + 分隔线）。理由见字段文档。
+            tree_bg: Brush::solid(ui.tree_bg)
+                .ok_or(DrawFault::NoResource("CreateSolidBrush(tree_bg)"))?,
+            tree_edge: Brush::solid(ui.current_line_edge)
+                .ok_or(DrawFault::NoResource("CreateSolidBrush(tree_edge)"))?,
             body_font: Font::new(BODY_FACE, body_h, true)
                 .ok_or(DrawFault::NoResource("CreateFontIndirectW(body)"))?,
             gutter_font: Font::new(BODY_FACE, gutter_h, true)
@@ -750,6 +842,20 @@ pub fn draw_frame(
     // **帧开始时取一次**（见本函数文档的「主题在帧开始时取一次」）。
     let ui = &frame.theme.ui;
 
+    // **批次 2.1**：侧边栏把正文区**左边**那一列划走。
+    //
+    // # 与标签栏那条通道的关系（这里是唯一的接线点）
+    //
+    // `tabbar::TopChannel::ORDER` 管的是 `y = 0` 那一条**水平**通道（关窗面板 /
+    // 备份提示 / 输入条 / 搜索条，规则是「独占」）。侧边栏占的是**垂直**一列，
+    // 两者不争同一块像素 —— 所以侧边栏不进那张优先级表。
+    //
+    // 但它确实压缩了那条通道与标签栏的**宽度**：两者都从 `left` 起画、到客户区
+    // 右缘为止。`left == 0` 时（侧边栏关着）下面的每一处都与 2.1 之前
+    // **逐字节相同**：`left + 0` 就是原来那个 `0`，没有一个分支被走到。
+    let left = frame.left_edge.max(0).min(w);
+    let content_w = (w - left).max(1);
+
     // **批次 1.2**：标签栏占正文区**顶部**那一条，正文整体下移它的高度。
     //
     // # 为什么「下移」而不是「盖住第一行」
@@ -797,11 +903,14 @@ pub fn draw_frame(
         }
     } else if frame.dirty.body {
         // 只刷正文区（含行号槽），不碰状态栏。
+        //
+        // **批次 2.1**：正文区现在从 `left` 起（侧边栏占了左边那一列）。
+        // 侧边栏关着时 `left == 0`，与 2.1 之前逐字节相同。
         if !fill(
             hdc,
             &res.bg,
             RECT {
-                left: 0,
+                left,
                 top: 0,
                 right: w,
                 bottom: body_h,
@@ -836,9 +945,23 @@ pub fn draw_frame(
             if let Some(bar) = tabs.layout.bar {
                 stats.tab_bar_height = tab_h;
                 stats.tabs_drawn = tabs.layout.slots.len();
-                draw_tab_strip(hdc, w, ui, &res, tabs, scale);
+                // **批次 2.1**：标签栏从 `left` 起画（侧边栏关着时是 0）。
+                draw_tab_strip(hdc, left, content_w, ui, &res, tabs, scale);
                 let _ = bar; // 几何由 `tabs.layout` 提供，这里只借它算出的高度。
             }
+        }
+        // ── 1.6) 文件树侧边栏（批次 2.1）────────────────────────────────
+        //
+        // 画在正文**之前**：它是 chrome（一次 `FillRect` + 每行一次 `DrawTextW`），
+        // 而正文从 `left` 往右、`text_top` 往下画，两者**不可能重叠**。
+        //
+        // 与标签栏同一条纪律：它只在 `draw_body` 时画（在脏区域上属于正文那一条
+        // 矩形）。所以「滚动正文」会把侧边栏也重画一次 —— 那是 R5 的既有口径，
+        // 代价是 30 行字（≈ 0.1 ms），收益是 `dirty` 模块一行都不用改。
+        if let Some(tree) = frame.tree {
+            draw_tree_panel(hdc, ui, &res, tree, scale);
+            stats.tree_rows_drawn = tree.layout.rows.len();
+            stats.tree_panel_width = tree.layout.right_edge();
         }
     }
 
@@ -857,19 +980,29 @@ pub fn draw_frame(
             // 后果：行高按 20 px 算（200% 下每行只够半个字）、列数按 9 px 算
             // （算出 100 列而不是 55 列），正文挤成一片。
             let old_body = SelectObject(hdc, res.body_font.0);
-            let geo = Geometry::measure(hdc, w, frame.rows.len(), frame.top_line, scale);
+            // **批次 2.1**：正文区的几何以 `left` 为原点（侧边栏关着时是 0）。
+            //
+            // `Geometry::measure` 的 `width` 参数只用来算「一屏能放多少列」，
+            // 所以这里传的是**正文可用宽**（客户区宽减侧边栏），而不是客户区宽 ——
+            // 否则侧边栏开着时会多算出几列，`columns` 与屏幕上真正能写的列数分叉。
+            let geo = Geometry::measure(hdc, content_w, frame.rows.len(), frame.top_line, scale);
             stats.gutter_width = geo.gutter_w;
             stats.char_width_px = geo.char_w;
             stats.columns_per_row = geo.columns_per_row;
+            // 行内坐标（相对正文区左缘）→ 客户区坐标。**只有这一处加 `left`**：
+            // 下面所有 `geo.text_x` / `geo.gutter_w` 的用法都过这两个值，
+            // 于是「侧边栏关着时与 2.1 之前逐字节相同」是一个可读的事实。
+            let gutter_x = left + geo.gutter_w;
+            let text_x = left + geo.text_x;
 
             // 行号槽底色（全高的一条竖带）。
             let _ = fill(
                 hdc,
                 &res.gutter_bg,
                 RECT {
-                    left: 0,
+                    left,
                     top: 0,
-                    right: geo.gutter_w,
+                    right: gutter_x,
                     bottom: body_h,
                 },
             );
@@ -879,7 +1012,7 @@ pub fn draw_frame(
                 let _ = SetTextColor(hdc, COLORREF(ui.fg));
                 let _ = ExtTextOutW(
                     hdc,
-                    geo.text_x,
+                    text_x,
                     text_top + geo.baseline_off,
                     Default::default(),
                     None,
@@ -900,7 +1033,7 @@ pub fn draw_frame(
                         hdc,
                         &res.current_bg,
                         RECT {
-                            left: geo.gutter_w,
+                            left: gutter_x,
                             top: y,
                             right: w,
                             bottom: (y + geo.row_h).min(body_h),
@@ -917,16 +1050,17 @@ pub fn draw_frame(
                         continue;
                     }
                     let y = text_top + row as i32 * geo.row_h;
-                    let left = geo.text_x + x0 as i32 * geo.char_w;
-                    let right = geo.text_x + x1 as i32 * geo.char_w;
+                    // 变量名不再用 left —— 外层已经有一个 left（正文区左缘）。
+                    let sel_l = text_x + x0 as i32 * geo.char_w;
+                    let sel_r = text_x + x1 as i32 * geo.char_w;
                     let _ = fill(
                         hdc,
                         &res.selection,
                         RECT {
-                            left,
+                            left: sel_l,
                             top: y,
                             // 至少 1 px 宽：零宽选区（点在行尾）看不出来会让人以为没选上。
-                            right: right.max(left + 1).min(w),
+                            right: sel_r.max(sel_l + 1).min(w),
                             bottom: (y + geo.row_h).min(body_h),
                         },
                     );
@@ -967,7 +1101,7 @@ pub fn draw_frame(
                     // 分配，且**列宽口径**会与 `crates/text::width` 的两套（GDI 的
                     // 真值 vs 本项目的近似）分叉。累加测量的写法与「不分段时」的
                     // 绘制路径完全一致，只在段边界多看一次宽度。
-                    let mut cursor_x = geo.text_x;
+                    let mut cursor_x = text_x;
                     for seg in &segs {
                         let _ = SetTextColor(hdc, COLORREF(seg.colour));
                         let slice = &row.line.units[seg.start..seg.start + seg.len];
@@ -1016,7 +1150,7 @@ pub fn draw_frame(
                     let y = text_top + i as i32 * geo.row_h + geo.baseline_off;
                     let _ = ExtTextOutW(
                         hdc,
-                        geo.gutter_w - scale_px(GUTTER_PADDING, scale) - tw,
+                        gutter_x - scale_px(GUTTER_PADDING, scale) - tw,
                         y,
                         Default::default(),
                         None,
@@ -1042,9 +1176,9 @@ pub fn draw_frame(
                         hdc,
                         &res.current_edge,
                         RECT {
-                            left: geo.gutter_w,
+                            left: gutter_x,
                             top: cy,
-                            right: geo.gutter_w + 2,
+                            right: gutter_x + 2,
                             bottom: (cy + geo.row_h).min(body_h),
                         },
                     );
@@ -1061,7 +1195,7 @@ pub fn draw_frame(
                         Some((x, y, w, h)) => (x, y, w, h),
                         // 没有矩形（还没来得及算）：按旧口径画在行首。
                         None => (
-                            geo.text_x + frame.caret_col as i32 * geo.char_w,
+                            text_x + frame.caret_col as i32 * geo.char_w,
                             cy,
                             scale_px(CARET_WIDTH, scale),
                             geo.row_h,
@@ -1090,9 +1224,11 @@ pub fn draw_frame(
         // 它是**正文区的一部分**：所以只在 `draw_body` 时画，脏矩形也由正文区覆盖 ——
         // 不需要为它单开一个区域。
         if let (Some(prompt), true) = (frame.prompt, draw_body) {
+            // **批次 2.1**：顶部通道从 left 起（侧边栏开着时它不盖住树）。
+            // 侧边栏关着时 left == 0，与 2.1 之前逐字节相同。
             let bar_h = scale_px(PROMPT_HEIGHT, scale).min(body_h);
             let bar = RECT {
-                left: 0,
+                left,
                 top: 0,
                 right: w,
                 bottom: bar_h,
@@ -1103,7 +1239,7 @@ pub fn draw_frame(
                 hdc,
                 &res.prompt_edge,
                 RECT {
-                    left: 0,
+                    left,
                     top: (bar_h - scale_px(2, scale)).max(0),
                     right: w,
                     bottom: bar_h,
@@ -1114,10 +1250,11 @@ pub fn draw_frame(
             // `DrawTextW` 调用形状，主题里也就共用一个字段。浅色主题因此必须给
             // 输入条选一块**深**底（见 `UiColours::LIGHT` 的注释），否则白字压白底。
             let _ = SetTextColor(hdc, COLORREF(ui.status_fg));
+            let text_l = left + scale_px(10, scale);
             let mut rc = RECT {
-                left: scale_px(10, scale),
+                left: text_l,
                 top: 0,
-                right: w.max(scale_px(10, scale)),
+                right: w.max(text_l),
                 bottom: bar_h,
             };
             let mut buf: Vec<u16> = prompt.to_vec();
@@ -1233,7 +1370,8 @@ pub fn draw_frame(
 /// 标题，截断会先吃掉文件名。
 fn draw_tab_strip(
     hdc: HDC,
-    w: i32,
+    origin_x: i32,
+    width: i32,
     ui: &crate::theme::UiColours,
     res: &Resources,
     tabs: &TabStrip,
@@ -1243,26 +1381,32 @@ fn draw_tab_strip(
         return;
     };
     // ① 底带：铺满整宽（右侧空带也是标签栏的一部分，不能露出正文底）。
+    //
+    // **批次 2.1**：整条的左缘从 `origin_x` 起（侧边栏关着时是 0）——
+    // 侧边栏开着时**不能**从 0 铺，否则会把文件树的标题条盖掉。
     let _ = fill(
         hdc,
         &res.tabbar_bg,
         RECT {
-            left: 0,
+            left: origin_x,
             top: bar.top,
-            right: w.max(bar.right),
+            right: origin_x + width.max(bar.right - origin_x),
             bottom: bar.bottom,
         },
     );
     // ② 活动标签的底。
+    //
+    // **批次 2.1**：槽位是**相对标签栏左缘**的（`tabbar::layout` 不知道侧边栏），
+    // 所以这里加 `origin_x`。`origin_x == 0` 时与 2.1 之前逐字节相同。
     if let Some(i) = tabs.active {
         let _ = tabs.layout.slots.get(i).map(|slot| {
             fill(
                 hdc,
                 &res.tab_active_bg,
                 RECT {
-                    left: slot.left,
+                    left: slot.left + origin_x,
                     top: slot.top,
-                    right: slot.right,
+                    right: slot.right + origin_x,
                     bottom: slot.bottom,
                 },
             )
@@ -1285,9 +1429,9 @@ fn draw_tab_strip(
                 let _ = SetTextColor(hdc, COLORREF(ui.tab_dirty_fg));
                 let mut mark: Vec<u16> = "●".encode_utf16().collect();
                 let mut rc = RECT {
-                    left: slot.left + pad,
+                    left: slot.left + origin_x + pad,
                     top: slot.top,
-                    right: slot.left + pad + dirty_w,
+                    right: slot.left + origin_x + pad + dirty_w,
                     bottom: slot.bottom,
                 };
                 let _ = DrawTextW(
@@ -1304,8 +1448,8 @@ fn draw_tab_strip(
             if title.is_empty() {
                 continue;
             }
-            let left = slot.left + pad + dirty_w;
-            let right = slot.right - pad;
+            let left = slot.left + origin_x + pad + dirty_w;
+            let right = slot.right + origin_x - pad;
             if right <= left {
                 // 标签窄到连一个字都放不下（`MIN_TAB_WIDTH` 之下不该发生，
                 // 但右边距在极小窗口下可能把它压到 0）：不画，而不是画出格子。
@@ -1318,6 +1462,147 @@ fn draw_tab_strip(
                 top: slot.top,
                 right,
                 bottom: slot.bottom,
+            };
+            let _ = DrawTextW(
+                hdc,
+                &mut buf[..],
+                &mut rc,
+                DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS,
+            );
+        }
+        SelectObject(hdc, old);
+    }
+}
+
+/// **批次 2.1**：画文件树侧边栏（零新窗口类 —— 就是一块 `FillRect` + N 次 `DrawTextW`）。
+///
+/// # 它画什么
+///
+/// ```text
+///   x=0                         panel.right
+///   ┌───────────────────────────┬─┐
+///   │ 文件树 · F:\srcs\...       │ │  ← 标题条（height = header_h）
+///   ├───────────────────────────┤ │
+///   │ ▾ src                     │ │  ← 行：箭头 + 缩进 + 名字
+///   │   ▾ shell                 │ │
+///   │     ▸ documents.rs        │ │
+///   │   ▸ main.rs               │ │
+///   └───────────────────────────┴─┘  ↑ 右边一条 1 px 分隔线
+/// ```
+///
+/// # 三条绘制纪律（全部沿用既有做法）
+///
+/// 1. **只画脏了的区域**。与标签栏同一条：侧边栏在脏区域上属于正文那一条矩形
+///    （`DirtyRegion` 只有 body / status 两个区域），所以滚动正文时它也跟着重画
+///    —— 那是 R5 的既有口径，不为它新开区域。代价是滚动多画 30 行字（≈ 0.1 ms），
+///    收益是 `dirty` 模块**一行都不用改**（与 1.2 的选择相同）。
+/// 2. **文字用 `DrawTextW` + `DT_END_ELLIPSIS`，与标签栏同一套调用形状**。一屏
+///    只画放得下的那几十行，`DrawTextW` 的多行分析成本在这里是 0（单行标志）。
+/// 3. **所有长度都过 `scale`**（per-monitor-v2 感知，见 `Resources::new` 的文档）。
+///
+/// # 为什么箭头用字符而不是画三角形
+///
+/// `▸` / `▾` 是雅黑自带的两条字形（U+25B8 / U+25BE），一次 `DrawTextW` 就完。
+/// 画三角形要三次 `SelectObject` + `Polygon`（还要自己算坐标与抗锯齿），
+/// 而本项目零第三方依赖、不碰 GDI+（见 `research/gui-mode` 的结论）。
+fn draw_tree_panel(
+    hdc: HDC,
+    ui: &crate::theme::UiColours,
+    res: &Resources,
+    panel: &TreePanel,
+    scale: f32,
+) {
+    let Some(area) = panel.layout.panel else {
+        return;
+    };
+    // ① 底色（整块面板，含标题条那一格）。
+    let _ = fill(
+        hdc,
+        &res.tree_bg,
+        RECT {
+            left: area.left,
+            top: area.top,
+            right: area.right,
+            bottom: area.bottom,
+        },
+    );
+    // ② 右边那条 1 px 分隔线：没有它，深色主题下侧边栏与正文底（`bg` 与 `tabbar_bg`
+    // 只差一档）几乎连成一片，用户看不出「正文从哪儿开始」。
+    let edge_w = scale_px(1, scale).max(1);
+    let _ = fill(
+        hdc,
+        &res.tree_edge,
+        RECT {
+            left: (area.right - edge_w).max(area.left),
+            top: area.top,
+            right: area.right,
+            bottom: area.bottom,
+        },
+    );
+
+    // SAFETY: hdc 由 `draw_frame` 保证在 BeginPaint/EndPaint 之间；字体只在这里
+    // 选入一次、函数返回前选回旧对象（与 `draw_tab_strip` 同一个形状）。
+    unsafe {
+        let old = SelectObject(hdc, res.tab_font.0);
+        let pad = scale_px(TAB_TEXT_PAD, scale);
+        let arrow_w = scale_px(TREE_ARROW_SLOT, scale);
+        for (i, rect) in panel.layout.rows.iter().enumerate() {
+            let Some(name) = panel.names.get(i) else {
+                continue;
+            };
+            let depth = panel.depths.get(i).copied().unwrap_or(0);
+            let is_dir = panel.is_dir.get(i).copied().unwrap_or(false);
+            let expanded = panel.expanded.get(i).copied().unwrap_or(false);
+            let error = panel.errors.get(i).and_then(|e| e.as_deref());
+
+            // 缩进：`depth × INDENT_STEP × scale`。箭头格子恒占 `arrow_w`，
+            // 于是「文件」与「目录」的名字从**同一列**起笔 —— 一列里名字左缘
+            // 参差不齐比没有箭头更难看。
+            let x0 = rect.left + pad + crate::filetree::row_indent(depth, scale);
+            // ③ 箭头（只有目录有）。
+            if is_dir {
+                let glyph: &str = if expanded { "▾" } else { "▸" };
+                let mut buf: Vec<u16> = glyph.encode_utf16().collect();
+                let mut rc = RECT {
+                    left: x0,
+                    top: rect.top,
+                    right: x0 + arrow_w,
+                    bottom: rect.bottom,
+                };
+                let _ = SetTextColor(hdc, COLORREF(ui.gutter_fg));
+                let _ = DrawTextW(
+                    hdc,
+                    &mut buf[..],
+                    &mut rc,
+                    DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
+                );
+            }
+            // ④ 名字。`DT_END_ELLIPSIS` 从**右**截断 —— 树里的每一节本身就很短
+            // （`documents.rs`），截掉尾巴比截掉开头更符合「我在找这个文件名」。
+            if name.is_empty() {
+                continue;
+            }
+            let left = x0 + arrow_w;
+            let right = rect.right - pad;
+            if right <= left {
+                continue;
+            }
+            let colour = if error.is_some() {
+                ui.tree_error_fg
+            } else if is_dir {
+                ui.tree_fg
+            } else {
+                // 文件比目录暗一档：一屏里目录是结构、文件是内容，两者的可读性
+                // 等级不同会让「扫描结构」快很多（与标签栏「非活动标签淡一档」同理）。
+                ui.gutter_fg
+            };
+            let _ = SetTextColor(hdc, COLORREF(colour));
+            let mut buf: Vec<u16> = name.clone();
+            let mut rc = RECT {
+                left,
+                top: rect.top,
+                right,
+                bottom: rect.bottom,
             };
             let _ = DrawTextW(
                 hdc,

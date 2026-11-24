@@ -538,6 +538,42 @@ pub(crate) fn index_probe(buf: &crate::documents::Buffer) -> IndexProbe {
 /// 这是「有几个持有者还活着」的唯一可观测答案：`SegmentedMap` 的 `file` 是
 /// `Arc<File>`，`map_share()` 出来的每个 `SegmentReader` 都会 `Arc::clone` 一次。
 /// 「关闭之后仍持有映射」在这条数字上必然表现为「计数没有回落到基线」。
+/// **批次 2.1**：本进程至今读过几个目录（`filetree::fs_reads` 的测试入口）。
+///
+/// 它是「启动零目录读取」那条验收的**可读点**：`main` 里的
+/// `the_startup_path_never_touches_the_file_tree` 断言它的**增量**为 0。
+/// 用增量而不是绝对值 —— `cargo test` 并行跑，别的测试可能刚读过目录。
+#[cfg(test)]
+pub(crate) fn fs_reads_for_test() -> u64 {
+    crate::filetree::fs_reads()
+}
+
+/// **批次 2.1**：`--tree-probe` 用的「读一次目录并计时」。
+///
+/// 它就是 [`crate::filetree::time_expand`] —— 那个函数调的是 `Tree::toggle`
+/// 用的同一个 `read_layer`。包一层只是为了让 `main` 不必直接认识 `filetree`
+/// 的 `RealFs`（`main` 目前只经 `app` 碰窗口层，这条依赖方向保持不动）。
+pub(crate) fn time_expand_for_probe(
+    dir: &std::path::Path,
+) -> (usize, std::time::Duration) {
+    crate::filetree::time_expand(dir, &crate::filetree::RealFs)
+}
+
+/// **批次 2.1**：本进程至今读过几个目录（`--tree-probe` 的诊断字段）。
+pub(crate) fn fs_reads_now() -> u64 {
+    crate::filetree::fs_reads()
+}
+
+/// **批次 2.1**：建一棵**没有读过任何东西**的树（`filetree::Tree::new` 的测试入口）。
+///
+/// 为什么绕这一道：`main.rs` 的测试模块与 `app` 同级，它能用 `crate::filetree`，
+/// 但把「怎么建一棵树」写成生产代码里的一个 `pub(crate) fn` 会让生产路径多一个
+/// 谁也不调的入口。放在 `#[cfg(test)]` 里就没有这个问题。
+#[cfg(test)]
+pub(crate) fn filetree_for_test(root: &str) -> crate::filetree::Tree {
+    crate::filetree::Tree::new(std::path::PathBuf::from(root))
+}
+
 #[cfg(test)]
 pub(crate) fn file_refs(buf: &crate::documents::Buffer) -> Option<usize> {
     buf.doc().map(|d| d.map().file_ref_count())
@@ -674,6 +710,27 @@ struct AppState {
     /// `tabs_last_layout` 画的。用「将要画」的那份去命中，就会出现「点到了
     /// 一个还没画出来的位置」。
     tabs_last_layout: crate::tabbar::TabLayout,
+    /// **批次 2.1（PLAN §4 / FR-6.1）**：文件树侧边栏要画的东西（`None` = 不画）。
+    ///
+    /// # 它是 `WindowRun::tree` 的**绘制镜像**
+    ///
+    /// 与 `tabs` 完全同一条纪律：`WM_PAINT` 读不到 `WindowRun`（`Tree` 由主线程
+    /// 以 `&mut` 独占），所以主线程在 `refresh_tree` 里把「这一帧画哪几行、
+    /// 每行什么字」算好写在这里。于是绘制路径**一次 `read_dir` 都不发**，
+    /// 也不可能「边画边读」（那会让一帧的耗时随目录大小抖动）。
+    ///
+    /// # 它也承载命中测试的几何
+    ///
+    /// 侧边栏的命中测试用 [`AppState::tree_last_layout`]，那是**上一帧真的画出去**
+    /// 的那份 —— 与标签栏的 `tabs_last_layout` 同一条理由（用户点的是他眼睛看到
+    /// 的那一行）。
+    tree: Option<view::TreePanel>,
+    /// **批次 2.1**：上一帧**真的画出去**的侧边栏几何。
+    ///
+    /// 与 `tabs_last_layout` 分成两个字段的理由相同（见那里的文档）：窗口刚被
+    /// 拉高、还没有任何一帧画出来时，「将要排的」与「屏幕上显示的」不同，
+    /// 而点击恰恰可能发生在那一刻。
+    tree_last_layout: crate::filetree::TreeLayout,
 }
 
 /// **P7**：搜索条在窗口过程那一侧的形态（只有绘制需要的东西）。
@@ -867,6 +924,9 @@ impl AppState {
             theme: crate::theme::from_env(),
             tabs: None,
             tabs_last_layout: crate::tabbar::TabLayout::default(),
+            // **批次 2.1**：启动时没有侧边栏（与 `WindowRun::tree: None` 同一件事）。
+            tree: None,
+            tree_last_layout: crate::filetree::TreeLayout::default(),
         }
     }
 
@@ -990,7 +1050,6 @@ pub struct WindowRun {
     pub search: Option<SearchState>,
     /// **批次 1.2（PLAN §3）**：关窗确认面板正在问的是**哪一个标签**要关
     /// （`None` = 面板问的是「要不要退出窗口」）。
-    ///
     /// # 为什么一个 `Option<usize>` 就够（而不是一个枚举）
     ///
     /// 面板上只需要区分两件事：**退出窗口** 与 **关一个标签**。前者是
@@ -1005,6 +1064,34 @@ pub struct WindowRun {
     /// 同生共死 —— 两个字段一起进、一起出（`note_close_prompt` 之后的那一行），
     /// 放进两个地方就会有一次「面板关了但标记还在」的可能。
     pub closing_tab: Option<usize>,
+    /// **批次 2.1（PLAN §4 / FR-6.1）**：文件树侧边栏（`None` = 侧边栏关着）。
+    ///
+    /// # 它**只在 `Ctrl+B` 之后才存在** —— 这是铁律 2 的执行点
+    ///
+    /// `run_window` 这一整条启动路径（映射 → 首屏 → 侧车 → 高亮 → 首帧 → `DwmFlush`）
+    /// **一次都没有**碰过这个字段：它在这里是 `None`，而 `None` 意味着
+    /// [`crate::filetree::Tree`] 根本没被建出来过（连那个路径字符串都没有）。
+    ///
+    /// 第一次 `Ctrl+B` 时才 `Tree::new()`（零 IO）+ `Tree::open()`（**一次**
+    /// `read_dir`，就是用户在那一秒请求的那一层）。于是「多了一棵树，但冷启动
+    /// 没有变慢」不是一句承诺：启动路径上没有任何代码能读到目录。
+    /// 可执行的断言见 `filetree` 模块的 `opening_a_tree_reads_no_directory`
+    /// 与 `main` 里的 `the_startup_path_never_touches_the_file_tree`。
+    pub tree: Option<crate::filetree::Tree>,
+    /// **批次 2.1**：侧边栏自己的滚动（从第几行开始画）。
+    ///
+    /// 它是**窗口**的状态而不是树的状态：树描述「哪些目录展开了」，
+    /// 这个数描述「用户滚到哪儿了」。同一棵树在两个窗口里可以各有各的滚动位置
+    /// （将来分屏时会需要），而一棵树只有一个展开状态。
+    pub tree_scroll: usize,
+    /// **批次 2.1**：侧边栏开着吗（键盘/命中测试的唯一判据）。
+    ///
+    /// 与 `WindowRun::tree` 分开是为了让「关掉」不必销毁树：`Ctrl+B` 两次
+    /// 是用户最高频的动作，第二次必须是零 IO 的（孩子都还在 `Tree` 里）。
+    /// 于是两个字段的关系是：`tree.is_some()` = 「建过」，`sidebar_open` =
+    /// 「现在画不画」。`sidebar_open` 蕴含 `tree.is_some()`（`toggle_sidebar`
+    /// 保证），反过来不成立。
+    pub sidebar_open: bool,
 }
 
 /// **P7**：一次搜索会话的全部状态。
@@ -1305,6 +1392,11 @@ pub fn run_window(
         backup_found: None,
         search: None,
         closing_tab: None,
+        // **批次 2.1**：启动时**没有**文件树（连 `Tree::new` 都没调）——
+        // 这是铁律 2 在代码上的形状：一个 `None` 值，零次 IO。
+        tree: None,
+        tree_scroll: 0,
+        sidebar_open: false,
     })
 }
 
@@ -2302,6 +2394,28 @@ unsafe extern "system" fn wnd_proc(
         }
         // ── R5：三个滚动入口，全部只投邮箱 ────────────────────────────────
         WM_MOUSEWHEEL => {
+            // **批次 2.1**：指针在侧边栏上时，滚轮滚的是**树**，不是正文。
+            //
+            // 判据：`GET_X/Y_LPARAM` 给的是**屏幕**坐标，而侧边栏的几何是客户区
+            // 坐标 —— 所以先 `ScreenToClient`。这个转换只在滚轮消息里做一次
+            // （滚轮是低频事件），不进任何热路径。
+            //
+            // 为什么必须分开：用户在侧边栏上滚轮想找文件，正文跟着动一屏是最
+            // 典型的一类「这程序不听使唤」。两者共用一个 `ScrollOp::Scroll`
+            // 就等于让这个 bug 有入口 —— 所以 `TreeScroll` 是**独立**的变体。
+            let (x, y) = screen_to_client(hwnd, lparam);
+            let over_tree = with_cell(|c| {
+                c.state
+                    .as_ref()
+                    .map(|s| crate::filetree::hit_test(&s.tree_last_layout, x, y))
+                    .is_some_and(|h| h != crate::filetree::TreeHit::None)
+            });
+            if over_tree {
+                if let Some(lines) = wheel_lines(wparam) {
+                    post_request(ScrollOp::TreeScroll(lines));
+                }
+                return LRESULT(0);
+            }
             if let Some(req) = wheel_request(wparam) {
                 post_request(ScrollOp::Scroll(req));
             }
@@ -2553,6 +2667,28 @@ pub enum ScrollOp {
     /// 它**不**直接关：脏标签要走进已有的未保存确认路径
     /// （`crate::close::CloseChoice`）。见 [`close_active_tab`]。
     CloseTab,
+    /// **批次 2.1（PLAN §4 / FR-6.1）**：`Ctrl+B` —— 开/关文件树侧边栏。
+    ///
+    /// # 为什么是 `Ctrl+B` 而不是 `Ctrl+E` / `Alt+1`
+    ///
+    /// VS Code 的惯例（`Ctrl+B` = toggle side bar），而本项目的其它键位
+    /// （`Ctrl+W` 关标签、`Ctrl+Tab` 切标签、`Ctrl+Shift+E` 留给将来的资源管理器）
+    /// 也都是那一套。用户从别的编辑器过来时不该重新学「侧边栏是哪个键」。
+    ///
+    /// # 它**不被**模式拦截吞掉
+    ///
+    /// 与 `Ctrl+Tab` 同一条理由（见 `tabbar` 模块文档「让位只影响像素」）：
+    /// 输入条 / 搜索条 / 关窗面板开着时 `Ctrl+B` 仍然开关侧边栏 —— 那三个面板
+    /// 都不住在侧边栏里，开关它不会让用户正在回答的问题消失。而关窗面板那一层
+    /// 会把 `Ctrl`/`Shift` 归零（见 `handle_key`），所以面板开着时 `Ctrl+B`
+    /// 到不了这里 —— 那是**既有**行为，本批次不改。
+    ToggleSidebar,
+    /// **批次 2.1**：侧边栏滚了一格（`WHEEL_DELTA` 的格数，正 = 向下）。
+    ///
+    /// 侧边栏的滚动**不进** `ScrollRequest`：那个枚举描述的是正文视口，
+    /// 而侧边栏的"视口"是「从第几行开始画」这个整数。混在一起会让两个滚动
+    /// 撞车（用户在侧边栏上滚轮，正文跟着动一屏 —— 那是最烦人的一类 bug）。
+    TreeScroll(i32),
 }
 
 /// 正文区的一个编辑/导航动作（由 `WM_KEYDOWN` 的虚拟键翻译而来）。
@@ -2833,6 +2969,14 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, prompt_open: bool) -> Vec<ScrollOp>
             // `C-x C-w` 之外都是它），而 `Alt+F4` 是**关窗口**（本项目的
             // `WM_CLOSE` 走未保存确认），两者必须在用户心里分得开。
             v if v == K::VK_W.0 => out.push(ScrollOp::CloseTab),
+            // **批次 2.1（PLAN §4 / FR-6.1）**：`Ctrl+B` 开关文件树侧边栏。
+            //
+            // 位置：`Ctrl` 组里，与 `Ctrl+Tab` / `Ctrl+W` 相邻 —— 三个键都是
+            // 「窗口布局」那一类（哪个文件、看几块），而不是「文档内容」那一类。
+            // 它排在那三层模式拦截**之后**，所以输入条/搜索条开着时会被吞掉；
+            // 那与 `Ctrl+Tab` 的处理一致（见 `ScrollOp::CycleTab` 的文档），
+            // 而理由更弱一些：这里只是因为不必为它破例，不是因为它不该生效。
+            v if v == K::VK_B.0 => out.push(ScrollOp::ToggleSidebar),
             // **P7**：`Ctrl+F` 打开搜索条、`Ctrl+H` 打开替换条。
             //
             // 两者共用一条通道（正文区顶部一行、自绘、零新窗口类）—— 见
@@ -3031,6 +3175,9 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
         ScrollOp::CloseTab => {
             let _ = request_close_tab(hwnd, run);
         }
+        // 批次 2.1：文件树侧边栏。
+        ScrollOp::ToggleSidebar => toggle_sidebar(hwnd, run),
+        ScrollOp::TreeScroll(lines) => tree_scroll(hwnd, run, lines),
     }
 }
 
@@ -3281,6 +3428,34 @@ fn apply_edit(hwnd: HWND, run: &mut WindowRun, key: EditKey) {
 /// 用户在正文里拖选到顶部时会「顺路」点到标签栏那一条 —— 而 `activate_document`
 /// 会切走整个文档。所以在**这里**（唯一的鼠标入口）判一次，三种消息就都覆盖了。
 fn apply_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, clicks: u8, drag: bool) {
+    // ── 批次 2.1：侧边栏最先问 ──────────────────────────────────────────
+    //
+    // # 顺序：侧边栏 → 标签栏 → 正文
+    //
+    // 侧边栏在**左边一列**、标签栏在**顶部一行**，两者在客户区左上角那一个
+    // 矩形里不重叠（标签栏从 `left_edge` 起画），所以顺序其实不影响谁赢。
+    // 把它写在最前面是为了让「点在树上」这一条判断放在唯一一处 —— 若放在
+    // 标签栏之后，将来有人给标签栏加宽就会先命中标签。
+    //
+    // 拖动（`drag == true`）时**不**处理：与标签栏同一条理由（拖选正文时
+    // 鼠标可能经过侧边栏，那时展开一个目录会让正在拖的选区凭空消失）。
+    let tree_layout = with_cell(|c| {
+        c.state
+            .as_ref()
+            .map(|s| s.tree_last_layout.clone())
+            .unwrap_or_default()
+    });
+    match crate::filetree::hit_test(&tree_layout, x, y) {
+        crate::filetree::TreeHit::Row(i) => {
+            if !drag {
+                tree_click(hwnd, run, i);
+            }
+            return;
+        }
+        // 面板里的空白 / 标题条：吞掉（与标签栏的 `Gap` 同一条理由）。
+        crate::filetree::TreeHit::Gap => return,
+        crate::filetree::TreeHit::None => {}
+    }
     // **批次 1.2**：标签栏优先。几何取自 `AppState::tabs_last_layout` —— 那是
     // **上一帧真的画出去**的那份（见该字段的文档：用户点的是他眼睛看到的标签）。
     //
@@ -3319,7 +3494,10 @@ fn apply_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, clicks: u8, drag
     // 否则点到的位置会比看到的偏几个像素（而像素偏差在中文上会差一整个字）。
     let scale = projectdocs_platform::dpi_scale(hwnd);
     let (char_w, row_h, gutter_w) = metrics(hwnd);
-    let lx = x - gutter_w - view::scaled_text_left_pad(scale);
+    // **批次 2.1**：正文整体右移了侧边栏的宽度（`view::Frame::left_edge`）。
+    // 侧边栏关着时它是 0，与 2.1 之前逐字节相同。
+    let tree_w = tree_layout.right_edge().max(0);
+    let lx = x - tree_w - gutter_w - view::scaled_text_left_pad(scale);
     // **批次 1.2**：正文整体下移了标签栏的高度（见 `view::draw_frame` 的
     // `text_top`）。所以从 y 里减掉的不只是内边距，还要减标签栏。
     //
@@ -4184,6 +4362,25 @@ fn write_exit_backup(run: &mut WindowRun) -> Option<std::path::PathBuf> {
 /// 「自动打开」会让用户以为文件内容变了（而且是变成一份他没见过的东西）。
 /// 需求给的是「提示 → 用户决定」，所以这里只把提示画出来，并给出备份的**完整路径**：
 /// 恢复动作 = 用户自己打开那个文件（需求允许的最小实现）。
+/// **批次 2.1**：在首帧之后把侧边栏打开（`--open-sidebar` 隐藏开关用）。
+///
+/// # 为什么它是 `toggle_sidebar` 的一层包装而不是另一条路径
+///
+/// 它与 `Ctrl+B` 走**完全同一条**代码（`toggle_sidebar`），区别只有「谁触发」。
+/// 于是「按 `Ctrl+B` 之后屏幕上会出现什么」可以在无屏幕环境里用命令行复现 ——
+/// 这正是本会话唯一能给出的视觉证据（配合 `PDC_DEBUG_TREE=1`）。
+///
+/// # 它**不**在启动路径上
+///
+/// 调用点是 `main` 里**首帧提交之后**那一段（与 `--goto-line` / `--save-as` 同一处）。
+/// 所以 T1 量到的仍然是「没有侧边栏的那一帧」—— 与用户实际看到的一致
+/// （默认不显示侧边栏）。
+pub fn open_sidebar_after_first_frame(hwnd: HWND, run: &mut WindowRun) {
+    if !run.sidebar_open {
+        toggle_sidebar(hwnd, run);
+    }
+}
+
 pub fn offer_backup(hwnd: HWND, run: &mut WindowRun) {
     // **批次 1.1**：备份是**按文件**的（`recovery` 用路径做键），所以问的是当前文档。
     let Some(origin) = run.documents.active().map(|b| b.path().to_path_buf()) else {
@@ -4388,11 +4585,263 @@ fn refresh_tabs(run: &mut WindowRun) {
     });
 }
 
+/// **批次 2.1（PLAN §4 / FR-6.1）**：`Ctrl+B` —— 开/关文件树侧边栏。
+///
+/// # 铁律 2 的执行点：**树在第一次按 `Ctrl+B` 时才建**
+///
+/// 本函数的第一件事是「树存不存在」，而 `run_window` 建出来的 `WindowRun`
+/// 里它是 `None`。所以：
+///
+/// ```text
+///   启动路径：run_window → tree: None            （零次 Tree::new，零次 read_dir）
+///   第一次 Ctrl+B：Tree::new（零 IO）→ open（**一次** read_dir，读根那一层）
+///   第二次 Ctrl+B：只把 sidebar_open 置 false    （零 IO，孩子都还在）
+///   第三次 Ctrl+B：只把 sidebar_open 置 true     （零 IO，见下）
+/// ```
+///
+/// 第三次那一步是本设计的**核心取舍**：关掉侧边栏**不销毁**树。于是「关掉再打开」
+/// 是零次 IO，而代价是一棵展开过的树留在内存里（一个 `Vec<Entry>` 每个目录一条 +
+/// 每条已读的项三个字段）。用户按 `Ctrl+B` 关掉侧边栏通常是为了「专心看代码」，
+/// 过几秒还会打开 —— 让他为这次开关付一次磁盘延迟是没有道理的。
+///
+/// # 关掉时**必须**重绘整窗
+///
+/// 因为正文要左移到 `x = 0`（`Frame::left_edge` 从面板宽变回 0）。只失效正文区
+/// 不够：侧边栏那块像素在旧位置上仍留着（GDI 不会替我们擦）。所以走
+/// `DirtyRegion::whole()` —— 这是 `whole_window` 的合法用法之一（「旧内容的每
+/// 一处都可能已经错位」），与 `WM_SIZE` 同一类。
+fn toggle_sidebar(hwnd: HWND, run: &mut WindowRun) {
+    if run.sidebar_open {
+        // 关：树留着（见函数文档的第三次那一步）。
+        run.sidebar_open = false;
+        // 重绘镜像同步下线：`paint` 读不到 `WindowRun`，它只看 `AppState::tree`。
+        with_cell(|c| {
+            if let Some(s) = c.state.as_mut() {
+                s.tree = None;
+                s.tree_last_layout = crate::filetree::TreeLayout::default();
+                s.pending = DirtyRegion::whole();
+            }
+        });
+        invalidate(hwnd, DirtyRegion::whole());
+        return;
+    }
+    // 开：第一次要建树 + 读根那一层，之后是零 IO。
+    if run.tree.is_none() {
+        let root = workspace_root_for_tree(run);
+        let mut tree = crate::filetree::Tree::new(root);
+        // 这一次 `read_dir` 是**用户请求的**（他按了 Ctrl+B 要看得见文件），
+        // 而不是启动路径上的顺手扫描 —— 铁律 2 挡的是后者。
+        tree.open(&crate::filetree::RealFs);
+        run.tree = Some(tree);
+        run.tree_scroll = 0;
+    }
+    run.sidebar_open = true;
+    refresh_tree(run);
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.pending = DirtyRegion::whole();
+        }
+    });
+    invalidate(hwnd, DirtyRegion::whole());
+}
+
+/// 文件树的根目录：当前文档所在目录（**不读目录**就能算出来）。
+///
+/// # 为什么是「当前文档的父目录」而不是「进程的工作目录」
+///
+/// 用户双击 `editor run.ps1` 时，工作目录可能是 `C:\Windows\System32`（资源管理器
+/// 的默认），而他要看的是 `F:\srcs\ProjectDocs`。当前文档的路径是**确定的**、
+/// 且用户刚刚才指出过它 —— 那才是「这里是我的项目」最可靠的信号。
+///
+/// 取不到时退回工作目录；再取不到退回 `.`（`Tree::open` 会给出一个「打不开」
+/// 的错误行，那是可见的降级，不是 panic）。
+fn workspace_root_for_tree(run: &WindowRun) -> std::path::PathBuf {
+    if let Some(dir) = run
+        .documents
+        .active()
+        .and_then(|b| b.path().parent())
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        return dir.to_path_buf();
+    }
+    std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+}
+
+/// **批次 2.1**：重算侧边栏**要画的内容**，写进 `AppState::tree`。
+///
+/// # 它做两件事，顺序不能反
+///
+/// ① 把树线性化成「一屏放得下的行」（`Tree::rows(capacity)`）——
+///    这一步是**唯一**会决定「哪些行进绘制」的地方；
+/// ② 把它转成 UTF-16 + 五条平行数组（`view::TreePanel` 的形状）。
+///
+/// # 为什么容量在这里算、而不是在 `paint` 里
+///
+/// 与 `refresh_tabs` 的分工不同（那个只算内容、几何留给 `paint`）：这里的
+/// **行数**本身就是内容的一部分（`Tree::rows(max)` 需要它来提前停），
+/// 而「一屏放得下几行」需要客户区高度 —— 主线程读得到（`client_size`），
+/// `paint` 也读得到。放在这里的好处是 `paint` 那一侧只做绘制，
+/// 而「线性化到多少行」这个决定不必每帧重做。
+///
+/// 代价：窗口刚被拉高、还没有任何一帧画出来的那一刻，行数可能少几行
+/// （下一次重绘就补齐）。这与 `tabs_last_layout` 的取舍同一类，且更无害：
+/// 少画几行 = 底部空白一条，不是「点到了看不见的东西」。
+fn refresh_tree(run: &mut WindowRun) {
+    if !run.sidebar_open {
+        return;
+    }
+    let Some(tree) = run.tree.as_ref() else {
+        return;
+    };
+    let (w, h) = client_size(run.hwnd);
+    let scale = projectdocs_platform::dpi_scale(run.hwnd);
+    let width = crate::filetree::panel_width(w, scale);
+    let status_h = view::scaled_status_bar_height(scale);
+    let header_h = view::scaled_line_height(scale);
+    let row_h = view::scaled_line_height(scale).max(1);
+    let capacity = (((h - status_h).max(0) - header_h).max(0) / row_h) as usize;
+    // 滚动夹紧：折叠之后可见行可能变少，此时旧的 `tree_scroll` 会指到末尾之外。
+    let total = tree.row_count();
+    let max_scroll = total.saturating_sub(capacity);
+    run.tree_scroll = run.tree_scroll.min(max_scroll);
+    let rows = tree.rows(run.tree_scroll + capacity.max(1));
+    let rows = rows.into_iter().skip(run.tree_scroll).collect::<Vec<_>>();
+    let layout = crate::filetree::layout(
+        &rows,
+        h,
+        status_h,
+        header_h,
+        width,
+        run.tree_scroll,
+        row_h,
+    );
+    let names: Vec<Vec<u16>> = rows.iter().map(|r| view::to_wide(&r.name)).collect();
+    let depths: Vec<u32> = rows.iter().map(|r| r.depth).collect();
+    let is_dir: Vec<bool> = rows.iter().map(|r| r.is_dir).collect();
+    let expanded: Vec<bool> = rows.iter().map(|r| r.expanded).collect();
+    let errors: Vec<Option<String>> = rows.iter().map(|r| r.error.clone()).collect();
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.tree = Some(view::TreePanel {
+                layout,
+                names,
+                depths,
+                is_dir,
+                expanded,
+                errors,
+            });
+        }
+    });
+}
+
+/// **批次 2.1**：侧边栏里点了一行。
+///
+/// # 目录 → 展开/折叠；文件 → 开成标签
+///
+/// # 展开的代价是**一次** `read_dir`
+///
+/// `Tree::toggle` 只读那一层（见它的文档与 `filetree` 的
+/// `opening_the_root_reads_exactly_one_directory`）。这里不再做任何额外 IO ——
+/// 尤其**不**递归：用户点一层，就只读一层。
+fn tree_click(hwnd: HWND, run: &mut WindowRun, row: usize) {
+    if !run.sidebar_open {
+        return;
+    }
+    // 用**同一个** `Tree::rows` 的结果去取那一行 —— 与绘制用的是同一份数据，
+    // 于是「点到的行」与「看到的行」不可能差一行。
+    let Some(tree) = run.tree.as_ref() else {
+        return;
+    };
+    let total = tree.row_count();
+    let rows = tree.rows((row + 1).min(total));
+    let Some(hit) = rows.get(row) else {
+        return;
+    };
+    let path = hit.path.clone();
+    let is_dir = hit.is_dir;
+    let node = hit.node;
+    let depth = hit.depth;
+    let name = hit.name.clone();
+
+    if !is_dir {
+        // 文件：走与 `editor a.txt b.txt` 完全同一条追加路径（标签栏可见、
+        // 切换、失败也留在标签里）。它**不**改当前文档的路径基准，
+        // 所以连续点几个文件会得到一排标签 —— 那正是用户想要的。
+        // 只读开关沿用「当前文档」的口径：用户在只读会话里不给第二个文件写入能力
+        // （与 `main` 里追加额外文件时的判据相同）。
+        let readonly = run
+            .documents
+            .active()
+            .and_then(|b| b.editing.as_ref())
+            .is_some_and(|e| e.editor.readonly);
+        open_into_window(hwnd, run, &path.to_string_lossy(), readonly, true, None);
+        return;
+    }
+    // 目录：先登记（节点号才存在），再切换展开状态。
+    let Some(tree) = run.tree.as_mut() else {
+        return;
+    };
+    let id = node.unwrap_or_else(|| tree.intern(path, name, depth));
+    if node.is_none() {
+        // 登记之后 `Entry::node` 已被回写，但节点本身还没展开 —— 这一次 toggle
+        // 就是它的**第一次**读（一次 `read_dir`）。
+        tree.toggle(id, &crate::filetree::RealFs);
+    } else {
+        // 已经登记过：折叠 / 再展开（零 IO，见 `Tree::toggle` 的文档）。
+        tree.toggle(id, &crate::filetree::RealFs);
+    }
+    refresh_tree(run);
+    // 只重画正文区那一条 —— 侧边栏在脏区域上属于它（见 `view::draw_tree_panel`）。
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.pending = DirtyRegion::body_only();
+        }
+    });
+    invalidate(hwnd, DirtyRegion::body_only());
+}
+
+/// **批次 2.1**：侧边栏滚轮（`lines` 正 = 向下）。
+///
+/// 侧边栏的滚动**不碰正文视口**（见 `ScrollOp::TreeScroll` 的文档）。
+fn tree_scroll(hwnd: HWND, run: &mut WindowRun, lines: i32) {
+    if !run.sidebar_open || lines == 0 {
+        return;
+    }
+    let Some(tree) = run.tree.as_ref() else {
+        return;
+    };
+    let total = tree.row_count();
+    let (_, h) = client_size(run.hwnd);
+    let scale = projectdocs_platform::dpi_scale(run.hwnd);
+    let status_h = view::scaled_status_bar_height(scale);
+    let header_h = view::scaled_line_height(scale);
+    let row_h = view::scaled_line_height(scale).max(1);
+    let capacity = (((h - status_h).max(0) - header_h).max(0) / row_h) as usize;
+    let max_scroll = total.saturating_sub(capacity);
+    let next = (run.tree_scroll as i64 + lines as i64 * 3).max(0) as usize;
+    let next = next.min(max_scroll);
+    if next == run.tree_scroll {
+        return;
+    }
+    run.tree_scroll = next;
+    refresh_tree(run);
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.pending = DirtyRegion::body_only();
+        }
+    });
+    invalidate(hwnd, DirtyRegion::body_only());
+}
+
 /// 一次 `WM_PAINT` 的绘制：取客户区尺寸 → `draw_frame` → 记录首帧事实与标记。
 ///
 /// **不碰 `Document`**：首屏的字节在 `open_file` 里就已经切分并排版好了，
 /// 这里只画那份结果。这是「重绘不读文件」这条纪律的执行点 —— 拖动窗口、遮挡恢复、
 /// 状态栏刷新都不会触发任何一次 `read_range`。
+///
+/// **批次 2.1**：它也**不碰文件树**。`paint` 只读 `AppState::tree`（主线程算好的
+/// 绘制镜像），一次 `read_dir` 都不发 —— 于是「重绘不读目录」与「重绘不读文件」
+/// 是同一条纪律的两个面。
 fn paint(hwnd: HWND, hdc: HDC) {
     if hdc.0.is_null() {
         return;
@@ -4412,6 +4861,7 @@ fn paint(hwnd: HWND, hdc: HDC) {
         colours,
         theme,
         tabs,
+        tree_panel,
     )) = with_cell(|c| {
         c.state.as_ref().map(|s| {
             // 本帧的脏区域 = 上次请求的；画过一次就清空（下一次请求会重新写）。
@@ -4460,6 +4910,8 @@ fn paint(hwnd: HWND, hdc: HDC) {
                 // 与别的字段**同一次加锁**取 —— 否则一帧里可能画出「3 个标签 +
                 // 第 2 个是活动的」这种来自两个不同时刻的组合。
                 s.tabs.clone(),
+                // **批次 2.1**：文件树侧边栏的绘制镜像（同一条纪律）。
+                s.tree.clone(),
             )
         })
     }) else {
@@ -4484,6 +4936,17 @@ fn paint(hwnd: HWND, hdc: HDC) {
     // `Vec` 分配（`slots`）。滚动帧的预算 8 ms，实测这一段在 µs 以下。
     // 为了省它而引入「宽度变了没有」的缓存，换来的是又一处必须与 `WM_SIZE`
     // 保持同步的状态 —— 那份复杂度不值得。
+    // ── 批次 2.1：侧边栏的左缘就是其余一切内容的左缘 ────────────────────
+    //
+    // 这是本批次唯一一处「侧边栏影响别人」的接线：标签栏、顶部通道、正文、
+    // 行号槽全部从 `tab_left` 起画。**判据只有 `TreeLayout::right_edge()` 一处**，
+    // 它关着时返回 0 —— 于是侧边栏关着的那一帧与 2.1 之前逐字节相同。
+    let tab_left = tree_panel
+        .as_ref()
+        .map(|p| p.layout.right_edge())
+        .unwrap_or(0)
+        .max(0)
+        .min(w);
     let tabs_frame = tabs.as_ref().map(|strip| {
         // 顶部通道被占 ⇒ `layout` 返回空布局 ⇒ `is_visible()` 为假 ⇒ 不画。
         // 「谁赢」的判据只有 `tabbar::TopChannel::winner` 一处（它读的是
@@ -4501,7 +4964,16 @@ fn paint(hwnd: HWND, hdc: HDC) {
         // 标题转成 `&str` 只为算宽度 —— `layout` 只数个数，不看内容。
         // 所以喂 N 个空串就够（它用 `n = titles.len()`）。
         let stub: Vec<String> = vec![String::new(); strip.titles.len()];
-        let layout = crate::tabbar::layout(&stub, w, projectdocs_platform::dpi_scale(hwnd), top);
+        // **批次 2.1**：标签栏只排在侧边栏**右侧**（见 `view::Frame::left_edge`）。
+        // `tabbar::layout` 拿到的是「它可用的宽度」而不是客户区宽度 ——
+        // 于是侧边栏开着时标签不会被排到树底下。`tab_left == 0` 时
+        // `w - 0 == w`，与 2.1 之前逐字节相同。
+        let layout = crate::tabbar::layout(
+            &stub,
+            (w - tab_left).max(0),
+            projectdocs_platform::dpi_scale(hwnd),
+            top,
+        );
         view::TabStrip {
             layout,
             titles: strip.titles.clone(),
@@ -4515,6 +4987,15 @@ fn paint(hwnd: HWND, hdc: HDC) {
         with_cell(|c| {
             if let Some(s) = c.state.as_mut() {
                 s.tabs_last_layout = strip.layout.clone();
+            }
+        });
+    }
+    // **批次 2.1**：同一件事对侧边栏做一遍 —— 点击命中读的是这一份
+    // （**上一帧真的画出去**的那份，见 `AppState::tree_last_layout`）。
+    if let Some(panel) = &tree_panel {
+        with_cell(|c| {
+            if let Some(s) = c.state.as_mut() {
+                s.tree_last_layout = panel.layout.clone();
             }
         });
     }
@@ -4543,6 +5024,11 @@ fn paint(hwnd: HWND, hdc: HDC) {
         theme: &theme,
         // **批次 1.2**：标签栏。`None` = 这一帧不画（只有一个文档 / 顶部通道被占）。
         tabs: tabs_frame.as_ref(),
+        // **批次 2.1**：文件树侧边栏（`None` = 不画）与「其余内容的左缘」。
+        // 侧边栏关着时 `tree` 是 `None`、`left_edge` 是 0 —— 绘制路径
+        // 与 2.1 之前逐字节相同（见 `view::Frame::tree` 的文档）。
+        tree: tree_panel.as_ref(),
+        left_edge: tab_left,
     };
     // ── R5：滚动帧计时（只在 `PDC_DEBUG_SCROLL=1` 时记）────────────────
     //
@@ -4581,6 +5067,21 @@ fn paint(hwnd: HWND, hdc: HDC) {
             ),
             None => eprintln!("tabs: drawn=0 (这一帧不画标签栏)"),
         }
+    }
+    if tree_debug() {
+        match frame.tree {
+            Some(panel) => eprintln!(
+                "tree: rows_drawn={} panel_w={} first_row={} expanded={:?}",
+                stats.tree_rows_drawn,
+                stats.tree_panel_width,
+                panel.layout.first_row,
+                panel.expanded,
+            ),
+            None => eprintln!("tree: rows_drawn=0 (这一帧不画侧边栏)"),
+        }
+        // 同时报一次「本进程真的读过几个目录」—— 那是「启动零目录读取」这条
+        // 验收在**运行期**的证据（`open` 之前它必须还是 0）。
+        eprintln!("tree: fs_reads={}", crate::filetree::fs_reads());
     }
     if timing {
         SCROLL_SAMPLES.with(|v| {
@@ -4642,6 +5143,22 @@ fn scroll_debug() -> bool {
 fn tabs_debug() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("PDC_DEBUG_TABS").is_ok_and(|v| v == "1"))
+}
+
+/// `PDC_DEBUG_TREE=1` 是否启用（结果缓存一次）。
+///
+/// # 为什么需要它
+///
+/// 本会话没有屏幕。文件树是否正确有一半是**像素**（面板多宽、行画在哪、
+/// 缩进对不对），而单测只能验到「`filetree` 的几何算得对」与「`app` 喂给
+/// 绘制层的数据对」。两者之间的那一步 —— `paint` 真的把 `TreePanel` 传给
+/// `draw_frame`、`stats` 真的记下了画出的行数与面板宽 —— 只能靠一行日志。
+///
+/// 与 `PDC_DEBUG_TABS` 完全同一个形状（`OnceLock<bool>`，热路径上是一个
+/// `bool` 读）。
+fn tree_debug() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PDC_DEBUG_TREE").is_ok_and(|v| v == "1"))
 }
 
 thread_local! {
@@ -5031,6 +5548,10 @@ mod tests {
             backup_found: None,
             search: None,
             closing_tab: None,
+            // **批次 2.1**：测试里也不建树 —— 与启动路径同一个初值。
+            tree: None,
+            tree_scroll: 0,
+            sidebar_open: false,
         }
     }
 
@@ -7394,6 +7915,42 @@ fn mouse_xy(lparam: LPARAM) -> (i32, i32) {
     let x = (v & 0xFFFF) as u16 as i16 as i32;
     let y = ((v >> 16) & 0xFFFF) as u16 as i16 as i32;
     (x, y)
+}
+
+/// **批次 2.1**：把鼠标消息里的**屏幕**坐标转成客户区坐标。
+///
+/// # 为什么只有滚轮需要这一步
+///
+/// `WM_MOUSEWHEEL` 是**唯一**一条「`lParam` 给屏幕坐标」的鼠标消息（`WM_LBUTTONDOWN`
+/// / `WM_MOUSEMOVE` 给的都是客户区坐标）。这一点 Win32 文档里写着，但两种坐标在
+/// 单屏、窗口位于 (0,0) 且没有标题栏偏移时**恰好相同** —— 于是「忘了转换」
+/// 在本机能跑，换一台机器（DPI 不同 / 窗口位置不同）就偏。
+///
+/// 所以这个函数只在 `WM_MOUSEWHEEL` 里出现一次，名字里带 `screen` 就是为了让
+/// 下一个人不会把它当成另一个 `mouse_xy` 用在别处。
+fn screen_to_client(hwnd: HWND, lparam: LPARAM) -> (i32, i32) {
+    use windows::Win32::Foundation::POINT;
+    let (x, y) = mouse_xy(lparam);
+    let mut pt = POINT { x, y };
+    // SAFETY: hwnd 有效；pt 是栈上值，调用期间有效。
+    unsafe {
+        let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
+    }
+    (pt.x, pt.y)
+}
+
+/// **批次 2.1**：滚轮一次滚了几**行**（正 = 向下）。
+///
+/// 与 [`wheel_request`] 的区别：那个把格数折成 `ScrollRequest`（正文的三种粒度），
+/// 这个只要一个整数（侧边栏只有「从第几行开始画」一种粒度）。
+/// 小于一格（触控板）按符号算 1 —— 与 `wheel_request` 同一条处理。
+fn wheel_lines(wparam: WPARAM) -> Option<i32> {
+    let raw = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+    if raw == 0 {
+        return None;
+    }
+    let lines = raw / 120;
+    Some(if lines == 0 { raw.signum() } else { lines })
 }
 
 /// 这次点击是第几次（1 = 单击、2 = 双击、3 = 三击）。
