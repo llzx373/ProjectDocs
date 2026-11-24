@@ -202,6 +202,14 @@ pub struct FrameStats {
     /// 而 `Frame::quick.rows` 说的是**想画的**那个数。本会话看不到屏幕，所以
     /// 「候选真的画出来了」只能靠 `PDC_DEBUG_QUICK=1` 打出来的这个数证明。
     pub quick_rows_drawn: usize,
+    /// **批次 3.2**：这一帧画出来的结果行数（0 = 没画结果列表）。
+    ///
+    /// 与 `quick_rows_drawn` 同一条理由，而且这一条更值得单独记：任务书要求
+    /// 「列表本身要虚拟化 —— 只画可见那几十行」。`PDC_DEBUG_RESULTS=1` 打出来的
+    /// 这个数就是「真的只画了几十行」在**运行期**的证据（单测那一条数的是
+    /// 格式化次数 `results::ROWS_BUILT`，两者互为补充：一个证明「算了多少」，
+    /// 一个证明「画了多少」）。
+    pub results_rows_drawn: usize,
 }
 
 /// 绘制失败的原因（**不 panic**：画不出来应当是「窗口空着但进程活着」）。
@@ -345,6 +353,27 @@ pub struct Frame<'a> {
     /// 会让「`Esc` 之后正文跳回原位」变成一次滚动，而盖住只是让它暂时被挡住 ——
     /// 用户按 `Esc` 时看到的是「浮层消失，正文还在原处」。
     pub quick: Option<&'a QuickPanel>,
+    /// **批次 3.2（PLAN §5 / FR-3.7）**：这一帧的项目搜索结果列表（`None` = 不画）。
+    ///
+    /// # 它与 `tree` 的关系：**同一个垂直通道，互斥**
+    ///
+    /// 两者都占 `x = 0` 起的那一列（见 [`Frame::tree`] 的文档）。互斥由 `app` 保证
+    /// （打开结果列表时收起树，反之亦然），于是 [`Frame::left_edge`] 仍然是
+    /// 「其余内容唯一的左缘」—— 绘制层**不需要**知道「谁占着那一列」，它只看到
+    /// 两个 `Option` 之一有值。
+    ///
+    /// # 它与 `quick` 的关系：一个在左、一个在顶部，**可以同时存在**
+    ///
+    /// 快速打开的输入条 + 候选浮层占的是顶部那一条水平通道；结果列表占的是左边
+    /// 那一列。两者在像素上不重叠（浮层从 `left_edge` 起画，而结果列表就在
+    /// `left_edge` 左侧）。用户可以在结果列表开着的时候按 `Ctrl+P` 挑文件 —— 那
+    /// 是**该允许**的动作（「先跳到另一个文件看看，再回来接着看结果」）。
+    ///
+    /// # 与 `tabbar::TopChannel::ORDER` 无关
+    ///
+    /// 那张表管的是 `y = 0` 那一条水平通道的**独占**。结果列表不在那条通道上，
+    /// 所以它既不该进那张表，也不该让标签栏让位 —— 与侧边栏同一条判断。
+    pub results: Option<&'a ResultsPanel>,
 }
 
 /// **批次 1.2**：标签栏这一帧要画的东西（与 `tabbar::TabLayout` 配对）。
@@ -451,6 +480,47 @@ pub struct QuickPanel {
     /// —— 两个判据给出不同答案，而那时他打开的是一个**没点过**的文件。
     /// 这个布尔在**算出候选的那一帧**写下来，于是打开时它只可能是对的。
     pub is_recent: bool,
+}
+
+/// **批次 3.2（PLAN §5 / FR-3.7）**：项目搜索结果列表这一帧要画的东西。
+///
+/// 与 [`TreePanel`] / [`QuickPanel`] 完全同一个形状与同一条分工：`layout` 说
+/// **画哪儿**，`rows` 说**画什么**。分开的理由也一样 —— `results::Layout` 是纯几何
+/// （可以只用数字构造），而 `rows` 里有 UTF-16 文本（GDI 要的形态）。
+///
+/// # `rows` 的长度**就是**这一帧画得出来的行数
+///
+/// 它不是结果集的长度（那个可能是几万）。`app::refresh_results` 只把「从滚动位置
+/// 起、一屏放得下的那几十行」填进来（`results::List::rows(first, max, …)`），
+/// 于是绘制层的成本只与**窗口高度**有关 —— 这是任务书「列表本身要虚拟化」那条
+/// 纪律在绘制层的落点，而那件事本身由 `results::ROWS_BUILT` 计数钉住。
+///
+/// # 为什么它要带 `state`
+///
+/// 「搜索中 / 已取消 / 没有找到」三种状态各有自己的页脚与空占位（见
+/// `results::State` 的文档）。绘制层不重新推导它们 —— 它只按这个字段选颜色与
+/// 那一行灰字。让判据只有一处（`results::State`），绘制层就不会自己发明第四种。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResultsPanel {
+    /// 这一帧的几何（`layout.rows[i]` 与 `rows[i]` 一一对应）。
+    pub layout: crate::results::Layout,
+    /// 顶栏那一行字（`项目搜索：TODO  （12 处）`）。
+    pub title: Vec<u16>,
+    /// 每一行的显示文字（UTF-16，已按列截断 —— 见 `results::Row::text`）。
+    pub rows: Vec<Vec<u16>>,
+    /// 每一行里命中的**列区间**（`None` = 不是命中行 / 已被截断）。
+    ///
+    /// 与 `rows` 等长。绘制层用它把命中那一段画成另一种颜色 —— 这是「命中位置要能
+    /// 高亮」在**列表里**的落点（正文里那一段由选区高亮，见 `app::select_result_hit`）。
+    /// 它的值来自 `results::Row::hit_cols`，那里算的是**列**（CJK 记 2 列）——
+    /// 而列表用的是等宽字体，列 × 字符宽就是像素，不需要 `GetTextExtentPoint32W`。
+    pub hits: Vec<Option<(usize, usize)>>,
+    /// 选中的是这一帧 `rows` 里的第几行（`None` = 没有选中）。
+    pub selected: Option<usize>,
+    /// 页脚那一行字（`None` = 不画页脚）。
+    pub footer: Option<Vec<u16>>,
+    /// 这一帧的状态（决定页脚/占位之外的那一层灰与「正在搜索」标记）。
+    pub state: crate::results::State,
 }
 
 /// 字体对象（`Drop` 时删除）。
@@ -1067,6 +1137,14 @@ pub fn draw_frame(
             draw_tree_panel(hdc, ui, &res, tree, scale);
             stats.tree_rows_drawn = tree.layout.rows.len();
             stats.tree_panel_width = tree.layout.right_edge();
+        }
+        // ── 批次 3.2：项目搜索结果列表（侧边栏那条垂直通道）────────────────
+        //
+        // 与文件树互斥（`app` 保证），所以同一帧最多只有一个会画。它同样画在正文
+        // **之前**：正文从 `left_edge` 往右、`text_top` 往下画，两者不可能重叠。
+        if let Some(results) = frame.results {
+            draw_results_panel(hdc, ui, &res, results, scale);
+            stats.results_rows_drawn = results.rows.len();
         }
         // ── 1.7) 快速打开的浮层（批次 2.2）──────────────────────────────
         //
@@ -1760,6 +1838,240 @@ fn draw_tree_panel(
         }
         SelectObject(hdc, old);
     }
+}
+
+/// **批次 3.2**：把项目搜索结果列表画出来（顶栏 + 结果行 + 页脚）。
+///
+/// # 画什么，按顺序
+///
+/// ```text
+/// ① 面板底 + 右边一条 1 px 分隔线（与文件树同一套画法）
+/// ② 顶栏那一行（「项目搜索：TODO  （12 处）」）
+/// ③ 选中那一条的底（先画底、后画字）
+/// ④ 每条结果一行字（`DT_END_ELLIPSIS`：从**右**截断 —— 见下）
+/// ⑤ 页脚那一行（「…仍在搜索」/「已取消 —— 结果可能不全」）
+/// ```
+///
+/// # 为什么这一层的截断方向与快速打开**相反**
+///
+/// 快速打开显示的是绝对路径（`F:\srcs\ProjectDocs\crates\shell\src\view.rs`），
+/// 左侧那几十个字符对每条候选都一样，所以它吃掉**开头**。
+///
+/// 结果列表的一行是 `路径:行号: 预览`，而 `results::Row::text` **已经**按列宽截断过
+/// （那是唯一一处算列宽的地方 —— 它知道 CJK 占 2 列）。所以这里传进来的
+/// 已经是「放得下的一行」，`DT_END_ELLIPSIS` 只是一道**保险**（字体度量与
+/// `char_width` 的口径若有半格误差，它保证不会画出边框）。真正的截断点在
+/// `results::fit_columns` 里，那里有 4 条断言钉着。
+///
+/// # 为什么结果行用等宽字体（`body_font`）
+///
+/// 与快速打开同一条理由，而且更强：一条结果里同时有路径、行号、代码预览 ——
+/// 用户正在**读一行代码**，`il1` / `O0` 分不清就会看错那一行到底写了什么。
+fn draw_results_panel(
+    hdc: HDC,
+    ui: &crate::theme::UiColours,
+    res: &Resources,
+    panel: &ResultsPanel,
+    scale: f32,
+) {
+    /// `results::Rect` → `RECT`（与 `draw_quick_panel` 里那个嵌套函数同一个用途：
+    /// 本文件是**唯一**做这个转换的地方）。
+    fn rect(r: crate::results::Rect) -> RECT {
+        let (left, top, right, bottom) = r.edges();
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+    let Some(area) = panel.layout.panel else {
+        return;
+    };
+    // ① 底色 + 右缘分隔线（与 `draw_tree_panel` 逐字同一套）。
+    let _ = fill(hdc, &res.tree_bg, rect(area));
+    let edge_w = scale_px(1, scale).max(1);
+    let _ = fill(
+        hdc,
+        &res.tree_edge,
+        RECT {
+            left: (area.right - edge_w).max(area.left),
+            top: area.top,
+            right: area.right,
+            bottom: area.bottom,
+        },
+    );
+    let pad = scale_px(TAB_TEXT_PAD, scale);
+    // SAFETY: hdc 由 `draw_frame` 保证在 BeginPaint/EndPaint 之间；每个
+    // `SelectObject` 都会把旧对象选回去（与 `draw_tab_strip` 同一个形状）。
+    unsafe {
+        // ② 顶栏：与文件树标题条同一个字体（它比正文小一档，而结果行用正文字体）。
+        let old = SelectObject(hdc, res.tab_font.0);
+        if let Some(first) = panel.layout.rows.first() {
+            let header = RECT {
+                left: area.left + pad,
+                top: area.top,
+                right: (area.right - pad).max(area.left + pad),
+                bottom: first.top,
+            };
+            if header.bottom > header.top {
+                let _ = SetTextColor(hdc, COLORREF(ui.tab_fg));
+                let mut buf: Vec<u16> = panel.title.clone();
+                let _ = DrawTextW(
+                    hdc,
+                    &mut buf[..],
+                    &mut { header },
+                    DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS,
+                );
+            }
+        }
+        SelectObject(hdc, old);
+
+        // ③ 选中那一条的底（`selected` 是**这一帧 rows 内**的下标）。
+        if let Some(sel) = panel.selected {
+            if let Some(r) = panel.layout.rows.get(sel) {
+                let _ = fill(hdc, &res.quick_sel, rect(*r));
+            }
+        }
+
+        // ④ 结果行。
+        let old = SelectObject(hdc, res.body_font.0);
+        for (i, r) in panel.layout.rows.iter().enumerate() {
+            let Some(text) = panel.rows.get(i) else {
+                continue;
+            };
+            if text.is_empty() {
+                continue;
+            }
+            // 选中项用正文前景色（与浮层同一条口径：`selection_bg` 的对比度
+            // 在有些主题里不足以单独表达「这一条是选中的」）。
+            let colour = if panel.selected == Some(i) {
+                ui.fg
+            } else if panel.state.placeholder().is_some() {
+                // 空状态那一行（「正在搜索…」/「没有找到」/「已取消，没有找到」）
+                // 画成辅助色：它是一条**说明**，不是一条能点的结果。
+                ui.gutter_fg
+            } else {
+                ui.tab_fg
+            };
+            let _ = SetTextColor(hdc, COLORREF(colour));
+            let mut buf: Vec<u16> = text.clone();
+            let mut rc = RECT {
+                left: r.left + pad,
+                top: r.top,
+                right: (r.right - pad).max(r.left + pad),
+                bottom: r.bottom,
+            };
+            // **命中那一段**单独再画一次（见下）。整行先画 ⇒ 命中段只改颜色。
+            let hit = panel
+                .hits
+                .get(i)
+                .copied()
+                .flatten()
+                .filter(|(a, b)| b > a);
+            if let Some((a, b)) = hit {
+                // 命中的像素左缘 = 文本左缘 + 列 × 字符宽。字符宽从**正文字体**的
+                // 度量里取（那一行刚画完，字体已被选入）。
+                let mut tm = TEXTMETRICW::default();
+                // SAFETY: `hdc` 与外层那个 `unsafe` 块是同一个（在 BeginPaint /
+                // EndPaint 之间），字体刚被选入；`tm` 是栈上结构。
+                let ok = GetTextMetricsW(hdc, &mut tm).as_bool();
+                let char_w = if ok && tm.tmAveCharWidth > 0 {
+                    tm.tmAveCharWidth
+                } else {
+                    scale_px(FALLBACK_CHAR_W, scale)
+                };
+                let max_cols = ((r.right - pad - (r.left + pad)).max(0) / char_w.max(1)) as usize;
+                let b = b.min(a.saturating_add(max_cols));
+                // 列 → UTF-16 码元下标（CJK 的 1 个字符占 2 列）。按「从头累计列宽」
+                // 定位：`text` 是已经截断过的串，两头的列数与码元数不再一一对应。
+                let start_units = units_for_columns(&buf, a);
+                let end_units = units_for_columns(&buf, b);
+                if end_units > start_units && end_units <= buf.len() {
+                    let x0 = r.left + pad + a as i32 * char_w;
+                    let y = if ok {
+                        // 与 `DT_VCENTER` 同一个基线：行内垂直居中。
+                        r.top + ((r.bottom - r.top) - tm.tmHeight) / 2 + tm.tmAscent
+                    } else {
+                        r.top
+                    };
+                    let _ = SetTextColor(hdc, COLORREF(ui.fg));
+                    let _ = ExtTextOutW(
+                        hdc,
+                        x0,
+                        y,
+                        Default::default(),
+                        None,
+                        windows::core::PCWSTR(buf[start_units..end_units].as_ptr()),
+                        (end_units - start_units) as u32,
+                        None,
+                    );
+                    let _ = SetTextColor(hdc, COLORREF(colour));
+                }
+            }
+            let _ = DrawTextW(
+                hdc,
+                &mut buf[..],
+                &mut rc,
+                DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS,
+            );
+        }
+        SelectObject(hdc, old);
+
+        // ⑤ 页脚（「…仍在搜索」/「已取消 —— 结果可能不全」）。
+        if let (Some(f), Some(text)) = (panel.layout.footer, panel.footer.as_ref()) {
+            if !text.is_empty() {
+                let old = SelectObject(hdc, res.status_font.0);
+                let _ = SetTextColor(hdc, COLORREF(ui.gutter_fg));
+                let mut buf: Vec<u16> = text.clone();
+                let mut rc = RECT {
+                    left: f.left + pad,
+                    top: f.top,
+                    right: (f.right - pad).max(f.left + pad),
+                    bottom: f.bottom,
+                };
+                let _ = DrawTextW(
+                    hdc,
+                    &mut buf[..],
+                    &mut rc,
+                    DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS,
+                );
+                SelectObject(hdc, old);
+            }
+        }
+    }
+}
+
+/// **批次 3.2**：`units` 里前 `cols` 列覆盖多少个 UTF-16 码元。
+///
+/// 列表用的是等宽字体，而「列」是按 `projectdocs_text::char_width` 算的（CJK 记 2 列）。
+/// 要把一个**列区间**换回 `ExtTextOutW` 要的码元下标，只能从头走一遍 ——
+/// 一个 UTF-16 代理对（星体字符）在 Windows 上是两个码元、而 `char_width` 给 1 列，
+/// 所以「码元数 = 列数」这条捷径在 emoji 上就会错。
+///
+/// 返回的码元下标永远落在 `units.len()` 之内（越界的列区间被夹回来）。
+fn units_for_columns(units: &[u16], cols: usize) -> usize {
+    let mut used = 0usize;
+    let mut i = 0usize;
+    while i < units.len() {
+        // 一次取一个码点（代理对合成一个 `char`，与 `char_width` 的定义域一致）。
+        let (ch, step) = match units[i] {
+            hi if (0xD800..0xDC00).contains(&hi) && i + 1 < units.len() => {
+                match char::decode_utf16([hi, units[i + 1]]).next() {
+                    Some(Ok(ch)) => (ch, 2),
+                    _ => ('\u{FFFD}', 1),
+                }
+            }
+            lo => (char::from_u32(u32::from(lo)).unwrap_or('\u{FFFD}'), 1),
+        };
+        let w = projectdocs_text::char_width(ch) as usize;
+        if used + w > cols {
+            break;
+        }
+        used += w;
+        i += step;
+    }
+    i
 }
 
 /// **批次 2.2**：把快速打开的浮层画出来（输入条那一行 + 候选列表）。

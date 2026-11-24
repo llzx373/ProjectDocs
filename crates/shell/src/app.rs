@@ -800,6 +800,23 @@ struct AppState {
     client_w_for_quick: i32,
     /// **批次 2.2**：同上（高）。
     client_h_for_quick: i32,
+    /// **批次 3.2（PLAN §5 / FR-3.7）**：项目搜索结果列表的绘制镜像（`None` = 不画）。
+    ///
+    /// 与 `tree` / `quick` 完全同一条纪律：`WM_PAINT` 读不到 `WindowRun`（结果集与
+    /// 后台任务在那边，由主线程以 `&mut` 独占），所以 `refresh_results` 把
+    /// 「这一帧画哪几行、每行什么字、哪条被选中」算好写在这里。
+    ///
+    /// **它只装得下一屏**：`view::ResultsPanel::rows` 的长度就是
+    /// `results::List::rows(first, max, …)` 返回的那个数（≤ 一屏）。于是
+    /// `paint` 里 `s.results.clone()` 复制的是几十行，不是几万行 ——
+    /// 任务书「绘制路径不许 clone 大 Vec」的落点。
+    results: Option<view::ResultsPanel>,
+    /// **批次 3.2**：上一帧**真的画出去**的结果列表几何（点击命中读它）。
+    ///
+    /// 与 `quick_last_layout` / `tree_last_layout` 同一条理由：用户点的是他眼睛
+    /// 看到的那个矩形。窗口刚被拉高、还没有任何一帧画出来时，「将要排的」与
+    /// 「屏幕上显示的」不同 —— 而点击恰恰可能发生在那一刻。
+    results_last_layout: crate::results::Layout,
 }
 
 /// **P7**：搜索条在窗口过程那一侧的形态（只有绘制需要的东西）。
@@ -1001,6 +1018,8 @@ impl AppState {
             quick_last_layout: crate::quickopen::QuickLayout::default(),
             client_w_for_quick: 0,
             client_h_for_quick: 0,
+            results: None,
+            results_last_layout: crate::results::Layout::default(),
         }
     }
     /// 把视口的行搬进来（首屏与每次滚动都走这里）。
@@ -1202,6 +1221,175 @@ pub struct WindowRun {
     /// 往 B 的文件里记一条」—— 那是本模块最坏的一种错（一个工作区的记录被污染，
     /// 而用户完全看不出来）。
     pub recent: Option<RecentState>,
+    /// **批次 3.2（PLAN §5 / FR-3.7）**：项目搜索的结果列表（`None` = 侧边栏没开）。
+    ///
+    /// # 它与 `tree` **互斥** —— 同一个垂直通道只装得下一个
+    ///
+    /// 两者都占 `x = 0` 起的那一列（见 [`view::Frame::results`] 的文档）。打开
+    /// 结果列表时 [`open_results`] 会先把侧边栏的树收起来（`sidebar_open = false`），
+    /// 反过来 [`toggle_sidebar`] 会先把结果列表关掉。于是
+    /// `TreeLayout::right_edge()` 仍然是「其余内容唯一的左缘」—— 绘制层只看到
+    /// 两个 `Option` 之一有值，不需要任何「谁优先」的判断。
+    ///
+    /// # 它**只在 `Ctrl+Shift+F` 之后才存在**
+    ///
+    /// 与 2.1 的 `tree` / 2.2 的 `quick` / 2.4 的 `recent` 同一条纪律：启动路径上
+    /// 它是 `None`，而 `None` 意味着**一个目录都没读**。项目搜索的扫描线程是
+    /// 用户按下那个键之后才起来的（`OpenResults` → `open_results`）。
+    pub results: Option<ResultsState>,
+}
+
+/// **批次 3.2（PLAN §5 / FR-3.7）**：一次项目搜索会话。
+///
+/// # 三层，与 `QuickState` 同一个形状
+///
+/// | 字段 | 哪一层 | 谁写 |
+/// |---|---|---|
+/// | `query` | 用户敲的那一行字（输入条，纯逻辑） | 主线程，每次按键 |
+/// | `list` | 结果集 + 三种状态（`results::List`） | 后台线程写、主线程读 |
+/// | `scroll` / `selected` | 列表自己的滚动与选中项 | 主线程（键盘/滚轮/点击） |
+///
+/// # 为什么 `list` 是 `Arc<Mutex<List>>` 而不是「一个通道送结果」
+///
+/// 与 `QuickState::job` 同一条理由，但这一条更硬：**流式**要求后台线程每扫完一个
+/// 文件就把命中**加进**同一份结果集（而不是攒着最后一次性送出）。`Mutex` 让两边
+/// 共享同一个 `List`，而锁只在一端的「取一次 `&mut` / `&`」期间持有 ——
+/// 后台线程在两批命中之间才拿锁，主线程在刷新一屏时才拿锁。
+///
+/// 另一条路（后台线程持有一份、主线程每次克隆整份）会在 2 万条结果时每帧克隆
+/// 一次 —— 那正是任务书「绘制路径不许 clone 大 Vec」要挡的事。
+pub struct ResultsState {
+    /// 用户敲的查询词（原样）。
+    ///
+    /// # 为什么它同时也在 `list.needle()` 里
+    ///
+    /// `list.needle()` 是**扫描开始那一刻**定下的词（结果集属于它）。而输入条上
+    /// 显示的是用户**现在**敲的字。两者在「用户继续打字、后台还在扫上一个词」时
+    /// 会不同 —— 与 `QuickState::chain_done_for` 同一个坑：界面必须知道
+    /// 「这份结果对应的是哪个词」，否则用户会看到上一个词的命中。
+    query: String,
+    /// 结果集与状态（后台线程在写）。
+    list: std::sync::Arc<std::sync::Mutex<crate::results::List>>,
+    /// 后台扫描任务（`None` = 没在扫了）。
+    job: Option<ResultsJob>,
+    /// 列表顶端显示第几条结果（虚拟化的 `first`）。
+    scroll: usize,
+    /// 选中的是第几条（`None` = 没有选中 —— 用户还没按方向键/点）。
+    selected: Option<usize>,
+}
+
+impl ResultsState {
+    /// 起一个会话：建一份空的 `List`，**零 IO**（扫描是 `ResultsJob::spawn` 的事）。
+    fn new(root: std::path::PathBuf, needle: &str) -> Self {
+        let list = crate::results::List::start(root, needle, std::time::Instant::now());
+        Self {
+            query: needle.to_string(),
+            list: std::sync::Arc::new(std::sync::Mutex::new(list)),
+            job: None,
+            scroll: 0,
+            selected: None,
+        }
+    }
+
+    /// 请求取消：立刻置状态、置标志（`Esc` / 关窗 / 换词时调）。
+    ///
+    /// 与 `QuickState::shut` 同一条纪律：先让**界面**变成「已取消」，再让线程停下。
+    /// 顺序反过来会给「线程还在写、界面已经说完了」留一个窗口。
+    fn shut(&mut self) {
+        if let Some(job) = self.job.take() {
+            job.cancel
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.list
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cancel();
+    }
+}
+
+/// **批次 3.2**：项目的后台搜索任务（`traverse::walk` + `results::run`）。
+///
+/// 与 [`ChainJob`] 的差别只有一条，而它是本批次的核心：**结果流式发布**。
+/// `results::run` 在第一个命中的文件扫完时就调 `on_publish`，那一条
+/// `PostMessageW` 让主线程在下一帧把命中画出来 —— 而不是等 20 万个文件扫完。
+struct ResultsJob {
+    /// 取消标志（`Esc` / 关窗 / 查询变了就置位）。
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ResultsJob {
+    /// 起一个后台扫描。
+    ///
+    /// `list` 是**共享的**那一份（`Arc`）：后台线程只往它里面追加，不持有任何
+    /// `WindowRun` 的字段 —— 与 `ChainJob::spawn` 同一条边界（那个线程只碰它自己
+    /// 那份 `Vec<FileRef>`）。
+    fn spawn(
+        hwnd: HWND,
+        list: std::sync::Arc<std::sync::Mutex<crate::results::List>>,
+        query: String,
+    ) -> Option<Self> {
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let c = cancel.clone();
+        let hwnd_val = hwnd.0 as usize;
+        // 线程里用 `Arc` 的克隆；`list` 本身留给「线程起不来」那条分支
+        // （它要在主线程上把结果标成「不全」）—— 两个引用指向同一份。
+        let worker_list = list.clone();
+        // 进度：与清单扫描**不是同一份**（`traverse::Progress` 每轮新建）。
+        // 共享一份会让「快速打开的『已扫 N 个』」与「项目搜索的『已扫 N 个』」
+        // 互相污染 —— 而那正是 2.2/2.4 反复记下的那条纪律（一个计数器只该为
+        // 它自己那一件事作证）。
+        let progress = crate::traverse::Progress::new();
+        let spawned = std::thread::Builder::new()
+            .name("pdc-search-files".into())
+            .spawn(move || {
+                let mut guard = worker_list.lock().unwrap_or_else(|e| e.into_inner());
+                let mut notify = || {
+                    // SAFETY: `hwnd_val` 是本进程自己的窗口；`PostMessageW` 只排队
+                    // 一条消息、不碰窗口对象的内容，即使窗口刚被销毁也只是返回错误。
+                    unsafe {
+                        let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                            Some(HWND(hwnd_val as *mut core::ffi::c_void)),
+                            WM_PDC_QUICK_READY,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                };
+                let _ = crate::results::run(
+                    &mut guard,
+                    &crate::quickopen::RealScanner,
+                    &crate::chain::RealTextSource,
+                    &c,
+                    &progress,
+                    &mut notify,
+                );
+            })
+            .is_ok();
+        if !spawned {
+            // 线程起不来：把结果标成「不全」并结束，界面进入「已取消，没有找到」
+            // 而不是永远挂着「正在搜索…」。与 `ChainJob::spawn` 的失败分支同一条纪律。
+            //
+            // `list` 在这里还是**独占**的（刚由 `ResultsState::new` 建出来，那个
+            // 线程根本没起来），所以 `lock` 不可能失败 —— 用 `unwrap_or_else`
+            // 而不是 `if let`：一个毒化的 `Mutex` 不该让「找不到线程」这件事
+            // 退化成「什么都不做」（那会让界面永远停在「正在搜索…」，正是本分支
+            // 要避免的样子）。
+            list.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .cancel();
+            return None;
+        }
+        let _ = query;
+        Some(Self { cancel })
+    }
+}
+
+impl Drop for ResultsJob {
+    /// 丢掉任务时置取消标志（与 `ChainJob` 同一条纪律：不等它结束）。
+    fn drop(&mut self) {
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// **批次 2.4（PLAN §4 / FR-6.3）**：一次快速打开会话里的最近文件。
@@ -1493,6 +1681,22 @@ struct ChainJob {
     /// `#TODOs` —— 用户按 `Enter` 会跳到一处**他已经改主意不要了**的地方。
     /// 判据是「查询串逐字相同」，而不是「是不是同一个任务」（任务已经换了）。
     query: String,
+    /// **批次 3.2**：只把这些**相对路径**交给后台线程扫（`None` = 不限制，扫全部候选）。
+    ///
+    /// # 为什么需要它
+    ///
+    /// 项目搜索（`Ctrl+Shift+F`）与 `#文本` 复用**同一个**扫描内核
+    /// （`chain::scan_text_cancellable`）—— 那是「不新开第二套搜索实现」这条纪律的
+    /// 落地方式。两者的差别只有一处：**候选从哪来**。
+    ///
+    /// - `#文本`：`chain::text_candidates(&catalog)` —— 取清单里前 2000 个（浅层优先），
+    ///   因为它服务的是一个 12 行的浮层，撞上 2000 就如实标截断；
+    /// - 项目搜索：`results::run` **自己遍历**（`traverse::walk`，遵守 `.gitignore`），
+    ///   因为它要把结果流式发布到侧边栏，而不是塞进浮层。
+    ///
+    /// 存的是 `Vec<String>`（新文件**不会**在监看时新增），于是「哪些文件要扫」在起线程
+    /// 那一刻就定型 —— 与 `files: Vec<FileRef>` 同一条纪律（后台线程不共享主清单）。
+    filter: Option<std::collections::HashSet<String>>,
 }
 
 impl ChainJob {
@@ -1504,7 +1708,9 @@ impl ChainJob {
         pattern: projectdocs_core::Pattern,
         query: String,
     ) -> Self {
-        Self::spawn(hwnd, "pdc-chain-text", query, move |cancel, result| {
+        let filter: std::collections::HashSet<String> =
+            files.iter().map(|f| f.rel.clone()).collect();
+        let mut job = Self::spawn(hwnd, "pdc-chain-text", query, move |cancel, result| {
             let scan = crate::chain::scan_text_cancellable(
                 crate::chain::Root(&root),
                 &files,
@@ -1513,7 +1719,9 @@ impl ChainJob {
                 cancel,
             );
             *result = Some(scan);
-        })
+        });
+        job.filter = Some(filter);
+        job
     }
 
     /// 起一个 `@符号` 的后台扫描。
@@ -1524,7 +1732,9 @@ impl ChainJob {
         name: String,
         query: String,
     ) -> Self {
-        Self::spawn(hwnd, "pdc-chain-symbol", query, move |cancel, result| {
+        let filter: std::collections::HashSet<String> =
+            files.iter().map(|f| f.rel.clone()).collect();
+        let mut job = Self::spawn(hwnd, "pdc-chain-symbol", query, move |cancel, result| {
             let scan = crate::chain::scan_symbols_cancellable(
                 crate::chain::Root(&root),
                 &files,
@@ -1533,7 +1743,9 @@ impl ChainJob {
                 cancel,
             );
             *result = Some(scan);
-        })
+        });
+        job.filter = Some(filter);
+        job
     }
 
     /// 两件事的公共骨架：起线程 → 扫 → 写结果槽 → 通知主线程。
@@ -1581,6 +1793,7 @@ impl ChainJob {
             cancel,
             result,
             query,
+            filter: None,
         }
     }
 }
@@ -2652,6 +2865,621 @@ fn quick_debug() -> bool {
     *ON.get_or_init(|| std::env::var("PDC_DEBUG_QUICK").is_ok_and(|v| v == "1"))
 }
 
+// ── 批次 3.2：项目搜索结果列表（Ctrl+Shift+F）─────────────────────────────
+
+/// **批次 3.2（PLAN §5 / FR-3.7）**：`Ctrl+Shift+F` —— 打开项目搜索（或在已开时重扫）。
+///
+/// # 四件事，顺序不能反
+///
+/// 1. **收起文件树**：两者占同一条垂直通道（`x = 0` 起的那一列），互斥由这里保证。
+/// 2. **让列表立刻出现**（零 IO）：建 `ResultsState`（一份空的 `List`，状态
+///    `Searching`），写绘制镜像，请求重绘。用户在这一帧看到的是
+///    「项目搜索：正在搜索…」。
+/// 3. **起后台线程**扫（`ResultsJob::spawn` → `results::run`）。它**流式**发布：
+///    第一处命中一到就 `PostMessageW`，主线程在下一帧画出来。
+/// 4. 查询词为空时**不起线程**（空模式是 `Pattern::new` 会拒绝的非法模式），
+///    列表直接停在「正在搜索…」等用户敲字 —— 与 `Ctrl+P` 空查询时给最近文件
+///    那一条取舍不同：项目搜索的空查询没有「有意义的默认列表」可言。
+///
+/// # 为什么查询词来自**当前选中的文本**（次选），而不是又一个输入条
+///
+/// 顶部通道一次只装得下一个占据者（`tabbar::TopChannel::ORDER`）。项目搜索再要
+/// 一个输入条，就与 `Ctrl+P` / `Ctrl+F` 三选一地互相挤 —— 而用户此刻的输入
+/// 往往是「我刚在正文里选中的那个词」。所以：
+///
+/// - 有选区（且不超过一行、不含换行）→ 用它当查询词，**直接开始扫**；
+/// - 没有选区 → 用一个空查询词开一个空列表，用户按 `Ctrl+Shift+F` 的第二次
+///   （或再次打开）会重新取一次选区。
+///
+/// 这条取舍写在提交正文里：本批次**没有**给项目搜索加输入条，因为加它就要动
+/// `TopChannel::ORDER`（那张表的价值在于每一档都在争同一块像素），而那是
+/// 批次 3.3 与「搜索面板」一起做的事。
+fn open_results(hwnd: HWND, run: &mut WindowRun) {
+    // ① 收起文件树（互斥）。
+    if run.sidebar_open {
+        run.sidebar_open = false;
+        with_cell(|c| {
+            if let Some(s) = c.state.as_mut() {
+                s.tree = None;
+                s.tree_last_layout = crate::filetree::TreeLayout::default();
+            }
+        });
+    }
+    // 已经开着：先停掉上一轮（`Drop` 置取消标志），再重开一次。
+    if let Some(mut old) = run.results.take() {
+        old.shut();
+    }
+    let root = quick_root_for(run);
+    // 查询词：当前选中的文本（一行之内的）。
+    let needle = selected_text_one_line(run).unwrap_or_default();
+    let mut state = ResultsState::new(root, &needle);
+    if !needle.is_empty() {
+        state.job = ResultsJob::spawn(hwnd, state.list.clone(), needle.clone());
+        if results_debug() {
+            eprintln!(
+                "results: start root={} needle={:?} job={}",
+                state.list.lock().unwrap_or_else(|e| e.into_inner()).root().display(),
+                needle,
+                state.job.is_some()
+            );
+        }
+    }
+    run.results = Some(state);
+    refresh_results(hwnd, run);
+    // 侧边栏的宽度变了（树 → 结果列表）⇒ 整窗脏，与 `toggle_sidebar` 同一条理由。
+    invalidate(hwnd, DirtyRegion::whole());
+}
+
+/// 当前文档选中的文本（**只取一行之内**的；没有选区 / 跨行 / 太长时返回 `None`）。
+///
+/// # 为什么只取一行
+///
+/// 项目搜索的查询词在 `Pattern::new` 里必须是**不含换行**的一段字节（它是按行匹配
+/// 的）。一段跨行的选区直接当查询词会让「命中」这个概念失去意义 —— 而把它压成
+/// 第一行则是**猜**用户的意图。所以返回 `None`，让列表空着等下一次。
+///
+/// 长度上限 [`crate::search_panel::MAX_PATTERN_BYTES`]（与 `Ctrl+F` 同一个上界）：
+/// 一个 2000 字符的查询词在 `Pattern::new` 那里会被拒，而「按了就报错」比
+/// 「按了但什么都不发生」更糟 —— 所以这里先判，超长就当没有选区。
+fn selected_text_one_line(run: &WindowRun) -> Option<String> {
+    let buf = run.documents.active()?;
+    let ed = buf.editing.as_ref()?;
+    let (start, end) = ed.editor.caret.selection()?;
+    let len = end.saturating_sub(start);
+    if len == 0 || len > crate::search_panel::MAX_PATTERN_BYTES as u64 {
+        return None;
+    }
+    // 用一个**只读**的取行来源：`Document` 的 `read_range` 要 `&mut`（索引缓存），
+    // 而这里只有 `&WindowRun`。`Buffer::view()` 是首屏排版好的行 —— 但它只有首屏，
+    // 选区可能在下面。所以直接按字节读文件：那是一次 `ReadFile`，几十 KB 页缓存热，
+    // 而按 `Ctrl+Shift+F` 是**用户动作**（不是启动路径、不是绘制路径）。
+    let bytes = read_span_from_disk(buf.path(), start, len as u32)?;
+    if bytes.iter().any(|b| *b == b'\n' || *b == b'\r') {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&bytes).trim().to_string();
+    // 全空白的选区与「没有选区」是同一件事：没有可搜的词。
+    (!text.is_empty()).then_some(text)
+}
+
+/// 从磁盘读 `[start, start+len)` —— 选区的原文（见 [`selected_text_one_line`]）。
+fn read_span_from_disk(path: &std::path::Path, start: u64, len: u32) -> Option<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    f.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = Vec::with_capacity(len as usize);
+    f.take(u64::from(len)).read_to_end(&mut buf).ok()?;
+    Some(buf)
+}
+
+/// 关掉项目搜索列表（`Esc` / 切到树 / 关窗）。
+fn close_results(hwnd: HWND, run: &mut WindowRun) {
+    let Some(mut state) = run.results.take() else {
+        // 没开：什么都不做（**不**重绘 —— 一个空动作不该产生一帧）。
+        return;
+    };
+    // 显式取消（而不是只靠 `Drop`）：用户按了 `Esc`，后台线程应当立刻看到「别扫了」。
+    state.shut();
+    drop(state);
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.results = None;
+            s.results_last_layout = crate::results::Layout::default();
+            s.pending = DirtyRegion::whole();
+        }
+    });
+    invalidate(hwnd, DirtyRegion::whole());
+}
+
+/// **批次 3.2**：重算结果列表**要画的内容**，写进 `AppState::results`。
+///
+/// # 它是「虚拟化」在应用层的唯一落点
+///
+/// 本函数的第 ② 步是 `list.rows(scroll, capacity, cols, …)` —— 它只把
+/// **一屏**摊成显示行（`results::Row`），而那个函数内部用 `skip`/`take` 挡住
+/// 「先全量 map」的写法（`results::ROWS_BUILT` 计数器钉着：5 万条结果只格式化
+/// 30 行）。所以本函数写进绘制镜像的永远是几十行，而 `paint` 里 `clone` 的也是
+/// 那几十行。
+///
+/// # 与 `refresh_quick` 的分工完全相同
+///
+/// 这里只算**内容**（哪几行、每行什么字、选中第几行、页脚那句），几何留给
+/// `paint`（它才有客户区尺寸与字体度量）。于是绘制路径**一次格式化都不发**，
+/// 也不可能「边画边排」。
+fn refresh_results(hwnd: HWND, run: &mut WindowRun) {
+    if run.results.is_none() {
+        return;
+    }
+    // 预览要用扫描根，而下面 `run.results` 会一直被 `&mut` 借走（`state.scroll` /
+    // `state.selected` 都要写）。根在**借用之前**取好：它与 `open_results` 用的是
+    // 同一个函数（`quick_root_for`），所以两者不可能分叉。
+    let root = quick_root_for(run);
+    let Some(state) = run.results.as_mut() else {
+        return;
+    };
+    let (w, h) = client_size(hwnd);
+    let scale = projectdocs_platform::dpi_scale(hwnd);
+    let width = crate::results::panel_width(w, scale);
+    let status_h = view::scaled_status_bar_height(scale);
+    let header_h = view::scaled_line_height(scale);
+    let row_h = view::scaled_line_height(scale).max(1);
+    let footer_h = view::scaled_line_height(scale);
+    // 列数：面板宽减左右内边距，再按**字符宽**换算。字符宽取正文字体的一个保守值
+    // （`FALLBACK_CHAR_W` 那一档，96 DPI 下 8 px）—— 真正的截断由 `results` 按
+    // CJK 宽度做，这里的列数只决定「一屏能放多少列文字」，略保守比略宽好：
+    // 宽了会让 `DT_END_ELLIPSIS` 在右侧再切一次（多一个省略号），窄了只是浪费几列。
+    let pad = view::scaled_text_left_pad(scale).max(4);
+    let cols = (((width - 2 * pad).max(0)) / 8) as usize;
+    let cols = cols.max(8);
+
+    // ① 滚动夹紧 + 先算「这一帧画哪几条」—— 全部在**同一个**锁内完成，
+    //    于是「画出来的行」与「点击命中的下标」来自同一次加锁（与 `paint` 的
+    //    「同一帧的字段必须来自同一次加锁」同一条纪律）。
+    let mut texts: Vec<Vec<u16>> = Vec::new();
+    let mut hits: Vec<Option<(usize, usize)>> = Vec::new();
+    let capacity;
+    let title;
+    let selected;
+    let footer;
+    let list_state;
+    {
+        let guard = state.list.lock().unwrap_or_else(|e| e.into_inner());
+        let count = crate::results::rows_to_count(&guard);
+        capacity = ((((h - status_h).max(0) - header_h - footer_h).max(0)) / row_h as i32) as usize;
+        let capacity = capacity.max(1);
+        // 结果在流式增长（「到底了」会变），也可能换词重扫时缩短 —— 两种情况都夹一次。
+        state.scroll = state.scroll.min(count.saturating_sub(capacity));
+        if let Some(sel) = state.selected {
+            state.selected = Some(sel.min(count.saturating_sub(1)));
+        }
+        let first = state.scroll;
+        // **虚拟化**：只摊这一屏。`rows` 内部用 `skip`/`take` 挡着全量格式化。
+        let rows = guard.rows(first, capacity, cols, &mut |rel, line| {
+            preview_for_results(&root, rel, line)
+        });
+        for r in &rows {
+            texts.push(view::to_wide(r.text()));
+            // 命中区间（列）：列表里那一段画成正文色，而整行是辅助色 ——
+            // 与搜索条的「共 N 处」同一个目的（让用户一眼看到命中的是哪几个字）。
+            hits.push(r.hit_cols());
+        }
+        selected = state.selected.and_then(|s| s.checked_sub(first)).filter(|i| *i < rows.len());
+        list_state = guard.state();
+        title = results_title(&guard, &state.query);
+        footer = list_state.footer().map(view::to_wide);
+    }
+    let count_total = state
+        .list
+        .lock()
+        .map(|g| crate::results::rows_to_count(&g))
+        .unwrap_or(0);
+    let layout = crate::results::layout(
+        h,
+        status_h,
+        header_h,
+        width,
+        count_total,
+        state.scroll,
+        row_h,
+        if footer.is_some() { footer_h } else { 0 },
+    );
+    let panel = view::ResultsPanel {
+        layout,
+        title: view::to_wide(&title),
+        rows: texts,
+        hits,
+        selected,
+        footer,
+        state: list_state,
+    };
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.results = Some(panel);
+            // 只脏正文区（结果列表在脏区域上属于它，与 `refresh_tree` 同一条）。
+            s.pending = DirtyRegion::body_only();
+        }
+    });
+    if results_debug() {
+        eprintln!(
+            "results: rows={} first={} total={} state={:?}",
+            capacity,
+            state.scroll,
+            count_total,
+            list_state
+        );
+    }
+}
+
+/// 结果列表里**某一行**的预览（带哨兵，供 `results::Row` 切出命中区间）。
+///
+/// 读不到时返回空串 —— 那一行只剩 `路径:行号: `，仍然能点、能跳。
+///
+/// 为什么每次都重新读而不是缓存：预览会随**窗口宽度**变化（截断列数变了），
+/// 而缓存一份按旧宽度截好的串会让窗口拉宽之后那几行永远是旧的。
+fn preview_for_results(root: &std::path::Path, rel: &str, line: u64) -> String {
+    let abs = crate::chain::Root(root).join_file(&crate::chain::FileRef {
+        index: 0,
+        rel: rel.to_string(),
+    });
+    // # 为什么**每一条**都从磁盘读，包括当前已经打开的那个文件
+    //
+    // `Document::offset_of_line` / `read_range` 都要 `&mut`（索引缓存），而
+    // `refresh_results` 手里 `run.results` 已经是 `&mut` 借用 —— 再借 `&mut Document`
+    // 要么改整条路径的签名（`paint` / `poll_*` / `refresh_*` 一串），要么把它拆成
+    // 两次加锁（那是更难查的不一致）。代价是每帧对**一屏那几十行**各读一次
+    // 几十 KB（页缓存热），而收益是这一行与「扫描时读到的那一行」用的是**同一份
+    // 字节** —— 不会出现「列表里的预览」与「跳过去看到的内容」不是同一出处。
+    //
+    // 本函数**不在** `paint` 里跑（`paint` 只画已经算好的那一屏），所以它不违反
+    // 「绘制路径不许做全量布局」那条纪律。
+    read_line_from_disk(&abs, line)
+}
+
+/// 从磁盘读第 `line`（1 基）行 —— 只读到那一行为止（不读整个文件）。
+///
+/// 上限是 [`crate::chain::MAX_BYTES_PER_FILE`]：与扫描时读的上界一致，于是
+/// 「扫到的那一行」与「显示的那一行」是同一份字节（一个超过 1 MiB 的文件里，
+/// 第 100 万行之后的命中本来就不会出现）。
+fn read_line_from_disk(abs: &std::path::Path, line: u64) -> String {
+    let Ok(bytes) = crate::chain::TextSource::read(
+        &crate::chain::RealTextSource,
+        abs,
+        crate::chain::MAX_BYTES_PER_FILE,
+    ) else {
+        return String::new();
+    };
+    let want = line.max(1) as usize;
+    let mut idx = 1usize;
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let end = bytes[pos..]
+            .iter()
+            .position(|b| *b == b'\n')
+            .map(|i| pos + i)
+            .unwrap_or(bytes.len());
+        if idx == want {
+            return crate::results::preview_of(&bytes[pos..end], 0, 0);
+        }
+        idx += 1;
+        pos = end + 1;
+    }
+    String::new()
+}
+
+/// 顶栏那一行字：`项目搜索：TODO  （12 处 · 已取消）`。
+///
+/// 与 `chain_title` 同一条形状（查询词 + 括号里的状态），理由也相同：用户的视线
+/// 在这条侧边栏上，而状态栏在窗口最底部。
+///
+/// 「结果可能不全」单独一句（不塞进括号里的那半句）：截断与取消是两个不同的原因，
+/// 用户要能分清「我打断了它」与「它撞了上限」——这与 `chain_title` 对 `truncated`
+/// 的处理是同一条纪律（**如实说「不全」，不假装扫完了**）。
+fn results_title(list: &crate::results::List, query: &str) -> String {
+    use crate::results::State;
+    let mut s = String::with_capacity(64);
+    s.push_str("项目搜索：");
+    s.push_str(query);
+    let n = list.len();
+    match list.state() {
+        State::Searching => s.push_str("（正在搜索…）"),
+        State::Streaming => s.push_str(&format!("（{n} 处，搜索中）")),
+        State::Done if n == 0 => s.push_str("（没有找到）"),
+        State::Done => s.push_str(&format!("（{n} 处）")),
+        State::Empty => s.push_str("（没有找到）"),
+        State::CancelledEmpty => s.push_str("（已取消，无命中）"),
+        State::Cancelled => s.push_str(&format!("（{n} 处 · 已取消）")),
+    }
+    if list.is_truncated() && n > 0 {
+        s.push_str("· 结果可能不全");
+    }
+    s
+}
+
+/// 点了一条结果：选中它并**立刻打开**（与 `tree_click` / `quick_click` 同一条）。
+///
+/// # 为什么一次点击就打开（而不是「先选中、再点一次」）
+///
+/// 用户点的那一条**就是**他要的那一条 —— 再要他按 `Enter` 是把一次动作拆成两次。
+/// 这与文件树点文件的行为一致，也与任务书「点击某条结果 → 打开那个文件 → 跳转」的
+/// 字面要求一致。
+///
+/// `index` 已经是**结果集里的绝对下标**（`results::Layout::row_at` 加过 `first_row`），
+/// 所以这里不需要再做任何偏移换算 —— 那是「点了 A 跳去 B」这类 bug 的标准入口。
+fn results_click(hwnd: HWND, run: &mut WindowRun, index: usize) {
+    if let Some(state) = run.results.as_mut() {
+        state.selected = Some(index);
+    }
+    results_confirm(hwnd, run);
+}
+
+/// 查 `PDC_DEBUG_RESULTS=1`（结果缓存一次）。
+fn results_debug() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PDC_DEBUG_RESULTS").is_ok_and(|v| v == "1"))
+}
+
+/// **批次 3.2**：把后台**流式**结果的最新一批收进界面（消息循环每轮调）。
+///
+/// # 为什么它与 `poll_chain` 不同 —— 它是「拉」，不是「收」
+///
+/// `chain` 的结果是**一次性**的：后台线程写满一个槽，主线程 `take` 走就完了。
+/// 项目搜索的结果是**长出来的**：后台线程每隔一个文件就 `publish` 一批。若也
+/// 走「槽 + take」，主线程就只能拿到最后一份 —— 而这一条验收要的恰恰是
+/// **首结果一出现就出现在界面上**。
+///
+/// 所以这里不 `take` 任何东西：它只是「看一眼共享的那份 `List` 变了没有」，
+/// 变了就重算一屏。判据是 `len()`（命中条数）+ `state()`（状态）——
+/// 两个值任一变过就刷新。
+///
+/// # 代价
+///
+/// 每轮一次 `Mutex::lock` + 两个字段读，未争用时是几十纳秒。与 `poll_save` /
+/// `poll_search` 同一条形状（那两条也是每轮都查一次无争用的锁）。
+///
+/// # 返回值
+///
+/// `true` 表示「这一轮界面确实变了」（诊断用；与 `poll_save` 同一形状）。
+pub fn poll_results(hwnd: HWND, run: &mut WindowRun) -> bool {
+    // 关键的一步：**先**看窗口过程置的那个原子（`take_quick_ready`）—— 与
+    // `poll_quick_ready` 共用同一个事件位（后台线程用 `WM_PDC_QUICK_READY` 通知，
+    // 两者不可能同时开着：它们的结果写进不同的字段，而 `take` 是 `swap(false)`）。
+    let Some(state) = run.results.as_ref() else {
+        return false;
+    };
+    let (len, list_state) = {
+        let guard = state.list.lock().unwrap_or_else(|e| e.into_inner());
+        (crate::results::rows_to_count(&guard), guard.state())
+    };
+    // 上一帧画出去的条数与状态存在 `results_last_layout` 里不可靠（它是几何），
+    // 所以用一个进程级的 `OnceCell`? 不 —— 用 `AppState::results` 那个镜像：
+    // 它的 `rows.len()` 与 `state` 就是「上一帧画了什么」。
+    let (prev_rows, prev_state) = with_cell(|c| {
+        c.state
+            .as_ref()
+            .and_then(|s| s.results.as_ref())
+            .map(|p| (p.rows.len(), p.state))
+            .unwrap_or((usize::MAX, list_state))
+    });
+    // 状态变了就一定要重画（「正在搜索」→「扫完了」/「已取消」只在页脚上体现）。
+    let changed = prev_rows != len || prev_state != list_state;
+    if !changed {
+        return false;
+    }
+    refresh_results(hwnd, run);
+    invalidate(hwnd, DirtyRegion::body_only());
+    true
+}
+
+/// **批次 3.2**：结果列表上移/下移一格（`↑` / `↓`）。
+///
+/// # 三条规则（都在这里，不在别处）
+///
+/// 1. **没有选中项时 `↓` 选第一条、`↑` 选最后一条** —— 用户按方向键的意思是
+///    「开始逐条看」，而不是「从第 0 条往前挪一格」（后者会得到「什么都没选中」）。
+/// 2. **不环绕**（与 `quickopen::Overlay` 相反）。浮层的候选只有 12 条、用户
+///    连按 `↓` 越过末尾时期望回到第一条；结果列表可能有几千条，环绕会让
+///    「到头了」和「回到开头」变成同一个动作 —— 而那是一个**很长**的跳转。
+/// 3. **选中项离开可见窗口时把窗口跟过去**（`follow`）：用户按 `↓` 时必须看得见
+///    自己选到了哪一条。
+fn results_select(hwnd: HWND, run: &mut WindowRun, delta: i32) {
+    let Some(state) = run.results.as_mut() else {
+        return;
+    };
+    let count = {
+        let guard = state.list.lock().unwrap_or_else(|e| e.into_inner());
+        crate::results::rows_to_count(&guard)
+    };
+    if count == 0 {
+        return;
+    }
+    let next = match state.selected {
+        None if delta > 0 => 0,
+        None => count - 1,
+        Some(i) if delta > 0 => (i + 1).min(count - 1),
+        Some(i) => i.saturating_sub(1),
+    };
+    state.selected = Some(next);
+    // `follow`：让顶行跟上去，使 `next` 落在可见窗口里。窗口高度由 `refresh_results`
+    // 算（它才知道客户区），所以这里只做一个**保守**的推法：选中的跑到顶行上方
+    // 或底行之外时把 `scroll` 挪到它。`refresh_results` 随后会再夹一次。
+    let capacity = results_capacity(hwnd);
+    if next < state.scroll {
+        state.scroll = next;
+    } else if next >= state.scroll + capacity.max(1) {
+        state.scroll = next + 1 - capacity.max(1);
+    }
+    refresh_results(hwnd, run);
+    invalidate(hwnd, DirtyRegion::body_only());
+}
+
+/// 结果列表滚一格（`PageUp` / `PageDown` / 滚轮）。
+///
+/// 与 [`results_select`] 分开：滚动**不动**选中项（滚动是「看看下面有什么」，
+/// 选中是「我要这一条」）。这与 `TreeScroll` / `ScrollRequest` 的分工同一条纪律。
+fn results_scroll(hwnd: HWND, run: &mut WindowRun, lines: i32) {
+    let Some(state) = run.results.as_mut() else {
+        return;
+    };
+    let capacity = results_capacity(hwnd);
+    let count = {
+        let guard = state.list.lock().unwrap_or_else(|e| e.into_inner());
+        crate::results::rows_to_count(&guard)
+    };
+    // 一“格”= 一屏的 3/4（与 `WHEEL_LINES` 同一量级），一“页”= 一屏。
+    let step = if lines.abs() >= 1 && lines.unsigned_abs() == 1 {
+        capacity.max(1)
+    } else {
+        (capacity * 3 / 4).max(1)
+    };
+    let by = step.saturating_mul(lines.unsigned_abs() as usize);
+    let max_scroll = count.saturating_sub(capacity.max(1));
+    state.scroll = if lines > 0 {
+        (state.scroll + by).min(max_scroll)
+    } else {
+        state.scroll.saturating_sub(by)
+    };
+    refresh_results(hwnd, run);
+    invalidate(hwnd, DirtyRegion::body_only());
+}
+
+/// 结果列表这一帧能放几行（`refresh_results` 与键盘滚动共用）。
+fn results_capacity(hwnd: HWND) -> usize {
+    let (_, h) = client_size(hwnd);
+    let scale = projectdocs_platform::dpi_scale(hwnd);
+    let status_h = view::scaled_status_bar_height(scale);
+    let header_h = view::scaled_line_height(scale);
+    let footer_h = view::scaled_line_height(scale);
+    let row_h = view::scaled_line_height(scale).max(1);
+    ((((h - status_h).max(0) - header_h - footer_h).max(0)) / row_h).max(1) as usize
+}
+
+/// **批次 3.2**：打开选中的那一条结果（`Enter` / 点击之后调）。
+///
+/// # 它复用**一条**既有路径，而不是新开一条
+///
+/// ```text
+/// 结果列表点中第 N 条
+///   → results::List::navigation(N)   ← 纯逻辑（绝对路径 + 0 基行号 + 命中区间）
+///   → app::open_into_window(…)       ← 批次 1 的打开路径（已开着的就直接切过去）
+///   → app::apply_scroll(ToLine)      ← **与 Ctrl+G / 文件:行 / 命令行 同一条**
+///   → 选中命中（anchor/head）        ← 见下：这一步**不能**省
+/// ```
+///
+/// # 为什么「选中命中」必须显式做
+///
+/// 前几批的 `ToLine` 之所以够用，是因为**光标已经在那儿了**：`Ctrl+G` 与
+/// `文件:行` 都先走 `apply_edit(Move)` 把光标摆到目标行，再 `apply_scroll` 滚过去。
+/// 而 `apply_scroll` **不动光标**（它的文档从头到尾没说过它会）。所以若这里也只调
+/// `ToLine`：
+///
+/// - 跨文件：`open_into_window` 建的新缓冲光标在**首屏顶行**，`ToLine` 只把视口
+///   滚过去 —— 用户看到的是「跳到了那一行附近，但光标在原地」，按一次方向键
+///   视口就**跳回来**了；
+/// - 同文件（点自己已经打开的那个文件的第 120 行）：`activate_document` 什么都不
+///   改，光标停在用户原来的位置，`ToLine` 滚过去之后同样的倒退会发生。
+///
+/// 所以本函数在 `ToLine` **之后**把光标摆到命中起点、并把选区扩到命中终点。
+/// 那不是「第四条跳转路径」：行号仍然只由 `ToLine` 决定（`scroll::jump_to_line`
+/// 负责夹到末行），这里补的是「选区的两头」，一个 `apply_scroll` 从未承担过的
+/// 职责。
+///
+/// # 顺序：先滚动、后摆光标
+///
+/// 反过来（先摆光标再滚动）也能得到同样的终态，但中间那一帧会画成「视口还在旧
+/// 位置、光标在新位置」—— 若光标在视口之外，`view` 的选区行计算会算出一片
+/// 空。先滚动让视口**已经**在目标行上，光标落进去才是一次有效的绘制。
+fn results_confirm(hwnd: HWND, run: &mut WindowRun) {
+    let Some(selected) = run.results.as_ref().and_then(|s| s.selected) else {
+        // 没有选中项：`Enter` 什么都不做（不是关掉 —— 用户可能还没按过方向键）。
+        // 与 `open_selected_quick_file` 的「没有候选时 `Enter` 不关浮层」同一条判断。
+        return;
+    };
+    // ① 导航信息（纯逻辑，一次加锁）。
+    let nav = {
+        let Some(state) = run.results.as_ref() else {
+            return;
+        };
+        let guard = state.list.lock().unwrap_or_else(|e| e.into_inner());
+        guard.navigation(selected)
+    };
+    let Some(nav) = nav else {
+        // 结果集里没有这一条（点击坐标来自上一帧，扫描换了词）：什么都不做。
+        return;
+    };
+    let path = nav.path.to_string_lossy().into_owned();
+    // 只读口径与侧边栏 / 快速打开**完全相同**（用户在只读会话里不给第二个文件
+    // 写入能力）。
+    let readonly = run
+        .documents
+        .active()
+        .and_then(|b| b.editing.as_ref())
+        .is_some_and(|e| e.editor.readonly);
+    // ② 打开（已开着就切过去）+ 滚到那一行 —— **与 `Ctrl+G` 同一条路径**。
+    open_into_window(hwnd, run, &path, readonly, true, None);
+    apply_scroll(hwnd, run, crate::scroll::ScrollRequest::ToLine(nav.line));
+    // ③ 把光标摆到命中上（见本函数文档的「为什么必须显式做」）。
+    select_result_hit(hwnd, run, &nav);
+    if results_debug() {
+        eprintln!(
+            "results: goto {}:{} (offset {} len {})",
+            path,
+            nav.line + 1,
+            nav.offset,
+            nav.needle_len
+        );
+    }
+}
+
+/// 把（已经打开的）当前缓冲的光标摆到 [`crate::results::Nav`] 指的那一处命中上。
+///
+/// 只动 `Caret` 的两头（`anchor` / `head`）与一次重绘 —— 不改文档、不进撤销栈
+/// （`Caret` 是纯几何状态，见 `caret` 模块的文档；`Editor::move_to` 那一条会
+/// `break_undo_batch`，而我们连那个都不需要：用户没在编辑）。
+fn select_result_hit(hwnd: HWND, run: &mut WindowRun, nav: &crate::results::Nav) {
+    let Some(buf) = run.documents.active_mut() else {
+        return;
+    };
+    let Some(doc) = buf.opened.doc.as_mut() else {
+        return;
+    };
+    let Some(start) = doc.offset_of_line(nav.line) else {
+        return;
+    };
+    // 那一行的长度：用 `read_range` 读到行尾（最多 `ROW_READ`，与预览同一个上界）。
+    let want = doc
+        .len()
+        .saturating_sub(start)
+        .min(u64::from(crate::caret::ROW_READ)) as u32;
+    let bytes = doc.read_range(start, want).unwrap_or_default();
+    let line_len = bytes
+        .iter()
+        .position(|b| *b == b'\n')
+        .unwrap_or(bytes.len()) as u64;
+    let (anchor, head) = nav.selection(start, line_len);
+    let Some(editing) = buf.editing.as_mut() else {
+        // 没有可编辑的文档（打开失败 / 二进制档）：视口已经滚过去了，光标不存在。
+        // 不假装成功 —— 与 `apply_scroll` 在没有 `doc` 时直接返回同一条纪律。
+        return;
+    };
+    editing.editor.caret.anchor = anchor;
+    editing.editor.caret.head = head;
+    // 目标列作废：下一次上下移动要按新的位置重新取列（`Caret::goal` 的文档）。
+    editing.editor.caret.goal = None;
+    // 滚过去之后视口可能又要跟着光标调一次（光标在末行时 `ToLine` 已经把视口
+    // 挪到「能看到它」的地方；这里不再滚，避免把用户的视口再推到别处）。
+    //
+    // # 为什么走 `refollow` 而不是自己重排一屏
+    //
+    // 「光标动了之后重排 + 重算选区行 + 重算光标像素」是**一条**路径（`refollow`），
+    // 打字、方向键、`Ctrl+G` 全都走它。这里手写一遍就会得到第二份「光标 → 选区行」
+    // 的换算 —— 而那正是 `view::draw_frame` 里最容易偏一行的东西。
+    //
+    // 它的 `edit_us` 参数只是诊断（`PDC_DEBUG_EDIT`）；本次没有编辑，所以传 0。
+    let _ = hwnd;
+    refollow(hwnd, run, 0);
+    invalidate(hwnd, DirtyRegion::body_only());
+}
+
 /// 跑一次完整的窗口启动：建窗 →（映射）→ 显示 → 首帧 → 提交。
 pub fn run_window(
     title: &str,
@@ -2877,6 +3705,9 @@ pub fn run_window(
         // **批次 2.2**：启动时**没有**快速打开（连一份空清单都没建）——
         // 与 2.1 的 `tree: None` 同一条形状：一个 `None` 值，零次 IO。
         quick: None,
+        // **批次 3.2**：启动时**没有**项目搜索结果（连一份空结果集都没建）——
+        // 一个 None 值，零次 IO（open_results 是唯一给它赋值的入口）。
+        results: None,
         closing_tab: None,
         // **批次 2.1**：启动时**没有**文件树（连 `Tree::new` 都没调）——
         // 这是铁律 2 在代码上的形状：一个 `None` 值，零次 IO。
@@ -4043,6 +4874,22 @@ unsafe extern "system" fn wnd_proc(
                 }
                 return LRESULT(0);
             }
+            // **批次 3.2**：指针在结果列表上时，滚轮滚的是**结果列表**。
+            //
+            // 与侧边栏那一段同一条纪律（`ResultsScroll` 是独立变体，不走
+            // `ScrollRequest`）——「在侧边栏上滚滚轮、正文跟着动一屏」是最典型的
+            // 一类「这程序不听使唤」。判据用**上一帧真的画出去**的几何。
+            let over_results = with_cell(|c| {
+                c.state
+                    .as_ref()
+                    .is_some_and(|s| s.results_last_layout.panel.is_some_and(|p| p.contains(x, y)))
+            });
+            if over_results {
+                if let Some(lines) = wheel_lines(wparam) {
+                    post_request(ScrollOp::ResultsScroll(lines));
+                }
+                return LRESULT(0);
+            }
             if let Some(req) = wheel_request(wparam) {
                 post_request(ScrollOp::Scroll(req));
             }
@@ -4345,6 +5192,32 @@ pub enum ScrollOp {
     QuickBackspace,
     /// **批次 2.2**：快速打开的一个动作（上下 / 翻页 / 打开 / 取消）。
     Quick(crate::quickopen::Action),
+    /// **批次 3.2（PLAN §5 / FR-3.7）**：`Ctrl+Shift+F` —— 打开（或重扫）项目搜索结果列表。
+    ///
+    /// # 为什么是 `Ctrl+Shift+F`
+    ///
+    /// VS Code 的惯例（`Ctrl+Shift+F` = 在文件中查找）。本项目的 `Ctrl+F` 已在
+    /// 搜索条上（那是**当前文档**），而「项目级」是它的上一层 —— 同一个键加
+    /// `Shift` 是最不需要重新学的映射。
+    ///
+    /// # 它**不被**快速打开那一层拦截吞掉
+    ///
+    /// `key_ops` 里快速打开那一段会在 `quick_open()` 为真时吞掉**全部**其余按键
+    /// （漏一个 `x` 进正文就会改文档）。但结果列表与浮层**可以同时存在**（一个在
+    /// 左边一列、一个在顶部一行），所以 `Ctrl+Shift+F` 在浮层开着时也能用 ——
+    /// 它放在那一段**之前**判断。
+    OpenResults,
+    /// **批次 3.2**：关掉结果列表（`Esc`）。
+    CloseResults,
+    /// **批次 3.2**：结果列表上下挪一格（正 = 向下）。
+    ResultsSelect(i32),
+    /// **批次 3.2**：结果列表滚轮（`WHEEL_DELTA` 的格数，正 = 向下）。
+    ///
+    /// 与 `TreeScroll` 同一条纪律：侧边栏的滚动**不进** `ScrollRequest`（那个枚举
+    /// 描述的是正文视口）。混在一起会让「在侧边栏上滚滚轮、正文跟着动一屏」。
+    ResultsScroll(i32),
+    /// **批次 3.2**：打开选中的那一条结果（`Enter`）。
+    ResultsConfirm,
 }
 
 /// 正文区的一个编辑/导航动作（由 `WM_KEYDOWN` 的虚拟键翻译而来）。
@@ -4476,6 +5349,14 @@ fn quick_open() -> bool {
     with_cell(|c| c.state.as_ref().is_some_and(|s| s.quick.is_some()))
 }
 
+/// **批次 3.2**：项目搜索结果列表开着吗（`key_ops` 的唯一查询点）。
+///
+/// 与 [`quick_open`] 同一条纪律：`key_ops` 是裸函数拿不到 `&WindowRun`，而
+/// `AppState::results` 是「窗口过程能看到的状态」的唯一位置。
+fn results_open() -> bool {
+    with_cell(|c| c.state.as_ref().is_some_and(|s| s.results.is_some()))
+}
+
 /// 搜索条开着时，它是替换模式吗（`key_ops` 要用它决定 `Ctrl+Enter` 的含义）。
 fn search_replace_mode() -> bool {
     with_cell(|c| {
@@ -4522,6 +5403,42 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, prompt_open: bool) -> Vec<ScrollOp>
     //    而那个 `s` 还同时是「保存并退出」。
     // ② 面板上给的是三个键（S / N / Esc），其余一律吞掉：一个开着的问题不该被
     //    「随便按了个键」解雇。
+    // **批次 3.2**：`Ctrl+Shift+F` —— 项目搜索。
+    //
+    // # 为什么它排在**三层拦截之前**
+    //
+    // 另外三档（关窗面板 / 输入条 / 搜索条）各自占着顶部那一行，而项目搜索的
+    // 结果列表占的是**左边一列** —— 两者不争同一块像素，所以「搜索条开着时按
+    // `Ctrl+Shift+F`」这件事没有理由被吞掉。唯一例外是关窗面板（它问的是一个
+    // 必须现在回答的问题，见下面那一段的早返回）—— 那一段在本行之前，所以
+    // 面板开着时这个键到不了这里。
+    //
+    // # 为什么结果列表**关着**时用一个专门的键，而不是把 `Ctrl+F` 的语义扩大
+    //
+    // `Ctrl+F` 的「共 N 处」属于**当前文档**（切走之后那个数就失去对象了）。
+    // 项目搜索的「N 处」属于**仓库**，两者的状态机不能共用一个面板 —— 共用会让
+    // 「我按 `Ctrl+F` 想找下一个，结果它在扫整个仓库」变成一次几秒的等待。
+    if ctrl && shift && vk == K::VK_F.0 {
+        // 已经开着时再按一次 = 重新取一次选中的文本、从头重扫（与 `Ctrl+P` 那一条
+        // 「再按一次是重置」的语义一致）。两种情况是**同一个**动作，
+        // `open_results` 自己先停掉上一轮再重开。
+        return vec![ScrollOp::OpenResults];
+    }
+    // 结果列表开着时：`↑` / `↓` / `PageUp` / `PageDown` / `Enter` / `Esc` / 滚轮
+    // 都归它。**其余按键照常进正文** —— 与浮层不同：结果列表不是输入模式
+    // （它没有输入条），用户完全应该在看着结果的同时继续编辑正文。
+    if results_open() && !ctrl {
+        match vk {
+            v if v == K::VK_ESCAPE.0 => return vec![ScrollOp::CloseResults],
+            v if v == K::VK_RETURN.0 => return vec![ScrollOp::ResultsConfirm],
+            v if v == K::VK_UP.0 => return vec![ScrollOp::ResultsSelect(-1)],
+            v if v == K::VK_DOWN.0 => return vec![ScrollOp::ResultsSelect(1)],
+            v if v == K::VK_PRIOR.0 => return vec![ScrollOp::ResultsScroll(-1)],
+            v if v == K::VK_NEXT.0 => return vec![ScrollOp::ResultsScroll(1)],
+            _ => {}
+        }
+    }
+
     if close_prompt_open() {
         if vk == K::VK_ESCAPE.0 {
             return vec![ScrollOp::CancelClose];
@@ -4901,6 +5818,12 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
         ScrollOp::QuickChar(c) => quick_char(hwnd, run, c),
         ScrollOp::QuickBackspace => quick_backspace(hwnd, run),
         ScrollOp::Quick(a) => quick_action(hwnd, run, a),
+        // 批次 3.2：项目搜索结果列表。
+        ScrollOp::OpenResults => open_results(hwnd, run),
+        ScrollOp::CloseResults => close_results(hwnd, run),
+        ScrollOp::ResultsSelect(delta) => results_select(hwnd, run, delta),
+        ScrollOp::ResultsScroll(lines) => results_scroll(hwnd, run, lines),
+        ScrollOp::ResultsConfirm => results_confirm(hwnd, run),
     }
 }
 
@@ -5169,6 +6092,35 @@ fn apply_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, clicks: u8, drag
             quick_click(hwnd, run, x, y);
         }
         return;
+    }
+    // ── 批次 3.2：结果列表排在侧边栏那一列之前 ──────────────────────────
+    //
+    // 两者占**同一条**垂直通道且互斥（`open_results` / `toggle_sidebar` 保证），
+    // 所以顺序在正常路径上不影响结果；写在这里是为了与 `tree` 那段共用一种形状：
+    // 「点在侧边栏那一列上」这件事只在这两段里各问一次。
+    //
+    // 命中用的是**上一帧真的画出去**的几何（`AppState::results_last_layout`）——
+    // 与标签栏 / 侧边栏 / 浮层同一条纪律：用户点的是他眼睛看到的那个矩形。
+    if run.results.is_some() {
+        let layout = with_cell(|c| {
+            c.state
+                .as_ref()
+                .map(|s| s.results_last_layout.clone())
+                .unwrap_or_default()
+        });
+        if let Some(index) = layout.row_at(x, y) {
+            if !drag {
+                results_click(hwnd, run, index);
+            }
+            return;
+        }
+        // 面板里的空白 / 顶栏 / 页脚：吞掉（与 `TreeHit::Gap` 同一条理由）。
+        if layout
+            .panel
+            .is_some_and(|p| p.contains(x, y))
+        {
+            return;
+        }
     }
     // ── 批次 2.1：侧边栏最先问 ──────────────────────────────────────────
     //
@@ -6353,6 +7305,17 @@ fn refresh_tabs(run: &mut WindowRun) {
 /// `DirtyRegion::whole()` —— 这是 `whole_window` 的合法用法之一（「旧内容的每
 /// 一处都可能已经错位」），与 `WM_SIZE` 同一类。
 fn toggle_sidebar(hwnd: HWND, run: &mut WindowRun) {
+    // **批次 3.2**：结果列表占着同一条垂直通道 —— 开树之前先把它关掉。
+    //
+    // # 为什么是「关掉」而不是「收起」
+    //
+    // 树关掉时`Tree` 还留着（再按一次 `Ctrl+B` 零 IO 回来）；而结果列表关掉就是
+    // 关掉 —— 它的扫描线程正在读磁盘，把它留在后台只为「也许用户还会再开」是
+    // 白白烧 CPU。用户要它回来时按 `Ctrl+Shift+F` 重扫一次，那是他明确要求的动作。
+    // （结果列表的整窗重绘由 `close_results` 自己做，这里不重复。）
+    if run.results.is_some() {
+        close_results(hwnd, run);
+    }
     if run.sidebar_open {
         // 关：树留着（见函数文档的第三次那一步）。
         run.sidebar_open = false;
@@ -6605,6 +7568,7 @@ fn paint(hwnd: HWND, hdc: HDC) {
         tabs,
         tree_panel,
         quick_panel,
+        results_panel,
     )) = with_cell(|c| {
         c.state.as_ref().map(|s| {
             // 本帧的脏区域 = 上次请求的；画过一次就清空（下一次请求会重新写）。
@@ -6657,6 +7621,9 @@ fn paint(hwnd: HWND, hdc: HDC) {
                 s.tree.clone(),
                 // **批次 2.2**：快速打开浮层的绘制镜像（同一条纪律）。
                 s.quick.clone(),
+                // **批次 3.2**：项目搜索结果列表的绘制镜像（同一条纪律）。
+                // 它只装一屏 —— 见 `AppState::results` 的文档。
+                s.results.clone(),
             )
         })
     }) else {
@@ -6762,6 +7729,11 @@ fn paint(hwnd: HWND, hdc: HDC) {
             if let Some(panel) = &quick_panel {
                 s.quick_last_layout = panel.layout.clone();
             }
+            // **批次 3.2**：结果列表同理 —— 点击命中读的是「上一帧真的画出去」
+            // 那一份几何（与 `tabs_last_layout` / `tree_last_layout` 同一条纪律）。
+            if let Some(panel) = &results_panel {
+                s.results_last_layout = panel.layout.clone();
+            }
         }
     });
     let frame = Frame {
@@ -6797,6 +7769,10 @@ fn paint(hwnd: HWND, hdc: HDC) {
         // **批次 2.2**：快速打开浮层。`None` = 不画；浮层开着时 `prompt` 已经是
         // `None`（见上面那条 `.or_else()` 链 —— 快速打开的输入条带在自己身上）。
         quick: quick_panel.as_ref(),
+        // **批次 3.2**：项目搜索结果列表（`None` = 不画）。它与 `tree` 互斥
+        // （同一个垂直通道），由 `open_results` / `toggle_sidebar` 保证 ——
+        // 所以这一帧最多只有一个非 `None`，`left_edge` 仍然只有一个来源。
+        results: results_panel.as_ref(),
     };
     // ── R5：滚动帧计时（只在 `PDC_DEBUG_SCROLL=1` 时记）────────────────
     //
@@ -6851,7 +7827,27 @@ fn paint(hwnd: HWND, hdc: HDC) {
         // 验收在**运行期**的证据（`open` 之前它必须还是 0）。
         eprintln!("tree: fs_reads={}", crate::filetree::fs_reads());
     }
-    if timing {
+    // **批次 3.2**：`PDC_DEBUG_RESULTS=1` 时打一行「结果列表这一帧到底画了什么」。
+    //
+    // # 为什么需要它（而不是「看一眼截图就够了」）
+    //
+    // 任务书要求「列表本身要虚拟化 —— 只画可见那几十行」。单测那一条数的是
+    // **格式化次数**（`results::ROWS_BUILT`）；而她在这里数的是**画出来的行数**
+    // （`stats.results_rows_drawn`）。两者互为补充：一个证明「算了多少」，
+    // 一个证明「画了多少」—— 而「只画可见行」这句话要的正是后者。
+    if results_debug() {
+        match frame.results {
+            Some(panel) => eprintln!(
+                "results: rows_drawn={} rows={} first_row={} selected={:?} state={:?}",
+                stats.results_rows_drawn,
+                panel.rows.len(),
+                panel.layout.first_row,
+                panel.selected,
+                panel.state
+            ),
+            None => eprintln!("results: rows_drawn=0 (这一帧不画结果列表)"),
+        }
+    }    if timing {
         SCROLL_SAMPLES.with(|v| {
             let mut v = v.borrow_mut();
             if v.len() < 4096 {
@@ -7344,6 +8340,8 @@ mod tests {
             search: None,
             // **批次 2.2**：测试里也不建快速打开 —— 与启动路径同一个初值。
             quick: None,
+            // **批次 3.2**：测试里也不建结果列表 —— 与启动路径同一个初值。
+            results: None,
             closing_tab: None,
             // **批次 2.1**：测试里也不建树 —— 与启动路径同一个初值。
             tree: None,

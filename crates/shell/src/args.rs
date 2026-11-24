@@ -125,6 +125,38 @@ pub struct ParsedArgs {
     /// `fs_reads_before` 是任何读目录**之前**的 `quickopen::fs_reads()`：它恒为 0，
     /// 与 2.1 的 `t1_untouched` 同一个用途（自证这条探测没有污染计数）。
     pub quickopen_probe: bool,
+    /// **批次 3.2**：`--search-probe <目录>`（隐藏）—— 项目搜索的**首结果**实测。
+    ///
+    /// # 它回答的正是批次 3.2 的验收问题
+    ///
+    /// 「20 万文件仓库搜一个词，**首结果** < 1 s」。所以它量的是
+    /// `results::List::first_hit()` —— 那个数由 `List::publish` 在**第一处命中
+    /// 到达时**写下（不是扫完之后），而计时起点是 `run` 开始那一刻。
+    ///
+    /// # 为什么它必须是一个独立入口（而不是「开个窗口按 `Ctrl+Shift+F`」）
+    ///
+    /// 由两条：
+    /// 1. 无屏幕环境里「选中一段文字再按快捷键」不可测 —— 而验收要求量的必须是
+    ///    生产那条路（`results::run` + `traverse::walk` + `chain::RealTextSource`）。
+    ///    本入口调的就是同一条，只是把计时放在外面。
+    /// 2. 它要能跑**多次**（min/p50/p90），而一个 GUI 会话只能按一次。
+    ///
+    /// # 它同时守「首次命中不是零」
+    ///
+    /// 与 `--quickopen-probe` 的 `matched == 0` 判据同一条纪律（`search --expect-hit`
+    /// 的教训）：一个 0 命中的查询跑得再快也没有意义。仓库里没有任何可搜索文本时
+    /// 它**如实报错**，而不是报一个漂亮的 0.3 ms。
+    ///
+    /// 输出见 [`crate::main::results_probe`] 的文档。
+    pub search_probe: bool,
+    /// **批次 3.2**：`--needle <词>`（隐藏）—— `--search-probe` 要搜的那个词。
+    ///
+    /// 默认 `fn`（详见 `main::results_probe` 的文档）。
+    pub needle: Option<String>,
+    /// **批次 3.2**：`--runs <N>`（隐藏）—— `--search-probe` 跑几轮（默认 5）。
+    ///
+    /// 为什么要多轮：一次的数字回答不了「它稳不稳」—— 而 min / p50 / p90 三个数一起才能。
+    pub runs: Option<usize>,
     /// **批次 2.1**：`--open-sidebar`（隐藏）—— 首帧之后立刻打开文件树侧边栏。
     ///
     /// # 它存在的唯一理由：无屏幕环境下的视觉验收
@@ -195,6 +227,9 @@ impl ParsedArgs {
             quit_after_first_message: false,
             tree_probe: false,
             quickopen_probe: false,
+            search_probe: false,
+            needle: None,
+            runs: None,
             open_sidebar: false,
             goto_line: None,
             goto_end: false,
@@ -254,6 +289,9 @@ where
     let mut quit_after_first_message = false;
     let mut tree_probe = false;
     let mut quickopen_probe = false;
+    let mut search_probe = false;
+    let mut needle: Option<String> = None;
+    let mut runs: Option<usize> = None;
     let mut open_sidebar = false;
     let mut goto_line = None;
     let mut goto_end = false;
@@ -298,6 +336,17 @@ where
             "--tree-probe" => tree_probe = true,
             // **批次 2.2**：建清单 + 查询的实测（见 `ParsedArgs::quickopen_probe`）。
             "--quickopen-probe" => quickopen_probe = true,
+            // **批次 3.2**：项目搜索的首结果实测（见 `ParsedArgs::search_probe`）。
+            "--search-probe" => search_probe = true,
+            // **批次 3.2**：探针的查询词与轮数。
+            "--needle" => {
+                needle = Some(take_value(&mut iter, "--needle")?);
+            }
+            "--runs" => {
+                runs = Some(take_value(&mut iter, "--runs")?.parse().map_err(|_| {
+                    ArgError::BadValue("--runs 需要一个正整数".to_string())
+                })?);
+            }
             // **批次 2.1**：首帧之后打开侧边栏（见 `ParsedArgs::open_sidebar`）。
             "--open-sidebar" => open_sidebar = true,
             // R5 的截图验收用：等价于打开后按 Ctrl+G 输入 N 再回车。
@@ -371,6 +420,9 @@ where
         parsed.quit_after_first_message = quit_after_first_message;
         parsed.tree_probe = tree_probe;
         parsed.quickopen_probe = quickopen_probe;
+        parsed.search_probe = search_probe;
+        parsed.needle = needle.clone();
+        parsed.runs = runs;
         parsed.open_sidebar = open_sidebar;
         parsed.goto_line = goto_line;
         parsed.goto_end = goto_end;
@@ -402,6 +454,9 @@ where
             quit_after_first_message,
             tree_probe,
             quickopen_probe,
+            search_probe,
+            needle,
+            runs,
             open_sidebar,
             goto_line,
             goto_end,
@@ -423,6 +478,9 @@ where
         parsed.quit_after_first_message = quit_after_first_message;
         parsed.tree_probe = tree_probe;
         parsed.quickopen_probe = quickopen_probe;
+        parsed.search_probe = search_probe;
+        parsed.needle = needle.clone();
+        parsed.runs = runs;
         parsed.open_sidebar = open_sidebar;
         parsed.goto_line = goto_line;
         parsed.goto_end = goto_end;
@@ -462,6 +520,9 @@ where
     parsed.quit_after_first_message = quit_after_first_message;
     parsed.tree_probe = tree_probe;
     parsed.quickopen_probe = quickopen_probe;
+    parsed.search_probe = search_probe;
+    parsed.needle = needle.clone();
+    parsed.runs = runs;
     parsed.open_sidebar = open_sidebar;
     parsed.goto_line = goto_line;
     parsed.goto_end = goto_end;

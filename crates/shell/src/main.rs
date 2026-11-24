@@ -83,6 +83,11 @@ mod quickopen;
 mod recent;
 mod recovery;
 mod report;
+// **批次 3.2（PLAN §5 / FR-3.7）**：项目搜索的**结果列表**（自绘、虚拟化）+ 点击导航。
+// 与 `quickopen` / `chain` / `filetree` 同一个形状：纯逻辑、零 Win32。它把「列表里
+// 有几行可画」收窄成 `List::rows(first, max, …)`，于是「只画可见的几十行」是一条
+// 能红的断言（`results::ROWS_BUILT` 计数器，与那四个 IO 计数器各算各的）。
+mod results;
 mod save_worker;
 mod savedialog;
 mod scroll;
@@ -345,6 +350,19 @@ fn main() -> ExitCode {
     trace.mark("args_parsed");
 
     match &parsed.action {
+        // **批次 3.2**：`--search-probe <目录>` —— 项目搜索的**首结果**实测。
+        //
+        // # 为什么它排在 `Action::Open` 那一段**之前**
+        //
+        // `--needle` / `--runs` 吃掉了下一个参数，而 `runner::first_positional`
+        // 是按「第一个不像选项的字符串」取路径的 —— 于是
+        // `editor --search-probe DIR --needle fn` 会把 `fn` 当成路径。摆在最前面
+        // 就用兜底目录（`.`）：探针自己知道它要一个**目录**，而
+        // `--search-probe DIR` 那种常规写法仍然把 `DIR` 当位置参数交上来。
+        //
+        // 三种探针里只有这一条有这个需要（另外两条不吃取值）。
+        Action::Open { path, .. } if parsed.search_probe => results_probe(path, &parsed),
+        Action::NoFile if parsed.search_probe => results_probe(".", &parsed),
         Action::Help => {
             cli::print_help();
             trace.mark("help_printed");
@@ -450,6 +468,152 @@ fn main() -> ExitCode {
         Action::Open { path, .. } if parsed.quickopen_probe => quickopen_probe(path, &parsed),
         Action::Open { path, .. } => run(path, &parsed, &mut trace),
     }
+}
+
+/// **批次 3.2 的验收命令**：在 20 万文件的仓库里搜一个词，量**首结果**耗时。
+///
+/// ```text
+/// editor --search-probe <目录> [--needle <词>] [--runs N] --json
+///   → {"probe":"results","root":"…","needle":"fn","files_seen":N,"files_read":M,
+///      "hits":H,"first_hit_us_min":..,"first_hit_us_p50":..,"first_hit_us_p90":..,
+///      "total_us":..,"rows_built":..,"ok":true}
+/// ```
+///
+/// # 它量的**就是** PLAN §5 那条验收
+///
+/// 「20 万文件仓库搜一个词，首结果 < 1 s」。`first_hit_us` 来自
+/// `results::List::first_hit()` —— 那个数在**第一处命中到达**时写下
+/// （`List::publish` 的第一批），计时起点是 `results::run` 之前那一刻。
+/// 于是「测到的」与「用户等到的」是同一段时间。
+///
+/// # 为什么跑多次
+///
+/// 一次的数字回答不了「它稳不稳」。本函数跑 `--runs`（默认 5）轮，报 min/p50/p90
+/// —— 与 `quickopen::time_rank` 同一个口径（那边是 30 次、报 min/p50/max）。
+///
+/// # 为什么同时报 `total_us`
+///
+/// 因为「首结果 < 1 s」**不是**「全部扫完 < 1 s」。两个数一起印，读者才不会把
+/// 后者当成前者的成绩单（阶段二 `search` 基准那条「1 s 硬断言在无命中时不检查」
+/// 的教训就是这么来的）。
+///
+/// # 默认查询词是 `fn`
+///
+/// 它在源码仓库里几乎必然存在（20 万个 `.rs` 文件里至少有一个 `fn`），于是这条
+/// 探针在「按需生成」的基准仓库上也有命中 —— 而一个 0 命中的查询跑得再快都没有
+/// 意义（`search --expect-hit` 的教训）。可以用 `--needle` 换成别的词。
+fn results_probe(root: &str, parsed: &ParsedArgs) -> ExitCode {
+    use crate::results::List;
+    let dir = std::path::Path::new(root);
+    if !dir.is_dir() {
+        eprintln!("editor {VERSION}：--search-probe 需要一个目录，得到 {root}");
+        return ExitCode::from(cli::EXIT_FAILURE);
+    }
+    let needle = parsed.needle.clone().unwrap_or_else(|| "fn".to_string());
+    let runs = parsed.runs.unwrap_or(5).max(1);
+    let mut firsts: Vec<u128> = Vec::with_capacity(runs);
+    let mut totals: Vec<u128> = Vec::with_capacity(runs);
+    let mut files_seen = 0u64;
+    let mut files_read = 0u64;
+    let mut hits = 0usize;
+    let mut rows_built = 0u64;
+    let mut first_file = String::new();
+    let mut truncated = false;
+    for i in 0..runs {
+        // 每轮一份**新的**结果集与**新的**取消标志 —— 与一次真实的
+        // `Ctrl+Shift+F` 完全同一条路径（`open_results` 也是每次新建）。
+        let mut list = List::start(dir, &needle, std::time::Instant::now());
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let progress = crate::traverse::Progress::new();
+        let rows_before = crate::results::rows_built();
+        let stats = crate::results::run(
+            &mut list,
+            &crate::quickopen::RealScanner,
+            &crate::chain::RealTextSource,
+            &cancel,
+            &progress,
+            &mut || {},
+        );
+        rows_built += crate::results::rows_built() - rows_before;
+        if i == 0 {
+            files_seen = stats.files_seen;
+            files_read = stats.files_read;
+            hits = list.len();
+            first_file = list.first_hit_file().unwrap_or_default().to_string();
+            truncated = list.is_truncated();
+        }
+        match list.first_hit() {
+            Some(d) => firsts.push(d.as_micros()),
+            None => {
+                eprintln!(
+                    "editor {VERSION}：`{needle}` 在 {root} 里一处都没命中 —— \
+                     这个「首结果」数字没有意义（换一个 --needle，或者确认那个目录里有文本文件）"
+                );
+                return ExitCode::from(cli::EXIT_FAILURE);
+            }
+        }
+        totals.push(stats.took.as_micros());
+    }
+    firsts.sort_unstable();
+    totals.sort_unstable();
+    let pick = |v: &[u128], p: f64| -> u128 {
+        if v.is_empty() {
+            return 0;
+        }
+        let i = (((v.len() as f64 - 1.0) * p).round()) as usize;
+        v[i.min(v.len() - 1)]
+    };
+    let (f_min, f_p50, f_p90) = (firsts[0], pick(&firsts, 0.5), pick(&firsts, 0.9));
+    let (t_min, t_p50, t_p90) = (totals[0], pick(&totals, 0.5), pick(&totals, 0.9));
+    if parsed.json {
+        println!(
+            "{{\"probe\":\"results\",\"root\":\"{}\",\"needle\":\"{}\",\"runs\":{},\
+             \"files_seen\":{},\"files_read\":{},\"hits\":{},\"first_file\":\"{}\",\"truncated\":{},\
+             \"first_hit_us_min\":{},\"first_hit_us_p50\":{},\"first_hit_us_p90\":{},\
+             \"total_us_min\":{},\"total_us_p50\":{},\"total_us_p90\":{},\"rows_built\":{},\"ok\":{}}}",
+            report::escape(root),
+            report::escape(&needle),
+            runs,
+            files_seen,
+            files_read,
+            hits,
+            report::escape(&first_file),
+            truncated,
+            f_min,
+            f_p50,
+            f_p90,
+            t_min,
+            t_p50,
+            t_p90,
+            rows_built,
+            f_p90 <= 1_000_000 && hits > 0
+        );
+    } else {
+        eprintln!(
+            "项目搜索 {root}：查询 {needle:?}；遍历收下 {files_seen} 个文件、读了 {files_read} 个；\
+             命中 {hits} 处（第一处在 {first_file}）{}",
+            if truncated { "；结果不全" } else { "" }
+        );
+        eprintln!(
+            "  **首结果**：min {f_min} µs / p50 {f_p50} µs / p90 {f_p90} µs（{runs} 轮）"
+        );
+        eprintln!(
+            "  扫完：min {t_min} µs / p50 {t_p50} µs / p90 {t_p90} µs（首结果不是扫完 —— 两个数分开报）"
+        );
+        eprintln!(
+            "  绘制路径格式化过的行数（{runs} 轮合计）：{rows_built} —— 本探针不画界面，\
+             所以它是 0；『只画可见行』由单测 `rows_touches_only_the_visible_slice` 钉住"
+        );
+    }
+    // 硬断言：PLAN §5 / NFR-1.7 口径的 1 s。用 **p90** 而不是 min —— 一个只看
+    // 最好一次的数字会把「偶发 3 秒」这种情况藏起来。
+    if f_p90 > 1_000_000 {
+        eprintln!(
+            "editor {VERSION}：首结果 p90 = {f_p90} µs 超过 1 s 验收线（NFR-1.7 口径）"
+        );
+        return ExitCode::from(cli::EXIT_FAILURE);
+    }
+    ExitCode::from(cli::EXIT_OK)
 }
 
 /// **批次 2.2 的验收命令**：建一份清单，然后量「3 字符 → 候选」的耗时。
@@ -1369,6 +1533,14 @@ fn run_with_title(
                 // 也能在下一轮拿到；`poll_chain` 在没有任务时是一次 `Option::is_none`，
                 // 代价可以忽略。
                 app::poll_chain(run.hwnd, &mut run);
+                // **批次 3.2**：项目搜索的**流式**结果。
+                //
+                // 与上面两条不同，它不是「一次性结果到了」，而是「每扫完一个文件
+                // 就可能多出几处命中」—— 所以这里是一个「看一眼共享结果集变了没有」
+                // 的无争用锁读（见 `poll_results` 的文档）。它每轮都查，因为
+                // 「首结果 < 1 s」这条验收量的是**从按键到画出来**，而不是
+                // 「后台什么时候扫完」。
+                app::poll_results(run.hwnd, &mut run);
                 // R5：窗口过程把滚动/跳转/输入条动作投进邮箱，真正的读取与重排在这里做。
                 //
                 // 循环到空为止：一次按键可能产生多个动作（例如「输入 3 个数字」

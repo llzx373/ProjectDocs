@@ -132,7 +132,7 @@ pub fn is_blacklisted_dir(name: &str) -> bool {
 /// 相对路径判」更早、更省。这个函数保留下来是因为它是「整条路径的判据」的唯一
 /// 说法，而 `chain::text_candidates` 那一侧**仍然**需要那个判据（防御一个自己拼
 /// 清单的调用方）。两处共用一个下层的 `chain::is_skipped`，所以它们不可能分叉。
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(any(not(test), test), allow(dead_code))]
 pub fn is_blacklisted(rel: &str) -> bool {
     crate::chain::is_skipped(rel)
 }

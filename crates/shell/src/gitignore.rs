@@ -278,8 +278,14 @@ pub mod pattern {
         /// 这条模式只匹配目录吗（行尾的 `/`）。
         ///
         /// 生产路径不调它（`matches` 内部自己看那个字段）；它是本类型的
-        /// 「这条规则管不管文件」的唯一说法，测试与将来的诊断用它。
-        #[cfg_attr(not(test), allow(dead_code))]
+        /// 「这条规则管不管文件」的唯一说法 —— 本批次之后**没有**调用方
+        /// （`traverse` 与 `results` 都按整条路径判），留着是为了让
+        /// `dir_only` 这个字段有一个具名出口，而不是让读者去猜它的含义。
+        ///
+        /// `any(not(test), test)` 的写法与 `Pattern::is_anchored` 同一个理由：
+        /// 它在**两个**配置里都没有调用方，用 `not(test)` 反而会在 `cargo test`
+        /// 时冒出来。
+        #[cfg_attr(any(not(test), test), allow(dead_code))]
         pub fn is_dir_only(&self) -> bool {
             self.dir_only
         }
@@ -293,7 +299,7 @@ pub mod pattern {
         ///
         /// 与 [`Pattern::is_dir_only`] 同一类：生产路径不调它，测试用它断言
         /// 「`foo` 与 `/foo` 的差别只在锚定」。
-        #[cfg_attr(not(test), allow(dead_code))]
+        #[cfg_attr(any(not(test), test), allow(dead_code))]
         pub fn is_anchored(&self) -> bool {
             self.anchored
         }

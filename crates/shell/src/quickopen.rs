@@ -658,7 +658,7 @@ impl Catalog {
     /// 与记录表，而那两段不能通过 `&mut self` 拿到）。留着这个方法是为了让
     /// 「一条路径怎么进池子」在类型上有一个**单一**入口 —— 它现在只是那个自由
     /// 函数的一层薄封装，被测试与将来「单条追加」的路径用。
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(any(not(test), test), allow(dead_code))]
     fn push_entry(&mut self, rel: &str, is_dir: bool) {
         push_entry(&mut self.pool, &mut self.entries, rel, is_dir);
     }
@@ -699,6 +699,7 @@ impl Catalog {
 /// —— 后者经这个零成本转发。**生产路径只走前者**（`RealScanner` 直接实现
 /// `DirReader`），所以不存在「两条生产路径」。
 #[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(test, allow(dead_code))]
 struct DirReaderAsScanner<'a, D: ?Sized>(&'a D);
 
 impl<D: crate::filetree::DirReader + ?Sized> Scanner for DirReaderAsScanner<'_, D> {
