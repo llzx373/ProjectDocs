@@ -155,6 +155,92 @@ impl Editor {
         }
     }
 
+    /// 插入一级缩进（`Tab`，FR-2.6）。
+    ///
+    /// # 为什么它**不是** `Typing` 撤销批次
+    ///
+    /// [`Editor::insert`] 对纯插入调 `coalesce_next(CoalesceScope::Typing)`，于是
+    /// 「连续打字」合成一个撤销单元。缩进不属于打字：用户按 `Tab`、写一行、再按
+    /// `Tab`，`Ctrl+Z` 应当先撤掉**最后一个缩进**，而不是把三件事一起撤掉。
+    /// 所以这里先 `break_undo_batch()`，让它自成一个单元，再走 `insert`。
+    ///
+    /// 其余语义与 [`Editor::insert`] 完全一致（有选区先替换、只读拒绝、立刻
+    /// `end_edit`），因为**它调的就是** `insert`：本项目只有一条写路径。
+    pub fn indent(&mut self, doc: &mut Document, style: crate::indent::IndentStyle) -> EditOutcome {
+        let plan = crate::indent::body_tab(self.caret, style);
+        // 只读检查必须在**断开批次之前**：否则一次被拒绝的按键也会改掉撤销栈的分组，
+        // 用户下一次可用的 `Ctrl+Z` 就会撤错东西。
+        if self.readonly {
+            return EditOutcome::Rejected {
+                reason: "只读文档：不能缩进（去掉 --readonly 重新打开）",
+            };
+        }
+        doc.break_undo_batch();
+        // `insert` 会按 `bytes.len()` 自己算新 `head`；而 `plan.caret` 是同一条公式
+        // （`start + len`）的**唯一**来源，两者不一致就说明其中一处算错了。
+        debug_assert_eq!(plan.caret, plan.start + plan.bytes.len() as u64);
+        self.insert(doc, &plan.bytes)
+    }
+
+    /// 减少当前行行首的一级缩进（`Shift+Tab`，FR-2.6）。
+    ///
+    /// # 取舍（与 `crate::indent::body_shift_tab` 的文档一致）
+    ///
+    /// 只作用于**光标所在行**，不支持跨多行块的缩进/反缩进；只剪行首那一段连续
+    /// 空白，最多一级；行首没有空白时返回 `Unchanged`（不是 `Rejected`）。
+    ///
+    /// # 为什么自己调 `doc.replace` 而不是 `Editor::backspace` 循环 N 次
+    ///
+    /// N 次退格 = N 个事务 = N 个撤销单元，用户按一次 `Shift+Tab` 之后要按 4 次
+    /// `Ctrl+Z` 才回到原样。「一次用户动作 = 一个撤销单元」这条纪律只能由一个
+    /// **事务**保证，所以这里是一次 `replace(start, end, &[])` + 一次 `end_edit`。
+    pub fn outdent(
+        &mut self,
+        doc: &mut Document,
+        style: crate::indent::IndentStyle,
+    ) -> EditOutcome {
+        if self.readonly {
+            return EditOutcome::Rejected {
+                reason: "只读文档：不能减少缩进（去掉 --readonly 重新打开）",
+            };
+        }
+        let mut src = DocSource::new(doc);
+        // 行号查不出来（没有索引、极早期状态）时什么都不做。见 `apply_edit` 的注释：
+        // 猜一个行首就是把缩进删进正文。
+        let Some(line) = src.line_of(self.caret.head) else {
+            return EditOutcome::Unchanged;
+        };
+        let Some(line_start) = src.line_start(line) else {
+            return EditOutcome::Unchanged;
+        };
+        // 只读行首那一窗字节（`row_at` 内部把 `want` 钳到 `ROW_READ`）。
+        let row = src.row_at(line);
+        let doc = src.document_mut();
+        let Some(plan) = crate::indent::body_shift_tab(self.caret, line_start, &row.text, style)
+        else {
+            // 顶格行：没有可剪的缩进 —— 不是「被拒绝」，是没事可做。
+            return EditOutcome::Unchanged;
+        };
+        let deleted = plan.end - plan.start;
+        // 反缩进整段自成一个撤销单元（理由同 `indent`）。
+        doc.break_undo_batch();
+        // 走 `replace` 而不是 `delete`：两者对纯删除等价，但 `replace` 的偏移语义
+        // 是「删除后的坐标系」，将来若把反缩进扩成「删一级、补回剩下的半级」，
+        // 这里不需要换调用。
+        if let Err(e) = doc.replace(plan.start, plan.end, &plan.bytes) {
+            return reject(&e);
+        }
+        doc.end_edit();
+        // 光标按 `indent::body_shift_tab` 算出的落点走（它已经处理了「在缩进里
+        // 就夹到新行首」这一支），选区随之收拢 —— 与 `Editor::backspace` 一致。
+        self.caret = Caret::at(plan.caret);
+        EditOutcome::Replaced {
+            start: plan.start,
+            inserted: plan.bytes.len() as u64,
+            deleted,
+        }
+    }
+
     /// 光标所在行（`None` = 查不出，调用方按「不用滚」处理）。
     pub fn caret_line(&mut self, doc: &mut Document) -> Option<u64> {
         let mut src = DocSource::new(doc);

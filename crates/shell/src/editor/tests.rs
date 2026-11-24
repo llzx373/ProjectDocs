@@ -426,6 +426,149 @@ fn a_double_click_selection_can_be_copied_verbatim() {
     assert_eq!(ed.selection_bytes(&mut f.doc), Some(b"bar".to_vec()));
 }
 
+// ── `Tab` / `Shift+Tab`（0.2，FR-2.6）────────────────────────────────────
+//
+// 这一组用**真的 `Document`**，因为它要证明的是「插进去的字节真的在树上」
+// 与「一次按键 = 一个撤销单元」—— 前者只有 `read_range` 能证，后者只有撤销栈能证。
+
+/// 空格缩进（4 列）。
+fn spaces() -> crate::indent::IndentStyle {
+    crate::indent::IndentStyle {
+        tabs: false,
+        width: 4,
+    }
+}
+
+#[test]
+fn tab_commits_four_space_bytes_at_the_caret() {
+    // 用户要求的「Tab 用空格时的输出字节」：就这四个 `0x20`，一个都不能多。
+    let mut f = Fixture::new("tab-spaces", b"abc\n");
+    let mut ed = editor_at(false, 1);
+    let out = ed.indent(&mut f.doc, spaces());
+    assert!(
+        matches!(out, EditOutcome::Replaced { inserted: 4, deleted: 0, .. }),
+        "{out:?}"
+    );
+    assert_eq!(f.bytes(), b"a    bc\n", "是 4 个空格，不是 \\t");
+    assert_eq!(ed.offset(), 5, "光标落到缩进之后");
+    // 提交之后才看得到 —— 与「每键必须 end_edit」同一条。
+    assert!(f.doc.is_dirty());
+}
+
+#[test]
+fn tab_with_tabs_commits_a_single_tab_byte() {
+    // 制表符语言（Makefile）：输出是**一个** `0x09`。
+    let mut f = Fixture::new("tab-tab", b"all:\n\t@echo hi\n");
+    let mut ed = editor_at(false, 5);
+    let out = ed.indent(
+        &mut f.doc,
+        crate::indent::IndentStyle::for_lang(projectdocs_text::Lang::Makefile),
+    );
+    assert!(
+        matches!(out, EditOutcome::Replaced { inserted: 1, .. }),
+        "{out:?}"
+    );
+    assert_eq!(f.bytes(), b"all:\n\t\t@echo hi\n", "第二行缩进变成两个 \\t");
+}
+
+#[test]
+fn tab_on_a_selection_replaces_it() {
+    let mut f = Fixture::new("tab-sel", b"abcdef\n");
+    let mut ed = editor_at(false, 0);
+    ed.caret = Caret {
+        anchor: 1,
+        head: 4,
+        goal: None,
+    };
+    let out = ed.indent(&mut f.doc, spaces());
+    assert!(
+        matches!(out, EditOutcome::Replaced { inserted: 4, deleted: 3, .. }),
+        "{out:?}"
+    );
+    assert_eq!(f.text(), "a    ef\n");
+    assert!(!ed.has_selection(), "插入之后选区必须收拢");
+}
+
+#[test]
+fn tab_is_rejected_on_a_readonly_document() {
+    let mut f = Fixture::readonly("tab-ro", b"abc\n");
+    let mut ed = editor_at(true, 1);
+    let out = ed.indent(&mut f.doc, spaces());
+    match out {
+        EditOutcome::Rejected { reason } => assert!(reason.contains("只读"), "{reason}"),
+        other => panic!("只读文档上 Tab 必须被拒绝，得到 {other:?}"),
+    }
+    assert_eq!(f.text(), "abc\n", "被拒绝的编辑不允许改动文档");
+}
+
+#[test]
+fn shift_tab_removes_one_level_from_the_current_line() {
+    // 用户要求的「Shift+Tab 的反缩进」：8 个空格 → 4 个空格。
+    let mut f = Fixture::new("shift-tab", b"        foo\nbar\n");
+    let mut ed = editor_at(false, 10); // 光标在 "foo" 里
+    let out = ed.outdent(&mut f.doc, spaces());
+    assert!(
+        matches!(out, EditOutcome::Replaced { inserted: 0, deleted: 4, .. }),
+        "{out:?}"
+    );
+    assert_eq!(f.text(), "    foo\nbar\n", "只剪一级，第二行不动");
+    assert_eq!(ed.offset(), 6, "光标随缩进一起左移");
+}
+
+#[test]
+fn shift_tab_on_an_unindented_line_changes_nothing() {
+    let mut f = Fixture::new("shift-tab-noop", b"foo\n");
+    let mut ed = editor_at(false, 2);
+    let out = ed.outdent(&mut f.doc, spaces());
+    assert_eq!(out, EditOutcome::Unchanged, "顶格行：无事可做，不是被拒绝");
+    assert_eq!(f.text(), "foo\n");
+    assert!(!f.doc.is_dirty());
+}
+
+#[test]
+fn shift_tab_removes_a_real_tab_byte_on_a_makefile() {
+    let mut f = Fixture::new("shift-tab-mk", b"all:\n\t\t@echo hi\n");
+    let mut ed = editor_at(false, 8);
+    let out = ed.outdent(
+        &mut f.doc,
+        crate::indent::IndentStyle::for_lang(projectdocs_text::Lang::Makefile),
+    );
+    assert!(
+        matches!(out, EditOutcome::Replaced { deleted: 1, .. }),
+        "真 Tab 一级只占 1 个字节：{out:?}"
+    );
+    assert_eq!(f.bytes(), b"all:\n\t@echo hi\n");
+}
+
+#[test]
+fn each_tab_is_its_own_undo_unit() {
+    // 一次用户动作 = 一个撤销单元：连按两次 `Tab`，`Ctrl+Z` 只该撤掉后一次。
+    //
+    // 这一条是刻意与「连续打字合成一个单元」**不同**的：缩进不是一个字，
+    // 用户要在两行之间各按一次 `Tab` 时，一次 `Ctrl+Z` 撤掉两行是意外的。
+    let mut f = Fixture::new("tab-undo", b"x\n");
+    let mut ed = editor_at(false, 0);
+    ed.indent(&mut f.doc, spaces());
+    ed.indent(&mut f.doc, spaces());
+    assert_eq!(f.text(), "        x\n");
+    ed.undo(&mut f.doc);
+    assert_eq!(f.text(), "    x\n", "只撤销最后一次 Tab");
+    ed.undo(&mut f.doc);
+    assert_eq!(f.text(), "x\n", "再撤一次才回到原样");
+}
+
+#[test]
+fn outdent_is_one_undo_unit_even_though_it_deletes_four_bytes() {
+    // 反缩进删 4 个字节，但它是**一个**事务 —— 一次 `Ctrl+Z` 就该全回来。
+    // 若实现成「退格 4 次」，这里会只回来 1 个空格。
+    let mut f = Fixture::new("outdent-undo", b"    x\n");
+    let mut ed = editor_at(false, 5);
+    ed.outdent(&mut f.doc, spaces());
+    assert_eq!(f.text(), "x\n");
+    ed.undo(&mut f.doc);
+    assert_eq!(f.text(), "    x\n", "一次撤销必须整级回来");
+}
+
 
 
 
