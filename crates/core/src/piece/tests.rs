@@ -663,6 +663,63 @@ fn depth_of(tree: &PieceTree) -> usize {
 // 没有 `Document` 的情况下与一份**朴素参考实现**逐偏移对拍 —— 这是本模块最重要的
 // 那条测试的支点。
 
+/// 直接把两段真实字节当来源的 `PieceSource`（P4b 新增）。
+///
+/// # 为什么不再用 `FnSource`
+///
+/// `offset_of_line` 现在要靠 `bytes_at` 拿「这一片 + 下 1 个字节」—— 因为
+/// **CRLF 可以跨在片段边界上**（`\r` 在片 A 末尾、`\n` 在片 B 开头）。若只看
+/// 片 A 的字节，那个 `\r` 会被当成一条独立行尾，于是多算一行、后面每行错一位。
+/// `FnSource` 的默认 `bytes_at` 是「读整片再切」，拿不到下一片的字节，
+/// 所以这里实现一个真正会多给 1 个字节的来源。
+struct ByteSource<'a> {
+    original: &'a [u8],
+    add: &'a [u8],
+}
+
+impl ByteSource<'_> {
+    fn slice_of(&self, p: &Piece) -> &[u8] {
+        let src = match p.source {
+            Source::Original => self.original,
+            Source::Add => self.add,
+        };
+        &src[p.offset as usize..p.offset as usize + p.len as usize]
+    }
+
+    /// 片内 `[from, from+len)` 外加最多 1 个前瞻字节（约定见 `PieceSource::bytes_at`）。
+    fn window(&self, p: &Piece, from: u64, len: u64) -> Vec<u8> {
+        let src = match p.source {
+            Source::Original => self.original,
+            Source::Add => self.add,
+        };
+        let start = p.offset as usize + from as usize;
+        let piece_end = p.offset as usize + p.len as usize;
+        let end = (start + len as usize + 1).min(piece_end);
+        // 片尾之后那 1 个字节：它属于**下一片**，只有当下一片在同一个来源里
+        // 且紧邻时才拿得到；拿不到就不给（调用方会把它当成「这一片就是片尾」）。
+        let mut out = src[start.min(end)..end].to_vec();
+        if end == piece_end && out.len() == (len as usize).min(piece_end - start) {
+            if let Some(&next) = src.get(piece_end) {
+                out.push(next);
+            }
+        }
+        out
+    }
+}
+
+impl PieceSource for ByteSource<'_> {
+    fn count(&mut self, piece: &Piece) -> Option<u64> {
+        Some(count_lines_of_bytes(self.slice_of(piece)))
+    }
+
+    fn bytes(&mut self, piece: &Piece) -> Option<Vec<u8>> {
+        Some(self.slice_of(piece).to_vec())
+    }
+
+    fn bytes_at(&mut self, piece: &Piece, from: u64, len: u64) -> Option<Vec<u8>> {
+        Some(self.window(piece, from, len))
+    }
+}
 /// 一个「有真实字节」的测试装置：片段树 + 两个来源。
 struct Fixture {
     original: Vec<u8>,
@@ -708,24 +765,7 @@ impl Fixture {
     fn offset_of_line(&mut self, line: u64) -> Option<u64> {
         let original = &self.original;
         let add = &self.add;
-        let mut src = FnSource {
-            count: |p: &Piece| {
-                let src = match p.source {
-                    Source::Original => original.as_slice(),
-                    Source::Add => add.as_slice(),
-                };
-                let s = p.offset as usize;
-                Some(count_lines_of_bytes(&src[s..s + p.len as usize]))
-            },
-            bytes: |p: &Piece| -> Option<Vec<u8>> {
-                let src = match p.source {
-                    Source::Original => original.as_slice(),
-                    Source::Add => add.as_slice(),
-                };
-                let s = p.offset as usize;
-                Some(src[s..s + p.len as usize].to_vec())
-            },
-        };
+        let mut src = ByteSource { original, add };
         self.tree.offset_of_line(line, &mut src)
     }
 
@@ -1363,3 +1403,82 @@ fn anchors_shift_after_an_insert_and_stay_correct() {
         );
     }
 }
+
+/// 一段字节里第 `line` 行的行首偏移（参考模型，纯字节扫描）。
+fn reference_offset_of_line(data: &[u8], line: u64) -> Option<u64> {
+    if data.is_empty() {
+        return None;
+    }
+    if line == 0 {
+        return Some(0);
+    }
+    let mut seen = 0u64;
+    let mut i = 0usize;
+    while i < data.len() {
+        let w = match data[i] {
+            b'\r' if data.get(i + 1) == Some(&b'\n') => 2,
+            b'\r' | b'\n' => 1,
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        i += w;
+        seen += 1;
+        if seen == line {
+            return (i < data.len()).then_some(i as u64);
+        }
+    }
+    None
+}
+
+#[test]
+fn offset_of_line_matches_the_reference_after_edits() {
+    // **P4b 抓到的真 bug 的回归测试**。
+    //
+    // 旧实现按「每片有多少条行尾」在树上下降，隐含前提是「每片的起点都是行首」。
+    // 删除会把一片切成两半，后半截的起点在原来那一行的**中间**，前提立刻不成立：
+    // 10 行、每行 5 字节的文件删掉偏移 17 的一个字节之后，`offset_of_line(3)`
+    // 返回 17（删除点）而不是 15，之后每一行都错位。
+    //
+    // 旧测试 `offset_of_line_is_the_inverse_of_line_of_offset` 抓不到它：那个测试
+    // 只验「往返一致」（`line_of_offset(offset_of_line(n)) == n`），而错位之后
+    // **两个函数会一致地错**（`line_of_offset(17) == 3` 也成立）。所以这里必须
+    // 拿**字节参考模型**对拍，而不是拿另一个索引函数对拍。
+    let data: Vec<u8> = (0..10u64).flat_map(|i| format!("L{i}xx\n").into_bytes()).collect();
+    let mut f = Fixture::new(&data);
+    // 干净时的基线
+    for line in 0..10 {
+        assert_eq!(
+            f.offset_of_line(line),
+            reference_offset_of_line(&data, line),
+            "未编辑时 line={line}"
+        );
+    }
+    // 在第 3 行中间删一个字节（偏移 17 = 第 3 行第 3 个字符）
+    f.remove(17, 18);
+    let after = f.bytes();
+    assert_eq!(after.len(), data.len() - 1);
+    let total = after.len() as u64 / 5 + 2;
+    for line in 0..total {
+        assert_eq!(
+            f.offset_of_line(line),
+            reference_offset_of_line(&after, line),
+            "删除之后 line={line}（内容 {:?}）",
+            String::from_utf8_lossy(&after)
+        );
+    }
+    // 再插回去（走 AddBuffer），同样要对得上
+    f.insert(17, b"y");
+    let after = f.bytes();
+    for line in 0..(after.len() as u64 / 5 + 2) {
+        assert_eq!(
+            f.offset_of_line(line),
+            reference_offset_of_line(&after, line),
+            "插入之后 line={line}"
+        );
+    }
+}
+
+
+

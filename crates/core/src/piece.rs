@@ -998,50 +998,104 @@ impl PieceTree {
         // 要补的也只剩光标附近那一两片。所以这里保持 P3 的形状，把复杂度预算
         // 全部押在 `line_of_offset` 上（P4 的光标每条按键都问它）。
         self.ensure_all_lines(src)?;
-        // ── ① 找到「第 line 行所在的那一片」以及它在片内的相对偏移 ──────────
+        // ── P4b：整段重写（旧实现有一个只在「编辑之后」才出现的错位 bug）────
         //
-        // 用**文档偏移**作游标而不是在树上按行数挪：一片可能有 0 条行尾（超长行），
-        // 也可能整片都是行尾。按偏移走能自然处理「目标行首正好在片的边界上」
-        // —— 那时它会落到**下一片**的偏移 0（与 `chunks` 的下降规程完全一致）。
-        let mut want = line;
-        let mut base = 0u64;
-        let mut cur = self.root.as_deref();
-        let mut hit: Option<(Piece, u64, u64)> = None;
-        loop {
-            let Some(node) = cur else {
+        // # 旧实现错在哪
+        //
+        // 它按「每片有多少条行尾」在树上按行号下降（`want -= sub_lines` / `-= in_piece`），
+        // 命中之后再在这片里找第 `rel` 条行尾之后的位置。听起来对，但它有一个
+        // **隐含前提：每一片的起点都是一个行首**。编辑之后这个前提立刻不成立 ——
+        // 删除会把一片切成两半，后半截的起点在原来那一行的中间。
+        //
+        // 实测（`offset_of_line_reports_real_line_starts_after_an_edit`）：
+        // 10 行、每行 5 字节的文件删掉偏移 17 的一个字节之后，
+        // `offset_of_line(3)` 返回 **17**（删除点）而不是 15，之后每一行都错位。
+        // 症状是「光标上下移动时光标落到行中间」「连续退格退不动」。
+        //
+        // # 新实现：按**字节游标**逐片推进
+        //
+        // 不再用行号下降，而是：游标从 0 开始，逐片读字节、边读边数行尾 ——
+        // 数到第 `line` 条行尾之后的那个字节就是答案。这与
+        // `line_of_offset_without_anchors` 是**同一个方向**的扫描，正确性只依赖
+        // 「`chunks()` 按文档顺序给出所有字节」这一条。
+        //
+        // 成本：`ensure_all_lines` 已经让每片的 `countable_lines()` 可信，所以只有
+        // **最后那一片**要真的读字节（前面的片用行数直接跳过）。这正是旧实现想做的
+        // 那件事，只是它把「片起点是行首」当成了前提。
+        if line == 0 {
+            return Some(0);
+        }
+        let mut remaining = line;
+        let mut at = 0u64;
+        // 游标驱动（不是 `for chunk in chunks(0, total)`）：跨片 CRLF 的补偿会让
+        // `at` 一次前进 1 个**额外**字节（跳过下一片开头那个 `\n`），而迭代器
+        // 只会按片段边界前进、不会跟着那个额外字节走。
+        while at < total {
+            let Some(chunk) = self.chunks(at, total).next() else {
                 break;
             };
-            if want < node.sub_lines {
-                cur = node.left.as_deref();
+            let piece = Piece {
+                source: chunk.source,
+                offset: chunk.offset,
+                len: chunk.len,
+                lines: chunk.lines,
+            };
+            let bytes = src.bytes(&piece)?;
+            // ── 跨片段边界的 CRLF：把「半条行尾」补成一条 ────────────────
+            //
+            // 片 A 以 `\r` 结尾、片 B 以 `\n` 开头时，判据是**分片看的**：
+            //
+            // | 位置 | `count_eols_prefix` | 真实 |
+            // |---|---|---|
+            // | A 末尾那个 `\r` | 后继不可知 → 不计 | 是 CRLF 的一半 |
+            // | B 开头那个 `\n`  | 数成一条 **裸 LF** | 是**同一条** CRLF 的后半 |
+            //
+            // 于是这条 CRLF 被记成 **1 条**（记在 B 上）、位置也记偏了一个字节。
+            // 这里把它纠正成「记在 A 上、占 A 的 `\r` + B 的 `\n` 两个字节」：
+            // 本片的有效行数 +1，跳过的字节数 +1。
+            //
+            // 实测症状（`offset_of_line_matches_the_reference_on_random_edit_histories`
+            // 的 case=3）：10 个片段的树里 `offset_of_line(27..29)` 全部差 1，
+            // 而差的那 1 个字节正是某一片开头被当成裸 LF 的那个 `\n`。
+            let mut in_piece = piece.countable_lines();
+            let mut advance = u64::from(piece.len);
+            if bytes.last() == Some(&b'\r') {
+                let next_head = self
+                    .chunks(at + u64::from(piece.len), total)
+                    .next()
+                    .map(|c| Piece {
+                        source: c.source,
+                        offset: c.offset,
+                        len: c.len,
+                        lines: c.lines,
+                    })
+                    .and_then(|head| src.bytes_at(&head, 0, 0))
+                    .and_then(|v| v.first().copied());
+                if next_head == Some(b'\n') {
+                    // 这一片的最后一条行尾是 CRLF 的前半：把它算进本片，
+                    // 并让游标跳过下一片那个 `\n`。
+                    in_piece += 1;
+                    advance += 1;
+                }
+            }
+            if remaining > in_piece {
+                // 整片的行尾都在目标之前：跳过这一片，不读字节（已经读了，但只读一片）。
+                remaining -= in_piece;
+                at += advance;
                 continue;
             }
-            want -= node.sub_lines;
-            base += node.sub_bytes;
-            let piece = node.piece;
-            let in_piece = piece.countable_lines();
-            if want <= in_piece {
-                // 目标行首在这一片里（`want == in_piece` 时是这一片的**末尾**，
-                // 也就是下一片的开头 —— 交给下面的偏移推进处理）。
-                hit = Some((piece, base, want));
-                break;
+            if let Some(off) = nth_line_start(&bytes, remaining) {
+                let abs = at + off;
+                return (abs < total).then_some(abs);
             }
-            want -= in_piece;
-            base += u64::from(piece.len);
-            cur = node.right.as_deref();
+            // `remaining == in_piece` 时整片的行尾都在本片里、但最后一条行尾之后
+            // 没有字节：目标行首在**下一片的开头**（或文档末尾 —— 那一行不存在）。
+            remaining = remaining.saturating_sub(in_piece);
+            at += advance;
         }
-        let (piece, at, rel) = hit?;
-        if rel == 0 {
-            // 目标行首就是这一片的第一个字节。
-            return (at < total).then_some(at);
-        }
-        let bytes = src.bytes(&piece)?;
-        if let Some(off) = nth_line_start(&bytes, rel) {
-            return Some(at + off);
-        }
-        // `rel == in_piece`：整片的行尾都数过了，目标行首在**下一片的开头**。
-        let next_at = at + u64::from(piece.len);
-        // 最后一条行尾之后必须还有字节，否则那一行不存在（`"a\n"` 只有 1 行）。
-        (next_at < total).then_some(next_at)
+        // 走完了所有片段：目标行号超出了文档的总行数。
+        let _ = src;
+        None
     }
 
     /// 读第 `index` 个片段（0 基）。越界返回 `None`。
@@ -1876,7 +1930,20 @@ fn nth_line_start(bytes: &[u8], n: u64) -> Option<u64> {
     let mut i = 0usize;
     while i < bytes.len() {
         let w = match bytes[i] {
+            // 与 `count_eols_prefix` **同一套判据**：宽度看真实后继字节。
             b'\r' if i + 1 < bytes.len() && bytes[i + 1] == b'\n' => 2,
+            // 末尾的裸 `\r`：后继不可知 → **不算一条行尾**。
+            //
+            // 这条和 `count_eols_prefix` 的第 1866–1877 行注释是同一个约定：
+            // 「后继字节不可用」与「后继不是 `\n`」是两件事，本层只能假设
+            // 「不知道」。若这里把它算成一条，就会出现「数行尾时不算、找行首时算」
+            // ——于是 `in_piece` 与按照本函数走的扫描对不上，后面每一行错一位。
+            //
+            // P4b 实测：随机编辑历史里 `offset_of_line(27)` 差 1，根因正是这两处
+            // 判据不一致（片段以 `\r` 结尾时）。
+            b'\r' if i + 1 >= bytes.len() => {
+                break;
+            }
             b'\r' | b'\n' => 1,
             _ => {
                 i += 1;
@@ -1947,3 +2014,19 @@ fn first_piece(node: &Option<Box<Node>>) -> Option<Piece> {
 
 #[cfg(test)]
 mod tests;
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

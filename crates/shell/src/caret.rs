@@ -1,0 +1,939 @@
+//! **光标与选择**：像素 ↔ (行, 列) ↔ 字节偏移 —— 纯逻辑，一个 Win32 类型都不出现。
+//!
+//! # 为什么这一层必须和 Win32 分开
+//!
+//! SPEC 的风险表点名了一条：「**单一坐标转换函数；大量单测**」。这条风险说的是同一个
+//! 事实有三种表示（屏幕像素、行列、字节偏移），而它们之间一旦有两份换算代码，就会出现
+//! 「光标视觉上在这一列、实际插在另一列」这类**只能靠肉眼发现**的 bug。
+//!
+//! 所以本模块把三种表示的换算全部收进 [`Row`]（行内）+ [`Grid`]（视口内），并且
+//! 每条箭头都**只有一个**实现：
+//!
+//! ```text
+//! 像素 (x, y) ──Grid::line_at_y / column_at_x──▶ (行, 屏幕列)
+//! (行, 屏幕列) ──Row::offset_at_column──────────▶ 行内字节偏移
+//! 字节偏移 ──Row::column_of_rel + Grid::x_of_column──▶ 像素 x
+//! ```
+//!
+//! `app.rs` **只用**这些函数，不写第二份换算。单测在 `caret/tests.rs`，覆盖：行内移动、
+//! 跨行保列、选区、UTF-8 边界、CJK/Tab 列宽、超长行。它们全都不建窗口 ——
+//! 这就是把这一层拆出来的直接收益。
+//!
+//! # 列的语义（两套，别混）
+//!
+//! | 名字 | 含义 | 谁用 |
+//! |---|---|---|
+//! | **屏幕列** | 像素列：CJK 2、Tab 按 4 列制表位推进、控制符 0 | 画光标、鼠标定位 |
+//! | **逻辑列**（`target`） | 字符序号：Tab 与 CJK 都算 1 | 上下移动**保列** |
+//!
+//! 为什么保列要用逻辑列：`\t\t\tx` 与 `aaa x` 的屏幕第 5 列可以是完全不同的位置，
+//! 但用户心里数的是「第几个字符」。用屏幕列保列会让上下移动在 Tab 与中文行之间
+//! 莫名漂移 —— 这是上一版尝试里真实发生过的现象。两套列各有各的用处，换算点各只有一个。
+//!
+//! # 行号从哪来
+//!
+//! 从 [`TextSource::line_of`]（= `Document::line_of_offset`，P4a 已带稀疏锚点缓存）。
+//! 本模块**自己不算行号** —— 算行号要对齐 CRLF、裸 CR、末行无行尾三条判据，那是
+//! `core` 的定义（P3 有整套单测）。这里再写一份就是「同一件事有两个定义」。
+
+use projectdocs_text::width::{char_width, tab_advance};
+
+/// 一次「按行读」最多读多少字节。
+///
+/// 64 KiB 与首屏同一个口径（`FIRST_SCREEN_READ_BYTES`）。光标只要**一行**，而
+/// 64 KiB 已能装下 819 行平均 80 字节的内容 —— 再多的部分对「这一行从哪开始、
+/// 光标在第几列」毫无帮助。上界存在的意义不是「够用」，而是让「读多少」有一个
+/// 写死的数字，从而可以被基准断言（`benches/keystroke` 的
+/// `bytes_read_per_key_p50 <= 128 KiB`）。
+///
+/// 真正把它变成**硬上界**的地方是 `editor::DocSource::read`：它把调用方要的长度
+/// 硬钳到 [`ROW_READ`]。本模块的 [`TextSource::row_at`] 只是**也**钳一次
+/// （双重保护，代价是一次 `min`）。
+pub const ROW_READ: u32 = 64 * 1024;
+
+// ── 字节 ↔ 字符 ──────────────────────────────────────────────────────────
+
+/// 一行字节里的字符序列，**带每个字符的行内字节偏移**。
+///
+/// 非法 UTF-8 用一个 U+FFFD 顶替并**只吃一个字节**（与 `text::width::next_char`
+/// 的「内容非法只吃 1 字节」一致），因此偏移始终单调前进，不会死循环、不会 panic。
+///
+/// 单独一个函数而不是每处内联：`Row` 的六个换算必须用**同一套**字符切分，否则
+/// 「列数」与「列→偏移」会各自认为这一行有不同数量的字符 —— 那正是光标画歪的经典成因。
+fn chars_with_offsets(bytes: &[u8]) -> Vec<(usize, char)> {
+    let mut out = Vec::with_capacity(bytes.len().min(4096));
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let need = match b {
+            0x00..=0x7F => 1,
+            0xC2..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF4 => 4,
+            _ => 0, // 0x80..=0xC1 / 0xF5..：续字节或非法首字节
+        };
+        if need == 1 {
+            out.push((i, b as char));
+            i += 1;
+            continue;
+        }
+        if need > 1 && i + need <= bytes.len() {
+            if let Ok(s) = std::str::from_utf8(&bytes[i..i + need]) {
+                if let Some(ch) = s.chars().next() {
+                    out.push((i, ch));
+                    i += need;
+                    continue;
+                }
+            }
+        }
+        out.push((i, '\u{FFFD}'));
+        i += 1;
+    }
+    out
+}
+
+/// 一个字符占的屏幕列数（Tab 按当前列推进到下一个 4 列制表位）。
+fn advance_of(ch: char, screen_col: u32) -> u32 {
+    if ch == '\t' {
+        tab_advance(screen_col) - screen_col
+    } else {
+        u32::from(char_width(ch))
+    }
+}
+
+// ── 一行 ────────────────────────────────────────────────────────────────
+
+/// 一行在光标路径上的形态。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Row {
+    /// 行首的字节偏移（`None` = 行号越界）。
+    pub start: Option<u64>,
+    /// 行尾的字节数（0 / 1 / 2）。
+    ///
+    /// **它是「行长」的一部分但不占列**：`End`/`→` 必须能停在行尾之后
+    /// （下一个行首），而列数不该把它算进去。
+    pub eol_len: u32,
+    /// 这一行延伸到文件尾（后面没有行尾）。
+    pub eof: bool,
+    /// 行内容（不含行尾，且不超过 [`ROW_READ`]）。
+    pub text: Vec<u8>,
+}
+
+impl Row {
+    /// 屏幕列数（与排版层同一套 `char_width` / `tab_advance`，不是另写的近似）。
+    #[cfg(test)]
+    pub fn columns(&self) -> u32 {
+        let mut col = 0u32;
+        for (_, ch) in chars_with_offsets(&self.text) {
+            col += advance_of(ch, col);
+        }
+        col
+    }
+
+    /// 行内字节偏移 → 屏幕列（`rel` 越界时按行尾算）。
+    pub fn column_of_rel(&self, rel: u32) -> u32 {
+        let mut col = 0u32;
+        for (off, ch) in chars_with_offsets(&self.text) {
+            if off >= rel as usize {
+                break;
+            }
+            col += advance_of(ch, col);
+        }
+        col
+    }
+
+    /// 屏幕列 → 行内字节偏移。
+    ///
+    /// **点在宽字符的哪一半就落到哪一边**：位置 p 落在某个字符的 `[起点, 起点+半宽)`
+    /// 之内 → 落到该字符**起点**；落在 `[起点+半宽, 下一个字符起点)` 之内 → 落到
+    /// 该字符**之后**。这样「点两下同一个像素」永远得到同一个位置，而点在汉字右半边
+    /// 时又符合「我想放在这个字后面」的直觉。
+    ///
+    /// `advance == 0` 的字符（控制符、零宽符）不占任何列，**不参与命中** ——
+    /// 否则光标会把一个看不见的字符当成一格，鼠标点哪里都像是「没动」。
+    pub fn offset_at_column(&self, col: u32) -> u32 {
+        let mut screen = 0u32;
+        for (off, ch) in chars_with_offsets(&self.text) {
+            let adv = advance_of(ch, screen);
+            if adv == 0 {
+                continue;
+            }
+            let next = screen + adv;
+            if col < next {
+                return if col < screen + adv / 2 {
+                    off as u32
+                } else {
+                    (off + ch.len_utf8()) as u32
+                };
+            }
+            screen = next;
+        }
+        self.text.len() as u32
+    }
+
+    /// 行内字节偏移 → 逻辑列（上下移动保列用的那个）。
+    pub fn target_of_rel(&self, rel: u32) -> u32 {
+        let mut t = 0u32;
+        for (off, _) in chars_with_offsets(&self.text) {
+            if off >= rel as usize {
+                break;
+            }
+            t += 1;
+        }
+        t
+    }
+
+    /// 逻辑列 → 行内字节偏移（超出本行字符数时落到行尾 —— **不是行首**）。
+    pub fn rel_of_target(&self, target: u32) -> u32 {
+        let mut off = 0usize;
+        for (i, (o, ch)) in chars_with_offsets(&self.text).into_iter().enumerate() {
+            if i as u32 >= target {
+                break;
+            }
+            off = o + ch.len_utf8();
+        }
+        off as u32
+    }
+
+    /// 逻辑列 → 屏幕列。
+    #[cfg(test)]
+    pub fn column_of_target(&self, target: u32) -> u32 {
+        self.column_of_rel(self.rel_of_target(target))
+    }
+
+    /// 行内容的字节长度。
+    pub fn text_len(&self) -> u32 {
+        self.text.len() as u32
+    }
+
+    /// 这一行行尾之后的位置（= 下一个行首；文件尾时 = 文件长度）。
+    pub fn end_after_eol(&self) -> u64 {
+        self.start.unwrap_or(0) + self.text_len() as u64 + u64::from(self.eol_len)
+    }
+
+    /// 行内容的最后一个字节位置（`End` 的落点）。
+    pub fn end_of_text(&self) -> u64 {
+        self.start.unwrap_or(0) + self.text_len() as u64
+    }
+}
+
+/// 从行首偏移 + 一窗字节构造 [`Row`]（只取这一窗里的**第一行**）。
+fn row_from(start: u64, bytes: &[u8], doc_len: u64) -> Row {
+    let mut end = bytes.len();
+    let mut eol_len = 0u32;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\n' {
+            end = i;
+            eol_len = 1;
+            break;
+        }
+        if b == b'\r' {
+            end = i;
+            eol_len = if bytes.get(i + 1) == Some(&b'\n') { 2 } else { 1 };
+            break;
+        }
+    }
+    // 「读到文件尾」= 这一窗没有覆盖到行尾之外还有内容。
+    let window_covers_rest = start + bytes.len() as u64 >= doc_len;
+    let eof = eol_len == 0 && window_covers_rest;
+    Row {
+        start: Some(start),
+        eol_len,
+        eof,
+        text: bytes[..end].to_vec(),
+    }
+}
+
+// ── 字节来源 ────────────────────────────────────────────────────────────
+
+/// 光标一次要读的字节来源（由 `editor::DocSource` 用 `Document` 实现）。
+///
+/// 这五个方法就是光标路径的**全部**数据需求：多一个都不行 —— 每多一个方法，
+/// 就多一处「有人顺手在这里扫全文」的机会。
+pub trait TextSource {
+    /// 文档字节数。
+    fn len(&self) -> u64;
+    /// 字节偏移 → 行号（0 基）。
+    fn line_of(&mut self, offset: u64) -> Option<u64>;
+    /// 行号（0 基）→ 行首字节偏移。
+    fn line_start(&mut self, line: u64) -> Option<u64>;
+    /// 读 `[offset, offset + want)`；**实现方负责钳到 [`ROW_READ`]**。
+    fn read(&mut self, offset: u64, want: u32) -> Vec<u8>;
+    /// 文档总行数。
+    fn total_lines(&mut self) -> u64;
+
+    /// 这一行的内容（**最多读一窗**）。
+    fn row_at(&mut self, line: u64) -> Row {
+        let Some(start) = self.line_start(line) else {
+            return Row::default();
+        };
+        let doc_len = self.len();
+        let want = doc_len.saturating_sub(start).min(u64::from(ROW_READ)) as u32;
+        let bytes = self.read(start, want);
+        row_from(start, &bytes, doc_len)
+    }
+}
+
+// ── 光标 ────────────────────────────────────────────────────────────────
+
+/// 一次移动的语义（`app.rs` 把按键翻译成它）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Motion {
+    /// 左移一个字符（跨行回到上一行行尾）。
+    CharLeft,
+    /// 右移一个字符（跨行进入下一行行首）。
+    CharRight,
+    /// 上移一行（**保列**）。
+    LineUp,
+    /// 下移一行（**保列**）。
+    LineDown,
+    /// 到上一个词首（`Ctrl+←`）。
+    WordLeft,
+    /// 到下一个词首（`Ctrl+→`）。
+    WordRight,
+    /// 行首。
+    LineStart,
+    /// 行尾。
+    LineEnd,
+    /// 文档首。
+    DocStart,
+    /// 文档末。
+    DocEnd,
+    /// 上一屏（**等价于 N 次** [`Motion::LineUp`]，见 [`motion_sequence`]）。
+    PageUp,
+    /// 下一屏。
+    PageDown,
+}
+
+/// 选区语义：移动还是扩选（`Shift` 按住）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Select {
+    /// 收拢选区（`anchor` 跟着 `head` 走）。
+    Move,
+    /// 保持 `anchor`，只动 `head`。
+    Extend,
+}
+
+/// 鼠标一次动作的粒度（由 `app.rs` 数点击次数决定）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Granularity {
+    /// 单个字符（单击 / 拖动）。
+    Char,
+    /// 一个词（双击）。
+    Word,
+    /// 整行含行尾（三击）。
+    Line,
+}
+
+/// 光标：`anchor` 是不动的那一头，`head` 是会动的那一头。
+///
+/// # 为什么是「两个偏移」而不是「一个偏移 + 一个可选的选区」
+///
+/// 「选区」在编辑器里就是 `head != anchor`，没有别的状态。把「有没有选区」单独存
+/// 一个布尔值，就必然出现「布尔说没有、两个偏移却不相等」的时刻 —— 那类 bug 全部
+/// 集中在「选区被清空」的几条路径上。这里让不变量变成
+/// **有选区 ⟺ `head != anchor`**，没有第二处可以出错。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Caret {
+    /// 不动的那一头（字节偏移）。
+    pub anchor: u64,
+    /// 会动的那一头（字节偏移）—— 光标画在这里。
+    pub head: u64,
+    /// **保列**用的目标逻辑列。`None` = 下一次上下移动时取当前行的列。
+    ///
+    /// 为什么要有它：连续按 5 次 `↓` 穿过一条只有 3 个字符的行时，若每次都按
+    /// 「当前列」算，光标会被那条短行永久「吃掉」列数。保留目标列之后，上下移动
+    /// 只受目标列与目标行长两者影响 —— 与所有主流编辑器一致。
+    pub goal: Option<u32>,
+}
+
+impl Caret {
+    /// 新光标（在 `offset` 处，无选区）。
+    pub const fn at(offset: u64) -> Self {
+        Self {
+            anchor: offset,
+            head: offset,
+            goal: None,
+        }
+    }
+
+    /// 有选区吗（不变量：⟺ 两头不等）。
+    pub const fn has_selection(&self) -> bool {
+        self.anchor != self.head
+    }
+
+    /// 选区最小偏移。
+    pub const fn start(&self) -> u64 {
+        if self.anchor < self.head {
+            self.anchor
+        } else {
+            self.head
+        }
+    }
+
+    /// 选区最大偏移。
+    pub const fn end(&self) -> u64 {
+        if self.anchor < self.head {
+            self.head
+        } else {
+            self.anchor
+        }
+    }
+
+    /// 选区覆盖的字节数。
+    pub const fn selection_len(&self) -> u64 {
+        self.end() - self.start()
+    }
+
+    /// 把两头都夹进 `[0, len]`。
+    ///
+    /// 为什么必须有：编辑之后文档可能变短，旧偏移越界；`Document::insert` 会自己钳
+    /// 偏移，但那会让「`head` 说在这里、实际插在别处」—— 于是下一次移动从头开始漂。
+    pub fn clamp(&mut self, len: u64) {
+        self.anchor = self.anchor.min(len);
+        self.head = self.head.min(len);
+    }
+
+    /// 选区样式（只按 `head` 与 `anchor` 的顺序推断）。
+    pub fn selection(&self) -> Option<(u64, u64)> {
+        self.has_selection().then(|| (self.start(), self.end()))
+    }
+}
+
+/// 一次移动：`caret` → 新 `caret`。
+///
+/// # 为什么这个函数不拆成十二条
+///
+/// 十二条 `Motion` 里有九条共享同一件事：**先确定目标行、再按整行定位、最后夹进
+/// 文档尾部的一个合法位置**。拆成十二个小函数会让那九份「行尾特殊处理」各自漂移，
+/// 而它们正是历史上最容易错的几行（末行无行尾、CRLF 占 2 字节、
+/// `offset_of_line` 对最后一行之后返回越界偏移）。
+///
+/// `PageUp/PageDown` **不在这里自己算行数**：`caret` 不知道窗口多大，
+/// 由调用方先经 [`motion_sequence`] 展开成 N 次 `LineUp/LineDown`。
+pub fn move_caret(src: &mut dyn TextSource, caret: Caret, motion: Motion, select: Select) -> Caret {
+    let len = src.len();
+    let mut c = caret;
+    c.clamp(len);
+
+    // 这两个是**唯一**不需要「这是第几行」的移动。
+    if motion == Motion::DocStart {
+        return write_head(c, 0, select);
+    }
+    if motion == Motion::DocEnd {
+        return write_head(c, len, select);
+    }
+
+    let head = c.head;
+    let Some(line) = src.line_of(head) else {
+        // 读不出行号（I/O 失败）：不猜，保持原样。宁可光标不动，也不要跳到一个错位置。
+        return c;
+    };
+    let total = src.total_lines().max(1);
+    let row = src.row_at(line);
+    let rel = head.saturating_sub(row.start.unwrap_or(head)) as u32;
+
+    // 上下移动的第一件事：确定「保列」的目标列。已有 `goal` 就沿用（连续上下移动），
+    // 否则取当前行的逻辑列（第一次上下移动）。
+    let goal = c.goal.unwrap_or_else(|| row.target_of_rel(rel));
+    let vertical = matches!(
+        motion,
+        Motion::LineUp | Motion::LineDown | Motion::PageUp | Motion::PageDown
+    );
+
+    let out = match motion {
+        Motion::CharLeft => write_head(c, char_left(src, &row, head, line), select),
+        Motion::CharRight => write_head(c, next_char(src, &row, head, line, total), select),
+        Motion::LineStart => write_head(c, row.start.unwrap_or(head), select),
+        Motion::LineEnd => write_head(c, row.end_of_text().min(len), select),
+        Motion::WordLeft => write_head(c, word_left(src, &row, head, line), select),
+        Motion::WordRight => write_head(c, word_right(src, &row, head, line, total), select),
+        Motion::LineUp | Motion::LineDown => {
+            let delta: i64 = if motion == Motion::LineUp { -1 } else { 1 };
+            let target = match offset_in_adjacent_line(src, line, delta, goal) {
+                Some(off) => off,
+                None => {
+                    // 已在第一行/最后一行：退化成「到行首/行尾」（与主流编辑器一致）。
+                    if delta < 0 {
+                        row.start.unwrap_or(head)
+                    } else {
+                        row.end_of_text().min(len)
+                    }
+                }
+            };
+            write_head(c, target, select)
+        }
+        Motion::PageUp | Motion::PageDown => {
+            // 独立调用（没经 `motion_sequence`）：按一行处理，**不假装知道一屏几行**。
+            let delta: i64 = if motion == Motion::PageUp { -1 } else { 1 };
+            let target = offset_in_adjacent_line(src, line, delta, goal)
+                .unwrap_or(row.end_of_text().min(len));
+            write_head(c, target, select)
+        }
+        Motion::DocStart | Motion::DocEnd => unreachable!("已在上面提前返回"),
+    };
+    // 目标列只在**纵向移动**里保留：左右移动与 Home/End 之后，下一次上下移动
+    // 应当从「新的这一列」起算，否则光标会莫名其妙地跳回上一次的列。
+    Caret {
+        goal: if vertical { Some(goal) } else { None },
+        ..out
+    }
+}
+
+/// 移动的收尾：写 `head`，按 `Select` 决定 `anchor`。
+fn write_head(mut c: Caret, target: u64, select: Select) -> Caret {
+    c.head = target;
+    if select == Select::Move {
+        c.anchor = target;
+    }
+    c.goal = None;
+    c
+}
+
+/// 目标行 + 逻辑列 → 字节偏移（**保列的核心**）。
+///
+/// 目标行比目标列还短时落到**行尾**，不是行首 —— 这是需求点名的语义。
+/// `None` = 目标行不存在（已经越过文档首尾）。
+fn offset_in_adjacent_line(
+    src: &mut dyn TextSource,
+    line: u64,
+    delta: i64,
+    goal: u32,
+) -> Option<u64> {
+    let total = src.total_lines().max(1);
+    let target_line = if delta < 0 {
+        line.checked_sub(delta.unsigned_abs())?
+    } else {
+        let l = line.checked_add(delta as u64)?;
+        if l >= total {
+            return None;
+        }
+        l
+    };
+    let row = src.row_at(target_line);
+    let start = row.start?;
+    Some(start + u64::from(row.rel_of_target(goal)))
+}
+
+/// 行内左移一个字符（回退到前一个字符边界）。
+///
+/// 跨行落在**上一行行内容的最后一个字节**（不含行尾）：让光标落在 CRLF 里是一个
+/// 「写在文件里、用户看不见」的位置，那种位置会让「按 End 再按 →」看起来毫无反应。
+fn prev_char(row: &Row, head: u64) -> u64 {
+    let start = row.start.unwrap_or(head);
+    if head <= start {
+        return start;
+    }
+    let rel = (head - start) as u32;
+    // 「光标左边那个字符」= 起点严格小于 `rel` 的**最后一个**字符的起点。
+    //
+    // # 这里不能用 `off >= rel { break }`
+    //
+    // `off` 是**字符的起点**。`off == rel` 的那个字符就是「光标所在位置的那个
+    // 字符」，它的起点不是「左边那个字符的起点」。曾经的实现写成
+    // `if off >= rel { break }` → `prev` 落在 `off == rel` 时仍停在前一个，
+    // 看起来对；但把 `off == rel` 当成「已经越过」就会一路退到 `rel` 本身，
+    // 于是「连按退格只生效一次」——P4b 的
+    // `deleting_several_times_in_a_row_is_one_undo_unit` 抓到的就是这个。
+    let mut prev = 0u32;
+    for (off, _ch) in chars_with_offsets(&row.text) {
+        let o = off as u32;
+        if o >= rel {
+            break;
+        }
+        prev = o;
+    }
+    start + u64::from(prev)
+}
+
+/// 左移一个字符（跨行回到上一行行尾；已在文档首时返回 `head` 本身）。
+///
+/// # `line` 与「`head` 在行首」的两个来源
+///
+/// `head == row.start` 有两种情况：**在行首**（跨行），或**文档为空**（`start` 与
+/// `head` 都是 0，没有上一行可去）。第一种要跨行，第二种必须原地不动 ——
+/// 判据用 `line > 0`，所以空文档（`total_lines == 0`）那条路不会误判。
+/// 这个区分写在这里，因为它是「按 ← 时光标莫名跳走」的唯一来源。
+fn char_left(src: &mut dyn TextSource, row: &Row, head: u64, line: u64) -> u64 {
+    let start = row.start.unwrap_or(head);
+    if head > start {
+        return prev_char(row, head);
+    }
+    if line == 0 {
+        return head;
+    }
+    let prev = src.row_at(line - 1);
+    prev.end_of_text()
+}
+
+/// 右移一个字符（跨行进入下一行行首 —— **跳过行尾字节**）。
+fn next_char(src: &mut dyn TextSource, row: &Row, head: u64, line: u64, total: u64) -> u64 {
+    let start = row.start.unwrap_or(head);
+    let rel = (head - start) as u32;
+    if (rel as usize) < row.text.len() {
+        for (off, ch) in chars_with_offsets(&row.text) {
+            if off >= rel as usize {
+                return start + (off + ch.len_utf8()) as u64;
+            }
+        }
+        return start + u64::from(rel);
+    }
+    if row.eof || line + 1 >= total {
+        return head;
+    }
+    let _ = src;
+    row.end_after_eol()
+}
+
+/// 「词」的字符判定：字母数字与下划线算词内，其余（含 CJK）各自成词。
+///
+/// # 为什么 CJK 不按词跳
+///
+/// 中文没有空格分词。`Ctrl+→` 若按「连续非空白」算，在一条中文句子上会一次跳到
+/// 句末 —— 那等于什么都没做。把每个汉字当作一个词，`Ctrl+→` 就退化成「跳一个字」，
+/// 与 VS Code 在中文上的实际观感一致（它靠 ICU 分词，本阶段不引 ICU）。
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+/// 到上一个词首。
+fn word_left(src: &mut dyn TextSource, row: &Row, head: u64, line: u64) -> u64 {
+    let start = row.start.unwrap_or(head);
+    if head <= start {
+        if line == 0 {
+            return head;
+        }
+        let prev = src.row_at(line - 1);
+        return prev.end_of_text();
+    }
+    // 先退一格（跳过 `head` 左边那个字符自己的位置），再从那里往回找词首。
+    // 不先退这一格的话，「从词中间按 Ctrl+←」会原地不动（当前位置本身就是一个边界）。
+    let at = prev_char(row, head);
+    let at_rel = (at - start) as u32;
+    let chars = chars_with_offsets(&row.text);
+    // 目标：≤ `at_rel` 的最右一个「词首」。
+    //
+    // # 为什么「行尾」也算一个词首
+    //
+    // `at_rel == 行内容长度`（光标在行尾按 `Ctrl+←`）时没有任何字符的起点等于它。
+    // 若只扫「起点 ≤ at_rel」的字符，`中文测试|` 会一路扫到第一个汉字就停不下
+    // （相邻汉字词性相同，永远不构成边界），于是 `Ctrl+←` 直接跳到行首 ——
+    // `word_moves_treat_each_cjk_character_as_a_word` 抓到的就是这个。
+    // 把「行尾」显式当成一个边界即可：落点是行尾之前那个字符的起点。
+    let mut best = if at_rel >= row.text_len() {
+        // 行尾：最后一个字符的起点（空行则 0）。
+        chars.last().map(|&(o, _)| o as u32).unwrap_or(0)
+    } else {
+        0
+    };
+    for i in 0..chars.len() {
+        let p = chars[i].0 as u32;
+        if p > at_rel {
+            break;
+        }
+        let cur = is_word_char(chars[i].1);
+        let prev_kind = if i == 0 {
+            !cur // 行首永远是一个边界
+        } else {
+            is_word_char(chars[i - 1].1)
+        };
+        if cur != prev_kind {
+            best = p;
+        }
+    }
+    start + u64::from(best)
+}
+
+/// 到下一个词首。
+///
+/// # 两条 canon（都来自被单测抓到的 bug）
+///
+/// 1. **必须真的往前走一格**。若只找「`rel` 处及之后的第一个词边界」，那么在词首按
+///    `Ctrl+→` 会原地不动（当前位置本身就是一个边界）。
+/// 2. **「走一格」是「跳过 `rel` 所在的那个字符」**，不是「跳到下一个字符」。
+///    后者会让 `Ctrl+→` 一次吃两个字符 —— 在「一个汉字一个词」的行上，表现为
+///    `中文测试` 按一次就跑到行尾（`word_moves_treat_each_cjk_character_as_a_word`
+///    钉住了这一条）。
+fn word_right(src: &mut dyn TextSource, row: &Row, head: u64, line: u64, total: u64) -> u64 {
+    let start = row.start.unwrap_or(head);
+    let rel = (head - start) as u32;
+    let chars = chars_with_offsets(&row.text);
+    // 第 1 步：找到 `rel` 所在的那个字符，并把光标挪到它**之后**。
+    let Some(at) = chars.iter().position(|&(o, _)| o as u32 >= rel) else {
+        // 已在行尾：跨行。
+        if row.eof || line + 1 >= total {
+            return row.end_of_text();
+        }
+        return row.end_after_eol();
+    };
+    let after = chars[at].0 as u32 + chars[at].1.len_utf8() as u32;
+    // 第 2 步：从 `after` 起找第一个「词性变了」的边界。
+    for i in at + 1..chars.len() {
+        let p = chars[i].0 as u32;
+        if is_word_char(chars[i].1) != is_word_char(chars[i - 1].1) {
+            return start + u64::from(p);
+        }
+    }
+    let _ = src;
+    start + u64::from(after).max(u64::from(rel))
+}
+
+// ── 网格（视口内）──────────────────────────────────────────────────────
+
+/// 光标所在的视口网格：顶行 + 一屏几行 + 一屏几列。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Grid {
+    /// 视口顶行的行号（0 基）。
+    pub top_line: u64,
+    /// 一屏几行。
+    pub page_rows: usize,
+    /// 一屏几列（排版宽度）。
+    pub columns: u32,
+}
+
+impl Default for Grid {
+    fn default() -> Self {
+        Self {
+            top_line: 0,
+            page_rows: 1,
+            columns: 400,
+        }
+    }
+}
+
+impl Grid {
+    /// 视口能显示的行数（至少 1）。
+    pub fn rows(&self) -> u64 {
+        self.page_rows.max(1) as u64
+    }
+
+    /// 某行相对视口顶行的行号（`None` = 不在视口里）。
+    pub fn row_in_view(&self, line: u64) -> Option<usize> {
+        let rel = line.checked_sub(self.top_line)?;
+        (rel < self.rows()).then_some(rel as usize)
+    }
+
+    /// 视口最后一行（含）。
+    pub fn last_line(&self) -> u64 {
+        self.top_line.saturating_add(self.rows() - 1)
+    }
+
+    /// 让 `line` 可见所需的新 `top_line`（已可见时 `None`，**不产生任何滚动**）。
+    ///
+    /// 只滚「刚好够」：光标移到视口外一行时把它滚到视口边缘，而不是居中 ——
+    /// 居中会让每次越界移动都跳一大截。`scrolloff` 余量属于 P5 的选项。
+    pub fn scroll_for(&self, line: u64) -> Option<u64> {
+        if line < self.top_line {
+            return Some(line);
+        }
+        if line > self.last_line() {
+            return Some(line.saturating_sub(self.rows() - 1));
+        }
+        None
+    }
+
+    /// 鼠标 y（相对正文区顶，像素）→ 行号。
+    ///
+    /// `y` 与 `line_height` 都是**物理像素**；`y < 0`（点在正文区上方）夹到顶行。
+    /// 超出视口底部的 `y` 夹到最后一行 —— 拖动选择时鼠标跑到窗口外是常事，
+    /// 那时「什么都不做」比「跳到文件末尾」更糟。
+    pub fn line_at_y(&self, y: i32, line_height: i32) -> u64 {
+        if line_height <= 0 {
+            return self.top_line;
+        }
+        let rel = (y.max(0) / line_height) as u64;
+        self.top_line.saturating_add(rel.min(self.rows() - 1))
+    }
+
+    /// 鼠标 x（相对正文**文字左缘**，像素）→ 屏幕列。
+    pub fn column_at_x(&self, x: i32, char_width: i32) -> u32 {
+        if char_width <= 0 || x <= 0 {
+            return 0;
+        }
+        ((x / char_width) as u32).min(self.columns)
+    }
+
+    /// 屏幕列 → 像素 x（相对正文文字左缘）。
+    pub fn x_of_column(&self, col: u32, char_width: i32) -> i32 {
+        (col.min(self.columns) as i32).saturating_mul(char_width.max(1))
+    }
+}
+
+// ── 鼠标命中 ────────────────────────────────────────────────────────────
+
+/// 鼠标命中：像素 (x, y) → 光标，并按 `granularity` 扩展成词/行选区。
+///
+/// `x` 与 `y` 都必须是**已经扣掉正文左上内边距**的量（`app.rs` 从 `FrameStats` 拿到
+/// 行高/字宽/行号槽宽之后扣）。`caret` 这一层不碰 GDI，所以它不知道内边距。
+pub fn hit_test(
+    src: &mut dyn TextSource,
+    grid: &Grid,
+    x: i32,
+    y: i32,
+    char_width: i32,
+    line_height: i32,
+    granularity: Granularity,
+) -> Caret {
+    let line = grid.line_at_y(y, line_height);
+    let col = grid.column_at_x(x, char_width);
+    let row = src.row_at(line);
+    let Some(start) = row.start else {
+        return Caret::at(0);
+    };
+    let rel = row.offset_at_column(col);
+    match granularity {
+        Granularity::Char => Caret::at(start + u64::from(rel)),
+        Granularity::Word => {
+            let (a, b) = word_span(&row, rel);
+            Caret {
+                anchor: start + u64::from(a),
+                head: start + u64::from(b),
+                goal: None,
+            }
+        }
+        Granularity::Line => Caret {
+            anchor: start,
+            // 三击选整行**含行尾**：否则 Ctrl+X 剪掉一整行之后会留下一串空行，
+            // 而用户三击之后期望的是「这一行没了」。
+            head: row.end_after_eol(),
+            goal: None,
+        },
+    }
+}
+
+/// 一个词在行内的字节范围 `(起, 止)`（双击用）。双击空白时选**一整段空白**。
+fn word_span(row: &Row, rel: u32) -> (u32, u32) {
+    let chars = chars_with_offsets(&row.text);
+    if chars.is_empty() {
+        return (0, 0);
+    }
+    // 找 `rel` 落在哪个字符上：左边界取它自己，右边界取前一个。
+    let mut idx = 0usize;
+    for (i, (off, _)) in chars.iter().enumerate() {
+        if *off as u32 <= rel {
+            idx = i;
+        } else {
+            break;
+        }
+    }
+    let kind = is_word_char(chars[idx].1);
+    let mut lo = idx;
+    while lo > 0 && is_word_char(chars[lo - 1].1) == kind {
+        lo -= 1;
+    }
+    let mut hi = idx;
+    while hi + 1 < chars.len() && is_word_char(chars[hi + 1].1) == kind {
+        hi += 1;
+    }
+    let a = chars[lo].0 as u32;
+    let b = (chars[hi].0 + chars[hi].1.len_utf8()) as u32;
+    (a, b)
+}
+
+// ── 输出：像素矩形 ──────────────────────────────────────────────────────
+
+/// 光标矩形，**相对正文区左上角**：`(x, y, 宽, 高)`。
+///
+/// 这是「字节 → 像素」那条链的最后一环。返回 `None` 表示光标不在视口里
+/// （正常情况下 `app.rs` 会先滚动到可见，走到 `None` 意味着那一帧不用画光标）。
+#[allow(clippy::type_complexity)]
+pub fn caret_rect(
+    src: &mut dyn TextSource,
+    grid: &Grid,
+    offset: u64,
+    char_width: i32,
+    line_height: i32,
+) -> Option<(i32, i32, i32, i32)> {
+    let line = src.line_of(offset)?;
+    let rel_row = grid.row_in_view(line)? as i32;
+    let row = src.row_at(line);
+    let rel = offset.saturating_sub(row.start.unwrap_or(offset)) as u32;
+    let col = row.column_of_rel(rel);
+    let lh = line_height.max(1);
+    let cw = char_width.max(1);
+    Some((
+        grid.x_of_column(col, cw),
+        rel_row.saturating_mul(lh),
+        // 光标 = 2 px 竖条（96 DPI 口径），按字宽等比缩放：200% 下 4 px。
+        (cw / 4).max(2),
+        lh,
+    ))
+}
+
+/// 选区在视口里占的每一行：`(相对行号, 起屏幕列, 止屏幕列)`。
+///
+/// 只返回**可见**的行，所以一条 5 万行的选区也只产出一屏矩形。
+pub fn selection_rows(
+    src: &mut dyn TextSource,
+    grid: &Grid,
+    start: u64,
+    end: u64,
+) -> Vec<(u32, u32, u32)> {
+    let mut out = Vec::new();
+    if start >= end {
+        return out;
+    }
+    let (Some(first), Some(last)) = (src.line_of(start), src.line_of(end)) else {
+        return out;
+    };
+    // 选区终点恰在某个行首时，那一行**不**高亮（语义是「选到上一行末尾」）。
+    let last = match src.line_start(last) {
+        Some(s) if s == end && last > first => last - 1,
+        _ => last,
+    };
+    let lo = first.max(grid.top_line);
+    let hi = last.min(grid.last_line());
+    if lo > hi {
+        return out;
+    }
+    for line in lo..=hi {
+        let Some(rel_row) = grid.row_in_view(line) else {
+            break;
+        };
+        let row = src.row_at(line);
+        let Some(rs) = row.start else {
+            continue;
+        };
+        let a = start.saturating_sub(rs) as u32;
+        let b = end.min(row.end_after_eol()).saturating_sub(rs) as u32;
+        let mut x0 = row.column_of_rel(a);
+        let mut x1 = row.column_of_rel(b);
+        if x0 > x1 {
+            std::mem::swap(&mut x0, &mut x1);
+        }
+        // 裁到视口宽度：超长行在被截断的地方也要有一个能看见的高亮段。
+        out.push((
+            rel_row as u32,
+            x0.min(grid.columns),
+            x1.min(grid.columns),
+        ));
+    }
+    out
+}
+
+/// `PageUp/PageDown` 的展开：N 次「上/下一行」。
+///
+/// 这样「PageDown 保列」与「连按 N 次 ↓」是**同一段代码** —— 不可能一个对一个错。
+/// `caret` 本身不保存「一屏几行」（那是窗口的事，由 `Grid.page_rows` 给）。
+pub fn motion_sequence(motion: Motion, page_rows: usize) -> Vec<Motion> {
+    let n = page_rows.max(1);
+    match motion {
+        Motion::PageUp => vec![Motion::LineUp; n],
+        Motion::PageDown => vec![Motion::LineDown; n],
+        other => vec![other],
+    }
+}
+
+#[cfg(test)]
+mod tests;
+
+
+
+
+
+
+
+
+
+
+

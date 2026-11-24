@@ -58,9 +58,11 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, GetClientRect, PostQuitMessage, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_KEYDOWN,
-    WM_MOUSEWHEEL, WM_PAINT, WM_SIZE, WM_TIMER, WM_VSCROLL,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SIZE, WM_TIMER,
+    WM_VSCROLL,
 };
 
+use crate::caret::TextSource;
 use crate::dirty::DirtyRegion;
 use crate::index_worker::{self, InitialIndex};
 use crate::open;
@@ -458,6 +460,24 @@ struct AppState {
     /// 它必须**独立保存**：滚动时我们只改「行 M」，不能顺手把这个段丢掉 ——
     /// 早期版本正是用一个字段同时装两者，结果显示成「共 5000000 行」。
     total_segment: Option<String>,
+    /// **P4b**：光标矩形的像素位置（相对正文区左上角）：`(x, y, 宽, 高)`。
+    ///
+    /// `None` = 不画（光标不在视口里、或还没有编辑器）。它是
+    /// `caret::caret_rect` 的输出 —— **唯一的**「字节 → 像素」换算点。
+    caret_px: Option<(i32, i32, i32, i32)>,
+    /// **P4b**：选区在可见区里占的每一行 `(相对行号, 起列, 止列)`。
+    selection_rows: Vec<(u32, u32, u32)>,
+    /// **P4b**：状态栏的位置段文字（`行 N, 列 M` 或 `行 N, 列 M · 选中 K 字`）。
+    ///
+    /// 与 `total_segment` 分开存是同一条纪律（P4b 的 `行 N` 不是 `共 N 行`）：
+    /// 编辑只改这一个，绝不碰总行数。
+    position_text: Option<String>,
+    /// **P4b**：一次**被拒绝**的编辑所附的提示（只读文档按 `x` 时必须可见）。
+    ///
+    /// 它替换状态栏的位置段显示，下一次成功的编辑清掉。为什么不开一个新的绘制
+    /// 区域（比如正文区顶部弹一条）：那样要多一种脏区、多一处绘制分支，
+    /// 而状态栏本来就是「当前状态」的正确位置 —— 静默无效才是需求禁止的事。
+    notice: Option<String>,
 }
 
 /// `Ctrl+G` 输入条的状态（极简：只收数字，Enter 确认、Esc 取消）。
@@ -601,6 +621,10 @@ impl AppState {
             page_rows: 1,
             columns: LAYOUT_MAX_COLUMNS,
             total_segment: None,
+            caret_px: None,
+            selection_rows: Vec::new(),
+            position_text: None,
+            notice: None,
         }
     }
 
@@ -664,6 +688,11 @@ pub struct WindowRun {
     pub committed: bool,
     /// **R4**：索引进度定时器。`Some` 时每 60 ms 醒一次；索引完成后置 `None` → `KillTimer`。
     pub index_timer: Option<Timer>,
+    /// **P4b**：正文区的编辑器（光标 + 撤销批次策略）。
+    ///
+    /// `None` = 没有打开文件（或打开失败 / 二进制档），此时按键路径整体不生效。
+    /// 它与 `opened.doc` 是**配对**的：有 doc 才有编辑器，编辑时两份一起可变借出。
+    pub editing: Option<Editing>,
 }
 
 /// 跑一次完整的窗口启动：建窗 →（映射）→ 显示 → 首帧 → 提交。
@@ -818,6 +847,33 @@ pub fn run_window(
     let t1_us = trace.us_at(TRACE_FIRST_FRAME_COMMITTED).unwrap_or(0);
     finalize_t1(hwnd, &opened, t1_us);
 
+    // ── P4b：建编辑器 ────────────────────────────────────────────────
+    //
+    // 光标落在**命令行指定的位置**（`文件:行:列` / `--goto-line`）—— 也就是
+    // 视口顶行的行首。打开失败 / 二进制档不给编辑器（按键路径因此整体不生效，
+    // 而不是「能按键但什么都不会发生」）。
+    let mut opened = opened;
+    let editing = if opened.error.is_none() && opened.doc.is_some() {
+        // 换行风格取自 `conformance.eol`（需求：按文档的换行符风格插入）。
+        // `Mixed` 与 `Lf` 都按 LF 插：混合文件里没有「正确」答案，而 LF 是绝大多数
+        // 文件的风格。`Cr` 只在真的识别成纯 CR 文件时才用。
+        let eol: &'static [u8] = match opened.conformance.as_ref().map(|c| c.eol) {
+            Some(projectdocs_text::eol::Eol::Crlf) => b"\r\n",
+            Some(projectdocs_text::eol::Eol::Cr) => b"\r",
+            _ => b"\n",
+        };
+        let start = {
+            let doc = opened.doc.as_mut().expect("上面刚判断过");
+            doc.offset_of_line(opened.view.top_line()).unwrap_or(0)
+        };
+        Some(Editing {
+            editor: crate::editor::Editor::new(start, eol, readonly),
+            last_reflow_us: 0,
+        })
+    } else {
+        None
+    };
+
     Ok(WindowRun {
         hwnd,
         opened,
@@ -827,6 +883,7 @@ pub fn run_window(
         first_frame,
         committed,
         index_timer: timer,
+        editing,
     })
 }
 
@@ -1160,16 +1217,69 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_CHAR => {
-            // 输入条模式下收字符（数字）；不在输入条模式时一律忽略 ——
-            // R5 不做编辑，正文区的按键没有语义。
+            // **P4b**：正文区现在收可打印字符；输入条模式下收数字。
+            //
+            // 控制字符一律**不在这里**处理（`is_control` 分支为空）：`Enter` /
+            // `Esc` / `Backspace` 走 `WM_KEYDOWN`。中文输入法下 `WM_CHAR` 对这几个键
+            // 的语义不稳（有的 IME 吐 `\r`、有的什么都不吐、有的把 `\x08` 当成
+            // 「删掉一个拼音字母」），按键路径由虚拟键决定、与 IME 无关。
             let ch = (wparam.0 & 0xFFFF) as u16;
             if let Some(c) = char::from_u32(u32::from(ch)) {
                 if c.is_control() {
-                    // Enter / Esc / Backspace 走 `WM_KEYDOWN`：`WM_CHAR` 里的
-                    // `\r` 与 `\x08` 在中文输入法下语义不稳定，统一由按键处理。
-                } else {
+                    // 见上：由 `WM_KEYDOWN` 处理。
+                } else if with_cell(|s| s.state.as_ref().is_some_and(|st| st.prompt.is_some())) {
+                    // 输入条开着：字符进输入条，**绝不**进文档。
                     post_request(ScrollOp::Char(c));
+                } else {
+                    post_request(ScrollOp::TypeChar(c));
                 }
+            }
+            LRESULT(0)
+        }
+        // ── P4b：鼠标定位 / 拖动选词 ──────────────────────────────────────
+        //
+        // 三条消息都只把坐标投邮箱（`wnd_proc` 不做 IO、不碰 `Document`）。
+        //
+        // # `SetCapture` 是拖动选词的**前提**
+        //
+        // 不抓鼠标的话，`WM_MOUSEMOVE` 只在指针位于客户区内时才来 —— 用户往下拖到
+        // 窗口外面（选到屏幕下方的行）就再也收不到消息，选区会卡住不再增长。
+        // `SetCapture` 让所有鼠标消息都转给本窗口，直到 `ReleaseCapture`。
+        //
+        // 配对的 `ReleaseCapture` 在 `WM_LBUTTONUP`；**不能**只在 `WM_MOUSEMOVE`
+        // 里判断键是否松开 —— 松开的那一刻可能正好在客户区外，那条消息收不到。
+        WM_LBUTTONDOWN => {
+            let (x, y) = mouse_xy(lparam);
+            let clicks = click_count();
+            // SAFETY: 抓鼠标只影响本线程的消息路由，无前置条件。
+            unsafe {
+                let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(hwnd);
+            }
+            post_request(ScrollOp::ClickAt {
+                x,
+                y,
+                clicks,
+                drag: false,
+            });
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            // 只在左键按着时算拖动：否则每次移动都会投一个请求、白白重排一屏。
+            if (wparam.0 & 0x0001) != 0 {
+                let (x, y) = mouse_xy(lparam);
+                post_request(ScrollOp::ClickAt {
+                    x,
+                    y,
+                    clicks: 1,
+                    drag: true,
+                });
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            // SAFETY: 与上面的 `SetCapture` 配对。没抓过时调用也无害。
+            unsafe {
+                let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
             }
             LRESULT(0)
         }
@@ -1220,7 +1330,17 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
-/// 窗口过程投给主线程的一次「导航动作」。
+/// 窗口过程投给主线程的一次「动作」。
+///
+/// # 为什么**所有**输入都走这个邮箱（P4b 的纪律）
+///
+/// `wnd_proc` 是裸函数指针，拿不到 `WindowRun`（`Document` / 索引 / 编辑器全在
+/// 那里）。若在窗口过程里直接改文档，就要么再塞一份全局可变状态、要么在
+/// `WM_KEYDOWN` 里做 IO —— 前者会让「谁拥有 Document」彻底模糊，后者会让
+/// 一次按键在窗口过程里读文件（违反 SPEC §7.1 的启动纪律，也让重入变得可能）。
+///
+/// 所以窗口过程**只做三件事**：读键码/鼠标坐标 → 投一个 `ScrollOp` → 返回。
+/// 真正的编辑、重排、失效全部发生在主线程的消息间隙（[`run_op`]）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScrollOp {
     /// 滚动或跳转。
@@ -1235,68 +1355,161 @@ pub enum ScrollOp {
     Confirm,
     /// 输入条模式下按了 Esc（取消）。
     Cancel,
+    /// **P4b**：正文区的一个可打印字符（已经过一次 UTF-16 → `char` 的解码）。
+    ///
+    /// 与 `ScrollOp::Char` 的分工：那个只在输入条模式下由 `run_op` 消费，
+    /// 这个只在正文模式下消费。分成两个变体而不是加一个 `target` 字段，是因为
+    /// 「输入条开着时字符绝不能进文档」这条约束应该在**类型**上可见。
+    TypeChar(char),
+    /// **P4b**：正文区的一个编辑/导航动作（方向键、回车、退格、剪贴板……）。
+    Edit(EditKey),
+    /// **P4b**：鼠标单击/拖动定位到 (x, y)（客户区坐标）。
+    ClickAt {
+        /// 客户区 x。
+        x: i32,
+        /// 客户区 y。
+        y: i32,
+        /// 点击次数（1 = 单击、2 = 双击选词、3 = 三击选行）。
+        clicks: u8,
+        /// 是否是拖动（`WM_MOUSEMOVE` 且左键按着）：拖动只扩选，不改 `anchor`。
+        drag: bool,
+    },
 }
 
-/// 按键 → 导航动作，翻译在这里完成（`WM_KEYDOWN` 里只查表、不干活）。
+/// 正文区的一个编辑/导航动作（由 `WM_KEYDOWN` 的虚拟键翻译而来）。
 ///
-/// # `Ctrl+Home` / `Ctrl+End` 与裸 `Home` / `End` 的区别
+/// 它是 [`crate::caret::Motion`] 与「编辑动作」的并集，因为两者都来自键盘、
+/// 都要走同一条邮箱。分成 `Move` / `Edit` 两类而不是一个长枚举，是因为
+/// `run_op` 对它们的处理完全不同（前者只动光标，后者改文档）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditKey {
+    /// 光标移动（`Motion` + 是否扩选）。
+    Move(crate::caret::Motion, crate::caret::Select),
+    /// 插入换行（按文档风格）。
+    Enter,
+    /// 退格。
+    Backspace,
+    /// `Delete`。
+    Delete,
+    /// 全选。
+    SelectAll,
+    /// 复制。
+    Copy,
+    /// 剪切。
+    Cut,
+    /// 粘贴。
+    Paste,
+    /// 撤销。
+    Undo,
+    /// 重做。
+    Redo,
+    /// 输入一个可打印字符（正文模式）。
+    ///
+    /// 它不是「按键」而是「字符」：字符由 `WM_CHAR` 给、按 UTF-16 解码成 `char`
+    /// 之后走这条路。放在 `EditKey` 里是为了让 `apply_edit` 只有**一个**入口 ——
+    /// 编辑、导航、剪贴板、打字全部经过同一条「改文档 → 提交 → 移动光标 → 重绘」
+    /// 的路径，没有第二条能绕过它。
+    TypeChar(char),
+}
+
+/// 按键 → 正文动作，翻译在这里完成（`WM_KEYDOWN` 里只查表、不干活）。
 ///
-/// | 键 | 语义 | 为什么 |
-/// |---|---|---|
-/// | `Home` / `End` | 跳到**当前视口**的首/末行（滚动一屏） | 与所有编辑器的「行内首尾」不同，这里没有光标，**视口**才是导航单位 |
-/// | `Ctrl+Home` / `Ctrl+End` | 跳到**文件**首/末 | 需求点名要「跳转到末尾」 |
+/// # P4b 起 `Home` / `End` 的含义变了（这是有意的）
 ///
-/// 只读阶段没有光标，所以 `Home` 的常规含义（行首）无处可施；把它解释成
-/// 「视口首行」是这一步唯一自洽的选择，也让 `Ctrl+Home` 有了明确的对照。
-fn key_ops(vk: u16, ctrl: bool, prompt_open: bool) -> Vec<ScrollOp> {
-    use windows::Win32::UI::Input::KeyboardAndMouse;
+/// R5 时没有光标，`Home` / `End` 被解释成「视口首/末行」。有了光标之后，
+/// 它们必须是**行首/行尾** —— 否则用户按 `End` 会想要跳到行尾却滚了一屏。
+/// 原来那个「跳视口首末」的能力没有丢：`Ctrl+↑` / `Ctrl+↓` 是同一件事，
+/// 而 `Ctrl+Home` / `Ctrl+End` 仍然是文档首末（与所有编辑器一致）。
+///
+/// # `WM_CHAR` 只收可打印字符
+///
+/// `Enter` / `Esc` / `Backspace` / `Delete` 一律走 `WM_KEYDOWN`。理由是
+/// 中文输入法下 `WM_CHAR` 对这些键的语义不稳（有的 IME 会吐 `\r`，有的什么都不吐，
+/// 有的把 `\x08` 当成「删掉一个拼音字母」）。按键路径由虚拟键决定，与 IME 无关。
+fn key_ops(vk: u16, ctrl: bool, shift: bool, prompt_open: bool) -> Vec<ScrollOp> {
+    use windows::Win32::UI::Input::KeyboardAndMouse as K;
+    use crate::caret::{Motion, Select};
+
     if prompt_open {
         // 输入条模式下只认三个键；其余一律吞掉（不让它们去滚动正文）。
         return match vk {
-            v if v == KeyboardAndMouse::VK_RETURN.0 => vec![ScrollOp::Confirm],
-            v if v == KeyboardAndMouse::VK_ESCAPE.0 => vec![ScrollOp::Cancel],
-            v if v == KeyboardAndMouse::VK_BACK.0 => vec![ScrollOp::Backspace],
+            v if v == K::VK_RETURN.0 => vec![ScrollOp::Confirm],
+            v if v == K::VK_ESCAPE.0 => vec![ScrollOp::Cancel],
+            v if v == K::VK_BACK.0 => vec![ScrollOp::Backspace],
             _ => Vec::new(),
         };
     }
-    use crate::scroll::ScrollRequest as R;
+
+    let sel = if shift { Select::Extend } else { Select::Move };
     let mut out = Vec::with_capacity(1);
+
     if ctrl {
+        // `Ctrl+Shift+Home/End` 之类按「扩选」处理：先看 `Ctrl` 组，再用 `sel`。
         match vk {
-            v if v == KeyboardAndMouse::VK_END.0 => out.push(ScrollOp::Scroll(R::ToEnd)),
-            v if v == KeyboardAndMouse::VK_HOME.0 => out.push(ScrollOp::Scroll(R::ToLine(0))),
-            v if v == KeyboardAndMouse::VK_G.0 => out.push(ScrollOp::OpenPrompt),
+            v if v == K::VK_HOME.0 => out.push(ScrollOp::Edit(EditKey::Move(Motion::DocStart, sel))),
+            v if v == K::VK_END.0 => out.push(ScrollOp::Edit(EditKey::Move(Motion::DocEnd, sel))),
+            v if v == K::VK_G.0 => out.push(ScrollOp::OpenPrompt),
+            v if v == K::VK_A.0 => out.push(ScrollOp::Edit(EditKey::SelectAll)),
+            v if v == K::VK_C.0 => out.push(ScrollOp::Edit(EditKey::Copy)),
+            v if v == K::VK_X.0 => out.push(ScrollOp::Edit(EditKey::Cut)),
+            v if v == K::VK_V.0 => out.push(ScrollOp::Edit(EditKey::Paste)),
+            v if v == K::VK_Z.0 => out.push(ScrollOp::Edit(EditKey::Undo)),
+            v if v == K::VK_Y.0 => out.push(ScrollOp::Edit(EditKey::Redo)),
+            // `Ctrl+↑/↓`：**视口**首/末（R5 的 Home/End 语义搬到这里）。
+            v if v == K::VK_UP.0 => out.push(ScrollOp::Scroll(crate::scroll::ScrollRequest::Page(
+                -crate::scroll::MAX_PAGE_STEP,
+            ))),
+            v if v == K::VK_DOWN.0 => out.push(ScrollOp::Scroll(crate::scroll::ScrollRequest::Page(
+                crate::scroll::MAX_PAGE_STEP,
+            ))),
+            v if v == K::VK_LEFT.0 => out.push(ScrollOp::Edit(EditKey::Move(Motion::WordLeft, sel))),
+            v if v == K::VK_RIGHT.0 => {
+                out.push(ScrollOp::Edit(EditKey::Move(Motion::WordRight, sel)))
+            }
             _ => {}
         }
         return out;
     }
+
     match vk {
-        v if v == KeyboardAndMouse::VK_UP.0 => out.push(ScrollOp::Scroll(R::Lines(-1))),
-        v if v == KeyboardAndMouse::VK_DOWN.0 => out.push(ScrollOp::Scroll(R::Lines(1))),
-        v if v == KeyboardAndMouse::VK_PRIOR.0 => out.push(ScrollOp::Scroll(R::Page(-1))),
-        v if v == KeyboardAndMouse::VK_NEXT.0 => out.push(ScrollOp::Scroll(R::Page(1))),
-        // 裸 Home / End：视口首/末（见本函数文档的对照表）。
-        v if v == KeyboardAndMouse::VK_HOME.0 => out.push(ScrollOp::Scroll(R::Page(-1_000))),
-        v if v == KeyboardAndMouse::VK_END.0 => out.push(ScrollOp::Scroll(R::Page(1_000))),
+        v if v == K::VK_UP.0 => out.push(ScrollOp::Edit(EditKey::Move(Motion::LineUp, sel))),
+        v if v == K::VK_DOWN.0 => out.push(ScrollOp::Edit(EditKey::Move(Motion::LineDown, sel))),
+        v if v == K::VK_LEFT.0 => out.push(ScrollOp::Edit(EditKey::Move(Motion::CharLeft, sel))),
+        v if v == K::VK_RIGHT.0 => out.push(ScrollOp::Edit(EditKey::Move(Motion::CharRight, sel))),
+        v if v == K::VK_PRIOR.0 => out.push(ScrollOp::Edit(EditKey::Move(Motion::PageUp, sel))),
+        v if v == K::VK_NEXT.0 => out.push(ScrollOp::Edit(EditKey::Move(Motion::PageDown, sel))),
+        v if v == K::VK_HOME.0 => out.push(ScrollOp::Edit(EditKey::Move(Motion::LineStart, sel))),
+        v if v == K::VK_END.0 => out.push(ScrollOp::Edit(EditKey::Move(Motion::LineEnd, sel))),
+        v if v == K::VK_RETURN.0 => out.push(ScrollOp::Edit(EditKey::Enter)),
+        v if v == K::VK_BACK.0 => out.push(ScrollOp::Edit(EditKey::Backspace)),
+        v if v == K::VK_DELETE.0 => out.push(ScrollOp::Edit(EditKey::Delete)),
         _ => {}
     }
     out
 }
 
+
+
 /// `WM_KEYDOWN` 的处理：查表 → 投邮箱。**不做任何读文件的事**。
 fn handle_key(wparam: WPARAM, _lparam: LPARAM) {
+    use windows::Win32::UI::Input::KeyboardAndMouse as K;
     let vk = (wparam.0 & 0xFFFF) as u16;
     // `GetKeyState(VK_CONTROL)` 的**最高位**才是「当前按下」；低位的「toggle」位
     // 对 Ctrl 没有意义（那是 CapsLock 之类）。用 `GetKeyState` 而不是 `GetAsyncKeyState`：
     // 前者对「正在处理这条按键消息」的上下文给出的答案与我们在处理的那次按键一致。
     // SAFETY: GetKeyState 无前置条件，任何线程可调。
-    let ctrl = (unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x11) } as u16
-        & 0x8000)
-        != 0;
+    let pressed = |vk: i32| -> bool {
+        (unsafe { K::GetKeyState(vk) } as u16 & 0x8000) != 0
+    };
+    let ctrl = pressed(0x11);
+    let shift = pressed(0x10);
     let prompt_open = with_cell(|c| c.state.as_ref().is_some_and(|s| s.prompt.is_some()));
-    for op in key_ops(vk, ctrl, prompt_open) {
+    for op in key_ops(vk, ctrl, shift, prompt_open) {
         post_request(op);
     }
+    // 按键必须让主线程醒过来：邮箱只有在消息循环跑过一轮之后才会被取走，
+    // 而 `GetMessageW` 在 `WM_KEYDOWN` 之后本来就会返回 —— 所以这里不需要
+    // `PostMessage` 之类的额外唤醒。这一行注释是为了让下一个人不必再想一遍。
 }
 
 /// 请求邮箱：窗口过程投、主线程取。
@@ -1350,7 +1563,254 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
         ScrollOp::Backspace => prompt_backspace(hwnd),
         ScrollOp::Confirm => confirm_prompt(hwnd, run),
         ScrollOp::Cancel => close_prompt(hwnd),
+        // ── P4b：正文区的输入 ───────────────────────────────────────────
+        ScrollOp::TypeChar(c) => apply_edit(hwnd, run, EditKey::TypeChar(c)),
+        ScrollOp::Edit(k) => apply_edit(hwnd, run, k),
+        ScrollOp::ClickAt {
+            x,
+            y,
+            clicks,
+            drag,
+        } => apply_click(hwnd, run, x, y, clicks, drag),
     }
+}
+
+// ── P4b：正文区的编辑路径 ────────────────────────────────────────────────
+//
+// # 一条路径，四个步骤
+//
+// ```text
+// ① 取光标与文档 → Editor::{insert, backspace, move_to, ...}
+// ② 结果决定脏区（EditOutcome::Replaced / Rejected / Unchanged）
+// ③ 光标离开视口时滚动（ScrollRequest::ToLine）
+// ④ 状态栏位置段更新
+// ```
+//
+// 所有输入（打字、方向键、鼠标、剪贴板、撤销）都走 `apply_edit` / `apply_click`
+// 两个入口，它们共享后面三步。**没有第二条**能改文档的路径 —— 这是「坐标换算只有
+// 一条链」那条纪律在应用层的对应物。
+
+/// 正文区当前的编辑器状态（`None` = 还没有打开文件 / 打开失败）。
+pub struct Editing {
+    /// 光标 + 撤销批次策略。
+    editor: crate::editor::Editor,
+    /// 视口里已排版的行（`Frame.rows` 的来源，`scroll::Viewport` 也在这里）。
+    ///
+    /// 与 `AppState::viewport` 是同一份数据的两处视图：那个给 `WM_PAINT` 读
+    /// （它在锁内被 clone 出来），这个给编辑路径读（它要 `&mut` 重排）。
+    /// 分开是因为编辑路径要**跳过** `with_cell` 的锁去持有 `Document`。
+    last_reflow_us: u64,
+}
+
+/// 编辑一次，然后把光标、视口、状态栏都跟上。
+fn apply_edit(hwnd: HWND, run: &mut WindowRun, key: EditKey) {
+    let Some(doc) = run.opened.doc.as_mut() else {
+        return;
+    };
+    let Some(ed) = run.editing.as_mut() else {
+        return;
+    };
+    let t0 = std::time::Instant::now();
+    let outcome = match key {
+        EditKey::TypeChar(ch) => {
+            // 一个 `char` 编成 UTF-8 最多 4 字节 —— 栈上缓冲，不分配。
+            let mut buf = [0u8; 4];
+            ed.editor.insert(doc, ch.encode_utf8(&mut buf).as_bytes())
+        }
+        EditKey::Enter => ed.editor.insert(doc, ed.editor.eol),
+        EditKey::Backspace => ed.editor.backspace(doc),
+        EditKey::Delete => ed.editor.delete_forward(doc),
+        EditKey::Undo => ed.editor.undo(doc),
+        EditKey::Redo => ed.editor.redo(doc),
+        EditKey::SelectAll => {
+            ed.editor.select_all(doc);
+            crate::editor::EditOutcome::Unchanged
+        }
+        EditKey::Copy => {
+            copy_selection_to_clipboard(doc, ed);
+            crate::editor::EditOutcome::Unchanged
+        }
+        EditKey::Cut => {
+            if copy_selection_to_clipboard(doc, ed) {
+                ed.editor.backspace(doc)
+            } else {
+                crate::editor::EditOutcome::Unchanged
+            }
+        }
+        EditKey::Paste => match paste_from_clipboard() {
+            Some(bytes) => ed.editor.insert(doc, &bytes),
+            None => crate::editor::EditOutcome::Unchanged,
+        },
+        EditKey::Move(motion, select) => {
+            let grid = current_grid(hwnd);
+            ed.editor.move_to(doc, motion, select, &grid);
+            crate::editor::EditOutcome::Unchanged
+        }
+    };
+    let edit_us = t0.elapsed().as_micros() as u64;
+
+    match outcome {
+        crate::editor::EditOutcome::Rejected { reason } => {
+            // **只读文档：必须给提示**，不能静默无效（需求原文）。
+            //
+            // 注意这里**不能**只 `set_notice` 就 return —— 提示只是写进
+            // `AppState::notice`，而状态栏文字是 `update_status_position` 拼的、
+            // 重绘是 `invalidate` 触发的。两件事都不做的话提示永远不上屏
+            // （实测：只读文档按 `a`，日志里有 `apply_edit`、屏幕上一点变化都没有）。
+            set_notice(reason);
+            update_status_position(hwnd, run);
+            invalidate(hwnd, DirtyRegion::status_only());
+            return;
+        }
+        crate::editor::EditOutcome::Unchanged => {
+            // 光标可能动了（方向键）→ 仍要重绘正文与状态栏。
+        }
+        crate::editor::EditOutcome::Replaced { .. } => {
+            clear_notice();
+        }
+    }
+
+    // ③ 重排一屏 + ④ 视口跟随 + 状态栏。两者共用同一个函数，鼠标路径也调它。
+    refollow(hwnd, run, edit_us);
+}
+
+/// 鼠标命中 → 光标（单击定位、双击选词、三击选行、拖动扩选）。
+fn apply_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, clicks: u8, drag: bool) {
+    let Some(doc) = run.opened.doc.as_mut() else {
+        return;
+    };
+    let Some(ed) = run.editing.as_mut() else {
+        return;
+    };
+    let grid = current_grid(hwnd);
+    // 正文的内边距：`view::draw_frame` 把字画在 `(gutter_w + TEXT_LEFT_PAD,
+    // TEXT_TOP_PAD + 行号×行高)` 上。这里用**同一组常量**算，不另估 ——
+    // 否则点到的位置会比看到的偏几个像素（而像素偏差在中文上会差一整个字）。
+    let scale = projectdocs_platform::dpi_scale(hwnd);
+    let (char_w, row_h, gutter_w) = metrics(hwnd);
+    let lx = x - gutter_w - view::scaled_text_left_pad(scale);
+    let ly = y - view::scaled_text_top_pad(scale);
+
+    let granularity = match clicks {
+        2 => crate::caret::Granularity::Word,
+        n if n >= 3 => crate::caret::Granularity::Line,
+        _ => crate::caret::Granularity::Char,
+    };
+    let hit = crate::caret::hit_test(
+        &mut crate::editor::DocSource::new(doc),
+        &grid,
+        lx,
+        ly,
+        char_w,
+        row_h,
+        granularity,
+    );
+    if drag {
+        // 拖动：保持 `anchor`，只动 `head`（这是「拖出一个选区」的定义）。
+        //
+        // 为什么不用 `hit_test` 的词/行粒度：拖动过程中鼠标一直在动，按「命中处
+        // 那个词的边界」扩选会一跳一跳地跳词。拖动只按字符粒度扩，与所有编辑器一致。
+        let pure = crate::caret::hit_test(
+            &mut crate::editor::DocSource::new(doc),
+            &grid,
+            lx,
+            ly,
+            char_w,
+            row_h,
+            crate::caret::Granularity::Char,
+        );
+        ed.editor.caret.head = pure.head;
+        ed.editor.caret.goal = None;
+    } else {
+        ed.editor.caret = hit;
+    }
+    refollow(hwnd, run, 0);
+}
+
+/// 重排一屏、跟随视口、更新状态栏、失效重绘。
+///
+/// # 为什么「重排一屏」与「跟随视口」在同一个函数里
+///
+/// 编辑之后**顺序不能反**：先滚动再重排，`locate_view` 会按旧 `top_line` 排版；
+/// 先重排再滚动，屏幕上是新内容但视口位置是旧的。真正需要的顺序是
+/// 「算出新 `top_line` → 按它重排 → 重绘」。把这三件事写在一处，就不可能出现
+/// 某条路径（比如鼠标）漏掉其中一步。
+fn refollow(hwnd: HWND, run: &mut WindowRun, edit_us: u64) {
+    let (w, h) = client_size(hwnd);
+    let scale = projectdocs_platform::dpi_scale(hwnd);
+    let (char_w, row_h, _) = metrics(hwnd);
+    let body_h = (h - view::scaled_status_bar_height(scale)).max(0);
+    let page_rows = crate::scroll::rows_for_height(body_h, row_h);
+    let columns = ((w - 100).max(0) / char_w.max(1)) as u32;
+
+    let (Some(doc), Some(ed)) = (run.opened.doc.as_mut(), run.editing.as_mut()) else {
+        return;
+    };
+    // ① 光标在第几行？查不出就不滚（显示 `≈` 的那条纪律）。
+    let caret_line = ed.editor.caret_line(doc);
+    // ② 视口跟随：光标离开视口时把目标行滚到边缘。
+    let top_before = with_cell(|c| {
+        c.state
+            .as_ref()
+            .map(|s| s.viewport.top_line)
+            .unwrap_or(0)
+    });
+    let grid = crate::caret::Grid {
+        top_line: top_before,
+        page_rows,
+        columns,
+    };
+    let new_top = caret_line
+        .and_then(|line| grid.scroll_for(line))
+        .unwrap_or(top_before);
+
+    // ③ 按新的 `top_line` 重排一屏（≤ 128 KiB 读取，`locate_view` 保证）。
+    let t0 = std::time::Instant::now();
+    let rebuilt = rebuild_viewport(doc, &mut run.opened.view, new_top, page_rows, columns);
+    ed.last_reflow_us = t0.elapsed().as_micros() as u64;
+
+    // ④ 把重排结果与光标位置写进全局状态（`WM_PAINT` 只读它）。
+    let caret = ed.editor.caret;
+    let sel = caret.selection();
+    // `selection_len` 与 `selection()` 的差是「字节数 vs 区间」，状态栏报的是字符数
+    // （按 `count_chars` 从区间里数），所以这里只用它做一次一致性断言。
+    debug_assert_eq!(caret.selection_len(), sel.map(|(a, b)| b - a).unwrap_or(0));
+    let dirty = DirtyRegion::body_and_status();
+    with_cell(|c| {
+        let Some(s) = c.state.as_mut() else {
+            return;
+        };
+        if let Some(rows) = rebuilt {
+            s.viewport.top_line = new_top;
+            s.viewport.rows = rows;
+            s.viewport.exact = true;
+            s.viewport.page_rows = page_rows;
+            s.viewport.columns = columns;
+        }
+        // 光标在视口里的位置（`caret_rect` 是唯一的换算点）。
+        s.caret_px = caret_pixel(hwnd, doc, &s.viewport, caret.head, char_w, row_h);
+        s.selection_rows = match sel {
+            Some((a, b)) => crate::caret::selection_rows(
+                &mut crate::editor::DocSource::new(doc),
+                &crate::caret::Grid {
+                    top_line: s.viewport.top_line,
+                    page_rows: s.viewport.page_rows,
+                    columns: s.viewport.columns,
+                },
+                a,
+                b,
+            ),
+            None => Vec::new(),
+        };
+        s.pending = dirty;
+        // 状态栏的位置段：`行 N, 列 M`（1 基），有选区时加 `· 选中 K 字`。
+        s.status = s
+            .status_parts
+            .render_with_position(s.total_segment.as_deref(), s.position_text.as_deref());
+    });
+    update_status_position(hwnd, run);
+    let _ = edit_us;
+    invalidate(hwnd, dirty);
 }
 
 /// 打开 `Ctrl+G` 输入条。
@@ -1441,7 +1901,8 @@ fn paint(hwnd: HWND, hdc: HDC) {
     let (w, h) = client_size(hwnd);
     // 先在锁内把要画的东西 clone 出来，再在锁外绘制 —— GDI 调用要几毫秒，
     // 绝不能握着锁做（窗口过程会在同一线程上重入）。
-    let Some((status, rows, top_line, message, dirty, prompt)) = with_cell(|c| {
+    let Some((status, rows, top_line, message, dirty, prompt, caret_px, selection_rows)) =
+        with_cell(|c| {
         c.state.as_ref().map(|s| {
             // 本帧的脏区域 = 上次请求的；画过一次就清空（下一次请求会重新写）。
             let dirty = if s.pending.is_empty() {
@@ -1456,6 +1917,8 @@ fn paint(hwnd: HWND, hdc: HDC) {
                 s.message.clone(),
                 dirty,
                 s.prompt.as_ref().map(|p| p.display.clone()),
+                s.caret_px,
+                s.selection_rows.clone(),
             )
         })
     }) else {
@@ -1466,11 +1929,18 @@ fn paint(hwnd: HWND, hdc: HDC) {
         rows: &rows,
         top_line,
         message: message.as_deref(),
-        // 只读阶段的静态光标固定在 (0, 0)。
-        caret_col: 0,
-        caret_row: 0,
+        // **P4b**：光标位置由 `caret::caret_rect` 算好放在 `caret_px` 里
+        // （相对正文区左上角，含行号槽与内边距）。`caret_row`/`caret_col`
+        // 从 R3 起就是「当前行高亮带」的输入，现在它们由同一个矩形导出 ——
+        // 两套坐标不可能再各自漂移。
+        caret_col: caret_px.map(|(x, _, _, _)| x.max(0) as u32).unwrap_or(0),
+        caret_row: caret_px
+            .map(|(_, y, _, h)| ((y / h.max(1)).max(0)) as u32)
+            .unwrap_or(0),
         dirty,
         prompt: prompt.as_deref(),
+        selection_rows: &selection_rows,
+        caret_rect: caret_px,
     };
     // ── R5：滚动帧计时（只在 `PDC_DEBUG_SCROLL=1` 时记）────────────────
     //
@@ -1958,5 +2428,329 @@ mod tests {
             with_cell(|c| assert!(c.trace.is_some()));
         }
         with_cell(|c| assert!(c.trace.is_none(), "guard 释放后必须摘掉 trace 指针"));
+    }
+}
+
+
+
+
+
+// ── P4b 的辅助函数 ──────────────────────────────────────────────────────
+
+/// 正文字体的实际像素度量：`(字宽, 行高, 行号槽宽)`。
+///
+/// # 为什么不能直接用 `view::LINE_HEIGHT` 常量
+///
+/// 那个是 **96 DPI** 的常量。本机 200% 缩放下真实行高是 36 px（见
+/// `view::scaled_line_height` 的注释）。鼠标坐标是物理像素，若用 96 DPI 的口径
+/// 去除，点到的行会比看到的多一倍 —— 这正是 R4 踩过的那个坑的同族。
+fn metrics(hwnd: HWND) -> (i32, i32, i32) {
+    let scale = projectdocs_platform::dpi_scale(hwnd);
+    let row_h = view::scaled_line_height(scale).max(1);
+    // 字宽按 0.55 × 行高估：Consolas 在 -15 px 下 `tmAveCharWidth = 7`、`tmHeight = 20`
+    // （比值 0.35），但汉字回退到雅黑之后比 Consolas 宽，混排的实际均值更接近 0.5。
+    // 这个估计只影响**鼠标点击的容差**（键盘路径不受影响），取宽一点比取窄好：
+    // 窄了会「点右边却落到左边一个字」。
+    let char_w = ((row_h as f32 * 0.55) as i32).max(1);
+    let gutter = (5 * char_w + view::scaled_line_height(scale) / 2).max(56);
+    (char_w, row_h, gutter)
+}
+
+/// 当前视口的网格（不看全局状态里的旧值，直接按窗口尺寸重算）。
+fn current_grid(hwnd: HWND) -> crate::caret::Grid {
+    let (w, h) = client_size(hwnd);
+    let scale = projectdocs_platform::dpi_scale(hwnd);
+    let (char_w, row_h, _) = metrics(hwnd);
+    let body_h = (h - view::scaled_status_bar_height(scale)).max(0);
+    let top = with_cell(|c| {
+        c.state
+            .as_ref()
+            .map(|s| s.viewport.top_line)
+            .unwrap_or(0)
+    });
+    crate::caret::Grid {
+        top_line: top,
+        page_rows: crate::scroll::rows_for_height(body_h, row_h),
+        columns: ((w - 100).max(0) / char_w.max(1)) as u32,
+    }
+}
+
+/// 光标在视口里的像素矩形（相对**正文区**左上角）。
+fn caret_pixel(
+    hwnd: HWND,
+    doc: &mut Document,
+    vp: &crate::scroll::Viewport,
+    offset: u64,
+    char_w: i32,
+    row_h: i32,
+) -> Option<(i32, i32, i32, i32)> {
+    let (_, _, gutter) = metrics(hwnd);
+    let scale = projectdocs_platform::dpi_scale(hwnd);
+    let grid = crate::caret::Grid {
+        top_line: vp.top_line,
+        page_rows: vp.page_rows,
+        columns: vp.columns,
+    };
+    let mut src = crate::editor::DocSource::new(doc);
+    let (x, y, w, h) = crate::caret::caret_rect(&mut src, &grid, offset, char_w, row_h)?;
+    Some((
+        gutter + view::scaled_text_left_pad(scale) + x,
+        view::scaled_text_top_pad(scale) + y,
+        w,
+        h,
+    ))
+}
+
+/// 重排一屏（按 `top_line`），返回新的已排版行。
+///
+/// 内部走 `TextView::locate_view`：它保证**每帧 ≤ 128 KiB 读取**，且会把握
+/// 落点对齐到下一条行首 —— 所以 `rows[0].line_no` 才等于 `top_line`
+/// （不对齐时会出现「顶行显示的是上一行的一半」）。
+fn rebuild_viewport(
+    doc: &mut Document,
+    view: &mut TextView,
+    top_line: u64,
+    page_rows: usize,
+    columns: u32,
+) -> Option<Vec<projectdocs_text::RenderedRow>> {
+    view.load_window(doc, top_line, 0, page_rows, columns, 0).ok()?;
+    Some(view.rows().to_vec())
+}
+
+/// 状态栏位置段：`行 N, 列 M`（**1 基**），有选区时 `· 选中 K 字`。
+///
+/// # 为什么要读光标所在行与列，而不是视口顶行
+///
+/// R5 的「行 M」是**视口顶行**（滚动用）；P4b 之后用户关心的是「光标在哪」。
+/// 两者是不同的量：按一下 `↓` 光标走一行、视口不动，状态栏必须变。
+/// 列号用光标所在行的**屏幕列 + 1**（CJK 占 2，与屏幕上看到的列一致）。
+fn update_status_position(hwnd: HWND, run: &mut WindowRun) {
+    let (Some(doc), Some(ed)) = (run.opened.doc.as_mut(), run.editing.as_mut()) else {
+        return;
+    };
+    let offset = ed.editor.offset();
+    let (char_w, _, _) = metrics(hwnd);
+    let _ = char_w;
+    let mut src = crate::editor::DocSource::new(doc);
+    let Some(line) = src.line_of(offset) else {
+        return;
+    };
+    let row = src.row_at(line);
+    let rel = offset.saturating_sub(row.start.unwrap_or(offset)) as u32;
+    // 列按**屏幕列**报：用户数的是「第几个字宽」的位置，不是第几个字节。
+    let col = row.column_of_rel(rel);
+    // **不要**在这里写 `行 ` 前缀：`view::render_status_fitted` 已经在位置段前面
+    // 拼了 `" · 行 "`。P4b 的第一版又写了一次，状态栏显示成 `· 行 行 3, 列 15`
+    // —— 多了两个字，把文件名挤成了 `…`（截图验收时抓到的）。
+    // 这里只提供 `N, 列 M`，与 R5 的 `position_segment` 同口径。
+    let mut text = format!(
+        "{}, 列 {}",
+        index_worker::grouped(line.saturating_add(1)),
+        index_worker::grouped(u64::from(col).saturating_add(1)),
+    );
+    if let Some(len) = ed.editor.caret.selection().map(|(a, b)| b - a) {
+        // 选区段：`· 选 K 字`（不是 `· 选中 K 字`，省 1 个码元）。
+        //
+        // # 它会挤掉描述段（这是有意的取舍）
+        //
+        // 状态栏在本机 200% 缩放下约 71 个码元。P4b 加进来的
+        // `· 行 3, 列 15 · 选 28 字` 要 15 个，于是 `render_status_fitted`
+        // 会先丢掉 `编码 · 换行`（P4b 新增的那一级），保住文件名、总行数、
+        // 光标位置、选区字数。
+        //
+        // 为什么这个优先级是对的：光标位置与选区是**用户正在操作的量**，
+        // 而 `UTF-8 · LF` 是打开文件时看一眼就够的属性 —— 它在
+        // `render_status_full` 的完整版里仍然完整，也在 `--startuptime` 里。
+        // `· 选中 K 字`（需求原文的措辞）。为了让它在本机 200% 缩放下不被
+        // 状态栏右缘切掉，位置段本身已经压到最短（`行 3, 列 15` —— `N, 列 M`
+        // 的长度由 `render_status_fitted` 的 `" · 行 "` 前缀决定，这里不重复）。
+        text.push_str(&format!(
+            " · 选中 {} 字",
+            index_worker::grouped(count_chars(&mut src, len, ed.editor.caret.start()))
+        ));
+    }
+    let notice = with_cell(|c| c.state.as_ref().and_then(|s| s.notice.clone()));
+    // 容量必须按**当前客户区宽度**重算，不能沿用 `status_parts.max_units` 里的旧值。
+    // 启动路径上它是 0（`StatusParts` 的初值），只有 `WM_SIZE` 会填它 ——
+    // 而编辑路径可能在 `WM_SIZE` 之前就跑到，那时用 0 去拼会把**所有段**截成空，
+    // 状态栏整条空白（实测：首次编辑后状态栏消失）。
+    let capacity = {
+        let (w, _) = client_size(hwnd);
+        view::status_capacity_units(w, projectdocs_platform::dpi_scale(hwnd))
+    };
+    // 有选区时**主动不填**描述段（`UTF-8 · 混合 (LF 主导)`）。
+    //
+    // # 为什么在这里做，而不是让 `render_status_fitted` 去降级
+    //
+    // 那个函数的降级链是「丢档位 → 丢文件名 → 硬截」，而容量是按**拉丁**码元
+    // 反解的（0.49 系数）。`· 选中 28 字` 里的中文比拉丁宽一倍，估算因此认为
+    // 放得下，`DrawTextW` 却用 `DT_END_ELLIPSIS` 把结尾切成 `· 选…`
+    // （实测截图）。要么改容量公式（会撞坏 R7 的八段验收断言），要么由调用方
+    // 在「多出来一段」时自己让位 —— 这里选后者。
+    //
+    // 取舍依据：光标位置与选区是**用户正在操作的量**，`UTF-8 · 混合 (LF 主导)`
+    // 是打开时看一眼就够的属性；它在 `render_status_full`（`--startuptime`、
+    // 单测）里仍然是完整的。
+    let has_selection = ed.editor.has_selection();
+    with_cell(|c| {
+        let Some(s) = c.state.as_mut() else {
+            return;
+        };
+        s.status_parts.max_units = capacity.max(s.status_parts.max_units);
+        s.position_text = Some(text.clone());
+        // `parts` 只在**这一次拼接**时改，`s.status_parts` 自身保持完整 ——
+        // 否则「有选区」或「一条提示」会把 `describe` 永久抹掉。
+        let mut parts = s.status_parts.clone();
+        // 提示替换**整个**位置段，但 `render_with_position` 会在它前面拼
+        // `" · 行 "` —— 那条前缀对一条提示毫无意义，还会挤掉提示的后半句
+        // （实测 `· 行 ⛔ 只读文档：不…`）。所以有提示时把位置段设为 `None`，
+        // 把提示塞进 `describe` 那个更靠前的槽位。
+        let pos = match &notice {
+            Some(n) => {
+                parts.describe = Some(n.clone());
+                None
+            }
+            None => Some(text),
+        };
+        if has_selection {
+            parts.describe = None;
+        }
+        s.status = parts.render_with_position(s.total_segment.as_deref(), pos.as_deref());
+    });
+}
+
+/// 选区里有多少个**字符**（不是字节）—— 状态栏报「选中 K 字」。
+///
+/// 按一窗一窗读，所以「选中 1 GiB」也只会在读的时候花一窗。
+fn count_chars(src: &mut crate::editor::DocSource<'_>, len: u64, start: u64) -> u64 {
+    let bytes = crate::editor::read_span(src, start, start + len);
+    // `chars()` 会把非法 UTF-8 当错误；用 `from_utf8_lossy` 得到「用户看到的字符数」
+    // —— 与排版层替换 U+FFFD 的口径一致。
+    String::from_utf8_lossy(&bytes).chars().count() as u64
+}
+
+/// 记住一条提示（只读文档拒绝编辑时用）。
+fn set_notice(reason: &'static str) {
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            // 提示占用状态栏的**位置段**，所以它必须短：本机 200% 缩放下位置段
+            // 只有约 30 个码元。`⛔ 只读文档，不能编辑` = 11 个，放得下。
+            s.notice = Some(format!("⛔ {reason}"));
+        }
+    });
+}
+
+/// 清掉提示（下一次成功的编辑）。
+fn clear_notice() {
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.notice = None;
+        }
+    });
+}
+
+/// 把选区写进剪贴板。返回是否真的写了东西。
+///
+/// # **绝不在启动路径上访问剪贴板**
+///
+/// `OpenClipboard` 会去问剪贴板的所有者窗口（一次跨进程的 `SendMessage`），
+/// 在窗口刚建好、前台权还在移交时可能阻塞几十毫秒。所以它只在这里被调用 ——
+/// 这个函数只在用户按了 `Ctrl+C` / `Ctrl+X` 时执行，启动路径一次都不会走到。
+fn copy_selection_to_clipboard(doc: &mut Document, ed: &mut Editing) -> bool {
+    let Some(bytes) = ed.editor.selection_bytes(doc) else {
+        return false;
+    };
+    crate::clipboard::set_text(&String::from_utf8_lossy(&bytes))
+}
+
+/// 读剪贴板文本（`None` = 剪贴板里没有文本 / 打不开）。
+fn paste_from_clipboard() -> Option<Vec<u8>> {
+    crate::clipboard::get_text().map(|s| s.into_bytes())
+}
+
+
+
+
+
+
+/// 从鼠标消息的 `lParam` 取出客户区坐标 `(x, y)`。
+///
+/// # 必须做**符号扩展**（这一条错过一次就会点偏很远）
+///
+/// `lParam` 里是两个 16 位有符号数（低字 x、高字 y）。若直接按无符号取低 16 位，
+/// 负数会被读成 6553x —— 而鼠标移到客户区左上方（或多屏布局里主屏左侧的屏幕）
+/// 时坐标**就是**负数。正确做法是先截到 `i16` 再 `as i32`，让符号位跟着走。
+fn mouse_xy(lparam: LPARAM) -> (i32, i32) {
+    let v = lparam.0 as u32;
+    let x = (v & 0xFFFF) as u16 as i16 as i32;
+    let y = ((v >> 16) & 0xFFFF) as u16 as i16 as i32;
+    (x, y)
+}
+
+/// 这次点击是第几次（1 = 单击、2 = 双击、3 = 三击）。
+///
+/// # 为什么自己数而不是靠 `CS_DBLCLKS`
+///
+/// `CS_DBLCLKS` 在窗口类注册时声明，它把第二次按下标成 `WM_LBUTTONDBLCLK`；
+/// 三击它就管不了了。而需求要「双击选词、三击选行」，需要**三个**级别。
+///
+/// 自己数：记下上一次按下的时刻，与 `GetDoubleClickTime()` 比较 —— 这就是系统
+/// 判定双击的同一套口径（所以手感一致）。计数放在全局里，因为 `wnd_proc` 是
+/// 无状态的裸函数、拿不到 `WindowRun`。
+fn click_count() -> u8 {
+    use std::sync::atomic::{AtomicI64, AtomicU8, Ordering};
+    static LAST_MS: AtomicI64 = AtomicI64::new(-100_000);
+    static COUNT: AtomicU8 = AtomicU8::new(0);
+    // SAFETY: `GetMessageTime` / `GetDoubleClickTime` 无前置条件，任何线程可调。
+    let now = unsafe { windows::Win32::UI::WindowsAndMessaging::GetMessageTime() } as i64;
+    let span = win_double_click_time() as i64;
+    let last = LAST_MS.swap(now, Ordering::Relaxed);
+    if now.saturating_sub(last) > span.max(1) {
+        // 超时：重新从单击开始数。
+        COUNT.store(1, Ordering::Relaxed);
+        1
+    } else {
+        // 连击：1 → 2 → 3 → 回到 1（第四击当新一轮单击重新开始）。
+        let n = (COUNT.load(Ordering::Relaxed) + 1).min(3);
+        let n = if n == 0 { 1 } else { n };
+        COUNT.store(n, Ordering::Relaxed);
+        n
+    }
+}
+
+/// `GetDoubleClickTime()`（毫秒）。
+fn win_double_click_time() -> u32 {
+    // SAFETY: 无前置条件。
+    unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() }
+}
+
+
+
+/// 诊断日志（只有 `PDC_DEBUG_FILE` 设了才写）。
+///
+/// # 为什么写文件而不是 stderr
+///
+/// P4b 排查「只读文档按键后状态栏没变化」时踩的坑：`Start-Process
+/// -RedirectStandardError` 的重定向线程会等子进程退出，而子进程在等窗口关闭 ——
+/// 死锁，脚本挂十几分钟。写文件没有这个问题，而且截图脚本可以事后读它。
+///
+/// # 为什么热路径上不调它
+///
+/// `std::env::var` 每次都要查进程环境块，`OpenOptions::open` 是一次系统调用。
+/// 一次按键 83 µs，两次系统调用就占掉可观的一部分 —— 所以编辑路径上**没有**
+/// 常驻的 `dbg_log` 调用，需要时手动加、查完删（这是刻意的：留着就是给未来的
+/// 自己一个「随手打日志」的口子，而这个口子会悄悄吃掉性能预算）。
+#[allow(dead_code)]
+pub fn dbg_log(msg: &str) {
+    use std::io::Write;
+    let Ok(path) = std::env::var("PDC_DEBUG_FILE") else {
+        return;
+    };
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(f, "{msg}");
     }
 }

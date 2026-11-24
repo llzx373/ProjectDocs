@@ -1,0 +1,438 @@
+//! 接线层的单测（P4b）—— 「按键 → 文档 + 光标 + 撤销批次」的语义。
+//!
+//! 这一组用**真的 `Document`**（落在 `.pdc-tmp/`），因为它要证明的正是
+//! 「`Editor` 与 `Document` 的配合」：撤销单元的合并、只读拒绝、提交之后
+//! `read_range` 能不能看到新字节。用替身测不到这些。
+//!
+//! | 组 | 钉住的性质 |
+//! |---|---|
+//! | 插入 | 光标跟着走；`end_edit` 之后字节真的在树上 |
+//! | 退格 / Delete | 跨行时把行尾当普通字节删；文档首/尾是 no-op 而不是报错 |
+//! | 选区 | 有选区时插入 = 覆盖；退格 = 删选区 |
+//! | 撤销批次 | 连续输入合成**一个**单元；光标移动后断开 |
+//! | 只读 | 每个编辑入口都 `Rejected`，且**文档没变** |
+//! | 换行 | `Enter` 插的是文档风格（LF / CRLF） |
+//! | 读量 | `DocSource::read` 硬钳到一窗（与文件大小无关） |
+
+use super::*;
+use crate::caret::{Granularity, Grid, Motion, Select};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+static SEQ: AtomicU32 = AtomicU32::new(0);
+
+/// 一个临时文件 + 它打开的 `Document`。
+struct Fixture {
+    path: PathBuf,
+    doc: Document,
+}
+
+impl Fixture {
+    fn new(name: &str, bytes: &[u8]) -> Self {
+        Self::with_options(name, bytes, projectdocs_core::OpenOptions::new())
+    }
+
+    fn readonly(name: &str, bytes: &[u8]) -> Self {
+        Self::with_options(
+            name,
+            bytes,
+            projectdocs_core::OpenOptions::new().read_only(true),
+        )
+    }
+
+    fn with_options(name: &str, bytes: &[u8], options: projectdocs_core::OpenOptions) -> Self {
+        let dir = projectdocs_testutil::process_dir("shell/editor");
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("{name}-{}-{n}.txt", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        let doc = Document::open_with(&path, options, None).unwrap();
+        // 4 MiB 的测试文件在默认 1 GiB 映射窗口里是**单窗口**，与「跨窗口滑动」无关 ——
+        // 这里要测的是光标读量，不是映射边界。
+        Self { path, doc }
+    }
+
+    /// 文档现在的全部字节（**走 `read_range`**，所以只有已提交的内容会出现）。
+    fn bytes(&mut self) -> Vec<u8> {
+        let len = self.doc.len().min(u64::from(u32::MAX)) as u32;
+        self.doc.read_range(0, len).unwrap()
+    }
+
+    fn text(&mut self) -> String {
+        String::from_utf8_lossy(&self.bytes()).into_owned()
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn grid(page_rows: usize) -> Grid {
+    Grid {
+        top_line: 0,
+        page_rows,
+        columns: 200,
+    }
+}
+
+/// 在 `offset` 处建一个编辑器。
+fn editor_at(readonly: bool, offset: u64) -> Editor {
+    Editor::new(offset, b"\n", readonly)
+}
+
+// ── 插入 ────────────────────────────────────────────────────────────────
+
+#[test]
+fn typing_commits_each_key_and_moves_the_caret() {
+    let mut f = Fixture::new("typing", b"abc\n");
+    let mut ed = editor_at(false, 0);
+    let out = ed.insert(&mut f.doc, b"X");
+    assert!(matches!(out, EditOutcome::Replaced { inserted: 1, .. }), "{out:?}");
+    assert_eq!(ed.offset(), 1, "光标必须跟着插入走");
+    // **提交之后** `read_range` 才看得到新字节 —— 这一条决定了「每键必须 end_edit」。
+    assert_eq!(f.text(), "Xabc\n");
+}
+
+#[test]
+fn typing_with_a_selection_replaces_it() {
+    let mut f = Fixture::new("replace-sel", b"abcdef\n");
+    let mut ed = editor_at(false, 0);
+    ed.caret = Caret {
+        anchor: 1,
+        head: 4,
+        goal: None,
+    };
+    let out = ed.insert(&mut f.doc, b"Z");
+    assert!(
+        matches!(out, EditOutcome::Replaced { inserted: 1, deleted: 3, .. }),
+        "{out:?}"
+    );
+    assert_eq!(ed.offset(), 2);
+    assert!(!ed.has_selection(), "插入之后选区必须收拢");
+    assert_eq!(f.text(), "aZef\n");
+}
+
+#[test]
+fn inserting_an_empty_slice_is_a_no_op() {
+    let mut f = Fixture::new("empty-ins", b"abc\n");
+    let mut ed = editor_at(false, 1);
+    assert_eq!(ed.insert(&mut f.doc, b""), EditOutcome::Unchanged);
+    assert_eq!(f.text(), "abc\n");
+}
+
+// ── 退格 / Delete ───────────────────────────────────────────────────────
+
+#[test]
+fn backspace_deletes_the_character_before_the_caret() {
+    let mut f = Fixture::new("bs", b"abc\n");
+    let mut ed = editor_at(false, 2);
+    let out = ed.backspace(&mut f.doc);
+    assert!(matches!(out, EditOutcome::Replaced { deleted: 1, .. }), "{out:?}");
+    assert_eq!(ed.offset(), 1);
+    assert_eq!(f.text(), "ac\n");
+}
+
+#[test]
+fn backspace_at_the_start_of_a_line_joins_it_with_the_previous_one() {
+    // 行首按退格 = 删掉上一个换行（两行合成一行），这是所有编辑器的行为。
+    let mut f = Fixture::new("bs-join", b"abc\ndef\n");
+    let mut ed = editor_at(false, 4);
+    let out = ed.backspace(&mut f.doc);
+    assert!(matches!(out, EditOutcome::Replaced { deleted: 1, .. }), "{out:?}");
+    assert_eq!(ed.offset(), 3, "光标落在被删的那个换行的位置");
+    assert_eq!(f.text(), "abcdef\n");
+}
+
+#[test]
+fn backspace_at_the_document_start_does_nothing_and_says_nothing() {
+    let mut f = Fixture::new("bs-start", b"abc\n");
+    let mut ed = editor_at(false, 0);
+    let out = ed.backspace(&mut f.doc);
+    assert_eq!(out, EditOutcome::Unchanged, "文档首退格不是「被拒绝」");
+    assert!(!f.doc.is_dirty(), "什么都没变，不该变脏");
+    assert_eq!(f.text(), "abc\n");
+}
+
+#[test]
+fn delete_removes_the_character_after_the_caret_and_joins_lines() {
+    let mut f = Fixture::new("del", b"abc\ndef\n");
+    let mut ed = editor_at(false, 3);
+    {
+        let out = ed.delete_forward(&mut f.doc);
+        assert!(matches!(out, EditOutcome::Replaced { deleted: 1, .. }), "{out:?}");
+        assert_eq!(ed.offset(), 3, "光标不动");
+    }
+    assert_eq!(f.text(), "abcdef\n", "Delete 在行尾删掉换行，两行合并");
+    // 在文件尾按 Delete：no-op。
+    let mut ed2 = editor_at(false, 7);
+    assert_eq!(
+        ed2.delete_forward(&mut f.doc),
+        EditOutcome::Unchanged
+    );
+}
+
+#[test]
+fn backspace_removes_the_whole_line_break_so_crlf_is_not_split() {
+    // CRLF：在第二行行首按退格，必须**两个字节一起**删掉。
+    //
+    // # 为什么不是「一次吃一个字节」
+    //
+    // 我一开始写的是「先吃 `\n`、再吃 `\r`」，理由是「光标左边一个字符 = 一个字节」。
+    // 那是错的：`\r\n` 是**一条**行尾，退格的本义是「删掉光标左边那个字符」，
+    // 而行尾在用户的心里是一个字符。只吃 `\n` 会留下一个裸 `\r` ——
+    // 它在那之后会被当成一条独立行尾，文件从「纯 CRLF」变成「混合换行」，
+    // 而且屏幕上看不出任何区别（`\r` 不占列）。这类静默的数据损坏比崩溃更糟。
+    let mut f = Fixture::new("crlf-join", b"abc\r\ndef\r\n");
+    let mut ed = editor_at(false, 5);
+    let out = ed.backspace(&mut f.doc);
+    assert!(
+        matches!(out, EditOutcome::Replaced { deleted: 2, .. }),
+        "整条 CRLF 一起删：{out:?}"
+    );
+    assert_eq!(ed.offset(), 3);
+    assert_eq!(f.text(), "abcdef\r\n", "两行合并，没有留下裸 \\r");
+}
+
+// ── 选区 ────────────────────────────────────────────────────────────────
+
+#[test]
+fn backspace_with_a_selection_deletes_the_whole_selection() {
+    let mut f = Fixture::new("bs-sel", b"abcdef\n");
+    let mut ed = editor_at(false, 0);
+    ed.caret = Caret {
+        anchor: 1,
+        head: 4,
+        goal: None,
+    };
+    let out = ed.backspace(&mut f.doc);
+    assert!(matches!(out, EditOutcome::Replaced { deleted: 3, .. }), "{out:?}");
+    assert_eq!(ed.offset(), 1);
+    assert_eq!(f.text(), "aef\n");
+}
+
+#[test]
+fn select_all_covers_the_whole_document() {
+    let mut f = Fixture::new("select-all", b"abc\ndef\n");
+    let mut ed = editor_at(false, 3);
+    let m = ed.select_all(&mut f.doc);
+    assert!(m.moved);
+    assert_eq!((ed.caret.anchor, ed.caret.head), (0, 8));
+    assert_eq!(ed.selection_bytes(&mut f.doc), Some(b"abc\ndef\n".to_vec()));
+}
+
+#[test]
+fn selection_bytes_reads_exactly_the_selected_span() {
+    let mut f = Fixture::new("sel-bytes", b"0123456789\n");
+    let mut ed = editor_at(false, 0);
+    ed.caret = Caret {
+        anchor: 3,
+        head: 7,
+        goal: None,
+    };
+    assert_eq!(ed.selection_bytes(&mut f.doc), Some(b"3456".to_vec()));
+    // 没有选区时是 `None`（调用方据此「什么都不做」）。
+    ed.caret = Caret::at(2);
+    assert_eq!(ed.selection_bytes(&mut f.doc), None);
+}
+
+// ── 撤销批次 ────────────────────────────────────────────────────────────
+
+#[test]
+fn consecutive_typing_is_one_undo_unit() {
+    let mut f = Fixture::new("undo-typing", b"\n");
+    let mut ed = editor_at(false, 0);
+    for ch in b"hello" {
+        ed.insert(&mut f.doc, &[*ch]);
+    }
+    assert_eq!(f.text(), "hello\n");
+    assert_eq!(f.doc.undo_depth(), 1, "连续输入必须合成**一个**撤销单元");
+    {
+        ed.undo(&mut f.doc);
+    }
+    assert_eq!(f.text(), "\n", "一次 Ctrl+Z 撤掉整批");
+    {
+        ed.redo(&mut f.doc);
+    }
+    assert_eq!(f.text(), "hello\n");
+    assert_eq!(ed.offset(), 5, "重做之后光标落在改动末尾");
+}
+
+#[test]
+fn moving_the_caret_breaks_the_undo_batch() {
+    let mut f = Fixture::new("undo-break", b"\n");
+    let mut ed = editor_at(false, 0);
+    {
+        ed.insert(&mut f.doc, b"a");
+    }
+    // 移动一次光标 → 下一次输入开新单元。
+    {
+        let _ = ed.move_to(&mut f.doc, Motion::LineEnd, Select::Move, &grid(5));
+    }
+    {
+        ed.insert(&mut f.doc, b"b");
+    }
+    assert_eq!(f.text(), "ab\n");
+    assert_eq!(f.doc.undo_depth(), 2, "光标移动之后必须断开批次");
+    {
+        ed.undo(&mut f.doc);
+    }
+    assert_eq!(f.text(), "a\n");
+}
+
+#[test]
+fn deleting_several_times_in_a_row_is_one_undo_unit() {
+    let mut f = Fixture::new("undo-del", b"abcdef\n");
+    let mut ed = editor_at(false, 6);
+    for _ in 0..3 {
+        ed.backspace(&mut f.doc);
+    }
+    assert_eq!(f.text(), "abc\n");
+    assert_eq!(f.doc.undo_depth(), 1, "连续删除必须合成一个撤销单元");
+    {
+        ed.undo(&mut f.doc);
+    }
+    assert_eq!(f.text(), "abcdef\n", "一次撤销恢复三个字符");
+}
+
+#[test]
+fn undo_on_an_empty_stack_is_a_no_op() {
+    let mut f = Fixture::new("undo-empty", b"abc\n");
+    let mut ed = editor_at(false, 0);
+    assert_eq!(ed.undo(&mut f.doc), EditOutcome::Unchanged);
+    assert_eq!(ed.redo(&mut f.doc), EditOutcome::Unchanged);
+}
+
+// ── 只读 ────────────────────────────────────────────────────────────────
+
+#[test]
+fn every_edit_path_is_rejected_on_a_readonly_document() {
+    let mut f = Fixture::readonly("ro", b"abc\ndef\n");
+    assert!(f.doc.options().read_only, "前提：这份文档确实是只读的");
+    let mut ed = editor_at(true, 2);
+    ed.caret = Caret {
+        anchor: 1,
+        head: 3,
+        goal: None,
+    };
+    let before = f.bytes();
+    let outs = [
+        ("insert", {
+            ed.insert(&mut f.doc, b"X")
+        }),
+        ("backspace", {
+            ed.backspace(&mut f.doc)
+        }),
+        ("delete", {
+            ed.delete_forward(&mut f.doc)
+        }),
+        ("undo", {
+            ed.undo(&mut f.doc)
+        }),
+        ("redo", {
+            ed.redo(&mut f.doc)
+        }),
+    ];
+    for (name, out) in outs {
+        match out {
+            EditOutcome::Rejected { reason } => {
+                assert!(reason.contains("只读"), "{name} 的提示必须说清是只读：{reason}");
+            }
+            other => panic!("{name} 在只读文档上必须被拒绝，得到 {other:?}"),
+        }
+    }
+    assert_eq!(f.bytes(), before, "被拒绝的编辑**不允许**改动文档");
+    assert!(!f.doc.is_dirty());
+}
+
+#[test]
+fn the_core_layer_refuses_readonly_editing_even_if_the_flag_is_wrong() {
+    // 双保险：即使 `Editor::readonly` 被误设成 `false`，核心层也必须拒绝 ——
+    // 这证明「只读」不是 UI 约定而是数据层的事实（`Document` 的文档写着这一条）。
+    let mut f = Fixture::readonly("ro2", b"abc\n");
+    let mut ed = editor_at(false, 1);
+    let out = ed.insert(&mut f.doc, b"X");
+    assert!(matches!(out, EditOutcome::Rejected { .. }), "{out:?}");
+    assert_eq!(f.text(), "abc\n");
+}
+
+// ── 换行 ────────────────────────────────────────────────────────────────
+
+#[test]
+fn enter_inserts_the_document_eol_style() {
+    // LF 文档
+    let mut f = Fixture::new("eol-lf", b"ab\n");
+    let mut ed = Editor::new(1, b"\n", false);
+    ed.insert(&mut f.doc, ed.eol);
+    assert_eq!(f.text(), "a\nb\n");
+    // CRLF 文档
+    let mut g = Fixture::new("eol-crlf", b"ab\r\n");
+    let mut ed = Editor::new(1, b"\r\n", false);
+    ed.insert(&mut g.doc, ed.eol);
+    assert_eq!(g.text(), "a\r\nb\r\n", "CRLF 文档里 Enter 必须插两个字节");
+}
+
+// ── 读量 ────────────────────────────────────────────────────────────────
+
+#[test]
+fn doc_source_read_is_hard_clamped_to_one_window() {
+    // 200 KiB 的单行：要 4 GiB 也只给一窗。
+    let mut data = vec![b'x'; 200 * 1024];
+    data.push(b'\n');
+    let mut f = Fixture::new("clamp", &data);
+    let mut src = DocSource::new(&mut f.doc);
+    let got = src.read(0, u32::MAX);
+    assert_eq!(got.len() as u32, crate::caret::ROW_READ);
+    assert_eq!(src.bytes_read, u64::from(crate::caret::ROW_READ));
+}
+
+#[test]
+fn locating_a_line_in_a_multi_megabyte_document_reads_only_a_window_per_step() {
+    // 4 MiB / 100 字节一行的文件：查行号 + 取一行，读量必须与文件大小无关。
+    let mut data = Vec::with_capacity(4 << 20);
+    let mut i = 0u64;
+    while data.len() < (4 << 20) - 200 {
+        data.extend_from_slice(format!("L{i:08} ").as_bytes());
+        while data.len() % 100 != 99 {
+            data.push(b'.');
+        }
+        data.push(b'\n');
+        i += 1;
+    }
+    let mut f = Fixture::new("big-locate", &data);
+    let mut src = DocSource::new(&mut f.doc);
+    let line = src.line_of(2 << 20).unwrap();
+    assert!(line > 1000, "前提：偏移 2 MiB 落在很后面的一行（{line}）");
+    let after_line_of = src.bytes_read;
+    let row = src.row_at(line);
+    assert!(row.start.is_some());
+    assert!(
+        src.bytes_read - after_line_of <= u64::from(crate::caret::ROW_READ),
+        "取一行最多读一窗，实得 {} 字节",
+        src.bytes_read - after_line_of
+    );
+}
+
+// ── 鼠标命中 → 编辑器 ───────────────────────────────────────────────────
+
+#[test]
+fn a_double_click_selection_can_be_copied_verbatim() {
+    let mut f = Fixture::new("dbl-copy", b"foo bar baz\n");
+    let mut ed = editor_at(false, 0);
+    let g = grid(5);
+    // 点 "bar" 的第二个字符（'a'）的位置 → 双击选整个词。
+    let mut src = DocSource::new(&mut f.doc);
+    ed.caret = crate::caret::hit_test(&mut src, &g, 8 * 5, 1, 8, 20, Granularity::Word);
+    assert_eq!(ed.selection_bytes(&mut f.doc), Some(b"bar".to_vec()));
+}
+
+
+
+
+
+
+
+
+
+
+

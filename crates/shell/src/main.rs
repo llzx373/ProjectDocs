@@ -34,8 +34,11 @@ use projectdocs_core::StartupTrace;
 
 mod app;
 mod args;
+mod caret;
+mod clipboard;
 mod cli;
 mod dirty;
+mod editor;
 mod index_worker;
 mod open;
 mod report;
@@ -530,3 +533,4 @@ mod tests {
         );
     }
 }
+

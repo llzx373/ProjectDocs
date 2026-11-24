@@ -51,6 +51,13 @@ path = "src/bin/tier.rs"
 name = "tb2"
 path = "src/bin/tb2.rs"
 
+# `keystroke`：一次按键的端到端成本（插入 → 提交 → 跟随 → 重排一屏）——
+# P4b 的验收（NFR-1.5）。它必须在 8 MiB 与 1 GiB 上报出**同一量级**的数字，
+# 那是「按键成本与文件大小无关」的唯一直接证据。
+[[bin]]
+name = "keystroke"
+path = "src/bin/keystroke.rs"
+
 # `edit`：片段树的编辑成本随**片段数**还是随**文件大小**增长 —— P1 的验收。
 # 它是「从 Vec 换成平衡树」这件事唯一可执行的证据（语义没变、只有复杂度变了，
 # 所以单测抓不到退化，必须靠这个基准）。
@@ -65,5 +72,6 @@ projectdocs-text.workspace = true
 rayon.workspace = true
 # **仅测试用**：各基准的 `#[cfg(test)] mod tests` 要把临时文件落在仓库内。
 projectdocs-testutil.workspace = true
+
 
 

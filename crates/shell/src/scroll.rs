@@ -30,6 +30,17 @@
 use projectdocs_core::{last_lines, Document, LineEstimate, LineIndex, LinePosition, TAIL_WINDOW};
 use projectdocs_text::{visible_rows, TextView};
 
+/// 「跳到视口首/末行」用的极大页步长（`Ctrl+↑` / `Ctrl+↓`）。
+///
+/// `ScrollRequest::Page(n)` 的 `n` 是「几屏」，而 `apply` 会把它与 `top_line`
+/// 相加并饱和到 `[0, total]`。取一个比任何文档行数都大的数就是「跳到头/尾」——
+/// 比新增一个 `ScrollRequest::ViewportStart` 变体更省代码，语义也一样清楚：
+/// **它会饱和**，不会越界。
+///
+/// P4b 之前这个语义挂在裸 `Home`/`End` 上；加了光标之后那两个键必须回到
+/// 「行首/行尾」，于是这条能力搬到了 `Ctrl+↑`/`Ctrl+↓`。
+pub const MAX_PAGE_STEP: i32 = 1_000_000;
+
 /// 一次滚动的语义（由 `WM_MOUSEWHEEL` / `WM_VSCROLL` / 键盘翻译而来）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScrollRequest {
@@ -420,3 +431,4 @@ pub fn rows_for_height(body_height: i32, line_height: i32) -> usize {
 
 #[cfg(test)]
 mod tests;
+

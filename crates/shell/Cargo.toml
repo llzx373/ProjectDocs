@@ -29,4 +29,9 @@ windows = { version = "0.62", features = [
     # 键盘滚动（↑↓/PgUp/PgDn/Home/End）与 Ctrl+G 都要它们。
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
+    # P4b：剪贴板（Ctrl+C / Ctrl+X / Ctrl+V）。
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
 ] }
+

@@ -322,5 +322,131 @@ cargo run --release -p projectdocs-benches --bin edit -- --path benchdata\s1g.bi
 
 ---
 
-*本文件的每个数字都由 2026-11-24 的一次复跑产生。阶段二未完，P3 起会继续追加。*
+## 7. P4b：编辑接到屏幕上
 
+P3 结束时数据层已经能改、能撤销，但**界面上什么都按不动**。P4b 把这条路接通：
+光标、鼠标、键盘、视口跟随、剪贴板、撤销。
+
+### 7.1 NFR-1.5：一次按键的成本
+
+一次「按键」是完整的一条路，与 `app::apply_edit` 相同：
+
+```text
+① Editor::insert(1 char) → ② Document::end_edit() → ③ 视口跟随 → ④ TextView::locate_view 重排一屏
+```
+
+300 次按键，每 30 次插一个换行（否则光标停在行内，测的是最理想情况）。
+
+| 文件 | `key_us_p50` | `key_us_p90` | `key_us_max` | `reflow_us_p50` | 每键读量 |
+|---|---|---|---|---|---|
+| 8 MiB | **83 µs** | 96 µs | **141 µs** | 79 µs | **131,072 B** |
+| 1 GiB | **87 µs** | 101 µs | **131 µs** | 84 µs | **131,072 B** |
+
+两条硬断言都通过（`ok: true`）：
+
+- `key_us_max ≤ 16,000 µs`（NFR-1.5 的 1 帧 @60 Hz）—— 实测 141 / 131，**余量 100 倍**；
+- `bytes_read_per_key_p50 ≤ 131,072 B` —— 实测两个尺寸都**正好**一个窗口。
+
+**两个尺寸同一量级、读量完全相同**，这是「按键成本与文件大小无关」的直接证据。
+对照组：P4a 之前 1 GiB 上单次按键实测 **237 ms**（超过预算 15 倍），根因是
+`offset_of_line` 每次都要从锚点扫几十 MiB —— P4a 的稀疏锚点 + P4b 修掉的
+`offset_of_line` 正确性 bug 一起解决了它。
+
+### 7.2 视觉验收
+
+`research/gui-mode/data/shots/p4-edit-smoke.png`（998×569，本机 200% DPI）。
+用 `research/gui-mode/shot-window.ps1` 生成，拖选「第一行…第二行」的一部分之后截图。
+
+**在这张图里逐项确认过**：
+
+| 项 | 结果 |
+|---|---|
+| 光标可见 | ✅ 第 3 行行首的 2 px 白色竖条 |
+| 当前行高亮带 | ✅ 第 3 行底色比其它行亮一档，行首有竖线锚点 |
+| 选区有背景色 | ✅ 第 1–2 行被选部分为深蓝底（`#264F78`），白字仍清晰 |
+| 状态栏位置段 | ✅ `行 3, 列 15` |
+| 状态栏选区段 | ✅ `· 选中 28 字` |
+| 中文渲染 | ✅ `第一行：中文测试` 与正文列对齐 |
+| emoji 渲染 | ✅ `😀🎉` 两个彩色字形，没有变方块 |
+| Tab 渲染 | ✅ 第 4 行按 4 列制表位缩进 |
+| 状态栏完整 | ✅ `sample-cjk.txt — 171 字节 · 5行 · 行 3, 列 15 · 选中 28 字 · [完整]` |
+
+**状态栏那一行有个取舍**：有选区时**不显示** `UTF-8 · 混合 (LF 主导)` 那段。
+状态栏容量估算按拉丁码元反解（0.49 系数），而 `· 选中 28 字` 里的中文比拉丁宽一倍，
+估算会认为放得下、`DrawTextW` 却用 `DT_END_ELLIPSIS` 把结尾切成 `· 选…`。
+要么改容量公式（会撞坏 R7 的八段验收断言），要么由调用方在「多出来一段」时自己
+让位 —— 选了后者。光标位置与选区是用户正在操作的量，编码/换行是打开时看一眼的
+属性，且它在 `render_status_full`（`--startuptime`、单测）里仍然完整。
+
+### 7.3 抓到的真 bug
+
+| # | 现象 | 根因 | 修法 |
+|---|---|---|---|
+| 1 | **任何编辑之后** `Document::offset_of_line` 返回错的行首 | 旧实现按「每片有几条行尾」在树上下降，隐含前提「每片起点都是行首」；删除会把一片切成两半，后半截起点在行中间 | 重写成字节游标走 `chunks`；并为跨片段边界的 CRLF 补偿 |
+| 2 | 连按退格只有第一次生效；上下移动光标落到行中间 | #1 的下游症状 | 同 #1 |
+| 3 | 光标「移动」了但位置没变时不断开撤销批次 | `move_to` 里判的是 `head != before.head`，于是 `End` 在行尾按（位置不变）不 break | 改成「执行了移动动作就 break」，与位置是否变化无关 |
+| 4 | `Ctrl+→` 一次吃掉两个字符 | `word_right` 从 `rel` 起找下一个 kind 变化，等于把 `rel` 处的字符也算进去了 | 显式先跳过 `rel` 处的字符再扫 |
+| 5 | 状态栏显示 `· 行 行 3, 列 15` | `render_status_fitted` 已经拼了 `" · 行 "` 前缀，位置段又写了一次 | 位置段只提供 `N, 列 M` |
+| 6 | 首次编辑之后状态栏**整条空白** | `status_parts.max_units` 初值是 0，只有 `WM_SIZE` 会填它；编辑路径可能先跑到 | 每次拼状态栏前按当前客户区宽度重算容量，并与旧值取大 |
+
+#1 值得单独记一笔：**旧测试抓不到它**。`offset_of_line_is_the_inverse_of_line_of_offset`
+只验「往返一致」，而错位之后两个函数会**一致地错**（`line_of_offset(17) == 3` 也成立）。
+新测试 `offset_of_line_matches_the_reference_after_edits` 改拿**字节参考模型**对拍。
+
+### 7.4 新增测试
+
+**`crates/shell/src/caret/tests.rs`（29 个）**：字符/词/行/文档四级的移动、跨行不踩 EOL
+字节、竖直移动保持目标列（含短行、CJK、Tab）、UTF-8 边界、非法 UTF-8 不 panic、
+鼠标命中与 `caret_rect` 互为逆运算、双击选词三击选行、1 MiB 单行只读一窗。
+
+**`crates/shell/src/editor/tests.rs`（22 个）**：插入/删除/换行（按文件 eol 风格）、
+退格整条吃 CRLF、连续输入合成一个撤销单元、光标移动断开批次、只读拒绝、
+`DocSource::read` 被硬钳到 64 KiB。
+
+**`crates/shell/src/clipboard.rs`（4 个）**：ASCII / 空串 / 中文+emoji 的往返。
+
+**`crates/core/src/piece/tests.rs`（+1）**：`offset_of_line_matches_the_reference_after_edits`。
+
+**`benches/src/bin/keystroke.rs`（5 个）**：百分位口径、参数解析、两条预算常量、
+与 `app` 的布局常量对齐。
+
+### 7.5 复跑
+
+```powershell
+$env:CARGO_HOME = "C:\Users\llzx3\AppData\Local\Temp\pdc"
+$env:CARGO_TARGET_DIR = "F:\srcs\ProjectDocs\target"
+cargo build --release
+
+# 全部测试（P4b 之后：core 204 + shell 151 + text 175 + …）
+cargo test --workspace
+
+# NFR-1.5 的验收：两个尺寸都必须 ok:true
+cargo run --release -p projectdocs-benches --bin keystroke -- --path benchdata\s8m.bin --keys 300
+cargo run --release -p projectdocs-benches --bin keystroke -- --path benchdata\s1g.bin --keys 300
+
+# 读路径没有回归
+cargo run --release -p projectdocs-benches --bin open -- --path benchdata\s1g.bin --runs 10
+cargo run --release -p projectdocs-benches --bin scroll -- --path benchdata\s1g.bin --runs 30
+
+# 视觉验收
+pwsh -File research\gui-mode\shot-window.ps1 -File benchdata\sample-cjk.txt `
+  -Out research\gui-mode\data\shots\p4-edit-smoke.png -Drag '120,55,430,110'
+```
+
+读路径回归的实测值：`open total_us_p50 = 204 µs`（与 P4a 的 200 µs 同级）；
+`scroll frame_us_p50 = 131 µs`、`bytes_read_per_frame_p50 = 131,072 B`（与 R5 完全相同）。
+
+### 7.6 没做 / 留给 P5
+
+- **保存**。改动能进内存与撤销栈，但 `Ctrl+S` 与写回文件都还没有。这是 P5 的第一件事。
+- **IME**。当前状态：`WM_CHAR` 只收可打印字符，`Enter`/`Esc`/`Backspace` 走
+  `WM_KEYDOWN`，所以「不丢字符、不吞字符」这两条最低要求满足；但**没有** `WM_IME_*`
+  处理，中文输入法下的候选窗口位置由系统决定（可能盖住光标附近）。真正的 IME
+  合成串渲染要等一条独立的输入法路径。
+- **多光标、矩形选区、列模式**。
+- **自动换行**。长行现在是横向截断（`DEFAULT_MAX_COLUMNS = 5120`），没有软换行。
+- **Tab 插入与缩进**：`Tab` 键目前不插入制表符（只用方向键/字符/回车/退格）。
+- **选中即拖拽移动文本**、**中键粘贴**、**右键菜单**。
+---
+
+*本文件的每个数字都由 2026-11-24 的一次复跑产生。阶段二未完，P5 起会继续追加。*

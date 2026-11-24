@@ -71,7 +71,13 @@ const STATUS_BG: u32 = 0x00CC_7A00;
 const STATUS_FG: u32 = 0x00FF_FFFF;
 /// 光标颜色（白）。
 const CARET_FG: u32 = 0x00FF_FFFF;
-/// **R5**：`Ctrl+G` 输入条的底色（比正文略亮，像一个「浮层」）。
+/// **P4b**：选区底色（`#264F78`，VS Code Dark+ 的选区色）。
+///
+/// 它是**半透明的替代品**：GDI 的 `FillRect` 不混合（没有 alpha），所以直接用
+/// 一个在深色底上既看得清、又不盖住白字的实色。选这个蓝而不是「把背景调亮」，
+/// 是因为亮背景会让白字对比度下降 —— 选区里的字必须和选区外一样好读。
+const SELECTION_BG: u32 = 0x0078_4F26;
+/// **P4b**：`Ctrl+G` 输入条的底色（比正文略亮，像一个「浮层」）。
 const PROMPT_BG: u32 = 0x002D_2D30;
 /// **R5**：输入条底部的强调线（用状态栏那个蓝，与「这是 UI 控件」呼应）。
 const PROMPT_EDGE: u32 = 0x00CC_7A00;
@@ -173,6 +179,22 @@ pub struct Frame<'a> {
     /// 子窗口要多一次 `CreateWindowExW` + 焦点管理 + 自己的窗口过程，
     /// 而需求只要「一个自绘的单行输入框」。
     pub prompt: Option<&'a [u16]>,
+    /// **P4b**：选区在可见区里占的每一段：`(相对行号, 起屏幕列, 止屏幕列)`。
+    ///
+    /// 由 `caret::selection_rows` 产出（它只返回**可见**的行，所以一条 5 万行的
+    /// 选区也只给一屏）。空切片 = 没有选区。
+    ///
+    /// 为什么按「行 + 列区间」而不是「两个偏移」：`view` 这一层不该知道字节偏移
+    /// （那是 `caret` 的事），它只负责把列区间变成矩形 —— 与它画字的坐标系完全一致
+    /// （同一套 `char_w` / `row_h`），所以选区不可能与文字错位。
+    pub selection_rows: &'a [(u32, u32, u32)],
+    /// **P4b**：光标矩形的像素位置（相对正文区左上角）：`(x, y, 宽, 高)`。
+    ///
+    /// `None` = 不画光标（没有打开文件 / 光标不在视口里）。它由
+    /// `caret::caret_rect` 产出 —— 绘制层**不做任何**坐标换算，只把矩形填出来。
+    /// 这是「坐标换算只有一条链」在渲染侧的落点：`view` 一旦自己算，
+    /// 就会有两个可能不一致的换算。
+    pub caret_rect: Option<(i32, i32, i32, i32)>,
 }
 
 /// 字体对象（`Drop` 时删除）。
@@ -244,6 +266,7 @@ struct Resources {
     current_bg: Brush,
     current_edge: Brush,
     status_bg: Brush,
+    selection: Brush,
     caret: Brush,
     prompt_bg: Brush,
     prompt_edge: Brush,
@@ -277,6 +300,8 @@ impl Resources {
                 .ok_or(DrawFault::NoResource("CreateSolidBrush(current_edge)"))?,
             status_bg: Brush::solid(STATUS_BG)
                 .ok_or(DrawFault::NoResource("CreateSolidBrush(status)"))?,
+            selection: Brush::solid(SELECTION_BG)
+                .ok_or(DrawFault::NoResource("CreateSolidBrush(selection)"))?,
             caret: Brush::solid(CARET_FG)
                 .ok_or(DrawFault::NoResource("CreateSolidBrush(caret)"))?,
             prompt_bg: Brush::solid(PROMPT_BG)
@@ -323,6 +348,21 @@ pub(crate) fn scale_px(v96: i32, scale: f32) -> i32 {
 #[inline]
 pub fn scaled_line_height(scale: f32) -> i32 {
     scale_px(LINE_HEIGHT, scale).max(1)
+}
+
+/// **P4b**：当前 DPI 下的正文左侧内边距（物理像素）。
+///
+/// `app.rs` 的鼠标命中必须用它把客户区 x 换算成「相对正文文字左缘」——
+/// 与绘制用的是**同一个**常量，所以点到的位置不可能比看到的偏。
+#[inline]
+pub fn scaled_text_left_pad(scale: f32) -> i32 {
+    scale_px(TEXT_LEFT_PAD, scale)
+}
+
+/// **P4b**：当前 DPI 下的正文顶部内边距（物理像素）。见 [`scaled_text_left_pad`]。
+#[inline]
+pub fn scaled_text_top_pad(scale: f32) -> i32 {
+    scale_px(TEXT_TOP_PAD, scale)
 }
 
 /// 当前 DPI 下的状态栏高度（物理像素）。
@@ -532,6 +572,30 @@ pub fn draw_frame(
                     );
                 }
 
+                // ── P4b：选区底色（在字之前、当前行带之后）─────────────────
+                //
+                // 顺序：背景 → 当前行带 → **选区** → 字。选区必须盖住当前行带
+                // （否则光标所在那一行的选区会看不见），又必须被字盖住。
+                for &(row, x0, x1) in frame.selection_rows {
+                    if row as usize >= draw_n || x1 <= x0 {
+                        continue;
+                    }
+                    let y = top_pad + row as i32 * geo.row_h;
+                    let left = geo.text_x + x0 as i32 * geo.char_w;
+                    let right = geo.text_x + x1 as i32 * geo.char_w;
+                    let _ = fill(
+                        hdc,
+                        &res.selection,
+                        RECT {
+                            left,
+                            top: y,
+                            // 至少 1 px 宽：零宽选区（点在行尾）看不出来会让人以为没选上。
+                            right: right.max(left + 1).min(w),
+                            bottom: (y + geo.row_h).min(body_h),
+                        },
+                    );
+                }
+
                 // ── 正文：逐行 ExtTextOutW（GDI 评估 §3.2 的结论）──────────
                 let _ = SetTextColor(hdc, COLORREF(FG));
                 for (i, row) in frame.rows.iter().take(draw_n).enumerate() {
@@ -599,15 +663,33 @@ pub fn draw_frame(
                             bottom: (cy + geo.row_h).min(body_h),
                         },
                     );
-                    let cx = geo.text_x + frame.caret_col as i32 * geo.char_w;
+                    // **P4b**：光标矩形由 `caret::caret_rect` 算好传进来。
+                    //
+                    // 为什么不在这一层自己按 `caret_col × char_w` 算：那会变成
+                    // **第二个**坐标换算点。中文（占 2 列）、Tab（进到下一个 4 列
+                    // 制表位）、行尾之后（点击行尾时列数等于行长）三种情况下，
+                    // 「列 × 字宽」与真实字形的左缘并不相等，两处算法一旦有一点
+                    // 差别，光标就会与它指示的那个字错开半格到一整格。
+                    //
+                    // `caret_rect` 是唯一的换算点；这一层只做填充。
+                    let (cx, cy_caret, cw, ch) = match frame.caret_rect {
+                        Some((x, y, w, h)) => (x, y, w, h),
+                        // 没有矩形（还没来得及算）：按旧口径画在行首。
+                        None => (
+                            geo.text_x + frame.caret_col as i32 * geo.char_w,
+                            cy,
+                            scale_px(CARET_WIDTH, scale),
+                            geo.row_h,
+                        ),
+                    };
                     let _ = fill(
                         hdc,
                         &res.caret,
                         RECT {
                             left: cx,
-                            top: cy + 1,
-                            right: (cx + scale_px(CARET_WIDTH, scale)).min(w),
-                            bottom: (cy + geo.row_h - 1).min(body_h),
+                            top: cy_caret + 1,
+                            right: (cx + cw.max(1)).min(w),
+                            bottom: (cy_caret + ch.max(2) - 1).min(body_h),
                         },
                     );
                 }
@@ -1316,3 +1398,8 @@ mod tests {
         assert_ne!(DrawFault::NoResource("x"), DrawFault::NoResource("y"));
     }
 }
+
+
+
+
+

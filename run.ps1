@@ -41,11 +41,11 @@
     窗口会留在桌面上，按 Alt+F4 或关掉即可。
 
 .PARAMETER Bench
-    **跑全部基准**（SPEC §13 的五个 + R5/R2/R7/P1 追加的四个），结果落到
+    **跑全部基准**（SPEC §13 的五个 + R5/R2/R7/P1/P4b 追加的五个），结果落到
     `benchdata/results/<stamp>.json`（每行一个基准的 JSON 输出），并把每个基准
     「回答什么问题」打出来。
 
-    九个基准各自回答一个问题（这正是 SPEC §13「每个只回答一个问题」的落实）：
+    十个基准各自回答一个问题（这正是 SPEC §13「每个只回答一个问题」的落实）：
       gen      能不能在秒级造出一个指定大小/行密度的测试文件？（不做测量）
       open     打开要多久？它与文件大小有关吗？（映射 / 首屏 / 全索引）
       bw       扫描吞吐与线程扩展性 —— 「索引必须并行」的直接验证
@@ -53,6 +53,7 @@
       tb2      超大文件（1 TiB 稀疏）的偏移运算与窗口滑动
       scroll   连续滚动每帧多久？读多少字节？（「滚动不读全文」的唯一直接证据）
       edit     编辑成本随片段数还是随文件大小增长？（txn = 生产路径 / raw = 旧路径）
+      keystroke 一次按键多久、读多少字节？8 MiB 与 1 GiB 必须同一量级（NFR-1.5）
       startup  真的启动一次 editor，T1（进程内 main → 首帧提交）是多少？
       tier     这个文件被判到哪一档？超长行会不会卡死？
 
@@ -254,7 +255,7 @@ if ($PSBoundParameters.ContainsKey('Bench') -or $BenchOnly) {
     $lines = New-Object System.Collections.Generic.List[string]
 
     # 要跑哪些（裸 `-Bench` 跑全部；`-BenchOnly open,scroll` 只跑指定的）。
-    $all = @('gen', 'open', 'bw', 'probe', 'tb2', 'scroll', 'edit', 'startup', 'tier')
+    $all = @('gen', 'open', 'bw', 'probe', 'tb2', 'scroll', 'edit', 'keystroke', 'startup', 'tier')
     $wanted = if ($BenchOnly) {
         ($BenchOnly -join ',') -split '[,\s]+' | Where-Object { $_ }
     } else {
@@ -275,6 +276,7 @@ if ($PSBoundParameters.ContainsKey('Bench') -or $BenchOnly) {
         tb2     = '超大文件（1 TiB 稀疏）的偏移运算与窗口滑动是否仍然与 32 位无关'
         scroll  = '连续滚动每帧多久、读多少字节？（滚动不读全文的唯一直接证据）'
         edit    = '编辑成本随片段数还是随文件大小增长？（txn = 生产路径 / raw = 旧路径）'
+        keystroke = '一次按键（插入→提交→跟随→重排一屏）多久、读多少字节？与文件大小无关吗？'
         startup = '真的启动一次 editor，T1（进程内 main → 首帧提交）是多少？'
         tier    = '这个文件被判到哪一档？超长行会不会卡死？'
     }
@@ -347,6 +349,12 @@ if ($PSBoundParameters.ContainsKey('Bench') -or $BenchOnly) {
     if ($wanted -contains 'startup') {
         Invoke-Bench startup @('--path', $s1g, '--runs', '20')
     }
+    if ($wanted -contains 'keystroke') {
+        # **必须跑两个尺寸**：1 GiB 与 8 MiB 报出同一量级才是「按键与文件大小无关」
+        # 的证据（P4b 之前 1 GiB 上单次按键实测 237 ms）。
+        Invoke-Bench keystroke @('--path', $s8m, '--keys', '300')
+        Invoke-Bench keystroke @('--path', $s1g, '--keys', '300')
+    }
     if ($wanted -contains 'tier') {
         if (-not (Test-Path $ll100m)) {
             Write-Host "缺少 $ll100m，用 gen 造一条 100 MB 的单行……" -ForegroundColor Yellow
@@ -390,3 +398,4 @@ ProjectDocs 构建脚本
   代理             = $env:PDC_HTTP_PROXY（配置在 <CARGO_HOME>\config.toml）
 "@
 }
+
