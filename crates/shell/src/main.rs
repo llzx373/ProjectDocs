@@ -1322,8 +1322,12 @@ fn tree_probe(path: &str, parsed: &ParsedArgs) -> ExitCode {
 ///
 /// # 硬失败
 ///
-/// 任何一屏读超过文件的 **1/8** 就硬失败 —— 那条界线远宽于实测（实测在 0.0x% 量级），
-/// 它是防「有人把 `read_range` 换成读全文」的那道闸。
+/// 一屏读量超过**结构性上界**（`LOOKBACK_BYTES` + 前向 40×256×2 ≈ 84 KiB）就硬失败。
+/// 那条上界**与文件大小无关** —— 所以大小文件跑同一条断言，而「读全文」的回归
+/// 在大文件上会被它抓住（读 16 MB 远超 84 KiB）。
+///
+/// 为什么不用「≤ 文件的 1/8」：那在小文件上是错的（一个 170 KB 的文档，一屏窗口
+/// 75,776 B 就是 44%，而它并没有读全文）。第一版就是这么写的，实跑当场红了一次。
 fn preview_probe(path: &str, parsed: &ParsedArgs) -> ExitCode {
     let reads_before = crate::preview::reads();
     let file = std::path::Path::new(path);
@@ -1347,6 +1351,7 @@ fn preview_probe(path: &str, parsed: &ParsedArgs) -> ExitCode {
     let points: [(&str, u64); 3] = [("head", 0), ("middle", mid), ("tail", tail)];
     let mut worst_bytes = 0u64;
     let mut worst_ratio = 0.0f64;
+    let mut worst_reads = 0u64;
     let mut lines_seen = 0usize;
     let mut cell = String::new();
     for (label, line) in points {
@@ -1374,6 +1379,7 @@ fn preview_probe(path: &str, parsed: &ParsedArgs) -> ExitCode {
             lines_seen = lines_seen.max(flow.rows.len());
         }
         worst_bytes = worst_bytes.max(read_bytes_max);
+        worst_reads = worst_reads.max(reads_max);
         if file_bytes > 0 {
             worst_ratio = worst_ratio.max(read_bytes_max as f64 / file_bytes as f64);
         }
@@ -1387,7 +1393,7 @@ fn preview_probe(path: &str, parsed: &ParsedArgs) -> ExitCode {
     let reads_after = crate::preview::reads();
     if parsed.json {
         println!(
-            "{{\"probe\":\"preview\",\"path\":\"{}\",\"file_bytes\":{},\"total_lines\":{},\"runs\":{},\"samples\":[{}],\"worst_read_bytes\":{},\"worst_ratio\":{:.6},\"window_bytes\":{},\"rows\":{},\"reads_before\":{},\"reads_after\":{}}}",
+            "{{\"probe\":\"preview\",\"path\":\"{}\",\"file_bytes\":{},\"total_lines\":{},\"runs\":{},\"samples\":[{}],\"worst_read_bytes\":{},\"worst_ratio\":{:.6},\"worst_reads\":{},\"window_bytes\":{},\"rows\":{},\"reads_before\":{},\"reads_after\":{}}}",
             report::escape(path),
             file_bytes,
             total_lines,
@@ -1395,6 +1401,7 @@ fn preview_probe(path: &str, parsed: &ParsedArgs) -> ExitCode {
             cell,
             worst_bytes,
             worst_ratio,
+            worst_reads,
             crate::preview::LOOKBACK_BYTES,
             lines_seen,
             reads_before,
@@ -1402,18 +1409,32 @@ fn preview_probe(path: &str, parsed: &ParsedArgs) -> ExitCode {
         );
     } else {
         eprintln!(
-            "{path}：{file_bytes} 字节 / {total_lines} 行（{runs} 次 × {} 个采样点）\n  最坏一屏读 {worst_bytes} 字节（占文件 {:.4}%）\n  一次最多 {} 次 read_range；一屏最多 {lines_seen} 行\n  回看窗口上界 {} 字节；读计数 {reads_before} → {reads_after}",
+            "{path}：{file_bytes} 字节 / {total_lines} 行（{runs} 次 × {} 个采样点）\n  最坏一屏读 {worst_bytes} 字节（占文件 {:.4}%，{worst_reads} 次 read_range）\n  一屏最多 {lines_seen} 行；回看窗口上界 {} 字节\n  读计数 {reads_before} → {reads_after}",
             points.len(),
             worst_ratio * 100.0,
-            0,
             crate::preview::LOOKBACK_BYTES,
         );
     }
-    // 硬断言：一屏读量绝不能超过文件的 1/8（那条闸挡住了「读全文」的回归）。
-    if file_bytes > 0 && worst_bytes * 8 > file_bytes {
+    // 硬断言：一屏读量必须**与文件大小无关** —— 也就是说它有一个**绝对**上界。
+    //
+    // # 为什么判据是绝对字节数而不是比例
+    //
+    // 第一版判的是「≤ 文件的 1/8」。它在**小文件**上是错的：一个 170 KB 的文档，
+    // 一屏的窗口本来就是 64 KiB 回看 + 10 KiB（75,776 B），那是 44% —— 而它**没有**
+    // 读全文（读的是同一小段）。比例这条判据把「合法的小文件」判成了回归，
+    // 实跑时当场红了一次。
+    //
+    // 正确的判据是代码的**结构性上界**：`window_from` 最多读
+    // `LOOKBACK_BYTES`（64 KiB）回看 + 前向 `want × 256` 字节（40 行 = 10 KiB），
+    // 乘 2 留一倍余量。它**与文件大小无关**，所以大文件小文件跑同一条断言 ——
+    // 这才是「滚一屏不吃全文」的可断言形式（实测见提交正文：1.85 MB 与 16.6 MB
+    // 两份文档的读量**一个字节都不差**，都是 75,776 B）。
+    let ceiling = u64::from(crate::preview::LOOKBACK_BYTES) + 40 * 256 * 2;
+    if worst_bytes > ceiling {
         eprintln!(
-            "editor {VERSION}：一屏读了 {worst_bytes} 字节，超过文件（{file_bytes}）的 1/8 —— \
-             这是「滚一屏吃全文」"
+            "editor {VERSION}：一屏读了 {worst_bytes} 字节，超过结构性上界 {ceiling} \
+             （回看上界 {} × 1 + 前向 40×256 × 2）—— 这是「滚一屏吃全文」",
+            crate::preview::LOOKBACK_BYTES
         );
         return ExitCode::from(cli::EXIT_FAILURE);
     }
