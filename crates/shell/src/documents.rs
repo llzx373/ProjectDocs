@@ -192,6 +192,38 @@ impl Buffer {
     pub(crate) fn len(&self) -> u64 {
         self.doc().map(|d| d.len()).unwrap_or(0)
     }
+
+    /// **批次 1.3**：把这个缓冲身上的**外部资源**立刻放开（不等 `Drop`）。
+    ///
+    /// # 它放开什么，不放开什么
+    ///
+    /// | 资源 | 这里做 | 什么时候做 |
+    /// |---|---|---|
+    /// | 后台索引线程 | `cancel()` + `join`（经 [`IndexState::release_background`]） | **现在** |
+    /// | 保存线程 | `cancel()`（不 `join` —— 见下） | **现在** |
+    /// | `Document` / 映射 / `LineIndex` / `Engine` / 首屏视图 | 什么都不做 | `Buffer` 真的 drop 时（内存由 `Drop` 释放，没人能提前「部分 drop」） |
+    ///
+    /// # 为什么保存线程只 cancel 不 join
+    ///
+    /// 索引线程的 `join` 等的是一个 4 MiB 步（毫秒级，可接受）；
+    /// 而保存线程可能正处在一次 1 GiB 的全量写里（秒级）。关闭一个标签时把
+    /// 用户卡在「等上一次保存写完」上是不可接受的 —— 而且**不应该**：用户按
+    /// `Ctrl+W` 关的是一个他确认过的标签（`close::decide` 在 `saving` 时返回
+    /// `SaveThenQuit`，根本走不到这里）。这里的 `cancel` 是给「保存线程已经
+    /// 收尾但句柄还挂着」那种尾巴用的，真正的 `join` 留给 `SaveJob::drop`。
+    ///
+    /// # 为什么关标签要调它，而不是等 `Vec::remove` 把 `Buffer` drop 掉
+    ///
+    /// 因为 `Drop` 会在 `close` **返回之后**的某个时刻发生（实际是同一行，但
+    /// 语义上不由 `close` 保证），而「关闭标签释放索引」的验收要的是**可观测的
+    /// 那一刻**：`close` 返回时线程就已经不在了。1.3 的测试
+    /// `closing_a_tab_cancels_its_running_index_before_returning` 钉的就是它。
+    pub(crate) fn release(&mut self) {
+        self.opened.index.release_background();
+        if let Some(job) = &self.save_job {
+            job.cancel();
+        }
+    }
 }
 
 /// **本批次的核心**：N 个缓冲 + 一个 `active` 下标。
@@ -379,17 +411,36 @@ impl Documents {
     ///    若关掉的是最后一个且它正在被看，则落到新的最后一个（I2）。
     ///
     /// 被关掉的缓冲的 `save_job` / `Document` / `LineIndex` / `Engine` 随 `Buffer`
-    /// 一起 `Drop` —— 这就是批次 1.3「关闭标签释放索引」的实现位置（先在这里
-    /// 把语义定下来，1.3 只需要验证内存）。
+    /// 一起 `Drop` —— 但**在那之前**先做一步显式释放，见下。
     ///
-    /// `#[allow(dead_code)]`：1.2 的「关闭标签」要调它（还有 `Ctrl+W`）。本批次
-    /// 没有生产调用点，但语义三条（拒绝关最后一个 / 左移下标 / 落回新的末尾）
-    /// 都由 `documents` 的单元测试钉住 —— 1.2 接上来时不需要重新决定这三条。
+    /// # 释放（批次 1.3 的实现位置）
+    ///
+    /// 本函数做**两步**，顺序不能反：
+    ///
+    /// 1. [`Buffer::release`]：取消并 `join` 那个缓冲**正在跑的后台索引线程**，
+    ///    并给保存线程置取消位。这一步是**同步**的，所以本函数返回时那些线程
+    ///    已经不在了 —— 「关闭标签释放索引」的可观测那一刻就在这里。
+    /// 2. `Vec::remove`：把这个 `Buffer` 从容器里摘掉，它随即 drop，
+    ///    连带 `Document`（含映射与撤销栈）、`LineIndex`、`Engine`、`SaveJob`。
+    ///
+    /// 为什么不能只做第 2 步（1.1 的做法）：`Drop` 的 `join` 是**兜底**，
+    /// 它保证「不泄漏」，但不保证「什么时候不泄漏」。对一个刚打开 1 GiB、
+    /// 后台还要扫 300 ms 的文件按 `Ctrl+W`，用户会为一次他刚反悔的打开
+    /// 等上一个扫描周期 —— 那是本批次要修的东西。
+    ///
+    /// 为什么第 1 步必须在 `remove` **之前**：`remove` 之后就拿不到那个缓冲了
+    /// （除非先把 `Buffer` 从 `Vec` 里 `swap_remove` 出来成一个局部变量，那会让
+    /// 「谁负责 drop 它」多出一个出口）。
+    ///
+    /// `#[allow(dead_code)]`：1.2 的「关闭标签」要调它（还有 `Ctrl+W`）。
+    /// 本批次的生产调用点是 `app::close_tab_now`，测试直接拿它做断言。
     #[allow(dead_code)]
     pub fn close(&mut self, index: usize) -> bool {
         if self.buffers.len() <= 1 || index >= self.buffers.len() {
             return false;
         }
+        // ① 先放开外部资源（线程）；② 再摘掉，内存由 `Buffer` 的 `Drop` 交还。
+        self.buffers[index].release();
         self.buffers.remove(index);
         if self.active >= self.buffers.len() {
             self.active = self.buffers.len() - 1;
@@ -461,7 +512,7 @@ mod tests {
             const { std::cell::RefCell::new(Vec::new()) };
     }
 
-    /// 造一个**真实 1 GiB** 的临时文件并打开它（只在 `#[ignore]` 的重测试里用）。
+    /// 造一个**真实 1 GiB** 的临时文件并打开它（只在重测试里用）。
     ///
     /// # 为什么不用 `benchdata/s1g.bin`
     ///
@@ -471,6 +522,17 @@ mod tests {
     ///
     /// 造 1 GiB 要几十毫秒（顺序写），比读一次基准文件更慢 —— 但它是隔离的。
     fn gib_buffer(name: &str) -> Buffer {
+        gib_buffer_with(name, true)
+    }
+
+    /// [`gib_buffer`] 的完整版：`index_enabled == false` 时那份 1 GiB 不建索引。
+    ///
+    /// 1.3 的释放测试需要一个**必定走后台**的索引（侧车不存在 → 未命中 →
+    /// `BackgroundIndex::spawn`），所以那份必须 `index_enabled = true`；
+    /// 而「1 GiB 与 8 MiB 同开」的隔离测试要的是**切换时不重建**，索引开与不开
+    /// 都成立，用 `false` 省掉一次 300 ms 的扫描（它跑在后台线程上，但仍会与
+    /// 主线程抢页缓存）。
+    fn gib_buffer_with(name: &str, index_enabled: bool) -> Buffer {
         use std::io::Write;
         let file = projectdocs_testutil::TempPath::with_ext("shell/documents", name, ".bin", b"");
         // 与 `gen` 基准同一个进制：`abcdefghij` 填充 + 每 120 字节一个 `\n`，
@@ -507,8 +569,14 @@ mod tests {
             "测试文件必须正好 1 GiB"
         );
         let mut trace = StartupTrace::new(std::time::Instant::now());
-        let opened =
-            crate::app::open_file_indexed(path.to_str().unwrap(), false, 10, true, None, &mut trace);
+        let opened = crate::app::open_file_indexed(
+            path.to_str().unwrap(),
+            false,
+            10,
+            index_enabled,
+            None,
+            &mut trace,
+        );
         assert!(opened.error.is_none(), "{:?}", opened.error);
         GUARDS.with(|g| g.borrow_mut().push(file));
         Buffer::new(opened, Some(crate::app::Editing::for_test(0)), path)
@@ -864,5 +932,276 @@ mod tests {
         assert!(b.error().is_some());
         assert!(!b.is_dirty());
         assert_eq!(b.len(), 0);
+    }
+
+    // ══════════════════════════════════════════════════════════════════
+    // 批次 1.3（PLAN §3 第 3 项）：关闭标签释放索引 / 1 GiB 与 8 MiB 同开不叠加失控
+    // ══════════════════════════════════════════════════════════════════
+    //
+    // # 为什么这三条用**结构性断言**而不是 RSS
+    //
+    // 见 `research/phase-3/RESULTS-1.3.md` §3.2。一句话：mmap 的 1 GiB 窗口只占
+    // 地址空间，驻留页随页缓存与工作集裁剪上下浮动（本机同一进程连测两次的
+    // WorkingSet 差 30–60 MB），而这里要分辨的差异是「有没有多一份 Document /
+    // 有没有重建一次索引」—— 后者的可观测形式是**指针变没变、Arc 计数变没变**，
+    // 它们是确定的、与系统状态无关的。RSS 做不到这一点。
+
+    /// 「关闭标签时，那个缓冲的后台索引任务在 `close` 返回前被**主动释放**了」。
+    ///
+    /// # 判据：`released` 标志（`cancel` + `join` 都走完了）
+    ///
+    /// 这是本批次唯一「关闭标签释放索引」的可观测证据，而不是「结构体被 drop 了」。
+    /// 两条路径的差别就在这里：
+    ///
+    /// | 实现 | `released` |
+    /// |---|---|
+    /// | `Documents::close` 先 `Buffer::release()` 再 `remove`（本批次） | **`true`** |
+    /// | `close` 只 `remove`，让 `Buffer` 的 `Drop` 兜底（1.1 的行为） | **`false`** |
+    ///
+    /// 为什么不是「看耗时」或「看 `handle` 还在不在」：
+    ///
+    /// - **耗时**：取消之后线程只等一个 4 MiB 步，但**不取消**时它要扫完 1 GiB ——
+    ///   而 1 GiB 在页缓存热了之后只要 30–80 ms。第一次实现正是用「< 100 ms」
+    ///   当判据，造红实验（删掉 `release()`）**照样绿** —— 那是一条假断言。
+    ///   现在改成读标志，造红时必然红。
+    /// - **`handle`**：两条路径都会把它取走，区分不了。
+    ///
+    /// # 它怎么才会红（实测）
+    ///
+    /// 删掉 `Documents::close` 里的 `self.buffers[index].release()` →
+    /// `released` 保持 `false` → 断言红。已做过这次造红实验。
+    #[test]
+    fn closing_a_tab_cancels_its_running_index_before_returning() {
+        // 1 GiB 的临时文件 + 侧车不存在 → 打开必定走 `BackgroundIndex::spawn`。
+        let gib = gib_buffer("release-gib");
+        // 前置条件 ①：它真的在后台建（而不是侧车命中）。
+        assert!(
+            gib.opened.index.is_building(),
+            "1 GiB 首次打开必须走后台索引（侧车应当不存在）"
+        );
+        // 前置条件 ②：后台任务挂着，且**还没**被主动释放。
+        let before = crate::app::index_probe(&gib);
+        assert!(before.attached, "后台索引必须挂着一个线程：{before:?}");
+        assert!(!before.released, "刚打开时不应当是「已释放」：{before:?}");
+
+        let mut docs = Documents::single(buf("release-small", b"tiny\n"));
+        docs.push(gib);
+
+        // 取出那个 `Arc<AtomicBool>` 的观察句柄 —— `Buffer` 一被 remove 就拿不到了。
+        // 这是测试唯一需要的「提前抓一份」：它持有的是标志本身（`Arc`），不是缓冲。
+        let released_flag = docs.buffers()[1]
+            .opened
+            .index
+            .release_flag()
+            .expect("Building 一定带着释放标志");
+
+        // 关闭那个 1 GiB 的缓冲（`active` 现在指着它）。
+        assert!(docs.close(1), "应该关得掉");
+        assert_eq!(docs.len(), 1);
+
+        // 断言 ①（核心）：关闭**主动**释放了后台任务。
+        assert!(
+            released_flag.load(std::sync::atomic::Ordering::Acquire),
+            "关闭标签必须主动释放后台索引（cancel + join），而不是留给 Drop 兜底"
+        );
+        // 断言 ②：内容层面的释放 —— 容器里不再有那个文件。
+        assert!(
+            !docs.buffers()[0]
+                .path()
+                .to_string_lossy()
+                .contains("release-gib"),
+            "剩下的是小文件，不是 1 GiB 那个"
+        );
+        // 断言 ③：容器里没有任何缓冲还在后台建索引。
+        assert!(
+            !docs.buffers().iter().any(|b| b.opened.index.is_building()),
+            "关闭之后容器里不该还有在建的索引"
+        );
+    }
+
+    /// 同一文件句柄的持有数：关闭一个缓冲必须把它贡献的引用**全部**还回去。
+    ///
+    /// # 为什么两个缓冲各自 `File::open`（而不是共享一个 `Arc<File>`）
+    ///
+    /// `SegmentedMap::open_with_window` 每个 `Document` 各 `File::open` 一次，
+    /// 于是同一个文件被两个标签打开时，进程里有两个 `Arc<File>` 计数器
+    /// （各自 count = 1 起）。这条测试用的是**两个不同的文件**，但断言的是同一件事：
+    /// 每个缓冲的计数回去之后**互相独立**，谁也不欠谁。
+    ///
+    /// # 它怎么才会红
+    ///
+    /// | 造红方式 | 哪一条断言先红 |
+    /// |---|---|
+    /// | `Documents::close` 里把 `remove` 换成 `mem::forget` / `ManuallyDrop` | `after == base + 1`（计数没回落）|
+    /// | `open_file_indexed` 把映射缓存到一个全局池里 | 关掉之后计数不下 → 第一条红 |
+    /// | `Buffer::new` clone 了上一个缓冲的 `Document` | 两个缓冲的计数在关闭前就相互串了 → 第二条红 |
+    #[test]
+    fn closing_a_tab_gives_back_every_file_reference() {
+        // 两个独立的打开（各自的 `Arc<File>`，各自 count = 1）。
+        let a = buf("refs-a", b"alpha\n");
+        let b = buf("refs-b", b"bravo\n");
+
+        // 两条都应当是 1：没有任何 `SegmentReader` 在外面（索引已关、没在保存）。
+        assert_eq!(crate::app::file_refs(&a), Some(1), "刚打开的缓冲只该有一个持有者");
+        assert_eq!(crate::app::file_refs(&b), Some(1), "另一个同理");
+
+        let mut docs = Documents::single(a);
+        docs.push(b);
+        // 关掉 0 号：它自己的引用全部还回去，1 号（现在是 0 号）一根毛都不少。
+        assert!(docs.close(0));
+        assert_eq!(docs.len(), 1);
+        assert_eq!(
+            crate::app::file_refs(&docs.buffers()[0]),
+            Some(1),
+            "关掉的是别人，剩下的缓冲不该少一个持有者"
+        );
+        assert!(
+            docs.buffers()[0].path().to_string_lossy().contains("refs-b"),
+            "剩下的是 refs-b"
+        );
+    }
+
+    /// **PLAN 的验收标准**：1 GiB 与 8 MiB 同开，来回切 20 次，
+    /// 任何「重建索引 / clone 文档 / 多出持有」都留不下痕迹。
+    ///
+    /// # 「不叠加失控」在这里被翻译成三条确定性的断言
+    ///
+    /// | 失控的形式 | 本测试用什么抓 |
+    /// |---|---|
+    /// | 切标签时**重建索引** | 每个缓冲的 `LineIndex` **地址**（`index_probe().addr`）在切换前后必须逐位相同 |
+    /// | 切换时**clone 一份 `Document`** | 每个缓冲的 `Arc<File>` 计数不变（clone 会 +1），且 `len()` / `undo_depth()` / `piece_count()` 不变 |
+    /// | 每次切换多**一个** `highlight::Engine` | 结构性保证：`engine` 是 `Buffer` 的字段、没有跨缓冲别名（`documents.rs` 里没有 `Rc`/`Arc`/`static`），**不由本测试断言**（见下）|
+    ///
+    /// 它怎么才会红（可造）：
+    /// - 把 `rebuild_after_switch` 里的「不重排」改成「重排」→ 索引指针变；
+    /// - 把 `Documents::switch_to` 改成 `*self = Self::single(自建副本)` → 地址全变；
+    /// - 在 `switch_to` 里 `let _copy = buffers[i].clone()` 式地复制 → `Arc` 计数变。
+    ///
+    /// # 它测不到的那一条（如实写下）
+    ///
+    /// 「多出一个 `highlight::Engine`」**不在**本测试的断言里：`Engine` 是在
+    /// `refresh_highlight` 里建的，而那需要 `HWND`（测试里没有窗口）。这条风险
+    /// 在本项目里由类型系统挡着 —— `engine` 是 `Buffer` 的字段，没有任何代码
+    /// 把它搬出去。把这条写清楚比写一句「也已验证」重要：后者是假话。
+    ///
+    /// # 8 MiB 那份为什么不开索引
+    ///
+    /// 见 `gib_buffer_with` 的文档：这条测的是「切换不重建」，索引开不开都一样；
+    /// 不开省掉一次后台扫描（它虽然不阻塞首帧，但会和这里抢页缓存）。
+    #[test]
+    fn switching_between_a_gib_and_a_mib_does_not_rebuild_anything() {
+        let gib = gib_buffer_with("iso-gib", false);
+        let mib = buf("iso-8m", &eight_mib_text());
+        let mut docs = Documents::single(gib);
+        docs.push(mib);
+        assert_eq!(docs.len(), 2);
+
+        // 基线：每个缓冲的「身份」。
+        let id_before: Vec<_> = docs
+            .buffers()
+            .iter()
+            .map(|b| {
+                (
+                    crate::app::index_probe(b),
+                    crate::app::file_refs(b),
+                    b.len(),
+                    b.doc().unwrap().piece_count(),
+                )
+            })
+            .collect();
+        assert_eq!(id_before[0].1, Some(1), "1 GiB 的映射只该有一个持有者");
+        assert_eq!(id_before[1].1, Some(1), "8 MiB 的映射只该有一个持有者");
+
+        // 来回切 20 次。`target = round % 2` 让第 0 次切到 0 号（从 1 号出发），
+        // 第 19 次切到 1 号 —— 所以 20 次之后停在下标 1。
+        for round in 0..20 {
+            let target = round % 2;
+            assert!(docs.switch_to(target), "第 {round} 次切换应当成功");
+            let now: Vec<_> = docs
+                .buffers()
+                .iter()
+                .map(|b| {
+                    (
+                        crate::app::index_probe(b),
+                        crate::app::file_refs(b),
+                        b.len(),
+                        b.doc().unwrap().piece_count(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                now, id_before,
+                "第 {round} 次切换改动了某个缓冲的身份（索引指针 / 持有数 / 长度 / 片段数）"
+            );
+        }
+        assert_eq!(docs.active_index(), 19 % 2, "20 次之后的下标就是最后一次的目标");
+
+        // 1 GiB 那份的内容没有被 8 MiB 那份顶掉：读前 16 字节仍是它自己的。
+        let head = docs.buffers_mut()[0]
+            .doc_mut()
+            .unwrap()
+            .read_range(0, 16)
+            .expect("1 GiB 必须可读");
+        assert_eq!(&head, b"abcdefghijabcdef", "1 GiB 的前 16 字节");
+        // 8 MiB 那份同理。
+        let head8 = docs.buffers_mut()[1]
+            .doc_mut()
+            .unwrap()
+            .read_range(0, 8)
+            .unwrap();
+        assert_eq!(&head8, b"eight-mb", "8 MiB 的前 8 字节");
+    }
+
+    /// 打开第二个文件**不会**动到第一个的映射（这是 1.1 最容易被写错的一处）。
+    ///
+    /// 它怎么才会红：若 `open_file_indexed` / `Buffer::new` 用了某个全局的
+    /// 「当前映射器」，第二个文件的 `File::open` 会把第一个的句柄换掉 ——
+    /// 那时第一个的计数会变成 0（它自己的 `Arc` 被替换）或内容读回的是第二个文件。
+    #[test]
+    fn opening_a_second_file_does_not_touch_the_first_files_mapping() {
+        let a = buf("map-a", b"AAAA-first-file\n");
+        let refs_a = crate::app::file_refs(&a);
+        assert_eq!(refs_a, Some(1));
+        let mut docs = Documents::single(a);
+        // 打开第二个（一个不同的小文件）。
+        docs.push(buf("map-b", b"BBBB-second-file\n"));
+        // 第一个的计数与内容都没变。
+        assert_eq!(
+            crate::app::file_refs(&docs.buffers()[0]),
+            refs_a,
+            "开第二个文件不该改变第一个的持有数"
+        );
+        let head = docs.buffers_mut()[0]
+            .doc_mut()
+            .unwrap()
+            .read_range(0, 4)
+            .unwrap();
+        assert_eq!(&head, b"AAAA", "第一个缓冲读回的必须是它自己的字节");
+        let head = docs.buffers_mut()[1]
+            .doc_mut()
+            .unwrap()
+            .read_range(0, 4)
+            .unwrap();
+        assert_eq!(&head, b"BBBB", "第二个缓冲读回的必须是它自己的字节");
+    }
+
+    /// 8 MiB 的测试文本（与 `benchdata/s8m.bin` 同构：`abcdefghij` + 每 120 字节换行）。
+    ///
+    /// 为什么自己造而不是读 `benchdata/s8m.bin`：测试不得写基准输入，而
+    /// `TempPath` 的语义就是「这个测试独占的文件」。同构是为了让行数、行宽这些
+    /// 前提与基准一致（见 `gib_buffer_with` 的注释）。
+    fn eight_mib_text() -> Vec<u8> {
+        // 第一行是标记（测试要读它），余下填充到 8 MiB。
+        let mut out = Vec::with_capacity(8 << 20);
+        out.extend_from_slice(b"eight-mb");
+        let target = 8usize << 20;
+        while out.len() < target {
+            out.extend_from_slice(b"abcdefghij");
+            if out.len() % 120 < 10 {
+                out.push(b'\n');
+            }
+        }
+        out.truncate(target);
+        out
     }
 }

@@ -57,12 +57,39 @@ pub enum InitialIndex {
 }
 
 /// 一个后台索引任务：既是进度来源，也是取消入口。
+///
+/// # 它是**每文档一个**，不是一个全局队列（批次 1.3 核实过的事实）
+///
+/// `init` 每遇到「侧车未命中」就 [`BackgroundIndex::spawn`] 一个**新线程**，
+/// 序列号就是那次打开。所以「切标签时在跑的索引会怎样」这个问题的答案是：
+/// **它照跑，且只属于它自己那个文件** —— 别的标签的 `poll_index` 看不见它，
+/// 它的结果也只写回自己那个 `Buffer` 的 `opened.index`。
+///
+/// 代价是 N 个标签同时在建索引就是 N 个线程（每个线程内部再用 rayon 并行）。
+/// 这在 1.3 是**可接受**的：打开路径的纪律是「一次开一个文件、开完立刻让出」，
+/// 而用户不会在一秒里开十个 1 GiB 文件。真要收成队列，那是「打开策略」的改动，
+/// 属于文件树/项目搜索那一批，不属于隔离性。
 pub struct BackgroundIndex {
     build: Arc<IndexBuild>,
     done: Arc<AtomicBool>,
     slot: Arc<Mutex<Option<Result<LineIndex, String>>>>,
     elapsed_us: Arc<AtomicU64>,
     handle: Option<JoinHandle<()>>,
+    /// **批次 1.3**：`release()` 真的走完了（cancel 之后 join 返回）。
+    ///
+    /// # 为什么需要一个独立标志，而不是「看 `handle` 还在不在」
+    ///
+    /// 因为 `handle` 在两条路径上都会消失：
+    ///
+    /// | 路径 | `handle` | 这个标志 |
+    /// |---|---|---|
+    /// | 没人调 `release`，`Buffer` 直接 drop | 被 `Drop` 取走 | **保持 `false`** |
+    /// | `Documents::close` → `Buffer::release` → `release()` | 被取走 | **`true`** |
+    ///
+    /// 于是它是「关闭标签**主动**释放了它」唯一的可观测证据 —— 而这正是验收标准
+    /// 「关闭标签释放索引」与「结构体被 drop 了」之间的区别。测试通过
+    /// `app::release_probe` 读它。
+    released: Arc<AtomicBool>,
 }
 
 impl BackgroundIndex {
@@ -76,6 +103,7 @@ impl BackgroundIndex {
         let done = Arc::new(AtomicBool::new(false));
         let slot: Arc<Mutex<Option<Result<LineIndex, String>>>> = Arc::new(Mutex::new(None));
         let elapsed_us = Arc::new(AtomicU64::new(0));
+        let released = Arc::new(AtomicBool::new(false));
 
         let mut reader = doc.map_share();
         let b = Arc::clone(&build);
@@ -116,6 +144,7 @@ impl BackgroundIndex {
             slot,
             elapsed_us,
             handle: Some(handle),
+            released,
         }
     }
 
@@ -134,19 +163,103 @@ impl BackgroundIndex {
         self.elapsed_us.load(Ordering::Relaxed)
     }
 
+    /// 取消标志是否已被置位（诊断/测试用）。
+    ///
+    /// 它回答的是「有人要求它停」而不是「它停了」—— 后者只有 `join` 返回能证明。
+    /// 1.3 的关闭测试两者都要看：`is_attached() == false` 是「join 过了」，
+    /// `is_cancelled() == true` 是「不是因为自然结束而放手」。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn is_cancelled(&self) -> bool {
+        self.build.is_cancelled()
+    }
+
     /// 取走结果。只应在 [`is_done`](Self::is_done) 为真时调用一次。
     pub fn take(&mut self) -> Option<Result<LineIndex, String>> {
         self.slot.lock().unwrap_or_else(|p| p.into_inner()).take()
+    }
+
+    /// **批次 1.3**：提前、**同步地**结束这个后台任务（取消 + `join`）。
+    ///
+    /// # 为什么这不能只靠 `Drop`
+    ///
+    /// `Drop` 里做的事完全一样 —— 但 `Drop` 的时机是「持有者被 drop 的那一刻」，
+    /// 而关闭一个标签时我们希望「`close` 返回时线程就已经不在了」。两者之间的
+    /// 差别是一个真实的用户场景：
+    ///
+    /// > 打开 1 GiB（后台要扫 300 ms）→ 200 ms 内觉得开错了 → `Ctrl+W`。
+    ///
+    /// 取消是**请求**（见 [`IndexBuild::cancel`] 的文档：正在跑的 4 MiB 步会走完），
+    /// 所以 `join` 可能要等一个 4 MiB 步（毫秒级），而不是 300 ms —— 这正是
+    /// 「先 cancel 再 join」的顺序不能反的原因。
+    ///
+    /// # 为什么是幂等的
+    ///
+    /// `handle.take()` 把句柄取走，`Drop` 里那次 `take` 就得到 `None`。于是
+    /// 「`close` 里先 release、之后 `Buffer` drop 时再走一次 `Drop`」这条正常
+    /// 路径不会 join 两次（第二次 join 会立刻返回，但让 `Drop` 依赖这一点是
+    /// 刻意不做的：那种依赖在将来把 `handle` 换成别的类型时会静默失效）。
+    pub fn release(&mut self) {
+        // 先置取消标志，再 join：反过来的话线程会在 join 期间继续扫完当前区间。
+        self.build.cancel();
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        // 走到这里 = 「主动释放」这条路真的走完了。**注意 `Drop` 走的是
+        // [`Self::release_on_drop`]**，不会置这个标志 —— 那个差别正是本条测试的
+        // 全部意义（见字段文档与 `documents` 的关闭测试）。
+        self.released.store(true, Ordering::Release);
+    }
+
+    /// `Drop` 里那一次：与 [`release`](Self::release) 同一套动作，但**不置**
+    /// `released`。
+    ///
+    /// 为什么要把两者分开：若 `Drop` 也置标志，「关闭标签主动释放」与
+    /// 「结构体被 drop 了」就不可区分了 —— 而 PLAN §3 第 3 项的验收标准恰好是
+    /// 前者的可观测形式。造红实验里这一点被实测过：让 `Drop` 也置标志时，
+    /// 删掉 `Documents::close` 的 `release()` 那一行，测试**照样绿**。
+    fn release_on_drop(&mut self) {
+        self.build.cancel();
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+
+    /// [`release`](Self::release) 是否已经走完（`cancel` + `join` 都做了）。
+    ///
+    /// 1.3 的关闭测试用它区分「主动释放」与「线程自然跑完」—— 见字段文档。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn is_released(&self) -> bool {
+        self.released.load(Ordering::Acquire)
+    }
+
+    /// 同一个「已主动释放」标志的共享句柄（见 [`BackgroundIndex::is_released`]）。
+    ///
+    /// 存在的理由只有测试：关闭标签会 drop 掉持有者，能跨越那一刻观察状态的
+    /// 只有 `Arc<AtomicBool>` 本身。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn release_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.released)
+    }
+
+    /// 后台线程是否还挂在这里（诊断/测试用）。
+    ///
+    /// 「还挂着」= `handle` 还没被取走。它**不**表示线程还在跑：线程可能已经
+    /// 自然结束而句柄还没被 join。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn is_attached(&self) -> bool {
+        self.handle.is_some()
     }
 }
 
 impl Drop for BackgroundIndex {
     fn drop(&mut self) {
         // 退出时先取消再 join：让 4 MiB 步立刻停手，不等整份文件扫完。
-        self.build.cancel();
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
+        //
+        // 与 [`BackgroundIndex::release`] 是**同一套动作、不同的记账**：这条是
+        // 「没人要了」的兜底，不置 `released`（理由见 `release_on_drop`）。
+        // 正常路径（`Documents::close`）已经先调过 `release`，到这里 `handle`
+        // 是 `None` —— 这次只是一次空操作。
+        self.release_on_drop();
     }
 }
 

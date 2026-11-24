@@ -78,6 +78,151 @@ fn sidecar_path_appends_pdindex() {
     assert_eq!(SIDECAR_EXT, "pdindex");
 }
 
+// ── 批次 1.3：两个文件的侧车不能互相踩 ────────────────────────────────
+//
+// 这一节回答 PLAN §3 第 3 项里那句「侧车正确性」，以及「同一文件被两个标签
+// 打开时语义是什么」。判据全部是**文件系统上真有两个不同的侧车文件**。
+
+/// 两个不同文件（同一目录、同一种内容）各自写出**自己的**侧车，互不覆盖。
+///
+/// # 它怎么才会红
+///
+/// | 造红方式 | 哪一条断言先红 |
+/// |---|---|
+/// | `sidecar_path` 改成「固定名字」（比如目录下唯一的 `.pdindex`） | `a_sidecar != b_sidecar` 红 |
+/// | `save` 里把目标写成「当前文档的侧车」而不是传入路径的侧车 | 两次保存落到同一个文件 → 第一个的侧车内容被第二个覆盖 → 第一条「两份内容不同」红 |
+/// | 侧车不再记录 `file_len` / `hash` | 交叉**校验**那一节红（装载 B 的侧车去校验 A 的文件必须不可信） |
+///
+/// # 为什么两个文件的内容**故意不同**
+///
+/// 内容相同的话「互相覆盖」在**长度与哈希都相同**时不可见（两份侧车会逐字节
+/// 相同，覆盖了也看不出来）。一份 20k 行、一份 3 行 → 锚点数不同、`file_len`
+/// 不同，覆盖与被覆盖一眼就分得清。
+#[test]
+fn two_files_in_one_directory_get_two_sidecars() {
+    // ── 文件 A：20k 行（2 个 L1 锚点：一段 + 哨兵）────────────────────
+    let mut big = Vec::new();
+    for i in 0..20_000 {
+        big.extend_from_slice(format!("alpha {i}\n").as_bytes());
+    }
+    let (a, idx_a, hash_a) = indexed("side-by-side-a", &big);
+    assert!(save(a.path(), &idx_a, hash_a).unwrap());
+    let bytes_a = a.read_sidecar();
+
+    // ── 文件 B：3 行（同样 2 个锚点，但 `file_len` / 哈希完全不同）─────
+    let (b, idx_b, hash_b) = indexed("side-by-side-b", b"one\ntwo\nthree\n");
+    assert!(save(b.path(), &idx_b, hash_b).unwrap());
+    let bytes_b = b.read_sidecar();
+
+    // ① 两个**不同**的侧车文件（路径是文件路径的函数，不是进程的单例）。
+    assert_ne!(
+        a.sidecar(),
+        b.sidecar(),
+        "两个不同文件的侧车路径必须不同：{:?} vs {:?}",
+        a.sidecar(),
+        b.sidecar()
+    );
+    // ② 两个文件都真的存在（第二次保存没有把第一个删掉/改名）。
+    assert!(a.sidecar().exists(), "A 的侧车必须还在：{:?}", a.sidecar());
+    assert!(b.sidecar().exists(), "B 的侧车必须还在：{:?}", b.sidecar());
+    // ③ 内容不同（`file_len` 不同 → 头部就不同）。若被互相覆盖，这两份会相等。
+    assert_ne!(bytes_a, bytes_b, "两份侧车必须记录各自的文件，不能是同一份");
+    // ④ 各自装回去仍然是**可信**的、且锚点数与自己的文件对得上。
+    for (f, want_anchors) in [(&a, idx_a.anchor_count()), (&b, idx_b.anchor_count())] {
+        let mut map = crate::SegmentedMap::open(f.path(), None).unwrap();
+        let loaded = load(f.path(), &mut map).unwrap();
+        assert_eq!(loaded.trust, IndexTrust::Trusted, "{}", f.path().display());
+        let got = loaded.index.expect("可信时必须有索引");
+        assert_eq!(got.anchor_count(), want_anchors);
+        assert_eq!(got.file_len(), map.len(), "侧车里记的必须是自己的 file_len");
+    }
+
+    // ⑤ 交叉校验：拿 B 的侧车去校验 A 的文件，必须**不可信**（大小不同 → 立刻拒）。
+    //
+    // 这一条是「侧车不会把行号张冠李戴」的最终判据：即使有人把侧车文件挪错了
+    // 位置，三项信任条件里的第一项（`file_len`）就会挡住它。
+    std::fs::copy(b.sidecar(), a.sidecar()).unwrap();
+    let mut map_a = crate::SegmentedMap::open(a.path(), None).unwrap();
+    let crossed = load(a.path(), &mut map_a).unwrap();
+    assert!(
+        !crossed.trust.is_trusted(),
+        "B 的侧车套在 A 的文件上必须不可信，实际 {:?}",
+        crossed.trust
+    );
+    assert!(
+        matches!(crossed.trust, IndexTrust::LenMismatch { .. }),
+        "长度不同应当先被长度条件挡住，实际 {:?}",
+        crossed.trust
+    );
+}
+
+/// **同一文件被两个标签打开**时：两个缓冲各自建索引、各自写侧车，
+/// 写出来的字节**必然相同**（同一个文件、同一份 mtime、同样的锚点）。
+///
+/// # 这条测试定的是一个语义，不是一条实现
+///
+/// `Documents::push` 不按路径去重（1.1 的刻意决定）；生产路径由
+/// `open_into_window` 的 `position_of` 在调用方挡住双开。但只要容器允许，
+/// 就必须回答「两个缓冲都去写那个文件的侧车会发生什么」：
+///
+/// > **谁最后写都一样** —— 两份内容逐字节相同。
+///
+/// 所以并发写同一个侧车不是数据竞争级别的问题，而是「幂等写」。这依赖三件事：
+/// ① 侧车内容只由「那个文件的字节 + mtime」决定（`persist` 从各自的 `Document`
+/// 取 mtime，而两者指向同一个文件）；② `write_atomic` 是临时文件 + 原子 rename；
+/// ③ 临时名带 pid（同进程内两个缓冲写同一目标的 tmp 路径相同 —— 但那是**串行**
+/// 写，而且真撞上时最坏情形是「一方 rename 失败」，见 `write_atomic` 的错误分支：
+/// 它会删掉 tmp 并返回错误，侧车保持上一份完整内容）。
+///
+/// # 它怎么才会红
+///
+/// 若 `persist` 用了「进程级的当前文档 mtime」而不是传入文档的 mtime，
+/// 而两个标签各自看到不同的 mtime（文件在两个打开之间被 touch 过），
+/// 两份侧车就会不同 —— 那正是这条断言要挡的。
+#[test]
+fn two_buffers_on_one_file_write_identical_sidecars() {
+    let mut data = Vec::new();
+    for i in 0..5_000 {
+        data.extend_from_slice(format!("shared {i}\n").as_bytes());
+    }
+    let f = TempFile::new("same-file-twice", &data);
+    // 侧车目录里不能有上一轮留下的东西（否则第一次 `load` 就命中，测不出写入）。
+    let _ = std::fs::remove_file(f.sidecar());
+
+    // 两个**独立的** Document 打开同一个文件 —— 与两个标签各持一份完全同形。
+    let mut first = crate::Document::open(f.path()).unwrap();
+    let mut second = crate::Document::open(f.path()).unwrap();
+
+    let idx_first = IndexBuild::new().build(&mut first, None).unwrap();
+    let idx_second = IndexBuild::new().build(&mut second, None).unwrap();
+    assert_eq!(
+        idx_first.anchors(),
+        idx_second.anchors(),
+        "同一个文件的两次扫描必须得到同一组锚点"
+    );
+
+    // 各自写一次（模拟两个后台索引各自完成时都去 `persist`）。
+    let h1 = first_mib_hash(first.map_mut()).unwrap();
+    assert!(save(f.path(), &idx_first, h1).unwrap());
+    let after_first = std::fs::read(f.sidecar()).unwrap();
+
+    let h2 = first_mib_hash(second.map_mut()).unwrap();
+    assert_eq!(h1, h2, "同一个文件的同一个首 1 MiB 只能有一个哈希");
+    assert!(save(f.path(), &idx_second, h2).unwrap());
+    let after_second = std::fs::read(f.sidecar()).unwrap();
+
+    assert_eq!(
+        after_first, after_second,
+        "两个缓冲写出的侧车必须逐字节相同（谁最后写都一样）"
+    );
+
+    // 装回去仍然可信，且行数正确。
+    let mut map = crate::SegmentedMap::open(f.path(), None).unwrap();
+    let loaded = load(f.path(), &mut map).unwrap();
+    assert_eq!(loaded.trust, IndexTrust::Trusted);
+    assert_eq!(loaded.index.unwrap().total_lines(), Some(5_000));
+}
+
 #[test]
 fn fnv1a64_matches_known_vectors() {
     // FNV-1a 64 的标准测试向量（公开、可复算）。

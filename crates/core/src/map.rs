@@ -243,6 +243,21 @@ impl SegmentedMap {
         self.active.as_ref().map(|w| (w.start, w.len))
     }
 
+    /// 这个映射器背后的文件句柄还有几个持有者（`Arc::strong_count`）。
+    ///
+    /// # 为什么它是一个只读访问器而不是测试专用
+    ///
+    /// 它是「每个线程一个独立映射器」这条设计的**可观测形式**：索引扫描期间
+    /// 这个数字等于「1（UI 线程）+ 1（后台线程的基准 reader）+ rayon 工作线程数」，
+    /// 扫描结束后必须回落到 1。「关闭标签之后仍然持有映射」就是这条数字没有
+    /// 回落 —— 用 RSS 看不出来（映射不等于驻留），用它一眼就能看出来。
+    ///
+    /// 调用方是 `Document::file_ref_count`，再往上是 shell 的关闭/隔离测试。
+    #[inline]
+    pub fn file_ref_count(&self) -> usize {
+        Arc::strong_count(&self.file)
+    }
+
     /// 建立映射时记录的修改时间（纳秒，自 UNIX epoch）；`None` 表示文件系统不提供。
     ///
     /// R4 的侧车索引要拿它做信任条件（SPEC §5.2：`(大小, 修改时间, 首 1 MiB 哈希)`
@@ -608,6 +623,12 @@ impl SegmentReader {
     #[inline]
     pub fn active_window(&self) -> Option<(u64, u64)> {
         self.map.active_window()
+    }
+
+    /// 这个读取器背后的文件句柄还有几个持有者（见 [`SegmentedMap::file_ref_count`]）。
+    #[inline]
+    pub fn file_ref_count(&self) -> usize {
+        self.map.file_ref_count()
     }
 }
 

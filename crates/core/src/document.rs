@@ -1093,6 +1093,27 @@ impl Document {
         &self.map
     }
 
+    /// **批次 1.3**：这个文档的文件句柄还有几个持有者（`Arc::strong_count`）。
+    ///
+    /// # 它是「关闭标签真的释放了」的可观测判据
+    ///
+    /// `SegmentedMap::file` 是 `Arc<File>`，`map_share()` 出来的每个
+    /// `SegmentReader`（后台索引一个、rayon 每个工作线程一个、`SaveJob` 一个）
+    /// 都会 `Arc::clone` 它。所以这条数字直接回答两件事：
+    ///
+    /// 1. **没有泄漏**：一个缓冲被 drop 之后，它贡献的那些引用必须全部消失；
+    /// 2. **没有共享**：两个缓冲各自打开同一个文件时，它们**不共用**这个 `Arc`
+    ///    （各自 `File::open` 一次），所以关掉一个不该让另一个的计数下降。
+    ///
+    /// 为什么不做成 `#[cfg(test)]`：`shell` 的测试是**另一个 crate** 的测试二进制，
+    /// core 的 `cfg(test)` 在那里不成立。它只被 `app::file_refs` 调用，而那条
+    /// 路径本身是 `cfg(test)` —— 生产二进制里这个函数会被 LTO 掉，代码形状却是
+    /// 「一个只读访问器」，不属于任何不变量。
+    #[inline]
+    pub fn file_ref_count(&self) -> usize {
+        self.map.file_ref_count()
+    }
+
     /// 可变的映射器：侧车哈希要顺序读首 1 MiB（`read_at` 会换窗口，因此要 `&mut`）。
     #[inline]
     pub fn map_mut(&mut self) -> &mut SegmentedMap {

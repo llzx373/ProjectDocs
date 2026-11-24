@@ -407,6 +407,45 @@ impl IndexState {
     fn background_done(&self) -> bool {
         matches!(self, Self::Building(b) if b.is_done())
     }
+
+    /// 后台索引是否**还在建**（= 还有线程挂在这上面）。
+    ///
+    /// 与 [`background_done`](Self::background_done) 的区别：那一个问「结果到了吗」，
+    /// 这一个问「线程还在不在」。关闭标签与切换标签都要用后者：
+    /// 一个已完成的 `Building` 在 `poll_index` 之前仍然是 `Building`，但线程早就
+    /// 退了 —— 那时 `join` 是一次空操作，而「要不要装定时器」的答案仍然是**要**
+    /// （结果还没被取走）。
+    pub fn is_building(&self) -> bool {
+        matches!(self, Self::Building(_))
+    }
+
+    /// **批次 1.3**：取消并 `join` 后台索引线程（`Ready` / `Disabled` 是空操作）。
+    ///
+    /// 只在「关标签」这条路径上调。**不从 `poll_index` 调** —— 那里必须先把
+    /// 结果 `take` 出来再用同一个句柄 `join`（见 `poll_index` 的 `drop(bg)`）。
+    pub fn release_background(&mut self) {
+        if let Self::Building(bg) = self {
+            bg.release();
+        }
+    }
+
+    /// **批次 1.3**：后台任务的「已主动释放」标志（`Building` 之外是 `None`）。
+    ///
+    /// # 为什么测试要提前抓一份
+    ///
+    /// 关闭标签之后那个 `Buffer` 已经被 `Vec::remove` 掉了，它上面的任何东西都
+    /// 拿不到了 —— 包括这个标志。所以「关闭**确实**释放了后台任务」这条断言
+    /// 只能靠一个**在关闭之前**取出、且不借用缓冲的句柄。`Arc<AtomicBool>` 正好：
+    /// 它让测试能看到线程侧的最终状态，而不延长 `Buffer` 的生命。
+    ///
+    /// 生产路径不读它（`release` 是幂等的）。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn release_flag(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        match self {
+            Self::Building(bg) => Some(bg.release_flag()),
+            _ => None,
+        }
+    }
 }
 
 /// 状态栏里的行数段（`None` 表示不显示）。
@@ -426,6 +465,82 @@ fn status_segment(index: &IndexState) -> Option<String> {
         )),
         IndexState::Building(b) => Some(index_worker::progress_text(b.percent())),
     }
+}
+
+// ── 批次 1.3：给「隔离」与「释放」用的可观测探针 ─────────────────────────
+//
+// # 为什么是 `cfg(test)` 的函数，而不是把字段 `pub(crate)`
+//
+// `Buffer::opened` 已经是 `pub(crate)`，`documents.rs` 的测试可以直接翻它的字段。
+// 但 `documents.rs` 的测试**也不能**从外面看见 `BackgroundIndex::handle`
+// （那是 `index_worker` 的私有字段）、`SegmentedMap::file: Arc<File>` 的计数、
+// 以及 `LineIndex` 在 `IndexState::Ready` 里的**地址**。后者是「切标签有没有
+// 重建索引」唯一可信的判据：内容相同的两份索引无法靠比较值区分「复用」与
+// 「重建」。
+//
+// 所以这里放三个只读探针。它们不是「为了测试而改生产形状」：全部是
+// `#[cfg(test)]`，生产二进制里一个字节都没有。
+
+/// 一个缓冲的「索引身份」：指针地址 + 锚点数 + 索引自己的字节数。
+///
+/// 指针来自 `IndexState::Ready(idx)` 里那个 `LineIndex` 的 `&` —— 同一个缓冲
+/// 被切换来切换去时它必须**逐位相同**。
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct IndexProbe {
+    /// `LineIndex` 的地址（`0` = 不是 `Ready`）。
+    pub addr: usize,
+    /// L1 锚点数（`Ready` 时）。
+    pub anchors: usize,
+    /// `LineIndex::memory_bytes()`（`Ready` 时）。
+    pub bytes: usize,
+    /// 后台线程还挂着吗（只有 `Building` 才可能为 `true`）。
+    pub attached: bool,
+    /// 后台已被请求取消吗（只有 `Building` 才有意义）。
+    pub cancelled: bool,
+    /// 后台已被**主动释放**了吗（`cancel` + `join` 都做了，只有 `Building` 才有意义）。
+    pub released: bool,
+}
+
+/// 读一个缓冲的索引身份。
+#[cfg(test)]
+pub(crate) fn index_probe(buf: &crate::documents::Buffer) -> IndexProbe {
+    match &buf.opened.index {
+        IndexState::Ready(idx) => IndexProbe {
+            addr: idx as *const LineIndex as usize,
+            anchors: idx.anchor_count(),
+            bytes: idx.memory_bytes(),
+            attached: false,
+            cancelled: false,
+            released: false,
+        },
+        IndexState::Building(bg) => IndexProbe {
+            addr: 0,
+            anchors: 0,
+            bytes: 0,
+            attached: bg.is_attached(),
+            cancelled: bg.is_cancelled(),
+            released: bg.is_released(),
+        },
+        IndexState::Disabled => IndexProbe {
+            addr: 0,
+            anchors: 0,
+            bytes: 0,
+            attached: false,
+            cancelled: false,
+            released: false,
+        },
+    }
+}
+
+/// 一个缓冲的 `Document` 的文件句柄持有数（`Arc::strong_count`）。
+///
+/// 这是「有几个持有者还活着」的唯一可观测答案：`SegmentedMap` 的 `file` 是
+/// `Arc<File>`，`map_share()` 出来的每个 `SegmentReader` 都会 `Arc::clone` 一次。
+/// 「关闭之后仍持有映射」在这条数字上必然表现为「计数没有回落到基线」。
+#[cfg(test)]
+pub(crate) fn file_refs(buf: &crate::documents::Buffer) -> Option<usize> {
+    buf.doc().map(|d| d.map().file_ref_count())
 }
 
 /// 窗口过程能看到的全部状态。
@@ -1444,8 +1559,98 @@ fn rebuild_after_switch(hwnd: HWND, run: &mut WindowRun) {
     refresh_tabs(run);
     // ⑦ 整窗重画。
     invalidate(hwnd, DirtyRegion::whole());
-    // ⑧ 标记是一次性的。
+    // ⑧ **批次 1.3**：索引定时器跟着标签走 —— 它必须排在 ⑦ 之后（`set_content`
+    // 已经写过状态栏的「共 N 行 / 行数计算中」那一段，这里只决定还要不要被唤醒）。
+    retarget_index_timer(hwnd, run);
+    // ⑨ 标记是一次性的。
     run.documents.take_pending_focus();
+}
+
+/// **批次 1.3**：让索引定时器按**当前**缓冲的状态存在。
+///
+/// # 修的是哪一条缺陷
+///
+/// `run_window` 只在**第一个**文件「后台在建」时装了 `INDEX_TIMER_ID` 那个定时器，
+/// 而它是绑在 `HWND` 上的（一个窗口只有一个 id 1）。1.2 起可以切标签，
+/// 于是出现了这个局面：
+///
+/// | 第一个文件 | 切到的那个 | 修之前 |
+/// |---|---|---|
+/// | `Ready`（没装） | `Building` | **永远不会被轮询** —— 状态栏永远「≈ 行数计算中 p%」 |
+/// | `Building`（装了） | `Ready` | 每 60 ms 醒一次，`poll_index` 立刻返回 `true` 把定时器拆掉 —— 无害，但那次唤醒是白烧的 |
+///
+/// 所以这个函数的语义是「**对齐**」而不是「无条件装/拆」：
+///
+/// - 当前缓冲 `Building` 且没有定时器 → 装；
+/// - 当前缓冲不是 `Building`（`Ready` / `Disabled`）且定时器在 → 拆；
+/// - 两边一致 → **一次系统调用都不做**。
+///
+/// # 为什么按 `is_building` 而不是 `background_done`
+///
+/// 已完成但还没被 `poll_index` 取走的那个仍然是 `Building`，而它**需要**被
+/// 轮询（`poll_index` 就是去取结果的）。按 `background_done` 判断会让「索引恰好
+/// 在切标签前 1 ms 完成」的那次切换把定时器拆掉，于是结果永远留在槽里直到
+/// 用户再切一次 —— 状态栏停在「100%」比停在「31%」更像 bug。
+///
+/// # 与 `poll_index` 的配合
+///
+/// `poll_index` 在取完结果后无条件 `run.index_timer = None`。那是正确的：
+/// 它刚把一个 `Building` 变成了 `Ready`，而定时器的唯一用途就是等这个转变。
+/// 若那时别的标签还有 `Building`（多标签同时建索引），下一次
+/// `rebuild_after_switch`（用户切过去）会把它装回来 —— 也就是说**不轮询看不见的
+/// 标签**是刻意的：`poll_index` 只认 `active()`，轮询一个看不见的标签只会把
+/// 状态栏写成另一个文件的数字。
+fn retarget_index_timer(hwnd: HWND, run: &mut WindowRun) {
+    let building = run
+        .documents
+        .active()
+        .is_some_and(|b| b.opened.index.is_building());
+    match timer_decision(building, run.index_timer.is_some()) {
+        TimerDecision::Install => {
+            run.index_timer = Timer::every(hwnd, INDEX_TIMER_ID, INDEX_POLL_MS)
+        }
+        TimerDecision::Remove => run.index_timer = None,
+        // 已经是对的：一次系统调用都不做。理由见 `timer_decision` 的文档。
+        TimerDecision::Keep => {}
+    }
+}
+
+/// [`retarget_index_timer`] 的三种结论。
+///
+/// 抽成一个纯函数是为了让它**可以被单测覆盖**：真正装/拆定时器需要
+/// `SetTimer(HWND)`，而测试里没有窗口（`Timer::every` 会返回 `None`，
+/// 于是「该装却没装上」与「装上了」在测试里不可区分）。决策本身是纯逻辑，
+/// 钉住它比钉住一次失败的 `SetTimer` 有意义。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TimerDecision {
+    /// 当前缓冲在建索引、而定时器不在 → 装。
+    Install,
+    /// 当前缓冲不在建索引、而定时器还在 → 拆。
+    Remove,
+    /// 两者已经一致 → 不动。
+    Keep,
+}
+
+/// 「按当前缓冲的状态，索引定时器该怎么办」。
+///
+/// # 为什么 `Keep` 是一个独立分支（而不是把重复的情形都写成装/拆）
+///
+/// `Timer` 的 `Drop` 是 `KillTimer`，而重新 `SetTimer` 会**立刻**投递一条
+/// `WM_TIMER`。每次切标签都「拆了再装」等于每次切换都伪造一次「该轮询了」，
+/// 而 `INDEX_TIMER_HIT` 只是一个单标志 —— 「索引完成」那一刻的语义会被
+/// 这些伪造的唤醒搅乱。所以「已经对了就别动」是**正确性**要求，不是优化。
+///
+/// # 为什么按 `is_building`（而不是 `background_done`）
+///
+/// 已完成但还没被 `poll_index` 取走的那个仍然是 `Building`，而它**需要**被
+/// 轮询。按 `background_done` 判断会让「索引恰好在切标签前 1 ms 完成」的那次
+/// 切换把定时器拆掉，于是结果永远留在槽里直到用户再切一次。
+fn timer_decision(building: bool, timer_installed: bool) -> TimerDecision {
+    match (building, timer_installed) {
+        (true, false) => TimerDecision::Install,
+        (false, true) => TimerDecision::Remove,
+        _ => TimerDecision::Keep,
+    }
 }
 
 /// `Ctrl+W`：关掉当前标签。
@@ -1611,6 +1816,16 @@ pub fn close_tab_now(hwnd: HWND, run: &mut WindowRun) {
     } else {
         refresh_tabs(run);
         invalidate(hwnd, DirtyRegion::whole());
+        // **批次 1.3**：这一支里用户看到的还是原来那个文件（`active` 没变），
+        // 所以**不需要**重建正文/颜色，但索引定时器仍要对齐一次。
+        //
+        // 需要它的情形只有一种：关掉的是**左边**一个标签，而它恰好是「装定时器的
+        // 那个」—— 定时器绑在 `HWND` 上、只有一个 id，它之前为左边的缓冲装着；
+        // 定时器本身不会因为左边那个 `Buffer` 被 drop 而消失（`Timer` 是
+        // `WindowRun` 的字段），于是它会继续每 60 ms 醒一次，而 `poll_index`
+        // 轮询的是**当前**缓冲 —— 当前缓冲若已 `Ready`，那次唤醒就永远只是空转，
+        // 直到用户切一次标签才被拆掉。对齐一次就够，代价是一次比较。
+        retarget_index_timer(hwnd, run);
     }
 }
 
@@ -2014,6 +2229,13 @@ pub fn poll_index(hwnd: HWND, run: &mut WindowRun, trace: &mut StartupTrace) -> 
     });
     // 关掉定时器：`KillTimer` 在这里发生（`Timer` 的 `Drop`），
     // 之后主线程不再被唤醒 —— 「索引完成后空闲不烧 CPU」就此成立。
+    //
+    // **批次 1.3**：这一步只对「刚把它变成 `Ready` 的那个缓冲是当前缓冲」成立
+    // （上面的 `bg` 就是从 `active_mut()` 取的，所以恒成立）。别的不在看的标签
+    // 若还在建索引，它们的定时器**本来就没装** —— 这里不装是有意的：
+    // `poll_index` 只轮询 `active()`，为一个看不见的标签唤醒主线程毫无意义，
+    // 而且会把状态栏写成另一个文件的数字。用户切过去时
+    // `rebuild_after_switch` 的 `retarget_index_timer` 会把它装回来。
     run.index_timer = None;
     if ok {
         repaint_status_bar(hwnd);
@@ -5460,6 +5682,136 @@ mod tests {
         if let Some(buf) = run.documents.active() {
             set_content(&buf.opened, 0);
         }
+    }
+
+    // ── 批次 1.3：索引定时器跟着标签走 ──────────────────────────────────
+
+    /// **缺陷 ② 的钉子**：切到一个「后台在建」的标签之后，定时器必须被装上。
+    ///
+    /// # 它怎么才会红
+    ///
+    /// 把 `timer_decision` 的 `(true, false)` 那一支删掉（改成 `Keep`）→
+    /// 第一条断言红。这对应修之前的生产行为：定时器只按**第一个**文件决定装不装，
+    /// 于是切到一个 `Building` 的标签就永远不会被 `poll_index` 轮询。
+    ///
+    /// # 为什么测纯函数而不是 `retarget_index_timer`
+    ///
+    /// 后者要 `SetTimer(HWND)`，测试里没有窗口 —— `Timer::every` 返回 `None`，
+    /// 于是「装上了」与「该装但没装上」在测试里不可区分。决策是纯逻辑，钉它。
+    /// 「`retarget_index_timer` 真的把决策交给 `timer_decision`」由那三行代码
+    /// 本身保证（一个 `match`，没有别的分支）。
+    #[test]
+    fn timer_decision_installs_a_timer_for_a_building_buffer() {
+        assert_eq!(
+            timer_decision(true, false),
+            TimerDecision::Install,
+            "切到一个后台在建的标签 → 必须装定时器，否则它永远不被轮询"
+        );
+    }
+
+    /// **缺陷 ③ 的钉子**：切到（或关到）一个已就绪的标签之后，定时器必须被拆掉。
+    ///
+    /// 它怎么才会红：把 `(false, true)` 那一支删掉 → 定时器永远留着，
+    /// 每 60 ms 醒一次去轮询一个已经 `Ready` 的缓冲（空转）。
+    #[test]
+    fn timer_decision_removes_the_timer_when_nothing_is_building() {
+        assert_eq!(
+            timer_decision(false, true),
+            TimerDecision::Remove,
+            "当前缓冲不再建索引 → 拆掉定时器，别每 60 ms 空转"
+        );
+    }
+
+    /// 两边已经一致时**一次系统调用都不做**。
+    ///
+    /// # 为什么这不是优化而是正确性
+    ///
+    /// `Timer` 的 `Drop` 是 `KillTimer`，而重新 `SetTimer` 会立刻投递一条
+    /// `WM_TIMER`。每次切标签都「拆了再装」= 每次切换伪造一次「该轮询了」，
+    /// 而 `INDEX_TIMER_HIT` 只是一个单标志 —— 「索引完成」那一刻会被搅乱。
+    ///
+    /// 它怎么才会红：把 `_ => TimerDecision::Keep` 改成随便哪一支（比如
+    /// `(true, true) => Install`）→ 第一条断言红。
+    #[test]
+    fn timer_decision_keeps_a_timer_that_is_already_correct() {
+        assert_eq!(
+            timer_decision(true, true),
+            TimerDecision::Keep,
+            "已在建 + 已装 → 不动（重装会伪造一条 WM_TIMER）"
+        );
+        assert_eq!(
+            timer_decision(false, false),
+            TimerDecision::Keep,
+            "没在建 + 没装 → 不动"
+        );
+    }
+
+    /// **`is_building` 与 `background_done` 不能互换**（切标签那一刻的竞态）。
+    ///
+    /// # 场景
+    ///
+    /// 后台索引恰好在用户按 `Ctrl+Tab` 前 1 ms 完成 —— 状态是
+    /// 「`Building` 但 `is_done() == true`」。此时结果还没被 `poll_index` 取走，
+    /// 定时器**必须留着**；若按 `background_done` 判就会把它拆掉，于是结果
+    /// 永远留在槽里直到用户再切一次（状态栏停在「100%」）。
+    ///
+    /// # 它怎么才会红
+    ///
+    /// 把 `retarget_index_timer` 的判据从 `active.opened.index.is_building()`
+    /// 改成 `!active.opened.index.background_done()` → 断言红。
+    ///
+    /// 这里用**真的** `Building` 状态来钉：`is_building()` 必须无视 `is_done()`
+    /// 为 `true` 这件事。若有人把 `is_building` 改写成「Building 且未完成」，
+    /// 第二条断言立刻红。
+    #[test]
+    fn is_building_stays_true_for_a_finished_but_unclaimed_index() {
+        // 造一个真缓冲，再让它进入 `Building` 且已 `done` 的状态。
+        //
+        // 用 1 GiB 的临时文件不划算；这里需要的是 `BackgroundIndex` 的**状态机**，
+        // 所以直接拿一个小文件 + 一个已经跑完的后台任务。`spawn` 之后立刻
+        // 等它 `is_done()`（小文件，几毫秒）。
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "finished-building",
+            ".bin",
+            b"one\ntwo\nthree\n",
+        );
+        let mut trace = StartupTrace::new(std::time::Instant::now());
+        let mut doc_home = open_file_indexed(file.str(), false, 10, true, None, &mut trace);
+        // 只在 `doc` 存在时才谈索引；临时文件打开必然成功。
+        let doc = doc_home.doc.as_mut().expect("临时文件必须打得开");
+        let bg = crate::index_worker::BackgroundIndex::spawn(doc);
+        // 等它跑完（小文件：微秒到毫秒级），但**不**调用 `take()` ——
+        // 于是状态正是「结果在槽里、还没人取」。
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !bg.is_done() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "后台索引 5 秒还没跑完（小文件不该如此）"
+            );
+            std::thread::yield_now();
+        }
+        let state = IndexState::Building(bg);
+        assert!(
+            state.is_building(),
+            "已完成但未被取走的后台索引仍然是 `Building` —— 它还需要被轮询"
+        );
+        assert!(
+            state.background_done(),
+            "前置条件：它确实已经完成（这正是那条竞态）"
+        );
+        // 定时器决策的依据是 `is_building()`：这一格里它必须要求装定时器。
+        assert_eq!(
+            timer_decision(state.is_building(), false),
+            TimerDecision::Install,
+            "「Building 且已完成」必须仍然装定时器，否则结果永远留在槽里"
+        );
+        // 反证：若判据误用 `background_done()`，这里会给出 Keep（不装）→ 结果丢失。
+        assert_eq!(
+            timer_decision(!state.background_done(), false),
+            TimerDecision::Keep,
+            "用 `background_done` 当判据就会得出「不需要定时器」—— 那是错的"
+        );
     }
 
     /// 把某个文档的光标放好、选中一段、并把视口滚到第 3 行 —— 这就是
