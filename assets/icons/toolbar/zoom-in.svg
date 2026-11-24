@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 501 501" width="64" height="64"><title>ProjectDocs 放大 (zoom-in)</title><defs>
+<linearGradient id="g1" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFFFFF" stop-opacity="0.7"/><stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/></linearGradient>
+</defs>
+<polyline points="330,330 416,416" fill="none" stroke="#0A1B33" stroke-width="46" stroke-linecap="round" stroke-linejoin="round"/>
+<polyline points="330,330 416,416" fill="none" stroke="#7A32A8" stroke-width="36" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="66" y="66" width="300" height="300" rx="150" fill="#0A1B33" opacity="0.28"/>
+<rect x="66" y="66" width="288" height="288" rx="144" fill="#C98BEF"/>
+<rect x="84" y="84" width="252" height="252" rx="126" fill="#F7F0FF"/>
+<rect x="88" y="88" width="248" height="67.1" rx="110" fill="url(#g1)"/>
+<rect x="196" y="142" width="28" height="136" rx="14" fill="#7A32A8"/>
+<rect x="140" y="198" width="140" height="28" rx="14" fill="#7A32A8"/>
+</svg>

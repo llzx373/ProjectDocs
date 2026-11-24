@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 501 501" width="64" height="64"><title>ProjectDocs 进度 (progress)</title><defs>
+<linearGradient id="g1" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#AEAEB2"/><stop offset="1" stop-color="#8E8E93"/></linearGradient>
+<linearGradient id="g2" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#5CE39A"/><stop offset="1" stop-color="#1E9E45"/></linearGradient>
+<linearGradient id="g3" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFFFFF" stop-opacity="0.45"/><stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/></linearGradient>
+</defs>
+<rect x="56" y="216" width="390" height="96" rx="54" fill="#0A1B33" opacity="0.26"/>
+<rect x="62" y="204" width="378" height="96" rx="48" fill="url(#g1)" stroke="#48484A" stroke-width="6"/>
+<rect x="76" y="218" width="350" height="68" rx="34" fill="#E5E5EA"/>
+<rect x="76" y="218" width="350" height="68" rx="34" fill="#48484A" opacity="0.35"/>
+<rect x="76" y="218" width="217" height="68" rx="34" fill="url(#g2)"/>
+<rect x="82" y="222" width="205" height="15.4" rx="20" fill="url(#g3)"/>
+<polygon points="293,196 327,252 293,308 259,252" fill="#C26A00"/>
+<polygon points="293,202 319,252 293,302 267,252" fill="#FF9500"/>
+</svg>

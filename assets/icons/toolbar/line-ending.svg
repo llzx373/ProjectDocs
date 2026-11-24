@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 501 501" width="64" height="64"><title>ProjectDocs 换行符 (line-ending)</title><defs>
+<linearGradient id="g1" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFFFFF"/><stop offset="1" stop-color="#F2F2F7"/></linearGradient>
+</defs>
+<rect x="64" y="207" width="242" height="134" rx="28" fill="#0A1B33" opacity="0.24"/>
+<rect x="62" y="188" width="230" height="134" rx="22" fill="url(#g1)" stroke="#C7C7CC" stroke-width="5"/>
+<rect x="90" y="218" width="172" height="14" rx="7" fill="#D1D1D6"/>
+<rect x="90" y="266" width="148" height="14" rx="7" fill="#D1D1D6"/>
+<polyline points="292,254 392,254 392,340" fill="none" stroke="#FF9500" stroke-width="26" stroke-linecap="round" stroke-linejoin="round"/>
+<polygon points="348,340 392,404 436,340" fill="#FF9500"/>
+<rect x="250" y="262" width="0" height="0" rx="0" fill="#FF9500"/>
+</svg>

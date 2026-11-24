@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 501 501" width="64" height="64"><title>ProjectDocs 重排 (wrap-arrow)</title><defs>
+
+</defs>
+<polyline points="96,132 356,132 356,300 160,300" fill="none" stroke="#007AFF" stroke-width="34" stroke-linecap="round" stroke-linejoin="round"/>
+<polygon points="196,250 196,350 96,300" fill="#007AFF"/>
+<polyline points="96,132 356,132" fill="none" stroke="#5AC8FA" stroke-width="12" stroke-linecap="round" stroke-linejoin="round" opacity="0.7"/>
+<rect x="96" y="366" width="244" height="34" rx="16" fill="#D1D1D6"/>
+</svg>

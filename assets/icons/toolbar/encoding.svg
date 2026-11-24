@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 501 501" width="64" height="64"><title>ProjectDocs 编码 (encoding)</title><defs>
+<linearGradient id="g1" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#AEAEB2"/><stop offset="1" stop-color="#48484A"/></linearGradient>
+</defs>
+<rect x="116" y="148" width="270" height="252" rx="32" fill="#0A1B33" opacity="0.28"/>
+<rect x="70" y="150.5" width="58" height="34" rx="13" fill="#C99A12"/>
+<rect x="374" y="150.5" width="58" height="34" rx="13" fill="#C99A12"/>
+<rect x="74" y="154.5" width="50" height="10" rx="6" fill="#FFE070" opacity="0.8"/>
+<rect x="378" y="154.5" width="50" height="10" rx="6" fill="#FFE070" opacity="0.8"/>
+<rect x="70" y="213.5" width="58" height="34" rx="13" fill="#C99A12"/>
+<rect x="374" y="213.5" width="58" height="34" rx="13" fill="#C99A12"/>
+<rect x="74" y="217.5" width="50" height="10" rx="6" fill="#FFE070" opacity="0.8"/>
+<rect x="378" y="217.5" width="50" height="10" rx="6" fill="#FFE070" opacity="0.8"/>
+<rect x="70" y="276.5" width="58" height="34" rx="13" fill="#C99A12"/>
+<rect x="374" y="276.5" width="58" height="34" rx="13" fill="#C99A12"/>
+<rect x="74" y="280.5" width="50" height="10" rx="6" fill="#FFE070" opacity="0.8"/>
+<rect x="378" y="280.5" width="50" height="10" rx="6" fill="#FFE070" opacity="0.8"/>
+<rect x="70" y="339.5" width="58" height="34" rx="13" fill="#C99A12"/>
+<rect x="374" y="339.5" width="58" height="34" rx="13" fill="#C99A12"/>
+<rect x="74" y="343.5" width="50" height="10" rx="6" fill="#FFE070" opacity="0.8"/>
+<rect x="378" y="343.5" width="50" height="10" rx="6" fill="#FFE070" opacity="0.8"/>
+<rect x="122" y="136" width="258" height="252" rx="28" fill="url(#g1)" stroke="#1C1C1E" stroke-width="6"/>
+<rect x="166" y="170" width="170" height="184" rx="18" fill="#0F1320"/>
+<polyline points="206,312 251,214 296,312" fill="none" stroke="#5AC8FA" stroke-width="26" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="224" y="258" width="54" height="26" rx="12" fill="#5AC8FA"/>
+</svg>

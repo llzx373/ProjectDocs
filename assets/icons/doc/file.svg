@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 501 501" width="64" height="64"><title>ProjectDocs document</title><defs>
+<linearGradient id="g1" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFFFFF"/><stop offset="1" stop-color="#E9EEF6"/></linearGradient>
+</defs>
+<rect x="165.25" y="132.02" width="178.5" height="248.961" rx="16.065" fill="#001A3A" opacity="0.1"/>
+<rect x="161.25" y="126.02" width="178.5" height="248.961" rx="16.065" fill="url(#g1)" stroke="#C8D4E6" stroke-width="5"/>
+<polygon points="286.2,126.02 339.75,179.57 286.2,179.57" fill="#DCE6F4"/>
+<polygon points="286.2,126.02 339.75,179.57 286.2,126.02" fill="#B9C8DE"/>
+<polyline points="286.2,129.02 286.2,179.57 336.75,179.57" fill="none" stroke="#C8D4E6" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+<polygon points="279.06,126.02 339.75,126.02 339.75,240.542 309.405,213.767 279.06,240.542" fill="#FF9500"/>
+<polygon points="309.405,126.02 339.75,126.02 339.75,240.542 309.405,213.767" fill="#C25E00" opacity="0.65"/>
+<rect x="193.38" y="200.708" width="107.1" height="10.4564" rx="5.22818" fill="#B7C3D6" opacity="0.85"/>
+<rect x="193.38" y="240.542" width="82.1101" height="10.4564" rx="5.22818" fill="#B7C3D6" opacity="0.85"/>
+<rect x="193.38" y="280.375" width="99.9602" height="10.4564" rx="5.22818" fill="#B7C3D6" opacity="0.85"/>
+<rect x="193.38" y="320.209" width="53.5501" height="10.4564" rx="5.22818" fill="#B7C3D6" opacity="0.85"/>
+<rect x="174.637" y="188.26" width="13.3875" height="99.5844" rx="6.69376" fill="#FF3B30"/>
+</svg>

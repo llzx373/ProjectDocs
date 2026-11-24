@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 501 501" width="64" height="64"><title>ProjectDocs 分屏 (split-view)</title><defs>
+<linearGradient id="g1" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFFFFF"/><stop offset="1" stop-color="#F2F2F7"/></linearGradient>
+<linearGradient id="g2" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#D6EFFF"/><stop offset="1" stop-color="#5AC8FA"/></linearGradient>
+</defs>
+<rect x="64" y="115" width="182" height="294" rx="28" fill="#0A1B33" opacity="0.26"/>
+<rect x="256" y="115" width="182" height="294" rx="28" fill="#0A1B33" opacity="0.26"/>
+<rect x="70" y="96" width="168" height="294" rx="22" fill="url(#g1)" stroke="#C7C7CC" stroke-width="6"/>
+<rect x="264" y="96" width="168" height="294" rx="22" fill="url(#g2)" stroke="#0055CC" stroke-width="6"/>
+<rect x="96" y="150" width="112" height="12" rx="6" fill="#D1D1D6"/>
+<rect x="96" y="200" width="112" height="12" rx="6" fill="#D1D1D6"/>
+<rect x="96" y="250" width="112" height="12" rx="6" fill="#D1D1D6"/>
+<rect x="96" y="300" width="112" height="12" rx="6" fill="#D1D1D6"/>
+<rect x="96" y="342" width="112" height="12" rx="6" fill="#D1D1D6"/>
+<rect x="290" y="150" width="114" height="12" rx="6" fill="#FFFFFF" opacity="0.7"/>
+<rect x="290" y="200" width="114" height="12" rx="6" fill="#FFFFFF" opacity="0.7"/>
+<rect x="290" y="250" width="114" height="12" rx="6" fill="#FFFFFF" opacity="0.7"/>
+<rect x="290" y="300" width="114" height="12" rx="6" fill="#FFFFFF" opacity="0.7"/>
+<rect x="290" y="342" width="114" height="12" rx="6" fill="#FFFFFF" opacity="0.7"/>
+</svg>

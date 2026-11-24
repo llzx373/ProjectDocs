@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 501 501" width="64" height="64"><title>ProjectDocs 粘贴 (paste)</title><defs>
+<linearGradient id="g1" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#D9A97C"/><stop offset="1" stop-color="#8F5F33"/></linearGradient>
+<linearGradient id="g2" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFFFFF" stop-opacity="0.4"/><stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/></linearGradient>
+<linearGradient id="g3" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#F2F2F7"/><stop offset="1" stop-color="#AEAEB2"/></linearGradient>
+</defs>
+<rect x="86" y="162" width="330" height="274" rx="34" fill="#0A1B33" opacity="0.3"/>
+<rect x="84" y="142" width="318" height="274" rx="28" fill="url(#g1)" stroke="#7A4E22" stroke-width="6"/>
+<rect x="92" y="150" width="302" height="55" rx="22" fill="url(#g2)"/>
+<rect x="134" y="178" width="218" height="224" rx="12" fill="#FFFFFF"/>
+<rect x="160" y="216" width="160" height="12" rx="6" fill="#D1D1D6"/>
+<rect x="160" y="258" width="132" height="12" rx="6" fill="#D1D1D6"/>
+<rect x="160" y="300" width="152" height="12" rx="6" fill="#D1D1D6"/>
+<rect x="206" y="112" width="84" height="78" rx="16" fill="url(#g3)" stroke="#48484A" stroke-width="4"/>
+<rect x="206" y="112" width="84" height="28" rx="12" fill="#FFFFFF" opacity="0.35"/>
+<rect x="150" y="236" width="186" height="64" rx="12" fill="#007AFF" opacity="0.18"/>
+<polyline points="250.5,214 250.5,268" fill="none" stroke="#0055CC" stroke-width="20" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

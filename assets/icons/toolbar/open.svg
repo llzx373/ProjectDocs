@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 501 501" width="64" height="64"><title>ProjectDocs 打开 (open)</title><defs>
+<linearGradient id="g1" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFD60A"/><stop offset="1" stop-color="#E8A317"/></linearGradient>
+</defs>
+<rect x="68" y="162" width="366" height="250" rx="32" fill="#0A1B33" opacity="0.28"/>
+<polygon points="92,206 92,156 206,156 240,196 240,206" fill="#E8A317"/>
+<rect x="80" y="150" width="340" height="248" rx="28" fill="url(#g1)" stroke="#A97600" stroke-width="5"/>
+<polygon points="128,250 300,250 300,320 128,320" fill="#FFFFFF" opacity="0"/>
+<rect x="132" y="190" width="224" height="132" rx="12" fill="#FFFFFF"/>
+<rect x="132" y="190" width="224" height="132" rx="12" fill="#0A1B33" opacity="0"/>
+<rect x="160" y="214" width="158" height="12" rx="6" fill="#D1D1D6" opacity="0.9"/>
+<rect x="160" y="250" width="128" height="12" rx="6" fill="#D1D1D6" opacity="0.9"/>
+<rect x="160" y="286" width="146" height="12" rx="6" fill="#D1D1D6" opacity="0.9"/>
+<polygon points="80,250 420,250 446,404 54,404" fill="#0A1B33" opacity="0.22"/>
+<polygon points="84,244 416,244 440,396 60,396" fill="#FFD60A"/>
+<polygon points="84,244 416,244 424,300 76,300" fill="#FFE58C"/>
+<polyline points="84,246 416,246" fill="none" stroke="#FFF3C0" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

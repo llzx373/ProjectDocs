@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 501 501" width="64" height="64"><title>ProjectDocs 全词匹配 (word-case)</title><defs>
+<linearGradient id="g1" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#48484A"/><stop offset="1" stop-color="#3A3A3C"/></linearGradient>
+<linearGradient id="g2" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFF8DC"/><stop offset="1" stop-color="#E8A317"/></linearGradient>
+<linearGradient id="g3" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFFFFF" stop-opacity="0.55"/><stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/></linearGradient>
+</defs>
+<rect x="42" y="180" width="416" height="168" rx="90" fill="#0A1B33" opacity="0.26"/>
+<rect x="40" y="160" width="404" height="168" rx="84" fill="url(#g1)" stroke="#1C1C1E" stroke-width="6"/>
+<rect x="52" y="172" width="380" height="144" rx="74" fill="#1C1C1E" opacity="0.55"/>
+<polyline points="106,286 150,200 194,286" fill="none" stroke="#5AC8FA" stroke-width="22" stroke-linecap="round" stroke-linejoin="round" opacity="0.85"/>
+<rect x="122" y="250" width="56" height="22" rx="10" fill="#5AC8FA" opacity="0.85"/>
+<rect x="270" y="194" width="104" height="104" rx="52" fill="#FFD60A"/>
+<rect x="292" y="232" width="60" height="60" rx="30" fill="#D99A0B"/>
+<rect x="322" y="196" width="26" height="104" rx="12" fill="#FFD60A"/>
+<rect x="240" y="168" width="184" height="152" rx="72" fill="url(#g2)" stroke="#9C6B00" stroke-width="5"/>
+<rect x="250" y="176" width="164" height="41.8" rx="60" fill="url(#g3)"/>
+<rect x="288" y="200" width="88" height="88" rx="44" fill="#D99A0B" opacity="0"/>
+</svg>

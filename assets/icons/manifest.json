@@ -1,0 +1,936 @@
+{
+  "toolbar": [
+    {
+      "name": "new",
+      "zh": "新建",
+      "group": "file",
+      "files": {
+        "16px": {
+          "path": "toolbar/new-16.png",
+          "sha256_8": "9bf2d9af"
+        },
+        "24px": {
+          "path": "toolbar/new-24.png",
+          "sha256_8": "d9845260"
+        },
+        "48px": {
+          "path": "toolbar/new-48.png",
+          "sha256_8": "51f23453"
+        },
+        "svg": "toolbar/new.svg"
+      }
+    },
+    {
+      "name": "open",
+      "zh": "打开",
+      "group": "file",
+      "files": {
+        "16px": {
+          "path": "toolbar/open-16.png",
+          "sha256_8": "02b1b0b6"
+        },
+        "24px": {
+          "path": "toolbar/open-24.png",
+          "sha256_8": "1cf0fb1d"
+        },
+        "48px": {
+          "path": "toolbar/open-48.png",
+          "sha256_8": "d2834f55"
+        },
+        "svg": "toolbar/open.svg"
+      }
+    },
+    {
+      "name": "save",
+      "zh": "保存",
+      "group": "file",
+      "files": {
+        "16px": {
+          "path": "toolbar/save-16.png",
+          "sha256_8": "548f92db"
+        },
+        "24px": {
+          "path": "toolbar/save-24.png",
+          "sha256_8": "5d859a61"
+        },
+        "48px": {
+          "path": "toolbar/save-48.png",
+          "sha256_8": "01e51b45"
+        },
+        "svg": "toolbar/save.svg"
+      }
+    },
+    {
+      "name": "close",
+      "zh": "关闭",
+      "group": "file",
+      "files": {
+        "16px": {
+          "path": "toolbar/close-16.png",
+          "sha256_8": "9a1b6455"
+        },
+        "24px": {
+          "path": "toolbar/close-24.png",
+          "sha256_8": "70b45c3b"
+        },
+        "48px": {
+          "path": "toolbar/close-48.png",
+          "sha256_8": "935d9d8c"
+        },
+        "16px-light": {
+          "path": "toolbar/close-16-light.png",
+          "sha256_8": "bf336f9f"
+        },
+        "24px-light": {
+          "path": "toolbar/close-24-light.png",
+          "sha256_8": "3772e44f"
+        },
+        "48px-light": {
+          "path": "toolbar/close-48-light.png",
+          "sha256_8": "cc228319"
+        },
+        "svg": "toolbar/close.svg"
+      }
+    },
+    {
+      "name": "undo",
+      "zh": "撤销",
+      "group": "edit",
+      "files": {
+        "16px": {
+          "path": "toolbar/undo-16.png",
+          "sha256_8": "6f5f3cc5"
+        },
+        "24px": {
+          "path": "toolbar/undo-24.png",
+          "sha256_8": "69c749a2"
+        },
+        "48px": {
+          "path": "toolbar/undo-48.png",
+          "sha256_8": "b782ea31"
+        },
+        "svg": "toolbar/undo.svg"
+      }
+    },
+    {
+      "name": "redo",
+      "zh": "重做",
+      "group": "edit",
+      "files": {
+        "16px": {
+          "path": "toolbar/redo-16.png",
+          "sha256_8": "c122322a"
+        },
+        "24px": {
+          "path": "toolbar/redo-24.png",
+          "sha256_8": "52f7e018"
+        },
+        "48px": {
+          "path": "toolbar/redo-48.png",
+          "sha256_8": "ee895200"
+        },
+        "svg": "toolbar/redo.svg"
+      }
+    },
+    {
+      "name": "cut",
+      "zh": "剪切",
+      "group": "edit",
+      "files": {
+        "16px": {
+          "path": "toolbar/cut-16.png",
+          "sha256_8": "7bf7dd0f"
+        },
+        "24px": {
+          "path": "toolbar/cut-24.png",
+          "sha256_8": "b07a0460"
+        },
+        "48px": {
+          "path": "toolbar/cut-48.png",
+          "sha256_8": "efeec82f"
+        },
+        "16px-light": {
+          "path": "toolbar/cut-16-light.png",
+          "sha256_8": "7c14b63a"
+        },
+        "24px-light": {
+          "path": "toolbar/cut-24-light.png",
+          "sha256_8": "01c7bea4"
+        },
+        "48px-light": {
+          "path": "toolbar/cut-48-light.png",
+          "sha256_8": "03d4d223"
+        },
+        "svg": "toolbar/cut.svg"
+      }
+    },
+    {
+      "name": "copy",
+      "zh": "复制",
+      "group": "edit",
+      "files": {
+        "16px": {
+          "path": "toolbar/copy-16.png",
+          "sha256_8": "dd02cd44"
+        },
+        "24px": {
+          "path": "toolbar/copy-24.png",
+          "sha256_8": "5e4a6421"
+        },
+        "48px": {
+          "path": "toolbar/copy-48.png",
+          "sha256_8": "64eb8685"
+        },
+        "svg": "toolbar/copy.svg"
+      }
+    },
+    {
+      "name": "paste",
+      "zh": "粘贴",
+      "group": "edit",
+      "files": {
+        "16px": {
+          "path": "toolbar/paste-16.png",
+          "sha256_8": "ff8778c3"
+        },
+        "24px": {
+          "path": "toolbar/paste-24.png",
+          "sha256_8": "b21798a5"
+        },
+        "48px": {
+          "path": "toolbar/paste-48.png",
+          "sha256_8": "3445b769"
+        },
+        "svg": "toolbar/paste.svg"
+      }
+    },
+    {
+      "name": "find",
+      "zh": "查找",
+      "group": "search",
+      "files": {
+        "16px": {
+          "path": "toolbar/find-16.png",
+          "sha256_8": "2ea8d209"
+        },
+        "24px": {
+          "path": "toolbar/find-24.png",
+          "sha256_8": "a68a0e46"
+        },
+        "48px": {
+          "path": "toolbar/find-48.png",
+          "sha256_8": "ec673ce1"
+        },
+        "svg": "toolbar/find.svg"
+      }
+    },
+    {
+      "name": "find-next",
+      "zh": "查找下一个",
+      "group": "search",
+      "files": {
+        "16px": {
+          "path": "toolbar/find-next-16.png",
+          "sha256_8": "2d9873d7"
+        },
+        "24px": {
+          "path": "toolbar/find-next-24.png",
+          "sha256_8": "250f666a"
+        },
+        "48px": {
+          "path": "toolbar/find-next-48.png",
+          "sha256_8": "41e84a95"
+        },
+        "svg": "toolbar/find-next.svg"
+      }
+    },
+    {
+      "name": "replace",
+      "zh": "替换",
+      "group": "search",
+      "files": {
+        "16px": {
+          "path": "toolbar/replace-16.png",
+          "sha256_8": "d3750055"
+        },
+        "24px": {
+          "path": "toolbar/replace-24.png",
+          "sha256_8": "ebcae8eb"
+        },
+        "48px": {
+          "path": "toolbar/replace-48.png",
+          "sha256_8": "41d9c6c5"
+        },
+        "16px-light": {
+          "path": "toolbar/replace-16-light.png",
+          "sha256_8": "a77dee4e"
+        },
+        "24px-light": {
+          "path": "toolbar/replace-24-light.png",
+          "sha256_8": "b794dd94"
+        },
+        "48px-light": {
+          "path": "toolbar/replace-48-light.png",
+          "sha256_8": "440e1827"
+        },
+        "svg": "toolbar/replace.svg"
+      }
+    },
+    {
+      "name": "goto-line",
+      "zh": "跳转到行",
+      "group": "search",
+      "files": {
+        "16px": {
+          "path": "toolbar/goto-line-16.png",
+          "sha256_8": "191d768d"
+        },
+        "24px": {
+          "path": "toolbar/goto-line-24.png",
+          "sha256_8": "e4bbdf22"
+        },
+        "48px": {
+          "path": "toolbar/goto-line-48.png",
+          "sha256_8": "09c639fa"
+        },
+        "16px-light": {
+          "path": "toolbar/goto-line-16-light.png",
+          "sha256_8": "8884e652"
+        },
+        "24px-light": {
+          "path": "toolbar/goto-line-24-light.png",
+          "sha256_8": "8962fbaf"
+        },
+        "48px-light": {
+          "path": "toolbar/goto-line-48-light.png",
+          "sha256_8": "30c8fa9a"
+        },
+        "svg": "toolbar/goto-line.svg"
+      }
+    },
+    {
+      "name": "regex",
+      "zh": "正则",
+      "group": "search",
+      "files": {
+        "16px": {
+          "path": "toolbar/regex-16.png",
+          "sha256_8": "ac76eaf4"
+        },
+        "24px": {
+          "path": "toolbar/regex-24.png",
+          "sha256_8": "7689a7b2"
+        },
+        "48px": {
+          "path": "toolbar/regex-48.png",
+          "sha256_8": "a65bf201"
+        },
+        "16px-light": {
+          "path": "toolbar/regex-16-light.png",
+          "sha256_8": "ef02ae84"
+        },
+        "24px-light": {
+          "path": "toolbar/regex-24-light.png",
+          "sha256_8": "5f7428a6"
+        },
+        "48px-light": {
+          "path": "toolbar/regex-48-light.png",
+          "sha256_8": "72ffb691"
+        },
+        "svg": "toolbar/regex.svg"
+      }
+    },
+    {
+      "name": "match-case",
+      "zh": "大小写",
+      "group": "search",
+      "files": {
+        "16px": {
+          "path": "toolbar/match-case-16.png",
+          "sha256_8": "eb9860d6"
+        },
+        "24px": {
+          "path": "toolbar/match-case-24.png",
+          "sha256_8": "23d119f6"
+        },
+        "48px": {
+          "path": "toolbar/match-case-48.png",
+          "sha256_8": "1b7645dc"
+        },
+        "16px-light": {
+          "path": "toolbar/match-case-16-light.png",
+          "sha256_8": "b88f76ca"
+        },
+        "24px-light": {
+          "path": "toolbar/match-case-24-light.png",
+          "sha256_8": "03ac2db4"
+        },
+        "48px-light": {
+          "path": "toolbar/match-case-48-light.png",
+          "sha256_8": "53acc7c4"
+        },
+        "svg": "toolbar/match-case.svg"
+      }
+    },
+    {
+      "name": "word-case",
+      "zh": "全词匹配",
+      "group": "search",
+      "files": {
+        "16px": {
+          "path": "toolbar/word-case-16.png",
+          "sha256_8": "5dfad933"
+        },
+        "24px": {
+          "path": "toolbar/word-case-24.png",
+          "sha256_8": "1f857856"
+        },
+        "48px": {
+          "path": "toolbar/word-case-48.png",
+          "sha256_8": "0c670861"
+        },
+        "16px-light": {
+          "path": "toolbar/word-case-16-light.png",
+          "sha256_8": "a93fda27"
+        },
+        "24px-light": {
+          "path": "toolbar/word-case-24-light.png",
+          "sha256_8": "acb0d558"
+        },
+        "48px-light": {
+          "path": "toolbar/word-case-48-light.png",
+          "sha256_8": "4790126b"
+        },
+        "svg": "toolbar/word-case.svg"
+      }
+    },
+    {
+      "name": "search-scope",
+      "zh": "范围内搜索",
+      "group": "search",
+      "files": {
+        "16px": {
+          "path": "toolbar/search-scope-16.png",
+          "sha256_8": "e15897cb"
+        },
+        "24px": {
+          "path": "toolbar/search-scope-24.png",
+          "sha256_8": "35eef428"
+        },
+        "48px": {
+          "path": "toolbar/search-scope-48.png",
+          "sha256_8": "0e902479"
+        },
+        "16px-light": {
+          "path": "toolbar/search-scope-16-light.png",
+          "sha256_8": "4661b2dc"
+        },
+        "24px-light": {
+          "path": "toolbar/search-scope-24-light.png",
+          "sha256_8": "83404a38"
+        },
+        "48px-light": {
+          "path": "toolbar/search-scope-48-light.png",
+          "sha256_8": "4915cafa"
+        },
+        "svg": "toolbar/search-scope.svg"
+      }
+    },
+    {
+      "name": "bold",
+      "zh": "粗体",
+      "group": "format",
+      "files": {
+        "16px": {
+          "path": "toolbar/bold-16.png",
+          "sha256_8": "53c62278"
+        },
+        "24px": {
+          "path": "toolbar/bold-24.png",
+          "sha256_8": "ebedf92d"
+        },
+        "48px": {
+          "path": "toolbar/bold-48.png",
+          "sha256_8": "ca6c9eaf"
+        },
+        "16px-light": {
+          "path": "toolbar/bold-16-light.png",
+          "sha256_8": "3ae71a68"
+        },
+        "24px-light": {
+          "path": "toolbar/bold-24-light.png",
+          "sha256_8": "e9564155"
+        },
+        "48px-light": {
+          "path": "toolbar/bold-48-light.png",
+          "sha256_8": "4021ae55"
+        },
+        "svg": "toolbar/bold.svg"
+      }
+    },
+    {
+      "name": "italic",
+      "zh": "斜体",
+      "group": "format",
+      "files": {
+        "16px": {
+          "path": "toolbar/italic-16.png",
+          "sha256_8": "beae755c"
+        },
+        "24px": {
+          "path": "toolbar/italic-24.png",
+          "sha256_8": "d3d8b028"
+        },
+        "48px": {
+          "path": "toolbar/italic-48.png",
+          "sha256_8": "3e82c7ca"
+        },
+        "16px-light": {
+          "path": "toolbar/italic-16-light.png",
+          "sha256_8": "10c46e6c"
+        },
+        "24px-light": {
+          "path": "toolbar/italic-24-light.png",
+          "sha256_8": "698c4a1f"
+        },
+        "48px-light": {
+          "path": "toolbar/italic-48-light.png",
+          "sha256_8": "7556154b"
+        },
+        "svg": "toolbar/italic.svg"
+      }
+    },
+    {
+      "name": "word-wrap",
+      "zh": "自动换行",
+      "group": "format",
+      "files": {
+        "16px": {
+          "path": "toolbar/word-wrap-16.png",
+          "sha256_8": "428d4629"
+        },
+        "24px": {
+          "path": "toolbar/word-wrap-24.png",
+          "sha256_8": "f71696c9"
+        },
+        "48px": {
+          "path": "toolbar/word-wrap-48.png",
+          "sha256_8": "37ff8c55"
+        },
+        "svg": "toolbar/word-wrap.svg"
+      }
+    },
+    {
+      "name": "line-ending",
+      "zh": "换行符",
+      "group": "format",
+      "files": {
+        "16px": {
+          "path": "toolbar/line-ending-16.png",
+          "sha256_8": "0be74e02"
+        },
+        "24px": {
+          "path": "toolbar/line-ending-24.png",
+          "sha256_8": "9a754182"
+        },
+        "48px": {
+          "path": "toolbar/line-ending-48.png",
+          "sha256_8": "a2aa41e0"
+        },
+        "svg": "toolbar/line-ending.svg"
+      }
+    },
+    {
+      "name": "encoding",
+      "zh": "编码",
+      "group": "format",
+      "files": {
+        "16px": {
+          "path": "toolbar/encoding-16.png",
+          "sha256_8": "1c33bf31"
+        },
+        "24px": {
+          "path": "toolbar/encoding-24.png",
+          "sha256_8": "3026b74c"
+        },
+        "48px": {
+          "path": "toolbar/encoding-48.png",
+          "sha256_8": "e9c50425"
+        },
+        "svg": "toolbar/encoding.svg"
+      }
+    },
+    {
+      "name": "sidebar",
+      "zh": "侧栏",
+      "group": "view",
+      "files": {
+        "16px": {
+          "path": "toolbar/sidebar-16.png",
+          "sha256_8": "c45829e3"
+        },
+        "24px": {
+          "path": "toolbar/sidebar-24.png",
+          "sha256_8": "3b1c4fb3"
+        },
+        "48px": {
+          "path": "toolbar/sidebar-48.png",
+          "sha256_8": "cbeee40f"
+        },
+        "svg": "toolbar/sidebar.svg"
+      }
+    },
+    {
+      "name": "split-view",
+      "zh": "分屏",
+      "group": "view",
+      "files": {
+        "16px": {
+          "path": "toolbar/split-view-16.png",
+          "sha256_8": "187b397d"
+        },
+        "24px": {
+          "path": "toolbar/split-view-24.png",
+          "sha256_8": "aa2e0de7"
+        },
+        "48px": {
+          "path": "toolbar/split-view-48.png",
+          "sha256_8": "5968e0b7"
+        },
+        "svg": "toolbar/split-view.svg"
+      }
+    },
+    {
+      "name": "zoom-in",
+      "zh": "放大",
+      "group": "view",
+      "files": {
+        "16px": {
+          "path": "toolbar/zoom-in-16.png",
+          "sha256_8": "894c7f45"
+        },
+        "24px": {
+          "path": "toolbar/zoom-in-24.png",
+          "sha256_8": "86c5e8eb"
+        },
+        "48px": {
+          "path": "toolbar/zoom-in-48.png",
+          "sha256_8": "9b44a15b"
+        },
+        "16px-light": {
+          "path": "toolbar/zoom-in-16-light.png",
+          "sha256_8": "6f550704"
+        },
+        "24px-light": {
+          "path": "toolbar/zoom-in-24-light.png",
+          "sha256_8": "d81b26a2"
+        },
+        "48px-light": {
+          "path": "toolbar/zoom-in-48-light.png",
+          "sha256_8": "d8290d27"
+        },
+        "svg": "toolbar/zoom-in.svg"
+      }
+    },
+    {
+      "name": "zoom-out",
+      "zh": "缩小",
+      "group": "view",
+      "files": {
+        "16px": {
+          "path": "toolbar/zoom-out-16.png",
+          "sha256_8": "b750157d"
+        },
+        "24px": {
+          "path": "toolbar/zoom-out-24.png",
+          "sha256_8": "ef920684"
+        },
+        "48px": {
+          "path": "toolbar/zoom-out-48.png",
+          "sha256_8": "48f3389d"
+        },
+        "16px-light": {
+          "path": "toolbar/zoom-out-16-light.png",
+          "sha256_8": "6a87045c"
+        },
+        "24px-light": {
+          "path": "toolbar/zoom-out-24-light.png",
+          "sha256_8": "e18d84dd"
+        },
+        "48px-light": {
+          "path": "toolbar/zoom-out-48-light.png",
+          "sha256_8": "09d32150"
+        },
+        "svg": "toolbar/zoom-out.svg"
+      }
+    },
+    {
+      "name": "preview",
+      "zh": "预览",
+      "group": "view",
+      "files": {
+        "16px": {
+          "path": "toolbar/preview-16.png",
+          "sha256_8": "099f6dca"
+        },
+        "24px": {
+          "path": "toolbar/preview-24.png",
+          "sha256_8": "43cb4d52"
+        },
+        "48px": {
+          "path": "toolbar/preview-48.png",
+          "sha256_8": "99de0971"
+        },
+        "svg": "toolbar/preview.svg"
+      }
+    },
+    {
+      "name": "outline",
+      "zh": "大纲",
+      "group": "view",
+      "files": {
+        "16px": {
+          "path": "toolbar/outline-16.png",
+          "sha256_8": "67a42790"
+        },
+        "24px": {
+          "path": "toolbar/outline-24.png",
+          "sha256_8": "1a21b686"
+        },
+        "48px": {
+          "path": "toolbar/outline-48.png",
+          "sha256_8": "729d6288"
+        },
+        "svg": "toolbar/outline.svg"
+      }
+    },
+    {
+      "name": "theme",
+      "zh": "主题",
+      "group": "view",
+      "files": {
+        "16px": {
+          "path": "toolbar/theme-16.png",
+          "sha256_8": "971d76a2"
+        },
+        "24px": {
+          "path": "toolbar/theme-24.png",
+          "sha256_8": "d95557d5"
+        },
+        "48px": {
+          "path": "toolbar/theme-48.png",
+          "sha256_8": "3754b3d3"
+        },
+        "svg": "toolbar/theme.svg"
+      }
+    },
+    {
+      "name": "collapse",
+      "zh": "折叠",
+      "group": "view",
+      "files": {
+        "16px": {
+          "path": "toolbar/collapse-16.png",
+          "sha256_8": "f6baa81b"
+        },
+        "24px": {
+          "path": "toolbar/collapse-24.png",
+          "sha256_8": "4bbdc8cd"
+        },
+        "48px": {
+          "path": "toolbar/collapse-48.png",
+          "sha256_8": "d395b953"
+        },
+        "16px-light": {
+          "path": "toolbar/collapse-16-light.png",
+          "sha256_8": "9ea9b69d"
+        },
+        "24px-light": {
+          "path": "toolbar/collapse-24-light.png",
+          "sha256_8": "3991e911"
+        },
+        "48px-light": {
+          "path": "toolbar/collapse-48-light.png",
+          "sha256_8": "faf46ec9"
+        },
+        "svg": "toolbar/collapse.svg"
+      }
+    },
+    {
+      "name": "expand",
+      "zh": "展开",
+      "group": "view",
+      "files": {
+        "16px": {
+          "path": "toolbar/expand-16.png",
+          "sha256_8": "322c7310"
+        },
+        "24px": {
+          "path": "toolbar/expand-24.png",
+          "sha256_8": "884401df"
+        },
+        "48px": {
+          "path": "toolbar/expand-48.png",
+          "sha256_8": "d66a31d1"
+        },
+        "16px-light": {
+          "path": "toolbar/expand-16-light.png",
+          "sha256_8": "995477a9"
+        },
+        "24px-light": {
+          "path": "toolbar/expand-24-light.png",
+          "sha256_8": "fd1b6073"
+        },
+        "48px-light": {
+          "path": "toolbar/expand-48-light.png",
+          "sha256_8": "6e486512"
+        },
+        "svg": "toolbar/expand.svg"
+      }
+    },
+    {
+      "name": "index-scan",
+      "zh": "建索引",
+      "group": "task",
+      "files": {
+        "16px": {
+          "path": "toolbar/index-scan-16.png",
+          "sha256_8": "ec34bf2e"
+        },
+        "24px": {
+          "path": "toolbar/index-scan-24.png",
+          "sha256_8": "bbc6a954"
+        },
+        "48px": {
+          "path": "toolbar/index-scan-48.png",
+          "sha256_8": "03940566"
+        },
+        "svg": "toolbar/index-scan.svg"
+      }
+    },
+    {
+      "name": "cancel",
+      "zh": "取消",
+      "group": "task",
+      "files": {
+        "16px": {
+          "path": "toolbar/cancel-16.png",
+          "sha256_8": "514c03d3"
+        },
+        "24px": {
+          "path": "toolbar/cancel-24.png",
+          "sha256_8": "101e008e"
+        },
+        "48px": {
+          "path": "toolbar/cancel-48.png",
+          "sha256_8": "c127f54a"
+        },
+        "svg": "toolbar/cancel.svg"
+      }
+    },
+    {
+      "name": "progress",
+      "zh": "进度",
+      "group": "task",
+      "files": {
+        "16px": {
+          "path": "toolbar/progress-16.png",
+          "sha256_8": "6347a11d"
+        },
+        "24px": {
+          "path": "toolbar/progress-24.png",
+          "sha256_8": "dff78541"
+        },
+        "48px": {
+          "path": "toolbar/progress-48.png",
+          "sha256_8": "4f75ef24"
+        },
+        "svg": "toolbar/progress.svg"
+      }
+    },
+    {
+      "name": "terminal",
+      "zh": "终端",
+      "group": "tools",
+      "files": {
+        "16px": {
+          "path": "toolbar/terminal-16.png",
+          "sha256_8": "60765933"
+        },
+        "24px": {
+          "path": "toolbar/terminal-24.png",
+          "sha256_8": "cbf5fbbe"
+        },
+        "48px": {
+          "path": "toolbar/terminal-48.png",
+          "sha256_8": "76dd7adc"
+        },
+        "svg": "toolbar/terminal.svg"
+      }
+    },
+    {
+      "name": "readonly",
+      "zh": "只读",
+      "group": "tools",
+      "files": {
+        "16px": {
+          "path": "toolbar/readonly-16.png",
+          "sha256_8": "13a5c017"
+        },
+        "24px": {
+          "path": "toolbar/readonly-24.png",
+          "sha256_8": "5e8e17de"
+        },
+        "48px": {
+          "path": "toolbar/readonly-48.png",
+          "sha256_8": "a15b3c2b"
+        },
+        "svg": "toolbar/readonly.svg"
+      }
+    },
+    {
+      "name": "wrap-arrow",
+      "zh": "重排",
+      "group": "tools",
+      "files": {
+        "16px": {
+          "path": "toolbar/wrap-arrow-16.png",
+          "sha256_8": "dc408171"
+        },
+        "24px": {
+          "path": "toolbar/wrap-arrow-24.png",
+          "sha256_8": "df5568bb"
+        },
+        "48px": {
+          "path": "toolbar/wrap-arrow-48.png",
+          "sha256_8": "ad94564f"
+        },
+        "svg": "toolbar/wrap-arrow.svg"
+      }
+    }
+  ],
+  "app": {
+    "16px": "app/app-16.png",
+    "20px": "app/app-20.png",
+    "24px": "app/app-24.png",
+    "32px": "app/app-32.png",
+    "40px": "app/app-40.png",
+    "48px": "app/app-48.png",
+    "64px": "app/app-64.png",
+    "128px": "app/app-128.png",
+    "256px": "app/app-256.png",
+    "ico": "app/app.ico",
+    "svg": "app/app.svg"
+  },
+  "doc": {
+    "16px": "doc/file-16.png",
+    "24px": "doc/file-24.png",
+    "32px": "doc/file-32.png",
+    "48px": "doc/file-48.png",
+    "64px": "doc/file-64.png",
+    "128px": "doc/file-128.png",
+    "256px": "doc/file-256.png",
+    "ico": "doc/projectdocs.ico",
+    "svg": "doc/file.svg"
+  }
+}

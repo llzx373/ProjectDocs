@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 501 501" width="64" height="64"><title>ProjectDocs 正则 (regex)</title><defs>
+<linearGradient id="g1" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#C98BEF"/><stop offset="1" stop-color="#7A32A8"/></linearGradient>
+<linearGradient id="g2" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFFFFF" stop-opacity="0.4"/><stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/></linearGradient>
+<linearGradient id="g3" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#000000" stop-opacity="0"/><stop offset="1" stop-color="#000000" stop-opacity="0.16"/></linearGradient>
+</defs>
+<rect x="78" y="98" width="336" height="324" rx="50" fill="#0A1B33" opacity="0.28"/>
+<rect x="84" y="84" width="324" height="324" rx="44" fill="url(#g1)" stroke="#E5CFF8" stroke-width="6"/>
+<rect x="103.44" y="103.44" width="285.12" height="99.792" rx="35.2" fill="url(#g2)"/>
+<rect x="103.44" y="297.84" width="285.12" height="97.2" rx="35.2" fill="url(#g3)"/>
+<polyline points="232,228 274,300.746" fill="none" stroke="#FFFFFF" stroke-width="26" stroke-linecap="round" stroke-linejoin="round"/>
+<polyline points="232,228 190,300.746" fill="none" stroke="#FFFFFF" stroke-width="26" stroke-linecap="round" stroke-linejoin="round"/>
+<polyline points="232,228 148,228" fill="none" stroke="#FFFFFF" stroke-width="26" stroke-linecap="round" stroke-linejoin="round"/>
+<polyline points="232,228 190,155.254" fill="none" stroke="#FFFFFF" stroke-width="26" stroke-linecap="round" stroke-linejoin="round"/>
+<polyline points="232,228 274,155.254" fill="none" stroke="#FFFFFF" stroke-width="26" stroke-linecap="round" stroke-linejoin="round"/>
+<polyline points="232,228 316,228" fill="none" stroke="#FFFFFF" stroke-width="26" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="202" y="198" width="60" height="60" rx="30" fill="#FFFFFF"/>
+<rect x="218" y="214" width="28" height="28" rx="14" fill="#7A32A8"/>
+<rect x="310" y="310" width="60" height="60" rx="30" fill="#FFC53D"/>
+</svg>

@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 501 501" width="64" height="64"><title>ProjectDocs 关闭 (close)</title><defs>
+<linearGradient id="g1" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#F7F7FA"/><stop offset="1" stop-color="#EDEDF2"/></linearGradient>
+<linearGradient id="g2" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FF7A70"/><stop offset="1" stop-color="#C4271D"/></linearGradient>
+<linearGradient id="g3" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFFFFF" stop-opacity="0.45"/><stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/></linearGradient>
+</defs>
+<rect x="115" y="95" width="240" height="328" rx="25" fill="#0A1B33" opacity="0.24"/>
+<rect x="112" y="76" width="230" height="328" rx="20" fill="url(#g1)" stroke="#D1D1D6" stroke-width="5"/>
+<rect x="148" y="150" width="148" height="14" rx="7" fill="#C7C7CC"/>
+<rect x="148" y="196" width="120" height="14" rx="7" fill="#C7C7CC"/>
+<rect x="148" y="242" width="138" height="14" rx="7" fill="#C7C7CC"/>
+<rect x="148" y="288" width="104" height="14" rx="7" fill="#C7C7CC"/>
+<rect x="258" y="256" width="180" height="180" rx="90" fill="#0A1B33" opacity="0.3"/>
+<rect x="256" y="254" width="172" height="172" rx="86" fill="#C4271D"/>
+<rect x="256" y="254" width="172" height="172" rx="86" fill="url(#g2)" stroke="#8E1B12" stroke-width="6"/>
+<rect x="264" y="260" width="156" height="46.2" rx="68" fill="url(#g3)"/>
+<polyline points="312,310 372,370" fill="none" stroke="#FFFFFF" stroke-width="22" stroke-linecap="round" stroke-linejoin="round"/>
+<polyline points="372,310 312,370" fill="none" stroke="#FFFFFF" stroke-width="22" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

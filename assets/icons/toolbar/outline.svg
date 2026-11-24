@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 501 501" width="64" height="64"><title>ProjectDocs 大纲 (outline)</title><defs>
+<linearGradient id="g1" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFFFFF"/><stop offset="1" stop-color="#F2F2F7"/></linearGradient>
+</defs>
+<rect x="68" y="116" width="366" height="294" rx="34" fill="#0A1B33" opacity="0.26"/>
+<rect x="66" y="96" width="354" height="294" rx="28" fill="url(#g1)" stroke="#C7C7CC" stroke-width="6"/>
+<rect x="102" y="132" width="168" height="26" rx="12" fill="#007AFF"/>
+<rect x="142" y="178" width="132" height="26" rx="12" fill="#C7C7CC"/>
+<rect x="142" y="224" width="148" height="26" rx="12" fill="#C7C7CC"/>
+<rect x="182" y="270" width="108" height="26" rx="12" fill="#AF52DE"/>
+<rect x="142" y="316" width="140" height="26" rx="12" fill="#C7C7CC"/>
+<rect x="102" y="362" width="176" height="26" rx="12" fill="#007AFF"/>
+</svg>

@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 501 501" width="64" height="64"><title>ProjectDocs 主题 (theme)</title><defs>
+
+</defs>
+<rect x="74.5" y="90" width="352" height="352" rx="176" fill="#0A1B33" opacity="0.26"/>
+<rect x="74.5" y="76" width="352" height="352" rx="176" fill="#FFD60A"/>
+<path d="M 250.5 252 L 250.5 76 A 176 176 0 0 1 250.5 428 Z" fill="#1C1C1E"/>
+<path d="M 250.5 76 A 176 176 0 0 1 250.5 428 L 250.5 394 A 142 142 0 0 0 250.5 110 Z" fill="#3A3A3C" opacity="0.5"/>
+<rect x="100.5" y="184" width="124" height="124" rx="62" fill="#FFF5C9"/>
+<rect x="122.5" y="206" width="80" height="80" rx="40" fill="#FFFFFF" opacity="0.9"/>
+<polyline points="211.997,295.497 230.382,313.882" fill="none" stroke="#FFECAD" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+<polyline points="162.5,316 162.5,342" fill="none" stroke="#FFECAD" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+<polyline points="113.003,295.497 94.6177,313.882" fill="none" stroke="#FFECAD" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+<polyline points="92.5,246 66.5,246" fill="none" stroke="#FFECAD" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+<polyline points="113.003,196.503 94.6177,178.118" fill="none" stroke="#FFECAD" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+<polyline points="162.5,176 162.5,150" fill="none" stroke="#FFECAD" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+<polyline points="211.997,196.503 230.382,178.118" fill="none" stroke="#FFECAD" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="317" y="157" width="26" height="26" rx="13" fill="#FFD60A"/>
+<rect x="362" y="252" width="20" height="20" rx="10" fill="#FFD60A"/>
+<rect x="301" y="319" width="22" height="22" rx="11" fill="#FFD60A"/>
+<rect x="244.5" y="82" width="12" height="340" rx="6" fill="#FFFFFF" opacity="0.9"/>
+<path d="M 426.5 252 A 176 176 0 1 0 74.5 252 A 176 176 0 1 0 426.5 252 Z M 414.5 252 A 164 164 0 1 1 86.5 252 A 164 164 0 1 1 414.5 252 Z" fill="#FFFFFF" fill-rule="evenodd" opacity="0.55"/>
+</svg>

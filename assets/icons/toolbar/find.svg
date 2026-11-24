@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 501 501" width="64" height="64"><title>ProjectDocs 查找 (find)</title><defs>
+<linearGradient id="g1" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#E8F6FF"/><stop offset="1" stop-color="#5AC8FA"/></linearGradient>
+</defs>
+<polyline points="322,322 410,410" fill="none" stroke="#0A1B33" stroke-width="46" stroke-linecap="round" stroke-linejoin="round"/>
+<polyline points="322,322 410,410" fill="none" stroke="#9A5E2A" stroke-width="36" stroke-linecap="round" stroke-linejoin="round"/>
+<polyline points="330,330 404,404" fill="none" stroke="#F0B57E" stroke-width="12" stroke-linecap="round" stroke-linejoin="round" opacity="0.8"/>
+<rect x="68" y="68" width="300" height="300" rx="150" fill="#0A1B33" opacity="0.28"/>
+<rect x="68" y="66" width="288" height="288" rx="144" fill="#C7C7CC"/>
+<rect x="84" y="82" width="256" height="256" rx="128" fill="#F2F2F7"/>
+<rect x="94" y="92" width="236" height="236" rx="118" fill="#5AC8FA"/>
+<rect x="100" y="98" width="230" height="230" rx="118" fill="url(#g1)"/>
+<polygon points="140,210 192,210 252,108 206,100" fill="#FFFFFF" opacity="0.45"/>
+</svg>

@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 501 501" width="64" height="64"><title>ProjectDocs 范围内搜索 (search-scope)</title><defs>
+<linearGradient id="g1" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFFFFF" stop-opacity="0.5"/><stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/></linearGradient>
+<linearGradient id="g2" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#007AFF" stop-opacity="0.85"/><stop offset="1" stop-color="#0055CC" stop-opacity="0.85"/></linearGradient>
+</defs>
+<polyline points="330,330 416,416" fill="none" stroke="#0A1B33" stroke-width="46" stroke-linecap="round" stroke-linejoin="round"/>
+<polyline points="330,330 416,416" fill="none" stroke="#9A5E2A" stroke-width="36" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="66" y="66" width="300" height="300" rx="150" fill="#0A1B33" opacity="0.28"/>
+<rect x="66" y="66" width="288" height="288" rx="144" fill="#C7C7CC"/>
+<rect x="84" y="84" width="252" height="252" rx="126" fill="#F2F2F7"/>
+<rect x="88" y="88" width="248" height="67.1" rx="110" fill="url(#g1)"/>
+<rect x="122" y="158" width="178" height="108" rx="14" fill="url(#g2)"/>
+<rect x="146" y="178" width="130" height="12" rx="6" fill="#FFFFFF" opacity="0.85"/>
+<rect x="146" y="212" width="130" height="12" rx="6" fill="#FFFFFF" opacity="0.85"/>
+<rect x="146" y="246" width="130" height="12" rx="6" fill="#FFFFFF" opacity="0.85"/>
+<polyline points="118,146 100,146 100,278 118,278" fill="none" stroke="#AF52DE" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"/>
+<polyline points="302,146 320,146 320,278 302,278" fill="none" stroke="#AF52DE" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

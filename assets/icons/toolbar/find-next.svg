@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 501 501" width="64" height="64"><title>ProjectDocs 查找下一个 (find-next)</title><defs>
+<linearGradient id="g1" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFFFFF" stop-opacity="0.55"/><stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/></linearGradient>
+</defs>
+<polyline points="300,300 386,386" fill="none" stroke="#0A1B33" stroke-width="42" stroke-linecap="round" stroke-linejoin="round"/>
+<polyline points="300,300 386,386" fill="none" stroke="#9A5E2A" stroke-width="32" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="68" y="68" width="264" height="264" rx="132" fill="#0A1B33" opacity="0.26"/>
+<rect x="68" y="68" width="252" height="252" rx="126" fill="#C7C7CC"/>
+<rect x="84" y="84" width="220" height="220" rx="110" fill="#F2F2F7"/>
+<rect x="92" y="92" width="204" height="204" rx="102" fill="#5AC8FA"/>
+<rect x="104" y="100" width="184" height="60.5" rx="90" fill="url(#g1)"/>
+<polygon points="316,264 420,264 368,342" fill="#007AFF"/>
+</svg>

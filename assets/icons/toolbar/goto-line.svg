@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 501 501" width="64" height="64"><title>ProjectDocs 跳转到行 (goto-line)</title><defs>
+<linearGradient id="g1" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#5AC8FA"/><stop offset="1" stop-color="#0055CC"/></linearGradient>
+<linearGradient id="g2" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFFFFF" stop-opacity="0.4"/><stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/></linearGradient>
+<linearGradient id="g3" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#000000" stop-opacity="0"/><stop offset="1" stop-color="#000000" stop-opacity="0.16"/></linearGradient>
+</defs>
+<rect x="62" y="82" width="377" height="365" rx="56" fill="#0A1B33" opacity="0.28"/>
+<rect x="68" y="68" width="365" height="365" rx="50" fill="url(#g1)" stroke="#BFE1FF" stroke-width="6"/>
+<rect x="89.9" y="89.9" width="321.2" height="112.42" rx="40" fill="url(#g2)"/>
+<rect x="89.9" y="308.9" width="321.2" height="109.5" rx="40" fill="url(#g3)"/>
+<rect x="330" y="96" width="72" height="310" rx="18" fill="#0055CC" opacity="0.45"/>
+<rect x="344" y="116" width="54" height="16" rx="8" fill="#FFFFFF" opacity="0.5"/>
+<rect x="344" y="168" width="54" height="16" rx="8" fill="#FFFFFF" opacity="0.5"/>
+<rect x="344" y="220" width="62" height="16" rx="8" fill="#FFC53D" opacity="0.95"/>
+<rect x="344" y="272" width="54" height="16" rx="8" fill="#FFFFFF" opacity="0.5"/>
+<rect x="344" y="324" width="54" height="16" rx="8" fill="#FFFFFF" opacity="0.5"/>
+<rect x="344" y="376" width="54" height="16" rx="8" fill="#FFFFFF" opacity="0.5"/>
+<polyline points="196,132 140,372" fill="none" stroke="#FFFFFF" stroke-width="30" stroke-linecap="round" stroke-linejoin="round"/>
+<polyline points="274,132 218,372" fill="none" stroke="#FFFFFF" stroke-width="30" stroke-linecap="round" stroke-linejoin="round"/>
+<polyline points="108,196 302,196" fill="none" stroke="#FFFFFF" stroke-width="30" stroke-linecap="round" stroke-linejoin="round"/>
+<polyline points="108,296 302,296" fill="none" stroke="#FFFFFF" stroke-width="30" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

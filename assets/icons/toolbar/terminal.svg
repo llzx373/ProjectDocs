@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 501 501" width="64" height="64"><title>ProjectDocs 终端 (terminal)</title><defs>
+<linearGradient id="g1" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1C1C1E"/><stop offset="1" stop-color="#0F0F10"/></linearGradient>
+</defs>
+<rect x="60" y="122" width="380" height="282" rx="34" fill="#0A1B33" opacity="0.3"/>
+<rect x="58" y="100" width="368" height="284" rx="28" fill="url(#g1)" stroke="#48484A" stroke-width="6"/>
+<rect x="92" y="128" width="24" height="24" rx="12" fill="#FF5F55"/>
+<rect x="134" y="128" width="24" height="24" rx="12" fill="#FF9500"/>
+<rect x="176" y="128" width="24" height="24" rx="12" fill="#34C759"/>
+<polyline points="112,234 168,278 112,322" fill="none" stroke="#3CE07F" stroke-width="26" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="196" y="300" width="144" height="28" rx="14" fill="#3CE07F"/>
+<rect x="196" y="300" width="44" height="28" rx="14" fill="#A8F5C8" opacity="0.6"/>
+</svg>
