@@ -817,6 +817,52 @@ impl Tree {
     pub fn row_count(&self) -> usize {
         self.nodes.len().max(1)
     }
+
+    /// **批次 4.2**：把「第 `first` 个**显示行**起的 `max` 行」摊成绘制行。
+    ///
+    /// # 与 [`Tree::rows`] 的唯一区别
+    ///
+    /// `rows` 的 `first` 是**节点下标**（不折叠时两者恰好相同）。折叠之后「第 k 个
+    /// 可见行」不是一个节点下标，而是映射表（`fold::Folds::disp`）给出的东西。
+    ///
+    /// 调用方（`app::refresh_outline`）把这个函数换成 `rows` 的那一行即可 ——
+    /// 于是 `rows` 的虚拟化纪律（`skip`/`take` 在 `map` 之前）与
+    /// `rows_only_touches_the_visible_slice` 的断言全部继续成立。
+    ///
+    /// # `visible` 的契约
+    ///
+    /// `visible[i]` = 第 i 个**可见**节点的下标；`None` = 不折叠（= 就是 `0..len`）。
+    /// 传 `None` 时本函数**就是** `rows(first, max)`（同一段代码）。
+    pub fn visible_rows(
+        &self,
+        first: usize,
+        max: usize,
+        visible: Option<&[usize]>,
+    ) -> Vec<OutlineRow> {
+        match visible {
+            None => self.rows(first, max),
+            Some(list) => {
+                if max == 0 {
+                    return Vec::new();
+                }
+                if self.nodes.is_empty() {
+                    return self.rows(0, 1);
+                }
+                list.iter()
+                    .skip(first)
+                    .take(max)
+                    .filter_map(|i| self.nodes.get(*i))
+                    .enumerate()
+                    .map(|(k, n)| OutlineRow {
+                        index: list[first + k],
+                        depth: n.depth,
+                        text: n.text.clone(),
+                        line: n.line,
+                    })
+                    .collect()
+            }
+        }
+    }
 }
 
 /// 空大纲的那一行占位。
@@ -942,6 +988,37 @@ impl Layout {
             .iter()
             .position(|r| r.contains(x, y))
             .map(|i| i + self.first_row)
+    }
+}
+
+/// 大纲的**三角列**宽（逻辑像素，96 DPI）：点击 x 落在 `[缩进左缘, 缩进左缘 + 它)`
+/// 里才算「点了三角」。
+///
+/// # 为什么要一块明确的命中区，而不是「点整行就展开」
+///
+/// 整行点击在 4.1 里是**跳转**（「跳到这一节」），那是最常用的动作。若点整行就折叠，
+/// 用户想看某一节时会先把它折起来 —— 一次误触就要两次点击才能回到原状。
+/// 所以三角单独占一小块（16 px ≈ 两个字宽），其余部分仍然是跳转。
+///
+/// 16 这个数：`INDENT_STEP` 是 14，字宽在 96 DPI 下约 7 px —— 一块 16 px 的方格
+/// 在视觉上刚好与「一行缩进」等宽，点起来不费劲，也不会吃掉标题的第一个字。
+pub const TRIANGLE_WIDTH: i32 = 16;
+
+/// 三角在行内的左缘（逻辑像素）：**缩进左缘之前**那一块。
+///
+/// 为什么要往前放：标题文字从 `row_indent(depth)` 起笔，而深度 0（h1）的缩进是 0
+/// —— 三角若放在 0 也会压在文字上。所以三角放在 `max(0, indent - TRIANGLE_WIDTH/2)`，
+/// 深层的标题自然不会与文字打架，h1 的三角则紧贴面板左缘（那里本来就只有 4 px 的
+/// 内边距）。
+pub fn triangle_rect(rect: Rect, depth: u32, scale: f32) -> Rect {
+    let indent = row_indent(depth, scale);
+    let w = scale_px(TRIANGLE_WIDTH, scale).max(1);
+    let left = (indent - w / 2).max(rect.left);
+    Rect {
+        left,
+        top: rect.top,
+        right: (left + w).min(rect.right),
+        bottom: rect.bottom,
     }
 }
 

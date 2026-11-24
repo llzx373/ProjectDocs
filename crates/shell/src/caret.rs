@@ -400,6 +400,42 @@ impl Caret {
     }
 }
 
+/// **批次 4.2**：这一屏上「相邻的可见行」是哪几个缓冲行。
+///
+/// # 为什么光标层需要它（而不是在 `move_caret` 里查折叠状态）
+///
+/// `move_caret` 的全部纵向移动都归结为一句话：**目标行 = 当前行 ± 1**。折叠让
+/// 「下一行」可能不是 `line + 1`（中间那 500 行被藏了），于是只有两个选择：
+///
+/// 1. 让 `caret` 认识折叠 —— 那本模块就要依赖 `fold`（进而依赖 `outline`），
+///    而它现在连 `Document` 之外的东西都不认识；
+/// 2. 把「哪些行算相邻」作为**参数**传进来 —— 本模块的算法一字不改。
+///
+/// 选 2。默认值 [`Page::Contiguous`] 是「就是 `top, top+1, …`」，而它在
+/// `move_caret` 里走的分支与 4.1 **逐字相同**（`adjacent_line` 的那一行），
+/// 于是「不折叠时等价」在类型上就成立，而不是靠测试碰巧通过。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Page {
+    /// 没有折叠（或调用方不关心）：第 k 行就是 `top + k`。
+    #[default]
+    Contiguous,
+    /// 这一屏的可见缓冲行（升序、互不相同）。`Vec` 按屏长（几十项），
+    /// 所以它是调用方每屏摊一次、`move_caret` 只读它。
+    Visible(Vec<u64>),
+}
+
+impl Page {
+    /// 这张表是「连续的 `top..top+n`」吗（`Page::Contiguous` 的判据）。
+    ///
+    /// 生产路径用不到它（调用方构造时就知道是哪个变体）；留着它是为了让
+    /// 「不折叠时走的是哪一支」在测试里可以**直接断言**，而不是靠两次输出相等
+    /// 去猜（后者在被测代码两侧同时错的时候会假绿）。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn is_contiguous(&self) -> bool {
+        matches!(self, Page::Contiguous)
+    }
+}
+
 /// 一次移动：`caret` → 新 `caret`。
 ///
 /// # 为什么这个函数不拆成十二条
@@ -411,7 +447,13 @@ impl Caret {
 ///
 /// `PageUp/PageDown` **不在这里自己算行数**：`caret` 不知道窗口多大，
 /// 由调用方先经 [`motion_sequence`] 展开成 N 次 `LineUp/LineDown`。
-pub fn move_caret(src: &mut dyn TextSource, caret: Caret, motion: Motion, select: Select) -> Caret {
+pub fn move_caret(
+    src: &mut dyn TextSource,
+    caret: Caret,
+    motion: Motion,
+    select: Select,
+    page: &Page,
+) -> Caret {
     let len = src.len();
     let mut c = caret;
     c.clamp(len);
@@ -450,7 +492,7 @@ pub fn move_caret(src: &mut dyn TextSource, caret: Caret, motion: Motion, select
         Motion::WordRight => write_head(c, word_right(src, &row, head, line, total), select),
         Motion::LineUp | Motion::LineDown => {
             let delta: i64 = if motion == Motion::LineUp { -1 } else { 1 };
-            let target = match offset_in_adjacent_line(src, line, delta, goal) {
+            let target = match offset_in_adjacent_line(src, line, delta, goal, page) {
                 Some(off) => off,
                 None => {
                     // 已在第一行/最后一行：退化成「到行首/行尾」（与主流编辑器一致）。
@@ -466,7 +508,7 @@ pub fn move_caret(src: &mut dyn TextSource, caret: Caret, motion: Motion, select
         Motion::PageUp | Motion::PageDown => {
             // 独立调用（没经 `motion_sequence`）：按一行处理，**不假装知道一屏几行**。
             let delta: i64 = if motion == Motion::PageUp { -1 } else { 1 };
-            let target = offset_in_adjacent_line(src, line, delta, goal)
+            let target = offset_in_adjacent_line(src, line, delta, goal, page)
                 .unwrap_or(row.end_of_text().min(len));
             write_head(c, target, select)
         }
@@ -494,25 +536,81 @@ fn write_head(mut c: Caret, target: u64, select: Select) -> Caret {
 ///
 /// 目标行比目标列还短时落到**行尾**，不是行首 —— 这是需求点名的语义。
 /// `None` = 目标行不存在（已经越过文档首尾）。
+///
+/// # 批次 4.2：`page` 参数只影响**目标行号**，不影响别的
+///
+/// `Page::Contiguous`（缺省）时目标行就是 `line ± 1` —— 与 4.1 那一行**逐字相同**；
+/// `Page::Visible(…)` 时查表取「这一屏上的相邻行」（折叠之后它可能差 500 行）。
+/// 「保列」那条路（`rel_of_target(goal)`）两边完全一样：折叠改变的是**哪一行**，
+/// 不是**行内哪一列**。
 fn offset_in_adjacent_line(
     src: &mut dyn TextSource,
     line: u64,
     delta: i64,
     goal: u32,
+    page: &Page,
 ) -> Option<u64> {
     let total = src.total_lines().max(1);
-    let target_line = if delta < 0 {
-        line.checked_sub(delta.unsigned_abs())?
-    } else {
-        let l = line.checked_add(delta as u64)?;
-        if l >= total {
-            return None;
+    let target_line = match page {
+        // 折叠的入口：问「这一屏上我旁边那个可见行是谁」。
+        Page::Visible(rows) => {
+            if delta < 0 {
+                adjacent_in_page(rows, line, false)?
+            } else {
+                let l = adjacent_in_page(rows, line, true)?;
+                if l >= total {
+                    return None;
+                }
+                l
+            }
         }
-        l
+        Page::Contiguous => {
+            if delta < 0 {
+                // `delta` 是 −1（`LineUp`）；`unsigned_abs` 把它变成 1。
+                line.checked_sub(delta.unsigned_abs())?
+            } else {
+                let l = line.checked_add(delta as u64)?;
+                if l >= total {
+                    return None;
+                }
+                l
+            }
+        }
     };
     let row = src.row_at(target_line);
     let start = row.start?;
     Some(start + u64::from(row.rel_of_target(goal)))
+}
+
+/// 在一屏的可见行表里找 `line` 的相邻项。
+///
+/// # 三种情形，语义各不相同
+///
+/// | 情形 | 结果 | 为什么 |
+/// |---|---|---|
+/// | `line` 在表里 | 表里的前/后一项 | 正常情形 |
+/// | `line` **不在**表里（光标在视口外，表格按视口顶摊的）| 落到表的第一项 / 最后一项 | 「落到视口边缘那一行」与 `Grid::scroll_for` 同一条纪律：不猜 |
+/// | 表里没有前/后一项 | `None` | 调用方退化成「到行首/行尾」（原有行为）|
+fn adjacent_in_page(rows: &[u64], line: u64, down: bool) -> Option<u64> {
+    // 单调升序，一次二分。`line` 不在表里时 `i` 是「第一个 ≥ line 的位置」。
+    let i = rows.partition_point(|r| *r < line);
+    if down {
+        match rows.get(i) {
+            // `line` 在表里（`rows[i] == line`）→ 取下一项。
+            Some(r) if *r == line => rows.get(i + 1).copied(),
+            // `line` 不在表里 → 取第一个比它大的可见行（它就是「下一屏的第一行」）。
+            Some(r) => Some(*r),
+            // 已经超出表尾：交给调用方按「最后一行」处理。
+            None => None,
+        }
+    } else {
+        match rows.get(i) {
+            // `line` 在表里 → 取前一项。
+            Some(r) if *r == line => i.checked_sub(1).map(|j| rows[j]),
+            // `line` 不在表里 → 取最后一个比它小的可见行。
+            _ => i.checked_sub(1).map(|j| rows[j]),
+        }
+    }
 }
 
 /// 行内左移一个字符（回退到前一个字符边界）。

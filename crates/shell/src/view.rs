@@ -572,6 +572,12 @@ pub struct OutlinePanel {
     pub rows: Vec<Vec<u16>>,
     /// 每一行的缩进层级（h1 = 0；跳级时是**实际**级数减一）。
     pub depths: Vec<u32>,
+    /// **批次 4.2**：每一行的折叠标记（与 `rows` 一一对应）。
+    ///
+    /// `None` = 这一行不是可折标题（不画三角）；`Some` = 画 `▸`/`▾`，
+    /// 折上时后面再跟一个 `[+N]`。判据在 `app::refresh_outline`（那一层才知道
+    /// 映射与位图），绘制层只照着画 —— 与 `depths` 同一条分工。
+    pub heads: Vec<Option<crate::app::FoldMark>>,
     /// 这一屏是不是「空大纲占位」（画成灰字，点击它什么都不做）。
     pub empty: bool,
 }
@@ -1993,12 +1999,52 @@ fn draw_outline_panel(
             let Some(text) = panel.rows.get(i) else {
                 continue;
             };
+            let depth = panel.depths.get(i).copied().unwrap_or(0);
+            // **批次 4.2**：折叠头前面画一个三角（`▾` 展开 / `▸` 折叠），
+            // 折上时行尾再接一个 `[+N]`。**只画字形，不做布局推演** ——
+            // 「折了几行」「折没折」都是 `app::refresh_outline` 算好的（`panel.heads`）。
+            //
+            // # 为什么三角画在**缩进左缘之前**，而文字从缩进左缘起
+            //
+            // 标题可能很深（h6 = 5 档缩进 = 70 px），而 240 px 的侧栏只剩 170 px
+            // 给文字。三角若也缩进，h6 的标题就几乎看不见字了。所以三角固定在
+            // 「这一行的缩进左缘减去半个三角宽」处（`outline::triangle_rect` 与点击
+            // 命中用的是同一个矩形 —— 看到哪儿就是点到哪儿）。
+            //
+            // 深度 0（h1）的缩进是 0，此时三角的左缘会被夹到 `rect.left`（面板左缘），
+            // 与 `pad` 那 4 px 内边距重合 —— 这是刻意的：h1 本来就不该再往右退。
+            let x0 = rect.left + pad + crate::outline::row_indent(depth, scale);
+            let right = (rect.right - edge_w - pad).max(x0);
+            let mark = panel.heads.get(i).copied().flatten();
+            if let Some(mark) = mark {
+                // 三角：画在文字左缘的左边半个字宽处，与点击命中区的左缘对齐。
+                let tri_w = scale_px(crate::view::TRIANGLE_FONT_WIDTH, scale).max(1);
+                let tri_left = (x0 - tri_w).max(rect.left + 1);
+                let tri_right = (tri_left + tri_w).min(rect.right - edge_w);
+                if tri_right > tri_left {
+                    let mut tri: Vec<u16> = if mark.collapsed {
+                        "\u{25B8}".encode_utf16().collect() // ▸
+                    } else {
+                        "\u{25BE}".encode_utf16().collect() // ▾
+                    };
+                    let mut trc = RECT {
+                        left: tri_left,
+                        top: rect.top,
+                        right: tri_right,
+                        bottom: rect.bottom,
+                    };
+                    let _ = SetTextColor(hdc, COLORREF(ui.gutter_fg));
+                    let _ = DrawTextW(
+                        hdc,
+                        &mut tri[..],
+                        &mut trc,
+                        DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
+                    );
+                }
+            }
             if text.is_empty() {
                 continue;
             }
-            let depth = panel.depths.get(i).copied().unwrap_or(0);
-            let x0 = rect.left + pad + crate::outline::row_indent(depth, scale);
-            let right = (rect.right - edge_w - pad).max(x0);
             if right <= x0 {
                 continue;
             }
@@ -2010,6 +2056,19 @@ fn draw_outline_panel(
             };
             let _ = SetTextColor(hdc, COLORREF(colour));
             let mut buf = text.clone();
+            // **批次 4.2**：折上时在标题后面接 `[+N]`（在**同一行**里，所以
+            // `DT_END_ELLIPSIS` 会优先截标题而不是截掉这个数字 —— 它是「这一节
+            // 收起了多少」的唯一提示）。
+            if let Some(mark) = mark {
+                if mark.collapsed {
+                    let plus = if mark.rows > 999_999 {
+                        format!(" [+{}+]", mark.rows / 1_000_000)
+                    } else {
+                        format!(" [+{}]", mark.rows)
+                    };
+                    buf.extend(plus.encode_utf16());
+                }
+            }
             let mut rc = RECT {
                 left: x0,
                 top: rect.top,
@@ -2028,6 +2087,12 @@ fn draw_outline_panel(
         SelectObject(hdc, old);
     }
 }
+
+/// **批次 4.2**：折叠三角的字宽（逻辑像素，96 DPI）。
+///
+/// 与 `outline::TRIANGLE_WIDTH` 一起决定「三角画多大、点哪儿算点三角」。
+/// 16 px 与 `outline::INDENT_STEP`（14）同量级 —— 三角的视觉大小与一档缩进相当。
+pub const TRIANGLE_FONT_WIDTH: i32 = 16;
 
 /// **批次 3.2**：把项目搜索结果列表画出来（顶栏 + 结果行 + 页脚）。
 ///

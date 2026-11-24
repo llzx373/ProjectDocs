@@ -119,6 +119,11 @@ impl Editor {
     ///
     /// 移动之后调 `break_undo_batch`：用户「移开光标再打字」应当开一个新的撤销单元，
     /// 否则 `Ctrl+Z` 会把两段不相干的输入一起撤掉（P3 的文档写明这是调用方的责任）。
+    ///
+    /// **批次 4.2**：它是 [`Editor::move_to_in`] 的缺省形态（`Page::Contiguous`）。
+    /// 生产路径现在全部走 `move_to_in`（键盘移动要可见行表），所以这个薄包装只剩
+    /// 测试与「不关心折叠的调用点」用。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn move_to(
         &mut self,
         doc: &mut Document,
@@ -126,13 +131,30 @@ impl Editor {
         select: Select,
         grid: &Grid,
     ) -> Moved {
+        self.move_to_in(doc, motion, select, grid, &crate::caret::Page::Contiguous)
+    }
+
+    /// **批次 4.2**：带「一屏可见行表」的移动。
+    ///
+    /// [`Editor::move_to`] 是它的缺省形态（`Page::Contiguous`），于是所有既有调用点
+    /// （鼠标、滚轮、搜索确认……）一字未改 —— **折叠只在一条路径上生效**：
+    /// 键盘移动（`app::apply_edit` 的 `EditKey::Move`）。这一条取舍写在
+    /// `app::move_caret_key` 的文档里。
+    pub fn move_to_in(
+        &mut self,
+        doc: &mut Document,
+        motion: Motion,
+        select: Select,
+        grid: &Grid,
+        page: &crate::caret::Page,
+    ) -> Moved {
         let before = self.caret;
         let mut src = DocSource::new(doc);
         // `PageUp/PageDown` 先展开成 N 次上下移动 —— 这样「翻页保列」与「连按 ↑↓
         // 保列」是同一段代码（`caret::motion_sequence` 的注释）。
         let seq = crate::caret::motion_sequence(motion, grid.page_rows);
         for m in seq {
-            self.caret = crate::caret::move_caret(&mut src, self.caret, m, select);
+            self.caret = crate::caret::move_caret(&mut src, self.caret, m, select, page);
         }
         self.caret.clamp(src.len());
         let line = src.line_of(self.caret.head);
@@ -431,7 +453,7 @@ impl Editor {
             head: self.caret.head,
             goal: None,
         };
-        crate::caret::move_caret(src, probe, Motion::CharLeft, Select::Extend).start()
+        crate::caret::move_caret(src, probe, Motion::CharLeft, Select::Extend, &crate::caret::Page::Contiguous).start()
     }
 
     /// 光标右边那个字符的终点（跨行时 = 下一行行首，**跳过行尾字节**）。
@@ -441,7 +463,7 @@ impl Editor {
             head: self.caret.head,
             goal: None,
         };
-        crate::caret::move_caret(src, probe, Motion::CharRight, Select::Extend).end()
+        crate::caret::move_caret(src, probe, Motion::CharRight, Select::Extend, &crate::caret::Page::Contiguous).end()
     }
 
     /// 选区内容（用于 `Ctrl+C` / `Ctrl+X`）。

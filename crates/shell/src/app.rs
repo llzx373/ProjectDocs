@@ -1303,19 +1303,42 @@ pub struct WindowRun {
 /// | `path` | 这份大纲属于哪个文件 | 打开时一次（`open_outline`）|
 /// | `tree` | 解析结果（纯逻辑）| 打开时一次 |
 /// | `scroll` | 侧栏自己的滚动 | 主线程（滚轮 / 键盘）|
+/// | `folds` / `set` | **批次 4.2**：映射表 + 折叠位图 | 主线程（点三角 / 键盘 / 编辑后展开）|
 ///
 /// # 为什么它记 `path` 而不只是「当前文档的标题」
 ///
 /// 大纲是**按文件**解析的。用户切到另一个标签时，当前那份大纲描述的已经不是屏幕上
 /// 的文件了 —— [`sync_outline`] 用这个字段判「要不要重解析」，于是「切标签之后
 /// 大纲还留着上一个文件的标题」这种最坏的错不会出现。
+///
+/// # 折叠状态为什么住在这里（批次 4.2 的核心取舍）
+///
+/// 三条理由写在 `crate::fold` 的模块文档第三节；这里只记落地的那一条：
+/// **折叠属于「文档的结构状态」，与 `path` / `tree` 同寿**。切标签回来还在，
+/// 关掉大纲再开 = 全部展开（4.1 已定下「`outline = None` 表示没有解析结果」，
+/// 而新解析出来的是一张新节点表，拿旧位图去索引新表会折错节）。
 pub struct OutlineState {
     /// 这份大纲属于哪个文件（全路径）。
     path: std::path::PathBuf,
     /// 解析结果（标题树 + 上界标记）。
     tree: crate::outline::Tree,
     /// 侧栏顶端显示第几个标题（虚拟化的 `first`）。
+    ///
+    /// **批次 4.2 起**它是**显示行**（不是节点下标）：折叠之后「第 k 个可见标题」
+    /// 不再是第 k 个节点。
     scroll: usize,
+    /// **批次 4.2**：显示行 ↔ 缓冲行的映射（由 `tree` + `set` 算出来，只读）。
+    folds: crate::fold::Folds,
+    /// **批次 4.2**：折叠位图（属于文档的结构状态）。
+    set: crate::fold::FoldSet,
+    /// 代码围栏里有多少个折叠块（诊断 / 状态栏用；重算一次就更新）。
+    pub last_hidden: u64,
+    /// 上次重建时位图里有几个单元折着（`sync_folds` 用它判「要不要重建」）。
+    ///
+    /// 为什么记「位图里折了几个」而不是「位图逐位相同」：位图可能是 `4` 个单元、
+    /// 而重建之后生效的块只有 `1` 个（其余被祖先盖住）。两处数字不同不是分叉，
+    /// 所以判据必须是**同一个量** —— 位图的 `count()`。
+    folded_seen: usize,
 }
 
 impl OutlineState {
@@ -1325,7 +1348,34 @@ impl OutlineState {
             path,
             tree,
             scroll: 0,
+            // 新大纲 = 全部展开。理由见上面「折叠状态为什么住在这里」。
+            folds: crate::fold::Folds::new(),
+            set: crate::fold::FoldSet::new(),
+            last_hidden: 0,
+            folded_seen: 0,
         }
+    }
+
+    /// 上次重建时位图里折了几个单元。
+    fn last_folded_count(&self) -> usize {
+        self.folded_seen
+    }
+
+    /// 记下这次重建时的位图计数（只在 `sync_folds` 重建之后调）。
+    fn remember_folded_count(&mut self, n: usize) {
+        self.folded_seen = n;
+    }
+
+    /// 折叠位图的只读视图（`sync_folds` / 绘制 / 测试）。
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn folded(&self) -> &crate::fold::FoldSet {
+        &self.set
+    }
+
+    /// 映射表的只读视图。
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn folds(&self) -> &crate::fold::Folds {
+        &self.folds
     }
 }
 
@@ -2077,6 +2127,280 @@ enum Sidebar {
     Outline,
 }
 
+/// **批次 4.2**：把大纲的折叠状态同步进映射表（**唯一的重建入口**）。
+///
+/// # 为什么它是一道「过滤器」而不是每次都用
+///
+/// 滚动路径每帧都会问映射（`scroll_to_line` / `refollow` / 点开侧栏）。若每次都
+/// 重建，滚动帧就多一次 `memchr3` —— 而 1 MiB 上那是 0.2 ms 量级，够把 8 ms 的
+/// 预算吃掉 2.5%。所以：
+///
+/// | 情形 | 做多少 |
+/// |---|---|
+/// | 大纲没开 | **什么都不做**（不碰 `outline`）|
+/// | 节点表与总行数都没变、位图也没变 | **一次比较**，不重建 |
+/// | 位图 / 节点表 / 总行数变了 | 重建一次（O(标题数 + 被折区域)）|
+///
+/// # 总行数从哪来
+///
+/// 从索引：`total_lines()` 是精确值（有索引时），没有索引时用当前文档的估算
+/// （`Document::line_count_estimate`）。它只影响**最后一节**的终点 —— 前面所有节的
+/// 终点都由「下一个同级标题」决定，与总行数无关。所以「索引还没建完」时折叠的
+/// 显式区域（中间那些节）依然是精确的，只有文件的最后一节会短一点点。
+///
+/// # 它不重绘
+///
+/// 与 `refresh_outline` 同一条纪律：改完状态由调用方决定脏区域（侧栏一屏 vs 整窗）。
+fn sync_folds(run: &mut WindowRun) {
+    let Some(state) = run.outline.as_ref() else {
+        return;
+    };
+    // 总行数（索引优先；没有索引时用 `Document::total_lines` —— 它对「片段行数
+    // 已知」的文档是**一次读一字节**的快路，与文件大小无关）。
+    //
+    // 它只影响**最后一节**的终点：前面所有节的终点都由「下一个同级标题」决定。
+    let total = run
+        .documents
+        .active_mut()
+        .and_then(|b| match &b.opened.index {
+            IndexState::Ready(idx) => idx.total_lines(),
+            IndexState::Building(_) | IndexState::Disabled => None,
+        })
+        .or_else(|| {
+            run.documents
+                .active_mut()
+                .and_then(|b| b.opened.doc.as_mut())
+                .map(|d| d.total_lines().0)
+        })
+        .unwrap_or(0);
+    // 需要重建吗？（廉价判据：节点端点 + 总行数）
+    let same = state.folds.same_outline_as(state.tree.nodes(), total);
+    let folded = state.set.count();
+    let last_folded = state.last_folded_count();
+    if same && folded == last_folded {
+        return;
+    }
+    // 数行的实现：一次 memchr3 分块扫描（与「重排一屏」那条路径完全分开）。
+    let Some(doc) = run
+        .documents
+        .active_mut()
+        .and_then(|b| b.opened.doc.as_mut())
+    else {
+        return;
+    };
+    let nodes: Vec<crate::outline::Node> = state.tree.nodes().to_vec();
+    let set = state.set.clone();
+    let state = run.outline.as_mut().expect("上面刚取过");
+    state.folds.rebuild(&nodes, total, &set, |first, want| {
+        count_lines_from(doc, first, want)
+    });
+    state.last_hidden = state.folds.hidden();
+    state.remember_folded_count(folded);
+}
+
+/// **批次 4.2**：从第 `first` 行（0 基）起数 `want` 行，返回 `(数到的行数, 撞上界了吗)`。
+///
+/// # 为什么它不排版
+///
+/// 折叠块可能延伸到文件尾（1 GiB 日志的 `# 2026-01-01`）。排版它要把整段都读一遍并
+/// 算列宽 —— 而这里只要**行数**。所以直接用 `memchr3` 数换行：不分配行对象、不算
+/// 列宽、不进 `TextView`。
+///
+/// # 读取量
+///
+/// 从 `first` 行的字节起点开始，按块读到「数够 `want` 行」或文件尾。**没有**读全文：
+/// 数够就停。这与「重建成本与被折区域的大小成正比」是同一句话。
+fn count_lines_from(doc: &mut projectdocs_core::Document, first: u64, want: u64) -> (u64, bool) {
+    if want == 0 {
+        return (0, false);
+    }
+    let Some(mut offset) = doc.offset_of_line(first) else {
+        return (0, false);
+    };
+    let len = doc.len();
+    let mut counted = 0u64;
+    // 一次读一块：`COUNT_CHUNK` 是 64 KiB（与首屏同一个口径）。
+    const COUNT_CHUNK: u32 = 64 * 1024;
+    while counted < want && offset < len {
+        let Ok(bytes) = doc.read_range(offset, COUNT_CHUNK) else {
+            break;
+        };
+        if bytes.is_empty() {
+            break;
+        }
+        let base = offset;
+        let mut last_end = offset;
+        // # 为什么 `last_end` 的更新**不受** `counted < want` 限制
+        //
+        // 第一版把两件事写进了同一个 `if counted < want` 里：一旦数够，`last_end`
+        // 就不再前进 → 下一轮 `offset` 不变 → **死循环**（单测当场挂住）。
+        // 正确的结论是：**数行**受 `want` 限制，而**推进游标**必须永远跟着本块
+        // 的最后一个行尾走（否则「数够」的那一刻游标就停在块首了）。
+        projectdocs_text::for_each_line(&bytes, base, |off, len, eol| {
+            if counted < want {
+                counted += 1;
+            }
+            last_end = off + u64::from(len) + u64::from(eol);
+        });
+        if last_end <= offset {
+            break;
+        }
+        offset = last_end;
+    }
+    // 「撞上界了吗」= 数够了 `want` 行（意味着后面可能还有）。
+    (counted, counted >= want)
+}
+
+/// 图上那个 `HEAD` 的落点：`app::refresh_outline` 里的滚动夹紧要它。
+
+/// **批次 4.2**：把一次滚动的「显示行」坐标翻译成「缓冲行」坐标。
+///
+/// # 这张表就是坐标系设计表第 1 与第 4 条
+///
+/// | 请求 | 折叠世界的语义 | 交给 `scroll` 的 |
+/// |---|---|---|
+/// | `Lines(n)` | `n` 是**显示行**（滚轮一格 3 个可见行）| `Lines(1)` + **按显示行重算的目标行** |
+/// | `Page(p)` | `p` 屏，一屏 = `P` 个显示行 | 同上 |
+/// | `ToLine(L)` | `L` 是缓冲行；被折叠时落到折叠头 | `ToLine(折叠头)` |
+/// | `ToEnd` | 与折叠无关（文件尾永远可见）| 原样 |
+///
+/// # 为什么 `Lines` / `Page` 翻译成**绝对行**而不是相对步长
+///
+/// 相对步长在折叠世界里不是常数：`+3` 个显示行可能跨过 3 行、也可能跨过 3000 行
+/// （中间一个折叠块）。而 `scroll` 的 `Lines(n)` 只接受「连续缓冲行的相对步长」。
+/// 所以这里把「当前顶行 + n 个显示行」先算成一个**目标缓冲行**，再交给
+/// `ScrollRequest::ToLine` —— 那条路径本来就是「跳到一个绝对行」，语义完全对得上。
+///
+/// # 返回值里的第二个元素
+///
+/// `Some(span)` = 这次 `ToLine` 的目标被折叠了。调用方（`apply_scroll`）用它把
+/// 「已折叠 N 行」写进状态栏 —— 用户点了一个标题但屏幕上只看到折叠头时，
+/// 状态栏那句话就是唯一的解释。
+fn translate_scroll(
+    run: &mut WindowRun,
+    request: crate::scroll::ScrollRequest,
+) -> (crate::scroll::ScrollRequest, Option<crate::fold::Span>) {
+    let Some(state) = run.outline.as_ref() else {
+        // 大纲没开 = 没有折叠（折叠属于大纲会话，见 `OutlineState` 的文档）。
+        return (request, None);
+    };
+    if state.folds.is_identity() {
+        // **不折叠时原样转发** —— 这条 `return` 是「逐字节等价」的落点之一。
+        return (request, None);
+    }
+    let folds = &state.folds;
+    let (page_rows, columns, current_top) = with_cell(|c| {
+        c.state
+            .as_ref()
+            .map(|s| (s.page_rows.max(1), s.columns, s.viewport.top_line))
+            .unwrap_or((1, LAYOUT_MAX_COLUMNS, 0))
+    });
+    let _ = columns;
+    // 当前视口顶是第几个显示行。
+    let top_screen = folds.screen_of(current_top);
+    match request {
+        crate::scroll::ScrollRequest::Lines(n) => {
+            let step = i64::from(n) * i64::from(WHEEL_LINES).max(1);
+            let target = screen_plus(top_screen, step);
+            (
+                crate::scroll::ScrollRequest::ToLine(folds.disp(target)),
+                None,
+            )
+        }
+        crate::scroll::ScrollRequest::Page(p) => {
+            let step = i64::from(p) * page_rows as i64;
+            let target = screen_plus(top_screen, step);
+            (
+                crate::scroll::ScrollRequest::ToLine(folds.disp(target)),
+                None,
+            )
+        }
+        crate::scroll::ScrollRequest::ToLine(line) => match folds.resolve(line) {
+            // 目标被折叠：落点是折叠头（**不展开**，见坐标系表第 4 条）。
+            Some((top, span)) => (crate::scroll::ScrollRequest::ToLine(top), Some(span)),
+            // 目标可见：原样（与 4.1 逐字节相同）。
+            None => (crate::scroll::ScrollRequest::ToLine(line), None),
+        },
+        crate::scroll::ScrollRequest::ToEnd => (crate::scroll::ScrollRequest::ToEnd, None),
+    }
+}
+
+/// **批次 4.2**：这一屏的「显示行 → 缓冲行」平面（绘制 / 点击共用）。
+///
+/// # 为什么点击也要用它
+///
+/// 坐标系表第 3 条：屏幕第 k 行 → `plane.lines[k]`。若点击走另一条换算
+/// （比如自己调 `folds.disp(top + k)`），它就与绘制用了**两份**偏移 —— 那正是
+/// `caret` 模块「单一坐标转换」要挡住的那类错。所以两张表只有一张。
+///
+/// 返回 `None` = 没有折叠（或大纲没开）。
+fn outline_plane(run: &WindowRun) -> Option<crate::fold::Plane> {
+    let state = run.outline.as_ref()?;
+    if state.folds.is_identity() {
+        return None;
+    }
+    let (top, rows) = with_cell(|c| {
+        c.state
+            .as_ref()
+            .map(|s| (s.viewport.top_line, s.viewport.page_rows.max(1)))
+            .unwrap_or((0, 1))
+    });
+    Some(crate::fold::plane(&state.folds, top, rows))
+}
+
+/// **批次 4.2**：光标所在行若被折叠，解开藏它的块。
+///
+/// 返回是否真的改了位图（`false` = 不用重建映射，**一次 memchr3 都不发**）。
+///
+/// # 为什么它只改位图、不重建
+///
+/// 与 `sync_folds` 的分工：改状态与重建映射是两件事，而重建要 `&mut Document`
+/// （数行要用它）—— 而 `refollow` 那一刻 `doc` 已经被借出去了。分成两步之后，
+/// 调用方（`refollow`）在**放掉**那次借用之后再 `sync_folds`。
+fn reveal_for_caret(run: &mut WindowRun, line: Option<u64>) -> bool {
+    let Some(line) = line else {
+        return false;
+    };
+    let Some(state) = run.outline.as_mut() else {
+        return false;
+    };
+    // 借出两块：`folds` 只读、`set` 可写。同一个结构里的两个字段 ——
+    // 拆开借（而不是 `&mut state`）是因为 `reveal` 同时要它们俩。
+    let crate::app::OutlineState { folds, set, .. } = &mut *state;
+    if folds.is_identity() {
+        return false;
+    }
+    folds.reveal(set, line) > 0
+}
+
+/// **批次 4.2**：这一屏的可见缓冲行表（`caret` 的上下移动要它）。
+///
+/// 返回 `None` = 没有折叠（或大纲没开）→ `caret` 走 `Page::Contiguous`，
+/// 于是那条路径与 4.1 逐字相同。
+///
+/// # 为什么要按「屏幕行数 + 余量」摊
+///
+/// `caret` 的 `PageUp/PageDown` 被展开成 `P` 次 `LineDown`，而 `P` 是一屏的行数。
+/// 表要覆盖「从顶行起 `P + 2` 个可见行」—— 多给 2 行是因为 `Grid::scroll_for`
+/// 允许多一行的余量（滚到边缘那一行之后还可能要再走一步）。
+fn page_targets_now(run: &WindowRun, grid: &crate::caret::Grid) -> Option<Vec<u64>> {
+    let state = run.outline.as_ref()?;
+    if state.folds.is_identity() {
+        return None;
+    }
+    state
+        .folds
+        .page_targets(grid.top_line, grid.page_rows.max(1) + 2)
+}
+
+/// 显示行号加减（饱和，不 panic）。
+fn screen_plus(from: u64, delta: i64) -> u64 {    if delta >= 0 {
+        from.saturating_add(delta as u64)
+    } else {
+        from.saturating_sub(delta.unsigned_abs())
+    }
+}
+
 /// **批次 4.1**：重算大纲侧栏**要画的内容**，写进 `AppState::outline`。
 ///
 /// # 与 `refresh_tree` / `refresh_results` 的分工完全相同
@@ -2086,9 +2410,12 @@ enum Sidebar {
 ///
 /// # 虚拟化在这里落地
 ///
-/// 第 ② 步是 `tree.rows(scroll, capacity)` —— 它只把**一屏**摊成显示行（那个函数
-/// 内部 `skip`/`take` 在 `map` **之前**，`rows_only_touches_the_visible_slice` 钉着）。
-/// 所以写进镜像的永远是几十行，`paint` 里 clone 的也是那几十行。
+/// 第 ② 步是 `tree.visible_rows(scroll, capacity, visible)` —— 它只把**一屏**摊成
+/// 显示行（那个函数内部 `skip`/`take` 在 `map` **之前**，
+/// `rows_only_touches_the_visible_slice` 钉着）。**批次 4.2** 只是把「第几个节点」
+/// 换成「第几个可见行」；不折叠时 `visible == None` 且 `visible_rows` 内部就调
+/// `rows` —— 于是这条纪律与那条断言一字未改。
+
 fn refresh_outline(run: &mut WindowRun) {
     let Some(state) = run.outline.as_ref() else {
         // 没有大纲：把镜像清掉（**不重绘** —— 调用方负责）。
@@ -2109,12 +2436,24 @@ fn refresh_outline(run: &mut WindowRun) {
     let status_h = view::scaled_status_bar_height(scale);
     let capacity = (((h - status_h).max(0) - header_h).max(0) / row_h) as usize;
     // 滚动夹紧：重新解析之后标题可能变少，旧的 `scroll` 会指到末尾之外。
-    let total = state.tree.row_count();
+    //
+    // **批次 4.2**：这里的 `total` 是**可见行数**（折叠之后比节点数少）。夹紧与
+    // 布局都按显示行算 —— 它们与 `Tree::visible_rows` 的口径现在是同一个东西。
+    let visible = state.folds.visible_nodes(state.tree.nodes());
+    let total = match &visible {
+        Some(v) => v.len().max(1),
+        None => state.tree.row_count(),
+    };
     let max_scroll = total.saturating_sub(capacity);
     let state = run.outline.as_mut().expect("上面刚取过");
     state.scroll = state.scroll.min(max_scroll);
     let first = state.scroll;
-    let rows = state.tree.rows(first, capacity.max(1));
+    // **批次 4.2**：`visible_rows` 在 `visible == None`（没有折叠）时**就是**
+    // `rows(first, cap)` —— 逐行同值，于是「不折叠时逐字节等价」在这里也成立。
+    let visible = state.folds.visible_nodes(state.tree.nodes());
+    let rows = state
+        .tree
+        .visible_rows(first, capacity.max(1), visible.as_deref());
     let count = total;
     let truncated = state.tree.is_truncated();
     let title = format!(
@@ -2132,6 +2471,37 @@ fn refresh_outline(run: &mut WindowRun) {
     let layout = crate::outline::layout(h, status_h, header_h, width, count, first, row_h);
     let texts: Vec<Vec<u16>> = rows.iter().map(|r| view::to_wide(&r.text)).collect();
     let depths: Vec<u32> = rows.iter().map(|r| r.depth).collect();
+    // **批次 4.2**：这一屏每一行是不是折叠头、折了几行（绘制层画 `▸`/`▾` 与 `[+N]`）。
+    //
+    // # 为什么 `None` 时**不**退化成「全是 `None`」
+    //
+    // 没有标题节点表（空大纲 / 占位行）时也走不到这里；`heads` 的长度与 `rows`
+    // **一一对应**，绘制层按下标取，所以这里必须给出同样长的表。
+    let heads: Vec<Option<FoldMark>> = rows
+        .iter()
+        .map(|r| {
+            if r.index == usize::MAX {
+                return None;
+            }
+            let node = r.index;
+            let unit = state.folds.unit_of_node(node)?;
+            match state.folds.is_collapsed(unit) {
+                Some(span) => Some(FoldMark {
+                    collapsed: true,
+                    rows: span.rows(),
+                    unit,
+                }),
+                None if state.folds.units().get(unit).is_some_and(|u| u.foldable) => {
+                    Some(FoldMark {
+                        collapsed: false,
+                        rows: 0,
+                        unit,
+                    })
+                }
+                None => None,
+            }
+        })
+        .collect();
     with_cell(|c| {
         if let Some(s) = c.state.as_mut() {
             s.outline = Some(view::OutlinePanel {
@@ -2139,10 +2509,30 @@ fn refresh_outline(run: &mut WindowRun) {
                 title: view::to_wide(&title),
                 rows: texts,
                 depths,
+                heads,
                 empty: state_is_empty(&rows),
             });
         }
     });
+}
+
+/// **批次 4.2**：侧栏一行上的折叠标记（`None` = 这一行不是可折标题）。
+///
+/// # 三个字段回答三个问题
+///
+/// | 字段 | 谁问 | 为什么不能在绘制层现算 |
+/// |---|---|---|
+/// | `collapsed` | 画 `▸` 还是 `▾` | 绘制层不认识 `Folds`（它只拿 `OutlinePanel`）|
+/// | `rows` | 画 `[+N]` 那个 N | 现算要再查一次映射（每帧每行一次二分）|
+/// | `unit` | 点三角时折/展哪一节 | 行号 → 节点 → 单元的三段换算只该有一处 |
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FoldMark {
+    /// 折上了吗。
+    pub collapsed: bool,
+    /// 折起了几行（`collapsed == false` 时是 0）。
+    pub rows: u64,
+    /// 折叠单元下标（点三角时用它折/展）。
+    pub unit: usize,
 }
 
 /// 这一屏的行是不是「空大纲占位」（绘制层据此把它画成灰字）。
@@ -2257,6 +2647,145 @@ fn close_outline(hwnd: HWND, run: &mut WindowRun) {
 fn outline_debug() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("PDC_DEBUG_OUTLINE").is_ok_and(|v| v == "1"))
+}
+
+/// **批次 4.2**：在大纲侧栏里点了一个折叠三角 → 折叠/展开那一节。
+///
+/// # 命中判据（为什么是「三角那一块」而不是「整行」）
+///
+/// 整行点击是 4.1 的**跳转**（最常用的动作）。把它改成折叠，用户想看某一节时会先
+/// 把它折起来。所以三角单独占 `outline::TRIANGLE_WIDTH` 那一块，其余部分仍然跳转
+/// （见 `outline::triangle_rect` 的文档）。
+///
+/// # 它不跳转
+///
+/// 与 `outline_click` 的区别：折/展**不改视口**（除了一个例外 —— 顶行正好落在
+/// 刚折起来的那一段里，那时 `clamp_top` 把它拉回折叠头）。理由：用户点三角的意图是
+/// 「把这一节收起来看全局」，把他滚到别处会打断那件事。
+fn outline_toggle(hwnd: HWND, run: &mut WindowRun, row: usize, x: i32) {
+    let Some(state) = run.outline.as_ref() else {
+        return;
+    };
+    // 屏幕行 → 节点下标（与 `refresh_outline` 同一个口径）。
+    let visible = state.folds.visible_nodes(state.tree.nodes());
+    let nodes = state.tree.nodes();
+    let node = match &visible {
+        Some(v) => v.get(row).copied(),
+        None => (row < nodes.len()).then_some(row),
+    };
+    let Some(node) = node else {
+        return;
+    };
+    let Some(unit) = state.folds.unit_of_node(node) else {
+        return;
+    };
+    // 点的是三角吗？不是就当作普通点击（跳到那一行）—— 这样「点歪了一点」
+    // 的行为是**跳转**，而不是静默无效。
+    let hit_triangle = {
+        let depth = nodes.get(node).map(|n| n.depth).unwrap_or(0);
+        let scale = projectdocs_platform::dpi_scale(run.hwnd);
+        let rect = with_cell(|c| {
+            c.state.as_ref().and_then(|s| {
+                s.outline_last_layout
+                    .rows
+                    .get(row.saturating_sub(s.outline_last_layout.first_row))
+                    .copied()
+            })
+        });
+        match rect {
+            Some(r) => crate::outline::triangle_rect(r, depth, scale).contains(x, r.top),
+            None => false,
+        }
+    };
+    if !hit_triangle {
+        outline_click(hwnd, run, row);
+        return;
+    }
+    // 折/展 + 重建（`sync_folds` 是唯一的重建入口）。
+    let now_folded = {
+        let state = run.outline.as_mut().expect("上面刚取过");
+        if state.folds.is_collapsed(unit).is_some() {
+            state.folds.unfold_unit(&mut state.set, unit);
+            false
+        } else {
+            state.folds.fold_unit(&mut state.set, unit) > 0
+        }
+    };
+    sync_folds(run);
+    // 折起来之后顶行可能落进那个块里 —— 夹回折叠头。
+    if now_folded {
+        let clamped = run.outline.as_ref().and_then(|s| {
+            let top = with_cell(|c| c.state.as_ref().map(|st| st.viewport.top_line).unwrap_or(0));
+            s.folds.clamp_top(top)
+        });
+        if let Some(top) = clamped {
+            apply_scroll(hwnd, run, crate::scroll::ScrollRequest::ToLine(top));
+        }
+    }
+    refresh_outline(run);
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.pending = DirtyRegion::whole();
+        }
+    });
+    invalidate(hwnd, DirtyRegion::whole());
+}
+
+/// **批次 4.2**：键盘的整折 / 整展（`Shift+Alt+1` / `Shift+Alt+0`）。
+///
+/// # 为什么这两个键
+///
+/// VS Code 的 `Ctrl+K Ctrl+0..9` 是「折到第 N 级」，但它是一个**双键序列** ——
+/// 本项目的按键分发是单键表，加一条前缀状态机是另一件事。`Shift+Alt+1`（折到
+/// 一级）/ `Shift+Alt+0`（全展）是 VS Code **也有**的一对，且都是单键组合。
+///
+/// # 它要求大纲面板开着
+///
+/// 折叠状态住在大纲会话里（见 `OutlineState` 的文档）。面板没开时按键**被忽略**，
+/// 而不是「顺手打开面板」—— 后者会让一次误触把侧栏推出来。
+fn fold_key(hwnd: HWND, run: &mut WindowRun, all_open: bool) -> bool {
+    if run.outline.is_none() {
+        return false;
+    }
+    let changed = {
+        let state = run.outline.as_mut().expect("上面刚取过");
+        if all_open {
+            state.folds.unfold_all(&mut state.set)
+        } else {
+            state.folds.fold_to_level(&mut state.set, 1)
+        }
+    };
+    if changed == 0 {
+        return true;
+    }
+    sync_folds(run);
+    refresh_outline(run);
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.pending = DirtyRegion::whole();
+        }
+    });
+    invalidate(hwnd, DirtyRegion::whole());
+    true
+}
+
+/// **批次 4.2**：`Shift+Alt+1` / `Shift+Alt+0` 的拦截判据。
+///
+/// # 为什么它必须排在大纲自己的按键之前
+///
+/// `Ctrl+Shift+O` 开着大纲时 `Esc` 是「关掉大纲」。而 `Shift+Alt+1/0` 是**大纲开着
+/// 才有意义**的键 —— 没开时它们该落到正文（或者什么都不做）。所以判据是
+/// 「大纲开着 + 两个修饰键」，一处。
+fn outline_fold_key(vk: u16, shift: bool, alt: bool, ctrl: bool) -> Option<bool> {
+    if !shift || !alt || ctrl {
+        return None;
+    }
+    match vk as i32 {
+        // `1` 与 `0` 的主键盘与数字小键盘都认（用户按哪个都对）。
+        0x31 | 0x61 => Some(false),
+        0x30 | 0x60 => Some(true),
+        _ => None,
+    }
 }
 
 /// **批次 4.1**：大纲侧栏里点了一行 → **跳到那一行**。
@@ -5703,6 +6232,15 @@ pub enum ScrollOp {
     /// `ScrollRequest`（那个枚举描述的是正文视口）。混在一起会让「在大纲上滚滚轮、
     /// 正文跟着动一屏」。
     OutlineScroll(i32),
+    /// **批次 4.2**：`Shift+Alt+1` / `Shift+Alt+0` —— 折到一级 / 全展。
+    ///
+    /// `true` = 全展。一个变体带布尔而不是两个变体：与 `NextTab(bool)` 同一条理由
+    /// —— 两个方向的拦截条件完全一样，分开写就会让「大纲开着才生效」这条判据
+    /// 出现两份。
+    ///
+    /// 它要求**大纲面板开着**（折叠状态住在大纲会话里，见 `OutlineState` 的文档）。
+    /// 面板没开时按键被忽略，而不是顺手把面板推出来。
+    FoldOutline(bool),
 }
 
 /// 正文区的一个编辑/导航动作（由 `WM_KEYDOWN` 的虚拟键翻译而来）。
@@ -5880,7 +6418,7 @@ fn outline_open() -> bool {
     })
 }
 
-fn key_ops(vk: u16, ctrl: bool, shift: bool, prompt_open: bool) -> Vec<ScrollOp> {
+fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Vec<ScrollOp> {
     use windows::Win32::UI::Input::KeyboardAndMouse as K;
     use crate::caret::{Motion, Select};
 
@@ -5932,6 +6470,23 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, prompt_open: bool) -> Vec<ScrollOp>
     // `Ctrl`/`Shift` 归零，所以面板开着时这个键到不了这里。
     if ctrl && shift && vk == K::VK_O.0 {
         return vec![ScrollOp::OpenOutline];
+    }
+    // **批次 4.2**：`Shift+Alt+1` / `Shift+Alt+0` —— 折到一级 / 全展。
+    //
+    // # 为什么排在这里（`Ctrl+Shift+O` 之后、`Esc` 之前）
+    //
+    // 它**只在**大纲开着时有意义（折叠状态住在大纲会话里），而它占的是**组合键**、
+    // 不占任何输入模式的字符通道 —— 所以它既不必等三层拦截，也不该被它们吞掉。
+    // 判据写在 `outline_fold_key` 一处。
+    //
+    // # 为什么不用点三角就够
+    //
+    // 三角一格一格点，在 2000 个标题的文档上不可能「先收成骨架再看」。这两个键
+    // 就是那件事：一次按键把整份文档收成一级标题。
+    if outline_open() {
+        if let Some(all_open) = outline_fold_key(vk, shift, alt, ctrl) {
+            return vec![ScrollOp::FoldOutline(all_open)];
+        }
     }
     // 大纲开着时：滚轮那一侧由窗口过程处理（`WM_MOUSEWHEEL`），键盘只认 `Esc`。
     //
@@ -6226,6 +6781,9 @@ fn handle_key(wparam: WPARAM, _lparam: LPARAM) {
     };
     let ctrl = pressed(0x11);
     let shift = pressed(0x10);
+    // **批次 4.2**：`Alt` 只有 `Shift+Alt+1/0` 用（折到一级 / 全展），但要在这里读 ——
+    // `key_ops` 是纯函数（可单测），而 `GetKeyState` 不是。
+    let alt = pressed(0x12);
     let prompt_open = with_cell(|c| c.state.as_ref().is_some_and(|s| s.prompt.is_some()));
     // **P6**：关窗面板开着时，`Ctrl` / `Shift` 不参与解释（面板只认 S / N / Esc）——
     // 否则 `Ctrl+N` 在面板上会是「不保存退出」，而用户的意图可能是「新建」。
@@ -6234,7 +6792,7 @@ fn handle_key(wparam: WPARAM, _lparam: LPARAM) {
     } else {
         (ctrl, shift)
     };
-    for op in key_ops(vk, ctrl, shift, prompt_open) {
+    for op in key_ops(vk, ctrl, shift, alt, prompt_open) {
         post_request(op);
     }
     // 按键必须让主线程醒过来：邮箱只有在消息循环跑过一轮之后才会被取走，
@@ -6345,6 +6903,9 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
         ScrollOp::OpenOutline => open_outline(hwnd, run),
         ScrollOp::CloseOutline => close_outline(hwnd, run),
         ScrollOp::OutlineScroll(lines) => outline_scroll(hwnd, run, lines),
+        ScrollOp::FoldOutline(all_open) => {
+            fold_key(hwnd, run, all_open);
+        }
     }
 }
 
@@ -6478,6 +7039,16 @@ impl Editing {
 
 /// 编辑一次，然后把光标、视口、状态栏都跟上。
 fn apply_edit(hwnd: HWND, run: &mut WindowRun, key: EditKey) {
+    // **批次 4.2**：上下移动要先知道「这一屏的可见行表」，而它要 `&run`
+    // （映射在大纲会话里）。所以在借出 `doc` / `ed` **之前**取好 ——
+    // 只在移动键上取（其它键一律 `None`，一次都不查）。
+    let page = match key {
+        EditKey::Move(..) => {
+            let grid = current_grid(hwnd);
+            crate::fold::caret_page(page_targets_now(run, &grid))
+        }
+        _ => crate::caret::Page::Contiguous,
+    };
     // **批次 1.1**：编辑路径的「当前文档」入口。这一对 `Some` 判断同时承担了
     // 旧 `opened.doc` 与 `editing` 两处 `None` 的语义（打开失败 / 二进制档 /
     // 没有编辑器 → 整体不生效），所以下面所有分支一行都不用改。
@@ -6539,7 +7110,12 @@ fn apply_edit(hwnd: HWND, run: &mut WindowRun, key: EditKey) {
         EditKey::Outdent => ed.editor.outdent(doc, ed.indent),
         EditKey::Move(motion, select) => {
             let grid = current_grid(hwnd);
-            ed.editor.move_to(doc, motion, select, &grid);
+            // **批次 4.2（坐标系表第 2 条）**：上下移动的语义是「相邻**可见**行」。
+            //
+            // 把这一屏的可见行表交给 `caret`，它原本的算法（`line ± 1`）
+            // 一字不改 —— 变的只是「±1 之后落到第几行」。没有折叠时
+            // `page_targets` 返回 `None` → `Page::Contiguous` → 与 4.1 **逐字相同**。
+            ed.editor.move_to_in(doc, motion, select, &grid, &page);
             crate::editor::EditOutcome::Unchanged
         }
     };
@@ -6661,7 +7237,9 @@ fn apply_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, clicks: u8, drag
         match crate::outline::hit_test(&layout, x, y) {
             crate::outline::Hit::Row(i) => {
                 if !drag {
-                    outline_click(hwnd, run, i);
+                    // **批次 4.2**：先问「点的是不是折叠三角」——若不是，它自己
+                    // 退回 `outline_click`（跳转）。判据只在这一处。
+                    outline_toggle(hwnd, run, i, x);
                 }
                 return;
             }
@@ -6721,6 +7299,10 @@ fn apply_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, clicks: u8, drag
         crate::tabbar::Hit::None => {}
     }
     // **批次 1.1**：鼠标定位同样只认当前文档。
+    //
+    // **批次 4.2**：平面要在借出 `doc` / `ed` **之前**取好（它读 `run.outline`，
+    // 而借出之后 `run` 不再可用）。
+    let click_plane = outline_plane(run);
     let Some(buf) = run.documents.active_mut() else {
         return;
     };
@@ -6756,6 +7338,39 @@ fn apply_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, clicks: u8, drag
         2 => crate::caret::Granularity::Word,
         n if n >= 3 => crate::caret::Granularity::Line,
         _ => crate::caret::Granularity::Char,
+    };
+    // **批次 4.2（坐标系表第 3 条）**：屏幕像素 → **显示行** → 缓冲行。
+    //
+    // # 为什么把 `ly` 换成「一行之内的偏移」
+    //
+    // `caret::hit_test` 的世界里「第 k 行 = `top + k`」。折叠世界里第 k 个屏幕行
+    // 可能是缓冲行 500 —— 而 `hit_test` 不知道折叠。最省事且**只有一处换算**的做法：
+    //
+    //   ① 用 `plane` 把「屏幕第 k 行」翻成缓冲行 `b`；
+    //   ② 让这次 `hit_test` 的网格**以 `b` 为顶、只含一行**（`page_rows = 1`），
+    //      `ly` 传 0。
+    //
+    // 于是 `hit_test` 的 `line_at_y` 只会落到 `b` —— 它仍然走「`top + k`」那条
+    // 原代码，而 `k` 恒为 0。没有折叠时 `plane` 是 `None`，`ly` 与网格原样。
+    //
+    // # 为什么不用 `page_rows = 1` 的网格做别的事
+    //
+    // 它只服务这一次命中（`hit_test` 只问 `line_at_y` 与 `column_at_x`，
+    // 后者看的是 `columns`，不是 `page_rows`）。
+    let (grid, ly) = match click_plane {
+        Some(p) => {
+            let k = (ly.max(0) / row_h.max(1)) as usize;
+            let b = p.line_at(k);
+            (
+                crate::caret::Grid {
+                    top_line: b,
+                    page_rows: 1,
+                    columns: grid.columns,
+                },
+                0,
+            )
+        }
+        None => (grid, ly),
     };
     let hit = crate::caret::hit_test(
         &mut crate::editor::DocSource::new(doc),
@@ -6814,14 +7429,35 @@ fn refollow(hwnd: HWND, run: &mut WindowRun, edit_us: u64) {
     // **批次 1.1**：`(doc, editing, view)` 三样都从**同一个缓冲**借出来。
     // 这一点在单文档时与旧代码等价，在多文档时是「互不干扰」的关键：
     // 重排用的是当前文档自己的 `view`，不会把上一个文件的已排版行写进去。
+    //
+    // **批次 4.2**：先算出「光标在第几行」，再做「展开藏它的块」——
+    // 两步都必须在借出 `doc` / `ed` **之前**完成（`reveal` 要 `&mut run`，
+    // 而借出之后 `run` 不再可用）。真实语义见下面 `reveal_for_caret` 的文档。
+    let caret_line = run
+        .documents
+        .active_mut()
+        .and_then(|b| match (b.opened.doc.as_mut(), b.editing.as_mut()) {
+            (Some(doc), Some(ed)) => ed.editor.caret_line(doc),
+            _ => None,
+        });
+    // **批次 4.2（坐标系表第 6 条）**：光标落在被折叠的块里 → **先展开**。
+    //
+    // # 为什么这里展开、而 `ToLine` 不展开
+    //
+    // `refollow` 的前提是「我已经在这一行了」（刚打完字 / 刚用方向键走到），
+    // 而隐藏一个光标所在的行是自相矛盾的状态：光标画不出来、打字没有反馈。
+    // `ToLine` 是「跳到那一行看看」，一次跳转不该悄悄改变折叠形状 —— 两条的
+    // 完整论证在 `crate::fold` 的模块文档（「为什么第 4 与第 6 条相反」）。
+    if reveal_for_caret(run, caret_line) {
+        sync_folds(run);
+    }
     let Some(buf) = run.documents.active_mut() else {
         return;
     };
     let (Some(doc), Some(ed)) = (buf.opened.doc.as_mut(), buf.editing.as_mut()) else {
         return;
     };
-    // ① 光标在第几行？查不出就不滚（显示 `≈` 的那条纪律）。
-    let caret_line = ed.editor.caret_line(doc);
+    // ① 光标在第几行（上面已经算过一次；这里取同一份事实，不重算）。
     // ② 视口跟随：光标离开视口时把目标行滚到边缘。
     let top_before = with_cell(|c| {
         c.state
@@ -8567,6 +9203,18 @@ const WHEEL_LINES: i32 = 3;
 /// 这样做的额外好处是**滚动天然被合并**：连按五次 PageDown 只会产生一次重排与一次重绘
 /// （邮箱里只留最后一个请求），而不会画五次中间帧。
 pub fn apply_scroll(hwnd: HWND, run: &mut WindowRun, request: crate::scroll::ScrollRequest) {
+    // **批次 4.2**：先把折叠映射与位图同步一次（**只在状态变了时才重建**，
+    // 见 `sync_folds`）。之后这一帧里的所有换算都读同一张表。
+    sync_folds(run);
+    // **批次 4.2**：把请求的**显示行**坐标翻译成**缓冲行**坐标。
+    //
+    // # 为什么在这里翻译（而不是在 `scroll` 里）
+    //
+    // `scroll::scroll` 与它的全部单测都建立在「`top_line` 是缓冲行、一步 = 一行」上。
+    // 让折叠进那一层就要改它的语义与整套断言；而这里只需要把**三个数字**换掉：
+    // `Lines(n)` 的步长变成「n 个显示行」、`Page` 的步长与之同理、`ToLine(L)` 的目标
+    // 落到「藏着 L 的那一段」的上一可见行。`scroll` 收到的仍然是一个缓冲行号。
+    let (request, fold_jump) = translate_scroll(run, request);
     let (page_rows, columns, current) = with_cell(|c| {
         let s = match c.state.as_ref() {
             Some(s) => s,
@@ -8605,6 +9253,22 @@ pub fn apply_scroll(hwnd: HWND, run: &mut WindowRun, request: crate::scroll::Scr
     let out = crate::scroll::scroll(&current, &mut ctx, request, WHEEL_LINES);
     let new_top = out.viewport.top_line;
     let bytes = out.viewport.bytes_read;
+    // **批次 4.2**：目标被折叠时，状态栏说一句为什么没跳过去。
+    //
+    // # 为什么这句提示是必要的
+    //
+    // 坐标系表第 4 条定下「跳转不展开」。用户按 `Ctrl+G` 到第 500 行、屏幕上却停在
+    // 折叠头上 —— 没有这句提示，那看起来就是「跳转坏了」。
+    //
+    // # 为什么是一句固定的话而不是带数字的
+    //
+    // `set_notice` 的签名是 `&'static str`（它占状态栏的位置段，约 30 个码元）。
+    // 「第几行、几行」那两个数字在**侧栏**上已经有了（`[+N]` 与 `▸`），
+    // 所以这里只说**发生了什么**。带数字的版本要给 `set_notice` 加一次分配，
+    // 而那会让每个提示路径都付那次分配 —— 不值得。
+    if fold_jump.is_some() {
+        set_notice("目标被折叠：已跳到这一节的开头（按 ↓ 展开）");
+    }
     // 状态栏的「行号段」是否变了：变了才重画状态栏那一条。
     let status_changed = with_cell(|c| {
         let Some(s) = c.state.as_mut() else {
@@ -8614,6 +9278,8 @@ pub fn apply_scroll(hwnd: HWND, run: &mut WindowRun, request: crate::scroll::Scr
         let was_exact = s.viewport.exact;
         s.set_viewport(out.viewport);
         let changed = before != new_top || was_exact != s.viewport.exact;
+        // **批次 4.2**：提示变了也要重画状态栏那一条（否则那句话永远不上屏）。
+        let changed = changed || fold_jump.is_some();
         if changed {
             // 只换「行 M」那一段 —— **不能**碰 `total_segment`。
             // 早期版本把两者塞进同一个槽位，结果状态栏显示成「共 5000000 行」：
@@ -9330,11 +9996,11 @@ mod tests {
 
         // ① 搜条关着：`Ctrl+F` / `Ctrl+H` 打开对应的条。
         assert_eq!(
-            key_ops(VK_F, true, false, false),
+            key_ops(VK_F, true, false, false, false),
             vec![ScrollOp::OpenSearch { replace: false }]
         );
         assert_eq!(
-            key_ops(VK_H, true, false, false),
+            key_ops(VK_H, true, false, false, false),
             vec![ScrollOp::OpenSearch { replace: true }]
         );
 
@@ -9351,28 +10017,28 @@ mod tests {
 
         // ③ 搜条开着：`Enter` 走搜索（下一处），**不是**往文档插换行。
         assert_eq!(
-            key_ops(VK_RETURN, false, false, false),
+            key_ops(VK_RETURN, false, false, false, false),
             vec![ScrollOp::Search(crate::search_panel::Action::Next)],
             "搜索条开着时 Enter 必须是「下一处」，不能是 `Edit(Enter)`"
         );
         // ④ `Esc` 走搜索的关闭（而不是 `CancelSave`）。
         assert_eq!(
-            key_ops(VK_ESCAPE, false, false, false),
+            key_ops(VK_ESCAPE, false, false, false, false),
             vec![ScrollOp::Search(crate::search_panel::Action::Escape)]
         );
         // ⑤ 普通字母键被**吞掉**（空 `Vec`），绝不落成 `TypeChar`。
         assert!(
-            key_ops(VK_X, false, false, false).is_empty(),
+            key_ops(VK_X, false, false, false, false).is_empty(),
             "搜索条开着时字母键必须被吞掉（否则会改文档）"
         );
         // ⑥ `Ctrl+F` 在搜条开着时不再产生 `OpenSearch`（不清空用户输入）。
         assert!(
-            key_ops(VK_F, true, false, false).is_empty(),
+            key_ops(VK_F, true, false, false, false).is_empty(),
             "搜条已经开着时 Ctrl+F 不该重建它"
         );
         // ⑦ 退格走搜索框。
         assert_eq!(
-            key_ops(0x08, false, false, false),
+            key_ops(0x08, false, false, false, false),
             vec![ScrollOp::SearchBackspace]
         );
 
@@ -9400,13 +10066,13 @@ mod tests {
         const VK_TAB: u16 = 0x09;
         // 正文 + `Tab` → 插入缩进（不是滚动、不是吞掉）。
         assert_eq!(
-            key_ops(VK_TAB, false, false, false),
+            key_ops(VK_TAB, false, false, false, false),
             vec![ScrollOp::Edit(EditKey::Indent)],
             "正文模式 `Tab` 必须产生 Indent"
         );
         // 正文 + `Shift+Tab` → 反缩进。
         assert_eq!(
-            key_ops(VK_TAB, false, true, false),
+            key_ops(VK_TAB, false, true, false, false),
             vec![ScrollOp::Edit(EditKey::Outdent)],
             "正文模式 `Shift+Tab` 必须产生 Outdent"
         );
@@ -9415,7 +10081,7 @@ mod tests {
         // 的 Tab 分支」：那时答案是「什么都不做」（空 `Vec`），现在答案是一个
         // `CycleTab`。判据取「不是 Indent / Outdent」而不是「是某个具体值」——
         // 后面那半句才是这条测试真正要守的东西。
-        let cycle = key_ops(VK_TAB, true, false, false);
+        let cycle = key_ops(VK_TAB, true, false, false, false);
         assert!(
             !cycle
                 .iter()
@@ -9429,7 +10095,7 @@ mod tests {
         );
         // `Ctrl+Shift+Tab` 是反向 —— 同一个分支，方向由 `shift` 决定。
         assert_eq!(
-            key_ops(VK_TAB, true, true, false),
+            key_ops(VK_TAB, true, true, false, false),
             vec![ScrollOp::CycleTab { forward: false }]
         );
     }
@@ -9446,7 +10112,7 @@ mod tests {
         //    注意 `prompt_open` 是**参数**，不读全局状态；这里直接传 `true`。
         for shift in [false, true] {
             assert!(
-                key_ops(VK_TAB, false, shift, true).is_empty(),
+                key_ops(VK_TAB, false, shift, false, true).is_empty(),
                 "输入条模式下 Tab（shift={shift}）必须被吞掉，不能进正文"
             );
         }
@@ -9462,12 +10128,12 @@ mod tests {
             }
         });
         assert_eq!(
-            key_ops(VK_TAB, false, false, false),
+            key_ops(VK_TAB, false, false, false, false),
             vec![ScrollOp::Search(crate::search_panel::Action::SwitchField)],
             "替换条里 Tab 必须是「切字段」，不能是 Indent"
         );
         assert_eq!(
-            key_ops(VK_TAB, false, true, false),
+            key_ops(VK_TAB, false, true, false, false),
             vec![ScrollOp::Search(crate::search_panel::Action::SwitchField)],
             "替换条里 Shift+Tab 与 Tab 同义（原文行为，本批次不改）"
         );
@@ -9481,7 +10147,7 @@ mod tests {
         });
         for shift in [false, true] {
             assert!(
-                key_ops(VK_TAB, false, shift, false).is_empty(),
+                key_ops(VK_TAB, false, shift, false, false).is_empty(),
                 "查找条里 Tab（shift={shift}）必须被吞掉，不能进正文"
             );
         }
@@ -9495,7 +10161,7 @@ mod tests {
         });
         for shift in [false, true] {
             assert!(
-                key_ops(VK_TAB, false, shift, false).is_empty(),
+                key_ops(VK_TAB, false, shift, false, false).is_empty(),
                 "关窗面板上 Tab（shift={shift}）必须被吞掉，不能改一个马上要退出的文档"
             );
         }
@@ -10670,6 +11336,177 @@ mod tests {
     }
 
     #[test]
+    fn folding_nothing_changes_every_coordinate() {
+        // **批次 4.2 最重要的一条**：没有折叠时，坐标系与 4.1 逐字相同。
+        //
+        // # 它量的是哪几件事
+        //
+        // | 坐标 | 断言 |
+        // |---|---|
+        // | `ToLine` 落点 | 折与不折（空位图）给出**同一个** `top_line` |
+        // | 滚动步长 | `Lines(3)` 落到同一行 |
+        // | 屏表 | `plane` 是 `top + k`（连续），`page_targets` 是 `None` |
+        // | `Map` 恒等 | `disp` / `screen_of` 逐行等于自己 |
+        //
+        // # 为什么这比「两次输出相等」更强
+        //
+        // 前者可能在「两侧同时错」时假绿。所以这里同时断言**结构性质**
+        // （`is_identity()`、`page_targets() == None`）—— 那两条决定了生产路径走
+        // 的是**另一条分支**（`Page::Contiguous`），而不是「碰巧相等的表」。
+        // un_for_sidebar_tests **自己**会拿 cell_guard（那是一个不可重入的
+        // Mutex）—— 这里再拿一次会自我死锁（本测试第一版就是，跑了 10 分钟
+        // 一行输出都没有）。
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "fold-equivalence",
+            ".md",
+            b"# A\n\nbody a\n## A1\n\nbody a1\n# B\n\nbody b\n",
+        );
+        let mut run = run_for_sidebar_tests(&file);
+        // 装一份真的解析结果（不按 `Ctrl+Shift+O` —— 那不是单测能做的）。
+        run.outline = Some(OutlineState::new(file.path().to_path_buf(), {
+            let read = crate::outline::read_file(file.path()).expect("读得到");
+            crate::outline::Tree::from_bytes(&read.bytes, read.truncated)
+        }));
+        sync_folds(&mut run);
+        // ① 映射是恒等的，且**没有**可见行表。
+        {
+            let st = run.outline.as_ref().unwrap();
+            assert!(st.folds.is_identity(), "一个都没折 → 恒等映射");
+            assert_eq!(st.set.count(), 0);
+            assert!(
+                st.folds.page_targets(0, 10).is_none(),
+                "恒等时必须给 None —— 那是 `Page::Contiguous` 那条分支"
+            );
+            // ② 逐行恒等。
+            let total = st.tree.nodes().last().map(|n| n.line).unwrap_or(0) as u64 + 2;
+            for b in 0..total {
+                assert_eq!(st.folds.disp(b), b, "disp({b}) 必须恒等");
+                assert_eq!(st.folds.screen_of(b), b, "screen_of({b}) 必须恒等");
+                assert!(st.folds.hiding(b).is_none());
+            }
+        }
+        // ③ 空位图时 `translate_scroll` **原样转发**（这是等价的落点）。
+        //
+        // # 为什么这条断言写作「请求不变」而不是「落点相同」
+        //
+        // `AppState` 是进程级的（`static CELL`），所以「两个 WindowRun 各跑一遍
+        // 再比落点」是做不到的 —— 它们共用同一个视口（实测 `Lines(1)` 报 7 是
+        // 因为上一次运行的视口还在）。而真正要证明的性质更简单、也更硬：
+        // **空位图时这个函数什么都不做**。请求原样交给 `scroll`，于是 4.1 的
+        // 每一条行为都自动成立（不需要一条一条重测）。
+        for cmd in [
+            crate::scroll::ScrollRequest::Lines(1),
+            crate::scroll::ScrollRequest::Lines(-3),
+            crate::scroll::ScrollRequest::Page(1),
+            crate::scroll::ScrollRequest::Page(-1),
+            crate::scroll::ScrollRequest::ToLine(5),
+            crate::scroll::ScrollRequest::ToEnd,
+        ] {
+            let (out, jump) = translate_scroll(&mut run, cmd);
+            assert_eq!(
+                out, cmd,
+                "空位图时 `translate_scroll` 必须原样转发（{cmd:?} 被改成了 {out:?}）"
+            );
+            assert!(jump.is_none(), "空位图时永远没有「目标被折叠」这回事");
+        }
+        // 而且**关掉大纲**也走同一条短路（`outline == None`）。
+        run.outline = None;
+        let cmd = crate::scroll::ScrollRequest::Lines(2);
+        assert_eq!(translate_scroll(&mut run, cmd).0, cmd);
+        reset_cell_state();
+    }
+
+    #[test]
+    fn a_folded_section_hides_its_body_from_the_viewport() {
+        // 折叠之后：`ToLine` 落到被折的那一段里 → 视口顶停在**折叠头**，
+        // 且状态栏给出解释（坐标系表第 4 条）。
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "fold-jump",
+            ".md",
+            b"# A\n\nl2\nl3\nl4\n# B\n\nl7\n",
+        );
+        let mut run = run_for_sidebar_tests(&file);
+        run.outline = Some(OutlineState::new(file.path().to_path_buf(), {
+            let read = crate::outline::read_file(file.path()).expect("读得到");
+            crate::outline::Tree::from_bytes(&read.bytes, read.truncated)
+        }));
+        sync_folds(&mut run);
+        // 折第 0 个单元（`# A`，它在第 0 行）。先确认它可折。
+        {
+            let st = run.outline.as_mut().unwrap();
+            let unit = st.folds.unit_of_node(0).expect("`# A` 是一个单元");
+            assert!(
+                st.folds.set_folded(&mut st.set, unit, true),
+                "`# A` 下面有正文，可折"
+            );
+        }
+        sync_folds(&mut run);
+        {
+            let st = run.outline.as_ref().unwrap();
+            assert!(!st.folds.is_identity(), "折上了");
+            let span = st.folds.spans()[0];
+            assert_eq!(span.head, 0, "折叠头是第一行");
+            assert!(span.rows() >= 3, "至少藏住了三段正文");
+        }
+        // 跳到被藏起来的第 3 行 → 视口顶 = 折叠头（第 0 行）。
+        apply_scroll(hwnd_null(), &mut run, crate::scroll::ScrollRequest::ToLine(3));
+        assert_eq!(
+            viewport_top_line(&run),
+            0,
+            "被折叠的目标必须落到折叠头，而不是看不见的第 3 行"
+        );
+        // 折叠状态**没变**（跳转不展开）。
+        assert_eq!(run.outline.as_ref().unwrap().set.count(), 1, "跳转不许展开");
+        reset_cell_state();
+    }
+
+    #[test]
+    fn refollow_unfolds_a_block_that_hides_the_caret() {
+        // 坐标系表第 6 条：光标落在被折叠的行上 → `refollow` **展开**。
+        //
+        // 它怎么才会红：`refollow` 忘了调 `reveal_for_caret`（于是光标画不出来，
+        // 打字没有反馈 —— 那类 bug 在肉眼下看起来像「编辑器卡住了」）。
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "fold-refollow",
+            ".md",
+            b"# A\n\nl2\nl3\nl4\n# B\n\nl7\n",
+        );
+        let mut run = run_for_sidebar_tests(&file);
+        run.outline = Some(OutlineState::new(file.path().to_path_buf(), {
+            let read = crate::outline::read_file(file.path()).expect("读得到");
+            crate::outline::Tree::from_bytes(&read.bytes, read.truncated)
+        }));
+        sync_folds(&mut run);
+        {
+            let st = run.outline.as_mut().unwrap();
+            let unit = st.folds.unit_of_node(0).expect("`# A` 是一个单元");
+            st.folds.set_folded(&mut st.set, unit, true);
+        }
+        sync_folds(&mut run);
+        assert_eq!(run.outline.as_ref().unwrap().set.count(), 1);
+        // 把光标放到第 3 行（被藏着的那一段里）。
+        let offset = run
+            .documents
+            .active_mut()
+            .and_then(|b| b.opened.doc.as_mut())
+            .and_then(|d| d.offset_of_line(3))
+            .expect("第 3 行存在");
+        run.documents.active_mut().unwrap().editing.as_mut().unwrap().editor =
+            crate::editor::Editor::new(offset, b"\n", false);
+        // `refollow` 会算出「光标在第 3 行被折着」→ 展开。
+        refollow(hwnd_null(), &mut run, 0);
+        assert_eq!(
+            run.outline.as_ref().unwrap().set.count(),
+            0,
+            "光标所在的行必须被展开 —— 否则光标画不出来"
+        );
+        reset_cell_state();
+    }
+
+    #[test]
     fn the_three_sidebars_are_mutually_exclusive() {
         // 批次 4.1 的验收：「侧栏与文件树 / 结果列表**共用同一条垂直通道**（互斥）」。
         //
@@ -10765,23 +11602,23 @@ mod tests {
         // 这里断言的是**后面四行的实现**（关窗面板那一支在 `handle_key` 里，
         // 它把 `ctrl`/`shift` 归零，所以从 `key_ops` 的视角看根本没有这个组合键）。
         use windows::Win32::UI::Input::KeyboardAndMouse as K;
-        let ops = key_ops(K::VK_O.0, true, true, false);
+        let ops = key_ops(K::VK_O.0, true, true, false, false);
         assert_eq!(ops, vec![ScrollOp::OpenOutline], "无面板时必须能开大纲");
         // 输入条开着：它只认三个键，其余一律吞掉 —— 包括 `Ctrl+Shift+O`。
         //
         // **这是有意的**：输入条开着时用户正在输入一个行号，此时开一个侧栏会让
         // 「按 Enter 跳到哪一行」这个问题失去对象（与 `Ctrl+Tab` 被吞同一条理由）。
-        assert!(key_ops(K::VK_O.0, true, true, true).is_empty(), "输入条吞掉它");
+        assert!(key_ops(K::VK_O.0, true, true, false, true).is_empty(), "输入条吞掉它");
         // `Ctrl+O` / `Ctrl+Shift+F` 不受影响（这两个键各有各的语义）。
-        assert!(key_ops(K::VK_O.0, true, false, false).is_empty(), "`Ctrl+O` 不是大纲");
+        assert!(key_ops(K::VK_O.0, true, false, false, false).is_empty(), "`Ctrl+O` 不是大纲");
         assert_eq!(
-            key_ops(K::VK_F.0, true, true, false),
+            key_ops(K::VK_F.0, true, true, false, false),
             vec![ScrollOp::OpenResults],
             "`Ctrl+Shift+F` 仍然开结果列表"
         );
         // 没有 Ctrl 的 `O` 是一个普通字符 —— 交给正文（`key_ops` 在这一层只管
         // 非编辑键，`O` 不在其中）。
-        assert!(key_ops(K::VK_O.0, false, false, false).is_empty());
+        assert!(key_ops(K::VK_O.0, false, false, false, false).is_empty());
     }
 
     /// 与 `p` 同目录但**确定存在**的另一个路径。

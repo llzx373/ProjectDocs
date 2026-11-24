@@ -132,7 +132,7 @@ impl TextSource for Mem {
 
 /// 走一步。
 fn step(src: &mut Mem, from: u64, m: Motion) -> u64 {
-    move_caret(src, Caret::at(from), m, Select::Move).head
+    move_caret(src, Caret::at(from), m, Select::Move, &Page::Contiguous).head
 }
 
 /// 走 `n` 步。
@@ -288,7 +288,7 @@ fn page_down_is_n_line_downs() {
     assert_eq!(seq.len(), 10);
     let mut c = Caret::at(0);
     for mv in seq {
-        c = move_caret(&mut m, c, mv, Select::Move);
+        c = move_caret(&mut m, c, mv, Select::Move, &Page::Contiguous);
     }
     // 10 行下去，列不变（都在第 0 列）。
     let row = m.row_at(10);
@@ -302,14 +302,14 @@ fn page_down_is_n_line_downs() {
 fn extend_moves_only_the_head() {
     let mut m = Mem::new("abcdef\n");
     let c = Caret::at(0);
-    let c = move_caret(&mut m, c, Motion::CharRight, Select::Extend);
+    let c = move_caret(&mut m, c, Motion::CharRight, Select::Extend, &Page::Contiguous);
     assert_eq!((c.anchor, c.head), (0, 1));
-    let c = move_caret(&mut m, c, Motion::CharRight, Select::Extend);
+    let c = move_caret(&mut m, c, Motion::CharRight, Select::Extend, &Page::Contiguous);
     assert_eq!((c.anchor, c.head), (0, 2));
     assert_eq!(c.selection(), Some((0, 2)));
     assert_eq!(c.selection_len(), 2);
     // 不按 Shift 的移动收拢选区。
-    let c = move_caret(&mut m, c, Motion::CharRight, Select::Move);
+    let c = move_caret(&mut m, c, Motion::CharRight, Select::Move, &Page::Contiguous);
     assert_eq!((c.anchor, c.head), (3, 3));
     assert!(!c.has_selection());
 }
@@ -318,8 +318,8 @@ fn extend_moves_only_the_head() {
 fn a_backwards_selection_still_reports_an_ordered_range() {
     let mut m = Mem::new("abcdef\n");
     let mut c = Caret::at(5);
-    c = move_caret(&mut m, c, Motion::CharLeft, Select::Extend);
-    c = move_caret(&mut m, c, Motion::CharLeft, Select::Extend);
+    c = move_caret(&mut m, c, Motion::CharLeft, Select::Extend, &Page::Contiguous);
+    c = move_caret(&mut m, c, Motion::CharLeft, Select::Extend, &Page::Contiguous);
     assert_eq!((c.anchor, c.head), (5, 3), "anchor 在后、head 在前");
     assert_eq!(c.selection(), Some((3, 5)));
     // 反向选区的矩形按文档顺序（左→右），与方向无关。
@@ -336,7 +336,7 @@ fn a_backwards_selection_still_reports_an_ordered_range() {
 fn shift_down_selects_whole_lines_including_the_eol() {
     let mut m = Mem::new("aaa\nbbb\nccc\n");
     let mut c = Caret::at(1);
-    c = move_caret(&mut m, c, Motion::LineDown, Select::Extend);
+    c = move_caret(&mut m, c, Motion::LineDown, Select::Extend, &Page::Contiguous);
     // 第 1 行同样只有 3 个字符：落点是行尾。
     assert_eq!(c.head, 5);
     let g = Grid {
