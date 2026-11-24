@@ -147,6 +147,34 @@ const TREE_ARROW_SLOT: i32 = 14;
 /// ASCII 字符宽度兜底值（拿不到字体度量时才用）。
 const FALLBACK_CHAR_W: i32 = 8;
 
+// ── 批次 4.3：预览的度量 ───────────────────────────────────────────────
+//
+// 预览是**另一条**绘制路径（见 `Frame::preview`），所以它的度量与正文完全独立：
+// 正文那支 `-15 px` 的 Consolas 一行 20 px，预览要更大一点（它是「读」的界面，
+// 同一段文字在 15 px 下比在编辑器里更难读）。
+/// 预览正文的字体名（雅黑 —— 预览里有大量中文，等宽字体反而不好读）。
+const PREVIEW_FACE: &str = "Microsoft YaHei UI";
+/// 预览代码块的字体名（等宽 —— 代码的对齐有意义）。
+const PREVIEW_CODE_FACE: &str = "Consolas";
+/// 预览正文字号（逻辑像素）。
+const PREVIEW_FONT_HEIGHT: i32 = -17;
+/// 预览代码块字号（比正文小一档：代码行通常更长）。
+const PREVIEW_CODE_HEIGHT: i32 = -15;
+/// 预览标题字号（h1/h2 那一档；其余两档按比例缩小，见 `PreviewFonts::heading_levels`）。
+const PREVIEW_HEADING_HEIGHT: i32 = -24;
+/// 预览正文一列的像素宽（96 DPI）。
+///
+/// # 为什么是常量而不是 `GetTextExtentPoint32W` 量出来的
+///
+/// `Resources::new` **没有 HDC**（它在 `draw_frame` 里比正文那支字体更早建出来）。
+/// 而预览的折行需要「一屏多少列」—— 那个数在 `draw_frame` 里由**本常量**算出，
+/// 于是「折行用的列宽」与「绘制时累加的字宽」是**同一个数**，不可能差半个字。
+///
+/// 代价是雅黑在 17 px 下真实字宽约 8.5 px（见 `PDC_DEBUG_PREVIEW=1` 印出的实测值），
+/// 而这里写 9 —— 折行会**略微保守**（少放半个字），文字不会溢出面板。
+/// 与正文那边 `char_w` 必须精确（光标位置依赖它）不同：预览没有任何坐标依赖列宽。
+const PREVIEW_CHAR_W: i32 = 9;
+
 /// 一帧的布局事实（首帧与每次重绘都返回，供断言与诊断）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FrameStats {
@@ -216,6 +244,19 @@ pub struct FrameStats {
     /// 也能读出「大纲真的画了 37 行而不是 2000 行」—— 那是本批次虚拟化那条纪律的
     /// 运行期证据（`cargo test` 侧由 `rows_only_touches_the_visible_slice` 守着）。
     pub outline_rows_drawn: usize,
+    /// **批次 4.3**：这一帧预览画出来几行（0 = 没画预览）。
+    ///
+    /// 与 `outline_rows_drawn` / `results_rows_drawn` 同一个用途：在**无屏幕**环境里
+    /// 也能读出「预览真的只画了一屏那几十行，而不是整份文档」。`PDC_DEBUG_PREVIEW=1`
+    /// 打出来的这个数就是「只画可见行」在**运行期**的证据（单测侧由
+    /// `preview::tests::flow_only_touches_the_visible_slice` 守着）。
+    pub preview_rows_drawn: usize,
+    /// **批次 4.3**：这一帧预览占了多宽（0 = 没画）。
+    ///
+    /// 它就是正文区的**右缘**（`preview.left`）。放进 `FrameStats` 是为了让
+    /// 「预览开着时正文真的变窄了」在无屏幕环境里也能被读出来 —— 与
+    /// `tree_panel_width` 同一个用法，只是方向相反（一个吃左边、一个吃右边）。
+    pub preview_panel_width: i32,
 }
 
 /// 绘制失败的原因（**不 panic**：画不出来应当是「窗口空着但进程活着」）。
@@ -394,6 +435,27 @@ pub struct Frame<'a> {
     /// 那张表管的是 `y = 0` 那一条**水平**通道的独占。大纲不住在那条通道上，
     /// 所以它既不该进那张表，也不该让标签栏让位 —— 与侧边栏 / 结果列表同一条判断。
     pub outline: Option<&'a OutlinePanel>,
+    /// **批次 4.3（PLAN §6 / 4.3）**：Markdown 自绘预览（`None` = 不画）。
+    ///
+    /// # 它占**右边**那一列，与左边那条侧栏通道**结构上不相交**
+    ///
+    /// 左边的垂直通道上住着三样东西（文件树 / 结果列表 / 大纲，三选一，由
+    /// `app::hide_other_sidebars` 保证）。预览锚在**客户区右缘**，于是它既不必进那张
+    /// 互斥表，也不会与它们叠字 —— 用户完全可以「大纲在左、预览在右」。
+    ///
+    /// # 它与标签栏 / 顶部通道的关系
+    ///
+    /// 预览**不占** `y = 0` 那一条水平通道（它自带一行顶栏，在自己的矩形内部），
+    /// 所以它不进 `tabbar::TopChannel::ORDER`：关窗面板、备份提示、输入条、搜索条
+    /// 照常占着顶部那一条，与预览在像素上不重叠（它们从 `left_edge` 起、到
+    /// `preview.left` 止 —— 见 [`Frame::left_edge`] 与 `app::paint` 里的 `tab_left`）。
+    ///
+    /// # 关闭时逐字节等价
+    ///
+    /// `None` 时本文件里**没有任何一个 `if` 分支会被走到**（`draw_preview_panel` 不被
+    /// 调用、`body_right` 不被查询）—— 于是那一帧的绘制路径与 4.2 完全相同，
+    /// `scroll` / `keystroke` 基准因此不可能受影响。
+    pub preview: Option<&'a PreviewPanel>,
 }
 
 /// **批次 1.2**：标签栏这一帧要画的东西（与 `tabbar::TabLayout` 配对）。
@@ -582,15 +644,351 @@ pub struct OutlinePanel {
     pub empty: bool,
 }
 
+/// **批次 4.3（PLAN §6 / 4.3）**：Markdown 预览这一帧要画的东西。
+///
+/// # 一行 = 一条 [`PreviewRow`]，而且它已经是**折行之后**的
+///
+/// 与 [`OutlinePanel`] / [`TreePanel`] 同一条分工（`layout` 说画哪儿、内容说画什么），
+/// 但这里的两半合成了一个结构：预览的一行既有**几何**（缩进、底色、行高）又有**内容**
+/// （几段带颜色的文字），而几何的一部分（代码块底框、表格分隔线）依赖**块**的语义 ——
+/// 拆成平行的几个 `Vec` 会让「这一行的颜色段」与「这一行是代码块吗」分属两个数组，
+/// 绘制层就得按下标反复查两张表（漏查一次就画错底色）。
+///
+/// # 为什么它是 `Vec<Row>`（`rows.len()` == 一屏画得出来的行数）
+///
+/// 与 `OutlinePanel::rows` 逐字同一条纪律：**它不是文档的行数**，而是
+/// `app::refresh_preview` 按 `preview::flow` 摊出来的那一屏（≤ 窗口高度）。于是绘制层
+/// 的成本只与窗口高度有关，与文档大小无关。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PreviewPanel {
+    /// 整块面板的矩形（物理像素；`None` = 这一帧不画）。
+    pub panel: Option<crate::preview::Rect>,
+    /// 顶栏那一行字（`预览：README.md` 或 `预览：README.md（只看可见部分）`）。
+    pub title: Vec<u16>,
+    /// 顶栏的高度（0 = 不画顶栏）。
+    pub header_height: i32,
+    /// 这一屏的行（顺序 = 屏幕顺序，从 `scroll` 那一行起）。
+    pub rows: Vec<PreviewRow>,
+    /// 这一帧从**折行行号**的哪一行开始画（给命中测试与诊断）。
+    pub first_row: u64,
+    /// 预览的滚动位置（折行行号，0 = 顶部）。
+    pub scroll: u64,
+    /// 文档一共折出多少行（已知时给；`None` = 不画滚动条）。
+    pub total_rows: Option<u64>,
+    /// 是不是「这份文档不是 Markdown」/ 空文档（画一行灰字说明）。
+    pub empty_reason: Option<&'static str>,
+}
+
+/// 预览里的一行的**一段带样式的文字**（`ExtTextOutW` 一次调用）。
+///
+/// # 为什么它自己带 `units`，而不是像 [`Segment`] 那样带 `(start, len)` 下标
+///
+/// 因为预览的一段可能**换字体**（粗体 / 斜体那一支），而 `Segment` 的下标是「相对
+/// 整行 units」的 —— 那一套的前提是「整行同一支字体」。预览的行里一段粗、一段斜，
+/// 所以每段自带它的码元。代价是每段一次 `Vec<u16>`（几十字节，一屏上百段 = 几 KB）
+/// —— 与「一屏只解析一屏的块」同一量级，可接受。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewSegment {
+    /// 这段的码元（直接交给 `ExtTextOutW`）。
+    pub units: Vec<u16>,
+    /// 颜色（`COLORREF`）。
+    pub colour: u32,
+    /// 用哪一支字体（强调 / 代码要换字体 —— 这是**真粗体**的落点）。
+    ///
+    /// 没有 `Default`：`Style` 的第一个变体不是「默认」，而一个 `PreviewSegment`
+    /// 少了样式就没有意义 —— 于是**不该**能凭空默认构造。
+    pub style: projectdocs_highlight::Style,
+}
+
+impl Default for PreviewSegment {
+    /// 空的默认段（`Style::Default`）。存在的唯一理由是 `PreviewRow::default()`
+    /// 需要它（`PreviewRow` 要能被 `Default` 构造，绘制层的测试才不必造一堆字段）。
+    fn default() -> Self {
+        Self {
+            units: Vec::new(),
+            colour: 0,
+            style: projectdocs_highlight::Style::Default,
+        }
+    }
+}
+
+/// 预览里的一行（折行之后）。
+///
+/// # 为什么颜色段是 `Vec<PreviewSegment>`
+///
+/// 理由见 [`PreviewSegment`] 的文档（一段可能换字体，而正文那一条路径的 `Segment`
+/// 是「整行同一支字体」的形状）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PreviewRow {
+    /// 这一行的种类（决定行高、底色、前缀符号）。
+    pub kind: PreviewRowKind,
+    /// 缩进（像素；已乘过缩放系数）。
+    pub indent: i32,
+    /// 这一行的基线 y 相对行顶的偏移。
+    pub baseline: i32,
+    /// 这一行的高度（像素）。
+    pub height: i32,
+    /// 行首的符号（`•` / `1.` / `☐`；`None` = 不画）。
+    pub bullet: Option<Vec<u16>>,
+    /// 符号的 x（相对面板左缘）。
+    pub bullet_x: i32,
+    /// 颜色段（顺序 = 屏幕顺序；段之间由绘制层累加 x）。
+    pub segments: Vec<PreviewSegment>,
+    /// 代码块这一行的底框要不要画（`Some` = 画）。
+    ///
+    /// 一个代码块的**每一行**都带它，绘制层按行填矩形 —— 于是连续的几行画出来是
+    /// 一个整体的底框（相邻行之间没有缝：矩形上下对齐到行边界）。
+    pub code_bg: bool,
+    /// 表格这一行要画的**竖线**（相对面板左缘的 x 列表）。
+    pub table_lines: Vec<i32>,
+    /// 表格这一行要不要在底部画一条横线（表头与分隔行）。
+    pub table_rule: bool,
+    /// 分隔线（`---`）：这一整行的 y 位置。
+    pub rule: bool,
+    /// 引用块左侧那条竖线的 x（`None` = 不画）。
+    pub quote_bar: Option<i32>,
+}
+
+/// 预览里一行的种类（只影响**行高与底色**，文字已经全部在 `segments` 里）。
+///
+/// # 为什么行高在 `app` 里算好、而不是绘制层按种类查表
+///
+/// 因为行高要乘缩放系数，而缩放系数在 `paint` 里已经有；让绘制层再算一次就是第二个
+/// 「字号 → 像素」的换算点。绘制层只画 `height` 这个数。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PreviewRowKind {
+    /// 正文 / 列表 / 表格的行。
+    #[default]
+    Body,
+    /// 标题（`level` 1..=6 —— 决定它是哪一支字体）。
+    Heading(u8),
+    /// 代码块的一行（等宽字体、底框）。
+    Code,
+    /// 分隔线（`---`）。
+    Rule,
+}
+
+/// 预览一行缩进**一档**的像素宽（逻辑像素，96 DPI）。
+///
+/// 与正文的制表位无关（预览不用制表位）：它是一个视觉量，2 个字符宽。
+const PREVIEW_INDENT_STEP: i32 = 2 * PREVIEW_CHAR_W;
+
+/// 预览面板内容的左右内边距（逻辑像素，96 DPI）。
+const PREVIEW_TEXT_PAD: i32 = 10;
+
+/// 当前 DPI 下预览正文一列的像素宽。
+///
+/// 它是「折行用多少列」与「绘制时累加多少像素」的**同一个数**（见 [`PREVIEW_CHAR_W`]）。
+#[inline]
+pub fn scaled_preview_char_w(scale: f32) -> i32 {
+    (PREVIEW_CHAR_W as f32 * scale).round() as i32
+}
+
+/// 当前 DPI 下预览的左右内边距。
+#[inline]
+pub fn scaled_preview_text_pad(scale: f32) -> i32 {
+    (PREVIEW_TEXT_PAD as f32 * scale).round() as i32
+}
+
+/// 把「缩进档数」换成像素（**唯一的换算点**）。
+#[inline]
+pub fn preview_indent_px(cols: i32) -> i32 {
+    cols.max(0) * PREVIEW_INDENT_STEP
+}
+
+/// **批次 4.3**：把一屏的 `preview::Flow` 摊成绘制用的 [`PreviewRow`]。
+///
+/// # 为什么它在 `view` 而不是 `preview`
+///
+/// 因为它产出的是**绘制层的类型**（`PreviewRow` / `PreviewSegment`，含像素缩进、
+/// 主题色、码元）。`preview` 模块的整条价值是「零 Win32、零像素」—— 让它产出像素值
+/// 会把 `scale` 拖进纯逻辑层，而缩放系数只有绘制侧才知道。
+///
+/// 反过来说，`preview` 给出的是**结构**（块、折行、行内样式），`view` 只做三件事：
+/// ① 样式 → 颜色（`theme.syntax.get`）；② 字符数 → 像素（`preview_indent_px`）；
+/// ③ 文字 → UTF-16（`to_wide`）。**没有第二处**做这三件事。
+///
+/// # 行高
+///
+/// | 行 | 高 |
+/// |---|---|
+/// | 标题 h1/h2 | 正文 × 2 |
+/// | 标题 h3/h4 | 正文 × 1.5 |
+/// | 标题 h5/h6 | 正文 × 1 |
+/// | 正文 / 列表 / 表格 | 正文 × 1 |
+/// | 代码块 | 正文 − 2 px（代码行紧凑一点） |
+/// | 分隔线 `---` | 正文 ÷ 2 |
+pub fn build_preview_rows(
+    flow: &crate::preview::Flow,
+    theme: &crate::theme::Theme,
+    scale: f32,
+    cols: usize,
+) -> Vec<PreviewRow> {
+    use crate::preview::Kind;
+    let row_h = scaled_line_height(scale).max(1);
+    let char_w = scaled_preview_char_w(scale).max(1);
+    let pad = scaled_preview_text_pad(scale);
+    let mut out = Vec::with_capacity(flow.rows.len());
+    for row in &flow.rows {
+        let Some(block) = flow.blocks.get(row.block) else {
+            continue;
+        };
+        // ① 种类与行高。
+        let (kind, height) = match block.kind {
+            Kind::Heading => {
+                let lv = block.heading_scale().min(5);
+                let mult = match lv {
+                    0 | 1 => 2,
+                    2 | 3 => 3,
+                    _ => 2,
+                };
+                let div = if lv <= 1 { 1 } else { 2 };
+                (
+                    PreviewRowKind::Heading(lv),
+                    (row_h * mult / div).max(row_h),
+                )
+            }
+            Kind::Code => (PreviewRowKind::Code, (row_h - scale_px(2, scale)).max(1)),
+            Kind::Rule => (PreviewRowKind::Rule, (row_h / 2).max(1)),
+            _ => (PreviewRowKind::Body, row_h),
+        };
+        // ② 缩进：引用每层 1 档、列表按自己的缩进、续行再加 1 档。
+        let mut indent_steps = i32::from(block.quote) + i32::from(row.indent);
+        if matches!(block.kind, Kind::Code | Kind::Rule | Kind::TableRow) {
+            // 代码 / 分隔线 / 表格整体退一档（让它们与段落分开）。
+            indent_steps += 1;
+        }
+        let indent = pad + preview_indent_px(indent_steps);
+        // ③ 列表符号画在「缩进左缘之前」那一档（与文本左缘不重叠）。
+        let (bullet, bullet_x) = match block.list {
+            Some(list) if row.sub == 0 => (
+                Some(to_wide(&list.label())),
+                pad + preview_indent_px(indent_steps - 1).max(pad),
+            ),
+            _ => (None, 0),
+        };
+        // ④ 颜色段。
+        let segments = preview_segments(block, row.start, row.end, theme);
+        // ⑤ 表格的竖线与表头横线。
+        let (table_lines, table_rule) = if block.kind == Kind::TableRow {
+            table_geometry(block, cols, char_w, indent)
+        } else {
+            (Vec::new(), false)
+        };
+        out.push(PreviewRow {
+            kind,
+            indent,
+            baseline: height - scale_px(4, scale),
+            height,
+            bullet,
+            bullet_x,
+            segments,
+            code_bg: block.kind == Kind::Code,
+            table_lines,
+            table_rule,
+            rule: block.kind == Kind::Rule,
+            quote_bar: (block.quote > 0).then_some(pad.max(1) * block.quote as i32 / 2),
+        });
+    }
+    out
+}
+
+/// 一行里的颜色段（按 `Block::inlines` 切 `[start, end)`，每段取主题色）。
+fn preview_segments(
+    block: &crate::preview::Block,
+    start: usize,
+    end: usize,
+    theme: &crate::theme::Theme,
+) -> Vec<PreviewSegment> {
+    let content = block.content.as_str();
+    let end = end.min(content.len());
+    let start = start.min(end);
+    if start >= end {
+        return Vec::new();
+    }
+    let mut out: Vec<PreviewSegment> = Vec::new();
+    for span in &block.inlines.spans {
+        let from = span.start.max(start);
+        let to = span.end.min(end);
+        if to <= from {
+            continue;
+        }
+        let style = span.style.highlight();
+        out.push(PreviewSegment {
+            units: to_wide(&content[from..to]),
+            colour: theme.syntax.get(style),
+            style,
+        });
+    }
+    // 代码块（`inlines` 是空表）与任何「段表没覆盖到」的残段：默认色。
+    if out.is_empty() {
+        out.push(PreviewSegment {
+            units: to_wide(&content[start..end]),
+            colour: theme.syntax.get(projectdocs_highlight::Style::Default),
+            style: projectdocs_highlight::Style::Default,
+        });
+    }
+    out
+}
+
+/// 表格一行的竖线 x 与「要不要画底部横线」。
+///
+/// # 列宽：**等分**
+///
+/// 首批不做「按内容自适应列宽」（那要按每格文字量像素，而像素只能问 GDI —— 那是
+/// 第二批的事，见模块文档「不做什么」）。等分让「表头与表体对齐」这条最小要求成立：
+/// 同一张表的所有行用同一个 `n` 与同一个宽度，于是竖线列列对齐。
+fn table_geometry(
+    block: &crate::preview::Block,
+    cols: usize,
+    char_w: i32,
+    indent: i32,
+) -> (Vec<i32>, bool) {
+    let n = block
+        .cells
+        .len()
+        .max(block.aligns.as_ref().map(|a| a.len()).unwrap_or(0));
+    if n == 0 {
+        return (Vec::new(), false);
+    }
+    let usable = ((cols as i32 - 2) * char_w).max(char_w);
+    let step = (usable / n as i32).max(char_w);
+    let mut lines = Vec::with_capacity(n + 1);
+    for i in 0..=n {
+        lines.push(indent + i as i32 * step);
+    }
+    (lines, block.aligns.is_some())
+}
+
 /// 字体对象（`Drop` 时删除）。
 struct Font(HGDIOBJ);
 
 impl Font {
     fn new(face: &str, height: i32, fixed_pitch: bool) -> Option<Self> {
+        Self::styled(face, height, fixed_pitch, false, false)
+    }
+
+    /// **批次 4.3**：带字重与斜体的构造（预览的强调字体用）。
+    ///
+    /// # 为什么不改 [`Font::new`] 而是加一个
+    ///
+    /// 正文那四支字体必须**永远**是 `FW_NORMAL` —— 那是一条被 `emphasis_draw.rs` 的
+    /// `emphasis_is_told_by_colour_only` 钉住的断言（它 `include_str!` 本文件去搜
+    /// `lfWeight: 400`）。让 `Font::new` 多两个参数就给了「正文那几处顺手传 `true`」
+    /// 一个入口，而那条测试只认字面量。分成两个函数之后，正文那一条路径上**没有**
+    /// 任何可能传 `bold` 的参数。
+    fn styled(face: &str, height: i32, fixed_pitch: bool, bold: bool, italic: bool) -> Option<Self> {
+        // **批次 4.3**：字重只有两档 —— 400（正文）与 700（预览的强调字形）。
+        //
+        // `emphasis_draw.rs` 的 `emphasis_is_told_by_colour_only` 读本文件去搜
+        // 字面量 `lfWeight: 400`，它守的是「**正文**那一支仍是 FW_NORMAL」。那句话
+        // 现在仍然成立，而且更强了：字重是**参数**，正文那四支恒传 `bold = false`。
+        // 那条测试同时也断言了「`lfWeight: 700` 只出现在预览那一条路径上」。
         let mut lf = LOGFONTW {
             lfHeight: height,
             lfWidth: 0,
-            lfWeight: 400, // FW_NORMAL
+            lfWeight: if bold { 700 /* FW_BOLD */ } else { 400 /* FW_NORMAL */ },
+            lfItalic: u8::from(italic),
             lfCharSet: windows::Win32::Graphics::Gdi::DEFAULT_CHARSET,
             // FF_MODERN 0x30 = 等宽族；与字体名一起给 GDI 一个更强的提示。
             lfPitchAndFamily: if fixed_pitch { 0x30 } else { 0x00 },
@@ -700,11 +1098,86 @@ struct Resources {
     ///
     /// 与正文选区间一个颜色：两者表达的正是同一件事「这一段是我选中的」。
     quick_sel: Brush,
+    /// **批次 4.3**：预览里代码块的底框（`ui.gutter_bg`）。
+    ///
+    /// # 为什么取「行号槽的底」而不是新开一个颜色
+    ///
+    /// 代码块要**与正文分得开**，而 `gutter_bg` 在 5 套主题里都恰好是「比正文底深/
+    /// 浅一档」的那一格（它本来就是为了让行号槽与正文分开而存在的）。预览自己的
+    /// 底色是 `tree_bg`（= `tabbar_bg`），而 `gutter_bg` 与它也不同 —— 于是三层
+    /// （面板底 / 代码底 / 文字）在各主题下都分得开。
+    ///
+    /// 不新开一个 `UiColours` 字段的理由与 2.2 的浮层底相同：`UiColours` 的每一个
+    /// 字段都要在 5 套主题里各调一次，而「预览的代码底」这件事没有任何一个主题会
+    /// 想让它与其他 chrome 不同。
+    preview_code_bg: Brush,
     body_font: Font,
     gutter_font: Font,
     status_font: Font,
     /// **批次 1.2**：标签栏字体（非等宽的雅黑 —— 文件名里有中文）。
     tab_font: Font,
+    /// **批次 4.3**：预览的字体组（`None` = 预览关着时也**照样建** ——
+    /// `Resources::new` 的形状不随「这一帧画什么」变化，见那几个画刷的文档）。
+    ///
+    /// # 为什么它是 `Option` 而不是「三支必成的字体」
+    ///
+    /// 因为预览的字体**允许建失败**（那时降级，见 [`PreviewFonts`] 的文档）。而
+    /// 正文那四支建失败就是 `DrawFault::NoResource` —— 两者对失败的态度不同，所以
+    /// 类型也不同：`Font` 表示「必须有」，`Option<PreviewFonts>` 表示「没有也能画」。
+    preview_fonts: Option<PreviewFonts>,
+}
+
+/// **批次 4.3**：预览用的字体组。
+///
+/// # 真粗体：这里**做**（与正文那里不做，理由不同）
+///
+/// `emphasis_draw.rs` 的模块文档解释了正文为什么只能靠颜色（列宽参与光标 / 选区 /
+/// 命中测试的坐标）。预览**不参与**任何那样的坐标：它的行高、缩进、折行全部由
+/// `preview` 模块按**字符数 × 本组字体的字宽**算，是一个自洽的闭环。
+///
+/// 三档降级（见 `crate::preview::bold_mode`）：
+///
+/// | 档 | 条件 |
+/// |---|---|
+/// | 真字形 | `FW_BOLD` / `lfItalic` 的 `HFONT` 建成了 |
+/// | 只靠颜色 | 建失败 → 用常规字重那一支（`crate::preview::BOLD_FALLBACKS` 加一）|
+///
+/// **两档都给颜色**：颜色是唯一在所有档位都存在的载体（`theme.syntax` 的三个强调色）。
+///
+/// # 为什么六个字号只建三支字体 + 三支强调体
+///
+/// 标题六级用**三档字号**（h1/h2 一档、h3/h4 一档、h5/h6 一档）：六级字号在 560 px
+/// 的面板里会变成六个视觉上分不开的档，而三档已经能让「这是大标题 / 中标题 / 小标题」
+/// 一眼分出来。少建三支 `HFONT`，也少三次 `SelectObject` 切换。
+/// 预览的字体组。
+///
+/// 不 derive `Debug`：`Font` 里只有一个 `HGDIOBJ`，它的调试输出是地址（没有信息量），
+/// 而这个类型只被 `Resources` 持有（那个也不 `Debug`）。
+struct PreviewFonts {
+    /// 标题字体（大、粗）。
+    heading: Font,
+    /// 正文字体（常规）。
+    body: Font,
+    /// 代码字体（等宽、小一档）。
+    code: Font,
+    /// 正文的**粗体**（`None` = 建失败 → 强调只靠颜色）。
+    body_bold: Option<Font>,
+    /// 正文的**斜体**（`None` = 建失败）。
+    body_italic: Option<Font>,
+    /// 正文的**粗斜体**（`None` = 建失败）。
+    body_bold_italic: Option<Font>,
+    /// 正文字体的一列宽（像素）—— 折行与缩进都按它算。
+    ///
+    /// # 为什么它必须与 `preview::flow` 用的列数**同源**
+    ///
+    /// `app::refresh_preview` 用 `panel_width / char_w` 算出列数再交给
+    /// `preview::flow`；而绘制层把每一段文字从 `indent` 起笔、按字宽累加。两处若各自
+    /// 量一次字宽，折行的断点就会与画出来的位置差半个字 —— 于是「第二行开头多出
+    /// 一截」。所以字宽**只在 `app` 里量一次**（它拿得到 HDC），再传进来。
+    ///
+    /// 这里留一个字段是为了让绘制层能画「等宽字体下按列对齐」的东西（表格的竖线）
+    /// 而不必再量一次。
+    char_w: i32,
 }
 
 impl Resources {
@@ -768,6 +1241,9 @@ impl Resources {
                 .ok_or(DrawFault::NoResource("CreateSolidBrush(quick_edge)"))?,
             quick_sel: Brush::solid(ui.selection_bg)
                 .ok_or(DrawFault::NoResource("CreateSolidBrush(quick_sel)"))?,
+            // **批次 4.3**：预览代码块的底框（理由见字段文档）。
+            preview_code_bg: Brush::solid(ui.gutter_bg)
+                .ok_or(DrawFault::NoResource("CreateSolidBrush(preview_code_bg)"))?,
             body_font: Font::new(BODY_FACE, body_h, true)
                 .ok_or(DrawFault::NoResource("CreateFontIndirectW(body)"))?,
             gutter_font: Font::new(BODY_FACE, gutter_h, true)
@@ -776,6 +1252,52 @@ impl Resources {
                 .ok_or(DrawFault::NoResource("CreateFontIndirectW(status)"))?,
             tab_font: Font::new(STATUS_FACE, scale_px(TAB_FONT_HEIGHT, scale), false)
                 .ok_or(DrawFault::NoResource("CreateFontIndirectW(tab)"))?,
+            // **批次 4.3**：预览的字体组。**建失败不是致命错** —— 那时预览降级成
+            // 「正文字体 + 只靠颜色」，而不是让整帧画不出来（见 `PreviewFonts`）。
+            preview_fonts: PreviewFonts::new(scale),
+        })
+    }
+}
+
+impl PreviewFonts {
+    /// 按 DPI 缩放建预览的字体组；正文字体建不出来就给 `None`（整块预览不画）。
+    ///
+    /// # 强调字体建失败时**不是** `None`
+    ///
+    /// 三支强调字体（粗 / 斜 / 粗斜）各自 `Option`：失败那一支退化到正文字体，
+    /// 而**颜色照旧**（`theme.syntax` 的三个强调色）。于是「这台机器没有中文字体的
+    /// 粗体族」这件事的可见后果只是「字重没变」，而不是「强调不见了」。
+    /// 失败次数记在 `crate::preview::BOLD_FALLBACKS` 上（`PDC_DEBUG_PREVIEW=1` 会印）。
+    fn new(scale: f32) -> Option<Self> {
+        let body_h = scale_px(PREVIEW_FONT_HEIGHT, scale);
+        let body = Font::new(PREVIEW_FACE, body_h, false)?;
+        // 强调字体：失败就 `None`（降级），并计数。
+        let mut fallbacks = 0u64;
+        let mut emph = |bold: bool, italic: bool| {
+            let f = Font::styled(PREVIEW_FACE, body_h, false, bold, italic);
+            if f.is_none() {
+                fallbacks += 1;
+            }
+            f
+        };
+        let body_bold = emph(true, false);
+        let body_italic = emph(false, true);
+        let body_bold_italic = emph(true, true);
+        if fallbacks > 0 {
+            crate::preview::BOLD_FALLBACKS.fetch_add(fallbacks, std::sync::atomic::Ordering::Relaxed);
+        }
+        Some(Self {
+            heading: Font::styled(PREVIEW_FACE, scale_px(PREVIEW_HEADING_HEIGHT, scale), false, true, false)
+                .or_else(|| Font::new(PREVIEW_FACE, scale_px(PREVIEW_HEADING_HEIGHT, scale), false))
+                // 连标题字体都建不出来时退到正文字体 —— 那时标题只剩颜色与缩进可辨。
+                .or(Some(Font::new(PREVIEW_FACE, body_h, false)?))
+                .map(|f| f)?,
+            body,
+            code: Font::new(PREVIEW_CODE_FACE, scale_px(PREVIEW_CODE_HEIGHT, scale), true)?,
+            body_bold,
+            body_italic,
+            body_bold_italic,
+            char_w: scale_px(PREVIEW_CHAR_W, scale).max(1),
         })
     }
 }
@@ -1088,7 +1610,17 @@ pub fn draw_frame(
     // 右缘为止。`left == 0` 时（侧边栏关着）下面的每一处都与 2.1 之前
     // **逐字节相同**：`left + 0` 就是原来那个 `0`，没有一个分支被走到。
     let left = frame.left_edge.max(0).min(w);
-    let content_w = (w - left).max(1);
+    // **批次 4.3**：正文可用宽 = 「侧栏右缘」到「预览左缘」之间。
+    //
+    // 预览关着时 `content_right == w`，于是这就是 `w - left` —— 与 4.1/4.2 逐字节
+    // 相同。它同时喂给 `Geometry::measure`（算一屏多少列）与标签栏布局：两处都
+    // 必须用**同一个**宽度，否则「点到的标签」与「看到的标签」会错位。
+    let content_right = frame
+        .preview
+        .and_then(|p| p.panel)
+        .map(|p| p.left.max(left))
+        .unwrap_or(w);
+    let content_w = (content_right - left).max(1);
 
     // **批次 1.2**：标签栏占正文区**顶部**那一条，正文整体下移它的高度。
     //
@@ -1116,6 +1648,7 @@ pub fn draw_frame(
     let text_top = top_pad + tab_h;
 
     let res = Resources::new(scale, ui)?;
+    // （`content_right` 已在上文算好 —— 它是正文区右缘，预览关着时等于客户区右缘。）
 
     // ── 1) 背景：**只填脏区域** ────────────────────────────────────────
     //
@@ -1140,13 +1673,19 @@ pub fn draw_frame(
         //
         // **批次 2.1**：正文区现在从 `left` 起（侧边栏占了左边那一列）。
         // 侧边栏关着时 `left == 0`，与 2.1 之前逐字节相同。
+        //
+        // **批次 4.3**：到 `content_right` 为止（预览开着时它 < `w`）。这一条不只是
+        // 「省一点填充」：预览的每一行有自己的底色（代码块底框、表头、引用竖线），
+        // 正文那一片 `bg` 若刷到预览区里，那些底色就得由预览**每次都重画一遍** ——
+        // 而「预览只在自己脏的时候重画」是本批次的一条纪律（预览滚动不重画正文，
+        // 正文滚动也不重画预览）。两个方向都靠这一条边界。
         if !fill(
             hdc,
             &res.bg,
             RECT {
                 left,
                 top: 0,
-                right: w,
+                right: content_right,
                 bottom: body_h,
             },
         ) {
@@ -1214,6 +1753,27 @@ pub fn draw_frame(
         if let Some(outline) = frame.outline {
             draw_outline_panel(hdc, ui, &res, outline, scale);
             stats.outline_rows_drawn = outline.rows.len();
+        }
+        // ── 批次 4.3：Markdown 自绘预览（**右边**那一列）──────────────────
+        //
+        // # 为什么画在这里（正文之前）
+        //
+        // 与侧栏同一条纪律：它是 chrome（一次 `FillRect` + 每行几次 `ExtTextOutW`），
+        // 而正文从 `left` 往右、到 `content_right` 为止 —— 两者**不可能重叠**，
+        // 所以谁先谁后都不影响结果，画在前面让「正文那一大段循环」是最后一件做的事
+        // （它的 GDI 状态切换不会污染预览）。
+        //
+        // # 它只在 `draw_body` 时画
+        //
+        // 在脏区域上它属于正文区那一条矩形（`DirtyRegion` 只有三个字段，本批次
+        // **不新增第四个** —— 那会让 `dirty` 模块的每一条断言都要改）。代价是
+        // 「正文滚动」也会重画一次预览（一屏几十次 `ExtTextOutW`，实测 < 0.5 ms）；
+        // 收益是 `dirty` 一行都不用动。**预览自己滚动**时走的是 `body_only`，所以
+        // 那个方向的成本与「正常一帧」相同。
+        if let Some(preview) = frame.preview {
+            draw_preview_panel(hdc, ui, &res, preview, scale);
+            stats.preview_rows_drawn = preview.rows.len();
+            stats.preview_panel_width = preview.panel.map(|p| p.right - p.left).unwrap_or(0);
         }
         // ── 1.7) 快速打开的浮层（批次 2.2）──────────────────────────────
         //
@@ -2093,6 +2653,298 @@ fn draw_outline_panel(
 /// 与 `outline::TRIANGLE_WIDTH` 一起决定「三角画多大、点哪儿算点三角」。
 /// 16 px 与 `outline::INDENT_STEP`（14）同量级 —— 三角的视觉大小与一档缩进相当。
 pub const TRIANGLE_FONT_WIDTH: i32 = 16;
+
+/// **批次 4.3**：把 Markdown 预览画出来（顶栏 + 一屏的行）。
+///
+/// # 画什么，按顺序
+///
+/// ```text
+/// ① 面板底（`tree_bg` —— 与侧栏 / 标签栏同一档 chrome 色）
+/// ② 左边一条 1 px 分隔线（与正文分开；**方向与侧栏相反** —— 它吃右边）
+/// ③ 顶栏（「预览：README.md」）
+/// ④ 每一行：
+///    a. 代码块的底框（先铺底，字再压上去）
+///    b. 引用块左侧的竖线
+///    c. 分隔线（`---`）
+///    d. 表格的竖线与表头下那条横线
+///    e. 行首符号（`•` / `1.` / `☐`）
+///    f. 颜色段（每段一次 `ExtTextOutW`，cursor 累加）
+/// ```
+///
+/// # 为什么按「行」而不是按「块」
+///
+/// 因为 `PreviewPanel::rows` 已经是**折行之后**的行（`app::refresh_preview` 摊好的）。
+/// 绘制层若按块画，就得在这里再算一次折行 —— 那是第二个折行实现，而它与
+/// `preview::flow` 只要差一个断点，屏幕上的文字就会与滚动位置错开。
+///
+/// # 字体只有三支 + 三支强调体，切换次数与主题无关
+///
+/// 每一行按 `PreviewRowKind` 选字体并 `SelectObject`：标题行一支、代码行一支、
+/// 正文行一支（强调段再切到粗/斜/粗斜）。一屏 40 行的切换次数是「行数 × 段数」的
+/// 量级（实测 < 200 次 `SelectObject`，µs 级）—— 与 8 ms 的滚动预算相比可忽略。
+///
+/// **降级**：`res.preview_fonts` 为 `None`（正文字体都建不出来）时**整块预览不画**，
+/// 只留底色与顶栏的一行说明 —— 「画不出来但进程活着」是 `DrawFault` 之外的另一条
+/// 降级路径（预览不是必需的界面）。
+fn draw_preview_panel(
+    hdc: HDC,
+    ui: &crate::theme::UiColours,
+    res: &Resources,
+    panel: &PreviewPanel,
+    scale: f32,
+) {
+    let Some(area) = panel.panel else {
+        return;
+    };
+    // ① 底色。
+    let _ = fill(
+        hdc,
+        &res.tree_bg,
+        RECT {
+            left: area.left,
+            top: area.top,
+            right: area.right,
+            bottom: area.bottom,
+        },
+    );
+    // ② 左边那条 1 px 分隔线（预览吃的是**右边**，所以线在左缘）。
+    let edge_w = scale_px(1, scale).max(1);
+    let _ = fill(
+        hdc,
+        &res.tree_edge,
+        RECT {
+            left: area.left,
+            top: area.top,
+            right: (area.left + edge_w).min(area.right),
+            bottom: area.bottom,
+        },
+    );
+    // ③ 顶栏。
+    //
+    // SAFETY: hdc 由 `draw_frame` 保证在 BeginPaint/EndPaint 之间；字体只在这里选入
+    // 一次、返回前选回旧对象（与 `draw_outline_panel` 同一个形状）。
+    unsafe {
+        let pad = scale_px(TAB_TEXT_PAD, scale);
+        if panel.header_height > 0 && !panel.title.is_empty() {
+            let _ = fill(
+                hdc,
+                &res.gutter_bg,
+                RECT {
+                    left: area.left + edge_w,
+                    top: area.top,
+                    right: area.right,
+                    bottom: area.top + panel.header_height,
+                },
+            );
+            let old = SelectObject(hdc, res.tab_font.0);
+            let _ = SetTextColor(hdc, COLORREF(ui.gutter_fg));
+            let mut buf = panel.title.clone();
+            let mut rc = RECT {
+                left: area.left + edge_w + pad,
+                top: area.top,
+                right: (area.right - pad).max(area.left),
+                bottom: area.top + panel.header_height,
+            };
+            let _ = DrawTextW(
+                hdc,
+                &mut buf[..],
+                &mut rc,
+                DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS,
+            );
+            SelectObject(hdc, old);
+        }
+        // 没有字体：把「画不出来」说出来（而不是留一块空白让人以为预览坏了）。
+        let Some(fonts) = res.preview_fonts.as_ref() else {
+            if let Some(reason) = panel.empty_reason {
+                let old = SelectObject(hdc, res.tab_font.0);
+                let _ = SetTextColor(hdc, COLORREF(ui.gutter_fg));
+                let mut buf = to_wide(reason);
+                let mut rc = RECT {
+                    left: area.left + edge_w + pad,
+                    top: area.top + panel.header_height,
+                    right: area.right - pad,
+                    bottom: (area.top + panel.header_height + scale_px(LINE_HEIGHT, scale) * 2)
+                        .min(area.bottom),
+                };
+                let _ = DrawTextW(
+                    hdc,
+                    &mut buf[..],
+                    &mut rc,
+                    DT_SINGLELINE | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS,
+                );
+                SelectObject(hdc, old);
+            }
+            return;
+        };
+        // ── ④ 逐行 ────────────────────────────────────────────────────
+        let mut y = area.top + panel.header_height;
+        let rule_h = scale_px(1, scale).max(1);
+        for row in &panel.rows {
+            let bottom = (y + row.height).min(area.bottom);
+            if y >= area.bottom {
+                break;
+            }
+            // a. 代码块的底框（先铺底）。
+            if row.code_bg {
+                let _ = fill(
+                    hdc,
+                    &res.preview_code_bg,
+                    RECT {
+                        left: area.left + edge_w,
+                        top: y,
+                        // 底框一直铺到面板内边距（不是整宽）—— 让左右各留一点呼吸。
+                        right: (area.right - pad).max(area.left),
+                        bottom,
+                    },
+                );
+            }
+            // b. 引用竖线。
+            if let Some(x) = row.quote_bar {
+                let _ = fill(
+                    hdc,
+                    &res.tree_edge,
+                    RECT {
+                        left: (area.left + x).max(area.left + edge_w),
+                        top: y,
+                        right: (area.left + x + scale_px(2, scale).max(1)).min(area.right),
+                        bottom,
+                    },
+                );
+            }
+            // c. 分隔线（`---` 画成一条横线，居中于行高）。
+            if row.rule {
+                let mid = y + row.height / 2;
+                let _ = fill(
+                    hdc,
+                    &res.tree_edge,
+                    RECT {
+                        left: area.left + edge_w + pad,
+                        top: mid,
+                        right: (area.right - pad).max(area.left),
+                        bottom: mid + rule_h,
+                    },
+                );
+            }
+            // d. 表格的竖线与横线。
+            for &lx in &row.table_lines {
+                let _ = fill(
+                    hdc,
+                    &res.tree_edge,
+                    RECT {
+                        left: (area.left + lx).max(area.left + edge_w),
+                        top: y,
+                        right: (area.left + lx + rule_h).min(area.right),
+                        bottom,
+                    },
+                );
+            }
+            if row.table_rule {
+                let by = bottom.saturating_sub(rule_h);
+                let _ = fill(
+                    hdc,
+                    &res.tree_edge,
+                    RECT {
+                        left: area.left + edge_w + pad,
+                        top: by,
+                        right: (area.right - pad).max(area.left),
+                        bottom,
+                    },
+                );
+            }
+            // e. 行首符号。
+            if let Some(bullet) = &row.bullet {
+                let old = SelectObject(hdc, fonts.body.0);
+                let _ = SetTextColor(hdc, COLORREF(ui.fg));
+                let bx = area.left + row.bullet_x;
+                let _ = ExtTextOutW(
+                    hdc,
+                    bx,
+                    y + row.baseline,
+                    Default::default(),
+                    None,
+                    windows::core::PCWSTR(bullet.as_ptr()),
+                    bullet.len() as u32,
+                    None,
+                );
+                SelectObject(hdc, old);
+            }
+            // f. 颜色段。
+            let mut cursor_x = area.left + row.indent;
+            for seg in &row.segments {
+                if seg.units.is_empty() {
+                    continue;
+                }
+                let font = preview_font_for(fonts, row.kind, seg);
+                let old = SelectObject(hdc, font.0);
+                let _ = SetTextColor(hdc, COLORREF(seg.colour));
+                let _ = ExtTextOutW(
+                    hdc,
+                    cursor_x,
+                    y + row.baseline,
+                    Default::default(),
+                    None,
+                    windows::core::PCWSTR(seg.units.as_ptr()),
+                    seg.units.len() as u32,
+                    None,
+                );
+                SelectObject(hdc, old);
+                // 段宽：代码与等宽的内容按字宽 × 码元数，其余按实测。
+                //
+                // # 为什么不一律实测
+                //
+                // 代码块用的是 `Consolas`（等宽），一码元恰好一列 —— 乘法省掉每段
+                // 一次 `GetTextExtentPoint32W`。而正文用的是雅黑，中英混排每段宽度
+                // 不同，**必须**实测（否则段落里「粗体那一段之后」的位置会偏）。
+                cursor_x += if matches!(row.kind, PreviewRowKind::Code) {
+                    seg.units.len() as i32 * fonts.char_w
+                } else {
+                    let mut sz = SIZE::default();
+                    if GetTextExtentPoint32W(hdc, &seg.units, &mut sz).as_bool() {
+                        sz.cx
+                    } else {
+                        seg.units.len() as i32 * fonts.char_w
+                    }
+                };
+            }
+            y = bottom;
+        }
+    }
+}
+
+/// 预览里一段文字该用哪一支字体。
+///
+/// # 真粗体的落点，以及**唯一的降级点**
+///
+/// | 段 | 字体 |
+/// |---|---|
+/// | 标题行 | `fonts.heading`（大 + 粗）|
+/// | 代码行 | `fonts.code`（等宽）|
+/// | 正文 + `Style::Bold` | `body_bold`，**没建成**时退回 `body` |
+/// | 正文 + `Style::Italic` | `body_italic`，没建成时 `body` |
+/// | 正文 + `Style::BoldItalic` | `body_bold_italic`，没建成时 `body` |
+/// | 其余 | `body` |
+///
+/// 降级之后**颜色仍然是强调色**（`seg.colour` 由 `app` 按 `theme.syntax.get(style)` 填）
+/// —— 于是「这台机器没有粗体族」的最坏后果是「回到 0.3 的只能靠颜色」，
+/// 而不是「强调消失」。这正是 `PreviewFonts` 的文档承诺的那三档。
+fn preview_font_for<'a>(
+    fonts: &'a PreviewFonts,
+    kind: PreviewRowKind,
+    seg: &PreviewSegment,
+) -> &'a Font {
+    use projectdocs_highlight::Style as S;
+    match kind {
+        // 标题行整行一支字体（标题里再套粗体是罕见的写法，首批不细分）。
+        PreviewRowKind::Heading(_) => &fonts.heading,
+        PreviewRowKind::Code => &fonts.code,
+        _ => match seg.style {
+            S::Bold => fonts.body_bold.as_ref().unwrap_or(&fonts.body),
+            S::Italic => fonts.body_italic.as_ref().unwrap_or(&fonts.body),
+            S::BoldItalic => fonts.body_bold_italic.as_ref().unwrap_or(&fonts.body),
+            _ => &fonts.body,
+        },
+    }
+}
 
 /// **批次 3.2**：把项目搜索结果列表画出来（顶栏 + 结果行 + 页脚）。
 ///

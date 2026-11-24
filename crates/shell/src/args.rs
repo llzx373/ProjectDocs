@@ -198,6 +198,18 @@ pub struct ParsedArgs {
     /// `outline::reads()`（与 `--tree-probe` 的 `fs_reads_before` 同一个用途：
     /// 自证这条探测没有污染计数）。
     pub outline_probe: bool,
+    /// **批次 4.3**：--preview-probe <文件>（隐藏）—— 量「滚一屏预览读了几个字节」，
+    /// 不开窗口。
+    ///
+    /// # 它回答的是 PLAN §6 给 4.3 的第二条验收
+    ///
+    /// 「大文档滚动不吃全文」。无屏幕环境下没法「按 `Ctrl+Shift+V` 再滚滚轮」，所以
+    /// 走一个不建窗口的入口，量的是**生产那条路**：
+    /// `preview::window_from`（回看 + 一屏的块）→ `preview::blocks` → `preview::flow`。
+    ///
+    /// 输出见 [`crate::main::preview_probe`] 的文档。`reads_before` 是任何读之前的
+    /// `preview::reads()`（自证这条探测没有污染计数 —— 与 `--outline-probe` 同一个用途）。
+    pub preview_probe: bool,
     /// `--goto-line <N>`（隐藏）：打开后直接跳到第 N 行（1 基）。
     ///
     /// 它走的**就是 `Ctrl+G` 那条路径**（`ScrollRequest::ToLine`），所以截图验收与
@@ -260,6 +272,7 @@ impl ParsedArgs {
             cancel_after_ms: None,
             open_sidebar: false,
             outline_probe: false,
+            preview_probe: false,
             goto_line: None,
             goto_end: false,
             tier: None,
@@ -324,6 +337,7 @@ where
     let mut cancel_after_ms: Option<u64> = None;
     let mut open_sidebar = false;
     let mut outline_probe = false;
+    let mut preview_probe = false;
     let mut goto_line = None;
     let mut goto_end = false;
     let mut tier = None;
@@ -388,6 +402,8 @@ where
             "--open-sidebar" => open_sidebar = true,
             // **批次 4.1**：读 + 解析 + 建行的实测（见 `ParsedArgs::outline_probe`）。
             "--outline-probe" => outline_probe = true,
+            // **批次 4.3**：滚一屏预览的读量实测（见 ParsedArgs::preview_probe）。
+            "--preview-probe" => preview_probe = true,
             // R5 的截图验收用：等价于打开后按 Ctrl+G 输入 N 再回车。
             "--goto-end" => goto_end = true,
             // R8：机器可读输出（SPEC §9.2 / FR-7.4）。
@@ -465,6 +481,7 @@ where
         parsed.cancel_after_ms = cancel_after_ms;
         parsed.open_sidebar = open_sidebar;
         parsed.outline_probe = outline_probe;
+        parsed.preview_probe = preview_probe;
         parsed.goto_line = goto_line;
         parsed.goto_end = goto_end;
         parsed.tier = tier;
@@ -500,6 +517,7 @@ where
             runs,
             open_sidebar,
             outline_probe,
+            preview_probe,
             cancel_after_ms,
             goto_line,
             goto_end,
@@ -527,6 +545,7 @@ where
         parsed.cancel_after_ms = cancel_after_ms;
         parsed.open_sidebar = open_sidebar;
         parsed.outline_probe = outline_probe;
+        parsed.preview_probe = preview_probe;
         parsed.goto_line = goto_line;
         parsed.goto_end = goto_end;
         parsed.tier = tier;
@@ -583,6 +602,7 @@ where
     // 教训与 `filetree` / `chain` 那些计数器同一条：**一个字段有 N 个赋值点**，
     // 而漏掉任何一个的症状都不是「报错」，是「行为悄悄退回默认值」。
     parsed.outline_probe = outline_probe;
+    parsed.preview_probe = preview_probe;
     parsed.goto_line = goto_line;
     parsed.goto_end = goto_end;
     parsed.tier = tier;

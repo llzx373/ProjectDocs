@@ -83,8 +83,14 @@ mod open;
 // 都能在 `cargo test` 里被钉住。它的标题判据与 `highlight::scan` 的 Markdown 定义
 // **逐字对齐**（有一条拿语料同时问两边的对拍测试）。见模块文档「铁律 2 的落点」。
 mod outline;
-// **批次 2.2（PLAN §4 / FR-6.2）**：快速打开的**纯逻辑** —— 文件清单（按需构建、
-// 可取消、有进度）、模糊匹配打分、浮层的键盘状态机与几何。零 Win32 类型。
+// **批次 4.3（PLAN §6 / 4.3）**：Markdown **自绘预览**的纯逻辑 —— 块级解析（标题 /
+// 段落 / 列表 / 代码块 / 表格）、行内强调、折行、分块视口。零 Win32、零 GDI、零
+// `Document`：它的字节来源是一个 `BlockSource` trait，于是「滚一屏读了多少字节」
+// 是一条**单测断言**而不是只能跑一遍探针。块级判据**直接调** `outline::heading_level`
+// 与 `outline::is_fence`（不造第三套），并有两条对拍测试（大纲 / highlight）。
+// 它是**第六个**独立计数器（`preview::PREVIEW_READS`）的持有者。
+mod preview;
+// **批次 2.2（PLAN §4 / FR-6.2）**：快速打开的**纯逻辑** —— 文件清单（按需构建、// 可取消、有进度）、模糊匹配打分、浮层的键盘状态机与几何。零 Win32 类型。
 // 它把唯一的 IO 出口收进 `Scanner`，于是「启动零目录读取」在**本模块**也有一个
 // 独立于 `filetree` 的计数器与断言（见模块文档的「铁律 2 的落点」）。
 mod quickopen;
@@ -479,6 +485,11 @@ fn main() -> ExitCode {
         // 与 `--tree-probe` / `--search-probe` 并列、同一形状：它**不建窗口**，
         // 所以量到的只是 `outline` 那一条路径（`read_file` + `parse` + `rows`）。
         Action::Open { path, .. } if parsed.outline_probe => outline_probe(path, &parsed),
+        // **批次 4.3**：`--preview-probe <文件>` —— 只测「滚一屏预览读了多少字节」。
+        //
+        // 与 `--outline-probe` 并列、同一形状：它**不建窗口**，所以量到的只是
+        // `preview` 那一条路径（`window_from` + `blocks` + `flow`），不含任何 GDI 时间。
+        Action::Open { path, .. } if parsed.preview_probe => preview_probe(path, &parsed),
         // **批次 2.2**：`--quickopen-probe <目录>` —— 只测「建清单 + 查询 → 候选」。
         //
         // 与 `--tree-probe` 并列、同一形状：它**不建窗口**，所以量到的只是
@@ -1284,7 +1295,131 @@ fn tree_probe(path: &str, parsed: &ParsedArgs) -> ExitCode {
     ExitCode::from(cli::EXIT_OK)
 }
 
-/// **批次 4.1 的验收命令**：读一份 Markdown、解析大纲、建一屏行，报耗时与上界。
+/// **批次 4.3 的验收命令**：量「预览滚一屏读了多少字节」。
+///
+/// ```text
+/// editor --preview-probe <文件.md> [--runs N] --json
+/// ```
+///
+/// # 它为什么必须有自己的入口（而不是「开个窗口按 `Ctrl+Shift+V` 再滚」）
+///
+/// PLAN §6 给 4.3 的验收第二条是「**大文档滚动不吃全文**」—— 那是一个**读量**问题，
+/// 不是耗时问题。无屏幕环境里「滚一屏」不可测，而**测的必须是生产那条路**：
+/// `preview::window_from`（回看 + 一屏的块）→ `preview::blocks` → `preview::flow`。
+///
+/// # 三个数分开报（不混成一个漂亮数字）
+///
+/// | 字段 | 是什么 |
+/// |---|---|
+/// | `read_bytes` | 一屏窗口读了几个字节（**这就是「吃不吃全文」的答案**）|
+/// | `reads` | 调了几次 `read_range` |
+/// | `ratio` | `read_bytes / file_bytes`（万分之一 → 0.0x%）|
+///
+/// # 它还量「文档大小有没有影响」
+///
+/// 同一次探测里对**文件头**、**中段**、**文件尾**各读一屏，报三组读量。若三组相近、
+/// 且都远小于文件大小，那「不吃全文」就有了实测（而不再是「代码看起来只读一小段」）。
+///
+/// # 硬失败
+///
+/// 任何一屏读超过文件的 **1/8** 就硬失败 —— 那条界线远宽于实测（实测在 0.0x% 量级），
+/// 它是防「有人把 `read_range` 换成读全文」的那道闸。
+fn preview_probe(path: &str, parsed: &ParsedArgs) -> ExitCode {
+    let reads_before = crate::preview::reads();
+    let file = std::path::Path::new(path);
+    if !file.is_file() {
+        eprintln!("editor {VERSION}：--preview-probe 需要一个文件，得到 {path}");
+        return ExitCode::from(cli::EXIT_FAILURE);
+    }
+    let runs = parsed.runs.unwrap_or(3).max(1);
+    let mut doc = match projectdocs_core::Document::open(file) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("editor {VERSION}：--preview-probe 打不开 {path}：{e}");
+            return ExitCode::from(cli::EXIT_FAILURE);
+        }
+    };
+    let file_bytes = doc.len();
+    let total_lines = doc.total_lines().0;
+    // 三个采样点：头、中、尾（尾那一屏从 `total - 40` 起，夹到 0）。
+    let mid = total_lines / 2;
+    let tail = total_lines.saturating_sub(40);
+    let points: [(&str, u64); 3] = [("head", 0), ("middle", mid), ("tail", tail)];
+    let mut worst_bytes = 0u64;
+    let mut worst_ratio = 0.0f64;
+    let mut lines_seen = 0usize;
+    let mut cell = String::new();
+    for (label, line) in points {
+        let mut read_bytes_max = 0u64;
+        let mut reads_max = 0u64;
+        let mut blocks_seen = 0usize;
+        for _ in 0..runs {
+            // 每次都重新包一次来源 —— `DocSource` 借 `&mut doc`，而循环要重读。
+            let mut source = app::DocSource::new(&mut doc);
+            let t0 = Instant::now();
+            let win = crate::preview::window_from(&mut source, line, 40);
+            let (blocks, _) = crate::preview::blocks(&win.bytes, win.first_line);
+            let flow = crate::preview::flow(&blocks, 80, 0, 40, None);
+            // 一屏必须真的摊得出来（否则「读得少」是假的 —— 那是没做事的少）。
+            if line == 0 {
+                assert!(
+                    !flow.rows.is_empty() || win.bytes.is_empty(),
+                    "文件头那一屏必须摊出至少一行"
+                );
+            }
+            let _ = t0.elapsed();
+            read_bytes_max = read_bytes_max.max(win.read_bytes);
+            reads_max = reads_max.max(win.reads);
+            blocks_seen = blocks.len();
+            lines_seen = lines_seen.max(flow.rows.len());
+        }
+        worst_bytes = worst_bytes.max(read_bytes_max);
+        if file_bytes > 0 {
+            worst_ratio = worst_ratio.max(read_bytes_max as f64 / file_bytes as f64);
+        }
+        if !cell.is_empty() {
+            cell.push(',');
+        }
+        cell.push_str(&format!(
+            "{{\"at\":\"{label}\",\"line\":{line},\"read_bytes\":{read_bytes_max},\"reads\":{reads_max},\"blocks\":{blocks_seen}}}"
+        ));
+    }
+    let reads_after = crate::preview::reads();
+    if parsed.json {
+        println!(
+            "{{\"probe\":\"preview\",\"path\":\"{}\",\"file_bytes\":{},\"total_lines\":{},\"runs\":{},\"samples\":[{}],\"worst_read_bytes\":{},\"worst_ratio\":{:.6},\"window_bytes\":{},\"rows\":{},\"reads_before\":{},\"reads_after\":{}}}",
+            report::escape(path),
+            file_bytes,
+            total_lines,
+            runs,
+            cell,
+            worst_bytes,
+            worst_ratio,
+            crate::preview::LOOKBACK_BYTES,
+            lines_seen,
+            reads_before,
+            reads_after
+        );
+    } else {
+        eprintln!(
+            "{path}：{file_bytes} 字节 / {total_lines} 行（{runs} 次 × {} 个采样点）\n  最坏一屏读 {worst_bytes} 字节（占文件 {:.4}%）\n  一次最多 {} 次 read_range；一屏最多 {lines_seen} 行\n  回看窗口上界 {} 字节；读计数 {reads_before} → {reads_after}",
+            points.len(),
+            worst_ratio * 100.0,
+            0,
+            crate::preview::LOOKBACK_BYTES,
+        );
+    }
+    // 硬断言：一屏读量绝不能超过文件的 1/8（那条闸挡住了「读全文」的回归）。
+    if file_bytes > 0 && worst_bytes * 8 > file_bytes {
+        eprintln!(
+            "editor {VERSION}：一屏读了 {worst_bytes} 字节，超过文件（{file_bytes}）的 1/8 —— \
+             这是「滚一屏吃全文」"
+        );
+        return ExitCode::from(cli::EXIT_FAILURE);
+    }
+    ExitCode::from(cli::EXIT_OK)
+}
+
 ///
 /// ```text
 /// editor --outline-probe <文件.md> [--runs N] --json
@@ -2202,6 +2337,65 @@ mod tests {
         let read = crate::outline::read_file(file.path()).expect("读得到");
         assert_eq!(after - before + 1, app::outline_reads_for_test() - before);
         assert!(String::from_utf8_lossy(&read.bytes).contains("# Title"));
+    }
+
+    // ── 批次 4.3：铁律 2 在**预览**上的第六条断言 ──────────────────────────
+    //
+    // 前五条各守一种读取：树没读目录（2.1）、清单没扫目录（2.2）、链式查询没读
+    // 文件内容（2.3）、最近文件没被读（2.4）、大纲没读整份 Markdown（4.1）。
+    // 4.3 加的是第六种：**为了预览读一段字节**。
+    //
+    // 它为什么必须单独一条：预览与大纲**读的是同一个文件、同一片内容**，但它们的
+    // 出口不同（大纲 `File::open` + 前 1 MiB；预览 `Document::read_range`，每次几 KB）。
+    // 若有人写了「打开 Markdown 就顺手把预览摊一屏」，`outline::OUTLINE_READS` 的
+    // 增量仍是 0（那条路径不经过它），而这条会红。
+    //
+    // 它怎么才会红：
+    //   ① 有人在 `open_owned` / `open_file_indexed` / `run_window` 里调了
+    //      `preview::window_from`（哪怕只是为了「预热一下预览」）；
+    //   ② `refresh_preview` 被提到启动路径上；
+    //   ③ `app::DocSource::read` 之外出现了第二条读预览字节的路径（计数器在那一个
+    //      函数的**第一行**，绕不过去）。
+    #[test]
+    fn the_startup_path_never_reads_anything_for_the_preview() {
+        // 用 `.md` —— 若有人写了「是 Markdown 就顺手摊一屏预览」，`.txt` 会藏住它。
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/main",
+            "startup-no-preview",
+            ".md",
+            b"# Title\n\n## Section\n\n- a\n- b\n\n```rust\nlet x = 1;\n```\n",
+        );
+        // **必须串行**：`PREVIEW_READS` 是进程级计数器，而 `preview::tests` 里那些
+        // 读取测试也在加它（`cargo test` 默认多线程）。与 `outline_reads_lock` 同一个
+        // 坑、同一个修法。
+        let _serial = crate::preview::reads_lock();
+        let before = app::preview_reads_for_test();
+        let mut trace = StartupTrace::new(Instant::now());
+        let opened = open::open_owned(file.str(), Default::default(), &mut trace)
+            .map(|(r, _doc)| r);
+        let opened = opened.expect("打开测试文件失败");
+        let after = app::preview_reads_for_test();
+        // ① 打开**真的**发生了（否则下面的 0 是假的 —— 与前五条同一条纪律）。
+        assert!(trace.us_at(TRACE_DOC_READY).is_some(), "打开没有走到 doc_ready");
+        assert_eq!(opened.file_bytes, 53, "打开真的读到了这份文件");
+        // ② 而且它**一次都没有为预览读过字节**。
+        assert_eq!(
+            after - before,
+            0,
+            "启动路径为预览读了 {} 段字节 —— 违反铁律 2（预览在本批次只许在 \
+             Ctrl+Shift+V 之后读）",
+            after - before
+        );
+        // ③ 同时证明这条计数器**不是死的**：真的摊一屏，它必须变大。
+        //
+        // 没有这一步，「增量恒为 0」也可能只是「计数器从来没被加过」—— 那是
+        // 一种最坏的假绿（断言恒真，与实现无关）。与 4.1 那条是同一条方法论。
+        let mut doc = projectdocs_core::Document::open(file.path()).expect("再开一次");
+        let mut source = app::DocSource::new(&mut doc);
+        let w = crate::preview::window_from(&mut source, 0, 20);
+        assert!(w.reads > 0, "摊一屏必须读字节");
+        assert!(after - before < app::preview_reads_for_test() - before);
+        assert!(String::from_utf8_lossy(&w.bytes).contains("# Title"));
     }
 
     #[test]

@@ -600,6 +600,35 @@ pub(crate) fn outline_reads_for_test() -> u64 {
     crate::outline::reads()
 }
 
+/// **批次 4.3**：本进程至今为**预览**读了几段字节（`preview::reads`）。
+///
+/// # 为什么它是第六个计数器
+///
+/// | 计数器 | 数的是 | 谁的验收 |
+/// |---|---|---|
+/// | `filetree::fs_reads` | 树读了几个**目录** | 2.1 |
+/// | `quickopen::fs_reads` | 清单扫了几个**目录** | 2.2 |
+/// | `chain::file_reads` | 链式查询读了几个**文件** | 2.3 |
+/// | `recent::RECENT_READS` | 读了几次**最近列表** | 2.4 |
+/// | `outline::OUTLINE_READS` | 大纲读了几次**文件内容** | 4.1 |
+/// | **`preview::PREVIEW_READS`** | 预览读了几**段**字节 | **4.3** |
+///
+/// 合成一个会让「按过 `Ctrl+Shift+O` 之后再断言预览零读取」变成一句假话。
+/// 断言用的一律是**增量**（`cargo test` 并行，别的测试可能刚读过）。
+#[cfg(test)]
+pub(crate) fn preview_reads_for_test() -> u64 {
+    crate::preview::reads()
+}
+
+/// **批次 4.3**：真粗体字体降级了几次（`preview::BOLD_FALLBACKS`）。
+///
+/// 它是「这台机器上看不到真粗体」的**可读的数** —— 见 `view::PreviewFonts` 的三档
+/// 降级表。诊断走 `PDC_DEBUG_PREVIEW=1`。
+#[cfg(test)]
+pub(crate) fn bold_fallbacks_for_test() -> u64 {
+    crate::preview::bold_fallbacks()
+}
+
 /// **批次 2.1**：`--tree-probe` 用的「读一次目录并计时」。
 ///
 /// 它就是 [`crate::filetree::time_expand`] —— 那个函数调的是 `Tree::toggle`
@@ -853,6 +882,18 @@ struct AppState {
     /// 看到的那个矩形。窗口刚被拉高、还没有任何一帧画出来时，「将要排的」与
     /// 「屏幕上显示的」不同 —— 而点击恰恰可能发生在那一刻。
     outline_last_layout: crate::outline::Layout,
+    /// **批次 4.3**：预览的绘制镜像（`None` = 这一帧不画）。
+    ///
+    /// 与 `outline` 完全同一个形状与同一条纪律：`refresh_preview` 是**唯一**的写入点，
+    /// 而它只装**一屏**（`PreviewPanel::rows` 的长度 ≤ 窗口高度）。于是「几千个块的
+    /// 文档」在这一帧也只是 clone 几十行 —— 绘制路径不认识「文档有多大」。
+    preview: Option<view::PreviewPanel>,
+    /// **批次 4.3**：上一帧**真的画出去**的预览几何（滚轮命中读它）。
+    ///
+    /// 与 `outline_last_layout` / `results_last_layout` 同一条理由：用户点的是他眼睛
+    /// 看到的那个矩形。窗口刚被拖宽、还没有任何一帧画出来时，「将要排的」与
+    /// 「屏幕上显示的」不同 —— 而滚轮恰恰可能发生在那一刻。
+    preview_last_layout: crate::preview::Layout,
 }
 
 /// **P7**：搜索条在窗口过程那一侧的形态（只有绘制需要的东西）。
@@ -1059,6 +1100,9 @@ impl AppState {
             // **批次 4.1**：启动时没有大纲面板（与 `WindowRun::outline: None` 同一件事）。
             outline: None,
             outline_last_layout: crate::outline::Layout::default(),
+            // **批次 4.3**：启动时没有预览面板（与 `WindowRun::preview: None` 同一件事）。
+            preview: None,
+            preview_last_layout: crate::preview::Layout::default(),
         }
     }
     /// 把视口的行搬进来（首屏与每次滚动都走这里）。
@@ -1292,10 +1336,71 @@ pub struct WindowRun {
     /// 读大纲文件内容的唯一出口，`outline::OUTLINE_READS` 计数）。可执行的断言见
     /// `main::tests::the_startup_path_never_reads_anything_for_the_outline`。
     pub outline: Option<OutlineState>,
+    /// **批次 4.3（PLAN §6 / 4.3）**：Markdown 自绘预览（`None` = 预览没开）。
+    ///
+    /// # 它占**右边**那一列，所以**不进** `hide_other_sidebars`
+    ///
+    /// 左边那条垂直通道上住着三样东西（文件树 / 结果列表 / 大纲，三选一）。预览锚在
+    /// **客户区右缘**，与它们在像素上不相交 —— 于是「大纲在左、预览在右」是一个
+    /// 合法的组合，加第四样东西进那张互斥表反而是错的（用户会以为两个窗格互斥）。
+    ///
+    /// # 它**只在 `Ctrl+Shift+V` 之后才存在** —— 铁律 2 在预览上的执行点
+    ///
+    /// 与 `tree` / `quick` / `recent` / `results` / `outline` 同一条纪律：`run_window`
+    /// 这一整条启动路径**一次都没有**碰过这个字段，它在这里是 `None`，而 `None`
+    /// 意味着 [`crate::preview::window_from`] 与 `Document::read_range` 都**没被调用过**。
+    /// 可执行的断言见 `main::tests::the_startup_path_never_reads_anything_for_the_preview`。
+    pub preview: Option<PreviewState>,
 }
 
-/// **批次 4.1（PLAN §6）**：一次大纲会话的状态。
+/// **批次 4.3（PLAN §6 / 4.3）**：一次预览会话的状态。
 ///
+/// # 与 `OutlineState` 同一个形状，但**没有** `tree`
+///
+/// | 字段 | 哪一层 | 谁写 |
+/// |---|---|---|
+/// | `path` | 这份预览属于哪个文件 | 打开时一次 |
+/// | `scroll` | 预览自己的滚动（**折行行号**）| 主线程（滚轮 / 键）|
+/// | `flow` | 最近一次的摊平结果（一屏的块 + 行）| `refresh_preview` |
+///
+/// # 为什么它**不持有**解析结果（而大纲持有 `Tree`）
+///
+/// 因为预览只**需要一屏**的块。把「整份文档的块」存下来就是「吃全文」—— 而
+/// PLAN 的验收第二条正是「大文档滚动不吃全文」。所以每次刷新都**重新**读一小段
+/// （`preview::window_from`，实测 1 MiB 文档滚一屏读 6–9 KB），没有任何缓存。
+///
+/// 代价：每帧都要再读一次那一段（一次 `read_range`，几微秒）。收益：**内存与读量
+/// 都与文档大小无关**，且「正文改了预览立刻跟着变」（没有缓存要失效）。
+pub struct PreviewState {
+    /// 这份预览属于哪个文件（全路径）。
+    path: std::path::PathBuf,
+    /// 预览顶端显示**折行行号**的第几行。
+    ///
+    /// 与 `OutlineState::scroll` 同一个语义（它是显示行，不是缓冲行）：预览的一行是
+    /// 「一个块折出来的一段」，与缓冲行的对应由 `fold`-式的换算给出。
+    scroll: u64,
+    /// 最近一次摊平出来的流（`refresh_preview` 唯一的写入点）。
+    flow: crate::preview::Flow,
+    /// 最近一次读了多少字节（诊断：`PDC_DEBUG_PREVIEW=1` 与 `--preview-probe`）。
+    pub last_read_bytes: u64,
+    /// 最近一次读了几个块（诊断）。
+    pub last_blocks: usize,
+}
+
+impl PreviewState {
+    /// 起一个会话（**零 IO** —— 读发生在第一次 `refresh_preview`）。
+    fn new(path: std::path::PathBuf) -> Self {
+        Self {
+            path,
+            scroll: 0,
+            flow: crate::preview::Flow::empty(),
+            last_read_bytes: 0,
+            last_blocks: 0,
+        }
+    }
+}
+
+/// **批次 4.1（PLAN §6）**：一次大纲会话的状态。///
 /// # 三层，与 `ResultsState` 同一个形状
 ///
 /// | 字段 | 哪一层 | 谁写 |
@@ -2649,6 +2754,273 @@ fn outline_debug() -> bool {
     *ON.get_or_init(|| std::env::var("PDC_DEBUG_OUTLINE").is_ok_and(|v| v == "1"))
 }
 
+// ══════════════════════════════════════════════════════════════════════
+// 批次 4.3：Markdown 自绘预览
+// ══════════════════════════════════════════════════════════════════════
+
+/// **批次 4.3**：把 `Document` 包成 `preview::BlockSource`（**唯一**的读字节出口）。
+///
+/// # 为什么读的是 `Document` 而不是像大纲那样读文件
+///
+/// 大纲按**文件路径**读（`outline::read_file`），它显示的是**磁盘上的**内容 ——
+/// 那对「导航」是对的（用户按 `Ctrl+Shift+O` 是为了看结构）。预览是**读**的界面，
+/// 用户刚改完一句话再看预览，看到的必须是改后的样子。所以预览读**编辑器里那份**。
+///
+/// # 计数器在 `read` 里面
+///
+/// 与 `outline::read_file` 把自增写在 `File::open` 的下一行同一条纪律：**任何**字节
+/// 读取都必须经过 `read`，于是「启动路径零读取」这条断言只有一个执行点
+/// （`the_startup_path_never_reads_anything_for_the_preview` 会红）。
+pub(crate) struct DocSource<'a> {
+    doc: &'a mut projectdocs_core::Document,
+}
+
+impl<'a> DocSource<'a> {
+    /// 把一个 `Document` 包成预览的字节来源。
+    ///
+    /// 生产路径（`refresh_preview`）与 `--preview-probe` 都走它 —— **同一个**构造
+    /// 入口意味着「探测量的就是生产那条路」（`preview_probe` 的整条论证靠这一条）。
+    pub(crate) fn new(doc: &'a mut projectdocs_core::Document) -> Self {
+        Self { doc }
+    }
+}
+
+impl crate::preview::BlockSource for DocSource<'_> {
+    fn len(&self) -> u64 {
+        self.doc.len()
+    }
+
+    fn read(&mut self, offset: u64, len: u32) -> Vec<u8> {
+        // 自增与真正的读在**同一个函数**里（见本结构的文档）。
+        crate::preview::PREVIEW_READS
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.doc.read_range(offset, len).unwrap_or_default()
+    }
+
+    fn offset_of_line(&mut self, line: u64) -> Option<u64> {
+        // `ByteOffset` 是 `u64` 的别名（`crates/core/src/ids.rs`），直接就是裸偏移。
+        self.doc.offset_of_line(line)
+    }
+
+    fn total_lines(&mut self) -> Option<u64> {
+        // `Document::total_lines` 在「片段行数已知」时是一次读一字节的快路，
+        // 与文件大小无关（见它的文档）。
+        let (n, exact) = self.doc.total_lines();
+        exact.then_some(n)
+    }
+}
+
+/// **批次 4.3**：预览的一屏有几行（按面板高度与行高算）。
+fn preview_capacity(hwnd: HWND, scale: f32, header_h: i32) -> usize {
+    let (_, h) = client_size(hwnd);
+    let status_h = view::scaled_status_bar_height(scale);
+    let row_h = view::scaled_line_height(scale).max(1);
+    (((h - status_h).max(0) - header_h).max(0) / row_h) as usize
+}
+
+/// **批次 4.3**：重算预览**要画的内容**，写进 `AppState::preview`。
+///
+/// # 三步，每一步都只碰**一屏**
+///
+/// ```text
+/// ① 读：preview::window_from（**回看一小段 + 一屏的块**，实测 6–9 KB）
+/// ② 切：preview::blocks（块级解析，判据与 outline / highlight 同一套）
+/// ③ 摊：preview::flow（只摊一屏的行）
+/// ```
+///
+/// # 与 `refresh_outline` 的**一处本质不同**
+///
+/// 大纲的解析结果（`Tree`）是常驻的，刷新只是「取一屏」；预览**没有**常驻解析结果
+/// （那会是「吃全文」）。所以每次刷新都重新读一小段。代价是每帧一次 `read_range`
+/// （几微秒，实测见 `--preview-probe`），收益是内存与读量都与文档大小无关。
+///
+/// # 折行宽度从哪来
+///
+/// 面板可用宽除以 `view::scaled_preview_char_w(scale)`（**同一个函数**，绘制时
+/// 累加的字宽也用它）—— 于是「折行的断点」与「画出来的位置」不可能差半个字。
+fn refresh_preview(run: &mut WindowRun) {
+    let Some(state) = run.preview.as_ref() else {
+        // 没有预览：把镜像清掉（**不重绘** —— 调用方负责）。
+        with_cell(|c| {
+            if let Some(s) = c.state.as_mut() {
+                s.preview = None;
+                s.preview_last_layout = crate::preview::Layout::default();
+            }
+        });
+        return;
+    };
+    let path = state.path.clone();
+    let scroll = state.scroll;
+    let (w, h) = client_size(run.hwnd);
+    let scale = projectdocs_platform::dpi_scale(run.hwnd);
+    let status_h = view::scaled_status_bar_height(scale);
+    let header_h = view::scaled_line_height(scale);
+    let row_h = view::scaled_line_height(scale).max(1);
+    // 正文区左缘：左边那条垂直通道被侧栏占着时的宽度。预览的几何以它为下限 ——
+    // 否则「整窗模式」（窄窗口）会把面板铺到侧栏底下。
+    let left_edge = left_edge_from_mirror();
+    let layout = crate::preview::layout(w, h, status_h, left_edge, header_h, scale);
+    let capacity = (((h - status_h).max(0) - header_h).max(0) / row_h).max(1) as usize;
+    // 一屏的**列数**（折行用）。上下各留 `PREVIEW_TEXT_PAD` 的内边距。
+    let char_w = view::scaled_preview_char_w(scale).max(1);
+    let cols = {
+        let avail = layout
+            .content
+            .map(|c| c.width())
+            .unwrap_or(0)
+            .saturating_sub(2 * view::scaled_preview_text_pad(scale));
+        (avail / char_w).max(8) as u32
+    };
+    // ── ① / ② / ③：读一小段 → 切块 → 摊一屏 ──────────────────────────────
+    //
+    // # 「从哪个缓冲行开始读」
+    //
+    // `scroll` 是**折行行号**（不是缓冲行）。第一次刷新时它是 0；之后由
+    // `preview_scroll` 按「行」加减。可是读字节必须给一个**缓冲行** —— 两者的换算
+    // 需要已经摊好的流（`flow.rows` 的每一行都能反查它属于哪个块，而块有行号）。
+    //
+    // 所以本函数**记住上一帧的流**（`PreviewState::flow`），用它的「屏首行所属块的
+    // 行号」作为下一次的锚点。于是连续滚动时锚点跟随；而第一帧从 0 开始。
+    // 这个「锚点靠上一帧」的写法与 `scroll` 模块的 `top_line` 是同一个思路（每帧
+    // 从当前顶行起排），区别只是预览的行集合依赖宽度。
+    let anchor_line = run
+        .preview
+        .as_ref()
+        .map(|s| {
+            s.flow
+                .rows
+                .first()
+                .and_then(|r| s.flow.blocks.get(r.block))
+                .map(|b| b.first_line)
+                .unwrap_or(0)
+        })
+        .unwrap_or(0);
+    let Some(doc) = run
+        .documents
+        .active_mut()
+        .and_then(|b| b.opened.doc.as_mut())
+    else {
+        with_cell(|c| {
+            if let Some(s) = c.state.as_mut() {
+                s.preview = Some(view::PreviewPanel {
+                    panel: layout.panel,
+                    title: view::to_wide("预览"),
+                    header_height: layout.header_height,
+                    rows: Vec::new(),
+                    first_row: scroll,
+                    scroll,
+                    empty_reason: Some("（没有打开的文档）"),
+                    total_rows: None,
+                });
+                s.preview_last_layout = layout;
+            }
+        });
+        return;
+    };
+    let mut source = DocSource::new(doc);
+    let win = crate::preview::window_from(&mut source, anchor_line, capacity);
+    let (blocks, truncated) = crate::preview::blocks(&win.bytes, win.first_line);
+    // 总行数：`total_rows` 要走完全部块 —— 本批次**不算它**（预览不画滚动条）。
+    let flow = crate::preview::flow(&blocks, cols, scroll, capacity, None);
+    drop(source);
+    let block_count = blocks.len();
+    if let Some(state) = run.preview.as_mut() {
+        state.flow = flow.clone();
+        state.last_read_bytes = win.read_bytes;
+        state.last_blocks = block_count;
+    }
+    if preview_debug() {
+        eprintln!(
+            "preview: {} 块={} 行={} 读={}B 读次数={} 回看满={} 截断={} 列={} 累计读计数={} 粗体降级={}",
+            path.display(),
+            block_count,
+            flow.rows.len(),
+            win.read_bytes,
+            win.reads,
+            win.lookback_full,
+            truncated,
+            cols,
+            crate::preview::reads(),
+            crate::preview::bold_fallbacks(),
+        );
+    }
+    // ── 摊成绘制层要的行 ──────────────────────────────────────────────
+    let theme_name = with_cell(|c| c.state.as_ref().map(|s| s.theme).unwrap_or_default());
+    let theme = theme_name.theme();
+    let rows = view::build_preview_rows(&flow, &theme, scale, cols as usize);
+    let title = format!(
+        "预览：{}{}",
+        path.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string()),
+        // 「只看可见部分」是**如实**的：预览不解析全文（那正是验收第二条），
+        // 于是「有没有更多内容」只能由 `truncated` / 回看是否用满来判。
+        // 与 2.3 的「读满标截断」同一条纪律 —— 不假装自己看完了。
+        if truncated || win.lookback_full {
+            "（只看可见部分）"
+        } else {
+            ""
+        },
+    );
+    let empty_reason = if rows.is_empty() {
+        Some("（这个文件里没有可预览的内容）")
+    } else {
+        None
+    };
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.preview = Some(view::PreviewPanel {
+                panel: layout.panel,
+                title: view::to_wide(&title),
+                header_height: layout.header_height,
+                rows,
+                first_row: scroll,
+                scroll,
+                empty_reason,
+                total_rows: None,
+            });
+            s.preview_last_layout = layout;
+        }
+    });
+}
+
+/// 从绘制镜像里取正文区左缘（`tree` / `outline` / `results` 三选一）。
+///
+/// 与 `paint` 里那段 `.max()` 链同一条判据（那里是**画**的时候算、这里是**排版**的时候
+/// 算，两者必须同值）—— 抽成一个函数是为了让「谁是正文左缘」只有一处实现。
+fn left_edge_from_mirror() -> i32 {
+    with_cell(|c| {
+        c.state
+            .as_ref()
+            .map(|s| {
+                s.tree
+                    .as_ref()
+                    .map(|p| p.layout.right_edge())
+                    .unwrap_or(0)
+                    .max(
+                        s.outline
+                            .as_ref()
+                            .map(|p| p.layout.right_edge())
+                            .unwrap_or(0),
+                    )
+                    .max(
+                        s.results
+                            .as_ref()
+                            .and_then(|p| p.layout.panel)
+                            .map(|p| p.right)
+                            .unwrap_or(0),
+                    )
+            })
+            .unwrap_or(0)
+    })
+}
+
+/// 查 `PDC_DEBUG_PREVIEW=1`（结果缓存一次）。
+fn preview_debug() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PDC_DEBUG_PREVIEW").is_ok_and(|v| v == "1"))
+}
+
 /// **批次 4.2**：在大纲侧栏里点了一个折叠三角 → 折叠/展开那一节。
 ///
 /// # 命中判据（为什么是「三角那一块」而不是「整行」）
@@ -2882,6 +3254,183 @@ fn sync_outline(hwnd: HWND, run: &mut WindowRun) {
     // 幂等的，因为另外两个此时都没开）。
     run.outline = None;
     open_outline(hwnd, run);
+}
+
+/// **批次 4.3（PLAN §6 / 4.3）**：`Ctrl+Shift+V` —— 开/关 Markdown 自绘预览。
+///
+/// # 为什么是 `Ctrl+Shift+V`
+///
+/// VS Code 的 `Ctrl+Shift+V` 是「Open Preview」（`Ctrl+V` 是粘贴，同一个键加 `Shift`
+/// 是最不需要重新学的映射——与 `Ctrl+Shift+O` / `Ctrl+Shift+F` 同一条判断）。
+/// 本项目的 `Ctrl+Shift+V` 在此之前**没有被占用**（`Ctrl+V` 是粘贴，`Ctrl+Shift+S`
+/// 是另存为，`V` 这个字母只在粘贴那一处）。
+///
+/// # 它**解析一次**，而不是「打开文件时解析」
+///
+/// 与 `open_outline` 同一条纪律：铁律 2 —— 双击打开文件的那条路径上不该有「为了预览
+/// 读一段 Markdown」。用户可能整场会话都不看预览。
+///
+/// # 与三个侧栏的关系：**可以同时开着**
+///
+/// 预览占**右边**那一列，侧栏占**左边**那一列 —— 两者在像素上不相交。所以本函数
+/// **不调** `hide_other_sidebars`：用户完全可以在看大纲的同时看预览。
+///
+/// # 它不做的事
+///
+/// - **不要求文件是 `.md`**：任何文本都能「按 Markdown 预览」（一个 `.txt` 里写
+///   `# 标题` 也会被画成标题）。判据放在「怎么画」而不是「能不能开」——
+///   一个拒绝打开预览的键会让用户以为功能坏了。
+/// - **不落盘**（没有「记住预览开关」）：那是跨会话偏好，与大纲不落盘同一条取舍。
+fn open_preview(hwnd: HWND, run: &mut WindowRun) {
+    // 已经开着：关掉（零 IO）。
+    if run.preview.is_some() {
+        run.preview = None;
+        refresh_preview(run);
+        with_cell(|c| {
+            if let Some(s) = c.state.as_mut() {
+                s.pending = DirtyRegion::whole();
+            }
+        });
+        invalidate(hwnd, DirtyRegion::whole());
+        return;
+    }
+    let Some(path) = run.documents.active().map(|b| b.path().to_path_buf()) else {
+        return;
+    };
+    // **零 IO**：只建一个会话（读发生在 `refresh_preview`，而它只读一小段）。
+    run.preview = Some(PreviewState::new(path));
+    refresh_preview(run);
+    // 预览宽度从 0 变成几百像素 ⇒ 整窗脏（与 `open_outline` 同一条理由：正文区
+    // 变窄之后，旧内容的每一处都可能已经错位）。
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.pending = DirtyRegion::whole();
+        }
+    });
+    invalidate(hwnd, DirtyRegion::whole());
+}
+
+/// **批次 4.3**：关掉预览（`Esc`）。
+///
+/// 与 `close_outline` 逐字同一条形状：没有后台任务、没有要取消的线程，所以「关掉」
+/// 就是一次赋值 + 一次整窗重绘（正文区变宽，旧内容可能错位）。
+fn close_preview(hwnd: HWND, run: &mut WindowRun) {
+    if run.preview.is_none() {
+        // 没开：什么都不做（**不**重绘 —— 一个空动作不该产生一帧）。
+        return;
+    }
+    run.preview = None;
+    refresh_preview(run);
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.pending = DirtyRegion::whole();
+        }
+    });
+    invalidate(hwnd, DirtyRegion::whole());
+}
+
+/// **批次 4.3**：预览的滚轮（`lines` 正 = 向下）。
+///
+/// # 单位是**折行行号**（不是缓冲行）
+///
+/// 预览的一行是「一个块折出来的一段」，它与缓冲行的对应由内容与宽度共同决定
+/// （见 `preview::Flow`）。所以滚轮加的是**行**，而不是「第几行文档」——
+/// 后者在预览里没有意义（一个 40 行的段落只占一屏里的两三行）。
+///
+/// # 上限
+///
+/// 本批次**不画滚动条**，所以没有「总行数」可以夹紧。夹到 `内容的行数 - 一屏`
+/// 需要 `total_rows`（要走完全部块）。这里用一条更省的判据：滚到「摊不出新的行」
+/// 时**停住**（`flow.rows` 不足一屏 = 到底了）—— 那是**一次重排之后**才知道的事实，
+/// 所以本函数先滚，再由 `refresh_preview` 把 `scroll` 夹回去。
+fn preview_scroll(hwnd: HWND, run: &mut WindowRun, lines: i32) {
+    if lines == 0 {
+        return;
+    }
+    let Some(state) = run.preview.as_mut() else {
+        return;
+    };
+    let next = (state.scroll as i64 + lines as i64 * 3).max(0) as u64;
+    if next == state.scroll {
+        return;
+    }
+    state.scroll = next;
+    refresh_preview(run);
+    // 到底之后夹回来（`refresh_preview` 摊不出新行时 `rows.len() < capacity`）——
+    // 这一处是「没有滚动条」的代价：到底那一次会多读一段、多摊一次，然后回退。
+    clamp_preview_scroll(run);
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.pending = DirtyRegion::body_only();
+        }
+    });
+    invalidate(hwnd, DirtyRegion::body_only());
+}
+
+/// 把预览的 `scroll` 夹到「最后能摊出一屏的行」。
+///
+/// # 判据
+///
+/// `flow.rows.len() < capacity` 说明**这一屏的块已经到文件尾**。那时若 `scroll` 比
+/// 「首行的折行号」大，它就是滚过头了 —— 回退到「让最后一屏刚好填满」的位置。
+///
+/// 这是一个**近似**：真实的总行数要走完全部块，而本批次刻意不算它（那等于「吃全文」）。
+/// 近似的后果只是「滚到底时可能多一次重排」，不影响正确性 —— 记在遗留里。
+fn clamp_preview_scroll(run: &mut WindowRun) {
+    let (rows, capacity) = {
+        let Some(state) = run.preview.as_ref() else {
+            return;
+        };
+        let scale = projectdocs_platform::dpi_scale(run.hwnd);
+        let header_h = view::scaled_line_height(scale);
+        (state.flow.rows.len(), preview_capacity(run.hwnd, scale, header_h))
+    };
+    if rows >= capacity {
+        return;
+    }
+    // 空流（`rows == 0`）时夹到 0；否则按「少摊了几行」回退。
+    let back = (capacity - rows) as u64;
+    let Some(state) = run.preview.as_mut() else {
+        return;
+    };
+    let next = state.scroll.saturating_sub(back);
+    if next != state.scroll {
+        state.scroll = next;
+        refresh_preview(run);
+    }
+}
+
+/// **批次 4.3**：切了标签之后，预览要跟着换（**只在它开着时**）。
+///
+/// 与 `sync_outline` 完全同一条纪律：预览属于**一个文件**，切到另一个之后左边那一列
+/// 若还显示上一个文件的内容，用户读到的就是错的东西。三条：
+///
+/// - 预览关着 → 什么都不做（**零 IO**，绝大多数情形）；
+/// - 开着且路径没变 → 什么都不做（零 IO）；
+/// - 开着且路径变了 → 换会话 + 重新摊一屏（**一次小段读取**）。
+fn sync_preview(hwnd: HWND, run: &mut WindowRun) {
+    // 先把两个事实取出来，**再**写 `run.preview` —— 借着一个 `&` 去改同一个字段是
+    // 编译不过的（第一版就是），而这里刻意不引入 `mem::take`：两个值取完就没人借了。
+    let (current, shown) = {
+        let Some(state) = run.preview.as_ref() else {
+            return;
+        };
+        (
+            run.documents.active().map(|b| b.path().to_path_buf()),
+            state.path.clone(),
+        )
+    };
+    if current.as_deref() == Some(shown.as_path()) {
+        return;
+    }
+    run.preview = current.map(PreviewState::new);
+    refresh_preview(run);
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.pending = DirtyRegion::whole();
+        }
+    });
+    invalidate(hwnd, DirtyRegion::whole());
 }
 
 /// **批次 2.4（FR-6.3）**：最近文件用的工作区（与快速打开的根**同源**）。
@@ -4668,6 +5217,9 @@ pub fn run_window(
         // 与 `tree` / `results` 同一条形状：一个 `None` 值，零次 IO。
         // `main::tests::the_startup_path_never_reads_anything_for_the_outline` 钉住它。
         outline: None,
+        // **批次 4.3**：启动时**没有**预览 —— 一次 `read_range` 都没发过。
+        // `main::tests::the_startup_path_never_reads_anything_for_the_preview` 钉住它。
+        preview: None,
         closing_tab: None,
         // **批次 2.1**：启动时**没有**文件树（连 `Tree::new` 都没调）——
         // 这是铁律 2 在代码上的形状：一个 `None` 值，零次 IO。
@@ -5058,6 +5610,9 @@ fn rebuild_after_switch(hwnd: HWND, run: &mut WindowRun) {
     // 「切换之后要重建哪几样东西」的**唯一**清单，而 `cycle_tab` / 关标签也走它 ——
     // 写在 `activate_document` 里会让那两条漏掉。
     sync_outline(hwnd, run);
+    // **批次 4.3**：预览也要跟着换文件（同一份「切换之后要重建什么」的清单）。
+    // 与 `sync_outline` 并列：两个窗格可以同时开着，谁都不该在切标签后显示上一个文件。
+    sync_preview(hwnd, run);
     // ⑦ 整窗重画。
     invalidate(hwnd, DirtyRegion::whole());
     // ⑧ **批次 1.3**：索引定时器跟着标签走 —— 它必须排在 ⑦ 之后（`set_content`
@@ -5875,6 +6430,26 @@ unsafe extern "system" fn wnd_proc(
                 }
                 return LRESULT(0);
             }
+            // **批次 4.3**：指针在**预览**上时，滚轮滚的是预览。
+            //
+            // # 位置：在最后（与 `over_tree` / `over_results` / `over_outline` 并列）
+            //
+            // 四者对**像素**互不相同：左边那条垂直通道上至多一个（三选一），而预览
+            // 在**右边** —— 所以判据的先后顺序不影响结果。写在最后只是让「左侧三样
+            // 先判」这一点在源码上可见（与 `paint` 里的绘制次序一致）。
+            let over_preview = with_cell(|c| {
+                c.state.as_ref().is_some_and(|s| {
+                    s.preview_last_layout
+                        .panel
+                        .is_some_and(|p| p.contains(x, y))
+                })
+            });
+            if over_preview {
+                if let Some(lines) = wheel_lines(wparam) {
+                    post_request(ScrollOp::PreviewScroll(lines));
+                }
+                return LRESULT(0);
+            }
             if let Some(req) = wheel_request(wparam) {
                 post_request(ScrollOp::Scroll(req));
             }
@@ -6241,6 +6816,27 @@ pub enum ScrollOp {
     /// 它要求**大纲面板开着**（折叠状态住在大纲会话里，见 `OutlineState` 的文档）。
     /// 面板没开时按键被忽略，而不是顺手把面板推出来。
     FoldOutline(bool),
+    /// **批次 4.3（PLAN §6 / 4.3）**：`Ctrl+Shift+V` —— 开/关 Markdown 自绘预览。
+    ///
+    /// # 它与三个侧栏**不互斥**
+    ///
+    /// 预览占**右边**那一列，侧栏占**左边**那一列，两者在像素上不相交 —— 所以
+    /// 本变体的处理函数（`open_preview`）**不调** `hide_other_sidebars`。
+    /// 用户可以在 `Ctrl+Shift+O` 开着大纲的同时 `Ctrl+Shift+V` 开预览。
+    ///
+    /// # 它**不被**三层拦截吞掉（与 `Ctrl+Shift+F` / `Ctrl+Shift+O` 并列）
+    ///
+    /// 那三层管的是顶部那一行与「一个待回答的问题」，而预览在右边一列 ——
+    /// 所以「搜索条开着时按 `Ctrl+Shift+V`」不该被吞。
+    OpenPreview,
+    /// **批次 4.3**：关掉预览（`Esc`）。
+    ClosePreview,
+    /// **批次 4.3**：预览滚轮（`WHEEL_DELTA` 的格数，正 = 向下）。
+    ///
+    /// 与 `TreeScroll` / `ResultsScroll` / `OutlineScroll` 逐字同一条纪律：窗格的滚动
+    /// **不进** `ScrollRequest`（那个枚举描述的是正文视口）。混在一起会让「在预览上
+    /// 滚滚轮、正文跟着动一屏」。
+    PreviewScroll(i32),
 }
 
 /// 正文区的一个编辑/导航动作（由 `WM_KEYDOWN` 的虚拟键翻译而来）。
@@ -6418,6 +7014,15 @@ fn outline_open() -> bool {
     })
 }
 
+/// **批次 4.3**：预览开着吗（`key_ops` 的唯一查询点）。
+///
+/// 与 [`outline_open`] 同一条纪律：`key_ops` 是裸函数拿不到 `&WindowRun`，而
+/// 「有没有开着」住在 `AppState` 的绘制镜像里（`s.preview.is_some()` 与
+/// `run.preview.is_some()` 恒同生共死 —— `refresh_preview` 是唯一的同步点）。
+fn preview_open() -> bool {
+    with_cell(|c| c.state.as_ref().is_some_and(|s| s.preview.is_some()))
+}
+
 fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Vec<ScrollOp> {
     use windows::Win32::UI::Input::KeyboardAndMouse as K;
     use crate::caret::{Motion, Select};
@@ -6470,6 +7075,31 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
     // `Ctrl`/`Shift` 归零，所以面板开着时这个键到不了这里。
     if ctrl && shift && vk == K::VK_O.0 {
         return vec![ScrollOp::OpenOutline];
+    }
+    // **批次 4.3**：`Ctrl+Shift+V` —— Markdown 自绘预览。
+    //
+    // # 位置：与 `Ctrl+Shift+F` / `Ctrl+Shift+O` 并列，在**三层拦截之前**
+    //
+    // 理由与它们逐字相同：预览占的是**右边一列**，而三层拦截管的是顶部那一行 /
+    // 一个必须现在回答的问题 —— 两者不争同一块像素。而关窗面板那一支在 `handle_key`
+    // 里已经把 `Ctrl`/`Shift` 归零，所以面板开着时这个键到不了这里。
+    //
+    // # 为什么不是 `Ctrl+Shift+P`
+    //
+    // `Ctrl+P` 是快速打开，`Ctrl+Shift+P` 在 VS Code 里是「命令面板」—— 而本项目没有
+    // 命令面板，占着那个键位会让人以为它要做别的事。`Ctrl+Shift+V` 是 VS Code 的
+    // 「打开预览」，语义最直接。
+    if ctrl && shift && vk == K::VK_V.0 {
+        return vec![ScrollOp::OpenPreview];
+    }
+    // **批次 4.3**：预览开着时 `Esc` 关掉它。
+    //
+    // 与大纲那一条并列、但**排在它之后**：两个窗格可以同时开着，于是 `Esc` 需要一个
+    // 确定的顺序。规则是「**关最近开的那个** —— 而两侧可以同时开时，先关左边那个
+    // 更符合『退回更窄的视图』的直觉」：大纲在左（4.1 先来），预览在右（4.3 后到）。
+    // 两条 `if` 的先后就是那个顺序，不需要额外的状态。
+    if preview_open() && !ctrl && vk == K::VK_ESCAPE.0 {
+        return vec![ScrollOp::ClosePreview];
     }
     // **批次 4.2**：`Shift+Alt+1` / `Shift+Alt+0` —— 折到一级 / 全展。
     //
@@ -6906,6 +7536,10 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
         ScrollOp::FoldOutline(all_open) => {
             fold_key(hwnd, run, all_open);
         }
+        // 批次 4.3：Markdown 自绘预览。
+        ScrollOp::OpenPreview => open_preview(hwnd, run),
+        ScrollOp::ClosePreview => close_preview(hwnd, run),
+        ScrollOp::PreviewScroll(lines) => preview_scroll(hwnd, run, lines),
     }
 }
 
@@ -8757,6 +9391,7 @@ fn paint(hwnd: HWND, hdc: HDC) {
         quick_panel,
         results_panel,
         outline_panel,
+        preview_panel,
     )) = with_cell(|c| {
         c.state.as_ref().map(|s| {
             // 本帧的脏区域 = 上次请求的；画过一次就清空（下一次请求会重新写）。
@@ -8814,6 +9449,8 @@ fn paint(hwnd: HWND, hdc: HDC) {
                 s.results.clone(),
                 // **批次 4.1**：大纲侧栏的绘制镜像（同一条纪律，也只装一屏）。
                 s.outline.clone(),
+                // **批次 4.3**：预览的绘制镜像（同一条纪律，也只装一屏）。
+                s.preview.clone(),
             )
         })
     }) else {
@@ -8894,9 +9531,19 @@ fn paint(hwnd: HWND, hdc: HDC) {
         // `tabbar::layout` 拿到的是「它可用的宽度」而不是客户区宽度 ——
         // 于是侧边栏开着时标签不会被排到树底下。`tab_left == 0` 时
         // `w - 0 == w`，与 2.1 之前逐字节相同。
+        // **批次 4.3**：标签栏的右缘也要扣掉预览 —— 预览占着右边那一列的全高
+        // （含标签栏那一条的水平范围？**不**：预览从 `y = 0` 开始铺到底，所以标签栏
+        // 必须先让出它的宽度）。这与「侧边栏压左缘」是同一件事的两个方向。
+        let tab_right = preview_panel
+            .as_ref()
+            .and_then(|p| p.panel)
+            .map(|p| p.left)
+            .unwrap_or(w)
+            .max(tab_left)
+            .min(w);
         let layout = crate::tabbar::layout(
             &stub,
-            (w - tab_left).max(0),
+            (tab_right - tab_left).max(0),
             projectdocs_platform::dpi_scale(hwnd),
             top,
         );
@@ -8944,6 +9591,13 @@ fn paint(hwnd: HWND, hdc: HDC) {
             if let Some(panel) = &outline_panel {
                 s.outline_last_layout = panel.layout.clone();
             }
+            // **批次 4.3**：预览同理 —— 滚轮的命中读的是「上一帧真的画出去」那一份。
+            if let Some(panel) = &preview_panel {
+                s.preview_last_layout = crate::preview::Layout {
+                    panel: panel.panel,
+                    ..crate::preview::Layout::default()
+                };
+            }
         }
     });
     let frame = Frame {
@@ -8987,6 +9641,10 @@ fn paint(hwnd: HWND, hdc: HDC) {
         // **同一条垂直通道、三选一**，由 `hide_other_sidebars` 一个函数保证 ——
         // 所以这一帧最多只有一个非 `None`，`left_edge` 仍然只有一个来源。
         outline: outline_panel.as_ref(),
+        // **批次 4.3**：Markdown 自绘预览（`None` = 不画）。它占**右边**那一列，
+        // 与左边那条侧栏通道**结构上不相交**（见 `view::Frame::preview` 的文档）——
+        // 于是它可以与大纲 / 文件树 / 结果列表同时开着，`left_edge` 仍然只有一个来源。
+        preview: preview_panel.as_ref(),
     };
     // ── R5：滚动帧计时（只在 `PDC_DEBUG_SCROLL=1` 时记）────────────────
     //
@@ -9588,6 +10246,8 @@ mod tests {
             results: None,
             // **批次 4.1**：测试里也不解析大纲 —— 与启动路径同一个初值。
             outline: None,
+            // **批次 4.3**：测试里也不建预览 —— 与启动路径同一个初值。
+            preview: None,
             closing_tab: None,
             // **批次 2.1**：测试里也不建树 —— 与启动路径同一个初值。
             tree: None,
