@@ -124,6 +124,20 @@ pub enum CoalesceScope {
     Typing,
     /// 连续删除（退格、Delete）。
     Deleting,
+    /// **P7**：「替换全部」那一批。
+    ///
+    /// # 为什么需要它（而不是复用 `Typing`）
+    ///
+    /// `search::replace_all` 会把 N 处替换记进**一个**事务；它要的是「这一批是
+    /// 一个撤销单元」这个结论，而不是「与前后输入合并」。用一个独立类别有三个好处：
+    ///
+    /// 1. **不可能与打字合并**：用户「替换全部 → 立刻打字 → Ctrl+Z」应当只撤掉
+    ///    刚打的字，而不是把整次替换一起撤掉（替换 1000 处不是「一个字符」）；
+    /// 2. **语义在类型上可见**：读 `coalesce_next(CoalesceScope::Replacing)` 的人
+    ///    立刻知道这是批量替换，不必去猜为什么「替换」用了 `Typing`；
+    /// 3. 撤销栈的合并键多了第三种取值，**不需要**改合并算法 —— 合并键本来就只比
+    ///    `(类别, 批次)`。
+    Replacing,
 }
 
 impl CoalesceScope {
@@ -133,6 +147,7 @@ impl CoalesceScope {
         match self {
             Self::Typing => "typing",
             Self::Deleting => "deleting",
+            Self::Replacing => "replacing",
         }
     }
 }

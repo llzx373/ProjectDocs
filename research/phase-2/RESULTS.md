@@ -1,8 +1,9 @@
-# 阶段二进度记录（P0–P5）
+# 阶段二进度记录（P0–P7）
 
 > **这份文档是进行中的记录，不是阶段二验收。** 阶段二要交付「编辑与高亮」。
-> 现在**数据层与界面都能编辑、能撤销，也能保存**（P2–P5）；**语法高亮与搜索替换**
-> 还没做，那是 P6 起的部分。
+> 现在**数据层与界面都能编辑、能撤销，也能保存**（P2–P5），**另存为/关窗确认/崩溃备份**
+> 在 P6 收尾，**三层搜索与替换**在 P7 接通。
+> 还没做的是**语法高亮**（P8）与另存为的换编码/换行符。
 >
 > 数字采集时间：2026-11-24，本机（Windows 11 x64，Rust stable，`--release`）。
 > 阶段一的完整验收见 [../phase-1/RESULTS.md](../phase-1/RESULTS.md)。
@@ -20,6 +21,8 @@
 | **P4a** | 纯插入提交读 0 字节 + 行号缓存换成稀疏锚点 | 让「每键提交」的代价降到「一次树重建」，并把 `line_of_offset` 从 O(全文) 变成 O(一窗) |
 | **P4b** | `caret` + `editor` + `clipboard` + 按键/鼠标路径 | 界面能编辑：光标、选区、键盘、鼠标、视口跟随、剪贴板、撤销全部接通 |
 | **P5** | `core::save`（三档策略 + 原子替换）+ `shell::save_worker`（后台线程） | 改动能写回文件：`Ctrl+S`、进度、取消、`*` 脏标记；等长档只写改动字节 |
+| **P6** | `shell::close` + `recovery` + `savedialog` + `dirty` | 另存为（系统对话框）、关窗三选一确认、崩溃备份与恢复提示 |
+| **P7** | `core::search`（三层 + 替换）+ `shell::search_panel` | 搜索/替换接通：`Ctrl+F` / `Ctrl+H`；1 GiB 首结果 1.7 ms、可取消、全部替换一个撤销单元 |
 
 **顺序理由**：P0 决定这一阶段能不能做 TDD。P1 必须在 P2 之前（那时片段数还是 1，
 换树是零风险窗口）。P2 必须**带着事务**做，否则每一步都撞 P1 的 O(片段数)。
@@ -902,5 +905,239 @@ cargo run --release -p projectdocs-benches --bin save      -- --path benchdata\s
 
 ---
 
-*本文件的每个数字都由 2026-11-24 的一次复跑产生。阶段二未完（P7 起：搜索/替换、
-语法高亮、另存为的换编码/换行符）。*
+## 10. P7：三层搜索 + 替换（SPEC §6.4 / FR-3.1·3.2·3.4·3.6 / NFR-1.7 / NFR-2.4）
+
+### 10.1 三层的边界与实测
+
+三层的**边界**由「成本」定义，不是由「代码位置」定义 —— 三层共用同一条扫描通道
+（同一个 `Matcher`、同一套大小写/全词判据），只是喂给它不同的 `(start, end)`：
+
+| 层 | 入口 | 范围 | 上限 | 实测 |
+|---|---|---|---|---|
+| 1 可见区 | `search_visible` | 视口首行 .. 末行 +1 行的字节区间 | `VISIBLE_CAP` = 1 MiB | 26 行 ≈ 2 KiB 内容：**几微秒**（同步） |
+| 2 光标附近 | `search_around` | `caret ± RING_RADIUS` | 每侧 256 KiB | 512 KiB 扫一遍：**0.1 ms 量级**（同步） |
+| 3 全文件 | `Searcher` / `SearchJob` | `0 .. len` | — | 见下表 |
+
+为什么第 1 层要设 1 MiB 上限：视口里可能有一条 100 MB 的超长行。搜它有两条路 ——
+搜整条（每敲一个字扫 100 MB，交互会明显卡）或搜前 1 MiB（屏幕上前 400 列一定在
+里面）。选后者，并把「前面还有」交给第 2/3 层。第 2 层取 256 KiB 而不是「一屏」：
+一屏只有 2 KiB，而「附近」要容得下几万个空行。
+
+### 10.2 1 GiB 实测（`benches/search`，本机，2026-11-24）
+
+`benchdata/s1g.bin`（1,073,741,824 字节，`gen --line-width 120`）。模式
+`abcdefghij` 来自文件的填充字母表（每 62 字节出现一次，实测 **35,791,394 处命中**）；
+`zzzznothere` 是「无命中」的对照。
+
+| 路径 | 模式 | `first_hit_us` | `complete_us` | 吞吐 | `bytes_scanned` | `hits` |
+|---|---|---|---|---|---|---|
+| `stream`（生产路径） | `abcdefghij` | **1,723** | 2,512,432 | 0.43 GB/s | 1,073,741,824 | 35,791,394 |
+| `stream` | `zzzznothere` | —（无命中） | **414,291** | **2.59 GB/s** | 1,073,741,824 | 0 |
+| `sync`（同线程） | `abcdefghij` | 1,677 | 1,122,000 | 0.96 GB/s（首跑，冷缓存） | 1,073,760,238 | 35,791,394 |
+| `sync`（暖缓存，单独复跑） | `zzzznothere` | — | 140,420 | **7.65 GB/s** | 1,073,766,376 | 0 |
+| `first`（只取第一处） | `abcdefghij` | **1,615** | 1,615 | — | 1,048,585 | 1 |
+
+**怎么读这张表**：
+
+- **NFR-1.7（≤ 1 s 出首结果）：通过，余量 580 倍**。1,723 µs 里绝大部分是**首次
+  触摸第一窗的页缓存**（冷读），不是 memmem；
+- **无命中时扫完 414 ms（2.59 GB/s）** —— 与 SPEC 记的字节搜索 2.4–3.1 GB/s
+  同一量级；暖缓存、同线程、无命中的极限是 **7.65 GB/s**（高于 SPEC 基线）；
+- **命中密度会把吞吐从 2.59 拉到 0.43 GB/s**：3,580 万处命中意味着 3,580 万次
+  `Hit` 构造 + 逐处推进 `pending` 队列 + 后台每 4096 处一次 `Mutex` 加锁。
+  这是**命中量**的成本，不是扫描的成本 —— `bytes_scanned` 两种情形都恰好
+  = 1,073,741,824，说明回退重叠只有 `pattern.len() - 1` = 9 字节（可忽略）；
+- **`stream` 比 `sync` 慢 2.2 倍**（无命中 414 vs 140 ms）：后台线程每 4096 处
+  一次 `Mutex`、每窗一次 `progress().0` 原子写。1 GiB 上总计约 1000 次加锁，
+  其余差额是线程调度 —— 这是「不阻塞主线程」的代价，**如实记录**。
+
+### 10.3 取消延迟（NFR-2.4）
+
+`--cancel-after-ms 20`（扫描 20 ms 后置标志）：
+
+| 指标 | 实测 | 预算 |
+|---|---|---|
+| `cancel_us` | **510 / 522**（两次） | 200,000 |
+| 取消时已扫 | 7,340,032 B（7 窗） | — |
+| 取消后是否继续扫 | **否**（`complete: false`，结果只含已找到的 209,715 处） | — |
+
+510 µs ≈ 一次 1 MiB 窗口扫描（0.4 ms）+ 一次标志读。这比 `index` 的 4 MiB 口径
+细 4 倍，因为搜索的窗口是 1 MiB。
+
+### 10.4 跨段 / 跨片段命中：判据与测试名
+
+这是本模块最容易错的地方。一个模式可能横跨两个**片段**（`Original` → `Add`），
+也可能横跨两个**窗口**（1 MiB 边界）。两者用**同一个**判据：
+
+> 窗口起点向回退 `pattern.len() - 1` 字节，于是任何长度 ≤ 模式长度的命中都完整
+> 落在某个窗口里；重复上报由 `reported_upto`（**本窗负责区间的起点**）挡掉。
+
+三条配套判据（写错任何一条都会「看起来对、偶尔漏一处」）：
+
+1. **窗口按文档坐标切**（`[from, to)`），窗口内的字节是**文档连续**的 —— 由
+   `Document::chunks` 保证；
+2. 命中偏移一律 `= 窗口起点 + 窗口内相对位置`，**没有**「片段偏移 + 片内偏移」的
+   换算（P4a 在那里错过一次：`local = chunk.offset - piece.offset`）；
+3. 去重按**偏移**（`>= reported_upto`），**不按**「跳过前 N 个字节」—— 后者会
+   跳掉正好落在边界上的命中。
+
+护栏测试：
+
+| 测试 | 验的是什么 |
+|---|---|
+| `crossing_a_chunk_boundary_finds_the_hit` | 命中横跨 `Original` / `Add` / `Original` 三段 |
+| `crossing_a_piece_boundary_of_two_add_runs_finds_the_hit` | 修改缓冲里两段不相邻的 `Add` |
+| `crossing_the_real_window_boundary_finds_the_hit` | 命中横跨**真实的 1 MiB 边界**（起点在 `WINDOW - 3`） |
+| `a_hit_exactly_on_the_window_boundary_is_found` | 起点**恰好**等于第二窗首字节（去重逻辑的边界） |
+| `naive_agreement_on_random_edits_and_tiny_windows` | **主力对拍**：随机内容 × 随机编辑 × 6 种模式 × 3 组选项 × 窗口 1–7 |
+| `every_hit_of_a_window_is_reported` | 一窗三处必须逐处吐出 |
+| `whole_word_across_a_window_boundary_reads_the_neighbouring_byte` | 全词判定跨越窗口边界时要多读 1 字节 |
+| `background_source_reads_the_same_bytes_as_the_document` | 后台读通道与 `Document` 逐字节一致（5 种窗口切法） |
+
+对拍是**断言完全相等**（偏移、长度、顺序），不是「都找到了」—— 漏一处、多一处、
+顺序不同，三种错误都会被同一条抓住。参考答案是朴素 `windows()` 实现，它记录
+**不重叠**语义（找到一处之后 `i += needle.len()`），与 `memchr::memmem` 一致。
+
+### 10.5 替换的撤销语义：**一个**单元
+
+`core::search::replace_hits`：
+
+1. `doc.break_undo_batch()` —— 替换前的那批输入不该与替换后的内容并成一个单元；
+2. 每处替换前 `doc.coalesce_next(CoalesceScope::Replacing)` —— 批次号只在 `break`
+   时前进，所以 N 处的合并键**完全相同** → 撤销栈把它们并成**一个**单元；
+3. 全部命中记进**一个**事务，`end_edit()` 一次落树（O(片段数) 只付一次）；
+4. **从后往前**应用（SPEC §6.4 原文）：在 `o` 处把 `n` 字节换成 `m` 字节，
+   `o` 之后的一切偏移都平移 `m - n`；从后往前时还没处理的命中都在前面，偏移不受影响。
+
+**为什么不做成 N 个单元**：① 用户对「全部替换」的心智模型是**一次**操作；
+② 技术上 N 个单元意味着 N 次落树，1 GB 文件上替换 1000 处会变成 1000 次 O(片段数)
+重建。
+
+为此给 `CoalesceScope` 加了第三个取值 `Replacing`（P7 之前只有 `Typing` /
+`Deleting`）。用独立类别而不是复用 `Typing`：用户「替换全部 → 立刻打字 → Ctrl+Z」
+应当只撤掉刚打的字，而不是把整次替换一起撤掉。
+
+钉住它的测试：`replace_all_is_a_single_undo_unit`（断言 `undo_units == 1`）、
+`undo_after_replace_all_restores_every_occurrence`（一次 Ctrl+Z 回到全部原文）。
+
+### 10.6 被单测抓出来的 bug（根因）
+
+1. **窗口读取的长度算错了，跨窗命中一处也找不到**。
+   第一版 `to = from + WINDOW`，而读的起点是 `from - (len-1)` —— 于是回退吃掉
+   的正是本窗该看的字节：`window=1` 时每窗只读到 1–2 字节，`ab`（2 字节）一次也
+   匹配不上（`scanned` 对一个 8 字节文档报 15）。
+   修法：读的终点也要加 `back`（`to = from + WINDOW + back`），而「本窗负责」
+   的区间仍是 `[from, from + WINDOW)`。
+   抓到它的是 `naive_agreement_on_random_edits_and_tiny_windows` 与
+   `crossing_the_real_window_boundary_finds_the_hit`。**这一类 bug 用 1 MiB 窗口
+   测是测不出来的**（只有一个边界），所以测试用的是注入的 1–7 字节窗口。
+
+2. **一窗里只吐第一处命中**。`next()` 把「读 + 匹配 + 返回」写在一起，一个窗口
+   找到 3 处时只返回第 1 处、其余 2 处被丢掉。修法：`Scan::step` 只管攒进
+   `pending`，`next()` 先看 `pending`。抓到它的是 `every_hit_of_a_window_is_reported`。
+
+3. **取消之后仍把手上这一窗的命中吐完**。取消检查放在弹 `pending` **之后**，
+   于是一个窗口里已找到的几百处会继续往外流，界面看到的「取消」要等它们吐完。
+   修法：检查**先于**弹出，并且 `pending.clear()`。抓到它的是
+   `cancel_stops_midway_and_keeps_finished_part`。
+
+4. **读路径每窗重新分配，吞吐掉 5 倍**。第一版走 `read_range_into`（它对每个
+   1 MiB 块 `resize` + 补零 + 截断，且每窗重新分配）。实测 0.58 GB/s；
+   改成「一次 `resize` 到目标长度、逐段就地填」之后 2.9 GB/s。修法见
+   `search::WindowReader for Document` 的注释。
+
+5. **正则判据误伤 Windows 路径**。第一版「`\` 后跟任意 ASCII 字母」即判成正则，
+   于是 `C:\Users\x` / `C:\Windows\System32` 被拒。改成只认 `\d` `\w` `\s` `\b`
+   四个**小写**形式。抓到它的是 `regex_metacharacters_are_refused_but_plain_text_is_not`
+   （它把两个 Windows 路径列为「普通文本，不得被拒绝」）。
+
+6. **测试自己的期望值错了两处**（这类错也值得记）：① `Alpha ALPHA alpha` 里
+   小写 `alpha` 的偏移写成 11（真值 12）；② `file myfile file_x xfile file.` 里
+   全词命中写成 `[0, 27]`（真值 `[0, 12, 25]` —— `_` 是分隔符）。两次都是
+   **手算错**，而不是引擎错。教训与 P6 §9.8 第 1 条相同：断言要落在**判据**上，
+   不要落在「我以为的数」上。
+
+### 10.7 零回归（P7 没有把搜索代码放上打开路径）
+
+| 基准 | 要求 | P7 实测 |
+|---|---|---|
+| `keystroke --path s1g --keys 300` | `ok:true` | `ok:true`；`key_us_p50` **87 µs**、max 243 µs、每键 **131,072 B** |
+| `open --path s1g --runs 10` | 首屏 ~200 µs | **181 µs**（`map_us_p50` 98、`layout_us_p50` 73） |
+| `scroll --path s1g --runs 30` | 帧 110–160 µs、每帧 **131,072 B** | **125 µs**、**131,072 B** |
+| `save --path s8m --runs 3` | `ok:true` | `ok:true`；等长档写 **1** 字节、峰值额外 **4,194,740 B** |
+
+**启动路径新增 0 次 IO**：`projectdocs_core::search` 只被 `crates/shell/src/app.rs`
+的 `open_search` / `restart_search` / `goto_hit` 等**按键路径**引用；
+`search_panel` 同理。`Document::open` / `run_window` 一次都不碰它们。
+
+**一处需要说明的白拿**：`update_search_visible` 挂在 `refollow` 里，而 `refollow`
+也在编辑路径上。它执行的第一步是 `run.search.as_mut()` 为 `None` 就返回 ——
+搜索条没开时它是一次 `Option` 判断（几纳秒）。`keystroke` 实测 87 µs（P6 是
+102 µs）说明没有可测量的影响。
+
+### 10.8 已知短板 / 未做
+
+| 短板 | 现状 | 影响 |
+|---|---|---|
+| **正则搜索**（FR-3.3） | **未实现**（P1）。输入成对括号或 `\d\w\s\b` 会被拒绝并报位置 | 明确的「暂不支持」，不假装支持 |
+| **全量 diff 预览**（FR-3.6 后半） | **未实现**。只给前 K 处前后片段（≤ 80 字节） | 用户看不到「整份文档会变成什么样」 |
+| **捕获组引用 / `\u \l \U \L`** | **未实现**（依赖正则，同属 P1） | |
+| **选区范围内搜索**（FR-3.5） | **未实现**（P1）。引擎已能收 `(start, end)`，UI 未接线 | |
+| **项目级搜索**（FR-3.7） | **未实现**（P1） | |
+| **`RING_RADIUS` 是固定值** | 256 KiB 与「一屏」无关，是经验值 | 超长行文件上「附近」可能比一屏宽得多 |
+| **命中存储上限 100 万处** | 超过之后继续扫（计数准确）但只存前 100 万 | 状态栏会标「已截断」；`成千上万处命中且用户要翻到很后面` 的场景不成立 |
+| **`stream` 比 `sync` 慢 2.2 倍** | 后台每 4096 处一次 `Mutex` + 每窗一次原子写 | 1 GiB 无命中 414 vs 140 ms；主线程不阻塞 |
+| **大小写只折叠 ASCII** | 不做全 Unicode 折叠 | `Ä` 不匹配 `ä`；如实写在 `SearchOptions` 的文档里 |
+| **第 1,2 层不存命中** | 只算「本屏几处」给状态栏 | 屏幕上没有逐处高亮（只有当前那处的选区） |
+
+### 10.9 给 P8（语法高亮）的注意事项
+
+1. **别复用搜索的窗口读取做高亮**。`WindowReader` / `Window` 是为「顺序扫一遍」
+   设计的（1 MiB、可回退 1 个模式长度）。高亮的取字节路径是
+   **`text::TextView::locate_view` 那一套**（128 KiB、按行对齐）—— 两者合并会
+   让滚动帧成本从 125 µs 变成一次 1 MiB 扫描。
+2. **`SearchSource` 那个快照形状可以借用**，但**不要**共享进度轮询：高亮若也要
+   后台线程，请在 `main.rs` 的消息循环里加**独立的** `poll_*`，不要塞进
+   `poll_search`（那个函数的语义是「搜索条的状态」）。
+3. **`CoalesceScope` 现在是三个取值**（`Typing` / `Deleting` / `Replacing`）。
+   高亮不改文档，不该加第四个。
+4. **状态栏槽位已经用尽**：`notice`（只读提示）/ `save_status`（保存 + **搜索**）
+   / `position_text` / `total_segment` / `describe` / `flags` / `tier`。
+   搜索复用的是 `save_status`。高亮的档位提示应当走 `tier` 那个槽（它已经存在，
+   且 SPEC FR-4.5 要求「状态栏明示」）。
+5. **第三级模式拦截的写法可以照抄**：`key_ops` 里加一级 `if search_open() { … }`，
+   把键交给一个**纯函数**（`search_panel::key_action`），单测覆盖每个键。
+   不要在那个函数里写第四层嵌套的 `match vk`。
+
+### 10.10 复跑命令
+
+```powershell
+# 全部测试（要求 751 全绿、零警告）
+cargo test --workspace
+
+# P7 的四个搜索数字（首结果 / 扫完 / 字节数 / 取消延迟）
+cargo run --release -p projectdocs-benches --bin search -- --path benchdata\s1g.bin --pattern abcdefghij --mode stream
+cargo run --release -p projectdocs-benches --bin search -- --path benchdata\s1g.bin --pattern zzzznothere --mode stream
+cargo run --release -p projectdocs-benches --bin search -- --path benchdata\s1g.bin --pattern abcdefghij --mode stream --cancel-after-ms 20
+cargo run --release -p projectdocs-benches --bin search -- --path benchdata\s1g.bin --pattern abcdefghij --mode first
+# 或一次跑全套
+.\run.ps1 -BenchOnly search
+
+# 零回归的四条基准
+cargo run --release -p projectdocs-benches --bin keystroke -- --path benchdata\s1g.bin --keys 300
+cargo run --release -p projectdocs-benches --bin open      -- --path benchdata\s1g.bin --runs 10
+cargo run --release -p projectdocs-benches --bin scroll    -- --path benchdata\s1g.bin --runs 30
+cargo run --release -p projectdocs-benches --bin save      -- --path benchdata\s8m.bin --runs 3
+
+# 替换预览的前 5 处打到 stderr（开发期验收）
+$env:PDC_DEBUG_SEARCH=1
+.\target\release\editor.exe benchdata\s1g.bin
+```
+
+---
+
+*本文件的每个数字都由 2026-11-24 的一次复跑产生。阶段二未完（P8 起：语法高亮、
+另存为的换编码/换行符）。*
+
+
+

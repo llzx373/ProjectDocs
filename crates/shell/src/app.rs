@@ -501,6 +501,34 @@ struct AppState {
     /// `close::notice_preempted_by_panel`），但生命周期完全不同 —— 备份提示在用户
     /// 第一次编辑或第一次保存时清掉，关窗面板由用户按键关掉。
     backup_notice: Option<Vec<u16>>,
+    /// **P7**：搜索条（`None` = 没开）。
+    ///
+    /// 它是 [`WindowRun::search`] 的**镜像**（窗口过程要看它决定键盘怎么走、
+    /// `paint` 要看它画那一行字），两处只在 [`note_search`] 里一起改 ——
+    /// 与 `close_prompt` / `prompt` 同一条纪律。
+    search_bar: Option<SearchBar>,
+}
+
+/// **P7**：搜索条在窗口过程那一侧的形态（只有绘制需要的东西）。
+///
+/// # 为什么这里只有「一行字」与「面板」
+///
+/// 与 `AppState::close_prompt` 同一条纪律：窗口过程能看到的应当只是**要画什么**，
+/// 而不是结果集、后台任务、命中向量 —— 那些留在 [`WindowRun::search`]（主线程的
+/// 权威值）。于是「谁拥有搜索结果」永远只有一个答案。
+#[derive(Debug, Clone)]
+struct SearchBar {
+    /// 键盘状态 + 文案（纯逻辑，见 `crate::search_panel`）。
+    panel: crate::search_panel::Panel,
+    /// 要画在正文区顶部那一条的字（每次按键重算）。
+    display: Vec<u16>,
+}
+
+impl SearchBar {
+    /// 重算显示文字（选项/字段/内容变了之后调）。
+    fn refresh(&mut self) {
+        self.display = view::to_wide(&self.panel.title());
+    }
 }
 
 /// `Ctrl+G` 输入条的状态（极简：只收数字，Enter 确认、Esc 取消）。
@@ -651,6 +679,7 @@ impl AppState {
             save_status: None,
             close_prompt: None,
             backup_notice: None,
+            search_bar: None,
         }
     }
 
@@ -750,6 +779,70 @@ pub struct WindowRun {
     /// 发现它的动作（`recovery::find_for`）发生在**首帧提交之后**（见
     /// [`offer_backup`]），所以打开路径上仍然只有「映射 + 首屏 + 侧车」三件事。
     pub backup_found: Option<crate::recovery::Backup>,
+    /// **P7**：搜索状态（`None` = 搜索条没开）。
+    ///
+    /// **主线程的权威值**。`AppState::search_bar` 只是它的绘制镜像，两处只在
+    /// [`note_search`] 里一起改。结果集与后台任务都在这里 —— 窗口过程看不到它们。
+    pub search: Option<SearchState>,
+}
+
+/// **P7**：一次搜索会话的全部状态。
+///
+/// # 三层的分工在这个结构里看得见
+///
+/// | 字段 | 哪一层 |
+/// |---|---|
+/// | `panel` | 键盘与文案（第 1/2/3 层共用） |
+/// | `visible` | **第 1 层**：视口那几十行的命中（每帧重算，不存） |
+/// | `nearby` | **第 2 层**：光标附近（`update_lookup` 时重算） |
+/// | `job` / `hits` | **第 3 层**：全文件流式结果（后台线程 + 轮询） |
+/// | `current` | 当前停在第几处（跳转用） |
+///
+/// # 为什么要 `hits: Vec<Hit>` 与 `job: Option<SearchJob>` 并存
+///
+/// `job` 是**正在跑的那一次**；跑完之后它的命中搬进 `hits` 并把 `job` 置 `None`
+/// （`SearchJob::take_finished` 取走结果）。这样「有没有搜索在跑」只需要看
+/// `job.is_some()`，而「有多少处可跳转」只看 `hits`。
+pub struct SearchState {
+    /// 键盘状态与文案。
+    panel: crate::search_panel::Panel,
+    /// 第 3 层的后台任务（`None` = 没在跑）。
+    job: Option<projectdocs_core::SearchJob>,
+    /// 第 3 层的命中（已完成的；按偏移升序）。
+    hits: Vec<projectdocs_core::Hit>,
+    /// 第 3 层跑完了吗（`false` + `job.is_none()` = 还没有全文件结果）。
+    complete: bool,
+    /// 命中被截断了吗（超过 `SearchJob::MAX_HITS`）。
+    truncated: bool,
+    /// 当前停在「第几处」对应的下标（跳转与「n/m」显示用；`None` = 没有）。
+    current: Option<usize>,
+    /// **第 1 层**的命中数（视口内）—— 每帧重算，只用于状态栏那一个数字。
+    visible_hits: u64,
+}
+
+impl SearchState {
+    /// 新建一次会话。
+    fn new(replace_mode: bool) -> Self {
+        Self {
+            panel: crate::search_panel::Panel::new(replace_mode),
+            job: None,
+            hits: Vec::new(),
+            complete: false,
+            truncated: false,
+            current: None,
+            visible_hits: 0,
+        }
+    }
+
+    /// 后台任务的进度（给状态栏用）：`Some((命中数, 百分比, 完整))`。
+    fn progress(&self) -> Option<(u64, u32, bool)> {
+        match &self.job {
+            Some(job) => Some((job.hit_count(), job.percent(), false)),
+            None if self.complete => Some((self.hits.len() as u64, 100, true)),
+            // 还没有全文件结果（模式刚改、后台还没起）。
+            None => None,
+        }
+    }
 }
 
 /// 跑一次完整的窗口启动：建窗 →（映射）→ 显示 → 首帧 → 提交。
@@ -948,6 +1041,7 @@ pub fn run_window(
         quit_after_save: false,
         force_quit: false,
         backup_found: None,
+        search: None,
     })
 }
 
@@ -1296,6 +1390,13 @@ unsafe extern "system" fn wnd_proc(
                 } else if with_cell(|s| s.state.as_ref().is_some_and(|st| st.prompt.is_some())) {
                     // 输入条开着：字符进输入条，**绝不**进文档。
                     post_request(ScrollOp::Char(c));
+                } else if with_cell(|s| {
+                    s.state.as_ref().is_some_and(|st| st.search_bar.is_some())
+                }) {
+                    // **P7**：搜索条开着：字符进搜索框，**绝不**进文档
+                    // （`ScrollOp::SearchChar` 与输入条的 `Char` 分成两个变体，
+                    // 让「进哪条通道」在类型上可见）。
+                    post_request(ScrollOp::SearchChar(c));
                 } else {
                     post_request(ScrollOp::TypeChar(c));
                 }
@@ -1458,6 +1559,22 @@ pub enum ScrollOp {
     CloseChoice(crate::close::CloseChoice),
     /// **P6**：关窗确认面板按了 `Esc` —— 取消关窗，回到文档。
     CancelClose,
+    /// **P7**：`Ctrl+F` / `Ctrl+H` —— 打开搜索条 / 替换条。
+    OpenSearch {
+        /// `true` = 替换条（`Ctrl+H`）。
+        replace: bool,
+    },
+    /// **P7**：搜索条收一个字符（**绝不**进文档）。
+    ///
+    /// 与 `ScrollOp::Char`（`Ctrl+G` 输入条）分开：那一个由 `run_op` 交给
+    /// `PromptState`，这一个交给 `search_panel::Panel`。分成两个变体而不是加
+    /// 一个 `target` 字段 —— 与 P4b 分 `Char` / `TypeChar` 同一条理由：
+    /// 「字符进哪一条通道」应当在**类型**上可见。
+    SearchChar(char),
+    /// **P7**：搜索条退格（删一个字符）。
+    SearchBackspace,
+    /// **P7**：搜索条的一个动作（下一处 / 上一处 / 替换 / 切选项 / 关闭）。
+    Search(crate::search_panel::Action),
 }
 
 /// 正文区的一个编辑/导航动作（由 `WM_KEYDOWN` 的虚拟键翻译而来）。
@@ -1521,6 +1638,26 @@ fn close_prompt_open() -> bool {
     with_cell(|c| c.state.as_ref().is_some_and(|s| s.close_prompt.is_some()))
 }
 
+/// **P7**：搜索条开着吗（第三级模式拦截的唯一查询点）。
+///
+/// 与 [`close_prompt_open`] 同一条纪律：`key_ops` 是裸函数拿不到 `&WindowRun`，
+/// 而 `AppState` 本来就是「窗口过程能看到的状态」的唯一位置。
+/// [`WindowRun::search`] 是**主线程**的权威值，`AppState::search_bar` 是它的镜像 ——
+/// 两处只在 [`note_search_open`] 一个函数里一起改，所以不会分叉。
+fn search_open() -> bool {
+    with_cell(|c| c.state.as_ref().is_some_and(|s| s.search_bar.is_some()))
+}
+
+/// 搜索条开着时，它是替换模式吗（`key_ops` 要用它决定 `Ctrl+Enter` 的含义）。
+fn search_replace_mode() -> bool {
+    with_cell(|c| {
+        c.state
+            .as_ref()
+            .and_then(|s| s.search_bar.as_ref())
+            .is_some_and(|b: &SearchBar| b.panel.is_replace_mode())
+    })
+}
+
 /// 打开 / 关闭关窗确认面板（唯一的写入点，两处状态一起改）。
 fn note_close_prompt(run: &mut WindowRun, open: bool) {
     run.asking_close = open;
@@ -1574,6 +1711,40 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, prompt_open: bool) -> Vec<ScrollOp>
         };
     }
 
+    // **P7**：搜索条是**第三级**模式拦截（关窗面板 > 输入条 > 搜索条）。
+    //
+    // 判据与理由见 `crate::search_panel` 的模块文档「三层模式拦截」一节；这里只
+    // 做一件事：把键交给那个**纯函数**，把结果包成 `ScrollOp`。三条纪律：
+    //
+    // ① 搜索条开着时，**除 `Esc` / 下一处 / 上一处 / 替换之外一律吞掉** ——
+    //    不让任何按键漏进正文（否则在搜索框里敲 `x` 会改文档，P6 §9.8 第 6 条是
+    //    同一个坑）；
+    // ② `Alt` 参与解释（`Alt+C` / `Alt+W` 是两个选项开关）。`handle_key` 原本
+    //    只查 Ctrl / Shift，这里补一个 `Alt`；
+    // ③ 退格单独走一个 `ScrollOp`（它不需要翻译成 `Action`，与输入条同一条通道）。
+    if search_open() {
+        let replace = search_replace_mode();
+        // `Alt` 用同一套 `GetKeyState` 判据（最高位才是「当前按下」）。
+        let alt = (unsafe { K::GetKeyState(K::VK_MENU.0 as i32) } as u16 & 0x8000) != 0;
+        if vk == K::VK_BACK.0 && !ctrl {
+            return vec![ScrollOp::SearchBackspace];
+        }
+        if vk == K::VK_TAB.0 {
+            // `Tab` 在替换条里切字段；在查找条里什么都不做（但**仍然吞掉**）。
+            return if crate::search_panel::tab_switches_field(replace) {
+                vec![ScrollOp::Search(crate::search_panel::Action::SwitchField)]
+            } else {
+                Vec::new()
+            };
+        }
+        let action = crate::search_panel::key_action(vk, ctrl, shift, alt, replace);
+        // `Swallow` 不留动作（但它已经**拦住了**这个键 —— 返回空 `Vec`）。
+        return match action {
+            crate::search_panel::Action::Swallow => Vec::new(),
+            a => vec![ScrollOp::Search(a)],
+        };
+    }
+
     let sel = if shift { Select::Extend } else { Select::Move };
     let mut out = Vec::with_capacity(1);
 
@@ -1597,6 +1768,13 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, prompt_open: bool) -> Vec<ScrollOp>
             v if v == K::VK_HOME.0 => out.push(ScrollOp::Edit(EditKey::Move(Motion::DocStart, sel))),
             v if v == K::VK_END.0 => out.push(ScrollOp::Edit(EditKey::Move(Motion::DocEnd, sel))),
             v if v == K::VK_G.0 => out.push(ScrollOp::OpenPrompt),
+            // **P7**：`Ctrl+F` 打开搜索条、`Ctrl+H` 打开替换条。
+            //
+            // 两者共用一条通道（正文区顶部一行、自绘、零新窗口类）—— 见
+            // `crate::search_panel` 的模块文档。`Ctrl+H` 在别处常是「退格」，
+            // 但本项目的正文退格是 `Backspace`（没有 Ctrl 形态），所以不冲突。
+            v if v == K::VK_F.0 => out.push(ScrollOp::OpenSearch { replace: false }),
+            v if v == K::VK_H.0 => out.push(ScrollOp::OpenSearch { replace: true }),
             v if v == K::VK_A.0 => out.push(ScrollOp::Edit(EditKey::SelectAll)),
             v if v == K::VK_C.0 => out.push(ScrollOp::Edit(EditKey::Copy)),
             v if v == K::VK_X.0 => out.push(ScrollOp::Edit(EditKey::Cut)),
@@ -1745,6 +1923,11 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
             note_close_prompt(run, false);
             invalidate(hwnd, DirtyRegion::body_and_status());
         }
+        // ── P7：搜索 / 替换 ─────────────────────────────────────────────
+        ScrollOp::OpenSearch { replace } => open_search(hwnd, run, replace),
+        ScrollOp::SearchChar(c) => search_char(hwnd, run, c),
+        ScrollOp::SearchBackspace => search_backspace(hwnd, run),
+        ScrollOp::Search(a) => search_action(hwnd, run, a),
     }
 }
 
@@ -1986,6 +2169,9 @@ fn refollow(hwnd: HWND, run: &mut WindowRun, edit_us: u64) {
             .render_with_position(s.total_segment.as_deref(), s.position_text.as_deref());
     });
     update_status_position(hwnd, run);
+    // **P7**：第 1 层（可见区）的命中数 —— 视口变了（滚动/编辑/跳转都要走
+    // 这条路径），所以这里重算一次。搜索条没开时它是 no-op。
+    update_search_visible(run);
     let _ = edit_us;
     invalidate(hwnd, dirty);
 }
@@ -2749,7 +2935,9 @@ fn paint(hwnd: HWND, hdc: HDC) {
                 s.close_prompt
                     .clone()
                     .or_else(|| s.backup_notice.clone())
-                    .or_else(|| s.prompt.as_ref().map(|p| p.display.clone())),
+                    .or_else(|| s.prompt.as_ref().map(|p| p.display.clone()))
+                    // **P7**：搜索条排在最后（关窗面板 > 备份提示 > 输入条 > 搜索条）。
+                    .or_else(|| s.search_bar.as_ref().map(|b| b.display.clone())),
                 s.caret_px,
                 s.selection_rows.clone(),
             )
@@ -3411,6 +3599,96 @@ mod tests {
         assert_eq!(crate::close::decide(&ctx), crate::close::Action::Ask);
     }
 
+    // ── P7：搜索条的接线（不测 Win32，测「键走到哪」）────────────────────
+
+    /// **第三级模式拦截**在 `key_ops` 里的接线：搜索条开着时，`key_ops` 必须
+    /// 把键交给 `search_panel::key_action`，而不是落到正文。
+    ///
+    /// # 为什么这条测试值得存在（它是本阶段唯一碰 `CELL` 的新测试）
+    ///
+    /// `key_ops` 里的三级 `if` 是**唯一**决定「一个按键会改搜索框还是改文档」
+    /// 的地方，而它调 `with_cell` 读全局状态 —— 写错了不会有编译错误，只会
+    /// 「在搜索框里打字把文档改了」。所以这里装一份 `AppState` 进去，验证三件事：
+    ///
+    /// 1. 搜条关着时，`Ctrl+F` 产生 `OpenSearch`；
+    /// 2. 搜条开着时，`Ctrl+F` **不**再产生 `OpenSearch`（而是被搜索条吞掉 ——
+    ///    否则按第二次会重建一个空条，把用户输入的模式清掉）；
+    /// 3. 搜条开着时，`Enter` 产生 `Search(Next)` 而**不是** `Edit(Enter)`
+    ///    （后者会往文档里插一个换行）。
+    #[test]
+    fn the_search_bar_intercepts_keys_before_they_reach_the_document() {
+        let _guard = CELL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "search-keys",
+            ".txt",
+            b"alpha\nbeta\n",
+        );
+        let r = open_file_indexed(file.str(), false, 26, false, None, &mut StartupTrace::new(std::time::Instant::now()));
+        set_content(&r, 0);
+
+        const VK_F: u16 = 0x46;
+        const VK_H: u16 = 0x48;
+        const VK_RETURN: u16 = 0x0D;
+        const VK_ESCAPE: u16 = 0x1B;
+        const VK_X: u16 = 0x58;
+
+        // ① 搜条关着：`Ctrl+F` / `Ctrl+H` 打开对应的条。
+        assert_eq!(
+            key_ops(VK_F, true, false, false),
+            vec![ScrollOp::OpenSearch { replace: false }]
+        );
+        assert_eq!(
+            key_ops(VK_H, true, false, false),
+            vec![ScrollOp::OpenSearch { replace: true }]
+        );
+
+        // ② 装上搜索条（`note_search` 要 `&mut WindowRun`，所以这里直接写两处
+        //    状态 —— 生产路径只有一个写入点，而这条测试要验的是**读取**那一侧）。
+        with_cell(|c| {
+            if let Some(s) = c.state.as_mut() {
+                s.search_bar = Some(SearchBar {
+                    panel: crate::search_panel::Panel::new(false),
+                    display: view::to_wide("查找："),
+                });
+            }
+        });
+
+        // ③ 搜条开着：`Enter` 走搜索（下一处），**不是**往文档插换行。
+        assert_eq!(
+            key_ops(VK_RETURN, false, false, false),
+            vec![ScrollOp::Search(crate::search_panel::Action::Next)],
+            "搜索条开着时 Enter 必须是「下一处」，不能是 `Edit(Enter)`"
+        );
+        // ④ `Esc` 走搜索的关闭（而不是 `CancelSave`）。
+        assert_eq!(
+            key_ops(VK_ESCAPE, false, false, false),
+            vec![ScrollOp::Search(crate::search_panel::Action::Escape)]
+        );
+        // ⑤ 普通字母键被**吞掉**（空 `Vec`），绝不落成 `TypeChar`。
+        assert!(
+            key_ops(VK_X, false, false, false).is_empty(),
+            "搜索条开着时字母键必须被吞掉（否则会改文档）"
+        );
+        // ⑥ `Ctrl+F` 在搜条开着时不再产生 `OpenSearch`（不清空用户输入）。
+        assert!(
+            key_ops(VK_F, true, false, false).is_empty(),
+            "搜条已经开着时 Ctrl+F 不该重建它"
+        );
+        // ⑦ 退格走搜索框。
+        assert_eq!(
+            key_ops(0x08, false, false, false),
+            vec![ScrollOp::SearchBackspace]
+        );
+
+        // 收尾：把搜条关掉，免得影响同一二进制里的其它测试。
+        with_cell(|c| {
+            if let Some(s) = c.state.as_mut() {
+                s.search_bar = None;
+            }
+        });
+    }
+
     #[test]
     fn save_as_settlement_moves_the_status_parts_to_the_new_name() {
         // 「另存为之后状态栏文件名要变」—— 这条测的是 `settle_save_as` 的那几行
@@ -3435,7 +3713,610 @@ mod tests {
 
 
 
-// ── P4b 的辅助函数 ──────────────────────────────────────────────────────
+// ── P7：搜索 / 替换（SPEC §6.4 / FR-3.1·3.2·3.4·3.6）────────────────────────
+//
+// # 一条路径，五步
+//
+// ```text
+// ① Ctrl+F / Ctrl+H  → open_search：建 SearchState → 开条 → 状态栏
+// ② 每次按键/选项变   → restart_search：第 3 层重起（后台线程），第 1/2 层按需重算
+// ③ 每轮消息间隙      → poll_search：进度写状态栏（`搜索中 42% (1,234 处)`）
+// ④ Enter / Shift+Enter / F3 → goto_hit：在 hits 里挑一处，选区高亮 + 滚动
+// ⑤ Ctrl+Enter / Alt+Enter   → replace_one / replace_all（一个撤销单元）
+// ```
+//
+// # 第 1 / 2 / 3 层各自什么时候跑
+//
+// | 层 | 时机 | 谁调 |
+// |---|---|---|
+// | 1（可见区） | 每次按键 + 每次滚动之后 | `update_search_visible`（由 `refollow` / `apply_scroll` 调） |
+// | 2（一屏） | 按键之后要「就近跳一处」时 | `goto_hit` 的回退路径 |
+// | 3（全文件） | 每次模式/选项变化 | `restart_search`（后台线程） |
+//
+// 第 1 层的命中用来做**即时反馈**（状态栏的 `本屏 N 处`），第 2 层用来「就近
+// 找下一处」（全文件结果还没到、或者用户就在附近编辑时），第 3 层用来「共 N 处」
+// 与后面所有跳转。
+
+/// `Ctrl+F` / `Ctrl+H`：打开搜索条。
+///
+/// # 已经是同一模式时「重新聚焦」而不是「重置」
+///
+/// 用户按第二次 `Ctrl+F` 时想的是「回到搜索框」，不是「把上次搜的东西清掉」——
+/// 所以已经开着就只重画一次（不清内容）。但**从查找条按 `Ctrl+H`** 要升级成
+/// 替换条（保留已输入的模式），这是唯一需要改模式的情形。
+fn open_search(hwnd: HWND, run: &mut WindowRun, replace: bool) {
+    if run.opened.doc.is_none() {
+        // 没有文档（打开失败 / 二进制档）：明确说一句，而不是静默无效。
+        set_save_status(Some("没有可搜索的文档".into()));
+        invalidate(hwnd, DirtyRegion::status_only());
+        return;
+    }
+    let existing = match run.search.as_mut() {
+        Some(st) => {
+            // 已经在跑了：`Ctrl+F` 只重画；`Ctrl+H` 升级成替换条并重新起任务
+            // （选项没变，所以那股后台任务其实可以留着 —— 内容与选项都没动，
+            // 命中集仍然有效）。
+            if replace && !st.panel.is_replace_mode() {
+                let options = st.panel.options();
+                let find = st.panel.find_bytes().to_vec();
+                let mut panel = crate::search_panel::Panel::new(true);
+                for b in find {
+                    // `push` 收 `char`；模式里可能有 CJK，所以要按 UTF-8 解码。
+                    // 这里用 lossy 解码而不是逐字节 push：面板的输入通道本来就是
+                    // 字符级的（见 `search_panel::Panel::push`）。
+                    if let Ok(s) = std::str::from_utf8(&[b]) {
+                        if let Some(c) = s.chars().next() {
+                            panel.push(c);
+                        }
+                    }
+                }
+                if options.case_sensitive {
+                    panel.toggle_case();
+                }
+                if options.whole_word {
+                    panel.toggle_word();
+                }
+                st.panel = panel;
+            }
+            true
+        }
+        None => false,
+    };
+    if !existing {
+        run.search = Some(SearchState::new(replace));
+    }
+    note_search(run, true);
+    invalidate(hwnd, DirtyRegion::body_and_status());
+    // 一开条就起第 3 层（模式为空时它会立刻报「请输入」，不起线程）。
+    restart_search(hwnd, run);
+}
+
+/// 打开 / 关闭搜索条（**唯一的写入点**：`WindowRun::search` 与 `AppState`
+/// 的两处状态一起改 —— 与 `note_close_prompt` 同一纪律）。
+fn note_search(run: &mut WindowRun, open: bool) {
+    let bar = if open {
+        run.search
+            .as_ref()
+            .map(|st| SearchBar {
+                panel: st.panel.clone(),
+                display: view::to_wide(&st.panel.title()),
+            })
+    } else {
+        None
+    };
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.search_bar = bar;
+            s.pending = DirtyRegion::body_and_status();
+        }
+    });
+}
+
+/// 关掉搜索条：取消后台任务、清掉结果、回正文。
+///
+/// # 为什么要 `cancel` 而不是直接 `drop`
+///
+/// `SearchJob::drop` 会取消并 join —— 那会在**主线程**上等一个最长 1 MiB 的
+/// 窗口扫描（约 0.3 ms，可接受）。但显式 `cancel` 让「先置标志再 drop」的
+/// 意图可读，也让将来改成「不 join」时不必改调用点。
+fn close_search(hwnd: HWND, run: &mut WindowRun) {
+    if let Some(mut st) = run.search.take() {
+        if let Some(job) = st.job.take() {
+            job.cancel();
+        }
+    }
+    note_search(run, false);
+    invalidate(hwnd, DirtyRegion::body_and_status());
+}
+
+/// 搜索条收一个字符。
+fn search_char(hwnd: HWND, run: &mut WindowRun, ch: char) {
+    let changed = match run.search.as_mut() {
+        Some(st) => st.panel.push(ch),
+        None => false,
+    };
+    if changed {
+        after_panel_edit(hwnd, run);
+    }
+}
+
+/// 搜索条退格。
+fn search_backspace(hwnd: HWND, run: &mut WindowRun) {
+    let changed = match run.search.as_mut() {
+        Some(st) => st.panel.backspace(),
+        None => false,
+    };
+    if changed {
+        after_panel_edit(hwnd, run);
+    }
+}
+
+/// 面板内容/选项变了之后：重画条 + 重起第 3 层 + 刷状态栏。
+///
+/// # 为什么每次按键都重起全文搜索
+///
+/// 因为「查什么」变了，旧结果全部失效。重起的代价是**一次窗口扫描**（1 MiB，
+/// 0.3 ms）—— 而界面不必等它：`restart_search` 只是取消旧任务、起新线程、
+/// 立刻返回。用户打字时第 3 层永远在「追」最新那个模式，而第 1 层（可见区）
+/// 是同步的，所以屏幕上永远有即时反馈。
+fn after_panel_edit(hwnd: HWND, run: &mut WindowRun) {
+    if let Some(bar) = with_cell(|c| {
+        c.state
+            .as_mut()
+            .and_then(|s| s.search_bar.as_mut())
+            .map(|b| {
+                if let Some(st) = run.search.as_ref() {
+                    b.panel = st.panel.clone();
+                }
+                b.refresh();
+            })
+    }) {
+        let _ = bar;
+    }
+    restart_search(hwnd, run);
+    invalidate(hwnd, DirtyRegion::body_and_status());
+}
+
+/// 重起第 3 层（全文件搜索）。
+///
+/// # 为什么要 `SearchSource::capture`
+///
+/// 后台线程不能持有 `Document`（主线程要拿它画屏幕）。`capture` 拍一份
+/// 「片段序列 + 两条只读通道」的快照，代价 = 拷一份修改缓冲（**不是文件大小**）。
+/// 1 GiB 未编辑的文档上它是**零字节**（修改缓冲为空）。
+///
+/// # 模式非法时不起线程
+///
+/// 空模式 / 正则元字符都不该跑一遍全文 —— 那会让「按了一个 `(` 然后 2 秒 CPU
+/// 满载」变成用户能感觉到的事。状态栏会显示 `PatternError::message()`。
+fn restart_search(hwnd: HWND, run: &mut WindowRun) {
+    let Some(st) = run.search.as_mut() else {
+        return;
+    };
+    // 旧任务先取消（它可能还在跑）。
+    if let Some(job) = st.job.take() {
+        job.cancel();
+    }
+    st.hits.clear();
+    st.complete = false;
+    st.truncated = false;
+    st.current = None;
+
+    let Some(pattern) = st.panel.pattern().ok() else {
+        // 模式非法：没有可跳的，状态栏显示错误（`panel.status` 会给我们那句字）。
+        refresh_search_status(hwnd, run);
+        return;
+    };
+    let Some(doc) = run.opened.doc.as_mut() else {
+        return;
+    };
+    let source = projectdocs_core::SearchSource::capture(doc);
+    st.job = Some(projectdocs_core::SearchJob::spawn(source, pattern));
+    refresh_search_status(hwnd, run);
+}
+
+/// 主线程的消息间隙：把第 3 层的进度写进状态栏，跑完就收结果。
+///
+/// 返回 `true` 表示这一次真的改了什么（诊断用；与 `poll_save` 同一形状）。
+///
+/// # 只在**文字变了**的时候重画
+///
+/// `搜索中 42%` → `搜索中 43%` 是每 0.3 ms 一次的事，若每次都整窗失效，
+/// 状态栏会以 3000 Hz 重画。判据是「要显示的那句字变了没有」—— 百分比本身
+/// 就是粗粒度的，所以一秒钟大约变几十次，而不是几千次。
+pub fn poll_search(hwnd: HWND, run: &mut WindowRun) -> bool {
+    let Some(st) = run.search.as_mut() else {
+        return false;
+    };
+    let Some(job) = st.job.as_ref() else {
+        return false;
+    };
+    if !job.is_done() {
+        return refresh_search_status(hwnd, run);
+    }
+    // ── 完成：取走结果（`take` 之后 `Drop` 不再 join，线程已经结束了）──
+    let job = st.job.take().expect("上面刚判断过");
+    let outcome = job.take_finished();
+    if let Some(out) = outcome {
+        st.hits = out.hits;
+        st.complete = out.complete;
+        st.truncated = out.truncated;
+        // 截断时状态栏要如实说 —— 「共 1,234 处」而其实有两千万处是骗人。
+        if out.truncated {
+            st.hits.shrink_to_fit();
+        }
+    }
+    refresh_search_status(hwnd, run);
+    true
+}
+
+/// `Esc`：取消正在跑的全文件搜索（保留已找到的命中）。
+///
+/// 返回 `true` 表示真的取消了什么（`false` = 没有搜索在跑，`Esc` 应当关闭条）。
+fn cancel_search(hwnd: HWND, run: &mut WindowRun) -> bool {
+    let Some(st) = run.search.as_mut() else {
+        return false;
+    };
+    let Some(job) = st.job.take() else {
+        return false;
+    };
+    job.cancel();
+    // `take_finished` 在「已取消」时也会成功 —— 拿回已完成的那部分。
+    if let Some(out) = job.take_finished() {
+        st.hits = out.hits;
+        st.complete = false;
+        st.truncated = out.truncated;
+    }
+    refresh_search_status(hwnd, run);
+    invalidate(hwnd, DirtyRegion::status_only());
+    true
+}
+
+/// 搜索条的键盘动作。
+fn search_action(hwnd: HWND, run: &mut WindowRun, action: crate::search_panel::Action) {
+    use crate::search_panel::Action;
+    match action {
+        Action::Escape => {
+            // 先取消（若在跑），再关 —— 两次 `Esc` 的语义见 `search_panel` 的模块文档。
+            if !cancel_search(hwnd, run) {
+                close_search(hwnd, run);
+            }
+        }
+        Action::Next => goto_hit(hwnd, run, true),
+        Action::Previous => goto_hit(hwnd, run, false),
+        Action::ReplaceOne => replace_current(hwnd, run),
+        Action::ReplaceAll => replace_all(hwnd, run),
+        Action::ToggleCase | Action::ToggleWord => {
+            let changed = match run.search.as_mut() {
+                Some(st) => {
+                    if action == Action::ToggleCase {
+                        st.panel.toggle_case();
+                    } else {
+                        st.panel.toggle_word();
+                    }
+                    true
+                }
+                None => false,
+            };
+            if changed {
+                after_panel_edit(hwnd, run);
+            }
+        }
+        Action::SwitchField => {
+            let changed = match run.search.as_mut() {
+                Some(st) => st.panel.tab(),
+                None => false,
+            };
+            if changed {
+                if let Some(bar) = with_cell(|c| {
+                    c.state
+                        .as_mut()
+                        .and_then(|s| s.search_bar.as_mut())
+                        .map(|b| {
+                            if let Some(st) = run.search.as_ref() {
+                                b.panel = st.panel.clone();
+                            }
+                            b.refresh();
+                        })
+                }) {
+                    let _ = bar;
+                }
+                invalidate(hwnd, DirtyRegion::body_only());
+            }
+        }
+        Action::Swallow => {}
+    }
+}
+
+/// 跳一处命中：**选区高亮** + 滚动到可见。
+///
+/// # 三层在这里汇合（顺序有讲究）
+///
+/// 1. 有全文件结果（`hits` 非空）→ 在它里面挑（`core::search::pick`）；
+/// 2. 没有（还在跑 / 模式刚变）→ 用**第 2 层** `search_around` 就近找一处；
+/// 3. 连附近都没有 → 状态栏说「无结果」（不静默）。
+///
+/// 「有全文件结果就只用它」而不是「两层混着挑」：混着来会让「下一处」的顺序
+/// 依赖后台线程跑到哪了 —— 用户按两次 `Enter` 可能得到同一处（一次来自附近、
+/// 一次来自全文）。所以第 2 层只在**没有**全文结果时当兜底。
+fn goto_hit(hwnd: HWND, run: &mut WindowRun, forward: bool) {
+    let Some(st) = run.search.as_ref() else {
+        return;
+    };
+    let target = {
+        let caret = run.editing.as_ref().map(|e| e.editor.offset()).unwrap_or(0);
+        match projectdocs_core::pick(&st.hits, caret, forward, true) {
+            Some(h) => Some((
+                h.offset,
+                h.len,
+                st.hits.iter().position(|x| x.offset == h.offset),
+            )),
+            None => {
+                // 第 2 层兜底：光标附近。模式非法或没有文档时**返回 `None`**
+                // （而不是 `?` —— 本函数要负责把「无结果」说给用户听）。
+                let nearby = match (st.panel.pattern(), run.opened.doc.as_mut()) {
+                    (Ok(pattern), Some(doc)) => {
+                        projectdocs_core::search_around(doc, &pattern, caret)
+                    }
+                    _ => Vec::new(),
+                };
+                projectdocs_core::pick(&nearby, caret, forward, true)
+                    .map(|h| (h.offset, h.len, None))
+            }
+        }
+    };
+    let Some((offset, len, index)) = target else {
+        // 没有可跳的：状态栏说「无结果」（而不是让 `Enter` 看起来没反应）。
+        set_save_status(Some("无结果".into()));
+        update_status_position(hwnd, run);
+        invalidate(hwnd, DirtyRegion::status_only());
+        return;
+    };
+    if let Some(st) = run.search.as_mut() {
+        st.current = index;
+    }
+    // ① 选区高亮（复用 `caret::Caret` 的选区与 `view` 的选区底色）。
+    if let Some(ed) = run.editing.as_mut() {
+        ed.editor.caret = crate::caret::Caret {
+            anchor: offset,
+            head: offset + u64::from(len),
+            goal: None,
+        };
+    }
+    // ② 滚动到可见 + 重排 + 状态栏。走 `refollow` —— 它是「光标之后的一切」的
+    //    唯一实现（选区矩形、滚动、位置段都在里面）。
+    refollow(hwnd, run, 0);
+}
+
+/// `Ctrl+Enter`：替换**当前**这处，然后跳到下一处。
+fn replace_current(hwnd: HWND, run: &mut WindowRun) {
+    let Some(st) = run.search.as_ref() else {
+        return;
+    };
+    if !st.panel.is_replace_mode() {
+        return;
+    }
+    let Some(index) = st.current else {
+        // 还没跳到任何一处：先跳一处（这是「Ctrl+Enter 在没跳的时候」最合理的动作）。
+        goto_hit(hwnd, run, true);
+        return;
+    };
+    let Some(hit) = st.hits.get(index).copied() else {
+        return;
+    };
+    let replacement = st.panel.replace_bytes().to_vec();
+    let Some(doc) = run.opened.doc.as_mut() else {
+        return;
+    };
+    match projectdocs_core::replace_hits(doc, &[hit], &replacement) {
+        Ok(report) => {
+            set_save_status(Some(format!("已替换 1 处（{} 字节）", report.len_delta + i64::from(hit.len))));
+            // 替换之后偏移全变了：结果集失效，重起第 3 层。
+            restart_search(hwnd, run);
+            // 光标停在替换后的位置。
+            if let Some(ed) = run.editing.as_mut() {
+                ed.editor.caret = crate::caret::Caret::at(hit.offset + replacement.len() as u64);
+            }
+            refollow(hwnd, run, 0);
+        }
+        Err(e) => {
+            set_save_status(Some(format!("替换失败：{e}")));
+            invalidate(hwnd, DirtyRegion::status_only());
+        }
+    }
+}
+
+/// `Alt+Enter`：**全部替换**（一个撤销单元）。
+///
+/// # 替换之前先给预览
+///
+/// FR-3.6 要求「预览差异」。最小实现是**在状态栏报「将替换 N 处」并列出前 K 处
+/// 的前后片段**（`core::search::preview_replace`）。状态栏放不下 K 段，所以：
+///
+/// - 状态栏：`将替换 N 处`（执行之后变成 `已替换 N 处（可 Ctrl+Z 撤销）`）；
+/// - `PDC_DEBUG_SEARCH=1` 时把前 5 处的前后片段打到 stderr（开发期验收用）。
+///
+/// 全量 diff 不做，如实标注在 `core::search::ReplacePreview::DIFF_NOTE`。
+fn replace_all(hwnd: HWND, run: &mut WindowRun) {
+    let Some(st) = run.search.as_ref() else {
+        return;
+    };
+    if !st.panel.is_replace_mode() {
+        return;
+    }
+    if st.job.is_some() {
+        set_save_status(Some("搜索还在进行，等一下再全部替换".into()));
+        invalidate(hwnd, DirtyRegion::status_only());
+        return;
+    }
+    if st.hits.is_empty() {
+        set_save_status(Some("无结果：没有可替换的命中".into()));
+        invalidate(hwnd, DirtyRegion::status_only());
+        return;
+    }
+    let replacement = st.panel.replace_bytes().to_vec();
+    let hits = st.hits.clone();
+    let truncated = st.truncated;
+    let pattern = match st.panel.pattern() {
+        Ok(p) => p,
+        Err(e) => {
+            set_save_status(Some(e.message()));
+            invalidate(hwnd, DirtyRegion::status_only());
+            return;
+        }
+    };
+    let Some(doc) = run.opened.doc.as_mut() else {
+        return;
+    };
+
+    // ① 预览（前 5 处）：开发期打到 stderr。
+    if std::env::var("PDC_DEBUG_SEARCH").is_ok() {
+        let pv = projectdocs_core::preview_replace(doc, &pattern, &hits, &replacement, 5);
+        eprintln!("debug_search: {}", pv.summary(replacement.len()));
+        for it in &pv.items {
+            eprintln!("  @{} 「{}」→「{}」", it.hit.offset, it.matched, it.after_replace);
+        }
+    }
+
+    // ② 执行（**一个**撤销单元，见 `core::search::replace_hits`）。
+    match projectdocs_core::replace_hits(doc, &hits, &replacement) {
+        Ok(report) => {
+            let tail = if truncated {
+                "（结果曾截断，只替换了已找到的部分）"
+            } else {
+                ""
+            };
+            set_save_status(Some(format!(
+                "已替换 {} 处{tail}（Ctrl+Z 一次撤销）",
+                report.replaced
+            )));
+            let total = doc_len(run);
+            if let Some(ed) = run.editing.as_mut() {
+                let at = hits.last().map(|h| h.offset).unwrap_or(0);
+                ed.editor.caret = crate::caret::Caret::at(at.min(total));
+            }
+            restart_search(hwnd, run);
+            refollow(hwnd, run, 0);
+        }
+        Err(e) => {
+            set_save_status(Some(format!("替换失败：{e}")));
+            invalidate(hwnd, DirtyRegion::status_only());
+        }
+    }
+}
+
+/// 当前文档长度（`0` = 没有文档）。替换之后把光标夹回合法范围要用它。
+fn doc_len(run: &WindowRun) -> u64 {
+    run.opened.doc.as_ref().map(|d| d.len()).unwrap_or(0)
+}
+
+/// 把搜索那一句写进状态栏（只在**文字变了**的时候重画）。
+///
+/// # 为什么占用 `save_status` 那个槽位
+///
+/// 状态栏的每个槽位各管一件事（P4b / P5 / P6 一路下来定下的纪律）：「搜索中
+/// 42%」是**用户正在等待的状态**，与「保存中 42%」同类，比「UTF-8 · LF」重要。
+/// 复用同一个字段而不是新开一个：两个过程不可能同时有意义（搜索时按 `Ctrl+S`
+/// 会覆盖它，那时用户更关心保存）。
+fn refresh_search_status(hwnd: HWND, run: &mut WindowRun) -> bool {
+    let Some(st) = run.search.as_ref() else {
+        return false;
+    };
+    let text = if st.truncated {
+        match st.progress() {
+            Some((n, _, true)) => format!("共 {} 处（已截断，只保留前 100 万处）", group_u64(n)),
+            _ => st.panel.status(st.progress()),
+        }
+    } else {
+        st.panel.status(st.progress())
+    };
+    let changed = with_cell(|c| {
+        let Some(s) = c.state.as_mut() else {
+            return false;
+        };
+        if s.save_status.as_deref() == Some(text.as_str()) {
+            return false;
+        }
+        s.save_status = Some(text);
+        true
+    });
+    if changed {
+        update_status_position(hwnd, run);
+        invalidate(hwnd, DirtyRegion::status_only());
+    }
+    changed
+}
+
+/// 千分位分组（与 `search_panel` 里那个同口径；`app` 这边也要用一次）。
+fn group_u64(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// **第 1 层**：把「本屏有几处命中」算出来（供状态栏即时反馈）。
+///
+/// # 为什么它不返回命中
+///
+/// 第 1 层的命中**不存**：它每帧都可能变（滚动、编辑），而存下来就要处理
+/// 「什么时候失效」——那是第二套生命周期。这里只算**一个数字**给状态栏，
+/// 真正的跳转由第 2/3 层负责。这也是「三层成本各不同」在代码里的样子：
+/// 第 1 层只值一个计数器。
+///
+/// # 它必须极便宜
+///
+/// 它由 `refollow` / `apply_scroll` 调 —— 每次滚动一帧就来一次。范围是**视口**
+/// （`grid.top_line ..= grid.last_line()`），上限 [`VISIBLE_CAP`]（1 MiB）。
+/// 实测 26 行 ≈ 2 KiB 的内容上它是**几微秒**。
+fn update_search_visible(run: &mut WindowRun) {
+    let Some(st) = run.search.as_mut() else {
+        return;
+    };
+    if st.job.is_some() {
+        // 第 3 层在跑时状态栏显示进度，第 1 层的数字没人看 —— 省掉这次扫描。
+        return;
+    }
+    let Ok(pattern) = st.panel.pattern() else {
+        return;
+    };
+    let Some(doc) = run.opened.doc.as_mut() else {
+        return;
+    };
+    // 视口的字节区间：顶行行首 ..= 末行行尾。
+    let (top, bottom) = with_cell(|c| {
+        c.state
+            .as_ref()
+            .map(|s| (s.viewport.top_line, s.viewport.top_line + s.viewport.page_rows as u64))
+            .unwrap_or((0, 0))
+    });
+    let (Some(start), Some(end)) = (doc.offset_of_line(top), doc.offset_of_line(bottom)) else {
+        return;
+    };
+    let hits = projectdocs_core::search_visible(doc, &pattern, start, end);
+    st.visible_hits = hits.len() as u64;
+}
+
+/// 搜索条开着时，正文顶部那一条要画什么（`paint` 用）。
+///
+/// 优先级与 `close_prompt` / `backup_notice` / `prompt` 同一张表：关窗面板 >
+/// 备份提示 > 输入条 > **搜索条**。搜索条排最后是因为它是用户自己叫出来的、
+/// 且最容易再叫一次（`Ctrl+F`）。
+/// 搜索条开着时，正文顶部那一条要画什么（`paint` 用）。
+///
+/// 优先级与 `close_prompt` / `backup_notice` / `prompt` 同一张表：关窗面板 >
+/// 备份提示 > 输入条 > **搜索条**。搜索条排最后是因为它是用户自己叫出来的、
+/// 且最容易再叫一次（`Ctrl+F`）。
+///
+/// 这里只读 `AppState::search_bar`（窗口过程那一侧的镜像）—— 搜索的结果集与
+/// 后台任务不在这条链上，所以「画一帧」不碰任何搜索状态。
+
+
 
 /// 正文字体的实际像素度量：`(字宽, 行高, 行号槽宽)`。
 ///
@@ -3765,3 +4646,11 @@ pub fn dbg_log(msg: &str) {
         let _ = writeln!(f, "{msg}");
     }
 }
+
+
+
+
+
+
+
+

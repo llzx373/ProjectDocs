@@ -73,6 +73,13 @@ path = "src/bin/edit.rs"
 name = "save"
 path = "src/bin/save.rs"
 
+# `search`：1 GB 文件里搜一个词组 —— **首结果多久出、多久扫完、扫了多少字节** ——
+# P7 的验收（SPEC §6.4 / FR-3.1·3.2 / NFR-1.7）。硬断言 `first_hit_us <= 1 s`。
+# 另报「取消延迟」：置标志之后多久真的停下来（应收敛到毫秒级）。
+[[bin]]
+name = "search"
+path = "src/bin/search.rs"
+
 [dependencies]
 projectdocs-core.workspace = true
 projectdocs-text.workspace = true
@@ -80,6 +87,7 @@ projectdocs-text.workspace = true
 rayon.workspace = true
 # **仅测试用**：各基准的 `#[cfg(test)] mod tests` 要把临时文件落在仓库内。
 projectdocs-testutil.workspace = true
+
 
 
 

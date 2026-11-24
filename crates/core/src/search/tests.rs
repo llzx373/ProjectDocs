@@ -1,0 +1,1054 @@
+//! 搜索模块的测试装置与全部单测。
+//!
+//! # 三条纪律（与 `piece::tests` / `index::tests` 一致）
+//!
+//! 1. **参考实现是朴素的 `windows()`**：每个「引擎给出的命中」都要与「把整份内容
+//!    拼成一个 `Vec` 之后逐字节搜」的结果**完全相等**（顺序、偏移、长度）。这是
+//!    本模块唯一能证明「跨段 / 跨窗口 / 两种来源都正确」的办法 —— 靠推理不行，
+//!    因为这一类 bug 的形态恰恰是「大多数时候对」。
+//! 2. **窗口大小可注入**：[`Fixture`] 直接把 [`super::Scan`] 的窗口长度换成 1–7 字节，
+//!    于是「1 MiB 边界」上的那类错误在**每个字节**上都被压一遍。用真实的 1 MiB
+//!    窗口只能测到一个边界，而一个边界上的巧合足以让测试变绿。
+//! 3. **不碰 `benchdata/`**：临时文件一律走 `projectdocs_testutil::TempPath`
+//!    （落在 `.pdc-tmp/`）。
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use projectdocs_testutil::TempPath;
+
+use super::*;
+use crate::document::Document;
+
+// ── 装置：可注入窗口大小的扫描 ────────────────────────────────────────────
+
+/// 用**任意窗口长度**在 `[start, end)` 上跑一遍扫描，返回 `(命中, 扫过的字节)`。
+///
+/// 生产路径的窗口长度是 [`super::WINDOW`]（1 MiB），而这里换成 1–7 —— 目的是让
+/// 「窗口边界」这件事在每个字节上都被压到。除此之外**走的是同一条代码**
+/// （`Scan` + `Matcher`），只有「推进步长」是从参数来的。
+///
+/// # 为什么顺序表要**先量后写回**
+///
+/// 测试里抄一遍推进顺序，最危险的失败方式是「测试与生产一起错」。所以这里
+/// 逐字对应 `Scan::step` 里那张表（`from` / `read_from` / `reported_upto`），
+/// 并且**只**改 `WINDOW` 这个常量 —— 唯一的自由度就是窗口长度。
+fn scan_with_window<R: WindowReader + ?Sized>(
+    reader: &mut R,
+    pattern: &Pattern,
+    start: ByteOffset,
+    end: ByteOffset,
+    window: u64,
+) -> (Vec<Hit>, u64) {
+    let mut out = Vec::new();
+    let mut scan = Scan::new(Arc::new(pattern.clone()), start, end, window);
+    while !scan.finished {
+        let from = scan.next;
+        let own_from = scan.reported_upto;
+        let back = (pattern.len() as u64).saturating_sub(1);
+        let read_from = own_from.saturating_sub(back);
+        let to = (from + window + back).min(scan.end);
+        let got = reader.read_window(read_from, to, &mut scan.window);
+        if got == 0 {
+            scan.finished = true;
+            scan.complete = from >= scan.end;
+            break;
+        }
+        scan.scanned += got as u64;
+        scan.scratch.clear();
+        let found = scan
+            .matcher
+            .collect(&scan.window, own_from, reader, &mut scan.scratch);
+        scan.hits += found as u64;
+        out.extend(scan.scratch.drain(..));
+        let covered_to = scan.window.from + got as ByteOffset;
+        let own_to = (from + window).min(scan.end);
+        scan.reported_upto = own_to;
+        scan.next = own_to;
+        let short = got < (to - read_from) as usize;
+        if scan.next >= scan.end || covered_to < own_to || short {
+            scan.finished = true;
+            scan.complete = scan.next >= scan.end && covered_to >= scan.end;
+        }
+    }
+    (out, scan.scanned)
+}
+
+/// **参考实现**：把整份内容拼成一个 `Vec`，逐字节 `windows()` 搜索。
+///
+/// # 不重叠语义（与 `memchr::memmem` 一致）
+///
+/// 找到一处之后从**命中之后**继续（`i += needle.len()`），而不是 `i += 1`。
+/// 这是所有编辑器的「查找」语义：`aaaa` 里搜 `aa` 得到 **两** 处（0 与 2），
+/// 而不是三处（0/1/2）。`memmem::find_iter` 就是这个语义 —— 参考实现必须与
+/// 被验证的那一侧采用同一条规则，否则对拍测的是「两种语义谁对」，而不是
+/// 「窗口拼接对不对」。
+fn naive(content: &[u8], pattern: &Pattern, start: usize, end: usize) -> Vec<Hit> {
+    let np = pattern.options();
+    let needle: Vec<u8> = if np.case_sensitive {
+        pattern.as_bytes().to_vec()
+    } else {
+        pattern.as_bytes().iter().map(u8::to_ascii_lowercase).collect()
+    };
+    let hay: Vec<u8> = if np.case_sensitive {
+        content.to_vec()
+    } else {
+        content.iter().map(u8::to_ascii_lowercase).collect()
+    };
+    let mut out = Vec::new();
+    let end = end.min(content.len());
+    if needle.is_empty() || needle.len() > end.saturating_sub(start) + start {
+        return out;
+    }
+    let mut i = start;
+    while i + needle.len() <= end {
+        if hay[i..i + needle.len()] == needle[..] {
+            let ok = if np.whole_word {
+                let left_ok = i == 0
+                    || !is_word_byte(content[i - 1]);
+                let right_ok = i + needle.len() >= content.len()
+                    || !is_word_byte(content[i + needle.len()]);
+                left_ok && right_ok
+            } else {
+                true
+            };
+            if ok {
+                out.push(Hit {
+                    offset: i as ByteOffset,
+                    len: needle.len() as u32,
+                });
+            }
+            // 不重叠：命中之后继续。
+            i += needle.len();
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// 一个内存文档：把内容写进临时文件，再用真实的 `Document` 打开它。
+///
+/// 为什么不用假的 `WindowReader` 直接测：本模块最容易错的地方是**跨片段**，
+/// 而片段是 `PieceTree` 的产物 —— 只有真文档 + 真编辑才会产生多种切分。
+struct Fixture {
+    file: TempPath,
+}
+
+impl Fixture {
+    fn new(name: &str, content: &[u8]) -> (Self, Document) {
+        let file = TempPath::with_ext("core/search", name, ".bin", content);
+        let doc = Document::open(file.path()).expect("打开测试文件");
+        (Self { file }, doc)
+    }
+
+    /// 让文件在 `Drop` 时被删掉之前先关掉文档（Windows 上映射还开着也能删，
+    /// 但显式 `drop` 更稳）。
+    fn path(&self) -> &std::path::Path {
+        self.file.path()
+    }
+}
+
+/// 编辑之后的文档：`[前缀][插入][后缀]`，于是片段树里同时有 `Original` 与 `Add`。
+fn edited(name: &str, prefix: &[u8], inserted: &[u8], suffix: &[u8]) -> (Fixture, Document) {
+    let mut content = Vec::new();
+    content.extend_from_slice(prefix);
+    content.extend_from_slice(suffix);
+    let (fx, mut doc) = Fixture::new(name, &content);
+    if !inserted.is_empty() {
+        doc.insert(prefix.len() as ByteOffset, inserted).unwrap();
+        doc.end_edit();
+    }
+    (fx, doc)
+}
+
+// ── 模式：编译与拒绝 ──────────────────────────────────────────────────────
+
+#[test]
+fn empty_pattern_is_rejected_with_a_readable_message() {
+    assert_eq!(
+        Pattern::new(b"", SearchOptions::default()),
+        Err(PatternError::Empty)
+    );
+    assert!(PatternError::Empty.message().contains("请输入"));
+}
+
+#[test]
+fn regex_metacharacters_are_refused_but_plain_text_is_not() {
+    // 成对括号 + `\` + 字母：判成正则。
+    for raw in ["a(b)c", "x[0-9]", "a{2}", r"\d+", r"\w"] {
+        let err = Pattern::new(raw.as_bytes(), SearchOptions::default()).unwrap_err();
+        assert!(
+            matches!(err, PatternError::RegexUnsupported { .. }),
+            "{raw:?} 应当被当成正则而拒绝，得到 {err:?}"
+        );
+        assert!(err.message().contains("暂不支持正则"), "{}", err.message());
+    }
+    // 普通文本：**不得**被拒绝（`1.5` / `file*` / `a|b` 都是常见搜索）。
+    for raw in ["1.5", "file*", "a|b", "为什么？", "a(b", r"C:\\Users\\x", r"C:\\Windows\\System32"] {
+        assert!(
+            Pattern::new(raw.as_bytes(), SearchOptions::default()).is_ok(),
+            "{raw:?} 是普通文本，不该被拒绝"
+        );
+    }
+}
+
+#[test]
+fn pattern_length_and_bytes_are_preserved() {
+    let p = Pattern::from_str("AbC", SearchOptions::default()).unwrap();
+    assert_eq!(p.len(), 3);
+    assert_eq!(p.as_bytes(), b"AbC", "原文必须原样保存（回显要用）");
+    assert_eq!(p.needle(), b"abc", "不敏感时 needle 折叠 ASCII 大小写");
+    let q = Pattern::from_str("AbC", SearchOptions::case_only()).unwrap();
+    assert_eq!(q.needle(), b"AbC", "敏感时 needle 就是原文");
+}
+
+// ── 第 1 层 / 第 2 层 ────────────────────────────────────────────────────
+
+#[test]
+fn visible_search_only_reports_hits_inside_the_range() {
+    let (_fx, mut doc) = Fixture::new("visible", b"one two one two one\n");
+    let p = Pattern::from_str("one", SearchOptions::case_only()).unwrap();
+    // 只看 `[8, 21)`（`two one two one`）：命中的两处 `one` 在 8 与 16。
+    let hits = search_visible(&mut doc, &p, 8, 21);
+    assert_eq!(
+        hits,
+        vec![
+            Hit { offset: 8, len: 3 },
+            Hit { offset: 16, len: 3 },
+        ],
+        "第 1 层必须只报范围内的命中"
+    );
+    // 全区间：三处。
+    let doc_len = doc.len();
+    let all = search_visible(&mut doc, &p, 0, doc_len);
+    assert_eq!(all.len(), 3);
+}
+
+#[test]
+fn visible_search_is_capped_but_ring_search_is_wider() {
+    // 造一个 3 MiB 的内容，命中在 2 MiB 处：第 1 层（上限 1 MiB）看不见，
+    // 第 2 层（光标在附近）看得见。
+    let mut content = vec![b'x'; 3 * 1024 * 1024];
+    content[2 * 1024 * 1024 + 5] = b'Q';
+    let (_fx, mut doc) = Fixture::new("cap", &content);
+    let p = Pattern::from_str("Q", SearchOptions::case_only()).unwrap();
+    assert!(
+        { let len = doc.len(); search_visible(&mut doc, &p, 0, len).is_empty() },
+        "第 1 层只看前 {} 字节", VISIBLE_CAP
+    );
+    let near = search_around(&mut doc, &p, 2 * 1024 * 1024);
+    assert_eq!(near.len(), 1, "第 2 层在光标附近找得到");
+    assert_eq!(near[0].offset, 2 * 1024 * 1024 + 5);
+}
+
+#[test]
+fn ring_search_covers_both_sides_of_the_caret() {
+    let mut content = Vec::new();
+    content.extend_from_slice(b"AAA");
+    content.extend(std::iter::repeat(b'.').take(1000));
+    content.extend_from_slice(b"AAA");
+    content.extend(std::iter::repeat(b'.').take(1000));
+    content.extend_from_slice(b"AAA");
+    let (_fx, mut doc) = Fixture::new("ring", &content);
+    let p = Pattern::from_str("AAA", SearchOptions::case_only()).unwrap();
+    let mid = 1003;
+    let hits = search_around(&mut doc, &p, mid);
+    assert_eq!(hits.len(), 3, "两侧各 1000 字节都在半径内：{hits:?}");
+    // 半径 256 KiB 远大于这 2 KiB 的内容 —— 三处都在范围内。
+    assert!(RING_RADIUS > 2000);
+}
+
+// ── 第 3 层：全文、流式、可取消 ──────────────────────────────────────────
+
+#[test]
+fn full_search_finds_hits_in_order_and_reports_scanned_bytes() {
+    let content = b"alpha beta alpha gamma alpha";
+    let (_fx, mut doc) = Fixture::new("full", content);
+    let p = Pattern::from_str("alpha", SearchOptions::case_only()).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (hits, scanned) = search_all(&mut doc, &p, cancel);
+    assert_eq!(
+        hits,
+        vec![
+            Hit { offset: 0, len: 5 },
+            Hit { offset: 11, len: 5 },
+            Hit { offset: 23, len: 5 },
+        ]
+    );
+    // 小文档：一次读就够，扫过的字节 = 文档长度。
+    assert_eq!(scanned, content.len() as u64);
+}
+
+#[test]
+fn hits_are_streamed_before_the_scan_finishes() {
+    // 命中在第一窗（前 1 MiB），而文档有 3 MiB：第一处必须在**扫完之前**拿到。
+    let mut content = vec![b'.'; 3 * 1024 * 1024];
+    content[10..13].copy_from_slice(b"ZZZ");
+    let (_fx, mut doc) = Fixture::new("stream", &content);
+    let p = Pattern::from_str("ZZZ", SearchOptions::case_only()).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut search = Search::new(&mut doc, cancel);
+    let mut it = search.iter(&p);
+    let first = it.next().expect("第一处必须立刻拿到");
+    assert_eq!(first.offset, 10);
+    assert!(
+        it.bytes_scanned() <= WINDOW + p.len() as u64,
+        "拿到第一处时应当只扫了一窗，实际 {}",
+        it.bytes_scanned()
+    );
+    // 继续扫完，确认没有第二处。
+    assert_eq!(it.next(), None);
+}
+
+#[test]
+fn cancel_stops_midway_and_keeps_finished_part() {
+    // 内容：每 4 KiB 一处命中，共 4 MiB。取消之后只保留已完成的部分。
+    let mut content = Vec::with_capacity(4 * 1024 * 1024);
+    while content.len() < 4 * 1024 * 1024 {
+        content.extend_from_slice(b"NEEDLE");
+        content.extend(std::iter::repeat(b'.').take(4096 - 6));
+    }
+    let (_fx, mut doc) = Fixture::new("cancel", &content);
+    let p = Pattern::from_str("NEEDLE", SearchOptions::case_only()).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&cancel);
+    let mut search = Search::new(&mut doc, cancel);
+    let mut it = search.iter(&p);
+    let mut got = Vec::new();
+    got.push(it.next().expect("取消之前应当有命中"));
+    // 置标志，然后**再取一次**：第一次 `next()` 之前会检查标志，所以这一处
+    // 必须被拦住（同一个窗口里剩下的命中**也**不该吐出来 —— 取消的语义是
+    // 「就停在这里」，不是「把手上这一窗吐完」）。
+    flag.store(true, Ordering::Relaxed);
+    assert_eq!(it.next(), None, "取消之后必须停下来");
+    assert!(!it.is_complete(), "被取消的扫描不得声称完整");
+    assert_eq!(got.len(), 1, "已完成的部分要保留");
+    assert!(it.cancel_us().is_some(), "取消延迟要有记账");
+    assert!(
+        it.bytes_scanned() < (4 * 1024 * 1024) as u64,
+        "取消之后不得继续扫：扫了 {} 字节",
+        it.bytes_scanned()
+    );
+}
+
+#[test]
+fn an_empty_document_yields_no_hits_and_is_complete() {
+    let (_fx, mut doc) = Fixture::new("empty", b"");
+    assert_eq!(doc.len(), 0);
+    let p = Pattern::from_str("x", SearchOptions::default()).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (hits, scanned) = search_all(&mut doc, &p, cancel);
+    assert!(hits.is_empty());
+    assert_eq!(scanned, 0);
+    // 第 1 / 2 层也一样。
+    assert!(search_visible(&mut doc, &p, 0, 0).is_empty());
+    assert!(search_around(&mut doc, &p, 0).is_empty());
+}
+
+#[test]
+fn a_pattern_longer_than_the_document_finds_nothing() {
+    let (_fx, mut doc) = Fixture::new("short", b"abc");
+    let p = Pattern::from_str("abcdefgh", SearchOptions::default()).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (hits, scanned) = search_all(&mut doc, &p, cancel);
+    assert!(hits.is_empty());
+    assert_eq!(scanned, 3, "全文只扫了文档长度");
+    assert!(search_visible(&mut doc, &p, 0, 3).is_empty());
+}
+
+#[test]
+fn occurrences_are_non_overlapping_like_every_finder() {
+    // `aaaa` 里搜 `aa`：得到 **两** 处（0 与 2），而不是三处（0/1/2）。
+    // 这是 `memchr::memmem` 与所有编辑器的「查找」语义（命中之后继续）。
+    // 参考实现与引擎采用同一条规则；这条测试钉住「引擎没有把它改成逐字节推进」。
+    let (_fx, mut doc) = Fixture::new("overlap", b"aaaa");
+    let p = Pattern::from_str("aa", SearchOptions::case_only()).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (hits, _) = search_all(&mut doc, &p, Arc::clone(&cancel));
+    assert_eq!(
+        hits,
+        vec![Hit { offset: 0, len: 2 }, Hit { offset: 2, len: 2 }],
+        "不重叠语义：{hits:?}"
+    );
+    assert_eq!(hits, naive(b"aaaa", &p, 0, 4), "与朴素参考实现一致");
+
+    // 对照：`ababab` 里搜 `abab` → **一**处（0）—— 不重叠，第二处会与第一处重叠。
+    let (_f2, mut d2) = Fixture::new("overlap2", b"ababab");
+    let q = Pattern::from_str("abab", SearchOptions::case_only()).unwrap();
+    let (h2, _) = search_all(&mut d2, &q, cancel);
+    assert_eq!(h2, vec![Hit { offset: 0, len: 4 }]);
+}
+
+// ── 大小写与全词 ─────────────────────────────────────────────────────────
+
+#[test]
+fn case_insensitive_folds_ascii_only() {
+    let (_fx, mut doc) = Fixture::new("case", b"Alpha ALPHA alpha \xc3\x84\xc3\x9f");
+    let p = Pattern::from_str("alpha", SearchOptions::default()).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (hits, _) = search_all(&mut doc, &p, Arc::clone(&cancel));
+    assert_eq!(hits.len(), 3, "三处 ASCII 变体都要找到");
+    // 敏感：只有一处。
+    let q = Pattern::from_str("alpha", SearchOptions::case_only()).unwrap();
+    let (hits2, _) = search_all(&mut doc, &q, Arc::clone(&cancel));
+    assert_eq!(hits2.len(), 1);
+    assert_eq!(hits2[0].offset, 12, "`Alpha ALPHA alpha` 里小写的 `alpha` 从第 12 字节开始");
+    // 非 ASCII 不折叠（`Ä` vs `ä` 是两件事，字节搜索不猜它）。
+    let r = Pattern::new(b"\\xc3\\xa4", SearchOptions::default()).unwrap();
+    let (hits3, _) = search_all(&mut doc, &r, cancel);
+    assert!(hits3.is_empty(), "不折叠非 ASCII：Ä 不得匹配 ä");
+}
+
+#[test]
+fn whole_word_uses_byte_boundaries() {
+    let content = b"file myfile file_x xfile file.";
+    let (_fx, mut doc) = Fixture::new("word", content);
+    let p = Pattern::from_str("file", SearchOptions::exact()).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (hits, _) = search_all(&mut doc, &p, Arc::clone(&cancel));
+    let offsets: Vec<_> = hits.iter().map(|h| h.offset).collect();
+    // 0 = `file `，12 = `file_x`（`_` 是分隔符），25 = `file.`。
+    // 不是词的：5（`myfile`）、19（`xfile`）。
+    assert_eq!(offsets, vec![0, 12, 25], "全词边界必须是字节层面的：{offsets:?}");
+}
+
+#[test]
+fn whole_word_underscore_is_a_separator() {
+    let (_fx, mut doc) = Fixture::new("us", b"a_b axb");
+    let p = Pattern::from_str("a", SearchOptions::exact()).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (hits, _) = search_all(&mut doc, &p, Arc::clone(&cancel));
+    // `a_b` 里的 `a` 后面是 `_` → 算一处；`axb` 里的 `a` 后面是 `x` → 不算。
+    assert_eq!(hits, vec![Hit { offset: 0, len: 1 }]);
+}
+
+#[test]
+fn whole_word_handles_cjk_and_punctuation() {
+    // CJK：每个字节 ≥ 0x80，于是「汉字内部不构成词边界」；
+    // 全角标点同理。搜一个汉字时必须**没有**全词限制地能命中，
+    // 而全词模式下它两侧都不是词字符 → 也能命中。
+    let text = "中文，搜索；中文";
+    let (_fx, mut doc) = Fixture::new("cjk", text.as_bytes());
+    let p = Pattern::from_str("中文", SearchOptions::exact()).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (hits, _) = search_all(&mut doc, &p, Arc::clone(&cancel));
+    assert_eq!(hits.len(), 2, "两处「中文」：{hits:?}");
+    // 搜单个汉字「文」：它前面是「中」（非词字节）→ 全词命中。
+    let q = Pattern::from_str("文", SearchOptions::exact()).unwrap();
+    let (hits2, _) = search_all(&mut doc, &q, Arc::clone(&cancel));
+    assert_eq!(hits2.len(), 2, "按字节判：汉字不是词字符");
+}
+
+#[test]
+fn whole_word_across_a_window_boundary_reads_the_neighbouring_byte() {
+    // 这是全词最容易被漏的一种情形：命中恰好在窗口首字节，而它的左邻居
+    // 是词字符 —— 只看窗口内会误判成「命中」。
+    let mut content = vec![b'z']; // 词字符
+    content.extend_from_slice(b"ab");
+    content.extend(std::iter::repeat(b'.').take(20));
+    let (_fx, mut doc) = Fixture::new("ww-boundary", &content);
+    let p = Pattern::from_str("ab", SearchOptions::exact()).unwrap();
+    // 窗口长度 1：`ab` 从偏移 1 开始，正好是第二窗的首字节。
+    let (hits, _) = scan_with_window(&mut doc, &p, 0, content.len() as u64, 1);
+    assert!(
+        hits.is_empty(),
+        "`zab` 里的 `ab` 不在于词边界上，窗口小也不得误报：{hits:?}"
+    );
+    // 对照：敏感但不全词时能找到。
+    let q = Pattern::from_str("ab", SearchOptions::case_only()).unwrap();
+    let (hits2, _) = scan_with_window(&mut doc, &q, 0, content.len() as u64, 1);
+    assert_eq!(hits2.len(), 1);
+}
+
+// ── 跨段 / 跨窗口（本模块最容易错的地方）────────────────────────────────
+
+#[test]
+fn crossing_a_chunk_boundary_finds_the_hit() {
+    // 片段边界：前 4 字节是 `Original`，插进去的 `XX` 产生 `Add`，
+    // 模式 `cd`+`XX`+`ef` 横跨三种来源。
+    let (fx, mut doc) = edited("chunk-cross", b"abcd", b"XX", b"efgh");
+    let content = std::fs::read(fx.path()).unwrap();
+    let mut expected = content[..4].to_vec();
+    expected.extend_from_slice(b"XX");
+    expected.extend_from_slice(&content[4..]);
+    let p = Pattern::from_str("cdXXef", SearchOptions::case_only()).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (hits, _) = search_all(&mut doc, &p, Arc::clone(&cancel));
+    assert_eq!(
+        hits,
+        vec![Hit {
+            offset: 2,
+            len: 6
+        }],
+        "横跨 Original/Add/Original 三段的命中必须找到"
+    );
+    assert_eq!(
+        hits,
+        naive(&expected, &p, 0, expected.len()),
+        "与朴素参考实现一致"
+    );
+}
+
+#[test]
+fn crossing_a_piece_boundary_of_two_add_runs_finds_the_hit() {
+    // 两次独立插入 → 修改缓冲里两段相邻但不连续（中间隔了一次别的插入）。
+    let (fx, mut doc) = edited("add-cross", b"ab", b"YY", b"cd");
+    // 再在末尾插一段，让修改缓冲有两个不相邻的可用区。
+    doc.insert(doc.len(), b"ZZ").unwrap();
+    doc.end_edit();
+    doc.insert(2, b"QQQQ").unwrap();
+    doc.end_edit();
+    drop(fx);
+    // 现在文档是 `ab` + `YY`(?) … 具体内容由片段树决定；用引擎与朴素实现对比
+    // 整份内容即可（内容的真值在这里不重要，重要的是「两种来源交错」）。
+    let mut whole = Vec::new();
+    doc.read_range_into(0, doc.len(), &mut whole).unwrap();
+    for raw in ["YY", "QQQQ", "abYY", "YYcd"] {
+        let p = Pattern::from_str(raw, SearchOptions::case_only()).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (hits, _) = search_all(&mut doc, &p, Arc::clone(&cancel));
+        assert_eq!(hits, naive(&whole, &p, 0, whole.len()), "{raw} 不一致");
+    }
+}
+
+/// **主力对拍**：随机内容 × 随机编辑 × 1–3 字节模式 × 窗口长度 1–7。
+///
+/// 每一轮都：
+/// 1. 造一份随机内容，做几次随机插入/删除（于是片段树里有多种来源与切分）；
+/// 2. 用引擎扫一遍、用朴素 `windows()` 扫一遍；
+/// 3. 断言两者**完全相等**。
+///
+/// 断言相等而不是「都找到了」：漏一处、多一处、顺序不同，三种错误都会被这一条抓住。
+#[test]
+fn naive_agreement_on_random_edits_and_tiny_windows() {
+    let mut rng = projectdocs_testutil::Rng::new(0x5EED_7001);
+    for round in 0..24 {
+        // ── ① 随机内容（字母表刻意很小：`ab`，好让命中密集且跨边界）──
+        let len = 40 + rng.below(120) as usize;
+        let mut content: Vec<u8> = (0..len)
+            .map(|_| match rng.below(6) {
+                0 => b'a',
+                1 => b'b',
+                2 => b' ',
+                3 => b'\n',
+                4 => b'1',
+                _ => b'c',
+            })
+            .collect();
+        if content.is_empty() {
+            content.push(b'a');
+        }
+        let (_fx, mut doc) = Fixture::new(&format!("naive-{round}"), &content);
+
+        // ── ② 随机编辑：在随机位置插入/删除随机字节 ──
+        for _ in 0..rng.below(4) {
+            let at = rng.below(doc.len() + 1);
+            if rng.chance(1, 2) {
+                let n = 1 + rng.below(4) as usize;
+                let bytes: Vec<u8> = (0..n).map(|_| if rng.chance(1, 2) { b'a' } else { b'b' }).collect();
+                doc.insert(at, &bytes).unwrap();
+            } else if at < doc.len() {
+                let end = (at + 1 + rng.below(3)).min(doc.len());
+                doc.delete(at, end).unwrap();
+            }
+            doc.end_edit();
+        }
+        let mut whole = Vec::new();
+        doc.read_range_into(0, doc.len(), &mut whole).unwrap();
+
+        // ── ③ 逐个模式、逐个窗口长度对拍 ──
+        for raw in ["a", "ab", "ba", "abc", " ", "b\n"] {
+            for opts in [
+                SearchOptions::default(),
+                SearchOptions::case_only(),
+                SearchOptions::exact(),
+            ] {
+                let Ok(p) = Pattern::from_str(raw, opts) else {
+                    continue;
+                };
+                let reference = naive(&whole, &p, 0, whole.len());
+                for window in 1..=7u64 {
+                    let (got, _) = scan_with_window(&mut doc, &p, 0, whole.len() as u64, window);
+                    assert_eq!(
+                        got, reference,
+                        "round={round} raw={raw:?} opts={opts:?} window={window} 不一致\n内容={:?}",
+                        String::from_utf8_lossy(&whole)
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// 同一套对拍，但**窗口落在真实的 1 MiB 边界**上：把内容造得恰好在 1 MiB 处
+/// 跨一个模式（这是生产路径唯一会遇到的那类跨窗）。
+#[test]
+fn crossing_the_real_window_boundary_finds_the_hit() {
+    let mut content = vec![b'.'; (WINDOW as usize) + 16];
+    // 模式 `NEEDLE` 正好横跨 1 MiB 边界：起点在 `WINDOW - 3`。
+    let at = WINDOW as usize - 3;
+    content[at..at + 6].copy_from_slice(b"NEEDLE");
+    let (_fx, mut doc) = Fixture::new("real-boundary", &content);
+    let p = Pattern::from_str("NEEDLE", SearchOptions::case_only()).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (hits, _) = search_all(&mut doc, &p, Arc::clone(&cancel));
+    assert_eq!(
+        hits,
+        vec![Hit {
+            offset: WINDOW - 3,
+            len: 6
+        }],
+        "横跨真实窗口边界的命中必须找到"
+    );
+}
+
+#[test]
+fn a_hit_exactly_on_the_window_boundary_is_found() {
+    // 命中起点恰好等于第二窗的首字节：去重若按「跳过前 N 字节」就会漏掉它。
+    let mut content = vec![b'.'; 32];
+    content[8..10].copy_from_slice(b"HI");
+    let (_fx, mut doc) = Fixture::new("exact-boundary", &content);
+    let p = Pattern::from_str("HI", SearchOptions::case_only()).unwrap();
+    let (hits, _) = scan_with_window(&mut doc, &p, 0, content.len() as u64, 8);
+    assert_eq!(
+        hits,
+        vec![Hit { offset: 8, len: 2 }],
+        "起点正好落在窗口边界上的命中不得被去重逻辑吃掉"
+    );
+}
+
+#[test]
+fn every_hit_of_a_window_is_reported() {
+    // 一窗里有多处命中时，迭代器必须逐处吐出（第一版每个窗口只吐第一处）。
+    let content = b"xxxxhixxxxhixxxxhi";
+    let (_fx, mut doc) = Fixture::new("multi-per-window", content);
+    let p = Pattern::from_str("hi", SearchOptions::case_only()).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut search = Search::new(&mut doc, cancel);
+    let got: Vec<Hit> = search.iter(&p).collect();
+    assert_eq!(got.len(), 3, "一窗三处都必须出来：{got:?}");
+    assert_eq!(got, naive(content, &p, 0, content.len()));
+}
+
+#[test]
+fn searching_again_after_an_edit_uses_the_new_content() {
+    let mut content = vec![b'.'; 64];
+    content[0..4].copy_from_slice(b"OLDM");
+    let (_fx, mut doc) = Fixture::new("after-edit", &content);
+    let old = Pattern::from_str("OLDM", SearchOptions::case_only()).unwrap();
+    let new = Pattern::from_str("NEWM", SearchOptions::case_only()).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (h1, _) = search_all(&mut doc, &old, Arc::clone(&cancel));
+    assert_eq!(h1.len(), 1);
+
+    doc.replace(0, 4, b"NEWM").unwrap();
+    doc.end_edit();
+
+    let (h2, _) = search_all(&mut doc, &old, Arc::clone(&cancel));
+    assert!(h2.is_empty(), "旧模式在编辑之后不得再命中");
+    let (h3, _) = search_all(&mut doc, &new, Arc::clone(&cancel));
+    assert_eq!(h3, vec![Hit { offset: 0, len: 4 }]);
+}
+
+// ── 挑「下一处 / 上一处」 ────────────────────────────────────────────────
+
+#[test]
+fn pick_finds_the_next_and_previous_strictly() {
+    let hits = vec![
+        Hit { offset: 10, len: 1 },
+        Hit { offset: 20, len: 1 },
+        Hit { offset: 30, len: 1 },
+    ];
+    // 从 15 往后：20。
+    assert_eq!(pick(&hits, 15, true, false).unwrap().offset, 20);
+    // 从 20 往后：30（严格大于：不原地踏步）。
+    assert_eq!(pick(&hits, 20, true, false).unwrap().offset, 30);
+    // 从 20 往前：10（严格小于）。
+    assert_eq!(pick(&hits, 20, false, false).unwrap().offset, 10);
+    // 到头不回卷：停在原地那一处（让界面能显示「最后一处」）。
+    assert_eq!(pick(&hits, 30, true, false).unwrap().offset, 30);
+    // 到头回卷：第一处。
+    assert_eq!(pick(&hits, 30, true, true).unwrap().offset, 10);
+    // 往前到头回卷：最后一处。
+    assert_eq!(pick(&hits, 5, false, true).unwrap().offset, 30);
+    // 空：None。
+    assert!(pick(&[], 0, true, true).is_none());
+}
+
+#[test]
+fn search_last_finds_the_tail_hit() {
+    let mut content = vec![b'.'; (WINDOW as usize) + 4096];
+    content[100..105].copy_from_slice(b"FIRST");
+    let last_at = WINDOW as usize + 2000;
+    content[last_at..last_at + 5].copy_from_slice(b"FIRST");
+    // 注意：`FIRST` 出现两次，最后一次的偏移是 `last_at`。
+    let (_fx, mut doc) = Fixture::new("last", &content);
+    let p = Pattern::from_str("FIRST", SearchOptions::case_only()).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let last = search_last(&mut doc, &p, cancel).expect("必须找到最后一处");
+    assert_eq!(last.offset, last_at as u64, "反向扫描必须给出最后一处");
+}
+
+// ── 替换 ──────────────────────────────────────────────────────────────────
+
+#[test]
+fn replacing_from_the_end_keeps_offsets_correct() {
+    // 三个命中，替换串**更长**：从前往后会漂移，从后往前正确。
+    let (_fx, mut doc) = Fixture::new("replace-order", b"a b a b a");
+    let p = Pattern::from_str("a", SearchOptions::case_only()).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (hits, _) = search_all(&mut doc, &p, Arc::clone(&cancel));
+    assert_eq!(hits.len(), 3);
+    let report = replace_hits(&mut doc, &hits, b"LONG").unwrap();
+    assert_eq!(report.replaced, 3);
+    let mut got = Vec::new();
+    doc.read_range_into(0, doc.len(), &mut got).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&got),
+        "LONG b LONG b LONG",
+        "从后往前应用后内容必须正确"
+    );
+}
+
+#[test]
+fn replacing_changes_length_in_both_directions() {
+    // 变短。
+    let (_fx, mut doc) = Fixture::new("shorter", b"xxyyxxyyxx");
+    let p = Pattern::from_str("yy", SearchOptions::case_only()).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (hits, _) = search_all(&mut doc, &p, Arc::clone(&cancel));
+    replace_hits(&mut doc, &hits, b"").unwrap();
+    let mut got = Vec::new();
+    doc.read_range_into(0, doc.len(), &mut got).unwrap();
+    assert_eq!(got, b"xxxxxx");
+
+    // 变长。
+    let (_fx2, mut doc2) = Fixture::new("longer", b"a.a.a");
+    let q = Pattern::from_str(".", SearchOptions::case_only()).unwrap();
+    let (hits2, _) = search_all(&mut doc2, &q, Arc::clone(&cancel));
+    replace_hits(&mut doc2, &hits2, b"---").unwrap();
+    let mut got2 = Vec::new();
+    doc2.read_range_into(0, doc2.len(), &mut got2).unwrap();
+    assert_eq!(got2, b"a---a---a");
+}
+
+#[test]
+fn replace_all_is_a_single_undo_unit() {
+    // 这是「替换全部 = 一次 Ctrl+Z」的可执行形式。
+    let (_fx, mut doc) = Fixture::new("undo-unit", b"foo foo foo foo foo");
+    let depth_before = doc.undo_depth();
+    let p = Pattern::from_str("foo", SearchOptions::case_only()).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (report, hits) = replace_all(&mut doc, &p, b"bar", cancel).unwrap();
+    assert_eq!(report.replaced, 5);
+    assert_eq!(report.undo_units, 1, "替换全部必须恰好是一个撤销单元");
+    assert_eq!(doc.undo_depth(), depth_before + 1);
+    let mut got = Vec::new();
+    doc.read_range_into(0, doc.len(), &mut got).unwrap();
+    assert_eq!(String::from_utf8_lossy(&got), "bar bar bar bar bar");
+    let _ = hits;
+}
+
+#[test]
+fn undo_after_replace_all_restores_every_occurrence() {
+    let (_fx, mut doc) = Fixture::new("undo-restore", b"foo foo foo foo");
+    let p = Pattern::from_str("foo", SearchOptions::case_only()).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    replace_all(&mut doc, &p, b"barbaz", cancel).unwrap();
+    // 一次撤销回到原样。
+    doc.undo().expect("撤销必须成功").expect("必须有一个单元");
+    let mut got = Vec::new();
+    doc.read_range_into(0, doc.len(), &mut got).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&got),
+        "foo foo foo foo",
+        "一次 Ctrl+Z 必须回到替换前的**全部**内容"
+    );
+}
+
+#[test]
+fn replace_hits_can_replace_only_the_kth_occurrence() {
+    let (_fx, mut doc) = Fixture::new("kth", b"aa bb aa bb aa");
+    let p = Pattern::from_str("aa", SearchOptions::case_only()).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (hits, _) = search_all(&mut doc, &p, Arc::clone(&cancel));
+    assert_eq!(hits.len(), 3);
+    // 只替换第 2 处（索引 1）。
+    replace_hits(&mut doc, &hits[1..2], b"ZZ").unwrap();
+    let mut got = Vec::new();
+    doc.read_range_into(0, doc.len(), &mut got).unwrap();
+    assert_eq!(String::from_utf8_lossy(&got), "aa bb ZZ bb aa");
+}
+
+#[test]
+fn replacing_on_a_big_document_reads_only_the_hits() {
+    // 8 MiB 内容、命中在两端：读量必须远小于文档大小。
+    let mut content = vec![b'.'; 8 * 1024 * 1024];
+    content[16..18].copy_from_slice(b"QK");
+    content[8 * 1024 * 1024 - 16..8 * 1024 * 1024 - 14].copy_from_slice(b"QK");
+    let (_fx, mut doc) = Fixture::new("big-replace", &content);
+    let p = Pattern::from_str("QK", SearchOptions::case_only()).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (hits, _) = search_all(&mut doc, &p, Arc::clone(&cancel));
+    assert_eq!(hits.len(), 2);
+    let report = replace_hits(&mut doc, &hits, b"REPLACED").unwrap();
+    assert_eq!(report.replaced, 2);
+    assert!(
+        report.bytes_read < 64,
+        "替换的读量必须只是命中的长度（4 字节），实际 {}",
+        report.bytes_read
+    );
+}
+
+#[test]
+fn replacing_a_readonly_document_is_refused() {
+    let t = TempPath::with_ext("core/search", "readonly", ".txt", b"foo foo");
+    let mut doc = Document::open_with(
+        t.path(),
+        crate::document::OpenOptions::new().read_only(true),
+        None,
+    )
+    .unwrap();
+    let p = Pattern::from_str("foo", SearchOptions::case_only()).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (hits, _) = search_all(&mut doc, &p, Arc::clone(&cancel));
+    // 只读文档搜得到（搜索是读操作），但替换被拒绝 —— 不静默无效。
+    assert_eq!(hits.len(), 2);
+    let err = replace_hits(&mut doc, &hits, b"bar").unwrap_err();
+    assert!(format!("{err}").contains("只读"), "{err}");
+}
+
+// ── 预览（FR-3.6 的最小实现）─────────────────────────────────────────────
+
+#[test]
+fn preview_reports_the_total_and_the_first_k_snippets() {
+    let (_fx, mut doc) = Fixture::new("preview", b"alpha beta alpha gamma alpha delta");
+    let p = Pattern::from_str("alpha", SearchOptions::case_only()).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (hits, _) = search_all(&mut doc, &p, Arc::clone(&cancel));
+    let pv = preview_replace(&mut doc, &p, &hits, b"OMEGA", 2);
+    assert_eq!(pv.total, 3, "total 是全文命中数，不是预览数");
+    assert_eq!(pv.items.len(), 2, "只预览前 K 处");
+    assert_eq!(pv.items[0].matched, "alpha");
+    assert_eq!(pv.items[0].after, " beta alpha gamma alpha delta");
+    // `before` 带前导 `…`（它是从更前面截出来的），所以只断言「替换之后这里
+    // 出现的是新内容」。
+    assert!(
+        pv.items[0].after_replace.contains("OMEGA beta"),
+        "{}",
+        pv.items[0].after_replace
+    );
+    assert!(pv.summary(5).contains("将替换 3 处"));
+    assert!(ReplacePreview::DIFF_NOTE.contains("全量 diff 未实现"));
+}
+
+#[test]
+fn preview_truncates_long_snippets_to_the_documented_limit() {
+    let mut content = vec![b'x'; 400];
+    content.extend_from_slice(b"NEEDLE");
+    content.extend(std::iter::repeat(b'y').take(400));
+    let (_fx, mut doc) = Fixture::new("preview-long", &content);
+    let p = Pattern::from_str("NEEDLE", SearchOptions::case_only()).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (hits, _) = search_all(&mut doc, &p, Arc::clone(&cancel));
+    let pv = preview_replace(&mut doc, &p, &hits, b"R", 1);
+    let item = &pv.items[0];
+    assert!(
+        item.before.len() <= PREVIEW_SNIPPET_BYTES + 4,
+        "前文必须截断到 {} 字节（含省略号），实际 {}",
+        PREVIEW_SNIPPET_BYTES,
+        item.before.len()
+    );
+    assert!(item.before.starts_with('…'), "截断要有省略号");
+    assert!(item.after.len() <= PREVIEW_SNIPPET_BYTES);
+    // 截断必须对齐 UTF-8 边界（不得出现 U+FFFD）。
+    let cjk = "中".repeat(200);
+    let mut bytes = cjk.as_bytes().to_vec();
+    bytes.extend_from_slice(b"ZZ");
+    let (_f2, mut d2) = Fixture::new("preview-cjk", &bytes);
+    let q = Pattern::from_str("ZZ", SearchOptions::case_only()).unwrap();
+    let (h2, _) = search_all(&mut d2, &q, Arc::new(AtomicBool::new(false)));
+    let pv2 = preview_replace(&mut d2, &q, &h2, b"W", 1);
+    assert!(
+        !pv2.items[0].before.contains('\u{FFFD}'),
+        "截断必须对齐 UTF-8 边界：{}",
+        pv2.items[0].before
+    );
+}
+
+// ── 谓词 ──────────────────────────────────────────────────────────────────
+
+#[test]
+fn predicate_line_start_accepts_all_three_eol_styles() {
+    // LF / CRLF / CR 三种行尾之后都算行首。
+    for (name, sep) in [("lf", &b"\n"[..]), ("crlf", &b"\r\n"[..]), ("cr", &b"\r"[..])] {
+        let mut content = b"head".to_vec();
+        content.extend_from_slice(sep);
+        content.extend_from_slice(b"body");
+        let (_fx, mut doc) = Fixture::new(&format!("pred-{name}"), &content);
+        let p = Pattern::from_str("body", SearchOptions::case_only()).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (hits, _) = search_all(&mut doc, &p, Arc::clone(&cancel));
+        assert_eq!(hits.len(), 1);
+        let mut reader = DocReaderTest {
+            doc: &mut doc,
+            reads: 0,
+        };
+        assert!(
+            hit_satisfies(&mut reader, hits[0], Predicate::at_line_start()),
+            "{name}：行首必须被接受"
+        );
+        assert!(
+            reader.reads <= 2 * PREDICATE_REACH,
+            "谓词查询的读量必须有上界，实际 {}",
+            reader.reads
+        );
+    }
+}
+
+#[test]
+fn predicate_line_start_rejects_a_hit_in_the_middle_of_a_line() {
+    let (_fx, mut doc) = Fixture::new("pred-mid", b"xxbodyxx\nbody\n");
+    let p = Pattern::from_str("body", SearchOptions::case_only()).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (hits, _) = search_all(&mut doc, &p, Arc::clone(&cancel));
+    assert_eq!(hits.len(), 2);
+    let mut reader = DocReaderTest {
+        doc: &mut doc,
+        reads: 0,
+    };
+    assert!(!hit_satisfies(&mut reader, hits[0], Predicate::at_line_start()));
+    assert!(hit_satisfies(&mut reader, hits[1], Predicate::at_line_start()));
+}
+
+/// 测试用的记读量读取器。
+struct DocReaderTest<'a> {
+    doc: &'a mut Document,
+    reads: u64,
+}
+
+impl WindowReader for DocReaderTest<'_> {
+    fn read_window(&mut self, from: ByteOffset, to: ByteOffset, out: &mut Window) -> usize {
+        let n = self.doc.read_window(from, to, out);
+        self.reads += n as u64;
+        n
+    }
+
+    fn total(&self) -> u64 {
+        self.doc.len()
+    }
+}
+
+// ── 后台任务（`SearchJob`）───────────────────────────────────────────────
+
+#[test]
+fn background_job_streams_hits_and_reports_progress() {
+    let mut content = Vec::with_capacity(4 * 1024 * 1024);
+    while content.len() < 4 * 1024 * 1024 {
+        content.extend_from_slice(b"MARK");
+        content.extend(std::iter::repeat(b'.').take(8191));
+    }
+    let (_fx, mut doc) = Fixture::new("job", &content);
+    let source = SearchSource::capture(&mut doc);
+    let p = Pattern::from_str("MARK", SearchOptions::case_only()).unwrap();
+    let job = SearchJob::spawn(source, p);
+    // 边跑边等：命中数应当**逐步**增长（而不是最后一次性出现）。
+    let mut seen_smaller = false;
+    let mut last = 0u64;
+    for _ in 0..2000 {
+        let n = job.hit_count();
+        if n > last && n < 512 {
+            seen_smaller = true;
+        }
+        last = n;
+        if job.is_done() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(job.is_done(), "4 MiB 的扫描必须在一秒内完成");
+    let out = job.take_finished().expect("完成后必须能取走结果");
+    assert_eq!(out.hit_count, 512, "4 MiB / 8 KiB = 512 处");
+    assert!(out.complete, "没被取消就应当完整");
+    assert!(!out.truncated);
+    assert!(out.first_hit_us.is_some());
+    assert!(
+        out.first_hit_us.unwrap() <= out.elapsed_us,
+        "首结果不可能晚于整体完成"
+    );
+    assert!(seen_smaller, "命中必须是流式出现的（{last} 处一次到齐）");
+}
+
+#[test]
+fn background_job_cancels_and_keeps_partial_results() {
+    let mut content = Vec::with_capacity(16 * 1024 * 1024);
+    while content.len() < 16 * 1024 * 1024 {
+        content.extend_from_slice(b"MARK");
+        content.extend(std::iter::repeat(b'.').take(8191));
+    }
+    let (_fx, mut doc) = Fixture::new("job-cancel", &content);
+    let source = SearchSource::capture(&mut doc);
+    let p = Pattern::from_str("MARK", SearchOptions::case_only()).unwrap();
+    let job = SearchJob::spawn(source, p);
+    // 等它至少找到几处，然后取消。
+    for _ in 0..500 {
+        if job.hit_count() >= 4 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let t0 = std::time::Instant::now();
+    job.cancel();
+    let mut waited = 0u64;
+    while !job.is_done() {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        waited += 1;
+        assert!(waited < 5000, "取消之后必须停下来");
+    }
+    let cancel_latency_ms = t0.elapsed().as_millis();
+    let out = job.take_finished().expect("取消也算完成");
+    assert!(out.cancelled, "必须如实标记「被取消」");
+    assert!(!out.complete, "被取消的扫描不得声称完整");
+    assert!(out.hit_count > 0, "取消之前找到的部分要保留");
+    assert!(
+        cancel_latency_ms < 100,
+        "取消延迟应当收敛到几十毫秒以内，实测 {cancel_latency_ms} ms"
+    );
+    assert!(
+        out.bytes_scanned < content.len() as u64,
+        "取消之后不得继续扫：{} / {}",
+        out.bytes_scanned,
+        content.len()
+    );
+}
+
+#[test]
+fn background_source_reads_the_same_bytes_as_the_document() {
+    // `SearchSource` 是后台线程的唯一读通道，它必须与 `Document` 逐字节一致 ——
+    // 包括编辑之后的 `Add` 片段（那是快照最容易漏的部分）。
+    let (_fx, mut doc) = edited("source-bytes", b"0123456789", b"INSERTED", b"abcdefghij");
+    let mut whole = Vec::new();
+    doc.read_range_into(0, doc.len(), &mut whole).unwrap();
+    let mut src = SearchSource::capture(&mut doc);
+    assert_eq!(src.len(), whole.len() as u64);
+    // 各种窗口切法都要逐字节一致。
+    for window in [1u64, 3, 7, 13, 1024] {
+        let mut w = Window::new(window);
+        let mut at = 0u64;
+        let mut rebuilt = Vec::new();
+        while at < whole.len() as u64 {
+            let n = src.read_window(at, (at + window).min(whole.len() as u64), &mut w);
+            assert!(n > 0, "读不出字节：at={at}");
+            rebuilt.extend_from_slice(&w.bytes[..n]);
+            at += n as u64;
+        }
+        assert_eq!(rebuilt, whole, "window={window} 时字节不一致");
+    }
+}
+
+
+
+
+
+

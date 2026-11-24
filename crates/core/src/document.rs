@@ -1099,6 +1099,23 @@ impl Document {
         &mut self.map
     }
 
+    /// 把一段**来源坐标**的修改缓冲字节拷进 `dst`，返回拷了多少。
+    ///
+    /// # 为什么 P7 需要它（而不是复用 `read_range_into`）
+    ///
+    /// 搜索的窗口读取要「就地填进一个复用缓冲」，而 `read_range_into` 的形态是
+    /// 「追加到 `Vec` 末尾」—— 前者能省掉每窗的分配与补零。实测差距是 5 倍
+    /// （见 `search::WindowReader for Document` 的注释）。
+    ///
+    /// `Source::Add` 的那一半必须也走这个形状，否则「编辑过的文档」会比「没编辑
+    /// 过的文档」慢一个量级 —— 而那正是搜索最常被使用的场景（改完代码找引用）。
+    pub fn add_read_at(&self, offset: ByteOffset, dst: &mut [u8]) -> usize {
+        let bytes = self.add.read(offset, dst.len() as u32);
+        let n = bytes.len().min(dst.len());
+        dst[..n].copy_from_slice(&bytes[..n]);
+        n
+    }
+
     /// 读一段**来源坐标**的字节（不跨片段拼装）。
     ///
     /// 与 [`read_range`](Self::read_range) 的区别：那个收的是**文档偏移**并且会把跨片段

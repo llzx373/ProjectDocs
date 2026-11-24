@@ -57,6 +57,9 @@ pub mod indexfile;
 pub mod map;
 pub mod piece;
 pub mod save;
+// **P7**：三层搜索 + 替换（SPEC §6.4 / FR-3.1·3.2·3.4·3.6）。与 UI 无关 ——
+// 只有字节、偏移与「命中」；全部判据都可以在没有窗口的情况下逐字节对拍。
+pub mod search;
 pub mod trace;
 pub mod undo;
 
@@ -77,6 +80,13 @@ pub use index::{
     TailWindow, L1_STEP, L2_STEP, QUERY_CHUNK, READ_CHUNK, TAIL_MAX_WINDOWS, TAIL_WINDOW,
 };
 pub use indexfile::{IndexFileHeader, IndexTrust, SIDECAR_EXT};
+pub use search::{
+    count_hits, is_word_byte, pick, preview_replace, replace_all, replace_hits, search_all,
+    search_around, search_last, search_visible, Hit, Pattern, PatternError, Predicate,
+    PreviewItem, ReplacePreview, ReplaceReport, Search, SearchJob, SearchOptions, SearchOutcome,
+    SearchSource, Searcher, Window, WindowReader, PREVIEW_SNIPPET_BYTES, PREDICATE_REACH,
+    RING_RADIUS, VISIBLE_CAP, WINDOW,
+};
 pub use map::{SegmentReader, SegmentedMap, WindowSlice, ALIGN, TRACE_MAP_OPEN, WINDOW_SIZE};
 pub use piece::{
     count_lines_of_bytes, FnSource, Piece, PieceRef, PieceSource, PieceTree, Source,

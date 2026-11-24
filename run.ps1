@@ -255,7 +255,7 @@ if ($PSBoundParameters.ContainsKey('Bench') -or $BenchOnly) {
     $lines = New-Object System.Collections.Generic.List[string]
 
     # 要跑哪些（裸 `-Bench` 跑全部；`-BenchOnly open,scroll` 只跑指定的）。
-    $all = @('gen', 'open', 'bw', 'probe', 'tb2', 'scroll', 'edit', 'keystroke', 'save', 'startup', 'tier')
+    $all = @('gen', 'open', 'bw', 'probe', 'tb2', 'scroll', 'edit', 'keystroke', 'save', 'search', 'startup', 'tier')
     $wanted = if ($BenchOnly) {
         ($BenchOnly -join ',') -split '[,\s]+' | Where-Object { $_ }
     } else {
@@ -278,6 +278,7 @@ if ($PSBoundParameters.ContainsKey('Bench') -or $BenchOnly) {
         edit    = '编辑成本随片段数还是随文件大小增长？（txn = 生产路径 / raw = 旧路径）'
         keystroke = '一次按键（插入→提交→跟随→重排一屏）多久、读多少字节？与文件大小无关吗？'
         save    = '保存要多久、峰值额外内存多少、等长档是否真的只写改动字节？（P5 / SPEC §6.3）'
+        search  = '1 GB 里搜一个词组：多久出首结果（NFR-1.7 的 1 s）、多久扫完、扫了多少字节、取消延迟？'
         startup = '真的启动一次 editor，T1（进程内 main → 首帧提交）是多少？'
         tier    = '这个文件被判到哪一档？超长行会不会卡死？'
     }
@@ -362,8 +363,20 @@ if ($PSBoundParameters.ContainsKey('Bench') -or $BenchOnly) {
         Invoke-Bench save @('--path', $s8m, '--runs', '7')
         Invoke-Bench save @('--path', $s1g, '--runs', '7')
     }
-    if ($wanted -contains 'tier') {
-        if (-not (Test-Path $ll100m)) {
+    if ($wanted -contains 'search') {
+        # **三个数字一起看**（P7 / NFR-1.7）：
+        # ① 首结果必须 ≤ 1 s（硬断言，失败返回非零退出码）；
+        # ② 扫完的吞吐（它决定「最坏情况等多久」）；
+        # ③ 实际扫了多少字节 —— 必须 ≈ 文件大小；显著更大说明窗口拼接在重扫。
+        # 另外单独跑一次「取消延迟」：置标志之后多久真的停下来。
+        Invoke-Bench search @('--path', $s1g, '--pattern', 'needle', '--mode', 'stream')
+        Invoke-Bench search @('--path', $s1g, '--pattern', 'needle', '--mode', 'sync')
+        Invoke-Bench search @('--path', $s1g, '--pattern', 'needle', '--mode', 'first')
+        Invoke-Bench search @('--path', $s1g, '--pattern', 'needle', '--mode', 'stream', '--cancel-after-ms', '20')
+        # 8 MiB 的对照：首结果与 1 GB 上**同一量级**才是「与文件大小无关」的证据。
+        Invoke-Bench search @('--path', $s8m, '--pattern', 'needle', '--mode', 'stream')
+    }
+    if ($wanted -contains 'tier') {        if (-not (Test-Path $ll100m)) {
             Write-Host "缺少 $ll100m，用 gen 造一条 100 MB 的单行……" -ForegroundColor Yellow
             # 单行 = 行宽大于文件大小，于是整份文件只有一条没有行尾的行。
             & (Join-Path $bin 'gen.exe') --path $ll100m --bytes 104857600 --line-width 209715200 | Out-Null

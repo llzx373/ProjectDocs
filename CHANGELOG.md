@@ -6,9 +6,9 @@
 
 ## [未发布]
 
-> ### 阶段二进度（P0–P6）
+> ### 阶段二进度（P0–P7）
 >
-> 阶段二（编辑与高亮）已开工。P0–P6 完成：
+> 阶段二（编辑与高亮）已开工。P0–P7 完成：
 >
 > - **P0**：测试临时目录收归仓库内，修掉 141 个假红；
 > - **P1**：`PieceTree` 从 `Vec` + 前缀和换成平衡树。语义零变化（随机对拍为证）；
@@ -20,9 +20,12 @@
 > - **P4b**：**界面能编辑了** —— 光标、鼠标、键盘、视口跟随、剪贴板、撤销全部接通；
 > - **P5**：**能保存了** —— `Ctrl+S` 写回文件，三档策略、原子替换、进度与取消；
 > - **P6**：**「保存」这件事收尾** —— `Ctrl+Shift+S` 另存为（系统对话框）、
->   关窗时的未保存确认、崩溃备份与恢复提示、标题栏 `*` 与状态栏「已修改」标记。
+>   关窗时的未保存确认、崩溃备份与恢复提示、标题栏 `*` 与状态栏「已修改」标记；
+> - **P7**：**三层搜索 + 替换** —— `Ctrl+F` / `Ctrl+H`，1 GiB 首结果 1.7 ms，
+>   流式、可取消（0.51 ms），全部替换是**一个**撤销单元。
 >
-> **仍然没有**：搜索/替换（P7）、语法高亮（P8）、另存为时的换编码/换行符。
+> **仍然没有**：语法高亮（P8）、搜索的正则（FR-3.3，P1）、替换的全量 diff 预览、
+> 另存为时的换编码/换行符。
 
 
 > ### 这个项目现在能干什么 / 不能干什么（R0–R8 一句话结论）
@@ -42,6 +45,92 @@
 > **实时重载**（FR-1.8）与**落盘模式真正的落盘**（FR-1.7 只做了检测与状态栏标记）。
 
 ### 新增
+
+- **P7：三层搜索 + 替换 —— 1 GiB 里 1.7 ms 出首结果（SPEC §6.4 / FR-3.1·3.2·3.4·3.6 / NFR-1.7 / NFR-2.4）**
+
+  #### 引擎（`crates/core/src/search.rs`，新；与 UI 无关）
+
+  - **三层，成本各不相同，每层都能单独测**：
+
+    | 层 | 入口 | 范围 | 实测 |
+    |---|---|---|---|
+    | 1（可见区） | `search_visible(doc, &pat, top, bottom)` | 视口几十行的字节区间（上限 `VISIBLE_CAP` = 1 MiB） | 几微秒 |
+    | 2（光标附近） | `search_around(doc, &pat, caret)` | 光标向两侧各 `RING_RADIUS`（256 KiB） | 0.1 ms 量级 |
+    | 3（全文件） | `Searcher`（迭代器）/ `SearchJob`（后台线程） | 全文件 | 1 GiB 首结果 **1.7 ms** |
+
+    三层**共用同一条扫描通道**（同一个 `Matcher`、同一套边界判据）——「怎样算
+    一处命中」只有一个答案，所以不会出现「屏幕上高亮了但跳过去没有」。
+
+  - **绝不把文档读进内存**：`memchr::memmem` 要求 `&[u8]` 连续，而文档永远可能
+    不连续（片段树 + 两个来源 + 滑动映射窗口）。做法是每次只拼**一个 1 MiB 窗口**
+    （`WINDOW`），分配量恒定。1 GiB 扫描的 `bytes_scanned` 实测 = **1,073,741,824**
+    （= 文件大小，说明没有重复扫）。
+  - **跨段 / 跨窗口命中**：窗口起点向回退 `pattern.len() - 1` 字节，于是任何长度
+    ≤ 模式长度的命中都完整落在某个窗口里；重复上报由 `reported_upto`（**本窗负责
+    区间的起点**）挡掉。这一条被三次实测修正过（见 RESULTS §10.6）。
+  - **流式 + 可取消**：`Arc<AtomicBool>`，每 1 MiB 检查一次（与 `index` 的
+    4 MiB 同口径、更细）。取消后**保留已完成部分**并标记 `complete = false`。
+    1 GiB 实测取消延迟 **0.51 ms**（预算 200 ms）。
+  - **选项**：大小写（只折叠 ASCII —— 不做全 Unicode 折叠，理由写在
+    `SearchOptions::case_sensitive` 的文档里）；全词在**字节层面**判边界
+    （`is_word_byte`：只有 `[0-9A-Za-z]` 是词字符，CJK 的每个字节 ≥ 0x80，
+    于是「汉字不构成词字符」按字节就判得出来，不必解析 UTF-8）。
+  - **正则明确不支持**（FR-3.3 是 P1）：`Pattern::new` 只在**成对括号**或
+    `\` + `d/w/s/b` 时拒绝，报 `PatternError::RegexUnsupported` + 位置。判据刻意
+    保守 —— `1.5` / `file*` / `C:\Users\x` 这些普通文本**不得**被拦下。
+  - **替换**：`replace_hits` 按 SPEC §6.4 的要求**从后往前**逐个 `Document::replace`
+    （否则偏移会漂），全部命中记进**一个**事务、`end_edit()` 一次落树，并且先
+    `break_undo_batch()` 再 `coalesce_next(CoalesceScope::Replacing)`。
+    于是「替换全部」是**恰好一个**撤销单元 —— 按一次 `Ctrl+Z` 回到替换前的
+    **全部**内容。为此给 `CoalesceScope` 加了第三个取值 `Replacing`。
+  - **替换读量**：`ReplaceReport::bytes_read` 只 = 命中跨度之和。8 MiB 文档上
+    替换 2 处读 **4 字节**（单测 `replacing_on_a_big_document_reads_only_the_hits`）。
+  - **替换预览**（FR-3.6 的最小实现）：`preview_replace` 给「将替换 N 处」+
+    前 K 处的前后片段（各截断到 `PREVIEW_SNIPPET_BYTES` = 80，UTF-8 边界对齐）。
+    **全量 diff 不做**，如实标注在 `ReplacePreview::DIFF_NOTE`。
+  - **后台任务** `SearchJob`：与 `save_worker::SaveJob` 同一个形状（`Arc<AtomicBool>`
+    取消 + `Arc<Mutex<Vec<Hit>>>` 流式追加 + `AtomicU64` 进度）。`SearchSource`
+    快照 = 片段序列 + `SegmentReader` + `Arc<Vec<u8>>`（修改缓冲拷贝）——
+    代价是「自上次保存以来输入的字节数」，**不是文件大小**。
+  - **`Document::add_read_at`（新）**：把修改缓冲的一段拷进调用方的切片。
+    搜索的窗口读取要「就地填进一个复用缓冲」，而 `read_range_into` 的形态是
+    「追加到 `Vec`」—— 前者省掉每窗的分配与补零。
+
+  #### 交互（`crates/shell`）
+
+  - **`crates/shell/src/search_panel.rs`（新，纯逻辑，零 Win32）**：键盘状态机
+    （两个字段 + 两个选项）、**第三级模式拦截** `key_action`、文案（`title` /
+    `status`）。抽出来是为了**能测** —— `key_ops` 里三层嵌套的 `match vk` 一条都测不了。
+  - `Ctrl+F` 查找、`Ctrl+H` 替换，两条都**复用 `Ctrl+G` 输入条那条通道**
+    （正文区顶部一行、自绘、零新窗口类）。
+  - `Enter`/`F3` 下一处、`Shift+Enter`/`Shift+F3` 上一处；命中处用**选区**高亮
+    （复用 `caret::Caret` 的选区与 `view` 的选区底色）+ `refollow` 滚动到可见。
+  - `Alt+C` / `Alt+W` 切换大小写 / 全词；`Tab` 切字段；`Ctrl+Enter` 替换这处、
+    `Alt+Enter` 全部替换。
+  - 第 3 层在后台线程跑，主线程 `app::poll_search` 轮询，状态栏
+    `搜索中 42% (1,234 处)`；`Esc` 先取消（保留已找到的命中），再按一次才关闭。
+  - **空文档 / 无结果 / 模式非法** 三种都有明确状态栏文案（`Panel::status`）。
+  - 全部输入走 `ScrollOp` 邮箱（新增 `OpenSearch` / `SearchChar` /
+    `SearchBackspace` / `Search(Action)`）。`SearchChar` 与输入条的 `Char` 分成
+    两个变体 —— 「字符进哪条通道」在类型上可见（P4b 分 `Char`/`TypeChar` 同理）。
+
+  #### 基准（`benches/src/bin/search.rs`，新）
+
+  - `--path --pattern --mode stream|sync|first --cancel-after-ms N
+    --case-sensitive --whole-word`。
+  - 报 `first_hit_us` / `complete_us` / `bytes_scanned` / `hits` / `cancel_us`。
+  - 硬断言 `first_hit_us <= 1_000_000`（NFR-1.7）与 `cancel_us <= 200_000`，
+    不满足返回非零退出码。已注册进 `run.ps1`（`-BenchOnly search`）。
+
+  #### 测试（+67，684 → 751）
+
+  core **+40**（259 → 299）：`search/tests.rs`。引擎逐字节对拍朴素 `windows()`
+  参考实现（1–3 字节模式 × 3 组选项 × 窗口长度 1–7 × 随机内容 + 随机编辑），
+  外加跨片段 / 跨真实 1 MiB 边界 / 全词边界 / 取消 / 替换撤销 / 预览。
+  shell **+23**（189 → 212）：`search_panel/tests.rs`（22 条）+ `app::tests` 的第三级拦截接线。
+  `benches` +4（`search` bin 的参数解析与 JSON 转义）。
+
+  详见 [research/phase-2/RESULTS.md §10](research/phase-2/RESULTS.md)。
 
 - **P6：另存为 + 未保存确认 + 崩溃备份 —— 把「保存」这件事收尾（FR-2.8 / NFR-2.1 / NFR-3.5）**
 
@@ -843,6 +932,8 @@
 - 首帧指标口径需重新定义（80 ms 是总预算，非业务预算），见 [GUI-DEV-MODE.md §6.1](research/gui-mode/GUI-DEV-MODE.md)
 - ~~设备创建原因未定位~~ → 已定位为硬件驱动实例初始化；待**异机复测**排除「本机驱动特有」
 - ~~winit `set_visible` 贵 70 ms 原因未定位~~ → 已归因，见 [Q-INVESTIGATION.md §2](research/gui-mode/Q-INVESTIGATION.md)
+
+
 
 
 
