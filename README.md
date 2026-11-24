@@ -362,6 +362,7 @@ R3 的实测（保留作对照）：8 MiB 首屏布局 128 µs、1 GiB 150 µs �
 |---|---|
 | [research/phase-1/RESULTS.md](research/phase-1/RESULTS.md) | **阶段一成果汇编** — R1–R8 实测表、与 SPEC 的偏差归因、可复跑说明 |
 | [research/phase-2/RESULTS.md](research/phase-2/RESULTS.md) | **阶段二成果汇编** — P0–P9 实测表（验收总表 / 未实现清单 / 12 条定量断言的诚实性抽查 / 阶段二 bug 总表 / 可复跑命令）。**阶段二的数字以它为准** |
+| [research/phase-3/PLAN.md](research/phase-3/PLAN.md) | **阶段三（上）计划** — 已拍板决策、批次分解（开工包 / 多文档 / 文件树 / 项目搜索 / Markdown 自绘预览）、待定项与「明确不做」清单。**这是计划，不是成果** |
 | [SPEC.md](SPEC.md) | **需求与设计说明书** — 需求、架构、数据模型、性能设计、实施计划（§11 / §13 已按阶段二实测修订，修订处标了「修订」） |
 | [CHANGELOG.md](CHANGELOG.md) | **变更记录** — R0–R9 / P0–P9 的完整变更，含「现在能干什么 / 不能干什么」一览 |
 | [GUI-DEV-MODE.md](research/gui-mode/GUI-DEV-MODE.md) | **GUI 开发模式调查报告** — 选型结论、本机启动实测、待验项、开工建议 |
@@ -514,9 +515,11 @@ NTFS 不会自动把 `SetEndOfFile` 的结果标成稀疏，必须先打 `FSCTL_
 |---|---|---|
 | 一 | 只读浏览：分段映射 + 片段树 + 稀疏索引 + 渲染 | 2–3 周 |
 | 二 | 编辑与高亮：修改缓冲 + 撤销 + 保存 + 三层搜索 | 3–4 周 |
-| 三 | 项目与 Markdown：文件树 + 快速打开 + 预览 | 4–6 周 |
+| 三（上） | **进行中**：开工包 + 多文档模型 + 文件树/快速打开 + 项目搜索 + Markdown 自绘预览 | 5–7 周 |
 
-详见 [SPEC.md](SPEC.md#11-分阶段交付)。
+详见 [SPEC.md](SPEC.md#11-分阶段交付) 与 **阶段三计划**
+[research/phase-3/PLAN.md](research/phase-3/PLAN.md)（含已拍板决策、批次分解、
+待定项与「明确不做」清单）。
 
 ## 环境要求
 
