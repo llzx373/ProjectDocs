@@ -1670,6 +1670,148 @@ pub fn index_of_line(blocks: &[Block], line: u64) -> Option<usize> {
     i.checked_sub(1)
 }
 
+/// **批次 4.4**：算「窗口之前有多少行」时用的折行列数（一个保守的固定值）。
+///
+/// # 为什么这里可以是一个常量，而流本身必须用真实列数
+///
+/// 它只服务一个**上界**：`窗口之前那一小段` 摊出多少行。回看窗口里住的几乎全是
+/// 「正文行 + 空行」（`safe_start` 选的起点不是空行就是围栏行），那种行不折行 ——
+/// 用一个偏**小**的列数（80）只会让估出来的行数偏**大**，而偏大的后果是「正文滚到
+/// 同一处时预览的同步目标比实际位置略靠下」，由 [`clamp_to_anchor`] 与「预览到顶
+/// 就停」两处兜住。**真正的流**（`flow`）用的是面板的真实列数，那一条没有变。
+///
+/// 用一个**固定**值（而不是把面板宽度穿到 `window_from` 里）换来的是：
+/// `window_from` 的签名不变，于是「回看段与流用同一把尺子」这件事不是靠参数传递
+/// 保证的，而是靠「回看段里几乎没有可折行的行」这个事实。
+pub const SYNC_COLS: u32 = 80;
+
+/// **批次 4.4**：块 `block` 之前的块一共摊出多少行（折行之后）。
+///
+/// 这是 [`sync_target`] 的一半算术，也是「为什么同步不读全文」的**证据点之一**：
+/// 它只看 `blocks` 这个切片与 `cols`，**没有第三个参数** —— 没有 `Document`、
+/// 没有 `BlockSource`、没有文件长度。
+///
+/// # 为什么它可以只从 `block` 起数
+///
+/// `blocks` 是 [`window_from`] 交来的一屏窗口，而窗口的**第一块就是窗口首行所属的
+/// 那一块**（`window_from` 的回看起点落在它的行首）。所以 `block` 之前那些块的行数
+/// 加上「首行之前还有多少行」（[`Window::rows_before_window`]）就是它在**整份预览流**
+/// 里的位置 —— 于是同步永远不必看见窗口之前的内容。
+///
+/// # 成本上界
+///
+/// 一屏窗口最多 [`MAX_BLOCKS`] 块，而 `block` 之前的块最多 `block` 个。生产路径上
+/// `block` 是个位数（`sync_target` 只从窗口首块起数到视口顶所在的那一块，两者相距
+/// 一屏正文宽度的字节）。
+///
+/// 它不单独出现在生产路径上（`sync_target` 把「从首块数到目标块」直接写进了自己的
+/// `flow_line_of_buffer_line` 调用里），但它是那一半算术的**可断言形式** ——
+/// `rows_before_is_the_same_sum_flow_line_computes` 用它钉住「两个函数是同一个和」。
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn rows_before(blocks: &[Block], cols: u32, block: usize) -> u64 {
+    let mut line = 0u64;
+    let mut scratch: Vec<Row> = Vec::new();
+    for b in blocks.iter().take(block) {
+        scratch.clear();
+        block_rows(b, cols, &mut scratch);
+        line += scratch.len() as u64;
+    }
+    line
+}
+
+/// **批次 4.4**：正文视口顶的缓冲行 → 预览该滚到「流里的第几行」（单向同步的落点）。
+///
+/// # 映射链（三级，每一级都只有一个实现）
+///
+/// ```text
+/// Viewport::top_line      （正文：缓冲行，0 基；4.2 起它是**显示行顶行对应的缓冲行**）
+///   │  ← index_of_line：二分找「哪一块盖住了它」（块表只有一屏大）
+///   ▼
+/// Block（块表下标）+ 块内行号
+///   │  ← rows_before：该块之前的块摊了多少行 + 窗口首行之前还有多少行
+///   ▼
+/// 预览流位置（折行行号，0 基）—— 写进 PreviewState::scroll
+/// ```
+///
+/// # 为什么是「块的顶」而不是「块内某个屏幕行」
+///
+/// 非代码块在流里只占**一个**自然行（段落靠折行占多行，但那些行没有缓冲行可以对应：
+/// 一段 40 行的文字只有**一个**缓冲行）。把视口顶定到块的顶，等于说「正文这一行所属
+/// 的那个块，从预览的顶上开始显示」—— 这是这个映射能给出的、**唯一**不撒谎的位置。
+/// 代码块是唯一的例外（它有「块内第几行」这个真实坐标），由 [`flow_line_of_buffer_line`]
+/// 补上，于是「在一个 500 行的代码块里滚」预览也跟着逐行走。
+///
+/// # 它为什么不是「重排整个流」
+///
+/// 因为 `blocks` 只有一屏。这一点不是本函数的性质，是 [`window_from`] 的性质 ——
+/// 本函数拿不到 `blocks` 之外的任何东西（签名里没有 `Document`），所以「同步」这件
+/// 事在类型上就**不可能**变成「读全文」。
+///
+/// # `rows_before_window` 是下界时怎么办
+///
+/// 调用方只在它**精确**时用它（`Window::anchor_exact`），不精确时退回原来的
+/// 「靠上一帧的流」那条路 —— 猜一个会让预览跳到错误的位置。
+pub fn sync_target(
+    blocks: &[Block],
+    cols: u32,
+    rows_before_window: u64,
+    top_line: u64,
+) -> u64 {
+    match index_of_line(blocks, top_line) {
+        // 目标在窗口首块之前 / 块表为空：给窗口首块的位置（不往回退）。
+        None => rows_before_window,
+        Some(i) => {
+            // 空行不属于任何块，「视口顶停在两个块之间的空行上」完全可能 ——
+            // 而 `index_of_line` 给出的是**上面那一块**（`first_line <= line` 的最后
+            // 一个）。`flow_line_of_buffer_line` 里「目标在这一块内部」的判据是
+            // `line <= block.last_line`，空行的行号比它大、那条会落空，函数会继续往下
+            // 数到**下一块的顶**（第一版就这样差了一个块）。夹到 `last_line` 之后
+            // 「空行 = 它上面那一块的顶」这条语义才成立。
+            let probe = top_line.min(blocks[i].last_line);
+            // 三段相加，缺一不可：
+            //   `rows_before_window` —— 回看窗口起点到 `first_line` 的行数（**下界**，
+            //                           见 [`Window::rows_before_window`]）；
+            //   `rows_before(.., i)` —— 窗口首块到块 i 之间（窗口内）的行数；
+            //   `flow_line_of_buffer_line(&blocks[i..], probe)` —— **从块 i 起**数到
+            //   目标的那几行。
+            rows_before_window
+                .saturating_add(rows_before(blocks, cols, i))
+                .saturating_add(flow_line_of_buffer_line(&blocks[i..], cols, probe))
+        }
+    }
+}
+
+/// **批次 4.4**：正文视口在两次刷新之间的**位移**（块内行数差，只算正向前进）。
+///
+/// # 为什么同步要算「位移」而不是「绝对位置」
+///
+/// 绝对位置需要「文档开头到这一屏之间有多少行」，而那个数**不在手里**
+/// （见 [`Window::rows_before_window`] 的文档：`window_from` 只读一小段）。
+/// 位移只需要「这两次之间跨过了多少块行 + 那些块在流里摊了几行」—— 而两次的块
+/// **都在手里**（上一帧的 `Flow::blocks` 与新一帧的 `blocks`）。
+///
+/// # 返回值
+///
+/// 返回 `Some(位移行数)`（可为负）；`None` = 上一帧的锚点落在这一屏窗口之外
+/// —— 用户一次滚了很多，此时「两帧之间跨了哪些块」不在手里，调用方应当退回用
+/// 绝对下界定位（[`sync_target`]）。
+pub fn sync_delta(
+    blocks: &[Block],
+    cols: u32,
+    previous_line: u64,
+    current_line: u64,
+) -> Option<i64> {
+    if previous_line == current_line {
+        return Some(0);
+    }
+    // 两端都要在**这一份块表**里，否则差值没有意义（它们之间的块不在手里）。
+    let a = index_of_line(blocks, previous_line)?;
+    let b = index_of_line(blocks, current_line)?;
+    let a_row = flow_line_of_buffer_line(blocks, cols, previous_line.min(blocks[a].last_line));
+    let b_row = flow_line_of_buffer_line(blocks, cols, current_line.min(blocks[b].last_line));
+    Some(b_row as i64 - a_row as i64)
+}
+
 // ══════════════════════════════════════════════════════════════════════
 // 6. 读取：**唯一**的字节出口（于是「不吃全文」是可测的）
 // ══════════════════════════════════════════════════════════════════════
@@ -1714,6 +1856,35 @@ pub struct Window {
     pub reads: u64,
     /// 是不是撞到了 [`LOOKBACK_BYTES`]（回看窗口用完了还没找到块边界）。
     pub lookback_full: bool,
+    /// **批次 4.4**：`first_line` 之前有多少**折行行**（预览流坐标）—— **下界**。
+    ///
+    /// # 为什么它是下界，而不是一个「从文档头数出来的精确值」
+    ///
+    /// 「窗口在整份流里的第几行」需要「文档开头到窗口起点之间有多少块、每块折成
+    /// 几行」，而那段内容**不在手里**（那正是 [`window_from`] 只读一小段的理由）。
+    /// 回看窗口只给到 `first_line` 往上 `LOOKBACK_BYTES` 字节 —— 那一段能数出**它
+    /// 自己**的行数，却数不出文档开头到它之间还有多少行。
+    ///
+    /// 所以本字段的语义是：「从**回看窗口的起点**到 `first_line` 是多少行」。
+    /// 它是 `first_line` 在流里位置的**下界**，且差值随文档内容而变（实测一份 2 万块
+    /// 的文档差 200 行；差多少取决于回看窗口与文档头之间有多少块）。
+    ///
+    /// # 那同步靠什么
+    ///
+    /// 靠**相对量**，而不是绝对量。预览记住「上一帧自己在流里的位置」与「上一帧的
+    /// 锚点」，正文滚动的变化量（`Δtop_line` 换算成块的行数差）才是同步真正要加的
+    /// 东西。绝对锚点只在一个地方用：**第一次**建立窗口时（`PreviewState::anchor`
+    /// 还是空的），那时用一个下界意味着「预览从比正确位置略靠上的地方开始」——
+    /// 不精确，但不撒谎，也不读全文。
+    ///
+    /// 这条取舍是本批次的核心决定，记在这里与提交正文里：**4.3 的「读量与文档大小
+    /// 无关」不能被同步破坏**，所以同步只能靠局部量。
+    pub rows_before_window: u64,
+    /// **批次 4.4**：回看窗口的起点整行了没有（`false` = 撞上了 [`LOOKBACK_BYTES`]）。
+    ///
+    /// `false` 时 [`Window::rows_before_window`] 连「回看段自己的行数」都不完整
+    /// （起点是半行）。
+    pub anchor_exact: bool,
 }
 
 /// 读一个「从 `top` 行起」的窗口：**回看一小段 + 一屏的块**。
@@ -1818,18 +1989,53 @@ pub fn window_from(source: &mut impl BlockSource, top: u64, want: usize) -> Wind
     let skip_in_look = (start_offset - from) as usize;
     let keep = (top_offset - start_offset) as usize;
     let look_part = &look[skip_in_look.min(look.len())..];
-    bytes.extend_from_slice(&look_part[..keep.min(look_part.len())]);
+    let head_len = keep.min(look_part.len());
+    bytes.extend_from_slice(&look_part[..head_len]);
     bytes.extend_from_slice(&forward);
     // 截到「整个块」的边界：末尾那半行丢掉（否则最后一个块会带半行）。
     if let Some(cut) = bytes.iter().rposition(|b| *b == b'\n') {
         bytes.truncate(cut + 1);
     }
+    // ── ③ **批次 4.4**：窗口之前有多少行（同步的锚点）─────────────────────
+    //
+    // 只解析**回看段**（`bytes` 的前 `head_len` 个字节，即 `start_line..top` 那几行）。
+    // 它就在手里，成本与文档大小无关；而 `forward` 那一段是窗口**里**的块，不该算进
+    // 「之前」—— 所以按字节切开，而不是再读一次。
+    //
+    // # 为什么还要数一遍**行数**
+    //
+    // `blocks` 不产出「空行」块，而回看段往往**以空行开头**（`safe_start` 特意挑
+    // 空行之后的行首）。于是「回看段里的块」数不完这一段的行数：第一块之前的空行
+    // 不属于任何块，它们各自也占一行预览流。
+    //
+    // 第一版只用 `total_rows(回看段的块)`，实测差 `1999 − 1794 = 205` 行 —— 正好是
+    // 回看段里那些空行。判据是「回看段的第一行号到第一块的行号之间差几行」：
+    // 那几行没有块，各占一行。
+    //
+    // 这个「行数 vs 块数」的差**不是**可以忽略的小量：它随回看窗口里有多少个块间距
+    // 而变，所以必须精确补上，否则预览的同步位置会随文档内容漂移。
+    let (rows_before_window, anchor_exact) = if head_len == 0 {
+        (0, true)
+    } else {
+        let (head, _) = blocks(&bytes[..head_len], start_line);
+        // 回看段里「第一块之前」那些行（空行）各占流里的一行。
+        let lead_blank = head
+            .first()
+            .map(|b| b.first_line.saturating_sub(start_line))
+            .unwrap_or(1);
+        (
+            lead_blank.saturating_add(total_rows(&head, SYNC_COLS)),
+            !lookback_full,
+        )
+    };
     Window {
         bytes,
         first_line: start_line,
         read_bytes,
         reads,
         lookback_full,
+        rows_before_window,
+        anchor_exact,
     }
 }
 

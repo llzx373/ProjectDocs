@@ -1174,3 +1174,228 @@ fn an_arbitrary_byte_stream_never_panics() {
         }
     }
 }
+
+// ══════════════════════════════════════════════════════════════════════
+// 7. **批次 4.4**：滚动同步（正文 → 预览）
+// ══════════════════════════════════════════════════════════════════════
+
+#[test]
+fn rows_before_is_the_same_sum_flow_line_computes() {
+    // `rows_before` 与 `flow_line_of_buffer_line` 必须是**同一个和**的两个写法：
+    // 前者的全部意义是「从块 0 数到块 i」，而后者算的是「从块 i 数到目标行」。
+    // 两者一旦分叉，同步的位置就会偏移一个块 —— 而那种偏移看起来像「预览错过了
+    // 一小段」，最难发现。
+    let bs = parse("# a\n\n段落 1\n\n```\nx\ny\nz\n```\n\n段落 2\n\n段落 3\n");
+    for cols in [12u32, 80] {
+        for i in 0..bs.len() {
+            let line = bs[i].first_line;
+            // 「从块 0 起、目标在第 i 块的首行」= `rows_before(i)`。
+            assert_eq!(
+                flow_line_of_buffer_line(&bs, cols, line),
+                rows_before(&bs, cols, i),
+                "块 {i}（首行 {line}）的两条算法必须一致（cols={cols}）"
+            );
+        }
+    }
+}
+
+#[test]
+fn sync_target_maps_the_viewport_top_line_to_the_block_top() {
+    // 正文滚到第 N 行时，预览该滚到「盖住第 N 行的那个块的顶」。
+    let bs = parse("# a\n\n段落 1\n\n段落 2\n\n段落 3\n");
+    // 块：0=# a(行 0), 1=段落 1(行 2), 2=段落 2(行 4), 3=段落 3(行 6)。
+    let cols = 80u32;
+    // 从文档头读（窗口首块 = 块 0，之前 0 行）。
+    assert_eq!(sync_target(&bs, cols, 0, 0), 0, "第 0 行 → 流位置 0");
+    assert_eq!(sync_target(&bs, cols, 0, 2), 1, "第 2 行 → 第 2 块 = 流第 1 行");
+    assert_eq!(sync_target(&bs, cols, 0, 4), 2);
+    assert_eq!(sync_target(&bs, cols, 0, 6), 3);
+    // 空行（不属于任何块）落到「它上面那一块的顶」—— 不跳到下一块。
+    assert_eq!(sync_target(&bs, cols, 0, 3), 1, "空行属于上一块的范围");
+}
+
+#[test]
+fn sync_target_adds_the_rows_the_window_never_saw() {
+    // **这条钉住「预览不会永远从文档头开始」**：窗口是从第 2 块起读的，而正文在
+    // 第 3 块 —— 前面那 2 块摊出的行必须被**加上**，否则预览每一屏都显示开头。
+    let bs = parse("# a\n\n段落 1\n\n段落 2\n\n段落 3\n");
+    let cols = 80u32;
+    let window_start = 2usize; // 假设窗口从块 2 起（之前 2 块 = 2 行）
+    let before = rows_before(&bs, cols, window_start);
+    assert_eq!(before, 2, "块 2 之前有 2 块、各 1 行");
+    let sub = &bs[window_start..];
+    // 窗口首块（块 2，行 4）→ 之前的行数（**不重复数**它自己）。
+    assert_eq!(sync_target(sub, cols, before, bs[2].first_line), before);
+    // 窗口第二块（块 3，行 6）→ 之前 + 1。
+    assert_eq!(sync_target(sub, cols, before, bs[3].first_line), before + 1);
+}
+
+#[test]
+fn sync_target_walks_down_a_long_code_block_line_by_line() {
+    // 代码块是唯一「块内有真实行坐标」的块：在它里面滚，预览也跟着逐行走。
+    let mut src = String::new();
+    src.push_str("段落\n\n```\n");
+    for i in 0..50 {
+        src.push_str(&format!("code {i}\n"));
+    }
+    src.push_str("```\n");
+    let bs = parse(&src);
+    // 块 1 是代码块，首行 = 2，末行 = 52（围栏行也属于块的范围）。
+    assert_eq!(bs[1].first_line, 2);
+    let cols = 80u32;
+    let base = sync_target(&bs, cols, 0, 2);
+    // 块内第 k 行 → base + k（围栏行 `first_line` 对应 content 的第 0 行）。
+    for k in 0..50u64 {
+        assert_eq!(
+            sync_target(&bs, cols, 0, 2 + k),
+            base + k,
+            "代码块内第 {k} 行进预览流第 {} 行",
+            base + k
+        );
+    }
+}
+
+#[test]
+fn sync_target_never_leaves_the_window() {
+    // 视口顶落在**窗口之外**（正文滚到读不到的地方）→ 给窗口最后那一块的位置，
+    // 而不是一个「凭空算出来」的行号。
+    let bs = parse("# a\n\n段落 1\n");
+    // 窗口只有块 1（段落 1，首行 2），正文却滚到第 99 行。
+    let sub = &bs[1..];
+    let before = rows_before(&bs, 80, 1);
+    let got = sync_target(sub, 80, before, 99);
+    // 窗口里只有一块，它自己就是「之前 + 0」—— 于是目标夹到它的顶。
+    assert_eq!(
+        got, before,
+        "窗口之外的目标只能落到窗口的最后一块（流里的位置 = 之前 + 0）"
+    );
+}
+
+#[test]
+fn the_window_anchor_is_a_lower_bound_that_never_reads_the_whole_document() {
+    // # 这条钉住 4.4 的**核心取舍**
+    //
+    // `rows_before_window` 是**下界**，不是精确值 —— 「文档开头到窗口起点之间有多少
+    // 行」不在手里（要它就得读全文，而那是 4.3 用整条验收换来的东西）。
+    //
+    // 三条断言：
+    //   ① 从文档头读时它就是 0（窗口 = 文档头）；
+    //   ② 从文档中段读时它 > 0，且 **不大于**全量摊平里同一位置的前缀和（下界方向
+    //      必须对 —— 一个**偏大**的下界会让同步位置跳过内容）；
+    //   ③ 读量与「从头读一屏」同一个量级（算它没有多读一个字节）。
+    let data = big_markdown(20_000);
+    let (all_blocks, head_win) = {
+        let mut src = FakeSource::new(&data);
+        // 全量：这条测试自己造的、只在内存里，不经过生产路径。
+        let w = window_from(&mut src, 0, 60_000);
+        let (bs, _) = blocks(&w.bytes, w.first_line);
+        (bs, w)
+    };
+    assert_eq!(head_win.rows_before_window, 0, "从文档头读 → 之前 0 行");
+    assert!(head_win.anchor_exact, "从文档头读的锚点必须精确");
+    assert!(total_rows(&all_blocks, SYNC_COLS) > 1000, "语料要够长");
+
+    let mid_line = 10_000u64 * 4;
+    let mut mid_src = FakeSource::new(&data);
+    let mid = window_from(&mut mid_src, mid_line, 40);
+    assert!(mid.anchor_exact, "回看找得到安全起点时必须如实报「精确」");
+    assert!(
+        mid.rows_before_window > 1000,
+        "中段的窗口之前必须数得出上千行（实际 {}）",
+        mid.rows_before_window
+    );
+    // ② 下界方向：不大于全量前缀和。
+    let exact_prefix = rows_before(&all_blocks, SYNC_COLS, {
+        let (mid_blocks, _) = blocks(&mid.bytes, mid.first_line);
+        index_of_line(&all_blocks, mid_blocks[0].first_line).expect("窗口首块在全量表里")
+    });
+    assert!(
+        mid.rows_before_window <= exact_prefix,
+        "锚点 {} 是全量前缀 {} 的**下界** —— 偏大就会让同步跳过内容",
+        mid.rows_before_window,
+        exact_prefix
+    );
+    // ③ 读量与从头读同一量级。
+    assert!(
+        mid.read_bytes <= head_win.read_bytes.max(76 * 1024),
+        "中段读 {} 字节，文档头读 {} 字节 —— 锚点不能靠多读来算",
+        mid.read_bytes,
+        head_win.read_bytes
+    );
+}
+
+#[test]
+fn sync_delta_is_the_relative_move_between_two_viewport_tops() {
+    // **相对同步的核心**：两次视口顶之间的预览位移，只需要**这一份块表**。
+    let bs = parse("# a\n\n段落 1\n\n段落 2\n\n段落 3\n");
+    let cols = 80u32;
+    // 行 0 → 行 2：跨过块 0（1 行）→ 位移 +1。
+    assert_eq!(sync_delta(&bs, cols, 0, 2), Some(1));
+    // 行 2 → 行 6：跨过块 1、块 2 → 位移 +2。
+    assert_eq!(sync_delta(&bs, cols, 2, 6), Some(2));
+    // 反向：行 6 → 行 2 → 位移 −2（正文向上滚，预览也要向上）。
+    assert_eq!(sync_delta(&bs, cols, 6, 2), Some(-2));
+    // 不动：位移 0。
+    assert_eq!(sync_delta(&bs, cols, 4, 4), Some(0));
+}
+
+#[test]
+fn sync_delta_walks_inside_a_code_block_line_by_line() {
+    // 代码块里两行之间只差 1（它有真实的块内行坐标）。
+    let mut src = String::new();
+    src.push_str("```\n");
+    for i in 0..20 {
+        src.push_str(&format!("code {i}\n"));
+    }
+    src.push_str("```\n");
+    let bs = parse(&src);
+    let cols = 80u32;
+    for k in 0..18u64 {
+        assert_eq!(
+            sync_delta(&bs, cols, 1 + k, 2 + k),
+            Some(1),
+            "代码块内相邻两行的位移必须是 1（k={k}）"
+        );
+    }
+}
+
+#[test]
+fn sync_delta_refuses_when_the_previous_anchor_left_the_window() {
+    // 上一帧的锚点不在这一份块表里（用户一次滚了很远）→ `None`（调用方退回绝对
+    // 下界定位）。**不许**猜一个数字：猜错会让预览跳到离正文很远的地方。
+    let bs = parse("# a\n\n段落 1\n");
+    assert_eq!(sync_delta(&bs, 80, 0, 2), Some(1));
+    // 窗口里只有块 1（行 2），上一帧在行 0 —— 那一块不在表里。
+    assert_eq!(
+        sync_delta(&bs[1..], 80, 0, 2),
+        None,
+        "上一帧锚点不在窗口里时必须拒绝，而不是当它是块 0"
+    );
+}
+
+#[test]
+fn the_window_anchor_costs_nothing_on_a_bigger_document() {
+    // 「同步不吃全文」的**直接**证据：同一位置（文档中段）在 1 万块与 10 万块的
+    // 文档上各读一屏，读量必须同一个量级，且都远小于文件本身。
+    let small = big_markdown(10_000);
+    let large = big_markdown(100_000);
+    assert!(large.len() > 9 * small.len());
+    let mut s_src = FakeSource::new(&small);
+    let mut l_src = FakeSource::new(&large);
+    let s = window_from(&mut s_src, 5_000 * 4, 40);
+    let l = window_from(&mut l_src, 50_000 * 4, 40);
+    assert!(
+        l.read_bytes <= s.read_bytes + 4096,
+        "大文档中段读 {} 字节，小文档 {} 字节 —— 差异必须是一个常数级",
+        l.read_bytes,
+        s.read_bytes
+    );
+    assert!(
+        l.read_bytes * 10 < large.len() as u64,
+        "中段一屏读 {} 字节，文件 {} 字节",
+        l.read_bytes,
+        large.len()
+    );
+    assert!(s.anchor_exact && l.anchor_exact);
+}
+

@@ -1385,6 +1385,32 @@ pub struct PreviewState {
     pub last_read_bytes: u64,
     /// 最近一次读了几个块（诊断）。
     pub last_blocks: usize,
+    /// **批次 4.4**：预览**跟不跟**正文的滚动（单向同步的开关）。
+    ///
+    /// # 它为什么是一个开关而不是「永远跟着」
+    ///
+    /// 同步的出发点是「用户在正文里滚，预览跟着指到同一处」。可是 4.3 已经给了预览
+    /// 自己的滚轮（`preview_scroll`），而那个动作的意图是**相反**的：「我要单独读
+    /// 这一块，别让正文把我拉回去」。两者用同一块像素、同一份 `scroll`，只能靠一个
+    /// 显式的状态区分。默认是 `true`（打开预览就是为了看正文在讲哪儿）；用户一旦
+    /// 在预览上滚过一格，它翻成 `false`，直到用户回到正文区滚滚轮或按键（那时
+    /// 用户已经**离开**了「单独读某一块」的意图）。
+    ///
+    /// 与 PLAN §6 / 4.4 的「只做单向也不影响交付」对应：这里只解决「正文 → 预览」，
+    /// 而「预览 → 正文」需要的就是这个开关的**另一半**（用户滚预览时要不要把正文
+    /// 拉过去），本批次没有做（见提交正文的「双向未做」）。
+    follow: bool,
+    /// **批次 4.4**：上一帧的同步锚点是不是「精确」的（`Window::anchor_exact`）。
+    ///
+    /// 诊断用（`PDC_DEBUG_PREVIEW=1` 打一行）：`false` 说明这一屏回看窗口撞满了
+    /// [`crate::preview::LOOKBACK_BYTES`]，那时连「窗口起点到首行」都不完整。
+    anchor_exact: bool,
+    /// **批次 4.4**：上一帧用的**正文锚点**（视口顶的缓冲行）。
+    ///
+    /// 它是相对同步的另一半：这一帧的锚点减去它就是「正文滚了多远」，而那个差值
+    /// 换算成预览的折行行数就是预览该位移的量（见 `preview::sync_delta`）。
+    /// `None` = 还没有过一帧（或用户自己滚着预览、没有同步）。
+    anchor_line: Option<u64>,
 }
 
 impl PreviewState {
@@ -1396,6 +1422,10 @@ impl PreviewState {
             flow: crate::preview::Flow::empty(),
             last_read_bytes: 0,
             last_blocks: 0,
+            // 打开预览的意图就是「看正文在讲哪儿」（见字段文档）。
+            follow: true,
+            anchor_exact: true,
+            anchor_line: None,
         }
     }
 }
@@ -2851,6 +2881,7 @@ fn refresh_preview(run: &mut WindowRun) {
     };
     let path = state.path.clone();
     let scroll = state.scroll;
+    let follow = state.follow;
     let (w, h) = client_size(run.hwnd);
     let scale = projectdocs_platform::dpi_scale(run.hwnd);
     let status_h = view::scaled_status_bar_height(scale);
@@ -2883,18 +2914,30 @@ fn refresh_preview(run: &mut WindowRun) {
     // 行号」作为下一次的锚点。于是连续滚动时锚点跟随；而第一帧从 0 开始。
     // 这个「锚点靠上一帧」的写法与 `scroll` 模块的 `top_line` 是同一个思路（每帧
     // 从当前顶行起排），区别只是预览的行集合依赖宽度。
-    let anchor_line = run
-        .preview
-        .as_ref()
-        .map(|s| {
-            s.flow
-                .rows
-                .first()
-                .and_then(|r| s.flow.blocks.get(r.block))
-                .map(|b| b.first_line)
-                .unwrap_or(0)
-        })
-        .unwrap_or(0);
+    //
+    // **批次 4.4**：跟着正文同步时，锚点是**正文视口顶行** —— 那正是「窗口该从哪
+    // 开始读」的答案，而且它让「同步一次」与「滚预览一次」走**同一条**读路径
+    // （见下面那一段的理由）。
+    let follow_anchor = if follow {
+        Some(with_cell(|c| {
+            c.state.as_ref().map(|s| s.viewport.top_line).unwrap_or(0)
+        }))
+    } else {
+        None
+    };
+    let anchor_line = follow_anchor.unwrap_or_else(|| {
+        run.preview
+            .as_ref()
+            .map(|s| {
+                s.flow
+                    .rows
+                    .first()
+                    .and_then(|r| s.flow.blocks.get(r.block))
+                    .map(|b| b.first_line)
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0)
+    });
     let Some(doc) = run
         .documents
         .active_mut()
@@ -2920,6 +2963,62 @@ fn refresh_preview(run: &mut WindowRun) {
     let mut source = DocSource::new(doc);
     let win = crate::preview::window_from(&mut source, anchor_line, capacity);
     let (blocks, truncated) = crate::preview::blocks(&win.bytes, win.first_line);
+    // ── **批次 4.4**：把「预览该滚到哪」算出来 ────────────────────────────
+    //
+    // # 为什么是**相对位移**，而不是「正文第 N 行 → 预览第 M 行」
+    //
+    // 绝对位置需要「文档开头到这一屏之间摊了多少行」。那个数**不在手里** ——
+    // `window_from` 只读窗口附近的 64 KiB（那正是 4.3 的核心成果：读量与文档大小
+    // 无关）。要算绝对位置就得从文档头一路数过来，也就是**读全文**。
+    //
+    // 所以同步只算**两帧之间的位移**：
+    //
+    // ```text
+    //   上一帧的正文锚点 previous_anchor ──┐
+    //   这一帧的正文视口顶 anchor_line  ──┤  sync_delta（两者都在这一份块表里）
+    //                                      ▼
+    //                              Δ = 跨过的折行行数
+    //   预览的新位置 = 上一帧的位置 + Δ
+    // ```
+    //
+    // 三个量都是**局部**的：块表只有一屏，`previous_anchor` 是上一帧自己记下的，
+    // `scroll` 也是上一帧自己算的。于是「同步」在结构上不可能变成「读全文」。
+    //
+    // # 三档
+    //
+    // | 情形 | 走哪条 | 为什么 |
+    // |---|---|---|
+    // | 用户自己滚预览（`follow == false`）| 不碰 `scroll` | 4.3 的行为原样 |
+    // | 有上一帧锚点、且位移算得出来 | `上一帧位置 + Δ` | 精确，且与文档大小无关 |
+    // | 没有上一帧锚点（第一次 / 换了文档）| `sync_target`（绝对下界）| 只能是下界，见 `Window::rows_before_window` |
+    //
+    // 第三档的「不精确」是**结构性的**，不是实现没做好：想精确就得读全文。它只在
+    // 「打开预览的第一帧」与「一次滚了一屏以上（锚点落到窗口外）」时出现，而那时
+    // 用户看到的是「预览大致跟到了那一带」—— 比「预览永远停在第一屏」好得多。
+    let follow_target = match follow_anchor {
+        Some(top_line) => {
+            let delta = run
+                .preview
+                .as_ref()
+                .and_then(|s| s.anchor_line)
+                .and_then(|prev| crate::preview::sync_delta(&blocks, cols, prev, top_line));
+            match delta {
+                // ① 相对位移（精确）。
+                Some(d) => Some(scroll.saturating_add_signed(d)),
+                // ② 没有上一帧锚点 / 位移跨出窗口 → 绝对下界。
+                None if win.anchor_exact => Some(crate::preview::sync_target(
+                    &blocks,
+                    cols,
+                    win.rows_before_window,
+                    top_line,
+                )),
+                // ③ 连下界都不完整（回看撞满）：**不动**，比乱跳好。
+                None => None,
+            }
+        }
+        None => None,
+    };
+    let scroll = follow_target.unwrap_or(scroll);
     // 总行数：`total_rows` 要走完全部块 —— 本批次**不算它**（预览不画滚动条）。
     let flow = crate::preview::flow(&blocks, cols, scroll, capacity, None);
     drop(source);
@@ -2928,10 +3027,15 @@ fn refresh_preview(run: &mut WindowRun) {
         state.flow = flow.clone();
         state.last_read_bytes = win.read_bytes;
         state.last_blocks = block_count;
+        state.anchor_exact = win.anchor_exact;
+        // 同步会改变位置 —— 写回去，下一帧的「上一帧位置」才是真的。
+        state.scroll = scroll;
+        // 这一帧的正文锚点留给下一帧算位移。
+        state.anchor_line = follow_anchor;
     }
     if preview_debug() {
         eprintln!(
-            "preview: {} 块={} 行={} 读={}B 读次数={} 回看满={} 截断={} 列={} 累计读计数={} 粗体降级={}",
+            "preview: {} 块={} 行={} 读={}B 读次数={} 回看满={} 截断={} 列={} 累计读计数={} 粗体降级={} 跟={} 锚点前={}{} 锚行={} 流位={}",
             path.display(),
             block_count,
             flow.rows.len(),
@@ -2942,6 +3046,11 @@ fn refresh_preview(run: &mut WindowRun) {
             cols,
             crate::preview::reads(),
             crate::preview::bold_fallbacks(),
+            follow,
+            win.rows_before_window,
+            if win.anchor_exact { "" } else { "(下界)" },
+            anchor_line,
+            scroll,
         );
     }
     // ── 摊成绘制层要的行 ──────────────────────────────────────────────
@@ -3337,6 +3446,13 @@ fn close_preview(hwnd: HWND, run: &mut WindowRun) {
 /// （见 `preview::Flow`）。所以滚轮加的是**行**，而不是「第几行文档」——
 /// 后者在预览里没有意义（一个 40 行的段落只占一屏里的两三行）。
 ///
+/// # **批次 4.4**：在预览上滚滚轮 = 「我要自己读这块」
+///
+/// 它把 `follow` 翻成 `false`（见 [`PreviewState::follow`] 的文档）。否则 4.4 的
+/// 同步会在下一次刷新时把位置立刻拉回正文的视口顶 —— 用户的滚轮看起来**没有
+/// 反应**。回到跟随的那条路是「在正文区滚一格」（`apply_scroll`），因为那时用户的
+/// 注意力已经回到正文。
+///
 /// # 上限
 ///
 /// 本批次**不画滚动条**，所以没有「总行数」可以夹紧。夹到 `内容的行数 - 一屏`
@@ -3350,6 +3466,8 @@ fn preview_scroll(hwnd: HWND, run: &mut WindowRun, lines: i32) {
     let Some(state) = run.preview.as_mut() else {
         return;
     };
+    // 4.4：用户接管了预览的滚动（见本函数的文档）。
+    state.follow = false;
     let next = (state.scroll as i64 + lines as i64 * 3).max(0) as u64;
     if next == state.scroll {
         return;
@@ -3367,9 +3485,37 @@ fn preview_scroll(hwnd: HWND, run: &mut WindowRun, lines: i32) {
     invalidate(hwnd, DirtyRegion::body_only());
 }
 
-/// 把预览的 `scroll` 夹到「最后能摊出一屏的行」。
+/// **批次 4.4**：预览现在跟不跟正文（`false` = 用户在预览上自己滚过）。
 ///
-/// # 判据
+/// # 为什么它是一个独立函数而不是内联的三行
+///
+/// 它有两个调用点（`apply_scroll` 判「要不要同步」、`preview_resume_follow` 判
+/// 「要不要翻回跟随」），而这两个判断必须**同一条**判据 —— 否则会出现「A 认为在
+/// 跟随、B 认为不在」那种只有一类消息上才看得见的 bug。
+fn preview_follows(run: &WindowRun) -> bool {
+    run.preview.as_ref().is_some_and(|s| s.follow)
+}
+
+/// **批次 4.4**：正文区收了一个滚动动作 → 预览**回到跟随**。
+///
+/// # 为什么是「正文滚一下」而不是一个独立的快捷键
+///
+/// 用户在预览上滚过之后（`follow == false`），让他回到跟随的最自然动作就是
+/// 「回到正文，滚一下」—— 那正是「我要看这里对应的那块」的意图。加一个
+/// `Ctrl+Shift+S` 之类的「重新同步」键要多记一个键，而那个键在本批次没有第二个用处。
+///
+/// # 它不重排
+///
+/// 只翻一个 bool —— 真正的重排在 `apply_scroll` 里紧接着发生的
+/// `refresh_preview` 中（那时视口顶已经是新值）。翻回来的这一帧因此**不会**多读
+/// 一段字节。
+fn preview_resume_follow(run: &mut WindowRun) {
+    if let Some(state) = run.preview.as_mut() {
+        state.follow = true;
+    }
+}
+
+/// 把预览的 `scroll` 夹到「最后能摊出一屏的行」。
 ///
 /// `flow.rows.len() < capacity` 说明**这一屏的块已经到文件尾**。那时若 `scroll` 比
 /// 「首行的折行号」大，它就是滚过头了 —— 回退到「让最后一屏刚好填满」的位置。
@@ -9962,6 +10108,36 @@ pub fn apply_scroll(hwnd: HWND, run: &mut WindowRun, request: crate::scroll::Scr
     // （`UpdateWindow`），而 `paint` 读的就是 `AppState::colours` ——
     // 顺序反了会画出一帧「上一屏的颜色配这一屏的文本」。
     refresh_highlight(hwnd, run);
+    // **批次 4.4**：预览跟着正文走（单向同步的接线点）。
+    //
+    // # 为什么挂在这里、而不是挂在滚轮消息上
+    //
+    // 因为「正文的视口顶变了」的所有入口都汇到这里：滚轮 / PageUp / PageDown /
+    // Home / End / `Ctrl+G` / 大纲点击 / 搜索结果 / 命令行 `文件:行`。挂在消息上
+    // 会让「用大纲跳了一节、预览还停在旧位置」成为一个必然的漏。
+    //
+    // # 它为什么**不会**让滚动变贵
+    //
+    // 它只是把 `run.documents` 里那份 `Document` 借出来，让 `refresh_preview` 走
+    // 它在 4.3 就已经走的那**一次**小段读取（回看 + 一屏，实测最大 75,776 B，与
+    // 文件大小无关）。没有新读路径、没有全文、没有缓存 —— 同步的映射是纯算术
+    // （`preview::sync_target`，签名里根本没有 `Document`）。
+    //
+    // # 反馈环
+    //
+    // 本函数**不**读 `PreviewState::scroll` 去改正文，所以「预览 → 正文」这条边
+    // 不存在（本批次只做单向，见 `PreviewState::follow`）。于是「正文滚 → 预览滚 →
+    // 又触发正文滚」这个环在结构上不可能出现：`refresh_preview` 只写预览的状态。
+    //
+    // # 它同时是「回到跟随」的那一步
+    //
+    // 用户若在预览上自己滚过（`follow == false`），正文这一动就表示「他要看这里
+    // 对应的那块」—— 于是先翻回 `true`，紧接着的刷新才会真的同步（见
+    // `preview_resume_follow`）。
+    preview_resume_follow(run);
+    if preview_follows(&run) {
+        refresh_preview(run);
+    }
     invalidate(hwnd, dirty);
     if scroll_debug() {
         eprintln!("scroll move: top_line={new_top} bytes={bytes} status_changed={status_changed}");
@@ -12162,6 +12338,345 @@ mod tests {
             run.outline.as_ref().unwrap().set.count(),
             0,
             "光标所在的行必须被展开 —— 否则光标画不出来"
+        );
+        reset_cell_state();
+    }
+
+    // ══════════════════════════════════════════════════════════════════
+    // 批次 4.4：预览 ↔ 正文单向滚动同步
+    // ══════════════════════════════════════════════════════════════════
+
+    /// 造一份带标题的 Markdown 并起一个**开着预览**的 `WindowRun`。
+    ///
+    /// # 为什么预览要真的开（而不是手搓一个 `PreviewState`）
+    ///
+    /// 因为这条测试要证明的是**接线**：`apply_scroll` 之后 `PreviewState::scroll`
+    /// 与 `flow` 跟着动。手搓一个会话会绕过 `PreviewState::new` 与 `refresh_preview`
+    /// 的初始化，于是「第一次同步」那条分支永远走不到 —— 而那正是最容易漏的一条。
+    ///
+    /// # 为什么它自己**不**取 `cell_guard`
+    ///
+    /// 调用方（每条 4.4 的测试）开头已经取了 — 而 `cell_guard` 是一把**不可重入**的
+    /// `std::sync::Mutex`。第一版这里又取了一次，整个测试进程当场死锁（`cargo test`
+    /// 挂住 10 分钟没有任何输出）。所以预览相关的测试**不调** `run_for_sidebar_tests`
+    /// （它内部会取锁），而是直接走 `run_with_one_document` + `set_content`。
+    fn run_with_preview(file: &projectdocs_testutil::TempPath) -> WindowRun {
+        let mut run = run_with_one_document(file);
+        set_content(&run.documents.active().unwrap().opened, 0);
+        run.preview = Some(PreviewState::new(file.path().to_path_buf()));
+        refresh_preview(&mut run);
+        run
+    }
+
+    /// 预览当前滚到流里的第几行，以及这一屏第一行属于哪个块。
+    fn preview_position(run: &WindowRun) -> (u64, Option<u64>) {
+        let state = run.preview.as_ref().expect("预览开着");
+        let first_block_line = state
+            .flow
+            .rows
+            .first()
+            .and_then(|r| state.flow.blocks.get(r.block))
+            .map(|b| b.first_line);
+        (state.scroll, first_block_line)
+    }
+
+    #[test]
+    fn scrolling_the_body_moves_the_preview_forward() {
+        // **4.4 的主断言**：正文往下滚，预览的流位置跟着往下。
+        //
+        // # 它怎么才会红
+        //
+        // ① `apply_scroll` 里的 `refresh_preview` 那一行被删掉 → 预览永远停在 0；
+        // ② `sync_delta` / `sync_target` 算错 → 位置变了但方向或量不对。
+        let _cell = cell_guard();
+        let mut body = String::new();
+        for i in 0..200 {
+            body.push_str(&format!("## 第 {i} 节\n\n这是第 {i} 节的内容。\n\n"));
+        }
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "preview-sync",
+            ".md",
+            body.as_bytes(),
+        );
+        let mut run = run_with_preview(&file);
+        // 起点：两处都在文档头。
+        let (start_scroll, start_block) = preview_position(&run);
+        assert_eq!(start_scroll, 0, "第一帧预览从流第 0 行开始");
+        assert_eq!(start_block, Some(0), "第一帧预览画的是第一块");
+
+        // 正文往下滚 40 行（每块占 4 个缓冲行：标题 + 空行 + 正文 + 空行）。
+        apply_scroll(
+            hwnd_null(),
+            &mut run,
+            crate::scroll::ScrollRequest::ToLine(40),
+        );
+        let (after_scroll, after_block) = preview_position(&run);
+        assert!(
+            after_scroll > start_scroll,
+            "正文滚到第 40 行之后，预览的流位置必须往下走（{} → {}）",
+            start_scroll,
+            after_scroll
+        );
+        assert!(
+            after_block.is_some_and(|b| b > 0),
+            "预览这一屏画的不再是第 0 块（实际 {:?}）",
+            after_block
+        );
+        // **不断言精确值**：它取决于这一帧的折行列数（测试里没有窗口，面板宽度按
+        // 默认值算），而那些是 `preview` 自己的口径 —— 那边有自己的测试钉住
+        // 「一个块摊几行」。这里只钉两件事：位置**前进了**，且量与「跨过的块数」
+        // 同一个方向、同一个量级（40 个缓冲行 ≈ 10 个块；一屏 80 列宽下每块 1–5 行）。
+        assert!(
+            (10..=200).contains(&after_scroll),
+            "40 个缓冲行应当前进 10–200 个流行（实际 {after_scroll}）"
+        );
+        reset_cell_state();
+    }
+
+    #[test]
+    fn scrolling_back_up_moves_the_preview_back_up() {
+        // 反向：正文回到文档头，预览也要回到头。**这条防的是「同步只增不减」**
+        // —— 那看起来像「预览卡在下面了」，而用户在正文里明明已经回到开头。
+        let _cell = cell_guard();
+        let mut body = String::new();
+        for i in 0..200 {
+            body.push_str(&format!("## 第 {i} 节\n\n这是第 {i} 节的内容。\n\n"));
+        }
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "preview-sync-back",
+            ".md",
+            body.as_bytes(),
+        );
+        let mut run = run_with_preview(&file);
+        apply_scroll(
+            hwnd_null(),
+            &mut run,
+            crate::scroll::ScrollRequest::ToLine(120),
+        );
+        let (down, _) = preview_position(&run);
+        eprintln!("DBG down={down}");
+        assert!(down > 0, "先滚下去（实际 {down}）");
+        apply_scroll(
+            hwnd_null(),
+            &mut run,
+            crate::scroll::ScrollRequest::ToLine(0),
+        );
+        let (back, block) = preview_position(&run);
+        // **不断言精确的流行号**：它取决于这一帧的折行列数（测试里没有窗口，面板
+        // 宽度取默认值），而那是 `preview` 自己的口径（那边有专门的测试）。
+        //
+        // 这里钉两件事：
+        //   ① 位置**倒回去**了（`back < down`）——「同步只增不减」是这条最容易犯的错；
+        //   ② 预览这一屏画的是**文档开头附近的块**（`block` 是个很小的下标）——
+        //      否则「倒回去」只是数字变了、画面还在原处。
+        assert!(
+            back < down,
+            "正文回到第 0 行之后预览必须往回走（{down} → {back}）"
+        );
+        assert!(
+            block.is_some_and(|b| b <= 4),
+            "预览这一屏必须回到文档开头的几块（实际 {block:?}）"
+        );
+        reset_cell_state();
+    }
+
+    #[test]
+    fn the_preview_wheel_takes_over_from_the_sync() {
+        // **4.4 的接线要点**：在预览上滚一格之后，同步不再把位置拉回去。
+        //
+        // # 它怎么才会红
+        //
+        // `preview_scroll` 忘了把 `follow` 翻成 `false` → 下面的 `ToLine(80)` 会把
+        // 预览直接拉回正文所在的位置，用户「在预览上滚动」看起来**没有反应**。
+        let _cell = cell_guard();
+        let mut body = String::new();
+        for i in 0..200 {
+            body.push_str(&format!("## 第 {i} 节\n\n这是第 {i} 节的内容。\n\n"));
+        }
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "preview-wheel",
+            ".md",
+            body.as_bytes(),
+        );
+        let mut run = run_with_preview(&file);
+        // ① 先在正文里滚到一个确定的位置，让同步生效。
+        apply_scroll(
+            hwnd_null(),
+            &mut run,
+            crate::scroll::ScrollRequest::ToLine(40),
+        );
+        // ② 用户在预览上自己滚 3 行 —— 预览离开跟随。
+        preview_scroll(hwnd_null(), &mut run, 3);
+        let (own, _) = preview_position(&run);
+        assert!(
+            !run.preview.as_ref().unwrap().follow,
+            "滚了预览就不再跟随（否则下一次正文滚动会把它拉回去）"
+        );
+        // ③ 正文**不动**时，预览自己的滚动必须留得住。
+        //
+        // 这条是本批次「单向同步」与「预览能自己读」共存的关键：一个在预览上滚了
+        // 几百行找细节的用户，不该被一次其他原因触发的 `refresh_preview`（切主题、
+        // 改窗口大小）拽回正文那一块。
+        refresh_preview(&mut run);
+        let (still, _) = preview_position(&run);
+        assert_eq!(
+            still, own,
+            "正文没动时，预览自己的位置必须留得住（{own} → {still}）"
+        );
+        // ④ 用户在**正文区**再滚一格 → 回到跟随，同步立刻生效。
+        //
+        // 「正文区滚动 = 我要看这里」是这条设计的核心判据：正文的滚动是**用户对
+        // 正文表达意图**的唯一动作，而预览上的滚轮表达的是相反意图。两者用同一块
+        // 像素，所以只能靠「哪一个窗格收到滚动」区分（见 `PreviewState::follow`）。
+        apply_scroll(
+            hwnd_null(),
+            &mut run,
+            crate::scroll::ScrollRequest::ToLine(84),
+        );
+        assert!(run.preview.as_ref().unwrap().follow, "正文一动就回到跟随");
+        let (resumed, _) = preview_position(&run);
+        assert!(
+            resumed != own,
+            "回到跟随之后预览必须重新同步（仍是 {own} 说明没接上）"
+        );
+        reset_cell_state();
+    }
+
+    #[test]
+    fn the_sync_reads_a_window_not_the_document() {
+        // **本批次最不能破的一条**：同步一屏的读量与文档大小无关。
+        //
+        // 这份语料是「4 万块」的 Markdown（约 1.5 MB），从文档中段同步一次读量必须
+        // 仍然是一个常数级窗口 —— 也就是 4.3 的「读量与文档大小无关」没有被 4.4
+        // 破坏。判据用与 `--preview-probe` 同一个结构性上界。
+        let _cell = cell_guard();
+        let mut body = String::new();
+        for i in 0..40_000 {
+            body.push_str(&format!("## 第 {i} 节\n\n这是第 {i} 节的内容。\n\n"));
+        }
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "preview-sync-reads",
+            ".md",
+            body.as_bytes(),
+        );
+        let mut run = run_with_preview(&file);
+        // 中段（第 10 万行附近）。
+        let before = preview_reads_for_test();
+        apply_scroll(
+            hwnd_null(),
+            &mut run,
+            crate::scroll::ScrollRequest::ToLine(100_000),
+        );
+        let after = preview_reads_for_test();
+        assert!(after > before, "同步真的读了字节（否则下面的上界是假的）");
+        let last = run.preview.as_ref().unwrap().last_read_bytes;
+        let ceiling =
+            u64::from(crate::preview::LOOKBACK_BYTES) + 20 * 256 * 4;
+        assert!(
+            last > 0 && last <= ceiling,
+            "同步一屏读了 {last} 字节，结构性上界是 {ceiling} \
+             （文档本身 {} 字节）—— 这就是「同步吃全文」",
+            body.len()
+        );
+        assert!(
+            last * 10 < body.len() as u64,
+            "一屏读 {last} 字节，文档 {} 字节 —— 这不是「与文档大小无关」",
+            body.len()
+        );
+        reset_cell_state();
+    }
+
+    #[test]
+    fn folding_does_not_hide_anything_from_the_preview() {
+        // **4.4 关于折叠的决定（写在提交正文里）**：预览**不**跟随折叠。
+        //
+        // # 为什么这是对的
+        //
+        // 折叠是**正文的视图状态**（哪几行这一刻看不见），而预览展示的是**文档的
+        // 逻辑结构**（有几个块、每块是什么）。让预览跟着折叠会让「同一份文档、
+        // 折叠与否」在预览里长得不一样 —— 那等于把两个窗格耦合在一件与内容无关的
+        // 事情上。而且折叠的映射链（`fold::Folds` / `Plane`）与预览的（`preview::Flow`）
+        // 单位不同，硬接会把两套坐标系统缠在一起（`preview::Flow` 的模块文档那一段
+        // 「与 `fold::Plane` 的关系」讲的就是这件事）。
+        //
+        // # 这条测试断言的是什么
+        //
+        // 折上第一节之后，预览的**块数与那一屏的内容**一个字节都不变。它怎么才会红：
+        // 有人让 `refresh_preview` 去读 `run.outline` 的折叠位图（那会立刻让「同一份
+        // 文档」在两种折叠状态下给出两个不同的预览）。
+        let _cell = cell_guard();
+        let body = b"# A\n\nl2\nl3\nl4\n\n## B\n\nl7\n\n## C\n\nl9\n";
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "preview-fold",
+            ".md",
+            body,
+        );
+        let mut run = run_with_preview(&file);
+        let before_blocks = run.preview.as_ref().unwrap().flow.blocks.len();
+        let before_scroll = run.preview.as_ref().unwrap().scroll;
+        let before_rows = run.preview.as_ref().unwrap().flow.rows.len();
+        assert!(before_blocks >= 3, "这份 Markdown 至少 3 块");
+        // 打开大纲并折上 `# A`。
+        run.outline = Some(OutlineState::new(file.path().to_path_buf(), {
+            let read = crate::outline::read_file(file.path()).expect("读得到");
+            crate::outline::Tree::from_bytes(&read.bytes, read.truncated)
+        }));
+        sync_folds(&mut run);
+        {
+            let st = run.outline.as_mut().unwrap();
+            let unit = st.folds.unit_of_node(0).expect("`# A` 是一个单元");
+            assert!(st.folds.set_folded(&mut st.set, unit, true), "可折");
+        }
+        sync_folds(&mut run);
+        assert_eq!(run.outline.as_ref().unwrap().set.count(), 1, "折上了");
+        // 重摊一帧预览（正文没动，只是折叠状态变了）—— 内容必须**逐字节相同**。
+        refresh_preview(&mut run);
+        assert_eq!(
+            run.preview.as_ref().unwrap().flow.blocks.len(),
+            before_blocks,
+            "预览的块数不该受折叠影响（预览展示文档结构，不是正文的视图状态）"
+        );
+        assert_eq!(run.preview.as_ref().unwrap().scroll, before_scroll);
+        assert_eq!(run.preview.as_ref().unwrap().flow.rows.len(), before_rows);
+        reset_cell_state();
+    }
+
+    #[test]
+    fn the_preview_never_writes_back_to_the_body() {
+        // **单向的铁证**：预览自己滚多少，正文的视口顶一个字都不变。
+        //
+        // 它怎么才会红：有人做了「预览 → 正文」那一条边（那正是本批次**刻意没做**的
+        // 双向同步；PLAN §6 / 4.4 说「只做单向也不影响交付」）。
+        let _cell = cell_guard();
+        let mut body = String::new();
+        for i in 0..200 {
+            body.push_str(&format!("## 第 {i} 节\n\n这是第 {i} 节的内容。\n\n"));
+        }
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "preview-oneway",
+            ".md",
+            body.as_bytes(),
+        );
+        let mut run = run_with_preview(&file);
+        apply_scroll(
+            hwnd_null(),
+            &mut run,
+            crate::scroll::ScrollRequest::ToLine(40),
+        );
+        let top_before = viewport_top_line(&run);
+        for _ in 0..5 {
+            preview_scroll(hwnd_null(), &mut run, 3);
+        }
+        assert_eq!(
+            viewport_top_line(&run),
+            top_before,
+            "预览滚了 5 格，正文的视口顶却变了 —— 那是双向同步，本批次没有做"
         );
         reset_cell_state();
     }
