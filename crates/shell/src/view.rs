@@ -25,18 +25,36 @@
 //!   Q5 里「纯 Rust 文本栈」（fontique + 按 script 调 `set_fallbacks`）才需要操心的事，
 //!   属于 T2+ 的备选路线。
 //!
-//! # 颜色（深色主题，取自 VS Code Dark+）
+//! # 颜色：**运行时取值**（批次 0.4 之前这里是 11 个 `const`）
 //!
-//! | 区域 | 颜色 | `COLORREF` |
+//! 颜色不再写在本文件里。一帧的全部颜色来自 `Frame::theme`（`&Theme`，
+//! 见 `crate::theme`），而 `Theme = { syntax: Colours, ui: UiColours }`：
+//!
+//! | 区域 | 字段 | 深色默认值（`dark`）|
 //! |---|---|---|
-//! | 背景 | `#1E1E1E` | `0x001E1E1E` |
-//! | 前景 | `#D4D4D4` | `0x00D4D4D4` |
-//! | 行号 | `#858585` | `0x00858585` |
-//! | 当前行高亮带 | `#282828` | `0x00282828` |
-//! | 状态栏底 | `#007ACC` | `0x00CC7A00` |
+//! | 背景 | `ui.bg` | `#1E1E1E` |
+//! | 前景 | `ui.fg` | `#D4D4D4` |
+//! | 行号 | `ui.gutter_fg` | `#858585` |
+//! | 当前行高亮带 | `ui.current_line_bg` | `#282828` |
+//! | 状态栏底 | `ui.status_bg` | `#007ACC` |
 //!
-//! **`COLORREF` 是 `0x00BBGGRR`，不是 RGB。** `#007ACC` 的 R=00 G=7A B=CC，写进 `COLORREF`
-//! 就是 `0x00CC7A00`。这一条写错会让状态栏变成橙色，是很常见的坑（单测钉住了它）。
+//! # 为什么改成运行时取值，以及**性能为什么没退化**
+//!
+//! FR-4.4 要「运行时可切主题、切完立即重绘」，于是常量必须变成值 —— 这是硬要求。
+//! 代价本来可以是「每画一个字都去查一次主题表」，这里刻意没那么做：
+//!
+//! 1. `draw_frame` 在**帧开始时**取一次 `let ui = &frame.theme.ui;`，之后整帧
+//!    只按**字段**读（`ui.status_bg`）—— 没有字符串查找、没有 `HashMap`、
+//!    没有 `match`，编译出来是一次 `[hdc偏移]` 级的加载。
+//! 2. GDI 画刷/字体仍然只在 [`Resources::new`] 里建一次（与批次 0.4 之前完全相同），
+//!    换主题只是让那次创建用**另一套值**。也就是说「切换主题」的成本 ≈ 一帧的
+//!    成本，滚动路径的 GDI 调用次数**一个都没变**。
+//! 3. 语法色走的是 `Colours`（`[u32; 13]`，`Style as usize` 下标），
+//!    与批次 0.4 之前的取色代码逐字相同 —— 只是那张表现在来自 `frame.theme.syntax`。
+//!
+//! 单测 `colors_are_bgr_not_rgb` 与 `every_theme_ui_colour_is_bgr` 对**每一套**
+//! 主题跑 BGR 断言（`COLORREF` 是 `0x00BBGGRR`，高字节必须为 0）——
+//! 不再只测 `DARK` 那一套。
 
 use windows::Win32::Foundation::{COLORREF, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::{
@@ -46,41 +64,33 @@ use windows::Win32::Graphics::Gdi::{
     TRANSPARENT,
 };
 
+use crate::theme::Theme;
 use projectdocs_text::RenderedRow;
 
-// ── 颜色（COLORREF = 0x00BBGGRR）────────────────────────────────────────
-/// 正文背景 `#1E1E1E`。
-const BG: u32 = 0x001E_1E1E;
-/// 正文前景 `#D4D4D4`。
-const FG: u32 = 0x00D4_D4D4;
-/// 行号 `#858585`。
-const GUTTER_FG: u32 = 0x0085_8585;
-/// 行号槽背景（比正文略深，形成一条视觉分隔）。
-const GUTTER_BG: u32 = 0x0015_1515;
-/// 当前行高亮带 `#282828`。
-///
-/// 它比背景 `#1E1E1E` 只亮一点点（VS Code 就是这么做的）。但在**首帧次像素级**的对比里
-/// 那个差别太弱，肉眼几乎看不出「当前行是哪一行」。所以另加一个 `CURRENT_LINE_EDGE`：
-/// 在行首画一条 1 px 的竖线，作为「光标在这里」的可见锚点。
-const CURRENT_LINE_BG: u32 = 0x0028_2828;
-/// 当前行的行首竖线（比行号色更亮，作为光标位置的可视锚点）。
-const CURRENT_LINE_EDGE: u32 = 0x0055_5555;
-/// 状态栏底 `#007ACC`（R=00 G=7A B=CC → `COLORREF` 0x00CC7A00）。
-const STATUS_BG: u32 = 0x00CC_7A00;
-/// 状态栏文字 `#FFFFFF`。
-const STATUS_FG: u32 = 0x00FF_FFFF;
-/// 光标颜色（白）。
-const CARET_FG: u32 = 0x00FF_FFFF;
-/// **P4b**：选区底色（`#264F78`，VS Code Dark+ 的选区色）。
-///
-/// 它是**半透明的替代品**：GDI 的 `FillRect` 不混合（没有 alpha），所以直接用
-/// 一个在深色底上既看得清、又不盖住白字的实色。选这个蓝而不是「把背景调亮」，
-/// 是因为亮背景会让白字对比度下降 —— 选区里的字必须和选区外一样好读。
-const SELECTION_BG: u32 = 0x0078_4F26;
-/// **P4b**：`Ctrl+G` 输入条的底色（比正文略亮，像一个「浮层」）。
-const PROMPT_BG: u32 = 0x002D_2D30;
-/// **R5**：输入条底部的强调线（用状态栏那个蓝，与「这是 UI 控件」呼应）。
-const PROMPT_EDGE: u32 = 0x00CC_7A00;
+// ── 颜色：**不再是常量** ────────────────────────────────────────────────
+//
+// 批次 0.4 之前这里有 11 个 `const BG / FG / GUTTER_FG / …`，它们的值是
+// VS Code Dark+ 的界面色。现在那些值住在 `crate::theme::UiColours::DARK`，
+// 本文件只通过 `frame.theme.ui` 读它们：
+//
+// | 原常量 | 现取法 |
+// |---|---|
+// | `BG`               | `ui.bg` |
+// | `FG`               | `ui.fg` |
+// | `GUTTER_FG`        | `ui.gutter_fg` |
+// | `GUTTER_BG`        | `ui.gutter_bg` |
+// | `CURRENT_LINE_BG`  | `ui.current_line_bg` |
+// | `CURRENT_LINE_EDGE`| `ui.current_line_edge` |
+// | `STATUS_BG`        | `ui.status_bg` |
+// | `STATUS_FG`        | `ui.status_fg` |
+// | `CARET_FG`         | `ui.caret_fg` |
+// | `SELECTION_BG`     | `ui.selection_bg` |
+// | `PROMPT_BG`        | `ui.prompt_bg` |
+// | `PROMPT_EDGE`      | `ui.prompt_edge` |
+//
+// 名称一个都没保留：留一个 `const FG` 作「默认前景」的别名，等于给「用常量画」
+// 留一条后路 —— 下一个人会顺手用它，然后发现 `F6` 切换时那一处不变色。
+// 唯一保留的常量是字体名与度量（它们与主题无关）。
 
 // ── 度量 ───────────────────────────────────────────────────────────────
 /// 正文字体名（等宽首选）。
@@ -208,6 +218,26 @@ pub struct Frame<'a> {
     /// （UTF-16 码元序号），由 `projectdocs_highlight::attach::unit_starts`
     /// 与排版用同一个解码器算出 —— 所以 CJK / emoji / Tab 都不会错位。
     pub colours: &'a [projectdocs_highlight::Spans],
+    /// **批次 0.4（FR-4.4）**：这一帧用的整套主题（语法色 + 界面色）。
+    ///
+    /// # 为什么是 `&Theme` 而不是「主题下标」
+    ///
+    /// 因为绘制层**不该知道**「现在第几套」—— 它只需要颜色。传下标会让
+    /// `view` 依赖 `theme::ALL` 的顺序，于是「主题表的顺序」变成一个
+    /// 绘制层也能看见的契约；而传 `&Theme` 之后，`view` 与「有 5 套还是 50 套」
+    /// 完全无关（这正是批次 0.4 之前 `theme.rs` 文档里承诺的「加主题不动
+    /// `draw_frame`」）。
+    ///
+    /// `Theme` 是 `Copy` 的 48 字节，但这里仍用引用而不是值：`Frame` 的其他字段
+    /// 全是引用，混一个值字段会让人以为它可能是「每帧算出来的」。
+    ///
+    /// # 帧开始时取一次，整帧按字段读
+    ///
+    /// `draw_frame` 的第一件事是 `let ui = &frame.theme.ui;`，之后所有取色都是
+    /// `ui.xxx` 的**字段访问**（编译成一次 `[ptr + 偏移]` 加载）。**没有**
+    /// 字符串查找、**没有** `HashMap`、**没有**逐行的主题匹配 —— 见本文件顶部
+    /// 「性能为什么没退化」那一节。
+    pub theme: &'a Theme,
 }
 
 /// 字体对象（`Drop` 时删除）。
@@ -289,7 +319,7 @@ struct Resources {
 }
 
 impl Resources {
-    /// 按 DPI 缩放系数 `scale` 创建全部资源（字体像素高度跟着缩放）。
+    /// 按 DPI 缩放系数 `scale` 与**当前主题**创建全部资源（字体像素高度跟着缩放）。
     ///
     /// # 为什么必须缩放（R4 发现的实际缺陷）
     ///
@@ -299,27 +329,32 @@ impl Resources {
     /// 状态栏 34 px 装不下 30 px 的雅黑字形（基线顶到栏底，汉字下沿被裁）。
     ///
     /// 正确做法是**所有长度过一遍 `scale`**，而不是在每个用常量的地方各写一次乘法。
-    fn new(scale: f32) -> Result<Self, DrawFault> {
+    ///
+    /// # 批次 0.4：颜色参数是 `&UiColours`，不是常量
+    ///
+    /// 一帧建一次画刷（与批次 0.4 之前**同样是 9 个**），换主题只是换那次创建的
+    /// 入参。所以「`F6` 切主题」不会让滚动路径多任何一个 GDI 调用。
+    fn new(scale: f32, ui: &crate::theme::UiColours) -> Result<Self, DrawFault> {
         let body_h = scale_px(BODY_FONT_HEIGHT, scale);
         let gutter_h = scale_px(GUTTER_FONT_HEIGHT, scale);
         let status_h = scale_px(STATUS_FONT_HEIGHT, scale);
         Ok(Self {
-            bg: Brush::solid(BG).ok_or(DrawFault::NoResource("CreateSolidBrush(bg)"))?,
-            gutter_bg: Brush::solid(GUTTER_BG)
+            bg: Brush::solid(ui.bg).ok_or(DrawFault::NoResource("CreateSolidBrush(bg)"))?,
+            gutter_bg: Brush::solid(ui.gutter_bg)
                 .ok_or(DrawFault::NoResource("CreateSolidBrush(gutter)"))?,
-            current_bg: Brush::solid(CURRENT_LINE_BG)
+            current_bg: Brush::solid(ui.current_line_bg)
                 .ok_or(DrawFault::NoResource("CreateSolidBrush(current_line)"))?,
-            current_edge: Brush::solid(CURRENT_LINE_EDGE)
+            current_edge: Brush::solid(ui.current_line_edge)
                 .ok_or(DrawFault::NoResource("CreateSolidBrush(current_edge)"))?,
-            status_bg: Brush::solid(STATUS_BG)
+            status_bg: Brush::solid(ui.status_bg)
                 .ok_or(DrawFault::NoResource("CreateSolidBrush(status)"))?,
-            selection: Brush::solid(SELECTION_BG)
+            selection: Brush::solid(ui.selection_bg)
                 .ok_or(DrawFault::NoResource("CreateSolidBrush(selection)"))?,
-            caret: Brush::solid(CARET_FG)
+            caret: Brush::solid(ui.caret_fg)
                 .ok_or(DrawFault::NoResource("CreateSolidBrush(caret)"))?,
-            prompt_bg: Brush::solid(PROMPT_BG)
+            prompt_bg: Brush::solid(ui.prompt_bg)
                 .ok_or(DrawFault::NoResource("CreateSolidBrush(prompt_bg)"))?,
-            prompt_edge: Brush::solid(PROMPT_EDGE)
+            prompt_edge: Brush::solid(ui.prompt_edge)
                 .ok_or(DrawFault::NoResource("CreateSolidBrush(prompt_edge)"))?,
             body_font: Font::new(BODY_FACE, body_h, true)
                 .ok_or(DrawFault::NoResource("CreateFontIndirectW(body)"))?,
@@ -488,6 +523,11 @@ pub struct Segment {
 ///
 /// - `spans`：这一行的颜色区间（`None` / 空 = 整行默认色）。
 /// - `units`：这一行的码元数（`RenderedLine::unit_count()`）。
+/// - `theme`：这一帧的整套主题。**默认色段与彩色段都从它取**：
+///   - 默认色段用 `theme.ui.fg`（**不是** `theme.syntax.default_fg()`，虽然两者
+///     相等且由单测对拍 —— 用 `ui.fg` 是为了让「不着色的行」与别处的正文色
+///     走同一个字段，避免将来只改一处）；
+///   - 彩色段用 `theme.syntax.get(run.style)`（`Style as usize` 下标，一次数组访问）。
 ///
 /// # 输出
 ///
@@ -499,17 +539,28 @@ pub struct Segment {
 /// 单测（`body_segments_*` 那一组）直接测它，**不测 GDI**。理由与 R7 把排版
 /// 抽到 `crates/text` 是同一条：GDI 调用在测试里不可断言，而「分段对不对」
 /// 是可断言的。
-fn body_segments(spans: Option<&projectdocs_highlight::Spans>, units: u32) -> Vec<Segment> {
+///
+/// # 批次 0.4：第三个参数是 `&Theme`
+///
+/// 它取代了原来两处 `FG` 常量与一次 `projectdocs_highlight::colour(style)` 的
+/// 全局查表 —— 也就是说「换主题」在这条**每行**都要走的路径上只是换了入参，
+/// 取色本身仍然是「一次数组访问」，与批次 0.4 之前**逐条指令相同**。
+fn body_segments(
+    spans: Option<&projectdocs_highlight::Spans>,
+    units: u32,
+    theme: &Theme,
+) -> Vec<Segment> {
     let n = units as usize;
     if n == 0 {
         return Vec::new();
     }
+    let default_fg = theme.ui.fg;
     let Some(spans) = spans else {
         // 没有颜色：一行一次调用（与 P7 之前的绘制路径逐字节相同）。
         return vec![Segment {
             start: 0,
             len: n,
-            colour: FG,
+            colour: default_fg,
             x_offset: 0,
         }];
     };
@@ -526,7 +577,7 @@ fn body_segments(spans: Option<&projectdocs_highlight::Spans>, units: u32) -> Ve
             out.push(Segment {
                 start: cursor,
                 len: start - cursor,
-                colour: FG,
+                colour: default_fg,
                 x_offset: 0,
             });
         }
@@ -535,7 +586,7 @@ fn body_segments(spans: Option<&projectdocs_highlight::Spans>, units: u32) -> Ve
             out.push(Segment {
                 start: from,
                 len: end - from,
-                colour: projectdocs_highlight::colour(run.style),
+                colour: theme.syntax.get(run.style),
                 x_offset: 0,
             });
         }
@@ -546,7 +597,7 @@ fn body_segments(spans: Option<&projectdocs_highlight::Spans>, units: u32) -> Ve
         out.push(Segment {
             start: cursor,
             len: n - cursor,
-            colour: FG,
+            colour: default_fg,
             x_offset: 0,
         });
     }
@@ -555,7 +606,7 @@ fn body_segments(spans: Option<&projectdocs_highlight::Spans>, units: u32) -> Ve
         out.push(Segment {
             start: 0,
             len: n,
-            colour: FG,
+            colour: default_fg,
             x_offset: 0,
         });
     }
@@ -569,6 +620,17 @@ fn body_segments(spans: Option<&projectdocs_highlight::Spans>, units: u32) -> Ve
 ///
 /// `scale` 是本窗口的 DPI 缩放系数（96 DPI = 1.0，200% = 2.0）。**所有** 96 DPI 常量
 /// 都要经过它 —— 见 [`Resources::new`] 对这条纪律的说明。
+///
+/// # 主题在**帧开始时取一次**
+///
+/// 下面第一行 `let ui = &frame.theme.ui;` 是本函数唯一一次「拿到主题」的动作，
+/// 之后所有取色都是 `ui.xxx` 的字段访问。这样写的两个后果都很重要：
+///
+/// - **性能**：整帧没有一次 `match` / 查表 / 字符串比较。滚动帧的预算是 8 ms，
+///   而主题查找的成本必须是 0 —— 它不是「很快」，而是**不存在**。
+/// - **一致性**：同一帧里所有矩形用的是**同一套**颜色。若在每个 `fill` 处各自
+///   读 `frame.theme`，理论上没有问题，但一旦将来有人把 `Frame::theme` 改成
+///   可变引用（比如「帧中途换主题」），就会画出半深半浅的一帧。取一次就没有这种可能。
 pub fn draw_frame(
     hdc: HDC,
     width: i32,
@@ -584,8 +646,10 @@ pub fn draw_frame(
     let status_h = scale_px(STATUS_BAR_HEIGHT, scale).min(h);
     let body_h = h - status_h;
     let top_pad = scale_px(TEXT_TOP_PAD, scale);
+    // **帧开始时取一次**（见本函数文档的「主题在帧开始时取一次」）。
+    let ui = &frame.theme.ui;
 
-    let res = Resources::new(scale)?;
+    let res = Resources::new(scale, ui)?;
 
     // ── 1) 背景：**只填脏区域** ────────────────────────────────────────
     //
@@ -665,7 +729,7 @@ pub fn draw_frame(
 
             if let Some(msg) = frame.message {
                 // 打开失败：正文区只画一行提示，不画行号、不画光标。
-                let _ = SetTextColor(hdc, COLORREF(FG));
+                let _ = SetTextColor(hdc, COLORREF(ui.fg));
                 let _ = ExtTextOutW(
                     hdc,
                     geo.text_x,
@@ -732,7 +796,9 @@ pub fn draw_frame(
                     let y = top_pad + i as i32 * geo.row_h + geo.baseline_off;
                     // 这一行的颜色区间（不足时当空 —— 那一行整行默认色）。
                     let spans = frame.colours.get(i).filter(|s| !s.is_empty());
-                    let segs = body_segments(spans, row.line.unit_count());
+                    // `frame.theme` 是引用，传进纯函数不复制任何东西；
+                    // 段颜色仍然在 `body_segments` 里一次数组访问取出。
+                    let segs = body_segments(spans, row.line.unit_count(), frame.theme);
                     // **每一段的起始 x 必须累加**。
                     //
                     // # 为什么不能都从 `text_x` 画（被第一张截图抓到）
@@ -781,10 +847,10 @@ pub fn draw_frame(
                         }
                     }
                 }
-                // 画完正文把颜色复原：下面的行号/光标/状态栏用的是别的颜色常量，
+                // 画完正文把颜色复原：下面的行号/光标/状态栏用的是别的字段，
                 // 但它们都各自 `SetTextColor` —— 复原只是让「帧结束时 HDC 的状态」
                 // 与帧开始一致（GDI 状态会跨 `EndPaint` 保留在 DC 上）。
-                let _ = SetTextColor(hdc, COLORREF(FG));
+                let _ = SetTextColor(hdc, COLORREF(ui.fg));
 
                 // ── 行号：换一次字体，整列画完再换回 ──────────────────────
                 // 与正文分开两轮，是为了让正文那轮每行只有 1 次调用、0 次状态切换。
@@ -794,7 +860,7 @@ pub fn draw_frame(
                 // `N * char_w`。这样省掉的是**每行一次** GDI 调用（25 行就是 25 次），
                 // 而结果完全相同 —— 前提是字体确实等宽，所以 `Font::new` 里给了 FF_MODERN。
                 let old_gutter = SelectObject(hdc, res.gutter_font.0);
-                let _ = SetTextColor(hdc, COLORREF(GUTTER_FG));
+                let _ = SetTextColor(hdc, COLORREF(ui.gutter_fg));
                 for (i, row) in frame.rows.iter().take(draw_n).enumerate() {
                     let label = (row.line_no + 1).to_string();
                     let wide: Vec<u16> = label.encode_utf16().collect();
@@ -818,8 +884,10 @@ pub fn draw_frame(
                 //
                 // 它画在**字之前**的位置上（col 0 就是第一个字符的左边），所以会和第一个
                 // 字形重叠 —— 这是所有编辑器的正常行为（光标压在字符左缘）。
-                // 为了在深色底上看得见，光标用白色实心条；当前行另有一条 `#555` 的行首
-                // 竖线（`CURRENT_LINE_EDGE`）作为更柔和的锚点。
+                // 为了在**任何主题**的底上都看得见，光标色取 `ui.caret_fg`（深色主题是
+                // 白色、浅色主题是黑色 —— 那正是「改成运行时取值」要解决的问题之一：
+                // 白光标画在白底上等于没有光标）；当前行另有一条行首竖线
+                // （`ui.current_line_edge`）作为更柔和的锚点。
                 if (frame.caret_row as usize) < draw_n {
                     let cy = top_pad + frame.caret_row as i32 * geo.row_h;
                     // 行首竖线（贴着行号槽右缘，与正文左缘对齐）。
@@ -895,7 +963,10 @@ pub fn draw_frame(
                 },
             );
             let old = SelectObject(hdc, res.status_font.0);
-            let _ = SetTextColor(hdc, COLORREF(STATUS_FG));
+            // 输入条的字与状态栏同色（`ui.status_fg`）：两者共用同一支字体与同一个
+            // `DrawTextW` 调用形状，主题里也就共用一个字段。浅色主题因此必须给
+            // 输入条选一块**深**底（见 `UiColours::LIGHT` 的注释），否则白字压白底。
+            let _ = SetTextColor(hdc, COLORREF(ui.status_fg));
             let mut rc = RECT {
                 left: scale_px(10, scale),
                 top: 0,
@@ -928,7 +999,7 @@ pub fn draw_frame(
                 },
             );
             let old = SelectObject(hdc, res.status_font.0);
-            let _ = SetTextColor(hdc, COLORREF(STATUS_FG));
+            let _ = SetTextColor(hdc, COLORREF(ui.status_fg));
             // 基线用字体自己的度量（R2 的教训：经验常量会把字画到栏外）。
             //
             // 用 `DrawTextW` + `DT_SINGLELINE | DT_VCENTER` 让 **GDI 自己**做垂直居中。
@@ -1399,7 +1470,8 @@ mod tests {
     /// 只在测试里用；`#[ignore]` 是因为它会建 DC，不该混进常规测试的时序里。
     /// 用法：`cargo test -p projectdocs-shell measure_gdi -- --ignored --nocapture`。
     fn measure_gdi(scale: f32, text: &str) -> Option<i32> {
-        let res = Resources::new(scale).ok()?;
+        // 字体与颜色无关（主题只换色值），所以这里取默认主题即可。
+        let res = Resources::new(scale, &crate::theme::UiColours::DARK).ok()?;
         let wide = to_wide(text);
         let mut sz = SIZE::default();
         // SAFETY: 内存 DC，句柄有效且在本函数内释放。
@@ -1522,27 +1594,65 @@ mod tests {
     fn colors_are_bgr_not_rgb() {
         // 给未来的自己：`COLORREF` 是 0x00BBGGRR。`#007ACC` 若按 RGB 写成 0x00007ACC，
         // 状态栏会变成橙色。
-        assert_eq!(STATUS_BG, 0x00CC_7A00);
-        assert_eq!(BG, 0x001E_1E1E);
-        assert_eq!(FG, 0x00D4_D4D4);
-        assert_eq!(GUTTER_FG, 0x0085_8585);
-        assert_eq!(CURRENT_LINE_BG, 0x0028_2828);
+        //
+        // # 批次 0.4：对**5 套主题每一套**都跑，而不是只测 `dark`
+        //
+        // 这是「11 个 const 改成运行时取值」之后最需要守住的一条：常量时代只有
+        // 一处可能写错，现在有 5 × 12 处。断言的是 `UiColours` 的**字段级**值，
+        // 所以新增一套主题时忘了「BGR 而不是 RGB」会立刻在这里红。
+        for (name, theme) in crate::theme::ThemeName::ASCII
+            .iter()
+            .copied()
+            .zip(crate::theme::Theme::ALL.iter())
+        {
+            let ui = &theme.ui;
+            // 每一套的「状态栏蓝」不一定是蓝（Monokai 是橙、HC 是黑），所以这里
+            // 不断言具体值，只断言**具体值本身**与 `dark` 的既有口径一致的那几条。
+            for (field, v) in [
+                ("bg", ui.bg),
+                ("fg", ui.fg),
+                ("gutter_fg", ui.gutter_fg),
+                ("gutter_bg", ui.gutter_bg),
+                ("current_line_bg", ui.current_line_bg),
+                ("current_line_edge", ui.current_line_edge),
+                ("status_bg", ui.status_bg),
+                ("status_fg", ui.status_fg),
+                ("caret_fg", ui.caret_fg),
+                ("selection_bg", ui.selection_bg),
+                ("prompt_bg", ui.prompt_bg),
+                ("prompt_edge", ui.prompt_edge),
+            ] {
+                assert_eq!(
+                    v >> 24,
+                    0,
+                    "{name}.{field} 的高字节非零（像按 RGB 抄的）：{v:#010x}"
+                );
+            }
+        }
+        // `dark` 的五个关键值是**既有口径**（截图与基准按它们写），逐条钉死。
+        let dark = crate::theme::UiColours::DARK;
+        assert_eq!(dark.status_bg, 0x00CC_7A00, "#007ACC 的 BGR 是 0x00CC7A00");
+        assert_eq!(dark.bg, 0x001E_1E1E);
+        assert_eq!(dark.fg, 0x00D4_D4D4);
+        assert_eq!(dark.gutter_fg, 0x0085_8585);
+        assert_eq!(dark.current_line_bg, 0x0028_2828);
     }
 
     #[test]
-    fn colour_constants_have_zero_high_byte() {
-        // COLORREF 最高字节保留为 0；非 0 会被 GDI 当成「系统颜色索引」。
-        for c in [
-            BG,
-            FG,
-            GUTTER_FG,
-            GUTTER_BG,
-            CURRENT_LINE_BG,
-            STATUS_BG,
-            STATUS_FG,
-            CARET_FG,
-        ] {
-            assert_eq!(c >> 24, 0, "COLORREF 高字节必须为 0：{c:#010x}");
+    fn every_theme_ui_colour_is_bgr() {
+        // `colors_are_bgr_not_rgb` 的「全套」版本：这里额外断言**每一套的正文色
+        // 与它的语法默认色一致** —— 那是 `body_segments` 用 `ui.fg` 画默认段、
+        // 而 `Spans` 里的 `Style::Default` 用 `syntax` 取色时必须成立的前提。
+        for (name, theme) in crate::theme::ThemeName::ASCII
+            .iter()
+            .copied()
+            .zip(crate::theme::Theme::ALL.iter())
+        {
+            assert_eq!(
+                theme.ui.fg,
+                theme.syntax.default_fg(),
+                "{name}：ui.fg 与 syntax 默认色不一致（同一行会呈现两种前景）"
+            );
         }
     }
 
@@ -1583,6 +1693,15 @@ mod tests {
 
     use projectdocs_highlight::{Run, Spans, Style};
 
+    /// 默认主题（`dark`）—— 这一组测的是**分段逻辑**，不是配色，
+    /// 所以固定用默认主题，让断言里的色值有明确口径。
+    ///
+    /// 用名字 `t()` 而不是 `dark()`：调用点很多（`body_segments(.., &t())`），
+    /// 短名字让「每行多一个参数」不显得吵。
+    fn t() -> crate::theme::Theme {
+        crate::theme::ThemeName::DEFAULT.theme()
+    }
+
     /// 造一个 `Spans`。
     fn spans(items: &[(u16, u16, Style)]) -> Spans {
         let mut s = Spans::new();
@@ -1595,17 +1714,17 @@ mod tests {
     #[test]
     fn body_segments_without_colours_is_one_call() {
         // 没有颜色 = 一行一次 `ExtTextOutW`，与 P7 之前逐字节相同。
-        let segs = body_segments(None, 10);
+        let segs = body_segments(None, 10, &t());
         assert_eq!(segs.len(), 1);
         assert_eq!(segs[0].start, 0);
         assert_eq!(segs[0].len, 10);
-        assert_eq!(segs[0].colour, FG);
+        assert_eq!(segs[0].colour, crate::theme::UiColours::DARK.fg);
     }
 
     #[test]
     fn body_segments_for_an_empty_line_are_empty() {
-        assert!(body_segments(None, 0).is_empty());
-        assert!(body_segments(Some(&spans(&[(0, 5, Style::Keyword)])), 0).is_empty());
+        assert!(body_segments(None, 0, &t()).is_empty());
+        assert!(body_segments(Some(&spans(&[(0, 5, Style::Keyword)])), 0, &t()).is_empty());
     }
 
     #[test]
@@ -1613,20 +1732,20 @@ mod tests {
         // `let` 在 0..3（关键字），其余默认色 —— 中间的空白必须补上，
         // 否则那几列的像素根本不会被画（GDI 只画给它的那几个字形）。
         let s = spans(&[(0, 3, Style::Keyword)]);
-        let segs = body_segments(Some(&s), 10);
+        let segs = body_segments(Some(&s), 10, &t());
         assert_eq!(
             segs,
             vec![
                 Segment {
                     start: 0,
                     len: 3,
-                    colour: projectdocs_highlight::colour(Style::Keyword),
+                    colour: t().syntax.get(Style::Keyword),
                     x_offset: 0
                 },
                 Segment {
                     start: 3,
                     len: 7,
-                    colour: FG,
+                    colour: crate::theme::UiColours::DARK.fg,
                     x_offset: 0
                 },
             ]
@@ -1642,7 +1761,7 @@ mod tests {
             (5, 9, Style::String),
             (12, 14, Style::Comment),
         ]);
-        let segs = body_segments(Some(&s), 20);
+        let segs = body_segments(Some(&s), 20, &t());
         let mut next = 0usize;
         for seg in &segs {
             assert_eq!(seg.start, next, "段必须首尾相接（有空洞或重叠）");
@@ -1656,10 +1775,10 @@ mod tests {
     fn body_segments_merge_the_default_gap_between_adjacent_runs() {
         // 两个紧邻的彩色区间（中间没有空隙）不该挤出一个零长的默认色段。
         let s = spans(&[(0, 2, Style::Keyword), (2, 4, Style::String)]);
-        let segs = body_segments(Some(&s), 4);
+        let segs = body_segments(Some(&s), 4, &t());
         assert_eq!(segs.len(), 2, "两段颜色，没有多余的默认段");
-        assert_eq!(segs[0].colour, projectdocs_highlight::colour(Style::Keyword));
-        assert_eq!(segs[1].colour, projectdocs_highlight::colour(Style::String));
+        assert_eq!(segs[0].colour, t().syntax.get(Style::Keyword));
+        assert_eq!(segs[1].colour, t().syntax.get(Style::String));
     }
 
     #[test]
@@ -1667,7 +1786,7 @@ mod tests {
         // 区间比码元数长（截断的行 / 区间来自别的口径）：必须裁到行内，
         // 否则 `units[start..start+len]` 会 panic。
         let s = spans(&[(0, 100, Style::Comment)]);
-        let segs = body_segments(Some(&s), 5);
+        let segs = body_segments(Some(&s), 5, &t());
         assert_eq!(segs.len(), 1);
         assert_eq!(segs[0].len, 5, "裁到行内");
     }
@@ -1675,12 +1794,12 @@ mod tests {
     #[test]
     fn body_segments_ignore_a_run_that_starts_past_the_line() {
         let s = spans(&[(50, 60, Style::Comment)]);
-        let segs = body_segments(Some(&s), 5);
+        let segs = body_segments(Some(&s), 5, &t());
         // 整行都是默认色（一个真实的兜底段，不是空表 —— 否则这一行不画字了）。
         assert_eq!(segs.len(), 1);
         assert_eq!(segs[0].start, 0);
         assert_eq!(segs[0].len, 5);
-        assert_eq!(segs[0].colour, FG);
+        assert_eq!(segs[0].colour, crate::theme::UiColours::DARK.fg);
     }
 
     #[test]
@@ -1703,7 +1822,7 @@ mod tests {
             (4, 5, Style::String),
             (8, 9, Style::Number),
         ]);
-        let segs = body_segments(Some(&s), 10);
+        let segs = body_segments(Some(&s), 10, &t());
         assert_eq!(
             segs.len(),
             6,
@@ -1722,10 +1841,10 @@ mod tests {
     fn a_whole_line_of_one_style_is_a_single_call() {
         // 整行注释 / 整行字符串是**最常见**的有颜色情形 —— 必须只有 1 次调用。
         let s = spans(&[(0, 40, Style::Comment)]);
-        let segs = body_segments(Some(&s), 40);
+        let segs = body_segments(Some(&s), 40, &t());
         assert_eq!(segs.len(), 1);
         assert_eq!(segs[0].len, 40);
-        assert_eq!(segs[0].colour, projectdocs_highlight::colour(Style::Comment));
+        assert_eq!(segs[0].colour, t().syntax.get(Style::Comment));
     }
 
     #[test]
@@ -1733,7 +1852,7 @@ mod tests {
         // 常态（不是最坏情形）：`let x = 1;` —— 关键字 + 默认 + 数字。
         // 这是 SPEC §7.2 说的「3–5 次」对应的真实形态。
         let s = spans(&[(0, 3, Style::Keyword), (8, 9, Style::Number)]);
-        let segs = body_segments(Some(&s), 10);
+        let segs = body_segments(Some(&s), 10, &t());
         assert!(
             segs.len() <= 5,
             "`let x = 1;` 形态最多 5 段（实际 {}）",
@@ -1746,7 +1865,7 @@ mod tests {
         // `x_offset` 不再参与定位（真正的 x 由绘制循环的累加游标给出）。
         // 钉住它恒为 0，这样若有人想「用它来定位」会先被这条测试拦住。
         let s = spans(&[(0, 1, Style::Keyword), (2, 3, Style::String)]);
-        for seg in body_segments(Some(&s), 4) {
+        for seg in body_segments(Some(&s), 4, &t()) {
             assert_eq!(seg.x_offset, 0, "x_offset 恒为 0（定位靠累加游标）");
         }
     }

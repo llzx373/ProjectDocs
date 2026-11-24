@@ -318,9 +318,10 @@ mod tests {
         // 数组初始化直接编译失败，但「少写一项又补了个默认值」不会 —— 高字节
         // 断言抓不住后者，所以再加一条「非默认色不许是纯黑」。
         //
-        // 为什么允许 `Default` 是纯黑：VS Code Light+ 的正文本来就是 `#000000`
-        // （浅底黑字）。而**非默认**样式出现纯黑，只可能是抄漏了一行之后被
-        // 数组初始化补成 0 —— 那正是这条断言要抓的。
+        // 为什么允许纯黑的只有 `Default` / `Operator`：Light+ 的正文与运算符
+        // 本来就是 `#000000`（浅底黑字），而 `Operator` 按既有契约与 `Default` 同值。
+        // **其余**十一个样式出现纯黑，只可能是抄漏了一行之后被数组初始化补成 0 ——
+        // 那正是这条断言要抓的（13 项的表里手抄漏行是最现实的抄写事故）。
         for (name, c) in each() {
             assert_eq!(c.table().len(), Style::COUNT, "{name} 的项数不对");
             for (i, v) in c.table().iter().enumerate() {
@@ -329,9 +330,11 @@ mod tests {
                     0,
                     "{name} 的样式 {i} 高字节非零：{v:#010x}"
                 );
-                if i != Style::Default as usize {
-                    assert_ne!(*v, 0, "{name} 的样式 {i} 是纯黑：多半是抄漏了一行");
-                }
+                let may_be_black = i == Style::Default as usize || i == Style::Operator as usize;
+                assert!(
+                    may_be_black || *v != 0,
+                    "{name} 的样式 {i} 是纯黑：多半是抄漏了一行"
+                );
             }
         }
     }

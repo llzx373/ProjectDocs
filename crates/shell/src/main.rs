@@ -45,6 +45,8 @@ mod editor;
 mod emphasis_draw;
 // **P8**：高亮引擎与绘制之间的桥（纯逻辑，可单测 —— 不碰 GDI）。
 mod highlight_bridge;
+// **0.2**：`Tab` / `Shift+Tab` 的缩进策略（纯函数，可单测 —— 不碰 Win32）。
+mod indent;
 mod index_worker;
 mod open;
 mod recovery;
@@ -55,6 +57,10 @@ mod scroll;
 // **P7**：搜索/替换条的状态机（纯逻辑，与 Win32 无关 —— 见模块文档）。
 mod search_panel;
 mod target;
+// **批次 0.4（FR-4.4）**：整套主题 = 语法色（`highlight::Colours`）+ 界面色
+// （本模块的 `UiColours`）。分层论证见该模块文档 —— 一句话：界面色描述的是
+// 编辑器 chrome（`FillRect` 的矩形），不是语法，所以它属于 shell。
+mod theme;
 mod view;
 
 use args::{Action, ParsedArgs};

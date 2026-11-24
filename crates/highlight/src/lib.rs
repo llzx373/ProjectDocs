@@ -17,7 +17,7 @@
 //! | [`attach`] | 字节 ↔ 码元的映射（与 `layout_line` 同规则）| [`engine`] |
 //! | [`spans`] | 颜色区间（码元下标 + 样式）| [`engine`] / 绘制层 |
 //! | [`tier`] | 四档在引擎里的参数（回扫预算 / 样式集）| [`engine`] |
-//! | [`theme`] | 内置深色主题（10 个颜色）| 绘制层 |
+//! | [`theme`] | 5 套内置**语法色**调色板（每套 13 色）| 绘制层 |
 //! | [`engine`] | 把上面全部串起来：一屏进、一屏出 | `crates/shell` |
 //!
 //! # 三条硬约束（都能在代码里找到执行点）
@@ -78,6 +78,7 @@ pub use langs::{definition, DISTINCT_LANGUAGES};
 pub use spans::{Run, Spans, StyleSet};
 pub use state::{Checkpoint, Checkpoints, LineState, CHECKPOINT_INTERVAL, MAX_BACKTRACK};
 pub use syntax::{Context, Definition, Style};
+pub use theme::Colours;
 pub use tier::Profile;
 /// `Tier`（降级档位）来自 `projectdocs-text`；这里再导出一次，让高亮的调用方
 /// 不必同时 `use` 两个 crate 的同名类型。

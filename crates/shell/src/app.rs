@@ -518,6 +518,18 @@ struct AppState {
     /// `set_content` 之后调用一次），消费者是 `paint`。两者唯一的同步点是
     /// 这把 `Mutex` —— 没有额外的队列、没有跨线程。
     colours: Vec<projectdocs_highlight::Spans>,
+    /// **批次 0.4（FR-4.4）**：当前主题（下标形式，1 字节）。
+    ///
+    /// # 为什么它住在 `AppState`（窗口过程能看到的地方）
+    ///
+    /// `WM_PAINT` 只读 `AppState` —— 主题是「画什么颜色」的一部分，所以它必须
+    /// 和 `colours` / `viewport` 在同一个地方被 clone 出去。主线程的 `F6`
+    /// （`cycle_theme`）写它，`paint` 读它。
+    ///
+    /// 存**下标**而不是 `Theme`：`Theme` 是 5 张常量表之一的副本，
+    /// 存下标就等于「谁是权威」只有一个答案（`theme::Theme::ALL`），
+    /// 而万一将来要在运行期改某套主题，也只需要改那张表。
+    theme: crate::theme::ThemeName,
 }
 
 /// **P7**：搜索条在窗口过程那一侧的形态（只有绘制需要的东西）。
@@ -654,8 +666,22 @@ impl StatusParts {
     /// 「共 N 行」由索引给，「行 M」由视口给。滚动只影响后者，索引完成只影响前件。
     /// **R6** 又加了「本文件是什么」那一段与若干标记，同样各占独立槽位。
     /// **R7** 的档位段也是独立槽位（它只在打开时设一次，之后**从不变化**）。
-    fn render_with_position(&self, lines: Option<&str>, position: Option<&str>) -> Vec<u16> {
+    ///
+    /// # 批次 0.4：`theme` 参数把主题简称拼进档位段
+    ///
+    /// 调用方把 `AppState::theme` 传进来（**不是**现读环境变量）：`F6` 换主题后
+    /// 状态栏必须立刻显示新名字，而环境变量在运行期是不变的。拼法见
+    /// [`tier_with_theme`]（`[结构]` → `[暗·结构]`）。
+    fn render_with_position(
+        &self,
+        lines: Option<&str>,
+        position: Option<&str>,
+        theme: crate::theme::ThemeName,
+    ) -> Vec<u16> {
         let flags: Vec<&str> = self.flags.iter().map(String::as_str).collect();
+        // 只有真的显示档位段时才拼主题名：打开失败时 `tier` 是 `None`
+        // （显示 `[` 却没有档位会是错的），那里也就不该出现主题名。
+        let tier = self.tier.as_deref().map(|t| tier_with_theme(t, theme));
         view::render_status_fitted(
             &self.file_name,
             self.bytes,
@@ -663,10 +689,9 @@ impl StatusParts {
             position,
             self.describe.as_deref(),
             &flags,
-            self.tier.as_deref(),
+            tier.as_deref(),
             self.max_units,
-        )
-    }
+        )    }
 }
 
 impl AppState {
@@ -692,6 +717,10 @@ impl AppState {
             backup_notice: None,
             search_bar: None,
             colours: Vec::new(),
+            // 启动默认值由 `PDC_THEME` 决定（见 `crate::theme::from_env` 的文档）。
+            // 在这里读一次而不是每次绘制：环境变量只在启动时可信，而且
+            // `std::env::var` 会分配一个 `String` —— 绝不能进 `WM_PAINT`。
+            theme: crate::theme::from_env(),
         }
     }
 
@@ -847,11 +876,23 @@ pub struct SearchState {
     current: Option<usize>,
     /// **第 1 层**的命中数（视口内）—— 每帧重算，只用于状态栏那一个数字。
     visible_hits: u64,
+    /// **0.5**：打开搜索条那一刻的选区快照（`Alt+R`「仅在选区」的范围来源）。
+    ///
+    /// # 为什么是**快照**，不是「每次都读当前选区」
+    ///
+    /// 跳到第一处之后，光标/选区会被改写成「命中的那一段」。若范围每帧重读选区，
+    /// 「仅在选区」搜索就会在下一次按键之后悄悄变成「只搜那一处命中」——
+    /// 范围自己越缩越小。拍一次快照，会话内不变，才是用户预期的那个范围。
+    ///
+    /// 详情见 `crate::search_panel::range::Snapshot` 的文档。
+    snapshot: crate::search_panel::range::Snapshot,
 }
 
 impl SearchState {
     /// 新建一次会话。
-    fn new(replace_mode: bool) -> Self {
+    ///
+    /// `snapshot` 由 `open_search` 在**打开这一刻**拍一次（见那儿的注释）。
+    fn new(replace_mode: bool, snapshot: crate::search_panel::range::Snapshot) -> Self {
         Self {
             panel: crate::search_panel::Panel::new(replace_mode),
             job: None,
@@ -860,6 +901,7 @@ impl SearchState {
             truncated: false,
             current: None,
             visible_hits: 0,
+            snapshot,
         }
     }
 
@@ -1053,9 +1095,20 @@ pub fn run_window(
             let doc = opened.doc.as_mut().expect("上面刚判断过");
             doc.offset_of_line(opened.view.top_line()).unwrap_or(0)
         };
+        // **0.2**：缩进策略在这里定下（按识别出的语言 + 环境变量覆盖），整场会话不变。
+        // 语言取的是与高亮**同一个**来源（`conformance.lang`）—— 两处各调一次
+        // `lang::detect` 会让「高亮认为是 Rust、缩进认为是纯文本」这种分叉有可能发生。
+        let indent_lang = opened
+            .conformance
+            .as_ref()
+            .map_or(projectdocs_text::Lang::PlainText, |c| c.lang);
+        // `Prefs::from_env` 读两次环境变量；它在这里**只发生一次**（打开路径上），
+        // 不在按键路径上。
+        let indent = crate::indent::Prefs::from_env().style(indent_lang);
         Some(Editing {
             editor: crate::editor::Editor::new(start, eol, readonly),
             last_reflow_us: 0,
+            indent,
         })
     } else {
         None
@@ -1484,7 +1537,7 @@ pub fn poll_index(hwnd: HWND, run: &mut WindowRun, trace: &mut StartupTrace) -> 
         let position = position_segment(s.viewport.top_line, s.viewport.exact);
         s.status = s
             .status_parts
-            .render_with_position(segment.as_deref(), Some(&position));
+            .render_with_position(segment.as_deref(), Some(&position), s.theme);
         true
     });
     // 关掉定时器：`KillTimer` 在这里发生（`Timer` 的 `Drop`），
@@ -1669,7 +1722,7 @@ unsafe extern "system" fn wnd_proc(
                     let pos = position_segment(s.viewport.top_line, s.viewport.exact);
                     s.status = s
                         .status_parts
-                        .render_with_position(total.as_deref(), Some(&pos));
+                        .render_with_position(total.as_deref(), Some(&pos), s.theme);
                     s.pending = DirtyRegion::whole();
                 }
             });
@@ -1769,6 +1822,15 @@ pub enum ScrollOp {
     SearchBackspace,
     /// **P7**：搜索条的一个动作（下一处 / 上一处 / 替换 / 切选项 / 关闭）。
     Search(crate::search_panel::Action),
+    /// **批次 0.4（FR-4.4）**：`F6` —— 循环到下一套内置主题。
+    ///
+    /// # 为什么它是一个 `ScrollOp` 而不是直接在窗口过程里换
+    ///
+    /// 因为 `WM_PAINT` 只读 `AppState`，而换主题要写 `AppState::theme` + 重画
+    /// 整窗。`wnd_proc` 能拿到 `AppState`（`with_cell`），但「一次按键改状态 +
+    /// 触发重绘」这条路径在本项目里**只有一条**（`post_request` → 主线程
+    /// `run_op`），主题切换不该成为第二条（见 `ScrollOp` 的文档：所有输入都走邮箱）。
+    NextTheme,
 }
 
 /// 正文区的一个编辑/导航动作（由 `WM_KEYDOWN` 的虚拟键翻译而来）。
@@ -1805,6 +1867,19 @@ pub enum EditKey {
     /// 编辑、导航、剪贴板、打字全部经过同一条「改文档 → 提交 → 移动光标 → 重绘」
     /// 的路径，没有第二条能绕过它。
     TypeChar(char),
+    /// **0.2**：`Tab` —— 在光标处插入一级缩进（真 `\t` 或 N 个空格，见
+    /// [`crate::indent`]）。
+    ///
+    /// 它**不带字节**：要插什么由打开时定下的 [`Editing::indent`] 决定
+    /// （按语言判定 + `PDC_USE_SPACES` 覆盖）。让按键路径带上「插几个空格」会把
+    /// 「这个文件怎么缩进」这个判断第二次写进热路径，两处迟早不一致。
+    Indent,
+    /// **0.2**：`Shift+Tab` —— 剪掉光标所在行行首的一级缩进。
+    ///
+    /// 与 [`EditKey::Indent`] 分成两个变体而不是带一个 `reverse: bool`：
+    /// `apply_edit` 对它们的处理形状不同（一个纯插入、一个「读行首→纯删除」），
+    /// 而「方向」写在类型上就不必在分支里再判一次 `if`。
+    Outdent,
 }
 
 /// 按键 → 正文动作，翻译在这里完成（`WM_KEYDOWN` 里只查表、不干活）。
@@ -1828,6 +1903,21 @@ pub enum EditKey {
 /// 「窗口过程能看到的状态」的唯一位置（与 `prompt` / `save_status` 同一条纪律）。
 /// `WindowRun::asking_close` 是**主线程**的权威值，`AppState::close_prompt` 是它的
 /// 镜像 —— 两处只在 [`note_close_prompt`] 一个函数里一起改，所以不会分叉。
+///
+/// # `Tab` 在**四种模式**下各自是什么（0.2，契约表）
+///
+/// | 模式 | `Tab` | `Shift+Tab` | 拦在哪 |
+/// |---|---|---|---|
+/// | **正文**（默认） | 在光标处插入一级缩进（真 `\t` 或 N 空格） | 剪掉当前行行首一级缩进 | 这个函数**末尾**的 `VK_TAB` 分支 |
+/// | **输入条**（`Ctrl+G` 跳转行，`prompt_open`） | 吞掉（无动作） | 吞掉 | 第一个 `if prompt_open` |
+/// | **搜索条**（`Ctrl+F` / `Ctrl+H`，`search_open`） | 替换条：切「查找/替换为」字段；查找条：吞掉 | 与 `Tab` 相同 | 第三个 `if search_open()` |
+/// | **关窗确认面板**（`WM_CLOSE` 之后） | 吞掉（面板只认 `S` / `N` / `Esc`） | 吞掉 | 第二个 `if close_prompt_open()` |
+///
+/// 后三行**都是本批次之前就有的行为，一行没改** —— 0.2 只补「正文里 `Tab` 什么都
+/// 不做」这一个缺口。纪律：`Tab` 的分支必须写在**正文那一段**（所有模式拦截之后），
+/// 一旦挪到前面，输入条里按 `Tab` 就会往文档里插一个缩进，而搜索条里按 `Tab`
+/// 会既切字段又插缩进。三条回归测试（见本文件 `mod tests` 的
+/// `tab_never_reaches_the_document_in_any_intercepting_mode`）钉住这件事。
 fn close_prompt_open() -> bool {
     with_cell(|c| c.state.as_ref().is_some_and(|s| s.close_prompt.is_some()))
 }
@@ -1939,6 +2029,24 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, prompt_open: bool) -> Vec<ScrollOp>
         };
     }
 
+    // **批次 0.4（FR-4.4）**：`F6` 循环下一套主题。
+    //
+    // # 为什么排在 `Ctrl` 组**之前**
+    //
+    // 它是一级快捷键（不带修饰键），而下面的 `Ctrl` 组是按 `ctrl` 分支进去的；
+    // 放在这里就与「`Esc` 先于所有其它键」同一个位置 —— 早返回，不参与后续
+    // 任何匹配。放在最后的话，`F6` 会先被当成普通键走一遍全部 match，
+    // 而那一段将来若有「未知键 → 不做任何事」的兜底，加在这里更不会被吞。
+    //
+    // # 为什么是 `F6` 而不是 `Ctrl+T`
+    //
+    // `Ctrl+T` 在文本编辑器里通常被占（浏览器式「新标签」、Vim 的「跳转标签」），
+    // 而本项目后续还要开分屏 —— 那时候 `Ctrl+T` 会是它的。`F6` 在 VS Code 里
+    // 就是「循环切换编辑器组焦点」，语义相近且不冲突。
+    if vk == K::VK_F6.0 {
+        return vec![ScrollOp::NextTheme];
+    }
+
     let sel = if shift { Select::Extend } else { Select::Move };
     let mut out = Vec::with_capacity(1);
 
@@ -2010,6 +2118,33 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, prompt_open: bool) -> Vec<ScrollOp>
         v if v == K::VK_RETURN.0 => out.push(ScrollOp::Edit(EditKey::Enter)),
         v if v == K::VK_BACK.0 => out.push(ScrollOp::Edit(EditKey::Backspace)),
         v if v == K::VK_DELETE.0 => out.push(ScrollOp::Edit(EditKey::Delete)),
+        // **0.2**：正文模式下 `Tab` 插入缩进、`Shift+Tab` 反缩进（FR-2.6）。
+        //
+        // # 为什么这个分支必须在这里（`key_ops` 的**最末尾**）
+        //
+        // 上面三层模式拦截（输入条 → 关窗面板 → 搜索条）都已经 `return` 过了，
+        // 走到这里的一定是「正文」。把它写在更前面就会污染那三层：
+        // ① 输入条开着时 `Tab` 会变成「往文档里插一个缩进」而不只是被吞掉；
+        // ② 搜索条（替换模式）开着时 `Tab` 会**既**切字段**又**改文档 ——
+        //    用户在「替换为」框里按 `Tab` 结果正文多了一个缩进，是最后才会被发现的坑；
+        // ③ 关窗面板开着时 `Tab` 会改一个马上要退出的文档。
+        // 三条都有回归测试（`tab_never_reaches_the_document_in_any_intercepting_mode`）。
+        //
+        // # 为什么 `Shift+Tab` 与 `Tab` 共用这个分支
+        //
+        // 它们的**拦截条件**完全相同（都只在正文里有效），差别只是方向；分成两个
+        // `if v == K::VK_TAB.0` 会让「这一层只处理正文」这条不变量出现两处副本。
+        //
+        // # 为什么 `Ctrl+Tab` 不在这里
+        //
+        // `Ctrl` 那一支在上面就 `return out` 了，所以到不了这里 —— `Ctrl+Tab`
+        // 在本项目里**没有**行为（切标签属于多文档模型之后的事）。这是刻意留空：
+        // 给它接一个「什么都不做」的分支只会让人以为它有用。
+        v if v == K::VK_TAB.0 => out.push(ScrollOp::Edit(if shift {
+            EditKey::Outdent
+        } else {
+            EditKey::Indent
+        })),
         _ => {}
     }
     out
@@ -2122,6 +2257,8 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
         ScrollOp::SearchChar(c) => search_char(hwnd, run, c),
         ScrollOp::SearchBackspace => search_backspace(hwnd, run),
         ScrollOp::Search(a) => search_action(hwnd, run, a),
+        // ── 批次 0.4：主题循环 ──────────────────────────────────────────
+        ScrollOp::NextTheme => cycle_theme(hwnd),
     }
 }
 
@@ -2140,6 +2277,81 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
 // 两个入口，它们共享后面三步。**没有第二条**能改文档的路径 —— 这是「坐标换算只有
 // 一条链」那条纪律在应用层的对应物。
 
+/// **批次 0.4（FR-4.4）**：`F6` —— 换到下一套主题，并立即重绘。
+///
+/// # 切换后**什么都不丢**（这是需求点名的三条）
+///
+/// | 东西 | 为什么不会丢 |
+/// |---|---|
+/// | 光标 / 选区 | 它们住在 `WindowRun::editing`（`&mut Document` 那一侧），本函数**不碰** |
+/// | 滚动位置 | `AppState::viewport` 一行都不改 —— 主题只是一个颜色表 |
+/// | 文档内容 | 同上，一次 IO 都不做 |
+///
+/// 本函数只做三件事：`theme = theme.next()`、重拼状态栏（主题名那一段变了）、
+/// 请求整窗重绘。前两件都在**同一次** `with_cell` 里做，所以不存在
+/// 「主题换了但状态栏还是旧名字」的中间帧。
+///
+/// # 为什么是整窗脏，而不是「只重画正文区」
+///
+/// 主题换的是背景、状态栏、选区、光标**全部**颜色 —— 连状态栏的底色都变了。
+/// 只脏一部分会留下「一半新主题、一半旧主题」的一帧。整窗重绘的成本就是
+/// 一次正常帧的成本（`scroll` 基准守的 8 ms 量级），而 `F6` 是**按一下发生一次**
+/// 的动作，不值得为它做精细脏区。
+fn cycle_theme(hwnd: HWND) {
+    let new_name = with_cell(|c| {
+        let Some(s) = c.state.as_mut() else {
+            return None;
+        };
+        s.theme = s.theme.next();
+        // 状态栏按新主题重拼（`[结构]` 那段的前缀里带着主题简称）。
+        // 与 `update_status_position` 拼的是同一套段，只是这里没有 `Document`
+        // 可读 —— 位置段取自 `AppState` 自己记的那一份。
+        let total = s.total_segment.clone();
+        s.status = s
+            .status_parts
+            .render_with_position(total.as_deref(), s.position_text.as_deref(), s.theme);
+        s.pending = DirtyRegion::whole();
+        Some(s.theme)
+    });
+    if let Some(name) = new_name {
+        // 与 `PDC_DEBUG_THEME=1` 同一条纪律：调试输出本身在读的那一刻免费。
+        if theme_debug() {
+            eprintln!("theme: {} ({})", name.ascii(), name.short());
+        }
+        invalidate(hwnd, DirtyRegion::whole());
+    }
+}
+
+/// `PDC_DEBUG_THEME=1` 是否启用（结果缓存一次）。
+///
+/// 为什么要它：热切换在**无法看屏幕**的环境里（CI、脚本、远程会话）只能靠
+/// 一行日志证明「真的切了哪一套」。它的成本是一个缓存的 `bool` 读 ——
+/// 与 `scroll_debug` / `highlight_debug` 同一个形状。
+fn theme_debug() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PDC_DEBUG_THEME").is_ok_and(|v| v == "1"))
+}
+
+/// 把主题简称拼进档位段（`[结构]` → `[暗·结构]`）。
+///
+/// # 为什么复用档位那个槽位，而不是新开一段
+///
+/// 与 R7 拿档位换掉 `T1` 是同一条依据（见 `view::render_status_full` 的文档）：
+/// 状态栏在本机 200% 缩放下只装得下约 71 个码元，八段已经在排队。而主题名与
+/// 档位都是「打开时定下、之后只在 `F6` 时变」的静态事实，都很短 —— 拼进同一段
+/// 之后**总长只多 2 个码元**（`·暗`），比新开一段的 ` · 主题 暗`（8 个）省得多。
+///
+/// 顺序是「主题在前」：`[暗·结构]` 读起来像「暗色的结构档」，
+/// 而 `[结构·暗]` 像两个并列的东西。前者才是它们的关系。
+fn tier_with_theme(tier: &str, theme: crate::theme::ThemeName) -> String {
+    // `[结构]` → 去掉右括号、插 `·简称`、补回来。若形状不是预期的（空串或
+    // 不以 `]` 结尾），原样返回 —— 宁可少一个信息，也不要拼出 `[结构·暗`。
+    match tier.strip_suffix(']') {
+        Some(head) => format!("{head}·{}]", theme.short()),
+        None => tier.to_string(),
+    }
+}
+
 /// 正文区当前的编辑器状态（`None` = 还没有打开文件 / 打开失败）。
 pub struct Editing {
     /// 光标 + 撤销批次策略。
@@ -2150,6 +2362,16 @@ pub struct Editing {
     /// （它在锁内被 clone 出来），这个给编辑路径读（它要 `&mut` 重排）。
     /// 分开是因为编辑路径要**跳过** `with_cell` 的锁去持有 `Document`。
     last_reflow_us: u64,
+    /// **0.2**：这个文件怎么缩进（真 `\t` 还是 N 个空格）。
+    ///
+    /// # 为什么在这里，而不是每次按 `Tab` 时现算
+    ///
+    /// 它由**三件不会中途变的事**决定：识别出的语言（打开时定下，与
+    /// [`WindowRun::highlight_lang`] 同源）、`PDC_USE_SPACES`、`PDC_TAB_WIDTH`。
+    /// 现算就要在每次按键上查两次环境变量（`std::env::var` 每次都要扫进程环境块），
+    /// 而且给「用户中途改了环境变量但没重开文件」留下一个说不清的行为
+    /// —— 定在打开时、整场会话不变，才是用户能预期的那个答案。
+    indent: crate::indent::IndentStyle,
 }
 
 /// 编辑一次，然后把光标、视口、状态栏都跟上。
@@ -2191,6 +2413,22 @@ fn apply_edit(hwnd: HWND, run: &mut WindowRun, key: EditKey) {
             Some(bytes) => ed.editor.insert(doc, &bytes),
             None => crate::editor::EditOutcome::Unchanged,
         },
+        // **0.2**：`Tab` / `Shift+Tab`。
+        //
+        // # 为什么两条都交给 `Editor`，而不是在这里直接 `doc.replace(...)`
+        //
+        // 「改文档 → `end_edit()` → 移动光标」这三步的顺序（以及只读拒绝、撤销批次）
+        // 是本项目**唯一**一条写路径，写在 `crate::editor` 里。在这里另开一条
+        // `doc.replace` 会绕过 `Editor` 的只读检查与 `break_undo_batch`，
+        // 于是「只读文档按 `Tab` 静默改了内容」这类 bug 就有了入口。
+        //
+        // # 为什么反缩进要先把「行首字节」读出来
+        //
+        // 只有行首才知道「这一行缩进了几级」。读的量是一行（≤ `ROW_READ` 一窗），
+        // 与打字时的读量同量级 —— `keystroke` 基准守的就是「按键成本与文件大小无关」。
+        // 行号查不出来（索引缺失）时**什么都不做**而不是猜：猜错就是把缩进删进了正文。
+        EditKey::Indent => ed.editor.indent(doc, ed.indent),
+        EditKey::Outdent => ed.editor.outdent(doc, ed.indent),
         EditKey::Move(motion, select) => {
             let grid = current_grid(hwnd);
             ed.editor.move_to(doc, motion, select, &grid);
@@ -2360,7 +2598,7 @@ fn refollow(hwnd: HWND, run: &mut WindowRun, edit_us: u64) {
         // 状态栏的位置段：`行 N, 列 M`（1 基），有选区时加 `· 选中 K 字`。
         s.status = s
             .status_parts
-            .render_with_position(s.total_segment.as_deref(), s.position_text.as_deref());
+            .render_with_position(s.total_segment.as_deref(), s.position_text.as_deref(), s.theme);
     });
     update_status_position(hwnd, run);
     // **P7**：第 1 层（可见区）的命中数 —— 视口变了（滚动/编辑/跳转都要走
@@ -3107,8 +3345,18 @@ fn paint(hwnd: HWND, hdc: HDC) {
     let (w, h) = client_size(hwnd);
     // 先在锁内把要画的东西 clone 出来，再在锁外绘制 —— GDI 调用要几毫秒，
     // 绝不能握着锁做（窗口过程会在同一线程上重入）。
-    let Some((status, rows, top_line, message, dirty, prompt, caret_px, selection_rows, colours)) =
-        with_cell(|c| {
+    let Some((
+        status,
+        rows,
+        top_line,
+        message,
+        dirty,
+        prompt,
+        caret_px,
+        selection_rows,
+        colours,
+        theme,
+    )) = with_cell(|c| {
         c.state.as_ref().map(|s| {
             // 本帧的脏区域 = 上次请求的；画过一次就清空（下一次请求会重新写）。
             let dirty = if s.pending.is_empty() {
@@ -3141,11 +3389,18 @@ fn paint(hwnd: HWND, hdc: HDC) {
                 // 总量是「几个 `SmallVec` 级」的大小（一屏几十个 `Run`），
                 // 实测 clone 成本 < 1 µs。
                 s.colours.clone(),
+                // **批次 0.4**：主题是 `Copy` 的 1 字节下标，clone 就是一次复制。
+                // 在这里取（锁内）而不是锁外读全局：与别的字段同一条纪律 ——
+                // `paint` 的输入必须来自**同一次**加锁，否则一帧里可能画两种主题。
+                s.theme,
             )
         })
     }) else {
         return;
     };
+    // 主题的**颜色表**在这里展开一次（`ThemeName → Theme` 是一次数组下标 +
+    // 一次 48 字节 memcpy）。`Frame::theme` 拿的是它的引用，整帧不再查表。
+    let theme = theme.theme();
     let frame = Frame {
         status: &status,
         rows: &rows,
@@ -3165,6 +3420,10 @@ fn paint(hwnd: HWND, hdc: HDC) {
         caret_rect: caret_px,
         // **P8**：这一屏的颜色区间（与 `rows` 平行，见 `Frame::colours`）。
         colours: &colours,
+        // **批次 0.4**：整套主题（语法色 + 界面色）。绘制层只认它，
+        // 所以 `view.rs` 里那 11 个颜色常量改成运行时取值之后，
+        // 「换主题」在绘制路径上没有增加任何分支。
+        theme: &theme,
     };
     // ── R5：滚动帧计时（只在 `PDC_DEBUG_SCROLL=1` 时记）────────────────
     //
@@ -3345,7 +3604,7 @@ pub fn apply_scroll(hwnd: HWND, run: &mut WindowRun, request: crate::scroll::Scr
             let total = s.total_segment.clone();
             s.status = s
                 .status_parts
-                .render_with_position(total.as_deref(), Some(&position));
+                .render_with_position(total.as_deref(), Some(&position), s.theme);
         }
         changed
     });
@@ -3898,6 +4157,113 @@ mod tests {
         });
     }
 
+    // ── 0.2：`Tab` 的四种模式（FR-2.6）──────────────────────────────────
+
+    #[test]
+    fn tab_in_the_body_inserts_an_indent_and_shift_tab_outdents() {
+        // 前提：正文模式下三层拦截都不生效（关窗面板没开、搜索条没开、输入条没开）。
+        let _guard = cell_guard();
+        with_cell(|c| {
+            if let Some(s) = c.state.as_mut() {
+                s.close_prompt = None;
+                s.search_bar = None;
+                s.prompt = None;
+            }
+        });
+        const VK_TAB: u16 = 0x09;
+        // 正文 + `Tab` → 插入缩进（不是滚动、不是吞掉）。
+        assert_eq!(
+            key_ops(VK_TAB, false, false, false),
+            vec![ScrollOp::Edit(EditKey::Indent)],
+            "正文模式 `Tab` 必须产生 Indent"
+        );
+        // 正文 + `Shift+Tab` → 反缩进。
+        assert_eq!(
+            key_ops(VK_TAB, false, true, false),
+            vec![ScrollOp::Edit(EditKey::Outdent)],
+            "正文模式 `Shift+Tab` 必须产生 Outdent"
+        );
+        // `Ctrl+Tab` 在 `Ctrl` 那一支就返回了 —— 本项目里它没有行为（切标签属于多文档模型）。
+        assert!(
+            key_ops(VK_TAB, true, false, false).is_empty(),
+            "`Ctrl+Tab` 不该落到正文的 Tab 分支"
+        );
+    }
+
+    #[test]
+    fn tab_never_reaches_the_document_in_any_intercepting_mode() {
+        // **0.2 的回归护栏**：新加的 `VK_TAB` 分支必须写在三层拦截**之后**。
+        // 判据是「不能产生 `Edit(Indent)` / `Edit(Outdent)`」—— 任何一条模式
+        // 里出现它，就说明分支被挪到了前面。
+        let _guard = cell_guard();
+        const VK_TAB: u16 = 0x09;
+
+        // ① 输入条（`Ctrl+G`）开着：保持现状 —— 吞掉（空 `Vec`）。
+        //    注意 `prompt_open` 是**参数**，不读全局状态；这里直接传 `true`。
+        for shift in [false, true] {
+            assert!(
+                key_ops(VK_TAB, false, shift, true).is_empty(),
+                "输入条模式下 Tab（shift={shift}）必须被吞掉，不能进正文"
+            );
+        }
+
+        // ② 搜索条开着：替换条切字段、查找条吞掉；两种都不能碰正文。
+        with_cell(|c| {
+            if let Some(s) = c.state.as_mut() {
+                s.close_prompt = None;
+                s.search_bar = Some(SearchBar {
+                    panel: crate::search_panel::Panel::new(true),
+                    display: view::to_wide("查找："),
+                });
+            }
+        });
+        assert_eq!(
+            key_ops(VK_TAB, false, false, false),
+            vec![ScrollOp::Search(crate::search_panel::Action::SwitchField)],
+            "替换条里 Tab 必须是「切字段」，不能是 Indent"
+        );
+        assert_eq!(
+            key_ops(VK_TAB, false, true, false),
+            vec![ScrollOp::Search(crate::search_panel::Action::SwitchField)],
+            "替换条里 Shift+Tab 与 Tab 同义（原文行为，本批次不改）"
+        );
+        with_cell(|c| {
+            if let Some(s) = c.state.as_mut() {
+                s.search_bar = Some(SearchBar {
+                    panel: crate::search_panel::Panel::new(false),
+                    display: view::to_wide("查找："),
+                });
+            }
+        });
+        for shift in [false, true] {
+            assert!(
+                key_ops(VK_TAB, false, shift, false).is_empty(),
+                "查找条里 Tab（shift={shift}）必须被吞掉，不能进正文"
+            );
+        }
+
+        // ③ 关窗确认面板开着：保持现状 —— 除 S / N / Esc 外一律吞掉。
+        with_cell(|c| {
+            if let Some(s) = c.state.as_mut() {
+                s.search_bar = None;
+                s.close_prompt = Some(view::to_wide("要保存吗？（S / N / Esc）"));
+            }
+        });
+        for shift in [false, true] {
+            assert!(
+                key_ops(VK_TAB, false, shift, false).is_empty(),
+                "关窗面板上 Tab（shift={shift}）必须被吞掉，不能改一个马上要退出的文档"
+            );
+        }
+
+        // 收尾：把面板关掉，免得影响同一二进制里的其它测试。
+        with_cell(|c| {
+            if let Some(s) = c.state.as_mut() {
+                s.close_prompt = None;
+            }
+        });
+    }
+
     #[test]
     fn save_as_settlement_moves_the_status_parts_to_the_new_name() {
         // 「另存为之后状态栏文件名要变」—— 这条测的是 `settle_save_as` 的那几行
@@ -3992,7 +4358,26 @@ fn open_search(hwnd: HWND, run: &mut WindowRun, replace: bool) {
         None => false,
     };
     if !existing {
-        run.search = Some(SearchState::new(replace));
+        // **0.5**：新会话拍一次选区快照（「仅在选区」的范围来源）。
+        //
+        // # 为什么在这里拍，而不是每次 `restart_search` 时拍
+        //
+        // `restart_search` 在**每次按键**后都会跑。若在那儿拍快照，范围就会跟着
+        // 「上一次按键之后的光标位置」漂 —— 而 `goto_hit` 会把光标移到命中处，
+        // 于是「仅在选区」的范围会缩成那一处命中。见 `SearchState::snapshot` 的注释。
+        //
+        // 选区取 `Editor::caret.selection()`（`caret` 是 pub 字段，与
+        // `update_status_position` 里同一个读法）；文档长度取 `Document::len()`。
+        // 两者都是 O(1)，不在打开路径上（`Ctrl+F` 是用户按的）。
+        let snapshot = match (run.editing.as_ref(), run.opened.doc.as_mut()) {
+            (Some(ed), Some(doc)) => {
+                crate::search_panel::range::Snapshot::new(ed.editor.caret.selection(), doc.len())
+            }
+            // 没有编辑器（打开失败 / 二进制档）：空快照 —— `resolve` 会给出
+            // `Degraded(NoSelection)`，状态栏照实说。
+            _ => crate::search_panel::range::Snapshot::new(None, 0),
+        };
+        run.search = Some(SearchState::new(replace, snapshot));
     }
     note_search(run, true);
     invalidate(hwnd, DirtyRegion::body_and_status());
@@ -4111,15 +4496,46 @@ fn restart_search(hwnd: HWND, run: &mut WindowRun) {
     st.truncated = false;
     st.current = None;
 
-    let Some(pattern) = st.panel.pattern().ok() else {
+    // 先校验模式合法（空模式 / 元字符非法）。**这一步的返回值不用**，但必须走：
+    // `Panel::ranged_pattern` 内部是 `self.pattern().unwrap()` —— 它在模式非法时会
+    // panic。所以「校验」与「取范围模式」是两次调用，而 boot 这次调用的唯一职责
+    // 就是在非法时提前 `return`，别让下一次调用撞上 `unwrap`。
+    if st.panel.pattern().is_err() {
         // 模式非法：没有可跳的，状态栏显示错误（`panel.status` 会给我们那句字）。
         refresh_search_status(hwnd, run);
         return;
-    };
+    }
     let Some(doc) = run.opened.doc.as_mut() else {
         return;
     };
-    let source = projectdocs_core::SearchSource::capture(doc);
+    // **0.5**：「仅在选区」的范围解析（`range::resolve` 的三条规则，可单测）。
+    //
+    // # 为什么范围**同时**要 influence 两件事（模式与数据源）
+    //
+    // `Pattern` 上钉着 `<起><止>` 前缀（`Pattern::clamped`），它让第 1/2 层
+    // （可见区 / 一屏）也在范围内判命中；`SearchSource::with_range` 让第 3 层
+    // （全文件流式）只在范围内扫。只做其中之一会出现「本屏报 3 处、全文件报 300 处」
+    // 这种自相矛盾的数字 —— 而两个数字都在状态栏上。
+    //
+    // # 降级原因写回面板（不是写进 `SearchState` 的另一个字段）
+    //
+    // 状态栏那一行由 `panel.status` 拼；`set_degrade(None)` 在开关关着时自动清空，
+    // 所以「关掉开关后还挂着一句过时的『没有选区』」不会发生（见 `set_degrade` 文档）。
+    let doc_len = doc.len();
+    let choice = st.panel.choice(&st.snapshot, doc_len);
+    st.panel.set_degrade(match choice {
+        crate::search_panel::range::Choice::Degraded(d) => Some(d),
+        _ => None,
+    });
+    let pattern = st.panel.ranged_pattern(&st.snapshot, doc_len);
+    let source = match choice {
+        crate::search_panel::range::Choice::Selection(start, end) => {
+            projectdocs_core::SearchSource::with_range(doc, start, end)
+        }
+        // 全文档与降级都是「扫全文」：降级只是界面上多一句话，扫描行为与没开开关相同。
+        crate::search_panel::range::Choice::WholeDocument
+        | crate::search_panel::range::Choice::Degraded(_) => projectdocs_core::SearchSource::capture(doc),
+    };
     st.job = Some(projectdocs_core::SearchJob::spawn(source, pattern));
     refresh_search_status(hwnd, run);
 }
@@ -4743,7 +5159,7 @@ fn update_status_position(hwnd: HWND, run: &mut WindowRun) {
         if let Some(save) = &save_status {
             parts.describe = Some(save.clone());
         }
-        s.status = parts.render_with_position(s.total_segment.as_deref(), pos.as_deref());
+        s.status = parts.render_with_position(s.total_segment.as_deref(), pos.as_deref(), s.theme);
     });
 }
 
