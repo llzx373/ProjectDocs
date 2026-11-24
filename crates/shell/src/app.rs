@@ -563,6 +563,23 @@ pub(crate) fn quick_fs_reads_for_test() -> u64 {
     crate::quickopen::fs_reads()
 }
 
+/// **批次 2.3**：本进程至今为**链式查询**读了几个文件的内容。
+///
+/// # 为什么它是第三个计数器
+///
+/// | 计数器 | 数的是 | 谁的验收 |
+/// |---|---|---|
+/// | `filetree::fs_reads` | 树读了几个**目录** | 2.1（`Ctrl+B` 展开一层 = 1 次） |
+/// | `quickopen::fs_reads` | 清单扫了几个**目录** | 2.2（一次性的，之后整场会话为 0） |
+/// | `chain::file_reads` | `@` / `#` 读了几个**文件** | 2.3（每个查询都读，且只读前 1 MiB） |
+///
+/// 三者合成一个会让「按过 `Ctrl+B` / `Ctrl+P` 之后再断言链式查询零读取」变成
+/// 一句假话 —— 那两个动作已经把计数弄脏了。断言用的仍然是**增量**。
+#[cfg(test)]
+pub(crate) fn chain_fs_reads_for_test() -> u64 {
+    crate::chain::file_reads()
+}
+
 /// **批次 2.1**：`--tree-probe` 用的「读一次目录并计时」。
 ///
 /// 它就是 [`crate::filetree::time_expand`] —— 那个函数调的是 `Tree::toggle`
@@ -1271,6 +1288,48 @@ pub struct QuickState {
     overlay: crate::quickopen::Overlay,
     /// 候选（清单里的下标，按分数排好、已截断到 `quickopen::LIMIT`）。
     rows: Vec<usize>,
+    /// **批次 2.3**：链式查询（`#文本` / `@符号`）的候选 —— 「哪个文件的第几行」。
+    ///
+    /// # 为什么它不并进 `rows`
+    ///
+    /// `rows` 的元素是「清单里的第几条」，而链式查询的候选是「第几个文件里的
+    /// **第几行**」—— 两者是不同的东西。把行号塞进 `rows` 要一个并行的
+    /// `Vec<u64>`，而那两个向量必须**永远等长**：一条错位就会让 `Enter` 跳到
+    /// 另一个文件的行上，而那是最难发现的一类错。分成两个字段之后，
+    /// 「哪一种查询在用哪一个」由 [`crate::chain::Query`] 决定，错位写不出来。
+    ///
+    /// 它存 `TextHit`（含 `preview`）而不是下标：这一类候选的**显示内容**就是
+    /// 「哪一处命中的哪一行原文」，用户选的是「哪一处」，不是「哪个文件」。
+    chain_rows: Vec<crate::chain::TextHit>,
+    /// **批次 2.3**：`@` / `#` 的后台扫描（`None` = 当前没有任务在跑）。
+    ///
+    /// 与本结构的 `job`（清单）**互不等待**：这个任务的线程只碰它自己那份
+    /// `Vec<FileRef>` 快照，从不锁 `job` 的 `Mutex` —— 于是用户继续敲字符时
+    /// 主线程的 `rank` 不会被后台的读文件卡住。
+    chain_job: Option<ChainJob>,
+    /// **批次 2.3**：链式查询的最新结果（`truncated` / `files_scanned` 要显示）。
+    ///
+    /// 它与 `chain_rows` 是同一件事的两个分量（一个给绘制、一个给提示语），
+    /// 一起由 `poll_chain` 写。
+    chain_scan: Option<crate::chain::TextScan>,
+    /// **批次 2.3**：上一次**采纳**的查询串（`poll_chain` 写它）。
+    ///
+    /// # 为什么需要一个独立字段，而不是「看 `chain_scan` 是不是 Some」
+    ///
+    /// 因为「有结果」与「有**当前查询**的结果」是两件事：
+    /// `#TODO` 的结果在手上，而用户已经把查询改成了 `#TODOs` —— 那时
+    /// `chain_scan` 是 `Some`，但它对应的是旧查询。用这个字段当判据，
+    /// `maybe_start_chain` 的「要不要重起」就只有一个答案：**查询串不同就重起**。
+    chain_done_for: Option<String>,
+    /// **批次 2.3**：链式查询的**错误**文案（模式非法时那句人话）。
+    ///
+    /// # 为什么它不挤进 `chain_scan`
+    ///
+    /// `TextScan` 的三个字段（命中 / 扫了几个文件 / 是否截断）描述的是一次**成功的**
+    /// 扫描。模式非法时那次扫描根本不存在，把它塞进 `truncated` 会让界面说
+    /// 「只扫了 0 个文件，结果可能不全」—— 那是一句**错的**说明（真实原因是
+    /// 「`(` 暂不支持」）。所以错误走一个独立的字段，`chain_title` 优先看它。
+    chain_error: Option<String>,
     /// 文件清单（后台线程在写、主线程在读）。
     job: Option<std::sync::Arc<std::sync::Mutex<crate::quickopen::Catalog>>>,
     /// 取消标志（`Arc` 是为了让 `Drop` 之后的线程也能看到「别再扫了」）。
@@ -1294,6 +1353,11 @@ impl QuickState {
         Self {
             overlay: crate::quickopen::Overlay::open(),
             rows: Vec::new(),
+            chain_rows: Vec::new(),
+            chain_job: None,
+            chain_scan: None,
+            chain_done_for: None,
+            chain_error: None,
             job: Some(std::sync::Arc::new(std::sync::Mutex::new(catalog))),
             cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             scanning: false,
@@ -1317,6 +1381,12 @@ impl QuickState {
         self.job = None;
         self.rows.clear();
         self.scanning = false;
+        // **批次 2.3**：链式查询的任务也一起停（`ChainJob` 的 `Drop` 置取消标志）。
+        self.chain_job = None;
+        self.chain_rows.clear();
+        self.chain_scan = None;
+        self.chain_done_for = None;
+        self.chain_error = None;
     }
 }
 
@@ -1325,6 +1395,140 @@ impl Drop for QuickState {
     ///
     /// 只置标志、不等它结束：等待会把「按 `Esc` 到窗口恢复响应」变成一次最长
     /// 一个目录的阻塞，而用户按下 `Esc` 的期望是**立刻**回到正文。
+    fn drop(&mut self) {
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+// ── 批次 2.3：链式查询（`文件:行` / `@符号` / `#文本`）的后台任务 ────────────
+
+/// 一次 `@` / `#` 的后台扫描。
+///
+/// # 为什么它比 `SearchJob` 简单一个数量级
+///
+/// `SearchJob` 服务的是「**当前文档**的全文件搜索」：1 GiB 文件、边扫边出结果、
+/// 进度百分比、取消延迟 < 1 ms。本任务扫的是**一堆小文件的前 1 MiB**，
+/// 总耗时几十毫秒量级（见 `chain::MAX_FILES_SCANNED`）——所以：
+///
+/// - **不做进度**（几十毫秒内做完，进度条只会闪一下）；
+/// - **不做流式**（扫完一次性给结果，用户看不到中间差别）；
+/// - **取消只置一个 `AtomicBool`**，线程在**每个文件之前**看一次 —— 粒度是
+///   「一个文件」，实测 < 1 ms（与 `search_panel` 的取消延迟同一个量级）。
+///
+/// # 它持有的是自己的一份清单快照
+///
+/// `files: Vec<FileRef>` 在起线程那一刻就定型 —— 后台线程**从不**锁
+/// `QuickState::job` 那把 `Mutex`（主线程每敲一个字符都要拿它跑 `rank`）。
+/// 于是「用户在扫描期间继续打字」不会被后台的读文件卡住。
+struct ChainJob {
+    /// 取消标志（`Esc` / 关窗 / 查询变了就置位）。
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// 结果槽：`None` = 还在跑；`Some` = 扫完了（可能带截断标记）。
+    result: std::sync::Arc<std::sync::Mutex<Option<crate::chain::TextScan>>>,
+    /// 这一次扫的是什么查询串（主线程用它判断「这个结果还是当前查询的吗」）。
+    ///
+    /// # 为什么必须存它
+    ///
+    /// 用户在 `#TODO` 之后继续敲一个字符变成 `#TODOs`，旧任务可能**先**扫完。
+    /// 若主线程无条件采纳那个结果，浮层里会出现 `#TODO` 的候选，而输入条上写着
+    /// `#TODOs` —— 用户按 `Enter` 会跳到一处**他已经改主意不要了**的地方。
+    /// 判据是「查询串逐字相同」，而不是「是不是同一个任务」（任务已经换了）。
+    query: String,
+}
+
+impl ChainJob {
+    /// 起一个 `#文本` 的后台扫描。
+    fn spawn_text(
+        hwnd: HWND,
+        root: std::path::PathBuf,
+        files: Vec<crate::chain::FileRef>,
+        pattern: projectdocs_core::Pattern,
+        query: String,
+    ) -> Self {
+        Self::spawn(hwnd, "pdc-chain-text", query, move |cancel, result| {
+            let scan = crate::chain::scan_text_cancellable(
+                crate::chain::Root(&root),
+                &files,
+                &pattern,
+                &crate::chain::RealTextSource,
+                cancel,
+            );
+            *result = Some(scan);
+        })
+    }
+
+    /// 起一个 `@符号` 的后台扫描。
+    fn spawn_symbol(
+        hwnd: HWND,
+        root: std::path::PathBuf,
+        files: Vec<crate::chain::FileRef>,
+        name: String,
+        query: String,
+    ) -> Self {
+        Self::spawn(hwnd, "pdc-chain-symbol", query, move |cancel, result| {
+            let scan = crate::chain::scan_symbols_cancellable(
+                crate::chain::Root(&root),
+                &files,
+                &name,
+                &crate::chain::RealTextSource,
+                cancel,
+            );
+            *result = Some(scan);
+        })
+    }
+
+    /// 两件事的公共骨架：起线程 → 扫 → 写结果槽 → 通知主线程。
+    fn spawn(
+        hwnd: HWND,
+        thread_name: &'static str,
+        query: String,
+        work: impl FnOnce(&std::sync::atomic::AtomicBool, &mut Option<crate::chain::TextScan>)
+            + Send
+            + 'static,
+    ) -> Self {
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let result: std::sync::Arc<std::sync::Mutex<Option<crate::chain::TextScan>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let (c, r) = (cancel.clone(), result.clone());
+        let hwnd_val = hwnd.0 as usize;
+        let started = std::thread::Builder::new()
+            .name(thread_name.into())
+            .spawn(move || {
+                let mut slot = None;
+                work(&c, &mut slot);
+                *r.lock().unwrap_or_else(|e| e.into_inner()) = Some(slot.unwrap_or_default());
+                // SAFETY: `hwnd_val` 是本进程自己的窗口；`PostMessageW` 只排队一条
+                // 消息、不碰窗口对象的内容，即使窗口刚被销毁也只是返回错误。
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                        Some(HWND(hwnd_val as *mut core::ffi::c_void)),
+                        WM_PDC_QUICK_READY,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            })
+            .is_ok();
+        if !started {
+            // 线程起不来（内存不足之类）：立刻放一个「空且**截断**」的结果，让界面
+            // 进入「无匹配（结果可能不全）」而不是永远挂着「正在扫描…」。与
+            // `SearchJob::spawn` 的失败分支同一条纪律：如实，不假装。
+            *result.lock().unwrap_or_else(|e| e.into_inner()) = Some(crate::chain::TextScan {
+                truncated: true,
+                ..Default::default()
+            });
+        }
+        Self {
+            cancel,
+            result,
+            query,
+        }
+    }
+}
+
+impl Drop for ChainJob {
+    /// 丢掉任务时置取消标志（与 `QuickState` 同一条纪律：不等它结束）。
     fn drop(&mut self) {
         self.cancel
             .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1503,15 +1707,92 @@ fn refresh_quick(hwnd: HWND, run: &mut WindowRun) {
     let Some(q) = run.quick.as_mut() else {
         return;
     };
+    // **批次 2.3**：先解析查询串 —— 三种链式写法（`文件:行` / `@符号` / `#文本`）
+    // 与文件名片段在这里分流。解析是纯字符串切分（零 IO，见 `chain::parse`）。
+    let query = crate::chain::parse(q.overlay.query());
     // 清单可能在后台写着 —— 锁只在 `rank` 期间持有，且 `rank` 不分配大内存。
     if let Some(job) = q.job.as_ref() {
         let catalog = job.lock().unwrap_or_else(|e| e.into_inner());
-        let ranking = crate::quickopen::rank(&catalog, q.overlay.query(), &mut q.rows);
+        // **`@符号` / `#文本`**：候选不是「清单里的文件名」，而是「某个文件的第几行」。
+        // 它们由 `poll_chain` 在后台任务完成后填进 `chain_rows`；这里只负责把
+        // 那些行画出来。**当前要扫的内容**也在这里决定（见 `maybe_start_chain`）。
+        if query.needs_content() {
+            let title = chain_title(&query, q);
+            let first = q.overlay.scroll();
+            let visible = &q.chain_rows[first.min(q.chain_rows.len())..];
+            let n = visible.len().min(crate::quickopen::VISIBLE_ROWS);
+            let mut texts: Vec<Vec<u16>> = Vec::with_capacity(n);
+            let mut is_dir: Vec<bool> = Vec::with_capacity(n);
+            for hit in visible.iter().take(n) {
+                // 一行 = `路径:行号  ⌇ 原文`。`is_dir` 恒 false —— 那一列的语义
+                // 是「目录用另一种颜色」，而命中永远是文件里的一行。
+                let path = catalog.display(hit.index).unwrap_or_default();
+                let line = hit.line;
+                texts.push(view::to_wide(&format!(
+                    "{path}:{line}  ⌇ {}",
+                    hit.preview
+                )));
+                is_dir.push(false);
+            }
+            let selected = q
+                .overlay
+                .selected()
+                .checked_sub(first)
+                .filter(|i| *i < n);
+            drop(catalog);
+            q.overlay.prune(q.chain_rows.len());
+            let layout = quick_layout_for(hwnd, q);
+            let panel = view::QuickPanel {
+                layout,
+                prompt: view::to_wide(&title),
+                rows: texts,
+                selected,
+                is_dir,
+            };
+            with_cell(|c| {
+                if let Some(s) = c.state.as_mut() {
+                    s.quick = Some(panel);
+                    s.pending = DirtyRegion::body_only();
+                }
+            });
+            // 起 / 停后台任务要 `&mut WindowRun` —— 而上面的 `q` 是从 `run` 借的。
+            // 早返回会让 `q` 的借用在这里结束（NLL），于是下一句能借 `run`。
+            maybe_start_chain(hwnd, run, &query);
+            return;
+        }
+        // **文件名片段**（2.2 的原行为）。
+        //
+        // **`文件:行`** 也走这里：它是**先按文件名找到那一个**（`chain::resolve_file`），
+        // 再把候选集缩成它一个。这样 `Enter` 之后的动作（`open_selected_quick_file`）
+        // 只需要看「列表里有没有东西」，而**不需要**在按下 `Enter` 的那一刻再解析
+        // 一次查询串（那样两处的解析有可能不一致）。
+        let ranking = if let crate::chain::Query::FileLine { path, .. } = &query {
+            // 歧义 / 找不到：`rows` 留空，于是浮层显示「无匹配」而 `Enter` 什么都不做。
+            // 那比「猜一个」好 —— 见 `chain::resolve_file` 的文档。
+            match crate::chain::resolve_file(&catalog, path, 1) {
+                crate::chain::FileLineHit::Found { index, .. } => {
+                    q.rows.clear();
+                    q.rows.push(index);
+                    crate::quickopen::RankStats {
+                        matched: 1,
+                        returned: 1,
+                        best: 0,
+                    }
+                }
+                crate::chain::FileLineHit::Ambiguous | crate::chain::FileLineHit::Missing => {
+                    q.rows.clear();
+                    crate::quickopen::RankStats::default()
+                }
+            }
+        } else {
+            crate::quickopen::rank(&catalog, q.overlay.query(), &mut q.rows)
+        };
         // 诊断（`PDC_DEBUG_QUICK=1`）：一次按键命中了多少条、返回多少条。
         if quick_debug() {
             eprintln!(
-                "quick: query={:?} matched={} returned={} dirs={} complete={}",
+                "quick: query={:?} kind={} matched={} returned={} dirs={} complete={}",
                 q.overlay.query(),
+                query.kind_name(),
                 ranking.matched,
                 ranking.returned,
                 catalog.dirs_read(),
@@ -1539,7 +1820,13 @@ fn refresh_quick(hwnd: HWND, run: &mut WindowRun) {
         let mut texts: Vec<Vec<u16>> = Vec::with_capacity(n);
         let mut is_dir: Vec<bool> = Vec::with_capacity(n);
         for &idx in visible.iter().take(n) {
-            texts.push(view::to_wide(&catalog.display(idx).unwrap_or_default()));
+            // **`文件:行`** 的候选行带上行号：用户看到的必须是「`main.rs:120`」，
+            // 否则他会以为 `Enter` 只是打开文件（而它还会跳过去）。
+            let mut line = catalog.display(idx).unwrap_or_default();
+            if let crate::chain::Query::FileLine { line: n, .. } = &query {
+                line.push_str(&format!(":{n}"));
+            }
+            texts.push(view::to_wide(&line));
             is_dir.push(catalog.entry(idx).is_some_and(|e| e.is_dir()));
         }
         // 选中项在**可见窗口里**的下标（`Overlay::selected` 是全局下标）。
@@ -1566,27 +1853,15 @@ fn refresh_quick(hwnd: HWND, run: &mut WindowRun) {
         } else if catalog.is_cancelled() && q.overlay.count() == 0 {
             // 扫描被取消（窗口正在关、或者上一次会话遗留）：不假装「无匹配」。
             format!("快速打开：清单未建完（{} 条）", catalog.len())
+        } else if let crate::chain::Query::FileLine { path, line } = &query {
+            file_line_title(path, *line, ranking.matched)
         } else {
             q.overlay.title()
         };
         drop(catalog);        // `prune` 要在**解锁之后**调：它只动 `overlay`/`rows` 的长度关系，
         // 与清单无关，而握着锁调它只会让后台线程多等一会儿。
         q.overlay.prune(q.rows.len());
-        let layout = with_cell(|c| {
-            c.state
-                .as_ref()
-                .map(|s| crate::quickopen::layout(
-                    s.tree_last_layout.right_edge(),
-                    s.client_w_for_quick,
-                    s.client_h_for_quick,
-                    projectdocs_platform::dpi_scale(hwnd),
-                    view::scaled_prompt_height(projectdocs_platform::dpi_scale(hwnd)),
-                    view::scaled_line_height(projectdocs_platform::dpi_scale(hwnd)),
-                    q.overlay.count(),
-                    q.overlay.scroll(),
-                ))
-        })
-        .unwrap_or_default();
+        let layout = quick_layout_for(hwnd, q);
         let panel = view::QuickPanel {
             layout,
             prompt: view::to_wide(&title),
@@ -1602,6 +1877,259 @@ fn refresh_quick(hwnd: HWND, run: &mut WindowRun) {
             }
         });
     }
+}
+
+/// 浮层这一帧的几何（`refresh_quick` 的两条分支共用）。
+fn quick_layout_for(hwnd: HWND, q: &QuickState) -> crate::quickopen::QuickLayout {
+    with_cell(|c| {
+        c.state
+            .as_ref()
+            .map(|s| crate::quickopen::layout(
+                s.tree_last_layout.right_edge(),
+                s.client_w_for_quick,
+                s.client_h_for_quick,
+                projectdocs_platform::dpi_scale(hwnd),
+                view::scaled_prompt_height(projectdocs_platform::dpi_scale(hwnd)),
+                view::scaled_line_height(projectdocs_platform::dpi_scale(hwnd)),
+                q.overlay.count(),
+                q.overlay.scroll(),
+            ))
+    })
+    .unwrap_or_default()
+}
+
+/// `文件:行` 的输入条文案。
+///
+/// 三句话分别对应三种结果，用户据此判断「要不要就这样按 `Enter`」：
+/// - 找到了：`快速打开：main.rs:120  （Enter 打开并跳到第 120 行）`
+/// - 找不到：`…（清单里没有这个文件）`
+/// - 有歧义：`…（有多个同名文件，请打全路径）`
+fn file_line_title(path: &str, line: u64, matched: usize) -> String {
+    let mut s = String::with_capacity(64);
+    s.push_str(crate::quickopen::Overlay::HINT);
+    s.push_str(path);
+    s.push(':');
+    s.push_str(&line.to_string());
+    if matched == 0 {
+        // 分不清「没有这个文件」与「有歧义」——`matched` 只说了「一条候选都没有」。
+        // 那句话在这里是**正确且有用**的：用户知道要去打全路径。
+        s.push_str("（清单里没有这个文件，或有多处同名 —— 试试打全路径）");
+    } else {
+        s.push_str(&format!("（Enter 打开并跳到第 {line} 行）"));
+    }
+    s
+}
+
+/// `@符号` / `#文本` 的输入条文案。
+fn chain_title(query: &crate::chain::Query, q: &QuickState) -> String {
+    let mut s = String::with_capacity(80);
+    s.push_str(crate::quickopen::Overlay::HINT);
+    s.push_str(q.overlay.query());
+    // ① 模式非法：说**为什么**（那句人话来自 `PatternError::message()`），
+    //    而不是「无匹配」—— 后者会让用户以为这个仓库里没有那段文本。
+    if let Some(err) = q.chain_error.as_ref() {
+        s.push_str(&format!("（{err}）"));
+        return s;
+    }
+    // ② 扫过了才谈「几处」；扫描中只说「正在搜」。
+    let running = q.chain_job.is_some();
+    if running && q.chain_rows.is_empty() {
+        s.push_str(match query {
+            crate::chain::Query::Symbol { .. } => "（正在查找符号定义…）",
+            _ => "（正在搜索文本…）",
+        });
+        return s;
+    }
+    let scan = q.chain_scan.as_ref();
+    let scanned = scan.map(|x| x.files_scanned).unwrap_or(0);
+    let truncated = scan.is_some_and(|x| x.truncated);
+    if q.chain_rows.is_empty() {
+        if truncated {
+            s.push_str(&format!(
+                "（无匹配 —— 只扫了 {scanned} 个文件，结果可能不全）"
+            ));
+        } else {
+            s.push_str("（无匹配）");
+        }
+    } else if truncated {
+        // **如实说「不全」**：这是本项与「假装扫完了」之间唯一的区别。
+        s.push_str(&format!(
+            "（{} 处 · 只扫了 {scanned} 个文件，可能不全）",
+            q.chain_rows.len()
+        ));
+    } else {
+        s.push_str(&format!("（{} 处）", q.chain_rows.len()));
+    }
+    s
+}
+
+/// **批次 2.3**：按当前查询决定「要不要起一个后台扫描」，以及「之前的任务要不要停」。
+///
+/// # 三条判据（顺序有讲究）
+///
+/// 1. 查询不是 `@` / `#` → **停掉**正在跑的任务（用户改主意回到文件名查询了），
+///    清空 `chain_rows`。
+/// 2. 已经有一个任务在跑，且它的 `query` 与当前**逐字相同** → 什么都不做
+///    （用户敲了一个不影响查询的键，或者 `poll_chain` 刚刚填完结果）。
+/// 3. 否则 → 起一个新任务，并丢掉旧的（`Drop` 会置它的取消标志）。
+///
+/// # 为什么判据是「查询串逐字相同」而不是「是不是同一个任务」
+///
+/// 因为 `Overlay::push` 每敲一个字符都会产生**一个新的查询串** —— 而
+/// `#TODO` 与 `#TODOs` 的需求完全不同（后者要扫全文里带 `s` 的地方）。
+/// 用「查询串相同」当判据，等价于「每敲一个字符就重扫一次」——那是本项
+/// 唯一的成本模型（见 `chain::MAX_FILES_SCANNED` 的文档：一次按键 ≈ 几十毫秒）。
+///
+/// # 为什么要读一次清单（拿锁）
+///
+/// 候选文件是 `chain::rank_candidates(&catalog, name)` 算出来的 —— 它要扫
+/// 20 万条路径（实测 3 ms 量级）。锁只在**这一行**持有，然后立刻交出
+/// `Vec<FileRef>`，后台线程不再碰它。
+fn maybe_start_chain(hwnd: HWND, run: &mut WindowRun, query: &crate::chain::Query) {
+    let Some(q) = run.quick.as_mut() else {
+        return;
+    };
+    // ① 不是 `@` / `#`：停掉旧任务（`Drop` 置取消标志）。
+    if !query.needs_content() {
+        if q.chain_job.take().is_some() || !q.chain_rows.is_empty() || q.chain_scan.is_some() {
+            q.chain_rows.clear();
+            q.chain_scan = None;
+            // 结果变了 → 候选列表变了 → 让浮层重排一次（`prune` 会把选中项夹回来）。
+            q.overlay.prune(0);
+        }
+        return;
+    }
+    // ② 这个查询已经跑完（结果在 `chain_scan` 里）或正在跑：不重起。
+    //
+    //    `chain_scan` 存的是「**给这个查询**的最终结果」（`poll_chain` 写入它时
+    //    已确认 `job.query` 与当时的查询串逐字相同）。所以判据是
+    //    「`chain_rows` / `chain_scan` 已经对应当前查询」——用一个显式的字段
+    //    `chain_done_for: Option<String>` 记住「上一次采纳的是哪个查询」。
+    if q.chain_done_for.as_deref() == Some(q.overlay.query()) {
+        return;
+    }
+    if q
+        .chain_job
+        .as_ref()
+        .is_some_and(|j| j.query == q.overlay.query())
+    {
+        return;
+    }
+    // ③ 起新任务。先拿候选（这一步要锁清单，但只锁一行）。
+    let raw = q.overlay.query().to_string();
+    // 新查询 ⇒ 上一次的错误文案作废（它描述的是**上一个**查询的模式）。
+    q.chain_error = None;
+    let Some(job) = q.job.as_ref() else {
+        return;
+    };
+    let (root, files) = {
+        let catalog = job.lock().unwrap_or_else(|e| e.into_inner());
+        // **`@符号` 与 `#文本` 的候选来自两个不同的函数** —— 这是本批次最重要
+        // 的一个修正（见 `chain::rank_candidates` 的文档）：
+        //
+        // - `@符号`：按**文件名相似度**挑（符号的定义几乎总在名字相关的文件里）；
+        // - `#文本`：取**全部**文件（按浅层优先）。因为「文件名里有 TODO 的字母」
+        //   与「文件内容里有 TODO」没有因果关系 —— 用文件名过滤会漏掉几乎全部命中。
+        let files = match query {
+            crate::chain::Query::Text { .. } => crate::chain::text_candidates(&catalog),
+            _ => crate::chain::rank_candidates(&catalog, query.text()),
+        };
+        (catalog.root().to_path_buf(), files)
+    };
+    if files.is_empty() {
+        // 清单里一个候选都没有（或还没建完）：不必起线程。空结果同样是结果 ——
+        // 写进 `chain_scan` 让界面说「无匹配」而不是永远挂着「正在搜索…」。
+        q.chain_rows.clear();
+        q.chain_job = None;
+        q.chain_scan = Some(crate::chain::TextScan::default());
+        q.chain_done_for = Some(raw);
+        q.overlay.prune(0);
+        return;
+    }
+    match query {
+        crate::chain::Query::Symbol { name } => {
+            q.chain_job = Some(ChainJob::spawn_symbol(hwnd, root, files, name.clone(), raw));
+        }
+        crate::chain::Query::Text { needle } => {
+            // **复用现有的三层搜索引擎的模式编译**（`projectdocs_core::Pattern`）：
+            // 大小写折叠与正则元字符拒绝这两条语义因此与 `Ctrl+F` **逐字相同**，
+            // 不存在第二套「什么算命中」的实现。
+            match projectdocs_core::Pattern::new(
+                needle.as_bytes(),
+                projectdocs_core::SearchOptions::default(),
+            ) {
+                Ok(pattern) => {
+                    q.chain_job = Some(ChainJob::spawn_text(hwnd, root, files, pattern, raw));
+                }
+                Err(e) => {
+                    // 模式非法（空 / 含正则元字符）：**不起线程** —— 那会让「按了
+                    // 一个 `(` 然后几十毫秒 CPU 满载」变成用户能感觉到的事。
+                    //
+                    // 界面要显示**为什么**没有结果（`PatternError::message()`），
+                    // 而不是「无匹配」（那会让用户以为这个仓库里没有那段文本）。
+                    // 本模块不改 `view` 的结构，所以那句话走「截断提示」那条通道：
+                    // `chain_title` 看到 `chain_scan` 有值但 `hits` 为空、且带
+                    // 截断位时会说「只扫了 N 个文件」—— 那对非法模式是**错的文案**。
+                    // 所以这里记下那句话（`chain_error`），让 `chain_title` 优先用它。
+                    q.chain_rows.clear();
+                    q.chain_job = None;
+                    q.chain_scan = Some(crate::chain::TextScan::default());
+                    q.chain_error = Some(e.message());
+                    q.chain_done_for = Some(raw);
+                    q.overlay.prune(0);
+                }
+            }
+        }
+        // `needs_content()` 为真的只有上面两种，其余不会到这里。
+        _ => {}
+    }
+    q.overlay.prune(q.chain_rows.len());
+}
+
+/// **批次 2.3**：把 `@` / `#` 的后台结果收进 `QuickState`（主线程的消息间隙里调）。
+///
+/// # 它只做「采纳 / 丢弃」两件事
+///
+/// - 结果还没来 → 什么都不做（界面继续显示「正在搜索…」）；
+/// - 结果来了，但那是**上一个查询**的（`job.query` 与当前查询串不同）→ 丢弃；
+/// - 结果来了，且是当前查询的 → 写进 `chain_rows` / `chain_scan`，重画。
+///
+/// 返回 `true` 表示这次真的改了状态（诊断用；与 `poll_save` 同一形状）。
+pub fn poll_chain(hwnd: HWND, run: &mut WindowRun) -> bool {
+    let Some(q) = run.quick.as_mut() else {
+        return false;
+    };
+    // 与 `poll_quick_ready` 同一个入口：主线程的消息间隙调这里。
+    let Some(job) = q.chain_job.as_ref() else {
+        return false;
+    };
+    let taken = job
+        .result
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    let Some(scan) = taken else {
+        // 还在跑。本任务不流式（见 `ChainJob` 的文档），所以这里什么都不做。
+        return false;
+    };
+    if job.query != q.overlay.query() {
+        // 用户的查询已经变了（他继续敲了字符）：这个结果**不能采纳** ——
+        // 否则浮层里会出现上一个查询的候选，而输入条上写着新查询。
+        // 任务在这里丢掉（`Drop` 置取消标志），下一帧 `maybe_start_chain`
+        // 会按新查询起一个新任务。
+        q.chain_job = None;
+        return false;
+    }
+    let done_for = job.query.clone();
+    q.chain_rows = scan.hits.clone();
+    q.chain_scan = Some(scan);
+    q.chain_done_for = Some(done_for);
+    // 任务丢了：结果已经在 `chain_scan` 里，`chain_done_for` 会拦住重起。
+    q.chain_job = None;
+    q.overlay.prune(q.chain_rows.len());
+    refresh_quick(hwnd, run);
+    invalidate(hwnd, DirtyRegion::body_only());
+    true
 }
 
 /// 快速打开的一个动作（上下 / 翻页 / 打开 / 取消）。
@@ -1655,29 +2183,62 @@ fn quick_action(hwnd: HWND, run: &mut WindowRun, action: crate::quickopen::Actio
 /// 而 `open_into_window` 一次失败（打不开的文件）之后用户就没有候选了。
 /// 保持浮层到最后一刻，失败时他至少还能重新选一个。
 fn open_selected_quick_file(hwnd: HWND, run: &mut WindowRun) {
-    let target = {
+    // **批次 2.3**：先定「打开什么、跳到第几行」。
+    //
+    // `target_line` 是**0 基**的行号（`ScrollRequest::ToLine` 的口径），`None` 表示
+    // 「打开就停在首屏」（文件名查询的原行为）。三件事在这里合成一个值，于是
+    // 下游只有一条路径：`open_into_window` + 可选的 `apply_scroll(ToLine)`。
+    let (path, target_line) = {
         let Some(q) = run.quick.as_ref() else {
-            return;
-        };
-        let idx = q.rows.get(q.overlay.selected()).copied();
-        let Some(idx) = idx else {
-            // 没有候选时 `Enter` 什么都不做（不是关掉 —— 用户可能是以为
-            // 候选还没出现，或者误触）。`Esc` 才是出口。
             return;
         };
         let Some(job) = q.job.as_ref() else {
             return;
         };
         let catalog = job.lock().unwrap_or_else(|e| e.into_inner());
-        catalog.path(idx).map(|rel| {
+        // **`@符号` / `#文本`**：候选是 `chain_rows` 里的一处命中（文件 + 行）。
+        // 它们与文件名候选**不在同一个列表**里（见 `QuickState::chain_rows`），
+        // 所以先看查询是哪种写法。
+        let query = crate::chain::parse(q.overlay.query());
+        if query.needs_content() {
+            let Some(hit) = q.chain_rows.get(q.overlay.selected()) else {
+                // 没有候选（还在扫 / 没命中）：`Enter` 什么都不做。`Esc` 才是出口。
+                return;
+            };
+            let abs = catalog.path(hit.index).map(|rel| {
+                catalog
+                    .root()
+                    .join(rel.replace('/', std::path::MAIN_SEPARATOR_STR))
+                    .to_string_lossy()
+                    .into_owned()
+            });
+            let Some(abs) = abs else { return };
+            // 行号 1 基 → 0 基，换算只有 `chain::line_index` 一处实现。
+            (abs, Some(crate::chain::line_index(hit.line)))
+        } else {
+            let Some(idx) = q.rows.get(q.overlay.selected()).copied() else {
+                // 没有候选时 `Enter` 什么都不做（不是关掉 —— 用户可能是以为
+                // 候选还没出现，或者误触）。`Esc` 才是出口。
+                return;
+            };
+            let Some(rel) = catalog.path(idx) else {
+                return;
+            };
             // 补出绝对路径：`open_into_window` 要的是能直接 `CreateFileW` 的路径。
-            let root = catalog.root();
-            let rel_native = rel.replace('/', std::path::MAIN_SEPARATOR_STR);
-            root.join(rel_native).to_string_lossy().into_owned()
-        })
-    };
-    let Some(path) = target else {
-        return;
+            let abs = catalog
+                .root()
+                .join(rel.replace('/', std::path::MAIN_SEPARATOR_STR))
+                .to_string_lossy()
+                .into_owned();
+            // **`文件:行`**：行号来自查询串本身（解析时的 1 基 → 0 基）。
+            let line = match &query {
+                crate::chain::Query::FileLine { line, .. } => {
+                    Some(crate::chain::line_index(*line))
+                }
+                _ => None,
+            };
+            (abs, line)
+        }
     };
     // 只读口径与侧边栏点文件**完全相同**（用户在只读会话里不给第二个文件写入能力）。
     let readonly = run
@@ -1687,6 +2248,22 @@ fn open_selected_quick_file(hwnd: HWND, run: &mut WindowRun) {
         .is_some_and(|e| e.editor.readonly);
     close_quick_open(hwnd, run);
     open_into_window(hwnd, run, &path, readonly, true, None);
+    // **跳转走的是与 `Ctrl+G` / `editor a.txt:12` 完全相同的那一条**：
+    // `apply_scroll(ScrollRequest::ToLine)`。这是本项「复用命令行那条路径」的落点 ——
+    // 没有第二条跳转实现。
+    //
+    // # 边界
+    //
+    // - **行号超出文件行数**：`scroll::jump_to_line` 夹到末行（这是既有行为，
+    //   `scroll` 的测试里钉着）。这里不预先夹取 —— 那要知道文件有多少行，
+    //   而那是**一次读取**（违背零读取），并且会在文件被编辑后过期。
+    // - **文件打不开**（`文件:行` 指向一个已经不存在的文件）：`open_into_window`
+    //   照样建一个「打不开」的标签（1.1 的 I1），而这里的 `apply_scroll` 在
+    //   没有 `doc` 时直接返回（见它开头那个 `let Some(doc) = … else { return }`）。
+    //   于是用户看到的是一个说明打不开的标签，而不是一个静默的空窗口。
+    if let Some(line) = target_line {
+        apply_scroll(hwnd, run, crate::scroll::ScrollRequest::ToLine(line));
+    }
 }
 
 /// 点了一条候选：坐标 → 候选下标 → 选中它并打开。
@@ -7684,6 +8261,202 @@ mod tests {
                 "打不开的标签要有可辨认的标记，实际：{second}"
             );
         });
+    }
+
+    // ── 批次 2.3：链式查询的**接线**测试 ─────────────────────────────────
+    //
+    // `chain::tests` 钉住的是纯逻辑（解析 / 在候选里找命中）。这里钉的是
+    // **接线**：`app` 把那三样东西接到了哪条既有的路径上。三条测试各对应
+    // 一份说明书（PLAN §4 的 2.3）。
+
+    /// 一个「像仓库」的 harness：一个根目录 + 若干文件，清单建好。
+    ///
+    /// # 为什么不复用 `run_with_one_document`
+    ///
+    /// 那一个建的是**打开了一个文件**的窗口（`AppState` 有内容、有标签栏），
+    /// 而链式查询要测的是「清单里有什么」。两者共用一个 harness 会让
+    /// 「这次失败到底是因为清单没建好，还是因为窗口没建好」变成一个要读代码的
+    /// 问题 —— 而那是测试最难用的状态。所以这里造一个**最小**的：根 + 一份清单，
+    /// 不打开任何文件。
+    fn chain_catalog(root: &std::path::Path) -> crate::quickopen::Catalog {
+        let mut c = crate::quickopen::Catalog::new(root);
+        let never = std::sync::atomic::AtomicBool::new(false);
+        c.build(&crate::quickopen::RealScanner, &never);
+        c
+    }
+
+    #[test]
+    fn quick_file_line_reuses_the_ctrl_g_jump_path() {
+        // **这一条是本项最关键的一条断言**（PLAN 的「复用命令行那条路径」）。
+        //
+        // # 它断言的是什么
+        //
+        // 不是我「看过两边代码」，而是**同一个函数**：
+        //   - `Ctrl+G` 的接线（`confirm_prompt`）调的是
+        //     `apply_scroll(ScrollRequest::ToLine(line))`；
+        //   - `文件:行` 的接线（`open_selected_quick_file` 末尾）调的是
+        //     `apply_scroll(ScrollRequest::ToLine(line_index(…)))`；
+        //   - 而命令行的 `editor a.txt:12` 在 `main` 里调的也是
+        //     `apply_scroll(ScrollRequest::ToLine(line.saturating_sub(1)))`。
+        //
+        // 三者**都是 `ToLine`**，而 `ToLine` 只有 `scroll::jump_to_line`
+        // 一个实现（见那个函数的文档：越界夹到 `total - 1`、无索引时用估算）。
+        // 所以「`文件:行` 能做的事」与「命令行能做的事」是**同一个集合** —— 包括
+        // 越界、无索引、大文件这三个边界。
+        //
+        // # 这里怎么测
+        //
+        // 直接验 `apply_scroll(ToLine)` 在一个**真的** `WindowRun` 上把你的
+        // 视口挪到目标行。这条测试同时证明「`文件:行` 要用的那个动作是可用的」——
+        // 而不是「它的注释声称它调了某个东西」。
+        let _cell = cell_guard();
+        let mut lines = Vec::new();
+        for i in 1..=200 {
+            lines.extend_from_slice(format!("line {i}\n").as_bytes());
+        }
+        let files = run_with_documents(&[("chain-goto", &lines)]);
+        let mut run = run_with_one_document(&files[0]);
+        let hwnd = HWND(std::ptr::null_mut());
+        // # 为什么先装一份 `AppState`
+        //
+        // `apply_scroll` 读 `AppState::page_rows` / `columns` / `viewport`（见它
+        // 开头那一段）——那是「窗口有多大」的知识，而 `run_with_one_document`
+        // 只建了文档与容器，没建窗口状态（`set_content` 才是那一步）。
+        // 不装的话 `with_cell` 拿不到 `state`，`apply_scroll` 用默认视口（1 行/屏、
+        // 400 列），于是 `ToLine(119)` 之后 `top_line` 仍然是 0 —— 那是**环境缺失**，
+        // 不是「跳转坏了」。
+        set_content(&run.documents.active().unwrap().opened, 0);
+        // 第 120 行（1 基）→ `ToLine(119)`（0 基）。这正是 `chain::line_index(120)`
+        // 与 `main` 里 `line.saturating_sub(1)` 算出来的那个数。
+        apply_scroll(
+            hwnd,
+            &mut run,
+            crate::scroll::ScrollRequest::ToLine(crate::chain::line_index(120)),
+        );
+        assert_eq!(
+            viewport_top_line(&run),
+            119,
+            "`ToLine` 之后视口首行必须是 0 基的第 119 行（= 1 基的第 120 行）"
+        );
+        // **越界**：`ToLine(99999)` 的行为取决于**有没有索引**。
+        //
+        // # 这条断言为什么是「不崩 + 不后退」而不是「夹到末行」
+        //
+        // `scroll::jump_to_line` 的夹取判据是
+        // `index.total_lines().map(|t| t - 1).unwrap_or(u64::MAX)` ——
+        // **没有索引时它不夹**（`unwrap_or(u64::MAX)`），因为「总行数」这件事
+        // 它不知道，而"猜一个"会让视口停在一个用户没请求的位置。这里（`index: false`）
+        // 正是无索引路径，所以它把 99999 原样交给视口 —— 而绘制层读到文件尾时
+        // 自然只画得出内容（`Viewport::rows` 为空就画空白）。
+        //
+        // 真正「夹到末行」的那条由 `scroll::tests::` 里带索引的用例钉住
+        // （`to_line_past_the_end_clamps_to_the_last_line`）。本测试在这里的
+        // **职责**只是证明一件事：**`文件:行` 走的 `ToLine` 对越界不 panic、
+        // 不回到首行** —— 也就是它把决定权交给了那条既有路径，而不是自己另写一套。
+        apply_scroll(
+            hwnd,
+            &mut run,
+            crate::scroll::ScrollRequest::ToLine(99_999),
+        );
+        let top = viewport_top_line(&run);
+        assert!(
+            top >= 119,
+            "越界行号不该让视口**往回**跳（那是「忽略输入」而不是「复用 ToLine」）：{top}"
+        );
+    }
+
+    #[test]
+    fn quick_chain_parses_the_three_forms_from_the_overlay_text() {
+        // 三种写法在**输入框那一侧**是同一件事：它们都只是 `Overlay::query()`
+        // 的一段文本，由 `chain::parse` 决定「属于哪一种」。这条测试钉住那件事，
+        // 并顺带说明「输入框本身不需要为链式查询改一个字」。
+        //
+        // 怎么才会红：有人给 `Overlay` 加一个「模式」字段（那会让 `@符号` 与
+        // 文件名查询变成两条并行的状态机，而它们在输入条上是同一个东西）。
+        let mut o = crate::quickopen::Overlay::open();
+        for ch in "main.rs:120".chars() {
+            o.push(ch);
+        }
+        assert!(matches!(
+            crate::chain::parse(o.query()),
+            crate::chain::Query::FileLine { .. }
+        ));
+        // 退格到 `@`，再敲一个名字 —— 同一个 `Overlay`，另一种写法。
+        for _ in 0.."main.rs:120".len() {
+            o.backspace();
+        }
+        o.push('@');
+        for ch in "update_status".chars() {
+            o.push(ch);
+        }
+        assert!(matches!(
+            crate::chain::parse(o.query()),
+            crate::chain::Query::Symbol { .. }
+        ));
+        for _ in 0.."@update_status".len() {
+            o.backspace();
+        }
+        o.push('#');
+        for ch in "TODO".chars() {
+            o.push(ch);
+        }
+        assert!(matches!(
+            crate::chain::parse(o.query()),
+            crate::chain::Query::Text { .. }
+        ));
+        // 退格回到 `#` 单独一个字符：退回文件名匹配（见 `chain::parse` 的表格）。
+        for _ in 0.."TODO".len() {
+            o.backspace();
+        }
+        assert!(matches!(
+            crate::chain::parse(o.query()),
+            crate::chain::Query::File { .. }
+        ));
+    }
+
+    #[test]
+    fn quick_file_line_resolves_against_a_real_catalog() {
+        // `文件:行` 的**清单查找**在一次真实的 `read_dir` 上跑一遍。
+        //
+        // # 为什么这条测试值得存在
+        //
+        // `chain::tests` 用的是可控的替身 `FakeScanner`（零 IO）。这里用
+        // **`RealScanner`**：它证明「池子里存的是 `/` 分隔的相对路径」这个
+        // 约定与 `resolve_file` 的比较口径真的对得上 —— 而那一对不上正是
+        // 本项目 2.2 里最容易出的一类 bug（Windows 上 `\` 与 `/` 混用）。
+        let _cell = cell_guard();
+        // **先拿 `real_fs_lock`**：`RealScanner` 会加 `quickopen::FS_READS`，
+        // 而别的测试（`real_scanner_reads_one_layer_and_counts_the_read`）断言的是
+        // **精确增量**。两者并发会让那条测试偶发地红（2.2 已经踩过一次）。
+        let _fs = crate::filetree::real_fs_lock();
+        let dir = projectdocs_testutil::TempDir::new("shell/app", "chain-resolve");
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src").join("main.rs"), b"fn main() {}\n").unwrap();
+        let c = chain_catalog(dir.path());
+        // 整条相对路径（池子口径：`/`）。
+        assert!(
+            matches!(
+                crate::chain::resolve_file(&c, "src/main.rs", 12),
+                crate::chain::FileLineHit::Found { line: 12, .. }
+            ),
+            "整条相对路径必须命中，实际清单：{:?}",
+            (0..c.len()).map(|i| c.path(i)).collect::<Vec<_>>()
+        );
+        // 用户从命令行粘进来的反斜杠形态也认。
+        assert!(matches!(
+            crate::chain::resolve_file(&c, r"src\main.rs", 1),
+            crate::chain::FileLineHit::Found { .. }
+        ));
+        // 只打文件名（唯一）也认。
+        assert!(matches!(
+            crate::chain::resolve_file(&c, "main.rs", 1),
+            crate::chain::FileLineHit::Found { .. }
+        ));
+        // 不在清单里：`Missing`。
+        assert_eq!(
+            crate::chain::resolve_file(&c, "nope.rs", 1),
+            crate::chain::FileLineHit::Missing
+        );
     }
 }
 

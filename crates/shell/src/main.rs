@@ -35,6 +35,11 @@ use projectdocs_core::StartupTrace;
 mod app;
 mod args;
 mod caret;
+// **批次 2.3（PLAN §4 / FR-6.2）**：快速打开的**链式查询** —— `文件:行` / `@符号` / `#文本`。
+// 与 `quickopen` 同一个形状：纯逻辑、零 Win32。它的 IO 出口是 `chain::TextSource`
+// （**按需**读一个文件的前 N 字节），于是「启动没读任何文件内容」是一条能红的断言
+// （`chain::FILE_READS` 计数器，与 2.1/2.2 的两个计数器各算各的）。
+mod chain;
 mod clipboard;
 mod close;
 mod cli;
@@ -482,6 +487,26 @@ fn quickopen_probe(root: &str, parsed: &ParsedArgs) -> ExitCode {
     for q in QUERIES {
         timings.push((q, crate::quickopen::time_rank(&warm, q, RUNS)));
     }
+    // **批次 2.3**：三种链式写法的**解析 + 候选来源**各跑一遍。
+    //
+    // # 这个探针证明什么
+    //
+    // 它证明的是「三种写法在一条**真实**的仓库上认得出、找得到东西」，
+    // 而不是「某个类似的函数很快」。三条各自的判据：
+    //
+    // 1. `文件:行`：`resolve_file` 必须在一个真实的 20 万文件清单里找到那个文件
+    //    （`file_line_hit` 非空）。它**不读任何文件内容** —— 解析 + 清单查找
+    //    全是内存操作。
+    // 2. `#文本`：`scan_text` 在 `chain::MAX_FILES_SCANNED` 个候选里命中若干处
+    //    （`text_hits > 0`）。它会读文件（那是它的本分），所以 `file_reads`
+    //    在这里会**增长** —— 它被单独报出来，好让「启动零读取」那一半的
+    //    `file_reads_before == 0` 有一个有意义的对照。
+    // 3. `@符号`：`scan_symbols` 命中若干处。它的判据与 `#` 相同，但**只扫
+    //    认得语言的扩展名**（见 `chain::Lang::of`）。
+    //
+    // 三条都在**同一个**已经建好的清单上跑（`warm`），所以它们不摊上扫描目录的
+    // 成本 —— 那个数已经由上面的 `scan_us` 单独报过。
+    let chain = chain_probe(&warm, dir);
     let mut ok = true;
     for (q, t) in &timings {
         // 3 字符那条是硬验收；其余两条只报数，但它们各自的 ≤ 100 ms 也一并守 ——
@@ -497,6 +522,49 @@ fn quickopen_probe(root: &str, parsed: &ParsedArgs) -> ExitCode {
             );
             ok = false;
         }
+    }
+    // **批次 2.3** 的三条判据：每种写法都必须在**这条真实的仓库**上找到东西。
+    //
+    // 与上面那三条同一条纪律（`search --expect-hit` 的教训）：一个「0 命中」的
+    // 查询跑得再快也没有意义 —— 而它恰恰是「链式查询没接上」最可能的形态。
+    //
+    // # 一个例外，而且它必须被**明说**
+    //
+    // `.pdc-tmp/repo200k` 是 2.1 造的 20 万**空**文件（它测的是「名字匹配」，
+    // 内容本来就是空的）。在那样的仓库上，`#文本` 与 `@符号` 零命中是**正确的
+    // 答案**，而不是缺陷 —— 判它失败会让这条探针在那个仓库上永远红，于是
+    // 那个红会被读成噪音（而噪音比没有断言更糟）。
+    //
+    // 判据因此分成两半：`file_line` 永远要有命中（它只看名字）；`#`/`@`
+    // 只在「真的读到了内容」时才要求命中。
+    //
+    // # 为什么判据是「读了字节」而不是「打开了文件」
+    //
+    // `.pdc-tmp/repo200k` 是 20 万个**空文件**：`open` 成功、`files_scanned`
+    // 是 2000，但 `bytes_scanned` 是 **0**。在那样的仓库上「零命中」是正确的
+    // 答案（没有内容可命中），判它失败会让这条探针在那个基准仓库上永远红 ——
+    // 而那个红会被读成噪音，噪音比没有断言更糟。
+    if chain.file_line_hit.is_none() {
+        eprintln!(
+            "editor {VERSION}：`文件:行` 在 {root} 里一个文件都没找到（查询 {:?}）",
+            chain.file_line_query
+        );
+        ok = false;
+    }
+    if chain.text_bytes > 0 && chain.text_hits == 0 {
+        eprintln!(
+            "editor {VERSION}：`#文本` 读了 {} 字节却一处都没命中（查询 {:?}）—— \
+             那条查询或那条扫描路径有问题",
+            chain.text_bytes, chain.text_query
+        );
+        ok = false;
+    }
+    if chain.symbol_bytes > 0 && chain.symbol_hits == 0 {
+        eprintln!(
+            "editor {VERSION}：`@符号` 读了 {} 字节却一处都没命中（查询 {:?}，扫了 {} 个源码文件）",
+            chain.symbol_bytes, chain.symbol_query, chain.symbol_files
+        );
+        ok = false;
     }
     if parsed.json {
         let queries: Vec<String> = timings
@@ -514,7 +582,7 @@ fn quickopen_probe(root: &str, parsed: &ParsedArgs) -> ExitCode {
             })
             .collect();
         println!(
-            "{{\"probe\":\"quickopen\",\"root\":\"{}\",\"files\":{},\"dirs_read\":{},\"scan_us\":{},\"scan_io_us\":{},\"scan_us_warm\":{},\"scan_io_us_warm\":{},\"queries\":[{}],\"fs_reads_before\":{},\"ok\":{}}}",
+            "{{\"probe\":\"quickopen\",\"root\":\"{}\",\"files\":{},\"dirs_read\":{},\"scan_us\":{},\"scan_io_us\":{},\"scan_us_warm\":{},\"scan_io_us_warm\":{},\"queries\":[{}],\"fs_reads_before\":{},\"chain\":{},\"ok\":{}}}",
             report::escape(root),
             warm.len(),
             warm.dirs_read(),
@@ -524,6 +592,7 @@ fn quickopen_probe(root: &str, parsed: &ParsedArgs) -> ExitCode {
             warm.io_took().as_micros(),
             queries.join(","),
             fs_reads_before,
+            chain.to_json(),
             ok
         );
     } else {
@@ -546,6 +615,8 @@ fn quickopen_probe(root: &str, parsed: &ParsedArgs) -> ExitCode {
                 t.max.as_micros()
             );
         }
+        // **批次 2.3**：三种链式写法各一行（命中了什么、扫了几个文件）。
+        eprintln!("{}", chain.to_human());
     }
     // 「启动零目录读取」在运行期的那一半：本探针在读之前取到的值必须是 0。
     if fs_reads_before != 0 {
@@ -554,10 +625,249 @@ fn quickopen_probe(root: &str, parsed: &ParsedArgs) -> ExitCode {
         );
         return ExitCode::from(cli::EXIT_FAILURE);
     }
+    // **批次 2.3**：「启动零文件内容读取」在运行期的那一半。
+    //
+    // 与 `fs_reads_before` 互补：那一个证明「没扫目录」，这一个证明「没读文件
+    // **内容**」—— 而后者是 `@` / `#` 才需要的能力。链式查询的扫描在
+    // `chain_probe` **之后**才开始读文件，所以入口值必须是 0。
+    if chain.file_reads_before != 0 {
+        eprintln!(
+            "editor {VERSION}：链式查询读文件之前计数已经是 {} —— 有人在扫描开始前读了文件内容",
+            chain.file_reads_before
+        );
+        return ExitCode::from(cli::EXIT_FAILURE);
+    }
     if !ok {
         return ExitCode::from(cli::EXIT_FAILURE);
     }
     ExitCode::from(cli::EXIT_OK)
+}
+
+/// **批次 2.3** 的三种链式写法在一条真实仓库上的实测结果。
+struct ChainProbe {
+    /// 链式查询**读文件之前**的 `chain::file_reads()`（必须是 0）。
+    file_reads_before: u64,
+    /// 链式查询**读完之后**的 `chain::file_reads()`（它证明了「真的读了」——
+    /// 否则上面那个 0 可能来自「根本没扫」）。
+    file_reads_after: u64,
+
+    /// `文件:行` 用的查询串。
+    file_line_query: String,
+    /// `文件:行` 找到了哪个文件（`None` = 没找到，判失败）。
+    file_line_hit: Option<String>,
+
+    /// `#文本` 用的查询串。
+    text_query: String,
+    /// `#文本` 扫了几个文件。
+    text_files: usize,
+    /// `#文本` 命中了几处。
+    text_hits: usize,
+    /// `#文本` 读了多少字节。
+    text_bytes: u64,
+
+    /// `@符号` 用的查询串。
+    symbol_query: String,
+    /// `@符号` 扫了几个文件。
+    symbol_files: usize,
+    /// `@符号` 命中了几处。
+    symbol_hits: usize,
+    /// `@符号` 读了多少字节（判据用它区分「空仓库」与「扫描坏了」，
+    /// 理由与 `text_bytes` 完全相同）。
+    symbol_bytes: u64,
+}
+
+impl ChainProbe {
+    fn to_json(&self) -> String {
+        format!(
+            "{{\"file_reads_before\":{},\"file_reads_after\":{},\
+             \"file_line\":{{\"q\":\"{}\",\"hit\":{}}},\
+             \"text\":{{\"q\":\"{}\",\"files\":{},\"hits\":{},\"bytes\":{}}},\
+             \"symbol\":{{\"q\":\"{}\",\"files\":{},\"hits\":{},\"bytes\":{}}}}}",
+            self.file_reads_before,
+            self.file_reads_after,
+            report::escape(&self.file_line_query),
+            match self.file_line_hit.as_ref() {
+                Some(p) => format!("\"{}\"", report::escape(p)),
+                None => "null".into(),
+            },
+            report::escape(&self.text_query),
+            self.text_files,
+            self.text_hits,
+            self.text_bytes,
+            report::escape(&self.symbol_query),
+            self.symbol_files,
+            self.symbol_hits,
+            self.symbol_bytes,
+        )
+    }
+
+    fn to_human(&self) -> String {
+        let hit = self
+            .file_line_hit
+            .as_deref()
+            .unwrap_or("（没找到！）");
+        let mut s = String::with_capacity(320);
+        s.push_str(&format!(
+            "  `文件:行` {} → {}（不读文件内容：解析 + 清单查找）\n",
+            self.file_line_query, hit
+        ));
+        // 空仓库（`.pdc-tmp/repo200k` 是 20 万个**空**文件，2.1 造的）：
+        // 零命中是正确答案，但**必须说出来** —— 否则读者会把一个「0」读成
+        // 「这个功能坏了」，或者读成「这个功能试过了、很好」。
+        if self.text_files == 0 && self.symbol_files == 0 {
+            s.push_str(
+                "  `#文本` / `@符号`：这个仓库里没有可读的内容（文件都是空的）—— 未命中是正确答案，\
+                 判据已跳过（换一个真实源码仓库会真的扫）\n",
+            );
+            s.push_str(&format!(
+                "  链式查询读文件计数：入口 {} → 结束 {}（入口必须是 0）",
+                self.file_reads_before, self.file_reads_after
+            ));
+            return s;
+        }
+        s.push_str(&format!(
+            "  `#文本` {}：{} 个文件中命中 {} 处（读了 {} 字节）\n",
+            self.text_query, self.text_files, self.text_hits, self.text_bytes
+        ));
+        s.push_str(&format!(
+            "  `@符号` {}：{} 个文件中命中 {} 处\n",
+            self.symbol_query, self.symbol_files, self.symbol_hits
+        ));
+        s.push_str(&format!(
+            "  链式查询读文件计数：入口 {} → 结束 {}（入口必须是 0）",
+            self.file_reads_before, self.file_reads_after
+        ));
+        s
+    }
+}
+
+/// 在一条已经建好的清单上跑三种链式写法。
+///
+/// # 查询串是怎么挑的
+///
+/// 探针要能在**任意**目录上跑（`--quickopen-probe .pdc-tmp/repo200k` 的
+/// 20 万文件仓库，与本项目自己的源码树），所以查询不能写死成一个具体文件名。
+/// 三条都从**清单本身**推出来：
+///
+/// - `文件:行`：取清单里第一个 `.rs`/`.md` 文件，拼成 `路径:5`；
+/// - `#文本`：搜 `TODO`（几乎任何源码仓库都有）；
+/// - `@符号`：搜 `fn`（Rust 里的函数声明 —— 本项目自己就是 Rust 写的，
+///   而 `repo200k` 里也全是 `.rs`）。
+///
+/// 于是「0 命中」在这个探针上**是一个真问题**（查询挑得对、仓里有东西），
+/// 而不是「查询写错了」。
+fn chain_probe(catalog: &crate::quickopen::Catalog, root: &std::path::Path) -> ChainProbe {
+    let file_reads_before = crate::chain::file_reads();
+    // ① `文件:行`：挑一个真实存在的文件。**这一步不读内容**（只有清单查找）。
+    let mut file_line_query = String::new();
+    let mut file_line_hit = None;
+    for i in 0..catalog.len() {
+        let Some(p) = catalog.path(i) else { continue };
+        if catalog.entry(i).is_some_and(|e| e.is_dir()) {
+            continue;
+        }
+        if std::path::Path::new(p).extension().is_some_and(|e| e == "rs" || e == "md") {
+            file_line_query = format!("{p}:5");
+            if let crate::chain::Query::FileLine { path, line } =
+                crate::chain::parse(&file_line_query)
+            {
+                if let crate::chain::FileLineHit::Found { .. } =
+                    crate::chain::resolve_file(catalog, &path, line)
+                {
+                    file_line_hit = Some(p.to_string());
+                }
+            }
+            break;
+        }
+    }
+    // ② `#文本`：`TODO`。候选是**全部**文件（内容查询不能用文件名过滤 ——
+    //    见 `chain::text_candidates` 的文档）。
+    let text_query = "TODO".to_string();
+    let text_cands = crate::chain::text_candidates(catalog);
+    let text_scan = match projectdocs_core::Pattern::new(
+        text_query.as_bytes(),
+        Default::default(),
+    ) {
+        Ok(pat) => crate::chain::scan_text(
+            crate::chain::Root(root),
+            &text_cands,
+            &pat,
+            &crate::chain::RealTextSource,
+        ),
+        // `TODO` 是一个合法模式（不含元字符），所以这个分支不可达；保留它
+        // 是为了让「模式非法」在类型上有答案，而不是一个 `unwrap`。
+        Err(_) => crate::chain::TextScan::default(),
+    };
+    // ③ `@符号`：从**文件名**推一个真实存在的符号名。
+    //
+    // # 为什么不能写死 `fn` / `update_status`
+    //
+    // `@符号` 的候选来自**文件名相似度**（见 `chain::rank_candidates` 的文档）——
+    // 而 `fn` 这个查询在文件名里几乎不出现（它是关键字，不是名字），于是
+    // 候选为 0、`@fn` 什么也不扫。那**不是**本项坏了，而是「`@` 的候选是
+    // 按文件名挑的」这条设计的直接后果（也是它覆盖率的上界）。
+    //
+    // 所以探针从清单里挑一个真实存在、且**不可能是目录**的路径，用它的
+    // 文件名（去扩展名）当符号查询 —— 那个名字极可能出现在某个文件的声明里
+    // （本项目是 Rust：`app.rs` → `@app` 能命中一堆 `mod app` / `fn app…`）。
+    //
+    // # 挑不到名字时
+    //
+    // 一个只有空文件/古怪扩展名的仓库里，`symbol_query` 会是空串，而
+    // `scan_symbols` 对它返回 0 命中 —— `chain.symbol_bytes == 0` 会让判据
+    // 跳过（见下面那一段的理由），所以那不是一条假红。
+    let (symbol_query, sym_cands) = {
+        let mut name = String::new();
+        // 两遍：先找**源码**扩展名（那些文件里才会有声明），没有再退回任意文件。
+        // 为什么分两遍而不是「随便挑第一个」：`Cargo.toml` 是清单里的常客，
+        // 而 `.toml` 不在 `chain::Lang::of` 认得的集合里 —— 拿 `@Cargo` 当探针
+        // 会得到「扫了 0 个文件」，那是**探针挑错了名字**，不是功能坏了。
+        for pass in 0..2 {
+            for i in 0..catalog.len() {
+                let Some(p) = catalog.path(i) else { continue };
+                if catalog.entry(i).is_some_and(|e| e.is_dir()) {
+                    continue;
+                }
+                if pass == 0 && crate::chain::Lang::of(p) == crate::chain::Lang::Other {
+                    continue;
+                }
+                let stem = std::path::Path::new(p)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("");
+                if stem.len() >= 3 && stem.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                    name = stem.to_string();
+                    break;
+                }
+            }
+            if !name.is_empty() {
+                break;
+            }
+        }
+        let cands = crate::chain::rank_candidates(catalog, &name);
+        (name, cands)
+    };
+    let sym_scan = crate::chain::scan_symbols(
+        crate::chain::Root(root),
+        &sym_cands,
+        &symbol_query,
+        &crate::chain::RealTextSource,
+    );
+    let file_reads_after = crate::chain::file_reads();
+    ChainProbe {
+        file_reads_before,
+        file_reads_after,
+        file_line_query,
+        file_line_hit,
+        text_query,
+        text_files: text_scan.files_scanned,
+        text_hits: text_scan.hits.len(),
+        text_bytes: text_scan.bytes_scanned,
+        symbol_query,
+        symbol_files: sym_scan.files_scanned,
+        symbol_hits: sym_scan.hits.len(),
+        symbol_bytes: sym_scan.bytes_scanned,
+    }
 }
 
 /// **批次 2.1 的验收命令**：在一个目录上跑 5 次「展开一层」，报 min/max/条目数。
@@ -958,6 +1268,15 @@ fn run_with_title(
                 if app::take_quick_ready() {
                     app::note_quick_ready(run.hwnd, &mut run);
                 }
+                // **批次 2.3**：`@符号` / `#文本` 的后台扫描结果。
+                //
+                // 与 `poll_search` 同一条形状（每轮都查一次 —— 后台线程不
+                // `PostMessage` 一个「结果到了」，而是**也**发了一条
+                // `WM_PDC_QUICK_READY`（那条消息的语义是「快速打开有新东西了」）。
+                // 两条路都走得通，而这一条保证「结果到了但消息还没派发」时
+                // 也能在下一轮拿到；`poll_chain` 在没有任务时是一次 `Option::is_none`，
+                // 代价可以忽略。
+                app::poll_chain(run.hwnd, &mut run);
                 // R5：窗口过程把滚动/跳转/输入条动作投进邮箱，真正的读取与重排在这里做。
                 //
                 // 循环到空为止：一次按键可能产生多个动作（例如「输入 3 个数字」
@@ -1260,9 +1579,47 @@ mod tests {
         );
     }
 
+    // ── 批次 2.3：铁律 2 在**链式查询**上的第三条断言 ────────────────────
+    //
+    // 2.1 守「树没被建」，2.2 守「清单没被扫」。2.3 加的是第三种读取：
+    // `@符号` / `#文本` 必须读**文件内容**（那是它们唯一的办法）。那比前两者
+    // 更危险 —— 前两者的读是「目录项」，而这一次是「文件的前 1 MiB」。
+    //
+    // 所以要单独证明一次：启动路径（`open_owned` + 首屏 + 索引）对
+    // `chain::FILE_READS` 的增量是 **0**。
+    //
+    // 它怎么才会红：
+    //   ① 有人在 `run_window` / `open_file_indexed` / `set_content` 里调了
+    //      `chain::parse` **并**顺手读一次文件（比如为了「解析文件是否有符号」）；
+    //   ② 有人在启动路径上起了一个 `ChainJob`（那会立刻读文件）；
+    //   ③ `chain::RealTextSource::read` 之外出现了第二条读文件内容的调用点。
     #[test]
-    fn neither_documents_nor_the_window_carries_a_tree_at_startup() {
-        // 上面那条测的是 `open::open_owned`。这一条测的是**类型层面**的保证：
+    fn the_startup_path_never_reads_file_contents_for_chained_queries() {
+        let file = projectdocs_testutil::TempPath::with_name(
+            "shell/main",
+            "startup-no-chain",
+            b"line1\nline2\nline3\n",
+        );
+        let before = app::chain_fs_reads_for_test();
+        let mut trace = StartupTrace::new(Instant::now());
+        let opened = open::open_owned(file.str(), Default::default(), &mut trace)
+            .map(|(r, _doc)| r);
+        let opened = opened.expect("打开测试文件失败");
+        let after = app::chain_fs_reads_for_test();
+        // ① 打开**真的**发生了（否则下面的 0 是假的 —— 与前两条同一条纪律）。
+        assert!(trace.us_at(TRACE_DOC_READY).is_some(), "打开没有走到 doc_ready");
+        assert_eq!(opened.file_bytes, 18);
+        // ② 而且它**一个文件内容都没为链式查询读过**。
+        assert_eq!(
+            after - before,
+            0,
+            "启动路径为链式查询读了 {} 个文件 —— 违反铁律 2",
+            after - before
+        );
+    }
+
+    #[test]
+    fn neither_documents_nor_the_window_carries_a_tree_at_startup() {        // 上面那条测的是 `open::open_owned`。这一条测的是**类型层面**的保证：
         // `WindowRun::tree` 是 `None`、`sidebar_open` 是 `false`，而 `WindowRun`
         // 由 `run_window` 建 —— 那个函数要真窗口，测试里拿不到。
         //
