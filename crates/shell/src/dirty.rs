@@ -90,7 +90,6 @@ impl DirtyRegion {
     /// 生产路径上由 [`crate::app`] 的 `repaint_status_bar` 直接用矩形实现
     /// （它不需要经过这里），所以本函数目前只被单测使用 —— 保留它是因为
     /// 「三种脏区域」是本模块的核心概念。
-    #[cfg_attr(not(test), allow(dead_code))]
     pub const fn status_only() -> Self {
         Self {
             body: false,

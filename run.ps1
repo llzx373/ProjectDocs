@@ -255,7 +255,7 @@ if ($PSBoundParameters.ContainsKey('Bench') -or $BenchOnly) {
     $lines = New-Object System.Collections.Generic.List[string]
 
     # 要跑哪些（裸 `-Bench` 跑全部；`-BenchOnly open,scroll` 只跑指定的）。
-    $all = @('gen', 'open', 'bw', 'probe', 'tb2', 'scroll', 'edit', 'keystroke', 'startup', 'tier')
+    $all = @('gen', 'open', 'bw', 'probe', 'tb2', 'scroll', 'edit', 'keystroke', 'save', 'startup', 'tier')
     $wanted = if ($BenchOnly) {
         ($BenchOnly -join ',') -split '[,\s]+' | Where-Object { $_ }
     } else {
@@ -277,6 +277,7 @@ if ($PSBoundParameters.ContainsKey('Bench') -or $BenchOnly) {
         scroll  = '连续滚动每帧多久、读多少字节？（滚动不读全文的唯一直接证据）'
         edit    = '编辑成本随片段数还是随文件大小增长？（txn = 生产路径 / raw = 旧路径）'
         keystroke = '一次按键（插入→提交→跟随→重排一屏）多久、读多少字节？与文件大小无关吗？'
+        save    = '保存要多久、峰值额外内存多少、等长档是否真的只写改动字节？（P5 / SPEC §6.3）'
         startup = '真的启动一次 editor，T1（进程内 main → 首帧提交）是多少？'
         tier    = '这个文件被判到哪一档？超长行会不会卡死？'
     }
@@ -354,6 +355,12 @@ if ($PSBoundParameters.ContainsKey('Bench') -or $BenchOnly) {
         # 的证据（P4b 之前 1 GiB 上单次按键实测 237 ms）。
         Invoke-Bench keystroke @('--path', $s8m, '--keys', '300')
         Invoke-Bench keystroke @('--path', $s1g, '--keys', '300')
+    }
+    if ($wanted -contains 'save') {
+        # **两个尺寸**：峰值额外内存必须在 8 MiB 与 1 GiB 上**相同**（约 4.19 MB）——
+        # 那才是「保存的内存与文件大小无关」的证据。等长档的写出字节数必须恒为 1。
+        Invoke-Bench save @('--path', $s8m, '--runs', '7')
+        Invoke-Bench save @('--path', $s1g, '--runs', '7')
     }
     if ($wanted -contains 'tier') {
         if (-not (Test-Path $ll100m)) {

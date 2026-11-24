@@ -478,6 +478,16 @@ struct AppState {
     /// 区域（比如正文区顶部弹一条）：那样要多一种脏区、多一处绘制分支，
     /// 而状态栏本来就是「当前状态」的正确位置 —— 静默无效才是需求禁止的事。
     notice: Option<String>,
+    /// **P5**：保存的进度/结果段（`保存中 42%` / `已保存（…）` / `保存失败：…`）。
+    ///
+    /// 与 `notice` 同一条纪律：它替换状态栏的**描述段**（`describe`），因为状态栏
+    /// 的每个槽位都各管一件事，而「正在保存」是**用户正在等待的状态**，
+    /// 比「UTF-8 · LF」重要（理由与 P4b 的选区段相同）。
+    ///
+    /// 单独一个字段而不是塞进 `notice`：两者可以同时存在（「只读文档」的提示与
+    /// 一次取消的保存），而它们消失的时机不同（提示在下次成功编辑时清、保存在
+    /// 下一次保存时被覆盖）。
+    save_status: Option<String>,
 }
 
 /// `Ctrl+G` 输入条的状态（极简：只收数字，Enter 确认、Esc 取消）。
@@ -625,6 +635,7 @@ impl AppState {
             selection_rows: Vec::new(),
             position_text: None,
             notice: None,
+            save_status: None,
         }
     }
 
@@ -693,6 +704,22 @@ pub struct WindowRun {
     /// `None` = 没有打开文件（或打开失败 / 二进制档），此时按键路径整体不生效。
     /// 它与 `opened.doc` 是**配对**的：有 doc 才有编辑器，编辑时两份一起可变借出。
     pub editing: Option<Editing>,
+    /// **P5**：正在跑的保存任务（`None` = 没有保存在进行）。
+    ///
+    /// `Some` 时主线程每轮消息间隙检查它是否完成，并把进度写进状态栏；
+    /// `Esc` 调 [`SaveJob::cancel`]。完成之后由 [`poll_save`] 取走收口 ——
+    /// **不要在别处 `take()`**，否则「保存完成」这件事会被吞掉（文件写了、界面不知道）。
+    pub save_job: Option<crate::save_worker::SaveJob>,
+    /// **P5**：窗口标题的模板（`ProjectDocs — <路径>`）。
+    ///
+    /// 保存成功后要按「有没有未保存改动」重新拼标题（`*` 前缀），所以得记住原始
+    /// 标题 —— 从 `opened.file_name` 拼回来会丢路径（用户需要看到打开的是哪个文件）。
+    pub title_base: String,
+    /// **P5**：标题栏当前是否显示着 `*`。
+    ///
+    /// 只在**跨过一次变化**时才调 `SetWindowTextW`：拖窗口、滚动、按键都不是
+    /// 「标题变了」，每帧调一次会让 `WM_SETTEXT` 进入热路径（它会走一遍窗口过程）。
+    pub title_dirty_shown: bool,
 }
 
 /// 跑一次完整的窗口启动：建窗 →（映射）→ 显示 → 首帧 → 提交。
@@ -884,6 +911,9 @@ pub fn run_window(
         committed,
         index_timer: timer,
         editing,
+        save_job: None,
+        title_base: title.to_string(),
+        title_dirty_shown: false,
     })
 }
 
@@ -1374,6 +1404,10 @@ pub enum ScrollOp {
         /// 是否是拖动（`WM_MOUSEMOVE` 且左键按着）：拖动只扩选，不改 `anchor`。
         drag: bool,
     },
+    /// **P5**：`Ctrl+S` —— 保存。
+    Save,
+    /// **P5**：`Esc` —— 取消正在进行的保存（没有保存时是 no-op）。
+    CancelSave,
 }
 
 /// 正文区的一个编辑/导航动作（由 `WM_KEYDOWN` 的虚拟键翻译而来）。
@@ -1443,6 +1477,20 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, prompt_open: bool) -> Vec<ScrollOp>
     let sel = if shift { Select::Extend } else { Select::Move };
     let mut out = Vec::with_capacity(1);
 
+    // **P5**：`Esc` —— 有保存在进行时是「取消保存」，否则什么都不做（交给
+    // 输入条那条路处理；那里已经先拦下了 `prompt_open` 的情形）。
+    //
+    // 为什么 `Esc` 只在「真的在保存」时才产生动作：它是最常见的「退出当前模式」键，
+    // 无条件下投一个 `CancelSave` 会让每条消息都多一次匹配，而且语义上
+    // 「没有保存可取消」不该是一次动作。
+    if vk == K::VK_ESCAPE.0 {
+        // 由 `run_op` 判断「有没有保存在进行」；这里只在非 ctrl/shift 时投。
+        if !ctrl && !shift {
+            return vec![ScrollOp::CancelSave];
+        }
+        return Vec::new();
+    }
+
     if ctrl {
         // `Ctrl+Shift+Home/End` 之类按「扩选」处理：先看 `Ctrl` 组，再用 `sel`。
         match vk {
@@ -1455,6 +1503,11 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, prompt_open: bool) -> Vec<ScrollOp>
             v if v == K::VK_V.0 => out.push(ScrollOp::Edit(EditKey::Paste)),
             v if v == K::VK_Z.0 => out.push(ScrollOp::Edit(EditKey::Undo)),
             v if v == K::VK_Y.0 => out.push(ScrollOp::Edit(EditKey::Redo)),
+            // **P5**：`Ctrl+S` 保存。
+            //
+            // `Ctrl+Shift+S`（另存为）**留给 P6** —— 这里刻意**不**接：接一个
+            // 什么都不做的键比不接更糟（用户会以为另存为成功了）。
+            v if v == K::VK_S.0 && !shift => out.push(ScrollOp::Save),
             // `Ctrl+↑/↓`：**视口**首/末（R5 的 Home/End 语义搬到这里）。
             v if v == K::VK_UP.0 => out.push(ScrollOp::Scroll(crate::scroll::ScrollRequest::Page(
                 -crate::scroll::MAX_PAGE_STEP,
@@ -1572,6 +1625,9 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
             clicks,
             drag,
         } => apply_click(hwnd, run, x, y, clicks, drag),
+        // ── P5：保存 ───────────────────────────────────────────────────
+        ScrollOp::Save => start_save(hwnd, run),
+        ScrollOp::CancelSave => cancel_save(hwnd, run),
     }
 }
 
@@ -1736,6 +1792,10 @@ fn apply_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, clicks: u8, drag
 /// 「算出新 `top_line` → 按它重排 → 重绘」。把这三件事写在一处，就不可能出现
 /// 某条路径（比如鼠标）漏掉其中一步。
 fn refollow(hwnd: HWND, run: &mut WindowRun, edit_us: u64) {
+    // **P5**：标题栏的 `*` 跟着脏标记走。放在这里而不是每条编辑路径上：
+    // 所有改文档的动作（打字、删除、撤销、剪切、粘贴）都会走到 `refollow`，
+    // 所以这是**唯一**不会漏的地方（与「坐标换算只有一条链」同一套纪律）。
+    refresh_title(hwnd, run);
     let (w, h) = client_size(hwnd);
     let scale = projectdocs_platform::dpi_scale(hwnd);
     let (char_w, row_h, _) = metrics(hwnd);
@@ -1811,6 +1871,237 @@ fn refollow(hwnd: HWND, run: &mut WindowRun, edit_us: u64) {
     update_status_position(hwnd, run);
     let _ = edit_us;
     invalidate(hwnd, dirty);
+}
+
+// ── P5：保存 ──────────────────────────────────────────────────────────────
+//
+// # 一条路径，四步
+//
+// ```text
+// ① Ctrl+S        → start_save：提交未提交事务 → 起后台保存线程 → 状态栏「保存中」
+// ② 每轮消息间隙   → poll_save：把进度写进状态栏（并只重画状态栏那一条）
+// ③ 完成           → poll_save：成功则收口文档（adopt_saved_file）+ 去标题栏 `*`，
+//                    失败则把原因写进状态栏、文档保持 dirty
+// ④ Esc           → cancel_save：置取消标志（保存线程在下一次块边界停手）
+// ```
+//
+// # 为什么保存走后台线程（取舍写在这里，实现见 `save_worker`）
+//
+// 全量重写 1 GiB 要 0.5–2 秒。在消息循环里同步做它，窗口会连续几百毫秒不处理
+// `WM_PAINT` —— 用户看到的是「窗口无响应」。三个方案与取舍见
+// `crate::save_worker` 的模块文档；结论是**后台线程 + 共享进度状态**：
+// 主线程照常跑消息循环（进度条在动、Esc 能收到），保存线程只碰一份不可变快照。
+
+/// `Ctrl+S`：开始一次保存。
+fn start_save(hwnd: HWND, run: &mut WindowRun) {
+    // 已经有一次保存在跑：**不排队、不打断**，只提示一句。
+    //
+    // 为什么不做「排队等它完成再存一次」：那会引入一个待办队列，而用户连按
+    // 三次 Ctrl+S 的意图几乎总是「我以为第一次没反应」。让它看到「正在保存」
+    // 比让它等更诚实。
+    if run.save_job.is_some() {
+        set_save_status(Some("正在保存…（稍候，或按 Esc 取消）".into()));
+        update_status_position(hwnd, run);
+        invalidate(hwnd, DirtyRegion::status_only());
+        return;
+    }
+    let Some(doc) = run.opened.doc.as_mut() else {
+        // 没有文档（打开失败）：明确说一句，而不是静默无效（需求：不静默失败）。
+        set_save_status(Some("没有可保存的文档".into()));
+        invalidate(hwnd, DirtyRegion::status_only());
+        return;
+    };
+
+    // 保存期间不再允许编辑？—— **允许**。理由是 `save_worker` 的快照语义：
+    // 保存写的是按下 Ctrl+S 那一刻的内容，期间的编辑留在文档里并让它继续保持
+    // dirty（见 `poll_save` 里 `edited_during` 的分支）。这样用户不会被锁住。
+    match crate::save_worker::SaveJob::spawn(doc, projectdocs_core::SaveOptions::new()) {
+        Ok(job) => {
+            let text = crate::save_worker::progress_text(job.percent(), job.strategy());
+            run.save_job = Some(job);
+            set_save_status(Some(text));
+            // 保存中光标照常可用，位置段要重拼。
+            update_status_position(hwnd, run);
+            invalidate(hwnd, DirtyRegion::status_only());
+        }
+        Err(e) => {
+            // 连快照都做不了（只读文档 / 起线程失败）—— 立刻报，别让用户等。
+            set_save_status(Some(crate::save_worker::failed_text(&e)));
+            update_status_position(hwnd, run);
+            invalidate(hwnd, DirtyRegion::status_only());
+        }
+    }
+}
+
+/// `Esc`：取消正在进行的保存。没有保存时什么都不做。
+fn cancel_save(hwnd: HWND, run: &mut WindowRun) {
+    let Some(job) = run.save_job.as_ref() else {
+        // 没有保存在跑：`Esc` 是输入条的取消键，那条路径已经由 `key_ops` 拦下了。
+        // 这里**不能**顺手关掉别的东西（用户按 Esc 不该意外丢掉选区之外的状态）。
+        return;
+    };
+    job.cancel();
+    set_save_status(Some("正在取消保存…".into()));
+    update_status_position(hwnd, run);
+    invalidate(hwnd, DirtyRegion::status_only());
+}
+
+/// 主线程的消息间隙：检查保存是否完成/有多少进度。
+///
+/// 返回 `true` 表示本次真的改变了界面（调用方不必据此再做什么，只是诊断用）。
+///
+/// # 为什么它要每轮都被调
+///
+/// 后台线程只写 `Arc<Mutex<SaveReport>>` 与一个 `AtomicBool`，不会 `PostMessage`
+/// （没有窗口句柄，也不该知道有窗口）。所以进度靠主线程轮询。代价是每轮一次
+/// `Mutex::lock`（无争用，几十纳秒）—— 与索引轮询同一套做法（R4）。
+pub fn poll_save(hwnd: HWND, run: &mut WindowRun) -> bool {
+    let Some(job) = run.save_job.as_ref() else {
+        return false;
+    };
+    if !job.is_done() {
+        // 还在跑：更新百分比（只在**变了**的时候重画，否则每个消息间隙都刷状态栏）。
+        let percent = job.percent();
+        let strategy = job.strategy();
+        let changed = with_cell(|c| {
+            let Some(s) = c.state.as_mut() else {
+                return false;
+            };
+            let text = crate::save_worker::progress_text(percent, strategy);
+            if s.save_status.as_deref() == Some(text.as_str()) {
+                return false;
+            }
+            s.save_status = Some(text);
+            true
+        });
+        if changed {
+            update_status_position(hwnd, run);
+            invalidate(hwnd, DirtyRegion::status_only());
+        }
+        return changed;
+    }
+
+    // 完成：取走任务（`Drop` 会 join，把线程收干净）。
+    let Some(job) = run.save_job.take() else {
+        return false;
+    };
+    let Some(finished) = job.take_finished() else {
+        // 极端情形：`is_done` 为真但槽里没结果（线程 panic 过）。
+        // 不猜，按失败报 —— 用户至少知道「这次保存没成功」。
+        set_save_status(Some("保存失败：保存线程意外退出".into()));
+        update_status_position(hwnd, run);
+        invalidate(hwnd, DirtyRegion::status_only());
+        return true;
+    };
+
+    // 「保存期间有没有继续编辑」必须**在** match 之前算：`match finished.result`
+    // 会把 `finished` 部分 move 掉，之后不能再借它（编译器抓出来的）。
+    //
+    // 快照写出去的是「按下 Ctrl+S 那一刻」的内容。若期间又敲了字，就不能把文档
+    // 重置成「等同于文件」—— 否则那些字会静默消失。
+    let edited_during = run
+        .opened
+        .doc
+        .as_ref()
+        .map(|d| finished.edited_during(d))
+        .unwrap_or(false);
+    let _elapsed_us = finished.elapsed_us;
+
+    match finished.result {
+        Ok(outcome) => {
+            // ── 保存期间用户有没有继续编辑？──────────────────────────────
+            //
+            // 那种情形下：**文件已经写成快照内容**（真实成功），文档保持 dirty
+            // （用户还有未保存的改动）。状态栏要如实说这件事，否则用户会以为
+            // 屏幕上的一切都已经落盘。
+            if edited_during {
+                set_save_status(Some(format!(
+                    "已保存到磁盘（保存期间的新改动仍未保存）"
+                )));
+            } else {
+                if let Some(doc) = run.opened.doc.as_mut() {
+                    // 这一步会清 AddBuffer、重开映射、把片段树换成单片段、记保存点。
+                    // 顺序与理由见 `Document::adopt_saved_file` 的文档。
+                    doc.adopt_saved_file(None);
+                }
+                set_save_status(Some(crate::save_worker::saved_text(&outcome)));
+            }
+            // 标题栏：去掉 `*`。
+            refresh_title(hwnd, run);
+            if edited_during {
+                // 期间有编辑 → 仍然是 dirty（`adopt_saved_file` 没跑，`dirty` 还是 true）。
+                refresh_title(hwnd, run);
+            }
+            if std::env::var("PDC_DEBUG_SAVE").is_ok() {
+                eprintln!(
+                    "debug_save: strategy={} bytes={} chunks={} elapsed={}us replace={} sidecar={} edited_during={edited_during}",
+                    outcome.strategy.name(),
+                    outcome.bytes_written,
+                    outcome.chunks_written,
+                    finished.elapsed_us,
+                    outcome.replace_mode.map(|m| m.name()).unwrap_or("-"),
+                    outcome.sidecar.name(),
+                );
+            }
+            update_status_position(hwnd, run);
+            // 保存成功可能改了行数（整份重写后行数可能变）→ 正文也可能要重排。
+            // P5 只重画状态栏 + 正文：内容没变（用户看到的就是刚保存的内容），
+            // 但**行号槽的宽度**可能因为行数变化而变化（例如从 9999 行变 10000 行）。
+            invalidate(hwnd, DirtyRegion::body_and_status());
+        }
+        Err(e) => {
+            // 失败：**状态栏明确报错，文档保持 dirty**（需求：不静默失败）。
+            set_save_status(Some(crate::save_worker::failed_text(&e)));
+            // 取消是一种「用户主动的失败」，措辞要不同（不说「保存失败」）。
+            if e.is_cancelled() {
+                set_save_status(Some(crate::save_worker::cancelled_text()));
+            }
+            update_status_position(hwnd, run);
+            invalidate(hwnd, DirtyRegion::status_only());
+        }
+    }
+    true
+}
+
+/// 记住一条保存状态（`None` = 清掉）。
+fn set_save_status(text: Option<String>) {
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.save_status = text;
+        }
+    });
+}
+
+/// 按「有没有未保存改动」刷新窗口标题（`*` 前缀）。
+///
+/// # 为什么要一个 `*`（需求原文点名要它）
+///
+/// 状态栏太窄，而且用户经常把它当「次要信息」忽略。标题栏是窗口管理器负责显示的
+/// 唯一位置，`*` 在那里既显眼又符合所有编辑器的惯例。
+///
+/// # 什么时候调
+///
+/// 只在「编辑之后」与「保存之后」。**不是每帧**：`SetWindowTextW` 会走一遍
+/// 窗口过程（`WM_SETTEXT`），放进热路径是白花钱。`title_dirty_shown` 记住
+/// 当前标题的状态，只有真的变了才发消息。
+fn refresh_title(hwnd: HWND, run: &mut WindowRun) {
+    let dirty = run.opened.doc.as_ref().is_some_and(|d| d.is_dirty());
+    if dirty == run.title_dirty_shown {
+        return;
+    }
+    // `* ` 放在**文件名之前**（`ProjectDocs — *a.txt`）还是最前面？
+    //
+    // 选最前面（`* ProjectDocs — a.txt`）：窗口管理器在任务栏缩略图里常把标题
+    // 截成前半段，而 `* ` 是最重要的那一个字符 —— 它必须在最左边。
+    let title = if dirty {
+        format!("* {}", run.title_base)
+    } else {
+        run.title_base.clone()
+    };
+    run.title_dirty_shown = dirty;
+    if let Ok(wide) = projectdocs_platform::set_window_text(hwnd, &title) {
+        let _ = wide;
+    }
 }
 
 /// 打开 `Ctrl+G` 输入条。
@@ -2592,6 +2883,7 @@ fn update_status_position(hwnd: HWND, run: &mut WindowRun) {
     // 是打开时看一眼就够的属性；它在 `render_status_full`（`--startuptime`、
     // 单测）里仍然是完整的。
     let has_selection = ed.editor.has_selection();
+    let save_status = with_cell(|c| c.state.as_ref().and_then(|s| s.save_status.clone()));
     with_cell(|c| {
         let Some(s) = c.state.as_mut() else {
             return;
@@ -2614,6 +2906,16 @@ fn update_status_position(hwnd: HWND, run: &mut WindowRun) {
         };
         if has_selection {
             parts.describe = None;
+        }
+        // **P5**：保存状态优先占用描述槽位（与上面 `notice` 是同一条纪律：
+        // 「用户正在等待的状态」比「UTF-8 · LF」重要）。
+        //
+        // 它排在 `notice` **之后**：一条「只读文档不能编辑」的提示是关于**刚才
+        // 那一按键**的，而保存状态是关于一个更长过程的；先显示前者更符合
+        // 「刚发生的事最重要」。两者都在 `render_status_fitted` 的降级链里
+        // 属于「描述段」，放不下时先丢，不会挤掉文件名/行号/档位。
+        if let Some(save) = &save_status {
+            parts.describe = Some(save.clone());
         }
         s.status = parts.render_with_position(s.total_segment.as_deref(), pos.as_deref());
     });

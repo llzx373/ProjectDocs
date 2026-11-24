@@ -1,8 +1,8 @@
-# 阶段二进度记录（P0–P3）
+# 阶段二进度记录（P0–P5）
 
 > **这份文档是进行中的记录，不是阶段二验收。** 阶段二要交付「编辑与高亮」。
-> 现在**数据层已经能编辑、能撤销**（P2 + P3），但**界面还不能** —— 没有光标、
-> 没有按键路径、没有保存。P4 起才把这些接到屏幕上。
+> 现在**数据层与界面都能编辑、能撤销，也能保存**（P2–P5）；**语法高亮与搜索替换**
+> 还没做，那是 P6 起的部分。
 >
 > 数字采集时间：2026-11-24，本机（Windows 11 x64，Rust stable，`--release`）。
 > 阶段一的完整验收见 [../phase-1/RESULTS.md](../phase-1/RESULTS.md)。
@@ -17,6 +17,9 @@
 | **P1** | `PieceTree` 从 `Vec` + 前缀和换成平衡树 | 编辑要「在任意偏移插入/删除」，`Vec` 版本每次都要重写它之后所有片段的前缀和 |
 | **P2** | `AddBuffer` + `EditTransaction` + `Document::insert/delete/replace` | 数据层真的能改了；事务把整批编辑摊成一次树重建 |
 | **P3** | `UndoStack` + `PieceTree::line_of_offset` + `Document::undo/line_of_offset` | 数据层能撤销；编辑之后能回答「这是第几行」（不依赖全量索引） |
+| **P4a** | 纯插入提交读 0 字节 + 行号缓存换成稀疏锚点 | 让「每键提交」的代价降到「一次树重建」，并把 `line_of_offset` 从 O(全文) 变成 O(一窗) |
+| **P4b** | `caret` + `editor` + `clipboard` + 按键/鼠标路径 | 界面能编辑：光标、选区、键盘、鼠标、视口跟随、剪贴板、撤销全部接通 |
+| **P5** | `core::save`（三档策略 + 原子替换）+ `shell::save_worker`（后台线程） | 改动能写回文件：`Ctrl+S`、进度、取消、`*` 脏标记；等长档只写改动字节 |
 
 **顺序理由**：P0 决定这一阶段能不能做 TDD。P1 必须在 P2 之前（那时片段数还是 1，
 换树是零风险窗口）。P2 必须**带着事务**做，否则每一步都撞 P1 的 O(片段数)。
@@ -438,7 +441,8 @@ pwsh -File research\gui-mode\shot-window.ps1 -File benchdata\sample-cjk.txt `
 
 ### 7.6 没做 / 留给 P5
 
-- **保存**。改动能进内存与撤销栈，但 `Ctrl+S` 与写回文件都还没有。这是 P5 的第一件事。
+- ~~**保存**。改动能进内存与撤销栈，但 `Ctrl+S` 与写回文件都还没有。这是 P5 的第一件事。~~
+  → **P5 已做**，见 §8。
 - **IME**。当前状态：`WM_CHAR` 只收可打印字符，`Enter`/`Esc`/`Backspace` 走
   `WM_KEYDOWN`，所以「不丢字符、不吞字符」这两条最低要求满足；但**没有** `WM_IME_*`
   处理，中文输入法下的候选窗口位置由系统决定（可能盖住光标附近）。真正的 IME
@@ -447,6 +451,213 @@ pwsh -File research\gui-mode\shot-window.ps1 -File benchdata\sample-cjk.txt `
 - **自动换行**。长行现在是横向截断（`DEFAULT_MAX_COLUMNS = 5120`），没有软换行。
 - **Tab 插入与缩进**：`Tab` 键目前不插入制表符（只用方向键/字符/回车/退格）。
 - **选中即拖拽移动文本**、**中键粘贴**、**右键菜单**。
+
 ---
 
-*本文件的每个数字都由 2026-11-24 的一次复跑产生。阶段二未完，P5 起会继续追加。*
+## 8. P5：保存（SPEC §6.3 / FR-2.7 / NFR-2.2）
+
+> 数字采集时间：2026-11-24，本机（Windows 11 x64，Rust stable，`--release`）。
+> 复跑命令见 §8.6。
+
+### 8.1 三档策略与判据
+
+| 档 | 判据 | 做法 | 与文件大小的关系 |
+|---|---|---|---|
+| `in-place` | **文档长度 == 文件长度** 且 **每片 `Original` 的平移量为 0** | 写前日志（可选）+ 原位写，只写改动的那几段 | **无关**（只写改动字节） |
+| `rewrite` | 其余情况（长度变了 / 有平移 / 目标缺失） | 逐段写临时文件 → `FlushFileBuffers` → `ReplaceFileW` 原子替换 | O(n)，有进度、可取消 |
+| `rewrite-cross-volume` | 临时文件与目标不同卷（P6 的另存为才会产生） | 同上，临时文件写在**目标那侧** | O(n) |
+
+**判据为什么要两条（这是被测试抓出来的第一个 bug）**：第一版只比「`Add` 片段长度
+之和 == 被替换的 `Original` 长度之和」，看起来对，但它漏掉了**平移**：
+
+```text
+原文 "abcdefghij"
+  删 [3,4)      → "abcefghij"   长度 9     → 全量重写（长度变了）
+  在 9 处插 'z' → "abcefghijz"  长度 10    → 长度回到原长！
+```
+
+此时片段序列是 `Original(0,3) + Original(4,6) + Add(0,1)`：第二片在**文档**里从 3
+开始，在**文件**里从 4 开始。第一版只比 `piece.offset == 文档游标`，于是判成等长档，
+把文件偏移 4 的那段写到文件偏移 3 —— 结果是 `abce fghij`（前面多一个 `c`）。
+修法：比 `piece.offset == 文件游标`（累计平移量恒为 0）。测试
+`shifted_originals_force_a_rewrite_instead_of_writing_at_the_wrong_offset` 钉住它。
+
+**为什么等长档在随机编辑里几乎走不到（如实记录）**：判据要求「长度相等」，
+而随机序列里插入/删除是常态 —— 一次插入就让文件长度与文档长度永久分叉（直到下一次
+全量保存把文件写大）。所以随机对拍的测试里**全量档是主体**，等长档由
+`long_typing_session_stays_in_place` 用**真实用户的形状**（连续打字 + 偶尔保存）覆盖。
+第一版在随机序列上断言「至少有几次等长档」，实测 **0 次**直接红 —— 那不是实现的错，
+是随机分布与判据的共同结果。**在随机数上断言实现是 flaky 的来源。**
+
+### 8.2 实测数字（`benches/save`）
+
+**1 GiB（`benchdata/s1g.bin`，7 轮 p50）**：
+
+| 模式 | 档位 | 保存耗时 p50 | p-max | 计划字节 | **实际写出字节** | 段数（计划/实际） | 峰值额外内存 |
+|---|---|---|---|---|---|---|---|
+| 等长：中间替换 1 字节 | `in-place` | **249 ms** | 291 ms | 1 | **1** | 1 / 1 | **4.19 MB** |
+| 长度变化：中间插入 1 字节 | `rewrite` | **1.78 s** | 2.45 s | 1,073,741,825 | 1,073,741,825 | 257 / 257 | **4.19 MB** |
+
+**8 MiB（`benchdata/s8m.bin`，7 轮 p50）**：
+
+| 模式 | 档位 | 保存耗时 p50 | 实际写出字节 | 段数 | 峰值额外内存 |
+|---|---|---|---|---|---|
+| 等长替换 1 字节 | `in-place` | **3.0 ms** | **1** | 1 | **4.19 MB** |
+| 插入 1 字节 | `rewrite` | **16.8 ms** | 8,388,609 | 3 | **4.19 MB** |
+
+**三个结论**：
+
+1. **等长档真的只写改动字节**：1 GiB 文件改 1 个字节 → `bytes_written == 1`。
+   三个互相独立的数字（`plan_bytes` / `bytes_written` / `chunks_written`）全部等于 1。
+   这是硬断言，进基准的 `ok`。
+2. **峰值额外内存与文件大小无关**：8 MiB 与 1 GiB 上都是 **4,194,740 字节**
+   （= 一块 `WRITE_CHUNK` 缓冲 + 路径）。150× 的文件大小差，内存差 0。
+3. **等长档的 249 ms 不是读写成本**：它只写 1 个字节，那 249 ms 几乎全是
+   `FlushFileBuffers`（NFR-2.2 要求的落盘）。8 MiB 上同一档是 3.0 ms —— 差 80 倍
+   正是「脏页量」的差，与**要写的字节数**无关（两次都只写 1 个字节）。这是刻意的
+   取舍：宁可慢 200 ms，也不要「保存成功」只是一句没落盘的空话。
+
+### 8.3 1 GiB 全量重写的 1.78 s 花在哪
+
+257 段 × 4 MiB 的 `write` + 一次 `FlushFileBuffers` + `ReplaceFileW`。
+其中 `FlushFileBuffers` 占大头（与 §8.2 的等长档同理：它要等介质确认）。
+
+**取消的粒度** = 一次 4 MiB 的顺序写（约 1 ms）。若改成「每行检查一次」，
+一次 1 GiB 保存要多几百万次原子读（比写本身还贵）；若只在开始检查一次，
+用户按 `Esc` 之后要等整份文件写完才停。
+
+### 8.4 原子性与取消：失败路径的测试清单
+
+| 测试 | 验的是什么 |
+|---|---|
+| `rewrite_failure_keeps_the_original_and_cleans_up` | 目标目录不存在 → 失败、**原文件逐字节不变**、文档保持 dirty、撤销栈不动 |
+| `save_to_an_impossible_path_reports_which_step_failed` | 「父路径是文件」→ 错误消息指出是**哪一步**失败（`创建临时文件`） |
+| `readonly_document_refuses_to_save` | `--readonly` → 拒绝、文件不变、短句是「只读文档不能保存」 |
+| `cancel_midway_keeps_the_target_and_leaves_no_temp_file` | 写了一段后取消 → 目标不变、**无临时文件**、文档 dirty |
+| `cancel_before_the_first_chunk_writes_nothing` | 一开始就取消 → 一个字节都没写 |
+| `in_place_cancel_does_not_corrupt_the_document_length` | 原位档取消 → **文件长度不变**、语法仍合法、文档 dirty |
+| `space_precheck_reports_exactly_how_much_is_missing` | 空间不足 → 报错并说明**还差多少**（`还差 2.0 GiB`）；够用/需要 0 字节时放行 |
+| `save_clears_dirty_and_the_add_buffer_but_keeps_undo` | 保存后 `is_dirty()==false`、`AddBuffer` 清零、**撤销栈保留且可撤销** |
+| `save_preserves_crlf_line_endings` | CRLF 文件保存后**仍是 CRLF**（逐字节验「每个 LF 前都有 CR」） |
+| `save_preserves_line_count_and_content_on_reopen` | 重新打开：长度、行数（2000 行精确）、内容不变 |
+| `save_invalidates_the_old_sidecar` | 旧侧车被删除（下次打开重建） |
+| `snapshot_save_matches_the_document_save` | 后台线程的快照路径与 `Document` 路径**逐字节相同**（三档各一轮） |
+| `random_edits_and_saves_match_a_reference_byte_buffer` | 随机编辑 + 反复保存，与 `Vec<u8>` 参考模型**逐字节对拍** |
+| `rewrite_streams_one_chunk_per_plan_step` | 段数 == `write` 次数、每段 ≤ `WRITE_CHUNK`、段首尾相接覆盖全文 |
+
+**原子性的三步是死的**：写临时文件（**与目标同目录** —— 跨卷 rename 不原子）→
+`FlushFileBuffers` → `ReplaceFileW`（失败时退回 `MoveFileExW(REPLACE_EXISTING｜WRITE_THROUGH)`）。
+少任何一步，「断电不留半成品」就不成立：不 flush 的话，`ReplaceFileW` 之后掉电会留下
+「长度正确、内容为零」的文件 —— 那比「没保存」更糟，因为它看起来成功了。
+
+### 8.5 保存之后：文档与文件必须重新对齐
+
+| 动作 | 为什么必须做 |
+|---|---|
+| `AddBuffer::clear_after_save` | 所有 `Add` 片段即将被换掉，缓冲里再没有活引用 |
+| 重开映射 | 旧映射记的是旧长度/mtime；不重开，下一次 `read_range` 会在 NFR-2.3 校验处报 `FileChanged` —— 保存之后立刻「文件被改过」，说不通 |
+| 片段树换成「单片段指向新文件」 | 不换的话片段平移量不再为 0，**后续每一次保存都退化成全量重写**（测试 `second_save_after_an_insert_uses_in_place_again` 钉它） |
+| `mark_saved` | 记保存点；**撤销栈保留**（用户还能撤销刚保存的编辑） |
+
+**侧车的处置：删除旧侧车（标记失效），不在保存路径上重建。**
+
+- 重建要扫全文（1 GiB ≈ 150–250 ms），而等长档保存可能只有几十微秒 —— 把一次全文
+  扫描塞进去，等于把「改一个字符按 Ctrl+S」变成一次索引重建（P4a 刚消灭的成本）。
+- 代价落在**下次打开**（付一次 150–250 ms，之后又命中侧车）。打开路径本身仍然与
+  文件大小无关（侧车不存在只是退化成后台建索引）。
+- 当前会话**不受影响**：`LineIndex` 留在内存里，它描述的正是刚写出去那份内容。
+
+### 8.6 「不阻塞」的方案与取舍
+
+| 方案 | 代价 | 结论 |
+|---|---|---|
+| 主线程同步保存 | 窗口卡死 0.5–2 s，且期间**无法取消** | ❌ 直接违反 NFR-2.4 |
+| 分块保存 + 消息间隙推进一步 | 取消/进度都在主线程时序里；`read_range` 要 `&mut Document`，主线程必须暂停一切编辑 | ❌ 复杂度高 |
+| **后台线程 + `Arc<Mutex<..>>` 状态** | 要一个进度槽 + 一个 `AtomicBool`；文档字节要在别的线程读 | ✅ 采用 |
+
+后台线程**不持有 `Document`**（那是 UI 线程的）。它拿的是一份快照：`plan` 算出的
+片段序列 + `SegmentReader`（独立映射器）+ `AddBuffer` 的**拷贝**（只追加 ⇒ 拷贝即
+不可变快照，代价 = 自上次保存以来输入的字节数，**不是文件大小**）。
+
+**保存期间继续编辑的语义**：保存写的是「按下 Ctrl+S 那一刻」的内容。若期间又敲了字，
+`poll_save` **不**调 `adopt_saved_file` —— 文件已经写成快照内容（真实成功），文档保持
+dirty，状态栏说「已保存到磁盘（保存期间的新改动仍未保存）」。这比「锁住编辑」友好，
+也比「静默丢字」正确。
+
+### 8.7 读路径零回归（P5 没有把保存的代码放到打开路径上）
+
+| 基准 | 要求 | P5 实测 |
+|---|---|---|
+| `open --runs 10` | 首屏 ~200 µs | **213 µs**（p50；`map_us_p50` 115 µs、`layout_us_p50` 91 µs） |
+| `scroll --runs 30` | 帧 p50 110–160 µs、每帧 **131,072 B** | **119 µs**、**131,072 B** ✅ |
+| `keystroke --keys 300` | `ok:true` | `ok:true`，`key_us_p50` 90 µs、`key_us_max` 166 µs、每键 131,072 B ✅ |
+
+### 8.8 P5 踩过的坑（根因）
+
+1. **平移量判据写成「比文档游标」**（§8.1）。根因：`Original` 片段的 `offset` 是
+   **来源偏移**，只有「文件被切成若干片、中间没插删过」时才等于文档偏移。
+   修法：比**文件游标**（累计平移量）。抓它的测试是
+   `shifted_originals_force_a_rewrite_instead_of_writing_at_the_wrong_offset`。
+2. **写前日志打不开目标文件**：`OpenOptions::new().write(true)` 拿到的句柄在
+   Windows 上**读**会「拒绝访问（os error 5）」。日志要读回被覆盖的原文，
+   必须 `.read(true).write(true)`。测试 `write_ahead_log_records_the_original_bytes`
+   抓的。
+3. **基准把「复制 1 GiB」算进了保存耗时**：等长档报出 2.16 s，比全量档（1.83 s）
+   还慢 —— 显然量错了对象。复制完的文件脏页还没刷下去，原位写的 `FlushFileBuffers`
+   把「刚创建文件的脏页」一起刷了。修法：`prewarm`（顺序读一遍 + `sync_all`）。
+   **顺带又撞一个**：`prewarm` 用只读句柄 `sync_all` → 「拒绝访问」；必须读写。
+4. **并行测试断言了共享目录的状态**：`job_reports_cancellation_…` 扫描整个
+   `.pdc-tmp/shell/save_worker/` 找 `*pdtmp*`，单跑通过、`cargo test` 并行时
+   别的测试的临时文件还在，于是误报。修法：只查**本 fixture 名字**开头的临时文件。
+5. **并行测试断言了外部可变状态**：空间预检测试两次 `free_space()` 后比较两个数字，
+   实测稳定差 4096–8192 字节（别的进程在写盘）。修法：判据拆成
+   `decide_space(target, need, free)`，测试喂数字。
+6. **空等后台线程**：`SaveJob` 的测试直接 `take_finished().unwrap()`，网络线程
+   还没跑完 → 四条一起红。修法：有界轮询（`yield_now`，10 s 上限），复现真实的
+   `poll_save` 时序。
+7. **「插了又原地删掉」判成等长档是错的么？** 不是 —— `apply_ops` 把它规范化回原文，
+   平移量确实为 0，内容与原文逐字节相同。第一版测试的**参考模型**写错了（先是算错
+   下标，再是期望档位）。修法：测试先用 `doc_bytes` 断言「文档 == 参考」，
+   让编辑本身的错误与保存的错误分开。
+
+### 8.9 已知短板 / 未做 / 给 P6 的接口
+
+- **另存为（`Ctrl+Shift+S`）没接**。`core::save::save_to_path(doc, target, …)` 的
+  形状已经留好（它就是 `save` 的实现体，`save` 只是传 `doc.path()`），
+  `SaveStrategy::RewriteCrossVolume` 那一档就是为它准备的。P6 还欠：
+  ① 换编码 / 换行符那一层转换；② `Document::adopt_saved_file(Some(new_path))`
+  的分支（已支持 `Some`）；③ 文件对话框（`GetSaveFileNameW`，**不要**放进启动路径）。
+- **关窗时提示未保存（未保存确认）**：`WM_CLOSE` 现在直接退出。接口是现成的 ——
+  `Document::is_dirty()` 已经准确（含「敲一个字再撤销」自动变干净）。
+- **写前日志默认关**（`SaveOptions::write_ahead_log`）。它救的是「原位写到一半断电」
+  这个几毫秒的窗口，代价是再写一遍改动字节 + 一次落盘。开它只是把那个字段设 `true`。
+- **等长档的 249 ms 是 `FlushFileBuffers`**。想更快只能不做落盘 —— 那就违反 NFR-2.2。
+  另一条路是「只刷改动的那个扇区」（Windows 上需要 `FSCTL_` 级别的操作），
+  属于优化，不属于本阶段。
+- **保存期间继续编辑时，磁盘上的内容比屏幕上的旧**（§8.6）。这是刻意的语义，
+  但如果用户接着关窗，那些改动会丢 —— 那正是 P6 的「未保存确认」要接住的。
+- **侧车在保存后失效、下次打开重建**（§8.5）。不重建是明确的取舍，代价如实记在上面。
+- **没有「自动保存」/「保存全部」**（多文档还没有）。
+
+### 8.10 复跑命令
+
+```powershell
+# 保存基准（1 GiB + 8 MiB）
+.\run.ps1 -BenchOnly save
+# 或直接跑
+cargo run --release -p projectdocs-benches --bin save -- --path benchdata\s1g.bin --runs 7
+cargo run --release -p projectdocs-benches --bin save -- --path benchdata\s8m.bin  --runs 7
+
+# 读路径回归
+cargo run --release -p projectdocs-benches --bin open      -- --path benchdata\s1g.bin --runs 10
+cargo run --release -p projectdocs-benches --bin scroll    -- --path benchdata\s1g.bin --runs 30
+cargo run --release -p projectdocs-benches --bin keystroke -- --path benchdata\s1g.bin --keys 300
+
+# 测试
+cargo test --workspace
+```
+
+---
+
+*本文件的每个数字都由 2026-11-24 的一次复跑产生。阶段二未完（P6 起：另存为、
+未保存确认、语法高亮、搜索替换）。*

@@ -821,6 +821,49 @@ impl Document {
         Ok(())
     }
 
+    /// 撤销栈当前位置（= 保存点比较用的那个量）。
+    ///
+    /// `is_dirty` 的判据是「当前位置 != 保存点」，而 P5 的后台保存要回答另一个问题：
+    /// **保存期间用户有没有继续编辑**。那个判断只能看同一个量（内容比要读全文），
+    /// 所以这里把它公开出来 —— 与 `saved_cursor()` 是一对：
+    ///
+    /// ```text
+    /// is_dirty()  ⟺  undo_cursor() != saved_cursor().unwrap_or(0)
+    /// ```
+    #[inline]
+    pub fn undo_cursor(&self) -> usize {
+        self.undo.cursor()
+    }
+
+    /// 修改缓冲的一份**拷贝**（P5 的后台保存要用它作为不可变快照）。
+    ///
+    /// # 为什么必须是拷贝（`AddBuffer` 的契约正好帮了忙）
+    ///
+    /// 后台保存线程要读 `Add` 片段的字节，但它不能持有 `Document`（那是主线程的）。
+    /// 而 `AddBuffer` 是**只追加**的：已经追加过的字节永不改变（见 `addbuf` 的模块
+    /// 文档）。所以「拷一份出来」得到的是一份永久有效的快照 —— 保存期间用户继续输入
+    /// 只会往原缓冲尾部追加，碰不到这份拷贝。
+    ///
+    /// 代价 = 自上次保存以来输入的字节数（**不是文件大小**）。等长档（改几行字）时
+    /// 它是几十个字节；一次巨型粘贴之后可能是几 MB —— 而那正是它该占的量。
+    ///
+    /// 为什么不用 `Arc` 共享同一块内存：那要 `AddBuffer` 内部改成 `Arc<Vec<u8>>`
+    /// 或者用 `Rc`/`RefCell`（后者不是 `Send`）。一份拷贝在这个量级上更便宜、
+    /// 也更不容易出错。
+    pub fn add_buffer_snapshot(&self) -> Vec<u8> {
+        self.add.snapshot()
+    }
+
+    /// 只读文档吗（`--readonly`）。保存路径要在动手之前问它（P5）。
+    ///
+    /// 单独一个公开方法而不是让调用方读 `options().read_only`：保存路径上
+    /// 「只读就别保存」是一条**语义**，而不是「看看某个选项字段」。将来若只读的
+    /// 来源变多（卷只读、文件只读属性、二进制强制只读），调用点不必改。
+    #[inline]
+    pub fn is_read_only(&self) -> bool {
+        self.options.read_only
+    }
+
     #[inline]
     fn is_empty_insert(&self, bytes: &[u8]) -> bool {
         bytes.is_empty()
@@ -952,6 +995,51 @@ fn read_chunk(map: &mut SegmentedMap, chunk: PieceRef, out: &mut Vec<u8>) -> Res
 }
 
 impl Document {
+    // ── P5：保存之后的状态收口 ────────────────────────────────────────
+
+    /// 保存成功之后调用：文档内容 == `path` 上的文件内容，把状态收回到「干净」。
+    ///
+    /// 一次调用做四件事，**顺序不可换**（见 `save` 模块文档「保存之后」）：
+    ///
+    /// | # | 动作 | 换了顺序会怎样 |
+    /// |---|---|---|
+    /// | ① | 丢弃 `AddBuffer` | 先换片段树的话，树上还引用着缓冲里的区间，丢弃后读出来是空 |
+    /// | ② | 重开映射（同一路径） | 原映射记录的是**旧**的长度/mtime；不重开，下一次 `read_range` 会在 NFR-2.3 的校验处报 `FileChanged` —— 保存之后立刻「文件被改过」，说不通 |
+    /// | ③ | 片段树换成单片段指向新文件 | 不换的话片段平移量不再为 0，**后续每一次保存都退化成全量重写**（判据见 `save::plan`） |
+    /// | ④ | `mark_saved` | 记保存点；撤销栈**保留**（用户还能撤销刚保存的编辑） |
+    ///
+    /// # 为什么参数是 `Option<&Path>`
+    ///
+    /// `None` = 「保存的就是自己那个文件」（`Ctrl+S` 的主路径）：映射按原路径重开。
+    /// `Some(p)` = 另存到了别处（P6 会用）：映射换成 `p`。两个分支都要重开映射，
+    /// 区别只是路径 —— 写成 `Option` 是为了让 P6 接上时不必再改本函数的签名。
+    ///
+    /// # 失败怎么处理
+    ///
+    /// 重开映射理论上可能失败（文件刚被别的程序删掉）。那时**不回滚**：字节已经
+    /// 写出去了，回滚只会让内存状态与磁盘不一致。做法是保留旧映射（旧文件对象仍然
+    /// 有效，NFR-2.3 的语义正好覆盖这种情形），并把片段树换成「单片段指向新文件」——
+    /// 于是后续读取会得到 `FileChanged`（明确报错），而不是静默读到旧内容。
+    pub fn adopt_saved_file(&mut self, path: Option<PathBuf>) {
+        let target = path.unwrap_or_else(|| self.path.clone());
+        self.end_edit();
+        // ① 缓冲整体丢弃：所有 `Add` 片段即将被换掉，缓冲里再没有活引用。
+        self.add.clear_after_save();
+        // ② 重开映射（新长度 / 新 mtime）。
+        if let Ok(map) = SegmentedMap::open_with_window(&target, WINDOW_SIZE, None) {
+            self.map = map;
+        }
+        self.path = target;
+        // ③ 单片段指向新文件：与打开时同一个形状（1 个片段、行数未知、锚点 0）。
+        self.pieces = PieceTree::open_whole(self.map.len());
+        // ④ 保存点 = 当前撤销栈位置。撤销栈**不动** —— 需求要求「保存后仍可撤销」。
+        self.saved_cursor = Some(self.undo.cursor());
+        self.dirty = false;
+        // 输入批次断开：保存是一次明确的「动作边界」，
+        // 「保存前的输入 + 保存后的输入」不该被并成一个撤销单元。
+        self.bump_batch();
+    }
+
     /// 把整个文档顺序读出去（供基准与 R4 的全文扫描使用）。
     ///
     /// **注意**：这违反「打开不读全文」的精神，因此它不在 `open` 路径上，

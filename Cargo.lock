@@ -113,6 +113,7 @@ dependencies = [
  "memmap2",
  "projectdocs-testutil",
  "rayon",
+ "windows",
 ]
 
 [[package]]

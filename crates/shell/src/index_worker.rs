@@ -241,3 +241,17 @@ pub fn grouped(value: u64) -> String {
 pub fn progress_text(percent: u32) -> String {
     format!("≈ 行数计算中 {percent}%")
 }
+
+/// 微秒 → 人读的毫秒（`0.3 ms` / `12 ms` / `1.24 s`）。
+///
+/// 保存的**等长档**常在几十微秒量级（写几个字节），用「0 ms」报会让人以为没做事；
+/// 而**全量档**在 1 GiB 上是秒级。一个函数覆盖三个量级，比每种情形各写一套格式化稳。
+pub fn human_ms(us: u64) -> String {
+    if us >= 1_000_000 {
+        format!("{:.2} s", us as f64 / 1_000_000.0)
+    } else if us >= 10_000 {
+        format!("{} ms", us / 1000)
+    } else {
+        format!("{:.1} ms", us as f64 / 1000.0)
+    }
+}

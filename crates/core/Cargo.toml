@@ -22,6 +22,19 @@ memchr.workspace = true
 # 所以只能是普通依赖。它零依赖、零业务代码，只在 `#[cfg(test)]` 模块里被引用。
 projectdocs-testutil.workspace = true
 
+# **P5：保存路径要的三个系统动作**（可用空间 / 落盘 / 原子替换）。
+#
+# 不能放进 `platform`：那会让 `core → platform → core` 成为 Cargo **包级**环
+# （它允许类型层面的互相引用，不允许包级环）。所以这三件事留在 `core::save::sys`，
+# 用 `#[cfg(windows)]` 只绑 `Win32_Storage_FileSystem` 一个 feature —— 打开路径
+# 一次都不会走到它，NFR-4.1「纯 Rust 依赖栈」对**依赖树**仍然成立（`windows`
+# 早已是 workspace 的依赖，这里只是给 core 开一个 feature，不新增任何 crate）。
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+] }
+
 # `cargo build -p projectdocs-core`（不带 cfg(test)）看不到任何 `projectdocs_testutil::`
 # 引用，于是会报「未使用依赖」。允许它 —— 挪进 dev-dependencies 的话，lib target 里的
 # 单测会直接编译失败（那才是真问题）。

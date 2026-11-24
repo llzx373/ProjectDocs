@@ -13,6 +13,8 @@
 //! - [`addbuf`]：`AddBuffer` —— 追加式修改缓冲，编辑字节的不可变来源（SPEC §5.1）。
 //! - [`edit`]：`EditTransaction` —— 一串编辑攒起来、结束时一次落到树上（SPEC §6.2）。
 //! - [`undo`]：`UndoStack` —— 撤销/重做，**每个已提交事务一个撤销单元**（SPEC FR-2.2）。
+//! - [`save`]：`save` —— **分层保存**（SPEC §6.3）：等长时原位写、长度变化时整份重写
+//!   并原子替换，全程有进度、可取消（FR-2.7 / NFR-2.2）。
 //!
 //! # P3：撤销/重做与编辑后的行号
 //!
@@ -54,6 +56,7 @@ pub mod index;
 pub mod indexfile;
 pub mod map;
 pub mod piece;
+pub mod save;
 pub mod trace;
 pub mod undo;
 
@@ -64,6 +67,10 @@ pub use document::{
 pub use edit::{apply_ops, CommitReport, EditOp, EditTransaction, MAX_OPS_PER_TXN};
 pub use error::CoreError;
 pub use ids::{BufferId, ByteOffset, LineNo};
+pub use save::{
+    human_bytes, plan, save, save_to_path, CancelFlag, SaveError, SaveOptions, SaveOutcome,
+    SavePlan, SaveReport, SaveStrategy, SidecarDisposition, WritePiece, WRITE_CHUNK,
+};
 pub use index::{
     last_lines, Anchor, ChunkResult, IndexBuild, LineEstimate, LineIndex, LineLookup, LinePosition,
     TailWindow, L1_STEP, L2_STEP, QUERY_CHUNK, READ_CHUNK, TAIL_MAX_WINDOWS, TAIL_WINDOW,

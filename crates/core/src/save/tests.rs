@@ -1,0 +1,1277 @@
+//! `save` 模块的验收测试：三档策略、原子性、取消、空间预检、保存后的状态收口。
+//!
+//! # 这些测试的口径只有一条
+//!
+//! **保存后的文件必须与用 `Vec<u8>` 参考模型逐字节相同。** 所有随机编辑类测试都
+//! 维护一份 `Vec<u8>` 同步演化，保存之后调 [`compare_with_reference`] 对拍。
+//!
+//! # 为什么好多测试要对 `plan` / `SaveOutcome` 的**计数**做断言
+//!
+//! 「等长档只写改动字节」这件事从外部看不见（磁盘上的字节数不等于写入的字节数，
+//! 因为写是覆盖而不是追加）。所以判据落在两个可数的量上：
+//!
+//! - `plan.bytes_to_write()` —— 要写多少字节；
+//! - `outcome.chunks_written` —— 真的调用了几次 `write`。
+//!
+//! 两个都是本模块自己报出来的数字，**不是从 I/O 计数器反推的**（那种做法在页缓存
+//! 之下根本量不准）。
+//!
+//! # 临时文件
+//!
+//! 全部落在仓库内的 `.pdc-tmp/core/save/`（`projectdocs_testutil`）：本机的测试
+//! 二进制写仓库外会被拒（见那个模块的文档）。**绝不碰 `benchdata/` 里的任何文件。**
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+
+use projectdocs_testutil::{process_dir, Rng, TempPath};
+
+use super::*;
+use crate::document::OpenOptions;
+
+// ── 脚手架 ────────────────────────────────────────────────────────────────
+
+/// 一个保存测试用的文件：创建时写入初始内容，`Drop` 时删掉自身。
+struct Fixture {
+    path: PathBuf,
+    _guard: Option<TempPath>,
+}
+
+impl Fixture {
+    /// 在 `.pdc-tmp/core/save/` 下建一个带内容的文件。
+    fn new(name: &str, bytes: &[u8]) -> Self {
+        let dir = process_dir("core/save");
+        let path = dir.join(format!("{name}-{}.txt", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        Self { path, _guard: None }
+    }
+
+    /// 只要一个路径（不建文件）—— 给「目标还不存在」这类测试用。
+    ///
+    /// 目前没有调用点（`in_place_on_a_missing_target_*` 用的是 `Fixture::new`
+    /// 再删文件），保留它是因为「拿一个一定不存在的路径」会在 P6 的另存为测试里
+    /// 立刻用到，而那时再来想「怎么造一个不存在的路径」是重复劳动。
+    #[allow(dead_code)]
+    fn absent(name: &str) -> Self {
+        let t = TempPath::missing("core/save", name);
+        let path = t.path().to_path_buf();
+        Self {
+            path,
+            _guard: Some(t),
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn open(&self) -> Document {
+        Document::open(self.path()).unwrap()
+    }
+
+    fn open_readonly(&self) -> Document {
+        Document::open_with(self.path(), OpenOptions::new().read_only(true), None).unwrap()
+    }
+
+    fn bytes(&self) -> Vec<u8> {
+        std::fs::read(&self.path).unwrap()
+    }
+
+    /// 同目录下有没有残留的临时文件 / 写前日志。
+    fn leftovers(&self) -> Vec<PathBuf> {
+        let dir = self.path.parent().unwrap();
+        let stem = self.path.file_name().unwrap().to_string_lossy().into_owned();
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                let n = p.file_name().unwrap().to_string_lossy().into_owned();
+                n.starts_with(&format!("{stem}.pdtmp")) || n.starts_with(&format!("{stem}.{WAL_EXT}"))
+            })
+            .collect()
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// 不取消、不关心进度的保存。
+fn save_plain(doc: &mut Document) -> Result<SaveOutcome, SaveError> {
+    let cancel = AtomicBool::new(false);
+    let mut progress = |_: &SaveReport| {};
+    save(doc, SaveOptions::new(), &cancel, &mut progress)
+}
+
+/// 带进度收集的保存（返回每一次回调的快照）。
+fn save_with_progress(doc: &mut Document) -> (Result<SaveOutcome, SaveError>, Vec<SaveReport>) {
+    let cancel = AtomicBool::new(false);
+    let mut seen: Vec<SaveReport> = Vec::new();
+    let mut progress = |r: &SaveReport| seen.push(*r);
+    let out = save(doc, SaveOptions::new(), &cancel, &mut progress);
+    (out, seen)
+}
+
+/// 把文档的全部内容读出来（测试里的"当前内容"）。
+fn doc_bytes(doc: &mut Document) -> Vec<u8> {
+    let len = doc.committed_len();
+    doc.read_range(0, u32::try_from(len).unwrap_or(u32::MAX))
+        .unwrap()
+}
+
+// ── ① 等长原位写 ──────────────────────────────────────────────────────────
+
+#[test]
+fn in_place_overwrites_one_byte_and_reports_one_byte() {
+    // 需求原文：「改动一个字节 → 只写 1 字节」。
+    let mut data = Vec::new();
+    for i in 0..1000u32 {
+        data.extend_from_slice(format!("line {i:04}\n").as_bytes());
+    }
+    let f = Fixture::new("inplace-1b", &data);
+    let mut doc = f.open();
+
+    // 改掉一个字节：把 "line 0000" 的 'l' 换成 'L'。
+    doc.replace(0, 1, b"L").unwrap();
+    doc.end_edit();
+
+    let plan = plan(&doc, doc.committed_len());
+    assert_eq!(plan.strategy, SaveStrategy::InPlace, "等长替换必须走原位写");
+    assert_eq!(plan.bytes_to_write(), 1, "只该写改动的 1 个字节");
+    assert_eq!(plan.chunk_count(), 1);
+
+    let out = save_plain(&mut doc).unwrap();
+    assert_eq!(out.strategy, SaveStrategy::InPlace);
+    assert_eq!(out.strategy.name(), "in-place");
+    assert_eq!(out.bytes_written, 1, "实际写出的字节数必须是 1");
+    assert_eq!(out.chunks_written, 1);
+    assert_eq!(out.replace_mode, None, "原位写不做替换");
+    assert_eq!(out.len_delta, 0);
+    assert_eq!(out.doc_len, out.file_len);
+
+    let mut expected = data.clone();
+    expected[0] = b'L';
+    compare_with_reference(f.path(), &expected).unwrap();
+    assert!(f.leftovers().is_empty(), "不留临时文件：{:?}", f.leftovers());
+}
+
+#[test]
+fn in_place_handles_several_disjoint_edits() {
+    let data = vec![b'.'; 4096];
+    let f = Fixture::new("inplace-multi", &data);
+    let mut doc = f.open();
+
+    // 三处互不相邻的等长替换。
+    doc.replace(10, 12, b"AB").unwrap();
+    doc.end_edit();
+    doc.replace(100, 101, b"X").unwrap();
+    doc.end_edit();
+    doc.replace(4000, 4004, b"WXYZ").unwrap();
+    doc.end_edit();
+
+    let plan = plan(&doc, doc.committed_len());
+    assert_eq!(plan.strategy, SaveStrategy::InPlace);
+    // 三处改动可能被片段规范化合并成若干段，但**总字节数**必须是 2+1+4 = 7。
+    assert_eq!(plan.bytes_to_write(), 7);
+
+    let out = save_plain(&mut doc).unwrap();
+    assert_eq!(out.bytes_written, 7);
+
+    let mut expected = data.clone();
+    expected[10..12].copy_from_slice(b"AB");
+    expected[100] = b'X';
+    expected[4000..4004].copy_from_slice(b"WXYZ");
+    compare_with_reference(f.path(), &expected).unwrap();
+}
+
+#[test]
+fn in_place_is_used_for_a_large_file_too() {
+    // 「与文件大小无关」的形式化：8 MB 的文件改 3 个字节，仍然只写 3 个字节。
+    let data = vec![b'a'; 8 * 1024 * 1024];
+    let f = Fixture::new("inplace-big", &data);
+    let mut doc = f.open();
+    doc.replace(4_000_000, 4_000_003, b"XYZ").unwrap();
+    doc.end_edit();
+
+    let plan = plan(&doc, doc.committed_len());
+    assert_eq!(plan.strategy, SaveStrategy::InPlace);
+    assert_eq!(plan.bytes_to_write(), 3, "8 MiB 文件上也只写 3 个字节");
+
+    let out = save_plain(&mut doc).unwrap();
+    assert_eq!(out.bytes_written, 3);
+
+    let mut expected = data;
+    expected[4_000_000..4_000_003].copy_from_slice(b"XYZ");
+    compare_with_reference(f.path(), &expected).unwrap();
+}
+
+#[test]
+fn in_place_requires_unchanged_translation() {
+    // 走一次「长度变过、又回到原长」的历史，然后判档。
+    //
+    // # 为什么是「插入 + 删除**别处**」而不是「插入后原地删掉」
+    //
+    // 后者（在 1 处插 "XY"、再删 [1,3)）在撤销语义上是一次**编辑**，`apply_ops`
+    // 会把它规范化回原文（`Original[0..1] + Original[1..10]` 合并成一片）——
+    // 于是「平移量」确实是 0，判成等长档是**正确**的。测那条会得到 InPlace，
+    // 而它不是要验的情形。
+    //
+    // 真正危险的历史是「原文字节整体右移」：在文件中段插 2 字节、再删掉**另两处**
+    // 各 1 字节。净变化 0，但末尾那一截 `Original` 的文件偏移比它在文档里的偏移
+    // 小 2 —— 那是我在模块文档里写的「平移不为 0」的精确形态。
+    let data = b"abcdefghij".to_vec();
+    let f = Fixture::new("translate", &data);
+    let mut doc = f.open();
+    doc.insert(4, b"XY").unwrap();
+    doc.end_edit();
+    doc.delete(0, 1).unwrap();
+    doc.end_edit();
+    doc.delete(5, 6).unwrap();
+    doc.end_edit();
+    assert_eq!(doc.committed_len(), data.len() as u64, "长度回到了原长");
+
+    let plan = plan(&doc, doc.committed_len());
+    assert_eq!(
+        plan.strategy,
+        SaveStrategy::Rewrite,
+        "有平移时不能走原位写（否则会写到错的位置）"
+    );
+
+    // 逐步推（每一步都拿 `doc_bytes` 的实测结果核对过）：
+    //   "abcdefghij"           10
+    //   在 4 处插 "XY"          → "abcdXYefghij"     12
+    //   删 [0,1)                → "bcdXYefghij"      11   ← 注意长度是 11，不是 10
+    //   删 [5,6)                → 下标 5 是 'e' → "bcdXYfghij"   10
+    let expected = b"bcdXYfghij".to_vec();
+    // 文档本身的内容必须已经是这个（保存不该改变内容）。
+    assert_eq!(
+        doc_bytes(&mut doc),
+        expected,
+        "文档内容与参考模型不符（测试的模型写错了）"
+    );
+    save_plain(&mut doc).unwrap();
+    compare_with_reference(f.path(), &expected).unwrap();
+}
+
+#[test]
+fn shifted_originals_force_a_rewrite_instead_of_writing_at_the_wrong_offset() {
+    // 等长档判据里那条「平移量为 0」的**直接反例**（这条测试是修 bug 时加的）：
+    //
+    // ```text
+    // 原文 "abcdefghij"
+    //   删 [3,4)      → "abcefghij"   长度 9      → 全量重写（长度变了）
+    //   在 9 处插 'z' → "abcefghijz"  长度 10     → 长度回到原长！
+    // ```
+    //
+    // 此时文档里是 `Original[0..3] + Original[4..10] + Add[0..1]`：
+    // 第一片 `Original(0,3)` 的文件偏移等于文档偏移（0），
+    // 第二片 `Original(4,6)` 在文档里从 3 开始，可它在**文件里**从 4 开始 ——
+    // 「累计差」是 1，而总长度恰好相等。第一版只比 `piece.offset == 文档游标`，
+    // 于是判成等长档：它会把文件偏移 4 的那一段写到文件偏移 3，
+    // 结果是 `abce fghij`（前面多一个 `c`）—— 被这里的对拍抓出来的。
+    let data = b"abcdefghij".to_vec();
+    let f = Fixture::new("shifted", &data);
+    let mut doc = f.open();
+    doc.delete(3, 4).unwrap();
+    doc.end_edit();
+    doc.insert(9, b"z").unwrap();
+    doc.end_edit();
+    assert_eq!(doc.committed_len(), data.len() as u64, "长度回到了原长");
+    assert_eq!(doc_bytes(&mut doc), b"abcefghijz");
+
+    let plan = plan(&doc, data.len() as u64);
+    assert_eq!(
+        plan.strategy,
+        SaveStrategy::Rewrite,
+        "平移不为 0 时必须整份重写（原位写会写到错的位置）"
+    );
+
+    save_plain(&mut doc).unwrap();
+    compare_with_reference(f.path(), b"abcefghijz").unwrap();
+}
+
+#[test]
+fn in_place_is_allowed_when_an_insert_was_exactly_undone() {
+    // 反向验证上面那条：**插了又原地删掉**之后，片段可以被规范化回原文，
+    // 于是判成等长档是正确且更快的（内容确实与原文逐字节相同）。
+    let data = b"abcdefghij".to_vec();
+    let f = Fixture::new("undo-insert", &data);
+    let mut doc = f.open();
+    doc.insert(1, b"XY").unwrap();
+    doc.end_edit();
+    doc.delete(1, 3).unwrap();
+    doc.end_edit();
+    let plan = plan(&doc, data.len() as u64);
+    assert_eq!(plan.strategy, SaveStrategy::InPlace);
+    assert_eq!(plan.bytes_to_write(), 0, "内容与原文相同 → 没有字节要写");
+    save_plain(&mut doc).unwrap();
+    compare_with_reference(f.path(), &data).unwrap();
+}
+
+#[test]
+fn second_save_after_an_insert_uses_in_place_again() {
+    // 「保存一次之后，后续保存不能全退化成 O(n)」—— 那正是 `adopt_saved_file`
+    // 换片段树的理由。这里断言第三档判定在第二次保存时仍然成立。
+    let f = Fixture::new("adopt", b"0123456789");
+    let mut doc = f.open();
+
+    doc.replace(5, 6, b"5").unwrap();
+    doc.end_edit();
+    assert_eq!(plan(&doc, 10).strategy, SaveStrategy::InPlace);
+    save_plain(&mut doc).unwrap();
+
+    // 保存之后再改一个字节：仍然必须是等长档。
+    doc.replace(1, 2, b"1").unwrap();
+    doc.end_edit();
+    let plan = plan(&doc, 10);
+    assert_eq!(
+        plan.strategy,
+        SaveStrategy::InPlace,
+        "保存后文档必须重新变成单片段指向新文件，否则等长档永远用不上"
+    );
+    assert_eq!(plan.bytes_to_write(), 1);
+    let out = save_plain(&mut doc).unwrap();
+    assert_eq!(out.bytes_written, 1);
+    compare_with_reference(f.path(), b"0123456789").unwrap();
+}
+
+// ── ② 长度变化 → 全量重写 ────────────────────────────────────────────────
+
+#[test]
+fn insert_switches_to_rewrite_and_matches_the_reference() {
+    let data = b"hello world\n".to_vec();
+    let f = Fixture::new("rewrite-insert", &data);
+    let mut doc = f.open();
+    doc.insert(5, b", cruel").unwrap();
+    doc.end_edit();
+
+    let plan = plan(&doc, data.len() as u64);
+    assert_eq!(plan.strategy, SaveStrategy::Rewrite);
+    assert_eq!(plan.strategy.name(), "rewrite");
+    assert_eq!(plan.bytes_to_write(), doc.committed_len(), "全量重写要写整份");
+
+    let out = save_plain(&mut doc).unwrap();
+    assert_eq!(out.strategy, SaveStrategy::Rewrite);
+    assert_eq!(out.len_delta, 7);
+    assert!(out.replace_mode.is_some(), "全量重写必须走原子替换");
+    assert_eq!(out.chunks_written, plan.chunk_count(), "按段写：段数 == write 次数");
+    compare_with_reference(f.path(), b"hello, cruel world\n").unwrap();
+    assert!(f.leftovers().is_empty(), "{:?}", f.leftovers());
+}
+
+#[test]
+fn delete_switches_to_rewrite_and_matches_the_reference() {
+    let data = b"aaa bbb ccc ddd\n".to_vec();
+    let f = Fixture::new("rewrite-delete", &data);
+    let mut doc = f.open();
+    doc.delete(4, 8).unwrap();
+    doc.end_edit();
+
+    assert_eq!(plan(&doc, data.len() as u64).strategy, SaveStrategy::Rewrite);
+    let out = save_plain(&mut doc).unwrap();
+    assert_eq!(out.len_delta, -4);
+    compare_with_reference(f.path(), b"aaa ccc ddd\n").unwrap();
+}
+
+#[test]
+fn rewrite_to_an_empty_document_produces_an_empty_file() {
+    let f = Fixture::new("to-empty", b"everything goes away");
+    let mut doc = f.open();
+    let len = doc.committed_len();
+    doc.delete(0, len).unwrap();
+    doc.end_edit();
+
+    let out = save_plain(&mut doc).unwrap();
+    assert_eq!(out.doc_len, 0);
+    assert_eq!(out.file_len, 0);
+    compare_with_reference(f.path(), b"").unwrap();
+}
+
+#[test]
+fn random_edits_and_saves_match_a_reference_byte_buffer() {
+    // **本模块最重要的那条测试**：随机编辑 + 随机保存，逐字节与 `Vec<u8>` 对拍。
+    //
+    // # 为什么它几乎总走全量档（这是实测出来的结论，不是遗憾）
+    //
+    // 等长档的判据是「文档长度 == 文件长度」**且**「每一片 `Original` 的平移量 == 0」。
+    // 随机编辑里插入/删除是常态，而**一次插入就让文件长度与文档长度永久分叉**
+    // （直到下一次保存把文件写大）。所以第一版断言「至少有几次等长档」实测是 **0**。
+    //
+    // 更关键的是：即使长度碰巧相等，平移量也几乎不可能为 0（见下面那个
+    // `PROBE` 记录在案的实测片段序列）。所以这条测试的职责是**兜住全量档的正确性**
+    // —— 那才是「大多数保存」的真实形状。等长档由 `in_place_*` 那一组测试专门覆盖，
+    // 其中 `long_typing_session_stays_in_place` 用**真实用户的形状**（连续打字 + 偶尔
+    // 保存）钉住「它确实会被走到、也确实只写改动字节」。
+    let mut rng = Rng::new(0x5EED_5A7E);
+    let mut data: Vec<u8> = (0..4096u32).map(|i| b'a' + (i % 26) as u8).collect();
+    let f = Fixture::new("random", &data);
+    let mut doc = f.open();
+
+    let alphabet = b"abcdefghijklmnopqrstuvwxyz \n";
+    let mut saves = 0;
+    let mut rewrite = 0;
+    let mut in_place = 0;
+    // 起点：一次「无改动的保存」把保存点对齐到打开时的内容。
+    save_plain(&mut doc).unwrap();
+
+    for step in 0..180 {
+        let len = data.len() as u64;
+        match rng.below(4) {
+            // 等长替换
+            0 | 1 if len > 0 => {
+                let at = rng.below(len);
+                let n = (rng.below(4) + 1).min(len - at);
+                let bytes: Vec<u8> = (0..n)
+                    .map(|_| alphabet[rng.below(alphabet.len() as u64) as usize])
+                    .collect();
+                doc.replace(at, at + n, &bytes).unwrap();
+                data[at as usize..(at + n) as usize].copy_from_slice(&bytes);
+            }
+            // 插入
+            2 => {
+                let at = rng.below(len + 1);
+                let n = rng.below(6) + 1;
+                let bytes: Vec<u8> = (0..n)
+                    .map(|_| alphabet[rng.below(alphabet.len() as u64) as usize])
+                    .collect();
+                doc.insert(at, &bytes).unwrap();
+                data.splice(at as usize..at as usize, bytes);
+            }
+            // 删除
+            _ if len > 1 => {
+                let at = rng.below(len - 1);
+                let n = (rng.below(5) + 1).min(len - at);
+                doc.delete(at, at + n).unwrap();
+                data.drain(at as usize..(at + n) as usize);
+            }
+            _ => {}
+        }
+        doc.end_edit();
+
+        // 每 9 步保存一次 —— 让「保存后再编辑」这条路径被反复走过。
+        if step % 9 == 8 {
+            let file_len = std::fs::metadata(f.path()).unwrap().len();
+            let plan = plan(&doc, file_len);
+            let out = save_plain(&mut doc).unwrap_or_else(|e| panic!("第 {step} 步保存失败：{e}"));
+            saves += 1;
+            match out.strategy {
+                SaveStrategy::InPlace => in_place += 1,
+                _ => rewrite += 1,
+            }
+            // 判档与执行必须用同一档，且**写出的字节数**等于计划里的数字。
+            assert_eq!(plan.strategy, out.strategy, "第 {step} 步：计划与执行必须用同一档");
+            assert_eq!(
+                plan.bytes_to_write(),
+                out.bytes_written,
+                "第 {step} 步：实际写出字节数必须等于计划"
+            );
+            assert_eq!(
+                plan.chunk_count(),
+                out.chunks_written,
+                "第 {step} 步：按段写 —— 段数必须等于 write 次数"
+            );
+            compare_with_reference(f.path(), &data)
+                .unwrap_or_else(|e| panic!("第 {step} 步保存后对拍失败：{e}"));
+            assert!(!doc.is_dirty(), "第 {step} 步保存后应当是干净的");
+            assert!(f.leftovers().is_empty(), "残留：{:?}", f.leftovers());
+        }
+    }
+    assert!(saves >= 18, "至少要保存 {saves} 次");
+    assert_eq!(saves, in_place + rewrite);
+    // 这条序列里全量档是主体（理由见上）。断言它**不是**偶然：否则说明判据
+    // 太严，连明显要重写的情形都在报警。
+    assert!(
+        rewrite >= saves / 2,
+        "随机序列里应当以全量档为主（实际 {rewrite}/{saves}）"
+    );
+}
+
+#[test]
+fn long_typing_session_stays_in_place() {
+    // **等长档的真实形状**：打开文件、改几处字、Ctrl+S、再改几处、再 Ctrl+S。
+    //
+    // 这是绝大多数会话的实际样子（SPEC §1.4「配置/脚本小修：改一行就走」），
+    // 也是 SPEC §6.3 那张表第一行的适用场景。断言：每一次保存都是 `InPlace`，
+    // 且每次只写「这次改动的字节数」。
+    let mut data = Vec::new();
+    for i in 0..2000u32 {
+        data.extend_from_slice(format!("config key{i} = value\n").as_bytes());
+    }
+    let f = Fixture::new("typing", &data);
+    let mut doc = f.open();
+    save_plain(&mut doc).unwrap(); // 与文件对齐
+
+    // 每轮：改 3 处等长替换，然后保存。循环 5 轮。
+    for round in 0..5u32 {
+        let mut changed = 0u64;
+        for k in 0..3u32 {
+            // 三个互不相邻的位置。
+            let at = 100 + round as u64 * 1000 + k as u64 * 7;
+            doc.replace(at, at + 1, b"X").unwrap();
+            data[at as usize] = b'X';
+            changed += 1;
+            doc.end_edit();
+        }
+        let out = save_plain(&mut doc).unwrap();
+        assert_eq!(
+            out.strategy,
+            SaveStrategy::InPlace,
+            "第 {round} 轮：连续打字场景必须走等长档"
+        );
+        assert_eq!(
+            out.bytes_written, changed,
+            "第 {round} 轮：只该写这次改动的字节数（不是整份文件）"
+        );
+        compare_with_reference(f.path(), &data).unwrap();
+    }
+}
+
+// ── ③ 原子性 ──────────────────────────────────────────────────────────────
+
+#[test]
+fn rewrite_failure_keeps_the_original_and_cleans_up() {
+    // 让替换必然失败：临时文件被「另一个进程」删掉。
+    //
+    // 用 `SaveOptions::default()` 走正常路径拿不到这种失败，所以这里直接对着
+    // 一个**父目录不存在**的目标保存 —— `File::create(临时文件)` 会失败，
+    // 那一支的错误处理必须保证「目标不变、无残留」。
+    let f = Fixture::new("atomic-fail", b"ORIGINAL CONTENT");
+    let mut doc = f.open();
+    doc.insert(0, b"NEW ").unwrap();
+    doc.end_edit();
+
+    // 目标父目录在打开的文档之外被删掉，模拟「目录不可写 / 目标消失」。
+    //
+    // 注意：不能真的删掉 f 的目录（测试并行跑、同目录还有别的文件），
+    // 所以这里换一个不存在的目标路径 —— `save_to_path` 的语义就是「写到这个路径」。
+    let gone_dir = process_dir("core/save").join("no-such-dir");
+    let gone = gone_dir.join("target.txt");
+    let cancel = AtomicBool::new(false);
+    let mut progress = |_: &SaveReport| {};
+    let err = save_to_path(&mut doc, &gone, SaveOptions::new(), &cancel, &mut progress)
+        .expect_err("目标目录不存在时必须失败");
+    match &err {
+        SaveError::Io { step, .. } => assert_eq!(*step, "创建临时文件", "{err}"),
+        other => panic!("期望 Io，实得 {other:?}"),
+    }
+
+    // 原位写路径的失败也验一遍：**目标内容一个字节都没变**。
+    compare_with_reference(f.path(), b"ORIGINAL CONTENT").unwrap();
+    // 文档状态不变：仍然 dirty，撤销栈还在。
+    assert!(doc.is_dirty(), "保存失败后文档必须保持 dirty");
+    assert!(doc.can_undo(), "失败不该动撤销栈");
+    assert_eq!(
+        doc.committed_len(),
+        20,
+        "文档内存里的内容没变（\"ORIGINAL CONTENT\" 16 字节 + 插入的 \"NEW \" 4 字节）"
+    );
+    assert_eq!(doc_bytes(&mut doc), b"NEW ORIGINAL CONTENT");
+}
+
+#[test]
+fn save_to_an_impossible_path_reports_which_step_failed() {
+    // 权限 / 路径不存在的错误路径要有可读消息，且**指出是哪一步**。
+    //
+    // 构造「父亲是文件」的路径：`File::create(临时文件)` 必然失败，
+    // 而这是跨平台都能造出来的不可写情形（比改权限位稳定）。
+    let f = Fixture::new("impossible", b"0123456789");
+    let mut doc = f.open();
+    doc.replace(3, 4, &[b'3']).unwrap();
+    doc.end_edit();
+
+    let blocker = process_dir("core/save").join(format!("blocker-{}.txt", std::process::id()));
+    std::fs::write(&blocker, b"i am a file, not a directory").unwrap();
+    let impossible = blocker.join("child.txt");
+    let cancel = AtomicBool::new(false);
+    let mut progress = |_: &SaveReport| {};
+    let err = save_to_path(&mut doc, &impossible, SaveOptions::new(), &cancel, &mut progress)
+        .expect_err("父路径是文件时必须失败");
+    assert!(err.to_string().contains("创建临时文件"), "{err}");
+    assert!(err.short().contains("创建临时文件失败"), "{}", err.short());
+    let _ = std::fs::remove_file(&blocker);
+
+    // 目标文件仍然完好、文档仍然 dirty —— 需求真正要求的就是这两件事。
+    compare_with_reference(f.path(), b"0123456789").unwrap();
+    assert!(doc.is_dirty());
+}
+
+#[test]
+fn in_place_on_a_missing_target_lets_the_rewrite_recreate_it() {
+    // 目标被删掉之后保存：档位判定按「文件长度 0 != 文档长度」退回全量重写，
+    // 于是保存**成功**并把文件重新建出来。这是对的（保存的语义就是让文件存在）。
+    //
+    // 这条测试写在这里是为了钉住「原位档的前提是文件存在」这一点 ——
+    // 否则将来有人把 `file_len` 的缺失当成 0 之外的值，原位写会在一个不存在的
+    // 文件上 seek，行为就变成平台相关的了。
+    let f = Fixture::new("recreate", b"0123456789");
+    let mut doc = f.open();
+    doc.replace(3, 4, &[b'3']).unwrap();
+    doc.end_edit();
+    std::fs::remove_file(f.path()).unwrap();
+
+    let out = save_plain(&mut doc).expect("目标缺失时应当用全量重写重建它");
+    assert_eq!(out.strategy, SaveStrategy::Rewrite);
+    compare_with_reference(f.path(), b"0123456789").unwrap();
+}
+
+#[test]
+fn readonly_document_refuses_to_save() {
+    let f = Fixture::new("readonly", b"locked");
+    let mut doc = f.open_readonly();
+    let err = save_plain(&mut doc).expect_err("只读文档必须拒绝保存");
+    assert!(matches!(err, SaveError::ReadOnly { .. }), "{err:?}");
+    assert!(err.to_string().contains("只读"), "{err}");
+    assert_eq!(err.short(), "只读文档不能保存");
+    // 文件没动
+    compare_with_reference(f.path(), b"locked").unwrap();
+}
+
+#[test]
+fn pending_edits_are_committed_before_saving() {
+    // 需求：「有未提交事务时必须先 end_edit()」。
+    // 若没提交就写，写出去的文件会少掉刚敲的字 —— 而用户以为保存成功了。
+    let f = Fixture::new("pending", b"abc\n");
+    let mut doc = f.open();
+    doc.insert(0, b"XYZ").unwrap();
+    // **故意不调 end_edit**：保存内部必须自己提交。
+    assert!(doc.has_pending_edit());
+
+    let out = save_plain(&mut doc).unwrap();
+    assert_eq!(out.strategy, SaveStrategy::Rewrite);
+    compare_with_reference(f.path(), b"XYZabc\n").unwrap();
+    assert!(!doc.has_pending_edit(), "保存之后不应再有未提交事务");
+}
+
+// ── ④ 取消 ────────────────────────────────────────────────────────────────
+
+#[test]
+fn cancel_midway_keeps_the_target_and_leaves_no_temp_file() {
+    // 1 MiB 的文件 → 全量重写 1 段（4 MiB 块），第 1 次回调时置取消标志。
+    // 第 2 段之前看到标志 → 取消。目标文件必须**一个字节都没变**。
+    //
+    // 为了让「有多段」这件事成立，文件要大于 `WRITE_CHUNK`（4 MiB）。
+    let data = vec![b'A'; (WRITE_CHUNK * 2 + 1024) as usize];
+    let f = Fixture::new("cancel", &data);
+    let mut doc = f.open();
+    doc.insert(0, b"X").unwrap(); // 长度变了 → 全量档
+    doc.end_edit();
+
+    let cancel = AtomicBool::new(false);
+    let mut calls = 0usize;
+    let mut progress = |_: &SaveReport| {
+        calls += 1;
+        if calls == 1 {
+            // 第一段写完之后按 Esc。
+            cancel.store(true, Ordering::Relaxed);
+        }
+    };
+    let err = save(&mut doc, SaveOptions::new(), &cancel, &mut progress)
+        .expect_err("取消必须返回错误");
+    assert!(err.is_cancelled(), "{err:?}");
+    assert_eq!(err.short(), "保存已取消");
+
+    // 目标文件不变、无残留。
+    compare_with_reference(f.path(), &data).unwrap();
+    assert!(f.leftovers().is_empty(), "取消后必须删掉临时文件：{:?}", f.leftovers());
+    assert!(doc.is_dirty(), "取消后文档保持 dirty");
+    assert_eq!(doc.committed_len(), data.len() as u64 + 1, "文档内容不动");
+}
+
+#[test]
+fn cancel_before_the_first_chunk_writes_nothing() {
+    let f = Fixture::new("cancel-early", b"abcdef");
+    let mut doc = f.open();
+    doc.insert(3, b"ZZZ").unwrap();
+    doc.end_edit();
+
+    let cancel = AtomicBool::new(true); // 一开始就取消
+    let mut progress = |_: &SaveReport| {};
+    let err = save(&mut doc, SaveOptions::new(), &cancel, &mut progress)
+        .expect_err("一开始取消就该失败");
+    assert!(err.is_cancelled());
+    compare_with_reference(f.path(), b"abcdef").unwrap();
+    assert!(f.leftovers().is_empty(), "{:?}", f.leftovers());
+}
+
+#[test]
+fn in_place_cancel_does_not_corrupt_the_document_length() {
+    // 原位写取消时已经写进去的段留在文件里（模块文档写明这是它的代价），
+    // 但**文件长度不变、语法仍合法**，且文档状态保持 dirty。
+    let data: Vec<u8> = (0..(WRITE_CHUNK * 2 + 100) as u32)
+        .map(|i| b'a' + (i % 26) as u8)
+        .collect();
+    let f = Fixture::new("cancel-inplace", &data);
+    let mut doc = f.open();
+    // 两处等长替换，分散在两个 4 MiB 块里 → 两段。
+    doc.replace(100, 101, &[b'A']).unwrap();
+    doc.end_edit();
+    doc.replace(WRITE_CHUNK + 10, WRITE_CHUNK + 11, &[b'B']).unwrap();
+    doc.end_edit();
+
+    let cancel = AtomicBool::new(false);
+    let mut calls = 0usize;
+    let mut progress = |_: &SaveReport| {
+        calls += 1;
+        if calls == 1 {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    };
+    let err = save(&mut doc, SaveOptions::new(), &cancel, &mut progress)
+        .expect_err("取消必须返回错误");
+    assert!(err.is_cancelled());
+    let after = f.bytes();
+    assert_eq!(after.len(), data.len(), "取消后文件长度必须不变");
+    assert!(doc.is_dirty(), "取消后文档保持 dirty");
+    assert!(f.leftovers().is_empty(), "{:?}", f.leftovers());
+}
+
+// ── ⑤ 磁盘空间预检 ────────────────────────────────────────────────────────
+
+#[test]
+fn space_precheck_reports_exactly_how_much_is_missing() {
+    // 预检的**判据**用注入的 `free` 验（确定性）+ 消息内容验。
+    //
+    // # 为什么不对着真实磁盘断言（这条测试被真实环境打红过）
+    //
+    // 第一版：先 `free_space()` 拿 `free`，再 `check_space(free + 1)`，然后断言
+    // 错误里的 `free` 等于刚才那个数字。它在本机**稳定**差 4096–8192 字节 ——
+    // 测试期间别的进程在写盘。那不是实现的错，是「断言外部可变状态的具体值」
+    // 这个写法本身的错。所以判据拆成 `decide_space`（见那边的注释），测试喂数字。
+    let f = Fixture::new("space", b"x");
+    let probe = f.path();
+
+    // ① 差 1 字节。
+    let err = decide_space(probe, 1000, 999).expect_err("空间不足必须报错");
+    match &err {
+        SaveError::NoSpace {
+            need: n,
+            free: fr,
+            path,
+        } => {
+            assert_eq!(*n, 1000);
+            assert_eq!(*fr, 999);
+            assert!(path.contains("space"), "{path}");
+        }
+        other => panic!("期望 NoSpace，实得 {other:?}"),
+    }
+    let msg = err.to_string();
+    assert!(msg.contains("磁盘空间不足"), "{msg}");
+    assert!(msg.contains("还差 1 字节"), "{msg}");
+    assert!(err.short().contains("还差"), "短句也要说明差多少：{}", err.short());
+
+    // ② 大额差额要用可读单位（「还差 2.0 GiB」比一串数字有用）。
+    let err = decide_space(probe, 3 << 30, 1 << 30).unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("3.0 GiB") && msg.contains("1.0 GiB"), "{msg}");
+    assert!(msg.contains("还差 2.0 GiB"), "{msg}");
+
+    // ③ 刚好够 / 多出：放行。
+    decide_space(probe, 1000, 1000).expect("刚好够时必须放行");
+    decide_space(probe, 1000, 1001).expect("多出时必须放行");
+    // ④ 需要 0 字节：永远放行（空文档不需要空间）。
+    decide_space(probe, 0, 0).expect("0 字节需求必须放行");
+
+    // ⑤ 真实路径上也跑一遍（只验「不崩、类型对」，不断言具体数字）。
+    if let Ok(Some(s)) = free_space(probe) {
+        assert!(s.total > 0, "{s:?}");
+        // 明显装不下的形态：比整个卷还大。
+        assert!(decide_space(probe, s.total.saturating_add(1), s.free).is_err());
+    }
+}
+
+#[test]
+fn in_place_never_runs_the_space_precheck() {
+    // 原位写不申请新空间 —— 所以即使 need > free 也必须能成功。
+    // 这里用「need 为文档长度」的全量档不适用，所以直接断言 `check_space` 的调用点在
+    // 全量路径上：等长档保存一个大文件成功，且 `bytes_written` 只有改动的那几个字节。
+    let data = vec![b'z'; 64 * 1024];
+    let f = Fixture::new("space-inplace", &data);
+    let mut doc = f.open();
+    doc.replace(1000, 1001, &[b'Z']).unwrap();
+    doc.end_edit();
+    let out = save_plain(&mut doc).unwrap();
+    assert_eq!(out.strategy, SaveStrategy::InPlace);
+    assert_eq!(out.bytes_written, 1);
+    compare_with_reference(f.path(), &{
+        let mut d = data.clone();
+        d[1000] = b'Z';
+        d
+    })
+    .unwrap();
+}
+
+// ── ⑥ 保存后的状态 ────────────────────────────────────────────────────────
+
+#[test]
+fn save_clears_dirty_and_the_add_buffer_but_keeps_undo() {
+    let f = Fixture::new("state", b"one\ntwo\nthree\n");
+    let mut doc = f.open();
+    doc.insert(0, b"zero\n").unwrap();
+    doc.end_edit();
+    assert!(doc.is_dirty());
+    assert!(doc.add_buffer_bytes() > 0, "编辑之后修改缓冲里应当有字节");
+    let undo_depth = doc.undo_depth();
+    assert!(undo_depth >= 1);
+
+    let out = save_plain(&mut doc).unwrap();
+    assert!(!doc.is_dirty(), "保存后必须干净");
+    assert!(doc.saved_cursor().is_some(), "保存点已记下");
+    assert_eq!(doc.add_buffer_bytes(), 0, "AddBuffer 必须整体丢弃");
+    assert_eq!(doc.piece_count(), 1, "片段树回到「单片段指向新文件」");
+    assert_eq!(doc.undo_depth(), undo_depth, "撤销栈必须保留");
+    assert!(doc.can_undo(), "用户还能撤销刚保存的编辑");
+    compare_with_reference(f.path(), b"zero\none\ntwo\nthree\n").unwrap();
+    assert_eq!(out.sidecar, SidecarDisposition::Absent, "没写过侧车时是 Absent");
+
+    // 撤销仍然有效，且撤销之后又变脏。
+    doc.undo().unwrap();
+    assert!(doc.is_dirty(), "撤销越过保存点时应当重新变脏");
+    assert_eq!(doc_bytes(&mut doc), b"one\ntwo\nthree\n");
+}
+
+#[test]
+fn save_on_a_clean_document_is_a_no_op_that_still_marks_clean() {
+    let f = Fixture::new("clean", b"nothing to do\n");
+    let mut doc = f.open();
+    let before = f.bytes();
+    let out = save_plain(&mut doc).unwrap();
+    assert_eq!(out.strategy, SaveStrategy::InPlace);
+    assert_eq!(out.bytes_written, 0, "没改动就一个字节都不写");
+    assert_eq!(out.chunks_written, 0);
+    assert!(!doc.is_dirty());
+    compare_with_reference(f.path(), &before).unwrap();
+}
+
+#[test]
+fn save_preserves_crlf_line_endings() {
+    // 需求：「CRLF 文件保存后仍是 CRLF」。保存是**字节**操作，不做任何换行符转换 ——
+    // 所以这条测试其实是在钉「保存这一层不许碰字节」。
+    let data = b"alpha\r\nbeta\r\ngamma\r\n".to_vec();
+    let f = Fixture::new("crlf", &data);
+    let mut doc = f.open();
+    doc.insert(0, b"first\r\n").unwrap();
+    doc.end_edit();
+    save_plain(&mut doc).unwrap();
+    let got = f.bytes();
+    assert_eq!(&got, b"first\r\nalpha\r\nbeta\r\ngamma\r\n");
+    // 逐字节再确认一次：没有 `\n` 被单独留下（即所有 LF 前面都有 CR）。
+    for (i, b) in got.iter().enumerate() {
+        if *b == b'\n' {
+            assert_eq!(got[i - 1], b'\r', "偏移 {i} 的 LF 前面没有 CR");
+        }
+    }
+}
+
+#[test]
+fn save_preserves_line_count_and_content_on_reopen() {
+    // 「保存后重新打开，行数/内容/换行符风格不变」。
+    let mut data = Vec::new();
+    for i in 0..2000u32 {
+        data.extend_from_slice(format!("row {i} with some text\r\n").as_bytes());
+    }
+    let f = Fixture::new("reopen", &data);
+    {
+        let mut doc = f.open();
+        doc.replace(0, 3, b"ROW").unwrap();
+        doc.end_edit();
+        save_plain(&mut doc).unwrap();
+    }
+    // 重新打开：长度、行数、逐字节内容。
+    let mut again = f.open();
+    assert_eq!(again.committed_len(), data.len() as u64);
+    let (lines, exact) = again.total_lines();
+    assert!(exact, "重开之后行数应当可以精确算出");
+    assert_eq!(lines, 2000, "行数不变");
+
+    let mut expected = data.clone();
+    expected[0..3].copy_from_slice(b"ROW");
+    compare_with_reference(f.path(), &expected).unwrap();
+}
+
+#[test]
+fn save_invalidates_the_old_sidecar() {
+    // 侧车存在时必须被删掉（它描述的是旧文件）。下次打开会重建。
+    let f = Fixture::new("sidecar", b"index me\n");
+    let sidecar = crate::indexfile::sidecar_path(f.path());
+    std::fs::write(&sidecar, b"PDCIDX01-stale").unwrap();
+    let mut doc = f.open();
+    doc.replace(0, 1, b"I").unwrap();
+    doc.end_edit();
+    let out = save_plain(&mut doc).unwrap();
+    assert_eq!(out.sidecar, SidecarDisposition::Invalidated);
+    assert!(!sidecar.exists(), "旧侧车必须被删除");
+    assert_eq!(out.sidecar.name(), "invalidated");
+}
+
+// ── ⑦ 进度与「按段写」 ────────────────────────────────────────────────────
+
+#[test]
+fn rewrite_reports_monotone_progress_ending_at_one_hundred() {
+    let data = vec![b'p'; (WRITE_CHUNK + 1234) as usize];
+    let f = Fixture::new("progress", &data);
+    let mut doc = f.open();
+    doc.insert(0, b"Q").unwrap(); // → 全量档，2 段
+    doc.end_edit();
+
+    let (out, seen) = save_with_progress(&mut doc);
+    let out = out.unwrap();
+    assert_eq!(out.chunks_written, 2, "4 MiB + 一点点 → 2 段");
+    assert_eq!(seen.len(), 2, "每段一次回调");
+    assert!(seen[0].percent() <= seen[1].percent(), "进度必须单调");
+    assert_eq!(seen.last().unwrap().percent(), 100, "最后一次必须是 100%");
+    assert_eq!(seen.last().unwrap().done, out.bytes_written);
+    assert_eq!(seen[0].chunks_total, 2);
+    assert_eq!(seen[0].chunks_done, 1);
+}
+
+#[test]
+fn rewrite_streams_one_chunk_per_plan_step() {
+    // 需求：「不得把整份文档读进内存：走 chunks() 按段写」。
+    //
+    // 判据一：段数 == 实际 write 次数（`chunks_written`）。
+    // 判据二：段的大小上限是 `WRITE_CHUNK`（每段都 ≤ 4 MiB）。
+    let data = vec![b'q'; (WRITE_CHUNK * 3 + 7) as usize];
+    let f = Fixture::new("chunks", &data);
+    let mut doc = f.open();
+    doc.insert(0, b"R").unwrap();
+    doc.end_edit();
+
+    let plan = plan(&doc, data.len() as u64);
+    assert_eq!(plan.chunk_count(), 4, "3×4 MiB + 1 字节 → 4 段");
+    for c in &plan.chunks {
+        assert!(c.len <= WRITE_CHUNK, "每段不得超过 WRITE_CHUNK：{c:?}");
+    }
+    // 段之间必须首尾相接、覆盖全文（否则有的字节会被写两遍/漏掉）。
+    let mut at = 0u64;
+    for c in &plan.chunks {
+        assert_eq!(c.doc_offset, at, "段必须连续覆盖");
+        assert_eq!(c.file_offset, at);
+        at += c.len;
+    }
+    assert_eq!(at, plan.doc_len);
+
+    let out = save_plain(&mut doc).unwrap();
+    assert_eq!(out.chunks_written, plan.chunk_count(), "按段写：段数 == write 次数");
+    assert_eq!(out.bytes_written, plan.doc_len);
+    let mut expected = data;
+    expected.insert(0, b'R');
+    compare_with_reference(f.path(), &expected).unwrap();
+}
+
+#[test]
+fn empty_document_save_writes_nothing_and_succeeds() {
+    let f = Fixture::new("empty", b"");
+    let mut doc = f.open();
+    assert_eq!(plan(&doc, 0).strategy, SaveStrategy::InPlace);
+    let out = save_plain(&mut doc).unwrap();
+    assert_eq!(out.bytes_written, 0);
+    assert_eq!(out.file_len, 0);
+    assert!(!doc.is_dirty());
+    compare_with_reference(f.path(), b"").unwrap();
+}
+
+// ── ⑧ 写前日志 ────────────────────────────────────────────────────────────
+
+#[test]
+fn write_ahead_log_records_the_original_bytes_and_is_removed_after_success() {
+    let f = Fixture::new("wal", b"0123456789");
+    let mut doc = f.open();
+    doc.replace(3, 6, b"XYZ").unwrap();
+    doc.end_edit();
+
+    let cancel = AtomicBool::new(false);
+    let mut progress = |_: &SaveReport| {};
+    let out = save(
+        &mut doc,
+        SaveOptions::new().with_wal(true),
+        &cancel,
+        &mut progress,
+    )
+    .unwrap();
+    assert!(out.wal_written, "打开选项时必须记日志");
+    // 成功之后日志被删掉（没崩就不需要它）。
+    assert!(!wal_path_for(f.path()).exists());
+    compare_with_reference(f.path(), b"012XYZ6789").unwrap();
+}
+
+#[test]
+fn write_ahead_log_contains_the_overwritten_bytes() {
+    // 日志的内容要能真的用来恢复：头 8 字节魔数 + 段数 + (偏移, 长度, 原字节)。
+    let f = Fixture::new("wal-body", b"abcdefghij");
+    let mut doc = f.open();
+    doc.replace(2, 5, b"CCC").unwrap();
+    doc.end_edit();
+
+    // 手工走一遍 `write_wal`（save 成功后会删掉日志，所以直接调内部函数）。
+    let plan = plan(&doc, 10);
+    // 走 `save` 用到的同一个打开方式（读 + 写）：`write_wal` 要从文件里读回被覆盖的原文，
+    // 而只开 `write(true)` 的句柄在 Windows 上读会得到「拒绝访问」—— 这正是
+    // `write_ahead_log_records_the_original_bytes` 抓出来的那个 bug。
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(f.path())
+        .unwrap();
+    let wal = wal_path_for(f.path());
+    write_wal(&mut file, &plan.chunks, &wal).unwrap();
+    let body = std::fs::read(&wal).unwrap();
+    assert_eq!(&body[0..8], b"PDCWAL01");
+    let count = u32::from_le_bytes(body[8..12].try_into().unwrap());
+    assert_eq!(count as usize, plan.chunk_count());
+    // 第一段：偏移、长度、原字节（原文件里那一段就是 "cde"）。
+    let off = u64::from_le_bytes(body[12..20].try_into().unwrap());
+    let len = u64::from_le_bytes(body[20..28].try_into().unwrap());
+    assert_eq!(off, 2);
+    assert_eq!(len, 3);
+    assert_eq!(&body[28..31], b"cde", "日志里必须是**被覆盖的原文**");
+    let _ = std::fs::remove_file(&wal);
+}
+
+// ── ⑨ 消息与人读格式 ──────────────────────────────────────────────────────
+
+#[test]
+fn error_messages_are_readable_chinese() {
+    // 需求：权限 / 路径不存在的错误路径有可读的消息（中文）。
+    let e = SaveError::ReadOnly {
+        path: "a.txt".into(),
+    };
+    assert!(e.to_string().contains("只读"), "{e}");
+    assert!(e.to_string().contains("a.txt"), "{e}");
+
+    let e = SaveError::NoSpace {
+        need: 3 << 30,
+        free: 1 << 30,
+        path: "b.txt".into(),
+    };
+    let s = e.to_string();
+    assert!(s.contains("磁盘空间不足"), "{s}");
+    assert!(s.contains("3.0 GiB"), "{s}");
+    assert!(s.contains("1.0 GiB"), "{s}");
+    assert!(s.contains("还差 2.0 GiB"), "{s}");
+
+    let e = SaveError::Cancelled;
+    assert!(e.to_string().contains("取消"), "{e}");
+
+    let e = SaveError::Io {
+        step: "写临时文件",
+        path: "c.txt".into(),
+        source: std::io::Error::new(std::io::ErrorKind::PermissionDenied, "拒绝访问。"),
+    };
+    let s = e.to_string();
+    assert!(s.contains("写临时文件失败"), "{s}");
+    assert!(s.contains("c.txt"), "{s}");
+    assert!(s.contains("拒绝访问"), "{s}");
+    assert!(e.short().contains("写临时文件失败"), "{}", e.short());
+}
+
+#[test]
+fn human_bytes_reads_like_a_person_wrote_it() {
+    assert_eq!(human_bytes(0), "0 字节");
+    assert_eq!(human_bytes(512), "512 字节");
+    assert_eq!(human_bytes(1024), "1.0 KiB");
+    assert_eq!(human_bytes(1024 * 1024), "1.0 MiB");
+    assert_eq!(human_bytes(3 << 30), "3.0 GiB");
+    assert_eq!(human_bytes((1 << 30) + (1 << 29)), "1.5 GiB");
+}
+
+#[test]
+fn strategy_names_and_reasons_are_stable() {
+    // 名字进诊断与文档表格；理由是状态栏文案。两者都不可随意改。
+    assert_eq!(SaveStrategy::InPlace.name(), "in-place");
+    assert_eq!(SaveStrategy::Rewrite.name(), "rewrite");
+    assert_eq!(SaveStrategy::RewriteCrossVolume.name(), "rewrite-cross-volume");
+    assert!(SaveStrategy::InPlace.reason().contains("等长"));
+    assert!(SaveStrategy::Rewrite.reason().contains("长度"));
+    assert!(!SaveStrategy::InPlace.is_full_rewrite());
+    assert!(SaveStrategy::Rewrite.is_full_rewrite());
+    assert!(SaveStrategy::RewriteCrossVolume.is_full_rewrite());
+}
+
+#[test]
+fn temp_file_is_a_sibling_with_a_distinct_name() {
+    // 临时文件必须与目标**同目录**（跨卷 rename 不原子），且名字不同（不会被误删）。
+    let target = PathBuf::from(r"F:\srcs\ProjectDocs\benchdata\x.txt");
+    let tmp = tmp_path_for(&target);
+    assert_eq!(tmp.parent(), target.parent(), "临时文件必须与目标同目录");
+    assert!(tmp.to_string_lossy().contains("pdtmp"));
+    assert_ne!(tmp, target);
+    // `a.tar.gz` 这类名字：加后缀而不是换扩展名，于是用户还能认出它属于谁。
+    let dotted = PathBuf::from(r"F:\x\a.tar.gz");
+    assert!(tmp_path_for(&dotted)
+        .to_string_lossy()
+        .starts_with(r"F:\x\a.tar.gz.pdtmp"));
+}
+
+// ── ⑩ 快照保存（后台线程那条路）必须与 `Document` 那条路逐字节一致 ────────
+
+/// 用**快照**（`save_snapshot`）保存一份内容与 `doc` 完全相同的副本。
+///
+/// 这是 shell 的后台保存走的那条路：没有 `&mut Document`，只有
+/// 「计划 + 独立映射器 + 修改缓冲拷贝」。
+fn save_via_snapshot(doc: &mut Document, target: &Path) -> Result<SaveOutcome, SaveError> {
+    let file_len = std::fs::metadata(target).map(|m| m.len()).unwrap_or(0);
+    let plan = plan(doc, file_len);
+    debug_assert_eq!(plan.doc_len, doc.committed_len());
+    // 后台路径的段必须带来源分段（它在快照上没有 `Document` 可问）。
+    let chunks = match plan.strategy {
+        SaveStrategy::InPlace => plan.chunks.clone(),
+        _ => rewrite_plan_with_spans(doc),
+    };
+    let reader = doc.map_share();
+    let add = doc.add_buffer_snapshot();
+    let cancel = AtomicBool::new(false);
+    let mut progress = |_: &SaveReport| {};
+    save_snapshot(
+        target,
+        &chunks,
+        plan.doc_len,
+        file_len,
+        &reader,
+        &add,
+        plan.strategy,
+        SaveOptions::new(),
+        &cancel,
+        &mut progress,
+    )
+}
+
+
+#[test]
+fn snapshot_save_matches_the_document_save() {
+    // **这条测试是后台保存的正确性支点**：同一份文档、同一串编辑，走两条路
+    // （`save` 收 `&mut Document`；`save_snapshot` 只有快照），写出来的文件必须
+    // 逐字节相同。
+    //
+    // # 为什么把「编辑」写成可重放的函数指针
+    //
+    // 两条路必须在**同一档**上比较，否则比的不是保存实现而是判档。第一版用
+    // 「对 `doc_b` 一次性 `replace(0, len, 最终内容)`」构造同样的内容 —— 那是
+    // 一次长度相同但**来源全变**的替换，判档直接落到全量档
+    // （实测 `bytes_written` 4,199,304 vs 4）。所以两边跑同一串编辑。
+    //
+    // # 为什么每一轮都重建一对 fixture
+    //
+    // 快照路径要求「映射器与目标文件是同一代际」。一次全量替换（`ReplaceFileW`）
+    // 之后文件已经是**新对象**，旧映射器再读就会被 NFR-2.3 的校验挡住
+    // （`FileChanged`）—— 那是正确行为：绝不能拿旧映射读新文件。
+    // 生产路径由 `Document::adopt_saved_file` 在每次保存成功后**重开映射**解决
+    // （`SaveJob::spawn` 每次也重新 `map_share()`）；`save_snapshot` 本身不做收口，
+    // 所以测试里每轮重开文档 —— 这与真实调用序列一一对应。
+    let base: Vec<u8> = (0..(WRITE_CHUNK + 5000) as u32)
+        .map(|i| b'a' + (i % 26) as u8)
+        .collect();
+    let a = Fixture::new("snap-doc", &base);
+    let b = Fixture::new("snap-snap", &base);
+
+    type Edit = fn(&mut Document, &mut Vec<u8>);
+    let rounds: Vec<(&str, Edit)> = vec![
+        // ① 等长替换 → 等长档。
+        ("等长替换", |doc: &mut Document, data: &mut Vec<u8>| {
+            doc.replace(100, 104, b"XXXX").unwrap();
+            doc.end_edit();
+            data[100..104].copy_from_slice(b"XXXX");
+        }),
+        // ② 跨 `WRITE_CHUNK` 边界的插入 → 全量档，且那一段混源。
+        ("跨块插入", |doc: &mut Document, data: &mut Vec<u8>| {
+            let at = WRITE_CHUNK - 100;
+            doc.insert(at, b"0123456789").unwrap();
+            doc.end_edit();
+            data.splice(at as usize..at as usize, *b"0123456789");
+        }),
+        // ③ 多次插入/删除交错 → 全量档，`spans` 里 Original 与 Add 交错。
+        ("交错增删", |doc: &mut Document, data: &mut Vec<u8>| {
+            for k in 0..12u64 {
+                let at = ((WRITE_CHUNK / 7) + k * 37).min(data.len() as u64);
+                doc.insert(at, b"ins").unwrap();
+                doc.end_edit();
+                data.splice(at as usize..at as usize, *b"ins");
+                let del_at = (at / 2).min(data.len() as u64 - 2);
+                doc.delete(del_at, del_at + 2).unwrap();
+                doc.end_edit();
+                data.drain(del_at as usize..(del_at + 2) as usize);
+            }
+        }),
+    ];
+
+    let mut seen_in_place = false;
+    let mut seen_rewrite = false;
+    for (i, (label, edit)) in rounds.into_iter().enumerate() {
+        std::fs::write(a.path(), &base).unwrap();
+        std::fs::write(b.path(), &base).unwrap();
+        let mut doc_a = a.open();
+        let mut doc_b = b.open();
+
+        // # 每个文档各带一份参考缓冲（这条差点写成共享的）
+        //
+        // 第一版是 `edit(&mut doc_a, &mut data); edit(&mut doc_b, &mut data);` ——
+        // 同一个 `data` 被**两次**应用同一串编辑：第二次的 `splice` 又插了一遍，
+        // 于是参考模型比文档多出一份字节，第 1 轮就红了（`doc_a 内容不符`）。
+        // 编辑闭包改的是「文档 + 它的参考缓冲」这一对，所以必须成对出现、各配各的。
+        let mut data_a = base.clone();
+        let mut data_b = base.clone();
+        edit(&mut doc_a, &mut data_a);
+        edit(&mut doc_b, &mut data_b);
+        assert_eq!(data_a, data_b, "第 {i} 轮（{label}）：两份参考模型必须一致");
+        assert_eq!(doc_bytes(&mut doc_a), data_a, "第 {i} 轮（{label}）：doc_a 内容不符");
+        assert_eq!(doc_bytes(&mut doc_b), data_b, "第 {i} 轮（{label}）：doc_b 内容不符");
+
+        let out_a = save_plain(&mut doc_a).unwrap();
+        let out_b = save_via_snapshot(&mut doc_b, b.path()).unwrap();
+        match out_a.strategy {
+            SaveStrategy::InPlace => seen_in_place = true,
+            _ => seen_rewrite = true,
+        }
+        assert_eq!(out_b.strategy, out_a.strategy, "第 {i} 轮（{label}）：档位必须相同");
+        assert_eq!(
+            out_b.bytes_written, out_a.bytes_written,
+            "第 {i} 轮（{label}）：两条路写的字节数必须相同"
+        );
+        assert_eq!(out_b.chunks_written, out_a.chunks_written, "第 {i} 轮（{label}）");
+        compare_with_reference(a.path(), &data_a).unwrap_or_else(|e| {
+            panic!("第 {i} 轮（{label}）Document 路径与参考模型不符：{e}")
+        });
+        compare_with_reference(b.path(), &data_b).unwrap_or_else(|e| {
+            panic!("第 {i} 轮（{label}）快照路径与参考模型不符（spans 算错了？）：{e}")
+        });
+    }
+    assert!(seen_in_place, "必须覆盖等长档");
+    assert!(seen_rewrite, "必须覆盖全量档");
+}
+
+#[test]
+fn rewrite_plan_with_spans_covers_the_whole_document_exactly_once() {
+    // 分段计划的**结构**断言：每段 ≤ WRITE_CHUNK、段与段首尾相接、spans 之和 == 段长。
+    let data = vec![b'.'; (WRITE_CHUNK * 2 + 777) as usize];
+    let f = Fixture::new("spans", &data);
+    let mut doc = f.open();
+    doc.insert(WRITE_CHUNK + 3, b"INSERTED").unwrap();
+    doc.end_edit();
+    doc.replace(10, 12, b"AB").unwrap();
+    doc.end_edit();
+
+    let chunks = rewrite_plan_with_spans(&doc);
+    assert!(!chunks.is_empty());
+    let mut at = 0u64;
+    for c in &chunks {
+        assert_eq!(c.doc_offset, at, "段必须首尾相接");
+        assert_eq!(c.file_offset, at);
+        assert!(c.len <= WRITE_CHUNK, "每段不得超过 WRITE_CHUNK");
+        assert!(!c.spans.is_empty(), "每一段都必须带来源分段");
+        let span_sum: u64 = c.spans.iter().map(|s| s.len).sum();
+        assert_eq!(span_sum, c.len, "spans 之和必须等于段长");
+        at += c.len;
+    }
+    assert_eq!(at, doc.committed_len(), "分段计划必须覆盖整份文档");
+    // 至少有一段是「混源」的：插入点落在段中间，那一段既有 Original 也有 Add。
+    assert!(
+        chunks.iter().any(|c| {
+            c.spans.len() > 1
+                && c.spans.iter().any(|s| s.source == Source::Add)
+                && c.spans.iter().any(|s| s.source == Source::Original)
+        }),
+        "应当存在一段同时含 Original 与 Add（那正是快照路径必须处理的情形）"
+    );
+}

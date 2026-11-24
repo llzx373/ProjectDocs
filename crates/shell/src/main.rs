@@ -42,6 +42,7 @@ mod editor;
 mod index_worker;
 mod open;
 mod report;
+mod save_worker;
 mod scroll;
 mod target;
 mod view;
@@ -297,6 +298,11 @@ fn run(path: &str, parsed: &ParsedArgs, trace: &mut StartupTrace) -> ExitCode {
                 if app::take_index_timer_hit() {
                     app::poll_index(run.hwnd, &mut run, trace);
                 }
+                // P5：保存进度/完成。**每轮都查**（不是一个定时器）：
+                // 后台线程只写共享状态、不 PostMessage，而保存常在几十毫秒内完成 ——
+                // 60 ms 的定时器会让等长档的「已保存」迟迟不显示。
+                // 代价是每轮一次无争用的 `Mutex::lock` + 一个原子读。
+                app::poll_save(run.hwnd, &mut run);
                 // R5：窗口过程把滚动/跳转/输入条动作投进邮箱，真正的读取与重排在这里做。
                 //
                 // 循环到空为止：一次按键可能产生多个动作（例如「输入 3 个数字」

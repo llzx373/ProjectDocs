@@ -65,6 +65,14 @@ path = "src/bin/keystroke.rs"
 name = "edit"
 path = "src/bin/edit.rs"
 
+# `save`：保存要多久、峰值额外内存多少、**等长档是不是真的只写改动字节** ——
+# P5 的验收（SPEC §6.3 / FR-2.7 / NFR-2.2）。它必须报出三个互相独立的数字：
+# `plan_bytes`（判档算的）、`bytes_written`（实际写的）、`chunks_written`（写了几次），
+# 因为磁盘字节数不等于写入字节数（原位写是覆盖，不是追加）。
+[[bin]]
+name = "save"
+path = "src/bin/save.rs"
+
 [dependencies]
 projectdocs-core.workspace = true
 projectdocs-text.workspace = true

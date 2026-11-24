@@ -56,6 +56,16 @@ impl core::fmt::Display for Win32Error {
 
 impl std::error::Error for Win32Error {}
 
+impl Win32Error {
+    /// 读取 `GetLastError()` 并记录是哪个函数失败的。
+    ///
+    /// 与 [`last_error`] 同一个实现，只是公开出来：`fileio` 模块（保存路径）需要在
+    /// 两次替换尝试都失败时**同时**留下两个错误码，而它不在本模块里。
+    pub fn from_last_error(func: &'static str) -> Self {
+        last_error(func)
+    }
+}
+
 impl From<Win32Error> for CoreError {
     fn from(e: Win32Error) -> Self {
         CoreError::unsupported(e.func)
@@ -485,6 +495,25 @@ pub fn show(hwnd: HWND) -> bool {
     };
     // SAFETY: hwnd 由 create_main_window 返回或由调用方保证有效。
     unsafe { ShowWindow(hwnd, cmd).as_bool() }
+}
+
+/// 设置窗口标题（`SetWindowTextW`）。
+///
+/// # 为什么不在每帧调它（P5 的教训预览）
+///
+/// `SetWindowTextW` 会同步派发 `WM_SETTEXT` 给本窗口的窗口过程，并让窗口管理器
+/// 重画标题栏与任务栏项。放进一帧的绘制路径里等于每帧一次跨进程（DWM）通知。
+/// P5 只在「脏标记真的变了」时调它（见 `app::refresh_title` 的注释）。
+///
+/// 返回 `Err` 时调用方**不要**当成致命错误：标题设置失败不影响编辑正确性
+/// （NFR-2.5 的同一条纪律），用户最多看到一个过时的标题。
+pub fn set_window_text(hwnd: HWND, text: &str) -> Result<(), Win32Error> {
+    use windows::core::HSTRING;
+    use windows::Win32::UI::WindowsAndMessaging::SetWindowTextW;
+    let wide = HSTRING::from(text);
+    // SAFETY: hwnd 由 create_main_window 返回或由调用方保证有效；
+    // wide 是有效的、以 NUL 结尾的 UTF-16 字符串。
+    unsafe { SetWindowTextW(hwnd, &wide) }.map_err(|_| last_error("SetWindowTextW"))
 }
 
 /// 同步重画当前失效区域（`UpdateWindow`）。
