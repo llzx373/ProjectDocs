@@ -40,6 +40,8 @@ mod close;
 mod cli;
 mod dirty;
 mod editor;
+// **P8**：高亮引擎与绘制之间的桥（纯逻辑，可单测 —— 不碰 GDI）。
+mod highlight_bridge;
 mod index_worker;
 mod open;
 mod recovery;

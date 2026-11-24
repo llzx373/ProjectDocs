@@ -13,6 +13,9 @@ path = "src/main.rs"
 [dependencies]
 projectdocs-core.workspace = true
 projectdocs-text.workspace = true
+# **P8**：Fast Layer 语法高亮。纯 Rust、零 IO、零启动成本（`Engine::new` 是
+# 一次 `match`）；`benches/open` 与 `--startuptime` 在守「打开不因它变慢」。
+projectdocs-highlight.workspace = true
 projectdocs-platform.workspace = true
 # **仅测试用**（同 core：单测在 lib/bin target 里，dev-dependency 够不着）。
 projectdocs-testutil.workspace = true

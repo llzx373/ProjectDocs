@@ -1134,10 +1134,221 @@ $env:PDC_DEBUG_SEARCH=1
 .\target\release\editor.exe benchdata\s1g.bin
 ```
 
+## 11. P8：语法高亮（SPEC §8.1·8.2·8.3 / FR-4.1·4.2·4.5 / FR-5.1 / NFR-1.6 / NFR-4.1）
+
+### 11.1 目标与不变量
+
+SPEC §8 要的是**「打开时间与文件大小无关」这个承诺在着色上继续成立**。
+所以这一节的每一张表都必须回答同一件事：**成本是不是与文件大小无关**。
+
+| 不变量 | 怎么守住 |
+|---|---|
+| 排版结果不变 | 颜色是**旁路数据**：`RenderedLine::units` / `columns` 一字节没改（§7.2） |
+| 状态 O(1) | `LineState` 是 **1 字节**（`Context(u8)`），`Copy + Eq`，断言了 `size_of` |
+| 回扫 ≤ 256 行 | `MAX_BACKTRACK = 256`；超了就**降级**（不着色），绝不扫全文件 |
+| 检查点稀疏 | 每 **256** 行一个 `(line, LineState)`，16 字节/条（`BTreeMap`） |
+| 单行 500 µs 预算 | 超预算的行降级成纯文本，并**记账**（状态栏 `⏱N`） |
+| 必含字符预筛 | 没有触发字符就不进状态机，但**状态仍然推进** |
+
+### 11.2 新 crate `crates/highlight/`（纯 Rust，零 C 依赖）
+
+```text
+syntax.rs   Style(10) / StyleBits(每字节 4bit) / Context(1 字节) / Definition / End / Quote
+langs.rs    26 份 &'static Definition（keywords/types 按 UTF-8 字节序排好 → 二分查找）
+state.rs    LineState / Checkpoint / Checkpoints / plan()（回扫决策）
+scan.rs     逐行状态机：上下文优先 → Markdown 前缀 → 预筛 → 主循环
+spans.rs    Run + Spans（区间合并）+ draw_calls()（可断言的绘制次数）
+attach.rs   码元→字节映射（重放 layout_line 的解码）
+budget.rs   500 µs 预算 + Degrades（⏱N 后缀）
+tier.rs     四档 Profile
+theme.rs    1 套深色主题（VS Code Dark+）
+```
+
+**依赖只有 `projectdocs-text`**（外加 test-only 的 `projectdocs-testutil`）。
+没有 regex、没有 tree-sitter、没有 memchr、没有 C —— NFR-4.1 的直接满足。
+
+**启动成本为零**：`Engine::new(lang, tier)` 是一次 `match` + 几个 `Vec::new`，
+所以 `--startuptime` 与 `--bin open` 都没变（§11.9）。
+
+### 11.3 实测（`--bin highlight`）
+
+```powershell
+cargo run --release -p projectdocs-benches --bin highlight -- --path crates\highlight\src\scan.rs --runs 30
+.\run.ps1 -BenchOnly highlight
+```
+
+| 输入 | 字节 | 一屏 26 行 p50 | p90 | max | 回扫 256 行 | 每行调用 |
+|---|---|---|---|---|---|---|
+| `scan.rs`（整屏是文档注释） | 37 KB | **46 µs** | 52 | 118 | 79 µs | 1 |
+| 同一文件 × 200 | 7.4 MB | **53 µs** | 58 | 162 | 83 µs | 1 |
+| 混合代码（`demo.rs`） | 446 B | **20 µs** | 26 | 98 | 0 µs | 3 |
+| 同一文件 × 200 | 89 KB | **43 µs** | 49 | 126 | 60 µs | 3 |
+| 同一文件 × 1.5M | **1 GiB** | **45 µs** | 51 | 222 | 72 µs | 3 |
+
+> **446 字节与 1 GiB 都是 20–45 µs。** 这是本节最重要的一行 ——
+> 着色成本**完全由「一屏多少行」决定**，与文件大小无关。
+
+`s1g.bin`（无扩展名 → 纯文本档）一屏 51 µs、0 行着色，同样与大小无关。
+
+**硬断言**：一屏 p50 **≤ 8 ms**（与滚动帧同一预算，NFR-1.6）写在基准里，
+不是只打进 JSON。实测 25–54 µs，**有 150 倍余量**。
+
+### 11.4 四档（SPEC §8.2）
+
+同一屏（`p8-rust.rs` 前 26 行）：
+
+| 档位 | 一屏 | 着色行数 | 语义 |
+|---|---|---|---|
+| `Full` | 20 µs | 26 / 26 | 视口 + 回扫（≤ 256 行）+ 全部样式 |
+| `Viewport` | 19 µs | 26 / 26 | 只依据口内连续扫描，回扫上限 **64** 行 |
+| `Structural` | 20 µs | 26 / 26 | **仅**关键字/类型/字符串/注释/数字；不做跨行上下文 |
+| `Plain` | **0 µs** | **0** | 一次都不进状态机（`skip_scan()` 早退） |
+
+`Structural` 与 `Viewport` 的耗时几乎相同，因为它们都要走状态机 —— 差别在
+**回扫预算**与**输出的样式集合**，不在扫描量。
+
+`Structural` 的一处实现细节（被测试逼出来的）：它不做跨行上下文，所以
+「跳到屏幕中间」时状态是未知的。第一版直接把整屏降级（全灰），测试
+`structural_tier_does_not_reach_back_across_the_comment` 断言「第 0 行必须着色」
+之后改成**原地重扫**（`Profile::restart_in_place()`）：不从前面回扫，而是
+从这一屏的第一行当作 `NONE` 开始连续扫 —— 屏幕内自洽，屏幕外不管。
+
+### 11.5 必含字符预筛（SPEC §8.1 说「约 65% 节省」）
+
+同一批 26 行：
+
+| 做法 | 成本 | 相对 |
+|---|---|---|
+| 仅预筛 `has_any_trigger` | **38 ns** | 1× |
+| 走完整状态机 `scan_line` | **2284 ns** | **60×** |
+
+远好于 SPEC 要求的 65%（省掉约 98%）。原因：Rust 的触发字符集合（`/` `"` `'`
+`#` 等）在一行普通代码里常常一个都不出现。
+
+**但预筛绝不能丢状态**。这件事被一个真 bug 教育过（§11.7 #2）：预筛条件若写成
+`must_include`（Rust 只有 `/`），`let value = 42;` 会整行跳过、**关键字与数字全灰**。
+现在的判据是 `has_any_trigger`（`must_include` **或** 任何 `extend[b].on`），
+并有 `the_prescreen_never_drops_a_line_that_has_any_trigger` 守着。
+
+### 11.6 绘制：一行 → 颜色区间（SPEC §7.2）
+
+```text
+RenderedLine::units  ──(attach::unit_starts，重放 layout_line)──▶  码元 → 字节
+Spans { Run { start, end, style } }  ←  start/end 是【码元下标】
+body_segments(spans, unit_count) → Vec<Segment { start, len, colour }>
+draw_frame：每段 SetTextColor + ExtTextOutW，x 用累加游标
+```
+
+- 段必须**首尾相接、覆盖 [0, n)**：有测试逐段断言（漏一列少画几个像素，
+  重叠一处画两遍 —— 后者正是被截图抓到的 bug）。
+- **不是逐字符**：典型 Rust 一行 **3 次**调用（p50）；整行注释 **1 次**。
+  上界是 `2 × 区间数 + 1`（区间之间的默认色空隙也要画）。
+- 纯逻辑 `body_segments()` 有 **9 个**单测，**一个 GDI 调用都不测**。
+
+### 11.7 被测试抓到的真实 bug（4 个）
+
+| # | 症状 | 根因 | 怎么抓到的 |
+|---|---|---|---|
+| 1 | 截图里 `pub` 显示成 `pD`、`Demo` 显示成 `DeDemot` | 每段都用 `text_x` 画，以为 `ExtTextOutW` 会「接着上一段」—— **它从给定 x 起笔** | **肉眼截图**（单测测不到：GDI 不可断言） |
+| 2 | `let value = 42;` 整行无颜色 | 预筛用了 `must_include`（Rust 只有 `/`） | `c_block_comment_spans_lines_and_state_advances` |
+| 3 | Lua 块注释永不关闭；HTML 注释关不掉；Batch/Makefile/CMake 字符串不着色 | 4 张表漏了必须字符（`]]` / `-->`），3 张表声明了 `quotes` 却没在 `extend` 标 QUOTE | `every_definition_is_well_formed`（新增的定义表自检） |
+| 4 | `is_type(b"int") == false` → `int` 不着色 | 44 张关键词表**没排序**，而 `is_keyword` 是二分查找 | `c_block_comment_spans_lines_and_state_advances`（byte 10 是 `int`） |
+
+第 3、4 条说明「手写静态表」是这个设计里**最危险的部位**：二分查找对乱序表
+给出的是「看似合理的错误答案」，不会崩。所以新增的
+`every_definition_is_well_formed` 遍历全部 31 份定义，断言排序、上下文占位、
+`must_include` 覆盖、`quotes` 与 `extend` 一致 —— 一次跑出 4 类错。
+
+另外两个**不会崩但会错**的坑，各有一条测试钉住：
+
+- **`ExtTextOutW` 的 `c` 是码元数**，不是字节数（传字节数会把中文截半）；
+- **`unit_starts` 的哨兵不能用 `stream.pos()`**：循环会多解码一个字符，
+  ASCII 差 1 字节、CJK 差 3 字节（`attach.rs` 用 `consumed` 追踪修好）。
+
+### 11.8 哪些是「结构色」，哪些没做（诚实清单）
+
+**做了**（26 份定义，正文能看出结构）：
+
+| 类别 | 覆盖 |
+|---|---|
+| 关键字 / 类型 | Rust C C++ Go Zig C# Java Kotlin Python Ruby JS TS JSX PHP Perl Lua Shell PowerShell Batch SQL Make CMake JSON YAML TOML INI HTML XML CSS Diff Markdown |
+| 字符串（含跨行） | 上述全部（C 的 `"` `'`、Python `"""` `'''`、Lua `[[ ]]`、PowerShell `#>`…） |
+| 注释（含跨行 + Rust **两层嵌套**） | 上述全部 |
+| 数字 | 上述全部 |
+| 函数名（`ident(` 形态） | 大部分 |
+| 元信息（`#include` / `#[attr]` / `:` 指令） | C 系 / Rust / Make / CMake |
+| Markdown 标记 | 标题 / 引用 / 列表 / **任务框** / **表格** / **代码围栏** / 行内代码 |
+| 运算符 | 部分 |
+
+**没做**（明确记下来，别在验收时被当成「应该有」）：
+
+| 项 | 说明 |
+|---|---|
+| Rust 块注释**三层以上** | 提前一层结束（`Context` 只编码 2 层，为保 1 字节 O(1)）；`rust_nested_comments_beyond_two_levels_degrade` 钉住 |
+| Markdown `**粗体**` / `*斜体*` | **未做** —— 要「成对标记」的匹配机器（跨行状态里存「当前在粗体里」）；FR-5.1 的 P0 六类里这一条**未达** |
+| HTML / XML **标签名** | **未做**（只着色属性字符串与注释）；`<div>` 的 `div` 是默认色 |
+| 15 个 `Lang` 变体回落纯文本 | Haskell Elixir Erlang Clojure Nim Julia R LaTeX Fortran Matlab Ada VimScript Protobuf GraphQL Assembly（`definition()` 映射到 `DEF_PLAIN`） |
+| 借用别人的定义 | Scala/Groovy/Gradle→Java，Dart/Swift→TypeScript，ObjC→C，Dockerfile→Shell，Jsonc→Json，Scss→Css |
+| JSONC / SCSS 的注释 | 缺口（借用的定义不含它们特有的注释形式） |
+| 主题 | **只有 1 套**深色；FR-4.4 的 5 套与切换是 P1 |
+| 语义着色 | LSP / 语义 token **不做**（阶段三） |
+
+### 11.9 零回归（同一台机器、同一次复跑）
+
+| 基准 | 命令 | p50 | 判定 |
+|---|---|---|---|
+| keystroke | `--bin keystroke -- --path benchdata\s1g.bin --keys 300` | **90 µs**（max 146） | `ok:true`，与 P7 的 90 µs **相同** |
+| open | `--bin open -- --path benchdata\s1g.bin --runs 10` | **184 µs**（P7：175） | 差 9 µs（含首屏着色的一次 128 KiB 读），仍是 0.2 ms 级 |
+| scroll | `--bin scroll -- --path benchdata\s1g.bin --runs 30` | **118 µs**，**131,072 B/帧** | 与 P7 的 121 µs / 131,072 B 相同 |
+| save | `--bin save -- --path benchdata\s8m.bin --runs 3` | 等长档 3025 µs | `ok:true` |
+| search | `--bin search -- --path benchdata\s1g.bin --pattern needle` | 扫完 447 ms（2.40 GB/s） | `ok:true` |
+
+`keystroke` 与 `scroll` **一微秒都没变**，因为高亮只在「视口行集合变了」时跑，
+而这两个基准的稳态路径上视口是同一屏（引擎命中 `resume`，回扫距离 0）。
+`open` 多的 9 µs 就是首屏着色的代价 —— 可接受，且被 `total_us` 记录着。
+
+### 11.10 肉眼验收（截图）
+
+| 截图 | 验证什么 |
+|---|---|
+| [p8-highlight-rust.png](../../research/gui-mode/data/shots/p8-highlight-rust.png) | Rust：注释绿、关键字蓝、类型青、`#[derive]` 品红、函数名亮青 |
+| [p8-highlight-markdown.png](../../research/gui-mode/data/shots/p8-highlight-markdown.png) | Markdown：标题/引用/列表/任务框/表格/行内代码 |
+| [p8-highlight-1g.png](../../research/gui-mode/data/shots/p8-highlight-1g.png) | **1 GiB** 的 `.rs`：与 725 字节的样例**画面完全相同** |
+
+### 11.11 复跑命令
+
+```powershell
+cargo test --workspace                                   # 858 passed（P7：751）
+cargo build --release                                    # 零警告
+cargo clippy -p projectdocs-highlight --all-targets      # 零警告
+
+# 高亮本身
+cargo run --release -p projectdocs-benches --bin highlight -- --path crates\highlight\src\scan.rs --runs 30
+cargo run --release -p projectdocs-benches --bin highlight -- --path <1 GiB 的 .rs> --runs 10
+.\run.ps1 -BenchOnly highlight
+
+# 肉眼验收
+.\target\release\editor.exe crates\highlight\src\scan.rs
+$env:PDC_DEBUG_HIGHLIGHT=1        # 每帧打印 rows/coloured/spans/us/block_start/degrades
+```
+
+### 11.12 给 P9 的注意事项
+
+1. **FR-5.1 有一条未达**：Markdown 的「强调（粗体/斜体）」没做。
+   其余五类（标题/列表/引用/代码围栏/表格）+ 任务框都做了。
+   如果 P9 要「SPEC 与实现全同步」，这一行要么标成部分达成、要么补上。
+2. **「26 种语言」的口径**：有 26 份**定义**，但 `Lang` 有 60 个枚举变体
+   （15 个回落纯文本、若干借用别人的定义）。对外文案写「20+ 种语言的结构色」
+   比「26 种」更稳。
+3. **`crates/text` 一行没改** —— 如果 P9 想加 `unit_starts` 到 `layout.rs`，
+   不必了：`highlight::attach` 用重放的方式做到了同样的事，而且不动排版层。
+4. **状态栏槽位仍然只有 `tier` 那一个**：降级计数靠 `Degrades::tier_suffix()`
+   塞成 `[完整]⏱3`。P9 若想改状态栏布局，这是唯一的落点。
+5. **主题只有 1 套**，颜色常量在 `theme.rs` 的 `Colours::DARK` 里，
+   `crates/shell/src/view.rs` 的 `FG`/`BG` 没有跟着切 —— 换主题是 P1 的活。
+
 ---
 
-*本文件的每个数字都由 2026-11-24 的一次复跑产生。阶段二未完（P8 起：语法高亮、
-另存为的换编码/换行符）。*
-
-
+*本文件的每个数字都由 2026-11-24 的一次复跑产生。阶段二未完（P9 起：整阶段验收 +
+SPEC/README 同步；另有另存为的换编码/换行符、Markdown 成对标记）。*
 

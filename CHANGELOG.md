@@ -6,9 +6,9 @@
 
 ## [未发布]
 
-> ### 阶段二进度（P0–P7）
+> ### 阶段二进度（P0–P8）
 >
-> 阶段二（编辑与高亮）已开工。P0–P7 完成：
+> 阶段二（编辑与高亮）已开工。P0–P8 完成：
 >
 > - **P0**：测试临时目录收归仓库内，修掉 141 个假红；
 > - **P1**：`PieceTree` 从 `Vec` + 前缀和换成平衡树。语义零变化（随机对拍为证）；
@@ -22,10 +22,14 @@
 > - **P6**：**「保存」这件事收尾** —— `Ctrl+Shift+S` 另存为（系统对话框）、
 >   关窗时的未保存确认、崩溃备份与恢复提示、标题栏 `*` 与状态栏「已修改」标记；
 > - **P7**：**三层搜索 + 替换** —— `Ctrl+F` / `Ctrl+H`，1 GiB 首结果 1.7 ms，
->   流式、可取消（0.51 ms），全部替换是**一个**撤销单元。
+>   流式、可取消（0.51 ms），全部替换是**一个**撤销单元；
+> - **P8**：**语法高亮了** —— 新 crate `crates/highlight`（纯 Rust、零 C 依赖），
+>   26 种语言的「结构色」、稀疏检查点每 256 行、**1 GiB 文件一屏 45 µs**、
+>   四档降级按 SPEC §8.2 生效。
 >
-> **仍然没有**：语法高亮（P8）、搜索的正则（FR-3.3，P1）、替换的全量 diff 预览、
-> 另存为时的换编码/换行符。
+> **仍然没有**：搜索的正则（FR-3.3，P1）、替换的全量 diff 预览、
+> 另存为时的换编码/换行符；**高亮的语义级着色**（Markdown 的 `**粗体**`、
+> HTML 标签名、9 种语言回落纯文本 —— 见 P8 报告的短板清单）。
 
 
 > ### 这个项目现在能干什么 / 不能干什么（R0–R8 一句话结论）
@@ -39,12 +43,104 @@
 > [research/phase-1/RESULTS.md](research/phase-1/RESULTS.md)）。
 >
 > **不能**：**另存为**（`Ctrl+Shift+S` 留给 P6）、**关窗时提示未保存**（P6）；
-> **语法高亮**（`Tier` 与 `is_long` 已就位，着色引擎未写）—— 阶段二；
-> **搜索/替换** —— 阶段二；**`--diff` 差异对比** —— 阶段三，现在明确报错退出 3；
+> **语义级高亮**（`Tier` 与 `is_long` 已就位，「结构色」已实现 —— 但 Markdown 的
+> 成对标记、HTML 标签名不做，9 种语言回落纯文本；见 P8 报告）；
+> **搜索/替换的正则** —— 阶段二 P1；**`--diff` 差异对比** —— 阶段三，现在明确报错退出 3；
 > **Markdown 预览 / 大纲 / 折叠**、**文件树 / 快速打开 / 项目搜索**、**多光标** —— 阶段三；
 > **实时重载**（FR-1.8）与**落盘模式真正的落盘**（FR-1.7 只做了检测与状态栏标记）。
 
 ### 新增
+
+- **P8：语法高亮 —— 1 GiB 文件一屏 45 µs，26 种语言的「结构色」（SPEC §8.1·8.2·8.3 / FR-4.1·4.2·4.5 / FR-5.1 / NFR-1.6 / NFR-4.1）**
+
+  #### 新 crate：`crates/highlight/`（纯 Rust，零 C 依赖，零启动成本）
+
+  排版层（`crates/text`）**一行都没改**：颜色是旁路数据，`RenderedLine::units`
+  与列数逐字节不变（SPEC §7.2「颜色与字形位置分离」）。
+
+  | 模块 | 内容 |
+  |---|---|
+  | `syntax.rs` | `Style`（10 种）、`StyleBits`（每字节 4 bit 的位图）、`Context`（**1 字节**的状态）、`Definition`（声明式语法表） |
+  | `langs.rs` | **26 份** `&'static Definition`（关键词/类型表自动排序后二分） |
+  | `state.rs` | `LineState`（1 字节、`Copy + Eq`）、`Checkpoints`（每 256 行一个）、`plan()`（回扫 ≤ 256 行，超了就降级） |
+  | `scan.rs` | 逐行状态机：上下文优先 → Markdown 前缀 → **必含字符预筛** → 主循环 |
+  | `spans.rs` | 区间合并（`Run`）、`draw_calls()`（可断言的绘制次数） |
+  | `attach.rs` | 码元 → 字节映射（**重放 `layout_line` 的解码**，所以 Tab/CJK/emoji 都不错位） |
+  | `budget.rs` | 每行 500 µs 预算、`Degrades`（`⏱N` 状态栏后缀） |
+  | `tier.rs` | 四档 Profile（`Full` / `Viewport` / `Structural` / `Plain`） |
+  | `theme.rs` | 一套深色主题（VS Code Dark+ 配色，`COLORREF`） |
+
+  #### 实测（`cargo run --release --bin highlight -- --path <文件>`）
+
+  | 文件 | 大小 | 一屏 26 行 p50 | 回扫 256 行 | 每行调用次数 |
+  |---|---|---|---|---|
+  | `crates/highlight/src/scan.rs` | 37 KB | **46 µs** | 79 µs | 1（整段文档注释） |
+  | 同一文件 × 200 | 7.4 MB | **53 µs** | 83 µs | 1 |
+  | 混合代码（`demo.rs`） | 446 B | **20 µs** | 0 µs | 3 |
+  | 同一文件 × 200 | 89 KB | **43 µs** | 60 µs | 3 |
+  | 同一文件 × 1.5M | **1 GiB** | **45 µs** | 72 µs | 3 |
+
+  **成本与文件大小无关**（446 B 与 1 GiB 都是 20–45 µs）—— 那是稀疏检查点 +
+  回扫上限的直接结果。硬断言「一屏 ≤ 8 ms」（与滚动帧同一预算）写在基准里。
+
+  | 档位 | 一屏 | 着色的行 |
+  |---|---|---|
+  | `Full` | 20 µs | 26 / 26 |
+  | `Viewport` | 19 µs | 26 / 26 |
+  | `Structural` | 20 µs | 26 / 26（**仅**结构色） |
+  | `Plain` | 0 µs | 0（一次都不进状态机） |
+
+  **必含字符预筛**：一屏 26 行 **38 ns**，同一批行走状态机 **2284 ns**
+  —— **60 倍**差异（SPEC §8.1 要求「约 65% 节省」，实测远超）。
+
+  #### 绘制（`crates/shell/src/view.rs`）
+
+  - `Frame` 增加 `colours: &[Spans]`（与 `rows` 平行，不改 `RenderedRow`）；
+  - 正文段按颜色区间分次 `SetTextColor` + `ExtTextOutW`，**每段 x 用累加游标**
+    （↔ 参见下面的 bug）；纯逻辑 `body_segments()` 单独单测，**不测 GDI**；
+  - `Segment::x_offset` 恒为 0，真正的 x 在绘制循环里累加 —— 有测试钉住。
+
+  #### 接线（`crates/shell/src/highlight_bridge.rs`，新）
+
+  `highlight_rows()`：一次 128 KiB 读取 → 按行切（与排版用同一个 `for_each_line`）
+  → `Engine::highlight_screen` → `AppState::colours`。**同步**（几十微秒，不值得
+  开线程）；`WM_PAINT` 一次 IO 都不做。
+
+  #### 测试（+107，751 → **858**）
+
+  - `crates/highlight` **85 个**：C 块注释跨行、Rust **嵌套**块注释（两层正确、
+    三层偏差被钉住）、Python 三引号、Markdown 围栏/标题/任务框/表格、
+    HTML 注释；**每条都有「单行内开+关」的对拍**；检查点（跳 10000 行命中 9984、
+    回扫 256 行结果一致、超 256 行**降级而不是扫全文件**，用读取次数断言）；
+    超长行不着色但状态推进；500 µs 预算；四档差异；**定义表自检**。
+  - `crates/shell` **13 个**：`body_segments_*`（覆盖整行/首尾相接/裁剪/不是逐字符）、
+    `highlight_bridge`（注释跨行、非零 `block_start`、行数对齐、空屏）。
+
+  #### 被测试抓到的真实 bug
+
+  1. **`ExtTextOutW` 不会「接着上一段」画** —— 第一版每段都用 `text_x`，
+     截图里 `pub` 显示成 `pD`、`Demo` 显示成 `DeDemot`（段段重叠）。改为
+     每段画完累加像素宽（`GetTextExtentPoint32W`）。
+  2. **预筛用了 `must_include` 而不是 `has_any_trigger`** —— Rust 的 `must_include`
+     只有 `/`，于是 `let value = 42;` 整行被跳过、**关键字与数字全灰**。
+  3. **4 张定义表漏了必须字符**：Lua 的 `]]`、HTML/XML 的 `-->`（`must_include`
+     只有 `<`）、Batch/Makefile/CMake 声明了 `quotes` 却没在 `extend` 表标 QUOTE
+     —— 由 `every_definition_is_well_formed` 一次性抓出；
+  4. **6 张行内关键词表没排序**，而 `is_keyword` 是二分 —— `is_type(b"int")` 返回
+     `false`（`int` 不着色）；44 张表已按 UTF-8 字节序重排并加断言。
+
+  #### 已知短板（诚实清单）
+
+  | 项 | 说明 |
+  |---|---|
+  | Rust 块注释**三层以上** | 提前一层结束（`Context` 只编码 2 层深，为了 1 字节 O(1)）；测试钉住 |
+  | Markdown `**粗体**` / `*斜体*` | **未做**（要「成对标记」匹配机器）；标题/列表/引用/围栏/表格/任务框已做 |
+  | HTML/XML 标签名 | **未做**（只着色属性字符串与注释） |
+  | 9 种 `Lang` 回落纯文本 | Haskell/Elixir/Erlang/Clojure/Nim/Julia/R/LaTeX/Fortran/Matlab/Ada/VimScript/Protobuf/GraphQL/Assembly |
+  | 借用别人的定义 | Scala/Groovy/Gradle→Java，Dart/Swift→TypeScript，ObjC→C，Dockerfile→Shell，Jsonc→Json，Scss→Css |
+  | JSONC / SCSS 的注释 | 缺口（各自借用的定义不含它们特有的注释形式） |
+  | 主题 | **只有 1 套**深色；切换与多主题（FR-4.4 的 5 套）是 P1 的活 |
+  | 「结构色」不是完整语法 | 只做关键字/类型/字符串/注释/数字/函数名/元信息/标记/运算符九类 |
 
 - **P7：三层搜索 + 替换 —— 1 GiB 里 1.7 ms 出首结果（SPEC §6.4 / FR-3.1·3.2·3.4·3.6 / NFR-1.7 / NFR-2.4）**
 

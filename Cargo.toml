@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/core",
     "crates/text",
+    "crates/highlight",
     "crates/platform",
     "crates/shell",
     "crates/testutil",
@@ -18,6 +19,10 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 projectdocs-core = { path = "crates/core" }
 projectdocs-text = { path = "crates/text" }
+# P8：Fast Layer 语法高亮（SPEC §8）。**零第三方依赖**（NFR-4.1）——
+# 语法表编译进二进制（§9.1 第 1 层），不引 regex / tree-sitter，
+# 理由写在 crates/highlight/src/syntax.rs 的模块文档里。
+projectdocs-highlight = { path = "crates/highlight" }
 projectdocs-platform = { path = "crates/platform" }
 # 仅测试用（见 crates/testutil/Cargo.toml：它不是 dev-dependency，因为单测在 lib target 里，
 # 而 dev-dependency 只对 test/bench target 可见）。

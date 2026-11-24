@@ -80,8 +80,16 @@ path = "src/bin/save.rs"
 name = "search"
 path = "src/bin/search.rs"
 
+# `highlight`：一屏 26 行着色要多久、回扫 256 行的代价、四档分别是多少 ——
+# P8 的验收（SPEC §8.1·8.2 / FR-4.1·4.2·4.5 / NFR-1.6）。硬断言「一屏 ≤ 8 ms」
+# （与滚动帧同一预算），因为高亮挂在滚动路径上。
+[[bin]]
+name = "highlight"
+path = "src/bin/highlight.rs"
+
 [dependencies]
 projectdocs-core.workspace = true
+projectdocs-highlight.workspace = true
 projectdocs-text.workspace = true
 # 基准要能指定线程数（SPEC §7.3 的加速比表就是这么测出来的）。
 rayon.workspace = true

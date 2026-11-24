@@ -255,7 +255,7 @@ if ($PSBoundParameters.ContainsKey('Bench') -or $BenchOnly) {
     $lines = New-Object System.Collections.Generic.List[string]
 
     # 要跑哪些（裸 `-Bench` 跑全部；`-BenchOnly open,scroll` 只跑指定的）。
-    $all = @('gen', 'open', 'bw', 'probe', 'tb2', 'scroll', 'edit', 'keystroke', 'save', 'search', 'startup', 'tier')
+    $all = @('gen', 'open', 'bw', 'probe', 'tb2', 'scroll', 'edit', 'keystroke', 'save', 'search', 'startup', 'tier', 'highlight')
     $wanted = if ($BenchOnly) {
         ($BenchOnly -join ',') -split '[,\s]+' | Where-Object { $_ }
     } else {
@@ -281,6 +281,7 @@ if ($PSBoundParameters.ContainsKey('Bench') -or $BenchOnly) {
         search  = '1 GB 里搜一个词组：多久出首结果（NFR-1.7 的 1 s）、多久扫完、扫了多少字节、取消延迟？'
         startup = '真的启动一次 editor，T1（进程内 main → 首帧提交）是多少？'
         tier    = '这个文件被判到哪一档？超长行会不会卡死？'
+        highlight = '一屏 26 行着色多久（≤ 8 ms？）、回扫 256 行代价、四档各是多少？（P8 / SPEC §8）'
     }
 
     function Invoke-Bench {
@@ -384,6 +385,25 @@ if ($PSBoundParameters.ContainsKey('Bench') -or $BenchOnly) {
         Invoke-Bench tier @('--path', $s1g)
         Invoke-Bench tier @('--path', $s8m)
         Invoke-Bench tier @('--path', $ll100m, '--longline')
+    }
+    if ($wanted -contains 'highlight') {
+        # 高亮要一个**真实源码**文件：`s1g.bin` 没有扩展名 → 纯文本档（测不到状态机）。
+        # 所以这里拿本仓库的一个源文件当输入，并额外用 8 MiB 文件证明「与大小无关」。
+        $srcRs = Join-Path $repoRoot 'crates/highlight/src/scan.rs'
+        Invoke-Bench highlight @('--path', $srcRs, '--runs', '30') '真实源码（Rust）：一屏 26 行'
+        # 7 MB 的对照（同一个源文件重复 200 次，仍是 .rs 扩展名）：
+        # 一屏成本必须与 37 KB 的那份**同一量级** —— 那是「与文件大小无关」的证据。
+        $hlBig = Join-Path $dataDir 'highlight_big.rs'
+        if (-not (Test-Path $hlBig)) {
+            Write-Host "造 $hlBig（37 KB 源码 × 200 = 约 7.4 MB）……" -ForegroundColor Yellow
+            $chunk = [System.IO.File]::ReadAllBytes($srcRs)
+            $fs = [System.IO.File]::Create($hlBig)
+            for ($i = 0; $i -lt 200; $i++) { $fs.Write($chunk, 0, $chunk.Length) }
+            $fs.Close()
+        }
+        Invoke-Bench highlight @('--path', $hlBig, '--runs', '10') '4.3 MB 同名源码：成本应当与上一个同一量级'
+        Invoke-Bench highlight @('--path', $srcRs, '--runs', '10', '--tier', 'structural') '结构档：仅结构色'
+        Invoke-Bench highlight @('--path', $srcRs, '--runs', '10', '--tier', 'plain') '纯文本档：不着色'
     }
 
     Set-Content -Path $resultFile -Value $lines -Encoding UTF8

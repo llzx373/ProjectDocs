@@ -1,0 +1,14 @@
+[package]
+name = "projectdocs-highlight"
+description = "ProjectDocs Fast Layer 语法高亮：声明式语法表 + 逐行状态机 + 稀疏检查点（SPEC §8）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+# 只有 lang（语言枚举）与 tier（四档）两个纯决策模块，不碰 IO、不碰 Win32。
+projectdocs-text.workspace = true
+
+# **仅测试用**：单测要造临时文件（落在仓库内的 `.pdc-tmp/`）。
+projectdocs-testutil.workspace = true

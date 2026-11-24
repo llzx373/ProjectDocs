@@ -507,6 +507,17 @@ struct AppState {
     /// `paint` 要看它画那一行字），两处只在 [`note_search`] 里一起改 ——
     /// 与 `close_prompt` / `prompt` 同一条纪律。
     search_bar: Option<SearchBar>,
+    /// **P8**：当前视口每一行的颜色区间（与 `viewport.rows` **一一对应**）。
+    ///
+    /// # 为什么放在 `AppState`（窗口过程能看到的地方）而不是 `WindowRun`
+    ///
+    /// `WM_PAINT` 只读 `AppState` —— 它的全部内容都在 `with_cell` 的锁外被
+    /// **clone** 出来再绘制。颜色是「画什么」的一部分，所以必须在那里。
+    ///
+    /// 生产者是主线程的 `refresh_highlight`（在 `refollow` / `apply_scroll` /
+    /// `set_content` 之后调用一次），消费者是 `paint`。两者唯一的同步点是
+    /// 这把 `Mutex` —— 没有额外的队列、没有跨线程。
+    colours: Vec<projectdocs_highlight::Spans>,
 }
 
 /// **P7**：搜索条在窗口过程那一侧的形态（只有绘制需要的东西）。
@@ -680,6 +691,7 @@ impl AppState {
             close_prompt: None,
             backup_notice: None,
             search_bar: None,
+            colours: Vec::new(),
         }
     }
 
@@ -784,6 +796,23 @@ pub struct WindowRun {
     /// **主线程的权威值**。`AppState::search_bar` 只是它的绘制镜像，两处只在
     /// [`note_search`] 里一起改。结果集与后台任务都在这里 —— 窗口过程看不到它们。
     pub search: Option<SearchState>,
+    /// **P8**：这个文件的高亮引擎（检查点表 + 降级计数 + 复用缓冲）。
+    ///
+    /// # 为什么在主线程而不在窗口过程
+    ///
+    /// `Engine` 是 `&mut` 使用的（检查点表要长、缓冲要复用），而窗口过程拿不到
+    /// `&mut`。分工与 `viewport` 完全一致：主线程算好「每行什么颜色」写进
+    /// `AppState::colours`，`WM_PAINT` 只读。
+    ///
+    /// # 为什么 `None` 也要允许
+    ///
+    /// 打开失败 / 二进制档没有文档 —— 那时没有要着色的东西。
+    /// 第一次 `refresh_highlight` 时按 `(highlight_lang, highlight_tier)` 建。
+    pub highlight: Option<projectdocs_highlight::Engine>,
+    /// **P8**：这个文件被识别出的语言（给引擎用；打开时定下，永不改变）。
+    pub highlight_lang: projectdocs_text::Lang,
+    /// **P8**：这个文件的降级档位（打开时定下，永不提升 —— SPEC §8.2）。
+    pub highlight_tier: projectdocs_text::Tier,
 }
 
 /// **P7**：一次搜索会话的全部状态。
@@ -914,8 +943,15 @@ pub fn run_window(
         Layer::Eager => {
             // SPEC §6.1 步骤 1–6：映射 + 片段树 + 首屏 64 KiB + R3 的行切分与布局，
             // 全部在窗口可见之前完成 —— 所以窗口出现时第一帧就已经有内容。
-            let r = open_file_indexed(path, readonly, rows, index_enabled, manual_tier, trace);
+            let mut r = open_file_indexed(path, readonly, rows, index_enabled, manual_tier, trace);
             set_content(&r, t1_hint_ms());
+            // **P8**：首屏颜色。必须在**首帧之前**算好 —— 否则第一帧是灰的，
+            // 而用户看到的第一个画面就是「没有高亮」（然后第二帧才变色，闪一下）。
+            //
+            // 这一段是**打开路径上唯一新增的工作**：一次 128 KiB 读取（就是
+            // `set_content` 刚存进 `viewport` 的那些行）加几十微秒的状态机。
+            // `benches/open` 的 `total_us` 在守「打开仍是 ~200 µs」。
+            highlight_first_screen(&mut r);
             // ── ⑤ ShowWindow ──────────────────────────────────────────
             projectdocs_platform::show(hwnd);
             trace.mark(TRACE_WINDOW_SHOWN);
@@ -934,10 +970,11 @@ pub fn run_window(
             trace.mark(TRACE_WINDOW_SHOWN);
 
             // ── ④ 映射 + 建 Document（在可见之后）──────────────────────
-            let r = open_file_indexed(path, readonly, rows, index_enabled, manual_tier, trace);
+            let mut r = open_file_indexed(path, readonly, rows, index_enabled, manual_tier, trace);
             // 首帧在下面才发生（repaint_now），所以这里换真实内容仍然公平：
             // 两种顺序的「首帧」画的都是真实内容。
             set_content(&r, t1_hint_ms());
+            highlight_first_screen(&mut r);
             r
         }
     };
@@ -1024,6 +1061,15 @@ pub fn run_window(
         None
     };
 
+    // **P8**：高亮的两个输入在 `opened` 被移进 `WindowRun` **之前**取出来
+    // （`opened` 不实现 `Copy`，而这两个值只是 `Copy` 的小枚举/结构）。
+    let (highlight_lang, highlight_tier) = (
+        opened
+            .conformance
+            .as_ref()
+            .map_or(projectdocs_text::Lang::PlainText, |c| c.lang),
+        opened.tier,
+    );
     Ok(WindowRun {
         hwnd,
         opened,
@@ -1042,6 +1088,12 @@ pub fn run_window(
         force_quit: false,
         backup_found: None,
         search: None,
+        // **P8**：高亮引擎在第一次 `refresh_highlight` 时按下面的
+        // `(lang, tier)` 建 —— 打开路径本身一次都不碰它（`benches/open` 在守
+        // 「打开不因高亮变慢」）。语言取识别结果，档位取打开时的决策。
+        highlight: None,
+        highlight_lang,
+        highlight_tier,
     })
 }
 
@@ -1126,6 +1178,148 @@ fn set_content(r: &OpenResult, _t1_ms: u64) {
         s.set_viewport(vp);
         // 首屏 / 重新装内容：整窗重画。
         s.pending = DirtyRegion::whole();
+    });
+}
+
+/// **P8**：重算这一屏的颜色区间，写进 `AppState::colours`。
+///
+/// # 什么时候调
+///
+/// 视口**变了**就调一次 —— 三个入口：
+///
+/// | 入口 | 什么时候发生 |
+/// |---|---|
+/// | [`set_content`] | 打开文件（首屏） |
+/// | [`apply_scroll`] | 滚动 / 跳转 / `Ctrl+G` |
+/// | [`refollow`] | 编辑之后（重排一屏） |
+///
+/// 三处都是「`viewport.rows` 被换掉」的地方。把它们收敛到这一个函数，
+/// 就不会出现「某条路径忘了重算颜色」（那会让屏幕上显示上一屏的颜色，
+/// 是最难查的一类 bug）。
+///
+/// # 为什么是**同步**的（不是 `poll_index` 那种异步）
+///
+/// `poll_index` 之所以异步，是因为索引要扫全文（150 ms 级）。高亮的成本是
+/// 「一屏 26 行 × 几百字节」——`benches/highlight` 实测 **几十微秒**，远小于
+/// 一帧 8 ms。为它引入一条后台线程 + 轮询协议，换来的是「颜色会晚一帧到」
+/// （滚动时肉眼可见的抖动），而省下的那几十微秒本来就在预算里。
+///
+/// # 为什么不在 `WM_PAINT` 里算
+///
+/// 因为 `WM_PAINT` 拿不到 `&mut Document`（它只有 `AppState` 的 `Mutex`），
+/// 而着色要读字节。这条纪律与「重绘不读文件」（R5）是同一条：**绘制路径
+/// 一次 IO 都不做**。
+fn refresh_highlight(hwnd: HWND, run: &mut WindowRun) {
+    let (rows, top_line) = with_cell(|c| {
+        c.state
+            .as_ref()
+            .map(|s| (s.viewport.rows.clone(), s.viewport.top_line))
+            .unwrap_or_default()
+    });
+    if rows.is_empty() {
+        with_cell(|c| {
+            if let Some(s) = c.state.as_mut() {
+                s.colours.clear();
+            }
+        });
+        return;
+    }
+    let Some(doc) = run.opened.doc.as_mut() else {
+        return;
+    };
+    // 视口第一行的字节偏移：查一次索引（有 L2 细锚点时是二分，实测几微秒）。
+    //
+    // # 为什么不从 `Viewport` 带过来
+    //
+    // `scroll()` 内部算过这个偏移，但它没有把它放进 `ScrollOutcome` —— 加一个
+    // 字段要为「滚动」与「编辑重排」两条路径各改一处。这里查一次索引的代价是
+    // **微秒级**（`locate_line_cached` 命中 L2 锚点），而 `refresh_highlight`
+    // 是每帧一次 —— 仍在 8 ms 预算的千分之一以内。
+    //
+    // 查不到（无索引 / 超出覆盖范围）时退回 0：颜色会对不上行，但不会崩，
+    // 而且 `PDC_DEBUG_HIGHLIGHT` 会把 `block_start=0` 打出来。
+    let block_start = match &mut run.opened.index {
+        IndexState::Ready(idx) => idx
+            .locate_line_cached(top_line, doc, None)
+            .map(|p| p.byte_offset),
+        _ => None,
+    };
+    let block_start = block_start.unwrap_or(0);
+    // 这个文件的高亮引擎（第一次调用时建）。
+    //
+    // 语言与档位都是**打开时**就定下的（`conformance.lang` / `OpenResult::tier`），
+    // 所以这里只是把它们交给引擎 —— 没有任何探测、没有 IO。
+    let (lang, tier) = (run.highlight_lang, run.highlight_tier);
+    let engine = run
+        .highlight
+        .get_or_insert_with(|| projectdocs_highlight::Engine::new(lang, tier));
+    let out = crate::highlight_bridge::highlight_rows(doc, engine, &rows, block_start);
+    if highlight_debug() {
+        eprintln!(
+            "highlight: rows={} coloured={} spans={} us={} block_start={block_start} degrades={:?}",
+            rows.len(),
+            out.coloured_rows,
+            out.spans.len(),
+            out.us,
+            engine.degrades(),
+        );
+    }
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.colours = out.spans;
+        }
+    });
+    let _ = hwnd;
+}
+
+/// `PDC_DEBUG_HIGHLIGHT=1` 是否启用（结果缓存一次 —— 与 `scroll_debug` 同一条纪律：
+/// 调试开关本身在读的那一刻免费）。
+fn highlight_debug() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PDC_DEBUG_HIGHLIGHT").is_ok_and(|v| v == "1"))
+}
+
+/// **P8**：首屏着色（在 `set_content` 之后、首帧之前调用一次）。
+///
+/// # 为什么单独一个函数而不是直接调 `refresh_highlight`
+///
+/// 因为它的输入不是 `WindowRun`：这个时刻 `WindowRun` 还没建出来（`run_window`
+/// 正在拼它），而 `OpenResult` 里已经有 `doc` / `index` / `tier` 与首屏行。
+/// 于是这里**按 `OpenResult` 的字段**着色，与 `refresh_highlight` 共用
+/// `highlight_bridge::highlight_rows` 这一个真正干活的函数。
+///
+/// # 它必须发生在「首帧」之前
+///
+/// 否则第一帧是灰的，第二帧才变色 —— 用户看到一次闪烁。`benches/open` 的
+/// `total_us` 因此包含这一段的成本（实测几十微秒），这正是「打开不因高亮而
+/// 变慢」那条要求的可测形式。
+fn highlight_first_screen(r: &mut OpenResult) {
+    let Some(doc) = r.doc.as_mut() else {
+        return;
+    };
+    let rows = r.view.rows();
+    if rows.is_empty() {
+        return;
+    }
+    let lang = r
+        .conformance
+        .as_ref()
+        .map_or(projectdocs_text::Lang::PlainText, |c| c.lang);
+    let mut engine = projectdocs_highlight::Engine::new(lang, r.tier);
+    // 首屏的 `top_line` 是 0（`load_first_screen` 的语义），所以窗口起点是 0。
+    let out = crate::highlight_bridge::highlight_rows(doc, &mut engine, rows, 0);
+    if highlight_debug() {
+        eprintln!(
+            "highlight: first screen rows={} coloured={} us={}",
+            rows.len(),
+            out.coloured_rows,
+            out.us
+        );
+    }
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.colours = out.spans;
+        }
     });
 }
 
@@ -2172,6 +2366,8 @@ fn refollow(hwnd: HWND, run: &mut WindowRun, edit_us: u64) {
     // **P7**：第 1 层（可见区）的命中数 —— 视口变了（滚动/编辑/跳转都要走
     // 这条路径），所以这里重算一次。搜索条没开时它是 no-op。
     update_search_visible(run);
+    // **P8**：视口换了 → 颜色必须跟着换（见 `refresh_highlight` 的文档）。
+    refresh_highlight(hwnd, run);
     let _ = edit_us;
     invalidate(hwnd, dirty);
 }
@@ -2911,7 +3107,7 @@ fn paint(hwnd: HWND, hdc: HDC) {
     let (w, h) = client_size(hwnd);
     // 先在锁内把要画的东西 clone 出来，再在锁外绘制 —— GDI 调用要几毫秒，
     // 绝不能握着锁做（窗口过程会在同一线程上重入）。
-    let Some((status, rows, top_line, message, dirty, prompt, caret_px, selection_rows)) =
+    let Some((status, rows, top_line, message, dirty, prompt, caret_px, selection_rows, colours)) =
         with_cell(|c| {
         c.state.as_ref().map(|s| {
             // 本帧的脏区域 = 上次请求的；画过一次就清空（下一次请求会重新写）。
@@ -2940,6 +3136,11 @@ fn paint(hwnd: HWND, hdc: HDC) {
                     .or_else(|| s.search_bar.as_ref().map(|b| b.display.clone())),
                 s.caret_px,
                 s.selection_rows.clone(),
+                // **P8**：颜色区间。clone 是必要的：绘制在锁外进行，而
+                // `AppState::colours` 每帧都可能被下一帧重写。26 行的区间表
+                // 总量是「几个 `SmallVec` 级」的大小（一屏几十个 `Run`），
+                // 实测 clone 成本 < 1 µs。
+                s.colours.clone(),
             )
         })
     }) else {
@@ -2962,6 +3163,8 @@ fn paint(hwnd: HWND, hdc: HDC) {
         prompt: prompt.as_deref(),
         selection_rows: &selection_rows,
         caret_rect: caret_px,
+        // **P8**：这一屏的颜色区间（与 `rows` 平行，见 `Frame::colours`）。
+        colours: &colours,
     };
     // ── R5：滚动帧计时（只在 `PDC_DEBUG_SCROLL=1` 时记）────────────────
     //
@@ -3152,6 +3355,12 @@ pub fn apply_scroll(hwnd: HWND, run: &mut WindowRun, request: crate::scroll::Scr
     } else {
         DirtyRegion::body_only()
     };
+    // **P8**：视口换了 → 重算这一屏的颜色（滚动路径）。
+    //
+    // 放在 `invalidate` **之前**：`invalidate` 会同步走一遍 `WM_PAINT`
+    // （`UpdateWindow`），而 `paint` 读的就是 `AppState::colours` ——
+    // 顺序反了会画出一帧「上一屏的颜色配这一屏的文本」。
+    refresh_highlight(hwnd, run);
     invalidate(hwnd, dirty);
     if scroll_debug() {
         eprintln!("scroll move: top_line={new_top} bytes={bytes} status_changed={status_changed}");

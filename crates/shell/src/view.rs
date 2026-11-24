@@ -195,6 +195,19 @@ pub struct Frame<'a> {
     /// 这是「坐标换算只有一条链」在渲染侧的落点：`view` 一旦自己算，
     /// 就会有两个可能不一致的换算。
     pub caret_rect: Option<(i32, i32, i32, i32)>,
+    /// **P8**：每行的颜色区间（与 `rows` **一一对应**，长度不足时按「不着色」处理）。
+    ///
+    /// # 为什么是「与 rows 平行的切片」而不是塞进 `RenderedRow`
+    ///
+    /// `RenderedRow` 属于 `crates/text`（排版层），而颜色属于**语法**层。
+    /// 把颜色塞进去会让「排版」依赖「语法」—— 那是依赖方向的反转
+    /// （`text` 不该知道什么是关键字）。而平行的切片天然满足 SPEC §7.2
+    /// 「颜色与字形位置分离」：**排版结果不变，只多一份旁路数据**。
+    ///
+    /// 每个 `Spans` 里的 `Run.start/end` 是 `rows[i].line.units` 的**下标**
+    /// （UTF-16 码元序号），由 `projectdocs_highlight::attach::unit_starts`
+    /// 与排版用同一个解码器算出 —— 所以 CJK / emoji / Tab 都不会错位。
+    pub colours: &'a [projectdocs_highlight::Spans],
 }
 
 /// 字体对象（`Drop` 时删除）。
@@ -437,6 +450,118 @@ fn fill(hdc: HDC, brush: &Brush, r: RECT) -> bool {
     unsafe { FillRect(hdc, &r, windows::Win32::Graphics::Gdi::HBRUSH(brush.0 .0)) != 0 }
 }
 
+// ── P8：一行的「颜色分段」是纯逻辑，可以单测 ──────────────────────────────
+
+/// 一次 `ExtTextOutW` 要画的东西：`units[start..start+len]` 用 `colour`。
+///
+/// 三个字段都是**绘制层唯一认识的东西**：`start`/`len` 是码元下标与码元数
+/// （直接喂给 `ExtTextOutW` 的 `c`），`colour` 是已经查好的 `COLORREF`。
+/// 它不知道「样式」这个概念 —— 样式到颜色的映射发生在 [`body_segments`]。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Segment {
+    /// 起始码元下标（`units` 的下标）。
+    pub start: usize,
+    /// 码元数。
+    pub len: usize,
+    /// `COLORREF`（`0x00BBGGRR`）。
+    pub colour: u32,
+    /// **保留字段，恒为 0。**
+    ///
+    /// # 为什么它不再是「相对正文左缘的像素偏移」
+    ///
+    /// 第一版把每一段都放在 `text_x` 上（`x_offset = 0`），以为
+    /// `ExtTextOutW` 会「接着上一段」画 —— **它不会**：它从给定的 x 起笔。
+    /// 后果是几段叠在同一起点（第一张截图里 `pub` 显示成 `pD`、
+    /// `Demo` 显示成 `DeDemot`）。
+    ///
+    /// 现在真正的 x 由绘制循环里的**累加游标**给出（每段画完把它的像素宽
+    /// 加上去，见 `draw_frame` 的正文段）。这个字段因此不再参与定位，
+    /// 保留它是因为 `Segment` 是一个值类型、改动它的字段会牵动单测的形状；
+    /// 而**多一个恒 0 的字段**比「改掉一个已有字段的语义」更容易被发现
+    /// （单测 `body_segments_x_offset_is_informational` 钉住它恒为 0）。
+    pub x_offset: i32,
+}
+
+/// 计算一行要发几次 `ExtTextOutW`、每次画哪一段、用什么颜色。
+///
+/// # 输入
+///
+/// - `spans`：这一行的颜色区间（`None` / 空 = 整行默认色）。
+/// - `units`：这一行的码元数（`RenderedLine::unit_count()`）。
+///
+/// # 输出
+///
+/// 按码元下标升序、**首尾相接、无空隙**的分段列表。区间之间的空白由默认色段
+/// 补上 —— 所以「画出来的像素」与「不分段时」逐字相同，只是颜色不同。
+///
+/// # 这是本模块唯一的「一行 → 颜色段」逻辑
+///
+/// 单测（`body_segments_*` 那一组）直接测它，**不测 GDI**。理由与 R7 把排版
+/// 抽到 `crates/text` 是同一条：GDI 调用在测试里不可断言，而「分段对不对」
+/// 是可断言的。
+fn body_segments(spans: Option<&projectdocs_highlight::Spans>, units: u32) -> Vec<Segment> {
+    let n = units as usize;
+    if n == 0 {
+        return Vec::new();
+    }
+    let Some(spans) = spans else {
+        // 没有颜色：一行一次调用（与 P7 之前的绘制路径逐字节相同）。
+        return vec![Segment {
+            start: 0,
+            len: n,
+            colour: FG,
+            x_offset: 0,
+        }];
+    };
+    let mut out: Vec<Segment> = Vec::with_capacity(spans.len() * 2 + 1);
+    let mut cursor = 0usize;
+    for run in spans.as_slice() {
+        let start = run.start as usize;
+        let end = (run.end as usize).min(n);
+        if start >= n {
+            break;
+        }
+        // 区间之前那段默认色。
+        if start > cursor {
+            out.push(Segment {
+                start: cursor,
+                len: start - cursor,
+                colour: FG,
+                x_offset: 0,
+            });
+        }
+        let from = start.max(cursor);
+        if end > from {
+            out.push(Segment {
+                start: from,
+                len: end - from,
+                colour: projectdocs_highlight::colour(run.style),
+                x_offset: 0,
+            });
+        }
+        cursor = end.max(cursor);
+    }
+    // 最后一个区间之后的默认色尾巴。
+    if cursor < n {
+        out.push(Segment {
+            start: cursor,
+            len: n - cursor,
+            colour: FG,
+            x_offset: 0,
+        });
+    }
+    // 兜底：若区间表整个落在 `units` 之外（不该发生），仍然要画整行。
+    if out.is_empty() {
+        out.push(Segment {
+            start: 0,
+            len: n,
+            colour: FG,
+            x_offset: 0,
+        });
+    }
+    out
+}
+
 /// 画一帧。
 ///
 /// `width`/`height` 是**客户区**尺寸（不是窗口尺寸 —— 两者差一圈边框，用错状态栏会跑到
@@ -597,24 +722,69 @@ pub fn draw_frame(
                 }
 
                 // ── 正文：逐行 ExtTextOutW（GDI 评估 §3.2 的结论）──────────
-                let _ = SetTextColor(hdc, COLORREF(FG));
+                //
+                // **P8**：一行的颜色区间由 `frame.colours` 给出。有颜色的行按区间
+                // 分几次调用，没颜色的行仍然只有一次 —— 见 [`body_segments`]。
                 for (i, row) in frame.rows.iter().take(draw_n).enumerate() {
                     if row.line.units.is_empty() {
                         continue; // 空行没有要画的字形；跳过这次调用能省一点
                     }
                     let y = top_pad + i as i32 * geo.row_h + geo.baseline_off;
-                    // `c` 是**码元数**（UTF-16），不是字节数；传字节数会把中文截半。
-                    let _ = ExtTextOutW(
-                        hdc,
-                        geo.text_x,
-                        y,
-                        Default::default(),
-                        None,
-                        windows::core::PCWSTR(row.line.units.as_ptr()),
-                        row.line.units.len() as u32,
-                        None,
-                    );
+                    // 这一行的颜色区间（不足时当空 —— 那一行整行默认色）。
+                    let spans = frame.colours.get(i).filter(|s| !s.is_empty());
+                    let segs = body_segments(spans, row.line.unit_count());
+                    // **每一段的起始 x 必须累加**。
+                    //
+                    // # 为什么不能都从 `text_x` 画（被第一张截图抓到）
+                    //
+                    // `ExtTextOutW` 从给定的 x **起笔**、按字形推进。若每一段都从
+                    // `text_x` 开始，几段就会叠在一起（截图上是 `pub` 显示成
+                    // `pD`、`Demo` 显示成 `DeDemot`）。
+                    //
+                    // 所以每段画完之后要把**这一段的像素宽**加到游标上。宽度用
+                    // `GetTextExtentPoint32W` 量（GDI 评估 §3.2：39 字的行 0.17 ms，
+                    // 而这里量的是 3–10 个码元的一段，实测每段 ~3 µs；
+                    // `benches/highlight` 的 `frame_us` 在守 8 ms 预算）。
+                    //
+                    // # 为什么不用 `lpDx`（逐字形步进数组）
+                    //
+                    // `lpDx` 能省掉测量：给整行一次调用、用「段外字符步进 0」的
+                    // 数组把每一段画在自己的位置上。但那要一次 `GetCharWidth32W`
+                    // 拿到全部字形的步进并把它们复制进一个 `Vec<i32>` —— 每行一次
+                    // 分配，且**列宽口径**会与 `crates/text::width` 的两套（GDI 的
+                    // 真值 vs 本项目的近似）分叉。累加测量的写法与「不分段时」的
+                    // 绘制路径完全一致，只在段边界多看一次宽度。
+                    let mut cursor_x = geo.text_x;
+                    for seg in &segs {
+                        let _ = SetTextColor(hdc, COLORREF(seg.colour));
+                        let slice = &row.line.units[seg.start..seg.start + seg.len];
+                        if slice.is_empty() {
+                            continue;
+                        }
+                        let _ = ExtTextOutW(
+                            hdc,
+                            cursor_x,
+                            y,
+                            Default::default(),
+                            None,
+                            windows::core::PCWSTR(slice.as_ptr()),
+                            slice.len() as u32,
+                            None,
+                        );
+                        let mut sz = SIZE::default();
+                        if GetTextExtentPoint32W(hdc, slice, &mut sz).as_bool() {
+                            cursor_x += sz.cx;
+                        } else {
+                            // 量不出来就按列宽估：宁可差几个像素，也不能让后面
+                            // 所有段都叠在第一段上。
+                            cursor_x += seg.len as i32 * geo.char_w;
+                        }
+                    }
                 }
+                // 画完正文把颜色复原：下面的行号/光标/状态栏用的是别的颜色常量，
+                // 但它们都各自 `SetTextColor` —— 复原只是让「帧结束时 HDC 的状态」
+                // 与帧开始一致（GDI 状态会跨 `EndPaint` 保留在 DC 上）。
+                let _ = SetTextColor(hdc, COLORREF(FG));
 
                 // ── 行号：换一次字体，整列画完再换回 ──────────────────────
                 // 与正文分开两轮，是为了让正文那轮每行只有 1 次调用、0 次状态切换。
@@ -1396,6 +1566,189 @@ mod tests {
     fn draw_faults_are_distinct() {
         assert_ne!(DrawFault::NoDc, DrawFault::FillFailed);
         assert_ne!(DrawFault::NoResource("x"), DrawFault::NoResource("y"));
+    }
+
+    // ══ P8：一行 → 颜色分段（纯逻辑，不碰 GDI）══════════════════════════
+    //
+    // 这一组测的是 `body_segments`：**唯一的**「一行怎么切」的逻辑。
+    // 它不测 GDI（那在测试里不可断言），只测「切出来的段是否覆盖整行、
+    // 首尾相接、颜色对不对」。
+    //
+    // # 一个真实 bug 的来处（这组测试因此存在）
+    //
+    // 第一版把每段都画在 `text_x` 上（以为 `ExtTextOutW` 会「接着上一段」），
+    // 结果几段叠在一起 —— 截图里 `pub` 显示成 `pD`。修好之后，「每段画在
+    // 累加游标上」这件事由绘制循环负责，而**本函数只负责切**。
+    // 这里的第一条断言（`x_offset` 恒 0）是这个分工的可读形式。
+
+    use projectdocs_highlight::{Run, Spans, Style};
+
+    /// 造一个 `Spans`。
+    fn spans(items: &[(u16, u16, Style)]) -> Spans {
+        let mut s = Spans::new();
+        for &(start, end, style) in items {
+            s.push(Run { start, end, style });
+        }
+        s
+    }
+
+    #[test]
+    fn body_segments_without_colours_is_one_call() {
+        // 没有颜色 = 一行一次 `ExtTextOutW`，与 P7 之前逐字节相同。
+        let segs = body_segments(None, 10);
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].start, 0);
+        assert_eq!(segs[0].len, 10);
+        assert_eq!(segs[0].colour, FG);
+    }
+
+    #[test]
+    fn body_segments_for_an_empty_line_are_empty() {
+        assert!(body_segments(None, 0).is_empty());
+        assert!(body_segments(Some(&spans(&[(0, 5, Style::Keyword)])), 0).is_empty());
+    }
+
+    #[test]
+    fn body_segments_fill_the_gaps_with_the_default_colour() {
+        // `let` 在 0..3（关键字），其余默认色 —— 中间的空白必须补上，
+        // 否则那几列的像素根本不会被画（GDI 只画给它的那几个字形）。
+        let s = spans(&[(0, 3, Style::Keyword)]);
+        let segs = body_segments(Some(&s), 10);
+        assert_eq!(
+            segs,
+            vec![
+                Segment {
+                    start: 0,
+                    len: 3,
+                    colour: projectdocs_highlight::colour(Style::Keyword),
+                    x_offset: 0
+                },
+                Segment {
+                    start: 3,
+                    len: 7,
+                    colour: FG,
+                    x_offset: 0
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn body_segments_cover_every_unit_exactly_once() {
+        // 这条是**正确性的核心**：段必须首尾相接、覆盖 [0, n) 且不重叠。
+        // 漏一列就少画几个像素；重叠一处就会画两遍（第一版的 bug 正是重叠）。
+        let s = spans(&[
+            (0, 2, Style::Keyword),
+            (5, 9, Style::String),
+            (12, 14, Style::Comment),
+        ]);
+        let segs = body_segments(Some(&s), 20);
+        let mut next = 0usize;
+        for seg in &segs {
+            assert_eq!(seg.start, next, "段必须首尾相接（有空洞或重叠）");
+            assert!(seg.len > 0, "不许有零长段");
+            next += seg.len;
+        }
+        assert_eq!(next, 20, "必须覆盖整行");
+    }
+
+    #[test]
+    fn body_segments_merge_the_default_gap_between_adjacent_runs() {
+        // 两个紧邻的彩色区间（中间没有空隙）不该挤出一个零长的默认色段。
+        let s = spans(&[(0, 2, Style::Keyword), (2, 4, Style::String)]);
+        let segs = body_segments(Some(&s), 4);
+        assert_eq!(segs.len(), 2, "两段颜色，没有多余的默认段");
+        assert_eq!(segs[0].colour, projectdocs_highlight::colour(Style::Keyword));
+        assert_eq!(segs[1].colour, projectdocs_highlight::colour(Style::String));
+    }
+
+    #[test]
+    fn body_segments_clip_a_run_that_overflows_the_line() {
+        // 区间比码元数长（截断的行 / 区间来自别的口径）：必须裁到行内，
+        // 否则 `units[start..start+len]` 会 panic。
+        let s = spans(&[(0, 100, Style::Comment)]);
+        let segs = body_segments(Some(&s), 5);
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].len, 5, "裁到行内");
+    }
+
+    #[test]
+    fn body_segments_ignore_a_run_that_starts_past_the_line() {
+        let s = spans(&[(50, 60, Style::Comment)]);
+        let segs = body_segments(Some(&s), 5);
+        // 整行都是默认色（一个真实的兜底段，不是空表 —— 否则这一行不画字了）。
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].start, 0);
+        assert_eq!(segs[0].len, 5);
+        assert_eq!(segs[0].colour, FG);
+    }
+
+    #[test]
+    fn body_segments_never_produce_one_call_per_character() {
+        // SPEC §7.2 的实施口径：**按颜色区间调用，不是每字符一次**。
+        //
+        // # 上界是 `2 × 区间数 + 1`，不是「固定 3–5」
+        //
+        // 段数 = 彩色区间数 + 它们之间的默认色空隙数（+ 两端可能各一个）。
+        // 所以最坏是 `2 × runs + 1`：3 个区间 → 最多 7 段。**这是正确的**，
+        // 不是缺陷 —— 每个空隙确实要用默认色画一次（GDI 只画给它的字形）。
+        //
+        // 真实文件的实测（`benches/highlight` 的 `calls_per_line`）：
+        // 一个典型 Rust 源文件一屏 26 行**平均 3 次/行**（p50），因为大多数
+        // 行只有「关键字 + 默认」或整行注释（1 段）。这里用**故意最密**的
+        // 3 区间形态去钉上界，正是要让「不是逐字符」这件事可断言：
+        // 逐字符会是 10 段。
+        let s = spans(&[
+            (0, 3, Style::Keyword),
+            (4, 5, Style::String),
+            (8, 9, Style::Number),
+        ]);
+        let segs = body_segments(Some(&s), 10);
+        assert_eq!(
+            segs.len(),
+            6,
+            "3 个区间 + 3 个默认色空隙（前、中、尾）= 6 段"
+        );
+        assert!(
+            segs.len() <= 2 * 3 + 1,
+            "段数上界是 2 × 区间数 + 1（实际 {}）",
+            segs.len()
+        );
+        // 关键：**远小于字符数**。
+        assert!(segs.len() < 10, "绝不是逐字符（那会是 10 段）");
+    }
+
+    #[test]
+    fn a_whole_line_of_one_style_is_a_single_call() {
+        // 整行注释 / 整行字符串是**最常见**的有颜色情形 —— 必须只有 1 次调用。
+        let s = spans(&[(0, 40, Style::Comment)]);
+        let segs = body_segments(Some(&s), 40);
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].len, 40);
+        assert_eq!(segs[0].colour, projectdocs_highlight::colour(Style::Comment));
+    }
+
+    #[test]
+    fn a_typical_code_line_stays_within_five_calls() {
+        // 常态（不是最坏情形）：`let x = 1;` —— 关键字 + 默认 + 数字。
+        // 这是 SPEC §7.2 说的「3–5 次」对应的真实形态。
+        let s = spans(&[(0, 3, Style::Keyword), (8, 9, Style::Number)]);
+        let segs = body_segments(Some(&s), 10);
+        assert!(
+            segs.len() <= 5,
+            "`let x = 1;` 形态最多 5 段（实际 {}）",
+            segs.len()
+        );
+    }
+
+    #[test]
+    fn body_segments_x_offset_is_informational() {
+        // `x_offset` 不再参与定位（真正的 x 由绘制循环的累加游标给出）。
+        // 钉住它恒为 0，这样若有人想「用它来定位」会先被这条测试拦住。
+        let s = spans(&[(0, 1, Style::Keyword), (2, 3, Style::String)]);
+        for seg in body_segments(Some(&s), 4) {
+            assert_eq!(seg.x_offset, 0, "x_offset 恒为 0（定位靠累加游标）");
+        }
     }
 }
 
