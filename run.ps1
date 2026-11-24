@@ -269,7 +269,11 @@ if ($Verify) {
         @{ n = 'keystroke'; a = @('--path', $s1g, '--keys', '300');  what = 'NFR-1.5：1 GiB 单键 ≤ 16 ms（与大小无关）' }
         @{ n = 'highlight'; a = @('--path', (Join-Path $repoRoot 'crates/highlight/src/scan.rs'), '--runs', '20'); what = '§8.1：一屏 26 行着色 ≤ 8 ms' }
         @{ n = 'save';      a = @('--path', $s8m, '--runs', '3');    what = 'NFR-2.2：等长档只写 1 字节、峰值额外内存 ≤ 16 MiB' }
-        @{ n = 'search';    a = @('--path', $s1g, '--pattern', 'needle', '--mode', 'first'); what = 'NFR-1.7：1 GiB 首结果 ≤ 1 s（或明确无命中）' }
+        # search 这一项必须用**文件里真的存在**的串，并加 `--expect-hit`：
+        # 否则无命中时 `first_hit_us` 是 null，「首结果 ≤ 1 s」就成了一句空话 ——
+        # 这正是它过去一整个阶段静默通过的原因（`needle` 在 gen 的填充字母表里不存在）。
+        # `abcdefghij` 是填充串的前 10 个字符，1 GiB 里约 1,790 万处命中。
+        @{ n = 'search';    a = @('--path', $s1g, '--pattern', 'abcdefghij', '--mode', 'first', '--expect-hit'); what = 'NFR-1.7：1 GiB 首结果 ≤ 1 s（必须真的命中）' }
         @{ n = 'search';    a = @('--path', $s1g, '--pattern', 'needle', '--mode', 'stream', '--cancel-after-ms', '20'); what = 'NFR-2.4：取消延迟 ≤ 200 ms' }
         @{ n = 'scroll';    a = @('--path', $s1g, '--runs', '30');   what = 'NFR-1.6：帧 ≤ 8 ms 稳态、每帧 ≤ 128 KiB' }
     )
@@ -495,10 +499,17 @@ if ($PSBoundParameters.ContainsKey('Bench') -or $BenchOnly) {
     }
     if ($wanted -contains 'search') {
         # **三个数字一起看**（P7 / NFR-1.7）：
-        # ① 首结果必须 ≤ 1 s（硬断言，失败返回非零退出码）；
+        # ① 首结果必须 ≤ 1 s（硬断言，失败返回非零退出码）—— 但下面用的是无命中的串，
+        #    所以这一条在这里**不生效**（`first_hit_us` 是 null，断言空转）；
+        #    要验证 NFR-1.7 本身请跑 `-Verify`，那里是 `abcdefghij --expect-hit`；
         # ② 扫完的吞吐（它决定「最坏情况等多久」）；
         # ③ 实际扫了多少字节 —— 必须 ≈ 文件大小；显著更大说明窗口拼接在重扫。
         # 另外单独跑一次「取消延迟」：置标志之后多久真的停下来。
+        # `needle` 在这里**故意**是一个必然无命中的串（gen 的填充字母表里没有它）：
+        # 这几行测的是「无命中的代价」—— 扫完全文要多久，那是首结果延迟的**最坏上界**。
+        # 与 `-Verify` 的命中口径**不同**：那边必须真的命中（`abcdefghij --expect-hit`），
+        # 因为 NFR-1.7 问的是「搜到第一个结果要多久」。两种口径都要有，但别把它们混为一谈。
+        # 换串会让这几行与 P7/P8 的历史对照数字不可比，所以保留。
         Invoke-Bench search @('--path', $s1g, '--pattern', 'needle', '--mode', 'stream')
         Invoke-Bench search @('--path', $s1g, '--pattern', 'needle', '--mode', 'sync')
         Invoke-Bench search @('--path', $s1g, '--pattern', 'needle', '--mode', 'first')

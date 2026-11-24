@@ -24,22 +24,37 @@
 //! - `first_hit_us <= 1_000_000`（1 秒）；
 //! - 给了 `--cancel-after-ms` 时：`cancel_us <= 200_000`（200 ms —— 一个窗口
 //!   1 MiB 在 2.4 GB/s 下是 0.4 ms，200 ms 是 500 倍余量；超过它说明取消
-//!   检查点放错了位置）。
+//!   检查点放错了位置）；
+//! - 给了 `--expect-hit` 时：**必须真的命中**，扫完仍无命中就判失败。
 //!
 //! 断言不满足就返回失败退出码（不只是打印数字）—— 与 `keystroke` / `save` 同一纪律。
 //!
-//! # 为什么默认模式串是 `needle` 而不是随机串
+//! # 为什么要有 `--expect-hit`（一条曾经静默通过的假断言）
 //!
-//! `--pattern` 缺省取 `needle`：`gen` 造的 1 GiB 文件（`--line-width 120`）里
-//! 每个词都是稳定的填充词，所以「命中在哪里」是可预期的（`chunk-line` 之类）。
-//! 默认值给得**保证至少有一处**（否则 `first_hit_us` 是 `null`，断言无从谈起）。
-//! 想测「无命中」时显式传一个不存在的串。
+//! `first_hit_us <= 1 s` 在无命中时**是空断言**：`first_hit_us` 是 `null`，
+//! `is_none_or(..)` 直接为真。于是只要模式串打不中，这条断言就恒过 —— 它测的是
+//! 「无事发生」，而 NFR-1.7 问的是「搜到第一个结果要多久」。旧版 `run.ps1 -Verify`
+//! 正是踩了这个坑：它用 `needle` 搜 `gen` 造的填充文件，而填充字母表
+//! （`abcdefghijklmnopqrstuvwxyz0123456789ABC…`）里**根本没有** `needle` 这个子串
+//! （实测 1 GiB 里 0 处），所以那一项从来没有真正验证过首结果延迟。
+//!
+//! **为什么不在「无命中」时一律判失败**：无命中是**合法的测量场景** ——
+//! 「扫完全文要多久」是最坏情况的上界，`run.ps1 -Bench` 刻意用它做对照。
+//! 所以判据必须**显式声明**：要 NFR-1.7 的口径就传 `--expect-hit`；
+//! 不传时行为与本开关不存在时完全一致（向后兼容）。
+//!
+//! # 为什么默认模式串还是 `needle`
+//!
+//! `--pattern` 缺省仍取 `needle`，但这**不是**为了「保证有命中」——
+//! 恰恰相反，它在 `gen` 造的文件里**一定无命中**（原因见上）。保留它当默认值是为了
+//! `-Bench` 的历史对照数字（P7/P8 也是 `needle`）能继续可比。要用它验证首结果，
+//! 必须自己显式传一个文件里确实存在的串**并**加 `--expect-hit`。
 //!
 //! **用法**：
 //!
 //! ```text
 //! search --path benchdata\s1g.bin --pattern <串> [--mode stream|sync|first]
-//!        [--cancel-after-ms N] [--case-sensitive] [--whole-word]
+//!        [--cancel-after-ms N] [--case-sensitive] [--whole-word] [--expect-hit]
 //! ```
 //!
 //! **输出**：一行 JSON 到 stdout，其余诊断走 stderr。
@@ -68,7 +83,11 @@ fn main() -> ExitCode {
     }
 }
 
-/// 默认模式：`gen` 造的文件里每个词都是填充词，`needle` 保证至少出现一次。
+/// 默认模式串。
+///
+/// **它在 `gen` 造的文件里必然无命中**（填充字母表不含 `needle`）。默认值保持它，
+/// 只是为了 `-Bench` 里「无命中的代价」那几行与 P7/P8 的历史数字继续可比；
+/// 想验证 NFR-1.7 的首结果延迟，必须显式传一个确实存在的串并加 `--expect-hit`。
 const DEFAULT_PATTERN: &str = "needle";
 /// NFR-1.7：首结果的上限（µs）—— 1 秒。
 const FIRST_HIT_BUDGET_US: u64 = 1_000_000;
@@ -103,6 +122,9 @@ struct Args {
     cancel_after_ms: Option<u64>,
     case_sensitive: bool,
     whole_word: bool,
+    /// 「扫完仍未命中就判失败」。见模块文档：无命中本身是合法场景，
+    /// 所以这条判据只能由调用方显式声明，不能默认开启。
+    expect_hit: bool,
 }
 
 fn parse(args: &[String]) -> Result<Args, String> {
@@ -112,6 +134,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
     let mut cancel_after_ms = None;
     let mut case_sensitive = false;
     let mut whole_word = false;
+    let mut expect_hit = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -149,6 +172,10 @@ fn parse(args: &[String]) -> Result<Args, String> {
                 whole_word = true;
                 i += 1;
             }
+            "--expect-hit" => {
+                expect_hit = true;
+                i += 1;
+            }
             "--help" | "-h" => {
                 print_help();
                 std::process::exit(0);
@@ -163,6 +190,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
         cancel_after_ms,
         case_sensitive,
         whole_word,
+        expect_hit,
     })
 }
 
@@ -173,15 +201,16 @@ search — 1 GB 文件里搜一个词组：多久出首结果、多久扫完、�
 
 用法：
   search --path <文件> [--pattern <串>] [--mode stream|sync|first]
-         [--cancel-after-ms N] [--case-sensitive] [--whole-word]
+         [--cancel-after-ms N] [--case-sensitive] [--whole-word] [--expect-hit]
 
 选项：
   --path <文件>          要搜的文件
-  --pattern <串>         模式，默认 {DEFAULT_PATTERN}
+  --pattern <串>         模式，默认 {DEFAULT_PATTERN}（在 gen 造的文件里必然无命中）
   --mode <模式>          stream（默认，生产路径）/ sync（同线程）/ first（只取第一处）
   --cancel-after-ms <N>  扫描开始 N 毫秒后取消，报 cancel_us
   --case-sensitive       大小写敏感
   --whole-word           全词匹配
+  --expect-hit           扫完仍未命中就判失败（验证首结果延迟时必须加，否则「无命中」会让断言空转）
 
 输出：一行 JSON 到 stdout
   {{\"probe\":\"search\",\"mode\":\"stream\",\"pattern\":\"…\",\"file_bytes\":..,
@@ -211,16 +240,22 @@ fn run(args: &[String]) -> Result<bool, String> {
     };
 
     // ── 硬断言 ────────────────────────────────────────────────────────
-    // 没有命中时 `first_hit_us` 是 `null`：那时断言不适用（用户明确搜了一个
-    // 不存在的串，「多久出首结果」这个问题本身没有答案）。
+    // 没有命中时 `first_hit_us` 是 `null`，而 `is_none_or(..)` 对 `None` 恒为真 ——
+    // 也就是说「首结果 ≤ 1 s」在无命中时是一句空话。这不是可以默认忽略的小事：
+    // 正是它让 `run.ps1 -Verify` 的 search 项在 `needle` 打不中时静默通过了一整个阶段。
+    //
+    // 所以命中本身成为一条**可显式声明的判据**：调用方声明了「这里应该有命中」，
+    // 那扫完仍为 `null` 就是失败，而不是把断言跳过去。
+    let hit_ok = !a.expect_hit || first_hit_us.is_some();
     let first_ok = first_hit_us.is_none_or(|us| us <= FIRST_HIT_BUDGET_US);
     let cancel_ok = cancel_us.is_none_or(|us| us <= CANCEL_BUDGET_US);
-    let ok = first_ok && cancel_ok;
+    let ok = hit_ok && first_ok && cancel_ok;
 
     println!(
         "{{\"probe\":\"search\",\"mode\":\"{}\",\"pattern\":{},\"file_bytes\":{},\
          \"first_hit_us\":{},\"complete_us\":{},\"bytes_scanned\":{},\"hits\":{},\
-         \"cancel_us\":{},\"budget_first_hit_us\":{},\"budget_cancel_us\":{},\"ok\":{}}}",
+         \"cancel_us\":{},\"budget_first_hit_us\":{},\"budget_cancel_us\":{},\
+         \"expect_hit\":{},\"ok\":{}}}",
         a.mode.name(),
         json_string(&a.pattern),
         file_bytes,
@@ -231,9 +266,18 @@ fn run(args: &[String]) -> Result<bool, String> {
         opt_json(cancel_us),
         FIRST_HIT_BUDGET_US,
         CANCEL_BUDGET_US,
+        a.expect_hit,
         ok,
     );
-    if !ok {
+    if !hit_ok {
+        // 措辞要能直接被搜到：这是「假断言」那条坑的唯一出口。
+        eprintln!(
+            "search: 期望命中但未命中 —— 模式 {:?} 在 {} 里扫完 {} 字节一处都没有\
+             （--expect-hit 已给，所以这判定为失败；若本来就想测无命中，去掉 --expect-hit）",
+            a.pattern, a.path, bytes_scanned
+        );
+    }
+    if !first_ok || !cancel_ok {
         eprintln!(
             "search: 断言未通过 —— first_hit_us={:?}（上限 {FIRST_HIT_BUDGET_US}）、\
              cancel_us={:?}（上限 {CANCEL_BUDGET_US}）",
@@ -397,6 +441,71 @@ mod tests {
         assert_eq!(a.mode, Mode::Stream);
         assert_eq!(a.pattern, DEFAULT_PATTERN);
         assert!(a.cancel_after_ms.is_none());
+        // 向后兼容：不传 `--expect-hit` 时「无命中」仍是合法结果。
+        assert!(!a.expect_hit);
+    }
+
+    #[test]
+    fn parse_accepts_expect_hit() {
+        let a = parse(&["--path".into(), "x.bin".into(), "--expect-hit".into()]).unwrap();
+        assert!(a.expect_hit);
+    }
+
+    /// 这条是**假断言的回归测试**：同一个文件、同一份内容，
+    ///
+    /// * 不加 `--expect-hit`：扫完无命中 → `ok:true`（旧行为，`-Bench` 靠它测无命中的代价）；
+    /// * 加了 `--expect-hit`：扫完无命中 → `ok:false`（`-Verify` 靠它不再静默通过）。
+    ///
+    /// 用 `--mode first`：它只取第一处、立刻返回，测试不必等「扫完整份文件」，
+    /// 而判据（`first_hit_us.is_some()`）与模式无关。
+    #[test]
+    fn expect_hit_turns_a_miss_into_a_failure() {
+        let f =
+            projectdocs_testutil::TempPath::with_name("benches/search", "miss", b"aaa\nbbb\nccc\n");
+
+        let without = run(&[
+            "--path".into(),
+            f.str().into(),
+            "--pattern".into(),
+            "zzqqxxjj".into(),
+            "--mode".into(),
+            "first".into(),
+        ])
+        .unwrap();
+        assert!(without, "不声明 --expect-hit 时，无命中不应判失败");
+
+        let with = run(&[
+            "--path".into(),
+            f.str().into(),
+            "--pattern".into(),
+            "zzqqxxjj".into(),
+            "--mode".into(),
+            "first".into(),
+            "--expect-hit".into(),
+        ])
+        .unwrap();
+        assert!(!with, "加了 --expect-hit 却未命中，必须判失败");
+    }
+
+    /// 命中时 `--expect-hit` 不能倒过来误伤（否则 `-Verify` 会永远红）。
+    #[test]
+    fn expect_hit_passes_when_the_pattern_is_found() {
+        let f = projectdocs_testutil::TempPath::with_name(
+            "benches/search",
+            "hit",
+            b"aaa\nabcdefghij\nccc\n",
+        );
+        let ok = run(&[
+            "--path".into(),
+            f.str().into(),
+            "--pattern".into(),
+            "abcdefghij".into(),
+            "--mode".into(),
+            "first".into(),
+            "--expect-hit".into(),
+        ])
+        .unwrap();
+        assert!(ok);
     }
 
     #[test]
