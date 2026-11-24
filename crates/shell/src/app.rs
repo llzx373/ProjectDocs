@@ -87,6 +87,9 @@ pub const TRACE_FIRST_PAINT: &str = "first_paint";
 /// 这个标记说明「要画的每一行的字符与列宽都算好了」（R3）。「首屏成本与文件大小无关」
 /// 这个断言，看的就是这一步。
 pub const TRACE_FIRST_SCREEN_LAYOUT: &str = "first_screen_layout";
+/// **R6**：编码 / 换行 / 语言判定完成。插在 `first_screen_scan` 与
+/// `first_screen_layout` 之间，这样 `--startuptime` 能直接读出「识别花了多少」。
+pub const TRACE_CONFORMANCE: &str = "conformance";
 /// `DwmFlush` 返回 —— **T1 的可测终点**。
 pub const TRACE_FIRST_FRAME_COMMITTED: &str = "first_frame_committed";
 
@@ -160,6 +163,10 @@ pub struct OpenResult {
     /// 滚动逻辑要它来算 `PageDown` 的步长。它随 `WM_SIZE` 变化（见 `wnd_proc`），
     /// 这里的初值只用于「窗口刚建好、还没收到 `WM_SIZE`」的那一小段时间。
     pub initial_rows: usize,
+    /// **R6**：这个文件是什么（编码 / 换行 / 语言 / 二进制 / 只读 / 落盘）。
+    ///
+    /// `None` 只在打开失败时出现 —— 失败时没有字节可判。
+    pub conformance: Option<projectdocs_text::FileConformance>,
 }
 
 impl OpenResult {
@@ -182,6 +189,7 @@ impl OpenResult {
             doc: None,
             index: IndexState::Disabled,
             initial_rows: 1,
+            conformance: None,
         }
     }
 }
@@ -232,6 +240,18 @@ pub fn open_file_indexed(
     // 这里再做两件事：切行、排版。**仍然只碰首屏那 64 KiB。**
     let mut view = TextView::new();
     let mut error = None;
+
+    // ── R6：这个文件是什么（编码 / 换行 / 语言 / 二进制）───────────────
+    // 放在**排版之前**：排版要按识别出的编码解码，二进制判定也要先于「排一屏乱码」。
+    // `load` 只读一次 `min(文件大小, 1 MiB)`。
+    let conformance = projectdocs_text::load_conformance(&mut doc).ok();
+    trace.mark(TRACE_CONFORMANCE);
+
+    // R6：把编码交给视图 —— 首屏 / 滚动 / 跳转三条路径都会按它解码。
+    if let Some(c) = &conformance {
+        view.set_encoding(c.encoding);
+    }
+
     // 列数上限先给一个保守值：真实值要等 `draw_frame` 里量出字体宽度才知道。
     // 1280 px / 8 px ≈ 160 列，这里给 400 列（含 2 倍余量），超长行照样被截断。
     if let Err(e) = view.load_first_screen(&mut doc, visible_rows, LAYOUT_MAX_COLUMNS) {
@@ -264,6 +284,7 @@ pub fn open_file_indexed(
         doc: Some(doc),
         index,
         initial_rows: visible_rows,
+        conformance,
     }
 }
 
@@ -454,15 +475,35 @@ struct StatusParts {
     file_name: String,
     bytes: u64,
     t1_ms: u64,
+    /// **R6**：编码 · 换行 · 语言 三段合一（`None` = 还没识别出来）。
+    describe: Option<String>,
+    /// **R6**：`[只读]` / `[疑似二进制]` / `[落盘模式]` 这些可独立出现的标记。
+    flags: Vec<String>,
+    /// **R6**：状态栏最多能放多少个 UTF-16 码元（由 `WM_SIZE` 算出来）。
+    ///
+    /// `0` 表示「还不知道宽度」→ 不截断（首帧之前就是这个状态）。
+    /// 它不进状态栏文字，只决定 [`view::render_status_fitted`] 的截断级别。
+    max_units: u32,
 }
 
 impl StatusParts {
     /// **R5**：行数段 + 视口行号段一起重组。
     ///
     /// 两个段是**独立**的（见 `view::render_status` 的注释）：
-    /// 「共 N 行」由索引给，「行 M」由视口给。滚动只影响后者，索引完成只影响前者。
+    /// 「共 N 行」由索引给，「行 M」由视口给。滚动只影响后者，索引完成只影响前件。
+    /// **R6** 又加了「本文件是什么」那一段与若干标记，同样各占独立槽位。
     fn render_with_position(&self, lines: Option<&str>, position: Option<&str>) -> Vec<u16> {
-        view::render_status(&self.file_name, self.bytes, lines, position, self.t1_ms)
+        let flags: Vec<&str> = self.flags.iter().map(String::as_str).collect();
+        view::render_status_fitted(
+            &self.file_name,
+            self.bytes,
+            lines,
+            position,
+            self.describe.as_deref(),
+            &flags,
+            self.t1_ms,
+            self.max_units,
+        )
     }
 }
 
@@ -711,14 +752,24 @@ pub fn run_window(
 fn set_content(r: &OpenResult, t1_ms: u64) {
     let total_segment = status_segment(&r.index);
     let position = position_segment(0, r.view.top_line() == 0);
+    // **R6**：编码 · 换行 · 语言 + 可独立出现的标记。
+    let describe = r.conformance.as_ref().map(|c| c.describe_segment());
+    let flags: Vec<String> = r
+        .conformance
+        .as_ref()
+        .map(|c| c.status_flags())
+        .unwrap_or_default();
     let status = if let Some(err) = &r.error {
         view::to_wide(&format!("{} — 打开失败：{err}", r.file_name))
     } else {
-        view::render_status(
+        let flag_refs: Vec<&str> = flags.iter().map(String::as_str).collect();
+        view::render_status_full(
             &r.file_name,
             r.report.file_bytes,
             total_segment.as_deref(),
             Some(&position),
+            describe.as_deref(),
+            &flag_refs,
             t1_ms,
         )
     };
@@ -738,6 +789,9 @@ fn set_content(r: &OpenResult, t1_ms: u64) {
         file_name: r.file_name.clone(),
         bytes: r.report.file_bytes,
         t1_ms,
+        describe,
+        flags,
+        max_units: 0,
     };
     with_cell(|c| {
         let s = c
@@ -1019,16 +1073,27 @@ unsafe extern "system" fn wnd_proc(
             //
             // R5 的改动只有一点：`page_rows` 从新的客户区高度重新算出来，
             // 否则 `PageDown` 会一直按「窗口刚建时那么大」翻页。
-            let (_, h) = projectdocs_platform::size_from_lparam(lparam);
+            let (w, h) = projectdocs_platform::size_from_lparam(lparam);
             let scale = projectdocs_platform::dpi_scale(hwnd);
             let rows = crate::scroll::rows_for_height(
                 (h - view::scaled_status_bar_height(scale)).max(0),
                 view::scaled_line_height(scale),
             );
+            // **R6**：状态栏能放多少码元。状态栏字体比正文小（`-15` vs `-15`，但
+            // 状态栏是非等宽的雅黑），这里按「半个字宽」保守估：宁可早一点开始省略，
+            // 也不要让文字被窗口右边框硬切。左边留 10 px 内边距 + 右侧留 10 px。
+            let capacity = view::status_capacity_units(w, scale);
             with_cell(|c| {
                 if let Some(s) = c.state.as_mut() {
                     s.page_rows = rows;
                     s.viewport.page_rows = rows;
+                    s.status_parts.max_units = capacity;
+                    // 宽度变了 → 状态栏文字要按新容量重拼一次。
+                    let total = s.total_segment.clone();
+                    let pos = position_segment(s.viewport.top_line, s.viewport.exact);
+                    s.status = s
+                        .status_parts
+                        .render_with_position(total.as_deref(), Some(&pos));
                     s.pending = DirtyRegion::whole();
                 }
             });

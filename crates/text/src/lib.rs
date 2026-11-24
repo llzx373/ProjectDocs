@@ -21,16 +21,44 @@
 //!
 //! R0 的「零第三方依赖」纪律在 R3 被**有理由地**打破一次：`memchr` 是本 crate 唯一的依赖，
 //! 且只出现在 `lines` 的热点循环里（SPEC §7.3 的扫描吞吐目标决定了必须 SIMD）。
+//!
+//! # R6 补上的「这个文件是什么」（SPEC FR-1.2 ~ FR-1.8）
+//!
+//! 四个模块，全部只读**文件开头那一小段字节**，因此打开成本与文件大小无关：
+//!
+//! | 模块 | 回答什么 | 看多少字节 |
+//! |---|---|---|
+//! | [`encoding`] | 这是什么编码？怎么按块解码？ | 前 64 KiB（BOM 只 3 字节） |
+//! | [`eol`] | 换行符是 LF / CRLF / CR / 混合？ | 前 1 MiB |
+//! | [`lang`] | 这是什么语言（给 R7 的高亮用）？ | 路径 + 前 8 KiB |
+//! | [`conformance`] | 上面三条 + 二进制 / 只读 / 超大文件，一次给全 | 三者之最 |
+//!
+//! `conformance` 之所以是一个**独立类型**而不是三个字段散着传：状态栏要按固定顺序
+//! 显示六段信息（编码 / 换行 / 语言 / 二进制 / 只读 / 落盘），而 R5 的教训是
+//! 「两个信息挤进一个槽位，其中一个会把另一个顶掉」。把它们装进一个结构、由
+//! [`conformance::FileConformance::status_flags`] 统一产出标记列表，每一段就是**独立
+//! 的一项**，测试逐段断言。
 
 #![forbid(unsafe_code)]
 
 use projectdocs_core::ByteOffset;
 
+pub mod conformance;
+pub mod encoding;
+pub mod eol;
+pub mod lang;
 pub mod layout;
 pub mod lines;
 pub mod view;
 pub mod width;
 
+pub use conformance::{load as load_conformance, FileConformance, OverSizeMode};
+
+pub use encoding::{
+    detect as detect_encoding, Detected as DetectedEncoding, Encoding, LineDecoder,
+};
+pub use eol::{detect as detect_eol, Detected as DetectedEol, Eol};
+pub use lang::{detect as detect_lang, Detected as DetectedLang, Lang, Source as LangSource};
 pub use layout::{layout_line, LayoutStats, RenderedLine, DEFAULT_MAX_COLUMNS};
 pub use lines::{count_lines, for_each_line, nth_line, LineBlockScanner, LineFn, ScanState};
 pub use view::{

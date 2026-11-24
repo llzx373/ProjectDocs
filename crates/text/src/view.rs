@@ -73,6 +73,12 @@ pub struct TextView {
     more_follows: bool,
     /// 切分出的行总数（仅在读到的字节范围内）。
     scanned_lines: u64,
+    /// **R6**：本文件的编码。非 UTF-8 时排版前要先解码这个窗口。
+    ///
+    /// 为什么存在 `TextView` 上而不是每次调用都传：滚动 / 跳转 / 首屏三个入口
+    /// 都必须用**同一个**编码，否则同一个文件在不同滚动位置会被按不同方式解码。
+    /// 它由打开路径（`load_first_screen` 之前）设定一次，之后只读。
+    encoding: crate::encoding::Encoding,
 }
 
 impl TextView {
@@ -104,6 +110,18 @@ impl TextView {
     /// 这一屏点亮了多少行（诊断用）。
     pub fn scanned_lines(&self) -> u64 {
         self.scanned_lines
+    }
+
+    /// **R6**：设定本文件的编码。必须在任何 `load_*` / `layout_*` 之前调用。
+    ///
+    /// 默认是 [`Encoding::Utf8`]，所以 R1–R5 的既有调用点行为完全不变。
+    pub fn set_encoding(&mut self, encoding: crate::encoding::Encoding) {
+        self.encoding = encoding;
+    }
+
+    /// 本文件当前的编码。
+    pub fn encoding(&self) -> crate::encoding::Encoding {
+        self.encoding
     }
 
     /// 是否什么都没排（空文件 / 打开失败）。
@@ -284,6 +302,21 @@ impl TextView {
         self.top_line = first_line;
         self.scanned_lines = 0;
 
+        // ── R6：非 UTF-8 先解码这个窗口 ────────────────────────────────
+        //
+        // 解码是**逐窗口**的（不是整个文件）：`rest` 最多 128 KiB，解出来的 UTF-8
+        // 也只有几百 KiB，与 1 GiB 的文件无关。
+        //
+        // 注意这里再走一遍 `for_each_line` 而不是复用下面那条路径：解码后的字节
+        // 与 `rest` 的下标不再一一对应，硬塞进同一次遍历会让「`rel + len` 越界
+        // 防护」失效。两路分开、共用 `layout_line`，比在一路里塞条件清楚得多。
+        if self.encoding != crate::encoding::Encoding::Utf8
+            && self.encoding != crate::encoding::Encoding::Utf8Bom
+        {
+            self.layout_decoded(rest, skip_off, first_line, want, max_cols, skip > 0);
+            return;
+        }
+
         // 预算：只在需要的前 `want` 行上做排版。`for_each_line` 会把整段都切一遍
         // （R4 的索引需要那个），但**布局**只做前 `want` 行 —— 省下的是排版与 UTF-16 转换。
         let mut row_buf = RenderedLine::default();
@@ -311,6 +344,55 @@ impl TextView {
         // 且它确实是 `base_line` 的尾巴时才该丢。判据是「它没有行首」：
         // 它的行号就是 `base_line`，而用户要看的 `base_line` 那一行我们只拿到了后半截。
         if skip > 0 && !self.rows.is_empty() {
+            self.rows.remove(0);
+            self.top_line = first_line + 1;
+            for (i, r) in self.rows.iter_mut().enumerate() {
+                r.line_no = self.top_line + i as u64;
+            }
+        }
+    }
+
+    /// **R6**：把一段非 UTF-8 字节解码成 UTF-8，再按行排版。
+    ///
+    /// # 与 UTF-8 路径的差异（必须知道的两条）
+    ///
+    /// 1. **字节偏移不再等于 UTF-8 偏移**。`skip_off` 只用来给 `for_each_line`
+    ///    一个非零起点（它不影响行号），所以这里传 `0` 更诚实 —— 那个偏移属于
+    ///    原始字节，与解码后的切片无关。
+    /// 2. **`skip > 0` 仍然要丢掉第一项**：调用方给的 `skip` 是「原始字节里
+    ///    那条被截断的行尾之后」，解码后同样的语义仍然成立（第一项是那半行的尾巴）。
+    ///
+    /// 解码用 [`LineDecoder`](crate::encoding::LineDecoder)：它内部维护跨块的
+    /// 半个字符状态，所以窗口边界落在多字节字符中间时不会产生替换字符。
+    fn layout_decoded(
+        &mut self,
+        rest: &[u8],
+        _skip_off: ByteOffset,
+        first_line: u64,
+        want: usize,
+        max_cols: u32,
+        drop_first: bool,
+    ) {
+        let mut dec = crate::encoding::LineDecoder::new(self.encoding);
+        let text = dec.decode_all(rest);
+        let mut row_buf = RenderedLine::default();
+        for_each_line(text.as_bytes(), 0, |off, len, _eol| {
+            self.scanned_lines += 1;
+            if self.rows.len() >= want {
+                return;
+            }
+            let rel = off as usize;
+            if rel + len as usize > text.len() {
+                return;
+            }
+            let slice = &text.as_bytes()[rel..rel + len as usize];
+            layout_line(slice, 0, max_cols, &mut row_buf);
+            self.rows.push(RenderedRow {
+                line_no: first_line + self.rows.len() as u64,
+                line: row_buf.clone(),
+            });
+        });
+        if drop_first && !self.rows.is_empty() {
             self.rows.remove(0);
             self.top_line = first_line + 1;
             for (i, r) in self.rows.iter_mut().enumerate() {

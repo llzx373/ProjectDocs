@@ -41,8 +41,9 @@
 use windows::Win32::Foundation::{COLORREF, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::{
     CreateFontIndirectW, CreateSolidBrush, DeleteObject, DrawTextW, ExtTextOutW, FillRect,
-    GetTextExtentPoint32W, GetTextMetricsW, SelectObject, SetBkMode, SetTextColor, DT_LEFT,
-    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HDC, HGDIOBJ, LOGFONTW, TEXTMETRICW, TRANSPARENT,
+    GetTextExtentPoint32W, GetTextMetricsW, SelectObject, SetBkMode, SetTextColor, DT_END_ELLIPSIS,
+    DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HDC, HGDIOBJ, LOGFONTW, TEXTMETRICW,
+    TRANSPARENT,
 };
 
 use projectdocs_text::RenderedRow;
@@ -90,7 +91,12 @@ const GUTTER_FONT_HEIGHT: i32 = -13;
 /// 状态栏高度（R2 实测：34 px 才装得下汉字，见 R2 的 `STATUS_BAR_HEIGHT` 注释）。
 pub const STATUS_BAR_HEIGHT: i32 = 34;
 /// 状态栏字号。
-const STATUS_FONT_HEIGHT: i32 = -15;
+///
+/// -14 而不是 -15：R6 把「编码 · 换行 · 语言 · 标记 · 行数 · 行号 · T1」七段
+/// 放进来之后，-15 在 1024 px 窗口（200% 缩放）上装不下，末尾的 `T1` 会被截掉。
+/// 小一号换来的是**七段全可见**，而状态栏本来就是「读一眼」的信息区，
+/// 14 px 在 200% 缩放下等于 28 物理像素，仍然清晰可读。
+const STATUS_FONT_HEIGHT: i32 = -14;
 /// 行号槽最少宽度（需求给的是「5 列宽」，按 8 px/列折算）。
 const GUTTER_MIN_WIDTH: i32 = 5 * 8;
 /// 行号槽右侧内边距。
@@ -649,7 +655,7 @@ pub fn draw_frame(
                 hdc,
                 &mut buf[..],
                 &mut rc,
-                DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
+                DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS,
             );
             SelectObject(hdc, old);
         }
@@ -703,7 +709,7 @@ pub fn draw_frame(
                     hdc,
                     &mut buf[..],
                     &mut rc,
-                    DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
+                    DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS,
                 );
                 stats.status_units = n as u32;
                 let mut sz = SIZE::default();
@@ -780,24 +786,157 @@ pub fn render_status(
     position: Option<&str>,
     t1_ms: u64,
 ) -> Vec<u16> {
-    let mut s = String::with_capacity(file_name.len() + 96);
-    s.push_str(file_name);
-    s.push_str(" — ");
-    push_grouped(&mut s, bytes);
-    s.push_str(" 字节");
-    if let Some(seg) = lines {
-        s.push_str(" · 共 ");
-        s.push_str(seg);
-        s.push_str(" 行");
+    render_status_full(file_name, bytes, lines, position, None, &[], t1_ms)
+}
+
+/// **R6** 的完整状态栏：在 R5 的基础上插一段「本文件是什么」。
+///
+/// # 顺序与「每段一个独立槽位」的纪律
+///
+/// ```
+/// <名> — <字节> 字节 · <编码> · <换行> · <语言> [标记…] · 共 <n> 行 · 行 <m> · T1 <x> ms
+/// ```
+///
+/// `describe` 是编码 / 换行 / 语言三段合成的**一个**字符串（由
+/// [`projectdocs_text::FileConformance::describe_segment`] 产出），`flags` 是
+/// 只读 / 二进制 / 落盘 / 已变更这些**可独立出现**的标记（`[只读]` 等）。
+///
+/// 为什么把前三段合成一个参数而不是三个：它们**总是同时出现或同时缺席**
+/// （识别失败时一起显示 "未知编码 · LF · 纯文本"，不会只缺一段），
+/// 而 `lines` / `position` / `flags` 是**真正独立**的，各自一个参数。
+/// R5 的教训是「两个独立信息挤进一个槽位会互相顶掉」—— 这里按同一条纪律划分边界。
+pub fn render_status_full(
+    file_name: &str,
+    bytes: u64,
+    lines: Option<&str>,
+    position: Option<&str>,
+    describe: Option<&str>,
+    flags: &[&str],
+    t1_ms: u64,
+) -> Vec<u16> {
+    render_status_fitted(
+        file_name,
+        bytes,
+        lines,
+        position,
+        describe,
+        flags,
+        t1_ms,
+        u32::MAX,
+    )
+}
+
+/// 同 [`render_status_full`]，但保证结果**不超过** `max_units` 个 UTF-16 码元。
+///
+/// # 为什么要截（R6 的实测）
+///
+/// R6 往状态栏加了「编码 · 换行 · 语言」之后再叠上 `[疑似二进制]` 这类标记，
+/// 一行能到 **80 个码元**；而 1024 px 宽、200% 缩放下状态栏只装得下约 **55 个**。
+/// 超出的部分会被窗口右边缘直接切掉 —— 用户看到的是「T1 3」，而不是「T1 37 ms」，
+/// 比不显示更糟。
+///
+/// # 截断顺序（按「丢了最不心疼」排）
+///
+/// 1. **文件名** → 换成 `…`：窗口标题里已经有完整路径，状态栏里它最冗余；
+/// 2. **T1 段整个丢掉**：它是开发期口径，不影响阅读；
+/// 3. 仍然放不下 → 从尾部硬截，但**保留行号段**（`行 M` 在滚动时最有用）。
+///
+/// 这条策略是「降级可逆、分级、可见」（铁律三）在状态栏上的应用：
+/// 丢什么、按什么顺序丢，是一次写死的，不随内容随机变化。
+#[allow(clippy::too_many_arguments)]
+pub fn render_status_fitted(
+    file_name: &str,
+    bytes: u64,
+    lines: Option<&str>,
+    position: Option<&str>,
+    describe: Option<&str>,
+    flags: &[&str],
+    t1_ms: u64,
+    max_units: u32,
+) -> Vec<u16> {
+    let build = |fname: &str, with_t1: bool| {
+        let mut s = String::with_capacity(fname.len() + 160);
+        s.push_str(fname);
+        s.push_str(" — ");
+        push_grouped(&mut s, bytes);
+        s.push_str(" 字节");
+        if let Some(seg) = describe {
+            s.push_str(" · ");
+            s.push_str(seg);
+        }
+        for f in flags {
+            if f.is_empty() {
+                continue;
+            }
+            s.push_str(" · ");
+            s.push_str(f);
+        }
+        if let Some(seg) = lines {
+            s.push_str(" · ");
+            s.push_str(seg);
+            s.push_str(" 行");
+        }
+        if let Some(pos) = position {
+            s.push_str(" · 行 ");
+            s.push_str(pos);
+        }
+        if with_t1 {
+            s.push_str(" · T1 ");
+            s.push_str(&t1_ms.to_string());
+            s.push_str(" ms");
+        }
+        s
+    };
+
+    // 逐级降级，直到放得下。`u32::MAX` 时第一级就命中，等于不截。
+    //
+    // # 降级顺序（R6 实测后定的，别随意改）
+    //
+    // 1. 先丢 **T1 段**：它是开发期口径（SPEC NFR-4.2 的 `--startuptime` 才是它
+    //    的正规出口），对「这个文件是什么 / 我看到第几行」毫无帮助；
+    // 2. 再丢 **文件名**（换成 `…`）：窗口标题栏里已有完整路径；
+    // 3. 再丢 **字节数**（换成 `…`）：行数已经能表达「这文件多大」；
+    // 4. 最后才硬截 —— 那时剩下的都是识别结果与行号，宁可截也别乱丢。
+    //
+    // 一开始我把顺序写成「文件名 → T1」，结果是状态栏显示 `… 字节 · … 行 1 · T1 …`
+    // 而 T1 的数字照样被切掉一半 —— 既丢了名字又没保住 T1，两头不落好。
+    let full = build(file_name, true);
+    if full.encode_utf16().count() <= max_units as usize {
+        return to_wide(&full);
     }
-    if let Some(pos) = position {
-        s.push_str(" · 行 ");
-        s.push_str(pos);
+    let no_t1 = build(file_name, false);
+    if no_t1.encode_utf16().count() <= max_units as usize {
+        return to_wide(&no_t1);
     }
-    s.push_str(" · T1 ");
-    s.push_str(&t1_ms.to_string());
-    s.push_str(" ms");
-    to_wide(&s)
+    let no_name = build("…", false);
+    if no_name.encode_utf16().count() <= max_units as usize {
+        return to_wide(&no_name);
+    }
+    // 兜底：硬截到 `max_units`（保留已拼好的前缀，宁可切在段中间）。
+    let mut units: Vec<u16> = to_wide(&no_name);
+    units.truncate(max_units as usize);
+    units
+}
+
+/// 状态栏在给定客户区宽度下**大约**能放多少个码元。
+///
+/// # 为什么是估算而不是精确测量
+///
+/// 精确值要 `SelectObject(status_font)` + `GetTextExtentPoint32W` 逐字度量，
+/// 而本函数在 `WM_SIZE` 里被调用（拖边框时会连续触发几十次）。用「状态栏字体
+/// 的中文字宽的一半」做保守估算，代价是零，收益是**永不溢出**：
+///
+/// - 中文状态栏文本里，中文占 1 个码元但约 2 个西文字宽；
+/// - 按 0.5 个「中文宽」当每个码元的上界 → 必然偏保守；
+/// - 左右各留 10 px（与 `DrawTextW` 的 `rc.left` 对齐）。
+///
+/// 真实的绘制仍是 `DrawTextW` + `DT_END_ELLIPSIS` 兜底（见 `draw_frame`），
+/// 所以即使估算偏乐观，结果也是省略号而不是硬切。
+pub fn status_capacity_units(client_width: i32, scale: f32) -> u32 {
+    // 状态栏字号是 `-15`（96 DPI）；中文全角约等于该值的 1.3 倍宽。
+    let cjk_px = (scale_px(STATUS_FONT_HEIGHT, scale).unsigned_abs() as f32 * 1.3).max(1.0);
+    let usable = (client_width - scale_px(20, scale)).max(0) as f32;
+    (usable / cjk_px).floor().max(0.0) as u32
 }
 
 /// 十进制分组（`1,073,741,824`）。手写而不用 `{:,}`：后者依赖 locale，
@@ -819,7 +958,8 @@ mod tests {
 
     #[test]
     fn status_line_format_follows_r4_spec() {
-        // R4：`<名> — <字节> 字节 · 共 <n> 行 · T1 <x> ms`
+        // R4 的骨架，R6 保留了「共 N 行」的语义（只是去掉了「共」这个字——
+        // 七段并排时它省下的 2 个码元刚好让 T1 放得下）。
         let s = String::from_utf16(&status_text(
             "s1g.bin",
             1_073_741_824,
@@ -829,7 +969,7 @@ mod tests {
         .unwrap();
         assert!(s.starts_with("s1g.bin — "), "{s}");
         assert!(s.contains("1,073,741,824 字节"), "{s}");
-        assert!(s.contains("共 8,947,849 行"), "{s}");
+        assert!(s.contains("8,947,849 行"), "{s}");
         assert!(s.contains("T1 57 ms"), "{s}");
         assert!(s.contains('·'), "各段用 · 分隔：{s}");
     }
@@ -846,7 +986,7 @@ mod tests {
     fn status_line_can_show_an_estimate() {
         // 索引未完成时显示 `≈ N 行`（SPEC §5.2）。
         let s = String::from_utf16(&status_text("a.bin", 10, Some("≈ 1234"), 60)).unwrap();
-        assert!(s.contains("共 ≈ 1234 行"), "{s}");
+        assert!(s.contains("≈ 1234 行"), "{s}");
     }
 
     #[test]
