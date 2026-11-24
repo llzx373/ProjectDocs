@@ -590,6 +590,22 @@ impl PieceTree {
         }
     }
 
+    /// 按文档顺序摊平全部片段（含 `lines`）。O(k)。
+    ///
+    /// 供 [`crate::edit::apply_ops`] 用：一次事务只摊平**一次**、重建**一次**，
+    /// 而不是逐条编辑各付一次 —— 那正是 P1 留下的 O(n·k) 债。
+    pub fn pieces_in_order(&self) -> Vec<Piece> {
+        self.all_pieces_full().collect()
+    }
+
+    /// 用一条新序列**整体替换**内容（规范化 + 中点重建各一次）。O(k)。
+    ///
+    /// 调用方保证 `pieces` 的字节顺序就是文档顺序；本函数会做规范化（合并相邻的
+    /// 同源连续片段），所以传进来「该合的没合」也没关系。
+    pub fn replace_all(&mut self, pieces: Vec<Piece>) {
+        *self = Self::build_balanced(&normalize_pieces(pieces));
+    }
+
     /// 结构性自检：汇总正确 + 平衡判据成立 + 相邻片段不可合并。
     ///
     /// 只在 `debug_assertions` 下真的检查（release 里是空函数）。

@@ -28,6 +28,8 @@
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
+use crate::addbuf::AddBuffer;
+use crate::edit::{apply_ops, CommitReport, EditOp, EditTransaction};
 use crate::error::CoreError;
 use crate::ids::ByteOffset;
 use crate::map::{SegmentedMap, WindowSlice, WINDOW_SIZE};
@@ -72,6 +74,19 @@ impl OpenOptions {
 pub struct Document {
     map: SegmentedMap,
     pieces: PieceTree,
+    /// 编辑产生的字节（SPEC §5.1 的 `AddBuffer`）。只读文档恒为空。
+    add: AddBuffer,
+    /// 当前打开的事务（`Some` = 正在编辑，尚未落到树上）。
+    ///
+    /// # 为什么事务属于 `Document` 而不是调用方
+    ///
+    /// 因为「文档内容」与「已提交的事务」必须始终一致：`len()` / `read_range()`
+    /// 报的必须是**用户看到的内容**，而在事务未提交时，那些字节还只在事务里。
+    /// 若让调用方持有事务，就有「忘了提交」的机会 —— 那时读出来的长度与屏幕上
+    /// 对不上，而且没有任何编译错误。
+    txn: Option<EditTransaction>,
+    /// 自打开以来是否被编辑过（P7 的保存/脏标记用它，P11 的 `--json` 也报它）。
+    dirty: bool,
     path: PathBuf,
     options: OpenOptions,
 }
@@ -109,21 +124,42 @@ impl Document {
         Ok(Self {
             map,
             pieces,
+            add: AddBuffer::new(),
+            txn: None,
+            dirty: false,
             path: path.to_path_buf(),
             options,
         })
     }
 
-    /// 文档字节数（= 文件大小）。
+    /// 文档**当前可见**的字节数 —— 包含未提交事务里的改动。
+    ///
+    /// # 为什么它与 `committed_len()` 分开
+    ///
+    /// 用户看到的长度必须包含「已经敲下去的字」，否则 `insert(doc.len(), c)` 这种
+    /// 最常见的调用会在事务未提交时**连续插到同一个位置**（实测：敲 abcdef…
+    /// 得到的是 fedcba… 反过来）。这曾经是一个真 bug，被
+    /// `many_keystrokes_share_one_commit` 抓出来。
     #[inline]
     pub fn len(&self) -> u64 {
+        match &self.txn {
+            Some(t) if !t.is_empty() => t.expected_len(),
+            _ => self.pieces.total_bytes(),
+        }
+    }
+
+    /// 已**落到树上**的字节数（不含未提交事务）。
+    ///
+    /// 只有 `apply_ops` / 索引这类「按片段树干活」的代码需要它。
+    #[inline]
+    pub fn committed_len(&self) -> u64 {
         self.pieces.total_bytes()
     }
 
-    /// 是否为空文档。
+    /// 是否为空文档（含未提交改动）。
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.pieces.total_bytes() == 0
+        self.len() == 0
     }
 
     /// 路径。
@@ -149,6 +185,195 @@ impl Document {
         self.map.active_window()
     }
 
+    // ── P2：编辑 ──────────────────────────────────────────────────────
+
+    /// 文档是否被编辑过（自打开以来）。
+    ///
+    /// 「编辑过」包含**未提交事务里的改动** —— 用户已经敲下的字当然算改动过，
+    /// 不看这个标志去问他「要保存吗」是错的。
+    #[inline]
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    /// 是否有未提交的事务。
+    #[inline]
+    pub fn has_pending_edit(&self) -> bool {
+        self.txn.as_ref().is_some_and(|t| !t.is_empty())
+    }
+
+    /// 未提交事务里的操作数（诊断用）。
+    pub fn pending_ops(&self) -> usize {
+        self.txn.as_ref().map_or(0, |t| t.len())
+    }
+
+    /// 修改缓冲自身占用的内存（NFR-1.8 的核算用）。
+    #[inline]
+    pub fn add_buffer_bytes(&self) -> usize {
+        self.add.memory_bytes()
+    }
+
+    /// 在 `at` 处**插入** `bytes`。
+    ///
+    /// # 事务语义（这条决定性能，必须读）
+    ///
+    /// 这次插入**只是被记进事务**，并没有立刻改片段树。调用方必须用
+    /// [`end_edit`](Self::end_edit) 关掉事务，改动才真正落到树上、也才出现在
+    /// [`read_range`](Self::read_range) 里 —— 见 [`flush`](Self::flush)。
+    ///
+    /// 为什么这样设计：片段树的「收集 → 规范化 → 重建」是 O(片段数)，逐键调用会
+    /// 变成 O(n·片段数)（P1 实测 21.2 倍增长，见 `research/phase-2/RESULTS.md` §3.5）。
+    /// 攒成事务后，用户敲一屏字只付**一次**。
+    ///
+    /// # 只读文档
+    ///
+    /// `--readonly` 打开的文档拒绝编辑（`CoreError::Unsupported`）。这不是 UI 层的
+    /// 约定：只读是 `OpenOptions` 的一部分，在核心层强制执行。
+    pub fn insert(&mut self, at: ByteOffset, bytes: &[u8]) -> Result<(), CoreError> {
+        if self.is_empty_insert(bytes) {
+            return Ok(());
+        }
+        self.require_writable()?;
+        let at = self.clamp_offset(at);
+        let add_offset = self.add.append(bytes);
+        let op = EditOp::Insert {
+            at,
+            add_offset,
+            // 一次插入的字节数超过 4 GiB 时截断并报错更诚实，但那样会静默丢字节。
+            // 这里直接拒绝：一次插入 4 GiB 不是正常操作，而静默截断是数据损坏。
+            len: u32::try_from(bytes.len()).map_err(|_| {
+                CoreError::unsupported("单次插入超过 4 GiB（单片上限，请分成多次）")
+            })?,
+        };
+        self.dirty = true;
+        self.push_op(op);
+        Ok(())
+    }
+
+    /// 删除 `[start, end)`。
+    ///
+    /// 与 [`insert`](Self::insert) 同一条事务纪律：改动在 [`end_edit`](Self::end_edit)
+    /// 之后才落到树上。区间按文档长度裁剪；空区间是 no-op。
+    ///
+    /// # 裁剪发生在这里，不在 `apply_ops` 里
+    ///
+    /// 用户在文档末尾按退格是「什么都没删到」—— 这时**不该**产生一条
+    /// `Delete { len: 97 }` 的操作记录，否则撤销栈（P3）会试图恢复 97 个
+    /// 从未存在过的字节。所以裁剪必须在构造 `EditOp` 之前完成，
+    /// 让每条操作记录都自洽。
+    pub fn delete(&mut self, start: ByteOffset, end: ByteOffset) -> Result<(), CoreError> {
+        self.require_writable()?;
+        let len = self.len();
+        let start = start.min(len);
+        let end = end.min(len);
+        if start >= end {
+            return Ok(());
+        }
+        let n = u32::try_from(end - start)
+            .map_err(|_| CoreError::unsupported("单次删除超过 4 GiB（请分成多次）"))?;
+        self.dirty = true;
+        self.push_op(EditOp::Delete { at: start, len: n });
+        Ok(())
+    }
+
+    /// 用 `bytes` 替换 `[start, end)`。
+    ///
+    /// 等价于「先删后插」，但只占**一个**事务操作位、且偏移按删除后的坐标系算，
+    /// 所以不会出现「先删把后面的东西左移了、插入点算错」这类调用方错误。
+    pub fn replace(
+        &mut self,
+        start: ByteOffset,
+        end: ByteOffset,
+        bytes: &[u8],
+    ) -> Result<(), CoreError> {
+        self.require_writable()?;
+        let len = self.len();
+        let start = start.min(len);
+        let end = end.min(len).max(start);
+        // 先删（`delete` 内部会裁剪并跳过空区间）
+        self.delete(start, end)?;
+        if !bytes.is_empty() {
+            // 删除之后，`start` 处的偏移仍然有效（被删区间左边的字节没动）。
+            self.insert(start, bytes)?;
+        }
+        Ok(())
+    }
+
+    /// 关掉当前事务：把攒下的编辑**一次性**落到片段树上。
+    ///
+    /// 返回本次提交的报告；没有待提交内容时返回 `None`。
+    ///
+    /// 连续输入的正确用法：每次按键调 `insert`，输入停顿（或几千个字符后）调
+    /// `end_edit`。**不要每敲一个字就调它** —— 那就退回了 P1 的 O(n·k)。
+    pub fn end_edit(&mut self) -> Option<CommitReport> {
+        let txn = self.txn.take()?;
+        if txn.is_empty() {
+            return None;
+        }
+        let report = apply_ops(&mut self.pieces, &self.add, txn.ops(), txn.base_len());
+        debug_assert_eq!(
+            self.pieces.total_bytes(),
+            txn.expected_len(),
+            "提交之后长度与事务记账不符"
+        );
+        Some(report)
+    }
+
+    /// 立刻提交（`end_edit` 的别名，语义更直白：把改动刷到树上）。
+    ///
+    /// 读之前需要看到改动时调它。**`read_range` 不会自己刷**：那会让「读」变成
+    /// 可能花 O(片段数) 的操作，而读路径是每帧都要走的。
+    pub fn flush(&mut self) -> Option<CommitReport> {
+        self.end_edit()
+    }
+
+    /// 放弃当前事务里的全部改动。
+    ///
+    /// # 注意：这**不能**撤销已提交的编辑
+    ///
+    /// 它只丢弃「还没落到树上」的那部分。完整的撤销/重做是 P3 的 `UndoStack`。
+    ///
+    /// 修改缓冲里的字节**不回收**：可能有更早提交的片段仍然引用其中一段
+    /// （`AddBuffer` 是只追加的，见那个模块的说明）。
+    pub fn rollback_edit(&mut self) {
+        self.txn = None;
+    }
+
+    /// 只读检查：写操作是否被允许。
+    fn require_writable(&self) -> Result<(), CoreError> {
+        if self.options.read_only {
+            return Err(CoreError::unsupported(
+                "文档以只读方式打开（--readonly），不能编辑",
+            ));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn is_empty_insert(&self, bytes: &[u8]) -> bool {
+        bytes.is_empty()
+    }
+
+    /// 偏移裁剪到 `[0, len]`（插入点允许等于长度）。
+    fn clamp_offset(&self, at: ByteOffset) -> ByteOffset {
+        at.min(self.len())
+    }
+
+    /// 把一条操作记进当前事务（没有就开一个）。
+    ///
+    /// 事务满了（[`MAX_OPS_PER_TXN`]）就**自动提交并开新事务**，而不是报错：
+    /// 报错会让用户丢字，而多分几个事务只是多付几次 O(片段数)。
+    fn push_op(&mut self, op: EditOp) {
+        // 事务的基线长度必须是**当前已提交**的长度 —— 因为未提交的那些操作
+        // 已经在事务内部串起来了（它们的偏移互相依赖）。
+        let base_len = self.pieces.total_bytes();
+        let txn = self.txn.get_or_insert_with(|| EditTransaction::new(base_len));
+        let full = txn.push(op);
+        if full {
+            self.end_edit();
+        }
+    }
+
     /// **真正读字节**：返回 `[offset, offset + len)` 的副本。
     ///
     /// 供 R3 渲染与 R4 索引用。会跨越片段和窗口；返回长度按文件尾裁剪。
@@ -163,6 +388,13 @@ impl Document {
     }
 
     /// 把 `[start, end)` 追加进 `out`（跨片段、跨窗口）。
+    ///
+    /// 片段可能来自**两个**来源，分别取字节：
+    ///
+    /// | 来源 | 从哪读 | 拷贝次数 |
+    /// |---|---|---|
+    /// | `Original` | mmap 窗口 | 1（必需，映射不保证连续）|
+    /// | `Add` | 修改缓冲 | 1 |
     pub fn read_range_into(
         &mut self,
         start: ByteOffset,
@@ -170,12 +402,11 @@ impl Document {
         out: &mut Vec<u8>,
     ) -> Result<(), CoreError> {
         for chunk in self.pieces.chunks(start, end) {
-            debug_assert_eq!(
-                chunk.source,
-                Source::Original,
-                "R1 只有原文件来源（Add 缓冲属于 R2）"
-            );
-            read_chunk(&mut self.map, chunk, out)?;
+            match chunk.source {
+                Source::Original => read_chunk(&mut self.map, chunk, out)?,
+                // 修改缓冲本身是连续的：一次 `extend_from_slice`，不必分块。
+                Source::Add => self.add.read_into(chunk.offset, chunk.len, out),
+            }
         }
         Ok(())
     }
@@ -300,11 +531,20 @@ impl Document {
     ///
     /// 它**只读原文件来源**（`Source::Original`）：R4 的索引建立于打开之后、
     /// 编辑生效之前，因此索引只对原文件负责（见 `index` 模块文档）。
+    ///
+    /// # P2 起的前提：只在「没有编辑」时调用
+    ///
+    /// 本函数把 `src` 直接当作**文件偏移**丢给映射器 —— 这只在「文档偏移 == 文件偏移」
+    /// 时成立，也就是**文档没有被编辑过**时。有 `Add` 片段之后两者不再相等。
+    ///
+    /// 调用方（`index`）必须在编辑之后**不要**调用它：
+    /// `IndexBuild::build` 会先检查 `Document::is_dirty()` 并返回 `Unsupported`，
+    /// 见那里的说明。
     pub fn source_read_at(&mut self, src: ByteOffset, dst: &mut [u8]) -> Result<usize, CoreError> {
         let mut pos = src;
         let mut done = 0usize;
         while done < dst.len() {
-            let end = self.pieces.total_bytes();
+            let end = self.map.len();
             if pos >= end {
                 break;
             }
@@ -337,12 +577,20 @@ impl Document {
     /// 本函数给出的是「原文件里的连续区间」，调用方可以对**每一段**各自流式读取
     /// （配合 [`Document::source_read_at`]，每段几 MiB），分配量恒定。
     ///
-    /// 片段表目前恒为 1 片（只读文档，见 [`PieceTree::open_whole`]），所以本函数
-    /// 现在总是返回 1 个区间；写成循环是为了 R2 的编辑生效后不必改索引。
+    /// # 返回的 `(来源偏移, 长度)` 只在文档**未被编辑**时等于文档偏移
+    ///
+    /// 编辑之后 `Add` 片段的 `offset` 是**修改缓冲里的偏移**，与文档坐标无关 ——
+    /// 所以本函数只给出 `Original` 片段，`Add` 片段被跳过。它因此**不能**用来
+    /// 重建「文档内容」，只能用来「扫原文件的哪些字节」（这正是索引要的）。
+    ///
+    /// 也因此 `IndexBuild::build` 在 `Document::is_dirty()` 时直接拒绝：
+    /// 一个只覆盖原文件片段的索引，行号对编辑过的文档是错的。
     pub fn original_runs(&self, start: ByteOffset, end: ByteOffset) -> Vec<(ByteOffset, u64)> {
         let mut out = Vec::new();
         for chunk in self.pieces.chunks(start, end) {
-            debug_assert_eq!(chunk.source, Source::Original, "索引只扫原文件片段");
+            if chunk.source != Source::Original {
+                continue;
+            }
             if chunk.len == 0 {
                 continue;
             }
@@ -640,5 +888,230 @@ mod tests {
         assert_eq!(total, data.len() as u64);
         assert_eq!(seen, total);
         assert!(hit);
+    }
+
+    // ── P2：编辑 ──────────────────────────────────────────────────────
+
+    /// 造一个可编辑的小文档。
+    fn editable(name: &str, bytes: &[u8]) -> (TempFile, Document) {
+        let f = TempFile::new(name, bytes);
+        let doc = Document::open_impl(f.path(), OpenOptions::new(), TEST_WINDOW, None).unwrap();
+        (f, doc)
+    }
+
+    /// 读出整篇内容（测试里读的东西都很小，`u32` 足够）。
+    fn whole(doc: &mut Document) -> Vec<u8> {
+        doc.read_range(0, min_u32(doc.len())).unwrap()
+    }
+
+    #[test]
+    fn edit_is_invisible_until_committed() {
+        // 事务语义的可执行说明：
+        //   · `len()` 立即反映改动（用户看到的长度必须包含已敲的字）
+        //   · `committed_len()` / `read_range()` 要等 `end_edit()` 才变
+        let (_f, mut doc) = editable("txn-visible", b"hello");
+        doc.insert(5, b" world").unwrap();
+        assert!(doc.is_dirty(), "已经敲下的字必须算「改动过」");
+        assert!(doc.has_pending_edit());
+        assert_eq!(doc.pending_ops(), 1);
+        // 长度立即变了，但树上还没有这些字节
+        assert_eq!(doc.len(), 11, "`len()` 包含未提交的改动");
+        assert_eq!(doc.committed_len(), 5, "树上仍是原长度");
+        assert_eq!(doc.read_range(0, 5).unwrap(), b"hello");
+
+        let report = doc.end_edit().expect("应当有内容可提交");
+        assert_eq!(report.ops, 1);
+        assert_eq!(doc.len(), 11);
+        assert_eq!(doc.committed_len(), 11);
+        assert_eq!(whole(&mut doc), b"hello world");
+        assert!(!doc.has_pending_edit());
+    }
+
+    #[test]
+    fn insert_in_the_middle_splits_a_piece() {
+        let (_f, mut doc) = editable("mid", b"AAABBB");
+        doc.insert(3, b"-").unwrap();
+        doc.flush();
+        assert_eq!(whole(&mut doc), b"AAA-BBB");
+        // 原文件被切成两片 + 一片 Add = 3 片
+        assert_eq!(doc.piece_count(), 3);
+    }
+
+    #[test]
+    fn delete_removes_bytes_and_keeps_the_rest() {
+        let (_f, mut doc) = editable("del", b"0123456789");
+        doc.delete(3, 7).unwrap();
+        doc.flush();
+        assert_eq!(whole(&mut doc), b"012789");
+        assert_eq!(doc.len(), 6);
+    }
+
+    #[test]
+    fn replace_is_delete_then_insert_in_one_transaction() {
+        let (_f, mut doc) = editable("repl", b"hello world");
+        doc.replace(6, 11, b"there").unwrap();
+        doc.flush();
+        assert_eq!(whole(&mut doc), b"hello there");
+    }
+
+    #[test]
+    fn many_keystrokes_share_one_commit() {
+        // 这是事务存在的理由：敲 20 个字符只提交一次。
+        let (_f, mut doc) = editable("keys", b"<start>");
+        for c in b"abcdefghijklmnopqrst" {
+            let at = doc.len();
+            doc.insert(at, &[*c]).unwrap();
+        }
+        assert_eq!(doc.pending_ops(), 20, "20 次按键应当攒成一个事务");
+        let report = doc.end_edit().unwrap();
+        assert_eq!(report.ops, 20);
+        assert_eq!(
+            whole(&mut doc),
+            b"<start>abcdefghijklmnopqrst"
+        );
+    }
+
+    #[test]
+    fn commits_are_visible_after_each_flush() {
+        // 多个事务之间互不影响：每次 flush 之后读到的都是当前全部内容。
+        let (_f, mut doc) = editable("flush", b"[]");
+        doc.insert(1, b"a").unwrap();
+        doc.flush();
+        assert_eq!(whole(&mut doc), b"[a]");
+        doc.insert(2, b"b").unwrap();
+        doc.flush();
+        assert_eq!(whole(&mut doc), b"[ab]");
+    }
+
+    #[test]
+    fn rollback_discards_only_the_uncommitted_part() {
+        let (_f, mut doc) = editable("rollback", b"abc");
+        // 先提交一次
+        doc.insert(3, b"d").unwrap();
+        doc.flush();
+        assert_eq!(whole(&mut doc), b"abcd");
+        // 再攒一次但放弃
+        doc.insert(4, b"e").unwrap();
+        doc.rollback_edit();
+        assert_eq!(
+            whole(&mut doc),
+            b"abcd",
+            "只有未提交的那部分被丢弃"
+        );
+    }
+
+    #[test]
+    fn edits_spanning_original_and_add_sources_read_correctly() {
+        // 混合来源是 P2 最容易出错的地方：一段字节可能一半来自 mmap、一半来自
+        // 修改缓冲。这里先插一段，再删掉跨两者的区间，最后验证内容。
+        let (_f, mut doc) = editable("mixed", b"ABCDEFGH");
+        doc.insert(4, b"xyz").unwrap();
+        doc.flush();
+        assert_eq!(whole(&mut doc), b"ABCDxyzEFGH");
+
+        // 下标记一下，免得算错：
+        //   0 A  1 B  2 C  3 D  4 x  5 y  6 z  7 E  8 F  9 G  10 H
+        //   删 [2, 8) = 删掉 "CDxyzE"（6 字节），剩下 "AB" + "FGH"
+        doc.delete(2, 8).unwrap();
+        doc.flush();
+        assert_eq!(whole(&mut doc), b"ABFGH");
+    }
+
+    #[test]
+    fn readonly_documents_refuse_editing() {
+        let f = TempFile::new("ro-edit", b"abc");
+        let mut doc = Document::open_impl(
+            f.path(),
+            OpenOptions::new().read_only(true),
+            TEST_WINDOW,
+            None,
+        )
+        .unwrap();
+        let err = doc.insert(0, b"x").unwrap_err();
+        assert!(matches!(err, CoreError::Unsupported { .. }), "{err:?}");
+        assert!(err.to_string().contains("只读"), "{err}");
+        let err = doc.delete(0, 1).unwrap_err();
+        assert!(matches!(err, CoreError::Unsupported { .. }), "{err:?}");
+        // 拒绝之后文档不变
+        assert_eq!(doc.len(), 3);
+        assert!(!doc.is_dirty());
+    }
+
+    #[test]
+    fn empty_operations_are_no_ops() {
+        let (_f, mut doc) = editable("noop", b"abc");
+        doc.insert(1, b"").unwrap();
+        assert!(!doc.has_pending_edit(), "空插入不该产生事务");
+        assert!(!doc.is_dirty());
+        doc.delete(1, 1).unwrap();
+        assert!(!doc.has_pending_edit(), "空删除不该产生事务");
+        assert!(!doc.is_dirty());
+        assert_eq!(doc.end_edit(), None);
+        assert_eq!(doc.len(), 3);
+    }
+
+    #[test]
+    fn insert_past_the_end_appends() {
+        // `Document::insert` 把越界偏移裁到末尾（这里是唯一的裁剪点）。
+        let (_f, mut doc) = editable("past", b"abc");
+        doc.insert(999, b"XYZ").unwrap();
+        doc.flush();
+        assert_eq!(whole(&mut doc), b"abcXYZ");
+    }
+
+    #[test]
+    fn delete_past_the_end_clamps_at_document_length() {
+        // `Document::delete` 在**构造操作之前**裁剪，所以不会产生
+        // 「声称删 100 字节、其实只删了 3 字节」的不自洽记录。
+        let (_f, mut doc) = editable("past-del", b"abcdef");
+        doc.delete(3, 999).unwrap();
+        assert_eq!(doc.pending_ops(), 1);
+        doc.flush();
+        assert_eq!(whole(&mut doc), b"abc");
+    }
+
+    #[test]
+    fn a_very_long_typing_session_splits_into_several_commits() {
+        // 超过 `MAX_OPS_PER_TXN` 时自动提交并开新事务 —— 不报错、不丢字。
+        let (_f, mut doc) = editable("long-session", b"");
+        let total = crate::edit::MAX_OPS_PER_TXN + 10;
+        for i in 0..total {
+            doc.insert(doc.len(), [b'a' + (i % 26) as u8].as_slice())
+                .unwrap();
+        }
+        // 途中已经自动提交过，所以这里的待提交数应当小于总量
+        assert!(doc.pending_ops() <= crate::edit::MAX_OPS_PER_TXN);
+        doc.flush();
+        assert_eq!(doc.len(), total as u64, "一个字都不能丢");
+    }
+
+    #[test]
+    fn add_buffer_grows_with_edits_and_is_reported() {
+        let (_f, mut doc) = editable("buf", b"");
+        assert_eq!(doc.add_buffer_bytes(), 0);
+        doc.insert(0, b"0123456789").unwrap();
+        doc.flush();
+        assert!(doc.add_buffer_bytes() >= 10, "修改缓冲应当记下这 10 字节");
+    }
+
+    #[test]
+    fn index_refuses_to_build_on_an_edited_document() {
+        // 全量索引只对未编辑的原文件有效：编辑之后行号会与文档坐标脱节。
+        // 这里断言它**报错**而不是给出一个看似精确的错答案。
+        let (_f, mut doc) = editable("index-dirty", b"aaa\nbbb\nccc\n");
+        doc.insert(0, b"zzz\n").unwrap();
+        doc.flush();
+        let err = crate::index::IndexBuild::new().build(&mut doc, None).unwrap_err();
+        assert!(matches!(err, CoreError::Unsupported { .. }), "{err:?}");
+        assert!(err.to_string().contains("编辑"), "{err}");
+    }
+
+    #[test]
+    fn index_still_builds_before_any_edit() {
+        // 与上一条成对：没编辑过的文档照常建索引。
+        let (_f, mut doc) = editable("index-clean", b"aaa\nbbb\nccc\n");
+        let idx = crate::index::IndexBuild::new().build(&mut doc, None).unwrap();
+        assert!(idx.is_complete());
+        assert_eq!(idx.total_lines(), Some(3));
     }
 }

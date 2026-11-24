@@ -10,6 +10,8 @@
 //! - [`document`]：`Document` —— 前两者的组合，把「打开时间与文件大小无关」变成代码（SPEC §6.1）。
 //! - [`index`]：`LineIndex` / `IndexBuild` —— 稀疏两级行索引，后台并行、可取消（SPEC §5.2）。
 //! - [`indexfile`]：`.pdindex` 侧车持久化，三项信任条件（SPEC §5.2）。
+//! - [`addbuf`]：`AddBuffer` —— 追加式修改缓冲，编辑字节的不可变来源（SPEC §5.1）。
+//! - [`edit`]：`EditTransaction` —— 一串编辑攒起来、结束时一次落到树上（SPEC §6.2）。
 //!
 //! # R1 的唯一承诺
 //!
@@ -29,7 +31,9 @@
 //! 建成的结果可以写进 `.pdindex` 侧车（[`indexfile`]），下次打开**只读首 1 MiB**
 //! 就能信任它。打开路径仍然只碰 64 KiB + 侧车首 1 MiB（NFR-2.4）。
 
+pub mod addbuf;
 pub mod document;
+pub mod edit;
 pub mod error;
 pub mod ids;
 pub mod index;
@@ -38,9 +42,11 @@ pub mod map;
 pub mod piece;
 pub mod trace;
 
+pub use addbuf::AddBuffer;
 pub use document::{
     Document, OpenOptions, FIRST_SCREEN_BYTES, TRACE_DOC_READY, TRACE_FIRST_SCREEN_SCAN,
 };
+pub use edit::{apply_ops, CommitReport, EditOp, EditTransaction, MAX_OPS_PER_TXN};
 pub use error::CoreError;
 pub use ids::{BufferId, ByteOffset, LineNo};
 pub use index::{

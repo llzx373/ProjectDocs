@@ -52,7 +52,7 @@
       probe    进程启动地板（空程序 → 退出）有多高？
       tb2      超大文件（1 TiB 稀疏）的偏移运算与窗口滑动
       scroll   连续滚动每帧多久？读多少字节？（「滚动不读全文」的唯一直接证据）
-      edit     片段树的一次编辑会不会随片段数变慢？（P1 换树的唯一可执行证据）
+      edit     编辑成本随片段数还是随文件大小增长？（txn = 生产路径 / raw = 旧路径）
       startup  真的启动一次 editor，T1（进程内 main → 首帧提交）是多少？
       tier     这个文件被判到哪一档？超长行会不会卡死？
 
@@ -274,7 +274,7 @@ if ($PSBoundParameters.ContainsKey('Bench') -or $BenchOnly) {
         probe   = '进程启动地板（空程序 → 退出）有多高？'
         tb2     = '超大文件（1 TiB 稀疏）的偏移运算与窗口滑动是否仍然与 32 位无关'
         scroll  = '连续滚动每帧多久、读多少字节？（滚动不读全文的唯一直接证据）'
-        edit    = '片段树的一次编辑会不会随片段数变慢？（P1 换树的唯一可执行证据）'
+        edit    = '编辑成本随片段数还是随文件大小增长？（txn = 生产路径 / raw = 旧路径）'
         startup = '真的启动一次 editor，T1（进程内 main → 首帧提交）是多少？'
         tier    = '这个文件被判到哪一档？超长行会不会卡死？'
     }
@@ -339,7 +339,10 @@ if ($PSBoundParameters.ContainsKey('Bench') -or $BenchOnly) {
         Invoke-Bench scroll @('--path', $s1g, '--jump-end')
     }
     if ($wanted -contains 'edit') {
-        Invoke-Bench edit @('--path', $s1g, '--edits', '2000')
+        # 两条路径都跑：txn 是生产路径，raw 是 P1 的旧路径（对照）。
+        # 数字要看绝对成本（last_us_p50），不要看 growth_ratio —— 见 phase-2/RESULTS.md §2.4。
+        Invoke-Bench edit @('--path', $s1g, '--edits', '2000', '--mode', 'txn')
+        Invoke-Bench edit @('--path', $s1g, '--edits', '2000', '--mode', 'raw')
     }
     if ($wanted -contains 'startup') {
         Invoke-Bench startup @('--path', $s1g, '--runs', '20')

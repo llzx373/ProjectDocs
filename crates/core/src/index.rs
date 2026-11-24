@@ -1458,6 +1458,22 @@ impl IndexBuild {
         doc: &mut Document,
         pool: Option<&rayon::ThreadPool>,
     ) -> Result<LineIndex, CoreError> {
+        // ── P2：编辑过的文档不建索引 ─────────────────────────────────────
+        //
+        // 索引**只扫原文件片段**（`Document::source_read_at` 把偏移当文件偏移用）。
+        // 文档一旦有 `Add` 片段，文档偏移就不再等于文件偏移，扫出来的行号是错的。
+        //
+        // 为什么报错而不是「建一个只覆盖原文件部分的索引」：后者会让状态栏显示
+        // 一个**看似精确**的行数，而它对应的不是用户屏幕上的内容 —— 那是本模块
+        // 最不该犯的错（R5 为了一行偏差就整屏错位）。
+        //
+        // 编辑之后行号从哪来？P3 的增量索引 / P4 的按需计数。在那之前，
+        // `Document` 自己知道「没索引」，界面显示 `≈`（`LineLookup{exact:false}`）。
+        if doc.is_dirty() {
+            return Err(CoreError::unsupported(
+                "文档已被编辑：全量索引只对未编辑的原文件有效（编辑后的行号见 P3）",
+            ));
+        }
         let map: &SegmentedMap = doc.map();
         let file_len = map.len();
         // 文件代际要**在**扫描前取出来：扫描之后 `doc` 会被再次可变借用
