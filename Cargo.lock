@@ -100,6 +100,7 @@ name = "projectdocs-benches"
 version = "0.1.0"
 dependencies = [
  "projectdocs-core",
+ "projectdocs-testutil",
  "projectdocs-text",
  "rayon",
 ]
@@ -110,6 +111,7 @@ version = "0.1.0"
 dependencies = [
  "memchr",
  "memmap2",
+ "projectdocs-testutil",
  "rayon",
 ]
 
@@ -127,9 +129,14 @@ version = "0.1.0"
 dependencies = [
  "projectdocs-core",
  "projectdocs-platform",
+ "projectdocs-testutil",
  "projectdocs-text",
  "windows",
 ]
+
+[[package]]
+name = "projectdocs-testutil"
+version = "0.1.0"
 
 [[package]]
 name = "projectdocs-text"
@@ -138,6 +145,7 @@ dependencies = [
  "encoding_rs",
  "memchr",
  "projectdocs-core",
+ "projectdocs-testutil",
 ]
 
 [[package]]

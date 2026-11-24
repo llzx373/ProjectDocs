@@ -471,19 +471,19 @@ mod tests {
 
     #[test]
     fn open_still_marks_r1_stages() {
-        let dir = std::env::temp_dir().join("projectdocs-r8-shell-main");
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(format!("marks-{}.bin", std::process::id()));
-        std::fs::write(&path, b"line1\nline2\n").unwrap();
+        let file = projectdocs_testutil::TempPath::with_name(
+            "shell/main",
+            "marks",
+            b"line1\nline2\n",
+        );
 
         let mut trace = StartupTrace::new(Instant::now());
-        let report = open::open_owned(path.to_str().unwrap(), Default::default(), &mut trace)
+        let report = open::open_owned(file.str(), Default::default(), &mut trace)
             .map(|(r, _doc)| r);
         assert!(report.is_ok(), "{report:?}");
         assert!(trace.us_at(TRACE_MAP_OPEN).is_some());
         assert!(trace.us_at(TRACE_DOC_READY).is_some());
         assert!(trace.us_at(TRACE_FIRST_SCREEN_SCAN).is_some());
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

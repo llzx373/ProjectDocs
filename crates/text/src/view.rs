@@ -468,8 +468,7 @@ mod tests {
     static SEQ: AtomicU32 = AtomicU32::new(0);
 
     fn temp(name: &str, bytes: &[u8]) -> PathBuf {
-        let dir = std::env::temp_dir().join("projectdocs-r3-textview");
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = projectdocs_testutil::process_dir("text/view");
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
         let path = dir.join(format!("{}-{}-{}.txt", name, std::process::id(), n));
         std::fs::write(&path, bytes).unwrap();

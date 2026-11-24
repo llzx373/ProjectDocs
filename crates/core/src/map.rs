@@ -699,8 +699,8 @@ mod tests {
 
     impl TempFile {
         fn new(name: &str, bytes: &[u8]) -> Self {
-            let dir = std::env::temp_dir().join("projectdocs-r1-tests");
-            std::fs::create_dir_all(&dir).unwrap();
+            // 落在仓库内的 `.pdc-tmp/`（见 `projectdocs-testutil` 的模块文档）。
+            let dir = projectdocs_testutil::process_dir("core/map");
             let path = dir.join(format!(
                 "{}-{}-{}.bin",
                 name,
@@ -1055,7 +1055,10 @@ mod tests {
 
     #[test]
     fn directory_is_rejected() {
-        let dir = std::env::temp_dir();
+        // 用一个真实存在的目录。取**仓库内**的产物目录而不是 `%TEMP%`：
+        // 本机的测试二进制写仓库外目录会被拒（见 `projectdocs-testutil`），
+        // 而这条测试只要求「路径存在且是目录」，取哪个目录无关紧要。
+        let dir = projectdocs_testutil::process_dir("core/map");
         let err = SegmentedMap::open(&dir, None).unwrap_err();
         assert!(matches!(err, CoreError::Io { .. }), "{err:?}");
         assert!(err.to_string().contains("目录"), "{err}");
@@ -1063,7 +1066,8 @@ mod tests {
 
     #[test]
     fn missing_file_is_rejected() {
-        let err = SegmentedMap::open("此文件一定不存在-r1.bin", None).unwrap_err();
+        let path = projectdocs_testutil::TempPath::missing("core/map", "absent");
+        let err = SegmentedMap::open(path.path(), None).unwrap_err();
         assert!(matches!(err, CoreError::Io { .. }), "{err:?}");
     }
 }

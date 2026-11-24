@@ -116,8 +116,8 @@ mod tests {
     use std::path::PathBuf;
 
     fn temp(name: &str, bytes: &[u8]) -> PathBuf {
-        let dir = std::env::temp_dir().join("projectdocs-r1-shell-tests");
-        std::fs::create_dir_all(&dir).unwrap();
+        // 落在仓库内的 `.pdc-tmp/`（见 `projectdocs-testutil` 的模块文档）。
+        let dir = projectdocs_testutil::process_dir("shell/open");
         let path = dir.join(format!("{}-{}.bin", name, std::process::id()));
         std::fs::write(&path, bytes).unwrap();
         path
@@ -168,9 +168,9 @@ mod tests {
     #[test]
     fn missing_file_returns_error_with_path() {
         let mut trace = StartupTrace::new(std::time::Instant::now());
-        let (p, err) =
-            open_owned("不存在-r1-shell.bin", OpenOptions::new(), &mut trace).expect_err("应失败");
-        assert_eq!(p, "不存在-r1-shell.bin");
+        let absent = projectdocs_testutil::TempPath::missing("shell/open", "absent");
+        let (p, err) = open_owned(absent.str(), OpenOptions::new(), &mut trace).expect_err("应失败");
+        assert_eq!(p, absent.str());
         assert!(matches!(*err, CoreError::Io { .. }), "{err:?}");
     }
 

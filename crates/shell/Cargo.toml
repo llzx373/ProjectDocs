@@ -14,6 +14,8 @@ path = "src/main.rs"
 projectdocs-core.workspace = true
 projectdocs-text.workspace = true
 projectdocs-platform.workspace = true
+# **仅测试用**（同 core：单测在 lib/bin target 里，dev-dependency 够不着）。
+projectdocs-testutil.workspace = true
 
 # 窗口层的 Win32 调用刻意**不经过 platform 包装**的一部分放在 shell 里：
 # 窗口过程 + 绘制（view.rs）属于「外壳」而不是「平台」，平台层只负责

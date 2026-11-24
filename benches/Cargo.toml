@@ -56,5 +56,7 @@ projectdocs-core.workspace = true
 projectdocs-text.workspace = true
 # 基准要能指定线程数（SPEC §7.3 的加速比表就是这么测出来的）。
 rayon.workspace = true
+# **仅测试用**：各基准的 `#[cfg(test)] mod tests` 要把临时文件落在仓库内。
+projectdocs-testutil.workspace = true
 
 

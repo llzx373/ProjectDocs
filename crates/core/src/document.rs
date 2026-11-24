@@ -355,6 +355,7 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use projectdocs_testutil::{process_dir, TempPath};
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
 
@@ -434,8 +435,9 @@ mod tests {
 
     impl TempFile {
         fn new(name: &str, bytes: &[u8]) -> Self {
-            let dir = std::env::temp_dir().join("projectdocs-r1-tests");
-            std::fs::create_dir_all(&dir).unwrap();
+            // 落在仓库内的 `.pdc-tmp/`（见 `projectdocs-testutil` 的模块文档：
+            // 本机的测试二进制写 `%TEMP%` 会被拒，写仓库内正常）。
+            let dir = process_dir("core/document");
             let path = dir.join(format!("doc-{}-{}.bin", name, std::process::id()));
             std::fs::write(&path, bytes).unwrap();
             Self { path }
@@ -450,6 +452,14 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.path);
         }
+    }
+
+    /// 「一定不存在」的路径：同样落在仓库内，但从不创建。
+    fn missing_path(name: &str) -> String {
+        TempPath::missing("core/document", name)
+            .path()
+            .display()
+            .to_string()
     }
 
     const TEST_WINDOW: u64 = 64 * 1024;
@@ -593,7 +603,7 @@ mod tests {
 
     #[test]
     fn missing_file_reports_io_error() {
-        let err = Document::open("此文件不存在-r1-doc.bin").unwrap_err();
+        let err = Document::open(missing_path("absent")).unwrap_err();
         assert!(matches!(err, CoreError::Io { .. }), "{err:?}");
     }
 

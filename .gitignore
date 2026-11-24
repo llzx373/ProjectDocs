@@ -26,6 +26,11 @@ testdata/
 benchdata/
 *.txt
 
+# 测试临时目录（R9 起：测试文件一律落在仓库内，见 crates/testutil/src/lib.rs）。
+# 为什么不用系统 TEMP：本机的测试二进制写 %TEMP% / 用户主目录会被拒（os error 5），
+# 而写仓库内正常。这条不是洁癖，是让 `cargo test --workspace` 能跑起来的前提。
+/.pdc-tmp/
+
 # 系统文件
 Thumbs.db
 desktop.ini

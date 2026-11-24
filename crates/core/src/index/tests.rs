@@ -8,20 +8,21 @@
 
 use super::*;
 
+use projectdocs_testutil::process_dir;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU32;
 
 static SEQ: AtomicU32 = AtomicU32::new(0);
 
-/// 临时文件。测试刻意不引 `tempfile`（R4 只加一个依赖 `rayon`）。
+/// 临时文件。落在仓库内的 `.pdc-tmp/`（见 `projectdocs-testutil`：
+/// 本机的测试二进制写 `%TEMP%` 会被拒，写仓库内正常）。
 struct TempFile {
     path: PathBuf,
 }
 
 impl TempFile {
     fn new(name: &str, bytes: &[u8]) -> Self {
-        let dir = std::env::temp_dir().join("projectdocs-r4-index");
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = process_dir("core/index");
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
         let path = dir.join(format!("{name}-{}-{n}.bin", std::process::id()));
         std::fs::write(&path, bytes).unwrap();

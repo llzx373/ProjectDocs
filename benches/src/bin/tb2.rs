@@ -666,9 +666,9 @@ mod tests {
     /// CI 的卷也可能不支持）。走的是与正式跑**完全相同**的 `make_sparse`。
     #[test]
     fn end_to_end_on_a_sparse_gib() {
-        let dir = std::env::temp_dir().join("projectdocs-r8-tb2");
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(format!("sparse-{}.bin", std::process::id()));
+        // 落在仓库内的 `.pdc-tmp/`（见 `projectdocs-testutil` 的模块文档）。
+        let file = projectdocs_testutil::TempPath::unused("benches/tb2", "sparse");
+        let path = file.path().to_path_buf();
         let bytes = 1u64 << 30;
         let (created, _us) = make_sparse(&path, bytes).unwrap();
         assert!(created);
@@ -685,6 +685,5 @@ mod tests {
         assert!(!created_again);
         assert_eq!(us_again, 0);
         assert_eq!(std::fs::metadata(&path).unwrap().len(), bytes);
-        let _ = std::fs::remove_file(&path);
     }
 }

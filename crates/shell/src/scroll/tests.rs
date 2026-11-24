@@ -18,8 +18,8 @@ struct TempFile {
 
 impl TempFile {
     fn new(name: &str, bytes: &[u8]) -> Self {
-        let dir = std::env::temp_dir().join("projectdocs-r5-scroll");
-        std::fs::create_dir_all(&dir).unwrap();
+        // 落在仓库内的 `.pdc-tmp/`（见 `projectdocs-testutil` 的模块文档）。
+        let dir = projectdocs_testutil::process_dir("shell/scroll");
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
         let path = dir.join(format!("{name}-{}-{n}.txt", std::process::id()));
         std::fs::write(&path, bytes).unwrap();

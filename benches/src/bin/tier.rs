@@ -523,15 +523,16 @@ mod tests {
     #[test]
     fn open_once_reports_a_long_line_as_long() {
         // 端到端：一条 10 万字符的单行文件，首屏必须报告 has_long_line 且被截断。
-        let dir = std::env::temp_dir().join("projectdocs-r7-bench-tier");
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(format!("longline-{}.txt", std::process::id()));
-        std::fs::write(&path, vec![b'x'; 100_000]).unwrap();
-        let (sample, _doc, view) = open_once(&path).unwrap();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "benches/tier",
+            "longline",
+            ".txt",
+            &vec![b'x'; 100_000],
+        );
+        let (sample, _doc, view) = open_once(file.path()).unwrap();
         assert!(sample.has_long_line);
         assert!(sample.rows >= 1);
         assert_eq!(sample.truncated_at, Some(BENCH_COLUMNS));
         assert!(view.rows()[0].line.is_long);
-        let _ = std::fs::remove_file(path);
     }
 }

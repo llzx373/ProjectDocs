@@ -1882,11 +1882,10 @@ mod tests {
 
     #[test]
     fn set_content_installs_rows_and_status() {
-        let path = std::env::temp_dir().join(format!("pdc-r3-app-{}.txt", std::process::id()));
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, "alpha\nbeta\n").unwrap();
+        // 落在仓库内的 `.pdc-tmp/`（见 `projectdocs-testutil` 的模块文档）。
+        let file = projectdocs_testutil::TempPath::with_ext("shell/app", "content", ".txt", b"alpha\nbeta\n");
         let mut trace = StartupTrace::new(std::time::Instant::now());
-        let r = open_file(path.to_str().unwrap(), false, 10, &mut trace);
+        let r = open_file(file.str(), false, 10, &mut trace);
         assert!(r.error.is_none(), "{:?}", r.error);
         assert_eq!(r.view.rows().len(), 2);
 
@@ -1900,23 +1899,20 @@ mod tests {
             assert_eq!(text, "alpha");
             assert!(!s.first_painted);
         });
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn open_file_marks_first_screen_layout() {
         // R3 的核心可测点：`first_screen_layout` 必须在 `first_screen_scan` 之后打出来，
         // 且 `layout_us` 是一个真实测量值（不是 0 占位）。
-        let path = std::env::temp_dir().join(format!("pdc-r3-layout-{}.txt", std::process::id()));
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let mut data = Vec::new();
         for i in 0..5000 {
             data.extend_from_slice(format!("line {i}\n").as_bytes());
         }
-        std::fs::write(&path, &data).unwrap();
+        let file = projectdocs_testutil::TempPath::with_ext("shell/app", "layout", ".txt", &data);
 
         let mut trace = StartupTrace::new(std::time::Instant::now());
-        let r = open_file(path.to_str().unwrap(), false, 30, &mut trace);
+        let r = open_file(file.str(), false, 30, &mut trace);
         let report = trace.report();
         let names: Vec<&str> = report
             .lines()
@@ -1934,13 +1930,13 @@ mod tests {
             .is_some());
         // 只排了 视口行数 + 余量，没有把 5000 行全排
         assert_eq!(r.view.rows().len(), 30 + projectdocs_text::SCROLL_MARGIN);
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn open_failure_shows_a_message_instead_of_rows() {
         let mut trace = StartupTrace::new(std::time::Instant::now());
-        let r = open_file("此文件不存在-r3.bin", false, 10, &mut trace);
+        let absent = projectdocs_testutil::TempPath::missing("shell/app", "absent");
+        let r = open_file(absent.str(), false, 10, &mut trace);
         assert!(r.error.is_some());
         assert!(r.view.is_empty());
         set_content(&r, 60);

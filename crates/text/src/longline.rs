@@ -262,8 +262,7 @@ mod tests {
     // ── 探针 ───────────────────────────────────────────────────────────────
 
     fn temp_file(name: &str, bytes: &[u8]) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join("projectdocs-r7-longline");
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = projectdocs_testutil::process_dir("text/longline");
         let path = dir.join(format!("{}-{}.txt", name, std::process::id()));
         std::fs::write(&path, bytes).unwrap();
         path

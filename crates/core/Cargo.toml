@@ -17,3 +17,13 @@ rayon.workspace = true
 # `memchr2_iter`，这里需要的是反向的 `memrchr` —— 同一族 SIMD 原语、同一个版本，
 # 不引入任何新的依赖树（它本来就在 `Cargo.lock` 里）。
 memchr.workspace = true
+
+# **仅测试用**：单测写在 `src/**/tests.rs`（属于 lib target），拿不到 dev-dependency，
+# 所以只能是普通依赖。它零依赖、零业务代码，只在 `#[cfg(test)]` 模块里被引用。
+projectdocs-testutil.workspace = true
+
+# `cargo build -p projectdocs-core`（不带 cfg(test)）看不到任何 `projectdocs_testutil::`
+# 引用，于是会报「未使用依赖」。允许它 —— 挪进 dev-dependencies 的话，lib target 里的
+# 单测会直接编译失败（那才是真问题）。
+[lints.cargo]
+unused_dependencies = "allow"

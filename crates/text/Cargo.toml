@@ -17,3 +17,6 @@ memchr.workspace = true
 # 只在本 crate 的 `encoding` 模块用。不引 iconv / 系统的 MultiByteToWideChar：
 # 前者要 C 依赖，后者把编码识别绑死在 Windows 上（本项目架构预留跨平台）。
 encoding_rs.workspace = true
+
+# **仅测试用**（同 core：单测在 lib target 里，dev-dependency 够不着）。
+projectdocs-testutil.workspace = true

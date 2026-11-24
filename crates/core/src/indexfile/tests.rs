@@ -5,19 +5,21 @@
 
 use super::*;
 use crate::index::IndexBuild;
+use projectdocs_testutil::process_dir;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 static SEQ: AtomicU32 = AtomicU32::new(0);
 
 /// 临时目录里一个干净的 `.bin`。每个测试一个独立名字（测试并行跑）。
+///
+/// 目录落在**仓库内**（`.pdc-tmp/`）：本机的测试二进制写 `%TEMP%` 会被拒。
 struct TempFile {
     path: PathBuf,
 }
 
 impl TempFile {
     fn new(name: &str, bytes: &[u8]) -> Self {
-        let dir = std::env::temp_dir().join("projectdocs-r4-sidecar");
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = process_dir("core/indexfile");
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
         let path = dir.join(format!("{name}-{}-{n}.bin", std::process::id()));
         std::fs::write(&path, bytes).unwrap();

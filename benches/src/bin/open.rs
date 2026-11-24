@@ -371,14 +371,14 @@ mod tests {
 
     #[test]
     fn measure_reports_three_numbers_in_order() {
-        let dir = std::env::temp_dir().join("projectdocs-r1-open");
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(format!("m-{}.bin", std::process::id()));
-        std::fs::write(&path, vec![b'a'; 200_000]).unwrap();
-        let s = measure(&path).unwrap();
+        let file = projectdocs_testutil::TempPath::with_name(
+            "benches/open",
+            "measure",
+            &vec![b'a'; 200_000],
+        );
+        let s = measure(file.path()).unwrap();
         assert!(s.total_us >= s.map_us, "{s:?}");
         assert!(s.total_us >= s.first_screen_us, "{s:?}");
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

@@ -204,9 +204,10 @@ mod tests {
     use super::*;
 
     fn temp(name: &str) -> String {
-        let dir = std::env::temp_dir().join("projectdocs-r1-gen");
-        std::fs::create_dir_all(&dir).unwrap();
-        dir.join(format!("{}-{}.bin", name, std::process::id()))
+        // 落在仓库内的 `.pdc-tmp/`（见 `projectdocs-testutil` 的模块文档：
+        // 本机的测试二进制写 `%TEMP%` 会被拒，写仓库内正常）。
+        projectdocs_testutil::process_dir("benches/gen")
+            .join(format!("{}-{}.bin", name, std::process::id()))
             .to_string_lossy()
             .into_owned()
     }
