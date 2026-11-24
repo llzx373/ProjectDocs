@@ -356,13 +356,51 @@ impl Document {
 mod tests {
     use super::*;
     use std::alloc::{GlobalAlloc, Layout, System};
-    use std::sync::atomic::{AtomicIsize, Ordering};
+    use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
 
     /// 记账型分配器：只统计「净分配的字节数」，用来证明打开路径的分配上限（SPEC §6.1）。
     struct Counting;
 
     static LIVE: AtomicIsize = AtomicIsize::new(0);
     static PEAK: AtomicIsize = AtomicIsize::new(0);
+
+    // ── 按线程精确计数（给「分配 ≤ 1 MB」那条断言用）────────────────────
+    //
+    // # 为什么需要这套东西（R8 收尾时修的一个真 flake）
+    //
+    // 原来的断言读的是**进程级** `LIVE`。`cargo test --workspace` 会同时跑
+    // 五个测试二进制、每个二进制内又多线程并发，于是 `before..after` 之间
+    // 混进了别的线程的分配 —— 实测稳定报出 4,199,365 / 4,210,930 字节的超标，
+    // 而单独跑这一个测试永远通过（8,855,332 那次是 crate 内并发）。
+    //
+    // 试过用 `Mutex` 串行化，没用：锁只能拦住**也去抢这把锁**的测试，
+    // 拦不住同 crate 里其余几十个照常分配内存的测试。
+    //
+    // 正确做法是**只数当前线程的分配**：`TRACK_TID` 记下要观测的线程 id，
+    // 分配器只在 `current_thread_id() == TRACK_TID` 时才累加。
+    static TRACK_TID: AtomicUsize = AtomicUsize::new(0);
+    static THREAD_NET: AtomicIsize = AtomicIsize::new(0);
+
+    /// 把本线程设为被测线程，并把线程净值清零。
+    fn track_start() {
+        THREAD_NET.store(0, Ordering::Relaxed);
+        TRACK_TID.store(thread_id(), Ordering::Relaxed);
+    }
+
+    /// 结束跟踪并返回本线程期间的净分配字节数。
+    fn track_stop() -> u64 {
+        TRACK_TID.store(0, Ordering::Relaxed);
+        THREAD_NET.load(Ordering::Relaxed).max(0) as u64
+    }
+
+    /// 当前线程的稳定标识。`ThreadId::as_u64` 还是 nightly，
+    /// 所以用 `thread_local!` 里的一块地址当 id —— 同一个线程永远相同。
+    fn thread_id() -> usize {
+        thread_local! {
+            static KEY: u8 = const { 0 };
+        }
+        KEY.with(|k| k as *const u8 as usize)
+    }
 
     unsafe impl GlobalAlloc for Counting {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
@@ -371,12 +409,18 @@ mod tests {
                 let now = LIVE.fetch_add(layout.size() as isize, Ordering::Relaxed)
                     + layout.size() as isize;
                 PEAK.fetch_max(now, Ordering::Relaxed);
+                if TRACK_TID.load(Ordering::Relaxed) == thread_id() {
+                    THREAD_NET.fetch_add(layout.size() as isize, Ordering::Relaxed);
+                }
             }
             p
         }
 
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
             LIVE.fetch_sub(layout.size() as isize, Ordering::Relaxed);
+            if TRACK_TID.load(Ordering::Relaxed) == thread_id() {
+                THREAD_NET.fetch_sub(layout.size() as isize, Ordering::Relaxed);
+            }
             unsafe { System.dealloc(ptr, layout) }
         }
     }
@@ -426,6 +470,9 @@ mod tests {
     #[test]
     fn open_allocations_stay_under_one_megabyte() {
         // SPEC §6.1 硬约束：步骤 1–4 累计分配 ≤ 1 MB。
+        //
+        // 用**按线程**计数（见 `TRACK_TID` 那段注释）：进程级 `LIVE` 在
+        // `cargo test --workspace` 下会被别的测试线程污染，稳定误报 4 MB 级超标。
         let data = vec![b'x'; (TEST_WINDOW * 16) as usize];
         let f = TempFile::new("alloc", &data);
         drop(data);
@@ -433,10 +480,9 @@ mod tests {
         // 预热：让路径/清单一类的一次性分配发生在测量窗口之外。
         let _ = Document::open_impl(f.path(), OpenOptions::new(), TEST_WINDOW, None).unwrap();
 
-        let before = LIVE.load(Ordering::Relaxed);
+        track_start();
         let _doc = Document::open_impl(f.path(), OpenOptions::new(), TEST_WINDOW, None).unwrap();
-        let after = LIVE.load(Ordering::Relaxed);
-        let used = (after - before).max(0) as u64;
+        let used = track_stop();
         assert!(
             used <= 1024 * 1024,
             "open 期间净分配 {used} 字节，超过 1 MB 上限"
