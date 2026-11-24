@@ -1047,6 +1047,173 @@ fn background_source_reads_the_same_bytes_as_the_document() {
     }
 }
 
+// ── FR-3.5：选中范围内搜索 ────────────────────────────────────────────────
+//
+// 三条判据（与界面层的 `search_panel::range` 分工：那边决定「扫哪一段」，
+// 这里保证「扫的就是那一段、且只扫那一段」）。
+
+#[test]
+fn a_ranged_job_only_returns_hits_inside_the_range() {
+    // `one two one two one` 里三处 `one`（0 / 8 / 16）。只扫 `[8, 20)`：得到 8 与 16，
+    // 0 那处**不得**出现 —— 否则界面上的「仅在选区」就是个装饰。
+    let (_fx, mut doc) = Fixture::new("ranged", b"one two one two one\n");
+    let p = Pattern::from_str("one", SearchOptions::case_only()).unwrap();
+    let source = SearchSource::with_range(&mut doc, 8, 20);
+    assert_eq!(source.range(), (8, 20), "范围要原样保留（进度条的分母）");
+    let job = SearchJob::spawn(source, p.clone());
+    let out = wait(job);
+    let offsets: Vec<_> = out.hits.iter().map(|h| h.offset).collect();
+    assert_eq!(offsets, vec![8, 16], "范围外的 0 不得出现：{offsets:?}");
+    assert_eq!(job_hits(&out), 2);
+    // 与「全文里满足范围的命中」逐条相等（参考实现）。
+    let (all, _) = search_all(&mut doc, &p, Arc::new(AtomicBool::new(false)));
+    let inside: Vec<_> = all.iter().filter(|h| h.offset >= 8 && h.offset < 20).copied().collect();
+    assert_eq!(out.hits, inside, "范围内搜索必须等于「全文结果 ∩ 范围」");
+}
+
+#[test]
+fn a_ranged_job_is_empty_when_the_range_has_no_hit() {
+    // 范围里确实没有：`无结果` 而不是「全文档的某处」。用户开了「仅在选区」之后
+    // 看到的是「这 20 个字里没有」，不是「整个文件的第一处」。
+    let (_fx, mut doc) = Fixture::new("ranged-empty", b"one two one two one\n");
+    let p = Pattern::from_str("one", SearchOptions::case_only()).unwrap();
+    let source = SearchSource::with_range(&mut doc, 3, 7); // ` two`
+    let job = SearchJob::spawn(source, p);
+    let out = wait(job);
+    assert!(out.hits.is_empty(), "范围里没有命中：{:?}", out.hits);
+    assert!(out.complete, "空范围也必须报「扫完了」（否则状态栏一直转圈）");
+}
+
+#[test]
+fn a_zero_length_or_inverted_range_means_the_whole_document() {
+    // 「空选区」在引擎这一层的口径是 `end <= start` → 全文。不做「长度为 0 的范围」
+    // 那种解读：它的语义只能是「一处也没有」，而用户按下开关时想要的绝不是那个。
+    let (_fx, mut doc) = Fixture::new("ranged-zero", b"one two one\n");
+    let p = Pattern::from_str("one", SearchOptions::case_only()).unwrap();
+    for (start, end) in [(5u64, 5u64), (9, 3), (0, 0)] {
+        let source = SearchSource::with_range(&mut doc, start, end);
+        assert_eq!(source.range(), (0, doc.len()), "({start},{end}) 应当当全文");
+        let out = wait(SearchJob::spawn(source, p.clone()));
+        assert_eq!(out.hits.len(), 2, "({start},{end}) 应当找到全文的两处");
+    }
+}
+
+#[test]
+fn an_out_of_range_interval_is_clamped_instead_of_failing() {
+    // 快照拍下之后文档被改短：两端夹进 `[0, total]`，**不报错**（一次失败的后台
+    // 搜索只会让状态栏鬼畜）。界面层的降级判断在 `search_panel::range::resolve`，
+    // 那里拿到的 `doc_len` 是**编辑之后**的长度，所以正常路径根本不会走到这里 ——
+    // 这条测试保证「万一走到了」也不会 panic 或越界读。
+    let (_fx, mut doc) = Fixture::new("ranged-clamp", b"abcabcabc");
+    let p = Pattern::from_str("abc", SearchOptions::case_only()).unwrap();
+    let source = SearchSource::with_range(&mut doc, 6, 9999);
+    assert_eq!(source.range(), (6, 9), "越界终点夹到文档长度");
+    let out = wait(SearchJob::spawn(source, p.clone()));
+    assert_eq!(out.hits.iter().map(|h| h.offset).collect::<Vec<_>>(), vec![6]);
+    // 起点越界：`[99, 200)` → `[9, 9)`，一处也没有。
+    let source = SearchSource::with_range(&mut doc, 99, 200);
+    assert_eq!(source.range(), (9, 9));
+    let out = wait(SearchJob::spawn(source, p));
+    assert!(out.hits.is_empty());
+    assert!(out.complete);
+}
+
+#[test]
+fn a_ranged_job_reports_progress_relative_to_the_range() {
+    // 进度条的分母是**范围长度**，不是文档长度。1 MiB 的范围在 1 GiB 文件里扫完时
+    // 必须报 100%，而不是 0%。这条钉住 `SearchJob::progress` 的口径
+    // （`reported_upto` 是文档坐标，所以百分比要减去 `window_start`）。
+    let mut content = vec![b'.'; 2 * 1024 * 1024];
+    content[1024 * 1024 + 100] = b'Q';
+    let (_fx, mut doc) = Fixture::new("ranged-progress", &content);
+    let p = Pattern::from_str("Q", SearchOptions::case_only()).unwrap();
+    let start = 1024 * 1024 - 10;
+    let end = start + 4096;
+    let source = SearchSource::with_range(&mut doc, start, end);
+    assert_eq!(source.range(), (start, end), "快照带上了范围");
+    let job = SearchJob::spawn(source, p);
+    // 诊断量要在 `take_finished`（按值）之前读。
+    assert_eq!(job.window(), (start, end), "任务记下的范围 = 快照的范围");
+    let out = wait(job);
+    assert_eq!(out.hits, vec![Hit { offset: 1024 * 1024 + 100, len: 1 }]);
+    // 扫完的判据：`complete` + 命中数。百分比的分母是**范围长度**而不是文档长度 ——
+    // 这一点靠「范围只有 4 KiB、而文档 2 MiB」时能扫完来证明（若分母是文档长度，
+    // 扫完这个范围只会报 0%，而 `complete` 永远不来）。
+    assert!(out.complete, "范围扫完了就必须报 complete");
+    // 读量有一个**写死的**上界：窗口大小是 1 MiB，而 `Scan` 在窗口边界上会回退
+    // `pattern.len() - 1` 字节重读 —— 于是 4 KiB 的范围最多也就是「一窗 + 一点点」。
+    // 这条断言防的是「有人把范围搜索实现成扫全文再过滤」（那会读整个 2 MiB）。
+    assert!(
+        out.bytes_scanned <= WINDOW + (end - start),
+        "范围搜索只该读一窗量级的字节，实际读了 {}",
+        out.bytes_scanned
+    );
+}
+
+#[test]
+fn a_clamped_pattern_keeps_the_source_and_says_which_range() {
+    // 包法：`<起><止>原文`。三件事必须同时成立（界面层靠它们各取所需）：
+    //   ① `clamps()` 读回那对偏移；
+    //   ② `source_bytes()` / `whole_document()` 取回**逐字节相同**的原文；
+    //   ③ 带不带前缀，匹配结果与选项完全一样（前缀只被当普通字节匹配，不影响命中）。
+    let (_fx, mut doc) = Fixture::new("clamped", b"ab abc abc");
+    let base = Pattern::from_str("Abc", SearchOptions::default()).unwrap();
+    let pat = base.clamped(3, 7);
+    assert_eq!(pat.clamps(), Some((3, 7)));
+    // `as_bytes` 是**匹配用的那一串**（原始字节 + 前缀）：`memmem` 扫的就是它。
+    // 回显用户敲的字要用 `source_bytes` —— 两者分工不同，这条测试把它们钉在一起。
+    assert_eq!(pat.as_bytes(), b"<3><7>Abc");
+    assert_eq!(pat.source_bytes(), b"Abc", "原文（用户敲的那串）不能丢");
+    assert_eq!(pat.len(), 9, "匹配长度含前缀（这是拼装方式的代价，见 `clamped` 的注释）");
+    assert_eq!(pat.whole_document(), base, "剥掉前缀 == 原来那一份（逐字节）");
+    assert_eq!(pat.options(), base.options());
+    // 重复包**不**是幂等的（会再加一层前缀）—— 这是**约定**，不是 bug：
+    // 调用点每次都从 `Panel::pattern()` 那份干净的模式出发（`Panel::ranged_pattern`
+    // 就是这么写的）。这条断言把它钉住，免得将来有人对已经包过的模式再包一次，
+    // 得到一个搜不到任何东西的模式。
+    let twice = pat.clamped(1, 2);
+    assert_eq!(twice.clamps(), Some((1, 2)), "外层前缀才是生效的那个");
+    assert_eq!(twice.as_bytes(), b"<1><2><3><7>Abc", "第二层前缀被当成普通字节");
+    // 没有前缀的模式：`clamps` 为 `None`、`source_bytes` 就是原文（不能误剥）。
+    assert_eq!(base.clamps(), None);
+    assert_eq!(base.source_bytes(), b"Abc");
+    assert_eq!(base.whole_document(), base);
+
+    // ③ 钉了范围的模式**不能**直接拿去扫全文再指望结果一样：它的 needle 带着前缀
+    //    （`<3><7>Abc`），在文本里当然搜不到 `Abc`。这正是 `whole_document()` 存在
+    //    的理由 —— 界面上「关掉开关」「选区降级」「导航/替换」三条路都要用**剥干净**的
+    //    那一份。这条测试把「谁来剥」这件事钉死：不是调用点，是 `whole_document`。
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (a, _) = search_all(&mut doc, &pat, Arc::clone(&cancel));
+    assert!(a.is_empty(), "带前缀的模式在正文里搜不到（这不是 bug，是约定）");
+    let (b, _) = search_all(&mut doc, &pat.whole_document(), cancel);
+    let (c, _) = search_all(&mut doc, &base, Arc::new(AtomicBool::new(false)));
+    assert_eq!(b, c, "`whole_document()` 必须逐条等于原来那一份的结果");
+    assert_eq!(b.len(), 2);
+    assert_eq!(b, Vec::from([Hit { offset: 3, len: 3 }, Hit { offset: 7, len: 3 }]));
+}
+
+/// 等一个后台任务跑完，并取走结果（超时就说清楚，而不是挂住）。
+///
+/// 按值收 `job`：`take_finished` 要 `self`（`Drop` 里要 join），而调用点需要先读
+/// 完诊断量（`progress` / `percent` / `window`）再交出来 —— 这个函数只负责等待与收口。
+fn wait(job: SearchJob) -> SearchOutcome {
+    let t0 = std::time::Instant::now();
+    while !job.is_done() {
+        assert!(
+            t0.elapsed().as_secs() < 30,
+            "后台搜索 30 秒没完成（文件是不是太大了？）"
+        );
+        std::thread::sleep(std::time::Duration::from_micros(100));
+    }
+    job.take_finished().expect("完成后一定能取到结果")
+}
+
+/// 结果里的命中数（包一层只是为了让断言读起来像「几处」）。
+fn job_hits(out: &SearchOutcome) -> u64 {
+    out.hits.len() as u64
+}
+
 
 
 

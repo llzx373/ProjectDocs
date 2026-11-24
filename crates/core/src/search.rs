@@ -297,6 +297,129 @@ impl Pattern {
     pub fn options(&self) -> SearchOptions {
         self.options
     }
+
+    /// 这个模式只在扫描范围内匹配吗（`false` = 全文扫描）。
+    ///
+    /// # 为什么它属于**模式**而不是 [`SearchOptions`]
+    ///
+    /// `case_sensitive` / `whole_word` 是「怎样算一处命中」的判据，可以独立于范围切换；
+    /// 而范围不是判据，它是**这一次**搜索的坐标。更实际的理由是：`Pattern` 是唯一能
+    /// 穿过 `SearchJob::spawn` → 后台线程那条通道的值。范围跟着模式走，那条通道的
+    /// 签名一个参数都不用改，调用点也不必把 `(pattern, range)` 成对传下去（成对传就有
+    /// 「换了模式、留了旧范围」这类错法，而它的表现是「搜索框里是 A，结果却是 B 的」）。
+    ///
+    /// 判据是「`raw` 以 `<起><止>` 开头」—— 这只可能来自 [`Pattern::clamped`]。
+    /// 用户原文里真的是 `a <b> c` 这种文本时不必担心：它会被 [`regex_meta`] 先拒掉
+    /// （成对括号的口径），而且这里的判据还要求**第一个字符**就是 `<`。
+    ///
+    /// # 为什么这里复用 `source_offset` 而不另写一份解析
+    ///
+    /// 「前缀有多长」与「原文从哪开始」是同一个问题。写两份就会出现一份对、一份错
+    /// 的时刻，而它俩的错法完全不同（一个报「没有范围」、一个回显错的原文）——
+    /// 那种 bug 只在「用户原文恰好长得像前缀」时才露头。所以只有一个判据：
+    /// [`source_offset`]。
+    pub fn clamps(&self) -> Option<(ByteOffset, ByteOffset)> {
+        // 前缀必须在最前面：`source_offset` 已经验过形状（位数与分隔符都对得上），
+        // 这里只需要把两个数取出来。
+        source_offset(&self.raw)?;
+        let s = std::str::from_utf8(&self.raw).ok()?;
+        let inner = s.strip_prefix('<')?;
+        let close = inner.find('>')?;
+        let start: ByteOffset = inner.get(..close)?.parse().ok()?;
+        let rest = inner.get(close + 1..)?.strip_prefix('<')?;
+        let close = rest.find('>')?;
+        let end: ByteOffset = rest.get(..close)?.parse().ok()?;
+        Some((start, end))
+    }
+
+    /// 用户敲的那串字节（钉了范围的模式里 `raw` 前面多了两个偏移，这里把它们剥掉）。
+    ///
+    /// 界面要回显「查什么」时一律用它，**不要**用 `raw` —— 后者在钉了范围之后
+    /// 不是原文。
+    pub fn source_bytes(&self) -> &[u8] {
+        let Some(n) = source_offset(&self.raw) else {
+            return &self.raw;
+        };
+        &self.raw[n.min(self.raw.len())..]
+    }
+
+    /// 把这次搜索**钉在** `[start, end)`（文档字节偏移）上。返回**新**模式。
+    ///
+    /// # 原文不丢，只是被包起来
+    ///
+    /// 拼装形状是 `<start><end>原文`（两个偏移紧贴，中间只有 `><` 这一个分界）。
+    /// 原文一个字节都不丢，于是：
+    ///
+    /// - [`Pattern::source_bytes`] 取回用户敲的字；
+    /// - [`Pattern::whole_document`] 取回「同样的模式与选项、但扫全文」的那一份。
+    ///
+    /// # 为什么用这个形状（它要同时满足两件事）
+    ///
+    /// ① 折叠与匹配原封不动（前缀只有 ASCII 数字，`to_ascii_lowercase` 对它们是恒等）；
+    /// ② 前缀长度**只**由两个偏移决定 —— 于是「原文有多长」可以算出来：
+    ///    `原文长度 = raw.len() - digit_count(start) - digit_count(end) - 3`
+    ///    （`<` `>` `<` 三个分隔符）。第 ② 条是给 `search_panel::Panel` 用的：它的
+    ///    每一行文案都要知道模式多长（空模式要报「请输入要搜索的内容」），而它拿到
+    ///    的 `Pattern` 可能是钉了范围的 —— 有了这条恒等式，它不必依赖 core、也不必
+    ///    在 `Panel` 上多存一个字段就能算出真值。
+    pub fn clamped(&self, start: ByteOffset, end: ByteOffset) -> Self {
+        // 前缀只有 ASCII 数字与分隔符，可以 `String` 拼；**尾部**是任意字节，必须逐字节
+        // 拼（`String` 会要求原文是 UTF-8，而字节口径不该在这一层被收紧）。
+        let head = format!("<{start}><{end}>");
+        let mut raw = Vec::with_capacity(head.len() + self.raw.len());
+        raw.extend_from_slice(head.as_bytes());
+        raw.extend_from_slice(&self.raw);
+        // 整串折叠与「只折叠尾部」等价（前缀是数字），沿用 `Pattern::new` 的口径。
+        let needle = if self.options.case_sensitive {
+            raw.clone()
+        } else {
+            raw.iter().map(u8::to_ascii_lowercase).collect()
+        };
+        Self {
+            raw,
+            needle,
+            options: self.options,
+        }
+    }
+
+    /// 同一份模式与选项，但**扫全文**（剥掉 [`Pattern::clamped`] 加的前缀）。
+    ///
+    /// 界面上「关掉『仅在选区』」与「选区失效降级为全文」都走它 —— 一处构造，
+    /// 而不是在两个地方各拼一次「怎么把前缀去掉」。
+    pub fn whole_document(&self) -> Self {
+        let Some(n) = source_offset(&self.raw) else {
+            return self.clone();
+        };
+        Self::new(&self.raw[n.min(self.raw.len())..], self.options)
+            .expect("剥掉偏移前缀之后仍是同一个非空、合法的模式")
+    }
+}
+
+/// 钉了范围的模式里，原文从 `raw[n..]` 开始（`raw[..n]` 是 `<起><止>` 这段前缀）。
+///
+/// 返回 `None` = 不是钉了范围的形状（`raw` 本身就是原文）。**唯一**的判据是形状：
+/// 前缀的字符数必须正好等于 `<` + 起点位数 + `><` + 终点位数 + `>`。数字的位数由
+/// 数值唯一确定，所以「前缀是伪造的」这件事可以逐字节排除 —— 不必再存一个魔数。
+fn source_offset(raw: &[u8]) -> Option<usize> {
+    let s = std::str::from_utf8(raw).ok()?;
+    let rest = s.strip_prefix('<')?;
+    let close = rest.find('>')?;
+    let start: ByteOffset = rest.get(..close)?.parse().ok()?;
+    let rest = rest.get(close + 1..)?.strip_prefix('<')?;
+    let close = rest.find('>')?;
+    let end: ByteOffset = rest.get(..close)?.parse().ok()?;
+    let n = s.len() - rest.len() + close + 1;
+    (n == 1 + digits(start) + 2 + digits(end) + 1).then_some(n)
+}
+
+/// 十进制位数（`0` 占 1 位）。
+fn digits(mut n: ByteOffset) -> usize {
+    let mut d = 1;
+    while n >= 10 {
+        n /= 10;
+        d += 1;
+    }
+    d
 }
 
 /// 正则元字符的**保守**识别。
@@ -1399,6 +1522,19 @@ pub struct SearchSource {
     add: Arc<Vec<u8>>,
     /// 文档总字节数。
     total: u64,
+    /// 这次只扫 `[start, end)`（`end == 0` = 全文）。
+    ///
+    /// # 为什么范围是**快照的一部分**，而不是 `spawn` 的另一个参数
+    ///
+    /// 快照与范围是同一件事的两个分量：它们必须来自**同一刻**的文档。分成两个参数就
+    /// 允许「用 10 秒前拍的内容、配刚才读到的那对偏移」—— 那个组合没有意义，而它
+    /// 的表现是「在选区里搜，结果漏了一处」。放在一起之后，没有第二种组合可言。
+    ///
+    /// # 越界怎么处理
+    ///
+    /// 构造时就把两端夹进 `[0, total]`（见 [`SearchSource::with_range`]）：快照之后
+    /// 文档再被编辑与后台线程无关，后台线程只面对「一份定长内容 + 一个合法区间」。
+    range: (ByteOffset, ByteOffset),
 }
 
 impl SearchSource {
@@ -1407,8 +1543,28 @@ impl SearchSource {
     /// 代价见类型文档。这里额外做一件事：把 `doc` 的未提交事务**提交掉** ——
     /// 否则用户刚敲的字不在片段树里，搜不到（而 `read_range` 却能读到，两者不一致）。
     pub fn capture(doc: &mut Document) -> Self {
+        Self::with_range(doc, 0, 0)
+    }
+
+    /// 拍快照，并且**只扫** `[start, end)`。`(0, 0)` 与 `end <= start` 都当全文。
+    ///
+    /// 签名的形状（`0, 0` 表示「全文」而不是 `Option`）与 [`Document::offset_of_line`]
+    /// 一类的调用点一致：调用方手里本来就可能没有一对有效偏移（没有选区），
+    /// 那时传 `(0, 0)` 比传 `None` 少一层解包。
+    ///
+    /// 夹取规则：`start.min(total)`、`end.min(total).max(start)`。**越界不报错**：
+    /// 用户框住的选区在拍快照这一刻仍然有效（偏移是主线程刚从光标上读的），但调用点
+    /// 可能在这之间有过一次编辑 —— 夹取让「差一两个字节」变成「少搜两个字节」，
+    /// 而不是一次失败的搜索。真正的降级判断（空选区 → 全文）在**界面层的纯函数**
+    /// 里做，这里只保证引擎不会拿着一对越界偏移去读。
+    pub fn with_range(doc: &mut Document, start: ByteOffset, end: ByteOffset) -> Self {
         doc.end_edit();
         let total = doc.len();
+        let range = if end > start {
+            (start.min(total), end.min(total).max(start.min(total)))
+        } else {
+            (0, total)
+        };
         let pieces: Vec<crate::piece::Piece> = doc
             .chunks(0, total)
             .map(|c| crate::piece::Piece {
@@ -1430,6 +1586,7 @@ impl SearchSource {
             pieces,
             starts,
             total,
+            range,
         }
     }
 
@@ -1441,7 +1598,13 @@ impl SearchSource {
             reader: self.reader.share(),
             add: Arc::clone(&self.add),
             total: self.total,
+            range: self.range,
         }
+    }
+
+    /// 这次要扫的 `[start, end)`（`end - start` 是进度条的 100%）。
+    pub fn range(&self) -> (ByteOffset, ByteOffset) {
+        self.range
     }
 
     /// 文档总字节数。
@@ -1552,13 +1715,22 @@ pub struct SearchJob {
 struct JobState {
     cancel: Arc<AtomicBool>,
     scanned: AtomicU64,
-    total: u64,
     hits: Mutex<Vec<Hit>>,
     hit_count: AtomicU64,
     done: AtomicBool,
     complete: AtomicBool,
     cancelled: AtomicBool,
     truncated: AtomicBool,
+    /// 本次要扫的范围（全文时是 `[0, 文档长度)`；选区时是那一段）。
+    ///
+    /// # 为什么这里不另存「文档总长」
+    ///
+    /// `total` 曾经在这里，只是为了 `Scan::new(…, 0, total, …)` 与百分比。区间两端
+    /// 进 `JobState` 之后它一个用处都没有了 —— 而一个「谁都读不到」的字段会让人
+    /// 以为范围是从它推出来的。文档总长在 `SearchSource` 里，且只在拍快照那一刻
+    /// 有意义（`SearchSource::len`）。
+    window_start: ByteOffset,
+    window_end: ByteOffset,
     /// 首结果出现时刻（µs，相对任务起点；`u64::MAX` = 还没有）。
     first_hit_us: AtomicU64,
     elapsed_us: AtomicU64,
@@ -1573,18 +1745,26 @@ impl SearchJob {
     /// 不受这个上限影响 —— 「共 N 处」永远是准确的。
     pub const MAX_HITS: usize = 1_000_000;
 
-    /// 起一个后台全文搜索。`source` 必须来自 [`SearchSource::capture`]。
+    /// 起一个后台扫描（`source` 的区间是全文或一整段选区）。`source` 必须来自
+    /// [`SearchSource::capture`] / [`SearchSource::with_range`]。
+    ///
+    /// 扫描范围**只看 `source`**：这里不解释 `pattern.clamps()`。为什么：
+    /// 「选区变成哪一对偏移」是界面的事（降级、快照时机、越界都发生在那里），引擎
+    /// 只要一个合法的 `[start, end)`。界面那一侧用 `range::live` 把两者对齐，
+    /// 单测钉在 `search_panel::tests`。
     pub fn spawn(source: SearchSource, pattern: Pattern) -> Self {
+        let (start, end) = source.range();
         let shared = Arc::new(JobState {
             cancel: Arc::new(AtomicBool::new(false)),
             scanned: AtomicU64::new(0),
-            total: source.len(),
             hits: Mutex::new(Vec::new()),
             hit_count: AtomicU64::new(0),
             done: AtomicBool::new(false),
             complete: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
             truncated: AtomicBool::new(false),
+            window_start: start,
+            window_end: end,
             first_hit_us: AtomicU64::new(u64::MAX),
             elapsed_us: AtomicU64::new(0),
             started: std::time::Instant::now(),
@@ -1597,7 +1777,7 @@ impl SearchJob {
                 let cancel = Arc::clone(&st.cancel);
                 let mut s = Searcher {
                     reader: source,
-                    scan: Scan::new(pat, 0, st.total, WINDOW),
+                    scan: Scan::new(pat, st.window_start, st.window_end, WINDOW),
                     cancel,
                 };
                 let mut batch: Vec<Hit> = Vec::new();
@@ -1680,18 +1860,40 @@ impl SearchJob {
         self.shared.complete.load(Ordering::Acquire)
     }
 
-    /// 扫描进度 `(已扫字节, 总字节)`。
+    /// 扫描进度 `(已覆盖到的文档偏移, 本次范围终点)`。
+    ///
+    /// # 为什么第一个数不是「已扫字节数」
+    ///
+    /// 它的口径是 `Scan::reported_upto`（文档坐标）。全文时它从 0 起，于是与「已扫
+    /// 字节数」数值相同；选区时它从选中处起 —— 这时「已扫字节数」与「到了哪儿」是
+    /// 两个不同的量，而**进度条要的是后者**。选第一种口径，是因为
+    /// [`SearchJob::percent`] 拿它与 [`SearchJob::window`] 两端相减时才对得上
+    /// （两端口径一致）。若把「已扫字节数」报上来，选区扫描的进度会永远显示
+    /// 一个从选中处起的错误比例。
     pub fn progress(&self) -> (u64, u64) {
-        (self.shared.scanned.load(Ordering::Relaxed), self.shared.total)
+        (
+            self.shared.scanned.load(Ordering::Relaxed),
+            self.shared.window_end,
+        )
+    }
+
+    /// 本次扫描的范围 `[start, end)`（全文时是 `[0, 文档长度)`）。
+    pub fn window(&self) -> (ByteOffset, ByteOffset) {
+        (
+            self.shared.window_start,
+            self.shared.window_end,
+        )
     }
 
     /// 进度百分比（0–100）。
     pub fn percent(&self) -> u32 {
-        let (done, total) = self.progress();
-        if total == 0 {
+        let (at, end) = self.progress();
+        let start = self.shared.window_start;
+        let span = end.saturating_sub(start);
+        if span == 0 {
             return 100;
         }
-        ((done.min(total) as u128 * 100) / total as u128) as u32
+        ((at.clamp(start, end) - start) as u128 * 100 / span as u128) as u32
     }
 
     /// 目前找到了多少处（**不受命中存储上限影响**）。

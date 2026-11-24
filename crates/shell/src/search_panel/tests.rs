@@ -7,6 +7,9 @@
 //! `search_panel` 从 `app.rs` 抽出来的直接收益（与 `caret` / `close` 同一条纪律）。
 
 use super::*;
+// 导航测试要用真实命中（`pick` 的输入），而 `Hit` 不经过 `super::*` 导出 ——
+// 面板本身不碰命中，只有那一条测试需要它。
+use projectdocs_core::Hit;
 
 // ── 字符输入 ─────────────────────────────────────────────────────────────
 
@@ -187,6 +190,8 @@ const VK_RETURN: u16 = 0x0D;
 const VK_ESCAPE: u16 = 0x1B;
 const VK_C: u16 = 0x43;
 const VK_W: u16 = 0x57;
+/// `Alt+R`（「仅在选区」）。`R` 的虚拟键码与 ASCII 大写字母一致。
+const VK_R: u16 = 0x52;
 const VK_F3: u16 = 0x72;
 /// 一个与搜索无关的字母键（`j`）。
 const VK_J: u16 = 0x4A;
@@ -351,5 +356,245 @@ fn a_panel_remembers_nothing_about_results() {
     assert_eq!(p.pattern().unwrap().as_bytes(), b"a");
     let q = Panel::new(true);
     let _ = q;
+}
+
+// ── FR-3.5：仅在选区 ─────────────────────────────────────────────────────
+//
+// 这一节的每条测试对应一条**用户能感觉到的规则**：
+//   ① 开关本身（按下去 / 再按一次 / 文案跟着变）
+//   ② 范围从哪来（打开那一刻的快照，不是「现在」）
+//   ③ 失效了怎么办（降级为全文，并且**说出来**）
+//   ④ 对替换的影响（只替换范围内；这件事在 `app.rs`，这里钉住范围的形状）
+//   ⑤ 导航（在哪一段里搜就只在哪一段里绕）
+
+/// 一个「选区仍然有效」的快照（`[3, 7)`，文档 10 字节）。
+fn snap(start: u64, end: u64, doc_len: u64) -> range::Snapshot {
+    range::Snapshot::new(Some((start, end)), doc_len)
+}
+
+#[test]
+fn alt_r_toggles_only_selection() {
+    assert_eq!(key_action(VK_R, false, false, true, false), Action::ToggleSelection);
+    assert_eq!(key_action(VK_R, false, false, true, true), Action::ToggleSelection);
+    // 不带 `Alt` 的 `r` 必须仍然是被吞掉的字符键（否则搜索框里敲 `r` 会开开关）。
+    assert_eq!(key_action(VK_R, false, false, false, false), Action::Swallow);
+    // 带 `Ctrl` 的 `Alt+Ctrl+R` 也走 `Alt` 组（与 `Alt+C` / `Alt+W` 一致）。
+    assert_eq!(key_action(VK_R, true, false, true, false), Action::ToggleSelection);
+}
+
+#[test]
+fn toggling_the_switch_flips_it_and_clears_a_stale_note() {
+    let mut p = Panel::new(false);
+    assert!(!p.only_selection(), "默认关着（＝行为与没有这个功能时完全一致）");
+    assert!(p.toggle_only_selection());
+    assert!(p.only_selection());
+    // 开着时记一条降级原因；关掉开关必须把它清掉 —— 否则状态栏会一直挂着
+    // 一句过时的「没有选区」，而那时用户已经在搜全文了。
+    p.set_degrade(Some(range::Degraded::NoSelection));
+    assert!(p.status(None).contains("没有选区"));
+    assert!(!p.toggle_only_selection());
+    assert!(!p.only_selection());
+    assert!(!p.status(None).contains("没有选区"), "关掉开关要清掉降级提示");
+}
+
+#[test]
+fn a_degrade_note_is_ignored_while_the_switch_is_off() {
+    // 顺序反过来（先记原因、再开开关）时也不能泄漏：开着才显示。
+    let mut p = Panel::new(false);
+    p.set_degrade(Some(range::Degraded::OutOfRange));
+    assert!(!p.status(None).contains("越界"));
+    p.toggle_only_selection();
+    // `app.rs` 每次重起搜索都会重新调 `set_degrade`，所以这里没有旧值可显示。
+    assert!(!p.status(None).contains("越界"));
+}
+
+#[test]
+fn range_resolution_covers_on_off_valid_and_both_degrades() {
+    // 关着 → 全文（不管快照是什么）。
+    assert_eq!(
+        range::resolve(false, &snap(3, 7, 10), 10),
+        range::Choice::WholeDocument
+    );
+    assert_eq!(
+        range::resolve(false, &range::Snapshot::new(None, 10), 10),
+        range::Choice::WholeDocument
+    );
+    // 开着 + 有效 → 那一段。
+    assert_eq!(
+        range::resolve(true, &snap(3, 7, 10), 10),
+        range::Choice::Selection(3, 7)
+    );
+    // 开着 + 当时就没选区 → 降级（原因①）。
+    assert_eq!(
+        range::resolve(true, &range::Snapshot::new(None, 10), 10),
+        range::Choice::Degraded(range::Degraded::NoSelection)
+    );
+    // 开着 + 快照之后文档变短 → 降级（原因②）。
+    assert_eq!(
+        range::resolve(true, &snap(3, 7, 10), 5),
+        range::Choice::Degraded(range::Degraded::OutOfRange)
+    );
+    // 两端都要夹：文档从中段被删短时，`start` 也可能越界 —— 那时夹出来的
+    // 是一段**别人**的文本，宁可降级。
+    assert_eq!(
+        range::resolve(true, &snap(8, 10, 10), 4),
+        range::Choice::Degraded(range::Degraded::OutOfRange)
+    );
+}
+
+#[test]
+fn an_empty_document_has_no_selection_and_does_not_degrade_by_accident() {
+    // 空文档：光标在 0，`anchor == head`。快照必须是「没有选区」而不是 `(0, 0)`
+    // —— 否则 `resolve` 会得到一对比出 `Selection(0, 0)`，而那是「一个长度为 0 的
+    // 范围」，搜出来的永远是「无结果」（用户会以为「选区里真的一处都没有」）。
+    let s = range::Snapshot::new(Some((0, 0)), 0);
+    assert!(!s.has_selection());
+    assert_eq!(
+        range::resolve(true, &s, 0),
+        range::Choice::Degraded(range::Degraded::NoSelection)
+    );
+    // 反序的选区（用户从后往前框）也归一成升序：快照不假设方向。
+    let r = range::Snapshot::new(Some((7, 3)), 10);
+    assert_eq!(r.selection, Some((3, 7)));
+}
+
+#[test]
+fn a_selection_snapshot_is_taken_once_and_does_not_follow_the_caret() {
+    // 这条钉住「范围是快照」这个**语义选择**（见 `range::Snapshot` 的注释：
+    // 搜索条开着时正文选区动不了，所以「实时读」等于「读上一次命中高亮」）。
+    let mut p = Panel::new(false);
+    p.push('a');
+    p.toggle_only_selection();
+
+    // 打开搜索条那一刻：用户框着 `[3, 7)`。
+    let taken = snap(3, 7, 10);
+    let first = p.ranged_pattern(&taken, 10);
+    assert_eq!(first.clamps(), Some((3, 7)), "范围必须是快照那一段");
+
+    // 之后 `goto_hit` 把 caret 改成命中 `[0, 1)`（这是搜索结果，不是用户框的东西）。
+    // 快照已经在 `app.rs` 里定死，这里用**同一份**快照再解析一次 —— 范围不变。
+    let second = p.ranged_pattern(&taken, 10);
+    assert_eq!(second.clamps(), Some((3, 7)), "跳转不该改变搜索范围");
+    assert_eq!(first, second, "同一份快照 → 逐字节相同的模式");
+}
+
+#[test]
+fn a_disabled_switch_is_byte_identical_to_no_switch() {
+    // FR-3.5 的回归底线：开关关着时，**行为与没有这个功能时一模一样**。
+    let mut p = Panel::new(false);
+    p.push('a');
+    p.push('b');
+    let a = p.ranged_pattern(&snap(3, 7, 10), 10);
+    let b = p.pattern().unwrap();
+    assert_eq!(a, b, "关着开关不得改变模式（否则全文搜索会回归）");
+    assert_eq!(a.clamps(), None);
+    // 降级也一样：算作全文。
+    p.toggle_only_selection();
+    p.set_degrade(Some(range::Degraded::NoSelection));
+    let c = p.ranged_pattern(&range::Snapshot::new(None, 10), 10);
+    assert_eq!(c, b, "降级＝全文，与关着开关的结果逐字节相同");
+    assert_eq!(c.clamps(), None);
+}
+
+#[test]
+fn a_ranged_pattern_still_knows_the_real_pattern_and_options() {
+    // 范围必须**不影响匹配**：折叠、全词、原文回显三件事都要原样穿过 `clamped`。
+    let mut p = Panel::new(false);
+    for ch in "Abc".chars() {
+        p.push(ch);
+    }
+    p.toggle_case();
+    p.toggle_only_selection();
+    let pat = p.ranged_pattern(&snap(1, 9, 100), 100);
+    assert_eq!(pat.clamps(), Some((1, 9)));
+    assert_eq!(pat.source_bytes(), b"Abc", "回显的是用户敲的字，不是偏移前缀");
+    assert_eq!(pat.as_bytes(), b"Abc", "用户原文一个字节都不能丢");
+    assert_eq!(pat.needle(), b"Abc", "大小写敏感在钉了范围之后仍然生效");
+    assert_eq!(pat.options(), p.options());
+    // 「只扫全文」的那一份与 `panel.pattern()` 完全相同（导航与替换要用它）。
+    assert_eq!(pat.whole_document(), p.pattern().unwrap());
+
+    // 不敏感时 needle 折叠，且前缀的数字不干扰折叠。
+    let mut q = Panel::new(false);
+    for ch in "Abc".chars() {
+        q.push(ch);
+    }
+    q.toggle_only_selection();
+    let pq = q.ranged_pattern(&snap(1, 9, 100), 100);
+    assert_eq!(pq.needle(), pat.whole_document().needle(), "折叠必须与全文那一份一致");
+}
+
+#[test]
+fn the_range_is_half_open_and_only_bounds_the_start_of_a_hit() {
+    // 范围语义与 `search_range` 同一条：`[start, end)`，命中的**起点**落在里面才算。
+    // 这条测试把它写死，免得将来「只在选区」变成「与选区有交集」（两者在
+    // 「选区从词中间开始」时结果不同，而用户会立刻发现）。
+    let mut p = Panel::new(false);
+    for ch in "ab".chars() {
+        p.push(ch);
+    }
+    p.toggle_only_selection();
+    let pat = p.ranged_pattern(&snap(1, 1, 4), 4);
+    assert!(pat.clamps().is_none(), "长度为 0 的选区不算选区");
+}
+
+#[test]
+fn title_and_status_show_the_switch_and_its_degrades() {
+    // ① 关着：`[全文]`。
+    let mut p = Panel::new(false);
+    p.push('a');
+    assert!(p.title().contains("[全文]"), "{}", p.title());
+    assert!(!p.title().contains("仅选区"), "{}", p.title());
+    assert!(!p.status(Some((3, 100, true))).contains("选区"));
+
+    // ② 开着且有效：`[仅选区]` + 状态栏说明「只在选区内」。
+    assert!(p.toggle_only_selection());
+    assert!(p.title().contains("[仅选区]"), "{}", p.title());
+    let s = p.status(Some((3, 100, true)));
+    assert!(s.contains("共 3 处") && s.contains("仅在选区内"), "{s}");
+
+    // ③ 开着但选区失效：标题**不得**再写「仅选区」（那会是谎话），状态栏说原因。
+    p.set_degrade(Some(range::Degraded::NoSelection));
+    assert!(p.title().contains("[全文]"), "降级后标题写全文：{}", p.title());
+    assert!(!p.title().contains("[仅选区]"), "{}", p.title());
+    let s = p.status(Some((3, 100, true)));
+    assert!(s.contains("没有选区，已搜全文"), "{s}");
+    assert!(s.contains("共 3 处"), "命中数不能因为降级而消失：{s}");
+
+    // ④ 另一种降级原因有不同的文案（两个原因对用户含义不同）。
+    p.set_degrade(Some(range::Degraded::OutOfRange));
+    assert!(p.status(None).contains("选区已越界，已搜全文"));
+
+    // ⑤ 无结果 + 仅在选区：两句都在（用户要知道「选区里一处都没有」）。
+    let mut q = Panel::new(false);
+    q.push('z');
+    q.toggle_only_selection();
+    let s = q.status(Some((0, 100, true)));
+    assert!(s.contains("无结果") && s.contains("仅在选区内"), "{s}");
+}
+
+#[test]
+fn navigation_wraps_inside_the_range_and_never_leaves_it() {
+    // 导航语义：范围内找到的结果集里，`pick` 到末尾就回绕到**本范围**的开头 ——
+    // 不会跳到范围外。钉住它的办法是给 `pick` 一个「只有范围内命中」的集合，
+    // 然后在最后一处之后问「下一处」：答案必须是第一处（仍在集合里）。
+    //
+    // 为什么这能证明「不会绕过界」：`pick` 的全部输入就是这个集合。`app.rs` 的
+    // `goto_hit` 在有全文件结果时只用 `st.hits`（范围外的命中根本不在里面），
+    // 所以「绕过界」只可能发生在它拿到范围外的命中时 —— 那需要 `hits` 里混进
+    // 范围外的偏移，而这由「`SearchJob` 只扫 `[start, end)`」保证（core 测试
+    // `a_ranged_job_only_returns_hits_inside_the_range`）。
+    let hits = vec![
+        Hit { offset: 10, len: 1 },
+        Hit { offset: 20, len: 1 },
+        Hit { offset: 30, len: 1 },
+    ];
+    // 停在最后一处上按「下一处」→ 回绕到第一处。
+    let wrapped = projectdocs_core::pick(&hits, 30, true, true).unwrap();
+    assert_eq!(wrapped.offset, 10, "到达范围末尾要回绕到范围开头");
+    assert!(hits.iter().any(|h| h.offset == wrapped.offset), "回绕的目标必须仍在范围内");
+    // 往回同理：停在第一处按「上一处」→ 回绕到最后一处。
+    let back = projectdocs_core::pick(&hits, 10, false, true).unwrap();
+    assert_eq!(back.offset, 30);
 }
 

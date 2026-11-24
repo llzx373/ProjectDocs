@@ -37,8 +37,153 @@
 //! 由 `app.rs` 在搜索还在跑时单独先处理**（`Esc` → 取消 → 再按一次才关闭）。
 //! 本模块只声明这件事的**次序**（[`Action::Escape`] 的文档），实现交给 `app.rs`
 //! 里那一处 `run_op`（那里才知道有没有搜索在跑）。
+//!
+//! # 「仅在选区」（FR-3.5）：一个开关 + 一组纯函数
+//!
+//! 开关本身是 [`Panel::toggle_only_selection`]（`Alt+R`，沿着 `Alt+C` / `Alt+W`
+//! 的先例）。**范围**不是面板的状态：它是打开搜索条那一刻的**快照**（`range::Snapshot`），
+//! 由 `app.rs` 拍下、存在 `SearchState` 里。范围怎么算、什么时候降级、降级时说什么，
+//! 全部在 [`range`] 那个子模块里 —— 于是这三条规则都有单测，而 `app.rs` 只剩
+//! 「拍快照 → 问 [`Panel::ranged_pattern`] → 交给后台任务」。
 
 use projectdocs_core::search::{Pattern, PatternError, SearchOptions};
+use projectdocs_core::ByteOffset;
+
+/// 「仅在选区」的选项状态与**范围解析**（纯函数，全部可单测）。
+///
+/// # 这个模块回答的唯一问题
+///
+/// 「这次搜索扫哪一段？」—— 答案由三件事决定：用户开没开「仅在选区」、打开搜索条
+/// 那一刻有没有选区、以及**现在**那个选区还在不在。三条规则都写死在这里，`app.rs`
+/// 只负责把结果拿去用：
+///
+/// | 情形 | 结果 |
+/// |---|---|
+/// | 开关关着 | [`range::Choice::WholeDocument`]（与没有这个功能时**逐字节等价**） |
+/// | 开关开着 + 选区仍然有效 | [`range::Choice::Selection`]（那一段，快照） |
+/// | 开关开着 + 选区失效 | [`range::Choice::Degraded`]（降级成全文档，并如实标注原因） |
+///
+/// # 为什么降级成「全文档」而不是「禁用开关并提示」
+///
+/// 「禁用开关」在本项目的界面里没有第二个先例：搜索条的每个开关（`Alt+C` / `Alt+W`）
+/// 都是「按下去就生效、再按一次就失效」，没有「按下去没反应」的形状。而一旦开了
+/// 「只在选区」却**搜不到任何东西**，用户的第一反应是「我的程序坏了」—— 那比
+/// 「超出选区了，我悄悄搜全文并说明一句」糟得多。所以：**开关永远可以按**，
+/// 选区不在了就退回全文，并在状态栏用一句话说清楚（`[仅选区]` 变成
+/// `[仅选区·选区已失效→全文]`）。
+///
+/// 另一半理由是可测性：一个「什么都不做」的开关必须被测试钉住它什么都不做，
+/// 而「降级」是一条**有输出**的路径 —— 状态栏那句话就是它的输出。
+pub mod range {
+    use super::ByteOffset;
+
+    /// 用户在**打开搜索条那一刻**框住的选区（快照）。
+    ///
+    /// # 为什么是快照，而不是「每次搜索时读当前选区」
+    ///
+    /// `app::key_ops` 在搜索条开着时把**除 `Esc` / `Enter` / `F3` / `Tab` / 退格 /
+    /// `Alt` 开关以外的一切按键吞掉**（见 `key_action` 的「其余一律 `Swallow`」），
+    /// 鼠标点击也不进正文（`WM_LBUTTONDOWN` 走的是同一条模式拦截）。所以搜索条
+    /// 开着时正文选区**动不了** —— 它要么是打开那一刻的那一段，要么被 `goto_hit`
+    /// 改成「命中的选区」（那是**搜索结果**，不是用户框的东西）。
+    ///
+    /// 于是「实时读当前选区」实际上等于「读上一次命中高亮的那一段」：用户按下
+    /// `Enter` 跳到第一处之后，第二次搜索的范围会**悄悄变成那一处命中**。那是错的。
+    ///
+    /// 快照还有一个附加的好处：「共 N 处」这个数字在整个会话里是稳定的 —— 它对应
+    /// 的范围不随跳转而收缩。
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Snapshot {
+        /// 打开搜索条那一刻的选区（`None` = 当时没有非空选区）。
+        pub selection: Option<(ByteOffset, ByteOffset)>,
+        /// 那一刻文档多长。用来判「快照拍下之后文档被改到越界了没有」。
+        pub doc_len: ByteOffset,
+    }
+
+    impl Snapshot {
+        /// 拍一份快照。参数直接取 `caret::Caret::selection()` 与 `Document::len()`。
+        ///
+        /// 空选区（`anchor == head`）在这里就归一成 `None`：`has_selection()` 的不变量
+        /// 与「有没有可搜的范围」是同一个问题，不该在两处各判一次。
+        pub fn new(selection: Option<(ByteOffset, ByteOffset)>, doc_len: ByteOffset) -> Self {
+            let selection = selection
+                .map(|(a, b)| (a.min(b).min(doc_len), a.max(b).min(doc_len)))
+                .filter(|(a, b)| b > a);
+            Self { selection, doc_len }
+        }
+
+        /// 那一刻有没有非空选区。
+        pub fn has_selection(&self) -> bool {
+            self.selection.is_some()
+        }
+    }
+
+    /// 这次搜索扫哪一段 —— 解析结果。
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Choice {
+        /// 全文档（开关关着）。
+        WholeDocument,
+        /// 快照里那一段，而且它**现在**仍然有效。
+        Selection(ByteOffset, ByteOffset),
+        /// 开关开着，但快照里那一段不能用了 —— 退回全文档，并把原因说出来。
+        ///
+        /// 三个原因分开列而不是笼统一句「选区不可用」：它们对用户有不同含义
+        /// （「你没框东西」vs「文档被改短了」），而状态栏那一行放得下。
+        Degraded(Degraded),
+    }
+
+    /// 为什么降级成全文。
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Degraded {
+        /// 打开搜索条时没有非空选区（只点了一下，或者根本没选）。
+        NoSelection,
+        /// 快照拍下之后文档被改短了，原范围已越界。
+        OutOfRange,
+    }
+
+    impl Degraded {
+        /// 给状态栏的一句话（`None` = 正常状态，不需要解释）。
+        pub fn note(self) -> &'static str {
+            match self {
+                Self::NoSelection => "没有选区，已搜全文",
+                Self::OutOfRange => "选区已越界，已搜全文",
+            }
+        }
+    }
+
+    /// 解析：开关 + 快照 + **现在**的文档长度 → 这次扫哪一段。
+    ///
+    /// # 为什么「文档长度」要重新传一遍（快照里已经有一份）
+    ///
+    /// 两份的用途不同：`Snapshot::doc_len` 是**拍快照那一刻**的长度（用来判「当时
+    /// 那个选区是不是本来就合法」），`doc_len` 参数是**现在**的长度（用来判「快照
+    /// 之后文档有没有被改短」）。只留后者的后果是：打开搜索条那一刻光标就在文档末尾
+    /// 之后（一次撤销刚把文档改短）的情形会被误判成「刚被改短」。
+    pub fn resolve(on: bool, snapshot: &Snapshot, doc_len: ByteOffset) -> Choice {
+        if !on {
+            return Choice::WholeDocument;
+        }
+        let Some((start, end)) = snapshot.selection else {
+            return Choice::Degraded(Degraded::NoSelection);
+        };
+        // 越界判据用**现在**的文档长度：搜的是一个快照，而快照的坐标要落在现文档里
+        // 才有意义。两端都夹而不是只夹 `end`：文档若从中段被删短，`start` 也可能
+        // 落在末尾之外 —— 那时「夹住」得到的是一段**别人**的文本，宁可降级。
+        if end > doc_len || start > doc_len || end <= start {
+            return Choice::Degraded(Degraded::OutOfRange);
+        }
+        Choice::Selection(start, end)
+    }
+
+    /// 开关那一段（`[全文]` / `[仅选区]`）。
+    fn flag(is_on: bool) -> &'static str {
+        if is_on {
+            "[仅选区]"
+        } else {
+            "[全文]"
+        }
+    }
+}
 
 /// 当前编辑哪个字段。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +211,8 @@ pub enum Action {
     ToggleCase,
     /// 切换「全词」（`Alt+W`）。
     ToggleWord,
+    /// 切换「仅在选区」（`Alt+R`，FR-3.5）。
+    ToggleSelection,
     /// 在「查找」/「替换为」之间切换（`Tab`）。
     SwitchField,
     /// 什么都不做（键被搜索条吞掉，不落到正文）。
@@ -88,6 +235,18 @@ pub struct Panel {
     field: Field,
     /// 选项（大小写 / 全词）。
     options: SearchOptions,
+    /// **FR-3.5**：「仅在选区」开着吗（`Alt+R`）。
+    ///
+    /// 只管**开关**；范围本身不在这里（它是打开搜索条那一刻的快照，属于 `app.rs` 的
+    /// `SearchState`，见 `range::Snapshot` 的注释）。这个字段与 `options` 分开存是
+    /// 有意的：开关可以被用户在任何时刻按，而范围从打开那一刻就定了 —— 两者的
+    /// 生命周期不同，放在一起会让人以为改开关能改范围。
+    only_selection: bool,
+    /// 「仅在选区」开着、但选区失效时的降级原因（`None` = 不用解释）。
+    ///
+    /// 由 `app.rs` 在每次重起搜索时按 `range::resolve` 的结果写入 —— 本模块只知道
+    /// 「要不要显示」，不该自己去读光标（那就测不了了）。
+    degrade: Option<range::Degraded>,
     /// 上一次编译的结果（`None` = 模式合法且非空）。
     ///
     /// 缓存它而不是每次按键重新编译：编译要扫一遍模式（查正则元字符），
@@ -107,6 +266,8 @@ impl Panel {
             replace: Vec::new(),
             field: Field::Find,
             options: SearchOptions::default(),
+            only_selection: false,
+            degrade: None,
             error: Some(PatternError::Empty),
         }
     }
@@ -242,6 +403,59 @@ impl Panel {
         self.options.whole_word
     }
 
+    /// 切换「仅在选区」（`Alt+R`）。返回新值。
+    ///
+    /// # 为什么它不 `revalidate`
+    ///
+    /// 范围不是模式的一部分：开这个开关**不改变**「什么算一处命中」，只改变扫哪一段。
+    /// 所以速查那句话（`error`）不用重算 —— 而重算会让「空模式 + 开开关」在
+    /// 状态栏上闪一下。范围什么时候重解析，那是 `app.rs` 在重起搜索时的事。
+    pub fn toggle_only_selection(&mut self) -> bool {
+        self.only_selection = !self.only_selection;
+        if !self.only_selection {
+            // 关掉开关就是「我改主意了，搜全文」：留着降级提示会让人以为它还只在
+            // 选区里搜（状态栏那一行只有一句的位置）。
+            self.degrade = None;
+        }
+        self.only_selection
+    }
+
+    /// 「仅在选区」开着吗。
+    pub fn only_selection(&self) -> bool {
+        self.only_selection
+    }
+
+    /// 记录「开着但选区失效」的原因（`None` = 这次范围有效 / 开关关着）。
+    ///
+    /// `app.rs` 每次重起搜索时按 `range::resolve` 的结果调它。**只在开关开着时**
+    /// 才保留：否则关掉开关之后状态栏会一直挂着一句过时的「没有选区」。
+    pub fn set_degrade(&mut self, reason: Option<range::Degraded>) {
+        self.degrade = if self.only_selection { reason } else { None };
+    }
+
+    /// 当前生效的范围选择（供 `app.rs` 与单测读）。
+    pub fn choice(&self, snapshot: &range::Snapshot, doc_len: ByteOffset) -> range::Choice {
+        range::resolve(self.only_selection, snapshot, doc_len)
+    }
+
+    /// 把这次搜索钉在实际要扫的那一段上（**开关关着时原样返回**）。
+    ///
+    /// # 为什么在 `Panel` 里而不是 `app.rs` 里拼
+    ///
+    /// 「开关 + 快照 + 当前文档长度 → 一个 `Pattern`」是三条规则（`range::resolve`）
+    /// 加一条构造（`Pattern::clamped`）的组合，而它是**可单测**的 —— 放进 `app.rs`
+    /// 就只能开窗口手工试。`app.rs` 那一侧只剩下「拿到 `Pattern`，交给 `SearchJob`」。
+    ///
+    /// 范围是全文档时**逐字节等价于没开这个功能**：返回的模式与 `pattern()` 相同
+    /// （单测 `a_disabled_switch_is_byte_identical_to_no_switch` 钉住）。
+    pub fn ranged_pattern(&self, snapshot: &range::Snapshot, doc_len: ByteOffset) -> Pattern {
+        match self.choice(snapshot, doc_len) {
+            range::Choice::Selection(start, end) => self.pattern().unwrap().clamped(start, end),
+            // 降级与关着是同一条路：扫全文，只是状态栏多一句话。
+            range::Choice::WholeDocument | range::Choice::Degraded(_) => self.pattern().unwrap(),
+        }
+    }
+
     /// 当前字段的可变引用。
     fn target_mut(&mut self) -> &mut Vec<u8> {
         match self.field {
@@ -250,7 +464,7 @@ impl Panel {
         }
     }
 
-    /// 搜索条上那一行字（`查找：abc▏  [Aa][全词]`）。
+    /// 搜索条上那一行字（`查找：abc▏  [Aa][全词][全文]`）。
     ///
     /// # 为什么字段名用「查找」而不是「搜索」
     ///
@@ -281,6 +495,12 @@ impl Panel {
         } else {
             "  [任意]"
         });
+        // **FR-3.5**：范围标记。三种状态各给一个**不同**的形状，因为用户要能一眼看出
+        // 「我现在搜的是不是只有那一段」：
+        //   关着 → `[全文]`（默认态，用中性词而不是留空：留空看不出「还能开」）
+        //   开着且有效 → `[仅选区]`
+        //   开着但失效 → `[仅选区→全文]`（**不静默**：范围已经不是选区的，必须写出来）
+        s.push_str(self.selection_flag());
         // 正则：本阶段明确不支持（FR-3.3 是 P1）—— 提示语常驻，不只在出错时。
         if self.replace_mode {
             s.push_str("   Alt+Enter 全部替换 · Ctrl+Enter 替换这处");
@@ -288,6 +508,16 @@ impl Panel {
             s.push_str("   Enter 下一处 · Esc 关闭");
         }
         s
+    }
+
+    /// 范围那一段标记（`[全文]` / `[仅选区]` / `[仅选区→全文]`）。
+    fn selection_flag(&self) -> &'static str {
+        match (self.only_selection, self.degrade) {
+            (false, _) => "  [全文]",
+            (true, None) => "  [仅选区]",
+            (true, Some(range::Degraded::NoSelection)) => "  [仅选区→全文：没有选区]",
+            (true, Some(range::Degraded::OutOfRange)) => "  [仅选区→全文：选区越界]",
+        }
     }
 
     /// 状态栏上关于搜索的那一句（进度 / 命中数 / 错误）。
@@ -299,7 +529,7 @@ impl Panel {
         if let Some(e) = &self.error {
             return e.message();
         }
-        match progress {
+        let base = match progress {
             // 扫描还在跑：`搜索中 42% (1,234 处)`。
             Some((hits, percent, false)) => {
                 format!("搜索中 {percent}% ({} 处)", group(hits))
@@ -314,6 +544,17 @@ impl Panel {
             }
             // 还没有全文件结果：只剩「这一屏 / 附近」的来源。
             None => "Enter 查找（全文搜索在后台进行）".to_string(),
+        };
+        // **FR-3.5**：范围与它的降级**必须在这一句里说出来**。
+        //
+        // 两句都挂在末尾而不是替换掉命中数：命中数回答「找到几处」，范围回答
+        // 「在哪儿找的」，用户两个都要知道 —— 而「只在选区里搜」时「共 3 处」
+        // 说的不是全文的 3 处，看不见范围就必然误读。
+        match (self.only_selection, self.degrade) {
+            (true, None) => format!("{base}（仅在选区内）"),
+            // 降级：说清「为什么」。只说「仅选区」会让用户以为结果只来自选区。
+            (true, Some(reason)) => format!("{base}（{}）", reason.note()),
+            (false, _) => base,
         }
     }
 }
@@ -349,6 +590,7 @@ pub const MAX_PATTERN_BYTES: usize = 1024;
 /// | `Esc` | [`Action::Escape`] | 关闭（搜索在跑时 `app.rs` 先取消） |
 /// | `Tab` | 切换字段 | 只在替换条里有意义 |
 /// | `Alt+C` / `Alt+W` | 大小写 / 全词 | `Alt` 而不是 `Ctrl`：`Ctrl+C` 必须是复制 |
+/// | `Alt+R` | 仅在选区（FR-3.5） | `R` = *range*；理由见 [`key_action`] 里 `Alt` 那一段 |
 /// | `Ctrl+Enter` | 替换这处 | 只在替换条 |
 /// | `Alt+Enter` | 全部替换 | 只在替换条；`Ctrl+Enter` 是「一处」，两者不能混 |
 /// | 其余 | [`Action::Swallow`] | 搜索条开着时按键**绝不**落到正文 |
@@ -382,10 +624,27 @@ pub fn key_action(vk: u16, ctrl: bool, shift: bool, alt: bool, replace_mode: boo
         return Action::Swallow;
     }
     if alt {
-        // `Alt` 组：两个选项开关。`Alt+Enter` 已在上面处理。
+        // `Alt` 组：三个选项开关。`Alt+Enter` 已在上面处理。
+        //
+        // # 为什么「仅在选区」是 `Alt+R`
+        //
+        // 沿着前两个开关的同一套判据选键：**`Alt` + 一个在英文界面里对得上含义的
+        // 字母**，并且**不能**是 `Ctrl` 组合（`Ctrl+C/X` 必须是复制/剪切，
+        // `Ctrl+A` 是全选，`Ctrl+F` 已经是「打开搜索条」）。
+        //
+        // `R` 取的是 *range*（范围）的首字母 —— 与 `C`=*case*、`W`=*whole word*
+        // 同一套构词：三个开关都是「这个字母在英文里就是那个选项」，
+        // 用户不必记一张表。候选里被排掉的：
+        // - `Alt+S`：*selection* 更贴切，但 `Alt+S` 在中文输入法下常被占用，且
+        //   「S」在本项目里已经是 Save（`Ctrl+S` / 关窗面板的 `S`），同字母两义；
+        // - `Alt+I`：*in selection* 也说得通，但 `I` 与 `L` 在不少字体里难分辨，
+        //   而搜索条这一行字已经很长了，用户是**按**出来的、不是读出来的 —— 所以
+        //   选一个形状明确的字母；
+        // - `Alt+L`：*limit* —— 含义比 `R` 远，且 `L` 与 `1`/`I` 易混。
         return match vk {
             v if v == K::VK_C.0 => Action::ToggleCase,
             v if v == K::VK_W.0 => Action::ToggleWord,
+            v if v == K::VK_R.0 => Action::ToggleSelection,
             _ => Action::Swallow,
         };
     }
