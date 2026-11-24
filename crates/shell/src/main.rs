@@ -56,6 +56,11 @@ mod editor;
 // `opening_the_root_reads_exactly_one_directory`），而不是靠人读代码。
 // 见模块文档的「与标签栏的位置关系：垂直通道 ≠ 那条水平通道」。
 mod filetree;
+// **批次 3.1（PLAN §5 / FR-3.7）**：`.gitignore` 的**纯逻辑** —— 语法解析、逐级合并、
+// 匹配。零 IO、零第三方依赖，于是「否定规则能不能覆盖前面的排除」这种东西可以
+// 逐条断言。它**不认识**那张硬编码目录黑名单（两者是并集，见 `traverse` 的文档），
+// 所以「没有 `.gitignore`」时行为与 2.2/2.3 一致。
+mod gitignore;
 // **0.3**：Markdown 强调（粗体 / 斜体）在绘制层**只能靠颜色** —— 这条限制的
 // 可执行断言（纯 `#[cfg(test)]`，零运行时、零 GDI 调用）。见该文件的模块文档。
 mod emphasis_draw;
@@ -88,6 +93,11 @@ mod search_panel;
 // 而不是靠在窗口里点一下。见模块文档的「两者不共存」一节。
 mod tabbar;
 mod target;
+// **批次 3.1（PLAN §5 / FR-3.7）**：目录遍历 —— 遵守 `.gitignore`、跳过二进制、
+// 可取消有进度。它是 2.2 的 `quickopen::Scanner` 扫描逻辑的**升级版**，
+// `quickopen` 与 `chain` 共用它；本模块自己零 IO（读目录只走 `filetree::DirReader`），
+// 于是「启动零读取」那三条断言继续覆盖新路径。
+mod traverse;
 // **批次 0.4（FR-4.4）**：整套主题 = 语法色（`highlight::Colours`）+ 界面色
 // （本模块的 `UiColours`）。分层论证见该模块文档 —— 一句话：界面色描述的是
 // 编辑器 chrome（`FillRect` 的矩形），不是语法，所以它属于 shell。
@@ -493,7 +503,27 @@ fn quickopen_probe(root: &str, parsed: &ParsedArgs) -> ExitCode {
     // 第二轮扫描（页缓存已热）：用来分辨「冷」与「热」的首开等待。
     let mut warm = Catalog::new(dir);
     let scan_warm = warm.build(&RealScanner, &never);
-    // 三条查询：2 字符、1 字符（最坏情况：候选最多、排序最贵）、3 字符。
+    // **批次 3.1**：同一份仓库再扫一遍，这次**关掉**全部排除（`.gitignore` 与
+    // 硬编码黑名单一起关）。
+    //
+    // # 为什么两个都要关
+    //
+    // 第一版只关了 `.gitignore`，于是对照数也是 80203 —— 因为 `target/` 与
+    // `node_modules/` **恰好**在那个硬编码黑名单里（`chain::SKIP_DIRS`）。
+    // 那样量出来的「省了多少」是 0，而那是一个**假的** 0：它测的是「黑名单
+    // 与 `.gitignore` 重合的部分」。要回答任务书那个问题（「带 `.gitignore`
+    // 过滤后清单构建快了多少」），对照必须关掉**两道**判据，于是它给出的是
+    // 「一遍完整的、什么都收的遍历」。
+    //
+    // 顺序刻意是「先开、后关」：两次都跑在页缓存已热之后（`warm` 已经读过一遍
+    // 全部目录），所以两者的差异**只**来自过滤本身，不来自冷热。
+    let raw_opts = crate::traverse::Options {
+        respect_gitignore: false,
+        skip_blacklist: false,
+        ..crate::traverse::Options::quick_open()
+    };
+    let mut unlinted = Catalog::new(dir);
+    let scan_nogit = unlinted.build_with(raw_opts, &RealScanner, &never);    // 三条查询：2 字符、1 字符（最坏情况：候选最多、排序最贵）、3 字符。
     const QUERIES: [&str; 3] = ["f1", "f", "fil"];
     const RUNS: usize = 30;
     let mut timings: Vec<(&str, RankTiming)> = Vec::with_capacity(QUERIES.len());
@@ -579,6 +609,12 @@ fn quickopen_probe(root: &str, parsed: &ParsedArgs) -> ExitCode {
         );
         ok = false;
     }
+    // **批次 3.1**：遍历统计（排除掉多少）+ 「关掉 .gitignore 时」的对照。
+    //
+    // 这两组数一起印，因为它们回答同一个问题的两半：`gitignored` / `blacklisted` /
+    // `binary` 是**排除了什么**，而 `scan_us_nogit` 是**排除省了多久**。
+    let walk = warm.walk_stats();
+    let walk_nogit = unlinted.walk_stats();
     if parsed.json {
         let queries: Vec<String> = timings
             .iter()
@@ -595,7 +631,9 @@ fn quickopen_probe(root: &str, parsed: &ParsedArgs) -> ExitCode {
             })
             .collect();
         println!(
-            "{{\"probe\":\"quickopen\",\"root\":\"{}\",\"files\":{},\"dirs_read\":{},\"scan_us\":{},\"scan_io_us\":{},\"scan_us_warm\":{},\"scan_io_us_warm\":{},\"queries\":[{}],\"fs_reads_before\":{},\"recent_reads_before\":{},\"chain\":{},\"ok\":{}}}",
+            "{{\"probe\":\"quickopen\",\"root\":\"{}\",\"files\":{},\"dirs_read\":{},\"scan_us\":{},\"scan_io_us\":{},\"scan_us_warm\":{},\"scan_io_us_warm\":{},\"queries\":[{}],\"fs_reads_before\":{},\"recent_reads_before\":{},\"chain\":{},\
+             \"walk\":{{\"seen\":{},\"gitignored\":{},\"blacklisted\":{},\"binary\":{},\"gitignore_files\":{},\"gitignore_rules\":{},\"gitignore_skipped\":{},\"cancelled\":{},\"truncated\":{}}},\
+             \"no_gitignore\":{{\"files\":{},\"scan_us_warm\":{},\"gitignored\":{},\"blacklisted\":{}}},\"ok\":{}}}",
             report::escape(root),
             warm.len(),
             warm.dirs_read(),
@@ -607,17 +645,48 @@ fn quickopen_probe(root: &str, parsed: &ParsedArgs) -> ExitCode {
             fs_reads_before,
             recent_reads_before,
             chain.to_json(),
+            walk.seen,
+            walk.gitignored,
+            walk.blacklisted,
+            walk.binary,
+            walk.gitignore_files,
+            walk.gitignore_rules,
+            walk.gitignore_skipped,
+            walk.cancelled,
+            walk.truncated,
+            unlinted.len(),
+            scan_nogit.as_micros(),
+            walk_nogit.gitignored,
+            walk_nogit.blacklisted,
             ok
         );
     } else {
         eprintln!(
-            "快速打开 {root}：{} 条（{} 个目录）；建清单 {} µs（其中 IO {} µs）；热 {} µs（IO {} µs）；读目录计数入口值 {fs_reads_before}；最近文件读计数入口值 {recent_reads_before}",
+            "快速打开 {root}：{} 条（{} 个目录）；建清单 {} µs（冷 {} µs）；读目录计数入口值 {fs_reads_before}；最近文件读计数入口值 {recent_reads_before}",
             warm.len(),
             warm.dirs_read(),
-            scan.as_micros(),
-            catalog.io_took().as_micros(),
             scan_warm.as_micros(),
-            warm.io_took().as_micros(),
+            scan.as_micros(),
+        );
+        // **批次 3.1** 的核心一行：排除了什么、省了多久。
+        let saved = scan_nogit.as_micros().saturating_sub(scan_warm.as_micros());
+        eprintln!(
+            "  遍历：看见 {} 条，收下 {}；`.gitignore` 排除 {}、黑名单 {}、二进制 {}；读了 {} 个 `.gitignore`（{} 条规则，{} 行跳过）",
+            walk.seen,
+            warm.len(),
+            walk.gitignored,
+            walk.blacklisted,
+            walk.binary,
+            walk.gitignore_files,
+            walk.gitignore_rules,
+            walk.gitignore_skipped,
+        );
+        eprintln!(
+            "  对照（关掉 `.gitignore` 与黑名单）：{} 条 / {} µs；带过滤少收 {} 条、省 {} µs",
+            unlinted.len(),
+            scan_nogit.as_micros(),
+            unlinted.len().saturating_sub(warm.len()),
+            saved,
         );
         for (q, t) in &timings {
             eprintln!(

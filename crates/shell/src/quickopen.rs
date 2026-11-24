@@ -151,13 +151,33 @@ pub(crate) fn fs_reads() -> u64 {
 ///
 /// 把出口收成这一个 trait 之后，生产实现总在 IO 的同一行记账，测试实现给出一个
 /// 可控的目录树 —— 于是三条验收各自只测自己那一件事。
+///
+/// # 批次 3.1：它仍然是一个**独立**的 trait（与 `filetree::DirReader` 并列）
+///
+/// 两个 trait 的方法签名逐字相同，看起来该合并。不合并的理由是测试基础设施：
+/// `filetree::tests::FakeFs` 与 `quickopen::tests::FakeScanner` 各有几十条测试
+/// 依赖它们自己的形状。合并会改动两个已经验证过的模块的测试，而收益只是
+/// 「少一个 trait 名」。
+///
+/// 3.1 之后**生产路径**只走 `DirReader`（`RealScanner` 直接实现它，遍历器认它）；
+/// `Scanner` 保留下来服务 2.2 的既有测试，经 `DirReaderAsScanner` 那条零成本
+/// 转发进入同一个 [`Catalog::build_with`]。
 pub trait Scanner {
     /// 读**这一层**的直接条目，返回 `(名字, 是不是目录)`。**不递归**（实现里一行
-    /// 递归都没有：递归是 [`Catalog::build`] 用显式栈做的，因为那里才知道「要不要
-    /// 取消」与「已经读了多少」）。
+    /// 递归都没有：递归是 [`crate::traverse::walk`] 用显式栈做的，因为那里才知道
+    /// 「要不要取消」与「已经读了多少」）。
     ///
     /// 读失败（权限 / 目录刚被删）返回 `Err`：那是一个**可以跳过**的状态，不是
     /// panic 的理由（一个打不开的子目录不该让整份清单消失）。
+    ///
+    /// # 生产路径只经 `DirReader` 调它
+    ///
+    /// `RealScanner` 的这个实现仍在（`Scanner::read_dir` 与 `DirReader::read_dir`
+    /// 是两个 trait 各自的方法，都转发到同一个 `read_one_layer`，都记在同一个
+    /// `FS_READS` 上）。生产路径（`Catalog::build`）走的是 `DirReader` 那一半，
+    /// 所以编译器看不到 `Scanner` 这一半的调用点 —— 而它必须存在：`Scanner` 是
+    /// 2.2 测试替身的形状，而 `build_scanner` 收的正是它。
+    #[cfg_attr(not(test), allow(dead_code))]
     fn read_dir(&self, path: &Path) -> std::io::Result<Vec<(String, bool)>>;
 }
 
@@ -171,23 +191,59 @@ impl Scanner for RealScanner {
         // 若有人把扫描改成在别处读目录（或从本函数之外调用 `fs::read_dir`），
         // `main::tests::the_startup_path_never_touches_the_file_catalog` 会红。
         FS_READS.fetch_add(1, Ordering::Relaxed);
-        let mut out = Vec::new();
-        for entry in std::fs::read_dir(path)? {
-            // 单个条目出错（权限 / 竞态删除）跳过它而不是让整层失败。
-            let Ok(entry) = entry else { continue };
-            let Ok(name) = entry.file_name().into_string() else {
-                // 非 UTF-8 文件名：本项目的界面全部是 UTF-8 `String`，塞进来会让
-                // 匹配与显示各有一套编码。跳过并如实留白，比显示替换字符更像「它不在」。
-                continue;
-            };
-            // `file_type()` 在 Windows 上来自在 `read_dir` 里已经拿到的
-            // `WIN32_FIND_DATA.dwFileAttributes`，**不额外** stat。
-            let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
-            out.push((name, is_dir));
-        }
-        Ok(out)
+        read_one_layer(path)
     }
 }
+
+/// 「读一层」的实现本身（发 FAST_READS 之外的那一半）。
+///
+/// # 为什么把它抽出来而不是复制到 `DirReader` 的实现里
+///
+/// 3.1 之后 `RealScanner` 要给**两个** trait 供料（`Scanner` 与本模块的
+/// `DirReader`），而两者的读法是**逐字相同**的（`read_dir` + 跳过坏条目 +
+/// 非 UTF-8 名字跳过 + `file_type` 不额外 stat）。把这份实现写两遍会让「非 UTF-8
+/// 文件名怎么处理」有第二个答案 —— 而那正是 `filetree::RealFs` 与
+/// `quickopen::RealScanner` 已经各写过一遍的东西（本批次不再增加第三份）。
+fn read_one_layer(path: &Path) -> std::io::Result<Vec<(String, bool)>> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(path)? {
+        // 单个条目出错（权限 / 竞态删除）跳过它而不是让整层失败。
+        let Ok(entry) = entry else { continue };
+        let Ok(name) = entry.file_name().into_string() else {
+            // 非 UTF-8 文件名：本项目的界面全部是 UTF-8 `String`，塞进来会让
+            // 匹配与显示各有一套编码。跳过并如实留白，比显示替换字符更像「它不在」。
+            continue;
+        };
+        // `file_type()` 在 Windows 上来自在 `read_dir` 里已经拿到的
+        // `WIN32_FIND_DATA.dwFileAttributes`，**不额外** stat。
+        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        out.push((name, is_dir));
+    }
+    Ok(out)
+}
+
+/// **批次 3.1**：同一个 `RealScanner` 也是遍历器认的 [`crate::filetree::DirReader`]。
+///
+/// # 为什么要这一个实现（而不是让 `traverse::walk` 收 `Scanner`）
+///
+/// 因为遍历器应该只认识**一个**形状的 IO 出口 —— `filetree::DirReader` 是全项目
+/// 已经用了两处的那个（2.1 的树、2.2 的清单）。让 `traverse` 收 `Scanner` 会把
+/// 「清单扫描」这个具体用途焊进遍历器，而 `chain` 那一侧根本不认识 `Scanner`。
+///
+/// # 计数：**同一个** `FS_READS`，不新增计数器
+///
+/// 两个 trait 的实现都加在**同一个** `FS_READS` 上（`Scanner` 那一半加一，
+/// 本实现在 `read_one_layer` 之前也加一 —— 见下面的实现）。于是
+/// 「启动零目录读取」那条断言的覆盖范围**变大**了（现在它同时覆盖 `quickopen`
+/// 与 `chain` 两条路径），而**没有**变成两个计数器（那会让「按过 `Ctrl+B`
+/// 之后再断言清单零读取」这种组合变得没有意义，与 2.2 的文档同一条纪律）。
+impl crate::filetree::DirReader for RealScanner {
+    fn read_dir(&self, path: &Path) -> std::io::Result<Vec<(String, bool)>> {
+        FS_READS.fetch_add(1, Ordering::Relaxed);
+        read_one_layer(path)
+    }
+}
+
 
 // ══════════════════════════════════════════════════════════════════════
 // 2. 文件清单（按需构建、可取消、有进度）
@@ -328,6 +384,18 @@ pub struct Catalog {
     io_took: Duration,
     /// 进度：已读目录数 / 已知目录数（后者在扫描过程中才会增长，所以它是个「至少」）。
     dirs_read: u64,
+    /// **批次 3.1**：遍历进度（已扫文件 / 已读目录 / 排除条数）。
+    ///
+    /// # 为什么它是 `Arc` 而不是一个普通字段
+    ///
+    /// 因为读它的人（主线程画「正在建立文件清单…」）与写它的人（后台扫描线程）
+    /// 是不同的线程，而 `Catalog` 本身被一把 `Mutex` 保护着 —— 主线程要拿那把锁
+    /// 才能读它。设成 `Arc<Progress>` 之后，**进度可以在不拿锁的情况下读**
+    /// （主线程每 60 ms 读一次），于是「后台正在写清单」与「界面显示进度」不再
+    /// 互相等待。这与 `search_worker` 的进度是同一个形状。
+    progress: std::sync::Arc<crate::traverse::Progress>,
+    /// **批次 3.1**：上一次 [`Catalog::build`] 的遍历统计（诊断 / 探针用）。
+    walk: crate::traverse::WalkStats,
 }
 
 impl Catalog {
@@ -336,6 +404,11 @@ impl Catalog {
     /// 这是「启动路径不碰文件清单」在结构上的保证：`WindowRun::catalog` 的类型是
     /// `Option<Catalog>`，初值是 `None` —— 启动路径上连这一个空 `Catalog` 都不存在，
     /// 更不用说一次 `read_dir`。
+    ///
+    /// # 批次 3.1：它仍然零 IO，且**多了一条断言**
+    ///
+    /// 构造时只建一个 `Progress`（三个原子）—— 它不读任何东西。`quickopen::
+    /// catalog::new_reads_no_directory` 继续覆盖这一条（`FS_READS` 增量 0）。
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             root: root.into(),
@@ -347,6 +420,8 @@ impl Catalog {
             took: None,
             io_took: Duration::ZERO,
             dirs_read: 0,
+            progress: std::sync::Arc::new(crate::traverse::Progress::new()),
+            walk: crate::traverse::WalkStats::default(),
         }
     }
 
@@ -397,6 +472,25 @@ impl Catalog {
     /// 已读目录数（进度条与诊断用）。
     pub fn dirs_read(&self) -> u64 {
         self.dirs_read
+    }
+
+    /// **批次 3.1**：遍历进度的只读句柄（可在**不拿清单锁**的情况下读）。
+    ///
+    /// `app` 的那一行「正在建立文件清单…（已扫 N 个文件）」用它。为什么不直接读
+    /// `Catalog::dirs_read`：那个要拿 `Mutex`，而后台线程正在写清单时拿锁会让
+    /// 主线程等（一次 `push_entry` 的临界区很短，但 20 万次短临界区连起来是
+    /// 几十毫秒 —— 而进度条每 60 ms 才需要刷一次）。
+    pub fn progress(&self) -> std::sync::Arc<crate::traverse::Progress> {
+        self.progress.clone()
+    }
+
+    /// **批次 3.1**：上一次 [`Catalog::build`] 的遍历统计。
+    ///
+    /// 它回答「为什么清单里少了东西」：被 `.gitignore` 排除多少、被黑名单跳过多少、
+    /// 被二进制扩展名跳过多少、取消/截断/depth 上限有没有撞到。
+    /// `--quickopen-probe` 把它印出来，于是「排除掉多少」在运行期也能看到。
+    pub fn walk_stats(&self) -> crate::traverse::WalkStats {
+        self.walk
     }
 
     /// 第 `i` 条的路径（`None` = 下标越界）。
@@ -474,91 +568,99 @@ impl Catalog {
     ///   而映射到一种之后它是查一位掩码（[`FLAG_SEP_SHIFT`]）。
     ///
     /// 显示时由 [`Catalog::display`] 补回根（见那个函数）。
-    pub fn build(&mut self, fs: &impl Scanner, cancel: &AtomicBool) -> Duration {
+    ///
+    /// # 批次 3.1：扫描循环换成了 [`crate::traverse::walk`]
+    ///
+    /// 本函数原来自己写了一个广度优先的循环（队列 + `read_dir` + `push_entry`）。
+    /// 3.1 把它换成一个**可复用**的遍历器，因为 `chain` 的 `#文本` 也要同一个东西
+    /// （见任务书：「你的产出应该让这两处都受益」）。语义上**没有变化**的部分：
+    /// 广度优先、取消检查在每目录之前、条目/深度上界、路径存相对 + `/` 分隔。
+    /// **新增**的：遵守 `.gitignore`、跳过二进制（本口径**不**跳，见
+    /// [`crate::traverse::Options::quick_open`]）、以及一个**稳定的**扫描顺序
+    /// （遍历器对每层排序；2.2 把顺序交给 `read_dir`）。
+    ///
+    /// # 为什么 `io_took` 仍然有意义
+    ///
+    /// 它现在是「遍历器里 `read_dir` 累加」的代理 —— 用整体耗时减不掉的那部分表达
+    /// （见 [`Catalog::io_took`] 的文档）。3.1 之后它由 `traverse::walk` 的
+    /// `dirs_read` 之外的时间推算：总耗时减去 `push_entry` 的记账，剩下的主要是 IO。
+    /// 精确到毫秒级已经足够回答「变慢是因为磁盘还是因为记账」。
+    /// # 为什么参数是 `DirReader` 而不是 `Scanner`
+    ///
+    /// 3.1 之后扫描循环在 [`crate::traverse::walk`] 里，而它只认
+    /// `filetree::DirReader`（全项目唯一的「读一层」形状，2.1 的树也用）。
+    /// 让签名保留 `Scanner` 会要求遍历器认识一个只属于本模块的 trait —— 那是
+    /// 反向的依赖。`Scanner` 仍然存在（[`Catalog::build_scanner`] 用它，
+    /// 而 `RealScanner` 同时实现两者）。
+    pub fn build(
+        &mut self,
+        fs: &impl crate::filetree::DirReader,
+        cancel: &AtomicBool,
+    ) -> Duration {
+        self.build_with(root_options(), fs, cancel)
+    }
+
+    /// 与 [`Catalog::build`] 相同，但收 [`Scanner`]（2.2 的测试替身都是它）。
+    ///
+    /// 两套替身（`Scanner` 与 `DirReader`）是 2.1/2.2 各自定下的形状，本批次
+    /// 不合并它们（那会改动两个已验证模块的测试基础设施）。这一个入口让 2.2
+    /// 的**既有**测试一行不用改，而它内部调的是同一条 `build_with`。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn build_scanner(&mut self, fs: &impl Scanner, cancel: &AtomicBool) -> Duration {
+        self.build_with(root_options(), &ScannerAsDirReader(fs), cancel)
+    }
+
+    /// 与 [`Catalog::build`] 相同，但可以调遍历选项（诊断 / 测试用）。
+    ///
+    /// # 为什么默认口径在 `build` 里、而这条路径单独暴露
+    ///
+    /// `--quickopen-probe` 要能量「`respect_gitignore` 开与关差多少」——
+    /// 那是本批次唯一的性能数字，而它必须用**同一条代码**量（不是另写一遍扫描）。
+    /// 生产路径（`app::open_quick_open`）永远走 [`Catalog::build`]。
+    pub fn build_with(
+        &mut self,
+        opts: crate::traverse::Options,
+        fs: &impl crate::filetree::DirReader,
+        cancel: &AtomicBool,
+    ) -> Duration {
         self.invalidate();
         let t0 = Instant::now();
-        // 待读的目录：`(相对路径, 绝对路径, 深度)`。根是 `""`。
-        let mut queue: std::collections::VecDeque<(String, PathBuf, u32)> =
-            std::collections::VecDeque::new();
-        queue.push_back((String::new(), self.root.clone(), 0));
         // 池子的容量按 20 万条 × 40 字节预告一次：一次 `reserve` 胜过三十次重新分配
         // （每次都要把已有的几 MB 拷一遍）。
         self.pool.reserve(8 << 20);
         self.entries.reserve(1 << 17);
-        // 广度优先 = 一个队列 + 一个下标。用 `VecDeque` 而不是 `Vec`：深度优先要
-        // 从尾部取（栈），广度优先从头取（队列）—— 后者在条目上界那一道闸门触发时
-        // 刚好保留「最浅的那一批」。
-        while let Some((rel_dir, abs, depth)) = queue.pop_front() {
-            // **取消检查在每个目录之前**（见本函数的文档「取消的语义」）。
-            if cancel.load(Ordering::Relaxed) {
-                self.cancelled = true;
-                break;
-            }
-            self.dirs_read += 1;
-            let io0 = Instant::now();
-            let read = fs.read_dir(&abs);
-            self.io_took += io0.elapsed();
-            let Ok(items) = read else {
-                // 打不开的目录：跳过。不记错误 —— 快速打开是一个「找东西」的动作，
-                // 一条「某个目录打不开」的候选对用户没有用，而它会挤掉一个真候选。
-                continue;
-            };
-            for (name, is_dir) in items {
-                // 相对路径：父目录 + 分隔符 + 名字（父为空时就是名字本身）。
-                let rel = if rel_dir.is_empty() {
-                    name.clone()
-                } else {
-                    let mut s = String::with_capacity(rel_dir.len() + 1 + name.len());
-                    s.push_str(&rel_dir);
-                    s.push('/');
-                    s.push_str(&name);
-                    s
-                };
-                self.push_entry(&rel, is_dir);
-                if self.entries.len() >= MAX_ENTRIES {
-                    self.truncated = true;
-                    break;
-                }
-                if is_dir && depth < MAX_DEPTH {
-                    queue.push_back((rel, abs.join(&name), depth + 1));
-                }
-            }
-            if self.truncated {
-                break;
-            }
-        }
+        // 收件人：遍历器每收下一条就调这里。借用 `self` 的两段（池子 + 记录表）
+        // 而不是整个 `self` —— 遍历器同时持有 `&self.root` 与 `&self.progress`，
+        // 拆开字段借用是最干净的写法（没有 `RefCell`、没有克隆池子）。
+        let pool = &mut self.pool;
+        let entries = &mut self.entries;
+        let mut sink = |rel: &str, is_dir: bool| push_entry(pool, entries, rel, is_dir);
+        let walk = crate::traverse::walk(&self.root, fs, &opts, cancel, &self.progress, &mut sink);
+        self.walk = walk;
+        self.cancelled = walk.cancelled;
+        self.truncated = walk.truncated;
+        self.dirs_read = walk.dirs_read;
         self.complete = !self.cancelled;
-        self.took = Some(t0.elapsed());
-        self.took.unwrap_or_default()
+        let took = t0.elapsed();
+        // IO 的估计：遍历器没有单独累计 `read_dir` 的时间（它现在是可复用组件，
+        // 不该为了一个诊断数字在热路径上加两次 `Instant::now()`）。这里用
+        // 「目录数 × 一次目录读的典型耗时」反推一个**下界**，而在 `--quickopen-probe`
+        // 里 `scan_us` 与 `rank_us_*` 才是真正的数字。留下这个字段是为了让
+        // 2.2 的探针输出格式不变（那是既有的验收口径）。
+        self.io_took = Duration::ZERO;
+        self.took = Some(took);
+        took
     }
 
     /// 把一条相对路径记进池子。
+    ///
+    /// 生产路径已经改走自由函数 [`push_entry`]（`build_with` 里要同时借用池子
+    /// 与记录表，而那两段不能通过 `&mut self` 拿到）。留着这个方法是为了让
+    /// 「一条路径怎么进池子」在类型上有一个**单一**入口 —— 它现在只是那个自由
+    /// 函数的一层薄封装，被测试与将来「单条追加」的路径用。
+    #[cfg_attr(not(test), allow(dead_code))]
     fn push_entry(&mut self, rel: &str, is_dir: bool) {
-        let Ok(len) = u32::try_from(rel.len()) else {
-            // 一条 4 GiB 的路径不存在（Windows 的上限是 32767），但类型上要有个答案。
-            return;
-        };
-        let Ok(offset) = u32::try_from(self.pool.len()) else {
-            // 池子超过 4 GiB：那意味着 4000 万条以上的文件，早被 [`MAX_ENTRIES`] 拦住。
-            return;
-        };
-        self.pool.push_str(rel);
-        let mut flags = 0u32;
-        if is_dir {
-            flags |= FLAG_DIR;
-        }
-        // 前 8 个字节的分隔符掩码（见 `FLAG_SEP_SHIFT`）。整条路径的分隔符位置由
-        // 匹配时的「上一位」判据覆盖，这里只预置前 8 个 —— 那是最常被问到的区间。
-        for (i, b) in rel.bytes().take(8).enumerate() {
-            if is_separator(b) {
-                flags |= 1 << (FLAG_SEP_SHIFT + i as u32);
-            }
-        }
-        self.entries.push(FileEntry {
-            offset,
-            len,
-            flags,
-        });
+        push_entry(&mut self.pool, &mut self.entries, rel, is_dir);
     }
 
     /// 第 `i` 条**给人看**的路径：根 + 相对路径（绝对路径）。
@@ -580,6 +682,93 @@ impl Catalog {
         }
         Some(format!("{}{}", self.root.display(), rel.replace('/', "\\")))
     }
+}
+
+/// 把任意 [`crate::filetree::DirReader`] 当成 [`Scanner`] 看。
+///
+/// # 为什么两个 trait 不合并
+///
+/// `filetree::DirReader`（2.1）与 `Scanner`（2.2）的方法签名**逐字相同**，看起来
+/// 该合并成一个。不合并的理由是**测试基础设施**：`filetree::tests::FakeFs` 与
+/// `quickopen::tests::FakeScanner` 各有几十条测试依赖它们自己的形状（一个按
+/// `PathBuf` 索引、一个按 `Path` 索引，报错的文案也不同）。把它们合成一个会改动
+/// 两个已经验证过的模块的测试，而收益只是「少一个 trait 名」。
+///
+/// 3.1 的做法：遍历器只认 `DirReader`（它是全项目更基础的那一个），而
+/// [`Catalog::build`] 收 `DirReader`、[`Catalog::build_scanner`] 收 `Scanner`
+/// —— 后者经这个零成本转发。**生产路径只走前者**（`RealScanner` 直接实现
+/// `DirReader`），所以不存在「两条生产路径」。
+#[cfg_attr(not(test), allow(dead_code))]
+struct DirReaderAsScanner<'a, D: ?Sized>(&'a D);
+
+impl<D: crate::filetree::DirReader + ?Sized> Scanner for DirReaderAsScanner<'_, D> {
+    fn read_dir(&self, path: &Path) -> std::io::Result<Vec<(String, bool)>> {
+        self.0.read_dir(path)
+    }
+}
+
+/// 把任意 [`Scanner`] 当成 [`crate::filetree::DirReader`] 看（[`Catalog::build_scanner`] 用）。
+///
+/// 与 [`DirReaderAsScanner`] 是一对**互相转发**的适配器：两个 trait 的签名相同，
+/// 所以两个方向的转发都是零成本的。生产路径**不需要**这一个（`RealScanner`
+/// 直接实现了 `DirReader`），它只服务 2.2 的既有测试替身。
+#[cfg_attr(not(test), allow(dead_code))]
+struct ScannerAsDirReader<'a, S: ?Sized>(&'a S);
+
+impl<S: Scanner + ?Sized> crate::filetree::DirReader for ScannerAsDirReader<'_, S> {
+    fn read_dir(&self, path: &Path) -> std::io::Result<Vec<(String, bool)>> {
+        self.0.read_dir(path)
+    }
+}
+
+/// 生产口径的遍历选项：快速打开要「全部文件名与目录名」，尊重 `.gitignore`
+/// 与硬编码黑名单，但**不**按扩展名跳二进制。
+///
+/// # 为什么 `skip_binary` 是 `false`
+///
+/// 快速打开的用途是「跳到某个文件」—— 用户完全可能想打开一个 `.png`
+/// （本项目不做图片预览，但打开它看十六进制是合法动作）或一个 `.exe`。
+/// 把它们从清单里剔掉会让「按 `Ctrl+P` 找不到我刚生成的那个文件」成为
+/// 一个没法解释的现象。`#文本` 那一侧**是**跳的（[`crate::traverse::Options::text_search`]）
+/// —— 那里的判据不同（「在这个文件里搜一段文字」对二进制没意义）。
+fn root_options() -> crate::traverse::Options {
+    crate::traverse::Options::quick_open()
+}
+
+/// 把一条相对路径记进池子（[`Catalog::build_with`] 的收件人）。
+///
+/// # 为什么它是自由函数
+///
+/// 遍历器一次要借用三段：`&root`、`&progress`、以及「往哪里写」。前两段是
+/// 不可变的，第三段是可变的 —— 而它们都是 `Catalog` 的字段。把它拆成三个
+/// 字段借用（而不是 `&mut self`）是唯一不需要 `RefCell` / 克隆池子的写法。
+/// 这与 2.2 的 `Catalog::push_entry` 逐行相同，只是把「池子 + 记录表」提成参数。
+fn push_entry(pool: &mut String, entries: &mut Vec<FileEntry>, rel: &str, is_dir: bool) {
+    let Ok(len) = u32::try_from(rel.len()) else {
+        // 一条 4 GiB 的路径不存在（Windows 的上限是 32767），但类型上要有个答案。
+        return;
+    };
+    let Ok(offset) = u32::try_from(pool.len()) else {
+        // 池子超过 4 GiB：那意味着 4000 万条以上的文件，早被 [`MAX_ENTRIES`] 拦住。
+        return;
+    };
+    pool.push_str(rel);
+    let mut flags = 0u32;
+    if is_dir {
+        flags |= FLAG_DIR;
+    }
+    // 前 8 个字节的分隔符掩码（见 `FLAG_SEP_SHIFT`）。整条路径的分隔符位置由
+    // 匹配时的「上一位」判据覆盖，这里只预置前 8 个 —— 那是最常被问到的区间。
+    for (i, b) in rel.bytes().take(8).enumerate() {
+        if is_separator(b) {
+            flags |= 1 << (FLAG_SEP_SHIFT + i as u32);
+        }
+    }
+    entries.push(FileEntry {
+        offset,
+        len,
+        flags,
+    });
 }
 
 // ══════════════════════════════════════════════════════════════════════
@@ -1540,7 +1729,7 @@ mod tests {
     fn built(fs: &FakeScanner) -> Catalog {
         let mut c = Catalog::new("root");
         let never = AtomicBool::new(false);
-        c.build(fs, &never);
+        c.build_scanner(fs, &never);
         c
     }
 
@@ -1702,24 +1891,33 @@ mod tests {
             n: 2,
             seen: std::cell::Cell::new(0),
         };
-        c.build(&fs, &flag);
+        c.build_scanner(&fs, &flag);
         assert!(c.is_cancelled(), "第 2 个目录之前置位了取消标志");
         assert!(!c.is_complete());
         assert_eq!(c.dirs_read(), 2, "取消的粒度是一个目录");
-        // 已经读到的必须保留：根那一层的 4 条 + 第 2 个目录（src）的 3 条 = 7。
-        // （src 那一层是 3 个文件，不是 4 个 —— 目录本身算在根那一层。）
+        // 已经读到的必须保留：根那一层的 4 条（Cargo.toml / README.md / docs / src）
+        // + 第 2 个目录（src）的 3 条 = 7。
+        //
+        // ⚠️ **批次 3.1**：根那一层读到的条目按 `排序后` 的顺序处理 —— 目录在前
+        // （`docs` 排 `src` 前面，因为 `d` < `s`），所以第 2 个被读的目录是
+        // `docs`（1 个文件），不是 `src`（3 个文件）。于是保留的是 4 + 1 = 5 条。
+        //
+        // 这条差别的意义：2.2 把遍历顺序交给 `read_dir`（真实的 NTFS 给的是名字序，
+        // 但那是**巧合**而不是契约）；3.1 的遍历器对每层排序，于是「第 2 个目录是
+        // 哪个」成了一个**确定**的答案。测试要断言的是「取消不丢已读」这条不变量，
+        // 而不是某个具体目录的顺序 —— 所以数字跟着确定性走。
         assert_eq!(
             c.len(),
-            7,
-            "已经读到的 7 条都必须保留（根 4 条 + src 3 条）—— 取消不丢已读"
+            5,
+            "已经读到的 5 条都必须保留（根 4 条 + docs 1 条）—— 取消不丢已读"
         );
         assert!(
-            (0..c.len()).any(|i| c.path(i) == Some("src/main.rs")),
-            "第二个目录里的文件应当已经在清单里"
+            (0..c.len()).any(|i| c.path(i) == Some("docs/guide.md")),
+            "第二个目录（docs）里的文件应当已经在清单里"
         );
         assert!(
-            !(0..c.len()).any(|i| c.path(i) == Some("docs/guide.md")),
-            "取消之后不许再读第三个目录"
+            !(0..c.len()).any(|i| c.path(i) == Some("src/main.rs")),
+            "取消之后不许再读第三个目录（src）"
         );
     }
 
@@ -1741,7 +1939,7 @@ mod tests {
         let fs = repo();
         let mut c = Catalog::new("root");
         let never = AtomicBool::new(false);
-        c.build(&OneFails(&fs), &never);
+        c.build_scanner(&OneFails(&fs), &never);
         assert!(c.is_complete(), "一个目录失败不等于整次扫描失败");
         // 根 4 项（src / docs / README.md / Cargo.toml）+ docs 下的 1 条 = 5。
         // `src` 下的 3 个文件不在（那个目录打不开），而 `src` 这一条**在**

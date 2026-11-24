@@ -1384,6 +1384,19 @@ pub struct QuickState {
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// 扫描线程是否已经结束（用它决定「还在建清单」那一行字什么时候消失）。
     scanning: bool,
+    /// **批次 3.1**：遍历进度的只读句柄（与 `Catalog::progress` 是**同一个** `Arc`）。
+    ///
+    /// # 为什么要在这里存一份
+    ///
+    /// `refresh_quick` 在画「正在建立文件清单…」那一行时要读进度，而它**已经
+    /// 持着** `job` 那把 `Mutex`（用来跑 `rank` 与取候选路径）。若它也去
+    /// `job.lock().progress()`，那是在同一个锁上再取一次 —— 而更实际的问题是
+    /// `Arc` 的克隆要经过那把锁。存在这里之后，进度是一个**独立的** `Arc`，
+    /// 主线程读它不需要碰清单锁（后台线程写它也不需要）。
+    ///
+    /// 它与清单指向同一份 `Progress`：`QuickState::new` 从 `Catalog::progress()`
+    /// 克隆，所以两者不可能分叉。
+    progress: std::sync::Arc<crate::traverse::Progress>,
 }
 
 impl QuickState {
@@ -1392,6 +1405,8 @@ impl QuickState {
     /// `root` 是扫描的根（由 `open_quick_open` 算出，见 `workspace_root_for_tree`）。
     fn new(root: std::path::PathBuf) -> Self {
         let catalog = crate::quickopen::Catalog::new(root);
+        // 进度句柄与清单**指向同一份** `Progress`（见 `QuickState::progress` 的文档）。
+        let progress = catalog.progress();
         Self {
             overlay: crate::quickopen::Overlay::open(),
             rows: Vec::new(),
@@ -1403,6 +1418,7 @@ impl QuickState {
             job: Some(std::sync::Arc::new(std::sync::Mutex::new(catalog))),
             cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             scanning: false,
+            progress,
         }
     }
 
@@ -1958,11 +1974,22 @@ fn refresh_quick(hwnd: HWND, run: &mut WindowRun) {
             .checked_sub(first)
             .filter(|i| *i < n);
         // 输入条那一行：清单还在建时显示进度，建好了显示候选数。
+        //
+        // # 批次 3.1：进度来自 `traverse::Progress`，而不是清单
+        //
+        // 原来这里是「已读 N 个目录」。3.1 之后遍历器给出的是**三个**数（已扫
+        // 文件 / 已读目录 / 排除条数），而「已扫文件数」才是用户真正关心那个
+        // （20 万文件的仓库里，目录数只有 200 —— 「已读 42 个目录」看不出它在动）。
+        //
+        // 它**不拿清单锁**：`Catalog::progress()` 给出的是 `Arc<Progress>`，三个
+        // 原子读 —— 而那把 `Arc` 在会话建立时就存进了 `QuickState::progress`
+        // （见那个字段的文档：这里已经持着 `catalog` 那把锁在画候选，所以省下的
+        // 只是**这一行**的等待，但那是每帧都发生的一行）。
         let title = if q.scanning && !catalog.is_complete() {
             format!(
-                "{}（已读 {} 个目录）",
+                "{}（{}）",
                 crate::quickopen::Overlay::BUILDING,
-                catalog.dirs_read()
+                q.progress.snapshot().text()
             )
         } else if catalog.is_truncated() && q.overlay.is_empty_query() {
             // 撞到 `MAX_ENTRIES`：如实说出来。用户此时敲任何字符都仍然能搜到

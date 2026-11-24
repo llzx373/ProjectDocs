@@ -49,18 +49,23 @@
 //!
 //! 也就是说：**匹配语义 100% 复用，扫描对象不同**。这是本项目的取舍，写在提交正文里。
 //!
-//! 覆盖面**没做到**的部分（批次 3 的项目级搜索做）：
+//! 覆盖面**没做到**的部分（批次 3.3 的项目级搜索做）：
 //!
-//! 1. **不做 `.gitignore` 解析**。本项只按两条廉价判据跳过大目录
-//!    （[`SKIP_DIRS`]）与二进制文件（[`looks_binary`]），所以一个
-//!    `target/debug/` 里的 `.rs` **会**被扫到 —— 那是噪音，但不会漏结果。
+//! 1. **`.gitignore` 由遍历器（批次 3.1）负责，本模块不再自己判。** 清单是
+//!    `traverse::walk` 建的，它遵守 `.gitignore`（逐级合并、否定规则、`**`），
+//!    并仍然叠加硬编码目录黑名单（[`SKIP_DIRS`]）与二进制扩展名。所以本模块
+//!    看到的是**已经排除过**的清单 —— `target/debug/` 里的 `.rs` 不会进来。
+//!    本模块仍然保留 [`is_skipped`] 与 `traverse::binary_ext` 两道判据作为
+//!    防御（一个自己拼 `FileRef` 的调用方不该能绕过它们），但**它们不再是
+//!    唯一的一道**。
 //! 2. **只扫前 [`MAX_FILES_SCANNED`] 个候选文件、每个文件前 [`MAX_BYTES_PER_FILE`] 字节**。
 //!    撞到任一上限时结果**如实标为截断**（[`TextScan::truncated`]），界面会说
 //!    「已扫 N 个文件，结果可能不全」——而不是假装扫完了。
 //! 3. **不做跨文件的并行切分**（一个后台线程顺序扫）。批次 3 要的是「20 万文件首结果 < 1 s」，
 //!    那是另一个验收；本项的验收线是「`#` 能给出命中并跳到那儿」。
-//! 4. 二进制文件**跳过**（含 NUL 字节即判二进制）。这一点**是有意的**：在一个 .exe/.dll
-//!    里命中一段字节，跳过去显示出来对用户没有意义，而它会挤掉真候选。
+//! 4. 二进制文件**跳过**（含 NUL 字节即判二进制，另外遍历器与候选阶段还按扩展名
+//!    先剪一次）。这一点**是有意的**：在一个 .exe/.dll 里命中一段字节，跳过去
+//!    显示出来对用户没有意义，而它会挤掉真候选。
 //!
 //! ## ③ `@符号` —— **轻量模式索引，不是符号索引**
 //!
@@ -518,18 +523,25 @@ pub const MAX_HITS: usize = 200;
 
 /// 目录名黑名单：扫 `@` / `#` 时整棵跳过的目录。
 ///
-/// # 为什么是黑名单而不是读 `.gitignore`
+/// # 批次 3.1 之后它**不再是唯一的一道**
 ///
-/// 读 `.gitignore` 是**批次 3.1** 的交付项（它要处理嵌套、`!` 取反、`**` 等等，
-/// 是 2 天的活）。本批次若做一半（比如只认根 `.gitignore` 的逐字前缀），
-/// 会出现「有的忽略生效、有的不生效」—— 而用户没法判断是哪一种。
+/// 3.1 的交货是「遍历器遵守 `.gitignore`」，而这张表**没有**被删掉 —— 它们现在
+/// 是**并集**（`traverse::Options::skip_blacklist`）。理由写在
+/// [`crate::traverse`] 的模块文档里，一句话：一个**没有** `.gitignore` 的目录
+/// 不许因为「现在支持 `.gitignore` 了」而突然什么都不排除。
+///
+/// 本表仍然是 [`is_skipped`] 的唯一数据源，而那个函数被两处用：遍历器（建清单时）
+/// 与 `text_candidates` / `rank_candidates`（候选阶段，防御性）。
+///
+/// # 为什么它是黑名单而不是「只认 `.gitignore`」
 ///
 /// 一张写死的黑名单的可预期性更好：它**只会多扫**，不会少扫（漏结果比噪音更糟），
 /// 而它覆盖的是那些「百分之百是生成的、百分之百不该出现在搜索结果里」的目录。
 ///
 /// 代价（如实写下）：一个叫 `build/` 的**源码**目录会被跳过。这在 C/C++ 项目里
 /// 是真实存在的形态，但概率远低于「`build/` 是编译产物」。用户若真的需要搜它，
-/// 批次 3 的项目级搜索（届时支持 `.gitignore` 且可显式指定根）会覆盖。
+/// 可以在一份不跳过黑名单的口径下重建清单（3.1 的 `traverse::Options` 已经
+/// 把这个开关留出来了，本批次还没有 UI 调用点）。
 pub const SKIP_DIRS: [&str; 10] = [
     ".git",
     ".hg",
@@ -824,6 +836,17 @@ pub fn scan_symbols_cancellable(
         // 而把它读进来（再判二进制）是白付一次 `open`。
         let lang = Lang::of(rel);
         if lang == Lang::Other {
+            continue;
+        }
+        // **批次 3.1**：二进制扩展名的文件在候选阶段就该被剪掉。
+        //
+        // `#文本` 的候选是**同一份清单**（`quickopen` 的口径建的，它不跳二进制
+        // —— 用户可能想打开一个 `.png`）。这一步在候选阶段把它剪掉，于是它连
+        // 「2000 个候选之一」都不占（否则一个 `.png` 会挤掉一个 `.rs`）。
+        //
+        // 与上面那道 `is_skipped` 同一条纪律：一个自己拼 `files` 的调用方不该
+        // 能绕过它。
+        if crate::traverse::binary_ext(rel.rsplit('/').next().unwrap_or(rel)) {
             continue;
         }
         let abs = root.join_file(f);
@@ -1298,6 +1321,11 @@ pub fn rank_candidates(catalog: &crate::quickopen::Catalog, text: &str) -> Vec<F
         if is_skipped(p) {
             continue;
         }
+        // **批次 3.1**：二进制扩展名同样不该进候选（一个 `.png` 里不可能有符号
+        // 定义，而它会占掉 2000 个名额里的一个）。
+        if crate::traverse::binary_ext(p.rsplit('/').next().unwrap_or(p)) {
+            continue;
+        }
         if let Some(s) = score(p, &q) {
             buf.push((i as u32, s));
         }
@@ -1363,7 +1391,22 @@ pub fn text_candidates(catalog: &crate::quickopen::Catalog) -> Vec<FileRef> {
         if catalog.entry(i).is_some_and(|e| e.is_dir()) {
             continue;
         }
+        // **批次 3.1**：这里原来用的是 `is_skipped`（硬编码黑名单）。
+        //
+        // 3.1 之后黑名单由**遍历器**在建清单时应用（`traverse::Options` 的
+        // `skip_blacklist`），所以清单里本来就不该有 `target/` 下的文件。这一行
+        // 留着的理由是**防御性**：一个调用方可以自己拼一份 `Catalog`（测试里
+        // 就有），而它不该能绕过那条纪律。判据与遍历器逐字相同（同一个函数），
+        // 所以两道判据不可能分叉。
         if is_skipped(p) {
+            continue;
+        }
+        // **批次 3.1**：二进制扩展名在这里也剪掉一次。
+        //
+        // 清单是 `quickopen` 的口径建的（它**不**跳二进制 —— 用户可能想打开一个
+        // `.png`），而 `#文本` **要**跳。这道判据在候选阶段剪掉它，于是它连
+        // 「2000 个候选之一」都不占（否则一个 `.png` 会挤掉一个 `.rs`）。
+        if crate::traverse::binary_ext(p.rsplit('/').next().unwrap_or(p)) {
             continue;
         }
         buf.push(i as u32);
@@ -1504,7 +1547,7 @@ mod tests {
     fn catalog_of(fs: &FakeFs) -> Catalog {
         let mut c = Catalog::new("root");
         let never = std::sync::atomic::AtomicBool::new(false);
-        c.build(&TreeFrom(fs), &never);
+        c.build_scanner(&TreeFrom(fs), &never);
         assert!(c.is_complete(), "测试用的清单必须建完");
         c
     }
