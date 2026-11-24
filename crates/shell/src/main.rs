@@ -39,6 +39,11 @@ mod clipboard;
 mod close;
 mod cli;
 mod dirty;
+// **批次 1.1（PLAN §3）**：多缓冲的模型层 —— `Documents` 容器 + `Buffer`。
+// 它**不碰** `projectdocs_core::Document` 本身（片段树 / 事务 / 撤销栈一字未改），
+// 只把「当前文档」这件事从「`WindowRun` 里一个字段」变成「容器里的一个下标」。
+// 见该文件的模块文档：不变量 I1–I6 与「为什么不放在 core」。
+mod documents;
 mod editor;
 // **0.3**：Markdown 强调（粗体 / 斜体）在绘制层**只能靠颜色** —— 这条限制的
 // 可执行断言（纯 `#[cfg(test)]`，零运行时、零 GDI 调用）。见该文件的模块文档。
@@ -86,7 +91,7 @@ const UNTITLED_TITLE: &str = "无标题";
 ///
 /// 1. 窗口已创建并已显示（`window_created` / `window_shown` 都打过）；
 /// 2. 首帧已绘制、已提交（`first_paint` / `first_frame_committed` 都打过）；
-/// 3. 按键路径已经建立：`WindowRun.editing` 是 `Some`（光标 + 撤销栈可用）；
+/// 3. 按键路径已经建立：当前文档的编辑器是 `Some`（光标 + 撤销栈可用）；
 /// 4. 启动路径上再没有阻塞性工作：控制流已到达 `MessageLoop::run_with_pump`
 ///    之前那一行 —— 接下来就只剩 `GetMessageW` 等键盘。从这一刻起，
 ///    `WM_CHAR` 会被派发进 `wnd_proc` → 邮箱 → `apply_edit` 那条唯一的写路径。
@@ -514,7 +519,7 @@ fn run_with_title(
                 painted: run.painted,
             });
             metrics.index = index_state_name(&run);
-            metrics.error = run.opened.error.clone();
+            metrics.error = active_error(&run);
 
             // ── P6：未保存确认的开关 ───────────────────────────────────
             //
@@ -537,7 +542,7 @@ fn run_with_title(
                 // 等待是**有界**的（保存失败/取消时立刻返回），且只在命令行给了这个
                 // 开关时才发生 —— 交互路径上没有任何一处等后台线程。
                 app::await_save(run.hwnd, &mut run);
-                metrics.error = run.opened.error.clone();
+                metrics.error = active_error(&run);
             }
 
             // ── P6：发现上次未保存的崩溃备份 ────────────────────────────
@@ -545,7 +550,7 @@ fn run_with_title(
             // **在首帧提交之后**查一次（`recovery::find_for` 要列一次目录）。
             // 「打开文件」本身一次都没碰过它 —— 这是「启动路径不得新增任何 IO」
             // 这条纪律的落点。
-            if run.opened.error.is_none() && !parsed.quit_after_first_frame {
+            if active_error(&run).is_none() && !parsed.quit_after_first_frame {
                 app::offer_backup(run.hwnd, &mut run);
             }
 
@@ -581,8 +586,8 @@ fn run_with_title(
                 // 基准用：提交首帧就退，进程退出即一次完整样本。
                 // 退出码仍然如实反映「首帧到底画没画」，以及「文件到底打开没有」。
                 trace.mark("quit_after_first_frame");
-                metrics.error = if run.opened.error.is_some() {
-                    Some(run.opened.error.clone().unwrap_or_default())
+                metrics.error = if active_error(&run).is_some() {
+                    active_error(&run)
                 } else if !run.painted {
                     Some("首帧未绘制成功（draw_frame 失败或状态栏为空）".into())
                 } else {
@@ -611,7 +616,7 @@ fn run_with_title(
             // 走到这里时：窗口已显示、首帧已提交、`editing` 建好了。接下来就只剩
             // `GetMessageW` 等键盘（等待是空闲，不是启动成本）。所以这一行就是
             // 「可输入」的时刻 —— 判据见 `TRACE_INPUT_READY`。
-            if t3_ready(trace, run.painted, run.editing.is_some()) {
+            if t3_ready(trace, run.painted, run.documents.active().is_some_and(|b| b.editing.is_some())) {
                 trace.mark(TRACE_INPUT_READY);
             }
 
@@ -677,7 +682,7 @@ fn run_with_title(
             //   · 不带 `--wait`：退出是「程序跑完了」；
             //   · 带 `--wait`：退出是「用户看完了」，调用方据此安排下一步。
             // 两者行为相同，但只有后者是**契约**。这一点如实写在 --help 里。
-            metrics.error = run.opened.error.clone();
+            metrics.error = active_error(&run);
             metrics.located_line = metrics
                 .located_line
                 .or_else(|| Some(app::viewport_top_line(&run).saturating_add(1)));
@@ -739,10 +744,26 @@ pub fn marks_json(trace: &StartupTrace) -> String {
     inner.to_string()
 }
 
+/// 当前文档的打开错误（`None` = 打开成功）。**批次 1.1** 的间接层在这里的投影。
+///
+/// 为什么一个三行的辅助函数值得单独存在：`metrics.error` 在 `main` 里有 5 处赋值，
+/// 每一处原本都是 `run.opened.error.clone()`。写成辅助函数之后，「打开失败」这件事
+/// 只有一个定义（= 当前缓冲的 `OpenResult::error`），1.2 切换标签时这 5 处自动跟着走。
+fn active_error(run: &app::WindowRun) -> Option<String> {
+    run.documents.active().and_then(|b| b.error()).map(str::to_string)
+}
+
 /// 窗口路径上「打开」那一段的全部测量值。
+///
+/// **批次 1.1**：报告的是**当前文档**（`documents.active()`）的打开结果。
+/// 单文档时与旧版完全一致；多文档时「`--json` 报哪一个」的答案就是「屏幕上那一个」。
 fn open_metrics(run: &app::WindowRun, trace: &StartupTrace) -> report::OpenMetrics {
     use projectdocs_core::{TRACE_DOC_READY, TRACE_FIRST_SCREEN_SCAN, TRACE_MAP_OPEN};
-    let o = &run.opened;
+    let o = &run
+        .documents
+        .active()
+        .expect("I1：容器至少一个缓冲")
+        .opened;
     let conf = o.conformance.as_ref();
     report::OpenMetrics {
         file_bytes: o.report.file_bytes,
@@ -769,11 +790,18 @@ fn open_metrics(run: &app::WindowRun, trace: &StartupTrace) -> report::OpenMetri
 }
 
 /// 索引状态在 JSON 里的名字。
+///
+/// **批次 1.1**：读的是当前缓冲的索引状态（单文档时与旧版恒等）。
 fn index_state_name(run: &app::WindowRun) -> &'static str {
-    match &run.opened.index {
-        app::IndexState::Disabled => "disabled",
-        app::IndexState::Ready(_) => "ready",
-        app::IndexState::Building(_) => "building",
+    let active = run.documents.active();
+    let index = active.map(|b| b.index());
+    match index {
+        Some(app::IndexState::Disabled) => "disabled",
+        Some(app::IndexState::Ready(_)) => "ready",
+        Some(app::IndexState::Building(_)) => "building",
+        // I1 保证不会走到这里；万一走到，报「没有索引」比 panic 好
+        // （`--json` 是给脚本读的输出，崩在一个诊断字段上是最坏的选择）。
+        None => "disabled",
     }
 }
 
@@ -808,16 +836,28 @@ fn startup_report(run: &app::WindowRun, trace: &StartupTrace) -> String {
     }
     // R3 的核心数字：首屏切分 + 布局。它必须与文件大小无关（只读 64 KiB）。
     // R7 追加两项：档位（SPEC §8.2）与「首屏里有没有超长行」（§8.3）。
+    //
+    // **批次 1.1**：报的是当前缓冲的首屏（单文档时与旧版逐字节一致）。
+    let opened = run
+        .documents
+        .active()
+        .map(|b| &b.opened);
+    let (layout_us, bytes_read, rows_len, scanned, empty, more, tier, long_lines) = match opened {
+        Some(o) => (
+            o.layout_us,
+            o.view.bytes_read(),
+            o.view.rows().len(),
+            o.view.scanned_lines(),
+            o.view.is_empty(),
+            o.view.more_follows(),
+            o.tier.ascii(),
+            o.view.long_lines(),
+        ),
+        // I1 保证不会走到这里；给 0 而不是 panic（诊断报告不该让进程崩）。
+        None => (0, 0, 0, 0, true, false, "", false),
+    };
     out.push_str(&format!(
-        "first_screen_layout {} µs（读 {} 字节 / 排 {} 行 / 切出 {} 行 / 空文件={} / 后续还有内容={} / 档位={} / 超长行={}）\n",
-        run.opened.layout_us,
-        run.opened.view.bytes_read(),
-        run.opened.view.rows().len(),
-        run.opened.view.scanned_lines(),
-        run.opened.view.is_empty(),
-        run.opened.view.more_follows(),
-        run.opened.tier.ascii(),
-        run.opened.view.long_lines(),
+        "first_screen_layout {layout_us} µs（读 {bytes_read} 字节 / 排 {rows_len} 行 / 切出 {scanned} 行 / 空文件={empty} / 后续还有内容={more} / 档位={tier} / 超长行={long_lines}）\n",
     ));
     // 中文字形是否真的被解析出来：状态栏码元数应与 UTF-16 长度一致，宽度 > 0。
     // 正文行数 > 0 则是「真的画了文件内容」的证据。

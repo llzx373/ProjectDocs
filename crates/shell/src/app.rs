@@ -766,12 +766,23 @@ pub struct WindowRun {
     /// 以及 R6 的「未保存确认」都要从 shell 侧拿到句柄。
     #[allow(dead_code)]
     pub hwnd: HWND,
-    /// 打开结果（文件名 / 字节数 / 档位 / 三段耗时）。
+    /// **批次 1.1（PLAN §3）**：全部打开着的文档（至少一个）+ `active` 下标。
     ///
-    /// `--startuptime` 只用到 `first_frame`/`committed`，但这份结果必须活到
-    /// 消息循环结束之后（R3 的正文渲染要从 `opened.doc` 读首屏）。保留。
-    #[allow(dead_code)]
-    pub opened: OpenResult,
+    /// # 这一层是什么
+    ///
+    /// 它是单文档时代的 `opened` / `editing` / `highlight` / `highlight_lang` /
+    /// `highlight_tier` / `save_job` **六个字段的合并体**，按文档各一份。
+    /// 所有旧代码改成 `run.documents.active()` 取「当前那一个」——
+    /// 单文档时 `active` 恒为 0，于是**行为与上一版逐字节一致**。
+    ///
+    /// # 为什么字段名是复数、访问器是 `active()`
+    ///
+    /// 因为要挡住「顺手再写一次 `run.opened`」：字段改名之后，任何漏改的地方都
+    /// 编译不过。这是这个批次唯一能自证「一条路径都没漏」的机制（PLAN §3 说
+    /// `app.rs` 被四条主路径深度引用，靠人眼数 37 处引用是不合格的）。
+    ///
+    /// 容器本身在 `crate::documents`，见那里关于不变量 I1–I6 的说明。
+    pub documents: crate::documents::Documents,
     /// 本次采用的分层顺序。
     pub layer: Layer,
     /// DPI 感知是否设置成功。
@@ -783,22 +794,20 @@ pub struct WindowRun {
     /// `DwmFlush` 是否成功（`false` = 合成器不可用；数字仍有效但无法确认上屏）。
     pub committed: bool,
     /// **R4**：索引进度定时器。`Some` 时每 60 ms 醒一次；索引完成后置 `None` → `KillTimer`。
+    ///
+    /// 留在 `WindowRun` 而不是 `Buffer`：它是**一个窗口**的定时器（`SetTimer` 绑在
+    /// `HWND` 上），不是某个文件的。批次 1.2 切换标签时不该重装它。
     pub index_timer: Option<Timer>,
-    /// **P4b**：正文区的编辑器（光标 + 撤销批次策略）。
-    ///
-    /// `None` = 没有打开文件（或打开失败 / 二进制档），此时按键路径整体不生效。
-    /// 它与 `opened.doc` 是**配对**的：有 doc 才有编辑器，编辑时两份一起可变借出。
-    pub editing: Option<Editing>,
-    /// **P5**：正在跑的保存任务（`None` = 没有保存在进行）。
-    ///
-    /// `Some` 时主线程每轮消息间隙检查它是否完成，并把进度写进状态栏；
-    /// `Esc` 调 [`SaveJob::cancel`]。完成之后由 [`poll_save`] 取走收口 ——
-    /// **不要在别处 `take()`**，否则「保存完成」这件事会被吞掉（文件写了、界面不知道）。
-    pub save_job: Option<crate::save_worker::SaveJob>,
     /// **P5**：窗口标题的模板（`ProjectDocs — <路径>`）。
     ///
     /// 保存成功后要按「有没有未保存改动」重新拼标题（`*` 前缀），所以得记住原始
-    /// 标题 —— 从 `opened.file_name` 拼回来会丢路径（用户需要看到打开的是哪个文件）。
+    /// 标题 —— 从 `buffer.file_name()` 拼回来会丢路径（用户需要看到打开的是哪个文件）。
+    ///
+    /// # 为什么它不在 `Buffer` 里（批次 1.1 之后的答案）
+    ///
+    /// 「路径」已经在 `Buffer::path` 里了，这里是它**拼好的**标题字符串。
+    /// 放在窗口这一侧是因为标题栏只有一个 —— 它显示的是「当前这个文档」的标题，
+    /// 而「当前是哪个」这件事由 `documents.active()` 决定。
     pub title_base: String,
     /// **P5**：标题栏当前是否显示着 `*`。
     ///
@@ -824,24 +833,15 @@ pub struct WindowRun {
     ///
     /// **主线程的权威值**。`AppState::search_bar` 只是它的绘制镜像，两处只在
     /// [`note_search`] 里一起改。结果集与后台任务都在这里 —— 窗口过程看不到它们。
+    ///
+    /// # 为什么它在窗口这一侧而不是 `Buffer` 里（批次 1.1 的判定）
+    ///
+    /// 判据是「它描述的是不是『哪个文件』」。搜索结果集确实属于某个文件 ——
+    /// 但它是**批次的**：1.2 的标签栏切换时，最小且与现有行为一致的语义是
+    /// 「搜索条跟着窗口走，切标签就重起第 3 层」（`restart_search` 拿的是
+    /// `active()` 的文档）。把它搬进 `Buffer` 会让 1.1 顺带定义「每个标签一个独立
+    /// 搜索会话」这个产品决定，而那不是本批次的范围。留在这里，1.2 改一行即可。
     pub search: Option<SearchState>,
-    /// **P8**：这个文件的高亮引擎（检查点表 + 降级计数 + 复用缓冲）。
-    ///
-    /// # 为什么在主线程而不在窗口过程
-    ///
-    /// `Engine` 是 `&mut` 使用的（检查点表要长、缓冲要复用），而窗口过程拿不到
-    /// `&mut`。分工与 `viewport` 完全一致：主线程算好「每行什么颜色」写进
-    /// `AppState::colours`，`WM_PAINT` 只读。
-    ///
-    /// # 为什么 `None` 也要允许
-    ///
-    /// 打开失败 / 二进制档没有文档 —— 那时没有要着色的东西。
-    /// 第一次 `refresh_highlight` 时按 `(highlight_lang, highlight_tier)` 建。
-    pub highlight: Option<projectdocs_highlight::Engine>,
-    /// **P8**：这个文件被识别出的语言（给引擎用；打开时定下，永不改变）。
-    pub highlight_lang: projectdocs_text::Lang,
-    /// **P8**：这个文件的降级档位（打开时定下，永不提升 —— SPEC §8.2）。
-    pub highlight_tier: projectdocs_text::Tier,
 }
 
 /// **P7**：一次搜索会话的全部状态。
@@ -1114,26 +1114,23 @@ pub fn run_window(
         None
     };
 
-    // **P8**：高亮的两个输入在 `opened` 被移进 `WindowRun` **之前**取出来
-    // （`opened` 不实现 `Copy`，而这两个值只是 `Copy` 的小枚举/结构）。
-    let (highlight_lang, highlight_tier) = (
-        opened
-            .conformance
-            .as_ref()
-            .map_or(projectdocs_text::Lang::PlainText, |c| c.lang),
-        opened.tier,
-    );
+    // **P8**：高亮的两个输入在缓冲被移进容器**之前**取出来 —— 其实现在已经不需要
+    // 「提前取」了（`Buffer::new` 自己从 `opened` 里取 `lang` / `tier`），
+    // 这里保留的是**同一条口径**：语言取 `conformance.lang`（与缩进、高亮同源），
+    // 档位取打开时定下的那一个。
+    //
+    // **批次 1.1**：单文档路径等价于 `Documents::single(Buffer::new(..))` ——
+    // 一个缓冲、`active = 0`、没有待重建标记。行为与上一版逐字节一致。
+    let buffer = crate::documents::Buffer::new(opened, editing, std::path::PathBuf::from(path));
     Ok(WindowRun {
         hwnd,
-        opened,
+        documents: crate::documents::Documents::single(buffer),
         layer,
         dpi_ok,
         painted,
         first_frame,
         committed,
         index_timer: timer,
-        editing,
-        save_job: None,
         title_base: title.to_string(),
         title_dirty_shown: false,
         asking_close: false,
@@ -1141,12 +1138,6 @@ pub fn run_window(
         force_quit: false,
         backup_found: None,
         search: None,
-        // **P8**：高亮引擎在第一次 `refresh_highlight` 时按下面的
-        // `(lang, tier)` 建 —— 打开路径本身一次都不碰它（`benches/open` 在守
-        // 「打开不因高亮变慢」）。语言取识别结果，档位取打开时的决策。
-        highlight: None,
-        highlight_lang,
-        highlight_tier,
     })
 }
 
@@ -1163,6 +1154,65 @@ pub fn viewport_top_line(run: &WindowRun) -> u64 {
             .map(|s| s.viewport.top_line)
             .unwrap_or_default()
     })
+}
+
+/// **批次 1.2 的接线点**（本批次只做模型层，但这条路径现在就必须是对的）。
+///
+/// 把 `documents.active()` 换成 `index` 并让窗口那一侧（`AppState`：
+/// 已排版行、光标矩形、选区行、颜色区间、状态栏）按新文档重建。
+///
+/// # 它做的事，一件一件说
+///
+/// | # | 动作 | 为什么 |
+/// |---|---|---|
+/// | ① | `documents.switch_to(index)` | 唯一的 `active` 写入点（容器的 I3 / I5） |
+/// | ② | `title_base` 换成新文档的路径 | 标题栏只有一个，它必须跟着当前文档走 |
+/// | ③ | `set_content(active.opened, …)` | 装新文档的**首屏**行与状态栏静态段 |
+/// | ④ | `refresh_title` | `*` 按新文档的脏标记重画 |
+/// | ⑤ | `refresh_highlight` | 颜色按新文档的视口重算（每个文档一个引擎） |
+/// | ⑥ | `invalidate(whole)` | 整窗脏：行、状态栏、光标、选区全换了 |
+/// | ⑦ | `take_pending_focus()` | 消费掉切换标记（见 `Documents::pending_focus`） |
+///
+/// # 为什么不重排首屏（`rebuild_viewport`）
+///
+/// 每个 `Buffer` 的 `opened.view` 里保存着**它自己上一次的**已排版行（`refollow`
+/// 与 `apply_scroll` 都写它）。切回来时那些行仍然有效 —— 内容没变、视口没变，
+/// 重排一遍只是白读 128 KiB。这也是「切换标签不丢滚动位置」能成立的原因：
+/// 视口行是从缓冲里拿的，不是重新算的。
+///
+/// # 返回值
+///
+/// `true` = 真的切换并重建了；`false` = 下标非法或与当前相同（什么都没做）。
+///
+/// # `#[allow(dead_code)]` 的理由（对照那条「零警告」要求）
+///
+/// 本批次是**模型层**：生产路径上只有一次打开、没有 `Ctrl+Tab`，所以这个函数
+/// 目前只被测试调用。删掉它既违反任务要求（「必须保证 1.2 能接上来」），
+/// 也会让 1.2 重新发明一遍「切换后要重建哪七样东西」（那正是最容易漏的地方）。
+/// 所以保留 + 显式标注原因，而不是留一条会被人忽略的警告 —— 1.2 接上 `Ctrl+Tab`
+/// 之后应当删掉这一行。
+#[allow(dead_code)]
+pub fn activate_document(hwnd: HWND, run: &mut WindowRun, index: usize) -> bool {
+    if !run.documents.switch_to(index) {
+        return false;
+    }
+    // ② 标题模板跟着当前文档。`title_base` 的拼法与 `run_window` / `settle_save_as`
+    // **同一条**（`ProjectDocs — <路径>`），否则切一次标签标题就变形了。
+    if let Some(path) = run.documents.active().map(|b| b.path().to_path_buf()) {
+        run.title_base = format!("ProjectDocs — {}", path.display());
+    }
+    if let Some(buf) = run.documents.active() {
+        set_content(&buf.opened, t1_hint_ms());
+    }
+    // ④ 标题栏的 `*`。
+    refresh_title(hwnd, run);
+    // ⑤ 颜色（每个文档一个引擎；`active` 已指向新文档）。
+    refresh_highlight(hwnd, run);
+    // ⑥ 整窗重画。
+    invalidate(hwnd, DirtyRegion::whole());
+    // ⑦ 标记是一次性的。
+    run.documents.take_pending_focus();
+    true
 }
 
 /// 由主线程持有；状态栏只收它算出来的那一段文字。
@@ -1277,7 +1327,22 @@ fn refresh_highlight(hwnd: HWND, run: &mut WindowRun) {
         });
         return;
     }
-    let Some(doc) = run.opened.doc.as_mut() else {
+    // **批次 1.1**：唯一的「当前文档」入口。单文档时 `active` 恒为 0。
+    let Some(buf) = run.documents.active_mut() else {
+        return;
+    };
+    // 先把三个**标量**取值：之后 `doc`（`opened` 的字段）与 `engine` 要同时可变借出，
+    // 而 `buf.lang` / `buf.tier` 一旦与那些借用重叠就会撞上借用检查器。
+    let (lang, tier) = (buf.lang, buf.tier);
+    // 索引与文档是**两个字段**，借用检查器不认识「分开借」，所以显式拆开。
+    // 这与旧代码里 `(&mut run.opened.index, &mut run.opened.doc)` 是同一件事 ——
+    // 只是现在它们在一个 `Buffer` 里，需要写成 `(&mut buf.opened.index, &mut buf.opened.doc)`。
+    let crate::documents::Buffer {
+        opened,
+        engine,
+        ..
+    } = buf;
+    let Some(doc) = opened.doc.as_mut() else {
         return;
     };
     // 视口第一行的字节偏移：查一次索引（有 L2 细锚点时是二分，实测几微秒）。
@@ -1291,7 +1356,7 @@ fn refresh_highlight(hwnd: HWND, run: &mut WindowRun) {
     //
     // 查不到（无索引 / 超出覆盖范围）时退回 0：颜色会对不上行，但不会崩，
     // 而且 `PDC_DEBUG_HIGHLIGHT` 会把 `block_start=0` 打出来。
-    let block_start = match &mut run.opened.index {
+    let block_start = match &mut opened.index {
         IndexState::Ready(idx) => idx
             .locate_line_cached(top_line, doc, None)
             .map(|p| p.byte_offset),
@@ -1302,10 +1367,10 @@ fn refresh_highlight(hwnd: HWND, run: &mut WindowRun) {
     //
     // 语言与档位都是**打开时**就定下的（`conformance.lang` / `OpenResult::tier`），
     // 所以这里只是把它们交给引擎 —— 没有任何探测、没有 IO。
-    let (lang, tier) = (run.highlight_lang, run.highlight_tier);
-    let engine = run
-        .highlight
-        .get_or_insert_with(|| projectdocs_highlight::Engine::new(lang, tier));
+    //
+    // **批次 1.1**：引擎现在住在 `Buffer` 里，所以「每个文档一份检查点表」是
+    // 结构上的事实，而不是纪律。切换文档不会把上一个文件的检查点表带过去。
+    let engine = engine.get_or_insert_with(|| projectdocs_highlight::Engine::new(lang, tier));
     let out = crate::highlight_bridge::highlight_rows(doc, engine, &rows, block_start);
     if highlight_debug() {
         eprintln!(
@@ -1481,11 +1546,19 @@ fn note_index_timer(id: usize) {
 ///
 /// 返回 `true` 表示后台已完成（调用方据此 `KillTimer`）。
 pub fn poll_index(hwnd: HWND, run: &mut WindowRun, trace: &mut StartupTrace) -> bool {
-    if !run.opened.index.background_done() {
+    // **批次 1.1**：索引属于**当前文档**。单文档时这就是唯一那一个缓冲的索引。
+    //
+    // 批次 1.2 的注意点（写在这里以便接手）：后台索引线程是按文件起的，切标签
+    // 之后 `active()` 换成了另一个缓冲 —— 那时定时器应当跟着停/重装。本批次
+    // 只做模型层，`active` 在生产路径上恒为 0，所以这条还没有被触发。
+    let Some(buf) = run.documents.active_mut() else {
+        return false;
+    };
+    if !buf.opened.index.background_done() {
         return false;
     }
     let IndexState::Building(mut bg) =
-        std::mem::replace(&mut run.opened.index, IndexState::Ready(LineIndex::new()))
+        std::mem::replace(&mut buf.opened.index, IndexState::Ready(LineIndex::new()))
     else {
         return true;
     };
@@ -1497,7 +1570,7 @@ pub fn poll_index(hwnd: HWND, run: &mut WindowRun, trace: &mut StartupTrace) -> 
     match outcome {
         Some(Ok(idx)) => {
             // 侧车：只在**完整**索引时写（`persist` 内部再守一道）。
-            let wrote = run
+            let wrote = buf
                 .opened
                 .doc
                 .as_mut()
@@ -1512,22 +1585,22 @@ pub fn poll_index(hwnd: HWND, run: &mut WindowRun, trace: &mut StartupTrace) -> 
                     if wrote { "saved" } else { "write_failed" },
                 );
             }
-            run.opened.index = IndexState::Ready(idx);
+            buf.opened.index = IndexState::Ready(idx);
         }
         Some(Err(e)) => {
             // 后台失败不影响编辑正确性（NFR-2.5）：退回「不显示行数」。
             if std::env::var("PDC_DEBUG_INDEX").is_ok() {
                 eprintln!("debug_index: failed {e}");
             }
-            run.opened.index = IndexState::Disabled;
+            buf.opened.index = IndexState::Disabled;
         }
         None => {
-            run.opened.index = IndexState::Disabled;
+            buf.opened.index = IndexState::Disabled;
         }
     }
 
     // ── 状态栏回填 ────────────────────────────────────────────────────
-    let segment = status_segment(&run.opened.index);
+    let segment = status_segment(&buf.opened.index);
     let ok = with_cell(|c| {
         let Some(s) = c.state.as_mut() else {
             return false;
@@ -2374,12 +2447,34 @@ pub struct Editing {
     indent: crate::indent::IndentStyle,
 }
 
+impl Editing {
+    /// **批次 1.1**：给测试用的最小编辑器（光标在 `offset`，LF，非只读）。
+    ///
+    /// 为什么需要它：`Buffer` 的测试要造「有编辑器的缓冲」才能验切换之后光标/撤销栈
+    /// 互不污染，而真实的 `Editing` 由 `run_window` 按窗口行数与 conformance 拼出来
+    /// —— 那需要一个真窗口。这个构造器只填三个字段，全部与会话无关。
+    #[cfg(test)]
+    pub(crate) fn for_test(offset: u64) -> Self {
+        Self {
+            editor: crate::editor::Editor::new(offset, b"\n", false),
+            last_reflow_us: 0,
+            indent: crate::indent::IndentStyle { tabs: false, width: 4 },
+        }
+    }
+}
+
 /// 编辑一次，然后把光标、视口、状态栏都跟上。
 fn apply_edit(hwnd: HWND, run: &mut WindowRun, key: EditKey) {
-    let Some(doc) = run.opened.doc.as_mut() else {
+    // **批次 1.1**：编辑路径的「当前文档」入口。这一对 `Some` 判断同时承担了
+    // 旧 `opened.doc` 与 `editing` 两处 `None` 的语义（打开失败 / 二进制档 /
+    // 没有编辑器 → 整体不生效），所以下面所有分支一行都不用改。
+    let Some(buf) = run.documents.active_mut() else {
         return;
     };
-    let Some(ed) = run.editing.as_mut() else {
+    let Some(ed) = buf.editing.as_mut() else {
+        return;
+    };
+    let Some(doc) = buf.opened.doc.as_mut() else {
         return;
     };
     let t0 = std::time::Instant::now();
@@ -2464,10 +2559,14 @@ fn apply_edit(hwnd: HWND, run: &mut WindowRun, key: EditKey) {
 
 /// 鼠标命中 → 光标（单击定位、双击选词、三击选行、拖动扩选）。
 fn apply_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, clicks: u8, drag: bool) {
-    let Some(doc) = run.opened.doc.as_mut() else {
+    // **批次 1.1**：鼠标定位同样只认当前文档。
+    let Some(buf) = run.documents.active_mut() else {
         return;
     };
-    let Some(ed) = run.editing.as_mut() else {
+    let Some(ed) = buf.editing.as_mut() else {
+        return;
+    };
+    let Some(doc) = buf.opened.doc.as_mut() else {
         return;
     };
     let grid = current_grid(hwnd);
@@ -2535,7 +2634,13 @@ fn refollow(hwnd: HWND, run: &mut WindowRun, edit_us: u64) {
     let page_rows = crate::scroll::rows_for_height(body_h, row_h);
     let columns = ((w - 100).max(0) / char_w.max(1)) as u32;
 
-    let (Some(doc), Some(ed)) = (run.opened.doc.as_mut(), run.editing.as_mut()) else {
+    // **批次 1.1**：`(doc, editing, view)` 三样都从**同一个缓冲**借出来。
+    // 这一点在单文档时与旧代码等价，在多文档时是「互不干扰」的关键：
+    // 重排用的是当前文档自己的 `view`，不会把上一个文件的已排版行写进去。
+    let Some(buf) = run.documents.active_mut() else {
+        return;
+    };
+    let (Some(doc), Some(ed)) = (buf.opened.doc.as_mut(), buf.editing.as_mut()) else {
         return;
     };
     // ① 光标在第几行？查不出就不滚（显示 `≈` 的那条纪律）。
@@ -2558,7 +2663,7 @@ fn refollow(hwnd: HWND, run: &mut WindowRun, edit_us: u64) {
 
     // ③ 按新的 `top_line` 重排一屏（≤ 128 KiB 读取，`locate_view` 保证）。
     let t0 = std::time::Instant::now();
-    let rebuilt = rebuild_viewport(doc, &mut run.opened.view, new_top, page_rows, columns);
+    let rebuilt = rebuild_viewport(doc, &mut buf.opened.view, new_top, page_rows, columns);
     ed.last_reflow_us = t0.elapsed().as_micros() as u64;
 
     // ④ 把重排结果与光标位置写进全局状态（`WM_PAINT` 只读它）。
@@ -2636,13 +2741,19 @@ fn start_save(hwnd: HWND, run: &mut WindowRun) {
     // 为什么不做「排队等它完成再存一次」：那会引入一个待办队列，而用户连按
     // 三次 Ctrl+S 的意图几乎总是「我以为第一次没反应」。让它看到「正在保存」
     // 比让它等更诚实。
-    if run.save_job.is_some() {
+    // **批次 1.1**：保存队列是**每个文档一份**（`buffer.save_job`）。
+    // 单文档时等价于旧的 `run.save_job`；多文档时「A 正在存、切到 B 按 Ctrl+S」
+    // 不会把 A 的任务覆盖掉（那会让 A 的「保存完成」永远不被收口）。
+    if run.documents.active().is_some_and(|b| b.save_job.is_some()) {
         set_save_status(Some("正在保存…（稍候，或按 Esc 取消）".into()));
         update_status_position(hwnd, run);
         invalidate(hwnd, DirtyRegion::status_only());
         return;
     }
-    let Some(doc) = run.opened.doc.as_mut() else {
+    let Some(buf) = run.documents.active_mut() else {
+        return;
+    };
+    let Some(doc) = buf.opened.doc.as_mut() else {
         // 没有文档（打开失败）：明确说一句，而不是静默无效（需求：不静默失败）。
         set_save_status(Some("没有可保存的文档".into()));
         invalidate(hwnd, DirtyRegion::status_only());
@@ -2655,7 +2766,7 @@ fn start_save(hwnd: HWND, run: &mut WindowRun) {
     match crate::save_worker::SaveJob::spawn(doc, projectdocs_core::SaveOptions::new()) {
         Ok(job) => {
             let text = crate::save_worker::progress_text(job.percent(), job.strategy());
-            run.save_job = Some(job);
+            buf.save_job = Some(job);
             set_save_status(Some(text));
             // 保存中光标照常可用，位置段要重拼。
             update_status_position(hwnd, run);
@@ -2672,7 +2783,7 @@ fn start_save(hwnd: HWND, run: &mut WindowRun) {
 
 /// `Esc`：取消正在进行的保存。没有保存时什么都不做。
 fn cancel_save(hwnd: HWND, run: &mut WindowRun) {
-    let Some(job) = run.save_job.as_ref() else {
+    let Some(job) = run.documents.active().and_then(|b| b.save_job.as_ref()) else {
         // 没有保存在跑：`Esc` 是输入条的取消键，那条路径已经由 `key_ops` 拦下了。
         // 这里**不能**顺手关掉别的东西（用户按 Esc 不该意外丢掉选区之外的状态）。
         return;
@@ -2693,7 +2804,14 @@ fn cancel_save(hwnd: HWND, run: &mut WindowRun) {
 /// （没有窗口句柄，也不该知道有窗口）。所以进度靠主线程轮询。代价是每轮一次
 /// `Mutex::lock`（无争用，几十纳秒）—— 与索引轮询同一套做法（R4）。
 pub fn poll_save(hwnd: HWND, run: &mut WindowRun) -> bool {
-    let Some(job) = run.save_job.as_ref() else {
+    // **批次 1.1**：收口的是**当前文档**那次保存。
+    //
+    // 单文档时与旧 `run.save_job` 逐字节等价。多文档时有一个已知的窄窗口（本批次
+    // 刻意不处理，留给 1.2）：若在保存期间切走，这次收口会落在新 `active` 上 ——
+    // 但 `SaveJob` 是**每个缓冲持有**的，所以任务本身不会被吞掉，切回来时
+    // 下一次 `poll_save` 仍然会看到它已完成并收口（`is_done` 为真、`take` 成功）。
+    // 见 `documents` 模块文档的 I4 与 `Buffer::save_job`。
+    let Some(job) = run.documents.active().and_then(|b| b.save_job.as_ref()) else {
         return false;
     };
     if !job.is_done() {
@@ -2719,7 +2837,10 @@ pub fn poll_save(hwnd: HWND, run: &mut WindowRun) -> bool {
     }
 
     // ── 完成：取走任务（`Drop` 会 join，把线程收干净）。
-    let Some(job) = run.save_job.take() else {
+    let Some(buf) = run.documents.active_mut() else {
+        return false;
+    };
+    let Some(job) = buf.save_job.take() else {
         return false;
     };
     // **P6**：这次保存是不是「另存为」（`Some(目标)`）。
@@ -2741,7 +2862,7 @@ pub fn poll_save(hwnd: HWND, run: &mut WindowRun) -> bool {
     //
     // 快照写出去的是「按下 Ctrl+S 那一刻」的内容。若期间又敲了字，就不能把文档
     // 重置成「等同于文件」—— 否则那些字会静默消失。
-    let edited_during = run
+    let edited_during = buf
         .opened
         .doc
         .as_ref()
@@ -2759,10 +2880,7 @@ pub fn poll_save(hwnd: HWND, run: &mut WindowRun) -> bool {
                 if edited_during {
                     // 保存期间又敲了字：文件已写成快照内容，但文档仍是 dirty。
                     // 路径还是要换（字节确实写到新路径去了），只是不收口内容。
-                    run.opened.file_name = target
-                        .file_name()
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| target.display().to_string());
+                    buf.set_path(target.clone());
                     run.title_base = format!("ProjectDocs — {}", target.display());
                     set_save_status(Some(
                         "已另存到磁盘（保存期间的新改动仍未保存）".into(),
@@ -2790,7 +2908,7 @@ pub fn poll_save(hwnd: HWND, run: &mut WindowRun) -> bool {
                     "已保存到磁盘（保存期间的新改动仍未保存）"
                 )));
             } else {
-                if let Some(doc) = run.opened.doc.as_mut() {
+                if let Some(doc) = buf.opened.doc.as_mut() {
                     // 这一步会清 AddBuffer、重开映射、把片段树换成单片段、记保存点。
                     // 顺序与理由见 `Document::adopt_saved_file` 的文档。
                     doc.adopt_saved_file(None);
@@ -2800,7 +2918,7 @@ pub fn poll_save(hwnd: HWND, run: &mut WindowRun) -> bool {
                 //
                 // 放在「收口成功」这一支而不是 `` 里：保存期间又有编辑时，屏幕上
                 // 仍有一份没落盘的内容，那份备份可能正是救它的东西。
-                if let Some(doc) = run.opened.doc.as_ref() {
+                if let Some(doc) = buf.opened.doc.as_ref() {
                     crate::recovery::discard_for(doc.path());
                 }
                 clear_backup_notice();
@@ -2885,13 +3003,18 @@ fn clear_backup_notice() {
 /// （`begin_save_to` 之后是同一条后台保存）。这样「截图验收演示的东西」与「用户按
 /// `Ctrl+Shift+S` 演示的东西」是同一段代码。
 pub fn request_save_as_to(hwnd: HWND, run: &mut WindowRun, target: std::path::PathBuf) {
-    if run.save_job.is_some() {
+    if run.documents.active().is_some_and(|b| b.save_job.is_some()) {
         set_save_status(Some("正在保存…（另存为要等它完成）".into()));
         update_status_position(hwnd, run);
         invalidate(hwnd, DirtyRegion::status_only());
         return;
     }
-    if run.opened.doc.is_none() {
+    // 第二道：真的没有文档可用（打开失败 / 二进制档）—— 明确说一句，不静默无效。
+    if run
+        .documents
+        .active()
+        .is_none_or(|b| b.doc().is_none())
+    {
         set_save_status(Some("没有可另存的文档".into()));
         invalidate(hwnd, DirtyRegion::status_only());
         return;
@@ -2914,7 +3037,12 @@ pub fn request_save_as_to(hwnd: HWND, run: &mut WindowRun, target: std::path::Pa
 /// 保存线程有自己的 `Drop` 收尾，这里只是不再等 —— 状态栏会停留在「保存中」。
 pub fn await_save(hwnd: HWND, run: &mut WindowRun) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while run.save_job.as_ref().is_some_and(|j| !j.is_done()) {
+    while run
+        .documents
+        .active()
+        .and_then(|b| b.save_job.as_ref())
+        .is_some_and(|j| !j.is_done())
+    {
         if std::time::Instant::now() > deadline {
             set_save_status(Some("保存超时（后台仍在继续）".into()));
             break;
@@ -2955,18 +3083,27 @@ fn set_save_status(text: Option<String>) {
 fn start_save_as(hwnd: HWND, run: &mut WindowRun) {
     // 已有保存在跑：另存为也要**排队等它**（两件事都是写盘，交叉执行会让
     // 「文档 path 是哪个」变得难以推理）。提示一句，不弹对话框。
-    if run.save_job.is_some() {
+    if run.documents.active().is_some_and(|b| b.save_job.is_some()) {
         set_save_status(Some("正在保存…（另存为要等它完成）".into()));
         update_status_position(hwnd, run);
         invalidate(hwnd, DirtyRegion::status_only());
         return;
     }
-    let Some(doc) = run.opened.doc.as_ref() else {
+    // 第二道：真的没有文档可用（打开失败 / 二进制档）。
+    //
+    // 与旧代码的差别只有一处：旧版判的是 `run.opened.doc.is_none()`，这里判的是
+    // 「当前缓冲有没有文档」。单文档时两者恒等。多文档时更强的那个说法才正确
+    // （有缓冲但没文档 = 打开失败，照样不该弹另存为对话框）。
+    if run.documents.active().is_none_or(|b| b.doc().is_none()) {
+        set_save_status(Some("没有可另存的文档".into()));
+        invalidate(hwnd, DirtyRegion::status_only());
+        return;
+    }
+    let Some(current) = run.documents.active().map(|b| b.path().to_path_buf()) else {
         set_save_status(Some("没有可另存的文档".into()));
         invalidate(hwnd, DirtyRegion::status_only());
         return;
     };
-    let current = doc.path().to_path_buf();
     // ① 系统对话框（**唯一的调用点**）。
     match crate::savedialog::pick(hwnd, &current) {
         crate::savedialog::Outcome::Cancelled => {
@@ -2992,7 +3129,10 @@ fn start_save_as(hwnd: HWND, run: &mut WindowRun) {
 /// （否则后台线程没有可读通道），但「写去哪」必须显式传进来 —— 所以这里另写一个
 /// `spawn_to`，两者共用 `save::plan` / `rewrite_plan_with_spans` / `save_snapshot`。
 fn begin_save_to(hwnd: HWND, run: &mut WindowRun, target: std::path::PathBuf) {
-    let Some(doc) = run.opened.doc.as_mut() else {
+    let Some(buf) = run.documents.active_mut() else {
+        return;
+    };
+    let Some(doc) = buf.opened.doc.as_mut() else {
         return;
     };
     match crate::save_worker::SaveJob::spawn_to(doc, target.clone(), projectdocs_core::SaveOptions::new())
@@ -3006,7 +3146,7 @@ fn begin_save_to(hwnd: HWND, run: &mut WindowRun, target: std::path::PathBuf) {
                     .unwrap_or_else(|| target.display().to_string()),
                 crate::save_worker::progress_text(job.percent(), job.strategy())
             );
-            run.save_job = Some(job);
+            buf.save_job = Some(job);
             set_save_status(Some(text));
             update_status_position(hwnd, run);
             invalidate(hwnd, DirtyRegion::status_only());
@@ -3029,20 +3169,26 @@ fn begin_save_to(hwnd: HWND, run: &mut WindowRun, target: std::path::PathBuf) {
 /// | ② | 状态栏文件名、标题栏模板都换成新路径 | 需求原文：「状态栏文件名、标题栏、下次 Ctrl+S 都跟着变」 |
 /// | ③ | 重建 `StatusParts`（文件名变了） | 只改 `opened.file_name` 不够：状态栏是**拼**出来的 |
 fn settle_save_as(run: &mut WindowRun, target: &std::path::Path) {
-    if let Some(doc) = run.opened.doc.as_mut() {
+    // **批次 1.1**：路径的权威值搬到 `Buffer::path`（标题、`recovery`、下次 Ctrl+S
+    // 都从它读）。`set_path` 同时换 `OpenResult::file_name`（状态栏的短名来源），
+    // 所以下面不再单独赋一次 —— 那是旧代码两处写同一个事实的残留。
+    let Some(buf) = run.documents.active_mut() else {
+        return;
+    };
+    if let Some(doc) = buf.opened.doc.as_mut() {
         doc.adopt_saved_file_with(Some(target.to_path_buf()), false);
     }
     let name = target
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| target.display().to_string());
-    run.opened.file_name = name.clone();
+    buf.set_path(target.to_path_buf());
     // 标题栏模板同样换掉：`ProjectDocs — <路径>`。
     run.title_base = format!("ProjectDocs — {}", target.display());
     // 标题栏的「当前是否显示着 *」与新的模板对齐（下面是强制重发标题）。
     run.title_dirty_shown = !run.title_dirty_shown;
     // 状态栏的**静态段**也要换（文件名 + 字节数）。`--save-as` 之后字节数也可能变。
-    let bytes = run
+    let bytes = buf
         .opened
         .doc
         .as_ref()
@@ -3061,13 +3207,17 @@ fn settle_save_as(run: &mut WindowRun, target: &std::path::Path) {
 
 // ── P6：未保存确认 ─────────────────────────────────────────────────────────
 
-/// 收集关窗决策需要的一切（`WindowRun` + 命令行开关）。
+/// 收集关窗决策需要的一切（`WindowRun`  + 命令行开关）。
 fn close_context(run: &WindowRun) -> crate::close::CloseContext {
+    // **批次 1.1**：关窗问的是**当前文档**要不要保存。单文档时与旧版恒等；
+    // 多文档时「任何一个 dirty 就该问」是 1.2 的产品决定（关掉整个窗口要问所有
+    // 标签），本批次不改这条语义 —— 见 `documents` 模块文档的 I1。
+    let active = run.documents.active();
     crate::close::CloseContext {
-        dirty: run.opened.doc.as_ref().is_some_and(|d| d.is_dirty()),
-        saving: run.save_job.is_some(),
+        dirty: active.is_some_and(|b| b.is_dirty()),
+        saving: active.is_some_and(|b| b.save_job.is_some()),
         asking: run.asking_close,
-        has_doc: run.opened.doc.is_some(),
+        has_doc: active.is_some_and(|b| b.doc().is_some()),
         force_quit: run.force_quit,
     }
 }
@@ -3152,7 +3302,8 @@ fn quit_now(run: &mut WindowRun, backup: bool) {
 /// 对 1 GiB 文档它要 0.5–1 s，而那正是「崩溃不丢数据」的价格 —— 并且只有用户
 /// **明确**选了「不保存退出」或者带着 dirty 被 `--quit-without-save` 送走时才付。
 fn write_exit_backup(run: &mut WindowRun) -> Option<std::path::PathBuf> {
-    let doc = run.opened.doc.as_mut()?;
+    let buf = run.documents.active_mut()?;
+    let doc = buf.opened.doc.as_mut()?;
     if !doc.is_dirty() {
         return None;
     }
@@ -3201,10 +3352,10 @@ fn write_exit_backup(run: &mut WindowRun) -> Option<std::path::PathBuf> {
 /// 需求给的是「提示 → 用户决定」，所以这里只把提示画出来，并给出备份的**完整路径**：
 /// 恢复动作 = 用户自己打开那个文件（需求允许的最小实现）。
 pub fn offer_backup(hwnd: HWND, run: &mut WindowRun) {
-    let Some(doc) = run.opened.doc.as_ref() else {
+    // **批次 1.1**：备份是**按文件**的（`recovery` 用路径做键），所以问的是当前文档。
+    let Some(origin) = run.documents.active().map(|b| b.path().to_path_buf()) else {
         return;
     };
-    let origin = doc.path().to_path_buf();
     let Some(backup) = crate::recovery::find_for(&origin) else {
         return;
     };
@@ -3238,7 +3389,9 @@ pub fn offer_backup(hwnd: HWND, run: &mut WindowRun) {
 /// 窗口过程（`WM_SETTEXT`），放进热路径是白花钱。`title_dirty_shown` 记住
 /// 当前标题的状态，只有真的变了才发消息。
 fn refresh_title(hwnd: HWND, run: &mut WindowRun) {
-    let dirty = run.opened.doc.as_ref().is_some_and(|d| d.is_dirty());
+    // **批次 1.1**：`*` 跟着**当前文档**的脏标记。单文档时与旧版恒等。
+    // 1.2 切换标签时要调一次本函数（`title_base` 会跟着换）。
+    let dirty = run.documents.active().is_some_and(|b| b.is_dirty());
     if dirty == run.title_dirty_shown {
         return;
     }
@@ -3567,13 +3720,18 @@ pub fn apply_scroll(hwnd: HWND, run: &mut WindowRun, request: crate::scroll::Scr
         };
         (s.page_rows, s.columns, s.viewport.clone())
     });
-    let Some(doc) = run.opened.doc.as_mut() else {
+    // **批次 1.1**：`doc`、`index`、`file_len` 取自**同一个缓冲**。这是「切换文档
+    // 之后滚动位置与索引互不污染」的落点：滚动写回的是当前缓冲自己的 `view`。
+    let Some(buf) = run.documents.active_mut() else {
+        return;
+    };
+    let Some(doc) = buf.opened.doc.as_mut() else {
         return;
     };
     let file_len = doc.len();
     // 索引按 `&mut` 借出去：滚动要建立当前 L1 区间的 L2 细锚点。
     // 没有 L2 时每次滚动要从 64 MiB 的锚点扫到目标行（实测 77 ms/帧）。
-    let index = match &mut run.opened.index {
+    let index = match &mut buf.opened.index {
         IndexState::Ready(idx) => Some(idx),
         // 索引还在后台建：「已扫过的部分」仍然可以精确回答，所以照样传进去 ——
         // `locate_line_cached` 会在没覆盖到的地方自动退化成估算。
@@ -3834,6 +3992,175 @@ mod tests {
             tier_for_open(300 << 20, &IndexState::Disabled, true, None),
             Tier::Structural
         );
+    }
+
+    // ── 批次 1.1（PLAN §3）：多缓冲的模型层 ─────────────────────────────
+    //
+    // 容器的单元测试在 `crate::documents` 里（真实打开 5 个文件那一条也在那儿）。
+    // 这里测的是**窗口这一侧**：`activate_document` 重建 `AppState` 的那条路径。
+    // 它要一个真 `HWND`，而测试里没有窗口 —— 所以按 `set_content` 那几条测试的
+    // 同一套做法：只走「不碰 HWND 的那一半」，GDI 调用留给验收脚本。
+
+    /// 造一个能进 `WindowRun` 的单文档容器（打开真文件，走生产打开路径）。
+    fn run_with_one_document(file: &projectdocs_testutil::TempPath) -> WindowRun {
+        let mut trace = StartupTrace::new(std::time::Instant::now());
+        let opened = open_file_indexed(file.str(), false, 10, false, None, &mut trace);
+        assert!(opened.error.is_none(), "{:?}", opened.error);
+        let editing = Some(Editing::for_test(0));
+        let buffer = crate::documents::Buffer::new(
+            opened,
+            editing,
+            file.path().to_path_buf(),
+        );
+        WindowRun {
+            // 窗口句柄在测试里用不到：下面只调不碰 GDI 的那几个函数。
+            hwnd: HWND(std::ptr::null_mut()),
+            documents: crate::documents::Documents::single(buffer),
+            layer: Layer::Eager,
+            dpi_ok: true,
+            painted: true,
+            first_frame: FrameStats::default(),
+            committed: true,
+            index_timer: None,
+            title_base: "ProjectDocs — test".into(),
+            title_dirty_shown: false,
+            asking_close: false,
+            quit_after_save: false,
+            force_quit: false,
+            backup_found: None,
+            search: None,
+        }
+    }
+
+    #[test]
+    fn activate_document_rebuilds_the_window_side_from_the_new_buffer() {
+        // **1.2 的接线点**：切到下标 1 之后，`AppState` 里必须是**第二个文件**的行。
+        //
+        // # 它怎么才会红
+        //
+        // 若 `activate_document` 忘了调 `set_content`（或调的是旧缓冲），
+        // 下面的 `viewport.rows[0]` 仍然会是 "alpha" 而不是 "gamma" —— 用户看到的
+        // 就是「切了标签但屏幕还是上一个文件」。
+        let _cell = cell_guard();
+        let a = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "multi-a",
+            ".txt",
+            b"alpha\nbeta\n",
+        );
+        let b = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "multi-b",
+            ".txt",
+            b"gamma\ndelta\n",
+        );
+
+        let mut trace = StartupTrace::new(std::time::Instant::now());
+        let opened_b = open_file_indexed(b.str(), false, 10, false, None, &mut trace);
+        assert!(opened_b.error.is_none());
+
+        let mut run = run_with_one_document(&a);
+        run.documents.push(crate::documents::Buffer::new(
+            opened_b,
+            Some(Editing::for_test(0)),
+            b.path().to_path_buf(),
+        ));
+        assert_eq!(run.documents.active_index(), 1, "push 之后停在新的");
+        // 装成「正在看第一个」：把 `active` 拨回 0，再用**生产的那一半**
+        // （`set_content`）把 A 的首屏装进 `AppState`。
+        //
+        // 刻意不调 `activate_document(.., 0)`：那条路径末尾要 `InvalidateRect`，
+        // 而这里没有窗口。测试要比的是「切过去之后屏幕上的行变了」，所以起点只要
+        // 是一个**可观测的确定状态**就够 —— 用 `set_content` 装 A 的首屏正是它。
+        run.documents.switch_to(0);
+        {
+            let first = run.documents.active().unwrap();
+            set_content(&first.opened, 0);
+        }
+        with_cell(|c| {
+            let s = c.state.as_ref().unwrap();
+            let text = String::from_utf16(&s.viewport.rows[0].line.units).unwrap();
+            assert_eq!(text, "alpha", "起点应当是第一个文件");
+        });
+
+        // 真的切过去（这一步要 GDI；测试里用 `PDC_NO_GDI` 的替代品 —— 见下）。
+        //
+        // `activate_document` 末尾会调 `invalidate`（`InvalidateRect`）与
+        // `refresh_highlight`。前者在空 `HWND` 上返回错误但不会 panic（`let _ =`），
+        // 后者只读文档 + 算颜色，也不碰 GDI —— 所以这个测试可以在无窗口下跑。
+        assert!(activate_document(HWND(std::ptr::null_mut()), &mut run, 1));
+        assert_eq!(run.documents.active_index(), 1);
+        assert!(
+            run.title_base.contains("multi-b"),
+            "标题要跟着当前文档：{}",
+            run.title_base
+        );
+        with_cell(|c| {
+            let s = c.state.as_ref().unwrap();
+            let text = String::from_utf16(&s.viewport.rows[0].line.units).unwrap();
+            assert_eq!(text, "gamma", "切过去之后屏幕必须是第二个文件的行");
+            assert!(
+                s.status_parts.file_name.starts_with("multi-b"),
+                "状态栏文件名也要换：{}",
+                s.status_parts.file_name
+            );
+        });
+        assert!(
+            !run.documents.take_pending_focus(),
+            "切换标记被 activate_document 消费掉了"
+        );
+    }
+
+    #[test]
+    fn switching_back_and_forth_never_changes_document_contents() {
+        // 「切换 active 只改一个下标」这条不变量的**窗口侧**证据：
+        // 在两个文档之间来回切 5 次，两个 `Document` 的长度/脏标记/撤销深度一字不变。
+        let _cell = cell_guard();
+        let a = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "multi-sw-a",
+            ".txt",
+            b"aaa\n",
+        );
+        let b = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "multi-sw-b",
+            ".txt",
+            b"bbbb\n",
+        );
+        let mut trace = StartupTrace::new(std::time::Instant::now());
+        let opened_b = open_file_indexed(b.str(), false, 10, false, None, &mut trace);
+        let mut run = run_with_one_document(&a);
+        run.documents.push(crate::documents::Buffer::new(
+            opened_b,
+            Some(Editing::for_test(0)),
+            b.path().to_path_buf(),
+        ));
+
+        // 在第一个文档里改一笔（这就是「切走之后必须还在」的东西）。
+        run.documents.switch_to(0);
+        {
+            let doc = run.documents.active_mut().unwrap().doc_mut().unwrap();
+            doc.insert(0, b"Z").unwrap();
+            doc.end_edit();
+        }
+        let snapshot = |run: &WindowRun| -> Vec<(u64, bool, usize)> {
+            run.documents
+                .buffers()
+                .iter()
+                .map(|x| (x.len(), x.is_dirty(), x.doc().unwrap().undo_depth()))
+                .collect()
+        };
+        let before = snapshot(&run);
+        for _ in 0..5 {
+            activate_document(HWND(std::ptr::null_mut()), &mut run, 1);
+            activate_document(HWND(std::ptr::null_mut()), &mut run, 0);
+        }
+        assert_eq!(snapshot(&run), before, "来回切换不得改动任何文档");
+        assert!(run.documents.buffers()[0].is_dirty(), "第一个文档仍然 dirty");
+        assert!(!run.documents.buffers()[1].is_dirty());
+        assert_eq!(run.documents.buffers()[0].len(), 5);
+        assert_eq!(run.documents.buffers()[1].len(), 5);
     }
 
     #[test]
@@ -4285,9 +4612,6 @@ mod tests {
 }
 
 
-
-
-
 // ── P7：搜索 / 替换（SPEC §6.4 / FR-3.1·3.2·3.4·3.6）────────────────────────
 //
 // # 一条路径，五步
@@ -4320,7 +4644,12 @@ mod tests {
 /// 所以已经开着就只重画一次（不清内容）。但**从查找条按 `Ctrl+H`** 要升级成
 /// 替换条（保留已输入的模式），这是唯一需要改模式的情形。
 fn open_search(hwnd: HWND, run: &mut WindowRun, replace: bool) {
-    if run.opened.doc.is_none() {
+    // **批次 1.1**：搜索的对象是**当前文档**。
+    if run
+        .documents
+        .active()
+        .is_none_or(|b| b.doc().is_none())
+    {
         // 没有文档（打开失败 / 二进制档）：明确说一句，而不是静默无效。
         set_save_status(Some("没有可搜索的文档".into()));
         invalidate(hwnd, DirtyRegion::status_only());
@@ -4369,13 +4698,16 @@ fn open_search(hwnd: HWND, run: &mut WindowRun, replace: bool) {
         // 选区取 `Editor::caret.selection()`（`caret` 是 pub 字段，与
         // `update_status_position` 里同一个读法）；文档长度取 `Document::len()`。
         // 两者都是 O(1)，不在打开路径上（`Ctrl+F` 是用户按的）。
-        let snapshot = match (run.editing.as_ref(), run.opened.doc.as_mut()) {
-            (Some(ed), Some(doc)) => {
-                crate::search_panel::range::Snapshot::new(ed.editor.caret.selection(), doc.len())
-            }
-            // 没有编辑器（打开失败 / 二进制档）：空快照 —— `resolve` 会给出
-            // `Degraded(NoSelection)`，状态栏照实说。
-            _ => crate::search_panel::range::Snapshot::new(None, 0),
+        let snapshot = match run.documents.active_mut() {
+            Some(buf) => match (buf.editing.as_ref(), buf.opened.doc.as_mut()) {
+                (Some(ed), Some(doc)) => {
+                    crate::search_panel::range::Snapshot::new(ed.editor.caret.selection(), doc.len())
+                }
+                // 没有编辑器（打开失败 / 二进制档）：空快照 —— `resolve` 会给出
+                // `Degraded(NoSelection)`，状态栏照实说。
+                _ => crate::search_panel::range::Snapshot::new(None, 0),
+            },
+            None => crate::search_panel::range::Snapshot::new(None, 0),
         };
         run.search = Some(SearchState::new(replace, snapshot));
     }
@@ -4505,7 +4837,12 @@ fn restart_search(hwnd: HWND, run: &mut WindowRun) {
         refresh_search_status(hwnd, run);
         return;
     }
-    let Some(doc) = run.opened.doc.as_mut() else {
+    // **批次 1.1**：第 3 层扫的是**当前文档**。`run.search` 仍在窗口这一侧
+    // （见 `WindowRun::search` 的字段文档：每个标签一个搜索会话是 1.2 的决定）。
+    let Some(buf) = run.documents.active_mut() else {
+        return;
+    };
+    let Some(doc) = buf.opened.doc.as_mut() else {
         return;
     };
     // **0.5**：「仅在选区」的范围解析（`range::resolve` 的三条规则，可单测）。
@@ -4696,7 +5033,13 @@ fn goto_hit(hwnd: HWND, run: &mut WindowRun, forward: bool) {
         return;
     };
     let target = {
-        let caret = run.editing.as_ref().map(|e| e.editor.offset()).unwrap_or(0);
+        // **批次 1.1**：光标与文档都取自**当前缓冲**。
+        let mut active = run.documents.active_mut();
+        let caret = active
+            .as_ref()
+            .and_then(|b| b.editing.as_ref())
+            .map(|e| e.editor.offset())
+            .unwrap_or(0);
         match projectdocs_core::pick(&st.hits, caret, forward, true) {
             Some(h) => Some((
                 h.offset,
@@ -4706,7 +5049,7 @@ fn goto_hit(hwnd: HWND, run: &mut WindowRun, forward: bool) {
             None => {
                 // 第 2 层兜底：光标附近。模式非法或没有文档时**返回 `None`**
                 // （而不是 `?` —— 本函数要负责把「无结果」说给用户听）。
-                let nearby = match (st.panel.pattern(), run.opened.doc.as_mut()) {
+                let nearby = match (st.panel.pattern(), active.as_mut().and_then(|b| b.doc_mut())) {
                     (Ok(pattern), Some(doc)) => {
                         projectdocs_core::search_around(doc, &pattern, caret)
                     }
@@ -4728,7 +5071,11 @@ fn goto_hit(hwnd: HWND, run: &mut WindowRun, forward: bool) {
         st.current = index;
     }
     // ① 选区高亮（复用 `caret::Caret` 的选区与 `view` 的选区底色）。
-    if let Some(ed) = run.editing.as_mut() {
+    if let Some(ed) = run
+        .documents
+        .active_mut()
+        .and_then(|b| b.editing.as_mut())
+    {
         ed.editor.caret = crate::caret::Caret {
             anchor: offset,
             head: offset + u64::from(len),
@@ -4757,16 +5104,29 @@ fn replace_current(hwnd: HWND, run: &mut WindowRun) {
         return;
     };
     let replacement = st.panel.replace_bytes().to_vec();
-    let Some(doc) = run.opened.doc.as_mut() else {
+    // **批次 1.1**：替换写回的是**当前缓冲**的文档。
+    let replace_result = match run
+        .documents
+        .active_mut()
+        .and_then(|b| b.opened.doc.as_mut())
+    {
+        Some(doc) => Some(projectdocs_core::replace_hits(doc, &[hit], &replacement)),
+        None => None,
+    };
+    let Some(result) = replace_result else {
         return;
     };
-    match projectdocs_core::replace_hits(doc, &[hit], &replacement) {
+    match result {
         Ok(report) => {
             set_save_status(Some(format!("已替换 1 处（{} 字节）", report.len_delta + i64::from(hit.len))));
             // 替换之后偏移全变了：结果集失效，重起第 3 层。
             restart_search(hwnd, run);
             // 光标停在替换后的位置。
-            if let Some(ed) = run.editing.as_mut() {
+            if let Some(ed) = run
+                .documents
+                .active_mut()
+                .and_then(|b| b.editing.as_mut())
+            {
                 ed.editor.caret = crate::caret::Caret::at(hit.offset + replacement.len() as u64);
             }
             refollow(hwnd, run, 0);
@@ -4817,21 +5177,33 @@ fn replace_all(hwnd: HWND, run: &mut WindowRun) {
             return;
         }
     };
-    let Some(doc) = run.opened.doc.as_mut() else {
-        return;
-    };
+    // **批次 1.1**：全部替换写回的是**当前缓冲**的文档。
+    //
+    // 这一段刻意保持「一个 `&mut doc` 的作用域」：预览（读）与执行（写）必须落在
+    // 同一个文档上，否则「预览说将替换 3 处、实际替换在另一个文件里」这种 bug
+    // 就有了入口。`doc` 只在这里借出一次，两个动作都在这一个借用里完成。
+    let replace_outcome = {
+        let Some(doc) = run
+            .documents
+            .active_mut()
+            .and_then(|b| b.opened.doc.as_mut())
+        else {
+            return;
+        };
 
-    // ① 预览（前 5 处）：开发期打到 stderr。
-    if std::env::var("PDC_DEBUG_SEARCH").is_ok() {
-        let pv = projectdocs_core::preview_replace(doc, &pattern, &hits, &replacement, 5);
-        eprintln!("debug_search: {}", pv.summary(replacement.len()));
-        for it in &pv.items {
-            eprintln!("  @{} 「{}」→「{}」", it.hit.offset, it.matched, it.after_replace);
+        // ① 预览（前 5 处）：开发期打到 stderr。
+        if std::env::var("PDC_DEBUG_SEARCH").is_ok() {
+            let pv = projectdocs_core::preview_replace(doc, &pattern, &hits, &replacement, 5);
+            eprintln!("debug_search: {}", pv.summary(replacement.len()));
+            for it in &pv.items {
+                eprintln!("  @{} 「{}」→「{}」", it.hit.offset, it.matched, it.after_replace);
+            }
         }
-    }
 
-    // ② 执行（**一个**撤销单元，见 `core::search::replace_hits`）。
-    match projectdocs_core::replace_hits(doc, &hits, &replacement) {
+        // ② 执行（**一个**撤销单元，见 `core::search::replace_hits`）。
+        projectdocs_core::replace_hits(doc, &hits, &replacement)
+    };
+    match replace_outcome {
         Ok(report) => {
             let tail = if truncated {
                 "（结果曾截断，只替换了已找到的部分）"
@@ -4843,7 +5215,11 @@ fn replace_all(hwnd: HWND, run: &mut WindowRun) {
                 report.replaced
             )));
             let total = doc_len(run);
-            if let Some(ed) = run.editing.as_mut() {
+            if let Some(ed) = run
+                .documents
+                .active_mut()
+                .and_then(|b| b.editing.as_mut())
+            {
                 let at = hits.last().map(|h| h.offset).unwrap_or(0);
                 ed.editor.caret = crate::caret::Caret::at(at.min(total));
             }
@@ -4859,7 +5235,7 @@ fn replace_all(hwnd: HWND, run: &mut WindowRun) {
 
 /// 当前文档长度（`0` = 没有文档）。替换之后把光标夹回合法范围要用它。
 fn doc_len(run: &WindowRun) -> u64 {
-    run.opened.doc.as_ref().map(|d| d.len()).unwrap_or(0)
+    run.documents.active().map(|b| b.len()).unwrap_or(0)
 }
 
 /// 把搜索那一句写进状态栏（只在**文字变了**的时候重画）。
@@ -4937,7 +5313,12 @@ fn update_search_visible(run: &mut WindowRun) {
     let Ok(pattern) = st.panel.pattern() else {
         return;
     };
-    let Some(doc) = run.opened.doc.as_mut() else {
+    // **批次 1.1**：第 1 层扫的是**当前缓冲**的视口。
+    let Some(doc) = run
+        .documents
+        .active_mut()
+        .and_then(|b| b.opened.doc.as_mut())
+    else {
         return;
     };
     // 视口的字节区间：顶行行首 ..= 末行行尾。
@@ -5058,7 +5439,11 @@ fn rebuild_viewport(
 /// 两者是不同的量：按一下 `↓` 光标走一行、视口不动，状态栏必须变。
 /// 列号用光标所在行的**屏幕列 + 1**（CJK 占 2，与屏幕上看到的列一致）。
 fn update_status_position(hwnd: HWND, run: &mut WindowRun) {
-    let (Some(doc), Some(ed)) = (run.opened.doc.as_mut(), run.editing.as_mut()) else {
+    // **批次 1.1**：状态栏的「行 N, 列 M」报的是**当前文档**的光标位置。
+    let Some(buf) = run.documents.active_mut() else {
+        return;
+    };
+    let (Some(doc), Some(ed)) = (buf.opened.doc.as_mut(), buf.editing.as_mut()) else {
         return;
     };
     let offset = ed.editor.offset();
