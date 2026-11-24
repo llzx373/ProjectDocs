@@ -1601,9 +1601,17 @@ static DEF_DIFF: Definition = lang! {
 static CTX_MARKDOWN: &[ContextDef] = &[
     ContextDef::simple(Style::Default, End::line_end()),
     // 编号 1：代码围栏内。**不响应任何标记** —— 围栏里是代码，不是 Markdown。
+    //
+    // # 为什么结束串是**两个**
+    //
+    // CommonMark 的围栏是 `` ``` `` **或** `~~~`，而「用开的那个字符关」。
+    // 只登记 `` ``` `` 的后果不是「`~~~` 不被支持」，而是**两处判据不一致**：
+    // `markdown_fence` 拿 `end.close.first()` 去数连写，于是 `~~~` 打不开围栏，
+    // 围栏里的 `# x` 被涂成标题色，而 `shell::outline`（按 CommonMark）认为它
+    // 不是标题。同一份文件，正文与大纲各说各话。
     ContextDef {
         style: Style::Default,
-        end: End::new(b"```"),
+        end: End::either(b"```", &[b"~~~"]),
         opens: &[],
         extensions: false,
     },
@@ -1611,8 +1619,9 @@ static CTX_MARKDOWN: &[ContextDef] = &[
 
 static DEF_MARKDOWN: Definition = lang! {
     name: "markdown",
-    // 唯一的跨行上下文是代码围栏，开与关都以 `` ` `` 打头。
-    must_include: b"`",
+    // 唯一的跨行上下文是代码围栏，开与关都以 `` ` `` 或 `~` 打头 —— 两个字符
+    // 都必须在这里，否则 `~~~` 那一行的状态推进会被预筛整行跳过。
+    must_include: b"`~",
     contexts: CTX_MARKDOWN,
     extend: &{
         let mut t = [Extend::NONE; 256];

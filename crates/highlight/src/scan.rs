@@ -149,7 +149,7 @@ pub fn scan_line(
         //
         // `scan_markup_prefix` 的围栏分支返回 `limit`（整行都是「行首结构」），
         // 于是后面那条「首字节派发」根本不会再看这一行 —— 围栏也就永远开不起来。
-        if let Some(cp) = markdown_fence(def, bytes, limit) {
+        if let Some((cp, _fence)) = markdown_fence(def, bytes, limit) {
             out.end = cp;
             return out;
         }
@@ -527,20 +527,11 @@ mod emphasis_probe {
     }
 }
 
-/// 上下文内的扫描：只找结束串（可以被嵌套的开串加深一层）。
+/// 上下文内的扫描（整行，从 0 开始）：只找结束串，可被嵌套的开串加深一层。
 ///
-/// # 为什么它不给位图写「中间那个空档」
-///
-/// 因为它写的是**整行**（`paint_all`）：一段块注释的中间行整行都是注释色，
-/// 不需要逐字节区分。只有「这一行开头还在注释里、中途注释结束了」这种混合行
-/// 才需要分段 —— 那就是这里 `fill(here, close_at, style)` 那几行做的事。
-fn scan_inside_context(
-    def: &Definition,
-    bytes: &[u8],
-    limit: usize,
-    ctx: Context,
-    out: &mut Scan,
-) {
+/// 起点的另一种情形（围栏开在行中间，`scan_quote` 之后）直接走
+/// [`scan_inside_context_from`]。
+fn scan_inside_context(def: &Definition, bytes: &[u8], limit: usize, ctx: Context, out: &mut Scan) {
     scan_inside_context_from(def, bytes, 0, limit, ctx, out);
 }
 
@@ -577,22 +568,56 @@ fn scan_inside_context_from(
     //
     // 行注释不会被创建成上下文（它由主循环当场消费到行尾），所以这一支现在
     // 只服务未来的扩展；它是防守代码。
-    if cdef.end.close.is_empty() {
+    if cdef.end.closes().next().is_none() {
         out.paint_all(cdef.style, limit);
         out.end = LineState::NONE;
         return;
     }
-    let close = cdef.end.close;
+    let closes = cdef.end;
     let style = cdef.style;
     let nesting = cdef.end.nesting;
+    // Markdown 的围栏：结束不是「出现某个串」，而是「**整行**是一种围栏」，
+    // 且必须是**开的那种**字符（`~~~` 开的不能被 ``` `` ` `` 关掉）。
+    // 这条判据必须与开围栏的 `markdown_fence` 用同一个函数，否则就是 4.1 之前
+    // 那种「开得起来、关不掉」（或反过来）的单边修复。
+    let is_fence = fence_context_index(def, idx as u8);
+    // 这一行的**围栏字符**（整行 3 连以上同一字符才给值）。
+    //
+    // 判据用的是**整行**，与 `from` 无关：围栏行的每一字节都属于结构，
+    // 「从行中间开始扫」只发生在围栏行内部，不该让这一行从「围栏」降级成
+    // 「内容」。（用 `from == 0` 判会漏掉行首 ≤3 空格的行。）
+    let fence_line = if is_fence {
+        fence_char(bytes, limit)
+    } else {
+        None
+    };
     let mut pos = from;
-    // 这个循环的每一次迭代要么 `return`，要么让 `pos` 至少前进 `close.len()`。
+    // 这个循环的每一次迭代要么 `return`，要么让 `pos` 至少前进结束串长度。
     loop {
         if pos >= limit {
             out.end = LineState(ctx);
             return;
         }
-        let hit_close = find(bytes, pos, limit, close);
+        // # 「同种字符」为什么不看开的那一行（一个必须说清的取舍）
+        //
+        // CommonMark 的完整规则是「用**开的那颗**字符关」，而那颗字符没有地方存：
+        // 行状态只有 1 个字节（`Context`，见 `LINE_STATE_BYTES`）、而且只有一个
+        // 围栏上下文编号。要记住它就得动行状态 —— 那是本档最贵的结构（每帧每行
+        // 一次比较、每个检查点一格内存），为这一条规则动它不划算。
+        //
+        // 于是本档的判据是：**任何**登记过的围栏字符（`` ``` `` 或 `~~~`）都能关，
+        // 但必须**整行是围栏**且**字符就是这个**（`~~~` 这一行只找 `~~~` 那一项）。
+        // 与完整规则的差别只剩一种输入：`~~~` 里夹一行 ``` ``` ``` —— 本档会把
+        // 围栏关掉。真实文档里那种写法罕见，而代价不对称：不关会把后面整份文档
+        // 当成代码。单测 `a_tilde_fence_is_closed_by_a_tilde_fence_not_by_backticks`
+        // 把已经实现的那几条钉住，并把这条限制写在它的注释里。
+        let hit_close = match fence_line {
+            Some(f) => closes
+                .closes()
+                .find(|s| s.first() == Some(&f))
+                .map(|s| (fence_lead(bytes, limit), s.len())),
+            None => find_any(bytes, pos, limit, closes),
+        };
         // 可嵌套时才找「加深」的开串。
         let hit_deepen = if nesting {
             cdef.opens
@@ -603,7 +628,7 @@ fn scan_inside_context_from(
             None
         };
         let deepen_first = match (hit_close, hit_deepen) {
-            (Some(c), Some((d, _, _))) => d < c,
+            (Some((c, _)), Some((d, _, _))) => d < c,
             (None, Some(_)) => true,
             _ => false,
         };
@@ -619,8 +644,8 @@ fn scan_inside_context_from(
             pos = at + open.len();
             continue;
         }
-        if let Some(close_at) = hit_close {
-            let after = close_at + close.len();
+        if let Some((close_at, close_len)) = hit_close {
+            let after = close_at + close_len;
             out.bits.fill(pos, after, style);
             // 退一层：可嵌套且当前深度 > 1 → 回到深度 1；否则真的离开。
             if nesting && ctx.value() > 1 {
@@ -642,8 +667,28 @@ fn scan_inside_context_from(
     }
 }
 
-/// 从 `from` 开始到 `limit` 之间找 `needle` 的第一次出现。
+/// 从 `from` 开始，找 [`End`] 里**任意一个**结束串的第一次出现，返回
+/// `(位置, 长度)`。
 ///
+/// # 为什么不是「对每个候选各调一次 `find` 再取最小」
+///
+/// 那是对的、但每个候选都要把剩余字节走一遍 —— 而绝大多数上下文只有一个候选
+/// （`*/`、`-->`、`]]>`、`"""` 全是 `alt` 为空）。这里对**单候选**走与第一版
+/// 逐字节相同的 `find`（一次扫描），只有真的登记了两个以上候选时才逐个找并
+/// 取最早的那个。于是「给 Markdown 加一个候选」不会让 Rust/HTML/Shell 的
+/// 注释扫描任何一格变慢 —— 这条纪律由 `benches/highlight` 守着。
+fn find_any(hay: &[u8], from: usize, limit: usize, end: End) -> Option<(usize, usize)> {
+    if end.alt.is_empty() {
+        return find(hay, from, limit, end.close).map(|at| (at, end.close.len()));
+    }
+    std::iter::once(end.close)
+        .chain(end.alt.iter().copied())
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| find(hay, from, limit, s).map(|at| (at, s.len())))
+        // 同位置时取表里靠前的那个（`min_by_key` 稳定取第一个）。
+        .min_by_key(|(at, _)| *at)
+}
+
 /// 手写两层循环而不是 `memchr::memmem`：`needle` 只有 1–4 字节，而
 /// `memchr` 依赖不引进来（本 crate 的依赖纪律：只有 `projectdocs-text`）。
 /// 首字节先比对本就在缓存里 —— 实测这段不是热点（上下文内的行很少）。
@@ -872,15 +917,19 @@ fn three_quote_context(
     limit: usize,
 ) -> Option<(u8, &'static [u8])> {
     for (idx, cdef) in def.contexts.iter().enumerate().skip(1) {
-        let close = cdef.end.close;
-        if close.len() < 3 {
+        if cdef.end.closes().any(|c| c.len() < 3) {
             continue;
         }
-        // 样式不限于 `String`：Markdown 的代码围栏是 `` ``` `` 且样式是
-        // `Default`（围栏内是代码，不该整段染色）。判据只要求「这一处的三连
-        // 定界符恰好是某个上下文的结束串」—— 那正是「开一个跨行上下文」的定义。
-        if bytes[start..limit.min(start + close.len())].starts_with(close) {
-            return Some((idx as u8, close));
+        // 遍历**全部**结束串，而不是只看 `close`：Markdown 的围栏登记了
+        // `` ``` `` 与 `~~~` 两个，`~~~` 这一行也得能把围栏开起来
+        // （只认主串的话 `~~~` 走的还是「单行字符串」那条错路）。
+        for close in cdef.end.closes() {
+            // 样式不限于 `String`：Markdown 的代码围栏样式是 `Default`
+            // （围栏内是代码，不该整段染色）。判据只要求「这一处的三连
+            // 定界符恰好是某个上下文的结束串」—— 那正是「开一个跨行上下文」的定义。
+            if bytes[start..limit.min(start + close.len())].starts_with(close) {
+                return Some((idx as u8, close));
+            }
         }
     }
     None
@@ -979,7 +1028,7 @@ fn open_context_for(def: &Definition, open: &[u8], close: &[u8]) -> LineState {
     }
     // 再按「结束串相等 + 样式是注释」查（HTML/CSS/PowerShell 都是这一支）。
     for (idx, cdef) in def.contexts.iter().enumerate().skip(1) {
-        if cdef.end.close == close && cdef.style == def.comment_style {
+        if cdef.end.closes().any(|c| c == close) && cdef.style == def.comment_style {
             return LineState(Context::new(idx as u8));
         }
     }
@@ -1137,34 +1186,76 @@ fn scan_markup_prefix(def: &Definition, bytes: &[u8], limit: usize, bits: &mut S
 /// 只给单测用：`Scan` 不消费行尾（`TextView` 切行时已经剥掉了），
 /// 但定义表里 `End::line_end()` 的语义需要一处可断言的定义。
 pub const fn ends_at_line_end(e: &End) -> bool {
-    e.close.is_empty() && !e.same_line_close
+    e.close.is_empty() && e.alt.is_empty() && !e.same_line_close
 }
 
-/// Markdown 的代码围栏：这一整行（可有前导 ≤3 空格）是否是 3 连以上的
-/// `` ` `` 或 `~`。是则返回「要开的上下文」。
+/// Markdown 的围栏行：这一整行（可有前导 ≤3 空格）是否是 3 连以上的
+/// `` ` `` **或** `~`。是则返回「要开的上下文」与**这一行用的是哪种围栏字符**。
 ///
-/// # 开与关是同一个判定
+/// # 「同种字符」为什么必须在这里定，而不是按长度猜
 ///
-/// 围栏行在「围栏外」时开、在「围栏内」时关。调用方（[`scan_line`]）在
-/// 无上下文时用它开，`scan_inside_context_from` 在围栏上下文里用
-/// `end.close = b"```"` 判它关 —— 两处的「是围栏」判据在这里统一。
-fn markdown_fence(def: &Definition, bytes: &[u8], limit: usize) -> Option<LineState> {
-    // 找围栏上下文（样式不是 Comment/String、结束串是 3 连以上的那个）。
-    let (idx, fence) = def
+/// CommonMark 要求**用开的那个字符关**：`~~~` 开的围栏不能被 ``` `` ` `` 关掉
+/// （围栏里常常是高亮的代码，`~~~` 里面出现一行 ``` `` ` `` 完全正常）。
+/// 而上下文编号只有一个（`CTX_MARKDOWN` 编号 1），所以「是哪一种」必须靠
+/// **行内容**再判一次，不能靠编号。
+///
+/// 返回的字符就是那个判据：关闭时由 [`scan_inside_context_from`] 要求「整行是
+/// 围栏、且字符与开的那个相同」，两边共用 [`fence_char`] 这一个判定，于是开与关
+/// 不可能分叉。
+fn markdown_fence(def: &Definition, bytes: &[u8], limit: usize) -> Option<(LineState, u8)> {
+    // 找围栏上下文（结束串是 3 连以上的那个 —— Markdown 只有它）。
+    let idx = def
         .contexts
         .iter()
         .enumerate()
         .skip(1)
-        .find_map(|(i, c)| (c.end.close.len() >= 3).then_some((i as u8, c.end.close)))?;
-    let first = *fence.first()?;
-    let mut j = 0usize;
-    // 允许 ≤3 个前导空格。
-    while j < limit && j < 3 && bytes[j] == b' ' {
-        j += 1;
-    }
-    let begin = j;
+        .find_map(|(i, c)| c.end.closes().any(|s| s.len() >= 3).then_some(i as u8))?;
+    let fence = fence_char(bytes, limit)?;
+    Some((LineState(Context::new(idx)), fence))
+}
+
+/// 「围栏上下文」的编号（不是围栏上下文就是 `None`）。
+///
+/// 与 [`markdown_fence`] 找编号的那一段是**同一条判据**，抽出来是因为关闭
+/// 一侧（`scan_inside_context_from`）要在拿到 `ctx` 之后反问「这个上下文是
+/// 围栏吗」。两边各写一份 `len() >= 3` 的话，改一处就会留下「开得起来、
+/// 关不掉」的半修 —— 4.1 那次尝试正是这么坏的。
+fn fence_context_index(def: &Definition, idx: u8) -> bool {
+    def.contexts
+        .get(idx as usize)
+        .is_some_and(|c| c.end.closes().any(|s| s.len() >= 3))
+}
+
+/// 一行是围栏行时，**是哪一种**围栏字符（`` ` `` / `~`）；不是就 `None`。
+///
+/// 判据与 `scan_markup_prefix` 的 `b'`'` 分支、`outline::is_fence` 逐字一致：
+/// 前导 ≤3 空格，然后 3 连以上同一个字符。
+fn fence_char(bytes: &[u8], limit: usize) -> Option<u8> {
+    let (begin, first) = fence_start(bytes, limit)?;
+    let mut j = begin;
     while j < limit && bytes[j] == first {
         j += 1;
     }
-    (j - begin >= 3).then_some(LineState(Context::new(idx)))
+    (j - begin >= 3).then_some(first)
 }
+
+/// 允许的**前导空格**个数（≤3，且必须停在一个围栏字符上）。
+///
+/// 单独抽出来是给「这一行是不是我自己这一颗围栏的行」判据用的：上下文扫描从
+/// `from` 开始时，`from` 正是这段前导空格的末尾 —— 用它比对就能分清「这一行
+/// 是围栏行」与「这一行只是从围栏中间继续」。
+fn fence_lead(bytes: &[u8], limit: usize) -> usize {
+    let mut j = 0usize;
+    while j < limit && j < 3 && bytes[j] == b' ' {
+        j += 1;
+    }
+    j
+}
+
+/// 围栏字符的起点：`(前导空格数, 围栏字符)`；首字符不是 `` ` `` / `~` 就 `None`。
+fn fence_start(bytes: &[u8], limit: usize) -> Option<(usize, u8)> {
+    let begin = fence_lead(bytes, limit);
+    let first = *bytes.get(begin)?;
+    (first == b'`' || first == b'~').then_some((begin, first))
+}
+

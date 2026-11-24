@@ -568,9 +568,30 @@ impl Emphasis {
 /// **是否可嵌套**（只有 Rust 的块注释是 `true`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct End {
-    /// 结束串（ASCII；空 = 不结束，用于「到行尾自动结束」的上下文，例如
+    /// 主结束串（ASCII；空 = 不结束，用于「到行尾自动结束」的上下文，例如
     /// Shell 的续行 `\`）。
+    ///
+    /// 它仍然是一个**平铺字段**而不是「`closes` 数组的第 0 项」，唯一的理由是
+    /// 侵入最小：20 多处 `End::new(...)` 调用点、`scan.rs` 里每一处找结束串的
+    /// 代码、以及 `tests.rs` 的 4 处自检都还在读它，语义逐字节不变。多出来的
+    /// 可选结束串放在 [`Self::alt`] 里 —— 两者合起来才是完整的结束串集合，
+    /// 请用 [`Self::closes`] 取，而不是只读这个字段。
     pub close: &'static [u8],
+    /// **另外**还能结束这个上下文的串（没有就是空表）。
+    ///
+    /// # 它为什么必须存在（一个真实的跨模块分叉）
+    ///
+    /// Markdown 的围栏在 CommonMark 里是 `` ``` `` **或** `~~~`，而 `End` 原本
+    /// 只装一个串，于是 `markdown_fence` 只能拿 `` ``` `` 去比 —— `~~~` 打不开
+    /// 围栏，围栏里的 `# x` 被涂成标题色，而大纲层（`shell::outline`）按
+    /// CommonMark 认为它不是标题。同一份文件两处判据不一致。
+    ///
+    /// # 为什么不是 `closes: &'static [&'static [u8]]`
+    ///
+    /// 那样每个调用点都要把 `b" */ "` 包成 `&[b"*/"]`，20 多处的**行为**一个
+    /// 字节都不会变却全都要改，而「改调用点」正是这个 bug 修复最不需要的风险。
+    /// 加一个字段、默认空表，等于让全部老调用点保持字面不变。
+    pub alt: &'static [&'static [u8]],
     /// 遇到 `open` 时**加深**一层而不是无操作（Rust 的 `/* /* */` 靠它）。
     pub nesting: bool,
     /// **同一行内**也扫描结束串。
@@ -585,6 +606,21 @@ impl End {
     pub const fn new(close: &'static [u8]) -> Self {
         Self {
             close,
+            alt: &[],
+            nesting: false,
+            same_line_close: true,
+        }
+    }
+
+    /// 「跨行、遇到 `close` **或** `alt` 里任意一个就结束」。
+    ///
+    /// 顺序有语义：扫描器取「最早出现」的那个，同位置时取表里靠前的那个
+    /// （Markdown 的 `` ``` `` / `~~~` 同长，顺序只影响「`~~~` 行里的 ``` ``
+    /// 算不算数」这类边界，而围栏行是整行判定，不受影响）。
+    pub const fn either(close: &'static [u8], alt: &'static [&'static [u8]]) -> Self {
+        Self {
+            close,
+            alt,
             nesting: false,
             same_line_close: true,
         }
@@ -594,6 +630,7 @@ impl End {
     pub const fn nested(close: &'static [u8]) -> Self {
         Self {
             close,
+            alt: &[],
             nesting: true,
             same_line_close: true,
         }
@@ -603,9 +640,42 @@ impl End {
     pub const fn line_end() -> Self {
         Self {
             close: b"",
+            alt: &[],
             nesting: false,
             same_line_close: false,
         }
+    }
+
+    /// 一个从 `i` 处开始的结束串吗（返回它的长度）。
+    ///
+    /// # 为什么「首字节先比」是这条路径上唯一的性能决定
+    ///
+    /// 上下文内的扫描**每行**都要问这个（`End::nested(b"*/")` 的 Rust 注释、
+    /// HTML 的 `-->`、Python 的三引号全走它）。绝大多数行的首字节连 `alt`
+    /// 都匹配不上，于是「首字节不等就跳到下一个候选」把多候选的代价压到
+    /// 「一次比较」；只有真的撞上才做 `starts_with`。
+    ///
+    /// 返回长度而不是 `bool`：调用方要 `pos += len`，让长度在**一处**算。
+    #[inline]
+    pub fn matches_at(&self, bytes: &[u8], i: usize, limit: usize) -> Option<usize> {
+        let rest = bytes.get(i..limit)?;
+        let hit = |s: &&'static [u8]| -> Option<usize> {
+            (!s.is_empty() && rest.starts_with(s)).then_some(s.len())
+        };
+        if let Some(n) = hit(&self.close) {
+            return Some(n);
+        }
+        self.alt.iter().find_map(hit)
+    }
+
+    /// 完整的结束串集合（`close` 在前，`alt` 在后）。
+    ///
+    /// 只给「要遍历全部结束串」的调用点用（定义表自检、围栏判定）；热路径
+    /// 请直接用 [`Self::matches_at`]，它不会为这个迭代器分配任何东西。
+    pub fn closes(&self) -> impl Iterator<Item = &'static [u8]> + '_ {
+        std::iter::once(self.close)
+            .chain(self.alt.iter().copied())
+            .filter(|s| !s.is_empty())
     }
 }
 

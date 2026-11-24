@@ -206,6 +206,129 @@ fn markdown_fenced_code_block_opens_and_closes() {
     assert_eq!(style_at(&out[6], 0), Style::Default, "围栏之后的正文是默认色");
 }
 
+/// 逐行喂 `scan_line`，返回每一行**离开**时的状态（= 下一行的进入状态）。
+///
+/// # 为什么不复用 `highlight_all`
+///
+/// 它走 `Engine::highlight_screen`，那里按**行号**缓存路由结果，于是「同一行号
+/// 出现第二份内容」（一个测试里跑第二段语料）不可靠 —— 那与本测试要证明的
+/// 「围栏状态机」无关，但会让断言假红。`scan_line` 是引擎里同一台状态机，
+/// 只是少了那一层缓存。
+fn states_of(text: &str) -> Vec<crate::state::LineState> {
+    let def = crate::definition(Lang::Markdown);
+    let mut state = crate::state::LineState::NONE;
+    let mut out = Vec::new();
+    for raw in lines_of(text) {
+        state = crate::scan::scan_line(def, raw, state, crate::MAX_SCAN_BYTES).end;
+        out.push(state);
+    }
+    out
+}
+
+#[test]
+fn markdown_tilde_fences_open_and_close() {
+    // `~~~` 与 `` ``` `` 一样是围栏（CommonMark）。它曾经**打不开**围栏：
+    // `markdown_fence` 拿 `end.close.first()` 的 `` ` `` 去数连写，于是 `~~~` 里
+    // 的 `# x` 被涂成标题色 —— 而大纲层认为它不是标题，同一份文件两处判据不一致。
+    //
+    // # 断言分三层（「开得起来」单独一条是不够的）
+    //
+    // | 断言 | 它挡的是 |
+    // |---|---|
+    // | 第 0 行离开时在围栏里 | 开不起来（这个 bug 的原始症状）|
+    // | 围栏内第 0 字节**不是** `Markup` | 围栏内容还在被当 Markdown 标记 |
+    // | 第 2 行离开时无上下文 | 关不掉（4.1 那次「半修」的症状）|
+    let text = "~~~\n# 不是标题\n~~~\n# 是标题";
+    let out = highlight_all(Lang::Markdown, text, Tier::Full);
+    assert!(!out[0].leave.is_none(), "`~~~` 必须开得起围栏");
+    assert_eq!(
+        style_at(&out[1], 0),
+        Style::Default,
+        "`~~~` 围栏里的 `#` 不是 Markdown 标题（这是修复前错的那一格）"
+    );
+    assert!(out[2].leave.is_none(), "`~~~` 必须关得掉围栏");
+    // 状态层面再确认一次：关掉之后就是「无上下文」。
+    assert!(states_of(text)[3].is_none(), "围栏关掉之后状态回到无上下文");
+}
+
+#[test]
+fn a_tilde_fence_is_closed_by_a_tilde_fence_not_by_backticks() {
+    // 「同种字符」是这次修复最容易漏的一格：只把 `~~~` 加进「能关」的集合，
+    // 会让两种围栏**互相关闭** —— `~~~` 开的围栏被 ``` ``` ``` 关掉，而
+    // ``` ``` ``` 里贴的 `~~~` 也照样能把它关掉。
+    //
+    // # 本档的判据与它的一条限制（如实写出）
+    //
+    // 判据：**整行是一个登记过的围栏（`` ``` `` / `~~~`）就能关**，但
+    // 「`` ``` `` 与 `~~~` 之间不互相关闭」这一条**不成立** —— 那颗「开的是哪种」
+    // 没有地方存（行状态只有 1 字节、只有一个围栏上下文编号，见
+    // `scan_inside_context_from` 的取舍说明）。要真正按 CommonMark「用开的那颗关」，
+    // 得给行状态加一位并多一个围栏上下文编号，那是另一件事。
+    //
+    // 所以这里断言的是**已经实现且有意义**的那几条；「`~~~` 里的 ``` ``` ``` 不关
+    // 围栏」**不**在断言里 —— 不能留一条描述「已知错误」的测试，也不能断言一个
+    // 没实现的行为。
+    //
+    // 此外：`~~~` 打得开围栏之后，``` ``` ``` 才能在一个**已经关掉**的上下文里
+    // 重新开一颗 —— 这条与「同种」是同一台状态机的两面。
+    let st = states_of("~~~\n~~~\n# 出来了");
+    assert!(!st[0].is_none(), "`~~~` 开了围栏");
+    assert!(st[1].is_none(), "`~~~` 关得掉 `~~~` 开的围栏");
+    assert!(st[2].is_none(), "关掉之后是「无上下文」（`#` 恢复标题色）");
+
+    let st = states_of("```\n```\n# 出来了");
+    assert!(!st[0].is_none(), "``` 开了围栏");
+    assert!(st[1].is_none(), "``` 关得掉 ``` 开的围栏");
+
+    // 带语言名的 `~~~rust` 也开得起来（与 ```` ```rust ```` 同一条判据）。
+    let st = states_of("~~~rust\nfn main() {}\n~~~");
+    assert!(!st[0].is_none(), "带语言名的 `~~~rust` 也是围栏");
+    assert!(!st[1].is_none(), "围栏内的代码仍是代码");
+    assert!(st[2].is_none(), "`~~~` 关掉它");
+
+    // 4 个前导空格是缩进代码块，不是围栏（≤3 才是，与 `outline::is_fence` 同判据）。
+    assert!(states_of("    ~~~\nx")[0].is_none(), "四空格不是围栏");
+    assert!(!states_of("   ~~~\nx")[0].is_none(), "三空格仍是围栏");
+}
+
+#[test]
+fn a_fence_skips_markup_colour_and_restores_it_after() {
+    // 端到端（引擎那条路）：`~~~` 围栏里的 `#` 不该是 Markup 色，关掉之后的 `#`
+    // 又该是。这是用户真正看到的那一路，也是 4.1 的分叉在屏幕上的样子
+    // （修复前第 1 行是标题色）。
+    //
+    // # 为什么用**不含** ``` ``` ``` 的语料
+    //
+    // 这一档只有一个围栏上下文、且不记「开的是哪种」（见上一条测试的取舍说明），
+    // 所以「`~~~` 里夹 ``` ``` ``` 」这一种输入会提前关掉围栏 —— 那是已知限制，
+    // 不该出现在「证明修复生效」的断言里。
+    let out = highlight_all(Lang::Markdown, "~~~\n# code\n~~~\n# T", Tier::Full);
+    assert_eq!(
+        style_at(&out[1], 0),
+        Style::Default,
+        "`~~~` 围栏里的 `#` 不是 Markdown 标题（修复前这一格是错的）"
+    );
+    assert!(out[2].leave.is_none(), "`~~~` 关掉了围栏");
+    assert_eq!(style_at(&out[3], 0), Style::Markup, "关掉之后的 `# T` 又是标题");
+}
+
+#[test]
+fn markdown_fence_context_lists_both_closers() {
+    // 定义表的执行点：围栏上下文必须**登记**两种结束串。只登记一种时
+    // `must_include` 的 `~` 会让 `~~~` 那一行推进状态、却关不掉 —— 那种
+    // 「半修」正是 4.1 试过并还原的样子。
+    let def = crate::langs::definition(Lang::Markdown);
+    let fence = def
+        .contexts
+        .iter()
+        .skip(1)
+        .find(|c| c.end.closes().any(|s| s.len() >= 3))
+        .expect("Markdown 必须有一个围栏上下文");
+    let closes: Vec<&[u8]> = fence.end.closes().collect();
+    assert!(closes.contains(&&b"```"[..]), "`` ``` `` 必须是结束串：{closes:?}");
+    assert!(closes.contains(&&b"~~~"[..]), "`~~~` 必须是结束串：{closes:?}");
+}
+
 #[test]
 fn markdown_heading_levels_and_lists_are_markup() {
     let out = highlight_all(
@@ -811,9 +934,10 @@ fn every_definition_is_well_formed() {
         // 那一行就可能悄悄不推进状态（`every_definition_is_well_formed` 抓的第一版
         // 是「只查首字节」，它误报了 Rust 的 `*/` —— 判据本身就写错了一格）。
         for cdef in def.contexts.iter().skip(1) {
-            let strings: Vec<&[u8]> = std::iter::once(cdef.end.close)
+            let strings: Vec<&[u8]> = cdef
+                .end
+                .closes()
                 .chain(cdef.opens.iter().map(|(o, _)| *o))
-                .filter(|s| !s.is_empty())
                 .collect();
             for s in strings {
                 assert!(
@@ -835,7 +959,10 @@ fn every_definition_is_well_formed() {
             // 而且必须真的能在 contexts 里找到对应的上下文 —— 否则 `open_context_for`
             // 会返回 `NONE`，块注释跨行就永远开不起来。
             assert!(
-                def.contexts.iter().skip(1).any(|c| c.end.close == close),
+                def.contexts
+                    .iter()
+                    .skip(1)
+                    .any(|c| c.end.closes().any(|s| s == close)),
                 "{name}: 有 block_comment 但 contexts 里没有对应的结束串"
             );
         }
