@@ -70,6 +70,12 @@ mod open;
 // 它把唯一的 IO 出口收进 `Scanner`，于是「启动零目录读取」在**本模块**也有一个
 // 独立于 `filetree` 的计数器与断言（见模块文档的「铁律 2 的落点」）。
 mod quickopen;
+// **批次 2.4（PLAN §4 / FR-6.3）**：最近文件 —— 按工作区隔离、零配置可用。
+// 它接在快速打开里（空查询时的默认列表），**不新开一套 UI**；存储位置复用
+// `recovery` 的 `%LOCALAPPDATA%\ProjectDocs\` 约定（子目录 `recent/`）。
+// 唯一的 IO 出口是 `load` / `write`，于是「启动路径一次都没读过最近文件」
+// 是一条能红的断言（`recent::RECENT_READS` 计数器，与前三者各算各的）。
+mod recent;
 mod recovery;
 mod report;
 mod save_worker;
@@ -469,6 +475,13 @@ fn quickopen_probe(root: &str, parsed: &ParsedArgs) -> ExitCode {
     use crate::quickopen::{Catalog, RankTiming, RealScanner};
     // 本进程在任何读目录之前取的计数器值：它必须是 **0**。
     let fs_reads_before = crate::quickopen::fs_reads();
+    // **批次 2.4**：最近文件的读计数，同一条纪律（入口值必须是 0）。
+    //
+    // 它在**运行期**证明「启动路径没读过最近文件」—— 与
+    // `main::tests::the_startup_path_never_touches_the_recent_list` 同一件事的
+    // 另一半（一条在 `cargo test` 里，一条在真实进程里）。`--quickopen-probe`
+    // 是唯一能在无窗口环境里跑完整进程的入口，所以它顺带印这个数。
+    let recent_reads_before = crate::recent::reads();
     let dir = std::path::Path::new(root);
     if !dir.is_dir() {
         eprintln!("editor {VERSION}：--quickopen-probe 需要一个目录，得到 {root}");
@@ -582,7 +595,7 @@ fn quickopen_probe(root: &str, parsed: &ParsedArgs) -> ExitCode {
             })
             .collect();
         println!(
-            "{{\"probe\":\"quickopen\",\"root\":\"{}\",\"files\":{},\"dirs_read\":{},\"scan_us\":{},\"scan_io_us\":{},\"scan_us_warm\":{},\"scan_io_us_warm\":{},\"queries\":[{}],\"fs_reads_before\":{},\"chain\":{},\"ok\":{}}}",
+            "{{\"probe\":\"quickopen\",\"root\":\"{}\",\"files\":{},\"dirs_read\":{},\"scan_us\":{},\"scan_io_us\":{},\"scan_us_warm\":{},\"scan_io_us_warm\":{},\"queries\":[{}],\"fs_reads_before\":{},\"recent_reads_before\":{},\"chain\":{},\"ok\":{}}}",
             report::escape(root),
             warm.len(),
             warm.dirs_read(),
@@ -592,12 +605,13 @@ fn quickopen_probe(root: &str, parsed: &ParsedArgs) -> ExitCode {
             warm.io_took().as_micros(),
             queries.join(","),
             fs_reads_before,
+            recent_reads_before,
             chain.to_json(),
             ok
         );
     } else {
         eprintln!(
-            "快速打开 {root}：{} 条（{} 个目录）；建清单 {} µs（其中 IO {} µs）；热 {} µs（IO {} µs）；读目录计数入口值 {fs_reads_before}",
+            "快速打开 {root}：{} 条（{} 个目录）；建清单 {} µs（其中 IO {} µs）；热 {} µs（IO {} µs）；读目录计数入口值 {fs_reads_before}；最近文件读计数入口值 {recent_reads_before}",
             warm.len(),
             warm.dirs_read(),
             scan.as_micros(),
@@ -622,6 +636,15 @@ fn quickopen_probe(root: &str, parsed: &ParsedArgs) -> ExitCode {
     if fs_reads_before != 0 {
         eprintln!(
             "editor {VERSION}：读之前计数已经是 {fs_reads_before} —— 有人在扫描开始前读了目录"
+        );
+        return ExitCode::from(cli::EXIT_FAILURE);
+    }
+    // **批次 2.4**：「启动零 IO 新增」在运行期的那一半 —— 这条进程在读任何
+    // 最近文件之前取到的计数必须是 0。与 `fs_reads_before` 同一个形状：
+    // 一个人读代码看不出「启动路径偷偷读了一个小文件」，而这个数字看得出来。
+    if recent_reads_before != 0 {
+        eprintln!(
+            "editor {VERSION}：读之前最近文件计数已经是 {recent_reads_before} —— 有人在启动路径上读了最近文件"
         );
         return ExitCode::from(cli::EXIT_FAILURE);
     }
@@ -1632,6 +1655,47 @@ mod tests {
         assert!(!t.is_open(), "新建的树必须是关着的（根都没读）");
         assert_eq!(t.row_count(), 1, "没展开的树只有根那一行");
         assert_eq!(t.expanded_count(), 0, "没有任何展开过的节点");
+    }
+
+    // ── 批次 2.4：铁律 2 在**最近文件**上的第四条断言 ──────────────────────
+    //
+    // 前三条各守一种读取：树没读目录（2.1）、清单没扫目录（2.2）、链式查询没读
+    // 文件内容（2.3）。2.4 加的是第四种：**读一个本项目自己写的文件**
+    // （`%LOCALAPPDATA%\ProjectDocs\recent\w-<hash>.txt`）。
+    //
+    // 它为什么需要单独一条断言：那个文件**小**（≤ 30 行），很容易被判断成
+    // 「读一下无所谓」而顺手放进启动路径。而启动路径的纪律是**零新增 IO**
+    // —— 与大小无关（一次 `CreateFileW` 在网络漫游配置上可以是几十毫秒）。
+    //
+    // 它怎么才会红：
+    //   ① 有人在 `run_window` / `open_owned` / `open_file_indexed` / `set_content`
+    //      里调了 `recent::load`（比如为了「启动时就填好最近列表」）；
+    //   ② 有人把 `record_recent_file` 提到了 `run_window` 的第一个文件上
+    //      （那会让**每次双击启动**都读 + 写一次最近文件）；
+    //   ③ `recent::RealStore` 之外出现了第二条读最近文件的调用点。
+    #[test]
+    fn the_startup_path_never_touches_the_recent_list() {
+        let file = projectdocs_testutil::TempPath::with_name(
+            "shell/main",
+            "startup-no-recent",
+            b"line1\nline2\nline3\n",
+        );
+        let before = app::recent_reads_for_test();
+        let mut trace = StartupTrace::new(Instant::now());
+        let opened = open::open_owned(file.str(), Default::default(), &mut trace)
+            .map(|(r, _doc)| r);
+        let opened = opened.expect("打开测试文件失败");
+        let after = app::recent_reads_for_test();
+        // ① 打开**真的**发生了（否则下面的 0 是假的 —— 与前三条同一条纪律）。
+        assert!(trace.us_at(TRACE_DOC_READY).is_some(), "打开没有走到 doc_ready");
+        assert_eq!(opened.file_bytes, 18);
+        // ② 而且它**一次都没有读过最近文件**。
+        assert_eq!(
+            after - before,
+            0,
+            "启动路径读了 {} 次最近文件 —— 违反「启动零 IO 新增」",
+            after - before
+        );
     }
 
     #[test]

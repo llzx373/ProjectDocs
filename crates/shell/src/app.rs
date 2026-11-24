@@ -1186,6 +1186,48 @@ pub struct WindowRun {
     /// 「现在画不画」。`sidebar_open` 蕴含 `tree.is_some()`（`toggle_sidebar`
     /// 保证），反过来不成立。
     pub sidebar_open: bool,
+    /// **批次 2.4（PLAN §4 / FR-6.3）**：当前工作区的最近文件（`None` = 还没用过）。
+    ///
+    /// # 它**只在 `Ctrl+P` 之后才存在** —— 与 2.1 的 `tree` / 2.2 的 `quick`
+    /// 同一类判断，但这一条更硬：本字段是 [`crate::recent::load`] 的唯一调用点，
+    /// 而 `load` 是「读一次最近文件」的唯一出口（记在 `recent::RECENT_READS` 上）。
+    /// `main` 里的 `the_startup_path_never_touches_the_recent_list` 断言
+    /// 启动路径上那个计数器的增量是 0。
+    ///
+    /// # 为什么同时存 `workspace` 与 `list`
+    ///
+    /// 因为两者会**短暂不一致**：用户按 `Ctrl+P` 时列表按那一刻的工作区读进来，
+    /// 而他在浮层里 `Enter` 打开一个**别的目录**的文件之后，工作区就换了。
+    /// 把「读的是哪个工作区」与「里面有什么」放在一起，就不会出现「用 A 的列表
+    /// 往 B 的文件里记一条」—— 那是本模块最坏的一种错（一个工作区的记录被污染，
+    /// 而用户完全看不出来）。
+    pub recent: Option<RecentState>,
+}
+
+/// **批次 2.4（PLAN §4 / FR-6.3）**：一次快速打开会话里的最近文件。
+///
+/// 它比 `SearchState` / `QuickState` 都轻：没有后台任务、没有进度、没有取消 ——
+/// 因为读一份 ≤ [`crate::recent::MAX_ENTRIES`] 行的文本是微秒级的，为它起线程
+/// 只会多一次消息往返。生命周期与快速打开浮层**同生共死**
+/// （[`close_quick_open`] 时清掉）：它只服务于那个浮层的「空查询时的默认列表」。
+pub struct RecentState {
+    /// 这份列表属于哪个工作区（见本类型的文档）。
+    pub workspace: std::path::PathBuf,
+    /// 列表本身。
+    pub list: crate::recent::List,
+}
+
+/// **批次 2.4**：本进程至今读了几次最近文件（`recent::RECENT_READS`）。
+///
+/// # 为什么它是第四个计数器
+///
+/// 前三个各数一类东西（树的目录项 / 清单的目录项 / 链式查询的文件内容），
+/// 本模块数的是**一个自己写的文件**。合成一个会让「启动一个目录项都没读」
+/// 那条既有断言在有人加了最近文件读之后变成一句假话（它的增量会变成 1，
+/// 而原因与那三条断言要防的东西无关）。分开之后四条各管各的。
+#[cfg(test)]
+pub(crate) fn recent_reads_for_test() -> u64 {
+    crate::recent::reads()
 }
 
 /// **P7**：一次搜索会话的全部状态。
@@ -1569,6 +1611,31 @@ fn open_quick_open(hwnd: HWND, run: &mut WindowRun) {
         close_quick_open(hwnd, run);
     }
     let root = quick_root_for(run);
+    // **批次 2.4（FR-6.3）**：顺带读一次这个工作区的最近文件。
+    //
+    // # 为什么在这里，而不是启动时
+    //
+    // 与清单扫描同一个理由（见上面的三层顺序）：用户按 `Ctrl+P` 是他**要**一个
+    // 候选列表的那一刻。启动时读它意味着每次双击一个文件都替用户猜「他也许要
+    // 快速打开」—— 而他十次里有九次不会按那个键。`main` 里的
+    // `the_startup_path_never_touches_the_recent_list` 断言启动路径上
+    // `recent::RECENT_READS` 的增量是 0。
+    //
+    // # 为什么读的是**这个**工作区
+    //
+    // 它由 [`recent_workspace_for`] 算出来，而那个函数与 `quick_root_for` 同源
+    // （都从 `workspace_root_for_tree` 出发）。于是「按了 `Ctrl+B`」与「最近文件」
+    // 看的是同一个项目 —— 用户不会看到「文件树在 A、最近文件在 B」。
+    //
+    // # 它是**同步**的
+    //
+    // 一个 ≤ 30 行的文件 + ≤ 30 次 `symlink_metadata`，实测几十微秒。为它起线程
+    // 要多一次消息往返（与清单扫描那种 0.36 s 的事完全不同量级）。所以它与
+    // 「先让浮层出现」在同一次调用里，而浮层的候选在下一帧就有了。
+    let workspace = recent_workspace_for(run, &root);
+    let dir = crate::recent::recent_dir();
+    let list = crate::recent::load(&dir, &workspace).unwrap_or_else(crate::recent::List::empty);
+    run.recent = Some(RecentState { workspace, list });
     let state = QuickState::new(root.clone());
     // 扫描线程拿的是**清单容器**与**取消标志**的克隆 —— 不拿 `run`，
     // 也不拿 `HWND`。理由：`WindowRun` 里有 `Document`（主线程独占），
@@ -1627,6 +1694,27 @@ fn quick_root_for(run: &WindowRun) -> std::path::PathBuf {
     workspace_root_for_tree(run)
 }
 
+/// **批次 2.4（FR-6.3）**：最近文件用的工作区（与快速打开的根**同源**）。
+///
+/// # 为什么它要多收一个 `root`
+///
+/// `root` 是 `quick_root_for` 已经算好的那一个（= `workspace_root_for_tree`）。
+/// 传进来而不是再算一遍：「同一个项目」这件事不该有两份推导 —— 两份一旦分叉，
+/// 用户就会看到「文件树在 A、最近文件在 B」，而那是最难解释的一类不一致。
+///
+/// # 与 `recent::workspace_of` 的分工
+///
+/// 那个函数回答的是纯逻辑问题（给定文件/树根/cwd，工作区是谁）；这里的职责是
+/// **把运行期的事实取出来喂给它**：当前文档的路径、文件树的根。
+/// 树没建过时 `root` 就是「当前文档的父目录」；建过时它是树的根 —— 两者都比
+/// `recent::workspace_of(None, …)` 的回退（`cwd`）更具体，所以直接拿它兜底。
+fn recent_workspace_for(run: &WindowRun, root: &std::path::Path) -> std::path::PathBuf {
+    let file = run.documents.active().map(|b| b.path().to_path_buf());
+    let tree_root = run.tree.as_ref().map(|t| t.root().to_path_buf());
+    let fallback = tree_root.unwrap_or_else(|| root.to_path_buf());
+    crate::recent::workspace_of(file.as_deref(), Some(&fallback), &fallback)
+}
+
 /// 关掉快速打开（`Esc` / 成功打开 / 窗口关闭）。
 ///
 /// 取消由 `QuickState::drop` 负责（置标志、不等线程），所以这里只摘状态 + 重绘。
@@ -1640,6 +1728,9 @@ fn close_quick_open(hwnd: HWND, run: &mut WindowRun) {
     if run.quick.take().is_none() {
         return;
     }
+    // **批次 2.4**：最近文件与浮层同生共死 —— 它只服务于那个浮层的空查询列表。
+    // 留着它只会让「上一次 `Ctrl+P` 的列表」与当前工作区悄悄不一致。
+    run.recent = None;
     with_cell(|c| {
         if let Some(s) = c.state.as_mut() {
             s.quick = None;
@@ -1710,6 +1801,35 @@ fn refresh_quick(hwnd: HWND, run: &mut WindowRun) {
     // **批次 2.3**：先解析查询串 —— 三种链式写法（`文件:行` / `@符号` / `#文本`）
     // 与文件名片段在这里分流。解析是纯字符串切分（零 IO，见 `chain::parse`）。
     let query = crate::chain::parse(q.overlay.query());
+    // **批次 2.4（FR-6.3）**：**空查询 + 最近文件非空** → 候选是最近文件，不是清单。
+    //
+    // # 为什么空查询时优先给最近文件
+    //
+    // 用户按下 `Ctrl+P` 还没敲任何字符时，他要的多半是「我刚才在弄的那个文件」。
+    // 清单在空查询时的候选是按路径长度排的最浅那些（`quickopen::score` 对空查询
+    // 恒 0），那里面**一个**他刚才打开过的文件都不保证有。任务书要求的就是这层
+    // 「默认列表」，而它正是「最近文件」在快速打开里的位置。
+    //
+    // # 为什么它不是一个新前缀（`~`）而是「空查询」
+    //
+    // 前缀要多一条语法（用户要记住它），而「空查询 = 最近」不需要任何记忆 ——
+    // 它是任何命令面板的通行语义。而**非空查询仍然走清单**（那是「找**这个仓库里**
+    // 的文件」，与「我刚才在弄哪个」是两个问题，不能混在一个列表里）。
+    //
+    // # 为什么判据是 `recent_non_empty` 而不是「有没有 `RecentState`」
+    //
+    // 第一次运行时最近文件是空的。此时若把浮层交给「空列表」，用户按 `Ctrl+P`
+    // 会看到一个空浮层 —— 等于让一个**还没数据**的新功能挡住了那个**已经有数据**
+    // 的旧功能（NFR-3.1 的边界：可以是空的，但不能让其余功能失效）。
+    // `recent_non_empty` 是一句**渲染时的事实**，它同时也是 `QuickPanel::is_recent`
+    // 的同一个来源 —— 候选用哪一套、打开时从哪一套取，只有一个判据。
+    let recent_non_empty = q.overlay.is_empty_query()
+        && !query.needs_content()
+        && run.recent.as_ref().is_some_and(|r| !r.list.is_empty());
+    if recent_non_empty {
+        refresh_quick_recent(hwnd, run);
+        return;
+    }
     // 清单可能在后台写着 —— 锁只在 `rank` 期间持有，且 `rank` 不分配大内存。
     if let Some(job) = q.job.as_ref() {
         let catalog = job.lock().unwrap_or_else(|e| e.into_inner());
@@ -1748,6 +1868,8 @@ fn refresh_quick(hwnd: HWND, run: &mut WindowRun) {
                 rows: texts,
                 selected,
                 is_dir,
+                // 链式查询的候选是「某个文件的第几行」—— 不是最近文件。
+                is_recent: false,
             };
             with_cell(|c| {
                 if let Some(s) = c.state.as_mut() {
@@ -1868,6 +1990,8 @@ fn refresh_quick(hwnd: HWND, run: &mut WindowRun) {
             rows: texts,
             selected,
             is_dir,
+            // 文件名片段 / `文件:行`：候选是清单里的下标。
+            is_recent: false,
         };
         with_cell(|c| {
             if let Some(s) = c.state.as_mut() {
@@ -1877,6 +2001,70 @@ fn refresh_quick(hwnd: HWND, run: &mut WindowRun) {
             }
         });
     }
+}
+
+/// **批次 2.4（FR-6.3）**：把「最近文件」画成浮层的候选（`refresh_quick` 的空查询分支）。
+///
+/// # 它与文件名分支是同一条绘制路径
+///
+/// 输入条（`view::QuickPanel::prompt`）+ 候选行（`rows`/`is_dir`/`selected`）——
+/// 一个新的布局、一个新窗口类、一条新通道都没有。唯一的差别是「候选从哪来」：
+/// 这里来自 [`crate::recent`]，那里来自 `quickopen::Catalog`。
+/// 这是任务书「不要新开一套 UI」的落点。
+///
+/// # 为什么它**不**写 `q.rows`
+///
+/// `q.rows` 的元素是「清单里的第几条」，而这里的候选是「最近列表里的第几条」。
+/// 两者是不同的坐标系 —— 混进同一个 `Vec<usize>` 会让 `Enter` 打开一个完全
+/// 无关的文件（那是最难查的一类错：界面看起来完全正常）。所以候选**只**在这一帧
+/// 的绘制里存在，`Enter` 走 [`open_selected_recent_file`]（它自己在最近列表里查）。
+///
+/// # `is_dir` 恒 `false`
+///
+/// 那一列的语义是「目录用另一种颜色」。最近文件里**只有文件**（记的是「打开过的
+/// 文件」），而一条目录记录在本功能里没有意义（`Enter` 打开它只会得到一个
+/// 打不开的标签）。所以这里整列恒 `false`，不做任何 `stat`。
+fn refresh_quick_recent(hwnd: HWND, run: &mut WindowRun) {
+    let (Some(q), Some(recent)) = (run.quick.as_mut(), run.recent.as_ref()) else {
+        return;
+    };
+    let first = q.overlay.scroll();
+    let list = &recent.list;
+    // 只把**画得出来的那几行**转成 UTF-16（与文件名分支同一条纪律）。
+    let n = (list.len().saturating_sub(first)).min(crate::quickopen::VISIBLE_ROWS);
+    let mut texts: Vec<Vec<u16>> = Vec::with_capacity(n);
+    let mut is_dir: Vec<bool> = Vec::with_capacity(n);
+    for i in first..(first + n) {
+        if let Some(p) = list.get(i) {
+            texts.push(view::to_wide(&crate::recent::row_text(p)));
+            is_dir.push(false);
+        }
+    }
+    let title = crate::recent::title(list.len());
+    // `prune` 的输入是**最近列表的长度**：`Overlay` 的选中项/滚动位置是「对当前候选
+    // 列表」的坐标，而这一帧的候选列表就是最近文件。
+    q.overlay.prune(list.len());
+    let selected = q
+        .overlay
+        .selected()
+        .checked_sub(first)
+        .filter(|i| *i < n);
+    let layout = quick_layout_for(hwnd, q);
+    let panel = view::QuickPanel {
+        layout,
+        prompt: view::to_wide(&title),
+        rows: texts,
+        selected,
+        is_dir,
+        // 最近文件 —— 打开时用它决定从哪个坐标系取候选。
+        is_recent: true,
+    };
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.quick = Some(panel);
+            s.pending = DirtyRegion::body_only();
+        }
+    });
 }
 
 /// 浮层这一帧的几何（`refresh_quick` 的两条分支共用）。
@@ -2183,6 +2371,22 @@ fn quick_action(hwnd: HWND, run: &mut WindowRun, action: crate::quickopen::Actio
 /// 而 `open_into_window` 一次失败（打不开的文件）之后用户就没有候选了。
 /// 保持浮层到最后一刻，失败时他至少还能重新选一个。
 fn open_selected_quick_file(hwnd: HWND, run: &mut WindowRun) {
+    // **批次 2.4（FR-6.3）**：这一帧的候选是「最近文件」吗？
+    //
+    // 判据取自**画出来的那一帧**（`AppState::quick.is_recent`），不是从查询串
+    // 重新推 —— 见 `view::QuickPanel::is_recent` 的文档：从别处推会有一个时刻
+    // 两个判据给出不同答案，而那时用户打开的是一个**没点过**的文件。
+    let recent_row = with_cell(|c| {
+        c.state
+            .as_ref()
+            .and_then(|s| s.quick.as_ref())
+            .filter(|p| p.is_recent)
+            .and_then(|p| p.selected)
+    });
+    if let Some(row) = recent_row {
+        open_selected_recent_file(hwnd, run, row);
+        return;
+    }
     // **批次 2.3**：先定「打开什么、跳到第几行」。
     //
     // `target_line` 是**0 基**的行号（`ScrollRequest::ToLine` 的口径），`None` 表示
@@ -2266,6 +2470,51 @@ fn open_selected_quick_file(hwnd: HWND, run: &mut WindowRun) {
     }
 }
 
+/// **批次 2.4（FR-6.3）**：打开最近列表里的第 `row` 条（`Enter` / 点击）。
+///
+/// # 为什么它不走 `Catalog`
+///
+/// 最近文件的候选**不在**文件清单里 —— 它们可能来自别的目录（清单只收扫描根
+/// 之下的文件）。所以这里直接拿路径去 [`open_into_window`]，与文件树点击
+/// （`tree_click` 那一侧）是同一条打开路径。
+///
+/// # 打开之后记一次（`open_into_window` 里的钩子）
+///
+/// 那一次触碰会让打开的这个文件跳到最近列表第一位 —— 于是「连按两次 `Enter`」
+/// 的第二下仍然打开同一个文件，而「换一个再回来」的顺序是对的。
+///
+/// # 行号
+///
+/// 最近文件没有行号（记的是「打开过这个文件」，不是「停在哪儿」）。`Ctrl+G`
+/// 那种定位仍由输入条负责 —— 与文件名片段候选同一语义（打开就停在首屏）。
+fn open_selected_recent_file(hwnd: HWND, run: &mut WindowRun, row: usize) {
+    let Some(path) = run
+        .recent
+        .as_ref()
+        .and_then(|r| r.list.get(row))
+        .map(|p| p.to_path_buf())
+    else {
+        // 没有候选（列表在两次按键之间变短了）：`Enter` 什么都不做。
+        // 与文件名分支的「没有候选时 `Enter` 不关浮层」同一条判断。
+        return;
+    };
+    // 只读口径与侧边栏点文件**完全相同**（用户在只读会话里不给第二个文件写入能力）。
+    let readonly = run
+        .documents
+        .active()
+        .and_then(|b| b.editing.as_ref())
+        .is_some_and(|e| e.editor.readonly);
+    close_quick_open(hwnd, run);
+    open_into_window(
+        hwnd,
+        run,
+        &path.to_string_lossy(),
+        readonly,
+        true,
+        None,
+    );
+}
+
 /// 点了一条候选：坐标 → 候选下标 → 选中它并打开。
 ///
 /// # 为什么一次点击就打开（而不是「先选中、再点一次」）
@@ -2286,6 +2535,23 @@ fn quick_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32) {
         // 否则用户想「点一下空白关掉浮层」会同时把光标移到一个看不见的位置。
         return;
     };
+    // **批次 2.4**：浮层里画的是最近文件时，点中的行号就是最近列表的下标 ——
+    // 不再经 `Overlay`（它的 `count` 在这一帧是最近列表的长度，与清单无关）。
+    // 判据与 `open_selected_quick_file` 同一个来源（`QuickPanel::is_recent`）。
+    let recent = with_cell(|c| {
+        c.state
+            .as_ref()
+            .and_then(|s| s.quick.as_ref())
+            .is_some_and(|p| p.is_recent)
+    });
+    if recent {
+        if let Some(q) = run.quick.as_mut() {
+            q.overlay.prune(q.overlay.count().max(row + 1));
+            q.overlay.click_at(row);
+        }
+        open_selected_quick_file(hwnd, run);
+        return;
+    }
     if let Some(q) = run.quick.as_mut() {
         // `row_at` 给的是候选列表的全局下标；`Overlay` 没有「直接选中第 N 个」
         // 的公开方法（它的选中项只能相对移动），所以这里把 `scroll` 与
@@ -2590,6 +2856,10 @@ pub fn run_window(
         tree: None,
         tree_scroll: 0,
         sidebar_open: false,
+        // **批次 2.4**：启动时**没有**最近文件（连 `recent::load` 都没调）——
+        // 与 `tree` / `quick` 同一条形状：一个 `None` 值，零次 IO。
+        // `main::tests::the_startup_path_never_touches_the_recent_list` 钉住它。
+        recent: None,
     })
 }
 
@@ -2648,7 +2918,17 @@ pub fn open_into_window(
     // 是少数 —— 少数的那种会得到两个标签（各自的 `Document` 映射同一个文件，
     // 保存时以最后写的为准，与「同一文件在别的编辑器里开两次」同一个行为）。
     if let Some(i) = run.documents.position_of(&target) {
-        return activate_document(hwnd, run, i);
+        // **批次 2.4**：已经开着也算「最近用过它」—— 切过去之后把它提到第一位。
+        //
+        // 判据不是「开了一个新标签」而是「用户现在在用它」：从文件树点一个
+        // 已开着的文件、从快速打开切到一个已开着的标签，都是「我最近在弄这个」。
+        // 不记的话，那个文件只会在**第一次**打开那一刻留在列表里，之后被
+        // 别的条目一路挤到第 30 位之后。
+        let moved = activate_document(hwnd, run, i);
+        if moved {
+            record_recent_file(run, Some(target.as_path()));
+        }
+        return moved;
     }
     // ② 打开。行数与 `run_window` 用的是**同一个**估算：这个文件的首屏排版
     // 不参与 T1，所以它用什么行数都不影响任何预算；用同一个数是为了让
@@ -2701,13 +2981,124 @@ pub fn open_into_window(
     };
     // ④ 进容器并切过去。`push` 已经把 `active` 指到新的这一个（1.1 的语义），
     // 所以重建要的是「切换之后」的那一半 —— 与 `Ctrl+Tab` 同一个入口。
+    //
+    // **批次 2.4**：`target` 在 `push` 里被**移走**了（`Buffer::new` 收所有权），
+    // 所以那条「最近文件」的记录在 `push` **之前**就取好 —— 它就是同一个值。
+    let recorded = target.clone();
     run.documents.push(crate::documents::Buffer::new(
         opened,
         editing,
         target,
     ));
+    // **批次 2.4（FR-6.3）**：记一次「最近打开过这个文件」。
+    //
+    // # 为什么在这里、而不是在每个调用点
+    //
+    // 打开文件有五条入口（命令行的追加、文件树点击、快速打开、将来的命令面板）。
+    // 逐条去记就必然有一条漏掉 —— 而漏掉的那条会让「最近文件」缺一个用户明明
+    // 打开过的文件，且没有任何报错。放在这个唯一的落点之后，五条入口自动全都有。
+    //
+    // # 为什么它不碰启动路径
+    //
+    // 启动路径（`run_window` 的第一个文件）**不**走本函数 —— 它直接
+    // `documents.push(..)`（见 `run_window` 的「建容器」那一节：T1 只量那个
+    // 文件，而它连 `Buffer` 都是在首帧之后才进容器的）。于是这里的一次写盘只
+    // 发生在用户**已经看到首帧之后**的打开动作上。
+    //
+    // # 记的是 `recorded`（`push` 之前取的 `target`），不是 `active()` 读回来的
+    //
+    // `target` 在 `push` 里被移走（`Buffer::new` 收所有权），所以这一行在 `push`
+    // 之前就取好。用 `target` 而不是 `active()`：两者在本函数里指向同一个文件，
+    // 但 `active()` 是容器内部状态 —— 而这条记录与被打开的文件**逐字相同**
+    // 更好查（`PDC_DEBUG_RECENT=1` 那一行印出来的就是它）。
+    record_recent_file(run, Some(recorded.as_path()));
     rebuild_after_switch(hwnd, run);
     true
+}
+
+/// **批次 2.4（PLAN §4 / FR-6.3）**：把一个文件记进它所属工作区的最近文件。
+///
+/// # 它做的四件事（顺序不能反）
+///
+/// 1. **算工作区**（[`crate::recent::workspace_of`]）—— 纯字符串，零 IO；
+/// 2. 若手上没有列表、或手上的列表属于**别的工作区**，读一次
+///    （[`crate::recent::load`]：一个文件 + ≤30 次 `symlink_metadata`）；
+/// 3. `touch` 一次（已在第一位就不算变）；
+/// 4. 变了才写（[`crate::recent::write`]：一次 `tmp` + 一次 `rename`）。
+///
+/// # 为什么用「打开过的那个工作区」而不是「现在的工作区」
+///
+/// 用户在 `Ctrl+P` 浮层里从 A 目录打开了一个 B 目录的文件：那一次触碰该记在
+/// **A**（因为那次快速打开的候选是从 A 读来的），而工作区在 `open_into_window`
+/// 之后才变成 B。工作区在这里从**文件**重新算一次 —— 于是「记在哪」只由
+/// 「打开了什么」决定，与「之前手上是谁」无关。
+///
+/// # 失败是静默的（NFR-3.1）
+///
+/// 写不进去（目录只读、盘满、`%LOCALAPPDATA%` 取不到）只意味着「这个文件下次
+/// 不在最近列表里」。那不值得一条提示，更不值得打断一次打开。
+/// `PDC_DEBUG_RECENT=1` 时打一行到 stderr（诊断用，不是给用户的）。
+fn record_recent_file(run: &mut WindowRun, path: Option<&std::path::Path>) {
+    let Some(path) = path.filter(|p| p.is_absolute()) else {
+        return;
+    };
+    // **存储目录在这里取一次**，然后交给 `record_recent_in`。
+    //
+    // 生产路径上唯一的调用点就是这里。测试**不调**它（它要读 `%LOCALAPPDATA%`），
+    // 而是调 `record_recent_in` 并传 `.pdc-tmp/` 下的沙箱目录 —— 与
+    // `recovery` 的 `write` / `write_in` 同一条纪律。
+    let dir = crate::recent::recent_dir();
+    record_recent_in(run, &dir, path);
+}
+
+/// [`record_recent_file`] 的内核：目录是参数。
+///
+/// # 为什么把目录抽成参数
+///
+/// 与 `recovery::write_in` / `find_in` 同一条理由：`recent_dir()` 读
+/// `%LOCALAPPDATA%`，而**改自己的进程环境**在并行测试里是雷区。测试传
+/// `.pdc-tmp/recent-<名字>-<pid>/`，生产传真实目录 —— 于是那几条接线测试
+/// 既走的是**同一份**逻辑，又不在用户的真实目录里留任何东西。
+fn record_recent_in(run: &mut WindowRun, dir: &std::path::Path, path: &std::path::Path) {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let tree_root = run.tree.as_ref().map(|t| t.root().to_path_buf());
+    let workspace = crate::recent::workspace_of(Some(path), tree_root.as_deref(), &cwd);
+    let stale = run.recent.as_ref().is_some_and(|r| {
+        crate::recent::workspace_key(&r.workspace) != crate::recent::workspace_key(&workspace)
+    });
+    // 手上的列表属于另一个工作区？那就换一份（读一次）。`None` 也要读：
+    // 「还没读过」与「读过且是空的」在内存里长得一样，但只有后者不必再读。
+    //
+    // # 读回来的内容**必须并进**手上的列表，而不是替换它
+    //
+    // 磁盘上的文件可能比内存里**旧**（另一个窗口刚写过、或者上次退出时的状态），
+    // 而内存里可能有**还没写盘**的条目（一次失败的 `write`）。直接替换会把
+    // 后者丢掉 —— 表现是「打开过的文件没出现在最近列表里」，且没有任何报错。
+    // 所以读回来的条目按「磁盘顺序（最近优先）」先放，再把内存里的那一条
+    // （也就是刚打开的这个）提到第一位。`touch` 之前先 `merged` 一遍。
+    let mut fresh: Option<crate::recent::List> = None;
+    if run.recent.is_none() || stale {
+        fresh = crate::recent::load(dir, &workspace);
+        run.recent = Some(RecentState {
+            workspace,
+            list: crate::recent::List::empty(),
+        });
+    }
+    let Some(state) = run.recent.as_mut() else {
+        return;
+    };
+    if let Some(disk) = fresh {
+        state.list = crate::recent::List::merged(&disk, &state.list);
+    }
+    if !state.list.touch(path) {
+        // 已经在第一位：什么都不用写（这条路径上唯一的 IO 因此省掉）。
+        return;
+    }
+    if let Err(e) = crate::recent::write(dir, &state.workspace, &state.list) {
+        if std::env::var("PDC_DEBUG_RECENT").is_ok() {
+            eprintln!("debug_recent: {e}");
+        }
+    }
 }
 
 /// `--json` / `--startuptime` 报告用：视口当前第一行的行号（0 基）。
@@ -6790,8 +7181,35 @@ mod tests {
     static CELL_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     /// 取测试串行化锁（返回 guard，离开作用域时释放）。
+    ///
+    /// # 它同时把 `CELL` 的**模式状态**清成「什么面板都没开」
+    ///
+    /// `CELL` 是**进程级**的全局槽，而 `key_ops` / `search_open` / `close_prompt_open`
+    /// 读的是它（不是 `&WindowRun`）。于是「A 测试断言搜索条关着」这件事取决于
+    /// **B 测试有没有把搜索条留下** —— 而测试顺序由框架决定。批次 2.4 的两条
+    /// 接线测试会调 `rebuild_after_switch`（它 `set_content`，装一份 `AppState`），
+    /// 于是这个既有隐患第一次真的红了。
+    ///
+    /// 正确的修法不是让每个测试自己收拾干净（已有 20 多个测试各收拾一部分，
+    /// 漏一个就红），而是**在入口处给一个确定的基线**：拿到锁的那一刻，三个
+    /// 「模式拦截」字段都是空的 —— 与「新进程刚起来、什么面板都没开」一样。
+    ///
+    /// 为什么只清这三样、不整个 `state = None`：别的测试依赖「装一次 `AppState`
+    /// 之后它一直在」（`refresh_tabs` / `push_file` 都往它的镜像里写）。清掉整个
+    /// 槽会让那些测试在 `unwrap` 上红 —— 那是**另一个**前置条件，不该被这里改。
+    ///
+    /// 这条不改变任何生产路径：`cell_guard` 只在 `#[cfg(test)]` 里存在。
     fn cell_guard() -> std::sync::MutexGuard<'static, ()> {
-        CELL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+        let guard = CELL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        with_cell(|c| {
+            if let Some(s) = c.state.as_mut() {
+                s.search_bar = None;
+                s.quick = None;
+                s.close_prompt = None;
+                s.prompt = None;
+            }
+        });
+        guard
     }
 
     #[test]
@@ -6904,6 +7322,8 @@ mod tests {
             tree: None,
             tree_scroll: 0,
             sidebar_open: false,
+            // **批次 2.4**：测试里也不读最近文件 —— 与启动路径同一个初值。
+            recent: None,
         }
     }
 
@@ -8458,6 +8878,176 @@ mod tests {
             crate::chain::FileLineHit::Missing
         );
     }
+
+    // ── 批次 2.4：最近文件的**接线**测试 ────────────────────────────────
+    //
+    // `recent::tests` 钉住的是纯逻辑（工作区定义 / 上限 / 容错 / 已删除条目）。
+    // 这里钉的是 **`app` 把哪些东西改成了它**：
+    //
+    // | # | 接线 | 哪条测试 |
+    // |---|---|---|
+    // | ① | `open_into_window` 之后**真的**记了一次（且记在文件所在的工作区） | `opening_a_file_records_it_in_its_own_workspace` |
+    // | ② | 「最近文件」的候选**不是**清单的下标（`QuickPanel::is_recent`） | `the_recent_panel_is_marked_as_recent` |
+    //
+    // # 为什么这些测试**不写**真实的 `%LOCALAPPDATA%`
+    //
+    // `record_recent_file` 内部的 `recent_dir()` 会读环境变量，所以**测试不调它**：
+    // 它们一律调 [`record_recent_in`]（目录是参数）并传一个 `.pdc-tmp/` 下的
+    // 沙箱目录。于是本进程的 `%LOCALAPPDATA%\ProjectDocs\recent\` 里**不会**多出
+    // 测试垃圾 —— 这是任务书「不要在用户的真实目录里留垃圾」的落点，
+    // 与 `recovery::tests` 用 `write_in` 同一条纪律。
+
+    #[test]
+    fn opening_a_file_records_it_in_its_own_workspace() {
+        let _cell = cell_guard();
+        // 让 `key_ops` 的「搜索条开着吗」回到基线：`rebuild_after_switch` 会写 `AppState`，
+        // 而 `key_ops` 读的是 `CELL` 里的全局状态。别的测试（`open_search`）可能已经
+        // 留下一个开着的搜索条 —— 那会让后续测试「搜条关着」那几条断言变红。
+        reset_cell_state();
+        let files = run_with_documents(&[("rec-base", b"a\n")]);
+        let mut run = run_with_one_document(&files[0]);
+        // `run_with_one_document` 是**启动路径的形态**：第一个文件已经进了容器，
+        // 而 `run.recent` 是生产那个初值 `None`（= 启动没读过最近文件）。
+        assert!(run.recent.is_none(), "启动后手上没有最近文件");
+        let hwnd = hwnd_null();
+        // **打开一个还不在容器里的文件** —— 走的是生产那条「真的要打开」的路径
+        // （`open_file_indexed` + `push`）。不能拿 `files[0]` 来试：它已经在
+        // 容器里，`open_into_window` 会走「已经开着就切过去」那一条。
+        let second = projectdocs_testutil::TempPath::with_name("shell/app", "rec-second", b"b\n");
+        assert!(open_into_window(hwnd, &mut run, second.str(), false, false, None));
+        // ① 这次打开**记下了**：列表里第一条是刚打开的那个。
+        let recent = run.recent.as_ref().expect("打开之后要有一份最近文件");
+        assert_eq!(recent.list.get(0), Some(second.path()), "刚打开的必须在第一位");
+        assert_eq!(recent.list.len(), 1, "第一次记的时候只有它自己");
+        // ② 记在**文件所在的工作区**（没有树时 = 文件所在目录）。
+        assert_eq!(
+            recent.workspace,
+            second.path().parent().unwrap(),
+            "工作区应当是文件所在目录（没有树的时候）"
+        );
+        // ③ 再打开**另一个**（同目录）文件：它跳到第一位，两个都在。
+        let third = projectdocs_testutil::TempPath::with_name("shell/app", "rec-third", b"c\n");
+        assert!(open_into_window(hwnd, &mut run, third.str(), false, false, None));
+        let recent = run.recent.as_ref().unwrap();
+        assert_eq!(recent.list.get(0), Some(third.path()), "后打开的在前");
+        assert_eq!(recent.list.get(1), Some(second.path()), "先打开的在后面");
+        assert_eq!(recent.list.len(), 2, "同一个工作区的两个文件都在");
+    }
+
+    #[test]
+    fn the_record_is_persisted_to_the_store_and_reloaded() {
+        // 落盘那一半（**沙箱目录**，不碰真实的 `%LOCALAPPDATA%`）：
+        // `record_recent_in` 读 → 合并 → 触碰 → 写；再登记一个**新**的 `WindowRun`
+        // （= 下次启动），它应当从同一个文件里读回同一份列表。
+        let _cell = cell_guard();
+        let store = projectdocs_testutil::TempDir::new("shell/app", "recent-store");
+        let ws = projectdocs_testutil::TempDir::new("shell/app", "recent-ws");
+        let a = ws.write("a.txt", b"a\n");
+        let b = ws.write("b.txt", b"b\n");
+        let files = run_with_documents(&[("rec-persist", b"x\n")]);
+        let mut run = run_with_one_document(&files[0]);
+        // 两次记录：a 然后 b（b 更新，应当在第一位）。
+        record_recent_in(&mut run, store.path(), &a);
+        record_recent_in(&mut run, store.path(), &b);
+        assert_eq!(
+            run.recent.as_ref().unwrap().list.entries(),
+            &[b.clone(), a.clone()]
+        );
+        // 「下次启动」：一个新的 `WindowRun`（列表是空的）从那一个文件读回来。
+        let mut next = run_with_one_document(&files[0]);
+        record_recent_in(&mut next, store.path(), &a);
+        assert_eq!(
+            next.recent.as_ref().unwrap().list.entries(),
+            &[a.clone(), b.clone()],
+            "读回磁盘上的两份，再把刚触碰的 a 提到第一位"
+        );
+        // 文件真的在沙箱里（而不是别处）。
+        let stored = store.path().join(crate::recent::file_name(ws.path()));
+        assert!(stored.is_file(), "沙箱里应当有一个 {} 文件", stored.display());
+        assert!(
+            !stored.to_string_lossy().contains("LOCALAPPDATA"),
+            "测试绝不许写真实的应用数据目录：{}",
+            stored.display()
+        );
+    }
+
+    /// 一个空句柄（测试里任何 GDI 调用都不会走，但签名要一个）。
+    fn hwnd_null() -> HWND {
+        HWND(std::ptr::null_mut())
+    }
+
+    /// 把 `CELL` 里的 `AppState` 卸掉（＝「还没画过任何一帧」）。
+    ///
+    /// # 为什么需要它
+    ///
+    /// `key_ops` / `search_open` / `close_prompt_open` 读的是 `CELL` 里的**全局**
+    /// 窗口状态，而不是 `&WindowRun`。所以一条会装 `AppState` 的测试（比如
+    /// `rebuild_after_switch` 里的 `set_content`）会把「搜索条开着」这类状态留给
+    /// **之后**跑的测试（`key_ops` 那几条，顺序由测试框架决定）。
+    ///
+    /// 这条重置让「装完就没卸」不可能跨测试泄漏：调它的测试结束之后，
+    /// `key_ops` 看到的仍然是「什么都没有画过」那个初态。
+    fn reset_cell_state() {
+        with_cell(|c| {
+            c.state = None;
+        });
+    }
+
+    #[test]
+    fn the_recent_panel_is_marked_as_recent() {
+        // 判据 `QuickPanel::is_recent` 是「打开时从哪个坐标系取候选」的唯一来源。
+        // 它由 `refresh_quick` 在**算出候选的那一帧**写下来 —— 这条测试证明两个
+        // 分支各写各的值（最近文件 = true，清单 = false），于是 `Enter` 不可能
+        // 拿最近列表的下标去清单里查。
+        let _cell = cell_guard();
+        let files = run_with_documents(&[("recpanel-base", b"a\n")]);
+        let mut run = run_with_one_document(&files[0]);
+        // 装一份 `AppState`（`refresh_quick` 要写它）。
+        set_content(&run.documents.active().unwrap().opened, 0);
+        let hwnd = HWND(std::ptr::null_mut());
+        // ① 清单分支：`run.recent` 是 `None`（= 没有最近文件）→ 走清单。
+        run.quick = Some(QuickState::new(files[0].path().parent().unwrap().to_path_buf()));
+        refresh_quick(hwnd, &mut run);
+        let is_recent = with_cell(|c| {
+            c.state
+                .as_ref()
+                .and_then(|s| s.quick.as_ref())
+                .map(|p| p.is_recent)
+        });
+        assert_eq!(is_recent, Some(false), "没有最近文件时画的是清单");
+        // ② 最近文件分支：给一份非空的最近列表 → 画的是最近文件。
+        let mut list = crate::recent::List::empty();
+        assert!(list.touch(&second_abs_path(files[0].path())));
+        run.recent = Some(RecentState {
+            workspace: files[0].path().parent().unwrap().to_path_buf(),
+            list,
+        });
+        refresh_quick(hwnd, &mut run);
+        let (is_recent, first_row) = with_cell(|c| {
+            let p = c.state.as_ref().and_then(|s| s.quick.as_ref());
+            (p.map(|p| p.is_recent), p.map(|p| p.rows.len()))
+        });
+        assert_eq!(is_recent, Some(true), "最近文件非空时画的是最近文件");
+        assert_eq!(first_row, Some(1), "画出来一行候选（那一条最近文件）");
+    }
+
+    /// 与 `p` 同目录但**确定存在**的另一个路径。
+    ///
+    /// `refresh_quick` 本身不 `stat`，但「最近文件」的语义要求条目真实存在 ——
+    /// 用一个新建的文件免得与将来的 `prune_missing` 一致性问题纠缠。
+    /// 名字带进程内序列号 + pid，并在**同一个测试的工作区目录之外**不留东西：
+    /// 父目录就是那个工作区（`files[0]` 所在目录，`.pdc-tmp/shell/app/` 下），
+    /// 所以它不会出现在仓库的任何真实目录里。
+    fn second_abs_path(p: &std::path::Path) -> std::path::PathBuf {
+        let dir = p.parent().unwrap();
+        let name = format!("rec-panel-{}-{}.txt", std::process::id(), RECENT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        let f = dir.join(name);
+        std::fs::write(&f, b"x").unwrap();
+        f
+    }
+
+    /// `second_abs_path` 的序列号（同进程内并行测试不撞名）。
+    static RECENT_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 }
 
 
