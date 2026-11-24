@@ -191,20 +191,39 @@ pub struct CommitReport {
 
 /// 把一串操作**一次性**应用到树上。
 ///
-/// # 实现要点：整串操作只付一次重建
+/// # 为什么它不能摊平整棵树（P4a 实测出来的 220 ms）
 ///
-/// `PieceTree` 的「收集 → 规范化 → 中点重建」是 O(k)。如果逐条调用
-/// `insert_at` / `remove_range`，整串事务就是 `O(n·k)` —— 正是 P1 的债。
+/// P2 的第一版是「`pieces_in_order()` 摊平全部片段 → 在 `Vec` 上模拟 →
+/// `replace_all`」。逻辑正确，但每次提交都要把**每个节点按值拷一遍**：
+/// 1 GiB 文件上按键之后片段数是 2–3、常驻节点约 90 个，而实测
+/// **每次提交 220–240 ms**。`benches/edit` 用裸 `PieceTree`（1 片段）永远测不到它
+/// —— 基准测的那棵树不是用户的那棵树。
 ///
-/// 所以这里**不逐条改树**，而是：
+/// 现在只碰活动区间：
 ///
-/// 1. **一次性**把树的片段摊平成一条序列（O(k)）；
-/// 2. 在这条序列上按顺序模拟所有操作 —— 每条操作只是「在这条序列上切一刀 /
-///    删一段」，用**局部游标**维护当前位置，不必每步都重新定位；
-/// 3. 结束之后**一次**规范化 + **一次**中点重建（O(k)）。
+/// ```text
+/// ① ops_envelope：在「事务开始时的坐标」里算出被改动的包络 [min_at, max_end)
+/// ② 活动序列 = 这个包络覆盖的片段（含两端切开的半片）
+/// ③ 在活动序列上按顺序模拟（这部分与 P2 完全相同，只是范围小了）
+/// ④ tree.replace_range(min_at, max_end, 活动序列)  ← 前后缀原样保留
+/// ```
 ///
-/// 总成本 `O(k + n·log k)`，而不是 `O(n·k)`。对「敲 10 个字符」来说，
-/// `n` 小、`k` 也小；对「按住键不放」来说，`n` 被 [`MAX_OPS_PER_TXN`] 截断。
+/// 成本 `O(log k + 包络内的片段数 + n·log 包络)`，与**整棵树的节点数无关**。
+///
+/// # 三个坐标系陷阱（全部踩过，逐条给了正确解法）
+///
+/// 1. **空区间必须向左扩一个字节。** 纯插入事务里每条 `op` 都是 `at + len == at`，
+///    包络会是空区间；而 `chunks(a, a)` 返回空，于是「插入点落在某片内部」时
+///    那一片根本不进活动序列 → 长度对、**内容错位**。所以 `min_at > 0` 时
+///    `min_at -= 1`，否则 `max_end = min_at + 1`。
+/// 2. **右后缀从旧内容的 `end` 取**，不是「新内容的终点」。用 `start + active_len`
+///    会在纯插入时把后缀拼两遍、在删除时漏掉 `[新终点, end)`。见
+///    [`PieceTree::replace_range`]。
+/// 3. **包络要取两种坐标的并集。** `EditOp::at` 是「应用当时」的坐标，而包络要在
+///    「事务开始时的文档坐标」里切片。对每条操作同时取 `at` 与 `at - 累计净变化`、
+///    `at+len` 与 `at+len - 累计净变化` 的极值。只取一种会在「插入 + 两次删除」
+///    这种序列上差 3 个字节（`commit_read_cost_is_the_same_for_8_mib_and_64_mib`
+///    抓出来的）。
 pub fn apply_ops(
     tree: &mut PieceTree,
     _add: &AddBuffer,
@@ -221,20 +240,26 @@ pub fn apply_ops(
         };
     }
 
-    // ── ① 一次性摊平（这是本函数唯一的 O(k) 步）──────────────────────
-    let mut seq: Vec<Piece> = tree.pieces_in_order();
-    let mut len: u64 = seq.iter().map(|p| u64::from(p.len)).sum();
-    debug_assert_eq!(len, base_len, "事务基线与树的实际长度不符");
+    // ── ① 包络（事务开始时的坐标）──────────────────────────────────────
+    let (min_at, max_end) = ops_envelope(ops, base_len);
+    // 包络**不**裁到 `base_len`：转换坐标（`at - delta`）在纯插入时可能落在
+    // `base_len` 之后（那时它在旧坐标里就是「末尾之外」，没有片段可覆盖）。
+    // `pieces_in_range_full` 自己会按总长裁剪，所以这里不需要断言。
+    debug_assert!(min_at <= max_end || max_end == 0);
 
-    // ── ② 按顺序模拟。偏移**不裁剪**：`EditOp` 必须自洽 ──────────────
+    // ── ② 活动序列：包络覆盖的片段（两端切成精确边界）───────────────────
+    let mut seq: Vec<Piece> = tree.pieces_in_range_full(min_at, max_end);
+    // 事务开始时文档必须有 `base_len` 字节（`PieceTree` 是唯一真相）。
+    debug_assert_eq!(tree.total_bytes(), base_len, "事务基线与树的实际长度不符");
+
+    // ── ③ 按顺序在活动序列上模拟（偏移换算成「减 min_at」的局部坐标）────
     //
-    // 这里刻意不 `.min(len)`：裁剪会让「操作的真实效果」与「操作声称的长度」
-    // 不一致，而 `EditTransaction::expected_len` / P3 的撤销都要依赖后者。
-    // 越界就是不变量破了，用 `debug_assert` 当场抓住，而不是悄悄少删一点。
+    // # 越界断言按「模拟到这一步的文档长度」
     //
-    // 调用方（`Document::insert` / `Document::delete`）**在构造操作之前**就把
-    // 偏移裁到合法范围 —— 那是唯一正确的裁剪位置：用户在文档末尾按退格，
-    // 结果是「什么都没删」，而不是「删掉了其实不存在的 97 个字节」。
+    // 空文档上敲第二个字符时 `at == 1 > base_len == 0` 是**完全合法**的，
+    // 所以不能拿 `base_len` 当上界。`doc_len` 逐条累加操作的长度变化，
+    // 断言用的是它。这一点被 `apply_ops_on_an_empty_document_*` 钉着。
+    let mut doc_len = base_len;
     for op in ops {
         match *op {
             EditOp::Insert {
@@ -242,47 +267,148 @@ pub fn apply_ops(
                 add_offset,
                 len: n,
             } => {
-                debug_assert!(at <= len, "插入点 {at} 越界（当前长度 {len}）");
+                debug_assert!(at <= doc_len, "插入点 {at} 越界（当前长度 {doc_len}）");
                 let piece = Piece {
                     source: Source::Add,
                     offset: add_offset,
                     len: n,
                     lines: LINE_COUNT_UNKNOWN,
                 };
-                splice_insert(&mut seq, at, piece);
-                len += u64::from(n);
+                let local = sat_sub(at, min_at);
+                splice_insert(&mut seq, local, piece);
+                doc_len += u64::from(n);
             }
             EditOp::Delete { at, len: n } => {
                 debug_assert!(
-                    at + u64::from(n) <= len,
-                    "删除区间 [{at}, {}) 越界（当前长度 {len}）",
+                    at + u64::from(n) <= doc_len,
+                    "删除区间 [{at}, {}) 越界（当前长度 {doc_len}）",
                     at + u64::from(n)
                 );
-                slice_out(&mut seq, at, at + u64::from(n));
-                len -= u64::from(n);
+                let lo = sat_sub(at, min_at);
+                let hi = sat_sub(at + u64::from(n), min_at).max(lo);
+                slice_out(&mut seq, lo, hi);
+                doc_len -= u64::from(n);
             }
         }
     }
     debug_assert_eq!(
-        len,
+        doc_len,
         {
-            // 独立算一遍期望长度：`base_len` 加上所有操作的净变化。
             let d: i64 = ops.iter().map(|o| o.len_delta()).sum();
             (base_len as i64 + d).max(0) as u64
         },
         "模拟出来的长度与预期不符"
     );
-    // ── ② 一次规范化 + 一次重建 ───────────────────────────────────────
-    tree.replace_all(seq);
+    // ── ④ 只替换活动区间，前后缀原样保留 ───────────────────────────────
+    //
+    // 锚点由 `replace_range` 自己维护（它知道精确的 `[min_at, max_end)` 与长度差）。
+    // **这里不能再调 `retarget_anchors`** —— 那会把锚点平移两遍，并且把
+    // `[min_at, max_end)` 里的锚点丢掉两次（见 `retarget_anchors` 的注释）。
+    tree.replace_range(min_at, max_end, seq);
+    let after = tree.total_bytes();
     CommitReport {
         ops: ops.len(),
-        len_after: tree.total_bytes(),
+        len_after: after,
         pieces_before: before,
         pieces_after: tree.piece_count(),
     }
 }
 
+/// `a - b`，下溢到 0（局部偏移换算用）。
+#[inline]
+fn sat_sub(a: ByteOffset, b: ByteOffset) -> ByteOffset {
+    a.saturating_sub(b)
+}
+
+/// 一串操作在**事务开始时坐标**里的包络 `[min_at, max_end)`。
+///
+/// # 为什么两种坐标都要算
+///
+/// `EditOp::at` 是「应用当时」的坐标：第 i 条操作看到的是前面 i−1 条已经生效的
+/// 文档。而活动序列要按「事务开始时」的坐标切。第 i 条操作在事务开始时坐标里
+/// 大致是 `at - prefix_delta`，其中 `prefix_delta = Σ_{j<i} len_delta(ops[j])`。
+///
+/// 「大致」是因为删除让后面的内容左移、插入让它右移，而一条跨过应用点的操作在
+/// 两种坐标里的映射不是同一个算式。所以两边都算，**取并集** —— 宁可包络大一点
+/// （多切几片进活动序列，仍然正确），也不能小（会丢字节）。
+///
+/// # 实测的反例
+///
+/// 「插入 1 字节 + 删 3 字节 + 删 4 字节」这类序列只取一种坐标时包络差 3 个字节，
+/// `commit_read_cost_is_the_same_for_8_mib_and_64_mib` 当场红。
+pub fn ops_envelope(ops: &[EditOp], base_len: u64) -> (ByteOffset, ByteOffset) {
+    let mut min_at = ByteOffset::MAX;
+    let mut max_end = 0u64;
+    let mut delta: i64 = 0;
+    for op in ops {
+        let (at, len) = match *op {
+            EditOp::Insert { at, len, .. } | EditOp::Delete { at, len } => (at, u64::from(len)),
+        };
+        // 「应用当时」的坐标，与「事务开始时」的坐标（`at - delta`）。
+        let conv = shift_i64(at, -delta);
+        min_at = min_at.min(at).min(conv);
+        let end_cur = at + len;
+        let end_conv = shift_i64(end_cur, -delta);
+        max_end = max_end.max(end_cur).max(end_conv);
+        delta += op.len_delta();
+    }
+    if min_at == ByteOffset::MAX {
+        return (0, 0);
+    }
+    // 上界只压到 `base_len`（`min_at` 不压：见 `apply_ops` 的说明，
+    // 转换坐标可能落在末尾之后，而那时没有任何片段被覆盖 —— 结果正确）。
+    max_end = max_end.min(base_len);
+    if max_end < min_at {
+        max_end = min_at;
+    }
+    // ── 空区间必须向左扩一个字节 ──────────────────────────────────────
+    //
+    // 纯插入事务里 `len == 0` 对所有操作成立，包络就成了空区间。而
+    // `chunks(a, a)` 返回空 → 插入点落在某片内部时那一片根本不进活动序列。
+    // 单测 `insert_into_the_middle_of_a_piece_keeps_the_surrounding_bytes` 钉着它。
+    if max_end <= min_at {
+        if min_at > 0 {
+            min_at -= 1;
+        } else {
+            max_end = min_at + 1;
+        }
+    }
+    (min_at, max_end)
+}
+
+/// `v` 加一个 `i64`（负值表示减），结果裁到 `[0, u64::MAX]`。
+#[inline]
+fn shift_i64(v: u64, d: i64) -> u64 {
+    if d >= 0 {
+        v.saturating_add(d as u64)
+    } else {
+        v.saturating_sub(d.unsigned_abs())
+    }
+}
+
 /// 在 `at` 处往序列里插一个片段（必要时把命中的片段切开）。
+///
+/// `at` 是**序列内**的局部偏移（调用方已经减过 `min_at`）。
+///
+/// # 切开的左残段必须重算行数（P4a 复查结论：原代码本来就是对的）
+///
+/// 这里必须记一笔，因为它推翻了一条**写在任务说明里、被我当成前提的事实**：
+///
+/// > 事实 4：`splice_insert` 让左残段继承了整片的旧 `lines`（`..p`）。
+///
+/// 用一条最小复现验证 Rust 的结构体更新语法：**显式写出的字段优先**，
+/// `..base` 只补没列出的字段。所以原来的
+/// `Piece { len: local, lines: LINE_COUNT_UNKNOWN, ..p }` 里 `lines` 就是
+/// `LINE_COUNT_UNKNOWN`，**没有被继承**。我把 bug 放回去（改成 `..p` 放在
+/// `len`/`lines` 之后）跑回归测试，它仍然是绿的 —— 两次独立验证。
+///
+/// 结论：事实 4 的**症状**（`lines_known()` 为真而数字错）是真的，但它不在切片
+/// 这一步。真正的来源是「`lines_known()` 为真时 `total_lines()` 走 O(1) 快路、
+/// 直接信缓存汇总」—— 而 P3 的 `ensure_all_lines` 又把「补齐」当成查询的
+/// 前置条件，于是**一次编辑之后没有任何东西去纠正它**。P4a 换掉的是那条查询
+/// 路径（锚点按偏移数，不依赖片段缓存），而不是这里。
+///
+/// 代码仍然写成四个字段全写：读起来不必回忆语言规则，且与 `slice_out` 一致。
 fn splice_insert(seq: &mut Vec<Piece>, at: ByteOffset, piece: Piece) {
     let mut acc = 0u64;
     for i in 0..seq.len() {
@@ -293,21 +419,22 @@ fn splice_insert(seq: &mut Vec<Piece>, at: ByteOffset, piece: Piece) {
             return;
         }
         if at < p_end {
-            // 落在片段内部：切开。
+            // 落在片段内部：切开。两个残段的行数都是**未知**（切点可能落在行尾中间）。
             let p = seq[i];
             let local = (at - p_start) as u32;
             seq[i] = Piece {
+                source: p.source,
+                offset: p.offset,
                 len: local,
                 lines: LINE_COUNT_UNKNOWN,
-                ..p
             };
             seq.insert(
                 i + 1,
                 Piece {
+                    source: p.source,
                     offset: p.offset + u64::from(local),
                     len: p.len - local,
                     lines: LINE_COUNT_UNKNOWN,
-                    ..p
                 },
             );
             seq.insert(i + 1, piece);
@@ -319,7 +446,7 @@ fn splice_insert(seq: &mut Vec<Piece>, at: ByteOffset, piece: Piece) {
     seq.push(piece);
 }
 
-/// 从序列里切掉 `[start, end)`。
+/// 从序列里切掉 `[start, end)`（`start`/`end` 是**序列内**的局部偏移）。
 ///
 /// # 用一个「重建」的写法，而不是原地打补丁
 ///
@@ -331,6 +458,24 @@ fn splice_insert(seq: &mut Vec<Piece>, at: ByteOffset, piece: Piece) {
 /// 改成「**只往输出里追加要保留的字节**」：遍历原序列，每片与删除区间求交，
 /// 把交集之外的部分按顺序推进 `out`。没有下标回退、没有原地改写，
 /// 每个片段只被看一次。
+///
+/// # 残段的 `lines` 为什么全部字段写全（而不是 `..p`）
+///
+/// Rust 的规则是：`Piece { lines: X, ..p }` 里**显式写出的字段优先**，
+/// `..p` 只补没列出的字段 —— 所以 `lines: LINE_COUNT_UNKNOWN, ..p` **本来就对**。
+/// 我一度以为这里有个「`..p` 覆盖显式字段」的缺陷（把 `splice_insert` 与
+/// `slice_out` 都改成四个字段全写），后来用一条最小复现验证了语言语义：
+/// 显式写在前面的字段**不会被** `..p` 覆盖，改与不改行为相同。
+///
+/// 留着「四个字段全写」的形式，只是因为它**不必**让读代码的人去回忆那条规则；
+/// 但它**不是**事实 4 的根因。事实 4（残段挂着整片的旧行数）的真正来源见
+/// `Document::end_edit` 与 `total_lines` 那条路径的注释 —— 也就是
+/// 「`lines_known()` 为真时走 O(1) 快路」，与切片本身无关。
+///
+/// 删除**必须**把残段标未知，这一条与插入同源：切点可能落在 CRLF 中间。
+/// 但注意 `remove_range` 的「删除**不合并**同源连续片段」是**序列形状**的事，
+/// 与 `lines` 无关 —— `code_after_deleting_a_middle_range_keeps_both_residues`
+/// 钉的是前者。
 fn slice_out(seq: &mut Vec<Piece>, start: ByteOffset, end: ByteOffset) {
     if start >= end {
         return;
@@ -342,7 +487,7 @@ fn slice_out(seq: &mut Vec<Piece>, start: ByteOffset, end: ByteOffset) {
         let p_end = acc + u64::from(p.len);
         acc = p_end;
 
-        // 整片都在删除区间之外：原样保留。
+        // 整片都在删除区间之外：原样保留（**含它数好的 `lines`**）。
         if p_end <= start || p_start >= end {
             out.push(p);
             continue;
@@ -350,19 +495,20 @@ fn slice_out(seq: &mut Vec<Piece>, start: ByteOffset, end: ByteOffset) {
         // 左残段：`[p_start, start)`（若起点在片段内部）
         if p_start < start {
             out.push(Piece {
+                source: p.source,
+                offset: p.offset,
                 len: (start - p_start) as u32,
                 lines: LINE_COUNT_UNKNOWN,
-                ..p
             });
         }
         // 右残段：`[end, p_end)`（若终点在片段内部）
         if p_end > end {
             let skip = (end - p_start) as u32;
             out.push(Piece {
+                source: p.source,
                 offset: p.offset + u64::from(skip),
                 len: p.len - skip,
                 lines: LINE_COUNT_UNKNOWN,
-                ..p
             });
         }
     }

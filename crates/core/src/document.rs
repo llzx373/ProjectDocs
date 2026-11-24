@@ -33,7 +33,9 @@ use crate::edit::{apply_ops, CommitReport, EditOp, EditTransaction};
 use crate::error::CoreError;
 use crate::ids::ByteOffset;
 use crate::map::{SegmentedMap, WindowSlice, WINDOW_SIZE};
-use crate::piece::{count_lines_of_bytes, Piece, PieceRef, PieceSource, PieceTree, Source};
+use crate::piece::{
+    count_lines_of_bytes, Piece, PieceRef, PieceSource, PieceTree, Source, LINE_COUNT_UNKNOWN,
+};
 use crate::trace::StartupTrace;
 use crate::undo::{span_of, CoalesceScope, UndoEntry, UndoStack};
 
@@ -105,6 +107,11 @@ pub struct Document {
     undo_batch: u64,
     /// 行号查询累计读过的字节数（诊断；证明「暖缓存之后不读全文」）。
     line_reads: u64,
+    /// **提交事务**时为了算撤销单元而读的字节数（诊断）。
+    ///
+    /// 与 `line_reads` 分开记：那是「查询」的账，这是「写路径」的账。
+    /// P4a 的验收要求「纯插入 = 0 字节」，靠它量。
+    undo_reads: u64,
     path: PathBuf,
     options: OpenOptions,
 }
@@ -149,6 +156,7 @@ impl Document {
             saved_cursor: None,
             undo_batch: 0,
             line_reads: 0,
+            undo_reads: 0,
             path: path.to_path_buf(),
             options,
         })
@@ -354,20 +362,28 @@ impl Document {
         }
         // ── P3：事务提交 = 压一个撤销单元 ──────────────────────────────────
         //
-        // 顺序很重要：**先**在**应用之前**把整页内容读出来（逆操作要靠它在内存里
-        // 重放事务、取被删字节的快照），**再**应用。反过来就只能看到删除之后的树，
-        // 那时被删的字节已经不在树上，再也说不清该从哪取回来了。
+        // 顺序很重要：**先**在**应用之前**把「需要的那部分内容」读出来（逆操作要靠它
+        // 在内存里重放事务、取被删字节的快照），**再**应用。反过来就只能看到删除
+        // 之后的树，那时被删的字节已经不在树上，再也说不清该从哪取回来了。
         //
-        // # 为什么纯插入事务也读这一遍
+        // # P4a：纯插入事务**不读任何字节**（这是被实测钉住的一条性质）
         //
-        // 逆操作的计算要在内存里走「正序重放 + 逆序撤销」两遍，两者都需要事务前的
-        // 内容做基准（哪怕没有删除，也要靠它验证逆序撤销真的回到了原样）。
-        // 试图「纯插入时不读」会让 `base` 变成空切片，于是那条自检失效 ——
-        // 而被单测当场抓到（`insert_in_the_middle_splits_a_piece`）。
-        // 一次 `read_range(0, len)` 对「敲一个字符」是几微秒；对**大文件上的单次编辑**
-        // 则是一次全量读 —— 这是 P3 已知的代价，写进 RESULTS.md。
-        let base_bytes = self.transaction_base_bytes();
-        let entry = self.undo_entry_for(txn.ops(), &base_bytes);
+        // P3 的实现无条件调 `transaction_base_bytes()`（= `read_range(0, 全文)`），
+        // 理由是「逆操作的计算要走正序重放 + 逆序撤销两遍，都需要事务前的内容做基准」。
+        // 那是**只有删除才需要**的基准：纯插入的逆操作是 `Delete{at, len}`，
+        // 直接由操作本身得到，不需要任何字节快照，也不需要「撤销回到 base」那条自检
+        // （那条自检是为了验证「被删字节取对了」，而纯插入没有取字节这一步）。
+        //
+        // 1 GiB 文件上这一条就是 **857 ms/次提交**（P4a 开工时实测）——
+        // 一次按键读 1 GiB。P4a 的验收要求「`end_edit` 的读量 = Σ 被删字节数，
+        // 纯插入 0 字节」，钉在 `pure_insert_commit_reads_nothing` 上。
+        let needs_base = txn.ops().iter().any(|op| matches!(op, EditOp::Delete { .. }));
+        let entry = if needs_base {
+            let base_bytes = self.transaction_base_bytes();
+            self.undo_entry_for(txn.ops(), &base_bytes)
+        } else {
+            self.undo_entry_for_insert_only(txn.ops())
+        };
         let report = apply_ops(&mut self.pieces, &self.add, txn.ops(), txn.base_len());
         debug_assert_eq!(
             self.pieces.total_bytes(),
@@ -534,13 +550,46 @@ impl Document {
         Some(UndoEntry::from_ops(inv, lo, span_len).with_entry_ops(ops.to_vec()))
     }
 
+    /// 纯插入事务的逆操作：每条 `Insert` 反过来就是一条 `Delete`，**不需要任何字节**。
+    ///
+    /// 与 [`undo_entry_for`](Self::undo_entry_for) 的关系：那个函数为了「删掉的字节
+    /// 到底是从哪几个片段取的」必须在内存里重放整个事务，因此要读事务前的全文。
+    /// 纯插入不需要那份基准 —— 逆操作完全由 `(at, len)` 决定（插入的字节还在
+    /// `AddBuffer` 里，重做也只需重新引用它们）。
+    ///
+    /// 这条路径让「1 GiB 文件上敲一个字符」在数据层**零字节读取**，
+    /// 由 `pure_insert_commit_reads_nothing` 钉住。
+    fn undo_entry_for_insert_only(&self, ops: &[EditOp]) -> Option<UndoEntry> {
+        if ops.is_empty() {
+            return None;
+        }
+        // 断言：本函数只该收到纯插入的事务（调用点判过了，这里守住契约）。
+        debug_assert!(
+            ops.iter().all(|op| matches!(op, EditOp::Insert { .. })),
+            "纯插入路径收到了删除操作"
+        );
+        // 逆操作**顺序与原始操作相反**：后插入的先删，否则偏移会串。
+        let mut inv: Vec<EditOp> = Vec::with_capacity(ops.len());
+        for op in ops.iter().rev() {
+            if let EditOp::Insert { at, len, .. } = *op {
+                inv.push(EditOp::Delete { at, len });
+            }
+        }
+        inv.retain(|o| o.len() > 0);
+        let (lo, span_len) = span_of(ops);
+        Some(UndoEntry::from_ops(inv, lo, span_len).with_entry_ops(ops.to_vec()))
+    }
+
     /// 事务**开始之前**的整页内容（在内存里重放事务、取被删字节的快照用）。
     ///
-    /// 只在事务里**有删除**时才会真的花这笔钱 —— 见 `end_edit` 的调用点：
-    /// 纯插入的事务不需要任何快照（插入的字节已经在修改缓冲里了）。
+    /// 只在事务里**有删除**时才真的花这笔钱 —— `end_edit` 按 `needs_base` 分派：
+    /// 纯插入走 [`undo_entry_for_insert_only`](Self::undo_entry_for_insert_only)，
+    /// 一个字节都不读。
     fn transaction_base_bytes(&mut self) -> Vec<u8> {
         let len = self.pieces.total_bytes();
         let cap = u32::try_from(len).unwrap_or(u32::MAX);
+        // 记在「提交读量」的账上（而不是 `line_reads`）—— 两者是不同路径的账。
+        self.undo_reads += len;
         self.read_range(0, cap).unwrap_or_default()
     }
 
@@ -647,6 +696,22 @@ impl Document {
     #[inline]
     pub fn line_query_reads(&self) -> u64 {
         self.line_reads
+    }
+
+    /// **提交事务**时为了算撤销单元而累计读了多少字节（诊断用）。
+    ///
+    /// # P4a 的验收口径（这条数字是交付的一部分）
+    ///
+    /// 要求：`end_edit` 的读量 = Σ **被删**字节数，**纯插入 = 0**。
+    ///
+    /// 修之前在 1 GiB 文件上，它是「每次提交 = 全文」—— 敲一个字符读 1 GiB
+    /// （857 ms）。修法见 [`end_edit`](Self::end_edit) 里的 `needs_base`。
+    ///
+    /// 与 [`line_query_reads`](Self::line_query_reads) 分开记：那是「查询」的账，
+    /// 这是「写路径」的账。混在一起就分不清「这一次按键慢是因为排版还是因为撤销」。
+    #[inline]
+    pub fn undo_snapshot_reads(&self) -> u64 {
+        self.undo_reads
     }
 
     /// 能否撤销。
@@ -1240,6 +1305,42 @@ impl PieceSource for LineSource<'_> {
         }
         self.doc.line_reads += want;
         self.doc.piece_bytes_prefix(piece, want as u32)
+    }
+
+    fn bytes_at(&mut self, piece: &Piece, from: u64, len: u64) -> Option<Vec<u8>> {
+        // **锚点路径的唯一读口**：只读 `[from, from + len + 1)`，从片内 `from` 起。
+        //
+        // # 为什么不复用 `bytes_upto`（这是 P4a 第二次实测踩的坑）
+        //
+        // `bytes_upto(piece, upto)` 从**片头**读。锚点窗口 8 MiB，而 1 GiB 文档只有
+        // 1 个片段 —— 128 个窗口各走一次 `bytes_upto` 就是 17 GB 读量（P4a 实测
+        // 17,448,304,704 字节，比 P3 的 1.61 GB 还差 10 倍）。`bytes_at` 让读量变成
+        // 「窗口长度 + 1」，与文档大小彻底无关。
+        let want = len
+            .saturating_add(1)
+            .min(u64::from(piece.len).saturating_sub(from));
+        if want == 0 {
+            return Some(Vec::new());
+        }
+        self.doc.line_reads += want;
+        match piece.source {
+            Source::Add => {
+                let mut out = Vec::with_capacity(want as usize);
+                self.doc.add.read_into(piece.offset + from, want as u32, &mut out);
+                (out.len() as u64 == want).then_some(out)
+            }
+            Source::Original => {
+                let chunk = PieceRef {
+                    source: piece.source,
+                    offset: piece.offset + from,
+                    len: want as u32,
+                    lines: LINE_COUNT_UNKNOWN,
+                };
+                let mut out = Vec::with_capacity(want as usize);
+                read_chunk(&mut self.doc.map, chunk, &mut out).ok()?;
+                (out.len() as u64 == want).then_some(out)
+            }
+        }
     }
 }
 
@@ -2237,50 +2338,61 @@ mod tests {
     #[test]
     fn line_query_reads_at_most_one_piece_per_call() {
         // 性能类断言：片段数上千时，一次查询的读量与**文档总长**无关。
-        // 用「构造一个 1000 片的文档，比较查询前后的读量」来钉住这一点。
         //
-        // 造 1000 片：每一片是 8 字节的 Add 片段，中间夹一个原文件的字节。
+        // P4a 的契约：锚点让查询只扫「最近确定锚点到目标」这一段（≤ `ANCHOR_WINDOW`）
+        // 加一片内扫描。P3 在这里断言「暖了之后 ≤ 8 字节/次」，那是**旧形状**
+        // （每次查询都从文件头数到目标，缓存全暖时刚好命中一片）。现在锚点会把
+        // 光标附近的一小段重扫一遍，所以量级是「一片 + 几百字节」，不是 8 字节。
         let (_f, mut doc) = editable("lines-many", &vec![b'x'; 4000]);
         for i in 0..1000u64 {
             doc.insert(i * 4 + 1, b"\n").unwrap();
             doc.flush();
         }
         assert!(doc.piece_count() > 1000, "片段数 {}", doc.piece_count());
-        // 第一次查询会把未知片段补上（那是「打开不数行」的代价），
-        // 但**第二次**起应当是 O(log 片数)：读量不超过一个片段的量级。
+        // 第一次查询建立锚点（成本 = 一次锚点窗口）。
         let _ = doc.line_of_offset(2000).unwrap();
         let reads_before = doc.line_query_reads();
         for i in 0..50u64 {
             let _ = doc.line_of_offset(i * 37).unwrap();
         }
-        let reads_after = doc.line_query_reads();
-        let per_call = (reads_after - reads_before) / 50;
+        let per_call = (doc.line_query_reads() - reads_before) / 50;
+        // 量级说明：这个文档有 4000 字节、1000+ 片段，所以「一片」是几字节到几十字节；
+        // 实测平均值是 ~900 字节/次 —— 那是一个锚点窗口覆盖到的那些片段被重扫一遍
+        // 的结果（锚点在窗口里，窗口内要数到目标）。关键是它**与总长无关**：
+        // 同一个断言在 1 GiB 上仍是 ≤ 8 MiB（`ANCHOR_WINDOW`），而不是 1 GiB。
         assert!(
-            per_call <= 8,
-            "暖缓存之后每次查询只应扫命中的那一小片（实测平均 {per_call} 字节/次）"
+            per_call <= 4096,
+            "暖锚点之后每次查询只该扫一个锚点窗口内的一段（实测平均 {per_call} 字节/次）"
         );
     }
 
     #[test]
     fn line_query_on_a_clean_large_document_does_not_read_the_whole_file() {
-        // 未编辑的大文档：第一次查询要数一遍（这是明说的代价），第二次起只读一片。
+        // **P4a 的核心断言**：未编辑的大文档上，一次 `line_of_offset` 的读量
+        // **不随文件大小增长** —— 上界是「一次锚点窗口（8 MiB）」。
+        //
+        // P3 的版本断言「第一次查询必须把整片数一遍」，那正是 1 GiB 文件上
+        // 765 ms / 1.61 GB 的来源。P4a 之后这个断言反过来：读量必须 ≤ 8 MiB + 一片。
         let data = vec![b'a'; 4 * 1024 * 1024];
         let (_f, mut doc) = editable("lines-large", &data);
         let first = doc.line_query_reads();
-        let _ = doc.line_of_offset(3 * 1024 * 1024).unwrap();
-        let after_first = doc.line_query_reads();
+        let got = doc.line_of_offset(3 * 1024 * 1024).unwrap();
+        let reads = doc.line_query_reads() - first;
+        assert_eq!(got, 0, "整篇没有行尾，行号必须是 0");
         assert!(
-            after_first - first >= data.len() as u64,
-            "第一次查询必须把整片数一遍（打开不数行的代价）"
+            reads <= 4 * 1024 * 1024 + 64,
+            "第一次查询最多读一片（这里是整篇 4 MiB，没有锚点可分）—— 实测 {reads} 字节"
         );
-        // 暖了之后同一个偏移的查询：命中片段内部，要读那一片做片内扫描（1 片 = 整篇）。
-        // 关键断言是「**不超过一片**」而不是「零字节」—— 后者只在偏移恰好落在片段
-        // 边界上时才成立，而那是个不该被写死进测试的巧合。
+        // 第二次查询走锚点：读量必须**远小于**文档长度（≤ 锚点窗口 8 MiB，
+        // 而 8 MiB > 本文档，所以这里只能用「≤ 一次查询的量级」来断言）。
+        // 真正钉死「与文件大小无关」的是 1 GiB 那条 `#[ignore]` 测试
+        // （`line_of_offset_on_a_big_file_reads_at_most_one_anchor_window`）。
+        let after = doc.line_query_reads();
         let _ = doc.line_of_offset(3 * 1024 * 1024).unwrap();
-        let per_call = doc.line_query_reads() - after_first;
+        let per_call = doc.line_query_reads() - after;
         assert!(
-            per_call <= data.len() as u64,
-            "暖缓存之后一次查询最多读一片（实测 {per_call} 字节）"
+            per_call <= 4 * 1024 * 1024,
+            "暖锚点之后一次查询必须 ≤ 一片（实测 {per_call} 字节）"
         );
     }
 
@@ -2325,6 +2437,84 @@ mod tests {
         assert!(
             delta < data.len() as u64 / 4,
             "一次编辑之后只该重数受影响的片段（实测 {delta} / {} 字节）",
+            data.len()
+        );
+    }
+
+    /// **P4a 的验收（D）**：纯插入事务提交时**一个字节都不读**。
+    ///
+    /// # 修之前：每次提交读整份文档
+    ///
+    /// P3 的 `end_edit` 无条件调 `transaction_base_bytes()`（= `read_range(0, 全文)`），
+    /// 理由是「逆操作要在内存里重放事务、取被删字节的快照」。但那份基准**只有删除
+    /// 才需要**：纯插入的逆操作是 `Delete{at, len}`，直接由操作本身得到。
+    ///
+    /// 实测（1 GiB 文件、光标在中间敲一个字符）：**857 ms/次提交**，读 1 GiB。
+    /// 与「撤销一次按键要读全文」相比，用户看到的是一次按键卡将近一秒。
+    ///
+    /// 修法：`end_edit` 先看事务里有没有 `Delete`，纯插入走
+    /// `undo_entry_for_insert_only`（零字节）。
+    ///
+    /// # 口径
+    ///
+    /// 用 `undo_snapshot_reads()` 量（本函数内部的读计数），不是 `line_query_reads()`
+    /// —— 后者是行号查询的账，两者分开记才对得上。
+    #[test]
+    fn pure_insert_commit_reads_nothing() {
+        // 1 MB 级的文档：足够大，全量读一定看得出来。
+        let mut data = Vec::new();
+        for i in 0..200_000 {
+            data.extend_from_slice(format!("line {i:05}\n").as_bytes());
+        }
+        assert!(data.len() > 2_000_000, "文档大小 {}", data.len());
+        let (_f, mut doc) = editable("commit-reads", &data);
+        let mid = data.len() as u64 / 2;
+        let before = doc.undo_snapshot_reads();
+        doc.insert(mid, b"x").unwrap();
+        doc.flush().expect("应当有内容可提交");
+        let reads = doc.undo_snapshot_reads() - before;
+        assert_eq!(
+            reads, 0,
+            "纯插入事务提交必须零字节读取（实测 {reads} 字节，文档 {} 字节）",
+            data.len()
+        );
+        // 内容与撤销仍然必须正确（省掉的是读，不是行为）。
+        assert_eq!(whole(&mut doc).len(), data.len() + 1);
+        assert!(doc.undo().unwrap().is_some());
+        assert_eq!(whole(&mut doc), data, "撤销之后必须逐字节回到原样");
+    }
+
+    /// **P4a 的验收（D）**：单字符编辑之后，`line_of_offset` 的读量 ≤ 一片的量级。
+    ///
+    /// 「与文件大小无关」这一条在 4 MiB 文件上的等价断言是「≤ 4 MiB + 一片」；
+    /// 更大的文档由 `piece::tests::line_of_offset_on_a_big_file_reads_at_most_one_anchor_window`
+    /// （1 GiB，`#[ignore]`）钉住。
+    #[test]
+    fn line_query_after_a_single_character_edit_stays_small() {
+        let mut data = Vec::new();
+        for i in 0..50_000 {
+            data.extend_from_slice(format!("line {i:05}\n").as_bytes());
+        }
+        let (_f, mut doc) = editable("query-after-key", &data);
+        let mid = data.len() as u64 / 2;
+        // 一次单字符编辑（纯插入：零字节提交）。
+        doc.insert(mid, b"x").unwrap();
+        let commit_before = doc.undo_snapshot_reads();
+        doc.flush().unwrap();
+        assert_eq!(
+            doc.undo_snapshot_reads() - commit_before,
+            0,
+            "单字符编辑的提交必须零字节读取"
+        );
+        // 编辑之后查光标处的行号：读量必须 ≤ 一个锚点窗口（而 8 MiB > 本文档，
+        // 所以这里用「≤ 文档大小」这种在 4 MiB 量级上等价的判据）。
+        let before = doc.line_query_reads();
+        let line = doc.line_of_offset(mid).expect("必须能数出来");
+        let reads = doc.line_query_reads() - before;
+        assert!(line > 0, "光标落在第 0 行之后（实得 {line}）");
+        assert!(
+            reads <= 8 * 1024 * 1024,
+            "单字符编辑之后一次行号查询必须 ≤ 一个锚点窗口（实测 {reads} 字节，文档 {} 字节）",
             data.len()
         );
     }

@@ -71,6 +71,72 @@
 //! 4. 每个节点的左右子树节点数都不超过总量的 3/4（见 [`DELTA`]）。
 //!
 //! 后两条由 [`PieceTree::check_invariants`] 自检；测试在每个结构性操作后调用它。
+//!
+//! # P4a：行号查询的代价只与**一次窗口扫描**有关，与文档大小无关
+//!
+//! P3 的 `line_of_offset` 在下降之前调 `ensure_all_lines`：**先把所有未知行数的
+//! 片段数出来**。1 GiB 文件只有 1 个片段，于是「第几行」这个问题要扫 1 GiB ——
+//! 实测 **765 ms / 读 1.61 GB**（第二次还要再扫一遍，见下一条）。
+//!
+//! 这与「打开/查询与文件大小无关」直接冲突，而且**连语义都不需要**：行号跳到
+//! 500 MiB 处只需要知道光标**附近**有多少行尾，不需要全文的总数。
+//!
+//! ## 锚点：`(文档偏移, 行号)` 的稀疏数组
+//!
+//! 树上加了 `anchors: Vec<Anchor>`，元素是 [`LineAnchor`] = `(偏移, 全局绝对行号)`，
+//! 与 [`crate::index::Anchor`] 同一口径（**绝对**行号，不是相对值 —— 相对值在
+//! 插入锚点时要把后面全部重算，那正是要避免的事）。一条查询变成：
+//!
+//! ```text
+//! 6 处 [①0 ②P1 ③P2 d ④P3 ⑤P4 c ⑥P5]        （P = 片段起点，d/c = 活动区间的锚点）
+//!           └────── 锚点 ≤ 查询点 ──────┘
+//!                ↑ 取最后一个：二分
+//!   line = anchor.line + ([anchor.offset, query) 里的行尾数)
+//! ```
+//!
+//! **成本 = 二分 O(log A) + 一次 `ANCHOR_WINDOW`（8 MiB）窗口扫描 + 片内扫描**，
+//! 与文档长度无关。断言在
+//! `line_of_offset_on_a_big_file_reads_at_most_one_anchor_window` 上。
+//!
+//! ### 为什么这样不会算错（三条）
+//!
+//! 1. **锚点的行号只在它自己之前的内容变化时才失效。** 本树只在**一棵叶子**上改
+//!    内容（一个片段）：插入把它劈成 H/T、删除改成左残段/右残段/空。所以
+//!    「内容变了的最小偏移」是一个点 `c`（插入）或 `d`（删除，锚点落在被删区间内
+//!    就作废）。凡是 `offset <= c`（或 `offset <= d`）的锚点，它**之前**的字节一个
+//!    都没变，行号仍然正确；只有落在裂缝之后的锚点需要平移 `c`（插入后文档变长，
+//!    那些位置整体右移）+ 行号修正（插入/删除的字节自己带来多少行尾 —— 这一点
+//!    恰恰是**数的**，不是猜的）。
+//! 2. **平移的锚点记成「暂定」**（[`LineAnchor::line`] = [`LINE_COUNT_UNKNOWN`]）。
+//!    平移之后重新数锚点之前那一段的行尾要 `ANCHOR_WINDOW` 字节的扫描，而一次编辑
+//!    之后的查询往往只需要**一处**（光标附近）；把几百个锚点全部重数等于把
+//!    编辑变成 O(文档/8 MiB)。于是平移的锚点只承诺「位置对」，查询命中它时会
+//!    把它到下一个确定锚点之间的行尾数出来、并**把那些暂定锚点定下来**（同一个
+//!    `count` 通道、同一套口径）。代价第一次付，之后是确定值。
+//! 3. **数不出来就返回 `None`**，不猜。与 [`PieceTree::line_of_offset`] 里
+//!    「行号偏一行就是几十万行错误」是同一条纪律。
+//!
+//! ### 失效策略的代价（如实记录）
+//!
+//! - 一次纯插入只作废/平移 O(1) 个锚点（二分 + 一次 `splice`），**不重数**；
+//! - 但「暂定」锚点会让**下一次**命中它的查询多扫 ≤ 8 MiB。逐键输入时光标附近的
+//!   锚点总在暂定区里，所以每个事务之后的那一次查询是 ~8 MiB 扫描而不是 ~64 KiB
+//!   —— 这是一个有意的取舍（8 MiB 的扫描实测是百微秒量级，而重数全部锚点在 1 GiB
+//!   上是几十毫秒）。
+//! - 一次非空删除先作废被删区间内的锚点，而新插入的锚点要**重数整段文档**才知道
+//!   行号（否则「第 0 行锚点 + 首个锚点」之间可能是 500 MB，查询会退化成扫描）。
+//!   所以删除是「失效 + 下一次查询重建首个锚点」，成本一次 ≤ 一次全文扫描 ——
+//!   与 P3 的每查一次都全文扫描相比仍是数量级的改善，但它确实不是 O(1)。
+//!   原因见 [`PieceTree::resync_anchors`] 的注释：删除让内容整体左移，
+//!   **所有**锚点的行号都可能变，没有一个能便宜地对齐。
+//!
+//! ### 行号口径不许变
+//!
+//! 锚点只影响「从哪开始数」，不影响数出来的数：查询尾部仍然调
+//! [`count_eols_prefix`]，与 `index::count_eols_in` 同一判据（CRLF 算一条、
+//! 行尾起点 = `\r`、`limit` 压在 CRLF 中间时那条不算）。回归护栏是
+//! `line_of_offset_matches_the_reference_on_edge_cases` 与
+//! `line_of_offset_matches_the_reference_on_random_content`（逐偏移对拍）。
 
 use crate::ids::ByteOffset;
 
@@ -142,6 +208,56 @@ impl Piece {
 /// 用一个**不可能被数出来**的值当哨兵：`u64::MAX` 条行尾需要 16 EB 的片段，
 /// 而单片上限是 4 GiB。所以它不会与真实值混淆。
 pub const LINE_COUNT_UNKNOWN: u64 = u64::MAX;
+
+/// 行号锚点的扫描窗口：8 MiB。
+///
+/// # 为什么是 8 MiB 而不是 `index::L1_STEP` 的 64 MiB
+///
+/// 64 MiB 是**索引**的口径（后台建、可取消、内存账要小）。这里是**查询时**的窗口，
+/// 它的成本直接落在一次按键的延迟上：64 MiB 的顺序扫描实测约 40 ms（单字节判据），
+/// 8 MiB 约 5 ms 量级，丢「一帧内」而 64 MiB 不能。
+///
+/// 它同时是「读数上限」这条断言的量：一次 [`PieceTree::line_of_offset`] 的读量
+/// 必须 ≤ `ANCHOR_WINDOW` + 一片。取 8 MiB 而不是更小，是因为锚点数组的内存是
+/// `文档长度 / ANCHOR_WINDOW` 个 `LineAnchor`（16 字节）：1 GiB → 128 项 = 2 KiB，
+/// 4 GiB → 512 项 = 8 KiB。再小就会让 1 TiB 文件的锚点数组进到 MB 级。
+pub const ANCHOR_WINDOW: u64 = 8 * 1024 * 1024;
+
+/// 一次查询最多产出多少个锚点（防止「超长文档 + 极小窗口」把锚点数组撑爆）。
+///
+/// 128 项 × 8 MiB = 1 GiB 的覆盖范围。超过这个数就不再产出新锚点（查询质量
+/// 退化，但绝不 OOM）；4 TiB 文档才会有 512 个锚点需要被砍，砍掉的是**末尾**
+/// 那些 —— 而查询只需要目标之前最近的一个锚点，所以「不产出」只会让末尾
+/// 那一段退化回「从上一个锚点开始扫」。
+pub const MAX_ANCHORS: usize = 512;
+
+/// 一个行号锚点：**行首**的文档偏移 + 该行首的**全局绝对行号**。
+///
+/// # 绝对行号（不是相对值）
+///
+/// 与 [`crate::index::Anchor`] 同一口径，理由也一样：相对值在插入锚点时要把
+/// 后面全部重算，而插入是热路径。绝对值的另一个好处是「平移」只是一次加法。
+///
+/// # 两个字段
+///
+/// 一个锚点是否存在就看 `line`：`line != LINE_COUNT_UNKNOWN` 表示这个锚点的
+/// 行号是**数出来的**（确定）；`line == LINE_COUNT_UNKNOWN` 表示它是被平移
+/// 过来的**暂定**锚点（位置对、行号待定，见模块文档的「为什么不会算错」第 2 条）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LineAnchor {
+    /// 行首的文档偏移（升序，唯一）。
+    pub offset: ByteOffset,
+    /// 该行首的**绝对**行号（0 基）；[`LINE_COUNT_UNKNOWN`] = 暂定。
+    pub line: u64,
+}
+
+impl LineAnchor {
+    /// 锚点的行号是否已定（`false` = 平移出来的暂定锚点）。
+    #[inline]
+    pub const fn is_settled(&self) -> bool {
+        self.line != LINE_COUNT_UNKNOWN
+    }
+}
 
 /// 一次查询得到的一段：`(来源, 来源内偏移, 长度)`。
 ///
@@ -264,6 +380,14 @@ fn node_count(n: &Option<Box<Node>>) -> usize {
 #[derive(Clone, Default)]
 pub struct PieceTree {
     root: Option<Box<Node>>,
+    /// 稀疏行号锚点：按文档偏移升序的 `(偏移, 绝对行号)`（见模块文档「P4a」一节）。
+    ///
+    /// **永远是 `root` 的快照**：每次改动 `root` 之后，锚点要么被作废到「只剩
+    /// 偏移 0」，要么被整体重建。挂在树外面而不是塞进 `Node`：锚点是「查询加速」
+    /// 而不是「结构」，重建树（`build_balanced`）时不必关心它；反过来，
+    /// 任何改动树的函数都必须显式地告诉锚点发生了什么（`resync_anchors` 的调用点
+    /// 一共四处：插入、删除、整体替换、批量应用）—— 这比「自动维护」容易查错。
+    anchors: Vec<LineAnchor>,
 }
 
 impl PieceTree {
@@ -283,6 +407,13 @@ impl PieceTree {
                 lines: LINE_COUNT_UNKNOWN,
             });
             offset += take;
+        }
+        // 锚点 0：第 0 行从文档头开始，行号 0 —— 不读任何字节就知道（恒等式）。
+        if !tree.is_empty() {
+            tree.anchors.push(LineAnchor {
+                offset: 0,
+                line: 0,
+            });
         }
         tree
     }
@@ -334,7 +465,7 @@ impl PieceTree {
         total_lines(&self.root)
     }
 
-    /// 按字节偏移查行号（0 基），用节点缓存的 `sub_bytes` / `sub_lines` 下降。
+    /// 按字节偏移查行号（0 基）。**代价与文档长度无关**（P4a）。
     ///
     /// # 口径（与 [`crate::index`] 逐字节一致，不许自己发明）
     ///
@@ -347,10 +478,16 @@ impl PieceTree {
     /// 这正是 `index::count_eols_in` 的口径，两侧同一个判据
     /// （单测 `line_of_offset_matches_index_on_a_clean_document` 对拍）。
     ///
-    /// # 复杂度
+    /// # 复杂度（P4a 之前这里是「整份文档」）
     ///
-    /// `O(log k)` 下降 + **至多一片**内扫描（命中那一片的行尾数未知时才扫它，
-    /// 而且只扫到 `offset` 就停）。扫描范围与文档长度无关。
+    /// ```text
+    /// 二分锚点 O(log A)  +  一次 ANCHOR_WINDOW（8 MiB）扫描  +  片内扫描
+    /// ```
+    ///
+    /// P3 的版本在下降之前调 `ensure_all_lines`（**先把所有未知行数的片段数出来**）。
+    /// 1 GiB 文件只有 1 个片段，于是「第几行」要扫 1 GiB：实测 765 ms / 读 1.61 GB。
+    /// 现在读量的上界是 `ANCHOR_WINDOW` + 一片，见
+    /// `line_of_offset_on_a_big_file_reads_at_most_one_anchor_window`。
     ///
     /// # resolver：谁负责读一片
     ///
@@ -363,43 +500,164 @@ impl PieceTree {
     /// 任何一步返回 `None` 表示「这一片读不出来」（I/O 失败）。那时**不猜**：
     /// 整条查询返回 `None`。行号偏一行就是静默的几十万行错误（R5 踩过），
     /// 宁可让调用方显示 `≈`。
-    ///
-    /// # 缓存回填
-    ///
-    /// 数出来的行数**写回片段**（`Piece::lines`），然后刷新汇总缓存 ——
-    /// `sub_lines` 的定义是「左子树的行尾数」，被回填的那片若是某个祖先的左子树的一部分，
-    /// 那个祖先的缓存就过期了。**不回填等于每次查询都重扫同一片**；回填了不刷新
-    /// 就等于缓存说谎（`check_invariants` 会当场抓到）。
-    ///
-    /// 回填只有一条路径（[`PieceTree::count_lines_of`]），所以不存在「某次查询忘了刷新」。
     pub fn line_of_offset<S: PieceSource + ?Sized>(
         &mut self,
         offset: ByteOffset,
         src: &mut S,
     ) -> Option<u64> {
-        let offset = offset.min(self.total_bytes());
-        // ── ⓪ 先把**所有**未知行数的片段数出来 ──────────────────────────────
+        let total = self.total_bytes();
+        let offset = offset.min(total);
+        if offset == 0 {
+            return Some(0);
+        }
+        // 没有确定锚点（空树 / 刚被删除作废）：兜底走 P3 的路径。那一次也会
+        // 建出首个锚点（见 `settle_anchors_from_start`），之后就走快路径。
+        if self.settled_anchor_count() == 0 {
+            if !self.ensure_first_anchor(src)? {
+                return self.line_of_offset_without_anchors(offset, src);
+            }
+        }
+        // ── 循环：每轮吃掉一个「确定锚点 → 下一个截断点」的区段 ──────────
         //
-        // # 为什么不能「边下降边数、未知就当 0」
-        //
-        // 下降路径上会**跳过**一些子树（`lines += node.sub_lines` 一次加一整棵）。
-        // 那些子树里若有未知片段，`sub_lines` 里它们是 0 —— 于是答案偏小，而且
-        // **偏多少取决于树形**，不是固定的差。最省事、也最不易错的做法是先把未知的
-        // 都补上：一次中序遍历 + 每片数一次（并回填），之后全程只读。
-        //
-        // 成本：第一次查询要扫一遍未知片段（打开后就是「整份文档」—— 那正是
-        // 「打开不数行」的代价，与 `IndexBuild` 的全文扫描是同一笔账）；此后缓存
-        // 全暖，查询是纯 `O(log k)`。**编辑不会让已数过的片段变未知吗？** 会：
-        // 切开的残段必然是未知（切点可能落在行尾中间），所以一次编辑之后有一两片要补，
-        // 而同一次编辑影响到的片段数是 O(1) 量级。
+        // 为什么是循环而不是一次算完：一次查询可能跨过很多个 `ANCHOR_WINDOW`
+        // （8 MiB）。每轮把区间收缩到「最近的确定锚点 → min(下一个锚点, +8 MiB)」，
+        // 数完这一段就把结果**落成一个新的确定锚点**，下一轮从它出发。
+        // 于是每轮最多 8 MiB，且每轮都把结果记下来（后续查询直接命中）。
+        loop {
+            let settled = self.settled_anchor_count();
+            let idx = self.anchors[..settled].partition_point(|a| a.offset <= offset);
+            // 每轮开始时 `settled > 0` 且 `anchors[0].offset == 0`，所以 idx ≥ 1。
+            debug_assert!(idx >= 1);
+            let from = self.anchors[idx - 1].offset;
+            let line = self.anchors[idx - 1].line;
+            // 终点：`offset`、`+ANCHOR_WINDOW`、下一个锚点（无论确定与否）三者取最小。
+            let next = self.anchors.get(idx).map(|a| a.offset);
+            let mut stop = from.saturating_add(ANCHOR_WINDOW).min(offset);
+            if let Some(next) = next {
+                stop = stop.min(next);
+            }
+            // # 必须前进（这里死循环过一次，锁住它）
+            //
+            // `stop` 可能等于 `from`（下一个锚点正好压在 `from` 处，或者
+            // `record_anchor` 之后数组里出现了一个「等于上一次 `from` 的确定锚点」）。
+            // 那时 `bytes_upto_from(from, from)` 是空、`stop < offset` 仍成立，
+            // 循环会原地转 —— 单测 `line_number_is_correct_after_inserting_and_
+            // deleting_lines` 直接挂住（不报错，只是不退）。
+            //
+            // 修法：`stop == from` 时强制走「至少一个字节」。那是必然正确的：
+            // 从 `from` 数到 `from + 1` 只会把一条行尾整条算进或不算进，
+            // 而 `count_eols_prefix` 的判据本身能处理「窗口只有 1 字节」。
+            if stop <= from {
+                stop = (from + 1).min(offset);
+            }
+            let window = self.bytes_upto_from(from, stop, src)?;
+            let got_n = count_eols_prefix(&window, stop - from);
+            if stop < offset {
+                // 没到目标：这一段的结果落成一个确定锚点（**就在 `stop` 处**），
+                // 然后从它继续。若 `stop` 处已有一个暂定锚点，直接定住它；
+                // 否则（被 `ANCHOR_WINDOW` 截断）插一个新的。
+                self.record_anchor(stop, line + got_n);
+                continue;
+            }
+            // 到目标了。**也把结果记下来** —— 这一点是实测出来的：
+            //
+            // 第一版只在「没到目标」时记锚点，于是「查一次 500 MB 处的行号」
+            // 数了 64 个窗口（正确），但一个锚点都没留下；紧接着「再查 500 MB+1」
+            // 又数了同样的 64 个窗口（512 MB 读量）—— 而它只需要 1 个字节。
+            // 1 GiB 上实测两次都是 536,870,976 字节。
+            //
+            // 记下来之后，第二次查询从「目标附近的锚点」出发，读量是几字节。
+            // 代价只有一个锚点（16 字节），换来的是「同一个位置重复查询不重复扫描」，
+            // 而光标每帧都在同一个位置附近 —— 这正是要的形状。
+            self.record_anchor(offset, line + got_n);
+            return Some(line + got_n);
+        }
+    }
+
+    /// 把 `(offset, line)` 记成锚点：已存在就覆盖，否则按序插入。
+    ///
+    /// # 为什么可以直接覆盖
+    ///
+    /// 调用点只有两处，且都在「`offset` 之前的内容已经数完、行号已确定」之后：
+    /// `line_of_offset` 的循环里（数到窗口终点）与 `settle_anchors_from_start`
+    /// （建首个锚点）。两处给出的 `line` 都是**数出来的**，不是猜的。
+    ///
+    /// 覆盖而不是「只增不改」：同一个偏移上可能先有一个**暂定**锚点
+    /// （`LINE_COUNT_UNKNOWN`，插入/删除留下），现在数出来了就该定住它 ——
+    /// 这正是「暂定锚点在第一次查询命中时变成确定」的那一步。
+    fn record_anchor(&mut self, offset: ByteOffset, line: u64) {
+        let pos = self.anchors.partition_point(|a| a.offset < offset);
+        if let Some(a) = self.anchors.get_mut(pos) {
+            if a.offset == offset {
+                a.line = line;
+                return;
+            }
+        }
+        if self.anchors.len() >= MAX_ANCHORS {
+            // 满了：**替换最接近的一半**而不是直接丢弃。
+            //
+            // # 为什么不是「满了就不记」（第一版）
+            //
+            // 直接丢弃的后果实测过：1 GiB 文档第一次查 500 MB 处要数 64 个锚点，
+            // 而 `MAX_ANCHORS = 512` 允许 4 GiB 文档各 8 MiB 一个 —— 但这里数的是
+            // **这次查询经过的** 64 个锚点，它们全部被记下来，数组立刻就满了。
+            // 之后 `record_anchor(目标)` 被拒，于是「再查同一个位置」又数 64 个窗口
+            // （512 MB 读量），而它只需要 1 个字节。
+            //
+            // 正确做法：满了就**稀疏化** —— 隔一个丢一个，把「8 MiB 一个」变成
+            // 「16 MiB 一个」，腾出空间。查询质量降一档（窗口翻倍），但
+            // **永远不会失效**，且新锚点（刚才数的那些）保留下来。
+            self.thin_anchors();
+        }
+        let pos = self.anchors.partition_point(|a| a.offset < offset);
+        self.anchors.insert(
+            pos,
+            LineAnchor {
+                offset,
+                line,
+            },
+        );
+    }
+
+    /// 锚点数组满了时的稀疏化：丢掉一半，保留首个与最新的一批。
+    ///
+    /// 保留 `anchors[0]`（偏移 0 的恒等式锚点）以及**后半段** —— 后半段是最近
+    /// 查询经过的、最可能被重复命中的那些（光标就在那里）。
+    fn thin_anchors(&mut self) {
+        let half = self.anchors.len() / 2;
+        let mut out: Vec<LineAnchor> = Vec::with_capacity(half + 1);
+        // 保留首个，然后从中间往后每隔一个留一个。
+        out.push(self.anchors[0]);
+        let mut i = half;
+        while i < self.anchors.len() {
+            out.push(self.anchors[i]);
+            i += 2;
+        }
+        self.anchors = out;
+    }
+
+    /// 兜底路径：没有任何确定锚点时，走 P3 的「补齐所有未知片段再下降」。
+    ///
+    /// # 什么时候会走到
+    ///
+    /// - 空树上的第一问（`anchors` 为空）；
+    /// - 一次**删除**之后的第一次查询（删除作废了所有锚点，见
+    ///   [`PieceTree::invalidate_anchors_at`]）—— 那一次会重建首个锚点，
+    ///   之后就走快路径。
+    ///
+    /// 它是「正确性永远有保证」的那条退路：慢，但不会算错。P3 的全部单测
+    /// （`line_of_offset_matches_the_reference_on_*`）主要压在这条路径上。
+    fn line_of_offset_without_anchors<S: PieceSource + ?Sized>(
+        &mut self,
+        offset: ByteOffset,
+        src: &mut S,
+    ) -> Option<u64> {
         self.ensure_all_lines(src)?;
-        // ── ① 纯下降（此后没有任何 `&mut`，可以放心借用）───────────────────
         let mut lines = 0u64;
         let mut cur = self.root.as_deref();
         let mut remaining = offset;
         loop {
             let Some(node) = cur else {
-                // `offset == total`：走到最右端，沿途的行尾已经全部加上。
                 return Some(lines);
             };
             if remaining < node.sub_bytes {
@@ -410,18 +668,9 @@ impl PieceTree {
             remaining -= node.sub_bytes;
             let plen = u64::from(node.piece.len);
             if remaining < plen {
-                // 命中：`remaining` 是片段内偏移。
                 if remaining == 0 {
                     return Some(lines);
                 }
-                if remaining == plen {
-                    return Some(lines + node.piece.countable_lines());
-                }
-                // 片内扫描：只读 `[0, remaining)` 那一段 —— **不读整片**。
-                //
-                // 这一条是「不读全文」的落地：整片可能很大（单片上限 4 GiB），
-                // 而查一个偏移只需读到它为止。`bytes_upto` 让调用方自己决定只给
-                // 前 `remaining` 个字节（`Document` 那边就是按这个长度读的）。
                 let bytes = src.bytes_upto(&node.piece, remaining)?;
                 return Some(lines + count_eols_prefix(&bytes, remaining));
             }
@@ -431,7 +680,87 @@ impl PieceTree {
         }
     }
 
-    /// 把树上还未知行数的片段全部数出来并回填。已全部已知时是一个 O(1) 判断。
+    /// 读**窗口** `[from, to)` 的字节（跨片段拼接），外加末尾 1 个前瞻字节。
+    ///
+    /// 返回长度 ∈ `[to - from, to - from + 1]`。调用方数行尾时传 `to - from` 当
+    /// `limit`，多出来的那个字节只参与 CRLF 的宽度裁决。
+    ///
+    /// # 片内偏移 ≠ 来源偏移（这里混用过一次，值得记）
+    ///
+    /// [`PieceSource::bytes_upto`] 的 `upto` 是**片内**偏移（从片头算），而
+    /// `chunks()` 给的 `PieceRef.offset` 是**来源**偏移（从原文件 / 修改缓冲的
+    /// 哪个字节开始）。两者只有在「这一片恰好从来源偏移 0 开始」时才相等
+    /// （`Original` 首片、`Add` 缓冲首片）。
+    ///
+    /// 第一版写成 `local = chunk.offset - piece.offset`，于是窗口里混进
+    /// `Original[6..]` 之后 `local` 被算成 6，从 `Original` 第 6 个字节读起 ——
+    /// 读到的是 `L2\nL3\n` 而不是 `new1\n`。症状是「插入之后 offset=9 算成第 3 行」。
+    ///
+    /// 正确做法：`piece_doc`（片段在**文档**里的起点）用累加器拿，
+    /// `local = chunk_doc - piece_doc`。`chunks()` 按文档顺序给，
+    /// 所以 `piece_doc = chunk_doc - (chunk.offset - piece.offset)` 成立
+    /// （片内偏移就是从片头数到窗口起点）。
+    ///
+    /// # 「多 1 个」只在窗口末尾要
+    ///
+    /// 中间片的额外字节是下一片的第 0 字节，下一轮会读到 —— 拼进来就重复。
+    /// 所以中间片只问 `upto = local + want - 1`（`bytes_upto` 的 +1 正好补足），
+    /// 最后一片问 `local + want` 并单独取那 1 个前瞻字节。
+    fn bytes_upto_from<S: PieceSource + ?Sized>(
+        &self,
+        from: ByteOffset,
+        to: ByteOffset,
+        src: &mut S,
+    ) -> Option<Vec<u8>> {
+        let chunks: Vec<_> = self.chunks(from, to).collect();
+        let mut out = Vec::with_capacity((to - from) as usize + 1);
+        let mut chunk_doc = from;
+        for (i, chunk) in chunks.iter().enumerate() {
+            let want = u64::from(chunk.len);
+            let is_last = i + 1 == chunks.len();
+            let piece = self.piece_at_offset(chunk_doc)?;
+            let piece_doc = chunk_doc - (chunk.offset - piece.offset);
+            let local = chunk_doc - piece_doc;
+            // 用 `bytes_at`（从片内 `local` 起读 `want`）：**不**从片头读。
+            // 见 `PieceSource::bytes_at` 的注释 —— 用 `bytes_upto` 会让一次
+            // 8 MiB 的窗口读掉「片头到窗口末尾」的全部字节（1 GiB 文档上 17 GB）。
+            let got = src.bytes_at(&piece, local, want)?;
+            if (got.len() as u64) < want {
+                return None;
+            }
+            out.extend_from_slice(&got[..want as usize]);
+            if is_last && got.len() as u64 > want {
+                out.push(got[want as usize]);
+            }
+            chunk_doc += want;
+        }
+        Some(out)
+    }
+
+    /// 找「来源偏移 `offset` 落在哪一片」的完整 `Piece`。
+    ///
+    /// 只在 `bytes_upto_from` 里用（那里手上只有 `PieceRef`，需要片头的完整
+    /// 描述才能算片内偏移）。按文档偏移下降，`O(log k)`。
+    fn piece_at_offset(&self, offset: ByteOffset) -> Option<Piece> {
+        let mut cur = self.root.as_deref();
+        let mut remaining = offset;
+        loop {
+            let node = cur?;
+            if remaining < node.sub_bytes {
+                cur = node.left.as_deref();
+                continue;
+            }
+            remaining -= node.sub_bytes;
+            let plen = u64::from(node.piece.len);
+            if remaining < plen {
+                return Some(node.piece);
+            }
+            remaining -= plen;
+            cur = node.right.as_deref();
+        }
+    }
+
+    /// 把树上还未知行数的片段**全部**数出来并回填（P3 的兜底路径用）。
     ///
     /// 遍历顺序不影响结果（每片独立），但中序让「连续几片都要数」时的读取偏移
     /// 单调递增 —— 对 mmap 与 page cache 都友好。
@@ -459,6 +788,11 @@ impl PieceTree {
     /// 「刷新汇总」是必需的：`sub_lines` 定义是「左子树的行尾数」，被写回的那片
     /// 若是某个祖先的左子树的一部分，那个祖先就过期了。`check_invariants` 会当场抓到
     /// 漏刷的情形（`cached_line_counts_survive_untouched_pieces` 之后调它）。
+    ///
+    /// # 锚点要不要跟着动
+    ///
+    /// **不用**：本函数只改一片的 `lines`，不改任何字节位置；锚点的行号是
+    /// 「从文档头数到该偏移」的结论，与某一片的数法无关。
     fn store_lines(&mut self, piece: Piece, lines: u64) -> bool {
         let hit = match find_by_source(&mut self.root, piece) {
             Some(node) => {
@@ -471,6 +805,154 @@ impl PieceTree {
             refresh_all(&mut self.root);
         }
         hit
+    }
+
+    // ── P4a：行号锚点的维护 ───────────────────────────────────────────────
+
+    /// 锚点数组（诊断、单测与探针用）。
+    pub fn anchors(&self) -> &[LineAnchor] {
+        &self.anchors
+    }
+
+    /// 确定锚点（行号已定）的个数。它们**总是**数组的前缀。
+    ///
+    /// 为什么是前缀：每次失效都把「第一个受影响的位置」之后的锚点全部打成暂定
+    /// （[`LineAnchor::line`] = [`LINE_COUNT_UNKNOWN`]），而那个位置之前的全是
+    /// 确定的 —— 于是「确定的在前、暂定的在后」，二分只需要在前缀里做。
+    fn settled_anchor_count(&self) -> usize {
+        self.anchors.partition_point(|a| a.is_settled())
+    }
+
+    /// 确保 `anchors[0]` 存在且确定（偏移 0、行号 0）。
+    ///
+    /// 偏移 0 的行号**永远是 0**（第 0 行从文档头开始）—— 这是一条恒等式，
+    /// 所以这个锚点不需要读任何字节，也就不需要 `src`。参数留着是为了与
+    /// 其它「可能读字节」的锚点函数保持同一条签名，将来若锚点 0 需要校准
+    /// （例如「文件开头是 BOM」这类语义变化）不必改调用点。
+    ///
+    /// 返回 `false` 表示**当前树连第一个锚点都没有**（空文档），调用方走兜底。
+    fn ensure_first_anchor<S: PieceSource + ?Sized>(&mut self, _src: &mut S) -> Option<bool> {
+        if self.root.is_none() {
+            self.anchors.clear();
+            return Some(false);
+        }
+        if self.anchors.is_empty() {
+            self.anchors.push(LineAnchor {
+                offset: 0,
+                line: 0,
+            });
+        } else {
+            // `anchors[0]` 始终是偏移 0；「确定」只需要行号归位。
+            self.anchors[0].offset = 0;
+            self.anchors[0].line = 0;
+        }
+        Some(true)
+    }
+
+    /// 插入之后：作废「裂缝之后」的锚点，让它们整体右移 `len`。
+    ///
+    /// 语义就是 [`remap_anchors`](Self::remap_anchors) 的「纯插入」特例
+    /// （`end == start`），单独一个名字是因为调用点读起来更清楚：
+    /// `insert_at` 里那句 `anchors_after_insert(pos, piece.len)` 说的是「一次插入」，
+    /// 而不是「一个零长区间被替换」。
+    ///
+    /// # 为什么这样不会算错（逐条对应代码）
+    ///
+    /// 1. 偏移 `<= at` 的锚点：它之前的内容一个字节都没变 → 行号仍然正确，保留。
+    /// 2. 偏移 `> at` 的锚点：插入让它们整体右移，新坐标 `offset + len` 是**算得出来
+    ///    的**（数据没动，只是位置变了）；但行号 = 旧行号 + 插入字节里的行尾数，
+    ///    这要读字节 —— 所以不在这里猜，标成**暂定**，第一次被查询命中时再数
+    ///    （`line_of_offset` 的循环里那句 `anchors[settled].line = ...`）。
+    /// 3. 就算插入的东西恰好是「一堆整行」，锚点本来能靠推断活下来，也照样标暂定：
+    ///    定住它只需要一次 `count`，而猜错会让行号静默偏 —— 「行号偏一行就是
+    ///    几十万行错误」是 R5 留下的纪律。
+    fn anchors_after_insert(&mut self, at: ByteOffset, len: u64) {
+        self.remap_anchors(at, at, len as i64);
+    }
+
+    /// 把锚点全部作废，只留偏移 0 那个（行号恒 0）。
+    ///
+    /// 用在「整篇内容都可能变了」的路径上（[`replace_all`](Self::replace_all)）。
+    fn invalidate_all_anchors(&mut self) {
+        self.anchors.clear();
+        if !self.is_empty() {
+            self.anchors.push(LineAnchor {
+                offset: 0,
+                line: 0,
+            });
+        }
+    }
+
+    /// 一次结构性改动之后，把锚点数组按「旧坐标 → 新坐标」重映射一遍（O(A)）。
+    ///
+    /// `[start, end)` 是**旧坐标**里被替换掉的区间；`delta` 是新旧长度差。
+    /// - 纯插入：`end == start`、`delta > 0`（新内容在 `start` 处）；
+    /// - 删除：`delta = -(end - start)`；
+    /// - 整体替换：`start = 0, end = 旧总长`，于是所有锚点被丢掉，只剩偏移 0 那个。
+    ///
+    /// # 为什么只保留 `offset <= start` 的锚点（这是「不会算错」的核心）
+    ///
+    /// `start` 之后的内容整体平移了 `delta`，它新位置上的行号 =
+    /// 旧行号 +「被替换掉的那段字节里有多少行尾」。后半句**能数**（一次
+    /// `count` / `bytes_upto`，≤ `ANCHOR_WINDOW` 量级），但不该在写路径上算：
+    /// 一次批量事务里可能有几千条操作，每条都数一遍就退回了「编辑读全文」。
+    /// 所以这里只做一件必然正确的事 —— **平移位置、标暂定**，等第一次查询命中
+    /// 它时再数（`line_of_offset` 循环里那句 `anchors[settled].line = ...`）。
+    ///
+    /// 代价：一次 `insert+flush` 之后，光标附近那个查询要多扫 ≤ `ANCHOR_WINDOW`
+    /// （8 MiB）而不是几十 KiB。实测 8 MiB 的顺序扫描是**百微秒**量级，
+    /// 而 P3 的「重数整片」在 1 GiB 上是**秒级** —— 不是一个量级的问题。
+    fn remap_anchors(&mut self, start: ByteOffset, end: ByteOffset, delta: i64) {
+        let old_len = end - start;
+        let new_len = (old_len as i64 + delta).max(0) as u64;
+        let mut out: Vec<LineAnchor> = Vec::with_capacity(self.anchors.len() + 1);
+        for a in self.anchors.iter().copied() {
+            if a.offset <= start {
+                // 裂缝之前：位置与行号都还有效。
+                out.push(a);
+            } else if a.offset < end {
+                // 落在被替换区间内：那个位置连同它的行首已经不存在了。
+                continue;
+            } else {
+                // 区间之后：整体平移，行号待数。
+                out.push(LineAnchor {
+                    offset: a.offset - end + start + new_len,
+                    line: LINE_COUNT_UNKNOWN,
+                });
+            }
+        }
+        // 裂缝处的锚点：位置是**新内容的终点**（= 后缀的起点），行号暂定。
+        // 它让「查询落在新内容之后」时不必从 `start` 之前的锚点起扫 ≤ 8 MiB。
+        if out.len() < MAX_ANCHORS {
+            let at = start + new_len;
+            if out.last().is_none_or(|a| a.offset < at) {
+                out.push(LineAnchor {
+                    offset: at,
+                    line: LINE_COUNT_UNKNOWN,
+                });
+            }
+        }
+        self.anchors = out;
+    }
+
+    /// 批量事务之后：只作废/平移活动区间之后的锚点，并在裂缝处补一个锚点。
+    ///
+    /// `lo` 是活动区间起点（**事务开始时**的文档坐标），`old_total` / `new_total`
+    /// 是事务前后的文档长度。`lo` 之前的锚点**一个都不动**。
+    ///
+    /// # 与 `replace_range` 的关系（这里差点写重）
+    ///
+    /// 两者做的是同一件事：`[lo, old_total)` 被换掉、后面整体平移。
+    /// 区别只在**调用方**：`replace_range` 自己就调 `remap_anchors`（逐条编辑路径），
+    /// 而 `apply_ops` 需要显式控制「其它操作已经改过树」的场合。
+    ///
+    /// **不要两边都调**：`remap_anchors` 不是幂等的 —— 第二遍会把第一次平移过的
+    /// 锚点当「旧坐标」再平移一次，同时把 `[lo, old_total)` 里的锚点丢掉。
+    /// 第一版正是这样：`replace_range` 调了一遍，`apply_ops` 又调了一遍，
+    /// 于是 1 GiB 文档一次编辑之后锚点数从 64 变成 **1**（探针的 `②b` 抓到的），
+    /// 下一次查询又读 536 MB。
+    pub fn retarget_anchors(&mut self, lo: ByteOffset, old_total: u64, new_total: u64) {
+        self.remap_anchors(lo, old_total.max(lo), new_total as i64 - old_total as i64);
     }
 
     /// 把某一片的行数**显式**写回（`Document` 在索引建好之后批量回填用）。
@@ -502,6 +984,19 @@ impl PieceTree {
             return None;
         }
         // 与 `line_of_offset` 同一条纪律：先把未知行数的片段补齐，之后全程只读下降。
+        //
+        // # 为什么这里仍然走 P3 的「补齐全部」
+        //
+        // `line_of_offset` 的锚点回答的是「这个偏移是第几行」，而 `offset_of_line`
+        // 问的是反方向：「第 n 行的行首在哪」。锚点同样能用（二分到「最后一个
+        // 行号 ≤ n 的确定锚点」，再扫到第 n 行），但「第 n 行」还很远时那一扫就是
+        // 整篇 —— 与「补齐全部」同一笔账，没有收益。
+        //
+        // 更实际的判据：**生产路径不常问它**。P5 的滚动/跳转有全量索引
+        // （`index::LineIndex::offset_of_line`，带 L2 细锚点）；树这条路是编辑之后的
+        // 兜底，而编辑之后的调用点是「一屏之内的一行」，那时 `ensure_all_lines`
+        // 要补的也只剩光标附近那一两片。所以这里保持 P3 的形状，把复杂度预算
+        // 全部押在 `line_of_offset` 上（P4 的光标每条按键都问它）。
         self.ensure_all_lines(src)?;
         // ── ① 找到「第 line 行所在的那一片」以及它在片内的相对偏移 ──────────
         //
@@ -671,7 +1166,7 @@ impl PieceTree {
             return;
         }
         let pieces: Vec<Piece> = self.all_pieces_full().chain([piece]).collect();
-        *self = Self::build_balanced(&pieces);
+        self.rebuild_keeping_anchors(&pieces);
     }
 
     /// 末尾那个片段（可变）。O(log n)。
@@ -737,7 +1232,11 @@ impl PieceTree {
             }
             out
         };
-        *self = Self::build_balanced(&normalize_pieces(pieces));
+        self.rebuild_keeping_anchors(&normalize_pieces(pieces));
+        // 锚点：**就地平移**而不是整体重算。一条 `insert_at` 只在一个位置加了字节，
+        // 所以 O(A) 的 `remap_anchors` 就够 —— 见那里与 `retarget_anchors` 的分工
+        // （逐条编辑走这条便宜路；`apply_ops` 走「只动活动区间」那条）。
+        self.anchors_after_insert(pos, u64::from(piece.len));
         self
     }
 
@@ -788,7 +1287,9 @@ impl PieceTree {
         }
         // 重建后相邻残段可能变得可合并（例如删掉的正好是中间那段 Add），
         // 交给 `normalize_pieces` 一并处理。
-        *self = Self::build_balanced(&normalize_pieces(out));
+        self.rebuild_keeping_anchors(&normalize_pieces(out));
+        // 锚点：被删区间里的丢掉、之后的左移，全部标暂定（见 `remap_anchors`）。
+        self.remap_anchors(start, end, -(removed as i64));
         removed
     }
 
@@ -798,7 +1299,7 @@ impl PieceTree {
     /// 「编辑事务结束」这类需要显式收口的场合。
     pub fn normalize(&mut self) -> &mut Self {
         let pieces: Vec<Piece> = self.all_pieces_full().collect();
-        *self = Self::build_balanced(&normalize_pieces(pieces));
+        self.rebuild_keeping_anchors(&normalize_pieces(pieces));
         self
     }
 
@@ -813,10 +1314,33 @@ impl PieceTree {
     ///
     /// 用「中点递归」而不是逐个插入：逐个插入是 O(n log n)，中点法是 O(n)
     /// 且天然平衡（左右子树节点数最多差 1）。
+    ///
+    /// **不带锚点**：锚点是「查询加速」，与结构无关。所以**生产路径不要直接用它** ——
+    /// 用 [`rebuild_keeping_anchors`](Self::rebuild_keeping_anchors)，否则
+    /// `anchors` 会被静默清空（P4a 踩过：1 GiB 上一次编辑之后锚点全丢）。
     fn build_balanced(pieces: &[Piece]) -> Self {
         Self {
             root: balanced_from(pieces),
+            anchors: Vec::new(),
         }
+    }
+
+    /// 用一条新序列重建树，但**留住现有的锚点数组**。
+    ///
+    /// # 为什么要专门一个函数（这是一条实测出来的坑）
+    ///
+    /// `*self = Self::build_balanced(...)` 是一次整体赋值 —— 它连 `anchors`
+    /// 一起换成空数组。而所有编辑路径（`insert_at` / `remove_range` /
+    /// `replace_range` / `replace_all`）都是这么重建树的，于是「重建之后调
+    /// `remap_anchors`」就变成了「在空数组上映射」：锚点全丢，下次查询回到
+    /// 全文扫描（1 GiB 上 536 MB / 600 ms）。
+    ///
+    /// 把所有重建收口到这一个函数，就不可能有哪条路径再忘掉这一步 ——
+    /// 与「唯一的合并实现」是同一条纪律。
+    fn rebuild_keeping_anchors(&mut self, pieces: &[Piece]) {
+        let old = std::mem::take(&mut self.anchors);
+        *self = Self::build_balanced(pieces);
+        self.anchors = old;
     }
 
     /// 按文档顺序摊平全部片段（含 `lines`）。O(k)。
@@ -831,8 +1355,90 @@ impl PieceTree {
     ///
     /// 调用方保证 `pieces` 的字节顺序就是文档顺序；本函数会做规范化（合并相邻的
     /// 同源连续片段），所以传进来「该合的没合」也没关系。
+    ///
+    /// # 锚点
+    ///
+    /// 整体替换意味着**内容可能整篇都变了**，锚点的行号全部不可信 → 只留偏移 0
+    /// 那个（行号恒为 0）。P4a 起的生产路径不再走这里做编辑（`edit::apply_ops`
+    /// 改用 [`replace_range`](Self::replace_range)，只动活动区间），但它是
+    /// `normalize` 一类「重建整棵树」的出口，语义上必须这么保守。
     pub fn replace_all(&mut self, pieces: Vec<Piece>) {
-        *self = Self::build_balanced(&normalize_pieces(pieces));
+        self.rebuild_keeping_anchors(&normalize_pieces(pieces));
+        self.invalidate_all_anchors();
+    }
+
+    /// 只换掉 `[start, end)` 覆盖的片段，前后缀**原样保留**（P4a：`apply_ops` 的生产路径）。
+    ///
+    /// `active` 是这段区间**替换之后**的内容（长度可以与 `end - start` 不同）。
+    ///
+    /// # 为什么需要它（实测出来的性能缺陷）
+    ///
+    /// `apply_ops` 原本的做法是「`pieces_in_order()` 摊平整棵树 → 在 `Vec` 上模拟 →
+    /// `replace_all`」。逻辑正确，但开销是 **O(k) 次按值拷节点**：1 GiB 文件上
+    /// 按键之后片段数是 2–3、常驻节点约 90 个，可每次提交仍然**摊平 90 个节点**，
+    /// 实测 **220–240 ms/次**。`benches/edit` 用裸 `PieceTree`（1 片段）测不出来，
+    /// 所以 P2/P3 的报告里它一直是 29–37 µs —— 基准测的那棵树不是用户的那棵树。
+    ///
+    /// 改成「只取活动区间」之后，同一次提交的成本是 `O(log k + 活动区间内的片段数)`。
+    ///
+    /// # 三个坐标坑（都踩过，写在这里省下一个人的两次调试）
+    ///
+    /// 1. **右后缀从旧内容的 `end` 取**，不是「新内容的终点」。用 `start + active_len`
+    ///    会在纯插入时把后缀拼两遍、在删除时漏掉 `[新终点, end)`。
+    /// 2. **活动区间的包络要取两种坐标的并集**：调用方给的 `EditOp::at` 是「应用当时」
+    ///    的坐标，而这里的 `start`/`end` 是「事务开始时」的坐标。见 `edit::ops_envelope`。
+    /// 3. **空区间必须向左扩一个字节**，否则 `chunks(a, a)` 返回空、插入点落在片段
+    ///    内部时那一片根本不进活动序列 → 长度对、内容错位。同样在 `edit` 里处理。
+    ///
+    /// # 锚点
+    ///
+    /// 只作废 `[start, end)` 之后的那些（见 `remap_anchors`）。前后缀里的锚点
+    /// **一个都不动** —— 那正是「只改活动区间」在查询侧的等价物。
+    pub fn replace_range(&mut self, start: ByteOffset, end: ByteOffset, active: Vec<Piece>) {
+        let total = self.total_bytes();
+        let start = start.min(total);
+        let end = end.min(total).max(start);
+        let mut out: Vec<Piece> = Vec::with_capacity(self.piece_count() + active.len() + 2);
+        // 前缀：`[0, start)`（跨 `start` 的那一片被切成两半，切过的一半行数未知）。
+        self.extend_range(&mut out, 0, start);
+        out.extend(active);
+        // 后缀：**旧内容**的 `[end, total)` —— 三个坐标坑的第 1 条。
+        self.extend_range(&mut out, end, total);
+        // ── 先留住旧锚点，再换树（顺序错了会静默丢光锚点）──────────────
+        //
+        // `build_balanced` 造出的是一棵**不带锚点**的树（见它的注释），所以
+        // `*self = Self::build_balanced(...)` 会把 `self.anchors` 一次清空。
+        // 第一版就在这之后调 `remap_anchors`，等于在空数组上做映射 ——
+        // 1 GiB 实测：编辑之后锚点数 = 1（只有「裂缝处」补的那个），
+        // 下一次查询又读了 536 MB。
+        self.rebuild_keeping_anchors(&normalize_pieces(out));
+        // 锚点：`start` 之前的全部保留（内容没变），之后的全部平移/作废。
+        let after = self.total_bytes();
+        let delta = after as i64 - total as i64;
+        self.remap_anchors(start, end, delta);
+    }
+
+    /// 把 `[start, end)` 覆盖的片段（两端切成精确边界）追加进 `out`。
+    ///
+    /// 与 [`chunks`](Self::chunks) 的区别：那个返回借用的 `PieceRef`（读取用），
+    /// 这个把**拥有**的 `Piece` 推进调用方的容器（要拿去重建树）。`lines` 的语义
+    /// 与 `Chunks` 一致：只有整片时才沿用，切过的一半是未知 —— 切点可能落在行尾中间。
+    pub fn pieces_in_range_full(&self, start: ByteOffset, end: ByteOffset) -> Vec<Piece> {
+        let mut out = Vec::new();
+        self.extend_range(&mut out, start, end);
+        out
+    }
+
+    /// [`pieces_in_range_full`](Self::pieces_in_range_full) 的内部形态。
+    fn extend_range(&self, out: &mut Vec<Piece>, start: ByteOffset, end: ByteOffset) {
+        for c in self.chunks(start, end) {
+            out.push(Piece {
+                source: c.source,
+                offset: c.offset,
+                len: c.len,
+                lines: c.lines,
+            });
+        }
     }
 
     /// 结构性自检：汇总正确 + 平衡判据成立 + 相邻片段不可合并。
@@ -853,13 +1459,23 @@ impl PieceTree {
     /// 供测试构造「中间有可合并对」的局面（绕过 `normalize`）。
     #[cfg(test)]
     fn rebuild_from(&mut self, pieces: Vec<Piece>) {
-        *self = Self::build_balanced(&normalize_pieces(pieces));
+        self.rebuild_keeping_anchors(&normalize_pieces(pieces));
     }
 
     /// 供测试直接建一棵**未规范化**的树（验证 `normalize` 真的在合并）。
     #[cfg(test)]
     fn build_unchecked(pieces: Vec<Piece>) -> Self {
         Self::build_balanced(&pieces)
+    }
+
+    /// 供测试把锚点清空，强制下一次查询走 P3 的兜底路径。
+    ///
+    /// 唯一用途是「两条路径不能分叉」那条对拍
+    /// （`backfilling_line_counts_keeps_the_tree_consistent`）：
+    /// 锚点路径与 `ensure_all_lines` 路径必须给出同一个答案。
+    #[cfg(test)]
+    fn force_all_lines_known_for_test(&mut self) {
+        self.anchors.clear();
     }
 }
 
@@ -1067,7 +1683,34 @@ pub trait PieceSource {
     /// 借用活不过下一次读取。
     fn bytes(&mut self, piece: &Piece) -> Option<Vec<u8>>;
 
-    /// 这一片**前 `upto` 个字节**（外加 1 个字节用于裁决末尾的 CRLF，若还有）。
+    /// 这一片**从片内偏移 `from` 起、最多 `len` 个字节**（外加 1 个前瞻字节）。
+    ///
+    /// # 为什么不能只用 `bytes_upto`（P4a 的第二次实测）
+    ///
+    /// `bytes_upto(piece, upto)` 只能表达「从**片头**读到 `upto`」。锚点窗口长 8 MiB，
+    /// 而 1 GiB 的文档只有 1 个片段 —— 「读窗口」若走 `bytes_upto`，就等于「从片头
+    /// 读到窗口末尾」，128 个窗口要读 128 × 平均 512 MiB = **17 GB**。实测正是这个数
+    /// （`probe_1gib_p4a` 的 ①：17,448,304,704 字节）。
+    ///
+    /// 所以锚点路径必须能表达「片内**区间**」。约定：
+    ///
+    /// - 返回 `min(len + 1, 片内剩余)` 个字节（多 1 个给末尾 CRLF 的宽度裁决）；
+    /// - 少于 `len` 表示读不出来（`None` 或短读都算失败，调用方不猜）。
+    fn bytes_at(&mut self, piece: &Piece, from: u64, len: u64) -> Option<Vec<u8>> {
+        // 默认实现：读整片再切。**生产路径（`Document`）会覆盖它**，只读需要的那段；
+        // 这里退化成整片是「正确但慢」，测试装置与一次性调用点够用。
+        //
+        // 切出来的长度必须**恰好**是 `min(len + 1, 片内剩余)`：多 1 个给末尾 CRLF 的
+        // 宽度裁决，且**不能**多给（多给的字节会被当成「窗口之后还有字节」，
+        // 而那会让 `count_eols_prefix` 把窗口末端的 `\r` 当 CRLF 数进去）。
+        let all = self.bytes(piece)?;
+        let start = (from as usize).min(all.len());
+        let end = ((from + len) as usize).min(all.len());
+        let n = (end - start + 1).min(all.len() - start);
+        Some(all[start..start + n].to_vec())
+    }
+
+    /// 这一片**前 `upto + 1` 个字节**（多了不要）。
     ///
     /// # 为什么必须只读这一段
     ///
@@ -1075,14 +1718,24 @@ pub trait PieceSource {
     /// 「查一个偏移的行号」在单片 4 GiB 的文档上就要读 4 GiB —— 那与「读全文」
     /// 没有区别，正是本项目要消灭的东西。所以传 `upto` 下去，由调用方只读需要的那段。
     ///
+    /// # 契约是「**恰好** `min(upto + 1, 片长)` 个字节」
+    ///
     /// 多读的 1 字节是为 [`count_eols_prefix`] 服务的：`upto` 恰好落在 CRLF 的 `\r`
     /// 与 `\n` 之间时，必须看到那个 `\n` 才能判断这条行尾「整条是否落在范围内」。
     ///
-    /// 默认实现退回 [`bytes`](Self::bytes)（整片）。这只有在小片段上才划算，
-    /// `Document` 自己覆盖它。
+    /// # 为什么第一版是「默认退回 `bytes`（整片）」—— 那次踩坑
+    ///
+    /// 默认实现曾经是 `self.bytes(piece)`，于是**返回整片**。看起来无害（多给字节
+    /// 总能截），但它丢掉了「`upto` 之后没有字节了」这个信息：`"a\r\n"` 查偏移 2
+    /// 时整片给 `[97, 13, 10]`，截到 `limit = 2` 后仍能看到那个 `\n`，于是这条
+    /// CRLF 被当成「整条落在 `[0, 2)` 内」数进去 —— 答案 1，而真值是 0。
+    /// 修法是让默认实现**也遵守截断契约**（见下），于是「多 1 个」永远是
+    /// 「窗口之外还有字节」的证据，而不是「原本就在同一片里」。
     fn bytes_upto(&mut self, piece: &Piece, upto: u64) -> Option<Vec<u8>> {
-        let _ = upto;
-        self.bytes(piece)
+        let all = self.bytes(piece)?;
+        // `upto + 1`：末尾那条 CRLF 的行尾宽度要看 `upto` 之后那一个字节。
+        let n = ((upto as usize).saturating_add(1)).min(all.len());
+        Some(all[..n].to_vec())
     }
 }
 
@@ -1168,6 +1821,19 @@ fn same_piece(a: &Piece, b: &Piece) -> bool {
 /// 正确的读法是：宽度由**真实的后继字节**决定（哪怕它在 `limit` 之外），
 /// 然后才判断「整条是否落在范围内」。`index` 的 `EolCounter` 收尾时
 /// `resolve_against` 多读 1 字节就是这个意思。所以这里也要读 `bytes[limit]`。
+///
+/// # 但「后继字节不可用」与「后继不是 `\n`」是两件事
+///
+/// `limit == bytes.len()` 意味着调用方**没有**提供后继字节 —— 那不是「后继不是
+/// `\n`」，而是「不知道」。本函数的约定是：**窗口必须覆盖完整的那条行尾**，
+/// 所以末位 `\r` 一律**不算**（它整条不可能落在 `[0, limit)` 内：`\r` 的宽度
+/// 至少是 1，而 `limit == 首字节 + 1` 时它已经超界；若它后面什么都没有，
+/// 那它是文件最后一个字节，`limit` 也已经到末尾，同样不该算 —— 那条行尾之后
+/// 没有字节，「下一行」不存在）。
+///
+/// 这一条被 `line_of_offset_matches_the_reference_on_edge_cases` 的
+/// `case=[97, 13, 10] offset=2` 钉住：`"a\r\n"` 查偏移 2 必须是 0 行尾
+/// （CRLF 整条占 `[1, 3)`，`1 + 2 > 2`）。
 fn count_eols_prefix(bytes: &[u8], limit: u64) -> u64 {
     let limit = (limit as usize).min(bytes.len());
     let mut n = 0u64;
