@@ -1,0 +1,70 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<!--
+  ProjectDocs editor 的应用清单（Windows）。
+
+  它被编译器嵌进 editor.exe 的资源里（见 crates/shell/build.rs），
+  因此**不需要**随包分发一个额外的 .manifest 文件。
+
+  这里每一项都不是装饰，逐条对应一个真实问题：
+
+  1. `requestedExecutionLevel level="asInvoker"`
+     **没有这一行时，Windows 会对未带清单的 exe 做启发式判断**，
+     某些情况下弹出 UAC「你要允许此应用对你的设备进行更改吗」。
+     本程序从不写系统目录、不读 HKLM、不需要管理员权限，
+     所以显式声明 asInvoker，让系统立刻知道「不用提权」。
+
+  2. `compatibility` 段的 `supportedOS` 列表
+     显式声明支持 Win10/11，系统才不会把本程序当成「老程序」套上
+     兼容性垫片（那会影响 DPI 与主题行为）。
+
+  3. `dpiAware` / `dpiAwareness` = per-monitor-v2
+     本程序自己按 DPI 计算行高与布局；若不声明，系统会做位图缩放，
+     多显示器下文字会糊。
+
+  4. `longPathAware` = true
+     允许超过 MAX_PATH 的路径（配合应用的 \\\\?\\ 规范化）。
+
+  注意：清单**不能**消除 SmartScreen 的「未知发布者」——
+  那由 exe 的 Authenticode 签名与下载来源标记（Zone.Identifier）决定，
+  与清单无关。详见 README「发行与签名」。
+-->
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+
+  <assemblyIdentity
+      type="win32"
+      name="ProjectDocs.Editor"
+      version="0.1.0.0"
+      processorArchitecture="*"/>
+
+  <!-- 1. 不提权 -->
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+
+  <!-- 2. 声明支持的系统版本 -->
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <!-- Windows 10 / 11 -->
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+      <!-- Windows 8.1 -->
+      <supportedOS Id="{1f676c76-80e1-4239-95bb-83d0f6d0da78}"/>
+      <!-- Windows 8 -->
+      <supportedOS Id="{4a2f28e3-53b9-4441-ba9c-d69d4a4a6e38}"/>
+    </application>
+  </compatibility>
+
+  <!-- 3. DPI 感知：per-monitor v2，避免位图缩放松散 -->
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">permonitorv2,permonitor</dpiAwareness>
+      <!-- 4. 长路径 -->
+      <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
+    </windowsSettings>
+  </application>
+
+</assembly>

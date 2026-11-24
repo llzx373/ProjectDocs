@@ -2,6 +2,8 @@
 /target/
 **/target/
 **/target-*/
+# 发行包（`dist/` 由打包步骤生成：editor.exe + 文档，体积小但仍是派生物）
+/dist/
 *.pdb
 *.exe
 *.dll

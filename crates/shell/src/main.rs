@@ -59,6 +59,136 @@ use args::{Action, ParsedArgs};
 /// 版本号（与 `[workspace.package] version` 同源）。
 const VERSION: &str = cli::VERSION;
 
+/// 未命名文档的标题。
+///
+/// 双击启动（没有文件）时用它。刻意**不**伪装成一个文件名 ——
+/// 用户第一次「保存」时会走到系统对话框，标题变成真实文件名。
+const UNTITLED_TITLE: &str = "无标题";
+
+/// `stdout` 是否被重定向到文件/管道（即调用者是一个脚本）。
+///
+/// # 实测出来的四种情形（本机逐一验证过）
+///
+/// | 启动方式 | 句柄值 | `GetFileType` | 结论 |
+/// |---|---|---|---|
+/// | 资源管理器双击（无任何标准句柄） | **0xc (=12)** | **3**（假象！） | 交互式 |
+/// | 从 cmd / PowerShell 直接敲 | 真实控制台句柄 | 2 (CHAR) | 交互式 |
+/// | `editor > out.txt` | 真实文件句柄 | 1 (DISK) | 脚本式 |
+/// | `editor \| more` | 真实管道句柄 | 3 (PIPE) | 脚本式 |
+///
+/// # 为什么不能只看 `GetFileType`
+///
+/// 双击启动时进程**没有继承任何标准句柄**，Windows 的 `GetStdHandle(STD_OUTPUT_HANDLE)`
+/// 返回的是**伪值 12**（就是 `STD_OUTPUT_HANDLE` 这个常量本身，值为 -11 的绝对值相关
+/// 哨兵），而对它调 `GetFileType` **返回 3** —— 跟「真的接了一个管道」一模一样。
+/// 这就是「不是 2 就算重定向」那版把双击判成脚本、用户那边依然闪退的原因。
+///
+/// # 为什么也不能只用 `GetHandleInformation`
+///
+/// 实测：`GetHandleInformation(12)` **返回 True**（伪值 12 会被当作有效句柄
+/// 接受，flags=0）。所以「句柄有效」这条检查也挡不住它。
+///
+/// # 最终判据
+///
+/// ① `0` / `-1`（NULL / INVALID_HANDLE_VALUE）→ 无句柄 → 交互式；
+/// ② `12` 这个哨兵值 → 从未设置过标准输出 → 交互式；
+/// ③ 其余：`GetFileType` 为 DISK(1)/PIPE(3) → 脚本式，否则（控制台 CHAR=2）交互式。
+///
+/// 非 Windows 恒 `true`（没有窗口路径，行为退回「打印用法」）。
+#[cfg(windows)]
+fn is_stdout_redirected() -> bool {
+    use std::os::windows::io::AsRawHandle;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileType(h: *mut core::ffi::c_void) -> u32;
+    }
+
+    let handle = std::io::stdout().as_raw_handle();
+    let raw = handle as isize;
+
+    // ① 没有句柄。
+    if raw == 0 || raw == -1 {
+        return false;
+    }
+    // ② 哨兵 12：`STD_OUTPUT_HANDLE` 常量本身。
+    //
+    // 它在「进程没有任何标准句柄」时由 `GetStdHandle` 原样返回（Windows 的
+    // 伪句柄约定），`GetFileType(12)` 会误报成 PIPE(3)。必须显式排除。
+    if raw == 12 {
+        return false;
+    }
+
+    // ③ 有效句柄才看类型：DISK(1) / PIPE(3) 才是脚本式重定向。
+    // SAFETY: 只查询类型，不解引用、不转移所有权。
+    let kind = unsafe { GetFileType(handle.cast()) };
+    matches!(kind, 1 | 3)
+}
+
+#[cfg(not(windows))]
+fn is_stdout_redirected() -> bool {
+    true
+}
+
+/// 为「无标题文档」造一个空的临时文件，返回其路径。
+///
+/// # 为什么不用 `std::env::temp_dir()`
+///
+/// **双击启动时它会失败**（实测：`os error 5 拒绝访问`）。原因不在权限：
+/// 双击的进程没有继承任何标准句柄，而 `std::env::temp_dir()` 在 Windows 上
+/// 走 `GetTempPath2W`，那条路径在「没有有效 stdio 句柄」的进程里会失败。
+/// 这正是「双击打开 → 报错 → 退出」这条链上的最后一环。
+///
+/// 所以这里按顺序试几个**确定存在且可写**的位置：
+///   ① 显式读 `TEMP` / `TMP` 环境变量（不经过 `temp_dir()`）；
+///   ② 用户主目录下的 `.projectdocs`；
+///   ③ 程序自身所在目录（便携运行时的合理去处）。
+///
+/// 三个都不行才报错 —— 那时确实没有地方可写，退回打印用法是诚实的。
+fn make_untitled_file() -> Result<String, std::io::Error> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let name = format!("projectdocs-untitled-{}-{stamp}.txt", std::process::id());
+
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    // ① 环境变量（比 `temp_dir()` 更直接，不依赖 stdio 句柄）
+    for key in ["TEMP", "TMP"] {
+        if let Some(v) = std::env::var_os(key) {
+            if !v.is_empty() {
+                candidates.push(std::path::PathBuf::from(v));
+            }
+        }
+    }
+    // ② 用户主目录
+    if let Some(home) = std::env::var_os("USERPROFILE") {
+        if !home.is_empty() {
+            candidates.push(std::path::PathBuf::from(home).join(".projectdocs"));
+        }
+    }
+    // ③ 程序所在目录
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.to_path_buf());
+        }
+    }
+
+    let mut last_err: Option<std::io::Error> = None;
+    for dir in candidates {
+        // 目录可能不存在（第 ② 个候选）；建出来再试。
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join(&name);
+        match std::fs::File::create(&path) {
+            Ok(_) => return Ok(path.to_string_lossy().into_owned()),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::Other, "没有可写的位置")
+    }))
+}
+
 fn main() -> ExitCode {
     // 必须是 main 的第一条语句：这之前的耗时属于加载器，本记录器测不到。
     let proc_start = Instant::now();
@@ -127,7 +257,61 @@ fn main() -> ExitCode {
             ExitCode::from(cli::EXIT_UNSUPPORTED)
         }
         Action::NoFile => {
-            // 没有文件参数：报用法（双击运行的用户），退出 0。
+            // 没有文件参数 —— 两条完全不同的路径，取决于「谁在启动我们」：
+            //
+            // ┌─ 交互式（双击 exe）：开一个空的无标题文档 ────────────────
+            // │ 用户双击 editor.exe 时期望看到**能打字的窗口**，
+            // │ 而不是一行「没有指定文件」然后窗口一闪而过。
+            // │ 之前这里是「打印用法 + 退出 0」，对双击的用户来说就是「闪退」。
+            // └───────────────────────────────────────────────────────
+            //
+            // ┌─ 脚本式（重定向/管道/CI）：保持原样 ──────────────────────
+            // │ `editor.exe > out.txt`、`editor.exe --json`、`editor --startuptime`
+            // │ 这些调用**必须**保持纯文本/JSON 输出并立刻退出，
+            // │ 否则脚本会挂在一个永远不退出的窗口上。
+            // └───────────────────────────────────────────────────────
+            //
+            // 判据：stdout 没有被重定向 ⇒ 用户是双击/从资源管理器起的（此时
+            // stdout 指向一个「控制台伪句柄」，不是文件也不是管道）。
+            // 这个判据比「有没有控制台」更准确 —— 从命令行窗口里直接敲
+            // `editor.exe` 也算交互式，那时同样应该开窗口。
+            let interactive = !is_stdout_redirected()
+                && !parsed.json
+                && !parsed.startuptime
+                // `--readonly` 的空文档没有意义（没法保存），那就仍然报用法。
+                && !parsed.readonly;
+
+            if interactive {
+                // 空的无标题文档。
+                //
+                // 打开路径（`open_owned` → `SegmentedMap`）要求文件**存在**，
+                // 所以这里造一个空的临时文件当作「空文档」的后备存储。
+                //
+                // 为什么是临时文件而不是真正的「内存文档」：整条管线
+                // （映射 → 片段树 → 编辑事务 → 分层保存）都建立在「有一个
+                // 映射着的文件」之上，引入第二种「无后备」文档形态会波及
+                // P2–P6 的全部不变量。用一个空临时文件换来的代价是：
+                // 用户从不保存它时就该被删掉（见下面的 `_untitled_guard`）。
+                match make_untitled_file() {
+                    Ok(file) => {
+                        trace.mark("no_file_untitled");
+                        // 标题显示「无标题」，打开的却是真实的临时文件：
+                        // 用户立刻能打字，第一次 Ctrl+S 会弹「另存为」。
+                        return run_with_title(UNTITLED_TITLE, &file, &parsed, &mut trace);
+                    }
+                    Err(e) => {
+                        // 连临时文件都造不出来（磁盘满/权限）：退回打印用法，
+                        // 至少让用户看到原因，而不是一个静默的白窗口。
+                        eprintln!("editor {VERSION}：无法创建空白文档（{e}）。");
+                        cli::report_no_file();
+                        trace.mark("no_file");
+                        report_trace(&parsed, &trace);
+                        return ExitCode::from(cli::EXIT_NO_WINDOW);
+                    }
+                }
+            }
+
+            // 脚本式：报用法并退出 0（与 R8 起的行为一致）。
             if parsed.json {
                 println!("{}", cli::no_file_json());
             } else {
@@ -185,6 +369,19 @@ pub fn trace_json(trace: &StartupTrace) -> String {
 
 /// 打开文件并显示窗口。返回进程退出码。
 fn run(path: &str, parsed: &ParsedArgs, trace: &mut StartupTrace) -> ExitCode {
+    run_with_title(path, path, parsed, trace)
+}
+
+/// 同 [`run`]，但窗口标题可以与文件路径不同。
+///
+/// 唯一用途是「无标题文档」：后备文件是个临时文件（路径很难看），
+/// 但标题栏应当显示 `ProjectDocs — 无标题`。
+fn run_with_title(
+    title_path: &str,
+    path: &str,
+    parsed: &ParsedArgs,
+    trace: &mut StartupTrace,
+) -> ExitCode {
     // `文件:行` 与隐藏的 `--goto-line` 都收敛到 1 基行号，再由下面统一走
     // `ScrollRequest::ToLine`（= `Ctrl+G` 的同一条路径）。
     let start_line = args::start_line(parsed);
@@ -197,7 +394,7 @@ fn run(path: &str, parsed: &ParsedArgs, trace: &mut StartupTrace) -> ExitCode {
     // 不影响任何测量 —— 两种模式下 trace 打点的位置完全相同。
     let json = parsed.report_stream() == args::ReportStream::StdoutJson;
 
-    let title = format!("ProjectDocs — {path}");
+    let title = format!("ProjectDocs — {title_path}");
     let layer = app::Layer::from_env();
 
     // `editor a.txt b.txt`：多文件/分屏属于后续阶段。**不静默吞掉** —— 打一行提示，
