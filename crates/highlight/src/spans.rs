@@ -257,7 +257,17 @@ impl StyleSet {
     pub const NONE: StyleSet = StyleSet { mask: 0 };
 
     /// 除 `Default` 之外全部上色（完整档 / 视口档）。
-    pub const ALL: StyleSet = StyleSet { mask: 0b11_1111_1110 };
+    ///
+    /// # 为什么写成 `Style::COUNT` 算出来的值而不是一个字面量
+    ///
+    /// 第一版是 `0b11_1111_1110`（10 个样式时的「除第 0 位之外全 1」）。
+    /// 批次 0.3 把样式数从 10 加到 13（`Bold` / `Italic` / `BoldItalic`），
+    /// 而**手写字面量不会跟着变** —— 后果是三个新样式在完整档里被静默丢掉：
+    /// 主题里明明有颜色，却永远画不出来（`markdown_bold_is_bold` 抓到的
+    /// 就是这件事）。用 `Style::COUNT` 算出来，这条对齐关系就不可能再漂。
+    pub const ALL: StyleSet = StyleSet {
+        mask: ((1u16 << Style::COUNT) - 1) & !1,
+    };
 
     /// 只有结构色（结构档，SPEC §8.2）。
     pub const STRUCTURAL: StyleSet = StyleSet {

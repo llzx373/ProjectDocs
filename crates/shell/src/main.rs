@@ -40,6 +40,9 @@ mod close;
 mod cli;
 mod dirty;
 mod editor;
+// **0.3**：Markdown 强调（粗体 / 斜体）在绘制层**只能靠颜色** —— 这条限制的
+// 可执行断言（纯 `#[cfg(test)]`，零运行时、零 GDI 调用）。见该文件的模块文档。
+mod emphasis_draw;
 // **P8**：高亮引擎与绘制之间的桥（纯逻辑，可单测 —— 不碰 GDI）。
 mod highlight_bridge;
 mod index_worker;

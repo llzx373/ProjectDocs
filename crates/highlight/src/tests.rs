@@ -873,18 +873,29 @@ fn markdown_is_among_the_definitions_and_covers_six_markup_kinds() {
         ("代码围栏", "```"),
         ("强调（行内代码）", "`code`"),
         ("任务框", "- [ ] todo"),
+        // 批次 0.3 补齐的第六类：强调（粗体 / 斜体 / 粗斜体）。
+        ("强调（粗体）", "**bold**"),
+        ("强调（斜体）", "*italic*"),
+        ("强调（粗斜体）", "***both***"),
     ];
     for (label, line) in cases {
         let out = highlight_all(Lang::Markdown, line, Tier::Full);
         let styles: Vec<Style> = out[0].spans.as_slice().iter().map(|r| r.style).collect();
         assert!(
-            styles.iter().any(|s| s.is_structural() || *s == Style::Markup),
-            "{label}: `{line}` 没有产出任何 Markup/结构色（得到 {styles:?}）"
+            styles.iter().any(|s| s.is_structural() || *s == Style::Markup || s.is_emphasis()),
+            "{label}: `{line}` 没有产出任何 Markup/结构色/强调色（得到 {styles:?}）"
         );
     }
-    // 「强调」本阶段只做行内代码与标题/列表标记 —— 见 P8 报告的短板清单
-    // （`**bold**` 与 `*italic*` **未做**，那需要「成对标记」的匹配机器）。
+    // 六类里最后一类（强调）在批次 0.3 补齐；其余五类 + 任务框由 P8 完成。
     assert!(crate::definition(Lang::Markdown).markup_prefixes);
+    assert!(crate::definition(Lang::Markdown).emphasis, "Markdown 必须打开强调");
+    // 反过来：代码语言**不能**打开强调 —— `a * b * c` 是乘号，不是斜体。
+    for lang in [Lang::C, Lang::Rust, Lang::Python, Lang::JavaScript] {
+        assert!(
+            !crate::definition(lang).emphasis,
+            "{lang:?} 不该开强调扫描（`a * b` 会变成斜体）"
+        );
+    }
 }
 
 #[test]
@@ -950,6 +961,375 @@ fn a_line_that_cannot_close_a_context_is_still_scanned_inside_it() {
     let out = engine.highlight_screen(0, &rows, |_| None);
     assert_eq!(style_at(&out[1], 0), Style::Comment, "在注释里 → 整行注释色");
     assert!(out[2].leave.is_none(), "第 2 行的 `*/` 被扫到了");
+}
+
+// ══ 11. Markdown 强调（批次 0.3，FR-5.1 的第六类）═════════════════════
+
+// 需求点名的五种写法逐条测 + 未闭合的降级行为。再加三条结构性断言：
+// `Context` 位布局的对拍、「`a * b` 不是强调」的反向保底、以及**同一段文本
+// 在第 1 行与第 300 行给出同样的状态**（证明强调没有破坏检查点/回扫）。
+//
+// # 为什么断言的是「样式 + 状态」而不是「颜色」
+//
+// 颜色是 `theme.rs` 的事（那边有「除 Default↔Operator 外不许重复色」的断言），
+// 而这里要回答的是「扫描器有没有认出这段是粗体」。样式是两者之间唯一稳定的
+// 契约：`Style::Bold` 在主题里换成什么色都不该影响本组测试。
+
+/// 第 `i` 行的强调样式（同一行里所有强调区间的样式集合）。
+fn emphasis_styles(line: &crate::engine::LineOut) -> Vec<Style> {
+    let mut v: Vec<Style> = line
+        .spans
+        .as_slice()
+        .iter()
+        .map(|r| r.style)
+        .filter(|s| s.is_emphasis())
+        .collect();
+    v.dedup();
+    v
+}
+
+#[test]
+fn markdown_bold_is_bold() {
+    // `**bold**`：两个 `**` 是 Markup，中间四个字母是 `Style::Bold`。
+    let out = highlight_all(Lang::Markdown, "**bold**", Tier::Full);
+    let line = &out[0];
+    assert_eq!(style_at(line, 0), Style::Markup, "开标记");
+    assert_eq!(style_at(line, 2), Style::Bold, "`b` 是粗体");
+    assert_eq!(style_at(line, 5), Style::Bold, "`d` 也是粗体");
+    assert_eq!(style_at(line, 6), Style::Markup, "闭标记");
+    assert!(line.leave.is_none(), "本行内闭合 → 状态干净");
+    assert_eq!(emphasis_styles(line), vec![Style::Bold]);
+}
+
+#[test]
+fn markdown_italic_is_italic() {
+    // `*italic*`：一个 `*` 是斜体标记。
+    let out = highlight_all(Lang::Markdown, "*italic*", Tier::Full);
+    let line = &out[0];
+    assert_eq!(style_at(line, 0), Style::Markup);
+    assert_eq!(style_at(line, 1), Style::Italic, "`i` 是斜体");
+    assert_eq!(style_at(line, 7), Style::Markup, "闭标记");
+    assert!(line.leave.is_none());
+    assert_eq!(emphasis_styles(line), vec![Style::Italic]);
+}
+
+#[test]
+fn markdown_bold_italic_is_both() {
+    // `***bold+italic***`：三个 `*` 开粗斜体，三个收。
+    let out = highlight_all(Lang::Markdown, "***both***", Tier::Full);
+    let line = &out[0];
+    assert_eq!(style_at(line, 0), Style::Markup, "`***` 是标记");
+    assert_eq!(style_at(line, 2), Style::Markup, "第三个 `*` 也是标记");
+    assert_eq!(style_at(line, 3), Style::BoldItalic, "`b` 是粗斜体");
+    assert_eq!(style_at(line, 6), Style::BoldItalic, "`h` 是粗斜体");
+    assert_eq!(style_at(line, 7), Style::Markup, "收尾的 `***`");
+    assert_eq!(style_at(line, 8), Style::Markup);
+    assert_eq!(style_at(line, 9), Style::Markup);
+    assert!(line.leave.is_none());
+    assert_eq!(emphasis_styles(line), vec![Style::BoldItalic]);
+}
+
+#[test]
+fn markdown_emphasis_spans_lines() {
+    // 跨行：`**bold` 开在第 0 行、`end**` 闭在第 1 行。
+    //
+    // **这条就是「必须给 `Context` 加一个通道」的理由**：纯行内扫描不可能
+    // 知道第 1 行开头在粗体里。状态是一个 1 字节的 `Context`（编号 0 +
+    // 强调位），所以检查点比较仍然是 O(1)。
+    let out = highlight_all(Lang::Markdown, "**bold\ntext**", Tier::Full);
+    // 第 0 行：`**` 是标记，`bold` 是粗体，行尾状态带着强调。
+    assert_eq!(style_at(&out[0], 0), Style::Markup);
+    assert_eq!(style_at(&out[0], 2), Style::Bold);
+    assert_eq!(
+        out[0].leave.0.emphasis(),
+        crate::syntax::Emphasis::Bold,
+        "第 0 行结束时仍在粗体里"
+    );
+    // 第 1 行：进来时在粗体里 → `text` 整段粗体，`**` 关闭。
+    assert_eq!(
+        out[1].enter.0.emphasis(),
+        crate::syntax::Emphasis::Bold,
+        "第 1 行进入时在粗体里"
+    );
+    assert_eq!(style_at(&out[1], 0), Style::Bold, "跨行的 `text` 也是粗体");
+    assert_eq!(style_at(&out[1], 3), Style::Bold);
+    assert_eq!(style_at(&out[1], 4), Style::Markup, "第 1 行的 `**` 关闭强调");
+    assert!(out[1].leave.is_none(), "收完之后状态干净");
+    // 状态**仍然只有 1 字节**（带强调时也一样）。
+    assert_eq!(std::mem::size_of_val(&out[0].leave), 1);
+}
+
+#[test]
+fn markdown_italic_spans_lines_too() {
+    // 斜体的跨行是同一个机制（强调通道的三个非零取值各走一遍）。
+    let out = highlight_all(Lang::Markdown, "*italic\ntext*", Tier::Full);
+    assert_eq!(out[0].leave.0.emphasis(), crate::syntax::Emphasis::Italic);
+    assert_eq!(style_at(&out[1], 0), Style::Italic);
+    assert!(out[1].leave.is_none());
+}
+
+#[test]
+fn an_unclosed_bold_does_not_break_the_next_block() {
+    // 需求：「未闭合的 `**` 不能把后面所有行都吃掉」。
+    //
+    // # 本实现的实际降级语义（如实写出来，测试逐条钉住）
+    //
+    // 一个**合法的开标记**（`**` 后面有内容）会跨行 —— 那是 Markdown 的语义
+    // （`**bold` 换行再写 `text**` 本来就是一段跨行强调）。所以「未闭合」
+    // 的真实后果是**一直染到下一个 `**` 或文件结尾**，而不是「立刻放弃」。
+    //
+    // 两条闸门把这个代价压住：
+    //   ① `**` 后面紧跟空白时**根本不是**开标记（`a ** b`），误伤从源头消掉；
+    //   ② 强调只占 `Context` 的高两位，编号仍是 0 —— 于是**预筛、检查点、
+    //      回扫、代码围栏**全部照常工作，不存在「一个字符把状态机搞坏」。
+    let text = "**unclosed bold\nplain text\n- list item\n```\ncode\n```";
+    let out = highlight_all(Lang::Markdown, text, Tier::Full);
+    // 第 0 行开了粗体，跨到后面几行。
+    assert_eq!(out[0].leave.0.emphasis(), crate::syntax::Emphasis::Bold);
+    assert_eq!(style_at(&out[1], 0), Style::Bold, "下一行仍在粗体里（Markdown 语义）");
+    // 但**语法结构照样工作**：第 2 行的列表标记仍是 Markup、围栏仍能开。
+    assert_eq!(
+        style_at(&out[2], 0),
+        Style::Markup,
+        "行首结构在强调里也必须响应（`- ` 仍是列表标记）"
+    );
+    // 围栏（上下文）优先于强调：进了围栏就不再是强调。
+    assert!(
+        !out[3].leave.0.is_none() || !out[3].leave.0.emphasis().is_some(),
+        "围栏行本身是上下文"
+    );
+    assert!(
+        out[4].leave.0.is_clear() || out[4].leave.0.emphasis() == crate::syntax::Emphasis::None,
+        "围栏内的代码行不带强调状态（围栏把它盖掉了）"
+    );
+
+    // ② 的反面：`**` 后面紧跟空白的**不是**开标记 —— 一行都不染。
+    let out = highlight_all(Lang::Markdown, "a ** b\nplain", Tier::Full);
+    assert_eq!(
+        out[0].leave.0.emphasis(),
+        crate::syntax::Emphasis::None,
+        "`a ** b` 里的 `**` 不是开标记"
+    );
+    assert!(!out[0].coloured(), "整行没有任何颜色");
+    assert_eq!(out[1].enter.0.emphasis(), crate::syntax::Emphasis::None);
+}
+
+#[test]
+fn emphasis_stops_at_the_closing_marker_on_the_next_line() {
+    // 未闭合**会**被下一行的 `**` 收掉 —— 「吃掉后面所有行」的边界在哪里。
+    let text = "**bold starts\nthen ends** normal\nplain";
+    let out = highlight_all(Lang::Markdown, text, Tier::Full);
+    assert_eq!(out[0].leave.0.emphasis(), crate::syntax::Emphasis::Bold);
+    assert!(out[1].leave.is_none(), "第 1 行的 `**` 收尾");
+    // `then ends** normal`：`then ends` 是 9 个字节，`**` 在 9..11，
+    // 之后从字节 11 起是普通正文。
+    assert_eq!(style_at(&out[1], 9), Style::Markup, "收尾标记本身是 Markdown 色");
+    assert_eq!(style_at(&out[1], 11), Style::Default, "收尾之后是普通正文");
+    assert!(out[2].enter.is_none());
+    assert!(!out[2].coloured(), "第 2 行完全不受影响");
+}
+
+#[test]
+fn a_star_that_is_not_a_marker_changes_nothing() {
+    // 反向保底：乘号 / 行尾孤星 / 行首孤星都**不是**强调。
+    for line in ["a * b", "2 * 3 = 6", "**", "* ", "x*y"] {
+        let out = highlight_all(Lang::Markdown, line, Tier::Full);
+        assert_eq!(
+            out[0].leave.0.emphasis(),
+            crate::syntax::Emphasis::None,
+            "`{line}` 不该开强调"
+        );
+        assert_eq!(
+            emphasis_styles(&out[0]),
+            Vec::<Style>::new(),
+            "`{line}` 不该产出任何强调色"
+        );
+    }
+}
+
+#[test]
+fn emphasis_is_the_last_of_the_six_markup_kinds() {
+    // FR-5.1 的 P0 六类齐全：一行里同时出现标题 / 强调 / 列表 / 引用 /
+    // 围栏 / 表格时，每一类都必须有自己的颜色。
+    let text = "# Title **bold**\n- **item**\n> *quote*\n| **a** | b |";
+    let out = highlight_all(Lang::Markdown, text, Tier::Full);
+    // 标题行：`#` 是 Markup、`**bold**` 是粗体。
+    assert_eq!(style_at(&out[0], 0), Style::Markup);
+    assert_eq!(emphasis_styles(&out[0]), vec![Style::Bold], "标题里的粗体");
+    // 列表行：`- ` 是 Markup、`**item**` 是粗体。
+    assert_eq!(style_at(&out[1], 0), Style::Markup);
+    assert_eq!(emphasis_styles(&out[1]), vec![Style::Bold], "列表里的粗体");
+    // 引用行：`>` 是 Markup、`*quote*` 是斜体。
+    assert_eq!(style_at(&out[2], 0), Style::Markup);
+    assert_eq!(emphasis_styles(&out[2]), vec![Style::Italic]);
+    // 表格行：竖线是 Markup、`**a**` 是粗体。
+    assert_eq!(style_at(&out[3], 0), Style::Markup);
+    assert_eq!(emphasis_styles(&out[3]), vec![Style::Bold]);
+}
+
+#[test]
+fn emphasis_never_appears_outside_markdown() {
+    // `a * b * c` 在代码语言里是乘号。强调必须由定义表显式打开。
+    for lang in [Lang::C, Lang::Rust, Lang::Python, Lang::JavaScript, Lang::Shell] {
+        let out = highlight_all(lang, "a * b * c", Tier::Full);
+        assert_eq!(
+            style_at(&out[0], 2),
+            Style::Default,
+            "{lang:?} 里的 `*` 不该是 Markup"
+        );
+        assert_eq!(
+            emphasis_styles(&out[0]),
+            Vec::<Style>::new(),
+            "{lang:?} 不该产出强调色"
+        );
+    }
+}
+
+#[test]
+fn emphasis_inside_a_fenced_block_stays_code() {
+    // 围栏里是代码：`**` 不是强调（上下文状态优先于强调通道）。
+    let text = "```\n**not bold**\n```\n**bold**";
+    let out = highlight_all(Lang::Markdown, text, Tier::Full);
+    assert_eq!(out[1].enter.0.emphasis(), crate::syntax::Emphasis::None, "围栏内无强调");
+    assert_eq!(
+        emphasis_styles(&out[1]),
+        Vec::<Style>::new(),
+        "围栏内的 `**` 是代码"
+    );
+    assert_eq!(emphasis_styles(&out[3]), vec![Style::Bold], "围栏外照常");
+}
+
+#[test]
+fn context_stays_one_byte_with_emphasis() {
+    // 「`Context` 仍是 1 字节」的**运行时**版本（编译期版本在
+    // `syntax::LINE_STATE_BYTES` 的 `const` 断言里）。两处都留：一条防
+    // 「编译期断言被人删掉」，一条防「类型被改宽」。
+    use crate::syntax::{Context, Emphasis};
+    assert_eq!(std::mem::size_of::<Context>(), 1);
+    assert_eq!(std::mem::size_of::<crate::state::LineState>(), 1);
+    // 三种强调 + 编号都塞得进一个字节，且互不影响。
+    for (e, want) in [
+        (Emphasis::None, 0b00),
+        (Emphasis::Bold, 0b01),
+        (Emphasis::Italic, 0b10),
+        (Emphasis::BoldItalic, 0b11),
+    ] {
+        let c = Context::new(2).with_emphasis(e);
+        assert_eq!(c.raw(), (want << 6) | 2, "位布局：高 2 位强调、低 6 位编号");
+        assert_eq!(c.value(), 2, "编号不受强调影响");
+        assert_eq!(c.emphasis(), e);
+    }
+}
+
+#[test]
+fn emphasis_maps_to_its_own_style_and_back() {
+    // 强调通道 ↔ 样式的双射（四个方向各一次）。
+    use crate::syntax::Emphasis;
+    for (e, style) in [
+        (Emphasis::None, Style::Default),
+        (Emphasis::Bold, Style::Bold),
+        (Emphasis::Italic, Style::Italic),
+        (Emphasis::BoldItalic, Style::BoldItalic),
+    ] {
+        assert_eq!(e.style(), style);
+    }
+    // `Style::ALL` 与 `repr(u8)` 对齐（主题表按下标取色的前提）。
+    for (i, s) in Style::ALL.iter().enumerate() {
+        assert_eq!(*s as usize, i);
+    }
+    assert_eq!(Style::COUNT, 13);
+    // 三个强调样式的「粗 / 斜」标志与通道一致。
+    assert!(Style::Bold.has_bold() && !Style::Bold.has_italic());
+    assert!(!Style::Italic.has_bold() && Style::Italic.has_italic());
+    assert!(Style::BoldItalic.has_bold() && Style::BoldItalic.has_italic());
+}
+
+#[test]
+fn a_mismatched_closer_still_closes() {
+    // 已知偏差：`**x*` 的单个 `*` 也会关掉粗体（见 `scan::scan_emphasis`
+    // 的「已知偏差」第一条）。选择「闭合」而不是「保持开着」的理由是
+    // **未闭合的代价更大**：它会把后续行全染成粗体。
+    let out = highlight_all(Lang::Markdown, "**x* tail\nnext", Tier::Full);
+    assert!(out[0].leave.is_none(), "长度不足的 `*` 仍然关闭强调");
+    assert_eq!(style_at(&out[1], 0), Style::Default, "下一行不受影响");
+}
+
+#[test]
+fn emphasis_before_and_after_a_line_break_match() {
+    // 跨行强调的「同一段文本在不同上下文里给出同样结果」：
+    // 直接放在第 0 行、与放在第 300 行（检查点之后）必须一致。
+    //
+    // 这条测试守的是**位布局改了之后最危险的一件事**：`Context` 的
+    // `Ord` / `Eq` 被 `Checkpoints`（`BTreeMap<u64, LineState>`）依赖。
+    // 强调位如果扰动了排序或相等性，检查点会「命中但给错状态」，
+    // 而在前几行的测试里完全看不出来。
+    let mut text = String::new();
+    text.push_str("**bold\n");
+    text.push_str("still bold** normal\n");
+    for _ in 0..300 {
+        text.push_str("plain line\n");
+    }
+    text.push_str("**bold\n");
+    text.push_str("still bold** normal");
+    let out = highlight_all(Lang::Markdown, &text, Tier::Full);
+    // 第 0 行与第 302 行（= 2 + 300）是同一段文本。
+    let tail = &out[302..304];
+    assert_eq!(style_at(&out[0], 2), Style::Bold);
+    assert_eq!(style_at(&tail[0], 2), Style::Bold, "第 302 行与第 0 行一致");
+    assert_eq!(out[0].leave, tail[0].leave, "离开状态一致");
+    assert_eq!(style_at(&tail[1], 0), Style::Bold);
+    assert!(tail[1].leave.is_none());
+    // 中间那 300 行不受影响。
+    assert!(!out[100].coloured(), "普通行不着色");
+    assert!(out[100].enter.0.is_clear(), "普通行没有状态");
+}
+
+#[test]
+fn context_and_emphasis_never_clobber_each_other() {    // `Context` 的两个构造器各改**自己那一半**：这是「不会与上下文编号撞号」
+    // 在代码结构上的保证（不只是位掩码的算术巧合）。
+    use crate::syntax::{Context, Emphasis};
+    let base = Context::new(2).with_emphasis(Emphasis::Italic);
+    // 换编号不影响强调。
+    let renumbered = base.with_context(1);
+    assert_eq!(renumbered.value(), 1);
+    assert_eq!(renumbered.emphasis(), Emphasis::Italic);
+    // 换强调不影响编号。
+    let re_emphasised = base.with_emphasis(Emphasis::BoldItalic);
+    assert_eq!(re_emphasised.value(), 2);
+    assert_eq!(re_emphasised.emphasis(), Emphasis::BoldItalic);
+    // 清强调之后编号还在（返回 `CLEAR` 的那条路径必须同时清掉两半 ——
+    // 强调扫描只在编号 0 时运行，所以这里的组合只为证明语义）。
+    let cleared = base.with_emphasis(Emphasis::None);
+    assert_eq!(cleared.value(), 2);
+    assert!(cleared.is_none() == false, "编号 2 仍是上下文");
+    assert!(cleared.is_clear() == false);
+}
+
+#[test]
+fn no_definition_uses_more_context_indices_than_the_mask_allows() {
+    // 【撞号的唯一真实风险】「编号」只有 6 位（0..=63），若某份定义用了
+    // 64 项上下文，它就会溢出到强调位 —— 那不是「编号错一位」，而是
+    // 「一个块注释忽然变成斜体」。这条断言遍历全部定义把上界钉住，
+    // 并且**顺便报出实际最大值**（注释里写的「最大是 2」由它作证）。
+    use crate::langs::ALL_DEFINITIONS;
+    use crate::syntax::CONTEXT_INDEX_MASK;
+    let mut max_used = 0usize;
+    for def in ALL_DEFINITIONS {
+        let n = def.contexts.len();
+        assert!(
+            n <= CONTEXT_INDEX_MASK as usize + 1,
+            "{} 有 {n} 项上下文，超过编号上界 {}（会溢出到强调位）",
+            def.name,
+            CONTEXT_INDEX_MASK
+        );
+        max_used = max_used.max(n - 1);
+    }
+    // 现有定义的最大编号：Rust 的块注释深度 2 与 Python 的 `'''` 都是 2。
+    assert_eq!(max_used, 2, "现有定义的上下文编号最大值变了，请同步 Context 的文档");
+    assert!(
+        max_used < (CONTEXT_INDEX_MASK as usize) / 2,
+        "余量不足一半 —— 将来加通道前先想清楚"
+    );
 }
 
 

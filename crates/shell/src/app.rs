@@ -4211,6 +4211,33 @@ fn search_action(hwnd: HWND, run: &mut WindowRun, action: crate::search_panel::A
                 after_panel_edit(hwnd, run);
             }
         }
+        // **批次 0.5**：「仅在选区」（`Alt+R`，FR-3.5）的**最小接线**。
+        //
+        // # 为什么它先只到这里，而不是一次接完
+        //
+        // 完整的 `Alt+R` 行为要三件事：把开关落进面板、让搜索条按选区**重解析**
+        // 范围（`range::resolve` + 降级原因写进 `SearchState`）、以及重起搜索。
+        // 那 25 行接线按分工归批次 0.2 的 `app.rs` 改动（与 `ToggleSelection`
+        // 在 `search_panel.rs` 里一起落地）。本提交的职责只是让 `Action`
+        // 枚举与 `match` **重新穷尽**：`search_panel.rs` 加了 `ToggleSelection`
+        // 而 `app.rs` 还没接时，`cargo build` 是红的 —— 那会挡住后面所有批次。
+        //
+        // 所以这里先做「开关翻转 + 面板刷新」这一半：它是**确定的、可测的**，
+        // 而「重解析范围」明确留给 0.2。加一个虚假的 `_ => {}` 通配分支会更糟：
+        // 那会让「将来再加一个 Action 忘了接」变成静默失败，而这正是本项目
+        // 反复强调要避免的那类缺陷。
+        Action::ToggleSelection => {
+            let changed = match run.search.as_mut() {
+                Some(st) => {
+                    st.panel.toggle_only_selection();
+                    true
+                }
+                None => false,
+            };
+            if changed {
+                after_panel_edit(hwnd, run);
+            }
+        }
         Action::SwitchField => {
             let changed = match run.search.as_mut() {
                 Some(st) => st.panel.tab(),

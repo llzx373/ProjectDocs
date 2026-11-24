@@ -79,19 +79,45 @@ pub enum Style {
     Function = 6,
     /// 预处理 / 属性 / 元数据（`#include`、`#[derive]`、`@Override`、YAML 的键）。
     Meta = 7,
-    /// 文档标记（Markdown 的标题 / 强调 / 列表 / 引用 / 代码围栏 / 表格 / 任务框）。
+    /// 文档标记（Markdown 的标题 / 列表 / 引用 / 代码围栏 / 表格 / 任务框 / 行内代码）。
     ///
     /// 它是**唯一一个只在一种语言里出现**的样式，但单独一类而不是复用
     /// `Keyword`：Markdown 的「标题」与代码的「关键字」语义完全不同，
-    /// 主题里应当可以分别赋色（FR-5.1 的 P0 六类全走这一类）。
+    /// 主题里应当可以分别赋色（FR-5.1 的 P0 六类里除强调外全走这一类）。
     Markup = 8,
     /// 运算符 / 标点（只在少数语言里点亮，大多数语言留作 `Default`）。
     Operator = 9,
+    /// Markdown 粗体（FR-5.1 六类里的「强调」，批次 0.3）。
+    ///
+    /// # 为什么强调要占**三个**样式而不是「一个样式 + 一个粗斜体位」
+    ///
+    /// 因为 `Style` 是位图的**颜色类**，绘制层、主题表、`StyleSet` 三处都按
+    /// 「`Style as usize` 就是颜色表下标」这条契约工作（见本枚举的文档）。
+    /// 加一个「位标志」字段等于给这三处各加一次解码，而解码写错时的表现是
+    /// 「粗体显示成斜体色」这种二值错 —— 而三个枚举变体让**每一种组合都是
+    /// 一个独立的下标**，于是 `theme.rs` 的单测能直接对三个色值逐个断言。
+    ///
+    /// 代价是样式数从 10 涨到 13。三条硬上界仍然成立：半字节装得下（13 < 16）、
+    /// `StyleSet` 的 `u16` 位图装得下、`Style::ALL` 的下标仍然等于 `as usize`。
+    ///
+    /// # 只有颜色、没有字形（**如实说明的限制**）
+    ///
+    /// 本项目这一档的区分**只能靠颜色**：`crates/shell/src/view.rs` 只用一支
+    /// `body_font`（`lfWeight = 400`），没有粗体 / 斜体字形。真正的粗斜体要改
+    /// GDI 字体创建（选 `FW_BOLD` 与 `lfItalic`，且必须保证新字体的**列宽不变**，
+    /// 否则整行的字形位置会与 `crates/text` 的排版分叉）。那是渲染层的大改，
+    /// 不在本批次。`view.rs` 另有一条单测（`emphasis_is_told_by_colour_only`）
+    /// 把这个限制**钉成断言**，避免将来「以为已经画成粗体了」。
+    Bold = 10,
+    /// Markdown 斜体。
+    Italic = 11,
+    /// Markdown 粗体 + 斜体（`***x***`）。
+    BoldItalic = 12,
 }
 
 impl Style {
     /// 全部样式（下标 = `repr(u8)` 的值）。主题表按这个顺序排，单测对齐。
-    pub const ALL: [Style; 10] = [
+    pub const ALL: [Style; 13] = [
         Style::Default,
         Style::Keyword,
         Style::Type,
@@ -102,6 +128,9 @@ impl Style {
         Style::Meta,
         Style::Markup,
         Style::Operator,
+        Style::Bold,
+        Style::Italic,
+        Style::BoldItalic,
     ];
 
     /// 样式个数（`theme::Colours` 的数组长度）。
@@ -120,7 +149,32 @@ impl Style {
             Style::Meta => "meta",
             Style::Markup => "markup",
             Style::Operator => "operator",
+            Style::Bold => "bold",
+            Style::Italic => "italic",
+            Style::BoldItalic => "bold_italic",
         }
+    }
+
+    /// 「强调样式」里是不是**有一部分**是粗体。
+    ///
+    /// 它存在是因为扫描器只认识「强调通道是 B / I / BI 三态」这个位编码，
+    /// 而样式表要的是 `Style`。两个方向的映射各有一处实现，单测对拍。
+    pub const fn has_bold(self) -> bool {
+        matches!(self, Style::Bold | Style::BoldItalic)
+    }
+
+    /// 「强调样式」里是不是**有一部分**是斜体。
+    pub const fn has_italic(self) -> bool {
+        matches!(self, Style::Italic | Style::BoldItalic)
+    }
+
+    /// 是否是三种强调样式之一（Markdown 的 `**` / `*` / `***`）。
+    ///
+    /// 它存在是为了让「强调是不是至少产出了颜色」这件事**可断言**：
+    /// 强调没着色与会话里没有强调，在 `Spans` 上的表现都是「什么都没写」，
+    /// 只有拿它去判才分得清。
+    pub const fn is_emphasis(self) -> bool {
+        matches!(self, Style::Bold | Style::Italic | Style::BoldItalic)
     }
 
     /// 结构色（`Tier::Structural` 只保留这四类，见 SPEC §8.2）。
@@ -252,6 +306,9 @@ impl Style {
             7 => Style::Meta,
             8 => Style::Markup,
             9 => Style::Operator,
+            10 => Style::Bold,
+            11 => Style::Italic,
+            12 => Style::BoldItalic,
             _ => Style::Default,
         }
     }
@@ -267,33 +324,238 @@ impl Style {
 ///
 /// 于是：(a) Rust 的嵌套块注释用 `RustBlockComment1/2` 两个深度编码 ——
 /// 实测 Rust 里三层以上的块注释在真实代码里几乎不存在，而**两层已经够表达
-/// 「`/* /* */` 之后仍在注释里」**这个核心难点；(b) 深度超过 2 时按深度 2
+/// 「`/* /* */` 之后仍在注释里」这个核心难点；(b) 深度超过 2 时按深度 2
 /// 处理（多出来的 `*/` 会让注释提前结束 —— 这是**已知偏差**，写在 P8 报告里，
 /// 并由单测 `rust_nested_comments_beyond_two_levels_degrade` 钉住）。
 ///
-/// 每个语言定义里的上下文编号是**该语言自己**的；不同语言的 `Context::value`
-/// 不通用（但 `LineState` 只在同一份定义下比较，所以不影响正确性）。
+/// # 位布局（批次 0.3 起）：**1 个 `u8`，高 2 位是强调通道，低 6 位是上下文编号**
+///
+/// ```text
+///   bit  7 6 │ 5 4 3 2 1 0
+///        ┌───┴───┐┌─────────┴──────────┐
+///        │ 强调  │      上下文编号      │
+///        └───────┘└────────────────────┘
+///          2 bit        6 bit（0..=63）
+/// ```
+///
+/// | 强调通道（bit 7..6） | 含义 | 由谁产生 |
+/// |---|---|---|
+/// | `00` | 无强调 | `Context::NONE`、全部上下文编号 |
+/// | `01` | 粗体（`**`） | Markdown 行内扫描 |
+/// | `10` | 斜体（`*`） | Markdown 行内扫描 |
+/// | `11` | 粗体 + 斜体（`***`） | Markdown 行内扫描 |
+///
+/// 位 5..0（`MASK`）是**该语言自己**的定义表下标；位 7..6（`EMPH_SHIFT`）是
+/// Markdown 的跨行强调状态。两者**互不读取**：上下文扫描只看 `MASK`，
+/// 强调扫描只看 `EMPH_MASK`。这一点由 [`Self::with_context`] / [`Self::with_emphasis`]
+/// 两条「只改自己那一半」的构造器在代码结构上保证，单测
+/// `context_and_emphasis_never_clobber_each_other` 对拍。
+///
+/// ## 为什么不会与现有上下文编号撞号（核实过的数）
+///
+/// 撞号只可能发生在「编号用到了高两位」时。核实结果：**全部 32 份定义
+/// （31 份真实定义 + `DEF_PLAIN` 哨兵）里最大的编号是 2** —— Rust 的块注释
+/// 深度 2（`CTX_RUST_BLOCK_COMMENT`）与 Python 的三引号第二种（`CTX_PYTHON`）。
+/// 其余定义最多 1 项 (`CTX_C_BLOCK_COMMENT` / `CTX_LUA` / `CTX_PWSH` /
+/// `CTX_HTML` / `CTX_CSS` / `CTX_MARKDOWN`)，并且第 0 项永远是「无上下文」占位。
+/// 而 `langs.rs` 里造上下文编号只有一种写法（`idx as u8`，`idx` 是
+/// `contexts` 的枚举下标），于是「编号 < 64」等价于「一张定义里上下文不超过
+/// 64 项」—— 31 份定义加起来也远不到 64。这条上界由单测
+/// `no_definition_uses_more_context_indices_than_the_mask_allows`
+/// **遍历 `ALL_DEFINITIONS` 断言**，而不是靠这行注释的可信度。
+///
+/// 也没有反向的风险：把编号掩进低 6 位、强调放在高 2 位，于是
+/// `Context::new(0..=63)` 造出来的值高两位恒为 0 ≡「无强调」，
+/// 与 `Context::NONE` 的「无上下文、无强调」语义一致。
+///
+/// ## 为什么不干脆给「编号」留 4 位、强调留 4 位
+///
+/// 强调只有三种状态，2 位就够；剩下的位留给编号，等于给将来「第 64 份定义」
+/// 留出余量 —— 而**多一位编号**比「将来再加一个 1-bit 通道时无处可放」便宜。
+///
+/// ## 膨胀的代价仍然为零
+///
+/// `LineState` 的大小**没有变**：它仍然是 `[u8; 1]`（见 [`LINE_STATE_BYTES`]）。
+/// 检查点的内存、比较成本、`BTreeMap<u64, LineState>` 的节点大小都不变 ——
+/// 这正是「加一个 1-bit 通道」而不是「加一个字段」的全部意义。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, PartialOrd, Ord)]
 #[repr(transparent)]
 pub struct Context(u8);
 
+/// 上下文编号占用的位数（低 6 位）。
+pub const CONTEXT_INDEX_BITS: u32 = 6;
+
+/// 上下文编号的掩码（`0b0011_1111`）。**上面两位是强调通道，不属于编号。**
+pub const CONTEXT_INDEX_MASK: u8 = (1 << CONTEXT_INDEX_BITS) - 1;
+
+/// 强调通道左移的位数（高位）。
+pub const EMPHASIS_SHIFT: u32 = CONTEXT_INDEX_BITS;
+
+/// 强调通道的掩码（`0b1100_0000`）。
+pub const EMPHASIS_MASK: u8 = !CONTEXT_INDEX_MASK;
+
+/// `Context` 的字节数 —— 一条**编译期**断言把它钉住。
+///
+/// # 这条断言防的是什么
+///
+/// 它防的是「给 `Context` 加字段」这个看起来最自然的改动。`LineState` 是
+/// [`crate::state::Checkpoints`] 的 `BTreeMap` 值类型，而检查点每 256 行一个、
+/// 每帧每行都要做一次 `==` 比较（SPEC §8.1 的 O(1) 承诺）。若有人把 `Context`
+/// 从 `#[repr(transparent)] struct Context(u8)` 改成 `struct Context { ctx: u8,
+/// emph: u8 }`，功能上一切照常、**测试也全绿**，但每检查点从 1 字节变 2 字节、
+/// 比较从一次字节比较变成两次 —— 而这种退化在单测里看不见。
+///
+/// 写成 `const _: () = assert!(...)` 而不是只在 `#[cfg(test)]` 里断言：
+/// const 断言在**任何**构建（含 `cargo build --release`）里都会求值，
+/// 于是「它必须是 1 字节」这条纪律不依赖有没有人跑测试。
+pub const LINE_STATE_BYTES: usize = 1;
+
+const _: () = assert!(
+    std::mem::size_of::<Context>() == LINE_STATE_BYTES,
+    "Context 必须恒为 1 字节：检查点比较是 O(1)，加字段会让它变重（见 LINE_STATE_BYTES 的文档）"
+);
+
 impl Context {
-    /// 「没有上下文」（正常代码）。
+    /// 「没有上下文」的编号（正常代码）。
     pub const NONE: Context = Context(0);
 
+    /// 「没有上下文、也没有强调」的完整状态（= `LineState::NONE` 的值）。
+    ///
+    /// 它与 [`Self::NONE`] 同值，但**语义不同**：`NONE` 说的是「编号 0」，
+    /// 而它是「强调通道与编号都归零」。两个名字都留着是为了让调用点的意图
+    /// 可读：`Context::NONE` 出现在定义表里（编号），`CLEAR` 出现在扫描器里
+    /// （整个状态归零）。
+    pub const CLEAR: Context = Context(0);
+
     /// 从一个定义里的编号造一个上下文（定义表里的字面量）。
+    ///
+    /// 编号超过 6 位上界时**截断**（而不是 debug 下 panic）：定义表是手写的，
+    /// 而一条上下文编号写错不该让渲染路径崩掉。上界由单测
+    /// `no_definition_uses_more_context_indices_than_the_mask_allows` 守着。
     pub const fn new(n: u8) -> Self {
-        Context(n)
+        Context(n & CONTEXT_INDEX_MASK)
     }
 
     /// 编号（诊断用；定义表按它对齐）。
+    ///
+    /// **强调位不参与**：`Context` 带着强调时 `value()` 仍然只回编号 ——
+    /// 上下文扫描器靠这个性质在「强调中」的块里继续按编号找结束串。
     pub const fn value(self) -> u8 {
+        self.0 & CONTEXT_INDEX_MASK
+    }
+
+    /// 是否「没有上下文」（**不看强调通道**）。
+    ///
+    /// 同样只看编号：Markdown 的跨行强调是「编号 0 + 强调位」，而它在语义上
+    /// 确实「没有跨行上下文」—— 主循环仍然要扫这一行的行内结构。
+    pub const fn is_none(self) -> bool {
+        self.value() == 0
+    }
+
+    /// 是否「什么都是空的」（编号 0 **且**无强调）。
+    ///
+    /// 它与 [`Self::is_none`] 的区别是**唯一一处必须先想清楚的语义**：
+    /// 一个「跨行强调中」的行 `is_none()` 为真（没有块上下文）、`is_clear()` 为假。
+    /// 扫描器在「要不要走行首结构扫描 / 预筛」时用前者，在「下一个状态要不要
+    /// 清空」时用后者。
+    pub const fn is_clear(self) -> bool {
+        self.0 == 0
+    }
+
+    /// 整个状态的原始字节（诊断与「按位对拍」用）。
+    pub const fn raw(self) -> u8 {
         self.0
     }
 
-    /// 是否「没有上下文」。
-    pub const fn is_none(self) -> bool {
-        self.0 == 0
+    /// 只换编号、**保留强调通道**。
+    pub const fn with_context(self, n: u8) -> Self {
+        Context((self.0 & EMPHASIS_MASK) | (n & CONTEXT_INDEX_MASK))
+    }
+
+    /// 只换强调通道、**保留编号**。
+    pub const fn with_emphasis(self, e: Emphasis) -> Self {
+        Context((self.0 & CONTEXT_INDEX_MASK) | e.bits())
+    }
+
+    /// 当前的强调通道。
+    pub const fn emphasis(self) -> Emphasis {
+        Emphasis::from_bits(self.0 & EMPHASIS_MASK)
+    }
+}
+
+/// `Context` 高两位的**强调通道**（只有 Markdown 会把它置非零）。
+///
+/// # 为什么是三个值 + 一个 `None`
+///
+/// 它不是一个位集而是三个互斥状态：`B` / `I` / `B|I` 在 Markdown 里各有
+/// 明确的开标记（`**` / `*` / `***`），合并语义（比如「粗体里再开斜体」）
+/// **不承诺** —— 见 [`crate::scan`] 里 `scan_emphasis` 的文档。把它建模成
+/// 互斥的枚举，比位集少一次「两个位都置上时该显示成什么」的决策，
+/// 而那个决策在本档只有一种答案（`***` 本身就是粗体+斜体）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum Emphasis {
+    /// 无强调。
+    #[default]
+    None = 0,
+    /// 粗体（`**`）。
+    Bold = 1,
+    /// 斜体（`*`）。
+    Italic = 2,
+    /// 粗体 + 斜体（`***`）。
+    BoldItalic = 3,
+}
+
+impl Emphasis {
+    /// 全部取值（单测遍历 + 双射检查用）。
+    pub const ALL: [Emphasis; 4] = [
+        Emphasis::None,
+        Emphasis::Bold,
+        Emphasis::Italic,
+        Emphasis::BoldItalic,
+    ];
+
+    /// 它在 `Context` 高两位里的**位移后的**位形（已经左移过）。
+    pub const fn bits(self) -> u8 {
+        (self as u8) << EMPHASIS_SHIFT
+    }
+
+    /// 从 `Context` 的高两位还原（越界值 —— 只有 4 种取值，不可能越界 —— 落到 `None`）。
+    pub const fn from_bits(b: u8) -> Self {
+        match (b & EMPHASIS_MASK) >> EMPHASIS_SHIFT {
+            1 => Emphasis::Bold,
+            2 => Emphasis::Italic,
+            3 => Emphasis::BoldItalic,
+            _ => Emphasis::None,
+        }
+    }
+
+    /// 它对应的**样式**（`theme.rs` 里按样式取色）。
+    ///
+    /// `None` → `Style::Default`：强调结束之后正文回到默认色。这里不给
+    /// `Style::Markup` —— 「强调结束后」是普通文字，不是 Markdown 标记。
+    pub const fn style(self) -> Style {
+        match self {
+            Emphasis::None => Style::Default,
+            Emphasis::Bold => Style::Bold,
+            Emphasis::Italic => Style::Italic,
+            Emphasis::BoldItalic => Style::BoldItalic,
+        }
+    }
+
+    /// 从「粗 / 斜两个位」造一个强调通道（开标记的解析结果）。
+    pub const fn from_flags(bold: bool, italic: bool) -> Self {
+        match (bold, italic) {
+            (false, false) => Emphasis::None,
+            (true, false) => Emphasis::Bold,
+            (false, true) => Emphasis::Italic,
+            (true, true) => Emphasis::BoldItalic,
+        }
+    }
+
+    /// 是否是「有强调」。
+    pub const fn is_some(self) -> bool {
+        !matches!(self, Emphasis::None)
     }
 }
 
@@ -529,6 +791,16 @@ pub struct Definition {
     /// 而首字节派发只能看到第一个字节是不是 `#`/`>`/`-`/`|`，看不到「`# ` 后面
     /// 要有空格」这类结构）。见 [`crate::scan::scan_markup_prefix`]。
     pub markup_prefixes: bool,
+    /// 是否启用**行内强调**（`**粗体**` / `*斜体*` / `***粗斜***`，批次 0.3）。
+    ///
+    /// # 为什么这是一个开关而不是「Markdown 专属分支」
+    ///
+    /// 因为强调是**成对标记**：它需要一个「当前是否在粗体里」的跨行状态，
+    /// 而那个状态住在 [`Context`] 的高两位（见 [`Context`] 的位布局文档）。
+    /// 对非 Markdown 语言而言，`*` 与 `_` 是乘号或标识符字符 —— 若在那些语言里
+    /// 也跑强调扫描，`a * b * c` 会变成斜体，那是**错色**而不是「多做了一点」。
+    /// 所以它必须由定义表逐个语言显式打开，与 [`Self::markup_prefixes`] 同一条纪律。
+    pub emphasis: bool,
 }
 
 impl Definition {
@@ -615,6 +887,16 @@ impl Definition {
     /// 在类型表里二分查找。
     pub fn is_type(&self, ident: &[u8]) -> bool {
         lookup(self.types, ident)
+    }
+
+    /// `bytes[i..limit]` 是否以 `needle` 打头（越界一律 `false`，不 panic）。
+    ///
+    /// 调它的地方（强调开/闭标记、围栏、行首标记）都在 `&Definition` 的语境里；
+    /// 「越界返回 `false`」这条语义要在**所有调用点一致**，而它是强调扫描
+    /// 最关键的一条：行尾的 `**` 之后没有字节，说明这个 `**` 没有内容可包，
+    /// 于是它不是开标记（详见 `crate::scan::emphasis_open`）。
+    pub fn starts_with_at(bytes: &[u8], i: usize, limit: usize, needle: &[u8]) -> bool {
+        i < limit && bytes[i..limit].starts_with(needle)
     }
 }
 

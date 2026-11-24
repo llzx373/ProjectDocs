@@ -95,6 +95,9 @@ macro_rules! lang {
         ident_extra: $extra:expr,
         escape: $esc:expr,
         markup_prefixes: $markup:expr,
+        // 批次 0.3：行内强调（`**粗体**` / `*斜体*` / `***粗斜***`）。
+        // 它必须逐个语言显式打开 —— `a * b` 在 C 里是乘号，不是斜体。
+        emphasis: $emph:expr,
         comment_style: $cstyle:expr,
         meta_style: $mstyle:expr,
     ) => {
@@ -117,6 +120,7 @@ macro_rules! lang {
             ident_extra: $extra,
             escape: $esc,
             markup_prefixes: $markup,
+            emphasis: $emph,
             comment_style: $cstyle,
             meta_style: $mstyle,
         }
@@ -602,6 +606,7 @@ static DEF_RUST: Definition = lang! {
     ident_extra: b"",
     escape: Some(b'\\'),
     markup_prefixes: false,
+    emphasis: false,
     comment_style: Style::Comment,
     meta_style: Style::Meta,
 };
@@ -628,6 +633,7 @@ static DEF_C: Definition = lang! {
     ident_extra: b"",
     escape: Some(b'\\'),
     markup_prefixes: false,
+    emphasis: false,
     comment_style: Style::Comment,
     meta_style: Style::Meta,
 };
@@ -654,6 +660,7 @@ static DEF_CPP: Definition = lang! {
     ident_extra: b"",
     escape: Some(b'\\'),
     markup_prefixes: false,
+    emphasis: false,
     comment_style: Style::Comment,
     meta_style: Style::Meta,
 };
@@ -680,6 +687,7 @@ static DEF_GO: Definition = lang! {
     ident_extra: b"",
     escape: Some(b'\\'),
     markup_prefixes: false,
+    emphasis: false,
     comment_style: Style::Comment,
     meta_style: Style::Meta,
 };
@@ -708,6 +716,7 @@ static DEF_ZIG: Definition = lang! {
     ident_extra: b"",
     escape: Some(b'\\'),
     markup_prefixes: false,
+    emphasis: false,
     comment_style: Style::Comment,
     meta_style: Style::Meta,
 };
@@ -737,6 +746,7 @@ static DEF_CSHARP: Definition = lang! {
     ident_extra: b"",
     escape: Some(b'\\'),
     markup_prefixes: false,
+    emphasis: false,
     comment_style: Style::Comment,
     meta_style: Style::Meta,
 };
@@ -765,6 +775,7 @@ static DEF_JAVA: Definition = lang! {
     ident_extra: b"",
     escape: Some(b'\\'),
     markup_prefixes: false,
+    emphasis: false,
     comment_style: Style::Comment,
     meta_style: Style::Meta,
 };
@@ -793,6 +804,7 @@ static DEF_KOTLIN: Definition = lang! {
     ident_extra: b"",
     escape: Some(b'\\'),
     markup_prefixes: false,
+    emphasis: false,
     comment_style: Style::Comment,
     meta_style: Style::Meta,
 };
@@ -835,6 +847,7 @@ static DEF_PYTHON: Definition = lang! {
     ident_extra: b"",
     escape: Some(b'\\'),
     markup_prefixes: false,
+    emphasis: false,
     comment_style: Style::Comment,
     meta_style: Style::Meta,
 };
@@ -867,6 +880,7 @@ static DEF_RUBY: Definition = lang! {
     ident_extra: b"",
     escape: Some(b'\\'),
     markup_prefixes: false,
+    emphasis: false,
     comment_style: Style::Comment,
     meta_style: Style::Meta,
 };
@@ -908,6 +922,7 @@ static DEF_JS: Definition = lang! {
     ident_extra: b"",
     escape: Some(b'\\'),
     markup_prefixes: false,
+    emphasis: false,
     comment_style: Style::Comment,
     meta_style: Style::Meta,
 };
@@ -934,6 +949,7 @@ static DEF_TS: Definition = lang! {
     ident_extra: b"",
     escape: Some(b'\\'),
     markup_prefixes: false,
+    emphasis: false,
     comment_style: Style::Comment,
     meta_style: Style::Meta,
 };
@@ -960,6 +976,7 @@ static DEF_JSX: Definition = lang! {
     ident_extra: b"",
     escape: Some(b'\\'),
     markup_prefixes: false,
+    emphasis: false,
     comment_style: Style::Comment,
     meta_style: Style::Meta,
 };
@@ -989,6 +1006,7 @@ static DEF_PHP: Definition = lang! {
     ident_extra: b"",
     escape: Some(b'\\'),
     markup_prefixes: false,
+    emphasis: false,
     comment_style: Style::Comment,
     meta_style: Style::Meta,
 };
@@ -1023,6 +1041,7 @@ static DEF_PERL: Definition = lang! {
     ident_extra: b"",
     escape: Some(b'\\'),
     markup_prefixes: false,
+    emphasis: false,
     comment_style: Style::Comment,
     meta_style: Style::Meta,
 };
@@ -1065,6 +1084,7 @@ static DEF_LUA: Definition = lang! {
     ident_extra: b"",
     escape: Some(b'\\'),
     markup_prefixes: false,
+    emphasis: false,
     comment_style: Style::Comment,
     meta_style: Style::Meta,
 };
@@ -1098,6 +1118,7 @@ static DEF_SHELL: Definition = lang! {
     ident_extra: b"",
     escape: Some(b'\\'),
     markup_prefixes: false,
+    emphasis: false,
     comment_style: Style::Comment,
     meta_style: Style::Meta,
 };
@@ -1135,6 +1156,7 @@ static DEF_PWSH: Definition = lang! {
     ident_extra: b"",
     escape: Some(b'`'),
     markup_prefixes: false,
+    emphasis: false,
     comment_style: Style::Comment,
     meta_style: Style::Meta,
 };
@@ -1166,6 +1188,7 @@ static DEF_BATCH: Definition = lang! {
     ident_extra: b"",
     escape: None,
     markup_prefixes: false,
+    emphasis: false,
     comment_style: Style::Comment,
     meta_style: Style::Meta,
 };
@@ -1198,6 +1221,7 @@ static DEF_SQL: Definition = lang! {
     ident_extra: b"",
     escape: None,
     markup_prefixes: false,
+    emphasis: false,
     comment_style: Style::Comment,
     meta_style: Style::Meta,
 };
@@ -1229,6 +1253,7 @@ static DEF_MAKE: Definition = lang! {
     ident_extra: b"",
     escape: Some(b'\\'),
     markup_prefixes: false,
+    emphasis: false,
     comment_style: Style::Comment,
     meta_style: Style::Meta,
 };
@@ -1260,6 +1285,7 @@ static DEF_CMAKE: Definition = lang! {
     ident_extra: b"",
     escape: Some(b'\\'),
     markup_prefixes: false,
+    emphasis: false,
     comment_style: Style::Comment,
     meta_style: Style::Meta,
 };
@@ -1295,6 +1321,7 @@ static DEF_JSON: Definition = lang! {
     ident_extra: b"",
     escape: Some(b'\\'),
     markup_prefixes: false,
+    emphasis: false,
     comment_style: Style::Comment,
     meta_style: Style::Meta,
 };
@@ -1329,6 +1356,7 @@ static DEF_YAML: Definition = lang! {
     ident_extra: b"",
     escape: Some(b'\\'),
     markup_prefixes: false,
+    emphasis: false,
     comment_style: Style::Comment,
     meta_style: Style::Meta,
 };
@@ -1365,6 +1393,7 @@ static DEF_TOML: Definition = lang! {
     ident_extra: b"",
     escape: Some(b'\\'),
     markup_prefixes: false,
+    emphasis: false,
     comment_style: Style::Comment,
     meta_style: Style::Meta,
 };
@@ -1395,6 +1424,7 @@ static DEF_INI: Definition = lang! {
     ident_extra: b"",
     escape: None,
     markup_prefixes: false,
+    emphasis: false,
     comment_style: Style::Comment,
     meta_style: Style::Meta,
 };
@@ -1443,6 +1473,7 @@ static DEF_HTML: Definition = lang! {
     ident_extra: b"",
     escape: None,
     markup_prefixes: false,
+    emphasis: false,
     comment_style: Style::Comment,
     meta_style: Style::Meta,
 };
@@ -1474,6 +1505,7 @@ static DEF_XML: Definition = lang! {
     ident_extra: b"",
     escape: None,
     markup_prefixes: false,
+    emphasis: false,
     comment_style: Style::Comment,
     meta_style: Style::Meta,
 };
@@ -1518,6 +1550,7 @@ static DEF_CSS: Definition = lang! {
     ident_extra: b"",
     escape: Some(b'\\'),
     markup_prefixes: false,
+    emphasis: false,
     comment_style: Style::Comment,
     meta_style: Style::Meta,
 };
@@ -1550,6 +1583,7 @@ static DEF_DIFF: Definition = lang! {
     ident_extra: b"",
     escape: None,
     markup_prefixes: false,
+    emphasis: false,
     comment_style: Style::Comment,
     meta_style: Style::Meta,
 };
@@ -1607,6 +1641,7 @@ static DEF_MARKDOWN: Definition = lang! {
     ident_extra: b"",
     escape: Some(b'\\'),
     markup_prefixes: true,
+    emphasis: true,
     comment_style: Style::Comment,
     meta_style: Style::Markup,
 };
@@ -1631,6 +1666,7 @@ static DEF_PLAIN: Definition = lang! {
     ident_extra: b"",
     escape: None,
     markup_prefixes: false,
+    emphasis: false,
     comment_style: Style::Comment,
     meta_style: Style::Meta,
 };

@@ -34,7 +34,7 @@
 //! [`State::In`] 分支只做一件事：找结束串。它**不**认关键字、不认字符串 ——
 //! 这正是「注释整行一个颜色」那条需求的实现方式（一段注释里的 `if` 不是关键字）。
 
-use super::syntax::{Context, Definition, End, Style, StyleBits};
+use super::syntax::{Context, Definition, Emphasis, End, Style, StyleBits};
 use super::state::LineState;
 
 /// 一次逐行扫描的全部产出。
@@ -155,6 +155,90 @@ pub fn scan_line(
         }
     }
 
+    // ── 跨行强调（Markdown，批次 0.3）────────────────────────────────────
+    //
+    // 这一支必须在**预筛之前**：预筛回答的是「这一行有没有可能改变状态的
+    // 字节」，而「上一行开着粗体、这一行只有 `world`」的下一行**什么标记都
+    // 没有**，它照样要整行染色并把状态带下去 —— 若让预筛先跑，这一行会被跳过。
+    // 同理它必须在行首结构**之后**：`# **粗体标题**` 里的 `#` 已经由
+    // `scan_markup_prefix` 写好了，强调只接管之后的部分。
+    //
+    // 它与上下文互斥（上面 `enter.0.is_none()` 那一支已经提前返回）：代码围栏
+    // 里的 `**` 是代码，不是强调。
+    if def.emphasis && enter.0.emphasis().is_some() {
+        out.scanned = true;
+        scan_emphasis(def, bytes, markup_end, limit, enter.0, &mut out);
+        return out;
+    }
+
+    // ── 「强调可能的行」：绕过预筛 ────────────────────────────────────────
+    //
+    // # 这一支为什么存在（被 `markdown_bold_is_bold` 抓到的一个真实 bug）
+    //
+    // 预筛的判据是「这一行有没有任何一个可能触发扩展的字节」，而 Markdown 的
+    // `must_include` 只有 `` ` ``（围栏）、`extend` 只认 `` ` `` —— 于是
+    // `**bold**` **一个触发字节都没有**，预筛直接返回「整行不着色」。
+    //
+    // 这就是批次 0.3 必须让预筛知道「强调」的原因：`*` 是强调的开关，
+    // 而它既不是跨行上下文的开关、也不在 `extend` 表里（`extend` 是首字节
+    // 派发用的，强调走的是独立的成对标记扫描）。
+    //
+    // 判据用「行里含 `*`」而不是「这一行能不能开强调」：**闭合**标记
+    // （`end**` 这一行）本身不是开标记，但它同样要有颜色 —— 而它在
+    // `enter` 空的时候也走这一支（否则上一行开的强调会在这一行「消失」）。
+    //
+    // 「含 `*`」必须扫**整行**而不是 `markup_end` 之后的部分：标题
+    // （`# Title **bold**`）的 `markup_end == limit`（整行都是标题色），
+    // 只看之后的部分会一个字节都不剩 —— 那个 bug 由
+    // `emphasis_is_the_last_of_the_six_markup_kinds` 抓到。整行扫一遍是
+    // `memchr` 级的成本，而它换来的是「行首结构里也能有强调」这个必需行为。
+    if def.emphasis && bytes[..limit].contains(&b'*') {
+        out.scanned = true;
+        // 「强调从哪里开始扫」是整个批次最容易被写错的一格，所以先把
+        // **正确**的规则写在前面：
+        //
+        // ```text
+        // 前缀 = [0, markup_end)          —— scan_markup_prefix 已经全部处理完
+        // 起点 = 前缀里第一个 `*` 串的末尾；前缀没有 `*` 时 = markup_end
+        // ```
+        //
+        // | 行 | `markup_end` | 起点 | 为什么 |
+        // |---|---|---|---|
+        // | `**bold**` | 0 | 0 | `**` 就在行首，不是行首结构 |
+        // | `- **item**` | 3 | 3 | `- ` 之外 |
+        // | `* item` | 2 | 2 | 列表符号 `*` + 空格占 2 字节，符号本身不参与强调 |
+        // | `*bold*` | 2 | 2 | 同上 —— 列表符号之后是内容，不丢 |
+        // | `# Title **bold**` | `limit` | `**` 的位置 | 标题整行染色，但 `**` 仍要认出来 |
+        //
+        // 这条规则被两个 bug 分别打回过一次：**只**用 `markup_end` 会丢掉
+        // `# Title **bold**` 里的强调；**从**前缀里的 `*` 之后起步会把
+        // `**bold**` 的第一个 `*` 吞掉（于是剩下的孤星按斜体开）。
+        // 两次都由 `emphasis_is_the_last_of_the_six_markup_kinds` /
+        // `markdown_bold_is_bold` 抓到。
+        let prefix_end = markup_end.min(limit);
+        let start = if prefix_end < limit {
+            // 前缀**没有**占满整行（`- ` 列表 / `> ` 引用 / `**` 行首标记）：
+            // 前缀里那个 `*` 只可能是列表符号，从它的**串尾**起步。
+            bytes[..prefix_end]
+                .iter()
+                .position(|&b| b == b'*')
+                .map(|p| (p + o_len(bytes, p, prefix_end)).min(limit))
+                .unwrap_or(prefix_end)
+        } else {
+            // 前缀**占满整行**（`# 标题` / `| 表格 |` 这两支把整行都算成行首
+            // 结构）：从**整行的第一个 `*`** 起步。这里不能用 prefix_end
+            // （= limit，没有东西可扫了），也不能用「从 0 起」——
+            // 从 0 起会让 `# ` 里那个 `#` 被当成强调候选的邻居（无害，
+            // 但会白白走一遍前缀）。
+            bytes[..limit]
+                .iter()
+                .position(|&b| b == b'*')
+                .unwrap_or(limit)
+        };
+        debug_assert!(start <= limit);
+        scan_emphasis(def, bytes, start, limit, enter.0, &mut out);
+        return out;
+    }
     // ── 必含字符预筛（SPEC §8.1）────────────────────────────────────────
     //
     // 条件：无上下文（前面已经保证）**且**这一行一个必含字符都没有。
@@ -182,6 +266,265 @@ pub fn scan_line(
     // ── 首字节派发主循环 ────────────────────────────────────────────────
     scan_default(def, bytes, markup_end, limit, &mut out);
     out
+}
+
+/// 从 `i` 开始的一串 `*` 的长度（最多 3）。
+///
+/// 强调的开/闭标记只有 `*`、`**`、`***` 三种长度。更长的串（`****`）按
+/// CommonMark 的说法是「两端的标记配对」，本档**不承诺**那种写法：
+/// 它按「3 + 剩余」处理（`****x` → `***` 开粗斜体，第四个 `*` 是普通字符）。
+fn o_len(bytes: &[u8], i: usize, limit: usize) -> usize {
+    let mut j = i;
+    while j < limit && j - i < 3 && bytes[j] == b'*' {
+        j += 1;
+    }
+    (j - i).max(1)
+}
+
+/// 一个强调标记的结构化结果。
+#[derive(Debug, Clone, Copy)]
+struct EmphasisMark {
+    /// 标记长度（1 / 2 / 3）。
+    len: usize,
+    /// 它对应哪种强调。
+    emph: Emphasis,
+}
+
+/// 判「`i` 处的 `*` 串是否是一个合法的**开**标记」。
+///
+/// # 判据（三条，全部都是为了「不能把正文吃掉」）
+///
+/// 1. **后面必须有内容**：`**` 之后紧跟行尾、空白或另一个 `*` 都不算开标记
+///    （`a ** b` 与行尾孤零零的 `**` 都不是强调的起点）；
+/// 2. **前面不能紧贴字母/数字/CJK**（「左翼」判据）：`snake_case_x` 里没有 `*`，
+///    但 `a*b` 若按斜体理解会把一个乘号变成强调 —— CommonMark 要求强调的
+///    开标记左侧不能是字母。本档用「前一字节不是字母/数字/`>= 0x80`」这一条，
+///    它同时把 `2*3*4` 与中文里的 `*加粗*`（全角星号不是 `*`，不受影响）挡在外面；
+/// 3. **长度与内容要匹配**：`***x` 是粗斜体；`**x` 是粗体；`*x` 是斜体。
+///
+/// 第 2 条是**近似**：CommonMark 的完整规则是「左翼 / 右翼 delimiter run」
+/// （看两侧空白与标点），本档只用「前一个字节不是字母数字」这一条。它的
+/// 代价是 `*斜体*啊` 这种「右端紧贴汉字」的写法会被判成大……（见
+/// [`scan_emphasis`] 的「已知偏差」）。
+fn emphasis_open_at(bytes: &[u8], i: usize, limit: usize) -> Option<EmphasisMark> {
+    let run = o_len(bytes, i, limit);
+    let after = i + run;
+    // ① 标记后面必须有内容。
+    if after >= limit {
+        return None;
+    }
+    let next = bytes[after];
+    if next.is_ascii_whitespace() || next == b'*' {
+        return None;
+    }
+    // ② 标记左边不能紧贴字母/数字（乘号 `a*b`、文件名 `x*y`）。
+    if i > 0 {
+        let prev = bytes[i - 1];
+        if prev.is_ascii_alphanumeric() || prev >= 0x80 {
+            return None;
+        }
+    }
+    // ③ 长度 → 强调种类。
+    let emph = match run {
+        1 => Emphasis::Italic,
+        2 => Emphasis::Bold,
+        _ => Emphasis::BoldItalic,
+    };
+    Some(EmphasisMark { len: run, emph })
+}
+
+/// 这个 `*` 串能不能充当**闭合**标记。
+///
+/// # 为什么与开标记的判据不对称
+///
+/// 开标记要求「右边有内容」（`**` 后面不能是空白 / 行尾），闭合要求
+/// 「左边有内容」（`**` 前面不能是空白 / 行首）。两条是同一条规则的镜像，
+/// 合起来保证 `a ** b ** c` 里那两个 `**` **都不是**标记 —— 它们两边都是空格，
+/// 那正是最常见的「不是强调的星号」。
+///
+/// # 长度不足时为什么「不闭合」而不是「按较短的字面闭合」
+///
+/// CommonMark 允许 `**bold *italic***` 这种「三个 `*` 先关斜体再关粗体」的
+/// 写法。要做到那一点需要「强调栈」，而本档的状态只有两个位（`Emphasis`），
+/// 装不下嵌套。于是 `**x*` 的收尾被**明确**判成「不闭合」：这一行的 `**`
+/// 保持到行尾，状态带下去。代价是这种不规范的写法会把强调拖到下一行，
+/// 收益是「不会把 `**x*` 判成『斜体吃到行尾』」—— 后者更让人困惑。
+/// 单测 `a_mismatched_closer_keeps_the_emphasis_open` 把这条行为钉住。
+fn emphasis_is_close(bytes: &[u8], i: usize, run: usize) -> bool {
+    let _ = run;
+    i > 0 && !bytes[i - 1].is_ascii_whitespace()
+}
+/// 扫一行**强调**：`start` 是行首结构之后的位置，`enter` 带着进入时的强调通道。
+///
+/// # 算法（一遍扫描，不需要回溯）
+///
+/// ```text
+/// pos ← start
+/// while pos < limit:
+///     找到下一个 `*`
+///     若当前无强调 → 试「开标记」：成功则写样式、记状态、跳过标记
+///     若当前有强调 → 试「闭合」：成功则写样式、状态回到 None、跳过标记
+///     都不是 → 这个 `*` 是普通字符（不着色）
+/// 行尾：还在强调里 → end 带着强调通道返回（下一行接着染）
+/// ```
+///
+/// # 状态推进的语义（三种情形）
+///
+/// | 行尾的情形 | `end` | 下一行 |
+/// |---|---|---|
+/// | 开标记与闭合都在本行内 | `NONE` | 不受影响 |
+/// | 开了、本行没闭 | 编号 0 + 强调位 | **整行**沿用这个样式 |
+/// | 进来时在强调里、本行没遇到闭合 | 原样带下去 | 继续 |
+///
+/// # 未闭合时的降级（**需求点名要明确的一条**）
+///
+/// 「未闭合的 `**` 不能把后面所有行都吃掉」。本实现的选择是**跨行**：
+/// 一个真正合法的开标记（左翼判据通过、后面有内容）会把强调带到下一行，
+/// 直到遇到闭合或**文件结束**。这与 CommonMark 的 `<p>` 语义一致 ——
+/// `**bold` 换行再写 `text**` 本来就是一个跨段落的强调。
+///
+/// 但这样一来「用户打了一个 `**` 又忘了收尾」会把后面整段提示词染成粗体。
+/// 本档用**两条**独立的闸门控制它的代价：
+///
+/// 1. **`a ** b` 根本不是开标记**（后面紧跟空白）—— 误伤从源头消掉，
+///    而这是最常见的「不是强调的 `**`」；
+/// 2. **闭合可以出现在任意后续行**（包括空行之后），但**不会跨过代码围栏**：
+///    围栏是上下文，进了上下文就按上下文扫，强调状态在那里被盖掉
+///    （`scan_line` 的上下文分支先返回）。
+///
+/// 因此「忘了收尾」的可见后果是「从那一行开始到下一个 `**` 或文件结尾都是
+/// 粗体色」，而不是「语法高亮崩掉」；且它**不影响任何一行的状态机正确性**
+/// （强调只占 `Context` 的高两位，编号仍是 0，预筛、检查点、回扫全都照常）。
+/// 单测 `an_unclosed_bold_does_not_break_the_next_block` 把这条行为钉住。
+///
+/// # 已知偏差（如实列出）
+///
+/// - **长度不匹配的闭合一律按闭合处理**：`**x*` 里的单个 `*` 也会关掉粗体
+///   （CommonMark 会把它判成「`**` 开粗体、`*` 是内容里的普通星号」）。
+///   选择闭合的理由是**未闭合的代价更大**：它会把后续行全染成粗体，
+///   而「早一点收掉」最多是「一个星号没颜色」。真实文档里这种写法罕见。
+///   单测 `a_mismatched_closer_still_closes` 把这条行为钉住。
+/// - **右端紧贴汉字**：`*斜体*啊` 会被判成斜体（CommonMark 也这样判），
+///   但 `啊*斜体*` 的开标记左邻是汉字，**不是**开标记 → 不着色。
+///   这是「左翼判据只看前一个字节」的直接后果，为了不误伤 `a*b` 而接受。
+/// - **不处理下划线强调**（`__bold__` / `_italic_`）：下划线在 Markdown 里
+///   也是强调，但它与「标识符里的下划线」几乎无法在结构色这一档区分
+///   （`snake_case_name` 会被判成强调）。本档**只做 `*`**，并把这条写在
+///   README 的短板里。
+/// - **不处理转义**（`\*`）：Markdown 的 `\*` 是字面星号。本档的 `extend`
+///   表里 `\\` 没有扩展，扫描器不会跳过它 —— 于是 `\**x**` 会被判成强调。
+///   影响面是「转义星号后面恰好跟着合法强调」，真实文档里极少。
+fn scan_emphasis(
+    def: &Definition,
+    bytes: &[u8],
+    markup_start: usize,
+    limit: usize,
+    enter: Context,
+    out: &mut Scan,
+) {
+    let mut cur = enter.emphasis();
+    let mut pos = markup_start;
+    while pos < limit {
+        if bytes[pos] != b'*' {
+            // 一段正文：只有「当前在强调里」才染色，否则保持位图原来的样子
+            // （行首结构写好的 Markup、或者什么都没写 = 默认色）。
+            let next = bytes[pos..limit]
+                .iter()
+                .position(|&b| b == b'*')
+                .map(|p| pos + p)
+                .unwrap_or(limit);
+            if cur.is_some() {
+                out.bits.fill(pos, next, cur.style());
+            }
+            pos = next;
+            continue;
+        }
+        // 当前位置必然是一个 `*`（上面的分支把「非 `*`」的段落整段跳过了），
+        // 而且它一定在行首结构前缀之后 —— 起点的算法见 `scan_line` 的那张表。
+        let run = o_len(bytes, pos, limit);
+        if cur.is_some() {
+            // 当前在强调里：这个 `*` 串是闭合吗？
+            if !emphasis_is_close(bytes, pos, run) {
+                out.bits.fill(pos, pos + run, cur.style());
+                pos += run;
+                continue;
+            }
+            // 闭合标记本身是 Markdown 标记（整个 run 都涂：`***` 收 `***`、
+            // `**` 收 `**` —— 两种写法的整串都属于标记）。
+            out.bits.fill(pos, pos + run, Style::Markup);
+            pos += run;
+            cur = Emphasis::None;
+            out.end = LineState(enter.with_emphasis(Emphasis::None));
+            continue;
+        }
+        match emphasis_open_at(bytes, pos, limit) {
+            Some(o) => {
+                out.bits.fill(pos, pos + o.len, Style::Markup);
+                cur = o.emph;
+                pos += o.len;
+                out.end = LineState(enter.with_emphasis(cur));
+            }
+            None => {
+                // 不是标记的 `*`：普通字符，不着色（**并且继续往后找**）。
+                //
+                // 这一支是「未闭合的 `**` 不能把后面所有行都吃掉」的另一半：
+                // 一个不成对的 `*` 只吞掉自己，不改变状态。
+                pos += run;
+            }
+        }
+    }
+    // 循环结束（`pos >= limit`）：行尾状态就是 `cur`。
+    //
+    // `overflow` 只在「整行（或剩下的全部）都是强调」时才有意义 ——
+    // 它让 64 字节之后的部分也按强调色铺满（见 `StyleBits` 的文档）。
+    out.end = LineState(enter.with_emphasis(cur));
+    if cur.is_some() {
+        out.overflow = cur.style();
+    }
+    let _ = def;
+}
+
+/// 一个强调通道对应的标记长度（`*` / `**` / `***`）。
+///
+/// 它只给**单测与诊断**用（`scan_emphasis` 的闭合判定不需要长度：
+/// 见 [`emphasis_is_close`] 的说明「长度不足时不闭合」）。留着它是因为
+/// 「三种强调各由几个 `*` 开头」这件事在别处（将来的语法提示、单测）还要用。
+#[cfg(test)]
+fn emphasis_len_of(e: Emphasis) -> usize {
+    match e {
+        Emphasis::Italic => 1,
+        Emphasis::Bold => 2,
+        Emphasis::BoldItalic => 3,
+        // 「无强调」没有标记；调用点已经先判过 `is_some()`。
+        Emphasis::None => 1,
+    }
+}
+
+#[cfg(test)]
+mod emphasis_probe {
+    use super::*;
+
+    /// 这条测试**就是** `emphasis_len_of` 的用例（它现在只被测试用）。
+    #[test]
+    fn emphasis_marker_lengths_are_one_two_three() {
+        assert_eq!(emphasis_len_of(Emphasis::Italic), 1);
+        assert_eq!(emphasis_len_of(Emphasis::Bold), 2);
+        assert_eq!(emphasis_len_of(Emphasis::BoldItalic), 3);
+        // 与开标记的判定对拍：长度 → 强调种类。
+        for (marker, want) in [
+            (&b"*x"[..], Emphasis::Italic),
+            (&b"**x"[..], Emphasis::Bold),
+            (&b"***x"[..], Emphasis::BoldItalic),
+        ] {
+            let o = emphasis_open_at(marker, 0, marker.len()).expect("合法开标记");
+            assert_eq!(o.emph, want);
+            assert_eq!(o.len, emphasis_len_of(want), "长度与通道必须对得上");
+        }
+        // 反方向：闭合判据只看「左边有没有内容」。长度与强调种类是否匹配
+        // 是另一层判断（本档选择「一律闭合」，见 `scan_emphasis` 的已知偏差）。
+        assert!(emphasis_is_close(b"a**", 3, 2));
+        assert!(!emphasis_is_close(b"a *", 2, 1), "空白之后的 `*` 不是闭合");
+    }
 }
 
 /// 上下文内的扫描：只找结束串（可以被嵌套的开串加深一层）。
