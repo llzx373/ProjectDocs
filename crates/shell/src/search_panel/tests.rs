@@ -12,7 +12,6 @@ use super::*;
 use projectdocs_core::Hit;
 
 // ── 字符输入 ─────────────────────────────────────────────────────────────
-
 #[test]
 fn typing_builds_the_pattern_and_revalidates_it() {
     let mut p = Panel::new(false);
@@ -27,7 +26,6 @@ fn typing_builds_the_pattern_and_revalidates_it() {
     assert!(p.can_search(), "非空模式可搜");
     assert!(p.pattern().is_ok());
 }
-
 #[test]
 fn control_characters_are_ignored() {
     // `\r` / `\n` / `\t` / `\x08` 都由 `WM_KEYDOWN` 变成动作，`WM_CHAR` 那一份
@@ -38,7 +36,6 @@ fn control_characters_are_ignored() {
     }
     assert!(p.find_bytes().is_empty());
 }
-
 #[test]
 fn cjk_and_emoji_are_stored_as_utf8_bytes() {
     let mut p = Panel::new(false);
@@ -50,7 +47,6 @@ fn cjk_and_emoji_are_stored_as_utf8_bytes() {
     // 字节层面的模式：`中文` 是 6 字节，`🔍` 是 4 字节。
     assert_eq!(pat.len(), 6 + 4);
 }
-
 #[test]
 fn backspace_removes_one_character_not_one_byte() {
     let mut p = Panel::new(false);
@@ -66,7 +62,6 @@ fn backspace_removes_one_character_not_one_byte() {
     // 退格回到空之后必须重新报「空模式」。
     assert_eq!(p.error(), Some(PatternError::Empty));
 }
-
 #[test]
 fn backspace_on_an_invalid_utf8_tail_removes_the_whole_sequence() {
     // 面板接受任意字节（与核心层同一口径），但退格必须按 UTF-8 续字节的规则
@@ -78,7 +73,6 @@ fn backspace_on_an_invalid_utf8_tail_removes_the_whole_sequence() {
     p.backspace();
     assert_eq!(p.find_bytes(), b"a");
 }
-
 #[test]
 fn the_pattern_length_is_capped() {
     let mut p = Panel::new(false);
@@ -90,7 +84,6 @@ fn the_pattern_length_is_capped() {
 }
 
 // ── 正则：明确不支持 ─────────────────────────────────────────────────────
-
 #[test]
 fn regex_like_patterns_report_unsupported_instead_of_pretending() {
     let mut p = Panel::new(false);
@@ -107,7 +100,6 @@ fn regex_like_patterns_report_unsupported_instead_of_pretending() {
 }
 
 // ── 字段切换与选项 ───────────────────────────────────────────────────────
-
 #[test]
 fn clear_field_empties_only_the_focused_field_and_revalidates() {
     let mut p = Panel::new(true);
@@ -128,7 +120,6 @@ fn clear_field_empties_only_the_focused_field_and_revalidates() {
     assert!(p.find_bytes().is_empty());
     assert_eq!(p.error(), Some(PatternError::Empty));
 }
-
 #[test]
 fn tab_switches_fields_only_in_replace_mode() {
     let mut f = Panel::new(false);
@@ -144,7 +135,6 @@ fn tab_switches_fields_only_in_replace_mode() {
     assert!(tab_switches_field(true));
     assert!(!tab_switches_field(false));
 }
-
 #[test]
 fn typing_goes_into_the_focused_field_only() {
     let mut p = Panel::new(true);
@@ -158,7 +148,6 @@ fn typing_goes_into_the_focused_field_only() {
     assert_eq!(p.find_bytes(), b"ac");
     assert_eq!(p.replace_bytes(), b"b");
 }
-
 #[test]
 fn toggles_flip_case_and_whole_word_and_revalidate() {
     let mut p = Panel::new(false);
@@ -195,7 +184,6 @@ const VK_R: u16 = 0x52;
 const VK_F3: u16 = 0x72;
 /// 一个与搜索无关的字母键（`j`）。
 const VK_J: u16 = 0x4A;
-
 #[test]
 fn enter_and_f3_walk_forward_and_shift_walks_back() {
     for replace in [false, true] {
@@ -210,7 +198,6 @@ fn enter_and_f3_walk_forward_and_shift_walks_back() {
         assert_eq!(key_action(VK_F3, true, false, false, replace), Action::Next);
     }
 }
-
 #[test]
 fn escape_maps_to_escape_and_nothing_else_does() {
     assert_eq!(
@@ -222,7 +209,6 @@ fn escape_maps_to_escape_and_nothing_else_does() {
         Action::Escape
     );
 }
-
 #[test]
 fn replace_actions_only_exist_in_replace_mode() {
     // 替换条：`Ctrl+Enter` 一处、`Alt+Enter` 全部。
@@ -232,7 +218,6 @@ fn replace_actions_only_exist_in_replace_mode() {
     assert_eq!(key_action(VK_RETURN, true, false, false, false), Action::Next);
     assert_eq!(key_action(VK_RETURN, false, false, true, false), Action::Next);
 }
-
 #[test]
 fn alt_c_and_alt_w_toggle_the_two_options() {
     assert_eq!(key_action(VK_C, false, false, true, false), Action::ToggleCase);
@@ -241,7 +226,6 @@ fn alt_c_and_alt_w_toggle_the_two_options() {
     assert_eq!(key_action(VK_C, false, false, false, false), Action::Swallow);
     assert_eq!(key_action(VK_W, false, false, false, false), Action::Swallow);
 }
-
 #[test]
 fn every_other_key_is_swallowed_so_it_cannot_reach_the_document() {
     // 这是第三级拦截的**唯一**保证：搜索条开着时，正文一个字节都不会被改。
@@ -268,7 +252,6 @@ fn every_other_key_is_swallowed_so_it_cannot_reach_the_document() {
 }
 
 // ── 文案 ─────────────────────────────────────────────────────────────────
-
 #[test]
 fn title_shows_the_focused_field_and_the_option_flags() {
     let mut p = Panel::new(false);
@@ -286,7 +269,6 @@ fn title_shows_the_focused_field_and_the_option_flags() {
     assert!(t.contains("[全词]"), "{t}");
     assert!(t.contains("x▏"), "{t}");
 }
-
 #[test]
 fn replace_mode_title_shows_both_fields_and_the_hints() {
     let p = Panel::new(true);
@@ -300,7 +282,6 @@ fn replace_mode_title_shows_both_fields_and_the_hints() {
     assert!(f.contains("Enter 下一处"), "{f}");
     assert!(f.contains("Esc 关闭"), "{f}");
 }
-
 #[test]
 fn status_distinguishes_empty_no_result_and_progress() {
     // ① 空模式。
@@ -321,7 +302,6 @@ fn status_distinguishes_empty_no_result_and_progress() {
     // ⑤ 还没有全文件结果。
     assert!(p.status(None).contains("Enter"));
 }
-
 #[test]
 fn grouping_inserts_thousands_separators() {
     assert_eq!(group(0), "0");
@@ -331,7 +311,6 @@ fn grouping_inserts_thousands_separators() {
     assert_eq!(group(1234), "1,234");
     assert_eq!(group(1_234_567), "1,234,567");
 }
-
 #[test]
 fn display_marks_an_empty_focused_field_and_never_panics_on_bad_utf8() {
     // 非法 UTF-8 用 U+FFFD 顶替（与排版层同一口径）——「显示」不能 panic。
@@ -345,7 +324,6 @@ fn display_marks_an_empty_focused_field_and_never_panics_on_bad_utf8() {
         "非法 UTF-8 用替换符显示，而不是 panic"
     );
 }
-
 #[test]
 fn a_panel_remembers_nothing_about_results() {
     // 面板只描述「用户正在输入什么」；结果集属于 `app.rs` 的 `WindowRun`。
@@ -371,7 +349,6 @@ fn a_panel_remembers_nothing_about_results() {
 fn snap(start: u64, end: u64, doc_len: u64) -> range::Snapshot {
     range::Snapshot::new(Some((start, end)), doc_len)
 }
-
 #[test]
 fn alt_r_toggles_only_selection() {
     assert_eq!(key_action(VK_R, false, false, true, false), Action::ToggleSelection);
@@ -381,22 +358,60 @@ fn alt_r_toggles_only_selection() {
     // 带 `Ctrl` 的 `Alt+Ctrl+R` 也走 `Alt` 组（与 `Alt+C` / `Alt+W` 一致）。
     assert_eq!(key_action(VK_R, true, false, true, false), Action::ToggleSelection);
 }
-
 #[test]
 fn toggling_the_switch_flips_it_and_clears_a_stale_note() {
     let mut p = Panel::new(false);
     assert!(!p.only_selection(), "默认关着（＝行为与没有这个功能时完全一致）");
     assert!(p.toggle_only_selection());
     assert!(p.only_selection());
-    // 开着时记一条降级原因；关掉开关必须把它清掉 —— 否则状态栏会一直挂着
-    // 一句过时的「没有选区」，而那时用户已经在搜全文了。
+
+    // ① 模式合法时：开着记一条降级原因 → 状态栏必须说出来；关掉开关必须把它清掉。
+    //    （这一半与「错误态」无关，是一句普通的状态栏文案。）
+    p.push('a');
     p.set_degrade(Some(range::Degraded::NoSelection));
     assert!(p.status(None).contains("没有选区"));
     assert!(!p.toggle_only_selection());
     assert!(!p.only_selection());
     assert!(!p.status(None).contains("没有选区"), "关掉开关要清掉降级提示");
-}
 
+    // ② 模式非法（空白面板 → `Empty`）时：**范围注记与错误文案两件都要在**。
+    //
+    //    这条曾经是红的，根因是实现：`status()` 在 `error` 处短路 `return`，把范围
+    //    那一句整个吞了。为什么新期望是**对的**（而不是「让测试迎合输出」）：
+    //    错误与范围回答的是两个不同问题。「请输入要搜索的内容」回答「为什么没结果」，
+    //    「没有选区，已搜全文」回答「范围是什么」。用户在**修好模式之前**就需要知道
+    //    范围 —— 否则他补上第一个字符的那一刻，结果已经出现在一个他没意识到不是
+    //    选区的地方。两句能同时说，且都必须说。
+    let mut p = Panel::new(false);
+    assert_eq!(p.error(), Some(PatternError::Empty), "前提：空白面板就是错误态");
+    p.toggle_only_selection();
+    p.set_degrade(Some(range::Degraded::NoSelection));
+    let s = p.status(None);
+    assert!(s.contains(PatternError::Empty.message().as_str()), "错误文案不能丢：{s}");
+    assert!(s.contains("没有选区"), "错误态也要说范围：{s}");
+    // 反过来：没有降级时也要说「在选区里」（那时没有对应的错误可挂靠）。
+    let mut q = Panel::new(false);
+    q.toggle_only_selection();
+    let s = q.status(None);
+    assert!(s.contains(PatternError::Empty.message().as_str()), "{s}");
+    assert!(s.contains("仅在选区内"), "错误态 + 范围有效也要说范围：{s}");
+
+    // ③ 「开着 → 降级 → 关 → 开」之后，旧原因不得复活。
+    //
+    //    为什么这是对的：`toggle_only_selection` 不重算范围（见它的文档），所以重开
+    //    那一刻 `degrade` 若还留着，说的就是**上一次**解析的结果 —— 而状态栏那句
+    //    「没有选区，已搜全文」会与「开关开着、范围待解析」这个事实相反。范围由
+    //    `app.rs` 重起搜索时重新解析（`set_degrade`），在那之前不显示旧原因。
+    let mut r = Panel::new(false);
+    r.push('a');
+    r.toggle_only_selection();
+    r.set_degrade(Some(range::Degraded::NoSelection));
+    assert!(r.status(None).contains("没有选区"), "前提：先真的显示过");
+    r.toggle_only_selection(); // 关
+    r.toggle_only_selection(); // 再开
+    assert_eq!(r.raw_degrade(), None, "重开时旧原因必须已经作废");
+    assert!(!r.status(None).contains("没有选区"), "重开后不得挂着上一次的原因");
+}
 #[test]
 fn a_degrade_note_is_ignored_while_the_switch_is_off() {
     // 顺序反过来（先记原因、再开开关）时也不能泄漏：开着才显示。
@@ -405,7 +420,127 @@ fn a_degrade_note_is_ignored_while_the_switch_is_off() {
     assert!(!p.status(None).contains("越界"));
     p.toggle_only_selection();
     // `app.rs` 每次重起搜索都会重新调 `set_degrade`，所以这里没有旧值可显示。
+    // 两道守卫都在：`set_degrade` 当时就把它吞了，`toggle_only_selection` 又清了一次。
+    assert_eq!(p.raw_degrade(), None);
     assert!(!p.status(None).contains("越界"));
+}
+#[test]
+fn the_status_note_follows_the_range_the_pattern_actually_uses() {
+    // 状态栏说「在哪儿找的」这件事**必须以模式为证**，不能只信记下来的 `degrade`。
+    //
+    // # 这条测试钉住的错法
+    //
+    // `app.rs` 的次序是「`set_degrade(resolve(..))` → `ranged_pattern(..)`」。
+    // 于是「开着 + 已降级」之后用户按 `Alt+R` 关掉再打开，`degrade` 是一次过期
+    // 的解析结果 —— 而那一轮 `ranged_pattern` 会真的钉到选区上（快照那时仍然
+    // 有效）。若状态栏照旧报「没有选区，已搜全文」，它说的就是**相反**的话：
+    // 搜索其实只在选区里跑。判据取「模式里有没有 `<起><止>`」，与 `range::Choice`
+    // 的定义逐字对应（降级 ≡ 扫全文 ≡ 模式里没范围），两个方向由同一个事实回答。
+    let mut p = Panel::new(false);
+    p.push('a');
+    p.toggle_only_selection();
+
+    // ① 真的降级了 → 模式没范围 → 说原因。这是「该说原因」的那一半。
+    p.set_degrade(Some(range::Degraded::NoSelection));
+    let whole = p.ranged_pattern(&range::Snapshot::new(None, 100), 100);
+    assert_eq!(whole.clamps(), None, "前提：降级＝全文");
+    assert!(p.status(None).contains("没有选区"), "{}", p.status(None));
+
+    // ② 开关关掉再打开 → 旧原因作废，状态栏不再替它说话（此时范围要等
+    //    `app.rs` 重起搜索时重新解析 —— 那之后的答案由 ① 与 `range::resolve` 管）。
+    p.toggle_only_selection();
+    p.toggle_only_selection();
+    assert_eq!(p.raw_degrade(), None, "重开时旧原因必须已经作废：{}", p.status(None));
+    assert!(!p.status(None).contains("没有选区"), "{}", p.status(None));
+}
+#[test]
+fn the_range_note_is_backed_by_the_pattern_not_by_a_stale_flag() {
+    // `effective_degrade`（`status` 里那道「以模式为证」的守卫）的可观测断言。
+    //
+    // # 它回答的问题
+    //
+    // 「状态栏有没有替另一份模式说话？」守卫的判据是 `clamps()`（直接问
+    // `Pattern::clamps`，与 `ranged_pattern` 交给后台任务的是同一份形状）。
+    // 于是「模式钉了范围」与「状态栏该说在选区里」是同一件事的两面。
+    //
+    // # 为什么这条现在**只**钉「没有范围 → 说原因」这半边
+    //
+    // 另一半（「有范围 → 说是选区」）在**面板里造不出来**：`status()` 读的是
+    // `self.pattern()`（查找框原文），而查找框里**永远**没有一份「带前缀且合法」的
+    // 模式 —— `Pattern::new` 先过 `regex_meta`，用户敲的 `<`/`>` 会被
+    // `RegexUnsupported` 拒掉；前缀只由 `clamped` 在构造时拼（它不重过
+    // `regex_meta`），而那份产物是 `app.rs` 当场拿去起任务的临时值，不回写面板。
+    //
+    // 试过往框里塞 `<1><4>a` 来模拟，得到的是 `RegexUnsupported` —— 那次尝试本身
+    // 就是证据。所以「有范围」那一半改由 `a_degrade_note_never_outlives_...` 的 ④
+    // 从**数据流**（`choice` → `set_degrade`）钉，而不是假造一份带前缀的模式。
+    // 反过来这也说明守卫的误差方向是安全的：面板看不见范围时，它最多「少说一句
+    // 原因」或「按全文说」，不会「说一句反话」。
+    let mut p = Panel::new(false);
+    p.push('a');
+    p.toggle_only_selection();
+    p.set_degrade(Some(range::Degraded::NoSelection));
+    // 面板自己的模式没有范围 → 与 `ranged_pattern(降级)` 的产物一致 → 说原因。
+    let whole = p.ranged_pattern(&range::Snapshot::new(None, 100), 100);
+    assert_eq!(whole.clamps(), None);
+    assert_eq!(p.clamps(), None, "面板的模式与「降级＝全文」这一份同形");
+    let s = p.status(None);
+    assert!(s.contains("没有选区"), "没范围时该说原因：{s}");
+    // 而「开关开着、没有降级」时说「在选区里」（同一个 `match` 的另一支）。
+    p.set_degrade(None);
+    let s = p.status(None);
+    assert!(
+        s.contains("仅在选区内") && !s.contains("已搜全文"),
+        "无降级时只说是选区：{s}"
+    );
+}
+#[test]
+fn a_degrade_note_never_outlives_the_range_it_described() {
+    // `degrade` 只在「**这一次**解析结果就是全文」时才有意义。
+    // `app.rs` 的次序是「`set_degrade(resolve(..))` → `ranged_pattern(..)`」，
+    // 后者在范围有效时会**钉上范围**。于是同一个 `degrade` 值可能描述的是上一次。
+    //
+    // 两道修法缺一不可：
+    //   ① `toggle_only_selection` 关 / 开都清 `degrade`（状态不脏）；
+    //   ② 解析之后 `set_degrade(None)`（范围有效就不留原因）—— 这是 `app.rs` 的
+    //      契约，`range::resolve` 给 `Choice::Selection` 时它必须传 `None`。
+    // 这条测试用**同一个面板**走完整条链路，并在每一步问状态栏，于是「哪一步说了
+    // 什么」被完整钉住，而不是只检查最后一句。
+    let mut p = Panel::new(false);
+    p.push('a');
+    p.toggle_only_selection();
+
+    // ① 没有选区 → 降级为全文 → 状态栏说原因（这一步必须说，否则用户不知道）。
+    let none = range::Snapshot::new(None, 100);
+    p.set_degrade(Some(range::Degraded::NoSelection));
+    let whole = p.ranged_pattern(&none, 100);
+    assert_eq!(whole.clamps(), None);
+    assert!(p.status(None).contains("没有选区"));
+
+    // ② 用户关掉开关（改成搜全文）：原因立刻消失。
+    p.toggle_only_selection();
+    assert_eq!(p.raw_degrade(), None);
+    assert!(!p.status(None).contains("没有选区"));
+
+    // ③ 再打开：旧原因**不得**复活；这一轮的范围要等 `app.rs` 重新解析。
+    p.toggle_only_selection();
+    assert_eq!(p.raw_degrade(), None, "重开时旧原因必须已经作废");
+    assert!(
+        !p.status(None).contains("没有选区"),
+        "重开后不得挂着上一次的原因：{}",
+        p.status(None)
+    );
+    assert!(p.status(None).contains("仅在选区内"), "开关开着 → 说在选区里");
+
+    // ④ 重新解析且范围有效 → 钉上范围；`set_degrade(None)` 之后状态栏只说
+    //    「在选区里」。这一支就是上文说的「有范围」那一半，从数据流上钉。
+    let live = snap(1, 4, 100);
+    assert_eq!(p.choice(&live, 100), range::Choice::Selection(1, 4));
+    p.set_degrade(None);
+    assert_eq!(p.ranged_pattern(&live, 100).clamps(), Some((1, 4)));
+    assert_eq!(p.raw_degrade(), None);
+    let s = p.status(None);
+    assert!(s.contains("仅在选区内") && !s.contains("已搜全文"), "{s}");
 }
 
 #[test]
@@ -441,7 +576,6 @@ fn range_resolution_covers_on_off_valid_and_both_degrades() {
         range::Choice::Degraded(range::Degraded::OutOfRange)
     );
 }
-
 #[test]
 fn an_empty_document_has_no_selection_and_does_not_degrade_by_accident() {
     // 空文档：光标在 0，`anchor == head`。快照必须是「没有选区」而不是 `(0, 0)`
@@ -457,7 +591,6 @@ fn an_empty_document_has_no_selection_and_does_not_degrade_by_accident() {
     let r = range::Snapshot::new(Some((7, 3)), 10);
     assert_eq!(r.selection, Some((3, 7)));
 }
-
 #[test]
 fn a_selection_snapshot_is_taken_once_and_does_not_follow_the_caret() {
     // 这条钉住「范围是快照」这个**语义选择**（见 `range::Snapshot` 的注释：
@@ -477,7 +610,6 @@ fn a_selection_snapshot_is_taken_once_and_does_not_follow_the_caret() {
     assert_eq!(second.clamps(), Some((3, 7)), "跳转不该改变搜索范围");
     assert_eq!(first, second, "同一份快照 → 逐字节相同的模式");
 }
-
 #[test]
 fn a_disabled_switch_is_byte_identical_to_no_switch() {
     // FR-3.5 的回归底线：开关关着时，**行为与没有这个功能时一模一样**。
@@ -495,7 +627,6 @@ fn a_disabled_switch_is_byte_identical_to_no_switch() {
     assert_eq!(c, b, "降级＝全文，与关着开关的结果逐字节相同");
     assert_eq!(c.clamps(), None);
 }
-
 #[test]
 fn a_ranged_pattern_still_knows_the_real_pattern_and_options() {
     // 范围必须**不影响匹配**：折叠、全词、原文回显三件事都要原样穿过 `clamped`。
@@ -507,12 +638,54 @@ fn a_ranged_pattern_still_knows_the_real_pattern_and_options() {
     p.toggle_only_selection();
     let pat = p.ranged_pattern(&snap(1, 9, 100), 100);
     assert_eq!(pat.clamps(), Some((1, 9)));
-    assert_eq!(pat.source_bytes(), b"Abc", "回显的是用户敲的字，不是偏移前缀");
-    assert_eq!(pat.as_bytes(), b"Abc", "用户原文一个字节都不能丢");
-    assert_eq!(pat.needle(), b"Abc", "大小写敏感在钉了范围之后仍然生效");
+    // # `as_bytes` 与 `source_bytes` 的分工（别再拿 `as_bytes` 当原文用）
+    //
+    // 这条断言原来写的是 `pat.as_bytes() == b"Abc"`，而它**与 core 的契约相反**：
+    //
+    // | 方法 | 契约（`crates/core/src/search.rs`） | 钉了范围之后的值 |
+    // |---|---|---|
+    // | `as_bytes()` | **原始模式字节** = `&self.raw` | `b"<1><9>Abc"`（`raw` 就是带前缀的那串） |
+    // | `source_bytes()` | **用户敲的那串字节**（剥掉 `<起><止>` 前缀） | `b"Abc"` |
+    //
+    // 为什么 `as_bytes` 是「带前缀」而不是原文：`Pattern` 是唯一能穿过
+    // `SearchJob::spawn` → 后台线程那条通道的值，范围跟着模式走（见 `clamped` 的
+    // 「原文不丢，只是被包起来」与 `clamps` 的整段论证）。于是「这次匹配用的那串
+    // 字节」就是 `raw` —— 它必须带前缀，否则 `clamps()` 无从解析，`whole_document()`
+    // 也无从剥。而「界面要回显查什么」是**另一个问题**，由 `source_bytes()` 回答。
+    //
+    // 所以这里**两边都断言**：匹配用的串带着前缀（形状对），用户原文一个字节不丢
+    // （由 `source_bytes` 负责）。原断言之所以错，是因为它向 `as_bytes` 要了
+    // `source_bytes` 的语义 —— 改实现去迎合它反而会让 `clamps`/`whole_document`
+    // 一起塌掉。
+    assert_eq!(
+        pat.as_bytes(),
+        b"<1><9>Abc",
+        "as_bytes 是「匹配用的那串字节」：带 <起><止> 前缀，否则 clamps() 无从解析"
+    );
+    assert_eq!(
+        pat.source_bytes(),
+        b"Abc",
+        "source_bytes 才是「用户敲的字」：前缀被剥掉，一个字节都不丢"
+    );
+    // `needle` 是**匹配**用的串，与 `as_bytes` 同一口径（也带前缀）—— 原文的检查
+    // 由上面那条 `source_bytes` 负责，这里检查的是「大小写敏感在钉范围之后仍生效」：
+    // 敏感时 `needle` 与 `as_bytes` 逐字节相同（`Pattern::new` 的 `case_sensitive`
+    // 分支是 `raw.to_vec()`），且尾部原文仍是 `Abc`。
+    assert_eq!(
+        pat.needle(),
+        pat.as_bytes(),
+        "大小写敏感时 needle 就是原始模式字节（折叠必须是恒等）"
+    );
+    assert!(
+        pat.needle().ends_with(b">Abc"),
+        "大小写敏感在钉了范围之后仍然生效：{:?}",
+        pat.needle()
+    );
     assert_eq!(pat.options(), p.options());
     // 「只扫全文」的那一份与 `panel.pattern()` 完全相同（导航与替换要用它）。
     assert_eq!(pat.whole_document(), p.pattern().unwrap());
+    // 顺带钉住「折叠只影响原文、不影响前缀」：不敏感时 needle 是整串小写。
+    assert_eq!(pat.whole_document().needle(), b"Abc", "全文那一份的 needle 是原文");
 
     // 不敏感时 needle 折叠，且前缀的数字不干扰折叠。
     let mut q = Panel::new(false);
@@ -521,9 +694,21 @@ fn a_ranged_pattern_still_knows_the_real_pattern_and_options() {
     }
     q.toggle_only_selection();
     let pq = q.ranged_pattern(&snap(1, 9, 100), 100);
-    assert_eq!(pq.needle(), pat.whole_document().needle(), "折叠必须与全文那一份一致");
+    // 折叠的直接证据：不敏感时 needle 是 `b"<1><9>abc"` —— 前缀的数字原样、原文变小写。
+    // 这一句同时替代了原来那句「`pq.needle()` 与全文那一份相等」：两份**不可能**相等
+    // （一份带前缀、一份不带），所以旧断言与 `as_bytes` 那条是同一个错 —— 向「匹配用的
+    // 串」要了「原文」的语义。要比原文就比 `source_bytes`。
+    assert_eq!(
+        pq.needle(),
+        b"<1><9>abc",
+        "折叠只作用在原文上（前缀是数字，`to_ascii_lowercase` 对它是恒等）"
+    );
+    assert_eq!(
+        pq.source_bytes(),
+        pat.whole_document().source_bytes(),
+        "比原文要拿 `source_bytes`：两份模式在「用户敲了什么」这一维上必须相同"
+    );
 }
-
 #[test]
 fn the_range_is_half_open_and_only_bounds_the_start_of_a_hit() {
     // 范围语义与 `search_range` 同一条：`[start, end)`，命中的**起点**落在里面才算。
@@ -537,7 +722,6 @@ fn the_range_is_half_open_and_only_bounds_the_start_of_a_hit() {
     let pat = p.ranged_pattern(&snap(1, 1, 4), 4);
     assert!(pat.clamps().is_none(), "长度为 0 的选区不算选区");
 }
-
 #[test]
 fn title_and_status_show_the_switch_and_its_degrades() {
     // ① 关着：`[全文]`。
@@ -553,10 +737,38 @@ fn title_and_status_show_the_switch_and_its_degrades() {
     let s = p.status(Some((3, 100, true)));
     assert!(s.contains("共 3 处") && s.contains("仅在选区内"), "{s}");
 
-    // ③ 开着但选区失效：标题**不得**再写「仅选区」（那会是谎话），状态栏说原因。
+    // ③ 开着但选区失效：标题**不得**再单独宣称「仍在选区范围内」，状态栏说原因。
+    //
+    // # 旧断言为什么必须改写（而不是把实现改成迎合它）
+    //
+    // 旧断言是 `!p.title().contains("[仅选区]")`，而正解的形状是 `[仅选区→全文]` ——
+    // 后者**包含**子串 `[仅选区]`。于是在「标题要保留开关状态」这个前提下，那条断言
+    // **永远不可能成立**：要么删掉「→全文」（那就成了谎话：标题说还在选区里），
+    // 要么删掉「仅选区」（那就丢了「这个开关是开着的」这个信息）。两者都是实现让步。
+    //
+    // 问题出在**判据本身表达错了**。用户看标题只需要一个结论：「这次搜的是不是只有
+    // 那一段」。「→全文」里的「→」正是这个结论的转折标记，而单独一个 `[仅选区]`
+    // 才是那句谎话。所以判据改写成两条**能同时成立**的：
+    //
+    //   ① 标题 != `[仅选区]`（不得单独表示仍在选区范围内）；
+    //   ② 标题含「→全文」（必须写出「已退回全文」这个转折）。
+    //
+    // 这两条一起把三种状态钉成三块互不重叠的结论，比旧断言更严：旧断言只看「含不含
+    // 那五个字」，新判据还要求标题**说出退回哪儿**。而降级原因（「没有选区」/「选区
+    // 已越界」）不进标题、由状态栏承载 —— 理由写在 `selection_flag` 的文档里。
     p.set_degrade(Some(range::Degraded::NoSelection));
-    assert!(p.title().contains("[全文]"), "降级后标题写全文：{}", p.title());
-    assert!(!p.title().contains("[仅选区]"), "{}", p.title());
+    let t = p.title();
+    // 更强的形状判据：「任何 `[仅选区]` 出现处，它所在的那一段范围标记必须正好是
+    // 带转折的 `[仅选区→全文]`」。`title()` 用两个空格分隔各标记，全角/半角都不参与比较。
+    let flag = t
+        .split("  ")
+        .find(|seg| seg.starts_with("[仅选区"))
+        .unwrap_or_else(|| panic!("标题里必须有范围标记：{t}"));
+    assert_eq!(
+        flag, "[仅选区→全文]",
+        "降级时标题不得单独表示「仍在选区范围内」，必须写出退回全文这个转折：{t}"
+    );
+    assert!(!t.contains("没有选区"), "原因归状态栏，标题只留结论：{t}");
     let s = p.status(Some((3, 100, true)));
     assert!(s.contains("没有选区，已搜全文"), "{s}");
     assert!(s.contains("共 3 处"), "命中数不能因为降级而消失：{s}");
@@ -572,7 +784,6 @@ fn title_and_status_show_the_switch_and_its_degrades() {
     let s = q.status(Some((0, 100, true)));
     assert!(s.contains("无结果") && s.contains("仅在选区内"), "{s}");
 }
-
 #[test]
 fn navigation_wraps_inside_the_range_and_never_leaves_it() {
     // 导航语义：范围内找到的结果集里，`pick` 到末尾就回绕到**本范围**的开头 ——

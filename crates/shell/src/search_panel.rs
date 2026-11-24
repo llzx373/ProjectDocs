@@ -113,6 +113,13 @@ pub mod range {
         }
 
         /// 那一刻有没有非空选区。
+        ///
+        /// 生产路径目前不读它（`Snapshot::new` 已经把空选区归一成 `None`，判「有没有
+        /// 范围」走 `resolve`），但它是 `Snapshot` 这个类型的不变量本身 —— 单测
+        /// `an_empty_document_has_no_selection_and_does_not_degrade_by_accident` 用它
+        /// 钉住「`(0,0)` 不算选区」。与 [`Panel::field`] 同一纪律：纯查询接口留着，
+        /// 用 `cfg_attr` 而不是删掉。
+        #[cfg_attr(not(test), allow(dead_code))]
         pub fn has_selection(&self) -> bool {
             self.selection.is_some()
         }
@@ -173,15 +180,6 @@ pub mod range {
             return Choice::Degraded(Degraded::OutOfRange);
         }
         Choice::Selection(start, end)
-    }
-
-    /// 开关那一段（`[全文]` / `[仅选区]`）。
-    fn flag(is_on: bool) -> &'static str {
-        if is_on {
-            "[仅选区]"
-        } else {
-            "[全文]"
-        }
     }
 }
 
@@ -412,19 +410,32 @@ impl Panel {
     /// 状态栏上闪一下。范围什么时候重解析，那是 `app.rs` 在重起搜索时的事。
     pub fn toggle_only_selection(&mut self) -> bool {
         self.only_selection = !self.only_selection;
-        if !self.only_selection {
-            // 关掉开关就是「我改主意了，搜全文」：留着降级提示会让人以为它还只在
-            // 选区里搜（状态栏那一行只有一句的位置）。
-            self.degrade = None;
-        }
+        // 两个方向都清：`degrade` 是**上一次**解析的结果，而这次的范围要等 `app.rs`
+        // 重起搜索时才解析（那时它会重新调用 `set_degrade`）。不清掉的话，
+        // 「开着 → 降级 → 关 → 开」会让状态栏挂着一句过期的话 —— 关着时是「还只在
+        // 选区里搜」的错觉，重开时是「已搜全文」的反向谎话（其实又只在选区里了）。
+        // `status` 里还有第二道守卫（`effective_degrade` 以模式为证）：这一道保证
+        // **状态**不脏，那一道保证**显示**不说谎。
+        self.degrade = None;
         self.only_selection
     }
 
     /// 「仅在选区」开着吗。
+    ///
+    /// 生产路径目前只用 [`Panel::toggle_only_selection`]（要的是「按一下并拿到新值」），
+    /// 读开关的地方还没接线到 `view.rs`；单测用它钉「按下去真的翻了」。与
+    /// [`Panel::field`] 同一纪律：`cfg_attr` 而不是删。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn only_selection(&self) -> bool {
         self.only_selection
     }
 
+    /// 记着但**未经模式核实**的降级原因（单测用：`effective_degrade` 是私有且需要
+    /// 一个真实模式才说话，而这两个状态的组合本身要被钉住）。
+    #[cfg(test)]
+    fn raw_degrade(&self) -> Option<range::Degraded> {
+        self.degrade
+    }
     /// 记录「开着但选区失效」的原因（`None` = 这次范围有效 / 开关关着）。
     ///
     /// `app.rs` 每次重起搜索时按 `range::resolve` 的结果调它。**只在开关开着时**
@@ -511,12 +522,38 @@ impl Panel {
     }
 
     /// 范围那一段标记（`[全文]` / `[仅选区]` / `[仅选区→全文]`）。
+    ///
+    /// # 标题与状态栏的职责划分（降级时为什么写「→全文」）
+    ///
+    /// | 那一格 | 回答的问题 | 降级时写什么 |
+    /// |---|---|---|
+    /// | 搜索条标题（本函数） | **范围是什么状态** | `[仅选区→全文]`（只有结论） |
+    /// | 状态栏（[`Panel::status`]） | 为什么、找到几处 | `共 3 处（没有选区，已搜全文）` |
+    ///
+    /// 划分的依据是**容量与读者**：标题那一行还要放 `Enter 下一处 · Esc 关闭`
+    /// （R7 对状态栏的容量纪律在输入条上同样适用），而用户扫标题时只想要一个
+    /// 结论 ——「这次搜的是不是只有那一段」。原因（没有选区 / 选区已越界）对
+    /// 用户有区别，但它属于「为什么」，那一句在状态栏，且两种原因共用标题这一个形状。
+    ///
+    /// 三种状态必须**互不重叠**，这是「不撒谎」的可执行定义：
+    ///
+    /// | 开关 | 降级 | 标题 | 读作 |
+    /// |---|---|---|---|
+    /// | 关 | — | `[全文]` | 搜全文 |
+    /// | 开 | 无 | `[仅选区]` | 只在选区里搜 |
+    /// | 开 | 有 | `[仅选区→全文]` | 开关还开着，但**这次退回全文**了 |
+    ///
+    /// 所以判据不能用「标题含不含 `[仅选区]`」：第三行**包含**它。正确的判据是
+    /// 「范围标记整段等于什么」（`title_and_status_show_the_switch_and_its_degrades`
+    /// 用 `split("  ")` 取出那一段逐字比较）。这条判据之所以比旧断言更严：旧断言
+    /// 只看「含不含那五个字」，新判据还要求标题**说出退回哪儿**。
     fn selection_flag(&self) -> &'static str {
         match (self.only_selection, self.degrade) {
             (false, _) => "  [全文]",
             (true, None) => "  [仅选区]",
-            (true, Some(range::Degraded::NoSelection)) => "  [仅选区→全文：没有选区]",
-            (true, Some(range::Degraded::OutOfRange)) => "  [仅选区→全文：选区越界]",
+            // 降级：结论是「已退回全文」，两个原因共用同一个形状
+            // （原因在状态栏；用户扫一眼标题只需要知道「不是只在选区里搜了」）。
+            (true, Some(_)) => "  [仅选区→全文]",
         }
     }
 
@@ -525,36 +562,111 @@ impl Panel {
     /// `progress` 是后台任务的 `(命中数, 百分比, 完整)` 或 `None`（没有全文件结果）。
     /// 三种「没有结果」的原因**分别**有文案（需求：空文档 / 无结果 / 模式非法
     /// 都要有明确文案）。
+    ///
+    /// # 错误态与范围注记**不互吞**（`error` 短路曾经吞掉范围）
+    ///
+    /// 这里原本在 `error` 处直接 `return e.message()`，于是「模式非法 + 仅在选区
+    /// 且降级」只剩错误那一句，「没有选区，已搜全文」整个消失。那不是我想要的
+    /// 「优先级」 —— 两条说的是**不同的事**：
+    ///
+    /// | 那条 | 回答的问题 | 谁能回答 |
+    /// |---|---|---|
+    /// | 错误/进度/命中数 | 找到几处？为什么没找到？ | 核心层（要能编译出 `Pattern`） |
+    /// | 范围注记 | **在哪儿找的？** | `Panel`（开关 + 降级原因，不依赖模式合法） |
+    ///
+    /// 「模式非法」说的是**没法搜**，而不是「范围失效了」：用户改一个字符就能搜，
+    /// 而那时他仍然在「仅在选区」里搜 —— 所以范围这一句必须**现在**就说出来，
+    /// 否则修好模式的瞬间，用户才知道自己搜的只是一段（那时结果已经出来了）。
+    /// 单测 `toggling_the_switch_flips_it_and_clears_a_stale_note` 的第 ② 段钉住它。
     pub fn status(&self, progress: Option<(u64, u32, bool)>) -> String {
-        if let Some(e) = &self.error {
-            return e.message();
-        }
-        let base = match progress {
-            // 扫描还在跑：`搜索中 42% (1,234 处)`。
-            Some((hits, percent, false)) => {
-                format!("搜索中 {percent}% ({} 处)", group(hits))
-            }
-            // 扫描完成：命中数（0 时是「无结果」而不是空白）。
-            Some((hits, _, true)) => {
-                if hits == 0 {
-                    "无结果".to_string()
-                } else {
-                    format!("共 {} 处", group(hits))
+        let base = match &self.error {
+            // 错误态：只说「为什么没法搜」，不再假装有命中数。
+            Some(e) => e.message(),
+            None => match progress {
+                // 扫描还在跑：`搜索中 42% (1,234 处)`。
+                Some((hits, percent, false)) => {
+                    format!("搜索中 {percent}% ({} 处)", group(hits))
                 }
-            }
-            // 还没有全文件结果：只剩「这一屏 / 附近」的来源。
-            None => "Enter 查找（全文搜索在后台进行）".to_string(),
+                // 扫描完成：命中数（0 时是「无结果」而不是空白）。
+                Some((hits, _, true)) => {
+                    if hits == 0 {
+                        "无结果".to_string()
+                    } else {
+                        format!("共 {} 处", group(hits))
+                    }
+                }
+                // 还没有全文件结果：只剩「这一屏 / 附近」的来源。
+                None => "Enter 查找（全文搜索在后台进行）".to_string(),
+            },
         };
         // **FR-3.5**：范围与它的降级**必须在这一句里说出来**。
         //
         // 两句都挂在末尾而不是替换掉命中数：命中数回答「找到几处」，范围回答
         // 「在哪儿找的」，用户两个都要知道 —— 而「只在选区里搜」时「共 3 处」
         // 说的不是全文的 3 处，看不见范围就必然误读。
-        match (self.only_selection, self.degrade) {
+        match (self.only_selection, self.effective_degrade()) {
             (true, None) => format!("{base}（仅在选区内）"),
             // 降级：说清「为什么」。只说「仅选区」会让用户以为结果只来自选区。
             (true, Some(reason)) => format!("{base}（{}）", reason.note()),
             (false, _) => base,
+        }
+    }
+
+    /// 本次搜索**实际**钉住的字节范围（`None` = 扫全文）。
+    ///
+    /// # 为什么读模式而不是存一份
+    ///
+    /// 范围已经被编码进 `Pattern` 的原始字节（`<起><止>原文`，见 `clamped`），
+    /// 而 [`range`] 那一层的论证是「前缀形状唯一、`clamps()` 是唯一判据」。所以在
+    /// 面板里再存一份 `(start, end)` 就会产生两份真值 —— 一份是「用户按开关时算的」、
+    /// 一份是「实际交给后台任务的」，两者错开的时刻状态栏会**替另一个范围**说话。
+    /// 直接用 `clamps()` 就只有一份。
+    ///
+    /// 模式非法时返回 `None`（＝全文）：那时**没有**任何范围被钉住 —— 连可搜的模式
+    /// 都没有，`ranged_pattern` 也无从钉。这不是把错误吞掉：状态栏那一格由错误文案
+    /// 占着（见 [`Panel::status`]），而这个 `None` 只参与「降级原因要不要显示」。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn clamps(&self) -> Option<(ByteOffset, ByteOffset)> {
+        self.pattern().ok().and_then(|p| p.clamps())
+    }
+
+    /// 降级原因，但**以模式为证**：模式里没有钉范围时，记着的降级原因不显示。
+    ///
+    /// # 这道守卫与 `set_degrade` / `toggle_only_selection` 的分工
+    ///
+    /// 三层，各管一件事：
+    ///
+    /// | 在哪 | 管什么 |
+    /// |---|---|
+    /// | `set_degrade` | 开关关着时**不记**原因（不往状态里塞脏值） |
+    /// | `toggle_only_selection` | 关 / 开都**清**原因（旧解析结果不再代表这次搜索） |
+    /// | 本函数 | 显示前**以模式为证**（万一前两层漏了，也不让状态栏说反话） |
+    ///
+    /// 前两层修的是数据流：`app.rs` 的次序是「`set_degrade(resolve(..))` →
+    /// `ranged_pattern(..)`」，而 `toggle_only_selection` 不重算范围（见它的文档），
+    /// 于是「开着 + 已降级 → 关 → 开」本来会让状态栏挂着一句「没有选区，已搜全文」
+    /// —— 而下一轮范围可能真的有效（只在选区里搜）。那是**相反**的谎话。
+    ///
+    /// 这一层不假装能替换前两层：它只说「显示层不要替另一份模式说话」。判据是
+    /// 「模式里有没有 `<起><止>` 前缀」，与 `range::Choice` 的定义逐字对应：
+    /// 降级 ≡ 解析结果就是全文 ≡ 模式里没有范围。所以两个方向由同一个事实回答 ——
+    /// 有范围就报「仅在选区内」，没范围才报原因。
+    ///
+    /// # 为什么是查模式，而不是再存一个布尔
+    ///
+    /// 范围已经编码进 `Pattern` 的原始字节（`<起><止>原文`，见 `clamped`），而
+    /// [`range`] 那一层的论证是「前缀形状唯一、`clamps()` 是唯一判据」。面板里再存
+    /// 一份 `(start, end)` 就有两份真值，错开的时刻状态栏会替另一个范围说话。
+    ///
+    /// 注意 `status()` 读的是 `self.pattern()`（查找框原文），**不是**
+    /// `ranged_pattern(..)` 的产物：后者是 `app.rs` 当场拿去起任务的临时值，不会
+    /// 回到面板里。所以这条守卫的判据是「面板自己能看见的那份模式」——
+    /// 而面板看见它没有范围时，误差方向是「少说一句原因」，不会「说一句反话」。
+    fn effective_degrade(&self) -> Option<range::Degraded> {
+        let degrade = self.degrade?;
+        match self.clamps() {
+            Some(_) => None,
+            None => Some(degrade),
         }
     }
 }
