@@ -60,6 +60,11 @@ mod highlight_bridge;
 mod indent;
 mod index_worker;
 mod open;
+// **批次 2.2（PLAN §4 / FR-6.2）**：快速打开的**纯逻辑** —— 文件清单（按需构建、
+// 可取消、有进度）、模糊匹配打分、浮层的键盘状态机与几何。零 Win32 类型。
+// 它把唯一的 IO 出口收进 `Scanner`，于是「启动零目录读取」在**本模块**也有一个
+// 独立于 `filetree` 的计数器与断言（见模块文档的「铁律 2 的落点」）。
+mod quickopen;
 mod recovery;
 mod report;
 mod save_worker;
@@ -417,8 +422,142 @@ fn main() -> ExitCode {
         // 位置：在 `Action::Open` **之前**。它完全不碰 `run_window`（不建窗、
         // 不映射文件、不建索引），所以它测到的就只是 `filetree` 那一条 IO 路径。
         Action::Open { path, .. } if parsed.tree_probe => tree_probe(path, &parsed),
+        // **批次 2.2**：`--quickopen-probe <目录>` —— 只测「建清单 + 查询 → 候选」。
+        //
+        // 与 `--tree-probe` 并列、同一形状：它**不建窗口**，所以量到的只是
+        // `quickopen` 那一条路（扫描 + 打分），不含任何窗口/GDI 的时间。
+        Action::Open { path, .. } if parsed.quickopen_probe => quickopen_probe(path, &parsed),
         Action::Open { path, .. } => run(path, &parsed, &mut trace),
     }
+}
+
+/// **批次 2.2 的验收命令**：建一份清单，然后量「3 字符 → 候选」的耗时。
+///
+/// ```text
+/// editor --quickopen-probe <目录> --json
+///   → {"probe":"quickopen","root":"…","files":N,"dirs_read":D,"scan_us":S,
+///      "queries":[{"q":"abc","matched":M,"returned":R,"rank_us_min":..,
+///                  "rank_us_p50":..,"rank_us_max":..}, …],
+///      "fs_reads_before":0,"ok":true}
+/// ```
+///
+/// # 为什么它必须有自己的入口（而不是「开个窗口敲三个字符」）
+///
+/// 验收要求「20 万文件名里输入 3 字符，候选 < 100 ms」。在一个无屏幕环境里
+/// 「敲三个字符」不可测，而**测的必须是生产那条路**：`compile` → `score` →
+/// `select_nth_unstable` → `sort`（就是 [`crate::quickopen::rank`]）。所以本函数
+/// 调的是同一个 `rank`，只是把计时放在了外面。
+///
+/// # 它同时给出两个数，因为它们回答两个不同的问题
+///
+/// - **`scan_us`**：首次打开快速打开要等多久（清单要建多久）。这是**一次性**成本，
+///   报告里单列 —— 把它与按键延迟混在一个数字里会掩盖两者都重要这件事。
+/// - **`rank_us_*`**：每一次按键的延迟（稳态、清单已在内存里）。验收线 100 ms
+///   管的是这一个。
+///
+/// # 「无命中也能跑得很快」的防线
+///
+/// 每条查询都带一个 `matched` 字段，并且退出码在「matched == 0」时是失败 ——
+/// 这是 `search --expect-hit` 留下的教训（阶段三批次 0.1 那条静默通过的假断言）：
+/// 一个 `zzz` 也能在 0.2 ms 内返回 0 条候选，而那不是「快」，是「没在干活」。
+fn quickopen_probe(root: &str, parsed: &ParsedArgs) -> ExitCode {
+    use crate::quickopen::{Catalog, RankTiming, RealScanner};
+    // 本进程在任何读目录之前取的计数器值：它必须是 **0**。
+    let fs_reads_before = crate::quickopen::fs_reads();
+    let dir = std::path::Path::new(root);
+    if !dir.is_dir() {
+        eprintln!("editor {VERSION}：--quickopen-probe 需要一个目录，得到 {root}");
+        return ExitCode::from(cli::EXIT_FAILURE);
+    }
+    let mut catalog = Catalog::new(dir);
+    let never = std::sync::atomic::AtomicBool::new(false);
+    let scan = catalog.build(&RealScanner, &never);
+    // 第二轮扫描（页缓存已热）：用来分辨「冷」与「热」的首开等待。
+    let mut warm = Catalog::new(dir);
+    let scan_warm = warm.build(&RealScanner, &never);
+    // 三条查询：2 字符、1 字符（最坏情况：候选最多、排序最贵）、3 字符。
+    const QUERIES: [&str; 3] = ["f1", "f", "fil"];
+    const RUNS: usize = 30;
+    let mut timings: Vec<(&str, RankTiming)> = Vec::with_capacity(QUERIES.len());
+    for q in QUERIES {
+        timings.push((q, crate::quickopen::time_rank(&warm, q, RUNS)));
+    }
+    let mut ok = true;
+    for (q, t) in &timings {
+        // 3 字符那条是硬验收；其余两条只报数，但它们各自的 ≤ 100 ms 也一并守 ——
+        // 「1 字符最坏情况」若超线，那次按键同样会卡住用户。
+        if t.matched == 0 {
+            eprintln!("editor {VERSION}：查询 {q:?} 一条都没匹配上 —— 这个数字没有意义");
+            ok = false;
+        }
+        if t.max.as_millis() >= 100 {
+            eprintln!(
+                "editor {VERSION}：查询 {q:?} 的最坏耗时 {} µs 超过 100 ms 验收线",
+                t.max.as_micros()
+            );
+            ok = false;
+        }
+    }
+    if parsed.json {
+        let queries: Vec<String> = timings
+            .iter()
+            .map(|(q, t)| {
+                format!(
+                    "{{\"q\":\"{}\",\"matched\":{},\"returned\":{},\"rank_us_min\":{},\"rank_us_p50\":{},\"rank_us_max\":{}}}",
+                    report::escape(q),
+                    t.matched,
+                    t.returned,
+                    t.min.as_micros(),
+                    t.p50.as_micros(),
+                    t.max.as_micros()
+                )
+            })
+            .collect();
+        println!(
+            "{{\"probe\":\"quickopen\",\"root\":\"{}\",\"files\":{},\"dirs_read\":{},\"scan_us\":{},\"scan_io_us\":{},\"scan_us_warm\":{},\"scan_io_us_warm\":{},\"queries\":[{}],\"fs_reads_before\":{},\"ok\":{}}}",
+            report::escape(root),
+            warm.len(),
+            warm.dirs_read(),
+            scan.as_micros(),
+            catalog.io_took().as_micros(),
+            scan_warm.as_micros(),
+            warm.io_took().as_micros(),
+            queries.join(","),
+            fs_reads_before,
+            ok
+        );
+    } else {
+        eprintln!(
+            "快速打开 {root}：{} 条（{} 个目录）；建清单 {} µs（其中 IO {} µs）；热 {} µs（IO {} µs）；读目录计数入口值 {fs_reads_before}",
+            warm.len(),
+            warm.dirs_read(),
+            scan.as_micros(),
+            catalog.io_took().as_micros(),
+            scan_warm.as_micros(),
+            warm.io_took().as_micros(),
+        );
+        for (q, t) in &timings {
+            eprintln!(
+                "  查询 {q:?}：命中 {} / 返回 {}；min {} µs / p50 {} µs / max {} µs（{RUNS} 次）",
+                t.matched,
+                t.returned,
+                t.min.as_micros(),
+                t.p50.as_micros(),
+                t.max.as_micros()
+            );
+        }
+    }
+    // 「启动零目录读取」在运行期的那一半：本探针在读之前取到的值必须是 0。
+    if fs_reads_before != 0 {
+        eprintln!(
+            "editor {VERSION}：读之前计数已经是 {fs_reads_before} —— 有人在扫描开始前读了目录"
+        );
+        return ExitCode::from(cli::EXIT_FAILURE);
+    }
+    if !ok {
+        return ExitCode::from(cli::EXIT_FAILURE);
+    }
+    ExitCode::from(cli::EXIT_OK)
 }
 
 /// **批次 2.1 的验收命令**：在一个目录上跑 5 次「展开一层」，报 min/max/条目数。
@@ -810,6 +949,15 @@ fn run_with_title(
                 // **P7**：搜索进度/完成。与保存同一条形状（每轮都查 —— 后台线程
                 // 只写共享状态、不 PostMessage，而搜索常在几毫秒内完成）。
                 app::poll_search(run.hwnd, &mut run);
+                // **批次 2.2**：快速打开的后台扫描报告「清单建好了」。
+                //
+                // 与 `poll_save` / `poll_search` 不同，这一个**不是**每轮都查的
+                // 无争用读 —— 它先看窗口过程置的那个原子（`take_quick_ready`），
+                // 只有非零时才去加锁重排。理由：`refresh_quick` 里有一次 `rank`
+                // （8 ms 量级），绝不能放进每轮都跑的路径。
+                if app::take_quick_ready() {
+                    app::note_quick_ready(run.hwnd, &mut run);
+                }
                 // R5：窗口过程把滚动/跳转/输入条动作投进邮箱，真正的读取与重排在这里做。
                 //
                 // 循环到空为止：一次按键可能产生多个动作（例如「输入 3 个数字」
@@ -1069,6 +1217,45 @@ mod tests {
             after - before,
             0,
             "启动路径（打开 + 首屏 + 索引）读了 {} 个目录 —— 违反铁律 2",
+            after - before
+        );
+    }
+
+    // ── 批次 2.2：铁律 2 在**文件清单**上的第二条断言 ────────────────────
+    //
+    // 2.1 那一条守的是「树没被建」。而 2.2 加了一份**全仓库文件清单** —— 它比树
+    // 危险得多：树是懒加载的、天然只读用户点过的目录；清单是「整个仓库扫一遍」，
+    // 一旦被顺手接到启动路径上，每一次双击打开都要多付 117 ms（本机实测）。
+    //
+    // 所以要单独证明一次：启动路径（`open_owned` + 首屏 + 索引）对
+    // `quickopen::FS_READS` 的增量是 **0**。
+    //
+    // 它怎么才会红：
+    //   ① 有人在 `run_window` / `open_file_indexed` / `set_content` 里建一份
+    //      `Catalog` 并 `build(&RealScanner, …)`（哪怕只是为了「预热」）；
+    //   ② 有人把 `quickopen::RealScanner` 当成通用目录读取器在启动路径上用了；
+    //   ③ `quickopen` 之外出现了第二条 `std::fs::read_dir` 调用点。
+    #[test]
+    fn the_startup_path_never_touches_the_file_catalog() {
+        let file = projectdocs_testutil::TempPath::with_name(
+            "shell/main",
+            "startup-no-catalog",
+            b"line1\nline2\nline3\n",
+        );
+        let before = app::quick_fs_reads_for_test();
+        let mut trace = StartupTrace::new(Instant::now());
+        let opened = open::open_owned(file.str(), Default::default(), &mut trace)
+            .map(|(r, _doc)| r);
+        let opened = opened.expect("打开测试文件失败");
+        let after = app::quick_fs_reads_for_test();
+        // ① 打开**真的**发生了（否则下面的 0 是假的 —— 与 2.1 那条同一条纪律）。
+        assert!(trace.us_at(TRACE_DOC_READY).is_some(), "打开没有走到 doc_ready");
+        assert_eq!(opened.file_bytes, 18);
+        // ② 而且它**一个目录都没为清单读过**。
+        assert_eq!(
+            after - before,
+            0,
+            "启动路径为文件清单读了 {} 个目录 —— 违反铁律 2",
             after - before
         );
     }

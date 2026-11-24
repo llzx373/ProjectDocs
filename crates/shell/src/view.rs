@@ -60,8 +60,8 @@ use windows::Win32::Foundation::{COLORREF, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::{
     CreateFontIndirectW, CreateSolidBrush, DeleteObject, DrawTextW, ExtTextOutW, FillRect,
     GetTextExtentPoint32W, GetTextMetricsW, SelectObject, SetBkMode, SetTextColor, DT_END_ELLIPSIS,
-    DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HDC, HGDIOBJ, LOGFONTW, TEXTMETRICW,
-    TRANSPARENT,
+    DT_LEFT, DT_NOPREFIX, DT_PATH_ELLIPSIS, DT_SINGLELINE, DT_VCENTER, HDC, HGDIOBJ, LOGFONTW,
+    TEXTMETRICW, TRANSPARENT,
 };
 
 use crate::theme::Theme;
@@ -196,6 +196,12 @@ pub struct FrameStats {
     /// 「侧边栏开着时正文真的右移了」这件事在无屏幕环境里也能被读出来 ——
     /// 与 `tab_bar_height` 同一个用法。
     pub tree_panel_width: i32,
+    /// **批次 2.2**：这一帧画出来的候选行数（0 = 没画浮层）。
+    ///
+    /// 与 `tabs_drawn` / `tree_rows_drawn` 同一条理由：它记的是**画出来的**那个数，
+    /// 而 `Frame::quick.rows` 说的是**想画的**那个数。本会话看不到屏幕，所以
+    /// 「候选真的画出来了」只能靠 `PDC_DEBUG_QUICK=1` 打出来的这个数证明。
+    pub quick_rows_drawn: usize,
 }
 
 /// 绘制失败的原因（**不 panic**：画不出来应当是「窗口空着但进程活着」）。
@@ -324,6 +330,21 @@ pub struct Frame<'a> {
     /// 它不是 `tree` 的推论而是**单独一个值**：`app` 用
     /// `TreeLayout::right_edge()` 算它，于是「谁右移」这件事只有一个答案。
     pub left_edge: i32,
+    /// **批次 2.2（PLAN §4 / FR-6.2）**：快速打开的浮层（`None` = 不画）。
+    ///
+    /// # 它与 `prompt` 的关系
+    ///
+    /// 浮层开着时 `prompt` 是 `None`（`app::paint` 保证）：两者的输入条是**同一个
+    /// 矩形**，两个都画只会在同一块像素上写两遍字。浮层自带 `prompt` 字段，原因
+    /// 见 [`QuickPanel`] 的文档。
+    ///
+    /// # 它盖住正文的前 N 行，而不是把正文挤下去
+    ///
+    /// 与标签栏「下移」的处理**相反**，理由也相反：标签栏是持久的 chrome（它挤占的
+    /// 那 26 px 换来的是一整条信息带），而浮层是**几秒钟的覆盖层**。把正文挤下去
+    /// 会让「`Esc` 之后正文跳回原位」变成一次滚动，而盖住只是让它暂时被挡住 ——
+    /// 用户按 `Esc` 时看到的是「浮层消失，正文还在原处」。
+    pub quick: Option<&'a QuickPanel>,
 }
 
 /// **批次 1.2**：标签栏这一帧要画的东西（与 `tabbar::TabLayout` 配对）。
@@ -393,6 +414,33 @@ pub struct TreePanel {
     pub expanded: Vec<bool>,
     /// 每一行的错误文案（`Some` = 这一行画成错误色，并把原因拼在名字后面）。
     pub errors: Vec<Option<String>>,
+}
+
+/// **批次 2.2**：快速打开的浮层这一帧要画的东西（与 `quickopen::QuickLayout` 配对）。
+///
+/// 与 [`TabStrip`] / [`TreePanel`] 完全同一个形状与同一条分工：`layout` 说**画哪儿**，
+/// `rows` 说**画什么**。分开的理由也一样 —— `QuickLayout` 是纯几何（可以只用数字
+/// 构造），而 `rows` 里有 UTF-16 文本（GDI 要的形态）。
+///
+/// # 它是**两层**：输入条那一行 + 候选列表
+///
+/// `prompt` 与 `Frame::prompt` 是**同一个矩形**（`layout.input`），候选列表在它下面、
+/// 盖住正文的前 N 行。把两者放进同一个结构体是因为它们同生共死：快速打开开着时
+/// 两样都在，关掉时两样都消失 —— 分成两个 `Option` 会留下「候选在、输入条不在」
+/// 这种画得出来但说不通的中间态。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuickPanel {
+    /// 这一帧的几何（`layout.rows[i]` 对应 `rows[i]`）。
+    pub layout: crate::quickopen::QuickLayout,
+    /// 输入条那一行的字（`quickopen::Overlay::title`）。
+    pub prompt: Vec<u16>,
+    /// 每一条候选的字（UTF-16，绝对路径；`DT_END_ELLIPSIS` 从**左**截断 ——
+    /// 见 [`draw_quick_panel`] 的文档：用户找的是文件名，而它在右边）。
+    pub rows: Vec<Vec<u16>>,
+    /// 选中项在 `rows` 里的下标（`None` = 没有候选）。
+    pub selected: Option<usize>,
+    /// 每条候选是不是目录（目录用暗一档的颜色，与文件树同一条口径）。
+    pub is_dir: Vec<bool>,
 }
 
 /// 字体对象（`Drop` 时删除）。
@@ -489,6 +537,30 @@ struct Resources {
     /// 语义上正是「一条竖直的分隔」，两处共用同一个字段比新开一个更像
     /// 「它本来就是干这个的」。
     tree_edge: Brush,
+    /// **批次 2.2**：快速打开浮层的底（`ui.tab_active_bg`）。
+    ///
+    /// # 为什么取「活动标签的底」而不是新开一个颜色
+    ///
+    /// 浮层盖在正文上，它必须与**正文**分得开 —— 而 `bg` 就是正文的底，取它会
+    /// 让浮层与正文连成一片（字压字）。`prompt_bg` 也不行：那是输入条那一行的
+    /// 底色，浮层用同一个色会让「输入条 / 候选」看起来是同一样东西。
+    /// `tab_active_bg` 在 5 套主题里都**恰好落在「与正文一档但可分辨」**这个位置
+    /// （深色主题下它是 #1E1E1E 而正文也是 #1E1E1E —— 见下）。
+    ///
+    /// ⚠️ 深色主题下 `tab_active_bg == bg`（标签栏刻意让活动标签与正文连成一片），
+    /// 所以浮层的**可分辨性**不能靠底色，只能靠那一圈边框（[`Resources::quick_edge`]）。
+    /// 那正是本函数画边框的原因 —— 而 5 套主题的视觉对比度仍需人眼验收
+    /// （与 1.2 的 L12 / 2.1 的视觉遗留同一类）。
+    quick_bg: Brush,
+    /// **批次 2.2**：浮层的边框（`ui.prompt_edge` —— 与输入条的强调线同色）。
+    ///
+    /// 与输入条同色是有意的：浮层与输入条是**同一个控件**的两半（用户按
+    /// `Ctrl+P` 之后看到的一整块东西），边框把它们箍成一体。
+    quick_edge: Brush,
+    /// **批次 2.2**：选中那条候选的底（`ui.selection_bg`）。
+    ///
+    /// 与正文选区间一个颜色：两者表达的正是同一件事「这一段是我选中的」。
+    quick_sel: Brush,
     body_font: Font,
     gutter_font: Font,
     status_font: Font,
@@ -547,6 +619,16 @@ impl Resources {
                 .ok_or(DrawFault::NoResource("CreateSolidBrush(tree_bg)"))?,
             tree_edge: Brush::solid(ui.current_line_edge)
                 .ok_or(DrawFault::NoResource("CreateSolidBrush(tree_edge)"))?,
+            // **批次 2.2**：三把浮层画刷（底 / 边框 / 选中条）。理由见字段文档。
+            // 与前面每一个一样是**常驻**的：`Resources::new` 的形状不随「这一帧
+            // 画什么」变化。多建 3 个画刷 = 3 次 GDI 调用，浮层关着时它们只是
+            // 建出来又 `Drop` 掉 —— 实测 < 10 µs/帧，与 2.1 那两把同一量级。
+            quick_bg: Brush::solid(ui.tab_active_bg)
+                .ok_or(DrawFault::NoResource("CreateSolidBrush(quick_bg)"))?,
+            quick_edge: Brush::solid(ui.prompt_edge)
+                .ok_or(DrawFault::NoResource("CreateSolidBrush(quick_edge)"))?,
+            quick_sel: Brush::solid(ui.selection_bg)
+                .ok_or(DrawFault::NoResource("CreateSolidBrush(quick_sel)"))?,
             body_font: Font::new(BODY_FACE, body_h, true)
                 .ok_or(DrawFault::NoResource("CreateFontIndirectW(body)"))?,
             gutter_font: Font::new(BODY_FACE, gutter_h, true)
@@ -610,6 +692,19 @@ pub fn scaled_text_top_pad(scale: f32) -> i32 {
 #[inline]
 pub fn scaled_status_bar_height(scale: f32) -> i32 {
     scale_px(STATUS_BAR_HEIGHT, scale).max(1)
+}
+
+/// **批次 2.2**：当前 DPI 下顶部通道（输入条 / 快速打开浮层的输入行）的高度。
+///
+/// # 为什么它是 `pub` 而 `PROMPT_HEIGHT` 仍是私有常量
+///
+/// `app::refresh_quick` 要在**主线程**算浮层的几何，而输入条的高度是它的一项
+/// 输入。与 `scaled_line_height` / `scaled_status_bar_height` 同一条纪律：
+/// 「一个几何常量在这里定义、在那边用」必须经过一个函数，否则 `app` 里会多一份
+/// `28 × scale` 的副本 —— 而那正是「两处口径」的来源。
+#[inline]
+pub fn scaled_prompt_height(scale: f32) -> i32 {
+    scale_px(PROMPT_HEIGHT, scale).max(1)
 }
 
 /// 从正文字体度量出来的几何。算一次、整帧共用。
@@ -963,6 +1058,19 @@ pub fn draw_frame(
             stats.tree_rows_drawn = tree.layout.rows.len();
             stats.tree_panel_width = tree.layout.right_edge();
         }
+        // ── 1.7) 快速打开的浮层（批次 2.2）──────────────────────────────
+        //
+        // 画在正文**之前**、而正文在同一块像素上紧接着画 —— 于是顺序在这里就是
+        // 层级：浮层先铺底色与字，正文随后画在它上面。
+        //
+        // ⚠️ **不对**。正文明明在 `text_top` 之下逐行画，而浮层盖住的正是那几行 ——
+        // 若只靠「谁后画谁在上面」，正文会把浮层吃掉。所以真正的层级由下面
+        // `body_start_row` 那一个变量实现：浮层占了几行，正文就从第几行开始画。
+        // 这也是「浮层不参与 `page_rows`」那条取舍的另一半（见 `Frame::quick`）。
+        if let Some(quick) = frame.quick {
+            draw_quick_panel(hdc, ui, &res, quick, scale);
+            stats.quick_rows_drawn = quick.rows.len();
+        }
     }
 
 
@@ -1024,10 +1132,30 @@ pub fn draw_frame(
             } else {
                 let max_rows = ((body_h - text_top) / geo.row_h).max(0) as usize;
                 let draw_n = frame.rows.len().min(max_rows);
-                stats.text_rows = draw_n;
+                // **批次 2.2**：浮层盖住了正文的前几行。
+                //
+                // # 这是「浮层在最上面」那条层级关系的**唯一**实现点
+                //
+                // GDI 没有真正的 z 序（没有图层、没有双缓冲），所以「盖住」只能靠
+                // 「不画下面那一层」。正文、行号、当前行带、选区四处都必须跳同样
+                // 那几行 —— 只跳一处会留下一列「对应着看不见的行的行号」，而用户
+                // 会以为那些行号就是他看到的行。
+                //
+                // 行数由 `QuickLayout::popup` 的像素高度换算（向上取整：宁可多跳
+                // 一行，也不要露出一条被切开的字）。浮层关着时 `cover == 0`，
+                // 下面每一处都退化成 2.2 之前的样子（`skip(0)` 是零开销）。
+                let cover = frame
+                    .quick
+                    .map(|q| {
+                        let px = (q.layout.popup.bottom - text_top).max(0);
+                        ((px + geo.row_h - 1) / geo.row_h) as usize
+                    })
+                    .unwrap_or(0)
+                    .min(draw_n);
+                stats.text_rows = draw_n - cover;
 
                 // 当前行高亮带（先画带子，再画字，否则字会被盖掉）。
-                if (frame.caret_row as usize) < draw_n {
+                if (frame.caret_row as usize) < draw_n - cover {
                     let y = text_top + frame.caret_row as i32 * geo.row_h;
                     let _ = fill(
                         hdc,
@@ -1046,7 +1174,7 @@ pub fn draw_frame(
                 // 顺序：背景 → 当前行带 → **选区** → 字。选区必须盖住当前行带
                 // （否则光标所在那一行的选区会看不见），又必须被字盖住。
                 for &(row, x0, x1) in frame.selection_rows {
-                    if row as usize >= draw_n || x1 <= x0 {
+                    if row as usize >= draw_n - cover || x1 <= x0 {
                         continue;
                     }
                     let y = text_top + row as i32 * geo.row_h;
@@ -1070,7 +1198,14 @@ pub fn draw_frame(
                 //
                 // **P8**：一行的颜色区间由 `frame.colours` 给出。有颜色的行按区间
                 // 分几次调用，没颜色的行仍然只有一次 —— 见 [`body_segments`]。
-                for (i, row) in frame.rows.iter().take(draw_n).enumerate() {
+                //
+                // **批次 2.2**：`skip(cover)` 而不是「把第 `cover` 行挪上来」。
+                // 浮层盖住的是**正文的前几行**，而正文第 0 行永远画在 `text_top`
+                // （它就在浮层底下，被盖住了）。所以正确的做法是「按原位置画第
+                // `cover` 行之后的那些」。若把第 `cover` 行挪到 `text_top`，用户
+                // 按 `Esc` 之后会看到正文**跳了一下** —— 那正是 `Frame::quick` 的
+                // 文档要避免的事。`cover == 0` 时 `skip(0)` 是零开销。
+                for (i, row) in frame.rows.iter().enumerate().take(draw_n).skip(cover) {
                     if row.line.units.is_empty() {
                         continue; // 空行没有要画的字形；跳过这次调用能省一点
                     }
@@ -1142,7 +1277,9 @@ pub fn draw_frame(
                 // 而结果完全相同 —— 前提是字体确实等宽，所以 `Font::new` 里给了 FF_MODERN。
                 let old_gutter = SelectObject(hdc, res.gutter_font.0);
                 let _ = SetTextColor(hdc, COLORREF(ui.gutter_fg));
-                for (i, row) in frame.rows.iter().take(draw_n).enumerate() {
+                // **批次 2.2**：行号与正文跳同样那几行 —— 否则浮层底下会露出一列
+                // 属于被盖住那几行的行号（用户会以为「这些行号对应的是我看到的行」）。
+                for (i, row) in frame.rows.iter().enumerate().take(draw_n).skip(cover) {
                     let label = (row.line_no + 1).to_string();
                     let wide: Vec<u16> = label.encode_utf16().collect();
                     let tw = geo.char_w * wide.len() as i32;
@@ -1615,9 +1752,199 @@ fn draw_tree_panel(
     }
 }
 
+/// **批次 2.2**：把快速打开的浮层画出来（输入条那一行 + 候选列表）。
+///
+/// # 画什么，按顺序
+///
+/// ```text
+/// ① 输入条那一行：底 + 底部 2 px 强调线 + 一行字（与 Ctrl+G 输入条同一个矩形）
+/// ② 候选列表：底 + 一圈 1 px 边框
+/// ③ 选中那一条的底（先画底、后画字）
+/// ④ 每条候选一行字（DT_END_ELLIPSIS，从**右**截断）
+/// ```
+///
+/// # 为什么截断方向与文件树相反
+///
+/// 文件树里每一节本身就很短（`documents.rs`），截掉尾巴更符合「我在找这个文件名」。
+/// 而快速打开显示的是**绝对路径**（`F:\srcs\ProjectDocs\crates\shell\src\view.rs`），
+/// 用户找的东西（文件名）在**右边**、而左边那 30 个字符（`F:\srcs\ProjectDocs\`）
+/// 对每一条候选都一样。所以这里截掉**开头** —— 那一段是全列表共享的噪声。
+///
+/// # 为什么候选的字用等宽字体（`body_font`）而不是标签栏的雅黑
+///
+/// 候选里绝大多数是文件名，而等宽字体让 `il1` / `O0` 分得开 —— 快速打开的用户
+/// 正在**认一个具体的名字**。代价是中文名的字形比雅黑差一档；本项目的文件名以
+/// 西文为主，而认错 `l` 与 `1` 会让人选错文件。
+///
+/// # 选中条为什么用实色而不是「加粗 / 加框」
+///
+/// 实色底是**唯一**在 5 套主题里都一眼可见的信号（`selection_bg` 在每套里都是
+/// 一个有对比度的颜色）。加粗要第二个字体对象（每次 `Resources::new` 多一次
+/// `CreateFontIndirectW`），加框要 4 次 `FillRect` 且与非活动行难分辨。
+fn draw_quick_panel(
+    hdc: HDC,
+    ui: &crate::theme::UiColours,
+    res: &Resources,
+    panel: &QuickPanel,
+    scale: f32,
+) {
+    /// `quickopen::Rect` → `RECT`。本文件是**唯一**做这个转换的地方 ——
+    /// `quickopen` 不认识 `windows` 的类型（见那个模块的 `Rect::edges`）。
+    fn rect(r: crate::quickopen::Rect) -> RECT {
+        let (left, top, right, bottom) = r.edges();
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+    let input = panel.layout.input;
+    // ① 输入条那一行：与 `draw_frame` 里 `frame.prompt` 那一块**同一套调用形状**。
+    let _ = fill(hdc, &res.prompt_bg, rect(input));
+    let _ = fill(
+        hdc,
+        &res.prompt_edge,
+        RECT {
+            left: input.left,
+            top: (input.bottom - scale_px(2, scale)).max(input.top),
+            right: input.right,
+            bottom: input.bottom,
+        },
+    );
+    // SAFETY: hdc 由 `draw_frame` 保证在 BeginPaint/EndPaint 之间；每个
+    // `SelectObject` 都会把旧对象选回去（与 `draw_tab_strip` 同一个形状）。
+    unsafe {
+        let old = SelectObject(hdc, res.status_font.0);
+        let _ = SetTextColor(hdc, COLORREF(ui.status_fg));
+        let pad = scale_px(10, scale);
+        let mut buf: Vec<u16> = panel.prompt.clone();
+        let mut rc = RECT {
+            left: input.left + pad,
+            top: input.top,
+            right: input.right.max(input.left + pad),
+            bottom: input.bottom,
+        };
+        let _ = DrawTextW(
+            hdc,
+            &mut buf[..],
+            &mut rc,
+            DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS,
+        );
+        SelectObject(hdc, old);
+    }
+
+    // ②–④ 候选列表。没有候选时什么都不画（`QuickLayout` 已经保证 `rows` 为空时
+    // `popup` 也是空矩形）—— 一个空底框比什么都没有更像坏掉了。
+    if !panel.layout.is_visible() {
+        return;
+    }
+    let popup = panel.layout.popup;
+    let _ = fill(hdc, &res.quick_bg, rect(popup));
+    // 边框：四条 1 px 的 `FillRect`。不用 `FrameRect` —— 那个要额外建一把
+    // 画刷，而这里三把已经有了（边框色就是 `prompt_edge`）。
+    let edge = scale_px(1, scale).max(1);
+    let _ = fill(
+        hdc,
+        &res.quick_edge,
+        RECT {
+            left: popup.left,
+            top: popup.top,
+            right: popup.right,
+            bottom: popup.top + edge,
+        },
+    );
+    let _ = fill(
+        hdc,
+        &res.quick_edge,
+        RECT {
+            left: popup.left,
+            top: (popup.bottom - edge).max(popup.top),
+            right: popup.right,
+            bottom: popup.bottom,
+        },
+    );
+    let _ = fill(
+        hdc,
+        &res.quick_edge,
+        RECT {
+            left: popup.left,
+            top: popup.top,
+            right: popup.left + edge,
+            bottom: popup.bottom,
+        },
+    );
+    let _ = fill(
+        hdc,
+        &res.quick_edge,
+        RECT {
+            left: (popup.right - edge).max(popup.left),
+            top: popup.top,
+            right: popup.right,
+            bottom: popup.bottom,
+        },
+    );
+
+    // ③ 选中那一条的底。`selected` 是**候选列表里**的下标（不是屏幕行号），
+    // 所以要先减去 `first_row` 才对得上 `layout.rows`。
+    if let Some(sel) = panel.selected {
+        if let Some(i) = sel.checked_sub(panel.layout.first_row) {
+            if let Some(row_rect) = panel.layout.rows.get(i) {
+                let _ = fill(hdc, &res.quick_sel, rect(*row_rect));
+            }
+        }
+    }
+
+    // ④ 每条候选一行字。
+    let pad = scale_px(TAB_TEXT_PAD, scale);
+    // SAFETY: 同一个 HDC、同一个函数内选回旧对象（见上面的 SAFETY 注释）。
+    unsafe {
+        let old = SelectObject(hdc, res.body_font.0);
+        for (i, rect) in panel.layout.rows.iter().enumerate() {
+            let Some(text) = panel.rows.get(i) else {
+                continue;
+            };
+            if text.is_empty() {
+                continue;
+            }
+            let is_dir = panel.is_dir.get(i).copied().unwrap_or(false);
+            // 选中那一条的文字用正文前景色（与正文同档），其余用辅助色 ——
+            // 「这一条是我要打开的那个」必须在字色上也与别的不一样，因为在
+            // 某些主题里 `selection_bg` 与 `tab_active_bg` 的对比度并不高。
+            let selected = panel.selected == Some(panel.layout.first_row + i);
+            let colour = if selected {
+                ui.fg
+            } else if is_dir {
+                // 目录暗一档：与文件树的「文件比目录暗」**相反**。树里目录是结构，
+                // 这里用户找的是文件 —— 让文件更醒目才是对的方向。
+                ui.gutter_fg
+            } else {
+                ui.tab_fg
+            };
+            let _ = SetTextColor(hdc, COLORREF(colour));
+            let mut buf: Vec<u16> = text.clone();
+            let mut rc = RECT {
+                left: rect.left + pad,
+                top: rect.top,
+                right: rect.right - pad,
+                bottom: rect.bottom,
+            };
+            // `DT_PATH_ELLIPSIS` 把路径**中间**那一段吃掉、保留驱动器的开头与
+            // 文件名 —— 这正是「我知道它在哪个盘的哪个项目里，但不知道它埋在
+            // 第几层目录下」的读法。`DT_END_ELLIPSIS` 会先吃掉文件名，那是错的。
+            let _ = DrawTextW(
+                hdc,
+                &mut buf[..],
+                &mut rc,
+                DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_PATH_ELLIPSIS,
+            );
+        }
+        SelectObject(hdc, old);
+    }
+}
+
 /// 十进制位数（`0` → 1，`1000` → 4）。
-fn digit_count(mut n: u64) -> u32 {
-    if n == 0 {
+fn digit_count(mut n: u64) -> u32 {    if n == 0 {
         return 1;
     }
     let mut d = 0;

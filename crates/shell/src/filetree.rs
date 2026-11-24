@@ -1041,6 +1041,36 @@ pub fn time_expand(dir: &Path, fs: &impl DirReader) -> (usize, std::time::Durati
     (entries.len(), t0.elapsed())
 }
 
+/// 让**所有**碰真实 `read_dir` 的测试串行 —— [`FS_READS`] 是进程级计数器。
+///
+/// # 为什么需要它（批次 2.2 修掉的一处假红）
+///
+/// 本模块的文档说「测试断言的是**差**，所以测试之间的先后顺序不影响结论」。
+/// 那句对**顺序**成立，对**并发**不成立：`cargo test` 默认多线程，而
+/// `opening_the_root_reads_exactly_one_directory` 断言差**恰好等于 1** ——
+/// 同一时刻另一个测试调一次真实 `read_dir`，它就变成 2。
+///
+/// 直接打红它的是批次 2.2 新加的
+/// `quickopen::tests::real_scanner_reads_one_layer_and_counts_the_read`（也是真实
+/// `read_dir`）。实测在整包 `cargo test` 里大约五分之一的机会红，而单独跑永远绿 ——
+/// 那正是「并行干扰」的指纹。
+///
+/// # 为什么它公开给别的模块
+///
+/// `quickopen` 的测试也用同一把锁：规则是「**任何**真实 `read_dir` 的测试都要串行」，
+/// 而一条规则只有一处实现，比每个模块各写一把互不相干的锁可靠。碰 `FakeFs` /
+/// `FakeScanner` 的测试**不**拿它，仍然全速并行。
+///
+/// # 为什么 poison 之后继续
+///
+/// 与项目其余测试锁同一条纪律：一个测试 panic 之后，后面的测试仍然应当跑完
+/// （否则一条失败会变成一片「poisoned」）。
+#[cfg(test)]
+pub(crate) fn real_fs_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1180,6 +1210,22 @@ mod tests {
         // 用户以为仓库不存在）；读成 ≥ 2 = 递归/预读。
         //
         // 用**真的**目录（`RealFs`）而不是替身 —— 计数器只在生产实现里加。
+        //
+        // # ⚠️ 这条断言必须在**独占**的计数器下成立（批次 2.2 修掉的假红）
+        //
+        // `FS_READS` 是**进程级**的，而 `cargo test` 默认多线程并行。同一时刻
+        // 另一个测试（同一个 bin 里用 `RealFs` 的那些）调一次 `read_dir`，这条
+        // 断言就会读到 2 —— 那是**并行干扰**，不是递归。
+        //
+        // 2.1 的模块文档写着「测试断言它**前后两次的差**，所以测试之间的先后顺序
+        // 不影响结论」—— 那句话对**顺序**成立，对**并发**不成立。批次 2.2 新增
+        // 了一条 `quickopen::tests::real_scanner_reads_one_layer_and_counts_the_read`
+        // （也是真实 `read_dir`），它让这条竞态从「偶发」变成「大约五分之一次」。
+        //
+        // 修法：拿一把本模块的测试锁，让**所有**碰 `RealFs` 的测试串行。
+        // 不用 `--test-threads=1`（那会让整个 workspace 的 1124 条测试串行，
+        // 21 秒变几分钟），也不用「放宽成 `delta <= 2`」（那就测不出递归了）。
+        let _serial = real_fs_lock();
         let base = projectdocs_testutil::TempDir::new("shell/filetree", "one-layer");
         base.write("a.txt", b"x");
         base.subdir("sub");
@@ -1583,6 +1629,7 @@ mod tests {
     #[test]
     fn real_fs_reads_one_layer_and_reports_directories() {
         // 用本仓库自己的 `.pdc-tmp/`（测试纪律：绝不碰 `benchdata/`）。
+        let _serial = real_fs_lock();
         let base = projectdocs_testutil::TempDir::new("shell/filetree", "real-fs");
         base.write("a.txt", b"x");
         base.write("sub/deep.txt", b"x");
@@ -1613,6 +1660,7 @@ mod tests {
     /// 这边取最大是因为要的是「会不会卡住」）。
     #[test]
     fn expanding_a_thousand_file_directory_is_under_50ms() {
+        let _serial = real_fs_lock();
         let base = projectdocs_testutil::TempDir::new("shell/filetree", "expand-1k");
         for i in 0..1000 {
             base.write(&format!("file{i:04}.txt"), b"");

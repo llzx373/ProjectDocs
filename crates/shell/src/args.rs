@@ -111,6 +111,20 @@ pub struct ParsedArgs {
     /// 快照：它恒为 0（在 `--tree-probe` 里没有任何东西会先读目录），
     /// 它的存在是为了让「这条探测本身没有污染计数」自证。
     pub tree_probe: bool,
+    /// **批次 2.2**：`--quickopen-probe`（隐藏）—— 只测「建清单 + 查询 → 候选」。
+    ///
+    /// # 它与 `--tree-probe` 的分工
+    ///
+    /// `--tree-probe` 量的是「展开一层目录」（2.1 的验收：< 50 ms）；这个量的是
+    /// 「20 万文件里 3 字符出候选」（2.2 的验收：< 100 ms）。两者都**不建窗口**，
+    /// 因为无屏幕环境下「敲三个字符」不可测，而验收要求量的必须是生产那条路。
+    ///
+    /// 它输出两个独立的数：`scan_us`（首开时建清单的一次性成本）与
+    /// `rank_us_*`（每次按键的稳态延迟）。验收线 100 ms 管的是后者。
+    ///
+    /// `fs_reads_before` 是任何读目录**之前**的 `quickopen::fs_reads()`：它恒为 0，
+    /// 与 2.1 的 `t1_untouched` 同一个用途（自证这条探测没有污染计数）。
+    pub quickopen_probe: bool,
     /// **批次 2.1**：`--open-sidebar`（隐藏）—— 首帧之后立刻打开文件树侧边栏。
     ///
     /// # 它存在的唯一理由：无屏幕环境下的视觉验收
@@ -180,6 +194,7 @@ impl ParsedArgs {
             quit_after_first_frame: false,
             quit_after_first_message: false,
             tree_probe: false,
+            quickopen_probe: false,
             open_sidebar: false,
             goto_line: None,
             goto_end: false,
@@ -238,6 +253,7 @@ where
     let mut quit_after_first_frame = false;
     let mut quit_after_first_message = false;
     let mut tree_probe = false;
+    let mut quickopen_probe = false;
     let mut open_sidebar = false;
     let mut goto_line = None;
     let mut goto_end = false;
@@ -280,6 +296,8 @@ where
             "--quit-after-first-message" => quit_after_first_message = true,
             // **批次 2.1**：展开一个目录的实测（见 `ParsedArgs::tree_probe` 的文档）。
             "--tree-probe" => tree_probe = true,
+            // **批次 2.2**：建清单 + 查询的实测（见 `ParsedArgs::quickopen_probe`）。
+            "--quickopen-probe" => quickopen_probe = true,
             // **批次 2.1**：首帧之后打开侧边栏（见 `ParsedArgs::open_sidebar`）。
             "--open-sidebar" => open_sidebar = true,
             // R5 的截图验收用：等价于打开后按 Ctrl+G 输入 N 再回车。
@@ -352,6 +370,7 @@ where
         parsed.quit_after_first_frame = quit_after_first_frame;
         parsed.quit_after_first_message = quit_after_first_message;
         parsed.tree_probe = tree_probe;
+        parsed.quickopen_probe = quickopen_probe;
         parsed.open_sidebar = open_sidebar;
         parsed.goto_line = goto_line;
         parsed.goto_end = goto_end;
@@ -382,6 +401,7 @@ where
             quit_after_first_frame,
             quit_after_first_message,
             tree_probe,
+            quickopen_probe,
             open_sidebar,
             goto_line,
             goto_end,
@@ -402,6 +422,7 @@ where
         parsed.quit_after_first_frame = quit_after_first_frame;
         parsed.quit_after_first_message = quit_after_first_message;
         parsed.tree_probe = tree_probe;
+        parsed.quickopen_probe = quickopen_probe;
         parsed.open_sidebar = open_sidebar;
         parsed.goto_line = goto_line;
         parsed.goto_end = goto_end;
@@ -440,6 +461,7 @@ where
     parsed.quit_after_first_frame = quit_after_first_frame;
     parsed.quit_after_first_message = quit_after_first_message;
     parsed.tree_probe = tree_probe;
+    parsed.quickopen_probe = quickopen_probe;
     parsed.open_sidebar = open_sidebar;
     parsed.goto_line = goto_line;
     parsed.goto_end = goto_end;

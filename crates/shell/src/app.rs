@@ -548,6 +548,21 @@ pub(crate) fn fs_reads_for_test() -> u64 {
     crate::filetree::fs_reads()
 }
 
+/// **批次 2.2**：本进程至今为**文件清单**读过几个目录（`quickopen::FS_READS`）。
+///
+/// # 为什么它与 `fs_reads_for_test` 是两个数
+///
+/// 一个是「文件树读了几个目录」，一个是「快速打开的清单读了几个目录」。两者的
+/// 验收条件不同：树的读发生在用户按 `Ctrl+B` 之后**持续存在**（展开一层就是一次），
+/// 而清单扫描是一次性的、之后整场会话为 0。合成一个计数器会让
+/// 「按过 `Ctrl+B` 之后再断言清单零读取」变成一句假话。
+///
+/// 断言用的仍然是**增量**（`cargo test` 并行，别的测试可能刚扫过目录）。
+#[cfg(test)]
+pub(crate) fn quick_fs_reads_for_test() -> u64 {
+    crate::quickopen::fs_reads()
+}
+
 /// **批次 2.1**：`--tree-probe` 用的「读一次目录并计时」。
 ///
 /// 它就是 [`crate::filetree::time_expand`] —— 那个函数调的是 `Tree::toggle`
@@ -731,6 +746,43 @@ struct AppState {
     /// 拉高、还没有任何一帧画出来时，「将要排的」与「屏幕上显示的」不同，
     /// 而点击恰恰可能发生在那一刻。
     tree_last_layout: crate::filetree::TreeLayout,
+    /// **批次 2.2**：快速打开的输入条文字 + 候选行的文字（`None` = 不画）。
+    ///
+    /// # 它是 `WindowRun::quick` 的**绘制镜像**
+    ///
+    /// 与 `tabs` / `tree` 完全同一条纪律：`WM_PAINT` 读不到 `WindowRun`（清单与
+    /// 候选在那边，由主线程以 `&mut` 独占），所以主线程在 `refresh_quick` 里把
+    /// 「这一帧画哪几行、每行什么字、选中第几行」算好写在这里。
+    ///
+    /// # 为什么输入条的字放在这里，而不复用 `Frame::prompt`
+    ///
+    /// 复用 `Frame::prompt` 也可以（两者是同一个矩形、同一个绘制函数），但那样
+    /// `paint` 就要在「输入条 / 搜索条 / 快速打开」三个 `Option` 之间选一个 ——
+    /// 而那条 `.or_else()` 链的次序是 `tabbar::TopChannel::ORDER` 的复制品，
+    /// 加第四档会多一处必须与它保持同步的地方。把它放进 `QuickPanel` 之后，
+    /// `paint` 只多了一个 `Option`，而 `top_channel_winner` 那边借用的仍是
+    /// `Prompt` 那一档（见 `quickopen` 模块文档「浮层的层级」）。
+    quick: Option<view::QuickPanel>,
+    /// **批次 2.2**：上一帧**真的画出去**的浮层几何（点击命中读它）。
+    ///
+    /// 与 `tabs_last_layout` / `tree_last_layout` 同一条理由：用户点的是他眼睛
+    /// 看到的那个矩形。窗口刚被拉高、还没有任何一帧画出来时，「将要排的」与
+    /// 「屏幕上显示的」不同 —— 而点击恰恰可能发生在那一刻。
+    quick_last_layout: crate::quickopen::QuickLayout,
+    /// **批次 2.2**：最近一次画一帧时的客户区**宽**（物理像素）。
+    ///
+    /// # 为什么客户区尺寸要复制到这里
+    ///
+    /// `refresh_quick` 在**主线程**跑（它要算候选、要读清单），而它算出的
+    /// `QuickLayout` 需要客户区尺寸 —— 而那个尺寸只有 `GetClientRect` 给得出，
+    /// 是个 Win32 调用。`paint` 本来就知道宽高（它读到了），所以顺手把它们写
+    /// 回来；`refresh_quick` 直接用。这样每按一个字符不必多一次 `GetClientRect`。
+    ///
+    /// 初值是 **0** —— 而 `QuickLayout` 对 0 宽/0 高给的是「只画输入条」，于是
+    /// 「首帧还没画就按了 `Ctrl+P`」这个瞬间不会画出一个错误的浮层。
+    client_w_for_quick: i32,
+    /// **批次 2.2**：同上（高）。
+    client_h_for_quick: i32,
 }
 
 /// **P7**：搜索条在窗口过程那一侧的形态（只有绘制需要的东西）。
@@ -927,9 +979,13 @@ impl AppState {
             // **批次 2.1**：启动时没有侧边栏（与 `WindowRun::tree: None` 同一件事）。
             tree: None,
             tree_last_layout: crate::filetree::TreeLayout::default(),
+            // **批次 2.2**：启动时没有浮层（与 `WindowRun::quick: None` 同一件事）。
+            quick: None,
+            quick_last_layout: crate::quickopen::QuickLayout::default(),
+            client_w_for_quick: 0,
+            client_h_for_quick: 0,
         }
     }
-
     /// 把视口的行搬进来（首屏与每次滚动都走这里）。
     fn set_viewport(&mut self, vp: crate::scroll::Viewport) {
         self.page_rows = vp.page_rows;
@@ -1048,6 +1104,27 @@ pub struct WindowRun {
     /// `active()` 的文档）。把它搬进 `Buffer` 会让 1.1 顺带定义「每个标签一个独立
     /// 搜索会话」这个产品决定，而那不是本批次的范围。留在这里，1.2 改一行即可。
     pub search: Option<SearchState>,
+    /// **批次 2.2（PLAN §4 / FR-6.2）**：快速打开（`None` = 浮层关着）。
+    ///
+    /// # 它**只在 `Ctrl+P` 之后才存在** —— 本批次对铁律 2 的执行点
+    ///
+    /// `run_window` 这一整条启动路径（映射 → 首屏 → 侧车 → 高亮 → 首帧 →
+    /// `DwmFlush`）**一次都没有**碰过这个字段：它在这里是 `None`，而 `None` 意味着
+    /// 文件清单（[`crate::quickopen::Catalog`]）根本没被建出来过。
+    ///
+    /// 第一次 `Ctrl+P` 时才建清单，而且**不在按键那一刻**建：`open_quick_open`
+    /// 先让浮层以「正在建立文件清单…」的姿态出现（零 IO），再另起一个线程扫。
+    /// 于是「按下 `Ctrl+P` 到看见浮层」是一次纯内存操作 —— 可执行的断言见
+    /// `quickopen` 的 `overlay_opening_the_overlay_starts_no_scan` 与 `main` 里的
+    /// `the_startup_path_never_touches_the_file_catalog`。
+    ///
+    /// # 它与 `search` 互斥，但不是靠这里保证的
+    ///
+    /// 两者都占正文区顶部那一条通道（`tabbar::TopChannel`）。互斥由 `key_ops` 里
+    /// 那两层拦截保证（快速打开开着时 `Ctrl+F` 被吞掉，搜索条开着时 `Ctrl+P`
+    /// 被吞掉）—— 与其余模式拦截同一条纪律：**键盘是唯一入口**，所以判据放在
+    /// 键盘那一层就够了，不必在状态里再判一次。
+    pub quick: Option<QuickState>,
     /// **批次 1.2（PLAN §3）**：关窗确认面板正在问的是**哪一个标签**要关
     /// （`None` = 面板问的是「要不要退出窗口」）。
     /// # 为什么一个 `Option<usize>` 就够（而不是一个枚举）
@@ -1166,10 +1243,546 @@ impl SearchState {
     }
 }
 
-/// 跑一次完整的窗口启动：建窗 →（映射）→ 显示 → 首帧 → 提交。
+/// **批次 2.2（PLAN §4 / FR-6.2）**：一次快速打开的会话状态。
 ///
-/// 多文件（`editor a.txt b.txt`）由 `main` 在本函数返回之后调
-/// [`open_into_window`] 逐个追加 —— 理由见那个函数的文档（T1 只量第一个文件）。
+/// # 三个字段各属一层，分层与 `SearchState` 一致
+///
+/// | 字段 | 哪一层 | 谁写 |
+/// |---|---|---|
+/// | `overlay` | 键盘与查询串（纯逻辑，`quickopen::Overlay`） | 主线程（`run_op`），**每次按键** |
+/// | `rows` | 候选（内存里的下标，已排序已截断） | 主线程，每次查询变了重排 |
+/// | `job` | 文件清单（后台扫描 + 进度 + 取消） | `job` 自己一个线程，主线程只读 |
+///
+/// # `rows` 里存的是**下标**，不是 `String`
+///
+/// 与 `SearchState::hits` 存 `Hit` 同一条纪律：候选是「清单里的第几条」，显示时
+/// 才由 `Catalog::display(i)` 补出绝对路径。存 `String` 会让每次按键分配
+/// 4096 条路径（约 250 KB），而那 4096 条里用户只看得到 12 条。
+///
+/// # `job` 为什么是 `Arc<Mutex<Catalog>>` 而不是「一个线程 + 一个通道」
+///
+/// 因为主线程**每次按键都要读清单**（`rank` 是线性扫全表），而通道只能送一次结果 —
+/// 送完之后清单必须在主线程手里。`Arc<Mutex<_>>` 让两个线程共享同一份：
+/// 后台线程在写（扫描中）时主线程读到的是一份「到目前为止」。锁只在
+/// 「取一次 `&Catalog`」的那一刻持有 —— `rank` 全程在读、且最多 8 ms，
+/// 而扫描线程在两次 `read_dir` 之间才拿锁，所以两者不会把对方卡住。
+pub struct QuickState {
+    /// 键盘状态 + 查询串。
+    overlay: crate::quickopen::Overlay,
+    /// 候选（清单里的下标，按分数排好、已截断到 `quickopen::LIMIT`）。
+    rows: Vec<usize>,
+    /// 文件清单（后台线程在写、主线程在读）。
+    job: Option<std::sync::Arc<std::sync::Mutex<crate::quickopen::Catalog>>>,
+    /// 取消标志（`Arc` 是为了让 `Drop` 之后的线程也能看到「别再扫了」）。
+    ///
+    /// # 为什么取消必须由 `Arc` 持有而不是由线程自己判「任务还在不在」
+    ///
+    /// 用户按 `Esc` 之后 `QuickState` 整个被丢掉，而后台线程还活着（它正卡在一次
+    /// `read_dir` 里）。没有这个标志，它会把剩下的几十万个目录**在后台读完**再
+    /// 默默丢掉结果 —— 用户看不到任何东西，而磁盘灯亮了 0.1 秒。
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// 扫描线程是否已经结束（用它决定「还在建清单」那一行字什么时候消失）。
+    scanning: bool,
+}
+
+impl QuickState {
+    /// 起一个新会话：浮层立刻可显示，清单**还没开始扫**（零 IO）。
+    ///
+    /// `root` 是扫描的根（由 `open_quick_open` 算出，见 `workspace_root_for_tree`）。
+    fn new(root: std::path::PathBuf) -> Self {
+        let catalog = crate::quickopen::Catalog::new(root);
+        Self {
+            overlay: crate::quickopen::Overlay::open(),
+            rows: Vec::new(),
+            job: Some(std::sync::Arc::new(std::sync::Mutex::new(catalog))),
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            scanning: false,
+        }
+    }
+
+    /// 请求取消并摘下清单（`Esc` / 关窗 / 重新打开时调）。
+    ///
+    /// 先置标志再丢掉 `job`：顺序反过来会给「线程正在写」留下一个窗口 —— 而
+    /// 那个窗口里的写没有意义（结果没人要了）。
+    ///
+    /// # 为什么它是 `pub` 而不是私有
+    ///
+    /// 因为「取消」是**用户的一个动作**（`Esc`），而本类型的其余字段只被
+    /// `app` 自己写。把取消单独暴露出来，是为了让「谁能让扫描停下」在类型上
+    /// 有一个明确的答案 —— 而不是「任何拿到 `&mut WindowRun` 的地方都能
+    /// 顺手 `job = None`」。
+    pub fn shut(&mut self) {
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.job = None;
+        self.rows.clear();
+        self.scanning = false;
+    }
+}
+
+impl Drop for QuickState {
+    /// `QuickState` 被丢掉（`Esc` / 关窗）时告诉后台扫描「别扫了」。
+    ///
+    /// 只置标志、不等它结束：等待会把「按 `Esc` 到窗口恢复响应」变成一次最长
+    /// 一个目录的阻塞，而用户按下 `Esc` 的期望是**立刻**回到正文。
+    fn drop(&mut self) {
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+// ── 批次 2.2：快速打开 ────────────────────────────────────────────────────
+
+/// **批次 2.2（PLAN §4 / FR-6.2）**：`Ctrl+P` —— 打开快速打开浮层。
+///
+/// # 三件事，顺序不能反
+///
+/// 1. **先让浮层出现**（零 IO）：建 `QuickState`、写 `AppState::quick`、
+///    请求重绘。用户在这一帧看到的是「快速打开：正在建立文件清单…」。
+/// 2. **再起一个后台线程扫**（`Catalog::build`）。它把清单写进
+///    `Arc<Mutex<Catalog>>`，主线程在消息间隙轮询。
+/// 3. 扫描完成时（`poll_quick`）把第一屏候选填上。
+///
+/// # 与三层模式拦截的关系
+///
+/// 本函数**不做**任何拦截判断 —— 那道判断在 `key_ops` 里（`Ctrl+P` 只在正文
+/// 模式下产生 `ScrollOp::OpenQuick`）。这里只处理一种「已经到了主线程」的情形：
+/// 已经开着的时候再按一次 `Ctrl+P` 是**重置**（等于是关掉再打开）。
+/// 那与 `Ctrl+F` 在搜索条开着时再次按下的行为一致（重起一次会话）。
+///
+/// # 为什么扫描要放到线程里，明明只要 117 ms
+///
+/// 因为 117 ms 已经是**帧预算的十几倍**（8 ms）。在一个同步路径上做它，用户会
+/// 看到「按下 `Ctrl+P`、窗口卡住、然后浮层突然出现」—— 而浮层出现得越晚，
+/// 他越可能以为快捷键没生效、于是再按一次（那会再扫一遍）。异步之后，浮层在
+/// **下一帧**就出现，清单到达时候选自己出现。
+///
+/// 另外「最坏情况」不止 117 ms：一个网络驱动器上的仓库、或者一个 50 万文件的
+/// 巨型 monorepo（撞到 `MAX_ENTRIES`）都可能是几秒。异步 + 可取消正是为它们。
+fn open_quick_open(hwnd: HWND, run: &mut WindowRun) {
+    // 已经开着：关掉再重开（保留清单？不 —— 见下）。
+    if run.quick.is_some() {
+        close_quick_open(hwnd, run);
+    }
+    let root = quick_root_for(run);
+    let state = QuickState::new(root.clone());
+    // 扫描线程拿的是**清单容器**与**取消标志**的克隆 —— 不拿 `run`，
+    // 也不拿 `HWND`。理由：`WindowRun` 里有 `Document`（主线程独占），
+    // 而窗口过程是裸函数指针，任何跨线程的 `HWND` 用法都要自己保证同步。
+    // 这个线程只做一件事：把文件清单写进那个 `Mutex`。
+    if let Some(job) = state.job.clone() {
+        let cancel = state.cancel.clone();
+        let hwnd_val = hwnd.0 as usize;
+        // `std::thread::Builder` 而不是 `thread::spawn`：给它一个能认得出的名字
+        // （任务管理器 / 调试器里看得出来），并且**不忽略** `spawn` 的失败 ——
+        // 线程起不来时清单永远建不好，用户会看到「正在建立文件清单…」永远停着。
+        // 失败时把状态如实写回：`scanning` 留在 `false` 且清单是空的，于是
+        // 输入条上那一行会变成「无匹配」（而不是一个骗人的进行中）。
+        let ok = std::thread::Builder::new()
+            .name("pdc-quickopen".into())
+            .spawn(move || {
+                let mut guard = job.lock().unwrap_or_else(|e| e.into_inner());
+                guard.build(&crate::quickopen::RealScanner, &cancel);
+                drop(guard);
+                // 扫描完成 → 让主线程刷一次候选。用 `PostMessageW` 而不是
+                // 「等下一次按键」：用户可能一个键都不按，就盯着「正在建立…」。
+                //
+                // SAFETY: `hwnd_val` 是这个进程自己的窗口；`PostMessageW` 只排队
+                // 一条消息、不碰窗口对象的内容，即使窗口刚被销毁也只是返回错误。
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                        Some(HWND(hwnd_val as *mut core::ffi::c_void)),
+                        crate::app::WM_PDC_QUICK_READY,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            })
+            .is_ok();
+        if ok {
+            // SAFETY: 见 `QuickState::scanning` 的文档。
+            let mut s = state;
+            s.scanning = true;
+            run.quick = Some(s);
+        } else {
+            run.quick = Some(state);
+        }
+    } else {
+        run.quick = Some(state);
+    }
+    refresh_quick(hwnd, run);
+    invalidate(hwnd, DirtyRegion::body_only());
+}
+
+/// 快速打开的根目录：**当前文档所在目录**（不读目录就能算出来）。
+///
+/// 与 `workspace_root_for_tree` 同一条判断，**直接复用那个函数**而不是复制一份：
+/// 「这个项目的根在哪儿」如果两处各算一次，用户就会看到「文件树在 A、快速打开
+/// 在 B」—— 而那是最难解释的一类不一致（两边看起来都对）。
+fn quick_root_for(run: &WindowRun) -> std::path::PathBuf {
+    workspace_root_for_tree(run)
+}
+
+/// 关掉快速打开（`Esc` / 成功打开 / 窗口关闭）。
+///
+/// 取消由 `QuickState::drop` 负责（置标志、不等线程），所以这里只摘状态 + 重绘。
+fn close_quick_open(hwnd: HWND, run: &mut WindowRun) {
+    // 显式取消（而不是只靠 `Drop`）：`Drop` 是**兜底**，而这里的意图更明确 ——
+    // 用户按了 `Esc`，后台扫描应当立刻看到「别扫了」。两条路都置同一个标志，
+    // 但这一条让「取消」这件事在调用处可见。
+    if let Some(q) = run.quick.as_mut() {
+        q.shut();
+    }
+    if run.quick.take().is_none() {
+        return;
+    }
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.quick = None;
+            s.quick_last_layout = crate::quickopen::QuickLayout::default();
+            s.pending = DirtyRegion::body_only();
+        }
+    });
+    // 标签栏要让位/回来 —— 顶部通道的占据者在两帧之间变了。
+    refresh_tabs(run);
+    invalidate(hwnd, DirtyRegion::whole());
+}
+
+/// 快速打开收一个字符。
+fn quick_char(hwnd: HWND, run: &mut WindowRun, ch: char) {
+    let changed = match run.quick.as_mut() {
+        Some(q) => q.overlay.push(ch),
+        None => false,
+    };
+    if changed {
+        after_quick_edit(hwnd, run);
+    }
+}
+
+/// 快速打开退格。
+fn quick_backspace(hwnd: HWND, run: &mut WindowRun) {
+    let changed = match run.quick.as_mut() {
+        Some(q) => q.overlay.backspace(),
+        None => false,
+    };
+    if changed {
+        after_quick_edit(hwnd, run);
+    }
+}
+
+/// 查询串变了之后：重排候选 + 重绘。
+///
+/// # 重排是同步的，因为它是 8 ms
+///
+/// 20 万文件 3 字符的最坏实测是 8.3 ms（见 `RESULTS-2.2.md`）。放进后台线程要
+/// 一轮往返（几十微秒的调度 + 一条消息），而收益只是「省掉 8 ms 的一次主线程
+/// 停顿」—— 而一次按键与一帧的预算本来就有 8 ms 的余量。**不在热路径上引入
+/// 第二个线程**，这个判断与 `after_panel_edit`（搜索条重起第 3 层）不同：
+/// 那一个是 1 MiB 的全文扫描，而这里只是一次内存过滤。
+fn after_quick_edit(hwnd: HWND, run: &mut WindowRun) {
+    refresh_quick(hwnd, run);
+    invalidate(hwnd, DirtyRegion::body_only());
+}
+
+/// **批次 2.2**：重算浮层**要画的内容**（候选下标 → 文字、选中项、输入条那一行）。
+///
+/// # 它与 `refresh_tree` 的分工完全相同
+///
+/// 本函数把「这一帧画什么」写进 `AppState::quick`（绘制镜像），几何留给
+/// `paint`（它才有客户区尺寸与字体度量）。于是绘制路径**一次 `rank` 都不发**，
+/// 也不可能「边画边排」。
+///
+/// # 它同时做三件事，缺一不可
+///
+/// 1. `rank` —— 用当前查询串重排候选（**只在前 N 条上做 `display`**）；
+/// 2. `overlay.prune(rows.len())` —— 让选中项落在新列表里（这是
+///    「`Enter` 打开的是界面上看见的那一条」的唯一保证）；
+/// 3. 把镜像写进 `AppState`，并在清单还在建时把输入条那一行换成
+///    「正在建立文件清单…」。
+fn refresh_quick(hwnd: HWND, run: &mut WindowRun) {
+    let Some(q) = run.quick.as_mut() else {
+        return;
+    };
+    // 清单可能在后台写着 —— 锁只在 `rank` 期间持有，且 `rank` 不分配大内存。
+    if let Some(job) = q.job.as_ref() {
+        let catalog = job.lock().unwrap_or_else(|e| e.into_inner());
+        let ranking = crate::quickopen::rank(&catalog, q.overlay.query(), &mut q.rows);
+        // 诊断（`PDC_DEBUG_QUICK=1`）：一次按键命中了多少条、返回多少条。
+        if quick_debug() {
+            eprintln!(
+                "quick: query={:?} matched={} returned={} dirs={} complete={}",
+                q.overlay.query(),
+                ranking.matched,
+                ranking.returned,
+                catalog.dirs_read(),
+                catalog.is_complete()
+            );
+            // 首开等待（用户按 `Ctrl+P` 到能敲第一个字符之间的那段）—— 只在
+            // 清单**第一次**可用时报一次，因为它是一次性成本。
+            if let Some(took) = catalog.took() {
+                eprintln!(
+                    "quick: scan={} µs io={} µs entries={} dirs={} truncated={}",
+                    took.as_micros(),
+                    catalog.io_took().as_micros(),
+                    catalog.len(),
+                    catalog.dirs_read(),
+                    catalog.is_truncated()
+                );
+            }
+        }
+        // 只把**画得出来的那几行**转成 UTF-16 并补出绝对路径。
+        // 候选表可能有 4096 条，而一屏只有 12 行 —— 转换全部 4096 条是
+        // 4096 次 `format!` + 分配（约 250 KB），而其中 4084 条用户看不到。
+        let first = q.overlay.scroll();
+        let visible = &q.rows[first.min(q.rows.len())..];
+        let n = visible.len().min(crate::quickopen::VISIBLE_ROWS);
+        let mut texts: Vec<Vec<u16>> = Vec::with_capacity(n);
+        let mut is_dir: Vec<bool> = Vec::with_capacity(n);
+        for &idx in visible.iter().take(n) {
+            texts.push(view::to_wide(&catalog.display(idx).unwrap_or_default()));
+            is_dir.push(catalog.entry(idx).is_some_and(|e| e.is_dir()));
+        }
+        // 选中项在**可见窗口里**的下标（`Overlay::selected` 是全局下标）。
+        let selected = q
+            .overlay
+            .selected()
+            .checked_sub(first)
+            .filter(|i| *i < n);
+        // 输入条那一行：清单还在建时显示进度，建好了显示候选数。
+        let title = if q.scanning && !catalog.is_complete() {
+            format!(
+                "{}（已读 {} 个目录）",
+                crate::quickopen::Overlay::BUILDING,
+                catalog.dirs_read()
+            )
+        } else if catalog.is_truncated() && q.overlay.is_empty_query() {
+            // 撞到 `MAX_ENTRIES`：如实说出来。用户此时敲任何字符都仍然能搜到
+            // （`rank` 扫的是已收下的那 50 万条），而「清单被截断」这件事不该沉默 ——
+            // 沉默会让他以为「这个仓库里没有那个文件」。
+            format!(
+                "快速打开：清单已截断（{} 条）—— 敲字符继续搜索",
+                catalog.len()
+            )
+        } else if catalog.is_cancelled() && q.overlay.count() == 0 {
+            // 扫描被取消（窗口正在关、或者上一次会话遗留）：不假装「无匹配」。
+            format!("快速打开：清单未建完（{} 条）", catalog.len())
+        } else {
+            q.overlay.title()
+        };
+        drop(catalog);        // `prune` 要在**解锁之后**调：它只动 `overlay`/`rows` 的长度关系，
+        // 与清单无关，而握着锁调它只会让后台线程多等一会儿。
+        q.overlay.prune(q.rows.len());
+        let layout = with_cell(|c| {
+            c.state
+                .as_ref()
+                .map(|s| crate::quickopen::layout(
+                    s.tree_last_layout.right_edge(),
+                    s.client_w_for_quick,
+                    s.client_h_for_quick,
+                    projectdocs_platform::dpi_scale(hwnd),
+                    view::scaled_prompt_height(projectdocs_platform::dpi_scale(hwnd)),
+                    view::scaled_line_height(projectdocs_platform::dpi_scale(hwnd)),
+                    q.overlay.count(),
+                    q.overlay.scroll(),
+                ))
+        })
+        .unwrap_or_default();
+        let panel = view::QuickPanel {
+            layout,
+            prompt: view::to_wide(&title),
+            rows: texts,
+            selected,
+            is_dir,
+        };
+        with_cell(|c| {
+            if let Some(s) = c.state.as_mut() {
+                s.quick = Some(panel);
+                // 只脏正文区：浮层在脏区域上属于它（与 `refresh_tree` 同一条）。
+                s.pending = DirtyRegion::body_only();
+            }
+        });
+    }
+}
+
+/// 快速打开的一个动作（上下 / 翻页 / 打开 / 取消）。
+fn quick_action(hwnd: HWND, run: &mut WindowRun, action: crate::quickopen::Action) {
+    use crate::quickopen::Action;
+    // 先把「要选中第几条」算出来，再解锁 —— `overlay` 的动不涉及清单。
+    match action {
+        Action::Escape => {
+            close_quick_open(hwnd, run);
+            return;
+        }
+        Action::Confirm => {
+            open_selected_quick_file(hwnd, run);
+            return;
+        }
+        Action::Up => {
+            if let Some(q) = run.quick.as_mut() {
+                q.overlay.select_up();
+            }
+        }
+        Action::Down => {
+            if let Some(q) = run.quick.as_mut() {
+                q.overlay.select_down();
+            }
+        }
+        Action::Page { forward } => {
+            if let Some(q) = run.quick.as_mut() {
+                q.overlay.page(forward);
+            }
+        }
+        // `Swallow` 不该到这里（`key_ops` 已经把它变成空 `Vec`），但枚举上它有
+        // 这个变体 —— 什么都不做是正确的答案。
+        Action::Swallow => return,
+    }
+    refresh_quick(hwnd, run);
+    invalidate(hwnd, DirtyRegion::body_only());
+}
+
+/// 打开当前选中的那一条候选（`Enter` / 点击）。
+///
+/// # 它走的是**批次 1 的打开路径**
+///
+/// `open_into_window` 已经在开头做了「已经在标签里就切过去」（`position_of`），
+/// 所以「打开一个已经开着的文件」在本函数里**不需要**再判一次 —— 判两次就会
+/// 有两套判据（一套全路径相等、一套别的），而那正是 1.1 的 L13 遗留里
+/// 「同路径双开去重」那个坑的形状。
+///
+/// # 打开**之后**才关浮层
+///
+/// 顺序反过来（先关再开）会有一个中间状态：浮层消失了、文件还没打开 ——
+/// 而 `open_into_window` 一次失败（打不开的文件）之后用户就没有候选了。
+/// 保持浮层到最后一刻，失败时他至少还能重新选一个。
+fn open_selected_quick_file(hwnd: HWND, run: &mut WindowRun) {
+    let target = {
+        let Some(q) = run.quick.as_ref() else {
+            return;
+        };
+        let idx = q.rows.get(q.overlay.selected()).copied();
+        let Some(idx) = idx else {
+            // 没有候选时 `Enter` 什么都不做（不是关掉 —— 用户可能是以为
+            // 候选还没出现，或者误触）。`Esc` 才是出口。
+            return;
+        };
+        let Some(job) = q.job.as_ref() else {
+            return;
+        };
+        let catalog = job.lock().unwrap_or_else(|e| e.into_inner());
+        catalog.path(idx).map(|rel| {
+            // 补出绝对路径：`open_into_window` 要的是能直接 `CreateFileW` 的路径。
+            let root = catalog.root();
+            let rel_native = rel.replace('/', std::path::MAIN_SEPARATOR_STR);
+            root.join(rel_native).to_string_lossy().into_owned()
+        })
+    };
+    let Some(path) = target else {
+        return;
+    };
+    // 只读口径与侧边栏点文件**完全相同**（用户在只读会话里不给第二个文件写入能力）。
+    let readonly = run
+        .documents
+        .active()
+        .and_then(|b| b.editing.as_ref())
+        .is_some_and(|e| e.editor.readonly);
+    close_quick_open(hwnd, run);
+    open_into_window(hwnd, run, &path, readonly, true, None);
+}
+
+/// 点了一条候选：坐标 → 候选下标 → 选中它并打开。
+///
+/// # 为什么一次点击就打开（而不是「先选中、再点一次」）
+///
+/// 因为用户点的那一条**就是**他选中的那一条 —— 再要他按 `Enter` 是把一次动作
+/// 拆成两次。这与文件树点文件的行为一致（`tree_click` 也是点了就开）。
+///
+/// 命中用的是**上一帧真的画出去**的几何（`AppState::quick_last_layout`）——
+/// 与标签栏/侧边栏同一条纪律：用户点的是他眼睛看到的那个矩形。
+fn quick_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32) {
+    let hit = with_cell(|c| {
+        c.state
+            .as_ref()
+            .and_then(|s| s.quick_last_layout.row_at(x, y))
+    });
+    let Some(row) = hit else {
+        // 点在浮层外（正文上）：**吞掉**。浮层开着时正文不接受点击 ——
+        // 否则用户想「点一下空白关掉浮层」会同时把光标移到一个看不见的位置。
+        return;
+    };
+    if let Some(q) = run.quick.as_mut() {
+        // `row_at` 给的是候选列表的全局下标；`Overlay` 没有「直接选中第 N 个」
+        // 的公开方法（它的选中项只能相对移动），所以这里把 `scroll` 与
+        // `selected` 一起对齐到那个下标。
+        q.overlay.prune(q.overlay.count().max(row + 1));
+        q.overlay.click_at(row);
+    }
+    open_selected_quick_file(hwnd, run);
+}
+
+/// 后台扫描完成的通知（窗口过程转给主线程）。
+///
+/// 见 `WM_PDC_QUICK_READY` 的文档：它只做一件事 —— 让主线程把候选刷一次。
+/// 不开窗口、不读磁盘、不改任何状态机。
+pub fn note_quick_ready(hwnd: HWND, run: &mut WindowRun) {
+    let Some(q) = run.quick.as_mut() else {
+        // 浮层已经关掉了（用户在扫描期间按了 `Esc`）：什么也不做。
+        return;
+    };
+    q.scanning = false;
+    refresh_quick(hwnd, run);
+    invalidate(hwnd, DirtyRegion::body_only());
+}
+
+/// **批次 2.2**：后台扫描线程向窗口过程报告「文件清单建好了」的自定义消息。
+///
+/// # 为什么是 `WM_APP + 1` 而不是一个定时器
+///
+/// 见窗口过程里那一段的文档：清单到达是一个**一次性事件**，而 `WM_TIMER` 是
+/// 周期性的。`WM_APP`（0x8000）是 Win32 划给应用程序自定义消息的起点，
+/// `+1` 是它的第一个 —— 本进程没有别的自定义消息，于是这个号不会被撞。
+///
+/// # 为什么必须是 `pub`
+///
+/// `wnd_proc` 与 `open_quick_open` 在同一个模块里，但**线程**那一侧要
+/// `PostMessageW` 它 —— 用 `pub` 是为了让「这条消息是本模块的契约」在类型上
+/// 可见，而不是靠一条 `0x8001` 的字面量。
+pub const WM_PDC_QUICK_READY: u32 = 0x8000 + 1;
+
+/// 窗口过程置、主线程取：「清单建好了」这件事发生了。
+///
+/// # 为什么是一个原子而不是直接 `post_request(SomeOp)`
+///
+/// 因为窗口过程**没有** `&mut WindowRun`（它在主线程手里），而刷新候选要读清单、
+/// 要调 `rank`。所以协议是两段的：窗口过程只置标志（一行原子写），主线程在
+/// 消息间隙里看它、做实事。与 `note_index_timer` 完全同一个形状。
+static QUICK_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 取走「清单建好了」这个事件（`true` 表示发生过，且已被清掉）。
+///
+/// 用 `swap(false)` 而不是 `load` + `store(false)`：两次调用之间不该有窗口让第二
+/// 个事件漏掉 —— 虽然本场景里它只可能发生一次，但「取一次事件」这个形状应当
+/// 本身就是原子的。
+pub fn take_quick_ready() -> bool {
+    QUICK_READY.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `PDC_DEBUG_QUICK=1` 是否启用（结果缓存一次）。
+///
+/// # 为什么需要它
+///
+/// 本会话没有屏幕。快速打开的正确性有一半是**像素**（浮层画在哪、几行、哪一条
+/// 被选中），而单测只能验到「`quickopen::layout` 算得对」与「`refresh_quick` 喂给
+/// 绘制层的数据对」。两者之间的那一步 —— `paint` 真的把 `QuickPanel` 传给
+/// `draw_frame`、`stats` 真的记下了画出的行数 —— 只能靠一行日志。
+///
+/// 与 `PDC_DEBUG_TABS` / `PDC_DEBUG_TREE` 完全同一个形状（`OnceLock<bool>`，
+/// 热路径上是一个 `bool` 读）。
+fn quick_debug() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PDC_DEBUG_QUICK").is_ok_and(|v| v == "1"))
+}
+
+/// 跑一次完整的窗口启动：建窗 →（映射）→ 显示 → 首帧 → 提交。
 pub fn run_window(
     title: &str,
     layer: Layer,
@@ -1391,6 +2004,9 @@ pub fn run_window(
         force_quit: false,
         backup_found: None,
         search: None,
+        // **批次 2.2**：启动时**没有**快速打开（连一份空清单都没建）——
+        // 与 2.1 的 `tree: None` 同一条形状：一个 `None` 值，零次 IO。
+        quick: None,
         closing_tab: None,
         // **批次 2.1**：启动时**没有**文件树（连 `Tree::new` 都没调）——
         // 这是铁律 2 在代码上的形状：一个 `None` 值，零次 IO。
@@ -2392,6 +3008,22 @@ unsafe extern "system" fn wnd_proc(
             note_index_timer(wparam.0);
             LRESULT(0)
         }
+        // **批次 2.2**：后台扫描线程报告「文件清单建好了」（或撞到了上界）。
+        //
+        // # 为什么它是一条自定义消息而不是一个定时器
+        //
+        // 扫描耗时 100–200 ms，而定时器要么太密（每 10 ms 醒一次，白烧 20 次）
+        // 要么太疏（每 100 ms 一次，用户多等一帧）。一条消息让「清单到达」这件事
+        // **一旦发生就立刻**被处理 —— 与索引的 `WM_TIMER` 不同（那一个是**持续**的
+        // 进度，只能靠轮询）。
+        //
+        // 它**只标记一个原子**，真正的刷新在主线程的消息间隙里做（见
+        // `poll_quick_ready`）：窗口过程不碰 `AppState::quick`，因为它手里没有
+        // `WindowRun`（候选是「清单里的第几条」，而清单在那里）。
+        crate::app::WM_PDC_QUICK_READY => {
+            QUICK_READY.store(true, std::sync::atomic::Ordering::Relaxed);
+            LRESULT(0)
+        }
         // ── R5：三个滚动入口，全部只投邮箱 ────────────────────────────────
         WM_MOUSEWHEEL => {
             // **批次 2.1**：指针在侧边栏上时，滚轮滚的是**树**，不是正文。
@@ -2452,6 +3084,11 @@ unsafe extern "system" fn wnd_proc(
                     // （`ScrollOp::SearchChar` 与输入条的 `Char` 分成两个变体，
                     // 让「进哪条通道」在类型上可见）。
                     post_request(ScrollOp::SearchChar(c));
+                } else if with_cell(|s| s.state.as_ref().is_some_and(|st| st.quick.is_some())) {
+                    // **批次 2.2**：快速打开开着：字符进查询串，**绝不**进文档。
+                    // 与搜索条同一个理由，而这里更重要的一点是**建立清单期间**
+                    // 也走这一支 —— 那时用户已经在打字了，而清单还没建好。
+                    post_request(ScrollOp::QuickChar(c));
                 } else {
                     post_request(ScrollOp::TypeChar(c));
                 }
@@ -2689,6 +3326,30 @@ pub enum ScrollOp {
     /// 而侧边栏的"视口"是「从第几行开始画」这个整数。混在一起会让两个滚动
     /// 撞车（用户在侧边栏上滚轮，正文跟着动一屏 —— 那是最烦人的一类 bug）。
     TreeScroll(i32),
+    /// **批次 2.2（PLAN §4 / FR-6.2）**：`Ctrl+P` —— 打开快速打开浮层。
+    ///
+    /// # 为什么是 `Ctrl+P`
+    ///
+    /// VS Code / Sublime / Emacs（`C-x C-f` 之外）的「快速打开」都是 `Ctrl+P`
+    /// （Go to File）。本项目已占用的 `Ctrl` 组合里没有它，而 `Ctrl+O` 留给
+    /// 「系统打开对话框」（`Ctrl+S` 的对照物）。
+    ///
+    /// # 它**不被**关窗面板之外的任何一层拦截吞掉
+    ///
+    /// 输入条（`Ctrl+G`）/ 搜索条开着时它也被吞掉 —— 理由与 `Ctrl+Tab` 那三条
+    /// 不同：快速打开**自己就是一个输入条**，而顶部通道一次只装得下一个。
+    OpenQuick,
+    /// **批次 2.2**：快速打开收一个字符（**绝不**进文档）。
+    ///
+    /// 与 `ScrollOp::Char`（`Ctrl+G` 输入条）和 `ScrollOp::SearchChar` 分开：
+    /// 那两条各自交给 `PromptState` / `search_panel::Panel`，这一条交给
+    /// `quickopen::Overlay`。三个变体而不是一个带 `target` 字段的 —— 与 P4b 分
+    /// `Char` / `TypeChar` 同一条纪律：「字符进哪一条通道」应当在类型上可见。
+    QuickChar(char),
+    /// **批次 2.2**：快速打开退格（删一个字符）。
+    QuickBackspace,
+    /// **批次 2.2**：快速打开的一个动作（上下 / 翻页 / 打开 / 取消）。
+    Quick(crate::quickopen::Action),
 }
 
 /// 正文区的一个编辑/导航动作（由 `WM_KEYDOWN` 的虚拟键翻译而来）。
@@ -2804,6 +3465,22 @@ fn search_open() -> bool {
     with_cell(|c| c.state.as_ref().is_some_and(|s| s.search_bar.is_some()))
 }
 
+/// **批次 2.2**：快速打开浮层开着吗（第四级模式拦截的唯一查询点）。
+///
+/// 与 [`search_open`] 同一条纪律：`key_ops` 是裸函数拿不到 `&WindowRun`，
+/// 而 `AppState` 本来就是「窗口过程能看到的状态」的唯一位置。
+/// [`WindowRun::quick`] 是**主线程**的权威值，`AppState::quick` 是它的绘制镜像 ——
+/// 两处只在 [`refresh_quick`] 与 `note_quick_open` 里一起改。
+///
+/// # 为什么它的判据是 `AppState::quick.is_some()` 而不是「清单建好了没有」
+///
+/// 因为「浮层开着」与「清单建好了」是两个不同的事实：清单要 100–200 ms 才建好，
+/// 而浮层在**那之前**就已经存在（显示「正在建立文件清单…」）。键盘必须从第一
+/// 毫秒就被它占住 —— 否则用户在等待期间敲的字符会进文档。
+fn quick_open() -> bool {
+    with_cell(|c| c.state.as_ref().is_some_and(|s| s.quick.is_some()))
+}
+
 /// 搜索条开着时，它是替换模式吗（`key_ops` 要用它决定 `Ctrl+Enter` 的含义）。
 fn search_replace_mode() -> bool {
     with_cell(|c| {
@@ -2882,6 +3559,14 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, prompt_open: bool) -> Vec<ScrollOp>
         let replace = search_replace_mode();
         // `Alt` 用同一套 `GetKeyState` 判据（最高位才是「当前按下」）。
         let alt = (unsafe { K::GetKeyState(K::VK_MENU.0 as i32) } as u16 & 0x8000) != 0;
+        // **批次 2.2**：搜索条开着时 `Ctrl+P` 被吞掉（它只会是「快速打开」——
+        // 而两者占同一条通道）。这里显式列出来而不是依赖 `key_action` 的兜底：
+        // 那个函数的兜底确实会 `Swallow`，但**它不看 `Ctrl`** —— 一行明确的
+        // 反例让「为什么搜索条里按 `Ctrl+P` 没反应」在代码上有答案，而不是靠
+        // 读者去追两层实现。
+        if vk == K::VK_P.0 && ctrl && !shift {
+            return Vec::new();
+        }
         if vk == K::VK_BACK.0 && !ctrl {
             return vec![ScrollOp::SearchBackspace];
         }
@@ -2898,6 +3583,37 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, prompt_open: bool) -> Vec<ScrollOp>
         return match action {
             crate::search_panel::Action::Swallow => Vec::new(),
             a => vec![ScrollOp::Search(a)],
+        };
+    }
+
+    // **批次 2.2**：快速打开是**第四级**模式拦截（关窗面板 > 输入条 > 搜索条 > 快速打开）。
+    //
+    // # 为什么它排在搜索条之后
+    //
+    // 两者不可能同时开着：它们占的都是正文区顶部那一条通道，而下面这两段都
+    // 会把对方的开关键吞掉（快速打开这一段吞掉 `Ctrl+F` / `Ctrl+H`，搜索条那一段
+    // 吞掉 `Ctrl+P`）。所以这个次序只是「万一两个都在」时的一个确定答案 ——
+    // 而它选择让搜索条赢，因为搜索条带着一个**属于当前文档**的结果集
+    // （切走/盖掉它会让「共 N 处」失去对象）。
+    //
+    // # 它必须吞掉**全部**其余按键
+    //
+    // 与搜索条同一个理由（P6 §9.8 第 6 条）：漏一个 `x` 进正文，用户就会在
+    // 「正在输入文件名」的时候改掉文档。所以本段末尾一律 `Vec::new()`。
+    //
+    // # `Ctrl` 组合在这里全被吞掉，`Ctrl+P` / `Ctrl+N` 除外
+    //
+    // 那两个是「上下选择」（Emacs 惯例）。`Ctrl+Tab` / `Ctrl+W` 在这里**不生效**
+    // （与输入条 / 搜索条一致）：用户正在挑一个文件去打开，那时切走标签会让
+    // 「`Enter` 打开到哪儿」这个问题失去对象。
+    if quick_open() {
+        if vk == K::VK_BACK.0 && !ctrl {
+            return vec![ScrollOp::QuickBackspace];
+        }
+        let action = crate::quickopen::key_action(vk, ctrl, shift);
+        return match action {
+            crate::quickopen::Action::Swallow => Vec::new(),
+            a => vec![ScrollOp::Quick(a)],
         };
     }
 
@@ -2977,6 +3693,13 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, prompt_open: bool) -> Vec<ScrollOp>
             // 那与 `Ctrl+Tab` 的处理一致（见 `ScrollOp::CycleTab` 的文档），
             // 而理由更弱一些：这里只是因为不必为它破例，不是因为它不该生效。
             v if v == K::VK_B.0 => out.push(ScrollOp::ToggleSidebar),
+            // **批次 2.2（PLAN §4 / FR-6.2）**：`Ctrl+P` 打开快速打开。
+            //
+            // 位置与其他「窗口布局」那一类（`Ctrl+B` / `Ctrl+Tab` / `Ctrl+W`）
+            // 相邻。它排在三层模式拦截**之后**，所以输入条 / 搜索条 / 关窗面板
+            // 开着时它被吞掉 —— 理由见 `open_quick_open` 的文档（三者都会争
+            // 正文区顶部那一条通道）。
+            v if v == K::VK_P.0 => out.push(ScrollOp::OpenQuick),
             // **P7**：`Ctrl+F` 打开搜索条、`Ctrl+H` 打开替换条。
             //
             // 两者共用一条通道（正文区顶部一行、自绘、零新窗口类）—— 见
@@ -3178,6 +3901,11 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
         // 批次 2.1：文件树侧边栏。
         ScrollOp::ToggleSidebar => toggle_sidebar(hwnd, run),
         ScrollOp::TreeScroll(lines) => tree_scroll(hwnd, run, lines),
+        // 批次 2.2：快速打开。
+        ScrollOp::OpenQuick => open_quick_open(hwnd, run),
+        ScrollOp::QuickChar(c) => quick_char(hwnd, run, c),
+        ScrollOp::QuickBackspace => quick_backspace(hwnd, run),
+        ScrollOp::Quick(a) => quick_action(hwnd, run, a),
     }
 }
 
@@ -3428,6 +4156,25 @@ fn apply_edit(hwnd: HWND, run: &mut WindowRun, key: EditKey) {
 /// 用户在正文里拖选到顶部时会「顺路」点到标签栏那一条 —— 而 `activate_document`
 /// 会切走整个文档。所以在**这里**（唯一的鼠标入口）判一次，三种消息就都覆盖了。
 fn apply_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, clicks: u8, drag: bool) {
+    // **批次 2.2**：快速打开浮层开着时，它**最先**问，而且是**最后一道**门。
+    //
+    // # 为什么它排在侧边栏之前
+    //
+    // 层级上它比侧边栏高：浮层盖住正文，而侧边栏在正文左边 —— 两者不重叠，
+    // 所以「谁先问」在正常路径上不影响结果。排在前面是为了让下面那句
+    // 「浮层开着时一切点击都不许漏进正文/侧边栏/标签栏」只有一处实现。
+    //
+    // # 为什么它吞掉**所有**点击（包括浮层外面那一片）
+    //
+    // 与面板模式同一条纪律：浮层开着时用户的心思在「选哪个文件」上，而点击正文
+    // 会移动光标 —— 那个光标在他按 `Esc` 之后才会显现，而那时他已经忘了自己
+    // 点过哪里。唯一的例外是点到候选上：那等于选中 + 打开。
+    if run.quick.is_some() {
+        if !drag {
+            quick_click(hwnd, run, x, y);
+        }
+        return;
+    }
     // ── 批次 2.1：侧边栏最先问 ──────────────────────────────────────────
     //
     // # 顺序：侧边栏 → 标签栏 → 正文
@@ -4862,6 +5609,7 @@ fn paint(hwnd: HWND, hdc: HDC) {
         theme,
         tabs,
         tree_panel,
+        quick_panel,
     )) = with_cell(|c| {
         c.state.as_ref().map(|s| {
             // 本帧的脏区域 = 上次请求的；画过一次就清空（下一次请求会重新写）。
@@ -4912,6 +5660,8 @@ fn paint(hwnd: HWND, hdc: HDC) {
                 s.tabs.clone(),
                 // **批次 2.1**：文件树侧边栏的绘制镜像（同一条纪律）。
                 s.tree.clone(),
+                // **批次 2.2**：快速打开浮层的绘制镜像（同一条纪律）。
+                s.quick.clone(),
             )
         })
     }) else {
@@ -4958,7 +5708,15 @@ fn paint(hwnd: HWND, hdc: HDC) {
                     .as_ref()
                     .is_some_and(|s| s.backup_notice.is_some())
             }),
-            with_cell(|c| c.state.as_ref().is_some_and(|s| s.prompt.is_some())),
+            // **批次 2.2**：快速打开**借用** `Prompt` 那一档（见 `quickopen` 模块
+            // 文档「浮层的层级」）：它的输入条与 `Ctrl+G` 的输入条是同一个矩形、
+            // 同一个绘制函数，所以「谁占着顶部那一行」的答案也应当相同。
+            // 两者互斥由 `key_ops` 保证（快速打开开着时 `Ctrl+G` 被吞掉）。
+            with_cell(|c| {
+                c.state
+                    .as_ref()
+                    .is_some_and(|s| s.prompt.is_some() || s.quick.is_some())
+            }),
             search_open(),
         );
         // 标题转成 `&str` 只为算宽度 —— `layout` 只数个数，不看内容。
@@ -4999,6 +5757,18 @@ fn paint(hwnd: HWND, hdc: HDC) {
             }
         });
     }
+    // **批次 2.2**：两件事一起写回（同一次加锁）：
+    // ① 客户区尺寸 —— `refresh_quick` 在主线程算浮层几何要用它；
+    // ② 浮层的几何 —— 点击命中读的是**上一帧真的画出去**的那一份。
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.client_w_for_quick = w;
+            s.client_h_for_quick = h;
+            if let Some(panel) = &quick_panel {
+                s.quick_last_layout = panel.layout.clone();
+            }
+        }
+    });
     let frame = Frame {
         status: &status,
         rows: &rows,
@@ -5029,6 +5799,9 @@ fn paint(hwnd: HWND, hdc: HDC) {
         // 与 2.1 之前逐字节相同（见 `view::Frame::tree` 的文档）。
         tree: tree_panel.as_ref(),
         left_edge: tab_left,
+        // **批次 2.2**：快速打开浮层。`None` = 不画；浮层开着时 `prompt` 已经是
+        // `None`（见上面那条 `.or_else()` 链 —— 快速打开的输入条带在自己身上）。
+        quick: quick_panel.as_ref(),
     };
     // ── R5：滚动帧计时（只在 `PDC_DEBUG_SCROLL=1` 时记）────────────────
     //
@@ -5547,6 +6320,8 @@ mod tests {
             force_quit: false,
             backup_found: None,
             search: None,
+            // **批次 2.2**：测试里也不建快速打开 —— 与启动路径同一个初值。
+            quick: None,
             closing_tab: None,
             // **批次 2.1**：测试里也不建树 —— 与启动路径同一个初值。
             tree: None,
