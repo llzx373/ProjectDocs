@@ -15,6 +15,22 @@
 //! - **不建行索引**：只处理「调用方已经给出字节范围的那几行」（SPEC §6.1：首屏只读 64 KiB）。
 //! - **不格式化整行**：超长行按视口列数截断后再转 UTF-16（SPEC §8.3 的「渲染截断」）。
 //!
+//! # R7：排版层是「超长行」唯一的**发现点**（SPEC §8.3）
+//!
+//! 判定一个文件有没有超长行不能靠扫全文 —— 那违反「打开 O(1)」。而排版时本来就要
+//! 逐字符走一遍这一行，**「这一行有多长」是排版顺带就知道的事实**。于是 R7 把
+//! 发现点放在这里，产出三个字段：
+//!
+//! | 字段 | 谁用 | 语义 |
+//! |---|---|---|
+//! | [`RenderedLine::chars_seen`] | [`crate::longline::is_long`] | 截断之前数过的字符数 |
+//! | [`RenderedLine::is_long`] | 阶段二的高亮引擎 | 整行不着色（SPEC §8.3 第 1 条） |
+//! | [`RenderedLine::truncated_at`] | 渲染 / 诊断 | 在第几列被截断（SPEC §8.3 第 3 条） |
+//!
+//! **`chars_seen` 必须与「截断」解耦**：一条 2 万字符的行被视口截到 160 列之后，
+//! `units.len()` 只剩 160 —— 如果拿它去判「是不是超长行」，答案永远是「不是」。
+//! 所以计数在**截断之前**累加，截断只停止循环、不清零。
+//!
 //! # 为什么 `RenderedLine` 里存的是 `Vec<u16>` 而不是 `String`
 //!
 //! GDI 的 `ExtTextOutW` 要 `*const u16` + 码元数。存 `String` 则每次绘制都要再转一遍
@@ -47,6 +63,33 @@ pub struct RenderedLine {
     /// 它是「不得 panic、不得崩溃」这条要求的**可断言形式**：非法字节只会让这个数变大，
     /// 不会让进程有任何异常。
     pub invalid_bytes: u32,
+    /// **R7**：截断之前数过的字符数（`char` 数，不是字节数、不是列数）。
+    ///
+    /// 它存在的唯一理由是 SPEC §8.3 的阈值是「2 万**字符**」，而判定必须发生在
+    /// 截断**之前**：截断之后 `units.len()` 只剩视口宽度，超长行会被掩盖。
+    ///
+    /// 未截断的行里它等于这一行的字符数（含 Tab 与零宽字符 —— 它们也是字符，
+    /// 与 [`layout_line`] 里 `stats.chars` 的口径完全相同）。
+    pub chars_seen: u32,
+    /// **R7**：这一行是否达到超长阈值（[`crate::longline::LONG_LINE_CHARS`]）。
+    ///
+    /// SPEC §8.3：整行**不着色**。R7 不做高亮，所以这个标记现在只被记录与断言；
+    /// 阶段二的高亮引擎在这里读「跳过整行」的决定。
+    ///
+    /// 它与 [`truncated`](Self::truncated) 是**两个独立的事实**：
+    ///
+    /// | 情形 | `truncated` | `is_long` |
+    /// |---|---|---|
+    /// | 200 字符的行，视口 160 列 | `true` | `false` |
+    /// | 3 万字符的行，视口足够宽（窗口极大 / 未来的缩放） | `false` | `true` |
+    /// | 3 万字符的行，视口 160 列 | `true` | `true` |
+    pub is_long: bool,
+    /// **R7**：被截断的列（`None` = 没截断）。
+    ///
+    /// 语义是「这一行在视口的第几列停下的」—— 也就是**画出来的最后一条**再往右
+    /// 就没内容了。渲染侧可以用它在右边界画省略提示（R7 不画，免得改变既有截图
+    /// 的像素契约，但那一个 `u32` 已经就位）。
+    pub truncated_at: Option<u32>,
 }
 
 impl RenderedLine {
@@ -56,6 +99,9 @@ impl RenderedLine {
         self.columns = 0;
         self.truncated = false;
         self.invalid_bytes = 0;
+        self.chars_seen = 0;
+        self.is_long = false;
+        self.truncated_at = None;
     }
 
     /// 码元数（= `ExtTextOutW` 的 `c` 参数）。
@@ -96,8 +142,21 @@ pub fn layout_line(
     let mut stats = LayoutStats::default();
     let mut col = start_x;
     let mut stream = Utf8Stream::new();
+    // R7：**看见过的字符数**（`layout_line` 在截断之前数，`longline::is_long` 拿去比）。
+    // 它是「这一行多长」与「视口多宽」之间的**唯一解耦点**：`units.len()` 会停在
+    // 视口宽度，`seen` 不会。
+    let mut seen = 0u32;
+
+    // R7：阈值与「判定」的**唯一来源**是 `longline`，这里只把它取出来一次。
+    let threshold = crate::longline::LONG_LINE_CHARS;
+    // `decided`：是否已经数够、判定已成立。不 break —— 见下面阈值那一支的注释。
+    let mut decided = false;
 
     while let Some((ch, replaced)) = next_char(bytes, &mut stream) {
+        // 阈值之后**不再累加**，`seen` 因此有上界（= 2 万）。
+        if !decided {
+            seen += 1;
+        }
         if replaced {
             stats.replacements += 1;
             out.invalid_bytes += 1;
@@ -113,10 +172,51 @@ pub fn layout_line(
         };
         // 截断判定在**写入之前**：一个 2 列的汉字若只剩 1 列，就不写它，
         // 否则它会越出视口右边界被 GDI 裁成半个字形。
+        //
+        // R7 起这里**不 break**：`truncated` 已经记下（渲染事实成立），但循环要继续
+        // 走 —— 超长行的判定要接着往下数到 2 万字符。继续走时 `write` 恒为 `false`，
+        // 所以 `units` 与 `columns` 仍然停在视口边界上，输出与 R6 逐字节相同。
+        let mut write = true;
         if advance > 0 && col + advance > start_x + max_columns {
-            stats.truncated = true;
-            out.truncated = true;
-            break;
+            if !out.truncated {
+                stats.truncated = true;
+                out.truncated = true;
+                // R7：记下截断发生在**第几列**（相对行首，不含 `start_x`）。
+                // 它是「渲染截断」(SPEC §8.3 第 3 条) 的可断言落点，也是将来画
+                // 「右边还有内容」提示的唯一依据。
+                out.truncated_at = Some(col - start_x);
+            }
+            write = false;
+        }
+        // ── R7：超长行的判定必须发生在**截断之前**，而且不能靠「排完整行」──
+        //
+        // 问题：一条 100 MB 的行若在视口（160 列）处就停手，`unit_count()` 只有
+        // 160。若拿「排了多少」当「这一行有多长」，超长行会被视口宽度**永久掩盖**。
+        //
+        // 解法分两步，缺一不可：
+        //
+        // 1. **在截断判定之后、写入之前**判「够不够阈值」—— 此时 `write` 已经是
+        //    `false`，后面的字符不会再进 `units`、`columns` 也不会再涨；
+        // 2. **不 `break` 而是置 `decided`**：`columns` 与 `truncated_at` 是渲染
+        //    事实，必须照视口边界落。`decided` 只关掉计数与写入，让每行的成本
+        //    封顶在「2 万次宽度计算」—— 一条 100 MB 的行与一条 2 万字符的行
+        //    在判定这条路上花**一样多**的算力。
+        if !decided && seen >= threshold {
+            decided = true;
+            out.chars_seen = seen;
+            crate::longline::apply(out);
+        }
+        if decided || !write {
+            // 已超长 / 已被视口截断：不再推进 `col`、也不再写 `units`。
+            //
+            // # 为什么 `col` 也停在这里（R5/R6 的口径不能变）
+            //
+            // `RenderedLine::columns` 是**画出来的宽度**（`draw_frame` 用它右对齐行号、
+            // `benches` 用它做断言），不是「这一行本来有多宽」。视口截断之后仍往前
+            // 推进 `col`，会让一条 3 万字符的行报出 `columns = 30000` —— 与
+            // `unit_count() = 160` 自相矛盾，也会让 `measure_columns` 与它对不上。
+            // 所以：截断之后一切计数冻结，`columns` 恒等于视口宽度。
+            continue;
         }
         if ch == '\t' {
             // Tab 展开成空格：不修改字节，只在这条渲染路径上补空格。
@@ -137,6 +237,11 @@ pub fn layout_line(
 
     out.columns = col - start_x;
     stats.columns = out.columns;
+    // 未截断走完的行：`seen` 就是整行的字符数；被截断的行：截至截断点。
+    // 阈值那一支在上面的循环里已经写过一次同样的值，这里再写一次是为了让
+    // 「所有出口都经过同一处」—— 覆盖不改变结果（`apply` 是纯函数）。
+    out.chars_seen = seen;
+    crate::longline::apply(out);
     stats
 }
 

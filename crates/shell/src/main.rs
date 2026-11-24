@@ -132,6 +132,7 @@ fn run(values: &[String], parsed: &args::ParsedArgs, trace: &mut StartupTrace) -
         layer,
         parsed.readonly,
         !parsed.no_index,
+        parsed.tier,
         t.path,
         trace,
     ) {
@@ -237,15 +238,17 @@ fn startup_report(run: &app::WindowRun, trace: &StartupTrace) -> String {
         run.dpi_ok,
     ));
     // R3 的核心数字：首屏切分 + 布局。它必须与文件大小无关（只读 64 KiB）。
+    // R7 追加两项：档位（SPEC §8.2）与「首屏里有没有超长行」（§8.3）。
     out.push_str(&format!(
-        "first_screen_layout {} µs（读 {} 字节 / 排 {} 行 / 切出 {} 行 / 空文件={} / 后续还有内容={} / 档位={}）\n",
+        "first_screen_layout {} µs（读 {} 字节 / 排 {} 行 / 切出 {} 行 / 空文件={} / 后续还有内容={} / 档位={} / 超长行={}）\n",
         run.opened.layout_us,
         run.opened.view.bytes_read(),
         run.opened.view.rows().len(),
         run.opened.view.scanned_lines(),
         run.opened.view.is_empty(),
         run.opened.view.more_follows(),
-        run.opened.tier,
+        run.opened.tier.ascii(),
+        run.opened.view.long_lines(),
     ));
     // 中文字形是否真的被解析出来：状态栏码元数应与 UTF-16 长度一致，宽度 > 0。
     // 正文行数 > 0 则是「真的画了文件内容」的证据。

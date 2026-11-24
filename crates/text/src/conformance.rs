@@ -171,13 +171,34 @@ impl FileConformance {
     /// 合成一个字符串而不是让调用方拼三次：这三段总是一起出现，
     /// 而状态栏的拼接顺序是契约（截图比对、日志 grep 都依赖它），
     /// 分散到调用方去拼就会出现「某个调用点忘了加一"·"」这种不一致。
+    ///
+    /// # R7：纯文本语言不再进状态栏
+    ///
+    /// 状态栏的末段现在是**降级档位**（`[完整]` / `[视口]` / `[结构]` / `[纯文本]`）。
+    /// 当语言识别结果是「纯文本」时，「语言 = 纯文本」与「档位 = 纯文本」在读者眼里
+    /// 是同一个词，却表达两件不同的事（前者是文件类型，后者是高亮预算）——
+    /// 并排放着只会让人以为重复了。
+    ///
+    /// 更重要的是**宽度**：实测（`debug_probe_real_width`，998 px 客户区 / 200%）
+    /// 保留那一段时整行 998 px，**恰好等于客户区宽度**，于是 `DT_END_ELLIPSIS`
+    /// 把末尾的 `[结构]` 切成 `[…` —— NFR-3.4「降级状态可见」直接失守。
+    /// 去掉这 4 个字符后是 891 px，稳稳放得下。
+    ///
+    /// 代价：读者看不到「纯文本」这个语言判定。可接受 —— 它本来就是缺省值
+    /// （`Lang::PlainText` 表示「没认出任何语言」），而真正的语言（Rust / Markdown……）
+    /// 仍然照常显示。
     pub fn describe_segment(&self) -> String {
-        format!(
-            "{} · {} · {}",
-            self.encoding_segment(),
-            self.eol_segment(),
-            self.lang_segment()
-        )
+        let lang = self.lang_segment();
+        if self.lang == Lang::PlainText {
+            format!("{} · {}", self.encoding_segment(), self.eol_segment())
+        } else {
+            format!(
+                "{} · {} · {}",
+                self.encoding_segment(),
+                self.eol_segment(),
+                lang
+            )
+        }
     }
 
     /// 二进制判定的说明（把它写进正文区的提示行时用）。
@@ -220,7 +241,7 @@ pub fn classify(path: &str, head: &[u8], file_len: u64, read_only: bool) -> File
     // 走同一条 `LineDecoder`），再拿解码结果去判换行与语言。额外开销只在上限之内，
     // 与文件大小无关。
     let decoded = decode_head(&enc, head);
-    let eol = eol::detect(decoded.as_bytes());
+    let eol = eol_of_window(&decoded);
     // 语言识别要看的是**跳过 BOM 之后**的字节：BOM 会让「首行是 `<?xml`」这类判据失配。
     // `decode_head` 已经吃掉了 BOM，所以这里直接用解码结果。
     let lang = lang::detect(path, decoded.as_bytes());
@@ -228,7 +249,7 @@ pub fn classify(path: &str, head: &[u8], file_len: u64, read_only: bool) -> File
         encoding: enc.encoding,
         encoding_confidence: enc.confidence,
         bom_len: enc.bom_len,
-        eol: eol.eol,
+        eol,
         lang: lang.lang,
         lang_source: lang.source,
         // **不自己扫 NUL**：编码层已经按「UTF-16 不算二进制」判过了。
@@ -244,11 +265,37 @@ pub fn classify(path: &str, head: &[u8], file_len: u64, read_only: bool) -> File
 ///
 /// 只解 [`PROBE_DECODE_CAP`]（64 KiB）就够：换行符的统计上限是 1 MiB，但「主导类型」
 /// 在 64 KiB 内已经稳定；语言识别更是只看首行与前几 KB。
+///
+/// # R7 的归因记录：为什么这里仍然只解 64 KiB
+///
+/// `CONFORMANCE_PROBE_BYTES`（1 MiB）是**读取**上限，不是**解码**上限。
+/// R7 实测：把换行统计改成在 1 MiB 解码结果上做，一个 100 MB 的**单行**文件
+/// 打开要多花 **51 ms**（`benches/open` 的 `layout_us_p50` 从 0 变成 51,015 µs）——
+/// 因为那条行里没有任何换行符，统计器会走满整段 1 MiB，而长行保护
+/// （`longline` 的 2 万字符上界）管不到这条路径。
+///
+/// 所以 R7 保持 R6 的口径（64 KiB 窗口），并把它明确成 [`eol_of_window`]：
+/// 换行符风格只影响状态栏一个词，不值得为它往打开路径上加 51 ms。
 fn decode_head(enc: &encoding::Detected, head: &[u8]) -> String {
     let body = &head[(enc.bom_len as usize).min(head.len())..];
     let cap = body.len().min(PROBE_DECODE_CAP);
     let mut dec = encoding::LineDecoder::new(enc.encoding);
     dec.decode_all(&body[..cap])
+}
+
+/// 换行识别：在**解码后的 64 KiB 窗口**上判（R6 的口径，R7 保留）。
+///
+/// # 这条取值的边界（写下来以便被质疑）
+///
+/// 一个 100 MB 的**单行**文件在这里会报出「LF」—— 窗口里一条行尾都没有，
+/// `eol::detect` 落到它的缺省值。真正的那条行尾在几十 MB 之外，不在证据范围内。
+///
+/// 为什么接受这个不精确：换成「扫 1 MiB」要多花 51 ms（见 [`decode_head`]），
+/// 而 SPEC §11 阶段一的验收是「单行 100 MB 不卡死」，不是「单行 100 MB 的换行符
+/// 也判对」。**没有证据时不猜、有证据时按证据判** —— 窗口里看得到行尾时，
+/// 结论与扫 1 MiB 完全一致（换行风格是文件的属性，不会在第 65 KiB 处改变）。
+fn eol_of_window(decoded: &str) -> Eol {
+    eol::detect(decoded.as_bytes()).eol
 }
 
 /// 判定阶段最多解码多少字节。

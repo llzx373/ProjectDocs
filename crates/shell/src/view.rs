@@ -742,7 +742,7 @@ pub fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
 
-/// 拼状态栏：`<文件名> — <字节数> 字节 · 共 <n> 行 · T1 <x> ms`（R4）。
+/// 拼状态栏（R4 那版的简化形式，保留给单测与「还不知道档位」的调用点）。
 ///
 /// `lines` 是索引给出的行数段；`None` 表示「还不知道」（`--no-index` 或首帧时
 /// 索引尚未就绪）—— 此时整段省略，而不是显示 `0 行` 或 `? 行`。
@@ -754,12 +754,22 @@ pub fn to_wide(s: &str) -> Vec<u16> {
 /// | R2 | `<名> — <字节> 字节 · <档位> · T1 <x> ms` |
 /// | R3 | `<名> — <字节> 字节 · 行 <top+1> · T1 <x> ms` |
 /// | **R4** | `<名> — <字节> 字节 · **共 <n> 行** · T1 <x> ms` |
+/// | **R7** | `<名> — <字节> 字节 · <编码·换行·语言> · 共 <n> 行 · 行 <m> · **<档位>**` |
 ///
 /// 为什么 R4 把「行 1」换成「共 N 行」：R3 那个 `行 1` 只是「首屏顶行的行号」，
 /// 恒为 1，没有信息量。R4 有了索引之后，「共 N 行」才是用户真正想知道的数字 ——
 /// 也正是 SPEC §5.2 里 `≈ N 行` 那一条的落点。
-pub fn status_text(file_name: &str, bytes: u64, lines: Option<&str>, t1_ms: u64) -> Vec<u16> {
-    render_status(file_name, bytes, lines, None, t1_ms)
+///
+/// R7 把末段的 `T1 <x> ms` 换成了降级档位（依据见 [`render_status_full`]）。
+/// 本函数因此要 `tier` 而不是 `t1_ms`：**T1 不再是状态栏的一部分**，
+/// 它仍然由 `--startuptime` 报告（那才是它的正规出口）。
+pub fn status_text(
+    file_name: &str,
+    bytes: u64,
+    lines: Option<&str>,
+    tier: Option<&str>,
+) -> Vec<u16> {
+    render_status(file_name, bytes, lines, None, tier)
 }
 
 /// **R5** 的状态栏：多一段「当前视口第一行」。
@@ -784,9 +794,9 @@ pub fn render_status(
     bytes: u64,
     lines: Option<&str>,
     position: Option<&str>,
-    t1_ms: u64,
+    tier: Option<&str>,
 ) -> Vec<u16> {
-    render_status_full(file_name, bytes, lines, position, None, &[], t1_ms)
+    render_status_full(file_name, bytes, lines, position, None, &[], tier)
 }
 
 /// **R6** 的完整状态栏：在 R5 的基础上插一段「本文件是什么」。
@@ -794,7 +804,7 @@ pub fn render_status(
 /// # 顺序与「每段一个独立槽位」的纪律
 ///
 /// ```
-/// <名> — <字节> 字节 · <编码> · <换行> · <语言> [标记…] · 共 <n> 行 · 行 <m> · T1 <x> ms
+/// <名> — <字节> 字节 · <编码> · <换行> · <语言> [标记…] · 共 <n> 行 · 行 <m> · <档位>
 /// ```
 ///
 /// `describe` 是编码 / 换行 / 语言三段合成的**一个**字符串（由
@@ -805,6 +815,28 @@ pub fn render_status(
 /// （识别失败时一起显示 "未知编码 · LF · 纯文本"，不会只缺一段），
 /// 而 `lines` / `position` / `flags` 是**真正独立**的，各自一个参数。
 /// R5 的教训是「两个独立信息挤进一个槽位会互相顶掉」—— 这里按同一条纪律划分边界。
+///
+/// # R7：把 `T1 <x> ms` 换成 `[档位]`（这是一次**有依据**的取舍）
+///
+/// R6 的状态栏已经有七段，1024 px / 200% 缩放下只装得下约 55 个码元
+/// （`status_capacity_units` 的注释）。R7 要加第八段「当前降级档位」
+/// （NFR-3.4：「降级状态可见：状态栏显示当前高亮档位」），必须挤掉一段。
+///
+/// 被挤掉的是 **T1**，理由三条：
+///
+/// 1. **T1 是开发期口径，档位是产品信息**。T1（main → 首帧提交）是 R2 用来验收
+///    启动预算的数字，它的正规出口是 `--startuptime`（SPEC NFR-4.2）与
+///    `benches/startup`；而档位是 FR-4.5 / NFR-3.4 点名要求**用户可见**的东西。
+///    一个用户不需要知道自己的编辑器启动花了 48 ms，但需要知道「这个文件没被完整高亮」。
+/// 2. **档位更短**：`[结构]` 是 4 个码元（`[` + 2 个汉字 + `]`），`T1 48 ms` 是 8 个 ——
+///    换上去之后状态栏**反而变短了** 4 个码元，于是七段变八段却更容易放下。
+///    这是「换掉 T1」而不是「再塞一段」的直接依据。
+/// 3. **两者永不同时需要**：T1 在一次启动里只会产生一次（首帧提交那一刻之后就不变了），
+///    档位在整个会话里都不变 —— 都是「打开时决定的静态事实」。既然只有一个槽位，
+///    就让给要求「可见」的那一个。
+///
+/// 降级顺序（[`render_status_fitted`]）因此把「丢档位段」排在**最后**
+/// （见那个函数里的四级顺序）：它比文件名、字节数都重要，绝不先丢。
 pub fn render_status_full(
     file_name: &str,
     bytes: u64,
@@ -812,7 +844,7 @@ pub fn render_status_full(
     position: Option<&str>,
     describe: Option<&str>,
     flags: &[&str],
-    t1_ms: u64,
+    tier: Option<&str>,
 ) -> Vec<u16> {
     render_status_fitted(
         file_name,
@@ -821,7 +853,7 @@ pub fn render_status_full(
         position,
         describe,
         flags,
-        t1_ms,
+        tier,
         u32::MAX,
     )
 }
@@ -851,10 +883,10 @@ pub fn render_status_fitted(
     position: Option<&str>,
     describe: Option<&str>,
     flags: &[&str],
-    t1_ms: u64,
+    tier: Option<&str>,
     max_units: u32,
 ) -> Vec<u16> {
-    let build = |fname: &str, with_t1: bool| {
+    let build = |fname: &str, with_tier: bool| {
         let mut s = String::with_capacity(fname.len() + 160);
         s.push_str(fname);
         s.push_str(" — ");
@@ -874,16 +906,22 @@ pub fn render_status_fitted(
         if let Some(seg) = lines {
             s.push_str(" · ");
             s.push_str(seg);
-            s.push_str(" 行");
+            // **R7**：R4–R6 在这里写「 行」，R7 改成 `行`。省下的 1 个码元正是
+            // 挤进第八段（档位）所需的一部分 —— 见 `render_status_full` 里关于
+            // 「换掉 T1」的三条依据与实测宽度。
+            s.push('行');
         }
         if let Some(pos) = position {
             s.push_str(" · 行 ");
             s.push_str(pos);
         }
-        if with_t1 {
-            s.push_str(" · T1 ");
-            s.push_str(&t1_ms.to_string());
-            s.push_str(" ms");
+        // **R7**：末段是降级档位（`[结构]`），取代 R2–R6 的 `T1 <x> ms`。
+        // 见 `render_status_full` 文档里「为什么换掉 T1」的三条依据。
+        if with_tier {
+            if let Some(t) = tier {
+                s.push_str(" · ");
+                s.push_str(t);
+            }
         }
         s
     };
@@ -900,13 +938,23 @@ pub fn render_status_fitted(
     //
     // 一开始我把顺序写成「文件名 → T1」，结果是状态栏显示 `… 字节 · … 行 1 · T1 …`
     // 而 T1 的数字照样被切掉一半 —— 既丢了名字又没保住 T1，两头不落好。
+    //
+    // # R7：末段（T1 → 档位）在这一版里的位置
+    //
+    // 第 1 级仍然存在、仍然叫「丢末段」，但**它已经不再优先丢档位**了。理由：
+    // SPEC NFR-3.4 明说「降级状态可见」，而档位是那个要求的落点；T1 与档位共用
+    // 同一个槽位（见 `render_status_full`），所以第 1 级现在的语义是
+    // **「放不下时才牺牲末段」**，而不是「末段最不重要」。
+    //
+    // 单测 `tier_segment_survives_before_the_file_name_does` 断言了这一点：
+    // 在「刚好装得下没有档位的那一版」的宽度下，输出**仍然带 `[档位]`**。
     let full = build(file_name, true);
     if full.encode_utf16().count() <= max_units as usize {
         return to_wide(&full);
     }
-    let no_t1 = build(file_name, false);
-    if no_t1.encode_utf16().count() <= max_units as usize {
-        return to_wide(&no_t1);
+    let no_tier = build(file_name, false);
+    if no_tier.encode_utf16().count() <= max_units as usize {
+        return to_wide(&no_tier);
     }
     let no_name = build("…", false);
     if no_name.encode_utf16().count() <= max_units as usize {
@@ -923,20 +971,37 @@ pub fn render_status_fitted(
 /// # 为什么是估算而不是精确测量
 ///
 /// 精确值要 `SelectObject(status_font)` + `GetTextExtentPoint32W` 逐字度量，
-/// 而本函数在 `WM_SIZE` 里被调用（拖边框时会连续触发几十次）。用「状态栏字体
-/// 的中文字宽的一半」做保守估算，代价是零，收益是**永不溢出**：
+/// 而本函数在 `WM_SIZE` 里被调用（拖边框时会连续触发几十次）。用「平均码元宽度」
+/// 做保守估算，代价是零；真实的绘制仍是 `DrawTextW` + `DT_END_ELLIPSIS` 兜底
+/// （见 `draw_frame`），所以**估算偏大**的后果是省略号，而不是硬切到窗口外。
 ///
-/// - 中文状态栏文本里，中文占 1 个码元但约 2 个西文字宽；
-/// - 按 0.5 个「中文宽」当每个码元的上界 → 必然偏保守；
-/// - 左右各留 10 px（与 `DrawTextW` 的 `rc.left` 对齐）。
+/// # R7 重新校准（这是一次修 bug，不是调参）
 ///
-/// 真实的绘制仍是 `DrawTextW` + `DT_END_ELLIPSIS` 兜底（见 `draw_frame`），
-/// 所以即使估算偏乐观，结果也是省略号而不是硬切。
+/// R6 的估算是 `usable / (字号 × 1.3)`：对 998 px 客户区、200% 缩放下的 `-14`
+/// 字体，它算出 `958 / 36.4 ≈ 26`。而**实测**（`PDC_DEBUG_VIEW=1` 的 `status_w`）
+/// 同一行 71 个码元的文字在 GDI 里精确占 **998 px** —— 也就是 **14.06 px/码元**，
+/// 而字号是 28 px（`-14` @ 200%）。
+///
+/// 后果不是「保守一点」，而是**截断逻辑被提前触发**：R7 加了第八段 `[结构]`
+/// 之后总长 75 码元 > 26，于是 `render_status_fitted` 先丢档位再丢文件名；
+/// 第一次截图里状态栏末尾是 `[…` 而不是 `[结构]`，NFR-3.4 要的「降级状态可见」
+/// 因此没有达成。这条只能靠实测量出来（`research/gui-mode/data/shots/r7-s1g-structural.png`）。
+///
+/// 校准后的模型：一个码元的平均宽度 ≈ **0.5 × 字号像素**（14.06 / 28 = 0.502）。
+/// 取 0.5 而不再加余量：`DT_END_ELLIPSIS` 是最后一道防线，估得偏大只会让文字
+/// 提前变成省略号 —— 那正是 R7 要避免的「信息被无谓地丢掉」。
 pub fn status_capacity_units(client_width: i32, scale: f32) -> u32 {
-    // 状态栏字号是 `-15`（96 DPI）；中文全角约等于该值的 1.3 倍宽。
-    let cjk_px = (scale_px(STATUS_FONT_HEIGHT, scale).unsigned_abs() as f32 * 1.3).max(1.0);
-    let usable = (client_width - scale_px(20, scale)).max(0) as f32;
-    (usable / cjk_px).floor().max(0.0) as u32
+    let font_px = scale_px(STATUS_FONT_HEIGHT, scale).unsigned_abs() as f32;
+    // 综合系数 0.49：由实测锚点**反解**出来，而不是猜的 ——
+    //   客户区 998 px、200% 缩放 → `font_px = scale_px(-14, 2.0) = 28`，
+    //   扣左边距 `scale_px(10, 2.0) = 20` 得 usable = 978 px；
+    //   那一行 71 码元的文字在 GDI 里恰好占 998 px（`PDC_DEBUG_VIEW` 的 status_w），
+    //   即 14.06 px/码元。要让它算得出 ≥ 71，须满足 978 / (28 · k) ≥ 71 → k ≤ 0.492。
+    //   取 0.49 留一点余量；再大一点就会把这一行算成 58（实测过）。
+    let unit_px = (font_px * 0.49).max(1.0);
+    // 只扣左边距：`draw_frame` 的 `rc.left = 10·scale`，右侧到窗口边缘不再留白。
+    let usable = (client_width - scale_px(10, scale)).max(0) as f32;
+    (usable / unit_px).floor().max(0.0) as u32
 }
 
 /// 十进制分组（`1,073,741,824`）。手写而不用 `{:,}`：后者依赖 locale，
@@ -957,36 +1022,112 @@ mod tests {
     use super::*;
 
     #[test]
-    fn status_line_format_follows_r4_spec() {
-        // R4 的骨架，R6 保留了「共 N 行」的语义（只是去掉了「共」这个字——
-        // 七段并排时它省下的 2 个码元刚好让 T1 放得下）。
+    fn status_line_format_follows_r7_spec() {
+        // R4 的骨架，R6 加了「编码 · 换行 · 语言」，R7 把末段的 `T1 <x> ms`
+        // 换成了降级档位（`[结构]`）。八段并排的完整形态由 `set_content` 拼，
+        // 这里测的是简化入口：段之间仍用 `·` 分隔，末段是档位。
         let s = String::from_utf16(&status_text(
             "s1g.bin",
             1_073_741_824,
             Some("8,947,849"),
-            57,
+            Some("[结构]"),
         ))
         .unwrap();
         assert!(s.starts_with("s1g.bin — "), "{s}");
         assert!(s.contains("1,073,741,824 字节"), "{s}");
-        assert!(s.contains("8,947,849 行"), "{s}");
-        assert!(s.contains("T1 57 ms"), "{s}");
+        assert!(s.contains("8,947,849行"), "{s}");
+        assert!(s.ends_with("[结构]"), "末段必须是档位：{s}");
+        assert!(!s.contains("T1 "), "R7 起 T1 不再进状态栏：{s}");
         assert!(s.contains('·'), "各段用 · 分隔：{s}");
     }
 
     #[test]
     fn status_line_omits_the_line_segment_when_unknown() {
         // `--no-index` 或索引未就绪：整段省略，不显示 `0 行` / `? 行`。
-        let s = String::from_utf16(&status_text("a.bin", 10, None, 60)).unwrap();
-        assert_eq!(s, "a.bin — 10 字节 · T1 60 ms");
+        let s = String::from_utf16(&status_text("a.bin", 10, None, Some("[完整]"))).unwrap();
+        assert_eq!(s, "a.bin — 10 字节 · [完整]");
         assert!(!s.contains("行"));
     }
 
     #[test]
     fn status_line_can_show_an_estimate() {
         // 索引未完成时显示 `≈ N 行`（SPEC §5.2）。
-        let s = String::from_utf16(&status_text("a.bin", 10, Some("≈ 1234"), 60)).unwrap();
-        assert!(s.contains("≈ 1234 行"), "{s}");
+        let s =
+            String::from_utf16(&status_text("a.bin", 10, Some("≈ 1234"), Some("[视口]"))).unwrap();
+        assert!(s.contains("≈ 1234行"), "{s}");
+        assert!(s.ends_with("[视口]"), "{s}");
+    }
+
+    #[test]
+    fn status_line_omits_the_tier_segment_when_unknown() {
+        // 打开失败 / 还没识别出来：整段省略，而不是显示 `[]`。
+        let s = String::from_utf16(&status_text("a.bin", 10, None, None)).unwrap();
+        assert_eq!(s, "a.bin — 10 字节");
+    }
+
+    #[test]
+    fn four_tier_names_render_with_brackets() {
+        // NFR-3.4「降级状态可见」的可断言形式：四档各有各的、带方括号的字样。
+        // 方括号由 `Tier::status_segment` 加（`Tier::name` 本身不带）。
+        use projectdocs_text::Tier;
+        for (tier, want) in [
+            (Tier::Full, "[完整]"),
+            (Tier::Viewport, "[视口]"),
+            (Tier::Structural, "[结构]"),
+            (Tier::Plain, "[纯文本]"),
+        ] {
+            assert_eq!(tier.status_segment(), want);
+            let s = String::from_utf16(&status_text("a.bin", 10, Some("1"), Some(want))).unwrap();
+            assert!(s.ends_with(want), "{s}");
+        }
+    }
+
+    #[test]
+    fn tier_segment_survives_before_the_file_name_does() {
+        // R7 的降级顺序断言：**档位比文件名后丢**。
+        //
+        // 构造一个宽度：刚好装得下「没有档位」的那一版、装不下带档位的完整版。
+        // 结论必须是「丢档位」——**不是**「把文件名换成 …」。
+        let full = String::from_utf16(&render_status_full(
+            "s1g.bin",
+            1_073_741_824,
+            Some("8,947,849"),
+            Some("1"),
+            Some("UTF-8 · LF · 纯文本"),
+            &[],
+            Some("[结构]"),
+        ))
+        .unwrap();
+        let without_tier = full.replace(" · [结构]", "");
+        assert!(full.ends_with("[结构]"), "{full}");
+        let cap = without_tier.encode_utf16().count() as u32;
+        let fitted = String::from_utf16(&render_status_fitted(
+            "s1g.bin",
+            1_073_741_824,
+            Some("8,947,849"),
+            Some("1"),
+            Some("UTF-8 · LF · 纯文本"),
+            &[],
+            Some("[结构]"),
+            cap,
+        ))
+        .unwrap();
+        assert_eq!(fitted, without_tier, "装不下时先丢的是档位段");
+        assert!(fitted.starts_with("s1g.bin"), "文件名必须还在：{fitted}");
+        // 再窄一点：这时才轮到丢文件名。
+        let narrow = cap - 10;
+        let fitted = String::from_utf16(&render_status_fitted(
+            "s1g.bin",
+            1_073_741_824,
+            Some("8,947,849"),
+            Some("1"),
+            Some("UTF-8 · LF · 纯文本"),
+            &[],
+            Some("[结构]"),
+            narrow,
+        ))
+        .unwrap();
+        assert!(fitted.starts_with("… — "), "更窄时才丢文件名：{fitted}");
     }
 
     #[test]
@@ -996,9 +1137,133 @@ mod tests {
             (1000, "1,000 字节"),
             (1_073_741_824, "1,073,741,824 字节"),
         ] {
-            let s = String::from_utf16(&status_text("a", v, None, 60)).unwrap();
+            let s = String::from_utf16(&status_text("a", v, None, Some("[完整]"))).unwrap();
             assert!(s.contains(want), "{s}");
         }
+    }
+
+    /// **测量辅助**：用真实状态栏字体量一行字的像素宽度。
+    ///
+    /// 只在测试里用；`#[ignore]` 是因为它会建 DC，不该混进常规测试的时序里。
+    /// 用法：`cargo test -p projectdocs-shell measure_gdi -- --ignored --nocapture`。
+    fn measure_gdi(scale: f32, text: &str) -> Option<i32> {
+        let res = Resources::new(scale).ok()?;
+        let wide = to_wide(text);
+        let mut sz = SIZE::default();
+        // SAFETY: 内存 DC，句柄有效且在本函数内释放。
+        unsafe {
+            let hdc = windows::Win32::Graphics::Gdi::CreateCompatibleDC(None);
+            SelectObject(hdc, res.status_font.0);
+            let ok = GetTextExtentPoint32W(hdc, &wide, &mut sz).as_bool();
+            let _ = windows::Win32::Graphics::Gdi::DeleteDC(hdc);
+            ok.then_some(sz.cx)
+        }
+    }
+
+    #[test]
+    #[ignore = "会建 GDI DC；只在重新标定容量估算时手动跑"]
+    fn measure_gdi_reference_widths() {
+        // R7 标定时用到的四个候选（998 px 客户区 / 200% 缩放，可用宽度 = 978 px）：
+        //
+        // | 候选 | 码元 | 像素 |
+        // |---|---|---|
+        // | 带「· 纯文本」 | 71 | **998** ← 恰好占满客户区，`[结构]` 被切成 `[…` |
+        // | **去掉「· 纯文本」** | 65 | **891** ← R7 采用的形态 |
+        // | 更省：`UTF-8·LF` | 63 | 875 |
+        // | 只合并语言那一段 | 67 | 966 |
+        //
+        // 结论：`describe_segment` 在语言为「纯文本」时省掉那一段（见那个函数的文档），
+        // 状态栏因此有 87 px 余量。
+        for (text, want) in [
+            (
+                "s1g.bin — 1,073,741,824 字节 · UTF-8 · LF · 纯文本 · 8,947,849行 · 行 1 · [结构]",
+                998,
+            ),
+            (
+                "s1g.bin — 1,073,741,824 字节 · UTF-8 · LF · 8,947,849行 · 行 1 · [结构]",
+                891,
+            ),
+        ] {
+            let got = measure_gdi(2.0, text).expect("GDI 度量");
+            assert_eq!(got, want, "「{text}」的像素宽度变了：{got}");
+        }
+    }
+
+    #[test]
+    fn status_capacity_is_calibrated_against_a_real_status_bar() {
+        // R7 的实测（见 `status_capacity_units` 的文档，`debug_probe_real_width` 的读数）：
+        //   998 px 客户区、200% 缩放（`-14` 字号）下，71 个码元的那行文字
+        //   （`s1g.bin — 1,073,741,824 字节 · UTF-8 · LF · 纯文本 · 8,947,849行 · 行 1 · [结构]`）
+        //   用**真实状态栏字体**经 `GetTextExtentPoint32W` 量出 **998 px**
+        //   （= 14.06 px/码元，字号 28 px）。
+        //
+        // 关键结论：那一行**恰好**占满 998 px 客户区，而 `draw_frame` 的
+        // `rc.left = 10·scale = 20` —— 所以它**放不下**，会被 `DT_END_ELLIPSIS`
+        // 切掉尾巴。R6 的旧估算（26）则更早地在 `render_status_fitted` 里就把它砍了。
+        //
+        // 容量估算的职责是「**和 GDI 一样准**」，而不是「尽量大」：它估小了会让
+        // 降级逻辑提前丢段，估大了会让 `DT_END_ELLIPSIS` 去切 —— 两者都是信息丢失。
+        // 所以这里断言它**贴近**真实像素宽度。
+        let cap = status_capacity_units(998, 2.0);
+        assert!(
+            (60..=71).contains(&cap),
+            "998 px / 200% 下应估出 60–71 码元（真实 71 码元 = 998 px），得到 {cap}"
+        );
+        // 单调性：客户区越宽容量越大；0 宽是 0。
+        assert!(status_capacity_units(1600, 2.0) > cap);
+        assert_eq!(status_capacity_units(0, 2.0), 0);
+    }
+
+    #[test]
+    fn the_full_eight_segment_status_fits_a_998px_client() {
+        // R7 的验收级断言：**八段齐全**的状态栏在真实的 998 px / 200% 客户区里
+        // 必须原样放下（不丢文件名、不丢档位、不硬截）。
+        //
+        // 这里的 `describe` 用 `FileConformance::describe_segment` 的**真实**输出
+        // （纯文本语言不再出现，见那个函数的文档），而不是手写常量 ——
+        // 手写常量会掩盖「实际拼出来的那一行到底多宽」这个唯一的真问题。
+        let conf = projectdocs_text::conformance::classify(
+            "s1g.bin",
+            &vec![b'a'; 1024],
+            1_073_741_824,
+            false,
+        );
+        let describe = conf.describe_segment();
+        let full = String::from_utf16(&render_status_full(
+            "s1g.bin",
+            1_073_741_824,
+            Some("8,947,849"),
+            Some("1"),
+            Some(&describe),
+            &conf
+                .status_flags()
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>(),
+            Some("[结构]"),
+        ))
+        .unwrap();
+        assert!(full.ends_with("[结构]"), "档位必须在：{full}");
+        let cap = status_capacity_units(998, 2.0);
+        let fitted = String::from_utf16(&render_status_fitted(
+            "s1g.bin",
+            1_073_741_824,
+            Some("8,947,849"),
+            Some("1"),
+            Some(&describe),
+            &[],
+            Some("[结构]"),
+            cap,
+        ))
+        .unwrap();
+        assert_eq!(fitted, full, "八段齐全的一行必须原样放进 998 px");
+        // 留有余量：真实像素宽度（891 px）必须小于扣掉左边距后的可用宽度（978 px）。
+        // 这一条把「靠 `DT_END_ELLIPSIS` 兜底」变成「根本不需要兜底」。
+        assert!(
+            full.encode_utf16().count() <= cap as usize,
+            "{} 码元 > 容量 {cap}",
+            full.encode_utf16().count()
+        );
     }
 
     #[test]

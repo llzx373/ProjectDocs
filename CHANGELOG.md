@@ -7,6 +7,56 @@
 ## [未发布]
 
 ### 新增
+- **R7：超长行保护与四档降级（SPEC §8.2 / §8.3 / FR-4.5 / NFR-3.4）**
+  - **四档决策**（新模块 `crates/text/src/tier.rs`，纯 Rust、无 UI 依赖）：
+    `Tier::decide(file_len, total_lines, long_lines)`。判定顺序**逐条对照 SPEC §8.2**：
+    ① `≥ 200 MB` 或 `≥ 200 万行` → **结构**（SPEC 的「或」压过一切）；
+    ② 可见区有超长行 → **纯文本**；③ `< 20 MB` **且** `< 30 万行` → **完整**；
+    ④ 其余（20–200 MB）→ **视口**。三处表格重叠的格子因此各有一条单测钉住
+    （`few_lines_but_huge_file_is_structural` / `many_lines_but_tiny_file_is_structural`）。
+  - **打开时一次性决定、永不提升**：`Tier` 无 `set_*`/`promote`，唯一构造函数是 `decide`，
+    唯一的手动入口是 `--tier <full|viewport|structural|plain>`（`Tier::from_manual`）。
+    `Ord` 手工实现成「`Greater` = 更强的档」，否则阶段二的「不得提升」断言会永远为真
+    —— 那等于永远没在检查（`tier_order_goes_from_full_to_plain`）。
+  - **超长行检测**（新模块 `crates/text/src/longline.rs`）：`LONG_LINE_CHARS = 20_000`
+    （字符，不是字节/列 —— CJK 一万字是 3 万字节、2 万列，按字节或列都会误判）。
+    检测**只扫可见区 + 首屏**：判定点就在排版里（`layout_line` 本来就要逐字符走一遍）。
+  - **SPEC §8.3 的三条行为**：①整行不着色 → `RenderedLine::is_long`（阶段二消费）；
+    ②不换行 → 本项目本就不做软换行；③渲染截断 → `RenderedLine::truncated_at: Option<u32>`
+    记下截断列。**行状态正确推进**：超长行仍是 1 个 `RenderedRow`、行号照样 +1。
+  - **状态栏显示档位**（NFR-3.4）：末段 `T1 <x> ms` → `[完整]`/`[视口]`/`[结构]`/`[纯文本]`。
+    依据三条写在 `view::render_status_full`：T1 是开发期口径（正规出口是 `--startuptime`）、
+    档位是 FR-4.5/NFR-3.4 点名要用户可见的、且 `[结构]` 比 `T1 48 ms` 还短 4 个码元。
+  - **基准** `benches/src/bin/tier.rs`：`tier --path <f>` 输出一行 JSON；
+    `--longline` 额外测「跳进长行 / PageDown」的一帧，并**硬断言**三次操作各 < 50 ms。
+
+### 实测（R7，本机）
+
+| 场景 | 结果 | 判据 |
+|---|---|---|
+| `s1g.bin`（1 GiB） | **结构**档，判定 **0 µs**，首屏 878 µs | SPEC：≥ 200 MB → 结构 ✓ |
+| `s8m.bin`（8 MiB） | **完整**档，判定 **0 µs**，首屏 801 µs | SPEC：< 20 MB 且 < 30 万行 → 完整 ✓ |
+| 单行 **200 万字符**（打开+首屏） | **1,459 µs** | < 50 ms ✓ |
+| 同上：跳进长行 / PageDown | **125 µs / 124 µs**（各读 131,072 B） | < 50 ms 且 ≤ 128 KiB ✓ |
+| 单行 **100 MB**（打开+首屏） | **1,566 µs** | SPEC §11 阶段一「不卡死」✓ |
+
+> **如实归因（两个真 bug 是在做超长行验收时被逼出来的）**
+>
+> 1. **`next_char` 是 O(n²)**（`crates/text/src/width.rs`）。旧实现对 `bytes[pos..]`
+>    **整段**调 `std::str::from_utf8` 取最长合法前缀，于是每解一个字符就重扫剩余全部
+>    字节 —— 64 KiB 的单行窗口实测 **70,915 µs**（`decode_lossy`）。也就是说
+>    **R7 之前「单行 100 MB」真的会卡 51 ms**，只是 R1–R6 没有任何测试碰到这种形状。
+>    改成「按首字节 + 第二字节的约束表定长，只校验那 ≤ 4 字节」后降到 **602 µs**（118×），
+>    且 300 组随机字节与 `String::from_utf8_lossy` 逐串对拍仍然完全一致
+>    （`lossy_decoding_matches_std_for_random_bytes`，包括 `error_len` 的 1/2/3 三种分支）。
+> 2. **状态栏容量估算偏小 4 倍**（`status_capacity_units`）。R6 的 `usable/(字号×1.3)`
+>    对 998 px/200% 算出 **26** 码元，而真实字体量出 71 码元 = 998 px（14.06 px/码元）。
+>    加了第八段 `[结构]` 之后它被提前截成 `[…` —— 第一次截图里 NFR-3.4 直接失守。
+>    重新标定成 `font_px × 0.49`（由实测量反解，`measure_gdi_reference_widths` 钉住
+>    998/891 两个锚点）。同时 `describe_segment` 在语言为「纯文本」时省掉那一段：
+>    它既与末段档位同名易混，又是实测 998 px 里压垮骆驼的 4 个字符（去掉后 891 px）。
+
+### 新增
 - **R5：滚动、跳转到行、跳转到末尾 —— 能真正浏览 1 GiB 文件（SPEC §2.1 FR-1.1 / §7.2 / §3.1 NFR-1.6）**
   - **滚动**：`WM_MOUSEWHEEL`（每格 3 行）、`WM_VSCROLL`（滚动条）、`VK_UP/DOWN/PAGEUP/PAGEDOWN/HOME/END`、
     `Ctrl+Home/End`。窗口过程只把请求投进邮箱（`ScrollOp`），真正的读取与重排由主线程在

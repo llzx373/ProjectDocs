@@ -79,12 +79,39 @@ pub struct TextView {
     /// 都必须用**同一个**编码，否则同一个文件在不同滚动位置会被按不同方式解码。
     /// 它由打开路径（`load_first_screen` 之前）设定一次，之后只读。
     encoding: crate::encoding::Encoding,
+    /// **R7**：这一屏有没有超长行（SPEC §8.3 → §8.2 的「纯文本」档触发器）。
+    ///
+    /// 它是**排版顺带产出的观察**，不是扫全文算出来的：
+    ///
+    /// ```text
+    /// long_lines = (窗口里的某一行 is_long)          ← 排版时逐字符走一遍就知道了
+    ///            || !probe_line_start(落点)          ← 落点所在的那一行可能比窗口还长
+    /// ```
+    ///
+    /// 两个来源缺一不可：排版看得到窗口内**完整**的行，但窗口的第一行是被
+    /// `locate_view` 对齐掉的半截；探针专门补那半截（见 `longline` 模块文档）。
+    /// 代价是「窗口第一行」被保守对待（8 KiB 内没有行尾就算超长），
+    /// 而收益是**多读 8 KiB 而不是多扫一行**（一行可以是 100 MB）。
+    long_lines: bool,
 }
 
 impl TextView {
     /// 空视图（打开失败或还没加载时用）。
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// **R7**：这一屏有没有超长行（SPEC §8.3）。
+    ///
+    /// 语义是「**我排过的这一屏**里有没有」，不是「整个文件里有没有」——
+    /// 后者要扫全文，与「打开 O(1)」冲突（见模块文档）。
+    ///
+    /// `Tier::decide` 的第三个参数就是它。这也解释了「打开时定档」与「滚动到
+    /// 别处才发现超长行」为什么不矛盾：**档位是打开那一刻的事实决定的预算**，
+    /// 而 SPEC §8.3 要求的是**渲染某一行时**的行为，那一条由
+    /// `RenderedLine::is_long` 按行保证。
+    pub fn long_lines(&self) -> bool {
+        self.long_lines
     }
 
     /// 已排版的行。
@@ -172,7 +199,6 @@ impl TextView {
         let bytes = doc.read_range(offset, want).map_err(|e| e.to_string())?;
         self.bytes_read = bytes.len() as u32;
         self.more_follows = offset + u64::from(self.bytes_read) < doc.len();
-        // 找第一条**完整**行尾：CRLF 要整体跳过。
         let mut i = 0usize;
         let mut skip = bytes.len() as u32;
         while i < bytes.len() {
@@ -190,8 +216,19 @@ impl TextView {
             }
         }
         self.layout_from_at(offset, line, skip, &bytes, rows, max_columns);
-        // 对齐丢掉的是 `line` 那一行的后半截；`layout_from_at` 已经把行号从 `line + 1` 排起，
-        // 所以这里把 `top_line` 补成实际的第一行 —— 由 `layout_from_at` 负责，见它的文档。
+        // ── R7：落点所在的那一行可能是超长行（见 `TextView::long_lines`）──────
+        //
+        // `skip` 就是「这个窗口的第一行被丢掉的那半截」的长度。若它非零，那一行的
+        // 行首在 `offset` **之前**，排版永远看不到它 —— 一条 100 MB 的行会在
+        // 160 列处被截断，`chars_seen` 只有 160，看起来像一行普通短行。
+        //
+        // 探针只读 ≤ 8 KiB（`longline::PROBE_BYTES`），落在 `SCROLL_READ_BYTES`
+        // 的预算之内，因此「每帧读取量 ≤ 128 KiB」这条断言不受影响
+        // （`benches/scroll` 的硬 assert 仍在守着这一点）。
+        if skip > 0 {
+            let long = !crate::longline::probe_line_start(doc, offset);
+            self.long_lines |= long;
+        }
         Ok(self.bytes_read)
     }
 
@@ -301,6 +338,9 @@ impl TextView {
         self.rows.clear();
         self.top_line = first_line;
         self.scanned_lines = 0;
+        // R7：每次重新排版都重置观察 —— 「这一屏」指的是**这一次**排出来的行，
+        // 而不是「这个视图历史上排过的所有行」。
+        self.long_lines = false;
 
         // ── R6：非 UTF-8 先解码这个窗口 ────────────────────────────────
         //
@@ -350,6 +390,9 @@ impl TextView {
                 r.line_no = self.top_line + i as u64;
             }
         }
+        // R7：把「这一屏有没有超长行」收敛成一个布尔值。`apply()` 在 `layout_line`
+        // 里已经按行打过标记，这里只是把它们聚起来（`RenderedLine` 才是判定点）。
+        self.long_lines |= crate::longline::any_long(&self.rows);
     }
 
     /// **R6**：把一段非 UTF-8 字节解码成 UTF-8，再按行排版。
@@ -399,6 +442,8 @@ impl TextView {
                 r.line_no = self.top_line + i as u64;
             }
         }
+        // R7：解码路径同样要聚合（非 UTF-8 文件里的超长行一样要保护）。
+        self.long_lines |= crate::longline::any_long(&self.rows);
     }
 }
 

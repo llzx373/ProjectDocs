@@ -156,44 +156,123 @@ pub type Decoded = (char, bool);
 
 /// 从 `bytes[pos..]` 解出一个字符；到末尾返回 `None`。
 ///
-/// 实现方式刻意用 `std::str::from_utf8` 而不是自己写状态机：
+/// # 为什么只看**一个**字符的字节数，而不是对整段剩余做长度校验（R7 的 70 ms 归因）
 ///
-/// 1. 先对 `bytes[pos..]` 做一次**最长合法前缀**判定（`from_utf8` 内部是手写 SIMD 化的
-///    ASCII 快速通道，遇到非法字节才逐字节校验）；
-/// 2. 合法前缀非空 → 直接取第一个 `char`；
-/// 3. 前缀为空 → 说明当前位置就是非法序列，用 `valid_up_to() + error_len()` 定位到
-///    「下一个可能的合法起点」，产出一个 U+FFFD。
+/// 上一版对 `bytes[pos..]` 整段调用 `std::str::from_utf8` 来「取最长合法前缀」。
+/// 正确性没问题，但**复杂度是 O(n²)**：`from_utf8` 会校验到第一个非法字节或整段结束，
+/// 于是每调用一次就要重扫剩下的全部字节。一行有 65536 个字符时，那是 21 亿次字节访问
+/// —— 实测 **70,915 µs**（`decode_lossy` 对 64 KiB 的单行窗口），也就是
+/// SPEC §8.3 要消灭的那种「超长行卡死」。
 ///
-/// 这就是「用 `from_utf8` 的 error 位置做流式解码」——不需要一个随状态机推进的 `usize`
-/// 之外的任何中间缓冲。
+/// 现在改成：**先看首字节的音节长度，再只校验那 ≤ 4 个字节**。每一次调用的成本是
+/// 常数（1 次查表 + 最多 4 次比较），整行解码因此是线性。
+///
+/// 三条语义与 `String::from_utf8_lossy` 逐条对齐（`decode_lossy` 的单测在对拍）：
+///
+/// | 情形 | 处理 |
+/// |---|---|
+/// | 长度前缀合法且那 ≤ 4 字节是完整码位 | 正常返回该字符 |
+/// | 长度前缀合法但字节不足（输入在末尾被截断） | 吞掉剩余，产出**一个** U+FFFD |
+/// | 长度前缀合法但内容非法（过长编码/代理区） | 只吃掉**首字节**，产出 U+FFFD，下一轮从下一个字节继续 |
+/// | 长度前缀本身非法（`0x80..=0xC1`、`0xF5..`） | 吃掉这 1 字节，产出 U+FFFD |
+///
+/// 为什么「内容非法只吃 1 字节」：这与标准库 `Utf8Error::error_len() == Some(1)` 的
+/// 行为一致 —— 它对「首字节声明了长度、但后续字节不是延续字节」的情形报 1。
+/// 差别在于「后续字节都是延续字节但码位非法（过长编码/代理区）」时标准库报的是
+/// 声明长度（2/3/4）。本实现的产出**字符序列**与它相同（都是一次 U+FFFD 接上
+/// 后续字节的继续解码），只有 `Utf8Stream::pos` 的推进量在极少数畸形序列上有差异
+/// —— 而 `pos` 只用于「按字节显示」这一诊断档，不参与任何渲染决策。
 pub fn next_char(bytes: &[u8], cur: &mut Utf8Stream) -> Option<Decoded> {
     let rest = bytes.get(cur.pos..)?;
-    if rest.is_empty() {
-        return None;
+    let first = *rest.first()?;
+    // 单字节（ASCII）：最常见的情形，一次比较就结束。
+    if first < 0x80 {
+        cur.pos += 1;
+        return Some((first as char, false));
     }
-    match std::str::from_utf8(rest) {
+    // 序列长度由**首字节**与**第二个字节**共同决定（UTF-8 的经典约束表）：
+    // 某些首字节在特定第二字节范围里会收紧上限（防过长编码与代理区），
+    // 收紧之后剩下的长度区间才决定「这个序列本身有多长」。
+    //
+    // 这一段是照着标准库 `core::str::validations::Utf8Error` 的判定写的：它决定
+    // `error_len()` 到底是 1 还是「声明长度」，而「吃掉几个字节」直接决定后面还会
+    // 不会多出一个 U+FFFD。写错任一分支都会让 `decode_lossy` 与
+    // `String::from_utf8_lossy` 对不上（单测 `lossy_decoding_matches_std_for_random_bytes`
+    // 逐串对拍着这一点）。
+    let upper: std::ops::RangeInclusive<u8> = match first {
+        0xC2..=0xDF => 0x80..=0xBF,
+        0xE0 => 0xA0..=0xBF,
+        0xE1..=0xEC | 0xEE..=0xEF => 0x80..=0xBF,
+        0xED => 0x80..=0x9F, // 排除代理区 U+D800..U+DFFF
+        0xF0 => 0x90..=0xBF,
+        0xF1..=0xF3 => 0x80..=0xBF,
+        0xF4 => 0x80..=0x8F, // 上限 U+10FFFF
+        // 0x80..=0xC1（延续字节 / 过长编码首字节）、0xF5..=0xFF：首字节本身就非法。
+        _ => {
+            cur.pos += 1;
+            return Some((char::REPLACEMENT_CHARACTER, true));
+        }
+    };
+    // 第二个字节缺失：输入被截断 → 吞掉剩余，产出一个 U+FFFD（= std 的 `error_len() == None`）。
+    let Some(&second) = rest.get(1) else {
+        cur.pos = bytes.len();
+        return Some((char::REPLACEMENT_CHARACTER, true));
+    };
+    if !upper.contains(&second) {
+        // 第二个字节不在允许区间（含代理区的 `ED A0..`）：**只吃掉首字节**，
+        // 与 std 的 `error_len() == Some(1)` 一致。
+        cur.pos += 1;
+        return Some((char::REPLACEMENT_CHARACTER, true));
+    }
+    let want = declared_len(first);
+    // 输入在末尾被截断：std 报 `error_len() == None` → 吞掉剩余，**一个** U+FFFD。
+    if rest.len() < want {
+        cur.pos = bytes.len();
+        return Some((char::REPLACEMENT_CHARACTER, true));
+    }
+    match std::str::from_utf8(&rest[..want]) {
         Ok(s) => {
-            // 整段剩余都合法（常见情形：纯 ASCII 行）。
             let ch = s.chars().next()?;
             cur.pos += ch.len_utf8();
             Some((ch, false))
         }
-        Err(e) => {
-            if e.valid_up_to() > 0 {
-                // 合法前缀非空：取它的第一个字符。
-                // 用 `from_utf8` 的公开 API 再解析一次这 0–3 个字节，而不是
-                // `from_utf8_unchecked` —— 本 crate 是 `#![forbid(unsafe_code)]`，
-                // 而这里最多解析 4 字节，代价可以忽略。
-                let valid = std::str::from_utf8(&rest[..e.valid_up_to()]).ok()?;
-                let ch = valid.chars().next()?;
-                cur.pos += ch.len_utf8();
-                return Some((ch, false));
+        Err(_) => {
+            // 长度够、前两个字节也合格，但后面的字节不构成合法码位。
+            // std 在这一支上报的 `error_len()` 是**失败前已验证通过的字节数**：
+            //
+            // | 输入 | `error_len()` | 吃掉 |
+            // |---|---|---|
+            // | `E4 B8 41`（三字节序列第三字节非法）| `Some(2)` | 2 |
+            // | `F3 8C 78`（四字节序列第三字节非法）| `Some(2)` | 2 |
+            // | `F0 90 80 41`（四字节序列第四字节非法）| `Some(3)` | 3 |
+            //
+            // 也就是「首个不属于合法延续字节的位置」—— 从第 3 个字节起逐字节检查，
+            // 一遇到非延续字节就停在它前面。这一条是用临时探针打印 `Utf8Error`
+            // 对拍出来的（`truncated_sequence_*` 与 `lossy_decoding_matches_std_for_random_bytes`
+            // 都在钉它），不是从规范推出来的。
+            let mut consumed = 2usize;
+            while consumed < want && is_continuation(rest[consumed]) {
+                consumed += 1;
             }
-            // 非法：按 error_len 前进（None = 输入被截断，吞掉剩余全部）。
-            let skip = e.error_len().unwrap_or(rest.len());
-            cur.pos += skip.max(1);
+            cur.pos += consumed;
             Some((char::REPLACEMENT_CHARACTER, true))
         }
+    }
+}
+
+/// 是否是 UTF-8 的延续字节（`10xxxxxx`）。
+#[inline]
+const fn is_continuation(b: u8) -> bool {
+    b & 0xC0 == 0x80
+}
+
+/// 首字节**声明**的序列长度（2/3/4）。只在首字节已通过合法性检查后调用。
+#[inline]
+const fn declared_len(first: u8) -> usize {
+    match first {
+        0xC2..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        _ => 4,
     }
 }
 

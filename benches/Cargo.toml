@@ -38,9 +38,16 @@ path = "src/bin/bw.rs"
 name = "scroll"
 path = "src/bin/scroll.rs"
 
+# `tier`：降级档位决策 + 超长行保护的成本 —— R7 的验收（SPEC §8.2 / §8.3 / §11）。
+# 普通模式报档位与首屏；`--longline` 额外报「跳进长行 / PageDown」的一帧。
+[[bin]]
+name = "tier"
+path = "src/bin/tier.rs"
+
 [dependencies]
 projectdocs-core.workspace = true
 projectdocs-text.workspace = true
 # 基准要能指定线程数（SPEC §7.3 的加速比表就是这么测出来的）。
 rayon.workspace = true
+
 

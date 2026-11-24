@@ -14,9 +14,26 @@
 
 ## 当前状态
 
-**R5 已落地：滚动、跳转到行、跳转到末尾 —— 能真正浏览 1 GiB 文件**。
-首屏只能看 12 行；R5 让它变成可滚动、可跳转的浏览器，且**滚动帧 150 µs**
-（目标 ≤ 8 ms），**每帧只读 128 KiB**、与文件大小无关。
+**R7 已落地：超长行保护与四档降级 —— 状态栏明示档位，100 MB 的单行也不卡死**。
+
+| 指标 | 结果 | 判据 |
+|---|---:|---|
+| 1 GiB（`s1g.bin`）档位 | **结构** | SPEC §8.2：≥ 200 MB ✓ |
+| 8 MiB（`s8m.bin`）档位 | **完整** | < 20 MB 且 < 30 万行 ✓ |
+| 档位判定耗时 | **0 µs** | 纯函数，不读文件 ✓ |
+| 单行 200 万字符：打开+首屏 | **1,459 µs** | < 50 ms ✓ |
+| 同上：跳进长行 / PageDown | **125 / 124 µs**（各 128 KiB） | < 50 ms 且与行长无关 ✓ |
+| 单行 100 MB：打开+首屏 | **1,566 µs** | SPEC §11 阶段一 ✓ |
+
+> **两个真 bug 是在做超长行验收时被逼出来的**（详见 [CHANGELOG](CHANGELOG.md)）：
+> ① `next_char` 是对剩余字节整段调 `from_utf8` 的 **O(n²)** 实现，64 KiB 单行窗口要
+> **70.9 ms** —— 也就是说「单行 100 MB 不卡死」在 R7 之前其实**不成立**，只是没有测试
+> 碰过这种形状；改成定长校验后 **602 µs**（118×），并与标准库 300 组随机字节逐串对拍。
+> ② 状态栏容量估算偏小 4 倍（`26` vs 实测 `71` 码元），加了第八段档位之后被截成 `[…`，
+> NFR-3.4 直接失守 —— 重新标定并让「纯文本」语言段不再重复出现在末段。
+
+R5 的结论保持不变：**能真正浏览 1 GiB 文件**，**滚动帧 150 µs**（目标 ≤ 8 ms），
+**每帧只读 128 KiB**、与文件大小无关。
 
 | 指标 | 1 GiB | 8 MiB | 目标 |
 |---|---:|---:|---|
@@ -71,12 +88,19 @@ R4 的索引结论保持不变（它是 R5 的前提）：1 GiB 全索引 **226 
 
 | 截图 | 验证什么 |
 |---|---|
-| [r5-mid-5m.png](research/gui-mode/data/shots/r5-mid-5m.png) | 1 GiB 跳到**第 5,000,000 行**：行号槽 `5000000`–`5000011`，状态栏 `共 8,947,849 行 · 行 5,000,000` |
-| [r5-end.png](research/gui-mode/data/shots/r5-end.png) | `Ctrl+End` 跳到**末尾**：行号 `8947834`–`8947845`，状态栏 `行 8,947,834`（28 行视口，最后一行 8,947,849 在屏幕下沿） |
-| [r4-index-done.png](research/gui-mode/data/shots/r4-index-done.png) | 1 GiB 文件，状态栏 `共 8,947,840 行`（索引完成后回填） |
-| [r4-statusbar-zoom.png](research/gui-mode/data/shots/r4-statusbar-zoom.png) | 状态栏放大：`s1g.bin — 1,073,741,824 字节 · 共 8,947,840 行 · T1 48 ms` |
-| [r3-1gib-first-screen.png](research/gui-mode/data/shots/r3-1gib-first-screen.png) | 1 GiB 首屏（R3） |
-| [r3-cjk-width.png](research/gui-mode/data/shots/r3-cjk-width.png) | CJK 宽度 / Tab / emoji / 长行裁剪（R3） |
+| [r7-s1g-structural.png](research/gui-mode/data/shots/r7-s1g-structural.png) | 1 GiB → 状态栏 `[结构]`（`s1g.bin — 1,073,741,824 字节 · UTF-8 · LF · 8,947,849行 · 行 1 · **结构**`）|
+| [r7-s8m-full.png](research/gui-mode/data/shots/r7-s8m-full.png) | 8 MiB → 状态栏 `[完整]` |
+| [r7-longline-2m.png](research/gui-mode/data/shots/r7-longline-2m.png) | 单行 **200 万字符**：第 4 行被截断在视口右缘、不卡死、状态栏 `[纯文本]` |
+| [r7-longline-truncated.png](research/gui-mode/data/shots/r7-longline-truncated.png) | 单行 **100 MB**：1 行 × 40 万列被截断，仍能画出首屏 |
+| [r5-mid-5m.png](research/gui-mode/data/shots/r5-mid-5m.png) | 1 GiB 跳到**第 5,000,000 行**：行号槽 `5000000`–`5000011` |
+| [r5-end.png](research/gui-mode/data/shots/r5-end.png) | `Ctrl+End` 跳到**末尾**：行号 `8947834`–`8947845` |
+| [r4-index-done.png](research/gui-mode/data/shots/r4-index-done.png) | 1 GiB 文件，索引完成后回填 `共 8,947,840 行` |
+| [r3-cjk-width.png](research/gui-mode/data/shots/r3-cjk-width.png) | CJK 宽度 / Tab / emoji / 长行裁剪 |
+
+> R7 的截图用 [shot-window.ps1](research/gui-mode/shot-window.ps1)（只截编辑器**窗口矩形**）。
+> 截整屏的 `shot.ps1` 这几次被别的窗口抢了前台，状态栏被盖住 —— 同一个缺陷也让
+> 「状态栏文字画了但没截到」看起来像 bug（`PDC_DEBUG_VIEW=1` 报 `status_units=64
+> status_w=901px`，说明字是画了的，只是那次合成还没落屏）。
 
 R3 的实测（保留作对照）：8 MiB 首屏布局 128 µs、1 GiB 150 µs —— 文件大 128 倍，
 布局只多 1.2 倍，因为两者都只读 64 KiB。
@@ -159,6 +183,11 @@ cargo run --release -p projectdocs-benches --bin scroll -- --path benchdata/s8m.
 
 # R5：跳到最后一行
 cargo run --release -p projectdocs-benches --bin scroll -- --path benchdata/s1g.bin --jump-end
+
+# R7：档位决策与超长行保护（SPEC §8.2 / §8.3）
+cargo run --release -p projectdocs-benches --bin tier -- --path benchdata/s1g.bin   # → structural
+cargo run --release -p projectdocs-benches --bin tier -- --path benchdata/s8m.bin   # → full
+cargo run --release -p projectdocs-benches --bin tier -- --path benchdata/longline2m.txt --longline
 ```
 
 `scroll` 的输出里 **`bytes_read_per_frame_p50` 是「滚动不读全文」的唯一直接证据**：
@@ -166,6 +195,10 @@ cargo run --release -p projectdocs-benches --bin scroll -- --path benchdata/s1g.
 任何一帧超过 128 KiB 就直接失败，而不是只把数字印出来让人扫一眼。
 
 `editor --no-index` 不建索引（给基准与「只想看文字」的场景）。
+
+`editor --tier <full|viewport|structural|plain>` 手动指定降级档位（SPEC §8.2：用户可手动切换，
+这是**唯一**能把档位定到自动判定之外的途径）。自动判定在打开时一次性完成、之后永不改变 ——
+状态栏末段就是它（`[完整]` / `[视口]` / `[结构]` / `[纯文本]`）。
 
 **R5 的隐藏选项**（截图验收用，不进 `--help`）：`--goto-line <N>`（等价于按 `Ctrl+G`
 输入 N 回车）与 `--goto-end`（等价于 `Ctrl+End`）。两者走的都是真实路径 ——
@@ -339,10 +372,10 @@ ProjectDocs/
 ├── .hidden/cargo-config.toml  # 受限网络下的 cargo 代理示例
 ├── crates/
 │   ├── core/               # projectdocs-core：分段映射 / 片段树 / Document / 偏移类型 / 启动追踪
-│   ├── text/               # projectdocs-text：行切分（memchr）/ 字宽表 / Tab / UTF-8 流式解码 / 行布局 / 首屏视图
+│   ├── text/               # projectdocs-text：行切分（memchr）/ 字宽表 / Tab / UTF-8 流式解码 / 行布局 / 首屏视图 / 四档降级（tier）/ 超长行（longline）
 │   ├── platform/           # projectdocs-platform：原生 Win32 最小封装（非 Windows 为存根）
 │   └── shell/              # projectdocs-shell：bin `editor`，GDI 渲染（ExtTextOutW 逐行）
-└── benches/                # projectdocs-benches：[[bin]] gen / open / probe / startup / bw / scroll
+└── benches/                # projectdocs-benches：[[bin]] gen / open / probe / startup / bw / scroll / tier
 ```
 
 依赖方向：`core ← text ← shell`、`core ← text ← benches`、`core ← platform ← shell`。

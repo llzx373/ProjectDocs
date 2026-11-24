@@ -49,6 +49,8 @@ pub mod eol;
 pub mod lang;
 pub mod layout;
 pub mod lines;
+pub mod longline;
+pub mod tier;
 pub mod view;
 pub mod width;
 
@@ -61,6 +63,8 @@ pub use eol::{detect as detect_eol, Detected as DetectedEol, Eol};
 pub use lang::{detect as detect_lang, Detected as DetectedLang, Lang, Source as LangSource};
 pub use layout::{layout_line, LayoutStats, RenderedLine, DEFAULT_MAX_COLUMNS};
 pub use lines::{count_lines, for_each_line, nth_line, LineBlockScanner, LineFn, ScanState};
+pub use longline::{probe_line_start, LONG_LINE_CHARS, PROBE_BYTES as LONG_LINE_PROBE_BYTES};
+pub use tier::{Tier, FULL_MAX_BYTES, FULL_MAX_LINES, STRUCTURAL_MIN_LINES, VIEWPORT_MAX_BYTES};
 pub use view::{
     visible_rows, RenderedRow, TextView, FIRST_SCREEN_READ_BYTES, SCROLL_MARGIN, SCROLL_READ_BYTES,
 };

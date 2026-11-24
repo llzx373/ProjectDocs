@@ -130,12 +130,16 @@ impl Layer {
 pub struct OpenResult {
     /// 一遍打开的报告（字节数 / 首屏 / 三段耗时）。
     pub report: open::OpenReport,
-    /// 状态栏用的档位名（SPEC §8.2 的四档；R3 只按大小判，高亮是 R5 的事）。
+    /// **R7**：本次打开的降级档位（SPEC §8.2 的四档）。
     ///
-    /// R3 的状态栏把「档位」换成了「行 N」（见 `view::status_text`），所以这个字段
-    /// 现在**只被 `--startuptime` 报告使用**，不再进状态栏。保留它是因为
-    /// 「打开时一次性决定档位、永不反悔」是 SPEC §8.2 的硬约束，R5 要靠它。
-    pub tier: &'static str,
+    /// 它在 [`open_file_indexed`] 里**一次性决定**，此后只读 —— 这就是 SPEC §8.2
+    /// 「构造时决策，永不反悔」的落地位置。唯一的写入点是那里的一行
+    /// `tier: tier_for_open(...)`，没有任何路径会在运行期改它（`OpenResult` 一旦
+    /// 建成就不再被重建）。
+    ///
+    /// 状态栏显示 `[结构]` 这类字样（[`Tier::status_segment`]）；
+    /// `--startuptime` 报告与 `benches/tier` 用的是 [`Tier::ascii`]。
+    pub tier: projectdocs_text::Tier,
     /// 文件短名（状态栏只用文件名，不显示完整路径）。
     pub file_name: String,
     /// 打开失败时的说明；`None` 表示成功。
@@ -181,7 +185,7 @@ impl OpenResult {
                 first_screen_us: 0,
                 total_us: 0,
             },
-            tier: "—",
+            tier: projectdocs_text::Tier::Plain,
             file_name,
             error: Some(error),
             view: TextView::new(),
@@ -209,7 +213,7 @@ pub fn open_file(
     visible_rows: usize,
     trace: &mut StartupTrace,
 ) -> OpenResult {
-    open_file_indexed(path, readonly, visible_rows, true, trace)
+    open_file_indexed(path, readonly, visible_rows, true, None, trace)
 }
 
 /// [`open_file`] 的完整版本：`index_enabled == false` 时等价于 `--no-index`。
@@ -217,11 +221,14 @@ pub fn open_file(
 /// 索引初始化放在**首屏布局之后、返回之前**：它只读侧车头（≤ 56 字节 + 锚点）
 /// 与首 1 MiB，命中就立刻有行数；未命中则起后台线程，**立即返回**。
 /// 两者都不阻塞首帧（NFR-2.4）。
+///
+/// `manual_tier` 是 `--tier` 的手动值（`None` = 让 [`Tier::decide`] 自动判）。
 pub fn open_file_indexed(
     path: &str,
     readonly: bool,
     visible_rows: usize,
     index_enabled: bool,
+    manual_tier: Option<projectdocs_text::Tier>,
     trace: &mut StartupTrace,
 ) -> OpenResult {
     let file_name = std::path::Path::new(path)
@@ -275,7 +282,16 @@ pub fn open_file_indexed(
     };
 
     OpenResult {
-        tier: decide_tier(report.file_bytes),
+        // ── R7：档位在这里**一次性决定**（SPEC §8.2「构造时决策，永不反悔」）──
+        //
+        // 三个事实都是**已经知道**的，不需要为了定档去读任何额外字节：
+        //   · 字节数    —— `Document::len()`（stat 之后就有了）
+        //   · 总行数    —— 索引（侧车命中 = 精确；后台未完成 = `None`，不判行数）
+        //   · 超长行    —— 首屏排版顺带看到的（`view.long_lines()`），不扫全文
+        //
+        // 手动值（`--tier`）在这里覆盖自动判定。之后没有任何路径能改它：
+        // `OpenResult` 建好就不再重建，`Tier` 也不是可变字段。
+        tier: tier_for_open(report.file_bytes, &index, view.long_lines(), manual_tier),
         report,
         file_name,
         error,
@@ -295,18 +311,71 @@ pub fn open_file_indexed(
 /// SPEC §8.3），绘制时再按真实宽度决定画多少列。两层都不依赖文件大小。
 const LAYOUT_MAX_COLUMNS: u32 = 400;
 
+/// **R7**：打开时决定档位（SPEC §8.2 的唯一自动判定入口）—— 或采纳手动值。
+///
+/// # 为什么只在「已完成的索引」上采信行数
+///
+/// SPEC 的结构档触发条件里有「≥ 200 万行」这一项，而数行要扫全文。打开路径不许
+/// 扫（那是 R1 的核心主张），所以只有两种来源能给出**精确**行数：
+///
+/// | 来源 | 精确？ | 什么时候有 |
+/// |---|---|---|
+/// | 侧车 `.pdindex` 命中 | ✅ | 打开路径上（微秒级） |
+/// | 后台索引完成 | ✅ | 首帧之后（打开时**还**没有） |
+/// | `Building` / `Disabled` | ❌（只有进度百分比/估算） | —— |
+///
+/// 第一行是这条判定真正依赖的那一条：**第二次**打开一个 300 万行的小文件时，
+/// 侧车已经在磁盘上，档位立刻是结构档。第一次打开时行数还不知道，判成完整档 ——
+/// 而 SPEC §8.2 的硬约束是「打开时一次性决定、永不提升」，所以那一次就只能是完整档。
+///
+/// 这是取舍，不是缺陷，写在这里以便被质疑：
+///
+/// - 反过来的做法（打开时先数行再定档）会让打开成本变成 O(文件大小)，
+///   直接推翻本项目唯一的卖点；
+/// - 而「行数在语义上影响档位」这件事对**字节数已经很大**的文件不起作用
+///   （≥ 200 MB 早就进结构档了），只影响「小文件但极多行」这种窄情形；
+/// - 那种窄情形在第二次打开时就被侧车修正了，且**永远不会自动降低已定的档位**
+///   （下一次打开是一次新的决策，不是对上一次的提升）。
+fn tier_for_open(
+    file_bytes: u64,
+    index: &IndexState,
+    long_lines: bool,
+    manual: Option<projectdocs_text::Tier>,
+) -> projectdocs_text::Tier {
+    use projectdocs_text::Tier;
+    if let Some(tier) = manual {
+        return Tier::from_manual(tier);
+    }
+    // 只有**精确**行数才参与判定：`Building` 的 `total_lines()` 是 `None`
+    // （进度百分比不是行数），`Disabled` 也是 `None`。
+    let total_lines = match index {
+        IndexState::Ready(idx) => idx.total_lines(),
+        IndexState::Building(_) | IndexState::Disabled => None,
+    };
+    Tier::decide(file_bytes, total_lines, long_lines)
+}
+
 /// 按 SPEC §8.2 在打开时一次性决定初始档位（构造时决策，永不反悔）。
 ///
-/// R2 只用到「档位」这个**显示**值；决定高亮行为的逻辑是 R5。
+/// **R7 起生产路径用 [`tier_for_open`]**：那个函数多了「总行数」与「超长行」两个
+/// 输入，以及手动覆盖。本函数保留为**只按字节数判**的那条口径的可执行说明 ——
+/// SPEC §8.2 的三条字节边界（20 MB / 200 MB）在它身上最直观，
+/// 单测 `tier_thresholds_follow_spec_8_2` 也在钉它。它与 [`tier_for_open`]
+/// 在「行数未知、无超长行、无手动值」时**结果完全相同**
+/// （`legacy_decide_tier_agrees_with_tier_for_open` 断言这一条）。
+///
+/// `#[cfg(test)]`：R7 之后生产路径只走 [`tier_for_open`]；留着它是因为
+/// 「只按字节数判」这条口径值得有一份可执行的对照，而不是只在注释里。
+#[cfg(test)]
+#[cfg(test)]
 pub fn decide_tier(bytes: u64) -> &'static str {
-    const MB20: u64 = 20 * 1024 * 1024;
-    const MB200: u64 = 200 * 1024 * 1024;
-    if bytes < MB20 {
-        "完整"
-    } else if bytes < MB200 {
-        "视口"
-    } else {
-        "结构"
+    use projectdocs_text::Tier;
+    match Tier::decide(bytes, None, false) {
+        Tier::Full => "完整",
+        // 20–200 MB 且有精确行数时会落到视口；这里不带行数，只可能落完整/视口/结构。
+        Tier::Viewport => "视口",
+        Tier::Structural => "结构",
+        Tier::Plain => "纯文本",
     }
 }
 
@@ -469,12 +538,22 @@ impl PromptState {
     }
 }
 
-/// 状态栏的静态部分：文件名 / 字节数 / T1。行数段每次刷新时重拼。
+/// 状态栏的静态部分：文件名 / 字节数 / 档位。行数段每次刷新时重拼。
+///
+/// # R7：`t1_ms` 换成了 `tier`
+///
+/// R2–R6 的末段是 `T1 <x> ms`，R7 换成了降级档位（`[结构]`）。三条依据写在
+/// [`view::render_status_full`] 的文档里，要点是：T1 是开发期口径（正规出口是
+/// `--startuptime`），档位是 SPEC FR-4.5 / NFR-3.4 点名要**用户可见**的信息，
+/// 而且 `[结构]` 比 `T1 48 ms` 还短 4 个码元 —— 所以这一换让状态栏更省地方。
 #[derive(Debug, Clone, Default)]
 struct StatusParts {
     file_name: String,
     bytes: u64,
-    t1_ms: u64,
+    /// **R7**：当前降级档位的显示段（`[完整]` / `[视口]` / `[结构]` / `[纯文本]`）。
+    ///
+    /// `None` = 还不知道（还没打开 / 打开失败）—— 此时整段省略，而不是显示 `[]`。
+    tier: Option<String>,
     /// **R6**：编码 · 换行 · 语言 三段合一（`None` = 还没识别出来）。
     describe: Option<String>,
     /// **R6**：`[只读]` / `[疑似二进制]` / `[落盘模式]` 这些可独立出现的标记。
@@ -492,6 +571,7 @@ impl StatusParts {
     /// 两个段是**独立**的（见 `view::render_status` 的注释）：
     /// 「共 N 行」由索引给，「行 M」由视口给。滚动只影响后者，索引完成只影响前件。
     /// **R6** 又加了「本文件是什么」那一段与若干标记，同样各占独立槽位。
+    /// **R7** 的档位段也是独立槽位（它只在打开时设一次，之后**从不变化**）。
     fn render_with_position(&self, lines: Option<&str>, position: Option<&str>) -> Vec<u16> {
         let flags: Vec<&str> = self.flags.iter().map(String::as_str).collect();
         view::render_status_fitted(
@@ -501,7 +581,7 @@ impl StatusParts {
             position,
             self.describe.as_deref(),
             &flags,
-            self.t1_ms,
+            self.tier.as_deref(),
             self.max_units,
         )
     }
@@ -592,6 +672,7 @@ pub fn run_window(
     layer: Layer,
     readonly: bool,
     index_enabled: bool,
+    manual_tier: Option<projectdocs_text::Tier>,
     path: &str,
     trace: &mut StartupTrace,
 ) -> Result<WindowRun, String> {
@@ -654,7 +735,7 @@ pub fn run_window(
         Layer::Eager => {
             // SPEC §6.1 步骤 1–6：映射 + 片段树 + 首屏 64 KiB + R3 的行切分与布局，
             // 全部在窗口可见之前完成 —— 所以窗口出现时第一帧就已经有内容。
-            let r = open_file_indexed(path, readonly, rows, index_enabled, trace);
+            let r = open_file_indexed(path, readonly, rows, index_enabled, manual_tier, trace);
             set_content(&r, t1_hint_ms());
             // ── ⑤ ShowWindow ──────────────────────────────────────────
             projectdocs_platform::show(hwnd);
@@ -665,15 +746,16 @@ pub fn run_window(
             // ── ⑤ ShowWindow（先显示，此时还不知道文件是什么）──────────
             // 装一个明确的「正在读取」状态：Show 会**同步**派发一次 WM_PAINT，
             // 若状态为空就成了一次空帧。
+            // R7：还不知道档位（文件还没读）→ 末段省略，而不是显示 `[]`。
             set_message(
-                view::status_text("正在读取…", 0, None, t1_hint_ms()),
+                view::status_text("正在读取…", 0, None, None),
                 view::to_wide("正在打开…"),
             );
             projectdocs_platform::show(hwnd);
             trace.mark(TRACE_WINDOW_SHOWN);
 
             // ── ④ 映射 + 建 Document（在可见之后）──────────────────────
-            let r = open_file_indexed(path, readonly, rows, index_enabled, trace);
+            let r = open_file_indexed(path, readonly, rows, index_enabled, manual_tier, trace);
             // 首帧在下面才发生（repaint_now），所以这里换真实内容仍然公平：
             // 两种顺序的「首帧」画的都是真实内容。
             set_content(&r, t1_hint_ms());
@@ -749,7 +831,12 @@ pub fn run_window(
 }
 
 /// 由主线程持有；状态栏只收它算出来的那一段文字。
-fn set_content(r: &OpenResult, t1_ms: u64) {
+///
+/// **R7** 起 `t1_ms` 不再参与（状态栏末段是档位）。参数保留为 `_t1_ms` 而不是删掉：
+/// [`finalize_t1`] 仍然要拿它做「首帧提交后重画一次」的时机点，而且这是
+/// `--startuptime` 之外唯一还知道 T1 的地方 —— 删掉它会让「T1 从哪来」在代码里
+/// 彻底消失，那反而更难查。
+fn set_content(r: &OpenResult, _t1_ms: u64) {
     let total_segment = status_segment(&r.index);
     let position = position_segment(0, r.view.top_line() == 0);
     // **R6**：编码 · 换行 · 语言 + 可独立出现的标记。
@@ -763,6 +850,8 @@ fn set_content(r: &OpenResult, t1_ms: u64) {
         view::to_wide(&format!("{} — 打开失败：{err}", r.file_name))
     } else {
         let flag_refs: Vec<&str> = flags.iter().map(String::as_str).collect();
+        // **R7**：末段是降级档位（`[结构]`），不是 `T1 <x> ms`。
+        let tier_segment = r.tier.status_segment();
         view::render_status_full(
             &r.file_name,
             r.report.file_bytes,
@@ -770,7 +859,7 @@ fn set_content(r: &OpenResult, t1_ms: u64) {
             Some(&position),
             describe.as_deref(),
             &flag_refs,
-            t1_ms,
+            Some(&tier_segment),
         )
     };
     let message = r
@@ -788,7 +877,8 @@ fn set_content(r: &OpenResult, t1_ms: u64) {
     let parts = StatusParts {
         file_name: r.file_name.clone(),
         bytes: r.report.file_bytes,
-        t1_ms,
+        // 打开失败时不给档位段（`[]` 没有信息量）。
+        tier: r.error.is_none().then(|| r.tier.status_segment()),
         describe,
         flags,
         max_units: 0,
@@ -1684,13 +1774,69 @@ mod tests {
     #[test]
     fn tier_thresholds_follow_spec_8_2() {
         // SPEC §8.2：< 20 MB 完整；< 200 MB 视口；≥ 200 MB 结构。
-        assert_eq!(decide_tier(0), "完整");
-        assert_eq!(decide_tier(20 * 1024 * 1024 - 1), "完整");
-        assert_eq!(decide_tier(20 * 1024 * 1024), "视口");
-        assert_eq!(decide_tier(200 * 1024 * 1024 - 1), "视口");
-        assert_eq!(decide_tier(200 * 1024 * 1024), "结构");
+        // 这里是「只按字节数判」那条口径（`decide_tier`），行数未知、无超长行。
+        use projectdocs_text::Tier;
+        assert_eq!(decide_tier(0), Tier::Full.name());
+        assert_eq!(decide_tier(20 * 1024 * 1024 - 1), Tier::Full.name());
+        assert_eq!(decide_tier(20 * 1024 * 1024), Tier::Viewport.name());
+        assert_eq!(decide_tier(200 * 1024 * 1024 - 1), Tier::Viewport.name());
+        assert_eq!(decide_tier(200 * 1024 * 1024), Tier::Structural.name());
         // 1 GiB 测试文件落到「结构」档
-        assert_eq!(decide_tier(1_073_741_824), "结构");
+        assert_eq!(decide_tier(1_073_741_824), Tier::Structural.name());
+    }
+
+    #[test]
+    fn legacy_decide_tier_agrees_with_tier_for_open() {
+        // 「只按字节数判」与「R7 的真实判定」在行数未知、无超长行时必须一致；
+        // 不一致就说明 `Tier::decide` 的三条边界被改坏了。
+        for bytes in [0u64, 1, 8 << 20, 20 << 20, 200 << 20, 1 << 30] {
+            let via_open = tier_for_open(bytes, &IndexState::Disabled, false, None);
+            assert_eq!(decide_tier(bytes), via_open.name(), "bytes={bytes}");
+        }
+    }
+
+    #[test]
+    fn tier_for_open_prefers_the_manual_value() {
+        // `--tier` 是 SPEC §8.2 唯一允许的切换方式：它压过自动判定。
+        use projectdocs_text::Tier;
+        for manual in [Tier::Full, Tier::Viewport, Tier::Structural, Tier::Plain] {
+            assert_eq!(
+                tier_for_open(1 << 30, &IndexState::Disabled, true, Some(manual)),
+                manual
+            );
+        }
+    }
+
+    #[test]
+    fn tier_for_open_uses_exact_line_counts_only() {
+        // 「≥ 200 万行」这一条只有**精确**行数才采信：小文件 + 极多行 → 结构档。
+        // `Building` / `Disabled` 给不出精确行数，只能按字节数判。
+        use projectdocs_text::Tier;
+        // 无行数（`--no-index` / 后台未完成）：3 MiB 的文件是完整档。
+        assert_eq!(
+            tier_for_open(3 << 20, &IndexState::Disabled, false, None),
+            Tier::Full
+        );
+        // 超长行把 3 MiB 的文件压到纯文本档（SPEC §8.2「超长行」那一栏）。
+        assert_eq!(
+            tier_for_open(3 << 20, &IndexState::Disabled, true, None),
+            Tier::Plain
+        );
+        // 精确行数 ≥ 200 万：即使只有 3 MiB 也是结构档（`Tier::decide` 的第①条）。
+        assert_eq!(
+            Tier::decide(3 << 20, Some(3_000_000), false),
+            Tier::Structural
+        );
+    }
+
+    #[test]
+    fn tier_for_open_keeps_structural_above_the_long_line_rule() {
+        // 结构档压过「超长行 → 纯文本」：300 MB 的文件本来就不做完整高亮。
+        use projectdocs_text::Tier;
+        assert_eq!(
+            tier_for_open(300 << 20, &IndexState::Disabled, true, None),
+            Tier::Structural
+        );
     }
 
     #[test]

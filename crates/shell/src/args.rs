@@ -54,6 +54,14 @@ pub struct ParsedArgs {
     ///
     /// 同样走真实路径（`ScrollRequest::ToEnd` → `core::last_lines`）。
     pub goto_end: bool,
+    /// **R7**：`--tier <full|viewport|structural|plain>` —— 用户手动指定降级档位。
+    ///
+    /// SPEC §8.2：「用户可手动切换，状态栏显示当前档位」。这是**唯一**允许把档位
+    /// 定到自动判定之外的途径，也是 R7 唯一会覆盖 `Tier::decide` 的东西。
+    ///
+    /// 手动值在打开时一次性生效，之后同样**永不改变** —— 手动切换不是「临时覆盖」，
+    /// 它就是这一次打开的档位。
+    pub tier: Option<projectdocs_text::Tier>,
 }
 
 /// 参数错误。
@@ -98,6 +106,7 @@ where
     let mut quit_after_first_frame = false;
     let mut goto_line = None;
     let mut goto_end = false;
+    let mut tier = None;
     let mut want_help = false;
     let mut want_version = false;
     let mut ignored: Vec<String> = Vec::new();
@@ -127,6 +136,17 @@ where
             "--quit-after-first-frame" => quit_after_first_frame = true,
             // R5 的截图验收用：等价于打开后按 Ctrl+G 输入 N 再回车。
             "--goto-end" => goto_end = true,
+            // R7：用户手动指定档位（SPEC §8.2 唯一允许的切换方式）。
+            "--tier" => {
+                let v = iter.next().ok_or(ArgError::MissingValue("--tier"))?;
+                let v = v.to_string_lossy().into_owned();
+                // 只认四个 ASCII 名：写错就报错，而不是**静默退回自动判定** ——
+                // 后者会让用户以为自己切换成功了。
+                tier = Some(
+                    projectdocs_text::Tier::parse(&v)
+                        .ok_or_else(|| ArgError::Unknown(format!("--tier {v}")))?,
+                );
+            }
             "--goto-line" => {
                 let v = iter.next().ok_or(ArgError::MissingValue("--goto-line"))?;
                 let v = v.to_string_lossy().into_owned();
@@ -176,6 +196,7 @@ where
         quit_after_first_frame,
         goto_line,
         goto_end,
+        tier,
     })
 }
 
@@ -287,5 +308,59 @@ mod tests {
         // 与其它修饰符可共存
         let got = p(&["--no-index", "--readonly", "--startuptime", "a.txt"]).unwrap();
         assert!(got.no_index && got.readonly && got.startuptime);
+    }
+
+    // ── R7：`--tier`（SPEC §8.2 的手动切换）──────────────────────────────
+
+    #[test]
+    fn tier_defaults_to_automatic() {
+        // 不给 `--tier` 时是 `None` —— 档位交给 `Tier::decide` 在打开时判。
+        assert_eq!(p(&["a.txt"]).unwrap().tier, None);
+    }
+
+    #[test]
+    fn tier_accepts_the_four_spec_names() {
+        use projectdocs_text::Tier;
+        for (arg, want) in [
+            ("full", Tier::Full),
+            ("viewport", Tier::Viewport),
+            ("structural", Tier::Structural),
+            ("plain", Tier::Plain),
+        ] {
+            let got = p(&["--tier", arg, "a.txt"]).unwrap();
+            assert_eq!(got.tier, Some(want), "arg={arg}");
+            // 文件路径仍然是位置参数，没有被 `--tier` 的取值吃掉。
+            assert_eq!(got.action, Action::Ignored(vec!["a.txt".into()]));
+        }
+    }
+
+    #[test]
+    fn tier_is_case_insensitive() {
+        use projectdocs_text::Tier;
+        assert_eq!(
+            p(&["--tier", "STRUCTURAL", "a"]).unwrap().tier,
+            Some(Tier::Structural)
+        );
+    }
+
+    #[test]
+    fn bad_tier_value_is_an_error_not_a_silent_fallback() {
+        // 写错必须报错：静默退回自动判定会让用户以为切换成功了。
+        assert_eq!(
+            p(&["--tier", "struct", "a"]).unwrap_err(),
+            ArgError::Unknown("--tier struct".into())
+        );
+        assert_eq!(
+            p(&["--tier"]).unwrap_err(),
+            ArgError::MissingValue("--tier")
+        );
+    }
+
+    #[test]
+    fn tier_can_be_combined_with_other_modifiers() {
+        use projectdocs_text::Tier;
+        let got = p(&["--tier", "plain", "--no-index", "--startuptime", "a"]).unwrap();
+        assert_eq!(got.tier, Some(Tier::Plain));
+        assert!(got.no_index && got.startuptime);
     }
 }
