@@ -371,6 +371,7 @@ R3 的实测（保留作对照）：8 MiB 首屏布局 128 µs、1 GiB 150 µs �
 | [research/phase-3/PLAN.md](research/phase-3/PLAN.md) | **阶段三（上）计划** — 已拍板决策、批次分解（开工包 / 多文档 / 文件树 / 项目搜索 / Markdown 自绘预览）、待定项与「明确不做」清单。**这是计划，不是成果** |
 | [research/phase-3/RESULTS.md](research/phase-3/RESULTS.md) | **阶段三批次 0 成果** — 开工包六项实测（含 search 假断言的造红/变绿、T3 的 1055 ms 超预算与它的归因纠错）、遗留清单、并行 agent 的流程教训。**批次 0 的数字以它为准** |
 | [research/phase-3/RESULTS-batch-1.md](research/phase-3/RESULTS-batch-1.md) | **阶段三批次 1 成果** — 多文档模型：`Documents` 容器 + `active` 间接层、标签栏、每文件独立索引/侧车。含「5 文档互不干扰」与「1.3 的假断言」两条方法论记录 |
+| [research/phase-3/RESULTS-batch-2.md](research/phase-3/RESULTS-batch-2.md) | **阶段三批次 2 成果** — 文件树 + 快速打开 + 链式查询 + 最近文件。含「启动零目录读取」那条能红的断言与它被实测造红的证据、20 万文件 3 字符 8 ms 的口径 |
 | [SPEC.md](SPEC.md) | **需求与设计说明书** — 需求、架构、数据模型、性能设计、实施计划（§11 / §13 已按阶段二实测修订，修订处标了「修订」） |
 | [CHANGELOG.md](CHANGELOG.md) | **变更记录** — R0–R9 / P0–P9 的完整变更，含「现在能干什么 / 不能干什么」一览 |
 | [GUI-DEV-MODE.md](research/gui-mode/GUI-DEV-MODE.md) | **GUI 开发模式调查报告** — 选型结论、本机启动实测、待验项、开工建议 |
