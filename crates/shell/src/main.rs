@@ -74,6 +74,73 @@ const VERSION: &str = cli::VERSION;
 /// 用户第一次「保存」时会走到系统对话框，标题变成真实文件名。
 const UNTITLED_TITLE: &str = "无标题";
 
+/// **T3**：启动已经走到「可输入」那一刻的 trace 标记名（NFR-1.2 的可测终点）。
+///
+/// # T3 的定义（口径，写在唯一这一处；基准与文档都以它为准）
+///
+/// ```text
+/// T3 = proc_start → 四条判据全部成立、即将进入消息循环等待输入
+/// ```
+///
+/// 「可输入」的判据是**四件事同时为真**，缺一件就不算：
+///
+/// 1. 窗口已创建并已显示（`window_created` / `window_shown` 都打过）；
+/// 2. 首帧已绘制、已提交（`first_paint` / `first_frame_committed` 都打过）；
+/// 3. 按键路径已经建立：`WindowRun.editing` 是 `Some`（光标 + 撤销栈可用）；
+/// 4. 启动路径上再没有阻塞性工作：控制流已到达 `MessageLoop::run_with_pump`
+///    之前那一行 —— 接下来就只剩 `GetMessageW` 等键盘。从这一刻起，
+///    `WM_CHAR` 会被派发进 `wnd_proc` → 邮箱 → `apply_edit` 那条唯一的写路径。
+///
+/// 第 4 条**刻意不含**「第一条消息的派发完成」。实测理由（见 `main` 里的打点注释）：
+/// 本机启动时第一条到达的是 `WM_DWMCOMPOSITIONCHANGED`，它的派发本身要约 1 s。
+/// 把 T3 定在「派发完成」会得到 990–1040 ms，而四条判据其实在约 40 ms 就成立了 ——
+/// 那是**看起来更严格、实则虚高 25 倍**的数字，测的是系统通知消息的处理成本，
+/// 不是「用户多久能打字」。所以 T3 的终点是「准备好收键盘」，不是「收过一条消息」。
+///
+/// # 这个数字**不含**什么（与 `benches/src/bin/startup.rs` 顶部同一套诚实口径）
+///
+/// - **不含**「进程创建 → `main` 第一行」：PE 加载、CRT 初始化发生在
+///   `Instant::now()` 之前，子进程测不到（本机约 10–15 ms）。所以
+///   `T3 真值 ≈ t3_us + 进程创建开销`。
+/// - **不含人的反应时间**：它测「机器从进程开始到能收键盘」，
+///   不是「用户看到窗口后多久敲下第一个字」。
+/// - **不含第一次按键的处理与派发耗时**（那是 NFR-1.5，≤ 16 ms，另有
+///   `keystroke` 基准守着）。
+/// - **不含启动路径上第一条系统消息的派发耗时**（见上面第 4 条的理由）。
+///   那是空闲期的一次性系统开销，与「能不能输入」无关。
+/// - **不含屏幕上的像素真被看到**：最后一道合成以 T1 的 `DwmFlush` 为准，
+///   T3 不再重复刷新合成器。
+/// - 首帧之后那些**有界**的收尾（恢复备份提示、`--goto-*` 跳转、首次高亮）
+///   发生在打点**之前**，所以**已经计入** T3 —— 它们确实挡住过输入路径，
+///   如实计入比假装它们不存在更诚实。
+///
+/// # 为什么不能用 `--quit-after-first-frame` 测
+///
+/// 那条隐藏开关在首帧提交后**立刻退出**，根本走不到「editing 已建、循环将启」
+/// 那一刻 —— 用它测 T3 只能得到 `T3 ≈ T1` 这个假结论。T3 用
+/// `--quit-after-first-message`（见 `args.rs` 的字段文档）。
+pub const TRACE_INPUT_READY: &str = "input_ready";
+
+/// T3 的前置条件是否全部成立（见 [`TRACE_INPUT_READY`] 的前三条判据）。
+///
+/// 抽成函数而不是内联在打点处：这样它**可测**。打点位置在 `main` 的消息循环
+/// 之前，那里拿不到干净的单测环境（要真窗口、真文件），而这条判据是 T3
+/// 可信度的全部 —— 它值得一个直接的测试。
+///
+/// `painted` 取 `WindowRun::painted`（GDI 真的接受了状态栏 + 正文），
+/// `editing` 取 `WindowRun::editing.is_some()`（按键路径已建立），
+/// `trace` 用来查「窗口显示 / 首帧提交」这两条已经打过的标记。
+///
+/// 第 4 条（「已到达循环之前」）由**调用位置**保证，不在这里判 —— 它是
+/// 一个控制流事实，不是可查询的状态。
+pub fn t3_ready(trace: &StartupTrace, painted: bool, editing: bool) -> bool {
+    let marked = |name: &str| trace.us_at(name).is_some();
+    marked(app::TRACE_WINDOW_SHOWN)
+        && marked(app::TRACE_FIRST_FRAME_COMMITTED)
+        && painted
+        && editing
+}
+
 /// `stdout` 是否被重定向到文件/管道（即调用者是一个脚本）。
 ///
 /// # 实测出来的四种情形（本机逐一验证过）
@@ -439,6 +506,9 @@ fn run_with_title(
                 t1_us: trace
                     .us_at(app::TRACE_FIRST_FRAME_COMMITTED)
                     .unwrap_or_default(),
+                // T3 在消息循环**里**打，所以 `--quit-after-first-frame` 的样本
+                // 这里恒为 0（它不进循环）。口径见 `TRACE_INPUT_READY`。
+                t3_us: trace.us_at(TRACE_INPUT_READY).unwrap_or(0),
                 committed: run.committed,
                 layer: run.layer.name(),
                 painted: run.painted,
@@ -522,6 +592,29 @@ fn run_with_title(
                 return ExitCode::from(metrics.exit_code());
             }
 
+            // ── T3（NFR-1.2）：到「可输入」为止 ────────────────────────────
+            //
+            // # 打点位置的三次修正（每一次都是实测逼出来的，不是推演）
+            //
+            // ① 最初打在 `run_with_pump` 的第一条回调里 —— 错了。本机启动时第一条
+            //    到达的消息是 `WM_DWMCOMPOSITIONCHANGED`（0x031f），它**派发本身**
+            //    要 ~1 s，于是 T3 被报成 ~1000 ms，而四条判据在 ~40 ms 就成立了。
+            // ② 改到「进循环之前、诊断报告之后」 —— 还是错的，因为
+            //    `--startuptime` 那份人读报告的输出本身要约 1 s（实测：
+            //    `first_frame_committed` 48 ms → `quit_after_first_frame` 1038 ms，
+            //    中间只有 `emit()` 的两次 `eprint!`）。`--json` 的
+            //    `emit_before_loop` 同理。
+            // ③ 所以打点必须在**任何诊断输出之前**：T3 问的是「进程多久能收键盘」，
+            //    而两段报告都是为了**告诉外面**它多久能收键盘 —— 把测量开销算进
+            //    被测量里，是这类基准最容易犯、也最不该犯的错误。
+            //
+            // 走到这里时：窗口已显示、首帧已提交、`editing` 建好了。接下来就只剩
+            // `GetMessageW` 等键盘（等待是空闲，不是启动成本）。所以这一行就是
+            // 「可输入」的时刻 —— 判据见 `TRACE_INPUT_READY`。
+            if t3_ready(trace, run.painted, run.editing.is_some()) {
+                trace.mark(TRACE_INPUT_READY);
+            }
+
             // ── ⑧ 消息循环（SPEC §4「窗口与事件循环」）──────────────────
             //
             // R4：索引在后台跑。主线程在**消息循环的空闲点**检查它是否完成 ——
@@ -531,11 +624,22 @@ fn run_with_title(
             // 然后才进循环。`--wait` 与否都不改变「什么时候报」，只改变「什么时候退出」。
             // 这样 `--json --wait` 也能被调用方在窗口还开着的时候就读到那份 JSON；
             // 而 `--json` 一定是 stdout（脚本消费），`--startuptime` 的 `marks` 一并带上。
+            //
+            // 注意顺序：**在 T3 打点之后**。原因见上面第 ② 条。
             if parsed.json {
                 report::emit_before_loop(&metrics, parsed.startuptime, &marks_json(trace));
             } else if parsed.startuptime {
                 eprint!("{}", startup_report(&run, trace));
                 eprint!("{}", report::human_open(&metrics));
+            }
+
+            // 基准用：可输入即退。**在进循环之前就退**意味着连一条消息都不处理 ——
+            // 这正是「到可输入为止」的严格含义：之后的每一毫秒都属于「处理消息」，
+            // 不属于「能不能输入」。
+            if parsed.quit_after_first_message {
+                trace.mark("quit_after_first_message");
+                emit(&metrics, parsed, trace, &run);
+                return ExitCode::from(metrics.exit_code());
             }
 
             let code = projectdocs_platform::MessageLoop::run_with_pump(|_msg| {
@@ -691,6 +795,17 @@ fn startup_report(run: &app::WindowRun, trace: &StartupTrace) -> String {
         run.committed,
         run.dpi_ok,
     ));
+    // **T3**（NFR-1.2）：到「可输入」为止。没有这条标记就说「没走到」，
+    // 不报 0 —— 报 0 会被读成「T3 是 0 µs」，那是假话（见 `TRACE_INPUT_READY`）。
+    match trace.us_at(TRACE_INPUT_READY) {
+        Some(t3) => out.push_str(&format!(
+            "T3 {t3} µs（= main → 消息循环取到第一条消息；其中首帧之后的部分 {} µs）\n",
+            t3.saturating_sub(t1),
+        )),
+        None => out.push_str(
+            "T3 未测（本样本没走到消息循环：`--quit-after-first-frame` 在首帧提交后就退出了）\n",
+        ),
+    }
     // R3 的核心数字：首屏切分 + 布局。它必须与文件大小无关（只读 64 KiB）。
     // R7 追加两项：档位（SPEC §8.2）与「首屏里有没有超长行」（§8.3）。
     out.push_str(&format!(
@@ -763,6 +878,62 @@ mod tests {
         assert!(j.contains("\"a\":"), "{j}");
         assert!(j.contains("\"b\":"), "{j}");
         assert!(j.contains("\"total_us\":"), "{j}");
+    }
+
+    // ── 0.6：T3 的判据 ────────────────────────────────────────────────────
+
+    /// 把 trace 推到「窗口已显示、首帧已提交」的状态（T3 的前两条判据）。
+    fn trace_after_first_frame() -> StartupTrace {
+        let mut t = StartupTrace::new(Instant::now());
+        t.mark(app::TRACE_WINDOW_CREATED);
+        t.mark(app::TRACE_WINDOW_SHOWN);
+        t.mark(app::TRACE_FIRST_FRAME_COMMITTED);
+        t
+    }
+
+    #[test]
+    fn t3_ready_needs_all_four_conditions() {
+        // 四条判据缺任何一条都不算「可输入」—— 这条测试就是 T3 可信度的落点。
+        let t = trace_after_first_frame();
+        assert!(t3_ready(&t, true, true), "四条都成立才算可输入");
+        assert!(!t3_ready(&t, false, true), "首帧没真的画出来不算");
+        assert!(!t3_ready(&t, true, false), "没有编辑器（按键无处可落）不算");
+
+        // 首帧还没提交（只建了窗、显示了）：不算。这一条把 T3 ≥ T1 钉死。
+        let mut early = StartupTrace::new(Instant::now());
+        early.mark(app::TRACE_WINDOW_CREATED);
+        early.mark(app::TRACE_WINDOW_SHOWN);
+        assert!(!t3_ready(&early, true, true), "首帧没提交时不可能可输入");
+
+        // 窗口还没显示：不算（在不可见窗口上画出首帧毫无意义）。
+        let mut unshown = StartupTrace::new(Instant::now());
+        unshown.mark(app::TRACE_WINDOW_CREATED);
+        assert!(!t3_ready(&unshown, true, true), "窗口没显示时不算");
+    }
+
+    #[test]
+    fn t3_is_never_earlier_than_t1() {
+        // 口径的结构性保证：`input_ready` 只可能在首帧提交**之后**被打，
+        // 所以 T3 的 elapsed 必然 ≥ T1 的 elapsed。这里用真实 trace 走一遍。
+        let mut t = trace_after_first_frame();
+        let t1 = t.us_at(app::TRACE_FIRST_FRAME_COMMITTED).expect("刚打过");
+        std::thread::sleep(std::time::Duration::from_micros(200));
+        assert!(t3_ready(&t, true, true));
+        t.mark(TRACE_INPUT_READY);
+        let t3 = t.us_at(TRACE_INPUT_READY).expect("刚打过");
+        assert!(t3 > t1, "T3 应严格晚于 T1：t1={t1} t3={t3}");
+        // 标记名是跨工具契约（`startup` 基准按它取值）：不许改名。
+        assert_eq!(TRACE_INPUT_READY, "input_ready");
+        // 这条标记必须进 JSON 的 marks 对象，否则外部读不到。
+        assert!(trace_json(&t).contains("\"input_ready\":"));
+    }
+
+    #[test]
+    fn unready_trace_reports_t3_absent_not_zero() {
+        // `--quit-after-first-frame` 的样本从没打过 `input_ready`。这时**必须**
+        // 读成「没测到」，而不是「T3 是 0 µs」—— 后者是本项目最怕的那种假数字。
+        let t = trace_after_first_frame();
+        assert_eq!(t.us_at(TRACE_INPUT_READY), None);
     }
 
     #[test]

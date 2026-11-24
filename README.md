@@ -300,6 +300,12 @@ R3 的实测（保留作对照）：8 MiB 首屏布局 128 µs、1 GiB 150 µs �
 > （T2）是另一个量**：进程启动地板 13.0 ms（`probe`，跨进程实测）+ T1 ≈ **51 ms**，
 > 目标 ≤ 80 ms。两者都达标，但**不能混用一把尺子**。
 > 详细推导：[RESULTS §3.1](research/phase-1/RESULTS.md#31-启动指标t1--t2--t3-的口径不成立口径问题已修订-spec)。
+>
+> **T3（可输入）已实测，结论是超预算**：`main` →「窗口已显示 + 首帧已提交 +
+> 编辑器已建 + 启动路径再无阻塞工作」p50 **1055 ms** / min 1016 ms（20 个新进程，
+> eager；lazy p50 1049），目标 ≤ 120 ms。**不放宽阈值**：其中 1003 ms 是首帧之后
+> 那次「把状态栏 T1 占位换成真值」的重绘（`finalize_t1`），只有 ~52 ms 与 T1 同量级。
+> 它不是打点引入的 —— 不带 T3 开关（`--quit-after-first-frame`）的墙上时间同样是 1.3 s。
 
 截图（肉眼验收，见 [research/gui-mode/data/shots/](research/gui-mode/data/shots/)）：
 

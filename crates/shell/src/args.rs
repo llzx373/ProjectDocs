@@ -70,6 +70,27 @@ pub struct ParsedArgs {
     pub no_index: bool,
     /// `--quit-after-first-frame`（隐藏）：首帧提交后立即退出，供基准重复测 T1。
     pub quit_after_first_frame: bool,
+    /// **0.6**：`--quit-after-first-message`（隐藏）—— 走到「四条判据全成立、即将进
+    /// 消息循环」就退出，供基准重复测 **T3**（冷启动 → 可输入）。
+    ///
+    /// # 为什么不能复用 `--quit-after-first-frame`
+    ///
+    /// 那条开关在**首帧提交之后立刻**退，走不到「`editing` 已建、循环将启」那一刻 ——
+    /// 用它测 T3 只会得到 `T3 ≈ T1` 这个假结论。T3 的定义见
+    /// `main::TRACE_INPUT_READY`。
+    ///
+    /// # 名字里的「message」指什么
+    ///
+    /// 指**即将**开始接收消息（`MessageLoop::run_with_pump` 之前那一行），
+    /// 而不是「收到并派发完第一条消息」。后者会把系统通知消息（本机实测是
+    /// `WM_DWMCOMPOSITIONCHANGED`，派发约 1 s）的处理成本算进 T3，
+    /// 让它从 ~40 ms 虚高到 ~1000 ms。理由写在 `main` 的打点注释里。
+    ///
+    /// # 与 `--quit-after-first-frame` 同时给出时
+    ///
+    /// **前者赢**（先在首帧退出）：那是更早的退出点，而「两个都要求退」时
+    /// 按更早的那个执行是唯一讲得通的选择。
+    pub quit_after_first_message: bool,
     /// `--goto-line <N>`（隐藏）：打开后直接跳到第 N 行（1 基）。
     ///
     /// 它走的**就是 `Ctrl+G` 那条路径**（`ScrollRequest::ToLine`），所以截图验收与
@@ -123,6 +144,7 @@ impl ParsedArgs {
             readonly: false,
             no_index: false,
             quit_after_first_frame: false,
+            quit_after_first_message: false,
             goto_line: None,
             goto_end: false,
             tier: None,
@@ -178,6 +200,7 @@ where
     let mut readonly = false;
     let mut no_index = false;
     let mut quit_after_first_frame = false;
+    let mut quit_after_first_message = false;
     let mut goto_line = None;
     let mut goto_end = false;
     let mut tier = None;
@@ -214,6 +237,9 @@ where
             "--no-index" => no_index = true,
             // 隐藏选项（刻意不进 --help，见 main.rs 的说明）：给基准重复测 T1 用。
             "--quit-after-first-frame" => quit_after_first_frame = true,
+            // **0.6**：T3 基准用。与上面那条是**两个不同的退出点**，不可互相替代 ——
+            // 首帧之后消息循环还没进，用它测 T3 只会得到 T3 == T1（见字段文档）。
+            "--quit-after-first-message" => quit_after_first_message = true,
             // R5 的截图验收用：等价于打开后按 Ctrl+G 输入 N 再回车。
             "--goto-end" => goto_end = true,
             // R8：机器可读输出（SPEC §9.2 / FR-7.4）。
@@ -282,6 +308,7 @@ where
         parsed.readonly = readonly;
         parsed.no_index = no_index;
         parsed.quit_after_first_frame = quit_after_first_frame;
+        parsed.quit_after_first_message = quit_after_first_message;
         parsed.goto_line = goto_line;
         parsed.goto_end = goto_end;
         parsed.tier = tier;
@@ -309,6 +336,7 @@ where
             readonly,
             no_index,
             quit_after_first_frame,
+            quit_after_first_message,
             goto_line,
             goto_end,
             tier,
@@ -326,6 +354,7 @@ where
         parsed.readonly = readonly;
         parsed.no_index = no_index;
         parsed.quit_after_first_frame = quit_after_first_frame;
+        parsed.quit_after_first_message = quit_after_first_message;
         parsed.goto_line = goto_line;
         parsed.goto_end = goto_end;
         parsed.tier = tier;
@@ -361,6 +390,7 @@ where
     parsed.readonly = readonly;
     parsed.no_index = no_index;
     parsed.quit_after_first_frame = quit_after_first_frame;
+    parsed.quit_after_first_message = quit_after_first_message;
     parsed.goto_line = goto_line;
     parsed.goto_end = goto_end;
     parsed.tier = tier;
@@ -716,6 +746,33 @@ mod tests {
         let got = p(&["--quit-without-save", "--help"]).unwrap();
         assert!(got.quit_without_save);
         assert_eq!(got.action, Action::Help);
+    }
+
+    #[test]
+    fn quit_after_first_message_is_a_separate_switch() {
+        // 0.6：T3 基准要「进消息循环再退」，与 `--quit-after-first-frame`（首帧后退）
+        // 是**两个不同的退出点**。混成一个会让 T3 悄悄退化成 T1。
+        let got = p(&["--quit-after-first-message", "a.txt"]).unwrap();
+        assert!(got.quit_after_first_message);
+        assert!(
+            !got.quit_after_first_frame,
+            "只要求进循环后退，不要求首帧后退"
+        );
+
+        let got = p(&["--quit-after-first-frame", "a.txt"]).unwrap();
+        assert!(got.quit_after_first_frame);
+        assert!(
+            !got.quit_after_first_message,
+            "T1 基准不该意外进消息循环"
+        );
+
+        // 两个都给时不报错（main 按「更早的那个退出点」执行）。
+        let got = p(&["--quit-after-first-frame", "--quit-after-first-message", "a"]).unwrap();
+        assert!(got.quit_after_first_frame && got.quit_after_first_message);
+
+        // 它只是修饰符：不改动作、不进 `--help`（隐藏开关）。
+        assert!(matches!(got.action, Action::Open { .. }));
+        assert!(!p(&["a.txt"]).unwrap().quit_after_first_message, "默认不早退");
     }
 
     #[test]

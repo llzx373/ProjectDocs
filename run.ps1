@@ -54,7 +54,8 @@
 .PARAMETER Probe
     构建并运行 benches 的探针；取值决定跑哪一个：
       `floor`   （默认）`probe`——进程内启动地板，输出一行 JSON
-      `startup` `startup`——T1（main → 首帧提交）的跨进程测量，两种启动顺序对比
+      `startup` `startup`——T1（main → 首帧提交）与 **T3（main → 可输入）** 的跨进程测量，
+                两种启动顺序各跑一遍
 
 .PARAMETER Open
     构建后启动窗口并打开指定文件（R2 的肉眼验收入口）。启动脚本立刻返回，
@@ -72,7 +73,7 @@
       tb2       超大文件（1 TiB 稀疏）的偏移运算与窗口滑动
       scroll    连续滚动每帧多久？读多少字节？（「滚动不读全文」的唯一直接证据）
       edit      编辑成本随片段数还是随文件大小增长？（txn = 生产路径 / raw = 旧路径）
-      startup   真的启动一次 editor，T1（进程内 main → 首帧提交）是多少？
+      startup   真的启动一次 editor，T1（main → 首帧提交）是多少？T3（→ 可输入）又是多少？
       tier      这个文件被判到哪一档？超长行会不会卡死？
       keystroke 一次按键多久、读多少字节？8 MiB 与 1 GiB 必须同一量级（NFR-1.5）
       save      保存要多久、峰值额外内存多少、等长档是否真的只写改动字节？（NFR-2.2）
@@ -336,9 +337,16 @@ if ($Probe -or $PSBoundParameters.ContainsKey('Probe')) {
             & (Join-Path $env:CARGO_TARGET_DIR 'release/gen.exe') --path $file --bytes 1073741824 --line-width 120
         }
         Write-Host '--- startup: eager（先映射再显示，SPEC §6.1）---' -ForegroundColor Cyan
-        & $startupExe --path $file --runs 20 --layer eager
+        & $startupExe --path $file --runs 20 --layer eager --probe t1
         Write-Host '--- startup: lazy（先显示再映射，调研报告 T1 口径）---' -ForegroundColor Cyan
-        & $startupExe --path $file --runs 20 --layer lazy
+        & $startupExe --path $file --runs 20 --layer lazy --probe t1
+        # T3（NFR-1.2）：`main` →「可输入」。与上面两档**不是同一把尺子**
+        # （一个是首帧提交、一个是最早能收键盘），别相加也别比大小。
+        # 口径见 crates/shell/src/main.rs 的 TRACE_INPUT_READY。
+        Write-Host '--- startup: T3 eager（main → 可输入，NFR-1.2）---' -ForegroundColor Cyan
+        & $startupExe --path $file --runs 20 --layer eager --probe t3
+        Write-Host '--- startup: T3 lazy（main → 可输入，NFR-1.2）---' -ForegroundColor Cyan
+        & $startupExe --path $file --runs 20 --layer lazy --probe t3
         exit $LASTEXITCODE
     }
 
@@ -412,7 +420,7 @@ if ($PSBoundParameters.ContainsKey('Bench') -or $BenchOnly) {
         keystroke = '一次按键（插入→提交→跟随→重排一屏）多久、读多少字节？与文件大小无关吗？'
         save    = '保存要多久、峰值额外内存多少、等长档是否真的只写改动字节？（P5 / SPEC §6.3）'
         search  = '1 GB 里搜一个词组：多久出首结果（NFR-1.7 的 1 s）、多久扫完、扫了多少字节、取消延迟？'
-        startup = '真的启动一次 editor，T1（进程内 main → 首帧提交）是多少？'
+        startup = '真的启动一次 editor，T1（main → 首帧提交）是多少？T3（→ 可输入）又是多少？'
         tier    = '这个文件被判到哪一档？超长行会不会卡死？'
         highlight = '一屏 26 行着色多久（≤ 8 ms？）、回扫 256 行代价、四档各是多少？（P8 / SPEC §8）'
     }

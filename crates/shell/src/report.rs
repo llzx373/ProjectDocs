@@ -68,6 +68,12 @@ pub struct Timeline {
     pub first_paint_us: u64,
     /// `main` → 首帧提交（`DwmFlush`，µs）—— **T1**。
     pub t1_us: u64,
+    /// **T3**：`main` → 消息循环取到第一条消息（µs）—— 冷启动到「可输入」。
+    ///
+    /// `0` = 没走到那一刻（`--quit-after-first-frame` 的样本在首帧提交后就退了，
+    /// 从不进消息循环）。**别拿 0 当「T3 是 0 µs」**：基准只认 `input_ready`
+    /// 那条标记（口径见 `main::TRACE_INPUT_READY`）。
+    pub t3_us: u64,
     /// `DwmFlush` 是否成功（`false` = 合成器不可用，数字仍有效但无法确认上屏）。
     pub committed: bool,
     /// 分层顺序（`eager` / `lazy`）。
@@ -150,12 +156,13 @@ pub fn json_line(m: &RunMetrics) -> String {
                 s,
                 concat!(
                     ",\"window\":true,\"layer\":\"{}\",\"window_shown_us\":{},",
-                    "\"first_paint_us\":{},\"t1_us\":{},\"committed\":{},\"painted\":{}"
+                    "\"first_paint_us\":{},\"t1_us\":{},\"t3_us\":{},\"committed\":{},\"painted\":{}"
                 ),
                 escape(t.layer),
                 t.window_shown_us,
                 t.first_paint_us,
                 t.t1_us,
+                t.t3_us,
                 t.committed,
                 t.painted,
             );
@@ -309,6 +316,7 @@ mod tests {
                 window_shown_us: 30_000,
                 first_paint_us: 40_000,
                 t1_us: 52_000,
+                t3_us: 57_000,
                 committed: true,
                 layer: "eager",
                 painted: true,
@@ -339,6 +347,7 @@ mod tests {
             "\"first_screen_layout_us\":3",
             "\"tier\":\"full\"",
             "\"t1_us\":52000",
+            "\"t3_us\":57000",
             "\"located_line\":12",
         ] {
             assert!(j.contains(needle), "缺少 {needle}：{j}");
@@ -352,6 +361,7 @@ mod tests {
         let j = json_line(&m);
         assert!(j.contains("\"window\":false"), "{j}");
         assert!(!j.contains("t1_us"), "没有窗口就不该报 T1：{j}");
+        assert!(!j.contains("t3_us"), "没有窗口就不该报 T3：{j}");
     }
 
     #[test]

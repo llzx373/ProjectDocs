@@ -1,18 +1,35 @@
-//! `startup` — T1（进程创建 → 首帧提交）的跨进程测量（SPEC §13 / 调研报告 T1）。
+//! `startup` — T1（`main` → 首帧提交）与 T3（→ 可输入）的跨进程测量
+//! （SPEC §13 / NFR-1.1 / **NFR-1.2** / 调研报告 T1）。
 //!
 //! **回答的问题**：真的启动一次 `editor <文件>`，从进程内部 `main` 起到**首帧被合成器
-//! 接受**要多久？两种启动顺序（`PDC_LAYER=eager|lazy`）差多少？
+//! 接受**要多久？到**能打字**又要多久？两种启动顺序（`PDC_LAYER=eager|lazy`）差多少？
 //!
 //! # 口径（这一节决定整个基准的可信度）
 //!
 //! - 每一轮都是**一个新的子进程**：编辑器的启动是一个进程级事件，进程内重复测只能测到
 //!   第二次以后的热路径。
-//! - 子进程带 `--startuptime --quit-after-first-frame`：提交首帧就退出，因此一轮 sample
-//!   与一次启动严格一一对应。
-//! - 读数取自子进程 stderr 里 `first_frame_committed` 的 `elapsed_us`，即
-//!   **`main` 第一行 → `DwmFlush` 返回**。
+//! - **T1**：子进程带 `--startuptime --quit-after-first-frame`：提交首帧就退出，因此一轮
+//!   sample 与一次启动严格一一对应。读数取自 stderr 里 `first_frame_committed` 的
+//!   `elapsed_us`，即 **`main` 第一行 → `DwmFlush` 返回**。
+//! - **T3**：子进程带 `--startuptime --quit-after-first-message`：走到「四条判据全成立、
+//!   即将进消息循环」就退出。读数取自 `input_ready` 的 `elapsed_us`，即
+//!   **`main` 第一行 → 进程已准备好接收键盘**。
 //!
-//! # 这个数字**不含**什么（必须如实说明）
+//!   「可输入」不等于「首帧提交了」：首帧之后还隔着「建编辑器（`WindowRun.editing`）」
+//!   与「启动路径上再没有阻塞性工作」两步。只有到后者，`WM_CHAR` 才会被派发进
+//!   `wnd_proc` → 邮箱 → `apply_edit` 这条唯一的写路径。判据写在
+//!   `crates/shell/src/main.rs` 的 `TRACE_INPUT_READY` 文档里（**那里是唯一口径源**）。
+//!
+//!   **不能**用 `--quit-after-first-frame` 测 T3：那条开关在首帧提交后立刻退，走不到
+//!   「editing 已建、循环将启」那一刻，只会得到 `T3 ≈ T1` 这个假结论。
+//!
+//!   **T3 的终点不含「第一条系统消息的派发耗时」**。这不是偷工，是实测后的修正：
+//!   第一版把终点定在「泵的第一条回调」（= 消息已派发完），本机得到 990–1040 ms ——
+//!   因为启动时第一条到达的是 `WM_DWMCOMPOSITIONCHANGED`，它的派发本身要约 1 s。
+//!   而四条判据在约 40 ms 就成立了。那个终点测的是「系统通知消息处理多慢」，
+//!   与「用户多久能打字」无关，虚高约 25 倍。
+//!
+//! # 这两个数字**不含**什么（必须如实说明）
 //!
 //! 「进程创建 → `main` 第一行」这一段（PE 加载、CRT 初始化、入口跳转，本机约
 //! **10–15 ms**）发生在 `Instant::now()` 之前，子进程测不到，本工具也不假装测到。
@@ -20,17 +37,29 @@
 //!
 //! ```text
 //! T1 真值 ≈ t1_us（本工具报的） + 进程创建开销
+//! T3 真值 ≈ t3_us（本工具报的） + 进程创建开销
 //! ```
+//!
+//! **T3 另外不含**：人的反应时间（它测「机器到能收键盘」，不是「用户看到窗口后多久按键」）；
+//! 第一次按键的处理与派发耗时（那是 NFR-1.5，另有 `keystroke` 基准守着）；
+//! 启动路径上第一条系统消息的派发耗时（见上）；以及「像素真被看到」
+//! （最后一道合成以 T1 的 `DwmFlush` 为准）。
 //!
 //! 交叉验证的办法是同一条命令的**墙上时间**（父进程 `Instant` 包住 `Command::output()`，
 //! 减去子进程退出开销）—— 后者含进程创建、但不含 `DwmFlush` 之外的合成延迟。
 //! `run.ps1 -Probe startup` 之外用 `Measure-Command`/`Stopwatch` 再测一次，两个数一起看
 //! 才能把「进程创建」这一段估出来。
 //!
+//! # 两把尺子别混用
+//!
+//! `t1_us` 与 `t3_us` **不能在同一个子进程里一起读**：想测 T1 就带首帧开关，想测 T3 就带
+//! 首消息开关。一次启动只能回答一个问题，所以本工具用 `--probe t1|t3` 分派，
+//! 缺省 `t1`（既有调用与历史数字的口径不变）。
+//!
 //! # 用法
 //!
 //! ```text
-//! startup --path <文件> --runs <N> [--layer lazy|eager] [--editor <exe>]
+//! startup --path <文件> --runs <N> [--layer lazy|eager] [--probe t1|t3] [--editor <exe>]
 //! ```
 //!
 //! `--editor` 缺省时按 `startup.exe` 自己所在目录推导（`target/release/editor.exe`）。
@@ -60,13 +89,46 @@ struct Args {
     path: String,
     runs: u32,
     layer: String,
+    probe: Probe,
     editor: PathBuf,
+}
+
+/// 这一轮要回答哪个问题。
+///
+/// 一次启动只能回答一个：T1 的开关是「首帧提交就退」，T3 的开关是「取到第一条消息就退」。
+/// 把「哪个开关 / 退在哪 / 读哪条标记」三件事绑在一个枚举上，是因为它们**必须同时正确**——
+/// 分开写就有可能出现「带 T3 的开关、读 T1 的标记」这种看着像在测 T3、实际在测 T1 的组合。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Probe {
+    /// T1：`main` → 首帧提交。
+    T1,
+    /// T3：`main` → 消息循环取到第一条消息（= 可输入）。
+    T3,
+}
+
+impl Probe {
+    /// 子进程要带的隐藏开关（见 `crates/shell/src/args.rs`）。
+    fn quit_flag(self) -> &'static str {
+        match self {
+            Self::T1 => "--quit-after-first-frame",
+            Self::T3 => "--quit-after-first-message",
+        }
+    }
+
+    /// 这一轮必须以哪条标记收尾；缺了它就是开关没生效，**不是**「数字是 0」。
+    fn end_mark(self) -> &'static str {
+        match self {
+            Self::T1 => "first_frame_committed",
+            Self::T3 => "input_ready",
+        }
+    }
 }
 
 fn parse(args: &[String]) -> Result<Args, String> {
     let mut path = None;
     let mut runs = 20u32;
     let mut layer = "eager".to_string();
+    let mut probe = Probe::T1;
     let mut editor = None;
     let mut i = 0;
     while i < args.len() {
@@ -93,6 +155,17 @@ fn parse(args: &[String]) -> Result<Args, String> {
                 layer = v.to_string();
                 i += 2;
             }
+            "--probe" => {
+                let v = args.get(i + 1).ok_or("--probe 缺少取值")?.as_str();
+                probe = match v {
+                    "t1" => Probe::T1,
+                    "t3" => Probe::T3,
+                    // 写错必须报错：静默退回 t1 会让一次「T3 测量」其实在测 T1，
+                    // 而输出里的字段名会替它撒谎。
+                    other => return Err(format!("--probe 只能是 t1|t3 之一，得到 {other:?}")),
+                };
+                i += 2;
+            }
             "--editor" => {
                 editor = Some(PathBuf::from(args.get(i + 1).ok_or("--editor 缺少取值")?));
                 i += 2;
@@ -108,6 +181,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
         path: path.ok_or("缺少 --path")?,
         runs,
         layer,
+        probe,
         editor: editor.unwrap_or_else(default_editor),
     })
 }
@@ -115,22 +189,28 @@ fn parse(args: &[String]) -> Result<Args, String> {
 fn print_help() {
     println!(
         "\
-startup — T1（main → 首帧提交）的跨进程测量
+startup — T1（main → 首帧提交）与 T3（main → 可输入）的跨进程测量
 
 用法：
-  startup --path <文件> [--runs <N>] [--layer eager|lazy] [--editor <exe>]
+  startup --path <文件> [--runs <N>] [--layer eager|lazy] [--probe t1|t3] [--editor <exe>]
 
 选项：
   --path <文件>    要打开的文件
   --runs <N>       启动次数，默认 20（每轮一个新进程）
   --layer <名>     PDC_LAYER 的取值：eager（默认）或 lazy
+  --probe <名>     测哪个量：t1（默认，main → 首帧提交）或 t3（main → 可输入）
   --editor <exe>   editor 可执行文件；缺省按本程序所在目录推导
 
-输出：一行 JSON 到 stdout
-  {{\"probe\":\"startup\",\"runs\":N,\"layer\":\"eager\",
+输出：一行 JSON 到 stdout。--probe t1：
+  {{\"probe\":\"startup\",\"runs\":N,\"layer\":\"eager\",\"measured\":\"t1\",
     \"t1_us_p50\":..,\"t1_us_min\":..,\"t1_us_p90\":..,
     \"window_shown_us_p50\":..,\"first_paint_us_p50\":..,
-    \"wall_ms_p50\":..,\"painted\":N,\"failed\":N}}"
+    \"wall_ms_p50\":..,\"painted\":N,\"failed\":N}}
+--probe t3（字段风格与 t1 一致）：
+  {{\"probe\":\"startup\",\"runs\":N,\"layer\":\"eager\",\"measured\":\"t3\",
+    \"t3_us_min\":..,\"t3_us_p50\":..,\"t3_us_p90\":..,
+    \"t3_tail_us_min\":..,\"t3_tail_us_p50\":..（= T3 − T1，首帧之后到可输入那一段）,
+    \"t1_us_p50\":..,\"wall_ms_p50\":..,\"painted\":N,\"failed\":N}}"
     );
 }
 
@@ -153,6 +233,11 @@ fn default_editor() -> PathBuf {
 struct Sample {
     /// `main` → `DwmFlush` 返回（µs）。
     t1_us: u64,
+    /// `main` → 消息循环取到第一条消息（µs）。`None` = 这个样本没走到那一刻
+    /// （`--probe t1` 的样本在首帧提交后就退了，从不进消息循环）。
+    ///
+    /// 用 `Option` 而不是 0：0 会被读成「T3 是 0 µs」—— 那是最糟的一种假数字。
+    t3_us: Option<u64>,
     /// `main` → `ShowWindow` 返回（µs）。
     shown_us: u64,
     /// `main` → 首帧绘制完成（µs）。
@@ -210,9 +295,53 @@ fn run(args: &[String]) -> Result<(), String> {
     let wall: Vec<u64> = samples.iter().map(|s| s.wall_ms.round() as u64).collect();
     let painted = samples.iter().filter(|s| s.painted).count();
 
+    // T3 只收真的走到了消息循环的样本。`--probe t3` 时应当**全部**都有；
+    // 缺一个都说明打点或开关坏了 —— 那时宁可报错，也不报一个缺样本的 T3。
+    let t3: Vec<u64> = samples.iter().filter_map(|s| s.t3_us).collect();
+    // 「首帧之后到可输入」那一段（T3 − T1）。它回答「进循环本身值多少」，
+    // 也是将来把 T3 往 T1 压时的优化目标。
+    let t3_tail: Vec<u64> = samples
+        .iter()
+        .filter_map(|s| s.t3_us.map(|t| t.saturating_sub(s.t1_us)))
+        .collect();
+    if a.probe == Probe::T3 {
+        if t3.len() != samples.len() {
+            return Err(format!(
+                "{} 个样本里有 {} 个没有 input_ready 标记（打点没生效？见 crates/shell/src/main.rs 的 TRACE_INPUT_READY）",
+                samples.len(),
+                samples.len() - t3.len()
+            ));
+        }
+        println!(
+            concat!(
+                "{{\"probe\":\"startup\",\"runs\":{},\"layer\":\"{}\",\"measured\":\"t3\",",
+                "\"file_bytes\":{},",
+                "\"t3_us_min\":{},\"t3_us_p50\":{},\"t3_us_p90\":{},",
+                "\"t3_tail_us_min\":{},\"t3_tail_us_p50\":{},",
+                "\"t1_us_p50\":{},",
+                "\"wall_ms_p50\":{},\"wall_ms_min\":{},",
+                "\"painted\":{},\"failed\":{}}}"
+            ),
+            samples.len(),
+            a.layer,
+            file_bytes,
+            min(&t3),
+            percentile(&t3, 50),
+            percentile(&t3, 90),
+            min(&t3_tail),
+            percentile(&t3_tail, 50),
+            percentile(&t1, 50),
+            percentile(&wall, 50),
+            min(&wall),
+            painted,
+            failed,
+        );
+        return Ok(());
+    }
+
     println!(
         concat!(
-            "{{\"probe\":\"startup\",\"runs\":{},\"layer\":\"{}\",",
+            "{{\"probe\":\"startup\",\"runs\":{},\"layer\":\"{}\",\"measured\":\"t1\",",
             "\"file_bytes\":{},",
             "\"t1_us_p50\":{},\"t1_us_min\":{},\"t1_us_p90\":{},",
             "\"window_shown_us_p50\":{},\"first_paint_us_p50\":{},",
@@ -245,7 +374,8 @@ fn spawn_once(a: &Args) -> Result<Sample, String> {
     let started = Instant::now();
     let out = Command::new(&a.editor)
         .arg("--startuptime")
-        .arg("--quit-after-first-frame")
+        // 这一行是 T1 与 T3 的唯一区别：首帧之后就退 vs 取到第一条消息才退。
+        .arg(a.probe.quit_flag())
         .arg(&a.path)
         .env("PDC_LAYER", &a.layer)
         .output()
@@ -262,8 +392,21 @@ fn spawn_once(a: &Args) -> Result<Sample, String> {
     }
 
     let stderr = String::from_utf8_lossy(&out.stderr);
+    // 这个样本**必须**有「它被要求测的那个终点」的标记。缺了就报错：
+    // 缺标记等于开关没生效，这时报 0 会变成一条看似漂亮、实则没测的数字。
+    if mark_us(&stderr, a.probe.end_mark()).is_none() {
+        return Err(format!(
+            "stderr 里没有 {} 标记（是否漏了 --startuptime，或 {} 没生效？）",
+            a.probe.end_mark(),
+            a.probe.quit_flag(),
+        ));
+    }
+    // 两个量**各读各的标记**，绝不让一个顶替另一个：
+    // - `first_frame_committed` 恒为 T1（T3 的样本里也必然有它，因为首帧在进循环之前）；
+    // - `input_ready` 只有进了消息循环的样本才有。
     let t1_us = mark_us(&stderr, "first_frame_committed")
-        .ok_or("stderr 里没有 first_frame_committed 标记（是否漏了 --startuptime？）")?;
+        .ok_or("stderr 里没有 first_frame_committed 标记（连首帧都没提交？）")?;
+    let t3_us = mark_us(&stderr, "input_ready");
     let shown_us = mark_us(&stderr, "window_shown").unwrap_or(0);
     let first_paint_us = mark_us(&stderr, "first_paint").unwrap_or(0);
     // R3：首屏切分 + 布局的**净耗时** = `first_screen_layout` 标记的 delta（第三列）。
@@ -279,6 +422,7 @@ fn spawn_once(a: &Args) -> Result<Sample, String> {
 
     Ok(Sample {
         t1_us,
+        t3_us,
         shown_us,
         first_paint_us,
         layout_us,
@@ -431,5 +575,40 @@ text text_rows=25 cols_per_row=132 char_w=9px gutter=55px
                 .layer,
             "lazy"
         );
+    }
+
+    // ── 0.6：T3 的口径 ───────────────────────────────────────────────────
+
+    #[test]
+    fn probe_selects_the_right_hidden_flag_and_end_mark() {
+        // T3 的全部分量就在这三行里：**哪个开关、退在哪、读哪条标记**。
+        // 一旦有人把 `--probe t3` 接到 `--quit-after-first-frame` 上，
+        // T3 就会悄悄退化成 T1（数字看着挺好，测的是另一件事）。
+        assert_eq!(Probe::T1.quit_flag(), "--quit-after-first-frame");
+        assert_eq!(Probe::T1.end_mark(), "first_frame_committed");
+        assert_eq!(Probe::T3.quit_flag(), "--quit-after-first-message");
+        assert_eq!(
+            Probe::T3.end_mark(),
+            "input_ready",
+            "标记名是跨工具契约（crates/shell/src/main.rs 的 TRACE_INPUT_READY）"
+        );
+        // 两个终点不能是同一个标记、也不能用同一个开关：否则 T3 必然等于 T1。
+        assert_ne!(Probe::T1.end_mark(), Probe::T3.end_mark());
+        assert_ne!(Probe::T1.quit_flag(), Probe::T3.quit_flag());
+    }
+
+    #[test]
+    fn probe_defaults_to_t1_so_existing_invocations_keep_working() {
+        // 既有调用（`--path x --runs 20 --layer eager`，见 run.ps1 与 RESULTS 的复跑命令）
+        // 一个参数都不改也必须还是 T1 —— 加 T3 不能换掉别人正在用的那把尺子。
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(parse(&s(&["--path", "a"])).unwrap().probe, Probe::T1);
+        assert_eq!(
+            parse(&s(&["--path", "a", "--probe", "t3"])).unwrap().probe,
+            Probe::T3
+        );
+        // 写错要报错，不能静默退回 t1（那会让一次「T3 测量」其实在测 T1）。
+        assert!(parse(&s(&["--path", "a", "--probe", "t2"])).is_err());
+        assert!(parse(&s(&["--path", "a", "--probe"])).is_err());
     }
 }
