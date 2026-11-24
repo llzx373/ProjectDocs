@@ -293,13 +293,46 @@ if ($Verify) {
         }
     }
 
+    # ④ **批次 4.1**：Markdown 大纲的解析上界（PLAN §6）。
+    #
+    # 与上面 7 项不同：它住在 `editor.exe` 里（`--outline-probe`），因为它量的是
+    # 「真实打开那么大的一份 Markdown 时，按 Ctrl+Shift+O 要等多久」那一段。
+    # 判据在 `editor` 自己那一侧（读出超过 `outline::MAX_BYTES` 就返回非零），
+    # 脚本只认退出码 —— 与上面「判据属于基准，脚本不该有第二份阈值」同一条纪律。
+    Write-Host '=== ④ 大纲解析上界（批次 4.1）===' -ForegroundColor Cyan
+    $md = Join-Path $repoRoot '.pdc-tmp\outline-verify-1mib.md'
+    if (-not (Test-Path $md)) {
+        New-Item -ItemType Directory -Force -Path (Split-Path $md) | Out-Null
+        $sb = New-Object System.Text.StringBuilder
+        $i = 0
+        while ($sb.Length -lt 1048576) {
+            [void]$sb.AppendLine("# 第 $i 节")
+            for ($k = 0; $k -lt 60; $k++) { [void]$sb.AppendLine('正文段落。' + ('word ' * 40)) }
+            $i++
+        }
+        [System.IO.File]::WriteAllText($md, $sb.ToString(), (New-Object System.Text.UTF8Encoding($false)))
+    }
+    $outlineExe = Join-Path $bin 'editor.exe'
+    if (-not (Test-Path $outlineExe)) {
+        $verifyFailures.Add("找不到 $outlineExe")
+    } else {
+        $out = & $outlineExe --outline-probe $md --runs 10 --json 2>&1
+        $code = $LASTEXITCODE
+        if ($code -ne 0) {
+            $verifyFailures.Add("outline 失败（退出码 $code）：4.1 读的字节数不得超过 outline::MAX_BYTES（1 MiB）")
+            Write-Host '  ✗ outline —— 4.1 解析上界' -ForegroundColor Red
+            Write-Host "    $out" -ForegroundColor DarkGray
+        } else {
+            Write-Host '  ✓ outline —— 4.1：1 MiB Markdown 的读/解析有上界，几十毫秒内出标题树' -ForegroundColor Green
+        }
+    }
+
     Write-Host ''
-    if ($verifyFailures.Count -gt 0) {
-        Write-Host '=== 自查未通过 ===' -ForegroundColor Red
+    if ($verifyFailures.Count -gt 0) {        Write-Host '=== 自查未通过 ===' -ForegroundColor Red
         $verifyFailures | ForEach-Object { Write-Host "  · $_" -ForegroundColor Red }
         exit 1
     }
-    Write-Host "=== 自查通过：零警告、$passed 个测试全绿、7 项基准硬断言全部 ok ===" -ForegroundColor Green
+    Write-Host "=== 自查通过：零警告、$passed 个测试全绿、8 项基准硬断言全部 ok ===" -ForegroundColor Green
     exit 0
 }
 

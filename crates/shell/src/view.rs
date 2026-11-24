@@ -210,6 +210,12 @@ pub struct FrameStats {
     /// 格式化次数 `results::ROWS_BUILT`，两者互为补充：一个证明「算了多少」，
     /// 一个证明「画了多少」）。
     pub results_rows_drawn: usize,
+    /// **批次 4.1**：这一帧大纲侧栏画出来几行（0 = 没画大纲）。
+    ///
+    /// 与 `tree_rows_drawn` / `results_rows_drawn` 同一个用途：在**无屏幕**环境里
+    /// 也能读出「大纲真的画了 37 行而不是 2000 行」—— 那是本批次虚拟化那条纪律的
+    /// 运行期证据（`cargo test` 侧由 `rows_only_touches_the_visible_slice` 守着）。
+    pub outline_rows_drawn: usize,
 }
 
 /// 绘制失败的原因（**不 panic**：画不出来应当是「窗口空着但进程活着」）。
@@ -374,6 +380,20 @@ pub struct Frame<'a> {
     /// 那张表管的是 `y = 0` 那一条水平通道的**独占**。结果列表不在那条通道上，
     /// 所以它既不该进那张表，也不该让标签栏让位 —— 与侧边栏同一条判断。
     pub results: Option<&'a ResultsPanel>,
+    /// **批次 4.1（PLAN §6 / 4.1）**：这一帧的 Markdown 大纲侧栏（`None` = 不画）。
+    ///
+    /// # 它与 `tree` / `results` 的关系：**同一个垂直通道，三选一**
+    ///
+    /// 三者都占 `x = 0` 起的那一列（见 [`Frame::tree`] 的文档）。互斥由 `app` 的
+    /// `hide_other_sidebars` **一个函数**保证，于是 [`Frame::left_edge`] 仍然是
+    /// 「其余内容唯一的左缘」—— 绘制层**不需要**知道「谁占着那一列」，它只看到
+    /// 三个 `Option` 里至多一个 `Some`。
+    ///
+    /// # 与 `tabbar::TopChannel::ORDER` 无关
+    ///
+    /// 那张表管的是 `y = 0` 那一条**水平**通道的独占。大纲不住在那条通道上，
+    /// 所以它既不该进那张表，也不该让标签栏让位 —— 与侧边栏 / 结果列表同一条判断。
+    pub outline: Option<&'a OutlinePanel>,
 }
 
 /// **批次 1.2**：标签栏这一帧要画的东西（与 `tabbar::TabLayout` 配对）。
@@ -521,6 +541,39 @@ pub struct ResultsPanel {
     pub footer: Option<Vec<u16>>,
     /// 这一帧的状态（决定页脚/占位之外的那一层灰与「正在搜索」标记）。
     pub state: crate::results::State,
+}
+
+/// **批次 4.1（PLAN §6 / 4.1）**：Markdown 大纲侧栏这一帧要画的东西。
+///
+/// 与 [`TreePanel`] / [`ResultsPanel`] 完全同一个形状与同一条分工：`layout` 说
+/// **画哪儿**，`rows` 说**画什么**。分开的理由也一样 —— `outline::Layout` 是纯几何
+/// （可以只用数字构造），而 `rows` 里有 UTF-16 文本（GDI 要的形态）。
+///
+/// # `rows` 的长度**就是**这一帧画得出来的行数
+///
+/// 它不是大纲里标题的个数（那个可能是两千）。`app::refresh_outline` 只把「从滚动
+/// 位置起、一屏放得下的那几十行」填进来（`outline::Tree::rows(first, max)`），
+/// 于是绘制层的成本只与**窗口高度**有关 —— 这是本批次「几千个标题也只画可见那
+/// 几十行」那条纪律在绘制层的落点，而那件事本身由 `rows_only_touches_the_visible_slice`
+/// 钉住。
+///
+/// # 为什么它带 `title` 与 `empty`
+///
+/// 顶栏那一行要说清「这是哪个文件的大纲」，截断时还要如实标 `（已截断）`（与 2.3 的
+/// `#文本` 同一条纪律）。`empty` 让绘制层把占位那一行画成灰字，而不是让绘制层
+/// 自己去比字符串 —— 判据只有一处（`app::state_is_empty`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutlinePanel {
+    /// 这一帧的几何（`layout.rows[i]` 与 `rows[i]` 一一对应）。
+    pub layout: crate::outline::Layout,
+    /// 顶栏那一行字（`大纲：README.md` 或 `大纲：README.md（已截断）`）。
+    pub title: Vec<u16>,
+    /// 每一行的显示文字（UTF-16，`DT_END_ELLIPSIS` 会从**右**截断）。
+    pub rows: Vec<Vec<u16>>,
+    /// 每一行的缩进层级（h1 = 0；跳级时是**实际**级数减一）。
+    pub depths: Vec<u32>,
+    /// 这一屏是不是「空大纲占位」（画成灰字，点击它什么都不做）。
+    pub empty: bool,
 }
 
 /// 字体对象（`Drop` 时删除）。
@@ -1145,6 +1198,16 @@ pub fn draw_frame(
         if let Some(results) = frame.results {
             draw_results_panel(hdc, ui, &res, results, scale);
             stats.results_rows_drawn = results.rows.len();
+        }
+        // ── 批次 4.1：Markdown 大纲侧栏（同一条垂直通道，三选一）──────────────
+        //
+        // 与文件树 / 结果列表互斥（`app::hide_other_sidebars` 保证），所以同一帧
+        // 最多只有一个会画。它同样画在正文**之前**：正文从 `left_edge` 往右、
+        // `text_top` 往下画，两者不可能重叠。
+        // SAFETY: 同 `draw_tree_panel` —— 字体选入一次、返回前选回旧对象。
+        if let Some(outline) = frame.outline {
+            draw_outline_panel(hdc, ui, &res, outline, scale);
+            stats.outline_rows_drawn = outline.rows.len();
         }
         // ── 1.7) 快速打开的浮层（批次 2.2）──────────────────────────────
         //
@@ -1829,6 +1892,132 @@ fn draw_tree_panel(
                 right,
                 bottom: rect.bottom,
             };
+            let _ = DrawTextW(
+                hdc,
+                &mut buf[..],
+                &mut rc,
+                DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS,
+            );
+        }
+        SelectObject(hdc, old);
+    }
+}
+
+/// **批次 4.3 才会做的事的边界**：本函数**只画标题树的文字**，不渲染 Markdown 正文
+/// （那是 4.3 的自绘预览）。它读的全部输入是 `outline::OutlineRow` 的四个字段
+/// （缩进 / 文字），一次 GDI 调用一行。
+fn draw_outline_panel(
+    hdc: HDC,
+    ui: &crate::theme::UiColours,
+    res: &Resources,
+    panel: &OutlinePanel,
+    scale: f32,
+) {
+    let Some(area) = panel.layout.panel else {
+        return;
+    };
+    // ① 底色（整块面板，含顶栏那一格）。
+    let _ = fill(
+        hdc,
+        &res.tree_bg,
+        RECT {
+            left: area.left,
+            top: area.top,
+            right: area.right,
+            bottom: area.bottom,
+        },
+    );
+    // ② 右边那条 1 px 分隔线（与文件树 / 结果列表同一套画法：没有它，深色主题下
+    // 侧栏与正文底只差一档，用户看不出正文从哪儿开始）。
+    let edge_w = scale_px(1, scale).max(1);
+    let _ = fill(
+        hdc,
+        &res.tree_edge,
+        RECT {
+            left: (area.right - edge_w).max(area.left),
+            top: area.top,
+            right: area.right,
+            bottom: area.bottom,
+        },
+    );
+
+    // SAFETY: hdc 由 `draw_frame` 保证在 BeginPaint/EndPaint 之间；字体只在这里
+    // 选入一次、函数返回前选回旧对象（与 `draw_tree_panel` 同一个形状）。
+    unsafe {
+        let old = SelectObject(hdc, res.tab_font.0);
+        let pad = scale_px(TAB_TEXT_PAD, scale);
+        // ③ 顶栏：`大纲：README.md`。用 `status_fg`（chrome 的「标题」字色）——
+        // 与标签栏的活动标签同一档（它是这一列的「你在看什么」）。
+        let header_h = panel
+            .layout
+            .rows
+            .first()
+            .map(|r| r.top - area.top)
+            .unwrap_or(0);
+        if header_h > 0 && !panel.title.is_empty() {
+            let mut buf = panel.title.clone();
+            let mut rc = RECT {
+                left: area.left + pad,
+                top: area.top,
+                right: (area.right - edge_w - pad).max(area.left),
+                bottom: area.top + header_h,
+            };
+            // 顶栏底色比面板深一档（与 `draw_results_panel` 的顶栏同一条口径）。
+            let _ = fill(
+                hdc,
+                &res.gutter_bg,
+                RECT {
+                    left: area.left,
+                    top: area.top,
+                    right: area.right,
+                    bottom: area.top + header_h,
+                },
+            );
+            let _ = SetTextColor(hdc, COLORREF(ui.gutter_fg));
+            let _ = DrawTextW(
+                hdc,
+                &mut buf[..],
+                &mut rc,
+                DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS,
+            );
+        }
+        // ④ 每一行：缩进 + 文字。
+        //
+        // # 为什么缩进是「层级 × INDENT_STEP」，而不是按最深层级归一化
+        //
+        // 归一化（把 h1..h6 压到 0..N 档）看起来更省地方，但它让「同一份文档」
+        // 的同一节在两次滚动之间可能换一个缩进 —— 用户会以为层级变了。
+        // 实际级数减一是**文件里就有的事实**（`outline::Node::depth`），
+        // 而 h6 的 70 px 缩进在 240 px 的侧栏里仍然看得见。
+        for (i, rect) in panel.layout.rows.iter().enumerate() {
+            let Some(text) = panel.rows.get(i) else {
+                continue;
+            };
+            if text.is_empty() {
+                continue;
+            }
+            let depth = panel.depths.get(i).copied().unwrap_or(0);
+            let x0 = rect.left + pad + crate::outline::row_indent(depth, scale);
+            let right = (rect.right - edge_w - pad).max(x0);
+            if right <= x0 {
+                continue;
+            }
+            // 空大纲的占位行画成灰字（`gutter_fg`）—— 它是一句**说明**，不是一条标题。
+            let colour = if panel.empty {
+                ui.gutter_fg
+            } else {
+                ui.tree_fg
+            };
+            let _ = SetTextColor(hdc, COLORREF(colour));
+            let mut buf = text.clone();
+            let mut rc = RECT {
+                left: x0,
+                top: rect.top,
+                right,
+                bottom: rect.bottom,
+            };
+            // `DT_END_ELLIPSIS` 从**右**截断：标题的开头（「安装 / 配置 / 常见问题」）
+            // 是用户用来认这一节的那一段，截尾比截头更符合「我在找哪一节」。
             let _ = DrawTextW(
                 hdc,
                 &mut buf[..],

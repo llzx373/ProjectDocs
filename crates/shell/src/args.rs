@@ -185,6 +185,19 @@ pub struct ParsedArgs {
     /// **它不影响 T1**：动作发生在首帧提交之后（与 `--goto-line` 同一处），
     /// 而 T1 量的是提交那一刻。
     pub open_sidebar: bool,
+    /// **批次 4.1**：`--outline-probe <文件>`（隐藏）—— 只测「读 + 解析 + 建行」，
+    /// 不开窗口。
+    ///
+    /// # 它回答的是 PLAN §6 给 4.1 的那条上界问题
+    ///
+    /// 「解析大文件（1 MiB 的 Markdown）要多久？必须有上界」。无屏幕环境下没法
+    /// 「按 `Ctrl+Shift+O` 再掐表」，所以走一个不建窗口的入口，量的是**生产那条路**：
+    /// `outline::read_file` → `Tree::from_bytes` → `Tree::rows(0, 40)`。
+    ///
+    /// 输出见 [`crate::main::outline_probe`] 的文档。`reads_before` 是任何读之前的
+    /// `outline::reads()`（与 `--tree-probe` 的 `fs_reads_before` 同一个用途：
+    /// 自证这条探测没有污染计数）。
+    pub outline_probe: bool,
     /// `--goto-line <N>`（隐藏）：打开后直接跳到第 N 行（1 基）。
     ///
     /// 它走的**就是 `Ctrl+G` 那条路径**（`ScrollRequest::ToLine`），所以截图验收与
@@ -246,6 +259,7 @@ impl ParsedArgs {
             runs: None,
             cancel_after_ms: None,
             open_sidebar: false,
+            outline_probe: false,
             goto_line: None,
             goto_end: false,
             tier: None,
@@ -309,6 +323,7 @@ where
     let mut runs: Option<usize> = None;
     let mut cancel_after_ms: Option<u64> = None;
     let mut open_sidebar = false;
+    let mut outline_probe = false;
     let mut goto_line = None;
     let mut goto_end = false;
     let mut tier = None;
@@ -371,6 +386,8 @@ where
             }
             // **批次 2.1**：首帧之后打开侧边栏（见 `ParsedArgs::open_sidebar`）。
             "--open-sidebar" => open_sidebar = true,
+            // **批次 4.1**：读 + 解析 + 建行的实测（见 `ParsedArgs::outline_probe`）。
+            "--outline-probe" => outline_probe = true,
             // R5 的截图验收用：等价于打开后按 Ctrl+G 输入 N 再回车。
             "--goto-end" => goto_end = true,
             // R8：机器可读输出（SPEC §9.2 / FR-7.4）。
@@ -447,6 +464,7 @@ where
         parsed.runs = runs;
         parsed.cancel_after_ms = cancel_after_ms;
         parsed.open_sidebar = open_sidebar;
+        parsed.outline_probe = outline_probe;
         parsed.goto_line = goto_line;
         parsed.goto_end = goto_end;
         parsed.tier = tier;
@@ -481,6 +499,7 @@ where
             needle,
             runs,
             open_sidebar,
+            outline_probe,
             cancel_after_ms,
             goto_line,
             goto_end,
@@ -507,6 +526,7 @@ where
         parsed.runs = runs;
         parsed.cancel_after_ms = cancel_after_ms;
         parsed.open_sidebar = open_sidebar;
+        parsed.outline_probe = outline_probe;
         parsed.goto_line = goto_line;
         parsed.goto_end = goto_end;
         parsed.tier = tier;
@@ -550,6 +570,19 @@ where
     parsed.runs = runs;
         parsed.cancel_after_ms = cancel_after_ms;
     parsed.open_sidebar = open_sidebar;
+    // **批次 4.1**：`--outline-probe` 也必须在这里赋值。
+    //
+    // # 这一行是「探针开了窗口」那个真 bug 的修复
+    //
+    // `Action::Open` 的有效路径复用 `ParsedArgs::no_file()` 再逐字段覆盖（与上面
+    // 那条 `no_file` 早返回同一条形状）。我只在 `no_file()` 里加过 `outline_probe:
+    // false` 与 `Diff` 那个字面量里加过字段，**漏了这一段** —— 于是
+    // `editor --outline-probe x.md` 解析出的 `outline_probe` 恒为 `false`，
+    // `main` 的守卫落空，`run()` 老老实实开了个窗口。
+    //
+    // 教训与 `filetree` / `chain` 那些计数器同一条：**一个字段有 N 个赋值点**，
+    // 而漏掉任何一个的症状都不是「报错」，是「行为悄悄退回默认值」。
+    parsed.outline_probe = outline_probe;
     parsed.goto_line = goto_line;
     parsed.goto_end = goto_end;
     parsed.tier = tier;

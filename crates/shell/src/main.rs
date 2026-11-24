@@ -70,6 +70,11 @@ mod highlight_bridge;
 mod indent;
 mod index_worker;
 mod open;
+// **批次 4.1（PLAN §6）**：Markdown 大纲的**纯逻辑** —— 标题解析、层级树、侧栏几何、
+// 命中。零 Win32 类型，所以「围栏里的 `#` 不是标题」「层级跳跃怎么接」「启动零读取」
+// 都能在 `cargo test` 里被钉住。它的标题判据与 `highlight::scan` 的 Markdown 定义
+// **逐字对齐**（有一条拿语料同时问两边的对拍测试）。见模块文档「铁律 2 的落点」。
+mod outline;
 // **批次 2.2（PLAN §4 / FR-6.2）**：快速打开的**纯逻辑** —— 文件清单（按需构建、
 // 可取消、有进度）、模糊匹配打分、浮层的键盘状态机与几何。零 Win32 类型。
 // 它把唯一的 IO 出口收进 `Scanner`，于是「启动零目录读取」在**本模块**也有一个
@@ -461,6 +466,11 @@ fn main() -> ExitCode {
         // 位置：在 `Action::Open` **之前**。它完全不碰 `run_window`（不建窗、
         // 不映射文件、不建索引），所以它测到的就只是 `filetree` 那一条 IO 路径。
         Action::Open { path, .. } if parsed.tree_probe => tree_probe(path, &parsed),
+        // **批次 4.1**：`--outline-probe <文件>` —— 只测「读 + 解析 + 建行」。
+        //
+        // 与 `--tree-probe` / `--search-probe` 并列、同一形状：它**不建窗口**，
+        // 所以量到的只是 `outline` 那一条路径（`read_file` + `parse` + `rows`）。
+        Action::Open { path, .. } if parsed.outline_probe => outline_probe(path, &parsed),
         // **批次 2.2**：`--quickopen-probe <目录>` —— 只测「建清单 + 查询 → 候选」。
         //
         // 与 `--tree-probe` 并列、同一形状：它**不建窗口**，所以量到的只是
@@ -1266,6 +1276,119 @@ fn tree_probe(path: &str, parsed: &ParsedArgs) -> ExitCode {
     ExitCode::from(cli::EXIT_OK)
 }
 
+/// **批次 4.1 的验收命令**：读一份 Markdown、解析大纲、建一屏行，报耗时与上界。
+///
+/// ```text
+/// editor --outline-probe <文件.md> [--runs N] --json
+/// ```
+///
+/// # 它为什么必须有自己的入口（而不是「开个窗口按 `Ctrl+Shift+O`」）
+///
+/// PLAN §6 给 4.1 的验收是「纯文本解析，不碰渲染」，而配套的纪律是「解析大文件
+/// 必须有上界」。在一个无屏幕环境里「按一次快捷键再掐表」不可测，而**测的必须是
+/// 生产那条路**：`outline::read_file`（唯一读取出口）→ `Tree::from_bytes`（解析）
+/// → `Tree::rows(0, 40)`（一屏）。
+///
+/// # 三个数分开报（不混成一个漂亮数字）
+///
+/// | 字段 | 是什么 |
+/// |---|---|
+/// | `read_us` | 只读文件（受 [`crate::outline::MAX_BYTES`] 上界）|
+/// | `parse_us` | 只解析（纯逻辑，字节已经在内存里）|
+/// | `rows_us` | 只把一屏 40 行摊出来（虚拟化那一段的成本）|
+///
+/// 合成一个「总耗时」会让「读慢了」与「解析慢了」看起来一样，而它们的修法完全不同。
+///
+/// # 上界与硬失败
+///
+/// - `bytes_read` 必须 ≤ [`crate::outline::MAX_BYTES`]，否则本探针**硬失败**；
+/// - `truncated` 如实报（文件太大 / 标题太多），不静默；
+/// - 一个标题都没有（不是 Markdown / 空文件）时**不硬失败** —— 那是合法的输入，
+///   但会把 `headings=0` 打出来，与 2.3 的 `matched == 0` 判据同一条纪律
+///   （一个 0 命中的查询跑得再快也没有意义，所以要让读的人自己看见那个 0）。
+fn outline_probe(path: &str, parsed: &ParsedArgs) -> ExitCode {
+    let reads_before = crate::outline::reads();
+    let file = std::path::Path::new(path);
+    if !file.is_file() {
+        eprintln!("editor {VERSION}：--outline-probe 需要一个文件，得到 {path}");
+        return ExitCode::from(cli::EXIT_FAILURE);
+    }
+    let runs = parsed.runs.unwrap_or(5).max(1);
+    let mut read_lo = u64::MAX;
+    let mut read_hi = 0u64;
+    let mut parse_lo = u64::MAX;
+    let mut parse_hi = 0u64;
+    let mut rows_hi = 0u64;
+    let mut headings = 0usize;
+    let mut bytes_read = 0usize;
+    let mut truncated = false;
+    // 预热一次：首个 `read` 会把文件从磁盘读进页缓存。不计入样本的理由与所有
+    // 基准一致（那一份成本属于「第一次」，不是稳态）。
+    let _ = crate::outline::read_file(file);
+    for _ in 0..runs {
+        let t0 = Instant::now();
+        let read = match crate::outline::read_file(file) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("editor {VERSION}：--outline-probe 读 {path} 失败：{e}");
+                return ExitCode::from(cli::EXIT_FAILURE);
+            }
+        };
+        let read_us = t0.elapsed().as_micros() as u64;
+        let t1 = Instant::now();
+        let tree = crate::outline::Tree::from_bytes(&read.bytes, read.truncated);
+        let parse_us = t1.elapsed().as_micros() as u64;
+        let t2 = Instant::now();
+        let rows = tree.rows(0, 40);
+        let rows_us = t2.elapsed().as_micros() as u64;
+        read_lo = read_lo.min(read_us);
+        read_hi = read_hi.max(read_us);
+        parse_lo = parse_lo.min(parse_us);
+        parse_hi = parse_hi.max(parse_us);
+        rows_hi = rows_hi.max(rows_us);
+        headings = tree.len();
+        bytes_read = read.bytes.len();
+        truncated = tree.is_truncated();
+        // 一屏 40 行必须真的摊得出来（否则「快」是假的 —— 那是没做事的快）。
+        if !tree.is_empty() {
+            assert!(!rows.is_empty(), "非空大纲必须至少摊出一行");
+        }
+    }
+    if parsed.json {
+        println!(
+            "{{\"probe\":\"outline\",\"path\":\"{}\",\"bytes_read\":{},\"headings\":{},\"max_bytes\":{},\"max_nodes\":{},\"truncated\":{},\"runs\":{},\"read_us_min\":{},\"read_us_max\":{},\"parse_us_min\":{},\"parse_us_max\":{},\"rows_us_max\":{},\"reads_before\":{}}}",
+            report::escape(path),
+            bytes_read,
+            headings,
+            crate::outline::MAX_BYTES,
+            crate::outline::MAX_NODES,
+            truncated,
+            runs,
+            read_lo,
+            read_hi,
+            parse_lo,
+            parse_hi,
+            rows_hi,
+            reads_before
+        );
+    } else {
+        eprintln!(
+            "{path}：{bytes_read} 字节 / {headings} 个标题 / 截断={truncated}（{runs} 次）\n  读 min {read_lo} µs / max {read_hi} µs\n  解析 min {parse_lo} µs / max {parse_hi} µs\n  摊一屏 40 行 max {rows_hi} µs\n  上界：{} 字节 / {} 个标题；读计数入口值 {reads_before}",
+            crate::outline::MAX_BYTES,
+            crate::outline::MAX_NODES,
+        );
+    }
+    // 硬断言：读的字节数**绝不**能超过上界（那条 `take` 被删掉就会红）。
+    if bytes_read > crate::outline::MAX_BYTES {
+        eprintln!(
+            "editor {VERSION}：读了 {bytes_read} 字节，超过上界 {}",
+            crate::outline::MAX_BYTES
+        );
+        return ExitCode::from(cli::EXIT_FAILURE);
+    }
+    ExitCode::from(cli::EXIT_OK)
+}
+
 /// `--startuptime` 的短路径（没有窗口）输出。
 ///
 /// 窗口路径自己负责「首帧提交后」报一次（见 `run`），因为那里的 T1 才有意义。
@@ -2015,9 +2138,66 @@ mod tests {
         );
     }
 
+    // ── 批次 4.1：铁律 2 在**大纲**上的第五条断言 ──────────────────────────
+    //
+    // 前四条各守一种读取：树没读目录（2.1）、清单没扫目录（2.2）、链式查询没读
+    // 文件内容（2.3）、最近文件没被读（2.4）。4.1 加的是第五种：**为了大纲解析
+    // 读一整份 Markdown**（最多 1 MiB）。
+    //
+    // 它为什么必须单独一条：大纲的解析要**全文**（标题可能在最后一行），那比前四种
+    // 都贵。而「打开 Markdown 就顺手解析一下大纲」是一个极自然的想法 —— 代价是
+    // 每次双击打开都多付一次 1 MiB 读 + 一次解析，而用户可能整场会话都不看大纲。
+    //
+    // 它怎么才会红：
+    //   ① 有人在 `open_owned` / `open_file_indexed` / `run_window` 里调了
+    //      `outline::read_file`（哪怕只是为了「预解析一个缓存」）；
+    //   ② 有人把 `refresh_outline` 提到启动路径上（它本身不读，但 `open_outline`
+    //      会读 —— 而 `open_outline` 若被 `run_window` 调用，这一条立刻红）；
+    //   ③ `outline::read_file` 之外出现了第二条读文件内容的调用点（计数器在
+    //      `File::open` 的下一行，绕不过去）。
     #[test]
-    fn open_still_marks_r1_stages() {
-        let file = projectdocs_testutil::TempPath::with_name(
+    fn the_startup_path_never_reads_anything_for_the_outline() {
+        // 用一个 `.md` 文件 —— 若有人写了「是 Markdown 就顺手解析大纲」，
+        // 用 `.txt` 会把这个 bug 藏起来。
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/main",
+            "startup-no-outline",
+            ".md",
+            b"# Title\n\n## Section\n\nline1\nline2\n",
+        );
+        // **必须串行**：`OUTLINE_READS` 是进程级计数器，而 `outline::tests` 里那三条
+        // 读取测试也在加它（`cargo test` 默认多线程）。没有这把锁，这条断言会在
+        // 「恰好有一个大纲测试同时在读」时读到 1 —— 那是并行干扰，不是启动路径读了。
+        // 与 `filetree::real_fs_lock` 同一个坑、同一个修法。
+        let _serial = crate::outline::outline_reads_lock();
+        let before = app::outline_reads_for_test();
+        let mut trace = StartupTrace::new(Instant::now());
+        let opened = open::open_owned(file.str(), Default::default(), &mut trace)
+            .map(|(r, _doc)| r);
+        let opened = opened.expect("打开测试文件失败");
+        let after = app::outline_reads_for_test();
+        // ① 打开**真的**发生了（否则下面的 0 是假的 —— 与前四条同一条纪律）。
+        assert!(trace.us_at(TRACE_DOC_READY).is_some(), "打开没有走到 doc_ready");
+        assert_eq!(opened.file_bytes, 33, "打开真的读到了这份文件");
+        // ② 而且它**一次都没有为大纲读过文件内容**。
+        assert_eq!(
+            after - before,
+            0,
+            "启动路径为大纲读了 {} 次文件内容 —— 违反铁律 2",
+            after - before
+        );
+        // ③ 同时证明这条计数器**不是死的**：现在真读一次，它必须变 1。
+        //
+        // 没有这一步，「增量恒为 0」也可能只是「计数器从来没被加过」—— 那是
+        // 一种最坏的假绿（断言恒真，与实现无关）。与 2.1 那条「同时断言打开真的
+        // 发生了」是同一条方法论。
+        let read = crate::outline::read_file(file.path()).expect("读得到");
+        assert_eq!(after - before + 1, app::outline_reads_for_test() - before);
+        assert!(String::from_utf8_lossy(&read.bytes).contains("# Title"));
+    }
+
+    #[test]
+    fn open_still_marks_r1_stages() {        let file = projectdocs_testutil::TempPath::with_name(
             "shell/main",
             "marks",
             b"line1\nline2\n",

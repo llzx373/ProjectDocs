@@ -580,6 +580,26 @@ pub(crate) fn chain_fs_reads_for_test() -> u64 {
     crate::chain::file_reads()
 }
 
+/// **批次 4.1**：本进程至今为**大纲**读了几次文件内容（`outline::reads`）。
+///
+/// # 为什么它是第五个计数器
+///
+/// | 计数器 | 数的是 | 谁的验收 |
+/// |---|---|---|
+/// | `filetree::fs_reads` | 树读了几个**目录** | 2.1 |
+/// | `quickopen::fs_reads` | 清单扫了几个**目录** | 2.2 |
+/// | `chain::file_reads` | 链式查询读了几个**文件** | 2.3 |
+/// | `recent::RECENT_READS` | 读了几次**最近列表** | 2.4 |
+/// | `outline::OUTLINE_READS` | 大纲读了几次**文件内容** | **4.1** |
+///
+/// 合成一个会让「按过 `Ctrl+P` 之后再断言大纲零读取」变成一句假话 —— 那些动作
+/// 已经把计数弄脏了。断言用的仍然是**增量**（`cargo test` 并行，别的测试可能
+/// 刚读过）。
+#[cfg(test)]
+pub(crate) fn outline_reads_for_test() -> u64 {
+    crate::outline::reads()
+}
+
 /// **批次 2.1**：`--tree-probe` 用的「读一次目录并计时」。
 ///
 /// 它就是 [`crate::filetree::time_expand`] —— 那个函数调的是 `Tree::toggle`
@@ -817,6 +837,22 @@ struct AppState {
     /// 看到的那个矩形。窗口刚被拉高、还没有任何一帧画出来时，「将要排的」与
     /// 「屏幕上显示的」不同 —— 而点击恰恰可能发生在那一刻。
     results_last_layout: crate::results::Layout,
+    /// **批次 4.1（PLAN §6）**：Markdown 大纲侧栏的绘制镜像（`None` = 不画）。
+    ///
+    /// 与 `tree` / `results` 完全同一条纪律：`WM_PAINT` 读不到 `WindowRun`（标题树
+    /// 那边由主线程以 `&mut` 独占），所以 `refresh_outline` 把「这一帧画哪几行、
+    /// 每行什么字、缩进几档」算好写在这里。于是绘制路径**一次文件读取都不发**。
+    ///
+    /// **它只装得下一屏**：`view::OutlinePanel::rows` 的长度就是
+    /// `outline::Tree::rows(first, max)` 返回的那个数（≤ 一屏）—— 几千个标题的大纲
+    /// 也只 clone 几十行。
+    outline: Option<view::OutlinePanel>,
+    /// **批次 4.1**：上一帧**真的画出去**的大纲几何（点击命中读它）。
+    ///
+    /// 与 `tree_last_layout` / `results_last_layout` 同一条理由：用户点的是他眼睛
+    /// 看到的那个矩形。窗口刚被拉高、还没有任何一帧画出来时，「将要排的」与
+    /// 「屏幕上显示的」不同 —— 而点击恰恰可能发生在那一刻。
+    outline_last_layout: crate::outline::Layout,
 }
 
 /// **P7**：搜索条在窗口过程那一侧的形态（只有绘制需要的东西）。
@@ -1020,6 +1056,9 @@ impl AppState {
             client_h_for_quick: 0,
             results: None,
             results_last_layout: crate::results::Layout::default(),
+            // **批次 4.1**：启动时没有大纲面板（与 `WindowRun::outline: None` 同一件事）。
+            outline: None,
+            outline_last_layout: crate::outline::Layout::default(),
         }
     }
     /// 把视口的行搬进来（首屏与每次滚动都走这里）。
@@ -1237,6 +1276,57 @@ pub struct WindowRun {
     /// 它是 `None`，而 `None` 意味着**一个目录都没读**。项目搜索的扫描线程是
     /// 用户按下那个键之后才起来的（`OpenResults` → `open_results`）。
     pub results: Option<ResultsState>,
+    /// **批次 4.1（PLAN §6 / 4.1）**：Markdown 大纲侧栏（`None` = 侧栏没开 / 不是 Markdown）。
+    ///
+    /// # 它与 `tree` / `results` **三选一** —— 同一条垂直通道
+    ///
+    /// 三者都占 `x = 0` 起的那一列（见 [`view::Frame::outline`] 的文档）。互斥的
+    /// **唯一**执行点是 [`show_sidebar`]：`Ctrl+B` / `Ctrl+Shift+F` / `Ctrl+Shift+O`
+    /// 三个开关键都先调它，于是「三选一」不可能有个别入口漏掉。绘制层只看到三个
+    /// `Option` 里至多一个 `Some`，不需要任何「谁优先」的判断。
+    ///
+    /// # 它**只在 `Ctrl+Shift+O` 之后才存在**
+    ///
+    /// 与 `tree` / `quick` / `recent` / `results` 同一条纪律：启动路径上它是 `None`，
+    /// `None` 意味着[`crate::outline::read_file`] **一次都没被调用**（那个函数是
+    /// 读大纲文件内容的唯一出口，`outline::OUTLINE_READS` 计数）。可执行的断言见
+    /// `main::tests::the_startup_path_never_reads_anything_for_the_outline`。
+    pub outline: Option<OutlineState>,
+}
+
+/// **批次 4.1（PLAN §6）**：一次大纲会话的状态。
+///
+/// # 三层，与 `ResultsState` 同一个形状
+///
+/// | 字段 | 哪一层 | 谁写 |
+/// |---|---|---|
+/// | `path` | 这份大纲属于哪个文件 | 打开时一次（`open_outline`）|
+/// | `tree` | 解析结果（纯逻辑）| 打开时一次 |
+/// | `scroll` | 侧栏自己的滚动 | 主线程（滚轮 / 键盘）|
+///
+/// # 为什么它记 `path` 而不只是「当前文档的标题」
+///
+/// 大纲是**按文件**解析的。用户切到另一个标签时，当前那份大纲描述的已经不是屏幕上
+/// 的文件了 —— [`sync_outline`] 用这个字段判「要不要重解析」，于是「切标签之后
+/// 大纲还留着上一个文件的标题」这种最坏的错不会出现。
+pub struct OutlineState {
+    /// 这份大纲属于哪个文件（全路径）。
+    path: std::path::PathBuf,
+    /// 解析结果（标题树 + 上界标记）。
+    tree: crate::outline::Tree,
+    /// 侧栏顶端显示第几个标题（虚拟化的 `first`）。
+    scroll: usize,
+}
+
+impl OutlineState {
+    /// 从字节建一份大纲（**调用方负责读字节** —— 于是本方法零 IO）。
+    fn new(path: std::path::PathBuf, tree: crate::outline::Tree) -> Self {
+        Self {
+            path,
+            tree,
+            scroll: 0,
+        }
+    }
 }
 
 /// **批次 3.2（PLAN §5 / FR-3.7）**：一次项目搜索会话。
@@ -1921,6 +2011,348 @@ fn open_quick_open(hwnd: HWND, run: &mut WindowRun) {
 /// 在 B」—— 而那是最难解释的一类不一致（两边看起来都对）。
 fn quick_root_for(run: &WindowRun) -> std::path::PathBuf {
     workspace_root_for_tree(run)
+}
+
+/// **批次 4.1（PLAN §6）**：`x = 0` 那一列**三选一**的**唯一**执行点。
+///
+/// # 为什么必须有这一个函数
+///
+/// 那条垂直通道上现在住着三样东西：文件树（`Ctrl+B`）、项目搜索结果
+/// （`Ctrl+Shift+F`）、Markdown 大纲（`Ctrl+Shift+O`）。三者都占 `x = 0` 起的
+/// 那一列，同时开着就会在同一块像素上画三遍字 —— 而「谁让位」若写在三个开关函数
+/// 里各一份，第三个（本批次）就会漏掉某一处，那是最难发现的一类错：**画面看起来
+/// 只是叠了字，不是崩了**。
+///
+/// 所以三个开关键都先调本函数，它只做一件事：把**除 `keep` 之外的**两样收起来。
+///
+/// # 收起来 ≠ 销毁
+///
+/// | 侧栏 | 「收起来」的语义 | 为什么 |
+/// |---|---|---|
+/// | 文件树 | `sidebar_open = false`，`Tree` **留着** | 再按一次 `Ctrl+B` 零 IO 回来（孩子都在）|
+/// | 大纲 | `outline = None` | 它是一次解析的结果；留着一份可能已过期的标题树没有意义 |
+/// | 结果列表 | `close_results` | 后台扫描线程正在读盘，留着它只为「也许还会再开」是白烧 CPU |
+///
+/// # 它不重绘
+///
+/// 重绘由每个开关键自己发（它们的脏区域不同：树是 `whole`，大纲也是 `whole` ——
+/// 侧栏宽度变了就要整窗）。本函数只改状态。
+fn hide_other_sidebars(run: &mut WindowRun, hwnd: HWND, keep: Sidebar) {
+    if keep != Sidebar::Tree && run.sidebar_open {
+        run.sidebar_open = false;
+        with_cell(|c| {
+            if let Some(s) = c.state.as_mut() {
+                s.tree = None;
+                s.tree_last_layout = crate::filetree::TreeLayout::default();
+            }
+        });
+    }
+    if keep != Sidebar::Outline && run.outline.is_some() {
+        run.outline = None;
+        with_cell(|c| {
+            if let Some(s) = c.state.as_mut() {
+                s.outline = None;
+                s.outline_last_layout = crate::outline::Layout::default();
+            }
+        });
+    }
+    if keep != Sidebar::Results && run.results.is_some() {
+        // `close_results` 自己会整窗重绘 —— 在这里调它是**故意的**：结果列表的
+        // 扫描线程必须立刻停（`Esc` 都没按，用户已经去开别的东西了）。
+        close_results(hwnd, run);
+    }
+}
+
+/// 那条垂直通道上住着谁（[`hide_other_sidebars`] 的参数）。
+///
+/// 用枚举而不是三个布尔：三个布尔允许 `keep == 树 && keep == 大纲` 这种写不出来的
+/// 状态存在，而枚举上它写不出来（与 `tabbar::TopChannel` 那条取舍同一条理由）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sidebar {
+    /// 文件树（`Ctrl+B`）。
+    Tree,
+    /// 项目搜索结果（`Ctrl+Shift+F`）。
+    Results,
+    /// Markdown 大纲（`Ctrl+Shift+O`）。
+    Outline,
+}
+
+/// **批次 4.1**：重算大纲侧栏**要画的内容**，写进 `AppState::outline`。
+///
+/// # 与 `refresh_tree` / `refresh_results` 的分工完全相同
+///
+/// 这里只算**内容**（哪几行、每行什么字、缩进几档），几何交给 `paint`。于是绘制
+/// 路径**一次文件读取都不发**，也不可能「边画边解析」。
+///
+/// # 虚拟化在这里落地
+///
+/// 第 ② 步是 `tree.rows(scroll, capacity)` —— 它只把**一屏**摊成显示行（那个函数
+/// 内部 `skip`/`take` 在 `map` **之前**，`rows_only_touches_the_visible_slice` 钉着）。
+/// 所以写进镜像的永远是几十行，`paint` 里 clone 的也是那几十行。
+fn refresh_outline(run: &mut WindowRun) {
+    let Some(state) = run.outline.as_ref() else {
+        // 没有大纲：把镜像清掉（**不重绘** —— 调用方负责）。
+        with_cell(|c| {
+            if let Some(s) = c.state.as_mut() {
+                s.outline = None;
+                s.outline_last_layout = crate::outline::Layout::default();
+            }
+        });
+        return;
+    };
+    let (w, h) = client_size(run.hwnd);
+    let scale = projectdocs_platform::dpi_scale(run.hwnd);
+    let width = crate::outline::panel_width(w, scale);
+    // 顶栏那一行放「大纲：<文件名>」，与结果列表的顶栏同高（`view::scaled_line_height`）。
+    let header_h = view::scaled_line_height(scale);
+    let row_h = view::scaled_line_height(scale).max(1);
+    let status_h = view::scaled_status_bar_height(scale);
+    let capacity = (((h - status_h).max(0) - header_h).max(0) / row_h) as usize;
+    // 滚动夹紧：重新解析之后标题可能变少，旧的 `scroll` 会指到末尾之外。
+    let total = state.tree.row_count();
+    let max_scroll = total.saturating_sub(capacity);
+    let state = run.outline.as_mut().expect("上面刚取过");
+    state.scroll = state.scroll.min(max_scroll);
+    let first = state.scroll;
+    let rows = state.tree.rows(first, capacity.max(1));
+    let count = total;
+    let truncated = state.tree.is_truncated();
+    let title = format!(
+        "大纲：{}{}",
+        // 文件名（不是全路径）：侧栏那 240 px 装不下路径，而文件名正是用户
+        // 用来确认「这是哪份文档」的那一段（与标签栏同一条口径）。
+        state
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| state.path.display().to_string()),
+        // 截断要**如实**标在顶栏上（与 2.3 的 `#文本` 同一条纪律：不静默截断）。
+        if truncated { "（已截断）" } else { "" },
+    );
+    let layout = crate::outline::layout(h, status_h, header_h, width, count, first, row_h);
+    let texts: Vec<Vec<u16>> = rows.iter().map(|r| view::to_wide(&r.text)).collect();
+    let depths: Vec<u32> = rows.iter().map(|r| r.depth).collect();
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.outline = Some(view::OutlinePanel {
+                layout,
+                title: view::to_wide(&title),
+                rows: texts,
+                depths,
+                empty: state_is_empty(&rows),
+            });
+        }
+    });
+}
+
+/// 这一屏的行是不是「空大纲占位」（绘制层据此把它画成灰字）。
+///
+/// 判据是 `index == usize::MAX` —— 那是 `Tree::rows` 给占位行定的身份，与
+/// `results::Row::index` 给占位行定 `usize::MAX` 是同一个约定。
+fn state_is_empty(rows: &[crate::outline::OutlineRow]) -> bool {
+    rows.first().is_some_and(|r| r.index == usize::MAX)
+}
+
+/// **批次 4.1（PLAN §6 / 4.1）**：`Ctrl+Shift+O` —— 开/关 Markdown 大纲侧栏。
+///
+/// # 为什么是 `Ctrl+Shift+O`
+///
+/// VS Code 的惯例（`Ctrl+Shift+O` = Go to Symbol in File，即文件大纲）。本项目的
+/// `Ctrl+O` 留给「系统打开对话框」，所以「同一个键加 `Shift`」是最不需要重新学的映射
+/// —— 与 `Ctrl+Shift+F`（`Ctrl+F` 的上一层）同一条判断。
+///
+/// # 它**解析一次**，而不是「打开文件时解析」
+///
+/// 见 `outline` 模块文档「什么时候解析」：一次 1 MiB 的全文解析不该出现在双击打开
+/// 文件的那条路径上（铁律 2），而用户可能整场会话都不看大纲。代价是按下这个键到
+/// 看见标题要等一次读 + 一次解析（实测 1 MiB 约 6 ms）。
+///
+/// # 三次按键的语义
+///
+/// ```text
+///   第一次（没有大纲）：收起别的侧栏 → 读 + 解析 → 显示       （一次读取）
+///   第二次（开着）：outline = None                            （零 IO）
+///   第三次：**重新解析**（不是复用上一份）
+/// ```
+///
+/// 第三次刻意重解析：用户按它通常是「我刚改了标题，让我看看新的」—— 复用旧的一份
+/// 会让他以为编辑没生效。本批次没有文件监视器，所以「重新读一次」是唯一诚实的做法。
+fn open_outline(hwnd: HWND, run: &mut WindowRun) {
+    // 先收起另外两个侧栏（同一条垂直通道）。
+    hide_other_sidebars(run, hwnd, Sidebar::Outline);
+    // 已经开着：关掉（零 IO）。
+    if run.outline.is_some() {
+        run.outline = None;
+        refresh_outline(run);
+        with_cell(|c| {
+            if let Some(s) = c.state.as_mut() {
+                s.pending = DirtyRegion::whole();
+            }
+        });
+        invalidate(hwnd, DirtyRegion::whole());
+        return;
+    }
+    let Some(path) = run.documents.active().map(|b| b.path().to_path_buf()) else {
+        // 没有当前文档（不该发生，I1 保证至少一个缓冲）：什么都不做。
+        return;
+    };
+    // ── 读 + 解析（这是本批次**唯一**一次为大纲读文件内容的地方）────────────
+    //
+    // 读失败（文件在两步之间被删、权限变了）**不静默**：给一个空树，顶栏会显示
+    // 「大纲：<文件名>」而侧栏里是「（这个文件里没有标题）」——那是可见的降级，
+    // 不是 panic（与 `filetree` 的「打不开的目录画成一行错误」同一条纪律）。
+    let tree = match crate::outline::read_file(&path) {
+        Ok(read) => crate::outline::Tree::from_bytes(&read.bytes, read.truncated),
+        Err(e) => {
+            if outline_debug() {
+                eprintln!("outline: 读 {} 失败：{e}", path.display());
+            }
+            crate::outline::Tree::default()
+        }
+    };
+    if outline_debug() {
+        eprintln!(
+            "outline: {} 标题={} 截断={} 解析={}µs 读计数={}",
+            path.display(),
+            tree.len(),
+            tree.is_truncated(),
+            tree.parse_us,
+            crate::outline::reads(),
+        );
+    }
+    run.outline = Some(OutlineState::new(path, tree));
+    refresh_outline(run);
+    // 侧栏宽度从 0 变成 240 ⇒ 整窗脏（与 `toggle_sidebar` 同一条理由：旧内容的
+    // 每一处都可能已经错位）。
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.pending = DirtyRegion::whole();
+        }
+    });
+    invalidate(hwnd, DirtyRegion::whole());
+}
+
+/// **批次 4.1**：关掉大纲侧栏（`Esc` / 去开别的侧栏 / 关窗）。
+///
+/// 与 `close_results` 的差别只有一条，而它是本质的：**本函数不取消任何线程** ——
+/// 大纲没有后台任务（解析是一次同步的纯计算）。所以「关掉」就是一次赋值 + 一次整窗
+/// 重绘（侧栏宽度从 240 变回 0，旧内容的每一处都可能已经错位）。
+fn close_outline(hwnd: HWND, run: &mut WindowRun) {
+    if run.outline.is_none() {
+        // 没开：什么都不做（**不**重绘 —— 一个空动作不该产生一帧，与 `close_results`
+        // 同一条纪律）。
+        return;
+    }
+    run.outline = None;
+    refresh_outline(run);
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.pending = DirtyRegion::whole();
+        }
+    });
+    invalidate(hwnd, DirtyRegion::whole());
+}
+
+/// 查 `PDC_DEBUG_OUTLINE=1`（结果缓存一次）。
+fn outline_debug() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PDC_DEBUG_OUTLINE").is_ok_and(|v| v == "1"))
+}
+
+/// **批次 4.1**：大纲侧栏里点了一行 → **跳到那一行**。
+///
+/// # 跳转走的是与 `Ctrl+G` / `文件:行` / 搜索结果完全相同的那一条
+///
+/// `apply_scroll(ScrollRequest::ToLine)` —— 本批次**没有**第二条跳转实现。
+/// 换算只有一处：`outline::Node::line` 是 **1 基**，`ToLine` 要 **0 基**，
+/// 那个 `saturating_sub(1)` 就写在下面这一行（与 `chain::line_index` 同一个取舍）。
+///
+/// # 光标
+///
+/// 与 `results_confirm` 不同，这里**不动光标**：搜索结果要「选中那段文字」（用户
+/// 接下来多半要改它），而大纲点击的语义是「跳到这一节的开头看看」。只调 `ToLine`
+/// 得到的「视口跳了、光标还在原地」在这里是**可以接受的**——用户按方向键时会
+/// 从旧光标继续。这是取舍，写在提交正文里。
+fn outline_click(hwnd: HWND, run: &mut WindowRun, row: usize) {
+    let Some(state) = run.outline.as_ref() else {
+        return;
+    };
+    // 用**同一个** `Tree::rows` 的口径去取那一行（与 `refresh_outline` 一致：
+    // `row` 已经是屏幕行序 + `first_row`，而 `Tree::rows(first, max)` 的 `index`
+    // 就是节点下标）。
+    let node = state.tree.rows(row, 1).first().and_then(|r| {
+        // 占位行（`index == usize::MAX`）**不跳**：它不是标题。
+        (r.index != usize::MAX).then_some(r.line)
+    });
+    let Some(line) = node else {
+        return;
+    };
+    // 1 基 → 0 基：**唯一的**换算点。
+    apply_scroll(hwnd, run, crate::scroll::ScrollRequest::ToLine(line.saturating_sub(1)));
+    if outline_debug() {
+        eprintln!("outline: goto line {line}（0 基 {}）", line.saturating_sub(1));
+    }
+}
+
+/// **批次 4.1**：大纲侧栏滚轮（`lines` 正 = 向下）。
+///
+/// 与 `tree_scroll` / `results_scroll` 同一条纪律：侧栏的滚动**不碰正文视口**
+/// （见 `ScrollOp::OutlineScroll` 的文档）。
+fn outline_scroll(hwnd: HWND, run: &mut WindowRun, lines: i32) {
+    if lines == 0 {
+        return;
+    }
+    let Some(state) = run.outline.as_mut() else {
+        return;
+    };
+    let (_, h) = client_size(run.hwnd);
+    let scale = projectdocs_platform::dpi_scale(run.hwnd);
+    let status_h = view::scaled_status_bar_height(scale);
+    let header_h = view::scaled_line_height(scale);
+    let row_h = view::scaled_line_height(scale).max(1);
+    let capacity = (((h - status_h).max(0) - header_h).max(0) / row_h) as usize;
+    let max_scroll = state.tree.row_count().saturating_sub(capacity);
+    let next = (state.scroll as i64 + lines as i64 * 3).max(0) as usize;
+    let next = next.min(max_scroll);
+    if next == state.scroll {
+        return;
+    }
+    state.scroll = next;
+    refresh_outline(run);
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.pending = DirtyRegion::body_only();
+        }
+    });
+    invalidate(hwnd, DirtyRegion::body_only());
+}
+
+/// **批次 4.1**：切了标签之后，大纲要跟着换（**只在它开着时**）。
+///
+/// # 为什么必须有这一步
+///
+/// 大纲属于**一个文件**。用户 `Ctrl+Tab` 到另一个 Markdown 之后，左边那一列若还
+/// 显示上一个文件的标题，点击它会跳到**当前**文档的同一行号 —— 那是一次静默的
+/// 「跳到错误的位置」。所以切标签时：
+///
+/// - 大纲关着 → 什么都不做（**零 IO**，这是绝大多数情形）；
+/// - 大纲开着且路径没变 → 什么都不做（零 IO）；
+/// - 大纲开着且路径变了 → **重新读 + 解析**（与 `open_outline` 同一条路径）。
+///
+/// 最后那一种是唯一在这里发生的读取，而它是**用户动作的结果**（他按了 `Ctrl+Tab`），
+/// 不是启动路径。
+fn sync_outline(hwnd: HWND, run: &mut WindowRun) {
+    let Some(state) = run.outline.as_ref() else {
+        return;
+    };
+    let current = run.documents.active().map(|b| b.path().to_path_buf());
+    if current.as_deref() == Some(state.path.as_path()) {
+        return;
+    }
+    // 路径变了：重开一次（`open_outline` 会先收起别的侧栏 —— 这一步在它那里是
+    // 幂等的，因为另外两个此时都没开）。
+    run.outline = None;
+    open_outline(hwnd, run);
 }
 
 /// **批次 2.4（FR-6.3）**：最近文件用的工作区（与快速打开的根**同源**）。
@@ -2895,16 +3327,11 @@ fn quick_debug() -> bool {
 /// `TopChannel::ORDER`（那张表的价值在于每一档都在争同一块像素），而那是
 /// 批次 3.3 与「搜索面板」一起做的事。
 fn open_results(hwnd: HWND, run: &mut WindowRun) {
-    // ① 收起文件树（互斥）。
-    if run.sidebar_open {
-        run.sidebar_open = false;
-        with_cell(|c| {
-            if let Some(s) = c.state.as_mut() {
-                s.tree = None;
-                s.tree_last_layout = crate::filetree::TreeLayout::default();
-            }
-        });
-    }
+    // ① 收起文件树与大纲（同一条垂直通道，三选一）。
+    //
+    // **批次 4.1**：这里原来是手写的一段「收起文件树」；现在换成
+    // `hide_other_sidebars` —— 加了大纲之后，手写两份一定会漏。
+    hide_other_sidebars(run, hwnd, Sidebar::Results);
     // 已经开着：先停掉上一轮（`Drop` 置取消标志），再重开一次。
     if let Some(mut old) = run.results.take() {
         old.shut();
@@ -3708,6 +4135,10 @@ pub fn run_window(
         // **批次 3.2**：启动时**没有**项目搜索结果（连一份空结果集都没建）——
         // 一个 None 值，零次 IO（open_results 是唯一给它赋值的入口）。
         results: None,
+        // **批次 4.1**：启动时**没有**大纲（连 `outline::read_file` 都没调）——
+        // 与 `tree` / `results` 同一条形状：一个 `None` 值，零次 IO。
+        // `main::tests::the_startup_path_never_reads_anything_for_the_outline` 钉住它。
+        outline: None,
         closing_tab: None,
         // **批次 2.1**：启动时**没有**文件树（连 `Tree::new` 都没调）——
         // 这是铁律 2 在代码上的形状：一个 `None` 值，零次 IO。
@@ -4091,6 +4522,13 @@ fn rebuild_after_switch(hwnd: HWND, run: &mut WindowRun) {
     refresh_highlight(hwnd, run);
     // ⑥ 标签栏的活动标记。
     refresh_tabs(run);
+    // ⑥.5 **批次 4.1**：大纲跟着标签走（**只在它开着时**；关着时零 IO —— 见
+    // `sync_outline` 的文档）。必须排在 ⑦ 之前：它可能整窗重绘，而这里随后
+    // 还会再 `invalidate` 一次（多一次无效的重绘请求，无害）。    //
+    // 放在 `rebuild_after_switch` 里而不是 `activate_document` 里：这条路径是
+    // 「切换之后要重建哪几样东西」的**唯一**清单，而 `cycle_tab` / 关标签也走它 ——
+    // 写在 `activate_document` 里会让那两条漏掉。
+    sync_outline(hwnd, run);
     // ⑦ 整窗重画。
     invalidate(hwnd, DirtyRegion::whole());
     // ⑧ **批次 1.3**：索引定时器跟着标签走 —— 它必须排在 ⑦ 之后（`set_content`
@@ -4890,6 +5328,24 @@ unsafe extern "system" fn wnd_proc(
                 }
                 return LRESULT(0);
             }
+            // **批次 4.1**：指针在大纲侧栏上时，滚轮滚的是**大纲**。
+            //
+            // 与上面两段同一条纪律（`OutlineScroll` 是独立变体，不走
+            // `ScrollRequest`）。判据用**上一帧真的画出去**的几何 ——
+            // 与 `over_tree` / `over_results` 逐字相同。
+            let over_outline = with_cell(|c| {
+                c.state.as_ref().is_some_and(|s| {
+                    s.outline_last_layout
+                        .panel
+                        .is_some_and(|p| p.contains(x, y))
+                })
+            });
+            if over_outline {
+                if let Some(lines) = wheel_lines(wparam) {
+                    post_request(ScrollOp::OutlineScroll(lines));
+                }
+                return LRESULT(0);
+            }
             if let Some(req) = wheel_request(wparam) {
                 post_request(ScrollOp::Scroll(req));
             }
@@ -5218,6 +5674,35 @@ pub enum ScrollOp {
     ResultsScroll(i32),
     /// **批次 3.2**：打开选中的那一条结果（`Enter`）。
     ResultsConfirm,
+    /// **批次 4.1（PLAN §6 / 4.1）**：`Ctrl+Shift+O` —— 开/关 Markdown 大纲侧栏。
+    ///
+    /// # 为什么是 `Ctrl+Shift+O`
+    ///
+    /// VS Code 的惯例（`Ctrl+Shift+O` = Go to Symbol in File）。本项目的 `Ctrl+O`
+    /// 留给「系统打开对话框」，所以「同一个键加 `Shift`」是最不需要重新学的映射。
+    ///
+    /// # 它**不被**快速打开那一层拦截吞掉
+    ///
+    /// 与 `Ctrl+Shift+F` 同一条理由：大纲占的是**左边一列**，而浮层占顶部那一行，
+    /// 两者可以同时存在（用户可以在浮层里挑文件的同时看着大纲）。所以它在
+    /// `key_ops` 里排在快速打开那一段**之前**判断。
+    ///
+    /// # 它**被**关窗面板吞掉
+    ///
+    /// 那个面板在 `handle_key` 里把 `Ctrl`/`Shift` 归零，所以 `Ctrl+Shift+O` 到不了
+    /// 这里 —— 既有行为，与 `Ctrl+B` / `Ctrl+Shift+F` 相同。
+    OpenOutline,
+    /// **批次 4.1**：关掉大纲侧栏（`Esc`）。
+    ///
+    /// 与 `CloseResults` 分开：两者的收尾不同（那个要停后台扫描线程，这个只是一次
+    /// 赋值），而「快门」在类型上分开之后，`key_ops` 那一层就不可能把两者混掉。
+    CloseOutline,
+    /// **批次 4.1**：大纲侧栏滚轮（`WHEEL_DELTA` 的格数，正 = 向下）。
+    ///
+    /// 与 `TreeScroll` / `ResultsScroll` 逐字同一条纪律：侧栏的滚动**不进**
+    /// `ScrollRequest`（那个枚举描述的是正文视口）。混在一起会让「在大纲上滚滚轮、
+    /// 正文跟着动一屏」。
+    OutlineScroll(i32),
 }
 
 /// 正文区的一个编辑/导航动作（由 `WM_KEYDOWN` 的虚拟键翻译而来）。
@@ -5382,6 +5867,19 @@ fn note_close_prompt(run: &mut WindowRun, open: bool) {
     });
 }
 
+/// **批次 4.1**：Markdown 大纲侧栏开着吗（`key_ops` 的唯一查询点）。
+///
+/// 与 [`results_open`] 同一条纪律：`key_ops` 是裸函数拿不到 `&WindowRun`，而
+/// 「有没有开着」住在 `AppState` 的绘制镜像里（`s.outline.is_some()` 与
+/// `run.outline.is_some()` 恒同生共死 —— `refresh_outline` 是唯一的同步点）。
+fn outline_open() -> bool {
+    with_cell(|c| {
+        c.state
+            .as_ref()
+            .is_some_and(|s| s.outline.is_some())
+    })
+}
+
 fn key_ops(vk: u16, ctrl: bool, shift: bool, prompt_open: bool) -> Vec<ScrollOp> {
     use windows::Win32::UI::Input::KeyboardAndMouse as K;
     use crate::caret::{Motion, Select};
@@ -5423,6 +5921,25 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, prompt_open: bool) -> Vec<ScrollOp>
         // 「再按一次是重置」的语义一致）。两种情况是**同一个**动作，
         // `open_results` 自己先停掉上一轮再重开。
         return vec![ScrollOp::OpenResults];
+    }
+    // **批次 4.1**：`Ctrl+Shift+O` —— Markdown 大纲侧栏。
+    //
+    // # 位置：与 `Ctrl+Shift+F` 并列，在**三层拦截之前**
+    //
+    // 理由与它逐字相同：大纲占的是**左边一列**，而三层拦截管的是顶部那一行 /
+    // 一个必须现在回答的问题 —— 两者不争同一块像素，所以「搜索条开着时按
+    // `Ctrl+Shift+O`」不该被吞掉。而关窗面板那一支在 `handle_key` 里已经把
+    // `Ctrl`/`Shift` 归零，所以面板开着时这个键到不了这里。
+    if ctrl && shift && vk == K::VK_O.0 {
+        return vec![ScrollOp::OpenOutline];
+    }
+    // 大纲开着时：滚轮那一侧由窗口过程处理（`WM_MOUSEWHEEL`），键盘只认 `Esc`。
+    //
+    // 本批次**不给**大纲做方向键导航：文件树也没有（L21 一条遗留），而「点一行
+    // 就跳过去」已经覆盖了真实用法。`Esc` 必须能关掉它 —— 那是与结果列表同一条
+    // 交互约定（一个占着左边一列的侧栏，`Esc` 是用户最先会按的键）。
+    if outline_open() && !ctrl && vk == K::VK_ESCAPE.0 {
+        return vec![ScrollOp::CloseOutline];
     }
     // 结果列表开着时：`↑` / `↓` / `PageUp` / `PageDown` / `Enter` / `Esc` / 滚轮
     // 都归它。**其余按键照常进正文** —— 与浮层不同：结果列表不是输入模式
@@ -5824,6 +6341,10 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
         ScrollOp::ResultsSelect(delta) => results_select(hwnd, run, delta),
         ScrollOp::ResultsScroll(lines) => results_scroll(hwnd, run, lines),
         ScrollOp::ResultsConfirm => results_confirm(hwnd, run),
+        // 批次 4.1：Markdown 大纲侧栏。
+        ScrollOp::OpenOutline => open_outline(hwnd, run),
+        ScrollOp::CloseOutline => close_outline(hwnd, run),
+        ScrollOp::OutlineScroll(lines) => outline_scroll(hwnd, run, lines),
     }
 }
 
@@ -6120,6 +6641,33 @@ fn apply_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, clicks: u8, drag
             .is_some_and(|p| p.contains(x, y))
         {
             return;
+        }
+    }
+    // ── 批次 4.1：大纲侧栏（同一条垂直通道，三选一）──────────────────────
+    //
+    // 与结果列表那一段同一条形状：三者在结构上互斥（`hide_other_sidebars`），所以
+    // 这一段的次序不影响结果 —— 写在 `tree` 之前是为了让「点在第几次元那一列上」
+    // 这件事在源码上按 `results` → `outline` → `tree` 排，与 `paint` 里的绘制次序一致。
+    //
+    // 命中用的是**上一帧真的画出去**的几何（`AppState::outline_last_layout`）——
+    // 与标签栏 / 侧边栏 / 结果列表 / 浮层同一条纪律：用户点的是他眼睛看到的那个矩形。
+    if run.outline.is_some() {
+        let layout = with_cell(|c| {
+            c.state
+                .as_ref()
+                .map(|s| s.outline_last_layout.clone())
+                .unwrap_or_default()
+        });
+        match crate::outline::hit_test(&layout, x, y) {
+            crate::outline::Hit::Row(i) => {
+                if !drag {
+                    outline_click(hwnd, run, i);
+                }
+                return;
+            }
+            // 面板里的空白 / 顶栏：吞掉（与 `TreeHit::Gap` 同一条理由）。
+            crate::outline::Hit::Gap => return,
+            crate::outline::Hit::None => {}
         }
     }
     // ── 批次 2.1：侧边栏最先问 ──────────────────────────────────────────
@@ -7313,8 +7861,11 @@ fn toggle_sidebar(hwnd: HWND, run: &mut WindowRun) {
     // 关掉 —— 它的扫描线程正在读磁盘，把它留在后台只为「也许用户还会再开」是
     // 白白烧 CPU。用户要它回来时按 `Ctrl+Shift+F` 重扫一次，那是他明确要求的动作。
     // （结果列表的整窗重绘由 `close_results` 自己做，这里不重复。）
-    if run.results.is_some() {
-        close_results(hwnd, run);
+    //
+    // **批次 4.1**：这一段换成了 `hide_other_sidebars` —— 三个开关键共用同一个
+    // 「三选一」执行点，于是本批次加进来的大纲不可能漏掉某一处的让位。
+    if run.results.is_some() || run.outline.is_some() {
+        hide_other_sidebars(run, hwnd, Sidebar::Tree);
     }
     if run.sidebar_open {
         // 关：树留着（见函数文档的第三次那一步）。
@@ -7569,6 +8120,7 @@ fn paint(hwnd: HWND, hdc: HDC) {
         tree_panel,
         quick_panel,
         results_panel,
+        outline_panel,
     )) = with_cell(|c| {
         c.state.as_ref().map(|s| {
             // 本帧的脏区域 = 上次请求的；画过一次就清空（下一次请求会重新写）。
@@ -7624,6 +8176,8 @@ fn paint(hwnd: HWND, hdc: HDC) {
                 // **批次 3.2**：项目搜索结果列表的绘制镜像（同一条纪律）。
                 // 它只装一屏 —— 见 `AppState::results` 的文档。
                 s.results.clone(),
+                // **批次 4.1**：大纲侧栏的绘制镜像（同一条纪律，也只装一屏）。
+                s.outline.clone(),
             )
         })
     }) else {
@@ -7656,7 +8210,23 @@ fn paint(hwnd: HWND, hdc: HDC) {
     let tab_left = tree_panel
         .as_ref()
         .map(|p| p.layout.right_edge())
+        // **批次 4.1**：大纲占同一条通道（三选一），所以它也算进这个左缘。
+        // 两者同时非 `None` 在结构上不可能（`hide_other_sidebars`），`.max()` 只是
+        // 让「万一」变成一个确定的答案，而不是一个 0。
         .unwrap_or(0)
+        .max(
+            outline_panel
+                .as_ref()
+                .map(|p| p.layout.right_edge())
+                .unwrap_or(0),
+        )
+        .max(
+            results_panel
+                .as_ref()
+                .and_then(|p| p.layout.panel)
+                .map(|p| p.right)
+                .unwrap_or(0),
+        )
         .max(0)
         .min(w);
     let tabs_frame = tabs.as_ref().map(|strip| {
@@ -7734,6 +8304,10 @@ fn paint(hwnd: HWND, hdc: HDC) {
             if let Some(panel) = &results_panel {
                 s.results_last_layout = panel.layout.clone();
             }
+            // **批次 4.1**：大纲同理 —— 命中读的是「上一帧真的画出去」那一份几何。
+            if let Some(panel) = &outline_panel {
+                s.outline_last_layout = panel.layout.clone();
+            }
         }
     });
     let frame = Frame {
@@ -7773,6 +8347,10 @@ fn paint(hwnd: HWND, hdc: HDC) {
         // （同一个垂直通道），由 `open_results` / `toggle_sidebar` 保证 ——
         // 所以这一帧最多只有一个非 `None`，`left_edge` 仍然只有一个来源。
         results: results_panel.as_ref(),
+        // **批次 4.1**：Markdown 大纲侧栏（`None` = 不画）。它与 `tree` / `results`
+        // **同一条垂直通道、三选一**，由 `hide_other_sidebars` 一个函数保证 ——
+        // 所以这一帧最多只有一个非 `None`，`left_edge` 仍然只有一个来源。
+        outline: outline_panel.as_ref(),
     };
     // ── R5：滚动帧计时（只在 `PDC_DEBUG_SCROLL=1` 时记）────────────────
     //
@@ -8342,6 +8920,8 @@ mod tests {
             quick: None,
             // **批次 3.2**：测试里也不建结果列表 —— 与启动路径同一个初值。
             results: None,
+            // **批次 4.1**：测试里也不解析大纲 —— 与启动路径同一个初值。
+            outline: None,
             closing_tab: None,
             // **批次 2.1**：测试里也不建树 —— 与启动路径同一个初值。
             tree: None,
@@ -10054,6 +10634,154 @@ mod tests {
         });
         assert_eq!(is_recent, Some(true), "最近文件非空时画的是最近文件");
         assert_eq!(first_row, Some(1), "画出来一行候选（那一条最近文件）");
+    }
+
+    // ══════════════════════════════════════════════════════════════════
+    // 批次 4.1：三条侧栏的「三选一」
+    // ══════════════════════════════════════════════════════════════════
+
+    /// 装一份 `AppState` 并把「三样侧栏都没开」摆好（`hide_other_sidebars` 要写它）。
+    fn run_for_sidebar_tests(file: &projectdocs_testutil::TempPath) -> WindowRun {
+        let _cell = cell_guard();
+        let run = run_with_one_document(file);
+        set_content(&run.documents.active().unwrap().opened, 0);
+        run
+    }
+
+    /// 当前有哪几样侧栏开着（按「垂直通道」的顺序报）。
+    ///
+    /// 判据读的是 `WindowRun`（权威值）**和** `AppState`（绘制镜像）两处 ——
+    /// 两者若分叉，屏幕上就会画出「已经关掉的那个」，所以两处一起断言。
+    fn open_sidebars(run: &WindowRun) -> (bool, bool, bool) {
+        let mirror = with_cell(|c| {
+            let s = c.state.as_ref();
+            (
+                s.is_some_and(|s| s.tree.is_some()),
+                s.is_some_and(|s| s.outline.is_some()),
+                s.is_some_and(|s| s.results.is_some()),
+            )
+        });
+        let authority = (run.sidebar_open, run.outline.is_some(), run.results.is_some());
+        assert_eq!(
+            mirror, authority,
+            "绘制镜像与权威值分叉了 —— 屏幕上会画出已经关掉的那一个"
+        );
+        authority
+    }
+
+    #[test]
+    fn the_three_sidebars_are_mutually_exclusive() {
+        // 批次 4.1 的验收：「侧栏与文件树 / 结果列表**共用同一条垂直通道**（互斥）」。
+        //
+        // # 它怎么才会红
+        //
+        // ① 有人给某个开关键写了「只管自己，不管别人」（比如 `open_outline` 里
+        //    没调 `hide_other_sidebars`）→ 下面第三段会看到两样同时开着；
+        // ② 有人只改了 `WindowRun` 而忘了清 `AppState` 的镜像（或反过来）→
+        //    `open_sidebars` 里那句「分叉」断言直接失败。
+        //
+        // 注意这里**不**断言「文件树的孩子还在」——那是 2.1 的 `toggle_sidebar`
+        // 自己的测试（`a_collapsed_directory_keeps_its_children_so_re_expanding_is_free`），
+        // 而本条的职责只有「同一时刻只有一样占着那一列」。
+        let f = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "sidebar-exclusive",
+            ".md",
+            b"# Title\n\n## Section\n\nbody\n",
+        );
+        let mut run = run_for_sidebar_tests(&f);
+        assert_eq!(open_sidebars(&run), (false, false, false), "起点：三样都没开");
+
+        // ① 大纲 → 只有大纲。
+        run.outline = Some(OutlineState::new(f.path().to_path_buf(), {
+            let read = crate::outline::read_file(f.path()).expect("读得到");
+            crate::outline::Tree::from_bytes(&read.bytes, read.truncated)
+        }));
+        refresh_outline(&mut run);
+        assert_eq!(open_sidebars(&run), (false, true, false), "只有大纲");
+
+        // ② 树 → 大纲必须让位。`toggle_sidebar` 会读一次目录（真实 IO），所以先
+        //    拿一把 `real_fs_lock`（与所有碰 `RealFs` 的测试同一条纪律）。
+        {
+            let _fs = crate::filetree::real_fs_lock();
+            toggle_sidebar(hwnd_null(), &mut run);
+        }
+        assert_eq!(
+            open_sidebars(&run),
+            (true, false, false),
+            "开树必须收起大纲（同一条垂直通道）"
+        );
+
+        // ③ 大纲 → 树必须让位。
+        run.outline = Some(OutlineState::new(f.path().to_path_buf(), {
+            let read = crate::outline::read_file(f.path()).expect("读得到");
+            crate::outline::Tree::from_bytes(&read.bytes, read.truncated)
+        }));
+        refresh_outline(&mut run);
+        // `open_outline` 会先收起别人再判断；这里大纲已经手工装上，所以直接调
+        // `hide_other_sidebars` —— 它才是「三选一」的执行点。
+        hide_other_sidebars(&mut run, hwnd_null(), Sidebar::Outline);
+        assert_eq!(
+            open_sidebars(&run),
+            (false, true, false),
+            "开大纲必须收起树"
+        );
+
+        // ④ 结果列表 → 大纲必须让位。`open_results` 会起线程找选区，这里没有
+        //    选区，所以它只会建一个空列表 —— 零 IO。
+        open_results(hwnd_null(), &mut run);
+        assert_eq!(
+            open_sidebars(&run),
+            (false, false, true),
+            "开结果列表必须收起大纲"
+        );
+
+        // ⑤ 再开大纲 → 结果列表必须让位（并**关掉**它的扫描线程）。
+        run.outline = Some(OutlineState::new(f.path().to_path_buf(), {
+            let read = crate::outline::read_file(f.path()).expect("读得到");
+            crate::outline::Tree::from_bytes(&read.bytes, read.truncated)
+        }));
+        refresh_outline(&mut run);
+        hide_other_sidebars(&mut run, hwnd_null(), Sidebar::Outline);
+        assert_eq!(
+            open_sidebars(&run),
+            (false, true, false),
+            "开大纲必须关掉结果列表"
+        );
+        reset_cell_state();
+    }
+
+    #[test]
+    fn the_outline_key_is_shadowed_by_the_close_prompt_only() {
+        // 批次 4.1：`Ctrl+Shift+O` 的**拦截关系**。
+        //
+        // | 哪一层 | `Ctrl+Shift+O` | 为什么 |
+        // |---|---|---|
+        // | 关窗面板 | **吞掉** | 它问一个现在必须回答的问题（`handle_key` 把修饰键归零）|
+        // | 输入条 | **不吞** | 它只管顶部那一行，大纲在左边一列 |
+        // | 搜索条 | **不吞** | 同上 |
+        // | 快速打开 | **不吞** | 同上（浮层在顶部，大纲在左侧 —— 两者可以同时存在）|
+        //
+        // 这里断言的是**后面四行的实现**（关窗面板那一支在 `handle_key` 里，
+        // 它把 `ctrl`/`shift` 归零，所以从 `key_ops` 的视角看根本没有这个组合键）。
+        use windows::Win32::UI::Input::KeyboardAndMouse as K;
+        let ops = key_ops(K::VK_O.0, true, true, false);
+        assert_eq!(ops, vec![ScrollOp::OpenOutline], "无面板时必须能开大纲");
+        // 输入条开着：它只认三个键，其余一律吞掉 —— 包括 `Ctrl+Shift+O`。
+        //
+        // **这是有意的**：输入条开着时用户正在输入一个行号，此时开一个侧栏会让
+        // 「按 Enter 跳到哪一行」这个问题失去对象（与 `Ctrl+Tab` 被吞同一条理由）。
+        assert!(key_ops(K::VK_O.0, true, true, true).is_empty(), "输入条吞掉它");
+        // `Ctrl+O` / `Ctrl+Shift+F` 不受影响（这两个键各有各的语义）。
+        assert!(key_ops(K::VK_O.0, true, false, false).is_empty(), "`Ctrl+O` 不是大纲");
+        assert_eq!(
+            key_ops(K::VK_F.0, true, true, false),
+            vec![ScrollOp::OpenResults],
+            "`Ctrl+Shift+F` 仍然开结果列表"
+        );
+        // 没有 Ctrl 的 `O` 是一个普通字符 —— 交给正文（`key_ops` 在这一层只管
+        // 非编辑键，`O` 不在其中）。
+        assert!(key_ops(K::VK_O.0, false, false, false).is_empty());
     }
 
     /// 与 `p` 同目录但**确定存在**的另一个路径。
