@@ -107,6 +107,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "projectdocs-conformance"
+version = "0.1.0"
+dependencies = [
+ "projectdocs-testutil",
+]
+
+[[package]]
 name = "projectdocs-core"
 version = "0.1.0"
 dependencies = [

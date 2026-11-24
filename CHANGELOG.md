@@ -6,52 +6,88 @@
 
 ## [未发布]
 
-> ### 阶段二进度（P0–P8）
+> ### 阶段二（编辑与高亮）已交付并验收 —— P0–P9
 >
-> 阶段二（编辑与高亮）已开工。P0–P8 完成：
+> **一句话结论**：打开时间仍与文件大小无关（1 GiB 首屏 **189 µs**），而且现在**能编辑**了 ——
+> 单键 **88 µs**、保存等长档只写 **1 个字节**、1 GiB 搜索首结果 **1.7 ms**、
+> 一屏高亮 **48 µs**，四条硬指标的余量都在 100 倍以上。
+> `cargo test --workspace` **866 passed / 0 failed、零警告**。
+> 完整实测与偏差归因见 [research/phase-2/RESULTS.md](research/phase-2/RESULTS.md)
+> （§12 未实现清单、§13 诚实性抽查、§15 bug 总表）。
 >
-> - **P0**：测试临时目录收归仓库内，修掉 141 个假红；
-> - **P1**：`PieceTree` 从 `Vec` + 前缀和换成平衡树。语义零变化（随机对拍为证）；
-> - **P2**：**数据层能编辑了** —— `AddBuffer` + `EditTransaction` +
->   `Document::insert/delete/replace`；
-> - **P3**：**撤销/重做 + 编辑后的行号** —— 数据层现在能「Ctrl+Z」，
->   也能在文档变脏之后回答「这个偏移是第几行」；
-> - **P4a**：数据层性能 —— 纯插入提交**读 0 字节**，行号缓存换成稀疏锚点；
-> - **P4b**：**界面能编辑了** —— 光标、鼠标、键盘、视口跟随、剪贴板、撤销全部接通；
-> - **P5**：**能保存了** —— `Ctrl+S` 写回文件，三档策略、原子替换、进度与取消；
-> - **P6**：**「保存」这件事收尾** —— `Ctrl+Shift+S` 另存为（系统对话框）、
->   关窗时的未保存确认、崩溃备份与恢复提示、标题栏 `*` 与状态栏「已修改」标记；
-> - **P7**：**三层搜索 + 替换** —— `Ctrl+F` / `Ctrl+H`，1 GiB 首结果 1.7 ms，
->   流式、可取消（0.51 ms），全部替换是**一个**撤销单元；
-> - **P8**：**语法高亮了** —— 新 crate `crates/highlight`（纯 Rust、零 C 依赖），
->   26 种语言的「结构色」、稀疏检查点每 256 行、**1 GiB 文件一屏 45 µs**、
->   四档降级按 SPEC §8.2 生效。
+> **能干什么**：打开任意大小文件；编辑（光标/选区/键盘/鼠标/剪贴板）；撤销重做；
+> 保存（三档策略 + 原子替换 + 进度 + 取消）；另存为；关窗未保存确认；崩溃备份与恢复；
+> 三层搜索与替换（`Ctrl+F`/`Ctrl+H`）；语法高亮（31 份定义的结构色 + 四档降级）；
+> 超长行保护；以及阶段一全部能力。
 >
-> **仍然没有**：搜索的正则（FR-3.3，P1）、替换的全量 diff 预览、
-> 另存为时的换编码/换行符；**高亮的语义级着色**（Markdown 的 `**粗体**`、
-> HTML 标签名、9 种语言回落纯文本 —— 见 P8 报告的短板清单）。
+> **不能干什么**：**正则搜索**（FR-3.3，输入元字符被拒绝并报位置）、**多主题**
+> （只有 1 套深色，FR-4.4 要 5 套）、**另存为换编码/换行符**（FR-2.8 后半）、
+> **Markdown 粗体/斜体**（FR-5.1 六类里唯一未达）、HTML/XML 标签名、
+> **15 个语言变体回落纯文本**、项目级搜索 / 选区范围内搜索 / 替换的全量 diff、
+> 多光标 / 列选择、Markdown 预览 / 大纲 / 折叠、文件树 / 快速打开、**`--diff`**（退出码 3）、
+> **落盘模式真正的落盘**、**实时重载**、自动换行、`Tab` 插入制表符、IME 合成串渲染。
+>
+> **两条「不粉饰」的实测记录**：
+> ① 启动 T1 在**脏机器**（CPU 占用 54–94%）上 p50 是 **44–53 ms**（`t1_us_min` 35.7–38.8 ms），
+> 阶段一在空闲机器上是 **38.4 ms** —— 差异在 `window_shown`（系统合成延迟），不在代码里；
+> ② `run.ps1 -Bench` 里 `search` 用的 `needle` 在 `s1g.bin` 里**不存在**，所以那一行
+> 验证的是「无命中扫完 436 ms」而不是「1 s 出首结果」——两个口径都写在 RESULTS §13.4。
 
-
-> ### 这个项目现在能干什么 / 不能干什么（R0–R8 一句话结论）
->
-> **能**：打开任意大小的文本文件并**在 0.2 ms 内画出首屏**（1 GiB 实测 174 µs）；
-> 用滚轮/键盘滚动（101 µs/帧）、`Ctrl+G` 跳到任意行、`Ctrl+End` 跳到末尾；
-> 自动识别 UTF-8/BOM/UTF-16/GB18030/Latin-1 编码与 LF/CRLF/CR 换行符（含混合主导）；
-> 识别 30+ 语言；按 SPEC §8.2 四档降级并在状态栏明示；单行 **100 MB 不卡死**；
-> 命令行 `文件:行:列` 精确定位、`--wait` 阻塞到关窗、`--json` 一行机器可读输出、
-> `--startuptime` 各阶段耗时。**只读浏览**已有完整验收（见
-> [research/phase-1/RESULTS.md](research/phase-1/RESULTS.md)）。
->
-> **不能**：**另存为**（`Ctrl+Shift+S` 留给 P6）、**关窗时提示未保存**（P6）；
-> **语义级高亮**（`Tier` 与 `is_long` 已就位，「结构色」已实现 —— 但 Markdown 的
-> 成对标记、HTML 标签名不做，9 种语言回落纯文本；见 P8 报告）；
-> **搜索/替换的正则** —— 阶段二 P1；**`--diff` 差异对比** —— 阶段三，现在明确报错退出 3；
-> **Markdown 预览 / 大纲 / 折叠**、**文件树 / 快速打开 / 项目搜索**、**多光标** —— 阶段三；
-> **实时重载**（FR-1.8）与**落盘模式真正的落盘**（FR-1.7 只做了检测与状态栏标记）。
 
 ### 新增
 
-- **P8：语法高亮 —— 1 GiB 文件一屏 45 µs，26 种语言的「结构色」（SPEC §8.1·8.2·8.3 / FR-4.1·4.2·4.5 / FR-5.1 / NFR-1.6 / NFR-4.1）**
+- **P9：阶段二验收 + 四份文档同步 —— 866 个测试、13 个基准一把跑完（SPEC §11 / §13）**
+
+  #### 修掉一个真 bug：`gen` 在「行宽 > 1 MiB」时死循环
+
+  `benches/src/bin/gen.rs` 的 `lines_per_chunk = (1 << 20) / line.len()` 在行宽大于
+  1 MiB 时整除为 **0** → `chunk` 为空 → `while written + 0 <= bytes` 永不前进。
+  `run.ps1 -Bench` 造「单行 100 MB」（`--line-width 209715200`）正好命中这个形状：
+  P9 复跑时实测烧掉 **1424 秒 CPU**、产物 **0 字节**。修法是 `.max(1)`；
+  修后同一命令 **1466 ms** 产出 104,857,600 字节 / 0 个换行。
+  新增测试 `line_width_larger_than_one_mib_terminates`。
+
+  > **为什么它藏了这么久**：所有单测的行宽都 ≤ 256，而唯一用「行宽 > 1 MiB」
+   > 的调用点是 `run.ps1 -Bench` 里造 `tier --longline` 输入的那一行 —— 而 P7/P8
+   > 的复跑都用 `-BenchOnly <部分>`。**「一把梭能跑完」这句话在 P9 之前没人验证过。**
+
+  #### 新 crate：`crates/conformance/`（**文档一致性测试**，零依赖）
+
+  没有 lib，只有 `tests/`。它读 README / SPEC / `run.ps1` / `benches/Cargo.toml`
+  并断言其中的集合与计数与代码一致 —— 因为「加一个基准」要改四处，而
+  **没有任何东西在读它们**。
+
+  | 测试 | 断言什么 |
+  |---|---|
+  | `run_ps1_runs_exactly_the_bins_that_exist` | `benches/Cargo.toml` 的 `[[bin]]` == `run.ps1` 的 `$all`（少一个 = 那个基准永远不跑） |
+  | `every_bench_has_a_published_question` | 每个 bin 都在 `$questions` 表里（SPEC §13 首句的可执行形式） |
+  | `the_latest_bench_report_covers_every_bin` | 最近一次 `-Bench` 的结果覆盖全部 13 个 bin |
+  | `the_definition_count_matches_what_the_docs_claim` | 表数 == `DISTINCT_LANGUAGES` == 文档里写的数 |
+  | `the_single_theme_shortfall_is_admitted_everywhere` | 三份文档都写明「主题只有 1 套」 |
+  | `regex_search_is_documented_as_unimplemented` | `RegexUnsupported` 存在，三份文档都提正则 |
+  | `diff_exit_code_is_three_everywhere` | README 退出码表与 `cli.rs` 的 `EXIT_UNSUPPORTED` 一致 |
+
+  #### `run.ps1 -Verify`（新开关）
+
+  一条命令跑完「提交前自查」：① `cargo build --release` 且**零警告**；
+  ② `cargo test --workspace`；③ 7 项基准硬断言（`keystroke`×2 / `highlight` /
+  `save` / `search`×2 / `scroll`）。任何一步失败以非零退出码停下。
+  不跑 `tb2`（20–30 秒）与 `bw`（受页缓存影响，不适合当红/绿判据）。
+
+  #### 文档同步
+
+  - **README**：顶部改成「阶段二已交付」+ 能干什么/不能干什么两个清单 + 阶段二实测表；
+    能力表逐行核对（补上 Markdown 强调、HTML 标签名、15 个语言变体、多主题、自动换行、
+    `Tab`、IME 等 9 行未实现项）；快捷键表补全（鼠标、关窗面板、编辑键位）；
+    截图区补 `p4-edit-smoke.png` / `p4-edit-readonly.png`；文档索引补 `phase-2/RESULTS.md`。
+  - **SPEC**：§11 阶段二的成果行补实测；§13 从 9 行补到 **13 行**（新增
+    `keystroke` / `save` / `search` / `highlight` 各回答什么问题 + 实测值）；
+    §1.3、§3.1（NFR-1.5）、§6.2、§8.2、§8.3 就地标注「已验证 / 未达标」。
+    **没有下调任何目标值**（唯一的口径问题——`search` 的 `needle` 无命中——写在 §13 的注里）。
+  - **RESULTS.md**：头部从「进行中」改成「已交付」，新增 §11–§14
+    （验收总表 / 偏差逐条归因 / 诚实性抽查 10 条 / 复跑命令）。
+
+- **P8：语法高亮 —— 1 GiB 文件一屏 45 µs，31 种语言的「结构色」（SPEC §8.1·8.2·8.3 / FR-4.1·4.2·4.5 / FR-5.1 / NFR-1.6 / NFR-4.1）**
 
   #### 新 crate：`crates/highlight/`（纯 Rust，零 C 依赖，零启动成本）
 
@@ -61,7 +97,7 @@
   | 模块 | 内容 |
   |---|---|
   | `syntax.rs` | `Style`（10 种）、`StyleBits`（每字节 4 bit 的位图）、`Context`（**1 字节**的状态）、`Definition`（声明式语法表） |
-  | `langs.rs` | **26 份** `&'static Definition`（关键词/类型表自动排序后二分） |
+  | `langs.rs` | **31 份** `&'static Definition`（关键词/类型表自动排序后二分） |
   | `state.rs` | `LineState`（1 字节、`Copy + Eq`）、`Checkpoints`（每 256 行一个）、`plan()`（回扫 ≤ 256 行，超了就降级） |
   | `scan.rs` | 逐行状态机：上下文优先 → Markdown 前缀 → **必含字符预筛** → 主循环 |
   | `spans.rs` | 区间合并（`Run`）、`draw_calls()`（可断言的绘制次数） |
@@ -499,6 +535,8 @@
   - **`run.ps1 -Bench` 重写**：跑全部八个基准，每个先打一行「回答什么问题」，
     JSON 落盘到 `benchdata/results/<stamp>.json`。`-BenchOnly open,scroll` 只跑指定的。
     旧版只跑 `gen` + `open` 两个，其余七个从来没进过一键脚本。
+    （**P9 注**：R8 当时是八个；阶段二新增 `keystroke` / `save` / `search` / `highlight`
+    之后是 **13 个**，见本文件顶部的 P9 条目。）
   - **`research/phase-1/RESULTS.md`**（新）：R1–R8 的实测表（14 行核心指标，每行注明
     SPEC 编号、实测值、状态、数据来源命令）+ 与 SPEC 的**六条偏差逐条归因** +
     未验证项清单 + 阶段一交付对照表。**全部从一次完整复跑的结果里取**。

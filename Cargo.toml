@@ -7,6 +7,9 @@ members = [
     "crates/platform",
     "crates/shell",
     "crates/testutil",
+    # P9：**文档一致性测试**。没有 lib，只有 `tests/`；它读 README / SPEC / run.ps1
+    # 并断言其中的集合与计数与代码一致（详见该 crate 的 Cargo.toml 与 tests/docs.rs）。
+    "crates/conformance",
     "benches",
 ]
 

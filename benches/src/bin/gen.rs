@@ -154,7 +154,13 @@ fn generate(a: &Args) -> Result<u64, String> {
     line.extend_from_slice(eol);
 
     // 一块 = 若干整行，目标 1 MiB，保证写入次数与文件大小成正比但系数很小。
-    let lines_per_chunk = (1 << 20) / line.len().max(1);
+    //
+    // **必须夹到 ≥ 1 行**：`run.ps1` 造「单行 100 MB」时 `--line-width` 比文件还大，
+    // 于是 `line.len()` > 1 MiB、整除结果是 **0** → `chunk` 为空 → 下面的
+    // `while written + 0 <= bytes` 永不前进、`rest` 也永不减少，**死循环**且文件停在
+    // 0 字节（P9 复跑时实测烧掉 1400 秒 CPU、产物 0 字节）。夹到 1 之后，
+    // 「一块 = 一行」，写入次数 = 行数，对本场景（1 行）就是 1 次。
+    let lines_per_chunk = ((1 << 20) / line.len().max(1)).max(1);
     let mut chunk = Vec::with_capacity(lines_per_chunk * line.len());
     for _ in 0..lines_per_chunk {
         chunk.extend_from_slice(&line);
@@ -245,6 +251,22 @@ mod tests {
         assert!(dn > sn * 10, "dense={dn} sparse={sn}");
         let _ = std::fs::remove_file(&pn);
         let _ = std::fs::remove_file(&pw);
+    }
+
+    #[test]
+    fn line_width_larger_than_one_mib_terminates() {
+        // P9 抓到的死循环：`--line-width` 大于 1 MiB 时 `lines_per_chunk` 整除成 0，
+        // 空 `chunk` 让两个 `while` 都不前进。这个形状正是 `run.ps1 -Bench` 造
+        // 「单行 100 MB」用的（`--bytes 104857600 --line-width 209715200`）。
+        // 用 1 MiB+1 的规模复现，几毫秒内必须结束。
+        let p = temp("wide-line");
+        // 这里刻意用「行宽 >> 文件大小」而不是真的 100 MB，避免测试本身变慢；
+        // 触发条件只取决于「line.len() > 1 MiB」，与文件大小无关。
+        let n = generate(&args(&p, 4096, 2_097_152, false)).unwrap();
+        assert_eq!(n, 4096);
+        let data = std::fs::read(&p).unwrap();
+        assert_eq!(data.len(), 4096);
+        let _ = std::fs::remove_file(&p);
     }
 
     #[test]

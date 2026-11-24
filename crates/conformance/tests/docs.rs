@@ -1,0 +1,329 @@
+//! **文档一致性测试**（P9）—— 把「文档里的数字」钉在「代码里的事实」上。
+//!
+//! # 为什么要这些测试
+//!
+//! 阶段二写出来的一批数字是**手抄**的：README 说「13 个基准」、SPEC 的 §13 表里
+//! 列了 13 行、`run.ps1` 的 `$all` 数组里 13 个名字、`benches/Cargo.toml` 里 13 个
+//! `[[bin]]`。四份东西描述同一个集合，而**没有任何东西在读它们**。任何一次「加一个
+//! 基准」只要漏改其中一处，文档就静默地开始说谎 —— 而且这种谎话的最坏形态是
+//! 「测试全绿、文档说支持」。
+//!
+//! 前几个 P 的报告里反复出现同一类事（§8.8 第 4/5 条、§9.8 第 4 条：测试断言了
+//! 共享可变状态；§10.4 的两处手算错）。这个是同一个病根在**文档**上的版本：
+//! 断言落在「我以为」而不是「可执行的形式」上。所以修法也一样 —— 改成一个跑得起来
+//! 的判据。
+//!
+//! # 这些测试**不**做的事
+//!
+//! 它们不测性能、不跑基准、不读 `benchdata/`（那目录不进仓库，CI 上不存在）。
+//! 只做「静态事实」的核对：某个名字集合在两个地方是否相同、某个计数的文档说法与
+//! 代码常量是否一致。
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+/// 仓库根。集成测试的 `CARGO_MANIFEST_DIR` 是 `crates/conformance`，上两级是根。
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .expect("crates/conformance 的上两级是仓库根")
+        .to_path_buf()
+}
+
+fn read(rel: &str) -> String {
+    let p = repo_root().join(rel);
+    std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("读 {} 失败: {e}", p.display()))
+}
+
+/// 从 `benches/Cargo.toml` 里取出全部 `[[bin]] name = "..."`。
+///
+/// 这是「一个 bin 一行 JSON」的**唯一**口径来源 —— 下面的测试都拿它当参照。
+fn bench_bins() -> BTreeSet<String> {
+    let text = read("benches/Cargo.toml");
+    let mut out = BTreeSet::new();
+    let mut waiting_for_name = false;
+    for line in text.lines() {
+        let t = line.trim();
+        if t == "[[bin]]" {
+            waiting_for_name = true;
+            continue;
+        }
+        if waiting_for_name {
+            if let Some(rest) = t.strip_prefix("name") {
+                if let Some(v) = rest.split('"').nth(1) {
+                    out.insert(v.to_string());
+                    waiting_for_name = false;
+                }
+            } else if !t.is_empty() && !t.starts_with('#') {
+                // 允许 `path = ...` 等字段出现在 name 之前/之后，这里只等 name。
+            }
+        }
+    }
+    out
+}
+
+/// 从 `run.ps1` 里取出 `$all = @('gen', 'open', ...)` 那个数组。
+fn run_ps1_all() -> BTreeSet<String> {
+    let text = read("run.ps1");
+    let line = text
+        .lines()
+        .find(|l| l.trim_start().starts_with("$all = @("))
+        .expect("run.ps1 里必须有 `$all = @(...)` 这个基准全集");
+    let inner = line
+        .split_once("@(")
+        .and_then(|(_, rest)| rest.split_once(')'))
+        .map(|(inner, _)| inner)
+        .expect("`$all = @(` 之后的括号必须闭合");
+    inner
+        .split(',')
+        .map(|s| s.trim().trim_matches('\'').trim_matches('"').to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+// ───────────────────────────────────────────────────────────────────────────
+// 1. 基准集合：四份描述必须是同一个集合
+// ───────────────────────────────────────────────────────────────────────────
+
+/// `benches/Cargo.toml` 的 `[[bin]]` 与 `run.ps1` 的 `$all` 必须**完全相同**。
+///
+/// 这是最重要的一条：少一个 `[[bin]]` → 脚本找不到 exe；少一个 `$all` 条目 →
+/// 那个基准永远不会在 `-Bench` 里跑（P9 之前 `bw`/`tb2`/`tier` 就是这样漏掉的）。
+#[test]
+fn run_ps1_runs_exactly_the_bins_that_exist() {
+    let bins = bench_bins();
+    let ran = run_ps1_all();
+    let missing_from_script: Vec<_> = bins.difference(&ran).cloned().collect();
+    let missing_from_manifest: Vec<_> = ran.difference(&bins).cloned().collect();
+    assert!(
+        missing_from_script.is_empty() && missing_from_manifest.is_empty(),
+        "基准集合不一致：\n  benches/Cargo.toml 有而 run.ps1 不跑: {missing_from_script:?}\n  \
+         run.ps1 跑而 benches/Cargo.toml 没有: {missing_from_manifest:?}"
+    );
+}
+
+/// `run.ps1` 里每个基准都必须有一句「它回答什么问题」（`$questions` 表）。
+///
+/// SPEC §13 的首句就是「每个只回答一个问题」。表格里漏一行不会让脚本坏掉，
+/// 但会让人在看输出时猜这个 bin 在测什么 —— 那正是 §13 想避免的。
+#[test]
+fn every_bench_has_a_published_question() {
+    let ran = run_ps1_all();
+    let text = read("run.ps1");
+    // `$questions = @{ ... }` 到下一个顶层 `}` 为止。
+    let table = text
+        .split_once("$questions = @{")
+        .and_then(|(_, rest)| rest.split_once("\n    }"))
+        .map(|(t, _)| t)
+        .expect("run.ps1 里必须有 `$questions = @{ ... }` 表");
+    let mut documented = BTreeSet::new();
+    for line in table.lines() {
+        let t = line.trim();
+        if t.starts_with('#') || t.is_empty() {
+            continue;
+        }
+        if let Some((k, _)) = t.split_once('=') {
+            documented.insert(k.trim().trim_matches('\'').trim_matches('"').to_string());
+        }
+    }
+    let missing: Vec<_> = ran.difference(&documented).cloned().collect();
+    assert!(
+        missing.is_empty(),
+        "这些基准在 $all 里但 $questions 表里没有对应的问题：{missing:?}"
+    );
+}
+
+/// `-Bench` 跑完的 `benchdata/results/<stamp>.json` 必须是 **13 行、每行一个 JSON、
+/// `probe` 字段恰好覆盖全部基准**。
+///
+/// 这一条读的是**最近一次真实运行**的产物（`benchdata/` 不进仓库，所以没有该目录时
+/// 自动跳过 —— CI 上不该因为「没跑过基准」而红）。它测的是「一把跑完」这句话是否成立：
+/// 只要 `run.ps1` 里某个 bin 静默失败、或者某一行输出不是 JSON，这里就会看到行数对不上。
+#[test]
+fn the_latest_bench_report_covers_every_bin() {
+    let dir = repo_root().join("benchdata/results");
+    if !dir.is_dir() {
+        eprintln!("跳过：{} 不存在（没跑过 -Bench 的机器上不判这一条）", dir.display());
+        return;
+    }
+    let newest = std::fs::read_dir(&dir)
+        .expect("列 benchdata/results")
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+        .max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok())
+        .map(|e| e.path());
+    let Some(path) = newest else {
+        eprintln!("跳过：{} 里还没有结果文件", dir.display());
+        return;
+    };
+    let text = std::fs::read_to_string(&path).expect("读最新结果文件");
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    let expected = bench_bins();
+    // **一个 bin 可以合法地吐多行**：`open` 跑两个尺寸、`save` 跑四档、
+    // `highlight` 跑四档 + 两个文件、`search` 跑五种模式、`tier` 跑三个输入。
+    // 所以判据不是「行数 == bin 数」，而是两条：
+    //   ① 每个 bin 至少有一行（下面用 `uncovered` 断言）；
+    //   ② 行数 ≥ bin 数（一把跑完至少每 bin 一行）。
+    // 第一版把判据写成 `lines.len() == expected.len()`，于是 30 行的正常结果被判红
+    // ——**错误的断言比没有断言更糟**，它会把一次成功的复跑说成失败。
+    assert!(
+        lines.len() >= expected.len(),
+        "{} 里只有 {} 行，比 benches/Cargo.toml 的 {} 个 bin 还少 —— \
+         有些基准根本没跑",
+        path.display(),
+        lines.len(),
+        expected.len()
+    );
+    let mut seen = BTreeSet::new();
+    for (i, line) in lines.iter().enumerate() {
+        assert!(
+            line.trim_start().starts_with(r#"{"probe":""#),
+            "第 {} 行不是以 {{\"probe\":\" 开头的 JSON：{}",
+            i + 1,
+            line
+        );
+        let probe = line
+            .trim_start()
+            .split_once(r#"{"probe":""#)
+            .and_then(|(_, rest)| rest.split_once('"'))
+            .map(|(name, _)| name.to_string())
+            .expect("probe 字段");
+        // `probe` 字段与 bin 名**不总是相同**：`scroll --jump-end` 报的是
+        // `scroll_jump_end`（同一个 bin 的第二种测量）。所以判据是「它属于某个 bin」，
+        // 用前缀匹配：`scroll_jump_end`.starts_with(`scroll`) ✅。
+        // 一个 `probe` 名若谁也不属于，说明有基准在写一个没人认识的名字 ——
+        // 那正是「结果文件按 probe 分派」会静默丢掉它的情形。
+        assert!(
+            expected.iter().any(|b| probe.starts_with(b.as_str())),
+            "第 {} 行的 probe `{probe}` 不对应 benches/Cargo.toml 里的任何 bin：{expected:?}",
+            i + 1
+        );
+        seen.insert(probe);
+    }
+    // 同一个 bin 可以合法地产出多行（`open` 跑两个尺寸、`save` 跑四档），
+    // 所以这里只能断言「覆盖」，不能断言「相等」。
+    let uncovered: Vec<_> = expected.difference(&seen).cloned().collect();
+    assert!(uncovered.is_empty(), "结果文件里缺这些基准的输出：{uncovered:?}");
+}
+
+// ───────────────────────────────────────────────────────────────────────────
+// 2. 文档里那些「数得出来」的数字
+// ───────────────────────────────────────────────────────────────────────────
+
+/// `langs.rs` 的真实定义表数量 == `DISTINCT_LANGUAGES` == README/SPEC 里说的数。
+///
+/// 口径：`static DEF_*` 共 **32** 个，其中 `DEF_PLAIN` 是**哨兵**（没有定义的语言
+/// 一律落到它，`is_noop()` 为真），不算「一份定义」。真实定义 = **31** 份，
+/// 与 `pub const DISTINCT_LANGUAGES: usize = 31` 同值。
+///
+/// 这条测试是 P9 的诚实性抽查里唯一**当场抓到的不一致**：代码里是 31，
+/// 而 README / SPEC / CHANGELOG / RESULTS 四份文档一律写「26 份」——
+/// 抄的是更早期的数。修法：文档改成 31，这条测试从此把两个数焊在一起。
+#[test]
+fn the_definition_count_matches_what_the_docs_claim() {
+    let text = read("crates/highlight/src/langs.rs");
+    // 形如 `static DEF_RUST: Definition = lang! {`：
+    // 取 `DEF_` 与第一个 `:` 之间的名字。**注意**这个 `:` 在 `: Definition` 里，
+    // 第一版忘了截它，于是名字成了 `PLAIN: Definition`，`== "PLAIN"` 永远为假
+    // —— 哨兵检查直接误报「哨兵不见了」。
+    let all: Vec<String> = text
+        .lines()
+        .filter_map(|l| {
+            let t = l.trim_start();
+            let rest = t
+                .strip_prefix("pub static ")
+                .or_else(|| t.strip_prefix("static "))?;
+            let name = rest.strip_prefix("DEF_")?;
+            Some(name.split(':').next().unwrap_or("").trim().to_string())
+        })
+        .collect();
+    assert!(
+        all.iter().any(|n| n == "PLAIN"),
+        "`DEF_PLAIN` 哨兵必须还在（没有定义的语言落到它）"
+    );
+    let real = all.iter().filter(|n| n.as_str() != "PLAIN").count();
+
+    // 代码里的两个「同一个数」必须一致：表数 == DISTINCT_LANGUAGES。
+    let distinct_line = text
+        .lines()
+        .find(|l| l.contains("pub const DISTINCT_LANGUAGES"))
+        .expect("langs.rs 里必须有 `pub const DISTINCT_LANGUAGES`");
+    let distinct: usize = distinct_line
+        .rsplit('=')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_end_matches(';')
+        .parse()
+        .unwrap_or_else(|_| panic!("DISTINCT_LANGUAGES 不是一个数：{distinct_line}"));
+    assert_eq!(
+        real, distinct,
+        "langs.rs 有 {real} 份真实定义，但 DISTINCT_LANGUAGES 写 {distinct} —— \
+         两个数必须相等（它会被 --json 输出给机器读）"
+    );
+
+    // 文档那一侧也要写着同一个数。
+    for doc in ["README.md", "research/phase-2/RESULTS.md", "CHANGELOG.md"] {
+        let d = read(doc);
+        assert!(
+            d.contains(&format!("{real} 份")) || d.contains(&format!("{real} 种")),
+            "{doc} 里应当写明「{real} 份定义 / {real} 种语言」这个口径（代码里就是 {real}）"
+        );
+    }
+}
+
+/// 主题只有 **1 套** —— 这是 P8 的已知短板（FR-4.4 要 5 套），三份文档都必须明说。
+#[test]
+fn the_single_theme_shortfall_is_admitted_everywhere() {
+    let readme = read("README.md");
+    let results = read("research/phase-2/RESULTS.md");
+    let spec = read("SPEC.md");
+    for (name, text) in [
+        ("README.md", &readme),
+        ("research/phase-2/RESULTS.md", &results),
+        ("SPEC.md", &spec),
+    ] {
+        assert!(
+            text.contains("1 套") || text.contains("只有 1") || text.contains("只有1"),
+            "{name} 必须如实写明「主题只有 1 套」（FR-4.4 的 5 套未达）"
+        );
+    }
+    // 而代码侧确实只有一个主题常量。
+    let theme = read("crates/highlight/src/theme.rs");
+    let themes = theme.matches("pub const DARK").count();
+    assert_eq!(themes, 1, "theme.rs 里应当恰好有 1 个 `pub const DARK`");
+}
+
+/// 正则搜索**未实现**，且三份文档都把它列在「不能干什么」里。
+#[test]
+fn regex_search_is_documented_as_unimplemented() {
+    // 代码侧：`regex_meta` 会拒绝元字符。
+    let search = read("crates/core/src/search.rs");
+    assert!(
+        search.contains("RegexUnsupported"),
+        "search.rs 里应当有 `RegexUnsupported` 这个显式的拒绝路径"
+    );
+    for doc in ["README.md", "research/phase-2/RESULTS.md", "SPEC.md"] {
+        let d = read(doc);
+        assert!(
+            d.contains("正则"),
+            "{doc} 必须提到正则搜索的现状（FR-3.3 未实现）"
+        );
+    }
+}
+
+/// `--diff` **未实现**且退出码是 3（README 的退出码表与 `--help` 必须一致）。
+#[test]
+fn diff_exit_code_is_three_everywhere() {
+    let readme = read("README.md");
+    assert!(
+        readme.contains("| 3 | 未实现的功能") || readme.contains("退出码 3") || readme.contains("退出 **3**"),
+        "README 的退出码表里必须有「3 = 未实现」"
+    );
+    let cli = read("crates/shell/src/cli.rs");
+    assert!(
+        cli.contains("EXIT_UNSUPPORTED: u8 = 3"),
+        "cli.rs 里必须有 `EXIT_UNSUPPORTED: u8 = 3`（3 = 未实现的功能，当前只有 --diff）"
+    );
+}

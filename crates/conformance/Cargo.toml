@@ -1,0 +1,20 @@
+[package]
+name = "projectdocs-conformance"
+description = "文档一致性测试：把 README/SPEC/run.ps1 里的可执行断言钉在代码上（P9）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+# 本 crate **没有 lib target**：它是一组 `tests/` 里的集成测试，跑 `cargo test --workspace`
+# 时自动执行。它存在的理由（P9 的教训）是：文档里的「13 个基准」「26 份定义」「1 套主题」
+# 这类数字，人抄一遍就会漂 —— 漂了没人发现，因为没有任何东西在读文档。
+#
+# **零依赖**：只读文件、数个数。结果文件的 JSON 只做「每行都以 `{"probe":"` 开头且
+# 大括号配平」的结构检查，不引 JSON 解析器 —— 引一个只为了检查 13 行是不是合法 JSON，
+# 代价（供应链 + 编译时间）大于收益。
+[dependencies]
+
+[dev-dependencies]
+projectdocs-testutil.workspace = true

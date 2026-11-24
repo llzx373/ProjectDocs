@@ -31,6 +31,26 @@
 .PARAMETER Test
     运行 cargo test --workspace。
 
+.PARAMETER Verify
+    **提交前自查**：一条命令跑完「构建 + 测试 + 关键基准的硬断言」。
+    依次做四件事，任何一步失败就立刻以非零退出码停下：
+
+      ① `cargo build --release`（要求**零警告**）
+      ② `cargo test --workspace`（全部测试，含 `crates/conformance` 的文档一致性测试）
+      ③ 关键基准的硬断言（这些 bin 自己会在不达标时返回非零退出码）：
+         keystroke（8 MiB + 1 GiB：单键 ≤ 16 ms、每键读量 ≤ 128 KiB）
+         highlight（一屏 ≤ 8 ms）
+         save      （等长档只写 1 字节、峰值额外内存 ≤ 16 MiB）
+         search    （1 GiB 首结果 ≤ 1 s、取消延迟 ≤ 200 ms）
+         scroll    （每帧 ≤ 128 KiB、与文件大小无关）
+      ④ 文档一致性（`cargo test -p projectdocs-conformance`，②已含，这里再单独点名）
+
+    **不跑** `tb2`（1 TiB 稀疏文件要 20–30 秒，且它测的是偏移运算，不是回归判据）
+    与 `bw`（吞吐受页缓存影响，不适合当红/绿判据）。
+
+    `-Verify` 只依赖 `benchdata/` 里的两个文件（`s8m.bin` / `s1g.bin`），
+    缺了就先用 `gen` 造 —— 它**不会**去动 `benchdata/` 以外的任何东西。
+
 .PARAMETER Probe
     构建并运行 benches 的探针；取值决定跑哪一个：
       `floor`   （默认）`probe`——进程内启动地板，输出一行 JSON
@@ -41,29 +61,38 @@
     窗口会留在桌面上，按 Alt+F4 或关掉即可。
 
 .PARAMETER Bench
-    **跑全部基准**（SPEC §13 的五个 + R5/R2/R7/P1/P4b 追加的五个），结果落到
-    `benchdata/results/<stamp>.json`（每行一个基准的 JSON 输出），并把每个基准
-    「回答什么问题」打出来。
+    **跑全部基准**（13 个 bin），结果落到 `benchdata/results/<stamp>.json`
+    （每行一个基准的 JSON 输出），并把每个基准「回答什么问题」打出来。
 
-    十个基准各自回答一个问题（这正是 SPEC §13「每个只回答一个问题」的落实）：
-      gen      能不能在秒级造出一个指定大小/行密度的测试文件？（不做测量）
-      open     打开要多久？它与文件大小有关吗？（映射 / 首屏 / 全索引）
-      bw       扫描吞吐与线程扩展性 —— 「索引必须并行」的直接验证
-      probe    进程启动地板（空程序 → 退出）有多高？
-      tb2      超大文件（1 TiB 稀疏）的偏移运算与窗口滑动
-      scroll   连续滚动每帧多久？读多少字节？（「滚动不读全文」的唯一直接证据）
-      edit     编辑成本随片段数还是随文件大小增长？（txn = 生产路径 / raw = 旧路径）
+    13 个基准各自回答一个问题（这正是 SPEC §13「每个只回答一个问题」的落实）：
+      gen       能不能在秒级造出一个指定大小/行密度的测试文件？（不做测量）
+      open      打开要多久？它与文件大小有关吗？（映射 / 首屏 / 全索引）
+      bw        扫描吞吐与线程扩展性 —— 「索引必须并行」的直接验证
+      probe     进程启动地板（空程序 → 退出）有多高？
+      tb2       超大文件（1 TiB 稀疏）的偏移运算与窗口滑动
+      scroll    连续滚动每帧多久？读多少字节？（「滚动不读全文」的唯一直接证据）
+      edit      编辑成本随片段数还是随文件大小增长？（txn = 生产路径 / raw = 旧路径）
+      startup   真的启动一次 editor，T1（进程内 main → 首帧提交）是多少？
+      tier      这个文件被判到哪一档？超长行会不会卡死？
       keystroke 一次按键多久、读多少字节？8 MiB 与 1 GiB 必须同一量级（NFR-1.5）
-      startup  真的启动一次 editor，T1（进程内 main → 首帧提交）是多少？
-      tier     这个文件被判到哪一档？超长行会不会卡死？
+      save      保存要多久、峰值额外内存多少、等长档是否真的只写改动字节？（NFR-2.2）
+      search    1 GB 里搜一个词组：多久出首结果（NFR-1.7 的 1 s）、多久扫完、取消延迟？
+      highlight 一屏 26 行着色多久（≤ 8 ms？）、回扫 256 行代价、四档各是多少？（§8.1）
 
     用法：
       .\run.ps1 -Bench                    跑全部
       .\run.ps1 -BenchOnly open,scroll    只跑指定的几个（逗号分隔）
 
-    耗时提示：全部跑一遍约 2–4 分钟（`tb2` 要 25 秒左右，`bw` 各 3 轮）。
+    耗时提示：全部跑一遍约 4–6 分钟（`tb2` 要 20–30 秒，`bw` 3 轮，
+    `save` 在 1 GiB 上要写满一通全量重写）。
+
+    > **`startup` 的测量纪律**（见 research/phase-1/RESULTS.md 开头）：
+    > 它在 `-Bench` 里紧跟 `tb2`（一个 20–30 秒、16384 次 mmap 的重活），
+    > T1 会被抬高到 ~49 ms；**单独跑三次是 38–40 ms**。要看 T1 请单独跑
+    > `.\run.ps1 -Probe startup`，不要看 `-Bench` 里那一行。
+
     结果文件**不提交**（`benchdata/` 已被 .gitignore 排除）；要长期留存的数字
-    请写进 `research/phase-1/RESULTS.md`。
+    请写进 `research/phase-1/RESULTS.md`（阶段一）或 `research/phase-2/RESULTS.md`（阶段二）。
 
 .EXAMPLE
     .\run.ps1 -Build
@@ -83,6 +112,10 @@ param(
 
     [Parameter(ParameterSetName = 'Test')]
     [switch]$Test,
+
+    # 提交前自查：构建 + 测试 + 关键基准硬断言（见 .PARAMETER Verify）。
+    [Parameter(ParameterSetName = 'Verify')]
+    [switch]$Verify,
 
     # Probe 是 string 而不是 switch：它要接受一个可选的探针名（floor|startup）。
     # 裸用 `-Probe` 时值绑定为 ''，等价于 floor。
@@ -167,6 +200,102 @@ $didSomething = $false
 if ($Test) {
     $didSomething = $true
     Invoke-Cargo @('test', '--workspace')
+}
+
+if ($Verify) {
+    $didSomething = $true
+    $verifyFailures = New-Object System.Collections.Generic.List[string]
+
+    # ① 构建：要求零警告。cargo 的警告走 stderr，`2>&1` 之后逐行查。
+    Write-Host '=== ① cargo build --release（要求零警告）===' -ForegroundColor Cyan
+    $buildOut = & cargo build --release 2>&1
+    $buildCode = $LASTEXITCODE
+    $warnings = @($buildOut | Where-Object { "$_".TrimStart().StartsWith('warning') })
+    if ($warnings.Count -gt 0) {
+        Write-Host "构建有 $($warnings.Count) 条警告：" -ForegroundColor Red
+        $warnings | ForEach-Object { Write-Host "  $_" -ForegroundColor Red }
+        $verifyFailures.Add("构建警告 $($warnings.Count) 条")
+    } else {
+        Write-Host '  零警告 ✅' -ForegroundColor Green
+    }
+    if ($buildCode -ne 0) {
+        Write-Error "cargo build --release 失败（退出码 $buildCode）"
+        exit $buildCode
+    }
+
+    # ② 测试：全套（含文档一致性）。
+    Write-Host '=== ② cargo test --workspace ===' -ForegroundColor Cyan
+    $testOut = & cargo test --workspace 2>&1
+    $testCode = $LASTEXITCODE
+    $passed = 0; $failed = 0
+    foreach ($l in $testOut) {
+        if ("$l" -match 'test result: ok\. (\d+) passed; (\d+) failed') {
+            $passed += [int]$Matches[1]; $failed += [int]$Matches[2]
+        } elseif ("$l" -match 'test result: FAILED\. (\d+) passed; (\d+) failed') {
+            $passed += [int]$Matches[1]; $failed += [int]$Matches[2]
+        } elseif ("$l".TrimStart().StartsWith('warning') -or "$l".TrimStart().StartsWith('error')) {
+            Write-Host "  $l" -ForegroundColor Red
+        }
+    }
+    if ($testCode -ne 0 -or $failed -gt 0) {
+        $verifyFailures.Add("测试失败 $failed 个（通过 $passed）")
+        # 失败详情交回终端，否则只剩一个数字没有任何线索。
+        $testOut | Where-Object { "$_" -match '^(failures:|test .* FAILED|---- )' } |
+            ForEach-Object { Write-Host "  $_" -ForegroundColor Red }
+    } else {
+        Write-Host "  $passed passed / 0 failed ✅" -ForegroundColor Green
+    }
+
+    # ③ 关键基准的硬断言。这些 bin 自己在不达标时返回非零 —— 我们只认退出码，
+    #    不解析 JSON（判据属于基准，脚本不该有第二份阈值）。
+    Write-Host '=== ③ 关键基准硬断言 ===' -ForegroundColor Cyan
+    $bin = Join-Path $env:CARGO_TARGET_DIR 'release'
+    $dataDir = Join-Path $repoRoot 'benchdata'
+    New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
+    $s8m = Join-Path $dataDir 's8m.bin'
+    $s1g = Join-Path $dataDir 's1g.bin'
+    if (-not (Test-Path $s8m)) {
+        Write-Host '缺少 s8m.bin，先造……' -ForegroundColor Yellow
+        & (Join-Path $bin 'gen.exe') --path $s8m --bytes 8388608 --line-width 80 | Out-Null
+    }
+    if (-not (Test-Path $s1g)) {
+        Write-Host '缺少 s1g.bin，先造……' -ForegroundColor Yellow
+        & (Join-Path $bin 'gen.exe') --path $s1g --bytes 1073741824 --line-width 120 | Out-Null
+    }
+
+    # 名字 / 参数 / 它守的那条硬指标（第三列用于失败时报给人看）。
+    $checks = @(
+        @{ n = 'keystroke'; a = @('--path', $s8m, '--keys', '300');  what = 'NFR-1.5：8 MiB 单键 ≤ 16 ms、每键 ≤ 128 KiB' }
+        @{ n = 'keystroke'; a = @('--path', $s1g, '--keys', '300');  what = 'NFR-1.5：1 GiB 单键 ≤ 16 ms（与大小无关）' }
+        @{ n = 'highlight'; a = @('--path', (Join-Path $repoRoot 'crates/highlight/src/scan.rs'), '--runs', '20'); what = '§8.1：一屏 26 行着色 ≤ 8 ms' }
+        @{ n = 'save';      a = @('--path', $s8m, '--runs', '3');    what = 'NFR-2.2：等长档只写 1 字节、峰值额外内存 ≤ 16 MiB' }
+        @{ n = 'search';    a = @('--path', $s1g, '--pattern', 'needle', '--mode', 'first'); what = 'NFR-1.7：1 GiB 首结果 ≤ 1 s（或明确无命中）' }
+        @{ n = 'search';    a = @('--path', $s1g, '--pattern', 'needle', '--mode', 'stream', '--cancel-after-ms', '20'); what = 'NFR-2.4：取消延迟 ≤ 200 ms' }
+        @{ n = 'scroll';    a = @('--path', $s1g, '--runs', '30');   what = 'NFR-1.6：帧 ≤ 8 ms 稳态、每帧 ≤ 128 KiB' }
+    )
+    foreach ($c in $checks) {
+        $exe = Join-Path $bin "$($c.n).exe"
+        if (-not (Test-Path $exe)) { $verifyFailures.Add("找不到 $exe"); continue }
+        $out = & $exe @($c.a) 2>&1
+        $code = $LASTEXITCODE
+        $json = @($out | Where-Object { "$_".TrimStart().StartsWith('{') }) -join ' '
+        if ($code -ne 0) {
+            $verifyFailures.Add("$($c.n) 失败（退出码 $code）：$($c.what)")
+            Write-Host "  ✗ $($c.n) —— $($c.what)" -ForegroundColor Red
+            Write-Host "    $json" -ForegroundColor DarkGray
+        } else {
+            Write-Host "  ✓ $($c.n) —— $($c.what)" -ForegroundColor Green
+        }
+    }
+
+    Write-Host ''
+    if ($verifyFailures.Count -gt 0) {
+        Write-Host '=== 自查未通过 ===' -ForegroundColor Red
+        $verifyFailures | ForEach-Object { Write-Host "  · $_" -ForegroundColor Red }
+        exit 1
+    }
+    Write-Host "=== 自查通过：零警告、$passed 个测试全绿、7 项基准硬断言全部 ok ===" -ForegroundColor Green
+    exit 0
 }
 
 if ($Build -or $Run -or $PSBoundParameters.ContainsKey('Run')) {
@@ -421,6 +550,7 @@ ProjectDocs 构建脚本
 用法：
   .\run.ps1 -Build                 以 release 构建整个工作区
   .\run.ps1 -Test                  cargo test --workspace
+  .\run.ps1 -Verify                提交前自查：构建 + 测试 + 关键基准硬断言
   .\run.ps1 -Probe                 构建并运行启动地板探针（probe）
   .\run.ps1 -Probe startup         T1（main → 首帧提交）跨进程测量，两种启动顺序对比
   .\run.ps1 -Open benchdata\s1g.bin  构建后弹出窗口并打开该文件
