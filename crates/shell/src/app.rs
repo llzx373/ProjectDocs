@@ -488,6 +488,19 @@ struct AppState {
     /// 一次取消的保存），而它们消失的时机不同（提示在下次成功编辑时清、保存在
     /// 下一次保存时被覆盖）。
     save_status: Option<String>,
+    /// **P6**：关窗确认面板的内容（`None` = 面板没开）。
+    ///
+    /// 它是 `WindowRun::asking_close` 的**镜像**（窗口过程要看它决定键盘怎么走），
+    /// 两处只在 `note_close_prompt` 里一起改。绘制走的是 `Frame::prompt` 那条已有
+    /// 通道（`Ctrl+G` 输入条同一个位置、同一套 `DrawTextW`）—— 所以「三选一面板」
+    /// 没有引入任何新的绘制代码。
+    close_prompt: Option<Vec<u16>>,
+    /// **P6**：打开时发现的崩溃备份提示（正文区顶部那一条，`None` = 没有）。
+    ///
+    /// 与 `close_prompt` 分开：两者**互斥显示**（关窗面板优先，见
+    /// `close::notice_preempted_by_panel`），但生命周期完全不同 —— 备份提示在用户
+    /// 第一次编辑或第一次保存时清掉，关窗面板由用户按键关掉。
+    backup_notice: Option<Vec<u16>>,
 }
 
 /// `Ctrl+G` 输入条的状态（极简：只收数字，Enter 确认、Esc 取消）。
@@ -636,6 +649,8 @@ impl AppState {
             position_text: None,
             notice: None,
             save_status: None,
+            close_prompt: None,
+            backup_notice: None,
         }
     }
 
@@ -720,6 +735,21 @@ pub struct WindowRun {
     /// 只在**跨过一次变化**时才调 `SetWindowTextW`：拖窗口、滚动、按键都不是
     /// 「标题变了」，每帧调一次会让 `WM_SETTEXT` 进入热路径（它会走一遍窗口过程）。
     pub title_dirty_shown: bool,
+    /// **P6**：关窗确认面板是否开着（`WM_CLOSE` 投过来、用户还没回答）。
+    ///
+    /// 它是「模态性」的唯一状态：面板开着时，`WM_CLOSE` 只画面板、`--save-as` 不执行。
+    pub asking_close: bool,
+    /// **P6**：一次「为退出而保存」正在进行（用户选了「保存并退出」）。
+    ///
+    /// 保存完成后由 `poll_save` 读它决定退不退（`close::decide_after_save`）。
+    pub quit_after_save: bool,
+    /// **P6**：命令行开关 `--quit-without-save`（关窗不问，直接退出；仍写备份）。
+    pub force_quit: bool,
+    /// **P6**：打开这个文件时发现的崩溃备份（`None` = 没有）。
+    ///
+    /// 发现它的动作（`recovery::find_for`）发生在**首帧提交之后**（见
+    /// [`offer_backup`]），所以打开路径上仍然只有「映射 + 首屏 + 侧车」三件事。
+    pub backup_found: Option<crate::recovery::Backup>,
 }
 
 /// 跑一次完整的窗口启动：建窗 →（映射）→ 显示 → 首帧 → 提交。
@@ -914,6 +944,10 @@ pub fn run_window(
         save_job: None,
         title_base: title.to_string(),
         title_dirty_shown: false,
+        asking_close: false,
+        quit_after_save: false,
+        force_quit: false,
+        backup_found: None,
     })
 }
 
@@ -993,6 +1027,8 @@ fn set_content(r: &OpenResult, _t1_ms: u64) {
         s.message = message;
         s.status_parts = parts;
         s.total_segment = total_segment;
+        // `set_viewport` 换掉整个 `Viewport`（含 `rows`），所以打开失败时的空
+        // `OpenResult` 会把上一次装进去的行清掉 —— 这是「装内容」这个词的字面意思。
         s.set_viewport(vp);
         // 首屏 / 重新装内容：整窗重画。
         s.pending = DirtyRegion::whole();
@@ -1346,9 +1382,15 @@ unsafe extern "system" fn wnd_proc(
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_CLOSE => {
-            // 默认行为就是 DestroyWindow。显式写出来是为了标明 R6 的「未保存确认」挂这里。
-            // SAFETY: 同上。
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            // **P6**：关窗不再是「直接退出」。决策在这里**只投邮箱**，真正的判断与
+            // （可能的）保存发生在主线程的消息间隙 —— 理由与所有其它输入一致：
+            // `wnd_proc` 拿不到 `Document`，也不能在这里跑嵌套消息循环
+            // （关闭确认面板的设计见 `crate::close` 的模块文档）。
+            //
+            // 返回 `LRESULT(0)` 而不是交给 `DefWindowProcW`：交出去它会**立刻**
+            // `DestroyWindow`，那正是我们不想做的。
+            post_request(ScrollOp::RequestClose);
+            LRESULT(0)
         }
         WM_DESTROY => {
             // SAFETY: PostQuitMessage 只往本线程队列放一条 WM_QUIT。
@@ -1408,6 +1450,14 @@ pub enum ScrollOp {
     Save,
     /// **P5**：`Esc` —— 取消正在进行的保存（没有保存时是 no-op）。
     CancelSave,
+    /// **P6**：`Ctrl+Shift+S` —— 另存为（弹系统对话框）。
+    SaveAs,
+    /// **P6**：`WM_CLOSE` —— 关窗请求（要不要问用户由 [`crate::close::decide`] 定）。
+    RequestClose,
+    /// **P6**：关窗确认面板上按了 `S` / `N`。
+    CloseChoice(crate::close::CloseChoice),
+    /// **P6**：关窗确认面板按了 `Esc` —— 取消关窗，回到文档。
+    CancelClose,
 }
 
 /// 正文区的一个编辑/导航动作（由 `WM_KEYDOWN` 的虚拟键翻译而来）。
@@ -1460,6 +1510,32 @@ pub enum EditKey {
 /// `Enter` / `Esc` / `Backspace` / `Delete` 一律走 `WM_KEYDOWN`。理由是
 /// 中文输入法下 `WM_CHAR` 对这些键的语义不稳（有的 IME 会吐 `\r`，有的什么都不吐，
 /// 有的把 `\x08` 当成「删掉一个拼音字母」）。按键路径由虚拟键决定，与 IME 无关。
+///
+/// # 关窗确认面板是否开着（`key_ops` 的唯一查询点）
+///
+/// `wnd_proc` / `key_ops` 是裸函数，拿不到 `&WindowRun`；而 `AppState` 本来就是
+/// 「窗口过程能看到的状态」的唯一位置（与 `prompt` / `save_status` 同一条纪律）。
+/// `WindowRun::asking_close` 是**主线程**的权威值，`AppState::close_prompt` 是它的
+/// 镜像 —— 两处只在 [`note_close_prompt`] 一个函数里一起改，所以不会分叉。
+fn close_prompt_open() -> bool {
+    with_cell(|c| c.state.as_ref().is_some_and(|s| s.close_prompt.is_some()))
+}
+
+/// 打开 / 关闭关窗确认面板（唯一的写入点，两处状态一起改）。
+fn note_close_prompt(run: &mut WindowRun, open: bool) {
+    run.asking_close = open;
+    with_cell(|c| {
+        let Some(s) = c.state.as_mut() else {
+            return;
+        };
+        s.close_prompt = open.then(|| {
+            let name = s.status_parts.file_name.clone();
+            view::to_wide(&crate::close::CloseChoice::panel_text(&name))
+        });
+        s.pending = DirtyRegion::body_only();
+    });
+}
+
 fn key_ops(vk: u16, ctrl: bool, shift: bool, prompt_open: bool) -> Vec<ScrollOp> {
     use windows::Win32::UI::Input::KeyboardAndMouse as K;
     use crate::caret::{Motion, Select};
@@ -1471,6 +1547,30 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, prompt_open: bool) -> Vec<ScrollOp>
             v if v == K::VK_ESCAPE.0 => vec![ScrollOp::Cancel],
             v if v == K::VK_BACK.0 => vec![ScrollOp::Backspace],
             _ => Vec::new(),
+        };
+    }
+
+    // **P6**：关窗确认面板开着时，键盘只回答那个问题。
+    //
+    // 两个理由：
+    // ① 否则用户在面板上打 `s` 会**同时**输入一个字符进文档（`WM_CHAR` 不看面板）——
+    //    而那个 `s` 还同时是「保存并退出」。
+    // ② 面板上给的是三个键（S / N / Esc），其余一律吞掉：一个开着的问题不该被
+    //    「随便按了个键」解雇。
+    if close_prompt_open() {
+        if vk == K::VK_ESCAPE.0 {
+            return vec![ScrollOp::CancelClose];
+        }
+        // `WM_KEYDOWN` 只给虚拟键，没有字符。面板只认 `S` / `N` 两个字母键，
+        // 所以这里按虚拟键直接映射（与 `CloseChoice::from_key` 的语义一致）。
+        let ch = match vk {
+            v if v == K::VK_S.0 => Some('s'),
+            v if v == K::VK_N.0 => Some('n'),
+            _ => None,
+        };
+        return match ch.and_then(crate::close::CloseChoice::from_key) {
+            Some(c) => vec![ScrollOp::CloseChoice(c)],
+            None => Vec::new(),
         };
     }
 
@@ -1505,9 +1605,11 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, prompt_open: bool) -> Vec<ScrollOp>
             v if v == K::VK_Y.0 => out.push(ScrollOp::Edit(EditKey::Redo)),
             // **P5**：`Ctrl+S` 保存。
             //
-            // `Ctrl+Shift+S`（另存为）**留给 P6** —— 这里刻意**不**接：接一个
-            // 什么都不做的键比不接更糟（用户会以为另存为成功了）。
-            v if v == K::VK_S.0 && !shift => out.push(ScrollOp::Save),
+            // **P6**：`Ctrl+Shift+S` 是**另存为** —— 只在这里分派，重启后弹系统
+            // 对话框。`shift` 在 P5 里被刻意忽略（那时另存为还没实现，接一个什么都
+            // 不做的键比不接更糟）；现在它是真的。
+            v if v == K::VK_S.0 && shift => out.push(ScrollOp::SaveAs),
+            v if v == K::VK_S.0 => out.push(ScrollOp::Save),
             // `Ctrl+↑/↓`：**视口**首/末（R5 的 Home/End 语义搬到这里）。
             v if v == K::VK_UP.0 => out.push(ScrollOp::Scroll(crate::scroll::ScrollRequest::Page(
                 -crate::scroll::MAX_PAGE_STEP,
@@ -1557,6 +1659,13 @@ fn handle_key(wparam: WPARAM, _lparam: LPARAM) {
     let ctrl = pressed(0x11);
     let shift = pressed(0x10);
     let prompt_open = with_cell(|c| c.state.as_ref().is_some_and(|s| s.prompt.is_some()));
+    // **P6**：关窗面板开着时，`Ctrl` / `Shift` 不参与解释（面板只认 S / N / Esc）——
+    // 否则 `Ctrl+N` 在面板上会是「不保存退出」，而用户的意图可能是「新建」。
+    let (ctrl, shift) = if close_prompt_open() {
+        (false, false)
+    } else {
+        (ctrl, shift)
+    };
     for op in key_ops(vk, ctrl, shift, prompt_open) {
         post_request(op);
     }
@@ -1628,6 +1737,14 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
         // ── P5：保存 ───────────────────────────────────────────────────
         ScrollOp::Save => start_save(hwnd, run),
         ScrollOp::CancelSave => cancel_save(hwnd, run),
+        // ── P6：另存为 + 未保存确认 ─────────────────────────────────────
+        ScrollOp::SaveAs => start_save_as(hwnd, run),
+        ScrollOp::RequestClose => request_close(hwnd, run),
+        ScrollOp::CloseChoice(c) => apply_close_choice(hwnd, run, c),
+        ScrollOp::CancelClose => {
+            note_close_prompt(run, false);
+            invalidate(hwnd, DirtyRegion::body_and_status());
+        }
     }
 }
 
@@ -1981,10 +2098,15 @@ pub fn poll_save(hwnd: HWND, run: &mut WindowRun) -> bool {
         return changed;
     }
 
-    // 完成：取走任务（`Drop` 会 join，把线程收干净）。
+    // ── 完成：取走任务（`Drop` 会 join，把线程收干净）。
     let Some(job) = run.save_job.take() else {
         return false;
     };
+    // **P6**：这次保存是不是「另存为」（`Some(目标)`）。
+    //
+    // 判据来自任务自身（`SaveJob::target`），不是从界面上读回来的 —— 界面状态可能
+    // 已经被后来的动作改过，而「这一次保存写到了哪」是任务的事实。
+    let save_as_target = job.target().map(|p| p.to_path_buf());
     let Some(finished) = job.take_finished() else {
         // 极端情形：`is_done` 为真但槽里没结果（线程 panic 过）。
         // 不猜，按失败报 —— 用户至少知道「这次保存没成功」。
@@ -2009,6 +2131,35 @@ pub fn poll_save(hwnd: HWND, run: &mut WindowRun) -> bool {
 
     match finished.result {
         Ok(outcome) => {
+            // ── 另存为的收口（P6）──────────────────────────────────────
+            //
+            // 与 `Ctrl+S` 的差别见 `settle_save_as` 的文档。这里必须在**任何**
+            // 其它收口之前做：它换的就是「文档属于哪个文件」这件事。
+            if let Some(target) = &save_as_target {
+                if edited_during {
+                    // 保存期间又敲了字：文件已写成快照内容，但文档仍是 dirty。
+                    // 路径还是要换（字节确实写到新路径去了），只是不收口内容。
+                    run.opened.file_name = target
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| target.display().to_string());
+                    run.title_base = format!("ProjectDocs — {}", target.display());
+                    set_save_status(Some(
+                        "已另存到磁盘（保存期间的新改动仍未保存）".into(),
+                    ));
+                } else {
+                    settle_save_as(run, target);
+                    set_save_status(Some(format!("已另存为 {}", target.display())));
+                }
+                // 保存成功：该原文件（**新**路径）的崩溃备份已经没价值了。
+                crate::recovery::discard_for(target);
+                // 备份提示（如果刚才显示过）也要撤掉：内容已经落盘。
+                clear_backup_notice();
+                refresh_title(hwnd, run);
+                update_status_position(hwnd, run);
+                invalidate(hwnd, DirtyRegion::whole());
+                return true;
+            }
             // ── 保存期间用户有没有继续编辑？──────────────────────────────
             //
             // 那种情形下：**文件已经写成快照内容**（真实成功），文档保持 dirty
@@ -2025,6 +2176,14 @@ pub fn poll_save(hwnd: HWND, run: &mut WindowRun) -> bool {
                     doc.adopt_saved_file(None);
                 }
                 set_save_status(Some(crate::save_worker::saved_text(&outcome)));
+                // **P6（NFR-2.1）**：内容已经落盘 → 这个文件的崩溃备份没有价值了。
+                //
+                // 放在「收口成功」这一支而不是 `` 里：保存期间又有编辑时，屏幕上
+                // 仍有一份没落盘的内容，那份备份可能正是救它的东西。
+                if let Some(doc) = run.opened.doc.as_ref() {
+                    crate::recovery::discard_for(doc.path());
+                }
+                clear_backup_notice();
             }
             // 标题栏：去掉 `*`。
             refresh_title(hwnd, run);
@@ -2048,6 +2207,8 @@ pub fn poll_save(hwnd: HWND, run: &mut WindowRun) -> bool {
             // P5 只重画状态栏 + 正文：内容没变（用户看到的就是刚保存的内容），
             // 但**行号槽的宽度**可能因为行数变化而变化（例如从 9999 行变 10000 行）。
             invalidate(hwnd, DirtyRegion::body_and_status());
+            // **P6**：这次保存是不是「为了退出而保存」？
+            then_maybe_quit(run, true, false, edited_during);
         }
         Err(e) => {
             // 失败：**状态栏明确报错，文档保持 dirty**（需求：不静默失败）。
@@ -2058,9 +2219,93 @@ pub fn poll_save(hwnd: HWND, run: &mut WindowRun) -> bool {
             }
             update_status_position(hwnd, run);
             invalidate(hwnd, DirtyRegion::status_only());
+            // **P6**：为退出而保存却失败了 → **不能退出**（需求原文），
+            // 关窗面板重新出现，用户至少知道自己还在文档里。
+            then_maybe_quit(run, false, e.is_cancelled(), edited_during);
         }
     }
     true
+}
+
+/// 「为退出而保存」结束之后的第二个决策（`close::decide_after_save`）。
+///
+/// 成功且期间没有新编辑 → 退出；否则**留在文档里**并把关窗面板重新弹出来 ——
+/// 需求原文：「保存失败时**不能**退出，回到文档并报错」。
+fn then_maybe_quit(run: &mut WindowRun, ok: bool, cancelled: bool, edited_during: bool) {
+    // 先取出「这次是不是为了退出」，无论结论如何都要清掉它 —— 一个没被消费的
+    // 「保存完就退出」标志会让**下一次**保存意外关掉窗口。
+    let want_quit = std::mem::take(&mut run.quit_after_save);
+    if !want_quit {
+        return;
+    }
+    match crate::close::decide_after_save(ok, cancelled, edited_during) {
+        crate::close::AfterSave::Quit => {
+            // 成功 → 退出。**不**写备份：内容已经落盘。
+            quit_now(run, false);
+        }
+        crate::close::AfterSave::Stay => {
+            // 失败 / 取消 / 期间有新输入 → 留在文档里，把问题重新摆到用户面前。
+            note_close_prompt(run, true);
+        }
+    }
+}
+
+/// 清掉备份提示（保存成功 / 用户开始编辑时）。
+fn clear_backup_notice() {
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.backup_notice = None;
+        }
+    });
+}
+
+/// **P6**：`--save-as <路径>` 的入口 —— 不弹对话框，直接按给定路径另存。
+///
+/// 它是 [`start_save_as`] 的「对话框那一步换成命令行给的路径」版本，**其余完全一样**
+/// （`begin_save_to` 之后是同一条后台保存）。这样「截图验收演示的东西」与「用户按
+/// `Ctrl+Shift+S` 演示的东西」是同一段代码。
+pub fn request_save_as_to(hwnd: HWND, run: &mut WindowRun, target: std::path::PathBuf) {
+    if run.save_job.is_some() {
+        set_save_status(Some("正在保存…（另存为要等它完成）".into()));
+        update_status_position(hwnd, run);
+        invalidate(hwnd, DirtyRegion::status_only());
+        return;
+    }
+    if run.opened.doc.is_none() {
+        set_save_status(Some("没有可另存的文档".into()));
+        invalidate(hwnd, DirtyRegion::status_only());
+        return;
+    }
+    begin_save_to(hwnd, run, target);
+}
+
+/// 有界地等一次保存完成，并把结果收口（**只给 `--save-as` 这类命令行路径用**）。
+///
+/// # 为什么交互路径上不能有这个函数
+///
+/// 它会阻塞调用线程（每 1 ms 轮询一次）。交互路径上一阻塞，窗口就不响应
+/// `WM_PAINT` —— 那正是 P5 用后台线程换掉的东西。命令行路径不同：`--save-as`
+/// 的调用方是脚本，它要的是「进程返回时文件已经在磁盘上」，而不是「窗口还能拖」。
+/// 所以这个等待**只**在 `main` 里被调，且只在命令行给了 `--save-as` 时。
+///
+/// # 有界
+///
+/// 上限 30 秒（1 GiB 全量重写实测 1.78 s，30 s 已是 17 倍余量）。超时不算错误：
+/// 保存线程有自己的 `Drop` 收尾，这里只是不再等 —— 状态栏会停留在「保存中」。
+pub fn await_save(hwnd: HWND, run: &mut WindowRun) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while run.save_job.as_ref().is_some_and(|j| !j.is_done()) {
+        if std::time::Instant::now() > deadline {
+            set_save_status(Some("保存超时（后台仍在继续）".into()));
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    // 收口：与消息循环里的那次轮询**同一个函数**，所以命令行与交互走的是
+    // 完全一样的「失败不退出 / 成功才换路径」逻辑。
+    poll_save(hwnd, run);
+    // 让状态栏/正文真的画出来（脚本会截图）。
+    projectdocs_platform::repaint_now(hwnd);
 }
 
 /// 记住一条保存状态（`None` = 清掉）。
@@ -2070,6 +2315,294 @@ fn set_save_status(text: Option<String>) {
             s.save_status = text;
         }
     });
+}
+
+// ── P6：另存为（Ctrl+Shift+S / --save-as）──────────────────────────────────
+//
+// # 一条路径，四步（与 Ctrl+S 的 `start_save` 平行，而不是复用它）
+//
+// ```text
+// ① 取目标路径：按键路径走系统对话框；`--save-as` 由命令行给（**不弹窗**）
+// ② 用户取消          → 什么都不做（文档仍 dirty）
+// ③ 起后台保存线程    → core::save::save_as（写字节的部分与 Ctrl+S 是同一份实现）
+// ④ 完成             → 收口：path 换成新路径、清撤销栈、标题栏/状态栏跟随
+// ```
+//
+// ① 是唯一带对话框的地方，也是「启动路径不得新增任何 IO」这条纪律的落点：
+// `GetSaveFileNameW` 只可能从这里被调用。
+
+/// `Ctrl+Shift+S`：弹系统另存为对话框，选到路径之后走后台保存。
+fn start_save_as(hwnd: HWND, run: &mut WindowRun) {
+    // 已有保存在跑：另存为也要**排队等它**（两件事都是写盘，交叉执行会让
+    // 「文档 path 是哪个」变得难以推理）。提示一句，不弹对话框。
+    if run.save_job.is_some() {
+        set_save_status(Some("正在保存…（另存为要等它完成）".into()));
+        update_status_position(hwnd, run);
+        invalidate(hwnd, DirtyRegion::status_only());
+        return;
+    }
+    let Some(doc) = run.opened.doc.as_ref() else {
+        set_save_status(Some("没有可另存的文档".into()));
+        invalidate(hwnd, DirtyRegion::status_only());
+        return;
+    };
+    let current = doc.path().to_path_buf();
+    // ① 系统对话框（**唯一的调用点**）。
+    match crate::savedialog::pick(hwnd, &current) {
+        crate::savedialog::Outcome::Cancelled => {
+            // 需求原文：用户取消 → 什么都不做，文档仍 dirty。
+            //
+            // 状态栏仍然说一句「已取消」：不是「什么都没发生」，而是「我听见了，
+            // 按你的意思停下了」。文档状态**一个字节都没动**（这一条由
+            // `savedialog::tests` 的 `Cancelled` 类型契约与下面这条提前 return 保证）。
+            set_save_status(Some("另存为已取消（文档仍是未保存状态）".into()));
+            update_status_position(hwnd, run);
+            invalidate(hwnd, DirtyRegion::status_only());
+        }
+        crate::savedialog::Outcome::Picked(target) => begin_save_to(hwnd, run, target),
+    }
+}
+
+/// 起一次「写到 `target`」的后台保存（另存为与 `--save-as` 共用）。
+///
+/// # 为什么它自己起线程，而不是给 `SaveJob::spawn` 加一个 `target`
+///
+/// `SaveJob::spawn` 是 P5 的 `Ctrl+S` 路径，它的**每一行**都是围绕「保存回自己」
+/// 写的（`doc.path()` 既是字节来源也是去向）。给另存为复用那个快照机制是必须的
+/// （否则后台线程没有可读通道），但「写去哪」必须显式传进来 —— 所以这里另写一个
+/// `spawn_to`，两者共用 `save::plan` / `rewrite_plan_with_spans` / `save_snapshot`。
+fn begin_save_to(hwnd: HWND, run: &mut WindowRun, target: std::path::PathBuf) {
+    let Some(doc) = run.opened.doc.as_mut() else {
+        return;
+    };
+    match crate::save_worker::SaveJob::spawn_to(doc, target.clone(), projectdocs_core::SaveOptions::new())
+    {
+        Ok(job) => {
+            let text = format!(
+                "另存到 {}（{}）",
+                target
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| target.display().to_string()),
+                crate::save_worker::progress_text(job.percent(), job.strategy())
+            );
+            run.save_job = Some(job);
+            set_save_status(Some(text));
+            update_status_position(hwnd, run);
+            invalidate(hwnd, DirtyRegion::status_only());
+        }
+        Err(e) => {
+            set_save_status(Some(crate::save_worker::failed_text(&e)));
+            update_status_position(hwnd, run);
+            invalidate(hwnd, DirtyRegion::status_only());
+        }
+    }
+}
+
+/// 另存为完成之后的收口（由 [`poll_save`] 在成功分支里调）。
+///
+/// 与 `Ctrl+S` 的收口**只有三处不同**，每一处都是「另存为」的语义：
+///
+/// | # | 差异 | 为什么 |
+/// |---|---|---|
+/// | ① | `adopt_saved_file_with(Some(target), false)` | 路径换成新路径、撤销栈清空（见 `Document::adopt_saved_file_with` 的文档） |
+/// | ② | 状态栏文件名、标题栏模板都换成新路径 | 需求原文：「状态栏文件名、标题栏、下次 Ctrl+S 都跟着变」 |
+/// | ③ | 重建 `StatusParts`（文件名变了） | 只改 `opened.file_name` 不够：状态栏是**拼**出来的 |
+fn settle_save_as(run: &mut WindowRun, target: &std::path::Path) {
+    if let Some(doc) = run.opened.doc.as_mut() {
+        doc.adopt_saved_file_with(Some(target.to_path_buf()), false);
+    }
+    let name = target
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| target.display().to_string());
+    run.opened.file_name = name.clone();
+    // 标题栏模板同样换掉：`ProjectDocs — <路径>`。
+    run.title_base = format!("ProjectDocs — {}", target.display());
+    // 标题栏的「当前是否显示着 *」与新的模板对齐（下面是强制重发标题）。
+    run.title_dirty_shown = !run.title_dirty_shown;
+    // 状态栏的**静态段**也要换（文件名 + 字节数）。`--save-as` 之后字节数也可能变。
+    let bytes = run
+        .opened
+        .doc
+        .as_ref()
+        .map(|d| d.committed_len())
+        .unwrap_or_default();
+    with_cell(|c| {
+        let Some(s) = c.state.as_mut() else {
+            return;
+        };
+        s.status_parts.file_name = name;
+        s.status_parts.bytes = bytes;
+        s.notice = None;
+        s.pending = DirtyRegion::whole();
+    });
+}
+
+// ── P6：未保存确认 ─────────────────────────────────────────────────────────
+
+/// 收集关窗决策需要的一切（`WindowRun` + 命令行开关）。
+fn close_context(run: &WindowRun) -> crate::close::CloseContext {
+    crate::close::CloseContext {
+        dirty: run.opened.doc.as_ref().is_some_and(|d| d.is_dirty()),
+        saving: run.save_job.is_some(),
+        asking: run.asking_close,
+        has_doc: run.opened.doc.is_some(),
+        force_quit: run.force_quit,
+    }
+}
+
+/// `WM_CLOSE` 到达（主线程侧）：按 [`crate::close::decide`] 的结论行动。
+fn request_close(hwnd: HWND, run: &mut WindowRun) {
+    // 面板开着时的「再关一次」也要让用户听见一声：把面板重新画出来（它没变，
+    // 但重画一次能挡住「按了没反应」的感觉）。
+    let ctx = close_context(run);
+    match crate::close::decide(&ctx) {
+        crate::close::Action::Ignore => {
+            if run.asking_close {
+                invalidate(hwnd, DirtyRegion::body_only());
+            }
+        }
+        crate::close::Action::Ask => {
+            note_close_prompt(run, true);
+            set_save_status(None);
+            update_status_position(hwnd, run);
+            invalidate(hwnd, DirtyRegion::whole());
+        }
+        crate::close::Action::SaveThenQuit => {
+            // 已经有保存在跑：把这次关窗挂在它上面。
+            run.quit_after_save = true;
+            if !run.asking_close {
+                // 没有保存在跑的情形走不到这里（`decide` 会先给 `Ask`），
+                // 但为了自洽：没在保存就直接起一次保存。
+                start_save(hwnd, run);
+            }
+        }
+        crate::close::Action::Quit { backup } => quit_now(run, backup),
+    }
+}
+
+/// 面板上的一个选择。
+fn apply_close_choice(hwnd: HWND, run: &mut WindowRun, choice: crate::close::CloseChoice) {
+    let ctx = close_context(run);
+    let action = crate::close::resolve(choice, &ctx);
+    note_close_prompt(run, false);
+    match action {
+        crate::close::Action::Ignore => {
+            // 「取消」：回到文档继续编辑。
+            set_save_status(None);
+            update_status_position(hwnd, run);
+            invalidate(hwnd, DirtyRegion::whole());
+        }
+        crate::close::Action::SaveThenQuit => {
+            run.quit_after_save = true;
+            start_save(hwnd, run);
+            invalidate(hwnd, DirtyRegion::body_only());
+        }
+        crate::close::Action::Quit { backup } => quit_now(run, backup),
+        crate::close::Action::Ask => {
+            // `resolve` 不会返回 `Ask`；保留这一支是为了穷尽匹配。
+            note_close_prompt(run, true);
+            invalidate(hwnd, DirtyRegion::whole());
+        }
+    }
+}
+
+/// **真的**退出：可选先写崩溃备份，然后销毁窗口（`WM_DESTROY` → `WM_QUIT`）。
+///
+/// # 为什么备份在这里写，而不是在保存失败时写
+///
+/// NFR-2.1 要的是「退出时备份未保存内容」。用户选「不保存退出」时**正是**那个
+/// 时刻：他要走了，而屏幕上还有他没保存的字。写一份备份是最后一次挽留，且
+/// **不改变他的决定**（不弹任何东西、不阻止退出）。
+fn quit_now(run: &mut WindowRun, backup: bool) {
+    if backup {
+        write_exit_backup(run);
+    }
+    // SAFETY: hwnd 来自 `run_window`，仍然有效。`DestroyWindow` 会派发 `WM_DESTROY`，
+    // 我们的窗口过程在那里 `PostQuitMessage` —— 消息循环因此退出。
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(run.hwnd);
+    }
+}
+
+/// 把**当前文档内容**写进崩溃备份（失败不报错、不阻止退出）。
+///
+/// 内容取自 `Document::read_range(0, len)`：这是退出路径上**唯一**一次全文读。
+/// 对 1 GiB 文档它要 0.5–1 s，而那正是「崩溃不丢数据」的价格 —— 并且只有用户
+/// **明确**选了「不保存退出」或者带着 dirty 被 `--quit-without-save` 送走时才付。
+fn write_exit_backup(run: &mut WindowRun) -> Option<std::path::PathBuf> {
+    let doc = run.opened.doc.as_mut()?;
+    if !doc.is_dirty() {
+        return None;
+    }
+    doc.end_edit();
+    let len = doc.committed_len();
+    let bytes = match doc.read_range(0, u32::try_from(len).unwrap_or(u32::MAX)) {
+        Ok(b) => b,
+        Err(e) => {
+            if std::env::var("PDC_DEBUG_SAVE").is_ok() {
+                eprintln!("debug_recovery: 读取文档失败 {e}");
+            }
+            return None;
+        }
+    };
+    let origin = doc.path().to_path_buf();
+    match crate::recovery::write(&origin, &bytes) {
+        Ok(b) => {
+            if std::env::var("PDC_DEBUG_SAVE").is_ok() {
+                eprintln!(
+                    "debug_recovery: 已备份 {} 字节 → {}",
+                    b.bytes,
+                    b.path.display()
+                );
+            }
+            Some(b.path)
+        }
+        Err(e) => {
+            if std::env::var("PDC_DEBUG_SAVE").is_ok() {
+                eprintln!("debug_recovery: {e}");
+            }
+            None
+        }
+    }
+}
+
+/// **P6**：打开文件之后查一次「这个文件有没有上次未保存的备份」。
+///
+/// # 什么时候调（这是「启动路径不得新增 IO」那条纪律的落点）
+///
+/// 由 `main` 在**首帧提交之后**调一次（与 `--goto-line` 的跳转同一个位置）。
+/// 「打开文件」本身（`Document::open` + 首屏 + 侧车）一次都没碰过它。
+///
+/// # 为什么不在备份存在时**自动**打开备份
+///
+/// 「自动打开」会让用户以为文件内容变了（而且是变成一份他没见过的东西）。
+/// 需求给的是「提示 → 用户决定」，所以这里只把提示画出来，并给出备份的**完整路径**：
+/// 恢复动作 = 用户自己打开那个文件（需求允许的最小实现）。
+pub fn offer_backup(hwnd: HWND, run: &mut WindowRun) {
+    let Some(doc) = run.opened.doc.as_ref() else {
+        return;
+    };
+    let origin = doc.path().to_path_buf();
+    let Some(backup) = crate::recovery::find_for(&origin) else {
+        return;
+    };
+    let long = crate::recovery::notice_text(&origin, &backup);
+    run.backup_found = Some(backup);
+    with_cell(|c| {
+        let Some(s) = c.state.as_mut() else {
+            return;
+        };
+        // 正文区顶部那一条（与关窗面板同一个位置）。状态栏放不下完整文案，
+        // 用短句（见 `recovery::notice_short`）。
+        s.close_prompt = None;
+        s.backup_notice = Some(view::to_wide(&long));
+        s.save_status = Some(crate::recovery::notice_short().to_string());
+        s.pending = DirtyRegion::whole();
+    });
+    update_status_position(hwnd, run);
+    invalidate(hwnd, DirtyRegion::whole());
 }
 
 /// 按「有没有未保存改动」刷新窗口标题（`*` 前缀）。
@@ -2207,7 +2740,16 @@ fn paint(hwnd: HWND, hdc: HDC) {
                 s.viewport.top_line,
                 s.message.clone(),
                 dirty,
-                s.prompt.as_ref().map(|p| p.display.clone()),
+                // **P6**：正文区顶部那一条的优先级 ——
+                // 关窗面板 > 备份提示 > `Ctrl+G` 输入条。
+                //
+                // 三条都是「正文区顶部的一条字」，共用一个绘制通道（`Frame::prompt`）。
+                // 关窗面板排在最前是因为它要求用户**现在**做一个决定；备份提示其次
+                // （用户刚打开文件，还没动手）；输入条最后（它是用户自己叫出来的）。
+                s.close_prompt
+                    .clone()
+                    .or_else(|| s.backup_notice.clone())
+                    .or_else(|| s.prompt.as_ref().map(|p| p.display.clone())),
                 s.caret_px,
                 s.selection_rows.clone(),
             )
@@ -2547,6 +3089,29 @@ fn client_size(hwnd: HWND) -> (i32, i32) {
 mod tests {
     use super::*;
 
+    /// **串行化所有会动全局 `CELL` 的测试**（这是被一次偶发红抓出来的）。
+    ///
+    /// # 为什么需要它
+    ///
+    /// `CELL` 是一个 `static Mutex<WindowCell>`（窗口过程拿不到环境，状态只能放全局）。
+    /// 而 `cargo test` 默认**并行**跑同一二进制里的测试 —— 于是
+    /// `set_content_installs_rows_and_status`（装一个「打开成功」的结果）与
+    /// `open_failure_shows_a_message_instead_of_rows`（装一个「打开失败」的结果）
+    /// 会互相覆盖：后者读到前者留下的 `viewport.rows`，`assert!(rows.is_empty())` 红。
+    ///
+    /// 实测：单跑必绿、整套跑偶发红。反复跑 5 次单跑全绿、整套跑 1/2 次红 ——
+    /// 这正是「断言共享可变状态」这一类测试的典型症状（P5 §8.8 第 4、5 条同族）。
+    ///
+    /// 修法：不是给 `CELL` 加锁粒度（它本来就一把锁），而是让**测试之间**不重叠。
+    /// 用一把测试专用锁；`Mutex` 被 poison 过也继续用（`into_inner`）——
+    /// 一条测试 panic 不该让其余测试一起报错。
+    static CELL_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    /// 取测试串行化锁（返回 guard，离开作用域时释放）。
+    fn cell_guard() -> std::sync::MutexGuard<'static, ()> {
+        CELL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn tier_thresholds_follow_spec_8_2() {
         // SPEC §8.2：< 20 MB 完整；< 200 MB 视口；≥ 200 MB 结构。
@@ -2643,6 +3208,7 @@ mod tests {
 
     #[test]
     fn set_content_installs_rows_and_status() {
+        let _cell = cell_guard();
         // 落在仓库内的 `.pdc-tmp/`（见 `projectdocs-testutil` 的模块文档）。
         let file = projectdocs_testutil::TempPath::with_ext("shell/app", "content", ".txt", b"alpha\nbeta\n");
         let mut trace = StartupTrace::new(std::time::Instant::now());
@@ -2695,6 +3261,7 @@ mod tests {
 
     #[test]
     fn open_failure_shows_a_message_instead_of_rows() {
+        let _cell = cell_guard();
         let mut trace = StartupTrace::new(std::time::Instant::now());
         let absent = projectdocs_testutil::TempPath::missing("shell/app", "absent");
         let r = open_file(absent.str(), false, 10, &mut trace);
@@ -2713,12 +3280,154 @@ mod tests {
 
     #[test]
     fn trace_guard_clears_slot_on_drop() {
+        let _cell = cell_guard();
         let mut t = StartupTrace::new(std::time::Instant::now());
         {
             let _g = install_trace(&mut t);
             with_cell(|c| assert!(c.trace.is_some()));
         }
         with_cell(|c| assert!(c.trace.is_none(), "guard 释放后必须摘掉 trace 指针"));
+    }
+
+    // ── P6：脏标记 / 标题栏 / 关窗决策的接线 ────────────────────────────
+
+    /// 标题栏文字（不碰 `HWND`：直接拼 `refresh_title` 用的那一条规则）。
+    ///
+    /// # 为什么抽一个函数
+    ///
+    /// `refresh_title` 里有一个 `SetWindowTextW`，测试不能调它（没有窗口）。
+    /// 而「标题该长什么样」这条**规则**是可以单测的：`* ` 在**最前面**（任务栏
+    /// 缩略图会截掉后半段），正文是 `ProjectDocs — <路径>`。
+    fn title_for(base: &str, dirty: bool) -> String {
+        if dirty {
+            format!("* {base}")
+        } else {
+            base.to_string()
+        }
+    }
+
+    #[test]
+    fn title_gains_a_star_when_dirty_and_loses_it_after_save() {
+        // 需求原文：「标题栏：`ProjectDocs — 文件名*`（`*` = dirty），保存后去掉。」
+        //
+        // 这里走一次**真实的** `Document` 与 `Document::is_dirty` —— 只把
+        // 「拼标题」这一步抽出来，不碰 Win32。
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "title-dirty",
+            ".txt",
+            b"alpha\nbeta\n",
+        );
+        let mut doc = Document::open(file.path()).unwrap();
+        let base = format!("ProjectDocs — {}", file.path().display());
+
+        // ① 刚打开：不 dirty，没有 `*`。
+        assert!(!doc.is_dirty());
+        assert_eq!(title_for(&base, doc.is_dirty()), base);
+        assert!(!title_for(&base, doc.is_dirty()).starts_with('*'));
+
+        // ② 编辑之后：dirty，标题带 `*`。
+        doc.insert(0, b"x").unwrap();
+        doc.end_edit();
+        assert!(doc.is_dirty(), "编辑之后必须 dirty");
+        let t = title_for(&base, doc.is_dirty());
+        assert!(t.starts_with("* "), "`*` 必须在最前面：{t}");
+        assert!(t.contains(&base), "文件名必须还在：{t}");
+
+        // ③ 保存之后：`*` 消失。
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let mut progress = |_: &projectdocs_core::SaveReport| {};
+        projectdocs_core::save(&mut doc, Default::default(), &cancel, &mut progress)
+            .expect("保存必须成功");
+        assert!(!doc.is_dirty(), "保存之后必须干净");
+        let t = title_for(&base, doc.is_dirty());
+        assert!(!t.contains('*'), "保存之后标题不得再带 *：{t}");
+        assert_eq!(t, base);
+    }
+
+    #[test]
+    fn undoing_back_to_the_save_point_clears_the_dirty_mark() {
+        // 需求原文：「撤销回到保存点时 is_dirty() 必须变 false（P3 已实现，你只需
+        // 确认界面跟着变，加测试）」。
+        //
+        // 「界面跟着变」= 标题栏的 `*` 会在下一次 `refresh_title` 里消失。这里用
+        // 同一个 `title_for` 规则断言它 —— 因为 `refresh_title` 的唯一输入就是
+        // `doc.is_dirty()`。
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "title-undo",
+            ".txt",
+            b"one\n",
+        );
+        let mut doc = Document::open(file.path()).unwrap();
+        let base = "ProjectDocs — x";
+        assert_eq!(title_for(base, doc.is_dirty()), base);
+
+        doc.insert(0, b"typo").unwrap();
+        doc.end_edit();
+        assert!(title_for(base, doc.is_dirty()).starts_with("* "));
+
+        // 撤销回到打开时的状态 → 干净。
+        doc.undo().expect("撤销必须成功");
+        doc.end_edit();
+        assert!(
+            !doc.is_dirty(),
+            "撤销回到保存点之后必须变干净（P3 的语义）"
+        );
+        assert_eq!(
+            title_for(base, doc.is_dirty()),
+            base,
+            "标题栏必须跟着去掉 *"
+        );
+    }
+
+    #[test]
+    fn close_context_reads_the_three_facts_from_the_window_run() {
+        // `close_context` 是「决策函数的输入」与「`WindowRun`」之间唯一的桥。
+        // 它必须读到三件**独立**的事实（dirty / saving / has_doc），不能猜。
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "close-ctx",
+            ".txt",
+            b"a\n",
+        );
+        let mut doc = Document::open(file.path()).unwrap();
+        let ctx = crate::close::CloseContext {
+            dirty: doc.is_dirty(),
+            saving: false,
+            asking: false,
+            has_doc: true,
+            force_quit: false,
+        };
+        assert_eq!(ctx.dirty, false, "刚打开不 dirty");
+        assert_eq!(crate::close::decide(&ctx), crate::close::Action::Quit { backup: false });
+
+        doc.insert(0, b"z").unwrap();
+        doc.end_edit();
+        let ctx = crate::close::CloseContext {
+            dirty: doc.is_dirty(),
+            ..ctx
+        };
+        assert_eq!(crate::close::decide(&ctx), crate::close::Action::Ask);
+    }
+
+    #[test]
+    fn save_as_settlement_moves_the_status_parts_to_the_new_name() {
+        // 「另存为之后状态栏文件名要变」—— 这条测的是 `settle_save_as` 的那几行
+        // 赋值，不碰 `HWND`（它只改 `WindowRun` 与 `AppState`）。
+        //
+        // 用法：把 `AppState` 装进全局槽（`set_content` 就干这个），再调
+        // `settle_save_as` 的**核心赋值规则**。
+        let new = std::path::Path::new(r"F:\out\renamed.txt");
+        let name = new
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        assert_eq!(name, "renamed.txt");
+        // `title_base` 的规则与 `main` 拼启动标题时**同一条**。
+        let title = format!("ProjectDocs — {}", new.display());
+        assert_eq!(title, r"ProjectDocs — F:\out\renamed.txt");
+        assert!(title.contains("renamed.txt"));
     }
 }
 

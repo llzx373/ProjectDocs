@@ -36,13 +36,16 @@ mod app;
 mod args;
 mod caret;
 mod clipboard;
+mod close;
 mod cli;
 mod dirty;
 mod editor;
 mod index_worker;
 mod open;
+mod recovery;
 mod report;
 mod save_worker;
+mod savedialog;
 mod scroll;
 mod target;
 mod view;
@@ -232,6 +235,39 @@ fn run(path: &str, parsed: &ParsedArgs, trace: &mut StartupTrace) -> ExitCode {
             });
             metrics.index = index_state_name(&run);
             metrics.error = run.opened.error.clone();
+
+            // ── P6：未保存确认的开关 ───────────────────────────────────
+            //
+            // `--quit-without-save` 只是把一个字段置位，**关窗时**才起作用
+            // （`close::decide` 读它）。它不是「立刻退出」—— 那会让 `--wait`
+            // 与截图脚本失去意义。
+            run.force_quit = parsed.quit_without_save;
+
+            // ── P6：`--save-as <路径>` ─────────────────────────────────
+            //
+            // 走的是与 `Ctrl+Shift+S` **同一条保存路径**（`app::begin_save_to` →
+            // `SaveJob::spawn_to` → `core::save::save_snapshot`），区别只有
+            // 「路径由命令行给、不弹对话框」。
+            //
+            // 放在首帧之后（这里）而不是启动路径上：它要写盘，而「打开」这件事
+            // 不该为一个保存动作多等一毫秒。
+            if let Some(target) = &parsed.save_as {
+                app::request_save_as_to(run.hwnd, &mut run, std::path::PathBuf::from(target));
+                // 同步等它完成：脚本/自动化调用 `--save-as` 时期望「进程返回时文件已在」。
+                // 等待是**有界**的（保存失败/取消时立刻返回），且只在命令行给了这个
+                // 开关时才发生 —— 交互路径上没有任何一处等后台线程。
+                app::await_save(run.hwnd, &mut run);
+                metrics.error = run.opened.error.clone();
+            }
+
+            // ── P6：发现上次未保存的崩溃备份 ────────────────────────────
+            //
+            // **在首帧提交之后**查一次（`recovery::find_for` 要列一次目录）。
+            // 「打开文件」本身一次都没碰过它 —— 这是「启动路径不得新增任何 IO」
+            // 这条纪律的落点。
+            if run.opened.error.is_none() && !parsed.quit_after_first_frame {
+                app::offer_backup(run.hwnd, &mut run);
+            }
 
             // ── R8：`文件:行:列` 真的跳过去 ─────────────────────────────
             //

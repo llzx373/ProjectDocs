@@ -740,7 +740,12 @@ pub fn save_to_path(
     };
 
     // ④ 两条互斥的执行路径。返回值统一成五元组，让 ⑤ 只有一份代码。
-    let written: Written = if plan.strategy == SaveStrategy::InPlace {
+    //
+    // 策略在这里**可能被改写一档**：另存到别的卷时临时文件与目标不同卷，
+    // `ReplaceFileW` 做不到原子替换 —— 那是 `RewriteCrossVolume` 存在的全部理由
+    // （见 [`cross_volume_strategy`]）。
+    let strategy = cross_volume_strategy(plan.strategy, doc.path(), target);
+    let written: Written = if strategy == SaveStrategy::InPlace {
         write_in_place(doc, target, &plan, options, cancel, progress, report)?
     } else {
         write_rewrite(doc, target, &plan, cancel, progress, report)?
@@ -759,7 +764,7 @@ pub fn save_to_path(
     };
 
     Ok(SaveOutcome {
-        strategy: plan.strategy,
+        strategy,
         replace_mode: written.replace_mode,
         len_delta: new_len as i64 - old_len as i64,
         bytes_written: written.bytes,
@@ -770,6 +775,182 @@ pub fn save_to_path(
         doc_len: doc.committed_len(),
         file_len: new_len,
     })
+}
+
+/// 另存为（P6）：写到 `target`，成功后文档的 `path()` **变成** `target`。
+///
+/// 与 [`save_to_path`] 的区别只有三处，每一处都是「另存为」这个语义要求的：
+///
+/// | # | 差异 | 为什么 |
+/// |---|---|---|
+/// | ① | `path()` 变成 `target` | 状态栏文件名、标题栏、下一次 `Ctrl+S` 都要跟着变（需求原文） |
+/// | ② | **清空撤销栈** | 撤销栈的逆操作引用旧文件的字节区间，换文件后它们无效（见 [`Document::adopt_saved_file_with`]） |
+/// | ③ | 目标已存在 → 直接覆盖 | 「目标存在」由**系统对话框**先问过用户（`OFN_OVERWRITEPROMPT`）；`--save-as` 是脚本入口，脚本要的就是覆盖 |
+///
+/// # 为什么是独立的一份收口，而不是「`save_to_path` 之后改路径」
+///
+/// 那样 `path()` 会在「文档已按旧路径收口」之后再被改一次，而收口顺序
+/// （缓冲 → 映射 → 片段树 → 保存点）在两次之间会短暂地彼此不一致。另存为只需要
+/// 一次收口。代价是二十来行与 `save_to_path` 平行的尾段 —— 比一个隐式状态机好审。
+///
+/// 写字节的部分**完全复用**（[`write_rewrite`] / [`write_in_place`]），所以「另存为
+/// 写出去的字节对不对」与「保存写出去的字节对不对」是同一份代码、同一批测试。
+pub fn save_as(
+    doc: &mut Document,
+    target: &Path,
+    options: SaveOptions,
+    cancel: &CancelFlag,
+    progress: &mut SaveProgress<'_>,
+) -> Result<SaveOutcome, SaveError> {
+    let started = std::time::Instant::now();
+    // ① 只读拒绝（理由与 `save_to_path` 相同：拒绝不产生任何副作用）。
+    if doc.options().read_only {
+        return Err(SaveError::ReadOnly {
+            path: target.display().to_string(),
+        });
+    }
+    doc.end_edit();
+
+    let file_len = file_len_of(target);
+    let plan = plan(doc, file_len);
+    let report = SaveReport {
+        total: plan.bytes_to_write(),
+        done: 0,
+        chunks_done: 0,
+        chunks_total: plan.chunk_count(),
+    };
+    let strategy = cross_volume_strategy(plan.strategy, doc.path(), target);
+    let written = if strategy == SaveStrategy::InPlace {
+        write_in_place(doc, target, &plan, options, cancel, progress, report)?
+    } else {
+        write_rewrite(doc, target, &plan, cancel, progress, report)?
+    };
+
+    // ② 收口：路径换成新路径，撤销栈丢掉（理由见函数文档 ②）。
+    doc.adopt_saved_file_with(Some(target.to_path_buf()), false);
+
+    let new_len = file_len_of(target);
+    let sidecar = if options.invalidate_sidecar {
+        invalidate_sidecar(target)
+    } else {
+        SidecarDisposition::Absent
+    };
+    Ok(SaveOutcome {
+        strategy,
+        replace_mode: written.replace_mode,
+        len_delta: new_len as i64 - file_len as i64,
+        bytes_written: written.bytes,
+        chunks_written: written.chunks,
+        wal_written: written.wal,
+        sidecar,
+        elapsed_us: started.elapsed().as_micros() as u64,
+        doc_len: doc.committed_len(),
+        file_len: new_len,
+    })
+}
+
+/// 判据：本次保存要不要走**跨卷兜底档**。
+///
+/// # 为什么必须判、而且必须在这里判
+///
+/// 原子替换（`ReplaceFileW` / `MoveFileExW`）的原子性来自「只改目录项」。临时文件
+/// 与目标**不在同一个卷**时内核做不到这一点 —— 所以 [`tmp_path_for`] 永远把临时文件
+/// 写在目标同目录，那样本来就不会跨卷。
+///
+/// 那这一档存在的意义是什么？**如实说：它是「另存到别的盘」时的诊断标签，
+/// 不是一条不同的执行路径。** 规则是：这次保存的**字节来源**（`from`，文档原来的
+/// 路径）与**去向**（`to`）不同卷时打上 `RewriteCrossVolume` —— 因为这次保存确实
+/// 跨了卷（读旧卷的字节、写新卷的临时文件），进度与耗时的口径与同卷全量重写不同。
+///
+/// 判错这一档不会写坏任何字节（两档共用 [`write_rewrite`]），只是状态栏的理由
+/// 会说得不准。所以这里宁可保守：路径规范化取不到卷时**当作同卷**（少报跨卷），
+/// 而不是把一个本机正常的保存说成跨卷。
+///
+/// 等长档（`InPlace`）在「目标不是自己」时**一律升级成全量档**：原位写要求目标文件
+/// 里已经有「旧内容」，而另存为的目标可能根本不存在或装着别的内容 ——
+/// 按偏移覆盖会把旧文件的字节混进新文件里（测试 `save_as_never_uses_in_place` 钉它）。
+pub fn cross_volume_strategy(planned: SaveStrategy, from: &Path, to: &Path) -> SaveStrategy {
+    if !planned.is_full_rewrite() {
+        return if same_path(from, to) {
+            planned
+        } else {
+            SaveStrategy::Rewrite
+        };
+    }
+    if same_volume(from, to) {
+        planned
+    } else {
+        SaveStrategy::RewriteCrossVolume
+    }
+}
+
+/// 两个路径是不是同一个文件（先按字面、再按规范化形式比，大小写不敏感）。
+fn same_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    let norm = |p: &Path| {
+        p.canonicalize()
+            .unwrap_or_else(|_| p.to_path_buf())
+            .to_string_lossy()
+            // Windows 路径大小写不敏感（`C:\A.TXT` 与 `c:\a.txt` 是同一个文件）。
+            .to_lowercase()
+    };
+    norm(a) == norm(b)
+}
+
+/// 两个路径是否在同一个卷上。
+///
+/// 用规范化路径的**前缀**判卷：Windows 上卷标识就是 `C:` / `\\server\share` /
+/// `\\?\Volume{…}` 这一段。
+fn same_volume(a: &Path, b: &Path) -> bool {
+    fn volume_of(p: &Path) -> Option<String> {
+        let s = normalized_str(p);
+        // 扩展路径前缀：`\\?\C:\x` / `\\?\UNC\server\share\x` / `\\?\Volume{guid}\x`
+        let rest = s.strip_prefix(r"\\?\").unwrap_or(&s);
+        if let Some(unc) = rest.strip_prefix("UNC\\") {
+            let mut it = unc.splitn(3, '\\');
+            let server = it.next()?;
+            let share = it.next()?;
+            return Some(format!("unc:{server}\\{share}").to_lowercase());
+        }
+        if let Some(volume) = rest.strip_prefix("Volume{") {
+            // 卷 GUID 形式（挂载点 / 无盘符的卷）：`{guid}` 整段就是卷标识 ——
+            // 它**必须**保留，否则所有卷 GUID 路径都会被算成同一个卷（而它们当然不是）。
+            let end = volume.find('}')?;
+            return Some(format!("vol:{}", &volume[..end]).to_lowercase());
+        }
+        if let Some(i) = rest.find('\\') {
+            return Some(rest[..i].to_lowercase());
+        }
+        Some(rest.to_lowercase())
+    }
+    match (volume_of(a), volume_of(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => true,
+    }
+}
+
+/// 路径的「可比较的字符串形式」：先 `canonicalize`，取不到就用 `绝对化` 的兜底。
+///
+/// # 为什么要有兜底
+///
+/// `canonicalize` 对**不存在的路径**在 Windows 上会失败，而另存为的典型情形正是
+/// 「目标还不存在」。若在那种情形下退回原样的相对路径，`F:\a\x.txt` 与 `a\x.txt`
+/// 会被判成不同卷 —— 每一次第一次另存为都会显示「跨卷兜底」，那是在骗用户。
+///
+/// 兜底两步：① 已经是绝对路径就用它；② 否则拼上当前目录。都不做 I/O 之外的事。
+fn normalized_str(p: &Path) -> String {
+    if let Ok(c) = p.canonicalize() {
+        return c.to_string_lossy().into_owned();
+    }
+    if p.is_absolute() {
+        return p.to_string_lossy().into_owned();
+    }
+    match std::env::current_dir() {
+        Ok(cwd) => cwd.join(p).to_string_lossy().into_owned(),
+        Err(_) => p.to_string_lossy().into_owned(),
+    }
 }
 
 /// 执行路径的返回：写了多少、几段、用了哪条替换 API、有没有写日志。

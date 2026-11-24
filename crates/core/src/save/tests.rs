@@ -1275,3 +1275,417 @@ fn rewrite_plan_with_spans_covers_the_whole_document_exactly_once() {
         "应当存在一段同时含 Original 与 Add（那正是快照路径必须处理的情形）"
     );
 }
+
+// ── P6：另存为（`save_as`）────────────────────────────────────────────────
+
+/// 另一份「目标」文件（另存为的去向）：`Drop` 时删掉。
+///
+/// 与 [`Fixture`] 分开是刻意的：另存为的测试要**同时**看着「源文件」与「目标文件」，
+/// 用同一个类型会让「我断言的是哪一个」在代码里看不出来。
+struct Dest {
+    path: PathBuf,
+    _guard: Option<TempPath>,
+}
+
+impl Dest {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn bytes(&self) -> Option<Vec<u8>> {
+        std::fs::read(&self.path).ok()
+    }
+
+    fn exists(&self) -> bool {
+        self.path.exists()
+    }
+
+    /// 同目录下与**本目标**有关的临时文件 / 写前日志。
+    fn leftovers(&self) -> Vec<PathBuf> {
+        let dir = self.path.parent().unwrap();
+        let stem = self.path.file_name().unwrap().to_string_lossy().into_owned();
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        rd.filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                let n = p.file_name().unwrap().to_string_lossy().into_owned();
+                n.starts_with(&format!("{stem}.pdtmp")) || n.starts_with(&format!("{stem}.{WAL_EXT}"))
+            })
+            .collect()
+    }
+}
+
+impl Drop for Dest {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// 拿一个「还不存在」的目标路径（另存为新文件）。
+fn absent_target(name: &str) -> Dest {
+    let t = TempPath::missing("core/save", name);
+    let path = t.path().to_path_buf();
+    Dest {
+        path,
+        _guard: Some(t),
+    }
+}
+
+/// 拿一个**已存在**的目标路径（另存为覆盖）。
+fn existing_target(name: &str, bytes: &[u8]) -> Dest {
+    let t = TempPath::with_ext("core/save", name, ".txt", bytes);
+    let path = t.path().to_path_buf();
+    Dest {
+        path,
+        _guard: Some(t),
+    }
+}
+
+/// 不取消、不关心进度的另存为。
+fn save_as_plain(doc: &mut Document, target: &Path) -> Result<SaveOutcome, SaveError> {
+    let cancel = AtomicBool::new(false);
+    let mut progress = |_: &SaveReport| {};
+    save_as(doc, target, SaveOptions::new(), &cancel, &mut progress)
+}
+
+#[test]
+fn save_as_to_a_new_path_moves_the_document_there() {
+    // 需求原文：「另存成功后 Document 的 path 要变成新路径」。
+    let f = Fixture::new("as-new-src", b"one\ntwo\n");
+    let mut doc = f.open();
+    doc.insert(0, b"> ").unwrap();
+    doc.end_edit();
+    let want = doc_bytes(&mut doc);
+    let old_path = doc.path().to_path_buf();
+
+    let d = absent_target("as-new-dst");
+    assert!(!d.exists(), "前提：目标还不存在");
+    let out = save_as_plain(&mut doc, d.path()).expect("另存为必须成功");
+
+    // ① 写出去的字节 == 当时文档的字节。
+    assert_eq!(d.bytes().as_deref(), Some(&want[..]), "目标文件内容必须与文档一致");
+    // ② 文档的 path **真的变了**，而且指向新文件。
+    assert_eq!(doc.path(), d.path(), "另存为之后 path() 必须变成新路径");
+    assert_ne!(doc.path(), old_path);
+    // ③ 旧文件**一个字节都没动**（另存为不是「移动」）。
+    assert_eq!(f.bytes(), b"one\ntwo\n", "源文件不该被改");
+    // ④ 文档变干净，长度 == 新文件长度。
+    assert!(!doc.is_dirty(), "另存为成功之后必须变干净");
+    assert_eq!(doc.committed_len(), out.file_len);
+    assert_eq!(out.doc_len, out.file_len);
+    // ⑤ 没有残留的临时文件。
+    assert!(d.leftovers().is_empty(), "不得留下临时文件：{:?}", d.leftovers());
+}
+
+#[test]
+fn save_as_rewrites_into_another_directory_and_reports_the_tier_reason() {
+    // 另存到**另一个目录**（同卷）：必须是全量档（等长档对「目标不是自己」不成立），
+    // 而且档位的**理由**要是那句跨卷/长度变化之外的第三种说法之外的正确说法。
+    let f = Fixture::new("as-dir-src", b"abcdefghij\n");
+    let mut doc = f.open();
+    // 等长替换：如果是 Ctrl+S，这一档会是 `in-place`。
+    doc.replace(0, 1, b"Z").unwrap();
+    doc.end_edit();
+
+    let dir = projectdocs_testutil::process_dir("core/save/其它目录");
+    let dst = dir.join(format!("as-dir-{}.txt", std::process::id()));
+    let _cleanup = CleanupFile(dst.clone());
+
+    let out = save_as_plain(&mut doc, &dst).expect("另存到别的目录必须成功");
+    assert_eq!(
+        out.strategy,
+        SaveStrategy::Rewrite,
+        "另存到别处时等长档必须升级成全量档（原文件内容与目标无关）"
+    );
+    assert_eq!(std::fs::read(&dst).unwrap(), b"Zbcdefghij\n");
+    assert_eq!(doc.path(), dst.as_path());
+}
+
+/// 一个「Drop 时删掉指定文件」的小工具（用于不经 `TempPath` 造出来的目标路径）。
+struct CleanupFile(PathBuf);
+
+impl Drop for CleanupFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[test]
+fn save_as_never_uses_in_place_when_the_target_is_a_different_file() {
+    // # 这条钉的是一个**会写坏字节**的取舍（不是风格问题）
+    //
+    // 等长档的实现是「按偏移覆盖目标文件里已有那几个字节」。若另存为的目标**已经存在**
+    // 且比文档短（或内容毫不相干），原位写会留下一份「前半段是新内容、后半段是旧文件」
+    // 的拼接品 —— 而且它看起来很成功。
+    //
+    // 所以判据是：`cross_volume_strategy` 在 `from != to` 时把 `InPlace` 升级成
+    // `Rewrite`。这里用一个**已存在且很短**的目标直接验它。
+    let f = Fixture::new("as-keep-src", b"0123456789\n");
+    let mut doc = f.open();
+    doc.replace(3, 4, b"X").unwrap(); // 等长：Ctrl+S 会走原位写
+    doc.end_edit();
+
+    let d = existing_target("as-keep-dst", b"AB\n");
+    let out = save_as_plain(&mut doc, d.path()).expect("覆盖已存在的目标必须成功");
+    assert_eq!(
+        out.strategy,
+        SaveStrategy::Rewrite,
+        "另存到另一个文件时绝不能用原位写"
+    );
+    // 目标文件**被整份替换**，没有旧文件的尾巴。
+    assert_eq!(d.bytes().as_deref(), Some(&b"012X456789\n"[..]));
+    assert_eq!(d.bytes().unwrap().len(), 11);
+}
+
+#[test]
+fn save_as_over_an_existing_file_replaces_it_completely() {
+    // 「另存到已存在文件」= 覆盖（对话框先问过用户；`--save-as` 是脚本入口）。
+    let f = Fixture::new("as-ovr-src", b"new content\n");
+    let mut doc = f.open();
+    doc.insert(11, b" 2").unwrap();
+    doc.end_edit();
+
+    let d = existing_target("as-ovr-dst", b"AAAAAAAAAAAAAAAAAAAAAAAAAAAA\n");
+    let before_len = d.bytes().unwrap().len();
+    let out = save_as_plain(&mut doc, d.path()).unwrap();
+    let written = d.bytes().unwrap().len();
+    assert_eq!(
+        out.len_delta,
+        written as i64 - before_len as i64,
+        "len_delta 要按**目标**的旧长度算（不是按源文件）"
+    );
+    assert_eq!(d.bytes().as_deref(), Some(&b"new content 2\n"[..]));
+    assert!(d.leftovers().is_empty());
+}
+
+#[test]
+fn save_as_clears_undo_but_ctrl_s_keeps_it() {
+    // # 两条语义必须**不同**，而且这个差别必须写在可执行的地方
+    //
+    // - `Ctrl+S`：撤销栈保留（需求原文「撤销栈保留」）。片段树仍指向同一个文件，
+    //   逆操作引用的字节区间仍然有效。
+    // - 另存为：撤销栈**清空**。逆操作引用的是**旧文件**的字节区间，新文件里那些
+    //   区间可能不存在 —— 让用户撤销就是让他把文档改成读不出来或读错的东西。
+    let f = Fixture::new("as-undo-src", b"abc\n");
+    let mut doc = f.open();
+    doc.insert(0, b"123").unwrap();
+    doc.end_edit();
+    let undo_before = doc.undo_cursor();
+
+    // 先验 Ctrl+S：撤销栈要留着。
+    save_plain(&mut doc).expect("Ctrl+S 必须成功");
+    assert_eq!(doc.undo_cursor(), undo_before, "Ctrl+S 不得动撤销栈");
+    assert!(
+        doc.undo().expect("撤销不得报错").is_some(),
+        "Ctrl+S 之后必须还能撤销"
+    );
+
+    // 再验另存为：撤销栈必须清空，撤销**不报错**但什么都不做。
+    doc.insert(0, b"XY").unwrap();
+    doc.end_edit();
+    let d = absent_target("as-undo-dst");
+    save_as_plain(&mut doc, d.path()).expect("另存为必须成功");
+    assert_eq!(doc.undo_cursor(), 0, "另存为之后撤销栈必须清空");
+    assert_eq!(doc.saved_cursor(), Some(0), "保存点也归零（干净）");
+    assert!(!doc.is_dirty());
+    // 撤销必须**安全地无事发生**，不是 panic、不是读到新风里的错误区间。
+    let before = doc.committed_len();
+    let undone = doc.undo().expect("空栈上的撤销必须安全返回，而不是报错");
+    assert!(undone.is_none(), "撤销栈已清空 → 撤销应当返回 None");
+    assert_eq!(doc.committed_len(), before, "撤销不得改动内容");
+}
+
+#[test]
+fn save_as_keeps_the_document_dirty_when_the_write_fails() {
+    // 失败路径：目标在一个不存在的目录里 → 失败、文档仍 dirty、path **不变**。
+    let f = Fixture::new("as-fail", b"keep me\n");
+    let mut doc = f.open();
+    doc.insert(0, b"!").unwrap();
+    doc.end_edit();
+    let old = doc.path().to_path_buf();
+
+    let bad = f.path().parent().unwrap().join("no-such-dir-here/x.txt");
+    let err = save_as_plain(&mut doc, &bad).expect_err("目录不存在必须失败");
+    assert!(matches!(err, SaveError::Io { .. }), "{err:?}");
+    assert!(doc.is_dirty(), "失败之后文档必须仍然 dirty");
+    assert_eq!(doc.path(), old.as_path(), "失败之后 path 不得变");
+    assert!(!bad.exists());
+}
+
+#[test]
+fn save_as_refuses_a_readonly_document() {
+    let f = Fixture::new("as-ro", b"locked\n");
+    let mut doc = f.open_readonly();
+    let d = absent_target("as-ro-dst");
+    let err = save_as_plain(&mut doc, d.path()).expect_err("只读文档必须拒绝另存为");
+    assert!(matches!(err, SaveError::ReadOnly { .. }), "{err:?}");
+    assert!(!d.exists(), "拒绝时不得创建目标文件");
+    assert_eq!(doc.path(), f.path());
+}
+
+#[test]
+fn save_as_then_ctrl_s_saves_to_the_new_path() {
+    // 需求：「下次 Ctrl+S 都跟着变」。这条只有连着做两步才验得出来。
+    let f = Fixture::new("as-then-s-src", b"first\n");
+    let mut doc = f.open();
+    doc.insert(0, b"a ").unwrap();
+    doc.end_edit();
+    let d = absent_target("as-then-s-dst");
+    save_as_plain(&mut doc, d.path()).expect("另存为必须成功");
+    assert_eq!(d.bytes().as_deref(), Some(&b"a first\n"[..]));
+
+    // 再改一次，然后 Ctrl+S —— 它必须写进**新**路径，旧路径不变。
+    doc.insert(0, b"b ").unwrap();
+    doc.end_edit();
+    let out = save_plain(&mut doc).expect("另存为之后 Ctrl+S 必须成功");
+    // # 这一条是**如实记录**，不是「本来想要」
+    //
+    // 另存为之后紧接着在**文档开头插入**再 Ctrl+S，档位是 `rewrite` 而不是
+    // `in-place`：`plan` 的等长判据要求「文档长度 == 文件长度」，而插入让文档比
+    // 刚写出去的文件长一个字节 —— 所以这一次必然是全量重写。再存一次（长度已对齐）
+    // 就会回到 `in-place`，那由 `second_save_after_an_insert_uses_in_place_again` 覆盖。
+    //
+    // 第一版在这里断言 `InPlace`，被实现打红 —— 断言的是**我的直觉**而不是判据。
+    assert_eq!(
+        out.strategy,
+        SaveStrategy::Rewrite,
+        "插入之后长度与文件不等 → 这一次必然是全量档"
+    );
+    assert_eq!(d.bytes().as_deref(), Some(&b"b a first\n"[..]), "必须写进新路径");
+    assert_eq!(f.bytes(), b"first\n", "旧路径不得被改");
+
+    // 再存一次：长度已经对齐、平移量为 0 → 等长档回来了。
+    // （这条顺带证明「另存为之后 Ctrl+S 写的是新文件」，否则旧文件长度对不上，
+    //  等长档不会成立。）
+    let out = save_plain(&mut doc).expect("第二次 Ctrl+S 必须成功");
+    assert_eq!(
+        out.strategy,
+        SaveStrategy::InPlace,
+        "另存为之后第二次 Ctrl+S 必须走等长档（片段树已收成单片段指向新文件）"
+    );
+    assert_eq!(out.bytes_written, 0, "没有改动 → 一个字节都不写");
+    assert_eq!(d.bytes().as_deref(), Some(&b"b a first\n"[..]));
+    assert_eq!(f.bytes(), b"first\n", "旧路径始终不得被改");
+}
+
+#[test]
+fn cross_volume_strategy_upgrades_in_place_and_labels_other_volumes() {
+    // 判据单测：三档 × (同一文件 / 同卷不同文件 / 跨卷) —— 不碰磁盘。
+    //
+    // # 为什么这里要「跨卷」的模拟路径
+    //
+    // 本机不一定有第二个可写的卷（CI 上更不一定）。而判据本身只看**规范化路径的
+    // 卷前缀**，所以用一个确定属于另一个卷的路径就够了：它不需要存在 ——
+    // `cross_volume_strategy` 不访问文件，只比路径前缀。
+    let here = Fixture::new("xv", b"x\n");
+    let same = here.path();
+    let same_dir = here.path().parent().unwrap().join("other.txt");
+    // 同卷、不同文件
+    assert_eq!(
+        cross_volume_strategy(SaveStrategy::InPlace, same, &same_dir),
+        SaveStrategy::Rewrite,
+        "等长档对「别的文件」不成立"
+    );
+    assert_eq!(
+        cross_volume_strategy(SaveStrategy::InPlace, same, same),
+        SaveStrategy::InPlace,
+        "保存回自己 → 等长档保留"
+    );
+    assert_eq!(
+        cross_volume_strategy(SaveStrategy::Rewrite, same, &same_dir),
+        SaveStrategy::Rewrite,
+        "同卷全量档不变"
+    );
+
+    // 跨卷：用 `\\?\Volume{…}` 形式 —— 它是 Windows 上「另一个卷」在**路径层面**的
+    // 忠实表示，而且不需要那块盘真的存在（判据只看规范化路径的卷前缀）。
+    //
+    // # 为什么不用 `Z:\x.txt`
+    //
+    // 本机真的存在 `Z:`（一个网络映射盘）。`Z:\x.txt` 因此可能被成功规范化成
+    // `\\?\Z:\x.txt` —— 那仍然与 `F:` 不同卷，看起来没问题；但一旦那台机器上
+    // 没有 `Z:`，`canonicalize()` 失败，判据按「取不到 → 当作同卷」处理，
+    // 这条断言就会随**环境**变红。卷 GUID 写法在两种情况下都确定不同卷。
+    let other_volume = Path::new(
+        r"\\?\Volume{11111111-2222-3333-4444-555555555555}\somewhere\x.txt",
+    );
+    let got = cross_volume_strategy(SaveStrategy::Rewrite, same, other_volume);
+    assert_eq!(
+        got,
+        SaveStrategy::RewriteCrossVolume,
+        "不同卷的全量保存要打上跨卷档（诊断标签）"
+    );
+    assert!(got.reason().contains("跨卷"), "理由必须说清：{}", got.reason());
+    // 等长档 + 跨卷：先升级成全量档（原位写对别的文件不成立）。
+    assert_eq!(
+        cross_volume_strategy(SaveStrategy::InPlace, same, other_volume),
+        SaveStrategy::Rewrite,
+        "先满足「不得原位写别的文件」，再谈跨卷"
+    );
+}
+
+#[test]
+fn save_as_to_another_volume_uses_the_cross_volume_tier_when_possible() {
+    // 真有第二个可写卷时走一遍真实路径；本机没有就跳过（**不写 flaky 断言**）。
+    //
+    // # 为什么这条测试可以是「跳过」
+    //
+    // 「跨卷另存」的正确性由 `save_as_to_a_new_path_moves_the_document_there` 与
+    // `cross_volume_strategy_upgrades_...` 两条覆盖（前者验字节，后者验判据）。
+    // 这一条只额外验证「真实跨卷时临时文件也落在目标那侧」—— 而它需要一个
+    // 本机上存在的第二块可写卷，那不是仓库能保证的环境。
+    let Some(other) = other_writable_volume() else {
+        return;
+    };
+    let f = Fixture::new("as-xv-src", b"cross volume\n");
+    let mut doc = f.open();
+    doc.insert(0, b"*").unwrap();
+    doc.end_edit();
+
+    let dst = other.join(format!("pdc-xv-{}.txt", std::process::id()));
+    let _cleanup = CleanupFile(dst.clone());
+    let out = save_as_plain(&mut doc, &dst).expect("跨卷另存必须成功");
+    assert_eq!(out.strategy, SaveStrategy::RewriteCrossVolume, "必须报出跨卷档");
+    assert_eq!(std::fs::read(&dst).unwrap(), b"*cross volume\n");
+    assert_eq!(doc.path(), dst.as_path());
+    // 临时文件写在**目标那侧**，所以目标目录里不该留残留。
+    let left: Vec<_> = std::fs::read_dir(&other)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains("pdtmp") && n.contains(&std::process::id().to_string()))
+        .collect();
+    assert!(left.is_empty(), "不留临时文件：{left:?}");
+}
+
+/// 找一个**与本仓库不同卷**且可写的目录（没有就返回 `None`）。
+///
+/// 不用 `GetLogicalDrives` 枚举（那要再开一个 Win32 feature）：直接试几个常见盘符，
+/// 能建文件就算可写。它是**测试专用**的探测，不在任何生产路径上。
+/// 找不到第二个可写卷时返回 `None`，调用方**跳过**真实跨卷那一轮 ——
+/// 那台机器上没有第二个盘不是实现的错。
+fn other_writable_volume() -> Option<PathBuf> {
+    let root = projectdocs_testutil::workspace_root();
+    let here = root.canonicalize().ok()?;
+    let here_vol = here.to_string_lossy().chars().next()?.to_ascii_uppercase();
+    for letter in ['C', 'D', 'E', 'F', 'G', 'Z'] {
+        if letter == here_vol {
+            continue;
+        }
+        let dir = PathBuf::from(format!("{letter}:\\"));
+        if !dir.is_dir() {
+            continue;
+        }
+        let probe = dir.join(format!(".pdc-xv-probe-{}", std::process::id()));
+        match std::fs::write(&probe, b"probe") {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&probe);
+                return Some(dir);
+            }
+            Err(_) => continue,
+        }
+    }
+    None
+}

@@ -659,5 +659,248 @@ cargo test --workspace
 
 ---
 
-*本文件的每个数字都由 2026-11-24 的一次复跑产生。阶段二未完（P6 起：另存为、
-未保存确认、语法高亮、搜索替换）。*
+
+## 9. P6：另存为 + 未保存确认 + 脏标记/标题栏（FR-2.8 / NFR-2.1 / NFR-3.5）
+
+> 数字采集时间：2026-11-24，本机（Windows 11 x64，Rust stable，`--release`）。
+> 复跑命令见 §9.9。
+
+### 9.1 另存为：写字节的部分与 `Ctrl+S` 是同一份代码
+
+| 层 | 新增 | 复用什么 |
+|---|---|---|
+| 系统对话框 | `shell::savedialog`（`GetSaveFileNameW`） | — |
+| 保存语义 | `core::save::save_as` + `cross_volume_strategy` | `plan` / `write_rewrite` / `write_in_place` / `write_segments_*` |
+| 后台线程 | `SaveJob::spawn_to` | `save_snapshot` / `SegmentReader` / `AddBuffer` 快照 / `rewrite_plan_with_spans` |
+| 收口 | `Document::adopt_saved_file_with(Some(p), false)` | 与 `Ctrl+S` 共用第 ①–③ 步，只多加一步「清撤销栈」 |
+
+三条需求原文与它们的落地位置：
+
+| 需求 | 落地 | 可断言的形式 |
+|---|---|---|
+| 另存成功后 `path` 变成新路径 | `save_as` 里的 `adopt_saved_file_with(Some(target), false)` | `save_as_to_a_new_path_moves_the_document_there` 断言 `doc.path() == 新路径` 且**旧文件逐字节不变** |
+| 撤销栈保留 | `Ctrl+S` 保留 / 另存为清空 | `save_as_clears_undo_but_ctrl_s_keeps_it`（一条测试同时验两种语义） |
+| 目标已存在且用户取消 → 什么都不做 | `savedialog::Outcome::Cancelled`（**不带路径**） | 类型层面就没有可写入的目标；`app::start_save_as` 在那一支直接 `return` |
+
+**撤销栈为什么在另存为时清空（这是 P6 唯一一处与「保存后仍可撤销」冲突的地方）**：
+撤销栈里的逆操作引用**旧文件**的字节区间（`Original(offset, len)`）。另存为之后片段树
+换成了「单片段指向**新**文件」，那些区间在新文件里可能根本不存在（新文件更短）或指向
+别的内容。此时按 `Ctrl+Z`：运气好读到错误的内容，运气坏读到文件尾之外直接
+`OffsetOutOfRange`。两者都是数据损坏，所以取舍是「另存为 = 一次归档，之后重新记撤销
+历史」。`Ctrl+S` **不清** —— 那里片段树仍指向同一份字节，撤销栈是有效的。
+
+### 9.2 跨卷：这一档是**诊断标签**，不是另一条执行路径（如实记录）
+
+P5 的文档把 `RewriteCrossVolume` 写成「临时文件写跨卷的兜底」。实际形态如下：
+
+- `tmp_path_for` 永远把临时文件写在**目标同目录** —— 这是原子替换的前提
+  （`ReplaceFileW` 的原子性来自「只改目录项」）。所以**不存在**「临时文件与目标不同卷」
+  的情形；
+- 因此这一档的真实含义是：**这次保存的字节来源（旧路径）与去向（新路径）不同卷**。
+  内核读旧卷、写新卷的临时文件、在新卷上做原子替换 —— 那是真的跨了卷，
+  进度与耗时的口径与同卷全量重写不同，所以它值得一个独立的标签；
+- 判错这一档**不会写坏任何字节**（两档共用 `write_rewrite`），只会让状态栏的理由
+  说得不准。所以 `same_volume` 在取不到规范化路径时**当作同卷**（少报跨卷）。
+
+**等长档在另存为时一律升级成全量档**（`cross_volume_strategy` 的第一支）。这不是
+保守，是正确性：原位写是「按偏移覆盖目标里已有那几个字节」，而另存为的目标可能
+根本不存在或装着别的文件 —— 那样会写出一份「前半新、后半旧」的拼接品，且看起来很
+成功。`save_as_never_uses_in_place_when_the_target_is_a_different_file` 用一个
+「已存在且很短」的目标钉住它。
+
+### 9.3 未保存确认：为什么是正文区的面板，不是模态子窗口
+
+| 方案 | 代价 | 结论 |
+|---|---|---|
+| 模态子窗口（自绘 `CreateWindowExW` + `EnableWindow(owner, FALSE)`） | 要多一个窗口类、一个窗口过程、一套焦点/键盘路由；而 `WM_CLOSE` 里跑**嵌套消息循环**是「关不掉窗口」这类 bug 的温床 | ❌ |
+| 系统 `MessageBoxW` | 不是自绘（需求原文要求二选一：模态子窗口或正文区面板），且自带嵌套循环 | ❌ |
+| **正文区三选一面板** | **不是模态的**：`WM_CLOSE` 里不退出、只画面板（真实模态性靠「面板开着时 `WM_CLOSE` 只重画面板」达成） | ✅ |
+
+复用 `Ctrl+G` 输入条那条已有的「画在正文区顶部」的通道（一次 `FillRect` + 一行
+`DrawTextW`）—— **零新窗口类、零新绘制代码**。键盘上三个键直接印在面板上
+（`S` / `N` / `Esc`），所以不需要手写 Tab 焦点逻辑。
+
+### 9.4 `CloseDecision`：三条分支的可执行形式
+
+`close.rs` 里**一行 Win32 都没有**：输入是 `CloseContext`（dirty / saving / asking /
+has_doc / force_quit），输出是 `Action`。判据的顺序就是优先级：
+
+```text
+① asking      → Ignore        （连按关闭键不能排两条 Ask）
+② !dirty      → Quit{false}   （没有改动 → 不问，最短路）
+③ force_quit  → Quit{true}    （--quit-without-save：不问，但**写备份**）
+④ saving      → SaveThenQuit  （挂到那个已在跑的保存上）
+⑤ dirty       → Ask
+```
+
+保存结束之后的第二个决策是独立的（`decide_after_save(ok, cancelled, edited_during)`）：
+
+| 情形 | 结论 | 依据 |
+|---|---|---|
+| 保存成功、期间没编辑 | `Quit` | — |
+| 保存失败 | `Stay` | 需求原文：「保存失败时**不能**退出，回到文档并报错」 |
+| 保存被取消 | `Stay` | 取消 ≠ 同意丢掉 |
+| 保存期间又敲了字 | `Stay` | 磁盘上是快照，屏幕上有新内容 —— 退出就是丢那些字 |
+
+### 9.5 NFR-2.1 崩溃不丢数据：写在哪 / 什么时候清理 / 怎么发现 / 怎么恢复
+
+**写在哪**：`%LOCALAPPDATA%\ProjectDocs\backup\`（回退 `%APPDATA%` → `%TEMP%` →
+仓库 `.pdc-tmp/backup/`）。
+
+| 候选 | 问题 |
+|---|---|
+| 目标文件同目录的 `.pdc-tmp/` | 只在**目标可写**时才成立。而「未保存」的常见原因恰恰是**目标不可写**（只读文件、UAC 保护目录、卷满）—— 备份会在最需要它的时候失败 |
+| `%TEMP%` | 系统「磁盘清理」会删它，而恢复文件的价值恰恰是**跨天**的 |
+| **`%LOCALAPPDATA%`** | 每用户、不需管理员、不被临时清理碰、不在用户的工程目录里（不污染 Git） |
+
+**文件名**：`<原文件名>.<路径哈希>.<yyyymmdd-hhmmss>.<pid>.pdcbak`
+
+```text
+report.txt.a1b2c3d4.20261124-153012.4231.pdcbak
+```
+
+- 原文件名 —— 人去那个目录翻的时候能认出它是谁的；
+- 路径哈希（完整路径的 FNV-1a，8 位十六进制）—— 同名不同目录的两个 `report.txt`
+  必须对应两份备份。**不用 `DefaultHasher`**：它跨 Rust 版本不保证稳定，换一次
+  工具链就让所有旧备份认不出来；
+- 时间戳 —— 需求原文要求；同时让「崩溃两次」留下两份而不是互相覆盖；
+- pid —— 同一秒内两次崩溃仍然不撞（罕见，但覆盖的代价是丢数据）。
+
+**什么时候清理**（三条，**没有一条是「到期自动删」**——那会在用户出差回来时把唯一的
+一份删掉）：
+
+1. **保存成功之后**：删掉该原文件的全部备份（内容已落盘，备份没有价值）；
+2. **写新备份之后**：删掉同一原文件更早的备份（只留最新那份）—— 否则「改一次、
+   崩溃一次」会攒出几十份内容几乎相同的文件；
+3. **手动**：用户自己删那个目录（扩展名 `.pdcbak` 一眼可辨）。
+
+另外 **30 天之前的备份不再提示**（`STALE_DAYS`），但**不删**。一条三个月前的备份
+的提示只会训练用户无脑点掉它 —— 包括真正出事的那一次。
+
+**怎么发现**：打开文件之后（**首帧提交之后**）调一次 `recovery::find_for`。它在
+`main` 里与 `--goto-line` 同一个位置，所以打开路径本身一次都没碰过它。
+
+**怎么恢复**：提示里给出备份的**完整路径** + 「是否恢复？」，恢复动作 = 用户打开
+那个文件（需求允许的最小实现）。提示长这样：
+
+```text
+发现 report.txt 在 2026-11-24 15:30:12 的未保存备份（2.0 KiB），是否恢复？
+打开备份：C:\Users\…\AppData\Local\ProjectDocs\backup\report.txt.a1b2c3d4.….pdcbak
+```
+
+**代价（如实记录）**：写备份要读一遍全文（`read_range(0, len)`）。1 GiB 文档是
+0.5–1 s，而它发生在**关窗**的那一刻 —— 那一刻用户已经决定离开。只有「用户明确选了
+不保存退出」或「带 dirty 被 `--quit-without-save` 送走」时才付这笔钱。
+
+### 9.6 脏标记与标题栏
+
+标题是 `* ProjectDocs — <路径>`，`*` 在**最前面**：窗口管理器在任务栏缩略图里常把
+标题截成前半段，而 `*` 是最重要的那一个字符。撤销回到保存点时 `is_dirty()` 变 false，
+`refresh_title` 在**跨过一次变化**时才发 `SetWindowTextW`（拖窗口、滚动、按键都不是
+「标题变了」）。这两条由 `title_gains_a_star_when_dirty_and_loses_it_after_save` 与
+`undoing_back_to_the_save_point_clears_the_dirty_mark` 钉住。
+
+状态栏的「已修改」复用 P5 的 `save_status` 槽位（描述段）—— `view.rs` 那 8 段状态栏的
+既有测试一个字节都没改，继续绿。
+
+### 9.7 零回归（P6 没有把任何 IO 搬到启动路径上）
+
+| 基准 | 要求 | P6 实测 |
+|---|---|---|
+| `keystroke --keys 300` | `ok:true` | `ok:true`，`key_us_p50` 102 µs、`key_us_max` 223 µs、每键 131,072 B |
+| `open --runs 10` | 首屏 ~200 µs | **185 µs**（`map_us_p50` 110 µs、`layout_us_p50` 73 µs） |
+| `scroll --runs 30` | 帧 110–160 µs、每帧 **131,072 B** | **131 µs**、**131,072 B** |
+| `save --path s8m --runs 3` | `ok:true` | `ok:true`；等长档写 **1** 字节、峰值额外 **4,194,740 B** |
+
+**启动路径新增 0 次 IO**：`GetSaveFileNameW` 只被 `app::start_save_as` 引用；
+`recovery::find_for` 只在 `main` 的「首帧提交之后」被调。两条都有可执行的形式 ——
+前者只有一处调用点，后者在 `main` 里的位置就在 `app::run_window` 返回之后。
+
+### 9.8 P6 踩过的坑（根因）
+
+1. **插入之后立刻 `Ctrl+S` 判成等长档是错的**。第一版 `save_as_then_ctrl_s_…` 断言
+   「另存为之后 `Ctrl+S` 一定是 `in-place`」，实现报 `rewrite` —— 断言的是**我的直觉**
+   而不是判据。`plan` 要求「文档长度 == 文件长度」，而插入让文档比刚写出去的文件长
+   一个字节。改成：**这一次**是 `rewrite`（如实记录），**第二次**（长度已对齐）是
+   `in-place` 且 `bytes_written == 0`。两次断言都比原来那条更有信息量。
+2. **`Z:\` 不是一个可靠的「跨卷」样本**。本机真的存在 `Z:`（网络映射盘），而
+   `canonicalize` 在它不存在时会让判据退化成「同卷」—— 那条断言就随**环境**变红。
+   改用 `\\?\Volume{guid}\…` 形式：它在两种情况下都确定属于另一个卷。
+3. **`canonicalize` 对「还不存在的目标」会失败**，而另存为的典型情形正是「目标不存在」。
+   若那时退回原样的相对路径，`F:\a\x.txt` 与 `a\x.txt` 会判成不同卷 —— 每一次第一次
+   另存为都显示「跨卷兜底」，那是在骗用户。加二级兜底：已是绝对路径就用它，否则拼上
+   当前目录。
+4. **测试断言了进程环境**。第一版崩溃备份的测试想用 `set_var("LOCALAPPDATA", …)` 把
+   备份目录指到 `.pdc-tmp/`。改自己的进程环境对别的测试可见 —— 那正是 P5 §8.8 第 5 条
+   的同一类 flaky。改成生产函数长 `write_in(dir, …)` / `find_in(dir, …)`，
+   公开的 `write` / `find_for` 只是 `write_in(backup_dir(), …)` 的一行包装：
+   **测试一次都不碰环境变量**。
+5. **`WM_CLOSE` 交回 `DefWindowProcW` 会立刻 `DestroyWindow`**。改成返回 `LRESULT(0)`
+   并投一个 `ScrollOp::RequestClose` —— 与 R5 起所有输入同一条邮箱。这条纪律的另一半是
+   「`wnd_proc` 里绝不跑嵌套消息循环」，也正是否决模态子窗口方案的原因（§9.3）。
+6. **面板开着时按键必须被它独占**。否则用户在面板上打 `s` 会**同时**输入一个字符进文档
+   （`WM_CHAR` 不看面板），而那个 `s` 还同时是「保存并退出」。`key_ops` 在
+   `close_prompt_open()` 为真时只认 `S` / `N` / `Esc`，其余一律吞掉。
+7. **`*` 前缀的位置**（P5 遗留、P6 复核）：`* ` 在最前面而不是 `ProjectDocs — *文件`。
+   任务栏缩略图截断时，被截掉的应当是路径而不是「有未保存改动」这个事实。
+8. **`app::tests` 里两条测试断言了共享的全局 `CELL`**（一次偶发红暴露的**既有** bug，
+   不在 P6 的改动范围内，但被 P6 加测试之后的调度概率放大）。
+   `CELL` 是 `static Mutex<WindowCell>`（窗口过程拿不到环境，状态只能放全局），而
+   `set_content_installs_rows_and_status` 与 `open_failure_shows_a_message_instead_of_rows`
+   都往它里面装内容 —— `cargo test` 并行跑时后者可能读到前者留下的 `viewport.rows`，
+   于是 `assert!(rows.is_empty())` 报红。**单跑必绿、整套跑偶发**（实测整套跑 2 次红
+   1 次），正是「断言共享可变状态」的典型症状（与 §8.8 第 4、5 条同族）。
+   修法两处：① 测试侧加一把 `CELL_TEST_LOCK`，三个动 `CELL` 的测试串行；
+   ② 生产侧 `set_content` 显式注明「`set_viewport` 会换掉整个 `Viewport`（含 `rows`）」
+   —— 「装内容」本该把上一次的行清掉，那是它的字面意思。
+   修后连跑 6 次全绿。
+
+### 9.9 新增测试（+39，645 → 684）
+
+**core（+10，249 → 259）** —— `save/tests.rs` 的 P6 一节：
+
+| 测试 | 验的是什么 |
+|---|---|
+| `save_as_to_a_new_path_moves_the_document_there` | 内容一致、`path()` 变了、**旧文件逐字节不变**、变干净、无残留 |
+| `save_as_rewrites_into_another_directory_and_reports_the_tier_reason` | 另存到别的目录 → 全量档 |
+| `save_as_never_uses_in_place_when_the_target_is_a_different_file` | 目标已存在且更短 → **不得原位写**（否则写出拼接品） |
+| `save_as_over_an_existing_file_replaces_it_completely` | 覆盖时 `len_delta` 按**目标**旧长度算 |
+| `save_as_clears_undo_but_ctrl_s_keeps_it` | 两种保存语义的差别（一条测试验两边） |
+| `save_as_keeps_the_document_dirty_when_the_write_fails` | 失败 → dirty、`path` 不变、无目标文件 |
+| `save_as_refuses_a_readonly_document` | 只读拒绝且不创建目标 |
+| `save_as_then_ctrl_s_saves_to_the_new_path` | 下次 `Ctrl+S` 写进新路径；第二次回到等长档 |
+| `cross_volume_strategy_upgrades_in_place_and_labels_other_volumes` | 判据：同一文件 / 同卷不同文件 / 跨卷 |
+| `save_as_to_another_volume_uses_the_cross_volume_tier_when_possible` | 真有第二块可写卷时走一遍真实跨卷（没有则跳过） |
+
+**shell（+29 = close 19 + recovery 15 + save_worker 3 + app 4 + args 3 + savedialog 4，
+160 → 189）**：
+
+| 文件 | 测试 | 验的是什么 |
+|---|---|---|
+| `close/tests.rs`（**19**） | `clean_document_quits_without_asking` / `clean_document_does_not_write_a_backup` / `no_document_quits_even_if_something_went_wrong` / `dirty_document_asks_before_quitting` / `a_second_close_while_asking_is_ignored` / `a_failed_save_keeps_the_window_open` / `a_successful_save_quits_only_if_nothing_was_typed_meanwhile` / `save_and_quit_asks_the_saver_first` / `discard_and_quit_still_writes_a_recovery_backup` / `cancel_returns_to_the_document` / `save_and_quit_without_a_document_degrades_to_quit` / `closing_while_a_save_is_running_finishes_it_then_quits` / `closing_while_saving_a_clean_document_still_waits` / `force_quit_skips_the_prompt_but_keeps_the_backup` / `force_quit_does_not_override_an_open_panel` / `panel_offers_three_choices_with_their_keys` / `keys_map_to_the_right_choice_in_both_cases` / `panel_text_names_the_file_and_the_three_actions` / `panel_text_is_deterministic` | 三条分支与四条边界，纯逻辑 |
+| `recovery/tests.rs`（**15**） | `backup_file_name_contains_origin_name_and_timestamp` / `same_origin_gets_the_same_hash_and_different_origins_do_not` / `hostile_file_names_are_sanitized_but_still_recognizable` / `very_long_names_are_truncated_to_stay_under_the_path_limit` / `parse_rejects_files_that_are_not_backups` / `round_trip_through_name_and_parse` / `human_time_keeps_the_raw_text_when_it_cannot_be_parsed` / `write_then_find_returns_the_backup_for_that_file` / `find_does_not_return_another_files_backup` / `a_newer_backup_wins_and_the_older_one_is_pruned` / `discard_for_removes_only_that_files_backups` / `stale_backups_are_not_reported_but_are_not_deleted_either` / `notice_text_names_the_file_and_the_time_and_the_path` / `status_bar_short_notice_fits_the_narrow_bar` / `stamp_text_is_fixed_width_and_sorts_lexicographically` | 写 → 发现 → 清理 → 过期；文案含原文件名与时间 |
+| `save_worker/tests.rs`（+3） | `spawn_to_writes_the_target_and_reports_it` / `spawn_has_no_target_but_spawn_to_does` / `save_as_to_another_volume_reports_the_cross_volume_tier` | 后台另存为：写目标、源不动、任务记住目标、后台**不**偷改 `Document` |
+| `app.rs`（+4） | `title_gains_a_star_when_dirty_and_loses_it_after_save` / `undoing_back_to_the_save_point_clears_the_dirty_mark` / `close_context_reads_the_three_facts_from_the_window_run` / `save_as_settlement_moves_the_status_parts_to_the_new_name` | 脏标记 → 标题 `*` → 保存 → 去掉；撤销回保存点也去掉 |
+| `args.rs`（+3） | `save_as_takes_a_path_and_defaults_to_none` / `quit_without_save_is_recognized` / `p6_options_do_not_disturb_the_existing_ones` | 新开关的解析与「不破坏旧行为」 |
+| `savedialog.rs`（+4） | `initial_name_keeps_the_current_file_name` / `filter_is_double_nul_terminated` / `title_contains_the_file_name` / `cancelled_means_do_nothing` | 对话框的**参数**（不弹窗）：预填名、双 NUL 过滤器、取消的类型契约 |
+
+### 9.10 复跑命令
+
+```powershell
+# 全部测试（要求 684 全绿、零警告）
+cargo test --workspace
+
+# 零回归的四条基准
+cargo run --release -p projectdocs-benches --bin keystroke -- --path benchdata\s1g.bin --keys 300
+cargo run --release -p projectdocs-benches --bin open      -- --path benchdata\s1g.bin --runs 10
+cargo run --release -p projectdocs-benches --bin scroll    -- --path benchdata\s1g.bin --runs 30
+cargo run --release -p projectdocs-benches --bin save      -- --path benchdata\s8m.bin --runs 3
+
+# 另存为的自动化验收（不弹对话框）
+.\target\release\editor.exe --save-as .pdc-tmp\e2e\dst.bin .pdc-tmp\e2e\src.bin --quit-after-first-frame --json
+```
+
+---
+
+*本文件的每个数字都由 2026-11-24 的一次复跑产生。阶段二未完（P7 起：搜索/替换、
+语法高亮、另存为的换编码/换行符）。*

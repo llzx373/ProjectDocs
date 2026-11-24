@@ -96,6 +96,22 @@ pub struct ParsedArgs {
     /// 等于「用户看完了」。它**只是等**：不跟踪修改、不返回选中文本
     /// （那是阶段二的 AI 接口）。
     pub wait: bool,
+    /// **P6**：`--save-as <路径>`（隐藏）—— 打开后立刻另存到该路径，**不弹对话框**。
+    ///
+    /// 走的是与 `Ctrl+Shift+S` **同一条保存路径**（`core::save::save_as`），
+    /// 只是路径由参数给。给截图验收与自动化用（自动化里没有人能点掉一个模态窗口）。
+    ///
+    /// 与 `--quit-after-first-frame` / `--goto-line` 同一个纪律：**不进 `--help`**。
+    /// 它是开发者的入口，README 的「隐藏开关」表里才有它。
+    pub save_as: Option<String>,
+    /// **P6**：`--quit-without-save` —— 关窗时不问「要保存吗」，直接退出。
+    ///
+    /// # 风险（`--help` 里必须写明）
+    ///
+    /// 它会**丢掉**尚未保存的改动。本仓库仍然会写一份崩溃备份（NFR-2.1），
+    /// 所以严格说来不是「丢数据」，而是「需要下次打开同名文件时才看得到恢复提示」。
+    /// 给脚本与基准用 —— 它们不能卡在一个对话框上。
+    pub quit_without_save: bool,
 }
 
 impl ParsedArgs {
@@ -112,6 +128,8 @@ impl ParsedArgs {
             tier: None,
             json: false,
             wait: false,
+            save_as: None,
+            quit_without_save: false,
         }
     }
 }
@@ -168,6 +186,8 @@ where
     let mut json = false;
     let mut wait = false;
     let mut diff = false;
+    let mut save_as: Option<String> = None;
+    let mut quit_without_save = false;
     let mut positionals: Vec<String> = Vec::new();
 
     let mut iter = args.into_iter();
@@ -219,6 +239,17 @@ where
                     .map_err(|_| ArgError::Unknown(format!("--goto-line {v}")))?;
                 goto_line = Some(n.max(1));
             }
+            // **P6**（隐藏）：另存到指定路径，不弹对话框。见 `savedialog` 的模块文档。
+            "--save-as" => {
+                let v = take_value(&mut iter, "--save-as")?;
+                if v.is_empty() {
+                    return Err(ArgError::BadValue("--save-as 需要一个目标路径".into()));
+                }
+                save_as = Some(v);
+            }
+            // **P6**：关窗时不问「要保存吗」。它会丢掉未保存改动，所以 `--help` 里
+            // 必须在「其他」一节写明风险（见 `cli::print_help`）。
+            "--quit-without-save" => quit_without_save = true,
             _ if arg.starts_with("--startuptime=") => {
                 // 与 `--startuptime` 等价。`=` 后面预留为将来可能的分级名，本阶段静默接受 ——
                 // 现在报错只会挡住将来加功能。
@@ -255,6 +286,8 @@ where
         parsed.goto_end = goto_end;
         parsed.tier = tier;
         parsed.wait = wait;
+        parsed.save_as = save_as.clone();
+        parsed.quit_without_save = quit_without_save;
         return Ok(parsed);
     }
 
@@ -281,6 +314,8 @@ where
             tier,
             json,
             wait,
+            save_as: save_as.clone(),
+            quit_without_save,
         });
     }
 
@@ -295,6 +330,8 @@ where
         parsed.goto_end = goto_end;
         parsed.tier = tier;
         parsed.wait = wait;
+        parsed.save_as = save_as.clone();
+        parsed.quit_without_save = quit_without_save;
         return Ok(parsed);
     };
 
@@ -329,6 +366,8 @@ where
     parsed.tier = tier;
     parsed.json = json;
     parsed.wait = wait;
+        parsed.save_as = save_as.clone();
+        parsed.quit_without_save = quit_without_save;
     Ok(parsed)
 }
 
@@ -642,5 +681,57 @@ mod tests {
         let got = p(&args).unwrap();
         let all: Vec<String> = args.iter().map(|s| s.to_string()).collect();
         assert_eq!(extra_files(&got, &all), vec!["b.txt".to_string()]);
+    }
+
+    // ── P6：另存为与关窗 ──────────────────────────────────────────────────
+
+    #[test]
+    fn save_as_takes_a_path_and_defaults_to_none() {
+        // `--save-as <路径>`：隐藏开关，走与 `Ctrl+Shift+S` 同一条保存路径。
+        assert_eq!(p(&["a.txt"]).unwrap().save_as, None, "默认不另存");
+        let got = p(&["--save-as", r"F:\out\b.txt", "a.txt"]).unwrap();
+        assert_eq!(got.save_as.as_deref(), Some(r"F:\out\b.txt"));
+        // 与打开路径共存：`a.txt` 仍然是位置参数。
+        assert!(matches!(got.action, Action::Open { .. }));
+        // 缺取值是参数错误（2），不是「静默不另存」。
+        assert_eq!(
+            p(&["--save-as"]).unwrap_err(),
+            ArgError::MissingValue("--save-as")
+        );
+        // 空路径也是参数错误：那会让 `save_as` 写到「当前目录」这个怪东西上。
+        assert!(matches!(
+            p(&["--save-as", "", "a.txt"]).unwrap_err(),
+            ArgError::BadValue(_)
+        ));
+    }
+
+    #[test]
+    fn quit_without_save_is_recognized() {
+        // P6：给脚本与基准用的「跳过确认」开关。它**不改变动作**，只在关窗时生效。
+        assert!(!p(&["a.txt"]).unwrap().quit_without_save, "默认要问");
+        let got = p(&["--quit-without-save", "a.txt"]).unwrap();
+        assert!(got.quit_without_save);
+        assert!(matches!(got.action, Action::Open { .. }), "它只是修饰符");
+        // `--help` / `--version` 与它共存时不报错（修饰符照样被记住）。
+        let got = p(&["--quit-without-save", "--help"]).unwrap();
+        assert!(got.quit_without_save);
+        assert_eq!(got.action, Action::Help);
+    }
+
+    #[test]
+    fn p6_options_do_not_disturb_the_existing_ones() {
+        // 回归护栏：P6 加的两个开关不能改掉 R8/R7 已经钉住的行为。
+        let got = p(&[
+            "--json",
+            "--wait",
+            "--no-index",
+            "--readonly",
+            "--quit-without-save",
+            "a.txt:3:2",
+        ])
+        .unwrap();
+        assert!(got.json && got.wait && got.no_index && got.readonly && got.quit_without_save);
+        assert_eq!(start_line(&got), Some(3));
+        assert_eq!(got.save_as, None);
     }
 }

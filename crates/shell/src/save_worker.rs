@@ -80,7 +80,8 @@ pub struct SaveJob {
     elapsed_us: Arc<AtomicU64>,
     /// 策略（开工前就知道，进度显示要用它区分「等长档没有进度」）。
     strategy: SaveStrategy,
-    /// 线程句柄（`Drop` 时 join）。
+    /// **P6**：另存为的目标路径（`None` = 保存回文档自己的路径）。
+    target: Option<std::path::PathBuf>,    /// 线程句柄（`Drop` 时 join）。
     handle: Option<JoinHandle<()>>,
 }
 
@@ -90,19 +91,58 @@ impl SaveJob {
     /// 返回 `Err` 表示「连快照都做不了」（只读文档 / 目标打不开）。真正写盘的失败
     /// 在 [`take_finished`](Self::take_finished) 里报 —— 那时用户已经看到进度跳过了。
     pub fn spawn(doc: &mut Document, options: SaveOptions) -> Result<Self, SaveError> {
+        Self::spawn_with_target(doc, None, options)
+    }
+
+    /// **P6**：另存为 —— 起一个后台线程把文档写到 `target`。
+    ///
+    /// # 为什么要另一条入口（以及为什么它与 `spawn` 共用下面那一段）
+    ///
+    /// 后台保存的**难点**是「怎么在没有 `Document` 的情况下读字节」（见模块文档）：
+    /// 计划 + `SegmentReader` + `AddBuffer` 快照。这三样与「写去哪」毫无关系 ——
+    /// 所以另存为只是把**目标路径**换掉，快照那一段一模一样。
+    ///
+    /// # 与 `Ctrl+S` 的两处语义差别
+    ///
+    /// | # | `Ctrl+S` | 另存为 |
+    /// |---|---|---|
+    /// | 档位判据 | `plan(doc, 目标文件长度)`，目标就是自己 | 同样算，但**会**被 `cross_volume_strategy` 升级（等长档对别的文件不成立） |
+    /// | 收口 | `adopt_saved_file(None)` | `adopt_saved_file_with(Some(p), false)`（清撤销栈） |
+    ///
+    /// 前者在这里做（它是任务的事实），后者由 `app::poll_save` 做（那里有 `&mut
+    /// Document`）。
+    pub fn spawn_to(
+        doc: &mut Document,
+        target: std::path::PathBuf,
+        options: SaveOptions,
+    ) -> Result<Self, SaveError> {
+        Self::spawn_with_target(doc, Some(target), options)
+    }
+
+    /// 两个公开入口的共用实现。
+    fn spawn_with_target(
+        doc: &mut Document,
+        target: Option<std::path::PathBuf>,
+        options: SaveOptions,
+    ) -> Result<Self, SaveError> {
         // 只读文档在**开工之前**就拒绝：让用户立刻看到「只读不能保存」，
         // 而不是先看到一个进度条再看到同一句话。
         if doc.is_read_only() {
+            let path = target.as_deref().unwrap_or_else(|| doc.path());
             return Err(SaveError::ReadOnly {
-                path: doc.path().display().to_string(),
+                path: path.display().to_string(),
             });
         }
         // 有未提交事务先提交：快照要含用户刚敲的字（`plan` 走 `committed_len`）。
         doc.end_edit();
 
-        let file_len = std::fs::metadata(doc.path()).map(|m| m.len()).unwrap_or(0);
+        // `Ctrl+S` 的目标就是文档自己的路径；另存为的是调用方给的那个。
+        let dest = target.clone().unwrap_or_else(|| doc.path().to_path_buf());
+        let file_len = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
         let plan = save::plan(doc, file_len);
-        let strategy = plan.strategy;
+        // **P6**：另存到别的文件时等长档不成立（原位写会覆盖目标里无关的字节），
+        // 另存到别的卷时打上跨卷档。判据本身在 `core::save` 里，这里只应用它。
+        let strategy = save::cross_volume_strategy(plan.strategy, doc.path(), &dest);
         let total = plan.bytes_to_write();
 
         // ── 快照：读取通道 + 修改缓冲的一份拷贝 ──────────────────────────
@@ -117,7 +157,7 @@ impl SaveJob {
         let reader: SegmentReader = doc.map_share();
         let add_snapshot: Arc<Vec<u8>> = Arc::new(doc.add_buffer_snapshot());
         let doc_len = plan.doc_len;
-        let target = doc.path().to_path_buf();
+        let thread_target = dest.clone();
         let start_cursor = doc.undo_cursor();
 
         let cancel = Arc::new(AtomicBool::new(false));
@@ -137,8 +177,6 @@ impl SaveJob {
         let s = Arc::clone(&slot);
         let e = Arc::clone(&elapsed_us);
         let started = std::time::Instant::now();
-        // 线程里用一份克隆，`Self` 里留一份（诊断与错误消息要它）。
-        let thread_target = target.clone();
 
         let handle = std::thread::Builder::new()
             .name("pdc-save".into())
@@ -164,7 +202,7 @@ impl SaveJob {
             })
             .map_err(|err| SaveError::Io {
                 step: "启动保存线程",
-                path: target.display().to_string(),
+                path: dest.display().to_string(),
                 source: std::io::Error::other(err.to_string()),
             })?;
 
@@ -177,6 +215,7 @@ impl SaveJob {
             slot,
             elapsed_us,
             strategy,
+            target,
             handle: Some(handle),
         })
     }
@@ -199,6 +238,15 @@ impl SaveJob {
     /// 采用哪一档（状态栏文案用它）。
     pub fn strategy(&self) -> SaveStrategy {
         self.strategy
+    }
+
+    /// 这次保存写到了哪个路径。
+    ///
+    /// `None` = 「保存回文档自己的路径」（`Ctrl+S`）；`Some(p)` = 另存为（P6）。
+    /// `app::poll_save` 用它决定收口方式 —— 从**任务**读，而不是从界面读回来：
+    /// 界面状态可能已经被后来的动作改过，而「这一次保存写到哪」是任务的事实。
+    pub fn target(&self) -> Option<&std::path::Path> {
+        self.target.as_deref()
     }
 
     /// 请求取消（幂等）。

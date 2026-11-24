@@ -232,3 +232,87 @@ fn drop_cancels_and_joins() {
     // `Drop` 已经 join，所以这里删文件必须成功（线程不再持有句柄）。
     std::fs::remove_file(t.path()).expect("Drop 之后目标文件必须可以被删掉");
 }
+
+// ── P6：另存为的后台保存（`spawn_to`） ────────────────────────────────────
+
+#[test]
+fn spawn_to_writes_the_target_and_reports_it() {
+    // 「另存为」的后台路径：写的是**另一个**文件，而 `ctrl+s` 的那个文件不动。
+    let src = fixture("as-src", b"source\n");
+    let dst = projectdocs_testutil::TempPath::missing("shell/save_worker", "as-dst");
+    let mut doc = Document::open(src.path()).unwrap();
+    doc.insert(0, b"new ").unwrap();
+    doc.end_edit();
+
+    let job = SaveJob::spawn_to(&mut doc, dst.path().to_path_buf(), SaveOptions::new()).unwrap();
+    // 任务自己报出「写到哪」——`poll_save` 靠它决定收口方式（不猜界面状态）。
+    assert_eq!(job.target(), Some(dst.path()), "任务必须记住目标路径");
+    assert!(job.strategy().is_full_rewrite(), "另存到别的文件 → 全量档");
+
+    let finished = wait(job);
+    let out = finished.result.as_ref().expect("另存为必须成功");
+    assert_eq!(std::fs::read(dst.path()).unwrap(), b"new source\n");
+    assert_eq!(
+        std::fs::read(src.path()).unwrap(),
+        b"source\n",
+        "源文件不得被改"
+    );
+    // **文档在后台路径上不被收口**（那是主线程的事）：`spawn_to` 之后文档仍然
+    // 指向旧路径、仍然 dirty。这一条防止「后台线程偷改 `Document`」。
+    assert_eq!(doc.path(), src.path());
+    assert!(doc.is_dirty());
+    let _ = out;
+}
+
+#[test]
+fn spawn_has_no_target_but_spawn_to_does() {
+    // 两个入口的分工在类型上可见：`spawn` 是「保存回自己」（`target() == None`），
+    // `spawn_to` 才是另存为。
+    let t = fixture("target-none", b"x\n");
+    let mut doc = Document::open(t.path()).unwrap();
+    doc.insert(0, b"y").unwrap();
+    doc.end_edit();
+    let job = SaveJob::spawn(&mut doc, SaveOptions::new()).unwrap();
+    assert_eq!(job.target(), None, "Ctrl+S 没有另存目标");
+    let _ = wait(job);
+}
+
+#[test]
+fn save_as_to_another_volume_reports_the_cross_volume_tier() {
+    // 真有一个可写卷时验一遍跨卷档真的被报出来；没有就跳过（不写环境相关的断言）。
+    let Some(other) = other_volume() else {
+        return;
+    };
+    let t = fixture("xv-src", b"cross\n");
+    let mut doc = Document::open(t.path()).unwrap();
+    doc.insert(0, b"*").unwrap();
+    doc.end_edit();
+    let dst = other.join(format!("pdc-as-xv-{}.txt", std::process::id()));
+    let job = SaveJob::spawn_to(&mut doc, dst.clone(), SaveOptions::new()).unwrap();
+    let finished = wait(job);
+    let out = finished.result.expect("跨卷另存为必须成功");
+    assert_eq!(out.strategy.name(), "rewrite-cross-volume");
+    assert_eq!(std::fs::read(&dst).unwrap(), b"*cross\n");
+    let _ = std::fs::remove_file(&dst);
+}
+
+/// 找一个与仓库不同卷的可写目录（没有就 `None`）。
+fn other_volume() -> Option<std::path::PathBuf> {
+    let here = projectdocs_testutil::workspace_root().canonicalize().ok()?;
+    let here_vol = here.to_string_lossy().chars().next()?.to_ascii_uppercase();
+    for letter in ['C', 'D', 'E', 'F', 'G'] {
+        if letter == here_vol {
+            continue;
+        }
+        let dir = std::path::PathBuf::from(format!("{letter}:\\"));
+        if !dir.is_dir() {
+            continue;
+        }
+        let probe = dir.join(format!(".pdc-probe-{}", std::process::id()));
+        if std::fs::write(&probe, b"x").is_ok() {
+            let _ = std::fs::remove_file(&probe);
+            return Some(dir);
+        }
+    }
+    None
+}

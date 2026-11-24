@@ -68,8 +68,9 @@ pub use edit::{apply_ops, CommitReport, EditOp, EditTransaction, MAX_OPS_PER_TXN
 pub use error::CoreError;
 pub use ids::{BufferId, ByteOffset, LineNo};
 pub use save::{
-    human_bytes, plan, save, save_to_path, CancelFlag, SaveError, SaveOptions, SaveOutcome,
-    SavePlan, SaveReport, SaveStrategy, SidecarDisposition, WritePiece, WRITE_CHUNK,
+    cross_volume_strategy, human_bytes, plan, save, save_as, save_to_path, CancelFlag, SaveError,
+    SaveOptions, SaveOutcome, SavePlan, SaveReport, SaveStrategy, SidecarDisposition, WritePiece,
+    WRITE_CHUNK,
 };
 pub use index::{
     last_lines, Anchor, ChunkResult, IndexBuild, LineEstimate, LineIndex, LineLookup, LinePosition,

@@ -1021,6 +1021,24 @@ impl Document {
     /// 有效，NFR-2.3 的语义正好覆盖这种情形），并把片段树换成「单片段指向新文件」——
     /// 于是后续读取会得到 `FileChanged`（明确报错），而不是静默读到旧内容。
     pub fn adopt_saved_file(&mut self, path: Option<PathBuf>) {
+        self.adopt_saved_file_with(path, true)
+    }
+
+    /// [`adopt_saved_file`](Self::adopt_saved_file) 的完整版：`keep_undo == false` 时**清空撤销栈**。
+    ///
+    /// # 为什么另存为必须清空撤销栈（P6 的决定，写在代码里以免被「顺手改回去」）
+    ///
+    /// 撤销栈里的逆操作引用的是**旧文件**里的字节区间（`Original(offset, len)`）。
+    /// 另存为之后片段树换成了「单片段指向**新**文件」，那些区间在新文件里可能根本
+    /// 不存在（新文件比旧文件短）或指向别的内容。此时按 Ctrl+Z：
+    ///
+    /// - 运气好：读到错误的内容，用户看到文档被改成了他没写过的东西；
+    /// - 运气坏：读到文件尾之外 → `OffsetOutOfRange`，撤销变成一次报错。
+    ///
+    /// 两者都是「Linus 定律」意义上的数据损坏，所以取舍是：**另存为 = 一次归档动作**，
+    /// 归档之后从这一刻重新开始记撤销历史。`Ctrl+S`（同一个文件）**不清** —— 那里
+    /// 片段树仍然指向同一份字节，撤销栈是有效的，需求也明确要求保存后仍可撤销。
+    pub fn adopt_saved_file_with(&mut self, path: Option<PathBuf>, keep_undo: bool) {
         let target = path.unwrap_or_else(|| self.path.clone());
         self.end_edit();
         // ① 缓冲整体丢弃：所有 `Add` 片段即将被换掉，缓冲里再没有活引用。
@@ -1032,7 +1050,11 @@ impl Document {
         self.path = target;
         // ③ 单片段指向新文件：与打开时同一个形状（1 个片段、行数未知、锚点 0）。
         self.pieces = PieceTree::open_whole(self.map.len());
-        // ④ 保存点 = 当前撤销栈位置。撤销栈**不动** —— 需求要求「保存后仍可撤销」。
+        // ④ 保存点 = 当前撤销栈位置。`Ctrl+S` 时撤销栈**不动** —— 需求要求「保存后仍可撤销」；
+        //    另存为（`keep_undo == false`）时先清空，理由见本函数上面那段文档。
+        if !keep_undo {
+            self.undo.clear();
+        }
         self.saved_cursor = Some(self.undo.cursor());
         self.dirty = false;
         // 输入批次断开：保存是一次明确的「动作边界」，

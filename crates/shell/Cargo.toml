@@ -33,5 +33,10 @@ windows = { version = "0.62", features = [
     "Win32_System_DataExchange",
     "Win32_System_Memory",
     "Win32_System_Ole",
+    # P6：系统「另存为」对话框（`GetSaveFileNameW`，`comdlg32`）。
+    # **只在 `Ctrl+Shift+S` 的按键路径上加载**，启动路径一次都不会碰到它。
+    "Win32_UI_Controls_Dialogs",
+    # P6：崩溃备份文件名里的时间戳（`GetLocalTime`）。只在关窗路径上查一次。
+    "Win32_System_SystemInformation",
 ] }
 
