@@ -14,7 +14,71 @@
 
 ## 当前状态
 
-**R7 已落地：超长行保护与四档降级 —— 状态栏明示档位，100 MB 的单行也不卡死**。
+**阶段一（只读浏览）已完成并验收 —— R0–R8。** 现在这个二进制能做的事：
+打开任意大小的文本文件（1 GiB 实测 176 µs 出首屏）、滚动、跳转到行、
+跳到末尾、按 Ctrl+G 精确跳转、识别编码/换行/语言、四档降级、
+**命令行 `文件:行:列` 精确定位**、`--wait`、`--json`。
+
+**它还不能编辑。** 没有光标移动、没有输入、没有保存 —— 那是阶段二。
+完整的「能干什么 / 不能干什么」见下表，全部实测数字见
+[RESULTS.md](research/phase-1/RESULTS.md)。
+
+### 已实现 vs 未实现
+
+| 能力 | 状态 | 说明 |
+|---|---|---|
+| 打开任意大小文件（分段映射 + 片段树） | ✅ **已实现** | 1 GiB 首屏 176 µs，映射耗时与文件大小无关 |
+| 首屏渲染（GDI `ExtTextOutW`，CJK / Tab / emoji） | ✅ **已实现** | 25 行正文 + 行号 + 状态栏 |
+| 滚动（滚轮 / 键盘 / 滚动条） | ✅ **已实现** | 帧 p50 123 µs；每帧读 128 KiB 且与文件大小无关 |
+| 跳转到行（`Ctrl+G`、`文件:行:列`） | ✅ **已实现** | 两者走同一条路径；无索引时显示 `≈` |
+| 跳到末尾（`Ctrl+End`） | ✅ **已实现** | 反向切行，55 µs，读 64 KiB |
+| 稀疏两级行索引 + 后台并行 + 侧车 | ✅ **已实现** | 1 GiB 213–226 ms；索引内存 400 字节 |
+| 编码识别（UTF-8/BOM/UTF-16/GB18030/Latin-1） | ✅ **已实现** | 只读前 1 MiB；非 UTF-8 会解码后再排版 |
+| 换行识别（LF/CRLF/CR/混合主导） | ✅ **已实现** | 在**解码后**的文本上判（UTF-16 的 CRLF） |
+| 语言识别（30+ 语言 + Markdown） | ✅ **已实现** | 扩展名 → 文件名 → shebang → 首行正则 → 启发式 |
+| 四档降级（完整/视口/结构/纯文本） | ✅ **已实现** | 打开时一次决定、永不提升；状态栏明示 |
+| 超长行保护（单行 100 MB） | ✅ **已实现** | 首屏 1.5 ms，截断在视口右缘，行号正确推进 |
+| 二进制检测 / 只读打开 | ✅ **已实现** | `[二进制]` / `[只读]` 标记 |
+| **命令行 `文件:行:列` 定位** | ✅ **已实现（R8）** | 走 `Ctrl+G` 同一条路径 |
+| **`--wait`（阻塞到窗口关闭）** | ✅ **已实现（R8）** | 供外部工具 / AI 接口调用 |
+| **`--json`（机器可读输出）** | ✅ **已实现（R8）** | 一行 JSON 到 stdout，退出码照旧 |
+| **`--startuptime`** | ✅ **已实现** | 人读走 stderr，`--json` 时并成一行 |
+| **`--diff`（差异对比）** | ❌ **未实现** | **阶段三**。现在会明确报错并退出 **3**（不假装实现） |
+| 编辑 / 插入 / 删除 | ❌ 未实现 | 阶段二 |
+| 撤销 / 重做 | ❌ 未实现 | 阶段二 |
+| 保存 / 另存为 | ❌ 未实现 | 阶段二 |
+| 语法高亮 | ❌ 未实现 | 阶段二（`Tier` 与 `is_long` 已为它准备好） |
+| 搜索 / 替换 | ❌ 未实现 | 阶段二 |
+| 多光标 / 列选择 | ❌ 未实现 | 阶段三 |
+| Markdown 预览 / 大纲 / 折叠 | ❌ 未实现 | 阶段三 |
+| 文件树 / 快速打开 / 项目搜索 | ❌ 未实现 | 阶段三 |
+| **实时重载**（文件被外部修改） | ❌ 未实现 | FR-1.8，独立需求 |
+| **落盘模式**（超内存阈值写临时文件） | ❌ 未实现 | FR-1.7：**只做了检测**（> 2 GiB 显示 `[落盘模式]`），没有真正落盘 |
+
+### 阶段一三条硬指标的实测
+
+| 指标 | SPEC 目标 | 实测 | 状态 |
+|---|---|---|---|
+| 打开 1 GiB → 首屏 | < 5 ms | **0.176 ms** | ✅ |
+| 打开 1 GiB → 全索引 | ≤ 400 ms | **213 ms**（冷侧车，8 线程） | ✅ |
+| 1 GiB 索引内存 | < 50 MB | **400 字节** | ✅ |
+| 冷启动 → 首帧（T1，进程内） | ≤ 60 ms | **38.4 ms** | ✅ |
+| 滚动帧 p50 | ≤ 8 ms | **123 µs** | ✅ |
+| 进程启动地板（跨进程） | < 20 ms | **13.0 ms** | ✅ |
+| 单行 100 MB 不卡死 | — | 首屏 **1.432 ms** | ✅ |
+| 滚动帧 **max** | ≤ 8 ms | **37.5 ms** | ⚠️ 跨 64 MiB 区间的首帧，见 [RESULTS §3.2](research/phase-1/RESULTS.md#32-滚动-frame_us_max--375-ms--8-ms取舍非缺陷) |
+| 扫描吞吐 8 线程 | > 30 GB/s | **5.42 GB/s** | ⚠️ 该目标指「数据在内存」，见 [RESULTS §3.3](research/phase-1/RESULTS.md#33-扫描吞吐-542-gbs-vs-spec-73-的-345-gbs环境问题spec-口径已限定) |
+| 1 TiB 全范围游走 | 附录 A 记 3.86 s | **24.9 s** | ⚠️ 每步跨 1 GiB 窗口，见 [RESULTS §3.4](research/phase-1/RESULTS.md#34-1-tib-全范围游走-249-s-vs-附录-a-的-386-s新发现需说明) |
+
+
+<details>
+<summary><b>各轮实测记录（R3–R7，保留作历史对照 —— <b>数字以 RESULTS.md 为准</b>）</b></summary>
+
+> **阅读提示**：本折叠区是 R3–R7 当时的实测记录，用来追溯「为什么这么设计」。
+> **当前有效的数字都在 [RESULTS.md](research/phase-1/RESULTS.md)**；两处不一致时以它为准
+> （R8 复跑重新测了同一批指标，原因通常是页缓存状态不同，见 RESULTS §1 的逐项说明）。
+
+R7 的结论：**超长行保护与四档降级 —— 状态栏明示档位，100 MB 的单行也不卡死**。
 
 | 指标 | 结果 | 判据 |
 |---|---:|---|
@@ -32,7 +96,7 @@
 > ② 状态栏容量估算偏小 4 倍（`26` vs 实测 `71` 码元），加了第八段档位之后被截成 `[…`，
 > NFR-3.4 直接失守 —— 重新标定并让「纯文本」语言段不再重复出现在末段。
 
-R5 的结论保持不变：**能真正浏览 1 GiB 文件**，**滚动帧 150 µs**（目标 ≤ 8 ms），
+R5 的结论：**能真正浏览 1 GiB 文件**，**滚动帧 150 µs**（目标 ≤ 8 ms），
 **每帧只读 128 KiB**、与文件大小无关。
 
 | 指标 | 1 GiB | 8 MiB | 目标 |
@@ -53,10 +117,10 @@ R5 的结论保持不变：**能真正浏览 1 GiB 文件**，**滚动帧 150 µ
 > PageDown，所以「首帧稍慢、之后每帧 150 µs」是正确的取舍；反过来（每帧都扫
 > 64 MiB）才是不可接受的。详见 [CHANGELOG](CHANGELOG.md) 里的 R5 条目。
 
-R4 的索引结论保持不变（它是 R5 的前提）：1 GiB 全索引 **226 ms**（≤ 400 ms）、
+R4 的索引结论（它是 R5 的前提）：1 GiB 全索引 **226 ms**（≤ 400 ms）、
 索引内存 **400 字节**、侧车命中 **1.6 ms**、首帧比索引早 116 ms。
 
-实测（本机，`bw` 各 3 轮 / `open` 各 10 次）：
+实测（当时，`bw` 各 3 轮 / `open` 各 10 次）：
 
 | 线程数 | 1 GiB 索引 p50 | 吞吐 | 加速比 |
 |---|---:|---:|---:|
@@ -66,23 +130,24 @@ R4 的索引结论保持不变（它是 R5 的前提）：1 GiB 全索引 **226 
 | **8** | **226 ms** | **4.74 GB/s** | **5.30×** |
 | 16 | 170 ms | 6.32 GB/s | 7.07× |
 
-| 指标 | 数值 | 目标 |
-|---|---|---|
-| 1 GiB 全索引（8 线程） | **226 ms** | ≤ 400 ms ✓ |
-| 侧车命中（`.pdindex`） | **1.6 ms** | < 5 ms ✓ |
-| 1 GiB 索引内存 | **400 字节**（17 锚点 × 16 B） | 12 KB 级 ✓ |
-| 首屏布局（1 GiB） | 113 µs | < 5 ms ✓ |
-| 打开路径读取 | 65,536 B + 侧车首 1 MiB | 上限不变 ✓ |
-
 > **索引绝不阻塞首帧**（NFR-2.4）。实测 trace：`index_background_start` 在
 > **14,998 µs**，`first_frame_committed` 在 **65,137 µs**，索引在 **181,929 µs**
 > 才完成 —— 首帧比索引早 116 ms。侧车命中时索引在打开路径上就绪
 > （`index_sidecar_hit` 1.7 ms，仍在首帧之前）。
->
-> **关于 226 ms vs SPEC 的 29 ms/GB**：SPEC §7.3 的 34.5 GB/s 是「数据已在内存」的
-> 数字。实测 8 线程只有 4.74 GB/s，瓶颈是**冷读盘 + 页错误**（本机固态盘顺序读约
-> 1 GB/s，单线程 1.2 s 也印证了这一点），不是算法。热缓存下 16 线程能到 6.3 GB/s。
-> 这个差距如实报告，见 [CHANGELOG](CHANGELOG.md)。
+
+R3 的实测（保留作对照）：8 MiB 首屏布局 128 µs、1 GiB 150 µs —— 文件大 128 倍，
+布局只多 1.2 倍，因为两者都只读 64 KiB。
+
+> **R3 对 T1 的观察**：R3 的首帧要画 25 行正文 + 25 个行号（R2 只有一行自检文字），
+> 但 `first_paint` 的 delta 仍在 **11–15 ms**，与 R2 的 **10–13 ms** 同档 —— GDI 的
+> `ExtTextOutW` 每行约 0.084 ms（[GDI-ASSESSMENT §3.2](research/gui-mode/GDI-ASSESSMENT.md)），
+> 25 行约 2 ms，被冷启字形栅格化掩盖了。T1 的波动主要来自 `window_shown`（26–42 ms，
+> 系统合成延迟），不是正文渲染。
+
+R2 的结论（`SW_SHOWNOACTIVATE` 与 T1）：`SW_SHOW` ≈ 100–110 ms vs
+`SW_SHOWNOACTIVATE` ≈ 9–14 ms（差 10 倍）；两种启动顺序 T1 p50 只差 0.5 ms。
+
+</details>
 
 截图（肉眼验收）：
 
@@ -105,24 +170,11 @@ R4 的索引结论保持不变（它是 R5 的前提）：1 GiB 全索引 **226 
 R3 的实测（保留作对照）：8 MiB 首屏布局 128 µs、1 GiB 150 µs —— 文件大 128 倍，
 布局只多 1.2 倍，因为两者都只读 64 KiB。
 
-| 目标 | 数值 | 状态 |
-|---|---|---|
-| 打开 1 GB → 首屏 | < 5 ms | **已验证（R1：映射 + 首屏窗口 ≈ 0.11 ms；R3：布局再 +0.09 ms）** |
-| 首屏布局与文件大小无关 | 同量级 | **已验证（8 MiB 128 µs vs 1 GiB 150 µs）** |
-| 打开 1 GB → 全索引就绪 | ≤ 400 ms | **已验证 226 ms（R4，8 线程）** |
-| 1 GB 文件内存占用 | < 50 MB | **已验证 400 字节索引（R4）** |
-| 冷启动 → 首帧 | ≤ 80 ms | **⚠ 需重新定义**，见下 |
-| 按键 → 屏幕更新 | ≤ 16 ms | 设计目标 |
-
-> **首帧目标已发现口径问题**：本机实测「进程创建 → 首帧提交」的地板是 **47.98 ms**（分层启动：GDI 先出像素），
-> 其中主要是建窗与 DWM 合成成本，与图形框架选谁无关；D3D11 设备创建另需 **241 ms**，且不能阻塞首帧。
-> 80 ms 不是「留给业务的预算」，而是总预算。修订建议见 [GUI-DEV-MODE.md](research/gui-mode/GUI-DEV-MODE.md#61-修订-spec-的启动指标)。
-
-> **R3 对 T1 的观察**：R3 的首帧要画 25 行正文 + 25 个行号（R2 只有一行自检文字），
-> 但 `first_paint` 的 delta 仍在 **11–15 ms**，与 R2 的 **10–13 ms** 同档 —— GDI 的
-> `ExtTextOutW` 每行约 0.084 ms（[GDI-ASSESSMENT §3.2](research/gui-mode/GDI-ASSESSMENT.md)），
-> 25 行约 2 ms，被冷启字形栅格化掩盖了。T1 的波动主要来自 `window_shown`（26–42 ms，
-> 系统合成延迟），不是正文渲染。
+> **T1 口径的最终结论（R8 定案）**：T1 = **`main` 第一行 → 首帧被 DWM 接受**，
+> 实测 **38.4 ms**（20 个新进程的 p50），目标 ≤ 60 ms。**「进程创建 → 首帧提交」
+> （T2）是另一个量**：进程启动地板 13.0 ms（`probe`，跨进程实测）+ T1 ≈ **51 ms**，
+> 目标 ≤ 80 ms。两者都达标，但**不能混用一把尺子**。
+> 详细推导：[RESULTS §3.1](research/phase-1/RESULTS.md#31-启动指标t1--t2--t3-的口径不成立口径问题已修订-spec)。
 
 截图（肉眼验收，见 [research/gui-mode/data/shots/](research/gui-mode/data/shots/)）：
 
@@ -135,7 +187,9 @@ R3 的实测（保留作对照）：8 MiB 首屏布局 128 µs、1 GiB 150 µs �
 
 | 文档 | 内容 |
 |---|---|
+| [research/phase-1/RESULTS.md](research/phase-1/RESULTS.md) | **阶段一成果汇编** — R1–R8 实测表、与 SPEC 的偏差归因、可复跑说明。**数字以它为准** |
 | [SPEC.md](SPEC.md) | **需求与设计说明书** — 需求、架构、数据模型、性能设计、实施计划 |
+| [CHANGELOG.md](CHANGELOG.md) | **变更记录** — R0–R8 的完整变更，含「现在能干什么 / 不能干什么」一览 |
 | [GUI-DEV-MODE.md](research/gui-mode/GUI-DEV-MODE.md) | **GUI 开发模式调查报告** — 选型结论、本机启动实测、待验项、开工建议 |
 | [Q-INVESTIGATION.md](research/gui-mode/Q-INVESTIGATION.md) | **自建 UI 未决问题实测** — 推翻 2 条第一阶段结论，新增 WARP 路径 |
 | [LEFTOVERS.md](research/gui-mode/LEFTOVERS.md) | **遗留问题实测** — 字形回退与 WARP 接管；原生 Win32 决策记录 |
@@ -168,31 +222,44 @@ R3 的实测（保留作对照）：8 MiB 首屏布局 128 µs、1 GiB 150 µs �
 `anchor_count`）+ 锚点数组。三项全匹配（len + mtime + 首 1 MiB 哈希）才信任，否则
 **静默重建**；写入用临时文件 + 原子 rename。哈希**只读首 1 MiB** —— 打开路径不得读更多。
 
-**基准**：
+**基准**（每个只回答一个问题，SPEC §13）：
+
+| bin | 回答什么 |
+|---|---|
+| `gen` | 能不能秒级造出指定大小/行密度的测试文件？ |
+| `open` | 打开要多久？与文件大小有关吗？（映射 / 首屏 / 全索引） |
+| `bw` | 扫描吞吐与线程扩展性 —— SPEC §7.3 的直接验证 |
+| `probe` | 进程启动地板有多高？（**跨进程**实测） |
+| `tb2` | 超大文件（1 TiB 稀疏）偏移运算与窗口滑动是否仍与 32 位无关 |
+| `scroll` | 滚动每帧多久、读多少字节？（「滚动不读全文」的唯一直接证据） |
+| `startup` | 真启动一次 editor，T1（main → 首帧提交）是多少？ |
+| `tier` | 这个文件被判到哪一档？超长行会不会卡死？ |
 
 ```powershell
-# 扫描吞吐与线程扩展性（SPEC §7.3 的直接验证）
+# 一把梭：全部八个，结果落 benchdata\results\<stamp>.json
+.\run.ps1 -Bench
+.\run.ps1 -BenchOnly open,scroll
+
+# 或者逐个跑
 cargo run --release -p projectdocs-benches --bin bw -- --path benchdata/s1g.bin --threads 1,2,4,8,16
-
-# 打开成本 + 冷索引 + 侧车命中
-cargo run --release -p projectdocs-benches --bin open -- --path benchdata/s1g.bin --runs 10
-
-# R5：连续滚动 100 帧（每帧 3 行）—— 报每帧耗时与**每帧读取量**
+cargo run --release -p projectdocs-benches --bin open -- --path benchdata/s1g.bin --runs 30
 cargo run --release -p projectdocs-benches --bin scroll -- --path benchdata/s1g.bin --runs 100
-cargo run --release -p projectdocs-benches --bin scroll -- --path benchdata/s8m.bin --runs 100
-
-# R5：跳到最后一行
 cargo run --release -p projectdocs-benches --bin scroll -- --path benchdata/s1g.bin --jump-end
-
-# R7：档位决策与超长行保护（SPEC §8.2 / §8.3）
+cargo run --release -p projectdocs-benches --bin probe --self-runs 20
+cargo run --release -p projectdocs-benches --bin tb2 -- --path benchdata/tb-1tib.bin
+cargo run --release -p projectdocs-benches --bin startup -- --path benchdata/s1g.bin --runs 20
 cargo run --release -p projectdocs-benches --bin tier -- --path benchdata/s1g.bin   # → structural
-cargo run --release -p projectdocs-benches --bin tier -- --path benchdata/s8m.bin   # → full
-cargo run --release -p projectdocs-benches --bin tier -- --path benchdata/longline2m.txt --longline
+cargo run --release -p projectdocs-benches --bin tier -- --path benchdata/longline100m.txt --longline
 ```
 
 `scroll` 的输出里 **`bytes_read_per_frame_p50` 是「滚动不读全文」的唯一直接证据**：
 1 GiB 与 8 MiB 必须报出同一个数（131,072 B）。基准内部还有一条 `assert`——
 任何一帧超过 128 KiB 就直接失败，而不是只把数字印出来让人扫一眼。
+
+`tb2` 用 **NTFS 稀疏文件**（`FSCTL_SET_SPARSE` + `set_len`）造逻辑 1 TiB、占盘约 128 KiB 的
+文件。**注意**：本机实测「直接 `set_len(1 TiB)`」会报 `os error 112 磁盘空间不足` ——
+NTFS 不会自动把 `SetEndOfFile` 的结果标成稀疏，必须先打 `FSCTL_SET_SPARSE`。
+这就是 SPEC 里「如果本机稀疏文件占盘很大，如实报告」那条的具体落点。
 
 `editor --no-index` 不建索引（给基准与「只想看文字」的场景）。
 
@@ -277,6 +344,8 @@ cargo run --release -p projectdocs-benches --bin tier -- --path benchdata/longli
 .\run.ps1 -Open benchdata\s1g.bin # 弹出窗口并打开该文件（肉眼验收入口；R3 起显示真实文本首屏）
 .\run.ps1 -Open sample\hello.md   # 小样例：CJK 宽度 / Tab / emoji / 长行裁剪
 .\run.ps1 -Probe startup          # T1（main → 首帧提交）跨进程测量，两种启动顺序各 20 次
+.\run.ps1 -Bench                  # 跑全部基准，结果落 benchdata\results\<stamp>.json
+.\run.ps1 -BenchOnly open,scroll  # 只跑指定的几个基准
 .\run.ps1 -Run --version          # 运行 editor，参数原样透传
 .\run.ps1 -Run --startuptime --version
 .\run.ps1 -Run --startuptime benchdata\s1g.bin   # 打开文件并看各阶段耗时
@@ -284,6 +353,51 @@ cargo run --release -p projectdocs-benches --bin tier -- --path benchdata/longli
 
 脚本会显式设置 `CARGO_TARGET_DIR` 指向**仓库根**的 `target/`，所以无论从哪个目录调用，
 产物位置都一致。
+
+### 命令行接口（R8，SPEC §9.2 全量落地）
+
+```
+editor <文件>[:行[:列]]     打开并定位（行 1 基；列被解析并记录，只读阶段无光标）
+editor --diff <a> <b>       ❌ 未实现（阶段三）→ 明确报错，退出码 3
+editor --wait <文件>        阻塞到窗口关闭才退出（供外部工具 / AI 接口调用）
+editor --json ...           所有诊断输出改成一行 JSON 到 stdout
+editor --startuptime        输出各阶段耗时（人读走 stderr；--json 时并成一行）
+```
+
+**退出码**（`--help` 里也是这张表）：
+
+| 码 | 含义 |
+|---|---|
+| 0 | 正常（含 `--help` / `--version` / 关窗退出） |
+| 1 | 打开失败（不存在、是目录、无读取权限、打开后被改动……） |
+| 2 | 参数错误（未知选项、缺少取值、`--diff` 操作数个数不对） |
+| 3 | 未实现的功能（当前只有 `--diff`） |
+| 4 | 窗口创建失败（平台层错误；环境问题而非用法问题） |
+
+```powershell
+# 定位：命令行与 Ctrl+G 走**同一条路径**，所以能用一个就一定能用另一个
+editor sample\hello.md:12:3            # 跳到第 12 行（--json 的 located_line 会报 12）
+editor C:\tmp\a.txt:12:3               # 盘符里的冒号不会被误当成行号分隔符
+
+# 机器可读：一行 JSON 到 stdout，退出码照旧
+editor --json --startuptime benchdata\s1g.bin --quit-after-first-frame
+{"probe":"editor","ok":true,"exit_code":0,"path":"benchdata\\s1g.bin",
+ "file_bytes":1073741824,"map_us":115,...,"tier":"structural","encoding":"UTF-8",
+ "eol":"LF","language":"纯文本","window":true,"t1_us":33858,...,"located_line":0}
+
+# --wait：进程在窗口关闭前不退出（脚本里用 Start-Process -PassThru 验证）
+$p = Start-Process editor -ArgumentList '--json','--wait','sample\hello.md' -PassThru
+$p.HasExited   # → False（窗口还开着）
+$p.CloseMainWindow(); $p.WaitForExit(); $p.HasExited   # → True
+```
+
+**`--wait` 的诚实说明**：它的行为与不带 `--wait` 时**相同**（消息循环退出 = 窗口关闭）。
+差别在于**契约**：不带时退出意味着「程序跑完了」，带时退出意味着「用户看完了」。
+它不跟踪修改、不返回选中文本 —— 那是阶段二的 AI 接口。
+
+**`--help` 里刻意写明的「未实现」**：`--diff` 单列一节并标出退出码 3，
+另有「本阶段还没有的功能」一节点名编辑/保存/语法高亮/搜索/预览/实时重载/落盘模式。
+一份写着支持、跑起来却给 3 的帮助比没有帮助更坏。
 
 ### 启动顺序（R2 起，**顺序本身是需求**）
 
@@ -375,7 +489,7 @@ ProjectDocs/
 │   ├── text/               # projectdocs-text：行切分（memchr）/ 字宽表 / Tab / UTF-8 流式解码 / 行布局 / 首屏视图 / 四档降级（tier）/ 超长行（longline）
 │   ├── platform/           # projectdocs-platform：原生 Win32 最小封装（非 Windows 为存根）
 │   └── shell/              # projectdocs-shell：bin `editor`，GDI 渲染（ExtTextOutW 逐行）
-└── benches/                # projectdocs-benches：[[bin]] gen / open / probe / startup / bw / scroll / tier
+└── benches/                # projectdocs-benches：[[bin]] gen / open / bw / probe / tb2 / scroll / startup / tier
 ```
 
 依赖方向：`core ← text ← shell`、`core ← text ← benches`、`core ← platform ← shell`。
