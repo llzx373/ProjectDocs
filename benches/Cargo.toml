@@ -44,6 +44,13 @@ path = "src/bin/scroll.rs"
 name = "tier"
 path = "src/bin/tier.rs"
 
+# `tb2`：超大文件的偏移运算与窗口滑动 —— SPEC §13 / 附录 A / §5.3 / §5.4。
+# 用 NTFS 稀疏文件（`set_len`）造一个逻辑 1 TiB、占盘近 0 的文件，测
+# 「u64 不被 32 位截断」「跳转到末尾」「16,384 步全范围游走」「跨 1 GiB 窗口滑动」。
+[[bin]]
+name = "tb2"
+path = "src/bin/tb2.rs"
+
 [dependencies]
 projectdocs-core.workspace = true
 projectdocs-text.workspace = true

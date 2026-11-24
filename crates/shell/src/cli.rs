@@ -1,37 +1,100 @@
-//! 子命令的输出版式与自检。
+//! 子命令的输出版式。
 //!
 //! 拆开的原因是「输出」与「解析」的失败模式完全不同：解析面对任意用户输入，
 //! 输出必须遵守「启动路径上不多做一次分配」的约束。
+//!
+//! **R8 的两处变化**：
+//!
+//! 1. `--help` 从「R1 的一句话」变成完整、准确的用法说明 —— 包括退出码表与
+//!    **明确标注哪些还没实现**（`--diff`）。旧版把 `--wait` / `--json` 写在
+//!    「已接受但本阶段未实现」下面，而它们现在**是实现了的**；反过来 `--diff`
+//!    当时被写成 5 行模板，现在缩成一行并标「未实现」。
+//! 2. 新增 [`EXIT_*`] 常量与 [`usage_error`] / [`unsupported`]：错误信息的措辞
+//!    与退出码在同一个文件里，读者不必跨三个文件拼出「这句话对应几号退出码」。
 
 /// 版本号来自编译期环境变量，与 `[workspace.package] version` 同源。
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// 正常退出。
+pub const EXIT_OK: u8 = 0;
+/// 打开失败（不存在 / 是目录 / 打开后被改动 …）。
+///
+/// `main` 里实际用的是 [`crate::report::RunMetrics::exit_code`]（它按 `error` 判定），
+/// 这个常量是那张表的**声明**：单测与 `--help` 的措辞都以它为准。
+#[allow(dead_code)]
+pub const EXIT_FAILURE: u8 = 1;
+/// 参数错误（未知选项、缺取值、`--diff` 只给了一个文件 …）。
+pub const EXIT_USAGE: u8 = 2;
+/// 未实现的功能（本阶段只有 `--diff`）。
+pub const EXIT_UNSUPPORTED: u8 = 3;
+/// 窗口创建失败（平台层错误）。
+pub const EXIT_NO_WINDOW: u8 = 4;
+
 /// 打印 `--help`。
+///
+/// **纪律**：这里写的每一条都必须是现在**真的能做**的。未实现的功能单列一节，
+/// 并写明它返回什么退出码 —— 一份「写着支持、跑起来是 3」的帮助比没有帮助更坏。
 pub fn print_help() {
     print!(
         "\
 ProjectDocs editor {VERSION} — 启动极快、打开时间与文件大小无关的文本编辑器
 
 用法：
-  editor [选项] [文件[:行[:列]]]
+  editor [选项] <文件>[:行[:列]]
+
+文件定位（SPEC §9.2 / FR-7.1）：
+  editor a.txt            打开 a.txt，从第 1 行开始看
+  editor a.txt:12         打开并跳到第 12 行
+  editor a.txt:12:3       打开并跳到第 12 行（第 3 列被解析并记录；
+                          只读阶段没有光标，所以列不参与定位）
+  editor C:\\tmp\\a.txt:12   Windows 盘符里的冒号不会被误当成行号分隔符
+  （1 基行号。无索引时行号是估算值，状态栏会显示 ≈。）
 
 选项：
-  -h, --help             显示本帮助并退出
-  -V, --version          显示版本号并退出
-      --startuptime      输出启动各阶段耗时（写到 stderr，不污染 stdout）
-      --readonly         以只读方式打开（R6 实现；当前仅记录）
+  -h, --help             显示本帮助并退出                       [退出 0]
+  -V, --version          显示版本号与平台名并退出               [退出 0]
+      --startuptime      输出启动各阶段耗时（见下方「输出」）    [退出 0]
+      --json             所有诊断输出改成一行 JSON 写到 stdout  [退出 0/1]
+      --wait             阻塞到窗口关闭才退出（供外部工具调用）  [退出 0/1]
+      --readonly         以只读方式打开
+      --no-index         不建行索引（状态栏不显示行数；给「只想看文字」用）
+      --tier <档位>      手动指定降级档位：full | viewport | structural | plain
+                         （SPEC §8.2：用户可手动切换，状态栏显示当前档位）
 
-已接受但本阶段未实现（出现时不报错，仅提示已忽略）：
+未实现（刻意做成一节，避免误以为能用）：
   --diff <a> <b>         并排对比两个文件
-      --wait <文件>      阻塞直到该文件被关闭（供外部工具调用）
-      --json             机器可读输出
+                         差异对比属于阶段三；本阶段只解析参数并以退出码 3 退出，
+                         不会打开任何窗口。（只给一个文件时是参数错误，退出 2。）
+
+本阶段还没有的功能（不是命令行选项，属于阶段二/三）：
+  编辑、保存、撤销、多光标、语法高亮、全文搜索、Markdown 预览、文件树、
+  实时重载、落盘模式（超出内存阈值时的临时文件）。当前是**只读浏览**。
+
+输出：
+  人读模式（默认）—— 打开报告与 --startuptime 都写 stderr，stdout 保持干净，
+                     因此 `editor --version | ...` 可以直接被脚本解析。
+  --json 模式     —— 上面两份报告合成一行 JSON 写到 stdout：
+    {{\"probe\":\"editor\",\"ok\":true,\"exit_code\":0,\"path\":\"…\",
+     \"file_bytes\":N,\"map_us\":N,\"first_screen_scan_us\":N,\"conformance_us\":N,
+     \"first_screen_layout_us\":N,\"total_us\":N,\"read_bytes\":N,\"rows\":N,
+     \"scanned_lines\":N,\"tier\":\"structural\",\"encoding\":\"UTF-8\",\"eol\":\"LF\",
+     \"language\":\"纯文本\",\"has_long_line\":false,\"window\":true,\"layer\":\"eager\",
+     \"window_shown_us\":N,\"first_paint_us\":N,\"t1_us\":N,\"committed\":true,
+     \"painted\":true,\"index\":\"ready\",\"index_us\":N,\"located_line\":N}}
+    （不带窗口的短路径没有 window/t1_us 等字段，而有 \"window\":false。）
 
 退出码：
-  0    正常
-  1    打开失败
-  2    参数错误
+  0    正常（含 --help / --version / 关窗退出）
+  1    打开失败（不存在、是目录、无读取权限、打开后被改动……）
+  2    参数错误（未知选项、缺少取值、--diff 的操作数个数不对）
+  3    未实现的功能（当前只有 --diff）
+  4    窗口创建失败（平台层错误；环境问题而非用法问题）
 
-当前阶段：R1（分段映射 + 片段树）。已能打开文件并报出耗时；窗口与渲染在 R2 起。
+键位（只读浏览）：
+  ↑ ↓ PageUp PageDown Home End      滚动
+  Ctrl+G                            跳转到行（输入行号后回车；Esc 取消）
+  Ctrl+Home / Ctrl+End              跳到文件开头 / 末尾
+  鼠标滚轮                           每格 3 行
 "
     );
 }
@@ -44,35 +107,81 @@ pub fn print_version() {
     println!("platform: {}", projectdocs_platform::platform_name());
 }
 
-/// 报告「参数被接受但本阶段忽略」。
-///
-/// 写 stderr：这是诊断说明而非程序输出，脚本可以放心把 stdout 当机器可读流。
-pub fn report_ignored(values: &[String]) {
-    if values.is_empty() {
-        return;
-    }
-    eprintln!(
-        "editor {VERSION}（R1）：以下参数已接受但本阶段未实现，已忽略：{}",
-        values.join(" ")
-    );
+/// `--json --version` 的单行版本（脚本消费用）。
+pub fn print_version_json() -> String {
+    format!(
+        "{{\"probe\":\"editor\",\"ok\":true,\"exit_code\":{},\"version\":\"{}\",\"platform\":\"{}\"}}",
+        EXIT_OK,
+        crate::report::escape(VERSION),
+        crate::report::escape(projectdocs_platform::platform_name()),
+    )
 }
 
 /// 没有给文件参数时的提示（双击运行的用户看到的第一句话）。
 pub fn report_no_file() {
-    eprintln!("editor {VERSION}（R1）：没有指定文件。");
-    eprintln!("用法：editor [选项] <文件[:行[:列]]>");
+    eprintln!("editor {VERSION}：没有指定文件。");
+    eprintln!("用法：editor [选项] <文件>[:行[:列]]");
     eprintln!("用 `editor --help` 查看全部选项。");
-    eprintln!("（窗口与渲染将在 R2 实现；本阶段只打开并报告耗时。）");
 }
 
-/// 把 [`Action`] 转成一句稳定的说明（测试用，避免测试去抓 stderr）。
+/// 没有给文件参数时的提示（`--json` 版）。
+pub fn no_file_json() -> String {
+    format!(
+        "{{\"probe\":\"editor\",\"ok\":false,\"exit_code\":{},\"error\":\"没有指定文件\"}}",
+        EXIT_USAGE
+    )
+}
+
+/// 报告 `--diff` 未实现（SPEC §9.2 的 `--diff`，属阶段三）。
+///
+/// 文字里必须出现「未实现」与「阶段三」：前者说明现在不能用，后者说明什么时候能用。
+pub fn report_diff_unimplemented(a: &str, b: &str) {
+    eprintln!("editor {VERSION}：--diff 未实现 —— 差异对比属于阶段三，未实现。");
+    eprintln!("  参数已识别：a = {a}，b = {b}");
+    eprintln!("  本命令不打开窗口，退出码 {EXIT_UNSUPPORTED}。");
+}
+
+/// `--diff` 未实现的 JSON 版。
+pub fn diff_unimplemented_json(a: &str, b: &str) -> String {
+    format!(
+        concat!(
+            "{{\"probe\":\"editor\",\"ok\":false,\"exit_code\":{},",
+            "\"feature\":\"diff\",\"implemented\":false,",
+            "\"error\":\"--diff 未实现：差异对比属于阶段三\",",
+            "\"a\":\"{}\",\"b\":\"{}\"}}"
+        ),
+        EXIT_UNSUPPORTED,
+        crate::report::escape(a),
+        crate::report::escape(b),
+    )
+}
+
+/// 参数错误的统一措辞（退出码 2）。
+///
+/// 两份文字（人读 / JSON）在同一个函数里，是为了让「同一种失败在两种模式下
+/// 报同一句话」不需要靠自觉维护。
+pub fn usage_error(msg: &str, json: bool) -> String {
+    if json {
+        format!(
+            "{{\"probe\":\"editor\",\"ok\":false,\"exit_code\":{},\"error\":\"{}\"}}",
+            EXIT_USAGE,
+            crate::report::escape(msg),
+        )
+    } else {
+        format!("editor: {msg}\n用 `editor --help` 查看用法。")
+    }
+}
+
+/// 把 [`crate::args::Action`] 转成一句稳定的说明（测试用，避免测试去抓 stderr）。
 #[cfg(test)]
 pub fn describe(action: &crate::args::Action) -> String {
     use crate::args::Action;
     match action {
         Action::Help => "help".to_string(),
         Action::Version => "version".to_string(),
-        Action::Ignored(v) => format!("ignored({v:?})"),
+        Action::Diff { a, b } => format!("diff({a},{b})"),
+        Action::Open { path, line, col } => format!("open({path},{line:?},{col:?})"),
+        Action::NoFile => "no_file".to_string(),
     }
 }
 
@@ -91,6 +200,44 @@ mod tests {
     fn describe_is_stable() {
         assert_eq!(describe(&Action::Help), "help");
         assert_eq!(describe(&Action::Version), "version");
-        assert_eq!(describe(&Action::Ignored(vec![])), "ignored([])");
+        assert_eq!(describe(&Action::NoFile), "no_file");
+        assert_eq!(
+            describe(&Action::Open {
+                path: "a".into(),
+                line: Some(1),
+                col: None
+            }),
+            "open(a,Some(1),None)"
+        );
+    }
+
+    #[test]
+    fn exit_codes_are_the_documented_ones() {
+        // 这张表就是 --help 里那张：改这里必须同时改帮助文本与 README。
+        assert_eq!(
+            (
+                EXIT_OK,
+                EXIT_FAILURE,
+                EXIT_USAGE,
+                EXIT_UNSUPPORTED,
+                EXIT_NO_WINDOW
+            ),
+            (0, 1, 2, 3, 4)
+        );
+    }
+
+    #[test]
+    fn json_messages_are_single_line_and_parseable() {
+        for s in [
+            print_version_json(),
+            no_file_json(),
+            diff_unimplemented_json(r"C:\a.txt", "b.txt"),
+            usage_error("未知参数：--nope", true),
+        ] {
+            assert_eq!(s.lines().count(), 1, "{s}");
+            assert!(s.starts_with('{') && s.ends_with('}'), "{s}");
+        }
+        assert!(diff_unimplemented_json("a", "b").contains("\"exit_code\":3"));
+        assert!(usage_error("x", true).contains("\"exit_code\":2"));
     }
 }

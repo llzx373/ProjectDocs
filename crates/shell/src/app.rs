@@ -830,6 +830,21 @@ pub fn run_window(
     })
 }
 
+/// `--json` / `--startuptime` 报告用：视口当前第一行的行号（0 基）。
+///
+/// 单独一个函数而不是让调用方直接读全局状态：`CELL` 是本模块的私有静态，
+/// `main` 只能通过这里问「现在停在那一行」。返回值就是用户**看到**的那一行 ——
+/// 索引不可用时它是估算值，但那正是屏幕上显示的东西。
+pub fn viewport_top_line(run: &WindowRun) -> u64 {
+    let _ = run;
+    with_cell(|c| {
+        c.state
+            .as_ref()
+            .map(|s| s.viewport.top_line)
+            .unwrap_or_default()
+    })
+}
+
 /// 由主线程持有；状态栏只收它算出来的那一段文字。
 ///
 /// **R7** 起 `t1_ms` 不再参与（状态栏末段是档位）。参数保留为 `_t1_ms` 而不是删掉：

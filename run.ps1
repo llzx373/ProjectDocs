@@ -41,7 +41,27 @@
     窗口会留在桌面上，按 Alt+F4 或关掉即可。
 
 .PARAMETER Bench
-    构建并运行 `gen` + `open`：造 8 MiB / 1 GiB 测试文件并测打开耗时（R1 的核心回归）。
+    **跑全部基准**（SPEC §13 的五个 + R5/R2/R7 追加的三个），结果落到
+    `benchdata/results/<stamp>.json`（每行一个基准的 JSON 输出），并把每个基准
+    「回答什么问题」打出来。
+
+    八个基准各自回答一个问题（这正是 SPEC §13「每个只回答一个问题」的落实）：
+      gen      能不能在秒级造出一个指定大小/行密度的测试文件？（不做测量）
+      open     打开要多久？它与文件大小有关吗？（映射 / 首屏 / 全索引）
+      bw       扫描吞吐与线程扩展性 —— 「索引必须并行」的直接验证
+      probe    进程启动地板（空程序 → 退出）有多高？
+      tb2      超大文件（1 TiB 稀疏）的偏移运算与窗口滑动
+      scroll   连续滚动每帧多久？读多少字节？（「滚动不读全文」的唯一直接证据）
+      startup  真的启动一次 editor，T1（进程内 main → 首帧提交）是多少？
+      tier     这个文件被判到哪一档？超长行会不会卡死？
+
+    用法：
+      .\run.ps1 -Bench                    跑全部
+      .\run.ps1 -BenchOnly open,scroll    只跑指定的几个（逗号分隔）
+
+    耗时提示：全部跑一遍约 2–4 分钟（`tb2` 要 25 秒左右，`bw` 各 3 轮）。
+    结果文件**不提交**（`benchdata/` 已被 .gitignore 排除）；要长期留存的数字
+    请写进 `research/phase-1/RESULTS.md`。
 
 .EXAMPLE
     .\run.ps1 -Build
@@ -67,8 +87,14 @@ param(
     [Parameter(ParameterSetName = 'Probe')]
     [string]$Probe,
 
+    # Bench 是 switch（裸用 `-Bench` 最自然，也是 README/CI 会写的形状）。
+    # 想只跑某几个时用 -BenchOnly open,scroll。
     [Parameter(ParameterSetName = 'Bench')]
     [switch]$Bench,
+
+    # 只跑指定的几个基准（逗号或空格分隔）。隐含 -Bench。
+    [Parameter(ParameterSetName = 'Bench')]
+    [string[]]$BenchOnly,
 
     [Parameter(ParameterSetName = 'Open', Mandatory = $true)]
     [string]$Open,
@@ -212,26 +238,124 @@ if ($PSBoundParameters.ContainsKey('Open')) {
     exit 0
 }
 
-if ($Bench) {
+if ($PSBoundParameters.ContainsKey('Bench') -or $BenchOnly) {
     $didSomething = $true
-    Invoke-Cargo @('build', '--release', '-p', 'projectdocs-benches')
+    Invoke-Cargo @('build', '--release', '-p', 'projectdocs-benches', '-p', 'projectdocs-shell')
 
-    $genExe = Join-Path $env:CARGO_TARGET_DIR 'release/gen.exe'
-    $openExe = Join-Path $env:CARGO_TARGET_DIR 'release/open.exe'
+    $bin = $env:CARGO_TARGET_DIR + '\release'
     $dataDir = Join-Path $repoRoot 'benchdata'
+    $resultDir = Join-Path $dataDir 'results'
     New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
+    New-Item -ItemType Directory -Force -Path $resultDir | Out-Null
 
+    $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
+    $resultFile = Join-Path $resultDir "$stamp.json"
+    $lines = New-Object System.Collections.Generic.List[string]
+
+    # 要跑哪些（裸 `-Bench` 跑全部；`-BenchOnly open,scroll` 只跑指定的）。
+    $all = @('gen', 'open', 'bw', 'probe', 'tb2', 'scroll', 'startup', 'tier')
+    $wanted = if ($BenchOnly) {
+        ($BenchOnly -join ',') -split '[,\s]+' | Where-Object { $_ }
+    } else {
+        $all
+    }
+    $unknown = $wanted | Where-Object { $all -notcontains $_ }
+    if ($unknown) {
+        Write-Error "未知基准：$($unknown -join ', ')（可用：$($all -join ' | ')）"
+        exit 2
+    }
+
+    # 每个基准「回答什么问题」—— SPEC §13 的要求，也让人不必翻文档就看懂输出。
+    $questions = @{
+        gen     = '能不能在秒级造出一个指定大小/行密度的测试文件？'
+        open    = '打开要多久？它与文件大小有关吗？（映射 / 首屏 / 全索引）'
+        bw      = '扫描吞吐与线程扩展性 —— SPEC §7.3「索引必须并行」的直接验证'
+        probe   = '进程启动地板（空程序 → 退出）有多高？'
+        tb2     = '超大文件（1 TiB 稀疏）的偏移运算与窗口滑动是否仍然与 32 位无关'
+        scroll  = '连续滚动每帧多久、读多少字节？（滚动不读全文的唯一直接证据）'
+        startup = '真的启动一次 editor，T1（进程内 main → 首帧提交）是多少？'
+        tier    = '这个文件被判到哪一档？超长行会不会卡死？'
+    }
+
+    function Invoke-Bench {
+        param([string]$Name, [string[]]$CommandArgs, [string]$Note = '')
+        Write-Host "--- $Name ：$($questions[$Name]) ---" -ForegroundColor Cyan
+        if ($Note) { Write-Host "    $Note" -ForegroundColor DarkGray }
+        $exe = Join-Path $bin "$Name.exe"
+        if (-not (Test-Path $exe)) {
+            Write-Error "找不到 $exe（先跑一次 cargo build --release -p projectdocs-benches）"
+            exit 1
+        }
+        $out = & $exe @CommandArgs 2>&1
+        $code = $LASTEXITCODE
+        # 只有 stdout 里的 JSON 行进结果文件（stderr 是诊断，人读）。
+        foreach ($line in $out) {
+            $text = "$line"
+            if ($text.TrimStart().StartsWith('{')) {
+                $lines.Add("{$Name} $text".Replace("{$Name} ", ''))
+                Write-Host $text
+            } else {
+                Write-Host $text -ForegroundColor DarkGray
+            }
+        }
+        if ($code -ne 0) {
+            Write-Error "$Name 失败（退出码 $code）"
+            exit $code
+        }
+    }
+
+    # ── 测试数据（按需生成；benchdata/ 不进仓库）──────────────────────────
     $s8m = Join-Path $dataDir 's8m.bin'
     $s1g = Join-Path $dataDir 's1g.bin'
+    $ll100m = Join-Path $dataDir 'longline100m.txt'
 
-    & $genExe --path $s8m --bytes 8388608 --line-width 80
-    & $genExe --path $s1g --bytes 1073741824 --line-width 120
-    Write-Host '--- open: 8 MiB ---' -ForegroundColor Cyan
-    & $openExe --path $s8m --runs 30
-    Write-Host '--- open: 1 GiB ---' -ForegroundColor Cyan
-    & $openExe --path $s1g --runs 30
-    Write-Host '判据：两者的 map_us / total_us 必须同量级（<= 500 us），且 1 GiB 不得显著慢于 8 MiB。' -ForegroundColor Yellow
-    exit $LASTEXITCODE
+    if ($wanted -contains 'gen') {
+        Invoke-Bench gen @('--path', $s8m, '--bytes', '8388608', '--line-width', '80')
+        Invoke-Bench gen @('--path', $s1g, '--bytes', '1073741824', '--line-width', '120')
+    } elseif (-not (Test-Path $s1g)) {
+        Write-Host "缺少 $s1g，先补生成……" -ForegroundColor Yellow
+        & (Join-Path $bin 'gen.exe') --path $s8m --bytes 8388608 --line-width 80 | Out-Null
+        & (Join-Path $bin 'gen.exe') --path $s1g --bytes 1073741824 --line-width 120 | Out-Null
+    }
+
+    if ($wanted -contains 'open') {
+        Invoke-Bench open @('--path', $s8m, '--runs', '30')
+        Invoke-Bench open @('--path', $s1g, '--runs', '30')
+    }
+    if ($wanted -contains 'bw') {
+        Invoke-Bench bw @('--path', $s1g, '--threads', '1,8', '--runs', '3')
+    }
+    if ($wanted -contains 'probe') {
+        Invoke-Bench probe @()
+    }
+    if ($wanted -contains 'tb2') {
+        Invoke-Bench tb2 @('--path', (Join-Path $dataDir 'tb-1tib.bin')) '生成 1 TiB 稀疏文件（占盘近 0），首次约 25–30 秒'
+    }
+    if ($wanted -contains 'scroll') {
+        Invoke-Bench scroll @('--path', $s1g, '--runs', '100')
+        Invoke-Bench scroll @('--path', $s8m, '--runs', '100')
+        Invoke-Bench scroll @('--path', $s1g, '--jump-end')
+    }
+    if ($wanted -contains 'startup') {
+        Invoke-Bench startup @('--path', $s1g, '--runs', '20')
+    }
+    if ($wanted -contains 'tier') {
+        if (-not (Test-Path $ll100m)) {
+            Write-Host "缺少 $ll100m，用 gen 造一条 100 MB 的单行……" -ForegroundColor Yellow
+            # 单行 = 行宽大于文件大小，于是整份文件只有一条没有行尾的行。
+            & (Join-Path $bin 'gen.exe') --path $ll100m --bytes 104857600 --line-width 209715200 | Out-Null
+        }
+        Invoke-Bench tier @('--path', $s1g)
+        Invoke-Bench tier @('--path', $s8m)
+        Invoke-Bench tier @('--path', $ll100m, '--longline')
+    }
+
+    Set-Content -Path $resultFile -Value $lines -Encoding UTF8
+    Write-Host ''
+    Write-Host "全部基准完成：$($lines.Count) 行 JSON 已写入" -ForegroundColor Green
+    Write-Host "  $resultFile" -ForegroundColor Green
+    Write-Host '  （benchdata/ 已被 .gitignore 排除；长期留存的数字请写进 research/phase-1/RESULTS.md）' -ForegroundColor DarkGray
+    exit 0
 }
 
 if (-not $didSomething) {
@@ -244,7 +368,8 @@ ProjectDocs 构建脚本
   .\run.ps1 -Probe                 构建并运行启动地板探针（probe）
   .\run.ps1 -Probe startup         T1（main → 首帧提交）跨进程测量，两种启动顺序对比
   .\run.ps1 -Open benchdata\s1g.bin  构建后弹出窗口并打开该文件
-  .\run.ps1 -Bench                 gen + open：测 8 MiB / 1 GiB 的打开耗时
+  .\run.ps1 -Bench                 跑全部基准，结果落 benchdata\results\<stamp>.json
+  .\run.ps1 -BenchOnly open,scroll 只跑指定的几个基准
   .\run.ps1 -Run --version         运行 editor 并透传参数
   .\run.ps1 -Run --startuptime --version
   .\run.ps1 -Run --startuptime benchdata\s1g.bin

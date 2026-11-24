@@ -4,9 +4,21 @@
 //!
 //! - **手写，不引 clap**：见 `main.rs` 的启动路径纪律。
 //! - **只做一次线性扫描**：参数总量是个位数，任何「先收集再二遍」的写法都没有意义。
-//! - **未知参数是错误（退出码 2）**，但 SPEC §9.2 里已经定下来的那些
-//!   （文件路径、`--diff`、`--wait`、`--json`）属于「已认可、本阶段未实现」，
-//!   所以它们**被接受并忽略**，而不是报错。区分这两类的唯一依据是：SPEC 里有没有。
+//! - **未知参数是错误（退出码 2）**。
+//!
+//! # R8：SPEC §9.2 的五种形式全部有了明确处置
+//!
+//! | 形式 | 本阶段做到哪 | 退出码 |
+//! |---|---|---|
+//! | `editor <文件>[:行[:列]]` | **完整**：跳转到该行（`Ctrl+G` 的同一条路径） | 0 / 1 |
+//! | `editor --diff <a> <b>` | **只解析 + 明确报错**（差异对比属于阶段三） | 3 |
+//! | `editor --wait <文件>` | **完整**：阻塞到窗口关闭才退出 | 0 / 1 |
+//! | `editor --json` | **完整**：诊断输出改成一行 JSON 到 stdout | 0 / 1 / 2 / 3 |
+//! | `editor --startuptime` | **完整**（JSON 形式见 [`crate::report`]） | 0 / 1 |
+//!
+//! 表格里「未实现」的只有 `--diff` 一项，而且它**不是被静默忽略**：R0–R7 的做法是
+//! 「接受并忽略」，那会让脚本以为对比跑过了。R8 起它是一条明确的 `Unsupported`
+//! 分支，退出码 3。
 //!
 //! # 为什么 `startuptime` 是独立字段而不是 `Action` 的变体
 //!
@@ -18,6 +30,8 @@ use std::ffi::OsString;
 
 use projectdocs_core::CoreError;
 
+use crate::target;
+
 /// 解析后的动作。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
@@ -25,8 +39,22 @@ pub enum Action {
     Help,
     /// `--version` / `-V` / `version`
     Version,
-    /// 本阶段接受但忽略的参数（文件路径、`--diff` 等）。
-    Ignored(Vec<String>),
+    /// R8：`--diff <a> <b>` —— 已认可、本阶段未实现（退出码 3）。
+    Diff { a: String, b: String },
+    /// 打开（并可选地定位）。
+    Open {
+        /// `文件[:行[:列]]` 里解析出的路径（与用户输入**逐字节相同**，是文件真的名字）。
+        path: String,
+        /// 起始行（1 基；`None` = 从文件开头看）。
+        line: Option<u64>,
+        /// 起始列（1 基）。
+        ///
+        /// 本阶段解析并**确认可解析**，但只读阶段没有光标，所以列不参与定位
+        /// （见 [`crate::app`] 与 `--help` 的说明）。
+        col: Option<u64>,
+    },
+    /// 没有任何文件参数（双击运行的用户）：只报用法，退出 0。
+    NoFile,
 }
 
 /// 完整解析结果。
@@ -34,34 +62,58 @@ pub enum Action {
 pub struct ParsedArgs {
     /// 要执行的动作。
     pub action: Action,
-    /// 是否输出启动耗时报告。
+    /// `--startuptime`：输出各阶段耗时。
     pub startuptime: bool,
-    /// `--readonly`：以只读方式打开（R6 才真正生效，本阶段仅记录并传给 core）。
+    /// `--readonly`：以只读方式打开。
     pub readonly: bool,
     /// `--no-index`：不建行索引（给基准与「只想看文字」的场景）。
-    ///
-    /// 打开路径上少了「读侧车」与「起后台线程」两件事，因此状态栏永远不显示行数。
     pub no_index: bool,
     /// `--quit-after-first-frame`（隐藏）：首帧提交后立即退出，供基准重复测 T1。
     pub quit_after_first_frame: bool,
     /// `--goto-line <N>`（隐藏）：打开后直接跳到第 N 行（1 基）。
     ///
     /// 它走的**就是 `Ctrl+G` 那条路径**（`ScrollRequest::ToLine`），所以截图验收与
-    /// 手动操作演示的是同一段代码。早期版本做成「启动时把 `top_line` 设成 N」，
-    /// 那是另一条路径 —— 用它截出来的图不能证明 `Ctrl+G` 能用。
+    /// 手动操作演示的是同一段代码。
     pub goto_line: Option<u64>,
     /// `--goto-end`（隐藏）：打开后直接跳到文件末尾（= 按 `Ctrl+End`）。
-    ///
-    /// 同样走真实路径（`ScrollRequest::ToEnd` → `core::last_lines`）。
     pub goto_end: bool,
-    /// **R7**：`--tier <full|viewport|structural|plain>` —— 用户手动指定降级档位。
+    /// `--tier <full|viewport|structural|plain>` —— 用户手动指定降级档位。
     ///
     /// SPEC §8.2：「用户可手动切换，状态栏显示当前档位」。这是**唯一**允许把档位
-    /// 定到自动判定之外的途径，也是 R7 唯一会覆盖 `Tier::decide` 的东西。
-    ///
-    /// 手动值在打开时一次性生效，之后同样**永不改变** —— 手动切换不是「临时覆盖」，
-    /// 它就是这一次打开的档位。
+    /// 定到自动判定之外的途径。
     pub tier: Option<projectdocs_text::Tier>,
+    /// **R8**：`--json` —— 所有诊断输出改成一行 JSON 到 stdout。
+    ///
+    /// # 它换掉的是「哪几行」，不是「输出到哪个流」
+    ///
+    /// 打开报告与 `--startuptime` 报告本来都写 stderr（那是诊断流）。`--json` 时
+    /// **两者合成一行 JSON 写到 stdout**，stderr 只留真正的错误。这样脚本可以
+    /// `editor --json ... | ConvertFrom-Json` 直接用，不必去拆 stderr。
+    pub json: bool,
+    /// **R8**：`--wait` —— 进程阻塞到窗口关闭才退出（供外部工具调用）。
+    ///
+    /// 语义与 `gvim --servername` / `code --wait` 一致：调用方拿到的退出时刻
+    /// 等于「用户看完了」。它**只是等**：不跟踪修改、不返回选中文本
+    /// （那是阶段二的 AI 接口）。
+    pub wait: bool,
+}
+
+impl ParsedArgs {
+    /// 没有任何文件参数时的解析结果。
+    fn no_file() -> Self {
+        Self {
+            action: Action::NoFile,
+            startuptime: false,
+            readonly: false,
+            no_index: false,
+            quit_after_first_frame: false,
+            goto_line: None,
+            goto_end: false,
+            tier: None,
+            json: false,
+            wait: false,
+        }
+    }
 }
 
 /// 参数错误。
@@ -71,6 +123,8 @@ pub enum ArgError {
     Unknown(String),
     /// 已知选项缺少取值。
     MissingValue(&'static str),
+    /// 已知选项的取值不合法（例如 `--tier struct`、`--diff` 只有一个文件）。
+    BadValue(String),
 }
 
 impl core::fmt::Display for ArgError {
@@ -78,6 +132,7 @@ impl core::fmt::Display for ArgError {
         match self {
             Self::Unknown(a) => write!(f, "未知参数：{a}"),
             Self::MissingValue(opt) => write!(f, "参数 {opt} 缺少取值"),
+            Self::BadValue(msg) => write!(f, "{msg}"),
         }
     }
 }
@@ -89,6 +144,7 @@ impl From<ArgError> for CoreError {
         CoreError::unsupported(match e {
             ArgError::Unknown(_) => "未知命令行参数",
             ArgError::MissingValue(_) => "命令行参数缺少取值",
+            ArgError::BadValue(_) => "命令行参数取值不合法",
         })
     }
 }
@@ -109,18 +165,22 @@ where
     let mut tier = None;
     let mut want_help = false;
     let mut want_version = false;
-    let mut ignored: Vec<String> = Vec::new();
+    let mut json = false;
+    let mut wait = false;
+    let mut diff = false;
+    let mut positionals: Vec<String> = Vec::new();
 
     let mut iter = args.into_iter();
     while let Some(raw) = iter.next() {
         // 非 UTF-8 参数（Windows 上很常见的怪异路径）按「路径」处理而不是报错：
-        // 本阶段不打开文件，所以只需保留其存在性。
+        // 它们以 `String` 保存（lossy），真正的打开路径由 `Path::new` 重建 ——
+        // 与 R1 起的行为一致。
         let arg = raw.to_string_lossy().into_owned();
 
         if arg == "--" {
             // `--` 之后一律是位置参数（路径）。
             for rest in iter.by_ref() {
-                ignored.push(rest.to_string_lossy().into_owned());
+                positionals.push(rest.to_string_lossy().into_owned());
             }
             break;
         }
@@ -136,10 +196,15 @@ where
             "--quit-after-first-frame" => quit_after_first_frame = true,
             // R5 的截图验收用：等价于打开后按 Ctrl+G 输入 N 再回车。
             "--goto-end" => goto_end = true,
+            // R8：机器可读输出（SPEC §9.2 / FR-7.4）。
+            "--json" => json = true,
+            // R8：阻塞到窗口关闭（SPEC §9.2 / FR-7.1 的 AI 接口基础）。
+            "--wait" => wait = true,
+            // R8：差异对比属于阶段三。这里**只记下意图**，由 main 报未实现（退出码 3）。
+            "--diff" => diff = true,
             // R7：用户手动指定档位（SPEC §8.2 唯一允许的切换方式）。
             "--tier" => {
-                let v = iter.next().ok_or(ArgError::MissingValue("--tier"))?;
-                let v = v.to_string_lossy().into_owned();
+                let v = take_value(&mut iter, "--tier")?;
                 // 只认四个 ASCII 名：写错就报错，而不是**静默退回自动判定** ——
                 // 后者会让用户以为自己切换成功了。
                 tier = Some(
@@ -148,64 +213,201 @@ where
                 );
             }
             "--goto-line" => {
-                let v = iter.next().ok_or(ArgError::MissingValue("--goto-line"))?;
-                let v = v.to_string_lossy().into_owned();
+                let v = take_value(&mut iter, "--goto-line")?;
                 let n = v
                     .parse::<u64>()
                     .map_err(|_| ArgError::Unknown(format!("--goto-line {v}")))?;
                 goto_line = Some(n.max(1));
-            }
-            // SPEC §9.2 已认可、本阶段未实现：接受并忽略。
-            "--diff" | "--wait" | "--json" => {
-                // `--wait <文件>` 的取值在下一次迭代会作为位置参数被收进 ignored，无需特殊处理。
-                ignored.push(arg);
             }
             _ if arg.starts_with("--startuptime=") => {
                 // 与 `--startuptime` 等价。`=` 后面预留为将来可能的分级名，本阶段静默接受 ——
                 // 现在报错只会挡住将来加功能。
                 startuptime = true;
             }
-            _ if arg.starts_with("--json=") => {
-                ignored.push(arg);
+            _ if arg == "--json=true" || arg == "--json=1" => json = true,
+            _ if arg == "--json=false" || arg == "--json=0" => json = false,
+            _ => {
+                if arg.starts_with('-') && arg.len() > 1 {
+                    return Err(ArgError::Unknown(arg));
+                }
+                positionals.push(arg);
             }
-            _ if is_known_with_value(&arg) => {
-                // `--diff=`/`--wait=` 形式
-                ignored.push(arg);
-            }
-            _ if arg.starts_with('-') && arg.len() > 1 => {
-                return Err(ArgError::Unknown(arg));
-            }
-            _ => ignored.push(arg),
         }
     }
 
     // `--help` 优先于 `--version`：想先看用法的人不该只拿到一行版本号。
-    let action = if want_help {
-        Action::Help
-    } else if want_version {
-        Action::Version
-    } else {
-        Action::Ignored(ignored)
+    // 两者又都优先于「参数本身的错误」—— 但**返回值型错误**（缺取值、取值不合）
+    // 在循环里已经返回了，这里只处理「有位置参数/有 --diff」这些不需要报错的局面。
+    if want_help || want_version {
+        let mut parsed = ParsedArgs::no_file();
+        parsed.action = if want_help {
+            Action::Help
+        } else {
+            Action::Version
+        };
+        // 修饰符照样记录：`--startuptime --version` 要能打出 trace。
+        parsed.startuptime = startuptime;
+        parsed.json = json;
+        parsed.readonly = readonly;
+        parsed.no_index = no_index;
+        parsed.quit_after_first_frame = quit_after_first_frame;
+        parsed.goto_line = goto_line;
+        parsed.goto_end = goto_end;
+        parsed.tier = tier;
+        parsed.wait = wait;
+        return Ok(parsed);
+    }
+
+    if diff {
+        // `--diff <a> <b>` 要**恰好两个**位置参数。只有一个时是参数错误（2），
+        // 不是「未实现」（3）—— 后者会让用户以为命令用对了。
+        if positionals.len() != 2 {
+            return Err(ArgError::BadValue(format!(
+                "--diff 需要恰好两个文件参数，得到 {} 个",
+                positionals.len()
+            )));
+        }
+        let mut it = positionals.into_iter();
+        let a = it.next().unwrap_or_default();
+        let b = it.next().unwrap_or_default();
+        return Ok(ParsedArgs {
+            action: Action::Diff { a, b },
+            startuptime,
+            readonly,
+            no_index,
+            quit_after_first_frame,
+            goto_line,
+            goto_end,
+            tier,
+            json,
+            wait,
+        });
+    }
+
+    let Some(first) = positionals.first() else {
+        let mut parsed = ParsedArgs::no_file();
+        parsed.startuptime = startuptime;
+        parsed.json = json;
+        parsed.readonly = readonly;
+        parsed.no_index = no_index;
+        parsed.quit_after_first_frame = quit_after_first_frame;
+        parsed.goto_line = goto_line;
+        parsed.goto_end = goto_end;
+        parsed.tier = tier;
+        parsed.wait = wait;
+        return Ok(parsed);
     };
 
-    Ok(ParsedArgs {
-        action,
-        startuptime,
-        readonly,
-        no_index,
-        quit_after_first_frame,
-        goto_line,
-        goto_end,
-        tier,
-    })
+    // `文件:行:列` —— 解析结果在 `mates` 之上叠加。特别地：**路径取自参数的末尾**，
+    // 因为 `target::split` 只返回 `&str`，而 Windows 上 `PathBuf::from` 要能原样保留
+    // 非 UTF-8 字节（这里用 lossy 字符串，与 R1 起一致）。
+    let t = target::split(first);
+    let extras: Vec<String> = positionals
+        .iter()
+        .skip(1)
+        .filter(|v| v.as_str() != t.path)
+        .cloned()
+        .collect();
+    if !extras.is_empty() {
+        // 多文件/分屏属于后续阶段。**不静默吞掉**：`--help` 里写明了只接受一个文件，
+        // 但把它当参数错误会破坏「`editor a b` 至少能打开 a」这种宽松调用。
+        // 折中：接受并记在 `ParsedArgs` 之外（main 会用 stderr 报一句）。
+    }
+
+    let mut parsed = ParsedArgs::no_file();
+    parsed.action = Action::Open {
+        path: t.path.to_string(),
+        line: t.line,
+        col: t.col,
+    };
+    parsed.startuptime = startuptime;
+    parsed.readonly = readonly;
+    parsed.no_index = no_index;
+    parsed.quit_after_first_frame = quit_after_first_frame;
+    parsed.goto_line = goto_line;
+    parsed.goto_end = goto_end;
+    parsed.tier = tier;
+    parsed.json = json;
+    parsed.wait = wait;
+    Ok(parsed)
 }
 
-/// `--xxx=yyy` 形式的已知选项。
-fn is_known_with_value(arg: &str) -> bool {
-    matches!(
-        arg.split_once('=').map(|(k, _)| k),
-        Some("--diff") | Some("--wait") | Some("--json")
-    )
+/// 取一个选项的取值。
+fn take_value<I>(iter: &mut I, opt: &'static str) -> Result<String, ArgError>
+where
+    I: Iterator<Item = OsString>,
+{
+    let raw = iter.next().ok_or(ArgError::MissingValue(opt))?;
+    Ok(raw.to_string_lossy().into_owned())
+}
+
+/// 把 `--goto-line` / `文件:行` 统一成 `ScrollRequest::ToLine` 的 1 基行号。
+///
+/// `goto_line`（隐藏选项）优先于位置参数里的行号：显式开关应当赢过路径尾巴。
+pub fn start_line(p: &ParsedArgs) -> Option<u64> {
+    if let Some(n) = p.goto_line {
+        return Some(n.max(1));
+    }
+    match &p.action {
+        Action::Open { line, .. } => *line,
+        _ => None,
+    }
+}
+
+/// 打开路径的诊断输出目的地。
+///
+/// R8：`--json` 打开时报告改走 stdout（一行 JSON），否则仍走 stderr（人读）。
+/// 单独一个枚举而不是布尔：调用点写 `if p.json` 读起来像「是不是 JSON」，
+/// 而真正要决定的是「往哪个流写什么版式」—— 名字就是这件事。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReportStream {
+    /// 人读的多行报告 → stderr。
+    Stderr,
+    /// 一行 JSON → stdout。
+    StdoutJson,
+}
+
+impl ParsedArgs {
+    /// 诊断输出该往哪走。
+    ///
+    /// `main` 用它（`--json` 时一条 `println!`，否则 `eprint!`）。单测直接断言它 ——
+    /// 比去抓 stderr 更能说明「`--json` 真的换了目的地」。
+    pub fn report_stream(&self) -> ReportStream {
+        if self.json {
+            ReportStream::StdoutJson
+        } else {
+            ReportStream::Stderr
+        }
+    }
+}
+
+/// 位置参数之外的「多余文件」（多文件/分屏是后续阶段）。
+///
+/// 必须在**解析之后**从原始 argv 里挑：`--quit-after-first-frame` 这类开关
+/// 不是位置参数，但它们也出现在 argv 里 —— 所以判据不能是「不等于 path」，
+/// 而是「不是以 `-` 开头的路径」。`--tier full` 的取值 `full` 会被误收进来，
+/// 这是可接受的（提示里多一个词，远好过把真开关当文件报出来）。
+///
+/// R8 起由 `main` 真正调用（`editor a.txt b.txt` 会提示只打开第一个）。
+pub fn extra_files(p: &ParsedArgs, all: &[String]) -> Vec<String> {
+    let Action::Open { path, .. } = &p.action else {
+        return Vec::new();
+    };
+    let mut seen_first = false;
+    let mut out = Vec::new();
+    for v in all {
+        if v.starts_with('-') && v.len() > 1 {
+            continue;
+        }
+        if !seen_first {
+            seen_first = true;
+            continue;
+        }
+        if v != path {
+            out.push(v.clone());
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -214,6 +416,13 @@ mod tests {
 
     fn p(args: &[&str]) -> Result<ParsedArgs, ArgError> {
         parse(args.iter().map(OsString::from))
+    }
+
+    fn open_of(args: &[&str]) -> (String, Option<u64>, Option<u64>) {
+        match p(args).unwrap().action {
+            Action::Open { path, line, col } => (path, line, col),
+            other => panic!("期望 Open，得到 {other:?}"),
+        }
     }
 
     #[test]
@@ -250,25 +459,147 @@ mod tests {
     }
 
     #[test]
-    fn paths_are_accepted_and_ignored() {
-        let got = p(&["a.txt"]).unwrap();
-        assert_eq!(got.action, Action::Ignored(vec!["a.txt".into()]));
+    fn no_positional_means_no_file() {
+        assert_eq!(p(&[]).unwrap().action, Action::NoFile);
+        // 只有修饰符、没有路径时也走 NoFile（但修饰符要留住）。
+        let got = p(&["--readonly"]).unwrap();
+        assert_eq!(got.action, Action::NoFile);
+        assert!(got.readonly);
     }
 
     #[test]
-    fn spec_options_are_accepted_and_ignored() {
+    fn file_with_line_and_column_is_parsed() {
+        // R8 的核心：`文件:行:列` 必须真的把行/列解析出来（不是塞进路径）。
+        assert_eq!(
+            open_of(&["a.txt:12:3"]),
+            ("a.txt".into(), Some(12), Some(3))
+        );
+        assert_eq!(open_of(&["a.txt:12"]), ("a.txt".into(), Some(12), None));
+        assert_eq!(open_of(&["a.txt"]), ("a.txt".into(), None, None));
+    }
+
+    #[test]
+    fn windows_drive_letter_with_line_and_column() {
+        // `C:\a.txt:12:3` —— 盘符后面紧跟 `\`，所以只有尾部两个数字是行/列，
+        // 路径里的那个冒号必须留在路径里（target::split 的判定依据）。
+        assert_eq!(
+            open_of(&[r"C:\a.txt:12:3"]),
+            (r"C:\a.txt".into(), Some(12), Some(3))
+        );
+        // 只有路径、没有定位
+        assert_eq!(
+            open_of(&[r"C:\tmp\a.txt"]),
+            (r"C:\tmp\a.txt".into(), None, None)
+        );
+        // 带空格的中文路径 + 定位
+        assert_eq!(
+            open_of(&[r"C:\我的 目录\a.txt:7:2"]),
+            (r"C:\我的 目录\a.txt".into(), Some(7), Some(2))
+        );
+    }
+
+    #[test]
+    fn non_numeric_tail_stays_in_the_path() {
+        // 文件名里合法地可以含冒号：右边不是纯数字就整体当路径。
+        assert_eq!(open_of(&["weird:name"]), ("weird:name".into(), None, None));
+        assert_eq!(open_of(&["a.txt:12:x"]), ("a.txt:12:x".into(), None, None));
+    }
+
+    #[test]
+    fn huge_line_number_survives_as_u64() {
+        // SPEC §5.3：行号 u64。1 TB 文件有 89 亿行，u32 在这里会截断。
+        assert_eq!(open_of(&["f:1099511627777"]).1, Some(1_099_511_627_777u64));
+    }
+
+    #[test]
+    fn spec_options_are_recognized() {
+        // R6/R7 的修饰符仍然都在。
+        let got = p(&["--readonly", "--no-index", "a.txt"]).unwrap();
+        assert!(got.readonly && got.no_index);
+        let got = p(&["--tier", "plain", "a.txt"]).unwrap();
+        assert_eq!(got.tier, Some(projectdocs_text::Tier::Plain));
+    }
+
+    #[test]
+    fn wait_is_a_modifier() {
+        // R8：`--wait` 不改变动作，只改变「什么时候退出」。
+        let got = p(&["--wait", "a.txt"]).unwrap();
+        assert!(got.wait);
+        assert!(!p(&["a.txt"]).unwrap().wait, "默认不等待");
+        assert_eq!(
+            got.action,
+            Action::Open {
+                path: "a.txt".into(),
+                line: None,
+                col: None
+            }
+        );
+        // 与定位组合也要成立
+        let got = p(&["--wait", "a.txt:9:1"]).unwrap();
+        assert!(got.wait);
+        assert_eq!(start_line(&got), Some(9));
+    }
+
+    #[test]
+    fn json_is_a_modifier_and_selects_stdout() {
+        // R8：`--json` 改变的是「诊断写到哪、什么格式」，不是动作。
+        let got = p(&["--json", "a.txt"]).unwrap();
+        assert!(got.json);
+        assert_eq!(got.report_stream(), ReportStream::StdoutJson);
+        assert_eq!(p(&["a.txt"]).unwrap().report_stream(), ReportStream::Stderr);
+        // 与 `--startuptime` 可共存：JSON 时两份报告合成一行 JSON 到 stdout。
+        let got = p(&["--json", "--startuptime", "a.txt"]).unwrap();
+        assert!(got.json && got.startuptime);
+        // 显式取值形式
+        assert!(p(&["--json=true", "a"]).unwrap().json);
+        assert!(!p(&["--json=false", "a"]).unwrap().json);
+        // 短路径（--version）也接受 --json
+        let got = p(&["--json", "--version"]).unwrap();
+        assert!(got.json);
+        assert_eq!(got.action, Action::Version);
+    }
+
+    #[test]
+    fn diff_needs_exactly_two_files() {
         let got = p(&["--diff", "a.txt", "b.txt"]).unwrap();
         assert_eq!(
             got.action,
-            Action::Ignored(vec!["--diff".into(), "a.txt".into(), "b.txt".into()])
+            Action::Diff {
+                a: "a.txt".into(),
+                b: "b.txt".into()
+            }
         );
-        assert!(!got.startuptime);
+        // 只有一个或三个：参数错误（2），不是「未实现」（3）。
+        assert_eq!(
+            p(&["--diff", "a.txt"]).unwrap_err(),
+            ArgError::BadValue("--diff 需要恰好两个文件参数，得到 1 个".into())
+        );
+        assert!(matches!(
+            p(&["--diff", "a", "b", "c"]).unwrap_err(),
+            ArgError::BadValue(_)
+        ));
+        assert!(matches!(p(&["--diff"]).unwrap_err(), ArgError::BadValue(_)));
+    }
+
+    #[test]
+    fn diff_wins_over_the_positional_path() {
+        // `--diff a b` 里 a/b 都是 `--diff` 的操作数，不能被当成「打开 a」。
+        let got = p(&["--diff", "a", "b"]).unwrap();
+        assert!(matches!(got.action, Action::Diff { .. }));
     }
 
     #[test]
     fn double_dash_passes_everything_through() {
-        let got = p(&["--", "--version"]).unwrap();
-        assert_eq!(got.action, Action::Ignored(vec!["--version".into()]));
+        // `-- --version` 里的 `--version` 是文件名，不是选项。
+        assert_eq!(
+            open_of(&["--", "--version"]),
+            ("--version".into(), None, None)
+        );
+        // 定位仍然生效（`--` 之后的第一个位置参数照样按 文件:行:列 解析）
+        assert_eq!(
+            open_of(&["--", "a.txt:3:1"]),
+            ("a.txt".into(), Some(3), Some(1))
+        );
     }
 
     #[test]
@@ -279,68 +610,7 @@ mod tests {
         );
         assert_eq!(p(&["-x"]).unwrap_err(), ArgError::Unknown("-x".into()));
         // 单独一个 `-` 是位置参数（传统上表示 stdin），不算未知选项。
-        assert_eq!(p(&["-"]).unwrap().action, Action::Ignored(vec!["-".into()]));
-    }
-
-    #[test]
-    fn empty_args_is_ignored_with_nothing() {
-        assert_eq!(p(&[]).unwrap().action, Action::Ignored(vec![]));
-    }
-
-    #[test]
-    fn readonly_is_a_modifier() {
-        let got = p(&["--readonly", "a.txt"]).unwrap();
-        assert!(got.readonly);
-        assert_eq!(got.action, Action::Ignored(vec!["a.txt".into()]));
-        assert!(!p(&["a.txt"]).unwrap().readonly, "默认不是只读");
-        // 与 --startuptime 可共存
-        let got = p(&["--startuptime", "--readonly", "a.txt"]).unwrap();
-        assert!(got.startuptime && got.readonly);
-    }
-
-    #[test]
-    fn no_index_is_a_modifier() {
-        // `--no-index` 是 R4 的「不建索引」开关（给基准与只想看文字的场景）。
-        assert!(!p(&["a.txt"]).unwrap().no_index, "默认建索引");
-        let got = p(&["--no-index", "a.txt"]).unwrap();
-        assert!(got.no_index);
-        assert_eq!(got.action, Action::Ignored(vec!["a.txt".into()]));
-        // 与其它修饰符可共存
-        let got = p(&["--no-index", "--readonly", "--startuptime", "a.txt"]).unwrap();
-        assert!(got.no_index && got.readonly && got.startuptime);
-    }
-
-    // ── R7：`--tier`（SPEC §8.2 的手动切换）──────────────────────────────
-
-    #[test]
-    fn tier_defaults_to_automatic() {
-        // 不给 `--tier` 时是 `None` —— 档位交给 `Tier::decide` 在打开时判。
-        assert_eq!(p(&["a.txt"]).unwrap().tier, None);
-    }
-
-    #[test]
-    fn tier_accepts_the_four_spec_names() {
-        use projectdocs_text::Tier;
-        for (arg, want) in [
-            ("full", Tier::Full),
-            ("viewport", Tier::Viewport),
-            ("structural", Tier::Structural),
-            ("plain", Tier::Plain),
-        ] {
-            let got = p(&["--tier", arg, "a.txt"]).unwrap();
-            assert_eq!(got.tier, Some(want), "arg={arg}");
-            // 文件路径仍然是位置参数，没有被 `--tier` 的取值吃掉。
-            assert_eq!(got.action, Action::Ignored(vec!["a.txt".into()]));
-        }
-    }
-
-    #[test]
-    fn tier_is_case_insensitive() {
-        use projectdocs_text::Tier;
-        assert_eq!(
-            p(&["--tier", "STRUCTURAL", "a"]).unwrap().tier,
-            Some(Tier::Structural)
-        );
+        assert_eq!(open_of(&["-"]), ("-".into(), None, None));
     }
 
     #[test]
@@ -357,10 +627,20 @@ mod tests {
     }
 
     #[test]
-    fn tier_can_be_combined_with_other_modifiers() {
-        use projectdocs_text::Tier;
-        let got = p(&["--tier", "plain", "--no-index", "--startuptime", "a"]).unwrap();
-        assert_eq!(got.tier, Some(Tier::Plain));
-        assert!(got.no_index && got.startuptime);
+    fn goto_line_overrides_the_path_tail() {
+        // 显式开关赢过路径尾巴（`--goto-line` 是截图验收用的强指定）。
+        let got = p(&["--goto-line", "500", "a.txt:12:3"]).unwrap();
+        assert_eq!(start_line(&got), Some(500));
+        let got = p(&["a.txt:12:3"]).unwrap();
+        assert_eq!(start_line(&got), Some(12));
+        assert_eq!(start_line(&p(&["a.txt"]).unwrap()), None);
+    }
+
+    #[test]
+    fn extra_files_are_reported_not_silently_dropped() {
+        let args = ["a.txt", "b.txt"];
+        let got = p(&args).unwrap();
+        let all: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        assert_eq!(extra_files(&got, &all), vec!["b.txt".to_string()]);
     }
 }

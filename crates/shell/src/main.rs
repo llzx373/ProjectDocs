@@ -1,13 +1,10 @@
 //! ProjectDocs 命令入口。
 //!
-//! # 本阶段的范围（R2）
+//! # 本阶段的范围（R8 收尾）
 //!
-//! **真的弹出一个窗口**，并且**第一帧在 T1 预算内**（进程创建 → 首帧提交 ≤ 60 ms；
-//! 本机地板 48 ms）。启动顺序、T1 打点、两种分层顺序的对比都在 [`app`] 里。
-//!
-//! R1 的那句不可妥协的断言仍然成立，而且现在有了肉眼可见的证据：
-//!
-//! > **打开一个文件的时间与文件大小无关。**
+//! **只读浏览**：真的弹出窗口、真的能滚动/跳转、能打开 1 GiB 与单行 100 MB 的文件。
+//! R8 把 SPEC §9.2 的命令行接口补齐（`文件:行:列` / `--wait` / `--json` / `--diff`
+//! 的明确报错），并把 R1–R7 的数字汇编成 `research/phase-1/RESULTS.md`。
 //!
 //! # 启动路径纪律（SPEC §7.1 / 调研报告 T1）
 //!
@@ -17,14 +14,18 @@
 //! - **不引 clap**：其构建器与解析表都发生在启动路径上。
 //! - **不在启动路径枚举字体 / 显示器 / 读注册表主题**（SPEC §7.1）。
 //!
-//! # 退出码
+//! # 退出码（`--help` 里那张表就是这张表）
 //!
 //! | 码 | 含义 |
 //! |---|---|
 //! | 0 | 正常（含 `--help` / `--version` / 关窗退出） |
 //! | 1 | 打开失败（不存在、是目录、打开后被改动……） |
-//! | 2 | 参数错误（未知选项） |
-//! | 3 | 窗口创建失败（平台层错误） |
+//! | 2 | 参数错误（未知选项、缺取值、`--diff` 操作数个数不对） |
+//! | 3 | 未实现的功能（本阶段只有 `--diff`） |
+//! | 4 | 窗口创建失败（平台层错误） |
+//!
+//! **`--json` 时退出码不变** —— JSON 是输出版式，不是另一套语义。脚本可以既读
+//! `exit_code` 字段又看进程退出码，两者永远一致（[`report::RunMetrics::exit_code`]）。
 
 use std::process::ExitCode;
 use std::time::Instant;
@@ -37,18 +38,15 @@ mod cli;
 mod dirty;
 mod index_worker;
 mod open;
+mod report;
 mod scroll;
 mod target;
 mod view;
 
-use args::Action;
+use args::{Action, ParsedArgs};
 
-/// 参数错误退出码（与常见 CLI 约定一致：2 = 用法错误）。
-const EXIT_USAGE: u8 = 2;
-/// 运行期失败退出码（打开失败）。
-const EXIT_FAILURE: u8 = 1;
-/// 窗口创建失败（平台不可用 / Win32 调用失败）。
-const EXIT_NO_WINDOW: u8 = 3;
+/// 版本号（与 `[workspace.package] version` 同源）。
+const VERSION: &str = cli::VERSION;
 
 fn main() -> ExitCode {
     // 必须是 main 的第一条语句：这之前的耗时属于加载器，本记录器测不到。
@@ -60,72 +58,151 @@ fn main() -> ExitCode {
     let parsed = match args::parse(std::env::args_os().skip(1)) {
         Ok(p) => p,
         Err(e) => {
-            // 参数错误也走 trace，这样 --startuptime 能解释「为什么慢」。
-            eprintln!("editor: {e}");
-            eprintln!("用 `editor --help` 查看用法。");
-            return ExitCode::from(EXIT_USAGE);
+            // 参数错误也走 trace，这样 `--startuptime` 能解释「为什么慢」。
+            // `--json` 是否生效取决于解析是否失败到了哪一步 —— 这里保守地看 argv 里
+            // 有没有 `--json`：参数错误时状态栏/窗口都不存在，只能这样判。
+            let json = std::env::args_os().any(|a| a.to_string_lossy() == "--json");
+            if json {
+                println!("{}", cli::usage_error(&e.to_string(), true));
+            } else {
+                eprintln!("{}", cli::usage_error(&e.to_string(), false));
+            }
+            if json {
+                // JSON 模式下也把 trace 一行输出（`--startuptime` 的 JSON 形式）。
+                if std::env::args_os().any(|a| a.to_string_lossy().starts_with("--startuptime")) {
+                    let m = report::RunMetrics {
+                        error: Some(e.to_string()),
+                        index: "disabled",
+                        ..Default::default()
+                    };
+                    let mut j = report::json_line(&m);
+                    // `exit_code` 要如实报 2 而不是 1（那是「打开失败」的码）。
+                    j = j.replace("\"exit_code\":1", "\"exit_code\":2");
+                    println!("{j}");
+                }
+            }
+            return ExitCode::from(cli::EXIT_USAGE);
         }
     };
     trace.mark("args_parsed");
 
-    let mut code = ExitCode::SUCCESS;
     match &parsed.action {
         Action::Help => {
             cli::print_help();
             trace.mark("help_printed");
+            report_trace(&parsed, &trace);
+            ExitCode::from(cli::EXIT_OK)
         }
         Action::Version => {
-            cli::print_version();
-            trace.mark("version_printed");
-        }
-        Action::Ignored(values) => {
-            // 窗口路径自己负责「首帧提交后」打印报告（`--startuptime` 在窗口模式下
-            // 的含义是「首帧提交后报一次」，而不是「进程退出前报」）。
-            code = run(values, &parsed, &mut trace);
-            if !parsed.startuptime && code == ExitCode::SUCCESS {
-                return code;
+            if parsed.json {
+                println!("{}", cli::print_version_json());
+            } else {
+                cli::print_version();
             }
-            return code;
+            trace.mark("version_printed");
+            report_trace(&parsed, &trace);
+            ExitCode::from(cli::EXIT_OK)
         }
+        Action::Diff { a, b } => {
+            // SPEC §9.2 的 `--diff` 属阶段三。**明确报错并给退出码 3**，
+            // 而不是像 R0–R7 那样「接受并忽略」—— 后者会让脚本以为对比跑过了。
+            if parsed.json {
+                println!("{}", cli::diff_unimplemented_json(a, b));
+            } else {
+                cli::report_diff_unimplemented(a, b);
+            }
+            trace.mark("diff_unimplemented");
+            report_trace(&parsed, &trace);
+            ExitCode::from(cli::EXIT_UNSUPPORTED)
+        }
+        Action::NoFile => {
+            // 没有文件参数：报用法（双击运行的用户），退出 0。
+            if parsed.json {
+                println!("{}", cli::no_file_json());
+            } else {
+                cli::report_no_file();
+            }
+            trace.mark("no_file");
+            report_trace(&parsed, &trace);
+            ExitCode::from(cli::EXIT_OK)
+        }
+        Action::Open { path, .. } => run(path, &parsed, &mut trace),
     }
-
-    // 写 stderr：报告是诊断信息，不能污染 `--version` 的 stdout（脚本要解析它）。
-    if parsed.startuptime {
-        trace.mark("exit");
-        eprint!("{}", trace.report());
-    }
-
-    code
 }
 
-/// 打开参数里给出的文件并显示窗口。返回进程退出码。
-fn run(values: &[String], parsed: &args::ParsedArgs, trace: &mut StartupTrace) -> ExitCode {
-    // 只取第一个非选项参数作为文件目标。多文件/分屏是 R7 的事。
-    let Some(raw) = values.iter().find(|v| !v.starts_with('-')) else {
-        // 没有文件参数：报用法（双击运行的用户），退出 0。
-        cli::report_no_file();
-        trace.mark("no_file");
-        if parsed.startuptime {
-            trace.mark("exit");
-            eprint!("{}", trace.report());
-        }
-        return ExitCode::SUCCESS;
-    };
-
-    let t = target::split(raw);
-
-    // 第一个文件之外的其它位置参数：本阶段忽略（`--diff`/分屏属于 R7）。
-    let extras: Vec<String> = values
-        .iter()
-        .filter(|v| !v.starts_with('-') && v.as_str() != t.path)
-        .cloned()
-        .collect();
-    if !extras.is_empty() {
-        cli::report_ignored(&extras);
+/// `--startuptime` 的短路径（没有窗口）输出。
+///
+/// 窗口路径自己负责「首帧提交后」报一次（见 `run`），因为那里的 T1 才有意义。
+fn report_trace(parsed: &ParsedArgs, trace: &StartupTrace) {
+    if !parsed.startuptime {
+        return;
     }
+    if parsed.json {
+        // JSON：一行 `trace` 数组是不够「机器可读」的，所以把各阶段拆成
+        // `marks` 对象（名字 → elapsed µs）。名字是跨工具契约（见 app.rs 的常量）。
+        println!("{}", trace_json(trace));
+    } else {
+        eprint!("{}", trace.report());
+    }
+}
 
-    let title = format!("ProjectDocs — {}", t.path);
+/// 把 trace 渲染成一行 JSON（短路径用；窗口路径把它并进主 JSON 行）。
+pub fn trace_json(trace: &StartupTrace) -> String {
+    let report = trace.report();
+    let mut out = String::with_capacity(report.len() * 2 + 64);
+    out.push_str("{\"probe\":\"startuptime\",\"marks\":{");
+    let mut first = true;
+    for line in report.lines() {
+        let mut it = line.split_whitespace();
+        let (Some(name), Some(elapsed)) = (it.next(), it.next()) else {
+            continue;
+        };
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        out.push('"');
+        out.push_str(&report::escape(name));
+        out.push_str("\":");
+        out.push_str(elapsed);
+    }
+    out.push_str("},\"total_us\":");
+    out.push_str(&trace.elapsed_us().to_string());
+    out.push('}');
+    out
+}
+
+/// 打开文件并显示窗口。返回进程退出码。
+fn run(path: &str, parsed: &ParsedArgs, trace: &mut StartupTrace) -> ExitCode {
+    // `文件:行` 与隐藏的 `--goto-line` 都收敛到 1 基行号，再由下面统一走
+    // `ScrollRequest::ToLine`（= `Ctrl+G` 的同一条路径）。
+    let start_line = args::start_line(parsed);
+
+    let mut metrics = report::RunMetrics {
+        path: path.to_string(),
+        ..Default::default()
+    };
+    // `--json` 时诊断写 stdout；否则写 stderr（人读）。这个选择只影响「输出到哪」，
+    // 不影响任何测量 —— 两种模式下 trace 打点的位置完全相同。
+    let json = parsed.report_stream() == args::ReportStream::StdoutJson;
+
+    let title = format!("ProjectDocs — {path}");
     let layer = app::Layer::from_env();
+
+    // `editor a.txt b.txt`：多文件/分屏属于后续阶段。**不静默吞掉** —— 打一行提示，
+    // 同时仍然打开第一个（宽松调用不该直接失败）。JSON 模式下提示走 stderr，
+    // 保证 stdout 只有那一行 JSON。
+    let all: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    let extras = args::extra_files(parsed, &all);
+    if !extras.is_empty() {
+        eprintln!(
+            "editor {VERSION}：只接受一个文件，其余已忽略：{}（多文件/分屏属于后续阶段）",
+            extras.join(" ")
+        );
+    }
 
     match app::run_window(
         &title,
@@ -133,57 +210,82 @@ fn run(values: &[String], parsed: &args::ParsedArgs, trace: &mut StartupTrace) -
         parsed.readonly,
         !parsed.no_index,
         parsed.tier,
-        t.path,
+        path,
         trace,
     ) {
         Ok(run) => {
-            // `--startuptime`：在首帧提交**之后**写到 stderr，然后继续进消息循环。
-            // 这是 R2 对 `--startuptime` 的新语义 —— 它不是退出前的总结，
-            // 而是「T1 到了多少」的那一次读数。
-            if parsed.startuptime {
-                eprint!("{}", startup_report(&run, trace));
+            let mut run = run;
+            metrics.open = open_metrics(&run, trace);
+            metrics.timeline = Some(report::Timeline {
+                window_shown_us: trace.us_at(app::TRACE_WINDOW_SHOWN).unwrap_or(0),
+                first_paint_us: trace.us_at(app::TRACE_FIRST_PAINT).unwrap_or(0),
+                t1_us: trace
+                    .us_at(app::TRACE_FIRST_FRAME_COMMITTED)
+                    .unwrap_or_default(),
+                committed: run.committed,
+                layer: run.layer.name(),
+                painted: run.painted,
+            });
+            metrics.index = index_state_name(&run);
+            metrics.error = run.opened.error.clone();
+
+            // ── R8：`文件:行:列` 真的跳过去 ─────────────────────────────
+            //
+            // 走 `ScrollRequest::ToLine` —— 与用户在窗口里按 `Ctrl+G` 输入行号回车
+            // **完全同一条路径**。所以「命令行能定位」与「键盘能定位」不可能一个成立
+            // 一个不成立。
+            //
+            // 顺序：`--goto-end` 先（它是绝对要求），再用行号覆盖 —— 与 R5 的隐藏选项
+            // 语义保持一致。`--quit-after-first-frame` 时不跳（基准只要 T1）。
+            if !parsed.quit_after_first_frame {
+                if parsed.goto_end {
+                    app::apply_scroll(run.hwnd, &mut run, scroll::ScrollRequest::ToEnd);
+                    projectdocs_platform::repaint_now(run.hwnd);
+                }
+                if let Some(line) = start_line {
+                    app::apply_scroll(
+                        run.hwnd,
+                        &mut run,
+                        scroll::ScrollRequest::ToLine(line.saturating_sub(1)),
+                    );
+                    // 同步走一遍 `WM_PAINT`：截图脚本/外部工具等的是「窗口已画出目标行」，
+                    // 而不是「消息队列里排着一个 WM_PAINT」。
+                    projectdocs_platform::repaint_now(run.hwnd);
+                    // 报「真的落到了哪一行」（1 基）。索引不可用时它是估算值，
+                    // 但那也正是用户看到的那一行 —— 报视口的事实，不报请求值。
+                    metrics.located_line = Some(app::viewport_top_line(&run).saturating_add(1));
+                }
             }
 
             if parsed.quit_after_first_frame {
                 // 基准用：提交首帧就退，进程退出即一次完整样本。
-                // 退出码仍然如实反映「首帧到底画没画」，以及「文件到底打开没有」——
-                // 基准据此统计 painted/failed，而不是自己猜 stderr 里有没有某个字符串。
+                // 退出码仍然如实反映「首帧到底画没画」，以及「文件到底打开没有」。
                 trace.mark("quit_after_first_frame");
-                if run.opened.error.is_some() {
-                    return ExitCode::from(EXIT_FAILURE);
-                }
-                if !run.painted {
-                    eprintln!("editor: 首帧未绘制成功（draw_frame 失败或状态栏为空）");
-                    return ExitCode::from(EXIT_FAILURE);
-                }
-                return ExitCode::SUCCESS;
+                metrics.error = if run.opened.error.is_some() {
+                    Some(run.opened.error.clone().unwrap_or_default())
+                } else if !run.painted {
+                    Some("首帧未绘制成功（draw_frame 失败或状态栏为空）".into())
+                } else {
+                    None
+                };
+                emit(&metrics, parsed, trace, &run);
+                return ExitCode::from(metrics.exit_code());
             }
 
             // ── ⑧ 消息循环（SPEC §4「窗口与事件循环」）──────────────────
             //
             // R4：索引在后台跑。主线程在**消息循环的空闲点**检查它是否完成 ——
             // 不轮询、不 sleep、不阻塞：`GetMessageW` 在等待输入时也让出 CPU。
-            // 完成时把行数回填状态栏，并且**只重绘状态栏那一条矩形**。
-            let mut run = run;
-
-            // ── R5：`--goto-line N` = 打开后立刻按 Ctrl+G 输入 N 再回车 ────
             //
-            // 走的是与键盘**完全相同**的路径（`ScrollRequest::ToLine`），所以用它
-            // 截出来的图能证明 `Ctrl+G` 可用；而「启动时直接把 top_line 设成 N」那种
-            // 做法是另一条路径，截出来的图什么也证明不了。
-            if parsed.goto_end {
-                app::apply_scroll(run.hwnd, &mut run, scroll::ScrollRequest::ToEnd);
-                projectdocs_platform::repaint_now(run.hwnd);
-            }
-            if let Some(line) = parsed.goto_line {
-                app::apply_scroll(
-                    run.hwnd,
-                    &mut run,
-                    scroll::ScrollRequest::ToLine(line.saturating_sub(1)),
-                );
-                // 同步走一遍 `WM_PAINT`：截图脚本等的是「窗口已画出目标行」，
-                // 而不是「消息队列里排着一个 WM_PAINT」。
-                projectdocs_platform::repaint_now(run.hwnd);
+            // R8：诊断输出（人读报告 / 一行 JSON）在**首帧提交之后**发一次，
+            // 然后才进循环。`--wait` 与否都不改变「什么时候报」，只改变「什么时候退出」。
+            // 这样 `--json --wait` 也能被调用方在窗口还开着的时候就读到那份 JSON；
+            // 而 `--json` 一定是 stdout（脚本消费），`--startuptime` 的 `marks` 一并带上。
+            if parsed.json {
+                report::emit_before_loop(&metrics, parsed.startuptime, &marks_json(trace));
+            } else if parsed.startuptime {
+                eprint!("{}", startup_report(&run, trace));
+                eprint!("{}", report::human_open(&metrics));
             }
 
             let code = projectdocs_platform::MessageLoop::run_with_pump(|_msg| {
@@ -204,24 +306,118 @@ fn run(values: &[String], parsed: &args::ParsedArgs, trace: &mut StartupTrace) -
                 }
             });
             trace.mark("message_loop_exit");
+
+            // ── R8：`--wait` 的真实含义 ────────────────────────────────
+            //
+            // 到这一行时消息循环**已经退出**，也就是窗口已经关闭（`WM_DESTROY`
+            // → `PostQuitMessage`）。所以「阻塞到窗口关闭」这件事不需要任何额外的
+            // 等待逻辑 —— 默认行为就是它。`--wait` 的差别只在于**语义声明**：
+            //   · 不带 `--wait`：退出是「程序跑完了」；
+            //   · 带 `--wait`：退出是「用户看完了」，调用方据此安排下一步。
+            // 两者行为相同，但只有后者是**契约**。这一点如实写在 --help 里。
+            metrics.error = run.opened.error.clone();
+            metrics.located_line = metrics
+                .located_line
+                .or_else(|| Some(app::viewport_top_line(&run).saturating_add(1)));
+            emit(&metrics, parsed, trace, &run);
+
             // 打开失败时窗口仍然显示（把原因写在正文区），但**退出码必须如实反映失败** ——
             // 否则脚本里 `editor 不存在的文件 && echo ok` 会骗人（SPEC §9.2 的退出码契约）。
-            if run.opened.error.is_some() {
-                return ExitCode::from(EXIT_FAILURE);
+            let observed = metrics.exit_code();
+            if observed != cli::EXIT_OK {
+                return ExitCode::from(observed);
             }
             ExitCode::from(u8::try_from(code).unwrap_or(0))
         }
         Err(e) => {
-            eprintln!("editor: {e}");
-            eprintln!("  请检查路径是否存在、是否有读取权限。");
-            ExitCode::from(EXIT_NO_WINDOW)
+            // 窗口创建失败：环境问题，退出码 4（与「打开失败」区分开 ——
+            // 前者换台机器/换个会话就能好，后者要改路径）。
+            let msg = format!("{e}\n  请检查路径是否存在、是否有读取权限。");
+            metrics.error = Some(msg.clone());
+            metrics.index = "disabled";
+            if json {
+                println!("{}", report::json_line(&metrics));
+            } else {
+                eprintln!("editor: {msg}");
+            }
+            ExitCode::from(cli::EXIT_NO_WINDOW)
         }
     }
 }
 
-/// `--startuptime` 在窗口路径上的报告：trace 明细 + 一行结论。
+/// 最终输出一次诊断（短路径与退出前共用）。
+fn emit(
+    metrics: &report::RunMetrics,
+    parsed: &ParsedArgs,
+    trace: &StartupTrace,
+    run: &app::WindowRun,
+) {
+    if parsed.startuptime {
+        if parsed.json {
+            // JSON + startuptime：**一行**里既要主指标也要各阶段（见 --help 的说明）。
+            println!("{}", report::with_marks(metrics, &marks_json(trace)));
+        } else {
+            eprint!("{}", startup_report(run, trace));
+            eprint!("{}", report::human_open(metrics));
+        }
+    } else if parsed.json {
+        println!("{}", report::json_line(metrics));
+    } else {
+        eprint!("{}", report::human_open(metrics));
+    }
+}
+
+/// 各阶段标记的 JSON 片段（`"marks":{…},"total_us":N`，不带外层花括号）。
+pub fn marks_json(trace: &StartupTrace) -> String {
+    let full = trace_json(trace);
+    let inner = full
+        .strip_prefix("{\"probe\":\"startuptime\",")
+        .and_then(|s| s.strip_suffix('}'))
+        .unwrap_or("");
+    inner.to_string()
+}
+
+/// 窗口路径上「打开」那一段的全部测量值。
+fn open_metrics(run: &app::WindowRun, trace: &StartupTrace) -> report::OpenMetrics {
+    use projectdocs_core::{TRACE_DOC_READY, TRACE_FIRST_SCREEN_SCAN, TRACE_MAP_OPEN};
+    let o = &run.opened;
+    let conf = o.conformance.as_ref();
+    report::OpenMetrics {
+        file_bytes: o.report.file_bytes,
+        map_us: trace.us_at(TRACE_MAP_OPEN).unwrap_or(0),
+        first_screen_scan_us: trace
+            .delta_us_between(TRACE_DOC_READY, TRACE_FIRST_SCREEN_SCAN)
+            .unwrap_or(0),
+        conformance_us: trace
+            .delta_us_between(TRACE_FIRST_SCREEN_SCAN, app::TRACE_CONFORMANCE)
+            .unwrap_or(0),
+        layout_us: o.layout_us,
+        total_us: trace.us_at(app::TRACE_FIRST_SCREEN_LAYOUT).unwrap_or(0),
+        read_bytes: o.view.bytes_read(),
+        rows: o.view.rows().len(),
+        scanned_lines: o.view.scanned_lines(),
+        tier: o.tier.ascii(),
+        encoding: conf
+            .map(|c| c.encoding.name().to_string())
+            .unwrap_or_default(),
+        eol: conf.map(|c| c.eol.name().to_string()).unwrap_or_default(),
+        language: conf.map(|c| c.lang.name().to_string()).unwrap_or_default(),
+        has_long_line: o.view.long_lines(),
+    }
+}
+
+/// 索引状态在 JSON 里的名字。
+fn index_state_name(run: &app::WindowRun) -> &'static str {
+    match &run.opened.index {
+        app::IndexState::Disabled => "disabled",
+        app::IndexState::Ready(_) => "ready",
+        app::IndexState::Building(_) => "building",
+    }
+}
+
+/// `--startuptime` 在窗口路径上的人读报告：trace 明细 + 一行结论。
 ///
-/// 结论行刻意用与 `open` 基准相同的键名（`t1_us` 等），这样人眼和脚本读的都是同一套名词。
+/// 结论行刻意用与 `open` 基准相同的键名（`T1` 等），这样人眼和脚本读的都是同一套名词。
 fn startup_report(run: &app::WindowRun, trace: &StartupTrace) -> String {
     let mut out = String::with_capacity(1200);
     out.push_str(&trace.report());
@@ -266,14 +462,6 @@ fn startup_report(run: &app::WindowRun, trace: &StartupTrace) -> String {
     out
 }
 
-/// `文件:行:列` 的起始行（转成 0 基）。
-///
-/// R2 不跳转（没有正文渲染），但目标解析已是 CLI 契约的一部分（SPEC §9.2）。
-#[cfg(test)]
-fn initial_position(t: &target::Target<'_>) -> Option<projectdocs_core::LineNo> {
-    t.line.map(|l| l.saturating_sub(1))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -282,16 +470,8 @@ mod tests {
     };
 
     #[test]
-    fn initial_position_is_zero_based() {
-        let t = target::split("a.txt:12:3");
-        assert_eq!(initial_position(&t), Some(11));
-        let t = target::split("a.txt");
-        assert_eq!(initial_position(&t), None);
-    }
-
-    #[test]
     fn open_still_marks_r1_stages() {
-        let dir = std::env::temp_dir().join("projectdocs-r2-shell-main");
+        let dir = std::env::temp_dir().join("projectdocs-r8-shell-main");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(format!("marks-{}.bin", std::process::id()));
         std::fs::write(&path, b"line1\nline2\n").unwrap();
@@ -313,5 +493,40 @@ mod tests {
         assert_eq!(TRACE_DOC_READY, "doc_ready");
         assert_eq!(TRACE_FIRST_SCREEN_SCAN, "first_screen_scan");
         assert_eq!(FIRST_SCREEN_BYTES, 64 * 1024);
+    }
+
+    #[test]
+    fn trace_json_is_one_line_with_named_marks() {
+        let mut t = StartupTrace::new(Instant::now());
+        t.mark("a");
+        t.mark("b");
+        let j = trace_json(&t);
+        assert_eq!(j.lines().count(), 1);
+        assert!(j.contains("\"a\":"), "{j}");
+        assert!(j.contains("\"b\":"), "{j}");
+        assert!(j.contains("\"total_us\":"), "{j}");
+    }
+
+    #[test]
+    fn with_marks_merges_into_one_json_line() {
+        let mut t = StartupTrace::new(Instant::now());
+        t.mark("map_open");
+        let m = report::RunMetrics {
+            path: "a.txt".into(),
+            index: "disabled",
+            ..Default::default()
+        };
+        let j = report::with_marks(&m, &marks_json(&t));
+        assert_eq!(j.lines().count(), 1);
+        assert!(j.starts_with('{') && j.ends_with('}'), "{j}");
+        assert!(j.contains("\"probe\":\"editor\""), "{j}");
+        assert!(j.contains("\"marks\":{"), "{j}");
+        assert!(j.contains("\"map_open\":"), "{j}");
+        // 合并后括号必须配平
+        assert_eq!(
+            j.matches('{').count(),
+            j.matches('}').count(),
+            "括号不配平：{j}"
+        );
     }
 }
