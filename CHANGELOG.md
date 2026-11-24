@@ -6,16 +6,18 @@
 
 ## [未发布]
 
-> ### 阶段二进度（P0–P2）
+> ### 阶段二进度（P0–P3）
 >
-> 阶段二（编辑与高亮）已开工。P0–P2 完成：
+> 阶段二（编辑与高亮）已开工。P0–P3 完成：
 >
 > - **P0**：测试临时目录收归仓库内，修掉 141 个假红；
 > - **P1**：`PieceTree` 从 `Vec` + 前缀和换成平衡树。语义零变化（随机对拍为证）；
 > - **P2**：**数据层能编辑了** —— `AddBuffer` + `EditTransaction` +
->   `Document::insert/delete/replace`。
+>   `Document::insert/delete/replace`；
+> - **P3**：**撤销/重做 + 编辑后的行号** —— 数据层现在能「Ctrl+Z」，
+>   也能在文档变脏之后回答「这个偏移是第几行」。
 >
-> **界面仍然不能编辑**：没有光标、没有按键路径、没有保存。那是 P3 起。
+> **界面仍然不能编辑**：没有光标、没有按键路径、没有保存。那是 P4 起。
 
 > ### 这个项目现在能干什么 / 不能干什么（R0–R8 一句话结论）
 >
@@ -27,13 +29,55 @@
 > `--startuptime` 各阶段耗时。**只读浏览**已有完整验收（见
 > [research/phase-1/RESULTS.md](research/phase-1/RESULTS.md)）。
 >
-> **不能**：**在界面上编辑**（数据层已能改，但还没有光标/按键/保存）—— P3 起；
+> **不能**：**在界面上编辑**（数据层已能改、能撤销，但还没有光标/按键/保存）—— P4 起；
 > **语法高亮**（`Tier` 与 `is_long` 已就位，着色引擎未写）—— 阶段二；
 > **搜索/替换** —— 阶段二；**`--diff` 差异对比** —— 阶段三，现在明确报错退出 3；
 > **Markdown 预览 / 大纲 / 折叠**、**文件树 / 快速打开 / 项目搜索**、**多光标** —— 阶段三；
 > **实时重载**（FR-1.8）与**落盘模式真正的落盘**（FR-1.7 只做了检测与状态栏标记）。
 
 ### 新增
+
+- **P3：撤销/重做 + 编辑后的行号（SPEC FR-2.2 / §5.2）**
+  - **新模块 `crates/core/src/undo.rs`**：`UndoStack` / `UndoEntry` / `RemovedSpan` /
+    `CoalesceScope`。**一个撤销单元 = 一个已提交的事务** —— 不引入第二套分组逻辑，
+    压栈点是 `Document::end_edit`。
+  - **逆操作的表示**：`Insert` 的逆是 `Delete`；`Delete` 的逆是「把那几个字节原样插回」。
+    实现上**在提交事务时把被删区间拷进 `AddBuffer`**（`EditOp::Insert` 只能引用修改缓冲，
+    而被删的字节可能来自 mmap）。代价是「一次删除 = 一份同量级副本」，换来的是
+    「撤销不需要知道来源」。零拷贝的一半留给了「整段都来自 `Add`」的情形。
+    **被否决的方案**：只记 `(at, len)`（跨片段时说不清从哪取回）、推迟到撤销时再取
+    （那时字节已经被删掉了）。三种方案与它们的具体失败方式写在模块文档里。
+  - **逆操作的偏移就是 `at` 本身**（不需要换算）。这一条我错了四次：`at-suffix`、
+    `at+suffix`、墓碑模型……真正的错在**快照取的位置**（要按「ops[0..i] 都已应用」的
+    状态取），而不是偏移要换算。现在的实现在内存里正序重放一遍取快照、逆序走一遍验结果，
+    并由 `debug_assert_eq!(cur, base)` 当场抓住任何偏差。
+  - **撤销/重做都走同一条 `apply_ops` 事务路径**（一个单元 = 一次树操作），不逐条改树。
+  - **分组是显式的**：`Document::coalesce_next(scope)` + `break_undo_batch()`。
+    合并键 = `(编辑类别, 输入批次号)`，所以「按住键敲 5000 个字」（途中
+    `MAX_OPS_PER_TXN` 自动提交过一次）是**一个**撤销单元 —— 这是把
+    `auto_commits_from_a_held_key_stay_one_undo_unit` 钉住的规则。
+  - **保存点**：`Document::mark_saved()` 记下撤销栈位置，`is_dirty()` 变成
+    「当前位置 ≠ 保存点」。于是「敲一个字再撤销掉」会自动变回干净，
+    而不需要一个只会置真的标志。
+  - **只读文档的 undo/redo 明确报错**（`Unsupported`），不是静默 no-op。
+  - **`UndoEntry::range()` 给出这次撤销涉及的区间**，P4 拿它把光标放回去。
+  - **`PieceTree` 新增 `line_of_offset` / `offset_of_line`**（用 `sub_bytes` /
+    `sub_lines` 下降）+ `PieceSource` trait（「数一片 / 取一片字节」的通道）+
+    行数缓存回填 `mark_lines`。**未编辑文档上的结果与 `LineIndex` 逐偏移对拍**
+    （`line_of_offset_matches_index_on_a_clean_document`）。
+  - **`Document` 新增** `undo` / `redo` / `can_undo` / `can_redo` / `undo_depth` /
+    `redo_depth` / `undo_memory_bytes` / `coalesce_next` / `break_undo_batch` /
+    `mark_saved` / `line_of_offset` / `offset_of_line` / `total_lines` /
+    `line_query_reads` / `tree_lines_known`。
+  - **`PieceRef` 多了一个 `lines` 字段**（是否已数过）。R1 定的「三字段」因此变成四个：
+    「编辑后的行号」只能靠片段树自己数，而**数一片就要读它的字节**，调用方必须先知道
+    这一片要不要读。现有调用点都按字段名访问，**一行都没改**。
+  - **`EditOp` 加了 `Copy`**（三个标量字段）—— 撤销栈要反复按值搬运它们。
+  - **如实记录的代价**：每次提交事务要读一遍**整页内容**（`transaction_base_bytes`），
+    因为逆操作要在内存里重放。小文件是几微秒；**大文件上的一次编辑是一次全量读**。
+    这是 P3 已知的短板，见 [phase-2/RESULTS.md §4](research/phase-2/RESULTS.md)。
+  - **`total_lines()` 的口径**：行尾数 +（末尾不是行尾时 1）。空文档 0 行 ——
+    与 `LineIndex::total_lines()` 和 `for_each_line` 三方对拍。
 
 - **P2：数据层编辑 —— `AddBuffer` + 编辑事务 + `Document::insert/delete/replace`**
   - **新模块 `crates/core/src/addbuf.rs`**：`AddBuffer` —— 追加式修改缓冲（SPEC §5.1）。

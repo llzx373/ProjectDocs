@@ -155,6 +155,19 @@ pub struct PieceRef {
     pub offset: ByteOffset,
     /// 长度。
     pub len: u32,
+    /// 这一片的行尾数（[`LINE_COUNT_UNKNOWN`] = 还没数过）。
+    ///
+    /// # 为什么 R1 定下的「片段描述只有三个字段」多了第四个
+    ///
+    /// P3 之后「编辑后的行号」只能靠片段树自己数（全量索引在文档变脏时明确拒绝，
+    /// 见 [`crate::index::IndexBuild::build`]）。而**数一片就要读它的字节**，所以调用方
+    /// 必须先知道「这一片还要不要读」—— 否则「查一个偏移的行号」会退化成「把途中
+    /// 所有片段都读一遍」，那正是「打开/查询与文件大小无关」要消灭的东西。
+    ///
+    /// 加字段而不是加一个平行查询函数：`chunks` 的每个调用点拿到的就是 `PieceRef`，
+    /// 再回去问树「这一片数过没有」要再下降一次、且中间可能被别的编辑改掉。
+    /// 现有调用点（`document.rs` / `index.rs`）都用字段名访问，**没有一行需要改**。
+    pub lines: u64,
 }
 
 impl PieceRef {
@@ -321,6 +334,221 @@ impl PieceTree {
         total_lines(&self.root)
     }
 
+    /// 按字节偏移查行号（0 基），用节点缓存的 `sub_bytes` / `sub_lines` 下降。
+    ///
+    /// # 口径（与 [`crate::index`] 逐字节一致，不许自己发明）
+    ///
+    /// 行号 = `[0, offset)` 内**整条**落下的行尾条数：
+    ///
+    /// - 一条行尾占 `[首字节, 首字节 + 宽度)`（LF=1、CRLF=2、CR=1）；
+    /// - 它属于本范围的条件是 `首字节 + 宽度 <= offset`。
+    ///
+    /// 于是「光标停在 CRLF 中间」（`offset` 指着那个 `\n`）仍算**上一行** ——
+    /// 这正是 `index::count_eols_in` 的口径，两侧同一个判据
+    /// （单测 `line_of_offset_matches_index_on_a_clean_document` 对拍）。
+    ///
+    /// # 复杂度
+    ///
+    /// `O(log k)` 下降 + **至多一片**内扫描（命中那一片的行尾数未知时才扫它，
+    /// 而且只扫到 `offset` 就停）。扫描范围与文档长度无关。
+    ///
+    /// # resolver：谁负责读一片
+    ///
+    /// [`PieceSource`] 是「从片段取字节」的通道：`count(&Piece)` 数一整片的行尾，
+    /// `bytes(&Piece)` 借出一整片。为什么不在本模块里直接读：`Original` 片段要走 mmap
+    /// （那是 `Document` 与 `SegmentedMap` 的事），`Add` 片段要走修改缓冲 ——
+    /// 树不持有任何字节来源。把这件事留给调用方，本模块就仍然是一个
+    /// 「纯结构 + 缓存」的模块；测试可以塞一个直接数 `&[u8]` 的实现，不必造文件。
+    ///
+    /// 任何一步返回 `None` 表示「这一片读不出来」（I/O 失败）。那时**不猜**：
+    /// 整条查询返回 `None`。行号偏一行就是静默的几十万行错误（R5 踩过），
+    /// 宁可让调用方显示 `≈`。
+    ///
+    /// # 缓存回填
+    ///
+    /// 数出来的行数**写回片段**（`Piece::lines`），然后刷新汇总缓存 ——
+    /// `sub_lines` 的定义是「左子树的行尾数」，被回填的那片若是某个祖先的左子树的一部分，
+    /// 那个祖先的缓存就过期了。**不回填等于每次查询都重扫同一片**；回填了不刷新
+    /// 就等于缓存说谎（`check_invariants` 会当场抓到）。
+    ///
+    /// 回填只有一条路径（[`PieceTree::count_lines_of`]），所以不存在「某次查询忘了刷新」。
+    pub fn line_of_offset<S: PieceSource + ?Sized>(
+        &mut self,
+        offset: ByteOffset,
+        src: &mut S,
+    ) -> Option<u64> {
+        let offset = offset.min(self.total_bytes());
+        // ── ⓪ 先把**所有**未知行数的片段数出来 ──────────────────────────────
+        //
+        // # 为什么不能「边下降边数、未知就当 0」
+        //
+        // 下降路径上会**跳过**一些子树（`lines += node.sub_lines` 一次加一整棵）。
+        // 那些子树里若有未知片段，`sub_lines` 里它们是 0 —— 于是答案偏小，而且
+        // **偏多少取决于树形**，不是固定的差。最省事、也最不易错的做法是先把未知的
+        // 都补上：一次中序遍历 + 每片数一次（并回填），之后全程只读。
+        //
+        // 成本：第一次查询要扫一遍未知片段（打开后就是「整份文档」—— 那正是
+        // 「打开不数行」的代价，与 `IndexBuild` 的全文扫描是同一笔账）；此后缓存
+        // 全暖，查询是纯 `O(log k)`。**编辑不会让已数过的片段变未知吗？** 会：
+        // 切开的残段必然是未知（切点可能落在行尾中间），所以一次编辑之后有一两片要补，
+        // 而同一次编辑影响到的片段数是 O(1) 量级。
+        self.ensure_all_lines(src)?;
+        // ── ① 纯下降（此后没有任何 `&mut`，可以放心借用）───────────────────
+        let mut lines = 0u64;
+        let mut cur = self.root.as_deref();
+        let mut remaining = offset;
+        loop {
+            let Some(node) = cur else {
+                // `offset == total`：走到最右端，沿途的行尾已经全部加上。
+                return Some(lines);
+            };
+            if remaining < node.sub_bytes {
+                cur = node.left.as_deref();
+                continue;
+            }
+            lines += node.sub_lines;
+            remaining -= node.sub_bytes;
+            let plen = u64::from(node.piece.len);
+            if remaining < plen {
+                // 命中：`remaining` 是片段内偏移。
+                if remaining == 0 {
+                    return Some(lines);
+                }
+                if remaining == plen {
+                    return Some(lines + node.piece.countable_lines());
+                }
+                // 片内扫描：只读 `[0, remaining)` 那一段 —— **不读整片**。
+                //
+                // 这一条是「不读全文」的落地：整片可能很大（单片上限 4 GiB），
+                // 而查一个偏移只需读到它为止。`bytes_upto` 让调用方自己决定只给
+                // 前 `remaining` 个字节（`Document` 那边就是按这个长度读的）。
+                let bytes = src.bytes_upto(&node.piece, remaining)?;
+                return Some(lines + count_eols_prefix(&bytes, remaining));
+            }
+            remaining -= plen;
+            lines += node.piece.countable_lines();
+            cur = node.right.as_deref();
+        }
+    }
+
+    /// 把树上还未知行数的片段全部数出来并回填。已全部已知时是一个 O(1) 判断。
+    ///
+    /// 遍历顺序不影响结果（每片独立），但中序让「连续几片都要数」时的读取偏移
+    /// 单调递增 —— 对 mmap 与 page cache 都友好。
+    fn ensure_all_lines<S: PieceSource + ?Sized>(&mut self, src: &mut S) -> Option<()> {
+        if self.lines_known() {
+            return Some(());
+        }
+        let unknown: Vec<Piece> = self
+            .all_pieces_full()
+            .filter(|p| !p.lines_known())
+            .collect();
+        for piece in unknown {
+            let n = src.count(&piece)?;
+            self.store_lines(piece, n);
+        }
+        // 写回之后必须整体刷新：上面每次 `store_lines` 已经刷过一遍，这里再确认一次
+        // 只是为了让「本函数返回后缓存一定正确」成为本函数的**契约**，而不是
+        // 依赖 `store_lines` 的实现细节。
+        refresh_all(&mut self.root);
+        Some(())
+    }
+
+    /// 把一片的行数写回树，并刷新受影响的汇总。返回是否写到了。
+    ///
+    /// 「刷新汇总」是必需的：`sub_lines` 定义是「左子树的行尾数」，被写回的那片
+    /// 若是某个祖先的左子树的一部分，那个祖先就过期了。`check_invariants` 会当场抓到
+    /// 漏刷的情形（`cached_line_counts_survive_untouched_pieces` 之后调它）。
+    fn store_lines(&mut self, piece: Piece, lines: u64) -> bool {
+        let hit = match find_by_source(&mut self.root, piece) {
+            Some(node) => {
+                node.piece.lines = lines;
+                true
+            }
+            None => false,
+        };
+        if hit {
+            refresh_all(&mut self.root);
+        }
+        hit
+    }
+
+    /// 把某一片的行数**显式**写回（`Document` 在索引建好之后批量回填用）。
+    ///
+    /// 返回是否真的写到了（`false` = 树上已经没有那一片了）。
+    /// 写回之后若整棵树的行数都已知，[`lines_known`](Self::lines_known) 就变 `true`。
+    pub fn mark_lines(&mut self, piece: Piece, lines: u64) -> bool {
+        if lines == LINE_COUNT_UNKNOWN {
+            return false;
+        }
+        self.store_lines(piece, lines)
+    }
+
+    /// 按行号查这一行的**行首字节偏移**（0 基）。行号越界返回 `None`。
+    ///
+    /// [`line_of_offset`](Self::line_of_offset) 的逆运算，同一套口径：
+    /// 第 `n` 行 = 「第 `n` 条行尾之后的那个位置」。所以最后一条行尾之后必须
+    /// **真实存在**字节，否则那一行不存在 —— `"a\n"` 只有第 0 行，
+    /// `offset_of_line(1)` 是 `None`（与 `index::offset_of_line` 一致）。
+    ///
+    /// 空文档连第 0 行都没有（`index` 的同名函数也如此：`total_lines() == Some(0)`）。
+    pub fn offset_of_line<S: PieceSource + ?Sized>(
+        &mut self,
+        line: u64,
+        src: &mut S,
+    ) -> Option<ByteOffset> {
+        let total = self.total_bytes();
+        if total == 0 {
+            return None;
+        }
+        // 与 `line_of_offset` 同一条纪律：先把未知行数的片段补齐，之后全程只读下降。
+        self.ensure_all_lines(src)?;
+        // ── ① 找到「第 line 行所在的那一片」以及它在片内的相对偏移 ──────────
+        //
+        // 用**文档偏移**作游标而不是在树上按行数挪：一片可能有 0 条行尾（超长行），
+        // 也可能整片都是行尾。按偏移走能自然处理「目标行首正好在片的边界上」
+        // —— 那时它会落到**下一片**的偏移 0（与 `chunks` 的下降规程完全一致）。
+        let mut want = line;
+        let mut base = 0u64;
+        let mut cur = self.root.as_deref();
+        let mut hit: Option<(Piece, u64, u64)> = None;
+        loop {
+            let Some(node) = cur else {
+                break;
+            };
+            if want < node.sub_lines {
+                cur = node.left.as_deref();
+                continue;
+            }
+            want -= node.sub_lines;
+            base += node.sub_bytes;
+            let piece = node.piece;
+            let in_piece = piece.countable_lines();
+            if want <= in_piece {
+                // 目标行首在这一片里（`want == in_piece` 时是这一片的**末尾**，
+                // 也就是下一片的开头 —— 交给下面的偏移推进处理）。
+                hit = Some((piece, base, want));
+                break;
+            }
+            want -= in_piece;
+            base += u64::from(piece.len);
+            cur = node.right.as_deref();
+        }
+        let (piece, at, rel) = hit?;
+        if rel == 0 {
+            // 目标行首就是这一片的第一个字节。
+            return (at < total).then_some(at);
+        }
+        let bytes = src.bytes(&piece)?;
+        if let Some(off) = nth_line_start(&bytes, rel) {
+            return Some(at + off);
+        }
+        // `rel == in_piece`：整片的行尾都数过了，目标行首在**下一片的开头**。
+        let next_at = at + u64::from(piece.len);
+        // 最后一条行尾之后必须还有字节，否则那一行不存在（`"a\n"` 只有 1 行）。
+        (next_at < total).then_some(next_at)
+    }
+
     /// 读第 `index` 个片段（0 基）。越界返回 `None`。
     ///
     /// 存在的理由：**让测试能验证树的序列语义**（第 i 个片段是什么）。
@@ -338,6 +566,7 @@ impl PieceTree {
                     source: node.piece.source,
                     offset: node.piece.offset,
                     len: node.piece.len,
+                    lines: node.piece.lines,
                 });
             } else {
                 want -= left + 1;
@@ -662,6 +891,7 @@ impl Iterator for AllPieces<'_> {
             source: n.piece.source,
             offset: n.piece.offset,
             len: n.piece.len,
+            lines: n.piece.lines,
         })
     }
 }
@@ -734,6 +964,14 @@ impl Iterator for Chunks<'_> {
             offset: n.piece.offset + local,
             // take ≤ piece.len ≤ u32::MAX，转换安全。
             len: take as u32,
+            // 行数只对**整片**有意义：取了一半的片段无法报出「这一半有几行」
+            // （切点可能落在行尾中间）。报「未知」而不是按比例摊 —— 摊出来的数字
+            // 会被上层当成真值，而它是猜的（见 `Piece::countable_lines` 的注释）。
+            lines: if local == 0 && take == u64::from(n.piece.len) {
+                n.piece.lines
+            } else {
+                LINE_COUNT_UNKNOWN
+            },
         };
         self.pos += take;
         debug_assert!(
@@ -803,6 +1041,190 @@ fn refresh_all(node: &mut Option<Box<Node>>) {
     refresh_all(&mut n.left);
     refresh_all(&mut n.right);
     n.refresh();
+}
+
+// ── 行号查询的辅助 ────────────────────────────────────────────────────────
+
+/// 「从片段取字节」的通道 —— 行号查询唯一需要的外部能力。
+///
+/// # 为什么是一个 trait 而不是两个闭包参数
+///
+/// [`PieceTree::line_of_offset`] 要两件东西：一片的**行尾数**（缓存用）与一片的**字节**
+/// （偏移落在一片中间时做片内扫描）。两者来自同一个地方（mmap 或修改缓冲），
+/// 拆成两个 `FnMut` 参数会让调用方写两份几乎相同的闭包，而且无法共享内部状态
+/// （例如「最近一次读过的片段」）。
+///
+/// 用它还能让单测塞一个**直接数 `&[u8]`** 的实现，于是「行号语义」可以在没有文件、
+/// 没有 `Document` 的情况下逐字节对拍 —— 这是本模块最重要的那条测试的支点。
+pub trait PieceSource {
+    /// 这一片**整片**的行尾数（未知时数一遍）。读不出来返回 `None`。
+    fn count(&mut self, piece: &Piece) -> Option<u64>;
+
+    /// 这一片的全部字节（副本）。读不出来返回 `None`。
+    ///
+    /// 返回 `Vec<u8>` 而不是借用：`Original` 片段的字节在 mmap 窗口里，
+    /// 窗口可能在扫这一片的过程中被换掉（`SegmentedMap::read_at` 收 `&mut self`），
+    /// 借用活不过下一次读取。
+    fn bytes(&mut self, piece: &Piece) -> Option<Vec<u8>>;
+
+    /// 这一片**前 `upto` 个字节**（外加 1 个字节用于裁决末尾的 CRLF，若还有）。
+    ///
+    /// # 为什么必须只读这一段
+    ///
+    /// 片内扫描要知道「片内前 `upto` 字节里有几条行尾」。若为此读**整片**，
+    /// 「查一个偏移的行号」在单片 4 GiB 的文档上就要读 4 GiB —— 那与「读全文」
+    /// 没有区别，正是本项目要消灭的东西。所以传 `upto` 下去，由调用方只读需要的那段。
+    ///
+    /// 多读的 1 字节是为 [`count_eols_prefix`] 服务的：`upto` 恰好落在 CRLF 的 `\r`
+    /// 与 `\n` 之间时，必须看到那个 `\n` 才能判断这条行尾「整条是否落在范围内」。
+    ///
+    /// 默认实现退回 [`bytes`](Self::bytes)（整片）。这只有在小片段上才划算，
+    /// `Document` 自己覆盖它。
+    fn bytes_upto(&mut self, piece: &Piece, upto: u64) -> Option<Vec<u8>> {
+        let _ = upto;
+        self.bytes(piece)
+    }
+}
+
+/// 闭包形式的 [`PieceSource`]：`(数行数, 取字节)`。
+///
+/// 给测试与一次性调用点用 —— 生产路径（`Document`）自己实现那个 trait。
+pub struct FnSource<C, B>
+where
+    C: FnMut(&Piece) -> Option<u64>,
+    B: FnMut(&Piece) -> Option<Vec<u8>>,
+{
+    /// 数一整片的行尾。
+    pub count: C,
+    /// 借出一整片。
+    pub bytes: B,
+}
+
+impl<C, B> PieceSource for FnSource<C, B>
+where
+    C: FnMut(&Piece) -> Option<u64>,
+    B: FnMut(&Piece) -> Option<Vec<u8>>,
+{
+    fn count(&mut self, piece: &Piece) -> Option<u64> {
+        (self.count)(piece)
+    }
+
+    fn bytes(&mut self, piece: &Piece) -> Option<Vec<u8>> {
+        (self.bytes)(piece)
+    }
+
+    fn bytes_upto(&mut self, piece: &Piece, upto: u64) -> Option<Vec<u8>> {
+        let all = (self.bytes)(piece)?;
+        // `upto + 1`：末尾那条 CRLF 的行尾宽度要看 `upto` 之后那一个字节。
+        // 只截到 `upto` 会让 `"a\r\n"` 在 `upto = 2` 时把 `\r` 当成裸 CR 数进去
+        // （正确结果是 0，因为那条 CRLF 整条没有落在 `[0,2)` 内）——
+        // 被 `line_of_offset_matches_the_reference_on_edge_cases` 抓出来。
+        let n = ((upto as usize).saturating_add(1)).min(all.len());
+        Some(all[..n].to_vec())
+    }
+}
+
+/// 按 `(来源, 来源偏移, 长度)` 精确找节点（第二次下降）。
+///
+/// 用「来源 + 偏移 + 长度」而不是文档偏移：调用方手上只有 `Piece`，没有它在文档里的
+/// 位置，而回填正是从 `Piece` 出发的。三字段相同必然唯一（同源同偏移同长的两片不可能
+/// 同时存在 —— 那样它们会被规范化合并）。
+fn find_by_source<'a>(node: &'a mut Option<Box<Node>>, piece: Piece) -> Option<&'a mut Node> {
+    let n = node.as_mut()?;
+    if same_piece(&n.piece, &piece) {
+        return Some(n);
+    }
+    if let Some(hit) = find_by_source(&mut n.left, piece) {
+        return Some(hit);
+    }
+    find_by_source(&mut n.right, piece)
+}
+
+/// 两片是否「同一片」：同源、同偏移、同长度。
+///
+/// 三字段相同必然唯一 —— 同源同偏移同长的两片若同时存在，`normalize_pieces`
+/// 会把它们合并掉（不变量 2），所以这个判据可以当作「精确找回那一片」。
+#[inline]
+fn same_piece(a: &Piece, b: &Piece) -> bool {
+    a.source == b.source && a.offset == b.offset && a.len == b.len
+}
+
+/// 数 `bytes[..limit)` 里**整条**落下的行尾条数（与 `index::count_eols_in` 同口径）。
+///
+/// # 判据（这一条对拍过，不要改）
+///
+/// 一条行尾占 `[首字节, 首字节 + 宽度)`，它属于 `[0, limit)` 的条件是
+/// **`首字节 + 宽度 <= limit`**。宽度取的是**真实宽度**（要看 `limit` 之后那个字节）：
+///
+/// - `limit` 指着 CRLF 里的 `\n`（`limit = 首字节(CR) + 1`）时，这条 CRLF **不算**；
+/// - 同理，`limit` 指着那个 `\r`（`limit = 首字节`）时也不算 —— 它还没开始。
+///
+/// # 这里的第一版是错的（值得记）
+///
+/// 第一版把「`\r` 后面是不是 `\n`」判成 `i + 1 < limit`，也就是**只看范围内**的字节。
+/// 于是 `"aa\nbbb\r\ncc"` 在 `limit = 7`（指着那个 `\n`）时，那个 `\r` 被当成裸 CR
+/// 数了一条，答案 2 —— 而 `index::count_eols_in` 给的是 1。
+///
+/// 正确的读法是：宽度由**真实的后继字节**决定（哪怕它在 `limit` 之外），
+/// 然后才判断「整条是否落在范围内」。`index` 的 `EolCounter` 收尾时
+/// `resolve_against` 多读 1 字节就是这个意思。所以这里也要读 `bytes[limit]`。
+fn count_eols_prefix(bytes: &[u8], limit: u64) -> u64 {
+    let limit = (limit as usize).min(bytes.len());
+    let mut n = 0u64;
+    let mut i = 0usize;
+    while i < limit {
+        let w = match bytes[i] {
+            // 真实宽度：`\r` 后面是不是 `\n` —— 即使在 `limit` 之外也要看。
+            b'\r' if bytes.get(i + 1) == Some(&b'\n') => 2,
+            b'\r' => 1,
+            b'\n' => 1,
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        if i + w > limit {
+            // 这条行尾整条没有落在范围内（CRLF 的后半越界，或 CR 恰好压在边界上）。
+            break;
+        }
+        n += 1;
+        i += w;
+    }
+    n
+}
+
+/// 数**整片**的行尾数（`count_eols_prefix` 的 `limit = len` 特例）。
+///
+/// 单独一个函数是因为它比带 `limit` 的版本少一次边界判断，而它跑在
+/// 「第一次访问某一片」的热路径上。
+pub fn count_lines_of_bytes(bytes: &[u8]) -> u64 {
+    count_eols_prefix(bytes, bytes.len() as u64)
+}
+
+/// 第 `n` 条行尾之后的那个位置（片内相对偏移）。不存在（`n` 超出或后面没有字节）返回 `None`。
+fn nth_line_start(bytes: &[u8], n: u64) -> Option<u64> {
+    if n == 0 {
+        return Some(0);
+    }
+    let mut seen = 0u64;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let w = match bytes[i] {
+            b'\r' if i + 1 < bytes.len() && bytes[i + 1] == b'\n' => 2,
+            b'\r' | b'\n' => 1,
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        i += w;
+        seen += 1;
+        if seen == n {
+            // 最后一条行尾之后没有字节 → 那一行不存在（`"a\n"` 只有一行）。
+            return (i < bytes.len()).then_some(i as u64);
+        }
+    }
+    None
 }
 
 /// 递归自检：返回 `(子树字节数, 子树行尾数, 子树节点数, 最后一片)`。

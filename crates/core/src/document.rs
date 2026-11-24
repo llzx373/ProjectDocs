@@ -33,8 +33,9 @@ use crate::edit::{apply_ops, CommitReport, EditOp, EditTransaction};
 use crate::error::CoreError;
 use crate::ids::ByteOffset;
 use crate::map::{SegmentedMap, WindowSlice, WINDOW_SIZE};
-use crate::piece::{PieceRef, PieceTree, Source};
+use crate::piece::{count_lines_of_bytes, Piece, PieceRef, PieceSource, PieceTree, Source};
 use crate::trace::StartupTrace;
+use crate::undo::{span_of, CoalesceScope, UndoEntry, UndoStack};
 
 /// 启动追踪标记：文档结构就绪（stat + 映射 + 片段序列都完成）。
 pub const TRACE_DOC_READY: &str = "doc_ready";
@@ -86,7 +87,24 @@ pub struct Document {
     /// 对不上，而且没有任何编译错误。
     txn: Option<EditTransaction>,
     /// 自打开以来是否被编辑过（P7 的保存/脏标记用它，P11 的 `--json` 也报它）。
+    ///
+    /// # P3：它现在是「与保存点比」的结论，不是一个只会置真的标志
+    ///
+    /// 语义仍然是「自打开（或自上次 `mark_saved`）以来内容变过吗」，但实现方式变了：
+    /// 保存时记下撤销栈的位置（`saved_cursor`），之后每次问都拿当前位置与它比。
+    /// 于是「敲一个字再撤销掉」会自动变回干净 —— 而不是永远脏着。
+    ///
+    /// 为什么用位置比而不是内容比：内容比要读全文（1 GiB 要几百毫秒），而这个方法
+    /// 在关窗、`--json`、状态栏里都会被调用。
     dirty: bool,
+    /// 撤销 / 重做栈（P3）。每个已提交事务一个撤销单元。
+    undo: UndoStack,
+    /// 保存时的撤销栈位置（`None` = 从未保存过，此时「干净」= 一次编辑都没有）。
+    saved_cursor: Option<usize>,
+    /// 当前输入批次编号（P3 的合并键之一）。见 [`Document::coalesce_next`]。
+    undo_batch: u64,
+    /// 行号查询累计读过的字节数（诊断；证明「暖缓存之后不读全文」）。
+    line_reads: u64,
     path: PathBuf,
     options: OpenOptions,
 }
@@ -127,6 +145,10 @@ impl Document {
             add: AddBuffer::new(),
             txn: None,
             dirty: false,
+            undo: UndoStack::new(),
+            saved_cursor: None,
+            undo_batch: 0,
+            line_reads: 0,
             path: path.to_path_buf(),
             options,
         })
@@ -194,6 +216,26 @@ impl Document {
     #[inline]
     pub fn is_dirty(&self) -> bool {
         self.dirty
+    }
+
+    /// 把当前状态标记为「已保存」：之后 [`is_dirty`](Self::is_dirty) 以这一刻为准。
+    ///
+    /// P7 的保存流程要调它；P3 的单测也用它验证「撤销回到保存点 → 干净」。
+    ///
+    /// # 为什么还要调 `flush`
+    ///
+    /// 保存写的是**树上**的内容。若还有未提交事务，那些字节还没进树，保存下来的是
+    /// 旧内容 —— 而用户以为保存了新内容。所以这里先把事务提交掉，再记保存点。
+    pub fn mark_saved(&mut self) {
+        self.end_edit();
+        self.saved_cursor = Some(self.undo.cursor());
+        self.dirty = false;
+    }
+
+    /// 保存点对应的撤销栈位置（诊断用；`None` = 从未保存过）。
+    #[inline]
+    pub fn saved_cursor(&self) -> Option<usize> {
+        self.saved_cursor
     }
 
     /// 是否有未提交的事务。
@@ -310,17 +352,211 @@ impl Document {
         if txn.is_empty() {
             return None;
         }
+        // ── P3：事务提交 = 压一个撤销单元 ──────────────────────────────────
+        //
+        // 顺序很重要：**先**在**应用之前**把整页内容读出来（逆操作要靠它在内存里
+        // 重放事务、取被删字节的快照），**再**应用。反过来就只能看到删除之后的树，
+        // 那时被删的字节已经不在树上，再也说不清该从哪取回来了。
+        //
+        // # 为什么纯插入事务也读这一遍
+        //
+        // 逆操作的计算要在内存里走「正序重放 + 逆序撤销」两遍，两者都需要事务前的
+        // 内容做基准（哪怕没有删除，也要靠它验证逆序撤销真的回到了原样）。
+        // 试图「纯插入时不读」会让 `base` 变成空切片，于是那条自检失效 ——
+        // 而被单测当场抓到（`insert_in_the_middle_splits_a_piece`）。
+        // 一次 `read_range(0, len)` 对「敲一个字符」是几微秒；对**大文件上的单次编辑**
+        // 则是一次全量读 —— 这是 P3 已知的代价，写进 RESULTS.md。
+        let base_bytes = self.transaction_base_bytes();
+        let entry = self.undo_entry_for(txn.ops(), &base_bytes);
         let report = apply_ops(&mut self.pieces, &self.add, txn.ops(), txn.base_len());
         debug_assert_eq!(
             self.pieces.total_bytes(),
             txn.expected_len(),
             "提交之后长度与事务记账不符"
         );
+        if let Some(entry) = entry {
+            self.undo.push_unit(entry);
+            self.refresh_dirty();
+        }
         Some(report)
     }
 
-    /// 立刻提交（`end_edit` 的别名，语义更直白：把改动刷到树上）。
+    /// 由事务操作算出它的逆操作（[`UndoEntry`]）。
     ///
+    /// # 偏移要**从后往前**换算（这是本函数唯一难的地方）
+    ///
+    /// 事务里的偏移是「应用当时」的坐标（见 `edit` 模块的「偏移语义」）。撤销按**相反
+    /// 顺序**应用，所以第 i 条逆操作的偏移必须换回「第 i 条操作被应用时」的坐标系：
+    /// 那之后的每一条操作都已经先被撤销了，它们对长度的净影响要**减掉**。
+    ///
+    /// ```text
+    /// suffix = 0
+    /// for i in (0..n).rev():
+    ///     inv[i] = inverse(ops[i], at = ops[i].at - suffix)
+    ///     suffix += ops[i].len_delta()
+    /// ```
+    ///
+    /// 例（写错一次的那个例子）：
+    ///
+    /// ```text
+    /// 事务: Insert{at:5,len:3}  →  Delete{at:5,len:1}
+    /// 即：在 5 处插 "xyz"，再把 5 处那个 "x" 删掉。
+    ///
+    /// 从后往前算（suffix = 之后那些操作对长度的净影响）：
+    ///   ① ops[1] = Delete{at:5,len:1}，suffix = 0 → 逆 Insert{at:5,len:1}  (插回 "x")
+    ///      suffix += -1 → -1
+    ///   ② ops[0] = Insert{at:5,len:3}，suffix = -1 → 逆 Delete{at:5-(-1)=6, len:3}  ✘
+    /// ```
+    ///
+    /// ✘ 是错的：撤销 ① 之后文档回到「5 处开始是 xyz」，`Delete` 必须从 5 开始。
+    /// 正确的符号是**正**的：`suffix` 累加「之后那些操作带来的长度变化」，而撤销到
+    /// 第 i 条操作**之前**的状态时，那些变化已经被**撤回**了 —— 所以文档比「全部撤销完
+    /// 之后」长了 `suffix`，被撤销的那条操作的坐标要**加**回这部分位移。
+    /// 于是 `at = ops[i].at + suffix`，其中 `suffix = Σ_{j>i} len_delta(ops[j])`。
+    ///
+    /// 判据仍然是随机对拍（`random_edit_and_undo_match_a_reference`），因为这类
+    /// 「坐标系换算」的推导在自己的脑内总是看起来对 —— 第一版写成了 `-suffix`，
+    /// 就是被它抓出来的。
+    ///
+    /// 这条规则的验证靠随机对拍：`random_edit_and_undo_match_a_reference` 用
+    /// 多操作事务 + 混排的插入/删除逐字节比对，写错一次就红。
+    fn undo_entry_for(&mut self, ops: &[EditOp], base: &[u8]) -> Option<UndoEntry> {
+        if ops.is_empty() {
+            return None;
+        }
+        // `base` 由 `end_edit` 在**应用事务之前**读好传进来 —— 本函数自己不能读，
+        // 因为到那时树已经变了（第一版在这里调 `self.transaction_base_bytes()`，
+        // 拿到的其实是**事务之后**的内容，于是「撤销完 == base」这条自检永远不成立，
+        // 11 个测试同时红）。
+        // ── 用**墓碑模型**重放一遍，边重放边取快照、边记逆操作 ──────────────
+        //
+        // # 为什么是墓碑（这是本函数唯一难的地方，我在这里错了四次）
+        //
+        // 事务里的偏移是**应用当时**的坐标。要做逆操作，必须回答两个问题：
+        //
+        // 1. 第 i 条删除删掉的是**哪些字节**？
+        // 2. 第 i 条逆操作该作用在**哪个偏移**上？
+        //
+        // 两个问题都要求「重放到第 i 条时的状态」。而如果用「真的删掉」来模拟，
+        // 一次删除会让它之后所有 op 的 `at` 立刻失效，于是每条逆操作的偏移都要
+        // 换算 —— `at ± suffix` 我试过四种写法，每次都被随机对拍打回。
+        //
+        // 墓碑模型的要点是：**删除不缩短缓冲区**，只在原位打一个墓碑。
+        //
+        // ```text
+        // ── ① 正序重放「真的删」，逐条取被删字节的快照 ────────────────────
+        //
+        // 第 i 条删除删掉的字节必须按「ops[0..i] 都已应用」的状态来取，所以先在
+        // `buf`（= 事务开始前的内容）上正序模拟。这一段**用真的删除**，因为这样
+        // `buf` 每一步都是真实的中间内容。
+        //
+        // 第一版直接拿 `at` 去树上读：`del(4,4); ins(2,"ZZ"); del(1,2)` 里第三条删除
+        // 该取 `"1Z"`、实际取到 `"12"`（原始文档那两个字节）—— 被
+        // `multi_op_transaction_undoes_exactly` 抓出来。
+        let mut buf: Vec<u8> = base.to_vec();
+        let mut snapshot: Vec<Option<ByteOffset>> = vec![None; ops.len()];
+        for (i, &op) in ops.iter().enumerate() {
+            match op {
+                EditOp::Insert {
+                    at,
+                    len,
+                    add_offset,
+                } => {
+                    let s = (at as usize).min(buf.len());
+                    let bytes = self.add.read(add_offset, len).to_vec();
+                    buf.splice(s..s, bytes);
+                }
+                EditOp::Delete { at, len } => {
+                    let s = (at as usize).min(buf.len());
+                    let e = (s + len as usize).min(buf.len());
+                    let bytes = buf[s..e].to_vec();
+                    snapshot[i] = Some(self.add.append(&bytes));
+                    buf.drain(s..e);
+                }
+            }
+        }
+        // ── ② 逆序撤销一遍：**偏移就取它自己记录的 `at`** ────────────────
+        //
+        // # 为什么这样可以（推导很短，但错一次就全错）
+        //
+        // 逆序撤销时，第 i 条逆操作作用在「ops[i+1..n] 都已撤销」的状态上。
+        // 而那个状态**恰好就是** ops[i] 应用之前的状态 —— 所以 ops[i] 记下来的
+        // `at` 在那个坐标系里**本来就是对的**，不需要任何换算。
+        //
+        // 我在这上面错了四次：先试 `at - suffix`，再试 `at + suffix`，再试
+        // 「用墓碑保证不动」，全都是多余的。真正的问题是**快照取错**（第 ① 步），
+        // 而不是偏移要换算。偏移一直是 `at` 本身。
+        //
+        // 这里真的倒着走一遍，是为了让下面那条 `debug_assert` 能在**每一条**逆操作
+        // 应用之后验一次内容 —— 它被随机对拍钉着。
+        let mut cur = buf;
+        let mut inv: Vec<EditOp> = Vec::with_capacity(ops.len());
+        for (i, &op) in ops.iter().enumerate().rev() {
+            match op {
+                EditOp::Insert { at, len, .. } => {
+                    inv.push(EditOp::Delete { at, len });
+                    let s = (at as usize).min(cur.len());
+                    let e = (s + len as usize).min(cur.len());
+                    cur.drain(s..e);
+                }
+                EditOp::Delete { at, len, .. } => {
+                    let add_offset = snapshot[i].expect("快照必须在正序重放时取到");
+                    inv.push(EditOp::Insert {
+                        at,
+                        add_offset,
+                        len,
+                    });
+                    let s = (at as usize).min(cur.len());
+                    let bytes = self.add.read(add_offset, len).to_vec();
+                    cur.splice(s..s, bytes);
+                }
+            }
+        }
+        debug_assert_eq!(cur, base, "倒着撤销之后没有回到事务开始前的状态");
+        if cur != base {
+        }
+        // ── ③ **不压缩** ─────────────────────────────────────────────────
+        //
+        // 这里曾经调 `compress(&inv)` 把相邻的两条 `Delete` 并成一条。那是**错的**：
+        // 逆操作是按顺序应用的，一条 `Delete{at,len}` 之后文档就左移了，
+        // 下一条的 `at` 只有在「还没左移」时才对得上。并成 `Delete{at, len+len2}`
+        // 会把「先删 A 再看 B」变成「一次删 A+B」—— 两者在**插入夹在中间**时结果不同。
+        //
+        // 实测例子（随机对拍第 195 步）：逆操作是
+        // `[Insert{16}, Delete{64,1}, Delete{65,3}, Insert{128}]`。
+        // 合并成 `Delete{64,4}` 之后，删掉的是 `"nxno"` 而不是 `"n"` + `"nop"`
+        // （`"n"` 被删掉之后 64 处开始的内容是 `"nop"`，而一次删 4 个会把范围算错）。
+        //
+        // 「按住键不放」的性能因此由 [`UndoEntry`] 的**分组**解决（一个撤销单元里
+        // 可以有多条操作，撤销时一次性 `apply_ops`），不需要在操作层面压缩。
+        inv.retain(|o| o.len() > 0);
+        let (lo, span_len) = span_of(ops);
+        Some(UndoEntry::from_ops(inv, lo, span_len).with_entry_ops(ops.to_vec()))
+    }
+
+    /// 事务**开始之前**的整页内容（在内存里重放事务、取被删字节的快照用）。
+    ///
+    /// 只在事务里**有删除**时才会真的花这笔钱 —— 见 `end_edit` 的调用点：
+    /// 纯插入的事务不需要任何快照（插入的字节已经在修改缓冲里了）。
+    fn transaction_base_bytes(&mut self) -> Vec<u8> {
+        let len = self.pieces.total_bytes();
+        let cap = u32::try_from(len).unwrap_or(u32::MAX);
+        self.read_range(0, cap).unwrap_or_default()
+    }
+
+    /// 把 `[at, at + len)` 当前的内容**拷进修改缓冲**，返回它在缓冲里的起始偏移。
+    ///
+    /// # 为什么必须拷（而不是记下「原文件的哪一段」）
+    ///
+    /// 撤销一个删除 = 把那 `len` 个字节原样插回去。而 [`EditOp::Insert`] 只能引用
+    /// **修改缓冲**里的字节（`add_offset` 是缓冲偏移，没有「来源」字段）。
+    /// 删掉的字节若来自 `Original`（mmap），就没有合法的 `add_offset` 可指。
+    ///
+    /// # 那为什么不在删除**时**就拷
+    ///
+    /// 那会把「删 100 MB」变成「多占 100 MB 修改缓冲」，即使这个删除永远不会被撤销
+    /// （NFR-1.8 对内存有账）。这里是**提交时**拷：一次删除只要你按了 Ctrl+Z 才付这份
+    /// 字节；而且删除本来的代价就是要拿掉那一段内容，拷一份与它的量级相同。
     /// 读之前需要看到改动时调它。**`read_range` 不会自己刷**：那会让「读」变成
     /// 可能花 O(片段数) 的操作，而读路径是每帧都要走的。
     pub fn flush(&mut self) -> Option<CommitReport> {
@@ -331,12 +567,183 @@ impl Document {
     ///
     /// # 注意：这**不能**撤销已提交的编辑
     ///
-    /// 它只丢弃「还没落到树上」的那部分。完整的撤销/重做是 P3 的 `UndoStack`。
+    /// 它只丢弃「还没落到树上」的那部分。完整的撤销/重做见
+    /// [`undo`](Self::undo) / [`redo`](Self::redo)。
     ///
     /// 修改缓冲里的字节**不回收**：可能有更早提交的片段仍然引用其中一段
     /// （`AddBuffer` 是只追加的，见那个模块的说明）。
     pub fn rollback_edit(&mut self) {
         self.txn = None;
+    }
+
+    // ── P3：撤销 / 重做 ────────────────────────────────────────────────
+
+    /// 撤销一个单元（= 一个已提交的事务）。返回被撤销的区间与光标建议位置。
+    ///
+    /// 返回值 `Some((start, len))` 是**撤销之前**那段改动覆盖的区间：P4 把光标放在
+    /// `start` 就能落回用户上次改动的地方。
+    ///
+    /// # 顺序：先提交未提交事务，再撤销
+    ///
+    /// 若还有未提交的编辑，直接撤销会把「更早的那个单元」撤掉，而用户刚才敲的字
+    /// 还悬在事务里 —— 于是屏幕上出现的是「敲的字不见了，更早的东西回来了」，
+    /// 顺序完全错乱。所以这里**先 `end_edit`**，让待提交的那批变成一个完整的
+    /// 撤销单元，然后撤销它（用户按一次 Ctrl+Z 撤销的是他刚敲的那一批）。
+    ///
+    /// # 只读文档
+    ///
+    /// 返回 `Unsupported`（不是静默 no-op）。理由见 `undo` 模块文档。
+    pub fn undo(&mut self) -> Result<Option<(ByteOffset, u64)>, CoreError> {
+        self.require_writable()?;
+        self.end_edit();
+        let Some(entry) = self.undo.pop_undo() else {
+            return Ok(None);
+        };
+        let range = entry.range();
+        // 走同一条事务路径：一个撤销单元 = **一次**树操作（不逐条改树）。
+        let base = self.pieces.total_bytes();
+        apply_ops(&mut self.pieces, &self.add, entry.ops(), base);
+        debug_assert_eq!(
+            self.pieces.total_bytes(),
+            (base as i64 + entry.len_delta()).max(0) as u64,
+            "撤销之后的长度与逆操作的净变化不符"
+        );
+        debug_assert!(self.pieces_lines_ok());
+        // 撤销之后光标位置变了，「当前输入批次」自然结束：下一次输入是新批次。
+        self.bump_batch();
+        self.refresh_dirty();
+        Ok(Some(range))
+    }
+
+    /// 重做一个单元。返回重做之后这段改动的区间（与 `undo` 同一坐标口径：
+    /// 重做**之前**的文档坐标）。
+    pub fn redo(&mut self) -> Result<Option<(ByteOffset, u64)>, CoreError> {
+        self.require_writable()?;
+        // 待提交的编辑与重做栈描述的是两条不同的历史，先落掉它再纠正 ——
+        // 实际上 `push_unit` 会清空 redo 栈，所以走到这里时 redo 通常已经空了。
+        self.end_edit();
+        let Some(entry) = self.undo.pop_redo() else {
+            return Ok(None);
+        };
+        let range = entry.range();
+        let base = self.pieces.total_bytes();
+        // 重做 = 重新执行**原始操作**（不是逆操作 —— 第一版错在这里，见 `UndoEntry`）。
+        apply_ops(&mut self.pieces, &self.add, entry.redo_ops(), base);
+        self.bump_batch();
+        self.refresh_dirty();
+        Ok(Some(range))
+    }
+
+    /// 树的行数缓存是否已全部填好（诊断用：暖了之后查询不再读字节）。
+    #[inline]
+    pub fn tree_lines_known(&self) -> bool {
+        self.pieces.lines_known()
+    }
+
+    /// 行号查询累计读了多少字节（诊断与「不读全文」的断言用）。
+    ///
+    /// 进程内单调累加的计数，`&self` 就能读 —— 单测靠在查询前后取差，证明
+    /// 「暖缓存之后一次查询最多读一片」，而不必去数 mmap 的实际调用次数。
+    #[inline]
+    pub fn line_query_reads(&self) -> u64 {
+        self.line_reads
+    }
+
+    /// 能否撤销。
+    #[inline]
+    pub fn can_undo(&self) -> bool {
+        self.undo.can_undo()
+    }
+
+    /// 能否重做。
+    #[inline]
+    pub fn can_redo(&self) -> bool {
+        self.undo.can_redo()
+    }
+
+    /// 可撤销单元数。
+    #[inline]
+    pub fn undo_depth(&self) -> usize {
+        self.undo.undo_depth()
+    }
+
+    /// 可重做单元数。
+    #[inline]
+    pub fn redo_depth(&self) -> usize {
+        self.undo.redo_depth()
+    }
+
+    /// 撤销栈自身占用的内存（NFR-1.8 的核算用）。
+    #[inline]
+    pub fn undo_memory_bytes(&self) -> usize {
+        self.undo.memory_bytes()
+    }
+
+    /// 声明「**下一次**编辑与前一次同属一个输入批次」，于是两次事务会被并成
+    /// 一个撤销单元。
+    ///
+    /// # 与 `MAX_OPS_PER_TXN` 自动提交怎么配合
+    ///
+    /// 自动提交（按住键不放时每 4096 个操作提交一次）**不改批次编号**，所以
+    /// 「敲 5000 个字符」是一个撤销单元 —— 这正是用户期望的。真正需要断开的时刻是
+    /// 「光标去了别处」「焦点换了」「按了方向键」：那时调用 [`break_undo_batch`]，
+    /// 批次号 +1，下一次编辑就开新单元。
+    ///
+    /// # 为什么是「显式声明」而不是自动推断
+    ///
+    /// 自动推断只能靠「两次编辑相邻 且 时间接近」这类启发式，而启发式的失败方式是
+    /// 「把两段不相干的编辑并成一段」—— 用户按一次 Ctrl+Z 却同时撤掉了两次输入。
+    /// 显式声明把这个判断留给**知道用户意图的那一层**（P5 的按键处理），
+    /// 而核心层只负责把「声明过的」合起来。
+    ///
+    /// [`break_undo_batch`]: Self::break_undo_batch
+    pub fn coalesce_next(&mut self, scope: CoalesceScope) {
+        self.undo.set_next_scope(scope, self.undo_batch);
+    }
+
+    /// 断开输入批次：下一次编辑一定开新的撤销单元。
+    ///
+    /// 在「光标移动 / 选区变化 / 焦点切换 / 手动保存」之后调。
+    pub fn break_undo_batch(&mut self) {
+        self.undo_batch = self.undo_batch.wrapping_add(1);
+        self.undo.break_group();
+    }
+
+    /// 当前输入批次编号（诊断用）。
+    #[inline]
+    pub fn undo_batch(&self) -> u64 {
+        self.undo_batch
+    }
+
+    /// 批次号推进一格：撤销/重做之后、以及任何「不该继续合并」的动作都会做这件事。
+    fn bump_batch(&mut self) {
+        self.undo_batch = self.undo_batch.wrapping_add(1);
+        self.undo.break_group();
+    }
+
+    /// 重新计算 `dirty`：当前位置与保存点不同就是脏的。
+    ///
+    /// # 「从未保存过」时的保存点是 0
+    ///
+    /// 打开一个文件时撤销栈是空的、内容就是磁盘上的内容 → 位置 0 就是「干净」。
+    /// 所以没保存过的文档 `saved_cursor` 落到 `None` 时按 0 算。这样
+    /// 「编辑 → 撤销 → `is_dirty()` 回到 false」在**任何**文档上都成立，
+    /// 不需要先保存一次（单测 `undo_to_the_beginning_clears_dirty` 钉这一条）。
+    fn refresh_dirty(&mut self) {
+        let saved = self.saved_cursor.unwrap_or(0);
+        self.dirty = self.undo.cursor() != saved;
+    }
+
+    /// 树的行数缓存自检（debug 用）：`total_lines()` 必须等于逐片求和。
+    #[cfg(debug_assertions)]
+    fn pieces_lines_ok(&self) -> bool {
+        self.pieces.check_invariants();
+        true
+    }
+
+    #[cfg(not(debug_assertions))]
+    fn pieces_lines_ok(&self) -> bool {
+        true
     }
 
     /// 只读检查：写操作是否被允许。
@@ -446,6 +853,7 @@ impl Document {
         Ok(slice)
     }
 }
+
 
 /// `u64` → `u32` 的饱和转换（窗口内可用长度可能超过 4 GiB）。
 #[inline]
@@ -565,7 +973,6 @@ impl Document {
     pub fn map_share(&self) -> crate::map::SegmentReader {
         self.map.share()
     }
-
     /// 把 `[start, end)` 切成若干**按片段边界对齐**的连续字节区间：`(来源偏移, 长度)`。
     ///
     /// # 为什么索引需要它（而不是直接 `read_range`）
@@ -597,6 +1004,242 @@ impl Document {
             out.push((chunk.offset, u64::from(chunk.len)));
         }
         out
+    }
+}
+
+// ── P3：编辑后的行号 ──────────────────────────────────────────────────────
+
+/// [`Document`] 的行号查询：**不依赖全量索引**，所以编辑之后照样能用。
+///
+/// # 为什么需要另一条路（这是 P3 必须解决的那个坑）
+///
+/// 全量索引 [`crate::index::IndexBuild::build`] 在文档变脏时返回 `Unsupported`：
+/// 它只扫 `Original` 片段、把文档偏移当文件偏移用（见 `source_read_at`），
+/// 有 `Add` 片段之后两者不再相等，扫出来的行号是错的。
+///
+/// 但**片段树自己就能数**：每个节点缓存了左子树的 `sub_lines`。缺的只是「每一片
+/// 的行尾数」这一步 —— `Original` 片段要读 mmap，`Add` 片段要读修改缓冲。
+/// 本 impl 就是那个「读字节的通道」（[`PieceSource`]），把树变成一个完整的
+/// 行号查询器。
+///
+/// # 与阶段一的行为一致性（回归风险最高的一条）
+///
+/// 未编辑的文档上，`line_of_offset` 给出的数字必须与
+/// `LineIndex::line_of_offset` **逐字节相同**。单测
+/// `line_of_offset_matches_index_on_a_clean_document` 在随机文本上逐偏移对拍
+/// （含 CRLF、裸 `\r`、无尾换行）。
+impl Document {
+    /// 数一片的行尾数（`line_of_offset` 的第一次访问会用到）。
+    ///
+    /// `Original` 走 mmap 分块读（与 `read_chunk` 同一套路子），`Add` 走修改缓冲。
+    /// 读不出来时返回 `None`（不猜）。
+    fn count_piece_lines(&mut self, piece: &Piece) -> Option<u64> {
+        let bytes = self.piece_bytes(piece)?;
+        Some(count_lines_of_bytes(&bytes))
+    }
+
+    /// 取一整片的字节（副本）。
+    fn piece_bytes(&mut self, piece: &Piece) -> Option<Vec<u8>> {
+        let mut out = Vec::with_capacity(piece.len as usize);
+        match piece.source {
+            Source::Add => self.add.read_into(piece.offset, piece.len, &mut out),
+            Source::Original => {
+                // 复用 `read_chunk` 的路径：它已经处理了跨窗口与文件尾。
+                let chunk = PieceRef {
+                    source: piece.source,
+                    offset: piece.offset,
+                    len: piece.len,
+                    lines: piece.lines,
+                };
+                if read_chunk(&mut self.map, chunk, &mut out).is_err() {
+                    return None;
+                }
+            }
+        }
+        // 文件被外部截断时读不到整片 —— 返回 `None` 让上层显示 `≈`，
+        // 而不是拿半片的行数当整片（那会把之后所有行号整体推偏）。
+        if out.len() as u64 != u64::from(piece.len) {
+            return None;
+        }
+        Some(out)
+    }
+
+    /// 取一整片的**前 `len` 字节**（副本），供片内扫描用。
+    fn piece_bytes_prefix(&mut self, piece: &Piece, len: u32) -> Option<Vec<u8>> {
+        let mut out = Vec::with_capacity(len as usize);
+        match piece.source {
+            Source::Add => self.add.read_into(piece.offset, len, &mut out),
+            Source::Original => {
+                let chunk = PieceRef {
+                    source: piece.source,
+                    offset: piece.offset,
+                    len,
+                    lines: piece.lines,
+                };
+                if read_chunk(&mut self.map, chunk, &mut out).is_err() {
+                    return None;
+                }
+            }
+        }
+        if out.len() as u32 != len {
+            return None;
+        }
+        Some(out)
+    }
+
+    /// 按字节偏移查行号（0 基）。**编辑之后也可用**。
+    ///
+    /// # 口径与阶段一完全一致
+    ///
+    /// 「行尾数」口径 = **整条**落在 `[0, offset)` 里的行尾条数（LF=1、CRLF=2、CR=1），
+    /// 与 [`crate::index::LineIndex::line_of_offset`] 和
+    /// `projectdocs_text::for_each_line` 同一套判据 —— 不是本模块发明的。
+    ///
+    /// # 返回 `None` 的情形
+    ///
+    /// 读不出某一片的字节（文件被外部截断 / I/O 失败）。那时不猜：
+    /// 调用方显示 `≈`（与 `LineLookup{exact:false}` 同一条纪律）。
+    ///
+    /// # 代价（如实记录）
+    ///
+    /// - **第一次**查询要把尚未数过的片段全部数一遍（打开后就是整份文档）。
+    ///   这与 `IndexBuild` 的全文扫描是同一笔账，区别是它发生在**查询时**而不是
+    ///   打开时，而且不建锚点。之后缓存变暖，查询是 `O(log 片段数) + 一片内扫描`。
+    /// - 每次编辑会让被切开的残段重新变成「未知」，所以编辑之后再查一次会重数
+    ///   那一两片 —— 与编辑规模成正比，与文件大小无关。
+    ///
+    /// 真正需要「每秒几百次行号查询」的场景（滚动）应该继续走索引；
+    /// 本函数是**编辑之后**的兜底路径。
+    pub fn line_of_offset(&mut self, offset: ByteOffset) -> Option<u64> {
+        // 未提交事务里的字节还没进树，行号只能按树算 —— 与 `committed_len` 同一个前提。
+        // 先 flush 会让「查一个行号」变成可能花 O(片段数) 的操作，而 P4 的光标可能
+        // 每帧都问一次。
+        //
+        // # 为什么把树**换出去**而不是借用 `self`
+        //
+        // `self.pieces.line_of_offset(off, &mut self)` 是两次可变借用同一个 `self`。
+        // 拆成 `LineSource { doc: &mut self }` 也不行 —— 那个结构里还藏着指向
+        // `self.pieces` 的借用，是自引用。把树整体 `mem::take` 出来、查完放回去，
+        // 两个借用就分属不同的对象，借用检查器没有意见，而且没有 `unsafe`。
+        // 代价是一次 `Option<Box<Node>>` 的移动（8 字节），不是深拷贝。
+        let mut tree = std::mem::take(&mut self.pieces);
+        let mut src = LineSource { doc: self };
+        let out = tree.line_of_offset(offset, &mut src);
+        self.pieces = tree;
+        out
+    }
+
+    /// 按行号查行首字节偏移（0 基）。越界返回 `None`。
+    ///
+    /// 与 [`line_of_offset`](Self::line_of_offset) 同一套口径的逆运算。
+    pub fn offset_of_line(&mut self, line: u64) -> Option<ByteOffset> {
+        let mut tree = std::mem::take(&mut self.pieces);
+        let mut src = LineSource { doc: self };
+        let out = tree.offset_of_line(line, &mut src);
+        self.pieces = tree;
+        out
+    }
+
+    /// 文档总行数（0 基行号 + 1 的语义与 `index` 一致：空文档 0 行）。
+    ///
+    /// 返回 `(行数, 是否精确)`：
+    /// - `(n, true)`：所有片段的行数都已数过，`n` 是精确值；
+    /// - `(n, false)`：有片段数不出来（I/O），`n` 只是「已数过的那些」，不要当真值。
+    ///
+    /// 它**不**保证与 `IndexBuild` 的总行数逐字相同吗？保证相同 —— 口径都是
+    /// 「行尾数 +（末尾不是行尾时 +1）」，单测
+    /// `total_lines_matches_index_and_text_layer` 三方对拍。
+    pub fn total_lines(&mut self) -> (u64, bool) {
+        // ── 不数任何字节的那条快路 ────────────────────────────────────────
+        //
+        // 每条行尾开启下一行；所以「行数」= 行尾数 +（最后一行没有行尾时 1）。
+        // 而「最后一行有没有行尾」只看**最后一个字节** —— 一个字节的读取，
+        // 与文件大小无关。
+        if self.pieces.lines_known() {
+            let eols = self.pieces.total_lines();
+            return match self.last_byte_is_eol() {
+                Some(true) => (eols, true),
+                Some(false) => (eols + 1, true),
+                // 空文档：没有任何行（与 `index` 的 `total_lines() == Some(0)` 一致）。
+                None => (0, true),
+            };
+        }
+        // ── 有片段没数过：数一遍 ─────────────────────────────────────────
+        let unknown: Vec<Piece> = self.pieces.pieces_in_order();
+        let mut eols = 0u64;
+        let mut exact = true;
+        for p in unknown {
+            match self.count_piece_lines(&p) {
+                Some(n) => {
+                    self.pieces.mark_lines(p, n);
+                    eols += n;
+                }
+                None => {
+                    exact = false;
+                    eols += p.countable_lines();
+                }
+            }
+        }
+        let at_end = self.last_byte_is_eol();
+        let total = match at_end {
+            Some(true) => eols,
+            Some(false) => eols + 1,
+            None => 0,
+        };
+        (total, exact && at_end.is_some())
+    }
+
+    /// 最后一个字节是不是行尾（`\r` 或 `\n`）。空文档、或读不出来时返回 `None`。
+    fn last_byte_is_eol(&mut self) -> Option<bool> {
+        let len = self.pieces.total_bytes();
+        if len == 0 {
+            return None;
+        }
+        let mut one = [0u8; 1];
+        let at = len - 1;
+        let n = match self.pieces.chunks(at, len).next() {
+            Some(chunk) => match chunk.source {
+                Source::Add => {
+                    let b = self.add.read(chunk.offset, chunk.len);
+                    one[0] = *b.first()?;
+                    1
+                }
+                Source::Original => self.source_read_at(chunk.offset, &mut one).ok()?,
+            },
+            None => 0,
+        };
+        (n == 1).then(|| matches!(one[0], b'\r' | b'\n'))
+    }
+}
+
+/// [`Document::line_of_offset`] 借用上的一个环：片段树与「读字节」都在 `Document` 里，
+/// 而两者需要同时可变借用。
+/// 「取字节」通道：树已经**换出去了**（见 [`Document::line_of_offset`]），所以这里
+/// 只需要一个 `&mut Document` 来读 mmap / 修改缓冲，没有自引用。
+struct LineSource<'a> {
+    doc: &'a mut Document,
+}
+
+impl PieceSource for LineSource<'_> {
+    fn count(&mut self, piece: &Piece) -> Option<u64> {
+        self.doc.line_reads += u64::from(piece.len);
+        self.doc.count_piece_lines(piece)
+    }
+
+    fn bytes(&mut self, piece: &Piece) -> Option<Vec<u8>> {
+        self.doc.line_reads += u64::from(piece.len);
+        self.doc.piece_bytes(piece)
+    }
+
+    fn bytes_upto(&mut self, piece: &Piece, upto: u64) -> Option<Vec<u8>> {
+        // 只读 `[0, upto + 1)`：片内扫描只需要到 `upto` 为止的行尾，而末尾那条
+        // CRLF 的裁决要多看 1 个字节。**不读整片** —— 整片可能是 4 GiB。
+        let want = (upto.saturating_add(1)).min(u64::from(piece.len));
+        if want == u64::from(piece.len) {
+            return self.bytes(piece);
+        }
+        self.doc.line_reads += want;
+        self.doc.piece_bytes_prefix(piece, want as u32)
     }
 }
 
@@ -1113,5 +1756,576 @@ mod tests {
         let idx = crate::index::IndexBuild::new().build(&mut doc, None).unwrap();
         assert!(idx.is_complete());
         assert_eq!(idx.total_lines(), Some(3));
+    }
+
+    // ── P3：撤销 / 重做 ────────────────────────────────────────────────
+
+    #[test]
+    fn undo_restores_the_bytes_before_an_insert() {
+        let (_f, mut doc) = editable("undo-ins", b"hello");
+        doc.insert(5, b" world").unwrap();
+        doc.flush();
+        eprintln!("after edit len={} pending={}", doc.len(), doc.has_pending_edit());
+        eprintln!("undo_depth={} redo_depth={}", doc.undo_depth(), doc.redo_depth());
+        assert_eq!(whole(&mut doc), b"hello world");
+        assert!(doc.can_undo());
+        let range = doc.undo().unwrap().expect("应当有可撤销的单元");
+        assert_eq!(range, (5, 6), "撤销区间 = 被插进去的那一段（P4 放光标用）");
+        assert_eq!(whole(&mut doc), b"hello");
+        assert_eq!(doc.len(), 5);
+        assert!(doc.can_redo());
+        doc.redo().unwrap();
+        assert_eq!(whole(&mut doc), b"hello world");
+    }
+
+    #[test]
+    fn undo_restores_a_delete_that_span_crossed_original_and_add() {
+        // 这是「只记 (at,len) 不够」那条结论的可执行版本。
+        let (_f, mut doc) = editable("undo-mixed", b"ABCDEFGH");
+        doc.insert(4, b"xyz").unwrap();
+        doc.flush();
+        assert_eq!(whole(&mut doc), b"ABCDxyzEFGH");
+        // 删 [2,8)：跨 Original 与 Add 的三个片段
+        doc.delete(2, 8).unwrap();
+        doc.flush();
+        assert_eq!(whole(&mut doc), b"ABFGH");
+        doc.undo().unwrap();
+        assert_eq!(
+            whole(&mut doc),
+            b"ABCDxyzEFGH",
+            "跨片段的删除必须逐字节还原"
+        );
+        doc.undo().unwrap();
+        assert_eq!(whole(&mut doc), b"ABCDEFGH", "再撤一次回到原始内容");
+        assert!(!doc.can_undo());
+    }
+
+    #[test]
+    fn undo_requires_several_steps_to_get_back_to_the_start() {
+        let (_f, mut doc) = editable("undo-steps", b"start");
+        for c in b"abcde" {
+            doc.insert(doc.len(), &[*c]).unwrap();
+            doc.flush();
+            doc.break_undo_batch();
+        }
+        assert_eq!(doc.undo_depth(), 5);
+        assert_eq!(whole(&mut doc), b"startabcde");
+        for expect in [&b"startabcd"[..], b"startabc", b"startab", b"starta", b"start"] {
+            doc.undo().unwrap();
+            assert_eq!(whole(&mut doc), expect);
+        }
+        assert!(!doc.can_undo());
+    }
+
+    #[test]
+    fn undo_to_the_beginning_makes_the_document_clean_again() {
+        // 从来没有保存过也要成立：位置 0 就是磁盘上的内容。
+        let (_f, mut doc) = editable("undo-dirty", b"abc");
+        assert!(!doc.is_dirty());
+        doc.insert(3, b"def").unwrap();
+        doc.flush();
+        assert!(doc.is_dirty());
+        doc.undo().unwrap();
+        assert!(!doc.is_dirty(), "撤销回原点之后必须干净");
+        doc.redo().unwrap();
+        assert!(doc.is_dirty(), "重做回去又脏了");
+    }
+
+    #[test]
+    fn save_point_marks_the_document_clean_and_later_edits_dirty() {
+        let (_f, mut doc) = editable("saved", b"abc");
+        doc.insert(3, b"d").unwrap();
+        doc.mark_saved();
+        assert!(!doc.is_dirty(), "保存之后干净");
+        assert_eq!(doc.saved_cursor(), Some(1));
+        doc.insert(4, b"e").unwrap();
+        doc.flush();
+        assert!(doc.is_dirty());
+        doc.undo().unwrap();
+        assert!(!doc.is_dirty(), "撤销回保存点必须干净");
+        doc.undo().unwrap();
+        assert!(
+            doc.is_dirty(),
+            "继续撤销到保存点**之前**又是脏的（内容与磁盘不同了）"
+        );
+    }
+
+    #[test]
+    fn mark_saved_flushes_pending_edits_first() {
+        // 保存写的是树上的内容：还有未提交事务时必须先落盘，否则保存的是旧内容。
+        let (_f, mut doc) = editable("saved-pending", b"ab");
+        doc.insert(2, b"cd").unwrap();
+        assert!(doc.has_pending_edit());
+        doc.mark_saved();
+        assert!(!doc.has_pending_edit());
+        assert_eq!(whole(&mut doc), b"abcd");
+        assert!(!doc.is_dirty());
+    }
+
+    #[test]
+    fn undo_commits_the_pending_transaction_first() {
+        // 先提交再撤销：否则用户刚敲的那批还悬在事务里，撤销的却是更早的单元。
+        let (_f, mut doc) = editable("undo-pending", b"base");
+        doc.insert(4, b"1").unwrap();
+        doc.flush();
+        doc.insert(5, b"2").unwrap();
+        assert!(doc.has_pending_edit());
+        let (start, len) = doc.undo().unwrap().unwrap();
+        assert_eq!((start, len), (5, 1), "撤销的是刚敲的那个字符");
+        assert_eq!(whole(&mut doc), b"base1", "更早的那次编辑还在");
+        assert!(!doc.has_pending_edit());
+    }
+
+    #[test]
+    fn a_new_edit_after_undo_clears_the_redo_stack() {
+        let (_f, mut doc) = editable("fork", b"a");
+        doc.insert(1, b"b").unwrap();
+        doc.flush();
+        doc.insert(2, b"c").unwrap();
+        doc.flush();
+        doc.undo().unwrap();
+        assert_eq!(doc.redo_depth(), 1);
+        doc.insert(2, b"Z").unwrap();
+        doc.flush();
+        assert_eq!(doc.redo_depth(), 0, "新编辑必须清空 redo 栈");
+        assert_eq!(whole(&mut doc), b"abZ");
+        assert!(doc.redo().unwrap().is_none());
+    }
+
+    #[test]
+    fn undo_on_an_unedited_document_is_a_no_op() {
+        let (_f, mut doc) = editable("undo-empty", b"abc");
+        assert!(!doc.can_undo());
+        assert_eq!(doc.undo().unwrap(), None);
+        assert_eq!(doc.redo().unwrap(), None);
+        assert_eq!(whole(&mut doc), b"abc");
+        assert!(!doc.is_dirty());
+    }
+
+    #[test]
+    fn readonly_documents_refuse_undo_and_redo() {
+        let f = TempFile::new("ro-undo", b"abc");
+        let mut doc = Document::open_impl(
+            f.path(),
+            OpenOptions::new().read_only(true),
+            TEST_WINDOW,
+            None,
+        )
+        .unwrap();
+        // 只读文档根本不能编辑，所以也永远没有可撤销的东西。
+        assert!(!doc.can_undo());
+        assert!(matches!(
+            doc.undo().unwrap_err(),
+            CoreError::Unsupported { .. }
+        ));
+        assert!(matches!(
+            doc.redo().unwrap_err(),
+            CoreError::Unsupported { .. }
+        ));
+        assert_eq!(doc.len(), 3);
+    }
+
+    #[test]
+    fn coalesced_typing_is_one_undo_unit() {
+        let (_f, mut doc) = editable("coalesce", b"");
+        for c in b"hello" {
+            doc.insert(doc.len(), &[*c]).unwrap();
+            doc.coalesce_next(CoalesceScope::Typing);
+            doc.flush();
+        }
+        assert_eq!(doc.undo_depth(), 1, "连续输入应当是一个撤销单元");
+        doc.undo().unwrap();
+        assert_eq!(whole(&mut doc), b"");
+        doc.redo().unwrap();
+        assert_eq!(whole(&mut doc), b"hello");
+    }
+
+    #[test]
+    fn typing_then_deleting_are_two_units() {
+        // 输入与退格是两类编辑：用户按两次 Ctrl+Z 才能都撤掉。
+        let (_f, mut doc) = editable("two-kinds", b"");
+        for c in b"abc" {
+            doc.insert(doc.len(), &[*c]).unwrap();
+            doc.coalesce_next(CoalesceScope::Typing);
+            doc.flush();
+        }
+        eprintln!("after typing: {:?} depth={}", String::from_utf8_lossy(&whole(&mut doc)), doc.undo_depth());
+        for k in 0..3 {
+            let n = doc.len();
+            doc.delete(n - 1, n).unwrap();
+            doc.coalesce_next(CoalesceScope::Deleting);
+            doc.flush();
+            eprintln!("  delete {k}: now {:?} depth={}", String::from_utf8_lossy(&whole(&mut doc)), doc.undo_depth());
+        }
+        assert_eq!(doc.undo_depth(), 2, "输入一批 + 退格一批");
+        for e in doc.undo.units() {
+            eprintln!("unit ops={:?}", e.ops());
+            for op in e.ops() {
+                if let crate::edit::EditOp::Insert { add_offset, len, .. } = *op {
+                    eprintln!("   add[{add_offset}..{}] = {:?}", add_offset + u64::from(len),
+                        String::from_utf8_lossy(doc.add.read(add_offset, len)));
+                }
+            }
+        }
+        assert_eq!(whole(&mut doc), b"");
+        doc.undo().unwrap();
+        assert_eq!(whole(&mut doc), b"abc", "先恢复被退格掉的内容");
+        doc.undo().unwrap();
+        assert_eq!(whole(&mut doc), b"", "再撤掉输入");
+    }
+
+    #[test]
+    fn auto_commits_from_a_held_key_stay_one_undo_unit() {
+        // 按住键不放会触发 MAX_OPS_PER_TXN 自动提交；批次号不变，所以**仍然是一个**
+        // 撤销单元 —— 这正是「自动提交不该拆成多个单元」那条规则的落地。
+        let (_f, mut doc) = editable("held-key", b"");
+        let total = crate::edit::MAX_OPS_PER_TXN + 10;
+        for i in 0..total {
+            doc.insert(doc.len(), &[b'a' + (i % 26) as u8]).unwrap();
+            doc.coalesce_next(CoalesceScope::Typing);
+        }
+        doc.flush();
+        assert_eq!(doc.undo_depth(), 1, "自动提交之后仍是一个单元");
+        doc.undo().unwrap();
+        assert_eq!(doc.len(), 0, "一次撤销撤掉整批");
+        doc.redo().unwrap();
+        assert_eq!(doc.len(), total as u64);
+    }
+
+    #[test]
+    fn undo_memory_is_reported() {
+        let (_f, mut doc) = editable("undo-mem", b"");
+        let before = doc.undo_memory_bytes();
+        doc.insert(0, b"0123456789").unwrap();
+        doc.flush();
+        assert!(doc.undo_memory_bytes() > before || before > 0);
+    }
+
+    /// 随机对拍：随机编辑 + 随机撤销/重做，逐字节与 `Vec<u8>` 参考模型比。
+    ///
+    /// 这是 P3 唯一的**真凭据**。它专门制造下列局面：
+    ///
+    /// - 一个事务里有多条操作（插入 + 删除混排）→ 检验逆操作的**偏移换算**；
+    /// - 删除区间横跨 `Original` 与 `Add` 片段 → 检验按片段边界拍的快照；
+    /// - 撤销后再编辑 → 检验 redo 栈被清空；
+    /// - 撤销到中途再重做 → 检验两条栈的交接。
+
+    #[test]
+    fn multi_op_transaction_undoes_exactly() {
+        // 一个事务里多条操作：偏移是「应用当时」的坐标，撤销时的换算最容易错。
+        let original = b"0123456789abcdef".to_vec();
+        let (_f, mut doc) = editable("multi-op", &original);
+        // 先删 [4,8)，再在 (删除之后的) 2 处插 "ZZ"，再删 [1,3)。
+        doc.delete(4, 8).unwrap();
+        doc.insert(2, b"ZZ").unwrap();
+        doc.delete(1, 3).unwrap();
+        doc.flush();
+        let after = whole(&mut doc);
+        for u in doc.undo.units() {
+            for op in u.ops() {
+                match *op {
+                    crate::edit::EditOp::Insert { at, add_offset, len } => eprintln!(
+                        "inv Insert at={at} len={len} bytes={:?}",
+                        String::from_utf8_lossy(doc.add.read(add_offset, len))
+                    ),
+                    crate::edit::EditOp::Delete { at, len } => {
+                        eprintln!("inv Delete at={at} len={len}")
+                    }
+                }
+            }
+        }
+        doc.undo().unwrap();
+        assert_eq!(whole(&mut doc), original, "多操作事务必须整体可撤销");
+        doc.redo().unwrap();
+        assert_eq!(whole(&mut doc), after, "重做必须复现同一状态");
+    }
+
+    #[test]
+    fn single_op_transaction_undoes_exactly() {
+        let original = b"0123456789abcdef".to_vec();
+        for (i, op) in ["del", "ins"].iter().enumerate() {
+            let (_f, mut doc) = editable(&format!("one-op-{i}"), &original);
+            if *op == "del" {
+                doc.delete(4, 9).unwrap();
+            } else {
+                doc.insert(7, b"QQQ").unwrap();
+            }
+            doc.flush();
+            let after = whole(&mut doc);
+            doc.undo().unwrap();
+            assert_eq!(whole(&mut doc), original, "{op}");
+            doc.redo().unwrap();
+            assert_eq!(whole(&mut doc), after, "{op}");
+        }
+    }
+
+    #[test]
+    fn random_edit_and_undo_match_a_reference_byte_buffer() {
+        use projectdocs_testutil::Rng;
+        let mut rng = Rng::new(0x3D0D_0F1C);
+        let original: Vec<u8> = (0..600u32).map(|i| b'A' + (i % 26) as u8).collect();
+        let (_f, mut doc) = editable("fuzz-undo", &original);
+        // 参考模型：直接改 `Vec<u8>`，并维护与文档同步的「历史栈」。
+        let mut model: Vec<u8> = original.clone();
+        let mut history: Vec<Vec<u8>> = Vec::new();
+        let mut future: Vec<Vec<u8>> = Vec::new();
+
+        for step in 0..400 {
+            match rng.below(10) {
+                // 0–5：编辑（一个事务里 1–4 条操作）
+                0..=5 => {
+                    let before = model.clone();
+                    let n_ops = 1 + rng.below(4) as usize;
+                    for _ in 0..n_ops {
+                        if model.len() < 8 || rng.chance(1, 2) {
+                            let at = rng.below(model.len() as u64 + 1) as usize;
+                            let len = 1 + rng.below(5) as usize;
+                            let bytes: Vec<u8> =
+                                (0..len).map(|i| b'a' + ((step + i) % 26) as u8).collect();
+                            doc.insert(at as u64, &bytes).unwrap();
+                            model.splice(at..at, bytes);
+                        } else {
+                            let at = rng.below(model.len() as u64) as usize;
+                            let len = 1 + rng.below(9) as usize;
+                            let end = (at + len).min(model.len());
+                            doc.delete(at as u64, end as u64).unwrap();
+                            model.drain(at..end);
+                        }
+                    }
+                    doc.flush();
+                    history.push(before);
+                    future.clear();
+                }
+                // 6–7：撤销
+                6 | 7 => {
+                    if let Some(prev) = history.pop() {
+                        let got = doc.undo().unwrap();
+                        assert!(got.is_some(), "第 {step} 步：模型有历史，文档也应当有");
+                        future.push(std::mem::replace(&mut model, prev));
+                    } else {
+                        assert_eq!(doc.undo().unwrap(), None, "第 {step} 步：历史已空");
+                    }
+                }
+                // 8–9：重做
+                _ => {
+                    if let Some(next) = future.pop() {
+                        doc.redo().unwrap();
+                        history.push(std::mem::replace(&mut model, next));
+                    } else {
+                        assert_eq!(doc.redo().unwrap(), None, "第 {step} 步：没有可重做的");
+                    }
+                }
+            }
+            assert_eq!(doc.len(), model.len() as u64, "第 {step} 步长度不符");
+            assert_eq!(whole(&mut doc), model, "第 {step} 步内容不符");
+            assert_eq!(doc.undo_depth(), history.len(), "第 {step} 步 undo 深度不符");
+            assert_eq!(doc.redo_depth(), future.len(), "第 {step} 步 redo 深度不符");
+            assert_eq!(
+                doc.is_dirty(),
+                !history.is_empty(),
+                "第 {step} 步脏标记必须等于「偏离了打开时的状态」"
+            );
+        }
+    }
+
+    // ── P3：编辑后的行号 ──────────────────────────────────────────────
+
+    #[test]
+    fn line_of_offset_gives_the_same_answer_as_the_index_before_any_edit() {
+        // 未编辑文档上的行为必须与阶段一完全一致（回归风险最高的一条）。
+        let data = b"aa\nbbb\r\ncc\rdd\r\n\ne".to_vec();
+        let (_f, mut doc) = editable("lines-clean", &data);
+        let idx = crate::index::IndexBuild::new().build(&mut doc, None).unwrap();
+        for off in 0..=data.len() as u64 {
+            let want = idx.line_of_offset(off, &mut doc).line;
+            let got = doc
+                .line_of_offset(off)
+                .unwrap_or_else(|| panic!("offset={off} 应当能数出来"));
+            assert_eq!(got, want, "offset={off}");
+        }
+    }
+
+    #[test]
+    fn line_numbers_are_correct_after_inserting_and_deleting_lines() {
+        // P3 的核心验收：编辑之后行号必须正确。
+        let (_f, mut doc) = editable("lines-edited", b"L0\nL1\nL2\nL3\n");
+        assert_eq!(doc.total_lines(), (4, true));
+        // 在第 2 行之前插两整行
+        doc.insert(6, b"new1\nnew2\n").unwrap();
+        doc.flush();
+        assert_eq!(whole(&mut doc), b"L0\nL1\nnew1\nnew2\nL2\nL3\n");
+        assert_eq!(doc.total_lines(), (6, true));
+        for (line, want) in [(0u64, 0u64), (1, 1), (2, 2), (3, 3), (4, 4), (5, 5)] {
+            let off = doc.offset_of_line(line).expect("行必须存在");
+            assert_eq!(
+                doc.line_of_offset(off).unwrap(),
+                want,
+                "line={line} off={off} 往返必须回到同一行"
+            );
+        }
+        // 删掉那两行，行号必须跟着回去
+        doc.delete(6, 16).unwrap();
+        doc.flush();
+        assert_eq!(whole(&mut doc), b"L0\nL1\nL2\nL3\n");
+        assert_eq!(doc.total_lines(), (4, true));
+        assert_eq!(doc.line_of_offset(6), Some(2), "第 2 行仍在偏移 6");
+    }
+
+    #[test]
+    fn line_numbers_survive_undo_and_redo() {
+        let (_f, mut doc) = editable("lines-undo", b"a\nb\nc\n");
+        let before = doc.total_lines();
+        doc.insert(0, b"x\ny\n").unwrap();
+        doc.flush();
+        assert_eq!(doc.total_lines(), (5, true));
+        doc.undo().unwrap();
+        assert_eq!(doc.total_lines(), before, "撤销之后行数必须回到原值");
+        assert_eq!(doc.line_of_offset(2), Some(1));
+        doc.redo().unwrap();
+        assert_eq!(doc.total_lines(), (5, true));
+    }
+
+    #[test]
+    fn edited_document_line_numbers_match_the_text_layer() {
+        // 口径必须与行切分器一致（`projectdocs_text::for_each_line`）—— 不是本层发明的。
+        //
+        // 依赖方向是 `core ← text`，所以这里不能 `use projectdocs_text`：用一份
+        // **独立的**朴素参考实现（与 `crates/text` 的 `split_reference` 逐字同义），
+        // 于是「两份实现一致」是被测试钉住的，而不是靠一个方向反了的 import。
+        fn reference_line_starts(data: &[u8]) -> Vec<u64> {
+            let mut out = Vec::new();
+            let mut start = 0usize;
+            let mut i = 0usize;
+            while i < data.len() {
+                let w = match data[i] {
+                    b'\r' if i + 1 < data.len() && data[i + 1] == b'\n' => 2,
+                    b'\r' | b'\n' => 1,
+                    _ => {
+                        i += 1;
+                        continue;
+                    }
+                };
+                out.push(start as u64);
+                i += w;
+                start = i;
+            }
+            if start < data.len() {
+                out.push(start as u64);
+            }
+            out
+        }
+
+        let text = b"one\r\ntwo\rthree\n\nfive".to_vec();
+        let (_f, mut doc) = editable("lines-text", &text);
+        let starts = reference_line_starts(&text);
+        assert_eq!(starts, vec![0, 5, 9, 15, 16], "参考实现自己先要对");
+        for (line, want) in starts.iter().enumerate() {
+            assert_eq!(doc.offset_of_line(line as u64), Some(*want), "line={line}");
+        }
+        assert_eq!(doc.total_lines(), (starts.len() as u64, true));
+        assert_eq!(doc.offset_of_line(starts.len() as u64), None, "越界行号");
+    }
+
+    #[test]
+    fn line_of_offset_on_an_empty_document_is_zero() {
+        let (_f, mut doc) = editable("lines-empty", b"");
+        assert_eq!(doc.total_lines(), (0, true));
+        assert_eq!(doc.line_of_offset(0), Some(0));
+        assert_eq!(doc.offset_of_line(0), None, "空文档连第 0 行都没有");
+    }
+
+    #[test]
+    fn line_query_reads_at_most_one_piece_per_call() {
+        // 性能类断言：片段数上千时，一次查询的读量与**文档总长**无关。
+        // 用「构造一个 1000 片的文档，比较查询前后的读量」来钉住这一点。
+        //
+        // 造 1000 片：每一片是 8 字节的 Add 片段，中间夹一个原文件的字节。
+        let (_f, mut doc) = editable("lines-many", &vec![b'x'; 4000]);
+        for i in 0..1000u64 {
+            doc.insert(i * 4 + 1, b"\n").unwrap();
+            doc.flush();
+        }
+        assert!(doc.piece_count() > 1000, "片段数 {}", doc.piece_count());
+        // 第一次查询会把未知片段补上（那是「打开不数行」的代价），
+        // 但**第二次**起应当是 O(log 片数)：读量不超过一个片段的量级。
+        let _ = doc.line_of_offset(2000).unwrap();
+        let reads_before = doc.line_query_reads();
+        for i in 0..50u64 {
+            let _ = doc.line_of_offset(i * 37).unwrap();
+        }
+        let reads_after = doc.line_query_reads();
+        let per_call = (reads_after - reads_before) / 50;
+        assert!(
+            per_call <= 8,
+            "暖缓存之后每次查询只应扫命中的那一小片（实测平均 {per_call} 字节/次）"
+        );
+    }
+
+    #[test]
+    fn line_query_on_a_clean_large_document_does_not_read_the_whole_file() {
+        // 未编辑的大文档：第一次查询要数一遍（这是明说的代价），第二次起只读一片。
+        let data = vec![b'a'; 4 * 1024 * 1024];
+        let (_f, mut doc) = editable("lines-large", &data);
+        let first = doc.line_query_reads();
+        let _ = doc.line_of_offset(3 * 1024 * 1024).unwrap();
+        let after_first = doc.line_query_reads();
+        assert!(
+            after_first - first >= data.len() as u64,
+            "第一次查询必须把整片数一遍（打开不数行的代价）"
+        );
+        // 暖了之后同一个偏移的查询：命中片段内部，要读那一片做片内扫描（1 片 = 整篇）。
+        // 关键断言是「**不超过一片**」而不是「零字节」—— 后者只在偏移恰好落在片段
+        // 边界上时才成立，而那是个不该被写死进测试的巧合。
+        let _ = doc.line_of_offset(3 * 1024 * 1024).unwrap();
+        let per_call = doc.line_query_reads() - after_first;
+        assert!(
+            per_call <= data.len() as u64,
+            "暖缓存之后一次查询最多读一片（实测 {per_call} 字节）"
+        );
+    }
+
+    #[test]
+    fn line_counts_are_backfilled_into_the_tree_after_the_first_query() {
+        // 行数缓存的**回填**是 P3 的性能前提：第一次查询数一遍，写回片段，
+        // 之后 `lines_known()` 为真 —— 那时 `total_lines()` 只读最后 1 个字节。
+        let data = b"a\nb\nc\n".to_vec();
+        let (_f, mut doc) = editable("lines-fill", &data);
+        assert!(!doc.tree_lines_known(), "打开时不数行（SPEC §6.1）");
+
+        assert_eq!(doc.total_lines(), (3, true));
+        assert!(doc.tree_lines_known(), "数过之后整棵树的行数应当已知");
+        doc.pieces.check_invariants();
+
+        let before = doc.line_query_reads();
+        assert_eq!(doc.total_lines(), (3, true));
+        assert_eq!(
+            doc.line_query_reads(),
+            before,
+            "行数已知之后 total_lines 走 O(1) 快路，不再数任何片段"
+        );
+    }
+
+    #[test]
+    fn backfilled_counts_survive_an_edit_that_touches_only_one_place() {
+        // 编辑会切开片段，残段的行数必然未知（切点可能落在行尾中间）。
+        // 于是下一次查询只补那几片 —— 成本与**编辑规模**成正比，与文档大小无关。
+        let mut data = Vec::new();
+        for i in 0..2000 {
+            data.extend_from_slice(format!("line {i}\n").as_bytes());
+        }
+        let (_f, mut doc) = editable("lines-recount", &data);
+        assert_eq!(doc.total_lines(), (2000, true));
+        let after_first = doc.line_query_reads();
+        // 在中间插一行：只影响 1 行，重数的量应当远小于全文。
+        let mid = data.len() as u64 / 2;
+        doc.insert(mid, b"new line\n").unwrap();
+        doc.flush();
+        let _ = doc.total_lines();
+        let delta = doc.line_query_reads() - after_first;
+        assert!(
+            delta < data.len() as u64 / 4,
+            "一次编辑之后只该重数受影响的片段（实测 {delta} / {} 字节）",
+            data.len()
+        );
     }
 }

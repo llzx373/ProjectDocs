@@ -12,6 +12,20 @@
 //! - [`indexfile`]：`.pdindex` 侧车持久化，三项信任条件（SPEC §5.2）。
 //! - [`addbuf`]：`AddBuffer` —— 追加式修改缓冲，编辑字节的不可变来源（SPEC §5.1）。
 //! - [`edit`]：`EditTransaction` —— 一串编辑攒起来、结束时一次落到树上（SPEC §6.2）。
+//! - [`undo`]：`UndoStack` —— 撤销/重做，**每个已提交事务一个撤销单元**（SPEC FR-2.2）。
+//!
+//! # P3：撤销/重做与编辑后的行号
+//!
+//! 这两件事是一起做的，因为它们卡在同一个地方：**全量索引在文档变脏时不可用**
+//! （[`index::IndexBuild::build`] 明确返回 `Unsupported`）。于是
+//!
+//! | 需求 | 落地位置 | 不依赖索引的理由 |
+//! |---|---|---|
+//! | 撤销/重做 | [`undo::UndoStack`] + [`document::Document::undo`] | 逆操作只引用 `AddBuffer` 里那些**永不改变**的区间 |
+//! | 编辑后的行号 | [`piece::PieceTree::line_of_offset`] | 树自带 `sub_lines` 缓存，缺的只是「数一片」 |
+//!
+//! 撤销不引入第二套分组逻辑：P2 的事务边界就是撤销单元，自动提交（`MAX_OPS_PER_TXN`）
+//! 由「输入批次编号」吸收，于是「按住键敲 5000 个字」是一个单元。
 //!
 //! # R1 的唯一承诺
 //!
@@ -41,6 +55,7 @@ pub mod indexfile;
 pub mod map;
 pub mod piece;
 pub mod trace;
+pub mod undo;
 
 pub use addbuf::AddBuffer;
 pub use document::{
@@ -55,5 +70,12 @@ pub use index::{
 };
 pub use indexfile::{IndexFileHeader, IndexTrust, SIDECAR_EXT};
 pub use map::{SegmentReader, SegmentedMap, WindowSlice, ALIGN, TRACE_MAP_OPEN, WINDOW_SIZE};
-pub use piece::{Piece, PieceRef, PieceTree, Source, LINE_COUNT_UNKNOWN, MAX_PIECE_LEN};
+pub use piece::{
+    count_lines_of_bytes, FnSource, Piece, PieceRef, PieceSource, PieceTree, Source,
+    LINE_COUNT_UNKNOWN, MAX_PIECE_LEN,
+};
 pub use trace::StartupTrace;
+pub use undo::{
+    compress, inverse_of_delete, inverse_of_insert, span_of, spans_for_delete, CoalesceScope,
+    RemovedSpan, UndoEntry, UndoStack,
+};

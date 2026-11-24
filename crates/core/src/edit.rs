@@ -52,7 +52,11 @@ use crate::piece::{Piece, PieceTree, Source, LINE_COUNT_UNKNOWN};
 pub const MAX_OPS_PER_TXN: usize = 4096;
 
 /// 一次编辑操作（应用在**当时**的文档坐标上）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Copy`：三个 `u64`/`u32` 字段，没有所有权，复制就是 24 字节。P3 的撤销栈
+/// 要反复按值搬运这些操作（倒序算逆操作、压缩、按区间取最小值），每次 `.clone()`
+/// 只会让意图变模糊。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditOp {
     /// 在 `at` 处插入 `len` 字节（字节内容在 `AddBuffer` 的 `add_offset` 处）。
     Insert {

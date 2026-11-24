@@ -655,3 +655,341 @@ fn depth_of(tree: &PieceTree) -> usize {
     }
     go(&tree.root)
 }
+
+// ── 4. 按偏移查行号（P3）────────────────────────────────────────────────
+//
+// 全部用 `FnSource` 把这个树的片段映射到一段真实字节上：`Original` 取
+// `original[offset..]`，`Add` 取 `add[offset..]`。这样「行号语义」可以在没有文件、
+// 没有 `Document` 的情况下与一份**朴素参考实现**逐偏移对拍 —— 这是本模块最重要的
+// 那条测试的支点。
+
+/// 一个「有真实字节」的测试装置：片段树 + 两个来源。
+struct Fixture {
+    original: Vec<u8>,
+    add: Vec<u8>,
+    tree: PieceTree,
+}
+
+impl Fixture {
+    fn new(original: &[u8]) -> Self {
+        Self {
+            original: original.to_vec(),
+            add: Vec::new(),
+            tree: PieceTree::open_whole(original.len() as u64),
+        }
+    }
+
+    /// 用 `FnSource` 查一个偏移的行号（借用 `lane` 让闭包能读来源）。
+    fn line_of_offset(&mut self, offset: u64) -> Option<u64> {
+        let original = &self.original;
+        let add = &self.add;
+        let slice = |p: &Piece| -> Vec<u8> {
+            let src = match p.source {
+                Source::Original => original.as_slice(),
+                Source::Add => add.as_slice(),
+            };
+            let s = p.offset as usize;
+            src[s..s + p.len as usize].to_vec()
+        };
+        let mut src = FnSource {
+            count: |p: &Piece| {
+                let src = match p.source {
+                    Source::Original => original.as_slice(),
+                    Source::Add => add.as_slice(),
+                };
+                let s = p.offset as usize;
+                Some(count_lines_of_bytes(&src[s..s + p.len as usize]))
+            },
+            bytes: |p: &Piece| Some(slice(p)),
+        };
+        self.tree.line_of_offset(offset, &mut src)
+    }
+
+    fn offset_of_line(&mut self, line: u64) -> Option<u64> {
+        let original = &self.original;
+        let add = &self.add;
+        let mut src = FnSource {
+            count: |p: &Piece| {
+                let src = match p.source {
+                    Source::Original => original.as_slice(),
+                    Source::Add => add.as_slice(),
+                };
+                let s = p.offset as usize;
+                Some(count_lines_of_bytes(&src[s..s + p.len as usize]))
+            },
+            bytes: |p: &Piece| -> Option<Vec<u8>> {
+                let src = match p.source {
+                    Source::Original => original.as_slice(),
+                    Source::Add => add.as_slice(),
+                };
+                let s = p.offset as usize;
+                Some(src[s..s + p.len as usize].to_vec())
+            },
+        };
+        self.tree.offset_of_line(line, &mut src)
+    }
+
+    /// 在文档偏移 `at` 处插入（模拟一次编辑）。
+    fn insert(&mut self, at: u64, bytes: &[u8]) {
+        let off = self.add.len() as u64;
+        self.add.extend_from_slice(bytes);
+        self.tree.insert_at(at, Piece {
+            source: Source::Add,
+            offset: off,
+            len: bytes.len() as u32,
+            lines: LINE_COUNT_UNKNOWN,
+        });
+    }
+
+    fn remove(&mut self, start: u64, end: u64) {
+        self.tree.remove_range(start, end);
+    }
+
+    /// 展开成完整字节（供参考实现用）。
+    fn bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        for p in self.tree.all_pieces() {
+            let src = match p.source {
+                Source::Original => self.original.as_slice(),
+                Source::Add => self.add.as_slice(),
+            };
+            let s = p.offset as usize;
+            out.extend_from_slice(&src[s..s + p.len as usize]);
+        }
+        out
+    }
+}
+
+/// 参考实现：`[0, offset)` 里**整条**落下的行尾条数（与 `index` 同口径）。
+///
+/// 刻意写成最笨的样子 —— 一个「看起来显然对」的实现比一个「看起来快」的更适合当裁判。
+fn reference_line_of_offset(data: &[u8], offset: u64) -> u64 {
+    let limit = (offset as usize).min(data.len());
+    let mut n = 0u64;
+    let mut i = 0usize;
+    while i < limit {
+        let w = match data[i] {
+            b'\r' if data.get(i + 1) == Some(&b'\n') => 2,
+            b'\r' | b'\n' => 1,
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        if i + w > limit {
+            break;
+        }
+        n += 1;
+        i += w;
+    }
+    n
+}
+
+#[test]
+fn line_of_offset_matches_the_reference_on_edge_cases() {
+    // 需求点名要覆盖的：CRLF、裸 \r、无尾换行、空文件、单行文件、UTF-8 多字节。
+    let cases: &[&[u8]] = &[
+        b"",
+        b"a",
+        b"abc",
+        b"a\n",
+        b"a\r\n",
+        b"a\r",
+        b"\n\n\n",
+        b"aa\nbbb\r\ncc\rdd\r\n\ne",
+        "中文\n第二行\r\n第三行".as_bytes(),
+        "😀\n🎉\r\n".as_bytes(),
+        b"no eol at all",
+        b"\r\n\r\n\r\n",
+    ];
+    for case in cases {
+        let mut f = Fixture::new(case);
+        for off in 0..=case.len() as u64 {
+            assert_eq!(
+                f.line_of_offset(off),
+                Some(reference_line_of_offset(case, off)),
+                "case={case:?} offset={off}"
+            );
+        }
+        // 越界偏移按总长裁剪，不是 panic
+        assert_eq!(
+            f.line_of_offset(case.len() as u64 + 99),
+            Some(reference_line_of_offset(case, case.len() as u64))
+        );
+    }
+}
+
+#[test]
+fn line_of_offset_matches_the_reference_on_random_content() {
+    let mut rng = Rng::new(0x11_E0001u64);
+    for case in 0..40 {
+        let len = rng.below(600) as usize;
+        let mut data = Vec::with_capacity(len);
+        while data.len() < len {
+            match rng.below(10) {
+                0 => data.push(b'\r'),
+                1 => data.push(b'\n'),
+                2 => data.extend_from_slice(b"\r\n"),
+                3 => data.push(b' '),
+                _ => data.push(b'a' + (rng.below(26) as u8)),
+            }
+        }
+        let mut f = Fixture::new(&data);
+        for off in 0..=data.len() as u64 {
+            assert_eq!(
+                f.line_of_offset(off),
+                Some(reference_line_of_offset(&data, off)),
+                "case={case} offset={off} data={data:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn offset_of_line_is_the_inverse_of_line_of_offset() {
+    let mut rng = Rng::new(0x11_E0002u64);
+    for case in 0..20 {
+        let len = rng.below(400) as usize;
+        let mut data = Vec::with_capacity(len);
+        while data.len() < len {
+            match rng.below(6) {
+                0 => data.push(b'\r'),
+                1 => data.push(b'\n'),
+                2 => data.extend_from_slice(b"\r\n"),
+                _ => data.push(b'a' + (rng.below(26) as u8)),
+            }
+        }
+        let mut f = Fixture::new(&data);
+        let total = {
+            // 行数 = 行尾数 +（末尾不是行尾时 1）
+            let eols = reference_line_of_offset(&data, data.len() as u64);
+            let ends = matches!(data.last(), Some(b'\n') | Some(b'\r'));
+            if data.is_empty() {
+                0
+            } else if ends {
+                eols
+            } else {
+                eols + 1
+            }
+        };
+        for line in 0..total {
+            let off = f
+                .offset_of_line(line)
+                .unwrap_or_else(|| panic!("case={case} line={line} 应当存在"));
+            assert_eq!(
+                f.line_of_offset(off),
+                Some(line),
+                "case={case} line={line} off={off} 往返必须回到同一行"
+            );
+        }
+        assert_eq!(
+            f.offset_of_line(total),
+            None,
+            "case={case} 越界行号必须是 None"
+        );
+    }
+}
+
+#[test]
+fn line_number_is_correct_after_inserting_and_deleting_lines() {
+    // P3 的核心验收：编辑之后行号必须正确。
+    let mut f = Fixture::new(b"L0\nL1\nL2\n");
+    // 在第 2 行之前插两行（偏移 6）
+    f.insert(6, b"new1\nnew2\n");
+    let data = f.bytes();
+    assert_eq!(data, b"L0\nL1\nnew1\nnew2\nL2\n");
+    for off in 0..=data.len() as u64 {
+        assert_eq!(
+            f.line_of_offset(off),
+            Some(reference_line_of_offset(&data, off)),
+            "插入之后 offset={off}"
+        );
+    }
+    // 删掉那两行，行号必须跟着回去
+    f.remove(6, 16);
+    let data = f.bytes();
+    assert_eq!(data, b"L0\nL1\nL2\n");
+    for off in 0..=data.len() as u64 {
+        assert_eq!(
+            f.line_of_offset(off),
+            Some(reference_line_of_offset(&data, off)),
+            "删除之后 offset={off}"
+        );
+    }
+    assert_eq!(f.offset_of_line(2), Some(6));
+}
+
+#[test]
+fn line_lookup_does_not_scan_the_whole_document() {
+    // 性能类断言：1000 片、每片都有行尾。暖缓存之后一次查询只该看**一片**
+    // —— 用「数过的片段数」来量（数一片 = 一次 `count` 调用）。
+    let mut f = Fixture::new(&vec![b'x'; 4000]);
+    for i in 0..1000u64 {
+        f.insert(i * 4 + 1, b"\n");
+    }
+    assert!(f.tree.piece_count() > 1000, "片段数 {}", f.tree.piece_count());
+    // 第一次查询把未知片段全部补齐（打开不数行的代价）。
+    let _ = f.line_of_offset(2000).unwrap();
+    assert!(f.tree.lines_known(), "数过之后整棵树的行数应当已知");
+    // 暖了之后：再查 50 个偏移，每次至多读一片。
+    let mut counted = 0usize;
+    for i in 0..50u64 {
+        let original = &f.original;
+        let add = &f.add;
+        let mut src = FnSource {
+            count: |p: &Piece| {
+                counted += 1;
+                let src = match p.source {
+                    Source::Original => original.as_slice(),
+                    Source::Add => add.as_slice(),
+                };
+                let s = p.offset as usize;
+                Some(count_lines_of_bytes(&src[s..s + p.len as usize]))
+            },
+            bytes: |p: &Piece| -> Option<Vec<u8>> {
+                let src = match p.source {
+                    Source::Original => original.as_slice(),
+                    Source::Add => add.as_slice(),
+                };
+                let s = p.offset as usize;
+                Some(src[s..s + p.len as usize].to_vec())
+            },
+        };
+        let _ = f.tree.line_of_offset(i * 37, &mut src);
+    }
+    assert_eq!(counted, 0, "暖缓存之后不该再数任何片段（实得 {counted} 次）");
+}
+
+#[test]
+fn backfilling_line_counts_keeps_the_tree_consistent() {
+    // 回填之后汇总缓存必须正确（`check_invariants` 逐节点验）。
+    let mut f = Fixture::new(b"a\nb\nc\nd\n");
+    assert!(!f.tree.lines_known());
+    let _ = f.line_of_offset(4).unwrap();
+    assert!(f.tree.lines_known());
+    assert_eq!(f.tree.total_lines(), 4);
+    f.tree.check_invariants();
+    // 再做一次结构性变更，缓存仍然要正确
+    f.insert(2, b"X\n");
+    f.tree.check_invariants();
+    let data = f.bytes();
+    for off in 0..=data.len() as u64 {
+        assert_eq!(
+            f.line_of_offset(off),
+            Some(reference_line_of_offset(&data, off)),
+            "offset={off}"
+        );
+    }
+}
+
+#[test]
+fn a_resolver_failure_makes_the_query_return_none() {
+    // 读不出来时不猜：整条查询返回 `None`（调用方显示 `≈`）。
+    let mut tree = PieceTree::open_whole(100);
+    let mut src = FnSource {
+        count: |_p: &Piece| None,
+        bytes: |_p: &Piece| None,
+    };
+    assert_eq!(tree.line_of_offset(50, &mut src), None);
+    assert_eq!(tree.offset_of_line(0, &mut src), None);
+}
