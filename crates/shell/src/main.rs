@@ -61,6 +61,10 @@ mod savedialog;
 mod scroll;
 // **P7**：搜索/替换条的状态机（纯逻辑，与 Win32 无关 —— 见模块文档）。
 mod search_panel;
+// **批次 1.2（PLAN §3）**：标签栏的**纯逻辑** —— 布局、命中测试、与正文顶部
+// 那条通道的层级判据。零 Win32 类型，所以三件事都能在 `cargo test` 里钉住，
+// 而不是靠在窗口里点一下。见模块文档的「两者不共存」一节。
+mod tabbar;
 mod target;
 // **批次 0.4（FR-4.4）**：整套主题 = 语法色（`highlight::Colours`）+ 界面色
 // （本模块的 `UiColours`）。分层论证见该模块文档 —— 一句话：界面色描述的是
@@ -478,20 +482,31 @@ fn run_with_title(
     let title = format!("ProjectDocs — {title_path}");
     let layer = app::Layer::from_env();
 
-    // `editor a.txt b.txt`：多文件/分屏属于后续阶段。**不静默吞掉** —— 打一行提示，
-    // 同时仍然打开第一个（宽松调用不该直接失败）。JSON 模式下提示走 stderr，
-    // 保证 stdout 只有那一行 JSON。
+    // `editor a.txt b.txt`：**批次 1.2 起真的多开**（标签栏是这个入口最自然的
+    // 落点）。第一个文件走完整的启动路径（首帧画的是它、T1 量的是它），其余在
+    // 首帧之后由 `app::open_into_window` 追加成标签。
+    //
+    // # 为什么不再是「只接受一个文件，其余已忽略」
+    //
+    // 那句提示从 R8 起就是一句**明确的技术债标记**（`args::extra_files` 的文档
+    // 写着「多文件/分屏属于后续阶段」）。标签栏落地之后，这个债的条件不再成立：
+    // 第 2..N 个文件现在有地方放，而且放的方式是用户能看见、能切换的。
+    //
+    // # `--quit-after-first-frame` / `--quit-after-first-message`
+    //
+    // 两个都是**基准开关**：它们要的是「到首帧/到可输入为止」的那个时刻，多打开
+    // 几个文件只会把测量拖长而不提供任何信息。所以那两种情况下**不追加** ——
+    // 这不是「忽略用户的文件」，而是「基准模式本来就不看文件内容」。
+    //
+    // # `--json` 时提示走 stderr
+    //
+    // 与 R8 起一致：stdout 只能有那一行 JSON。这里的提示现在是「多开了几个」，
+    // 一条 INFO 级的话，走 stderr。
     let all: Vec<String> = std::env::args_os()
         .skip(1)
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
     let extras = args::extra_files(parsed, &all);
-    if !extras.is_empty() {
-        eprintln!(
-            "editor {VERSION}：只接受一个文件，其余已忽略：{}（多文件/分屏属于后续阶段）",
-            extras.join(" ")
-        );
-    }
 
     match app::run_window(
         &title,
@@ -520,6 +535,51 @@ fn run_with_title(
             });
             metrics.index = index_state_name(&run);
             metrics.error = active_error(&run);
+
+            // ── 批次 1.2：把命令行的其余文件开成标签 ───────────────────
+            //
+            // 位置：**指标已经算完之后**（`metrics` / `timeline` 描述的都是
+            // 第一个文件 —— T1 量的是「这个窗口多快出现」，不是「N 个文件
+            // 多快全开完」），**`--save-as` 之前**（那个开关作用于「打开的那个
+            // 文件」，而多开之后 `active` 会停在最后一个上 —— 若顺序反了，
+            // `--save-as` 会写到最后一个文件的路径上去）。
+            //
+            // 两种基准模式不追加（见上面那段注释）。
+            let mut opened_extra = 0usize;
+            let mut failed_extra: Vec<String> = Vec::new();
+            if !parsed.quit_after_first_frame && !parsed.quit_after_first_message {
+                for extra in &extras {
+                    // 行的估算与档位/只读都沿用命令行给的那一套：用户说
+                    // `--readonly editor a b`，b 当然也是只读的。
+                    app::open_into_window(
+                        run.hwnd,
+                        &mut run,
+                        extra,
+                        parsed.readonly,
+                        !parsed.no_index,
+                        parsed.tier,
+                    );
+                    opened_extra += 1;
+                    // 打开失败的文件仍然进容器（`Documents` 的 I1 允许空缓冲），
+                    // 但它要出现在 stderr 上 —— 否则用户会以为那个标签坏得莫名
+                    // 其妙（正文区会写原因，但只有切过去才看得到）。
+                    if run
+                        .documents
+                        .active()
+                        .is_some_and(|b| b.error().is_some())
+                    {
+                        failed_extra.push(extra.clone());
+                    }
+                }
+                if opened_extra > 0 {
+                    eprintln!(
+                        "editor {VERSION}：已在标签栏打开 {opened_extra} 个额外文件（Ctrl+Tab 切换，Ctrl+W 关闭）"
+                    );
+                }
+                for f in &failed_extra {
+                    eprintln!("editor {VERSION}：{f} 打不开（该标签里会显示原因）");
+                }
+            }
 
             // ── P6：未保存确认的开关 ───────────────────────────────────
             //

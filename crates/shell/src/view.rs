@@ -125,6 +125,17 @@ const TEXT_TOP_PAD: i32 = 4;
 const CARET_WIDTH: i32 = 2;
 /// **R5**：`Ctrl+G` 输入条的高度（逻辑像素，96 DPI）。
 const PROMPT_HEIGHT: i32 = 28;
+/// **批次 1.2**：标签栏字号（逻辑像素）。比状态栏（-14）还小一号：标签上
+/// 放的是一串文件名，它不是「读的内容」，而是「选哪一个」的锚点。
+const TAB_FONT_HEIGHT: i32 = -13;
+/// **批次 1.2**：标签内部的左右内边距（逻辑像素）。左边那格先给脏标记。
+const TAB_TEXT_PAD: i32 = 6;
+/// **批次 1.2**：脏标记那一格的宽度（逻辑像素，96 DPI）。
+///
+/// 固定宽度而不是「画完 `●` 再问 GDI 有多宽」：固定宽度让 ① 有没有脏标记
+/// 都不影响文件名的起始位置（五个标签的文件名因此左对齐成一列）、② 省掉
+/// 每个标签一次 `GetTextExtentPoint32W`。
+const TAB_DIRTY_SLOT: i32 = 12;
 /// ASCII 字符宽度兜底值（拿不到字体度量时才用）。
 const FALLBACK_CHAR_W: i32 = 8;
 
@@ -151,6 +162,20 @@ pub struct FrameStats {
     pub columns_per_row: u32,
     /// 是否真的画到了窗口上。
     pub filled: bool,
+    /// **批次 1.2**：这一帧标签栏的高度（0 = 没画）。
+    ///
+    /// 它不进 `body_height`（那是**总**高，标签栏是它里面的一条）—— 与
+    /// `status_bar_height` 同一条口径（那个也不从 `body_height` 里扣）。
+    pub tab_bar_height: i32,
+    /// **批次 1.2**：这一帧画出来的标签数（0 = 没画标签栏）。
+    ///
+    /// # 为什么它值得单独一个字段（而不是「看 `Frame::tabs` 就有」）
+    ///
+    /// 因为它记的是**画出来的**那个数，而 `Frame::tabs` 说的是**想画的**那个数。
+    /// 两者在正常路径上相等，但它们是两个不同的事实 —— `--startuptime` 的
+    /// `debug_view` 用它回答「屏幕上真的有几个标签」。这也是本会话无法做视觉验收
+    /// 时能给出的最强证据（见 `app::paint` 的 `PDC_DEBUG_TABS`）。
+    pub tabs_drawn: usize,
 }
 
 /// 绘制失败的原因（**不 panic**：画不出来应当是「窗口空着但进程活着」）。
@@ -238,6 +263,61 @@ pub struct Frame<'a> {
     /// 字符串查找、**没有** `HashMap`、**没有**逐行的主题匹配 —— 见本文件顶部
     /// 「性能为什么没退化」那一节。
     pub theme: &'a Theme,
+    /// **批次 1.2（PLAN §3）**：这一帧的标签栏 —— 布局 + 每个标签要画的字。
+    ///
+    /// `None` = 这一帧不画标签栏（只有一个文档 / 或者正文区顶部那条通道被
+    /// 关窗面板、备份提示、输入条、搜索条之一占着 —— 见 `tabbar` 模块文档的
+    /// 「两者不共存」）。**判据不在本文件里**：`app::paint` 用
+    /// `tabbar::layout` 算好再传进来，绘制层只照着画。
+    ///
+    /// # 为什么这里是一个已经算好的布局，而不是「N 个标题 + 客户区宽」
+    ///
+    /// 因为**命中测试与绘制必须用同一个布局值**。若绘制层自己在这里调
+    /// `tabbar::layout` 算一次、`app::ClickAt` 在点击时再算一次，两次的输入
+    /// 只要有一处不同（比如点击那一刻正好 `top_channel` 变了），用户就会
+    /// 「点到标签却跳了光标」。传进来一个值，就没有第二次计算的机会。
+    pub tabs: Option<&'a TabStrip>,
+}
+
+/// **批次 1.2**：标签栏这一帧要画的东西（与 `tabbar::TabLayout` 配对）。
+///
+/// 两个字段的分工：`layout` 说**画哪儿**，`titles` 说**画什么**。
+/// 分开是因为 `TabLayout` 是纯几何（可以只用数字构造）、而标题是 UTF-16
+/// （GDI 要的形态）—— 混成一个结构会让命中测试的测试需要造一堆字符串。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabStrip {
+    /// 这一帧的几何（`slots[i]` 与 `titles[i]` 一一对应）。
+    ///
+    /// # 批次 1.2：它在 `paint` 里**每帧**由 `titles` + 客户区宽度算出来
+    ///
+    /// 这一点与 `AppState::tabs` 里存的东西是**两个时刻**的两个值：
+    /// `AppState::tabs` 存「有哪些标签、谁是活动的、谁脏」，`TabStrip::layout`
+    /// 是「按**这一帧**的宽度排出来」的结果。
+    ///
+    /// 为什么不在 `refresh_tabs` 就算好：`WM_SIZE` 改了客户区宽度但主线程可能
+    /// 还没有取到任何消息（窗口刚被拖宽、用户还没按任何键），此时若布局是旧的，
+    /// 标签栏就会在「拖宽之后、下一次按键之前」停在旧位置。放进 `paint` 之后，
+    /// 任何一次重绘都按**当前**宽度排版 —— 布局永远不会落后于窗口。
+    ///
+    /// 命中测试（`app::apply_click`）读的是 `AppState::tabs_last_layout`，那是
+    /// **上一帧真的画出去的那份** —— 与用户眼睛看到的一致（见那里的文档）。
+    pub layout: crate::tabbar::TabLayout,
+    /// 每个标签的显示文字（UTF-16，已含脏标记，`DT_END_ELLIPSIS` 会截断）。
+    pub titles: Vec<Vec<u16>>,
+    /// 活动标签的下标（`None` = 不画活动标记 —— 只可能在 `slots` 为空时出现）。
+    pub active: Option<usize>,
+    /// 哪些标签是脏的（与 `titles` 平行；`true` 的那一个额外画一个 `●`）。
+    ///
+    /// # 为什么脏标记是**单独一个字段**而不是拼进 `titles`
+    ///
+    /// 因为 `DT_END_ELLIPSIS` 会从**右边**截断：`● very-long-name.txt` 截断之后
+    /// 先消失的恰好是**文件名**（`● very-lo…`），而用户最需要看到的就是文件名。
+    /// 所以脏标记画在标题**左边固定那一格**、与标题分开两次调用。
+    ///
+    /// 这也让「脏」这件事在类型上是可见的：`app` 每帧从
+    /// `Buffer::is_dirty()` 直接填，不经过任何字符串拼装 —— 于是它不可能与
+    /// 标题栏那个 `*` 的口径分叉（两者都读同一个 `Document::is_dirty`）。
+    pub dirty: Vec<bool>,
 }
 
 /// 字体对象（`Drop` 时删除）。
@@ -313,9 +393,20 @@ struct Resources {
     caret: Brush,
     prompt_bg: Brush,
     prompt_edge: Brush,
+    /// **批次 1.2**：标签栏底带的画刷（`ui.tabbar_bg`）。
+    tabbar_bg: Brush,
+    /// **批次 1.2**：活动标签的底（`ui.tab_active_bg`）。
+    ///
+    /// 为什么不是「先铺底带、再把活动标签刷成正文色」：那样活动标签的底色
+    /// 必须等于 `ui.bg` 才能与正文连成一片，而主题表里 `tab_active_bg` 是一个
+    /// **独立字段**（高对比主题下它等于底带的黑，浅色主题下它是纯白）。
+    /// 一个独立画刷让「主题想怎么配」不受绘制顺序的约束。
+    tab_active_bg: Brush,
     body_font: Font,
     gutter_font: Font,
     status_font: Font,
+    /// **批次 1.2**：标签栏字体（非等宽的雅黑 —— 文件名里有中文）。
+    tab_font: Font,
 }
 
 impl Resources {
@@ -356,12 +447,22 @@ impl Resources {
                 .ok_or(DrawFault::NoResource("CreateSolidBrush(prompt_bg)"))?,
             prompt_edge: Brush::solid(ui.prompt_edge)
                 .ok_or(DrawFault::NoResource("CreateSolidBrush(prompt_edge)"))?,
+            // **批次 1.2**：标签栏的两个底（+ 标签栏字体）。三个资源是**常驻**的
+            // —— 即使这一帧不画标签栏也要建出来：`Resources::new` 的形状如果随
+            // 「这一帧画什么」变化，就成了第二个「哪些资源可用」的判据。
+            // 多建 1 个画刷 + 1 个字体 = 两次 GDI 调用，与 P8 之前相比可忽略。
+            tabbar_bg: Brush::solid(ui.tabbar_bg)
+                .ok_or(DrawFault::NoResource("CreateSolidBrush(tabbar_bg)"))?,
+            tab_active_bg: Brush::solid(ui.tab_active_bg)
+                .ok_or(DrawFault::NoResource("CreateSolidBrush(tab_active_bg)"))?,
             body_font: Font::new(BODY_FACE, body_h, true)
                 .ok_or(DrawFault::NoResource("CreateFontIndirectW(body)"))?,
             gutter_font: Font::new(BODY_FACE, gutter_h, true)
                 .ok_or(DrawFault::NoResource("CreateFontIndirectW(gutter)"))?,
             status_font: Font::new(STATUS_FACE, status_h, false)
                 .ok_or(DrawFault::NoResource("CreateFontIndirectW(status)"))?,
+            tab_font: Font::new(STATUS_FACE, scale_px(TAB_FONT_HEIGHT, scale), false)
+                .ok_or(DrawFault::NoResource("CreateFontIndirectW(tab)"))?,
         })
     }
 }
@@ -649,6 +750,31 @@ pub fn draw_frame(
     // **帧开始时取一次**（见本函数文档的「主题在帧开始时取一次」）。
     let ui = &frame.theme.ui;
 
+    // **批次 1.2**：标签栏占正文区**顶部**那一条，正文整体下移它的高度。
+    //
+    // # 为什么「下移」而不是「盖住第一行」
+    //
+    // 盖住第一行会让用户看到的正文行数少一行，而 `AppState::page_rows`
+    // （由 `WM_SIZE` 按 `body_h` 算）**不知道**标签栏存在 —— 于是
+    // 「看到的行数」与「以为自己能显示的行数」会分叉，`PageDown` 会跳错量。
+    //
+    // 下移之后这条分叉仍然存在（`page_rows` 还是按整个 body 算的），但它
+    // 变成**保守**的那一侧：版本 A 多排一行、只画得下少一行，最后那一行
+    // 被 `max_rows` 裁掉 —— 用户看到的是完整的行，只是**底部**少一行。
+    // 另一种做法（把 `tab_h` 从 `page_rows` 里扣掉）要改 `WM_SIZE` /
+    // `refollow` / `current_grid` 三处的高度口径，那是「一次动两层」。
+    //
+    // 这条取舍写在 `tabbar` 模块文档里也有一份（「标签栏与正文的上下关系」），
+    // 两处不能分叉，所以这里只留指向。
+    let tabs = frame.tabs;
+    let tab_h = tabs
+        .map(|t| t.layout.bar.map(|b| b.bottom - b.top).unwrap_or(0))
+        .unwrap_or(0)
+        .min(body_h);
+    // 正文第一行的 y（相对客户区）。没有标签栏时它就是 `top_pad`（与批次 1.2
+    // 之前**逐字节相同**）。所有用到 `top_pad` 的地方都改用它。
+    let text_top = top_pad + tab_h;
+
     let res = Resources::new(scale, ui)?;
 
     // ── 1) 背景：**只填脏区域** ────────────────────────────────────────
@@ -696,6 +822,27 @@ pub fn draw_frame(
     let draw_body = frame.dirty.body || frame.dirty.whole_window;
     let draw_status = frame.dirty.status_bar || frame.dirty.whole_window;
 
+    // ── 1.5) 标签栏（批次 1.2）────────────────────────────────────────
+    //
+    // 画在正文**之前**：它是 chrome（`FillRect` 两条 + 每标签一次 `DrawTextW`），
+    // 正文随后从 `text_top` 往下画，两者**不可能重叠**（`text_top == tab_h 之下`）。
+    // 这也意味着标签栏不参与「正文行被裁掉」那条逻辑 —— 它不占正文的行预算。
+    //
+    // 它只在 `draw_body` 时画：标签栏在**脏区域**上属于正文区那一条矩形，
+    // 于是「滚动只重画正文区」这条纪律对它同样成立（切换标签时整窗脏、
+    // 滚动时它本来就不变）。
+    if draw_body {
+        if let Some(tabs) = tabs {
+            if let Some(bar) = tabs.layout.bar {
+                stats.tab_bar_height = tab_h;
+                stats.tabs_drawn = tabs.layout.slots.len();
+                draw_tab_strip(hdc, w, ui, &res, tabs, scale);
+                let _ = bar; // 几何由 `tabs.layout` 提供，这里只借它算出的高度。
+            }
+        }
+    }
+
+
     // SAFETY: 所有 GDI 调用都在同一个有效 HDC 上；每个 `SelectObject` 的旧对象都会被选回。
     unsafe {
         let _ = SetBkMode(hdc, TRANSPARENT);
@@ -733,7 +880,7 @@ pub fn draw_frame(
                 let _ = ExtTextOutW(
                     hdc,
                     geo.text_x,
-                    top_pad + geo.baseline_off,
+                    text_top + geo.baseline_off,
                     Default::default(),
                     None,
                     windows::core::PCWSTR(msg.as_ptr()),
@@ -742,13 +889,13 @@ pub fn draw_frame(
                 );
                 SelectObject(hdc, old_body);
             } else {
-                let max_rows = ((body_h - top_pad) / geo.row_h).max(0) as usize;
+                let max_rows = ((body_h - text_top) / geo.row_h).max(0) as usize;
                 let draw_n = frame.rows.len().min(max_rows);
                 stats.text_rows = draw_n;
 
                 // 当前行高亮带（先画带子，再画字，否则字会被盖掉）。
                 if (frame.caret_row as usize) < draw_n {
-                    let y = top_pad + frame.caret_row as i32 * geo.row_h;
+                    let y = text_top + frame.caret_row as i32 * geo.row_h;
                     let _ = fill(
                         hdc,
                         &res.current_bg,
@@ -769,7 +916,7 @@ pub fn draw_frame(
                     if row as usize >= draw_n || x1 <= x0 {
                         continue;
                     }
-                    let y = top_pad + row as i32 * geo.row_h;
+                    let y = text_top + row as i32 * geo.row_h;
                     let left = geo.text_x + x0 as i32 * geo.char_w;
                     let right = geo.text_x + x1 as i32 * geo.char_w;
                     let _ = fill(
@@ -793,7 +940,7 @@ pub fn draw_frame(
                     if row.line.units.is_empty() {
                         continue; // 空行没有要画的字形；跳过这次调用能省一点
                     }
-                    let y = top_pad + i as i32 * geo.row_h + geo.baseline_off;
+                    let y = text_top + i as i32 * geo.row_h + geo.baseline_off;
                     // 这一行的颜色区间（不足时当空 —— 那一行整行默认色）。
                     let spans = frame.colours.get(i).filter(|s| !s.is_empty());
                     // `frame.theme` 是引用，传进纯函数不复制任何东西；
@@ -866,7 +1013,7 @@ pub fn draw_frame(
                     let wide: Vec<u16> = label.encode_utf16().collect();
                     let tw = geo.char_w * wide.len() as i32;
                     // 右对齐：终点固定在 `gutter_w - GUTTER_PADDING`。
-                    let y = top_pad + i as i32 * geo.row_h + geo.baseline_off;
+                    let y = text_top + i as i32 * geo.row_h + geo.baseline_off;
                     let _ = ExtTextOutW(
                         hdc,
                         geo.gutter_w - scale_px(GUTTER_PADDING, scale) - tw,
@@ -889,7 +1036,7 @@ pub fn draw_frame(
                 // 白光标画在白底上等于没有光标）；当前行另有一条行首竖线
                 // （`ui.current_line_edge`）作为更柔和的锚点。
                 if (frame.caret_row as usize) < draw_n {
-                    let cy = top_pad + frame.caret_row as i32 * geo.row_h;
+                    let cy = text_top + frame.caret_row as i32 * geo.row_h;
                     // 行首竖线（贴着行号槽右缘，与正文左缘对齐）。
                     let _ = fill(
                         hdc,
@@ -1045,6 +1192,142 @@ pub fn draw_frame(
     }
 
     Ok(stats)
+}
+
+/// **批次 1.2**：把标签栏画出来（底色两条 + 每个标签一行字）。
+///
+/// # 它为什么是一个独立函数
+///
+/// `draw_frame` 已经 400 行了。标签栏的绘制与正文之间**只有一处交集**
+/// （`text_top`，见 `draw_frame` 里那段注释），其余全部独立 —— 把它抽出来之后
+/// 「正文的绘制路径」读起来与批次 1.2 之前一模一样。
+///
+/// # 画什么，按顺序
+///
+/// ```text
+/// ① 底带：从 (0,0) 到 (w, bar_h)，用 ui.tabbar_bg —— 铺满整宽
+/// ② 活动标签的底：用 ui.tab_active_bg 盖在它那一格上
+/// ③ 每个标签的字：脏标记（固定格宽）+ 文件名（DT_END_ELLIPSIS）
+/// ```
+///
+/// ## 为什么活动标签**没有边框**，只靠底色
+///
+/// 边框要 4 条 `FillRect`（或一次 `FrameRect`），而 `FillRect` 是本项目唯一用过的
+/// 填充原语（`view` 里一次 `Rectangle` / `FrameRect` 都没有 —— 它们会走 GDI 的
+/// 画笔状态机，比 `FillRect` 慢且更容易在 DPI 下糊成 2 px）。
+/// 底色在 5 套主题里都已经与底带不同（`the_active_tab_is_visually_distinct_from_the_inactive_ones`
+/// 断言了这一点），所以边框不带来任何新信息。
+///
+/// ## 为什么用 `DrawTextW` 而不是 `ExtTextOutW`（**这一处是破例**）
+///
+/// 正文那条纪律（「滚动重绘用 `ExtTextOutW`，不要用 `DrawText`」，
+/// GDI-ASSESSMENT §3.2）针对的是「一屏 26 行、每行几百字节」。标签栏是
+/// **N 个标签、每个一次**，而且这一帧只在 `draw_body` 时才发生。与状态栏
+/// 破例的理由完全相同（见 `draw_frame` 里状态栏那一段的长注释）：
+/// `DT_END_ELLIPSIS` 与垂直居中都是**我们要的行为**，自己算要各写一遍，
+/// 而每帧多出来的成本是 N 次单行 `DrawTextW`（N 通常 ≤ 5）。
+///
+/// ## 脏标记为什么单独画在前面的固定格子里
+///
+/// 见 [`TabStrip::dirty`] 的文档：`DT_END_ELLIPSIS` 从右边截断，若把 `●` 拼进
+/// 标题，截断会先吃掉文件名。
+fn draw_tab_strip(
+    hdc: HDC,
+    w: i32,
+    ui: &crate::theme::UiColours,
+    res: &Resources,
+    tabs: &TabStrip,
+    scale: f32,
+) {
+    let Some(bar) = tabs.layout.bar else {
+        return;
+    };
+    // ① 底带：铺满整宽（右侧空带也是标签栏的一部分，不能露出正文底）。
+    let _ = fill(
+        hdc,
+        &res.tabbar_bg,
+        RECT {
+            left: 0,
+            top: bar.top,
+            right: w.max(bar.right),
+            bottom: bar.bottom,
+        },
+    );
+    // ② 活动标签的底。
+    if let Some(i) = tabs.active {
+        let _ = tabs.layout.slots.get(i).map(|slot| {
+            fill(
+                hdc,
+                &res.tab_active_bg,
+                RECT {
+                    left: slot.left,
+                    top: slot.top,
+                    right: slot.right,
+                    bottom: slot.bottom,
+                },
+            )
+        });
+    }
+    // ③ 每个标签的字。
+    //
+    // SAFETY: hdc 由 `draw_frame` 保证在 BeginPaint/EndPaint 之间；字体只在这里
+    // 选入一次、函数返回前选回旧对象。
+    unsafe {
+        let old = SelectObject(hdc, res.tab_font.0);
+        let pad = scale_px(TAB_TEXT_PAD, scale);
+        let dirty_w = scale_px(TAB_DIRTY_SLOT, scale);
+        for (i, slot) in tabs.layout.slots.iter().enumerate() {
+            let active = tabs.active == Some(i);
+            let fg = if active { ui.tab_active_fg } else { ui.tab_fg };
+            // 脏标记：固定格宽，画在最左（与有没有它无关，文件名都从同一列起）。
+            let dirty = tabs.dirty.get(i).copied().unwrap_or(false);
+            if dirty {
+                let _ = SetTextColor(hdc, COLORREF(ui.tab_dirty_fg));
+                let mut mark: Vec<u16> = "●".encode_utf16().collect();
+                let mut rc = RECT {
+                    left: slot.left + pad,
+                    top: slot.top,
+                    right: slot.left + pad + dirty_w,
+                    bottom: slot.bottom,
+                };
+                let _ = DrawTextW(
+                    hdc,
+                    &mut mark[..],
+                    &mut rc,
+                    DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
+                );
+            }
+            // 文件名：从脏标记格子之后起，到标签右缘减一个内边距。
+            let Some(title) = tabs.titles.get(i) else {
+                continue;
+            };
+            if title.is_empty() {
+                continue;
+            }
+            let left = slot.left + pad + dirty_w;
+            let right = slot.right - pad;
+            if right <= left {
+                // 标签窄到连一个字都放不下（`MIN_TAB_WIDTH` 之下不该发生，
+                // 但右边距在极小窗口下可能把它压到 0）：不画，而不是画出格子。
+                continue;
+            }
+            let _ = SetTextColor(hdc, COLORREF(fg));
+            let mut buf: Vec<u16> = title.clone();
+            let mut rc = RECT {
+                left,
+                top: slot.top,
+                right,
+                bottom: slot.bottom,
+            };
+            let _ = DrawTextW(
+                hdc,
+                &mut buf[..],
+                &mut rc,
+                DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS,
+            );
+        }
+        SelectObject(hdc, old);
+    }
 }
 
 /// 十进制位数（`0` → 1，`1000` → 4）。
@@ -1870,7 +2153,6 @@ mod tests {
         }
     }
 }
-
 
 
 

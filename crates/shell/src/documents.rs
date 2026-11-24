@@ -307,15 +307,36 @@ impl Documents {
 
     /// 切到下一个缓冲（`Ctrl+Tab` 的形状）。只有一个缓冲时返回 `false`。
     ///
-    /// `#[allow(dead_code)]`：这是 1.2 的 `Ctrl+Tab` 要接的那个方法（「只有一个
-    /// 缓冲时不吞键」的判据就是它的返回值）。本批次只做模型层，所以先留在这里。
-    #[allow(dead_code)]
+    /// 见 [`Documents::cycle_back`] 是它的反向版本；两个函数共用「只有一个缓冲时
+    /// 返回 `false`」这一条判据（`Ctrl+Tab` 该不该吞键的唯一依据）。
     pub fn cycle(&mut self) -> bool {
         if self.buffers.len() <= 1 {
             return false;
         }
         let next = (self.active + 1) % self.buffers.len();
         self.switch_to(next)
+    }
+
+    /// 切到上一个缓冲（`Ctrl+Shift+Tab` 的形状）。只有一个缓冲时返回 `false`。
+    ///
+    /// # 为什么它单独一个方法，而不是 `cycle(direction)` 加一个参数
+    ///
+    /// 因为方向在**键盘**那一侧已经是一个 `bool` 了（`ScrollOp::CycleTab` 的
+    /// `forward`）。在这一层再加一个 `bool` 参数，就等于把同一个 `if` 从
+    /// `app.rs` 搬到容器里 —— 而容器该回答的是「上一个是谁」，不是「方向该不该
+    /// 反过来」。两个方法各自是 4 行，读起来比一个带 `if` 的 6 行更直。
+    ///
+    /// # 环绕与 `usize` 下溢
+    ///
+    /// `active == 0` 时 `0 - 1` 会下溢（debug 下 panic、release 下绕到 `usize::MAX`）。
+    /// 所以写成 `+ len - 1` 再取模 —— 对一个 `usize` 加一个正整数再取模，
+    /// 在 `len ≥ 2` 时不溢出（`active < len`，所以和 `< 2·len ≤ usize::MAX`）。
+    pub fn cycle_back(&mut self) -> bool {
+        if self.buffers.len() <= 1 {
+            return false;
+        }
+        let prev = (self.active + self.buffers.len() - 1) % self.buffers.len();
+        self.switch_to(prev)
     }
 
     /// 加一个缓冲并**切到它**（「打开另一个文件」的形状）。

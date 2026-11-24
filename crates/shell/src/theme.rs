@@ -92,6 +92,30 @@ pub struct UiColours {
     pub prompt_bg: u32,
     /// 输入条底部的强调线（与状态栏同色，与「这是 UI 控件」呼应）。
     pub prompt_edge: u32,
+    /// **批次 1.2**：标签栏那条底带的颜色（标签之外的区域，铺满整宽）。
+    ///
+    /// 它刻意**比正文底深一档**（`bg` → `gutter_bg` 那一档）：标签栏必须能被一眼
+    /// 认成「一条 chrome」而不是「正文的第一行」，而唯一的信号就是底色。
+    pub tabbar_bg: u32,
+    /// **批次 1.2**：活动标签的底色。
+    ///
+    /// 取 `bg`（正文底）—— 这是「活动标签与正文连成一片」的经典表达：它看起来
+    /// 像一张纸从正文里伸上来。非活动标签取 `tabbar_bg`（比正文深），两者因此
+    /// **靠明度**就能分开，不必再画边框。
+    pub tab_active_bg: u32,
+    /// **批次 1.2**：活动标签的字色。
+    ///
+    /// 与正文同为 `fg`：活动标签上的文件名是「你正在看的那份东西」的名字，
+    /// 它的可读性等级应当与正文一致。
+    pub tab_active_fg: u32,
+    /// **批次 1.2**：非活动标签的字色（淡一档 —— 与行号槽的字同色）。
+    pub tab_fg: u32,
+    /// **批次 1.2**：脏标记（`●`）的颜色。
+    ///
+    /// **必须是强调色**，不能是 `tab_fg` 的变体：脏标记的意义是「这个文件有
+    /// 未保存的改动」，它在 5 套主题里都必须跳出来（否则用户会以为存过了）。
+    /// 取各主题自己最醒目的那一档（`#FFFFFF` / `#000000` / 强调蓝 / 纯白 / 橙）。
+    pub tab_dirty_fg: u32,
 }
 
 impl UiColours {
@@ -113,6 +137,13 @@ impl UiColours {
         selection_bg: 0x0078_4F26,    // #264F78（VS Code Dark+ 的选区色）
         prompt_bg: 0x002D_2D30,       // #2D3030 → 见下行注释
         prompt_edge: 0x00CC_7A00,     // #007ACC（与状态栏同色）
+        // **批次 1.2**：标签栏。`#252526` 是 VS Code Dark+ 的侧栏/标签栏底；
+        // 活动标签取正文底（`#1E1E1E`）—— 「与正文连成一片」。
+        tabbar_bg: 0x0026_2525,       // #252526
+        tab_active_bg: 0x001E_1E1E,   // #1E1E1E（= bg）
+        tab_active_fg: 0x00D4_D4D4,   // #D4D4D4（= fg）
+        tab_fg: 0x0085_8585,          // #858585（= gutter_fg）
+        tab_dirty_fg: 0x00FF_FFFF,    // #FFFFFF
     };
 
     /// **VS Code Light+** 的界面色。
@@ -142,6 +173,13 @@ impl UiColours {
         selection_bg: 0x00FF_D6AD,    // #ADD6FF（Light+ 的选区色）
         prompt_bg: 0x002E_2D2A,       // #2A2D2E（Light+ 的深色浮层）
         prompt_edge: 0x00CC_7A00,     // #007ACC
+        // **批次 1.2**：标签栏取 Light+ 的 `#ECECEC`（侧栏）；活动标签取纯白
+        // （与正文连成一片）。脏标记在黑字底上必须是**黑**的 —— 白点看不见。
+        tabbar_bg: 0x00EC_ECEC,       // #ECECEC
+        tab_active_bg: 0x00FF_FFFF,   // #FFFFFF（= bg）
+        tab_active_fg: 0x0000_0000,   // #000000（= fg）
+        tab_fg: 0x006E_6E6E,          // #6E6E6E
+        tab_dirty_fg: 0x0000_0000,    // #000000
     };
 
     /// **Solarized Dark** 的界面色（十六色表里的 `base03` / `base02` / `base01` / `base0`）。
@@ -165,6 +203,14 @@ impl UiColours {
         selection_bg: 0x0056_5407,    // #075456（Solarized 推荐的选区：base02 加深）
         prompt_bg: 0x0042_3607,       // #073642 base02
         prompt_edge: 0x00DE_4B26,     // #268BD2 blue
+        // **批次 1.2**：标签栏底取 `base02`（与行号槽同色：两者都是 chrome），
+        // 活动标签取 `base03`（正文底）。脏标记取 Solarized 的 yellow `#B58900`
+        // —— 它是这套主题里唯一「不与语法色撞车」的强调色。
+        tabbar_bg: 0x0042_3607,       // #073642 base02
+        tab_active_bg: 0x0036_2B00,   // #002B36 base03（= bg）
+        tab_active_fg: 0x00A1_8394,   // #839496 base0（= fg）
+        tab_fg: 0x00A1_9189,          // #8991A1 base1（= gutter_fg）
+        tab_dirty_fg: 0x0000_89B5,    // #B58900 yellow 的 BGR
     };
 
     /// **VS Code Dark High Contrast** 的界面色：纯黑底 + 纯白字 + 一条白框感的
@@ -183,6 +229,15 @@ impl UiColours {
         selection_bg: 0x0000_8B00,    // #008B00（HC 的选区：深绿，白字仍可读）
         prompt_bg: 0x0000_0000,       // #000000
         prompt_edge: 0x00FF_FFFF,     // #FFFFFF
+        // **批次 1.2**：高对比主题的标签栏**不能靠底色区分**（底全是纯黑，
+        // 任何灰都会把对比度拉下来）。活动与非活动只能靠**字色**分：
+        // 活动的纯白、非活动的深灰。这是这一套主题里唯一允许的
+        // 「同一套底、两种字色」—— 它在别处会显得偷懒，在这里是唯一守规矩的做法。
+        tabbar_bg: 0x0000_0000,       // #000000
+        tab_active_bg: 0x0000_0000,   // #000000（底不变，靠字色区分）
+        tab_active_fg: 0x00FF_FFFF,   // #FFFFFF
+        tab_fg: 0x0080_8080,          // #808080
+        tab_dirty_fg: 0x00FF_FFFF,    // #FFFFFF
     };
 
     /// **Monokai** 的界面色（Monokai 的 `background` / `foreground` / `selection`）。
@@ -212,6 +267,14 @@ impl UiColours {
         selection_bg: 0x0023_5439,     // #395423 → Monokai 选区 #395423 的 BGR
         prompt_bg: 0x0016_1A49,       // #491A16
         prompt_edge: 0x001F_97FD,     // #FD971F
+        // **批次 1.2**：Monokai 的标签栏底取它自己的 `#1E1F1C`（比正文底
+        // `#272822` 深一档）；活动标签取正文底。脏标记用 Monokai 的橙
+        // （`tab_active_fg` 之外的第二个强调色，与状态栏同色系）。
+        tabbar_bg: 0x001C_1F1E,       // #1E1F1C（正文底 #272822 的 BGR 是 0x00222827，比它深一档）
+        tab_active_bg: 0x0022_2827,   // #272822（= bg）
+        tab_active_fg: 0x00F8_F8F2,   // #F8F8F2（= fg）
+        tab_fg: 0x005E_7175,          // #75715E（= gutter_fg）
+        tab_dirty_fg: 0x001F_97FD,    // #FD971F（Monokai 的橙）
     };
 }
 
@@ -415,8 +478,12 @@ mod tests {
             .zip(Theme::ALL.iter().copied())
     }
 
-    /// `COLORREF` 的 11 个字段（顺序不影响断言，只为遍历）。
-    fn ui_fields(ui: &UiColours) -> [(&'static str, u32); 12] {
+    /// `COLORREF` 的全部字段（顺序不影响断言，只为遍历）。
+    ///
+    /// **批次 1.2 起是 17 项**（原 12 + 标签栏 5）。新增主题时最容易犯的错
+    /// （抄 RGB 顺序）在这一条上对**每一套 × 每一项**都跑 —— 所以漏一个字段
+    /// 就等于少一格保护，字段数在这里是硬编码的、改了要改这里。
+    fn ui_fields(ui: &UiColours) -> [(&'static str, u32); 17] {
         [
             ("bg", ui.bg),
             ("fg", ui.fg),
@@ -430,6 +497,11 @@ mod tests {
             ("selection_bg", ui.selection_bg),
             ("prompt_bg", ui.prompt_bg),
             ("prompt_edge", ui.prompt_edge),
+            ("tabbar_bg", ui.tabbar_bg),
+            ("tab_active_bg", ui.tab_active_bg),
+            ("tab_active_fg", ui.tab_active_fg),
+            ("tab_fg", ui.tab_fg),
+            ("tab_dirty_fg", ui.tab_dirty_fg),
         ]
     }
 
@@ -515,6 +587,13 @@ mod tests {
         assert_eq!(ui.selection_bg, 0x0078_4F26);
         assert_eq!(ui.prompt_bg, 0x002D_2D30);
         assert_eq!(ui.prompt_edge, 0x00CC_7A00);
+        // **批次 1.2**：标签栏的 5 项也在这一条里钉住 —— 它们同样是
+        // 「先有截图、后有主题表」的那一批值。
+        assert_eq!(ui.tabbar_bg, 0x0026_2525);
+        assert_eq!(ui.tab_active_bg, 0x001E_1E1E);
+        assert_eq!(ui.tab_active_fg, 0x00D4_D4D4);
+        assert_eq!(ui.tab_fg, 0x0085_8585);
+        assert_eq!(ui.tab_dirty_fg, 0x00FF_FFFF);
     }
 
     #[test]
@@ -560,6 +639,69 @@ mod tests {
                     "{name}：{what}色 {c:#010x} 在{bgn} {bg:#010x} 上太接近"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn tab_labels_stay_readable_in_both_states() {
+        // **批次 1.2**：标签栏是唯一一个「同一块区域上两套字号/字色同时出现」的
+        // 地方 —— 活动标签的字压 `tab_active_bg`，非活动的字压 `tabbar_bg`。
+        // 两条都必须读得出来，否则「哪个是活动的」这个问题就无从回答。
+        //
+        // 判据与 `text_stays_readable_against_its_own_background` 同一条
+        // （三通道和相差 ≥ 200），只是这里要**跨底色**比。
+        let lum = |v: u32| -> i32 {
+            (((v >> 16) & 0xFF) + ((v >> 8) & 0xFF) + (v & 0xFF)) as i32
+        };
+        for (name, theme) in each() {
+            let ui = &theme.ui;
+            assert!(
+                (lum(ui.tab_active_fg) - lum(ui.tab_active_bg)).abs() >= 200,
+                "{name}：活动标签的字 {:#010x} 在底 {:#010x} 上太接近",
+                ui.tab_active_fg,
+                ui.tab_active_bg
+            );
+            assert!(
+                (lum(ui.tab_fg) - lum(ui.tabbar_bg)).abs() >= 200,
+                "{name}：非活动标签的字 {:#010x} 在底 {:#010x} 上太接近",
+                ui.tab_fg,
+                ui.tabbar_bg
+            );
+            // 脏标记压在哪一种标签上都可能出现（脏的可能是活动那个，也可能不是），
+            // 所以它对**两种底**都必须可读。这一条是「脏标记不能偷懒取 tab_fg」的
+            // 硬理由：`tab_fg` 对 `tabbar_bg` 够，但对 `tab_active_bg` 未必。
+            assert!(
+                (lum(ui.tab_dirty_fg) - lum(ui.tab_active_bg)).abs() >= 200,
+                "{name}：脏标记 {:#010x} 在活动标签底上不可读",
+                ui.tab_dirty_fg
+            );
+        }
+    }
+
+    #[test]
+    fn the_active_tab_is_visually_distinct_from_the_inactive_ones() {
+        // 验收标准里那句「活动标签与非活动标签视觉可区分」的可执行形式。
+        //
+        // # 为什么允许高对比主题「底相同」
+        //
+        // 高对比主题的全部意义是「纯黑底 + 纯白字」，往标签栏里放一块灰底就
+        // 直接违反它自己的前提（`HIGH_CONTRAST` 的文档里写了这一条）。
+        // 所以判据是「底不同 **或** 字不同」—— 两者都不行才算错。
+        for (name, theme) in each() {
+            let ui = &theme.ui;
+            let bg_differs = ui.tab_active_bg != ui.tabbar_bg;
+            let fg_differs = ui.tab_active_fg != ui.tab_fg;
+            assert!(
+                bg_differs || fg_differs,
+                "{name}：活动标签与非活动标签在底色与字色上都一样，用户看不出哪个是当前的"
+            );
+        }
+        // 五套里**只有**高对比走「底相同、靠字色分」这条路（见上）。
+        for (name, theme) in each().filter(|(n, _)| *n != "high-contrast") {
+            assert_ne!(
+                theme.ui.tab_active_bg, theme.ui.tabbar_bg,
+                "{name}：除高对比主题外，活动标签必须靠底色区分"
+            );
         }
     }
 

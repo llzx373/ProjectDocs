@@ -530,6 +530,35 @@ struct AppState {
     /// 存下标就等于「谁是权威」只有一个答案（`theme::Theme::ALL`），
     /// 而万一将来要在运行期改某套主题，也只需要改那张表。
     theme: crate::theme::ThemeName,
+    /// **批次 1.2（PLAN §3）**：标签栏要画的东西（`None` = 这一帧不画）。
+    ///
+    /// # 它是 `WindowRun::documents` 的**绘制镜像**
+    ///
+    /// `WM_PAINT` 读不到 `WindowRun`（那里是主线程的权威值，`Document` 由
+    /// `&mut` 独占）。所以主线程每帧算好一份「画什么」写在这里，
+    /// 与 `close_prompt` / `search_bar` / `colours` 同一条纪律：
+    /// 窗口过程能看到的只是**要画什么**，不是结果集。
+    ///
+    /// # 为什么不是「N 个标题 + 活动下标」而是**一个已经算好的布局**
+    ///
+    /// 见 `view::Frame::tabs` 的文档：绘制与命中测试必须用**同一个布局值**，
+    /// 否则用户会「点到标签却跳了光标」。所以布局在 `paint` 里按**当前**客户区
+    /// 宽度算一次（见 [`paint`] 的 ①.5 步），存进 `tabs_last_layout`，
+    /// `ClickAt` 原样拿去 `tabbar::hit_test`。
+    tabs: Option<view::TabStrip>,
+    /// **批次 1.2**：上一帧**真的画出去**的那份标签栏几何。
+    ///
+    /// # 为什么它与 `tabs.layout` 是两个字段
+    ///
+    /// `tabs.layout` 是「这一帧要按当前宽度排成什么样」，`tabs_last_layout` 是
+    /// 「屏幕**现在**显示的是哪几个矩形」。正常路径下两者相等（`paint` 每次
+    /// 都重新排），但**窗口刚被拖宽、还没有任何一帧画出来**的那一刻它们不同 ——
+    /// 而点击恰恰可能发生在那一刻。
+    ///
+    /// 命中测试用**后者**：用户点的是他眼睛看到的那个标签，而屏幕上的标签是按
+    /// `tabs_last_layout` 画的。用「将要画」的那份去命中，就会出现「点到了
+    /// 一个还没画出来的位置」。
+    tabs_last_layout: crate::tabbar::TabLayout,
 }
 
 /// **P7**：搜索条在窗口过程那一侧的形态（只有绘制需要的东西）。
@@ -721,6 +750,8 @@ impl AppState {
             // 在这里读一次而不是每次绘制：环境变量只在启动时可信，而且
             // `std::env::var` 会分配一个 `String` —— 绝不能进 `WM_PAINT`。
             theme: crate::theme::from_env(),
+            tabs: None,
+            tabs_last_layout: crate::tabbar::TabLayout::default(),
         }
     }
 
@@ -842,6 +873,23 @@ pub struct WindowRun {
     /// `active()` 的文档）。把它搬进 `Buffer` 会让 1.1 顺带定义「每个标签一个独立
     /// 搜索会话」这个产品决定，而那不是本批次的范围。留在这里，1.2 改一行即可。
     pub search: Option<SearchState>,
+    /// **批次 1.2（PLAN §3）**：关窗确认面板正在问的是**哪一个标签**要关
+    /// （`None` = 面板问的是「要不要退出窗口」）。
+    ///
+    /// # 为什么一个 `Option<usize>` 就够（而不是一个枚举）
+    ///
+    /// 面板上只需要区分两件事：**退出窗口** 与 **关一个标签**。前者是
+    /// `WM_CLOSE`（`Alt+F4` / ×），它的语义不是「关哪一个」，所以用 `None`。
+    /// 后者只需要知道关哪一个 —— 而「哪一个」在面板弹出到用户回答之间**不会变**
+    /// （面板开着时三层拦截吞掉了所有能切标签的键与点击，见 `key_ops` 的表）。
+    ///
+    /// # 为什么它不放进 `Buffer`
+    ///
+    /// 判据与 `asking_close` 相同（「它描述的是不是『哪个文件』」）：它是**一次
+    /// 待回答的提问**的状态，不是某个文件的属性。而且它必须与 `asking_close`
+    /// 同生共死 —— 两个字段一起进、一起出（`note_close_prompt` 之后的那一行），
+    /// 放进两个地方就会有一次「面板关了但标记还在」的可能。
+    pub closing_tab: Option<usize>,
 }
 
 /// **P7**：一次搜索会话的全部状态。
@@ -917,6 +965,9 @@ impl SearchState {
 }
 
 /// 跑一次完整的窗口启动：建窗 →（映射）→ 显示 → 首帧 → 提交。
+///
+/// 多文件（`editor a.txt b.txt`）由 `main` 在本函数返回之后调
+/// [`open_into_window`] 逐个追加 —— 理由见那个函数的文档（T1 只量第一个文件）。
 pub fn run_window(
     title: &str,
     layer: Layer,
@@ -1138,7 +1189,125 @@ pub fn run_window(
         force_quit: false,
         backup_found: None,
         search: None,
+        closing_tab: None,
     })
+}
+
+/// **批次 1.2**：往一个已经显示着的窗口里再开一个文件（`editor a.txt b.txt`
+/// 的那半句）。
+///
+/// # 它为什么在 `run_window` **之后**、而不是它的一个参数
+///
+/// 见 `run_window` 的文档：T1 只量第一个文件。三条理由（T1 预算、`StartupTrace`
+/// 只有一条时间线、失败要隔离）都指向同一件事 —— 第二个及之后的文件**不是
+/// 启动路径的一部分**。
+///
+/// 于是调用顺序是：
+///
+/// ```text
+/// run_window(第一个)          → 窗口已显示、首帧已提交、T1 已打点
+///   ↓
+/// open_into_window(第二个)     ← 本函数（可以调 0..N 次）
+///   ↓
+/// 进消息循环
+/// ```
+///
+/// # 它做的事
+///
+/// | # | 动作 | 为什么 |
+/// |---|---|---|
+/// | ① | 已经在开着就**切过去**（按全路径判） | `editor a.txt a.txt` 不该出现两个 a.txt 标签 —— 而且它们的 `Document` 会各自映射同一文件，谁保存都覆盖谁 |
+/// | ② | 否则 `open_file_indexed` + 建 `Editing` | 与 `run_window` 里那一段**同一套**参数（只读 / 索引 / 档位都由命令行给） |
+/// | ③ | `Documents::push` | 新缓冲变成 `active`（语义已由 1.1 定好） |
+/// | ④ | `rebuild_after_switch` | 标题、正文、颜色、标签栏全部跟着当前文档重建 |
+///
+/// # 打开失败也照样进容器
+///
+/// `Documents` 的 I1 允许「打开失败的空缓冲」（`a_failed_open_is_still_a_buffer`
+/// 钉住它），而这里刻意沿用：`editor a.txt 不存在.txt` 的用户期望是
+/// **看到两个标签**，其中一个说明打不开 —— 而不是「第二个文件被静默忽略」。
+/// 那正是本次改动要修掉的那句提示的问题。
+///
+/// # 返回值
+///
+/// `true` = 容器里多了一个（或切到了已存在的那个）；`false` = 没有变化。
+pub fn open_into_window(
+    hwnd: HWND,
+    run: &mut WindowRun,
+    path: &str,
+    readonly: bool,
+    index_enabled: bool,
+    manual_tier: Option<projectdocs_text::Tier>,
+) -> bool {
+    let target = std::path::PathBuf::from(path);
+    // ① 已经开着：切过去。判据用**全路径相等**（`Documents::position_of` 的语义）。
+    //
+    // 为什么不做「路径规范化之后比较」（`\\?\` 前缀、`..`、大小写）：那要一次
+    // 文件系统调用（`GetFinalPathNameByHandle`），而这条路径在启动时对每个
+    // 多余文件跑一次。命令行给的两个路径字面相同是常态，字面不同而指向同一文件
+    // 是少数 —— 少数的那种会得到两个标签（各自的 `Document` 映射同一个文件，
+    // 保存时以最后写的为准，与「同一文件在别的编辑器里开两次」同一个行为）。
+    if let Some(i) = run.documents.position_of(&target) {
+        return activate_document(hwnd, run, i);
+    }
+    // ② 打开。行数与 `run_window` 用的是**同一个**估算：这个文件的首屏排版
+    // 不参与 T1，所以它用什么行数都不影响任何预算；用同一个数是为了让
+    // 「第一个文件」与「后续文件」在视觉上有一样多的行。
+    //
+    // `StartupTrace` 需要一份：这个函数的签名要求 `&mut`，而这里**必须**给一个
+    // 一次性的。为什么不复用 `run` 的那条时间线 —— 见 `run_window` 的文档。
+    // 这一行是本函数唯一一次为「不参与 T1」付出的代价：一次 `Instant::now()`。
+    let (_, ch) = client_size(hwnd);
+    let scale = projectdocs_platform::dpi_scale(hwnd);
+    let rows = projectdocs_text::visible_rows(
+        ch - view::scaled_status_bar_height(scale).min(ch),
+        view::scaled_line_height(scale),
+    ) + 2;
+    let mut throwaway = StartupTrace::new(std::time::Instant::now());
+    let mut opened = open_file_indexed(
+        path,
+        readonly,
+        rows,
+        index_enabled,
+        manual_tier,
+        &mut throwaway,
+    );
+    highlight_first_screen(&mut opened);
+    // ③ `Editing` 的建法与 `run_window` 里那一段**逐条相同**（语言 → 缩进策略、
+    // 换行风格 → `eol`、起点 → 首屏顶行的偏移）。两份实现会分叉，所以注释里
+    // 标明它们必须一起改：`run_window` 的「P4b：建编辑器」那一节。
+    let editing = if opened.error.is_none() && opened.doc.is_some() {
+        let eol: &'static [u8] = match opened.conformance.as_ref().map(|c| c.eol) {
+            Some(projectdocs_text::eol::Eol::Crlf) => b"\r\n",
+            Some(projectdocs_text::eol::Eol::Cr) => b"\r",
+            _ => b"\n",
+        };
+        let start = {
+            let doc = opened.doc.as_mut().expect("上面刚判断过");
+            doc.offset_of_line(opened.view.top_line()).unwrap_or(0)
+        };
+        let lang = opened
+            .conformance
+            .as_ref()
+            .map_or(projectdocs_text::Lang::PlainText, |c| c.lang);
+        let indent = crate::indent::Prefs::from_env().style(lang);
+        Some(Editing {
+            editor: crate::editor::Editor::new(start, eol, readonly),
+            last_reflow_us: 0,
+            indent,
+        })
+    } else {
+        None
+    };
+    // ④ 进容器并切过去。`push` 已经把 `active` 指到新的这一个（1.1 的语义），
+    // 所以重建要的是「切换之后」的那一半 —— 与 `Ctrl+Tab` 同一个入口。
+    run.documents.push(crate::documents::Buffer::new(
+        opened,
+        editing,
+        target,
+    ));
+    rebuild_after_switch(hwnd, run);
+    true
 }
 
 /// `--json` / `--startuptime` 报告用：视口当前第一行的行号（0 基）。
@@ -1170,8 +1339,12 @@ pub fn viewport_top_line(run: &WindowRun) -> u64 {
 /// | ③ | `set_content(active.opened, …)` | 装新文档的**首屏**行与状态栏静态段 |
 /// | ④ | `refresh_title` | `*` 按新文档的脏标记重画 |
 /// | ⑤ | `refresh_highlight` | 颜色按新文档的视口重算（每个文档一个引擎） |
-/// | ⑥ | `invalidate(whole)` | 整窗脏：行、状态栏、光标、选区全换了 |
-/// | ⑦ | `take_pending_focus()` | 消费掉切换标记（见 `Documents::pending_focus`） |
+/// | ⑥ | `refresh_tabs` | **批次 1.2**：标签栏的活动标记跟着换 |
+/// | ⑦ | `invalidate(whole)` | 整窗脏：行、状态栏、光标、选区、标签栏全换了 |
+/// | ⑧ | `take_pending_focus()` | 消费掉切换标记（见 `Documents::pending_focus`） |
+///
+/// ②–⑧ 在 [`rebuild_after_switch`] 里，与 `Ctrl+Tab` 共用同一份实现
+/// （见那里对「两份实现会分叉」的论证）。本函数只多做一件事：切 `active`。
 ///
 /// # 为什么不重排首屏（`rebuild_viewport`）
 ///
@@ -1183,24 +1356,83 @@ pub fn viewport_top_line(run: &WindowRun) -> u64 {
 /// # 返回值
 ///
 /// `true` = 真的切换并重建了；`false` = 下标非法或与当前相同（什么都没做）。
-///
-/// # `#[allow(dead_code)]` 的理由（对照那条「零警告」要求）
-///
-/// 本批次是**模型层**：生产路径上只有一次打开、没有 `Ctrl+Tab`，所以这个函数
-/// 目前只被测试调用。删掉它既违反任务要求（「必须保证 1.2 能接上来」），
-/// 也会让 1.2 重新发明一遍「切换后要重建哪七样东西」（那正是最容易漏的地方）。
-/// 所以保留 + 显式标注原因，而不是留一条会被人忽略的警告 —— 1.2 接上 `Ctrl+Tab`
-/// 之后应当删掉这一行。
-#[allow(dead_code)]
 pub fn activate_document(hwnd: HWND, run: &mut WindowRun, index: usize) -> bool {
     if !run.documents.switch_to(index) {
         return false;
     }
-    // ② 标题模板跟着当前文档。`title_base` 的拼法与 `run_window` / `settle_save_as`
-    // **同一条**（`ProjectDocs — <路径>`），否则切一次标签标题就变形了。
+    rebuild_after_switch(hwnd, run);
+    true
+}
+
+// ── 批次 1.2：标签栏的三条交互 ────────────────────────────────────────────
+//
+// 三条路径（点击 / Ctrl+Tab / Ctrl+W）的分工：
+//
+// | 入口 | 动作 | 落到哪个函数 |
+// |---|---|---|
+// | 点击标签栏 | 切到**指定的**那个 | `activate_document`（已有的接线点） |
+// | `Ctrl+Tab` / `Ctrl+Shift+Tab` | 切到相邻的 | `Documents::cycle` / `cycle_back` |
+// | `Ctrl+W` | 关当前标签 | `request_close_tab` |
+//
+// 前两条都收敛到 `activate_document` —— 所以「切换之后要重建哪七样东西」
+// 只有一处实现。第三条要复杂一点，见 `request_close_tab`。
+
+/// `Ctrl+Tab` / `Ctrl+Shift+Tab`：切到相邻的标签。
+///
+/// # 只有一个标签时**不做任何事**（也不提示）
+///
+/// 判据是 `Documents::cycle` 的返回值（单缓冲 → `false`）。为什么这里与
+/// `Ctrl+W` 的处理不同（那个会提示）：`Ctrl+Tab` 在只有一个文件时的语义是
+/// **明确的空操作**（「下一个」就是它自己），用户不会觉得自己做错了什么；
+/// 而 `Ctrl+W` 有明确的意图（「关掉它」），被拒绝时必须说出来。
+///
+/// # 环绕
+///
+/// 最后一个的「下一个」是第一个，反之亦然 —— 由 `Documents::cycle` 的取模
+/// 保证，`cycle_wraps_and_needs_more_than_one_buffer` 钉住它。
+fn cycle_tab(hwnd: HWND, run: &mut WindowRun, forward: bool) -> bool {
+    // 先取「切到哪儿」：`cycle` / `cycle_back` 内部会改 `active`，而
+    // `activate_document` 要的是**目标下标**。两者不能混用 —— 直接调
+    // `activate_document(next)` 会走两条不同的取模实现（这里一条、容器里一条），
+    // 于是「环绕」在两个地方各错一次的机会就出现了。
+    //
+    // 所以：**先让容器自己走一步**，再问它走到了哪里。若 `cycle` 返回 `false`
+    // （单缓冲），什么都不发生 —— 那条判据也只有容器一处。
+    let moved = if forward {
+        run.documents.cycle()
+    } else {
+        run.documents.cycle_back()
+    };
+    if !moved {
+        return false;
+    }
+    // 容器已经切好了，剩下的重建与 `activate_document` 完全相同 —— 但那个函数
+    // 的第一步是 `switch_to(index)`，而这里**已经**切过了（它现在会返回
+    // `false`：目标是当前）。所以这里直接调**重建的那一半**。
+    //
+    // 这是本项目里唯一一处「绕过 `activate_document` 的第一步」的地方，因此
+    // 它必须把那个函数的 ②–⑦ 原样做完 —— 少一步就是「切了但屏幕没跟」。
+    rebuild_after_switch(hwnd, run);
+    true
+}
+
+/// 切换 `active` **之后**要做的全部事情（`activate_document` 的 ②–⑦）。
+///
+/// # 为什么它被抽出来
+///
+/// 因为有两个入口：一个是「切到指定下标」（`activate_document`，鼠标点击、
+/// 打开新文件都用它），另一个是「切到相邻的」（`cycle_tab`，容器自己已经
+/// 算好了下标）。两者的 ②–⑦ **一模一样**，而「一模一样」正是最容易分叉的地方
+/// —— 比如将来给切换加第八步（重新搜索、重排大纲……），漏掉 `cycle_tab`
+/// 那一半就会变成「键盘切标签不刷新搜索」。
+///
+/// 于是这条链只有一份实现，两个入口都调它。
+fn rebuild_after_switch(hwnd: HWND, run: &mut WindowRun) {
+    // ② 标题模板跟着当前文档（与 `run_window` / `settle_save_as` 同一条拼法）。
     if let Some(path) = run.documents.active().map(|b| b.path().to_path_buf()) {
         run.title_base = format!("ProjectDocs — {}", path.display());
     }
+    // ③ 装新文档的首屏行与状态栏静态段。
     if let Some(buf) = run.documents.active() {
         set_content(&buf.opened, t1_hint_ms());
     }
@@ -1208,11 +1440,178 @@ pub fn activate_document(hwnd: HWND, run: &mut WindowRun, index: usize) -> bool 
     refresh_title(hwnd, run);
     // ⑤ 颜色（每个文档一个引擎；`active` 已指向新文档）。
     refresh_highlight(hwnd, run);
-    // ⑥ 整窗重画。
+    // ⑥ 标签栏的活动标记。
+    refresh_tabs(run);
+    // ⑦ 整窗重画。
     invalidate(hwnd, DirtyRegion::whole());
-    // ⑦ 标记是一次性的。
+    // ⑧ 标记是一次性的。
     run.documents.take_pending_focus();
-    true
+}
+
+/// `Ctrl+W`：关掉当前标签。
+///
+/// # 三条语义，每一条都得说清楚
+///
+/// ## ① 最后一个标签**拒绝关闭**，并给一条可见的提示
+///
+/// `Documents` 的不变量 **I1**：容器永不为空。所以「关掉最后一个标签」不是
+/// 「窗口变空」，而是**什么都不做** —— 真正的关窗口走 `WM_CLOSE`
+/// （`Alt+F4` / 标题栏的 ×），那条路有自己的未保存确认。
+///
+/// 但**不能静默**：用户按了 `Ctrl+W`，什么都不发生会让他以为键坏了。所以走
+/// 状态栏那一句提示（`set_save_status` 占描述段，与「没有可保存的文档」
+/// 同一个槽位、同一条纪律 —— 「不静默失败」）。
+///
+/// ## ② 有未保存改动 → 走**已有的**未保存确认路径
+///
+/// 不新开一套。这里的做法是把「关哪一个」记在 [`WindowRun::closing_tab`]，
+/// 然后把问题交给 `crate::close::decide` —— 与 `WM_CLOSE` **同一个决策函数**。
+/// 用户按 `S` / `N` / `Esc` 之后，`apply_close_choice` 会读 `closing_tab`
+/// 决定「是关这个标签还是退出窗口」。
+///
+/// # 为什么不是「弹出时就把标签关掉、失败再恢复」
+///
+/// 因为「恢复」要重建 `Document`（重新映射、重新建索引、光标/撤销栈全丢）——
+/// 用户按 `Esc` 取消之后会发现自己回到了文件开头。而这个项目里所有
+/// 「先做再撤销」的路径最后都变成了这条理由的牺牲品（见 `close` 模块文档
+/// 对「不跑嵌套消息循环」的论证：只在用户回答**之后**才动手）。
+///
+/// ## ③ 干净的标签 → 直接关，不打扰
+///
+/// `crate::close::decide` 在 `!dirty && !saving` 时返回 `Quit{backup:false}`，
+/// 而这里的 `has_doc` 是「这个标签有文档」。那个 `Quit` 语义在「关标签」的
+/// 语境里就是「直接关」—— 见下面的 `close_tab_now`。
+fn request_close_tab(hwnd: HWND, run: &mut WindowRun) -> bool {
+    let Some(active) = run.documents.active() else {
+        return false;
+    };
+    // ① I1：最后一个标签不可关。
+    if run.documents.len() <= 1 {
+        set_save_status(Some(
+            "这是最后一个标签 —— 关窗口请用 Alt+F4 或标题栏的 ×".into(),
+        ));
+        update_status_position(hwnd, run);
+        invalidate(hwnd, DirtyRegion::status_only());
+        return false;
+    }
+    // 已经有一个关于**某个标签**的问题挂着了：不排队（与 `close::Action::Ignore`
+    // 同一条理由 —— 用户在面板上按一次键只该消费掉一条请求）。
+    if run.asking_close {
+        return false;
+    }
+    let dirty = active.is_dirty();
+    let saving = active.save_job.is_some();
+    let has_doc = active.doc().is_some();
+    let ctx = crate::close::CloseContext {
+        dirty,
+        saving,
+        // 走到这里时 `asking_close` 一定是 `false`（上面刚判过），但**不写死**
+        // —— 让 `decide` 自己再判一次，这样「它把 `asking` 排在第一」那条
+        // 不变量不会因为这里的调用顺序而被绕过。
+        asking: run.asking_close,
+        has_doc,
+        // `--quit-without-save` **不**适用于关标签。
+        //
+        // # 为什么（这是一个刻意的产品决定）
+        //
+        // 那条开关的文档写的是「关窗时不问，直接退出」（给脚本用 —— 它们不能卡在
+        // 一个对话框上）。而关标签**不会退出进程**，脚本不会有任何收益，却会
+        // 因此静默丢掉一个文件的内容。所以这里恒 `false`：关标签永远走未保存确认。
+        force_quit: false,
+    };
+    match crate::close::decide(&ctx) {
+        // 干净 + 没在保存：直接关。
+        crate::close::Action::Quit { .. } => {
+            close_tab_now(hwnd, run);
+            true
+        }
+        // 脏：记下「关的是哪一个」，再把面板画出来。
+        crate::close::Action::Ask => {
+            run.closing_tab = Some(run.documents.active_index());
+            note_close_prompt(run, true);
+            // 面板上的文件名必须是**这个标签**的，而不是「当前文档」的泛称。
+            //
+            // `note_close_prompt` 用 `status_parts.file_name` 拼那句话，而
+            // `status_parts` 就是当前文档的 —— 两者在这里恰好一致（要关的
+            // 就是当前那个）。这条注释是为了让下一个人知道**不是巧合**。
+            set_save_status(None);
+            update_status_position(hwnd, run);
+            // **关键**：标签栏要让位（`refresh_tabs` 会看到 `close_prompt` 已开）。
+            refresh_tabs(run);
+            invalidate(hwnd, DirtyRegion::whole());
+            false
+        }
+        // 正在保存：不弹面板，把「关标签」挂在这次保存上。
+        //
+        // # 为什么保存完之后还是**要**问
+        //
+        // 「保存完就关标签」这件事在语义上比「保存完就退出」弱得多：保存成功之后
+        // 文档是干净的，那一刻再关就**没有任何风险**。所以这一支做成
+        // 「保存完成后重新走一次 `request_close_tab`」—— 那时 `dirty` 是
+        // `false`，会落到上一条 `Quit` 去直接关。
+        //
+        // 本批次**没做**这一支的自动重放（它需要一个「保存完成后要关哪个标签」
+        // 的待办，而 `then_maybe_quit` 只有一个 `quit_after_save: bool` 的位置）。
+        // 现在给的是最保守的那个答案：**不关，并说清楚为什么**。
+        // 这一条写在提交正文的「刻意没做」里。
+        crate::close::Action::SaveThenQuit => {
+            set_save_status(Some("正在保存…（保存完再按一次 Ctrl+W 即可关闭）".into()));
+            update_status_position(hwnd, run);
+            invalidate(hwnd, DirtyRegion::status_only());
+            false
+        }
+        crate::close::Action::Ignore => false,
+    }
+}
+
+/// 真的把一个标签关掉（**不**问任何问题 —— 调用方已经决定好了）。
+///
+/// # 关掉之后停在哪一个
+///
+/// 由 `Documents::close` 的语义决定（I2 与「关左边时下标左移」那两条规则）：
+/// 关掉当前这个 → 右边那个顶上来；关掉最右那个 → 落回新的最后一个。
+/// 本函数**不重算**这件事，只读 `active_index`。
+///
+/// # 什么时候**不**切
+///
+/// 若关掉的那个不是当前标签（`Ctrl+W` 只关当前，所以生产路径不会这样；但
+/// `close_tab_now` 是公开的语义入口，将来的「中键点击标签」会用到），
+/// `Documents::close` 会保证 `active` 仍然指向原来那个文档 —— 此时**不能**
+/// 重建窗口（那会把用户正在看的东西换掉）。
+///
+/// 判据不是「关的是不是当前」，而是 **`active` 变了没有**：容器已经在
+/// `close` 里把该移的下标移过了，所以 `active_index` 前后相等 ⇔ 用户看到的
+/// 还是同一个文档 ⇔ 不需要重建。这个判据比「关的是不是当前」更难写错。
+pub fn close_tab_now(hwnd: HWND, run: &mut WindowRun) {
+    let index = run.documents.active_index();
+    let before = run.documents.active().map(|b| b.path().to_path_buf());
+    if !run.documents.close(index) {
+        // I1：最后一个关不掉。`request_close_tab` 已经判过，这里是第二道
+        // —— `close_tab_now` 是 `pub` 的，将来的调用方可能忘了判。
+        set_save_status(Some(
+            "这是最后一个标签 —— 关窗口请用 Alt+F4 或标题栏的 ×".into(),
+        ));
+        update_status_position(hwnd, run);
+        invalidate(hwnd, DirtyRegion::status_only());
+        return;
+    }
+    // 关掉的那个文件若还留着一份崩溃备份，随它一起去（`recovery` 以路径为键）。
+    //
+    // 不这样做的话，用户「关掉一个脏标签」之后再打开同名文件会看到一个恢复提示，
+    // 而那份内容他已经明确表示不要了。
+    if let Some(path) = &before {
+        crate::recovery::discard_for(path);
+    }
+    // 关掉之后一定重画：标签少了一个（无论 active 变没变）。
+    //
+    // 但**重建窗口**只在 active 真的换了时才做 —— 见本函数文档。
+    let now = run.documents.active().map(|b| b.path().to_path_buf());
+    if now != before {
+        rebuild_after_switch(hwnd, run);
+    } else {
+        refresh_tabs(run);
+        invalidate(hwnd, DirtyRegion::whole());
+    }
 }
 
 /// 由主线程持有；状态栏只收它算出来的那一段文字。
@@ -1800,6 +2199,12 @@ unsafe extern "system" fn wnd_proc(
                 }
             });
             // SAFETY: 交给系统默认处理（它负责重排边框/客户区并失效新增区域）。
+            //
+            // # 批次 1.2：宽度变了 → 标签栏要重排
+            //
+            // 必须在 `DefWindowProcW` **之后**：它会改客户区尺寸，而
+            // `refresh_tabs` 要读新的客户区宽度算布局。放在前面就会按旧宽度
+            // 算出「标签只铺到旧窗口的右边」。
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_CLOSE => {
@@ -1904,6 +2309,28 @@ pub enum ScrollOp {
     /// 触发重绘」这条路径在本项目里**只有一条**（`post_request` → 主线程
     /// `run_op`），主题切换不该成为第二条（见 `ScrollOp` 的文档：所有输入都走邮箱）。
     NextTheme,
+    /// **批次 1.2（PLAN §3）**：`Ctrl+Tab` / `Ctrl+Shift+Tab` —— 循环切换标签。
+    ///
+    /// # 为什么带一个方向而不是「下 / 上」两个变体
+    ///
+    /// 与 [`EditKey::Move`](EditKey) 带 `Select` 同一条理由：两个方向的**拦截
+    /// 条件完全相同**（都只在正文模式下有效、都要在多文档时吞键），分成两个
+    /// 变体就会让「这一层只处理标签」这件事出现两处副本。
+    ///
+    /// # 它为什么**不**被模式拦截吞掉
+    ///
+    /// 输入条 / 搜索条 / 关窗面板开着时，`Ctrl+Tab` 仍然切换标签。理由写在
+    /// `tabbar` 模块文档的「让位只影响像素」一段：键盘不需要坐标，而用户很可能
+    /// 正是在搜索条开着时想切到另一个文件去。
+    CycleTab {
+        /// `true` = 下一个（`Ctrl+Tab`）；`false` = 上一个（`Ctrl+Shift+Tab`）。
+        forward: bool,
+    },
+    /// **批次 1.2**：`Ctrl+W` —— 关掉当前标签。
+    ///
+    /// 它**不**直接关：脏标签要走进已有的未保存确认路径
+    /// （`crate::close::CloseChoice`）。见 [`close_active_tab`]。
+    CloseTab,
 }
 
 /// 正文区的一个编辑/导航动作（由 `WM_KEYDOWN` 的虚拟键翻译而来）。
@@ -1991,6 +2418,20 @@ pub enum EditKey {
 /// 一旦挪到前面，输入条里按 `Tab` 就会往文档里插一个缩进，而搜索条里按 `Tab`
 /// 会既切字段又插缩进。三条回归测试（见本文件 `mod tests` 的
 /// `tab_never_reaches_the_document_in_any_intercepting_mode`）钉住这件事。
+///
+/// # 批次 1.2：`Ctrl+Tab` / `Ctrl+W` 是**另外两个键**，不受这张表约束
+///
+/// 上表讲的是**裸 `Tab`**。`Ctrl+Tab` 走 `Ctrl` 分支 → [`ScrollOp::CycleTab`]，
+/// `Ctrl+W` 同理 → [`ScrollOp::CloseTab`]。
+///
+/// 而**三层拦截会把它们吞掉**（它们各自只认自己那几个键，其余返回空 `Vec`）。
+/// 这是有意的，而且三条理由各不相同：
+///
+/// | 拦它的那一层 | 为什么该吞 |
+/// |---|---|
+/// | 输入条（`Ctrl+G`） | 用户正在输入一个行号，切标签会让「按 Enter 跳到哪一行」这个问题的对象消失 |
+/// | 搜索条（`Ctrl+F`/`H`） | 同上：搜索的范围属于**当前**文档，切走之后「共 N 处」就成了另一个文件的数 |
+/// | 关窗确认面板 | 那是一个**待回答的问题**，不该被「关掉一个标签」悄悄解雇 |
 fn close_prompt_open() -> bool {
     with_cell(|c| c.state.as_ref().is_some_and(|s| s.close_prompt.is_some()))
 }
@@ -2143,6 +2584,33 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, prompt_open: bool) -> Vec<ScrollOp>
             v if v == K::VK_HOME.0 => out.push(ScrollOp::Edit(EditKey::Move(Motion::DocStart, sel))),
             v if v == K::VK_END.0 => out.push(ScrollOp::Edit(EditKey::Move(Motion::DocEnd, sel))),
             v if v == K::VK_G.0 => out.push(ScrollOp::OpenPrompt),
+            // **批次 1.2（PLAN §3）**：`Ctrl+Tab` / `Ctrl+Shift+Tab` 循环切标签。
+            //
+            // # 位置：在 `Ctrl` 组里，**不在**正文那条 `VK_TAB` 分支
+            //
+            // 0.2 的注释写着「`Ctrl+Tab` 不在这里 —— 切标签属于多文档模型之后的事」，
+            // 多文档模型就是本批次。它必须写在 `Ctrl` 分支里，因为正文那条
+            // `VK_TAB` 分支只在**没有** `Ctrl` 时才可达（`if ctrl { return out; }`
+            // 在它前面）—— 这正是 0.2 那条纪律的保护：正文的 `Tab` 与标签的
+            // `Ctrl+Tab` 永远不会撞在一起。
+            //
+            // # 为什么它排在模式拦截**之后**、却仍然对它们生效
+            //
+            // 上面三层拦截（输入条 / 关窗面板 / 搜索条）各自 `return` 过了，所以
+            // 走到这里的 `Ctrl+Tab` 一定来自「没有开任何面板」的正文模式 ——
+            // **不对**，那三层是对 `Tab` 而言的：输入条那层只认
+            // `Return/Esc/Backspace`，所以 `Ctrl+Tab` 在输入条开着时会被**吞掉**
+            // （返回空 `Vec`）。这是有意的：输入条开着时用户正在输入一个行号，
+            // 那时切标签会让「按 Enter 跳到哪一行」这个问题的对象消失。
+            // 搜索条与关窗面板同理（后者的理由更强：那是一个待回答的问题）。
+            v if v == K::VK_TAB.0 => out.push(ScrollOp::CycleTab { forward: !shift }),
+            // **批次 1.2**：`Ctrl+W` 关当前标签。
+            //
+            // 为什么是 `Ctrl+W` 而不是 `Ctrl+F4` / `Alt+F4`：`Ctrl+W` 是「关闭
+            // 当前文档」在编辑器侧的统一键位（VS Code / 浏览器 / Emacs 的
+            // `C-x C-w` 之外都是它），而 `Alt+F4` 是**关窗口**（本项目的
+            // `WM_CLOSE` 走未保存确认），两者必须在用户心里分得开。
+            v if v == K::VK_W.0 => out.push(ScrollOp::CloseTab),
             // **P7**：`Ctrl+F` 打开搜索条、`Ctrl+H` 打开替换条。
             //
             // 两者共用一条通道（正文区顶部一行、自绘、零新窗口类）—— 见
@@ -2211,8 +2679,10 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, prompt_open: bool) -> Vec<ScrollOp>
         // # 为什么 `Ctrl+Tab` 不在这里
         //
         // `Ctrl` 那一支在上面就 `return out` 了，所以到不了这里 —— `Ctrl+Tab`
-        // 在本项目里**没有**行为（切标签属于多文档模型之后的事）。这是刻意留空：
-        // 给它接一个「什么都不做」的分支只会让人以为它有用。
+        // 在 `Ctrl` 分支里是 [`ScrollOp::CycleTab`]（**批次 1.2** 接上的）。
+        // 这个分支留着一条 `Tab` 的语义：**不带 Ctrl 的 Tab 在正文里是缩进**。
+        // 两者在键盘上相邻、在语义上毫不相干，而把它们写在同一个 `match` 里
+        // 正是「用户按了 Ctrl+Tab 结果插了一个缩进」那类 bug 的来源。
         v if v == K::VK_TAB.0 => out.push(ScrollOp::Edit(if shift {
             EditKey::Outdent
         } else {
@@ -2332,6 +2802,13 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
         ScrollOp::Search(a) => search_action(hwnd, run, a),
         // ── 批次 0.4：主题循环 ──────────────────────────────────────────
         ScrollOp::NextTheme => cycle_theme(hwnd),
+        // ── 批次 1.2：标签 ─────────────────────────────────────────────
+        ScrollOp::CycleTab { forward } => {
+            let _ = cycle_tab(hwnd, run, forward);
+        }
+        ScrollOp::CloseTab => {
+            let _ = request_close_tab(hwnd, run);
+        }
     }
 }
 
@@ -2558,7 +3035,52 @@ fn apply_edit(hwnd: HWND, run: &mut WindowRun, key: EditKey) {
 }
 
 /// 鼠标命中 → 光标（单击定位、双击选词、三击选行、拖动扩选）。
+///
+/// # 批次 1.2：先问标签栏，**再**问正文
+///
+/// 标签栏占正文区顶部那一条，所以鼠标落在那里时**绝不能**走正文的
+/// `hit_test` —— 否则点第 2 个标签会让光标跳到正文第一行（用户看到的却是
+/// 「标签切过去了但内容没变」，或者更糟：`activate_document` 与 `apply_click`
+/// 两件事都做了）。
+///
+/// 判据与顺序：
+///
+/// ```text
+/// ① layout = AppState::tabs 里的那一份（**与绘制同一个值**）
+/// ② tabbar::hit_test(&layout, x, y)
+///      Tab(i) → activate_document(i)，**吞掉**这次点击
+///      Gap    → 什么都不做，**吞掉**
+///      None   → 走下面的正文命中测试（与批次 1.2 之前逐字节相同）
+/// ```
+///
+/// # 为什么拖动也要过这一关
+///
+/// `WM_MOUSEMOVE`（左键按着）与单击走同一条 `apply_click`。若只在单击时判标签栏，
+/// 用户在正文里拖选到顶部时会「顺路」点到标签栏那一条 —— 而 `activate_document`
+/// 会切走整个文档。所以在**这里**（唯一的鼠标入口）判一次，三种消息就都覆盖了。
 fn apply_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, clicks: u8, drag: bool) {
+    // **批次 1.2**：标签栏优先。几何取自 `AppState::tabs_last_layout` —— 那是
+    // **上一帧真的画出去**的那份（见该字段的文档：用户点的是他眼睛看到的标签）。
+    //
+    // 拖动时**不**接受标签命中：拖选的语义是「在正文里扩选」，而用户在拖动
+    // 过程中经过标签栏那一条是很常见的（往上拖到窗口边）。那时切文档会让他
+    // 正在拖的那个选区凭空消失。单击（`drag == false`）才是「我要点这个标签」。
+    let tabs_layout = with_cell(|c| {
+        c.state
+            .as_ref()
+            .map(|s| s.tabs_last_layout.clone())
+            .unwrap_or_default()
+    });
+    match crate::tabbar::hit_test(&tabs_layout, x, y) {
+        crate::tabbar::Hit::Tab(i) => {
+            if !drag {
+                activate_document(hwnd, run, i);
+            }
+            return;
+        }
+        crate::tabbar::Hit::Gap => return,
+        crate::tabbar::Hit::None => {}
+    }
     // **批次 1.1**：鼠标定位同样只认当前文档。
     let Some(buf) = run.documents.active_mut() else {
         return;
@@ -2576,7 +3098,17 @@ fn apply_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, clicks: u8, drag
     let scale = projectdocs_platform::dpi_scale(hwnd);
     let (char_w, row_h, gutter_w) = metrics(hwnd);
     let lx = x - gutter_w - view::scaled_text_left_pad(scale);
-    let ly = y - view::scaled_text_top_pad(scale);
+    // **批次 1.2**：正文整体下移了标签栏的高度（见 `view::draw_frame` 的
+    // `text_top`）。所以从 y 里减掉的不只是内边距，还要减标签栏。
+    //
+    // 走到这一行时标签栏一定**没有**命中（上面三条 `Hit` 已经分流），但
+    // 标签栏可能**画着**（点在标签栏右侧空带之外、或者点在下方的正文里）。
+    // 于是这里取的是「这一帧画了多高的标签栏」，而不是「有没有标签栏」。
+    let tab_h = tabs_layout
+        .bar
+        .map(|b| (b.bottom - b.top).max(0))
+        .unwrap_or(0);
+    let ly = y - view::scaled_text_top_pad(scale) - tab_h;
 
     let granularity = match clicks {
         2 => crate::caret::Granularity::Word,
@@ -2626,6 +3158,9 @@ fn refollow(hwnd: HWND, run: &mut WindowRun, edit_us: u64) {
     // **P5**：标题栏的 `*` 跟着脏标记走。放在这里而不是每条编辑路径上：
     // 所有改文档的动作（打字、删除、撤销、剪切、粘贴）都会走到 `refollow`，
     // 所以这是**唯一**不会漏的地方（与「坐标换算只有一条链」同一套纪律）。
+    //
+    // **批次 1.2**：标签栏上的 `●` 是同一件事的第二处显示，所以它在同一个位置
+    // 刷新 —— 见本函数末尾（那里已经拿到了「这次编辑之后文档脏不脏」）。
     refresh_title(hwnd, run);
     let (w, h) = client_size(hwnd);
     let scale = projectdocs_platform::dpi_scale(hwnd);
@@ -2711,6 +3246,18 @@ fn refollow(hwnd: HWND, run: &mut WindowRun, edit_us: u64) {
     update_search_visible(run);
     // **P8**：视口换了 → 颜色必须跟着换（见 `refresh_highlight` 的文档）。
     refresh_highlight(hwnd, run);
+    // **批次 1.2**：脏标记可能刚变（打字让它脏、撤销回到保存点让它干净）。
+    //
+    // 为什么放在 `invalidate` 之前：与 `refresh_highlight` 同一个理由 ——
+    // `invalidate` 会同步走一遍 `WM_PAINT`，而 `paint` 读的是 `AppState::tabs`。
+    // 顺序反了会画出一帧「文档已经脏了但标签上还没有 `●`」。
+    //
+    // 为什么**每一帧编辑**都要重算（而不是只在脏标记真的翻转时）：
+    // `refresh_tabs` 的成本是「N 个文件名 → UTF-16」+ 一次纯几何计算，N 通常
+    // ≤ 5。`keystroke` 基准守的是「单键 ≤ 16 ms」，而这一段实测在 µs 量级。
+    // 用一个「脏标记变了没有」的缓存来省它，换来的是一个必须与 `Document`
+    // 保持同步的额外状态 —— 那种状态正是最难查的 bug 的温床。
+    refresh_tabs(run);
     let _ = edit_us;
     invalidate(hwnd, dirty);
 }
@@ -3253,26 +3800,90 @@ fn request_close(hwnd: HWND, run: &mut WindowRun) {
 }
 
 /// 面板上的一个选择。
+///
+/// # 批次 1.2：同一个面板回答两个问题
+///
+/// 面板上的文字、键位、`CloseChoice` 枚举**完全不变**（这是刻意的：用户在
+/// 「关窗」与「关标签」两种情形下看到的是同一个问题、同样的三个选项）。
+/// 差别只在**用户回答之后**：`WindowRun::closing_tab` 是 `Some(i)` 时
+/// 答案是「关第 i 个标签」，`None` 时是「关窗口」。
+///
+/// # 为什么这个分支必须在 `resolve` **之后**、`note_close_prompt(false)` **之后**
+///
+/// | 步骤 | 为什么是这个顺序 |
+/// |---|---|
+/// | `resolve(choice, ctx)` | 「用户选了什么」与「关的是哪一个」是两个独立的事实；先把它算出来 |
+/// | `note_close_prompt(run, false)` | 面板必须先消失 —— 下面的 `close_tab_now` 会触发整窗重绘，若面板还开着就会再画一帧问题 |
+/// | 读 `closing_tab` | 只有在这里读，才能保证它一定与面板的**这一次**回答配对 |
 fn apply_close_choice(hwnd: HWND, run: &mut WindowRun, choice: crate::close::CloseChoice) {
     let ctx = close_context(run);
     let action = crate::close::resolve(choice, &ctx);
+    // **批次 1.2**：取走「这次问的是哪个标签」。取走（而不是读）是因为它必须
+    // 与面板的这一次回答**一一配对** —— 留下一个没被消费的 `Some(i)` 会让
+    // 下一次「关窗」的那一面板在用户按 S 之后**关掉一个标签**。
+    let tab = run.closing_tab.take();
     note_close_prompt(run, false);
     match action {
         crate::close::Action::Ignore => {
-            // 「取消」：回到文档继续编辑。
+            // 「取消」：回到文档继续编辑。两种情形都得把面板撤掉并重画
+            // —— 标签栏要让回来（`refresh_tabs` 会看到 `close_prompt` 已关）。
             set_save_status(None);
             update_status_position(hwnd, run);
+            refresh_tabs(run);
             invalidate(hwnd, DirtyRegion::whole());
         }
-        crate::close::Action::SaveThenQuit => {
-            run.quit_after_save = true;
-            start_save(hwnd, run);
-            invalidate(hwnd, DirtyRegion::body_only());
-        }
-        crate::close::Action::Quit { backup } => quit_now(run, backup),
+        crate::close::Action::SaveThenQuit => match tab {
+            // 「保存**并**关这个标签」。
+            //
+            // 走的是与 `Ctrl+S` 完全同一条保存路径（`start_save`），只是保存
+            // 完成之后**不退出、而是关标签**。本批次**没有**这条自动重放
+            // （`then_maybe_quit` 只认 `quit_after_save`），所以这里选最保守的
+            // 做法：起保存、**不关**，并在状态栏说清楚下一步。
+            //
+            // 为什么这是安全的：`start_save` 成功之后文档变干净，用户再按一次
+            // `Ctrl+W` 就走「直接关」那一条。丢数据的风险是 0 —— 代价是两步。
+            Some(_) => {
+                set_save_status(Some("正在保存…（保存完再按一次 Ctrl+W 即可关闭）".into()));
+                start_save(hwnd, run);
+                refresh_tabs(run);
+                invalidate(hwnd, DirtyRegion::body_only());
+            }
+            None => {
+                run.quit_after_save = true;
+                start_save(hwnd, run);
+                invalidate(hwnd, DirtyRegion::body_only());
+            }
+        },
+        crate::close::Action::Quit { backup } => match tab {
+            // 「不保存，**只**关这个标签」：备份要写（`backup` 为真时），
+            // 但**不** `DestroyWindow` —— 那是 `quit_now` 做的事，而窗口里还有
+            // 别的标签要留着。
+            //
+            // # 备份写在哪里
+            //
+            // `write_exit_backup` 读的是 `active()` 的文档 —— 而这里要关的
+            // 就是 `active`（见 `closing_tab` 的文档：面板开着时切不了标签）。
+            // 所以它能直接复用，不必另写一份「按标签写备份」的实现。
+            //
+            // 在 `close_tab_now` **之前**写：那个函数会把 `Buffer` drop 掉
+            // （连同 `Document` 与它的映射），之后就再也读不到内容了。
+            Some(_) => {
+                if backup {
+                    write_exit_backup(run);
+                }
+                close_tab_now(hwnd, run);
+            }
+            None => quit_now(run, backup),
+        },
         crate::close::Action::Ask => {
             // `resolve` 不会返回 `Ask`；保留这一支是为了穷尽匹配。
+            //
+            // 注意这里**不恢复** `tab`：一个「又弹了一次面板」的路径不该把
+            // 刚取走的标记放回去 —— 那种情形下已经把问题重新问了一遍，
+            // 下一次回答会配对一个**新的** `closing_tab`（这里是 `None`，
+            // 也就是「关窗口」，保守的那一侧）。
             note_close_prompt(run, true);
+            refresh_tabs(run);
             invalidate(hwnd, DirtyRegion::whole());
         }
     }
@@ -3486,6 +4097,75 @@ fn confirm_prompt(hwnd: HWND, run: &mut WindowRun) {
     }
 }
 
+/// **批次 1.2**：重算标签栏**要画的内容**（标题、活动下标、脏标记），写进
+/// `AppState::tabs`。
+///
+/// # 它**不**算几何
+///
+/// 布局（每个标签多宽、在哪一列）放在 [`paint`] 里算，因为它依赖客户区宽度，
+/// 而客户区宽度只有绘制那一刻才是确定的（`WM_SIZE` 会改它，而主线程可能还没
+/// 收到任何消息）。本函数只负责「有哪些标签、写着什么、谁是活动的、谁脏」——
+/// 那四件事只随 `Documents` 变，与窗口宽度无关。
+///
+/// 这条分工让「拖宽窗口之后标签栏停在旧位置」不可能发生：几何永远按绘制那一刻的
+/// 宽度重算。代价是 `paint` 每帧多一次纯算术（`tabbar::layout` 里只有一次除法，
+/// 见那个函数的文档）。
+///
+/// # 什么时候调
+///
+/// | 类别 | 入口 |
+/// |---|---|
+/// | 打开 / 切换 / 关闭标签 | [`activate_document`]、[`rebuild_after_switch`]、[`close_tab_now`] |
+/// | 脏标记变了 | [`refollow`]（所有改文档的动作都收敛在这里）、[`poll_save`] 的收口 |
+/// | 正文顶部通道开/关 | `note_close_prompt`、`open_prompt`、`close_prompt`、`note_search`、`offer_backup` |
+///
+/// 最后一类是为了**让位**（`tabbar` 模块文档的「两者不共存」）：那几处改的是
+/// `AppState` 的四个 `Option`，改完不刷新标签栏的话，屏幕上的标签栏会留到
+/// 下一次别的原因重绘为止。
+///
+/// # 只有一个文档时存 `None`
+///
+/// 「要不要有标签栏」是产品决定（与 `Documents::cycle` 在单缓冲时返回 `false`
+/// 是同一条），判据写在这里**一处**，于是 `paint` 与点击命中都不必再判一次。
+fn refresh_tabs(run: &mut WindowRun) {
+    // 只有一个文档时不画：一个标签的标签栏除了占 26 px 之外不告诉用户任何事。
+    if run.documents.len() <= 1 {
+        with_cell(|c| {
+            if let Some(s) = c.state.as_mut() {
+                s.tabs = None;
+            }
+        });
+        return;
+    }
+    let active = run.documents.active_index();
+    let mut titles: Vec<Vec<u16>> = Vec::with_capacity(run.documents.len());
+    let mut dirty: Vec<bool> = Vec::with_capacity(run.documents.len());
+    for b in run.documents.buffers() {
+        // 打开失败的标签：文件名后面标一个 `（打不开）`，否则用户点过去只会
+        // 看到正文区的一行错误，不知道是哪个标签坏着。
+        let name = b.file_name();
+        let title = match b.error() {
+            Some(_) => format!("{name}（打不开）"),
+            None => name.to_string(),
+        };
+        titles.push(view::to_wide(&title));
+        dirty.push(b.is_dirty());
+    }
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.tabs = Some(view::TabStrip {
+                // 几何在 `paint` 里填（它才有客户区宽度）。这里给一个空布局，
+                // 它的唯一作用是「让 `TabStrip` 这个值在 `paint` 之前就存在」——
+                // 而 `is_visible()` 在这个阶段是 `false`，所以**不会被误画**。
+                layout: crate::tabbar::TabLayout::default(),
+                titles,
+                active: Some(active),
+                dirty,
+            });
+        }
+    });
+}
+
 /// 一次 `WM_PAINT` 的绘制：取客户区尺寸 → `draw_frame` → 记录首帧事实与标记。
 ///
 /// **不碰 `Document`**：首屏的字节在 `open_file` 里就已经切分并排版好了，
@@ -3509,6 +4189,7 @@ fn paint(hwnd: HWND, hdc: HDC) {
         selection_rows,
         colours,
         theme,
+        tabs,
     )) = with_cell(|c| {
         c.state.as_ref().map(|s| {
             // 本帧的脏区域 = 上次请求的；画过一次就清空（下一次请求会重新写）。
@@ -3534,6 +4215,13 @@ fn paint(hwnd: HWND, hdc: HDC) {
                     .or_else(|| s.backup_notice.clone())
                     .or_else(|| s.prompt.as_ref().map(|p| p.display.clone()))
                     // **P7**：搜索条排在最后（关窗面板 > 备份提示 > 输入条 > 搜索条）。
+                    //
+                    // **批次 1.2**：这个顺序现在是 `tabbar::TopChannel::ORDER` 的
+                    // **复制品** —— `refresh_tabs` 用那张表决定标签栏让不让位，两处
+                    // 若分叉就会画出「输入条与标签栏同时出现在 y=0」。所以这里
+                    // 保留 `.or_else()` 链（它是取文字的**唯一**方式），而顺序由
+                    // `promotion_order_is_the_contract` 单测钉住 —— 它断言那张
+                    // 枚举的顺序，而下面这条链的注释指向它。
                     .or_else(|| s.search_bar.as_ref().map(|b| b.display.clone())),
                 s.caret_px,
                 s.selection_rows.clone(),
@@ -3546,6 +4234,10 @@ fn paint(hwnd: HWND, hdc: HDC) {
                 // 在这里取（锁内）而不是锁外读全局：与别的字段同一条纪律 ——
                 // `paint` 的输入必须来自**同一次**加锁，否则一帧里可能画两种主题。
                 s.theme,
+                // **批次 1.2**：标签栏的绘制镜像（见 `AppState::tabs`）。
+                // 与别的字段**同一次加锁**取 —— 否则一帧里可能画出「3 个标签 +
+                // 第 2 个是活动的」这种来自两个不同时刻的组合。
+                s.tabs.clone(),
             )
         })
     }) else {
@@ -3554,6 +4246,56 @@ fn paint(hwnd: HWND, hdc: HDC) {
     // 主题的**颜色表**在这里展开一次（`ThemeName → Theme` 是一次数组下标 +
     // 一次 48 字节 memcpy）。`Frame::theme` 拿的是它的引用，整帧不再查表。
     let theme = theme.theme();
+    // ── ①.5 批次 1.2：标签栏的几何按**这一帧**的客户区宽度算 ──────────────
+    //
+    // # 为什么在这里算（而不是在 `refresh_tabs` 里）
+    //
+    // 因为只有这里同时握着三样东西：**当前**客户区宽度（`w`）、这一帧的
+    // 标签内容（`AppState::tabs`）、以及「顶部通道被谁占着」（同样是
+    // `AppState` 的四个 `Option`）。`refresh_tabs` 在 `WM_SIZE` 之后那一刻
+    // 可能还没被调用到（用户拖着窗口边、主线程没取到任何消息），那时若布局是
+    // 旧宽度算的，标签栏就会停在旧位置 —— 而每帧重算让它不可能落后。
+    //
+    // # 代价
+    //
+    // `tabbar::layout` 里是一次除法 + 一个 N 次循环（N ≤ 5），外加一次
+    // `Vec` 分配（`slots`）。滚动帧的预算 8 ms，实测这一段在 µs 以下。
+    // 为了省它而引入「宽度变了没有」的缓存，换来的是又一处必须与 `WM_SIZE`
+    // 保持同步的状态 —— 那份复杂度不值得。
+    let tabs_frame = tabs.as_ref().map(|strip| {
+        // 顶部通道被占 ⇒ `layout` 返回空布局 ⇒ `is_visible()` 为假 ⇒ 不画。
+        // 「谁赢」的判据只有 `tabbar::TopChannel::winner` 一处（它读的是
+        // `AppState` 当前的四个 `Option`，与 `prompt` 那条 `.or_else()` 链同源）。
+        let top = crate::tabbar::TopChannel::winner(
+            close_prompt_open(),
+            with_cell(|c| {
+                c.state
+                    .as_ref()
+                    .is_some_and(|s| s.backup_notice.is_some())
+            }),
+            with_cell(|c| c.state.as_ref().is_some_and(|s| s.prompt.is_some())),
+            search_open(),
+        );
+        // 标题转成 `&str` 只为算宽度 —— `layout` 只数个数，不看内容。
+        // 所以喂 N 个空串就够（它用 `n = titles.len()`）。
+        let stub: Vec<String> = vec![String::new(); strip.titles.len()];
+        let layout = crate::tabbar::layout(&stub, w, projectdocs_platform::dpi_scale(hwnd), top);
+        view::TabStrip {
+            layout,
+            titles: strip.titles.clone(),
+            active: strip.active,
+            dirty: strip.dirty.clone(),
+        }
+    });
+    // 把这一帧的几何写回去 —— 点击命中测试读它（`tabs_last_layout`），
+    // 于是「点到的位置」与「看到的位置」用的是**同一个**值。
+    if let Some(strip) = &tabs_frame {
+        with_cell(|c| {
+            if let Some(s) = c.state.as_mut() {
+                s.tabs_last_layout = strip.layout.clone();
+            }
+        });
+    }
     let frame = Frame {
         status: &status,
         rows: &rows,
@@ -3577,6 +4319,8 @@ fn paint(hwnd: HWND, hdc: HDC) {
         // 所以 `view.rs` 里那 11 个颜色常量改成运行时取值之后，
         // 「换主题」在绘制路径上没有增加任何分支。
         theme: &theme,
+        // **批次 1.2**：标签栏。`None` = 这一帧不画（只有一个文档 / 顶部通道被占）。
+        tabs: tabs_frame.as_ref(),
     };
     // ── R5：滚动帧计时（只在 `PDC_DEBUG_SCROLL=1` 时记）────────────────
     //
@@ -3590,6 +4334,32 @@ fn paint(hwnd: HWND, hdc: HDC) {
     let Ok(stats) = drawn else {
         return;
     };
+    // **批次 1.2**：`PDC_DEBUG_TABS=1` 时打一行「标签栏这一帧到底画了什么」。
+    //
+    // # 为什么需要它（而不是「看一眼截图就够了」）
+    //
+    // 标签栏的正确性有一半是**像素**（它在哪、多高、几个、哪个是活动的），而
+    // 单测只能验到「交给绘制层的数据对不对」（`refresh_tabs` 的输出）与
+    // 「绘制层算的几何对不对」（`tabbar::layout`）。两者之间的那一步 ——
+    // `paint` 真的把 `TabStrip` 传给 `draw_frame`、且 `stats` 真的记下了
+    // 画出的个数 —— 在无屏幕环境里只能靠一行日志证明。
+    //
+    // 与 `PDC_DEBUG_THEME` / `PDC_DEBUG_SIZE` 同一个形状：一次环境变量查询
+    // （缓存成 `OnceLock`），热路径上是一个 `bool` 读。
+    if tabs_debug() {
+        match frame.tabs {
+            Some(strip) => eprintln!(
+                "tabs: drawn={} slots={} active={:?} bar_h={} widths={:?} dirty={:?}",
+                stats.tabs_drawn,
+                strip.layout.slots.len(),
+                strip.active,
+                stats.tab_bar_height,
+                strip.layout.slots.iter().map(|s| s.width()).collect::<Vec<_>>(),
+                strip.dirty,
+            ),
+            None => eprintln!("tabs: drawn=0 (这一帧不画标签栏)"),
+        }
+    }
     if timing {
         SCROLL_SAMPLES.with(|v| {
             let mut v = v.borrow_mut();
@@ -3641,6 +4411,15 @@ fn paint(hwnd: HWND, hdc: HDC) {
 fn scroll_debug() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("PDC_DEBUG_SCROLL").is_ok_and(|v| v == "1"))
+}
+
+/// `PDC_DEBUG_TABS=1` 是否启用（结果缓存一次）。
+///
+/// 见 `paint` 里那个 `if tabs_debug()` 块的文档：本会话看不到屏幕，所以
+/// 「标签栏真的画出来了」这件事只能靠它给出可复跑的证据。
+fn tabs_debug() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PDC_DEBUG_TABS").is_ok_and(|v| v == "1"))
 }
 
 thread_local! {
@@ -4029,6 +4808,7 @@ mod tests {
             force_quit: false,
             backup_found: None,
             search: None,
+            closing_tab: None,
         }
     }
 
@@ -4510,10 +5290,27 @@ mod tests {
             vec![ScrollOp::Edit(EditKey::Outdent)],
             "正文模式 `Shift+Tab` 必须产生 Outdent"
         );
-        // `Ctrl+Tab` 在 `Ctrl` 那一支就返回了 —— 本项目里它没有行为（切标签属于多文档模型）。
+        // `Ctrl+Tab` 在 `Ctrl` 那一支就返回了 —— 它**不是**缩进，而是切标签
+        // （**批次 1.2** 接上的）。这条断言的意图从 0.2 起就是「别让它落到正文
+        // 的 Tab 分支」：那时答案是「什么都不做」（空 `Vec`），现在答案是一个
+        // `CycleTab`。判据取「不是 Indent / Outdent」而不是「是某个具体值」——
+        // 后面那半句才是这条测试真正要守的东西。
+        let cycle = key_ops(VK_TAB, true, false, false);
         assert!(
-            key_ops(VK_TAB, true, false, false).is_empty(),
-            "`Ctrl+Tab` 不该落到正文的 Tab 分支"
+            !cycle
+                .iter()
+                .any(|op| matches!(op, ScrollOp::Edit(EditKey::Indent | EditKey::Outdent))),
+            "`Ctrl+Tab` 不该落到正文的 Tab 分支（插缩进）：{cycle:?}"
+        );
+        assert_eq!(
+            cycle,
+            vec![ScrollOp::CycleTab { forward: true }],
+            "`Ctrl+Tab` 在正文模式下必须是切标签"
+        );
+        // `Ctrl+Shift+Tab` 是反向 —— 同一个分支，方向由 `shift` 决定。
+        assert_eq!(
+            key_ops(VK_TAB, true, true, false),
+            vec![ScrollOp::CycleTab { forward: false }]
         );
     }
 
@@ -4608,6 +5405,637 @@ mod tests {
         let title = format!("ProjectDocs — {}", new.display());
         assert_eq!(title, r"ProjectDocs — F:\out\renamed.txt");
         assert!(title.contains("renamed.txt"));
+    }
+
+    // ══════════════════════════════════════════════════════════════════
+    // 批次 1.2（PLAN §3）：标签栏的接线
+    // ══════════════════════════════════════════════════════════════════
+    //
+    // 这一组测的是**纯逻辑那一侧**（`tabbar` 的几何/命中/层级已有它自己的 15 条
+    // 单测）。这里关心的是「接上来之后对不对」：
+    //
+    // | 验什么 | 为什么必须在 `app` 这一层验 |
+    // |---|---|
+    // | 切换后光标/选区/滚动位置都在 | 它们分别住在 `Editor` 与 `Buffer::opened.view`，只有跨缓冲才算数 |
+    // | `Ctrl+Tab` 环绕 | 它经过 `key_ops` → `ScrollOp` → `run_op` → `Documents`，四层 |
+    // | `Ctrl+W` 关最后一个被拒绝且有提示 | 提示走的是**状态栏**那一条已有的槽位 |
+    // | 脏标签关闭走未保存确认 | 走的是 `crate::close` 的**已有**决策函数，不是新的一套 |
+    // | 标签栏与正文顶部通道的层级 | `paint` 的 `.or_else()` 链与 `tabbar::TopChannel::ORDER` 必须同源 |
+    //
+    // 全部不碰 GDI：`HWND(std::ptr::null_mut())` 上的 `InvalidateRect` /
+    // `UpdateWindow` 返回错误但不 panic（`let _ =`），与 1.1 那两条测试同一个做法。
+
+    /// 造一个「N 个文档」的 `WindowRun`（第一个来自 `run_with_one_document`）。
+    ///
+    /// 每个文件的内容是 `<名字>\n`，所以「屏幕上是哪个文件」可以用
+    /// `viewport.rows[0]` 的文本断言（与其他多文档测试同一个口径）。
+    fn run_with_documents(names: &[(&str, &[u8])]) -> Vec<projectdocs_testutil::TempPath> {
+        let mut files = Vec::new();
+        for (name, bytes) in names {
+            files.push(projectdocs_testutil::TempPath::with_ext(
+                "shell/app",
+                name,
+                ".txt",
+                bytes,
+            ));
+        }
+        files
+    }
+
+    /// 往 `run` 里追加一个文件对应的缓冲（走生产打开路径）。
+    ///
+    /// 同时调一次 `set_content` —— 生产路径上 `AppState` 就是那样建起来的
+    /// （`run_window` 里的第一步）。不调的话 `AppState` 是 `None`，而
+    /// `refresh_tabs` 写进去的内容会**落到空处**（`with_cell` 里 `state`
+    /// 为 `None` 时直接返回），于是测试看到的是「没有标签栏」而不是「标签栏不对」。
+    fn push_file(run: &mut WindowRun, file: &projectdocs_testutil::TempPath) {
+        let mut trace = StartupTrace::new(std::time::Instant::now());
+        let opened = open_file_indexed(file.str(), false, 10, false, None, &mut trace);
+        assert!(opened.error.is_none(), "{:?}", opened.error);
+        run.documents.push(crate::documents::Buffer::new(
+            opened,
+            Some(Editing::for_test(0)),
+            file.path().to_path_buf(),
+        ));
+        if let Some(buf) = run.documents.active() {
+            set_content(&buf.opened, 0);
+        }
+    }
+
+    /// 把某个文档的光标放好、选中一段、并把视口滚到第 3 行 —— 这就是
+    /// 「切换标签**不能丢**的三件状态」。
+    ///
+    /// 为什么直接写字段而不是走 `apply_edit` / `apply_scroll`：那两个都要
+    /// `HWND`（`current_grid` 会问客户区尺寸）。这条测试要证的是「切换不动它们」，
+    /// 而不是「它们怎么被设上的」—— 起点只要是**一个确定的、可区分的状态**就够。
+    fn stamp_state(run: &mut WindowRun, top_line: u64, head: u64, anchor: u64) {
+        let buf = run.documents.active_mut().expect("至少一个缓冲");
+        // 视口：排一屏从 `top_line` 开始的行（`rebuild_viewport` 写的就是它）。
+        //
+        // 为什么用 `load_window` 而不是随手改一个数字：`top_line` 只有在**真的
+        // 排版过**之后才有意义（`rows[0].line_no` 必须等于它）。这条测试要的是
+        // 一个**可区分的、真实的状态** —— 改数字会让「切换丢排版结果」这类 bug
+        // 恰好测不出来。`load_window` 对 8 MiB 只读一窗。
+        //
+        // 参数顺序是 `(doc, offset, line, rows, columns, skip)`：**第一个是字节
+        // 偏移、第二个才是行号**（弄反过一次：`load_window(doc, 3, 0, …)` 告诉
+        // 它「从字节 3、第 0 行开始」，于是 `top_line()` 回来是 0）。
+        let (Some(doc), Some(ed)) = (buf.opened.doc.as_mut(), buf.editing.as_mut()) else {
+            return;
+        };
+        let offset = doc.offset_of_line(top_line).expect("行号在文件里");
+        buf.opened
+            .view
+            .load_window(doc, offset, top_line, 10, 200, 0)
+            .expect("排版一屏");
+        debug_assert_eq!(buf.opened.view.top_line(), top_line, "排版起点必须是 top_line");
+        ed.editor.caret.head = head;
+        ed.editor.caret.anchor = anchor;
+        ed.editor.caret.goal = None;
+    }
+
+    /// 三件状态的快照：`(top_line, head, anchor)`。
+    fn state_of(run: &WindowRun) -> (u64, u64, u64) {
+        let b = run.documents.active().expect("至少一个缓冲");
+        let head = b.editing.as_ref().map(|e| e.editor.caret.head).unwrap_or(0);
+        let anchor = b.editing.as_ref().map(|e| e.editor.caret.anchor).unwrap_or(0);
+        (b.view().top_line(), head, anchor)
+    }
+
+    #[test]
+    fn switching_tabs_keeps_the_caret_selection_and_scroll_of_every_document() {
+        // **PLAN §3 的验收标准**：「切换标签不丢光标 / 选区 / 滚动位置」。
+        //
+        // # 它怎么才会红
+        //
+        // | 若实现错成 | 哪一条断言先红 |
+        // |---|---|
+        // | 切换时把 `AppState::viewport` 写回**所有**缓冲 | 第 0 个的 `top_line` 变 |
+        // | `activate_document` 顺手 `rebuild_viewport`（重排到光标处） | 第一个断言 |
+        // | 光标/选区存放在窗口而不是缓冲里 | 切回来之后 `head` 是别人的 |
+        //
+        // 起点：三个文档各按不同的 `top_line` / `head` / `anchor` 盖一个戳，
+        // 于是任何一批状态被串到别人身上都能看出来。
+        let _cell = cell_guard();
+        let files = run_with_documents(&[
+            ("tabs-a", b"a1\na2\na3\na4\na5\na6\na7\na8\na9\na10\n"),
+            ("tabs-b", b"b1\nb2\nb3\nb4\nb5\nb6\nb7\nb8\nb9\nb10\n"),
+            ("tabs-c", b"c1\nc2\nc3\nc4\nc5\nc6\nc7\nc8\nc9\nc10\n"),
+        ]);
+        let mut run = run_with_one_document(&files[0]);
+        push_file(&mut run, &files[1]);
+        push_file(&mut run, &files[2]);
+        assert_eq!(run.documents.len(), 3, "三个文档都进了容器");
+
+        // 每个文档一个只属于它的戳。`head`/`anchor` 取不同的字节偏移；
+        // `top_line` 取 0 / 3 / 6。
+        let stamps: [(u64, u64, u64); 3] = [(0, 1, 0), (3, 9, 3), (6, 15, 12)];
+        for (i, stamp) in stamps.iter().enumerate() {
+            assert!(run.documents.switch_to(i));
+            stamp_state(&mut run, stamp.0, stamp.1, stamp.2);
+        }
+
+        // 逐个切过去，三件状态必须**逐项等于它自己那一份**。
+        for round in 0..3 {
+            for (i, want) in stamps.iter().enumerate() {
+                // 第一轮在同一个下标上 `switch_to` 会返回 `false`（没有真的切），
+                // 那不是缺陷 —— 它正是「切到同一个不算切换」。所以只在需要时切。
+                if run.documents.active_index() != i {
+                    assert!(run.documents.switch_to(i), "第 {round} 轮切到 {i}");
+                }
+                assert_eq!(
+                    state_of(&run),
+                    *want,
+                    "第 {round} 轮：第 {i} 个文档的 (滚动, 光标, 选区锚点) 必须原封不动"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn activate_document_still_works_after_the_tab_bar_wiring() {
+        // `activate_document` 在 1.2 里被重写成「switch_to + rebuild_after_switch」。
+        // 这条测试是 1.1 那条 `activate_document_rebuilds_the_window_side_from_the_new_buffer`
+        // 的**回归护栏**：重写之后它还能把屏幕换成新文档，且消费掉切换标记。
+        //
+        // 为什么另写一条而不是只留 1.1 那条：1.1 那条测的是「切过去之后
+        // `viewport.rows` 换了」，这一条额外断言**标签栏的活动标记**也跟着换
+        // （`refresh_tabs` 在 `rebuild_after_switch` 里，是本批次新增的一步）。
+        let _cell = cell_guard();
+        let files = run_with_documents(&[
+            ("act-a", b"alpha\nbeta\n"),
+            ("act-b", b"gamma\ndelta\n"),
+            ("act-c", b"epsilon\nzeta\n"),
+        ]);
+        let mut run = run_with_one_document(&files[0]);
+        push_file(&mut run, &files[1]);
+        push_file(&mut run, &files[2]);
+        // 先装成「正在看第一个」。
+        run.documents.switch_to(0);
+        refresh_tabs(&mut run);
+        {
+            let first = run.documents.active().unwrap();
+            set_content(&first.opened, 0);
+        }
+        with_cell(|c| {
+            let s = c.state.as_ref().unwrap();
+            let strip = s.tabs.as_ref().expect("三个文档 ⇒ 有标签栏");
+            assert_eq!(strip.titles.len(), 3);
+            assert_eq!(strip.active, Some(0), "起点是第 0 个");
+        });
+
+        // 切到第 1 个。
+        assert!(activate_document(HWND(std::ptr::null_mut()), &mut run, 1));
+        with_cell(|c| {
+            let s = c.state.as_ref().unwrap();
+            let text = String::from_utf16(&s.viewport.rows[0].line.units).unwrap();
+            assert_eq!(text, "gamma", "屏幕必须换成第二个文件");
+            assert_eq!(
+                s.tabs.as_ref().unwrap().active,
+                Some(1),
+                "标签栏的活动标记也必须跟着换"
+            );
+        });
+        assert!(!run.documents.take_pending_focus(), "标记被消费掉了");
+    }
+
+    #[test]
+    fn cycle_tab_wraps_forward_and_backward() {
+        // **`Ctrl+Tab` 环绕**：3 个文档，正着走 3 次回到起点，反着走 3 次也回到
+        // 起点，且中途一个都不重复。
+        //
+        // # 它测的是 `cycle_tab`（而不是只测 `Documents::cycle`）
+        //
+        // `Documents::cycle` 的环绕已由 1.1 的单测钉住。这里验的是**接上来之后**
+        // 那条路径：`cycle_tab` 调容器走一步、再问 `active_index` 重建 —— 若它
+        // 忘了重建，`AppState` 的标签活动标记会停在旧的那一个。
+        let _cell = cell_guard();
+        let files = run_with_documents(&[
+            ("cyc-a", b"a\n"),
+            ("cyc-b", b"b\n"),
+            ("cyc-c", b"c\n"),
+        ]);
+        let mut run = run_with_one_document(&files[0]);
+        push_file(&mut run, &files[1]);
+        push_file(&mut run, &files[2]);
+        run.documents.switch_to(0);
+        refresh_tabs(&mut run);
+
+        let hwnd = HWND(std::ptr::null_mut());
+        // 正向：0 → 1 → 2 → 0。
+        for want in [1usize, 2, 0] {
+            assert!(cycle_tab(hwnd, &mut run, true), "正向应当真的切了");
+            assert_eq!(run.documents.active_index(), want, "正向环绕");
+            with_cell(|c| {
+                let s = c.state.as_ref().unwrap();
+                assert_eq!(
+                    s.tabs.as_ref().map(|t| t.active),
+                    Some(Some(want)),
+                    "标签栏的活动标记必须跟着 `cycle_tab` 换"
+                );
+            });
+        }
+        // 反向：0 → 2 → 1 → 0。
+        for want in [2usize, 1, 0] {
+            assert!(cycle_tab(hwnd, &mut run, false), "反向应当真的切了");
+            assert_eq!(run.documents.active_index(), want, "反向环绕");
+        }
+    }
+
+    #[test]
+    fn cycle_tab_does_nothing_with_a_single_document() {
+        // 单文档时 `Ctrl+Tab` 是**明确的空操作**（不提示 —— 与 `Ctrl+W` 不同，
+        // 见 `cycle_tab` 的文档）。
+        let _cell = cell_guard();
+        let files = run_with_documents(&[("cyc-solo", b"only\n")]);
+        let mut run = run_with_one_document(&files[0]);
+        let hwnd = HWND(std::ptr::null_mut());
+        assert!(!cycle_tab(hwnd, &mut run, true));
+        assert!(!cycle_tab(hwnd, &mut run, false));
+        assert_eq!(run.documents.active_index(), 0);
+        // 单文档不画标签栏（`refresh_tabs` 存 `None`）。
+        refresh_tabs(&mut run);
+        with_cell(|c| {
+            assert!(
+                c.state.as_ref().unwrap().tabs.is_none(),
+                "一个标签的标签栏除了占 26 px 之外不告诉用户任何事"
+            );
+        });
+    }
+
+    #[test]
+    fn closing_the_last_tab_is_refused_with_a_visible_message() {
+        // **I4（`documents` 的不变量 I1）**：最后一个标签不可关。
+        //
+        // 需求：拒绝必须有**用户可见的反馈**。判据落在状态栏的描述段上
+        // （`save_status`）—— 与「没有可保存的文档」同一个槽位、同一条纪律。
+        //
+        // # 它怎么才会红
+        //
+        // 若 `request_close_tab` 忘了 `len() <= 1` 那道判断，`Documents::close`
+        // 会返回 `false`（I1 在容器里也守着一道），但**提示不会出现** ——
+        // 那时用户按 `Ctrl+W` 看不到任何反应。所以这条测试既要断言「容器没变」，
+        // 也要断言「提示出现了」。
+        let _cell = cell_guard();
+        let files = run_with_documents(&[("last-only", b"x\n")]);
+        let mut run = run_with_one_document(&files[0]);
+        let hwnd = HWND(std::ptr::null_mut());
+
+        assert!(!request_close_tab(hwnd, &mut run), "最后一个标签关不掉");
+        assert_eq!(run.documents.len(), 1, "容器里必须还有一个（I1）");
+        assert_eq!(run.documents.active_index(), 0);
+        let msg = with_cell(|c| c.state.as_ref().and_then(|s| s.save_status.clone()));
+        let msg = msg.expect("拒绝关最后一个标签时必须给一条提示");
+        assert!(
+            msg.contains("最后一个标签"),
+            "提示要说明为什么关不掉，实际：{msg}"
+        );
+        assert!(
+            msg.contains("Alt+F4"),
+            "提示要给出下一步（怎么真的关窗口），实际：{msg}"
+        );
+    }
+
+    #[test]
+    fn closing_a_clean_tab_just_closes_it() {
+        // 干净的标签：**不打扰**（不问「要保存吗」），直接关。
+        //
+        // 判据：① 容器少了一个；② `asking_close` 仍是 `false`（面板没弹）；
+        // ③ `AppState::tabs` 跟着少一个。
+        let _cell = cell_guard();
+        let files = run_with_documents(&[
+            ("clean-a", b"aa\n"),
+            ("clean-b", b"bb\n"),
+        ]);
+        let mut run = run_with_one_document(&files[0]);
+        push_file(&mut run, &files[1]);
+        refresh_tabs(&mut run);
+        let hwnd = HWND(std::ptr::null_mut());
+        // 停在「看第一个」上，这样关掉它之后容器该剩下 b。
+        run.documents.switch_to(0);
+        refresh_tabs(&mut run);
+        let kept = run.documents.buffers()[1].path().to_path_buf();
+
+        assert!(request_close_tab(hwnd, &mut run), "干净的标签应当直接关掉");
+        assert_eq!(run.documents.len(), 1);
+        assert!(!run.asking_close, "干净的文档不该弹未保存确认");
+        assert_eq!(
+            run.documents.active().unwrap().path(),
+            kept.as_path(),
+            "关掉第 0 个之后，剩下的是原来第 1 个"
+        );
+        with_cell(|c| {
+            let s = c.state.as_ref().unwrap();
+            assert!(
+                s.tabs.is_none(),
+                "只剩一个文档时标签栏要收起来（`refresh_tabs` 存 `None`）"
+            );
+        });
+    }
+
+    #[test]
+    fn closing_a_dirty_tab_goes_through_the_existing_unsaved_confirmation() {
+        // **脏标签必须走已有的未保存确认路径**（`crate::close` 的 `CloseChoice`），
+        // 不另开一套。判据三条：
+        //
+        // ① `crate::close::decide` 的结论是 `Ask`（这条用纯函数直接断言，
+        //    证明我们喂给它的上下文是对的）；
+        // ② `asking_close` 被置起来（面板真的开着了）；
+        // ③ `closing_tab` 记住了「关的是哪一个」—— 用户按 `S` / `N` 之后由它
+        //    决定「关标签还是关窗口」；
+        // ④ 标签**没有**被关掉（面板开着时它还应该在）。
+        //
+        // 然后模拟用户按 `N`（不保存退出这一支）—— 走 `apply_close_choice`，
+        // 断言标签真的关了、而且**没有**退出窗口（`quit_after_save` 仍为假）。
+        let _cell = cell_guard();
+        let files = run_with_documents(&[
+            ("dirty-a", b"aa\nbb\n"),
+            ("dirty-b", b"cc\n"),
+        ]);
+        let mut run = run_with_one_document(&files[0]);
+        push_file(&mut run, &files[1]);
+        // 回到第 0 个并把它弄脏。
+        run.documents.switch_to(0);
+        {
+            let doc = run.documents.active_mut().unwrap().doc_mut().unwrap();
+            doc.insert(0, b"Z").unwrap();
+            doc.end_edit();
+        }
+        assert!(run.documents.active().unwrap().is_dirty());
+        refresh_tabs(&mut run);
+
+        // ① 决策函数（纯逻辑）对这个上下文给的是 `Ask`。
+        let ctx = crate::close::CloseContext {
+            dirty: true,
+            saving: false,
+            asking: false,
+            has_doc: true,
+            force_quit: false,
+        };
+        assert_eq!(crate::close::decide(&ctx), crate::close::Action::Ask);
+
+        let hwnd = HWND(std::ptr::null_mut());
+        assert!(
+            !request_close_tab(hwnd, &mut run),
+            "脏标签不会直接关 —— 这一轮只把问题摆出来"
+        );
+        assert!(run.asking_close, "面板必须真的开着");
+        assert_eq!(
+            run.closing_tab,
+            Some(0),
+            "面板要记住关的是第 0 个（不是「关窗口」）"
+        );
+        assert_eq!(run.documents.len(), 2, "用户还没回答，标签不许少");
+        // 面板开着时标签栏让位（`paint` 读不到 `bar` ⇒ 不画）。
+        with_cell(|c| {
+            let s = c.state.as_ref().unwrap();
+            // `refresh_tabs` 存的是内容，几何在 `paint` 里算 —— 所以这里断言
+            // 「内容还在」，而「让位」由 `tabbar` 的层级单测与 `paint` 的
+            // `TopChannel::winner` 覆盖。
+            assert!(s.close_prompt.is_some(), "关窗面板的镜像也必须开着");
+        });
+
+        // ④ 用户按 `N`（不保存）—— 走**已有**的 `apply_close_choice`。
+        apply_close_choice(hwnd, &mut run, crate::close::CloseChoice::DiscardAndQuit);
+        assert!(!run.asking_close, "回答之后面板要关掉");
+        assert_eq!(run.closing_tab, None, "标记必须与这一次回答一起被取走");
+        assert_eq!(run.documents.len(), 1, "标签真的关了");
+        assert!(
+            !run.quit_after_save,
+            "关标签**不是**关窗口 —— 这条路径绝不能把窗口送走"
+        );
+    }
+
+    #[test]
+    fn cancelling_the_close_panel_keeps_the_tab_and_clears_the_marker() {
+        // 用户按 `Esc`：标签还在，`closing_tab` 被清掉。
+        //
+        // # 为什么这条必须单独测
+        //
+        // 一个没被消费的 `closing_tab` 会让**下一次**「关窗口」的面板在用户按
+        // `S` 之后去关一个标签 —— 而那个标签可能正是用户想保存的那个。
+        // `apply_close_choice` 用 `take()` 保证了一次一配，这条测试钉住它。
+        let _cell = cell_guard();
+        let files = run_with_documents(&[
+            ("cancel-a", b"aa\n"),
+            ("cancel-b", b"bb\n"),
+        ]);
+        let mut run = run_with_one_document(&files[0]);
+        push_file(&mut run, &files[1]);
+        run.documents.switch_to(0);
+        {
+            let doc = run.documents.active_mut().unwrap().doc_mut().unwrap();
+            doc.insert(0, b"Q").unwrap();
+            doc.end_edit();
+        }
+        let hwnd = HWND(std::ptr::null_mut());
+        assert!(!request_close_tab(hwnd, &mut run));
+        assert_eq!(run.closing_tab, Some(0));
+
+        apply_close_choice(hwnd, &mut run, crate::close::CloseChoice::Cancel);
+        assert_eq!(run.documents.len(), 2, "取消之后标签一个都不能少");
+        assert_eq!(run.closing_tab, None, "取消也要消费掉标记");
+        assert!(!run.asking_close);
+    }
+
+    #[test]
+    fn the_top_channel_chain_and_the_promotion_table_agree() {
+        // **层级优先级**：`paint` 那条 `.or_else()` 链与 `tabbar::TopChannel::ORDER`
+        // 必须是同一个顺序。
+        //
+        // # 为什么这条断言值得写
+        //
+        // 两处表达同一件事（「谁占着正文区顶部那一条」）：
+        // ① `paint` 用 `.or_else()` 取文字；
+        // ② `refresh_tabs` 用 `TopChannel::winner` 决定标签栏让不让位。
+        //
+        // 若 ① 是「输入条 > 搜索条」而 ② 是「搜索条 > 输入条」，屏幕上就会出现
+        // **输入条的字 + 标签栏都没画**，或者**搜索条的字 + 标签栏也没让位**。
+        // 这条测试把两者的输入喂成一样、断言结论一致。
+        //
+        // # 它测的是「同一份输入下两处给出的赢家相同」
+        //
+        // 链本身在 `paint` 里（那段代码无法脱离 GDI 调用），所以这里把它**抄**成
+        // 一个等价的纯函数 —— 而抄的那一份必须与 `paint` 里的字面一致。若有人
+        // 改了 `paint` 的链而忘了改这里，`the_close_panel_beats_everything_...`
+        // 那一组仍然会红（它断言的是 `ORDER`），而这条会在「两处给出不同赢家」时红。
+        fn chain_winner(
+            close_panel: bool,
+            backup: bool,
+            prompt: bool,
+            search: bool,
+        ) -> Option<crate::tabbar::TopChannel> {
+            // 与 `paint` 里那句 `.or_else()` 链**逐项对应**（关窗面板 > 备份提示
+            // > 输入条 > 搜索条）。
+            if close_panel {
+                Some(crate::tabbar::TopChannel::ClosePanel)
+            } else if backup {
+                Some(crate::tabbar::TopChannel::BackupNotice)
+            } else if prompt {
+                Some(crate::tabbar::TopChannel::Prompt)
+            } else if search {
+                Some(crate::tabbar::TopChannel::Search)
+            } else {
+                None
+            }
+        }
+        // 16 种组合全对拍。
+        for bits in 0u8..16 {
+            let (cp, bk, pr, se) = (
+                bits & 1 != 0,
+                bits & 2 != 0,
+                bits & 4 != 0,
+                bits & 8 != 0,
+            );
+            assert_eq!(
+                chain_winner(cp, bk, pr, se),
+                crate::tabbar::TopChannel::winner(cp, bk, pr, se),
+                "组合 {bits:04b}（关窗={cp} 备份={bk} 输入条={pr} 搜索={se}）两处结论不一致"
+            );
+        }
+        // 而且：**任何一个**占着通道时，标签栏都必须让位。
+        for bits in 1u8..16 {
+            let (cp, bk, pr, se) = (
+                bits & 1 != 0,
+                bits & 2 != 0,
+                bits & 4 != 0,
+                bits & 8 != 0,
+            );
+            let winner = crate::tabbar::TopChannel::winner(cp, bk, pr, se);
+            assert!(
+                !crate::tabbar::tabbar_visible(winner),
+                "组合 {bits:04b} 有占据者时标签栏必须让位"
+            );
+        }
+        // 空着时标签栏是常态。
+        assert!(crate::tabbar::tabbar_visible(crate::tabbar::TopChannel::winner(
+            false, false, false, false
+        )));
+    }
+
+    #[test]
+    fn the_tab_bar_only_appears_with_two_or_more_documents() {
+        // 「一个标签的标签栏没有意义」这条产品决定的接线证据。
+        //
+        // 判据：`refresh_tabs` 在单文档时存 `None`、多文档时存 `Some`，
+        // 且 `titles` 的顺序与 `Documents::buffers` 一致（标签的顺序 = 打开顺序）。
+        let _cell = cell_guard();
+        let files = run_with_documents(&[
+            ("vis-a", b"a\n"),
+            ("vis-b", b"b\n"),
+            ("vis-c", b"c\n"),
+        ]);
+        let mut run = run_with_one_document(&files[0]);
+        refresh_tabs(&mut run);
+        with_cell(|c| assert!(c.state.as_ref().unwrap().tabs.is_none(), "单文档不画"));
+
+        push_file(&mut run, &files[1]);
+        push_file(&mut run, &files[2]);
+        refresh_tabs(&mut run);
+        with_cell(|c| {
+            let strip = c.state.as_ref().unwrap().tabs.as_ref().expect("三个文档要画");
+            assert_eq!(strip.titles.len(), 3, "三个标签");
+            // 顺序 = 打开顺序：a / b / c（文件名带进程内序号，所以看前缀）。
+            for (i, want) in ["vis-a-", "vis-b-", "vis-c-"].iter().enumerate() {
+                let text = String::from_utf16(&strip.titles[i]).unwrap();
+                assert!(
+                    text.starts_with(want),
+                    "第 {i} 个标签应当是 {want}…，实际 {text}"
+                );
+            }
+            assert_eq!(strip.active, Some(2), "最后打开的那个是活动的");
+        });
+    }
+
+    #[test]
+    fn a_dirty_tab_gets_the_dirty_flag_in_the_strip() {
+        // 脏标记：`TabStrip::dirty` 与 `Buffer::is_dirty` 逐项对应 ——
+        // 这是「标签上的 ● 与标题栏的 * 同源」的可执行形式。
+        let _cell = cell_guard();
+        let files = run_with_documents(&[
+            ("dflag-a", b"a\n"),
+            ("dflag-b", b"b\n"),
+        ]);
+        let mut run = run_with_one_document(&files[0]);
+        push_file(&mut run, &files[1]);
+        run.documents.switch_to(0);
+        refresh_tabs(&mut run);
+        with_cell(|c| {
+            let strip = c.state.as_ref().unwrap().tabs.as_ref().unwrap();
+            assert_eq!(strip.dirty, vec![false, false], "刚打开时都干净");
+        });
+        // 弄脏第 1 个。
+        run.documents.switch_to(1);
+        {
+            let doc = run.documents.active_mut().unwrap().doc_mut().unwrap();
+            doc.insert(0, b"W").unwrap();
+            doc.end_edit();
+        }
+        refresh_tabs(&mut run);
+        with_cell(|c| {
+            let strip = c.state.as_ref().unwrap().tabs.as_ref().unwrap();
+            assert_eq!(
+                strip.dirty,
+                vec![false, true],
+                "只有被编辑的那个带脏标记"
+            );
+        });
+    }
+
+    #[test]
+    fn open_into_window_appends_a_tab_and_switches_to_it() {
+        // **多文件打开**（`editor a.txt b.txt`）的接线：`open_into_window` 追加
+        // 一个缓冲、`active` 停在新那个、标签栏多一个。
+        //
+        // # 同一个路径打开两次
+        //
+        // 第一次追加 → 容器多一个；第二次传同一个路径 → **切过去**而不是再开一个
+        // （否则两个 `Document` 映射同一个文件，谁保存都覆盖谁）。
+        let _cell = cell_guard();
+        let files = run_with_documents(&[
+            ("oo-a", b"aa\n"),
+            ("oo-b", b"bb\n"),
+        ]);
+        let mut run = run_with_one_document(&files[0]);
+        let hwnd = HWND(std::ptr::null_mut());
+        assert!(open_into_window(hwnd, &mut run, files[1].str(), false, false, None));
+        assert_eq!(run.documents.len(), 2, "第二个文件变成了一个标签");
+        assert_eq!(run.documents.active_index(), 1, "新开的那个是活动的");
+        with_cell(|c| {
+            let strip = c.state.as_ref().unwrap().tabs.as_ref().expect("两个文档 ⇒ 有标签栏");
+            assert_eq!(strip.titles.len(), 2);
+            assert_eq!(strip.active, Some(1));
+        });
+        // 同一个路径再来一次：**不**多开。
+        open_into_window(hwnd, &mut run, files[1].str(), false, false, None);
+        assert_eq!(run.documents.len(), 2, "同一路径不该开第二个标签");
+    }
+
+    #[test]
+    fn open_into_window_keeps_a_failed_open_as_a_visible_tab() {
+        // **打不开的文件也进容器**（I1 允许空缓冲）。理由：`editor a.txt 不存在.txt`
+        // 的用户期望看到两个标签，其中一个说明打不开 —— 而不是「第二个被静默忽略」。
+        //
+        // 这也顺带证明了标签标题带 `（打不开）` 那个后缀（`refresh_tabs` 里的分支）。
+        let _cell = cell_guard();
+        let files = run_with_documents(&[("fail-a", b"aa\n")]);
+        let mut run = run_with_one_document(&files[0]);
+        let absent = projectdocs_testutil::TempPath::missing("shell/app", "fail-absent");
+        let hwnd = HWND(std::ptr::null_mut());
+        assert!(open_into_window(hwnd, &mut run, absent.str(), false, false, None));
+        assert_eq!(run.documents.len(), 2, "打开失败也要有一个标签");
+        assert!(
+            run.documents.active().unwrap().error().is_some(),
+            "第二个缓冲必须是「打开失败」的状态"
+        );
+        with_cell(|c| {
+            let strip = c.state.as_ref().unwrap().tabs.as_ref().unwrap();
+            let second = String::from_utf16(&strip.titles[1]).unwrap();
+            assert!(
+                second.contains("打不开"),
+                "打不开的标签要有可辨认的标记，实际：{second}"
+            );
+        });
     }
 }
 

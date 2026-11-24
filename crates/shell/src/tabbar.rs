@@ -1,0 +1,677 @@
+//! **批次 1.2（PLAN §3）**：标签栏的**纯逻辑** —— 布局、命中测试、层级判据。
+//!
+//! # 这一层的边界（与 `documents` 同一条纪律）
+//!
+//! 本模块**不认识** `HWND` / `HDC` / `Buffer` / `Document`。它的输入是几条
+//! 已经算好的数字与字符串，输出是「几个矩形」与「点到了哪一个」。于是标签栏里
+//! 最容易错的三件事 —— 宽度分配、边界归属、层级优先级 —— 全部可以在
+//! `cargo test` 里钉住，而不需要开一个窗口去点它。
+//!
+//! ```text
+//!   app::paint / app::ClickAt
+//!         │  给出：客户区宽、缩放、N 个标题、dpi
+//!         ▼
+//!   ┌─────────────┐   纯函数（本模块）
+//!   │ layout(...) │ → TabLayout { slots: [Rect], bar_h }
+//!   │ hit_test(…) │ → Hit { Tab(i) | Gap | None }
+//!   └─────────────┘
+//! ```
+//!
+//! # 位置：正文区**顶部一行**，高 26 逻辑像素
+//!
+//! ## 为什么是顶部
+//!
+//! 1. **它盖住的正好是最不重要的那 26 px**。正文区顶部在滚动之后没有固定语义
+//!    （用户看的是光标附近），而底部已经被状态栏占了 34 px —— 再加一行到状态栏
+//!    上面会让「状态栏 → 正文」的相邻关系断掉，而那条关系是 R5 脏矩形算法的前提
+//!    （`dirty::DirtyRegion` 只有 body / status_bar 两个区域，`invalidate` 按
+//!    `h - status_h` 切一刀）。**把标签栏放进 body 内部**，`dirty` 模块一行都不用改。
+//! 2. **它是「这个窗口里有什么」的回答**，与标题栏回答「当前是哪一个」在同一侧。
+//!    用户的眼睛从标题栏往下扫，先看到「有 3 个文件」，再看到「第 2 个是活动的那
+//!    个」。
+//!
+//! ## 为什么 26 px
+//!
+//! 与 `view::PROMPT_HEIGHT`（输入条 28 px）同一量级、略矮：标签栏是**常驻**的，
+//! 输入条是临时的；常驻的东西要更省地方。26 px 在 96 DPI 下装得下 14 px 的雅黑
+//! 与上下各 5 px 的留白，在 200% 下是 52 px —— 与正文行高（36 px）相比仍只占
+//! 一行的 1.4 倍。
+//!
+//! # 与正文区顶部那条通道（`Frame::prompt`）的层级：**两者不共存**
+//!
+//! 这是一个**真实的冲突点**：`Ctrl+G` 输入条、关窗确认面板、备份提示、搜索条
+//! 全都画在正文区**最顶上的那一条**（`view::draw_frame` 的 `y = 0`）。标签栏如果
+//! 也画在那里，就会和它们抢同一块像素。
+//!
+//! 解法不是「谁先画」，而是**把两者放在不同的 y 区间**：
+//!
+//! ```text
+//!   y = 0 ┌──────────────────────────────────────┐
+//!         │ 关窗面板 / 备份提示 / 输入条 / 搜索条  │  ← 只有一条，用完就关
+//!         │        （Frame::prompt，28 px）       │
+//!         ├──────────────────────────────────────┤  ← 这 4 px 是两者之间的分隔带
+//!         │ [a.txt] [b.txt*] [c.txt]              │  ← 标签栏，常驻
+//!         ├──────────────────────────────────────┤
+//!         │  行号 │ 正文 …                         │
+//! ```
+//!
+//! **输入条出现时标签栏让位**（`layout` 的 `prompt` 参数为 `true` 时整条不画），
+//! 而不是把它们叠成两层。理由三条：
+//!
+//! 1. **那条通道是全窗口最高的交互优先级**。用户按了 `Ctrl+G` 或关窗面板弹出来时，
+//!    他要回答的就是那一行 —— 把标签栏留在它下面只会让「这一行字是标签还是问题」
+//!    多一次辨认。
+//! 2. **省一次绘制**。让位就是「少画 N 个矩形 + N 次 `DrawTextW`」，而输入条出现
+//!    的那些帧本来就不是热路径。
+//! 3. **它可测**。[`promotion`] 把这个判据写成**一张表**（谁赢、为什么），
+//!    `hit_test` 在 `prompt` 为 `true` 时对**任何** y 都返回
+//!    [`Hit::None`](Hit::None) —— 于是「输入条开着时点到标签」这件事在类型上
+//!    就不可能发生：那时根本没有标签可点。
+//!
+//! 注意「让位」只影响**像素**，不影响 `Ctrl+Tab` / `Ctrl+W`：键盘不需要坐标，
+//! 而用户很可能正是在搜索条开着时想切到另一个文件去。两个解耦点写在这里，
+//! 免得下一个人以为「标签栏没画 = 标签不存在」。
+
+/// 标签栏的逻辑高度（96 DPI，与 `view::PROMPT_HEIGHT` 同一量级）。
+///
+/// 见模块文档「为什么 26 px」。
+pub const TAB_BAR_HEIGHT: i32 = 26;
+
+/// 单个标签的最小宽度（逻辑像素）。低于这个宽度，`a.txt` 都会被截成 `a…`，
+/// 而「一个只显示一个字母的标签」比没有标签更糟。
+pub const MIN_TAB_WIDTH: i32 = 72;
+
+/// 单个标签的最大宽度（逻辑像素）。
+///
+/// 没有上限的话，一个 `very-long-name-for-a-file-that-happens-to-be-first.txt`
+/// 会独占整条标签栏，把另外 4 个挤成最小宽度 —— 而用户更需要**看到有几个文件**。
+pub const MAX_TAB_WIDTH: i32 = 220;
+
+/// 标签之间的间隙（逻辑像素）。
+///
+/// 它同时是**命中测试的「间隙」归属**：落在间隙里的点击算什么，见 [`Hit::Gap`]。
+pub const TAB_GAP: i32 = 2;
+
+/// 标签栏左边距（第一个标签距客户区左缘）。
+pub const TAB_MARGIN: i32 = 6;
+
+/// 一个逻辑矩形（客户区坐标，物理像素 —— 由调用方乘好 `scale`）。
+///
+/// 刻意不用 `RECT`：那是 Win32 类型，而本模块要能在**不引入 windows crate 的
+/// 单测**里被断言。`view::draw_frame` 拿到它之后再转成 `RECT`（两行转换，
+/// 不构成第二条坐标链）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TabRect {
+    /// 左缘（含）。
+    pub left: i32,
+    /// 上缘（含）。
+    pub top: i32,
+    /// 右缘（不含）。
+    pub right: i32,
+    /// 下缘（不含）。
+    pub bottom: i32,
+}
+
+impl TabRect {
+    /// 宽度（可能为 0 —— 一个被完全挤掉的标签）。
+    ///
+    /// 生产路径不调它（`draw_tab_strip` 直接用 `slot.left/right`）：它是**单测**
+    /// 表达「等宽」那条许诺的入口。留在这里而不是 `#[cfg(test)]`，因为
+    /// `TabRect` 是一个值类型，测试之外多看一个只读方法不影响任何东西。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn width(&self) -> i32 {
+        (self.right - self.left).max(0)
+    }
+
+    /// 命中的点是否落在**内部**（左闭右开、上闭下开）。
+    ///
+    /// 右/下开区间不是随意选的：相邻两个标签 `[0, 100)` 与 `[102, 202)` 的边界
+    /// 归属必须是**唯一**的，否则 100 这个 x 会同时命中两个（或一个都不命中）。
+    /// 这里有 2 px 的间隙（[`TAB_GAP`]），所以真正的边界是间隙，但**同一个判据
+    /// 必须用在所有矩形上** —— 包括将来可能出现的「0 宽的标签」。
+    ///
+    /// 生产路径走的是 [`TabLayout::tab_at_x`]（它把同一个判据内联在自己的
+    /// `position` 里），见那里的文档。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn contains(&self, x: i32, y: i32) -> bool {
+        x >= self.left && x < self.right && y >= self.top && y < self.bottom
+    }
+}
+
+/// 一帧的标签栏布局。
+///
+/// 由 [`layout`] 产出，`app::paint` 直接照着画、`app::ClickAt` 直接照着测。
+/// **两者用的是同一个值** —— 这是「点到的位置与看到的位置不可能偏」的执行点
+/// （与 `caret::caret_rect` 是唯一的字节→像素换算点同一条纪律）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TabLayout {
+    /// 每个标签占的矩形（长度 = 标签数，顺序 = `Documents::buffers` 的顺序）。
+    pub slots: Vec<TabRect>,
+    /// 整条标签栏的矩形（`None` = 这一帧不画标签栏）。
+    ///
+    /// 它比所有 `slots` 宽（从 0 到客户区右缘）：标签栏的**底色**要铺满整条，
+    /// 否则右边那截空带会露出正文背景，看起来像「标签栏断了一截」。
+    pub bar: Option<TabRect>,
+}
+
+impl TabLayout {
+    /// 这一帧画不画标签栏。
+    ///
+    /// 生产路径不调它（`refresh_tabs` 只判「有几个文档」，而 `paint` 判
+    /// `bar.is_some()`）—— 它是单测里「让位」那条断言的入口
+    /// （`the_tab_bar_yields_to_every_occupant_of_the_top_channel`）。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn is_visible(&self) -> bool {
+        self.bar.is_some()
+    }
+
+    /// 某个 `x` 落在第几个标签里（**不含间隙与空白**）。
+    ///
+    /// 与 [`hit_test`] 分开：那个还看 `y`，这个只回答「这一列属于谁」。
+    /// 分开是为了让「间隙里点一下该怎么办」那个决策只写在**一处**
+    /// （`hit_test`），而不是在两个条件下各写一次。
+    ///
+    /// 生产路径不调它（`hit_test` 用的是带 `y` 的 [`TabLayout::tab_at`]）——
+    /// 它是 `the_gap_between_tabs_belongs_to_no_tab` 那条断言的入口：那条测试
+    /// 只关心「这一列属于谁」，把它和 `y` 的判据混在一起会让断言读起来像
+    /// 在测两件事。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn tab_at_x(&self, x: i32) -> Option<usize> {
+        self.slots.iter().position(|r| x >= r.left && x < r.right)
+    }
+
+    /// `(x, y)` 落在第几个标签里（含 `y` 的判据）。
+    ///
+    /// 它是 [`TabRect::contains`] 的**唯一**生产调用点 —— 两个函数一起构成
+    /// 「一个点属于哪个标签」的全部判据。
+    pub fn tab_at(&self, x: i32, y: i32) -> Option<usize> {
+        self.slots.iter().position(|r| r.contains(x, y))
+    }
+}
+
+/// 一次点击命中了什么。
+///
+/// # 为什么「间隙」是一个**独立**的变体，而不是 `None`
+///
+/// 因为两者的正确处理**相反**：落在间隙里说明用户想点标签但点歪了 1 px，
+/// 那时「什么都不做」是最不打扰的（用户会看到自己点在了两个标签之间，
+/// 不会以为程序坏了）；而落在标签栏之外（正文区）要**穿透**给正文的点击处理。
+/// 把它们合并成 `None` 会让「点间隙 ⇒ 光标跳到正文第一行」这种荒唐结果有入口。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hit {
+    /// 点在第 `index` 个标签上 —— 切过去。
+    Tab(usize),
+    /// 点在标签栏里、但没落在任何标签上（间隙 / 右侧空带 / 上下留白）——
+    /// **吞掉**这次点击，不动光标。
+    Gap,
+    /// 不在标签栏里（或者这一帧标签栏没画）—— 交给正文的命中测试。
+    None,
+}
+
+/// 正文区顶部那条通道的占据者（`Frame::prompt` 画的是它）。
+///
+/// 这张枚举只做一件事：把「谁在占那条通道」变成**可枚举的**，从而
+/// [`promotion`] 可以是一张表而不是一段 `if` 链。加第四个占据者时编译器会
+/// 逼着你回答「它排在哪儿」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TopChannel {
+    /// 关窗确认面板（`P6`）。
+    ClosePanel,
+    /// 打开时的崩溃备份提示（`P6`）。
+    BackupNotice,
+    /// `Ctrl+G` 跳转行输入条（`R5`）。
+    Prompt,
+    /// 搜索 / 替换条（`P7`）。
+    Search,
+}
+
+impl TopChannel {
+    /// 四个占据者的**优先级表**（越靠前越优先）。
+    ///
+    /// 这张表就是 `app::paint` 里那串 `.or_else()` 的**权威定义**：
+    /// 那边的链只负责按这个顺序取第一个 `Some`，顺序本身写在这里，
+    /// 于是它可以被单测断言（`promotion_order_is_the_contract`）。
+    ///
+    /// 顺序的理由（每一档都比后一档"更要求用户现在回答"）：
+    ///
+    /// | 序 | 谁 | 为什么在这一档 |
+    /// |---|---|---|
+    /// | 1 | 关窗面板 | 它问的是「要不要保存」，答案决定数据丢不丢；而且它在模态意义上压住了整个窗口 |
+    /// | 2 | 备份提示 | 用户刚打开文件、还没动手，这是**唯一**一个「不读就再也看不到」的提示 |
+    /// | 3 | 输入条 | 用户自己叫出来的、且带一个明确的 `Esc` 出口 |
+    /// | 4 | 搜索条 | 同上，但它可以再叫一次（`Ctrl+F`），且内容不会丢 |
+    pub const ORDER: [TopChannel; 4] = [
+        TopChannel::ClosePanel,
+        TopChannel::BackupNotice,
+        TopChannel::Prompt,
+        TopChannel::Search,
+    ];
+
+    /// 在这一档里排第几（0 = 最高）。
+    ///
+    /// 生产路径不调它（`winner` 直接按 `ORDER` 遍历）—— 它是单测
+    /// `promotion_order_is_the_contract` 用来断言「rank 与 ORDER 一致」的入口，
+    /// 而那条断言守的是「顺序只有一处定义」这件事。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn rank(self) -> usize {
+        Self::ORDER
+            .iter()
+            .position(|c| *c == self)
+            .expect("ORDER 必须包含全部四个变体")
+    }
+
+    /// 这一帧占据那条通道的是谁（`None` = 那条通道空着）。
+    ///
+    /// 参数是四个 `bool`（每个占据者在这一帧是否"想显示"）：`app::paint` 手里
+    /// 是四个 `Option<Vec<u16>>`，它只要各自 `.is_some()` 一下就能喂进来。
+    /// 用 `bool` 而不是泛型 `Option<&T>`：本模块不该知道那四条文字的类型。
+    pub fn winner(close_panel: bool, backup: bool, prompt: bool, search: bool) -> Option<Self> {
+        let want = [
+            (Self::ClosePanel, close_panel),
+            (Self::BackupNotice, backup),
+            (Self::Prompt, prompt),
+            (Self::Search, search),
+        ];
+        // 按 ORDER 走一遍，取第一个想显示的 —— 顺序**只有一处**（就是 `ORDER`），
+        // 于是「改了 ORDER 却忘了改 winner」在结构上不可能发生。
+        Self::ORDER
+            .iter()
+            .copied()
+            .find(|c| want.iter().any(|(w, on)| w == c && *on))
+    }
+}
+
+/// 这一帧的层级判据：正文区顶部那条通道与标签栏怎么共存。
+///
+/// # 这张表就是本批次的「层级设计」的可执行形式
+///
+/// | 状况 | 通道 | 标签栏 | 为什么 |
+/// |---|---|---|---|
+/// | 通道空着 | 不画 | **画** | 常态：标签栏是唯一的顶部信息 |
+/// | 通道被占 | 画 | **不画**（让位） | 见模块文档「两者不共存」 |
+///
+/// 返回 `true` 表示标签栏这一帧**要画**。
+///
+/// # 为什么标签栏永远是输的那一方
+///
+/// 三个占据者（输入条 / 搜索条 / 关窗面板）都是**临时**的：它们出现的那一刻
+/// 用户有一件明确的事要做，而这件事只需要几秒钟。标签栏是持久的、随时可以再看 ——
+/// 让持久的东西给临时的东西让路，是这一整条纪律的最短表述。
+///
+/// 反过来的设计（标签栏压在上面、输入条往下挪）会让 `Frame::prompt` 的
+/// `y = 0` 这个前提失效，而那个前提被 `draw_frame`、`invalidate` 的
+/// `body` 区域、以及「输入条盖住第一行」的用户预期同时依赖着。
+pub fn tabbar_visible(top_channel: Option<TopChannel>) -> bool {
+    top_channel.is_none()
+}
+
+/// 算一帧的标签栏布局。
+///
+/// # 输入
+///
+/// - `titles`：每个文档的标签标题（顺序 = `Documents::buffers` 的顺序）。
+/// - `client_width`：客户区宽度（物理像素）。
+/// - `scale`：DPI 缩放（96 DPI = 1.0）。
+/// - `top_channel`：这一帧占着正文区顶部那条通道的是谁（`None` = 空着）。
+///
+/// # 返回
+///
+/// 不画时 `bar` 与 `slots` 都是空 —— 调用方因此**不需要**再看一次
+/// [`tabbar_visible`]（它已经在这里被消费掉了）。这一点很重要：判据只在一处，
+/// 绘制与命中测试就不可能对同一帧给出两个答案。
+///
+/// # 宽度分配（这是本函数唯一的"算法"）
+///
+/// ```text
+/// 可用宽 = 客户区宽 - 左边距 - 右边距(同样是 TAB_MARGIN)
+/// 每格 = 可用宽 / N        （N ≥ 1）
+/// 每格 = clamp(每格, MIN_TAB_WIDTH, MAX_TAB_WIDTH)
+/// 超出部分：**不压缩**，直接不画（标签数太多时右边被截掉）
+/// ```
+///
+/// 三条取舍，都值得单独说：
+///
+/// 1. **等宽而不是按标题长度自适应**。自适应宽度（像浏览器那样）需要一次
+///    `GetTextExtentPoint32W` 拿每个标题的像素宽 —— 那是 N 次 GDI 调用，而
+///    本函数是**每帧**都要跑的（`WM_PAINT` 与每次点击）。等宽只需要一次除法，
+///    而且它有一个更好的性质：**标签的位置不随标题变化而移动**（用户按
+///    `Ctrl+W` 关掉一个之后，剩下的标签会重排，但在两次重排之间它们是不动的）。
+///    代价是长文件名被 `DT_END_ELLIPSIS` 截断 —— 而完整路径本来就在标题栏里。
+/// 2. **不压缩到 `MIN_TAB_WIDTH` 以下**。宁可让第 9 个标签画不出来，也不要
+///    让 9 个标签各显示 2 个字母 —— 后者对用户毫无用处，还会让点击变得不可能准。
+/// 3. **上限 `MAX_TAB_WIDTH`**（见该常量的文档）：1～2 个标签时不要把整条铺满。
+///
+/// 不画标签栏（`top_channel` 被占 / 没有标题）时返回空布局：`slots` 空 ⇒
+/// [`hit_test`] 一定给 `None` ⇒ 点击穿透给正文。三条推论都由这一行的返回保证。
+pub fn layout(
+    titles: &[String],
+    client_width: i32,
+    scale: f32,
+    top_channel: Option<TopChannel>,
+) -> TabLayout {
+    if titles.is_empty() || !tabbar_visible(top_channel) || client_width <= 0 {
+        return TabLayout::default();
+    }
+    let bar_h = scale_px(TAB_BAR_HEIGHT, scale);
+    let margin = scale_px(TAB_MARGIN, scale);
+    let gap = scale_px(TAB_GAP, scale);
+    let n = titles.len() as i32;
+    // 可用宽要扣掉两端的边距与 (N-1) 个间隙。
+    let usable = client_width - margin * 2 - gap * (n - 1).max(0);
+    if usable <= 0 {
+        // 窗口窄到放不下任何东西：仍然返回一条空底带（不给 `slots`），
+        // 于是「标签栏在，但没有可点的标签」—— 比整条消失更诚实。
+        return TabLayout {
+            slots: Vec::new(),
+            bar: Some(TabRect {
+                left: 0,
+                top: 0,
+                right: client_width,
+                bottom: bar_h,
+            }),
+        };
+    }
+    let min_w = scale_px(MIN_TAB_WIDTH, scale).max(1);
+    let max_w = scale_px(MAX_TAB_WIDTH, scale).max(min_w);
+    let each = (usable / n).clamp(min_w, max_w);
+
+    let mut slots = Vec::with_capacity(titles.len());
+    let mut x = margin;
+    for _ in 0..n {
+        // 剩下的宽度放不下一个完整标签就停 —— 宁可少画，也不画半个。
+        if x + each > client_width - margin {
+            break;
+        }
+        slots.push(TabRect {
+            left: x,
+            top: 0,
+            right: x + each,
+            bottom: bar_h,
+        });
+        x += each + gap;
+    }
+    TabLayout {
+        slots,
+        bar: Some(TabRect {
+            left: 0,
+            top: 0,
+            right: client_width,
+            bottom: bar_h,
+        }),
+    }
+}
+
+/// 命中测试：客户区坐标 `(x, y)` 落在标签栏的哪里。
+///
+/// # 它是纯函数，而且只认 [`TabLayout`]
+///
+/// 这就是「命中测试不要塞进 `WM_LBUTTONDOWN`」那条纪律的落点：窗口过程只知道
+/// 坐标，`app::ClickAt` 用**绘制同一个** `TabLayout` 调这个函数。于是
+/// 「看到的位置」与「点到的位置」共用一个布局值，第二种坐标换算是不可表达的。
+///
+/// # 三种结果与各自的处理
+///
+/// | 结果 | 处理 | 为什么 |
+/// |---|---|---|
+/// | [`Hit::Tab(i)`](Hit::Tab) | `Ctrl+Tab` 那条切换路径（`activate_document`） | 键盘与鼠标走同一条路，状态重建不会只对一种输入有效 |
+/// | [`Hit::Gap`](Hit::Gap) | **吞掉**，不动光标 | 用户想点标签但点歪了 1 px；跳光标是「程序坏了」的观感 |
+/// | [`Hit::None`](Hit::None) | 交给正文的 `apply_click` | 标签栏之外就是正文，点击语义不变 |
+///
+/// 落在 `y < 0`（窗口上缘之外）或 `y >= bar.bottom` 一律是 `None`：
+/// 标签栏只占顶部那一条，它**不向下延伸**。
+pub fn hit_test(layout: &TabLayout, x: i32, y: i32) -> Hit {
+    let Some(bar) = layout.bar else {
+        return Hit::None;
+    };
+    if y < bar.top || y >= bar.bottom {
+        return Hit::None;
+    }
+    match layout.tab_at(x, y) {
+        Some(i) => Hit::Tab(i),
+        // 在条里、但不在任何标签上：间隙 / 右侧空带 / 两端边距。
+        None => Hit::Gap,
+    }
+}
+
+/// 把逻辑像素乘上缩放系数（与 `view::scale_px` 同一个口径）。
+///
+/// 为什么在这里复制一份而不是用 `view::scale_px`：那个是 `pub(crate)` 的，
+/// 用它会让本模块依赖 `view`（进而依赖 Win32 的类型），而本模块的整条价值
+/// 就在于「零 Win32」。四行算术换一个干净的依赖方向，值得。
+fn scale_px(v96: i32, scale: f32) -> i32 {
+    if v96 == 0 {
+        return 0;
+    }
+    (v96 as f32 * scale).round() as i32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 造 `n` 个标题（`a.txt` / `b.txt` …）。
+    fn titles(n: usize) -> Vec<String> {
+        (0..n)
+            .map(|i| format!("{}.txt", (b'a' + i as u8) as char))
+            .collect()
+    }
+
+    // ══════════════════════════════════════════════════════════════════
+    // 布局：宽度分配
+    // ══════════════════════════════════════════════════════════════════
+
+    #[test]
+    fn three_tabs_get_equal_width_and_never_overlap() {
+        let l = layout(&titles(3), 800, 1.0, None);
+        assert_eq!(l.slots.len(), 3);
+        assert!(l.is_visible());
+        // 等宽：三个标签的宽度必须逐像素相同（等宽的许诺是可断言的那一条）。
+        let w0 = l.slots[0].width();
+        for (i, s) in l.slots.iter().enumerate() {
+            assert_eq!(s.width(), w0, "第 {i} 个标签宽度不等");
+            assert_eq!(s.top, 0, "标签栏从客户区顶边开始");
+            assert_eq!(s.bottom, TAB_BAR_HEIGHT, "高度就是 26 逻辑像素");
+        }
+        // 严格递增且互不重叠（左缘必须大于前一个的右缘 —— 中间隔着 gap）。
+        for pair in l.slots.windows(2) {
+            assert!(
+                pair[1].left > pair[0].right,
+                "相邻标签之间必须有间隙：{} vs {}",
+                pair[0].right,
+                pair[1].left
+            );
+            assert_eq!(pair[1].left - pair[0].right, TAB_GAP);
+        }
+        // 底带铺满客户区宽度（否则右边会露一条正文底）。
+        assert_eq!(l.bar.unwrap().right, 800);
+    }
+
+    #[test]
+    fn a_single_tab_is_clamped_to_the_maximum_width() {
+        // 只有一个标签时不要把整条铺满：`MAX_TAB_WIDTH` 就是那个上限。
+        let l = layout(&titles(1), 1920, 1.0, None);
+        assert_eq!(l.slots.len(), 1);
+        assert_eq!(
+            l.slots[0].width(),
+            MAX_TAB_WIDTH,
+            "单个标签应被夹到上限，而不是吃掉整个 1920 px"
+        );
+    }
+
+    #[test]
+    fn many_tabs_are_clamped_to_the_minimum_and_the_overflow_is_not_drawn() {
+        // 40 个标签塞进 400 px：每个都会被夹到 `MIN_TAB_WIDTH`，于是画不下全部
+        // —— 判据是「要么画满，要么不画」，绝没有半个标签。
+        let l = layout(&titles(40), 400, 1.0, None);
+        assert!(!l.slots.is_empty(), "至少画得出一个");
+        assert!(l.slots.len() < 40, "40 个标签不可能全塞进 400 px");
+        for s in &l.slots {
+            assert_eq!(s.width(), MIN_TAB_WIDTH, "挤不下时按最小宽度画");
+            assert!(s.right <= 400 - TAB_MARGIN, "每个标签都要在右边距之内");
+        }
+    }
+
+    #[test]
+    fn the_gap_between_tabs_belongs_to_no_tab() {
+        // 间隙的归属必须唯一：`[left, right)` 半开区间。
+        let l = layout(&titles(3), 800, 1.0, None);
+        let gap_x = l.slots[0].right; // 恰好是第一个标签右缘 = 间隙第一列
+        assert_eq!(l.tab_at_x(gap_x), None, "间隙不该属于任何标签");
+        assert_eq!(l.tab_at_x(l.slots[0].right - 1), Some(0), "右缘前一列仍属第一个");
+        assert_eq!(l.tab_at_x(l.slots[1].left), Some(1), "第二个标签的左缘属第二个");
+    }
+
+    #[test]
+    fn layout_scales_with_dpi() {
+        // 200% 下每一样长度都翻倍 —— 与 `view::scale_px` 同一个口径。
+        let l = layout(&titles(3), 1600, 2.0, None);
+        assert_eq!(l.slots[0].bottom, TAB_BAR_HEIGHT * 2);
+        assert_eq!(l.slots[0].left, TAB_MARGIN * 2);
+        assert_eq!(
+            l.slots[0].width(),
+            layout(&titles(3), 800, 1.0, None).slots[0].width() * 2,
+            "宽度也要跟着缩放"
+        );
+    }
+
+    #[test]
+    fn a_window_too_narrow_for_any_tab_still_shows_an_empty_bar() {
+        // 极端：客户区 10 px。底带仍然在（标签栏"存在"），但没有可点的标签
+        // —— 比整条消失更诚实（后者会让用户以为标签丢了）。
+        let l = layout(&titles(5), 10, 1.0, None);
+        assert!(l.slots.is_empty());
+        assert!(l.is_visible(), "窄窗口仍然画出底带");
+        assert_eq!(hit_test(&l, 5, 5), Hit::Gap, "点在空条里是 Gap，不是正文");
+    }
+
+    // ══════════════════════════════════════════════════════════════════
+    // 命中测试：标签上 / 间隙 / 空白区
+    // ══════════════════════════════════════════════════════════════════
+
+    #[test]
+    fn clicking_a_tab_hits_that_tab() {
+        let l = layout(&titles(3), 800, 1.0, None);
+        for (i, s) in l.slots.iter().enumerate() {
+            let mid_x = (s.left + s.right) / 2;
+            let mid_y = (s.top + s.bottom) / 2;
+            assert_eq!(hit_test(&l, mid_x, mid_y), Hit::Tab(i), "第 {i} 个标签的中点");
+            // 两个角也必须命中它自己（半开区间的下界）。
+            assert_eq!(hit_test(&l, s.left, s.top), Hit::Tab(i), "左上角");
+        }
+    }
+
+    #[test]
+    fn clicking_below_the_bar_falls_through_to_the_body() {
+        // 标签栏只占顶部那一条；`y` 超出就**不是**标签栏的事 —— 这一条是
+        // 「标签栏不能吃掉正文点击」的断言。
+        let l = layout(&titles(3), 800, 1.0, None);
+        let x = (l.slots[0].left + l.slots[0].right) / 2;
+        assert_eq!(hit_test(&l, x, TAB_BAR_HEIGHT), Hit::None, "下缘那一列已经出了标签栏");
+        assert_eq!(hit_test(&l, x, TAB_BAR_HEIGHT + 100), Hit::None);
+        assert_eq!(hit_test(&l, x, -1), Hit::None, "上缘之外也不是标签栏");
+    }
+
+    #[test]
+    fn clicking_the_blank_area_right_of_the_last_tab_is_a_gap_not_the_body() {
+        // 右侧空带在**标签栏里面** —— 它在 y 上是标签栏的范围，所以必须吞掉，
+        // 不能让光标跳到正文第一行。
+        let l = layout(&titles(1), 800, 1.0, None);
+        let last_right = l.slots[0].right;
+        assert!(last_right < 800);
+        assert_eq!(hit_test(&l, last_right + 10, 5), Hit::Gap);
+        assert_eq!(hit_test(&l, 799, 5), Hit::Gap);
+    }
+
+    #[test]
+    fn clicking_the_left_margin_is_a_gap() {
+        let l = layout(&titles(3), 800, 1.0, None);
+        assert_eq!(hit_test(&l, 0, 5), Hit::Gap, "左边距里点一下什么都不该发生");
+        assert_eq!(hit_test(&l, TAB_MARGIN - 1, 5), Hit::Gap);
+    }
+
+    #[test]
+    fn without_a_bar_every_click_falls_through() {
+        // 没有标题 / 输入条开着 ⇒ 没有布局 ⇒ 任何点击都是 `None`（穿透给正文）。
+        // 这一条保证「标签栏没画 = 标签不存在」，也就不会出现「点到了看不见的标签」。
+        let empty = layout(&[], 800, 1.0, None);
+        assert!(!empty.is_visible());
+        assert_eq!(hit_test(&empty, 40, 5), Hit::None);
+        let hidden = layout(&titles(3), 800, 1.0, Some(TopChannel::Prompt));
+        assert!(!hidden.is_visible());
+        assert_eq!(hit_test(&hidden, 40, 5), Hit::None, "输入条开着时标签栏不可点");
+    }
+
+    // ══════════════════════════════════════════════════════════════════
+    // 层级：标签栏 vs 正文区顶部那条通道
+    // ══════════════════════════════════════════════════════════════════
+
+    #[test]
+    fn promotion_order_is_the_contract() {
+        // 这张表是 `app::paint` 那串 `.or_else()` 的权威定义。
+        assert_eq!(
+            TopChannel::ORDER,
+            [
+                TopChannel::ClosePanel,
+                TopChannel::BackupNotice,
+                TopChannel::Prompt,
+                TopChannel::Search,
+            ]
+        );
+        // rank 必须与 ORDER 一致且严格递增。
+        for (i, c) in TopChannel::ORDER.iter().enumerate() {
+            assert_eq!(c.rank(), i);
+        }
+    }
+
+    #[test]
+    fn the_close_panel_beats_everything_and_search_loses() {
+        // 四个同时想显示：关窗面板赢。
+        assert_eq!(
+            TopChannel::winner(true, true, true, true),
+            Some(TopChannel::ClosePanel)
+        );
+        // 去掉关窗面板：备份提示赢。
+        assert_eq!(
+            TopChannel::winner(false, true, true, true),
+            Some(TopChannel::BackupNotice)
+        );
+        // 再去掉备份提示：输入条赢。
+        assert_eq!(
+            TopChannel::winner(false, false, true, true),
+            Some(TopChannel::Prompt)
+        );
+        // 只剩搜索条。
+        assert_eq!(
+            TopChannel::winner(false, false, false, true),
+            Some(TopChannel::Search)
+        );
+        // 一个都没有：那条通道空着。
+        assert_eq!(TopChannel::winner(false, false, false, false), None);
+    }
+
+    #[test]
+    fn the_tab_bar_yields_to_every_occupant_of_the_top_channel() {
+        // 层级设计的可执行形式：**任何**占据者出现，标签栏就让位。
+        assert!(tabbar_visible(None), "通道空着时标签栏是常态");
+        for c in TopChannel::ORDER {
+            assert!(
+                !tabbar_visible(Some(c)),
+                "{c:?} 占着顶部通道时标签栏必须让位"
+            );
+        }
+    }
+
+    #[test]
+    fn the_bar_and_the_top_channel_never_share_pixels() {
+        // 冲突点的直接断言：输入条写着的那一帧，布局里没有任何标签矩形。
+        // 若将来有人把「让位」改成「叠两层」，这一条会红。
+        // 起点：一种**有布局**的常态。
+        let normal = layout(&titles(3), 800, 1.0, None);
+        assert_eq!(normal.slots.len(), 3);
+        for c in TopChannel::ORDER {
+            let occupied = layout(&titles(3), 800, 1.0, Some(c));
+            assert!(occupied.slots.is_empty(), "{c:?} 占着通道时不该有标签矩形");
+            assert!(occupied.bar.is_none(), "{c:?} 占着通道时连底带都不画");
+        }
+    }
+}
