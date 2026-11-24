@@ -157,6 +157,20 @@ pub struct ParsedArgs {
     ///
     /// 为什么要多轮：一次的数字回答不了「它稳不稳」—— 而 min / p50 / p90 三个数一起才能。
     pub runs: Option<usize>,
+    /// **批次 3.3**：`--cancel-after-ms <N>`（隐藏）—— `--search-probe` 在扫描跑起来
+    /// N 毫秒后置位取消标志，报**取消延迟**。
+    ///
+    /// # 为什么这个开关是 PLAN §5 那条硬指标的**唯一**执行形式
+    ///
+    /// 「取消延迟 < 1 ms」必须有一个可复跑的命令去量它，否则它只是一句承诺。
+    /// 口径与 `search --cancel-after-ms` 一致（那边是**当前文档**的全文搜索，
+    /// 这边是**整个仓库**），但这里的终点不同：那边等 `SearchJob::is_done`，
+    /// 这边等 `results::run` 返回 —— 两者都是「引擎放手」的那一刻，中间不含
+    /// 调用方的调度（置位之后**没有人**再做什么，循环自己看见它）。
+    ///
+    /// 不给它时探针不量取消（`cancel_us` 报 `null`，不报 0 —— 见
+    /// `main::results_probe` 的注释）。
+    pub cancel_after_ms: Option<u64>,
     /// **批次 2.1**：`--open-sidebar`（隐藏）—— 首帧之后立刻打开文件树侧边栏。
     ///
     /// # 它存在的唯一理由：无屏幕环境下的视觉验收
@@ -230,6 +244,7 @@ impl ParsedArgs {
             search_probe: false,
             needle: None,
             runs: None,
+            cancel_after_ms: None,
             open_sidebar: false,
             goto_line: None,
             goto_end: false,
@@ -292,6 +307,7 @@ where
     let mut search_probe = false;
     let mut needle: Option<String> = None;
     let mut runs: Option<usize> = None;
+    let mut cancel_after_ms: Option<u64> = None;
     let mut open_sidebar = false;
     let mut goto_line = None;
     let mut goto_end = false;
@@ -345,6 +361,12 @@ where
             "--runs" => {
                 runs = Some(take_value(&mut iter, "--runs")?.parse().map_err(|_| {
                     ArgError::BadValue("--runs 需要一个正整数".to_string())
+                })?);
+            }
+            // **批次 3.3**：取消延迟（PLAN §5 的 3.3）。只对 `--search-probe` 有意义。
+            "--cancel-after-ms" => {
+                cancel_after_ms = Some(take_value(&mut iter, "--cancel-after-ms")?.parse().map_err(|_| {
+                    ArgError::BadValue("--cancel-after-ms 需要非负整数".to_string())
                 })?);
             }
             // **批次 2.1**：首帧之后打开侧边栏（见 `ParsedArgs::open_sidebar`）。
@@ -423,6 +445,7 @@ where
         parsed.search_probe = search_probe;
         parsed.needle = needle.clone();
         parsed.runs = runs;
+        parsed.cancel_after_ms = cancel_after_ms;
         parsed.open_sidebar = open_sidebar;
         parsed.goto_line = goto_line;
         parsed.goto_end = goto_end;
@@ -458,6 +481,7 @@ where
             needle,
             runs,
             open_sidebar,
+            cancel_after_ms,
             goto_line,
             goto_end,
             tier,
@@ -481,6 +505,7 @@ where
         parsed.search_probe = search_probe;
         parsed.needle = needle.clone();
         parsed.runs = runs;
+        parsed.cancel_after_ms = cancel_after_ms;
         parsed.open_sidebar = open_sidebar;
         parsed.goto_line = goto_line;
         parsed.goto_end = goto_end;
@@ -523,6 +548,7 @@ where
     parsed.search_probe = search_probe;
     parsed.needle = needle.clone();
     parsed.runs = runs;
+        parsed.cancel_after_ms = cancel_after_ms;
     parsed.open_sidebar = open_sidebar;
     parsed.goto_line = goto_line;
     parsed.goto_end = goto_end;

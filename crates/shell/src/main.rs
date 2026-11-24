@@ -513,6 +513,13 @@ fn results_probe(root: &str, parsed: &ParsedArgs) -> ExitCode {
     let runs = parsed.runs.unwrap_or(5).max(1);
     let mut firsts: Vec<u128> = Vec::with_capacity(runs);
     let mut totals: Vec<u128> = Vec::with_capacity(runs);
+    // **取消延迟**（PLAN §5 的 3.3）：`--cancel-after-ms` 给定时，每轮在扫描跑起来
+    // 之后这么多毫秒置位取消标志，然后等 `results::run` 返回 —— 它返回时
+    // `stats.cancel_us` 是「引擎发现标志 → 放手」的那一段。
+    let cancel_after = parsed.cancel_after_ms;
+    let mut cancels: Vec<u128> = Vec::with_capacity(runs);
+    // 引擎**内部**报的那个数（见下面「口径」那一段：它与 `cancels` 是两个不同的量）。
+    let mut engine_cancels: Vec<u128> = Vec::with_capacity(runs);
     let mut files_seen = 0u64;
     let mut files_read = 0u64;
     let mut hits = 0usize;
@@ -523,9 +530,21 @@ fn results_probe(root: &str, parsed: &ParsedArgs) -> ExitCode {
         // 每轮一份**新的**结果集与**新的**取消标志 —— 与一次真实的
         // `Ctrl+Shift+F` 完全同一条路径（`open_results` 也是每次新建）。
         let mut list = List::start(dir, &needle, std::time::Instant::now());
-        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let progress = crate::traverse::Progress::new();
         let rows_before = crate::results::rows_built();
+        // 取消线程：睡 `--cancel-after-ms` 之后置位，并把置位那一刻记进
+        // `set_at` —— 取消延迟的**起点**必须是它（见下面的口径）。
+        let set_at = std::sync::Arc::new(std::sync::Mutex::new(None::<std::time::Instant>));
+        let canceller = cancel_after.map(|ms| {
+            let flag = std::sync::Arc::clone(&cancel);
+            let at = std::sync::Arc::clone(&set_at);
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+                *at.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            })
+        });
         let stats = crate::results::run(
             &mut list,
             &crate::quickopen::RealScanner,
@@ -534,6 +553,25 @@ fn results_probe(root: &str, parsed: &ParsedArgs) -> ExitCode {
             &progress,
             &mut || {},
         );
+        if let Some(h) = canceller {
+            let _ = h.join();
+        }
+        // **口径**：置位的那一刻 → `run` 返回的那一刻。
+        //
+        // 这个数里含「一次 `AtomicBool::load` 的等待 + 当前这个文件里剩下的
+        // 那几十处命中（`FILE_CHUNK`）」—— 也就是**引擎放手**的代价。它不含
+        // 调用方的调度（探针自己就是置位方，所以起点无比精确）。
+        //
+        // 为什么不用 `stats.cancel_us`（引擎内部那个）：那个数从「循环发现标志」
+        // 起算，而循环在 `--cancel-after-ms` 到点之前可能已经又转过几圈 ——
+        // 于是它报 1 µs，而实际上用户等了 0.3 ms。两个数都在 `--json` 里，
+        // 但**断言用的是这一个**（用户能感觉到的是它）。
+        if let Some(at) = *set_at.lock().unwrap_or_else(|e| e.into_inner()) {
+            cancels.push(at.elapsed().as_micros());
+        }
+        if let Some(us) = stats.cancel_us {
+            engine_cancels.push(us as u128);
+        }
         rows_built += crate::results::rows_built() - rows_before;
         if i == 0 {
             files_seen = stats.files_seen;
@@ -556,6 +594,8 @@ fn results_probe(root: &str, parsed: &ParsedArgs) -> ExitCode {
     }
     firsts.sort_unstable();
     totals.sort_unstable();
+    cancels.sort_unstable();
+    engine_cancels.sort_unstable();
     let pick = |v: &[u128], p: f64| -> u128 {
         if v.is_empty() {
             return 0;
@@ -565,12 +605,29 @@ fn results_probe(root: &str, parsed: &ParsedArgs) -> ExitCode {
     };
     let (f_min, f_p50, f_p90) = (firsts[0], pick(&firsts, 0.5), pick(&firsts, 0.9));
     let (t_min, t_p50, t_p90) = (totals[0], pick(&totals, 0.5), pick(&totals, 0.9));
+    // 取消延迟：**没有取消请求时是空**（`null`），而不是 0 —— 一个「0 µs」会
+    // 被读成「取消是瞬时的」，而事实是「这一轮没取消」（与 `search --expect-hit`
+    // 那条「空断言」同一个教训）。
+    let c_max = cancels.iter().copied().max();
+    let cancel_json = match c_max {
+        Some(v) if !cancels.is_empty() => format!(
+            ",\"cancel_us_min\":{},\"cancel_us_p50\":{},\"cancel_us_max\":{},\
+             \"engine_cancel_us_max\":{}",
+            cancels[0],
+            pick(&cancels, 0.5),
+            v,
+            engine_cancels.iter().copied().max().unwrap_or(0)
+        ),
+        _ => ",\"cancel_us_min\":null,\"cancel_us_p50\":null,\"cancel_us_max\":null,\
+              \"engine_cancel_us_max\":null"
+            .to_string(),
+    };
     if parsed.json {
         println!(
             "{{\"probe\":\"results\",\"root\":\"{}\",\"needle\":\"{}\",\"runs\":{},\
              \"files_seen\":{},\"files_read\":{},\"hits\":{},\"first_file\":\"{}\",\"truncated\":{},\
              \"first_hit_us_min\":{},\"first_hit_us_p50\":{},\"first_hit_us_p90\":{},\
-             \"total_us_min\":{},\"total_us_p50\":{},\"total_us_p90\":{},\"rows_built\":{},\"ok\":{}}}",
+             \"total_us_min\":{},\"total_us_p50\":{},\"total_us_p90\":{},\"rows_built\":{}{},\"ok\":{}}}",
             report::escape(root),
             report::escape(&needle),
             runs,
@@ -586,7 +643,8 @@ fn results_probe(root: &str, parsed: &ParsedArgs) -> ExitCode {
             t_p50,
             t_p90,
             rows_built,
-            f_p90 <= 1_000_000 && hits > 0
+            cancel_json,
+            f_p90 <= 1_000_000 && hits > 0 && c_max.is_none_or(|v| v < 1_000)
         );
     } else {
         eprintln!(
@@ -600,6 +658,14 @@ fn results_probe(root: &str, parsed: &ParsedArgs) -> ExitCode {
         eprintln!(
             "  扫完：min {t_min} µs / p50 {t_p50} µs / p90 {t_p90} µs（首结果不是扫完 —— 两个数分开报）"
         );
+        match c_max {
+            Some(v) => eprintln!(
+                "  **取消延迟**：min {} µs / p50 {} µs / max {v} µs（PLAN §5 的 3.3：< 1 ms）",
+                cancels[0],
+                pick(&cancels, 0.5)
+            ),
+            None => eprintln!("  取消延迟：这一轮没有取消请求（传 --cancel-after-ms N 才量它）"),
+        }
         eprintln!(
             "  绘制路径格式化过的行数（{runs} 轮合计）：{rows_built} —— 本探针不画界面，\
              所以它是 0；『只画可见行』由单测 `rows_touches_only_the_visible_slice` 钉住"
@@ -612,6 +678,16 @@ fn results_probe(root: &str, parsed: &ParsedArgs) -> ExitCode {
             "editor {VERSION}：首结果 p90 = {f_p90} µs 超过 1 s 验收线（NFR-1.7 口径）"
         );
         return ExitCode::from(cli::EXIT_FAILURE);
+    }
+    // 硬断言：PLAN §5 的 3.3 —— 「取消延迟 < 1 ms」。只有在**真的请求了取消**
+    // 时才检查（没请求时没有可量的东西，而「没量」不该被当成「合格」）。
+    if let Some(v) = c_max {
+        if v >= 1_000 {
+            eprintln!(
+                "editor {VERSION}：取消延迟 max = {v} µs 未达到 PLAN §5 的 3.3 验收线（< 1 ms）"
+            );
+            return ExitCode::from(cli::EXIT_FAILURE);
+        }
     }
     ExitCode::from(cli::EXIT_OK)
 }

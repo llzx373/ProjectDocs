@@ -81,8 +81,9 @@ pub use index::{
 };
 pub use indexfile::{IndexFileHeader, IndexTrust, SIDECAR_EXT};
 pub use search::{
-    count_hits, is_word_byte, pick, preview_replace, replace_all, replace_hits, search_all,
-    search_around, search_last, search_visible, Hit, Pattern, PatternError, Predicate,
+    count_hits, is_word_byte, join_rel, looks_binary, pick, preview_replace, replace_all,
+    replace_hits, scan_files, search_all, search_around, search_last, search_visible, FileHits,
+    FileReader, FileScanOptions, FileScanStats, Hit, HitSink, Pattern, PatternError, Predicate,
     PreviewItem, ReplacePreview, ReplaceReport, Search, SearchJob, SearchOptions, SearchOutcome,
     SearchSource, Searcher, Window, WindowReader, PREVIEW_SNIPPET_BYTES, PREDICATE_REACH,
     RING_RADIUS, VISIBLE_CAP, WINDOW,

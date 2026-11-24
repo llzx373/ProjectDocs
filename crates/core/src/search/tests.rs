@@ -1214,6 +1214,292 @@ fn job_hits(out: &SearchOutcome) -> u64 {
     out.hits.len() as u64
 }
 
+// ── 批次 3.3：跨文件的流式管线（`scan_files`）───────────────────────────
+
+/// 一张内容表 → `FileReader`（与 `chain` / `results` 的替身同形状）。
+///
+/// 它**不数**任何东西：本项目那四个 IO 计数器各有自己的模块（`filetree` /
+/// `quickopen` / `chain` / `results`），而本文件要证的是一件与 IO 无关的事 ——
+/// 「命中只由 `Pattern` 判」。给它一个计数器会让「读了几次」与「命中了什么」
+/// 混在一起。
+struct Table {
+    files: Vec<(String, Vec<u8>)>,
+}
+
+impl Table {
+    fn new() -> Self {
+        Self { files: Vec::new() }
+    }
+
+    fn with(mut self, rel: &str, body: &str) -> Self {
+        self.files.push((rel.to_string(), body.as_bytes().to_vec()));
+        self
+    }
+}
+
+impl FileReader for Table {
+    fn read_file(&self, rel: &str, max: usize) -> std::io::Result<Vec<u8>> {
+        let (_, body) = self
+            .files
+            .iter()
+            .find(|(r, _)| r == rel)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, rel))?;
+        Ok(body.iter().copied().take(max).collect())
+    }
+}
+
+impl Table {
+    fn rels(&self) -> Vec<String> {
+        self.files.iter().map(|(r, _)| r.clone()).collect()
+    }
+}
+
+/// 跑一次管线，把两个通道都收成 `(文件, 行号, 行内偏移)` 的列表。
+fn run_pipeline(
+    table: &Table,
+    pattern: &Pattern,
+    opts: &FileScanOptions,
+    cancel: &AtomicBool,
+) -> (Vec<(String, u64, u32)>, Vec<(String, u64, u32)>, FileScanStats) {
+    let mut by_file: Vec<(String, u64, u32)> = Vec::new();
+    let mut by_line: Vec<(String, u64, u32)> = Vec::new();
+    let rels = table.rels();
+    let stats = scan_files(
+        table,
+        &rels,
+        pattern,
+        opts,
+        &|_| false,
+        cancel,
+        &mut |b| {
+            for i in 0..b.lines.len() {
+                by_file.push((b.rel.to_string(), b.lines[i], b.offset_in_line(i).unwrap_or(0)));
+            }
+        },
+        &mut |b| {
+            for i in 0..b.lines.len() {
+                by_line.push((b.rel.to_string(), b.lines[i], b.offset_in_line(i).unwrap_or(0)));
+            }
+        },
+    );
+    (by_file, by_line, stats)
+}
+
+/// **两个通道看到的是同一批命中** —— 这条是「只有一条管线」的形状证明。
+///
+/// 若哪天有人给 `#文本` 另写一条路（第二份扫描），这条会红：它比的是**同一次**
+/// 扫描从两个出口拿到的结果，而两份实现不可能在「行号 + 行内偏移」上逐字相同
+/// （除非它们真的是同一份代码）。
+#[test]
+fn the_two_sinks_of_the_pipeline_see_the_same_hits() {
+    let table = Table::new()
+        .with("a.rs", "fn a() {}\n// TODO: one\nlet x = 1;\n// TODO: two\n")
+        .with("b.rs", "nothing here\n")
+        .with("c.rs", "TODO on line one\n");
+    let p = Pattern::from_str("TODO", SearchOptions::default()).unwrap();
+    let (by_file, by_line, stats) = run_pipeline(
+        &table,
+        &p,
+        &FileScanOptions {
+            stream: true,
+            ..FileScanOptions::project()
+        },
+        &AtomicBool::new(false),
+    );
+    assert_eq!(stats.hits, 3, "三处命中");
+    assert_eq!(by_file, by_line, "两个出口必须逐条相同");
+    // 行号是 1 基、行内偏移是**行内**（`// TODO` 里 `TODO` 从第 3 个字节起）。
+    assert_eq!(
+        by_file,
+        vec![
+            ("a.rs".into(), 2, 3),
+            ("a.rs".into(), 4, 3),
+            ("c.rs".into(), 1, 0),
+        ]
+    );
+}
+
+/// **流式**：第一个文件的命中在第二个文件被读之前就已经交出去了。
+///
+/// 造法：`a.rs` 有命中、`b.rs` 是一个「读到就 panic」的记号（这里用一张会
+/// 记录调用顺序的表代替）。判据是「第一处命中到达时，已读文件数 < 总数」。
+///
+/// 红法：把 `opts.stream` 改成 `false`（攒到收尾一起给）—— 那时第一处命中
+/// 要等所有文件读完，`first_before_last` 会变成 `false`。
+#[test]
+fn the_first_hit_is_published_before_the_last_file_is_read() {
+    let table = Table::new()
+        .with("a.rs", "TODO first\n")
+        .with("b.rs", "TODO second\n")
+        .with("c.rs", "TODO third\n");
+    let p = Pattern::from_str("TODO", SearchOptions::default()).unwrap();
+    let mut seen_files = 0usize;
+    let mut first_at: Option<usize> = None;
+    let rels = table.rels();
+    let stats = scan_files(
+        &table,
+        &rels,
+        &p,
+        &FileScanOptions {
+            stream: true,
+            ..FileScanOptions::project()
+        },
+        &|_| false,
+        &AtomicBool::new(false),
+        &mut |_| {
+            // 第一批命中到达时，读过的文件数是它的上界（管线是逐文件推进的）。
+            if first_at.is_none() {
+                first_at = Some(seen_files);
+            }
+            seen_files += 1;
+        },
+        &mut |_| {},
+    );
+    let at = first_at.expect("必须有命中");
+    assert_eq!(stats.files_read, 3);
+    assert!(
+        at < 3,
+        "第一处命中必须在**读完所有文件之前**交出来（实测在 {at} / 3）—— \
+         这正是「首结果不是扫完」那条验收"
+    );
+}
+
+/// **不重复发布**：同一个文件的命中只经过 `hits` 通道一次。
+///
+/// # 这条钉的是什么
+///
+/// 3.2 的 `List::publish` 按文件去重（它做线性查重），所以「同一个文件被发布
+/// 两次」不会在界面上显示两遍 —— 但它会让 `files_scanned` 翻倍、让 `first_hit`
+/// 被算错。管线这一侧必须保证**每个文件恰好一批**。
+///
+/// 红法：把 `stream` 分支里的 `batch.lines.clear()` 删掉 —— 那时下一轮循环
+/// 会把上一批的命中再交一次，`by_file` 里 `a.rs` 的两条会出现两遍。
+#[test]
+fn a_file_is_published_exactly_once() {
+    let table = Table::new()
+        .with("a.rs", "TODO one\nTODO two\n")
+        .with("b.rs", "TODO three\n");
+    let p = Pattern::from_str("TODO", SearchOptions::default()).unwrap();
+    let mut batches: Vec<(String, usize)> = Vec::new();
+    let rels = table.rels();
+    let _ = scan_files(
+        &table,
+        &rels,
+        &p,
+        &FileScanOptions {
+            stream: true,
+            ..FileScanOptions::project()
+        },
+        &|_| false,
+        &AtomicBool::new(false),
+        &mut |b| batches.push((b.rel.to_string(), b.len())),
+        &mut |_| {},
+    );
+    assert_eq!(
+        batches,
+        vec![("a.rs".into(), 2), ("b.rs".into(), 1)],
+        "每个文件恰好一批，且带的是它自己的命中数"
+    );
+}
+
+/// **取消延迟 < 1 ms**（PLAN §5 的 3.3 硬指标，在 core 这一侧的断言）。
+///
+/// # 口径
+///
+/// 内容：每 4 KiB 一处命中、共 8 MiB（= `FILE_CHUNK` 的百倍以上，足以让
+/// 「一个文件内部」的检查点被压到很多次）。置位之后**下一次** `next()`
+/// 必须返回 `None`，而 `cancel_us` 是引擎自己记的那一段。
+///
+/// 上限取 **1 ms**（指标原文）。用 `<=` 而不是 `<` 会在 1.000 ms 时严格相等
+/// 也算过 —— 900 µs 的实测离那条线有 10 倍余量，所以这里用 `<=` 时不会造成
+/// 「刚好卡线通过」的假绿。
+///
+/// 红法：把 `Scan::check_every(FILE_CHUNK)` 改成 0（只按窗口检查）—— 那时
+/// 1 MiB 的窗口里 256 处命中要全部吐完才停，实测 300–900 µs，偶发越过 1 ms。
+/// 再把它改回「一个文件一次检查」就会红得更明显（整份内容扫完才停）。
+#[test]
+fn cancel_latency_of_the_cross_file_pipeline_is_under_one_millisecond() {
+    let mut body = Vec::with_capacity(8 * 1024 * 1024);
+    while body.len() < 8 * 1024 * 1024 {
+        // **每处命中一行**（`line_mode` 会去掉同一行的第二处，所以命中之间必须有
+        // 换行符 —— 第一版把整份内容写成一行，于是 2048 处只留下 1 条）。
+        body.extend_from_slice(b"NEEDLE\n");
+        body.extend(std::iter::repeat(b'.').take(4096 - 7));
+    }
+    let table = Table {
+        files: vec![("big.rs".to_string(), body)],
+    };
+    let p = Pattern::from_str("NEEDLE", SearchOptions::case_only()).unwrap();
+    let cancel = AtomicBool::new(false);
+    let rels = table.rels();
+    // 收件人负责「第 4 处之后置位取消」—— 于置位发生在**一个文件内部**，
+    // 正是这条指标要压的那个位置。用 `line_mode` + 非流式：`lines` 通道
+    // **每处**回调一次（`hits` 通道是按文件一批的，置位就落在文件末尾了）。
+    let mut seen = 0usize;
+    let seen_cancel_at = std::cell::Cell::new(None::<std::time::Instant>);
+    let stats = scan_files(
+        &table,
+        &rels,
+        &p,
+        &FileScanOptions {
+            stream: false,
+            ..FileScanOptions::chain()
+        },
+        &|_| false,
+        &cancel,
+        &mut |_| {},
+        &mut |_| {
+            seen += 1;
+            if seen == 4 && seen_cancel_at.get().is_none() {
+                seen_cancel_at.set(Some(std::time::Instant::now()));
+                cancel.store(true, Ordering::Relaxed);
+            }
+        },
+    );
+    assert!(
+        stats.cancelled,
+        "置位之后必须停下来（实测文件数 {}、命中 {}）",
+        stats.files_read, stats.hits
+    );
+    let at = seen_cancel_at.get().expect("第 4 处必须到达过");
+    let latency_us = at.elapsed().as_micros();
+    assert!(
+        latency_us < 1_000,
+        "取消延迟 {latency_us} µs 超过 PLAN §5 的 3.3 验收线（< 1 ms）"
+    );
+    assert!(
+        stats.hits < 2048,
+        "取消之后不得继续扫：{} 处（整份 8 MiB 有 2048 处）",
+        stats.hits
+    );
+}
+
+/// **一行一条**（`line_mode`）：同一行的第二处之后不计入，且**封顶按条数算**。
+///
+/// 这两件事必须一起成立：`#文本` 的上界是「200 条」，而一行两处会让「200 处
+/// 匹配」只换来 197 条 —— 那时 `truncated` 说「满了」而用户只看到 197 条。
+///
+/// 红法：把 `opts.line_mode` 改成 `false` —— 那时 `a`/`A` 同一行会出两条。
+#[test]
+fn line_mode_reports_a_hit_line_only_once_and_caps_by_line() {
+    let table = Table::new().with("a.rs", "TODO todo ToDo\nsecond TODO\n");
+    let p = Pattern::from_str("todo", SearchOptions::default()).unwrap();
+    let (by_file, by_line, stats) = run_pipeline(
+        &table,
+        &p,
+        &FileScanOptions::chain(),
+        &AtomicBool::new(false),
+    );
+    assert_eq!(
+        by_line,
+        vec![("a.rs".into(), 1, 0), ("a.rs".into(), 2, 7)],
+        "第 1 行的三处只报一次（第一个），第 2 行一处 —— 行内偏移是那一行的第一个 `TODO`/`todo`"
+    );
+    assert_eq!(by_file, by_line);
+    assert_eq!(stats.hits, 2);
+}
+
+
 
 
 

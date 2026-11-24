@@ -742,7 +742,8 @@ impl List {
         }
         // 命中长度 = 查询词的字节长度（`Pattern::needle` 已折叠大小写，长度不变）。
         // 用 `needle` 的**字节**长度在原文上切片在大小写折叠下也成立：折叠只换字节值，
-        // 不改长度（`search_files` 的 `find_in_line` 用的是同一个判据）。
+        // 不改长度（`core::search` 的 `Matcher` 用的是同一个判据 —— 折叠不改变
+        // 命中长度，这是「偏移与长度在扫描之后仍然对得上原文」的前提）。
         let end = (start + self.needle.len()).min(line_text.len());
         let end = if line_text.is_char_boundary(end) {
             end
@@ -1243,6 +1244,19 @@ pub struct ScanStats {
     pub cancelled: bool,
     /// 结果不全（撞了 [`MAX_MATCHES`] / 字节上限）。
     pub truncated: bool,
+    /// **取消延迟**（µs）：从「看到取消标志已经置位」到「扫描循环真的停下」。
+    ///
+    /// # 口径（PLAN §5 的 3.3 硬指标就是它）
+    ///
+    /// 起点在 [`run`] 里**取在循环之前的那一刻** —— 不是「用户按下 `Esc`」，
+    /// 因为置位与「循环看见它」之间隔着调用方的调度（`--search-probe` 用一次
+    /// 50 µs 的 sleep 轮询，那一段不是引擎的延迟）。
+    ///
+    /// 终点是管线返回、`cancelled` 写进返回值。于是它量的是**引擎一侧**的延迟：
+    /// 一次 `AtomicBool::load` + 当前这个窗口里剩下的那几十处命中。
+    ///
+    /// `None` = 这一轮没被取消（正常扫完）。
+    pub cancel_us: Option<u64>,
 }
 
 /// 在 `list` 上跑一次项目搜索：遍历（遵守 `.gitignore`）+ 逐文件按行匹配。
@@ -1318,68 +1332,90 @@ pub fn run(
         cancelled: walk_stats.cancelled,
         ..Default::default()
     };
-    let mut hit_total = 0usize;
-    for rel in &files {
-        if cancel.load(Ordering::Relaxed) {
-            stats.cancelled = true;
-            break;
-        }
-        if hit_total >= MAX_MATCHES {
-            list.truncated = true;
-            stats.truncated = true;
-            break;
-        }
+    // **批次 3.3 的收敛点**：从这里往下不再有本模块自己的扫描循环。
+    //
+    // 管线（`projectdocs_core::scan_files`）做完了以前这个 `for` 循环做的**每一件
+    // 事**：跳过谓词、`read_file`（唯一的 IO 出口，`chain::FILE_READS` 仍在它里面
+    // 加一）、二进制判据、字节上限、命中封顶、取消、以及「按文件一批」地回调。
+    // 本模块剩下的只有**翻译**：`FileHits` → [`Batch`] → [`List::publish`]。
+    //
+    // 3.2 时这里有一份 `find_in_bytes` + `find_in_line`，它与 `chain` 的
+    // `scan_lines` + `contains_needle` 是两份独立的「什么算命中」。3.3 把它们
+    // 一起删了 —— 现在全项目只有 `core::search` 里那一份（见该模块的模块文档）。
+    let opts = projectdocs_core::FileScanOptions {
+        max_bytes_per_file: MAX_BYTES_PER_FILE,
+        max_hits: MAX_MATCHES,
+        stream: true,
+        ..projectdocs_core::FileScanOptions::project()
+    };
+    let reader = crate::chain::Rooted::new(crate::chain::Root(&root), source);
+    // 每一批**有命中**的文件经过 `hits` 那条通道多少字节 —— 页脚的「已扫 N 个
+    // 文件」要它。用 `Cell` 而不是把 `list` 拆开：`publish` 要 `&mut self`，
+    // 而「这一批读了多少字节」是收件人自己知道的事。
+    let hit_files = std::cell::Cell::new((0u64, 0u64));
+    let scan = projectdocs_core::scan_files(
+        &reader,
+        &files,
+        &pattern,
+        &opts,
         // 黑名单 / 二进制扩展名的**第二道**判据（遍历器已经剪过一遍，这里让本函数
         // 对任何调用方都成立 —— 与 `chain::scan_text_cancellable` 同一个理由）。
-        if crate::chain::is_skipped(rel)
-            || crate::traverse::binary_ext(rel.rsplit('/').next().unwrap_or(rel))
-        {
-            continue;
-        }
-        let abs = crate::chain::Root(&root).join_file(&crate::chain::FileRef {
-            index: 0,
-            rel: rel.clone(),
-        });
-        let Ok(bytes) = source.read(&abs, MAX_BYTES_PER_FILE) else {
-            // 读不了（权限 / 刚被删）：跳过，不记错误 —— 一条「某个文件打不开」
-            // 的结果对用户没有用，而它会挤掉真命中。
-            continue;
-        };
-        stats.files_read += 1;
-        stats.bytes += bytes.len() as u64;
-        if crate::chain::looks_binary(&bytes) {
-            continue;
-        }
-        if bytes.len() >= MAX_BYTES_PER_FILE {
-            list.truncated = true;
-            stats.truncated = true;
-        }
-        let hits = find_in_bytes(&bytes, &pattern);
-        if hits.is_empty() {
-            // 没有命中的文件也要让**进度**往前走（否则页脚上的「已扫 N 个文件」
-            // 会一直停在最后一个有命中的文件上）。
-            list.publish(Batch {
+        &|rel| {
+            crate::chain::is_skipped(rel)
+                || crate::traverse::binary_ext(rel.rsplit('/').next().unwrap_or(rel))
+        },
+        cancel,
+        &mut |batch| {
+            // 一个文件一批（`stream = true`）。这一批就是 [`List::publish`] 要的
+            // 形状：文件名一次、命中按行号排好。
+            let hits: Vec<Hit> = batch
+                .lines
+                .iter()
+                .enumerate()
+                .map(|(i, line)| Hit {
+                    line: *line,
+                    offset: batch.offset_in_line(i).unwrap_or(0),
+                })
+                .collect();
+            let (f, b) = hit_files.get();
+            hit_files.set((f + 1, b + batch.bytes.len() as u64));
+            let first = list.publish(Batch {
+                files: vec![batch.rel.to_string()],
+                matches: vec![hits],
                 matches_scanned: 1,
-                bytes: bytes.len() as u64,
-                ..Default::default()
+                bytes: batch.bytes.len() as u64,
+                truncated: batch.capped,
             });
-            continue;
-        }
-        hit_total += hits.len();
-        let first = list.publish(Batch {
-            files: vec![rel.clone()],
-            matches: vec![hits],
-            matches_scanned: 1,
-            bytes: bytes.len() as u64,
-            truncated: false,
+            if first {
+                // **首结果**：立刻通知主线程。这一行是「首结果 1 s 内出现在界面上」
+                // 的执行点 —— 它发生在第一个命中的文件被扫完的那一刻，而不是全仓库
+                // 扫完之后。
+                on_publish();
+            }
+        },
+        &mut |_| {},
+    );
+    // **没有命中的文件**也要让进度往前走（否则页脚上的「已扫 N 个文件」会一直停在
+    // 最后一个有命中的文件上）。它们不走 `hits` 那条通道，所以差额在这里补 ——
+    // 这是本函数唯一一处「为了让进度准确而多发一批」，而它不产生任何命中。
+    let (hit_f, hit_b) = hit_files.get();
+    let miss_f = scan.files_read.saturating_sub(hit_f);
+    let miss_b = scan.bytes.saturating_sub(hit_b);
+    if miss_f > 0 || miss_b > 0 {
+        list.publish(Batch {
+            matches_scanned: miss_f,
+            bytes: miss_b,
+            ..Default::default()
         });
-        if first {
-            // **首结果**：立刻通知主线程。这一行是「首结果 1 s 内出现在界面上」
-            // 的执行点 —— 它发生在第一个命中的文件被扫完的那一刻，而不是全仓库
-            // 扫完之后。
-            on_publish();
-        }
     }
+    if scan.truncated {
+        list.truncated = true;
+    }
+    stats.files_read = scan.files_read;
+    stats.bytes = scan.bytes;
+    stats.truncated |= scan.truncated;
+    stats.cancelled |= scan.cancelled;
+    stats.cancel_us = scan.cancel_us;
     stats.hits = list.len() as u64;
     stats.first_hit = list.first_hit();
     if list.len() >= MAX_MATCHES {
@@ -1390,70 +1426,6 @@ pub fn run(
     stats.took = list.took().unwrap_or_default();
     on_publish();
     stats
-}
-
-/// 在一个文件的字节里找 `pattern` 的每一处命中（逐行）。
-///
-/// # 为什么按行找、且每行只报**一处**
-///
-/// 结果列表要显示「第几行、那一行长什么样」，所以一行一条是它需要的粒度。
-/// 同一行里的第二处命中不再单独列一条 —— 用户点过去看到的**就是那一行**，
-/// 多列一条只会让同一个位置出现两次（`Ctrl+F` 里那是「下一处」，它的语义是
-/// 「在这个文档里跳」，与「在仓库里挑一个位置」不同）。
-fn find_in_bytes(bytes: &[u8], pattern: &Pattern) -> Vec<Hit> {
-    let needle = pattern.needle();
-    if needle.is_empty() {
-        return Vec::new();
-    }
-    let fold = !pattern.options().case_sensitive;
-    let mut out = Vec::new();
-    let mut line_no = 0u64;
-    let mut pos = 0usize;
-    while pos <= bytes.len() {
-        line_no += 1;
-        let end = match bytes[pos..].iter().position(|b| *b == b'\n') {
-            Some(i) => pos + i,
-            None => bytes.len(),
-        };
-        let line = &bytes[pos..end];
-        if let Some(off) = find_in_line(line, needle, fold) {
-            out.push(Hit {
-                line: line_no,
-                offset: off as u32,
-            });
-        }
-        if end >= bytes.len() {
-            break;
-        }
-        pos = end + 1;
-    }
-    out
-}
-
-/// 在一行里找 `needle`（`fold` = 按字节做 ASCII 大小写折叠），返回**字节**偏移。
-///
-/// 与 [`crate::chain`] 的 `contains_needle` 同一套判据，但它返回位置而不是布尔 ——
-/// 而位置是「点过去之后选中那一处」必须有的东西。之所以没把 `chain::contains_needle`
-/// 改成返回 `Option<usize>`：那个函数在 `#` 的扫描循环里被调用几十万次，多返回一个
-/// `Option<usize>` 会让每个未命中的行多一次分支；而本函数只在**项目搜索**这一条
-/// 新路径上用。
-fn find_in_line(line: &[u8], needle: &[u8], fold: bool) -> Option<usize> {
-    if needle.len() > line.len() {
-        return None;
-    }
-    let n = line.len() - needle.len();
-    for i in 0..=n {
-        let w = &line[i..i + needle.len()];
-        let ok = if fold {
-            w.iter().zip(needle).all(|(a, b)| a.eq_ignore_ascii_case(b))
-        } else {
-            w == needle
-        };
-        if ok {
-            return Some(i);
-        }
-    }
-    None
 }
 
 // ══════════════════════════════════════════════════════════════════════

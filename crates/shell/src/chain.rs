@@ -444,8 +444,46 @@ pub trait TextSource {
     ///
     /// 不看 `max` 的实现是错的（它会让「截断」这条验收无法成立），但本 trait
     /// 不强制：生产实现照做，测试实现也可以照做，而「截断」的判据在
-    /// [`scan_text`] 里（它检查 `bytes.len() >= max`）。
+    /// [`crate::chain::scan_text`] 里（它检查 `bytes.len() >= max`）。
     fn read(&self, path: &Path, max: usize) -> std::io::Result<Vec<u8>>;
+}
+
+/// **接通「唯一的一条跨文件扫描管线」**（批次 3.3）。
+///
+/// # 为什么这一层是「相对路径 → 绝对路径 → `read`」，而不是又一个读法
+///
+/// 扫描管线（`projectdocs_core::scan_files`）收的是**相对路径**（那是遍历器与清单的
+/// 口径），而 [`TextSource`] 收的是 `&Path`（那是 `File::open` 的口径）。两者之间
+/// 只有 [`Root::join_file`] 这一种拼法 —— 于是这一层的全部内容就是把那个拼法交给
+/// 管线，字节仍然由 `read` 拿（**IO 出口仍然只有一处**，`FILE_READS` 仍然在同一条
+/// 路径上）。
+///
+/// # 为什么它 `pub`
+///
+/// 两条调用线（`results::run` 与 `chain::scan_text_cancellable`）现在都把**同一个**
+/// `&impl TextSource` 作为管线的 `FileReader` 交进去。测试因此可以只用一张内容表
+/// 把整条生产管线喂饱（`results::tests::FakeText` / `chain::tests::FakeFs`），不必
+/// 在每一层各写一个替身 —— 那正是 3.2 有「两份扫描实现」时最容易发生错位的地方。
+pub struct Rooted<'a, S: ?Sized> {
+    root: Root<'a>,
+    source: &'a S,
+}
+
+impl<'a, S: TextSource + ?Sized> Rooted<'a, S> {
+    /// 把某个根下的读法接成管线的 `FileReader`。
+    pub fn new(root: Root<'a>, source: &'a S) -> Self {
+        Self { root, source }
+    }
+}
+
+impl<S: TextSource + ?Sized> projectdocs_core::FileReader for Rooted<'_, S> {
+    fn read_file(&self, rel: &str, max: usize) -> std::io::Result<Vec<u8>> {
+        let abs = self.root.join_file(&FileRef {
+            index: 0,
+            rel: rel.to_string(),
+        });
+        self.source.read(&abs, max)
+    }
 }
 
 /// 生产实现：真的 `File::open` + `read`。无状态、`Copy`。
@@ -652,6 +690,17 @@ pub struct FileRef {
 /// 一条要断言的测试就不能）。
 pub struct Root<'a>(pub &'a Path);
 
+/// `Root` 只是包了一个 `&Path`：复制它不会复制任何东西，而**不能复制**会让
+/// 「先把它交给管线、再用它拼一次路径」变成一次所有权错误（`scan_symbols`
+/// 那条路径就是这样：管线按相对路径读一遍，收尾时按 `FileRef` 再读一遍）。
+impl Copy for Root<'_> {}
+
+impl Clone for Root<'_> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
 impl Root<'_> {
     /// 把一个 `FileRef` 拼成绝对路径。
     pub fn join_file(&self, f: &FileRef) -> std::path::PathBuf {
@@ -661,28 +710,35 @@ impl Root<'_> {
 
 /// 在 `files` 这些候选里搜 `pattern`，返回命中。
 ///
-/// # 它与 `Ctrl+F` 的关系 —— **同一个 `Pattern`**
+/// # 它与 `Ctrl+F` 的关系 —— **同一条扫描管线**
 ///
-/// 匹配**只**调 [`Pattern`]。具体是：把读到的字节按 `\n` 切成行，每行去掉末尾的
-/// `\r`，然后逐行找 `pattern.needle()`（`Pattern::new` 已经按 `case_sensitive`
-/// 折叠好了大小写，所以这里只做字节比较）。
+/// 匹配**只**调 [`Pattern`]，扫描状态机**只**有一份
+/// （`projectdocs_core::scan_files` → `core::search::Searcher` → `Mode` 的
+/// `memmem`）。本函数是那条管线上的一层**薄包装**：它只做三件事 ——
+/// 把「要不要跳这个文件」判成一个谓词、把 `FileHits` 翻成 [`TextHit`]、
+/// 把统计落进 [`TextScan`]。
 ///
-/// 为什么按行而不是整块搜：浮层要显示的是「**第几行**、那一行长什么样」。
-/// 整块搜之后再回头数换行符是同样的工作量，但多一个「算错了行号」的机会；
-/// 而按行切分的成本是每字节一次 `memchr`（本项目已经在用的那个 SIMD 原语）。
+/// # 批次 3.3 之前它不是这样的（值得记下来）
+///
+/// 3.2 结束时项目里有两份「逐文件、逐行、大小写折叠、`memchr` 之外自己写的」
+/// 扫描循环：这一份（`contains_needle` + `scan_lines`）与 `results::run` 里的
+/// `find_in_bytes` + `find_in_line`。两份都自称「只调 `Pattern`」，但它们各自
+/// 实现了一遍「怎么把字节切成行」「怎么在行内比大小写」—— 也就是**第二套与第三套
+/// 「什么算命中」**。3.3 把这两份一起删了，只留下 `core::search` 里那一份。
 ///
 /// # 「全词」为什么**没有**实现
 ///
-/// [`Pattern`] 支持 `whole_word`，但按行扫描时判断词边界要看**跨行**的上下文吗？
-/// 不要（换行符不是词字符），所以技术上可做。不做的理由：快速打开**没有**
-/// 「全词」这个开关（搜索条才有），而默认值 `false` 与搜索条的默认值一致。
-/// 用户要全词搜索时该用 `Ctrl+F`（那里有开关、有「共 N 处」、有替换）。
+/// [`Pattern`] 支持 `whole_word`，而管线**是**支持它的（项目搜索传的就是
+/// `SearchOptions::default()`，与 `Ctrl+F` 一致）。快速打开**没有**那个开关
+/// （搜索条才有），而默认值 `false` 与搜索条的默认值一致 —— 于是这里不传它，
+/// 与「用户没有那个开关可按」是同一件事。
 ///
 /// # 为什么参数是 `Pattern` 而不是 `&str`
 ///
 /// 因为 `Pattern::new` 是**唯一**的模式编译入口：它顺手拒绝了空模式与正则元字符。
 /// 让调用方（`app`）先编译再传，等于把「非法模式不扫」这条保护放在**起线程之前**
 /// —— 而不是在扫描循环里才发现。
+///
 /// 在 `files` 这些候选里搜 `pattern`，返回命中（**无取消**版本，测试用）。
 ///
 /// 生产路径（`app::ChainJob::spawn_text`）用的是 [`scan_text_cancellable`] —
@@ -698,7 +754,7 @@ pub fn scan_text(
     scan_text_cancellable(root, files, pattern, source, &AtomicBool::new(false))
 }
 
-/// 与 [`scan_text`] 相同，但每个文件之前检查一次 `cancel`。
+/// 与 [`scan_text`] 相同，但每读一个文件之前、以及每 64 处命中之后检查一次 `cancel`。
 ///
 /// # 为什么取消做成一个额外参数而不是放进 [`TextSource`]
 ///
@@ -707,10 +763,12 @@ pub fn scan_text(
 /// 它不关心的方法，而真正需要取消的那条路径（`app` 里的后台线程）反正
 /// 手里有一个 `Arc<AtomicBool>`。
 ///
-/// 粒度是**一个文件**（不是「一块字节」）：本任务扫的是小文件，一个文件内的
-/// 停顿最长是一次 1 MiB 的读 + 一次内存比较（实测 < 1 ms），已经满足
-/// 「取消延迟 < 1 ms」那条口径（PLAN §5 的 3.3）。若它是**当前文档**的全文件
-/// 搜索，那个数是 1 MiB 的字节扫描，仍然在毫秒内。
+/// # 取消粒度（PLAN §5 的 3.3）
+///
+/// 3.3 之前是「一个文件一次」。那对**小文件**成立，对「一个文件里有 200 处命中」
+/// 不成立 —— 那条路径要在吐完 200 处之后才会回到检查点。现在检查点在
+/// `core::search::Searcher` 里（窗口边界 + 每 64 处），于是延迟与文件大小、
+/// 命中密度**都**无关。实测口径与数字见 `--search-probe` 的 `cancel_us`。
 pub fn scan_text_cancellable(
     root: Root<'_>,
     files: &[FileRef],
@@ -718,64 +776,108 @@ pub fn scan_text_cancellable(
     source: &impl TextSource,
     cancel: &AtomicBool,
 ) -> TextScan {
+    let opts = projectdocs_core::FileScanOptions::chain();
+    // 管线收的是**相对路径**（遍历器与清单的口径）；`FileRef::index` 是清单下标，
+    // 而「浮层要跳到清单里的哪一条」正是靠它 —— 所以这里只把 `rel` 交给管线，
+    // 命中回填时再用一张 `rel → index` 表查回去。
+    //
+    // # 为什么不把 `index` 编进 `rel`
+    //
+    // 那会让「文件名里含 `\u{1}123\u{1}`」这种路径变成一次错位（虽然几乎不可能），
+    // 而一张 `HashMap` 的查找是**确定**的。20 万条的清单在这里只取前 2000 条，
+    // 建表本身是微秒级。
+    let rels: Vec<String> = files.iter().map(|f| f.rel.clone()).collect();
+    let mut by_rel: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for f in files {
+        // 同一个 `rel` 出现两次时保留**第一条**：它在清单里的下标才是「跳到这儿」
+        // 的那个下标（重复项本来就只该有一个答案）。
+        by_rel.entry(f.rel.as_str()).or_insert(f.index);
+    }
     let mut out = TextScan::default();
-    let needle = pattern.needle();
-    let fold = !pattern.options().case_sensitive;
     // 预分配一小段：绝大多数查询的命中都是个位数，200 条的上界不该预先付钱。
     out.hits.reserve(8.min(MAX_HITS));
-    for f in files {
-        if cancel.load(Ordering::Relaxed) {
-            // 取消：**保留已经找到的**（与 `Catalog::build` 的取消语义一致 ——
-            // 一份不完整的结果比「什么都没有」有用）。
-            break;
-        }
-        if out.hits.len() >= MAX_HITS {
-            out.truncated = true;
-            break;
-        }
-        if out.files_scanned >= MAX_FILES_SCANNED {
-            out.truncated = true;
-            break;
-        }
-        // 黑名单目录在**这之前**就剪掉了（`rank_candidates`），这里再判一次是
-        // 为了让本函数对任何调用方都成立（一个自己拼 `files` 的调用方不该能
-        // 绕过那条纪律）。判据与本函数其余部分一样是**逐段**的。
-        if is_skipped(&f.rel) {
-            continue;
-        }
-        let abs = root.join_file(f);
-        let Ok(bytes) = source.read(&abs, MAX_BYTES_PER_FILE) else {
-            // 读不了（权限 / 刚被删）：跳过，不记错误。快速打开是「找东西」，
-            // 一条「某个文件打不开」的候选对用户没有用，而它会挤掉真候选。
-            continue;
-        };
-        out.files_scanned += 1;
-        out.bytes_scanned += bytes.len() as u64;
-        if looks_binary(&bytes) {
-            continue;
-        }
-        if bytes.len() >= MAX_BYTES_PER_FILE {
-            // 读满了上限：这个文件后面可能还有内容没看 —— 结果因此是**不完整**的。
-            out.truncated = true;
-        }
-        scan_lines(
-            f.index,
-            &bytes,
-            needle,
-            fold,
-            &mut out.hits,
-            &mut |_index, _line, _preview| {},
-        );
-        // `scan_lines` 在命中满了之后会提前返回（它不知道「还有没有下一行」）。
-        // 于是「封顶」这件事必须在这里判一次 —— 否则 `truncated` 只会在撞到
-        // **文件数**上限时才置位，而「一个文件里有 5000 处 TODO」这种最常见的
-        // 截断场景会被静默地当成「就是这 200 条」。
-        if out.hits.len() >= MAX_HITS {
-            out.truncated = true;
-            break;
-        }
-    }
+    let reader = Rooted::new(root, source);
+    let stats = projectdocs_core::scan_files(
+        &reader,
+        &rels,
+        pattern,
+        &opts,
+        &|rel| is_skipped(rel),
+        cancel,
+        // `#文本` 收**逐条**通道（每个命中一次）：它的消费者要一份
+        // `Vec<TextHit>`，而逐条回调让测试能模拟「扫到一半就取消」。
+        // `hits`（按文件一批）留给项目搜索 —— 两条通道产出**同一批**命中
+        // （同一次扫描、同一处推进计数器），只是打包粒度不同。
+        &mut |_| {},
+        &mut |batch| {
+            // 管线给的是**相对路径**（`FileHits::rel`）：它与 `FileRef::index` 之间
+            // 隔着一次清单查找（`by_rel`），而那个下标才是「按 Enter 跳到哪一个」。
+            // 这一层**只**做翻译，不重算命中。
+            let Some(&index) = by_rel.get(batch.rel) else {
+                return;
+            };
+            for line in batch.lines {
+                // **一行一条**。管线在 `line_mode` 下已经去掉了同一行的第二处之后
+                // （见 `FileScanOptions::line_mode`：那件事与**封顶**是同一件事，
+                // 所以它必须发生在管线上，而不是这里 —— 否则 200 处匹配只换来
+                // 197 条结果，`truncated` 却说「满了」）。
+                out.hits.push(TextHit {
+                    index,
+                    line: *line,
+                    // 预览是**显示层**的事（整行、按字符截断、去 `\r`）——
+                    // 它要那一行的原文，而管线只给「第几行」。于是这里按行号
+                    // 数一次换行符：只对**命中**的那几行，不在扫描循环里。
+                    preview: preview_of_line(batch.bytes, *line),
+                });
+            }
+        },
+    );
+    // 三个上界（命中数 / 文件数 / 单文件字节）都由管线判，本函数只把它们抄回来 ——
+    // 「什么时候算截断」因此只有一处定义（见 `FileScanOptions` 与 `scan_files`）。
+    out.files_scanned = stats.files_read as usize;
+    out.bytes_scanned = stats.bytes;
+    out.truncated = stats.truncated;
     out
+}
+
+/// 把「第 `line` 行」（1 基）变成浮层要的预览 —— **整行**，从行首开始。
+///
+/// # 为什么是整行而不是「切到命中为止」
+///
+/// 2.3 起浮层的预览就是「那一行的开头」（`preview` 按 `PREVIEW_CHARS` 截）。
+/// 切到命中为止会让命中看起来完整，但会**丢掉右侧的上下文**（`// TODO: one`
+/// 变成 `TOD`）—— 而判「是不是我要找的那一处」靠的正是那一行的样子。
+/// 项目搜索的侧边栏是另一件事：它按**列**排版、以命中为中心（`results::preview_of`），
+/// 那是它自己的显示口径，不是这里的。
+///
+/// # 为什么按行号数换行符（而不是让管线带上行首偏移）
+///
+/// 那个数只有**要显示**的几十行才需要，而结果是几百（`#`）到 2 万（项目搜索，
+/// 它走 `results` 的预览）条 —— 每条数几行是微秒级。让管线为每个命中都记一对
+/// 偏移会把 `FileHits` 的每个偏移从 4 字节长到 12 字节，而为省这点重数不值。
+///
+/// `bytes` 是**这个文件**被读到的字节（受 [`MAX_BYTES_PER_FILE`] 截断），行号是
+/// 1 基 —— 越界时返回空串（那一行在截断之后，或文件在两次之间被改了）。
+fn preview_of_line(bytes: &[u8], line: LineNo) -> String {
+    let mut idx = 1u64;
+    let mut pos = 0usize;
+    while pos <= bytes.len() {
+        let end = bytes[pos..]
+            .iter()
+            .position(|b| *b == b'\n')
+            .map(|i| pos + i)
+            .unwrap_or(bytes.len());
+        if idx == line {
+            // 去掉行尾 `\r`（CRLF）与首尾空白 —— 与 2.3 的 `preview` 同一口径。
+            return preview(&String::from_utf8_lossy(strip_cr(&bytes[pos..end])), 0);
+        }
+        if end >= bytes.len() {
+            break;
+        }
+        idx += 1;
+        pos = end + 1;
+    }
+    String::new()
 }
 
 /// 在 `files` 里找名字匹配 `name` 的**定义点**（`@符号`）。
@@ -806,8 +908,21 @@ pub fn scan_symbols(
     scan_symbols_cancellable(root, files, name, source, &AtomicBool::new(false))
 }
 
-/// 与 [`scan_symbols`] 相同，但每个文件之前检查一次 `cancel`。
+/// 与 [`scan_symbols`] 相同，但每读一个文件之前检查一次 `cancel`。
 /// 理由见 [`scan_text_cancellable`]。
+///
+/// # 它为什么走 `scan_files` 却不用 `Pattern`
+///
+/// `@符号` 问的是「**这一行像不像一条声明**，而且名字里含这个词」—— 那不是
+/// 「这段字节里有没有这个模式」，所以它不能交给 `Pattern` 的 `memmem`。
+/// 但「**跨文件**怎么推进」这件事与 `#文本` **完全相同**（同一张上界表、同一个
+/// 取消口径、同一个「读满了就标截断」）。于是它复用 [`scan_files`] 的驱动：
+/// 那里的 `hits` / `lines` 两个出口都不接（传空闭包 = 不要），真正的判据在
+/// `skip` 谓词里（按语言过滤）与收尾之后的逐行循环里。
+///
+/// 代价是它把每个文件的字节**读进来之后**仍要自己扫一遍 —— 收益是项目里
+/// 「怎么遍历一批文件」这件事只有一处实现，而 `@` 与 `#` 的上界、取消、截断
+/// 语义不可能分叉。
 #[allow(clippy::too_many_arguments)]
 pub fn scan_symbols_cancellable(
     root: Root<'_>,
@@ -816,50 +931,67 @@ pub fn scan_symbols_cancellable(
     source: &impl TextSource,
     cancel: &AtomicBool,
 ) -> TextScan {
-    let mut out = TextScan::default();
-    out.hits.reserve(4.min(MAX_HITS));
+    let opts = projectdocs_core::FileScanOptions::chain();
+    let rels: Vec<String> = files.iter().map(|f| f.rel.clone()).collect();
+    let mut by_rel: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for f in files {
+        by_rel.entry(f.rel.as_str()).or_insert(f.index);
+    }
     // 名字按字节小写化一次（逐行处理时反复用）。
     let want = name.as_bytes().to_ascii_lowercase();
+    let mut out = TextScan::default();
+    out.hits.reserve(4.min(MAX_HITS));
+    let reader = Rooted::new(root, source);
+    let stats = projectdocs_core::scan_files(
+        &reader,
+        &rels,
+        // `scan_files` 无论如何都会构造一个模式（它要把取消检查、窗口、行号
+        // 计数器准备好）。`@` 不用它的匹配结果，于是这里给一个**必然**合法的
+        // 单字节模式（不是空、不含正则元字符）—— 它只影响「管线要不要把每一处
+        // 命中数出来」，而那两个出口都是空闭包。
+        &Pattern::new(b"\n", projectdocs_core::SearchOptions::case_only())
+            .expect("换行符是一个合法模式"),
+        &opts,
+        &|rel| {
+            // 两道「值不值得读」的判据，都在**读之前**（零 IO 就能回答）：
+            // ① 黑名单目录（候选阶段已剪一次，这里让任何调用方都绕不过去）；
+            // ② 只有认得这种语言的文件才可能有声明 —— 一个 `.png` 不该白付一次
+            //    `open`；二进制扩展名同理（见 `crate::traverse::binary_ext`）。
+            is_skipped(rel)
+                || Lang::of(rel) == Lang::Other
+                || crate::traverse::binary_ext(rel.rsplit('/').next().unwrap_or(rel))
+        },
+        cancel,
+        &mut |_| {},
+        &mut |_| {},
+    );
+    // 上界与取消由管线判；这里只把**统计**抄回来，然后把每个文件逐行过一遍
+    // 声明判据。`stats.files_read` 是「真的读到的文件数」，而管线没有把字节递
+    // 出来（两个出口都是空的），所以重读一遍是这里的代价 —— 见本函数的文档。
+    out.files_scanned = stats.files_read as usize;
+    out.bytes_scanned = stats.bytes;
+    out.truncated = stats.truncated;
+    if stats.files_read == 0 {
+        return out;
+    }
     for f in files {
-        if cancel.load(Ordering::Relaxed) {
-            break;
-        }
-        if out.hits.len() >= MAX_HITS || out.files_scanned >= MAX_FILES_SCANNED {
-            out.truncated = true;
+        if out.hits.len() >= MAX_HITS || cancel.load(Ordering::Relaxed) {
             break;
         }
         let rel = f.rel.as_str();
-        if is_skipped(rel) {
+        if is_skipped(rel) || Lang::of(rel) == Lang::Other {
             continue;
         }
-        // 只有**认得这种语言**的文件才值得读：一个 `.png` 里不可能有符号定义，
-        // 而把它读进来（再判二进制）是白付一次 `open`。
-        let lang = Lang::of(rel);
-        if lang == Lang::Other {
-            continue;
-        }
-        // **批次 3.1**：二进制扩展名的文件在候选阶段就该被剪掉。
-        //
-        // `#文本` 的候选是**同一份清单**（`quickopen` 的口径建的，它不跳二进制
-        // —— 用户可能想打开一个 `.png`）。这一步在候选阶段把它剪掉，于是它连
-        // 「2000 个候选之一」都不占（否则一个 `.png` 会挤掉一个 `.rs`）。
-        //
-        // 与上面那道 `is_skipped` 同一条纪律：一个自己拼 `files` 的调用方不该
-        // 能绕过它。
         if crate::traverse::binary_ext(rel.rsplit('/').next().unwrap_or(rel)) {
             continue;
         }
+        let lang = Lang::of(rel);
         let abs = root.join_file(f);
         let Ok(bytes) = source.read(&abs, MAX_BYTES_PER_FILE) else {
             continue;
         };
-        out.files_scanned += 1;
-        out.bytes_scanned += bytes.len() as u64;
         if looks_binary(&bytes) {
             continue;
-        }
-        if bytes.len() >= MAX_BYTES_PER_FILE {
-            out.truncated = true;
         }
         // 逐行：先问「这是不是一条声明」，再问「名字对不对」。
         // `enumerate` 给的是 **0 基**下标，而行号是 **1 基**（`line = i + 1`）。
@@ -892,43 +1024,14 @@ pub fn scan_symbols_cancellable(
     out
 }
 
-/// 一行一行的扫描（[`scan_text`] 的内核，单独拆出来是因为它是唯一需要
-/// 「边扫边发布」的地方）。
-///
-/// # 为什么有一个 `on_hit` 闭包却传了一个空实现
-///
-/// 本批次**不做流式发布**（那需要一个跨线程的结果通道，而 `#文本` 的候选列表
-/// 只是「跳转到哪儿」的指针，用户不需要看到「边扫边冒出来的前 3 条」）。
-/// 保留这个参数是为了让「将来要流式」时不必改签名 —— 而此刻它传的是空闭包，
-/// 那比「先删掉、以后再加」少一次改动。**这是刻意的，不是遗留**。
-fn scan_lines(
-    index: usize,
-    bytes: &[u8],
-    needle: &[u8],
-    fold: bool,
-    hits: &mut Vec<TextHit>,
-    on_hit: &mut impl FnMut(usize, LineNo, &str),
-) {
-    for (i, raw) in bytes.split(|b| *b == b'\n').enumerate() {
-        let line_no = i as u64 + 1;
-        if hits.len() >= MAX_HITS {
-            return;
-        }
-        let raw = strip_cr(raw);
-        if needle.is_empty() || !contains_needle(raw, needle, fold) {
-            continue;
-        }
-        let preview = preview(&String::from_utf8_lossy(raw), needle.len());
-        hits.push(TextHit {
-            index,
-            line: line_no,
-            preview,
-        });
-        on_hit(index, line_no, "");
-    }
-}
-
 /// 去掉行尾的 `\r`（CRLF 文件）。
+///
+/// # 为什么「按 `\n` 切行」这件事还在本模块
+///
+/// 它已经**不是**扫描路径了（`#文本` 的行由 `projectdocs_core::scan_files` 数出来）：
+/// 本函数现在只服务**两件事** —— [`preview_of_line`]（把命中那一行切出来给浮层）
+/// 与 [`scan_symbols_cancellable`]（`@` 的逐行声明判据，那是**另一个问题**：
+/// 「这一行像不像一条声明」，不是「这一行有没有这段文本」）。
 fn strip_cr(line: &[u8]) -> &[u8] {
     match line.last() {
         Some(b'\r') => &line[..line.len() - 1],
@@ -936,35 +1039,14 @@ fn strip_cr(line: &[u8]) -> &[u8] {
     }
 }
 
-/// `haystack` 里有没有 `needle`（`fold` = 按字节做 ASCII 大小写折叠）。
-///
-/// # 为什么不用 `memchr` crate
-///
-/// 本 crate 的依赖表里**没有** `memchr`（只有 `core` 有），而「不得引入新依赖」
-/// 是本批次的硬纪律。裸的 `windows()` 比较在 1 MiB 的行内扫描上是**内存带宽
-/// 受限**的（实测 1 MiB × 2000 个文件 ≈ 30 ms 量级，用户在 `#` 下等得起），
-/// 而换成 SIMD `memmem` 的收益要到「每次按键扫 100 MiB」时才显著 —— 那是批次 3 的规模。
-///
-/// 折叠分支走一个逐字节的比较：它比 `memchr` 慢，但**正确**（`TODO` / `todo` /
-/// `Todo` 三种写法都命中），而那是用户对 `Ctrl+F` 默认行为的预期。
-fn contains_needle(haystack: &[u8], needle: &[u8], fold: bool) -> bool {
-    if needle.is_empty() {
-        return false;
-    }
-    if needle.len() > haystack.len() {
-        return false;
-    }
-    if !fold {
-        return haystack.windows(needle.len()).any(|w| w == needle);
-    }
-    haystack
-        .windows(needle.len())
-        .any(|w| w.iter().zip(needle).all(|(a, b)| char_eq_byte(*a, *b)))
-}
-
 /// `haystack`（UTF-8）里有没有 `needle`（已小写化）。
 ///
-/// 与 [`contains_needle`] 同一条判据，只是输入是 `&[u8]` 而 `needle` 已经是小写。
+/// # 它现在只服务 `@符号`
+///
+/// `#文本` 的「这一行有没有这段文本」已经交给 `projectdocs_core::scan_files`
+/// （那条路走 `memchr::memmem`，比这里的 `windows()` 快一个数量级）。本函数留在
+/// 本模块，是因为 `@` 问的是**另一个问题**：「这一行像不像一条声明、而且名字里
+/// 含这个词」—— 它的输入是先过 [`symbol_kind`] 的那一行，不是任意字节。
 fn contains_fold(haystack: &[u8], needle_lower: &[u8]) -> bool {
     if needle_lower.is_empty() || needle_lower.len() > haystack.len() {
         return false;
@@ -1951,10 +2033,12 @@ mod tests {
     #[test]
     fn text_search_folds_ascii_case_like_ctrl_f_does() {
         // **与 `Ctrl+F` 的默认语义一致**：`Pattern::new` 在不敏感时把查询折叠成小写，
-        // 而本模块的 `contains_needle(fold=true)` 按字节折叠比较。
+        // 而 `core::search` 的 `Matcher` 按字节折叠比较 —— 两条路用的是**同一个**
+        // 判据（3.3 之后 `#` 的命中就是那条管线产出的）。
         //
-        // 怎么才会红：`scan_lines` 传 `fold = false`（于是 `todo` 搜不到 `TODO`）——
-        // 那会让 `#todo` 与 `Ctrl+F todo` 给出不同的结果，而用户会以为其中一个坏了。
+        // 怎么才会红：把 `Pattern::new` 的选项改成 `case_only()`（于是 `todo`
+        // 搜不到 `TODO`）—— 那会让 `#todo` 与 `Ctrl+F todo` 给出不同的结果，
+        // 而用户会以为其中一个坏了。
         let fs = FakeFs::default().with("a.md", b"TODO\ntodo\nTodo\nt0do\n");
         let c = catalog_of(&fs);
         let idx = (0..c.len()).find(|i| c.path(*i) == Some("a.md")).unwrap();

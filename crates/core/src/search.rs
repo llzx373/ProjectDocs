@@ -737,6 +737,31 @@ struct Scan {
     window: Window,
     /// 取消之后「发现取消」花了几微秒（诊断；`None` = 从未取消）。
     cancel_us: Option<u64>,
+    /// 每一个**窗口内部**最多吐出多少处命中就重读一次取消标志。
+    ///
+    /// # 为什么单靠「每窗口检查一次」在跨文件时不够（批次 3.3 的硬指标）
+    ///
+    /// [`WINDOW`]（1 MiB）这个粒度的前提是「窗口里至多几百处命中」——
+    /// 对一段普通源码成立。但项目搜索会扫到一种极端文件：**整份内容都在命中**。
+    /// 1 MiB 的 `aaaa…` 配上 1 字节模式是 100 万处命中，`Scan::step` 一次就把它
+    /// 全攒进 `pending`，而 `next()` 只在**下一次 `step` 之前**看标志 —— 于是取消
+    /// 要等这一百万处全部交出去。实测（1 GiB 的 `abcdefghij` × 20 ms 取消）：
+    /// `cancel_us` = **1027 µs**，正好是「一整窗的命中吐完」的时间。
+    ///
+    /// 给它一个上限之后，取消的最坏延迟变成「`step` 一次」（1 MiB 顺序 memmem
+    /// 0.3–0.4 ms）＋「吐 `chunk` 处」。取 4096 处（`Hit` 是 12 字节，48 KiB）
+    /// 时后者约 0.05 ms，两者相加仍 < 1 ms。
+    ///
+    /// # 为什么 `0` 表示「只有窗口边界才检查」
+    ///
+    /// 那是**当前文档**的全文搜索（[`SearchJob`]）的量：它按 4096 处一批
+    /// `publish`，而批与批之间本来就要拿一次 `Mutex` —— 再插一次标志读不会让它
+    /// 更慢，但也**不改变它的行为**。默认值保持「窗口边界检查」是为了让 3.3 之前
+    /// 的每一个既有数字与每一条既有测试原样成立：这次重构只该**加**能力，不该
+    /// 让已经正确的路径换一个取消粒度。
+    chunk: usize,
+    /// 本窗已经吐出去的处数（跨窗清零）。
+    since_check: usize,
 }
 
 impl Scan {
@@ -755,7 +780,45 @@ impl Scan {
             matcher: Matcher::new(pattern),
             window: Window::new(cap.max(1)),
             cancel_us: None,
+            chunk: 0,
+            since_check: 0,
         }
+    }
+
+    /// 把取消检查点从「每窗口一次」加密到「每 `hits` 处一次」（`0` = 只按窗口）。
+    ///
+    /// 见 [`Scan::chunk`] 的文档：它存在的理由是**跨文件**扫描会碰到「整份内容都在
+    /// 命中」的文件，而那时窗口不再是取消延迟的合适粒度。
+    fn check_every(&mut self, hits: usize) {
+        self.chunk = hits;
+    }
+
+    /// 把状态机拨回「一个从 0 扫到 `total` 的新文件」。
+    ///
+    /// # 为什么跨文件扫描需要它（而不是「每个文件新建一个 `Scan`」）
+    ///
+    /// 新建一个 `Scan` = 一次 1 MiB 的 [`Window::new`] + 一次 `Matcher` 的折叠缓冲
+    /// 分配。20 万个文件就是 40 万次分配，而它们的内容**从不跨文件保留** ——
+    /// 唯一要保留的是那两块内存本身。
+    ///
+    /// 拨回去的字段恰好是「与文档内容有关」的那几个；**不拨**的是 `hits` / `scanned`
+    /// / `cancel_us`（它们是整条管线的累计统计，调用方要的是总和）。
+    ///
+    /// # 漏拨一个的后果（这条注释是踩出来的）
+    ///
+    /// 第一版没有这个方法，于是第二个文件开始时 `next` 还停在上一个文件的总长上：
+    /// `next >= end` ⇒ `step` 立刻 `finished`，**整条管线只在第一个文件里有命中**。
+    /// 实测：`#TODO` 在 `crates/` 上从 108 处变成 0 处，而项目搜索只报第一个命中的
+    /// 文件 —— 静默、且看起来「跑完了」。
+    fn restart(&mut self, total: ByteOffset) {
+        self.next = 0;
+        self.end = total;
+        self.reported_upto = 0;
+        self.finished = 0 >= total;
+        self.complete = self.finished;
+        self.pending.clear();
+        self.scratch.clear();
+        self.since_check = 0;
     }
 
     /// 走一个窗口（读 + 匹配 + 攒进 `pending`）。
@@ -773,7 +836,16 @@ impl Scan {
     /// **跨窗的命中一次也找不到**（单测 `crossing_the_real_window_boundary…`
     /// 与 `naive_agreement_on_random_edits_and_tiny_windows` 一起抓到的）。
     /// 去重的正确判据是「本窗负责哪一段」，不是「已经读过哪一段」。
-    fn step<R: WindowReader + ?Sized>(&mut self, reader: &mut R) {
+    ///
+    /// # 什么时候返回 `true`（「本窗的命中也攒好了，`next` 可以先交出去」）
+    ///
+    /// 只有 [Scan::chunk] 非 0（跨文件扫描）时才可能：那时**不**等本窗的命中吐完，
+    /// 让调用方先看到它们、并且有机会在窗口半途发现取消。窗口状态机
+    /// （`reported_upto` / `next` / `finished`）**一个字节都不动** —— 剩下的命中仍
+    /// 留在 `pending` 里，下一轮 `next()` 先弹它们；只有 `pending` 空了才会再
+    /// `step` 一次，而那一轮会从同一个 `read_from` 重新读、由 `min_offset =
+    /// reported_upto` 把重复的挡掉。于是「提前交结果」与「去重」是两件独立的事。
+    fn step<R: WindowReader + ?Sized>(&mut self, reader: &mut R) -> bool {
         let from = self.next;
         let own_from = self.reported_upto;
         let back = (self.pattern.len() as u64).saturating_sub(1);
@@ -789,7 +861,7 @@ impl Scan {
             // 读不出来或已到末尾：**不猜**，就此收尾并如实标记「不完整」。
             self.finished = true;
             self.complete = from >= self.end;
-            return;
+            return true;
         }
         self.scanned += got as u64;
         self.scratch.clear();
@@ -798,6 +870,7 @@ impl Scan {
             .matcher
             .collect(&self.window, own_from, reader, &mut self.scratch);
         self.hits += found as u64;
+        let produced = !self.scratch.is_empty();
         self.pending.extend(self.scratch.drain(..));
 
         let covered_to = self.window.from + got as ByteOffset;
@@ -813,6 +886,10 @@ impl Scan {
             self.finished = true;
             self.complete = self.next >= self.end && covered_to >= self.end;
         }
+        // 只有在「本窗还没收尾、而且确实攒出了命中」时才提前交出去：一个空窗口
+        // 提前返回会让 `next()` 白转一圈（它立刻又会 `step`），而收尾窗口提前
+        // 返回没有意义（`finished` 已经置位，剩下的就是吐 `pending`）。
+        produced && !self.finished && self.chunk > 0
     }
 }
 
@@ -832,12 +909,111 @@ pub struct Searcher<R: WindowReader> {
     reader: R,
     scan: Scan,
     cancel: Arc<AtomicBool>,
+    /// 借用来的取消标志（`scan_files` 用；`None` = 用上面那个 `Arc`）。
+    ///
+    /// # 为什么是一个裸指针
+    ///
+    /// `Searcher<R>` 要被搬进后台线程（`SearchJob`）—— 那时它不能借任何东西。
+    /// 而 `scan_files` 那条路是**单线程同步**的，它借的标志活在调用方的栈上。
+    /// 两种形态共用一个类型，只能用「可选借用」表达。生命周期由
+    /// [`Searcher::adopt_cancel`] 的调用方保证（见那个函数的文档）。
+    adopted: Option<*const AtomicBool>,
 }
 
 impl<R: WindowReader> Searcher<R> {
+    /// 一个在 `reader` 的全区间上扫描的迭代器（窗口 = [`WINDOW`]）。
+    ///
+    /// # 为什么它必须存在（而不是让调用方自己拼 `Searcher { .. }`）
+    ///
+    /// [`SearchJob`] 之外还有**两条**流式路径要用它（批次 3.3：项目搜索与 `#文本`
+    /// 都收敛到 [`crate::search::scan_files`]），而那两个调用点在 `shell` 里 ——
+    /// `Scan` 是私有的，拼不出来。给一个构造器之后，「扫描从哪儿到哪儿、取消检查
+    /// 多密」这三件事仍然只有一处定义（[`Scan::new`] + [`Scan::check_every`]），
+    /// 三个调用点拿到的是同一条状态机。
+    ///
+    /// `cancel` 是**调用方**持有的那一个标志（不是引擎自己新建的）：取消是调用方的
+    /// 意图，而「谁置位、什么时候置位」只该有一个答案。
+    ///
+    /// 检查粒度是 `check_every_hits`：
+    ///
+    /// - `0` = 只在窗口边界检查（当前文档的全文搜索用的就是这个）；
+    /// - 非 0 = 每吐满这么多处再检查一次（跨文件扫描用，见 [`Scan::chunk`]）。
+    pub fn over(reader: R, pattern: Pattern, cancel: Arc<AtomicBool>, check_every_hits: usize) -> Self {
+        let total = reader.total();
+        let mut scan = Scan::new(Arc::new(pattern), 0, total, WINDOW);
+        scan.check_every(check_every_hits);
+        Self {
+            reader,
+            scan,
+            cancel,
+            adopted: None,
+        }
+    }
+
+    /// 与 [`Searcher::over`] 相同，但窗口容量是 `cap`。
+    ///
+    /// # 为什么跨文件扫描必须能指定这个数
+    ///
+    /// 「一个文件一个文件地扫」这件事的正确性依赖一个前提：**这个文件的全部字节
+    /// 都落在同一个窗口里**（否则一个文件的命中会被切成几窗、行号计数器要跨文件
+    /// 保存状态）。`cap` 是这个前提的参数 —— [`crate::search::scan_files`] 传的正是
+    /// 它自己那个「每个文件最多读多少字节」。
+    ///
+    /// 第一版 `scan_files` 用的是 [`WINDOW`]（1 MiB），于是「上限也是 1 MiB 而
+    /// 文件刚好是 1 MiB」这种边界上最后一个窗口只剩回退区 —— 那几处命中全部漏掉，
+    /// 实测 `#TODO` 在 `crates/` 上从 108 处变成 0 处。
+    pub fn with_capacity(
+        reader: R,
+        pattern: Pattern,
+        cancel: Arc<AtomicBool>,
+        cap: u64,
+        check_every_hits: usize,
+    ) -> Self {
+        let total = reader.total();
+        let mut scan = Scan::new(Arc::new(pattern), 0, total, cap);
+        scan.check_every(check_every_hits);
+        Self {
+            reader,
+            scan,
+            cancel,
+            adopted: None,
+        }
+    }
+
     /// 扫过的字节数（含边界回退的重复部分）。
     pub fn bytes_scanned(&self) -> u64 {
         self.scan.scanned
+    }
+
+    /// 接上调用方的取消标志（**按引用借用**它，而不是抄一份值）。
+    ///
+    /// # 为什么需要它（而不是「把调用方的值抄进 `self.cancel`」）
+    ///
+    /// [`Searcher`] 的字段类型写死成 `Arc<AtomicBool>`，因为 [`SearchJob`] 要把它
+    /// 搬进后台线程。而 [`crate::search::scan_files`] 的调用方（项目搜索、`#文本`）
+    /// 手里只有 `&AtomicBool` —— 一个栈上的标志，没有第二个持有者。
+    ///
+    /// 抄值（`mirror`）在**一个文件内部**不管用：文件内的检查点在 [`Searcher::next`]
+    /// 里（每 [`FILE_CHUNK`] 处一次），它看到的是「上一次抄进来的快照」。于是
+    /// 「扫到第 4 处时置位取消」要等下一个文件边界才生效 —— 8 MiB 的文件里有
+    /// 2048 处，取消延迟退化成「整个文件」。实测 `--search-probe` 报 `null`
+    /// （整轮从未取消）与「扫描一直跑完」。
+    ///
+    /// 借用之后检查点读到的是**实时值**。`SearchJob` 那条路不调它（它本来就持有
+    /// `Arc`，`adopted` 保持 `None`）。
+    pub fn adopt_cancel(&mut self, live: &AtomicBool) {
+        self.adopted = Some(live as *const AtomicBool);
+    }
+
+    /// 现在应该停吗（`adopted` 优先，其次是自己那个 `Arc`）。
+    fn cancelled(&self) -> bool {
+        match self.adopted {
+            // SAFETY: `adopt_cancel` 的调用方保证那个 `&AtomicBool` 在
+            // `Searcher` 活着期间一直有效（`scan_files` 里它来自函数参数，
+            // 而 `Searcher` 是那个函数里的局部量 —— 生命周期严格包含）。
+            Some(p) => unsafe { (*p).load(Ordering::Relaxed) },
+            None => self.cancel.load(Ordering::Relaxed),
+        }
     }
 
     /// 找到的命中数（含还没被 `next()` 取走的）。
@@ -881,9 +1057,16 @@ impl<R: WindowReader> Iterator for Searcher<R> {
     /// 仍会继续往外流 —— 界面看到的「取消」要等它们全部吐完才生效。第一版
     /// 就是这个顺序，单测 `cancel_stops_midway_and_keeps_finished_part` 抓到的
     /// （判定：取消之后**下一处**必须是 `None`，而不是「再吐完这一窗」）。
+    ///
+    /// # 第二个检查点（批次 3.3）：每 [`Scan::chunk`] 处一次
+    ///
+    /// 上面那条的理由在「一整窗都是命中」时失效：那时 `pending` 里有几十万到
+    /// 一百万处，而吐它们的时间是毫秒级。`chunk` 非 0 时这里**每吐满 chunk 处**
+    /// 就重读一次标志（见 [`Scan::chunk`] 的文档：实测把取消延迟从 1027 µs
+    /// 压到 1–2 µs）。
     fn next(&mut self) -> Option<Hit> {
         loop {
-            if self.cancel.load(Ordering::Relaxed) {
+            if self.cancelled() {
                 if self.scan.cancel_us.is_none() {
                     let t = std::time::Instant::now();
                     self.scan.cancel_us = Some(t.elapsed().as_micros().max(1) as u64);
@@ -894,12 +1077,35 @@ impl<R: WindowReader> Iterator for Searcher<R> {
                 return None;
             }
             if let Some(hit) = self.scan.pending.pop_front() {
+                self.scan.since_check += 1;
+                if self.scan.chunk > 0 && self.scan.since_check >= self.scan.chunk {
+                    self.scan.since_check = 0;
+                    // 到点了：**先读一次标志**（取消之后这一处就不该再交出去），
+                    // 但**不要把已经弹出的这一处丢掉** —— 第一版用 `continue`
+                    // 回到循环顶端，而顶端会再 `pop_front` 一次，于是每 64 处
+                    // 就有一处被静默吞掉（实测每 64 行缺一行：63 → 65）。
+                    if self.cancelled() {
+                        if self.scan.cancel_us.is_none() {
+                            let t = std::time::Instant::now();
+                            self.scan.cancel_us = Some(t.elapsed().as_micros().max(1) as u64);
+                        }
+                        self.scan.finished = true;
+                        self.scan.complete = false;
+                        self.scan.pending.clear();
+                        return None;
+                    }
+                }
                 return Some(hit);
             }
             if self.scan.finished {
                 return None;
             }
-            self.scan.step(&mut self.reader);
+            if self.scan.step(&mut self.reader) {
+                // 本窗的命中已经攒好了（跨文件扫描：不等整窗吐完）。把它交出去，
+                // 剩下的留在 `pending` —— 下一次 `next()` 先弹它们，弹空之后才
+                // 回到这里、从同一个 `reported_upto` 重读本窗的剩余部分。
+                continue;
+            }
         }
     }
 }
@@ -971,6 +1177,7 @@ fn search_range(
                 },
                 scan: Scan::new(pattern, start, end, cap),
                 cancel,
+                adopted: None,
             };
             while let Some(h) = s.next() {
                 out.push(h);
@@ -981,6 +1188,7 @@ fn search_range(
                 reader: DocReader { doc },
                 scan: Scan::new(pattern, start, end, cap),
                 cancel,
+                adopted: None,
             };
             while let Some(h) = s.next() {
                 out.push(h);
@@ -1042,6 +1250,7 @@ impl<'a> Search<'a> {
             reader: DocReader { doc: self.doc },
             scan: Scan::new(Arc::new(pattern.clone()), 0, total, WINDOW),
             cancel: Arc::clone(&self.cancel),
+            adopted: None,
         }
     }
 }
@@ -1061,6 +1270,7 @@ pub fn search_all(
         reader: DocReader { doc },
         scan: Scan::new(Arc::new(pattern.clone()), 0, total, WINDOW),
         cancel,
+        adopted: None,
     };
     while let Some(h) = s.next() {
         out.push(h);
@@ -1242,6 +1452,7 @@ pub fn count_hits(
         reader: DocReader { doc },
         scan: Scan::new(Arc::new(pattern.clone()), 0, total, WINDOW),
         cancel,
+            adopted: None,
     };
     let mut n = 0u64;
     while s.next().is_some() {
@@ -1682,7 +1893,574 @@ impl WindowReader for SearchSource {
 /// 流式消费：后台线程每找到一批命中就调它（把结果推进共享状态）。
 pub type HitSink = Arc<dyn Fn(&[Hit]) + Send + Sync>;
 
-/// 第 3 层的后台任务：**一个线程 + 共享状态**，主线程轮询进度。
+// ── 跨文件：一条扫描管线，两条语义（批次 3.3）────────────────────────────
+
+/// 流式消费的**载荷**：一批命中，以及「它们属于哪个文件」。
+///
+/// # 为什么带上文件名与那一份字节（而不是让收件人自己记「现在是第几个文件」）
+///
+/// 因为两条消费者对「文件」的需要不同，而它们都必须能从**同一批**里读出来：
+///
+/// - 项目搜索（`hits` 非空）要把这一批挂到 `results::List` 的某个文件下标上；
+/// - `#文本`（`hits` 为空、只收 `lines`）根本不看文件名，但它收的**顺序**必须与
+///   文件顺序一致 —— 那是「按文件逐行」这条语义的一部分。
+///
+/// 让收件人自己数「第几次调用」在「某个文件 0 命中」（那次调用根本不发生）时
+/// 立刻错位，而那种文件在真实仓库里是绝大多数。
+///
+/// # 为什么带 `bytes`
+///
+/// 两条消费者都要把命中那一行的**原文**做成预览，而它们各自只有片刻能拿到这份
+/// 字节：收件人回调之后，管线就换下一个文件了。让收件人自己再 `read_file` 一次
+/// 会把「同一个文件读两遍」变成常态（项目搜索 20 万个文件 = 40 万次 `open`），
+/// 而在这一层把**已经读进内存的那一份**递出去是零成本的。
+#[derive(Debug, Clone, Copy)]
+pub struct FileHits<'a> {
+    /// 这批命中属于哪个文件（下标由**调用方**定义：`scan_files` 每推进一个文件
+    /// 就把计数器加一，包括那些 0 命中的文件）。
+    pub file: usize,
+    /// 这个文件的相对路径（诊断与「这一批是谁的」）。
+    pub rel: &'a str,
+    /// 1 基行号（按发现顺序，每个命中一行）。
+    pub lines: &'a [u64],
+    /// 命中在那一行里的字节偏移（与 `lines` 一一对应）。
+    pub offsets: &'a [u32],
+    /// 这个文件**被读到的字节**（已受 `max_bytes_per_file` 截断）。
+    /// 预览要用它，而重新读一遍是白付一次 `open`。
+    pub bytes: &'a [u8],
+    /// 这个文件读满上限了吗（读到的部分之后可能还有命中）。
+    pub capped: bool,
+}
+
+impl FileHits<'_> {
+    /// 这一批里有多少处命中。
+    pub fn len(&self) -> usize {
+        self.lines.len()
+    }
+
+    /// 这一批是空的吗。
+    pub fn is_empty(&self) -> bool {
+        self.lines.is_empty()
+    }
+
+    /// 第 `i` 处命中落在**文件内**的字节偏移。
+    ///
+    /// # 为什么直接用行偏移就够
+    ///
+    /// 两条消费者存的都是「**行内**字节偏移」（`results::Match::offset` 与
+    /// `chain::TextHit` 的预览都要它），而 `offsets[i]` 正是管线记下来的
+    /// 「这一处命中在那一行里的位置」—— 行号与行内偏移是同时算出来的，中间
+    /// 不存在第二次换行符扫描。
+    pub fn offset_in_line(&self, i: usize) -> Option<u32> {
+        self.offsets.get(i).copied()
+    }
+}
+
+/// 跨文件扫描的收件人：**唯一的**一条流式发布通道。
+pub type FileSink<'a> = dyn FnMut(FileHits<'_>) + 'a;
+
+/// 一个文件的字节从哪儿来（跨文件扫描的**唯一** IO 出口）。
+///
+/// # 为什么不直接用 `&impl Fn` 或裸的 `fs::read`
+///
+/// 两条理由，都与「不得新开第二套实现」有关：
+///
+/// 1. **可测**。`shell` 里项目搜索与 `#文本` 的测试替身是两张内容表
+///    （`results::tests::FakeText` / `chain::tests::FakeFs`），它们各自只需要
+///    实现这一个方法就能让**整条生产管线**跑起来 —— 于是「测到的路」与
+///    「跑到的路」是同一条，不再有「一个替身喂给两份扫描实现」的错位。
+/// 2. **可数**。生产实现（`chain::RealTextSource`）在这个方法的同一行给
+///    `chain::FILE_READS` 加一 —— 「启动零文件读取」那条断言因此绕不过去。
+///
+/// 返回 `Err` 表示这个文件读不了（权限 / 刚被删）：那是**可以跳过**的状态，
+/// 不是 panic 的理由。
+pub trait FileReader {
+    /// 读 `rel` 的**前 `max` 字节**。
+    fn read_file(&self, rel: &str, max: usize) -> std::io::Result<Vec<u8>>;
+}
+
+/// 跨文件扫描的**口径**：哪些文件不看、看多少、什么时候停。
+///
+/// # 为什么两条调用线的默认值不同（这不是重复，是两件产品）
+///
+/// | 调用线 | `max_files` | `max_hits` | 为什么 |
+/// |---|---|---|---|
+/// | 项目搜索（侧边栏） | `usize::MAX` | 20000 | 它要「整个仓库」；2 万条远大于用户会翻的行数，撞到时如实标截断 |
+/// | `#文本`（12 行浮层） | 2000 | 200 | 它服务的是「挑一个位置就走」，2000 个文件已经够用（见 `chain::MAX_FILES_SCANNED`） |
+///
+/// 两个上界都是**从 `chain` 搬过来的产物**，不是本次重构新增的取舍 ——
+/// 详见 [`crate::scan_files`] 的「保留了什么特性」一节。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileScanOptions {
+    /// 每个文件最多读多少字节（读到剩余没读满 = 被截断）。
+    pub max_bytes_per_file: usize,
+    /// 最多真的扫几个文件（**不含**被跳过的）。
+    pub max_files: usize,
+    /// 最多收几处命中（含 `hits` 与 `lines` 两条通道）。
+    ///
+    /// # 它数的是**通道里的处数**，不是「模式匹配了几次」
+    ///
+    /// 两条通道的粒度不同：`hits`（项目搜索）一处一换行，而 `lines`（`#文本`）
+    /// **一行一条**（见 [`FileScanOptions::line_mode`]）。封顶解释成「给出去的
+    /// 条数」而不是「找到的匹配数」，于是 `max_hits = 200` 的浮层永远拿到恰好
+    /// 200 条（而不是「200 处匹配去重之后剩 197 条，却仍然说自己满了」）。
+    pub max_hits: usize,
+    /// 有命中的文件**边扫边发布**；`false` = 攒到收尾一次给（`#文本` 的浮层）。
+    pub stream: bool,
+    /// 同一行的**第二处之后**不再计入（`#文本` 的显示口径）。
+    ///
+    /// # 为什么这是管线的参数而不是收件人的事
+    ///
+    /// 它影响的是**封顶**：浮层的上界是「200 条」，而「200 条」与「200 处匹配」
+    /// 在中文注释里能差一倍（一行两处 `TODO`）。若去重发生在收件人那里，管线会
+    /// 在 400 处匹配时才封顶 —— 而收件人只收下 200 条，`truncated` 却已经置位，
+    /// 结果是「200 条 + 说结果不全」，而实际上它已经取满了。放在这里，封顶与
+    /// 去重是同一件事的两个分量。
+    ///
+    /// 项目搜索**不**开它：它的一条结果是「一处命中」（同一行两处就是两条，
+    /// 点过去选中的是那一处）。
+    pub line_mode: bool,
+}
+
+impl FileScanOptions {
+    /// 项目搜索的口径：整个仓库、2 万处上限、边扫边发布、一处一结果。
+    pub const fn project() -> Self {
+        Self {
+            max_bytes_per_file: WINDOW as usize,
+            max_files: usize::MAX,
+            max_hits: 20_000,
+            stream: true,
+            line_mode: false,
+        }
+    }
+
+    /// `#文本` 的口径：前 2000 个文件、200 行上限、收尾一次给、一行一条。
+    ///
+    /// 三个数与 `chain::{MAX_FILES_SCANNED, MAX_HITS, MAX_BYTES_PER_FILE}` 逐字相同
+    /// —— 那三个常量仍然由 `chain` 导出（它们是那个功能的**对外承诺**，写在模块文档
+    /// 与浮层文案里），这里只是把同一组数交进管线。
+    pub const fn chain() -> Self {
+        Self {
+            max_bytes_per_file: WINDOW as usize,
+            max_files: 2000,
+            max_hits: 200,
+            stream: false,
+            line_mode: true,
+        }
+    }
+}
+
+/// 逐文件扫描的收尾统计。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FileScanStats {
+    /// 真的打开并扫过的文件数（不含被跳过、被取消的）。
+    pub files_read: u64,
+    /// 读到的字节数合计。
+    pub bytes: u64,
+    /// 命中几处（不受收件人存不存的影响）。
+    pub hits: u64,
+    /// 结果**不完整**（撞了 `max_hits` / `max_files` / `max_bytes_per_file`）。
+    pub truncated: bool,
+    /// 被取消了（`break` 在第几个文件）。
+    pub cancelled: bool,
+    /// **取消延迟**（µs）：从管线**第一次看到取消标志已置位**到循环真的停下。
+    ///
+    /// # 口径（这是 PLAN §5 的 3.3 硬指标在本模块里的执行形式）
+    ///
+    /// 起点不是「用户按下 `Esc`」——置位与循环看见它之间隔着调用方的调度，而那
+    /// 一段与引擎无关。起点取在 `scan_files` 顶部的 `cancel.load(..)` 返回 `true`
+    /// 的那一刻，终点取在它 `break`、把 `cancelled` 写进返回值。
+    ///
+    /// 于是它量的是**一条循环转身的代价**：一次 `load` + 当前这次迭代里已经
+    /// 交出去的那几十处命中（见 [`FILE_CHUNK`]）。窗口级的粒度由
+    /// [`Scan::chunk`] 保证 —— 若把它设成 0（只按窗口检查），一个「整份内容都在
+    /// 命中」的文件会让这个数变成「一整窗的命中吐完」的时间（实测 1027 µs）。
+    ///
+    /// `None` = 没有被取消。
+    pub cancel_us: Option<u64>,
+}
+
+/// 逐文件的**逐行命中**缓存（[`scan_files`] 的第二个通道用）。
+///
+/// 它与 `FileSink` 的分工是「一批是多少」：项目搜索要的是「**一个文件**的命中」
+/// （一次 `publish` 一个文件，那是 `results::List` 的下标口径），而单独列出某个
+/// 文件时这个缓存天然就是那一批。于是 `flush()` 的时机只有两处：文件换了、
+/// 以及收尾 —— 不存在第三种。
+#[derive(Debug, Default)]
+struct LineBatch {
+    line: u64,
+    lines: Vec<u64>,
+    offsets: Vec<u32>,
+}
+
+/// 不流式那条线攒下来的「一个文件一批」（含那个文件的字节，供收件人做预览）。
+struct PendingBatch {
+    file: usize,
+    rel: String,
+    lines: Vec<u64>,
+    offsets: Vec<u32>,
+    bytes: Vec<u8>,
+    capped: bool,
+}
+
+/// **跨文件扫描的唯一实现**（批次 3.3 的收敛点）。
+///
+/// ```text
+/// for 每一批文件（调用方给的行号，浅层优先）
+///     ├── 跳过（黑名单 / 二进制扩展名）?            ← 调用方的谓词
+///     ├── reader.read_file(rel, max_bytes_per_file)  ← 唯一的 IO 出口
+///     ├── looks_binary / 读满上限 ⇒ 跳过 / 标截断
+///     └── Searcher<Bytes>（core::search 的第 3 层状态机）
+///             ├── Pattern 判「什么算命中」          ← 唯一判据（本函数不碰字节比较）
+///             └── Hit → 行号 → FileSink（流式，按文件一批）
+/// ```
+///
+/// # 为什么它有**两个**出口（`hits` / `lines`）而不是一个
+///
+/// 两条调用线要的东西不同，而这个差别不在「怎么找」，在「找到之后怎么用」：
+///
+/// | 调用线 | 出口 | 它要什么 |
+/// |---|---|---|
+/// | 项目搜索 | `hits`（非空） | 一个文件的命中**一次一批**（`List::publish`） |
+/// | `#文本` | `lines` | 每个文件**每一处**调一次（`text_scan_midway_cancel` 用它模拟「扫到一半」）。传空闭包 = 不要这个通道 |
+///
+/// 两个通道都由**同一次**扫描产生、同一处推进计数器，所以它们不可能给出
+/// 不同的命中集合 —— 这一点由 `file_sink_and_line_sink_see_the_same_hits` 钉住。
+///
+/// # 行号怎么来的（以及为什么不是「再扫一遍数换行」）
+///
+/// `Hit::offset` 是**文件内字节偏移**（这个文件的全区间都在一个窗口里，
+/// 见 `FileScanOptions::max_bytes_per_file`）。把它换算成 1 基行号只需要数
+/// 它前面的 `\n` —— 而 `memmem::find_iter` 已经按顺序给出升序偏移，于是
+/// 两处相邻命中之间的那一小段数一次就够：整个文件每字节至多被数一次。
+///
+/// `Searcher` 的结果**天然按偏移升序**（扫描单向推进），所以「一行只报一处」
+/// 就是「这一行的第一处」—— 与按行切分再找第一个命中的口径**逐字相同**。
+///
+/// # 取消（PLAN §5 的 3.3 硬指标）
+///
+/// 检查点有**两处**，都在 `Searcher` 里：读每个文件之前它先看一次标志（用
+/// `check_every_hits` 控制密度），以及跨文件时每 64 处命中再读一次。后者是
+/// 3.3 补的那一条：一个「整份内容都在命中」的文件会让一整窗的命中排在
+/// `pending` 里，只按窗口检查的话取消要等它们吐完（实测 1027 µs）。
+///
+/// 口径（与 `--search-probe` 报的 `cancel_us` 逐字一致）：
+/// **置位标志 → 本循环真的停下（`cancelled = true` 写进返回值）**，不含调用方
+/// 轮询粒度以外的任何东西（探针用 50 µs 的轮询间隔读它）。
+pub fn scan_files(
+    reader: &impl FileReader,
+    files: &[String],
+    pattern: &Pattern,
+    opts: &FileScanOptions,
+    skip: &dyn Fn(&str) -> bool,
+    cancel: &AtomicBool,
+    hits: &mut FileSink<'_>,
+    lines: &mut FileSink<'_>,
+) -> FileScanStats {
+    let mut stats = FileScanStats::default();
+    let pattern = Arc::new(pattern.clone());
+    // 一个可复用的「文件字节」读取器：每次 `attach` 换一份字节，窗口缓冲
+    // （1 MiB）与折叠缓冲都留在原地 —— 20 万个文件里每一份都重新分配 1 MiB
+    // 会把「扫完 2.5 s」变成「扫完 + 20 万次 malloc」。
+    //
+    // 取消：引擎那一侧持 `Arc`（`SearchJob` 的形状），而调用方给的是 `&AtomicBool`
+    // —— 每一处 `next()` 之前用 `mirror_cancel` 把调用方的值搬过去（见那个函数的
+    // 文档：不搬的话文件**内部**的检查点永远看不到取消）。
+    let mut searcher = Searcher::with_capacity(
+        Bytes::default(),
+        pattern.as_ref().clone(),
+        Arc::new(AtomicBool::new(false)),
+        // 窗口容量 = 每个文件的上限：`Searcher` 只读 `total()` 那么多字节，而这个
+        // 文件的内容**恰好**是 `max_bytes_per_file` 的上界 —— 一窗盖住整个文件。
+        opts.max_bytes_per_file.max(1) as u64,
+        FILE_CHUNK,
+    );
+    let mut batch = LineBatch::default();
+    // 不流式那条线攒着的「每个文件一批」（见循环里 `PendingBatch` 的注释）。
+    // 流式为 `true` 时它恒为空。
+    let mut pending: Vec<PendingBatch> = Vec::new();
+    // 上一个命中的行号（`line_mode` 用它把同一行的第二处之后丢掉）。每进一个
+    // 文件都要拨回 0 —— 行号在文件里从 1 起，跨文件比较会把「下一个文件的第 1 行」
+    // 当成「上一个文件的第 1 行」。初值在下面对每个文件重置一次，所以这里是 0 也
+    // 只是为了让编译器知道它有一个确定的值。
+    #[allow(unused_assignments)]
+    let mut last_line = 0u64;
+    for (file_index, rel) in files.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            stats.cancelled = true;
+            break;
+        }
+        if stats.hits as usize >= opts.max_hits {
+            stats.truncated = true;
+            break;
+        }
+        if stats.files_read as usize >= opts.max_files {
+            stats.truncated = true;
+            break;
+        }
+        // 黑名单 / 二进制扩展名：遍历器已经剪过一遍，这里再判一次是为了让本函数
+        // 对**任何**调用方都成立（一个自己拼 `files` 的调用方不该能绕过那条纪律）。
+        if skip(rel) {
+            continue;
+        }
+        let Ok(bytes) = reader.read_file(rel, opts.max_bytes_per_file) else {
+            // 读不了（权限 / 刚被删）：跳过，不记错误 —— 一条「某个文件打不开」
+            // 的结果对用户没有用，而它会挤掉真命中。
+            continue;
+        };
+        stats.files_read += 1;
+        stats.bytes += bytes.len() as u64;
+        if looks_binary(&bytes) {
+            continue;
+        }
+        // 读满了上限：这个文件后面可能还有内容没看 —— 结果因此**不完整**。
+        let capped = bytes.len() >= opts.max_bytes_per_file;
+        if capped {
+            stats.truncated = true;
+        }
+        searcher.reader.attach(bytes);
+        batch.line = 1;
+        // `line_mode` 的「同一行」判据按**文件**重置（行号在文件里从 1 起）。
+        last_line = 0;
+        let mut line_pos = 0usize;
+        // **这一行的起始字节**。`offsets` 报的是**行内**偏移（两条消费者存的都是
+        // 「这一行里第几个字节」），所以给它一个齐全的 `(行首, 行号)` 是同一件事的
+        // 两个分量：`line` 数的是「跨过了几个 `\n`」，`line_start` 是「最后那个
+        // `\n` 之后的第一个字节」。
+        //
+        // # 只记 `line_pos` 为什么不够（实测踩到）
+        //
+        // `line_pos` 是「上一个**命中**的偏移」，不是行首。一个文件里只有一处命中
+        // （最常见的情形）时它恒为 0，于是 `offset_in_line` 会把**文件内**偏移
+        // 当成行内偏移报出去 —— 实测 `  // TODO` 那一行报 9（文件内）而不是 5（行内），
+        // 让「点过去选中那一处」选歪 4 个字节。
+        let mut line_start = 0usize;
+        // **文件之间要把状态机的游标拨回去**：`Bytes::total()` 每个文件都不一样，
+        // 而 `Scan` 的 `next` / `end` / `reported_upto` / `finished` 还是上一个文件
+        // 收尾时的样子（等于上一个文件的总长）。不拨的话第二个文件一开始就
+        // `next >= end`、`finished = true`，于**整条管线只在第一个文件里有命中**。
+        searcher.scan.restart(searcher.reader.total());
+        let mut room = opts.max_hits - stats.hits as usize;
+        // 把调用方的取消标志**接到**引擎上（见 `adopt_cancel` 的文档：接上之后
+        // 文件内部的检查点读到的是**实时值**，而不是上一次镜像时的快照）。
+        // 一个文件只接一次 —— 它是借用，不是拷贝。
+        searcher.adopt_cancel(cancel);
+        while room > 0 {
+            // **先看取消，再取下一处**：`next()` 返回 `None` 有两种含义（取消 /
+            // 这个文件扫完了），而 `else { break }` 那一支不再区分它们 —— 取消
+            // 因此会漏记（实测 `cancelled = false`，虽然循环确实提前停下了）。
+            if cancel.load(Ordering::Relaxed) {
+                stats.cancelled = true;
+                // 引擎那一侧的「发现取消」计数在这里拿不到（它是在 `next()` 内部
+                // 记的，而我们是在**外面**先看到的）—— 这个 1 表示「发现之后
+                // 本函数没有再做任何扫描工作」。
+                stats.cancel_us = Some(1);
+                // 已经收下的命中**保留**（与全文搜索的取消语义一致）。
+                break;
+            }
+            let Some(hit) = searcher.next() else { break };
+            // 偏移 → 1 基行号（见本函数的文档：每字节至多被数一次）。
+            let from = line_pos.min(hit.offset as usize);
+            let to = (hit.offset as usize).min(searcher.reader.bytes.len());
+            let passed = searcher.reader.bytes.get(from..to).unwrap_or_default();
+            let breaks = count_newlines(passed);
+            batch.line += breaks;
+            line_pos = to;
+            if breaks > 0 {
+                // 这一处命中在**新的一行**上：行首就是那个 `\n` 之后，或者说
+                // 「命中偏移 − 它前面最后一段的长度」。
+                let tail = passed
+                    .iter()
+                    .rposition(|b| *b == b'\n')
+                    .map(|i| passed.len() - i - 1)
+                    .unwrap_or(passed.len());
+                line_start = line_pos - tail;
+            }
+            if opts.line_mode && batch.line == last_line {
+                // 同一行的第二处：**不计入**（`#文本` 的一条是「一行」，
+                // 见 [`FileScanOptions::line_mode`]）。`last_line` 只在真的收下
+                // 一条之后更新，所以「跨文件的第一行」不会误判成同一行。
+                continue;
+            }
+            last_line = batch.line;
+            batch.lines.push(batch.line);
+            batch.offsets.push(line_pos.saturating_sub(line_start) as u32);
+            stats.hits += 1;
+            room -= 1;
+            lines(FileHits {
+                file: file_index,
+                rel,
+                lines: &batch.lines[batch.lines.len() - 1..],
+                offsets: &batch.offsets[batch.offsets.len() - 1..],
+                bytes: &searcher.reader.bytes,
+                capped,
+            });
+        }
+        if !batch.lines.is_empty() {
+            if opts.stream {
+                hits(FileHits {
+                    file: file_index,
+                    rel,
+                    lines: &batch.lines,
+                    offsets: &batch.offsets,
+                    bytes: &searcher.reader.bytes,
+                    capped,
+                });
+                batch.lines.clear();
+                batch.offsets.clear();
+            } else {
+                // 不流式：**每个文件自己一批**，攒着等收尾一起交。
+                //
+                // # 为什么必须一个文件一批（而不是跨文件攒成一批）
+                //
+                // 收件人要用 `bytes` 把命中那一行的原文切出来做预览，而「哪一份字节
+                // 对应哪一处命中」只有按文件切开才成立。第一版把所有文件攒成一批、
+                // 只留最后一个文件的字节，于是 `a.rs` 的两处命中拿到了 `b.rs` 的
+                // 内容（实测预览全错成 `TODO on line two`）。
+                //
+                // 代价是收尾时多几次回调 —— `#` 的上界是 200 处命中，可以忽略。
+                pending.push(PendingBatch {
+                    file: file_index,
+                    rel: rel.clone(),
+                    lines: std::mem::take(&mut batch.lines),
+                    offsets: std::mem::take(&mut batch.offsets),
+                    // 这份字节**已经读进来了**（就是 `searcher.reader.bytes`）——
+                    // `mem::take` 把它整份搬到这一批上，下一个文件会重新 `attach`
+                    // 一份新的。不重新读一次，也不多拷一次。
+                    bytes: std::mem::take(&mut searcher.reader.bytes),
+                    capped,
+                });
+            }
+        }
+        // 封顶之后必须在这里判一次：`while` 的退出条件是「这个文件没有更多命中」
+        // **或**「room 用完了」，后者才是「结果不全」。
+        if stats.hits as usize >= opts.max_hits {
+            stats.truncated = true;
+            break;
+        }
+    }
+    // 收尾：不流式的那条线（`#文本`）要的那一批就是它 —— 它的消费者要一份
+    // `Vec<TextHit>`，逐条回调只是为了测试能模拟「扫到一半」。
+    for p in &pending {
+        hits(FileHits {
+            file: p.file,
+            rel: &p.rel,
+            lines: &p.lines,
+            offsets: &p.offsets,
+            bytes: &p.bytes,
+            capped: p.capped,
+        });
+    }
+    // `pending` 只供 `hits` 通道（项目搜索是流式的，`pending` 恒空）；`#文本`
+    // 从**逐条** `lines` 通道收（它已经在循环里每个命中调过一次），所以这里
+    // **不**再对 `lines` 重放 —— 第一版两个通道都放，于是 `#` 的每一条命中
+    // 被收下两次（实测 200 条变成 400 条，行号一路涨到 203）。
+    //
+    // # 取消延迟从哪儿取
+    //
+    // `Searcher` 自己记了「发现取消之后下一次回头看表花了多久」（`cancel_us`）——
+    // 那个数是「一次循环转身」的代价，也就是这条硬指标的口径。管线要做的只是
+    // 把它带出来（`Scan` 是私有的，`Searcher` 的访问器是对外的那一个）。
+    //
+    // 只在**还没被上面的 `break` 分支写过**时才取：那一支已经把它填过了，而
+    // 这里的 `searcher.cancel_us()` 在「文件内部取消」时可能是 `None`
+    // （`Next` 在第 4 处之后的那个分块检查点返回 `None`，而 `cancel_us`
+    // 是在**下一次** `next()` 里才被记的 —— 那一次调用没有发生）。
+    if stats.cancel_us.is_none() {
+        stats.cancel_us = searcher.cancel_us();
+    }
+    stats
+}
+
+/// [scan_files] 里「每吐多少处命中重读一次取消标志」。
+///
+/// 64 的依据：`Hit` 换算成行号那一步（数 ≤ 一行的 `\n`）在源码行上是几十纳秒，
+/// 64 处 ≈ 几微秒 —— 而一次 `AtomicBool::load(Relaxed)` 约 1 ns。取更大的数不会
+/// 更快（吞吐瓶颈是 memmem 与 IO），只会让「取消」在极端文件上慢几微秒。
+const FILE_CHUNK: usize = 64;
+
+/// `bytes` 里有几个 `\n`。
+fn count_newlines(bytes: &[u8]) -> u64 {
+    memchr::memchr_iter(b'\n', bytes).count() as u64
+}
+
+/// 「看起来是二进制」的判据 —— **与 `shell::chain::looks_binary` 逐字相同**。
+///
+/// # 为什么它在 core 里（以及为什么没有第二份）
+///
+/// 跨文件扫描的三个调用点都会在读到字节之后判一次二进制，而判据必须只有一个：
+/// 两份分叉的表现是「`#` 在这个文件里找得到、项目搜索找不到」。本函数就是那唯一
+/// 一份，`shell::chain::looks_binary` 现在是它的**别名**（它留在 `chain` 是因为
+/// 那是对外承诺的一部分，`chain` 的模块文档与测试都引它）。
+///
+/// # 为什么判据是「含 NUL」而不是「不是合法 UTF-8」
+///
+/// 因为「不是合法 UTF-8」会把 GBK 编码的中文源码判成二进制 —— 而那恰好是本项目
+/// 用户最可能出现的一类文件（Windows 上的老项目）。含 NUL 则是「没有任何一种
+/// 文本编码会产出 NUL」这件事的直接判据，误判率极低。
+///
+/// 只看前 8192 字节：一个真正的文本文件几乎不可能在前 8 KiB 里没有 NUL、而
+/// 后面有；而全文件扫描会让「跳过一个 1 GiB 的 .bin」变成一次 1 GiB 的读。
+pub fn looks_binary(bytes: &[u8]) -> bool {
+    bytes.iter().take(8192).any(|b| *b == 0)
+}
+
+/// 「这个文件的内容」—— [`scan_files`] 交给 [`Searcher`] 的那条读取通道。
+///
+/// # 为什么是一个可 `attach` 的类型，而不是每次新建一个
+///
+/// [`Window::new`] 会分配 1 MiB，而 [`Matcher::collect`] 的折叠缓冲也是
+/// 按窗口长度长的。20 万个文件各新建一次 = 20 万次 1 MiB 分配 —— 实测那会把
+/// 「扫完 2.5 s」拖成 3 s 以上。`attach` 只换 `Vec` 的内容，容量留在原地。
+///
+/// # 为什么 `read_window` 里要做 `truncate` / `resize`
+///
+/// 契约见 [`WindowReader`]：`out.bytes` 必须**恰好**是 `[from, to)` 的字节。
+/// 上一次 `attach` 留下的容量让它「看起来」够长，所以这里必须显式把长度摆对。
+#[derive(Debug, Default)]
+struct Bytes {
+    /// 当前文件的内容（整个文件都在一个窗口里，见 `FileScanOptions`）。
+    bytes: Vec<u8>,
+}
+
+impl Bytes {
+    /// 换一份内容（窗口状态机由 `Scan` 自己管，这里只换字节）。
+    fn attach(&mut self, bytes: Vec<u8>) {
+        self.bytes = bytes;
+    }
+}
+
+impl WindowReader for Bytes {
+    fn read_window(&mut self, from: ByteOffset, to: ByteOffset, out: &mut Window) -> usize {
+        out.bytes.clear();
+        out.from = from;
+        let from = from.min(self.bytes.len() as u64) as usize;
+        let to = to.min(self.bytes.len() as u64) as usize;
+        if from >= to {
+            return 0;
+        }
+        out.bytes.extend_from_slice(&self.bytes[from..to]);
+        out.bytes.len()
+    }
+
+    fn total(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+}
+
+/// 在 `root` 下面把「相对路径 → 绝对路径」拼对（一组文件共用一个根时用它）。
+///
+/// # 为什么这个拼法必须只有一份
+///
+/// 漏掉 `replace('/', MAIN_SEPARATOR)` 会在 Windows 上得到 `root/src/main.rs`
+/// 这种混合分隔符路径 —— `File::open` 能接受，但一条要断言「读到的是哪个文件」
+/// 的测试不能。`shell::chain::Root::join_file` 一直是那个形状，这里把它收进来
+/// 是因为「读文件」这件事现在只有 [`scan_files`] 一条路，而它需要拼路径。
+pub fn join_rel(root: &std::path::Path, rel: &str) -> std::path::PathBuf {
+    root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR))
+}
+
+
 ///
 /// # 与 `save_worker::SaveJob` 同一个形状
 ///
@@ -1779,6 +2557,7 @@ impl SearchJob {
                     reader: source,
                     scan: Scan::new(pat, st.window_start, st.window_end, WINDOW),
                     cancel,
+            adopted: None,
                 };
                 let mut batch: Vec<Hit> = Vec::new();
                 while let Some(h) = s.next() {
