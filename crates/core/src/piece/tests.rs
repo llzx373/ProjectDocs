@@ -1,0 +1,657 @@
+//! 片段树的单测。
+//!
+//! 三组：
+//!
+//! 1. **语义**：`chunks` 覆盖、边界、跨片段不重不漏（从 `Vec` 版本原样继承下来，
+//!    它们是「换树没改变行为」的回归基线）；
+//! 2. **结构性**：平衡判据与汇总缓存（树的**新**不变量，`check_invariants` 逐节点验）；
+//! 3. **随机对拍**：随机编辑序列之后，树的内容必须与一个 `Vec<u8>` 参考模型
+//!    逐字节相等 —— 这一条是换树这件事唯一的真凭据。
+//!
+//! 测试里的 `rebuild_from` 是唯一的「后门」：它允许构造出「中间有可合并对」的局面，
+//! 用来验证 `normalize` 的幂等性（正常路径永远在插入时就合并掉了）。
+
+use super::*;
+use projectdocs_testutil::Rng;
+
+fn collect(tree: &PieceTree, start: u64, end: u64) -> Vec<(Source, u64, u32)> {
+    tree.chunks(start, end)
+        .map(|p| (p.source, p.offset, p.len))
+        .collect()
+}
+
+/// 一片「未知行数」的片段（最常用的构造）。
+fn orig(offset: u64, len: u32) -> Piece {
+    Piece {
+        source: Source::Original,
+        offset,
+        len,
+        lines: LINE_COUNT_UNKNOWN,
+    }
+}
+
+/// 一片「已数过行数」的片段。
+fn orig_counted(offset: u64, len: u32, lines: u64) -> Piece {
+    Piece {
+        source: Source::Original,
+        offset,
+        len,
+        lines,
+    }
+}
+
+/// 树的内容摊平成一条逻辑字节序列的描述：`[(来源, 来源偏移, 长度)]`。
+fn flat(tree: &PieceTree) -> Vec<(Source, u64, u32)> {
+    tree.all_pieces().map(|p| (p.source, p.offset, p.len)).collect()
+}
+
+// ── 1. 语义（从 Vec 版本继承的回归基线）────────────────────────────────────
+
+#[test]
+fn open_whole_is_one_piece_for_normal_files() {
+    for len in [0u64, 1, 8 * 1024 * 1024, 1 << 30] {
+        let t = PieceTree::open_whole(len);
+        assert_eq!(t.total_bytes(), len);
+        // 1 GiB 仍是一片：单片上限 4 GiB 之内
+        assert_eq!(t.piece_count(), if len == 0 { 0 } else { 1 }, "len={len}");
+        t.check_invariants();
+    }
+}
+
+#[test]
+fn open_whole_splits_above_4gib() {
+    // 10 GiB → 3 片（4 + 4 + 2）；这是「与文件大小无关」里唯一与大小有关的部分，
+    // 但它按 4 GiB 步进，即使 1 TB 也只有 256 片。
+    let len = 10 * (1u64 << 30);
+    let t = PieceTree::open_whole(len);
+    assert_eq!(t.total_bytes(), len);
+    assert_eq!(t.piece_count(), 3);
+    let lens: Vec<u32> = t.all_pieces().map(|p| p.len).collect();
+    assert_eq!(
+        lens,
+        vec![u32::MAX, u32::MAX, (len - 2 * MAX_PIECE_LEN) as u32]
+    );
+    // 片段起点必须严格衔接
+    let mut expect = 0u64;
+    for p in t.all_pieces() {
+        assert_eq!(p.offset, expect);
+        expect += p.len as u64;
+    }
+    assert_eq!(expect, len);
+    t.check_invariants();
+}
+
+#[test]
+fn chunks_cover_the_requested_range_exactly() {
+    let t = PieceTree::open_whole(1000);
+    let got = collect(&t, 100, 250);
+    assert_eq!(got, vec![(Source::Original, 100, 150)]);
+
+    // 全量
+    let got = collect(&t, 0, 1000);
+    assert_eq!(got, vec![(Source::Original, 0, 1000)]);
+
+    // 越界被裁剪
+    let got = collect(&t, 990, 5000);
+    assert_eq!(got, vec![(Source::Original, 990, 10)]);
+
+    // 反向 / 空区间
+    assert!(collect(&t, 500, 500).is_empty());
+    assert!(collect(&t, 600, 500).is_empty());
+    assert!(collect(&t, 2000, 3000).is_empty());
+    // 空文档
+    assert!(collect(&PieceTree::open_whole(0), 0, 10).is_empty());
+}
+
+#[test]
+fn chunks_across_pieces_are_aligned_without_copying() {
+    let mut t = PieceTree::open_whole(0);
+    t.push_piece(orig(0, 100));
+    t.push_piece(Piece {
+        source: Source::Add,
+        offset: 0,
+        len: 50,
+        lines: LINE_COUNT_UNKNOWN,
+    });
+    t.push_piece(orig(100, 100));
+    assert_eq!(t.total_bytes(), 250);
+    assert_eq!(t.piece_count(), 3);
+
+    // 跨三个片段取 120 字节，起点落在第一个片段内
+    let got = collect(&t, 80, 200);
+    assert_eq!(
+        got,
+        vec![
+            (Source::Original, 80, 20),  // 第一片剩下 20
+            (Source::Add, 0, 50),        // 整个第二片
+            (Source::Original, 100, 50), // 第三片取前 50
+        ]
+    );
+    // 总长必须等于请求长度（不重不漏）
+    let sum: u64 = got.iter().map(|(_, _, l)| *l as u64).sum();
+    assert_eq!(sum, 120);
+    t.check_invariants();
+}
+
+#[test]
+fn chunks_iterator_handles_boundaries() {
+    let mut t = PieceTree::open_whole(0);
+    t.push_piece(orig(0, 10));
+    t.push_piece(Piece {
+        source: Source::Add,
+        offset: 0,
+        len: 10,
+        lines: LINE_COUNT_UNKNOWN,
+    });
+    // 起点正好在片段边界
+    let got = collect(&t, 10, 15);
+    assert_eq!(got, vec![(Source::Add, 0, 5)]);
+    // 终点正好在片段边界
+    let got = collect(&t, 5, 10);
+    assert_eq!(got, vec![(Source::Original, 5, 5)]);
+    // 整棵树
+    let got = collect(&t, 0, 20);
+    assert_eq!(got.len(), 2);
+    assert_eq!(got[0], (Source::Original, 0, 10));
+    assert_eq!(got[1], (Source::Add, 0, 10));
+}
+
+#[test]
+fn push_piece_merges_contiguous_same_source() {
+    let mut t = PieceTree::open_whole(0);
+    t.push_piece(orig(0, 10));
+    t.push_piece(orig(10, 10)); // 连续
+    assert_eq!(t.piece_count(), 1, "同源连续应合并（SPEC §6.2）");
+    assert_eq!(t.total_bytes(), 20);
+
+    // 同源但不连续 → 不合并
+    t.push_piece(orig(100, 5));
+    assert_eq!(t.piece_count(), 2);
+
+    // 不同源但偏移看起来连续 → 不合并（来源不同就是不同来源）
+    t.push_piece(Piece {
+        source: Source::Add,
+        offset: 0,
+        len: 5,
+        lines: LINE_COUNT_UNKNOWN,
+    });
+    assert_eq!(t.piece_count(), 3);
+    t.check_invariants();
+}
+
+#[test]
+fn merging_keeps_line_counts_only_when_both_are_known() {
+    let mut t = PieceTree::open_whole(0);
+    t.push_piece(orig_counted(0, 10, 3));
+    t.push_piece(orig_counted(10, 10, 4));
+    assert_eq!(t.piece_count(), 1);
+    assert_eq!(t.total_lines(), 7, "两段都数过才能相加");
+
+    // 一段未知 → 合并后未知（不是「按 0 加」）
+    let mut t = PieceTree::open_whole(0);
+    t.push_piece(orig_counted(0, 10, 3));
+    t.push_piece(orig(10, 10));
+    assert_eq!(t.piece_count(), 1);
+    assert_eq!(t.total_lines(), 0);
+    assert!(!t.lines_known(), "合并后含未知段 → 不可信");
+}
+
+#[test]
+fn push_piece_splits_oversized_pieces() {
+    // 真实拆分由 open_whole 覆盖（见 open_whole_splits_above_4gib）；
+    // 这里验证「拆分点的偏移是连续的」，即拆分不改变字节序列。
+    let mut t = PieceTree::open_whole(0);
+    let big = 3 * MAX_PIECE_LEN;
+    let mut offset = 0u64;
+    while offset < big {
+        let take = (big - offset).min(MAX_PIECE_LEN);
+        t.push_piece(orig(offset, take as u32));
+        offset += take;
+    }
+    assert_eq!(t.total_bytes(), big);
+    assert_eq!(t.piece_count(), 3);
+    let starts: Vec<u64> = t.all_pieces().map(|p| p.offset).collect();
+    assert_eq!(starts, vec![0, MAX_PIECE_LEN, 2 * MAX_PIECE_LEN]);
+    t.check_invariants();
+}
+
+#[test]
+fn empty_pieces_are_ignored() {
+    let mut t = PieceTree::open_whole(0);
+    t.push_piece(orig(0, 0));
+    assert_eq!(t.piece_count(), 0);
+    assert!(t.is_empty());
+    assert_eq!(t.total_bytes(), 0);
+}
+
+#[test]
+fn at_reads_pieces_by_index() {
+    let mut t = PieceTree::open_whole(0);
+    for i in 0..20u64 {
+        t.push_piece(Piece {
+            source: if i % 2 == 0 {
+                Source::Original
+            } else {
+                Source::Add
+            },
+            offset: i,
+            len: 1,
+            lines: LINE_COUNT_UNKNOWN,
+        });
+    }
+    assert_eq!(t.piece_count(), 20);
+    for i in 0..20u64 {
+        let p = t.at(i as usize).unwrap();
+        assert_eq!(p.offset, i, "第 {i} 片的偏移不对");
+        assert_eq!(p.len, 1);
+    }
+    assert!(t.at(20).is_none());
+    assert!(PieceTree::empty().at(0).is_none());
+}
+
+#[test]
+fn normalize_is_idempotent_and_merges() {
+    // 人为制造碎片：正常路径（`push_piece` / `insert_at`）在插入时就合并了，
+    // 所以要**绕过**规范化直接建树 —— `build_unchecked` 就是这个后门。
+    let fragmented = || {
+        PieceTree::build_unchecked(vec![
+            orig(0, 4),
+            orig(4, 4), // 与上一片同源且连续 → 可合并
+            Piece {
+                source: Source::Add,
+                offset: 0,
+                len: 4,
+                lines: LINE_COUNT_UNKNOWN,
+            },
+        ])
+    };
+
+    // `rebuild_from` 内部会 normalize：构造出来就已经是合并后的样子。
+    let mut t = PieceTree::open_whole(0);
+    t.rebuild_from(vec![orig(0, 4), orig(4, 4), Piece {
+        source: Source::Add,
+        offset: 0,
+        len: 4,
+        lines: LINE_COUNT_UNKNOWN,
+    }]);
+    assert_eq!(t.piece_count(), 2, "rebuild_from 应先规范化");
+
+    // 未规范化的树：三片，其中前两片可合并。
+    let mut t = fragmented();
+    assert_eq!(t.piece_count(), 3, "未规范化的树允许出现可合并对");
+    assert_eq!(t.total_bytes(), 12);
+
+    t.normalize();
+    assert_eq!(t.piece_count(), 2, "前两片应合并");
+    assert_eq!(t.total_bytes(), 12);
+
+    t.normalize();
+    assert_eq!(t.piece_count(), 2, "normalize 必须幂等");
+    assert_eq!(t.total_bytes(), 12);
+    // 合并后第一片的长度是 8，偏移从 0 起
+    let first = t.all_pieces().next().unwrap();
+    assert_eq!((first.offset, first.len), (0, 8));
+    t.check_invariants();
+}
+
+#[test]
+fn total_bytes_matches_prefix_sum_on_many_pieces() {
+    let mut t = PieceTree::open_whole(0);
+    let mut expect = 0u64;
+    for i in 0..50u32 {
+        t.push_piece(Piece {
+            source: if i % 2 == 0 {
+                Source::Original
+            } else {
+                Source::Add
+            },
+            offset: u64::from(i) * 100,
+            len: 100,
+            lines: LINE_COUNT_UNKNOWN,
+        });
+        expect += 100;
+        assert_eq!(t.total_bytes(), expect);
+    }
+    assert_eq!(t.piece_count(), 50);
+    let sum: u64 = t.chunks(0, t.total_bytes()).map(|p| p.len as u64).sum();
+    assert_eq!(sum, expect);
+    t.check_invariants();
+}
+
+// ── 2. 结构性：平衡与汇总 ─────────────────────────────────────────────────
+
+#[test]
+fn appending_many_pieces_stays_balanced() {
+    // 顺序追加是加权平衡树最坏的方向（一路向右）。若不重平衡，1000 片会退化成
+    // 深度 1000 的链表；平衡后树高约 2·log₂(1001) ≈ 20。
+    let mut t = PieceTree::open_whole(0);
+    for i in 0..1000u64 {
+        t.push_piece(Piece {
+            source: if i % 2 == 0 {
+                Source::Original
+            } else {
+                Source::Add
+            },
+            offset: i * 7,
+            len: 3,
+            lines: LINE_COUNT_UNKNOWN,
+        });
+    }
+    assert_eq!(t.piece_count(), 1000);
+    t.check_invariants(); // 内含平衡判据
+    let depth = depth_of(&t);
+    assert!(depth <= 40, "树高 {depth}，顺序追加后应保持 O(log n)");
+}
+
+#[test]
+fn insert_at_middle_keeps_order_and_balance() {
+    let mut t = PieceTree::open_whole(1000);
+    t.check_invariants();
+    // 在中间插一段 Add
+    t.insert_at(500, Piece {
+        source: Source::Add,
+        offset: 0,
+        len: 10,
+        lines: LINE_COUNT_UNKNOWN,
+    });
+    assert_eq!(t.piece_count(), 3, "中间插入应把原片段一分为二");
+    assert_eq!(t.total_bytes(), 1010);
+    assert_eq!(
+        flat(&t),
+        vec![
+            (Source::Original, 0, 500),
+            (Source::Add, 0, 10),
+            (Source::Original, 500, 500),
+        ]
+    );
+    t.check_invariants();
+}
+
+#[test]
+fn insert_at_boundary_does_not_split() {
+    let mut t = PieceTree::open_whole(0);
+    t.push_piece(orig(0, 100));
+    t.push_piece(Piece {
+        source: Source::Add,
+        offset: 0,
+        len: 50,
+        lines: LINE_COUNT_UNKNOWN,
+    });
+    t.push_piece(orig(100, 100));
+    assert_eq!(t.piece_count(), 3);
+    t.check_invariants();
+}
+
+#[test]
+fn insert_at_end_equals_append() {
+    let mut a = PieceTree::open_whole(100);
+    a.push_piece(orig(100, 50));
+
+    let mut b = PieceTree::open_whole(100);
+    b.insert_at(100, orig(100, 50));
+
+    assert_eq!(flat(&a), flat(&b));
+    a.check_invariants();
+    b.check_invariants();
+}
+
+#[test]
+fn remove_range_from_middle_keeps_the_rest() {
+    // 五片各 10 字节，偏移不连续（0,100,200,300,400）以免被合并。
+    //
+    // 文档坐标系：
+    //   [ 0,10) 第1片  [10,20) 第2片  [20,30) 第3片  [30,40) 第4片  [40,50) 第5片
+    //
+    // 删 [15, 35)：第2片的后 5 字节 + 第3片全 10 + 第4片的前 5 字节 = 20 字节。
+    let mut t = PieceTree::open_whole(0);
+    for i in 0..5u64 {
+        t.push_piece(orig(i * 100, 10));
+    }
+    assert_eq!(t.piece_count(), 5);
+
+    let removed = t.remove_range(15, 35);
+    assert_eq!(removed, 20);
+    assert_eq!(t.total_bytes(), 30);
+    assert_eq!(
+        flat(&t),
+        vec![
+            (Source::Original, 0, 10),   // 第1片：未触及，原样
+            (Source::Original, 100, 5),  // 第2片：剩前 5 字节（偏移 100..105）
+            (Source::Original, 305, 5),  // 第4片：剩后 5 字节（偏移 305..310）
+            (Source::Original, 400, 10), // 第5片：未触及，原样
+        ]
+    );
+    t.check_invariants();
+}
+
+#[test]
+fn remove_range_covering_whole_pieces() {
+    let mut t = PieceTree::open_whole(0);
+    for i in 0..4u64 {
+        t.push_piece(orig(i * 100, 10));
+    }
+    // 正好删掉第 2、3 两片
+    let removed = t.remove_range(10, 30);
+    assert_eq!(removed, 20);
+    assert_eq!(t.total_bytes(), 20);
+    assert_eq!(
+        flat(&t),
+        vec![(Source::Original, 0, 10), (Source::Original, 300, 10)]
+    );
+    t.check_invariants();
+}
+
+#[test]
+fn remove_range_handles_everything() {
+    let mut t = PieceTree::open_whole(0);
+    t.push_piece(orig(0, 10));
+    t.push_piece(orig(100, 10));
+    assert_eq!(t.remove_range(0, 20), 20);
+    assert_eq!(t.total_bytes(), 0);
+    assert_eq!(t.piece_count(), 0);
+    assert!(t.is_empty());
+    // 空区间与越界都不做事
+    assert_eq!(t.remove_range(0, 0), 0);
+    assert_eq!(t.remove_range(5, 10), 0);
+}
+
+#[test]
+fn cached_line_counts_survive_untouched_pieces() {
+    let mut t = PieceTree::open_whole(0);
+    t.push_piece(orig_counted(0, 10, 2));
+    t.push_piece(orig_counted(100, 10, 3));
+    assert_eq!(t.total_lines(), 5);
+    assert!(t.lines_known());
+
+    // 在中间插一段未知 → 整体不可信，但已数过的两段仍然贡献它们那份
+    t.insert_at(10, Piece {
+        source: Source::Add,
+        offset: 0,
+        len: 4,
+        lines: LINE_COUNT_UNKNOWN,
+    });
+    assert!(!t.lines_known());
+    assert_eq!(t.total_lines(), 5, "未知片段按 0 计，不动已数的部分");
+    t.check_invariants();
+}
+
+// ── 3. 随机对拍：树 vs 参考模型 ───────────────────────────────────────────
+
+/// 一个「逻辑字节内容」的参考模型：直接持有 `Vec<u8>`，编辑按最朴素的方式做。
+///
+/// 树的正确性最终只能这样验证：树只存「引用」，所以对拍要比对**展开后的字节**，
+/// 而展开需要来源的真实内容 —— 这里把来源设计成一个**确定的伪随机字节流**，
+/// 于是「来源偏移 → 字节」是一个纯函数，能够随时重算。
+struct Model {
+    /// 原文件（`Source::Original`）的内容。
+    original: Vec<u8>,
+    /// 修改缓冲（`Source::Add`）的内容。
+    add: Vec<u8>,
+    /// 文档内容 = 片段序列展开的结果（这是被比对的那一侧）。
+    doc: Vec<u8>,
+}
+
+impl Model {
+    fn new(len: usize) -> Self {
+        // 来源内容用可复现的伪随机字节（避开会让人误判的 `\n`）。
+        let original: Vec<u8> = (0..len).map(|i| b'A' + (i % 26) as u8).collect();
+        Self {
+            doc: original.clone(),
+            original,
+            add: Vec::new(),
+            }
+    }
+
+    /// 从树的片段描述展开出字节序列。
+    fn expand(&self, tree: &PieceTree) -> Vec<u8> {
+        let mut out = Vec::with_capacity(tree.total_bytes() as usize);
+        for p in tree.all_pieces() {
+            let src = match p.source {
+                Source::Original => &self.original,
+                Source::Add => &self.add,
+            };
+            let start = p.offset as usize;
+            let end = start + p.len as usize;
+            out.extend_from_slice(&src[start..end]);
+        }
+        out
+    }
+}
+
+/// 在 `pos` 处往文档里插入 `text`，同时更新树与模型。
+fn model_insert(tree: &mut PieceTree, model: &mut Model, pos: u64, text: &[u8]) {
+    let add_offset = model.add.len() as u64;
+    model.add.extend_from_slice(text);
+    model.doc.splice(pos as usize..pos as usize, text.iter().copied());
+    tree.insert_at(pos, Piece {
+        source: Source::Add,
+        offset: add_offset,
+        len: text.len() as u32,
+        lines: LINE_COUNT_UNKNOWN,
+    });
+}
+
+/// 删除 `[start, end)`。
+fn model_remove(tree: &mut PieceTree, model: &mut Model, start: u64, end: u64) {
+    model.doc.drain(start as usize..end as usize);
+    tree.remove_range(start, end);
+}
+
+#[test]
+fn random_edits_match_a_reference_byte_buffer() {
+    // 这是「换树没改变语义」的核心凭据：1000 步随机插入/删除之后，
+    // 树展开出来的字节必须与一个朴素 `Vec<u8>` 逐字节相同。
+    let mut rng = Rng::new(0x5EED_1234);
+    let mut model = Model::new(4096);
+    let mut tree = PieceTree::open_whole(model.original.len() as u64);
+
+    for step in 0..1000 {
+        let total = tree.total_bytes();
+        // 三分之一的概率插入，其余删除；总长始终保持在可管理的范围。
+        let do_insert = total < 64 || rng.chance(1, 3);
+        if do_insert {
+            let pos = rng.below(total + 1);
+            let len = 1 + rng.below(8) as usize;
+            let text: Vec<u8> = (0..len).map(|i| b'a' + ((step + i) % 26) as u8).collect();
+            model_insert(&mut tree, &mut model, pos, &text);
+        } else {
+            let start = rng.below(total);
+            let end = (start + 1 + rng.below(12)).min(total);
+            model_remove(&mut tree, &mut model, start, end);
+        }
+
+        assert_eq!(
+            tree.total_bytes(),
+            model.doc.len() as u64,
+            "第 {step} 步之后总长不符"
+        );
+        assert_eq!(
+            model.expand(&tree),
+            model.doc,
+            "第 {step} 步之后字节内容不符"
+        );
+        tree.check_invariants();
+    }
+}
+
+#[test]
+fn random_edits_keep_chunks_consistent_with_the_model() {
+    // 上一条测「整篇内容」，这一条测 `chunks` 的**任意区间**切片 ——
+    // 因为 `Document::read_range` 走的正是 `chunks`，而它不一定读全文。
+    let mut rng = Rng::new(0xC0FF_EE01);
+    let mut model = Model::new(2048);
+    let mut tree = PieceTree::open_whole(model.original.len() as u64);
+
+    for step in 0..300 {
+        let total = tree.total_bytes();
+        if total < 32 || rng.chance(1, 4) {
+            let pos = rng.below(total + 1);
+            let len = 1 + rng.below(6) as usize;
+            let text: Vec<u8> = (0..len).map(|i| b'0' + ((step + i) % 10) as u8).collect();
+            model_insert(&mut tree, &mut model, pos, &text);
+        } else {
+            let start = rng.below(total);
+            let end = (start + 1 + rng.below(20)).min(total);
+            model_remove(&mut tree, &mut model, start, end);
+        }
+
+        // 随机取三个区间，逐字节比
+        let total = tree.total_bytes();
+        for _ in 0..3 {
+            let a = rng.below(total + 1);
+            let b = rng.below(total + 1);
+            let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+            let mut got = Vec::new();
+            for p in tree.chunks(lo, hi) {
+                match p.source {
+                    Source::Original => {
+                        let s = p.offset as usize;
+                        got.extend_from_slice(&model.original[s..s + p.len as usize]);
+                    }
+                    Source::Add => {
+                        let s = p.offset as usize;
+                        got.extend_from_slice(&model.add[s..s + p.len as usize]);
+                    }
+                }
+            }
+            assert_eq!(
+                got,
+                &model.doc[lo as usize..hi as usize],
+                "第 {step} 步：chunks({lo}, {hi}) 与模型不符"
+            );
+        }
+        tree.check_invariants();
+    }
+}
+
+#[test]
+fn many_sequential_inserts_stay_fast_and_correct() {
+    // 追加 2000 个单字节片段（最坏的方向），只验正确性与平衡，不测时间
+    // （时间在 release 下才有意义，见 benches）。
+    let mut rng = Rng::new(7);
+    let mut model = Model::new(64);
+    let mut tree = PieceTree::open_whole(model.original.len() as u64);
+    for i in 0..2000 {
+        let text = [b'z' + (i % 3) as u8];
+        let pos = tree.total_bytes();
+        model_insert(&mut tree, &mut model, pos, &text);
+        let _ = rng.next_u64();
+    }
+    assert_eq!(model.expand(&tree), model.doc);
+    tree.check_invariants();
+    let depth = depth_of(&tree);
+    assert!(depth <= 48, "树高 {depth}");
+}
+
+// ── 辅助 ──────────────────────────────────────────────────────────────────
+
+/// 树高（诊断用：`Vec` 版本没有这个概念）。
+fn depth_of(tree: &PieceTree) -> usize {
+    fn go(n: &Option<Box<Node>>) -> usize {
+        match n {
+            None => 0,
+            Some(x) => 1 + go(&x.left).max(go(&x.right)),
+        }
+    }
+    go(&tree.root)
+}

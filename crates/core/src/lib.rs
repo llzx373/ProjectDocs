@@ -49,5 +49,5 @@ pub use index::{
 };
 pub use indexfile::{IndexFileHeader, IndexTrust, SIDECAR_EXT};
 pub use map::{SegmentReader, SegmentedMap, WindowSlice, ALIGN, TRACE_MAP_OPEN, WINDOW_SIZE};
-pub use piece::{Piece, PieceRef, PieceTree, Source};
+pub use piece::{Piece, PieceRef, PieceTree, Source, LINE_COUNT_UNKNOWN, MAX_PIECE_LEN};
 pub use trace::StartupTrace;

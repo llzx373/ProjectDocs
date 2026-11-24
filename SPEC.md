@@ -612,11 +612,21 @@ ProjectDocs/
 | `probe` | 进程启动地板 | < 20 ms（实测 13.0 ms，**跨进程口径**） |
 | `tb2` | 超大文件的偏移运算与窗口滑动 | u64 正确，跳转 < 1 ms |
 | `scroll` | 连续滚动每帧成本与每帧读取量（R5 追加） | 帧 ≤ 8 ms 稳态，每帧读量 ≤ 128 KiB 且与文件大小无关 |
+| `edit` | 片段树的一次编辑会随**片段数**变慢吗（P1 追加） | 单次编辑 ≤ 16 ms；成本不得随片段数线性增长 |
 | `startup` | 真启动一次 editor 的 T1（R2 追加） | T1 ≤ 60 ms |
 | `tier` | 降级档位决策与超长行保护（R7 追加） | 单行 100 MB 不卡死 |
 
 一键运行：`.\run.ps1 -Bench`（结果落 `benchdata/results/<stamp>.json`）。
-阶段一的完整实测与偏差归因见 [research/phase-1/RESULTS.md](research/phase-1/RESULTS.md)。
+阶段一的完整实测与偏差归因见 [research/phase-1/RESULTS.md](research/phase-1/RESULTS.md)，
+阶段二的进行中记录见 [research/phase-2/RESULTS.md](research/phase-2/RESULTS.md)。
+
+> **`edit` 的当前实测与已知短板**：1 GiB 文件上 2000 次编辑（片段 1 → 3000），
+> 单次编辑从 **8 µs 涨到 191 µs（21.2 倍）** —— 片段树的插入/删除目前走
+> 「收集 → 规范化 → 中点重建」，是 **O(片段数)** 而非 O(log n)。
+> 这与文件大小无关（1 GiB 打开后片段数仍是 1），所以不影响「打开与大小无关」
+> 这条核心主张；但片段数上万时会撞 NFR-1.5 的 16 ms，**须在阶段二 P3 开工前解决**
+> （方案：同一事务内的多次编辑累积成一次规范化）。依据：
+> research/phase-2/RESULTS.md §3.5。
 
 > `tb2` 用 NTFS **稀疏文件**（`FSCTL_SET_SPARSE` + `set_len`）造逻辑 1 TiB 的文件，
 > **只测偏移运算与窗口映射，不测数据吞吐**（物理上不存在那些字节）。
