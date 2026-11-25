@@ -41,4 +41,7 @@ desktop.ini
 .env
 *.local
 
+# 工具状态（Command Code 的 taste 学习目录，由工具自己维护）
+/.commandcode/
+
 
