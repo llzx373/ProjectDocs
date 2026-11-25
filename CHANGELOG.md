@@ -23,6 +23,20 @@
 > 仍是字面量。完整实测、7 条真 bug 与可复跑命令见
 > [research/phase-5/RESULTS-regex.md](research/phase-5/RESULTS-regex.md)。
 
+> ### 阶段五批次 4 —— 滚动 / refollow 合成
+>
+> **一句话结论**：滚轮 / Page 的步长不再按「显示缓冲行」算，而是按
+> `compose_visible_rows` 的**可见段表**算；`refollow` 也用同一张表决定顶行/顶段。
+> 新增 `ScrollRequest::ToPosition { line, seg }`，滚动层仍然只有一个执行点。
+>
+> **口径**：`Lines/Page` 从当前 `(top_line, top_seg)` 在合成表里的下标开始 ±；
+> 出表 / `ToEnd` 退回旧的「按显示缓冲行」路径；没有折叠时直接交给 `scroll` 的
+> 视觉行路径。`ToPosition` 在没有精确索引时仍按既有纪律把 `seg` 夹成 0。
+>
+> **如实边界**：正文绘制仍用 `Viewport.rows` 的连续缓冲行窗口；折叠的**视觉隐藏**
+> 不在本批。完整测试与边界见
+> [research/phase-5/RESULTS-scroll-fold.md](research/phase-5/RESULTS-scroll-fold.md)。
+
 > ### 阶段五批次 3 —— 软换行 × 折叠合成
 >
 > **一句话结论**：折叠给出「这一屏有哪些缓冲行」，软换行给出「一行占几个视觉行」；
@@ -33,8 +47,8 @@
 > **口径**：每段用 `layout_line(seg, 0, …)` 真排一遍（Tab 在续行重算），与
 > `TextView` 的排版同一条规则；`caret` 的纵向算法一行未改。
 >
-> **如实边界**：本批只合成**光标上下与鼠标命中**；滚轮/Page 的滚动步长、
-> `refollow` 的可见性与正文绘制仍走各自原有路径。完整测试与边界见
+> **如实边界**：本批只合成**光标上下与鼠标命中**；滚动步长、`refollow` 的可见性
+> 由批次 4 接续，正文绘制仍走原有路径。完整测试与边界见
 > [research/phase-5/RESULTS-wrap-fold.md](research/phase-5/RESULTS-wrap-fold.md)。
 
 > ### 阶段五批次 2 —— 多光标 / 列选择（FR-2.3）

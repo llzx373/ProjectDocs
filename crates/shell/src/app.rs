@@ -2492,6 +2492,93 @@ fn count_lines_from(doc: &mut projectdocs_core::Document, first: u64, want: u64)
 
 /// 图上那个 `HEAD` 的落点：`app::refresh_outline` 里的滚动夹紧要它。
 
+/// **阶段五批次 4**：折叠 + 软换行的滚动合成。
+///
+/// 旧路径把 `Lines/Page` 的步长当成**显示缓冲行**（折叠表），于是软换行开着时
+/// 一「行」可能占三个屏幕行，滚一格 3 行会跳过 9 段。这里改为：
+///
+/// 1. 用 `Folds::page_targets` 取可见缓冲行；
+/// 2. 按 `compose_visible_rows` 展开成可见段；
+/// 3. 找到当前 `(top_line, top_seg)` 在表里的下标，± 步长；
+/// 4. 返回 `ToPosition { line, seg }` —— 滚动层仍然只有一个执行点。
+///
+/// 返回 `None` = 不归这条路径管（没有折叠 / 目标出表 / `ToEnd`），调用方退回
+/// 旧的 `translate_scroll` 折叠路径或直接交给 `scroll`（没有折叠时）。
+fn translate_scroll_composed(
+    run: &mut WindowRun,
+    request: crate::scroll::ScrollRequest,
+    wrap: u32,
+) -> Option<(crate::scroll::ScrollRequest, Option<crate::fold::Span>)> {
+    use crate::scroll::ScrollRequest;
+    let (top, top_seg, page_rows) = with_cell(|c| {
+        c.state
+            .as_ref()
+            .map(|s| {
+                (
+                    s.viewport.top_line,
+                    s.viewport.top_seg,
+                    s.viewport.page_rows.max(1),
+                )
+            })
+            .unwrap_or((0, 0, 1))
+    });
+    let (targets, resolved) = {
+        let state = run.outline.as_ref()?;
+        if state.folds.is_identity() {
+            return None;
+        }
+        let targets = state.folds.page_targets(top, page_rows + 2)?;
+        let resolved = match request {
+            ScrollRequest::ToLine(line) => state.folds.resolve(line),
+            _ => None,
+        };
+        (targets, resolved)
+    };
+    // 目标被折叠：落到折叠头（与旧行为一致，仍不展开）。
+    if let Some((head, span)) = resolved {
+        return Some((
+            ScrollRequest::ToPosition { line: head, seg: 0 },
+            Some(span),
+        ));
+    }
+    // 可见行的 `ToLine`：行首段，无需排一遍。
+    if let ScrollRequest::ToLine(line) = request {
+        return Some((ScrollRequest::ToPosition { line, seg: 0 }, None));
+    }
+    let rows = {
+        let buf = run.documents.active_mut()?;
+        let doc = buf.opened.doc.as_mut()?;
+        let mut src = crate::editor::DocSource::new(doc);
+        crate::visual::compose_visible_rows(&targets, wrap, &mut src)
+    };
+    if rows.is_empty() {
+        return None;
+    }
+    let current = rows
+        .iter()
+        .position(|r| r.line == top && r.seg_index == top_seg)
+        .or_else(|| rows.iter().position(|r| r.line == top))?;
+    let step = match request {
+        ScrollRequest::Lines(n) => i64::from(n) * i64::from(WHEEL_LINES).max(1),
+        ScrollRequest::Page(p) => i64::from(p) * page_rows as i64,
+        ScrollRequest::ToEnd | ScrollRequest::ToPosition { .. } => return None,
+        ScrollRequest::ToLine(_) => unreachable!("上面已经返回"),
+    };
+    let target = current as i64 + step;
+    if target < 0 || target as usize >= rows.len() {
+        // 出表：交给旧的折叠路径（按显示行滚），它会落在一个合法的缓冲行上。
+        return None;
+    }
+    let r = &rows[target as usize];
+    Some((
+        ScrollRequest::ToPosition {
+            line: r.line,
+            seg: r.seg_index,
+        },
+        None,
+    ))
+}
+
 /// **批次 4.2**：把一次滚动的「显示行」坐标翻译成「缓冲行」坐标。
 ///
 /// # 这张表就是坐标系设计表第 1 与第 4 条
@@ -2503,22 +2590,23 @@ fn count_lines_from(doc: &mut projectdocs_core::Document, first: u64, want: u64)
 /// | `ToLine(L)` | `L` 是缓冲行；被折叠时落到折叠头 | `ToLine(折叠头)` |
 /// | `ToEnd` | 与折叠无关（文件尾永远可见）| 原样 |
 ///
-/// # 为什么 `Lines` / `Page` 翻译成**绝对行**而不是相对步长
-///
-/// 相对步长在折叠世界里不是常数：`+3` 个显示行可能跨过 3 行、也可能跨过 3000 行
-/// （中间一个折叠块）。而 `scroll` 的 `Lines(n)` 只接受「连续缓冲行的相对步长」。
-/// 所以这里把「当前顶行 + n 个显示行」先算成一个**目标缓冲行**，再交给
-/// `ScrollRequest::ToLine` —— 那条路径本来就是「跳到一个绝对行」，语义完全对得上。
-///
-/// # 返回值里的第二个元素
-///
-/// `Some(span)` = 这次 `ToLine` 的目标被折叠了。调用方（`apply_scroll`）用它把
-/// 「已折叠 N 行」写进状态栏 —— 用户点了一个标题但屏幕上只看到折叠头时，
-/// 状态栏那句话就是唯一的解释。
+/// 折叠 + 软换行的那一部分先由 [`translate_scroll_composed`] 处理；它返回
+/// `None` 时（目标出表 / 没有软换行 / `ToEnd`）才落到下面这条按显示缓冲行的路径。
 fn translate_scroll(
     run: &mut WindowRun,
     request: crate::scroll::ScrollRequest,
 ) -> (crate::scroll::ScrollRequest, Option<crate::fold::Span>) {
+    // **阶段五批次 4**：折叠 + 软换行时先走合成可见段表；它返回 `None`
+    // 才退回下面「按显示缓冲行」的旧路径。
+    let wrap = run
+        .documents
+        .active()
+        .and_then(|b| b.opened.view.wrap_columns());
+    if let Some(wrap) = wrap {
+        if let Some(out) = translate_scroll_composed(run, request, wrap) {
+            return out;
+        }
+    }
     let Some(state) = run.outline.as_ref() else {
         // 大纲没开 = 没有折叠（折叠属于大纲会话，见 `OutlineState` 的文档）。
         return (request, None);
@@ -2560,6 +2648,8 @@ fn translate_scroll(
             // 目标可见：原样（与 4.1 逐字节相同）。
             None => (crate::scroll::ScrollRequest::ToLine(line), None),
         },
+        // 已经是「行 + 段」的合成落点：原样交给 `scroll`。
+        crate::scroll::ScrollRequest::ToPosition { .. } => (request, None),
         crate::scroll::ScrollRequest::ToEnd => (crate::scroll::ScrollRequest::ToEnd, None),
     }
 }
@@ -8789,6 +8879,42 @@ fn line_col_of(
     Some((line, row.column_of_rel(rel)))
 }
 
+/// **阶段五批次 4**：在一个合成可见段表里找 `(line, rel)` 落在哪一行。
+///
+/// 边界规则与 `visual::Map::row_of` 一致：段尾属于下一段；落在行尾（`rel ==
+/// text_len`）时取该行最后一段。
+fn composed_row(
+    rows: &[crate::caret::VisualRow],
+    line: u64,
+    rel: u32,
+) -> Option<usize> {
+    rows.iter()
+        .position(|r| r.line == line && rel >= r.seg_start && rel < r.seg_end)
+        .or_else(|| rows.iter().rposition(|r| r.line == line))
+}
+
+/// **阶段五批次 4**：`refollow` 在合成表上的落点。
+///
+/// - 光标行在屏幕内 → 保持当前 `(top, top_seg)`；
+/// - 超出底部 → 把光标所在段滚到**最后一行**（与旧 `row + 1 - page_rows` 一致）；
+/// - 找不到（光标在表外）→ `None`，调用方退回按缓冲行滚。
+fn composed_follow_target(
+    rows: &[crate::caret::VisualRow],
+    line: u64,
+    rel: u32,
+    page_rows: usize,
+    top: u64,
+    top_seg: u32,
+) -> Option<(u64, u32)> {
+    let row = composed_row(rows, line, rel)?;
+    if row < page_rows {
+        return Some((top, top_seg));
+    }
+    let target = (row + 1 - page_rows).min(rows.len().saturating_sub(1));
+    let r = &rows[target];
+    Some((r.line, r.seg_index))
+}
+
 /// **阶段五批次 3**：鼠标命中在「折叠 + 软换行」下的唯一分派点。
 ///
 /// 三条路径互斥：
@@ -8976,15 +9102,8 @@ fn refollow(hwnd: HWND, run: &mut WindowRun, edit_us: u64) {
     if reveal_for_caret(run, caret_line) {
         sync_folds(run);
     }
-    let Some(buf) = run.documents.active_mut() else {
-        return;
-    };
-    let opened = &mut buf.opened;
-    let (Some(doc), Some(ed)) = (opened.doc.as_mut(), buf.editing.as_mut()) else {
-        return;
-    };
-    // ① 光标在第几行（上面已经算过一次；这里取同一份事实，不重算）。
-    // ② 视口跟随：光标离开视口时把目标行滚到边缘。
+    // **阶段五批次 4**：折叠 + 软换行的跟随要读同一张合成表。这两份快照必须在
+    // 借出 `doc` 之前取好（`page_targets_now` 读 `run.outline`，`wrap` 读视图）。
     let (top_before, top_seg_before, rows_before_view) = with_cell(|c| {
         c.state
             .as_ref()
@@ -8997,6 +9116,27 @@ fn refollow(hwnd: HWND, run: &mut WindowRun, edit_us: u64) {
             })
             .unwrap_or_default()
     });
+    let fold_targets = page_targets_now(
+        run,
+        &crate::caret::Grid {
+            top_line: top_before,
+            page_rows,
+            columns,
+        },
+    );
+    let wrap_before = run
+        .documents
+        .active()
+        .and_then(|b| b.opened.view.wrap_columns());
+    let Some(buf) = run.documents.active_mut() else {
+        return;
+    };
+    let opened = &mut buf.opened;
+    let (Some(doc), Some(ed)) = (opened.doc.as_mut(), buf.editing.as_mut()) else {
+        return;
+    };
+    // ① 光标在第几行（上面已经算过一次；这里取同一份事实，不重算）。
+    // ② 视口跟随：光标离开视口时把目标行滚到边缘。
     // **1.1c**：先按视觉行判断光标是否可见。旧 `Grid::scroll_for` 只知道
     // 「行」，不知道一行折成几段 —— 光标在续行、或续行超出屏幕时它会说「可见」。
     let caret = ed.editor.caret;
@@ -9008,26 +9148,56 @@ fn refollow(hwnd: HWND, run: &mut WindowRun, edit_us: u64) {
     });
     let visual = crate::visual::Map::new(&rows_before_view);
     let (new_top, new_top_seg) = match (caret_line, caret_rel) {
-        (Some(line), Some(rel)) => match visual.row_of(line, rel) {
-            // 可视区里：只滚动到「刚好露出」。
-            Some(row) if row >= page_rows => {
-                let target = row + 1 - page_rows;
-                match visual.at(target) {
-                    Some(r) => (r.line_no, r.seg_index),
-                    None => (line, visual.at(row).map(|r| r.seg_index).unwrap_or(0)),
+        (Some(line), Some(rel)) => {
+            if let (Some(targets), Some(wrap)) = (&fold_targets, wrap_before) {
+                // **阶段五批次 4**：合成表的可见性判断。表只包含折叠可见行，
+                // 与光标上下移动用的是同一张表。
+                let rows = crate::visual::compose_visible_rows(
+                    targets,
+                    wrap,
+                    &mut crate::editor::DocSource::new(doc),
+                );
+                match composed_follow_target(
+                    &rows,
+                    line,
+                    rel,
+                    page_rows,
+                    top_before,
+                    top_seg_before,
+                ) {
+                    Some(pos) => pos,
+                    None => {
+                        let grid = crate::caret::Grid {
+                            top_line: top_before,
+                            page_rows,
+                            columns,
+                        };
+                        (grid.scroll_for(line).unwrap_or(top_before), 0)
+                    }
+                }
+            } else {
+                match visual.row_of(line, rel) {
+                    // 可视区里：只滚动到「刚好露出」。
+                    Some(row) if row >= page_rows => {
+                        let target = row + 1 - page_rows;
+                        match visual.at(target) {
+                            Some(r) => (r.line_no, r.seg_index),
+                            None => (line, visual.at(row).map(|r| r.seg_index).unwrap_or(0)),
+                        }
+                    }
+                    Some(_) => (top_before, top_seg_before),
+                    // 不在当前行表里（光标跑到视口外）：退回按行滚，顶段归零。
+                    None => {
+                        let grid = crate::caret::Grid {
+                            top_line: top_before,
+                            page_rows,
+                            columns,
+                        };
+                        (grid.scroll_for(line).unwrap_or(top_before), 0)
+                    }
                 }
             }
-            Some(_) => (top_before, top_seg_before),
-            // 不在当前行表里（光标跑到视口外）：退回按行滚，顶段归零。
-            None => {
-                let grid = crate::caret::Grid {
-                    top_line: top_before,
-                    page_rows,
-                    columns,
-                };
-                (grid.scroll_for(line).unwrap_or(top_before), 0)
-            }
-        },
+        }
         _ => (top_before, top_seg_before),
     };
 
@@ -13731,6 +13901,48 @@ mod tests {
                 (3, 3, 4, 1), // "l"
             ],
             "合成表必须跳过折叠行、并按 3 列展开"
+        );
+
+        // **阶段五批次 4**：滚动合成。当前顶 0/0，滚一格 = 3 个可见段；
+        // 表 [0/0, 2/0, 3/0, 3/1] → 目标 3/1。
+        with_cell(|c| {
+            if let Some(s) = c.state.as_mut() {
+                s.viewport.top_line = 0;
+                s.viewport.top_seg = 0;
+                s.viewport.page_rows = 4;
+                s.viewport.columns = 80;
+            }
+        });
+        let (req, span) = translate_scroll(
+            &mut run,
+            crate::scroll::ScrollRequest::Lines(1),
+        );
+        assert_eq!(
+            req,
+            crate::scroll::ScrollRequest::ToPosition { line: 3, seg: 1 },
+            "滚一格 = 3 个可见段，不是一个缓冲行"
+        );
+        assert!(span.is_none());
+        // 跳到被折叠的 line1 → 落到折叠头 0，并带 span。
+        let (req, span) = translate_scroll(
+            &mut run,
+            crate::scroll::ScrollRequest::ToLine(1),
+        );
+        assert_eq!(
+            req,
+            crate::scroll::ScrollRequest::ToPosition { line: 0, seg: 0 }
+        );
+        assert!(span.is_some(), "被折叠的目标必须在状态栏解释");
+        // refollow 的合成落点：光标在 line3 的 seg1、一屏 2 段 → 顶到 3/0。
+        assert_eq!(
+            composed_follow_target(&rows, 3, 3, 2, 0, 0),
+            Some((3, 0))
+        );
+        assert_eq!(composed_follow_target(&rows, 2, 0, 2, 0, 0), Some((0, 0)));
+        assert_eq!(
+            composed_follow_target(&rows, 1, 0, 2, 0, 0),
+            None,
+            "被折叠的行不在合成表里"
         );
         drop(gate);
     }

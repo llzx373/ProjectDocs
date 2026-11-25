@@ -568,6 +568,44 @@ fn visual_scroll_up_inside_the_top_line_lands_on_the_previous_segment() {
 }
 
 #[test]
+fn to_position_lands_on_the_requested_wrap_segment() {
+    let data = b"abcdef\ngh\n";
+    let (f, mut doc) = open(data);
+    let mut idx = projectdocs_core::IndexBuild::new()
+        .build(&mut doc, None)
+        .unwrap();
+    let current = Viewport {
+        top_line: 0,
+        top_seg: 0,
+        page_rows: 4,
+        columns: 80,
+        wrap: Some(3),
+        ..Default::default()
+    };
+    let mut c = ctx(&mut doc, Some(&mut idx), data.len() as u64);
+    let out = scroll(
+        &current,
+        &mut c,
+        ScrollRequest::ToPosition { line: 0, seg: 1 },
+        1,
+    );
+    assert_eq!(
+        (out.viewport.top_line, out.viewport.top_seg),
+        (0, 1),
+        "ToPosition 必须落在请求的段上，而不是行首"
+    );
+    assert_eq!(
+        out.viewport
+            .rows
+            .first()
+            .map(|r| (r.line_no, r.seg_index)),
+        Some((0, 1)),
+        "重排的第一条视觉行就是该段"
+    );
+    let _ = f;
+}
+
+#[test]
 fn jump_to_end_shows_the_last_visual_rows_when_wrapped() {
     let data = numbered(6, 20);
     let (f, mut doc) = open(&data);

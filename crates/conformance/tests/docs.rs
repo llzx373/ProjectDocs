@@ -382,6 +382,15 @@ fn wrap_and_fold_composition_is_documented_as_implemented() {
         app.contains("Page::Visual(rows)"),
         "`caret_page_now` 必须能把合成表包成 Page::Visual"
     );
+    assert!(
+        app.contains("translate_scroll_composed") && app.contains("composed_follow_target"),
+        "滚动与 refollow 必须读同一张合成表"
+    );
+    let scroll = read("crates/shell/src/scroll.rs");
+    assert!(
+        scroll.contains("ToPosition"),
+        "滚动层必须有「行 + 段」的落点请求"
+    );
 
     let readme = read("README.md");
     assert!(
@@ -389,14 +398,14 @@ fn wrap_and_fold_composition_is_documented_as_implemented() {
         "README 不能再把软换行 × 折叠写成「尚未合成」"
     );
     assert!(
-        readme.contains("compose_visible_rows"),
-        "README 应当写明合成函数"
+        readme.contains("compose_visible_rows") && readme.contains("滚轮与 Page 步长"),
+        "README 应当写明合成函数与已接线的滚动路径"
     );
 
     let spec = read("SPEC.md");
     assert!(
-        spec.contains("软换行 × 折叠合成"),
-        "SPEC 阶段五表必须有软换行 × 折叠合成这一行"
+        spec.contains("软换行 × 折叠合成") && spec.contains("滚动 / refollow 合成"),
+        "SPEC 阶段五表必须有光标/命中与滚动/跟随两条记录"
     );
 }
 

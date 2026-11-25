@@ -50,6 +50,17 @@ pub enum ScrollRequest {
     Page(i32),
     /// 跳到第 `line` 行（0 基）。
     ToLine(u64),
+    /// **阶段五批次 4**：跳到第 `line` 行的第 `seg` 段视觉行。
+    ///
+    /// 折叠 + 软换行时，`translate_scroll` 用合成可见段表算出落点；不换行时
+    /// `seg` 恒为 0，与 [`ScrollRequest::ToLine`] 等价。把「行 + 段」放进请求
+    /// 而不是让调用方自己设 `top_seg`，是为了让滚动层仍然只有一个执行点。
+    ToPosition {
+        /// 缓冲行号（0 基）。
+        line: u64,
+        /// 行内段号（0 基，0 = 行首段）。
+        seg: u32,
+    },
     /// 跳到文件末尾（最后一行）。
     ToEnd,
 }
@@ -212,6 +223,7 @@ pub fn scroll(
             scroll_by_lines(current, ctx, step)
         }
         ScrollRequest::ToLine(line) => jump_to_line(current, ctx, line),
+        ScrollRequest::ToPosition { line, seg } => jump_to_position(current, ctx, line, seg),
         ScrollRequest::ToEnd => jump_to_end(current, ctx),
     }
 }
@@ -662,6 +674,7 @@ pub fn resolve_target(current: &Viewport, request: ScrollRequest, lines_per_whee
             apply_delta(current.top_line, i64::from(p) * current.page_step() as i64)
         }
         ScrollRequest::ToLine(line) => line,
+        ScrollRequest::ToPosition { line, .. } => line,
         // 末尾不是「一个行号」能表达的（它由索引或反向扫描决定），用饱和上界表示。
         ScrollRequest::ToEnd => u64::MAX,
     }

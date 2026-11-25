@@ -16,12 +16,13 @@
 
 **阶段一（只读浏览，R0–R8）、阶段二（编辑与高亮，P0–P9）、阶段三（项目与 Markdown，
 批次 0–4）与阶段四（编辑体验 + 可编程接口，批次 0–2 + 1.1a–d）都已交付并验收；
-阶段五批次 1（正则搜索 + 捕获组）、批次 2（多光标 / 列选择）与批次 3（软换行 × 折叠合成）也已交付。**
+阶段五批次 1（正则搜索 + 捕获组）、批次 2（多光标 / 列选择）、批次 3（软换行 × 折叠光标/命中合成）与批次 4（滚动 / refollow 合成）也已交付。**
 阶段四交付了 T3 根因修复、文档对齐、14+2 份语法定义、另存为换编码、实时重载、IME 定位、
 **软换行完整接线**与**可编程接口四项**（`--diff` / 全量替换预览 / 行区间读写 / 选区管道）。
 阶段五批次 1 交付了零依赖 RE2 子集（`Alt+E` / `--regex`）与 `$1` / `\u \l \U \L`；
 批次 2 交付了多光标 / 列选择（`Ctrl+Alt+↑↓` / `Ctrl+D` / `Ctrl+Shift+L` / `Alt+拖动`）；
-批次 3 交付了软换行 × 折叠的**可见段表合成**（光标上下 + 鼠标命中）。
+批次 3 交付了软换行 × 折叠的**可见段表合成**（光标上下 + 鼠标命中）；
+批次 4 把**滚轮 / Page 步长与 refollow** 也接到同一张表。
 完整的实测与偏差归因见
 [phase-1/RESULTS.md](research/phase-1/RESULTS.md)、
 [phase-2/RESULTS.md](research/phase-2/RESULTS.md)、
@@ -66,8 +67,8 @@
 - **自动换行**（`--wrap` / `Alt+Z`）：按**列**折行（CJK 2 列、Tab 制表位、不拆宽字符）；
   光标 / 选区 / 鼠标命中 / 当前行高亮 / 行号槽 / 滚动 / Up-Down / 高亮全部走**视觉行**映射；
    **关掉时逐字节等价**（与 1.1 之前完全相同）。`--wrap-probe` 无屏幕验收；
-   **与折叠同时开着时**，Up/Down/PageUp/Down/加光标/鼠标命中都走
-   `compose_visible_rows` 合成的**可见段表**（折叠跳过的行 + 折行续段一起算）；
+   **与折叠同时开着时**，Up/Down/PageUp/Down/加光标/鼠标命中/**滚轮与 Page 步长**
+   都走 `compose_visible_rows` 合成的**可见段表**；`refollow` 的可见性判断也读同一张表；
 - **多文档 + 标签栏**：`editor a.txt b.txt` 各占一个标签，`Ctrl+Tab` 切换、`Ctrl+W` 关闭，
   切标签不丢光标 / 选区 / 滚动位置；
 - **项目导航**：**文件树**（`Ctrl+B`，**启动读目录 0 次**）、**快速打开**
@@ -123,8 +124,8 @@
   列选择按**缓冲行 / 屏幕列**算，软换行开着时不按视觉段拆；额外光标只画光标条，
   不画当前行竖线；
 - **落盘模式**真正落盘（FR-1.7）：只做检测（> 2 GiB 显示 `[落盘模式]`）；
-- **软换行 × 折叠的滚动/跟随**：本批已合成**光标上下与鼠标命中**；滚轮 / Page
-  的步长与 `refollow` 的可见性仍走各自原有路径（两处待后续合成）；
+- **正文绘制的折叠视觉**：`Viewport.rows` 仍是连续缓冲行窗口；折叠的**绘制**隐藏
+  仍走原有路径（本批只合成光标、命中、滚轮/Page 步长与 refollow 的可见性）；
 - **预览 ↔ 正文双向同步**：只做单向，反向映射要读全文；
 - **自绘 UI 的像素验收**：标签栏/树/浮层/结果列表/大纲/预览/多光标 只到 `PDC_DEBUG_*` 的数据层。
 
@@ -197,8 +198,9 @@
 | 正则 `(a)\w+` 首结果（捕获组慢路径） | **244,047 µs** | ✅ |
 | 正则 `a.*@` 无命中全扫 | **599,685 µs**（读 2,146,435,072 B） | ✅ 必需字节预筛 |
 | 多光标 / 列选择 | 19 条新测试（18 条 shell + 1 条 conformance）：插入 / 删除 / 缩进 / 撤销单元 / 合并 / 全选 / 列选择 | ✅ |
-| 软换行 × 折叠 | 5 条新测试（2 visual + 2 app + 1 conformance）：可见段表 / 上下移动 / 点击命中 | ✅ |
-| 测试 | **1597 passed / 0 failed** | ✅ |
+| 软换行 × 折叠（光标/命中） | 5 条新测试（2 visual + 2 app + 1 conformance）：可见段表 / 上下移动 / 点击命中 | ✅ |
+| 软换行 × 折叠（滚动/refollow） | 1 条新 scroll 测试 + 扩展 app / conformance：`ToPosition` / 滚轮步长 / 跟随落点 | ✅ |
+| 测试 | **1598 passed / 0 failed** | ✅ |
 
 ### 已实现 vs 未实现
 
@@ -262,7 +264,7 @@
 | **HTML / XML 标签名着色** | ❌ **未实现** | 只着色属性字符串与注释；`<div>` 的 `div` 是默认色 |
 | **2 个变体回落纯文本** | ❌ **未实现（部分刻意）** | 落到 `DEF_PLAIN` 的 2 个：**Assembly** / **PlainText**。**Assembly 是有意的**：x86/ARM 的助记符不是关键字（`mov`/`ldr`/`xor` 有几百条且随指令集增长），用「标识符 → 关键字表」这条判据会得到一张枚举不完的表加大量错色，所以宁可不着色。另有 9 个**借用**别人的表：Scala / Groovy / Gradle → Java、Dart / Swift → TS、ObjC → C、Dockerfile → Shell、Jsonc → Json、Scss → Css。**批次 0.5 已补齐 14 份**：Haskell / Elixir / Erlang / Clojure / Nim / Julia / R / LaTeX / Fortran / Matlab / Ada / VimScript / Protobuf / GraphQL。**批次 0.6 补了 2 份**：**Log**（行首时间戳 + 级别词）/ **Csv**（引号字段） |
 | **Rust 块注释三层以上** | ⚠️ **已知偏差** | `Context` 只编码 2 层（为保 1 字节 O(1)），第三层会提前结束。真实代码里极少 |
-| **自动换行**（软换行） | ✅ **已实现（批次 1.1a–d）** | 折行层 `crates/text/src/wrap.rs` 按**列**切视觉行（CJK 2 列、Tab 制表位；不拆宽字符；5120 列上界仍生效）。`RenderedRow` 携带 `seg` / `seg_index` / `start_col` / `offset` 四个坐标字段；`caret::VisualRow` 是「缓冲行 ⇄ 视觉行」的唯一映射。**已接线**：光标矩形 / 鼠标命中 / 选区 / 当前行高亮 / 行号槽（续行不重复画号）/ 滚轮与 PageUp/Down（按视觉行）/ Up/Down（跨续行保**视觉列**）/ 高亮（按缓冲行扫一次，区间按字节切到各段）/ `Ctrl+End`。**开关**：`--wrap`（列宽 = 窗口正文列数）、`--wrap-columns N`（隐含启用）、运行时 `Alt+Z`。**关掉时逐字节等价**（一条缓冲行一段，与 1.1 之前完全相同）。`--wrap-probe` 无屏幕实测：100 行 ×127 列 @80 → **100 缓冲行 / 200 视觉行 / 折 100 次**，且断言每段铺满缓冲行、段号与 `start_col` 连续。**已知边界**：与折叠同时开着时，`caret_page_now` 用 `compose_visible_rows` 把折叠可见行按软换行展开成可见段表（Up/Down/PageUp/Down/加光标/点击按它）；**滚动步长与 `refollow` 的可见性**仍走各自原有路径（见「不能干什么」） |
+| **自动换行**（软换行） | ✅ **已实现（批次 1.1a–d）** | 折行层 `crates/text/src/wrap.rs` 按**列**切视觉行（CJK 2 列、Tab 制表位；不拆宽字符；5120 列上界仍生效）。`RenderedRow` 携带 `seg` / `seg_index` / `start_col` / `offset` 四个坐标字段；`caret::VisualRow` 是「缓冲行 ⇄ 视觉行」的唯一映射。**已接线**：光标矩形 / 鼠标命中 / 选区 / 当前行高亮 / 行号槽（续行不重复画号）/ 滚轮与 PageUp/Down（按视觉行）/ Up/Down（跨续行保**视觉列**）/ 高亮（按缓冲行扫一次，区间按字节切到各段）/ `Ctrl+End`。**开关**：`--wrap`（列宽 = 窗口正文列数）、`--wrap-columns N`（隐含启用）、运行时 `Alt+Z`。**关掉时逐字节等价**（一条缓冲行一段，与 1.1 之前完全相同）。`--wrap-probe` 无屏幕实测：100 行 ×127 列 @80 → **100 缓冲行 / 200 视觉行 / 折 100 次**，且断言每段铺满缓冲行、段号与 `start_col` 连续。**已知边界**：与折叠同时开着时，`caret_page_now` / `translate_scroll_composed` / `composed_follow_target` 共用 `compose_visible_rows` 的可见段表（上下移动、加光标、点击、滚轮/Page、refollow 都按它）；**正文绘制**仍用连续缓冲行窗口（见「不能干什么」） |
 | **IME 合成串渲染** | ✅ **已实现（批次 1.3）** | `WM_CHAR` 只收可打印字符（**不丢字符、不吞字符**，这条本来就成立）；本批次补上**候选框 / 合成串定位**：`paint` 每帧用 `AppState::caret_px` 算出「光标下一行」，经 `ImmSetCompositionWindow`（**客户区**坐标）与 `ImmSetCandidateWindow`（**屏幕**坐标，`ClientToScreen` 转一次）贴上去。定位算术（`composition_point` / `candidate_point`）是纯函数、7 条单测；光标不可见时不干预（交给系统）。**上屏的字符本来就对 —— 缺的只是位置**，所以没动输入路径 |
 | **多光标 / 列选择**（FR-2.3） | ✅ **已实现（阶段五批次 2）** | `Editor` 用「主光标 + `extras`」模型（`normalize_cursors` 排序 / 去重 / 合并重叠选区）。`Ctrl+Alt+↑/↓` 加同列光标、`Ctrl+D` 加下一处、`Ctrl+Shift+D` 跳过一处、`Ctrl+Shift+L` 选中所有出现（选区或词，whole-word，最多 1 万处）、`Ctrl+单击` 加光标、`Alt+拖动` 列选择（每行一个光标）。插入 / 退格 / Delete / 缩进 / 反缩进 / 复制剪切对全部光标生效；多光标删除先合并重叠区间、再从后往前，**一次按键一个撤销单元**。绘制走 `caret_pixel` 的同一条坐标链；状态栏显示 `· N 个光标` |
 | **正则搜索**（FR-3.3） | ✅ **已实现（阶段五批次 1）** | 零依赖 RE2 子集（`crates/core/src/regex.rs`，单遍无锚 Pike VM）：字面量 / `.` / 字符类 / `* + ? {n,m}`（含懒惰）/ `\|` / `(...)` / `^ $ \b \B \A \z` / `\d \w \s`；语法错误报**字节位置**。**不支持**反向引用 / 环视 / Unicode 属性类 / 非 ASCII 字符类；可匹配空串的模式被拒绝；单处匹配 ≤ **1 MiB**。开关：搜索条 `Alt+E`、命令行 `--regex`。1 GiB 首结果按模式 **15–216 ms**（`^abcdefghij` / `a.*z`）；无命中的 1 GiB 全扫约 **1.4 s**（`a.*@`，必需字节预筛后不再跑 VM） |
@@ -536,7 +538,8 @@ R3 的实测（保留作对照）：8 MiB 首屏布局 128 µs、1 GiB 150 µs �
 | [research/phase-4/RESULTS-phase-4.md](research/phase-4/RESULTS-phase-4.md) | **阶段四总汇编** — 三批 + T3 调查的交付总表、验收总表（T3 47,233–67,833 µs / `--diff` 峰值 2 MiB / 行区间读写 98,424 B 与 120 B）、偏差归因、15 条真 bug 与收尾时两个环境问题、下一阶段候选。**阶段四的数字以它为准** |
 | [research/phase-5/RESULTS-regex.md](research/phase-5/RESULTS-regex.md) | **阶段五批次 1 成果** — 正则搜索 + 捕获组：零依赖 RE2 子集（单遍无锚 Pike VM）、`Alt+E` / `--regex`、`$1` / `${n}` / `\u \l \U \L`、1 GiB 首结果 15–244 ms、无命中全扫 0.6 s。含支持的语法、7 条真 bug、如实边界与可复跑命令 |
 | [research/phase-5/RESULTS-multicursor.md](research/phase-5/RESULTS-multicursor.md) | **阶段五批次 2 成果** — 多光标 / 列选择：主光标 + `extras` 模型、排序/去重/合并、`Ctrl+Alt+↑↓` / `Ctrl+D` / `Ctrl+Shift+L`、`Alt+拖动` 列选择、多光标编辑一个撤销单元、绘制与状态栏。含 15 条 editor 测试、2 条 caret 测试、1 条键位测试、1 条 conformance 测试与如实边界 |
-| [research/phase-5/RESULTS-wrap-fold.md](research/phase-5/RESULTS-wrap-fold.md) | **阶段五批次 3 成果** — 软换行 × 折叠合成：`compose_visible_rows` 把折叠可见行按 `layout_line` 展开成可见段表；`caret_page_now` 上下移动、`hit_folded_wrap` 鼠标命中都读同一张表。含 2 条 visual 测试、2 条 app 测试、1 条 conformance 测试与「滚动/跟随仍未合成」的如实边界 |
+| [research/phase-5/RESULTS-wrap-fold.md](research/phase-5/RESULTS-wrap-fold.md) | **阶段五批次 3 成果** — 软换行 × 折叠合成：`compose_visible_rows` 把折叠可见行按 `layout_line` 展开成可见段表；`caret_page_now` 上下移动、`hit_folded_wrap` 鼠标命中都读同一张表。含 2 条 visual 测试、2 条 app 测试、1 条 conformance 测试；滚动/跟随由批次 4 接续 |
+| [research/phase-5/RESULTS-scroll-fold.md](research/phase-5/RESULTS-scroll-fold.md) | **阶段五批次 4 成果** — 滚动 / refollow 合成：`ScrollRequest::ToPosition` + `translate_scroll_composed` 把滚轮/Page 步长按可见段表算；`composed_follow_target` 让 refollow 用同一张表决定顶行/顶段。含 1 条 scroll 测试、扩展 app/conformance 与「正文绘制仍连续」的如实边界 |
 | [SPEC.md](SPEC.md) | **需求与设计说明书** — 需求、架构、数据模型、性能设计、实施计划（§11 / §13 已按阶段二–五实测修订，修订处标了「修订」） |
 | [CHANGELOG.md](CHANGELOG.md) | **变更记录** — R0–R9 / P0–P9 与阶段四、阶段五各批的完整变更，含「现在能干什么 / 不能干什么」一览 |
 | [GUI-DEV-MODE.md](research/gui-mode/GUI-DEV-MODE.md) | **GUI 开发模式调查报告** — 选型结论、本机启动实测、待验项、开工建议 |
@@ -701,7 +704,7 @@ NTFS 不会自动把 `SetEndOfFile` 的结果标成稀疏，必须先打 `FSCTL_
 | 二 | 编辑与高亮：修改缓冲 + 撤销 + 保存 + 三层搜索 | 3–4 周 |
 | 三（上） | **已完成**：开工包 + 多文档模型 + 文件树/快速打开 + 项目搜索 + Markdown 自绘预览 | 5–7 周 |
 | 四 | **已完成**：编辑体验（软换行 / 实时重载 / IME / 换编码）+ 可编程接口（`--diff` / 全量替换预览 / 行区间读写 / 选区管道）+ T3 修复 | 3–4 周 |
-| 五 | **进行中**：批次 1（正则搜索 + 捕获组）、批次 2（多光标 / 列选择）与批次 3（软换行 × 折叠合成）已完成；候选：主题导入、像素验收、滚动/跟随的合成 | — |
+| 五 | **进行中**：批次 1（正则搜索 + 捕获组）、批次 2（多光标 / 列选择）、批次 3（软换行 × 折叠光标/命中）与批次 4（滚动 / refollow 合成）已完成；候选：主题导入、像素验收、正文绘制的折叠视觉 | — |
 
 详见 [SPEC.md](SPEC.md#11-分阶段交付) 与 **阶段三计划**
 [research/phase-3/PLAN.md](research/phase-3/PLAN.md)（含已拍板决策、批次分解、

@@ -551,6 +551,8 @@ pub struct VisualRow {
     pub seg_start: u32,
     /// 段终点（不含）。
     pub seg_end: u32,
+    /// 段序号（同一缓冲行的第几段，0 起）。
+    pub seg_index: u32,
     /// 段起点在缓冲行内的屏幕列。
     pub start_col: u32,
     /// 这一段自己的屏幕列数。
@@ -569,6 +571,7 @@ impl VisualRow {
                     line: r.line_no,
                     seg_start: r.seg.start,
                     seg_end: r.seg.end,
+                    seg_index: r.seg_index,
                     start_col: r.start_col,
                     columns: r.line.columns,
                 })

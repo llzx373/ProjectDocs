@@ -52,7 +52,7 @@ pub fn compose_visible_rows(
         let segs = projectdocs_text::wrap_segments(&row.text, limit);
         // 与 `TextView` 同一条：`start_col` 是前面各段列数之和，Tab 在续行重算。
         let mut start_col = 0u32;
-        for seg in segs {
+        for (seg_index, seg) in segs.into_iter().enumerate() {
             let bytes = &row.text[seg.start as usize..seg.end as usize];
             let mut rendered = projectdocs_text::RenderedLine::default();
             projectdocs_text::layout_line(bytes, 0, limit.max(2), &mut rendered);
@@ -60,6 +60,7 @@ pub fn compose_visible_rows(
                 line,
                 seg_start: seg.start,
                 seg_end: seg.end,
+                seg_index: seg_index as u32,
                 start_col,
                 columns: rendered.columns,
             });

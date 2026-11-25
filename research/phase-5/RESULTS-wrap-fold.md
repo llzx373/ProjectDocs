@@ -3,6 +3,10 @@
 > **这份文档是成果。** 批次 1 见 [RESULTS-regex.md](RESULTS-regex.md)，批次 2 见
 > [RESULTS-multicursor.md](RESULTS-multicursor.md)。
 >
+> **后续（批次 4）**：滚动与 `refollow` 已合成，见
+> [RESULTS-scroll-fold.md](RESULTS-scroll-fold.md)；本文 §5 的「滚动/跟随仍未合成」
+> 边界已作废，只剩「正文绘制」仍是连续窗口。
+>
 > 基线：`d6acf9d`（批次 2 收尾）。终态：`cargo test --workspace` **1597 passed /
 > 0 failed**、`cargo build --release` 零警告。
 
@@ -88,6 +92,9 @@ workspace 从 **1592** 到 **1597**（+5）。
 ---
 
 ## 5. 如实边界
+
+> **批次 4 更新**：下表前两行（滚动步长 / `refollow` 可见性）已由批次 4 合成；
+> 现在只剩「正文绘制」仍是连续缓冲行窗口。
 
 | 项 | 现状 | 为什么 |
 |---|---|---|
