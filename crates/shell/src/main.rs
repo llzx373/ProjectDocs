@@ -35,6 +35,10 @@ use projectdocs_core::StartupTrace;
 mod app;
 mod args;
 mod caret;
+// **阶段四 1.1c**：视觉行映射 —— 「缓冲行里的字节/列」⇄「屏幕第几行」。软换行
+// 接进实时编辑器之后，光标 / 选区 / 点击 / 滚动都只能走这张表（单一换算点）。
+// 不换行时它退化成 `line - top_line`，于是 1.1 之前的逐字节等价仍然成立。
+mod visual;
 // **批次 2.3（PLAN §4 / FR-6.2）**：快速打开的**链式查询** —— `文件:行` / `@符号` / `#文本`。
 // 与 `quickopen` 同一个形状：纯逻辑、零 Win32。它的 IO 出口是 `chain::TextSource`
 // （**按需**读一个文件的前 N 字节），于是「启动没读任何文件内容」是一条能红的断言
@@ -372,6 +376,15 @@ fn main() -> ExitCode {
         }
     };
     trace.mark("args_parsed");
+
+    // **阶段四 1.1d**：`--wrap` / `--wrap-columns` 把偏好交给打开路径。
+    // `--wrap-columns` 隐含启用（探针与编辑器共用同一个取值）。
+    if parsed.wrap || parsed.wrap_columns.is_some() {
+        app::set_wrap_pref(match parsed.wrap_columns {
+            Some(n) => app::WrapPref::Fixed(n),
+            None => app::WrapPref::Auto,
+        });
+    }
 
     match &parsed.action {
         // **批次 3.2**：`--search-probe <目录>` —— 项目搜索的**首结果**实测。

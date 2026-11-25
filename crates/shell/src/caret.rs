@@ -37,6 +37,9 @@
 //! `core` 的定义（P3 有整套单测）。这里再写一份就是「同一件事有两个定义」。
 
 use projectdocs_text::width::{char_width, tab_advance};
+use projectdocs_text::RenderedRow;
+
+use crate::visual::Map;
 
 /// 一次「按行读」最多读多少字节。
 ///
@@ -171,6 +174,36 @@ impl Row {
         self.text.len() as u32
     }
 
+    /// **阶段四 1.1c**：段内屏幕列 → 行内字节偏移，用于**视觉行上下移动**。
+    ///
+    /// 与 [`offset_at_column`](Self::offset_at_column) 的差别只有**取整方向**：
+    /// 那个是鼠标命中（落在字右半边就取字后），这个要求「列 → 字节 → 列」是
+    /// 恒等的（否则连按 ↓ 光标会一格一格向右漂）。所以这里取**第一个起始列
+    /// ≥ `col` 的字符起点**；列落在宽字符中间时取那个字符的起点。
+    pub fn rel_at_column_in(&self, from: u32, to: u32, col: u32) -> u32 {
+        let a = from.min(self.text_len());
+        let b = to.min(self.text_len()).max(a);
+        let mut screen = 0u32;
+        for (off, ch) in chars_with_offsets(&self.text) {
+            let o = off as u32;
+            if o < a {
+                continue;
+            }
+            if o >= b {
+                break;
+            }
+            let adv = advance_of(ch, screen);
+            if adv == 0 {
+                continue;
+            }
+            if screen + adv > col {
+                return o;
+            }
+            screen += adv;
+        }
+        b
+    }
+
     /// 行内字节偏移 → 逻辑列（上下移动保列用的那个）。
     pub fn target_of_rel(&self, rel: u32) -> u32 {
         let mut t = 0u32;
@@ -199,6 +232,63 @@ impl Row {
     #[cfg(test)]
     pub fn column_of_target(&self, target: u32) -> u32 {
         self.column_of_rel(self.rel_of_target(target))
+    }
+
+    /// **阶段四 1.1c**：`text[from..to]` 这一段排出来占多少屏幕列。
+    ///
+    /// Tab 从**这一段的第 0 列**重算制表位 —— 与 `TextView` 把续行按
+    /// `layout_line(seg, 0, …)` 排版完全一致。若改用 [`column_of_rel`](Self::column_of_rel)
+    /// 的整行列号，续行里 Tab 之后的字会与光标错开 1–3 列。
+    pub fn column_in(&self, from: u32, to: u32) -> u32 {
+        let a = from.min(self.text_len());
+        let b = to.min(self.text_len()).max(a);
+        let mut col = 0u32;
+        for (off, ch) in chars_with_offsets(&self.text) {
+            let o = off as u32;
+            if o < a {
+                continue;
+            }
+            // `to` 落在多字节字符中间时不把那个字符算进来（否则会把半个汉字
+            // 解成替换字符，多出 1 列 —— 光标比字偏一格）。
+            if o >= b {
+                break;
+            }
+            col += advance_of(ch, col);
+        }
+        col
+    }
+
+    /// **阶段四 1.1c**：段内屏幕列 → 行内字节偏移（`[from, to)` 这一段）。
+    ///
+    /// 与 [`offset_at_column`](Self::offset_at_column) 同一条「宽字符落在哪一半」
+    /// 规则，只是把坐标系换成段内（Tab 也从段首重算）。
+    pub fn offset_in(&self, from: u32, to: u32, col: u32) -> u32 {
+        let a = from.min(self.text_len());
+        let b = to.min(self.text_len()).max(a);
+        let mut screen = 0u32;
+        for (off, ch) in chars_with_offsets(&self.text) {
+            let o = off as u32;
+            if o < a {
+                continue;
+            }
+            if o >= b {
+                break;
+            }
+            let adv = advance_of(ch, screen);
+            if adv == 0 {
+                continue;
+            }
+            let next = screen + adv;
+            if col < next {
+                return if col < screen + adv / 2 {
+                    o
+                } else {
+                    o + ch.len_utf8() as u32
+                };
+            }
+            screen = next;
+        }
+        b
     }
 
     /// 行内容的字节长度。
@@ -422,6 +512,46 @@ pub enum Page {
     /// 这一屏的可见缓冲行（升序、互不相同）。`Vec` 按屏长（几十项），
     /// 所以它是调用方每屏摊一次、`move_caret` 只读它。
     Visible(Vec<u64>),
+    /// **阶段四 1.1c**：这一屏的**视觉行**表（软换行开着、且没有折叠）。
+    ///
+    /// 上下移动的语义变成「相邻视觉行」：从一条长行的第 0 段按 ↓ 会落到第 1 段，
+    /// 而不是直接跳到下一缓冲行。保的是**段内屏幕列**（不是逻辑字符列）。
+    Visual(Vec<VisualRow>),
+}
+
+/// 一屏里的一个视觉行（`caret` 需要的最小信息）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VisualRow {
+    /// 缓冲行号。
+    pub line: u64,
+    /// 段在缓冲行内的字节区间。
+    pub seg_start: u32,
+    /// 段终点（不含）。
+    pub seg_end: u32,
+    /// 段起点在缓冲行内的屏幕列。
+    pub start_col: u32,
+    /// 这一段自己的屏幕列数。
+    pub columns: u32,
+}
+
+impl VisualRow {
+    /// 从 `TextView` 的排版结果建表；**没有续行时返回 `None`**（保持旧路径）。
+    pub fn rows_from(rows: &[RenderedRow]) -> Option<Vec<VisualRow>> {
+        if !rows.iter().any(|r| r.seg_index > 0) {
+            return None;
+        }
+        Some(
+            rows.iter()
+                .map(|r| VisualRow {
+                    line: r.line_no,
+                    seg_start: r.seg.start,
+                    seg_end: r.seg.end,
+                    start_col: r.start_col,
+                    columns: r.line.columns,
+                })
+                .collect(),
+        )
+    }
 }
 
 impl Page {
@@ -476,8 +606,18 @@ pub fn move_caret(
     let rel = head.saturating_sub(row.start.unwrap_or(head)) as u32;
 
     // 上下移动的第一件事：确定「保列」的目标列。已有 `goal` 就沿用（连续上下移动），
-    // 否则取当前行的逻辑列（第一次上下移动）。
-    let goal = c.goal.unwrap_or_else(|| row.target_of_rel(rel));
+    // 否则取当前行的列（第一次上下移动）。
+    //
+    // **1.1c**：`Page::Visual` 下保的是**段内屏幕列**（视觉 x），不是逻辑字符列 ——
+    // 续行的 Tab 会重算制表位，用逻辑列会让光标在折行边界处左右漂。
+    let visual_goal = match page {
+        Page::Visual(rows) => visual_goal_of(rows, &row, line, rel),
+        _ => None,
+    };
+    let goal = match (page, visual_goal) {
+        (Page::Visual(_), Some(g)) => c.goal.unwrap_or(g),
+        _ => c.goal.unwrap_or_else(|| row.target_of_rel(rel)),
+    };
     let vertical = matches!(
         motion,
         Motion::LineUp | Motion::LineDown | Motion::PageUp | Motion::PageDown
@@ -492,7 +632,7 @@ pub fn move_caret(
         Motion::WordRight => write_head(c, word_right(src, &row, head, line, total), select),
         Motion::LineUp | Motion::LineDown => {
             let delta: i64 = if motion == Motion::LineUp { -1 } else { 1 };
-            let target = match offset_in_adjacent_line(src, line, delta, goal, page) {
+            let target = match vertical_target(src, line, rel, delta, goal, page) {
                 Some(off) => off,
                 None => {
                     // 已在第一行/最后一行：退化成「到行首/行尾」（与主流编辑器一致）。
@@ -508,7 +648,7 @@ pub fn move_caret(
         Motion::PageUp | Motion::PageDown => {
             // 独立调用（没经 `motion_sequence`）：按一行处理，**不假装知道一屏几行**。
             let delta: i64 = if motion == Motion::PageUp { -1 } else { 1 };
-            let target = offset_in_adjacent_line(src, line, delta, goal, page)
+            let target = vertical_target(src, line, rel, delta, goal, page)
                 .unwrap_or(row.end_of_text().min(len));
             write_head(c, target, select)
         }
@@ -564,7 +704,9 @@ fn offset_in_adjacent_line(
                 l
             }
         }
-        Page::Contiguous => {
+        // `Visual` 是软换行的入口；能走到这里说明「光标不在视觉行表里」——
+        // 退回按缓冲行移动（不假装能定位到段）。
+        Page::Contiguous | Page::Visual(_) => {
             if delta < 0 {
                 // `delta` 是 −1（`LineUp`）；`unsigned_abs` 把它变成 1。
                 line.checked_sub(delta.unsigned_abs())?
@@ -580,6 +722,54 @@ fn offset_in_adjacent_line(
     let row = src.row_at(target_line);
     let start = row.start?;
     Some(start + u64::from(row.rel_of_target(goal)))
+}
+
+/// 当前光标落在视觉行表的第几行（`None` = 不在表里）。
+fn visual_position_of(rows: &[VisualRow], line: u64, rel: u32) -> Option<usize> {
+    let mut last = None;
+    for (i, r) in rows.iter().enumerate() {
+        if r.line != line {
+            continue;
+        }
+        last = Some(i);
+        // 段边界属于下一段（与 `visual::Map::row_of` 同一条规则）。
+        if rel < r.seg_end {
+            return Some(i);
+        }
+    }
+    last
+}
+
+/// 段内屏幕列（视觉 x）：`[seg_start, rel)` 排出来的列数。
+fn visual_goal_of(rows: &[VisualRow], row: &Row, line: u64, rel: u32) -> Option<u32> {
+    let i = visual_position_of(rows, line, rel)?;
+    Some(row.column_in(rows[i].seg_start, rel))
+}
+
+/// 上下移动的目标（视觉行版优先，表里找不到时退回缓冲行）。
+fn vertical_target(
+    src: &mut dyn TextSource,
+    line: u64,
+    rel: u32,
+    delta: i64,
+    goal: u32,
+    page: &Page,
+) -> Option<u64> {
+    if let Page::Visual(rows) = page {
+        if let Some(i) = visual_position_of(rows, line, rel) {
+            let target = i as i64 + delta;
+            if target < 0 || target as usize >= rows.len() {
+                // 表尾之外：调用方按「到行首/行尾」处理，不猜。
+                return None;
+            }
+            let t = &rows[target as usize];
+            let trow = src.row_at(t.line);
+            let start = trow.start?;
+            let r = trow.rel_at_column_in(t.seg_start, t.seg_end, goal);
+            return Some(start + u64::from(r));
+        }
+    }
+    offset_in_adjacent_line(src, line, delta, goal, page)
 }
 
 /// 在一屏的可见行表里找 `line` 的相邻项。
@@ -875,10 +1065,28 @@ pub fn hit_test(
     let line = grid.line_at_y(y, line_height);
     let col = grid.column_at_x(x, char_width);
     let row = src.row_at(line);
-    let Some(start) = row.start else {
+    let Some(_start) = row.start else {
         return Caret::at(0);
     };
     let rel = row.offset_at_column(col);
+    caret_at_line_rel(src, line, rel, granularity)
+}
+
+/// **阶段四 1.1c**：`(行, 行内字节)` → 光标，并按 `granularity` 扩成词/行。
+///
+/// 旧 [`hit_test`] 与新 [`hit_test_in`] 共用这一段 —— 像素 → 字节只有一处实现，
+/// 两种网格（缓冲行 / 视觉行）只在「怎么找到那一行、那一列」上不同。
+fn caret_at_line_rel(
+    src: &mut dyn TextSource,
+    line: u64,
+    rel: u32,
+    granularity: Granularity,
+) -> Caret {
+    let row = src.row_at(line);
+    let Some(start) = row.start else {
+        return Caret::at(0);
+    };
+    let rel = rel.min(row.text_len());
     match granularity {
         Granularity::Char => Caret::at(start + u64::from(rel)),
         Granularity::Word => {
@@ -958,6 +1166,75 @@ pub fn caret_rect(
     ))
 }
 
+/// **阶段四 1.1c**：鼠标命中（视觉行版）。`rows` 是 `Viewport::rows`。
+///
+/// 与 [`hit_test`] 的区别只有前半段：屏幕 y → 视觉行 → `(缓冲行, 段内列)`。
+/// 「列 → 字节 → 词/行扩展」仍然走 [`caret_at_line_rel`] 那一条实现。
+pub fn hit_test_in(
+    src: &mut dyn TextSource,
+    rows: &[RenderedRow],
+    x: i32,
+    y: i32,
+    char_width: i32,
+    line_height: i32,
+    granularity: Granularity,
+    page_rows: usize,
+) -> Caret {
+    let map = Map::new(rows);
+    let Some(row) = map.row_at_y(y, line_height, page_rows) else {
+        return Caret::at(0);
+    };
+    let Some(r) = map.at(row) else {
+        return Caret::at(0);
+    };
+    let cw = char_width.max(1);
+    let col_in = ((x.max(0) / cw) as u32).min(r.line.columns);
+    let src_row = src.row_at(r.line_no);
+    let Some(_start) = src_row.start else {
+        return Caret::at(0);
+    };
+    let rel = src_row.offset_in(r.seg.start, r.seg.end, col_in);
+    caret_at_line_rel(src, r.line_no, rel, granularity)
+}
+
+/// **阶段四 1.1c**：光标矩形（视觉行版）。
+///
+/// `rows` 来自 `Viewport::rows`。`page_rows` 之外的余量行不画光标（返回 `None`）——
+/// 与 [`Grid::row_in_view`] 的「只认一屏」同一条纪律。
+#[allow(clippy::type_complexity)]
+pub fn caret_rect_in(
+    src: &mut dyn TextSource,
+    rows: &[RenderedRow],
+    offset: u64,
+    char_width: i32,
+    line_height: i32,
+    page_rows: usize,
+    columns: u32,
+) -> Option<(i32, i32, i32, i32)> {
+    let map = Map::new(rows);
+    let line = src.line_of(offset)?;
+    let row = src.row_at(line);
+    let start = row.start?;
+    let rel = offset.saturating_sub(start) as u32;
+    let visual = map.row_of(line, rel)?;
+    if visual >= page_rows.max(1) {
+        return None;
+    }
+    let r = map.at(visual)?;
+    // 段内列：Tab 从这一段的第 0 列重算，与屏幕上的字形位置同一个口径。
+    let col = row
+        .column_in(r.seg.start, rel)
+        .min(columns.max(1));
+    let lh = line_height.max(1);
+    let cw = char_width.max(1);
+    Some((
+        (col as i32).saturating_mul(cw),
+        (visual as i32).saturating_mul(lh),
+        (cw / 4).max(2),
+        lh,
+    ))
+}
+
 /// 选区在视口里占的每一行：`(相对行号, 起屏幕列, 止屏幕列)`。
 ///
 /// 只返回**可见**的行，所以一条 5 万行的选区也只产出一屏矩形。
@@ -1005,6 +1282,75 @@ pub fn selection_rows(
             x0.min(grid.columns),
             x1.min(grid.columns),
         ));
+    }
+    out
+}
+
+/// **阶段四 1.1c**：选区在视口里占的每一**视觉行**（软换行版）。
+///
+/// 一条被折成 N 段的缓冲行会产出至多 N 个矩形；每段只画与选区相交的那一截，
+/// 且屏幕列按**段内**列算（Tab 从段首重算，与光标同一个口径）。
+pub fn selection_rows_in(
+    src: &mut dyn TextSource,
+    rows: &[RenderedRow],
+    start: u64,
+    end: u64,
+    page_rows: usize,
+    columns: u32,
+) -> Vec<(u32, u32, u32)> {
+    let mut out = Vec::new();
+    if start >= end {
+        return out;
+    }
+    let map = Map::new(rows);
+    let (Some(first), Some(last)) = (src.line_of(start), src.line_of(end)) else {
+        return out;
+    };
+    // 选区终点恰在某个行首时，那一行**不**高亮（语义是「选到上一行末尾」）。
+    let last = match src.line_start(last) {
+        Some(s) if s == end && last > first => last - 1,
+        _ => last,
+    };
+    for line in first..=last {
+        let Some((vf, vl)) = map.line_rows(line) else {
+            continue;
+        };
+        let row = src.row_at(line);
+        let Some(rs) = row.start else {
+            continue;
+        };
+        let a = start.saturating_sub(rs) as u32;
+        let b = end.min(row.end_after_eol()).saturating_sub(rs) as u32;
+        for visual in vf..=vl {
+            if visual >= page_rows.max(1) {
+                break;
+            }
+            let Some(r) = map.at(visual) else {
+                break;
+            };
+            let (seg_start, seg_end) = (r.seg.start, r.seg.end);
+            let empty_row = seg_start == seg_end;
+            if empty_row {
+                // 空行：选区覆盖到它时画一条 1 px 的窄条（与旧路径一致）。
+                if a > seg_start || b < seg_start {
+                    continue;
+                }
+            } else if b <= seg_start || a >= seg_end {
+                continue;
+            }
+            let lo = a.max(seg_start).min(seg_end);
+            let hi = b.min(seg_end).max(seg_start);
+            let mut x0 = row.column_in(seg_start, lo);
+            let mut x1 = row.column_in(seg_start, hi);
+            if x0 > x1 {
+                std::mem::swap(&mut x0, &mut x1);
+            }
+            out.push((
+                visual as u32,
+                x0.min(columns.max(1)),
+                x1.min(columns.max(1)),
+            ));
+        }
     }
     out
 }

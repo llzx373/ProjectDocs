@@ -77,6 +77,12 @@ pub struct RenderedRow {
     /// 前面各段重新排一遍。Tab 在续行会重算制表位，所以这个值是**折行后**的
     /// 真实列，不是整行排版时的列。
     pub start_col: u32,
+    /// 本视觉行在**文档**里的起始字节偏移（= 行首 + `seg.start`）。
+    ///
+    /// 滚动到「某条长行的中间段」时用它直接重排：`行首 = offset − seg.start`，
+    /// 不必再查一次 `offset_of_line`（无索引时那一步是估算，会让落点漂）。
+    /// 非 UTF-8 解码路径的字节偏移与原文件不对应，那里填 0（滚动退回按行查偏移）。
+    pub offset: u64,
 }
 
 /// 首屏视图。
@@ -209,6 +215,18 @@ impl TextView {
     /// 当前设定的顶段号（诊断 / 视口回写用）。
     pub fn top_segment(&self) -> u32 {
         self.top_segment
+    }
+
+    /// **1.1c**：实际排出来的第一行是哪一段。
+    ///
+    /// 与 [`top_segment`](Self::top_segment) 的区别只在防守情形：设定的段号超出
+    /// 这一行实际段数时，排版会落到下一缓冲行 —— 视口必须跟着落点走，不能停在
+    /// 一个不存在的段号上。
+    pub fn top_segment_effective(&self) -> u32 {
+        self.rows
+            .first()
+            .map(|r| r.seg_index)
+            .unwrap_or(self.top_segment)
     }
 
     /// 是否什么都没排（空文件 / 打开失败）。
@@ -445,7 +463,15 @@ impl TextView {
             } else {
                 0
             };
-            self.push_buffer_line(slice, buffer_line, want, max_cols, &mut row_buf, skip_seg);
+            self.push_buffer_line(
+                slice,
+                buffer_line,
+                off,
+                want,
+                max_cols,
+                &mut row_buf,
+                skip_seg,
+            );
             buffer_line += 1;
         });
         // **1.1b**：`top_segment` 若把顶行整段跳过了（防御：段号来自上一帧，内容
@@ -496,6 +522,7 @@ impl TextView {
         &mut self,
         slice: &[u8],
         line_no: u64,
+        line_offset: u64,
         want: usize,
         max_cols: u32,
         row_buf: &mut RenderedLine,
@@ -540,6 +567,7 @@ impl TextView {
                     seg,
                     seg_index,
                     start_col,
+                    offset: line_offset.saturating_add(u64::from(seg.start)),
                 });
             }
             start_col = start_col.saturating_add(row_buf.columns);
@@ -587,7 +615,7 @@ impl TextView {
             } else {
                 0
             };
-            self.push_buffer_line(slice, buffer_line, want, max_cols, &mut row_buf, skip_seg);
+            self.push_buffer_line(slice, buffer_line, 0, want, max_cols, &mut row_buf, skip_seg);
             buffer_line += 1;
         });
         if !drop_first && self.top_segment > 0 {

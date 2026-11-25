@@ -86,33 +86,62 @@ pub fn highlight_rows(
         return out;
     };
 
-    // 每一行的 (起始, 长度) —— 窗口内的行。**与 `TextView::layout_from`
+    // 窗口内每一条**缓冲行**的 (起始, 长度)。**与 `TextView::layout_from`
     // 用同一个切分器**，所以「第 i 行」在两处是同一行。
-    let mut line_ranges: Vec<(u32, u32)> = Vec::with_capacity(rows.len());
+    let mut line_ranges: Vec<(u32, u32)> = Vec::new();
     projectdocs_text::for_each_line(&bytes, 0, |off, len, _eol| {
-        if line_ranges.len() < rows.len() {
-            line_ranges.push((off as u32, len));
-        }
+        line_ranges.push((off as u32, len));
     });
-    while line_ranges.len() < rows.len() {
-        // 窗口比视口短（文件尾 / 窗口正好切在半行）：缺的行给空切片。
-        line_ranges.push((bytes.len() as u32, 0));
+
+    // ── ① b：按**缓冲行**分组（软换行时一条缓冲行可能是多个 `RenderedRow`）──
+    //
+    // # 为什么必须分组扫
+    //
+    // `Engine` 的状态机是「一行推进一次」。若把同一缓冲行的两段当成两条输入，
+    // 块注释 / 三引号 / Markdown 围栏的状态会被推进两次 —— 屏幕上第二段以后
+    // 的颜色会整体错位。所以：每组只建一个 `LineIn`（整行字节），扫完再把
+    // 颜色区间切回各段。
+    let mut groups: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0usize;
+    while i < rows.len() {
+        let start = i;
+        let line = rows[i].line_no;
+        while i < rows.len() && rows[i].line_no == line {
+            i += 1;
+        }
+        groups.push((start, i));
     }
 
-    let inputs: Vec<LineIn<'_>> = rows
-        .iter()
-        .zip(line_ranges.iter())
-        .map(|(r, &(off, len))| {
-            let a = (off as usize).min(bytes.len());
-            let b = (a + len as usize).min(bytes.len());
-            LineIn {
-                line_no: r.line_no,
-                bytes: &bytes[a..b],
-                unit_count: r.line.unit_count() as u16,
-                is_long: r.line.is_long,
-            }
-        })
-        .collect();
+    let mut inputs: Vec<LineIn<'_>> = Vec::with_capacity(groups.len());
+    for (g, &(start, end)) in groups.iter().enumerate() {
+        let (off, len) = line_ranges
+            .get(g)
+            .copied()
+            .unwrap_or((bytes.len() as u32, 0));
+        let a = (off as usize).min(bytes.len());
+        let b = (a + len as usize).min(bytes.len());
+        let line_bytes = &bytes[a..b];
+        // 单行（不换行 / 这一行没有折）：保持原来的口径，逐字节等价。
+        // 多段：`unit_count` 取**整行**排版的码元数，引擎的区间才是整行坐标。
+        let unit_count = if end - start == 1 {
+            rows[start].line.unit_count() as u16
+        } else {
+            let mut whole = projectdocs_text::RenderedLine::default();
+            projectdocs_text::layout::layout_line(
+                line_bytes,
+                0,
+                projectdocs_text::DEFAULT_MAX_COLUMNS,
+                &mut whole,
+            );
+            whole.unit_count().min(u16::MAX as u32) as u16
+        };
+        inputs.push(LineIn {
+            line_no: rows[start].line_no,
+            bytes: line_bytes,
+            unit_count,
+            is_long: rows[start..end].iter().any(|r| r.line.is_long),
+        });
+    }
 
     // ── ② 回扫缓冲（只有真的需要时才读）───────────────────────────────
     //
@@ -132,16 +161,105 @@ pub fn highlight_rows(
         b.get(line)
     };
 
-    // ── ③ 跑引擎 ─────────────────────────────────────────────────────
+    // ── ③ 跑引擎，并把整行的区间切回各段 ─────────────────────────────
     let outs = engine.highlight_screen(first_line, &inputs, read);
-    out.coloured_rows = outs.iter().filter(|o| o.coloured()).count();
-    out.spans = outs.into_iter().map(|o| o.spans).collect();
+    out.spans = Vec::with_capacity(rows.len());
+    for (g, &(start, end)) in groups.iter().enumerate() {
+        let Some(line_out) = outs.get(g) else {
+            for _ in start..end {
+                out.spans.push(Spans::new());
+            }
+            continue;
+        };
+        if end - start == 1 {
+            out.spans.push(line_out.spans.clone());
+            continue;
+        }
+        // 整行的码元 → 字节映射（引擎的区间是整行码元坐标）。
+        let mut whole_starts = Vec::new();
+        let whole_units = inputs[g].unit_count;
+        let whole_ok = projectdocs_highlight::attach::unit_starts(
+            inputs[g].bytes,
+            whole_units,
+            &mut whole_starts,
+        )
+        .is_some();
+        for r in start..end {
+            out.spans.push(slice_spans_for_segment(
+                &rows[r],
+                &inputs[g].bytes,
+                &line_out.spans,
+                &whole_starts,
+                whole_ok,
+            ));
+        }
+    }
+    out.coloured_rows = out.spans.iter().filter(|s| !s.is_empty()).count();
     // 行数必须与视口一致：调用方按下标取，越界会把颜色画到别的行上。
     while out.spans.len() < rows.len() {
         out.spans.push(Spans::new());
     }
     out.spans.truncate(rows.len());
     out.us = t0.elapsed().as_micros() as u64;
+    out
+}
+
+/// 把「整行码元坐标」的颜色区间切到**一个视觉行段**上。
+///
+/// # 为什么走字节而不是直接按码元数拼
+///
+/// 续行的 Tab 制表位从段首重算（`wrap` 的纪律），于是同一个字符在「整行排版」
+/// 与「段排版」里的码元下标可能不同（`abcde\tX`：Tab 补 3 格 vs 4 格）。
+/// 用字节做中间量就能精确定位到同一个字符：整行区间 → 字节 → 段内码元。
+fn slice_spans_for_segment(
+    row: &RenderedRow,
+    line_bytes: &[u8],
+    whole: &Spans,
+    whole_starts: &[u32],
+    whole_ok: bool,
+) -> Spans {
+    let mut out = Spans::new();
+    if !whole_ok || whole.is_empty() {
+        return out;
+    }
+    let a = (row.seg.start as usize).min(line_bytes.len());
+    let b = (row.seg.end as usize).min(line_bytes.len()).max(a);
+    let seg_bytes = &line_bytes[a..b];
+    let mut seg_starts = Vec::new();
+    if projectdocs_highlight::attach::unit_starts(
+        seg_bytes,
+        row.line.unit_count() as u16,
+        &mut seg_starts,
+    )
+    .is_none()
+    {
+        return out;
+    }
+    for run in whole.as_slice() {
+        let Some(&rb0) = whole_starts.get(run.start as usize) else {
+            continue;
+        };
+        let Some(&rb1) = whole_starts.get(run.end as usize) else {
+            continue;
+        };
+        // 整行字节坐标 → 段内字节坐标。
+        let lo = rb0.max(row.seg.start);
+        let hi = rb1.min(row.seg.end);
+        if hi <= lo {
+            continue;
+        }
+        let lo = (lo - row.seg.start) as u32;
+        let hi = (hi - row.seg.start) as u32;
+        let s0 = seg_starts.partition_point(|&x| x < lo);
+        let s1 = seg_starts.partition_point(|&x| x < hi);
+        if s1 > s0 {
+            out.push(projectdocs_highlight::Run {
+                start: s0.min(u16::MAX as usize) as u16,
+                end: s1.min(u16::MAX as usize) as u16,
+                style: run.style,
+            });
+        }
+    }
     out
 }
 
@@ -294,6 +412,77 @@ mod tests {
         let mut engine = Engine::new(Lang::Rust, Tier::Full);
         let out = highlight_rows(&mut doc, &mut engine, &rows, 0);
         assert_eq!(out.spans.len(), rows.len());
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// 造一个**折过行**的屏（与 `TextView` 生产路径同一个排版器）。
+    fn wrapped_screen(
+        text: &str,
+        columns: u32,
+    ) -> (std::path::PathBuf, Document, Vec<RenderedRow>) {
+        let dir = projectdocs_testutil::process_dir("shell/highlight");
+        let path = dir.join(format!(
+            "wrap-{}-{}.rs",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::write(&path, text).unwrap();
+        let mut doc = Document::open(&path).unwrap();
+        let mut view = projectdocs_text::TextView::new();
+        view.set_wrap(Some(columns));
+        view.load_first_screen(&mut doc, 40, columns).unwrap();
+        (path, doc, view.rows().to_vec())
+    }
+
+    #[test]
+    fn a_wrapped_line_gets_the_same_colours_on_every_segment() {
+        let text = "fn main() { let x = 1; }\n";
+        let (path, mut doc, rows) = wrapped_screen(text, 10);
+        assert!(rows.len() >= 3, "这一行必须真的折了几段（实际 {}）", rows.len());
+        let mut engine = Engine::new(Lang::Rust, Tier::Full);
+        let out = highlight_rows(&mut doc, &mut engine, &rows, 0);
+        assert_eq!(out.spans.len(), rows.len(), "每个视觉行一份区间");
+        // 第一段以 `fn` 开头：关键字在码元 0..2。
+        assert_eq!(out.spans[0].style_at(0), projectdocs_highlight::Style::Keyword);
+        // 找到含 `let` 的那一段（字节 12..15）。分组扫描之后它必须仍有颜色。
+        let row = rows
+            .iter()
+            .position(|r| r.seg.start <= 12 && 12 < r.seg.end)
+            .expect("`let` 落在某一视觉行里");
+        let rel = 12 - rows[row].seg.start;
+        assert_eq!(
+            out.spans[row].style_at(rel as u16),
+            projectdocs_highlight::Style::Keyword,
+            "`let` 在其所在段的第 {rel} 个码元上必须还是关键字"
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_segment_after_a_restarted_tab_gets_its_colours_rebased() {
+        // `abcde\t// comment`：整行排版里 Tab 补 3 格，续行（段首）补 4 格。
+        // 颜色区间若按码元数直接拼接，`//` 会错开 1 格；按字节切才对。
+        let text = "abcde\t// comment\n";
+        let (path, mut doc, rows) = wrapped_screen(text, 5);
+        assert_eq!(rows.len(), 4, "abcde / Tab+/ / / com / ment → 四段");
+        assert_eq!(rows[1].seg.start, 5, "第二段从 Tab 开始");
+        let mut engine = Engine::new(Lang::Rust, Tier::Full);
+        let out = highlight_rows(&mut doc, &mut engine, &rows, 0);
+        assert_eq!(out.spans.len(), 4);
+        // 第二段：4 个 Tab 空格码元 + 第一个 `/`。注释从码元 4 开始。
+        assert_eq!(
+            out.spans[1].style_at(0),
+            projectdocs_highlight::Style::Default,
+            "Tab 展开的空格不是注释"
+        );
+        assert_eq!(
+            out.spans[1].style_at(4),
+            projectdocs_highlight::Style::Comment,
+            "`//` 在续行第 4 个码元（这里错 1 格就会被抓到）"
+        );
         let _ = std::fs::remove_file(path);
     }
 

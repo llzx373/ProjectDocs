@@ -69,6 +69,58 @@ use crate::open;
 use crate::view::{self, Frame, FrameStats};
 use projectdocs_text::TextView;
 
+// ── 阶段四 1.1d：软换行的会话偏好 ─────────────────────────────────────────
+//
+// 为什么是进程级（而不是塞进 `ParsedArgs` 一路传进 `open_file_indexed`）：
+// 打开路径有 15 个调用点（含基准与单测），为「一个显示偏好」改所有签名会让
+// 真正的参数（路径 / 只读 / 档位）淹没在噪声里。偏好只在 `main` 解析后设一次，
+// 运行时由 `Alt+Z` 改；新开的文件自动跟随。
+//
+// `AtomicI32` 而不是 `OnceLock`：运行时开关必须能改。编码见 `WrapPref`。
+
+/// 软换行的会话偏好。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WrapPref {
+    /// 不换行（缺省）。
+    Off,
+    /// 换行，列宽 = 打开时窗口的正文列数。
+    Auto,
+    /// 换行，列宽固定为 `N`（`--wrap-columns`）。
+    Fixed(u32),
+}
+
+static WRAP_PREF: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// 设一次偏好（`main` 在解析参数之后、运行时开关）。
+pub fn set_wrap_pref(pref: WrapPref) {
+    use std::sync::atomic::Ordering;
+    let code = match pref {
+        WrapPref::Off => 0,
+        WrapPref::Auto => -1,
+        WrapPref::Fixed(n) => n.clamp(1, i32::MAX as u32) as i32,
+    };
+    WRAP_PREF.store(code, Ordering::Relaxed);
+}
+
+/// 读当前偏好。
+pub fn wrap_pref() -> WrapPref {
+    use std::sync::atomic::Ordering;
+    match WRAP_PREF.load(Ordering::Relaxed) {
+        0 => WrapPref::Off,
+        -1 => WrapPref::Auto,
+        n if n > 0 => WrapPref::Fixed(n as u32),
+        // 极小值不该出现；出现时当作关闭（不 panic）。
+        _ => WrapPref::Off,
+    }
+}
+
+/// 这个窗口的正文列数（与 `refollow` / `WM_SIZE` 同一公式）。
+fn columns_for_window(hwnd: HWND) -> u32 {
+    let (w, _) = client_size(hwnd);
+    let (char_w, _, _) = metrics(hwnd);
+    ((w - 100).max(0) / char_w.max(1)) as u32
+}
+
 // ── trace 标记名 ───────────────────────────────────────────────────────────
 //
 // 跨工具契约：`--startuptime` 的报告与 `benches/startup` 都按这些名字取值。
@@ -260,15 +312,15 @@ pub fn open_file_indexed(
     if let Some(c) = &conformance {
         view.set_encoding(c.encoding);
     }
-    // **阶段四 1.1（软换行）**：**不**在这里启用换行。
-    //
-    // 折行层（`crates/text/src/wrap.rs`）与 `TextView::set_wrap` 已交付并通过单测，
-    // `--wrap-probe` 也能量出「折行后一屏几行」。但**实时编辑器**启用换行还缺一张
-    // 「视觉行 ↔ 缓冲行」的映射：光标 / 选区 / 当前行高亮 / 折叠 / 点击命中现在都按
-    // **缓冲行**算，一旦某行折成两行，这些屏幕坐标会落错位置。在补上那张映射之前
-    // 把换行接进编辑器，等于交付一个「光标画在错误行上」的编辑器 —— 这比不换行更糟。
-    // 所以这里保持不换行（与 1.1 之前逐字节等价），折行层留给 `--wrap-probe` 与
-    // 后续的视觉行映射批次复用。
+    // **阶段四 1.1d**：固定列宽的换行在**首屏排版之前**就设好（少一次重新排版）。
+    // `Auto`（跟随窗口宽度）要等窗口度量出来，由 `apply_wrap_preference` 补。
+    if let WrapPref::Fixed(n) = wrap_pref() {
+        view.set_wrap(Some(n.max(1)));
+    }
+    // **阶段四 1.1d（软换行）**：换行由 `wrap_pref()` 决定 —— `Fixed` 已在上方
+    // 设好；`Auto` 与 `Off` 在这里不设，前者等窗口度量出来后由
+    // `apply_wrap_preference` 补一次首屏重排。缺省 `Off` 时这里什么都不做，
+    // 与 1.1 之前逐字节等价。
 
     // 列数上限先给一个保守值：真实值要等 `draw_frame` 里量出字体宽度才知道。
     // 1280 px / 8 px ≈ 160 列，这里给 400 列（含 2 倍余量），超长行照样被截断。
@@ -321,6 +373,29 @@ pub fn open_file_indexed(
 /// 这里先按「窗口最宽也不太可能超过 400 列」截断（防止超长行被整行格式化，
 /// SPEC §8.3），绘制时再按真实宽度决定画多少列。两层都不依赖文件大小。
 const LAYOUT_MAX_COLUMNS: u32 = 400;
+
+/// **阶段四 1.1d**：按会话偏好给刚打开的文件套上软换行（`Auto` 用窗口真实列数）。
+///
+/// 已经设成同一个列宽时**不重排**（固定列宽在首屏排版之前就设好了）。
+/// 返回实际使用的列宽（`None` = 不换行）。
+fn apply_wrap_preference(hwnd: HWND, opened: &mut OpenResult) -> Option<u32> {
+    let columns = match wrap_pref() {
+        WrapPref::Off => return None,
+        WrapPref::Auto => columns_for_window(hwnd).max(1),
+        WrapPref::Fixed(n) => n.max(1),
+    };
+    if opened.view.wrap_columns() == Some(columns) {
+        return Some(columns);
+    }
+    opened.view.set_wrap(Some(columns));
+    if let Some(doc) = opened.doc.as_mut() {
+        // 首屏重排：仍然只读 64 KiB，与打开路径同一个上界。
+        let _ = opened
+            .view
+            .load_first_screen(doc, opened.initial_rows.max(1), LAYOUT_MAX_COLUMNS);
+    }
+    Some(columns)
+}
 
 /// **R7**：打开时决定档位（SPEC §8.2 的唯一自动判定入口）—— 或采纳手动值。
 ///
@@ -2546,6 +2621,27 @@ fn page_targets_now(run: &WindowRun, grid: &crate::caret::Grid) -> Option<Vec<u6
     state
         .folds
         .page_targets(grid.top_line, grid.page_rows.max(1) + 2)
+}
+
+/// **阶段四 1.1c**：上下移动要的「相邻行表」。
+///
+/// 优先级：折叠（显示行表）> 软换行（视觉行表）> 旧的 `Contiguous`。
+/// 折叠开着时仍按可见缓冲行移动 —— 两张表（折叠 + 折行）的合成留给后续批次，
+/// 避免在这两条都已稳定的路径上同时改语义。
+fn caret_page_now(run: &WindowRun, grid: &crate::caret::Grid) -> crate::caret::Page {
+    if let Some(targets) = page_targets_now(run, grid) {
+        return crate::fold::caret_page(Some(targets));
+    }
+    let rows = with_cell(|c| {
+        c.state
+            .as_ref()
+            .map(|s| s.viewport.rows.clone())
+            .unwrap_or_default()
+    });
+    match crate::caret::VisualRow::rows_from(&rows) {
+        Some(rows) => crate::caret::Page::Visual(rows),
+        None => crate::caret::Page::Contiguous,
+    }
 }
 
 /// 显示行号加减（饱和，不 panic）。
@@ -5221,6 +5317,8 @@ pub fn run_window(
             // SPEC §6.1 步骤 1–6：映射 + 片段树 + 首屏 64 KiB + R3 的行切分与布局，
             // 全部在窗口可见之前完成 —— 所以窗口出现时第一帧就已经有内容。
             let mut r = open_file_indexed(path, readonly, rows, index_enabled, manual_tier, trace);
+            // **1.1d**：`Auto` 换行要等窗口度量出来才能定列宽 —— 在首帧之前补上。
+            apply_wrap_preference(hwnd, &mut r);
             set_content(&r, t1_hint_ms());
             // **P8**：首屏颜色。必须在**首帧之前**算好 —— 否则第一帧是灰的，
             // 而用户看到的第一个画面就是「没有高亮」（然后第二帧才变色，闪一下）。
@@ -5248,6 +5346,8 @@ pub fn run_window(
 
             // ── ④ 映射 + 建 Document（在可见之后）──────────────────────
             let mut r = open_file_indexed(path, readonly, rows, index_enabled, manual_tier, trace);
+            // **1.1d**：首帧之前套上换行（同 Eager 分支）。
+            apply_wrap_preference(hwnd, &mut r);
             // 首帧在下面才发生（repaint_now），所以这里换真实内容仍然公平：
             // 两种顺序的「首帧」画的都是真实内容。
             set_content(&r, t1_hint_ms());
@@ -5459,6 +5559,8 @@ pub fn open_into_window(
         manual_tier,
         &mut throwaway,
     );
+    // **1.1d**：新开的标签也跟随会话偏好（`Auto` 用当前窗口列数）。
+    apply_wrap_preference(hwnd, &mut opened);
     highlight_first_screen(&mut opened);
     // ③ `Editing` 的建法与 `run_window` 里那一段**逐条相同**（语言 → 缩进策略、
     // 换行风格 → `eol`、起点 → 首屏顶行**行首**的偏移）。
@@ -6139,11 +6241,13 @@ fn set_content(r: &OpenResult, _t1_ms: u64) {
         .map(|err| view::to_wide(&format!("打不开这个文件：{err}")));
     let vp = crate::scroll::Viewport {
         top_line: r.view.top_line(),
+        top_seg: r.view.top_segment_effective(),
         rows: r.view.rows().to_vec(),
         exact: r.view.top_line() == 0,
         bytes_read: r.view.bytes_read(),
         page_rows: r.initial_rows.max(1),
         columns: LAYOUT_MAX_COLUMNS,
+        wrap: r.view.wrap_columns(),
     };
     let parts = StatusParts {
         file_name: r.file_name.clone(),
@@ -7043,6 +7147,8 @@ pub enum ScrollOp {
     /// 它与自动重载（干净文档被外部改动时）走同一个动作 [`reload_active`]；
     /// 区别只在于「谁触发」—— 用户按的键，还是检测到改动。
     Reload,
+    /// **阶段四 1.1d**：`Alt+Z` —— 开关软换行（当前文档，并记进会话偏好）。
+    ToggleWrap,
     /// **P6**：`WM_CLOSE` —— 关窗请求（要不要问用户由 [`crate::close::decide`] 定）。
     RequestClose,
     /// **P6**：关窗确认面板上按了 `S` / `N`。
@@ -7656,6 +7762,15 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
         return Vec::new();
     }
 
+    // **阶段四 1.1d**：`Alt+Z` 开关软换行。
+    //
+    // 与 VS Code 的 `Alt+Z` 一致（那是「切换自动换行」最通用的键位）。
+    // 它排在 `Ctrl` 组之前，所以不会与 `Ctrl+Z`（撤销）撞车；`Shift` 不在
+    // 这个组合里（带 Shift 的版本留给将来的「切换并记住偏好」之类）。
+    if alt && !ctrl && !shift && vk == K::VK_Z.0 {
+        return vec![ScrollOp::ToggleWrap];
+    }
+
     if ctrl {
         // `Ctrl+Shift+Home/End` 之类按「扩选」处理：先看 `Ctrl` 组，再用 `sel`。
         match vk {
@@ -7887,6 +8002,8 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
         ScrollOp::CancelSave => cancel_save(hwnd, run),
         // ── P6：另存为 + 未保存确认 ─────────────────────────────────────
         ScrollOp::SaveAs => start_save_as(hwnd, run),
+        // **阶段四 1.1d**：`Alt+Z` 开关软换行。
+        ScrollOp::ToggleWrap => toggle_wrap(hwnd, run),
         // **批次 1.2（FR-1.8）**：从磁盘重新载入。
         ScrollOp::Reload => {
             if run.documents.active().is_some_and(|b| b.is_dirty()) {
@@ -8090,7 +8207,7 @@ fn apply_edit(hwnd: HWND, run: &mut WindowRun, key: EditKey) {
     let page = match key {
         EditKey::Move(..) => {
             let grid = current_grid(hwnd);
-            crate::fold::caret_page(page_targets_now(run, &grid))
+            caret_page_now(run, &grid)
         }
         _ => crate::caret::Page::Contiguous,
     };
@@ -8348,6 +8465,22 @@ fn apply_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, clicks: u8, drag
     // **批次 4.2**：平面要在借出 `doc` / `ed` **之前**取好（它读 `run.outline`，
     // 而借出之后 `run` 不再可用）。
     let click_plane = outline_plane(run);
+    // **阶段四 1.1c**：没有折叠时，正文命中走视觉行映射（`hit_test_in`）；
+    // 软换行开着时一条缓冲行占多行，旧 `Grid::line_at_y`（`top + k`）会落到
+    // 错误的缓冲行上。折叠开着时仍走旧的 `plane + 单行网格` 路径（折叠的
+    // 显示行表还没有与软换行合成，见 `visual` 模块的边界说明）。
+    let (vp_rows, vp_page_rows, vp_columns) = with_cell(|c| {
+        c.state
+            .as_ref()
+            .map(|s| {
+                (
+                    s.viewport.rows.clone(),
+                    s.viewport.page_rows.max(1),
+                    s.viewport.columns,
+                )
+            })
+            .unwrap_or_default()
+    });
     let Some(buf) = run.documents.active_mut() else {
         return;
     };
@@ -8402,50 +8535,107 @@ fn apply_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, clicks: u8, drag
     //
     // 它只服务这一次命中（`hit_test` 只问 `line_at_y` 与 `column_at_x`，
     // 后者看的是 `columns`，不是 `page_rows`）。
-    let (grid, ly) = match click_plane {
-        Some(p) => {
-            let k = (ly.max(0) / row_h.max(1)) as usize;
-            let b = p.line_at(k);
-            (
-                crate::caret::Grid {
-                    top_line: b,
-                    page_rows: 1,
-                    columns: grid.columns,
-                },
-                0,
-            )
+    let fold_grid = click_plane.as_ref().map(|p| {
+        let k = (ly.max(0) / row_h.max(1)) as usize;
+        crate::caret::Grid {
+            top_line: p.line_at(k),
+            page_rows: 1,
+            columns: grid.columns,
         }
-        None => (grid, ly),
+    });
+    let hit = match &fold_grid {
+        Some(g) => crate::caret::hit_test(
+            &mut crate::editor::DocSource::new(doc),
+            g,
+            lx,
+            0,
+            char_w,
+            row_h,
+            granularity,
+        ),
+        None => crate::caret::hit_test_in(
+            &mut crate::editor::DocSource::new(doc),
+            &vp_rows,
+            lx,
+            ly,
+            char_w,
+            row_h,
+            granularity,
+            vp_page_rows,
+        ),
     };
-    let hit = crate::caret::hit_test(
-        &mut crate::editor::DocSource::new(doc),
-        &grid,
-        lx,
-        ly,
-        char_w,
-        row_h,
-        granularity,
-    );
     if drag {
         // 拖动：保持 `anchor`，只动 `head`（这是「拖出一个选区」的定义）。
         //
         // 为什么不用 `hit_test` 的词/行粒度：拖动过程中鼠标一直在动，按「命中处
         // 那个词的边界」扩选会一跳一跳地跳词。拖动只按字符粒度扩，与所有编辑器一致。
-        let pure = crate::caret::hit_test(
-            &mut crate::editor::DocSource::new(doc),
-            &grid,
-            lx,
-            ly,
-            char_w,
-            row_h,
-            crate::caret::Granularity::Char,
-        );
+        let pure = match &fold_grid {
+            Some(g) => crate::caret::hit_test(
+                &mut crate::editor::DocSource::new(doc),
+                g,
+                lx,
+                0,
+                char_w,
+                row_h,
+                crate::caret::Granularity::Char,
+            ),
+            None => crate::caret::hit_test_in(
+                &mut crate::editor::DocSource::new(doc),
+                &vp_rows,
+                lx,
+                ly,
+                char_w,
+                row_h,
+                crate::caret::Granularity::Char,
+                vp_page_rows,
+            ),
+        };
         ed.editor.caret.head = pure.head;
         ed.editor.caret.goal = None;
     } else {
         ed.editor.caret = hit;
     }
+    let _ = vp_columns;
     refollow(hwnd, run, 0);
+}
+
+/// **阶段四 1.1d**：`Alt+Z` —— 开关当前文档的软换行。
+///
+/// 关掉时**不恢复**任何横向滚动位置（本项目没有横向滚动），只是回到
+/// 1.1 之前的「每行截断」。开关本身记进会话偏好：新建 / 新打开的文件跟随。
+fn toggle_wrap(hwnd: HWND, run: &mut WindowRun) {
+    let columns = columns_for_window(hwnd).max(1);
+    let now_on = {
+        let Some(buf) = run.documents.active_mut() else {
+            return;
+        };
+        if buf.opened.doc.is_none() {
+            return;
+        }
+        let on = buf.opened.view.wrap_columns().is_none();
+        buf.opened.view.set_wrap(if on { Some(columns) } else { None });
+        // 顶段号只在「换行开着」时有意义；关掉/打开都从行首开始。
+        buf.opened.view.set_top_segment(0);
+        // `goal` 的语义随换行切换（视觉列 vs 逻辑列）—— 丢掉旧的，下一次
+        // 上下移动重新取。
+        if let Some(ed) = buf.editing.as_mut() {
+            ed.editor.caret.goal = None;
+        }
+        on
+    };
+    set_wrap_pref(if now_on {
+        WrapPref::Auto
+    } else {
+        WrapPref::Off
+    });
+    set_notice(if now_on {
+        "自动换行：开（Alt+Z 关闭）"
+    } else {
+        "自动换行：关"
+    });
+    // 重排 + 光标 / 选区 / 颜色 / 状态栏全部走已有的唯一刷新路径。
+    refollow(hwnd, run, 0);
+    repaint_status_bar(hwnd);
 }
 
 /// 重排一屏、跟随视口、更新状态栏、失效重绘。
@@ -8499,33 +8689,88 @@ fn refollow(hwnd: HWND, run: &mut WindowRun, edit_us: u64) {
     let Some(buf) = run.documents.active_mut() else {
         return;
     };
-    let (Some(doc), Some(ed)) = (buf.opened.doc.as_mut(), buf.editing.as_mut()) else {
+    let opened = &mut buf.opened;
+    let (Some(doc), Some(ed)) = (opened.doc.as_mut(), buf.editing.as_mut()) else {
         return;
     };
     // ① 光标在第几行（上面已经算过一次；这里取同一份事实，不重算）。
     // ② 视口跟随：光标离开视口时把目标行滚到边缘。
-    let top_before = with_cell(|c| {
+    let (top_before, top_seg_before, rows_before_view) = with_cell(|c| {
         c.state
             .as_ref()
-            .map(|s| s.viewport.top_line)
-            .unwrap_or(0)
+            .map(|s| {
+                (
+                    s.viewport.top_line,
+                    s.viewport.top_seg,
+                    s.viewport.rows.clone(),
+                )
+            })
+            .unwrap_or_default()
     });
-    let grid = crate::caret::Grid {
-        top_line: top_before,
+    // **1.1c**：先按视觉行判断光标是否可见。旧 `Grid::scroll_for` 只知道
+    // 「行」，不知道一行折成几段 —— 光标在续行、或续行超出屏幕时它会说「可见」。
+    let caret = ed.editor.caret;
+    let caret_rel = caret_line.and_then(|line| {
+        let mut src = crate::editor::DocSource::new(doc);
+        src.row_at(line)
+            .start
+            .map(|s| caret.head.saturating_sub(s) as u32)
+    });
+    let visual = crate::visual::Map::new(&rows_before_view);
+    let (new_top, new_top_seg) = match (caret_line, caret_rel) {
+        (Some(line), Some(rel)) => match visual.row_of(line, rel) {
+            // 可视区里：只滚动到「刚好露出」。
+            Some(row) if row >= page_rows => {
+                let target = row + 1 - page_rows;
+                match visual.at(target) {
+                    Some(r) => (r.line_no, r.seg_index),
+                    None => (line, visual.at(row).map(|r| r.seg_index).unwrap_or(0)),
+                }
+            }
+            Some(_) => (top_before, top_seg_before),
+            // 不在当前行表里（光标跑到视口外）：退回按行滚，顶段归零。
+            None => {
+                let grid = crate::caret::Grid {
+                    top_line: top_before,
+                    page_rows,
+                    columns,
+                };
+                (grid.scroll_for(line).unwrap_or(top_before), 0)
+            }
+        },
+        _ => (top_before, top_seg_before),
+    };
+
+    // ③ 按新的 `(top_line, top_seg)` 重排一屏（≤ 128 KiB 读取）。
+    //
+    // # 这里修掉了一个既有 bug
+    //
+    // 旧实现把 `top_line`（**行号**）当成 `load_window` 的 `offset`（**字节偏移**）传：
+    // `rebuild_viewport` 里写的是 `view.load_window(doc, top_line, 0, …)`。只有
+    // `top_line == 0` 时两者碰巧相同 —— 滚动到第 5 行再打字，重排会从字节 5 开始、
+    // 还把行号标成 0。下面的 `top_offset` 才是真正的字节偏移（优先查索引，
+    // 查不到才退到 `offset_of_line`）。
+    let top_offset = match &mut opened.index {
+        IndexState::Ready(idx) => idx
+            .locate_line_cached(new_top, doc, None)
+            .map(|p| p.byte_offset),
+        _ => None,
+    }
+    .unwrap_or_else(|| doc.offset_of_line(new_top).unwrap_or(0));
+    let wrap_now = opened.view.wrap_columns();
+    let t0 = std::time::Instant::now();
+    let rebuilt = rebuild_viewport(
+        doc,
+        &mut opened.view,
+        new_top,
+        top_offset,
+        new_top_seg,
         page_rows,
         columns,
-    };
-    let new_top = caret_line
-        .and_then(|line| grid.scroll_for(line))
-        .unwrap_or(top_before);
-
-    // ③ 按新的 `top_line` 重排一屏（≤ 128 KiB 读取，`locate_view` 保证）。
-    let t0 = std::time::Instant::now();
-    let rebuilt = rebuild_viewport(doc, &mut buf.opened.view, new_top, page_rows, columns);
+    );
     ed.last_reflow_us = t0.elapsed().as_micros() as u64;
 
     // ④ 把重排结果与光标位置写进全局状态（`WM_PAINT` 只读它）。
-    let caret = ed.editor.caret;
     let sel = caret.selection();
     // `selection_len` 与 `selection()` 的差是「字节数 vs 区间」，状态栏报的是字符数
     // （按 `count_chars` 从区间里数），所以这里只用它做一次一致性断言。
@@ -8536,24 +8781,25 @@ fn refollow(hwnd: HWND, run: &mut WindowRun, edit_us: u64) {
             return;
         };
         if let Some(rows) = rebuilt {
-            s.viewport.top_line = new_top;
+            s.viewport.top_line = rows.first().map(|r| r.line_no).unwrap_or(new_top);
+            s.viewport.top_seg = rows.first().map(|r| r.seg_index).unwrap_or(new_top_seg);
             s.viewport.rows = rows;
             s.viewport.exact = true;
             s.viewport.page_rows = page_rows;
             s.viewport.columns = columns;
+            s.viewport.wrap = wrap_now;
         }
         // 光标在视口里的位置（`caret_rect` 是唯一的换算点）。
         s.caret_px = caret_pixel(hwnd, doc, &s.viewport, caret.head, char_w, row_h);
         s.selection_rows = match sel {
-            Some((a, b)) => crate::caret::selection_rows(
+            // **阶段四 1.1c**：选区按视觉行拆矩形（一条折成 N 段的缓冲行 → N 段）。
+            Some((a, b)) => crate::caret::selection_rows_in(
                 &mut crate::editor::DocSource::new(doc),
-                &crate::caret::Grid {
-                    top_line: s.viewport.top_line,
-                    page_rows: s.viewport.page_rows,
-                    columns: s.viewport.columns,
-                },
+                &s.viewport.rows,
                 a,
                 b,
+                s.viewport.page_rows,
+                s.viewport.columns,
             ),
             None => Vec::new(),
         };
@@ -13119,6 +13365,37 @@ mod tests {
     }
 
     // ══════════════════════════════════════════════════════════════════
+    // 阶段四 1.1c：重排必须用「行号 + 字节偏移 + 顶段」三个坐标
+    // ══════════════════════════════════════════════════════════════════
+
+    #[test]
+    fn rebuild_viewport_uses_the_byte_offset_and_top_segment() {
+        // 旧实现把行号当字节偏移传给 `load_window`：top_line=1 时会从**字节 1**
+        // 开始读，还把行号标成 0。这条测试同时钉住三件事：
+        // ① 真正从第 1 行的行首读；② 行号是 1；③ 顶段是第 1 段（续行）。
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "wrap-rebuild",
+            ".txt",
+            b"aaaaaaaaaa\nbbbbbbbbbb\ncccccccccc\n",
+        );
+        let mut doc = Document::open(file.path()).unwrap();
+        let offset = doc.offset_of_line(1).expect("第 1 行存在");
+        let mut view = TextView::new();
+        view.set_wrap(Some(5));
+        let rows = rebuild_viewport(&mut doc, &mut view, 1, offset, 1, 2, 400)
+            .expect("重排成功");
+        assert_eq!(rows[0].line_no, 1, "不是第 0 行（旧实现会标成 0）");
+        assert_eq!(rows[0].seg_index, 1, "从第 1 段开始");
+        assert_eq!(
+            String::from_utf16(&rows[0].line.units).unwrap(),
+            "bbbbb",
+            "读的是第 1 行的后半段，不是字节 1 开始的乱码"
+        );
+        assert_eq!(rows[0].offset, offset + 5, "视觉行携带绝对字节偏移");
+    }
+
+    // ══════════════════════════════════════════════════════════════════
     // 批次 4.4：预览 ↔ 正文单向滚动同步
     // ══════════════════════════════════════════════════════════════════
 
@@ -14403,13 +14680,19 @@ fn caret_pixel(
 ) -> Option<(i32, i32, i32, i32)> {
     let (_, _, gutter) = metrics(hwnd);
     let scale = projectdocs_platform::dpi_scale(hwnd);
-    let grid = crate::caret::Grid {
-        top_line: vp.top_line,
-        page_rows: vp.page_rows,
-        columns: vp.columns,
-    };
+    // **阶段四 1.1c**：光标位置走视觉行映射（`caret_rect` 的 Grid 版假设
+    // 「一缓冲行 = 一屏幕行」，软换行之后不再成立）。不换行时两者逐值相同
+    // （`unwrapped_visual_functions_match_the_buffer_line_versions` 钉住）。
     let mut src = crate::editor::DocSource::new(doc);
-    let (x, y, w, h) = crate::caret::caret_rect(&mut src, &grid, offset, char_w, row_h)?;
+    let (x, y, w, h) = crate::caret::caret_rect_in(
+        &mut src,
+        &vp.rows,
+        offset,
+        char_w,
+        row_h,
+        vp.page_rows,
+        vp.columns,
+    )?;
     Some((
         gutter + view::scaled_text_left_pad(scale) + x,
         view::scaled_text_top_pad(scale) + y,
@@ -14418,19 +14701,28 @@ fn caret_pixel(
     ))
 }
 
-/// 重排一屏（按 `top_line`），返回新的已排版行。
+/// 重排一屏，返回新的已排版行。
 ///
-/// 内部走 `TextView::locate_view`：它保证**每帧 ≤ 128 KiB 读取**，且会把握
-/// 落点对齐到下一条行首 —— 所以 `rows[0].line_no` 才等于 `top_line`
-/// （不对齐时会出现「顶行显示的是上一行的一半」）。
+/// # 参数为什么是**两个**坐标（`top_line` 与 `top_offset`）
+///
+/// `top_line` 是行号（`u64` 文档坐标），`top_offset` 是这一行行首的**字节偏移**。
+/// 旧实现只传行号，然后在内部把它当成 `load_window` 的 `offset` —— 只有第 0 行
+/// 碰巧对。1.1c 接软换行时一并修掉：滚动到第 N 行再编辑，重排必须从**那一行
+/// 的那个字节**开始。
+///
+/// `top_seg` 是这一行折行后的第几段（不换行时恒 0）。
 fn rebuild_viewport(
     doc: &mut Document,
     view: &mut TextView,
     top_line: u64,
+    top_offset: u64,
+    top_seg: u32,
     page_rows: usize,
     columns: u32,
 ) -> Option<Vec<projectdocs_text::RenderedRow>> {
-    view.load_window(doc, top_line, 0, page_rows, columns, 0).ok()?;
+    view.set_top_segment(top_seg);
+    view.load_window(doc, top_offset, top_line, page_rows, columns, 0)
+        .ok()?;
     Some(view.rows().to_vec())
 }
 

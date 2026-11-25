@@ -59,7 +59,11 @@ pub enum ScrollRequest {
 pub struct Viewport {
     /// 视口第一行在文档里的行号（**`u64`**，SPEC §5.3）。
     pub top_line: u64,
-    /// 已排版好的行（含 `SCROLL_MARGIN` 的余量）。
+    /// **阶段四 1.1c**：视口顶是 `top_line` 的第几段视觉行（0 = 行首）。
+    ///
+    /// 软换行之后「顶行」可能是某条长行的中间段。不换行时恒为 0。
+    pub top_seg: u32,
+    /// 已排版好的行（含 `SCROLL_MARGIN` 的余量）。每项是**一个视觉行**。
     pub rows: Vec<projectdocs_text::RenderedRow>,
     /// `top_line` 是不是精确值（`false` 时状态栏显示 `≈`）。
     pub exact: bool,
@@ -69,6 +73,11 @@ pub struct Viewport {
     pub page_rows: usize,
     /// 正文列数上限（由字体与窗口宽度决定）。
     pub columns: u32,
+    /// **阶段四 1.1c**：软换行的列宽（`None` = 不换行）。
+    ///
+    /// 进入滚动层的理由与 `columns` 一样：重排一屏要按同一个列宽折行，否则
+    /// 「滚动之后换行突然关了」。
+    pub wrap: Option<u32>,
 }
 
 /// 滚动/跳转的上下文：一次操作需要的全部外部状态。
@@ -102,11 +111,13 @@ impl Default for Viewport {
     fn default() -> Self {
         Self {
             top_line: 0,
+            top_seg: 0,
             rows: Vec::new(),
             exact: false,
             bytes_read: 0,
             page_rows: 1,
             columns: 400,
+            wrap: None,
         }
     }
 }
@@ -205,34 +216,214 @@ pub fn scroll(
     }
 }
 
-/// 按相对行数滚动（负数向上）。
+/// 按相对**视觉行**滚动（负数向上）。
+///
+/// # 不换行时与旧路径逐字相同
+///
+/// `current.wrap == None` → 直接 `jump_to_line(top_line ± delta)`，一次读取
+/// ≤ 128 KiB，`resolve_target` 的语义一字未改。
+///
+/// # 换行时
+///
+/// - **向下**：当前窗口里已经排好了 `page + 2` 个视觉行，`rows[k]` 就是目标顶行；
+///   它自带绝对字节偏移（`RenderedRow::offset`），所以重排**不需要查索引**。
+/// - **向上**：先看当前顶行内部能不能退（`top_seg >= k`）；不能时读**一个**
+///   ≤ 128 KiB 的回看窗口，从窗口里取最后 `k` 个视觉行。窗口不够就退到窗口里
+///   最早的那一行（比请求多滚一点，但读取量与文件大小无关这条不被破坏）。
 fn scroll_by_lines(current: &Viewport, ctx: &mut ScrollContext<'_>, delta: i64) -> ScrollOutcome {
-    let target = if delta >= 0 {
-        current.top_line.saturating_add(delta as u64)
-    } else {
-        current.top_line.saturating_sub(delta.unsigned_abs())
-    };
-    // 用跳转那条路径：它已经处理了「索引 / 估算 / 对齐行首」三件事。
-    // 逐行滚动时 `delta` 很小，索引精确时这就是一次二分 + 一小段扫描。
-    jump_to_line(current, ctx, target)
+    if current.wrap.is_none() || delta == 0 {
+        return jump_to_line(current, ctx, apply_delta(current.top_line, delta));
+    }
+    if delta > 0 {
+        let k = delta as usize;
+        if let Some(target) = current.rows.get(k) {
+            return jump_to_row(current, ctx, target);
+        }
+        // 超出当前窗口：退回按行跳（少见：只有 MAX_PAGE_STEP 那种超大步长）。
+        return jump_to_line(current, ctx, apply_delta(current.top_line, delta));
+    }
+    let k = delta.unsigned_abs() as u32;
+    if current.top_seg >= k {
+        // 顶行内部就能退：不必读任何字节，用当前行表前移即可。
+        let top = current.rows.first();
+        let mut vp = base_viewport(current);
+        vp.top_line = current.top_line;
+        vp.top_seg = current.top_seg - k;
+        vp.exact = current.exact;
+        vp.bytes_read = 0;
+        vp.rows = current.rows.to_vec();
+        if top.is_none() {
+            return ScrollOutcome {
+                viewport: vp,
+                dirty: crate::dirty::DirtyRegion::body_only(),
+            };
+        }
+        // `top_seg` 变小但这一帧的行表还是从旧顶段排的；下一次重排会按
+        // `top_seg` 重新排（`rebuild_viewport` / `load_window` 都读它）。
+        // 为了让**这一帧**立刻正确，按新顶段重排一次（≤ 128 KiB）。
+        if let Some(top) = top {
+            let line_start = top.offset.saturating_sub(u64::from(top.seg.start));
+            if line_start != 0 || current.top_line == 0 {
+                return jump_to_exact(
+                    current,
+                    ctx,
+                    line_start,
+                    current.top_line,
+                    current.top_seg - k,
+                );
+            }
+        }
+        return ScrollOutcome {
+            viewport: vp,
+            dirty: crate::dirty::DirtyRegion::body_only(),
+        };
+    }
+    match rows_before(current, ctx, k) {
+        Some((before, bytes_read)) => ScrollOutcome {
+            // **不重读**：回看窗口排出来的行 + 当前窗口的行正好接上，拼够一屏即可。
+            // 这样一帧的读取量仍然 ≤ 128 KiB（bench 的硬断言守着）。
+            viewport: prepend_view(current, before, bytes_read),
+            dirty: crate::dirty::DirtyRegion::body_only(),
+        },
+        None => jump_to_line(current, ctx, apply_delta(current.top_line, delta)),
+    }
 }
 
-/// 跳到第 `line` 行。
-///
-/// 三条路（与 `LineIndex::locate_line` 的文档一致）：
-///
-/// 1. 索引命中 → 偏移精确，`exact = true`；
-/// 2. 索引不可用 → 线性外推，`exact = false`（状态栏显示 `≈`）；
-/// 3. 目标超出文件 → 夹到最后一个已知行，`exact` 不变（用户要的行不存在，
-///    但我们不能什么都不做）。
-fn jump_to_line(current: &Viewport, ctx: &mut ScrollContext<'_>, line: u64) -> ScrollOutcome {
-    let page = current.page_rows.max(1);
-    let mut vp = Viewport {
-        page_rows: page,
-        columns: current.columns,
-        ..Viewport::default()
-    };
+/// 把「回看窗口里的最后 k 行」接到当前行表前面，拼出新的视口。
+fn prepend_view(
+    current: &Viewport,
+    before: Vec<projectdocs_text::RenderedRow>,
+    bytes_read: u32,
+) -> Viewport {
+    let mut vp = base_viewport(current);
+    vp.bytes_read = bytes_read;
+    vp.exact = current.exact;
+    if let Some(first) = before.first() {
+        vp.top_line = first.line_no;
+        vp.top_seg = first.seg_index;
+    }
+    vp.rows = before;
+    vp.rows.extend_from_slice(&current.rows);
+    vp.rows.truncate(vp.page_rows + projectdocs_text::SCROLL_MARGIN);
+    vp
+}
 
+/// 跳到第 `line` 行（行首，`top_seg = 0`）。
+fn jump_to_line(current: &Viewport, ctx: &mut ScrollContext<'_>, line: u64) -> ScrollOutcome {
+    jump_to_position(current, ctx, line, 0)
+}
+
+/// 跳到第 `line` 行的第 `seg` 段视觉行（落点可能要按索引/估算查）。
+///
+/// 估算落点不精确时**不假装能定位到段**：`seg` 被夹成 0（落在行首附近）——
+/// 比「把第 3 段画成第 0 段」诚实。
+fn jump_to_position(
+    current: &Viewport,
+    ctx: &mut ScrollContext<'_>,
+    line: u64,
+    seg: u32,
+) -> ScrollOutcome {
+    let page = current.page_rows.max(1);
+    let mut vp = base_viewport(current);
+    let Some(pos) = position_of_line(ctx, line) else {
+        return ScrollOutcome {
+            viewport: vp,
+            dirty: crate::dirty::DirtyRegion::body_only(),
+        };
+    };
+    let seg = if pos.exact { seg } else { 0 };
+    let mut view = TextView::new();
+    view.set_wrap(current.wrap);
+    view.set_top_segment(seg);
+    if view
+        .locate_view(ctx.doc, pos.byte_offset, pos.line, page, current.columns)
+        .is_err()
+    {
+        return ScrollOutcome {
+            viewport: vp,
+            dirty: crate::dirty::DirtyRegion::body_only(),
+        };
+    }
+    vp.top_line = view.top_line();
+    vp.top_seg = view.top_segment_effective();
+    vp.exact = pos.exact;
+    vp.bytes_read = view.bytes_read();
+    vp.rows = view.rows().to_vec();
+    debug_assert!(
+        vp.bytes_read as u64
+            <= u64::from(projectdocs_text::SCROLL_READ_BYTES) + u64::from(ESTIMATE_WINDOW),
+        "一次跳转的读取量必须与文件大小无关：{}",
+        vp.bytes_read
+    );
+    ScrollOutcome {
+        dirty: dirty_for(current, &vp),
+        viewport: vp,
+    }
+}
+
+/// 从**已知的行首字节偏移**重排（视觉行自带的 `offset`，不查索引）。
+fn jump_to_exact(
+    current: &Viewport,
+    ctx: &mut ScrollContext<'_>,
+    line_start: u64,
+    line: u64,
+    seg: u32,
+) -> ScrollOutcome {
+    let page = current.page_rows.max(1);
+    let mut vp = base_viewport(current);
+    let mut view = TextView::new();
+    view.set_wrap(current.wrap);
+    view.set_top_segment(seg);
+    if view
+        .load_window(ctx.doc, line_start, line, page, current.columns, 0)
+        .is_err()
+    {
+        return ScrollOutcome {
+            viewport: vp,
+            dirty: crate::dirty::DirtyRegion::body_only(),
+        };
+    }
+    vp.top_line = view.top_line();
+    vp.top_seg = view.top_segment_effective();
+    vp.exact = current.exact;
+    vp.bytes_read = view.bytes_read();
+    vp.rows = view.rows().to_vec();
+    ScrollOutcome {
+        dirty: dirty_for(current, &vp),
+        viewport: vp,
+    }
+}
+
+/// 用视觉行自带的**绝对字节偏移**重排（不查索引）。向下滚动的热路径。
+fn jump_to_row(
+    current: &Viewport,
+    ctx: &mut ScrollContext<'_>,
+    row: &projectdocs_text::RenderedRow,
+) -> ScrollOutcome {
+    // 解码路径的 offset 填的是 0（字节与原文件不对应）→ 退回按行查偏移。
+    if row.offset == 0 && (row.line_no != 0 || row.seg.start != 0) {
+        return jump_to_position(current, ctx, row.line_no, row.seg_index);
+    }
+    let line_start = row.offset.saturating_sub(u64::from(row.seg.start));
+    jump_to_exact(current, ctx, line_start, row.line_no, row.seg_index)
+}
+
+/// 一个只带「窗口尺寸」、其余全默认的新视口（所有滚动路径共用）。
+fn base_viewport(current: &Viewport) -> Viewport {
+    Viewport {
+        page_rows: current.page_rows.max(1),
+        columns: current.columns,
+        wrap: current.wrap,
+        top_seg: 0,
+        ..Viewport::default()
+    }
+}
+
+/// 目标行的精确/估算偏移（与 `LineIndex::locate_line` 的三条路一致）。
+fn position_of_line(
+    ctx: &mut ScrollContext<'_>,
+    line: u64,
+) -> Option<projectdocs_core::LinePosition> {
     // 目标行不可能超过总行数：有索引就夹到 `total - 1`，没有就用估算值兜底。
     let max_line = ctx
         .index
@@ -258,7 +449,7 @@ fn jump_to_line(current: &Viewport, ctx: &mut ScrollContext<'_>, line: u64) -> S
         Some(idx) => idx.locate_line_cached(line, ctx.doc, estimate),
         None => None,
     };
-    let pos = pos.or_else(|| {
+    pos.or_else(|| {
         // 完全没索引：自己算一个落点。
         estimate.map(|e| LinePosition {
             byte_offset: (line as f64 * e.bytes_per_line)
@@ -267,40 +458,83 @@ fn jump_to_line(current: &Viewport, ctx: &mut ScrollContext<'_>, line: u64) -> S
             line,
             exact: false,
         })
-    });
+    })
+}
 
-    let Some(pos) = pos else {
-        // 空文件：没有可显示的行。
-        return ScrollOutcome {
-            viewport: vp,
-            dirty: crate::dirty::DirtyRegion::body_only(),
-        };
-    };
-
+/// 当前视口之前 `k` 个视觉行（向上滚动用）。
+///
+/// 只读**一个** ≤ 128 KiB 的窗口（从 `top_line` 的行首往前）。窗口里的完整行
+/// 按行号顺序排版，取最后 `k` 行；不够就全给（多滚一点，读取预算不破）。
+/// 返回 `(rows, bytes_read)`；`None` = 已经到文件头或读不到。
+fn rows_before(
+    current: &Viewport,
+    ctx: &mut ScrollContext<'_>,
+    k: u32,
+) -> Option<(Vec<projectdocs_text::RenderedRow>, u32)> {
+    if k == 0 || current.top_line == 0 {
+        return None;
+    }
+    let top = current.rows.first()?;
+    // 解码路径没有可用的绝对偏移 → 退回按行跳。
+    if top.offset == 0 {
+        return None;
+    }
+    let top_line_start = top.offset.saturating_sub(u64::from(top.seg.start));
+    if top_line_start == 0 {
+        return None;
+    }
+    let want = projectdocs_text::SCROLL_READ_BYTES.min(u32::try_from(top_line_start).ok()?);
+    let from = top_line_start - u64::from(want);
+    let buf = ctx.doc.read_range(from, want).ok()?;
+    // 只使用**完整的行**：`from > 0` 时第一段可能是某行的尾巴，跳过它。
+    let mut first = 0usize;
+    if from > 0 {
+        let mut i = 0usize;
+        while i < buf.len() {
+            match buf[i] {
+                b'\r' => {
+                    let crlf = usize::from(buf.get(i + 1) == Some(&b'\n'));
+                    first = i + crlf + 1;
+                    break;
+                }
+                b'\n' => {
+                    first = i + 1;
+                    break;
+                }
+                _ => i += 1,
+            }
+        }
+        if first == 0 {
+            return None; // 一窗里连一条行尾都没有（超长行）：交给按行跳。
+        }
+    }
+    let body = &buf[first..];
+    let base_off = from + first as u64;
+    let mut lines = 0u64;
+    projectdocs_text::for_each_line(body, 0, |_, _, _| lines += 1);
+    if lines == 0 {
+        return None;
+    }
+    let base_line = current.top_line.checked_sub(lines)?;
     let mut view = TextView::new();
-    // 用 `locate_view`：它会把落点对齐到真正的行首（估算的落点可能在某行中间），
-    // 并且**只读 ≤ 128 KiB**。
-    if let Err(_e) = view.locate_view(ctx.doc, pos.byte_offset, pos.line, page, current.columns) {
-        return ScrollOutcome {
-            viewport: vp,
-            dirty: crate::dirty::DirtyRegion::body_only(),
-        };
-    }
-    vp.top_line = view.top_line();
-    vp.exact = pos.exact;
-    vp.bytes_read = view.bytes_read();
-    vp.rows = view.rows().to_vec();
-    debug_assert!(
-        vp.bytes_read as u64
-            <= u64::from(projectdocs_text::SCROLL_READ_BYTES) + u64::from(ESTIMATE_WINDOW),
-        "一次跳转的读取量必须与文件大小无关：{}",
-        vp.bytes_read
+    view.set_wrap(current.wrap);
+    // 只排这一窗，预算给足（窗口 ≤ 128 KiB，行数/视觉行数都有界）。
+    view.layout_from(
+        base_off,
+        base_line,
+        body,
+        usize::MAX,
+        current.columns,
     );
-    let dirty = dirty_for(current, &vp);
-    ScrollOutcome {
-        viewport: vp,
-        dirty,
+    let rows = view.rows();
+    if rows.is_empty() {
+        return None;
     }
+    let take = (k as usize).min(rows.len());
+    Some((
+        rows[rows.len() - take..].to_vec(),
+        buf.len() as u32,
+    ))
 }
 
 /// 索引能否给出这一行的精确偏移（不真的去查，只看它覆盖到哪）。
@@ -330,11 +564,7 @@ fn ctx_has_offset(idx: &LineIndex, line: u64) -> bool {
 /// 状态栏显示 `≈`。这是 SPEC §5.2 的取舍，本函数不试图藏起它。
 fn jump_to_end(current: &Viewport, ctx: &mut ScrollContext<'_>) -> ScrollOutcome {
     let page = current.page_rows.max(1);
-    let mut vp = Viewport {
-        page_rows: page,
-        columns: current.columns,
-        ..Viewport::default()
-    };
+    let mut vp = base_viewport(current);
     let Ok(tail) = last_lines(ctx.doc, page + 2, TAIL_WINDOW) else {
         return ScrollOutcome {
             viewport: vp,
@@ -362,15 +592,37 @@ fn jump_to_end(current: &Viewport, ctx: &mut ScrollContext<'_>) -> ScrollOutcome
         .map(|total| total.saturating_sub(picked.len() as u64));
     // 从这一屏的第一行重新排版：跳转与滚动共用同一条渲染路径，避免两套行号逻辑。
     let mut view = TextView::new();
+    view.set_wrap(current.wrap);
     let line = top_line.unwrap_or(0);
+    // **1.1c**：换行时尾部这几行会折成**多于** `page + 2` 个视觉行。要看到真正的
+    // 文件尾，就得先把尾部窗口排完，再取**最后** `page + 2` 个视觉行 —— 而不是
+    // 从第一行起只排一屏（那会停在文件尾之前好几行）。预算 = 行数 × 每行最多段数。
+    let budget = match current.wrap {
+        Some(w) => picked
+            .len()
+            .saturating_mul((usize::try_from(projectdocs_text::DEFAULT_MAX_COLUMNS / w.max(1)).unwrap_or(0)) + 2)
+            .min(200_000),
+        None => page,
+    };
     if view
-        .locate_view(ctx.doc, first.0, line, page, current.columns)
+        .locate_view(ctx.doc, first.0, line, budget, current.columns)
         .is_ok()
     {
-        vp.top_line = view.top_line();
+        let rows = view.rows();
+        if current.wrap.is_some() && rows.len() > page + 2 {
+            let take = page + 2;
+            vp.rows = rows[rows.len() - take..].to_vec();
+            if let Some(first) = vp.rows.first() {
+                vp.top_line = first.line_no;
+                vp.top_seg = first.seg_index;
+            }
+        } else {
+            vp.top_line = view.top_line();
+            vp.top_seg = view.top_segment_effective();
+            vp.rows = rows.to_vec();
+        }
         vp.exact = top_line.is_some();
         vp.bytes_read = tail.bytes_read;
-        vp.rows = view.rows().to_vec();
     } else {
         vp.bytes_read = tail.bytes_read;
     }

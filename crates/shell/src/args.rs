@@ -142,11 +142,13 @@ pub struct ParsedArgs {
     /// **阶段四 1.1**：`--wrap-probe <文件>`（隐藏）—— 软换行的无屏幕实测。
     ///
     /// 量「这个文件在给定列宽下一屏几行、折了几次、每行最多几列」，不上屏。
-    /// 折行层本身（`crates/text/src/wrap.rs` + `TextView::set_wrap`）已交付；
-    /// **实时编辑器暂不启用换行**，因为光标 / 选区 / 折叠的视觉行映射还没做
-    /// （见 `open_file_indexed` 里那段说明）。所以这里只有探针，没有 `--wrap` 开关。
     pub wrap_probe: bool,
-    /// **阶段四 1.1**：`--wrap-probe` 的列宽（缺省 80）。
+    /// **阶段四 1.1d**：`--wrap` —— 打开时启用软换行（列宽 = 窗口正文列数）。
+    ///
+    /// 运行时也可以 `Alt+Z` 开关；`--wrap-columns N` 会覆盖列宽并**隐含**
+    /// `--wrap`（探针路径也用它）。
+    pub wrap: bool,
+    /// **阶段四 1.1**：`--wrap-probe` / `--wrap` 的列宽（缺省 80 / 窗口宽度）。
     pub wrap_columns: Option<u32>,
     /// **批次 3.2**：`--search-probe <目录>`（隐藏）—— 项目搜索的**首结果**实测。
     ///
@@ -322,6 +324,7 @@ impl ParsedArgs {
             reload_probe: false,
             mutate: None,
             wrap_probe: false,
+            wrap: false,
             wrap_columns: None,
             search_probe: false,
             needle: None,
@@ -392,6 +395,7 @@ where
     let mut reload_probe = false;
     let mut mutate: Option<String> = None;
     let mut wrap_probe = false;
+    let mut wrap = false;
     let mut wrap_columns: Option<u32> = None;
     let mut search_probe = false;
     let mut needle: Option<String> = None;
@@ -457,6 +461,7 @@ where
                     }
                 }
             }
+            "--wrap" => wrap = true,
             "--wrap-probe" => wrap_probe = true,
             "--wrap-columns" => {
                 wrap_columns = Some(
@@ -584,6 +589,7 @@ where
         parsed.quickopen_probe = quickopen_probe;
         parsed.reload_probe = reload_probe;
         parsed.wrap_probe = wrap_probe;
+        parsed.wrap = wrap;
         parsed.wrap_columns = wrap_columns;
         parsed.mutate = mutate.clone();
         parsed.search_probe = search_probe;
@@ -626,6 +632,7 @@ where
             quickopen_probe,
             reload_probe,
             wrap_probe,
+            wrap,
             wrap_columns,
             mutate,
             search_probe,
@@ -658,6 +665,7 @@ where
         parsed.quickopen_probe = quickopen_probe;
         parsed.reload_probe = reload_probe;
         parsed.wrap_probe = wrap_probe;
+        parsed.wrap = wrap;
         parsed.wrap_columns = wrap_columns;
         parsed.mutate = mutate.clone();
         parsed.search_probe = search_probe;
@@ -708,6 +716,7 @@ where
     parsed.quickopen_probe = quickopen_probe;
     parsed.reload_probe = reload_probe;
     parsed.wrap_probe = wrap_probe;
+    parsed.wrap = wrap;
     parsed.wrap_columns = wrap_columns;
     parsed.mutate = mutate.clone();
     parsed.search_probe = search_probe;
@@ -1154,7 +1163,15 @@ mod tests {
         assert_eq!(got.wrap_columns, None);
         let got = p(&["--wrap-probe", "--wrap-columns", "100", "a.txt"]).unwrap();
         assert!(got.wrap_probe);
+        assert!(!got.wrap, "探针本身不打开编辑器换行");
         assert_eq!(got.wrap_columns, Some(100));
+        // **1.1d**：`--wrap` 打开编辑器换行；`--wrap-columns` 隐含启用。
+        let got = p(&["--wrap", "a.txt"]).unwrap();
+        assert!(got.wrap);
+        assert_eq!(got.wrap_columns, None, "缺省列宽 = 窗口正文列数");
+        let got = p(&["--wrap-columns", "60", "a.txt"]).unwrap();
+        assert!(!got.wrap);
+        assert_eq!(got.wrap_columns, Some(60));
         // 非数字列宽是参数错误。
         assert!(matches!(
             p(&["--wrap-probe", "--wrap-columns", "wide", "a"]).unwrap_err(),

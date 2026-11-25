@@ -677,5 +677,200 @@ fn the_grid_scrolls_only_when_the_caret_leaves_the_view() {
     assert_eq!(g.scroll_for(100), Some(96));
 }
 
+// ── 阶段四 1.1c：视觉行版的光标 / 命中 / 选区 ─────────────────────────
+
+/// 把一段字节按给定列宽排成视觉行（与 `TextView` 的 `push_buffer_line` 同规则）。
+fn visual_rows(line: &[u8], line_no: u64, limit: Option<u32>) -> Vec<RenderedRow> {
+    let segs = match limit {
+        None => vec![projectdocs_text::WrapSegment {
+            start: 0,
+            end: line.len() as u32,
+        }],
+        Some(l) => projectdocs_text::wrap_segments(line, l),
+    };
+    let mut out = Vec::new();
+    let mut start_col = 0u32;
+    for (i, seg) in segs.into_iter().enumerate() {
+        let mut rendered = projectdocs_text::RenderedLine::default();
+        projectdocs_text::layout_line(
+            &line[seg.start as usize..seg.end as usize],
+            0,
+            limit.unwrap_or(400).max(2),
+            &mut rendered,
+        );
+        out.push(RenderedRow {
+            line_no,
+            line: rendered.clone(),
+            seg,
+            seg_index: i as u32,
+            start_col,
+            // 这些测试只验证屏幕坐标，不依赖绝对偏移。
+            offset: u64::from(seg.start),
+        });
+        start_col += rendered.columns;
+    }
+    out
+}
+
+/// 整个文档的视觉行（逐行调用 [`visual_rows`]）。
+fn visual_doc(text: &str, limit: Option<u32>) -> Vec<RenderedRow> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut line_no = 0u64;
+    projectdocs_text::for_each_line(bytes, 0, |off, len, _eol| {
+        out.extend(visual_rows(
+            &bytes[off as usize..(off as usize + len as usize)],
+            line_no,
+            limit,
+        ));
+        line_no += 1;
+    });
+    out
+}
+
+#[test]
+fn visual_caret_lands_on_the_segment_row_and_column() {
+    let text = "aaaaaaaaaaaaaaaaaaaaaaaaa";
+    let mut src = Mem::new(text);
+    let rows = visual_rows(text.as_bytes(), 0, Some(10));
+    let cw = 8;
+    let lh = 20;
+    // 第 15 个字节：第 1 段（10..20）里的第 5 列。
+    let r = caret_rect_in(&mut src, &rows, 15, cw, lh, 10, 10).unwrap();
+    assert_eq!((r.0, r.1), (5 * cw, lh));
+    // 第 20 个字节：第 2 段的行首。
+    let r = caret_rect_in(&mut src, &rows, 20, cw, lh, 10, 10).unwrap();
+    assert_eq!((r.0, r.1), (0, 2 * lh));
+    // 行尾：最后一段的第 5 列。
+    let r = caret_rect_in(&mut src, &rows, 25, cw, lh, 10, 10).unwrap();
+    assert_eq!((r.0, r.1), (5 * cw, 2 * lh));
+    // 一屏只要 1 行 → 余量行不画光标。
+    assert!(caret_rect_in(&mut src, &rows, 20, cw, lh, 1, 10).is_none());
+}
+
+#[test]
+fn a_continuation_tab_is_measured_from_the_segment_start() {
+    // "abcde\tX"：整行排版里 Tab 在列 5（只补 3 格），但折行后它落在第 1 段的
+    // 行首（补 4 格）。光标必须按**段内**列画，否则 X 会与光标差 1 列。
+    let text = "abcde\tX";
+    let mut src = Mem::new(text);
+    let rows = visual_rows(text.as_bytes(), 0, Some(5));
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1].start_col, 5);
+    let cw = 8;
+    let lh = 20;
+    let r = caret_rect_in(&mut src, &rows, 6, cw, lh, 10, 5).unwrap();
+    assert_eq!((r.0, r.1), (4 * cw, lh), "X 在续行第 4 列，不是整行列 8-5=3");
+}
+
+#[test]
+fn visual_hit_test_maps_y_and_x_to_the_right_segment() {
+    let text = "aaaaaaaaaaaaaaaaaaaaaaaaa";
+    let mut src = Mem::new(text);
+    let rows = visual_rows(text.as_bytes(), 0, Some(10));
+    let cw = 8;
+    let lh = 20;
+    // 第 1 行（第二段）第 3 列 → 与旧 hit_test 同一套「宽字符落在哪一半」规则：
+    // ASCII 的半宽是 0，点在第 3 列的左缘属于第 3 个字符的右半边 → 它之后（字节 14）。
+    assert_eq!(
+        hit_test_in(&mut src, &rows, 3 * cw, lh, cw, lh, Granularity::Char, 10).head,
+        14
+    );
+    // 第 2 行点最右边 → 夹到这一段的末尾（字节 25）。
+    assert_eq!(
+        hit_test_in(&mut src, &rows, 9_999, 2 * lh, cw, lh, Granularity::Char, 10).head,
+        25
+    );
+}
+
+#[test]
+fn visual_selection_splits_a_wrapped_line() {
+    let text = "aaaaaaaaaaaaaaaaaaaaaaaaa";
+    let mut src = Mem::new(text);
+    let rows = visual_rows(text.as_bytes(), 0, Some(10));
+    // 选字节 5..22：首段 5..10、中段 0..10、尾段 0..2。
+    let got = selection_rows_in(&mut src, &rows, 5, 22, 10, 10);
+    assert_eq!(got, vec![(0, 5, 10), (1, 0, 10), (2, 0, 2)]);
+    // 一屏只要 2 行：第三段不画。
+    let got = selection_rows_in(&mut src, &rows, 5, 22, 2, 10);
+    assert_eq!(got, vec![(0, 5, 10), (1, 0, 10)]);
+}
+
+#[test]
+fn visual_up_down_moves_between_segments_and_keeps_the_visual_column() {
+    let text = "aaaaaaaaaa\nbbbbbbbbbb\n";
+    let mut src = Mem::new(text);
+    let rows = visual_doc(text, Some(5));
+    let page = Page::Visual(VisualRow::rows_from(&rows).expect("有续行"));
+    // 第 0 行第 7 个字节 → 第 1 段的第 2 列。
+    let down = move_caret(&mut src, Caret::at(7), Motion::LineDown, Select::Move, &page);
+    assert_eq!(down.head, 11 + 2, "先落到同一缓冲行的第 2 段，再落到下一行");
+    let up = move_caret(&mut src, down, Motion::LineUp, Select::Move, &page);
+    assert_eq!(up.head, 7, "上下往返必须回到同一个字节（列不漂）");
+}
+
+#[test]
+fn visual_down_walks_through_every_segment_of_a_line() {
+    let text = "aaaaaaaaaa\nbbbbbbbbbb\n";
+    let mut src = Mem::new(text);
+    let rows = visual_doc(text, Some(5));
+    let page = Page::Visual(VisualRow::rows_from(&rows).unwrap());
+    let mut c = Caret::at(0);
+    let mut seen = vec![c.head];
+    for _ in 0..3 {
+        c = move_caret(&mut src, c, Motion::LineDown, Select::Move, &page);
+        seen.push(c.head);
+    }
+    assert_eq!(seen, vec![0, 5, 11, 16], "0 → 5 → 11 → 16（逐个视觉行）");
+}
+
+#[test]
+fn visual_movement_uses_the_segment_tab_stops() {
+    // 第 0 行 "abcde\tX"：续行从 Tab 开始（4 格）。X 在第 4 列。
+    // 从 X 按 ↓：目标行第 4 列 → 字节 4（`YYYY` 的最后一个 Y 之前）。
+    let text = "abcde\tX\nYYYYYYYY\n";
+    let mut src = Mem::new(text);
+    let rows = visual_doc(text, Some(5));
+    let page = Page::Visual(VisualRow::rows_from(&rows).unwrap());
+    let down = move_caret(&mut src, Caret::at(6), Motion::LineDown, Select::Move, &page);
+    assert_eq!(down.head, 8 + 4, "第 1 行第 4 列（Tab 在续行占 4 格）");
+    let _ = rows;
+}
+
+#[test]
+fn unwrapped_visual_functions_match_the_buffer_line_versions() {
+    // 「不换行时逐字节等价」在光标层同样成立：视觉行版必须与旧的 Grid 版逐值相等。
+    let text = "aa\n\tbbb\n世界\nplain";
+    let mut src = Mem::new(text);
+    let rows = visual_doc(text, None);
+    let grid = Grid {
+        top_line: 0,
+        page_rows: 20,
+        columns: 400,
+    };
+    let cw = 8;
+    let lh = 20;
+    for off in 0..=text.len() as u64 {
+        assert_eq!(
+            caret_rect(&mut src, &grid, off, cw, lh),
+            caret_rect_in(&mut src, &rows, off, cw, lh, 20, 400),
+            "offset {off}"
+        );
+    }
+    for y in [0, lh, 2 * lh, 3 * lh, 9_999] {
+        for x in [0, cw, 3 * cw, 9_999] {
+            assert_eq!(
+                hit_test(&mut src, &grid, x, y, cw, lh, Granularity::Char),
+                hit_test_in(&mut src, &rows, x, y, cw, lh, Granularity::Char, 20),
+                "({x}, {y})"
+            );
+        }
+    }
+    assert_eq!(
+        selection_rows(&mut src, &grid, 1, 8),
+        selection_rows_in(&mut src, &rows, 1, 8, 20, 400)
+    );
+}
+
 
 

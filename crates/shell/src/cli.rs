@@ -34,7 +34,6 @@
 /// 两边必须同时改 —— 这正是阶段四 0.4 要修的缺陷的形状。
 pub const UNIMPLEMENTED_FEATURES: &[&str] = &[
     "多光标 / 列选择",
-    "自动换行",
     "正则搜索",
     "落盘模式",
     "主题导入标准格式",
@@ -108,6 +107,8 @@ ProjectDocs editor {VERSION} — 启动极快、打开时间与文件大小无�
       --no-index         不建行索引（状态栏不显示行数；给「只想看文字」用）
       --tier <档位>      手动指定降级档位：full | viewport | structural | plain
                          （SPEC §8.2：用户可手动切换，状态栏显示当前档位）
+      --wrap             启用自动换行（列宽 = 窗口正文列数；Alt+Z 运行时开关）
+      --wrap-columns <N> 指定换行列宽（隐含 --wrap；与 --wrap-probe 共用）
 
 其他：
       --quit-without-save
@@ -165,6 +166,7 @@ ProjectDocs editor {VERSION} — 启动极快、打开时间与文件大小无�
   Ctrl+Shift+S                      另存为（弹系统对话框）
   Ctrl+R                            从磁盘重新载入（外部改动后；脏文档按两次确认）
   Ctrl+Z / Ctrl+Y                   撤销 / 重做
+  Alt+Z                             自动换行开 / 关（列宽 = 当前窗口正文列数）
   Ctrl+A / Ctrl+C / Ctrl+X / Ctrl+V 全选 / 复制 / 剪切 / 粘贴
   Esc                               取消正在进行的保存
   鼠标单击 / 双击 / 三击 / 拖动      定位 / 选词 / 选行 / 扩选

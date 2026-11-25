@@ -1997,6 +1997,12 @@ pub fn draw_frame(
                 // **批次 2.2**：行号与正文跳同样那几行 —— 否则浮层底下会露出一列
                 // 属于被盖住那几行的行号（用户会以为「这些行号对应的是我看到的行」）。
                 for (i, row) in frame.rows.iter().enumerate().take(draw_n).skip(cover) {
+                    // **阶段四 1.1c**：续行不画行号 —— 同一缓冲行的几段视觉行共用一个
+                    // 行号，每段都画会让用户以为「这是一行新行」。行号是**缓冲行**
+                    // 的坐标（与状态栏、Ctrl+G 一致），不是视觉行的坐标。
+                    if row.seg_index > 0 {
+                        continue;
+                    }
                     let label = (row.line_no + 1).to_string();
                     let wide: Vec<u16> = label.encode_utf16().collect();
                     let tw = geo.char_w * wide.len() as i32;

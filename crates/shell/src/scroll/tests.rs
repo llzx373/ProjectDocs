@@ -471,3 +471,116 @@ fn rows_for_height_never_returns_zero() {
     assert_eq!(rows_for_height(600 - 34, 20), 28);
     assert_eq!(rows_for_height(0, 20), 1, "至少一行，否则分页会除零");
 }
+
+// ── 阶段四 1.1c：按视觉行滚动 ─────────────────────────────────────────
+
+/// 6 行 × 20 列；列宽 10 → 每行 2 个视觉行。
+fn wrapped_ctx(
+    doc: &mut Document,
+    data_len: u64,
+) -> (
+    Viewport,
+    projectdocs_core::LineIndex,
+    u64,
+) {
+    let idx = projectdocs_core::IndexBuild::new().build(doc, None).unwrap();
+    let vp = Viewport {
+        page_rows: 2,
+        columns: 10,
+        wrap: Some(10),
+        ..Viewport::default()
+    };
+    (vp, idx, data_len)
+}
+
+#[test]
+fn visual_wheel_scroll_moves_by_visual_rows() {
+    let data = numbered(6, 20);
+    let (f, mut doc) = open(&data);
+    let (vp0, mut idx, len) = wrapped_ctx(&mut doc, data.len() as u64);
+    let mut c = ctx(&mut doc, Some(&mut idx), len);
+    let warm = scroll(&vp0, &mut c, ScrollRequest::ToLine(0), 1);
+    assert_eq!((warm.viewport.top_line, warm.viewport.top_seg), (0, 0));
+    assert!(warm.viewport.rows.len() >= 2);
+    let out = scroll(&warm.viewport, &mut c, ScrollRequest::Lines(1), 1);
+    assert_eq!(
+        (out.viewport.top_line, out.viewport.top_seg),
+        (0, 1),
+        "滚轮一格 = 一个视觉行，不是一整个缓冲行"
+    );
+    assert_eq!(out.viewport.rows[0].seg_index, 1);
+    assert!(
+        out.viewport.bytes_read as u64 <= u64::from(projectdocs_text::SCROLL_READ_BYTES),
+        "视觉行滚动的读取量仍受 128 KiB 约束"
+    );
+    let _ = f;
+}
+
+#[test]
+fn visual_page_down_moves_exactly_one_screen_of_visual_rows() {
+    let data = numbered(6, 20);
+    let (f, mut doc) = open(&data);
+    let (vp0, mut idx, len) = wrapped_ctx(&mut doc, data.len() as u64);
+    let mut c = ctx(&mut doc, Some(&mut idx), len);
+    let warm = scroll(&vp0, &mut c, ScrollRequest::ToLine(0), 1);
+    let out = scroll(&warm.viewport, &mut c, ScrollRequest::Page(1), 1);
+    // 一屏 2 个视觉行：从 (0,0) 往下 2 行 = 第 1 条的段 0。
+    assert_eq!((out.viewport.top_line, out.viewport.top_seg), (1, 0));
+    assert_eq!(out.viewport.rows[0].line_no, 1);
+    assert_eq!(out.viewport.rows[0].seg_index, 0);
+    let _ = f;
+}
+
+#[test]
+fn visual_scroll_up_goes_back_one_visual_row_across_lines() {
+    let data = numbered(6, 20);
+    let (f, mut doc) = open(&data);
+    let (vp0, mut idx, len) = wrapped_ctx(&mut doc, data.len() as u64);
+    let mut c = ctx(&mut doc, Some(&mut idx), len);
+    let warm = scroll(&vp0, &mut c, ScrollRequest::ToLine(2), 1);
+    assert_eq!(warm.viewport.top_line, 2);
+    let out = scroll(&warm.viewport, &mut c, ScrollRequest::Lines(-1), 1);
+    assert_eq!(
+        (out.viewport.top_line, out.viewport.top_seg),
+        (1, 1),
+        "上滚一格 = 上一行的最后一个视觉行"
+    );
+    assert!(
+        out.viewport.bytes_read as u64 <= u64::from(projectdocs_text::SCROLL_READ_BYTES),
+        "回看窗口也必须 ≤ 128 KiB"
+    );
+    let _ = f;
+}
+
+#[test]
+fn visual_scroll_up_inside_the_top_line_lands_on_the_previous_segment() {
+    let data = numbered(6, 20);
+    let (f, mut doc) = open(&data);
+    let (vp0, mut idx, len) = wrapped_ctx(&mut doc, data.len() as u64);
+    let mut c = ctx(&mut doc, Some(&mut idx), len);
+    let warm = scroll(&vp0, &mut c, ScrollRequest::ToLine(0), 1);
+    let down = scroll(&warm.viewport, &mut c, ScrollRequest::Lines(1), 1);
+    assert_eq!((down.viewport.top_line, down.viewport.top_seg), (0, 1));
+    let up = scroll(&down.viewport, &mut c, ScrollRequest::Lines(-1), 1);
+    assert_eq!((up.viewport.top_line, up.viewport.top_seg), (0, 0));
+    assert_eq!(up.viewport.rows[0].seg_index, 0);
+    let _ = f;
+}
+
+#[test]
+fn jump_to_end_shows_the_last_visual_rows_when_wrapped() {
+    let data = numbered(6, 20);
+    let (f, mut doc) = open(&data);
+    let (vp0, mut idx, len) = wrapped_ctx(&mut doc, data.len() as u64);
+    let mut c = ctx(&mut doc, Some(&mut idx), len);
+    let out = scroll(&vp0, &mut c, ScrollRequest::ToEnd, 1);
+    assert_eq!(out.viewport.rows.len(), 4, "一屏 2 行 + 2 行余量");
+    let last = out.viewport.rows.last().unwrap();
+    assert_eq!(last.line_no, 5, "最后一行必须在屏幕上");
+    assert_eq!(last.seg.end, 20, "最后一段必须覆盖到行尾");
+    assert_eq!(
+        out.viewport.top_line, 4,
+        "顶行是「最后 4 个视觉行」的第一条（第 4 条的段 0）"
+    );
+    let _ = f;
+}
