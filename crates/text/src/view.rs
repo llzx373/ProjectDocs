@@ -93,6 +93,15 @@ pub struct TextView {
     /// 代价是「窗口第一行」被保守对待（8 KiB 内没有行尾就算超长），
     /// 而收益是**多读 8 KiB 而不是多扫一行**（一行可以是 100 MB）。
     long_lines: bool,
+    /// **阶段四 1.1**：这一屏是否按视觉行（软换行）排版。
+    ///
+    /// `None`（缺省）= 不换行：每一缓冲行排成一行 `RenderedRow`，与 1.1 之前**逐字节
+    /// 相同**。`Some(limit)` = 按最多 `limit` 列折行：一个缓冲行可能产出**多个**
+    /// `RenderedRow`，它们的 `line_no` 相同（都是那个缓冲行），渲染层据此画多行。
+    ///
+    /// 这个开关由打开时决定一次（`--wrap` 或语言/档位策略），整屏一致 —— 与
+    /// `encoding` 同一条纪律：同一屏的行不能一半折一半不折。
+    wrap_columns: Option<u32>,
 }
 
 impl TextView {
@@ -149,6 +158,19 @@ impl TextView {
     /// 本文件当前的编码。
     pub fn encoding(&self) -> crate::encoding::Encoding {
         self.encoding
+    }
+
+    /// **阶段四 1.1**：设定软换行的列宽（`None` = 不换行）。
+    ///
+    /// 必须在任何 `load_*` / `layout_*` 之前调用一次（与 [`set_encoding`] 同一条纪律）。
+    /// 缺省是 `None` —— 那正是「1.1 之前」的形态，所以既有调用点一行都不用改。
+    pub fn set_wrap(&mut self, columns: Option<u32>) {
+        self.wrap_columns = columns.map(|c| c.max(1));
+    }
+
+    /// **阶段四 1.1**：当前的软换行列宽（`None` = 不换行）。
+    pub fn wrap_columns(&self) -> Option<u32> {
+        self.wrap_columns
     }
 
     /// 是否什么都没排（空文件 / 打开失败）。
@@ -359,7 +381,11 @@ impl TextView {
 
         // 预算：只在需要的前 `want` 行上做排版。`for_each_line` 会把整段都切一遍
         // （R4 的索引需要那个），但**布局**只做前 `want` 行 —— 省下的是排版与 UTF-16 转换。
+        //
+        // **阶段四 1.1**：换行开着时「一行」可能产出多个视觉行。这里用两个计数：
+        // `buffer_line`（逐个缓冲行 +1）与 `rows`（逐个视觉行 +1，`want` 管的是它）。
         let mut row_buf = RenderedLine::default();
+        let mut buffer_line = first_line;
         for_each_line(rest, skip_off, |off, len, _eol| {
             self.scanned_lines += 1;
             if self.rows.len() >= want {
@@ -374,25 +400,75 @@ impl TextView {
                 return;
             }
             let slice = &rest[rel..rel + len as usize];
-            layout_line(slice, 0, max_cols, &mut row_buf);
-            self.rows.push(RenderedRow {
-                line_no: first_line + self.rows.len() as u64,
-                line: row_buf.clone(),
-            });
+            self.push_buffer_line(slice, buffer_line, want, max_cols, &mut row_buf);
+            buffer_line += 1;
         });
         // 丢掉「被截断的那半行」本身 —— 它是 `rest` 的第一项，且只有在 `skip > 0`
         // 且它确实是 `base_line` 的尾巴时才该丢。判据是「它没有行首」：
         // 它的行号就是 `base_line`，而用户要看的 `base_line` 那一行我们只拿到了后半截。
+        //
+        // **阶段四 1.1**：换行开着时 `base_line` 那半行可能已经折出**多个**视觉行
+        // （全带着 `line_no == first_line`）。要丢掉的是**它们全部**，而不是只删
+        // index 0 —— 否则会留下一段「没有行首的续行」浮在顶上。而剩下的行号是
+        // `push_buffer_line` 逐个设好的（同一个缓冲行的所有视觉行共享 `line_no`），
+        // 所以这里**不再重编号**：重编号会把续行压成连续的假行号。
         if skip > 0 && !self.rows.is_empty() {
-            self.rows.remove(0);
+            let drop = self
+                .rows
+                .iter()
+                .take_while(|r| r.line_no == first_line)
+                .count()
+                .max(1);
+            self.rows.drain(0..drop.min(self.rows.len()));
             self.top_line = first_line + 1;
-            for (i, r) in self.rows.iter_mut().enumerate() {
-                r.line_no = self.top_line + i as u64;
-            }
         }
         // R7：把「这一屏有没有超长行」收敛成一个布尔值。`apply()` 在 `layout_line`
         // 里已经按行打过标记，这里只是把它们聚起来（`RenderedLine` 才是判定点）。
         self.long_lines |= crate::longline::any_long(&self.rows);
+    }
+
+    /// **阶段四 1.1**：把一个缓冲行排成一或**多个**视觉行，追加进 `self.rows`。
+    ///
+    /// # 不换行时与 1.1 之前逐字节相同
+    ///
+    /// `wrap_columns == None`（或这一行放得下）时，`wrap::segments` 只给一段覆盖整行
+    /// —— 于是这里就是原来那句 `layout_line(...)` + `push`，输出**逐字节相同**
+    /// （`wrap_off_matches_the_pre_wrap_layout` 钉住这一点）。
+    ///
+    /// # 换行时
+    ///
+    /// 一行切成 N 段 → 推 N 个 `RenderedRow`，每个的 `line_no` 都是**同一个**缓冲行号
+    /// （渲染层靠它画行号、靠顺序画位置）。`want` 是「还要几行」，不够就停 ——
+    /// 一屏底部允许被一个折行的后半截截住。
+    fn push_buffer_line(
+        &mut self,
+        slice: &[u8],
+        line_no: u64,
+        want: usize,
+        max_cols: u32,
+        row_buf: &mut RenderedLine,
+    ) {
+        let segs = match self.wrap_columns {
+            // 不换行：一段覆盖整行（与 1.1 之前完全相同）。
+            None => vec![crate::wrap::Segment {
+                start: 0,
+                end: slice.len() as u32,
+            }],
+            Some(limit) => crate::wrap::segments(slice, limit.min(max_cols)),
+        };
+        for seg in segs {
+            if self.rows.len() >= want {
+                return;
+            }
+            let seg_bytes = &slice[seg.start as usize..seg.end as usize];
+            // 续行（不是这一行的第一段）从**第 0 列**开始排版：视觉上是新的一行，
+            // Tab 制表位也从 0 起算（与「新起一行」一致）。
+            layout_line(seg_bytes, 0, max_cols, row_buf);
+            self.rows.push(RenderedRow {
+                line_no,
+                line: row_buf.clone(),
+            });
+        }
     }
 
     /// **R6**：把一段非 UTF-8 字节解码成 UTF-8，再按行排版。
@@ -419,6 +495,7 @@ impl TextView {
         let mut dec = crate::encoding::LineDecoder::new(self.encoding);
         let text = dec.decode_all(rest);
         let mut row_buf = RenderedLine::default();
+        let mut buffer_line = first_line;
         for_each_line(text.as_bytes(), 0, |off, len, _eol| {
             self.scanned_lines += 1;
             if self.rows.len() >= want {
@@ -429,18 +506,19 @@ impl TextView {
                 return;
             }
             let slice = &text.as_bytes()[rel..rel + len as usize];
-            layout_line(slice, 0, max_cols, &mut row_buf);
-            self.rows.push(RenderedRow {
-                line_no: first_line + self.rows.len() as u64,
-                line: row_buf.clone(),
-            });
+            // **阶段四 1.1**：解码路径同样支持换行（与 UTF-8 路径共用 `push_buffer_line`）。
+            self.push_buffer_line(slice, buffer_line, want, max_cols, &mut row_buf);
+            buffer_line += 1;
         });
         if drop_first && !self.rows.is_empty() {
-            self.rows.remove(0);
+            let drop = self
+                .rows
+                .iter()
+                .take_while(|r| r.line_no == first_line)
+                .count()
+                .max(1);
+            self.rows.drain(0..drop.min(self.rows.len()));
             self.top_line = first_line + 1;
-            for (i, r) in self.rows.iter_mut().enumerate() {
-                r.line_no = self.top_line + i as u64;
-            }
         }
         // R7：解码路径同样要聚合（非 UTF-8 文件里的超长行一样要保护）。
         self.long_lines |= crate::longline::any_long(&self.rows);
@@ -720,6 +798,73 @@ mod tests {
         let got = v.load_window(&mut doc, 0, 0, 26, 200, 0).unwrap();
         assert_eq!(got, 0);
         assert!(v.is_empty());
+        let _ = std::fs::remove_file(p);
+    }
+
+    // ── 阶段四 1.1：软换行 ───────────────────────────────────────────────
+
+    /// 把视图排出来的行拍成 `(line_no, 文本)`，便于比较换行开关前后。
+    fn rows_of(v: &TextView) -> Vec<(u64, String)> {
+        v.rows()
+            .iter()
+            .map(|r| (r.line_no, String::from_utf16(&r.line.units).unwrap()))
+            .collect()
+    }
+
+    #[test]
+    fn wrap_off_matches_the_pre_wrap_layout_byte_for_byte() {
+        // **最重要的等价断言**：不调 `set_wrap`（= 1.1 之前的形态）时，输出与
+        // 逐行 `layout_line` 完全相同。
+        let (p, mut doc) = open(b"hello\nlonger line here\nshort\n");
+        let mut v = TextView::new();
+        assert_eq!(v.wrap_columns(), None, "缺省不换行");
+        v.load_first_screen(&mut doc, 10, 200).unwrap();
+        assert_eq!(
+            rows_of(&v),
+            vec![
+                (0, "hello".to_string()),
+                (1, "longer line here".to_string()),
+                (2, "short".to_string()),
+            ]
+        );
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn wrapping_a_long_line_yields_multiple_rows_sharing_one_line_number() {
+        // 宽度 10：一行 25 个字符折成 3 个视觉行，都带 line_no = 0。
+        let (p, mut doc) = open(b"aaaaaaaaaaaaaaaaaaaaaaaaa\nnext\n");
+        let mut v = TextView::new();
+        v.set_wrap(Some(10));
+        v.load_first_screen(&mut doc, 10, 400).unwrap();
+        let rows = rows_of(&v);
+        assert_eq!(rows[0], (0, "aaaaaaaaaa".to_string()));
+        assert_eq!(rows[1], (0, "aaaaaaaaaa".to_string()));
+        assert_eq!(rows[2], (0, "aaaaa".to_string()));
+        // 下一缓冲行还是 line_no = 1。
+        assert_eq!(rows[3], (1, "next".to_string()));
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn wrapping_a_short_line_is_one_row() {
+        let (p, mut doc) = open(b"hi\n");
+        let mut v = TextView::new();
+        v.set_wrap(Some(80));
+        v.load_first_screen(&mut doc, 10, 400).unwrap();
+        assert_eq!(rows_of(&v), vec![(0, "hi".to_string())]);
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn wrapping_respects_the_visible_row_budget() {
+        // 一屏只要 3 行：一行折出很多视觉行时，填满就停。
+        let line = vec![b'x'; 200];
+        let (p, mut doc) = open(&line);
+        let mut v = TextView::new();
+        v.set_wrap(Some(10));
+        v.load_first_screen(&mut doc, 3, 400).unwrap();
+        assert!(v.rows().len() <= 3 + SCROLL_MARGIN, "不超过可见行 + 余量");
         let _ = std::fs::remove_file(p);
     }
 }

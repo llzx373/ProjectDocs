@@ -139,6 +139,15 @@ pub struct ParsedArgs {
     pub reload_probe: bool,
     /// **批次 1.2**：`--mutate <方式>` —— `--reload-probe` 要制造的改动。
     pub mutate: Option<String>,
+    /// **阶段四 1.1**：`--wrap-probe <文件>`（隐藏）—— 软换行的无屏幕实测。
+    ///
+    /// 量「这个文件在给定列宽下一屏几行、折了几次、每行最多几列」，不上屏。
+    /// 折行层本身（`crates/text/src/wrap.rs` + `TextView::set_wrap`）已交付；
+    /// **实时编辑器暂不启用换行**，因为光标 / 选区 / 折叠的视觉行映射还没做
+    /// （见 `open_file_indexed` 里那段说明）。所以这里只有探针，没有 `--wrap` 开关。
+    pub wrap_probe: bool,
+    /// **阶段四 1.1**：`--wrap-probe` 的列宽（缺省 80）。
+    pub wrap_columns: Option<u32>,
     /// **批次 3.2**：`--search-probe <目录>`（隐藏）—— 项目搜索的**首结果**实测。
     ///
     /// # 它回答的正是批次 3.2 的验收问题
@@ -312,6 +321,8 @@ impl ParsedArgs {
             quickopen_probe: false,
             reload_probe: false,
             mutate: None,
+            wrap_probe: false,
+            wrap_columns: None,
             search_probe: false,
             needle: None,
             runs: None,
@@ -380,6 +391,8 @@ where
     let mut quickopen_probe = false;
     let mut reload_probe = false;
     let mut mutate: Option<String> = None;
+    let mut wrap_probe = false;
+    let mut wrap_columns: Option<u32> = None;
     let mut search_probe = false;
     let mut needle: Option<String> = None;
     let mut runs: Option<usize> = None;
@@ -443,6 +456,14 @@ where
                         ))
                     }
                 }
+            }
+            "--wrap-probe" => wrap_probe = true,
+            "--wrap-columns" => {
+                wrap_columns = Some(
+                    take_value(&mut iter, "--wrap-columns")?
+                        .parse()
+                        .map_err(|_| ArgError::BadValue("--wrap-columns 需要正整数".into()))?,
+                );
             }
             // **批次 3.2**：项目搜索的首结果实测（见 `ParsedArgs::search_probe`）。
             "--search-probe" => search_probe = true,
@@ -562,6 +583,8 @@ where
         parsed.tree_probe = tree_probe;
         parsed.quickopen_probe = quickopen_probe;
         parsed.reload_probe = reload_probe;
+        parsed.wrap_probe = wrap_probe;
+        parsed.wrap_columns = wrap_columns;
         parsed.mutate = mutate.clone();
         parsed.search_probe = search_probe;
         parsed.needle = needle.clone();
@@ -602,6 +625,8 @@ where
             tree_probe,
             quickopen_probe,
             reload_probe,
+            wrap_probe,
+            wrap_columns,
             mutate,
             search_probe,
             needle,
@@ -632,6 +657,8 @@ where
         parsed.tree_probe = tree_probe;
         parsed.quickopen_probe = quickopen_probe;
         parsed.reload_probe = reload_probe;
+        parsed.wrap_probe = wrap_probe;
+        parsed.wrap_columns = wrap_columns;
         parsed.mutate = mutate.clone();
         parsed.search_probe = search_probe;
         parsed.needle = needle.clone();
@@ -680,6 +707,8 @@ where
     parsed.tree_probe = tree_probe;
     parsed.quickopen_probe = quickopen_probe;
     parsed.reload_probe = reload_probe;
+    parsed.wrap_probe = wrap_probe;
+    parsed.wrap_columns = wrap_columns;
     parsed.mutate = mutate.clone();
     parsed.search_probe = search_probe;
     parsed.needle = needle.clone();
@@ -1115,6 +1144,22 @@ mod tests {
             p(&["--save-as", "o", "--encoding"]).unwrap_err(),
             ArgError::MissingValue("--encoding")
         );
+    }
+
+    #[test]
+    fn wrap_flags_parse() {
+        // 1.1：只有探针（实时编辑器暂不启用换行，见 `wrap_probe` 的字段文档）。
+        let got = p(&["a.txt"]).unwrap();
+        assert!(!got.wrap_probe);
+        assert_eq!(got.wrap_columns, None);
+        let got = p(&["--wrap-probe", "--wrap-columns", "100", "a.txt"]).unwrap();
+        assert!(got.wrap_probe);
+        assert_eq!(got.wrap_columns, Some(100));
+        // 非数字列宽是参数错误。
+        assert!(matches!(
+            p(&["--wrap-probe", "--wrap-columns", "wide", "a"]).unwrap_err(),
+            ArgError::BadValue(_)
+        ));
     }
 
     #[test]

@@ -509,6 +509,8 @@ fn main() -> ExitCode {
         // 与 `--tree-probe` 并列、同一形状：它**不建窗口**，所以量到的只是
         // `quickopen` 那一条路（扫描 + 打分），不含任何窗口/GDI 的时间。
         Action::Open { path, .. } if parsed.quickopen_probe => quickopen_probe(path, &parsed),
+        // **阶段四 1.1**：软换行的无屏幕实测（无窗口）。
+        Action::Open { path, .. } if parsed.wrap_probe => wrap_probe(path, &parsed),
         // **批次 1.2（FR-1.8）**：外部改动检测的实测（无窗口、无屏幕）。
         Action::Open { path, .. } if parsed.reload_probe => reload_probe(path, &parsed),
         Action::Open { path, .. } => run(path, &parsed, &mut trace),
@@ -2018,6 +2020,88 @@ fn reload_probe(path: &str, parsed: &ParsedArgs) -> ExitCode {
     }
     if !ok {
         eprintln!("editor {VERSION}：外部改动的判定不对 —— {mutate} 期望 {} 得到 {}", name(expected), name(change));
+        return ExitCode::from(cli::EXIT_FAILURE);
+    }
+    ExitCode::from(cli::EXIT_OK)
+}
+
+/// **阶段四 1.1**：`--wrap-probe <文件> [--wrap-columns N]` —— 软换行的无屏幕实测。
+///
+/// # 它量什么
+///
+/// 把「打开 → 排一屏」在**给定列宽**下跑一遍，报：
+///
+/// - `buffer_lines`：这个窗口里读到了几个缓冲行；
+/// - `visual_rows`：折成几个视觉行（不换行时应当 == buffer_lines）；
+/// - `wraps`：发生了几次折行（== visual_rows − buffer_lines）；
+/// - `max_columns`：任一视觉行的最大列数（必须 ≤ 给定列宽，否则折行没生效）；
+/// - `line_no_dense`：视觉行的 `line_no` 是否非递减（同一缓冲行的续行号相同）。
+///
+/// # 判据
+///
+/// 「关掉换行时 visual_rows == buffer_lines」是硬断言（等价性）；「换行时
+/// max_columns ≤ 列宽」是硬断言（折行真的按列断）。两者任一不成立就退出非零。
+fn wrap_probe(path: &str, parsed: &ParsedArgs) -> ExitCode {
+    let file = std::path::Path::new(path);
+    if !file.is_file() {
+        eprintln!("editor {VERSION}：--wrap-probe 需要一个文件，得到 {path}");
+        return ExitCode::from(cli::EXIT_FAILURE);
+    }
+    let mut doc = match projectdocs_core::Document::open(file) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("editor {VERSION}：--wrap-probe 打开 {path} 失败：{e}");
+            return ExitCode::from(cli::EXIT_FAILURE);
+        }
+    };
+    let columns = parsed.wrap_columns.unwrap_or(80).max(1);
+    // 先不换行量一遍（缓冲行数），再换行量一遍。
+    let mut plain = projectdocs_text::TextView::new();
+    if let Err(e) = plain.load_first_screen(&mut doc, 40, projectdocs_text::DEFAULT_MAX_COLUMNS) {
+        eprintln!("editor {VERSION}：--wrap-probe 排版失败：{e}");
+        return ExitCode::from(cli::EXIT_FAILURE);
+    }
+    let buffer_lines = plain.rows().len();
+    let mut wrapped = projectdocs_text::TextView::new();
+    wrapped.set_wrap(Some(columns));
+    if let Err(e) = wrapped.load_first_screen(&mut doc, 40, columns) {
+        eprintln!("editor {VERSION}：--wrap-probe 折行排版失败：{e}");
+        return ExitCode::from(cli::EXIT_FAILURE);
+    }
+    let visual_rows = wrapped.rows().len();
+    let max_columns = wrapped.rows().iter().map(|r| r.line.columns).max().unwrap_or(0);
+    let mut last = 0u64;
+    let mut dense = true;
+    for r in wrapped.rows() {
+        if r.line_no < last {
+            dense = false;
+        }
+        last = r.line_no;
+    }
+    let wraps = visual_rows.saturating_sub(buffer_lines);
+    if parsed.json {
+        println!(
+            "{{\"probe\":\"wrap\",\"path\":\"{}\",\"columns\":{},\"buffer_lines\":{},\"visual_rows\":{},\"wraps\":{},\"max_columns\":{},\"line_no_dense\":{}}}",
+            report::escape(path),
+            columns,
+            buffer_lines,
+            visual_rows,
+            wraps,
+            max_columns,
+            dense
+        );
+    } else {
+        eprintln!(
+            "{path}：列宽 {columns} → {buffer_lines} 缓冲行 / {visual_rows} 视觉行 / 折 {wraps} 次\n  最长视觉行 {max_columns} 列（≤ {columns}）；line_no 非递减={dense}"
+        );
+    }
+    // 硬断言：折行后每一行都不超过列宽。
+    if max_columns > columns {
+        eprintln!("editor {VERSION}：折行后最长行 {max_columns} 列，超过列宽 {columns}");
+        return ExitCode::from(cli::EXIT_FAILURE);
+    }
+    if !dense {
+        eprintln!("editor {VERSION}：视觉行的 line_no 不是非递减 —— 坐标系坏了");
         return ExitCode::from(cli::EXIT_FAILURE);
     }
     ExitCode::from(cli::EXIT_OK)

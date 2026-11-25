@@ -54,6 +54,7 @@ pub mod tier;
 pub mod transcode;
 pub mod view;
 pub mod width;
+pub mod wrap;
 
 pub use conformance::{load as load_conformance, FileConformance, OverSizeMode};
 
@@ -71,6 +72,7 @@ pub use view::{
     visible_rows, RenderedRow, TextView, FIRST_SCREEN_READ_BYTES, SCROLL_MARGIN, SCROLL_READ_BYTES,
 };
 pub use width::{char_width, decode_lossy, next_char, tab_advance, Decoded, Utf8Stream, TAB_WIDTH};
+pub use wrap::{segments as wrap_segments, Segment as WrapSegment};
 
 /// 判定 `b` 作为行尾首字节时**至少**占多少字节。
 ///
