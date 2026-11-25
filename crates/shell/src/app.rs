@@ -1210,6 +1210,12 @@ pub struct WindowRun {
     pub quit_after_save: bool,
     /// **P6**：命令行开关 `--quit-without-save`（关窗不问，直接退出；仍写备份）。
     pub force_quit: bool,
+    /// **批次 1.2（FR-1.8）**：`Ctrl+R` 的「二次确认」状态。
+    ///
+    /// 脏文档第一次按 `Ctrl+R` 只提示（重载会丢改动），第二次才真的重载。
+    /// 任何其它动作都该把它清掉 —— 本字段在 `run_op` 的 `Reload` 之外的路径上
+    /// **不被读取**，所以它只会影响紧接着的那一次 `Ctrl+R`（比「用时间窗」简单）。
+    pub reload_confirm: bool,
     /// **P6**：打开这个文件时发现的崩溃备份（`None` = 没有）。
     ///
     /// 发现它的动作（`recovery::find_for`）发生在**首帧提交之后**（见
@@ -5302,51 +5308,7 @@ pub fn run_window(
     // 视口顶行的行首。打开失败 / 二进制档不给编辑器（按键路径因此整体不生效，
     // 而不是「能按键但什么都不会发生」）。
     let mut opened = opened;
-    let editing = if opened.error.is_none() && opened.doc.is_some() {
-        // 换行风格取自 `conformance.eol`（需求：按文档的换行符风格插入）。
-        // `Mixed` 与 `Lf` 都按 LF 插：混合文件里没有「正确」答案，而 LF 是绝大多数
-        // 文件的风格。`Cr` 只在真的识别成纯 CR 文件时才用。
-        let eol: &'static [u8] = match opened.conformance.as_ref().map(|c| c.eol) {
-            Some(projectdocs_text::eol::Eol::Crlf) => b"\r\n",
-            Some(projectdocs_text::eol::Eol::Cr) => b"\r",
-            _ => b"\n",
-        };
-        // **T3 修复（阶段四 §3）**：起点是**视口顶行的第一个字节**。
-        //
-        // 这里曾经写的是 `doc.offset_of_line(opened.view.top_line())` —— 而
-        // `open_file_indexed` 刚刚建好 `view`，片段树的行数**一个都还没数过**，于是
-        // `offset_of_line` 回退到「按 I/O 数行」，把整个文件扫一遍再回答一个它本来就
-        // 已经知道的答案（1 GiB 实测 **1,056,855 µs**）。见
-        // `start_of_view_top` 与 `research/phase-4/T3-INVESTIGATION.md`。
-        // `start_of_view_top` 的文档解释了为什么这里可以不要那次查询：
-        // `open_file_indexed` 刚建好的 `view` 的顶行**就是第 0 行**。下面这条
-        // `debug_assert!` 是那条论证的运行时版本 —— 只在测试/调试构建里求值
-        // （`--release` 的验收构建里一次都不算，所以 `-Verify` 量到的 T3 里没有它）。
-        // 它红了就说明论证已经不成立，**该回来重新论证**，而不是把断言删掉。
-        debug_assert_eq!(
-            opened.view.top_line(),
-            0,
-            "打开路径上视口顶行必须是 0（见 start_of_view_top 的文档）"
-        );
-        let start = start_of_view_top(&mut opened);
-        // **0.2**：缩进策略在这里定下（按识别出的语言 + 环境变量覆盖），整场会话不变。
-        // 语言取的是与高亮**同一个**来源（`conformance.lang`）—— 两处各调一次
-        // `lang::detect` 会让「高亮认为是 Rust、缩进认为是纯文本」这种分叉有可能发生。
-        let indent_lang = opened
-            .conformance
-            .as_ref()
-            .map_or(projectdocs_text::Lang::PlainText, |c| c.lang);
-        // `Prefs::from_env` 读两次环境变量；它在这里**只发生一次**（打开路径上），
-        // 不在按键路径上。
-        let indent = crate::indent::Prefs::from_env().style(indent_lang);
-        Some(Editing {
-            editor: crate::editor::Editor::new(start, eol, readonly),
-            last_reflow_us: 0,
-            indent,
-        })
-    } else {
-        None
-    };
+    let editing = build_editing(&mut opened, readonly);
 
     // **P8**：高亮的两个输入在缓冲被移进容器**之前**取出来 —— 其实现在已经不需要
     // 「提前取」了（`Buffer::new` 自己从 `opened` 里取 `lang` / `tier`），
@@ -5370,6 +5332,7 @@ pub fn run_window(
         asking_close: false,
         quit_after_save: false,
         force_quit: false,
+        reload_confirm: false,
         backup_found: None,
         search: None,
         // **批次 2.2**：启动时**没有**快速打开（连一份空清单都没建）——
@@ -6543,6 +6506,175 @@ pub fn poll_index(hwnd: HWND, run: &mut WindowRun, trace: &mut StartupTrace) -> 
     true
 }
 
+/// **批次 1.2 抽出**：按一个刚打开的结果建编辑器（打开路径与重载路径共用）。
+///
+/// 抽出来的理由与 `start_of_view_top` 相同：这段逻辑里那句 `debug_assert!`（顶行必须
+/// 是 0）与「缩进策略只在打开时定一次」的纪律，在两条路径上必须**逐字相同**。
+/// 重载若自己复写一遍，两处迟早分叉 —— 而分叉的症状是「重载后的文件按另一种缩进」。
+fn build_editing(opened: &mut OpenResult, readonly: bool) -> Option<Editing> {
+    if opened.error.is_some() || opened.doc.is_none() {
+        return None;
+    }
+    // 换行风格取自 `conformance.eol`（需求：按文档的换行符风格插入）。
+    // `Mixed` 与 `Lf` 都按 LF 插：混合文件里没有「正确」答案，而 LF 是绝大多数
+    // 文件的风格。`Cr` 只在真的识别成纯 CR 文件时才用。
+    let eol: &'static [u8] = match opened.conformance.as_ref().map(|c| c.eol) {
+        Some(projectdocs_text::eol::Eol::Crlf) => b"\r\n",
+        Some(projectdocs_text::eol::Eol::Cr) => b"\r",
+        _ => b"\n",
+    };
+    // **T3 修复（阶段四 §3）**：起点是**视口顶行的第一个字节**。
+    //
+    // 这里曾经写的是 `doc.offset_of_line(opened.view.top_line())` —— 而
+    // `open_file_indexed` 刚刚建好 `view`，片段树的行数**一个都还没数过**，于是
+    // `offset_of_line` 回退到「按 I/O 数行」，把整个文件扫一遍再回答一个它本来就
+    // 已经知道的答案（1 GiB 实测 **1,056,855 µs**）。见
+    // `start_of_view_top` 与 `research/phase-4/T3-INVESTIGATION.md`。
+    // `start_of_view_top` 的文档解释了为什么这里可以不要那次查询：
+    // `open_file_indexed` 刚建好的 `view` 的顶行**就是第 0 行**。下面这条
+    // `debug_assert!` 是那条论证的运行时版本 —— 只在测试/调试构建里求值
+    // （`--release` 的验收构建里一次都不算，所以 `-Verify` 量到的 T3 里没有它）。
+    // 它红了就说明论证已经不成立，**该回来重新论证**，而不是把断言删掉。
+    debug_assert_eq!(
+        opened.view.top_line(),
+        0,
+        "打开路径上视口顶行必须是 0（见 start_of_view_top 的文档）"
+    );
+    let start = start_of_view_top(opened);
+    // **0.2**：缩进策略在这里定下（按识别出的语言 + 环境变量覆盖），整场会话不变。
+    // 语言取的是与高亮**同一个**来源（`conformance.lang`）—— 两处各调一次
+    // `lang::detect` 会让「高亮认为是 Rust、缩进认为是纯文本」这种分叉有可能发生。
+    let indent_lang = opened
+        .conformance
+        .as_ref()
+        .map_or(projectdocs_text::Lang::PlainText, |c| c.lang);
+    // `Prefs::from_env` 读两次环境变量；它在这里**只发生一次**（打开路径上），
+    // 不在按键路径上。
+    let indent = crate::indent::Prefs::from_env().style(indent_lang);
+    Some(Editing {
+        editor: crate::editor::Editor::new(start, eol, readonly),
+        last_reflow_us: 0,
+        indent,
+    })
+}
+
+/// **批次 1.2（FR-1.8）**：每轮消息间隙查一次「当前文件被外部改了吗」。
+///
+/// # 为什么挂在消息间隙上（而不是一条监听线程 / 一个定时器）
+///
+/// 与 `poll_index` / `poll_save` 同一个钩子：后台/外部事件只写状态，主线程在
+/// 每条消息之后看一眼。**节流在 `reload::Watch::poll` 里**（每 1 秒才真 `stat` 一次），
+/// 所以这个函数每轮都调是安全的 —— 空闲的一帧里它就是一次 `Instant::elapsed` 比较。
+///
+/// # 决策来自 `reload::decide`（唯一的判据）
+///
+/// | 文档 | 外部改动 | 这里做什么 |
+/// |---|---|---|
+/// | 干净 | 变了 | **自动重载**（静默跟上最新内容）|
+/// | 脏 | 变了 | 只提示一次，等用户按 `Ctrl+R` |
+/// | 任意 | 没了 | 只提示一次 |
+///
+/// 「只提示一次」由 `AppState::notice` 的既有语义承担（同一句话不重复刷屏），
+/// 而真正的重载动作在 [`reload_active`]（`Ctrl+R` 与自动重载共用）。
+pub fn poll_reload(hwnd: HWND, run: &mut WindowRun) {
+    // 打开失败 / 二进制档没有可重载的文档；正在保存时不动（保存的是快照，
+    // 重载会把文档换成新内容而保存线程还在写 —— 那是两个写者）。
+    let (path, dirty, may) = {
+        let Some(buf) = run.documents.active() else {
+            return;
+        };
+        if buf.doc().is_none() || buf.save_job.is_some() {
+            return;
+        }
+        (buf.path().to_path_buf(), buf.is_dirty(), true)
+    };
+    if !may {
+        return;
+    }
+    // 取一次检查结果（被节流时是 `None`）。
+    let Some(change) = run.documents.active_mut().and_then(|b| b.watch.poll(&path)) else {
+        return;
+    };
+    match crate::reload::decide(change, dirty) {
+        crate::reload::Decision::Ignore => {}
+        crate::reload::Decision::AutoReload => {
+            reload_active(hwnd, run);
+            set_notice("外部改动：已自动重载（文档没有未保存改动）");
+        }
+        crate::reload::Decision::Prompt => {
+            set_notice("文件已被外部修改（Ctrl+R 重新载入）");
+            repaint_status_bar(hwnd);
+        }
+        crate::reload::Decision::PromptGone => {
+            set_notice("文件已被删除或移走");
+            repaint_status_bar(hwnd);
+        }
+    }
+}
+
+/// **批次 1.2**：重新从磁盘读当前文件，替换当前缓冲的内容。
+///
+/// # 它做什么、不做什么
+///
+/// - **做**：重新 `open_file_indexed` 一遍同一个路径（与打开一个新文件**完全同一条路径**），
+///   然后用 [`Documents::replace_active`] 换掉当前槽位。于是编码识别、首屏排版、
+///   索引、高亮引擎、档位**全部按新文件的真实内容重新判定** —— 没有「半新半旧」。
+/// - **不做**：不保留光标 / 撤销栈（重载的语义就是「磁盘上的那份才是真的」，
+///   保留旧的撤销栈会让「撤销」跳回一个已经不存在的旧内容）。
+///
+/// # 为什么走「重新打开」而不是「就地换 Document」
+///
+/// 就地换内容要处理片段树、`AddBuffer`、索引、撤销栈四处的失效 —— 那是四条各自
+/// 可能出错的路。重新打开只有一个前提（文件可读），错了就是「打不开」，界面如实报。
+pub fn reload_active(hwnd: HWND, run: &mut WindowRun) {
+    let Some(buf) = run.documents.active() else {
+        return;
+    };
+    let path = buf.path().to_path_buf();
+    let visible = buf.opened.initial_rows.max(1);
+    let index_enabled = !matches!(buf.opened.index, IndexState::Disabled);
+    let readonly = buf.doc().is_some_and(|d| d.is_read_only());
+    // 记住滚动到的行，重载后回到原处附近（用户「看着第 500 行」时文件被改，
+    // 跳回第 1 行比留在附近更意外）。
+    let top = with_cell(|c| {
+        c.state
+            .as_ref()
+            .map(|s| s.viewport.top_line)
+            .unwrap_or(0)
+    });
+    let mut trace = projectdocs_core::StartupTrace::new(std::time::Instant::now());
+    let mut opened = open_file_indexed(
+        &path.to_string_lossy(),
+        readonly,
+        visible,
+        index_enabled,
+        Some(buf.tier),
+        &mut trace,
+    );
+    // 新缓冲的基线就是「重载之后」的文件事实 —— 否则下一次检查会立刻再报一次改动。
+    let editing = build_editing(&mut opened, readonly);
+    let new_buffer = crate::documents::Buffer::new(opened, editing, path.clone());
+    run.documents.replace_active(new_buffer);
+    // 把滚动位置尽量恢复到原处。
+    if top > 0 {
+        apply_scroll(hwnd, run, crate::scroll::ScrollRequest::ToLine(top));
+    } else {
+        set_content_from_active(run);
+        refresh_highlight(hwnd, run);
+        invalidate(hwnd, DirtyRegion::whole());
+    }
+    // 标题 / 标签上的脏标记跟着新缓冲走（重载之后是干净的）。
+    refresh_title(hwnd, run);
+    refresh_tabs(run);
+}
+
+/// 把当前缓冲的内容重新装进绘制镜像（重载 / 切标签之后调用）。
+pub fn set_content_from_active(run: &mut WindowRun) {
+    if let Some(buf) = run.documents.active() {
+        set_content(&buf.opened, 0);
+    }
+}
+
 /// 只重画状态栏那一条矩形。
 ///
 /// 与 [`finalize_t1`] 的区别：那个是「整窗失效」（首帧之后重新排版一次不值得省），
@@ -6897,6 +7029,11 @@ pub enum ScrollOp {
     CancelSave,
     /// **P6**：`Ctrl+Shift+S` —— 另存为（弹系统对话框）。
     SaveAs,
+    /// **批次 1.2（FR-1.8）**：`Ctrl+R` —— 从磁盘重新载入当前文件。
+    ///
+    /// 它与自动重载（干净文档被外部改动时）走同一个动作 [`reload_active`]；
+    /// 区别只在于「谁触发」—— 用户按的键，还是检测到改动。
+    Reload,
     /// **P6**：`WM_CLOSE` —— 关窗请求（要不要问用户由 [`crate::close::decide`] 定）。
     RequestClose,
     /// **P6**：关窗确认面板上按了 `S` / `N`。
@@ -7578,6 +7715,8 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
             // 不做的键比不接更糟）；现在它是真的。
             v if v == K::VK_S.0 && shift => out.push(ScrollOp::SaveAs),
             v if v == K::VK_S.0 => out.push(ScrollOp::Save),
+            // **批次 1.2（FR-1.8）**：`Ctrl+R` 从磁盘重新载入当前文件。
+            v if v == K::VK_R.0 => out.push(ScrollOp::Reload),
             // `Ctrl+↑/↓`：**视口**首/末（R5 的 Home/End 语义搬到这里）。
             v if v == K::VK_UP.0 => out.push(ScrollOp::Scroll(crate::scroll::ScrollRequest::Page(
                 -crate::scroll::MAX_PAGE_STEP,
@@ -7739,6 +7878,25 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
         ScrollOp::CancelSave => cancel_save(hwnd, run),
         // ── P6：另存为 + 未保存确认 ─────────────────────────────────────
         ScrollOp::SaveAs => start_save_as(hwnd, run),
+        // **批次 1.2（FR-1.8）**：从磁盘重新载入。
+        ScrollOp::Reload => {
+            if run.documents.active().is_some_and(|b| b.is_dirty()) {
+                set_notice("有未保存改动，重载会丢弃它们（再按一次 Ctrl+R 确认）");
+                repaint_status_bar(hwnd);
+                // 两次 Ctrl+R：第一次只提示，第二次才真的重载（脏文档需要一次确认）。
+                if std::mem::take(&mut run.reload_confirm) {
+                    reload_active(hwnd, run);
+                    set_notice("已从磁盘重新载入");
+                    repaint_status_bar(hwnd);
+                } else {
+                    run.reload_confirm = true;
+                }
+            } else {
+                reload_active(hwnd, run);
+                run.reload_confirm = false;
+                repaint_status_bar(hwnd);
+            }
+        }
         ScrollOp::RequestClose => request_close(hwnd, run),
         ScrollOp::CloseChoice(c) => apply_close_choice(hwnd, run, c),
         ScrollOp::CancelClose => {
@@ -8616,6 +8774,11 @@ pub fn poll_save(hwnd: HWND, run: &mut WindowRun) -> bool {
                     // 顺序与理由见 `Document::adopt_saved_file` 的文档。
                     doc.adopt_saved_file(None);
                 }
+                // **批次 1.2**：自己保存也改了 len/mtime —— 必须把基线换成新文件的事实，
+                // 否则下一次 `poll_reload` 会报「被外部改动」（一个假警报，见 `reload` 文档）。
+                if !edited_during {
+                    buf.watch.rebless(&buf.path);
+                }
                 set_save_status(Some(crate::save_worker::saved_text(&outcome)));
                 // **P6（NFR-2.1）**：内容已经落盘 → 这个文件的崩溃备份没有价值了。
                 //
@@ -8886,6 +9049,9 @@ fn settle_save_as(run: &mut WindowRun, target: &std::path::Path) {
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| target.display().to_string());
     buf.set_path(target.to_path_buf());
+    // **批次 1.2**：另存为之后文档指向新文件，基线换成新文件的事实（否则下一次
+    // `poll_reload` 会对着**旧路径**比，报一个不存在的改动）。
+    buf.watch.rebless(target);
     // 标题栏模板同样换掉：`ProjectDocs — <路径>`。
     run.title_base = format!("ProjectDocs — {}", target.display());
     // 标题栏的「当前是否显示着 *」与新的模板对齐（下面是强制重发标题）。
@@ -10630,6 +10796,7 @@ mod tests {
             asking_close: false,
             quit_after_save: false,
             force_quit: false,
+            reload_confirm: false,
             backup_found: None,
             search: None,
             // **批次 2.2**：测试里也不建快速打开 —— 与启动路径同一个初值。

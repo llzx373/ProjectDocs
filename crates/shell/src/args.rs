@@ -125,6 +125,20 @@ pub struct ParsedArgs {
     /// `fs_reads_before` 是任何读目录**之前**的 `quickopen::fs_reads()`：它恒为 0，
     /// 与 2.1 的 `t1_untouched` 同一个用途（自证这条探测没有污染计数）。
     pub quickopen_probe: bool,
+    /// **批次 1.2（FR-1.8）**：`--reload-probe <文件>`（隐藏）—— 外部改动检测的实测。
+    ///
+    /// # 它回答什么
+    ///
+    /// 「文件被外部改（含等长覆写）时，编辑器能不能看出来」。无屏幕环境里没法
+    /// 「用另一个程序改文件再看窗口」，所以本入口把三件事串成一条命令：
+    /// ① 记下指纹；② **自己**改一次文件（等长覆写 / 追加 / 删除三种模式）；
+    /// ③ 用 `reload::Watch::compare` 判「变了没有」，并打印判定。
+    ///
+    /// 它测的是**生产用的那个判据函数**（`reload::decide` / `Watch::compare`），
+    /// 只是把「谁来触发」换成了探针自己。`--mutate <none|equal|append|delete>` 选改动方式。
+    pub reload_probe: bool,
+    /// **批次 1.2**：`--mutate <方式>` —— `--reload-probe` 要制造的改动。
+    pub mutate: Option<String>,
     /// **批次 3.2**：`--search-probe <目录>`（隐藏）—— 项目搜索的**首结果**实测。
     ///
     /// # 它回答的正是批次 3.2 的验收问题
@@ -296,6 +310,8 @@ impl ParsedArgs {
             quit_after_first_message: false,
             tree_probe: false,
             quickopen_probe: false,
+            reload_probe: false,
+            mutate: None,
             search_probe: false,
             needle: None,
             runs: None,
@@ -362,6 +378,8 @@ where
     let mut quit_after_first_message = false;
     let mut tree_probe = false;
     let mut quickopen_probe = false;
+    let mut reload_probe = false;
+    let mut mutate: Option<String> = None;
     let mut search_probe = false;
     let mut needle: Option<String> = None;
     let mut runs: Option<usize> = None;
@@ -413,6 +431,19 @@ where
             "--tree-probe" => tree_probe = true,
             // **批次 2.2**：建清单 + 查询的实测（见 `ParsedArgs::quickopen_probe`）。
             "--quickopen-probe" => quickopen_probe = true,
+            // **批次 1.2（FR-1.8）**：外部改动检测的实测（见 `ParsedArgs::reload_probe`）。
+            "--reload-probe" => reload_probe = true,
+            "--mutate" => {
+                let v = take_value(&mut iter, "--mutate")?;
+                match v.as_str() {
+                    "none" | "equal" | "append" | "delete" => mutate = Some(v),
+                    _ => {
+                        return Err(ArgError::BadValue(
+                            "--mutate 只认 none / equal / append / delete".into(),
+                        ))
+                    }
+                }
+            }
             // **批次 3.2**：项目搜索的首结果实测（见 `ParsedArgs::search_probe`）。
             "--search-probe" => search_probe = true,
             // **批次 3.2**：探针的查询词与轮数。
@@ -530,6 +561,8 @@ where
         parsed.quit_after_first_message = quit_after_first_message;
         parsed.tree_probe = tree_probe;
         parsed.quickopen_probe = quickopen_probe;
+        parsed.reload_probe = reload_probe;
+        parsed.mutate = mutate.clone();
         parsed.search_probe = search_probe;
         parsed.needle = needle.clone();
         parsed.runs = runs;
@@ -568,6 +601,8 @@ where
             quit_after_first_message,
             tree_probe,
             quickopen_probe,
+            reload_probe,
+            mutate,
             search_probe,
             needle,
             runs,
@@ -596,6 +631,8 @@ where
         parsed.quit_after_first_message = quit_after_first_message;
         parsed.tree_probe = tree_probe;
         parsed.quickopen_probe = quickopen_probe;
+        parsed.reload_probe = reload_probe;
+        parsed.mutate = mutate.clone();
         parsed.search_probe = search_probe;
         parsed.needle = needle.clone();
         parsed.runs = runs;
@@ -642,6 +679,8 @@ where
     parsed.quit_after_first_message = quit_after_first_message;
     parsed.tree_probe = tree_probe;
     parsed.quickopen_probe = quickopen_probe;
+    parsed.reload_probe = reload_probe;
+    parsed.mutate = mutate.clone();
     parsed.search_probe = search_probe;
     parsed.needle = needle.clone();
     parsed.runs = runs;

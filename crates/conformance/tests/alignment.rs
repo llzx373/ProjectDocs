@@ -331,8 +331,13 @@ fn help_renders_the_unimplemented_list_from_the_constant() {
 #[test]
 fn every_help_missing_feature_is_documented_in_readme() {
     let features = unimplemented_features();
+    // 这一条是「解析器到底有没有解析出东西」的哨兵，**不是**「未实现项应该有多少条」。
+    // 它是下限而不是确切数：每完成一项功能，这个数就少一个（1.4 换编码、1.2 实时重载
+    // 各减一条），而写死确切数会让「交付一项功能」变成「同时改测试」——
+    // 那正是阶段四 0.3 记下的教训（一条基于旧事实的测试会阻止文档跟上代码）。
+    // 下限取 5：低到不会因为继续交付而误红，高到「解析成全空 / 只解析出 1–2 条」仍能抓到。
     assert!(
-        features.len() >= 10,
+        features.len() >= 5,
         "只解析出 {} 条未实现项 —— `UNIMPLEMENTED_FEATURES` 的格式变了，\
          本测试没有真的在测东西",
         features.len()

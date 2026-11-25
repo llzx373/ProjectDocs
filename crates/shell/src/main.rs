@@ -100,6 +100,7 @@ mod quickopen;
 // 唯一的 IO 出口是 `load` / `write`，于是「启动路径一次都没读过最近文件」
 // 是一条能红的断言（`recent::RECENT_READS` 计数器，与前三者各算各的）。
 mod recent;
+mod reload;
 mod recovery;
 mod report;
 // **批次 3.2（PLAN §5 / FR-3.7）**：项目搜索的**结果列表**（自绘、虚拟化）+ 点击导航。
@@ -505,6 +506,8 @@ fn main() -> ExitCode {
         // 与 `--tree-probe` 并列、同一形状：它**不建窗口**，所以量到的只是
         // `quickopen` 那一条路（扫描 + 打分），不含任何窗口/GDI 的时间。
         Action::Open { path, .. } if parsed.quickopen_probe => quickopen_probe(path, &parsed),
+        // **批次 1.2（FR-1.8）**：外部改动检测的实测（无窗口、无屏幕）。
+        Action::Open { path, .. } if parsed.reload_probe => reload_probe(path, &parsed),
         Action::Open { path, .. } => run(path, &parsed, &mut trace),
     }
 }
@@ -1914,6 +1917,109 @@ fn export_with_conversion(path: &str, dest: &str, parsed: &ParsedArgs) -> ExitCo
     ExitCode::from(cli::EXIT_OK)
 }
 
+/// **批次 1.2（FR-1.8）**：`--reload-probe <文件> [--mutate <方式>]` —— 外部改动检测的实测。
+///
+/// # 它测什么
+///
+/// 把「打开 → 记指纹 → 文件被改 → 判定」这条**生产判据**串成一条命令。
+/// 无屏幕环境里没法让另一个程序改文件，所以本探针**自己**制造改动：
+///
+/// | `--mutate` | 改什么 | 期望判定 |
+/// |---|---|---|
+/// | `none`（默认）| 什么都不做 | `unchanged` |
+/// | `equal` | **等长覆写**（改一个字节，长度不变）| `modified`（靠 mtime）|
+/// | `append` | 追加几个字节 | `modified` |
+/// | `delete` | 删掉文件 | `gone` |
+///
+/// # 为什么它必须存在
+///
+/// PLAN §4 给 1.2 的验收是「可在无屏幕下造红」。上面那四种情形里，`equal`
+/// （等长覆写）是**唯一**能证明「我们比了 mtime 而不只是比了 len」的那一格 ——
+/// 若实现偷懒只比 len，它会是 `unchanged`，探针如实报出并退出非零。
+///
+/// # `--mutate equal` 会改 `mtime` 吗
+///
+/// 会。本探针改写之后读两次 `metadata()`，中间那次写一定刷新 `mtime`（Windows 的
+/// 文件时间戳精度是 100 ns，而写发生在「读基线」之后）。若某个文件系统把两次写
+/// 合成同一时间戳（极罕见，且只可能在时间戳精度粗到毫秒的系统上），探针会报
+/// `unchanged` —— 那时它**如实失败**，而不是假装通过。
+fn reload_probe(path: &str, parsed: &ParsedArgs) -> ExitCode {
+    let file = std::path::Path::new(path);
+    if !file.is_file() {
+        eprintln!("editor {VERSION}：--reload-probe 需要一个文件，得到 {path}");
+        return ExitCode::from(cli::EXIT_FAILURE);
+    }
+    let mutate = parsed.mutate.as_deref().unwrap_or("none");
+    // ① 打开 → 记基线。
+    let watch = crate::reload::Watch::new(file);
+    // ② 制造改动。
+    let mutated = match mutate {
+        "none" => true,
+        "equal" => {
+            // 等长覆写：把第一个字节换成另一个值，长度不变。
+            let mut bytes = std::fs::read(file).unwrap_or_default();
+            if bytes.is_empty() {
+                // 空文件没有「第一个字节」可改：如实说明，不硬造一个非等长的改动。
+                eprintln!("editor {VERSION}：--mutate equal 需要非空文件（{path} 是空的）");
+                return ExitCode::from(cli::EXIT_FAILURE);
+            }
+            bytes[0] = if bytes[0] == b'X' { b'Y' } else { b'X' };
+            std::fs::write(file, &bytes).is_ok()
+        }
+        "append" => {
+            use std::io::Write;
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(file)
+                .and_then(|mut f| f.write_all(b"\n# reloaded\n"))
+                .is_ok()
+        }
+        "delete" => std::fs::remove_file(file).is_ok(),
+        _ => unreachable!("--mutate 在 args 里已经校验过"),
+    };
+    if !mutated {
+        eprintln!("editor {VERSION}：--mutate {mutate} 对 {path} 失败");
+        return ExitCode::from(cli::EXIT_FAILURE);
+    }
+    // ③ 判定。
+    let change = watch.compare(&crate::reload::Fingerprint::of(file));
+    let expected = match mutate {
+        "none" => crate::reload::Change::Unchanged,
+        // 等长覆写只能靠 mtime 抓，所以它期望 Modified。
+        "equal" | "append" => crate::reload::Change::Modified,
+        "delete" => crate::reload::Change::Gone,
+        _ => unreachable!(),
+    };
+    let name = |c: crate::reload::Change| match c {
+        crate::reload::Change::Unchanged => "unchanged",
+        crate::reload::Change::Modified => "modified",
+        crate::reload::Change::Gone => "gone",
+    };
+    let ok = change == expected;
+    if parsed.json {
+        println!(
+            "{{\"probe\":\"reload\",\"path\":\"{}\",\"mutate\":\"{}\",\"change\":\"{}\",\"expected\":\"{}\",\"ok\":{}}}",
+            report::escape(path),
+            mutate,
+            name(change),
+            name(expected),
+            ok
+        );
+    } else {
+        eprintln!(
+            "{path}：改动方式 {mutate} → 判定 {}（期望 {}）{}",
+            name(change),
+            name(expected),
+            if ok { "" } else { "  ❌" }
+        );
+    }
+    if !ok {
+        eprintln!("editor {VERSION}：外部改动的判定不对 —— {mutate} 期望 {} 得到 {}", name(expected), name(change));
+        return ExitCode::from(cli::EXIT_FAILURE);
+    }
+    ExitCode::from(cli::EXIT_OK)
+}
+
 /// `--startuptime` 的短路径（没有窗口）输出。
 ///
 /// 窗口路径自己负责「首帧提交后」报一次（见 `run`），因为那里的 T1 才有意义。
@@ -2317,6 +2423,9 @@ fn run_with_title(
                 // 「首结果 < 1 s」这条验收量的是**从按键到画出来**，而不是
                 // 「后台什么时候扫完」。
                 app::poll_results(run.hwnd, &mut run);
+                // **批次 1.2（FR-1.8）**：外部文件改动的检测（每 1 秒真 `stat` 一次，
+                // 节流在 `reload::Watch::poll` 里；干净文档自动重载，脏文档只提示）。
+                app::poll_reload(run.hwnd, &mut run);
                 // R5：窗口过程把滚动/跳转/输入条动作投进邮箱，真正的读取与重排在这里做。
                 //
                 // 循环到空为止：一次按键可能产生多个动作（例如「输入 3 个数字」

@@ -35,7 +35,6 @@
 pub const UNIMPLEMENTED_FEATURES: &[&str] = &[
     "多光标 / 列选择",
     "自动换行",
-    "实时重载",
     "IME 合成串渲染",
     "正则搜索",
     "落盘模式",
@@ -165,6 +164,7 @@ ProjectDocs editor {VERSION} — 启动极快、打开时间与文件大小无�
   Ctrl+G                            跳转到行（输入行号后回车；Esc 取消）
   Ctrl+S                            保存
   Ctrl+Shift+S                      另存为（弹系统对话框）
+  Ctrl+R                            从磁盘重新载入（外部改动后；脏文档按两次确认）
   Ctrl+Z / Ctrl+Y                   撤销 / 重做
   Ctrl+A / Ctrl+C / Ctrl+X / Ctrl+V 全选 / 复制 / 剪切 / 粘贴
   Esc                               取消正在进行的保存

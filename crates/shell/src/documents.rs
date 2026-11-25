@@ -98,6 +98,14 @@ pub struct Buffer {
     pub(crate) save_job: Option<crate::save_worker::SaveJob>,
     /// 文件路径（绝对/相对都由命令行/对话框给；标题栏与 `recovery` 用它）。
     pub(crate) path: std::path::PathBuf,
+    /// **批次 1.2（FR-1.8）**：外部改动的监听（基线指纹 + 节流）。
+    ///
+    /// # 为什么跟着缓冲走
+    ///
+    /// 每个标签打开的是不同文件，基线当然不同；切标签之后各自的基线必须保留
+    /// （切回去不该「忘了自己上次是什么样」）。所以它与 `Viewport` / `Engine` 同寿，
+    /// 是 `Buffer` 的字段而不是一个进程级表 —— 与 1.4 拒绝全局编码表的同一条理由。
+    pub(crate) watch: crate::reload::Watch,
 }
 
 impl Buffer {
@@ -122,6 +130,9 @@ impl Buffer {
             lang,
             tier,
             save_job: None,
+            // **批次 1.2**：基线是**此刻**的文件事实。打开失败的缓冲（文件不存在）
+            // 也会得到一个 `exists: false` 的基线 —— 于是它不会反复报「文件不见了」。
+            watch: crate::reload::Watch::new(&path),
             path,
         }
     }
