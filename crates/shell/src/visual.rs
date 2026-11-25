@@ -24,6 +24,51 @@
 
 use projectdocs_text::RenderedRow;
 
+use crate::caret::{TextSource, VisualRow};
+
+/// **软换行 × 折叠合成**：把「折叠可见缓冲行表」按软换行展开成**可见段表**。
+///
+/// `targets` 是 `Folds::page_targets` 给出的可见缓冲行（升序、已跳过折叠块），
+/// `wrap` 是当前文档的折行列宽。返回的每一行对应一个**屏幕行**：
+/// 同一缓冲行的多个折行段按顺序排在一起；被折叠的行根本不出现。
+///
+/// 每一段的列数用 `layout_line(seg, 0, …)` 真排一遍（Tab 在续行从 0 重算），
+/// 与 `TextView` 的排版**同一条规则** —— 这里若用整行列号近似，续行的 Tab
+/// 会让光标与字错开 1–3 列。
+pub fn compose_visible_rows(
+    targets: &[u64],
+    wrap: u32,
+    src: &mut dyn TextSource,
+) -> Vec<VisualRow> {
+    let limit = wrap
+        .max(1)
+        .min(projectdocs_text::DEFAULT_MAX_COLUMNS);
+    let mut out = Vec::new();
+    for &line in targets {
+        let row = src.row_at(line);
+        if row.start.is_none() {
+            continue;
+        }
+        let segs = projectdocs_text::wrap_segments(&row.text, limit);
+        // 与 `TextView` 同一条：`start_col` 是前面各段列数之和，Tab 在续行重算。
+        let mut start_col = 0u32;
+        for seg in segs {
+            let bytes = &row.text[seg.start as usize..seg.end as usize];
+            let mut rendered = projectdocs_text::RenderedLine::default();
+            projectdocs_text::layout_line(bytes, 0, limit.max(2), &mut rendered);
+            out.push(VisualRow {
+                line,
+                seg_start: seg.start,
+                seg_end: seg.end,
+                start_col,
+                columns: rendered.columns,
+            });
+            start_col = start_col.saturating_add(rendered.columns);
+        }
+    }
+    out
+}
+
 /// 一屏的视觉行表（与 `Viewport::rows` 同源）。
 #[derive(Clone, Copy)]
 pub struct Map<'a> {

@@ -2632,13 +2632,36 @@ fn page_targets_now(run: &WindowRun, grid: &crate::caret::Grid) -> Option<Vec<u6
         .page_targets(grid.top_line, grid.page_rows.max(1) + 2)
 }
 
-/// **阶段四 1.1c**：上下移动要的「相邻行表」。
+/// **阶段四 1.1c / 阶段五批次 3**：上下移动要的「相邻行表」。
 ///
-/// 优先级：折叠（显示行表）> 软换行（视觉行表）> 旧的 `Contiguous`。
-/// 折叠开着时仍按可见缓冲行移动 —— 两张表（折叠 + 折行）的合成留给后续批次，
-/// 避免在这两条都已稳定的路径上同时改语义。
-fn caret_page_now(run: &WindowRun, grid: &crate::caret::Grid) -> crate::caret::Page {
-    if let Some(targets) = page_targets_now(run, grid) {
+/// 优先级：折叠 + 软换行（**合成**可见段表）> 折叠（可见缓冲行）> 软换行
+/// （视口视觉行）> 旧的 `Contiguous`。
+///
+/// # 为什么折叠 + 软换行要在这里合成
+///
+/// 折叠给出「这一屏有哪些缓冲行」，软换行给出「一个缓冲行占几个视觉行」。
+/// 两者都只影响**哪些屏幕行存在**，而 `caret` 的纵向移动只问一句「下一行是谁」。
+/// 所以合成必须发生在喂给 `caret` **之前**：否则 `Page::Visible` 会把一条折成
+/// 三段的缓冲行当成一行（↓ 一次跳过三段），`Page::Visual` 又会把已折叠的行
+/// 排回屏幕。合成之后的表与 `TextView` 的排版同一条 `layout_line` 规则。
+fn caret_page_now(run: &mut WindowRun, grid: &crate::caret::Grid) -> crate::caret::Page {
+    let targets = page_targets_now(run, grid);
+    if let Some(targets) = targets {
+        let wrap = run
+            .documents
+            .active()
+            .and_then(|b| b.opened.view.wrap_columns());
+        if let Some(wrap) = wrap {
+            if let Some(buf) = run.documents.active_mut() {
+                if let Some(doc) = buf.opened.doc.as_mut() {
+                    let mut src = crate::editor::DocSource::new(doc);
+                    let rows = crate::visual::compose_visible_rows(&targets, wrap, &mut src);
+                    if !rows.is_empty() {
+                        return crate::caret::Page::Visual(rows);
+                    }
+                }
+            }
+        }
         return crate::fold::caret_page(Some(targets));
     }
     let rows = with_cell(|c| {
@@ -8579,13 +8602,14 @@ fn apply_click(
     let click_plane = outline_plane(run);
     // **阶段四 1.1c**：没有折叠时，正文命中走视觉行映射（`hit_test_in`）；
     // 软换行开着时一条缓冲行占多行，旧 `Grid::line_at_y`（`top + k`）会落到
-    // 错误的缓冲行上。折叠开着时仍走旧的 `plane + 单行网格` 路径（折叠的
-    // 显示行表还没有与软换行合成，见 `visual` 模块的边界说明）。
-    let (vp_rows, vp_page_rows, vp_columns) = with_cell(|c| {
+    // 错误的缓冲行上。**阶段五批次 3**：折叠 + 软换行时走合成可见段表
+    // （`hit_current`），屏幕第 k 行先对应到「第几个可见段」，不再假设一行一段。
+    let (vp_top, vp_rows, vp_page_rows, vp_columns) = with_cell(|c| {
         c.state
             .as_ref()
             .map(|s| {
                 (
+                    s.viewport.top_line,
                     s.viewport.rows.clone(),
                     s.viewport.page_rows.max(1),
                     s.viewport.columns,
@@ -8595,6 +8619,19 @@ fn apply_click(
     });
     // 列选择锚点必须在借出 `documents` **之前**读（后面 `run` 被独占借用）。
     let mut new_block_anchor = run.block_anchor;
+    // 折叠可见行表 + 当前折行列宽：同样是「借出 doc 之前」取好的只读快照。
+    let fold_targets = page_targets_now(
+        run,
+        &crate::caret::Grid {
+            top_line: vp_top,
+            page_rows: vp_page_rows,
+            columns: vp_columns,
+        },
+    );
+    let wrap_now = run
+        .documents
+        .active()
+        .and_then(|b| b.opened.view.wrap_columns());
     let Some(buf) = run.documents.active_mut() else {
         return;
     };
@@ -8657,50 +8694,39 @@ fn apply_click(
             columns: grid.columns,
         }
     });
-    let hit = match &fold_grid {
-        Some(g) => crate::caret::hit_test(
-            &mut crate::editor::DocSource::new(doc),
-            g,
-            lx,
-            0,
-            char_w,
-            row_h,
-            granularity,
-        ),
-        None => crate::caret::hit_test_in(
-            &mut crate::editor::DocSource::new(doc),
+    let hit = hit_current(
+        doc,
+        fold_grid.as_ref(),
+        fold_targets.as_deref(),
+        wrap_now,
+        &vp_rows,
+        lx,
+        ly,
+        char_w,
+        row_h,
+        vp_page_rows,
+        granularity,
+    );
+    let Some(hit) = hit else {
+        return;
+    };
+    if alt {
+        // **FR-2.3**：`Alt+拖动` = 列选择。锚点是**按下那一刻**的（缓冲行, 屏幕列），
+        // 拖动只改另一头；`Alt+单击` 得到一个零宽块（每行一个光标的那一列）。
+        let Some(pure) = hit_current(
+            doc,
+            fold_grid.as_ref(),
+            fold_targets.as_deref(),
+            wrap_now,
             &vp_rows,
             lx,
             ly,
             char_w,
             row_h,
-            granularity,
             vp_page_rows,
-        ),
-    };
-    if alt {
-        // **FR-2.3**：`Alt+拖动` = 列选择。锚点是**按下那一刻**的（缓冲行, 屏幕列），
-        // 拖动只改另一头；`Alt+单击` 得到一个零宽块（每行一个光标的那一列）。
-        let pure = match &fold_grid {
-            Some(g) => crate::caret::hit_test(
-                &mut crate::editor::DocSource::new(doc),
-                g,
-                lx,
-                0,
-                char_w,
-                row_h,
-                crate::caret::Granularity::Char,
-            ),
-            None => crate::caret::hit_test_in(
-                &mut crate::editor::DocSource::new(doc),
-                &vp_rows,
-                lx,
-                ly,
-                char_w,
-                row_h,
-                crate::caret::Granularity::Char,
-                vp_page_rows,
-            ),
+            crate::caret::Granularity::Char,
+        ) else {
+            return;
         };
         let Some((line, col)) =
             line_col_of(&mut crate::editor::DocSource::new(doc), pure.head)
@@ -8723,26 +8749,20 @@ fn apply_click(
         //
         // 为什么不用 `hit_test` 的词/行粒度：拖动过程中鼠标一直在动，按「命中处
         // 那个词的边界」扩选会一跳一跳地跳词。拖动只按字符粒度扩，与所有编辑器一致。
-        let pure = match &fold_grid {
-            Some(g) => crate::caret::hit_test(
-                &mut crate::editor::DocSource::new(doc),
-                g,
-                lx,
-                0,
-                char_w,
-                row_h,
-                crate::caret::Granularity::Char,
-            ),
-            None => crate::caret::hit_test_in(
-                &mut crate::editor::DocSource::new(doc),
-                &vp_rows,
-                lx,
-                ly,
-                char_w,
-                row_h,
-                crate::caret::Granularity::Char,
-                vp_page_rows,
-            ),
+        let Some(pure) = hit_current(
+            doc,
+            fold_grid.as_ref(),
+            fold_targets.as_deref(),
+            wrap_now,
+            &vp_rows,
+            lx,
+            ly,
+            char_w,
+            row_h,
+            vp_page_rows,
+            crate::caret::Granularity::Char,
+        ) else {
+            return;
         };
         ed.editor.caret.head = pure.head;
         ed.editor.caret.goal = None;
@@ -8767,6 +8787,106 @@ fn line_col_of(
     let start = row.start?;
     let rel = offset.saturating_sub(start).min(row.text_len() as u64) as u32;
     Some((line, row.column_of_rel(rel)))
+}
+
+/// **阶段五批次 3**：鼠标命中在「折叠 + 软换行」下的唯一分派点。
+///
+/// 三条路径互斥：
+/// - 折叠 + 软换行 → `hit_folded_wrap`（合成可见段表）；
+/// - 只有折叠 → 旧的 `plane + 单行网格`；
+/// - 只有软换行 / 都没有 → `hit_test_in`（视口视觉行）。
+fn hit_current(
+    doc: &mut Document,
+    fold_grid: Option<&crate::caret::Grid>,
+    fold_targets: Option<&[u64]>,
+    wrap: Option<u32>,
+    vp_rows: &[projectdocs_text::RenderedRow],
+    lx: i32,
+    ly: i32,
+    char_w: i32,
+    row_h: i32,
+    page_rows: usize,
+    granularity: crate::caret::Granularity,
+) -> Option<crate::caret::Caret> {
+    if let (Some(targets), Some(wrap)) = (fold_targets, wrap) {
+        return hit_folded_wrap(
+            doc, targets, wrap, page_rows, lx, ly, char_w, row_h, granularity,
+        );
+    }
+    Some(match fold_grid {
+        Some(g) => crate::caret::hit_test(
+            &mut crate::editor::DocSource::new(doc),
+            g,
+            lx,
+            0,
+            char_w,
+            row_h,
+            granularity,
+        ),
+        None => crate::caret::hit_test_in(
+            &mut crate::editor::DocSource::new(doc),
+            vp_rows,
+            lx,
+            ly,
+            char_w,
+            row_h,
+            granularity,
+            page_rows,
+        ),
+    })
+}
+
+/// 折叠 + 软换行：屏幕行 → 可见段 → 字节。
+///
+/// # 为什么不能复用 `hit_test`
+///
+/// `hit_test` 的世界是「屏幕第 k 行 = 网格第 k 行」，而这里一行可能折成 N 段、
+/// 中间还跳过了折叠块。合成表 `compose_visible_rows` 已经把这些都算好；本函数
+/// 只做三件事：取第 k 段、把段内列换成字节、按粒度扩成选区。
+fn hit_folded_wrap(
+    doc: &mut Document,
+    targets: &[u64],
+    wrap: u32,
+    page_rows: usize,
+    lx: i32,
+    ly: i32,
+    char_w: i32,
+    row_h: i32,
+    granularity: crate::caret::Granularity,
+) -> Option<crate::caret::Caret> {
+    use crate::caret::{Caret, Granularity};
+    let mut src = crate::editor::DocSource::new(doc);
+    let rows = crate::visual::compose_visible_rows(targets, wrap, &mut src);
+    if rows.is_empty() {
+        return None;
+    }
+    let k = (ly.max(0) / row_h.max(1)) as usize;
+    let k = k
+        .min(page_rows.max(1).saturating_sub(1))
+        .min(rows.len() - 1);
+    let vr = &rows[k];
+    let row = src.row_at(vr.line);
+    let start = row.start?;
+    let col = (lx.max(0) / char_w.max(1)) as u32;
+    let rel = row.offset_in(vr.seg_start, vr.seg_end, col);
+    let abs = start + u64::from(rel);
+    match granularity {
+        Granularity::Char => Some(Caret::at(abs)),
+        Granularity::Word => {
+            let (a, b) = crate::caret::word_or_space_span_at(&mut src, abs)
+                .unwrap_or((abs, abs));
+            Some(Caret {
+                anchor: a,
+                head: b,
+                goal: None,
+            })
+        }
+        Granularity::Line => Some(Caret {
+            anchor: start,
+            head: row.end_after_eol(),
+            goal: None,
+        }),
+    }
 }
 
 /// **阶段四 1.1d**：`Alt+Z` —— 开关当前文档的软换行。
@@ -13552,6 +13672,122 @@ mod tests {
         );
         // 折叠状态**没变**（跳转不展开）。
         assert_eq!(run.outline.as_ref().unwrap().set.count(), 1, "跳转不许展开");
+        drop(gate);
+    }
+
+    #[test]
+    fn fold_plus_wrap_composes_one_visible_segment_table() {
+        let gate = with_cell_test();
+        // `OUTLINE_READS` 是进程级计数器：与启动路径那条断言抢跑会把它弄红。
+        let _serial = crate::outline::outline_reads_lock();
+        // **阶段五批次 3**：折叠给出「哪些缓冲行」，软换行给出「几段」。
+        // `caret_page_now` 必须合成一张**可见段**表：被折的正文不出现，
+        // 可见的行按 3 列展开。它怎么才会红：让 `caret_page_now` 继续优先
+        // 返回 `Page::Visible`（旧行为）—— 表里只会有 3 个缓冲行、没有续段。
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "fold-wrap",
+            ".md",
+            b"# A\nabcdef\n# B\nijkl\n",
+        );
+        let mut run = run_for_sidebar_tests(&file);
+        run.documents
+            .active_mut()
+            .unwrap()
+            .opened
+            .view
+            .set_wrap(Some(3));
+        run.outline = Some(OutlineState::new(file.path().to_path_buf(), {
+            let read = crate::outline::read_file(file.path()).expect("读得到");
+            crate::outline::Tree::from_bytes(&read.bytes, read.truncated)
+        }));
+        sync_folds(&mut run);
+        {
+            let st = run.outline.as_mut().unwrap();
+            let unit = st.folds.unit_of_node(0).expect("`# A` 是一个单元");
+            st.folds.set_folded(&mut st.set, unit, true);
+        }
+        sync_folds(&mut run);
+
+        let grid = crate::caret::Grid {
+            top_line: 0,
+            page_rows: 4,
+            columns: 80,
+        };
+        let page = caret_page_now(&mut run, &grid);
+        let crate::caret::Page::Visual(rows) = page else {
+            panic!("折叠 + 软换行必须给出 Page::Visual，得到 {page:?}");
+        };
+        let got: Vec<_> = rows
+            .iter()
+            .map(|r| (r.line, r.seg_start, r.seg_end, r.columns))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (0, 0, 3, 3), // "# A"
+                (2, 0, 3, 3), // "# B"（line 1 被折叠跳过）
+                (3, 0, 3, 3), // "ijk"
+                (3, 3, 4, 1), // "l"
+            ],
+            "合成表必须跳过折叠行、并按 3 列展开"
+        );
+        drop(gate);
+    }
+
+    #[test]
+    fn fold_plus_wrap_hit_test_maps_screen_rows_to_visible_segments() {
+        let gate = with_cell_test();
+        let _serial = crate::outline::outline_reads_lock();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "fold-wrap-hit",
+            ".md",
+            b"# A\nabcdef\n# B\nijkl\n",
+        );
+        let mut run = run_for_sidebar_tests(&file);
+        run.documents
+            .active_mut()
+            .unwrap()
+            .opened
+            .view
+            .set_wrap(Some(3));
+        run.outline = Some(OutlineState::new(file.path().to_path_buf(), {
+            let read = crate::outline::read_file(file.path()).expect("读得到");
+            crate::outline::Tree::from_bytes(&read.bytes, read.truncated)
+        }));
+        sync_folds(&mut run);
+        {
+            let st = run.outline.as_mut().unwrap();
+            let unit = st.folds.unit_of_node(0).expect("`# A` 是一个单元");
+            st.folds.set_folded(&mut st.set, unit, true);
+        }
+        sync_folds(&mut run);
+
+        let grid = crate::caret::Grid {
+            top_line: 0,
+            page_rows: 4,
+            columns: 80,
+        };
+        let targets = page_targets_now(&run, &grid).expect("折叠生效");
+        let Some(buf) = run.documents.active_mut() else {
+            return;
+        };
+        let Some(doc) = buf.opened.doc.as_mut() else {
+            return;
+        };
+        let mut hit = |lx: i32, ly: i32, g| {
+            hit_folded_wrap(doc, &targets, 3, 4, lx, ly, 8, 16, g)
+                .expect("每一行都应当命中")
+                .head
+        };
+        let g = crate::caret::Granularity::Char;
+        // 与现有鼠标命中同一条「宽字符落在哪一半」规则：列 0 的 `adv/2 == 0`
+        // 会把落点放到该字符**之后**（`offset_at_column` 的既有语义）。
+        assert_eq!(hit(0, 0, g), 1, "第 0 屏行 = `# A`，落在 `#` 之后");
+        assert_eq!(hit(0, 16, g), 12, "第 1 屏行 = `# B`（跳过被折的 abcdef）");
+        assert_eq!(hit(0, 32, g), 16, "第 2 屏行 = `ijk` 的 `i` 之后");
+        assert_eq!(hit(0, 48, g), 19, "第 3 屏行 = `l` 之后");
         drop(gate);
     }
 

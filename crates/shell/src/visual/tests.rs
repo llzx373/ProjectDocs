@@ -1,6 +1,59 @@
 use super::*;
 use projectdocs_text::{layout::RenderedLine, WrapSegment};
 
+/// 一个最小的内存 `TextSource`（只服务本文件的合成测试）。
+struct Src {
+    bytes: Vec<u8>,
+    starts: Vec<u64>,
+}
+
+impl Src {
+    fn new(text: &str) -> Self {
+        let bytes = text.as_bytes().to_vec();
+        let mut starts = vec![0u64];
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == b'\n' {
+                starts.push(i as u64 + 1);
+            }
+        }
+        Self { bytes, starts }
+    }
+}
+
+impl crate::caret::TextSource for Src {
+    fn len(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+
+    fn line_of(&mut self, offset: u64) -> Option<u64> {
+        if offset > self.len() {
+            return None;
+        }
+        Some(
+            self.starts
+                .partition_point(|&s| s <= offset)
+                .saturating_sub(1) as u64,
+        )
+    }
+
+    fn line_start(&mut self, line: u64) -> Option<u64> {
+        self.starts
+            .get(line as usize)
+            .copied()
+            .filter(|&s| s <= self.len())
+    }
+
+    fn read(&mut self, offset: u64, want: u32) -> Vec<u8> {
+        let s = (offset as usize).min(self.bytes.len());
+        let e = (s + want as usize).min(self.bytes.len());
+        self.bytes[s..e].to_vec()
+    }
+
+    fn total_lines(&mut self) -> u64 {
+        self.starts.len() as u64
+    }
+}
+
 /// 造一个视觉行。`columns` 是这一段排出来的屏幕列数。
 fn row(
     line_no: u64,
@@ -39,6 +92,59 @@ fn wrapped() -> Vec<RenderedRow> {
 /// 不换行的两行（每行一段覆盖整行）。
 fn plain() -> Vec<RenderedRow> {
     vec![row(5, 0, 0, 0, 12, 12), row(6, 0, 0, 0, 0, 0)]
+}
+
+#[test]
+fn compose_visible_rows_expands_wrap_and_skips_folded_lines() {
+    let mut src = Src::new("abcdef\ngh\nijkl");
+    let rows = compose_visible_rows(&[0, 2], 3, &mut src);
+    let got: Vec<_> = rows
+        .iter()
+        .map(|r| (r.line, r.seg_start, r.seg_end, r.start_col, r.columns))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            (0, 0, 3, 0, 3),
+            (0, 3, 6, 3, 3),
+            (2, 0, 3, 0, 3),
+            (2, 3, 4, 3, 1),
+        ],
+        "line 1 被折叠跳过；line 0 / 2 按 3 列展开"
+    );
+}
+
+#[test]
+fn vertical_movement_uses_the_composed_fold_plus_wrap_table() {
+    let mut src = Src::new("abcdef\ngh\nijkl");
+    let rows = compose_visible_rows(&[0, 2], 3, &mut src);
+    let page = crate::caret::Page::Visual(rows);
+
+    let c = crate::caret::Caret {
+        anchor: 4,
+        head: 4,
+        goal: None,
+    };
+    let down = crate::caret::move_caret(
+        &mut src,
+        c,
+        crate::caret::Motion::LineDown,
+        crate::caret::Select::Move,
+        &page,
+    );
+    assert_eq!(
+        down.head, 11,
+        "line0 第 2 段 → 跳过折叠的 line1 → line2 第 1 段，保段内列"
+    );
+
+    let up = crate::caret::move_caret(
+        &mut src,
+        down,
+        crate::caret::Motion::LineUp,
+        crate::caret::Select::Move,
+        &page,
+    );
+    assert_eq!(up.head, 4, "反向也按同一张合成表");
 }
 
 #[test]

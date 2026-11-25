@@ -1172,23 +1172,26 @@ fn word_span(row: &Row, rel: u32) -> (u32, u32) {
 /// 多光标「选中所有匹配 / 跳过一处」用它：有选区时用选区，没有选区时用光标下的
 /// 词。`word_span` 的口径与双击选词**同一个函数**，所以两条路的边界不会分叉。
 pub fn word_span_at(src: &mut dyn TextSource, offset: u64) -> Option<(u64, u64)> {
+    let (start, end) = word_or_space_span_at(src, offset)?;
+    let line = src.line_of(start)?;
+    let row = src.row_at(line);
+    let first = std::str::from_utf8(&row.text[(start - row.start?) as usize..])
+        .ok()
+        .and_then(|s| s.chars().next());
+    first.is_some_and(is_word_char).then_some((start, end))
+}
+
+/// `offset` 所在的词**或空白段**在文档里的字节区间（双击选词用）。
+///
+/// 与 [`word_span_at`] 的唯一区别：空白段也算。`Ctrl+D` / `Ctrl+Shift+L` 不要
+/// 空白（那里用 `word_span_at`），而双击空白选一整段空白是主流编辑器的行为。
+pub fn word_or_space_span_at(src: &mut dyn TextSource, offset: u64) -> Option<(u64, u64)> {
     let line = src.line_of(offset)?;
     let row = src.row_at(line);
     let start = row.start?;
     let rel = offset.saturating_sub(start).min(row.text_len() as u64) as u32;
     let (a, b) = word_span(&row, rel);
-    if a >= b {
-        return None;
-    }
-    // 空白段不算「词」：双击选中空白是合理的，但「选中这个空白的所有出现」
-    // 没有用户价值，而且会让 `Ctrl+D` 在空行上乱加光标。
-    let first = std::str::from_utf8(&row.text[a as usize..])
-        .ok()
-        .and_then(|s| s.chars().next());
-    if !first.is_some_and(is_word_char) {
-        return None;
-    }
-    Some((start + a as u64, start + b as u64))
+    (a < b).then_some((start + a as u64, start + b as u64))
 }
 
 // ── 输出：像素矩形 ──────────────────────────────────────────────────────

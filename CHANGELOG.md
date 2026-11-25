@@ -23,6 +23,20 @@
 > 仍是字面量。完整实测、7 条真 bug 与可复跑命令见
 > [research/phase-5/RESULTS-regex.md](research/phase-5/RESULTS-regex.md)。
 
+> ### 阶段五批次 3 —— 软换行 × 折叠合成
+>
+> **一句话结论**：折叠给出「这一屏有哪些缓冲行」，软换行给出「一行占几个视觉行」；
+> `compose_visible_rows` 把两者展开成一张**可见段表**，`↑/↓` / `PageUp/Down` /
+> `Ctrl+Alt+↑/↓` 加光标与鼠标命中都读它。被折叠的行不出现，折成三段的行按三个
+> 屏幕行参与移动。
+>
+> **口径**：每段用 `layout_line(seg, 0, …)` 真排一遍（Tab 在续行重算），与
+> `TextView` 的排版同一条规则；`caret` 的纵向算法一行未改。
+>
+> **如实边界**：本批只合成**光标上下与鼠标命中**；滚轮/Page 的滚动步长、
+> `refollow` 的可见性与正文绘制仍走各自原有路径。完整测试与边界见
+> [research/phase-5/RESULTS-wrap-fold.md](research/phase-5/RESULTS-wrap-fold.md)。
+
 > ### 阶段五批次 2 —— 多光标 / 列选择（FR-2.3）
 >
 > **一句话结论**：`Ctrl+Alt+↑↓` 加同列光标、`Ctrl+D` 加下一处、`Ctrl+Shift+D`

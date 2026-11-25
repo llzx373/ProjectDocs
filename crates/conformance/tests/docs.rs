@@ -365,6 +365,41 @@ fn the_five_themes_are_admitted_everywhere() {
     }
 }
 
+/// **阶段五批次 3**：软换行 × 折叠的合成必须有代码、README 与 SPEC 三处证据。
+#[test]
+fn wrap_and_fold_composition_is_documented_as_implemented() {
+    let visual = read("crates/shell/src/visual.rs");
+    assert!(
+        visual.contains("pub fn compose_visible_rows"),
+        "visual.rs 里必须有 `compose_visible_rows`"
+    );
+    let app = read("crates/shell/src/app.rs");
+    assert!(
+        app.contains("hit_folded_wrap"),
+        "app.rs 里必须有折叠 + 软换行的命中分派"
+    );
+    assert!(
+        app.contains("Page::Visual(rows)"),
+        "`caret_page_now` 必须能把合成表包成 Page::Visual"
+    );
+
+    let readme = read("README.md");
+    assert!(
+        !readme.contains("两张映射表尚未合成"),
+        "README 不能再把软换行 × 折叠写成「尚未合成」"
+    );
+    assert!(
+        readme.contains("compose_visible_rows"),
+        "README 应当写明合成函数"
+    );
+
+    let spec = read("SPEC.md");
+    assert!(
+        spec.contains("软换行 × 折叠合成"),
+        "SPEC 阶段五表必须有软换行 × 折叠合成这一行"
+    );
+}
+
 /// FR-2.3 多光标**已实现**：代码、README、SPEC 三处对拍。
 #[test]
 fn multi_cursor_is_documented_as_implemented() {
