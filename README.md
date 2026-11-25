@@ -15,11 +15,13 @@
 ## 当前状态
 
 **阶段一（只读浏览，R0–R8）、阶段二（编辑与高亮，P0–P9）、阶段三（项目与 Markdown，
-批次 0–4）都已交付并验收；阶段四批次 0–1 也已交付**（T3 根因修复、文档对齐、
-14+2 份语法定义、另存为换编码、实时重载、IME 定位、**软换行完整接线**）。完整的实测与偏差归因见
+批次 0–4）都已交付并验收；阶段四批次 0–2 也已交付**（T3 根因修复、文档对齐、
+14+2 份语法定义、另存为换编码、实时重载、IME 定位、**软换行完整接线**、
+**可编程接口四项 `--diff` / 全量替换预览 / 行区间读写 / 选区管道**）。完整的实测与偏差归因见
 [phase-1/RESULTS.md](research/phase-1/RESULTS.md)、
-[phase-2/RESULTS.md](research/phase-2/RESULTS.md) 与
-[phase-3/RESULTS-phase-3.md](research/phase-3/RESULTS-phase-3.md)（**数字以那三份为准**）。
+[phase-2/RESULTS.md](research/phase-2/RESULTS.md)、
+[phase-3/RESULTS-phase-3.md](research/phase-3/RESULTS-phase-3.md) 与
+[phase-4/RESULTS-batch-2.md](research/phase-4/RESULTS-batch-2.md)（**数字以那几份为准**）。
 下一阶段的计划在 [phase-4/PLAN.md](research/phase-4/PLAN.md)。
 
 ### 现在能干什么
@@ -480,6 +482,7 @@ R3 的实测（保留作对照）：8 MiB 首屏布局 128 µs、1 GiB 150 µs �
 | [research/phase-4/T3-INVESTIGATION.md](research/phase-4/T3-INVESTIGATION.md) | **T3 根因调查（已定位）** — 超预算 9 倍的那 1 秒**不在**消息派发、**不在**诊断输出、**不在**索引线程，而是 `app.rs:5316` 的 `offset_of_line` 在首帧之后扫完了整个文件（实测 **1,056,855 µs**）。含排除 A/B/C 三个解释的实测与一处测量陷阱 |
 | [research/phase-4/RESULTS-batch-0.md](research/phase-4/RESULTS-batch-0.md) | **阶段四批次 0 成果** — 七项欠账清偿：`t3_us` 恒 0、探针的 0 命中判据、README/`--help` 对账 + 7 条一致性测试、语法定义 31 → 47、T3 从 1055 ms 到 43–50 ms。含三套语言计数口径的对账与三处如实记录的已知缺口 |
 | [research/phase-4/RESULTS-batch-1.md](research/phase-4/RESULTS-batch-1.md) | **阶段四批次 1 成果** — 编辑体验四项：另存为换编码（流式转码，27+10 单测）、实时重载（指纹比对，12 单测）、IME 定位（7 单测），以及**只交付了折行层 + 探针而没接实时编辑器**的软换行（缺视觉行映射，接了会把光标画错行）。含 Transcode 首版四个真 bug 与一条环境问题 |
+| [research/phase-4/RESULTS-batch-2.md](research/phase-4/RESULTS-batch-2.md) | **阶段四批次 2 成果** — 可编程接口四项：`--diff`（1 GiB vs 1 GiB 峰值 2 MiB）、全量替换预览（`Alt+P` 只读 diff 标签页 + `--preview-replace`）、行区间读写（1 GiB 改第 100 万行**读 98,424 B / 写 120 B / 文档读 0 B**）、选区管道（`--select` / `--pipe`，不经过 shell）。含 4 条真 bug 与「按行设步长」那条方法论记录 |
 | [SPEC.md](SPEC.md) | **需求与设计说明书** — 需求、架构、数据模型、性能设计、实施计划（§11 / §13 已按阶段二实测修订，修订处标了「修订」） |
 | [CHANGELOG.md](CHANGELOG.md) | **变更记录** — R0–R9 / P0–P9 的完整变更，含「现在能干什么 / 不能干什么」一览 |
 | [GUI-DEV-MODE.md](research/gui-mode/GUI-DEV-MODE.md) | **GUI 开发模式调查报告** — 选型结论、本机启动实测、待验项、开工建议 |
