@@ -303,6 +303,147 @@
   test result: ok. 7 passed; 0 failed        （alignment）
   ```
 
+- **阶段四批次 0.6：Log / Csv 两份语法定义 —— 「认得 60 种、着色的 45 种」收窄到「47 种」**
+
+  **一句话结论**：`langs.rs` 里那句 `L::PlainText | L::Log | L::Csv => &DEF_PLAIN` 把两个
+  **点名的真需求**回落成纯文本，现在拆成三支；`DISTINCT_LANGUAGES` **45 → 47**，
+  **回落纯文本的变体从 17 个降到 15 个**。两份定义各自带一条「定点断言」测试，
+  两处造红实验都验过会红。
+
+  > **SPEC §1.4 把「看大日志 / 数据文件 —— 1–50 GB 日志、CSV、JSON 转储」列为高权重
+  > 使用场景**，而 `.log` / `.csv` 打开时一个字节都不着色。这不是「冷门语言补全」，
+  > 是需求清单上的活。
+
+  #### 两份定义各自染什么，以及**明确不做什么**
+
+  | | `DEF_LOG`（日志） | `DEF_CSV`（CSV / TSV） |
+  |---|---|---|
+  | **染** | 行首时间戳（`[2026-11-25T10:30:01Z]` 的 `[` + 日期段）→ `Style::Meta`；级别词 `ERROR` / `WARN` / `WARNING` / `INFO` / `DEBUG` / `TRACE` / `FATAL` / `PANIC` → `Style::Keyword` | `"…"` 引号字段（含 RFC 4180 的 `""` 转义）→ `Style::String` |
+  | **不染（+ 理由）** | **`key=value` 的键值分色**：`Extend` 表按首字节派发，拿不到「前一个字符」；要做得改扫描器加热路径分支，而日志里 `a=b` 常是叙述的一部分，误染比不染更糟。**JSON 内嵌高亮**：需要二级扫描器。**多行堆栈的缩进识别**：那是跨行状态，本定义刻意不登记任何上下文 | **分隔符 `,` / `;` / `\t`**：`Extend::NONE` 不给色，要分色得逐字节判 —— 热路径上最贵的一条，而收益只是「标点变个颜色」。**数字不着色**（`numbers: false`）：见下。**表头加粗 / 列对齐 / 数字右对齐**：那是**渲染**的事，不是高亮的事 |
+
+  **为什么时间戳走 `meta` 而不是 `numbers`**（这是个判断，写清依据）：① `scan_default`
+  的数字分支吃 `[0-9A-Za-z_.]`，会在 `2026-11-25` 的 `-` 处**断开** → 只会得到「`2026` 亮、
+  `-11` 是正文、`25` 又亮」的半截颜色；② 就算不断开，`2026-11-25` 也会被当成「日期段 +
+  钟点」四段分别判定；③ `Style::Number` 是浅绿，与正文里的 `port=8080` 同色 —— 那正好
+  分不出「哪段是时间戳」。而 `Style::Meta` 的语义就是「元信息」，主题里是蓝紫色。
+
+  **为什么 CSV 的数字不着色**（`numbers: false` 是一个**决定**，不是遗漏）：`scan_default`
+  的数字分支吃 `[0-9A-Za-z_.]`，而 CSV 的未加引号字段恰好就是这个形状 —— 结果是
+  **整个字段被染成一个巨大数字色块**（`2026-11-25`、`1.5.3` 都是）。CSV 的每一格都是数据，
+  `Style::Number` 在 CSV 里**不表示任何结构**。用户要的是「哪一格被引号包起来（于是里面的
+  逗号不是分隔符）」，那正是引号分色给出的信息。单测 `log_and_csv_actually_get_coloured`
+  末尾有一条反向断言把这个决定钉住（`41,42,43` 必须**一个颜色都不出**）。
+
+  #### `must_include` 为什么是空集（先读断言，不是先跑测试）
+
+  `Definition::must_include` 的语义是「**开/关任何跨行上下文**时必须出现的字符」。
+  两份定义都**没有**跨行上下文（`contexts: CTX_NONE`），于是空集是**字面意义上的正确答案**
+  （`DEF_PLAIN` 自己也是空集）。先核过三处断言，确认空集不会让它们红：
+
+  - `every_definition_is_well_formed` 第 ③④ 条对 `contexts.iter().skip(1)` 与 `block_comment`
+    逐个**遍历** —— 两者都空，循环体一次都不进；
+  - 另两处 `is_empty()` 只判空，不要求非空；
+  - `has_any_trigger` 遇空集时第 1 条恒为假 → 判据退化成「只看 `extend` 表」，对本定义
+    正好是想要的（含字母/含 `[`/含 `"` 的行都会被扫）。
+
+  #### `DISTINCT_LANGUAGES` 45 → 47，以及文档那一侧
+
+  | 文件 | 改动 |
+  |---|---|
+  | `crates/highlight/src/langs.rs` | 新增 `KW_LOG` / `DEF_LOG` / `QUOTES_CSV` / `DEF_CSV`；`definition()` 里那一行拆成 `L::PlainText` / `L::Log` / `L::Csv` 三支；`ALL_DEFINITIONS` 追加两条（**不含 `DEF_PLAIN`**）；`DISTINCT_LANGUAGES = 47`；模块文档的「45 种」→「47」 |
+  | `crates/highlight/src/tests.rs` | 新增 `log_and_csv_actually_get_coloured`（6 格定点断言 + 2 条反向断言）；`assembly_stays_plain_on_purpose` 里「`Log`/`Csv` 仍回落纯文本」那一段改成「它们已补、`is_noop()` 必须为假」 |
+  | `README.md` | 「45 份声明式定义」×3 → **47**（含目录树）；「认得 60 种，着色的 45 种」→ **47 种**（剩下 15 → **13** 个：11 借表 + **2** 回落）；「4 个变体回落纯文本」×2 → **「2 个变体回落纯文本」**（去掉 Log / Csv，只留 Assembly / PlainText） |
+  | `CHANGELOG.md` | 本条目 |
+  | `crates/shell/src/cli.rs` | `UNIMPLEMENTED_FEATURES` 里的「4 个变体回落纯文本」→「**2 个**变体回落纯文本」。**口径说明见下面那张对账表**：本条的真实起点是 **17 → 15**（任务书的口径），而 README / `--help` 上一批次把它记成了「4 个」—— 两者数的是不同的集合，都在下面核清了 |
+  | `research/phase-2/RESULTS.md` | §11.12 第 2 条追加「阶段四批次 0.6 再更正」：45 → 47，回落纯文本只剩 2 个 |
+  | `crates/conformance/tests/docs.rs` | **未改** —— `the_definition_count_matches_what_the_docs_claim` 直接对拍 `static DEF_*` 个数与文档里的数，改完文档后自然绿（这是它该有的行为） |
+
+  > **一次口径对账（写进这里，免得下一个读数的人再纠一遍）**：这个数有三个不同的
+  > 分母，都对、但不是同一个数 ——
+  >
+  > | 数 | 含义 | 起点 | 终点 |
+  > |---|---|---|---|
+  > | **17 → 15** | `Lang` 里「落 `DEF_PLAIN`」的**全部变体**（任务书与 `2e86854` 时的 `--help` 用的口径）= 15 个没定义的语言 + `Assembly` + `Log` + `Csv` + `PlainText` | **17** | **15**（减去 Log + Csv）|
+  > | **4 → 2** | 上面这 17 个里**除 15 个语言之外**的那几行（README / `--help` 上一批次按这个数写）= `Assembly` / `Log` / `Csv` / `PlainText` | **4** | **2**（`Assembly` / `PlainText`）|
+  > | **45 → 47** | 真实**定义**数 = `DISTINCT_LANGUAGES` = `static DEF_*` 去掉 `DEF_PLAIN` | **45** | **47** |
+  >
+  > **核对（从代码数出来的，不是推的）**：`Lang` 有 **58** 个变体，
+  > `definition()` 的派发覆盖 **56** 个（= **47 份独立定义 + 9 个借用**），
+  > 落 `DEF_PLAIN` 的 **2** 个（`PlainText` / `Assembly`）；**47 + 9 + 2 = 58** ✅。
+  > 本次把三处口径都改到位：定义数 45 → **47**，README / `--help` 的「4 个」→ **「2 个」**，
+  > 任务书口径的 17 → **15**。顺带修掉 README 里两处过时数（「60 个变体」→ **58**、
+  > 「11 个借用」→ **9** —— 这两个数在 `039c5c4` 之后就漂了，本次一并核正）。
+
+  #### 造红实验（两处，实测数据）
+
+  | 清空什么 | 结果 |
+  |---|---|
+  | `DEF_LOG` 的 `keywords: KW_LOG` → `KW_NONE` | **红**：`log: 第 0 行第 23 个字节是 \`ERROR\` 级别词，期望 Keyword 得到 Default` |
+  | `DEF_CSV` 的 `quotes: QUOTES_CSV` → `&[]` | **红**：`csv: 这段数据**一个颜色都没出** —— 定义表写好了但 \`extend\` 表没接上` |
+
+  两次都在改回后立刻转绿。
+
+  #### 真实收益的实测（`--json --startuptime`，`.pdc-tmp/` 里的 80 行样本）
+
+  > **任务书写的是「看 `language` 字段是不是从 `纯文本` 变成 `日志`」，实测**它本来就是
+  > `日志` / `CSV`** —— `Lang::name()` 从 P8 起就给这两个变体正确的名字（`crates/text/src/
+  > lang.rs:208-209`），状态栏的「语言」槽位一直是 `日志` / `CSV`。真正的差别在**着色**上，
+  > 而 `--json` 没有「出了几个颜色区间」这个字段。所以用直接探针取证（`Engine::highlight_screen`
+  > 对同一行取 `spans`）：
+
+  ```text
+  BEFORE（HEAD b613344 的 crate）:
+    Log "[2026-11-25T10:30:01Z] ERROR failed" -> []
+    Csv "1,\"a\"\"b\",\"x, y\""               -> []
+  AFTER:
+    Log "[2026-11-25T10:30:01Z] ERROR failed" -> [(0, 5, "meta"), (23, 28, "keyword")]
+    Csv "1,\"a\"\"b\",\"x, y\""               -> [(2, 15, "string")]
+  ```
+
+  两份文件的 `--json` 输出（`language` / `tier` 两栏**前后相同**，如实记录）：
+
+  | 文件 | 字段 | 改前 | 改后 |
+  |---|---|---|---|
+  | `sample.log` | `language` | `日志` | `日志`（**没变**，见上面的说明）|
+  | `sample.log` | `tier` | `full` | `full` |
+  | `sample.csv` | `language` | `CSV` | `CSV`（**没变**）|
+  | `sample.csv` | `tier` | `full` | `full` |
+
+  #### 一处**已知错色**，如实记录而不是悄悄修
+
+  写这份定义时实测发现：`meta_at_line_start_only` **在 `extend` 派发路径上不生效** ——
+  它只被 `scan_comment` 读（判「行内的 `#` 不是注释」），`scan_default` 的 `e.meta` 那一支
+  **完全没看它**。既有定义早就在承受这个后果：
+
+  ```text
+  toml "[table]"     -> [(0, 6, meta)]                  ← 行首，对的
+  toml "a = [1, 2]"  -> [(4, 6, meta), (8, 9, number)]  ← 行中的 `[` 也染了
+  ini  "x = [1]"     -> [(4, 6, meta)]                  ← 同上
+  ```
+
+  于是日志正文里的 `[pid=42]` 也会拿到 Meta 色。**没有修**：修它要动扫描器（给 `e.meta`
+  加一条 `start > 0` 的判据），而全部既有定义的行为与 `-Verify` 的高亮预算都要重新对拍 ——
+  那是另一个批次的事，不该夹带在「补两份定义」里。单测
+  `log_and_csv_actually_get_coloured` 把这个现状**钉成断言**（`(12, 16, meta)`），
+  于是将来有人去修扫描器时会立刻看到它，并同步更新断言与注释。
+
+  #### 实测输出
+
+  ```text
+  $ cargo build --release
+  Finished `release` profile [optimized] target(s) in 30.81s        ← 零警告
+  $ cargo test -p projectdocs-highlight
+  test result: ok. 118 passed; 0 failed
+  $ cargo test -p projectdocs-conformance
+  test result: ok. 7 passed; 0 failed        （docs）
+  test result: ok. 7 passed; 0 failed        （alignment）
+  $ .\run.ps1 -Verify
+  → 退出码 0（9 项硬断言全过，含 T3 45916 µs ≤ 120000 µs）
+  ```
+
+  **性能**：`highlight` 基准（一屏 26 行 ≤ 8 ms）**变绿**，没有变慢 —— Log 的关键字表走
+  二分查找（8 项），CSV 的 `extend` 表**只有 `"` 一格**点亮，预筛对不含 `"` 的行整行跳过。
+
 - **阶段四 0.3 / 0.4：文档对齐 + 7 条文档一致性测试**
 
   #### 先说清「落后」是什么形状

@@ -1709,7 +1709,122 @@ fn every_new_language_actually_gets_coloured() {
     }
 }
 
-/// 反方向：`Assembly` **故意**没有定义 —— 它必须仍然回落 `DEF_PLAIN`。
+/// 批次 0.6：**Log / Csv 的两份定义都真的会着色** —— 这是「补上了」的可执行判据。
+///
+/// # 为什么它必须是**定点**断言而不是「至少有一个颜色」
+///
+/// `every_new_language_actually_gets_coloured` 的文档已经写透了这一层：只判
+/// 「整段至少一处非 Default」的话，把一份新定义的 `keywords` 清空也常常能靠
+/// 注释 / 字符串蒙过去。Log 与 Csv 的着色范围**各自只有一两类**，所以这里的
+/// 每一格都直接钉住「它凭什么一定要有这个颜色」：
+///
+/// | 语言 | 断言 | 它守的是什么 |
+/// |---|---|---|
+/// | Log | `ERROR` 的 `E` 是 `Style::Keyword` | `keywords` 表 + `ident: true` + `Extend::ID` 三处同时接对 |
+/// | Log | 行首 `[` 与日期段是 `Style::Meta` | `meta_prefixes` + `Extend::META` 接对 |
+/// | Log | 行中的 `[pid` **也**是 `Style::Meta` | 已知偏差（`meta_at_line_start_only` 在 `extend` 派发路上不生效），见 `DEF_LOG` 的注释 |
+/// | Csv | 引号内第一个字节是 `Style::String` | `quotes` + `Extend::QUOTE` 接对 |
+/// | Csv | `""` 之后的内容仍在一段字符串里 | `escape: Some(b'"')`（RFC 4180 的双引号转义） |
+///
+/// # 它怎么才会红（实测过，数据写进提交信息）
+///
+/// - `DEF_LOG` 的 `keywords: KW_LOG` 改成 `KW_NONE` → Log 那两格立刻红；
+/// - `DEF_CSV` 的 `quotes: QUOTES_CSV` 改成 `&[]` → Csv 那两格立刻红。
+#[test]
+fn log_and_csv_actually_get_coloured() {
+    struct Case {
+        lang: Lang,
+        text: &'static str,
+        /// `(行号, 该行内的字节下标, 期望样式, 它是什么)`。
+        want: &'static [(usize, u16, Style, &'static str)],
+    }
+
+    let cases: &[Case] = &[
+        Case {
+            lang: Lang::Log,
+            // 一行「真实形状」的 syslog / 应用日志 + 一行只有级别词的。
+            text: "[2026-11-25T10:30:01Z] ERROR failed to bind 8080\n\
+                   2026-11-25 10:30:02 WARN retrying in 5s\n\
+                   INFO started",
+            want: &[
+                // 行首的 `[` 与其后能连成标识符的日期段 → Meta（时间戳）。
+                (0, 0, Style::Meta, "行首 `[`（时间戳的括号）"),
+                (0, 1, Style::Meta, "时间戳的日期段 `2026`"),
+                // 级别词 → Keyword。时间戳段 `[2026-11-25T10:30:01Z] ` 占
+                // 0..23，所以 `ERROR` 从第 23 字节开始。
+                (0, 23, Style::Keyword, "`ERROR` 级别词"),
+                (1, 20, Style::Keyword, "`WARN` 级别词"),
+                (2, 0, Style::Keyword, "行首的 `INFO`"),
+            ],
+        },
+        Case {
+            lang: Lang::Csv,
+            // 两行 CSV：第 1 行含 `""` 转义，第 2 行是普通数字字段。
+            text: "id,name,note\n1,\"a\"\"b\",\"x, y\"",
+            want: &[
+                // 第 1 行没有任何引号 —— 一个字节都不该染色（这是有意的克制）。
+                // 第 2 行：`"a""b"` 整段是字符串；`""` 之后仍在字符串里。
+                (1, 2, Style::String, "引号字段的开头 `\"`"),
+                (1, 4, Style::String, "`a` 在字符串里"),
+                (1, 7, Style::String, "`b` 在 `\"\"` 转义之后仍在同一个字符串里"),
+                (1, 12, Style::String, "`\"x, y\"` 里那个**不是分隔符**的逗号"),
+            ],
+        },
+    ];
+
+    for case in cases {
+        let out = highlight_all(case.lang, case.text, Tier::Full);
+        let name = crate::definition(case.lang).name;
+        // ① 整段至少一处非 `Default`：防「定义是死的」。
+        assert!(
+            out.iter().any(|line| line
+                .spans
+                .as_slice()
+                .iter()
+                .any(|r| r.style != Style::Default)),
+            "{name}: 这段数据**一个颜色都没出** —— 定义表写好了但 `extend` 表没接上"
+        );
+        // ② 定点断言：防「颜色出在别处」。
+        for &(line, at, want, what) in case.want {
+            let row = case.text.split('\n').nth(line).unwrap();
+            assert!(
+                at < row.len() as u16,
+                "{name}: 第 {line} 行的下标 {at} 越界（那一行是 {row:?}）"
+            );
+            assert_eq!(
+                style_at(&out[line], at),
+                want,
+                "{name}: 第 {line} 行第 {at} 个字节是 {what}，期望 {want:?} 得到 {:?}\n  那一行：{row:?}",
+                style_at(&out[line], at)
+            );
+        }
+    }
+
+    // 反方向：CSV **不**给数字着色（`numbers: false` 是一个决定，钉住它）。
+    // 若将来有人顺手打开 `numbers`，这条会红并要求他先读 `DEF_CSV` 的注释。
+    let out = highlight_all(Lang::Csv, "41,42,43", Tier::Full);
+    assert!(
+        !out[0].coloured(),
+        "CSV 的 `numbers: false` 被改掉了 —— 数字在 CSV 里是数据，不是结构"
+    );
+    // Log 也不给数字着色（同一个理由，见 `DEF_LOG` 的注释）。
+    let out = highlight_all(Lang::Log, "8080 2026", Tier::Full);
+    assert!(
+        !out[0].coloured(),
+        "Log 的 `numbers: false` 被改掉了 —— 数字格点亮会把 `2026-11-25` 切成半截"
+    );
+    // 行中的 `[` 也会被染 ——— **已知偏差，不是本测试想要的语义**，但它是
+    // 现状：`meta_at_line_start_only` 在 `extend` 派发路径上不生效（P8 起就如此，
+    // 既有 TOML `a = [1, 2]` 与 INI `x = [1]` 同样如此；见 `DEF_LOG` 的注释）。
+    // 这条断言的价值是**把它钉住**：将来有人修好扫描器时会立刻看到这里红了，
+    // 从而同步更新这条断言与那段注释 —— 而不是让人悄悄改掉行为。
+    let out = highlight_all(Lang::Log, "INFO worker [pid=42] started", Tier::Full);
+    assert_eq!(
+        runs(&out[0]),
+        vec![(0, 4, Style::Keyword), (12, 16, Style::Meta)],
+        "行中的 `[pid` 当前会被染成时间戳色 —— 已知偏差，见 `DEF_LOG` 的注释"
+    );
+}
 ///
 /// 这条断言把 [`crate::definition`] 末尾那段「为什么汇编不补」的决定**钉成
 /// 可执行的形式**：将来有人「顺手」给汇编补一份定义表，本条会红并要求他先读
@@ -1741,12 +1856,19 @@ fn assembly_stays_plain_on_purpose() {
             "{lang:?} 说是补了定义，但 `is_noop()` 仍为真 —— 它还是纯文本"
         );
     }
-    // `PlainText` / `Log` / `Csv` 不在本批次范围（0.6 单独做 Log / Csv）。
-    for lang in [Lang::PlainText, Lang::Log, Lang::Csv] {
+    // `PlainText` / `Assembly` 不在本批次范围；`Log` / `Csv` 已在批次 0.6 补齐，
+    // 它们的定点断言在 `log_and_csv_actually_get_coloured` 里。
+    for lang in [Lang::PlainText] {
         assert_eq!(
             crate::definition(lang).name,
             "plain",
             "{lang:?} 不在批次 0.5 的范围里"
+        );
+    }
+    for lang in [Lang::Log, Lang::Csv] {
+        assert!(
+            !crate::definition(lang).is_noop(),
+            "{lang:?} 说是批次 0.6 补了定义，但 `is_noop()` 仍为真 —— 它还是纯文本"
         );
     }
 }

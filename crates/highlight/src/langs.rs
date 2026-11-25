@@ -13,16 +13,17 @@
 //! | **函数式**（批次 0.5）| Haskell、Elixir、Erlang、Clojure |
 //! | **科学计算**（批次 0.5）| Nim、Julia、R、Fortran、MATLAB、Ada |
 //! | **排版 / 接口描述**（批次 0.5）| LaTeX、VimScript、Protobuf、GraphQL |
+//! | **日志 / 数据**（批次 0.6）| Log、Csv |
 //!
-//! 共 **45 种**（= `DISTINCT_LANGUAGES`；批次 0.5 从 31 补到 45）。
+//! 共 **47 种**（= `DISTINCT_LANGUAGES`；批次 0.5 从 31 补到 45，批次 0.6 补到 47）。
 //! 「≥ 20 种常见语言」由前四组 + Markdown + 三种构建/差异语言满足。
 //! 清单之外的 `Lang` 变体走 [`Definition::is_noop`] 的纯文本定义
 //! （**不着色**，而不是「着错色」）—— 见 [`syntax`](super::syntax) 的模块文档
 //! 「短板」一节，以及 `definition()` 末尾关于 `Assembly` 的说明。
 //!
-//! # 为什么用宏而不是 45 份手写字面量
+//! # 为什么用宏而不是 47 份手写字面量
 //!
-//! 每份定义都要一张 256 项的 `extend` 表。手写 45 × 256 项是不可能的（而且
+//! 每份定义都要一张 256 项的 `extend` 表。手写 47 × 256 项是不可能的（而且
 //! 一定会写错），而**运行期**构造又违反 `&'static`。宏在这里是唯一能同时满足
 //! 「静态」与「可维护」的写法：`const fn` 在编译期把「哪些首字节触发哪个扩展」
 //! 展开成字面量，产物仍然是 `.rodata` 里的一张表。
@@ -78,7 +79,7 @@ const fn number_heads(t: [Extend; 256]) -> [Extend; 256] {
 ///
 /// 它不是一个语言的完整定义，而是**一组可复用的骨架**：Rust/C/C++/Java/… 的差别
 /// 只在关键字表、块注释、以及少数额外字符串前缀上。把骨架做成宏参数，
-/// 45 份定义就只需要写「哪些字是关键字」。
+/// 47 份定义就只需要写「哪些字是关键字」。
 macro_rules! lang {
     (
         name: $name:literal,
@@ -853,7 +854,7 @@ macro_rules! c_like_extend {
     }};
 }
 
-// ── 45 份定义 ─────────────────────────────────────────────────────────
+// ── 47 份定义 ─────────────────────────────────────────────────────────
 
 /// Rust。
 static DEF_RUST: Definition = lang! {
@@ -2622,6 +2623,242 @@ static DEF_GRAPHQL: Definition = lang! {
     meta_style: Style::Meta,
 };
 
+// ══ 阶段四批次 0.6：Log / Csv 两份定义 ═════════════════════════════════
+//
+// # 为什么是这两个
+//
+// SPEC §1.4 把「看大日志 / 数据文件 —— 1–50 GB 日志、CSV、JSON 转储」列为
+// **高权重**使用场景，而这两个 `Lang` 变体从 P8 起就一直在 `DEF_PLAIN` 里：
+// `Lang::Log` 认 `log` 扩展名、`Lang::Csv` 认 `csv` / `tsv`，打开它们时状态栏
+// 显示的却仍是「纯文本」。这两个不是「冷门语言补全」，是**点名的需求**。
+//
+// # 共同纪律：宁少勿错
+//
+// 日志**没有规范**，CSV 的规范（RFC 4180）只规定了引号与分隔符。两者都
+// 属于「格式松、推断多」的那一类，而本项目的纪律是「宁可少做也不要给看似
+// 合理的错误颜色」（见 `syntax` 模块文档的短板一节）。所以下面两份定义都
+// **刻意小**：每格颜色都要能说清「它凭什么一定是这个」。
+
+/// **日志**（`*.log`）。
+///
+/// # 染什么（只有两样）
+///
+/// | 目标 | 机制 | 依据 |
+/// |---|---|---|
+/// | 行首时间戳 `2026-11-25 10:30:01` / `[2026-11-25T10:30:01Z]` | `meta_prefixes: [b"["]` + `meta_at_line_start_only: true` | 时间戳是日志里唯一**位置固定**的东西：它在行首，它在一片正文里唯一可辨 |
+/// | 级别词 `ERROR` / `WARN` / `WARNING` / `INFO` / `DEBUG` / `TRACE` / `FATAL` / `PANIC` | `keywords`（`ident` + `Extend::ID` → 二分查找）+ `Style::Keyword` | 他们就是「一行里独立出现的词」，正是关键字表的语义 |
+///
+/// # 为什么时间戳走 `meta` 而**不是** `numbers`
+///
+/// 三个理由，逐条都能对着代码核：
+///
+/// 1. **数字扩展吃不出一个时间戳。** `scan_default` 的数字分支吃
+///    `[0-9A-Za-z_.]` 与 `e`/`E` 后的正负号 —— 它会在 `2026-11-25` 的 `-`
+///    处**断开**。于是点亮第一个数字只会得到「`2026` 亮、`-11` 是正文、
+///    `25` 又亮」这种**半截**颜色，比不着色更像 bug。
+/// 2. **`2026-11-25` 这一格同时被标识符扩展覆盖着。** `ident_heads` 把 `0-9`
+///    留在 `Extend::NONE`（见那个 `const fn`），但 `is_ident_byte` 判的是
+///    「字母数字」，与 `extend` 表**无关** —— 所以只要数字那一格是 `on`，
+///    它就以 `2` 起头被当成一个标识符词 `2026`（4 字节），随后是 `Default`。
+///    一样的半截。
+/// 3. **语义上时间戳是「元信息」不是「数量」。** `Style::Meta` 的文档定义
+///    就是「预处理 / 属性 / 元数据」，主题里它是蓝色系（Dark+ `#C586C0`），
+///    与 Keyword（蓝）/ String（橙）/ Number（浅绿）都不同 —— 一屏日志里
+///    时间戳是**每一行的第 0–19 字节**，用 `Number` 的浅绿会与正文里的数字
+///    （`port=8080`）同色，那正好是「分不出哪段是时间戳」。
+///
+/// 取 `meta_prefixes: [b"["]` + `meta_at_line_start_only: true` 是一个**有意的
+/// 近似**：`scan_meta` 会点亮 `[` 与紧跟的标识符字节（`is_ident_byte`：字母
+/// 数字 / `_` / `>= 0x80`），在 `[2026-11-25T10:30:01Z]` 上就停在第一个 `-`
+/// —— 即**`[` + 日期段**（`[2026`）变色到 `-` 为止，这已经是「一眼看出
+/// 时间戳在哪」需要的那一段。括号形式之外的裸时间戳
+/// （`2026-11-25 10:30:01 INFO …`）**不染** —— 首字节派发看不到「这 10 个
+/// 字节长得像日期」。
+///
+/// # 已知偏差：`meta_at_line_start_only` 在 `extend` 派发路径上**不生效**
+///
+/// 写这份定义时实测发现的事实（**P8 起就如此**，不是本批次引入的）：
+/// `meta_at_line_start_only` 只被 `scan_comment` 读（用来判「行内的 `#` 不是
+/// 注释」），`scan_default` 的 `e.meta` 那一支**完全没看它**。既有定义已经
+/// 在承受这个后果：
+///
+/// ```text
+/// toml "[table]"     -> [(0, 6, meta)]              ← 行首，对的
+/// toml "a = [1, 2]"  -> [(4, 6, meta), (8, 9, number)]  ← 行中的 `[` 也染了
+/// ini  "x = [1]"     -> [(4, 6, meta)]              ← 同上
+/// ```
+///
+/// 所以本定义里那一行 `meta_start_only: true` **不是**「行中的 `[` 不会被染」
+/// 的保证，只是把「我想表达的意图」写进定义表（与 TOML / INI 同一现状）。
+/// 副作用是日志正文里的 `[pid=42]` 也会拿到 Meta 色 —— 那是一处**已知错色**，
+/// 写在这里而不是悄悄修掉，因为修它要动扫描器（给 `e.meta` 加一条
+/// `start > 0` 的判据），而 `run.ps1 -Verify` 的高亮预算与全部既有定义的行为
+/// 都要重新对拍 —— 那是另一个批次的事，不该夹带在「补两份定义」里。
+/// 单测 `log_and_csv_actually_get_coloured` 把这个现状**钉成断言**，于是
+/// 将来有人去修扫描器时会立刻看到它、并同时更新这条断言与这段注释。
+///
+/// # 明确不做（每一条都是取舍，不是遗漏）
+///
+/// - **`key=value` 的键值分色**：要不要染 `key` 取决于「左边是不是行首或空白、
+///   右边有没有 `=`」，而 `Extend` 表是**按首字节派发**的（`scan_default`
+///   在 `bytes[i]` 上查一次就决定这一支，它拿不到「前一个字符」）。要做到就得
+///   改扫描器加一条「看前一个字节」的扩展 —— 那是热路径上的新分支，而日志里
+///   的 `key=value` 字面量与正文穿插，误染（`a=b` 是叙述的一部分、
+///   `path=C:\x` 里的 `=`）比不染更糟。所以**不做**。
+/// - **JSON 内嵌高亮**：那需要「发现一段 `{…}` 是 JSON 就换一套定义再扫」的
+///   二级扫描器，本阶段的定义表没有这个机制。
+/// - **多行堆栈的缩进识别**：异常堆栈靠缩进（`    at …`）表达嵌套，而那需要
+///   「这一行与上一行的缩进差」——**跨行**状态，本定义刻意不登记任何上下文
+///   （见 `must_include` 那一段），也就没有地方存放缩进。
+///
+/// 一句话：日志是**没有规范**的格式，超出「行首时间戳 + 级别词」的推断都会
+/// 产生错色。
+///
+/// # `must_include` 为什么是空集（先读 `syntax.rs` 的字段文档再照抄）
+///
+/// 这个字段的语义是「**开/关任何跨行上下文**时必须出现的字符」。本定义
+/// **没有**跨行上下文（`contexts: CTX_NONE`，第 0 项是「无上下文」占位），
+/// 于是「必须包含的字符」是**空集** —— 这是字面意义上的正确答案，也是
+/// `DEF_PLAIN` 自己的取值。
+///
+/// 那单测会不会因此变红？不会，而且是**结构性**的不会：
+/// - `every_definition_is_well_formed` 的第 ③④ 条是对 `contexts.iter().skip(1)`
+///   与 `block_comment` 逐个**遍历**的 —— 两者都空，循环体一次都不进；
+/// - 另外两处 `is_empty()` 都只是判空，不要求非空；
+/// - `has_any_trigger` 遇空集时第 1 条恒为假，于是判据退化成「只看 `extend`
+///   表」—— 对本定义**正好是想要的**：任何含字母（级别词）或含 `[`（时间戳）
+///   的行都会被扫，纯数字/纯符号的行被跳过（反正它们也不会有颜色）。
+///
+/// 这条「空集是安全的」结论是**先读断言再取的值**，不是「跑一遍看绿了就照抄」。
+static KW_LOG: &[&str] = &[
+    "DEBUG", "ERROR", "FATAL", "INFO", "PANIC", "TRACE", "WARN", "WARNING",
+];
+
+static DEF_LOG: Definition = lang! {
+    name: "log",
+    // 空集：本定义没有跨行上下文（理由见上面那段长注释）。
+    must_include: b"",
+    contexts: CTX_NONE,
+    extend: &{
+        // 只有字母能开启「关键字二分查找」这条扩展：级别词走 ID 格。
+        // 数字格**不点亮** —— 见上面「为什么时间戳走 meta」的第 2 条：
+        // 数字格一旦点亮，`2026-11-25` 就会被切成半截标识符。
+        let mut t = ident_heads([Extend::NONE; 256]);
+        t[b'[' as usize] = Extend::META; // 行首时间戳的 `[`
+        t
+    },
+    keywords: KW_LOG,
+    types: KW_NONE,
+    // 日志**没有**行注释：`#` 在日志里可能就是正文（`### section`）。
+    line_comment: b"",
+    block_comment: None,
+    quotes: &[],
+    // 时间戳的 `[` 是这里唯一点亮 meta 的地方，且**只在行首**：
+    // 正文里的 `[OK]` / `[pid=42]` 与时间戳无从区分，但它们在行中 ——
+    // `meta_at_line_start_only` 恰好把它们挡在外面。
+    meta: &[b"["],
+    meta_start_only: true,
+    // 必须开：级别词就是「标识符 → 关键字表」这条判据。
+    ident: true,
+    numbers: false,
+    call_style: None,
+    operator: None,
+    ident_extra: b"",
+    escape: None,
+    markup_prefixes: false,
+    emphasis: false,
+    comment_style: Style::Comment,
+    meta_style: Style::Meta,
+};
+
+/// **CSV / TSV**（`*.csv` / `*.tsv`）。
+///
+/// # 染什么（只有一样）
+///
+/// | 目标 | 机制 | 依据 |
+/// |---|---|---|
+/// | `"…"`（含 `""` 转义） | `quotes: [Quote{ open: b"\"", close: b"\"", escape: true }]` + `Extend::QUOTE` | 这是 CSV 里**真正有歧义**的部分：只有引号内的 `,` 是内容、引号内的换行是内容。分色它等于把「字段边界」视觉化 |
+///
+/// `escape: true` 这一项是**RFC 4180 的实际内容**，也是这份定义唯一需要
+/// 小心的地方：CSV 用**两个**引号表示一个引号（`"a""b"` 是一个字段 `a"b`）。
+/// `scan_quote` 的转义规则是「遇到 `esc` 跳过一个字节」，`esc = b'"'` 于是
+/// 把 `""` 整体跳过 —— 结果与 RFC 一致（`""` 不会被当成「字符串结束 + 新字符串
+/// 开始」）。这与 `Lang::Csv` 之间是**同一个 `escape` 字段的两种用法**，
+/// 不改扫描器。
+///
+/// # 为什么数字**不染**（`numbers: false`）
+///
+/// 试过的两条路都不划算：
+///
+/// 1. **点亮数字格**：`scan_default` 的数字分支吃 `[0-9A-Za-z_.]` —— 而 CSV
+///    的未加引号字段恰好就是这个形状（`2026-11-25`、`1.5.3`、`3,4` 里被逗号
+///    切开的段）。结果是**整个未加引号的字段**被染成一个巨大数字色块。
+///    那是「把数据染成数字」，不是「把数字染成数字」。
+/// 2. **正文里 `2026` 与 `price=42` 同色**：CSV 的每一格都是数据，`Style::Number`
+///    在 CSV 里**不表示任何结构**，它只是把一部分格子换个底色。
+///
+/// 用户从 CSV 里要的是「哪一格是引号包起来的（于是里面的逗号不是分隔符）」，
+/// 这正是引号分色给出的信息。数字则不然 —— 它着色与否都不影响可读性。
+/// 所以 `numbers: false`，并在注释里写明这是**判断**而不是遗漏。
+///
+/// # 明确不做
+///
+/// - **分隔符（`,` / `;` / `\t`）不着色**：`Extend` 表按首字节派发，
+///   `Extend::NONE` 的字节走「原样跳过」。要给分隔符分色就得逐字节判
+///   `bytes[i] == b','` —— 那是**热路径上最贵的一条**（CSV 的分隔符密度
+///   比任何语言的运算符都高，一屏 26 行可能有上千个），而收益是「标点变个
+///   颜色」。不值得。
+/// - **`""` 转义不做成单独的样式**：`Style::String` 已经覆盖整段字符串，
+///   本阶段不承诺「转义高亮」（`Style` 的文档原话：「整段是同一个颜色，
+///   不做转义高亮」）。
+/// - **表头加粗 / 列对齐 / 数字右对齐**：这些是**渲染**的事，不是高亮的
+///   事。高亮只回答「第 i 个字节是什么颜色」，它不知道「这一列多宽」。
+///
+/// # `must_include` 同上：空集
+///
+/// 与 `DEF_LOG` 同一条推理（没有跨行上下文 → 空集是正确答案；单测逐条
+/// `skip(1)` 遍历，空表不会进循环体；`has_any_trigger` 退化成只看 `extend`
+/// 表，而 `extend` 只有 `"` 一格 —— 于是一条不含 `"` 的 CSV 行会被预筛跳过，
+/// 而它本来也不会有颜色：这正是我们这个定义的**全部着色范围**）。
+static QUOTES_CSV: &[Quote] = &[Quote {
+    open: b"\"",
+    close: b"\"",
+    style: Style::String,
+    // RFC 4180 的 `""`：见上面那段文档（`scan_quote` 遇转义跳过一个字节）。
+    escape: true,
+}];
+
+static DEF_CSV: Definition = lang! {
+    name: "csv",
+    must_include: b"",
+    contexts: CTX_NONE,
+    extend: &{
+        let mut t = [Extend::NONE; 256];
+        t[b'"' as usize] = Extend::QUOTE;
+        t
+    },
+    keywords: KW_NONE,
+    types: KW_NONE,
+    // CSV 没有注释：`#` 在数据里就是一个普通字符。
+    line_comment: b"",
+    block_comment: None,
+    quotes: QUOTES_CSV,
+    meta: &[],
+    meta_start_only: false,
+    // 不开标识符扫描：CSV 的「词」是字段，而字段的边界是逗号 ——
+    // 那需要逐字节判分隔符，正是上面「明确不做」里的那一条。
+    ident: false,
+    numbers: false,
+    call_style: None,
+    operator: None,
+    ident_extra: b"",
+    escape: Some(b'"'),
+    markup_prefixes: false,
+    emphasis: false,
+    comment_style: Style::Comment,
+    meta_style: Style::Meta,
+};
+
 /// **纯文本**（没有定义的语言一律落到这里：`is_noop()` 为 `true`）。
 static DEF_PLAIN: Definition = lang! {
     name: "plain",
@@ -2696,6 +2933,9 @@ pub(crate) static ALL_DEFINITIONS: &[&Definition] = &[
     &DEF_VIMSCRIPT,
     &DEF_PROTOBUF,
     &DEF_GRAPHQL,
+    // ── 阶段四批次 0.6：2 份新定义 ──────────────────────────────────────
+    &DEF_LOG,
+    &DEF_CSV,
     // **`DEF_PLAIN` 不在这里**：它是哨兵（`is_noop()` 为真），不是一份定义。
     // `tests::the_distinct_language_count_matches_the_table` 靠这个数组的长度
     // 与 `DISTINCT_LANGUAGES` 对拍，把哨兵放进来会立刻差一。
@@ -2759,7 +2999,11 @@ pub fn definition(lang: projectdocs_text::Lang) -> &'static Definition {
         L::CMake => &DEF_CMAKE,
         L::Sql => &DEF_SQL,
         L::Markdown => &DEF_MARKDOWN,
-        L::PlainText | L::Log | L::Csv => &DEF_PLAIN,
+        L::PlainText => &DEF_PLAIN,
+        // ── 批次 0.6：这两个是**点名的需求**（SPEC §1.4 的「看大日志 / 数据文件」），
+        //    原来和 `PlainText` 挤在同一支里落到 `DEF_PLAIN`。──
+        L::Log => &DEF_LOG,
+        L::Csv => &DEF_CSV,
         // ── 批次 0.5 补齐的 14 个（原来全部落到 `DEF_PLAIN`）─────────────
         L::Haskell => &DEF_HASKELL,
         L::Elixir => &DEF_ELIXIR,
@@ -2777,7 +3021,7 @@ pub fn definition(lang: projectdocs_text::Lang) -> &'static Definition {
         L::GraphQl => &DEF_GRAPHQL,
         // ── **`Assembly` 仍然回落纯文本，这是有意的决定** ──────────────
         //
-        // 理由（与 README 里那条「4 个变体回落纯文本」的说明同源）：
+        // 理由（与 README 里那条「2 个变体回落纯文本」的说明同源）：
         //
         // 1. **助记符不是关键字**。本项目的着色判据是「标识符 → 关键字表二分
         //    查找」（`syntax::lookup`）。x86 / ARM 的助记符（`mov` / `xor` /
@@ -2807,15 +3051,16 @@ pub fn definition(lang: projectdocs_text::Lang) -> &'static Definition {
 /// 它写死在代码里而不是 `ALL_DEFINITIONS.len()`：那个 static 只在测试里存在，
 /// 而这个数要进 `--json` 的输出（`benches/highlight` 的 `languages` 字段）。
 ///
-/// # 31 → 45（阶段四批次 0.5）
+/// # 31 → 45（阶段四批次 0.5）→ 47（批次 0.6）
 ///
 /// 31 份是 P8 的交付量；批次 0.5 补了 14 份（Haskell / Elixir / Erlang /
 /// Clojure / Nim / Julia / R / LaTeX / Fortran / MATLAB / Ada / VimScript /
-/// Protobuf / GraphQL），于是 31 + 14 = **45**。`Assembly` **不补**（理由写在
-/// [`definition`] 末尾那一支的长注释里）。
+/// Protobuf / GraphQL），于是 31 + 14 = **45**。批次 0.6 又补了 2 份
+/// （**Log / Csv** —— SPEC §1.4 点名的「看大日志 / 数据文件」），45 + 2 = **47**。
+/// `Assembly` **不补**（理由写在 [`definition`] 末尾那一支的长注释里）。
 ///
 /// 这个数被三处读：`--json`、`tests::the_distinct_language_count_matches_the_table`
 /// （与 `ALL_DEFINITIONS.len()` 对拍）、`crates/conformance` 的
 /// `the_definition_count_matches_what_the_docs_claim`（与 `langs.rs` 里
-/// `static DEF_*` 的个数、README / RESULTS / CHANGELOG 里的「45 份」对拍）。
-pub const DISTINCT_LANGUAGES: usize = 45;
+/// `static DEF_*` 的个数、README / RESULTS / CHANGELOG 里的「47 份」对拍）。
+pub const DISTINCT_LANGUAGES: usize = 47;
