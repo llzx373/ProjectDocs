@@ -338,8 +338,6 @@ impl Editor {
             Some((a, b)) => (a, b),
             None => {
                 let prev = self.prev_offset(&mut src);
-                eprintln!("BS2 prev={prev} head={} line_start0={:?} line_of_prev={:?}", self.caret.head,
-                    src.line_start(0), src.line_of(prev));
                 (prev, self.caret.head)
             }
         };

@@ -107,6 +107,7 @@ mod report;
 // 有几行可画」收窄成 `List::rows(first, max, …)`，于是「只画可见的几十行」是一条
 // 能红的断言（`results::ROWS_BUILT` 计数器，与那四个 IO 计数器各算各的）。
 mod results;
+mod save_convert;
 mod save_worker;
 mod savedialog;
 mod scroll;
@@ -382,6 +383,15 @@ fn main() -> ExitCode {
         // 三种探针里只有这一条有这个需要（另外两条不吃取值）。
         Action::Open { path, .. } if parsed.search_probe => results_probe(path, &parsed),
         Action::NoFile if parsed.search_probe => results_probe(".", &parsed),
+        // **阶段四 1.4**：`--save-as <目标>` 且要求换编码 / 换行 —— 无窗口导出。
+        //
+        // 排在 `Action::Open` 的窗口路径**之前**：这是一次性的文件转换，不需要
+        // （也不应该）开窗口等用户关掉它。没要求转换时 `--save-as` 仍走原来的
+        // 窗口保存路径（下面 `run` 里那段），行为与 1.4 之前完全一致。
+        Action::Open { path, .. } if parsed.save_as.is_some() && !parsed.convert.is_none() => {
+            let dest = parsed.save_as.as_deref().unwrap_or_default();
+            export_with_conversion(path, dest, &parsed)
+        }
         Action::Help => {
             cli::print_help();
             trace.mark("help_printed");
@@ -1798,6 +1808,108 @@ fn outline_probe(path: &str, parsed: &ParsedArgs) -> ExitCode {
             crate::outline::MAX_BYTES
         );
         return ExitCode::from(cli::EXIT_FAILURE);
+    }
+    ExitCode::from(cli::EXIT_OK)
+}
+
+/// **阶段四 1.4**：`--save-as <目标> --encoding <名> [--eol <名>]` —— 换编码 / 换行导出。
+///
+/// # 为什么它**不开窗口**
+///
+/// 这条能力的用户是脚本与 AI（SPEC §1.1 的定位：「AI 生成代码、人阅读修改」）。
+/// 开窗口意味着要等用户关掉它，而脚本要的是「进程返回时文件已经在磁盘上」。
+/// 本函数直接走 `save_convert::export_converted` —— 与 GUI 里将来接的**同一条**写路径。
+///
+/// # 它是**导出**，不是「另存为之后接着编辑」
+///
+/// 见 `save_convert` 模块文档：文档内存里的字节是源编码的，接管目标文件会让下一次
+/// `Ctrl+S` 写坏它。所以本函数写完就退，原文件一个字节都不动。
+///
+/// # 退出码
+///
+/// 与打开失败同一套：[`cli::EXIT_FAILURE`]（读不到 / 写不出）、[`cli::EXIT_OK`]。
+/// `--json` 给一行可消费的结果。
+fn export_with_conversion(path: &str, dest: &str, parsed: &ParsedArgs) -> ExitCode {
+    use projectdocs_text::transcode::Target;
+    use std::sync::atomic::AtomicBool;
+
+    let src_path = std::path::Path::new(path);
+    if !src_path.is_file() {
+        eprintln!("editor {VERSION}：--save-as --encoding 需要一个可读文件，得到 {path}");
+        return ExitCode::from(cli::EXIT_FAILURE);
+    }
+    let mut doc = match projectdocs_core::Document::open(src_path) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("editor {VERSION}：打开 {path} 失败：{e}");
+            return ExitCode::from(cli::EXIT_FAILURE);
+        }
+    };
+    // 源编码 / 换行：与打开路径**同一个**判定（只读前 1 MiB）。
+    let conf = match projectdocs_text::load_conformance(&mut doc) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("editor {VERSION}：识别 {path} 的编码失败：{e}");
+            return ExitCode::from(cli::EXIT_FAILURE);
+        }
+    };
+    // 目标编码：没给 `--encoding` 时用源编码（只换换行）。
+    let target = Target {
+        encoding: parsed.convert.encoding.unwrap_or(conf.encoding),
+        eol: parsed.convert.eol,
+    };
+    let source = crate::save_convert::SourceFormat {
+        encoding: conf.encoding,
+        eol: conf.eol,
+    };
+    let dest_path = std::path::PathBuf::from(dest);
+    let cancel = AtomicBool::new(false);
+    let report = match crate::save_convert::export_converted(
+        &mut doc,
+        &dest_path,
+        source,
+        target,
+        &cancel,
+        &mut |_, _| {},
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            if parsed.json {
+                println!(
+                    "{{\"probe\":\"convert\",\"ok\":false,\"exit_code\":{},\"error\":\"{}\"}}",
+                    cli::EXIT_FAILURE,
+                    report::escape(&e.short())
+                );
+            } else {
+                eprintln!("editor {VERSION}：导出失败：{}", e.short());
+            }
+            return ExitCode::from(cli::EXIT_FAILURE);
+        }
+    };
+    if parsed.json {
+        println!(
+            "{{\"probe\":\"convert\",\"ok\":true,\"exit_code\":0,\"path\":\"{}\",\"dest\":\"{}\",\"from\":\"{}\",\"to\":\"{}\",\"eol\":\"{}\",\"bytes_read\":{},\"bytes_written\":{},\"replaced\":{},\"replace_mode\":\"{}\",\"convert_us\":{}}}",
+            report::escape(path),
+            report::escape(dest),
+            report.from.name(),
+            report.to.name(),
+            report.eol.map(|b| b.name()).unwrap_or("keep"),
+            report.bytes_read,
+            report.bytes_written,
+            report.replaced,
+            report.replace_mode.name(),
+            report.elapsed_us,
+        );
+    } else {
+        eprintln!(
+            "{} → {}：{} 字节读入 → {} 字节写出（{}）\n  {}",
+            report.from.name(),
+            report.to.name(),
+            report.bytes_read,
+            report.bytes_written,
+            report.replace_mode.name(),
+            report.notice(),
+        );
     }
     ExitCode::from(cli::EXIT_OK)
 }

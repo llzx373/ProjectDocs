@@ -252,6 +252,36 @@ pub struct ParsedArgs {
     /// 所以严格说来不是「丢数据」，而是「需要下次打开同名文件时才看得到恢复提示」。
     /// 给脚本与基准用 —— 它们不能卡在一个对话框上。
     pub quit_without_save: bool,
+    /// **阶段四 1.4（FR-2.8 后半段）**：`--save-as` 时要用的编码 / 换行。
+    ///
+    /// 只在同时给了 `--save-as` 时有意义。为什么**不**在 `Ctrl+Shift+S` 的对话框里
+    /// 加下拉框：那要给自绘 UI 加两个组合框（几天的活），而这条能力的第一需求来自
+    /// 「脚本 / AI 要换编码导出」，命令行是它唯一的形式。交互式另存为仍然只换路径。
+    ///
+    /// 两者都 `None` = 不转换（与 1.4 之前逐字节相同）。
+    pub convert: ConvertRequest,
+}
+
+/// **阶段四 1.4**：`--save-as` 的目标编码 / 换行。
+///
+/// # 为什么打包成一个结构
+///
+/// `ParsedArgs` 有 **4 个构造点**（`no_file` / `--help|--version` / `--diff` /
+/// 正常打开），每个都要逐字段赋值。两个散字段 = 8 个赋值点，一个结构 = 4 个 ——
+/// 而 4.1 那次「漏了一个构造点导致探针开了窗口」的教训正是「字段越多、漏的概率越高」。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ConvertRequest {
+    /// 目标编码（`None` = 保持原编码）。
+    pub encoding: Option<projectdocs_text::Encoding>,
+    /// 目标换行（`None` = 保持原换行）。
+    pub eol: Option<projectdocs_text::eol::Basic>,
+}
+
+impl ConvertRequest {
+    /// 什么都没要求（不转换）。
+    pub fn is_none(&self) -> bool {
+        self.encoding.is_none() && self.eol.is_none()
+    }
 }
 
 impl ParsedArgs {
@@ -280,6 +310,7 @@ impl ParsedArgs {
             wait: false,
             save_as: None,
             quit_without_save: false,
+            convert: ConvertRequest::default(),
         }
     }
 }
@@ -348,6 +379,7 @@ where
     let mut diff = false;
     let mut save_as: Option<String> = None;
     let mut quit_without_save = false;
+    let mut convert = ConvertRequest::default();
     let mut positionals: Vec<String> = Vec::new();
 
     let mut iter = args.into_iter();
@@ -437,6 +469,29 @@ where
                 }
                 save_as = Some(v);
             }
+            // **阶段四 1.4**：`--save-as` 的目标编码。
+            //
+            // 只认我们真的能**写出来**的那几个名字（`can_encode`），写错就报错并列出
+            // 可选值 —— 而不是静默退回「不转换」（那会让用户以为自己换成功了）。
+            "--encoding" => {
+                let v = take_value(&mut iter, "--encoding")?;
+                let enc = parse_encoding(&v)
+                    .ok_or_else(|| ArgError::BadValue(format!("--encoding {v}：{}", ENCODING_CHOICES)))?;
+                if !projectdocs_text::can_encode(enc) {
+                    return Err(ArgError::BadValue(format!(
+                        "--encoding {v}：{}",
+                        "这个编码不能作为保存目标"
+                    )));
+                }
+                convert.encoding = Some(enc);
+            }
+            // **阶段四 1.4**：`--save-as` 的目标换行。
+            "--eol" => {
+                let v = take_value(&mut iter, "--eol")?;
+                convert.eol = Some(parse_eol(&v).ok_or_else(|| {
+                    ArgError::BadValue(format!("--eol {v}：只认 lf / crlf / cr"))
+                })?);
+            }
             // **P6**：关窗时不问「要保存吗」。它会丢掉未保存改动，所以 `--help` 里
             // 必须在「其他」一节写明风险（见 `cli::print_help`）。
             "--quit-without-save" => quit_without_save = true,
@@ -488,6 +543,7 @@ where
         parsed.wait = wait;
         parsed.save_as = save_as.clone();
         parsed.quit_without_save = quit_without_save;
+        parsed.convert = convert;
         return Ok(parsed);
     }
 
@@ -526,6 +582,7 @@ where
             wait,
             save_as: save_as.clone(),
             quit_without_save,
+            convert,
         });
     }
 
@@ -552,6 +609,7 @@ where
         parsed.wait = wait;
         parsed.save_as = save_as.clone();
         parsed.quit_without_save = quit_without_save;
+        parsed.convert = convert;
         return Ok(parsed);
     };
 
@@ -610,6 +668,7 @@ where
     parsed.wait = wait;
     parsed.save_as = save_as.clone();
     parsed.quit_without_save = quit_without_save;
+    parsed.convert = convert;
     Ok(parsed)
 }
 
@@ -620,6 +679,45 @@ where
 {
     let raw = iter.next().ok_or(ArgError::MissingValue(opt))?;
     Ok(raw.to_string_lossy().into_owned())
+}
+
+/// `--encoding` 的可选值（错误消息里列出来，免得用户猜）。
+///
+/// # 为什么只列这六个
+///
+/// 它们正好是 `can_encode` 为真的那几个 —— 与 [`parse_encoding`] 同一张表，
+/// 所以「错误消息里列的」与「真的能用的」不会分叉。
+pub const ENCODING_CHOICES: &str =
+    "只认 utf8 / utf8bom / utf16le / utf16be / gb18030 / latin1";
+
+/// 把 `--encoding` 的字符串映射成 [`Encoding`]（认不出返回 `None`）。
+///
+/// # 为什么名字是 ASCII 小写
+///
+/// 命令行参数要在所有代码页下都能敲出来，而编码名本身（`UTF-8`）里带连字符与
+/// 大写 —— 这里刻意收一条更严格的写入口径，错误消息里把可选项列全。
+fn parse_encoding(s: &str) -> Option<projectdocs_text::Encoding> {
+    use projectdocs_text::Encoding;
+    match s.trim().to_ascii_lowercase().replace(['-', '_'], "").as_str() {
+        "utf8" => Some(Encoding::Utf8),
+        "utf8bom" => Some(Encoding::Utf8Bom),
+        "utf16" | "utf16le" => Some(Encoding::Utf16Le),
+        "utf16be" => Some(Encoding::Utf16Be),
+        "gb18030" | "gbk" | "gb2312" => Some(Encoding::Gb18030),
+        "latin1" | "iso88591" => Some(Encoding::Latin1),
+        _ => None,
+    }
+}
+
+/// 把 `--eol` 的字符串映射成 [`Basic`](projectdocs_text::eol::Basic)。
+fn parse_eol(s: &str) -> Option<projectdocs_text::eol::Basic> {
+    use projectdocs_text::eol::Basic;
+    match s.trim().to_ascii_lowercase().as_str() {
+        "lf" | "unix" => Some(Basic::Lf),
+        "crlf" | "dos" | "windows" => Some(Basic::Crlf),
+        "cr" | "mac" => Some(Basic::Cr),
+        _ => None,
+    }
 }
 
 /// 把 `--goto-line` / `文件:行` 统一成 `ScrollRequest::ToLine` 的 1 基行号。
@@ -936,6 +1034,48 @@ mod tests {
         let got = p(&["a.txt:12:3"]).unwrap();
         assert_eq!(start_line(&got), Some(12));
         assert_eq!(start_line(&p(&["a.txt"]).unwrap()), None);
+    }
+
+    #[test]
+    fn encoding_and_eol_flags_parse_and_default_to_nothing() {
+        // 1.4：不给就是「不转换」。
+        let got = p(&["a.txt"]).unwrap();
+        assert!(got.convert.is_none());
+        // 只给编码。
+        let got = p(&["--save-as", "out.txt", "--encoding", "utf16le", "a.txt"]).unwrap();
+        assert_eq!(
+            got.convert.encoding,
+            Some(projectdocs_text::Encoding::Utf16Le)
+        );
+        assert_eq!(got.convert.eol, None);
+        // 只给换行。
+        let got = p(&["--save-as", "out.txt", "--eol", "crlf", "a.txt"]).unwrap();
+        assert_eq!(got.convert.encoding, None);
+        assert_eq!(got.convert.eol, Some(projectdocs_text::eol::Basic::Crlf));
+        // 大小写 / 连字符 / 别名都认。
+        for (text, want) in [
+            ("UTF-8", projectdocs_text::Encoding::Utf8),
+            ("utf8bom", projectdocs_text::Encoding::Utf8Bom),
+            ("GBK", projectdocs_text::Encoding::Gb18030),
+            ("latin1", projectdocs_text::Encoding::Latin1),
+            ("utf-16-le", projectdocs_text::Encoding::Utf16Le),
+        ] {
+            let got = p(&["--save-as", "o", "--encoding", text, "a"]).unwrap();
+            assert_eq!(got.convert.encoding, Some(want), "--encoding {text}");
+        }
+        // **写错必须报错** —— 静默退回「不转换」会让用户以为换成功了。
+        assert!(matches!(
+            p(&["--save-as", "o", "--encoding", "utf7", "a"]).unwrap_err(),
+            ArgError::BadValue(_)
+        ));
+        assert!(matches!(
+            p(&["--save-as", "o", "--eol", "cr+lf", "a"]).unwrap_err(),
+            ArgError::BadValue(_)
+        ));
+        assert_eq!(
+            p(&["--save-as", "o", "--encoding"]).unwrap_err(),
+            ArgError::MissingValue("--encoding")
+        );
     }
 
     #[test]
