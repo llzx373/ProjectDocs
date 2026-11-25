@@ -36,7 +36,7 @@
 |---|---|---|
 | 冷启动 → 首帧（**T2：进程创建 → 首帧提交**） | ≤ 80 ms | 实测 ≈ 51 ms（13.0 + 38.4）；依据：research/phase-1/RESULTS.md §3.1 |
 | 冷启动 → 首帧（**T1：`main` → 首帧提交**，我们自己代码的增量） | ≤ 60 ms | 已验证 38.4 ms；依据：research/phase-1/RESULTS.md §3.1 |
-| 冷启动 → 可输入（**T3**） | ≤ 120 ms | **超预算：实测 p50 1055 ms / min 1016 ms**（20 次，1 GiB，eager）；lazy p50 1049 / min 1024。与文件大小线性相关（100 MiB ~121 ms、空文件 ~1.7 ms）。**根因尚未定位**（不在 `finalize_t1`，实测仅 5.7 ms）—— 见 NFR-1.2 的归因与 [research/phase-3/RESULTS.md](research/phase-3/RESULTS.md) |
+| 冷启动 → 可输入（**T3**） | ≤ 120 ms | **✅ 达标（阶段四 §3 修复后）：1 GiB 实测 43–50 ms、8 MiB 45–53 ms** —— 两者同一量级，**「与文件大小无关」这条主张现在在启动路径上成立**。修复前是 1055 ms（超 9 倍）；根因是 `app.rs` 建 `Editing` 时调 `offset_of_line(0)`，而片段行数未知 → 按 I/O 扫完整个文件（1 GiB 实测 **1,056,855 µs**）。修法：起点按 `top_line` 直接给 0（打开路径恒为 0，有四条论证 + `debug_assert`）。依据：[research/phase-4/T3-INVESTIGATION.md](research/phase-4/T3-INVESTIGATION.md) |
 | 打开文件 → 首屏 | **< 5 ms（任意大小）** | 已验证 0.176 ms（1 GiB）；依据：research/phase-1/RESULTS.md §1 #1 |
 | 打开 1 GB → 全索引就绪 | ≤ 400 ms | 已验证 213 ms（8 线程，冷侧车）；依据：research/phase-1/RESULTS.md §1 #2 |
 | 按键 → 屏幕更新 | ≤ 16 ms | **已验证 88 µs**（1 GiB，max 167 µs）；依据：research/phase-2/RESULTS.md §11 |
@@ -160,7 +160,7 @@
 |---|---|---|---|
 | NFR-1.1 | 冷启动 → 首帧（**T1**：`main` → 首帧提交） | ≤ 60 ms | 进程创建地板 13.0 ms（实测，`probe`） |
 | NFR-1.1b | 冷启动 → 首帧（**T2**：进程创建 → 首帧提交） | ≤ 80 ms | T1 + 进程创建 ≈ 51 ms；依据：research/phase-1/RESULTS.md §3.1 |
-| NFR-1.2 | 冷启动 → 可输入（**T3**） | ≤ 120 ms | ❌ **超预算实收如实记录、阈值不放宽**：`main` →「可输入」p50 **1055 ms** / min 1016 / p90 1098（eager）、p50 **1049** / min 1024 / p90 1104（lazy），各 20 次独立子进程，1 GiB，2026-11-24 测于本机。口径：T3 = `proc_start` → 窗口已显示 + 首帧已提交 + `editing` 已建 + 启动路径上再无阻塞工作（`input_ready` 标记，见 `crates/shell/src/main.rs`）。**归因（已复核，前一条归因是错的）**：这 1 秒**不在** `finalize_t1` 里 —— 该函数实测仅 **5.7 ms**（`UpdateWindow` 4.5 ms + 失效 0.2 ms）。实测表明它与**文件大小线性相关**：空文件 **~1.7 ms**、8 MiB **~13 ms**、100 MiB **~121 ms**、1 GiB **~1233 ms**（≈1 ms/MB），全部发生在 `first_frame_committed` **之后**；`--no-index` 不能消除它，装/不装索引定时器也不影响。**确切的代码位置尚未定位**，已作为独立缺陷记入 [research/phase-3/RESULTS.md](research/phase-3/RESULTS.md)。**不含**进程创建（~13 ms）、人的反应时间、第一次按键的处理耗时。**未做优化** —— 本批次（0.6）只负责打点与如实记录 |
+| NFR-1.2 | 冷启动 → 可输入（**T3**） | ≤ 120 ms | **✅ 达标（阶段四 §3 修复后）**：1 GiB 实测 **43–50 ms**（5 次）、8 MiB **45–53 ms**（3 次）—— 两者同一量级，**启动路径不再随文件大小增长**。口径：T3 = `proc_start` → 窗口已显示 + 首帧已提交 + `editing` 已建 + 启动路径上再无阻塞工作（`input_ready` 标记，见 `crates/shell/src/main.rs`）。**修复前** p50 **1055 ms**（超 9 倍，2026-11-24 测）；**根因**：建 `Editing` 时调 `doc.offset_of_line(top_line)`，而打开后片段行数未知 → 按 I/O 扫完整个文件（1 GiB 实测 **1,056,855 µs**，≈0.97 ms/MB，与当年记的梯度逐字节吻合）。**修法**：打开路径上 `top_line` 恒为 0（四条论证：`TextView::new` 的初值、`load_first_screen` → `layout_from(base_line=0, skip=0)`、只有 `apply_scroll`/`refollow` 能搬它而它们都在首帧之后、`--goto-*` 只改 `AppState::viewport` 不碰光标），于是起点直接给 0，一次字节都不读；`debug_assert_eq!(top_line, 0)` 守着那条前提。**不含**进程创建（~13 ms）、人的反应时间、第一次按键的处理耗时。依据：[research/phase-4/T3-INVESTIGATION.md](research/phase-4/T3-INVESTIGATION.md) |
 | NFR-1.3 | 打开 → 首屏 | **< 5 ms（任意大小）** | 映射 105 µs + 首屏 64 KiB 布局 69 µs（实测 176 µs） |
 | NFR-1.4 | 打开 1 GB → 全索引就绪 | ≤ 400 ms | 8 线程稀疏索引；实测 152–226 ms（受页缓存影响，均达标） |
 | NFR-1.5 | 按键 → 屏幕更新 | ≤ 16 ms（60 FPS） | **实测 88 µs**（1 GiB，max 167 µs）/ 80 µs（8 MiB）；每键读 131,072 B 且与文件大小无关。依据：RESULTS §12 |
@@ -627,7 +627,7 @@ ProjectDocs/
 
 | 项 | SPEC 要求 | 实际 | 结论 |
 |---|---|---|---|
-| **NFR-1.2 T3 冷启动 → 可输入** | ≤ 120 ms | **p50 1055 ms**（1 GiB，20 次）。与文件大小**线性相关**（≈1 ms/MB）：空文件 ~1.7 ms、8 MiB ~13 ms、100 MiB ~121 ms。发生在首帧**之后**；`--no-index` 不能消除，索引定时器无关。**根因未定位**（已排除 `finalize_t1`、`main` 显式代码、索引路径） | ❌ **未达**，阈值未放宽 |
+| **NFR-1.2 T3 冷启动 → 可输入** | ≤ 120 ms | **✅ 达标（阶段四 §3 修复后）**：1 GiB **43–50 ms**、8 MiB **45–53 ms**。修复前 p50 1055 ms（超 9 倍）。根因是建 `Editing` 时 `offset_of_line(top_line)` 扫完整个文件（1 GiB **1,056,855 µs**）；修法是打开路径上起点直接给 0（`top_line` 恒为 0，有四条论证 + `debug_assert`）。见 [research/phase-4/T3-INVESTIGATION.md](research/phase-4/T3-INVESTIGATION.md) | ✅ 达成 |
 | FR-4.4 主题（前半句） | ≥ 5 套内置 | **5 套已交付**（dark/light/solarized-dark/high-contrast/monokai）+ `F6` 热切换 + `PDC_THEME` | ✅ 前半句达成 |
 | FR-4.4 主题（后半句） | 支持导入标准格式主题 | **未做**（需解析 `.json` tokenColors / `.tmTheme`） | 未达（P1） |
 | FR-5.1 Markdown 强调 | 粗体/斜体 | **已做**（`Context` 加 1-bit 通道，仍是 1 字节）。视觉区分当前靠**颜色**（正文只有一支 `lfWeight=400`） | ✅ 达成，字形留后续 |
