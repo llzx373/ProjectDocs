@@ -41,5 +41,10 @@ windows = { version = "0.62", features = [
     "Win32_UI_Controls_Dialogs",
     # P6：崩溃备份文件名里的时间戳（`GetLocalTime`）。只在关窗路径上查一次。
     "Win32_System_SystemInformation",
+    # **批次 1.3**：输入法的合成串 / 候选窗口定位（`ImmGetContext` /
+    # `ImmSetCompositionWindow` / `ImmSetCandidateWindow` / `ClientToScreen`）。
+    # `ClientToScreen` 已在 `Win32_UI_WindowsAndMessaging` 里（上面已有），
+    # 这里新增的只有 IMM 一族。只在合成串发生变化时调用，不在启动路径上。
+    "Win32_UI_Input_Ime",
 ] }
 

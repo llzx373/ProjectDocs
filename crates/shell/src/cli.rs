@@ -35,7 +35,6 @@
 pub const UNIMPLEMENTED_FEATURES: &[&str] = &[
     "多光标 / 列选择",
     "自动换行",
-    "IME 合成串渲染",
     "正则搜索",
     "落盘模式",
     "主题导入标准格式",

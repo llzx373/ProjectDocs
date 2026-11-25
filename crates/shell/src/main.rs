@@ -74,6 +74,9 @@ mod gitignore;
 mod emphasis_draw;
 // **P8**：高亮引擎与绘制之间的桥（纯逻辑，可单测 —— 不碰 GDI）。
 mod highlight_bridge;
+// **批次 1.3（FR-2.6 后半）**：输入法的合成串 / 候选窗口定位。定位算术是纯函数
+// （可单测），`ImmSet*` 的调用是一层薄壳 —— 见模块文档「两类窗口，两个原点」。
+mod ime;
 // **0.2**：`Tab` / `Shift+Tab` 的缩进策略（纯函数，可单测 —— 不碰 Win32）。
 mod indent;
 mod index_worker;

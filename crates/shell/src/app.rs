@@ -10068,6 +10068,27 @@ fn paint(hwnd: HWND, hdc: HDC) {
     let Ok(stats) = drawn else {
         return;
     };
+    // **批次 1.3（FR-2.6 后半）**：把输入法的合成串 / 候选窗口贴到光标处。
+    //
+    // # 为什么在 `paint` 里做，而不是在每次按键之后
+    //
+    // 光标位置 `caret_px` 只在重排之后才更新，而「贴到光标处」需要的正是它。
+    // `paint` 是**唯一**一处既拿到 `caret_px`、又刚刚画完一帧的地方 —— 在别处
+    // 调就要么拿不到最新光标、要么在光标还没动时多调一次 IMM。代价是每帧一次
+    // `ImmGetContext`（无 IME 时返回空句柄、直接返回），在 8 ms 预算里可忽略。
+    //
+    // # 坐标原点的两件事
+    //
+    // `caret_px` 是**客户区**坐标（`caret_pixel` 已经加了行号槽 / 内边距 / 顶边距），
+    // 但它**不含标签栏高度**（那是 `draw_frame` 内部才减的 `tab_h`）。标签栏开着时
+    // 正文整体下移了 `stats.tab_bar_height`，所以这里把 y 补上它 —— 否则候选框会
+    // 比光标高出一条标签栏。
+    if let Some(caret) = caret_px {
+        let shifted = (caret.0, caret.1 + stats.tab_bar_height, caret.2, caret.3);
+        if let Some(point) = crate::ime::composition_point(Some(shifted), (0, 0)) {
+            crate::ime::place_at_caret(hwnd, point);
+        }
+    }
     // **批次 1.2**：`PDC_DEBUG_TABS=1` 时打一行「标签栏这一帧到底画了什么」。
     //
     // # 为什么需要它（而不是「看一眼截图就够了」）
