@@ -155,9 +155,12 @@
 | FR-7.3 | 管道 | 选区管道给任意 shell 命令，输出替换选区 | P1 |
 | FR-7.4 | 结果可编程 | 支持 `--json` 输出供脚本消费 | P2 |
 
-> **修订（阶段四 2.1–2.3，2026-11-25）**：`diff` 已落地为 `--diff <a> <b>`（行级统一
+> **修订（阶段四 2.1–2.4，2026-11-25）**：`diff` 已落地为 `--diff <a> <b>`（行级统一
 > diff，退出 0）；`select` / `apply` 以**行区间读写**的形式落地
-> （`--lines a:b` / `--replace a:b --with-file|--with-text`）。**`--pipe` 仍未做**。
+> （`--lines a:b` / `--replace a:b --with-file|--with-text`）；
+> **`pipe` 已落地**为 `--select` / `--pipe-range` + `--pipe` / `--in-place`
+> （选区 → 外部命令 → stdout 或写回，**不经过 shell**）。
+> `diff --since` 未做（需要版本快照，属另一条设计）。
 
 ---
 
@@ -545,6 +548,9 @@ editor --preview-replace --find <模式> --replace-with <文本> <文件>
 editor --lines a:b <文件>      # 把第 a–b 行写到 stdout（阶段四 2.3）
 editor --replace a:b <文件> --with-file <路径> | --with-text <文本>
                                # 换掉第 a–b 行并保存（阶段四 2.3）
+editor --select a:b <文件>     # 只把选区写到 stdout（阶段四 2.4）
+editor --pipe-range a:b --pipe "<命令>" <文件> [--in-place]
+                               # 选区 → 命令 → stdout；--in-place 才写回（阶段四 2.4）
 editor --wait <文件>           # 阻塞直到关闭（供外部工具调用）
 editor --json ...              # 机器可读输出
 editor --startuptime           # 输出各阶段耗时

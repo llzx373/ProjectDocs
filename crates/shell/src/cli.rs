@@ -149,6 +149,15 @@ ProjectDocs editor {VERSION} — 启动极快、打开时间与文件大小无�
                          等长改写只写改动字节，变长改写走全量重写。
                          --json 时一行 JSON（strategy / bytes_written / 读量）
 
+选区管道（阶段四 2.4，FR-7.2 / FR-7.3）：
+  --select a:b <文件>    只把选区写到 stdout
+  --pipe-range a:b --pipe <命令> <文件>
+                         把选区喂给命令的 stdin，输出到 stdout（**不写文件**）
+      --pipe-cmd <程序> --pipe-cmd <参数> …
+                         同上，但参数**原样**传递（含空格）；可重复
+      --in-place         把命令输出**替换选区**并保存
+  命令由 `Command::new(程序).args(参数)` 直接执行，**不经过 shell**。
+
 未实现（刻意做成一节，避免误以为能用）：
   当前没有未实现的命令行选项。`--diff` 自阶段四 2.1 起已实现。
   （非命令行的能力清单见下面「还没有的功能」。）

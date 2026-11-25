@@ -124,6 +124,36 @@ fn read_line_range_returns_exactly_those_lines() {
 }
 
 #[test]
+fn read_line_range_can_end_on_the_last_line_without_a_trailing_newline() {
+    // 这一格曾经是 bug：右端用 `offset_of_line(last)` 取「最后一行的行首」，
+    // 于是 `--lines 1:4` 在 4 行的文件上少还了最后一行（甚至报越界）。
+    let bytes = b"a\nb\nc\nd";
+    let file = fixture("range-last", bytes);
+    let anchors = build(file.path()).expect("建锚点");
+    assert_eq!(anchors.total_lines(), 4, "末尾没有行尾也是一行");
+    let (got, start, end, _) = read_line_range(file.path(), &anchors, 1, 4)
+        .unwrap()
+        .expect("读到整份文件");
+    assert_eq!(got, bytes);
+    assert_eq!((start, end), (0, bytes.len() as u64));
+
+    // 只取最后一行。
+    let (got, _, _, _) = read_line_range(file.path(), &anchors, 4, 4)
+        .unwrap()
+        .expect("读到第 4 行");
+    assert_eq!(got, b"d");
+}
+
+#[test]
+fn read_line_range_rejects_an_out_of_range_tail() {
+    let file = fixture("range-oob", b"a\nb\n");
+    let anchors = build(file.path()).expect("建锚点");
+    assert!(read_line_range(file.path(), &anchors, 1, 3).unwrap().is_none());
+    assert!(read_line_range(file.path(), &anchors, 0, 1).unwrap().is_none());
+    assert!(read_line_range(file.path(), &anchors, 2, 1).unwrap().is_none());
+}
+
+#[test]
 fn a_sidecar_roundtrips_and_rejects_a_changed_file() {
     let bytes = b"a\nb\nc\n";
     let file = fixture("sidecar", bytes);

@@ -14,6 +14,7 @@
 //! | `editor --diff <a> <b>` | **完整**：行级统一 diff 到 stdout，不开窗口 | 0 / 1 / 2 |
 //! | `editor --preview-replace …` | **完整**：全部替换会产生的统一 diff，不写文件 | 0 / 1 / 2 |
 //! | `editor --lines a:b` / `--replace a:b` | **完整**：行区间读 / 写（定位读 ≤ 128 KiB） | 0 / 1 / 2 |
+//! | `editor --select a:b` / `--pipe …` | **完整**：选区输出 / 命令管道（`--in-place` 才写回） | 0 / 1 / 2 |
 //! | `editor --wait <文件>` | **完整**：阻塞到窗口关闭才退出 | 0 / 1 |
 //! | `editor --json` | **完整**：诊断输出改成一行 JSON 到 stdout | 0 / 1 / 2 |
 //! | `editor --startuptime` | **完整**（JSON 形式见 [`crate::report`]） | 0 / 1 |
@@ -290,6 +291,70 @@ pub struct ParsedArgs {
     pub preview: PreviewRequest,
     /// **阶段四 2.3**：行区间读写（`--lines` / `--replace` / `--with-file`）。
     pub lines: LineRequest,
+    /// **阶段四 2.4**：`--select` / `--pipe`（选区管道）。
+    pub pipe: PipeRequest,
+}
+
+/// **阶段四 2.4（FR-7.2 / FR-7.3）**：选区管道。
+///
+/// # 它回答什么
+///
+/// 「AI / 脚本要能对文件里的一段跑一个外部命令，再用输出替换那一段」。
+/// SPEC §9.1 把「外部命令管道」列为主扩展方式（零启动成本），这是它在 CLI 上的
+/// 可执行形式：没有插件系统、没有常驻进程，一条命令换一次。
+///
+/// # 安全
+///
+/// 命令**由用户给出**（`--pipe "cmd args"` 或 `--pipe-cmd` + 多个参数），本进程
+/// 只负责 `std::process::Command` 调它、把选区喂进 stdin、读 stdout。
+/// 不做 shell 展开（走 `Command::new(程序).args(...)`），所以 `--pipe` 的字符串
+/// **按空白切分**；要传含空格的参数就用 `--pipe-cmd <程序> <参数…>`（多次给）。
+///
+/// 写回文件默认**不做**（只打印结果）；`--in-place` 才写回（等长/变长都走 2.3 的
+/// 那条保存路径）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PipeRequest {
+    /// `--select a:b`：只输出选区（不跑命令）。
+    pub select: Option<(u64, u64)>,
+    /// **选区**：`--select` 自己给，或 `--pipe` 配 `--pipe-range a:b` 给。
+    ///
+    /// 为什么要单独一个 `--pipe-range`：`--replace a:b` 会触发「改写」那条校验
+    /// （它要求 `--with-file` / `--with-text`），而 `--pipe --in-place` 的语义是
+    /// 「用命令输出替换」—— 不需要那两个之一。两个开关比「让 `--replace` 在
+    /// 有 `--pipe` 时跳过校验」清楚得多：后者会让「`--replace` 少了 `--with-*`
+    /// 到底是错还是对」取决于另一个不相关的开关。
+    pub range: Option<(u64, u64)>,
+    /// `--pipe <命令>`：一行命令（按空白切分）。
+    pub command: Option<String>,
+    /// `--pipe-cmd <程序> [参数…]`：可重复，参数原样传递（含空格）。
+    pub command_argv: Vec<String>,
+    /// `--in-place`：把命令输出写回选区（不给时只打印）。
+    pub in_place: bool,
+}
+
+impl PipeRequest {
+    /// 什么都没要求。
+    pub fn is_none(&self) -> bool {
+        self.select.is_none()
+            && self.range.is_none()
+            && self.command.is_none()
+            && self.command_argv.is_empty()
+    }
+
+    /// 选区（1 基闭区间）：`--select` 优先，其次 `--pipe-range`。
+    pub fn span(&self) -> Option<(u64, u64)> {
+        self.select.or(self.range)
+    }
+
+    /// 实际要跑的命令（`--pipe` 切分或 `--pipe-cmd` 原样）。
+    pub fn argv(&self) -> Option<Vec<String>> {
+        if !self.command_argv.is_empty() {
+            return Some(self.command_argv.clone());
+        }
+        self.command.as_deref().map(|s| {
+            s.split_whitespace().map(str::to_string).collect::<Vec<_>>()
+        })
+    }
 }
 
 /// **阶段四 2.3**：行区间读写。
@@ -405,6 +470,7 @@ impl ParsedArgs {
             convert: ConvertRequest::default(),
             preview: PreviewRequest::default(),
             lines: LineRequest::default(),
+            pipe: PipeRequest::default(),
         }
     }
 }
@@ -481,6 +547,7 @@ where
     let mut convert = ConvertRequest::default();
     let mut preview = PreviewRequest::default();
     let mut lines = LineRequest::default();
+    let mut pipe = PipeRequest::default();
     let mut positionals: Vec<String> = Vec::new();
 
     let mut iter = args.into_iter();
@@ -656,6 +723,34 @@ where
             "--with-text" => {
                 lines.with_text = Some(take_value(&mut iter, "--with-text")?);
             }
+            // **阶段四 2.4**：选区管道。
+            "--select" => {
+                let v = take_value(&mut iter, "--select")?;
+                pipe.select = Some(parse_span(&v).ok_or_else(|| {
+                    ArgError::BadValue(format!(
+                        "--select {v}：只认 a:b（1 基、闭区间，且 a ≤ b）"
+                    ))
+                })?);
+            }
+            "--pipe" => {
+                let v = take_value(&mut iter, "--pipe")?;
+                if v.trim().is_empty() {
+                    return Err(ArgError::BadValue("--pipe 需要一条命令".into()));
+                }
+                pipe.command = Some(v);
+            }
+            "--pipe-cmd" => {
+                pipe.command_argv.push(take_value(&mut iter, "--pipe-cmd")?);
+            }
+            "--pipe-range" => {
+                let v = take_value(&mut iter, "--pipe-range")?;
+                pipe.range = Some(parse_span(&v).ok_or_else(|| {
+                    ArgError::BadValue(format!(
+                        "--pipe-range {v}：只认 a:b（1 基、闭区间，且 a ≤ b）"
+                    ))
+                })?);
+            }
+            "--in-place" => pipe.in_place = true,
             _ if arg.starts_with("--startuptime=") => {
                 // 与 `--startuptime` 等价。`=` 后面预留为将来可能的分级名，本阶段静默接受 ——
                 // 现在报错只会挡住将来加功能。
@@ -712,6 +807,7 @@ where
         parsed.convert = convert;
         parsed.preview = preview.clone();
         parsed.lines = lines.clone();
+        parsed.pipe = pipe.clone();
         return Ok(parsed);
     }
 
@@ -797,6 +893,46 @@ where
         ));
     }
 
+    // **阶段四 2.4**：选区管道。三种形态各自明确：
+    // `--select a:b`（只输出）/ `--pipe …`（跑命令）/ `--pipe … --in-place`（写回）。
+    if !pipe.is_none() {
+        if preview.enabled || diff || !lines.is_none() {
+            return Err(ArgError::BadValue(
+                "--select / --pipe 不能与 --diff / --preview-replace / --lines / --replace 同时使用"
+                    .into(),
+            ));
+        }
+        if positionals.len() != 1 {
+            return Err(ArgError::BadValue(format!(
+                "--select / --pipe 需要恰好一个文件参数，得到 {} 个",
+                positionals.len()
+            )));
+        }
+        if pipe.select.is_some() && (pipe.command.is_some() || !pipe.command_argv.is_empty()) {
+            return Err(ArgError::BadValue(
+                "--select 与 --pipe 是两个动作，不能同时给".into(),
+            ));
+        }
+        if pipe.command.is_some() && !pipe.command_argv.is_empty() {
+            return Err(ArgError::BadValue(
+                "--pipe 与 --pipe-cmd 只能给一个".into(),
+            ));
+        }
+        if pipe.in_place && pipe.command.is_none() && pipe.command_argv.is_empty() {
+            return Err(ArgError::BadValue(
+                "--in-place 只在 --pipe 下有意义".into(),
+            ));
+        }
+        // 选区从哪来：`--select` 自己给，或 `--pipe-range` 给。
+        if pipe.span().is_none() {
+            return Err(ArgError::BadValue(
+                "缺少选区：用 --select a:b / --pipe-range a:b".into(),
+            ));
+        }
+    } else if pipe.in_place {
+        return Err(ArgError::BadValue("--in-place 只在 --pipe 下有意义".into()));
+    }
+
     if diff {
         // `--diff <a> <b>` 要**恰好两个**位置参数。只有一个时是参数错误（2）——
         // 它不会退化成「打开 a」。
@@ -840,6 +976,7 @@ where
             convert,
             preview: preview.clone(),
             lines: lines.clone(),
+            pipe: pipe.clone(),
         });
     }
 
@@ -874,6 +1011,7 @@ where
         parsed.convert = convert;
         parsed.preview = preview.clone();
         parsed.lines = lines.clone();
+        parsed.pipe = pipe.clone();
         return Ok(parsed);
     };
 
@@ -940,6 +1078,7 @@ where
     parsed.convert = convert;
     parsed.preview = preview;
     parsed.lines = lines;
+    parsed.pipe = pipe;
     Ok(parsed)
 }
 
@@ -1257,6 +1396,50 @@ mod tests {
         // `--diff a b` 里 a/b 都是 `--diff` 的操作数，不能被当成「打开 a」。
         let got = p(&["--diff", "a", "b"]).unwrap();
         assert!(matches!(got.action, Action::Diff { .. }));
+    }
+
+    #[test]
+    fn select_and_pipe_flags_parse_and_validate() {
+        // 只输出选区。
+        let got = p(&["--select", "2:3", "a.txt"]).unwrap();
+        assert_eq!(got.pipe.select, Some((2, 3)));
+        assert!(got.pipe.command.is_none());
+
+        // 跑命令，不写回。
+        let got = p(&["--pipe-range", "2:3", "--pipe", "cmd /c sort", "a.txt"]).unwrap();
+        assert_eq!(got.pipe.span(), Some((2, 3)));
+        assert_eq!(got.pipe.command.as_deref(), Some("cmd /c sort"));
+        assert!(!got.pipe.in_place);
+        assert_eq!(
+            got.pipe.argv(),
+            Some(vec!["cmd".to_string(), "/c".to_string(), "sort".to_string()])
+        );
+
+        // `--pipe-cmd` 参数原样传递（含空格），且优先于 `--pipe` 的切分。
+        let got = p(&["--pipe-range", "1:1", "--pipe-cmd", "cmd", "--pipe-cmd", "/c", "a"]).unwrap();
+        assert_eq!(
+            got.pipe.argv(),
+            Some(vec!["cmd".to_string(), "/c".to_string()])
+        );
+
+        // 写回。
+        let got = p(&["--pipe-range", "1:1", "--pipe", "x", "--in-place", "a"]).unwrap();
+        assert!(got.pipe.in_place);
+
+        // 缺选区、两种动作混用、两个命令源同时给、`--in-place` 单独给 —— 都是参数错误。
+        for args in [
+            vec!["--pipe", "x", "a"],
+            vec!["--select", "1:2", "--pipe", "x", "a"],
+            vec!["--pipe-range", "1:2", "--pipe", "x", "--pipe-cmd", "y", "a"],
+            vec!["--in-place", "a"],
+            vec!["--select", "1:2", "--lines", "1:2", "a"],
+            vec!["--pipe-range", "1:2", "--pipe", "x", "--diff", "a", "b"],
+        ] {
+            assert!(
+                matches!(p(&args).unwrap_err(), ArgError::BadValue(_)),
+                "{args:?} 应当报参数错误"
+            );
+        }
     }
 
     #[test]

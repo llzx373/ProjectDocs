@@ -74,6 +74,11 @@
   让「按行号定位」只读一个步长；`end_edit_without_undo` 让一次性改写**零读全文**。
   **1 GiB 改第 100 万行实测：定位读 98,424 B（预算 128 KiB）、等长改写只写 120 B、
   文档读 0 B**；
+- **选区管道**（阶段四 2.4，FR-7.2 / FR-7.3）：`--select a:b` 只输出选区；
+  `--pipe-range a:b --pipe "<命令>"` 把选区喂给命令、输出到 stdout（**默认不写文件**）；
+  加 `--in-place` 才把输出**替换选区**并保存。命令走
+  `Command::new(程序).args(参数)`，**不经过 shell**（`|` `>` `&&` 只是参数）；
+  `--pipe-cmd` 可重复、参数原样传递；
 - 阶段一的全部能力：滚动（123 µs/帧、每帧读 128 KiB 且与大小无关）、`Ctrl+G` 跳转到行、
   `Ctrl+End` 跳到末尾、编码/换行/语言识别、命令行 `文件:行:列`、`--wait`、`--json`、
   `--startuptime`。
@@ -203,6 +208,7 @@
 | **最近文件**（FR-6.3） | ✅ **已实现（批次 2.4）** | 按工作区隔离、**零配置可用**（不写配置文件也能工作，三条边界各有测试）；启动零 IO 新增（`recent::RECENT_READS`） |
 | **项目级搜索**（FR-3.7） | ✅ **已实现（批次 3）** | `Ctrl+Shift+F`。遵守 `.gitignore`（注释/否定/尾 `/`/`**`/字符类/逐级合并/CRLF 全支持，27 条测试）；20 万文件**首结果 120 ms**（预算 1 s）、取消延迟 **max 267 µs**；结果列表自绘 + 虚拟化 + 点击导航 |
 | **多文档 + 标签栏**（批次 1） | ✅ **已实现（批次 1.1 / 1.2）** | `editor a.txt b.txt` 各占一个标签；`Ctrl+Tab` / `Ctrl+Shift+Tab` 切换、`Ctrl+W` 关闭、单击切标签。**切标签不丢光标/选区/滚动位置**；每文件独立索引/撤销/侧车 |
+| **选区管道**（`--select` / `--pipe`） | ✅ **已实现（批次 2.4，FR-7.2 / FR-7.3）** | `--select a:b` 输出选区；`--pipe-range a:b --pipe "<命令>"` 把选区喂给命令、输出到 stdout（**默认不写文件**）；`--in-place` 才写回（走 2.3 的同一条保存路径）。命令走 `Command::new(程序).args(参数)`，**不经过 shell**；`--pipe-cmd` 可重复、参数原样传递。`--json` 一行给 in/out 字节数、定位读量、`strategy` / `bytes_written` |
 | **行区间读写**（`--lines` / `--replace`） | ✅ **已实现（批次 2.3）** | `--lines a:b <文件>` 写到 stdout；`--replace a:b <文件> --with-file|--with-text` 改完保存。定位走 `crates/core/src/lines.rs` 的 `.pdlines` 细粒度行锚点（**步长 48 KiB**、1 GiB 21,847 条），**只读一个步长**；改写走 `Document::end_edit_without_undo`（**不压撤销单元、不读全文**）+ 分层保存。**1 GiB 第 100 万行实测：定位读 98,424 B ≤ 128 KiB、等长写 120 B == 改动字节、文档读 0 B**；变长改写如实报 `rewrite`（1 GiB 全量）。侧车三项信任（len + mtime + 首 1 MiB 哈希），改完即失效 |
 | **`--diff`（差异对比）** | ✅ **已实现（批次 2.1）** | `--diff <a> <b>` 输出行级统一 diff（`---` / `+++` / `@@` / `-+ ` 行）到 stdout，不开窗口，**成功即退出 0**（文件相同也是 0；差异由输出表达）。核心在 `crates/core/src/diff.rs`：字节级前后缀裁剪 + 中间段行表 + 小段 Myers / 大段前瞻贪心；**1 GiB vs 1 GiB 峰值额外内存 2 MiB**（相同与只改一字节都是）。`--json` 一行给 `identical` / `added` / `removed` / `hunks` / `bytes_read` / `table_bytes` / `unified_diff`。**如实边界**：中间段超过 12M 行 `degraded:true`（不假装逐行比较）；输出超过 16 MiB `truncated:true`。全量替换预览仍属 2.2 |
 | 另存为时**换编码 / 换行符**（FR-2.8 后半段） | ✅ **已实现（批次 1.4）** | `--save-as <目标> --encoding <名> [--eol <名>]`，**永远是全量重写**（换编码后每个字节的含义都变，原位写不成立）。6 种编码（utf8/utf8bom/utf16le/utf16be/gb18030/latin1）+ 3 种换行。**语义是「导出」**：原文件不动、编辑器不接管目标（内存里的字节仍是源编码，接管会让下次 `Ctrl+S` 写坏它），要接着编辑就重新打开。分块转码，峰值内存与文件大小无关；Latin-1 的有损替换**如实计数**。交互式 `Ctrl+Shift+S` 仍只换路径（下拉框属于自绘 UI，另一批） |
@@ -718,6 +724,11 @@ editor --json --preview-replace --find TODO --replace-with "" a.txt   # 空串 =
 editor --lines 1000000:1000005 a.txt                      # 把那几行写到 stdout
 editor --replace 1000000:1000000 a.txt --with-text "改好了"  # 换掉那一行并保存
 editor --json --replace 1000000:1000000 a.txt --with-file new.txt
+
+# 选区管道：选区 → 命令 → stdout（默认不写文件），--in-place 才写回
+editor --select 2:3 a.txt
+editor --pipe-range 2:3 --pipe "cmd /c sort" a.txt
+editor --pipe-range 2:3 --pipe-cmd cmd --pipe-cmd /c --pipe-cmd sort --in-place a.txt
 
 # --wait：进程在窗口关闭前不退出（脚本里用 Start-Process -PassThru 验证）
 $p = Start-Process editor -ArgumentList '--json','--wait','sample\hello.md' -PassThru

@@ -270,6 +270,13 @@ impl BuildState {
             self.record_if_due();
         }
         // 末尾没有行尾的最后一行也是一行。
+        //
+        // # 判据是「最后一个字节**不是**行尾」而不是 `line_start < file_len`
+        //
+        // `line_start` 是**最后一条行尾之后**的位置：文件以 `\n` 结尾时它 == 文件长度
+        // （末尾行尾不产生额外空行）；不以行尾结尾时它 < 文件长度（那一条就是最后一行）。
+        // 这两个分支与 `text::for_each_line` / `index` 的口径**逐字相同**，单测
+        // `every_line_offset_matches_the_text_layer` 的 9 种换行形态钉着它。
         let total = if self.line_start < file_len {
             self.line_no + 1
         } else {
@@ -529,6 +536,23 @@ pub fn offset_of_line(
     }
 }
 
+/// 第 `line` 行的**行尾之后**（0 基；`line == 总行数` 时返回文件长度）。
+///
+/// 这是 `read_line_range` 需要的第二个偏移：区间 `[first, last]`（1 基）的右端是
+/// 「第 `last + 1` 条行的行首」，而最后一行之后就是**文件尾** —— 那正是尾部哨兵
+/// 记录的位置。它与 [`offset_of_line`] 分开，是因为后者要拒绝越界（`--lines 5:9`
+/// 在 4 行的文件上必须报错），而这里**必须**接受 `file_len`。
+fn end_of_line(
+    file: impl AsRef<Path>,
+    anchors: &LineAnchors,
+    line: u64,
+) -> Result<Option<(u64, u64)>, CoreError> {
+    if line == anchors.total_lines() {
+        return Ok(Some((anchors.file_len, 0)));
+    }
+    offset_of_line(file, anchors, line)
+}
+
 /// 读 `[first, last]`（**1 基、闭区间**）的字节与其起止偏移。
 ///
 /// 返回 `(bytes, start, end, bytes_read)`；`bytes` 含最后一行的行尾。
@@ -545,7 +569,7 @@ pub fn read_line_range(
     let Some((start, r1)) = offset_of_line(path, anchors, first - 1)? else {
         return Ok(None);
     };
-    let Some((end, r2)) = offset_of_line(path, anchors, last)? else {
+    let Some((end, r2)) = end_of_line(path, anchors, last)? else {
         return Ok(None);
     };
     let mut bytes = Vec::with_capacity((end.saturating_sub(start)) as usize);

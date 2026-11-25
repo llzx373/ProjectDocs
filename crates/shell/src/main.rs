@@ -390,6 +390,8 @@ fn main() -> ExitCode {
     }
 
     match &parsed.action {
+        // **阶段四 2.4**：`--select` / `--pipe`（选区管道，无窗口）。
+        Action::Open { path, .. } if !parsed.pipe.is_none() => pipe_run(path, &parsed),
         // **阶段四 2.3**：行区间读写（无窗口）。
         Action::Open { path, .. } if !parsed.lines.is_none() => lines_run(path, &parsed),
         // **阶段四 2.2**：`--preview-replace` —— 全量替换预览（无窗口、不写文件）。
@@ -535,6 +537,248 @@ fn main() -> ExitCode {
         Action::Open { path, .. } if parsed.reload_probe => reload_probe(path, &parsed),
         Action::Open { path, .. } => run(path, &parsed, &mut trace),
     }
+}
+
+/// **阶段四 2.4（FR-7.2 / FR-7.3）**：`--select a:b` / `--pipe … [--in-place]`。
+///
+/// # 三种形态
+///
+/// | 命令行 | 做什么 | 写文件吗 |
+/// |---|---|---|
+/// | `--select a:b <文件>` | 把选区写到 stdout | 不 |
+/// | `--pipe-range a:b --pipe … <文件>` | 选区 → 命令 stdin，输出到 stdout | 不 |
+/// | 同上 + `--in-place` | 输出**替换选区**并保存 | **是** |
+///
+/// # 安全边界（`--pipe` 是这个仓库唯一执行外部程序的地方）
+///
+/// - 命令**只来自命令行**，不接受文档内容 / `.gitignore` / 环境变量里的字符串；
+/// - 用 `Command::new(程序).args(参数)` 直接执行，**不经过 shell** —— 于是
+///   `--pipe "rm -rf /"` 里的 `|` `>` `&&` 都不会被解释，它们只是参数；
+/// - 不给 `--in-place` 时**一次都不写文件**：这也是默认值。
+///
+/// # 读量与 2.3 同一条口径
+///
+/// 选区定位走细粒度行锚点（`.pdlines`），写回走 `end_edit_without_undo` + 分层保存。
+fn pipe_run(path: &str, parsed: &ParsedArgs) -> ExitCode {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    let file = std::path::Path::new(path);
+    if !file.is_file() {
+        eprintln!("editor {VERSION}：需要一个文件，得到 {path}");
+        return ExitCode::from(cli::EXIT_FAILURE);
+    }
+    let Some((first, last)) = parsed.pipe.span() else {
+        eprintln!("editor {VERSION}：缺少选区（--select a:b / --pipe-range a:b）");
+        return ExitCode::from(cli::EXIT_USAGE);
+    };
+
+    let started = Instant::now();
+    let anchors = match projectdocs_core::load_line_anchors(file)
+        .or_else(|| projectdocs_core::build_line_anchors(file).ok())
+    {
+        Some(a) => a,
+        None => {
+            eprintln!("editor {VERSION}：给 {path} 建行锚点失败");
+            return ExitCode::from(cli::EXIT_FAILURE);
+        }
+    };
+    let before = projectdocs_core::lines::reads();
+    let (selection, start, end) = match projectdocs_core::read_line_range(file, &anchors, first, last)
+    {
+        Ok(Some((b, s, e, _))) => (b, s, e),
+        Ok(None) => {
+            eprintln!(
+                "editor {VERSION}：{path} 没有第 {first}–{last} 行（共 {} 行）",
+                anchors.total_lines()
+            );
+            return ExitCode::from(cli::EXIT_FAILURE);
+        }
+        Err(e) => {
+            eprintln!("editor {VERSION}：读选区失败：{e}");
+            return ExitCode::from(cli::EXIT_FAILURE);
+        }
+    };
+    let locate_reads = projectdocs_core::lines::reads() - before;
+
+    // ① 只输出选区。
+    let Some(argv) = parsed.pipe.argv() else {
+        if parsed.json {
+            println!(
+                concat!(
+                    "{{\"probe\":\"select\",\"ok\":true,\"exit_code\":0,\"path\":\"{}\",",
+                    "\"first\":{},\"last\":{},\"start\":{},\"end\":{},\"bytes\":{},",
+                    "\"locate_bytes_read\":{},\"total_lines\":{},\"text\":\"{}\"}}"
+                ),
+                report::escape(path),
+                first,
+                last,
+                start,
+                end,
+                selection.len(),
+                locate_reads,
+                anchors.total_lines(),
+                report::escape(&String::from_utf8_lossy(&selection)),
+            );
+            return ExitCode::from(cli::EXIT_OK);
+        }
+        let mut out = std::io::stdout().lock();
+        if let Err(e) = out.write_all(&selection).and_then(|()| out.flush()) {
+            eprintln!("editor {VERSION}：--select 写 stdout 失败：{e}");
+            return ExitCode::from(cli::EXIT_FAILURE);
+        }
+        eprintln!(
+            "{path} 第 {first}–{last} 行：{} 字节（偏移 {start}–{end}），定位读 {locate_reads} 字节",
+            selection.len()
+        );
+        return ExitCode::from(cli::EXIT_OK);
+    };
+
+    // ② 跑命令：选区进 stdin，输出读回内存。
+    if argv.is_empty() {
+        eprintln!("editor {VERSION}：--pipe 的命令是空的");
+        return ExitCode::from(cli::EXIT_USAGE);
+    }
+    let mut child = match Command::new(&argv[0])
+        .args(&argv[1..])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("editor {VERSION}：起不了 {}：{e}", argv[0]);
+            return ExitCode::from(cli::EXIT_FAILURE);
+        }
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        // 命令提前退出时写 stdin 会 EPIPE —— 那不是我们的错误（例如 `head`）。
+        let _ = stdin.write_all(&selection);
+    }
+    let output = match child.wait_with_output() {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("editor {VERSION}：等不到 {} 结束：{e}", argv[0]);
+            return ExitCode::from(cli::EXIT_FAILURE);
+        }
+    };
+    if !output.status.success() {
+        let code = output.status.code().unwrap_or(-1);
+        eprintln!(
+            "editor {VERSION}：{} 失败（退出码 {code}）—— 没有写回任何东西",
+            argv.join(" ")
+        );
+        // 本程序自己的退出码语义只有 0–4，而命令可能给出别的数；统一报 1
+        // （「打开/读取失败」那一档），并在 stderr 里写明**命令自己的**退出码。
+        return ExitCode::from(cli::EXIT_FAILURE);
+    }
+    let produced = output.stdout;
+    let elapsed_us = started.elapsed().as_micros();
+
+    if !parsed.pipe.in_place {
+        if parsed.json {
+            println!(
+                concat!(
+                    "{{\"probe\":\"pipe\",\"ok\":true,\"exit_code\":0,\"path\":\"{}\",",
+                    "\"first\":{},\"last\":{},\"start\":{},\"end\":{},",
+                    "\"in_bytes\":{},\"out_bytes\":{},\"locate_bytes_read\":{},",
+                    "\"in_place\":false,\"elapsed_us\":{},\"stdout\":\"{}\"}}"
+                ),
+                report::escape(path),
+                first,
+                last,
+                start,
+                end,
+                selection.len(),
+                produced.len(),
+                locate_reads,
+                elapsed_us,
+                report::escape(&String::from_utf8_lossy(&produced)),
+            );
+            return ExitCode::from(cli::EXIT_OK);
+        }
+        let mut out = std::io::stdout().lock();
+        if let Err(e) = out.write_all(&produced).and_then(|()| out.flush()) {
+            eprintln!("editor {VERSION}：写 stdout 失败：{e}");
+            return ExitCode::from(cli::EXIT_FAILURE);
+        }
+        eprintln!(
+            "{path} 第 {first}–{last} 行 → {}：{} 字节进、{} 字节出（未写回；加 --in-place 才写）",
+            argv.join(" "),
+            selection.len(),
+            produced.len()
+        );
+        return ExitCode::from(cli::EXIT_OK);
+    }
+
+    // ③ 写回：走 2.3 的同一条保存路径。
+    let mut doc = match projectdocs_core::Document::open(file) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("editor {VERSION}：打开 {path} 失败：{e}");
+            return ExitCode::from(cli::EXIT_FAILURE);
+        }
+    };
+    let doc_before = doc.read_bytes();
+    if let Err(e) = doc.replace(start, end, &produced) {
+        eprintln!("editor {VERSION}：写回失败：{e}");
+        return ExitCode::from(cli::EXIT_FAILURE);
+    }
+    doc.end_edit_without_undo();
+    let doc_reads = doc.read_bytes() - doc_before;
+    let cancel = projectdocs_core::CancelFlag::new(false);
+    let outcome = match projectdocs_core::save(
+        &mut doc,
+        projectdocs_core::SaveOptions::default(),
+        &cancel,
+        &mut |_| {},
+    ) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("editor {VERSION}：保存 {path} 失败：{e}");
+            return ExitCode::from(cli::EXIT_FAILURE);
+        }
+    };
+    projectdocs_core::lines::invalidate(file);
+
+    if parsed.json {
+        println!(
+            concat!(
+                "{{\"probe\":\"pipe\",\"ok\":true,\"exit_code\":0,\"path\":\"{}\",",
+                "\"first\":{},\"last\":{},\"start\":{},\"end\":{},",
+                "\"in_bytes\":{},\"out_bytes\":{},\"locate_bytes_read\":{},",
+                "\"doc_bytes_read\":{},\"strategy\":\"{}\",\"bytes_written\":{},",
+                "\"chunks_written\":{},\"in_place\":true,\"elapsed_us\":{}}}"
+            ),
+            report::escape(path),
+            first,
+            last,
+            start,
+            end,
+            selection.len(),
+            produced.len(),
+            locate_reads,
+            doc_reads,
+            outcome.strategy.name(),
+            outcome.bytes_written,
+            outcome.chunks_written,
+            elapsed_us,
+        );
+        return ExitCode::from(cli::EXIT_OK);
+    }
+    eprintln!(
+        "{path} 第 {first}–{last} 行 ← {}：{} → {} 字节；{}（写了 {} 字节、{} 段），\
+         定位读 {locate_reads} 字节、文档读 {doc_reads} 字节，{} µs",
+        argv.join(" "),
+        selection.len(),
+        produced.len(),
+        outcome.strategy.name(),
+        outcome.bytes_written,
+        outcome.chunks_written,
+        elapsed_us,
+    );
+    ExitCode::from(cli::EXIT_OK)
 }
 
 /// **阶段四 2.3**：`--lines a:b` / `--replace a:b --with-file|--with-text`。
