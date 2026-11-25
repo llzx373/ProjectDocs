@@ -1624,6 +1624,10 @@ pub fn draw_frame(
         .map(|p| p.left.max(left))
         .unwrap_or(w);
     let content_w = (content_right - left).max(1);
+    // **阶段五批次 5**：预览整窗模式（`panel.left == left`）时没有正文可画。
+    // 不挡住这一步，正文的行号槽会在预览之后把左缘那一列刷掉 —— 像素测试
+    // `preview_panel_pixels_show_header_code_background_and_content_ink` 抓到的。
+    let body_visible = content_right > left;
 
     // **批次 1.2**：标签栏占正文区**顶部**那一条，正文整体下移它的高度。
     //
@@ -1798,7 +1802,7 @@ pub fn draw_frame(
     unsafe {
         let _ = SetBkMode(hdc, TRANSPARENT);
 
-        if body_h > 0 && draw_body {
+        if body_h > 0 && draw_body && body_visible {
             // **顺序关键**：必须先 `SelectObject` 正文字体，再 `GetTextMetricsW` 量几何。
             //
             // R4 实测的坑：`GetTextMetricsW` 取的是**当前选入 HDC 的字体**的度量。
@@ -1824,12 +1828,26 @@ pub fn draw_frame(
             let text_x = left + geo.text_x;
 
             // 行号槽底色（全高的一条竖带）。
+            //
+            // **阶段五批次 5**：从 `tab_h` 起，而不是从 0 起 —— 否则它会盖住
+            // 标签栏最左边那一条。快速打开浮层开着时从浮层底缘起：输入条与候选
+            // 都不该被行号槽刷掉（浮层自己盖住的那几行正文本来就不画）。
+            let gutter_top = match frame.quick {
+                Some(q) => q
+                    .layout
+                    .popup
+                    .bottom
+                    .max(q.layout.input.bottom)
+                    .max(tab_h)
+                    .min(body_h),
+                None => tab_h.min(body_h),
+            };
             let _ = fill(
                 hdc,
                 &res.gutter_bg,
                 RECT {
                     left,
-                    top: 0,
+                    top: gutter_top,
                     right: gutter_x,
                     bottom: body_h,
                 },
@@ -1867,7 +1885,10 @@ pub fn draw_frame(
                 let cover = frame
                     .quick
                     .map(|q| {
-                        let px = (q.layout.popup.bottom - text_top).max(0);
+                        // **阶段五批次 5**：空候选时 `popup` 是空矩形，但输入条
+                        // 仍然占着 `input.bottom` 那一截 —— 正文不能从它底下画上来。
+                        let bottom = q.layout.popup.bottom.max(q.layout.input.bottom);
+                        let px = (bottom - text_top).max(0);
                         ((px + geo.row_h - 1) / geo.row_h) as usize
                     })
                     .unwrap_or(0)
@@ -3686,6 +3707,9 @@ fn push_grouped(out: &mut String, value: u64) {
         out.push(ch);
     }
 }
+
+#[cfg(test)]
+mod pixel_tests;
 
 #[cfg(test)]
 mod tests {

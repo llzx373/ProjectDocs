@@ -704,8 +704,9 @@ ProjectDocs/
 | 2 | **多光标 / 列选择**（FR-2.3） | 主光标 + `extras`（排序 / 去重 / 合并重叠选区）；加光标上/下、选中所有匹配、跳过一个匹配、列选择；插入 / 删除 / 缩进 / 反缩进 / 复制剪切对全部光标生效，**一次按键一个撤销单元**；最多 1 万光标，模式最长 4096 字节 |
 | 3 | **软换行 × 折叠合成** | `compose_visible_rows` 把折叠可见缓冲行按 `layout_line` 展开成可见段表；`caret_page_now` 的 Up/Down/Page/加光标与 `hit_folded_wrap` 的鼠标命中都读同一张表。滚动/跟随由批次 4 接续；正文绘制仍连续 |
 | 4 | **滚动 / refollow 合成** | `ScrollRequest::ToPosition` + `translate_scroll_composed`：滚轮/Page 的步长按合成可见段表算；`composed_follow_target` 让 `refollow` 用同一张表决定顶行/顶段。正文绘制仍用连续缓冲行窗口（如实标注） |
+| 5 | **自绘 UI 像素验收** | `view/pixel_tests.rs` 用 `CreateDIBSection` + `draw_frame` 在内存 DIB 里真画，读 BGRA 断言标签栏 / 树 / 快速打开 / 结果 / 大纲 / 预览 / 光标 / 状态栏 / 五主题。边界：合成帧，不是窗口合成或 golden glyph |
 
-**候选（未排期）**：正文绘制的折叠视觉、主题导入（FR-4.4 后半）、自绘 UI 像素验收、
+**候选（未排期）**：正文绘制的折叠视觉、主题导入（FR-4.4 后半）、
 HTML/XML 标签名、Rust 块注释三层以上。
 
 ### 贯穿全程

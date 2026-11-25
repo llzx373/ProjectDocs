@@ -23,6 +23,26 @@
 > 仍是字面量。完整实测、7 条真 bug 与可复跑命令见
 > [research/phase-5/RESULTS-regex.md](research/phase-5/RESULTS-regex.md)。
 
+> ### 阶段五批次 5 —— 自绘 UI 的像素验收
+>
+> **一句话结论**：`view/pixel_tests.rs` 用 `CreateDIBSection` 建一块 32 位内存
+> DIB，把合成 `Frame` 交给**生产绘制函数** `draw_frame`，然后直接读 BGRA 断言
+> 颜色块与墨迹。不需要窗口、截图工具或人眼。
+>
+> **覆盖**：标签栏（底色 / 活动标签 / 脏标记 / 标题墨迹）、文件树（底色 /
+> 1 px 分隔线 / 行墨迹）、快速打开（输入条 / 浮层 / 选中条 / 空候选）、结果列表、
+> 大纲、预览（顶栏 / 代码块底框）、主光标 + 两个额外光标、状态栏、五套主题。
+>
+> **抓到并修复**：正文行号槽的底色从 `y = 0` 铺到全高，且画在标签栏 / 快速打开
+> 之后 —— 会把标签左段、快速打开输入条、全窗预览左缘刷成 `gutter_bg`；空候选时
+> `cover` 只按 `popup.bottom` 算，正文还会从输入条底下画上来。修法是 `gutter_top`
+> （标签栏底 / 浮层底缘）、`body_visible`（整窗预览不画正文）与
+> `cover.max(input.bottom)`。
+>
+> **如实边界**：合成帧 + `draw_frame`，不是窗口合成（无 DWM / 遮挡 / 多显示器），
+> 也不是 golden image（字形随字体版本变，不做逐像素比对）。完整测试与边界见
+> [research/phase-5/RESULTS-ui-pixels.md](research/phase-5/RESULTS-ui-pixels.md)。
+
 > ### 阶段五批次 4 —— 滚动 / refollow 合成
 >
 > **一句话结论**：滚轮 / Page 的步长不再按「显示缓冲行」算，而是按

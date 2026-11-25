@@ -409,6 +409,55 @@ fn wrap_and_fold_composition_is_documented_as_implemented() {
     );
 }
 
+/// **阶段五批次 5**：自绘 UI 的像素验收必须真的有「画进 DIB、再读像素」的测试，
+/// 而且 README / SPEC 不能再把它写成「只到数据层」。
+#[test]
+fn custom_ui_pixels_are_drawn_into_a_dib_and_asserted() {
+    let pixels = read("crates/shell/src/view/pixel_tests.rs");
+    assert!(
+        pixels.contains("CreateDIBSection") && pixels.contains("draw_frame"),
+        "像素测试必须真的把 draw_frame 画进 DIB"
+    );
+    for name in [
+        "tab_bar_pixels_show",
+        "tree_panel_pixels_show",
+        "quick_panel_pixels_show",
+        "results_panel_pixels_show",
+        "outline_panel_pixels_show",
+        "preview_panel_pixels_show",
+        "carets_paint_exact",
+        "status_bar_pixels_show",
+        "every_theme_paints",
+    ] {
+        assert!(
+            pixels.contains(name),
+            "像素验收缺少 {name} 这一组组件"
+        );
+    }
+
+    let view = read("crates/shell/src/view.rs");
+    assert!(
+        view.contains("gutter_top") && view.contains("body_visible"),
+        "像素测试抓到的「行号槽盖住 chrome」必须有修复点"
+    );
+
+    let readme = read("README.md");
+    assert!(
+        readme.contains("阶段五批次 5") && readme.contains("CreateDIBSection"),
+        "README 必须写明像素验收的做法"
+    );
+    assert!(
+        !readme.contains("只到 `PDC_DEBUG_*` 的数据层"),
+        "README 不能再把自绘 UI 的验收写成只到数据层"
+    );
+
+    let spec = read("SPEC.md");
+    assert!(
+        spec.contains("自绘 UI 像素验收") && spec.contains("CreateDIBSection"),
+        "SPEC 阶段五表必须有像素验收这一行"
+    );
+}
+
 /// FR-2.3 多光标**已实现**：代码、README、SPEC 三处对拍。
 #[test]
 fn multi_cursor_is_documented_as_implemented() {

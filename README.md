@@ -16,13 +16,14 @@
 
 **阶段一（只读浏览，R0–R8）、阶段二（编辑与高亮，P0–P9）、阶段三（项目与 Markdown，
 批次 0–4）与阶段四（编辑体验 + 可编程接口，批次 0–2 + 1.1a–d）都已交付并验收；
-阶段五批次 1（正则搜索 + 捕获组）、批次 2（多光标 / 列选择）、批次 3（软换行 × 折叠光标/命中合成）与批次 4（滚动 / refollow 合成）也已交付。**
+阶段五批次 1（正则搜索 + 捕获组）、批次 2（多光标 / 列选择）、批次 3（软换行 × 折叠光标/命中合成）、批次 4（滚动 / refollow 合成）与批次 5（自绘 UI 像素验收）也已交付。**
 阶段四交付了 T3 根因修复、文档对齐、14+2 份语法定义、另存为换编码、实时重载、IME 定位、
 **软换行完整接线**与**可编程接口四项**（`--diff` / 全量替换预览 / 行区间读写 / 选区管道）。
 阶段五批次 1 交付了零依赖 RE2 子集（`Alt+E` / `--regex`）与 `$1` / `\u \l \U \L`；
 批次 2 交付了多光标 / 列选择（`Ctrl+Alt+↑↓` / `Ctrl+D` / `Ctrl+Shift+L` / `Alt+拖动`）；
 批次 3 交付了软换行 × 折叠的**可见段表合成**（光标上下 + 鼠标命中）；
-批次 4 把**滚轮 / Page 步长与 refollow** 也接到同一张表。
+批次 4 把**滚轮 / Page 步长与 refollow** 也接到同一张表；
+批次 5 用**内存 DIB + `draw_frame`** 把自绘 UI 画成真像素再断言。
 完整的实测与偏差归因见
 [phase-1/RESULTS.md](research/phase-1/RESULTS.md)、
 [phase-2/RESULTS.md](research/phase-2/RESULTS.md)、
@@ -127,7 +128,10 @@
 - **正文绘制的折叠视觉**：`Viewport.rows` 仍是连续缓冲行窗口；折叠的**绘制**隐藏
   仍走原有路径（本批只合成光标、命中、滚轮/Page 步长与 refollow 的可见性）；
 - **预览 ↔ 正文双向同步**：只做单向，反向映射要读全文；
-- **自绘 UI 的像素验收**：标签栏/树/浮层/结果列表/大纲/预览/多光标 只到 `PDC_DEBUG_*` 的数据层。
+- **像素验收的边界**：`view/pixel_tests.rs` 是**合成帧 + 内存 DIB** 的自动断言
+  （标签栏 / 树 / 浮层 / 结果列表 / 大纲 / 预览 / 光标 / 状态栏）；它不是窗口合成
+  （无 DWM / 遮挡 / 多显示器），也不是 golden image（字形随字体版本变，不做逐像素
+  比对），人眼验收仍只在既有截图证据里；
 
 > **编辑成本的现状（如实记录，已定案不是缺陷）**：片段树的编辑是 **O(片段数)**，
 > P2 的事务把晚期单键成本从 **192 µs 压到 24 µs**（3000 片段，低 8 倍），但**没有
@@ -200,7 +204,8 @@
 | 多光标 / 列选择 | 19 条新测试（18 条 shell + 1 条 conformance）：插入 / 删除 / 缩进 / 撤销单元 / 合并 / 全选 / 列选择 | ✅ |
 | 软换行 × 折叠（光标/命中） | 5 条新测试（2 visual + 2 app + 1 conformance）：可见段表 / 上下移动 / 点击命中 | ✅ |
 | 软换行 × 折叠（滚动/refollow） | 1 条新 scroll 测试 + 扩展 app / conformance：`ToPosition` / 滚轮步长 / 跟随落点 | ✅ |
-| 测试 | **1598 passed / 0 failed** | ✅ |
+| 自绘 UI 像素验收 | **10 条新测试**：`CreateDIBSection` + `draw_frame`，覆盖标签栏 / 树 / 浮层 / 结果 / 大纲 / 预览 / 光标 / 状态栏 / 五主题；抓到并修复「行号槽 / 正文覆盖 chrome」的真 bug | ✅ |
+| 测试 | **1609 passed / 0 failed** | ✅ |
 
 ### 已实现 vs 未实现
 
@@ -274,7 +279,7 @@
 | **实时重载**（文件被外部修改） | ✅ **已实现（批次 1.2）** | FR-1.8。用**指纹比对**（`len` + `mtime` 纳秒 + 是否存在）而不是 `ReadDirectoryChangesW` —— 后者要常驻目录句柄 + 一条阻塞线程，与「启动不新增 IO / 空闲不烧 CPU」冲突。检查挂在**消息间隙**上，`Watch::poll` 每 1 秒才真 `stat` 一次（空闲成本 = 一次 `Instant::elapsed`）。**干净文档自动重载**（「AI 写完、人看」的关键），**脏文档只提示**（`Ctrl+R` 按两次确认，自动重载会丢改动）；文件消失也提示。自己 `Ctrl+S` / 另存为之后 **rebless** 基线（否则每次保存都报「被外部改动」的假警报）。`--reload-probe --mutate none\|equal\|append\|delete` 可在无屏幕下造红（`equal` 等长覆写是靠 mtime 抓的唯一证据）|
 | **落盘模式**（超内存阈值写临时文件） | ❌ **未实现** | FR-1.7：**只做了检测**（> 2 GiB 显示 `[落盘模式]`），没有真正落盘 |
 | **主题导入标准格式**（FR-4.4 后半句） | ❌ **未实现** | 要解析 `.json` tokenColors / `.tmTheme`。5 套内置已交付；未排期 |
-| **自绘 UI 的视觉验收** | ⚠️ **只到数据层** | 标签栏 / 文件树 / 快速打开浮层 / 结果列表 / 大纲 / 预览 —— 开发会话里没有屏幕，全部只由 `PDC_DEBUG_*` 的数据层断言守着（`tabs: drawn=N` / `tree: rows_drawn=N`）。**像素正确性未被人眼验收过** |
+| **自绘 UI 的像素验收** | ✅ **已实现（阶段五批次 5）** | `crates/shell/src/view/pixel_tests.rs` 用 `CreateDIBSection` 把合成 `Frame` 画进内存 DIB，再读 BGRA：标签栏底色 / 活动标签 / 脏标记 / 文字墨迹、文件树底色 / 分隔线 / 行墨迹、快速打开输入条 / 浮层 / 选中条（含空候选）、结果列表、大纲、预览代码块、主 / 额外光标、状态栏、五套主题。**边界**：合成帧 + `draw_frame`，不是窗口合成或人眼验收；不做 golden glyph 逐像素比对 |
 
 ### 阶段一三条硬指标的实测
 
@@ -540,6 +545,7 @@ R3 的实测（保留作对照）：8 MiB 首屏布局 128 µs、1 GiB 150 µs �
 | [research/phase-5/RESULTS-multicursor.md](research/phase-5/RESULTS-multicursor.md) | **阶段五批次 2 成果** — 多光标 / 列选择：主光标 + `extras` 模型、排序/去重/合并、`Ctrl+Alt+↑↓` / `Ctrl+D` / `Ctrl+Shift+L`、`Alt+拖动` 列选择、多光标编辑一个撤销单元、绘制与状态栏。含 15 条 editor 测试、2 条 caret 测试、1 条键位测试、1 条 conformance 测试与如实边界 |
 | [research/phase-5/RESULTS-wrap-fold.md](research/phase-5/RESULTS-wrap-fold.md) | **阶段五批次 3 成果** — 软换行 × 折叠合成：`compose_visible_rows` 把折叠可见行按 `layout_line` 展开成可见段表；`caret_page_now` 上下移动、`hit_folded_wrap` 鼠标命中都读同一张表。含 2 条 visual 测试、2 条 app 测试、1 条 conformance 测试；滚动/跟随由批次 4 接续 |
 | [research/phase-5/RESULTS-scroll-fold.md](research/phase-5/RESULTS-scroll-fold.md) | **阶段五批次 4 成果** — 滚动 / refollow 合成：`ScrollRequest::ToPosition` + `translate_scroll_composed` 把滚轮/Page 步长按可见段表算；`composed_follow_target` 让 refollow 用同一张表决定顶行/顶段。含 1 条 scroll 测试、扩展 app/conformance 与「正文绘制仍连续」的如实边界 |
+| [research/phase-5/RESULTS-ui-pixels.md](research/phase-5/RESULTS-ui-pixels.md) | **阶段五批次 5 成果** — 自绘 UI 像素验收：`CreateDIBSection` + `draw_frame` 在内存 DIB 里真画一帧，读 BGRA 断言 10 组组件颜色/墨迹；抓到并修复「行号槽盖住标签栏 / 快速打开 / 全窗预览」的真 bug。含边界（合成帧、非 golden、非窗口合成） |
 | [SPEC.md](SPEC.md) | **需求与设计说明书** — 需求、架构、数据模型、性能设计、实施计划（§11 / §13 已按阶段二–五实测修订，修订处标了「修订」） |
 | [CHANGELOG.md](CHANGELOG.md) | **变更记录** — R0–R9 / P0–P9 与阶段四、阶段五各批的完整变更，含「现在能干什么 / 不能干什么」一览 |
 | [GUI-DEV-MODE.md](research/gui-mode/GUI-DEV-MODE.md) | **GUI 开发模式调查报告** — 选型结论、本机启动实测、待验项、开工建议 |
@@ -704,7 +710,7 @@ NTFS 不会自动把 `SetEndOfFile` 的结果标成稀疏，必须先打 `FSCTL_
 | 二 | 编辑与高亮：修改缓冲 + 撤销 + 保存 + 三层搜索 | 3–4 周 |
 | 三（上） | **已完成**：开工包 + 多文档模型 + 文件树/快速打开 + 项目搜索 + Markdown 自绘预览 | 5–7 周 |
 | 四 | **已完成**：编辑体验（软换行 / 实时重载 / IME / 换编码）+ 可编程接口（`--diff` / 全量替换预览 / 行区间读写 / 选区管道）+ T3 修复 | 3–4 周 |
-| 五 | **进行中**：批次 1（正则搜索 + 捕获组）、批次 2（多光标 / 列选择）、批次 3（软换行 × 折叠光标/命中）与批次 4（滚动 / refollow 合成）已完成；候选：主题导入、像素验收、正文绘制的折叠视觉 | — |
+| 五 | **进行中**：批次 1（正则搜索 + 捕获组）、批次 2（多光标 / 列选择）、批次 3（软换行 × 折叠光标/命中）、批次 4（滚动 / refollow 合成）与批次 5（自绘 UI 像素验收）已完成；候选：主题导入、正文绘制的折叠视觉 | — |
 
 详见 [SPEC.md](SPEC.md#11-分阶段交付) 与 **阶段三计划**
 [research/phase-3/PLAN.md](research/phase-3/PLAN.md)（含已拍板决策、批次分解、

@@ -1,0 +1,651 @@
+//! **阶段五批次 5**：自绘 UI 的**像素验收**。
+//!
+//! # 为什么是「真画一遍、再读像素」
+//!
+//! 本开发会话没有屏幕。批次 1.2–4.3 的视觉验收全部停在 `PDC_DEBUG_*` 的
+//! **数据层**：`tabs: drawn=2` 证明「绘制层收到了几个标签」，但不证明
+//! 「那 2 个标签真的在客户区里留下了 2 块底色和墨迹」。两者之间那一步
+//! —— `draw_frame` 把 `Frame` 变成像素 —— 一直没有断言。
+//!
+//! 本模块把 `draw_frame` 画进一个 **32 位 DIB section**（`CreateDIBSection`），
+//! 然后直接读 BGRA 内存。于是不需要窗口、不需要截图工具，也不需要人眼：
+//! `cargo test` 就能断言「这块矩形是主题的 `tabbar_bg`」「这一行里有字」。
+//!
+//! # 口径（这里不做什么）
+//!
+//! - **不是 golden image**：字形随字体版本 / ClearType 变化，逐像素比对会变成
+//!   「换台机器就红」。这里断言的是**颜色块**与**墨迹是否存在**，不是字形。
+//! - **不是窗口合成**：DIB 里没有 DWM、没有遮挡、没有多显示器 DPI。它证明的是
+//!   `draw_frame` 这一层的像素，`app::paint` 把数据交给它的那一步仍由
+//!   `PDC_DEBUG_*` 与 `FrameStats` 守着。
+//! - **数据用合成帧**：标签 / 树 / 浮层 / 结果 / 大纲 / 预览的 `Frame` 在这里
+//!   直接构造，走的是生产绘制函数，但不经过真实的 `AppState` 收集。
+//!
+//! 这三条边界写进 README 的「不能干什么」，避免把「像素断言」说成「人眼验收」。
+
+use std::ffi::c_void;
+use std::mem::size_of;
+
+use windows::Win32::Graphics::Gdi::{
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, SelectObject, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
+};
+
+use crate::theme::Theme;
+
+use super::{draw_frame, Frame, FrameStats, PreviewRow, PreviewSegment, TabStrip, TreePanel};
+use projectdocs_text::RenderedRow;
+
+/// 一块可以读像素的内存画布。
+struct Canvas {
+    hdc: HDC,
+    bitmap: HBITMAP,
+    old: HGDIOBJ,
+    bits: *mut u8,
+    width: usize,
+    height: usize,
+}
+
+impl Canvas {
+    fn new(width: i32, height: i32) -> Self {
+        assert!(width > 0 && height > 0, "画布尺寸必须为正");
+        let hdc = unsafe { CreateCompatibleDC(None) };
+        assert!(!hdc.0.is_null(), "CreateCompatibleDC 失败");
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                // 负高度 = 自上而下，内存行序与客户区坐标同向。
+                biHeight: -height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            bmiColors: [Default::default()],
+        };
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let bitmap = unsafe {
+            CreateDIBSection(Some(hdc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+                .expect("CreateDIBSection 失败")
+        };
+        assert!(!bits.is_null(), "DIB section 没有给出像素指针");
+        let old = unsafe { SelectObject(hdc, HGDIOBJ(bitmap.0)) };
+        Self {
+            hdc,
+            bitmap,
+            old,
+            bits: bits.cast::<u8>(),
+            width: width as usize,
+            height: height as usize,
+        }
+    }
+
+    /// 取一个像素，返回 `0x00RRGGBB`（**不是** GDI 的 `COLORREF` `0x00BBGGRR`）。
+    fn at(&self, x: i32, y: i32) -> u32 {
+        assert!(
+            x >= 0 && y >= 0 && (x as usize) < self.width && (y as usize) < self.height,
+            "({x}, {y}) 越出 {}×{} 画布",
+            self.width,
+            self.height
+        );
+        let i = (y as usize * self.width + x as usize) * 4;
+        // SAFETY: DIB section 的缓冲区是 width × height × 4 字节，i 已按边界检查。
+        unsafe {
+            let p = self.bits.add(i);
+            let b = *p as u32;
+            let g = *p.add(1) as u32;
+            let r = *p.add(2) as u32;
+            (r << 16) | (g << 8) | b
+        }
+    }
+}
+
+impl Drop for Canvas {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.hdc, self.old);
+            let _ = DeleteObject(HGDIOBJ(self.bitmap.0));
+            let _ = DeleteDC(self.hdc);
+        }
+    }
+}
+
+/// `COLORREF`（`0x00BBGGRR`）→ 画布像素（`0x00RRGGBB`）。
+fn rgb(colour: u32) -> u32 {
+    ((colour & 0xFF) << 16) | (colour & 0x00FF_00) | ((colour >> 16) & 0xFF)
+}
+
+fn to_wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().collect()
+}
+
+fn blank<'a>(theme: &'a Theme, status: &'a [u16], rows: &'a [RenderedRow]) -> Frame<'a> {
+    Frame {
+        status,
+        rows,
+        top_line: 0,
+        message: None,
+        caret_col: 0,
+        caret_row: 0,
+        dirty: crate::dirty::DirtyRegion::whole(),
+        prompt: None,
+        selection_rows: &[],
+        caret_rect: None,
+        extra_caret_rects: &[],
+        colours: &[],
+        theme,
+        tabs: None,
+        tree: None,
+        left_edge: 0,
+        quick: None,
+        results: None,
+        outline: None,
+        preview: None,
+    }
+}
+
+fn render(frame: &Frame<'_>, width: i32, height: i32) -> (Canvas, FrameStats) {
+    let canvas = Canvas::new(width, height);
+    let stats = draw_frame(canvas.hdc, width, height, 1.0, frame).expect("draw_frame 失败");
+    // GDI 会批处理绘制；读像素前必须 flush。
+    unsafe {
+        let _ = GdiFlush();
+    }
+    (canvas, stats)
+}
+
+/// `rect`（左闭右开）里与 `background` 不同的像素数 —— 「这里有没有墨迹」。
+fn ink(canvas: &Canvas, rect: (i32, i32, i32, i32), background: u32) -> usize {
+    let (left, top, right, bottom) = rect;
+    let mut n = 0;
+    for y in top..bottom {
+        for x in left..right {
+            if canvas.at(x, y) != background {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+fn row(text: &str) -> RenderedRow {
+    let mut rendered = projectdocs_text::RenderedLine::default();
+    projectdocs_text::layout_line(text.as_bytes(), 0, 400, &mut rendered);
+    RenderedRow {
+        line_no: 0,
+        line: rendered,
+        seg: projectdocs_text::WrapSegment {
+            start: 0,
+            end: text.len() as u32,
+        },
+        seg_index: 0,
+        start_col: 0,
+        offset: 0,
+    }
+}
+
+// ── 1. 标签栏 ────────────────────────────────────────────────────────────
+
+#[test]
+fn tab_bar_pixels_show_the_bar_active_tab_dirty_mark_and_title_ink() {
+    let theme = Theme::ALL[0];
+    let status = to_wide("ok");
+    let rows = vec![];
+    let layout = crate::tabbar::layout(
+        &[String::new(), String::new()],
+        640,
+        1.0,
+        None,
+    );
+    let strip = TabStrip {
+        layout: layout.clone(),
+        titles: vec![to_wide("a.txt"), to_wide("b.txt")],
+        active: Some(0),
+        dirty: vec![true, false],
+    };
+    let mut frame = blank(&theme, &status, &rows);
+    frame.tabs = Some(&strip);
+    let (canvas, stats) = render(&frame, 640, 240);
+
+    assert_eq!(stats.tabs_drawn, 2, "两个标签都要真的画出来");
+    let bar = layout.bar.expect("标签栏必须有整条矩形");
+    let tabbar = rgb(theme.ui.tabbar_bg);
+    let active = rgb(theme.ui.tab_active_bg);
+    assert_eq!(
+        canvas.at(bar.right - 3, bar.top + 3),
+        tabbar,
+        "标签栏右侧空带必须是 tabbar_bg"
+    );
+    let a = layout.slots[0];
+    let b = layout.slots[1];
+    assert_eq!(
+        canvas.at(a.left + 2, a.top + 3),
+        active,
+        "活动标签的底必须是 tab_active_bg"
+    );
+    assert_eq!(
+        canvas.at(b.left + 2, b.top + 3),
+        tabbar,
+        "非活动标签的底必须是 tabbar_bg"
+    );
+    assert!(
+        ink(&canvas, (a.left + 7, a.top + 3, a.left + 17, a.bottom - 3), active) > 2,
+        "脏标记 ● 必须在活动标签左侧那一格里留下墨迹"
+    );
+    assert!(
+        ink(&canvas, (b.left + 18, b.top + 2, b.right - 4, b.bottom - 2), tabbar) > 5,
+        "非活动标签的文件名必须在标签矩形里留下墨迹"
+    );
+}
+
+// ── 2. 文件树 ────────────────────────────────────────────────────────────
+
+#[test]
+fn tree_panel_pixels_show_background_edge_and_row_ink() {
+    let theme = Theme::ALL[0];
+    let status = to_wide("ok");
+    let rows = vec![];
+    let tree_rows = vec![
+        crate::filetree::TreeRow {
+            name: "src".into(),
+            depth: 0,
+            is_dir: true,
+            expanded: true,
+            node: Some(1),
+            path: "src".into(),
+            error: None,
+        },
+        crate::filetree::TreeRow {
+            name: "main.rs".into(),
+            depth: 1,
+            is_dir: false,
+            expanded: false,
+            node: None,
+            path: "src/main.rs".into(),
+            error: None,
+        },
+    ];
+    let tree_layout = crate::filetree::layout(&tree_rows, 300, 34, 24, 220, 0, 20);
+    let panel = TreePanel {
+        layout: tree_layout.clone(),
+        names: vec![to_wide("src"), to_wide("main.rs")],
+        depths: vec![0, 1],
+        is_dir: vec![true, false],
+        expanded: vec![true, false],
+        errors: vec![None, None],
+    };
+    let mut frame = blank(&theme, &status, &rows);
+    frame.tree = Some(&panel);
+    frame.left_edge = tree_layout.right_edge();
+    let (canvas, stats) = render(&frame, 800, 300);
+
+    assert_eq!(stats.tree_rows_drawn, 2);
+    assert_eq!(stats.tree_panel_width, 220);
+    let area = tree_layout.panel.expect("侧边栏必须有整块矩形");
+    let tree_bg = rgb(theme.ui.tree_bg);
+    assert_eq!(
+        canvas.at(area.right - 10, area.top + 100),
+        tree_bg,
+        "树面板的空白处必须是 tree_bg"
+    );
+    assert_eq!(
+        canvas.at(area.right - 1, area.top + 100),
+        rgb(theme.ui.current_line_edge),
+        "树右缘必须有 1 px 分隔线"
+    );
+    assert!(
+        ink(&canvas, (0, area.top + 30, 210, area.top + 44), tree_bg) > 5,
+        "第一行必须真的留下字/箭头墨迹"
+    );
+    assert_eq!(
+        canvas.at(400, 100),
+        rgb(theme.ui.bg),
+        "树右侧必须回到正文背景，不能把树底色画出去"
+    );
+}
+
+// ── 3. 快速打开浮层 ──────────────────────────────────────────────────────
+
+#[test]
+fn quick_panel_pixels_show_input_popup_selection_and_candidate_ink() {
+    let theme = Theme::ALL[0];
+    let status = to_wide("ok");
+    let rows = vec![];
+    let layout = crate::quickopen::layout(0, 640, 400, 1.0, 28, 20, 3, 0);
+    let panel = super::QuickPanel {
+        layout: layout.clone(),
+        prompt: to_wide("> read"),
+        rows: vec![to_wide("README.md"), to_wide("src/read.rs"), to_wide("docs/read.md")],
+        selected: Some(1),
+        is_dir: vec![false, false, false],
+        is_recent: false,
+    };
+    let mut frame = blank(&theme, &status, &rows);
+    frame.quick = Some(&panel);
+    let (canvas, stats) = render(&frame, 640, 400);
+
+    assert_eq!(stats.quick_rows_drawn, 3);
+    assert_eq!(
+        canvas.at(layout.input.left + 3, layout.input.top + 3),
+        rgb(theme.ui.prompt_bg),
+        "输入条底必须是 prompt_bg"
+    );
+    assert_eq!(
+        canvas.at(layout.input.left + 3, layout.input.bottom - 1),
+        rgb(theme.ui.prompt_edge),
+        "输入条底部必须有强调线"
+    );
+    let popup = layout.popup;
+    assert_eq!(
+        canvas.at(popup.right - 4, popup.top + 4),
+        rgb(theme.ui.tab_active_bg),
+        "候选浮层底必须是 quick_bg（= tab_active_bg）"
+    );
+    let selected = layout.rows[1];
+    assert_eq!(
+        canvas.at(selected.right - 5, selected.top + 2),
+        rgb(theme.ui.selection_bg),
+        "选中候选的底必须是 selection_bg"
+    );
+    let idle = layout.rows[0];
+    assert_eq!(
+        canvas.at(idle.right - 5, idle.top + 2),
+        rgb(theme.ui.tab_active_bg),
+        "非选中候选的底必须回到浮层底色"
+    );
+    assert!(
+        ink(
+            &canvas,
+            (selected.left + 6, selected.top + 2, selected.right - 6, selected.bottom - 2),
+            rgb(theme.ui.selection_bg)
+        ) > 5,
+        "选中候选必须真的画出文字"
+    );
+}
+
+#[test]
+fn quick_input_stays_visible_when_there_are_no_candidates() {
+    let theme = Theme::ALL[0];
+    let status = to_wide("ok");
+    let rows = vec![row("body")];
+    let layout = crate::quickopen::layout(0, 640, 400, 1.0, 28, 20, 0, 0);
+    let panel = super::QuickPanel {
+        layout: layout.clone(),
+        prompt: to_wide("> none"),
+        rows: vec![],
+        selected: None,
+        is_dir: vec![],
+        is_recent: false,
+    };
+    let mut frame = blank(&theme, &status, &rows);
+    frame.quick = Some(&panel);
+    let (canvas, stats) = render(&frame, 640, 400);
+
+    assert_eq!(
+        canvas.at(layout.input.left + 3, layout.input.top + 3),
+        rgb(theme.ui.prompt_bg),
+        "没有候选时输入条的底也不能被行号槽刷掉"
+    );
+    assert_eq!(
+        stats.text_rows, 0,
+        "输入条占着的那几行正文必须被盖住，不能从输入条底下画上来"
+    );
+}
+
+// ── 4. 搜索结果列表 ──────────────────────────────────────────────────────
+
+#[test]
+fn results_panel_pixels_show_background_selection_and_result_ink() {
+    let theme = Theme::ALL[0];
+    let status = to_wide("ok");
+    let rows = vec![];
+    let layout = crate::results::layout(400, 34, 24, 300, 5, 0, 20, 20);
+    let panel = super::ResultsPanel {
+        layout: layout.clone(),
+        title: to_wide("项目搜索：fn（5 处）"),
+        rows: vec![
+            to_wide("src/a.rs:1: fn main"),
+            to_wide("src/b.rs:2: fn helper"),
+            to_wide("src/c.rs:3: fn test"),
+            to_wide("src/d.rs:4: fn run"),
+            to_wide("src/e.rs:5: fn end"),
+        ],
+        hits: vec![Some((0, 2)), None, None, None, None],
+        selected: Some(1),
+        footer: Some(to_wide("完成")),
+        state: crate::results::State::Done,
+    };
+    let mut frame = blank(&theme, &status, &rows);
+    frame.results = Some(&panel);
+    frame.left_edge = 300;
+    let (canvas, stats) = render(&frame, 800, 400);
+
+    assert_eq!(stats.results_rows_drawn, 5);
+    let area = layout.panel.expect("结果列表必须有整块矩形");
+    let tree_bg = rgb(theme.ui.tree_bg);
+    assert_eq!(
+        canvas.at(area.right - 10, area.top + 200),
+        tree_bg,
+        "结果列表空白处必须是 tree_bg"
+    );
+    assert_eq!(
+        canvas.at(area.right - 1, area.top + 200),
+        rgb(theme.ui.current_line_edge),
+        "结果列表右缘必须有分隔线"
+    );
+    let selected = layout.rows[1];
+    assert_eq!(
+        canvas.at(selected.right - 5, selected.top + 2),
+        rgb(theme.ui.selection_bg),
+        "选中结果的底必须是 selection_bg"
+    );
+    assert!(
+        ink(
+            &canvas,
+            (selected.left + 6, selected.top + 2, selected.right - 6, selected.bottom - 2),
+            rgb(theme.ui.selection_bg)
+        ) > 5,
+        "选中结果必须真的画出文字"
+    );
+    assert_eq!(
+        canvas.at(400, 200),
+        rgb(theme.ui.bg),
+        "结果列表右侧必须回到正文背景"
+    );
+}
+
+// ── 5. 大纲侧栏 ──────────────────────────────────────────────────────────
+
+#[test]
+fn outline_panel_pixels_show_header_rows_and_text_ink() {
+    let theme = Theme::ALL[0];
+    let status = to_wide("ok");
+    let rows = vec![];
+    let layout = crate::outline::layout(400, 34, 24, 260, 2, 0, 20);
+    let panel = super::OutlinePanel {
+        layout: layout.clone(),
+        title: to_wide("大纲：README.md"),
+        rows: vec![to_wide("阶段五"), to_wide("像素验收")],
+        depths: vec![0, 1],
+        heads: vec![None, None],
+        empty: false,
+    };
+    let mut frame = blank(&theme, &status, &rows);
+    frame.outline = Some(&panel);
+    frame.left_edge = 260;
+    let (canvas, stats) = render(&frame, 800, 400);
+
+    assert_eq!(stats.outline_rows_drawn, 2);
+    let area = layout.panel.expect("大纲必须有整块矩形");
+    assert_eq!(
+        canvas.at(area.left + 200, area.top + 5),
+        rgb(theme.ui.gutter_bg),
+        "大纲顶栏底必须是 gutter_bg"
+    );
+    let first = layout.rows[0];
+    let tree_bg = rgb(theme.ui.tree_bg);
+    assert_eq!(
+        canvas.at(first.right - 10, first.top + 3),
+        tree_bg,
+        "大纲行空白处必须是 tree_bg"
+    );
+    assert!(
+        ink(&canvas, (first.left, first.top, first.right - 2, first.bottom), tree_bg) > 5,
+        "大纲行必须真的画出文字"
+    );
+    assert_eq!(
+        canvas.at(area.right - 1, area.top + 200),
+        rgb(theme.ui.current_line_edge),
+        "大纲右缘必须有分隔线"
+    );
+}
+
+// ── 6. Markdown 预览 ─────────────────────────────────────────────────────
+
+#[test]
+fn preview_panel_pixels_show_header_code_background_and_content_ink() {
+    let theme = Theme::ALL[0];
+    let status = to_wide("ok");
+    let rows = vec![];
+    let layout = crate::preview::layout(800, 400, 34, 0, 24, 1.0);
+    let code = PreviewRow {
+        kind: super::PreviewRowKind::Code,
+        height: 20,
+        baseline: 15,
+        code_bg: true,
+        segments: vec![PreviewSegment {
+            units: to_wide("fn main()"),
+            colour: theme.ui.fg,
+            style: projectdocs_highlight::Style::Default,
+        }],
+        ..PreviewRow::default()
+    };
+    let body = PreviewRow {
+        kind: super::PreviewRowKind::Body,
+        height: 20,
+        baseline: 15,
+        segments: vec![PreviewSegment {
+            units: to_wide("hello preview"),
+            colour: theme.ui.fg,
+            style: projectdocs_highlight::Style::Default,
+        }],
+        ..PreviewRow::default()
+    };
+    let panel = super::PreviewPanel {
+        panel: layout.panel,
+        title: to_wide("预览：README.md"),
+        header_height: layout.header_height,
+        rows: vec![code, body],
+        first_row: 0,
+        scroll: 0,
+        total_rows: Some(2),
+        empty_reason: None,
+    };
+    let mut frame = blank(&theme, &status, &rows);
+    frame.preview = Some(&panel);
+    let (canvas, stats) = render(&frame, 800, 400);
+
+    assert_eq!(stats.preview_rows_drawn, 2);
+    let area = layout.panel.expect("预览必须有整块矩形");
+    assert_eq!(
+        canvas.at(area.right - 50, area.top + 5),
+        rgb(theme.ui.gutter_bg),
+        "预览顶栏底必须是 gutter_bg"
+    );
+    assert_eq!(
+        canvas.at(area.left, area.top + 200),
+        rgb(theme.ui.current_line_edge),
+        "预览左缘必须有分隔线"
+    );
+    let code_bg = rgb(theme.ui.gutter_bg);
+    assert_eq!(
+        canvas.at(area.left + 20, area.top + layout.header_height + 2),
+        code_bg,
+        "代码块的底框必须是 gutter_bg"
+    );
+    assert!(
+        ink(
+            &canvas,
+            (
+                area.left + 10,
+                area.top + layout.header_height,
+                area.right - 10,
+                area.top + layout.header_height + 20
+            ),
+            code_bg
+        ) > 5,
+        "代码块必须真的画出文字"
+    );
+}
+
+// ── 7. 光标与多光标 ──────────────────────────────────────────────────────
+
+#[test]
+fn carets_paint_exact_theme_colour_for_main_and_extra_cursors() {
+    let theme = Theme::ALL[0];
+    let status = to_wide("ok");
+    let rows = vec![row("hello")];
+    let extra = [(100, 10, 2, 18), (200, 40, 2, 18)];
+    let mut frame = blank(&theme, &status, &rows);
+    frame.caret_rect = Some((50, 10, 2, 18));
+    frame.extra_caret_rects = &extra;
+    let (canvas, _) = render(&frame, 400, 200);
+
+    let caret = rgb(theme.ui.caret_fg);
+    assert_eq!(canvas.at(50, 15), caret, "主光标必须在自己的矩形里");
+    assert_eq!(canvas.at(100, 15), caret, "额外光标 1 必须在自己的矩形里");
+    assert_eq!(canvas.at(200, 45), caret, "额外光标 2 必须在自己的矩形里");
+    assert_eq!(
+        canvas.at(300, 100),
+        rgb(theme.ui.bg),
+        "光标之外的正文必须还是 bg"
+    );
+}
+
+// ── 8. 状态栏 ────────────────────────────────────────────────────────────
+
+#[test]
+fn status_bar_pixels_show_background_and_text_ink() {
+    let theme = Theme::ALL[0];
+    let status = to_wide("README.md — 1,024 字节 · UTF-8 · LF · [完整]");
+    let rows = vec![];
+    let frame = blank(&theme, &status, &rows);
+    let (canvas, stats) = render(&frame, 640, 240);
+
+    let status_bg = rgb(theme.ui.status_bg);
+    assert_eq!(
+        canvas.at(630, 230),
+        status_bg,
+        "状态栏底必须是 status_bg"
+    );
+    assert!(stats.status_units > 0);
+    assert!(
+        ink(
+            &canvas,
+            (10, 240 - 34 + 4, 600, 240 - 4),
+            status_bg
+        ) > 5,
+        "状态栏文字必须真的留下墨迹"
+    );
+}
+
+// ── 9. 五套主题 ──────────────────────────────────────────────────────────
+
+#[test]
+fn every_theme_paints_its_own_body_and_status_background() {
+    for theme in Theme::ALL {
+        let frame = blank(&theme, &[], &[]);
+        let (canvas, _) = render(&frame, 200, 120);
+        assert_eq!(
+            canvas.at(150, 60),
+            rgb(theme.ui.bg),
+            "正文底必须是这一套主题的 ui.bg"
+        );
+        assert_eq!(
+            canvas.at(150, 110),
+            rgb(theme.ui.status_bg),
+            "状态栏底必须是这一套主题的 ui.status_bg"
+        );
+    }
+}
