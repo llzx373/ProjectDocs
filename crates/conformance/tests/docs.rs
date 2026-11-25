@@ -365,6 +365,46 @@ fn the_five_themes_are_admitted_everywhere() {
     }
 }
 
+/// FR-2.3 多光标**已实现**：代码、README、SPEC 三处对拍。
+#[test]
+fn multi_cursor_is_documented_as_implemented() {
+    let editor = read("crates/shell/src/editor.rs");
+    assert!(
+        editor.contains("pub extras: Vec<Caret>"),
+        "Editor 必须有额外的光标集 `pub extras: Vec<Caret>`"
+    );
+    assert!(
+        editor.contains("pub fn normalize_cursors"),
+        "Editor 必须有 `normalize_cursors`（排序 / 去重 / 合并重叠选区）"
+    );
+
+    let readme = read("README.md");
+    let line = readme
+        .lines()
+        .find(|l| {
+            l.starts_with('|') && l.contains("多光标") && l.contains("FR-2.3")
+        })
+        .expect("README 能力表里必须有一行多光标（FR-2.3）");
+    assert!(
+        line.contains("已实现"),
+        "README 的多光标行必须标「已实现」：{line}"
+    );
+    assert!(
+        !line.contains("❌"),
+        "README 的多光标行不能再标 ❌：{line}"
+    );
+
+    let spec = read("SPEC.md");
+    let row = spec
+        .lines()
+        .find(|l| l.starts_with("| FR-2.3"))
+        .expect("SPEC §2.2 必须有 FR-2.3 一行");
+    assert!(
+        row.contains("已实现"),
+        "SPEC 的 FR-2.3 行必须写明已实现：{row}"
+    );
+}
+
 /// FR-3.3 正则搜索**已实现**：引擎、`Pattern` 开关、README 与 SPEC 必须说同一件事。
 #[test]
 fn regex_search_is_documented_as_implemented() {

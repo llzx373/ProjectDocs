@@ -569,6 +569,308 @@ fn outdent_is_one_undo_unit_even_though_it_deletes_four_bytes() {
     assert_eq!(f.text(), "    x\n", "一次撤销必须整级回来");
 }
 
+// ── 多光标（FR-2.3）──────────────────────────────────────────────────────
+
+#[test]
+fn multi_cursor_insert_applies_to_every_caret_in_one_undo_unit() {
+    let mut f = Fixture::new("multi-insert", b"abc\ndef\n");
+    let mut ed = editor_at(false, 0);
+    ed.set_carets(Caret::at(0), vec![Caret::at(4)]);
+    assert_eq!(ed.cursor_count(), 2);
+
+    let out = ed.insert(&mut f.doc, b"X");
+    assert!(
+        matches!(out, EditOutcome::Replaced { inserted: 2, deleted: 0, .. }),
+        "{out:?}"
+    );
+    assert_eq!(f.text(), "Xabc\nXdef\n");
+    assert_eq!(ed.cursor_count(), 2);
+    assert_eq!(ed.caret.head, 1);
+    assert_eq!(ed.extras[0].head, 5);
+
+    ed.undo(&mut f.doc);
+    assert_eq!(f.text(), "abc\ndef\n", "一次 Ctrl+Z 回到全部替换前");
+    assert_eq!(ed.cursor_count(), 1, "撤销收起多光标");
+}
+
+#[test]
+fn multi_cursor_backspace_shifts_higher_carets_by_lower_deletions() {
+    let mut f = Fixture::new("multi-backspace", b"abcdef");
+    let mut ed = editor_at(false, 2);
+    ed.set_carets(Caret::at(2), vec![Caret::at(4)]);
+
+    ed.backspace(&mut f.doc);
+    assert_eq!(f.text(), "acef");
+    let mut heads: Vec<u64> = ed.all_carets().iter().map(|c| c.head).collect();
+    heads.sort_unstable();
+    assert_eq!(heads, vec![1, 2], "低位删除让高位光标整体左移");
+
+    ed.undo(&mut f.doc);
+    assert_eq!(f.text(), "abcdef");
+}
+
+#[test]
+fn overlapping_selections_merge_and_delete_only_once() {
+    let mut f = Fixture::new("multi-merge", b"abcdef");
+    let mut ed = editor_at(false, 0);
+    ed.set_carets(
+        Caret {
+            anchor: 1,
+            head: 4,
+            goal: None,
+        },
+        vec![Caret {
+            anchor: 3,
+            head: 5,
+            goal: None,
+        }],
+    );
+    ed.normalize_cursors();
+    assert_eq!(ed.cursor_count(), 1, "重叠选区先合并");
+
+    ed.delete_forward(&mut f.doc);
+    assert_eq!(f.text(), "af");
+    assert_eq!(ed.caret.head, 1);
+}
+
+#[test]
+fn select_all_occurrences_selects_every_literal_hit_and_skip_removes_one() {
+    let mut f = Fixture::new("all-occ", b"foo foo foo\n");
+    let mut ed = editor_at(false, 1);
+    assert_eq!(ed.select_all_occurrences(&mut f.doc), 3);
+
+    let starts: Vec<u64> = ed.all_carets().iter().map(|c| c.start()).collect();
+    assert_eq!(starts, vec![0, 4, 8]);
+    assert!(ed.all_carets().iter().all(|c| c.end() - c.start() == 3));
+    assert_eq!(ed.caret.start(), 0, "主光标停在原光标所在的那一处");
+
+    assert!(ed.skip_next_occurrence(&mut f.doc));
+    assert_eq!(ed.cursor_count(), 2, "跳过一个匹配");
+}
+
+#[test]
+fn ctrl_d_selects_the_word_then_adds_the_next_occurrence() {
+    let mut f = Fixture::new("next-occ", b"foo foo foo\n");
+    let mut ed = editor_at(false, 1);
+
+    assert!(ed.add_next_occurrence(&mut f.doc));
+    assert_eq!(ed.cursor_count(), 1, "第一次只选中光标下的词");
+    assert_eq!(ed.caret.selection(), Some((0, 3)));
+
+    assert!(ed.add_next_occurrence(&mut f.doc));
+    assert_eq!(ed.cursor_count(), 2);
+    assert_eq!(ed.caret.start(), 4);
+
+    assert!(ed.add_next_occurrence(&mut f.doc));
+    assert_eq!(ed.cursor_count(), 3);
+    assert!(!ed.add_next_occurrence(&mut f.doc), "没有第四处了");
+}
+
+#[test]
+fn skip_next_occurrence_with_one_caret_moves_to_the_next_hit() {
+    let mut f = Fixture::new("skip-one", b"foo foo foo\n");
+    // 光标停在**词首**：跳过必须越过当前这一整处，落到 4。
+    let mut ed = editor_at(false, 0);
+    assert!(ed.skip_next_occurrence(&mut f.doc));
+    assert_eq!(ed.cursor_count(), 1);
+    assert_eq!(ed.caret.selection(), Some((4, 7)), "跳过当前这一处，落在下一处");
+}
+
+#[test]
+fn add_cursor_vertical_adds_same_column_and_stops_at_the_edge() {
+    let mut f = Fixture::new("vertical", b"abc\ndef\nghi\n");
+    let mut ed = editor_at(false, 1);
+
+    assert!(ed.add_cursor_vertical(&mut f.doc, true, &crate::caret::Page::Contiguous));
+    assert_eq!(ed.cursor_count(), 2);
+    assert_eq!(ed.caret.head, 5, "下一行同一列");
+
+    assert!(ed.add_cursor_vertical(&mut f.doc, true, &crate::caret::Page::Contiguous));
+    assert_eq!(ed.cursor_count(), 3);
+    assert_eq!(ed.caret.head, 9);
+
+    assert!(!ed.add_cursor_vertical(&mut f.doc, true, &crate::caret::Page::Contiguous));
+    assert_eq!(ed.cursor_count(), 3, "最后一行不能再往下加");
+    assert!(!ed.add_cursor_vertical(&mut f.doc, false, &crate::caret::Page::Contiguous));
+    assert_eq!(ed.cursor_count(), 3, "上一行已经有光标了");
+}
+
+#[test]
+fn block_selection_puts_one_caret_per_line_and_typing_is_one_undo_unit() {
+    let mut f = Fixture::new("block", b"aa\nbb\ncc\n");
+    let mut ed = editor_at(false, 0);
+    assert!(ed.set_block_selection(&mut f.doc, 0, 0, 2, 0));
+    assert_eq!(ed.cursor_count(), 3);
+    let ranges: Vec<(u64, u64)> = ed
+        .all_carets()
+        .iter()
+        .map(|c| (c.anchor, c.head))
+        .collect();
+    assert_eq!(ranges, vec![(0, 0), (3, 3), (6, 6)]);
+
+    ed.insert(&mut f.doc, b"X");
+    assert_eq!(f.text(), "Xaa\nXbb\nXcc\n");
+    ed.undo(&mut f.doc);
+    assert_eq!(f.text(), "aa\nbb\ncc\n", "一次撤销恢复三处");
+}
+
+#[test]
+fn block_selection_of_a_range_replaces_one_cell_per_line() {
+    let mut f = Fixture::new("block-range", b"aa\nbb\ncc\n");
+    let mut ed = editor_at(false, 0);
+    assert!(ed.set_block_selection(&mut f.doc, 0, 0, 2, 1));
+    let ranges: Vec<(u64, u64)> = ed
+        .all_carets()
+        .iter()
+        .map(|c| (c.anchor, c.head))
+        .collect();
+    assert_eq!(ranges, vec![(0, 1), (3, 4), (6, 7)]);
+    ed.insert(&mut f.doc, b"X");
+    assert_eq!(f.text(), "Xa\nXb\nXc\n");
+}
+
+#[test]
+fn selection_bytes_all_joins_multiple_selections_with_newline() {
+    let mut f = Fixture::new("all-bytes", b"abc\ndef\n");
+    let mut ed = editor_at(false, 0);
+    ed.set_carets(
+        Caret {
+            anchor: 0,
+            head: 1,
+            goal: None,
+        },
+        vec![Caret {
+            anchor: 4,
+            head: 5,
+            goal: None,
+        }],
+    );
+    assert_eq!(ed.selection_bytes_all(&mut f.doc), Some(b"a\nd".to_vec()));
+
+    // 主光标在后、额外光标在前：复制顺序仍按文档位置。
+    ed.set_carets(
+        Caret {
+            anchor: 4,
+            head: 5,
+            goal: None,
+        },
+        vec![Caret {
+            anchor: 0,
+            head: 1,
+            goal: None,
+        }],
+    );
+    assert_eq!(
+        ed.selection_bytes_all(&mut f.doc),
+        Some(b"a\nd".to_vec()),
+        "多选区复制按文档顺序，不按主光标顺序"
+    );
+
+    ed.set_carets(
+        Caret {
+            anchor: 0,
+            head: 1,
+            goal: None,
+        },
+        vec![],
+    );
+    assert_eq!(ed.selection_bytes_all(&mut f.doc), Some(b"a".to_vec()));
+}
+
+#[test]
+fn multi_cursor_edit_on_a_readonly_document_is_rejected_and_unchanged() {
+    let mut f = Fixture::readonly("multi-ro", b"abc\ndef\n");
+    let mut ed = editor_at(true, 0);
+    ed.set_carets(Caret::at(0), vec![Caret::at(4)]);
+    assert!(matches!(
+        ed.insert(&mut f.doc, b"X"),
+        EditOutcome::Rejected { .. }
+    ));
+    assert_eq!(f.text(), "abc\ndef\n");
+    assert!(matches!(
+        ed.backspace(&mut f.doc),
+        EditOutcome::Rejected { .. }
+    ));
+    assert_eq!(f.text(), "abc\ndef\n");
+}
+
+#[test]
+fn normalize_keeps_the_primary_near_its_old_head_and_merges_overlaps() {
+    let mut f = Fixture::new("normalize", b"abcdef");
+    let mut ed = editor_at(false, 4);
+    ed.extras = vec![
+        Caret {
+            anchor: 1,
+            head: 4,
+            goal: None,
+        },
+        Caret {
+            anchor: 3,
+            head: 5,
+            goal: None,
+        },
+        Caret::at(4),
+    ];
+    ed.normalize_cursors();
+    assert_eq!(ed.cursor_count(), 1);
+    assert_eq!(ed.caret.selection(), Some((1, 5)));
+    assert!(ed.caret.start() <= 4 && 4 <= ed.caret.end());
+    // 清掉额外光标只保留主光标。
+    ed.set_carets(Caret::at(4), vec![Caret::at(1)]);
+    assert!(ed.clear_extra_cursors());
+    assert_eq!(ed.cursor_count(), 1);
+    assert_eq!(ed.caret.head, 4);
+}
+
+#[test]
+fn moving_moves_every_caret() {
+    let mut f = Fixture::new("multi-move", b"abc\ndef\n");
+    let mut ed = editor_at(false, 1);
+    ed.set_carets(Caret::at(1), vec![Caret::at(5)]);
+    ed.move_to_in(
+        &mut f.doc,
+        Motion::CharRight,
+        Select::Move,
+        &grid(10),
+        &crate::caret::Page::Contiguous,
+    );
+    let mut heads: Vec<u64> = ed.all_carets().iter().map(|c| c.head).collect();
+    heads.sort_unstable();
+    assert_eq!(heads, vec![2, 6]);
+}
+
+#[test]
+fn outdent_applies_from_the_end_even_when_the_primary_is_on_a_later_line() {
+    let mut f = Fixture::new("multi-outdent-order", b"    a\n    b\n");
+    let mut ed = editor_at(false, 11);
+    // 主光标在后一行，额外光标在前一行 —— `edits` 的自然顺序是「后、前」。
+    ed.set_carets(Caret::at(11), vec![Caret::at(5)]);
+    ed.outdent(&mut f.doc, spaces());
+    assert_eq!(f.text(), "a\nb\n", "从后往前删，前一行不会把后一行顶歪");
+    let mut heads: Vec<u64> = ed.all_carets().iter().map(|c| c.head).collect();
+    heads.sort_unstable();
+    assert_eq!(heads, vec![1, 3]);
+}
+
+#[test]
+fn outdent_applies_to_every_cursor_line_in_one_undo_unit() {
+    let mut f = Fixture::new("multi-outdent", b"    a\n    b\n");
+    let mut ed = editor_at(false, 5);
+    ed.set_carets(Caret::at(5), vec![Caret::at(11)]);
+    let out = ed.outdent(&mut f.doc, spaces());
+    assert!(
+        matches!(out, EditOutcome::Replaced { deleted: 8, .. }),
+        "两行各剪 4 个空格：{out:?}"
+    );
+    assert_eq!(f.text(), "a\nb\n");
+    let mut heads: Vec<u64> = ed.all_carets().iter().map(|c| c.head).collect();
+    heads.sort_unstable();
+    assert_eq!(heads, vec![1, 3], "每行行尾的偏移都跟着左移");
+
+    ed.undo(&mut f.doc);
+    assert_eq!(f.text(), "    a\n    b\n", "一次撤销恢复两行缩进");
+}
+
 
 
 

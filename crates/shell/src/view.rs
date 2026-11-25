@@ -311,6 +311,9 @@ pub struct Frame<'a> {
     /// 这是「坐标换算只有一条链」在渲染侧的落点：`view` 一旦自己算，
     /// 就会有两个可能不一致的换算。
     pub caret_rect: Option<(i32, i32, i32, i32)>,
+    /// **FR-2.3**：额外光标的矩形（主光标之外）。坐标口径与 `caret_rect` 相同：
+    /// 相对正文区左上角，已含行号槽与内边距。绘制层只填充，不做换算。
+    pub extra_caret_rects: &'a [(i32, i32, i32, i32)],
     /// **P8**：每行的颜色区间（与 `rows` **一一对应**，长度不足时按「不着色」处理）。
     ///
     /// # 为什么是「与 rows 平行的切片」而不是塞进 `RenderedRow`
@@ -2069,6 +2072,21 @@ pub fn draw_frame(
                             top: cy_caret + 1,
                             right: (cx + cw.max(1)).min(w),
                             bottom: (cy_caret + ch.max(2) - 1).min(body_h),
+                        },
+                    );
+                }
+                // **FR-2.3**：额外光标。矩形已经由 `caret_pixel` 在同一条坐标链上
+                // 算好（含行号槽与内边距），这一层只填充。当前行竖线仍只画主光标
+                // 那一行 —— 多光标的主要视觉信号是「多条光标」，不是「多条行号边」。
+                for &(ex, ey, ew, eh) in frame.extra_caret_rects {
+                    let _ = fill(
+                        hdc,
+                        &res.caret,
+                        RECT {
+                            left: ex,
+                            top: ey + 1,
+                            right: (ex + ew.max(1)).min(w),
+                            bottom: (ey + eh.max(2) - 1).min(body_h),
                         },
                     );
                 }

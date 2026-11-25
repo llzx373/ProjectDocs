@@ -40,9 +40,20 @@
 //! 返回 [`EditOutcome::Rejected`] 并带上原因，让 `app.rs` 把原因写进状态栏。
 //! 「静默无效」是 P4b 明确禁止的行为（需求原文：「不能静默无效」）。
 
-use projectdocs_core::{CoalesceScope, Document};
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
+use projectdocs_core::{CoalesceScope, Document, Pattern, SearchOptions};
 
 use crate::caret::{Caret, Grid, Motion, Select, TextSource};
+
+/// 「选中所有匹配」允许的最大模式长度（选区 / 词）。超过它就放弃，不把整段
+/// 巨型选区当搜索模式。
+const MAX_OCCURRENCE_BYTES: u64 = 4096;
+/// 「选中所有匹配」最多生成多少个光标（1 万个已经远超可用性）。
+const MAX_CURSORS: usize = 10_000;
+/// 列选择最多跨多少行（Alt+拖动一般只在一屏内；这个上界防的是脚本化滥用）。
+const MAX_BLOCK_LINES: u64 = 10_000;
 
 /// 一次编辑的结果（`app.rs` 据此决定重绘哪些区域）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,7 +96,16 @@ pub struct Moved {
 /// 的所有权交给一个长期存在的结构体（那会让 `run.opened.doc` 的借用变得很别扭）。
 pub struct Editor {
     /// 当前光标（`anchor` / `head` / 保列目标）。
+    ///
+    /// **多光标（FR-2.3）**：它始终是「主光标」；额外光标在 [`Editor::extras`]。
+    /// 单光标时 `extras` 为空，所有既有行为逐字节不变。
     pub caret: Caret,
+    /// 额外光标（主光标之外）。不变量：已排序、互不重叠、不包含主光标。
+    ///
+    /// 为什么不是 `Vec<Caret>` 加一个 `primary: usize`：`caret` 字段被 `app.rs`
+    /// 的 30 多处直接读写（滚动、IME、状态栏、搜索快照），把它改成索引会让每一处
+    /// 都要先解引用一次。主光标留在原地、额外光标旁挂，旧调用点一行不用改。
+    pub extras: Vec<Caret>,
     /// 文档的换行风格（`\r\n` 还是 `\n`）。
     ///
     /// 从 `conformance.eol` 读出来，**在整个会话里不变**（检测只在打开时做一次）。
@@ -100,9 +120,97 @@ impl Editor {
     pub fn new(offset: u64, eol: &'static [u8], readonly: bool) -> Self {
         Self {
             caret: Caret::at(offset),
+            extras: Vec::new(),
             eol,
             readonly,
         }
+    }
+
+    /// 光标总数（主光标恒为 1）。
+    pub fn cursor_count(&self) -> usize {
+        1 + self.extras.len()
+    }
+
+    /// 主光标 + 额外光标（主光标在第一个）。
+    pub fn all_carets(&self) -> Vec<Caret> {
+        let mut out = Vec::with_capacity(1 + self.extras.len());
+        out.push(self.caret);
+        out.extend_from_slice(&self.extras);
+        out
+    }
+
+    /// 排序、去重、合并重叠选区，并让主光标保持在原来的 `head` 附近。
+    ///
+    /// 判据：
+    /// - 起点相同的完全相同的 Caret 去重；
+    /// - `next.start < last.end` 的两个**选区**合并成一个（否则一次编辑会删两遍）；
+    /// - 主光标 = 包含原 `head` 的那个合并结果，没有则取起点最近的一个。
+    pub fn normalize_cursors(&mut self) {
+        let old_head = self.caret.head;
+        let mut all = self.all_carets();
+        all.sort_by_key(|c| (c.start(), c.end(), c.head));
+        let mut merged: Vec<Caret> = Vec::with_capacity(all.len());
+        for c in all {
+            if let Some(last) = merged.last_mut() {
+                if c.start() < last.end() {
+                    let start = last.start().min(c.start());
+                    let end = last.end().max(c.end());
+                    *last = Caret {
+                        anchor: start,
+                        head: end,
+                        goal: None,
+                    };
+                    continue;
+                }
+                if c.start() == last.start() && c.end() == last.end() {
+                    continue;
+                }
+            }
+            merged.push(c);
+        }
+        let primary = merged
+            .iter()
+            .position(|c| c.start() <= old_head && old_head <= c.end())
+            .or_else(|| {
+                merged
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, c)| c.start().abs_diff(old_head))
+                    .map(|(i, _)| i)
+            })
+            .unwrap_or(0);
+        self.caret = merged[primary];
+        self.extras = merged
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| *i != primary)
+            .map(|(_, c)| c)
+            .collect();
+    }
+
+    /// 用一组光标替换当前光标集（会规范化；主光标是参数里的 `primary`）。
+    pub fn set_carets(&mut self, primary: Caret, extras: Vec<Caret>) {
+        self.caret = primary;
+        self.extras = extras;
+        self.normalize_cursors();
+    }
+
+    /// 把 `c` 设为新的主光标，旧主光标降为额外光标。
+    pub fn add_caret_as_primary(&mut self, c: Caret) {
+        let old = self.caret;
+        self.extras.push(old);
+        self.caret = c;
+        self.normalize_cursors();
+    }
+
+    /// 清掉额外光标（主光标不动）。返回之前有没有额外光标。
+    pub fn clear_extra_cursors(&mut self) -> bool {
+        if self.extras.is_empty() {
+            return false;
+        }
+        self.extras.clear();
+        self.normalize_cursors();
+        true
     }
 
     /// 光标位置（= `head`）。
@@ -148,15 +256,26 @@ impl Editor {
         grid: &Grid,
         page: &crate::caret::Page,
     ) -> Moved {
-        let before = self.caret;
+        let mut all = self.all_carets();
+        let mut moved = false;
         let mut src = DocSource::new(doc);
         // `PageUp/PageDown` 先展开成 N 次上下移动 —— 这样「翻页保列」与「连按 ↑↓
         // 保列」是同一段代码（`caret::motion_sequence` 的注释）。
         let seq = crate::caret::motion_sequence(motion, grid.page_rows);
-        for m in seq {
-            self.caret = crate::caret::move_caret(&mut src, self.caret, m, select, page);
+        for c in all.iter_mut() {
+            for m in &seq {
+                let next = crate::caret::move_caret(&mut src, *c, *m, select, page);
+                if next != *c {
+                    moved = true;
+                }
+                *c = next;
+            }
+            c.clamp(src.len());
         }
-        self.caret.clamp(src.len());
+        // 主光标保持在 `all[0]`；规范化会把落在同一位置的光标合并。
+        self.caret = all[0];
+        self.extras = all[1..].to_vec();
+        self.normalize_cursors();
         let line = src.line_of(self.caret.head);
         let doc = src.document_mut();
         // 光标移动之后**必然**断开撤销批次。
@@ -172,7 +291,7 @@ impl Editor {
             None => false,
         };
         Moved {
-            moved: self.caret != before,
+            moved,
             needs_scroll,
         }
     }
@@ -226,39 +345,84 @@ impl Editor {
                 reason: "只读文档：不能减少缩进（去掉 --readonly 重新打开）",
             };
         }
+        self.normalize_cursors();
+        let carets = self.all_carets();
         let mut src = DocSource::new(doc);
-        // 行号查不出来（没有索引、极早期状态）时什么都不做。见 `apply_edit` 的注释：
-        // 猜一个行首就是把缩进删进正文。
-        let Some(line) = src.line_of(self.caret.head) else {
-            return EditOutcome::Unchanged;
-        };
-        let Some(line_start) = src.line_start(line) else {
-            return EditOutcome::Unchanged;
-        };
-        // 只读行首那一窗字节（`row_at` 内部把 `want` 钳到 `ROW_READ`）。
-        let row = src.row_at(line);
+        // 每一行最多一个缩进编辑；同一行上的多个光标共用它。
+        let mut edits: Vec<(u64, u64, Vec<u8>)> = Vec::new();
+        // 每个光标自己那一行的 `(行首, 剪掉多少)`。
+        let mut own: Vec<Option<(u64, u64)>> = Vec::with_capacity(carets.len());
+        for c in &carets {
+            let Some(line) = src.line_of(c.head) else {
+                own.push(None);
+                continue;
+            };
+            let Some(line_start) = src.line_start(line) else {
+                own.push(None);
+                continue;
+            };
+            let row = src.row_at(line);
+            let Some(plan) =
+                crate::indent::body_shift_tab(*c, line_start, &row.text, style)
+            else {
+                own.push(None);
+                continue;
+            };
+            let cut = plan.end - plan.start;
+            own.push(Some((line_start, cut)));
+            if !edits.iter().any(|(s, _, _)| *s == plan.start) {
+                edits.push((plan.start, plan.end, plan.bytes.clone()));
+            }
+        }
         let doc = src.document_mut();
-        let Some(plan) = crate::indent::body_shift_tab(self.caret, line_start, &row.text, style)
-        else {
-            // 顶格行：没有可剪的缩进 —— 不是「被拒绝」，是没事可做。
+        if edits.is_empty() {
             return EditOutcome::Unchanged;
-        };
-        let deleted = plan.end - plan.start;
-        // 反缩进整段自成一个撤销单元（理由同 `indent`）。
+        }
+        // 必须按位置**从后往前**应用：主光标不一定在第一个，`all_carets` 的顺序
+        // 不是位置顺序（主光标 + 按位置排序的 extras）。
+        edits.sort_by_key(|(s, _, _)| *s);
         doc.break_undo_batch();
-        // 走 `replace` 而不是 `delete`：两者对纯删除等价，但 `replace` 的偏移语义
-        // 是「删除后的坐标系」，将来若把反缩进扩成「删一级、补回剩下的半级」，
-        // 这里不需要换调用。
-        if let Err(e) = doc.replace(plan.start, plan.end, &plan.bytes) {
-            return reject(&e);
+        let mut inserted = 0u64;
+        let mut deleted = 0u64;
+        for (s, e, bytes) in edits.iter().rev() {
+            if let Err(err) = doc.replace(*s, *e, bytes) {
+                return reject(&err);
+            }
+            inserted += bytes.len() as u64;
+            deleted += e - s;
         }
         doc.end_edit();
-        // 光标按 `indent::body_shift_tab` 算出的落点走（它已经处理了「在缩进里
-        // 就夹到新行首」这一支），选区随之收拢 —— 与 `Editor::backspace` 一致。
-        self.caret = Caret::at(plan.caret);
+        // 新光标：先按自己那一行左移一级（在缩进里则夹到新行首），再减去**更早
+        // 那些行**的缩进量。多光标反缩进与单光标一样收拢选区。
+        let earlier_cuts = |p: u64, own_start: Option<u64>| -> u64 {
+            edits
+                .iter()
+                .filter(|(s, e, _)| Some(*s) != own_start && *e <= p)
+                .map(|(s, e, _)| e - s)
+                .sum()
+        };
+        let mut new_carets = Vec::with_capacity(carets.len());
+        for (c, o) in carets.iter().zip(own.iter()) {
+            let mut np = c.head;
+            let mut own_start = None;
+            if let Some((s, cut)) = o {
+                own_start = Some(*s);
+                np = if c.head >= s + cut {
+                    c.head - cut
+                } else {
+                    *s
+                };
+            }
+            np = np.saturating_sub(earlier_cuts(c.head, own_start));
+            new_carets.push(Caret::at(np));
+        }
+        let primary = new_carets[0];
+        self.caret = primary;
+        self.extras = new_carets[1..].to_vec();
+        self.normalize_cursors();
         EditOutcome::Replaced {
-            start: plan.start,
-            inserted: plan.bytes.len() as u64,
+            start: primary.head,
+            inserted,
             deleted,
         }
     }
@@ -269,10 +433,12 @@ impl Editor {
         src.line_of(self.caret.head)
     }
 
-    /// 全选。
+    /// 全选（并清掉额外光标：`Ctrl+A` 的语义是「整个文档一处选区」）。
     pub fn select_all(&mut self, doc: &mut Document) -> Moved {
         let before = self.caret;
+        let had_extras = !self.extras.is_empty();
         let len = doc.len();
+        self.extras.clear();
         self.caret = Caret {
             anchor: 0,
             head: len,
@@ -280,7 +446,7 @@ impl Editor {
         };
         doc.break_undo_batch();
         Moved {
-            moved: self.caret != before,
+            moved: self.caret != before || had_extras,
             needs_scroll: false,
         }
     }
@@ -288,11 +454,9 @@ impl Editor {
     /// 在光标处插入一段字节（`WM_CHAR` 的字符、或 `Enter` 的换行）。
     ///
     /// 有选区时**先替换选区**（这是所有编辑器的行为：选中一段再打字 = 覆盖）。
+    /// 多光标时按**从后往前**逐处替换，全部记进**一个**事务 —— 一次按键是一整个
+    /// 撤销单元，而不是 N 个。
     pub fn insert(&mut self, doc: &mut Document, bytes: &[u8]) -> EditOutcome {
-        // 编辑路径需要「查光标在哪个字符边界」时用 `doc` 当数据源。不额外借一份
-        // `DocSource`：那个结构的价值是「把上层要的长度钳到一窗」，而插入/删除
-        // 只需要三个偏移（选区两端 + 光标），不读字节。
-        let _ = &doc;
         if bytes.is_empty() {
             return EditOutcome::Unchanged;
         }
@@ -301,93 +465,467 @@ impl Editor {
                 reason: "只读文档：不能编辑（去掉 --readonly 重新打开）",
             };
         }
-        let (start, end) = match self.caret.selection() {
-            Some((a, b)) => (a, b),
-            None => (self.caret.head, self.caret.head),
-        };
-        let deleted = end - start;
+        self.normalize_cursors();
+        let carets = self.all_carets();
+        let n = carets.len();
+        let mut edits: Vec<(usize, u64, u64)> = carets
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let (s, e) = c.selection().unwrap_or((c.head, c.head));
+                (i, s, e)
+            })
+            .collect();
         // `replace` 语义：先删选区再插新字节（无选区时等价于 insert）。
         // 撤销批次：**纯插入**用 `Typing`，**覆盖选区**用 `None`（那是一次
         // 「删除 + 插入」，不该与前后输入合并成一个单元）。
-        if deleted > 0 {
+        let any_selection = edits.iter().any(|(_, s, e)| s < e);
+        if any_selection {
             doc.break_undo_batch();
         } else {
             doc.coalesce_next(CoalesceScope::Typing);
         }
-        if let Err(e) = doc.replace(start, end, bytes) {
-            return reject(&e);
+        // 从后往前：高位编辑不会移动低位编辑的起点。
+        edits.sort_by(|a, b| b.1.cmp(&a.1));
+        let mut inserted = 0u64;
+        let mut deleted = 0u64;
+        for (_, s, e) in &edits {
+            if let Err(err) = doc.replace(*s, *e, bytes) {
+                return reject(&err);
+            }
+            inserted += bytes.len() as u64;
+            deleted += e - s;
         }
         doc.end_edit();
-        self.caret = Caret::at(start + bytes.len() as u64);
+        // 每处的新光标 = 自己那个起点的原地（低位不受高位编辑影响）。
+        let mut positions = vec![0u64; n];
+        for (i, s, _) in &edits {
+            positions[*i] = s + bytes.len() as u64;
+        }
+        self.caret = Caret::at(positions[0]);
+        self.extras = positions[1..].iter().map(|p| Caret::at(*p)).collect();
+        self.normalize_cursors();
+        let start = edits
+            .iter()
+            .find(|(i, _, _)| *i == 0)
+            .map(|(_, s, _)| *s)
+            .unwrap_or(0);
         EditOutcome::Replaced {
             start,
-            inserted: bytes.len() as u64,
+            inserted,
             deleted,
         }
     }
 
     /// 退格：有选区删选区，否则删光标左边一个字符（跨行时连行尾一起删）。
     pub fn backspace(&mut self, doc: &mut Document) -> EditOutcome {
-        let mut src = DocSource::new(doc);
-        if self.readonly {
-            return EditOutcome::Rejected {
-                reason: "只读文档：不能删除（去掉 --readonly 重新打开）",
-            };
-        }
-        let (start, end) = match self.caret.selection() {
-            Some((a, b)) => (a, b),
-            None => {
-                let prev = self.prev_offset(&mut src);
-                (prev, self.caret.head)
-            }
-        };
-        if start >= end {
-            // 文档首按退格：什么都不做（**不是** Rejected —— 这不是拒绝，是没事可做）。
-            self.caret = Caret::at(start.min(src.len()));
-            return EditOutcome::Unchanged;
-        }
-        doc.coalesce_next(CoalesceScope::Deleting);
-        if let Err(e) = doc.delete(start, end) {
-            return reject(&e);
-        }
-        doc.end_edit();
-        self.caret = Caret::at(start);
-        EditOutcome::Replaced {
-            start,
-            inserted: 0,
-            deleted: end - start,
-        }
+        self.delete_carets(doc, false)
     }
 
     /// `Delete`：有选区删选区，否则删光标右边一个字符（跨行时连行尾一起删）。
     pub fn delete_forward(&mut self, doc: &mut Document) -> EditOutcome {
-        let mut src = DocSource::new(doc);
+        self.delete_carets(doc, true)
+    }
+
+    /// 多光标删除的**唯一实现**（`backspace` / `Delete` 共用）。
+    ///
+    /// 先按**原始文档**给每个光标算一个删除区间，再把重叠区间合并，最后从后往前
+    /// 删除。合并是必须的：两个光标如果选中了重叠的两段，逐条删会把中间的字节
+    /// 删两遍（第二遍删到的是别人的内容）。
+    fn delete_carets(&mut self, doc: &mut Document, forward: bool) -> EditOutcome {
         if self.readonly {
             return EditOutcome::Rejected {
                 reason: "只读文档：不能删除（去掉 --readonly 重新打开）",
             };
         }
-        let (start, end) = match self.caret.selection() {
-            Some((a, b)) => (a, b),
-            None => {
-                let next = self.next_offset(&mut src);
-                (self.caret.head, next)
+        self.normalize_cursors();
+        let carets = self.all_carets();
+        let mut src = DocSource::new(doc);
+        let len = src.len();
+        let mut ranges: Vec<Option<(u64, u64)>> = Vec::with_capacity(carets.len());
+        for c in &carets {
+            let r = match c.selection() {
+                Some((a, b)) => (a, b),
+                None => {
+                    let probe = Caret {
+                        anchor: c.head,
+                        head: c.head,
+                        goal: None,
+                    };
+                    if forward {
+                        let next = crate::caret::move_caret(
+                            &mut src,
+                            probe,
+                            Motion::CharRight,
+                            Select::Extend,
+                            &crate::caret::Page::Contiguous,
+                        )
+                        .end();
+                        (c.head, next)
+                    } else {
+                        let prev = crate::caret::move_caret(
+                            &mut src,
+                            probe,
+                            Motion::CharLeft,
+                            Select::Extend,
+                            &crate::caret::Page::Contiguous,
+                        )
+                        .start();
+                        (prev, c.head)
+                    }
+                }
+            };
+            let (s, e) = (r.0.min(len), r.1.min(len));
+            ranges.push((s < e).then_some((s, e)));
+        }
+        let doc = src.document_mut();
+        let mut sorted: Vec<(u64, u64)> = ranges.iter().flatten().copied().collect();
+        sorted.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::new();
+        for (s, e) in sorted {
+            if let Some(last) = merged.last_mut() {
+                if s < last.1 {
+                    last.1 = last.1.max(e);
+                    continue;
+                }
             }
-        };
-        if start >= end {
+            merged.push((s, e));
+        }
+        if merged.is_empty() {
+            // 文档首按退格 / 文档末按 `Delete`：什么都不做（**不是** Rejected）。
+            self.caret.clamp(len);
+            for c in &mut self.extras {
+                c.clamp(len);
+            }
+            self.normalize_cursors();
             return EditOutcome::Unchanged;
         }
         doc.coalesce_next(CoalesceScope::Deleting);
-        if let Err(e) = doc.delete(start, end) {
-            return reject(&e);
+        let mut deleted = 0u64;
+        for (s, e) in merged.iter().rev() {
+            if let Err(err) = doc.delete(*s, *e) {
+                return reject(&err);
+            }
+            deleted += e - s;
         }
         doc.end_edit();
-        self.caret = Caret::at(start);
-        EditOutcome::Replaced {
-            start,
-            inserted: 0,
-            deleted: end - start,
+        // 每个原光标的新位置：有删除区间的落到合并后那一段的起点；没有的留在原地。
+        // **还要减去它前面所有删除的长度** —— 高位删除不会影响低位起点，但低位
+        // 删除会让高位光标整体左移（与插入相反）。
+        let shift_before = |at: u64| -> u64 {
+            merged
+                .iter()
+                .filter(|(s, _)| *s < at)
+                .map(|(s, e)| e - s)
+                .sum()
+        };
+        let mut positions = Vec::with_capacity(carets.len());
+        for (i, r) in ranges.iter().enumerate() {
+            let at = match r {
+                Some((s, _)) => merged
+                    .iter()
+                    .find(|(a, b)| a <= s && s < b)
+                    .map(|(a, _)| *a)
+                    .unwrap_or(*s),
+                None => carets[i].head.min(len),
+            };
+            positions.push(at.saturating_sub(shift_before(at)));
         }
+        self.caret = Caret::at(positions[0]);
+        self.extras = positions[1..].iter().map(|p| Caret::at(*p)).collect();
+        self.normalize_cursors();
+        EditOutcome::Replaced {
+            start: positions[0],
+            inserted: 0,
+            deleted,
+        }
+    }
+
+    /// 多光标「选中所有匹配」用的模式：有选区用选区，没有选区用光标下的词。
+    ///
+    /// 返回 `(Pattern, from_word)`。选区超过 [`MAX_OCCURRENCE_BYTES`] 时返回 `None`
+    /// —— 把一个整段 1 GiB 的选区当搜索模式不是这个功能要解决的问题。
+    fn occurrence_pattern(&mut self, doc: &mut Document) -> Option<(Pattern, bool)> {
+        let (start, end, from_word) = match self.caret.selection() {
+            Some((a, b)) => (a, b, false),
+            None => {
+                let mut src = DocSource::new(doc);
+                let (a, b) = crate::caret::word_span_at(&mut src, self.caret.head)?;
+                (a, b, true)
+            }
+        };
+        if end <= start || end - start > MAX_OCCURRENCE_BYTES as u64 {
+            return None;
+        }
+        let mut src = DocSource::new(doc);
+        let bytes = read_span(&mut src, start, end);
+        let options = SearchOptions {
+            case_sensitive: true,
+            whole_word: from_word,
+            regex: false,
+        };
+        Pattern::new(&bytes, options).ok().map(|p| (p, from_word))
+    }
+
+    /// `Ctrl+Shift+L`：把当前选区（或光标下的词）的所有出现都变成光标。
+    ///
+    /// 返回光标总数（1 = 只有主光标；0 = 没找到可用的词 / 选区太大）。
+    pub fn select_all_occurrences(&mut self, doc: &mut Document) -> usize {
+        let Some((pattern, _)) = self.occurrence_pattern(doc) else {
+            return 0;
+        };
+        let hits = projectdocs_core::search_all(
+            doc,
+            &pattern,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .0;
+        if hits.is_empty() {
+            return 0;
+        }
+        let old_head = self.caret.head;
+        let carets: Vec<Caret> = hits
+            .into_iter()
+            .take(MAX_CURSORS)
+            .map(|h| Caret {
+                anchor: h.offset,
+                head: h.end(),
+                goal: None,
+            })
+            .collect();
+        let primary = carets
+            .iter()
+            .position(|c| c.start() <= old_head && old_head <= c.end())
+            .unwrap_or(0);
+        let primary_caret = carets[primary];
+        let extras = carets
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| *i != primary)
+            .map(|(_, c)| c)
+            .collect();
+        self.set_carets(primary_caret, extras);
+        self.cursor_count()
+    }
+
+    /// `Ctrl+D`：把下一处出现加成光标；没有选区时先把光标下的词选中。
+    ///
+    /// 返回值 = 这次真的做了什么（选中词也算）。
+    pub fn add_next_occurrence(&mut self, doc: &mut Document) -> bool {
+        if self.caret.selection().is_none() {
+            let mut src = DocSource::new(doc);
+            let Some((a, b)) = crate::caret::word_span_at(&mut src, self.caret.head) else {
+                return false;
+            };
+            drop(src);
+            self.caret = Caret {
+                anchor: a,
+                head: b,
+                goal: None,
+            };
+            self.normalize_cursors();
+            return true;
+        }
+        let Some((pattern, _)) = self.occurrence_pattern(doc) else {
+            return false;
+        };
+        let hits = projectdocs_core::search_all(
+            doc,
+            &pattern,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .0;
+        let existing = self.all_carets();
+        let primary_start = self.caret.start();
+        let is_new = |h: &projectdocs_core::Hit| {
+            !existing
+                .iter()
+                .any(|c| c.start() == h.offset && c.end() == h.end())
+        };
+        let next = hits
+            .iter()
+            .filter(|h| h.offset > primary_start && is_new(h))
+            .min_by_key(|h| h.offset)
+            .or_else(|| hits.iter().filter(|h| is_new(h)).min_by_key(|h| h.offset));
+        let Some(hit) = next else {
+            return false;
+        };
+        self.add_caret_as_primary(Caret {
+            anchor: hit.offset,
+            head: hit.end(),
+            goal: None,
+        });
+        true
+    }
+
+    /// `Ctrl+Shift+D`：跳过一个匹配。
+    ///
+    /// - 已有多个光标时：把主光标之后（按位置）的**下一个**光标移出集合；
+    /// - 只有一个光标时：把选区（或词）移到下一处出现（不增加光标数）。
+    pub fn skip_next_occurrence(&mut self, doc: &mut Document) -> bool {
+        if !self.extras.is_empty() {
+            let primary_end = self.caret.end();
+            let mut victim: Option<(usize, u64)> = None;
+            for (i, c) in self.extras.iter().enumerate() {
+                if c.start() >= primary_end
+                    && victim.is_none_or(|(_, at)| c.start() < at)
+                {
+                    victim = Some((i, c.start()));
+                }
+            }
+            if victim.is_none() {
+                // 回绕：取位置最靠前的额外光标。
+                victim = self
+                    .extras
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, c)| c.start())
+                    .map(|(i, c)| (i, c.start()));
+            }
+            if let Some((i, _)) = victim {
+                self.extras.remove(i);
+                self.normalize_cursors();
+                return true;
+            }
+            return false;
+        }
+        let Some((pattern, _)) = self.occurrence_pattern(doc) else {
+            return false;
+        };
+        // 「跳过当前这一处」：有选区用选区终点；没有选区要先算出光标下那个词的
+        // 终点，否则光标停在词首时会把**当前**词选中（而不是下一处）。
+        let from = match self.caret.selection() {
+            Some((_, b)) => b,
+            None => {
+                let mut src = DocSource::new(doc);
+                crate::caret::word_span_at(&mut src, self.caret.head)
+                    .map(|(_, b)| b)
+                    .unwrap_or(self.caret.head)
+            }
+        };
+        let hits = projectdocs_core::search_all(
+            doc,
+            &pattern,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .0;
+        let next = hits
+            .iter()
+            .filter(|h| h.offset >= from)
+            .min_by_key(|h| h.offset)
+            .or_else(|| hits.first());
+        let Some(hit) = next else {
+            return false;
+        };
+        self.caret = Caret {
+            anchor: hit.offset,
+            head: hit.end(),
+            goal: None,
+        };
+        self.extras.clear();
+        true
+    }
+
+    /// `Ctrl+Alt+↑/↓`：在主光标上方 / 下方加一个同列光标。
+    pub fn add_cursor_vertical(
+        &mut self,
+        doc: &mut Document,
+        down: bool,
+        page: &crate::caret::Page,
+    ) -> bool {
+        let mut src = DocSource::new(doc);
+        let Some(line_before) = src.line_of(self.caret.head) else {
+            return false;
+        };
+        let probe = Caret::at(self.caret.head);
+        let motion = if down { Motion::LineDown } else { Motion::LineUp };
+        let mut moved =
+            crate::caret::move_caret(&mut src, probe, motion, Select::Move, page);
+        moved.clamp(src.len());
+        // 第一行再向上 / 最后一行再向下时，`move_caret` 会退化成「到行首/行尾」——
+        // 那不是「加一个光标」，是不该发生的动作。
+        let line_after = src.line_of(moved.head);
+        drop(src);
+        if line_after == Some(line_before) {
+            return false;
+        }
+        if moved == self.caret || self.all_carets().iter().any(|c| *c == moved) {
+            return false;
+        }
+        self.add_caret_as_primary(moved);
+        true
+    }
+
+    /// 列选择：在 `[a_line, b_line]` 的每一行、同一组屏幕列上各放一个光标。
+    ///
+    /// 列是**屏幕列**（与绘制同一套 `char_w` / tab 规则），不是字节。行号是缓冲行
+    /// —— 软换行开着时「列」仍是缓冲行的列，不按视觉段拆（与 `caret` 的其余口径
+    /// 一致；已知边界写在 README）。
+    pub fn set_block_selection(
+        &mut self,
+        doc: &mut Document,
+        a_line: u64,
+        a_col: u32,
+        b_line: u64,
+        b_col: u32,
+    ) -> bool {
+        let (l0, l1) = (a_line.min(b_line), a_line.max(b_line));
+        let (c0, c1) = (a_col.min(b_col), a_col.max(b_col));
+        if l1.saturating_sub(l0) > MAX_BLOCK_LINES as u64 {
+            return false;
+        }
+        let mut src = DocSource::new(doc);
+        let mut carets = Vec::new();
+        let mut primary = None;
+        for line in l0..=l1 {
+            let Some(line_start) = src.line_start(line) else {
+                continue;
+            };
+            let row = src.row_at(line);
+            let a = u64::from(row.boundary_at_column(c0));
+            let b = u64::from(row.boundary_at_column(c1));
+            let c = Caret {
+                anchor: line_start + a,
+                head: line_start + b,
+                goal: None,
+            };
+            if line == a_line {
+                primary = Some(c);
+            }
+            carets.push(c);
+        }
+        let Some(primary) = primary.or_else(|| carets.first().copied()) else {
+            return false;
+        };
+        let extras = carets.into_iter().filter(|c| *c != primary).collect();
+        self.set_carets(primary, extras);
+        true
+    }
+
+    /// 所有光标的多选区内容（复制 / 剪切用）。
+    ///
+    /// 单个选区时与 [`Editor::selection_bytes`] 逐字节相同；多个选区之间用 `\n`
+    /// 连接（与 VS Code 的「复制多光标」同一形状）。返回 `None` = 没有任何选区。
+    pub fn selection_bytes_all(&mut self, doc: &mut Document) -> Option<Vec<u8>> {
+        let mut ranges: Vec<(u64, u64)> = self
+            .all_carets()
+            .iter()
+            .filter_map(|c| c.selection())
+            .collect();
+        if ranges.is_empty() {
+            return None;
+        }
+        // 按文档位置排序：主光标可能在最后，复制出来的文本不应以它开头。
+        ranges.sort_unstable();
+        let mut src = DocSource::new(doc);
+        let mut out = Vec::new();
+        for (i, (s, e)) in ranges.iter().enumerate() {
+            if i > 0 {
+                out.push(b'\n');
+            }
+            out.extend_from_slice(&read_span(&mut src, *s, *e));
+        }
+        Some(out)
     }
 
     /// 撤销一个单元，光标落到被撤销区间的起点（P3 的 `undo` 返回值就是为这个准备的）。
@@ -400,6 +938,7 @@ impl Editor {
         match doc.undo() {
             Ok(Some((start, _len))) => {
                 let len_now = doc.len();
+                self.extras.clear();
                 self.caret = Caret::at(start.min(len_now));
                 EditOutcome::Replaced {
                     start,
@@ -424,6 +963,7 @@ impl Editor {
         match doc.redo() {
             Ok(Some((start, len))) => {
                 let len_now = doc.len();
+                self.extras.clear();
                 self.caret = Caret::at((start + len).min(len_now));
                 EditOutcome::Replaced {
                     start,
@@ -436,41 +976,15 @@ impl Editor {
         }
     }
 
-    /// 光标左边那个字符的起点（跨行时 = 上一行行尾，**不含行尾字节**）。
-    ///
-    /// # 为什么不直接用 `move_caret(.. CharLeft, Move)` 的返回值
-    ///
-    /// `move_caret` 的**输出**是 `Caret`，不是偏移。带 `Select::Move` 时它会把
-    /// `anchor` 收拢到 `head` —— 想拿「新偏移」就得读 `head`，而那要多一层解引用；
-    /// 更要紧的是：`CharLeft` 的输出**等于**「锚点从 `head` 开始的选区左端」。
-    /// 用选区两端表达这件事，探针就与「用户按 ← 会走到哪」共用同一个判据
-    /// （P4b 里真实踩过：探针自己算，于是连续退格只生效一次）。
-    fn prev_offset(&mut self, src: &mut dyn TextSource) -> u64 {
-        let probe = Caret {
-            anchor: self.caret.head,
-            head: self.caret.head,
-            goal: None,
-        };
-        crate::caret::move_caret(src, probe, Motion::CharLeft, Select::Extend, &crate::caret::Page::Contiguous).start()
-    }
-
-    /// 光标右边那个字符的终点（跨行时 = 下一行行首，**跳过行尾字节**）。
-    fn next_offset(&mut self, src: &mut dyn TextSource) -> u64 {
-        let probe = Caret {
-            anchor: self.caret.head,
-            head: self.caret.head,
-            goal: None,
-        };
-        crate::caret::move_caret(src, probe, Motion::CharRight, Select::Extend, &crate::caret::Page::Contiguous).end()
-    }
-
     /// 选区内容（用于 `Ctrl+C` / `Ctrl+X`）。
     ///
     /// 按**窗口**逐块读（每块 ≤ [`crate::caret::ROW_READ`]），所以「复制 1 GiB 选区」
     /// 在**读**这一侧仍然是一窗一窗来的；返回 `Vec` 会用掉与选区等量的内存 ——
     /// 那是剪贴板本身的极限，不是本函数的缺陷。
     ///
-    /// 返回 `None` = 没有选区。
+    /// 返回 `None` = 没有选区。**多光标请用 [`Editor::selection_bytes_all`]**；
+    /// 这个单数版本保留给「只要主选区」的调用点与既有测试。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn selection_bytes(&mut self, doc: &mut Document) -> Option<Vec<u8>> {
         let mut src = DocSource::new(doc);
         let (start, end) = self.caret.selection()?;

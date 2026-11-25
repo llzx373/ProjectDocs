@@ -872,5 +872,27 @@ fn unwrapped_visual_functions_match_the_buffer_line_versions() {
     );
 }
 
+#[test]
+fn boundary_at_column_maps_columns_to_exact_byte_boundaries() {
+    let mut src = Mem::new("ab中c");
+    let row = src.row_at(0);
+    assert_eq!(row.boundary_at_column(0), 0);
+    assert_eq!(row.boundary_at_column(1), 1);
+    assert_eq!(row.boundary_at_column(2), 2, "中 的起点");
+    assert_eq!(row.boundary_at_column(3), 5, "列 3 落在宽字符中间 → 字后");
+    assert_eq!(row.boundary_at_column(4), 5, "c 的起点");
+    assert_eq!(row.boundary_at_column(99), row.text.len() as u32);
+}
+
+#[test]
+fn word_span_at_finds_words_and_skips_whitespace() {
+    let mut src = Mem::new("foo bar\n中文 x");
+    assert_eq!(word_span_at(&mut src, 1), Some((0, 3)));
+    assert_eq!(word_span_at(&mut src, 3), None, "空格不是词");
+    assert_eq!(word_span_at(&mut src, 5), Some((4, 7)));
+    assert_eq!(word_span_at(&mut src, 9), Some((8, 14)), "中文 是 8..14");
+    assert_eq!(word_span_at(&mut src, 15), Some((15, 16)));
+}
+
 
 

@@ -382,6 +382,7 @@ fn help_never_lists_a_delivered_feature_as_missing() {
         "语法高亮",
         "全文搜索",
         "正则",
+        "多光标",
         "Markdown 预览",
         "文件树",
         "快速打开",

@@ -786,6 +786,10 @@ struct AppState {
     /// `None` = 不画（光标不在视口里、或还没有编辑器）。它是
     /// `caret::caret_rect` 的输出 —— **唯一的**「字节 → 像素」换算点。
     caret_px: Option<(i32, i32, i32, i32)>,
+    /// **FR-2.3**：额外光标的像素矩形（主光标之外的）。
+    ///
+    /// 与 `caret_px` 同一条坐标链（`caret_pixel`）；绘制层只填充，不做换算。
+    extra_caret_px: Vec<(i32, i32, i32, i32)>,
     /// **P4b**：选区在可见区里占的每一行 `(相对行号, 起列, 止列)`。
     selection_rows: Vec<(u32, u32, u32)>,
     /// **P4b**：状态栏的位置段文字（`行 N, 列 M` 或 `行 N, 列 M · 选中 K 字`）。
@@ -1162,6 +1166,7 @@ impl AppState {
             columns: LAYOUT_MAX_COLUMNS,
             total_segment: None,
             caret_px: None,
+            extra_caret_px: Vec::new(),
             selection_rows: Vec::new(),
             position_text: None,
             notice: None,
@@ -1300,6 +1305,10 @@ pub struct WindowRun {
     /// 任何其它动作都该把它清掉 —— 本字段在 `run_op` 的 `Reload` 之外的路径上
     /// **不被读取**，所以它只会影响紧接着的那一次 `Ctrl+R`（比「用时间窗」简单）。
     pub reload_confirm: bool,
+    /// **FR-2.3**：`Alt+拖动` 列选择的锚点 `(缓冲行, 屏幕列)`。
+    ///
+    /// 只描述**这一次鼠标拖动**，不属于任何文档；下一次非 Alt 单击时清空。
+    pub block_anchor: Option<(u64, u32)>,
     /// **P6**：打开这个文件时发现的崩溃备份（`None` = 没有）。
     ///
     /// 发现它的动作（`recovery::find_for`）发生在**首帧提交之后**（见
@@ -5443,6 +5452,7 @@ pub fn run_window(
         quit_after_save: false,
         force_quit: false,
         reload_confirm: false,
+        block_anchor: None,
         backup_found: None,
         search: None,
         // **批次 2.2**：启动时**没有**快速打开（连一份空清单都没建）——
@@ -7005,6 +7015,20 @@ unsafe extern "system" fn wnd_proc(
         WM_LBUTTONDOWN => {
             let (x, y) = mouse_xy(lparam);
             let clicks = click_count();
+            let alt = (unsafe {
+                windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(
+                    windows::Win32::UI::Input::KeyboardAndMouse::VK_MENU.0 as i32,
+                )
+            } as u16
+                & 0x8000)
+                != 0;
+            let ctrl = (unsafe {
+                windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(
+                    windows::Win32::UI::Input::KeyboardAndMouse::VK_CONTROL.0 as i32,
+                )
+            } as u16
+                & 0x8000)
+                != 0;
             // SAFETY: 抓鼠标只影响本线程的消息路由，无前置条件。
             unsafe {
                 let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(hwnd);
@@ -7014,6 +7038,8 @@ unsafe extern "system" fn wnd_proc(
                 y,
                 clicks,
                 drag: false,
+                alt,
+                ctrl,
             });
             LRESULT(0)
         }
@@ -7021,11 +7047,27 @@ unsafe extern "system" fn wnd_proc(
             // 只在左键按着时算拖动：否则每次移动都会投一个请求、白白重排一屏。
             if (wparam.0 & 0x0001) != 0 {
                 let (x, y) = mouse_xy(lparam);
+                let alt = (unsafe {
+                    windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(
+                        windows::Win32::UI::Input::KeyboardAndMouse::VK_MENU.0 as i32,
+                    )
+                } as u16
+                    & 0x8000)
+                    != 0;
+                let ctrl = (unsafe {
+                    windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(
+                        windows::Win32::UI::Input::KeyboardAndMouse::VK_CONTROL.0 as i32,
+                    )
+                } as u16
+                    & 0x8000)
+                    != 0;
                 post_request(ScrollOp::ClickAt {
                     x,
                     y,
                     clicks: 1,
                     drag: true,
+                    alt,
+                    ctrl,
                 });
             }
             LRESULT(0)
@@ -7139,11 +7181,18 @@ pub enum ScrollOp {
         clicks: u8,
         /// 是否是拖动（`WM_MOUSEMOVE` 且左键按着）：拖动只扩选，不改 `anchor`。
         drag: bool,
+        /// **FR-2.3**：`Alt` 按住 —— 列选择（Alt+拖动）。
+        alt: bool,
+        /// **FR-2.3**：`Ctrl` 按住 —— `Ctrl+单击` 加一个光标。
+        ctrl: bool,
     },
     /// **P5**：`Ctrl+S` —— 保存。
     Save,
-    /// **P5**：`Esc` —— 取消正在进行的保存（没有保存时是 no-op）。
-    CancelSave,
+    /// **FR-2.3**：`Esc` —— 有额外光标时先收起它们；否则取消保存。
+    ///
+    /// 分成一个独立动作而不是让 `key_ops` 去读 `WindowRun`：`key_ops` 是裸函数，
+    /// 它看不到文档；「先收光标、再取消保存」的次序属于 `run_op` 那一层。
+    Escape,
     /// **P6**：`Ctrl+Shift+S` —— 另存为（弹系统对话框）。
     SaveAs,
     /// **批次 1.2（FR-1.8）**：`Ctrl+R` —— 从磁盘重新载入当前文件。
@@ -7386,6 +7435,16 @@ pub enum EditKey {
     /// `apply_edit` 对它们的处理形状不同（一个纯插入、一个「读行首→纯删除」），
     /// 而「方向」写在类型上就不必在分支里再判一次 `if`。
     Outdent,
+    /// **FR-2.3**：`Ctrl+Alt+↑` —— 在主光标上方加一个同列光标。
+    AddCursorUp,
+    /// **FR-2.3**：`Ctrl+Alt+↓` —— 在主光标下方加一个同列光标。
+    AddCursorDown,
+    /// **FR-2.3**：`Ctrl+Shift+L` —— 把当前选区 / 词的所有出现都选中。
+    SelectAllOccurrences,
+    /// **FR-2.3**：`Ctrl+D` —— 把下一处出现加成光标。
+    AddNextOccurrence,
+    /// **FR-2.3**：`Ctrl+Shift+D` —— 跳过一个匹配。
+    SkipNextOccurrence,
 }
 
 /// 按键 → 正文动作，翻译在这里完成（`WM_KEYDOWN` 里只查表、不干活）。
@@ -7755,15 +7814,24 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
     // **P5**：`Esc` —— 有保存在进行时是「取消保存」，否则什么都不做（交给
     // 输入条那条路处理；那里已经先拦下了 `prompt_open` 的情形）。
     //
-    // 为什么 `Esc` 只在「真的在保存」时才产生动作：它是最常见的「退出当前模式」键，
-    // 无条件下投一个 `CancelSave` 会让每条消息都多一次匹配，而且语义上
-    // 「没有保存可取消」不该是一次动作。
+    // 为什么 `Esc` 只在「真的有事可做」时才产生动作：它是最常见的「退出当前模式」键，
+    // 无条件下投一个动作会让每条消息都多一次匹配。
     if vk == K::VK_ESCAPE.0 {
-        // 由 `run_op` 判断「有没有保存在进行」；这里只在非 ctrl/shift 时投。
+        // 由 `run_op` 判断「有没有额外光标 / 保存在进行」；这里只在非 ctrl/shift 时投。
         if !ctrl && !shift {
-            return vec![ScrollOp::CancelSave];
+            return vec![ScrollOp::Escape];
         }
         return Vec::new();
+    }
+
+    // **FR-2.3**：`Ctrl+Alt+↑/↓` 加光标。它排在 `Ctrl` 组之前，否则会先被
+    // `Ctrl+↑/↓`（视口首末）吃掉。
+    if ctrl && alt && !shift {
+        match vk {
+            v if v == K::VK_UP.0 => return vec![ScrollOp::Edit(EditKey::AddCursorUp)],
+            v if v == K::VK_DOWN.0 => return vec![ScrollOp::Edit(EditKey::AddCursorDown)],
+            _ => {}
+        }
     }
 
     // **阶段四 1.1d**：`Alt+Z` 开关软换行。
@@ -7831,6 +7899,15 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
             v if v == K::VK_F.0 => out.push(ScrollOp::OpenSearch { replace: false }),
             v if v == K::VK_H.0 => out.push(ScrollOp::OpenSearch { replace: true }),
             v if v == K::VK_A.0 => out.push(ScrollOp::Edit(EditKey::SelectAll)),
+            // **FR-2.3**：`Ctrl+D` 加下一处、`Ctrl+Shift+D` 跳过一处、
+            // `Ctrl+Shift+L` 选中所有匹配。
+            v if v == K::VK_D.0 && shift => {
+                out.push(ScrollOp::Edit(EditKey::SkipNextOccurrence))
+            }
+            v if v == K::VK_D.0 => out.push(ScrollOp::Edit(EditKey::AddNextOccurrence)),
+            v if v == K::VK_L.0 && shift => {
+                out.push(ScrollOp::Edit(EditKey::SelectAllOccurrences))
+            }
             v if v == K::VK_C.0 => out.push(ScrollOp::Edit(EditKey::Copy)),
             v if v == K::VK_X.0 => out.push(ScrollOp::Edit(EditKey::Cut)),
             v if v == K::VK_V.0 => out.push(ScrollOp::Edit(EditKey::Paste)),
@@ -8000,10 +8077,12 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
             y,
             clicks,
             drag,
-        } => apply_click(hwnd, run, x, y, clicks, drag),
+            alt,
+            ctrl,
+        } => apply_click(hwnd, run, x, y, clicks, drag, alt, ctrl),
         // ── P5：保存 ───────────────────────────────────────────────────
         ScrollOp::Save => start_save(hwnd, run),
-        ScrollOp::CancelSave => cancel_save(hwnd, run),
+        ScrollOp::Escape => escape_action(hwnd, run),
         // ── P6：另存为 + 未保存确认 ─────────────────────────────────────
         ScrollOp::SaveAs => start_save_as(hwnd, run),
         // **阶段四 1.1d**：`Alt+Z` 开关软换行。
@@ -8209,7 +8288,7 @@ fn apply_edit(hwnd: HWND, run: &mut WindowRun, key: EditKey) {
     // （映射在大纲会话里）。所以在借出 `doc` / `ed` **之前**取好 ——
     // 只在移动键上取（其它键一律 `None`，一次都不查）。
     let page = match key {
-        EditKey::Move(..) => {
+        EditKey::Move(..) | EditKey::AddCursorUp | EditKey::AddCursorDown => {
             let grid = current_grid(hwnd);
             caret_page_now(run, &grid)
         }
@@ -8274,6 +8353,26 @@ fn apply_edit(hwnd: HWND, run: &mut WindowRun, key: EditKey) {
         // 行号查不出来（索引缺失）时**什么都不做**而不是猜：猜错就是把缩进删进了正文。
         EditKey::Indent => ed.editor.indent(doc, ed.indent),
         EditKey::Outdent => ed.editor.outdent(doc, ed.indent),
+        EditKey::AddCursorUp => {
+            ed.editor.add_cursor_vertical(doc, false, &page);
+            crate::editor::EditOutcome::Unchanged
+        }
+        EditKey::AddCursorDown => {
+            ed.editor.add_cursor_vertical(doc, true, &page);
+            crate::editor::EditOutcome::Unchanged
+        }
+        EditKey::SelectAllOccurrences => {
+            ed.editor.select_all_occurrences(doc);
+            crate::editor::EditOutcome::Unchanged
+        }
+        EditKey::AddNextOccurrence => {
+            ed.editor.add_next_occurrence(doc);
+            crate::editor::EditOutcome::Unchanged
+        }
+        EditKey::SkipNextOccurrence => {
+            ed.editor.skip_next_occurrence(doc);
+            crate::editor::EditOutcome::Unchanged
+        }
         EditKey::Move(motion, select) => {
             let grid = current_grid(hwnd);
             // **批次 4.2（坐标系表第 2 条）**：上下移动的语义是「相邻**可见**行」。
@@ -8336,7 +8435,16 @@ fn apply_edit(hwnd: HWND, run: &mut WindowRun, key: EditKey) {
 /// `WM_MOUSEMOVE`（左键按着）与单击走同一条 `apply_click`。若只在单击时判标签栏，
 /// 用户在正文里拖选到顶部时会「顺路」点到标签栏那一条 —— 而 `activate_document`
 /// 会切走整个文档。所以在**这里**（唯一的鼠标入口）判一次，三种消息就都覆盖了。
-fn apply_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, clicks: u8, drag: bool) {
+fn apply_click(
+    hwnd: HWND,
+    run: &mut WindowRun,
+    x: i32,
+    y: i32,
+    clicks: u8,
+    drag: bool,
+    alt: bool,
+    ctrl: bool,
+) {
     // **批次 2.2**：快速打开浮层开着时，它**最先**问，而且是**最后一道**门。
     //
     // # 为什么它排在侧边栏之前
@@ -8485,6 +8593,8 @@ fn apply_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, clicks: u8, drag
             })
             .unwrap_or_default()
     });
+    // 列选择锚点必须在借出 `documents` **之前**读（后面 `run` 被独占借用）。
+    let mut new_block_anchor = run.block_anchor;
     let Some(buf) = run.documents.active_mut() else {
         return;
     };
@@ -8568,7 +8678,47 @@ fn apply_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, clicks: u8, drag
             vp_page_rows,
         ),
     };
-    if drag {
+    if alt {
+        // **FR-2.3**：`Alt+拖动` = 列选择。锚点是**按下那一刻**的（缓冲行, 屏幕列），
+        // 拖动只改另一头；`Alt+单击` 得到一个零宽块（每行一个光标的那一列）。
+        let pure = match &fold_grid {
+            Some(g) => crate::caret::hit_test(
+                &mut crate::editor::DocSource::new(doc),
+                g,
+                lx,
+                0,
+                char_w,
+                row_h,
+                crate::caret::Granularity::Char,
+            ),
+            None => crate::caret::hit_test_in(
+                &mut crate::editor::DocSource::new(doc),
+                &vp_rows,
+                lx,
+                ly,
+                char_w,
+                row_h,
+                crate::caret::Granularity::Char,
+                vp_page_rows,
+            ),
+        };
+        let Some((line, col)) =
+            line_col_of(&mut crate::editor::DocSource::new(doc), pure.head)
+        else {
+            return;
+        };
+        let anchor = if drag {
+            new_block_anchor.unwrap_or((line, col))
+        } else {
+            (line, col)
+        };
+        ed.editor.set_block_selection(doc, anchor.0, anchor.1, line, col);
+        new_block_anchor = Some(anchor);
+    } else if ctrl && !drag {
+        // **FR-2.3**：`Ctrl+单击` 加一个光标（不清掉已有的）。
+        ed.editor.add_caret_as_primary(hit);
+        new_block_anchor = None;
+    } else if drag {
         // 拖动：保持 `anchor`，只动 `head`（这是「拖出一个选区」的定义）。
         //
         // 为什么不用 `hit_test` 的词/行粒度：拖动过程中鼠标一直在动，按「命中处
@@ -8597,10 +8747,26 @@ fn apply_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, clicks: u8, drag
         ed.editor.caret.head = pure.head;
         ed.editor.caret.goal = None;
     } else {
+        // 普通单击：清掉多光标（与所有编辑器一致），把主光标放到点击处。
+        ed.editor.clear_extra_cursors();
+        new_block_anchor = None;
         ed.editor.caret = hit;
     }
+    run.block_anchor = new_block_anchor;
     let _ = vp_columns;
     refollow(hwnd, run, 0);
+}
+
+/// `(offset → 缓冲行, 屏幕列)`。列选择用它把鼠标命中的字节位置换成矩阵坐标。
+fn line_col_of(
+    src: &mut crate::editor::DocSource<'_>,
+    offset: u64,
+) -> Option<(u64, u32)> {
+    let line = src.line_of(offset)?;
+    let row = src.row_at(line);
+    let start = row.start?;
+    let rel = offset.saturating_sub(start).min(row.text_len() as u64) as u32;
+    Some((line, row.column_of_rel(rel)))
 }
 
 /// **阶段四 1.1d**：`Alt+Z` —— 开关当前文档的软换行。
@@ -8776,6 +8942,8 @@ fn refollow(hwnd: HWND, run: &mut WindowRun, edit_us: u64) {
 
     // ④ 把重排结果与光标位置写进全局状态（`WM_PAINT` 只读它）。
     let sel = caret.selection();
+    // **FR-2.3**：多光标的绘制数据一次算全 —— 选区矩形（所有光标）与额外光标矩形。
+    let all_carets = ed.editor.all_carets();
     // `selection_len` 与 `selection()` 的差是「字节数 vs 区间」，状态栏报的是字符数
     // （按 `count_chars` 从区间里数），所以这里只用它做一次一致性断言。
     debug_assert_eq!(caret.selection_len(), sel.map(|(a, b)| b - a).unwrap_or(0));
@@ -8795,18 +8963,27 @@ fn refollow(hwnd: HWND, run: &mut WindowRun, edit_us: u64) {
         }
         // 光标在视口里的位置（`caret_rect` 是唯一的换算点）。
         s.caret_px = caret_pixel(hwnd, doc, &s.viewport, caret.head, char_w, row_h);
-        s.selection_rows = match sel {
-            // **阶段四 1.1c**：选区按视觉行拆矩形（一条折成 N 段的缓冲行 → N 段）。
-            Some((a, b)) => crate::caret::selection_rows_in(
-                &mut crate::editor::DocSource::new(doc),
-                &s.viewport.rows,
-                a,
-                b,
-                s.viewport.page_rows,
-                s.viewport.columns,
-            ),
-            None => Vec::new(),
-        };
+        // **FR-2.3**：所有光标的选区矩形 + 额外光标矩形。
+        let mut selection_rows = Vec::new();
+        for c in &all_carets {
+            if let Some((a, b)) = c.selection() {
+                selection_rows.extend(crate::caret::selection_rows_in(
+                    &mut crate::editor::DocSource::new(doc),
+                    &s.viewport.rows,
+                    a,
+                    b,
+                    s.viewport.page_rows,
+                    s.viewport.columns,
+                ));
+            }
+        }
+        s.selection_rows = selection_rows;
+        s.extra_caret_px.clear();
+        for c in all_carets.iter().skip(1) {
+            if let Some(px) = caret_pixel(hwnd, doc, &s.viewport, c.head, char_w, row_h) {
+                s.extra_caret_px.push(px);
+            }
+        }
         s.pending = dirty;
         // 状态栏的位置段：`行 N, 列 M`（1 基），有选区时加 `· 选中 K 字`。
         s.status = s
@@ -8901,7 +9078,21 @@ fn start_save(hwnd: HWND, run: &mut WindowRun) {
     }
 }
 
-/// `Esc`：取消正在进行的保存。没有保存时什么都不做。
+/// `Esc`：有额外光标时先收起它们；否则走原来的「取消保存」。
+fn escape_action(hwnd: HWND, run: &mut WindowRun) {
+    let cleared = run
+        .documents
+        .active_mut()
+        .and_then(|b| b.editing.as_mut())
+        .map(|ed| ed.editor.clear_extra_cursors())
+        .unwrap_or(false);
+    if cleared {
+        refollow(hwnd, run, 0);
+    } else {
+        cancel_save(hwnd, run);
+    }
+}
+
 fn cancel_save(hwnd: HWND, run: &mut WindowRun) {
     let Some(job) = run.documents.active().and_then(|b| b.save_job.as_ref()) else {
         // 没有保存在跑：`Esc` 是输入条的取消键，那条路径已经由 `key_ops` 拦下了。
@@ -10052,6 +10243,7 @@ fn paint(hwnd: HWND, hdc: HDC) {
         dirty,
         prompt,
         caret_px,
+        extra_caret_px,
         selection_rows,
         colours,
         theme,
@@ -10095,6 +10287,7 @@ fn paint(hwnd: HWND, hdc: HDC) {
                     // 枚举的顺序，而下面这条链的注释指向它。
                     .or_else(|| s.search_bar.as_ref().map(|b| b.display.clone())),
                 s.caret_px,
+                s.extra_caret_px.clone(),
                 s.selection_rows.clone(),
                 // **P8**：颜色区间。clone 是必要的：绘制在锁外进行，而
                 // `AppState::colours` 每帧都可能被下一帧重写。26 行的区间表
@@ -10286,6 +10479,7 @@ fn paint(hwnd: HWND, hdc: HDC) {
         prompt: prompt.as_deref(),
         selection_rows: &selection_rows,
         caret_rect: caret_px,
+        extra_caret_rects: &extra_caret_px,
         // **P8**：这一屏的颜色区间（与 `rows` 平行，见 `Frame::colours`）。
         colours: &colours,
         // **批次 0.4**：整套主题（语法色 + 界面色）。绘制层只认它，
@@ -11077,6 +11271,7 @@ mod tests {
             quit_after_save: false,
             force_quit: false,
             reload_confirm: false,
+            block_anchor: None,
             backup_found: None,
             search: None,
             // **批次 2.2**：测试里也不建快速打开 —— 与启动路径同一个初值。
@@ -11493,6 +11688,43 @@ mod tests {
     ///    否则按第二次会重建一个空条，把用户输入的模式清掉）；
     /// 3. 搜条开着时，`Enter` 产生 `Search(Next)` 而**不是** `Edit(Enter)`
     ///    （后者会往文档里插一个换行）。
+    #[test]
+    fn multi_cursor_keys_map_to_the_right_actions() {
+        let _gate = with_cell_test();
+        const VK_UP: u16 = 0x26;
+        const VK_DOWN: u16 = 0x28;
+        const VK_D: u16 = 0x44;
+        const VK_L: u16 = 0x4C;
+        const VK_ESCAPE: u16 = 0x1B;
+
+        assert_eq!(
+            key_ops(VK_UP, true, false, true, false),
+            vec![ScrollOp::Edit(EditKey::AddCursorUp)],
+            "Ctrl+Alt+↑ 是加光标，不是 `Ctrl+↑` 的视口滚动"
+        );
+        assert_eq!(
+            key_ops(VK_DOWN, true, false, true, false),
+            vec![ScrollOp::Edit(EditKey::AddCursorDown)]
+        );
+        assert_eq!(
+            key_ops(VK_D, true, false, false, false),
+            vec![ScrollOp::Edit(EditKey::AddNextOccurrence)]
+        );
+        assert_eq!(
+            key_ops(VK_D, true, true, false, false),
+            vec![ScrollOp::Edit(EditKey::SkipNextOccurrence)]
+        );
+        assert_eq!(
+            key_ops(VK_L, true, true, false, false),
+            vec![ScrollOp::Edit(EditKey::SelectAllOccurrences)]
+        );
+        assert_eq!(
+            key_ops(VK_ESCAPE, false, false, false, false),
+            vec![ScrollOp::Escape],
+            "Esc 由 run_op 决定「先收光标还是取消保存」"
+        );
+    }
+
     #[test]
     fn the_search_bar_intercepts_keys_before_they_reach_the_document() {
         let gate = with_cell_test();
@@ -14918,6 +15150,12 @@ fn update_status_position(hwnd: HWND, run: &mut WindowRun) {
             index_worker::grouped(count_chars(&mut src, len, ed.editor.caret.start()))
         ));
     }
+    // **FR-2.3**：多光标个数。`选中 K 字` 报的是**主光标**的选区（多选区各自计数会
+    // 让状态栏在每次按键时读 N 段），而 `N 个光标` 让用户知道还有哪些地方会一起改。
+    let cursors = ed.editor.cursor_count();
+    if cursors > 1 {
+        text.push_str(&format!(" · {cursors} 个光标"));
+    }
     let notice = with_cell(|c| c.state.as_ref().and_then(|s| s.notice.clone()));
     // 容量必须按**当前客户区宽度**重算，不能沿用 `status_parts.max_units` 里的旧值。
     // 启动路径上它是 0（`StatusParts` 的初值），只有 `WM_SIZE` 会填它 ——
@@ -15017,7 +15255,8 @@ fn clear_notice() {
 /// 在窗口刚建好、前台权还在移交时可能阻塞几十毫秒。所以它只在这里被调用 ——
 /// 这个函数只在用户按了 `Ctrl+C` / `Ctrl+X` 时执行，启动路径一次都不会走到。
 fn copy_selection_to_clipboard(doc: &mut Document, ed: &mut Editing) -> bool {
-    let Some(bytes) = ed.editor.selection_bytes(doc) else {
+    // **FR-2.3**：多选区用 `selection_bytes_all`（单个选区时逐字节等价）。
+    let Some(bytes) = ed.editor.selection_bytes_all(doc) else {
         return false;
     };
     crate::clipboard::set_text(&String::from_utf8_lossy(&bytes))

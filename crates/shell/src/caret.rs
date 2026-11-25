@@ -174,6 +174,29 @@ impl Row {
         self.text.len() as u32
     }
 
+    /// 屏幕列 → 行内字节偏移（**列选择**用：取「这一列的第一个字符起点」）。
+    ///
+    /// 与 [`Row::offset_at_column`] 的区别：那个是**鼠标命中**语义（点在宽字符
+    /// 右半边落到字后），这个是**矩形选择**语义（列 0 必须给出字节 0，否则整块
+    /// 选择会整体右移一格）。列落在宽字符中间时取该字符之后（与鼠标的右半边一致）。
+    pub fn boundary_at_column(&self, col: u32) -> u32 {
+        let mut screen = 0u32;
+        for (off, ch) in chars_with_offsets(&self.text) {
+            let adv = advance_of(ch, screen);
+            if adv == 0 {
+                continue;
+            }
+            if col <= screen {
+                return off as u32;
+            }
+            screen += adv;
+            if col < screen {
+                return (off + ch.len_utf8()) as u32;
+            }
+        }
+        self.text.len() as u32
+    }
+
     /// **阶段四 1.1c**：段内屏幕列 → 行内字节偏移，用于**视觉行上下移动**。
     ///
     /// 与 [`offset_at_column`](Self::offset_at_column) 的差别只有**取整方向**：
@@ -1142,6 +1165,30 @@ fn word_span(row: &Row, rel: u32) -> (u32, u32) {
     let a = chars[lo].0 as u32;
     let b = (chars[hi].0 + chars[hi].1.len_utf8()) as u32;
     (a, b)
+}
+
+/// `offset` 所在的词（或空白段）在文档里的字节区间；空白 / 空行给 `None`。
+///
+/// 多光标「选中所有匹配 / 跳过一处」用它：有选区时用选区，没有选区时用光标下的
+/// 词。`word_span` 的口径与双击选词**同一个函数**，所以两条路的边界不会分叉。
+pub fn word_span_at(src: &mut dyn TextSource, offset: u64) -> Option<(u64, u64)> {
+    let line = src.line_of(offset)?;
+    let row = src.row_at(line);
+    let start = row.start?;
+    let rel = offset.saturating_sub(start).min(row.text_len() as u64) as u32;
+    let (a, b) = word_span(&row, rel);
+    if a >= b {
+        return None;
+    }
+    // 空白段不算「词」：双击选中空白是合理的，但「选中这个空白的所有出现」
+    // 没有用户价值，而且会让 `Ctrl+D` 在空行上乱加光标。
+    let first = std::str::from_utf8(&row.text[a as usize..])
+        .ok()
+        .and_then(|s| s.chars().next());
+    if !first.is_some_and(is_word_char) {
+        return None;
+    }
+    Some((start + a as u64, start + b as u64))
 }
 
 // ── 输出：像素矩形 ──────────────────────────────────────────────────────

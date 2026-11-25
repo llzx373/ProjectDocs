@@ -33,7 +33,6 @@
 /// 往这里加一条之前先问：README 的能力表里它是不是也标着 ❌ / ⚠️？
 /// 两边必须同时改 —— 这正是阶段四 0.4 要修的缺陷的形状。
 pub const UNIMPLEMENTED_FEATURES: &[&str] = &[
-    "多光标 / 列选择",
     "落盘模式",
     "主题导入标准格式",
     "预览 ↔ 正文双向同步",
@@ -199,13 +198,18 @@ ProjectDocs editor {VERSION} — 启动极快、打开时间与文件大小无�
   Ctrl+Z / Ctrl+Y                   撤销 / 重做
   Alt+Z                             自动换行开 / 关（列宽 = 当前窗口正文列数）
   Ctrl+A / Ctrl+C / Ctrl+X / Ctrl+V 全选 / 复制 / 剪切 / 粘贴
-  Esc                               取消正在进行的保存
+  Ctrl+Alt+↑ / Ctrl+Alt+↓           在主光标上 / 下方加一个同列光标
+  Ctrl+D / Ctrl+Shift+D             加下一处匹配 / 跳过一个匹配
+  Ctrl+Shift+L                      选中当前选区（或光标下的词）的所有出现
+  Ctrl+单击                         加一个光标（不清掉已有的）
+  Alt+拖动                          列选择（每行一个光标）
+  Esc                               先收起多光标；没有多光标时取消保存
   鼠标单击 / 双击 / 三击 / 拖动      定位 / 选词 / 选行 / 扩选
   鼠标滚轮                           每格 3 行
 
 键位（搜索条，Ctrl+F / Ctrl+H）：
   Enter / F3                        下一处（Shift 加上则上一处）
-  Alt+C / Alt+W                     大小写敏感 / 全词
+  Alt+C / Alt+W / Alt+E             大小写敏感 / 全词 / 正则
   Alt+R                             仅在选区里搜（选区失效时降级成全文档并说明）
   Tab                               （替换条）在「查找」/「替换为」之间切换
   Ctrl+Enter / Alt+Enter            替换当前 / 全部替换

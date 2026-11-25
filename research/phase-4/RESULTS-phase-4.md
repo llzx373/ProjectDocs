@@ -166,9 +166,11 @@
 
 ### 5.1 应当优先（用户可见或有明确需求）
 
-> **后续（2026-11-25，阶段五批次 1）**：下面第一项 **P1 正则搜索 + 捕获组已交付**，
-> 见 [../phase-5/RESULTS-regex.md](../phase-5/RESULTS-regex.md)。本表保留为
-> 阶段四收尾时的判断记录。
+> **后续（2026-11-25，阶段五批次 1–2）**：下面第一项 **P1 正则搜索 + 捕获组**与
+> 第二项 **P2 多光标 / 列选择**均已交付，见
+> [../phase-5/RESULTS-regex.md](../phase-5/RESULTS-regex.md) 与
+> [../phase-5/RESULTS-multicursor.md](../phase-5/RESULTS-multicursor.md)。
+> 本表保留为阶段四收尾时的判断记录。
 
 | # | 项 | 说明 |
 |---|---|---|
