@@ -55,7 +55,12 @@ pub const EXIT_OK: u8 = 0;
 pub const EXIT_FAILURE: u8 = 1;
 /// 参数错误（未知选项、缺取值、`--diff` 只给了一个文件 …）。
 pub const EXIT_USAGE: u8 = 2;
-/// 未实现的功能（本阶段只有 `--diff`）。
+/// 未实现的功能。
+///
+/// **阶段四 2.1 起没有任何命令用它**：`--diff` 已实现并按「成功 = 0」返回。
+/// 常量保留是为了退出码表的编号不再漂移（3 从未给过别的含义），也是 conformance
+/// 与 `--help` 的共同锚点。
+#[allow(dead_code)]
 pub const EXIT_UNSUPPORTED: u8 = 3;
 /// 窗口创建失败（平台层错误）。
 pub const EXIT_NO_WINDOW: u8 = 4;
@@ -109,6 +114,9 @@ ProjectDocs editor {VERSION} — 启动极快、打开时间与文件大小无�
                          （SPEC §8.2：用户可手动切换，状态栏显示当前档位）
       --wrap             启用自动换行（列宽 = 窗口正文列数；Alt+Z 运行时开关）
       --wrap-columns <N> 指定换行列宽（隐含 --wrap；与 --wrap-probe 共用）
+      --diff <a> <b>     输出 a → b 的行级统一 diff，不开窗口
+                         成功即退出 0（文件相同也是 0；差异由输出表达）。
+                         --json 时一行 JSON，`unified_diff` 是同一份 diff。
 
 其他：
       --quit-without-save
@@ -127,9 +135,8 @@ ProjectDocs editor {VERSION} — 启动极快、打开时间与文件大小无�
                          源编码）。要接着编辑导出结果，重新打开它即可。
 
 未实现（刻意做成一节，避免误以为能用）：
-  --diff <a> <b>         并排对比两个文件
-                         只解析参数并以退出码 3 退出，不会打开任何窗口。
-                         （只给一个文件时是参数错误，退出 2。）
+  当前没有未实现的命令行选项。`--diff` 自阶段四 2.1 起已实现。
+  （非命令行的能力清单见下面「还没有的功能」。）
 
 还没有的功能（不是命令行选项；清单来自 `UNIMPLEMENTED_FEATURES`，
 由 conformance 测试与 README 对拍）：
@@ -150,10 +157,10 @@ ProjectDocs editor {VERSION} — 启动极快、打开时间与文件大小无�
     （不带窗口的短路径没有 window/t1_us 等字段，而有 \"window\":false。）
 
 退出码：
-  0    正常（含 --help / --version / 关窗退出）
-  1    打开失败（不存在、是目录、无读取权限、打开后被改动……）
+  0    正常（含 --help / --version / 关窗退出 / --diff 跑完）
+  1    打开/读取失败（不存在、是目录、无读取权限、打开后被改动……）
   2    参数错误（未知选项、缺少取值、--diff 的操作数个数不对）
-  3    未实现的功能（当前只有 --diff）
+  3    保留（曾表示「未实现的功能」；阶段四 2.1 起没有命令使用）
   4    窗口创建失败（平台层错误；环境问题而非用法问题）
 
 键位（编辑）：
@@ -238,30 +245,6 @@ pub fn no_file_json() -> String {
     )
 }
 
-/// 报告 `--diff` 未实现（SPEC §9.2 的 `--diff`，属阶段三）。
-///
-/// 文字里必须出现「未实现」与「阶段三」：前者说明现在不能用，后者说明什么时候能用。
-pub fn report_diff_unimplemented(a: &str, b: &str) {
-    eprintln!("editor {VERSION}：--diff 未实现 —— 差异对比属于阶段三，未实现。");
-    eprintln!("  参数已识别：a = {a}，b = {b}");
-    eprintln!("  本命令不打开窗口，退出码 {EXIT_UNSUPPORTED}。");
-}
-
-/// `--diff` 未实现的 JSON 版。
-pub fn diff_unimplemented_json(a: &str, b: &str) -> String {
-    format!(
-        concat!(
-            "{{\"probe\":\"editor\",\"ok\":false,\"exit_code\":{},",
-            "\"feature\":\"diff\",\"implemented\":false,",
-            "\"error\":\"--diff 未实现：差异对比属于阶段三\",",
-            "\"a\":\"{}\",\"b\":\"{}\"}}"
-        ),
-        EXIT_UNSUPPORTED,
-        crate::report::escape(a),
-        crate::report::escape(b),
-    )
-}
-
 /// 参数错误的统一措辞（退出码 2）。
 ///
 /// 两份文字（人读 / JSON）在同一个函数里，是为了让「同一种失败在两种模式下
@@ -337,13 +320,19 @@ mod tests {
         for s in [
             print_version_json(),
             no_file_json(),
-            diff_unimplemented_json(r"C:\a.txt", "b.txt"),
             usage_error("未知参数：--nope", true),
         ] {
             assert_eq!(s.lines().count(), 1, "{s}");
             assert!(s.starts_with('{') && s.ends_with('}'), "{s}");
         }
-        assert!(diff_unimplemented_json("a", "b").contains("\"exit_code\":3"));
         assert!(usage_error("x", true).contains("\"exit_code\":2"));
+    }
+
+    #[test]
+    fn help_lists_diff_as_implemented_and_keeps_exit_code_three_reserved() {
+        // 2.1 之后帮助里不能再把 `--diff` 写在「未实现」下 —— 那正是旧版最容易
+        // 误导人的一行（用户唯一会读到的清单）。
+        assert!(UNIMPLEMENTED_FEATURES.iter().all(|f| !f.contains("--diff")));
+        assert_eq!(EXIT_UNSUPPORTED, 3, "编号保留，不换含义");
     }
 }

@@ -76,10 +76,10 @@
     窗口会留在桌面上，按 Alt+F4 或关掉即可。
 
 .PARAMETER Bench
-    **跑全部基准**（13 个 bin），结果落到 `benchdata/results/<stamp>.json`
+    **跑全部基准**（14 个 bin），结果落到 `benchdata/results/<stamp>.json`
     （每行一个基准的 JSON 输出），并把每个基准「回答什么问题」打出来。
 
-    13 个基准各自回答一个问题（这正是 SPEC §13「每个只回答一个问题」的落实）：
+    14 个基准各自回答一个问题（这正是 SPEC §13「每个只回答一个问题」的落实）：
       gen       能不能在秒级造出一个指定大小/行密度的测试文件？（不做测量）
       open      打开要多久？它与文件大小有关吗？（映射 / 首屏 / 全索引）
       bw        扫描吞吐与线程扩展性 —— 「索引必须并行」的直接验证
@@ -93,6 +93,7 @@
       save      保存要多久、峰值额外内存多少、等长档是否真的只写改动字节？（NFR-2.2）
       search    1 GB 里搜一个词组：多久出首结果（NFR-1.7 的 1 s）、多久扫完、取消延迟？
       highlight 一屏 26 行着色多久（≤ 8 ms？）、回扫 256 行代价、四档各是多少？（§8.1）
+      diff      比较两个文件要多久、峰值额外内存多少？（2.1：1 GiB vs 1 GiB 的内存上界）
 
     用法：
       .\run.ps1 -Bench                    跑全部
@@ -523,7 +524,7 @@ if ($PSBoundParameters.ContainsKey('Bench') -or $BenchOnly) {
     $lines = New-Object System.Collections.Generic.List[string]
 
     # 要跑哪些（裸 `-Bench` 跑全部；`-BenchOnly open,scroll` 只跑指定的）。
-    $all = @('gen', 'open', 'bw', 'probe', 'tb2', 'scroll', 'edit', 'keystroke', 'save', 'search', 'startup', 'tier', 'highlight')
+    $all = @('gen', 'open', 'bw', 'probe', 'tb2', 'scroll', 'edit', 'keystroke', 'save', 'search', 'startup', 'tier', 'highlight', 'diff')
     $wanted = if ($BenchOnly) {
         ($BenchOnly -join ',') -split '[,\s]+' | Where-Object { $_ }
     } else {
@@ -550,6 +551,7 @@ if ($PSBoundParameters.ContainsKey('Bench') -or $BenchOnly) {
         startup = '真的启动一次 editor，T1（main → 首帧提交）是多少？T3（→ 可输入）又是多少？'
         tier    = '这个文件被判到哪一档？超长行会不会卡死？'
         highlight = '一屏 26 行着色多久（≤ 8 ms？）、回扫 256 行代价、四档各是多少？（P8 / SPEC §8）'
+        diff    = '比较两个文件要多久、峰值额外内存多少？（2.1：「1 GiB vs 1 GiB 的内存上界要实测」）'
     }
 
     function Invoke-Bench {
@@ -679,6 +681,15 @@ if ($PSBoundParameters.ContainsKey('Bench') -or $BenchOnly) {
         Invoke-Bench highlight @('--path', $hlBig, '--runs', '10') '4.3 MB 同名源码：成本应当与上一个同一量级'
         Invoke-Bench highlight @('--path', $srcRs, '--runs', '10', '--tier', 'structural') '结构档：仅结构色'
         Invoke-Bench highlight @('--path', $srcRs, '--runs', '10', '--tier', 'plain') '纯文本档：不着色'
+    }
+    if ($wanted -contains 'diff') {
+        # 2.1 的验收是「1 GiB vs 1 GiB 的内存上界要实测」。三行分别是：
+        #   ① 8 MiB 相同文件（短路路径的日常形状）；
+        #   ② **1 GiB vs 1 GiB 相同**（内存上界的直接答案：应当只有两个 1 MiB 缓冲）；
+        #   ③ 1 GiB vs 1 GiB **只改一个字节**（复制不在计时内；测中间段裁剪）。
+        Invoke-Bench diff @('--a', $s8m, '--b', $s8m) '相同文件：短路，峰值只该有两个 1 MiB 缓冲'
+        Invoke-Bench diff @('--a', $s1g, '--b', $s1g) '**1 GiB vs 1 GiB 相同**：2.1 的内存上界'
+        Invoke-Bench diff @('--a', $s1g, '--mutate') '1 GiB vs 1 GiB 只改一字节（复制不计入耗时）'
     }
 
     Set-Content -Path $resultFile -Value $lines -Encoding UTF8

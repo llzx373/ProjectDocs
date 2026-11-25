@@ -87,6 +87,13 @@ path = "src/bin/search.rs"
 name = "highlight"
 path = "src/bin/highlight.rs"
 
+# `diff`：比较两个文件要多久、**峰值额外内存多少** —— 阶段四 2.1 的验收
+# （PLAN §5：「1 GiB vs 1 GiB 的内存上界要实测」）。`--mutate` 会复制一份并把
+# 中间一个字节改掉，用来量「只改一行」的 1 GiB vs 1 GiB。
+[[bin]]
+name = "diff"
+path = "src/bin/diff.rs"
+
 [dependencies]
 projectdocs-core.workspace = true
 projectdocs-highlight.workspace = true

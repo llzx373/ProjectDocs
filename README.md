@@ -59,6 +59,10 @@
 - **Markdown**：结构色 + 围栏内嵌高亮 + **粗体/斜体**（`Context` 仍是 1 字节）+
   **大纲侧栏**（`Ctrl+Shift+O`）+ **按标题折叠** + **自绘预览**（`Ctrl+Shift+V`，
   大文档滚动读量**恒定 75,776 B**）+ **预览跟随正文滚动**（单向）；
+- **`--diff <a> <b>`**（阶段四 2.1）：行级统一 diff 到 stdout，不开窗口，成功即退出 0；
+  **1 GiB vs 1 GiB 峰值额外内存 2 MiB**（相同文件与只改一字节都是）——先做字节级
+  前后缀裁剪，中间段才建行表。`--json` 给同一份 diff + 统计；中间段超过 12M 行时
+  `degraded:true`（**不假装比较过**），输出超过 16 MiB 时 `truncated:true`；
 - 阶段一的全部能力：滚动（123 µs/帧、每帧读 128 KiB 且与大小无关）、`Ctrl+G` 跳转到行、
   `Ctrl+End` 跳到末尾、编码/换行/语言识别、命令行 `文件:行:列`、`--wait`、`--json`、
   `--startuptime`。
@@ -81,7 +85,6 @@
 - **`@符号` 不是真符号索引**（是轻量模式索引，不区分作用域、会被注释/字符串骗到）；
   **`#文本` 有上界**（2000 文件 × 1 MiB，撞界标截断）；
 - **多光标 / 列选择**（FR-2.3）；
-- **`--diff`**：明确未实现，退出码 **3**；
 - **落盘模式**真正落盘（FR-1.7）：只做检测（> 2 GiB 显示 `[落盘模式]`）；
 - **软换行 × 折叠的叠加**：两者同时开着时，上下移动仍按**可见缓冲行**走（折叠表优先）；
   两张映射表的合成留待后续批次。单独开软换行时，Up/Down/PageUp/PageDown 按视觉行走；
@@ -189,7 +192,7 @@
 | **最近文件**（FR-6.3） | ✅ **已实现（批次 2.4）** | 按工作区隔离、**零配置可用**（不写配置文件也能工作，三条边界各有测试）；启动零 IO 新增（`recent::RECENT_READS`） |
 | **项目级搜索**（FR-3.7） | ✅ **已实现（批次 3）** | `Ctrl+Shift+F`。遵守 `.gitignore`（注释/否定/尾 `/`/`**`/字符类/逐级合并/CRLF 全支持，27 条测试）；20 万文件**首结果 120 ms**（预算 1 s）、取消延迟 **max 267 µs**；结果列表自绘 + 虚拟化 + 点击导航 |
 | **多文档 + 标签栏**（批次 1） | ✅ **已实现（批次 1.1 / 1.2）** | `editor a.txt b.txt` 各占一个标签；`Ctrl+Tab` / `Ctrl+Shift+Tab` 切换、`Ctrl+W` 关闭、单击切标签。**切标签不丢光标/选区/滚动位置**；每文件独立索引/撤销/侧车 |
-| **`--diff`（差异对比）** | ❌ **未实现** | 现在会明确报错并退出 **3**（不假装实现），`--json` 也给 `"implemented":false`。**阶段四批次 2.1 + 2.2 一起做**（共用差异模型），见 [phase-4 计划](research/phase-4/PLAN.md) |
+| **`--diff`（差异对比）** | ✅ **已实现（批次 2.1）** | `--diff <a> <b>` 输出行级统一 diff（`---` / `+++` / `@@` / `-+ ` 行）到 stdout，不开窗口，**成功即退出 0**（文件相同也是 0；差异由输出表达）。核心在 `crates/core/src/diff.rs`：字节级前后缀裁剪 + 中间段行表 + 小段 Myers / 大段前瞻贪心；**1 GiB vs 1 GiB 峰值额外内存 2 MiB**（相同与只改一字节都是）。`--json` 一行给 `identical` / `added` / `removed` / `hunks` / `bytes_read` / `table_bytes` / `unified_diff`。**如实边界**：中间段超过 12M 行 `degraded:true`（不假装逐行比较）；输出超过 16 MiB `truncated:true`。全量替换预览仍属 2.2 |
 | 另存为时**换编码 / 换行符**（FR-2.8 后半段） | ✅ **已实现（批次 1.4）** | `--save-as <目标> --encoding <名> [--eol <名>]`，**永远是全量重写**（换编码后每个字节的含义都变，原位写不成立）。6 种编码（utf8/utf8bom/utf16le/utf16be/gb18030/latin1）+ 3 种换行。**语义是「导出」**：原文件不动、编辑器不接管目标（内存里的字节仍是源编码，接管会让下次 `Ctrl+S` 写坏它），要接着编辑就重新打开。分块转码，峰值内存与文件大小无关；Latin-1 的有损替换**如实计数**。交互式 `Ctrl+Shift+S` 仍只换路径（下拉框属于自绘 UI，另一批） |
 | **HTML / XML 标签名着色** | ❌ **未实现** | 只着色属性字符串与注释；`<div>` 的 `div` 是默认色 |
 | **2 个变体回落纯文本** | ❌ **未实现（部分刻意）** | 落到 `DEF_PLAIN` 的 2 个：**Assembly** / **PlainText**。**Assembly 是有意的**：x86/ARM 的助记符不是关键字（`mov`/`ldr`/`xor` 有几百条且随指令集增长），用「标识符 → 关键字表」这条判据会得到一张枚举不完的表加大量错色，所以宁可不着色。另有 9 个**借用**别人的表：Scala / Groovy / Gradle → Java、Dart / Swift → TS、ObjC → C、Dockerfile → Shell、Jsonc → Json、Scss → Css。**批次 0.5 已补齐 14 份**：Haskell / Elixir / Erlang / Clojure / Nim / Julia / R / LaTeX / Fortran / Matlab / Ada / VimScript / Protobuf / GraphQL。**批次 0.6 补了 2 份**：**Log**（行首时间戳 + 级别词）/ **Csv**（引号字段） |
@@ -508,9 +511,10 @@ R3 的实测（保留作对照）：8 MiB 首屏布局 128 µs、1 GiB 150 µs �
 | `save` | 保存要多久、峰值额外内存多少、等长档是否真的只写改动字节？（NFR-2.2 / §6.3） |
 | `search` | 1 GB 里搜一个词组：多久出首结果（NFR-1.7 的 1 s）、多久扫完、扫了多少字节、取消延迟？ |
 | `highlight` | 一屏 26 行着色多久（≤ 8 ms？）、回扫 256 行代价、四档各是多少？（§8.1 / §8.2） |
+| `diff` | 比较两个文件要多久、**峰值额外内存多少**？1 GiB vs 1 GiB 的上界是多少？（2.1） |
 
 ```powershell
-# 一把梭：全部 13 个 bin（30 行 JSON），结果落 benchdata\results\<stamp>.json
+# 一把梭：全部 14 个 bin（30+ 行 JSON），结果落 benchdata\results\<stamp>.json
 .\run.ps1 -Bench
 .\run.ps1 -BenchOnly open,scroll
 
@@ -646,7 +650,7 @@ NTFS 不会自动把 `SetEndOfFile` 的结果标成稀疏，必须先打 `FSCTL_
 .\run.ps1 -Open benchdata\s1g.bin # 弹出窗口并打开该文件（肉眼验收入口）
 .\run.ps1 -Open sample\hello.md   # 小样例：CJK 宽度 / Tab / emoji / 长行裁剪
 .\run.ps1 -Probe startup          # T1（main → 首帧提交）跨进程测量，两种启动顺序各 20 次
-.\run.ps1 -Bench                  # 跑全部 13 个基准，结果落 benchdata\results\<stamp>.json
+.\run.ps1 -Bench                  # 跑全部 14 个基准，结果落 benchdata\results\<stamp>.json
 .\run.ps1 -BenchOnly open,scroll  # 只跑指定的几个基准
 .\run.ps1 -Run --version          # 运行 editor，参数原样透传
 .\run.ps1 -Run --startuptime --version
@@ -660,7 +664,7 @@ NTFS 不会自动把 `SetEndOfFile` 的结果标成稀疏，必须先打 `FSCTL_
 
 ```
 editor <文件>[:行[:列]]     打开并定位（行 1 基；列被解析并记录，只读阶段无光标）
-editor --diff <a> <b>       ❌ 未实现（阶段三）→ 明确报错，退出码 3
+editor --diff <a> <b>       行级统一 diff 到 stdout（不开窗口；成功即退出 0）
 editor --wait <文件>        阻塞到窗口关闭才退出（供外部工具 / AI 接口调用）
 editor --json ...           所有诊断输出改成一行 JSON 到 stdout
 editor --startuptime        输出各阶段耗时（人读走 stderr；--json 时并成一行）
@@ -670,10 +674,10 @@ editor --startuptime        输出各阶段耗时（人读走 stderr；--json �
 
 | 码 | 含义 |
 |---|---|
-| 0 | 正常（含 `--help` / `--version` / 关窗退出） |
-| 1 | 打开失败（不存在、是目录、无读取权限、打开后被改动……） |
+| 0 | 正常（含 `--help` / `--version` / 关窗退出 / `--diff` 跑完） |
+| 1 | 打开/读取失败（不存在、是目录、无读取权限、打开后被改动……） |
 | 2 | 参数错误（未知选项、缺少取值、`--diff` 操作数个数不对） |
-| 3 | 未实现的功能（当前只有 `--diff`） |
+| 3 | 保留（曾表示「未实现的功能」；阶段四 2.1 起没有命令使用） |
 | 4 | 窗口创建失败（平台层错误；环境问题而非用法问题） |
 
 ```powershell
@@ -687,6 +691,10 @@ editor --json --startuptime benchdata\s1g.bin --quit-after-first-frame
  "file_bytes":1073741824,"map_us":115,...,"tier":"structural","encoding":"UTF-8",
  "eol":"LF","language":"纯文本","window":true,"t1_us":33858,...,"located_line":0}
 
+# --diff：统一 diff 到 stdout，摘要到 stderr；成功退出 0
+editor --diff a.txt b.txt
+editor --json --diff a.txt b.txt    # 一行 JSON（含 unified_diff / added / removed / 内存量）
+
 # --wait：进程在窗口关闭前不退出（脚本里用 Start-Process -PassThru 验证）
 $p = Start-Process editor -ArgumentList '--json','--wait','sample\hello.md' -PassThru
 $p.HasExited   # → False（窗口还开着）
@@ -697,9 +705,10 @@ $p.CloseMainWindow(); $p.WaitForExit(); $p.HasExited   # → True
 差别在于**契约**：不带时退出意味着「程序跑完了」，带时退出意味着「用户看完了」。
 它不跟踪修改、不返回选中文本 —— 那是阶段二的 AI 接口。
 
-**`--help` 里刻意写明的「未实现」**：`--diff` 单列一节并标出退出码 3，
-另有「本阶段还没有的功能」一节点名正则搜索、预览、实时重载、落盘模式。
-一份写着支持、跑起来却给 3 的帮助比没有帮助更坏。
+**`--help` 里的「未实现」**：阶段四 2.1 之后**没有未实现的命令行选项**（`--diff` 已落地，
+退出码 3 保留为历史编号）。帮助里的「还没有的功能」一节只列非命令行能力（正则搜索、
+多光标、落盘模式等），由 `UNIMPLEMENTED_FEATURES` 常量渲染并与本 README 对拍。
+一份写着支持、跑起来却做不到的帮助比没有帮助更坏。
 
 ### 启动顺序（R2 起，**顺序本身是需求**）
 
@@ -795,7 +804,7 @@ ProjectDocs/
 │   ├── testutil/           # 测试临时目录收归仓库内（仅测试用）
 │   └── conformance/        # **文档一致性测试**（P9）：读 README/SPEC/run.ps1 断言集合与计数
 └── benches/                # projectdocs-benches：[[bin]] gen / open / bw / probe / tb2 / scroll / edit /
-                            #   startup / tier / keystroke / save / search / highlight（13 个）
+                            #   startup / tier / keystroke / save / search / highlight / diff（14 个）
 ```
 
 依赖方向：`core ← text ← shell`、`core ← text ← highlight ← shell`、`core ← text ← benches`、

@@ -3,8 +3,9 @@
 //! # 本阶段的范围（R8 收尾）
 //!
 //! **只读浏览**：真的弹出窗口、真的能滚动/跳转、能打开 1 GiB 与单行 100 MB 的文件。
-//! R8 把 SPEC §9.2 的命令行接口补齐（`文件:行:列` / `--wait` / `--json` / `--diff`
-//! 的明确报错），并把 R1–R7 的数字汇编成 `research/phase-1/RESULTS.md`。
+//! R8 把 SPEC §9.2 的命令行接口补齐（`文件:行:列` / `--wait` / `--json` / `--diff`），
+//! 并把 R1–R7 的数字汇编成 `research/phase-1/RESULTS.md`。
+//! **阶段四 2.1** 把 `--diff` 从「明确报错」变成真正的行级统一 diff。
 //!
 //! # 启动路径纪律（SPEC §7.1 / 调研报告 T1）
 //!
@@ -21,7 +22,7 @@
 //! | 0 | 正常（含 `--help` / `--version` / 关窗退出） |
 //! | 1 | 打开失败（不存在、是目录、打开后被改动……） |
 //! | 2 | 参数错误（未知选项、缺取值、`--diff` 操作数个数不对） |
-//! | 3 | 未实现的功能（本阶段只有 `--diff`） |
+//! | 3 | 保留（曾表示「未实现的功能」；阶段四 2.1 起没有命令使用） |
 //! | 4 | 窗口创建失败（平台层错误） |
 //!
 //! **`--json` 时退出码不变** —— JSON 是输出版式，不是另一套语义。脚本可以既读
@@ -426,16 +427,15 @@ fn main() -> ExitCode {
             ExitCode::from(cli::EXIT_OK)
         }
         Action::Diff { a, b } => {
-            // SPEC §9.2 的 `--diff` 属阶段三。**明确报错并给退出码 3**，
-            // 而不是像 R0–R7 那样「接受并忽略」—— 后者会让脚本以为对比跑过了。
-            if parsed.json {
-                println!("{}", cli::diff_unimplemented_json(a, b));
-            } else {
-                cli::report_diff_unimplemented(a, b);
+            let code = diff_run(a, b, &parsed);
+            trace.mark("diff_done");
+            // `--json` 的契约是**一行**；`report_trace` 在 JSON 模式下会再打一行
+            // `{"probe":"startuptime",...}`，所以差异命令不调用它。差异自己的 JSON
+            // 里已经有 `elapsed_us`，`--startuptime` 在这里没有额外信息可给。
+            if parsed.startuptime && !parsed.json {
+                eprint!("{}", trace.report());
             }
-            trace.mark("diff_unimplemented");
-            report_trace(&parsed, &trace);
-            ExitCode::from(cli::EXIT_UNSUPPORTED)
+            code
         }
         Action::NoFile => {
             // 没有文件参数 —— 两条完全不同的路径，取决于「谁在启动我们」：
@@ -528,6 +528,130 @@ fn main() -> ExitCode {
         Action::Open { path, .. } if parsed.reload_probe => reload_probe(path, &parsed),
         Action::Open { path, .. } => run(path, &parsed, &mut trace),
     }
+}
+
+/// **阶段四 2.1**：`--diff <a> <b>` —— 行级统一 diff（无窗口）。
+///
+/// # 输出
+///
+/// - 默认：统一 diff 写 **stdout**（`---` / `+++` / `@@` / `-+ ` 行），一行摘要写 stderr。
+///   两个文件的行内容相同时 stdout 为空（与 GNU diff 一致）。
+/// - `--json`：**一行** JSON 到 stdout，`unified_diff` 字段是同一份 diff 的字符串版
+///   （非 UTF-8 字节按 `U+FFFD` 显示；要逐字节比对请用默认模式）。
+///
+/// # 退出码
+///
+/// **成功就是 0，不管两个文件是否相同**（PLAN §5 的 2.1 验收）。这与 GNU diff 的
+/// 「有差异返回 1」不同：本项目把退出码留给「命令有没有跑成」，差异是**数据**，
+/// 由 `identical` 字段表达。
+///
+/// # 降级与截断（都是如实字段，不是静默行为）
+///
+/// - `degraded:true`：中间段行数超过行表上界，**没有逐行比较**，`hunks` 为空；
+/// - `truncated:true`：输出上界命中，`hunks` 是完整 hunk 的前缀，`omitted_hunks` 是没显示的个数。
+///
+/// 两种情况下 stdout 里的内容仍然是合法、行号自洽的统一 diff（降级时为空）。
+fn diff_run(a: &str, b: &str, parsed: &ParsedArgs) -> ExitCode {
+    use std::io::Write as _;
+
+    let pa = std::path::Path::new(a);
+    let pb = std::path::Path::new(b);
+    if !pa.is_file() {
+        eprintln!("editor {VERSION}：--diff 的第一个参数不是文件：{a}");
+        return ExitCode::from(cli::EXIT_FAILURE);
+    }
+    if !pb.is_file() {
+        eprintln!("editor {VERSION}：--diff 的第二个参数不是文件：{b}");
+        return ExitCode::from(cli::EXIT_FAILURE);
+    }
+
+    let started = Instant::now();
+    let diff = match projectdocs_core::diff_files(pa, pb, projectdocs_core::DiffOptions::default()) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("editor {VERSION}：--diff 读文件失败：{e}");
+            return ExitCode::from(cli::EXIT_FAILURE);
+        }
+    };
+    let elapsed_us = started.elapsed().as_micros();
+
+    if parsed.json {
+        let unified = diff.unified_lossy(a, b);
+        let diff_bytes = diff.unified_bytes(a, b).len();
+        println!(
+            concat!(
+                "{{\"probe\":\"diff\",\"ok\":true,\"exit_code\":0,",
+                "\"a\":\"{}\",\"b\":\"{}\",\"identical\":{},\"eol_only\":{},",
+                "\"degraded\":{},\"truncated\":{},\"old_lines\":{},\"new_lines\":{},",
+                "\"added\":{},\"removed\":{},\"hunks\":{},\"omitted_hunks\":{},",
+                "\"bytes_read\":{},\"table_bytes\":{},\"diff_bytes\":{},\"elapsed_us\":{},",
+                "\"unified_diff\":\"{}\"}}"
+            ),
+            report::escape(a),
+            report::escape(b),
+            diff.identical,
+            diff.eol_only,
+            diff.degraded,
+            diff.truncated,
+            diff.old_lines,
+            diff.new_lines,
+            diff.added,
+            diff.removed,
+            diff.hunks.len(),
+            diff.omitted_hunks,
+            diff.bytes_read,
+            diff.table_bytes,
+            diff_bytes,
+            elapsed_us,
+            report::escape(&unified),
+        );
+        return ExitCode::from(cli::EXIT_OK);
+    }
+
+    if diff.degraded {
+        eprintln!(
+            "diff {a} → {b}：中间段超过逐行比较上限（旧 {old} 行 / 新 {new} 行），\
+             未生成 diff —— +{added} -{removed} 是按行数统计，不是逐行结果",
+            old = diff.old_lines,
+            new = diff.new_lines,
+            added = diff.added,
+            removed = diff.removed,
+        );
+        return ExitCode::from(cli::EXIT_OK);
+    }
+    if diff.identical {
+        eprintln!(
+            "diff {a} → {b}：行内容相同{}",
+            if diff.eol_only {
+                "（字节不同：只有行尾风格不同）"
+            } else {
+                ""
+            }
+        );
+        return ExitCode::from(cli::EXIT_OK);
+    }
+
+    let bytes = diff.unified_bytes(a, b);
+    let mut out = std::io::stdout().lock();
+    if let Err(e) = out.write_all(&bytes).and_then(|()| out.flush()) {
+        eprintln!("editor {VERSION}：--diff 写 stdout 失败：{e}");
+        return ExitCode::from(cli::EXIT_FAILURE);
+    }
+    eprintln!(
+        "diff {a} → {b}：+{} -{}，{} 个 hunk；读了 {} 字节、行表 {} 字节，{} µs{}",
+        diff.added,
+        diff.removed,
+        diff.hunks.len(),
+        diff.bytes_read,
+        diff.table_bytes,
+        elapsed_us,
+        if diff.truncated {
+            format!("（输出截断：还有 {} 个 hunk 未显示）", diff.omitted_hunks)
+        } else {
+            String::new()
+        }
+    );
+    ExitCode::from(cli::EXIT_OK)
 }
 
 /// **批次 3.2 的验收命令**：在 20 万文件的仓库里搜一个词，量**首结果**耗时。

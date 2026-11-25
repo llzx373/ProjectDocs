@@ -530,7 +530,7 @@ Precise Layer（可选，异步）：结构化增量解析
 
 ```
 editor <文件>[:行[:列]]        # 打开并定位
-editor --diff <a> <b>          # 对比
+editor --diff <a> <b>          # 行级统一 diff 到 stdout（阶段四 2.1 已实现；成功退出 0）
 editor --wait <文件>           # 阻塞直到关闭（供外部工具调用）
 editor --json ...              # 机器可读输出
 editor --startuptime           # 输出各阶段耗时
@@ -677,8 +677,9 @@ ProjectDocs/
 | **`save`** | **保存要多久、峰值额外内存多少、等长档是不是真的只写改动字节**（P5 追加） | **等长档 `bytes_written == 1`（1 GiB 改 1 字节）；峰值额外内存 ≤ 16 MiB 且与文件大小无关。实测 4,194,740 B（8 MiB 与 1 GiB 相同）、1 GiB 等长 253,958 µs / 全量 1.88 s** |
 | **`search`** | **1 GB 里搜一个词组：多久出首结果、多久扫完、扫了多少字节、取消延迟**（P7 追加） | **首结果 ≤ 1 s（NFR-1.7）；取消延迟 ≤ 200 ms（NFR-2.4）；`bytes_scanned` ≈ 文件大小。实测首结果 1.7 ms（有命中）、取消延迟 490 µs** |
 | **`highlight`** | **一屏 26 行着色多久、回扫 256 行的代价、四档各是多少**（P8 追加） | **一屏 ≤ 8 ms（与滚动帧同一预算，因为高亮挂在滚动路径上）。实测 48 µs（余量 167×），37 KB 与 7.4 MB 源码同量级** |
+| **`diff`** | **比较两个文件要多久、峰值额外内存多少**（阶段四 2.1 追加） | **1 GiB vs 1 GiB 的峰值额外内存 ≤ 8 MiB（只该有两个 1 MiB 读取缓冲）；相同文件与只改一字节都实测 2,097,152 B。中间段超过 12M 行时 `degraded:true`（不假装逐行比较）；输出超过 16 MiB 时 `truncated:true`** |
 
-一键运行：`.\run.ps1 -Bench`（全部 13 个 bin，结果落 `benchdata/results/<stamp>.json`）；
+一键运行：`.\run.ps1 -Bench`（全部 14 个 bin，结果落 `benchdata/results/<stamp>.json`）；
 提交前自查：`.\run.ps1 -Verify`（构建零警告 + 全部测试 + 7 项基准硬断言）。
 阶段一的完整实测与偏差归因见 [research/phase-1/RESULTS.md](research/phase-1/RESULTS.md)，
 阶段二的成果汇编（验收总表 / 未实现清单 / 诚实性抽查 / bug 总表）见

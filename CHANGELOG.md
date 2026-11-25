@@ -6,6 +6,67 @@
 
 ## [未发布]
 
+> ### 阶段四批次 2.1 —— `--diff` 从「明确报错」变成行级统一 diff
+>
+> **一句话结论**：`editor --diff <a> <b>` 现在输出真正的统一 diff 到 stdout，
+> 不开窗口、成功即退出 **0**；`--json` 一行给出统计 + 同一份 diff。
+> **1 GiB vs 1 GiB 的峰值额外内存实测 2,097,152 B（2 MiB）** —— 相同文件与只改
+> 一字节都是，因为先做字节级前后缀裁剪，只有中间段才建行表。
+>
+> 终态：`cargo test --workspace` **1503 passed / 0 failed**、
+> `cargo build --release` **零警告**、`run.ps1 -Verify` **9 项硬断言全过**
+> （T3 **46,912 µs** ≤ 120,000）。新增第 **14** 个基准 `diff`。
+
+### 新增
+
+- **阶段四 2.1：`--diff <a> <b>`（行级统一 diff）**
+  - **新模块 `crates/core/src/diff.rs`**（无第三方依赖）：
+    - **字节级前后缀裁剪**：相同文件只付两个 1 MiB 缓冲；只改一行时中间段只剩那一行
+      附近。1 GiB 相同文件 `bytes_read = 2,147,483,648`、`table_bytes = 0`。
+    - **中间段行表**：每行 `hash: u64` + `offset: u64`；上限 12,000,000 行。
+      超了 `degraded = true`，**不假装逐行比较**。
+    - **对齐算法**：小中间段（`n+m ≤ 20,000`，`D ≤ 1024`）走 Myers（重复行里也能
+      给出最小编辑）；大中间段走前瞻贪心（`O(W)` 额外空间）。两者都断言「按顺序
+      应用编辑后重建 B」。
+    - **统一 diff 模型**：`Hunk` / `DiffLine` / `LineKind`，输出上限 200,000 行 /
+      16 MiB；超了只保留**完整的** hunk 并报 `truncated`。
+  - **CLI（`crates/shell/src/main.rs` 的 `diff_run`）**：统一 diff 走 stdout、
+    一行摘要走 stderr；`--json` 是**一行**（`probe:"diff"` + `identical` /
+    `added` / `removed` / `hunks` / `bytes_read` / `table_bytes` / `unified_diff`）。
+    `--diff` 不再走退出码 3；常量 `EXIT_UNSUPPORTED: u8 = 3` **保留但无人使用**
+    （编号不换含义），`--help` 的「未实现」一节现在是「没有未实现的命令行选项」。
+  - **新基准 `benches/src/bin/diff.rs`**：带记账型全局分配器（只统计本线程），
+    硬断言「相同文件 `identical == true` 且峰值 ≤ 8 MiB」「非降级/非截断时
+    `hunks > 0`」「峰值 ≤ 512 MiB」。`--mutate` 复制一份并在中间改一字节，
+    用来量「1 GiB vs 1 GiB 只改一行」。
+  - **测试 +19**：identical / insert / delete / replace / 远距双 hunk / 邻接合并 /
+    边界上下文 / 无末尾行尾 / 仅有行尾差异 / CRLF 与 LF / 非法 UTF-8 /
+    空文件双向 / hunk 重建 B / **120 组随机重建** / 重复行仍是一个 hunk /
+    输出上界 / 行表上界降级 / 计数器。
+
+  #### 本机实测（`diff` 基准，release）
+
+  | 场景 | 耗时 p50 | 峰值额外内存 | 结果 |
+  |---|---|---:|---:|---|
+  | 8 MiB vs 8 MiB 相同 | **9,114 µs** | **2,097,152 B** | `identical`，0 hunk |
+  | **1 GiB vs 1 GiB 相同** | **1,040,022 µs** | **2,097,152 B** | `identical`，`table_bytes=0` |
+  | **1 GiB vs 1 GiB 只改一字节** | **1,242,259 µs** | **2,097,152 B** | +1 −1，**1 个 hunk**，行表 **224 B** |
+  | 1 GiB vs 8 MiB（全不同，最坏） | 1,681,704 µs | 336,592,913 B | 行表 8.9M 行；输出超上界 → `truncated` |
+
+  #### 如实边界（写进代码与 README，不藏）
+
+  - **行尾风格不参与行比较**：只有 `CRLF` / `LF` 不同的文件判 `eol_only:true`、
+    `hunks` 为空 —— 不输出「看起来一模一样的 −/+ 对」。最后一行有没有行尾**参与**
+    比较（`"a"` 与 `"a\n"` 不同，输出带 `\ No newline at end of file`）。
+  - **统一 diff 的输出行尾统一为 `\n`**；非 UTF-8 在默认模式原样写 stdout，
+    `--json` 里按 `from_utf8_lossy` 显示（附加 `diff_bytes` 给精确大小）。
+  - **重复行里的替换位置不保证「看起来最自然」**：`s1g.bin` 全行几乎相同，
+    Myers 仍给出最小编辑（1 个 hunk），但可能把 `+` 放在重复段的开头、`-` 放在末尾。
+    这是「最小编辑」而非「最像人写的位置」，不影响重建结果。
+  - **大中间段降级**：行数 > 12M 时 `degraded:true`、`hunks` 为空，只报行数统计；
+    **单 hunk 超过输出上界**时也会 `truncated:true` 且 `hunks` 可能为 0 —— 两种
+    情况都不输出半截 hunk。
+
 > ### 阶段四批次 1.1 补完 —— 软换行**完整接线**（1.1a–d）
 >
 > **一句话结论**：1.1 交付的「折行层 + 探针」现在已经接进实时编辑器：

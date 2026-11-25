@@ -383,17 +383,35 @@ fn regex_search_is_documented_as_unimplemented() {
     }
 }
 
-/// `--diff` **未实现**且退出码是 3（README 的退出码表与 `--help` 必须一致）。
+/// `--diff` **已实现**，退出码 3 保留为「未实现」的历史编号。
+///
+/// 阶段四 2.1 之前这条测试守的是「`--diff` 必须明确报未实现、退出 3」。
+/// 现在它守的是**相反的事实**：README 的能力表不能再把 `--diff` 标成 ❌，
+/// `cli.rs` 的常量仍然在（编号不漂移），但 `main.rs` 不再拿它当 `--diff` 的出口。
 #[test]
-fn diff_exit_code_is_three_everywhere() {
+fn diff_is_documented_as_implemented_and_exit_three_is_reserved() {
     let readme = read("README.md");
+    let line = readme
+        .lines()
+        .find(|l| l.contains("--diff") && l.starts_with('|'))
+        .expect("README 能力表里必须有一行 --diff");
     assert!(
-        readme.contains("| 3 | 未实现的功能") || readme.contains("退出码 3") || readme.contains("退出 **3**"),
-        "README 的退出码表里必须有「3 = 未实现」"
+        line.contains("已实现"),
+        "README 的 --diff 能力行必须标「已实现」：{line}"
+    );
+    assert!(
+        !line.contains("❌"),
+        "README 的 --diff 能力行不能再标 ❌：{line}"
     );
     let cli = read("crates/shell/src/cli.rs");
     assert!(
         cli.contains("EXIT_UNSUPPORTED: u8 = 3"),
-        "cli.rs 里必须有 `EXIT_UNSUPPORTED: u8 = 3`（3 = 未实现的功能，当前只有 --diff）"
+        "cli.rs 里保留 `EXIT_UNSUPPORTED: u8 = 3`（编号 3 不换含义）"
+    );
+    let main = read("crates/shell/src/main.rs");
+    assert!(
+        !main.contains("diff_unimplemented_json") && !main.contains("report_diff_unimplemented"),
+        "main.rs 里不能还有「--diff 未实现」的出口"
     );
 }
+

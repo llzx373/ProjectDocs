@@ -48,6 +48,9 @@
 //! 就能信任它。打开路径仍然只碰 64 KiB + 侧车首 1 MiB（NFR-2.4）。
 
 pub mod addbuf;
+// **阶段四 2.1**：行级文件差异（`--diff` 与替换预览共用 hunk / 统一 diff 模型）。
+// 与 UI 无关：只有字节、偏移、行号，全部判据都可以在没有窗口的地方逐项对拍。
+pub mod diff;
 pub mod document;
 pub mod edit;
 pub mod error;
@@ -64,6 +67,10 @@ pub mod trace;
 pub mod undo;
 
 pub use addbuf::AddBuffer;
+pub use diff::{
+    diff_files, DiffLine, DiffOptions, FileDiff, Hunk, LineKind, DEFAULT_CONTEXT, DEFAULT_LOOKAHEAD,
+    DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_OUTPUT_LINES, DEFAULT_MAX_TABLE_LINES,
+};
 pub use document::{
     Document, OpenOptions, FIRST_SCREEN_BYTES, TRACE_DOC_READY, TRACE_FIRST_SCREEN_SCAN,
 };
