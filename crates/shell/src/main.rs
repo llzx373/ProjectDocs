@@ -2104,6 +2104,7 @@ fn wrap_probe(path: &str, parsed: &ParsedArgs) -> ExitCode {
         visual_rows: wrapped.rows().len(),
         max_columns: wrapped.rows().iter().map(|r| r.line.columns).max().unwrap_or(0),
         dense: wrapped.rows().windows(2).all(|w| w[0].line_no <= w[1].line_no),
+        segments_ok: segments_cover_the_window(&window, wrapped.rows()),
     };
     let wraps = got.visual_rows.saturating_sub(got.buffer_lines);
     let verdict = wrap_verdict(expected, got, columns);
@@ -2115,7 +2116,7 @@ fn wrap_probe(path: &str, parsed: &ParsedArgs) -> ExitCode {
     };
     if parsed.json {
         println!(
-            "{{\"probe\":\"wrap\",\"path\":\"{}\",\"columns\":{},\"buffer_lines\":{},\"visual_rows\":{},\"wraps\":{},\"long_lines\":{},\"max_columns\":{},\"line_no_dense\":{},\"skipped\":\"{}\",\"ok\":{}}}",
+            "{{\"probe\":\"wrap\",\"path\":\"{}\",\"columns\":{},\"buffer_lines\":{},\"visual_rows\":{},\"wraps\":{},\"long_lines\":{},\"max_columns\":{},\"line_no_dense\":{},\"segments_ok\":{},\"skipped\":\"{}\",\"ok\":{}}}",
             report::escape(path),
             columns,
             got.buffer_lines,
@@ -2124,6 +2125,7 @@ fn wrap_probe(path: &str, parsed: &ParsedArgs) -> ExitCode {
             expected.long_lines,
             got.max_columns,
             got.dense,
+            got.segments_ok,
             skipped,
             verdict.is_ok()
         );
@@ -2169,6 +2171,8 @@ struct WrapObserved {
     visual_rows: usize,
     max_columns: u32,
     dense: bool,
+    /// 每一缓冲行的段是否从 0 开始、首尾相接、铺满整行；段号与 `start_col` 是否连续。
+    segments_ok: bool,
 }
 
 /// 判据的三种通过形态。
@@ -2202,6 +2206,47 @@ fn expect_wrap(bytes: &[u8], columns: u32) -> WrapExpectation {
     e
 }
 
+/// 用 `TextView` 排出来的视觉行反过来验证：段的字节区间铺满了每一缓冲行，
+/// 段号从 0 连续递增，`start_col` 等于前面各段列数之和。
+///
+/// 这是 `RenderedRow` 三个新字段（`seg` / `seg_index` / `start_col`）的端到端
+/// 断言 —— 光有「视觉行数对得上」还不够：段边界错了照样可能数对，而光标会落错位。
+fn segments_cover_the_window(bytes: &[u8], rows: &[projectdocs_text::RenderedRow]) -> bool {
+    let mut line_no = 0u64;
+    let mut i = 0usize;
+    let mut ok = true;
+    projectdocs_text::for_each_line(bytes, 0, |_off, len, _eol| {
+        if !ok {
+            return;
+        }
+        let mut expect_start = 0u32;
+        let mut expect_index = 0u32;
+        let mut expect_col = 0u32;
+        let mut saw = false;
+        while i < rows.len() && rows[i].line_no == line_no {
+            let r = &rows[i];
+            if r.seg_index != expect_index
+                || r.seg.start != expect_start
+                || r.start_col != expect_col
+            {
+                ok = false;
+                return;
+            }
+            expect_start = r.seg.end;
+            expect_col = expect_col.saturating_add(r.line.columns);
+            expect_index += 1;
+            saw = true;
+            i += 1;
+        }
+        if !saw || expect_start != len {
+            ok = false;
+            return;
+        }
+        line_no += 1;
+    });
+    ok && i == rows.len()
+}
+
 /// **阶段四 1.1a 的唯一判据**（纯函数，可单测）。
 ///
 /// # 它怎么才会红
@@ -2231,6 +2276,9 @@ fn wrap_verdict(
     }
     if !got.dense {
         return Err("视觉行的 line_no 不是非递减 —— 坐标系坏了".to_string());
+    }
+    if !got.segments_ok {
+        return Err("视觉行的段没有铺满缓冲行（段边界 / 段号 / start_col 不一致）".to_string());
     }
     if got.max_columns > columns.max(2) {
         return Err(format!(
@@ -3642,6 +3690,7 @@ mod wrap_probe_tests {
             visual_rows,
             max_columns: 80,
             dense: true,
+            segments_ok: true,
         }
     }
 
@@ -3713,6 +3762,24 @@ mod wrap_probe_tests {
     }
 
     #[test]
+    fn broken_segments_are_red() {
+        // 视觉行数对得上，但段边界错了 —— 光标会落错位置，必须红。
+        let mut got = seen(10, 20);
+        got.segments_ok = false;
+        let err = wrap_verdict(
+            WrapExpectation {
+                buffer_lines: 10,
+                visual_rows: 20,
+                long_lines: 10,
+            },
+            got,
+            80,
+        )
+        .unwrap_err();
+        assert!(err.contains("段"), "{err}");
+    }
+
+    #[test]
     fn a_decreasing_line_number_is_red() {
         let mut got = seen(10, 20);
         got.dense = false;
@@ -3752,6 +3819,7 @@ mod wrap_probe_tests {
             visual_rows: 2,
             max_columns: 2,
             dense: true,
+            segments_ok: true,
         };
         assert_eq!(
             wrap_verdict(

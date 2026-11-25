@@ -52,12 +52,31 @@ pub const FIRST_SCREEN_READ_BYTES: u32 = 64 * 1024;
 pub const SCROLL_READ_BYTES: u32 = 128 * 1024;
 
 /// 一行在视图里的形态。
+///
+/// # 阶段四 1.1b：一个 `RenderedRow` 是**一个视觉行**，不是一整个缓冲行
+///
+/// 不换行时它们一一对应（`seg_index == 0`、`seg` 覆盖整行）。换行时同一个缓冲行
+/// 会产出多个 `RenderedRow`，它们 `line_no` 相同、`seg_index` 递增、`seg` 首尾相接。
+/// 这三个字段是「视觉行 ↔ 缓冲行」映射的**唯一数据来源** —— 光标、选区、点击、
+/// 高亮分片、滚动都必须读它们，不能靠 `row_index == line - top_line` 那条旧假设。
 #[derive(Debug, Clone, Default)]
 pub struct RenderedRow {
-    /// 行号（0 基，文档坐标）。
+    /// 行号（0 基，文档坐标；同一缓冲行的所有视觉行共用它）。
     pub line_no: u64,
     /// 排版结果（UTF-16 + 列数 + 是否截断）。
     pub line: RenderedLine,
+    /// 这个视觉行覆盖缓冲行内的字节区间 `[seg.start, seg.end)`。
+    ///
+    /// 不换行时是 `0..整行字节数`；换行时相邻两段首尾相接。
+    pub seg: crate::wrap::Segment,
+    /// 段序号（同一缓冲行的第几段，从 0 起）。
+    pub seg_index: u32,
+    /// 段起点在**缓冲行内**的屏幕列（第一段是 0，续行是前面各段的列数之和）。
+    ///
+    /// 它让「缓冲行第几列」与「这个视觉行第几列」之间只差一次加法，而不用把
+    /// 前面各段重新排一遍。Tab 在续行会重算制表位，所以这个值是**折行后**的
+    /// 真实列，不是整行排版时的列。
+    pub start_col: u32,
 }
 
 /// 首屏视图。
@@ -102,6 +121,12 @@ pub struct TextView {
     /// 这个开关由打开时决定一次（`--wrap` 或语言/档位策略），整屏一致 —— 与
     /// `encoding` 同一条纪律：同一屏的行不能一半折一半不折。
     wrap_columns: Option<u32>,
+    /// **阶段四 1.1b**：视口顶是 `top_line` 的**第几段视觉行**（0 = 行首）。
+    ///
+    /// 滚动到一条长行的中间时用它：`top_line` 仍然是那个缓冲行，但排版从
+    /// `seg_index == top_segment` 的那一段开始。不换行时恒为 0（且**不生效**）——
+    /// 于是 1.1 之前的调用点一行都不用改。
+    top_segment: u32,
 }
 
 impl TextView {
@@ -171,6 +196,19 @@ impl TextView {
     /// **阶段四 1.1**：当前的软换行列宽（`None` = 不换行）。
     pub fn wrap_columns(&self) -> Option<u32> {
         self.wrap_columns
+    }
+
+    /// **阶段四 1.1b**：从 `top_line` 的第 `segment` 段视觉行开始排版。
+    ///
+    /// 与 [`set_wrap`](Self::set_wrap) 同一条纪律：在任何 `load_*` / `layout_*`
+    /// 之前调用。不换行时这个值不生效（不会丢行）。
+    pub fn set_top_segment(&mut self, segment: u32) {
+        self.top_segment = segment;
+    }
+
+    /// 当前设定的顶段号（诊断 / 视口回写用）。
+    pub fn top_segment(&self) -> u32 {
+        self.top_segment
     }
 
     /// 是否什么都没排（空文件 / 打开失败）。
@@ -400,9 +438,23 @@ impl TextView {
                 return;
             }
             let slice = &rest[rel..rel + len as usize];
-            self.push_buffer_line(slice, buffer_line, want, max_cols, &mut row_buf);
+            // **1.1b**：只有 `top_line` 那一条缓冲行可以「从中间段开始」；它之后
+            // 的行都从第 0 段起。`skip > 0` 时顶行本来就是半截行，顶段概念不叠加。
+            let skip_seg = if skip == 0 && buffer_line == first_line {
+                self.top_segment
+            } else {
+                0
+            };
+            self.push_buffer_line(slice, buffer_line, want, max_cols, &mut row_buf, skip_seg);
             buffer_line += 1;
         });
+        // **1.1b**：`top_segment` 若把顶行整段跳过了（防御：段号来自上一帧，内容
+        // 可能已经变短），视口顶要落到实际排出来的第一条。正常情形下它相等。
+        if skip == 0 && self.top_segment > 0 {
+            if let Some(first) = self.rows.first() {
+                self.top_line = first.line_no;
+            }
+        }
         // 丢掉「被截断的那半行」本身 —— 它是 `rest` 的第一项，且只有在 `skip > 0`
         // 且它确实是 `base_line` 的尾巴时才该丢。判据是「它没有行首」：
         // 它的行号就是 `base_line`，而用户要看的 `base_line` 那一行我们只拿到了后半截。
@@ -447,7 +499,14 @@ impl TextView {
         want: usize,
         max_cols: u32,
         row_buf: &mut RenderedLine,
+        skip_segments: u32,
     ) {
+        // 不换行时「顶段」不生效（否则会静默丢行，破坏 1.1 之前的逐字节等价）。
+        let skip = if self.wrap_columns.is_some() {
+            skip_segments
+        } else {
+            0
+        };
         let segs = match self.wrap_columns {
             // 不换行：一段覆盖整行（与 1.1 之前完全相同）。
             None => vec![crate::wrap::Segment {
@@ -456,18 +515,34 @@ impl TextView {
             }],
             Some(limit) => crate::wrap::segments(slice, limit.min(max_cols)),
         };
-        for seg in segs {
-            if self.rows.len() >= want {
+        // 这一缓冲行内、当前段之前一共有多少列。被 `skip_segments` 跳过的段也要
+        // 真的排一遍：下一段的 `start_col` 必须等于前面各段列数之和（Tab 在续行
+        // 会重算制表位，不能拿整行排版的结果代替）。
+        let mut start_col = 0u32;
+        for (index, seg) in segs.into_iter().enumerate() {
+            let seg_index = index as u32;
+            let visible = seg_index >= skip;
+            if visible && self.rows.len() >= want {
                 return;
             }
             let seg_bytes = &slice[seg.start as usize..seg.end as usize];
             // 续行（不是这一行的第一段）从**第 0 列**开始排版：视觉上是新的一行，
             // Tab 制表位也从 0 起算（与「新起一行」一致）。
-            layout_line(seg_bytes, 0, max_cols, row_buf);
-            self.rows.push(RenderedRow {
-                line_no,
-                line: row_buf.clone(),
-            });
+            //
+            // `max(2)`：列宽 1 时一个汉字仍占 2 列，而 `segments` 会把它单独成段。
+            // 若这里按 1 列排版，`layout_line` 会把它判成截断并**整字吞掉** ——
+            // 折行不能因为列宽窄就把字符画丢（1.1b 的单测钉住）。
+            layout_line(seg_bytes, 0, max_cols.max(2), row_buf);
+            if visible {
+                self.rows.push(RenderedRow {
+                    line_no,
+                    line: row_buf.clone(),
+                    seg,
+                    seg_index,
+                    start_col,
+                });
+            }
+            start_col = start_col.saturating_add(row_buf.columns);
         }
     }
 
@@ -507,9 +582,19 @@ impl TextView {
             }
             let slice = &text.as_bytes()[rel..rel + len as usize];
             // **阶段四 1.1**：解码路径同样支持换行（与 UTF-8 路径共用 `push_buffer_line`）。
-            self.push_buffer_line(slice, buffer_line, want, max_cols, &mut row_buf);
+            let skip_seg = if !drop_first && buffer_line == first_line {
+                self.top_segment
+            } else {
+                0
+            };
+            self.push_buffer_line(slice, buffer_line, want, max_cols, &mut row_buf, skip_seg);
             buffer_line += 1;
         });
+        if !drop_first && self.top_segment > 0 {
+            if let Some(first) = self.rows.first() {
+                self.top_line = first.line_no;
+            }
+        }
         if drop_first && !self.rows.is_empty() {
             let drop = self
                 .rows
@@ -865,6 +950,133 @@ mod tests {
         v.set_wrap(Some(10));
         v.load_first_screen(&mut doc, 3, 400).unwrap();
         assert!(v.rows().len() <= 3 + SCROLL_MARGIN, "不超过可见行 + 余量");
+        let _ = std::fs::remove_file(p);
+    }
+
+    // ── 阶段四 1.1b：视觉行的段元数据 ─────────────────────────────────
+
+    /// 拍下每个视觉行的 `(行号, 段号, 段起始列, 段字节区间)`。
+    fn meta_of(v: &TextView) -> Vec<(u64, u32, u32, u32, u32)> {
+        v.rows()
+            .iter()
+            .map(|r| (r.line_no, r.seg_index, r.start_col, r.seg.start, r.seg.end))
+            .collect()
+    }
+
+    #[test]
+    fn wrapped_rows_carry_segment_metadata() {
+        let (p, mut doc) = open(b"aaaaaaaaaaaaaaaaaaaaaaaaa\nnext\n");
+        let mut v = TextView::new();
+        v.set_wrap(Some(10));
+        v.load_first_screen(&mut doc, 10, 400).unwrap();
+        assert_eq!(
+            meta_of(&v),
+            vec![
+                (0, 0, 0, 0, 10),
+                (0, 1, 10, 10, 20),
+                (0, 2, 20, 20, 25),
+                (1, 0, 0, 0, 4),
+            ],
+            "同一缓冲行的段号递增、字节区间首尾相接、start_col 是前面各段列数之和"
+        );
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn wrap_off_rows_carry_the_whole_line_segment() {
+        let (p, mut doc) = open(b"hello\nworld\n");
+        let mut v = TextView::new();
+        v.load_first_screen(&mut doc, 10, 400).unwrap();
+        assert_eq!(meta_of(&v), vec![(0, 0, 0, 0, 5), (1, 0, 0, 0, 5)]);
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn top_segment_starts_mid_line_and_still_fills_the_budget() {
+        // 100 个字符、宽 10：顶段设成第 2 段（字节 20..30），且仍然要排满 3 行。
+        let line = vec![b'x'; 100];
+        let (p, mut doc) = open(&line);
+        let mut v = TextView::new();
+        v.set_wrap(Some(10));
+        v.set_top_segment(2);
+        v.load_first_screen(&mut doc, 3, 400).unwrap();
+        assert_eq!(
+            meta_of(&v),
+            vec![
+                (0, 2, 20, 20, 30),
+                (0, 3, 30, 30, 40),
+                (0, 4, 40, 40, 50),
+                (0, 5, 50, 50, 60),
+                (0, 6, 60, 60, 70),
+            ],
+            "从中间段开始，且预算（rows+2）不是被跳过的段吃掉的"
+        );
+        assert_eq!(v.top_line(), 0, "顶行仍是那个缓冲行");
+        assert_eq!(v.top_segment(), 2);
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn top_segment_is_ignored_when_wrap_is_off() {
+        // 不换行时设了顶段也不能丢行 —— 那是 1.1 之前的逐字节等价。
+        let (p, mut doc) = open(b"aa\nbb\ncc\n");
+        let mut v = TextView::new();
+        v.set_top_segment(2);
+        v.load_first_screen(&mut doc, 10, 400).unwrap();
+        assert_eq!(
+            rows_of(&v),
+            vec![
+                (0, "aa".to_string()),
+                (1, "bb".to_string()),
+                (2, "cc".to_string())
+            ]
+        );
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn a_wide_char_survives_a_one_column_wrap() {
+        // 列宽 1 时汉字独占一段；排版不能让 layout_line 把它截掉
+        // （`max_cols.max(2)` 的落点）。
+        let (p, mut doc) = open("世界\n".as_bytes());
+        let mut v = TextView::new();
+        v.set_wrap(Some(1));
+        v.load_first_screen(&mut doc, 10, 400).unwrap();
+        assert_eq!(
+            rows_of(&v),
+            vec![(0, "世".to_string()), (0, "界".to_string())],
+            "折行不能吞掉比列宽还宽的字符"
+        );
+        assert!(v.rows().iter().all(|r| r.line.columns == 2));
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn segments_cover_each_buffer_line_without_gaps() {
+        // 混合 CJK / Tab / ASCII：按 line_no 分组，段必须从 0 开始、首尾相接、
+        // 到整行字节长度结束。
+        let text = "a世界\tbc，def😀ghi\nsecond\tline\n";
+        let (p, mut doc) = open(text.as_bytes());
+        let mut v = TextView::new();
+        v.set_wrap(Some(7));
+        v.load_first_screen(&mut doc, 20, 400).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        let mut i = 0;
+        while i < v.rows().len() {
+            let line_no = v.rows()[i].line_no;
+            let mut expect_start = 0u32;
+            while i < v.rows().len() && v.rows()[i].line_no == line_no {
+                let r = &v.rows()[i];
+                assert_eq!(r.seg.start, expect_start, "段之间不能有空隙: {r:?}");
+                expect_start = r.seg.end;
+                i += 1;
+            }
+            assert_eq!(
+                expect_start as usize,
+                lines[line_no as usize].len(),
+                "最后一段必须覆盖到整行行尾（行 {line_no}）"
+            );
+        }
         let _ = std::fs::remove_file(p);
     }
 }

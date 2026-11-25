@@ -41,7 +41,7 @@ use crate::width::{char_width, next_char, tab_advance, Utf8Stream};
 /// `start`/`end` 是**相对这一行行首**的下标（不是文档偏移 —— 那是调用方的事）。
 /// 相邻两段首尾相接（`segments[i].end == segments[i+1].start`），拼起来覆盖
 /// `[0, 行长度)` 的前缀（可能因为 5120 列上界而**不**覆盖到行尾，见模块文档）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Segment {
     /// 段起点（行内字节下标，含）。
     pub start: u32,

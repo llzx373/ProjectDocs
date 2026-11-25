@@ -236,6 +236,11 @@ mod tests {
             rows.push(RenderedRow {
                 line_no: rows.len() as u64,
                 line,
+                seg: projectdocs_text::WrapSegment {
+                    start: 0,
+                    end: len,
+                },
+                ..RenderedRow::default()
             });
         });
         (path, doc, rows)
@@ -306,6 +311,11 @@ mod tests {
         rows.push(RenderedRow {
             line_no: 100,
             line,
+            seg: projectdocs_text::WrapSegment {
+                start: 0,
+                end: b"let target = 1;".len() as u32,
+            },
+            ..RenderedRow::default()
         });
         // 第 100 行的字节偏移 = 前 100 个 `\n` 之后。
         let off = text
