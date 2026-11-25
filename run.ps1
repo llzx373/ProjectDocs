@@ -33,7 +33,7 @@
 
 .PARAMETER Verify
     **提交前自查**：一条命令跑完「构建 + 测试 + 关键基准的硬断言」。
-    依次做四件事，任何一步失败就立刻以非零退出码停下：
+    依次做五件事，任何一步失败就立刻以非零退出码停下：
 
       ① `cargo build --release`（要求**零警告**）
       ② `cargo test --workspace`（全部测试，含 `crates/conformance` 的文档一致性测试）
@@ -44,6 +44,20 @@
          search    （1 GiB 首结果 ≤ 1 s、取消延迟 ≤ 200 ms）
          scroll    （每帧 ≤ 128 KiB、与文件大小无关）
       ④ 文档一致性（`cargo test -p projectdocs-conformance`，②已含，这里再单独点名）
+      ⑤ **T3（NFR-1.2）**：`main` →「可输入」≤ 120 ms —— 真启动一次窗口，解析
+         `editor.exe --json --startuptime --quit-after-first-message <s1g>` 的 JSON。
+         三条判据缺一不可：`t3_measured` 为真（「没测到」不能当成 0 µs）、
+         `t3_us` == `marks.input_ready`（守口径）、`t3_us` ≤ 120000 µs（守预算）。
+
+    合计 **9 项**硬断言。
+
+    > **第 ⑤ 项现在是已知会红的，这是有意的。** 实测 T3 约 1055 ms，超 120 ms 预算
+    > 约 9 倍；缺陷自阶段三起就登记着，归 `research/phase-4/PLAN.md` §3 的调查线解决。
+    > 之所以照样把它写进 `-Verify`，见 PLAN §7：一条**永远绿**的自查对已知缺陷什么也
+    > 没说（「一条不会红的断言等于没有断言」的反向应用）。所以：**不要**放宽阈值、
+    > **不要**降级成 warn —— 调查结案之前，这里的红是唯一的记账方式。
+    > 失败信息里会印出实测值、预算与倍数，并写明「这是已知缺陷，不是你这次改坏的」，
+    > 据此可以判断该不该慌。
 
     **不跑** `tb2`（1 TiB 稀疏文件要 20–30 秒，且它测的是偏移运算，不是回归判据）
     与 `bw`（吞吐受页缓存影响，不适合当红/绿判据）。
@@ -327,12 +341,92 @@ if ($Verify) {
         }
     }
 
+    # ⑤ **批次 0.7**：T3（`main` →「可输入」）的硬断言 —— NFR-1.2 的预算 120 ms。
+    #
+    # 这一项今天**故意是红的**（实测约 1055 ms，超预算约 9 倍）。为什么要把一条
+    # 已知会红的断言加进「提交前自查」，见 research/phase-4/PLAN.md §7 的反向论证：
+    # 一条**永远绿**的自查，对已知缺陷什么也没说。调查结案（PLAN §3）之前不许改阈值、
+    # 也不许降级成 warn —— 那等于把已知缺陷洗白。
+    #
+    # 与 ③④ 不同，这一项**必须解析 JSON**：`editor.exe --json --startuptime` 退出码
+    # 永远 0（启动成功），判据只能看数字。三条缺一不可：
+    #   1. `t3_measured` 必须为 true —— 否则 `--quit-after-first-frame` 那条路径会给
+    #      一个 `t3_us: 0`，「没测到」会被当成「0 µs」而假绿。**先看这一条。**
+    #   2. `t3_us` 必须等于 `marks.input_ready` —— 两者是同一次测量的两个出口，
+    #      守的是**口径**（提交 515c8d0 之前 `t3_us` 恒为 0，正是取值挪早了），
+    #      不是性能。
+    #   3. `t3_us` ≤ 120000（NFR-1.2）。
+    Write-Host '=== ⑤ T3（NFR-1.2）：main → 可输入（预算 120 ms）===' -ForegroundColor Cyan
+    $t3BudgetUs = 120000
+    if (-not (Test-Path $s1g)) {
+        $verifyFailures.Add("找不到 $s1g（T3 需要它来真实启动一次窗口）")
+        Write-Host "  ✗ T3 —— 缺少 $s1g，无法测量" -ForegroundColor Red
+    } elseif (-not (Test-Path $editorExe)) {
+        $verifyFailures.Add("找不到 $editorExe")
+        Write-Host "  ✗ T3 —— 找不到 $editorExe" -ForegroundColor Red
+    } else {
+        # 真启动一次窗口并加载 1 GiB：本机约 1–2 秒。`2>&1` 因为有 stderr 混入，
+        # 照 ③ 节的形状只挑以 `{` 开头的那一行（这里会输出两行：启动一行 + 退出时
+        # 补上 `quit_after_first_message` 打点的一行；两行的 `t3_us` 相同，取第一行）。
+        $out = & $editorExe --json --startuptime --quit-after-first-message $s1g 2>&1
+        $t3JsonLine = @($out | Where-Object { "$_".TrimStart().StartsWith('{') }) | Select-Object -First 1
+        $t3 = $null
+        if (-not $t3JsonLine) {
+            $verifyFailures.Add('T3 没测到：--startuptime 没有输出可解析的 JSON 行')
+            Write-Host '  ✗ T3 —— 没测到：--startuptime 没有输出可解析的 JSON 行' -ForegroundColor Red
+            Write-Host "    $out" -ForegroundColor DarkGray
+        } else {
+            try { $t3 = $t3JsonLine | ConvertFrom-Json } catch { $t3 = $null }
+        }
+        if ($t3JsonLine -and -not $t3) {
+            $verifyFailures.Add('T3 没测到：--startuptime 的 JSON 解析失败')
+            Write-Host '  ✗ T3 —— 没测到：JSON 解析失败' -ForegroundColor Red
+            Write-Host "    $t3JsonLine" -ForegroundColor DarkGray
+        } elseif ($t3) {
+            $t3Measured = ($t3.t3_measured -eq $true)
+            $t3Us = if ($null -ne $t3.t3_us) { [long]$t3.t3_us } else { -1 }
+            $t3Mark = if ($null -ne $t3.marks -and $null -ne $t3.marks.input_ready) { [long]$t3.marks.input_ready } else { -1 }
+            $bad = New-Object System.Collections.Generic.List[string]
+
+            # 判据 1：没测到 ≠ 0 µs。
+            if (-not $t3Measured) {
+                $bad.Add('t3_measured 不为 true')
+                $verifyFailures.Add('T3 没测到（t3_measured 不为 true）—— t3_us 此时无意义，不能当成 0 µs')
+                Write-Host '  ✗ T3 没测到 —— t3_measured 不为 true' -ForegroundColor Red
+                Write-Host '    --quit-after-first-message 这条路径必须能打上 input_ready；' -ForegroundColor DarkGray
+                Write-Host '    测得 false 说明又回到「打点没触发就报 0」的状态了。' -ForegroundColor DarkGray
+            }
+
+            # 判据 2：口径 —— 两个出口必须指向同一次测量。
+            if ($t3Us -ne $t3Mark) {
+                $bad.Add("t3_us($t3Us) ≠ marks.input_ready($t3Mark)")
+                $verifyFailures.Add("T3 口径不一致：t3_us=$t3Us 但 marks.input_ready=$t3Mark（取值又被挪早了）")
+                Write-Host "  ✗ T3 口径不一致 —— t3_us=$t3Us，marks.input_ready=$t3Mark" -ForegroundColor Red
+                Write-Host '    两者必须是同一次测量的两个出口（见提交 515c8d0）。' -ForegroundColor DarkGray
+            }
+
+            # 判据 3：NFR-1.2 的预算。**不要**为了让这一项变绿而放宽它。
+            if ($t3Measured -and $t3Us -gt $t3BudgetUs) {
+                $ratio = [math]::Round($t3Us / $t3BudgetUs, 1)
+                $bad.Add("$t3Us µs > $t3BudgetUs µs（超 $ratio 倍）")
+                $verifyFailures.Add("T3 超预算：实测 $t3Us µs（$([math]::Round($t3Us / 1000.0, 0)) ms），预算 $t3BudgetUs µs（120 ms），超 $ratio 倍")
+                Write-Host "  ✗ T3 —— 实测 $t3Us µs（$([math]::Round($t3Us / 1000.0, 0)) ms），超预算 $ratio 倍" -ForegroundColor Red
+                Write-Host '    这是**已知缺陷**（阶段三起就登记着，见 research/phase-4/PLAN.md §3 的调查线）。' -ForegroundColor Yellow
+                Write-Host '    本次改动若与启动路径无关，它不是这条红的原因 —— 请不要去改阈值。' -ForegroundColor Yellow
+            }
+
+            if ($bad.Count -eq 0) {
+                Write-Host "  ✓ T3 —— 实测 $t3Us µs（预算 $t3BudgetUs µs）" -ForegroundColor Green
+            }
+        }
+    }
+
     Write-Host ''
     if ($verifyFailures.Count -gt 0) {        Write-Host '=== 自查未通过 ===' -ForegroundColor Red
         $verifyFailures | ForEach-Object { Write-Host "  · $_" -ForegroundColor Red }
         exit 1
     }
-    Write-Host "=== 自查通过：零警告、$passed 个测试全绿、8 项基准硬断言全部 ok ===" -ForegroundColor Green
+    Write-Host "=== 自查通过：零警告、$passed 个测试全绿、9 项基准硬断言全部 ok ===" -ForegroundColor Green
     exit 0
 }
 
