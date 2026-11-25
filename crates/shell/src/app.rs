@@ -5311,10 +5311,14 @@ pub fn run_window(
             Some(projectdocs_text::eol::Eol::Cr) => b"\r",
             _ => b"\n",
         };
-        let start = {
-            let doc = opened.doc.as_mut().expect("上面刚判断过");
-            doc.offset_of_line(opened.view.top_line()).unwrap_or(0)
-        };
+        // **T3 修复（阶段四 §3）**：起点是**视口顶行的第一个字节**。
+        //
+        // 这里曾经写的是 `doc.offset_of_line(opened.view.top_line())` —— 而
+        // `open_file_indexed` 刚刚建好 `view`，片段树的行数**一个都还没数过**，于是
+        // `offset_of_line` 回退到「按 I/O 数行」，把整个文件扫一遍再回答一个它本来就
+        // 已经知道的答案（1 GiB 实测 **1,056,855 µs**）。见
+        // `start_of_view_top` 与 `research/phase-4/T3-INVESTIGATION.md`。
+        let start = start_of_view_top(&mut opened);
         // **0.2**：缩进策略在这里定下（按识别出的语言 + 环境变量覆盖），整场会话不变。
         // 语言取的是与高亮**同一个**来源（`conformance.lang`）—— 两处各调一次
         // `lang::detect` 会让「高亮认为是 Rust、缩进认为是纯文本」这种分叉有可能发生。
@@ -5475,18 +5479,22 @@ pub fn open_into_window(
     );
     highlight_first_screen(&mut opened);
     // ③ `Editing` 的建法与 `run_window` 里那一段**逐条相同**（语言 → 缩进策略、
-    // 换行风格 → `eol`、起点 → 首屏顶行的偏移）。两份实现会分叉，所以注释里
-    // 标明它们必须一起改：`run_window` 的「P4b：建编辑器」那一节。
+    // 换行风格 → `eol`、起点 → 首屏顶行**行首**的偏移）。
+    //
+    // **阶段四 §3**：起点那一项已经收敛到 `start_of_view_top`，两处**只此一份**；
+    // `eol` 与 `indent` 两段仍是同样的形状写在两处 —— 它们各自只有三五行、
+    // 且不便宜共享（`run_window` 那一侧还要在文档里解释「为什么是这三行」）。
+    // 「必须一起改」这条警告因此只剩它们两条，起点不在其中了。
     let editing = if opened.error.is_none() && opened.doc.is_some() {
         let eol: &'static [u8] = match opened.conformance.as_ref().map(|c| c.eol) {
             Some(projectdocs_text::eol::Eol::Crlf) => b"\r\n",
             Some(projectdocs_text::eol::Eol::Cr) => b"\r",
             _ => b"\n",
         };
-        let start = {
-            let doc = opened.doc.as_mut().expect("上面刚判断过");
-            doc.offset_of_line(opened.view.top_line()).unwrap_or(0)
-        };
+        // **T3 修复（阶段四 §3）**：与 `run_window` 的「P4b：建编辑器」那一节
+        // **同一个** `start_of_view_top` —— 这里曾经是那段逻辑的第二份手抄副本
+        // （注释写着「必须一起改」）。现在只有一份实现，分叉在结构上不可能发生。
+        let start = start_of_view_top(&mut opened);
         let lang = opened
             .conformance
             .as_ref()
@@ -5535,6 +5543,73 @@ pub fn open_into_window(
     record_recent_file(run, Some(recorded.as_path()));
     rebuild_after_switch(hwnd, run);
     true
+}
+
+/// **阶段四 §3（T3 根因）**：`Editing` 的起点 = **视口顶行第一个字节**的偏移。
+///
+/// 调用方只有两个，而且是同一件事的两条入口：`run_window` 的「P4b：建编辑器」
+/// 与 [`open_into_window`] 的 ③。
+///
+/// # 这里到底需要什么：`top_line`，不是「第 N 行的偏移」
+///
+/// # 为什么原来那一行要 1 秒
+///
+/// 原实现是 `doc.offset_of_line(view.top_line()).unwrap_or(0)`。听起来像一次查询，
+/// 但 `Document` 的片段树里**每片的行数在打开后是未知的**（打开只切首屏那 64 KiB，
+/// 从不数全文），而 `offset_of_line` 只能「按 I/O 数行」——于是它把整个文件扫一遍，
+/// 才回答出一个「视口顶行从哪个字节开始」。1 GiB / 8.9M 行 ≈ **1,056,855 µs**
+/// （实测，见 `research/phase-4/T3-INVESTIGATION.md` §2）。它在首帧提交**之后**，
+/// 所以 T1 看不见它，T3 却整整多了一秒。
+///
+/// # 为什么这个查询在这里**恒等于 0**（四条互相独立的证据）
+///
+/// 「视口顶行」的唯一来源是 `TextView::top_line`（`OpenResult::view`），而它在
+/// **打开路径上恒为 0** —— 这不是巧合，是打开路径只做了一件事：
+///
+/// 1. `open_file_indexed` 里 `view` 是 `TextView::new()`（`top_line = 0`，
+///    `TextView::layout_from_at` 里 `self.top_line = first_line`），
+/// 2. 然后只调一次 `load_first_screen` → `layout_from(base = 0, base_line = 0)`
+///    → `layout_from_at(0, 0, skip = 0, …)`：`base_line = 0` 且 `skip == 0`，
+///    所以 `top_line` 不会在「丢掉半行」那条分支里被 +1，
+/// 3. 打开路径上没有任何 `load_window` / `locate_view`（那两个才是能把 `top_line`
+///    搬到非 0 的入口），它们只在 `apply_scroll` / `refollow` 里出现，都在首帧之后，
+/// 4. 于是 `Buffer::new(..)` 拿到的 `opened.view` 一定是刚打开那一刻的那一份：
+///    `top_line == 0` → `offset_of_line(0) == Some(0)`，**与文件内容逐字节无关**
+///    （空文档也一样：`offset_of_line(0)` 对空文档返回 `None`，而 `.unwrap_or(0)`
+///    把它变成 0 —— 两条分支给出同一个 0）。
+///
+/// 第五件、也是最要紧的一件：**命令行定位不在这一刻**。`--goto-line` /
+/// `--goto-end` / `文件:行:列` 在 `crates/shell/src/main.rs` 的 `run_with_title` 里
+/// apply，位置是 `app::run_window(..)` **返回之后** —— 参数是 `&mut WindowRun`，
+/// 那时 `Editing` 早就建好了，`apply_scroll` 走的是**先建编辑器、再滚动**的顺序
+/// （`apply_scroll` 只写 `AppState::viewport` 与缓冲自己的 `view`，**不碰**光标）。
+/// 所以「起点 = 0」与「用户从第 N 行开始看」并不矛盾：N 是后来才滚过去的。
+///
+/// # 所以这里做了什么
+///
+/// 只看 `top_line`：为 0（打开路径的**唯一**情形）就直接给 0，一次字节都不读；
+/// 不为 0 才回退到原来的查询。**保守**是有意的 —— 那一条分支今天走不到，但若将来
+/// 有人让打开路径也从别处开始排版（例如「恢复上次的滚动位置」），它会**继续正确**，
+/// 只是又变慢；而 `top_line == 0` 那一条是结构性的前提，不是巧合。
+///
+/// 那个 `debug_assert!` 就是这条前提的运行时版本：打开路径上 `top_line` 必须为 0。
+/// 它只在测试/调试构建里生效（`--release` 的验收构建里一次都不求值），
+/// 所以 `-Verify` 量到的 T3 里没有它。它红了就说明上面这段论证已经不成立，
+/// 那时**该做的是回来重新论证**，而不是把断言删掉。
+fn start_of_view_top(opened: &mut OpenResult) -> u64 {
+    let top = opened.view.top_line();
+    debug_assert_eq!(
+        top, 0,
+        "打开路径上视口顶行必须是 0（见 start_of_view_top 的文档）；\
+         它变成 {top} 意味着打开路径多了别处的排版，需要重新论证起点"
+    );
+    if top == 0 {
+        return 0;
+    }
+    let doc = opened.doc.as_mut().expect("调用方已经判过 doc.is_some()");
+    // 走到这里说明上面那条前提不成立：宁可慢，也不能给出一个错的起点。
+    // （顺带让第 0 行在片段行数未知时先把行数数出来 —— 与 `total_lines` 的作者口径一致。）
+    doc.offset_of_line(top).unwrap_or(0)
 }
 
 /// **批次 2.4（PLAN §4 / FR-6.3）**：把一个文件记进它所属工作区的最近文件。
