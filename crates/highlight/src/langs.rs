@@ -10,15 +10,19 @@
 //! | 数据 / 配置 | JSON、YAML、TOML、INI、XML、HTML、CSS、SQL |
 //! | 文档 | **Markdown**（FR-5.1 的 P0 六类全做）|
 //! | 其他 | Makefile、CMake、Diff |
+//! | **函数式**（批次 0.5）| Haskell、Elixir、Erlang、Clojure |
+//! | **科学计算**（批次 0.5）| Nim、Julia、R、Fortran、MATLAB、Ada |
+//! | **排版 / 接口描述**（批次 0.5）| LaTeX、VimScript、Protobuf、GraphQL |
 //!
-//! 共 **26 种**，其中「≥ 20 种常见语言」由前四组 + Markdown + 三种构建/差异
-//! 语言满足。清单之外的 `Lang` 变体走 [`Definition::is_noop`] 的纯文本定义
+//! 共 **45 种**（= `DISTINCT_LANGUAGES`；批次 0.5 从 31 补到 45）。
+//! 「≥ 20 种常见语言」由前四组 + Markdown + 三种构建/差异语言满足。
+//! 清单之外的 `Lang` 变体走 [`Definition::is_noop`] 的纯文本定义
 //! （**不着色**，而不是「着错色」）—— 见 [`syntax`](super::syntax) 的模块文档
-//! 「短板」一节。
+//! 「短板」一节，以及 `definition()` 末尾关于 `Assembly` 的说明。
 //!
-//! # 为什么用宏而不是 26 份手写字面量
+//! # 为什么用宏而不是 45 份手写字面量
 //!
-//! 每份定义都要一张 256 项的 `extend` 表。手写 26 × 256 项是不可能的（而且
+//! 每份定义都要一张 256 项的 `extend` 表。手写 45 × 256 项是不可能的（而且
 //! 一定会写错），而**运行期**构造又违反 `&'static`。宏在这里是唯一能同时满足
 //! 「静态」与「可维护」的写法：`const fn` 在编译期把「哪些首字节触发哪个扩展」
 //! 展开成字面量，产物仍然是 `.rodata` 里的一张表。
@@ -74,7 +78,7 @@ const fn number_heads(t: [Extend; 256]) -> [Extend; 256] {
 ///
 /// 它不是一个语言的完整定义，而是**一组可复用的骨架**：Rust/C/C++/Java/… 的差别
 /// 只在关键字表、块注释、以及少数额外字符串前缀上。把骨架做成宏参数，
-/// 26 份定义就只需要写「哪些字是关键字」。
+/// 45 份定义就只需要写「哪些字是关键字」。
 macro_rules! lang {
     (
         name: $name:literal,
@@ -555,6 +559,278 @@ static TY_CMAKE: &[&str] = &[
 static KW_NONE: &[&str] = &[];
 static TY_NONE: &[&str] = &[];
 
+// ── 批次 0.5 新增的 14 张表 ───────────────────────────────────────────
+
+/// Haskell（`--` 行注释、`{- -}` 块注释 —— 嵌套降级见 `DEF_HASKELL`）。
+static KW_HASKELL: &[&str] = &[
+    "as", "case", "class", "data", "default",
+    "deriving", "do", "else", "foreign", "hiding",
+    "if", "import", "in", "infix", "infixl",
+    "infixr", "instance", "let", "module", "newtype",
+    "of", "qualified", "then", "type", "where",
+];
+static TY_HASKELL: &[&str] = &[
+    "Bool", "Char", "Double", "Either", "Float",
+    "IO", "Int", "Integer", "Maybe", "Ordering",
+    "Rational", "String", "Word",
+];
+
+/// Elixir（`#` 行注释，atom 是 `:name` 而不是 `'name'`）。
+static KW_ELIXIR: &[&str] = &[
+    "after", "and", "case", "catch", "cond",
+    "def", "defimpl", "defmodule", "defp", "defprotocol",
+    "defstruct", "do", "else", "end", "false",
+    "fn", "for", "if", "import", "in",
+    "nil", "not", "or", "quote", "raise",
+    "receive", "require", "rescue", "true", "try",
+    "unless", "unquote", "use", "when", "with",
+];
+static TY_ELIXIR: &[&str] = &[
+    "Agent", "Application", "Enum", "File", "GenServer",
+    "IO", "Kernel", "List", "Map", "MapSet",
+    "Process", "Range", "Stream", "String", "Supervisor",
+    "Task", "Tuple",
+];
+
+/// Erlang（`%` 行注释，atom 是 `'单引号'` —— 见 `DEF_ERLANG` 的取舍）。
+static KW_ERLANG: &[&str] = &[
+    "after", "and", "andalso", "band", "begin",
+    "bnot", "bor", "bsl", "bsr", "bxor",
+    "case", "catch", "cond", "div", "end",
+    "fun", "if", "let", "maybe", "not",
+    "of", "or", "orelse", "receive", "rem",
+    "try", "when", "xor",
+];
+static TY_ERLANG: &[&str] = &[
+    "atom", "binary", "bitstring", "boolean", "byte",
+    "char", "float", "fun", "integer", "list",
+    "map", "nil", "none", "number", "pid",
+    "port", "reference", "string", "tuple",
+];
+
+/// Clojure（`;` 行注释，`-` 是标识符字符 —— `ident_extra: b"-"`）。
+static KW_CLOJURE: &[&str] = &[
+    "catch", "cond", "def", "defmacro", "defmulti",
+    "defn", "defn-", "defonce", "defrecord", "defstruct",
+    "deftype", "do", "doseq", "dosync", "dotimes",
+    "fn", "for", "future", "if", "if-let",
+    "if-not", "import", "in-ns", "let", "letfn",
+    "locking", "loop", "ns", "proxy", "recur",
+    "refer-clojure", "require", "throw", "try", "use",
+    "when", "when-let", "when-not", "while",
+];
+static TY_CLOJURE: &[&str] = &[
+    "BigDecimal", "BigInteger", "Character", "Double",
+    "Keyword", "Long", "Map", "PersistentVector", "Ratio",
+    "Seq", "Set", "String", "Vector",
+];
+
+/// Nim（`#` 行注释、`#[ ]#` 块注释、缩进语言）。
+static KW_NIM: &[&str] = &[
+    "and", "as", "asm", "block", "break",
+    "case", "cast", "concept", "const", "continue",
+    "converter", "defer", "discard", "distinct", "div",
+    "do", "elif", "else", "end", "enum",
+    "except", "export", "finally", "for", "from",
+    "func", "if", "import", "in", "include",
+    "interface", "is", "isnot", "iterator", "let",
+    "macro", "method", "mixin", "mod", "nil",
+    "not", "notin", "object", "of", "or",
+    "out", "proc", "ptr", "raise", "ref",
+    "return", "shl", "shr", "static", "template",
+    "try", "tuple", "type", "using", "var",
+    "when", "while", "with", "without", "xor",
+    "yield",
+];
+static TY_NIM: &[&str] = &[
+    "BiggestFloat", "BiggestInt", "BiggestUInt", "bool", "byte",
+    "char", "cstring", "float", "float32", "float64",
+    "int", "int16", "int32", "int64", "int8",
+    "pointer", "range", "seq", "set", "string",
+    "uint", "uint16", "uint32", "uint64", "uint8",
+    "void",
+];
+
+/// Julia（`#` 行注释、`#= =#` 块注释 —— 嵌套降级见 `DEF_JULIA`）。
+static KW_JULIA: &[&str] = &[
+    "abstract", "baremodule", "begin", "break", "catch",
+    "ccall", "const", "continue", "do", "else",
+    "elseif", "end", "export", "false", "finally",
+    "for", "function", "global", "if", "import",
+    "in", "isa", "let", "local", "macro",
+    "module", "mutable", "primitive", "quote", "return",
+    "struct", "true", "try", "type", "using",
+    "where", "while",
+];
+static TY_JULIA: &[&str] = &[
+    "Any", "Array", "Bool", "Char", "Complex",
+    "Dict", "Float16", "Float32", "Float64", "Function",
+    "Int", "Int16", "Int32", "Int64", "Int8",
+    "Matrix", "Nothing", "Number", "Pair", "Real",
+    "Set", "String", "Symbol", "Tuple", "UInt",
+    "UInt16", "UInt32", "UInt64", "UInt8", "Vector",
+];
+
+/// R（`#` 行注释；`<-` 赋值里 `-` **不是**标识符字符 —— 见 `DEF_R`）。
+///
+/// 表按**字节序**排：大写字母（`0x41..0x5A`）全部在小写字母（`0x61..0x7A`）
+/// 之前，所以 `TRUE` / `NULL` / `NA` 排在最前面 —— 这正是 `syntax::lookup`
+/// 的 `as_bytes().cmp()` 要的顺序（不是「按字母表的不区分大小写顺序」）。
+static KW_R: &[&str] = &[
+    "FALSE", "Inf", "NA", "NULL", "NaN",
+    "TRUE", "break", "else", "for", "function",
+    "if", "in", "next", "repeat", "return",
+    "while",
+];
+static TY_R: &[&str] = &[
+    "character", "complex", "data.frame", "double", "factor",
+    "integer", "list", "logical", "matrix", "numeric",
+    "vector",
+];
+
+/// LaTeX（`%` 行注释；`\` 是命令前缀，用 `meta` 点亮）。
+static KW_LATEX: &[&str] = &[
+    "begin", "bibitem", "caption", "chapter", "cite",
+    "documentclass", "end", "footnote", "include", "input",
+    "item", "label", "paragraph", "part", "ref",
+    "section", "setlength", "subparagraph", "subsection", "subsubsection",
+    "textbf", "textit", "texttt", "title", "usepackage",
+];
+static TY_LATEX: &[&str] = &[
+    "article", "book", "document", "enumerate", "equation",
+    "figure", "itemize", "report", "table", "tabular",
+    "verbatim",
+];
+
+/// Fortran（`!` 行注释；**大小写不敏感的语言** —— 表里同时放小写与大写，
+/// 见 `DEF_FORTRAN` 关于「扫描器的关键字二分是大小写敏感的」那段说明）。
+static KW_FORTRAN: &[&str] = &[
+    "ALLOCATABLE", "ASSOCIATE", "BLOCK", "CALL", "CASE",
+    "CHARACTER", "CLASS", "CONTAINS", "CONTINUE", "CYCLE",
+    "DEALLOCATE", "DO", "ELSE", "ELSEIF", "ELSEWHERE",
+    "END", "ENDDO", "ENDFILE", "ENDIF", "ENDSELECT",
+    "ENDWHERE", "ENTRY", "EXIT", "EXTERNAL", "FUNCTION",
+    "GOTO", "IF", "IMPLICIT", "INCLUDE", "INQUIRE",
+    "INTENT", "INTERFACE", "INTRINSIC", "KIND", "LEN",
+    "MODULE", "NAMELIST", "NONE", "NULLIFY", "ONLY",
+    "OPEN", "OPERATOR", "OPTIONAL", "PARAMETER", "PAUSE",
+    "POINTER", "PRINT", "PRIVATE", "PROCEDURE", "PROGRAM",
+    "PUBLIC", "PURE", "READ", "RECURSIVE", "RESULT",
+    "RETURN", "SAVE", "SELECT", "SEQUENCE", "STOP",
+    "SUBROUTINE", "TARGET", "THEN", "TYPE", "USE",
+    "VALUE", "WHERE", "WHILE", "WRITE",
+    "allocate", "associate", "block", "call", "case",
+    "character", "class", "contains", "continue", "cycle",
+    "deallocate", "do", "else", "elseif", "elsewhere",
+    "end", "enddo", "endfile", "endif", "endselect",
+    "endwhere", "entry", "exit", "external", "function",
+    "goto", "if", "implicit", "include", "inquire",
+    "intent", "interface", "intrinsic", "kind", "len",
+    "module", "namelist", "none", "nullify", "only",
+    "open", "operator", "optional", "parameter", "pause",
+    "pointer", "print", "private", "procedure", "program",
+    "public", "pure", "read", "recursive", "result",
+    "return", "save", "select", "sequence", "stop",
+    "subroutine", "target", "then", "type", "use",
+    "value", "where", "while", "write",
+];
+static TY_FORTRAN: &[&str] = &[
+    "COMPLEX", "DOUBLE", "INTEGER", "LOGICAL", "REAL",
+    "complex", "double", "integer", "logical", "real",
+];
+
+/// MATLAB（`%` 行注释；`'` 既开字符串又是转置 —— 按字符串处理，见 `DEF_MATLAB`）。
+static KW_MATLAB: &[&str] = &[
+    "break", "case", "catch", "classdef", "continue",
+    "else", "elseif", "end", "for", "function",
+    "global", "if", "otherwise", "parfor", "persistent",
+    "return", "spmd", "switch", "try", "while",
+];
+static TY_MATLAB: &[&str] = &[
+    "char", "double", "int16", "int32", "int64",
+    "int8", "logical", "single", "string", "struct",
+    "uint16", "uint32", "uint64", "uint8",
+];
+
+/// Ada（`--` 行注释；大小写不敏感，同 Fortran 的双表处置）。
+static KW_ADA: &[&str] = &[
+    "ABORT", "ABS", "ABSTRACT", "ACCEPT", "ACCESS",
+    "ALIASED", "ALL", "AND", "ARRAY", "AT",
+    "BEGIN", "BODY", "CASE", "CONSTANT", "DECLARE",
+    "DELAY", "DELTA", "DIGITS", "DO", "ELSE",
+    "ELSIF", "END", "ENTRY", "EXCEPTION", "EXIT",
+    "FOR", "FUNCTION", "GENERIC", "GOTO", "IF",
+    "IN", "INTERFACE", "IS", "LIMITED", "LOOP",
+    "MOD", "NEW", "NOT", "NULL", "OF",
+    "OR", "OTHERS", "OUT", "OVERRIDING", "PACKAGE",
+    "PRAGMA", "PRIVATE", "PROCEDURE", "PROTECTED", "RAISE",
+    "RANGE", "RECORD", "REM", "RENAMES", "REQUEUE",
+    "RETURN", "REVERSE", "SELECT", "SEPARATE", "SUBTYPE",
+    "SYNCHRONIZED", "TAGGED", "TASK", "TERMINATE", "THEN",
+    "TYPE", "UNTIL", "USE", "WHEN", "WHILE",
+    "WITH", "XOR",
+    "abort", "abs", "abstract", "accept", "access",
+    "aliased", "all", "and", "array", "at",
+    "begin", "body", "case", "constant", "declare",
+    "delay", "delta", "digits", "do", "else",
+    "elsif", "end", "entry", "exception", "exit",
+    "for", "function", "generic", "goto", "if",
+    "in", "interface", "is", "limited", "loop",
+    "mod", "new", "not", "null", "of",
+    "or", "others", "out", "overriding", "package",
+    "pragma", "private", "procedure", "protected", "raise",
+    "range", "record", "rem", "renames", "requeue",
+    "return", "reverse", "select", "separate", "subtype",
+    "synchronized", "tagged", "task", "terminate", "then",
+    "type", "until", "use", "when", "while",
+    "with", "xor",
+];
+static TY_ADA: &[&str] = &[
+    "BOOLEAN", "CHARACTER", "DURATION", "FLOAT", "INTEGER",
+    "LONG_FLOAT", "LONG_INTEGER", "NATURAL", "POSITIVE",
+    "SHORT_FLOAT", "SHORT_INTEGER", "STRING",
+    "boolean", "character", "duration", "float", "integer",
+    "long_float", "long_integer", "natural", "positive",
+    "short_float", "short_integer", "string",
+];
+
+/// VimScript（`"` 是**行注释**而不是字符串 —— 这是 Vim 脚本最反直觉的一条，
+/// 见 `DEF_VIMSCRIPT`）。
+static KW_VIMSCRIPT: &[&str] = &[
+    "abort", "augroup", "autocmd", "break", "call",
+    "catch", "command", "continue", "else", "elseif",
+    "endfor", "endfunction", "endif", "endtry", "endwhile",
+    "for", "function", "if", "in", "let",
+    "return", "set", "throw", "try", "unlet",
+    "while",
+];
+static TY_VIMSCRIPT: &[&str] = &[
+    "g:", "l:", "s:", "v:", "w:",
+];
+
+/// Protobuf（`//` 与 `/* */`；关键字是 message/enum/service/rpc/oneof/…）。
+static KW_PROTOBUF: &[&str] = &[
+    "enum", "extend", "extensions", "import", "map",
+    "message", "oneof", "option", "optional", "package",
+    "repeated", "required", "reserved", "returns", "rpc",
+    "service", "stream", "syntax", "to", "weak",
+];
+static TY_PROTOBUF: &[&str] = &[
+    "bool", "bytes", "double", "fixed32", "fixed64",
+    "float", "int32", "int64", "sfixed32", "sfixed64",
+    "sint32", "sint64", "string", "uint32", "uint64",
+];
+
+/// GraphQL（`#` 行注释；`"""` 是块字符串）。
+static KW_GRAPHQL: &[&str] = &[
+    "directive", "enum", "extend", "fragment", "implements",
+    "input", "interface", "mutation", "on", "query",
+    "scalar", "schema", "subscription", "type", "union",
+];
+static TY_GRAPHQL: &[&str] = &[
+    "Boolean", "Float", "ID", "Int", "String",
+];
+
 // ── extend 表（每份定义一张，编译期展开）──────────────────────────────
 
 /// 「`//` 行注释 + `/* */` 块注释 + `"`/`'` 字符串 + 数字 + 标识符」的 C 系首字节表。
@@ -577,7 +853,7 @@ macro_rules! c_like_extend {
     }};
 }
 
-// ── 26 份定义 ─────────────────────────────────────────────────────────
+// ── 45 份定义 ─────────────────────────────────────────────────────────
 
 /// Rust。
 static DEF_RUST: Definition = lang! {
@@ -1655,6 +1931,697 @@ static DEF_MARKDOWN: Definition = lang! {
     meta_style: Style::Markup,
 };
 
+// ══ 阶段四批次 0.5：14 份新定义 ════════════════════════════════════════
+//
+// # 这一节为什么存在
+//
+// `Lang` 有 60 个变体，扩展名表认得全部；而定义表只有 31 份，剩下的
+// （除七份「借用别人的表」之外）一律落到 `DEF_PLAIN`。于是「扩展名认得
+// `.hs` / `.erl` / `.vim`」与「打开它是一个纯文本窗口」同时成立 ——
+// 文档里那个「认得 60 种、着色的只有 31 种」说的就是这件事。
+//
+// 本节补其中 **14** 份。**`Assembly` 故意不补**，理由写在 `definition()` 的
+// 派发分支里（一句话：x86/ARM 的助记符不是关键字，用「标识符 → 关键字」
+// 这条判据会得到一张几百行的表加大量错色，性价比最低）。
+//
+// # 这 14 份的共同纪律
+//
+// 每一份都照 `DEF_TOML` 的写法造自己的 256 项 `extend` 表（`ident_heads` /
+// `number_heads` 打底，再按语言逐格点亮）。**没有一张共享表**：共享表要在
+// 扫描时多一次「先查语言再查表」的间接，而那正是热点路径（见 `Definition`
+// 的字段文档）。代码量换来的是「一个语言的行为只由它自己那张表决定」。
+
+/// Haskell。
+///
+/// # 已知偏差：`{- -}` 的**嵌套**没有实现
+///
+/// Haskell 的块注释是可嵌套的（`{- {- -} -}`）。而本项目的 `Context` 只有一个
+/// 字节、深度编码最多到 2（`End::nested` + `opens` 那套，见 [`Context`] 的位布局
+/// 文档），要支持嵌套就得给**每个**语言开两个上下文编号、并在扫描器里维护深度。
+/// 本档**不做**：`{- … -}` 按「遇到第一个 `-}` 就结束」处理。
+///
+/// 这与 README「Rust 块注释三层以上」那条已知偏差是**同一类**降级，但这里更早：
+/// Haskell 从第二层起就会出现「内层 `-}` 提前结束外层注释」。
+/// 现实里 Haskell 的多层块注释几乎只出现在「整段注释掉一段代码」时，而那时
+/// 被注释掉的代码里本来也很少再嵌块注释 —— 所以降级的影响面很小，
+/// 但它是**降级**，不是支持。
+///
+/// `--` 是行注释。它必须以 `-` 打头，所以 `-` 同时是块注释与行注释的首字节 ——
+/// `must_include` 里必须有 `-`（`{-` 的 `{` 与 `-}` 的 `-` 也算）。
+static CTX_HASKELL: &[ContextDef] = &[
+    ContextDef::simple(Style::Default, End::line_end()),
+    // 编号 1：`{- … -}`。**不嵌套**（见上面的已知偏差）。
+    ContextDef::simple(Style::Comment, End::new(b"-}")),
+];
+
+static DEF_HASKELL: Definition = lang! {
+    name: "haskell",
+    // `{-` 以 `{` 打头、`-}` 以 `-` 打头；`--` 也是 `-`。
+    must_include: b"{-",
+    contexts: CTX_HASKELL,
+    extend: &{
+        let mut t = ident_heads([Extend::NONE; 256]);
+        t = number_heads(t);
+        t[b'-' as usize] = Extend::COMMENT; // `--` 与 `{-` 都靠它进状态机
+        t[b'{' as usize] = Extend::COMMENT; // `{-`
+        t[b'"' as usize] = Extend::QUOTE;
+        t[b'\'' as usize] = Extend::QUOTE; // 字符字面量
+        t
+    },
+    keywords: KW_HASKELL,
+    types: TY_HASKELL,
+    line_comment: b"--",
+    block_comment: Some((b"{-", b"-}")),
+    quotes: QUOTES_DQ_SQ,
+    meta: &[],
+    meta_start_only: false,
+    ident: true,
+    numbers: true,
+    call_style: Some(Style::Function),
+    operator: None,
+    // `'` 既是字符定界符也是标识符字符（`foldl'` / `mapM_`），两者无法在结构色
+    // 这一档区分。选「不当标识符字符」：`foldl'` 的最后一个 `'` 会被当成一个
+    // 未闭合的字符字面量（到行尾都是字符串色）—— 这是**错色**。
+    // 反过来（把 `'` 当标识符字符）的错法是 `'a'` 整个不是字符字面量。
+    // 两者代价相近，但前者更少见（带撇的标识符少于字符字面量），故选前者。
+    ident_extra: b"",
+    escape: Some(b'\\'),
+    markup_prefixes: false,
+    emphasis: false,
+    comment_style: Style::Comment,
+    meta_style: Style::Meta,
+};
+
+/// Elixir。
+///
+/// `#` 行注释、`"` / `'` 都是字符串（`'charlist'`）、`:` 打头是 atom。
+/// atom（`:ok`）**不着色**：`:` 在 Elixir 里还用于关键字列表（`[a: 1]`）与
+/// 类型标注，点亮它会把一大堆标点染成 Meta。
+static DEF_ELIXIR: Definition = lang! {
+    name: "elixir",
+    must_include: b"#",
+    contexts: CTX_NONE,
+    extend: &{
+        let mut t = ident_heads([Extend::NONE; 256]);
+        t = number_heads(t);
+        t[b'#' as usize] = Extend::COMMENT;
+        t[b'"' as usize] = Extend::QUOTE;
+        t[b'\'' as usize] = Extend::QUOTE;
+        t[b'@' as usize] = Extend::META; // 模块属性 `@moduledoc`
+        t
+    },
+    keywords: KW_ELIXIR,
+    types: TY_ELIXIR,
+    line_comment: b"#",
+    block_comment: None,
+    quotes: QUOTES_DQ_SQ,
+    meta: &[b"@"],
+    meta_start_only: false,
+    ident: true,
+    numbers: true,
+    call_style: Some(Style::Function),
+    operator: None,
+    ident_extra: b"?", // `foo?` / `bar!` 是常见命名
+    escape: Some(b'\\'),
+    markup_prefixes: false,
+    emphasis: false,
+    comment_style: Style::Comment,
+    meta_style: Style::Meta,
+};
+
+/// Erlang。
+///
+/// # 三处与别的语言不同
+///
+/// | 语法 | 本档的处理 |
+/// |---|---|
+/// | `%` 行注释 | ✅ 真行注释（`line_comment: b"%"`） |
+/// | `"` 字符串 | ✅ 字符串色 |
+/// | `'atom'` 单引号 | ⚠️ **按字符串色**（它确实是「带引号的原子」，视觉上属于同一类） |
+/// | `->`、`::`、`=:=` | ❌ 不着色：`->` 需要「运算符」扩展按**多字节**识别，而 `Extend::OPERATOR` 是逐字节的 —— 点亮 `>` 会把 `->`、`=<`、`>=` 全染出来，噪声大于信息 |
+///
+/// `%` 同时是**注释**首字节，所以它只挂在 `extend` 表的 COMMENT 格上，
+/// 不进 `meta_prefixes`（`meta_prefixes` 非空会让 `scan_comment` 的
+/// 「仅行首」那条规则把行中的 `%` 拦掉 —— 见 `scan.rs` 里
+/// `c_line_comment_does_not_leak_to_the_next_line` 那段注释）。
+static DEF_ERLANG: Definition = lang! {
+    name: "erlang",
+    must_include: b"%",
+    contexts: CTX_NONE,
+    extend: &{
+        let mut t = ident_heads([Extend::NONE; 256]);
+        t = number_heads(t);
+        t[b'%' as usize] = Extend::COMMENT;
+        t[b'"' as usize] = Extend::QUOTE;
+        t[b'\'' as usize] = Extend::QUOTE; // `'atom'`
+        t
+    },
+    keywords: KW_ERLANG,
+    types: TY_ERLANG,
+    line_comment: b"%",
+    block_comment: None,
+    quotes: QUOTES_DQ_SQ,
+    meta: &[],
+    meta_start_only: false,
+    ident: true,
+    numbers: true,
+    call_style: Some(Style::Function), // `foo(...)` 与 `fun foo/1` 头
+    operator: None,
+    ident_extra: b"@", // `Var@host` 是合法的变量名
+    escape: Some(b'\\'),
+    markup_prefixes: false,
+    emphasis: false,
+    comment_style: Style::Comment,
+    meta_style: Style::Meta,
+};
+
+/// Clojure。
+///
+/// | 语法 | 本档的处理 |
+/// |---|---|
+/// | `;` 行注释 | ✅ |
+/// | `#_` 丢弃形式 | ⚠️ **按普通字节**：`#` 只有**紧跟 `_`** 时才有效，而结构色这一档没有「看第二个字节再决定」的扩展（`meta` 是单字节点亮）。点亮 `#` 会把 `#(...)` 匿名函数、`#{}` 集合、`#""` 正则、`#inst` 读者宏全染成 Meta —— 那些都是**正常代码**，大面积错色 |
+/// | `-` 是标识符字符 | ✅ `ident_extra: b"-"`（`ident_extra` 才管「标识符中间」，`extend` 表只认首字节，两者都要处理） |
+/// | `-` 打头的负数 | ⚠️ 与 `-` 标识符冲突：`-1` 会先被判成标识符扩展，于是 `-1` 不着数字色。这是 Lisp 系语言的**已知取舍**（`-` 是合法名字的一部分） |
+static DEF_CLOJURE: Definition = lang! {
+    name: "clojure",
+    must_include: b";",
+    contexts: CTX_NONE,
+    extend: &{
+        let mut t = ident_heads([Extend::NONE; 256]);
+        t = number_heads(t);
+        t[b';' as usize] = Extend::COMMENT;
+        t[b'"' as usize] = Extend::QUOTE;
+        // `-` 打头的符号（`->`、`-main`、`->>`）：按**标识符**扩展，
+        // 于是 `some-var` 里的 `-` 与行首的 `-main` 走同一条路。
+        t[b'-' as usize] = Extend::ID;
+        t
+    },
+    keywords: KW_CLOJURE,
+    types: TY_CLOJURE,
+    line_comment: b";",
+    block_comment: None,
+    quotes: QUOTES_DQ_ONLY,
+    meta: &[],
+    meta_start_only: false,
+    ident: true,
+    numbers: true,
+    call_style: Some(Style::Function),
+    operator: None,
+    ident_extra: b"-?!*+<>=", // Lisp 系的符号字符集
+    escape: Some(b'\\'),
+    markup_prefixes: false,
+    emphasis: false,
+    comment_style: Style::Comment,
+    meta_style: Style::Meta,
+};
+
+/// Nim。
+///
+/// `#` 行注释、`#[ … ]#` 块注释（**不可嵌套**，与 Nim 真实语法一致）、缩进语言
+/// （缩进不进结构色：它是排版信息，不是词法）。
+///
+/// `#` 既是行注释也是块注释的首字节，靠 `scan_comment` 看第二个字节区分。
+static CTX_NIM: &[ContextDef] = &[
+    ContextDef::simple(Style::Default, End::line_end()),
+    ContextDef::simple(Style::Comment, End::new(b"]#")),
+];
+
+static DEF_NIM: Definition = lang! {
+    name: "nim",
+    // `#[` 以 `#` 打头、`]#` 以 `]` 打头 —— 两个都要在集合里，
+    // 漏掉 `]` 会让「只含 `]#` 的一行」被预筛跳过，块注释永远关不掉。
+    must_include: b"#]",
+    contexts: CTX_NIM,
+    extend: &{
+        let mut t = ident_heads([Extend::NONE; 256]);
+        t = number_heads(t);
+        t[b'#' as usize] = Extend::COMMENT;
+        t[b'"' as usize] = Extend::QUOTE;
+        t[b'\'' as usize] = Extend::QUOTE; // 字符字面量
+        t
+    },
+    keywords: KW_NIM,
+    types: TY_NIM,
+    line_comment: b"#",
+    block_comment: Some((b"#[", b"]#")),
+    quotes: QUOTES_DQ_SQ,
+    meta: &[],
+    meta_start_only: false,
+    ident: true,
+    numbers: true,
+    call_style: Some(Style::Function),
+    operator: None,
+    ident_extra: b"",
+    escape: Some(b'\\'),
+    markup_prefixes: false,
+    emphasis: false,
+    comment_style: Style::Comment,
+    meta_style: Style::Meta,
+};
+
+/// Julia。
+///
+/// # 已知偏差：`#= =#` 的**嵌套**没有实现
+///
+/// 与 [`DEF_HASKELL`] 的 `{- -}` 完全同一条：Julia 的块注释可嵌套，而本档的
+/// 上下文深度编码只到 2 且**每份定义只给一个编号**，所以 `#= … =#` 按
+/// 「遇到第一个 `=#` 就结束」处理。第一层嵌套起就会提前结束外层注释。
+///
+/// `#` 同时是行注释与块注释的首字节；`"""` 是跨行字符串（走上下文）。
+static CTX_JULIA: &[ContextDef] = &[
+    ContextDef::simple(Style::Default, End::line_end()),
+    // 编号 1：`#= … =#`（**不嵌套**，见上面的已知偏差）。
+    ContextDef::simple(Style::Comment, End::new(b"=#")),
+    // 编号 2：`"""` 多行字符串。它与 Python 的三引号同形，走
+    // `three_quote_context` 那条通用机制（判据是「这一处的三连定界符恰好
+    // 是某个上下文的结束串」），**不需要**为 Julia 写专属分支。
+    ContextDef::simple(Style::String, End::new(b"\"\"\"")),
+];
+
+static DEF_JULIA: Definition = lang! {
+    name: "julia",
+    // `#=` 以 `#` 打头、`=#` 以 `=` 打头、`"""` 以 `"` 打头。
+    must_include: b"#=\"",
+    contexts: CTX_JULIA,
+    extend: &{
+        let mut t = ident_heads([Extend::NONE; 256]);
+        t = number_heads(t);
+        t[b'#' as usize] = Extend::COMMENT;
+        t[b'"' as usize] = Extend::QUOTE;
+        t[b'\'' as usize] = Extend::QUOTE; // 字符字面量与转置共享（按字符字面量）
+        t[b'@' as usize] = Extend::META; // 宏 `@time`
+        t
+    },
+    keywords: KW_JULIA,
+    types: TY_JULIA,
+    line_comment: b"#",
+    block_comment: Some((b"#=", b"=#")),
+    quotes: QUOTES_DQ_SQ,
+    meta: &[b"@"],
+    meta_start_only: false,
+    ident: true,
+    numbers: true,
+    call_style: Some(Style::Function),
+    operator: None,
+    ident_extra: b"!",
+    escape: Some(b'\\'),
+    markup_prefixes: false,
+    emphasis: false,
+    comment_style: Style::Comment,
+    meta_style: Style::Meta,
+};
+
+/// R。
+///
+/// `#` 行注释、`<-` 赋值。
+///
+/// # `-` 为什么**不能**当标识符字符
+///
+/// 这是本批次里最容易写反的一格。R 的标识符允许 `.` 与字母数字，**不允许** `-`
+/// （`a-b` 是「a 减 b」）。而 R 里 `-` 又极少打头（没有 `->` 这种符号名），
+/// 所以 `-` 在 `extend` 表里**不点亮**：负数 `-1` 因此不着数字色（`scan_default`
+/// 只在数字首字节上启动数字扩展，而 `-` 不是数字首字节 —— 这与 JSON 的
+/// `-` 格不同，JSON 是刻意为负号点亮的）。
+/// 取舍是「宁可负数不着色，也不让 `a-b` 被吃成一个标识符」。
+static DEF_R: Definition = lang! {
+    name: "r",
+    must_include: b"#",
+    contexts: CTX_NONE,
+    extend: &{
+        let mut t = ident_heads([Extend::NONE; 256]);
+        t = number_heads(t);
+        t[b'#' as usize] = Extend::COMMENT;
+        t[b'"' as usize] = Extend::QUOTE;
+        t[b'\'' as usize] = Extend::QUOTE;
+        t
+    },
+    keywords: KW_R,
+    types: TY_R,
+    line_comment: b"#",
+    block_comment: None,
+    quotes: QUOTES_DQ_SQ,
+    meta: &[],
+    meta_start_only: false,
+    ident: true,
+    numbers: true,
+    call_style: Some(Style::Function),
+    operator: None,
+    // `.` 是 R 标识符的合法字符（`data.frame` / `t.test`），但把它放进
+    // `ident_extra` 的代价是 `x.` 结尾的写法与小数 `1.5` 的边界互相污染。
+    // 本档**不加** `ident_extra`：`data.frame` 会被切成两个标识符，
+    // 两者都不是关键字 → 不着色，但**不会错色**。这是取舍。
+    ident_extra: b"",
+    escape: Some(b'\\'),
+    markup_prefixes: false,
+    emphasis: false,
+    comment_style: Style::Comment,
+    meta_style: Style::Meta,
+};
+
+/// LaTeX。
+///
+/// # 这个语言与「代码语言」不同，四句话说完
+///
+/// | 问题 | 决定 | 理由 |
+/// |---|---|---|
+/// | 注释 | `%` 到行尾 | ✅ 真行注释 |
+/// | 命令前缀 `\` | `\` 进 `extend` 表的 **META** 格，`meta_prefixes: [b"\\"]` | `\section` 这类命令一眼可辨；`scan_meta` 会把 `\` 之后的标识符一起点亮（`\begin` 整段是 Meta 色） |
+/// | `$...$` 数学模式 | ❌ **不染色** | 要染色就得开跨行上下文（`$$…$$`），而美元符号在正文里太常见（价格、`\$` 转义、两份独立的 `$` 之间隔着整段文字）—— 那就是**大面积错色**。宁可数学公式与正文同色 |
+/// | `&` / `\\` / `#` | ❌ 不着色 | 它们只在 tabular / 宏定义里有结构含义，点亮会让正文里的 `&` 全是噪声 |
+///
+/// `must_include` 是 `%`、`\`、`{`：`%` 是行注释（它不产生跨行上下文，但预筛
+/// 用同一张集合，多一个字符只会让「几乎没有」的行多扫一遍）、`\` 是命令前缀，
+/// 而目前**没有任何跨行上下文** —— LaTeX 的 `\begin{verbatim}…\end{verbatim}`
+/// 本档不做（那需要一个「命令名参与上下文」的机器，`End` 只认固定串）。
+/// `{` 留在集合里是因为它是 LaTeX 最典型的行首字节（`\begin{document}` 之后
+/// 的花括号行），留着它对预筛**无害**（集合是超集，不是等集）。
+static DEF_LATEX: Definition = lang! {
+    name: "latex",
+    must_include: b"%\\{",
+    contexts: CTX_NONE,
+    extend: &{
+        let mut t = ident_heads([Extend::NONE; 256]);
+        t = number_heads(t);
+        t[b'%' as usize] = Extend::COMMENT;
+        // `\` 走 meta 扩展：`scan_meta` 只点亮「前缀 + 紧随的标识符」，
+        // 于是 `\section{标题}` 里 `\section` 是 Meta、`标题` 是正文。
+        t[b'\\' as usize] = Extend::META;
+        t[b'{' as usize] = Extend::NONE;
+        t[b'"' as usize] = Extend::QUOTE;
+        t
+    },
+    keywords: KW_LATEX,
+    types: TY_LATEX,
+    line_comment: b"%",
+    block_comment: None,
+    quotes: QUOTES_DQ_ONLY,
+    meta: &[b"\\"],
+    meta_start_only: false,
+    // `\begin{` 之后那个环境名（`document` / `itemize`）是**标识符**，
+    // 由 `keywords` / `types` 两张表认；`ident: false` 会让它完全不着色。
+    ident: true,
+    numbers: true,
+    call_style: None,
+    operator: None,
+    ident_extra: b"@", // `\makeatletter` 之后的 `\foo@bar`
+    escape: None,
+    markup_prefixes: false,
+    emphasis: false,
+    comment_style: Style::Comment,
+    meta_style: Style::Meta,
+};
+
+/// Fortran。
+///
+/// # 判断题：现在的关键字二分查找是**大小写敏感**的
+///
+/// 读 `scan.rs` 的 `classify_ident` → `Definition::is_keyword` →
+/// `syntax::lookup`：判据是 `k.as_bytes().cmp(ident)`，两侧都是**原始字节**，
+/// 一个 `to_ascii_lowercase` 都没有。所以 `IF` 与 `if` 是两个不同的词。
+///
+/// Fortran 是**大小写不敏感**的语言（`IF` / `If` / `if` 全等价），于是本档采取
+/// **双表**：每个关键字与类型名在表里出现两次，小写与大写。
+///
+/// # 为什么是「大 + 小」而不是「小写 + 扫描时归一化」
+///
+/// | 方案 | 代价 | 结论 |
+/// |---|---|---|
+/// | 改 `lookup` 做大小写归一化 | 每个标识符多一次转换；而**这条路径对所有语言生效** —— C/Rust/Python 的标识符会变成大小写不敏感（`Let` 会成为关键字） | ❌ 那是**改通用行为**，会引入跨语言的错色 |
+/// | 给 `Definition` 加一个 `case_insensitive: bool` | 每个标识符多一次分支；且 `language` 的知识漏进扫描器 | ❌ 侵入扫描器 |
+/// | **双表**（本实现） | 表长度翻倍（82 → 164 项，二分多 1 次比较）；`If` / `iF` 这种**混合大小写**仍然不着色 | ✅ 零侵入、零风险 |
+///
+/// 混合大小写不着色是**已知缺口**（`If` 不是关键字色），它比方言更小：
+/// 真实 Fortran 代码里几乎只用全小写或全大写，源文件的固定格式列还要求大写。
+/// 单测 `fortran_keywords_are_case_insensitive_at_both_ends` 钉住两个方向。
+///
+/// `!` 是行注释（Fortran 90 起；固定格式的 `C` 在行首也算注释，本档**不做** ——
+/// 那要求「行首」判据，而 `meta_at_line_start_only` 不适用于行注释）。
+static DEF_FORTRAN: Definition = lang! {
+    name: "fortran",
+    must_include: b"!",
+    contexts: CTX_NONE,
+    extend: &{
+        let mut t = ident_heads([Extend::NONE; 256]);
+        t = number_heads(t);
+        t[b'!' as usize] = Extend::COMMENT;
+        t[b'"' as usize] = Extend::QUOTE;
+        t[b'\'' as usize] = Extend::QUOTE; // Fortran 的单引号字符串比双引号更常见
+        t
+    },
+    keywords: KW_FORTRAN,
+    types: TY_FORTRAN,
+    line_comment: b"!",
+    block_comment: None,
+    quotes: QUOTES_DQ_SQ,
+    meta: &[],
+    meta_start_only: false,
+    ident: true,
+    numbers: true,
+    call_style: Some(Style::Function),
+    operator: None,
+    ident_extra: b"",
+    escape: None, // Fortran 的字符串转义是「写两遍」（`''`），不是反斜杠
+    markup_prefixes: false,
+    emphasis: false,
+    comment_style: Style::Comment,
+    meta_style: Style::Meta,
+};
+
+/// MATLAB。
+///
+/// # `'` 的歧义：转置与字符串是同一个字符
+///
+/// `A'` 是转置（数学上最常用的写法），`'text'` 是字符串。两者在**词法上**
+/// 只能靠前一个 token 区分（前一个是值 → 转置；否则 → 字符串），而结构色这一档
+/// 没有「上一个 token 是什么」这个信息。
+///
+/// 本档**按字符串处理**，并接受这个代价：
+///
+/// | 输入 | 本档的颜色 | 真实语义 |
+/// |---|---|---|
+/// | `'hello'` | ✅ 字符串色 | 字符串 |
+/// | `A'` | ⚠️ 从 `'` 到**行尾**都是字符串色 | 转置（`'` 之后的内容被误染） |
+/// | `x' * y` | ⚠️ `'` 之后全是字符串色 | 转置 |
+///
+/// **为什么选「当字符串」而不是「不认 `'`」**：字符串在 MATLAB 里出现频率与
+/// 转置同量级，而「不认 `'`」意味着所有字符串都不着色（那等于没做 MATLAB）。
+/// 另一种可选方案是「只有 `'` 出现在**行内第一个非空白位置**或紧跟 `(`/`,`/`=`
+/// 时才当字符串」—— 那要读前一个字节，`Extend` 表没有这个能力。
+/// 这个取舍与 VimScript 的 `"` 是**相反**的（那边 `"` 是注释），两者都写在
+/// 各自的定义注释里，因为它们同样反直觉。
+static DEF_MATLAB: Definition = lang! {
+    name: "matlab",
+    must_include: b"%",
+    contexts: CTX_NONE,
+    extend: &{
+        let mut t = ident_heads([Extend::NONE; 256]);
+        t = number_heads(t);
+        t[b'%' as usize] = Extend::COMMENT;
+        t[b'"' as usize] = Extend::QUOTE;
+        t[b'\'' as usize] = Extend::QUOTE; // ⚠️ 转置也走这里，见 DEF_MATLAB 的文档
+        t
+    },
+    keywords: KW_MATLAB,
+    types: TY_MATLAB,
+    line_comment: b"%",
+    block_comment: None,
+    quotes: QUOTES_DQ_SQ,
+    meta: &[],
+    meta_start_only: false,
+    ident: true,
+    numbers: true,
+    call_style: Some(Style::Function),
+    operator: None,
+    ident_extra: b"",
+    escape: None, // MATLAB 的字符串转义同样是「写两遍」（`''`）
+    markup_prefixes: false,
+    emphasis: false,
+    comment_style: Style::Comment,
+    meta_style: Style::Meta,
+};
+
+/// Ada。
+///
+/// `--` 行注释；**大小写不敏感**（与 [`DEF_FORTRAN`] 同一条处置：表里同时放
+/// 小写与大写，混合大小写不着色。判据同样来自 `syntax::lookup` 的逐字节比较）。
+///
+/// Ada 的字符串是 `"`、字符字面量是 `'x'`。**`'` 还有第三种用法**：
+/// 属性引用（`Integer'Image` / `X'Length`）—— 与 Haskell 的 `foldl'` 同一个坑，
+/// 这里选「`'` 走字符字面量」，于是 `Integer'Image` 里的 `'` 会被判成未闭合的
+/// 字符字面量（到行尾都是字符串色）。取舍理由同 `DEF_HASKELL`：属性引用与
+/// 字符字面量的组合在真实代码里更少见。
+static DEF_ADA: Definition = lang! {
+    name: "ada",
+    must_include: b"-",
+    contexts: CTX_NONE,
+    extend: &{
+        let mut t = ident_heads([Extend::NONE; 256]);
+        t = number_heads(t);
+        t[b'-' as usize] = Extend::COMMENT; // `--`
+        t[b'"' as usize] = Extend::QUOTE;
+        t[b'\'' as usize] = Extend::QUOTE;
+        t
+    },
+    keywords: KW_ADA,
+    types: TY_ADA,
+    line_comment: b"--",
+    block_comment: None,
+    quotes: QUOTES_DQ_SQ,
+    meta: &[],
+    meta_start_only: false,
+    ident: true,
+    numbers: true,
+    call_style: Some(Style::Function),
+    operator: None,
+    ident_extra: b"",
+    escape: None,
+    markup_prefixes: false,
+    emphasis: false,
+    comment_style: Style::Comment,
+    meta_style: Style::Meta,
+};
+
+/// VimScript。
+///
+/// # `"` 是**行注释**，不是字符串 —— 整个批次里最反直觉的一格
+///
+/// 在 Vim 脚本里：
+///
+/// ```text
+/// let x = 'hello'      " ← 这一整段（含 `"`）是注释
+/// ```
+///
+/// 字符串**只能用单引号**（`'…'`）；双引号从它出现的位置到行尾全是注释。
+/// 若照 C 系的直觉把 `"` 当字符串定界符，会发现两种**互相矛盾**的错：
+///
+/// 1. `let x = 1 " note` 的注释不着色（而是「一个未闭合的字符串」—— 颜色恰好
+///    也是 `String`，但**语义**是错的，且 `:highlight` 之类紧随其后的代码会
+///    被一起吃掉）；
+/// 2. `echo "text"`（这是 Vim9 才有的写法；传统 Vim 里 `echo "text"` 的
+///    `"text"` **本来就是注释**！）—— 所以「按字符串处理」在传统 Vim 里是错色。
+///
+/// 本档：`"` → `extend` 表的 **COMMENT** 格 + `line_comment: b"\""`，
+/// `'` → `QUOTE`。`must_include` 里放 `"`（行注释首字节）。
+///
+/// 已知缺口：Vim9 的 `def` / `echo "str"` 字符串写法不着字符串色
+/// （它会被当成注释）。Vim9 是新方言，传统 VimScript 占绝对多数。
+static DEF_VIMSCRIPT: Definition = lang! {
+    name: "vim",
+    must_include: b"\"",
+    contexts: CTX_NONE,
+    extend: &{
+        let mut t = ident_heads([Extend::NONE; 256]);
+        t = number_heads(t);
+        // `"` 是**注释**（见上面的长注释）—— 这一格是整份定义的关键。
+        t[b'"' as usize] = Extend::COMMENT;
+        t[b'\'' as usize] = Extend::QUOTE; // 字符串只用单引号
+        t
+    },
+    keywords: KW_VIMSCRIPT,
+    types: TY_VIMSCRIPT,
+    line_comment: b"\"",
+    block_comment: None,
+    quotes: &[Quote {
+        open: b"'",
+        close: b"'",
+        style: Style::String,
+        // Vim 的单引号字符串里 `''` 才是转义（写成两个单引号），`\` 不是转义符。
+        escape: false,
+    }],
+    meta: &[],
+    meta_start_only: false,
+    ident: true,
+    numbers: true,
+    call_style: Some(Style::Function),
+    operator: None,
+    ident_extra: b":#", // `g:var` / `s:var` / `v:true`
+    escape: None,
+    markup_prefixes: false,
+    emphasis: false,
+    comment_style: Style::Comment,
+    meta_style: Style::Meta,
+};
+
+/// Protobuf。
+///
+/// `//` 行注释 + `/* */` 块注释（与 C 系同形），关键字是
+/// `message` / `enum` / `service` / `rpc` / `oneof` / `repeated` / `optional` /
+/// `required` / `map` / `returns` / `stream` 等。
+///
+/// 标量类型（`int32` / `string` / `bytes` …）走 `types` 表 —— 它们在这门语言里
+/// 是**内建类型名**，不是关键字。
+static DEF_PROTOBUF: Definition = lang! {
+    name: "protobuf",
+    must_include: b"/",
+    contexts: CTX_C_BLOCK_COMMENT,
+    extend: &{
+        c_like_extend!(meta: [], quote: [b'"', b'\''])
+    },
+    keywords: KW_PROTOBUF,
+    types: TY_PROTOBUF,
+    line_comment: b"//",
+    block_comment: Some((b"/*", b"*/")),
+    quotes: QUOTES_DQ_SQ,
+    meta: &[],
+    meta_start_only: false,
+    ident: true,
+    numbers: true,
+    call_style: Some(Style::Function), // `rpc Foo(Req) returns (Res)`
+    operator: None,
+    ident_extra: b".",
+    escape: Some(b'\\'),
+    markup_prefixes: false,
+    emphasis: false,
+    comment_style: Style::Comment,
+    meta_style: Style::Meta,
+};
+
+/// GraphQL。
+///
+/// `#` 行注释、`"""` 块字符串（走上下文，与 Python 三引号同一条机制）。
+/// 关键字是 `query` / `mutation` / `subscription` / `fragment` / `type` /
+/// `interface` / `union` / `enum` / `input` / `scalar` / `directive` /
+/// `schema` / `extend` / `implements` / `on`。
+///
+/// 字段名与本档的 `call_style` 无关：GraphQL 的字段后面没有 `(`，所以
+/// `call_style: None`（唯一带 `(` 的是 `extend type X { … }` 里的指令参数，
+/// 而那不值得为它开函数名着色）。
+static CTX_GRAPHQL: &[ContextDef] = &[
+    ContextDef::simple(Style::Default, End::line_end()),
+    ContextDef::simple(Style::String, End::new(b"\"\"\"")),
+];
+
+static DEF_GRAPHQL: Definition = lang! {
+    name: "graphql",
+    must_include: b"#\"",
+    contexts: CTX_GRAPHQL,
+    extend: &{
+        let mut t = ident_heads([Extend::NONE; 256]);
+        t = number_heads(t);
+        t[b'#' as usize] = Extend::COMMENT;
+        t[b'"' as usize] = Extend::QUOTE;
+        t
+    },
+    keywords: KW_GRAPHQL,
+    types: TY_GRAPHQL,
+    line_comment: b"#",
+    block_comment: None,
+    quotes: QUOTES_DQ_ONLY,
+    meta: &[],
+    meta_start_only: false,
+    ident: true,
+    numbers: true,
+    call_style: None,
+    operator: None,
+    ident_extra: b"",
+    escape: Some(b'\\'),
+    markup_prefixes: false,
+    emphasis: false,
+    comment_style: Style::Comment,
+    meta_style: Style::Meta,
+};
+
 /// **纯文本**（没有定义的语言一律落到这里：`is_noop()` 为 `true`）。
 static DEF_PLAIN: Definition = lang! {
     name: "plain",
@@ -1714,6 +2681,24 @@ pub(crate) static ALL_DEFINITIONS: &[&Definition] = &[
     &DEF_CSS,
     &DEF_DIFF,
     &DEF_MARKDOWN,
+    // ── 阶段四批次 0.5：14 份新定义 ────────────────────────────────────
+    &DEF_HASKELL,
+    &DEF_ELIXIR,
+    &DEF_ERLANG,
+    &DEF_CLOJURE,
+    &DEF_NIM,
+    &DEF_JULIA,
+    &DEF_R,
+    &DEF_LATEX,
+    &DEF_FORTRAN,
+    &DEF_MATLAB,
+    &DEF_ADA,
+    &DEF_VIMSCRIPT,
+    &DEF_PROTOBUF,
+    &DEF_GRAPHQL,
+    // **`DEF_PLAIN` 不在这里**：它是哨兵（`is_noop()` 为真），不是一份定义。
+    // `tests::the_distinct_language_count_matches_the_table` 靠这个数组的长度
+    // 与 `DISTINCT_LANGUAGES` 对拍，把哨兵放进来会立刻差一。
 ];
 
 /// `Lang → &'static Definition` 的**唯一**派发点。
@@ -1775,27 +2760,45 @@ pub fn definition(lang: projectdocs_text::Lang) -> &'static Definition {
         L::Sql => &DEF_SQL,
         L::Markdown => &DEF_MARKDOWN,
         L::PlainText | L::Log | L::Csv => &DEF_PLAIN,
-        // ── 有 `Lang` 但没有定义的语言：**明确降级为纯文本**，不着错色 ────
+        // ── 批次 0.5 补齐的 14 个（原来全部落到 `DEF_PLAIN`）─────────────
+        L::Haskell => &DEF_HASKELL,
+        L::Elixir => &DEF_ELIXIR,
+        L::Erlang => &DEF_ERLANG,
+        L::Clojure => &DEF_CLOJURE,
+        L::Nim => &DEF_NIM,
+        L::Julia => &DEF_JULIA,
+        L::R => &DEF_R,
+        L::Latex => &DEF_LATEX,
+        L::Fortran => &DEF_FORTRAN,
+        L::Matlab => &DEF_MATLAB,
+        L::Ada => &DEF_ADA,
+        L::VimScript => &DEF_VIMSCRIPT,
+        L::Protobuf => &DEF_PROTOBUF,
+        L::GraphQl => &DEF_GRAPHQL,
+        // ── **`Assembly` 仍然回落纯文本，这是有意的决定** ──────────────
         //
-        // 这一支是 `_` 而不是逐个列出：`Lang` 加了新变体而这里没跟上时，
-        // 行为是「那个语言不着色」—— 一个可接受的降级，而不是编译错误。
-        // 单测 `every_definition_is_reachable_or_plain` 反过来检查
-        // 「每个**有定义**的语言都真的被派发到了」，避免定义了却接不上。
-        L::Haskell
-        | L::Elixir
-        | L::Erlang
-        | L::Clojure
-        | L::Nim
-        | L::Julia
-        | L::R
-        | L::Latex
-        | L::Fortran
-        | L::Matlab
-        | L::Ada
-        | L::VimScript
-        | L::Protobuf
-        | L::GraphQl
-        | L::Assembly => &DEF_PLAIN,
+        // 理由（与 README 里那条「4 个变体回落纯文本」的说明同源）：
+        //
+        // 1. **助记符不是关键字**。本项目的着色判据是「标识符 → 关键字表二分
+        //    查找」（`syntax::lookup`）。x86 / ARM 的助记符（`mov` / `xor` /
+        //    `ldr` / `b.eq`）数量在**几百条**量级，还随指令集扩展（SSE / AVX /
+        //    AVX-512 / NEON / SVE）持续增长 —— 那张表本身就要几百行，
+        //    而它是**枚举不完**的。
+        // 2. **寄存器名与助记符会撞关键字判据**。`al` / `ax` / `eax` / `rax`
+        //    这类寄存器名在两个字母上就与普通标识符无从区分（`mov ax, bx`
+        //    里的 `ax` 只是一个两字母词），把它们塞进关键字表等于「两个字母
+        //    的常用词全部染色」。
+        // 3. **错色的代价高于不着色**。汇编里一个错误的颜色会让人以为
+        //    「这一行是数据定义」或「这是一个标签」；而不着色只是「没有帮助」。
+        //    本项目的纪律是「宁可少做也不要给看似合理的错误颜色」
+        //    （见 `syntax` 模块文档的短板一节）。
+        // 4. 唯一有把握的两件事是 `;` / `#` 注释与 `.text` 这类指示符 ——
+        //    但只做这两项的「汇编高亮」价值低到不值得它在文档里占一行
+        //    「已支持」。
+        //
+        // 所以 **`Assembly` 留在纯文本**，而不是做一份「看起来支持、实际
+        // 只染注释」的定义。这一点写进 `CHANGELOG` 与 README 的短板清单。
+        L::Assembly => &DEF_PLAIN,
     }
 }
 
@@ -1803,4 +2806,16 @@ pub fn definition(lang: projectdocs_text::Lang) -> &'static Definition {
 ///
 /// 它写死在代码里而不是 `ALL_DEFINITIONS.len()`：那个 static 只在测试里存在，
 /// 而这个数要进 `--json` 的输出（`benches/highlight` 的 `languages` 字段）。
-pub const DISTINCT_LANGUAGES: usize = 31;
+///
+/// # 31 → 45（阶段四批次 0.5）
+///
+/// 31 份是 P8 的交付量；批次 0.5 补了 14 份（Haskell / Elixir / Erlang /
+/// Clojure / Nim / Julia / R / LaTeX / Fortran / MATLAB / Ada / VimScript /
+/// Protobuf / GraphQL），于是 31 + 14 = **45**。`Assembly` **不补**（理由写在
+/// [`definition`] 末尾那一支的长注释里）。
+///
+/// 这个数被三处读：`--json`、`tests::the_distinct_language_count_matches_the_table`
+/// （与 `ALL_DEFINITIONS.len()` 对拍）、`crates/conformance` 的
+/// `the_definition_count_matches_what_the_docs_claim`（与 `langs.rs` 里
+/// `static DEF_*` 的个数、README / RESULTS / CHANGELOG 里的「45 份」对拍）。
+pub const DISTINCT_LANGUAGES: usize = 45;

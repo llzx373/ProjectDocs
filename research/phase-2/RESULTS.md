@@ -1362,15 +1362,24 @@ $env:PDC_DEBUG_HIGHLIGHT=1        # 每帧打印 rows/coloured/spans/us/block_st
 1. **FR-5.1 有一条未达**：Markdown 的「强调（粗体/斜体）」没做。
    其余五类（标题/列表/引用/代码围栏/表格）+ 任务框都做了。
    如果 P9 要「SPEC 与实现全同步」，这一行要么标成部分达成、要么补上。
-2. **「31 种语言」的口径**：有 31 份**定义**，但 `Lang` 有 60 个枚举变体
-   （15 个回落纯文本、若干借用别人的定义）。对外文案写「30 种以上语言的结构色」
-   比「31 种精确支持」更稳。
+2. **「45 种语言」的口径**：有 45 份**定义**，但 `Lang` 有 60 个枚举变体
+   （4 个回落纯文本、11 个借用别人的定义）。对外文案写「40 种以上语言的结构色」
+   比「45 种精确支持」更稳。
    > **P9 更正（诚实性抽查第 3 条）**：这一行原文写的是「26 份定义 / 26 种」，
    > 与代码不符 —— `langs.rs` 的 `static DEF_*` 有 32 个，去掉 `DEF_PLAIN` 哨兵
    > 是 **31** 份，且 `pub const DISTINCT_LANGUAGES: usize = 31` 就写在旁边。
    > 已把本文件与 README 的「26」全部改为 31，并新增测试
    > `the_definition_count_matches_what_the_docs_claim`（`crates/conformance`）
    > 把「表数 == `DISTINCT_LANGUAGES` == 文档里的数」三者焊在一起。
+   >
+   > **阶段四批次 0.5 再更正**：31 → **45**。批次 0.5 补了 14 份定义
+   > （Haskell / Elixir / Erlang / Clojure / Nim / Julia / R / LaTeX / Fortran /
+   > MATLAB / Ada / VimScript / Protobuf / GraphQL），`Assembly` **刻意不补**
+   > （助记符不是关键字，见 `langs.rs` 的 `definition()` 末尾那段理由）。
+   > 于是「回落纯文本」从 15 个降到 1 个（`Assembly`）+ 3 个无着色语义的
+   > （`PlainText` / `Log` / `Csv`，其中 `Log` / `Csv` 是批次 0.6 的活）。
+   > 本文件这一节**保留 31 这个历史数**（它是 P8/P9 交付时的真实数字），
+   > 但明确标注已被批次 0.5 取代 —— 不然后面的读者会以为文档又落后了。
 3. **`crates/text` 一行没改** —— 如果 P9 想加 `unit_starts` 到 `layout.rs`，
    不必了：`highlight::attach` 用重放的方式做到了同样的事，而且不动排版层。
 4. **状态栏槽位仍然只有 `tier` 那一个**：降级计数靠 `Degrades::tier_suffix()`

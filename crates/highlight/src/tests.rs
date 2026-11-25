@@ -922,17 +922,38 @@ fn every_definition_is_well_formed() {
             def.contexts[0].end.close.is_empty() || !def.contexts[0].end.same_line_close,
             "{name} 的第 0 项不该是一个真的上下文"
         );
-        // ③ `must_include` 的**正确判据**：一行里若一个 `must_include` 字节都没有，
-        // 那它不可能包含任何上下文开/关串 —— 所以每个开/关串**至少有一个**字节
-        // 落在 `must_include` 里就够（不必是首字节）。
+        // ③ `must_include` 的判据：**每个开/关串至少有一个字节落在集合里**
+        // （不必是首字节）。
         //
-        // 为什么是「至少一个」而不是「首字节」：Rust 的块注释结束串是 `*/`，
-        // 而 `must_include` 只有 `/`（开串 `/*` 的首字节）—— 但 `*/` 里也有 `/`，
-        // 所以「没有 `/` 的行」同样不可能含有 `*/`。判据成立。
+        // # 为什么「任一字节」够用（这是预筛正确性的根）
         //
-        // 这一条是**预筛正确性**的根：若某个开/关串的**所有**字节都不在集合里，
-        // 那一行就可能悄悄不推进状态（`every_definition_is_well_formed` 抓的第一版
-        // 是「只查首字节」，它误报了 Rust 的 `*/` —— 判据本身就写错了一格）。
+        // 预筛问的是「这一行有没有字节落在集合里」（`has_any_trigger` 第 1 条），
+        // 单行扫描问的是同一件事 —— 于是只要每个串**含有**集合里的一个字节，
+        // 「这一行不含任何集合字节」就同时推出「它不含任何串」，两个方向同样安全。
+        //
+        // Rust 是最好的例子：`must_include` 只有 `/`，而块注释的开串 `/*` 与
+        // 结束串 `*/` **都**含有 `/` —— 所以「没有 `/` 的行」既不可能是注释的
+        // 开始、也不可能是注释的结束。判据成立。
+        //
+        // # 为什么「首字节」不该被写成断言（一次现场实测）
+        //
+        // `Definition::must_include` 的文档原话是「opener/closer 的**首字节**的
+        // 超集」，批次 0.5 实测**它不成立也不该成立**：
+        //
+        // ```text
+        // rust: 上下文串 [42, 47]（= "*/"）的**首字节** '*' 不在 must_include [47] 里
+        // ```
+        //
+        // 把「首字节」写成断言会让**既有且正确**的 Rust 定义变红。真正需要「首字节
+        // 也在集合里」的只有**混用**：某个串的首字节既不在 `extend` 表里、
+        // 也不在 `must_include` 里。本仓库所有定义都不在这种状态
+        // （`tests::a_close_string_outside_its_context_does_not_change_state`
+        // 与 `new_languages_agree_between_inline_and_separate_scan` 从行为侧守着它）。
+        //
+        // 批次 0.5 补 Nim / Julia 时专门验过这条判据的**安全侧**：把 Nim 的
+        // `must_include` 从 `b"#]"` 改成 `b"#["`（只留开串）之后，本条**仍然绿**
+        // —— 因为 `]#` 里的 `#` 也在集合里，预筛照样会扫那一行。
+        // 这与实现在同一侧，不是「断言太宽松」。
         for cdef in def.contexts.iter().skip(1) {
             let strings: Vec<&[u8]> = cdef
                 .end
@@ -981,7 +1002,11 @@ fn every_definition_is_well_formed() {
 
 #[test]
 fn the_distinct_language_count_matches_the_table() {
-    // README / 报告里写的「26 种」必须与代码一致。
+    // README / 报告里写的「45 种」必须与代码一致（批次 0.5 之前是 31）。
+    // `ALL_DEFINITIONS` 里**没有** `DEF_PLAIN`（它是哨兵），所以这个长度就是
+    // 「真实定义数」，与 `DISTINCT_LANGUAGES` 是同一个数。另一端由
+    // `crates/conformance` 的 `the_definition_count_matches_what_the_docs_claim`
+    // 对着 `static DEF_*` 的个数与文档里的「45 份」再核一遍。
     assert_eq!(
         crate::langs::ALL_DEFINITIONS.len(),
         crate::langs::DISTINCT_LANGUAGES,
@@ -1457,6 +1482,362 @@ fn no_definition_uses_more_context_indices_than_the_mask_allows() {
         max_used < (CONTEXT_INDEX_MASK as usize) / 2,
         "余量不足一半 —— 将来加通道前先想清楚"
     );
+}
+
+// ══ 11. 批次 0.5 的 14 份新定义：它们**真的会被着色** ═══════════════
+
+/// **每个新定义都必须真的产出颜色** —— 不是「定义表里有一项」，是「屏幕上变色」。
+///
+/// # 为什么既有测试没覆盖它
+///
+/// `every_definition_is_well_formed` 只看**表的结构**（排序、占位、`must_include`
+/// 是超集、定界符接得上），它对着的是一张表，而不是「扫描一行会出颜色」。
+/// 于是在批次 0.5 之前，把 `keywords` 清空成 `KW_NONE` 也能让全部测试绿 ——
+/// 一份「有定义但永远不着色」的条目与 `DEF_PLAIN` 在**屏幕上是同一件事**，
+/// 而这正是本批次最容易交付的假货（14 份表全写对、派发全接上，却因为
+/// `extend` 表漏点一格而一个颜色都不出）。
+///
+/// # 判据（两层，缺一不可）
+///
+/// 1. **每一段真实代码至少有一个非 `Default` 的 token** —— 防「整份定义是死的」；
+/// 2. **指定的几个位置上必须是特定的样式** —— 防「出颜色了，但出在别处」。
+///    只判第 1 条的话，把 `keywords` 清空之后 `--` 注释与字符串还会亮着，
+///    测试照样绿。
+///
+/// 第 2 条逐语言断言的是该语言**最独有**的那一格：VimScript 的 `"` 是注释、
+/// Fortran / Ada 的**大写**关键字、MATLAB 的 `'` 是字符串、LaTeX 的 `\` 是 Meta。
+///
+/// # 它怎么才会红（实测过，见 CHANGELOG）
+///
+/// 把 `DEF_VIMSCRIPT` 的 `keywords: KW_VIMSCRIPT` 改成 `KW_NONE`，本条立刻红；
+/// 把 `DEF_FORTRAN` 的大写关键字删掉（只留小写），本条也立刻红。
+#[test]
+fn every_new_language_actually_gets_coloured() {
+    /// 一段真实代码 + 一处「必须是什么样式」的定点断言。
+    struct Case {
+        lang: Lang,
+        /// 两三条真实代码（多行，用 `\n` 分隔）。
+        text: &'static str,
+        /// `(行号, 该行内的字节下标, 期望样式, 它是什么)`。
+        want: &'static [(usize, u16, Style, &'static str)],
+    }
+
+    let cases: &[Case] = &[
+        Case {
+            lang: Lang::Haskell,
+            text: "-- note\nmain = if x then 1 else 2\nmain :: IO ()\n{- block\nstill -}",
+            want: &[
+                (0, 0, Style::Comment, "`--` 行注释"),
+                (1, 7, Style::Keyword, "`if`"),
+                (2, 8, Style::Type, "`IO`"),
+                (4, 0, Style::Comment, "`{- -}` 的跨行第二行"),
+            ],
+        },
+        Case {
+            lang: Lang::Elixir,
+            text: "# note\ndefmodule Foo do\n  def bar(x), do: x + 1\nend",
+            want: &[
+                (0, 0, Style::Comment, "`#` 行注释"),
+                (1, 0, Style::Keyword, "`defmodule`"),
+                (2, 2, Style::Keyword, "`def`"),
+                (2, 6, Style::Function, "`bar(` 的函数名"),
+            ],
+        },
+        Case {
+            lang: Lang::Erlang,
+            text: "% note\nbehaviour_info(gen_server) -> ok.\nA = 'atom'.",
+            want: &[
+                (0, 0, Style::Comment, "`%` 行注释"),
+                (1, 0, Style::Function, "`behaviour_info(` 的函数名"),
+                (2, 4, Style::String, "`'atom'` 的单引号原子"),
+            ],
+        },
+        Case {
+            lang: Lang::Clojure,
+            text: "; note\n(defn foo [x]\n  (let [y (inc x)]\n    (if (pos? y) y 0)))",
+            want: &[
+                (0, 0, Style::Comment, "`;` 行注释"),
+                (1, 1, Style::Keyword, "`defn`"),
+                (2, 3, Style::Keyword, "`let`"),
+            ],
+        },
+        Case {
+            lang: Lang::Nim,
+            text: "# note\nproc foo(x: int): int =\n  if x > 0: return x\n#[ block\nstill ]#",
+            want: &[
+                (0, 0, Style::Comment, "`#` 行注释"),
+                (1, 0, Style::Keyword, "`proc`"),
+                (1, 12, Style::Type, "`: int`"),
+                (4, 0, Style::Comment, "`#[ ]#` 的跨行第二行"),
+            ],
+        },
+        Case {
+            lang: Lang::Julia,
+            text: "# note\nfunction foo(x)\n    if x > 0\n        return x\n    end\n#= block\nstill =#",
+            want: &[
+                (0, 0, Style::Comment, "`#` 行注释"),
+                (1, 0, Style::Keyword, "`function`"),
+                (1, 9, Style::Function, "`foo(` 的函数名"),
+                (6, 0, Style::Comment, "`#= =#` 的跨行第二行"),
+            ],
+        },
+        Case {
+            lang: Lang::R,
+            text: "# note\nfoo <- function(x) {\n  if (x > 0) return(x)\n  \"str\"\n}",
+            want: &[
+                (0, 0, Style::Comment, "`#` 行注释"),
+                (1, 7, Style::Keyword, "`function`"),
+                (2, 2, Style::Keyword, "`if`"),
+                (3, 2, Style::String, "字符串"),
+            ],
+        },
+        Case {
+            lang: Lang::Latex,
+            text: "% note\n\\documentclass{article}\n\\begin{document}\n\\section{Hi}",
+            want: &[
+                (0, 0, Style::Comment, "`%` 行注释"),
+                (1, 0, Style::Meta, "`\\` 命令前缀"),
+                (1, 15, Style::Type, "`article` 环境名"),
+                (2, 7, Style::Type, "`document` 环境名"),
+            ],
+        },
+        Case {
+            lang: Lang::Fortran,
+            text: "! note\nPROGRAM main\n  IF (x > 0) THEN\n    PRINT *, 'hi'",
+            want: &[
+                (0, 0, Style::Comment, "`!` 行注释"),
+                // **大写**关键字：Fortran 是大小写不敏感的语言，而扫描器的二分
+                // 查找是敏感的 —— 表里同时放了大写与小写。这两格是那条处置的
+                // 直接断言（删掉大写那份，本条立刻红）。
+                (1, 0, Style::Keyword, "大写 `PROGRAM`"),
+                (2, 2, Style::Keyword, "大写 `IF`"),
+                (3, 4, Style::Keyword, "大写 `PRINT`"),
+                (3, 13, Style::String, "单引号字符串"),
+            ],
+        },
+        Case {
+            lang: Lang::Matlab,
+            text: "% note\nfunction y = foo(x)\n  if x > 0\n    y = 'hi';",
+            want: &[
+                (0, 0, Style::Comment, "`%` 行注释"),
+                (1, 0, Style::Keyword, "`function`"),
+                (2, 2, Style::Keyword, "`if`"),
+                // `'` 在 MATLAB 里既开字符串又是转置，本档**按字符串**处理
+                // （取舍写在 `DEF_MATLAB` 的文档里）。这一格钉住那个决定。
+                (3, 8, Style::String, "单引号字符串"),
+            ],
+        },
+        Case {
+            lang: Lang::Ada,
+            text: "-- note\nprocedure Foo is\nBEGIN\n  IF X > 0 THEN NULL;",
+            want: &[
+                (0, 0, Style::Comment, "`--` 行注释"),
+                (1, 0, Style::Keyword, "小写 `procedure`"),
+                (2, 0, Style::Keyword, "大写 `BEGIN`"),
+                (3, 2, Style::Keyword, "大写 `IF`"),
+            ],
+        },
+        Case {
+            lang: Lang::VimScript,
+            text: "\" note\nlet g:x = 'str'\nif g:x ==# 'str'\nendif",
+            want: &[
+                // **VimScript 最反直觉的一格**：`"` 开的是**行注释**，不是字符串。
+                // `'` 才是字符串定界符。把这一格改成 `Style::String` 就是错的。
+                (0, 0, Style::Comment, "`\"` 是行注释（不是字符串）"),
+                (1, 0, Style::Keyword, "`let`"),
+                (1, 10, Style::String, "单引号字符串"),
+                (3, 0, Style::Keyword, "`endif`"),
+            ],
+        },
+        Case {
+            lang: Lang::Protobuf,
+            text: "// note\nsyntax = \"proto3\";\nmessage Foo {\n  repeated string name = 1;\n}",
+            want: &[
+                (0, 0, Style::Comment, "`//` 行注释"),
+                (1, 0, Style::Keyword, "`syntax`"),
+                (2, 0, Style::Keyword, "`message`"),
+                (3, 2, Style::Keyword, "`repeated`"),
+                (3, 11, Style::Type, "`string` 标量类型"),
+            ],
+        },
+        Case {
+            lang: Lang::GraphQl,
+            text: "# note\nquery Foo {\ntype User implements Node {\n  name: String\n}",
+            want: &[
+                (0, 0, Style::Comment, "`#` 行注释"),
+                (1, 0, Style::Keyword, "`query`"),
+                (2, 10, Style::Keyword, "`implements`"),
+                (3, 8, Style::Type, "`String` 标量"),
+            ],
+        },
+    ];
+
+    // 14 份 —— 与 `DISTINCT_LANGUAGES` 的增量同一个数。少了说明有人悄悄
+    // 删掉一例（那会让那份定义重新变成「没人验证它会不会着色」）。
+    assert_eq!(cases.len(), 14, "批次 0.5 补的 14 份定义每份都要有一例");
+
+    for case in cases {
+        let out = highlight_all(case.lang, case.text, Tier::Full);
+        let name = crate::definition(case.lang).name;
+        // ① 整段至少一处非 `Default`：**防「定义是死的」**。
+        let coloured = out.iter().any(|line| {
+            line.spans
+                .as_slice()
+                .iter()
+                .any(|r| r.style != Style::Default)
+        });
+        assert!(
+            coloured,
+            "{name}: 这段代码**一个颜色都没出** —— 定义表写好了但 `extend` 表没接上"
+        );
+        // ② 定点断言：**防「颜色出在别处」**。
+        for &(line, at, want, what) in case.want {
+            assert!(line < out.len(), "{name}: 第 {line} 行不存在（段里只有 {} 行）", out.len());
+            assert!(
+                at < case.text.split('\n').nth(line).unwrap().len() as u16,
+                "{name}: 第 {line} 行的下标 {at} 越界（那一行是 {:?}）",
+                case.text.split('\n').nth(line).unwrap()
+            );
+            assert_eq!(
+                style_at(&out[line], at),
+                want,
+                "{name}: 第 {line} 行第 {at} 个字节是 {what}，期望 {want:?} 得到 {:?}\n  那一行：{:?}",
+                style_at(&out[line], at),
+                case.text.split('\n').nth(line).unwrap()
+            );
+        }
+    }
+}
+
+/// 反方向：`Assembly` **故意**没有定义 —— 它必须仍然回落 `DEF_PLAIN`。
+///
+/// 这条断言把 [`crate::definition`] 末尾那段「为什么汇编不补」的决定**钉成
+/// 可执行的形式**：将来有人「顺手」给汇编补一份定义表，本条会红并要求他先读
+/// 那段理由（x86/ARM 的助记符不是关键字，几百行表 + 大量错色）。
+#[test]
+fn assembly_stays_plain_on_purpose() {
+    let def = crate::definition(Lang::Assembly);
+    assert_eq!(def.name, "plain", "Assembly 必须仍然落到 DEF_PLAIN");
+    assert!(def.is_noop(), "DEF_PLAIN 的判据是 `is_noop()`");
+    // 而补了的 14 个**不能**再是 noop（否则「补了」只是文档里的说法）。
+    for lang in [
+        Lang::Haskell,
+        Lang::Elixir,
+        Lang::Erlang,
+        Lang::Clojure,
+        Lang::Nim,
+        Lang::Julia,
+        Lang::R,
+        Lang::Latex,
+        Lang::Fortran,
+        Lang::Matlab,
+        Lang::Ada,
+        Lang::VimScript,
+        Lang::Protobuf,
+        Lang::GraphQl,
+    ] {
+        assert!(
+            !crate::definition(lang).is_noop(),
+            "{lang:?} 说是补了定义，但 `is_noop()` 仍为真 —— 它还是纯文本"
+        );
+    }
+    // `PlainText` / `Log` / `Csv` 不在本批次范围（0.6 单独做 Log / Csv）。
+    for lang in [Lang::PlainText, Lang::Log, Lang::Csv] {
+        assert_eq!(
+            crate::definition(lang).name,
+            "plain",
+            "{lang:?} 不在批次 0.5 的范围里"
+        );
+    }
+}
+
+/// 新增的 14 份定义也必须参与「跨行状态对拍」—— 即「批量扫」与「逐行扫」
+/// 给出同样的颜色与状态。
+///
+/// 既有的 `every_language_agrees_between_inline_and_separate_scan` 只列了 8 个
+/// 语言。跨行上文的语言（`{- -}` / `#[ ]#` / `#= =#` / `"""`）最容易在
+/// 「单独扫一行」时把状态丢掉，所以这 14 份逐条加进来。
+#[test]
+fn new_languages_agree_between_inline_and_separate_scan() {
+    let cases: &[(Lang, &str)] = &[
+        (Lang::Haskell, "-- a\n{- x\ny -}\nmain = 1"),
+        (Lang::Nim, "# a\n#[ x\ny ]#\nlet v = 1"),
+        (Lang::Julia, "# a\n#= x\ny =#\nf() = 1\n\"\"\"a\nb\"\"\"\nc = 1"),
+        (Lang::GraphQl, "# a\n\"\"\"x\ny\"\"\"\ntype T { f: Int }"),
+        (Lang::Elixir, "# a\ndef f, do: :ok\n"),
+        (Lang::Erlang, "% a\nf() -> ok.\n"),
+        (Lang::Clojure, "; a\n(defn f [] 1)\n"),
+        (Lang::R, "# a\nf <- function() { 1 }\n"),
+        (Lang::Latex, "% a\n\\begin{document}\nx\n\\end{document}\n"),
+        (Lang::Fortran, "! a\nPROGRAM p\nEND PROGRAM p\n"),
+        (Lang::Matlab, "% a\nfunction f()\nend\n"),
+        (Lang::Ada, "-- a\nprocedure P is\nbegin\nnull;\nend P;\n"),
+        (Lang::VimScript, "\" a\nlet g:x = 'v'\n"),
+        (Lang::Protobuf, "// a\n/* x\ny */\nmessage M {}\n"),
+    ];
+    assert_eq!(cases.len(), 14);
+    for (lang, text) in cases {
+        let all = highlight_all(*lang, text, Tier::Full);
+        let def = crate::definition(*lang);
+        let mut state = crate::state::LineState::NONE;
+        for (i, raw) in lines_of(text).iter().enumerate() {
+            let scan = crate::scan::scan_line(def, raw, state, crate::MAX_SCAN_BYTES);
+            assert_eq!(
+                all[i].leave, scan.end,
+                "{lang:?} 第 {i} 行的离开状态：批量扫与逐行扫不一致"
+            );
+            state = scan.end;
+        }
+    }
+}
+
+/// **一份定义在上下文之外的「结束串」行也必须被扫到**（批次 0.5 的预筛形状）。
+///
+/// # 这条测的是什么
+///
+/// `scan_line` 的预筛（`has_any_trigger`）与单行扫描的判据必须**同形**：
+/// 预筛跳过一行 ⟺ 这一行一个「集合字节」或「扩展首字节」都没有。
+/// 而「上下文串的每个字节都在集合里」推出：任何**含某个上下文串**的行都含集合
+/// 字节 → 都会被扫。于是「一行只有 `]#`」在**无上下文**时也必须被扫到。
+///
+/// 被扫到意味着什么？Nim 的 `]#` 在**无上下文**时不是注释（`line_comment` 是
+/// `#` 且要求它在行首，`]#` 的 `#` 在第 1 位）→ 不着色。这是**对的**：
+/// 一段没有开头的 `]#` 是普通文本。而如果预筛把它跳过，结果碰巧也是不着色 ——
+/// **两个方向在颜色上看不出差别**，所以这条测试的价值在于钉住「判据同形」这件事，
+/// 而不是钉住某个颜色。
+///
+/// # 它怎么才会红（实测过）
+///
+/// 把 `DEF_NIM` 的 `must_include` 从 `b"#]"` 改成 `b"#"`，并把 `line_comment`
+/// 改成 `b"]#"`（一个**只在上下文里有意义**的结束串）—— 本条与
+/// `new_languages_agree_between_inline_and_separate_scan` 一起把「预筛与单行
+/// 扫描不同形」暴露成可见的差异。同一份实验也证明了
+/// `every_definition_is_well_formed` 第 ③ 条是**安全的**（它按「任一字节」判，
+/// 而预筛也按「任一字节」判 —— 两者同形）。
+#[test]
+fn a_close_string_outside_its_context_does_not_change_state() {
+    let cases: &[(Lang, &str)] = &[
+        (Lang::Nim, "]#"),
+        (Lang::Julia, "=#"),
+        (Lang::Haskell, "-}"),
+        (Lang::Lua, "]]"),
+        (Lang::Rust, "*/"),
+        (Lang::Html, "-->"),
+    ];
+    for (lang, line) in cases {
+        let out = highlight_all(*lang, line, Tier::Full);
+        assert!(
+            out[0].leave.is_none(),
+            "{lang:?}: 一个孤立的 {line:?} 不该开任何上下文"
+        );
+        // 而下一行更不受影响（没有任何状态被带下去）。
+        let two = format!("{line}\nplain text here");
+        let out = highlight_all(*lang, &two, Tier::Full);
+        assert!(
+            out[1].leave.is_none() && !out[1].coloured(),
+            "{lang:?}: {line:?} 之后的普通行不该被它影响"
+        );
+    }
 }
 
 

@@ -10,7 +10,7 @@
 //! | 模块 | 干什么 | 谁调用 |
 //! |---|---|---|
 //! | [`syntax`] | 语法定义的类型（`Style` / `Context` / `Definition`）| 全部 |
-//! | [`langs`] | 26 种语言的定义表 + `Lang → &'static Definition` | [`engine`] |
+//! | [`langs`] | 45 种语言的定义表 + `Lang → &'static Definition` | [`engine`] |
 //! | [`state`] | `LineState` + 稀疏检查点 + 回扫规划 | [`engine`] |
 //! | [`scan`] | **逐行状态机**（首字节派发 + 预筛）| [`engine`] |
 //! | [`budget`] | 500 µs 预算 + 降级计数 | [`engine`] |

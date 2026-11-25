@@ -47,7 +47,7 @@
 >
 > **能干什么**：打开任意大小文件；编辑（光标/选区/键盘/鼠标/剪贴板）；撤销重做；
 > 保存（三档策略 + 原子替换 + 进度 + 取消）；另存为；关窗未保存确认；崩溃备份与恢复；
-> 三层搜索与替换（`Ctrl+F`/`Ctrl+H`）；语法高亮（31 份定义的结构色 + 四档降级）；
+> 三层搜索与替换（`Ctrl+F`/`Ctrl+H`）；语法高亮（31 份定义的结构色 + 四档降级；**批次 0.5 后是 45 份**）；
 > 超长行保护；以及阶段一全部能力。
 >
 > **不能干什么**：**正则搜索**（FR-3.3，输入元字符被拒绝并报位置）、**多主题**
@@ -74,6 +74,111 @@
 > [research/phase-4/PLAN.md](research/phase-4/PLAN.md)。
 
 ### 新增
+
+- **阶段四批次 0.5：14 份语法定义 —— 「认得 60 种、着色的只有 31 种」收窄到「45 种」**
+
+  **一句话结论**：`langs.rs` 里那 15 个「扩展名认得、却回落纯文本」的语言补了
+  **14** 份定义（`DISTINCT_LANGUAGES` **31 → 45**），`Assembly` **刻意不补**；
+  每份新定义都带一条「它真的会被着色」的定点断言；三条造红实验验过会红。
+
+  #### 补了哪 14 个，以及 `Assembly` 为什么不补
+
+  | 组 | 语言 |
+  |---|---|
+  | 函数式 | **Haskell** / **Elixir** / **Erlang** / **Clojure** |
+  | 科学计算 | **Nim** / **Julia** / **R** / **Fortran** / **MATLAB** / **Ada** |
+  | 排版 / 接口描述 | **LaTeX** / **VimScript** / **Protobuf** / **GraphQL** |
+
+  **`Assembly` 留在纯文本，这是有意的**。本项目的着色判据是「标识符 → 关键字表
+  二分查找」（`syntax::lookup`），而汇编的**助记符不是关键字**：`mov` / `xor` /
+  `ldr` / `b.eq` 这类助记符有几百条，且随 SSE / AVX / AVX-512 / NEON / SVE 继续
+  增长 —— 那是一条**枚举不完**的表。更糟的是寄存器名（`al` / `ax` / `eax` / `rax`）
+  在两个字面上就与普通标识符无从区分，塞进关键字表等于「两个字母的常用词全部染色」。
+  错色的代价高于不着色（`syntax` 模块文档的短板一节），所以**不做**「看起来支持、
+  实际只染注释」的定义。这张表**只做了** `;` / `#` 注释与 `.text` 这类指示符——
+  而那点价值不值得它在文档里占一行「已支持」。理由写在 `langs.rs` 的
+  `definition()` 末尾那一支的长注释里，并由单测 `assembly_stays_plain_on_purpose` 钉住。
+
+  #### 每个语言的独有坑与处置
+
+  | 语言 | 独有坑 | 怎么处理 |
+  |---|---|---|
+  | **VimScript** | `"` 是**行注释**，不是字符串（整个批次最反直觉的一格） | `"` 进 `extend` 表的 **COMMENT** 格 + `line_comment: b"\""`；字符串**只用单引号**（`'…'`，`escape: false`，因为 Vim 用 `''` 转义）。已知缺口：Vim9 的 `echo "str"` 不着字符串色 |
+  | **Fortran** | **大小写不敏感**的语言 | 先核实判据：`scan.rs` 的 `classify_ident` → `is_keyword` → `syntax::lookup` 用的是 `k.as_bytes().cmp(ident)`，**大小写敏感**。于是**双表**（每个关键字与类型名各放小写与大写，82 → 164 项）。**不改扫描器的通用行为**（那会让 C/Rust 的 `Let` 变成关键字）。已知缺口：`If` 这种混合大小写不着色 |
+  | **Ada** | 同上：大小写不敏感 | 同 Fortran 的双表处置；另有 `'` 的第三种用法（属性引用 `Integer'Image`）走字符字面量，与 Haskell 的 `foldl'` 同一取舍 |
+  | **Haskell** | `{- -}` **嵌套**块注释 | **按「不嵌套」实现**（`ContextDef::simple`，遇到第一个 `-}` 就结束），注释里**明确标注这是已知偏差** —— 与 README「Rust 块注释三层以上」同一类降级，不假装支持。`--` 与 `{-` 共享 `-` / `{` 首字节 |
+  | **Julia** | `#= =#` **可嵌套**块注释 | 同 Haskell，如实降级；另外 `"""` 多行字符串走**已有的** `three_quote_context` 通用机制（判据是「这一处的三连定界符恰好是某个上下文的结束串」），**不需要**为 Julia 写专属分支 |
+  | **Clojure** | `;` 行注释、`#_` 丢弃形式、`-` 是标识符字符 | `-` 进 `extend` 表当 **ID**，并进 `ident_extra: b"-?!*+<>="`（前者管行首、后者管标识符中间，两处都要）；`#_` **不处理**（`meta` 是单字节点亮，点亮 `#` 会把 `#(...)` / `#{}` / `#""` 这些**正常代码**全染成 Meta）。代价：`-1` 不着数字色 |
+  | **Nim** | `#` 行注释、`#[ ]#` 块注释、缩进语言 | `#` 靠 `scan_comment` 看第二字节区分行/块；缩进不进结构色（那是排版信息，不是词法）。`must_include: b"#]"` —— `]` 是关闭串首字节，**漏了它就让 `]#` 那一行被预筛跳过** |
+  | **R** | `#` 行注释、`<-` 赋值、`-` **不是**标识符字符 | `-` **不进** `ident_extra`（`a-b` 是减法）；`-` 也不点亮数字色 → 负数 `-1` 不着色。取舍是「宁可负数不着色，也不让 `a-b` 被吃成一个标识符」。另：`.` 是 R 的合法标识符字符，但不加进 `ident_extra`（`data.frame` 会被切成两个标识符、两者都不是关键字 → 不着色，但**不会错色**） |
+  | **LaTeX** | `%` 行注释、`\` 命令前缀、`$...$` 数学模式 | `%` 真行注释；`\` 走 **META**（`scan_meta` 会连 `\begin` 的 `begin` 一起点亮，所以 `\documentclass` 是 Meta、`{article}` 里的 `article` 走 types 表）；**`$...$` 不染色** —— 要染就得开跨行上下文，而美元符号在正文里太常见（价格、`\$` 转义、两份独立的 `$` 隔着整段文字），那是大面积错色。`must_include: b"%\\{"` |
+  | **Erlang** | `%` 行注释、`'atom'` 单引号、`->` 运算符 | `%` 真行注释；`'atom'` 按**字符串色**（视觉上同类）；`->` **不着色** —— `Extend::OPERATOR` 是逐字节的，点亮 `>` 会把 `->` / `=<` / `>=` 全染出来，噪声大于信息。`%` 只挂 `extend` 的 COMMENT 格、**不进** `meta_prefixes`（否则 `scan_comment` 的「仅行首」规则会把行中的 `%` 拦掉） |
+  | **MATLAB** | `'` 既是字符串定界符又是转置 | **按字符串处理**并注明取舍：`A'` 会从 `'` 到行尾都是字符串色。理由：字符串与转置出现频率同量级，而「不认 `'`」等于没做 MATLAB；精确判据需要「前一个 token 是什么」，`Extend` 表没有这个能力 |
+  | **Protobuf** | `//` + `/* */`、标量类型名 | 与 C 系同形（`c_like_extend!`）；`int32` / `string` / `bytes` 这些进 **types** 表（它们是内建类型名，不是关键字） |
+  | **GraphQL** | `#` 行注释、`"""` 块字符串 | `#` 真行注释；`"""` 走三引号上下文；`call_style: None`（字段后面没有 `(`，为指令参数开函数名着色不值得） |
+  | **Elixir** | `#` 注释、`@` 模块属性、atom `:ok` | `#` 真行注释；`@moduledoc` 走 META；atom **不着色**（`:` 还用于关键字列表与类型标注，点亮会把一大堆标点染成 Meta） |
+
+  #### `DISTINCT_LANGUAGES` 31 → 45，以及文档那一侧
+
+  | 文件 | 改动 |
+  |---|---|
+  | `crates/highlight/src/langs.rs` | 14 张关键字/类型表 + 14 份 `lang!` 定义 + `ALL_DEFINITIONS` 追加（**不含 `DEF_PLAIN`**）+ `definition()` 逐条派发；`DISTINCT_LANGUAGES = 45`；`Assembly` 那一支的长注释写清「为什么不做」 |
+  | `crates/highlight/src/tests.rs` | **新 3 条测试**（见下）；`every_definition_is_well_formed` 第 ③ 条的注释改成与实现同形的说法 |
+  | `crates/highlight/src/syntax.rs` | `Definition::must_include` 的文档从「opener/closer 的**首字节**的超集」改成「**任一字节**的超集」并写明为什么（见下面的「一次判据自查」）；上下文编号那节的数从 32/31 改成 46/45 |
+  | `crates/highlight/src/lib.rs` | 模块地图里的「26 种」→「45 种」 |
+  | `README.md` | 「31 份声明式定义」×3 → **45**（含目录树那张图）；「认得 60 种，着色的只有 31 种」→ **45 种**；能力表里「17 个变体回落纯文本 ❌」→「**4 个**变体回落纯文本 ❌（部分刻意）」，并把 14 个已补齐的列出来 |
+  | `CHANGELOG.md` | 本条目；P8/P9 两处历史数字**保留**（它们是当时的真实数）并就地标注「批次 0.5 后是 45」 |
+  | `research/phase-2/RESULTS.md` | §11.12 第 2 条的「31 种语言口径」加了一段「批次 0.5 再更正」，而不是把历史数抹掉 |
+  | `crates/shell/src/cli.rs` | `UNIMPLEMENTED_FEATURES` 里的「17 个变体回落纯文本」→「**4 个**变体回落纯文本」（`--help` 那一节从常量渲染，改这一处即可） |
+
+  #### 新增的 3 条测试（各有一条造红记录）
+
+  | 测试 | 它守什么 | 造红实验 |
+  |---|---|---|
+  | `every_new_language_actually_gets_coloured` | 14 份定义**每份都真的产出颜色**：①整段至少一处非 `Default`；②逐语言定点断言最独有的那一格（VimScript 的 `"` 是 `Comment`、Fortran/Ada 的**大写**关键字、MATLAB 的 `'` 是 `String`、LaTeX 的 `\` 是 `Meta`） | 把 `DEF_VIMSCRIPT` 的 `keywords` 改成 `KW_NONE` → **红**（`vim: 第 1 行第 0 个字节是 let，期望 Keyword 得到 Default`）；把 `KW_FORTRAN` 的**大写**那一半删掉 → **红**（`fortran: 第 1 行第 0 个字节是 大写 PROGRAM，期望 Keyword 得到 Default`） |
+  | `assembly_stays_plain_on_purpose` | `Assembly` **仍然**回落 `DEF_PLAIN` 且 `is_noop()` 为真；反向断言 14 个新定义的 `is_noop()` **为假**（否则「补了」只是文档里的说法） | 给 `L::Assembly` 接上任何一份定义 → 红 |
+  | `new_languages_agree_between_inline_and_separate_scan` | 14 份新定义**全部**参与「批量扫 vs 逐行扫」的对拍（既有的那条只列了 8 个语言）；跨行上下文（`{- -}` / `#[ ]#` / `#= =#` / `"""`）最容易在单独扫一行时把状态丢掉 | 把 Julia 的 `#=` 上下文换成 `ContextDef::simple` 之外的东西（或删掉 `opens`）→ 状态对不上 |
+
+  > **为什么既有测试没覆盖「会不会着色」**：`every_definition_is_well_formed` 只看
+  > **表的结构**（排序、占位、`must_include`、定界符接得上），它对着的是一张表、
+  > 而不是「扫描一行会出颜色」。于是在本批次之前，把 `keywords` 清空成 `KW_NONE`
+  > 也能让全部测试绿 —— 一份「有定义但永远不着色」的条目与 `DEF_PLAIN` 在**屏幕上
+  > 是同一件事**，而这正是最容易交付的假货（14 份表全写对、派发全接上，却因为
+  > `extend` 表漏点一格而一个颜色都不出）。
+
+  #### 一次判据自查：`must_include` 的「首字节」说法是错的
+
+  任务书与 `syntax.rs` 的文档都说 `must_include` 应是「opener/closer 的**首字节**
+  的超集」。写这 14 份定义时按这条**实测**了一遍，结论是它**不成立也不该成立**：
+
+  ```text
+  rust: 上下文串 [42, 47]（= "*/"）的**首字节** '*' 不在 must_include [47] 里
+  ```
+
+  Rust 的 `must_include` 是 `b"/"`，而块注释的结束串 `*/` 首字节是 `*` —— 把
+  「首字节」写成断言会让**既有且正确**的 Rust 定义变红。真正成立的是**「任一字节」**：
+  预筛问的是「这一行有没有字节落在集合里」（`has_any_trigger` 第 1 条），所以只要
+  每个串含有集合里的一个字节，「这一行不含任何集合字节 ⇒ 它不含任何串」就成立 ——
+  两个方向同样安全。而「首字节超集」这条更强的规则会逼出一堆没人需要的字符
+  （Nim 的 `]`、Julia 的 `=`、Lua 的 `[` `]` 全塞进集合 = 预筛几乎失效）。
+
+  > 实际处置：**判据按实现（任一字节）写**，`syntax.rs` 与 `tests.rs` 的注释同步
+  > 改成「任一字节」并写清理由；`every_definition_is_well_formed` 的第 ③ 条**不改
+  > 语义**（它本来就是「任一字节」），只把那段自相矛盾的注释改准。
+  > 没有为了让测试变绿而放宽任何既有断言 —— 这一条是**注释与文档**在描述一个
+  > 比代码更强的规则，改的是描述。
+
+  #### 实测输出
+
+  ```text
+  $ cargo build --release
+  Finished `release` profile [optimized] target(s) in ...        ← 零警告
+  $ cargo test -p projectdocs-highlight
+  test result: ok. 117 passed; 0 failed
+  $ cargo test -p projectdocs-conformance
+  test result: ok. 7 passed; 0 failed        （docs）
+  test result: ok. 7 passed; 0 failed        （alignment）
+  ```
 
 - **阶段四 0.3 / 0.4：文档对齐 + 7 条文档一致性测试**
 
@@ -196,6 +301,9 @@
 
 - **P8：语法高亮 —— 1 GiB 文件一屏 45 µs，31 种语言的「结构色」（SPEC §8.1·8.2·8.3 / FR-4.1·4.2·4.5 / FR-5.1 / NFR-1.6 / NFR-4.1）**
 
+  > **批次 0.5 后是 45 种**：本条的 31 是 P8 交付时的真实数字，保留不改；
+  > 14 份新定义见本节顶部的「阶段四批次 0.5」条目。
+
   #### 新 crate：`crates/highlight/`（纯 Rust，零 C 依赖，零启动成本）
 
   排版层（`crates/text`）**一行都没改**：颜色是旁路数据，`RenderedLine::units`
@@ -204,7 +312,7 @@
   | 模块 | 内容 |
   |---|---|
   | `syntax.rs` | `Style`（10 种）、`StyleBits`（每字节 4 bit 的位图）、`Context`（**1 字节**的状态）、`Definition`（声明式语法表） |
-  | `langs.rs` | **31 份** `&'static Definition`（关键词/类型表自动排序后二分） |
+  | `langs.rs` | **31 份** `&'static Definition`（关键词/类型表自动排序后二分）—— 批次 0.5 后是 **45 份** |
   | `state.rs` | `LineState`（1 字节、`Copy + Eq`）、`Checkpoints`（每 256 行一个）、`plan()`（回扫 ≤ 256 行，超了就降级） |
   | `scan.rs` | 逐行状态机：上下文优先 → Markdown 前缀 → **必含字符预筛** → 主循环 |
   | `spans.rs` | 区间合并（`Run`）、`draw_calls()`（可断言的绘制次数） |
