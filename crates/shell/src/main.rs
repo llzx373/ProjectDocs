@@ -2031,16 +2031,21 @@ fn reload_probe(path: &str, parsed: &ParsedArgs) -> ExitCode {
 ///
 /// 把「打开 → 排一屏」在**给定列宽**下跑一遍，报：
 ///
-/// - `buffer_lines`：这个窗口里读到了几个缓冲行；
-/// - `visual_rows`：折成几个视觉行（不换行时应当 == buffer_lines）；
-/// - `wraps`：发生了几次折行（== visual_rows − buffer_lines）；
-/// - `max_columns`：任一视觉行的最大列数（必须 ≤ 给定列宽，否则折行没生效）；
-/// - `line_no_dense`：视觉行的 `line_no` 是否非递减（同一缓冲行的续行号相同）。
+/// - `buffer_lines` / `visual_rows`：这个窗口里**全部**缓冲行 / 视觉行（不再被
+///   写死的 40 行预算截断）；
+/// - `wraps`：视觉行数 − 缓冲行数；
+/// - `long_lines`：窗口里有几条缓冲行宽于列宽（折行的**正向对照**）；
+/// - `max_columns`：任一视觉行的最大列数；
+/// - `line_no_dense`：视觉行的 `line_no` 是否非递减；
+/// - `skipped`：`empty`（空窗口）/ `no_long_line`（没有可折的行）—— 两种都
+///   **明说**「这一轮没有证明任何事」，而不是静默算通过。
 ///
 /// # 判据
 ///
-/// 「关掉换行时 visual_rows == buffer_lines」是硬断言（等价性）；「换行时
-/// max_columns ≤ 列宽」是硬断言（折行真的按列断）。两者任一不成立就退出非零。
+/// 先用 `for_each_line` + `wrap::segments` 算一份独立参照，再要求 `TextView` 的
+/// 产出与参照**逐项相等**；窗口里确实有超宽行时，视觉行数必须**真的多出来**。
+/// 任何一条不成立就退出非零。旧版只查 `max_columns ≤ 列宽`，而 `layout_line` 自己
+/// 就会横向截断 —— 那条断言永远不会红（1.1a 修掉的就是这个假绿）。
 fn wrap_probe(path: &str, parsed: &ParsedArgs) -> ExitCode {
     let file = std::path::Path::new(path);
     if !file.is_file() {
@@ -2055,56 +2060,198 @@ fn wrap_probe(path: &str, parsed: &ParsedArgs) -> ExitCode {
         }
     };
     let columns = parsed.wrap_columns.unwrap_or(80).max(1);
-    // 先不换行量一遍（缓冲行数），再换行量一遍。
+
+    // ── 独立参照：直接从字节算「应当有几缓冲行 / 几视觉行」────────────
+    //
+    // **阶段四 1.1a 的修复**：旧探针用同一个 `rows = 40` 预算跑两次，
+    // 文件超过 42 行时两边都被截成 42 → `wraps` 恒为 0（实测 100 行 × 127 列
+    // 在 80 列下仍报 0，退出码 0）。另外 `max_columns <= columns` 也永远不会红：
+    // `layout_line` 自己就会按 `columns` 截断。两条加起来 = 一个假绿。
+    //
+    // 现在先用 `for_each_line` + `wrap::segments` 算出一份**与 TextView 无关**的
+    // 参照，再让 TextView 的产出与它逐项相等。预算是「参照值」而不是写死的 40 ——
+    // 于是「一屏」这个概念不再能掩盖「窗口里到底折了几行」。
+    let want = projectdocs_text::FIRST_SCREEN_READ_BYTES
+        .min(u32::try_from(doc.len()).unwrap_or(u32::MAX));
+    let window = match doc.read_range(0, want) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("editor {VERSION}：--wrap-probe 读取失败：{e}");
+            return ExitCode::from(cli::EXIT_FAILURE);
+        }
+    };
+    let expected = expect_wrap(&window, columns);
+
+    // 再让真正的排版路径跑一遍：预算取参照值，于是「被预算截断」从判据里消失。
     let mut plain = projectdocs_text::TextView::new();
-    if let Err(e) = plain.load_first_screen(&mut doc, 40, projectdocs_text::DEFAULT_MAX_COLUMNS) {
+    if let Err(e) = plain.load_first_screen(
+        &mut doc,
+        expected.buffer_lines.max(1),
+        projectdocs_text::DEFAULT_MAX_COLUMNS,
+    ) {
         eprintln!("editor {VERSION}：--wrap-probe 排版失败：{e}");
         return ExitCode::from(cli::EXIT_FAILURE);
     }
-    let buffer_lines = plain.rows().len();
     let mut wrapped = projectdocs_text::TextView::new();
     wrapped.set_wrap(Some(columns));
-    if let Err(e) = wrapped.load_first_screen(&mut doc, 40, columns) {
+    if let Err(e) = wrapped.load_first_screen(&mut doc, expected.visual_rows.max(1), columns) {
         eprintln!("editor {VERSION}：--wrap-probe 折行排版失败：{e}");
         return ExitCode::from(cli::EXIT_FAILURE);
     }
-    let visual_rows = wrapped.rows().len();
-    let max_columns = wrapped.rows().iter().map(|r| r.line.columns).max().unwrap_or(0);
-    let mut last = 0u64;
-    let mut dense = true;
-    for r in wrapped.rows() {
-        if r.line_no < last {
-            dense = false;
-        }
-        last = r.line_no;
-    }
-    let wraps = visual_rows.saturating_sub(buffer_lines);
+
+    let got = WrapObserved {
+        buffer_lines: plain.rows().len(),
+        visual_rows: wrapped.rows().len(),
+        max_columns: wrapped.rows().iter().map(|r| r.line.columns).max().unwrap_or(0),
+        dense: wrapped.rows().windows(2).all(|w| w[0].line_no <= w[1].line_no),
+    };
+    let wraps = got.visual_rows.saturating_sub(got.buffer_lines);
+    let verdict = wrap_verdict(expected, got, columns);
+    let skipped = match &verdict {
+        Ok(WrapOutcome::Empty) => "empty",
+        Ok(WrapOutcome::NoLongLine) => "no_long_line",
+        Ok(WrapOutcome::Wrapped) => "",
+        Err(_) => "",
+    };
     if parsed.json {
         println!(
-            "{{\"probe\":\"wrap\",\"path\":\"{}\",\"columns\":{},\"buffer_lines\":{},\"visual_rows\":{},\"wraps\":{},\"max_columns\":{},\"line_no_dense\":{}}}",
+            "{{\"probe\":\"wrap\",\"path\":\"{}\",\"columns\":{},\"buffer_lines\":{},\"visual_rows\":{},\"wraps\":{},\"long_lines\":{},\"max_columns\":{},\"line_no_dense\":{},\"skipped\":\"{}\",\"ok\":{}}}",
             report::escape(path),
             columns,
-            buffer_lines,
-            visual_rows,
+            got.buffer_lines,
+            got.visual_rows,
             wraps,
-            max_columns,
-            dense
+            expected.long_lines,
+            got.max_columns,
+            got.dense,
+            skipped,
+            verdict.is_ok()
         );
     } else {
         eprintln!(
-            "{path}：列宽 {columns} → {buffer_lines} 缓冲行 / {visual_rows} 视觉行 / 折 {wraps} 次\n  最长视觉行 {max_columns} 列（≤ {columns}）；line_no 非递减={dense}"
+            "{path}：列宽 {columns} → {} 缓冲行 / {} 视觉行 / 折 {wraps} 次（窗口里 {} 条超宽行）\n  最长视觉行 {} 列；line_no 非递减={}",
+            got.buffer_lines,
+            got.visual_rows,
+            expected.long_lines,
+            got.max_columns,
+            got.dense
         );
+        if let Ok(WrapOutcome::Empty) = verdict {
+            eprintln!("  空窗口：没有可折的行（跳过）");
+        } else if let Ok(WrapOutcome::NoLongLine) = verdict {
+            eprintln!("  这一窗口里没有超过 {columns} 列的行：没有可折的东西（跳过）");
+        }
     }
-    // 硬断言：折行后每一行都不超过列宽。
-    if max_columns > columns {
-        eprintln!("editor {VERSION}：折行后最长行 {max_columns} 列，超过列宽 {columns}");
-        return ExitCode::from(cli::EXIT_FAILURE);
+    match verdict {
+        Ok(_) => ExitCode::from(cli::EXIT_OK),
+        Err(reason) => {
+            eprintln!("editor {VERSION}：--wrap-probe 判据不成立 —— {reason}");
+            ExitCode::from(cli::EXIT_FAILURE)
+        }
     }
-    if !dense {
-        eprintln!("editor {VERSION}：视觉行的 line_no 不是非递减 —— 坐标系坏了");
-        return ExitCode::from(cli::EXIT_FAILURE);
+}
+
+/// `--wrap-probe` 的**独立参照**：直接按字节算出来的窗口统计。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct WrapExpectation {
+    /// 窗口里有几个缓冲行。
+    buffer_lines: usize,
+    /// 按 `columns` 折行后应当有几个视觉行。
+    visual_rows: usize,
+    /// 有几条缓冲行宽于 `columns`（= 真的会折的行）。
+    long_lines: usize,
+}
+
+/// 实际排版出来的窗口统计。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WrapObserved {
+    buffer_lines: usize,
+    visual_rows: usize,
+    max_columns: u32,
+    dense: bool,
+}
+
+/// 判据的三种通过形态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WrapOutcome {
+    /// 真的折了（窗口里有超宽行，且视觉行数 > 缓冲行数）。
+    Wrapped,
+    /// 空窗口 —— 没什么可证。
+    Empty,
+    /// 窗口里没有超过列宽的行 —— 没什么可折。
+    NoLongLine,
+}
+
+/// 用 `for_each_line` + `wrap::segments` 算参照（不经过 `TextView`）。
+fn expect_wrap(bytes: &[u8], columns: u32) -> WrapExpectation {
+    let columns = columns.max(1);
+    let mut e = WrapExpectation {
+        buffer_lines: 0,
+        visual_rows: 0,
+        long_lines: 0,
+    };
+    projectdocs_text::for_each_line(bytes, 0, |off, len, _eol| {
+        let line = &bytes[off as usize..(off as usize + len as usize)];
+        let segs = projectdocs_text::wrap_segments(line, columns);
+        e.buffer_lines += 1;
+        e.visual_rows += segs.len();
+        if segs.len() > 1 {
+            e.long_lines += 1;
+        }
+    });
+    e
+}
+
+/// **阶段四 1.1a 的唯一判据**（纯函数，可单测）。
+///
+/// # 它怎么才会红
+///
+/// - 参照说「有超宽行」，排出来的视觉行数却不比缓冲行数多 → **红**；
+/// - 参照与排版的缓冲行/视觉行数对不上 → **红**；
+/// - `line_no` 倒序 → **红**；
+/// - 任一视觉行宽于列宽（宽字符允许占 2 列）→ **红**。
+///
+/// 旧实现只有最后一条，而它在 `layout_line` 自带横向截断的前提下**永远不会红**。
+fn wrap_verdict(
+    expect: WrapExpectation,
+    got: WrapObserved,
+    columns: u32,
+) -> Result<WrapOutcome, String> {
+    if expect.buffer_lines != got.buffer_lines {
+        return Err(format!(
+            "缓冲行数对不上：参照 {}，排版 {}（窗口或预算不一致）",
+            expect.buffer_lines, got.buffer_lines
+        ));
     }
-    ExitCode::from(cli::EXIT_OK)
+    if expect.visual_rows != got.visual_rows {
+        return Err(format!(
+            "视觉行数对不上：参照 {}，排版 {}（折行层与排版层分叉了）",
+            expect.visual_rows, got.visual_rows
+        ));
+    }
+    if !got.dense {
+        return Err("视觉行的 line_no 不是非递减 —— 坐标系坏了".to_string());
+    }
+    if got.max_columns > columns.max(2) {
+        return Err(format!(
+            "折行后最长行 {} 列，超过列宽 {columns}",
+            got.max_columns
+        ));
+    }
+    if expect.buffer_lines == 0 {
+        return Ok(WrapOutcome::Empty);
+    }
+    if expect.long_lines == 0 {
+        // **不做「无事发生也算通过」**：明确告诉调用方这一窗口里没有可折的行。
+        return Ok(WrapOutcome::NoLongLine);
+    }
+    if got.visual_rows <= got.buffer_lines {
+        return Err(format!(
+            "窗口里有 {} 条超过 {columns} 列的行，但视觉行数（{}）没有超过缓冲行数（{}）—— 折行没生效",
+            expect.long_lines, got.visual_rows, got.buffer_lines
+        ));
+    }
+    Ok(WrapOutcome::Wrapped)
 }
 
 /// `--startuptime` 的短路径（没有窗口）输出。
@@ -3477,6 +3624,146 @@ mod tests {
             j.matches('{').count(),
             j.matches('}').count(),
             "括号不配平：{j}"
+        );
+    }
+}
+
+// ══════════════════════════════════════════════════════════════════════
+// 阶段四 1.1a：`--wrap-probe` 的判据（纯函数，不发 IO、不开窗口）
+// ══════════════════════════════════════════════════════════════════════
+
+#[cfg(test)]
+mod wrap_probe_tests {
+    use super::{expect_wrap, wrap_verdict, WrapExpectation, WrapObserved, WrapOutcome};
+
+    fn seen(buffer_lines: usize, visual_rows: usize) -> WrapObserved {
+        WrapObserved {
+            buffer_lines,
+            visual_rows,
+            max_columns: 80,
+            dense: true,
+        }
+    }
+
+    #[test]
+    fn the_old_budget_cannot_be_green_any_more() {
+        // **这条就是 1.1a 的造红实验**：旧探针在 100 行 × 127 列 / 80 列下报
+        // 42 缓冲行 / 42 视觉行 / 折 0 次，并退出 0。现在窗口里有 42 条超宽行，
+        // 「视觉行没有多出来」必须红。
+        let e = WrapExpectation {
+            buffer_lines: 42,
+            visual_rows: 42,
+            long_lines: 42,
+        };
+        let err = wrap_verdict(e, seen(42, 42), 80).unwrap_err();
+        assert!(err.contains("折行没生效"), "{err}");
+    }
+
+    #[test]
+    fn a_real_wrap_passes_with_long_lines() {
+        assert_eq!(
+            wrap_verdict(
+                WrapExpectation {
+                    buffer_lines: 100,
+                    visual_rows: 200,
+                    long_lines: 100,
+                },
+                seen(100, 200),
+                80,
+            ),
+            Ok(WrapOutcome::Wrapped)
+        );
+    }
+
+    #[test]
+    fn a_window_without_long_lines_is_explicitly_skipped() {
+        assert_eq!(
+            wrap_verdict(
+                WrapExpectation {
+                    buffer_lines: 50,
+                    visual_rows: 50,
+                    long_lines: 0,
+                },
+                seen(50, 50),
+                80,
+            ),
+            Ok(WrapOutcome::NoLongLine)
+        );
+    }
+
+    #[test]
+    fn an_empty_window_is_explicitly_skipped() {
+        assert_eq!(
+            wrap_verdict(WrapExpectation::default(), seen(0, 0), 80),
+            Ok(WrapOutcome::Empty)
+        );
+    }
+
+    #[test]
+    fn a_mismatch_between_reference_and_layout_is_red() {
+        let e = WrapExpectation {
+            buffer_lines: 10,
+            visual_rows: 20,
+            long_lines: 10,
+        };
+        let err = wrap_verdict(e, seen(10, 19), 80).unwrap_err();
+        assert!(err.contains("视觉行数对不上"), "{err}");
+        let err = wrap_verdict(e, seen(9, 20), 80).unwrap_err();
+        assert!(err.contains("缓冲行数对不上"), "{err}");
+    }
+
+    #[test]
+    fn a_decreasing_line_number_is_red() {
+        let mut got = seen(10, 20);
+        got.dense = false;
+        let err = wrap_verdict(
+            WrapExpectation {
+                buffer_lines: 10,
+                visual_rows: 20,
+                long_lines: 10,
+            },
+            got,
+            80,
+        )
+        .unwrap_err();
+        assert!(err.contains("line_no"), "{err}");
+    }
+
+    #[test]
+    fn the_independent_reference_counts_segments_per_line() {
+        // 两行各 8 列 ASCII，列宽 4 → 2 行、4 段、2 条超宽行。
+        let e = expect_wrap(b"aaaaaaaa\nbbbbbbbb\n", 4);
+        assert_eq!(e.buffer_lines, 2);
+        assert_eq!(e.visual_rows, 4);
+        assert_eq!(e.long_lines, 2);
+        // 空窗口。
+        assert_eq!(expect_wrap(b"", 80), WrapExpectation::default());
+        // 没有超宽行：一行 3 列、列宽 80。
+        let e = expect_wrap(b"abc\n", 80);
+        assert_eq!((e.buffer_lines, e.visual_rows, e.long_lines), (1, 1, 0));
+    }
+
+    #[test]
+    fn a_single_wide_char_may_exceed_a_one_column_limit() {
+        // 列宽 1 时一个汉字仍占 2 列（独占一段）：这是「不拆宽字符」的合法超限，
+        // 判据允许它，但不允许它成为「折行没生效」的挡箭牌 —— 视觉行数仍需 > 缓冲行数。
+        let got = WrapObserved {
+            buffer_lines: 1,
+            visual_rows: 2,
+            max_columns: 2,
+            dense: true,
+        };
+        assert_eq!(
+            wrap_verdict(
+                WrapExpectation {
+                    buffer_lines: 1,
+                    visual_rows: 2,
+                    long_lines: 1,
+                },
+                got,
+                1,
+            ),
+            Ok(WrapOutcome::Wrapped)
         );
     }
 }
