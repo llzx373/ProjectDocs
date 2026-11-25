@@ -690,7 +690,7 @@ impl std::ops::Deref for WindowSlice<'_> {
 ///
 /// 用 `i128` 而不是 `SystemTime`：这里只需要相等性，而整数能让
 /// `CoreError::FileChanged` 的 `Display` 原样打印（`SystemTime` 的 Debug 不可读）。
-fn mtime_nanos(meta: &std::fs::Metadata) -> Option<i128> {
+pub(crate) fn mtime_nanos(meta: &std::fs::Metadata) -> Option<i128> {
     let mtime = meta.modified().ok()?;
     match mtime.duration_since(UNIX_EPOCH) {
         Ok(d) => Some(d.as_nanos() as i128),

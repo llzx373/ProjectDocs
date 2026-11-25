@@ -43,13 +43,14 @@
          save      （等长档只写 1 字节、峰值额外内存 ≤ 16 MiB）
          search    （1 GiB 首结果 ≤ 1 s、取消延迟 ≤ 200 ms）
          scroll    （每帧 ≤ 128 KiB、与文件大小无关）
-      ④ 文档一致性（`cargo test -p projectdocs-conformance`，②已含，这里再单独点名）
-      ⑤ **T3（NFR-1.2）**：`main` →「可输入」≤ 120 ms —— 真启动一次窗口，解析
-         `editor.exe --json --startuptime --quit-after-first-message <s1g>` 的 JSON。
-         三条判据缺一不可：`t3_measured` 为真（「没测到」不能当成 0 µs）、
-         `t3_us` == `marks.input_ready`（守口径）、`t3_us` ≤ 120000 µs（守预算）。
+         lines     （1 GiB 改第 100 万行：定位读 ≤ 128 KiB、等长写 == 改动字节）
+       ④ 文档一致性（`cargo test -p projectdocs-conformance`，②已含，这里再单独点名）
+       ⑤ **T3（NFR-1.2）**：`main` →「可输入」≤ 120 ms —— 真启动一次窗口，解析
+          `editor.exe --json --startuptime --quit-after-first-message <s1g>` 的 JSON。
+          三条判据缺一不可：`t3_measured` 为真（「没测到」不能当成 0 µs）、
+          `t3_us` == `marks.input_ready`（守口径）、`t3_us` ≤ 120000 µs（守预算）。
 
-    合计 **9 项**硬断言。
+    合计 **10 项**硬断言（③ 里 8 项基准 + ④ 大纲 + ⑤ T3）。
 
     > **第 ⑤ 项现在是已知会红的，这是有意的。** 实测 T3 约 1055 ms，超 120 ms 预算
     > 约 9 倍；缺陷自阶段三起就登记着，归 `research/phase-4/PLAN.md` §3 的调查线解决。
@@ -76,10 +77,10 @@
     窗口会留在桌面上，按 Alt+F4 或关掉即可。
 
 .PARAMETER Bench
-    **跑全部基准**（14 个 bin），结果落到 `benchdata/results/<stamp>.json`
+    **跑全部基准**（15 个 bin），结果落到 `benchdata/results/<stamp>.json`
     （每行一个基准的 JSON 输出），并把每个基准「回答什么问题」打出来。
 
-    14 个基准各自回答一个问题（这正是 SPEC §13「每个只回答一个问题」的落实）：
+    15 个基准各自回答一个问题（这正是 SPEC §13「每个只回答一个问题」的落实）：
       gen       能不能在秒级造出一个指定大小/行密度的测试文件？（不做测量）
       open      打开要多久？它与文件大小有关吗？（映射 / 首屏 / 全索引）
       bw        扫描吞吐与线程扩展性 —— 「索引必须并行」的直接验证
@@ -94,6 +95,7 @@
       search    1 GB 里搜一个词组：多久出首结果（NFR-1.7 的 1 s）、多久扫完、取消延迟？
       highlight 一屏 26 行着色多久（≤ 8 ms？）、回扫 256 行代价、四档各是多少？（§8.1）
       diff      比较两个文件要多久、峰值额外内存多少？（2.1：1 GiB vs 1 GiB 的内存上界）
+      lines     1 GiB 改第 100 万行读多少字节、写多少字节？（2.3：读 ≤ 128 KiB）
 
     用法：
       .\run.ps1 -Bench                    跑全部
@@ -292,6 +294,9 @@ if ($Verify) {
         @{ n = 'search';    a = @('--path', $s1g, '--pattern', 'abcdefghij', '--mode', 'first', '--expect-hit'); what = 'NFR-1.7：1 GiB 首结果 ≤ 1 s（必须真的命中）' }
         @{ n = 'search';    a = @('--path', $s1g, '--pattern', 'needle', '--mode', 'stream', '--cancel-after-ms', '20'); what = 'NFR-2.4：取消延迟 ≤ 200 ms' }
         @{ n = 'scroll';    a = @('--path', $s1g, '--runs', '30');   what = 'NFR-1.6：帧 ≤ 8 ms 稳态、每帧 ≤ 128 KiB' }
+        # **阶段四 2.3**（PLAN §7 要求新增的那条）：1 GiB 改第 100 万行的
+        # **读量** ≤ 128 KiB、**写量** == 改动字节。判据全在 `lines` 基准里。
+        @{ n = 'lines';     a = @('--path', $s1g, '--line', '1000000'); what = '2.3：1 GiB 改第 100 万行读 ≤ 128 KiB、等长写 == 改动字节' }
     )
     foreach ($c in $checks) {
         $exe = Join-Path $bin "$($c.n).exe"
@@ -427,7 +432,7 @@ if ($Verify) {
         $verifyFailures | ForEach-Object { Write-Host "  · $_" -ForegroundColor Red }
         exit 1
     }
-    Write-Host "=== 自查通过：零警告、$passed 个测试全绿、9 项基准硬断言全部 ok ===" -ForegroundColor Green
+    Write-Host "=== 自查通过：零警告、$passed 个测试全绿、10 项基准硬断言全部 ok ===" -ForegroundColor Green
     exit 0
 }
 
@@ -524,7 +529,7 @@ if ($PSBoundParameters.ContainsKey('Bench') -or $BenchOnly) {
     $lines = New-Object System.Collections.Generic.List[string]
 
     # 要跑哪些（裸 `-Bench` 跑全部；`-BenchOnly open,scroll` 只跑指定的）。
-    $all = @('gen', 'open', 'bw', 'probe', 'tb2', 'scroll', 'edit', 'keystroke', 'save', 'search', 'startup', 'tier', 'highlight', 'diff')
+    $all = @('gen', 'open', 'bw', 'probe', 'tb2', 'scroll', 'edit', 'keystroke', 'save', 'search', 'startup', 'tier', 'highlight', 'diff', 'lines')
     $wanted = if ($BenchOnly) {
         ($BenchOnly -join ',') -split '[,\s]+' | Where-Object { $_ }
     } else {
@@ -552,6 +557,7 @@ if ($PSBoundParameters.ContainsKey('Bench') -or $BenchOnly) {
         tier    = '这个文件被判到哪一档？超长行会不会卡死？'
         highlight = '一屏 26 行着色多久（≤ 8 ms？）、回扫 256 行代价、四档各是多少？（P8 / SPEC §8）'
         diff    = '比较两个文件要多久、峰值额外内存多少？（2.1：「1 GiB vs 1 GiB 的内存上界要实测」）'
+        lines   = '1 GiB 改第 100 万行读多少字节、写多少字节？（2.3：读 ≤ 128 KiB、写 == 改动字节）'
     }
 
     function Invoke-Bench {
@@ -690,6 +696,11 @@ if ($PSBoundParameters.ContainsKey('Bench') -or $BenchOnly) {
         Invoke-Bench diff @('--a', $s8m, '--b', $s8m) '相同文件：短路，峰值只该有两个 1 MiB 缓冲'
         Invoke-Bench diff @('--a', $s1g, '--b', $s1g) '**1 GiB vs 1 GiB 相同**：2.1 的内存上界'
         Invoke-Bench diff @('--a', $s1g, '--mutate') '1 GiB vs 1 GiB 只改一字节（复制不计入耗时）'
+    }
+    if ($wanted -contains 'lines') {
+        # 2.3 的验收（PLAN §7 要求新增的硬断言）：定位读 ≤ 128 KiB、等长写 == 改动字节。
+        # 它自己在 `.pdc-tmp/bench-lines/` 复制一份再改，不动 benchdata。
+        Invoke-Bench lines @('--path', $s1g, '--line', '1000000') '1 GiB 改第 100 万行'
     }
 
     Set-Content -Path $resultFile -Value $lines -Encoding UTF8

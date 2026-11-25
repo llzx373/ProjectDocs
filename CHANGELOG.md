@@ -101,6 +101,57 @@
     hunk 时截断；正则与捕获组仍不支持。终态：**1514 passed / 0 failed**、
     release **零警告**、`-Verify` **9 项全过**（T3 **50,123 µs**）。
 
+- **阶段四 2.3：行区间读写 —— 1 GiB 改第 100 万行，读 98 KB、写 120 B**
+  - **新模块 `crates/core/src/lines.rs`**：细粒度行锚点（`<文件>.pdlines`）。
+    - **按字节步长**（[`LINE_ANCHOR_STEP`] = **48 KiB**）而不是按行数：按行设步长会让
+      「查询读多少字节」取决于行有多长（每行 4 KB 的日志里 6 万行是 240 MB），
+      而判据要的是**与文件大小无关的上界**。
+    - 1 GiB → **21,847 条锚点**（约 350 KB 侧车）；查询 = 二分锚点（**不读文件**）
+      → 逐块读一个步长 → 数行到目标。
+    - 侧车与 `.pdindex` 同一套**三项信任**（len + mtime 纳秒 + 首 1 MiB 哈希）+
+      临时文件原子 rename；加载只读 1 MiB。
+    - **删除侧车**（`invalidate`）：改写之后调用，下次打开重建。
+  - **`Document::end_edit_without_undo`（新）**：提交当前事务但**不压撤销单元、
+    不读任何字节**。`end_edit` 为构造逆操作会在任何含删除的事务上读一遍整份文档
+    （1 GiB ≈ 1 s），而那笔读量与 2.3 的判据直接冲突。headless 一次性改写没有
+    撤销消费者，所以走这条；交互式编辑**仍用 `end_edit`**（否则 `Ctrl+Z` 失效）。
+  - **`Document::read_bytes`（新）**：所有 `read_range` / `read_range_into` 实际
+    拷出的字节数。它与 `line_reads` / `undo_reads` 是**三笔独立的账**。
+  - **CLI**：
+    - `--lines a:b <文件>`：把那几行写到 stdout；`--json` 一行给 `text` /
+      `bytes` / `query_bytes_read` / `anchors_cached` / `total_lines`。
+    - `--replace a:b <文件> --with-file <路径> | --with-text <文本>`：改完保存；
+      `--json` 一行给 `strategy` / `bytes_written` / `locate_bytes_read` /
+      `doc_bytes_read`。
+    - 三种组合（`--lines` / `--replace` / 都不给）各自校验，缺一半、两个都给、
+      与 `--diff` / `--preview-replace` 混用**都是参数错误（2）**。
+  - **新基准 `benches/src/bin/lines.rs`** 并**接进 `-Verify`**（PLAN §7 要求新增的
+    那条硬断言）：定位读 ≤ 128 KiB、等长改写 `bytes_written == 改动字节`、
+    `doc_bytes_read == 0`。
+  - **测试 +8**（core 5 条锚点 + 2 条 `Document` + 1 条参数）：9 种换行形态逐行对拍、
+    3 MiB / 49k 行的大文件、侧车往返与失效、区间读取、无撤销提交、读字节计数。
+
+  #### 本机实测（`lines` 基准，release，1 GiB / 第 100 万行）
+
+  | 指标 | 实测 | 判据 |
+  |---|---:|---|
+  | 定位读量（起点 + 终点两次） | **98,424 B** | ≤ 128 KiB ✅ |
+  | 等长改写写出字节 | **120 B**（= 那一行的长度） | == 改动字节 ✅ |
+  | 等长改写的档位 | **`in-place`** | 只写改动字节 ✅ |
+  | `end_edit_without_undo` 的文档读量 | **0 B** | 不读全文 ✅ |
+  | 变长改写 | **`rewrite`**，写 1,073,741,706 B | 如实报全量 ✅ |
+  | 行锚点 | **21,847 条**（1 GiB） | 与 `LineIndex` 各算各的账 |
+
+  #### 如实边界
+
+  - **建索引那一遍要读全文**（1 GiB = 1,073,741,824 B），与 `LineIndex` 的全文扫描
+    同一笔账，只发生一次；`index_build_reads` 单列，**不计入判据**。之后走侧车
+    （实测 93 ms → 8 ms）。
+  - **变长改写是全量重写**（1 GiB 约 1.07 GB 写出）—— 等长档「只写改动字节」的
+    前提正是「长度不变」。CLI 会在 `strategy` 字段如实报 `rewrite`。
+  - **写完删侧车**：`.pdlines` 描述的是写之前那一份，删掉比留着更安全（留着会被
+    三项信任判为不匹配，但删掉能让下次重建少一次失望）。
+
 > ### 阶段四批次 1.1 补完 —— 软换行**完整接线**（1.1a–d）
 >
 > **一句话结论**：1.1 交付的「折行层 + 探针」现在已经接进实时编辑器：

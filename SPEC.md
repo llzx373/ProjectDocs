@@ -155,6 +155,10 @@
 | FR-7.3 | 管道 | 选区管道给任意 shell 命令，输出替换选区 | P1 |
 | FR-7.4 | 结果可编程 | 支持 `--json` 输出供脚本消费 | P2 |
 
+> **修订（阶段四 2.1–2.3，2026-11-25）**：`diff` 已落地为 `--diff <a> <b>`（行级统一
+> diff，退出 0）；`select` / `apply` 以**行区间读写**的形式落地
+> （`--lines a:b` / `--replace a:b --with-file|--with-text`）。**`--pipe` 仍未做**。
+
 ---
 
 ## 3. 非功能性需求
@@ -538,6 +542,9 @@ editor <文件>[:行[:列]]        # 打开并定位
 editor --diff <a> <b>          # 行级统一 diff 到 stdout（阶段四 2.1 已实现；成功退出 0）
 editor --preview-replace --find <模式> --replace-with <文本> <文件>
                                # 全部替换会产生的统一 diff（阶段四 2.2；不写文件）
+editor --lines a:b <文件>      # 把第 a–b 行写到 stdout（阶段四 2.3）
+editor --replace a:b <文件> --with-file <路径> | --with-text <文本>
+                               # 换掉第 a–b 行并保存（阶段四 2.3）
 editor --wait <文件>           # 阻塞直到关闭（供外部工具调用）
 editor --json ...              # 机器可读输出
 editor --startuptime           # 输出各阶段耗时
@@ -685,9 +692,10 @@ ProjectDocs/
 | **`search`** | **1 GB 里搜一个词组：多久出首结果、多久扫完、扫了多少字节、取消延迟**（P7 追加） | **首结果 ≤ 1 s（NFR-1.7）；取消延迟 ≤ 200 ms（NFR-2.4）；`bytes_scanned` ≈ 文件大小。实测首结果 1.7 ms（有命中）、取消延迟 490 µs** |
 | **`highlight`** | **一屏 26 行着色多久、回扫 256 行的代价、四档各是多少**（P8 追加） | **一屏 ≤ 8 ms（与滚动帧同一预算，因为高亮挂在滚动路径上）。实测 48 µs（余量 167×），37 KB 与 7.4 MB 源码同量级** |
 | **`diff`** | **比较两个文件要多久、峰值额外内存多少**（阶段四 2.1 追加） | **1 GiB vs 1 GiB 的峰值额外内存 ≤ 8 MiB（只该有两个 1 MiB 读取缓冲）；相同文件与只改一字节都实测 2,097,152 B。中间段超过 12M 行时 `degraded:true`（不假装逐行比较）；输出超过 16 MiB 时 `truncated:true`** |
+| **`lines`** | **1 GiB 改第 100 万行：读多少字节、写多少字节**（阶段四 2.3 追加，PLAN §7 要求新增的硬断言） | **定位读 ≤ 128 KiB（实测 98,424 B）、等长改写 `bytes_written == 改动字节`（实测 120 B）、`end_edit_without_undo` 的文档读量 0 B**。建索引那一遍单独报（`index_build_reads`），不计入判据 |
 
-一键运行：`.\run.ps1 -Bench`（全部 14 个 bin，结果落 `benchdata/results/<stamp>.json`）；
-提交前自查：`.\run.ps1 -Verify`（构建零警告 + 全部测试 + 7 项基准硬断言）。
+一键运行：`.\run.ps1 -Bench`（全部 15 个 bin，结果落 `benchdata/results/<stamp>.json`）；
+提交前自查：`.\run.ps1 -Verify`（构建零警告 + 全部测试 + 10 项基准硬断言）。
 阶段一的完整实测与偏差归因见 [research/phase-1/RESULTS.md](research/phase-1/RESULTS.md)，
 阶段二的成果汇编（验收总表 / 未实现清单 / 诚实性抽查 / bug 总表）见
 [research/phase-2/RESULTS.md](research/phase-2/RESULTS.md)。

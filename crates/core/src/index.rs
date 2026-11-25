@@ -1238,7 +1238,7 @@ fn scan_eols(
 /// 那个测试住在 `core` 的 tests 里，但用的是**参考实现**（同样的朴素循环），
 /// 而 `text` 侧的 `for_each_line` 也有对拍测试，两份参考实现是同一个语义：
 /// LF=1、CRLF=2、CR=1、末尾行尾不产生额外空行。
-struct EolCounter {
+pub(crate) struct EolCounter {
     /// 已消费字节数 = 下一块的 `base`（文档坐标）。
     consumed: ByteOffset,
     /// 上一块以裸 `\r` 结尾，其行尾宽度等本块首字节裁决。
@@ -1246,14 +1246,14 @@ struct EolCounter {
 }
 
 impl EolCounter {
-    fn new(start: ByteOffset) -> Self {
+    pub(crate) fn new(start: ByteOffset) -> Self {
         Self {
             consumed: start,
             carry_cr_at: None,
         }
     }
 
-    fn consumed(&self) -> ByteOffset {
+    pub(crate) fn consumed(&self) -> ByteOffset {
         self.consumed
     }
 
@@ -1265,7 +1265,7 @@ impl EolCounter {
     ///
     /// 查询与构建**共用**这一个实现：两条路径若各自写一份，边界上的那 1 字节
     /// 迟早会各算各的，而同一条行尾被两边差 1 的结果就是「行号整体偏 1」。
-    fn push(&mut self, bytes: &[u8], f: &mut dyn FnMut(ByteOffset, u8)) {
+    pub(crate) fn push(&mut self, bytes: &[u8], f: &mut dyn FnMut(ByteOffset, u8)) {
         let base = self.consumed;
         self.consumed += bytes.len() as ByteOffset;
         if bytes.is_empty() {
@@ -1336,7 +1336,7 @@ impl EolCounter {
         }
     }
 
-    fn resolve_against<R>(&mut self, read: R, f: &mut dyn FnMut(ByteOffset, u8))
+    pub(crate) fn resolve_against<R>(&mut self, read: R, f: &mut dyn FnMut(ByteOffset, u8))
     where
         R: FnOnce(ByteOffset) -> Option<u8>,
     {

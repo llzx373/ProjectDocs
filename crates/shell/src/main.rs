@@ -390,6 +390,8 @@ fn main() -> ExitCode {
     }
 
     match &parsed.action {
+        // **阶段四 2.3**：行区间读写（无窗口）。
+        Action::Open { path, .. } if !parsed.lines.is_none() => lines_run(path, &parsed),
         // **阶段四 2.2**：`--preview-replace` —— 全量替换预览（无窗口、不写文件）。
         // 放在最前面：它吃 `--find` / `--replace-with` 的取值，不能把这些值当成路径。
         Action::Open { path, .. } if parsed.preview.enabled => preview_replace_run(path, &parsed),
@@ -533,6 +535,228 @@ fn main() -> ExitCode {
         Action::Open { path, .. } if parsed.reload_probe => reload_probe(path, &parsed),
         Action::Open { path, .. } => run(path, &parsed, &mut trace),
     }
+}
+
+/// **阶段四 2.3**：`--lines a:b` / `--replace a:b --with-file|--with-text`。
+///
+/// # 两条路径，同一条定位
+///
+/// 两者都先走 [`projectdocs_core::build_line_anchors`] / `load_line_anchors`
+/// + [`projectdocs_core::line_offset`]（**只读 ≤ 一个 64 KiB 锚点区间**），差别只在
+/// 后半段：
+///
+/// | 动作 | 后半段 |
+/// |---|---|
+/// | `--lines a:b` | 把那段字节写到 stdout（`--json` 时给 base64-free 的 `text` 字段）|
+/// | `--replace a:b --with-…` | 构造一次编辑 → `end_edit_without_undo()`（不读全文）→ 分层保存 |
+///
+/// # 侧车（`.pdlines`）
+///
+/// 第一次跑要顺序读一遍建索引（与 `LineIndex` 同一笔账）；之后走侧车。
+/// `--json` 的 `anchors_cached` 如实说明这一次是**命中侧车**还是**重建**。
+/// 写完文件后删掉侧车（下次打开会重建）—— 与 `save` 的 `invalidate_sidecar` 同一纪律。
+///
+/// # 退出码
+///
+/// 成功 **0**；文件打不开 / 行号越界 **1**；参数错误在 `args` 层层就是 **2**。
+fn lines_run(path: &str, parsed: &ParsedArgs) -> ExitCode {
+    use std::io::Write as _;
+
+    let file = std::path::Path::new(path);
+    if !file.is_file() {
+        eprintln!("editor {VERSION}：需要一个文件，得到 {path}");
+        return ExitCode::from(cli::EXIT_FAILURE);
+    }
+
+    // ① 定位器的来源：侧车优先，没有就建（并且存下来）。
+    let started = Instant::now();
+    let anchors_reads_before = projectdocs_core::lines::reads();
+    let (anchors, cached) = match projectdocs_core::load_line_anchors(file) {
+        Some(a) => (a, true),
+        None => match projectdocs_core::build_line_anchors(file) {
+            Ok(a) => {
+                // 建完就存：下次查询不再付这一遍。写侧车失败**不影响正确性**
+                // （下次重建），但如实打到 stderr —— 否则「侧车从来没写成」
+                // 会一直表现为「每次都重建」，而没人知道为什么。
+                if let Err(e) = projectdocs_core::save_line_anchors(file, &a) {
+                    eprintln!("editor {VERSION}：行锚点侧车写不出（下次会重建）：{e}");
+                }
+                (a, false)
+            }
+            Err(e) => {
+                eprintln!("editor {VERSION}：给 {path} 建行锚点失败：{e}");
+                return ExitCode::from(cli::EXIT_FAILURE);
+            }
+        },
+    };
+    let anchors_reads = projectdocs_core::lines::reads() - anchors_reads_before;
+
+    // ② 读：`--lines a:b`。
+    if let Some((first, last)) = parsed.lines.read {
+        let before = projectdocs_core::lines::reads();
+        let got = projectdocs_core::read_line_range(file, &anchors, first, last);
+        let more_reads = projectdocs_core::lines::reads() - before;
+        let (bytes, start, end, _) = match got {
+            Ok(Some(v)) => v,
+            Ok(None) => {
+                eprintln!(
+                    "editor {VERSION}：{path} 没有第 {first}–{last} 行（共 {} 行）",
+                    anchors.total_lines()
+                );
+                return ExitCode::from(cli::EXIT_FAILURE);
+            }
+            Err(e) => {
+                eprintln!("editor {VERSION}：读 {path} 的第 {first}–{last} 行失败：{e}");
+                return ExitCode::from(cli::EXIT_FAILURE);
+            }
+        };
+        let elapsed_us = started.elapsed().as_micros();
+        if parsed.json {
+            println!(
+                concat!(
+                    "{{\"probe\":\"lines\",\"ok\":true,\"exit_code\":0,\"path\":\"{}\",",
+                    "\"first\":{},\"last\":{},\"total_lines\":{},\"start\":{},\"end\":{},",
+                    "\"bytes\":{},\"query_bytes_read\":{},\"anchor_bytes_read\":{},",
+                    "\"index_build_reads\":{},\"anchors_cached\":{},\"anchors\":{},",
+                    "\"elapsed_us\":{},\"text\":\"{}\"}}"
+                ),
+                report::escape(path),
+                first,
+                last,
+                anchors.total_lines(),
+                start,
+                end,
+                bytes.len(),
+                more_reads,
+                anchors_reads,
+                anchors_reads,
+                cached,
+                anchors.len(),
+                elapsed_us,
+                report::escape(&String::from_utf8_lossy(&bytes)),
+            );
+            return ExitCode::from(cli::EXIT_OK);
+        }
+        let mut out = std::io::stdout().lock();
+        if let Err(e) = out.write_all(&bytes).and_then(|()| out.flush()) {
+            eprintln!("editor {VERSION}：--lines 写 stdout 失败：{e}");
+            return ExitCode::from(cli::EXIT_FAILURE);
+        }
+        eprintln!(
+            "{path} 第 {first}–{last} 行：{} 字节（偏移 {start}–{end}）；\
+             查询读了 {more_reads} 字节，行锚点 {}（{}），共 {} 行，{} µs",
+            bytes.len(),
+            if anchors_reads > 0 { "命中侧车" } else { "从内存" },
+            anchors.len(),
+            anchors.total_lines(),
+            elapsed_us
+        );
+        return ExitCode::from(cli::EXIT_OK);
+    }
+
+    // ③ 写：`--replace a:b --with-file|--with-text`。
+    let Some((first, last)) = parsed.lines.replace else {
+        unreachable!("args 保证：要么 --lines，要么 --replace");
+    };
+    let replacement: Vec<u8> = match (&parsed.lines.with_file, &parsed.lines.with_text) {
+        (Some(p), None) => match std::fs::read(p) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("editor {VERSION}：读不出 --with-file {p}：{e}");
+                return ExitCode::from(cli::EXIT_FAILURE);
+            }
+        },
+        (None, Some(t)) => t.clone().into_bytes(),
+        _ => unreachable!("args 保证：有且仅有一个 --with-file / --with-text"),
+    };
+
+    let before = projectdocs_core::lines::reads();
+    let span = projectdocs_core::read_line_range(file, &anchors, first, last);
+    let locate_reads = projectdocs_core::lines::reads() - before;
+    let (old_bytes, start, end) = match span {
+        Ok(Some((b, s, e, _))) => (b, s, e),
+        Ok(None) => {
+            eprintln!(
+                "editor {VERSION}：{path} 没有第 {first}–{last} 行（共 {} 行）",
+                anchors.total_lines()
+            );
+            return ExitCode::from(cli::EXIT_FAILURE);
+        }
+        Err(e) => {
+            eprintln!("editor {VERSION}：读 {path} 的第 {first}–{last} 行失败：{e}");
+            return ExitCode::from(cli::EXIT_FAILURE);
+        }
+    };
+
+    let mut doc = match projectdocs_core::Document::open(file) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("editor {VERSION}：打开 {path} 失败：{e}");
+            return ExitCode::from(cli::EXIT_FAILURE);
+        }
+    };
+    let doc_reads_before = doc.read_bytes();
+    if let Err(e) = doc.replace(start, end, &replacement) {
+        eprintln!("editor {VERSION}：改写 {path} 失败：{e}");
+        return ExitCode::from(cli::EXIT_FAILURE);
+    }
+    doc.end_edit_without_undo();
+    let doc_reads = doc.read_bytes() - doc_reads_before;
+
+    let cancel = projectdocs_core::CancelFlag::new(false);
+    let outcome = match projectdocs_core::save(&mut doc, projectdocs_core::SaveOptions::default(), &cancel, &mut |_| {}) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("editor {VERSION}：保存 {path} 失败：{e}");
+            return ExitCode::from(cli::EXIT_FAILURE);
+        }
+    };
+    // 侧车描述的已经不是磁盘上那一份了。
+    projectdocs_core::lines::invalidate(file);
+
+    let elapsed_us = started.elapsed().as_micros();
+    if parsed.json {
+        println!(
+            concat!(
+                "{{\"probe\":\"lines-replace\",\"ok\":true,\"exit_code\":0,\"path\":\"{}\",",
+                "\"first\":{},\"last\":{},\"start\":{},\"end\":{},",
+                "\"old_bytes\":{},\"new_bytes\":{},\"len_delta\":{},",
+                "\"locate_bytes_read\":{},\"doc_bytes_read\":{},",
+                "\"index_build_reads\":{},\"anchors_cached\":{},",
+                "\"strategy\":\"{}\",\"bytes_written\":{},\"chunks_written\":{},",
+                "\"anchor_sidecar\":\"{}\",\"elapsed_us\":{}}}"
+            ),
+            report::escape(path),
+            first,
+            last,
+            start,
+            end,
+            old_bytes.len(),
+            replacement.len(),
+            replacement.len() as i64 - old_bytes.len() as i64,
+            locate_reads,
+            doc_reads,
+            anchors_reads,
+            cached,
+            outcome.strategy.name(),
+            outcome.bytes_written,
+            outcome.chunks_written,
+            "invalidated",
+            elapsed_us,
+        );
+        return ExitCode::from(cli::EXIT_OK);
+    }
+    eprintln!(
+        "{path} 第 {first}–{last} 行（偏移 {start}–{end}）：{} → {} 字节；\
+         {}（写了 {} 字节、{} 段）；定位读 {locate_reads} 字节、文档读 {doc_reads} 字节，{} µs",
+        old_bytes.len(),
+        replacement.len(),
+        outcome.strategy.name(),
+        outcome.bytes_written,
+        outcome.chunks_written,
+        elapsed_us,
+    );
+    ExitCode::from(cli::EXIT_OK)
 }
 
 /// **阶段四 2.2**：`--preview-replace --find <模式> --replace-with <文本> <文件>`

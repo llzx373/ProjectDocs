@@ -57,6 +57,9 @@ pub mod error;
 pub mod ids;
 pub mod index;
 pub mod indexfile;
+// **阶段四 2.3**：细粒度行锚点（`.pdlines`）—— 「按行号定位」只读 ≤ 一个步长。
+// 与 `index` 各算各的账：`index` 回答「偏移 → 行号」，本模块回答「行号 → 偏移」。
+pub mod lines;
 pub mod map;
 pub mod piece;
 pub mod save;
@@ -88,6 +91,11 @@ pub use index::{
     TailWindow, L1_STEP, L2_STEP, QUERY_CHUNK, READ_CHUNK, TAIL_MAX_WINDOWS, TAIL_WINDOW,
 };
 pub use indexfile::{IndexFileHeader, IndexTrust, SIDECAR_EXT};
+pub use lines::{
+    build as build_line_anchors, load as load_line_anchors, offset_of_line as line_offset,
+    read_line_range, save as save_line_anchors, Anchor as LineAnchor, LineAnchors, LINE_ANCHOR_STEP,
+    LINES_EXT, READ_CAP,
+};
 pub use search::{
     count_hits, is_word_byte, join_rel, looks_binary, pick, preview_replace,
     preview_replace_diff, replace_all, replace_hits, scan_files, search_all, search_around,

@@ -94,6 +94,13 @@ path = "src/bin/highlight.rs"
 name = "diff"
 path = "src/bin/diff.rs"
 
+# `lines`：**1 GiB 改第 100 万行：读 ≤ 128 KiB、写 ≤ 改动字节** —— 阶段四 2.3 的
+# 验收（PLAN §5 / §7 要求新增的那条硬断言）。它用 `.pdlines` 细粒度行锚点定位，
+# 并用「无撤销提交」绕开那条会读全文的 `end_edit`。
+[[bin]]
+name = "lines"
+path = "src/bin/lines.rs"
+
 [dependencies]
 projectdocs-core.workspace = true
 projectdocs-highlight.workspace = true

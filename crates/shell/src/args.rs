@@ -13,6 +13,7 @@
 //! | `editor <文件>[:行[:列]]` | **完整**：跳转到该行（`Ctrl+G` 的同一条路径） | 0 / 1 |
 //! | `editor --diff <a> <b>` | **完整**：行级统一 diff 到 stdout，不开窗口 | 0 / 1 / 2 |
 //! | `editor --preview-replace …` | **完整**：全部替换会产生的统一 diff，不写文件 | 0 / 1 / 2 |
+//! | `editor --lines a:b` / `--replace a:b` | **完整**：行区间读 / 写（定位读 ≤ 128 KiB） | 0 / 1 / 2 |
 //! | `editor --wait <文件>` | **完整**：阻塞到窗口关闭才退出 | 0 / 1 |
 //! | `editor --json` | **完整**：诊断输出改成一行 JSON 到 stdout | 0 / 1 / 2 |
 //! | `editor --startuptime` | **完整**（JSON 形式见 [`crate::report`]） | 0 / 1 |
@@ -287,6 +288,44 @@ pub struct ParsedArgs {
     pub convert: ConvertRequest,
     /// **阶段四 2.2**：`--preview-replace` 的请求（全量替换预览）。
     pub preview: PreviewRequest,
+    /// **阶段四 2.3**：行区间读写（`--lines` / `--replace` / `--with-file`）。
+    pub lines: LineRequest,
+}
+
+/// **阶段四 2.3**：行区间读写。
+///
+/// # 为什么是「行」而不是「字节」
+///
+/// 产品定位是「AI 要能在一个大文件里精确改一行」（SPEC §1.1）。字节区间对 AI
+/// 不友好（它没有行号 → 字节的映射），行号是它唯一的自然坐标。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LineRequest {
+    /// `--lines a:b`（1 基、闭区间）。
+    pub read: Option<(u64, u64)>,
+    /// `--replace a:b`（1 基、闭区间）。
+    pub replace: Option<(u64, u64)>,
+    /// `--with-file <路径>`：替换成哪个文件的内容（`--replace` 必需）。
+    pub with_file: Option<String>,
+    /// `--with-text <文本>`：替换成一段字面文本（与 `--with-file` 二选一）。
+    pub with_text: Option<String>,
+}
+
+impl LineRequest {
+    /// 什么都没要求。
+    pub fn is_none(&self) -> bool {
+        self.read.is_none() && self.replace.is_none()
+    }
+}
+
+/// 解析 `a:b`（1 基闭区间）。写错返回 `None` 由调用方报错。
+fn parse_span(s: &str) -> Option<(u64, u64)> {
+    let (a, b) = s.split_once(':')?;
+    let a: u64 = a.trim().parse().ok()?;
+    let b: u64 = b.trim().parse().ok()?;
+    if a == 0 || b < a {
+        return None;
+    }
+    Some((a, b))
 }
 
 /// **阶段四 2.2**：`--preview-replace --find … --replace-with …`。
@@ -365,6 +404,7 @@ impl ParsedArgs {
             quit_without_save: false,
             convert: ConvertRequest::default(),
             preview: PreviewRequest::default(),
+            lines: LineRequest::default(),
         }
     }
 }
@@ -440,6 +480,7 @@ where
     let mut quit_without_save = false;
     let mut convert = ConvertRequest::default();
     let mut preview = PreviewRequest::default();
+    let mut lines = LineRequest::default();
     let mut positionals: Vec<String> = Vec::new();
 
     let mut iter = args.into_iter();
@@ -588,6 +629,33 @@ where
             // 与搜索条的 `Alt+C` / `Alt+W` 同一语义。
             "--case-sensitive" => preview.case_sensitive = true,
             "--whole-word" => preview.whole_word = true,
+            // **阶段四 2.3**：行区间读写。
+            "--lines" => {
+                let v = take_value(&mut iter, "--lines")?;
+                lines.read = Some(parse_span(&v).ok_or_else(|| {
+                    ArgError::BadValue(format!(
+                        "--lines {v}：只认 a:b（1 基、闭区间，且 a ≤ b）"
+                    ))
+                })?);
+            }
+            "--replace" => {
+                let v = take_value(&mut iter, "--replace")?;
+                lines.replace = Some(parse_span(&v).ok_or_else(|| {
+                    ArgError::BadValue(format!(
+                        "--replace {v}：只认 a:b（1 基、闭区间，且 a ≤ b）"
+                    ))
+                })?);
+            }
+            "--with-file" => {
+                let v = take_value(&mut iter, "--with-file")?;
+                if v.is_empty() {
+                    return Err(ArgError::BadValue("--with-file 需要一个路径".into()));
+                }
+                lines.with_file = Some(v);
+            }
+            "--with-text" => {
+                lines.with_text = Some(take_value(&mut iter, "--with-text")?);
+            }
             _ if arg.starts_with("--startuptime=") => {
                 // 与 `--startuptime` 等价。`=` 后面预留为将来可能的分级名，本阶段静默接受 ——
                 // 现在报错只会挡住将来加功能。
@@ -643,6 +711,7 @@ where
         parsed.quit_without_save = quit_without_save;
         parsed.convert = convert;
         parsed.preview = preview.clone();
+        parsed.lines = lines.clone();
         return Ok(parsed);
     }
 
@@ -675,6 +744,57 @@ where
                 "--preview-replace 需要 --replace-with <文本>（可以是空串）".into(),
             ));
         }
+    }
+
+    // **阶段四 2.3**：行区间读写。三种组合各自明确，不猜用户想要哪一个。
+    if !lines.read.is_none() {
+        if preview.enabled || diff {
+            return Err(ArgError::BadValue(
+                "--lines 不能与 --preview-replace / --diff 同时使用".into(),
+            ));
+        }
+        if positionals.len() != 1 {
+            return Err(ArgError::BadValue(format!(
+                "--lines 需要恰好一个文件参数，得到 {} 个",
+                positionals.len()
+            )));
+        }
+        if lines.replace.is_some() {
+            return Err(ArgError::BadValue(
+                "--lines 与 --replace 是两个动作，不能同时给".into(),
+            ));
+        }
+    }
+    if !lines.replace.is_none() {
+        if preview.enabled || diff {
+            return Err(ArgError::BadValue(
+                "--replace 不能与 --preview-replace / --diff 同时使用".into(),
+            ));
+        }
+        if positionals.len() != 1 {
+            return Err(ArgError::BadValue(format!(
+                "--replace 需要恰好一个文件参数，得到 {} 个",
+                positionals.len()
+            )));
+        }
+        match (&lines.with_file, &lines.with_text) {
+            (Some(_), Some(_)) => {
+                return Err(ArgError::BadValue(
+                    "--with-file 与 --with-text 只能给一个".into(),
+                ))
+            }
+            (None, None) => {
+                return Err(ArgError::BadValue(
+                    "--replace 需要 --with-file <路径> 或 --with-text <文本>".into(),
+                ))
+            }
+            _ => {}
+        }
+    }
+    if lines.replace.is_none() && (lines.with_file.is_some() || lines.with_text.is_some()) {
+        return Err(ArgError::BadValue(
+            "--with-file / --with-text 只在 --replace 下有意义".into(),
+        ));
     }
 
     if diff {
@@ -719,6 +839,7 @@ where
             quit_without_save,
             convert,
             preview: preview.clone(),
+            lines: lines.clone(),
         });
     }
 
@@ -752,6 +873,7 @@ where
         parsed.quit_without_save = quit_without_save;
         parsed.convert = convert;
         parsed.preview = preview.clone();
+        parsed.lines = lines.clone();
         return Ok(parsed);
     };
 
@@ -817,6 +939,7 @@ where
     parsed.quit_without_save = quit_without_save;
     parsed.convert = convert;
     parsed.preview = preview;
+    parsed.lines = lines;
     Ok(parsed)
 }
 
@@ -1134,6 +1257,54 @@ mod tests {
         // `--diff a b` 里 a/b 都是 `--diff` 的操作数，不能被当成「打开 a」。
         let got = p(&["--diff", "a", "b"]).unwrap();
         assert!(matches!(got.action, Action::Diff { .. }));
+    }
+
+    #[test]
+    fn line_span_flags_parse_and_validate() {
+        let got = p(&["--lines", "12:34", "a.txt"]).unwrap();
+        assert_eq!(got.lines.read, Some((12, 34)));
+        assert!(matches!(got.action, Action::Open { .. }));
+
+        let got = p(&["--replace", "5:7", "--with-text", "x", "a.txt"]).unwrap();
+        assert_eq!(got.lines.replace, Some((5, 7)));
+        assert_eq!(got.lines.with_text.as_deref(), Some("x"));
+
+        let got = p(&["--replace", "5:5", "--with-file", "new.txt", "a.txt"]).unwrap();
+        assert_eq!(got.lines.with_file.as_deref(), Some("new.txt"));
+
+        // 单行是合法区间（a == b）。
+        assert_eq!(p(&["--lines", "9:9", "a"]).unwrap().lines.read, Some((9, 9)));
+
+        for bad in ["0:5", "5:4", "a:b", "5", "5:"] {
+            assert!(
+                matches!(
+                    p(&["--lines", bad, "a.txt"]).unwrap_err(),
+                    ArgError::BadValue(_)
+                ),
+                "--lines {bad} 应当报参数错误"
+            );
+        }
+        // 两种动作不能混，缺一半也不行。
+        assert!(matches!(
+            p(&["--lines", "1:2", "--replace", "1:2", "--with-text", "x", "a"]).unwrap_err(),
+            ArgError::BadValue(_)
+        ));
+        assert!(matches!(
+            p(&["--replace", "1:2", "a.txt"]).unwrap_err(),
+            ArgError::BadValue(_)
+        ));
+        assert!(matches!(
+            p(&["--replace", "1:2", "--with-text", "x", "--with-file", "f", "a"]).unwrap_err(),
+            ArgError::BadValue(_)
+        ));
+        assert!(matches!(
+            p(&["--with-text", "x", "a"]).unwrap_err(),
+            ArgError::BadValue(_)
+        ));
+        assert!(matches!(
+            p(&["--lines", "1:2", "--diff", "a", "b"]).unwrap_err(),
+            ArgError::BadValue(_)
+        ));
     }
 
     #[test]

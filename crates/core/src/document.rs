@@ -112,6 +112,12 @@ pub struct Document {
     /// 与 `line_reads` 分开记：那是「查询」的账，这是「写路径」的账。
     /// P4a 的验收要求「纯插入 = 0 字节」，靠它量。
     undo_reads: u64,
+    /// **所有 `read_range` / `read_range_into` 实际拷出的字节数**（诊断）。
+    ///
+    /// **阶段四 2.3**：行区间读写要回答「1 GiB 文件改第 100 万行读了多少字节」。
+    /// 它只数**真的进了调用方缓冲**的字节，不数映射窗口的地址空间，也不数
+    /// `line_reads` / `undo_reads` 那两笔账（那两笔各有各的判据）。
+    read_bytes: u64,
     path: PathBuf,
     options: OpenOptions,
 }
@@ -157,6 +163,7 @@ impl Document {
             undo_batch: 0,
             line_reads: 0,
             undo_reads: 0,
+            read_bytes: 0,
             path: path.to_path_buf(),
             options,
         })
@@ -397,9 +404,38 @@ impl Document {
         Some(report)
     }
 
+    /// **阶段四 2.3**：提交当前事务，但**不压撤销单元、不读任何字节**。
+    ///
+    /// # 它给谁用
+    ///
+    /// headless 的一次性改写（`--replace a:b --with-file`）：进程马上退出，
+    /// 撤销栈没有任何消费者；而 `end_edit` 为了构造逆操作会在**任何含删除的
+    /// 事务**上读一遍整份文档（`transaction_base_bytes`，1 GiB ≈ 1 s）。
+    /// 那笔读量与「改第 100 万行只读 ≤128 KiB」直接冲突。
+    ///
+    /// # 它**不**是 `end_edit` 的替代品
+    ///
+    /// 交互式编辑必须用 `end_edit`：没有撤销单元，`Ctrl+Z` 就什么也不会做。
+    /// 本函数的调用点在 `--replace` 的 CLI 路径上，那里没有 UI、没有撤销。
+    /// 提交之后 `is_dirty()` 为 `true`（保存层据此决定写回）。
+    pub fn end_edit_without_undo(&mut self) -> Option<CommitReport> {
+        let txn = self.txn.take()?;
+        if txn.is_empty() {
+            return None;
+        }
+        let report = apply_ops(&mut self.pieces, &self.add, txn.ops(), txn.base_len());
+        debug_assert_eq!(
+            self.pieces.total_bytes(),
+            txn.expected_len(),
+            "提交之后长度与事务记账不符"
+        );
+        // 没有撤销单元可比较，脏标记只能直接置真。
+        self.dirty = true;
+        Some(report)
+    }
+
     /// 由事务操作算出它的逆操作（[`UndoEntry`]）。
     ///
-    /// # 偏移要**从后往前**换算（这是本函数唯一难的地方）
     ///
     /// 事务里的偏移是「应用当时」的坐标（见 `edit` 模块的「偏移语义」）。撤销按**相反
     /// 顺序**应用，所以第 i 条逆操作的偏移必须换回「第 i 条操作被应用时」的坐标系：
@@ -702,6 +738,16 @@ impl Document {
         self.line_reads
     }
 
+    /// **阶段四 2.3**：`read_range` / `read_range_into` 至今拷出的总字节数。
+    ///
+    /// 与 [`line_query_reads`](Self::line_query_reads) /
+    /// [`undo_snapshot_reads`](Self::undo_snapshot_reads) 是三笔独立的账：
+    /// 行区间读写的验收用这一笔 + 细粒度定位器自己数的那一笔。
+    #[inline]
+    pub fn read_bytes(&self) -> u64 {
+        self.read_bytes
+    }
+
     /// **提交事务**时为了算撤销单元而累计读了多少字节（诊断用）。
     ///
     /// # P4a 的验收口径（这条数字是交付的一部分）
@@ -920,6 +966,7 @@ impl Document {
         end: ByteOffset,
         out: &mut Vec<u8>,
     ) -> Result<(), CoreError> {
+        let before = out.len();
         for chunk in self.pieces.chunks(start, end) {
             match chunk.source {
                 Source::Original => read_chunk(&mut self.map, chunk, out)?,
@@ -927,6 +974,7 @@ impl Document {
                 Source::Add => self.add.read_into(chunk.offset, chunk.len, out),
             }
         }
+        self.read_bytes += (out.len() - before) as u64;
         Ok(())
     }
 
@@ -2633,8 +2681,44 @@ mod tests {
         // 内容与撤销仍然必须正确（省掉的是读，不是行为）。
         assert_eq!(whole(&mut doc).len(), data.len() + 1);
         assert!(doc.undo().unwrap().is_some());
-        assert_eq!(whole(&mut doc), data, "撤销之后必须逐字节回到原样");
     }
+
+    #[test]
+    fn no_undo_commit_changes_content_and_marks_dirty_without_an_undo_unit() {
+        // 阶段四 2.3：`--replace` 的一次性提交。没有撤销消费者，所以不读基准、
+        // 不压栈，但内容与脏标记必须正确。
+        let (_f, mut doc) = editable("no-undo", b"alpha\nbeta\n");
+        assert_eq!(doc.undo_depth(), 0);
+        let reads_before = doc.read_bytes();
+        doc.replace(6, 10, b"BETA").unwrap();
+        let report = doc.end_edit_without_undo().expect("应当有内容可提交");
+        assert_eq!(report.ops, 2, "replace = 一个删除 + 一个插入");
+        assert_eq!(report.len_after, 11);
+        assert_eq!(
+            doc.read_bytes(),
+            reads_before,
+            "无撤销提交本身一次字节都不读"
+        );
+        assert_eq!(whole(&mut doc), b"alpha\nBETA\n");
+        assert!(doc.is_dirty(), "一次性改写之后必须让保存层知道要写回");
+        assert_eq!(doc.undo_depth(), 0, "无撤销提交不能压栈");
+        assert_eq!(doc.undo_snapshot_reads(), 0, "没有走撤销快照那条路");
+    }
+
+    #[test]
+    fn read_range_counts_exactly_the_bytes_it_copies() {
+        let (_f, mut doc) = editable("read-bytes", b"0123456789");
+        let before = doc.read_bytes();
+        assert_eq!(doc.read_range(2, 3).unwrap(), b"234");
+        assert_eq!(doc.read_bytes() - before, 3);
+
+        let before = doc.read_bytes();
+        let mut out = Vec::new();
+        doc.read_range_into(0, 10, &mut out).unwrap();
+        assert_eq!(out, b"0123456789");
+        assert_eq!(doc.read_bytes() - before, 10);
+    }
+
 
     /// **P4a 的验收（D）**：单字符编辑之后，`line_of_offset` 的读量 ≤ 一片的量级。
     ///

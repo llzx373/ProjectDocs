@@ -68,6 +68,12 @@
   高亮、只读标记全部复用现有标签栏。命令行同一能力：
   `--preview-replace --find <模式> --replace-with <文本> <文件>`，**不写文件**；
   没有可见差异时不生成空文件；
+- **行区间读写**（阶段四 2.3）：`--lines a:b` 把第 a–b 行写到 stdout、
+  `--replace a:b --with-file|--with-text` 把那几行换掉并保存。新模块
+  `crates/core/src/lines.rs`（`<文件>.pdlines` **细粒度行锚点**，步长 48 KiB）
+  让「按行号定位」只读一个步长；`end_edit_without_undo` 让一次性改写**零读全文**。
+  **1 GiB 改第 100 万行实测：定位读 98,424 B（预算 128 KiB）、等长改写只写 120 B、
+  文档读 0 B**；
 - 阶段一的全部能力：滚动（123 µs/帧、每帧读 128 KiB 且与大小无关）、`Ctrl+G` 跳转到行、
   `Ctrl+End` 跳到末尾、编码/换行/语言识别、命令行 `文件:行:列`、`--wait`、`--json`、
   `--startuptime`。
@@ -197,6 +203,7 @@
 | **最近文件**（FR-6.3） | ✅ **已实现（批次 2.4）** | 按工作区隔离、**零配置可用**（不写配置文件也能工作，三条边界各有测试）；启动零 IO 新增（`recent::RECENT_READS`） |
 | **项目级搜索**（FR-3.7） | ✅ **已实现（批次 3）** | `Ctrl+Shift+F`。遵守 `.gitignore`（注释/否定/尾 `/`/`**`/字符类/逐级合并/CRLF 全支持，27 条测试）；20 万文件**首结果 120 ms**（预算 1 s）、取消延迟 **max 267 µs**；结果列表自绘 + 虚拟化 + 点击导航 |
 | **多文档 + 标签栏**（批次 1） | ✅ **已实现（批次 1.1 / 1.2）** | `editor a.txt b.txt` 各占一个标签；`Ctrl+Tab` / `Ctrl+Shift+Tab` 切换、`Ctrl+W` 关闭、单击切标签。**切标签不丢光标/选区/滚动位置**；每文件独立索引/撤销/侧车 |
+| **行区间读写**（`--lines` / `--replace`） | ✅ **已实现（批次 2.3）** | `--lines a:b <文件>` 写到 stdout；`--replace a:b <文件> --with-file|--with-text` 改完保存。定位走 `crates/core/src/lines.rs` 的 `.pdlines` 细粒度行锚点（**步长 48 KiB**、1 GiB 21,847 条），**只读一个步长**；改写走 `Document::end_edit_without_undo`（**不压撤销单元、不读全文**）+ 分层保存。**1 GiB 第 100 万行实测：定位读 98,424 B ≤ 128 KiB、等长写 120 B == 改动字节、文档读 0 B**；变长改写如实报 `rewrite`（1 GiB 全量）。侧车三项信任（len + mtime + 首 1 MiB 哈希），改完即失效 |
 | **`--diff`（差异对比）** | ✅ **已实现（批次 2.1）** | `--diff <a> <b>` 输出行级统一 diff（`---` / `+++` / `@@` / `-+ ` 行）到 stdout，不开窗口，**成功即退出 0**（文件相同也是 0；差异由输出表达）。核心在 `crates/core/src/diff.rs`：字节级前后缀裁剪 + 中间段行表 + 小段 Myers / 大段前瞻贪心；**1 GiB vs 1 GiB 峰值额外内存 2 MiB**（相同与只改一字节都是）。`--json` 一行给 `identical` / `added` / `removed` / `hunks` / `bytes_read` / `table_bytes` / `unified_diff`。**如实边界**：中间段超过 12M 行 `degraded:true`（不假装逐行比较）；输出超过 16 MiB `truncated:true`。全量替换预览仍属 2.2 |
 | 另存为时**换编码 / 换行符**（FR-2.8 后半段） | ✅ **已实现（批次 1.4）** | `--save-as <目标> --encoding <名> [--eol <名>]`，**永远是全量重写**（换编码后每个字节的含义都变，原位写不成立）。6 种编码（utf8/utf8bom/utf16le/utf16be/gb18030/latin1）+ 3 种换行。**语义是「导出」**：原文件不动、编辑器不接管目标（内存里的字节仍是源编码，接管会让下次 `Ctrl+S` 写坏它），要接着编辑就重新打开。分块转码，峰值内存与文件大小无关；Latin-1 的有损替换**如实计数**。交互式 `Ctrl+Shift+S` 仍只换路径（下拉框属于自绘 UI，另一批） |
 | **HTML / XML 标签名着色** | ❌ **未实现** | 只着色属性字符串与注释；`<div>` 的 `div` 是默认色 |
@@ -519,13 +526,14 @@ R3 的实测（保留作对照）：8 MiB 首屏布局 128 µs、1 GiB 150 µs �
 | `search` | 1 GB 里搜一个词组：多久出首结果（NFR-1.7 的 1 s）、多久扫完、扫了多少字节、取消延迟？ |
 | `highlight` | 一屏 26 行着色多久（≤ 8 ms？）、回扫 256 行代价、四档各是多少？（§8.1 / §8.2） |
 | `diff` | 比较两个文件要多久、**峰值额外内存多少**？1 GiB vs 1 GiB 的上界是多少？（2.1） |
+| `lines` | 1 GiB 改第 100 万行**读多少字节、写多少字节**？（2.3：读 ≤ 128 KiB、写 == 改动字节） |
 
 ```powershell
-# 一把梭：全部 14 个 bin（30+ 行 JSON），结果落 benchdata\results\<stamp>.json
+# 一把梭：全部 15 个 bin（30+ 行 JSON），结果落 benchdata\results\<stamp>.json
 .\run.ps1 -Bench
 .\run.ps1 -BenchOnly open,scroll
 
-# 提交前自查：构建零警告 + 全部测试 + 7 项基准硬断言
+# 提交前自查：构建零警告 + 全部测试 + 10 项基准硬断言
 .\run.ps1 -Verify
 
 # 或者逐个跑
@@ -653,11 +661,11 @@ NTFS 不会自动把 `SetEndOfFile` 的结果标成稀疏，必须先打 `FSCTL_
 ```powershell
 .\run.ps1 -Build                  # cargo build --release（产物在仓库根 target\release\）
 .\run.ps1 -Test                   # cargo test --workspace
-.\run.ps1 -Verify                 # 提交前自查：构建零警告 + 全部测试 + 7 项基准硬断言
+.\run.ps1 -Verify                 # 提交前自查：构建零警告 + 全部测试 + 10 项基准硬断言
 .\run.ps1 -Open benchdata\s1g.bin # 弹出窗口并打开该文件（肉眼验收入口）
 .\run.ps1 -Open sample\hello.md   # 小样例：CJK 宽度 / Tab / emoji / 长行裁剪
 .\run.ps1 -Probe startup          # T1（main → 首帧提交）跨进程测量，两种启动顺序各 20 次
-.\run.ps1 -Bench                  # 跑全部 14 个基准，结果落 benchdata\results\<stamp>.json
+.\run.ps1 -Bench                  # 跑全部 15 个基准，结果落 benchdata\results\<stamp>.json
 .\run.ps1 -BenchOnly open,scroll  # 只跑指定的几个基准
 .\run.ps1 -Run --version          # 运行 editor，参数原样透传
 .\run.ps1 -Run --startuptime --version
@@ -705,6 +713,11 @@ editor --json --diff a.txt b.txt    # 一行 JSON（含 unified_diff / added / r
 # --preview-replace：全部替换会变成什么样（不写文件）
 editor --preview-replace --find TODO --replace-with DONE a.txt
 editor --json --preview-replace --find TODO --replace-with "" a.txt   # 空串 = 删除
+
+# 行区间读写：1 GiB 里改第 100 万行，读 ≤ 128 KiB、等长只写改动字节
+editor --lines 1000000:1000005 a.txt                      # 把那几行写到 stdout
+editor --replace 1000000:1000000 a.txt --with-text "改好了"  # 换掉那一行并保存
+editor --json --replace 1000000:1000000 a.txt --with-file new.txt
 
 # --wait：进程在窗口关闭前不退出（脚本里用 Start-Process -PassThru 验证）
 $p = Start-Process editor -ArgumentList '--json','--wait','sample\hello.md' -PassThru
@@ -815,7 +828,7 @@ ProjectDocs/
 │   ├── testutil/           # 测试临时目录收归仓库内（仅测试用）
 │   └── conformance/        # **文档一致性测试**（P9）：读 README/SPEC/run.ps1 断言集合与计数
 └── benches/                # projectdocs-benches：[[bin]] gen / open / bw / probe / tb2 / scroll / edit /
-                            #   startup / tier / keystroke / save / search / highlight / diff（14 个）
+                            #   startup / tier / keystroke / save / search / highlight / diff / lines（15 个）
 ```
 
 依赖方向：`core ← text ← shell`、`core ← text ← highlight ← shell`、`core ← text ← benches`、

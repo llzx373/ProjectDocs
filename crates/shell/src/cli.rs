@@ -140,6 +140,15 @@ ProjectDocs editor {VERSION} — 启动极快、打开时间与文件大小无�
                          --case-sensitive / --whole-word 可选；空替换串 = 删除。
                          --json 时一行 JSON（含 unified_diff / 命中数 / 读量）。
 
+行区间读写（阶段四 2.3）：
+  --lines a:b <文件>     把第 a–b 行（1 基、闭区间）写到 stdout
+                         --json 时一行 JSON（text / bytes / 读量 / 锚点来源）
+  --replace a:b <文件> --with-file <路径> | --with-text <文本>
+                         把第 a–b 行换成那段内容并保存。
+                         定位只读 ≤128 KiB（细粒度行锚点 .pdlines）；
+                         等长改写只写改动字节，变长改写走全量重写。
+                         --json 时一行 JSON（strategy / bytes_written / 读量）
+
 未实现（刻意做成一节，避免误以为能用）：
   当前没有未实现的命令行选项。`--diff` 自阶段四 2.1 起已实现。
   （非命令行的能力清单见下面「还没有的功能」。）
