@@ -365,22 +365,50 @@ fn the_five_themes_are_admitted_everywhere() {
     }
 }
 
-/// 正则搜索**未实现**，且三份文档都把它列在「不能干什么」里。
+/// FR-3.3 正则搜索**已实现**：引擎、`Pattern` 开关、README 与 SPEC 必须说同一件事。
 #[test]
-fn regex_search_is_documented_as_unimplemented() {
-    // 代码侧：`regex_meta` 会拒绝元字符。
+fn regex_search_is_documented_as_implemented() {
+    // 代码侧：零依赖引擎 + `Pattern` 的正则分支 + 语法错误位置。
+    let regex = read("crates/core/src/regex.rs");
+    assert!(
+        regex.contains("pub struct Regex"),
+        "crates/core/src/regex.rs 里应当有 `pub struct Regex`"
+    );
     let search = read("crates/core/src/search.rs");
     assert!(
-        search.contains("RegexUnsupported"),
-        "search.rs 里应当有 `RegexUnsupported` 这个显式的拒绝路径"
+        search.contains("RegexSyntax"),
+        "search.rs 里应当有 `PatternError::RegexSyntax`（显示语法错误位置）"
     );
-    for doc in ["README.md", "research/phase-2/RESULTS.md", "SPEC.md"] {
-        let d = read(doc);
-        assert!(
-            d.contains("正则"),
-            "{doc} 必须提到正则搜索的现状（FR-3.3 未实现）"
-        );
-    }
+    assert!(
+        search.contains("pub regex: bool"),
+        "`SearchOptions` 必须有 `regex` 开关"
+    );
+
+    // README 的能力表：不再标未实现。
+    let readme = read("README.md");
+    let line = readme
+        .lines()
+        .find(|l| l.contains("正则搜索") && l.starts_with('|'))
+        .expect("README 能力表里必须有一行正则搜索");
+    assert!(
+        line.contains("已实现"),
+        "README 的正则能力行必须标「已实现」：{line}"
+    );
+    assert!(
+        !line.contains("❌"),
+        "README 的正则能力行不能再标 ❌：{line}"
+    );
+
+    // SPEC §2.3 的 FR-3.3 行：验收列要写「已实现」。
+    let spec = read("SPEC.md");
+    let row = spec
+        .lines()
+        .find(|l| l.starts_with("| FR-3.3"))
+        .expect("SPEC §2.3 必须有 FR-3.3 一行");
+    assert!(
+        row.contains("已实现"),
+        "SPEC 的 FR-3.3 行必须写明已实现：{row}"
+    );
 }
 
 /// `--diff` **已实现**，退出码 3 保留为「未实现」的历史编号。

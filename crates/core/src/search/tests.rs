@@ -45,9 +45,9 @@ fn scan_with_window<R: WindowReader + ?Sized>(
     while !scan.finished {
         let from = scan.next;
         let own_from = scan.reported_upto;
-        let back = (pattern.len() as u64).saturating_sub(1);
+        let (back, ahead) = pattern.read_plan();
         let read_from = own_from.saturating_sub(back);
-        let to = (from + window + back).min(scan.end);
+        let to = (from + window + ahead).min(scan.end);
         let got = reader.read_window(read_from, to, &mut scan.window);
         if got == 0 {
             scan.finished = true;
@@ -56,13 +56,17 @@ fn scan_with_window<R: WindowReader + ?Sized>(
         }
         scan.scanned += got as u64;
         scan.scratch.clear();
+        let own_to = (from + window).min(scan.end);
+        let scan_from = own_from.max(scan.last_end);
         let found = scan
             .matcher
-            .collect(&scan.window, own_from, reader, &mut scan.scratch);
+            .collect(&scan.window, scan_from, own_to, reader, &mut scan.scratch);
         scan.hits += found as u64;
+        if let Some(end) = scan.scratch.iter().map(|h| h.end()).max() {
+            scan.last_end = scan.last_end.max(end);
+        }
         out.extend(scan.scratch.drain(..));
         let covered_to = scan.window.from + got as ByteOffset;
-        let own_to = (from + window).min(scan.end);
         scan.reported_upto = own_to;
         scan.next = own_to;
         let short = got < (to - read_from) as usize;
@@ -174,23 +178,54 @@ fn empty_pattern_is_rejected_with_a_readable_message() {
 }
 
 #[test]
-fn regex_metacharacters_are_refused_but_plain_text_is_not() {
-    // 成对括号 + `\` + 字母：判成正则。
-    for raw in ["a(b)c", "x[0-9]", "a{2}", r"\d+", r"\w"] {
-        let err = Pattern::new(raw.as_bytes(), SearchOptions::default()).unwrap_err();
-        assert!(
-            matches!(err, PatternError::RegexUnsupported { .. }),
-            "{raw:?} 应当被当成正则而拒绝，得到 {err:?}"
-        );
-        assert!(err.message().contains("暂不支持正则"), "{}", err.message());
+fn literal_mode_treats_metacharacters_as_plain_text() {
+    // 非正则模式下，`.` `*` `(` `\` 一律是普通字节。这是**向后兼容**的判据：
+    // 用户搜 `1.5` / `file*` / `C:\Users\x` 时必须原样搜。
+    for raw in [
+        "a(b)c",
+        "x[0-9]",
+        "a{2}",
+        r"\d+",
+        r"\w",
+        "1.5",
+        "file*",
+        "a|b",
+        "为什么？",
+        "a(b",
+        r"C:\Users\x",
+        r"C:\Windows\System32",
+    ] {
+        let p = Pattern::new(raw.as_bytes(), SearchOptions::default())
+            .unwrap_or_else(|e| panic!("{raw:?} 应当被当成普通文本：{}", e.message()));
+        assert!(!p.is_regex(), "{raw:?} 不该被编译成正则");
+        assert_eq!(p.as_bytes(), raw.as_bytes());
     }
-    // 普通文本：**不得**被拒绝（`1.5` / `file*` / `a|b` 都是常见搜索）。
-    for raw in ["1.5", "file*", "a|b", "为什么？", "a(b", r"C:\\Users\\x", r"C:\\Windows\\System32"] {
-        assert!(
-            Pattern::new(raw.as_bytes(), SearchOptions::default()).is_ok(),
-            "{raw:?} 是普通文本，不该被拒绝"
-        );
-    }
+}
+
+#[test]
+fn regex_mode_reports_syntax_errors_with_byte_positions() {
+    let opts = SearchOptions {
+        regex: true,
+        ..SearchOptions::case_only()
+    };
+    let err = Pattern::new(b"a(b", opts).unwrap_err();
+    assert!(
+        matches!(err, PatternError::RegexSyntax { at: 1, .. }),
+        "未闭合的分组应报在 `(` 上（`a(b` 的下标 1），得到 {err:?}"
+    );
+    assert!(
+        err.message().contains("第 2 个字节"),
+        "状态栏要能报位置：{}",
+        err.message()
+    );
+
+    let p = Pattern::new(b"a(b)c", opts).unwrap();
+    assert!(p.is_regex());
+    assert_eq!(p.as_bytes(), b"a(b)c", "原文仍原样保存");
+    assert_eq!(p.regex().map(|r| r.slots()), Some(4), "1 个捕获组 + 整处");
+
+    // 非正则模式下的同一串是字面量，不报错。
+    assert!(Pattern::new(b"a(b", SearchOptions::default()).is_ok());
 }
 
 #[test]
@@ -853,7 +888,7 @@ fn preview_diff_builds_a_real_hunk_with_context() {
     );
     let p = Pattern::from_str("beta", SearchOptions::case_only()).unwrap();
     let hits = search_all(&mut doc, &p, Arc::new(AtomicBool::new(false))).0;
-    let d = preview_replace_diff(&mut doc, &hits, b"BETA", 1);
+    let d = preview_replace_diff(&mut doc, &p, &hits, b"BETA", 1);
     assert_eq!(d.scope, crate::diff::DiffScope::ReplacementPreview);
     assert_eq!(d.hunks.len(), 1, "{:?}", d.hunks);
     let h = &d.hunks[0];
@@ -890,7 +925,7 @@ fn preview_diff_handles_several_hits_on_one_line() {
     let p = Pattern::from_str("foo", SearchOptions::case_only()).unwrap();
     let hits = search_all(&mut doc, &p, Arc::new(AtomicBool::new(false))).0;
     assert_eq!(hits.len(), 3);
-    let d = preview_replace_diff(&mut doc, &hits, b"bar", 1);
+    let d = preview_replace_diff(&mut doc, &p, &hits, b"bar", 1);
     assert_eq!(d.hunks.len(), 1, "{:?}", d.hunks);
     let h = &d.hunks[0];
     let deleted: Vec<String> = h
@@ -919,7 +954,7 @@ fn preview_diff_reports_absolute_line_numbers() {
     let p = Pattern::from_str("line050", SearchOptions::case_only()).unwrap();
     let hits = search_all(&mut doc, &p, Arc::new(AtomicBool::new(false))).0;
     assert_eq!(hits.len(), 1);
-    let d = preview_replace_diff(&mut doc, &hits, b"LINE050", 1);
+    let d = preview_replace_diff(&mut doc, &p, &hits, b"LINE050", 1);
     assert_eq!(d.hunks.len(), 1, "{:?}", d.hunks);
     let h = &d.hunks[0];
     assert_eq!((h.old_start, h.new_start), (50, 50), "行号必须是文档绝对行号");
@@ -935,7 +970,8 @@ fn preview_diff_reports_absolute_line_numbers() {
 #[test]
 fn preview_diff_is_empty_without_hits() {
     let (_fx, mut doc) = Fixture::new("preview-diff-empty", b"a\nb\n");
-    let d = preview_replace_diff(&mut doc, &[], b"X", 3);
+    let p = Pattern::from_str("a", SearchOptions::case_only()).unwrap();
+    let d = preview_replace_diff(&mut doc, &p, &[], b"X", 3);
     assert!(d.identical);
     assert!(d.hunks.is_empty());
     assert_eq!((d.added, d.removed), (0, 0));
@@ -1250,43 +1286,37 @@ fn a_ranged_job_reports_progress_relative_to_the_range() {
 
 #[test]
 fn a_clamped_pattern_keeps_the_source_and_says_which_range() {
-    // 包法：`<起><止>原文`。三件事必须同时成立（界面层靠它们各取所需）：
+    // 范围是**独立字段**（不拼进原文）。三件事必须同时成立：
     //   ① `clamps()` 读回那对偏移；
     //   ② `source_bytes()` / `whole_document()` 取回**逐字节相同**的原文；
-    //   ③ 带不带前缀，匹配结果与选项完全一样（前缀只被当普通字节匹配，不影响命中）。
+    //   ③ 带范围与不带范围的匹配结果完全一样（范围只改变扫描区间，不改变判据）。
     let (_fx, mut doc) = Fixture::new("clamped", b"ab abc abc");
     let base = Pattern::from_str("Abc", SearchOptions::default()).unwrap();
     let pat = base.clamped(3, 7);
     assert_eq!(pat.clamps(), Some((3, 7)));
-    // `as_bytes` 是**匹配用的那一串**（原始字节 + 前缀）：`memmem` 扫的就是它。
-    // 回显用户敲的字要用 `source_bytes` —— 两者分工不同，这条测试把它们钉在一起。
-    assert_eq!(pat.as_bytes(), b"<3><7>Abc");
+    assert_eq!(pat.as_bytes(), b"Abc", "范围不污染原文");
     assert_eq!(pat.source_bytes(), b"Abc", "原文（用户敲的那串）不能丢");
-    assert_eq!(pat.len(), 9, "匹配长度含前缀（这是拼装方式的代价，见 `clamped` 的注释）");
-    assert_eq!(pat.whole_document(), base, "剥掉前缀 == 原来那一份（逐字节）");
+    assert_eq!(pat.len(), 3, "模式长度就是原文长度");
+    assert_eq!(pat.whole_document(), base, "去掉范围 == 原来那一份（逐字节）");
     assert_eq!(pat.options(), base.options());
-    // 重复包**不**是幂等的（会再加一层前缀）—— 这是**约定**，不是 bug：
-    // 调用点每次都从 `Panel::pattern()` 那份干净的模式出发（`Panel::ranged_pattern`
-    // 就是这么写的）。这条断言把它钉住，免得将来有人对已经包过的模式再包一次，
-    // 得到一个搜不到任何东西的模式。
+    // 重复钉范围：外层覆盖内层（独立字段天然幂等）。
     let twice = pat.clamped(1, 2);
-    assert_eq!(twice.clamps(), Some((1, 2)), "外层前缀才是生效的那个");
-    assert_eq!(twice.as_bytes(), b"<1><2><3><7>Abc", "第二层前缀被当成普通字节");
-    // 没有前缀的模式：`clamps` 为 `None`、`source_bytes` 就是原文（不能误剥）。
+    assert_eq!(twice.clamps(), Some((1, 2)));
+    assert_eq!(twice.as_bytes(), b"Abc", "范围不会叠加成前缀");
+    // 没有范围：`clamps` 为 `None`。
     assert_eq!(base.clamps(), None);
     assert_eq!(base.source_bytes(), b"Abc");
     assert_eq!(base.whole_document(), base);
 
-    // ③ 钉了范围的模式**不能**直接拿去扫全文再指望结果一样：它的 needle 带着前缀
-    //    （`<3><7>Abc`），在文本里当然搜不到 `Abc`。这正是 `whole_document()` 存在
-    //    的理由 —— 界面上「关掉开关」「选区降级」「导航/替换」三条路都要用**剥干净**的
-    //    那一份。这条测试把「谁来剥」这件事钉死：不是调用点，是 `whole_document`。
+    // 范围由界面层通过 `SearchSource::with_range` 施加；`search_all` 本身不看它。
+    // 这条契约让「范围」与「怎样算一处命中」彻底分开 —— 搜索层不会因为一个
+    // 忘了清范围而搜不到任何东西。
     let cancel = Arc::new(AtomicBool::new(false));
     let (a, _) = search_all(&mut doc, &pat, Arc::clone(&cancel));
-    assert!(a.is_empty(), "带前缀的模式在正文里搜不到（这不是 bug，是约定）");
     let (b, _) = search_all(&mut doc, &pat.whole_document(), cancel);
     let (c, _) = search_all(&mut doc, &base, Arc::new(AtomicBool::new(false)));
-    assert_eq!(b, c, "`whole_document()` 必须逐条等于原来那一份的结果");
+    assert_eq!(a, c, "带范围与不带范围的全文匹配结果必须一致");
+    assert_eq!(b, c);
     assert_eq!(b.len(), 2);
     assert_eq!(b, Vec::from([Hit { offset: 3, len: 3 }, Hit { offset: 7, len: 3 }]));
 }
@@ -1597,9 +1627,260 @@ fn line_mode_reports_a_hit_line_only_once_and_caps_by_line() {
     assert_eq!(stats.hits, 2);
 }
 
+// ── 正则搜索（FR-3.3）──────────────────────────────────────────────────────
+//
+// 引擎自己的单测在 `crate::regex::tests`；这里守的是**接线**：窗口边界、去重、
+// 锚点在窗口边缘的上下文、全词与大小写选项是否和字面量路径共用同一条判据。
 
+#[test]
+fn regex_finds_all_hits_in_a_document() {
+    let content = b"fn main() {\nfn helper() {}\nlet x = 1;\n";
+    let (_fx, mut doc) = Fixture::new("regex-basic", content);
+    let p = Pattern::from_str(r"fn\s+\w+", SearchOptions::regex()).unwrap();
+    let (hits, _) = search_all(&mut doc, &p, Arc::new(AtomicBool::new(false)));
+    assert_eq!(
+        hits,
+        vec![
+            Hit { offset: 0, len: 7 },   // "fn main"
+            Hit { offset: 12, len: 9 },  // "fn helper"
+        ],
+        "两处函数声明都要找到，且长度是实际匹配长度"
+    );
+}
 
+#[test]
+fn regex_crosses_a_tiny_window_without_duplicates() {
+    // 变量长度的匹配横跨 8 字节窗口的边界：`BEGIN.{4}END` 从 4 开始、到 16 结束。
+    let content = b"....BEGIN....END....";
+    let (_fx, mut doc) = Fixture::new("regex-window", content);
+    let p = Pattern::from_str("BEGIN.{4}END", SearchOptions::regex()).unwrap();
+    let (hits, _) = scan_with_window(&mut doc, &p, 0, content.len() as u64, 8);
+    assert_eq!(
+        hits,
+        vec![Hit { offset: 4, len: 12 }],
+        "跨窗的变量长度匹配必须找到，而且只报一次"
+    );
+}
 
+#[test]
+fn a_regex_match_starting_on_the_next_window_is_reported_once() {
+    // 短匹配恰好从下一窗的首字节开始。窗口会**向后多看** MAX_MATCH-1 字节，
+    // 所以第一窗其实“看得见”它；`max_start` 上界必须把它留给第二窗。
+    let content = b"........END.....";
+    let (_fx, mut doc) = Fixture::new("regex-next-window", content);
+    let p = Pattern::from_str("END", SearchOptions::regex()).unwrap();
+    let (hits, _) = scan_with_window(&mut doc, &p, 0, content.len() as u64, 8);
+    assert_eq!(hits, vec![Hit { offset: 8, len: 3 }], "只报一次");
+}
 
+#[test]
+fn regex_line_anchors_use_the_byte_before_the_window() {
+    // "bar" 在 1（行中）与 5（行首）各一处；小窗口会把 1 放进第一窗。
+    let content = b"xbar\nbar\n";
+    let (_fx, mut doc) = Fixture::new("regex-anchor", content);
+    let p = Pattern::from_str("^bar", SearchOptions::regex()).unwrap();
+    let (hits, _) = scan_with_window(&mut doc, &p, 0, content.len() as u64, 4);
+    assert_eq!(
+        hits,
+        vec![Hit { offset: 5, len: 3 }],
+        "行中那处必须被 `^` 拒掉；窗口前一个字节 `\\n` 要让行首那处成立"
+    );
+}
 
+#[test]
+fn regex_dot_does_not_split_a_character_at_a_window_boundary() {
+    let content = "中中中".as_bytes();
+    let (_fx, mut doc) = Fixture::new("regex-cjk-window", content);
+    let p = Pattern::from_str("中中", SearchOptions::regex()).unwrap();
+    let (hits, _) = scan_with_window(&mut doc, &p, 0, content.len() as u64, 2);
+    assert_eq!(
+        hits,
+        vec![Hit { offset: 0, len: 6 }],
+        "窗口切在 UTF-8 字符中间也不能把匹配切开或重复"
+    );
+}
 
+#[test]
+fn regex_whole_word_reuses_the_plain_search_boundary() {
+    let content = b"a1 22 333 b4";
+    let (_fx, mut doc) = Fixture::new("regex-whole-word", content);
+    let p = Pattern::from_str(
+        r"\d+",
+        SearchOptions {
+            whole_word: true,
+            ..SearchOptions::regex()
+        },
+    )
+    .unwrap();
+    let (hits, _) = search_all(&mut doc, &p, Arc::new(AtomicBool::new(false)));
+    assert_eq!(
+        hits,
+        vec![
+            Hit { offset: 3, len: 2 }, // "22"
+            Hit { offset: 6, len: 3 }, // "333"
+        ],
+        "贴着字母的数字不是全词命中"
+    );
+}
+
+#[test]
+fn regex_case_insensitive_uses_the_same_ascii_folding() {
+    let content = b"ABC abc";
+    let (_fx, mut doc) = Fixture::new("regex-case", content);
+    let folded = Pattern::from_str(
+        "abc",
+        SearchOptions {
+            case_sensitive: false,
+            ..SearchOptions::regex()
+        },
+    )
+    .unwrap();
+    let (hits, _) = search_all(&mut doc, &folded, Arc::new(AtomicBool::new(false)));
+    assert_eq!(
+        hits,
+        vec![Hit { offset: 0, len: 3 }, Hit { offset: 4, len: 3 }]
+    );
+
+    let (_fx, mut doc) = Fixture::new("regex-case-exact", content);
+    let exact = Pattern::from_str("abc", SearchOptions::regex()).unwrap();
+    let (hits, _) = search_all(&mut doc, &exact, Arc::new(AtomicBool::new(false)));
+    assert_eq!(hits, vec![Hit { offset: 4, len: 3 }]);
+}
+
+#[test]
+fn regex_search_visible_only_reports_hits_inside_the_range() {
+    let (_fx, mut doc) = Fixture::new("regex-visible", b"foo foo foo\n");
+    let p = Pattern::from_str(r"f\w+", SearchOptions::regex()).unwrap();
+    let hits = search_visible(&mut doc, &p, 4, 11);
+    assert_eq!(
+        hits,
+        vec![Hit { offset: 4, len: 3 }, Hit { offset: 8, len: 3 }],
+        "范围搜索与全文搜索共用同一条正则通道"
+    );
+}
+
+// ── 捕获组与替换修饰符（FR-3.6）──────────────────────────────────────────
+
+#[test]
+fn replacement_expands_groups_dollars_and_case_modifiers() {
+    let matched = b"user@example";
+    let caps = vec![Some((0, 12)), Some((0, 4)), Some((5, 12))];
+    assert_eq!(
+        expand_replacement(b"$2:$1", matched, &caps),
+        b"example:user"
+    );
+    assert_eq!(
+        expand_replacement(b"${2}/${1}", matched, &caps),
+        b"example/user"
+    );
+    assert_eq!(
+        expand_replacement(b"$0|$$|$3|$", matched, &caps),
+        b"user@example|$||$",
+        "未参与的组展开为空；`$$` 是字面量 `$`；末尾 `$` 也是字面量"
+    );
+    assert_eq!(expand_replacement(br"\u$1", matched, &caps), b"User");
+    assert_eq!(expand_replacement(br"\U$1\E", matched, &caps), b"USER");
+    assert_eq!(expand_replacement(br"\L$2\E!", matched, &caps), b"example!");
+    assert_eq!(expand_replacement(br"x\Uy\Ez", b"", &caps), b"xYz");
+    assert_eq!(expand_replacement(br"\u", b"", &caps), b"", "没有字符可修饰");
+    assert_eq!(expand_replacement(br"a\\b", b"", &caps), b"a\\b");
+}
+
+#[test]
+fn replacement_case_modifiers_are_unicode_aware_but_fall_back_to_ascii() {
+    let caps = vec![Some((0, 2)), Some((0, 2))];
+    assert_eq!(
+        expand_replacement(br"\u$1", "ä".as_bytes(), &caps),
+        "Ä".as_bytes(),
+        "合法 UTF-8 用 Unicode 大小写"
+    );
+    let invalid = [0xFFu8, b'a'];
+    assert_eq!(
+        expand_replacement(br"\u$1", &invalid, &caps),
+        [0xFF, b'A'],
+        "非法 UTF-8 只折叠 ASCII，不 panic、不改变非 ASCII 字节"
+    );
+}
+
+#[test]
+fn regex_replace_expands_captures_and_is_one_undo_unit() {
+    let content = b"alice@example bob@test";
+    let (_fx, mut doc) = Fixture::new("regex-replace", content);
+    let p = Pattern::from_str(r"(\w+)@(\w+)", SearchOptions::regex()).unwrap();
+    let hits = search_all(&mut doc, &p, Arc::new(AtomicBool::new(false))).0;
+    assert_eq!(hits.len(), 2);
+
+    let report = replace_hits_pattern(&mut doc, &p, &hits, b"$2:$1").unwrap();
+    assert_eq!(report.replaced, 2);
+    assert_eq!(report.undo_units, 1, "全部替换必须是一个撤销单元");
+
+    let mut after = Vec::new();
+    doc.read_range_into(0, doc.len(), &mut after).unwrap();
+    assert_eq!(after, b"example:alice test:bob");
+
+    doc.undo().expect("撤销必须成功").expect("必须有一个单元");
+    let mut back = Vec::new();
+    doc.read_range_into(0, doc.len(), &mut back).unwrap();
+    assert_eq!(back, content, "一次 Ctrl+Z 回到替换前的全部内容");
+}
+
+#[test]
+fn case_insensitive_regex_replace_keeps_the_original_capture_text() {
+    let content = b"Alice@Example\n";
+    let (_fx, mut doc) = Fixture::new("regex-ci-capture", content);
+    let p = Pattern::from_str(
+        r"(\w+)@(\w+)",
+        SearchOptions {
+            case_sensitive: false,
+            ..SearchOptions::regex()
+        },
+    )
+    .unwrap();
+    let hits = search_all(&mut doc, &p, Arc::new(AtomicBool::new(false))).0;
+    assert_eq!(hits.len(), 1, "大小写不敏感也要找得到");
+    replace_hits_pattern(&mut doc, &p, &hits, b"$2:$1").unwrap();
+    let mut after = Vec::new();
+    doc.read_range_into(0, doc.len(), &mut after).unwrap();
+    assert_eq!(
+        after, b"Example:Alice\n",
+        "捕获文本取原始大小写；折叠只用于判等"
+    );
+}
+
+#[test]
+fn regex_replace_applies_u_and_upper_mode() {
+    let content = b"user name";
+    let (_fx, mut doc) = Fixture::new("regex-case-replace", content);
+    let p = Pattern::from_str(r"(\w+)", SearchOptions::regex()).unwrap();
+    let hits = search_all(&mut doc, &p, Arc::new(AtomicBool::new(false))).0;
+    assert_eq!(hits.len(), 2);
+    replace_hits_pattern(&mut doc, &p, &hits[..1], br"\u$1").unwrap();
+    let mut after = Vec::new();
+    doc.read_range_into(0, doc.len(), &mut after).unwrap();
+    assert_eq!(after, b"User name");
+
+    let (_fx, mut doc) = Fixture::new("regex-case-replace-upper", content);
+    replace_hits_pattern(&mut doc, &p, &hits[..1], br"\U$1\E").unwrap();
+    let mut after = Vec::new();
+    doc.read_range_into(0, doc.len(), &mut after).unwrap();
+    assert_eq!(after, b"USER name");
+}
+
+#[test]
+fn regex_preview_and_diff_use_the_expanded_replacement() {
+    let (_fx, mut doc) = Fixture::new("regex-preview", b"alice@example\n");
+    let p = Pattern::from_str(r"(\w+)@(\w+)", SearchOptions::regex()).unwrap();
+    let hits = search_all(&mut doc, &p, Arc::new(AtomicBool::new(false))).0;
+    let pv = preview_replace(&mut doc, &p, &hits, b"$2:$1", 1);
+    assert_eq!(pv.items[0].after_replace, "…example:alice\n");
+
+    let d = preview_replace_diff(&mut doc, &p, &hits, b"$2:$1", 1);
+    assert_eq!(d.hunks.len(), 1);
+    let inserted: Vec<String> = d.hunks[0]
+        .lines
+        .iter()
+        .filter(|l| l.kind == crate::diff::LineKind::Insert)
+        .map(|l| String::from_utf8_lossy(&l.text).into_owned())
+        .collect();
+    assert_eq!(inserted, vec!["example:alice"], "预览与执行必须用同一条展开规则");
+}

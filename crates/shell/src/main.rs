@@ -1045,6 +1045,7 @@ fn preview_replace_run(path: &str, parsed: &ParsedArgs) -> ExitCode {
     let options = projectdocs_core::SearchOptions {
         case_sensitive: parsed.preview.case_sensitive,
         whole_word: parsed.preview.whole_word,
+        regex: parsed.preview.regex,
     };
     let pattern = match projectdocs_core::Pattern::from_str(find, options) {
         Ok(p) => p,
@@ -1055,7 +1056,7 @@ fn preview_replace_run(path: &str, parsed: &ParsedArgs) -> ExitCode {
     };
     let cancel = Arc::new(AtomicBool::new(false));
     let hits = projectdocs_core::search_all(&mut doc, &pattern, cancel).0;
-    let diff = projectdocs_core::preview_replace_diff(&mut doc, &hits, replacement.as_bytes(), 3);
+    let diff = projectdocs_core::preview_replace_diff(&mut doc, &pattern, &hits, replacement.as_bytes(), 3);
     let new_label = format!("{path}（替换后）");
 
     if parsed.json {

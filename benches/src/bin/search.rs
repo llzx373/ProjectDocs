@@ -122,6 +122,8 @@ struct Args {
     cancel_after_ms: Option<u64>,
     case_sensitive: bool,
     whole_word: bool,
+    /// **FR-3.3**：把 `--pattern` 当正则。
+    regex: bool,
     /// 「扫完仍未命中就判失败」。见模块文档：无命中本身是合法场景，
     /// 所以这条判据只能由调用方显式声明，不能默认开启。
     expect_hit: bool,
@@ -134,6 +136,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
     let mut cancel_after_ms = None;
     let mut case_sensitive = false;
     let mut whole_word = false;
+    let mut regex = false;
     let mut expect_hit = false;
     let mut i = 0;
     while i < args.len() {
@@ -172,6 +175,10 @@ fn parse(args: &[String]) -> Result<Args, String> {
                 whole_word = true;
                 i += 1;
             }
+            "--regex" => {
+                regex = true;
+                i += 1;
+            }
             "--expect-hit" => {
                 expect_hit = true;
                 i += 1;
@@ -190,6 +197,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
         cancel_after_ms,
         case_sensitive,
         whole_word,
+        regex,
         expect_hit,
     })
 }
@@ -201,7 +209,7 @@ search — 1 GB 文件里搜一个词组：多久出首结果、多久扫完、�
 
 用法：
   search --path <文件> [--pattern <串>] [--mode stream|sync|first]
-         [--cancel-after-ms N] [--case-sensitive] [--whole-word] [--expect-hit]
+         [--cancel-after-ms N] [--case-sensitive] [--whole-word] [--regex] [--expect-hit]
 
 选项：
   --path <文件>          要搜的文件
@@ -210,6 +218,7 @@ search — 1 GB 文件里搜一个词组：多久出首结果、多久扫完、�
   --cancel-after-ms <N>  扫描开始 N 毫秒后取消，报 cancel_us
   --case-sensitive       大小写敏感
   --whole-word           全词匹配
+  --regex                把 --pattern 当正则（FR-3.3；RE2 子集，单处最长 1 MiB）
   --expect-hit           扫完仍未命中就判失败（验证首结果延迟时必须加，否则「无命中」会让断言空转）
 
 输出：一行 JSON 到 stdout
@@ -229,6 +238,7 @@ fn run(args: &[String]) -> Result<bool, String> {
     let options = SearchOptions {
         case_sensitive: a.case_sensitive,
         whole_word: a.whole_word,
+        regex: a.regex,
     };
     let pattern = Pattern::from_str(&a.pattern, options).map_err(|e| e.message())?;
     let mut doc = Document::open(path).map_err(|e| e.to_string())?;
@@ -449,6 +459,33 @@ mod tests {
     fn parse_accepts_expect_hit() {
         let a = parse(&["--path".into(), "x.bin".into(), "--expect-hit".into()]).unwrap();
         assert!(a.expect_hit);
+    }
+
+    #[test]
+    fn parse_accepts_regex() {
+        let a = parse(&["--path".into(), "x.bin".into(), "--regex".into()]).unwrap();
+        assert!(a.regex, "FR-3.3：--regex 必须落进 SearchOptions");
+    }
+
+    #[test]
+    fn regex_mode_finds_a_pattern_that_literal_mode_would_not() {
+        let f = projectdocs_testutil::TempPath::with_name(
+            "benches/search",
+            "regex",
+            b"fn main() {}\nfn helper() {}\n",
+        );
+        let ok = run(&[
+            "--path".into(),
+            f.str().into(),
+            "--pattern".into(),
+            r"fn\s+\w+".into(),
+            "--regex".into(),
+            "--mode".into(),
+            "first".into(),
+            "--expect-hit".into(),
+        ])
+        .unwrap();
+        assert!(ok, "正则模式应当找到 fn main / fn helper");
     }
 
     /// 这条是**假断言的回归测试**：同一个文件、同一份内容，

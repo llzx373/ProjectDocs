@@ -62,6 +62,9 @@ pub mod indexfile;
 pub mod lines;
 pub mod map;
 pub mod piece;
+// **FR-3.3 / FR-3.6**：零依赖的 RE2 子集（Pike VM，线性时间、带捕获组）。
+// 与 UI 无关：只有字节、偏移与捕获槽；搜索层把它当成「可变的长度」的一条匹配通道。
+pub mod regex;
 pub mod save;
 // **P7**：三层搜索 + 替换（SPEC §6.4 / FR-3.1·3.2·3.4·3.6）。与 UI 无关 ——
 // 只有字节、偏移与「命中」；全部判据都可以在没有窗口的情况下逐字节对拍。
@@ -97,11 +100,11 @@ pub use lines::{
     LINES_EXT, READ_CAP,
 };
 pub use search::{
-    count_hits, is_word_byte, join_rel, looks_binary, pick, preview_replace,
-    preview_replace_diff, replace_all, replace_hits, scan_files, search_all, search_around,
-    search_last, search_visible, FileHits, FileReader, FileScanOptions, FileScanStats, Hit, HitSink,
-    Pattern, PatternError, Predicate, PreviewItem, ReplacePreview, ReplaceReport, Search, SearchJob,
-    SearchOptions, SearchOutcome, SearchSource, Searcher, Window, WindowReader,
+    count_hits, expand_replacement, is_word_byte, join_rel, looks_binary, pick, preview_replace,
+    preview_replace_diff, replace_all, replace_hits, replace_hits_pattern, scan_files, search_all,
+    search_around, search_last, search_visible, FileHits, FileReader, FileScanOptions, FileScanStats,
+    Hit, HitSink, Pattern, PatternError, Predicate, PreviewItem, ReplacePreview, ReplaceReport,
+    Search, SearchJob, SearchOptions, SearchOutcome, SearchSource, Searcher, Window, WindowReader,
     PREVIEW_MAX_HUNKS, PREVIEW_SNIPPET_BYTES, PREVIEW_WINDOW_BYTES, PREDICATE_REACH, RING_RADIUS,
     VISIBLE_CAP, WINDOW,
 };
@@ -110,6 +113,7 @@ pub use piece::{
     count_lines_of_bytes, FnSource, Piece, PieceRef, PieceSource, PieceTree, Source,
     LINE_COUNT_UNKNOWN, MAX_PIECE_LEN,
 };
+pub use regex::{Context as RegexContext, Regex, RegexError, MAX_MATCH as REGEX_MAX_MATCH};
 pub use trace::StartupTrace;
 pub use undo::{
     compress, inverse_of_delete, inverse_of_insert, span_of, spans_for_delete, CoalesceScope,

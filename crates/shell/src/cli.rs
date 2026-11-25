@@ -34,7 +34,6 @@
 /// 两边必须同时改 —— 这正是阶段四 0.4 要修的缺陷的形状。
 pub const UNIMPLEMENTED_FEATURES: &[&str] = &[
     "多光标 / 列选择",
-    "正则搜索",
     "落盘模式",
     "主题导入标准格式",
     "预览 ↔ 正文双向同步",
@@ -137,7 +136,8 @@ ProjectDocs editor {VERSION} — 启动极快、打开时间与文件大小无�
 替换预览（阶段四 2.2）：
   --preview-replace --find <模式> --replace-with <文本> <文件>
                          输出「全部替换」会产生的统一 diff 到 stdout，**不写文件**。
-                         --case-sensitive / --whole-word 可选；空替换串 = 删除。
+                         --case-sensitive / --whole-word / --regex 可选；空替换串 = 删除。
+                         正则模式支持捕获组 $1 / ${{1}} 与 \\u \\l \\U \\L 大小写修饰符。
                          --json 时一行 JSON（含 unified_diff / 命中数 / 读量）。
 
 行区间读写（阶段四 2.3）：

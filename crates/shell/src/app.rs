@@ -13964,6 +13964,9 @@ fn open_search(hwnd: HWND, run: &mut WindowRun, replace: bool) {
                 if options.whole_word {
                     panel.toggle_word();
                 }
+                if options.regex {
+                    panel.toggle_regex();
+                }
                 st.panel = panel;
             }
             true
@@ -14234,13 +14237,19 @@ fn search_action(hwnd: HWND, run: &mut WindowRun, action: crate::search_panel::A
         Action::ReplaceAll => replace_all(hwnd, run),
         // **阶段四 2.2**：全量替换预览（`Alt+P`）。
         Action::PreviewDiff => open_replace_preview(hwnd, run),
-        Action::ToggleCase | Action::ToggleWord => {
+        Action::ToggleCase | Action::ToggleWord | Action::ToggleRegex => {
             let changed = match run.search.as_mut() {
                 Some(st) => {
-                    if action == Action::ToggleCase {
-                        st.panel.toggle_case();
-                    } else {
-                        st.panel.toggle_word();
+                    match action {
+                        Action::ToggleCase => {
+                            st.panel.toggle_case();
+                        }
+                        Action::ToggleWord => {
+                            st.panel.toggle_word();
+                        }
+                        _ => {
+                            st.panel.toggle_regex();
+                        }
                     }
                     true
                 }
@@ -14389,6 +14398,14 @@ fn replace_current(hwnd: HWND, run: &mut WindowRun) {
     let Some(hit) = st.hits.get(index).copied() else {
         return;
     };
+    let pattern = match st.panel.pattern() {
+        Ok(p) => p,
+        Err(e) => {
+            set_save_status(Some(e.message()));
+            invalidate(hwnd, DirtyRegion::status_only());
+            return;
+        }
+    };
     let replacement = st.panel.replace_bytes().to_vec();
     // **批次 1.1**：替换写回的是**当前缓冲**的文档。
     let replace_result = match run
@@ -14396,7 +14413,12 @@ fn replace_current(hwnd: HWND, run: &mut WindowRun) {
         .active_mut()
         .and_then(|b| b.opened.doc.as_mut())
     {
-        Some(doc) => Some(projectdocs_core::replace_hits(doc, &[hit], &replacement)),
+        Some(doc) => Some(projectdocs_core::replace_hits_pattern(
+            doc,
+            &pattern,
+            &[hit],
+            &replacement,
+        )),
         None => None,
     };
     let Some(result) = replace_result else {
@@ -14487,7 +14509,7 @@ fn replace_all(hwnd: HWND, run: &mut WindowRun) {
         }
 
         // ② 执行（**一个**撤销单元，见 `core::search::replace_hits`）。
-        projectdocs_core::replace_hits(doc, &hits, &replacement)
+        projectdocs_core::replace_hits_pattern(doc, &pattern, &hits, &replacement)
     };
     match replace_outcome {
         Ok(report) => {
@@ -14557,6 +14579,14 @@ fn open_replace_preview(hwnd: HWND, run: &mut WindowRun) {
     }
     let replacement = st.panel.replace_bytes().to_vec();
     let hits = st.hits.clone();
+    let pattern = match st.panel.pattern() {
+        Ok(p) => p,
+        Err(e) => {
+            set_save_status(Some(e.message()));
+            invalidate(hwnd, DirtyRegion::status_only());
+            return;
+        }
+    };
     let Some(path) = run.documents.active().map(|b| b.path().to_path_buf()) else {
         set_save_status(Some("当前没有可预览的文档".into()));
         invalidate(hwnd, DirtyRegion::status_only());
@@ -14572,7 +14602,7 @@ fn open_replace_preview(hwnd: HWND, run: &mut WindowRun) {
             invalidate(hwnd, DirtyRegion::status_only());
             return;
         };
-        projectdocs_core::preview_replace_diff(doc, &hits, &replacement, 3)
+        projectdocs_core::preview_replace_diff(doc, &pattern, &hits, &replacement, 3)
     };
     if diff.hunks.is_empty() {
         set_save_status(Some(format!(

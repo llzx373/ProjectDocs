@@ -212,6 +212,8 @@ pub enum Action {
     ToggleCase,
     /// 切换「全词」（`Alt+W`）。
     ToggleWord,
+    /// 切换「正则」（`Alt+E`，FR-3.3）。
+    ToggleRegex,
     /// 切换「仅在选区」（`Alt+R`，FR-3.5）。
     ToggleSelection,
     /// 在「查找」/「替换为」之间切换（`Tab`）。
@@ -250,7 +252,7 @@ pub struct Panel {
     degrade: Option<range::Degraded>,
     /// 上一次编译的结果（`None` = 模式合法且非空）。
     ///
-    /// 缓存它而不是每次按键重新编译：编译要扫一遍模式（查正则元字符），
+    /// 缓存它而不是每次按键重新编译：编译要解析模式（正则模式还要建 NFA），
     /// 而「状态栏显示什么」每帧都要问一次。
     error: Option<PatternError>,
 }
@@ -404,6 +406,16 @@ impl Panel {
         self.options.whole_word
     }
 
+    /// 切换正则（FR-3.3）。返回新值。
+    ///
+    /// 与另外两个选项一样要 `revalidate`：正则模式下同一个字符串的合法性判据
+    /// 完全不同（`a(b` 在文本模式合法、在正则模式是未闭合分组）。
+    pub fn toggle_regex(&mut self) -> bool {
+        self.options.regex = !self.options.regex;
+        self.revalidate();
+        self.options.regex
+    }
+
     /// 切换「仅在选区」（`Alt+R`）。返回新值。
     ///
     /// # 为什么它不 `revalidate`
@@ -509,13 +521,19 @@ impl Panel {
         } else {
             "  [任意]"
         });
+        // **FR-3.3**：正则开关。两种状态都写出来：只写「[正则]」在关掉时会让人
+        // 以为「没有这个功能」，而只写「[文本]」在打开时又看不出它已经生效。
+        s.push_str(if self.options.regex {
+            "  [正则]"
+        } else {
+            "  [文本]"
+        });
         // **FR-3.5**：范围标记。三种状态各给一个**不同**的形状，因为用户要能一眼看出
         // 「我现在搜的是不是只有那一段」：
         //   关着 → `[全文]`（默认态，用中性词而不是留空：留空看不出「还能开」）
         //   开着且有效 → `[仅选区]`
         //   开着但失效 → `[仅选区→全文]`（**不静默**：范围已经不是选区的，必须写出来）
         s.push_str(self.selection_flag());
-        // 正则：本阶段明确不支持（FR-3.3 是 P1）—— 提示语常驻，不只在出错时。
         if self.replace_mode {
             s.push_str("   Alt+Enter 全部替换 · Ctrl+Enter 替换这处 · Alt+P 预览");
         } else {
@@ -705,6 +723,7 @@ pub const MAX_PATTERN_BYTES: usize = 1024;
 /// | `Esc` | [`Action::Escape`] | 关闭（搜索在跑时 `app.rs` 先取消） |
 /// | `Tab` | 切换字段 | 只在替换条里有意义 |
 /// | `Alt+C` / `Alt+W` | 大小写 / 全词 | `Alt` 而不是 `Ctrl`：`Ctrl+C` 必须是复制 |
+/// | `Alt+E` | 正则（FR-3.3） | `E` = *expression*；`Alt+R` 已被「仅在选区」占用 |
 /// | `Alt+R` | 仅在选区（FR-3.5） | `R` = *range*；理由见 [`key_action`] 里 `Alt` 那一段 |
 /// | `Ctrl+Enter` | 替换这处 | 只在替换条 |
 /// | `Alt+Enter` | 全部替换 | 只在替换条；`Ctrl+Enter` 是「一处」，两者不能混 |
@@ -766,6 +785,7 @@ pub fn key_action(vk: u16, ctrl: bool, shift: bool, alt: bool, replace_mode: boo
         return match vk {
             v if v == K::VK_C.0 => Action::ToggleCase,
             v if v == K::VK_W.0 => Action::ToggleWord,
+            v if v == K::VK_E.0 => Action::ToggleRegex,
             v if v == K::VK_R.0 => Action::ToggleSelection,
             _ => Action::Swallow,
         };

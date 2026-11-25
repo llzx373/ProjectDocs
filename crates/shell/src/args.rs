@@ -412,6 +412,8 @@ pub struct PreviewRequest {
     pub case_sensitive: bool,
     /// `--whole-word`（默认不全词）。
     pub whole_word: bool,
+    /// **FR-3.3**：`--regex` —— 把 `--find` 当正则（默认是普通文本）。
+    pub regex: bool,
 }
 
 /// **阶段四 1.4**：`--save-as` 的目标编码 / 换行。
@@ -693,9 +695,10 @@ where
             "--replace-with" => {
                 preview.replace_with = Some(take_value(&mut iter, "--replace-with")?);
             }
-            // 与搜索条的 `Alt+C` / `Alt+W` 同一语义。
+            // 与搜索条的 `Alt+C` / `Alt+W` / `Alt+E` 同一语义。
             "--case-sensitive" => preview.case_sensitive = true,
             "--whole-word" => preview.whole_word = true,
+            "--regex" => preview.regex = true,
             // **阶段四 2.3**：行区间读写。
             "--lines" => {
                 let v = take_value(&mut iter, "--lines")?;
@@ -1500,6 +1503,7 @@ mod tests {
             "bar",
             "--case-sensitive",
             "--whole-word",
+            "--regex",
             "a.txt",
         ])
         .unwrap();
@@ -1507,6 +1511,7 @@ mod tests {
         assert_eq!(got.preview.find.as_deref(), Some("foo"));
         assert_eq!(got.preview.replace_with.as_deref(), Some("bar"));
         assert!(got.preview.case_sensitive && got.preview.whole_word);
+        assert!(got.preview.regex, "FR-3.3：--regex 必须落进 PreviewRequest");
         assert!(matches!(got.action, Action::Open { .. }));
 
         // 空串是合法的替换（= 删除）。

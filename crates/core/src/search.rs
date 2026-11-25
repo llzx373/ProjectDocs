@@ -60,9 +60,12 @@
 //! - **全词**在字节层面判边界（[`is_word_byte`]）：只有 ASCII 字母数字是词字符。
 //!   CJK 的每个字节都 ≥ 0x80，于是「汉字之间不构成词字符」按字节就判得出来，
 //!   **不必解析 UTF-8**（解析会让「模式横跨窗口」变成要维护状态的事）。
-//! - **正则暂不支持**（FR-3.3 是 P1）。[`Pattern::new`] 只在**成对括号**或
-//!   `\` + 字母出现时拒绝（[`PatternError::RegexUnsupported`]），孤立的 `.` / `*`
-//!   / `?` 一律当普通字符 —— 宁可搜不到，也不要拦下一个正在搜 `1.5` 的用户。
+//! - **正则是一条独立的通道**（FR-3.3）：[`SearchOptions::regex`] 为真时
+//!   [`Pattern`] 编译 [`crate::regex::Regex`]（RE2 子集、Pike VM、线性时间）；
+//!   为假时所有元字符都是普通字节 —— 宁可搜不到，也不要拦下一个正在搜 `1.5`
+//!   或 Windows 路径 `C:\Users\x` 的用户。
+//! - 正则的单处匹配长度以 [`crate::regex::MAX_MATCH`] 为上界（1 MiB）；窗口向前
+//!   多看这么多，见 [`Pattern::read_plan`]。
 //!
 //! # 替换：从后往前（SPEC §6.4 原文），并且是**一个**撤销单元
 //!
@@ -99,6 +102,7 @@ use crate::diff::{diff_lines, split_lines, DiffScope, FileDiff};
 use crate::document::Document;
 use crate::error::CoreError;
 use crate::ids::ByteOffset;
+use crate::regex::{Context as RegexContext, Regex};
 
 // ── 常量 ──────────────────────────────────────────────────────────────────
 
@@ -173,22 +177,25 @@ impl Hit {
     }
 }
 
-/// 搜索选项（FR-3.4：大小写 / 全词可切换）。
+/// 搜索选项（FR-3.4：大小写 / 全词可切换；FR-3.3：正则）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SearchOptions {
     /// 大小写敏感。`false`（默认）= 折叠 **ASCII** 大小写（见模块文档「匹配语义」）。
     pub case_sensitive: bool,
     /// 全词匹配：命中两侧都不能是词字符（[`is_word_byte`]）。
     pub whole_word: bool,
+    /// 正则模式（FR-3.3）。`false` 时模式里的 `.` `*` `(` 一律是普通字符。
+    pub regex: bool,
 }
 
 impl Default for SearchOptions {
     fn default() -> Self {
-        // 默认**大小写不敏感 + 不全词**：这是所有编辑器 `Ctrl+F` 的默认，
+        // 默认**大小写不敏感 + 不全词 + 非正则**：这是所有编辑器 `Ctrl+F` 的默认，
         // 也是「打字时立刻看到当前屏的命中」最常被使用的形状。
         Self {
             case_sensitive: false,
             whole_word: false,
+            regex: false,
         }
     }
 }
@@ -199,6 +206,7 @@ impl SearchOptions {
         Self {
             case_sensitive: true,
             whole_word: true,
+            regex: false,
         }
     }
 
@@ -207,6 +215,16 @@ impl SearchOptions {
         Self {
             case_sensitive: true,
             whole_word: false,
+            regex: false,
+        }
+    }
+
+    /// 正则模式、大小写敏感、不全词。
+    pub const fn regex() -> Self {
+        Self {
+            case_sensitive: true,
+            whole_word: false,
+            regex: true,
         }
     }
 }
@@ -216,12 +234,12 @@ impl SearchOptions {
 pub enum PatternError {
     /// 空模式：没有可搜的东西。
     Empty,
-    /// 含正则元字符 —— FR-3.3 是 P1，本阶段明确不支持。
-    RegexUnsupported {
-        /// 元字符在模式里的字节位置（0 基）。
+    /// 正则语法错误（FR-3.3 要求「显示语法错误位置」）。
+    RegexSyntax {
+        /// 出错位置（模式字节下标，0 基）。
         at: usize,
-        /// 那个字节本身（ASCII，可直接显示）。
-        byte: u8,
+        /// 原因（来自 [`crate::regex::RegexError`]）。
+        message: &'static str,
     },
 }
 
@@ -230,46 +248,82 @@ impl PatternError {
     pub fn message(&self) -> String {
         match self {
             Self::Empty => "请输入要搜索的内容".to_string(),
-            Self::RegexUnsupported { byte, at } => format!(
-                "暂不支持正则（第 {} 个字符 `{}`）；请去掉元字符或改用普通文本",
-                at + 1,
-                *byte as char
-            ),
+            Self::RegexSyntax { at, message } => {
+                // 位置按**字节**报：本项目的搜索本身就是字节口径，而模式可能含
+                // 非法 UTF-8（搜索框收的是任意字节）。「第 N 个字节」是唯一
+                // 不会算错的位置描述。
+                format!("正则第 {} 个字节：{message}", at + 1)
+            }
         }
     }
 }
 
-/// 一个**已编译**的模式：原始字节 + 折叠后的字节（不敏感时用后者匹配）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// 一个**已编译**的模式：字面量或正则程序，加上它自己的选项与范围。
+///
+/// # 为什么范围是独立字段，而不是拼进原文的前缀
+///
+/// P7 的第一版把「仅在选区」的范围编码成 `<起><止>` 前缀拼在 `raw` 前面，
+/// 因为 `Pattern` 是唯一能穿过 `SearchJob::spawn` → 后台线程那条通道的值。
+/// 那个形状对字面量成立（前缀是 ASCII 数字，折叠与匹配都不受影响），但**对正则
+/// 不成立**：`<0><100>foo` 会被解析成「字面量 `<0><100>` 后接 `foo`」或直接语法
+/// 错误。范围与模式是两件事，所以现在分成两个字段；穿过线程通道的仍然是同一个
+/// `Pattern`，签名不用改。
+#[derive(Debug, Clone)]
 pub struct Pattern {
     /// 用户输入的原始字节（原样保存：回显给界面用）。
     raw: Vec<u8>,
-    /// 实际参与匹配的字节：不敏感时是 `raw` 的 ASCII 小写。
-    needle: Vec<u8>,
+    /// 编译结果：字面量（不敏感时已折叠）或正则程序。
+    kind: Kind,
     /// 选项。
     options: SearchOptions,
+    /// 「仅在选区」钉住的范围（`None` = 全文）。
+    range: Option<(ByteOffset, ByteOffset)>,
 }
 
+#[derive(Debug, Clone)]
+enum Kind {
+    /// 字面量：不敏感时是 `raw` 的 ASCII 小写。
+    Literal(Vec<u8>),
+    /// 正则程序。
+    Regex(Regex),
+}
+
+impl PartialEq for Pattern {
+    /// 两个模式相等 ⇔ 原文、选项、范围都相同。编译产物不必逐指令比较：
+    /// 同样的输入经过同一个编译器只会得到等价程序，而测试关心的是「同一个模式」。
+    fn eq(&self, other: &Self) -> bool {
+        self.raw == other.raw && self.options == other.options && self.range == other.range
+    }
+}
+
+impl Eq for Pattern {}
+
 impl Pattern {
-    /// 编译一个模式。先查空、再查正则元字符。
-    ///
-    /// 顺序有讲究：用户输入 `(` 而报「请输入要搜索的内容」更离谱 —— 所以空优先。
+    /// 编译一个模式。空优先于语法错误（用户输入 `(` 时报「请输入」更离谱）。
     pub fn new(raw: &[u8], options: SearchOptions) -> Result<Self, PatternError> {
         if raw.is_empty() {
             return Err(PatternError::Empty);
         }
-        if let Some((at, byte)) = regex_meta(raw) {
-            return Err(PatternError::RegexUnsupported { at, byte });
-        }
-        let needle = if options.case_sensitive {
-            raw.to_vec()
+        let kind = if options.regex {
+            Kind::Regex(
+                Regex::new(raw, options.case_sensitive).map_err(|e| PatternError::RegexSyntax {
+                    at: e.at,
+                    message: e.message,
+                })?,
+            )
         } else {
-            raw.iter().map(u8::to_ascii_lowercase).collect()
+            let needle = if options.case_sensitive {
+                raw.to_vec()
+            } else {
+                raw.iter().map(u8::to_ascii_lowercase).collect()
+            };
+            Kind::Literal(needle)
         };
         Ok(Self {
             raw: raw.to_vec(),
-            needle,
+            kind,
             options,
+            range: None,
         })
     }
 
@@ -284,10 +338,39 @@ impl Pattern {
         &self.raw
     }
 
-    /// 实际参与匹配的字节（不敏感时已折叠）。
+    /// 字面量模式的实际匹配字节（不敏感时已折叠）；正则模式返回空切片。
+    ///
+    /// 正则应改用 [`Pattern::regex`]；`needle()` 保留是为了字面量路径与既有测试。
     #[inline]
     pub fn needle(&self) -> &[u8] {
-        &self.needle
+        match &self.kind {
+            Kind::Literal(n) => n,
+            Kind::Regex(_) => &[],
+        }
+    }
+
+    /// 字面量模式的匹配字节（`None` = 正则模式）。
+    #[inline]
+    pub fn literal(&self) -> Option<&[u8]> {
+        match &self.kind {
+            Kind::Literal(n) => Some(n),
+            Kind::Regex(_) => None,
+        }
+    }
+
+    /// 正则程序（`None` = 字面量模式）。
+    #[inline]
+    pub fn regex(&self) -> Option<&Regex> {
+        match &self.kind {
+            Kind::Regex(r) => Some(r),
+            Kind::Literal(_) => None,
+        }
+    }
+
+    /// 是正则模式吗。
+    #[inline]
+    pub fn is_regex(&self) -> bool {
+        matches!(self.kind, Kind::Regex(_))
     }
 
     /// 模式长度（字节）。
@@ -308,174 +391,57 @@ impl Pattern {
         self.options
     }
 
-    /// 这个模式只在扫描范围内匹配吗（`false` = 全文扫描）。
+    /// 窗口读取计划：`(向前回退多少字节, 向后多看多少字节)`。
     ///
-    /// # 为什么它属于**模式**而不是 [`SearchOptions`]
-    ///
-    /// `case_sensitive` / `whole_word` 是「怎样算一处命中」的判据，可以独立于范围切换；
-    /// 而范围不是判据，它是**这一次**搜索的坐标。更实际的理由是：`Pattern` 是唯一能
-    /// 穿过 `SearchJob::spawn` → 后台线程那条通道的值。范围跟着模式走，那条通道的
-    /// 签名一个参数都不用改，调用点也不必把 `(pattern, range)` 成对传下去（成对传就有
-    /// 「换了模式、留了旧范围」这类错法，而它的表现是「搜索框里是 A，结果却是 B 的」）。
-    ///
-    /// 判据是「`raw` 以 `<起><止>` 开头」—— 这只可能来自 [`Pattern::clamped`]。
-    /// 用户原文里真的是 `a <b> c` 这种文本时不必担心：它会被 [`regex_meta`] 先拒掉
-    /// （成对括号的口径），而且这里的判据还要求**第一个字符**就是 `<`。
-    ///
-    /// # 为什么这里复用 `source_offset` 而不另写一份解析
-    ///
-    /// 「前缀有多长」与「原文从哪开始」是同一个问题。写两份就会出现一份对、一份错
-    /// 的时刻，而它俩的错法完全不同（一个报「没有范围」、一个回显错的原文）——
-    /// 那种 bug 只在「用户原文恰好长得像前缀」时才露头。所以只有一个判据：
-    /// [`source_offset`]。
-    pub fn clamps(&self) -> Option<(ByteOffset, ByteOffset)> {
-        // 前缀必须在最前面：`source_offset` 已经验过形状（位数与分隔符都对得上），
-        // 这里只需要把两个数取出来。
-        source_offset(&self.raw)?;
-        let s = std::str::from_utf8(&self.raw).ok()?;
-        let inner = s.strip_prefix('<')?;
-        let close = inner.find('>')?;
-        let start: ByteOffset = inner.get(..close)?.parse().ok()?;
-        let rest = inner.get(close + 1..)?.strip_prefix('<')?;
-        let close = rest.find('>')?;
-        let end: ByteOffset = rest.get(..close)?.parse().ok()?;
-        Some((start, end))
+    /// - **字面量**：两者都是 `len - 1`。回退是为了让跨窗命中完整落在某一窗里，
+    ///   多看是为了让「起点在本窗负责区间的最后一个字节」的命中能读完。
+    /// - **正则**：回退 1 字节（`^` / `\b` 要看向窗口前一个字节），向后看
+    ///   `MAX_MATCH - 1` 字节（单处匹配的长度上界，见 `regex::MAX_MATCH`）。
+    #[inline]
+    pub fn read_plan(&self) -> (u64, u64) {
+        match &self.kind {
+            Kind::Literal(_) => {
+                let back = (self.raw.len() as u64).saturating_sub(1);
+                (back, back)
+            }
+            Kind::Regex(_) => (1, crate::regex::MAX_MATCH - 1),
+        }
     }
 
-    /// 用户敲的那串字节（钉了范围的模式里 `raw` 前面多了两个偏移，这里把它们剥掉）。
+    /// 这个模式只在扫描范围内匹配吗（`false` = 全文扫描）。
     ///
-    /// 界面要回显「查什么」时一律用它，**不要**用 `raw` —— 后者在钉了范围之后
-    /// 不是原文。
+    /// 见 [`Pattern`] 的文档：范围是**这一次**搜索的坐标，不是「怎样算一处命中」的
+    /// 判据，所以它不放进 [`SearchOptions`]。
+    pub fn clamps(&self) -> Option<(ByteOffset, ByteOffset)> {
+        self.range
+    }
+
+    /// 用户敲的那串字节（范围是独立字段，这里恒为原文）。
     pub fn source_bytes(&self) -> &[u8] {
-        let Some(n) = source_offset(&self.raw) else {
-            return &self.raw;
-        };
-        &self.raw[n.min(self.raw.len())..]
+        &self.raw
     }
 
     /// 把这次搜索**钉在** `[start, end)`（文档字节偏移）上。返回**新**模式。
     ///
-    /// # 原文不丢，只是被包起来
-    ///
-    /// 拼装形状是 `<start><end>原文`（两个偏移紧贴，中间只有 `><` 这一个分界）。
-    /// 原文一个字节都不丢，于是：
-    ///
-    /// - [`Pattern::source_bytes`] 取回用户敲的字；
-    /// - [`Pattern::whole_document`] 取回「同样的模式与选项、但扫全文」的那一份。
-    ///
-    /// # 为什么用这个形状（它要同时满足两件事）
-    ///
-    /// ① 折叠与匹配原封不动（前缀只有 ASCII 数字，`to_ascii_lowercase` 对它们是恒等）；
-    /// ② 前缀长度**只**由两个偏移决定 —— 于是「原文有多长」可以算出来：
-    ///    `原文长度 = raw.len() - digit_count(start) - digit_count(end) - 3`
-    ///    （`<` `>` `<` 三个分隔符）。第 ② 条是给 `search_panel::Panel` 用的：它的
-    ///    每一行文案都要知道模式多长（空模式要报「请输入要搜索的内容」），而它拿到
-    ///    的 `Pattern` 可能是钉了范围的 —— 有了这条恒等式，它不必依赖 core、也不必
-    ///    在 `Panel` 上多存一个字段就能算出真值。
+    /// 编译产物原样复用：范围不改变「怎样算一处命中」，只改变扫描区间。
     pub fn clamped(&self, start: ByteOffset, end: ByteOffset) -> Self {
-        // 前缀只有 ASCII 数字与分隔符，可以 `String` 拼；**尾部**是任意字节，必须逐字节
-        // 拼（`String` 会要求原文是 UTF-8，而字节口径不该在这一层被收紧）。
-        let head = format!("<{start}><{end}>");
-        let mut raw = Vec::with_capacity(head.len() + self.raw.len());
-        raw.extend_from_slice(head.as_bytes());
-        raw.extend_from_slice(&self.raw);
-        // 整串折叠与「只折叠尾部」等价（前缀是数字），沿用 `Pattern::new` 的口径。
-        let needle = if self.options.case_sensitive {
-            raw.clone()
-        } else {
-            raw.iter().map(u8::to_ascii_lowercase).collect()
-        };
-        Self {
-            raw,
-            needle,
-            options: self.options,
-        }
+        let mut p = self.clone();
+        p.range = Some((start, end));
+        p
     }
 
-    /// 同一份模式与选项，但**扫全文**（剥掉 [`Pattern::clamped`] 加的前缀）。
+    /// 同一份模式与选项，但**扫全文**。
     ///
     /// 界面上「关掉『仅在选区』」与「选区失效降级为全文」都走它 —— 一处构造，
-    /// 而不是在两个地方各拼一次「怎么把前缀去掉」。
+    /// 而不是在两个地方各拼一次「怎么把范围去掉」。
     pub fn whole_document(&self) -> Self {
-        let Some(n) = source_offset(&self.raw) else {
+        if self.range.is_none() {
             return self.clone();
-        };
-        Self::new(&self.raw[n.min(self.raw.len())..], self.options)
-            .expect("剥掉偏移前缀之后仍是同一个非空、合法的模式")
-    }
-}
-
-/// 钉了范围的模式里，原文从 `raw[n..]` 开始（`raw[..n]` 是 `<起><止>` 这段前缀）。
-///
-/// 返回 `None` = 不是钉了范围的形状（`raw` 本身就是原文）。**唯一**的判据是形状：
-/// 前缀的字符数必须正好等于 `<` + 起点位数 + `><` + 终点位数 + `>`。数字的位数由
-/// 数值唯一确定，所以「前缀是伪造的」这件事可以逐字节排除 —— 不必再存一个魔数。
-fn source_offset(raw: &[u8]) -> Option<usize> {
-    let s = std::str::from_utf8(raw).ok()?;
-    let rest = s.strip_prefix('<')?;
-    let close = rest.find('>')?;
-    let start: ByteOffset = rest.get(..close)?.parse().ok()?;
-    let rest = rest.get(close + 1..)?.strip_prefix('<')?;
-    let close = rest.find('>')?;
-    let end: ByteOffset = rest.get(..close)?.parse().ok()?;
-    let n = s.len() - rest.len() + close + 1;
-    (n == 1 + digits(start) + 2 + digits(end) + 1).then_some(n)
-}
-
-/// 十进制位数（`0` 占 1 位）。
-fn digits(mut n: ByteOffset) -> usize {
-    let mut d = 1;
-    while n >= 10 {
-        n /= 10;
-        d += 1;
-    }
-    d
-}
-
-/// 正则元字符的**保守**识别。
-///
-/// # 为什么保守（以及为什么不干脆全拒绝）
-///
-/// 全拒绝（见到 `.` `*` `?` `+` `|` `^` `$` `\` 就报「暂不支持正则」）会拦下大量
-/// **普通文本**搜索：`1.5`、`file*`、表格里的 `a|b`，以及**最要命的一条** ——
-/// Windows 路径 `C:\Users\x`（`\` 后面跟着字母）。用户搜一个路径是很正常的事。
-///
-/// # 判据：正则**转义类**，不是「`\` + 任意字母」
-///
-/// 真正的正则转义类只有十个：`d D w W s S b B A z`（外加 `n r t f v` 这些
-/// 文本转义）。而 Windows 路径里的 `\` 后面几乎总是**盘符/目录名的首字母**：
-/// `\U`(sers) `\W`(indows) `\D`(ata)。区分靠一条：**`d w s b` 这几个在路径里
-/// 不出现**（目录名首字母是 `U` `W` `D` —— 大写的 `D` 与正则的 `\D` 同形，
-/// 但**大小写**不同：正则转义类是小写或大写都合法，所以按「大小写不敏感」判
-/// 就会误伤 `C:\Data`）。
-///
-/// 所以判据是**只认小写形式** `\d \w \s \b \A \z \B \D \W \S` 中的
-/// **`\d \w \s \b` 四个**（最常用的四个），并且要求它们**不是**紧跟在
-/// 「`\` 前面是字母或冒号」的路径形态里。更简单也更可靠的做法是：
-/// 只有 `\d \w \s \b` **后面跟着**「字母、数字、`[`、`(`、`.` 或串尾」时才算正则 ——
-/// 而 `C:\Users\x` 里 `\U` 不在这个集合里，于是它**不会**被拒绝。
-///
-/// 成对括号同样保守：`(`…`)` / `[`…`]` / `{`…`}`。代价是 `a(b)c` 这样的普通文本
-/// 会被当成正则 —— 但那种文本本来就少见，而且我们**只拒绝、不误解**：用户看到
-/// 「暂不支持正则」，而不是一个半对的结果。
-fn regex_meta(raw: &[u8]) -> Option<(usize, u8)> {
-    // ① 正则转义类：只认最常用的四个**小写**形式。
-    //    `\U` / `\W` / `\D` 落在 Windows 路径里（`C:\Users`、`C:\Windows`），
-    //    放过它们；而小写的 `\U`/`\W` 在正则里也几乎不用（用的是 `\w`/`\d`）。
-    for i in 0..raw.len().saturating_sub(1) {
-        if raw[i] == b'\\' && matches!(raw[i + 1], b'd' | b'w' | b's' | b'b') {
-            return Some((i, raw[i]));
         }
+        let mut p = self.clone();
+        p.range = None;
+        p
     }
-    // ② 成对括号。
-    for (open, close) in [(b'(', b')'), (b'[', b']'), (b'{', b'}')] {
-        if let Some(i) = memchr::memchr(open, raw) {
-            if memchr::memchr(close, &raw[i + 1..]).is_some() {
-                return Some((i, raw[i]));
-            }
-        }
-    }
-    None
 }
 
 /// 字节层面判定「这是不是一个词字符」（FR-3.4 的全词边界）。
@@ -610,6 +576,19 @@ fn read_one<R: WindowReader + ?Sized>(reader: &mut R, at: ByteOffset) -> Option<
 
 // ── 匹配：唯一的判据 ──────────────────────────────────────────────────────
 
+/// 按选项折叠一个字节（大小写不敏感时转 ASCII 小写）。
+///
+/// 窗口边缘的 `before` / `after` 也要走它：正则的字符类与断言看的是**参与匹配**
+/// 的字节，而不是原始字节。
+#[inline]
+fn fold_byte(b: u8, opts: SearchOptions) -> u8 {
+    if opts.case_sensitive {
+        b
+    } else {
+        b.to_ascii_lowercase()
+    }
+}
+
 /// 在窗口里找命中。**大小写与全词的唯一实现**。
 struct Matcher {
     pattern: Arc<Pattern>,
@@ -625,19 +604,21 @@ impl Matcher {
         }
     }
 
-    /// 在 `window` 里找全部命中，把 `offset >= min_offset` 的那些推进 `out`。
+    /// 在 `window` 里找全部命中，把起点落在 `[min_offset, max_start)` 的那些推进 `out`。
     ///
-    /// 返回本窗口找到的**总**命中数（含被 `min_offset` 过滤掉的）。
+    /// 返回本窗口找到的**总**匹配数（含被过滤掉的；取消粒度的统计口径）。
     ///
-    /// # 为什么 `min_offset` 是**偏移**而不是「跳过前 n 个字节」
+    /// # 为什么上界是 `max_start` 而不是「读到窗口末尾」
     ///
-    /// 回退重扫会再次看见上一窗尾部的命中。若按「跳过前 N 字节」去重，一个正好
-    /// 从 `reported_upto` 开始的命中就会被跳掉 —— 而那正是「模式横跨窗口边界」
-    /// 最常见的位置（单测 `a_hit_exactly_on_the_window_boundary_is_found`）。
+    /// 正则的长度可变，窗口会**向后多看** `MAX_MATCH - 1` 字节来读完起点在本窗的
+    /// 匹配。若不上界，一个从下一窗首字节开始、但恰好被这段前瞻读到了的短匹配会被
+    /// 本窗报一次、下一窗再报一次。字面量没有这个问题（固定长度让下一窗首字节的
+    /// 匹配必然不完整），正则必须有这条判据。
     fn collect<R: WindowReader + ?Sized>(
         &mut self,
         window: &Window,
         min_offset: ByteOffset,
+        max_start: ByteOffset,
         reader: &mut R,
         out: &mut Vec<Hit>,
     ) -> usize {
@@ -655,24 +636,78 @@ impl Matcher {
                 .extend(window.bytes.iter().map(u8::to_ascii_lowercase));
             &self.folded
         };
-        let needle = self.pattern.needle();
         let doc_from = window.from;
-        let mut found = 0usize;
-        for rel in memmem::find_iter(hay, needle) {
-            found += 1;
-            let offset = doc_from + rel as ByteOffset;
-            if offset < min_offset {
-                continue;
+        match self.pattern.literal() {
+            Some(needle) => {
+                let mut found = 0usize;
+                for rel in memmem::find_iter(hay, needle) {
+                    found += 1;
+                    let offset = doc_from + rel as ByteOffset;
+                    if offset < min_offset || offset >= max_start {
+                        continue;
+                    }
+                    if opts.whole_word && !whole_word_ok(hay, rel, needle.len(), doc_from, reader) {
+                        continue;
+                    }
+                    out.push(Hit {
+                        offset,
+                        len: needle.len() as u32,
+                    });
+                }
+                found
             }
-            if opts.whole_word && !whole_word_ok(hay, rel, needle.len(), doc_from, reader) {
-                continue;
+            None => {
+                let re = self.pattern.regex().expect("非字面量模式必须有正则程序");
+                // 窗口两端各缺一个字节：`^` / `$` / `\b` 可能要看它们。
+                let before = if doc_from > 0 {
+                    read_one(reader, doc_from - 1)
+                } else {
+                    None
+                };
+                let after_at = doc_from + hay.len() as ByteOffset;
+                let after = read_one(reader, after_at);
+                let after2 = read_one(reader, after_at + 1);
+                let ctx = RegexContext::new(
+                    hay,
+                    doc_from,
+                    reader.total(),
+                    before.map(|b| fold_byte(b, opts)),
+                    after.map(|b| fold_byte(b, opts)),
+                    after2.map(|b| fold_byte(b, opts)),
+                );
+                let mut pos = min_offset.saturating_sub(doc_from) as usize;
+                let mut found = 0usize;
+                while pos < hay.len() {
+                    let Some(m) = re.find_from(hay, pos, &ctx) else {
+                        break;
+                    };
+                    found += 1;
+                    let start = doc_from + m.start as ByteOffset;
+                    if start >= max_start {
+                        break;
+                    }
+                    if start >= min_offset {
+                        let boundary_ok = ctx.is_boundary(m.start) && ctx.is_boundary(m.end);
+                        let word_ok = !opts.whole_word
+                            || whole_word_ok(hay, m.start, m.len(), doc_from, reader);
+                        if boundary_ok && word_ok {
+                            out.push(Hit {
+                                offset: start,
+                                len: m.len() as u32,
+                            });
+                        }
+                    }
+                    // 不重叠：推进到匹配之后。无效边界（理论上不该出现）时至少前进
+                    // 一个**字符**，避免在同一个多字节字符里打转。
+                    let mut next = if m.end > m.start { m.end } else { m.start + 1 };
+                    while next < hay.len() && !ctx.is_boundary(next) {
+                        next += 1;
+                    }
+                    pos = next;
+                }
+                found
             }
-            out.push(Hit {
-                offset,
-                len: needle.len() as u32,
-            });
         }
-        found
     }
 }
 
@@ -737,6 +772,13 @@ struct Scan {
     next: ByteOffset,
     end: ByteOffset,
     reported_upto: ByteOffset,
+    /// 上一处**已上报**匹配的结束位置（全局非重叠判据）。
+    ///
+    /// 字面量的定长让「下一窗首字节处的匹配必然不完整」，所以只看窗口边界就够了；
+    /// 正则的长度可变，一处匹配可以横跨窗口边界并**覆盖**下一窗开头的若干起点。
+    /// 没有这个字段时，`中中` 在 `中中中` 上会报 `0..6` 与 `3..9` 两处（后者与前者
+    /// 重叠）—— 这不是「找到更多」，而是把全局的「上一处」语义拆成了每窗各一份。
+    last_end: ByteOffset,
     finished: bool,
     complete: bool,
     scanned: u64,
@@ -776,11 +818,17 @@ struct Scan {
 
 impl Scan {
     fn new(pattern: Arc<Pattern>, start: ByteOffset, end: ByteOffset, cap: u64) -> Self {
+        // 窗口容量 = 负责区间 + 两端的前瞻/回退。字面量的前瞻量是 `len-1`，
+        // 正则的是 `MAX_MATCH-1`（见 `Pattern::read_plan`）。预留出来之后，
+        // 每窗不再重新分配。
+        let (back, ahead) = pattern.read_plan();
+        let cap = cap.saturating_add(back).saturating_add(ahead);
         Self {
             pattern: Arc::clone(&pattern),
             next: start,
             end,
             reported_upto: start,
+            last_end: start,
             finished: start >= end,
             complete: start >= end,
             scanned: 0,
@@ -824,6 +872,7 @@ impl Scan {
         self.next = 0;
         self.end = total;
         self.reported_upto = 0;
+        self.last_end = 0;
         self.finished = 0 >= total;
         self.complete = self.finished;
         self.pending.clear();
@@ -858,14 +907,13 @@ impl Scan {
     fn step<R: WindowReader + ?Sized>(&mut self, reader: &mut R) -> bool {
         let from = self.next;
         let own_from = self.reported_upto;
-        let back = (self.pattern.len() as u64).saturating_sub(1);
+        let (back, ahead) = self.pattern.read_plan();
         let read_from = own_from.saturating_sub(back);
-        // 读的**终点**在 `from + WINDOW` 之外再往前 `back` 字节 —— 否则回退吃掉
-        // 的正是本窗该看的那些字节：窗口 1 负责 `[0,1)`、回退 0（1 字节模式时），
-        // 而 `ab`（2 字节）这种「比窗口还长」的模式要求窗口**至少盖上它自己的
-        // 负责范围 + 回退量」。第一版没加这 `back`，于是 window=1 时每个窗口
-        // 只读到 1–2 字节，`ab` 一次也匹配不上（`scan_with_window` 的对拍抓到的）。
-        let to = (from + WINDOW + back).min(self.end);
+        // 读的**终点**在 `from + WINDOW` 之外再看 `ahead` 字节 —— 否则「起点在本窗
+        // 负责区间的最后一个字节」的命中会被截断。字面量的 `ahead = len-1`；
+        // 正则的 `ahead = MAX_MATCH-1`（单处匹配长度上界）。第一版没有这一段，
+        // 于是 window=1 时 `ab` 一次也匹配不上（`scan_with_window` 的对拍抓到的）。
+        let to = (from + WINDOW + ahead).min(self.end);
         let got = reader.read_window(read_from, to, &mut self.window);
         if got == 0 {
             // 读不出来或已到末尾：**不猜**，就此收尾并如实标记「不完整」。
@@ -875,20 +923,22 @@ impl Scan {
         }
         self.scanned += got as u64;
         self.scratch.clear();
-        // 去重下界 = 本窗负责区间的起点（`own_from`）。
+        // 本窗负责 `[own_from, own_to)`：下一次从 `own_to` 开始负责。
+        let own_to = (from + WINDOW).min(self.end);
+        // 去重下界 = max(本窗负责区间的起点, 上一处已上报匹配的结束位置)。
+        // 后者是**全局非重叠**的判据：变量长度的匹配可以跨窗覆盖下一窗的起点。
+        let scan_from = own_from.max(self.last_end);
         let found = self
             .matcher
-            .collect(&self.window, own_from, reader, &mut self.scratch);
+            .collect(&self.window, scan_from, own_to, reader, &mut self.scratch);
         self.hits += found as u64;
+        if let Some(end) = self.scratch.iter().map(|h| h.end()).max() {
+            self.last_end = self.last_end.max(end);
+        }
         let produced = !self.scratch.is_empty();
         self.pending.extend(self.scratch.drain(..));
 
         let covered_to = self.window.from + got as ByteOffset;
-        // 本窗负责 `[own_from, own_to)`：下一次从 `own_to` 开始负责。
-        //
-        // `own_to` 是 `from + WINDOW`（与本窗读了多远无关 —— 读多出来的那 `back`
-        // 字节只是回退用的重叠区，不属于任何窗口的负责范围）。
-        let own_to = (from + WINDOW).min(self.end);
         self.reported_upto = own_to;
         self.next = own_to;
         let short = got < (to - read_from) as usize;
@@ -1404,6 +1454,13 @@ pub fn search_last(
     pattern: &Pattern,
     cancel: Arc<AtomicBool>,
 ) -> Option<Hit> {
+    // 正则的长度可变，反向窗口那套「回退 np-1」不成立（np 是模式原文长度，不是
+    // 匹配长度）。正确做法是从头扫一遍、取最后一处；代价是 O(文件大小)，但
+    // 「上一处」本来就没有比「从头找到尾」更便宜的正确解（除非维护一份索引）。
+    if pattern.is_regex() {
+        let (hits, _) = search_all(doc, pattern, cancel);
+        return hits.last().copied();
+    }
     let total = doc.len();
     let np = pattern.len() as u64;
     let mut reader = DocReader { doc };
@@ -1427,7 +1484,8 @@ pub fn search_last(
         }
         scratch.clear();
         // `min_offset` 传 0：本窗里所有命中都要看（我们要的是最后一处）。
-        matcher.collect(&window, 0, &mut reader, &mut scratch);
+        // `max_start = floor`：右边界之外的命中已经由更靠后的窗口报过。
+        matcher.collect(&window, 0, floor, &mut reader, &mut scratch);
         // 只认「起点落在本窗负责的区间 `[start, floor)`」里的命中 —— 这是反向
         // 去重的判据：右边界之外的命中已经被更靠后的窗口报过。
         if let Some(h) = scratch
@@ -1565,6 +1623,303 @@ pub fn replace_hits(
     })
 }
 
+/// 替换模板里的大小写修饰（FR-3.6 的 `\u \l \U \L`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReplacementCase {
+    Upper,
+    Lower,
+}
+
+/// 把一段字节按「下一个字符 / 整段」的大小写修饰写进 `out`。
+///
+/// - `next` 只作用于**第一个字符**，用完即清；`mode` 作用于之后的全部字符。
+/// - 合法 UTF-8 走 `char::to_uppercase` / `to_lowercase`（`ß` 可能变成两个字符，
+///   长度会变 —— 这是替换串，不是文档坐标，允许）。
+/// - 非法 UTF-8 退化成 ASCII 逐字节大小写：与搜索的字节口径一致，不 panic。
+fn push_cased(
+    out: &mut Vec<u8>,
+    bytes: &[u8],
+    next: &mut Option<ReplacementCase>,
+    mode: Option<ReplacementCase>,
+) {
+    if bytes.is_empty() {
+        return;
+    }
+    if next.is_none() && mode.is_none() {
+        out.extend_from_slice(bytes);
+        return;
+    }
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        for ch in s.chars() {
+            let case = next.take().or(mode);
+            match case {
+                Some(ReplacementCase::Upper) => {
+                    for c in ch.to_uppercase() {
+                        let mut buf = [0u8; 4];
+                        out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                    }
+                }
+                Some(ReplacementCase::Lower) => {
+                    for c in ch.to_lowercase() {
+                        let mut buf = [0u8; 4];
+                        out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                    }
+                }
+                None => {
+                    let mut buf = [0u8; 4];
+                    out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                }
+            }
+        }
+    } else {
+        for &b in bytes {
+            // 非法 UTF-8 里的非 ASCII 字节**不消费** `next`：它不是「一个字符」。
+            // 否则 `\u` 会被一个孤立的 0xFF 吃掉，后面的 `a` 反而没被大写。
+            let apply = if b.is_ascii() {
+                next.take().or(mode)
+            } else {
+                mode
+            };
+            match apply {
+                Some(ReplacementCase::Upper) => out.push(b.to_ascii_uppercase()),
+                Some(ReplacementCase::Lower) => out.push(b.to_ascii_lowercase()),
+                None => out.push(b),
+            }
+        }
+    }
+}
+
+/// 解析 `$` 后面的组号：`$1` / `$12` / `${1}` / `${12}`。
+///
+/// 返回 `(组号, 消费的字节数)`；`None` = 不是合法的组引用（调用方把 `$` 当字面量）。
+fn parse_group_ref(template: &[u8], at: usize) -> Option<(usize, usize)> {
+    // `at` 指向 `$` 的后一个字节。
+    if template.get(at) == Some(&b'{') {
+        let close = template[at + 1..].iter().position(|&b| b == b'}')? + at + 1;
+        let digits = &template[at + 1..close];
+        if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        let mut n = 0usize;
+        for &d in digits {
+            n = n.saturating_mul(10).saturating_add((d - b'0') as usize);
+        }
+        Some((n, close - at + 1))
+    } else {
+        let mut end = at;
+        while end < template.len() && end - at < 2 && template[end].is_ascii_digit() {
+            end += 1;
+        }
+        if end == at {
+            return None;
+        }
+        let mut n = 0usize;
+        for &d in &template[at..end] {
+            n = n.saturating_mul(10).saturating_add((d - b'0') as usize);
+        }
+        Some((n, end - at))
+    }
+}
+
+/// 展开替换模板（FR-3.6）：`$0` / `$1` / `${n}`、`$$`、`\u \l \U \L \E`。
+///
+/// `caps` 是**相对 `matched`** 的捕获区间；`caps[0]` 是整处匹配。
+/// 未参与的组展开成空串（与 RE2 一致）。
+pub fn expand_replacement(
+    template: &[u8],
+    matched: &[u8],
+    caps: &[Option<(usize, usize)>],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(template.len() + matched.len());
+    let mut next: Option<ReplacementCase> = None;
+    let mut mode: Option<ReplacementCase> = None;
+    let mut i = 0usize;
+    while i < template.len() {
+        match template[i] {
+            b'$' if i + 1 < template.len() => {
+                if template[i + 1] == b'$' {
+                    push_cased(&mut out, b"$", &mut next, mode);
+                    i += 2;
+                    continue;
+                }
+                if let Some((group, used)) = parse_group_ref(template, i + 1) {
+                    if let Some(Some((a, b))) = caps.get(group) {
+                        if *a <= *b && *b <= matched.len() {
+                            push_cased(&mut out, &matched[*a..*b], &mut next, mode);
+                        }
+                    }
+                    i += used + 1; // `used` 不含 `$`
+                    continue;
+                }
+                push_cased(&mut out, b"$", &mut next, mode);
+                i += 1;
+            }
+            b'\\' if i + 1 < template.len() => {
+                let e = template[i + 1];
+                match e {
+                    b'u' => next = Some(ReplacementCase::Upper),
+                    b'l' => next = Some(ReplacementCase::Lower),
+                    b'U' => mode = Some(ReplacementCase::Upper),
+                    b'L' => mode = Some(ReplacementCase::Lower),
+                    b'E' => mode = None,
+                    b'n' => push_cased(&mut out, b"\n", &mut next, mode),
+                    b'r' => push_cased(&mut out, b"\r", &mut next, mode),
+                    b't' => push_cased(&mut out, b"\t", &mut next, mode),
+                    b'\\' => push_cased(&mut out, b"\\", &mut next, mode),
+                    other => push_cased(&mut out, &[other], &mut next, mode),
+                }
+                i += 2;
+            }
+            // 末尾的 `$` / `\` 是字面量。这两个分支必须显式写出来：落到下面的
+            // 「按字面量连续段」分支时，循环条件会看到 `template[i]` 仍是 `$` 或
+            // `\`，`i` 不前进 —— 一个无限循环（替换模板的最后一个字符很常见）。
+            b'$' | b'\\' => {
+                push_cased(&mut out, &[template[i]], &mut next, mode);
+                i += 1;
+            }
+            _ => {
+                let start = i;
+                while i < template.len() && template[i] != b'$' && template[i] != b'\\' {
+                    i += 1;
+                }
+                push_cased(&mut out, &template[start..i], &mut next, mode);
+            }
+        }
+    }
+    out
+}
+
+/// 把一处 `regex::Match` 的绝对捕获槽转成**相对整处匹配**的区间。
+fn relative_caps(re: &Regex, m: &crate::regex::Match) -> Vec<Option<(usize, usize)>> {
+    (0..re.slots() / 2)
+        .map(|i| {
+            let a = m.caps.get(2 * i).copied().flatten()?;
+            let b = m.caps.get(2 * i + 1).copied().flatten()?;
+            if a < m.start || b < m.start || b < a {
+                return None;
+            }
+            Some((a - m.start, b - m.start))
+        })
+        .collect()
+}
+
+/// 计算一处命中在窗口里的替换结果。
+///
+/// `hay` 是**参与匹配**的字节（大小写不敏感时已折叠），`original` 是同一窗口的
+/// 原始字节。捕获文本必须从 `original` 取 —— 折叠只用于「判等」，不能把
+/// `Alice` 替换成 `alice`。
+///
+/// 正则模式下重跑一次 `match_at` 取捕获组；重跑失败或位置对不上时退化成
+/// 「只有整处匹配、没有分组」—— 那仍然比放弃这一处替换安全。
+fn expand_in_hay(
+    pattern: &Pattern,
+    hay: &[u8],
+    original: &[u8],
+    rel_start: usize,
+    rel_end: usize,
+    ctx: &RegexContext<'_>,
+    template: &[u8],
+) -> Vec<u8> {
+    let Some(re) = pattern.regex() else {
+        return template.to_vec();
+    };
+    let matched = original.get(rel_start..rel_end).unwrap_or(&[]);
+    if let Some(m) = re.match_at(hay, rel_start, ctx) {
+        if m.start == rel_start && m.end == rel_end {
+            let caps = relative_caps(re, &m);
+            return expand_replacement(template, matched, &caps);
+        }
+    }
+    let caps = vec![Some((0, matched.len()))];
+    expand_replacement(template, matched, &caps)
+}
+
+/// 读一处命中附近的小窗口，算它的替换结果（正则捕获组用）。
+///
+/// 返回 `(替换字节, 本次读量)`。窗口是 `[hit.offset-1, hit.end+2)`（夹在文档内）：
+/// 前一个字节给 `^` / `\b`，后两个字节给 CRLF 的 `$`。
+fn expand_for_hit(
+    doc: &mut Document,
+    pattern: &Pattern,
+    hit: Hit,
+    template: &[u8],
+) -> (Vec<u8>, u64) {
+    if !pattern.is_regex() {
+        return (template.to_vec(), 0);
+    }
+    let from = hit.offset.saturating_sub(1);
+    let to = (hit.end() + 2).min(doc.len());
+    let mut raw = Vec::new();
+    if doc.read_range_into(from, to, &mut raw).is_err() {
+        return (template.to_vec(), 0);
+    }
+    let read = raw.len() as u64;
+    let opts = pattern.options();
+    let hay: Vec<u8> = if opts.case_sensitive {
+        raw.clone()
+    } else {
+        raw.iter().map(|b| b.to_ascii_lowercase()).collect()
+    };
+    let total = doc.len();
+    let after = read_one(doc, to).map(|b| fold_byte(b, opts));
+    let after2 = read_one(doc, to + 1).map(|b| fold_byte(b, opts));
+    let ctx = RegexContext::new(&hay, from, total, None, after, after2);
+    let rel_start = (hit.offset - from) as usize;
+    let rel_end = (hit.end() - from) as usize;
+    (
+        expand_in_hay(pattern, &hay, &raw, rel_start, rel_end, &ctx, template),
+        read,
+    )
+}
+
+/// 在 `[start, end)` 区间内替换全部命中的**正则版**：每处按捕获组展开模板。
+///
+/// 与 [`replace_hits`] 同一套纪律：从后往前、一个撤销单元。字面量模式直接走
+/// [`replace_hits`]（模板逐字节原样），所以调用方不必按模式分叉。
+pub fn replace_hits_pattern(
+    doc: &mut Document,
+    pattern: &Pattern,
+    hits: &[Hit],
+    replacement: &[u8],
+) -> Result<ReplaceReport, CoreError> {
+    if !pattern.is_regex() {
+        return replace_hits(doc, hits, replacement);
+    }
+    if doc.is_read_only() {
+        return Err(CoreError::Unsupported {
+            what: "只读文档：不能替换（去掉 --readonly 重新打开）",
+        });
+    }
+    let units_before = doc.undo_depth();
+    doc.break_undo_batch();
+    let mut bytes_read = 0u64;
+    let mut replaced = 0u64;
+    let mut removed = 0u64;
+    let mut inserted = 0u64;
+    for hit in hits.iter().rev() {
+        let start = hit.offset;
+        if start >= doc.len() {
+            continue;
+        }
+        let end = hit.end().min(doc.len());
+        let (expanded, read) = expand_for_hit(doc, pattern, *hit, replacement);
+        bytes_read += read;
+        removed += end - start;
+        inserted += expanded.len() as u64;
+        doc.coalesce_next(crate::undo::CoalesceScope::Replacing);
+        doc.replace(start, end, &expanded)?;
+        replaced += 1;
+    }
+    doc.end_edit();
+    let units_after = doc.undo_depth();
+    Ok(ReplaceReport {
+        replaced,
+        len_delta: inserted as i64 - removed as i64,
+        bytes_read,
+        undo_units: units_after.saturating_sub(units_before),
+    })
+}
+
 /// 在全文范围内替换全部命中（**一步到位**：搜索 + 替换）。
 ///
 /// 返回 `(报告, 命中)` —— 命中回给界面（替换之后它们已经失效，但「刚才替换了
@@ -1576,7 +1931,7 @@ pub fn replace_all(
     cancel: Arc<AtomicBool>,
 ) -> Result<(ReplaceReport, Vec<Hit>), CoreError> {
     let (hits, _) = search_all(doc, pattern, cancel);
-    let report = replace_hits(doc, &hits, replacement)?;
+    let report = replace_hits_pattern(doc, pattern, &hits, replacement)?;
     Ok((report, hits))
 }
 
@@ -1671,16 +2026,18 @@ fn snippet(doc: &mut Document, from: ByteOffset, to: ByteOffset, prefix_ellipsis
 /// 这类需求不必改签名。
 pub fn preview_replace(
     doc: &mut Document,
-    _pattern: &Pattern,
+    pattern: &Pattern,
     hits: &[Hit],
     replacement: &[u8],
     limit: usize,
 ) -> ReplacePreview {
     let total = hits.len() as u64;
     let take = limit.min(hits.len());
-    let rep = String::from_utf8_lossy(replacement).into_owned();
     let mut items = Vec::with_capacity(take);
     for hit in hits.iter().take(take) {
+        // 正则模式下每处的替换结果可能不同（捕获组）；字面量模式逐字节原样。
+        let rep_bytes = expand_for_hit(doc, pattern, *hit, replacement).0;
+        let rep = String::from_utf8_lossy(&rep_bytes).into_owned();
         let matched = snippet(doc, hit.offset, hit.end(), false);
         let before = snippet(
             doc,
@@ -1724,6 +2081,7 @@ pub fn preview_replace(
 /// - 超过 [`PREVIEW_MAX_HUNKS`] 时 `truncated = true`，已收集的 hunk 仍完整。
 pub fn preview_replace_diff(
     doc: &mut Document,
+    pattern: &Pattern,
     hits: &[Hit],
     replacement: &[u8],
     context: usize,
@@ -1806,13 +2164,50 @@ pub fn preview_replace_diff(
         let base_line = doc.line_of_offset(win_start).unwrap_or(0);
 
         let mut new_bytes = old_bytes.clone();
+        // 正则模式下每处的替换串可能不同（捕获组）；预览与执行必须用**同一条**
+        // 展开规则，否则「预览说会变成这样、执行后却是那样」。
+        //
+        // 大小写不敏感时匹配要跑在折叠副本上，而捕获文本取自原字节（`Alice`
+        // 不能被替换成 `alice`）。
+        let matches_ci = !pattern.options().case_sensitive;
+        let match_bytes: Vec<u8> = if matches_ci {
+            old_bytes.iter().map(|b| b.to_ascii_lowercase()).collect()
+        } else {
+            old_bytes.clone()
+        };
+        let fold = |b: Option<u8>| b.map(|v| if matches_ci { v.to_ascii_lowercase() } else { v });
+        let before_ctx = if win_start > 0 {
+            read_one(doc, win_start - 1)
+        } else {
+            None
+        };
+        let after_at = win_start + old_bytes.len() as ByteOffset;
+        let after_ctx = read_one(doc, after_at);
+        let after2_ctx = read_one(doc, after_at + 1);
+        let ctx = RegexContext::new(
+            &match_bytes,
+            win_start,
+            doc.len(),
+            fold(before_ctx),
+            fold(after_ctx),
+            fold(after2_ctx),
+        );
         for hit in cluster_hits.iter().rev() {
             let s = hit.offset.saturating_sub(win_start);
             let e = hit.end().saturating_sub(win_start);
             if s > e || e as usize > new_bytes.len() {
                 continue;
             }
-            new_bytes.splice(s as usize..e as usize, replacement.iter().copied());
+            let rep = expand_in_hay(
+                pattern,
+                &match_bytes,
+                &old_bytes,
+                s as usize,
+                e as usize,
+                &ctx,
+                replacement,
+            );
+            new_bytes.splice(s as usize..e as usize, rep);
         }
         let old_lines = split_lines(&old_bytes);
         let new_lines = split_lines(&new_bytes);

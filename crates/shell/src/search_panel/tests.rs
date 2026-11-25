@@ -83,20 +83,29 @@ fn the_pattern_length_is_capped() {
     assert!(!p.push('x'), "超过上限必须拒绝（而不是静默截断）");
 }
 
-// ── 正则：明确不支持 ─────────────────────────────────────────────────────
+// ── 正则开关（FR-3.3）────────────────────────────────────────────────────
 #[test]
-fn regex_like_patterns_report_unsupported_instead_of_pretending() {
+fn toggling_regex_revalidates_and_reports_syntax_positions() {
     let mut p = Panel::new(false);
-    for ch in r"a\d".chars() {
+    for ch in "a(b".chars() {
         p.push(ch);
     }
+    assert!(p.can_search(), "文本模式下 `a(b` 是合法的");
+    assert!(p.toggle_regex());
     match p.error() {
-        Some(PatternError::RegexUnsupported { .. }) => {}
-        other => panic!("应当报「暂不支持正则」，得到 {other:?}"),
+        Some(PatternError::RegexSyntax { at: 1, .. }) => {}
+        other => panic!("应当报正则语法错误（`(` 在字节 1），得到 {other:?}"),
     }
     let msg = p.status(None);
-    assert!(msg.contains("暂不支持正则"), "{msg}");
+    assert!(msg.contains("第 2 个字节"), "状态栏要报位置：{msg}");
     assert!(!p.can_search());
+    assert!(p.title().contains("[正则]"));
+    // 补上右括号之后合法。
+    p.push(')');
+    assert!(p.can_search(), "`a(b)` 是合法正则");
+    assert!(!p.toggle_regex());
+    assert!(p.title().contains("[文本]"));
+    assert!(p.can_search(), "回到文本模式后仍然是合法的");
 }
 
 // ── 字段切换与选项 ───────────────────────────────────────────────────────
@@ -179,6 +188,8 @@ const VK_RETURN: u16 = 0x0D;
 const VK_ESCAPE: u16 = 0x1B;
 const VK_C: u16 = 0x43;
 const VK_W: u16 = 0x57;
+/// `Alt+E`：正则开关（FR-3.3）。
+const VK_E: u16 = 0x45;
 /// `Alt+R`（「仅在选区」）。`R` 的虚拟键码与 ASCII 大写字母一致。
 const VK_R: u16 = 0x52;
 const VK_P: u16 = 0x50;
@@ -220,12 +231,14 @@ fn replace_actions_only_exist_in_replace_mode() {
     assert_eq!(key_action(VK_RETURN, false, false, true, false), Action::Next);
 }
 #[test]
-fn alt_c_and_alt_w_toggle_the_two_options() {
+fn alt_c_alt_w_and_alt_e_toggle_the_options() {
     assert_eq!(key_action(VK_C, false, false, true, false), Action::ToggleCase);
     assert_eq!(key_action(VK_W, false, false, true, false), Action::ToggleWord);
-    // 不带 Alt 的 `c` / `w` 是被吞掉的字符键（由 `WM_CHAR` 送进面板）。
+    assert_eq!(key_action(VK_E, false, false, true, false), Action::ToggleRegex);
+    // 不带 Alt 的 `c` / `w` / `e` 是被吞掉的字符键（由 `WM_CHAR` 送进面板）。
     assert_eq!(key_action(VK_C, false, false, false, false), Action::Swallow);
     assert_eq!(key_action(VK_W, false, false, false, false), Action::Swallow);
+    assert_eq!(key_action(VK_E, false, false, false, false), Action::Swallow);
 }
 
 #[test]
@@ -477,14 +490,11 @@ fn the_range_note_is_backed_by_the_pattern_not_by_a_stale_flag() {
     // # 为什么这条现在**只**钉「没有范围 → 说原因」这半边
     //
     // 另一半（「有范围 → 说是选区」）在**面板里造不出来**：`status()` 读的是
-    // `self.pattern()`（查找框原文），而查找框里**永远**没有一份「带前缀且合法」的
-    // 模式 —— `Pattern::new` 先过 `regex_meta`，用户敲的 `<`/`>` 会被
-    // `RegexUnsupported` 拒掉；前缀只由 `clamped` 在构造时拼（它不重过
-    // `regex_meta`），而那份产物是 `app.rs` 当场拿去起任务的临时值，不回写面板。
+    // `self.pattern()`（查找框原文），而查找框只经过 `Pattern::new`（不带范围）；
+    // 范围是 `ranged_pattern` 返回的**副本**，`app.rs` 当场拿去起任务，不回写面板。
     //
-    // 试过往框里塞 `<1><4>a` 来模拟，得到的是 `RegexUnsupported` —— 那次尝试本身
-    // 就是证据。所以「有范围」那一半改由 `a_degrade_note_never_outlives_...` 的 ④
-    // 从**数据流**（`choice` → `set_degrade`）钉，而不是假造一份带前缀的模式。
+    // 所以「有范围」那一半改由 `a_degrade_note_never_outlives_...` 的 ④
+    // 从**数据流**（`choice` → `set_degrade`）钉，而不是假造一份带范围的模式。
     // 反过来这也说明守卫的误差方向是安全的：面板看不见范围时，它最多「少说一句
     // 原因」或「按全文说」，不会「说一句反话」。
     let mut p = Panel::new(false);
@@ -649,76 +659,31 @@ fn a_ranged_pattern_still_knows_the_real_pattern_and_options() {
     p.toggle_only_selection();
     let pat = p.ranged_pattern(&snap(1, 9, 100), 100);
     assert_eq!(pat.clamps(), Some((1, 9)));
-    // # `as_bytes` 与 `source_bytes` 的分工（别再拿 `as_bytes` 当原文用）
-    //
-    // 这条断言原来写的是 `pat.as_bytes() == b"Abc"`，而它**与 core 的契约相反**：
-    //
-    // | 方法 | 契约（`crates/core/src/search.rs`） | 钉了范围之后的值 |
-    // |---|---|---|
-    // | `as_bytes()` | **原始模式字节** = `&self.raw` | `b"<1><9>Abc"`（`raw` 就是带前缀的那串） |
-    // | `source_bytes()` | **用户敲的那串字节**（剥掉 `<起><止>` 前缀） | `b"Abc"` |
-    //
-    // 为什么 `as_bytes` 是「带前缀」而不是原文：`Pattern` 是唯一能穿过
-    // `SearchJob::spawn` → 后台线程那条通道的值，范围跟着模式走（见 `clamped` 的
-    // 「原文不丢，只是被包起来」与 `clamps` 的整段论证）。于是「这次匹配用的那串
-    // 字节」就是 `raw` —— 它必须带前缀，否则 `clamps()` 无从解析，`whole_document()`
-    // 也无从剥。而「界面要回显查什么」是**另一个问题**，由 `source_bytes()` 回答。
-    //
-    // 所以这里**两边都断言**：匹配用的串带着前缀（形状对），用户原文一个字节不丢
-    // （由 `source_bytes` 负责）。原断言之所以错，是因为它向 `as_bytes` 要了
-    // `source_bytes` 的语义 —— 改实现去迎合它反而会让 `clamps`/`whole_document`
-    // 一起塌掉。
-    assert_eq!(
-        pat.as_bytes(),
-        b"<1><9>Abc",
-        "as_bytes 是「匹配用的那串字节」：带 <起><止> 前缀，否则 clamps() 无从解析"
-    );
-    assert_eq!(
-        pat.source_bytes(),
-        b"Abc",
-        "source_bytes 才是「用户敲的字」：前缀被剥掉，一个字节都不丢"
-    );
-    // `needle` 是**匹配**用的串，与 `as_bytes` 同一口径（也带前缀）—— 原文的检查
-    // 由上面那条 `source_bytes` 负责，这里检查的是「大小写敏感在钉范围之后仍生效」：
-    // 敏感时 `needle` 与 `as_bytes` 逐字节相同（`Pattern::new` 的 `case_sensitive`
-    // 分支是 `raw.to_vec()`），且尾部原文仍是 `Abc`。
-    assert_eq!(
-        pat.needle(),
-        pat.as_bytes(),
-        "大小写敏感时 needle 就是原始模式字节（折叠必须是恒等）"
-    );
-    assert!(
-        pat.needle().ends_with(b">Abc"),
-        "大小写敏感在钉了范围之后仍然生效：{:?}",
-        pat.needle()
-    );
+    // **范围是独立字段**（FR-3.3 之后的新形状）：`as_bytes` / `source_bytes` /
+    // `needle` 都是原文，范围只影响扫描区间，不污染匹配字节。
+    assert_eq!(pat.as_bytes(), b"Abc", "范围不污染原文");
+    assert_eq!(pat.source_bytes(), b"Abc", "用户敲的字原样保留");
+    assert_eq!(pat.needle(), b"Abc", "大小写敏感时 needle 就是原文");
     assert_eq!(pat.options(), p.options());
     // 「只扫全文」的那一份与 `panel.pattern()` 完全相同（导航与替换要用它）。
     assert_eq!(pat.whole_document(), p.pattern().unwrap());
-    // 顺带钉住「折叠只影响原文、不影响前缀」：不敏感时 needle 是整串小写。
     assert_eq!(pat.whole_document().needle(), b"Abc", "全文那一份的 needle 是原文");
 
-    // 不敏感时 needle 折叠，且前缀的数字不干扰折叠。
+    // 不敏感时 needle 折叠；范围仍然不参与折叠。
     let mut q = Panel::new(false);
     for ch in "Abc".chars() {
         q.push(ch);
     }
     q.toggle_only_selection();
     let pq = q.ranged_pattern(&snap(1, 9, 100), 100);
-    // 折叠的直接证据：不敏感时 needle 是 `b"<1><9>abc"` —— 前缀的数字原样、原文变小写。
-    // 这一句同时替代了原来那句「`pq.needle()` 与全文那一份相等」：两份**不可能**相等
-    // （一份带前缀、一份不带），所以旧断言与 `as_bytes` 那条是同一个错 —— 向「匹配用的
-    // 串」要了「原文」的语义。要比原文就比 `source_bytes`。
-    assert_eq!(
-        pq.needle(),
-        b"<1><9>abc",
-        "折叠只作用在原文上（前缀是数字，`to_ascii_lowercase` 对它是恒等）"
-    );
+    assert_eq!(pq.needle(), b"abc", "不敏感时 needle 整串折叠");
+    assert_eq!(pq.source_bytes(), b"Abc");
     assert_eq!(
         pq.source_bytes(),
         pat.whole_document().source_bytes(),
         "比原文要拿 `source_bytes`：两份模式在「用户敲了什么」这一维上必须相同"
     );
+    assert_eq!(pq.whole_document().needle(), b"abc");
 }
 #[test]
 fn the_range_is_half_open_and_only_bounds_the_start_of_a_hit() {
