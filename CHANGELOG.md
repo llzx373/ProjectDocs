@@ -63,6 +63,83 @@
 > ② `run.ps1 -Bench` 里 `search` 用的 `needle` 在 `s1g.bin` 里**不存在**，所以那一行
 > 验证的是「无命中扫完 436 ms」而不是「1 s 出首结果」——两个口径都写在 RESULTS §13.4。
 
+> ### 阶段四已开工 —— 批次 0 的文档对齐（0.3 / 0.4）
+>
+> **一句话结论**：阶段三交付后，**README 的能力表与 `--help` 的「还没有的功能」都落后了
+> 整整一个阶段**（十条能力已做完却仍标 ❌）。本次把它们对齐，并新增 **7 条文档一致性
+> 测试**把这件事钉住 —— 三条造红实验都验过会红。
+>
+> `cargo test --workspace` **1354 passed / 0 failed**、`cargo build --release` **零警告**、
+> `run.ps1 -Verify` 的 **8 项基准硬断言全过**。计划见
+> [research/phase-4/PLAN.md](research/phase-4/PLAN.md)。
+
+### 新增
+
+- **阶段四 0.3 / 0.4：文档对齐 + 7 条文档一致性测试**
+
+  #### 先说清「落后」是什么形状
+
+  `README.md` 的「已实现 vs 未实现」表在阶段三之后仍写着：多主题、`Tab` 插入制表符、
+  Markdown 强调、Markdown 预览 / 大纲 / 折叠、文件树 / 快速打开 / 项目搜索、
+  选区范围内搜索 —— **十条**「❌ 未实现」，而它们**全部**已由阶段三批次 0.2–0.5、
+  2.1/2.2、3、4.1–4.4 交付。同一时期 `--help` 的「本阶段还没有的功能」一节列着
+  多光标、**语法高亮**、**全文搜索与替换**、**Markdown 预览**、**文件树**、实时重载 ——
+  六项里**四项**做完。
+
+  > **为什么 `crates/conformance` 那七条测试没抓到**：它们问的是「主题有几套」
+  > 「基准集合相同吗」，而这里的缺陷问的是「**你有没有说它有几套**」。
+  > 同一类病，不同的形状 —— 而 `docs.rs` 里那条
+  > `the_single_theme_shortfall_is_admitted_everywhere` 反过来**成了帮凶**：
+  > 它要求三份文档都写「主题只有 1 套」，所以阶段三补到 5 套之后，**这条测试在阻止
+  > 文档跟上代码**。它的正确处置是改判据（绑到 `Colours::ALL` 的表长上），不是改文档。
+
+  #### 改了什么
+
+  | 文件 | 改动 |
+  |---|---|
+  | `README.md` | 能力表整张重写（**53 行逐条对着代码核过**，含「批次 x.y」证据）；「能干什么 / 不能干什么」两个清单补全阶段三；快捷键表补上 `Ctrl+B` / `Ctrl+P` / `Ctrl+Shift+F` / `Ctrl+Shift+O` / `Ctrl+Shift+V` / `F6` / `Ctrl+Tab` / `Ctrl+W` / `Tab` / `Alt+R`；文档索引补 `RESULTS-1.3.md` / `RESULTS-2.2.md` / `phase-4/PLAN.md` |
+  | `crates/shell/src/cli.rs` | 「还没有的功能」一节改成**从 `UNIMPLEMENTED_FEATURES` 常量渲染**（不再手写第二份）；键位表补全三节（编辑 / 搜索条 / 标签 / 项目与 Markdown） |
+  | `SPEC.md` | §11 的「阶段二未达标」表里，FR-4.4 主题与 FR-5.1 强调两行**就地标注「阶段三已补」**（原文保留，因为它记录的是阶段二当时差在哪） |
+  | `crates/conformance/tests/docs.rs` | `the_single_theme_shortfall_is_admitted_everywhere` → **`the_five_themes_are_admitted_everywhere`**：判据从「文档必须说只有 1 套」改成「代码 `Colours::ALL` 的表长 == 文档写的套数」 |
+  | `crates/conformance/tests/alignment.rs` | **新文件，7 条测试** |
+
+  #### 新增的 7 条测试（每条都造红验过）
+
+  | 测试 | 它守什么 | 造红实验 |
+  |---|---|---|
+  | `readme_does_not_claim_delivered_features_are_missing` | README 标 ❌/⚠️ 的能力不得是阶段三交付总表里 ✅ 的 | 把「多主题」改回 ❌ → **红** |
+  | `readme_does_not_contradict_itself` | 同一张表里不许「一项两行，一个 ✅ 一个 ❌」 | — |
+  | `help_renders_the_unimplemented_list_from_the_constant` | `--help` 那一节必须由常量渲染（守**根因**，不守结果） | 把 `{unimplemented}` 换回手写文字 → **红** |
+  | `every_help_missing_feature_is_documented_in_readme` | 常量 ⊆ README 的「不能干什么」 | 往常量里加一条 README 没有的 → **红** |
+  | `help_never_lists_a_delivered_feature_as_missing` | 帮助里不得出现已交付的能力 | 往常量里加「语法高亮」 → **红** |
+  | `readme_states_that_phase_three_is_delivered` | 「## 当前状态」必须提到阶段三已交付（它曾只写到阶段二） | — |
+  | `readme_document_index_covers_every_research_report` | `research/phase-*/` 下每份 `RESULTS*.md` / `PLAN.md` 都在 README 索引里 | 删掉一行索引 → 红 |
+
+  #### 三次「测试自己错了」的现场记录
+
+  第一版四条测试红了，其中**三条是测试写错、一条是真文档缺陷** —— 都记在这里，因为
+  它们的形状各不相同：
+
+  1. **参照词拿错了**：测试把 README 的「多主题」拿去交付总表里找，而总表写的是
+     「5 套主题 + 热切换」。同一件事两种措辞 → 测试自己红。修法：判据改成
+     `(README 关键词, 总表关键词, 任务号)` 三元组，并用**任务号 + ✅ 同行**当锚点。
+  2. **子串判据误报**：`HTML / XML 标签名着色` 含「标签」，而「标签」在别处指**标签栏**。
+     修法：从禁用词表里删掉有歧义的「标签」——「一条会误红的断言，和一条永远不红的
+     断言一样坏，它教人去忽略红色」。
+  3. **取数范围错了**：数 `Colours::` 时只数了声明那一行（`pub const ALL: [Colours; 5] = [`），
+     而元素在接下来的 5 行里 → 「声明 5 与列出 0 不一致」。判据对，取数范围错。
+  4. **真缺陷**：`SPEC.md:599` 仍写「FR-4.4 主题：**只有 1 套**」。这一条是文档真的错了，
+     已就地标注修订。
+
+  #### 顺带发现的两条（未修，记入后续批次）
+
+  - **`--json` 的 `t3_us` 字段恒为 0**：`main.rs:1674` 在 `TRACE_INPUT_READY` 打点
+    （`:1837`）**之前**取值。人读报告读的是 `trace`，所以只有 `--json` 的消费者被骗到
+    —— 而没有任何测试消费这个字段。归入批次 0.1。
+  - **`--quickopen-probe` 的固定查询 `f1` 在真实源码树上恒 0 命中**，于是「3 字符出候选
+    < 100 ms」那条验收永远在测 0 命中 —— 与阶段二 `search` 的 `needle` 假断言同一个错误。
+    归入批次 0.2。
+
 
 ### 新增
 

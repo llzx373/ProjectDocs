@@ -273,26 +273,96 @@ fn the_definition_count_matches_what_the_docs_claim() {
     }
 }
 
-/// 主题只有 **1 套** —— 这是 P8 的已知短板（FR-4.4 要 5 套），三份文档都必须明说。
+/// 主题**恰好 5 套**（FR-4.4 前半句）—— 代码里的表长与文档的说法必须同一个数。
+///
+/// # 这条测试的前身，以及它为什么会红
+///
+/// P9 写它时是 `the_single_theme_shortfall_is_admitted_everywhere`：它断言「README /
+/// SPEC / RESULTS 三份文档都必须写明主题**只有 1 套**」，并断言 `theme.rs` 里恰好
+/// 一个 `pub const DARK`。
+///
+/// **阶段三批次 0.4 把 5 套交付了**，于是这条测试开始红 —— 而它红得**对**：
+/// 它守的那条事实变了。此时的正确动作是**改判据**（把「必须承认只有 1 套」换成
+/// 「必须写清有几套，且与代码同数」），而**不是**把 README 改回「只有 1 套」。
+///
+/// > 这正是阶段四 §1.3 那个缺陷的另一半：一条**基于旧事实**的测试会主动阻止
+/// > 文档跟上代码。判据要绑在**代码**上，不要绑在「当时的文档措辞」上。
+///
+/// # 现在的判据（两段）
+///
+/// 1. 代码侧：`Colours::ALL` 的长度 == 5（`[Colours; 5]` 让长度进类型，
+///    改长度会编译失败；这里再对一遍文档说的数）；
+/// 2. 文档侧：README 与 SPEC 都必须写出「5 套」这个数。
 #[test]
-fn the_single_theme_shortfall_is_admitted_everywhere() {
-    let readme = read("README.md");
-    let results = read("research/phase-2/RESULTS.md");
-    let spec = read("SPEC.md");
-    for (name, text) in [
-        ("README.md", &readme),
-        ("research/phase-2/RESULTS.md", &results),
-        ("SPEC.md", &spec),
-    ] {
+fn the_five_themes_are_admitted_everywhere() {
+    // ── 代码侧 ────────────────────────────────────────────────────────────
+    let theme = read("crates/highlight/src/theme.rs");
+    let all_line = theme
+        .lines()
+        .find(|l| l.contains("pub const ALL: [Colours;"))
+        .expect("theme.rs 里必须有 `pub const ALL: [Colours; N]`");
+    let declared: usize = all_line
+        .split_once("[Colours;")
+        .and_then(|(_, rest)| rest.split_once(']'))
+        .map(|(n, _)| n.trim())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("从 `{all_line}` 里读不出表长"));
+    // `ALL` 里的元素个数也必须等于声明长度。
+    //
+    // # 第一版这里错了：`Colours::` 只在**声明那一行**里数
+    //
+    // `pub const ALL: [Colours; 5] = [` 这一行里 `Colours::` 出现 **0** 次
+    // （元素在接下来的 5 行里），于是断言「声明 5 与列出 0 不一致」当场红。
+    // 判据本身没错（它确实要抓「声明与内容不符」），错的是**取数范围**：
+    // 要从 `= [` 之后数到与之配平的 `]`。这一条留在这里，因为它是「判据对、
+    // 取数范围错」的典型，而那种错会以「测试红了但代码是好的」的形式浪费一轮。
+    let listed = {
+        let start = all_line
+            .find("= [")
+            .map(|i| i + 3)
+            .unwrap_or_else(|| panic!("`{all_line}` 里没有 `= [`"));
+        let mut depth = 1i32;
+        let mut count = 0usize;
+        for (i, c) in all_line[start..].char_indices() {
+            match c {
+                '[' => depth += 1,
+                ']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        count += all_line[start..start + i].matches("Colours::").count();
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        // 元素可能跨行（本仓库目前写成一行一元素），所以把 `ALL` 定义之后
+        // 直到 `];` 的整段都纳入计数。
+        if count == 0 {
+            let after = theme
+                .split_once("pub const ALL: [Colours;")
+                .and_then(|(_, rest)| rest.split_once("];"))
+                .map(|(body, _)| body)
+                .expect("`ALL` 的定义必须有闭合的 `];`");
+            after.matches("Colours::").count()
+        } else {
+            count
+        }
+    };
+    assert_eq!(
+        declared, listed,
+        "`ALL` 声明长度 {declared} 与列出的元素 {listed} 不一致"
+    );
+
+    // ── 文档侧 ────────────────────────────────────────────────────────────
+    let want = format!("{declared} 套");
+    for doc in ["README.md", "SPEC.md"] {
+        let d = read(doc);
         assert!(
-            text.contains("1 套") || text.contains("只有 1") || text.contains("只有1"),
-            "{name} 必须如实写明「主题只有 1 套」（FR-4.4 的 5 套未达）"
+            d.contains(&want),
+            "{doc} 必须写明「{want}」（FR-4.4 前半句；代码里 `Colours::ALL` 就是 {declared} 套）"
         );
     }
-    // 而代码侧确实只有一个主题常量。
-    let theme = read("crates/highlight/src/theme.rs");
-    let themes = theme.matches("pub const DARK").count();
-    assert_eq!(themes, 1, "theme.rs 里应当恰好有 1 个 `pub const DARK`");
 }
 
 /// 正则搜索**未实现**，且三份文档都把它列在「不能干什么」里。

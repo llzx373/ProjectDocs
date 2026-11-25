@@ -11,6 +11,40 @@
 //!    当时被写成 5 行模板，现在缩成一行并标「未实现」。
 //! 2. 新增 [`EXIT_*`] 常量与 [`usage_error`] / [`unsupported`]：错误信息的措辞
 //!    与退出码在同一个文件里，读者不必跨三个文件拼出「这句话对应几号退出码」。
+//!
+//! # 阶段四 0.4：`--help` 与 README 对账
+//!
+//! 阶段三交付后，这一份帮助里「还没有的功能」一节仍在列**语法高亮、全文搜索与替换、
+//! Markdown 预览、文件树** 四项 —— 它们在阶段二 P7/P8 与阶段三批次 4.3 / 2.1
+//! **都已经做完了**。那是「改了摘要、忘了正文」的同一个病，而这里是用户**唯一**
+//! 会读到的那份清单。
+//!
+//! 所以现在有两道东西守着它：
+//!
+//! | 守它的东西 | 它防的是 |
+//! |---|---|
+//! | [`UNIMPLEMENTED_FEATURES`]（本文件，一个 `const` 数组） | 帮助文本与判据**各自手写**会分叉 —— 现在两边读同一份 |
+//! | `crates/conformance/tests/alignment.rs` 的 `every_help_missing_feature_is_documented_in_readme` | 这份列表与 README 的「不能干什么」清单不一致 |
+//! | 同文件的 `help_never_lists_a_delivered_feature_as_missing` | 列表里混进了**已经做完**的能力（这正是阶段四修掉的那个缺陷） |
+
+/// `--help` 里「还没有的功能」那一节的项目清单（**唯一**事实来源）。
+///
+/// 帮助文本的措辞由它渲染，`crates/conformance` 拿它与 README 对拍。
+/// 往这里加一条之前先问：README 的能力表里它是不是也标着 ❌ / ⚠️？
+/// 两边必须同时改 —— 这正是阶段四 0.4 要修的缺陷的形状。
+pub const UNIMPLEMENTED_FEATURES: &[&str] = &[
+    "多光标 / 列选择",
+    "自动换行",
+    "实时重载",
+    "IME 合成串渲染",
+    "正则搜索",
+    "另存为换编码 / 换行符",
+    "落盘模式",
+    "主题导入标准格式",
+    "预览 ↔ 正文双向同步",
+    "HTML / XML 标签名着色",
+    "17 个变体回落纯文本",
+];
 
 /// 版本号来自编译期环境变量，与 `[workspace.package] version` 同源。
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -35,6 +69,17 @@ pub const EXIT_NO_WINDOW: u8 = 4;
 /// **纪律**：这里写的每一条都必须是现在**真的能做**的。未实现的功能单列一节，
 /// 并写明它返回什么退出码 —— 一份「写着支持、跑起来是 3」的帮助比没有帮助更坏。
 pub fn print_help() {
+    // 「还没有的功能」那一节**从常量渲染**，而不是手写第二份。
+    //
+    // # 为什么值得为一行格式串写这么多代码
+    //
+    // 因为手工维护两份清单已经失败过一次：阶段三交付后，帮助里仍列着语法高亮、
+    // 全文搜索、Markdown 预览、文件树四项（都做完了）。一行一个，排版跟着常量走
+    // —— 加一条只改一处，conformance 测试才可能把它钉住。
+    let unimplemented = UNIMPLEMENTED_FEATURES
+        .iter()
+        .map(|f| format!("  · {f}\n"))
+        .collect::<String>();
     print!(
         "\
 ProjectDocs editor {VERSION} — 启动极快、打开时间与文件大小无关的文本编辑器
@@ -76,13 +121,13 @@ ProjectDocs editor {VERSION} — 启动极快、打开时间与文件大小无�
 
 未实现（刻意做成一节，避免误以为能用）：
   --diff <a> <b>         并排对比两个文件
-                         差异对比属于阶段三；本阶段只解析参数并以退出码 3 退出，
-                         不会打开任何窗口。（只给一个文件时是参数错误，退出 2。）
+                         只解析参数并以退出码 3 退出，不会打开任何窗口。
+                         （只给一个文件时是参数错误，退出 2。）
 
-本阶段还没有的功能（不是命令行选项，属于阶段三）：
-  多光标、语法高亮、全文搜索与替换、Markdown 预览、文件树、实时重载、
-  落盘模式（超出内存阈值时的临时文件）。
-  「换成 / 换行符」在另存为里还没有（FR-2.8 只做到了「另存到新路径」）。
+还没有的功能（不是命令行选项；清单来自 `UNIMPLEMENTED_FEATURES`，
+由 conformance 测试与 README 对拍）：
+{unimplemented}
+  （逐行的「已实现 vs 未实现」见 README 的那张表。）
 
 输出：
   人读模式（默认）—— 打开报告与 --startuptime 都写 stderr，stdout 保持干净，
@@ -108,6 +153,7 @@ ProjectDocs editor {VERSION} — 启动极快、打开时间与文件大小无�
   ↑ ↓ PageUp PageDown Home End      移动光标（带 Shift 扩选）
   Ctrl+Home / Ctrl+End              跳到文件开头 / 末尾
   Ctrl+↑ / Ctrl+↓                   视口上翻 / 下翻一屏
+  Tab / Shift+Tab                   插入缩进 / 反缩进（按语言用 Tab 还是空格）
   Ctrl+G                            跳转到行（输入行号后回车；Esc 取消）
   Ctrl+S                            保存
   Ctrl+Shift+S                      另存为（弹系统对话框）
@@ -117,12 +163,29 @@ ProjectDocs editor {VERSION} — 启动极快、打开时间与文件大小无�
   鼠标单击 / 双击 / 三击 / 拖动      定位 / 选词 / 选行 / 扩选
   鼠标滚轮                           每格 3 行
 
+键位（搜索条，Ctrl+F / Ctrl+H）：
+  Enter / F3                        下一处（Shift 加上则上一处）
+  Alt+C / Alt+W                     大小写敏感 / 全词
+  Alt+R                             仅在选区里搜（选区失效时降级成全文档并说明）
+  Tab                               （替换条）在「查找」/「替换为」之间切换
+  Ctrl+Enter / Alt+Enter            替换当前 / 全部替换
+  Esc                               搜索还在跑时先取消，再按一次才关闭
+
 键位（标签，批次 1.2）：
   单击标签                          切到那个标签
   Ctrl+Tab / Ctrl+Shift+Tab         循环到下一个 / 上一个标签
   Ctrl+W                            关闭当前标签（有未保存改动时先问）
                                     最后一个标签关不掉 —— 关窗口用 Alt+F4 / ×
   标签上的 ●                        这个文件有未保存的改动
+
+键位（项目与 Markdown，批次 1.2 – 4.4）：
+  Ctrl+B                            文件树侧栏开 / 关（懒加载，启动不读目录）
+  Ctrl+P                            快速打开：模糊匹配 + 文件:行 / @符号 / #文本
+  Ctrl+Shift+F                      项目搜索（遵守 .gitignore；与树、大纲三选一）
+  Ctrl+Shift+O                      Markdown 大纲侧栏
+  Ctrl+Shift+V                      Markdown 自绘预览开 / 关（跟随正文滚动，单向）
+  F6                                循环切换主题（dark / light / solarized-dark /
+                                    high-contrast / monokai；PDC_THEME 设启动默认）
 
 关窗：
   有未保存改动时会弹出确认面板（正文区顶部）：
