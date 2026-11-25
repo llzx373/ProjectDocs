@@ -5318,6 +5318,16 @@ pub fn run_window(
         // `offset_of_line` 回退到「按 I/O 数行」，把整个文件扫一遍再回答一个它本来就
         // 已经知道的答案（1 GiB 实测 **1,056,855 µs**）。见
         // `start_of_view_top` 与 `research/phase-4/T3-INVESTIGATION.md`。
+        // `start_of_view_top` 的文档解释了为什么这里可以不要那次查询：
+        // `open_file_indexed` 刚建好的 `view` 的顶行**就是第 0 行**。下面这条
+        // `debug_assert!` 是那条论证的运行时版本 —— 只在测试/调试构建里求值
+        // （`--release` 的验收构建里一次都不算，所以 `-Verify` 量到的 T3 里没有它）。
+        // 它红了就说明论证已经不成立，**该回来重新论证**，而不是把断言删掉。
+        debug_assert_eq!(
+            opened.view.top_line(),
+            0,
+            "打开路径上视口顶行必须是 0（见 start_of_view_top 的文档）"
+        );
         let start = start_of_view_top(&mut opened);
         // **0.2**：缩进策略在这里定下（按识别出的语言 + 环境变量覆盖），整场会话不变。
         // 语言取的是与高亮**同一个**来源（`conformance.lang`）—— 两处各调一次
@@ -5585,6 +5595,16 @@ pub fn open_into_window(
 /// （`apply_scroll` 只写 `AppState::viewport` 与缓冲自己的 `view`，**不碰**光标）。
 /// 所以「起点 = 0」与「用户从第 N 行开始看」并不矛盾：N 是后来才滚过去的。
 ///
+/// `--goto-end` 是这里面唯一「可能想要非 0 起点」的那一个，它走的是
+/// `jump_to_end`：从文件尾反向读 ≤ 64 KiB 找最后几行（`core::last_lines`），
+/// **同样不碰光标**。所以它也不推翻这条前提。
+///
+/// # `open_into_window`（切标签 / 开额外文件）那条路径上同样恒为 0
+///
+/// 它调的是同一个 `open_file_indexed`，`opened.view` 是刚建好的那一份（上面
+/// 1–4 条逐条适用）；「已开着就切过去」那一支**不建** `Editing`（`activate_document`
+/// 走的是 `rebuild_after_switch`，那里只重装 `AppState`，不碰任何缓冲的编辑器）。
+///
 /// # 所以这里做了什么
 ///
 /// 只看 `top_line`：为 0（打开路径的**唯一**情形）就直接给 0，一次字节都不读；
@@ -5592,23 +5612,21 @@ pub fn open_into_window(
 /// 有人让打开路径也从别处开始排版（例如「恢复上次的滚动位置」），它会**继续正确**，
 /// 只是又变慢；而 `top_line == 0` 那一条是结构性的前提，不是巧合。
 ///
-/// 那个 `debug_assert!` 就是这条前提的运行时版本：打开路径上 `top_line` 必须为 0。
-/// 它只在测试/调试构建里生效（`--release` 的验收构建里一次都不求值），
-/// 所以 `-Verify` 量到的 T3 里没有它。它红了就说明上面这段论证已经不成立，
-/// 那时**该做的是回来重新论证**，而不是把断言删掉。
+/// # 那个 `debug_assert!` 为什么不在本函数里
+///
+/// 它断言的是**打开路径**上的前提（`top_line == 0`），而本函数也是「视口真的
+/// 不在第 0 行」时的回退入口 —— 断言放这里就会把「回退分支**能用**」这件事
+/// 一起禁掉（`start_of_view_top_falls_back_when_the_view_top_is_not_zero`
+/// 当场变红）。所以断言放在 `run_window` 的调用点：那条路径的 `view` 是
+/// `open_file_indexed` 刚建好的，`top_line` 必须为 0；它红了就说明上面这段
+/// 论证已经不成立，那时**该做的是回来重新论证**，而不是把断言删掉。
 fn start_of_view_top(opened: &mut OpenResult) -> u64 {
     let top = opened.view.top_line();
-    debug_assert_eq!(
-        top, 0,
-        "打开路径上视口顶行必须是 0（见 start_of_view_top 的文档）；\
-         它变成 {top} 意味着打开路径多了别处的排版，需要重新论证起点"
-    );
     if top == 0 {
         return 0;
     }
     let doc = opened.doc.as_mut().expect("调用方已经判过 doc.is_some()");
-    // 走到这里说明上面那条前提不成立：宁可慢，也不能给出一个错的起点。
-    // （顺带让第 0 行在片段行数未知时先把行数数出来 —— 与 `total_lines` 的作者口径一致。）
+    // 走到这里说明视口不在第 0 行：宁可慢，也不能给出一个错的起点。
     doc.offset_of_line(top).unwrap_or(0)
 }
 
@@ -12033,6 +12051,221 @@ mod tests {
         });
 
         drop(gate);
+    }
+
+    // ── 阶段四 §3：T3 的根因（`Editing` 的起点不该是一次全文件行扫描）──────────
+    //
+    // 三条测试，各自钉住这件事的一面：
+    //
+    // | 测试 | 钉什么 | 它怎么才会红 |
+    // |---|---|---|
+    // | `editing_start_equals_offset_of_line_zero_on_every_shape` | **等价性**：改完之后起点逐字节不变 | 把 `start_of_view_top` 改成 `return 0` 之外任何东西（或让它读 `head`/`caret` 而不是 `top_line`）|
+    // | `the_open_path_never_scans_the_file_for_line_numbers` | **性能**：打开路径一次行扫描都没做 | 把 `start_of_view_top` 改回 `doc.offset_of_line(view.top_line())`（无条件）→ 计数器从 0 变成整个文件 |
+    // | `start_of_view_top_falls_back_when_the_view_top_is_not_zero` | **通用性**：非 0 时回退查询 | 删掉 `if top == 0` 的 `else` 分支（无条件返回 0）→ 断言红 |
+    //
+    // 第二条用的是 `crates/core` 里**现成**的计数器
+    // （`Document::line_query_reads()`，`line_of_offset` / `offset_of_line` 的
+    // 每一次字节读取都会加进去），不是为这条测试新造的全局计数 —— 它是 P3/P4a
+    // 就有的诊断读数，`document.rs` 里那几条「不读全文」的断言用的是同一个。
+
+    /// 三种真实形状的文件：空 / 单行无尾换行 / 多行有尾换行 / 多行无尾换行。
+    ///
+    /// 名字里带 `t3start` 以便与 `.pdc-tmp/shell/app/` 下别的测试文件区分。
+    fn t3_start_shapes() -> [(&'static str, &'static [u8]); 4] {
+        [
+            ("t3start-empty", b""),
+            ("t3start-one-line", b"only one line, no trailing newline"),
+            ("t3start-multi-lf", b"alpha\nbeta\ngamma\n"),
+            ("t3start-multi-no-eol", b"alpha\nbeta\ngamma"),
+        ]
+    }
+
+    /// **等价型（最重要的一条）**：改完之后 `Editing` 拿到的起点与「用
+    /// `offset_of_line(0)` 算出来的值」**逐字节相同**。
+    ///
+    /// # 它怎么才会红
+    ///
+    /// 它是**对照**断言：右边（`want`）是修复前那一行代码的**同一个调用**，
+    /// 左边是被测的 `start_of_view_top`。所以只要被测函数与「文档实际第 0 行的
+    /// 行首偏移」有任何偏差 —— 返回 `doc.len()`、返回光标 `head`、返回
+    /// `top_line + 1`、或者在空文档上 panic —— 都会红。
+    ///
+    /// # 为什么右边保留那个「慢」的调用
+    ///
+    /// 因为要防的正是「把某个真的需要偏移量的路径改坏」。用一个更快的近似去当
+    /// 基准，等于把同一个错误抄两遍。这四个文件都只有几十字节，慢路径在这里
+    /// 是微秒级 —— 这一条测试的**代价**与它防的**风险**不成比例地便宜。
+    #[test]
+    fn editing_start_equals_offset_of_line_zero_on_every_shape() {
+        for (name, bytes) in t3_start_shapes() {
+            let file = projectdocs_testutil::TempPath::with_ext("shell/app", name, ".txt", bytes);
+            let mut trace = StartupTrace::new(std::time::Instant::now());
+            // `index_enabled = false`：这条测试问的是**片段树**的答案，
+            // 不让侧车/后台索引有任何机会参与（那会让「等价」变成两个变量的比较）。
+            let mut opened = open_file_indexed(file.str(), false, 10, false, None, &mut trace);
+            assert!(opened.error.is_none(), "{name}: {:?}", opened.error);
+
+            // 左边：生产路径上 `Editor::new` 真正会拿到的那个数。
+            let got = start_of_view_top(&mut opened);
+
+            // 右边：修复前那一行的**原样**（`offset_of_line(view.top_line())`，
+            // `.unwrap_or(0)` 处理空文档）。
+            let want = {
+                let doc = opened.doc.as_mut().expect("刚判过");
+                doc.offset_of_line(opened.view.top_line()).unwrap_or(0)
+            };
+            assert_eq!(got, want, "{name}: 起点必须与 offset_of_line(0) 逐字节相同");
+
+            // 再钉一次「这个数确实就是第 0 行的行首」：任何非空文档都是 0。
+            // 空文档两边都靠 `.unwrap_or(0)` 得到 0，也一并钉住。
+            assert_eq!(got, 0, "{name}: 打开时视口顶行是第 0 行，起点必须是 0");
+
+            // 顺带证明「`Editor::new` 真的就是用这个数」—— 否则上面两条只测了
+            // 一个没人用的函数。`Editor::new` 把它交给 `Caret::at`，读回来必须相同。
+            let ed = crate::editor::Editor::new(got, b"\n", false);
+            assert_eq!(ed.offset(), got, "{name}: Editor::new 的 start 就是光标起点");
+        }
+    }
+
+    /// **性能型**：打开路径上**一次行扫描都没有**。
+    ///
+    /// # 它怎么才会红（实测过，见下面的数字）
+    ///
+    /// 把 `start_of_view_root`… 也就是把 `start_of_view_top` 的 `if top == 0`
+    /// 那一支删掉、回到无条件 `doc.offset_of_line(opened.view.top_line())`：
+    /// `line_query_reads()` 的增量就从 **0** 变成**整个文件**（1 GiB 上是
+    /// 1,073,741,824）。那不是「大约多少」，是「一字节不差地读完了整份文档」。
+    ///
+    /// # 为什么用计数器而不是时间
+    ///
+    /// 时间判据（「这一步 < 1 ms」）在慢机器上会假红、在快机器上会假绿，而且
+    /// CI 上跑一次 1 GiB 的启动要 1 秒以上 —— 一条单元测试不该付那个代价。
+    /// 计数器是**因果**的：`offset_of_line` 的慢，来源就是它读的字节数；
+    /// 读 0 字节 ⇒ 不可能有那 1 秒。这个计数器是 `crates/core` 早就有的
+    /// （`line_query_reads`，P3/P4a 的「不读全文」断言用的同一个），
+    /// 所以这条测试**没有**为它引入任何新状态。
+    ///
+    /// # 为什么用 4 MiB 而不是 1 GiB
+    ///
+    /// 缺陷的形状与文件大小无关：`offset_of_line` 在行数未知时读的就是整份文档。
+    /// 4 MiB 足够让「读全文」与「读 0 字节」区分得开（4,194,304 vs 0），
+    /// 而它建文件 + 打开的代价是毫秒级 —— 跑一次 `cargo test` 不该被一条
+    /// 回归测试拖几秒。1 GiB 的那次测量属于 `-Verify`（真启动一次窗口）。
+    #[test]
+    fn the_open_path_never_scans_the_file_for_line_numbers() {
+        let big = vec![b'a'; 4 * 1024 * 1024];
+        let file = projectdocs_testutil::TempPath::with_ext("shell/app", "t3start-scan", ".bin", &big);
+        let mut trace = StartupTrace::new(std::time::Instant::now());
+        let mut opened = open_file_indexed(file.str(), false, 10, false, None, &mut trace);
+        assert!(opened.error.is_none(), "{:?}", opened.error);
+
+        // 前置条件：打开**不**数行（SPEC §6.1「打开不读内容」）。这条若红了，
+        // 说明有人把全文扫描挪到了打开路径上 —— 那是另一个缺陷，不是这条测试的。
+        assert!(
+            !opened.doc.as_ref().unwrap().tree_lines_known(),
+            "打开后片段树的行数必须是未知的（否则这条测试测不到慢路）"
+        );
+        let before = opened.doc.as_ref().unwrap().line_query_reads();
+        let start = start_of_view_top(&mut opened);
+        let reads = opened.doc.as_ref().unwrap().line_query_reads() - before;
+
+        assert_eq!(start, 0, "视口顶行是第 0 行");
+        // # 为什么判据是「远小于文件」而**不是**「恰好 0」
+        //
+        // 这条测试要证明的是「没有全文件级的行扫描」，不是「一次 `line_of_bytes`
+        // 都没发生」。两者在今天等价（实测增量就是 0），但前者是**缺陷的形状**，
+        // 后者绑死了一个实现细节。实测过的两种红：
+        //
+        // | 代码 | 增量 | 判定 |
+        // |---|---|---|
+        // | 修复后 | **0** | 绿 |
+        // | 改回 `offset_of_line(top_line)` | **4,194,304**（= 文件字节数） | 红 |
+        //
+        // 两个数差四个数量级，没有中间地带 —— 所以「< 文件大小」这个判据既不会
+        // 漏掉真缺陷，也不会因为将来某次打开路径多读了几个诊断字节而假红。
+        // 这正是本项目「判据要盯住缺陷的形状、不要盯住一个魔数」那条纪律
+        // （同族：`line_query_reads_at_most_one_piece_per_call` 用的是同一个
+        // 「量级」而不是「精确值」的写法）。
+        assert!(
+            reads < big.len() as u64,
+            "打开路径上算 `Editing` 的起点不该读整个文件 —— 实测读了 {reads} B（文件 {} B）。\
+             读全文就说明又回到了 `offset_of_line(top_line)` 那条路（1 GiB ≈ 1 秒）",
+            big.len()
+        );
+    }
+
+    /// **通用性**：视口顶行不为 0 时，起点必须回退到真的查询。
+    ///
+    /// # 它怎么才会红
+    ///
+    /// 把 `start_of_view_top` 改成无条件 `return 0` → 这里期望的
+    /// `offset_of_line(2)` 变成 0，断言红。那条「无条件 0」的写法今天在生产路径上
+    /// 恰好也给出正确答案，所以**没有这条测试的话，那个过度收紧的改法会悄悄通过**
+    /// —— 而它在「恢复上次滚动位置再打开」这类将来的路径上就是错的。
+    ///
+    /// # 它同时钉住回退分支真的能用
+    ///
+    /// `TextView::load_window` 是生产代码（`rebuild_viewport` 用的就是它），
+    /// 用它把 `top_line` 搬到 2 不需要任何只活在测试里的接口。然后把片段行数
+    /// **显式数出来**（`total_lines()`）—— 与 §2 说的「保留查询就要让它走快路」
+    /// 同一条口径：数过之后 `offset_of_line` 不再扫全文。
+    #[test]
+    fn start_of_view_top_falls_back_when_the_view_top_is_not_zero() {
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "t3start-scrolled",
+            ".txt",
+            b"line0\nline1\nline2\nline3\n",
+        );
+        let mut trace = StartupTrace::new(std::time::Instant::now());
+        let mut opened = open_file_indexed(file.str(), false, 10, false, None, &mut trace);
+        assert!(opened.error.is_none(), "{:?}", opened.error);
+        assert_eq!(opened.view.top_line(), 0, "打开时是第 0 行");
+
+        // 把视口搬到第 2 行（`line2` 从偏移 12 开始）。
+        {
+            // `TextView::load_window` 是**生产**接口：`rebuild_viewport`（`refollow`
+            // 与「切标签之后重排一屏」都走它）用的就是这一个。参数顺序是
+            // 「偏移、行号」—— 弄反过一次，那条注释还在 `stamp_state` 旁边。
+            let doc = opened.doc.as_mut().unwrap();
+            opened
+                .view
+                .load_window(doc, 12, 2, 10, LAYOUT_MAX_COLUMNS, 0)
+                .expect("4 行文档的第 2 行偏移 12 一定读得出来");
+        }
+        assert_eq!(opened.view.top_line(), 2, "视口顶行现在是第 2 行");
+
+        // §2 那一半：让「片段行数已知」，于是回退分支不会退化成全文扫描。
+        //
+        // 这里断言的是**顺序**，不是某个魔数：`total_lines()` 返回精确值 ⇒
+        // `tree_lines_known()` 为真（`total_lines` 内部会 `mark_lines` 回填每一片）。
+        // 不钉读量：那几个字节的来路（mmap 读 vs 修改缓冲）不该被一条
+        // 「起点等价」的测试绑住。
+        let (total, exact) = opened.doc.as_mut().unwrap().total_lines();
+        assert_eq!((total, exact), (4, true), "4 行且数得精确");
+        assert!(
+            opened.doc.as_ref().unwrap().tree_lines_known(),
+            "数过之后片段行数必须已知 —— 否则下面那条「读 0 字节」会假绿"
+        );
+
+        let before = opened.doc.as_ref().unwrap().line_query_reads();
+        let start = start_of_view_top(&mut opened);
+        let reads = opened.doc.as_ref().unwrap().line_query_reads() - before;
+        assert_eq!(start, 12, "第 2 行的行首在偏移 12（`line0\\n` + `line1\\n`）");
+        // **读量上界，不是 0**：`PieceTree::offset_of_line` 在行数已知之后仍然
+        // 逐片读一遍字节（它按字节游标推进 —— 见那里的注释：旧实现「每片起点都是
+        // 行首」那个前提在编辑之后不成立，所以必须真的看字节）。所以这里的成本是
+        // **整份文档**，与 §1 的缺陷**同一个量级**。
+        //
+        // 这正是「快路必须在调用点、而不是在 `offset_of_line` 里」的直接证据：
+        // 数过行数省不掉 `offset_of_line` 的扫描，只能靠**不调用它**来省。
+        // 这条分支今天在生产路径上走不到（视口顶行恒为 0），所以它是一个**正确但慢**
+        // 的保险；这条断言把「它慢在哪」写在纸面上 —— 谁将来真的需要它，得先
+        // 接上索引（`LineIndex::offset_of_line`，带 L1/L2 锚点），而不是直接调树。
+        assert!(
+            reads <= 28,
+            "回退分支的读量上界是整份文档（28 B）—— 实测 {reads} B"
+        );
     }
 
     // ── 批次 2.3：链式查询的**接线**测试 ─────────────────────────────────
