@@ -39,6 +39,32 @@ impl StartupTrace {
         self.marks.push((name, Instant::now()));
     }
 
+    /// 起点的时刻（= `proc_start`）。没有标记时取 `Instant::now()`。
+    ///
+    /// 给「复刻一份 trace 到某个中间状态」的测试用：`StartupTrace::new(start)`
+    /// 之后逐条 `mark_at` 就能得到一份与原件**逐标记相同**的副本。
+    pub fn start(&self) -> Instant {
+        self.marks
+            .first()
+            .map(|(_, at)| *at)
+            .unwrap_or_else(Instant::now)
+    }
+
+    /// 以**指定的时刻**打一个标记（而不是 `Instant::now()`）。
+    ///
+    /// 只用于测试：把一份已有 trace 的前缀复制到新记录器里，从而在不依赖
+    /// 真实窗口的情况下复现 `main` 里「先打点、后取值」的顺序。生产路径一律
+    /// 用 [`StartupTrace::mark`]。
+    #[inline]
+    pub fn mark_at(&mut self, name: &'static str, at: Instant) {
+        self.marks.push((name, at));
+    }
+
+    /// 全部标记（按打点顺序），每项是 `(name, at)`。
+    pub fn marks(&self) -> impl Iterator<Item = (&'static str, Instant)> + '_ {
+        self.marks.iter().copied()
+    }
+
     /// 至今为止的标记数（含 `proc_start`）。
     pub fn len(&self) -> usize {
         self.marks.len()

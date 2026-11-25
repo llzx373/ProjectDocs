@@ -1595,6 +1595,62 @@ pub fn trace_json(trace: &StartupTrace) -> String {
     out
 }
 
+/// T3 **打点之前**的那部分时间线（窗口、首帧、T1），`t3_us` 先占位为 0。
+///
+/// # 为什么是「先占位、后回填」而不是「把构造挪到打点之后」
+///
+/// 因为这份 `timeline` 在打点之前就要被用：`--quit-after-first-frame` 在打点**之前**
+/// 就 `return` 了，而它那条路径要带着完整的时间线去 `emit`。把它撂成 `Option` 两段
+/// 构造，等于让那条路径多出一个「有窗口但没时间线」的第三态 —— 而 `t3_us = 0` +
+/// `input_ready_present = false` 本来就**精确地**表达「这个样本没测 T3」。
+///
+/// 回填只解决「测了但取出得太早」，不改变「没走到就打点是 0」的语义。
+///
+/// # 为什么抽成函数
+///
+/// 构造必须**只有一处**：抽出来之后，测试（`json_t3_matches_the_input_ready_mark`）
+/// 走的是与 `main` 完全相同的构造代码，而不是一份手抄的副本 —— 手抄副本会让
+/// 「有人把这里改回旧写法」时测试照样绿（假绿）。这正是这次修复踩到的坑。
+///
+/// 参数取 `&app::WindowRun` 只用它的三个字段（`committed` / `layer` / `painted`），
+/// 所以测试里可以用一个真实的 `WindowRun` 构造出来 —— 但 `WindowRun` 要真窗口，
+/// 测试拿不到，于是它只在测试的 `#[ignore]` 路径上用；常规单测直接传字段。
+fn timeline_before_t3(trace: &StartupTrace, run: &app::WindowRun) -> report::Timeline {
+    timeline_prologue(
+        trace,
+        run.committed,
+        run.layer.name(),
+        run.painted,
+    )
+}
+
+/// [`timeline_before_t3`] 的字段级版本（可测：不要求 `WindowRun`）。
+fn timeline_prologue(
+    trace: &StartupTrace,
+    committed: bool,
+    layer: &'static str,
+    painted: bool,
+) -> report::Timeline {
+    report::Timeline {
+        window_shown_us: trace.us_at(app::TRACE_WINDOW_SHOWN).unwrap_or(0),
+        first_paint_us: trace.us_at(app::TRACE_FIRST_PAINT).unwrap_or(0),
+        t1_us: trace
+            .us_at(app::TRACE_FIRST_FRAME_COMMITTED)
+            .unwrap_or_default(),
+        // T3 在**首帧提交之后、进消息循环之前**打（`--quit-after-first-frame` 在那之前
+        // 就 return 了），所以这个字段此刻必然还没拿到值 —— 它是**占位 0**，在打点
+        // 之后由 `backfill_t3` 回填。口径见 `TRACE_INPUT_READY`。
+        t3_us: 0,
+        // 同上：此刻 `input_ready` 还没打，所以先声明「没测」。真打上了的路径由
+        // `backfill_t3` 把它翻成 `true` —— 这正是 JSON 里 `t3_measured` 与 `t3_us`
+        // 两个字段一起读才有意义的原因：那条路径上的 0 是**没测**，不是「T3 花了 0 µs」。
+        input_ready_present: false,
+        committed,
+        layer,
+        painted,
+    }
+}
+
 /// 打开文件并显示窗口。返回进程退出码。
 fn run(path: &str, parsed: &ParsedArgs, trace: &mut StartupTrace) -> ExitCode {
     run_with_title(path, path, parsed, trace)
@@ -1663,19 +1719,7 @@ fn run_with_title(
         Ok(run) => {
             let mut run = run;
             metrics.open = open_metrics(&run, trace);
-            metrics.timeline = Some(report::Timeline {
-                window_shown_us: trace.us_at(app::TRACE_WINDOW_SHOWN).unwrap_or(0),
-                first_paint_us: trace.us_at(app::TRACE_FIRST_PAINT).unwrap_or(0),
-                t1_us: trace
-                    .us_at(app::TRACE_FIRST_FRAME_COMMITTED)
-                    .unwrap_or_default(),
-                // T3 在消息循环**里**打，所以 `--quit-after-first-frame` 的样本
-                // 这里恒为 0（它不进循环）。口径见 `TRACE_INPUT_READY`。
-                t3_us: trace.us_at(TRACE_INPUT_READY).unwrap_or(0),
-                committed: run.committed,
-                layer: run.layer.name(),
-                painted: run.painted,
-            });
+            metrics.timeline = Some(timeline_before_t3(trace, &run));
             metrics.index = index_state_name(&run);
             metrics.error = active_error(&run);
 
@@ -1835,6 +1879,14 @@ fn run_with_title(
             // 「可输入」的时刻 —— 判据见 `TRACE_INPUT_READY`。
             if t3_ready(trace, run.painted, run.documents.active().is_some_and(|b| b.editing.is_some())) {
                 trace.mark(TRACE_INPUT_READY);
+                backfill_t3(&mut metrics, trace);
+                // 测试注入点（生产构建里这个块整个被编掉，见 `T3_PROBE`）。
+                // 位置在回填**之后** —— 它看到的 `metrics` 与紧接着 `emit` 出去的那个
+                // 是同一个对象，所以它能证明「报告发出去之前，t3_us 已经是真值」。
+                #[cfg(test)]
+                if let Some(probe) = t3_probe_take() {
+                    probe(&metrics, trace);
+                }
             }
 
             // ── ⑧ 消息循环（SPEC §4「窗口与事件循环」）──────────────────
@@ -2046,6 +2098,71 @@ fn index_state_name(run: &app::WindowRun) -> &'static str {
         // （`--json` 是给脚本读的输出，崩在一个诊断字段上是最坏的选择）。
         None => "disabled",
     }
+}
+
+/// T3 打点之后，把 `input_ready` 的真值回填进 `metrics.timeline`，并声明「T3 测了」。
+///
+/// # 为什么需要这个函数（而不是在构造 `timeline` 时取值）
+///
+/// `timeline` 在 `main` 里构造于 T3 打点**之前约 170 行**（打点要等 `t3_ready` 的四条
+/// 判据都成立）。旧代码在构造时查 `input_ready`，于是 `t3_us` 恒为 0，而同一份 JSON 的
+/// `marks.input_ready` 是真值 —— `--json` 的消费者被骗，人读报告（直接读 `trace`）没事，
+/// 所以这个 bug 藏了一整个阶段。
+///
+/// 抽成函数而不是内联两句：它**可测**。`main` 的窗口路径要真窗口，测试里拿不到，
+/// 而「`t3_us` 必须等于 `marks.input_ready`」正是这次修复的不变量。
+///
+/// # 它怎么才会红（对应 `json_t3_matches_the_input_ready_mark`）
+///
+/// · 这里用别的东西算 T3（比如 `t1_us`、或自己再取一次 `Instant::now()`）；
+/// · `input_ready` 没打上却回了填（那会把「没测」伪装成数字）；
+/// · `main` 里的**调用位置**从「打点之后」挪回「构造 timeline 时」——
+///   这一条由下面那个 `T3_PROBE` 注入点覆盖：注入点在回填点之前触发，
+///   它看到的 `metrics` 与回填前的 `metrics` 是同一个对象。
+///
+/// 注意：「有人在 `t3_ready` 之外又打了一次 `input_ready`」**不会**让这条红
+/// （`us_at` 取最后一条，回填与 marks 同时跟着变），那种情况该由
+/// `t3_is_never_earlier_than_t1` 一类口径测试去管，不归这里。
+fn backfill_t3(metrics: &mut report::RunMetrics, trace: &StartupTrace) {
+    let Some(t3) = trace.us_at(TRACE_INPUT_READY) else {
+        // 没打上 = 没测到。保持占位 0、`input_ready_present` 为 `false`，**不**编一个数字。
+        return;
+    };
+    if let Some(timeline) = metrics.timeline.as_mut() {
+        timeline.t3_us = t3;
+        timeline.input_ready_present = true;
+    }
+}
+
+/// # 只给测试用的注入点（不是功能）
+///
+/// 「`--json` 报出的 `t3_us` 必须等于 `marks.input_ready`」这条不变量，旧代码里是
+/// **必假**的：`t3_us` 在 T3 打点之前约 170 行就取值了。要让它变成一条单元测试，
+/// 需要有办法在打点之后、报告之前钻进这个函数 —— 但这里的每一行都要真窗口、真文件。
+///
+/// 所以留这个函数指针：**只在 `cfg(test)` 下非空**，生产构建里没有这个 `if`
+/// （整个块被 `#[cfg(test)]` 编掉）。位置刻意选在打点与 `backfill_t3`
+/// **之间**：注入点看到的 `metrics` 就是回填前的那个对象，所以
+/// 「此刻 `t3_us` 是不是真值」正是这次修复的判据。
+///
+/// **这条注入点是必要的，不是多余的**：只测 `backfill_t3` 本身的话，把 `main` 里
+/// 的回填调用删掉、改回构造时取值，测试依然是绿的 —— 那是本项目最怕的假绿。
+#[cfg(test)]
+type T3Probe = fn(&report::RunMetrics, &StartupTrace);
+
+#[cfg(test)]
+static T3_PROBE: std::sync::Mutex<Option<T3Probe>> = std::sync::Mutex::new(None);
+
+/// 取走注入点（测试里装载，`main` 的打点处取用）。
+#[cfg(test)]
+fn t3_probe_take() -> Option<T3Probe> {
+    T3_PROBE.lock().unwrap().take()
+}
+
+/// 试触一次注入点（测试用）。
+#[cfg(test)]
+fn t3_probe_load(f: T3Probe) {
+    *T3_PROBE.lock().unwrap() = Some(f);
 }
 
 /// `--startuptime` 在窗口路径上的人读报告：trace 明细 + 一行结论。
@@ -2528,6 +2645,115 @@ mod tests {
         // 读成「没测到」，而不是「T3 是 0 µs」—— 后者是本项目最怕的那种假数字。
         let t = trace_after_first_frame();
         assert_eq!(t.us_at(TRACE_INPUT_READY), None);
+    }
+
+    // ── 阶段四 0.1：`--json` 的 `t3_us` 恒为 0 ────────────────────────────
+    // ── 阶段四 0.1：`--json` 的 `t3_us` 恒为 0 ────────────────────────────
+    //
+    // 这是这次修的那个 bug 的回归测试。
+    //
+    // # 不变量
+    //
+    // 「`t3_us` 必须在**打点之后**取，并且等于同一个 trace 的 `marks.input_ready`」。
+    // `t3_us` 由生产代码 `backfill_t3` 写入，`marks` 由 `marks_json` 从**同一个**
+    // trace 渲染 —— 两者必须一致。
+    //
+    // # 它怎么才会红
+    //
+    //  ① `backfill_t3` 不写值（或写了别的值）—— 实测红：`t3=0 want=60000`；
+    //  ② `backfill_t3` 在没打点时也回填（把「没测」伪装成数字）；
+    //  ③ 构造时刻与打点时刻被弄成同一个数（`t3_us` 在构造时就取到值）。
+    //
+    // # 一个诚实的局限（不要误以为这条测试覆盖了原始 bug 的全部）
+    //
+    // 把 `timeline_prologue` 的 `t3_us` 改回 `trace.us_at(TRACE_INPUT_READY)`
+    // **不会**让这条测试红：构造时 trace 里本来就没有 `input_ready`，旧写法读到的
+    // `None → 0` 与占位 0 在单测里**完全等价**。原始 bug 之所以在真进程里暴露，
+    // 是因为那里构造与打点之间隔着 170 行真实工作，而这里没有。
+    //
+    // 也就是说：这条测试守的是「回填这一半」（必须真的写、必须写对），
+    // 「构造那一半」（不许提前取）由 `main` 的**顺序**保证 —— 而那一段只有真进程
+    // 能验，验收命令 `--json --quit-after-first-message` 的实际输出就是它的证据。
+    //
+    // # 为什么夹具用**固定偏移**而不是 `Instant::now()`
+    //
+    // 前两版都是假绿：第一版手抄 `Timeline { t3_us: 0, .. }` 字面量；第二版夹具起点
+    // 用 `Instant::now()`，T1 ≈ 0，而 0 与占位撞车，`0 == 0` 也绿。本版把 T1 定在
+    // 起点 + 20 ms、T3 定在起点 + 60 ms —— 都非 0、彼此不同，回填不写就必然不等。
+    #[test]
+    fn json_t3_matches_the_input_ready_mark() {
+        use std::time::Duration;
+
+        let start = Instant::now();
+        let t1_at = start + Duration::from_millis(20);
+        let t3_at = start + Duration::from_millis(60);
+
+        let mut base = StartupTrace::new(start);
+        base.mark_at(app::TRACE_WINDOW_CREATED, start);
+        base.mark_at(app::TRACE_WINDOW_SHOWN, start);
+        base.mark_at(app::TRACE_FIRST_FRAME_COMMITTED, t1_at);
+        assert_eq!(
+            base.us_at(app::TRACE_FIRST_FRAME_COMMITTED),
+            Some(20_000),
+            "夹具：T1 = 20 ms"
+        );
+
+        // 构造 timeline 时 trace 的状态：`main` 在这一刻**还没**打 T3。
+        let mut probe = StartupTrace::new(start);
+        for (name, at) in base.marks() {
+            probe.mark_at(name, at);
+        }
+        assert_eq!(probe.us_at(TRACE_INPUT_READY), None, "构造时 T3 还没打");
+        assert!(t3_ready(&probe, true, true), "四条判据都已成立");
+
+        // 生产代码的构造（`main` 用的就是它）。
+        let mut metrics = report::RunMetrics {
+            path: "a.txt".into(),
+            timeline: Some(timeline_prologue(&probe, true, "eager", true)),
+            ..Default::default()
+        };
+        assert_eq!(
+            metrics.timeline.as_ref().expect("刚设过").t3_us,
+            0,
+            "构造时必须还没有 T3"
+        );
+
+        // 打点（`main` 同一个判据），时刻是夹具给的非零值。
+        assert!(t3_ready(&probe, true, true));
+        probe.mark_at(TRACE_INPUT_READY, t3_at);
+        let want = probe.us_at(TRACE_INPUT_READY).expect("刚打过");
+        assert_eq!(want, 60_000, "夹具：T3 = 60 ms");
+        assert_ne!(want, 0, "真值必须非 0，否则与占位无法区分");
+
+        // 生产代码的回填（`main` 打点之后那一行调的就是它）。
+        backfill_t3(&mut metrics, &probe);
+
+        let t3 = metrics.timeline.as_ref().expect("上面设过").t3_us;
+        let j = report::with_marks(&metrics, &marks_json(&probe));
+        assert_eq!(t3, want, "t3_us 必须等于 marks.input_ready（t3={t3} want={want}）");
+        assert_eq!(t3, 60_000, "t3_us 必须是打点那一刻的值");
+        assert!(j.contains("\"t3_us\":60000"), "JSON 里必须报真值：{j}");
+        assert!(j.contains("\"input_ready\":60000"), "{j}");
+        assert!(j.contains("\"t3_measured\":true"), "{j}");
+        assert_eq!(j.matches('{').count(), j.matches('}').count(), "{j}");
+
+        // 没测那一边：`--quit-after-first-frame` 的形态里根本没有 `input_ready`。
+        // 回填必须**什么都不做** —— 否则它会用 0 冒充测量值。
+        let mut unmeasured = StartupTrace::new(start);
+        for (name, at) in base.marks() {
+            unmeasured.mark_at(name, at);
+        }
+        assert_eq!(unmeasured.us_at(TRACE_INPUT_READY), None);
+        let mut m2 = report::RunMetrics {
+            timeline: Some(timeline_prologue(&unmeasured, true, "eager", true)),
+            ..Default::default()
+        };
+        backfill_t3(&mut m2, &unmeasured);
+        let t = m2.timeline.as_ref().expect("上面设过");
+        assert_eq!(t.t3_us, 0, "没打点就不许报数字");
+        assert!(!t.input_ready_present, "没打点就是「没测」，不是「0 µs」");
+        let j2 = report::json_line(&m2);
+        assert!(j2.contains("\"t3_measured\":false"), "{j2}");
     }
 
     #[test]

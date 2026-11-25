@@ -60,7 +60,11 @@ pub struct OpenMetrics {
 }
 
 /// 窗口路径的时间线（`--startuptime` 的全部内容）。
-#[derive(Debug, Clone, Copy, Default)]
+///
+/// 不实现 `Copy`（只有 `Clone`）：`t3_us` 与 `input_ready_present` 在 T3 打点**之后**
+/// 由 `main::backfill_t3` 回填，回填走的是 `&mut`。`Copy` 会让「回填到了副本上」
+/// 静默成立 —— 那正是这次修的 bug 的同一种形态（取值得太早）。见 `main::backfill_t3`。
+#[derive(Debug, Clone, Default)]
 pub struct Timeline {
     /// `main` → `ShowWindow` 返回（µs）。
     pub window_shown_us: u64,
@@ -68,12 +72,21 @@ pub struct Timeline {
     pub first_paint_us: u64,
     /// `main` → 首帧提交（`DwmFlush`，µs）—— **T1**。
     pub t1_us: u64,
-    /// **T3**：`main` → 消息循环取到第一条消息（µs）—— 冷启动到「可输入」。
+    /// **T3**：`main` → 已到达消息循环之前、四条判据全部成立（µs）—— 冷启动到「可输入」。
     ///
-    /// `0` = 没走到那一刻（`--quit-after-first-frame` 的样本在首帧提交后就退了，
-    /// 从不进消息循环）。**别拿 0 当「T3 是 0 µs」**：基准只认 `input_ready`
-    /// 那条标记（口径见 `main::TRACE_INPUT_READY`）。
+    /// `0` = **没测到**（T3 打点只在 `--quit-after-first-frame` 之后才有机会发生，
+    /// 那条路径在打点前就退了）。**别拿 0 当「T3 是 0 µs」**：先看
+    /// [`Timeline::input_ready_present`]（JSON 里是 `t3_measured`），只有它为 `true`
+    /// 时这个数字才是测量值。口径见 `main::TRACE_INPUT_READY`。
     pub t3_us: u64,
+    /// `input_ready` 那条标记到底打上了没有 —— 即 T3 **测了**没有。
+    ///
+    /// 存在的理由是「0」有歧义：`t3_us: 0` 既可能是「没测」（`--quit-after-first-frame`），
+    /// 也可能是「真的花了 0 µs」（理论上不可能，但消费者没义务知道这一点）。
+    /// 在补这个字段之前，`--json` 的消费者只能去 `marks` 里翻 `input_ready` 在不在
+    /// —— 而那要求同时带上 `--startuptime`，且要解析一个「可能为空」的对象。
+    /// 一个显式布尔把这条判据从「推断」变成「读」。
+    pub input_ready_present: bool,
     /// `DwmFlush` 是否成功（`false` = 合成器不可用，数字仍有效但无法确认上屏）。
     pub committed: bool,
     /// 分层顺序（`eager` / `lazy`）。
@@ -156,13 +169,15 @@ pub fn json_line(m: &RunMetrics) -> String {
                 s,
                 concat!(
                     ",\"window\":true,\"layer\":\"{}\",\"window_shown_us\":{},",
-                    "\"first_paint_us\":{},\"t1_us\":{},\"t3_us\":{},\"committed\":{},\"painted\":{}"
+                    "\"first_paint_us\":{},\"t1_us\":{},\"t3_us\":{},\"t3_measured\":{},",
+                    "\"committed\":{},\"painted\":{}"
                 ),
                 escape(t.layer),
                 t.window_shown_us,
                 t.first_paint_us,
                 t.t1_us,
                 t.t3_us,
+                t.input_ready_present,
                 t.committed,
                 t.painted,
             );
@@ -317,6 +332,7 @@ mod tests {
                 first_paint_us: 40_000,
                 t1_us: 52_000,
                 t3_us: 57_000,
+                input_ready_present: true,
                 committed: true,
                 layer: "eager",
                 painted: true,
@@ -348,10 +364,37 @@ mod tests {
             "\"tier\":\"full\"",
             "\"t1_us\":52000",
             "\"t3_us\":57000",
+            "\"t3_measured\":true",
             "\"located_line\":12",
         ] {
             assert!(j.contains(needle), "缺少 {needle}：{j}");
         }
+    }
+
+    // ── 阶段四 0.1：`t3_us` 的「0 是没测，不是 0 µs」必须能从 JSON 读出来 ──
+    //
+    // 它怎么才会红：
+    //   ① `json_line` 不再输出 `t3_measured`（消费者又得去 `marks` 里猜）；
+    //   ② `t3_measured` 写死成 `true`（那会让 `--quit-after-first-frame` 的样本
+    //      把占位的 `t3_us: 0` 报成一个测量值）；
+    //   ③ 写死成 `false`（那会让所有真值都被读成「没测」）。
+    #[test]
+    fn json_tells_a_measured_t3_apart_from_the_placeholder_zero() {
+        // 测了：`t3_us` 是真值，`t3_measured` 是 true。
+        let measured = ok();
+        let j = json_line(&measured);
+        assert!(j.contains("\"t3_measured\":true"), "{j}");
+        assert!(j.contains("\"t3_us\":57000"), "{j}");
+
+        // 没测（`--quit-after-first-frame` 的形态）：占位 0，而 `t3_measured` 是 false。
+        // 两个字段一起读，JSON 消费者才区分得出「0」与「没测」。
+        let mut unmeasured = ok();
+        let t = unmeasured.timeline.as_mut().expect("上面刚设过");
+        t.t3_us = 0;
+        t.input_ready_present = false;
+        let j = json_line(&unmeasured);
+        assert!(j.contains("\"t3_measured\":false"), "{j}");
+        assert!(j.contains("\"t3_us\":0"), "{j}");
     }
 
     #[test]
