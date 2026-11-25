@@ -109,6 +109,11 @@
 | FR-3.7 | 项目级搜索 | 遵守 .gitignore；结果列表可导航 | P1 |
 | FR-3.8 | 跳转到行 | 精确行号（有索引时）/ 估算行号（无索引时） | P0 |
 
+> **修订（阶段四 2.2，2026-11-25）**：FR-3.6 的「预览差异」**已实现**：替换条里
+> `Alt+P` 生成真 hunk（与 `--diff` 共用 `Hunk` / `DiffLine`），写成只读 `*.diff`
+> 标签页；命令行同一能力 `--preview-replace --find … --replace-with … <文件>`。
+> **捕获组与 `\u \l \U \L` 仍未做**（依赖 FR-3.3 正则）。
+
 ### 2.4 语法高亮（FR-4）
 
 | ID | 需求 | 验收标准 | 优先级 |
@@ -531,6 +536,8 @@ Precise Layer（可选，异步）：结构化增量解析
 ```
 editor <文件>[:行[:列]]        # 打开并定位
 editor --diff <a> <b>          # 行级统一 diff 到 stdout（阶段四 2.1 已实现；成功退出 0）
+editor --preview-replace --find <模式> --replace-with <文本> <文件>
+                               # 全部替换会产生的统一 diff（阶段四 2.2；不写文件）
 editor --wait <文件>           # 阻塞直到关闭（供外部工具调用）
 editor --json ...              # 机器可读输出
 editor --startuptime           # 输出各阶段耗时

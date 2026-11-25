@@ -146,6 +146,8 @@ pub struct Hunk {
 /// 一次文件比较的结果。
 #[derive(Debug, Clone, Default)]
 pub struct FileDiff {
+    /// 这份差异覆盖的范围：整个文件，还是「替换预览」的几个命中窗口。
+    pub scope: DiffScope,
     /// 收集到的 hunk（按行号升序）。
     pub hunks: Vec<Hunk>,
     /// 旧文件总行数。
@@ -223,6 +225,229 @@ impl FileDiff {
             .map(|h| h.lines.iter().map(|l| l.text.len() + 2).sum::<usize>() + 64)
             .sum::<usize>()
             + 128
+    }
+}
+
+/// [`FileDiff`] 覆盖的范围。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DiffScope {
+    /// 两个完整文件（`--diff`）。
+    #[default]
+    WholeFile,
+    /// 替换预览：只覆盖命中所在的窗口（`old_lines` / `new_lines` 不数全文）。
+    ReplacementPreview,
+}
+
+/// 一行内存文本（不含行尾）。替换预览用它把命中窗口切成行。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Line {
+    /// 正文（不含行尾）。
+    pub text: Vec<u8>,
+    /// 这一行在文件末尾且没有行尾。
+    pub no_newline: bool,
+}
+
+/// 把字节切成行（与文件版同一口径：末尾行尾不产生额外空行）。
+pub fn split_lines(bytes: &[u8]) -> Vec<Line> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\n' || bytes[i] == b'\r' {
+            let eol = if bytes[i] == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                2
+            } else {
+                1
+            };
+            out.push(Line {
+                text: bytes[start..i].to_vec(),
+                no_newline: false,
+            });
+            i += eol;
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    if start < bytes.len() {
+        out.push(Line {
+            text: bytes[start..].to_vec(),
+            no_newline: true,
+        });
+    }
+    out
+}
+
+/// 两组内存行的行级差异（替换预览用；与文件版共享 [`Hunk`] / [`DiffLine`]）。
+///
+/// 返回的 hunk 行号是**相对输入切片**的 1 基行号；调用方加上窗口首行的行号即可。
+/// 小输入走 Myers、大输入走前瞻贪心，与 [`diff_files`] 同一套算法。
+pub fn diff_lines(old: &[Line], new: &[Line], context: usize) -> (Vec<Hunk>, u64, u64) {
+    let a: Vec<u64> = old
+        .iter()
+        .map(|l| hash_line(&l.text, l.no_newline))
+        .collect();
+    let b: Vec<u64> = new
+        .iter()
+        .map(|l| hash_line(&l.text, l.no_newline))
+        .collect();
+    let edits = if a.len() + b.len() <= MYERS_MAX_LINES {
+        myers_edits(&a, &b).unwrap_or_else(|| greedy_edits(&a, &b, DEFAULT_LOOKAHEAD))
+    } else {
+        greedy_edits(&a, &b, DEFAULT_LOOKAHEAD)
+    };
+    let removed: u64 = edits.iter().map(|e| e.del as u64).sum();
+    let added: u64 = edits.iter().map(|e| e.ins as u64).sum();
+    let mut hunks = Vec::new();
+    let mut current: Option<HunkBuild> = None;
+    let (mut a_pos, mut b_pos) = (0usize, 0usize);
+    for edit in &edits {
+        let gap = edit.a.saturating_sub(a_pos);
+        if let Some(cur) = current.as_mut() {
+            if gap <= context * 2 {
+                if gap > 0 {
+                    cur.ops.push(Op::Context(gap));
+                }
+                cur.ops.push(Op::Edit {
+                    del: edit.del,
+                    ins: edit.ins,
+                });
+                a_pos = edit.a + edit.del;
+                b_pos = edit.b + edit.ins;
+                continue;
+            }
+            if let Some(cur) = current.take() {
+                close_memory_hunk(cur, old, new, context, a_pos, b_pos, &mut hunks);
+            }
+        }
+        let lead = gap.min(context);
+        let mut cur = HunkBuild {
+            a_start: edit.a - lead,
+            b_start: edit.b - lead,
+            ops: Vec::new(),
+        };
+        if lead > 0 {
+            cur.ops.push(Op::Context(lead));
+        }
+        cur.ops.push(Op::Edit {
+            del: edit.del,
+            ins: edit.ins,
+        });
+        a_pos = edit.a + edit.del;
+        b_pos = edit.b + edit.ins;
+        current = Some(cur);
+    }
+    if let Some(cur) = current.take() {
+        close_memory_hunk(cur, old, new, context, a_pos, b_pos, &mut hunks);
+    }
+    (hunks, added, removed)
+}
+
+fn close_memory_hunk(
+    mut cur: HunkBuild,
+    old: &[Line],
+    new: &[Line],
+    context: usize,
+    a_pos: usize,
+    b_pos: usize,
+    hunks: &mut Vec<Hunk>,
+) {
+    let trail = context
+        .min(old.len().saturating_sub(a_pos))
+        .min(new.len().saturating_sub(b_pos));
+    if trail > 0 {
+        cur.ops.push(Op::Context(trail));
+    }
+    if let Some(h) = build_memory_hunk(cur, old, new) {
+        hunks.push(h);
+    }
+}
+
+fn build_memory_hunk(build: HunkBuild, old: &[Line], new: &[Line]) -> Option<Hunk> {
+    let a_count: usize = build
+        .ops
+        .iter()
+        .map(|op| match op {
+            Op::Context(n) => *n,
+            Op::Edit { del, .. } => *del,
+        })
+        .sum();
+    let b_count: usize = build
+        .ops
+        .iter()
+        .map(|op| match op {
+            Op::Context(n) => *n,
+            Op::Edit { ins, .. } => *ins,
+        })
+        .sum();
+    if build.a_start + a_count > old.len() || build.b_start + b_count > new.len() {
+        return None;
+    }
+    let mut lines = Vec::with_capacity(a_count + b_count);
+    let (mut ai, mut bi) = (build.a_start, build.b_start);
+    for op in &build.ops {
+        match *op {
+            Op::Context(n) => {
+                for _ in 0..n {
+                    let line = &old[ai];
+                    lines.push(DiffLine {
+                        kind: LineKind::Context,
+                        text: line.text.clone(),
+                        no_newline: line.no_newline,
+                    });
+                    ai += 1;
+                    bi += 1;
+                }
+            }
+            Op::Edit { del, ins } => {
+                for _ in 0..del {
+                    let line = &old[ai];
+                    lines.push(DiffLine {
+                        kind: LineKind::Delete,
+                        text: line.text.clone(),
+                        no_newline: line.no_newline,
+                    });
+                    ai += 1;
+                }
+                for _ in 0..ins {
+                    let line = &new[bi];
+                    lines.push(DiffLine {
+                        kind: LineKind::Insert,
+                        text: line.text.clone(),
+                        no_newline: line.no_newline,
+                    });
+                    bi += 1;
+                }
+            }
+        }
+    }
+    let old_len = a_count as u64;
+    let new_len = b_count as u64;
+    let old_start = if old_len == 0 {
+        build.a_start as u64
+    } else {
+        build.a_start as u64 + 1
+    };
+    let new_start = if new_len == 0 {
+        build.b_start as u64
+    } else {
+        build.b_start as u64 + 1
+    };
+    Some(Hunk {
+        old_start,
+        old_len,
+        new_start,
+        new_len,
+        lines,
+    })
+}
+
+fn hash_line(text: &[u8], no_newline: bool) -> u64 {
+    let h = fnv_update(FNV_OFFSET, text);
+    if no_newline {
+        h ^ NO_NEWLINE_MIX
+    } else {
+        h
     }
 }
 

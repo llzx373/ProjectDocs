@@ -68,8 +68,9 @@ pub mod undo;
 
 pub use addbuf::AddBuffer;
 pub use diff::{
-    diff_files, DiffLine, DiffOptions, FileDiff, Hunk, LineKind, DEFAULT_CONTEXT, DEFAULT_LOOKAHEAD,
-    DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_OUTPUT_LINES, DEFAULT_MAX_TABLE_LINES,
+    diff_files, diff_lines, split_lines, DiffLine, DiffOptions, DiffScope, FileDiff, Hunk, Line,
+    LineKind, DEFAULT_CONTEXT, DEFAULT_LOOKAHEAD, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_OUTPUT_LINES,
+    DEFAULT_MAX_TABLE_LINES,
 };
 pub use document::{
     Document, OpenOptions, FIRST_SCREEN_BYTES, TRACE_DOC_READY, TRACE_FIRST_SCREEN_SCAN,
@@ -88,12 +89,13 @@ pub use index::{
 };
 pub use indexfile::{IndexFileHeader, IndexTrust, SIDECAR_EXT};
 pub use search::{
-    count_hits, is_word_byte, join_rel, looks_binary, pick, preview_replace, replace_all,
-    replace_hits, scan_files, search_all, search_around, search_last, search_visible, FileHits,
-    FileReader, FileScanOptions, FileScanStats, Hit, HitSink, Pattern, PatternError, Predicate,
-    PreviewItem, ReplacePreview, ReplaceReport, Search, SearchJob, SearchOptions, SearchOutcome,
-    SearchSource, Searcher, Window, WindowReader, PREVIEW_SNIPPET_BYTES, PREDICATE_REACH,
-    RING_RADIUS, VISIBLE_CAP, WINDOW,
+    count_hits, is_word_byte, join_rel, looks_binary, pick, preview_replace,
+    preview_replace_diff, replace_all, replace_hits, scan_files, search_all, search_around,
+    search_last, search_visible, FileHits, FileReader, FileScanOptions, FileScanStats, Hit, HitSink,
+    Pattern, PatternError, Predicate, PreviewItem, ReplacePreview, ReplaceReport, Search, SearchJob,
+    SearchOptions, SearchOutcome, SearchSource, Searcher, Window, WindowReader,
+    PREVIEW_MAX_HUNKS, PREVIEW_SNIPPET_BYTES, PREVIEW_WINDOW_BYTES, PREDICATE_REACH, RING_RADIUS,
+    VISIBLE_CAP, WINDOW,
 };
 pub use map::{SegmentReader, SegmentedMap, WindowSlice, ALIGN, TRACE_MAP_OPEN, WINDOW_SIZE};
 pub use piece::{

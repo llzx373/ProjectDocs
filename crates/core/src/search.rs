@@ -95,6 +95,7 @@ use std::sync::{Arc, Mutex};
 
 use memchr::memmem;
 
+use crate::diff::{diff_lines, split_lines, DiffScope, FileDiff};
 use crate::document::Document;
 use crate::error::CoreError;
 use crate::ids::ByteOffset;
@@ -124,6 +125,15 @@ pub const RING_RADIUS: u64 = 256 * 1024;
 
 /// 预览里每处前后片段的**最多**字节数（FR-3.6 的最小实现）。
 pub const PREVIEW_SNIPPET_BYTES: usize = 80;
+
+/// **阶段四 2.2**：替换预览生成真 diff 时，每个命中簇向前/向后各读多少字节上下文。
+///
+/// 64 KiB 足够一般文本的十几到上千行；超长行会被截成「行的一部分」—— 那一段在
+/// 旧/新两边是同一段，仍作为上下文对齐，不会伪造差异。
+pub const PREVIEW_WINDOW_BYTES: u64 = 64 * 1024;
+
+/// **阶段四 2.2**：替换预览最多收集多少个 hunk（防止一次替换百万处把预览撑爆）。
+pub const PREVIEW_MAX_HUNKS: usize = 2000;
 
 /// 谓词检查的**局部窗口**半径：判定一处命中「是不是行首 / 内部有没有行尾」时，
 /// 只读命中前后这么多个字节。
@@ -1597,9 +1607,9 @@ pub struct ReplacePreview {
 }
 
 impl ReplacePreview {
-    /// **如实标注**：本预览不是全量 diff。
+    /// **阶段四 2.2**：`items` 是快速摘要；真差异见 [`preview_replace_diff`]。
     pub const DIFF_NOTE: &'static str =
-        "预览只给前 K 处的前后片段（各 ≤ 80 字节）；全量 diff 未实现（P1）";
+        "前 K 处片段是快速摘要；全量 diff 由 preview_replace_diff 按命中窗口生成 hunk";
 
     /// 状态栏/面板上的一行字。
     pub fn summary(&self, replacement_len: usize) -> String {
@@ -1694,6 +1704,158 @@ pub fn preview_replace(
         });
     }
     ReplacePreview { total, items }
+}
+
+/// **阶段四 2.2**：把「全部替换会变成什么样」生成**真 hunk**（统一 diff 模型）。
+///
+/// # 它读什么
+///
+/// **只读每个命中簇附近 [`PREVIEW_WINDOW_BYTES`] 的字节**，不读整份文档；
+/// 命中所在的行号由 [`Document::line_of_offset`] 查（编辑后的兜底路径，
+/// 代价与文件大小无关，见它的文档）。窗口里把命中按偏移**从后往前**替换，
+/// 再把旧/新两组行交给 [`crate::diff::diff_lines`]（与 `--diff` 同一套
+/// Myers / 前瞻贪心 + [`Hunk`](crate::diff::Hunk) 模型）。
+///
+/// # 口径
+///
+/// - `hunks` 的行号是**文档绝对行号**（1 基；零长度区间按统一 diff 的约定）；
+/// - `scope = ReplacementPreview`：`old_lines` / `new_lines` 是 0（没有数全文）；
+/// - `bytes_read` 含窗口字节 + `line_of_offset` 的读量（后者是行号查询的真实代价）；
+/// - 超过 [`PREVIEW_MAX_HUNKS`] 时 `truncated = true`，已收集的 hunk 仍完整。
+pub fn preview_replace_diff(
+    doc: &mut Document,
+    hits: &[Hit],
+    replacement: &[u8],
+    context: usize,
+) -> FileDiff {
+    let mut result = FileDiff {
+        scope: DiffScope::ReplacementPreview,
+        ..FileDiff::default()
+    };
+    if hits.is_empty() {
+        result.identical = true;
+        return result;
+    }
+    let mut sorted = hits.to_vec();
+    sorted.sort_unstable();
+
+    // ① 按行聚簇：相隔不超过 2×context + 1 行的命中会落进同一个窗口。
+    let line_reads_before = doc.line_query_reads();
+    let mut clusters: Vec<(u64, Vec<Hit>)> = Vec::new();
+    for hit in sorted {
+        let Some(start_line) = doc.line_of_offset(hit.offset) else {
+            continue;
+        };
+        let end_offset = hit.end().saturating_sub(1).max(hit.offset);
+        let Some(end_line) = doc.line_of_offset(end_offset) else {
+            continue;
+        };
+        if let Some((last, hs)) = clusters.last_mut() {
+            if start_line <= last.saturating_add((context as u64) * 2 + 1) {
+                *last = (*last).max(end_line);
+                hs.push(hit);
+                continue;
+            }
+        }
+        clusters.push((end_line, vec![hit]));
+    }
+    result.bytes_read += doc.line_query_reads().saturating_sub(line_reads_before);
+
+    // ② 每个簇：读前后窗口 → 应用替换 → 行级 diff → hunk 行号加上窗口首行。
+    for (_, cluster_hits) in clusters {
+        let hit_start = cluster_hits.first().map(|h| h.offset).unwrap_or(0);
+        let hit_end = cluster_hits.last().map(|h| h.end()).unwrap_or(hit_start);
+
+        let target = hit_start.saturating_sub(PREVIEW_WINDOW_BYTES);
+        let mut win_start = target;
+        if target < hit_start {
+            let mut before = Vec::new();
+            if doc.read_range_into(target, hit_start, &mut before).is_ok() {
+                result.bytes_read += before.len() as u64;
+                // `target == 0` 本身就是行首；否则从窗口里**第一条** EOL 之后开始
+                // —— 那给了 hunk 足够的前置上下文（取最后一条只会从命中行开始，
+                // 上下文参数就没东西可用了）。
+                if target == 0 {
+                    win_start = 0;
+                } else if let Some(i) = first_line_start(&before) {
+                    win_start = target + i as u64;
+                }
+            }
+        }
+        let target_end = hit_end
+            .saturating_add(PREVIEW_WINDOW_BYTES)
+            .min(doc.len());
+        let mut win_end = target_end;
+        if hit_end < target_end {
+            let mut after = Vec::new();
+            if doc.read_range_into(hit_end, target_end, &mut after).is_ok() {
+                result.bytes_read += after.len() as u64;
+                if let Some(i) = last_eol(&after) {
+                    win_end = hit_end + i as u64 + 1;
+                }
+            }
+        }
+        if win_start >= win_end {
+            continue;
+        }
+        let mut old_bytes = Vec::new();
+        if doc.read_range_into(win_start, win_end, &mut old_bytes).is_err() {
+            continue;
+        }
+        result.bytes_read += old_bytes.len() as u64;
+        let base_line = doc.line_of_offset(win_start).unwrap_or(0);
+
+        let mut new_bytes = old_bytes.clone();
+        for hit in cluster_hits.iter().rev() {
+            let s = hit.offset.saturating_sub(win_start);
+            let e = hit.end().saturating_sub(win_start);
+            if s > e || e as usize > new_bytes.len() {
+                continue;
+            }
+            new_bytes.splice(s as usize..e as usize, replacement.iter().copied());
+        }
+        let old_lines = split_lines(&old_bytes);
+        let new_lines = split_lines(&new_bytes);
+        let (hunks, added, removed) = diff_lines(&old_lines, &new_lines, context);
+        result.added += added;
+        result.removed += removed;
+        for mut h in hunks {
+            h.old_start += base_line;
+            h.new_start += base_line;
+            if result.hunks.len() >= PREVIEW_MAX_HUNKS {
+                result.truncated = true;
+                result.omitted_hunks += 1;
+                continue;
+            }
+            result.hunks.push(h);
+        }
+        if result.truncated {
+            break;
+        }
+    }
+    result.identical = result.hunks.is_empty() && result.added == 0 && result.removed == 0;
+    result
+}
+
+/// 最后一条行尾在 `buf` 里的下标（`\n` 或 `\r`；CRLF 取 `\n`）。
+fn last_eol(buf: &[u8]) -> Option<usize> {
+    let a = memchr::memrchr(b'\n', buf);
+    let b = memchr::memrchr(b'\r', buf);
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.max(y)),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
+/// 第一条行尾**之后**的下标（CRLF 计 2；找不到返回 `None`）。
+fn first_line_start(buf: &[u8]) -> Option<usize> {
+    let i = memchr::memchr2(b'\r', b'\n', buf)?;
+    match buf[i] {
+        b'\r' if i + 1 < buf.len() && buf[i + 1] == b'\n' => Some(i + 2),
+        _ => Some(i + 1),
+    }
 }
 
 // ── 后台会话（第 3 层：不阻塞主线程）──────────────────────────────────────

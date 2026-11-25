@@ -840,7 +840,105 @@ fn preview_reports_the_total_and_the_first_k_snippets() {
         pv.items[0].after_replace
     );
     assert!(pv.summary(5).contains("将替换 3 处"));
-    assert!(ReplacePreview::DIFF_NOTE.contains("全量 diff 未实现"));
+    assert!(ReplacePreview::DIFF_NOTE.contains("preview_replace_diff"));
+}
+
+// ── 2.2：全量替换预览（真 hunk）───────────────────────────────────────────
+
+#[test]
+fn preview_diff_builds_a_real_hunk_with_context() {
+    let (_fx, mut doc) = Fixture::new(
+        "preview-diff",
+        b"alpha\nbeta\ngamma\ndelta\n",
+    );
+    let p = Pattern::from_str("beta", SearchOptions::case_only()).unwrap();
+    let hits = search_all(&mut doc, &p, Arc::new(AtomicBool::new(false))).0;
+    let d = preview_replace_diff(&mut doc, &hits, b"BETA", 1);
+    assert_eq!(d.scope, crate::diff::DiffScope::ReplacementPreview);
+    assert_eq!(d.hunks.len(), 1, "{:?}", d.hunks);
+    let h = &d.hunks[0];
+    assert_eq!((h.old_start, h.old_len, h.new_start, h.new_len), (1, 3, 1, 3));
+    let view: Vec<(char, String)> = h
+        .lines
+        .iter()
+        .map(|l| {
+            let c = match l.kind {
+                crate::diff::LineKind::Context => ' ',
+                crate::diff::LineKind::Delete => '-',
+                crate::diff::LineKind::Insert => '+',
+            };
+            (c, String::from_utf8_lossy(&l.text).into_owned())
+        })
+        .collect();
+    assert_eq!(
+        view,
+        vec![
+            (' ', "alpha".into()),
+            ('-', "beta".into()),
+            ('+', "BETA".into()),
+            (' ', "gamma".into()),
+        ]
+    );
+    assert_eq!((d.added, d.removed), (1, 1));
+    assert!(d.bytes_read > 0);
+    assert!(!d.identical);
+}
+
+#[test]
+fn preview_diff_handles_several_hits_on_one_line() {
+    let (_fx, mut doc) = Fixture::new("preview-diff-line", b"foo foo foo\nnext\n");
+    let p = Pattern::from_str("foo", SearchOptions::case_only()).unwrap();
+    let hits = search_all(&mut doc, &p, Arc::new(AtomicBool::new(false))).0;
+    assert_eq!(hits.len(), 3);
+    let d = preview_replace_diff(&mut doc, &hits, b"bar", 1);
+    assert_eq!(d.hunks.len(), 1, "{:?}", d.hunks);
+    let h = &d.hunks[0];
+    let deleted: Vec<String> = h
+        .lines
+        .iter()
+        .filter(|l| l.kind == crate::diff::LineKind::Delete)
+        .map(|l| String::from_utf8_lossy(&l.text).into_owned())
+        .collect();
+    let inserted: Vec<String> = h
+        .lines
+        .iter()
+        .filter(|l| l.kind == crate::diff::LineKind::Insert)
+        .map(|l| String::from_utf8_lossy(&l.text).into_owned())
+        .collect();
+    assert_eq!(deleted, vec!["foo foo foo"]);
+    assert_eq!(inserted, vec!["bar bar bar"]);
+}
+
+#[test]
+fn preview_diff_reports_absolute_line_numbers() {
+    let mut content = String::new();
+    for i in 0..100 {
+        content.push_str(&format!("line{i:03}\n"));
+    }
+    let (_fx, mut doc) = Fixture::new("preview-diff-lines", content.as_bytes());
+    let p = Pattern::from_str("line050", SearchOptions::case_only()).unwrap();
+    let hits = search_all(&mut doc, &p, Arc::new(AtomicBool::new(false))).0;
+    assert_eq!(hits.len(), 1);
+    let d = preview_replace_diff(&mut doc, &hits, b"LINE050", 1);
+    assert_eq!(d.hunks.len(), 1, "{:?}", d.hunks);
+    let h = &d.hunks[0];
+    assert_eq!((h.old_start, h.new_start), (50, 50), "行号必须是文档绝对行号");
+    assert_eq!((h.old_len, h.new_len), (3, 3));
+    let texts: Vec<String> = h
+        .lines
+        .iter()
+        .map(|l| String::from_utf8_lossy(&l.text).into_owned())
+        .collect();
+    assert_eq!(texts, vec!["line049", "line050", "LINE050", "line051"]);
+}
+
+#[test]
+fn preview_diff_is_empty_without_hits() {
+    let (_fx, mut doc) = Fixture::new("preview-diff-empty", b"a\nb\n");
+    let d = preview_replace_diff(&mut doc, &[], b"X", 3);
+    assert!(d.identical);
+    assert!(d.hunks.is_empty());
+    assert_eq!((d.added, d.removed), (0, 0));
 }
 
 #[test]

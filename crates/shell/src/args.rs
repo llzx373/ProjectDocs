@@ -12,6 +12,7 @@
 //! |---|---|---|
 //! | `editor <文件>[:行[:列]]` | **完整**：跳转到该行（`Ctrl+G` 的同一条路径） | 0 / 1 |
 //! | `editor --diff <a> <b>` | **完整**：行级统一 diff 到 stdout，不开窗口 | 0 / 1 / 2 |
+//! | `editor --preview-replace …` | **完整**：全部替换会产生的统一 diff，不写文件 | 0 / 1 / 2 |
 //! | `editor --wait <文件>` | **完整**：阻塞到窗口关闭才退出 | 0 / 1 |
 //! | `editor --json` | **完整**：诊断输出改成一行 JSON 到 stdout | 0 / 1 / 2 |
 //! | `editor --startuptime` | **完整**（JSON 形式见 [`crate::report`]） | 0 / 1 |
@@ -284,6 +285,29 @@ pub struct ParsedArgs {
     ///
     /// 两者都 `None` = 不转换（与 1.4 之前逐字节相同）。
     pub convert: ConvertRequest,
+    /// **阶段四 2.2**：`--preview-replace` 的请求（全量替换预览）。
+    pub preview: PreviewRequest,
+}
+
+/// **阶段四 2.2**：`--preview-replace --find … --replace-with …`。
+///
+/// # 为什么打包成一个结构
+///
+/// 与 [`ConvertRequest`] 同一条理由：`ParsedArgs` 有 4 个构造点，五个散字段 =
+/// 20 个赋值点；一个结构 = 4 个。4.1 那次「漏了一个构造点导致探针开了窗口」
+/// 就是这么来的。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PreviewRequest {
+    /// 是否启用 `--preview-replace`。
+    pub enabled: bool,
+    /// 要查找的模式（`--find`）。
+    pub find: Option<String>,
+    /// 替换成什么（`--replace-with`；空串是合法的「删除」）。
+    pub replace_with: Option<String>,
+    /// `--case-sensitive`（默认大小写不敏感，与搜索条一致）。
+    pub case_sensitive: bool,
+    /// `--whole-word`（默认不全词）。
+    pub whole_word: bool,
 }
 
 /// **阶段四 1.4**：`--save-as` 的目标编码 / 换行。
@@ -340,6 +364,7 @@ impl ParsedArgs {
             save_as: None,
             quit_without_save: false,
             convert: ConvertRequest::default(),
+            preview: PreviewRequest::default(),
         }
     }
 }
@@ -414,6 +439,7 @@ where
     let mut save_as: Option<String> = None;
     let mut quit_without_save = false;
     let mut convert = ConvertRequest::default();
+    let mut preview = PreviewRequest::default();
     let mut positionals: Vec<String> = Vec::new();
 
     let mut iter = args.into_iter();
@@ -551,6 +577,17 @@ where
             // **P6**：关窗时不问「要保存吗」。它会丢掉未保存改动，所以 `--help` 里
             // 必须在「其他」一节写明风险（见 `cli::print_help`）。
             "--quit-without-save" => quit_without_save = true,
+            // **阶段四 2.2**：全量替换预览（无窗口）。
+            "--preview-replace" => preview.enabled = true,
+            "--find" => {
+                preview.find = Some(take_value(&mut iter, "--find")?);
+            }
+            "--replace-with" => {
+                preview.replace_with = Some(take_value(&mut iter, "--replace-with")?);
+            }
+            // 与搜索条的 `Alt+C` / `Alt+W` 同一语义。
+            "--case-sensitive" => preview.case_sensitive = true,
+            "--whole-word" => preview.whole_word = true,
             _ if arg.starts_with("--startuptime=") => {
                 // 与 `--startuptime` 等价。`=` 后面预留为将来可能的分级名，本阶段静默接受 ——
                 // 现在报错只会挡住将来加功能。
@@ -605,7 +642,39 @@ where
         parsed.save_as = save_as.clone();
         parsed.quit_without_save = quit_without_save;
         parsed.convert = convert;
+        parsed.preview = preview.clone();
         return Ok(parsed);
+    }
+
+    // **阶段四 2.2**：`--preview-replace` 是「一个文件 + 一个模式 + 一个替换串」。
+    // 三个缺一不可，且不能与 `--diff` 同时用（两个都是「不开窗口直接输出」的动作）。
+    if preview.enabled && diff {
+        return Err(ArgError::BadValue(
+            "--preview-replace 不能与 --diff 同时使用".into(),
+        ));
+    }
+    if !preview.enabled && (preview.find.is_some() || preview.replace_with.is_some()) {
+        return Err(ArgError::BadValue(
+            "--find / --replace-with 只在 --preview-replace 下有意义".into(),
+        ));
+    }
+    if preview.enabled {
+        if positionals.len() != 1 {
+            return Err(ArgError::BadValue(format!(
+                "--preview-replace 需要恰好一个文件参数，得到 {} 个",
+                positionals.len()
+            )));
+        }
+        if preview.find.is_none() {
+            return Err(ArgError::BadValue(
+                "--preview-replace 需要 --find <模式>".into(),
+            ));
+        }
+        if preview.replace_with.is_none() {
+            return Err(ArgError::BadValue(
+                "--preview-replace 需要 --replace-with <文本>（可以是空串）".into(),
+            ));
+        }
     }
 
     if diff {
@@ -649,6 +718,7 @@ where
             save_as: save_as.clone(),
             quit_without_save,
             convert,
+            preview: preview.clone(),
         });
     }
 
@@ -681,6 +751,7 @@ where
         parsed.save_as = save_as.clone();
         parsed.quit_without_save = quit_without_save;
         parsed.convert = convert;
+        parsed.preview = preview.clone();
         return Ok(parsed);
     };
 
@@ -745,6 +816,7 @@ where
     parsed.save_as = save_as.clone();
     parsed.quit_without_save = quit_without_save;
     parsed.convert = convert;
+    parsed.preview = preview;
     Ok(parsed)
 }
 
@@ -1062,6 +1134,62 @@ mod tests {
         // `--diff a b` 里 a/b 都是 `--diff` 的操作数，不能被当成「打开 a」。
         let got = p(&["--diff", "a", "b"]).unwrap();
         assert!(matches!(got.action, Action::Diff { .. }));
+    }
+
+    #[test]
+    fn preview_replace_flags_parse_and_validate() {
+        let got = p(&[
+            "--preview-replace",
+            "--find",
+            "foo",
+            "--replace-with",
+            "bar",
+            "--case-sensitive",
+            "--whole-word",
+            "a.txt",
+        ])
+        .unwrap();
+        assert!(got.preview.enabled);
+        assert_eq!(got.preview.find.as_deref(), Some("foo"));
+        assert_eq!(got.preview.replace_with.as_deref(), Some("bar"));
+        assert!(got.preview.case_sensitive && got.preview.whole_word);
+        assert!(matches!(got.action, Action::Open { .. }));
+
+        // 空串是合法的替换（= 删除）。
+        let got = p(&[
+            "--preview-replace",
+            "--find",
+            "x",
+            "--replace-with",
+            "",
+            "a.txt",
+        ])
+        .unwrap();
+        assert_eq!(got.preview.replace_with.as_deref(), Some(""));
+
+        // 缺文件 / 缺模式 / 缺替换串都是参数错误，不静默地开窗口。
+        assert!(matches!(
+            p(&["--preview-replace", "--find", "x", "--replace-with", "y"]).unwrap_err(),
+            ArgError::BadValue(_)
+        ));
+        assert!(matches!(
+            p(&["--preview-replace", "--replace-with", "y", "a.txt"]).unwrap_err(),
+            ArgError::BadValue(_)
+        ));
+        assert!(matches!(
+            p(&["--preview-replace", "--find", "x", "a.txt"]).unwrap_err(),
+            ArgError::BadValue(_)
+        ));
+        // `--find` 不能单独使用；`--preview-replace` 不能与 `--diff` 同时用。
+        assert!(matches!(
+            p(&["--find", "x", "a.txt"]).unwrap_err(),
+            ArgError::BadValue(_)
+        ));
+        assert!(matches!(
+            p(&["--preview-replace", "--diff", "--find", "x", "--replace-with", "y", "a", "b"])
+                .unwrap_err(),
+            ArgError::BadValue(_)
+        ));
     }
 
     #[test]

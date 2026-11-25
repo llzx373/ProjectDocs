@@ -63,6 +63,11 @@
   **1 GiB vs 1 GiB 峰值额外内存 2 MiB**（相同文件与只改一字节都是）——先做字节级
   前后缀裁剪，中间段才建行表。`--json` 给同一份 diff + 统计；中间段超过 12M 行时
   `degraded:true`（**不假装比较过**），输出超过 16 MiB 时 `truncated:true`；
+- **全量替换预览**（阶段四 2.2）：替换条里按 **`Alt+P`** 生成真 hunk（复用 2.1 的
+  `Hunk` / `DiffLine` 模型），写成一份只读 `*.diff` 标签页 —— 滚动、搜索、`Diff`
+  高亮、只读标记全部复用现有标签栏。命令行同一能力：
+  `--preview-replace --find <模式> --replace-with <文本> <文件>`，**不写文件**；
+  没有可见差异时不生成空文件；
 - 阶段一的全部能力：滚动（123 µs/帧、每帧读 128 KiB 且与大小无关）、`Ctrl+G` 跳转到行、
   `Ctrl+End` 跳到末尾、编码/换行/语言识别、命令行 `文件:行:列`、`--wait`、`--json`、
   `--startuptime`。
@@ -81,7 +86,7 @@
 - **另存为换编码 / 换行符**（FR-2.8 后半）：只做到「另存到新路径」；
 - **HTML / XML 标签名着色**：`<div>` 的 `div` 是默认色，只着色属性字符串与注释；
 - **2 个变体回落纯文本**（**Assembly**（助记符不是关键字，见「语法高亮」行的说明）/ **PlainText**）；
-- **替换的全量 diff 预览**、**捕获组与 `\u \l \U \L`**；
+- **替换的捕获组与 `\u \l \U \L`**（FR-3.6 后半）：全量 diff 预览已由 2.2 交付；捕获组依赖正则；
 - **`@符号` 不是真符号索引**（是轻量模式索引，不区分作用域、会被注释/字符串骗到）；
   **`#文本` 有上界**（2000 文件 × 1 MiB，撞界标截断）；
 - **多光标 / 列选择**（FR-2.3）；
@@ -201,7 +206,8 @@
 | **IME 合成串渲染** | ✅ **已实现（批次 1.3）** | `WM_CHAR` 只收可打印字符（**不丢字符、不吞字符**，这条本来就成立）；本批次补上**候选框 / 合成串定位**：`paint` 每帧用 `AppState::caret_px` 算出「光标下一行」，经 `ImmSetCompositionWindow`（**客户区**坐标）与 `ImmSetCandidateWindow`（**屏幕**坐标，`ClientToScreen` 转一次）贴上去。定位算术（`composition_point` / `candidate_point`）是纯函数、7 条单测；光标不可见时不干预（交给系统）。**上屏的字符本来就对 —— 缺的只是位置**，所以没动输入路径 |
 | **多光标 / 列选择**（FR-2.3） | ❌ **未实现** | `Caret` 是单光标；要同时动 `caret` / 绘制 / 撤销分组三处。阶段三判为「不做」，阶段四**继续不做**（[phase-4 计划 §6](research/phase-4/PLAN.md) 写了理由） |
 | **正则搜索**（FR-3.3） | ❌ **未实现** | 输入 `\d\w\s\b` 或成对括号会被**拒绝并报位置**，不假装支持 |
-| **替换的全量 diff 预览 / 捕获组**（FR-3.6） | ❌ **未实现** | 只给前 K 处前后片段（≤ 80 字节）；`\u \l \U \L` 未做（依赖正则）。**阶段四批次 2.2**（与 `--diff` 共用差异模型） |
+| **替换的全量 diff 预览**（FR-3.6） | ✅ **已实现（批次 2.2）** | 替换条里 `Alt+P`：按命中窗口生成真 hunk（与 `--diff` 共用 `Hunk` / `DiffLine`），写成**只读 `*.diff` 标签页**（滚动 / 搜索 / Diff 高亮 / 只读标记全部复用标签栏）。命令行 `--preview-replace --find … --replace-with … <文件>` 走同一条核心路径，**不写文件**、成功退出 0。没有可见差异时不生成空文件 |
+| **替换的捕获组与 `\u \l \U \L`**（FR-3.6 后半） | ❌ **未实现** | 依赖正则（FR-3.3）；`\u \l \U \L` 未做 |
 | **预览 ↔ 正文双向同步** | ❌ **未实现（刻意）** | 只做正文 → 预览单向。反向映射要「预览的块 → 正文的绝对行」，那要读全文，会让「读量与文档大小无关」失守。阶段三 PLAN 原文：「只做单向也不影响交付」 |
 | **实时重载**（文件被外部修改） | ✅ **已实现（批次 1.2）** | FR-1.8。用**指纹比对**（`len` + `mtime` 纳秒 + 是否存在）而不是 `ReadDirectoryChangesW` —— 后者要常驻目录句柄 + 一条阻塞线程，与「启动不新增 IO / 空闲不烧 CPU」冲突。检查挂在**消息间隙**上，`Watch::poll` 每 1 秒才真 `stat` 一次（空闲成本 = 一次 `Instant::elapsed`）。**干净文档自动重载**（「AI 写完、人看」的关键），**脏文档只提示**（`Ctrl+R` 按两次确认，自动重载会丢改动）；文件消失也提示。自己 `Ctrl+S` / 另存为之后 **rebless** 基线（否则每次保存都报「被外部改动」的假警报）。`--reload-probe --mutate none\|equal\|append\|delete` 可在无屏幕下造红（`equal` 等长覆写是靠 mtime 抓的唯一证据）|
 | **落盘模式**（超内存阈值写临时文件） | ❌ **未实现** | FR-1.7：**只做了检测**（> 2 GiB 显示 `[落盘模式]`），没有真正落盘 |
@@ -421,6 +427,7 @@ R3 的实测（保留作对照）：8 MiB 首屏布局 128 µs、1 GiB 150 µs �
 | `Shift+Enter` / `Shift+F3` | 上一处 |
 | `Alt+C` / `Alt+W` | 切换「大小写敏感」/「全词」 |
 | `Alt+R` | 切换「**仅在选区**」（FR-3.5）。选区失效时**降级成全文档并标注原因** |
+| `Alt+P` | **全量替换预览**（2.2）：打开只读 `*.diff` 标签页 |
 | `Tab` | 在「查找」/「替换为」之间切换（替换条） |
 | `Ctrl+Enter` | 替换当前这处（替换条） |
 | `Alt+Enter` | **全部替换**（替换条；一个撤销单元） |
@@ -694,6 +701,10 @@ editor --json --startuptime benchdata\s1g.bin --quit-after-first-frame
 # --diff：统一 diff 到 stdout，摘要到 stderr；成功退出 0
 editor --diff a.txt b.txt
 editor --json --diff a.txt b.txt    # 一行 JSON（含 unified_diff / added / removed / 内存量）
+
+# --preview-replace：全部替换会变成什么样（不写文件）
+editor --preview-replace --find TODO --replace-with DONE a.txt
+editor --json --preview-replace --find TODO --replace-with "" a.txt   # 空串 = 删除
 
 # --wait：进程在窗口关闭前不退出（脚本里用 Start-Process -PassThru 验证）
 $p = Start-Process editor -ArgumentList '--json','--wait','sample\hello.md' -PassThru

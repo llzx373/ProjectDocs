@@ -205,6 +205,9 @@ pub enum Action {
     ReplaceOne,
     /// 全部替换（`Alt+Enter`，只在替换条里）。
     ReplaceAll,
+    /// **阶段四 2.2**：全量替换预览（`Alt+P`，只在替换条里）—— 把「替换后会变成
+    /// 什么样」生成真 hunk，并用只读标签页打开统一 diff。
+    PreviewDiff,
     /// 切换「大小写敏感」（`Alt+C`）。
     ToggleCase,
     /// 切换「全词」（`Alt+W`）。
@@ -514,7 +517,7 @@ impl Panel {
         s.push_str(self.selection_flag());
         // 正则：本阶段明确不支持（FR-3.3 是 P1）—— 提示语常驻，不只在出错时。
         if self.replace_mode {
-            s.push_str("   Alt+Enter 全部替换 · Ctrl+Enter 替换这处");
+            s.push_str("   Alt+Enter 全部替换 · Ctrl+Enter 替换这处 · Alt+P 预览");
         } else {
             s.push_str("   Enter 下一处 · Esc 关闭");
         }
@@ -705,6 +708,7 @@ pub const MAX_PATTERN_BYTES: usize = 1024;
 /// | `Alt+R` | 仅在选区（FR-3.5） | `R` = *range*；理由见 [`key_action`] 里 `Alt` 那一段 |
 /// | `Ctrl+Enter` | 替换这处 | 只在替换条 |
 /// | `Alt+Enter` | 全部替换 | 只在替换条；`Ctrl+Enter` 是「一处」，两者不能混 |
+/// | `Alt+P` | 全量替换预览（2.2） | 只在替换条；打开只读的 `*.diff` 标签页 |
 /// | 其余 | [`Action::Swallow`] | 搜索条开着时按键**绝不**落到正文 |
 ///
 /// # 为什么「其余一律 `Swallow`」而不是返回 `None`
@@ -736,7 +740,13 @@ pub fn key_action(vk: u16, ctrl: bool, shift: bool, alt: bool, replace_mode: boo
         return Action::Swallow;
     }
     if alt {
-        // `Alt` 组：三个选项开关。`Alt+Enter` 已在上面处理。
+        // `Alt` 组：三个选项开关 + 全部替换预览。`Alt+Enter` 已在上面处理。
+        //
+        // **阶段四 2.2**：`Alt+P` = *preview*。只在替换条里给 —— 查找条没有「替换
+        // 之后」可预览，给了也只会得到一个空 diff。
+        if replace_mode && vk == K::VK_P.0 {
+            return Action::PreviewDiff;
+        }
         //
         // # 为什么「仅在选区」是 `Alt+R`
         //

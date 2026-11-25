@@ -67,6 +67,40 @@
     **单 hunk 超过输出上界**时也会 `truncated:true` 且 `hunks` 可能为 0 —— 两种
     情况都不输出半截 hunk。
 
+- **阶段四 2.2：全量替换预览 —— 从「前 K 处 80 字节」变成真 hunk**
+  - **核心（`crates/core/src/search.rs` + `diff.rs`）**：
+    - `preview_replace_diff` 按命中簇生成真 hunk：每簇只读前后 **64 KiB** 窗口，
+      不读全文；行号由 `Document::line_of_offset` 查；窗口内把命中**从后往前**
+      替换后交给 `diff::diff_lines`（与 `--diff` 同一套 Myers / 前瞻贪心 +
+      `Hunk` / `DiffLine` 模型）。
+    - `FileDiff` 新增 `DiffScope`：`ReplacementPreview` 明确说明
+      `old_lines` / `new_lines` 是 0（没有数全文），`hunks` / `added` / `removed` /
+      `bytes_read` / `truncated` 是真的。
+    - 输出上界 `PREVIEW_MAX_HUNKS = 2000`；超了 `truncated:true`，已收集的 hunk
+      仍完整。`ReplacePreview::DIFF_NOTE` 从「全量 diff 未实现」改成指向本函数。
+  - **编辑器（`crates/shell`）**：替换条里 **`Alt+P`**。生成的真 hunk 写成一份
+    **只读 `*.diff` 快照**，再用现有标签栏打开 —— 滚动 / 搜索 / `Diff` 高亮 /
+    只读标记 / 切标签全部复用。文件落在
+    `%LOCALAPPDATA%\ProjectDocs\preview\`（回退 `%APPDATA%` / `%TEMP%` /
+    仓库 `.pdc-tmp/preview/`），写新预览时删 1 天前的旧文件并最多留 8 份。
+    没有可见差异时**不写空文件**，只在状态栏说明。
+    - `open_into_window` 增加 `record_recent`：预览文件**不进最近文件**
+      （否则会在最近列表里留下会被清理的临时路径）。
+    - 打开预览前先收起搜索条（它属于上一个文档的编辑会话）。
+  - **命令行（`--preview-replace`）**：
+    `--preview-replace --find <模式> --replace-with <文本> [--case-sensitive]
+    [--whole-word] [--json] <文件>` —— 与 `Alt+P` 走**同一条**核心路径，
+    输出统一 diff 到 stdout，**不写文件**；成功退出 0（没有命中也是 0）。
+    `--find` 的模式不合法（空 / 正则元字符）退出 2。
+  - **测试 +11**（core 4 / `replace_preview` 5 / 搜索条键盘 1 / 参数 1）：
+    真 hunk 与上下文、同一行多处命中、文档绝对行号、无命中的空预览、
+    文件名安全化与上限、只读 diff 写入、旧预览清理与保留份数、`Alt+P` 只在替换条、
+    参数组合校验。
+  - **如实边界**：窗口是 64 KiB，超长行可能只带行的一部分作为上下文（旧/新两边
+    同一段，不伪造差异）；预览是**快照**，不随后续编辑自动更新；超过 2000 个
+    hunk 时截断；正则与捕获组仍不支持。终态：**1514 passed / 0 failed**、
+    release **零警告**、`-Verify` **9 项全过**（T3 **50,123 µs**）。
+
 > ### 阶段四批次 1.1 补完 —— 软换行**完整接线**（1.1a–d）
 >
 > **一句话结论**：1.1 交付的「折行层 + 探针」现在已经接进实时编辑器：

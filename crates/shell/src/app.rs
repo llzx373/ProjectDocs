@@ -4463,7 +4463,7 @@ fn open_selected_quick_file(hwnd: HWND, run: &mut WindowRun) {
         .and_then(|b| b.editing.as_ref())
         .is_some_and(|e| e.editor.readonly);
     close_quick_open(hwnd, run);
-    open_into_window(hwnd, run, &path, readonly, true, None);
+    open_into_window(hwnd, run, &path, readonly, true, None, true);
     // **跳转走的是与 `Ctrl+G` / `editor a.txt:12` 完全相同的那一条**：
     // `apply_scroll(ScrollRequest::ToLine)`。这是本项「复用命令行那条路径」的落点 ——
     // 没有第二条跳转实现。
@@ -4524,6 +4524,7 @@ fn open_selected_recent_file(hwnd: HWND, run: &mut WindowRun, row: usize) {
         readonly,
         true,
         None,
+        true,
     );
 }
 
@@ -5182,7 +5183,7 @@ fn results_confirm(hwnd: HWND, run: &mut WindowRun) {
         .and_then(|b| b.editing.as_ref())
         .is_some_and(|e| e.editor.readonly);
     // ② 打开（已开着就切过去）+ 滚到那一行 —— **与 `Ctrl+G` 同一条路径**。
-    open_into_window(hwnd, run, &path, readonly, true, None);
+    open_into_window(hwnd, run, &path, readonly, true, None, true);
     apply_scroll(hwnd, run, crate::scroll::ScrollRequest::ToLine(nav.line));
     // ③ 把光标摆到命中上（见本函数文档的「为什么必须显式做」）。
     select_result_hit(hwnd, run, &nav);
@@ -5515,6 +5516,7 @@ pub fn open_into_window(
     readonly: bool,
     index_enabled: bool,
     manual_tier: Option<projectdocs_text::Tier>,
+    record_recent: bool,
 ) -> bool {
     let target = std::path::PathBuf::from(path);
     // ① 已经开着：切过去。判据用**全路径相等**（`Documents::position_of` 的语义）。
@@ -5532,7 +5534,7 @@ pub fn open_into_window(
         // 不记的话，那个文件只会在**第一次**打开那一刻留在列表里，之后被
         // 别的条目一路挤到第 30 位之后。
         let moved = activate_document(hwnd, run, i);
-        if moved {
+        if moved && record_recent {
             record_recent_file(run, Some(target.as_path()));
         }
         return moved;
@@ -5624,7 +5626,9 @@ pub fn open_into_window(
     // 之前就取好。用 `target` 而不是 `active()`：两者在本函数里指向同一个文件，
     // 但 `active()` 是容器内部状态 —— 而这条记录与被打开的文件**逐字相同**
     // 更好查（`PDC_DEBUG_RECENT=1` 那一行印出来的就是它）。
-    record_recent_file(run, Some(recorded.as_path()));
+    if record_recent {
+        record_recent_file(run, Some(recorded.as_path()));
+    }
     rebuild_after_switch(hwnd, run);
     true
 }
@@ -9965,7 +9969,7 @@ fn tree_click(hwnd: HWND, run: &mut WindowRun, row: usize) {
             .active()
             .and_then(|b| b.editing.as_ref())
             .is_some_and(|e| e.editor.readonly);
-        open_into_window(hwnd, run, &path.to_string_lossy(), readonly, true, None);
+        open_into_window(hwnd, run, &path.to_string_lossy(), readonly, true, None, true);
         return;
     }
     // 目录：先登记（节点号才存在），再切换展开状态。
@@ -12452,7 +12456,7 @@ mod tests {
         ]);
         let mut run = run_with_one_document(&files[0]);
         let hwnd = HWND(std::ptr::null_mut());
-        assert!(open_into_window(hwnd, &mut run, files[1].str(), false, false, None));
+        assert!(open_into_window(hwnd, &mut run, files[1].str(), false, false, None, false));
         assert_eq!(run.documents.len(), 2, "第二个文件变成了一个标签");
         assert_eq!(run.documents.active_index(), 1, "新开的那个是活动的");
         with_cell(|c| {
@@ -12461,7 +12465,7 @@ mod tests {
             assert_eq!(strip.active, Some(1));
         });
         // 同一个路径再来一次：**不**多开。
-        open_into_window(hwnd, &mut run, files[1].str(), false, false, None);
+        open_into_window(hwnd, &mut run, files[1].str(), false, false, None, false);
         assert_eq!(run.documents.len(), 2, "同一路径不该开第二个标签");
 
         drop(gate);
@@ -12478,7 +12482,7 @@ mod tests {
         let mut run = run_with_one_document(&files[0]);
         let absent = projectdocs_testutil::TempPath::missing("shell/app", "fail-absent");
         let hwnd = HWND(std::ptr::null_mut());
-        assert!(open_into_window(hwnd, &mut run, absent.str(), false, false, None));
+        assert!(open_into_window(hwnd, &mut run, absent.str(), false, false, None, false));
         assert_eq!(run.documents.len(), 2, "打开失败也要有一个标签");
         assert!(
             run.documents.active().unwrap().error().is_some(),
@@ -12970,7 +12974,7 @@ mod tests {
         // 清掉这个工作区在 store 里的历史（见上面 ②）。传**文件**路径，
         // 让 `workspace_of` 与生产路径算出同一个键。
         clear_recent_store_for(second.path());
-        assert!(open_into_window(hwnd, &mut run, second.str(), false, false, None));
+        assert!(open_into_window(hwnd, &mut run, second.str(), false, false, None, true));
         // ① 这次打开**记下了**：列表里第一条是刚打开的那个。
         let recent = run.recent.as_ref().expect("打开之后要有一份最近文件");
         assert_eq!(recent.list.get(0), Some(second.path()), "刚打开的必须在第一位");
@@ -12983,7 +12987,7 @@ mod tests {
         );
         // ③ 再打开**另一个**（同目录）文件：它跳到第一位，两个都在。
         let third = projectdocs_testutil::TempPath::with_name("shell/app", "rec-third", b"c\n");
-        assert!(open_into_window(hwnd, &mut run, third.str(), false, false, None));
+        assert!(open_into_window(hwnd, &mut run, third.str(), false, false, None, true));
         let recent = run.recent.as_ref().unwrap();
         assert_eq!(recent.list.get(0), Some(third.path()), "后打开的在前");
         assert_eq!(recent.list.get(1), Some(second.path()), "先打开的在后面");
@@ -14228,6 +14232,8 @@ fn search_action(hwnd: HWND, run: &mut WindowRun, action: crate::search_panel::A
         Action::Previous => goto_hit(hwnd, run, false),
         Action::ReplaceOne => replace_current(hwnd, run),
         Action::ReplaceAll => replace_all(hwnd, run),
+        // **阶段四 2.2**：全量替换预览（`Alt+P`）。
+        Action::PreviewDiff => open_replace_preview(hwnd, run),
         Action::ToggleCase | Action::ToggleWord => {
             let changed = match run.search.as_mut() {
                 Some(st) => {
@@ -14511,6 +14517,106 @@ fn replace_all(hwnd: HWND, run: &mut WindowRun) {
             invalidate(hwnd, DirtyRegion::status_only());
         }
     }
+}
+
+/// **阶段四 2.2**：`Alt+P` —— 把「全部替换会变成什么样」写成只读的 `*.diff` 标签页。
+///
+/// # 流程
+///
+/// ① 取当前替换条的 `hits` 与替换串（**同一份命中集**，不重新搜索）；
+/// ② `core::preview_replace_diff` 按命中窗口生成真 hunk（不读全文）；
+/// ③ `replace_preview::write_preview` 写成一份统一 diff 快照；
+/// ④ `open_into_window(..., readonly=true, record_recent=false)` 打开它。
+///
+/// # 为什么先 `close_search`
+///
+/// 预览是一个**独立的只读标签**。搜索条属于「上一个文档的编辑会话」，带着它切到
+/// 预览标签会让用户以为可以在预览里继续按 `Alt+Enter`（那会去替换预览文件 —— 而它
+/// 是只读的）。所以打开预览之前先收起搜索条；`hits` / 替换串已经拷出来了。
+///
+/// # 没有可见差异时
+///
+/// 不写文件、不开标签，只在状态栏说「没有可见的行级差异」—— 一份空 diff 文件对用户
+/// 没有价值，只会让 `.pdc-tmp` 多一个垃圾。
+fn open_replace_preview(hwnd: HWND, run: &mut WindowRun) {
+    let Some(st) = run.search.as_ref() else {
+        return;
+    };
+    if !st.panel.is_replace_mode() {
+        return;
+    }
+    if st.job.is_some() {
+        set_save_status(Some("搜索还在进行，等一下再预览".into()));
+        invalidate(hwnd, DirtyRegion::status_only());
+        return;
+    }
+    if st.hits.is_empty() {
+        set_save_status(Some("没有可预览的命中".into()));
+        invalidate(hwnd, DirtyRegion::status_only());
+        return;
+    }
+    let replacement = st.panel.replace_bytes().to_vec();
+    let hits = st.hits.clone();
+    let Some(path) = run.documents.active().map(|b| b.path().to_path_buf()) else {
+        set_save_status(Some("当前没有可预览的文档".into()));
+        invalidate(hwnd, DirtyRegion::status_only());
+        return;
+    };
+    let diff = {
+        let Some(doc) = run
+            .documents
+            .active_mut()
+            .and_then(|b| b.opened.doc.as_mut())
+        else {
+            set_save_status(Some("当前文档还没打开".into()));
+            invalidate(hwnd, DirtyRegion::status_only());
+            return;
+        };
+        projectdocs_core::preview_replace_diff(doc, &hits, &replacement, 3)
+    };
+    if diff.hunks.is_empty() {
+        set_save_status(Some(format!(
+            "替换预览：没有可见的行级差异（命中 {} 处）",
+            hits.len()
+        )));
+        invalidate(hwnd, DirtyRegion::status_only());
+        return;
+    }
+    let (old_label, new_label) = crate::replace_preview::labels(&path);
+    let file = match crate::replace_preview::write_preview(&diff, &old_label, &new_label, &path) {
+        Ok(p) => p,
+        Err(e) => {
+            set_save_status(Some(format!("替换预览写不出：{e}")));
+            invalidate(hwnd, DirtyRegion::status_only());
+            return;
+        }
+    };
+    close_search(hwnd, run);
+    let ok = open_into_window(
+        hwnd,
+        run,
+        &file.to_string_lossy(),
+        true,
+        false,
+        None,
+        false,
+    );
+    let tail = if diff.truncated {
+        format!("；输出截断：还有 {} 个 hunk 未显示", diff.omitted_hunks)
+    } else {
+        String::new()
+    };
+    if ok {
+        set_save_status(Some(format!(
+            "替换预览：{} 个 hunk（+{} −{}）{tail}",
+            diff.hunks.len(),
+            diff.added,
+            diff.removed
+        )));
+    } else {
+        set_save_status(Some(format!("预览文件打不开：{}", file.display())));
+    }
+    invalidate(hwnd, DirtyRegion::status_only());
 }
 
 /// 当前文档长度（`0` = 没有文档）。替换之后把光标夹回合法范围要用它。

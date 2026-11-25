@@ -181,6 +181,7 @@ const VK_C: u16 = 0x43;
 const VK_W: u16 = 0x57;
 /// `Alt+R`（「仅在选区」）。`R` 的虚拟键码与 ASCII 大写字母一致。
 const VK_R: u16 = 0x52;
+const VK_P: u16 = 0x50;
 const VK_F3: u16 = 0x72;
 /// 一个与搜索无关的字母键（`j`）。
 const VK_J: u16 = 0x4A;
@@ -225,6 +226,16 @@ fn alt_c_and_alt_w_toggle_the_two_options() {
     // 不带 Alt 的 `c` / `w` 是被吞掉的字符键（由 `WM_CHAR` 送进面板）。
     assert_eq!(key_action(VK_C, false, false, false, false), Action::Swallow);
     assert_eq!(key_action(VK_W, false, false, false, false), Action::Swallow);
+}
+
+#[test]
+fn alt_p_previews_only_in_replace_mode() {
+    // 2.2：`Alt+P` 是「全量替换预览」。
+    assert_eq!(key_action(VK_P, false, false, true, true), Action::PreviewDiff);
+    // 查找条里没有「替换之后」可预览：吞掉，不落到正文。
+    assert_eq!(key_action(VK_P, false, false, true, false), Action::Swallow);
+    // 不带 Alt 的 `p` 是字符键（由 `WM_CHAR` 送进面板）。
+    assert_eq!(key_action(VK_P, false, false, false, true), Action::Swallow);
 }
 #[test]
 fn every_other_key_is_swallowed_so_it_cannot_reach_the_document() {

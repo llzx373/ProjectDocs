@@ -110,6 +110,8 @@ mod quickopen;
 mod recent;
 mod reload;
 mod recovery;
+// **阶段四 2.2**：替换预览的只读标签页 —— 把真 hunk 写成一份 `*.diff` 快照。
+mod replace_preview;
 mod report;
 // **批次 3.2（PLAN §5 / FR-3.7）**：项目搜索的**结果列表**（自绘、虚拟化）+ 点击导航。
 // 与 `quickopen` / `chain` / `filetree` 同一个形状：纯逻辑、零 Win32。它把「列表里
@@ -388,6 +390,9 @@ fn main() -> ExitCode {
     }
 
     match &parsed.action {
+        // **阶段四 2.2**：`--preview-replace` —— 全量替换预览（无窗口、不写文件）。
+        // 放在最前面：它吃 `--find` / `--replace-with` 的取值，不能把这些值当成路径。
+        Action::Open { path, .. } if parsed.preview.enabled => preview_replace_run(path, &parsed),
         // **批次 3.2**：`--search-probe <目录>` —— 项目搜索的**首结果**实测。
         //
         // # 为什么它排在 `Action::Open` 那一段**之前**
@@ -528,6 +533,118 @@ fn main() -> ExitCode {
         Action::Open { path, .. } if parsed.reload_probe => reload_probe(path, &parsed),
         Action::Open { path, .. } => run(path, &parsed, &mut trace),
     }
+}
+
+/// **阶段四 2.2**：`--preview-replace --find <模式> --replace-with <文本> <文件>`
+/// —— 输出「全部替换」会产生的统一 diff，**不写文件**。
+///
+/// # 它回答什么
+///
+/// 「AI 想改这个文件，人想先看会变成什么样」。与编辑器里的 `Alt+P` 走**同一条**
+/// 核心路径（`search_all` → `preview_replace_diff` → 统一 diff），区别只是输出到
+/// stdout 而不是写一个只读标签页。
+///
+/// # 输出与退出码
+///
+/// - 默认：统一 diff 到 stdout、一行摘要到 stderr；`--json` 一行 JSON；
+/// - 成功即 **0**（没有命中也是 0，`identical:true` / 空输出）；
+/// - 文件打不开 **1**；模式不合法（空 / 正则元字符）**2**。
+fn preview_replace_run(path: &str, parsed: &ParsedArgs) -> ExitCode {
+    use std::io::Write as _;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    let file = std::path::Path::new(path);
+    if !file.is_file() {
+        eprintln!("editor {VERSION}：--preview-replace 需要一个文件，得到 {path}");
+        return ExitCode::from(cli::EXIT_FAILURE);
+    }
+    let Some(find) = parsed.preview.find.as_deref() else {
+        eprintln!("editor {VERSION}：--preview-replace 需要 --find <模式>");
+        return ExitCode::from(cli::EXIT_USAGE);
+    };
+    let Some(replacement) = parsed.preview.replace_with.as_deref() else {
+        eprintln!("editor {VERSION}：--preview-replace 需要 --replace-with <文本>（可以是空串）");
+        return ExitCode::from(cli::EXIT_USAGE);
+    };
+    let mut doc = match projectdocs_core::Document::open(file) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("editor {VERSION}：打开 {path} 失败：{e}");
+            return ExitCode::from(cli::EXIT_FAILURE);
+        }
+    };
+    let options = projectdocs_core::SearchOptions {
+        case_sensitive: parsed.preview.case_sensitive,
+        whole_word: parsed.preview.whole_word,
+    };
+    let pattern = match projectdocs_core::Pattern::from_str(find, options) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("editor {VERSION}：--find {find:?} 不合法：{}", e.message());
+            return ExitCode::from(cli::EXIT_USAGE);
+        }
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let hits = projectdocs_core::search_all(&mut doc, &pattern, cancel).0;
+    let diff = projectdocs_core::preview_replace_diff(&mut doc, &hits, replacement.as_bytes(), 3);
+    let new_label = format!("{path}（替换后）");
+
+    if parsed.json {
+        let unified = diff.unified_lossy(path, &new_label);
+        let diff_bytes = diff.unified_bytes(path, &new_label).len();
+        println!(
+            concat!(
+                "{{\"probe\":\"preview-replace\",\"ok\":true,\"exit_code\":0,",
+                "\"path\":\"{}\",\"find\":\"{}\",\"replace\":\"{}\",",
+                "\"matches\":{},\"identical\":{},\"added\":{},\"removed\":{},",
+                "\"hunks\":{},\"truncated\":{},\"omitted_hunks\":{},",
+                "\"bytes_read\":{},\"diff_bytes\":{},\"unified_diff\":\"{}\"}}"
+            ),
+            report::escape(path),
+            report::escape(find),
+            report::escape(replacement),
+            hits.len(),
+            diff.identical,
+            diff.added,
+            diff.removed,
+            diff.hunks.len(),
+            diff.truncated,
+            diff.omitted_hunks,
+            diff.bytes_read,
+            diff_bytes,
+            report::escape(&unified),
+        );
+        return ExitCode::from(cli::EXIT_OK);
+    }
+
+    if diff.hunks.is_empty() {
+        eprintln!(
+            "替换预览 {path}：命中 {} 处，没有可见的行级差异",
+            hits.len()
+        );
+        return ExitCode::from(cli::EXIT_OK);
+    }
+    let bytes = diff.unified_bytes(path, &new_label);
+    let mut out = std::io::stdout().lock();
+    if let Err(e) = out.write_all(&bytes).and_then(|()| out.flush()) {
+        eprintln!("editor {VERSION}：--preview-replace 写 stdout 失败：{e}");
+        return ExitCode::from(cli::EXIT_FAILURE);
+    }
+    eprintln!(
+        "替换预览 {path}：命中 {} 处；+{} -{}，{} 个 hunk；读了 {} 字节{}",
+        hits.len(),
+        diff.added,
+        diff.removed,
+        diff.hunks.len(),
+        diff.bytes_read,
+        if diff.truncated {
+            format!("（输出截断：还有 {} 个 hunk 未显示）", diff.omitted_hunks)
+        } else {
+            String::new()
+        }
+    );
+    ExitCode::from(cli::EXIT_OK)
 }
 
 /// **阶段四 2.1**：`--diff <a> <b>` —— 行级统一 diff（无窗口）。
@@ -2631,6 +2748,7 @@ fn run_with_title(
                         parsed.readonly,
                         !parsed.no_index,
                         parsed.tier,
+                        true,
                     );
                     opened_extra += 1;
                     // 打开失败的文件仍然进容器（`Documents` 的 I1 允许空缓冲），
