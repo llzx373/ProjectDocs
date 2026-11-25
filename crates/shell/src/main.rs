@@ -721,6 +721,188 @@ fn results_probe(root: &str, parsed: &ParsedArgs) -> ExitCode {
     ExitCode::from(cli::EXIT_OK)
 }
 
+/// 三条查询的**来源**：它们是怎么从清单里推出来的（或推不出时为什么）。
+///
+/// # 为什么它必须进 JSON
+///
+/// 阶段二那次假断言（`run.ps1` 用 `--pattern needle` 搜一个不含 `needle` 的
+/// 文件，`first_hit_us = null` 却静默通过一个阶段）之所以能藏住，是因为**读 JSON
+/// 的人看不出来**「这条查询注定 0 命中」。同一个错误在本探针上复发过一次：
+/// `const QUERIES: [&str; 3] = ["f1", "f", "fil"];` 里的 `f1` 在真实源码树上
+/// 几乎必然 0 命中，于是那条 100 ms 验收永远在测「0 命中的查询有多快」。
+///
+/// 所以查询的**来历**和它的**数字**一样重要：`derived: true` 表示三条都从
+/// 清单里的真实文件名推出来（因此 0 命中是**真问题**）；`derived: false` 表示
+/// 推不出来（空仓库、或清单里全是推不出查询的名字），这时 `reason` 说明为什么。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DerivedQueries {
+    /// 三条查询（1 / 2 / 3 字符各一条），全部是清单里某个**真实文件名的子串**。
+    queries: [String; 3],
+    /// 查询来源的一句话说明（进 JSON 的 `query_source`，也印在人读输出里）。
+    source: String,
+    /// 是不是从清单里推出来的（`false` = 判据必须跳过，且必须**明说**）。
+    derived: bool,
+}
+
+/// 从**清单本身**推出三条查询（1 / 2 / 3 字符各一条），三条都保证有命中。
+///
+/// # 为什么不能写死
+///
+/// 这里原来写的是 `const QUERIES: [&str; 3] = ["f1", "f", "fil"];`。`f` 与 `fil`
+/// 在任何有 `file*.rs` 的仓库里都能命中，而 `f1` 什么也匹配不上 —— 探针在
+/// `crates\core\src` 上的实测就是 `matched: 0` 加退出码 1。于是一个**写死的、
+/// 注定红的**查询把整条探针永久判红，连带让 2.2 那条真验收（3 字符 < 100 ms）
+/// 失去可信度：一个永远红的断言和永远绿的断言一样没人看（本文件 843-858 行
+/// 自己论证过这件事：「噪音比没有断言更糟」）。
+///
+/// `chain_probe` 已经踩过同一个坑并且修好了（那三条 `文件:行` / `#文本` /
+/// `@符号` 的查询都从清单里推），本函数照它的思路与注释风格：**查询是从被测
+/// 数据里长出来的**，于是「0 命中」在这个探针上是一个真问题。
+///
+/// # 挑法（三条都来自真实文件名的**前缀**子串）
+///
+/// 对清单里的每个文件（跳过目录）取它的**文件名**（最后一段去掉扩展名），
+/// 只看 `[a-z0-9_]` 这些小写字母/数字/下划线（模糊匹配是大小写不敏感的，而
+/// 分隔符不进文件名段）：
+///
+/// | 字符数 | 挑法 | 为什么 |
+/// |---|---|---|
+/// | 1 | 第一个长度 ≥ 3 的文件名的第 1 个字符 | 1 字符是**最坏情况**（候选最多、排序最贵），它必然命中那一个文件 |
+/// | 2 | 同一个名字的第 1–2 个字符 | 与 1 字符**同源**、但更窄；两条必然不同（长度不同）|
+/// | 3 | 全清单里**命中数适中**的那个 3 字符前缀 | 见下 |
+///
+/// # 3 字符那条为什么不取「第一个名字的前 3 个字符」
+///
+/// 那是写死 `f1` 的另一种形态：它只保证「至少命中 1 条」。而 `rank` 的成本几乎
+/// 全在「过滤整份清单 + 排序」上，**只有 1 条候选的查询测不出排序那一段**。
+/// 反之 `src` 这种到处都有的查询会命中每个 `src/` 下的文件 —— 那是 1 字符
+/// 查询已经覆盖的最坏情况。所以 3 字符那条挑的是**命中数适中**的那一个：
+///
+/// - 下界 `hits ≥ 2`：排掉「只有一条候选」的（那种查询把
+///   `select_nth_unstable` + `sort` 的排序面缩到几乎为零，测不出东西）。
+/// - 上界 `hits ≤ len / 4`：排掉「命中比例过高」的（那与 1 字符重复，且大概率
+///   是 `src` / `doc` 这类目录名 —— 挑它等于又把 1 字符测了一遍）。
+///
+/// 在满足上下界的候选里，取「命中数与 `len / 8` 最接近」的那一个（平手时取
+/// 字典序小的，保证同一个仓库两次跑给出同一条 —— 否则同一个 `--json` 两次会
+/// 不一样）。**注意上下界只用名字段估**：`hits` 是「有多少个文件的名字含它」，
+/// 而 `rank` 的 `matched` 还包含路径里其它段（目录名）的贡献，所以真实 `matched`
+/// 只会 ≥ 这个数 —— 上下界因此是**保守**的，不会挑出一条 0 命中的查询。
+///
+/// 没有一个候选满足上下界时（清单很小：几十个文件名里挑不出一个「命中 2 条以上
+/// 但不过半」的 3 字符前缀），挑**命中数最多但 > 1** 的那一个；连那个都没有
+/// （所有 3 字符前缀只命中自己）才退回第一个名字的前 3 个字符。两条退化路径都
+/// 一定命中，`source` 里如实写出是哪一条 —— 不假装它是「挑过的」。
+///
+/// # 推不出来时
+///
+/// 清单为空、或里面全是目录/无可用名字的文件名（空仓库）时返回 `None`。调用方
+/// 必须**跳过**判据并明说理由 —— 与 `chain_probe` 里 `text_bytes > 0 && hits == 0`
+/// 的形状完全一致：先证明「确实有东西可测」，再要求命中。
+fn derive_probe_queries(catalog: &crate::quickopen::Catalog) -> Option<DerivedQueries> {
+    /// 文件名里可以进查询的字节（模糊匹配按字节比、且大小写不敏感，所以只留小写
+    /// 字母/数字/下划线：一个 `.` 或 `-` 既不该出现在「最坏情况」查询里，也会
+    /// 让 1/2 字符那条变成「一个分隔符类字符」而失去意义）。
+    fn usable(b: u8) -> bool {
+        b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'
+    }
+    /// 一条路径的**文件名段**（去掉扩展名），只保留 `[a-z0-9_]` 前缀部分。
+    ///
+    /// 取「前缀」而不是「任意子串」：前缀一定也出现在完整路径上（文件名在最
+    /// 后一段），而任意子串的命中数无法从「有多少个文件含有它」推出来 —— 那要
+    /// 跑一遍 `rank`，而这里只是想挑一条**便宜但有效**的查询。
+    fn stem_prefix(p: &str) -> &str {
+        let name = p.rsplit('/').next().unwrap_or(p);
+        let stem = match name.rfind('.') {
+            Some(i) => &name[..i],
+            None => name,
+        };
+        let end = stem.bytes().position(|b| !usable(b)).unwrap_or(stem.len());
+        &stem[..end]
+    }
+    // ① 收集「可用名字」（< 3 个字符的名字推不出 3 字符查询，直接跳过）。
+    let mut names: Vec<&str> = Vec::new();
+    for i in 0..catalog.len() {
+        let Some(p) = catalog.path(i) else { continue };
+        if catalog.entry(i).is_some_and(|e| e.is_dir()) {
+            continue;
+        }
+        let stem = stem_prefix(p);
+        if stem.len() >= 3 {
+            names.push(stem);
+        }
+    }
+    let first = *names.first()?;
+    // ② 1 / 2 字符：取第一个可用名字的前缀。两条必然不同（长度不同），
+    //    而且都**保证**命中那个文件（前缀是完整路径的子串）。
+    let q1 = first[..1].to_string();
+    let q2 = first[..2].to_string();
+    // ③ 3 字符：选命中数适中的那个。命中数用**名字段的子串出现次数**数，不跑
+    //    `rank`：名字段包含它 ⟹ 完整路径包含它，所以这是一个**下界口径**，
+    //    足够用来挑，也足够保证「挑出来的一定命中」。
+    let upper = (names.len() / 4).max(2);
+    let target = (names.len() / 8).max(2);
+    // ① 先按「适中区间」挑；② 挑不到就退到「命中数最多且 > 1」；③ 再挑不到
+    //    才退到第一个名字（它一定命中）。三档都**保证命中**，差别只是排序面。
+    let mut best: Option<(usize, &str)> = None;
+    let mut fallback: Option<(usize, &str)> = None;
+    for name in &names {
+        let t = &name[..3];
+        let hits = names.iter().filter(|n| n.contains(t)).count();
+        // 退化档①：任何命中数 > 1 的都比「只有自己」强（排序面更大）。
+        if hits > 1 {
+            let better = match fallback {
+                None => true,
+                Some((bh, bt)) => hits > bh || (hits == bh && t < bt),
+            };
+            if better {
+                fallback = Some((hits, t));
+            }
+        }
+        if hits < 2 || hits > upper {
+            continue;
+        }
+        // 「与目标最接近」优先；平手取字典序小的（确定性）。
+        let better = match best {
+            None => true,
+            Some((bh, bt)) => {
+                let d_new = hits.abs_diff(target);
+                let d_old = bh.abs_diff(target);
+                d_new < d_old || (d_new == d_old && t < bt)
+            }
+        };
+        if better {
+            best = Some((hits, t));
+        }
+    }
+    let (q3, note) = match best.or(fallback) {
+        Some((hits, t)) => (
+            t.to_string(),
+            format!("{hits} 个文件的名字含它，命中数适中"),
+        ),
+        // 最后一档：所有 3 字符前缀都只命中自己（清单里只有几个文件）。
+        // 第一个名字的前 3 个字符**一定**命中，所以这一条仍然是「真查询」，
+        // 只是排序面窄 —— 如实说出来，不假装它是挑过的。
+        None => (
+            first[..3].to_string(),
+            "清单太小（每个 3 字符前缀都只命中一个文件）—— 取第一个名字，排序面窄".to_string(),
+        ),
+    };
+    // ④ 三条必须彼此不同。1/2/3 字符长度不同，所以它们天然不同；这一步是
+    //    **结构性**的确认（将来有人改了挑法，这里会立刻红而不是悄悄退化）。
+    if q1 == q2 || q1 == q3 || q2 == q3 {
+        return None;
+    }
+    Some(DerivedQueries {
+        source: format!(
+            "从清单里的真实文件名推出（首个可用文件名 {first:?} → 1/2 字符；\
+             3 字符取自 {q3:?}，{note}）"
+        ),
+        queries: [q1, q2, q3],
+        derived: true,
+    })
+}
+
 /// **批次 2.2 的验收命令**：建一份清单，然后量「3 字符 → 候选」的耗时。
 ///
 /// ```text
@@ -792,12 +974,24 @@ fn quickopen_probe(root: &str, parsed: &ParsedArgs) -> ExitCode {
         ..crate::traverse::Options::quick_open()
     };
     let mut unlinted = Catalog::new(dir);
-    let scan_nogit = unlinted.build_with(raw_opts, &RealScanner, &never);    // 三条查询：2 字符、1 字符（最坏情况：候选最多、排序最贵）、3 字符。
-    const QUERIES: [&str; 3] = ["f1", "f", "fil"];
+    let scan_nogit = unlinted.build_with(raw_opts, &RealScanner, &never);
+    // 三条查询：1 字符（最坏情况：候选最多、排序最贵）、2 字符、3 字符。
+    //
+    // # 它们**从清单里推出来**，不是写死的
+    //
+    // 这里原来是 `const QUERIES: [&str; 3] = ["f1", "f", "fil"];` —— 而 `f1` 在
+    // 真实源码树上几乎必然 0 命中（`crates\core\src` 上实测 `matched: 0`），于是
+    // 整条探针在绝大多数真实仓库上**永远红**。一个永远红的断言和永远绿的断言
+    // 一样没用，它还教人忽略红色。挑法见 [`derive_probe_queries`]。
+    let derived = derive_probe_queries(&warm);
+    // 推不出查询时**不跑**那三条计时：一个空串查询的 0 µs 不是「快」，是「没在
+    // 干活」—— 与 100 ms 验收同一条纪律。此时 `timings` 为空，JSON 的 `queries`
+    // 是空数组，`derived:false` + `query_source` 说明原因（读者不会把「没测」
+    // 读成「测得很好」）。
     const RUNS: usize = 30;
-    let mut timings: Vec<(&str, RankTiming)> = Vec::with_capacity(QUERIES.len());
-    for q in QUERIES {
-        timings.push((q, crate::quickopen::time_rank(&warm, q, RUNS)));
+    let mut timings: Vec<(&str, RankTiming)> = Vec::with_capacity(3);
+    for q in derived.as_ref().map(|d| d.queries.as_slice()).unwrap_or(&[]) {
+        timings.push((q.as_str(), crate::quickopen::time_rank(&warm, q, RUNS)));
     }
     // **批次 2.3**：三种链式写法的**解析 + 候选来源**各跑一遍。
     //
@@ -820,11 +1014,24 @@ fn quickopen_probe(root: &str, parsed: &ParsedArgs) -> ExitCode {
     // 成本 —— 那个数已经由上面的 `scan_us` 单独报过。
     let chain = chain_probe(&warm, dir);
     let mut ok = true;
+    // # 「0 命中必须红」这条纪律现在是**结构性**的，不是写死的
+    //
+    // 判据分两半，形状与下面 `text_bytes > 0 && hits == 0` 完全一致 ——
+    // 先证明「确实有东西可测」，再要求命中：
+    //
+    // ① 推不出查询（空仓库：清单里连一个非空的、可用的文件名都没有）：
+    //    `matched == 0` 是**正确答案**，跳过判据，但**必须明说**。判它失败会让
+    //    这条探针在 `.pdc-tmp` 那种空仓库上永远红，而那个红会被读成噪音。
+    // ② 推得出：三条都必须 `matched > 0`，否则红 —— 因为查询是从清单里真实
+    //    存在的文件名长出来的，0 命中只可能是**查询那条路径**坏了。
     for (q, t) in &timings {
         // 3 字符那条是硬验收；其余两条只报数，但它们各自的 ≤ 100 ms 也一并守 ——
         // 「1 字符最坏情况」若超线，那次按键同样会卡住用户。
-        if t.matched == 0 {
-            eprintln!("editor {VERSION}：查询 {q:?} 一条都没匹配上 —— 这个数字没有意义");
+        if derived.is_some() && t.matched == 0 {
+            eprintln!(
+                "editor {VERSION}：查询 {q:?} 一条都没匹配上 —— 它取自清单里真实存在的文件名，\
+                 所以 0 命中说明匹配路径坏了，这个数字没有意义"
+            );
             ok = false;
         }
         if t.max.as_millis() >= 100 {
@@ -834,6 +1041,27 @@ fn quickopen_probe(root: &str, parsed: &ParsedArgs) -> ExitCode {
             );
             ok = false;
         }
+    }
+    if let Some(d) = derived.as_ref() {
+        // 附带一条：三条必须彼此不同。判据在 `derive_probe_queries` 里也有，
+        // 但那里返回 `None` 与「空仓库」混在一起 —— 这里把它单独说清楚。
+        if d.queries[0] == d.queries[1]
+            || d.queries[0] == d.queries[2]
+            || d.queries[1] == d.queries[2]
+        {
+            eprintln!(
+                "editor {VERSION}：推出的三条查询里有重复（{:?}）—— 1/2/3 字符必须各一条",
+                d.queries
+            );
+            ok = false;
+        }
+    } else {
+        eprintln!(
+            "editor {VERSION}：--quickopen-probe 在 {root} 上推不出可用的查询\
+             （清单 {} 条里没有一个带 ≥3 字符文件名的非目录条目）—— \
+             未命中是正确答案，判据已跳过",
+            warm.len()
+        );
     }
     // **批次 2.3** 的三条判据：每种写法都必须在**这条真实的仓库**上找到东西。
     //
@@ -856,7 +1084,12 @@ fn quickopen_probe(root: &str, parsed: &ParsedArgs) -> ExitCode {
     // 是 2000，但 `bytes_scanned` 是 **0**。在那样的仓库上「零命中」是正确的
     // 答案（没有内容可命中），判它失败会让这条探针在那个基准仓库上永远红 ——
     // 而那个红会被读成噪音，噪音比没有断言更糟。
-    if chain.file_line_hit.is_none() {
+    if chain.file_line_hit.is_none() && chain.file_line_query.is_empty() {
+        // 空仓库（连一个 `.rs`/`.md` 都没有）：`chain_probe` 的 `文件:行` 查询
+        // 根本没造出来，所以「没找到」是它**没有东西可测**，不是它坏了 ——
+        // 与上面那三条查询同一个形状：推不出来就跳过并明说（理由已由上面的
+        // 「查询来源」那一行说明）。判它失败会让这条探针在空仓库上永远红。
+    } else if chain.file_line_hit.is_none() {
         eprintln!(
             "editor {VERSION}：`文件:行` 在 {root} 里一个文件都没找到（查询 {:?}）",
             chain.file_line_query
@@ -900,7 +1133,7 @@ fn quickopen_probe(root: &str, parsed: &ParsedArgs) -> ExitCode {
             })
             .collect();
         println!(
-            "{{\"probe\":\"quickopen\",\"root\":\"{}\",\"files\":{},\"dirs_read\":{},\"scan_us\":{},\"scan_io_us\":{},\"scan_us_warm\":{},\"scan_io_us_warm\":{},\"queries\":[{}],\"fs_reads_before\":{},\"recent_reads_before\":{},\"chain\":{},\
+            "{{\"probe\":\"quickopen\",\"root\":\"{}\",\"files\":{},\"dirs_read\":{},\"scan_us\":{},\"scan_io_us\":{},\"scan_us_warm\":{},\"scan_io_us_warm\":{},\"queries\":[{}],\"query_source\":\"{}\",\"derived\":{},\"fs_reads_before\":{},\"recent_reads_before\":{},\"chain\":{},\
              \"walk\":{{\"seen\":{},\"gitignored\":{},\"blacklisted\":{},\"binary\":{},\"gitignore_files\":{},\"gitignore_rules\":{},\"gitignore_skipped\":{},\"cancelled\":{},\"truncated\":{}}},\
              \"no_gitignore\":{{\"files\":{},\"scan_us_warm\":{},\"gitignored\":{},\"blacklisted\":{}}},\"ok\":{}}}",
             report::escape(root),
@@ -911,6 +1144,13 @@ fn quickopen_probe(root: &str, parsed: &ParsedArgs) -> ExitCode {
             scan_warm.as_micros(),
             warm.io_took().as_micros(),
             queries.join(","),
+            report::escape(
+                derived
+                    .as_ref()
+                    .map(|d| d.source.as_str())
+                    .unwrap_or("推不出可用查询（空仓库 / 清单里没有带 ≥3 字符文件名的文件）")
+            ),
+            derived.is_some(),
             fs_reads_before,
             recent_reads_before,
             chain.to_json(),
@@ -966,6 +1206,15 @@ fn quickopen_probe(root: &str, parsed: &ParsedArgs) -> ExitCode {
                 t.p50.as_micros(),
                 t.max.as_micros()
             );
+        }
+        // 查询的**来历**必须与它的数字一起印：只读数字的人没法判断这次测的是
+        // 真东西还是一条注定 0 命中的串（阶段二那次就是这么被骗的）。
+        match derived.as_ref() {
+            Some(d) => eprintln!("  查询来源：{}", d.source),
+            None => eprintln!(
+                "  查询来源：推不出可用查询（清单里没有带 ≥3 字符文件名的文件）—— \
+                 未命中是正确答案，判据已跳过"
+            ),
         }
         // **批次 2.3**：三种链式写法各一行（命中了什么、扫了几个文件）。
         eprintln!("{}", chain.to_human());
@@ -2754,6 +3003,150 @@ mod tests {
         assert!(!t.input_ready_present, "没打点就是「没测」，不是「0 µs」");
         let j2 = report::json_line(&m2);
         assert!(j2.contains("\"t3_measured\":false"), "{j2}");
+    }
+
+    // ── 批次 0.2：`--quickopen-probe` 的「0 命中仍判绿」──
+    //
+    // 这三条测试守的是[`derive_probe_queries`]：**1 / 2 / 3 字符的查询都从
+    // 清单里的真实文件名推出来，且都保证命中**。
+    //
+    // # 它们怎么才会红（这是本批次的核心）
+    //
+    // 把推导改回写死（`["f1", "f", "fil"]`）→ `queries_are_derived_and_all_hit`
+    // 立刻红：`f1` 在一个 `addbuf.rs`/`index.rs`/… 的清单上 `matched == 0`。
+    // 把 3 字符那条改成「取第一个名字前三个字符」→ `three_letter_query_has_a_sortable_face`
+    // 红（那条查询只命中 1 条，测不出 `select_nth_unstable` + `sort`）。
+    //
+    // 造红实验的**实际过程**记在提交信息里：本批次确实把推导临时改回
+    // `["f1", "f", "fil"]` 跑过一次，确认这两条测试都红，然后恢复。
+
+    /// 一份「像真实源码树」的清单：测查询推导但**不建窗口、不碰目录**。
+    ///
+    /// 用 `#[cfg(test)]` 的 `Scanner` 替身（与 `quickopen::tests::FakeScanner`
+    /// 同一个形状，但那一个是私有的）：本测试只需要「清单里有这些文件名」，
+    /// 不需要真实文件系统。
+    struct NameList(&'static [&'static str]);
+
+    impl crate::quickopen::Scanner for NameList {
+        fn read_dir(
+            &self,
+            path: &std::path::Path,
+        ) -> std::io::Result<Vec<(String, bool)>> {
+            // 根（`root`）下返回全部名字；子目录一律「空」—— 于是这些名字都
+            // 落在根这一层，路径是 `name` 本身（推导只看文件名段，够了）。
+            if path.to_string_lossy().replace('\\', "/").ends_with("root") {
+                return Ok(self.0.iter().map(|n| ((*n).to_string(), false)).collect());
+            }
+            Ok(Vec::new())
+        }
+    }
+
+    /// 用一组文件名建一份清单（**零 IO**）。
+    fn catalog_of_names(names: &'static [&'static str]) -> crate::quickopen::Catalog {
+        let mut c = crate::quickopen::Catalog::new("root");
+        let never = std::sync::atomic::AtomicBool::new(false);
+        c.build_scanner(&NameList(names), &never);
+        assert!(c.is_complete(), "测试用的清单必须建完");
+        assert_eq!(c.len(), names.len(), "清单条数与给定名字数不符");
+        c
+    }
+
+    /// 一个真实源码模块目录的样子（`crates\core\src` 的缩写版）。
+    const SRC_NAMES: &[&str] = &[
+        "addbuf.rs",
+        "document.rs",
+        "edit.rs",
+        "error.rs",
+        "ids.rs",
+        "index.rs",
+        "indexfile.rs",
+        "lib.rs",
+        "map.rs",
+        "piece.rs",
+        "save.rs",
+        "search.rs",
+        "trace.rs",
+        "undo.rs",
+    ];
+
+    /// **本批次的主断言**：推出的三条查询在**有内容的清单**上都 `matched > 0`。
+    ///
+    /// 怎么才会红：把 `derive_probe_queries` 改回写死的 `["f1", "f", "fil"]`
+    /// （`f1` 在这份清单上 0 命中）—— 实测红。或者把三条改成「只保证 1/2 字符
+    /// 命中」而 3 字符随便挑一个不存在的串 —— 也红。
+    #[test]
+    fn queries_are_derived_and_all_hit() {
+        let c = catalog_of_names(SRC_NAMES);
+        let d = derive_probe_queries(&c).expect("这份清单必须推得出查询");
+        assert!(d.derived, "推出了就必须标 derived:true");
+        // ① **每一条都真的有命中** —— 这是本批次存在的原因，所以它排在第一位：
+        //    写死的 `["f1","f","fil"]` 在长度上也错（2/1/3），但先报「0 命中」
+        //    才说得清这个缺陷到底是什么。
+        //    用生产同一个 `rank` 量（不是另写一遍匹配）。
+        let mut out = Vec::new();
+        for q in &d.queries {
+            let stats = crate::quickopen::rank(&c, q, &mut out);
+            assert!(
+                stats.matched > 0,
+                "查询 {q:?} 在 {} 条清单上 0 命中 —— 这就是「0 命中仍判绿」那个缺陷回来了",
+                c.len()
+            );
+        }
+        // ② 长度：1 / 2 / 3 字符各一条。
+        let lens: Vec<usize> = d.queries.iter().map(|q| q.chars().count()).collect();
+        assert_eq!(lens, vec![1, 2, 3], "三条必须是 1/2/3 字符：{:?}", d.queries);
+        // ③ 彼此不同。
+        assert_ne!(d.queries[0], d.queries[1], "{:?}", d.queries);
+        assert_ne!(d.queries[0], d.queries[2], "{:?}", d.queries);
+        assert_ne!(d.queries[1], d.queries[2], "{:?}", d.queries);
+        // ④ 来源说明不能是空的（JSON 的 `query_source` 就是它）。
+        assert!(!d.source.is_empty());
+    }
+
+    /// 3 字符那条要有**可排序的面**：命中数 > 1 且不过半。
+    ///
+    /// 为什么需要这一条：只要求「`matched > 0`」的话，一条只命中 1 个文件的查询
+    /// 也能通过 —— 而 `rank` 的成本几乎全在「过滤整份清单 + 排序」上，1 条候选
+    /// 测不出那一段。那正是写死 `f1` 缺陷的另一半（它测的数是「0 命中的查询有
+    /// 多快」）。
+    ///
+    /// 怎么才会红：把 3 字符那条改成「取第一个名字前三个字符」（本项目清单上
+    /// 是 `add`，只命中 `addbuf.rs` 一条）—— 实测红。
+    #[test]
+    fn three_letter_query_has_a_sortable_face() {
+        let c = catalog_of_names(SRC_NAMES);
+        let d = derive_probe_queries(&c).expect("这份清单必须推得出查询");
+        let mut out = Vec::new();
+        let stats = crate::quickopen::rank(&c, &d.queries[2], &mut out);
+        assert!(
+            stats.matched > 1,
+            "3 字符查询 {:?} 只命中 {} 条 —— 排序面太小，测不出 select_nth_unstable + sort",
+            d.queries[2],
+            stats.matched
+        );
+        assert!(
+            stats.matched <= c.len(),
+            "命中数不该超过清单条数"
+        );
+    }
+
+    /// 空清单 / 推不出时返回 `None`（调用方据此**跳过**判据并明说）。
+    ///
+    /// 怎么才会红：让它对空清单返回 `Some(["", "", ""])` —— 那样调用方会拿三个
+    /// 空串查询跑 30 次并报 0 µs，正是「没在干活」被当成「很快」。
+    #[test]
+    fn an_empty_catalog_derives_nothing() {
+        let c = crate::quickopen::Catalog::new("root");
+        assert!(
+            derive_probe_queries(&c).is_none(),
+            "空清单必须推不出查询（调用方要跳过判据，而不是拿空串去测）"
+        );
+        // 只有短名字（< 3 字符）的清单也推不出三条。
+        let short = catalog_of_names(&["a.rs", "b.rs", "c.rs"]);
+        assert!(
+            derive_probe_queries(&short).is_none(),
+            "全是 <3 字符文件名的清单推不出 1/2/3 三条（未命中是正确答案）"
+        );
     }
 
     #[test]
