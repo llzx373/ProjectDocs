@@ -373,6 +373,7 @@ R3 的实测（保留作对照）：8 MiB 首屏布局 128 µs、1 GiB 150 µs �
 | [research/phase-3/RESULTS-batch-1.md](research/phase-3/RESULTS-batch-1.md) | **阶段三批次 1 成果** — 多文档模型：`Documents` 容器 + `active` 间接层、标签栏、每文件独立索引/侧车。含「5 文档互不干扰」与「1.3 的假断言」两条方法论记录 |
 | [research/phase-3/RESULTS-batch-2.md](research/phase-3/RESULTS-batch-2.md) | **阶段三批次 2 成果** — 文件树 + 快速打开 + 链式查询 + 最近文件。含「启动零目录读取」那条能红的断言与它被实测造红的证据、20 万文件 3 字符 8 ms 的口径 |
 | [research/phase-3/RESULTS-batch-3.md](research/phase-3/RESULTS-batch-3.md) | **阶段三批次 3 成果** — 项目级搜索：`.gitignore` 解析、结果列表虚拟化、**三份扫描实现收敛成两份**（含为什么不该合成一份）。首结果 120 ms、取消延迟 267 µs |
+| [research/phase-3/RESULTS-phase-3.md](research/phase-3/RESULTS-phase-3.md) | **阶段三总汇编** — 五批交付总表、与计划的偏差归因（**T3 超预算 9 倍且根因未定位**）、三条方法论收获、并行流程事故的复盘。**阶段三的数字以它为准** |
 | [SPEC.md](SPEC.md) | **需求与设计说明书** — 需求、架构、数据模型、性能设计、实施计划（§11 / §13 已按阶段二实测修订，修订处标了「修订」） |
 | [CHANGELOG.md](CHANGELOG.md) | **变更记录** — R0–R9 / P0–P9 的完整变更，含「现在能干什么 / 不能干什么」一览 |
 | [GUI-DEV-MODE.md](research/gui-mode/GUI-DEV-MODE.md) | **GUI 开发模式调查报告** — 选型结论、本机启动实测、待验项、开工建议 |
@@ -525,11 +526,12 @@ NTFS 不会自动把 `SetEndOfFile` 的结果标成稀疏，必须先打 `FSCTL_
 |---|---|---|
 | 一 | 只读浏览：分段映射 + 片段树 + 稀疏索引 + 渲染 | 2–3 周 |
 | 二 | 编辑与高亮：修改缓冲 + 撤销 + 保存 + 三层搜索 | 3–4 周 |
-| 三（上） | **进行中**：开工包 + 多文档模型 + 文件树/快速打开 + 项目搜索 + Markdown 自绘预览 | 5–7 周 |
+| 三（上） | **已完成**：开工包 + 多文档模型 + 文件树/快速打开 + 项目搜索 + Markdown 自绘预览 | 5–7 周 |
 
 详见 [SPEC.md](SPEC.md#11-分阶段交付) 与 **阶段三计划**
 [research/phase-3/PLAN.md](research/phase-3/PLAN.md)（含已拍板决策、批次分解、
-待定项与「明确不做」清单）。
+待定项与「明确不做」清单）；成果与偏差归因见
+[research/phase-3/RESULTS-phase-3.md](research/phase-3/RESULTS-phase-3.md)。
 
 ## 环境要求
 
