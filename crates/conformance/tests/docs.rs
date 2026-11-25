@@ -391,10 +391,13 @@ fn regex_search_is_documented_as_unimplemented() {
 #[test]
 fn diff_is_documented_as_implemented_and_exit_three_is_reserved() {
     let readme = read("README.md");
+    // 取**能力表**里的那一行，而不是「第一条含 `--diff` 的表格行」：
+    // 阶段四收尾新增的「阶段四实测」表也含 `--diff`，而它本来就不该写「已实现」。
+    // 这是批次 0 记过的同一类取数错误（判据对、范围错）。
     let line = readme
         .lines()
-        .find(|l| l.contains("--diff") && l.starts_with('|'))
-        .expect("README 能力表里必须有一行 --diff");
+        .find(|l| l.contains("--diff") && l.contains("差异对比") && l.starts_with('|'))
+        .expect("README 能力表里必须有一行 --diff（名字含「差异对比」）");
     assert!(
         line.contains("已实现"),
         "README 的 --diff 能力行必须标「已实现」：{line}"
