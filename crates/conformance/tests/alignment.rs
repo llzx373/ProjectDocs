@@ -428,6 +428,131 @@ fn readme_states_that_phase_three_is_delivered() {
     );
 }
 
+/// **阶段四收尾**：README 顶部必须承认**阶段四也已交付**。
+///
+/// # 它怎么才会红
+///
+/// 把「## 当前状态」改回只写到阶段三 —— 本条立刻红。它与上一条同一形状：
+/// **每交付一个阶段，顶部状态必须跟上；否则读者看到的是上一个阶段的事实。**
+#[test]
+fn readme_states_that_phase_four_is_delivered() {
+    let readme = read("README.md");
+    let head = readme
+        .split_once("## 当前状态")
+        .and_then(|(_, rest)| rest.split_once("### 现在能干什么"))
+        .map(|(h, _)| h)
+        .expect("README 必须有「## 当前状态」一节，且紧跟「### 现在能干什么」");
+    assert!(
+        head.contains("阶段四"),
+        "README 的「当前状态」必须提到阶段四 —— 阶段四已交付，只写到阶段三是落后"
+    );
+    assert!(
+        head.contains("已交付") || head.contains("验收"),
+        "README 的「当前状态」必须写明阶段四的交付状态"
+    );
+}
+
+/// **阶段四收尾**：SPEC §11 必须有一节「阶段四」，且交付表里点名四项
+/// 可编程接口与 T3。
+///
+/// # 它怎么才会红
+///
+/// 删掉 SPEC 的「### 阶段四 — …」一节，或把 `--diff` / 行区间读写 / 选区管道 /
+/// T3 中的任意一项从那一节删掉 —— 本条立刻红并指出缺了哪个关键词。
+///
+/// # 为什么判据是「关键词」而不是「数字」
+///
+/// 数字会随复跑漂（T3 的两次收尾复跑分别是 47,233 与 67,833 µs）。本节要守的是
+/// **「SPEC 有没有把这一阶段交付的东西写下来」**，不是具体测值 ——
+/// 测值以 `RESULTS-phase-4.md` 为准，且那里有它自己的硬断言。
+#[test]
+fn spec_has_a_phase_four_section() {
+    let spec = read("SPEC.md");
+    let phase4 = spec
+        .split_once("### 阶段四")
+        .and_then(|(_, rest)| rest.split_once("### 贯穿全程"))
+        .map(|(s, _)| s)
+        .expect("SPEC §11 必须有「### 阶段四」一节，且后面紧跟「### 贯穿全程」");
+    for kw in ["T3", "--diff", "行区间读写", "选区管道", "RESULTS-phase-4.md"] {
+        assert!(
+            phase4.contains(kw),
+            "SPEC 的阶段四一节缺少「{kw}」—— 它是该阶段交付表的一部分"
+        );
+    }
+}
+
+/// **阶段四收尾**：README 的「现在不能干什么」不得列出阶段四**已交付**的能力。
+///
+/// # 它怎么才会红
+///
+/// 把「另存为换编码 / 换行符」加回「现在不能干什么」—— 本条立刻红。
+/// 这正是收尾时发现的真缺陷：能力表第 216 行说它已实现，而「不能干什么」清单
+/// 仍写着「只做到另存到新路径」。两条人写的清单互相矛盾，而当时没有任何判据在读它们。
+///
+/// # 为什么参照物是 `RESULTS-phase-4.md` 的逐项状态表
+///
+/// 与 `readme_does_not_claim_delivered_features_are_missing` 同一条理由：
+/// 两张**人写的清单**对拍，比「人去对代码」可靠。第二列是交付表里的关键词，
+/// 第三列是任务号 —— 它必须与 ✅ 出现在**同一行**，否则是参照物先失效。
+#[test]
+fn readme_cannot_list_does_not_include_delivered_phase_four_features() {
+    // (README「不能干什么」里的关键词, 阶段四交付表里的关键词, 任务号)
+    let delivered: &[(&str, &str, &str)] = &[
+        ("另存为换编码", "另存为换编码", "1.4"),
+        ("实时重载", "实时重载", "1.2"),
+        ("自动换行", "自动换行", "1.1"),
+        ("--diff", "--diff", "2.1"),
+        ("全量 diff", "全量 diff", "2.2"),
+        ("行区间读写", "行区间读写", "2.3"),
+        ("选区管道", "--select", "2.4"),
+    ];
+    // 先核参照物：交付表里每一行都必须是 ✅。
+    let results = read("research/phase-4/RESULTS-phase-4.md");
+    let mut bad_ref = Vec::new();
+    for (readme_kw, table_kw, task) in delivered {
+        let line = results
+            .lines()
+            .find(|l| l.contains(task) && l.contains(table_kw));
+        match line {
+            Some(l) if l.contains('✅') => {}
+            Some(l) => bad_ref.push(format!(
+                "任务 {task}「{table_kw}」在阶段四交付表里不是 ✅：{l}"
+            )),
+            None => bad_ref.push(format!(
+                "阶段四交付表里找不到任务 {task}「{table_kw}」—— 本测试的参照物失效了\
+                 （README 侧的关键词是「{readme_kw}」）"
+            )),
+        }
+    }
+    assert!(
+        bad_ref.is_empty(),
+        "本测试的参照物（阶段四交付表）对不上，先修参照物再谈 README：\n  {}",
+        bad_ref.join("\n  ")
+    );
+
+    let cannot = readme_cannot_list();
+    assert!(
+        !cannot.is_empty(),
+        "README 的「现在不能干什么」清单解析为空 —— 那一节的列表格式变了"
+    );
+    let mut wrong = Vec::new();
+    for (readme_kw, _table_kw, task) in delivered {
+        for name in &cannot {
+            if name.contains(readme_kw) {
+                wrong.push(format!(
+                    "「现在不能干什么」里的「{name}」含「{readme_kw}」，\
+                     但阶段四任务 {task} 已交付"
+                ));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "README 把阶段四已交付的能力说成没做：\n  {}",
+        wrong.join("\n  ")
+    );
+}
+
 /// README 的文档索引必须列着**每一个** `research/phase-*/RESULTS*.md` 与 `PLAN.md`。
 ///
 /// # 它怎么才会红
