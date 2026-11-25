@@ -996,6 +996,10 @@ impl Grid {
     }
 
     /// 某行相对视口顶行的行号（`None` = 不在视口里）。
+    ///
+    /// **1.1c** 起生产路径走视觉行映射（`caret_rect_in` / `selection_rows_in`）。
+    /// 这个方法保留为**不换行时的参照实现**，由等价性测试逐值对拍。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn row_in_view(&self, line: u64) -> Option<usize> {
         let rel = line.checked_sub(self.top_line)?;
         (rel < self.rows()).then_some(rel as usize)
@@ -1042,6 +1046,10 @@ impl Grid {
     }
 
     /// 屏幕列 → 像素 x（相对正文文字左缘）。
+    ///
+    /// 与 [`row_in_view`](Self::row_in_view) 同一条：1.1c 之后只作为等价性测试的
+    /// 参照实现保留。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn x_of_column(&self, col: u32, char_width: i32) -> i32 {
         (col.min(self.columns) as i32).saturating_mul(char_width.max(1))
     }
@@ -1142,6 +1150,11 @@ fn word_span(row: &Row, rel: u32) -> (u32, u32) {
 ///
 /// 这是「字节 → 像素」那条链的最后一环。返回 `None` 表示光标不在视口里
 /// （正常情况下 `app.rs` 会先滚动到可见，走到 `None` 意味着那一帧不用画光标）。
+///
+/// **1.1c** 起生产路径是 [`caret_rect_in`]（视觉行版）；本函数保留为**不换行时
+/// 的参照实现**，`unwrapped_visual_functions_match_the_buffer_line_versions`
+/// 逐 offset 对拍两者。
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::type_complexity)]
 pub fn caret_rect(
     src: &mut dyn TextSource,
@@ -1238,6 +1251,10 @@ pub fn caret_rect_in(
 /// 选区在视口里占的每一行：`(相对行号, 起屏幕列, 止屏幕列)`。
 ///
 /// 只返回**可见**的行，所以一条 5 万行的选区也只产出一屏矩形。
+///
+/// **1.1c** 起生产路径是 [`selection_rows_in`]；本函数保留为参照实现（同一条
+/// 等价性测试）。
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn selection_rows(
     src: &mut dyn TextSource,
     grid: &Grid,

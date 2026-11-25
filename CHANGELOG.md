@@ -6,6 +6,23 @@
 
 ## [未发布]
 
+> ### 阶段四批次 1.1 补完 —— 软换行**完整接线**（1.1a–d）
+>
+> **一句话结论**：1.1 交付的「折行层 + 探针」现在已经接进实时编辑器：
+> 光标 / 选区 / 鼠标命中 / 当前行高亮 / 行号槽 / 滚轮与 Page / Up-Down /
+> 高亮 / `Ctrl+End` 全部走**视觉行映射**；`--wrap` 与 `Alt+Z` 是用户可见的开关，
+> **关掉时仍与 1.1 之前逐字节等价**。
+>
+> 终态：`cargo test --workspace` **1483 passed / 0 failed**、
+> `cargo build --release` **零警告**、`run.ps1 -Verify` **9 项硬断言全过**
+> （T3 **43,544 µs** ≤ 120,000）。`--wrap-probe` 实测
+> **100 行 ×127 列 @80 → 100 缓冲行 / 200 视觉行 / 折 100 次**。
+>
+> **本批最重要的一条不是新功能，而是修掉了两条假绿/真 bug**：
+> ① 旧 `--wrap-probe` 对 100 行样本报 **42/42/0** 并退出 0（两边同一行预算截断 +
+> `layout_line` 自带横向截断使判据永不红）；② `rebuild_viewport` 把**行号**
+> 当**字节偏移**传给 `load_window`（只有第 0 行碰巧对）。两条都有会红的单测。
+
 > ### 阶段四批次 1（编辑体验）已交付 —— 三件完整、软换行到「层 + 探针」
 >
 > **一句话结论**：另存为换编码（流式转码）、实时重载（指纹比对）、IME 候选框定位三件
@@ -23,8 +40,63 @@
 > **未做（如实）**：软换行的**实时接线**（折行层 `crates/text/src/wrap.rs` 与
 > `--wrap-probe` 已交付并测过；编辑器仍横向截断）；交互式 `Ctrl+Shift+S` 的编码下拉框
 > （下拉框属于自绘 UI，另一批）。
+>
+> **后续（同日）**：软换行的实时接线已由 **1.1a–d** 补完（见上一条）。
 
 ### 新增
+
+- **阶段四 1.1a–d：软换行完整接线**（`5fc5e33` / `c30a814` / `464e739`）
+
+  #### 1.1a 修 `--wrap-probe` 的假绿判据（`5fc5e33`）
+
+  旧探针用同一个 `rows = 40` 预算跑两次：文件超过 42 行时两边都被截断，
+  100 行 ×127 列 @80 实测报 **42 缓冲行 / 42 视觉行 / 折 0 次**并退出 0。
+  另一条 `max_columns ≤ columns` 也永远不会红 —— `layout_line` 自己就会横向截断。
+  现在先用 `for_each_line` + `wrap::segments` 算**独立参照**，再要求 `TextView`
+  产出逐项相等；窗口里确实有超宽行时视觉行数必须真的多出来。没有超宽行时
+  `skipped=no_long_line`，不静默算通过。新增 **8** 条纯函数判据测试，其中
+  `the_old_budget_cannot_be_green_any_more` 直接复现 42/42/0 并断言它必须红。
+
+  #### 1.1b 视觉行携带段元数据（`c30a814`）
+
+  `RenderedRow` 增加 `seg`（行内字节区间）/ `seg_index` / `start_col` / `offset`
+  （绝对字节偏移）。`TextView::set_top_segment` 让视口落在一条长行的中间段；
+  被跳过的段仍然真的排一遍以累计 `start_col`（续行 Tab 制表位从段首重算）。
+  **顺带修掉一个真 bug**：`wrap_columns == 1` 时汉字（2 列）被 `layout_line`
+  当截断整字吞掉；段排版改用 `max_cols.max(2)`。`--wrap-probe` 增加端到端
+  **段覆盖断言**：每缓冲行的段从 0 开始、首尾相接、铺满整行，段号与 `start_col`
+  连续（JSON 新增 `segments_ok`）。
+
+  #### 1.1c–d 视觉行映射接进实时编辑器 + 开关（`464e739`）
+
+  - **新模块 `crates/shell/src/visual.rs`**：row ↔ `(line_no, seg_start, start_col)`
+    双向映射（`row_of` / `row_of_col` / `row_at_y` / `line_rows` / `buffer_col`），
+    15 条单测。
+  - **光标**：`caret_rect_in` / `hit_test_in` / `selection_rows_in` 全部走视觉行；
+    段内列由 `Row::column_in` / `offset_in` 计算（Tab 从段首重算）。续行的选区
+    按段拆矩形；鼠标命中的「宽字符落在哪一半」仍只有一处实现。
+  - **滚动**：`Viewport` 增加 `top_seg` / `wrap`；滚轮与 Page 按视觉行推进。
+    向下用 `rows[k].offset` 精确重排（不查索引）；向上先看顶行内部，再读
+    **一个** ≤128 KiB 的回看窗口并把行表拼接（帧读取预算不破）。`Ctrl+End`
+    取最后 `page+2` 个视觉行。
+  - **高亮**：按缓冲行**分组扫一次**，再把整行码元区间按**字节**切到各段。
+    单测 `abcde\t// comment` 钉住「续行 Tab 重算后码元下标不同」这一格
+    （按码元直接拼接会错 1 格）。
+  - **绘制**：续行不重复画行号槽；当前行带 / 选区 / 光标都用视觉行。
+  - **上下移动**：`caret::Page::Visual` 视觉行表；Up/Down 走相邻视觉行并保
+    **视觉列**（`Row::rel_at_column_in` 保证「列→字节→列」恒等，连按不漂）。
+    折叠开着时仍按可见缓冲行（两张表合成留后续）。
+  - **开关**：`--wrap`（列宽 = 窗口正文列数）、`--wrap-columns N`（隐含启用）、
+    运行时 `Alt+Z`；会话偏好 `WrapPref` 是原子量，新开文件自动跟随。
+
+  **顺带修掉一个沿途发现的老 bug**：`rebuild_viewport` 把 `top_line`（行号）当成
+  `load_window` 的 `offset`（字节偏移）传 —— 只有第 0 行碰巧对；滚动到第 N 行
+  再编辑会从字节 N 开始重排。现在显式传 `(top_line, top_offset, top_seg)`，
+  单测 `rebuild_viewport_uses_the_byte_offset_and_top_segment` 用第 1 行第 1 段钉住。
+
+  **测试**：workspace **1483 passed / 0 failed**（+40）；不换行时视觉行版与旧
+  Grid 版**逐 offset / 逐像素**相等（`unwrapped_visual_functions_match_...`）。
+  `-Verify` **9 项全过**，T3 **43,544 µs**。
 
 - **阶段四批次 1：编辑体验四项**（`a4c00f5` / `4ba6971` / `359dcba` / `c384d26`）
 
