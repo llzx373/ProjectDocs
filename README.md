@@ -15,14 +15,15 @@
 ## 当前状态
 
 **阶段一（只读浏览，R0–R8）、阶段二（编辑与高亮，P0–P9）、阶段三（项目与 Markdown，
-批次 0–4）都已交付并验收；阶段四批次 0–2 也已交付**（T3 根因修复、文档对齐、
-14+2 份语法定义、另存为换编码、实时重载、IME 定位、**软换行完整接线**、
-**可编程接口四项 `--diff` / 全量替换预览 / 行区间读写 / 选区管道**）。完整的实测与偏差归因见
+批次 0–4）与阶段四（编辑体验 + 可编程接口，批次 0–2 + 1.1a–d）都已交付并验收。**
+阶段四交付了 T3 根因修复、文档对齐、14+2 份语法定义、另存为换编码、实时重载、IME 定位、
+**软换行完整接线**与**可编程接口四项**（`--diff` / 全量替换预览 / 行区间读写 / 选区管道）。
+完整的实测与偏差归因见
 [phase-1/RESULTS.md](research/phase-1/RESULTS.md)、
 [phase-2/RESULTS.md](research/phase-2/RESULTS.md)、
 [phase-3/RESULTS-phase-3.md](research/phase-3/RESULTS-phase-3.md) 与
-[phase-4/RESULTS-batch-2.md](research/phase-4/RESULTS-batch-2.md)（**数字以那几份为准**）。
-下一阶段的计划在 [phase-4/PLAN.md](research/phase-4/PLAN.md)。
+[phase-4/RESULTS-phase-4.md](research/phase-4/RESULTS-phase-4.md)（**数字以那几份为准**）。
+下一阶段的候选见 [phase-4/PLAN.md §9](research/phase-4/PLAN.md)。
 
 ### 现在能干什么
 
@@ -90,13 +91,13 @@
 > **完整的决策清单**分三处：阶段二的在
 > [phase-2/RESULTS.md §17](research/phase-2/RESULTS.md)、
 > 阶段三的在 [RESULTS-phase-3.md §6](research/phase-3/RESULTS-phase-3.md)、
-> 下一阶段的排期在 [phase-4/PLAN.md](research/phase-4/PLAN.md)。
+> 阶段四的在 [RESULTS-phase-4.md §5](research/phase-4/RESULTS-phase-4.md)；
+> 下一阶段的候选在 [phase-4/PLAN.md §9](research/phase-4/PLAN.md)。
 > 下面只是摘要；**逐行状态见下面的「已实现 vs 未实现」表**。
 
 - **正则搜索**（FR-3.3）：输入 `\d\w\s\b` 或成对括号会被**拒绝并报位置**，不假装支持；
 - **主题导入标准格式**（FR-4.4 后半句）：5 套内置已有，但要解析 `.json` tokenColors /
   `.tmTheme` 还没做；
-- **另存为换编码 / 换行符**（FR-2.8 后半）：只做到「另存到新路径」；
 - **HTML / XML 标签名着色**：`<div>` 的 `div` 是默认色，只着色属性字符串与注释；
 - **2 个变体回落纯文本**（**Assembly**（助记符不是关键字，见「语法高亮」行的说明）/ **PlainText**）；
 - **替换的捕获组与 `\u \l \U \L`**（FR-3.6 后半）：全量 diff 预览已由 2.2 交付；捕获组依赖正则；
@@ -152,8 +153,20 @@
 | 扫描吞吐 8 线程 | > 30 GB/s（热缓存） | **4.923 GB/s**（冷读盘，加速 2.71×） | ⚠️ 与阶段一同因 |
 | 测试 | 全绿、零警告 | **866 passed / 0 failed** | ✅ |
 
-`.\run.ps1 -Verify` 一条命令可复跑其中 7 项硬断言（构建零警告 + 全部测试 + 基准）。
+`.\run.ps1 -Verify` 一条命令可复跑构建零警告 + 全部测试 + 10 项基准硬断言（含 T3）。
 
+### 阶段四实测（数字以 [RESULTS-phase-4.md](research/phase-4/RESULTS-phase-4.md) 为准）
+
+| 指标 | SPEC 目标 | 实测 | 状态 |
+|---|---|---|---|
+| T3 冷启动 → 可输入（1 GiB） | ≤ 120 ms（NFR-1.2） | **47,233 / 67,833 µs**（两次收尾 `-Verify`；批次 0 为 43–50 ms） | ✅ |
+| T3（8 MiB） | ≤ 120 ms | 45–53 ms | ✅ 同量级 |
+| 软换行探针（100 行 × 127 列 @80） | 有超宽行时视觉行必须真的多出来 | **100 缓冲行 / 200 视觉行 / 折 100 次** | ✅ |
+| `--diff` 1 GiB vs 1 GiB 峰值额外内存 | ≤ 8 MiB | **2,097,152 B**（相同 / 只改一字节同值） | ✅ |
+| 行区间定位读量（1 GiB 第 100 万行） | ≤ 128 KiB | **98,424 B** | ✅ |
+| 等长改写写出字节 | == 改动字节 | **120 B** | ✅ |
+| 文档读量（`end_edit_without_undo`） | 0 B | **0 B** | ✅ |
+| 测试 / 基准 / 自查 | 全绿、零警告 | **1528 passed / 0 failed**；15 个基准；`-Verify` 10 项全过 | ✅ |
 
 ### 已实现 vs 未实现
 
@@ -483,8 +496,9 @@ R3 的实测（保留作对照）：8 MiB 首屏布局 128 µs、1 GiB 150 µs �
 | [research/phase-4/RESULTS-batch-0.md](research/phase-4/RESULTS-batch-0.md) | **阶段四批次 0 成果** — 七项欠账清偿：`t3_us` 恒 0、探针的 0 命中判据、README/`--help` 对账 + 7 条一致性测试、语法定义 31 → 47、T3 从 1055 ms 到 43–50 ms。含三套语言计数口径的对账与三处如实记录的已知缺口 |
 | [research/phase-4/RESULTS-batch-1.md](research/phase-4/RESULTS-batch-1.md) | **阶段四批次 1 成果** — 编辑体验四项：另存为换编码（流式转码，27+10 单测）、实时重载（指纹比对，12 单测）、IME 定位（7 单测），以及**只交付了折行层 + 探针而没接实时编辑器**的软换行（缺视觉行映射，接了会把光标画错行）。含 Transcode 首版四个真 bug 与一条环境问题 |
 | [research/phase-4/RESULTS-batch-2.md](research/phase-4/RESULTS-batch-2.md) | **阶段四批次 2 成果** — 可编程接口四项：`--diff`（1 GiB vs 1 GiB 峰值 2 MiB）、全量替换预览（`Alt+P` 只读 diff 标签页 + `--preview-replace`）、行区间读写（1 GiB 改第 100 万行**读 98,424 B / 写 120 B / 文档读 0 B**）、选区管道（`--select` / `--pipe`，不经过 shell）。含 4 条真 bug 与「按行设步长」那条方法论记录 |
-| [SPEC.md](SPEC.md) | **需求与设计说明书** — 需求、架构、数据模型、性能设计、实施计划（§11 / §13 已按阶段二实测修订，修订处标了「修订」） |
-| [CHANGELOG.md](CHANGELOG.md) | **变更记录** — R0–R9 / P0–P9 的完整变更，含「现在能干什么 / 不能干什么」一览 |
+| [research/phase-4/RESULTS-phase-4.md](research/phase-4/RESULTS-phase-4.md) | **阶段四总汇编** — 三批 + T3 调查的交付总表、验收总表（T3 47,233–67,833 µs / `--diff` 峰值 2 MiB / 行区间读写 98,424 B 与 120 B）、偏差归因、15 条真 bug 与收尾时两个环境问题、下一阶段候选。**阶段四的数字以它为准** |
+| [SPEC.md](SPEC.md) | **需求与设计说明书** — 需求、架构、数据模型、性能设计、实施计划（§11 / §13 已按阶段二–四实测修订，修订处标了「修订」） |
+| [CHANGELOG.md](CHANGELOG.md) | **变更记录** — R0–R9 / P0–P9 与阶段四各批的完整变更，含「现在能干什么 / 不能干什么」一览 |
 | [GUI-DEV-MODE.md](research/gui-mode/GUI-DEV-MODE.md) | **GUI 开发模式调查报告** — 选型结论、本机启动实测、待验项、开工建议 |
 | [Q-INVESTIGATION.md](research/gui-mode/Q-INVESTIGATION.md) | **自建 UI 未决问题实测** — 推翻 2 条第一阶段结论，新增 WARP 路径 |
 | [LEFTOVERS.md](research/gui-mode/LEFTOVERS.md) | **遗留问题实测** — 字形回退与 WARP 接管；原生 Win32 决策记录 |
@@ -646,11 +660,16 @@ NTFS 不会自动把 `SetEndOfFile` 的结果标成稀疏，必须先打 `FSCTL_
 | 一 | 只读浏览：分段映射 + 片段树 + 稀疏索引 + 渲染 | 2–3 周 |
 | 二 | 编辑与高亮：修改缓冲 + 撤销 + 保存 + 三层搜索 | 3–4 周 |
 | 三（上） | **已完成**：开工包 + 多文档模型 + 文件树/快速打开 + 项目搜索 + Markdown 自绘预览 | 5–7 周 |
+| 四 | **已完成**：编辑体验（软换行 / 实时重载 / IME / 换编码）+ 可编程接口（`--diff` / 全量替换预览 / 行区间读写 / 选区管道）+ T3 修复 | 3–4 周 |
 
 详见 [SPEC.md](SPEC.md#11-分阶段交付) 与 **阶段三计划**
 [research/phase-3/PLAN.md](research/phase-3/PLAN.md)（含已拍板决策、批次分解、
 待定项与「明确不做」清单）；成果与偏差归因见
 [research/phase-3/RESULTS-phase-3.md](research/phase-3/RESULTS-phase-3.md)。
+阶段四的计划见 [research/phase-4/PLAN.md](research/phase-4/PLAN.md)，
+成果与偏差归因见
+[research/phase-4/RESULTS-phase-4.md](research/phase-4/RESULTS-phase-4.md)；
+下一阶段的候选在 [PLAN.md §9](research/phase-4/PLAN.md)。
 
 ## 环境要求
 

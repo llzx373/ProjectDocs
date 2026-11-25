@@ -52,13 +52,11 @@
 
     合计 **10 项**硬断言（③ 里 8 项基准 + ④ 大纲 + ⑤ T3）。
 
-    > **第 ⑤ 项现在是已知会红的，这是有意的。** 实测 T3 约 1055 ms，超 120 ms 预算
-    > 约 9 倍；缺陷自阶段三起就登记着，归 `research/phase-4/PLAN.md` §3 的调查线解决。
-    > 之所以照样把它写进 `-Verify`，见 PLAN §7：一条**永远绿**的自查对已知缺陷什么也
-    > 没说（「一条不会红的断言等于没有断言」的反向应用）。所以：**不要**放宽阈值、
-    > **不要**降级成 warn —— 调查结案之前，这里的红是唯一的记账方式。
-    > 失败信息里会印出实测值、预算与倍数，并写明「这是已知缺陷，不是你这次改坏的」，
-    > 据此可以判断该不该慌。
+    > **第 ⑤ 项曾经是已知会红的**（阶段三实测 1055 ms，超预算 9 倍）；阶段四批次 0
+    > 已定位并修复根因（`app.rs` 建 `Editing` 时的 `offset_of_line(top_line)` 扫完
+    > 整个文件，见 `research/phase-4/T3-INVESTIGATION.md`），现在实测 47–68 ms。
+    > 阈值一个字没动（120 ms 从头到尾没变过）：**这项今天红了就是回归**，
+    > 先查启动路径，不要去改阈值。
 
     **不跑** `tb2`（1 TiB 稀疏文件要 20–30 秒，且它测的是偏移运算，不是回归判据）
     与 `bw`（吞吐受页缓存影响，不适合当红/绿判据）。
@@ -347,12 +345,12 @@ if ($Verify) {
         }
     }
 
-    # ⑤ **批次 0.7**：T3（`main` →「可输入」）的硬断言 —— NFR-1.2 的预算 120 ms。
+    # ⑤ **批次 0.7 + T3 调查**：T3（`main` →「可输入」）的硬断言 —— NFR-1.2 的 120 ms。
     #
-    # 这一项今天**故意是红的**（实测约 1055 ms，超预算约 9 倍）。为什么要把一条
-    # 已知会红的断言加进「提交前自查」，见 research/phase-4/PLAN.md §7 的反向论证：
-    # 一条**永远绿**的自查，对已知缺陷什么也没说。调查结案（PLAN §3）之前不许改阈值、
-    # 也不许降级成 warn —— 那等于把已知缺陷洗白。
+    # 这一项曾经是**故意红的**（阶段三实测 1055 ms，超预算 9 倍）；阶段四批次 0
+    # 定位到 `app.rs` 建 `Editing` 时的 `offset_of_line(top_line)` 扫完整个文件并修好，
+    # 现在实测 47–68 ms。阈值一个字没动（120 ms 从头到尾没变过）——
+    # **今天这项红了就是回归**，先查启动路径（见 T3-INVESTIGATION.md），不要改阈值。
     #
     # 与 ③④ 不同，这一项**必须解析 JSON**：`editor.exe --json --startuptime` 退出码
     # 永远 0（启动成功），判据只能看数字。三条缺一不可：
@@ -417,8 +415,8 @@ if ($Verify) {
                 $bad.Add("$t3Us µs > $t3BudgetUs µs（超 $ratio 倍）")
                 $verifyFailures.Add("T3 超预算：实测 $t3Us µs（$([math]::Round($t3Us / 1000.0, 0)) ms），预算 $t3BudgetUs µs（120 ms），超 $ratio 倍")
                 Write-Host "  ✗ T3 —— 实测 $t3Us µs（$([math]::Round($t3Us / 1000.0, 0)) ms），超预算 $ratio 倍" -ForegroundColor Red
-                Write-Host '    这是**已知缺陷**（阶段三起就登记着，见 research/phase-4/PLAN.md §3 的调查线）。' -ForegroundColor Yellow
-                Write-Host '    本次改动若与启动路径无关，它不是这条红的原因 —— 请不要去改阈值。' -ForegroundColor Yellow
+                Write-Host '    阶段四已把 T3 修到达标（47–68 ms）；这里再红就是回归。' -ForegroundColor Yellow
+                Write-Host '    先查启动路径（`offset_of_line(top_line)` 那条），不要改阈值。' -ForegroundColor Yellow
             }
 
             if ($bad.Count -eq 0) {
