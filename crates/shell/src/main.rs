@@ -2148,6 +2148,14 @@ mod tests {
         );
         // 先取基线：同一进程里别的测试可能已经读过目录（`cargo test` 并行）。
         // 断言用的是**增量**，所以那不影响本测试。
+        //
+        // # 为什么还要拿 `real_fs_lock`
+        //
+        // 增量是 0，看上去「别人加一也不影响我」—— 但**不成立**：别人加一发生在
+        // `before` 之后、`after` 之前时，增量就变成了 1，而这里断言的是**恰好 0**。
+        // 所以零增量断言与「真读一次」的断言是同一件事的两面，必须与所有碰这个
+        // 计数器的测试共用一把锁。与 4.1 / 4.3 那两条同一个修法。
+        let _fs = crate::filetree::real_fs_lock();
         let before = app::fs_reads_for_test();
         let mut trace = StartupTrace::new(Instant::now());
         let opened = open::open_owned(file.str(), Default::default(), &mut trace)
@@ -2188,6 +2196,10 @@ mod tests {
             "startup-no-catalog",
             b"line1\nline2\nline3\n",
         );
+        // **必须串行**：这里断言的是**恰好 0**，而 `quickopen::tests` 里那条
+        // `real_scanner_reads_one_layer_and_counts_the_read` 会让同一个计数器加一。
+        // 两者拿的是同一把 `real_fs_lock`（规则：任何碰 `FS_READS` 的测试都拿它）。
+        let _fs = crate::filetree::real_fs_lock();
         let before = app::quick_fs_reads_for_test();
         let mut trace = StartupTrace::new(Instant::now());
         let opened = open::open_owned(file.str(), Default::default(), &mut trace)
@@ -2227,6 +2239,9 @@ mod tests {
             "startup-no-chain",
             b"line1\nline2\nline3\n",
         );
+        // **必须串行**：断言的是**恰好 0**，而 `app` 那边解析清单时会真的读文件
+        // （`quick_file_line_resolves_against_a_real_catalog` 走的就是 `RealTextSource`）。
+        let _reads = crate::chain::file_reads_lock();
         let before = app::chain_fs_reads_for_test();
         let mut trace = StartupTrace::new(Instant::now());
         let opened = open::open_owned(file.str(), Default::default(), &mut trace)
@@ -2284,6 +2299,9 @@ mod tests {
             "startup-no-recent",
             b"line1\nline2\nline3\n",
         );
+        // **必须串行**：断言的是**恰好 0**，而 `app` 的最近文件接线测试会真的读一次
+        // （`the_record_is_persisted_to_the_store_and_reloaded` 走的是 `load` 的真实出口）。
+        let _reads = crate::recent::reads_lock();
         let before = app::recent_reads_for_test();
         let mut trace = StartupTrace::new(Instant::now());
         let opened = open::open_owned(file.str(), Default::default(), &mut trace)

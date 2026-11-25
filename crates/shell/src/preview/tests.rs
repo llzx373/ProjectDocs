@@ -1080,8 +1080,12 @@ fn the_window_reads_increment_the_counter_once_per_call() {
     // 计数器不是死的：一次 `window_from` 至少读两次（回看 + 前向）。
     //
     // `PREVIEW_READS` 是**进程级**计数器，而 `cargo test` 默认多线程 —— 与本模块
-    // 其他读字节的测试排队（与 `outline::outline_reads_lock` 同一个坑、同一个修法：
-    // 断言的是**恰好等于**，并发别人的一次读就会让它变成 2）。
+    // 其他读字节的测试、以及 `main::tests` 里那条启动断言排队。断言的是**恰好等于**，
+    // 并发别人的一次读就会让它变成 2。
+    //
+    // 锁取自 `super::reads_lock()`（**同一把** `static`）：本文件曾经自己定义过一份
+    // `fn reads_lock()`，于是这里拿到的是**另一把** `Mutex` —— 等于没锁。那是这个
+    // 文件里最隐蔽的一处，因为两边的签名与名字完全一样。
     let _serial = reads_lock();
     let data = big_markdown(100);
     let mut src = FakeSource::new(&data);
@@ -1093,14 +1097,12 @@ fn the_window_reads_increment_the_counter_once_per_call() {
     assert!(after > before, "读了东西，计数器必须变");
 }
 
-/// 让所有断言「恰好读了几次」的测试串行（`PREVIEW_READS` 是进程级计数器）。
-fn reads_lock() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    LOCK.lock().unwrap_or_else(|e| e.into_inner())
-}
-
 #[test]
 fn an_empty_document_reads_nothing() {
+    // 断言的也是「差**恰好**是 0」：同一条计数器上的任何并发读都会让它变 1。
+    // 空文档本来就不该读，所以这条与上面那条必须用同一把锁 —— 否则「恰好 0」在
+    // 别人读字节的那一刻必然红。
+    let _serial = reads_lock();
     let mut src = FakeSource::new(b"");
     let before = reads();
     let w = window_from(&mut src, 0, 10);

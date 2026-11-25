@@ -1228,7 +1228,10 @@ mod tests {
         //   ① `parse` 里出现任何 `std::fs` 调用（比如「顺便读一下同目录的图片」）；
         //   ② `split_lines` / `heading_level` 里有人加了「探测文件编码」的 IO。
         //
-        // 计数器是进程级的，所以断言用的是**增量**。
+        // 计数器是进程级的，所以断言用的是**增量**。而增量判据是「**恰好 0**」——
+        // 与 `reading_a_file_counts_exactly_once` 那三条同一把锁，否则并发的一次真读
+        // 会让它变成 1（那三条拿的正是这把）。
+        let _serial = outline_reads_lock();
         let before = reads();
         // 一份含全部边界的语料：围栏内、围栏外、CRLF、跳级、空标题、超长行。
         let src = concat!(

@@ -661,6 +661,11 @@ pub(crate) fn file_refs(buf: &crate::documents::Buffer) -> Option<usize> {
 }
 
 /// 窗口过程能看到的全部状态。
+///
+/// `Clone` 只为测试隔离服务：`with_cell_test` 在进门前留一份、出门时还一份，
+/// 「一条测试装进去的东西不会活到下一个测试」（见 `tests::CellGuard` 的文档）。
+/// 生产路径不 clone 它 —— 那是每帧一次的成本，且没有任何地方需要。
+#[derive(Clone)]
 struct AppState {
     /// 状态栏文字（UTF-16，已格式化）。
     status: Vec<u16>,
@@ -10263,63 +10268,172 @@ fn client_size(hwnd: HWND) -> (i32, i32) {
 mod tests {
     use super::*;
 
-    /// **串行化所有会动全局 `CELL` 的测试**（这是被一次偶发红抓出来的）。
+    /// 进程里**同一时刻只允许一个**测试持有 `CELL`。
     ///
-    /// # 为什么需要它
+    /// # 为什么需要它（本阶段最后一个阻塞项：并行下 5/8 概率误报）
     ///
-    /// `CELL` 是一个 `static Mutex<WindowCell>`（窗口过程拿不到环境，状态只能放全局）。
-    /// 而 `cargo test` 默认**并行**跑同一二进制里的测试 —— 于是
-    /// `set_content_installs_rows_and_status`（装一个「打开成功」的结果）与
-    /// `open_failure_shows_a_message_instead_of_rows`（装一个「打开失败」的结果）
-    /// 会互相覆盖：后者读到前者留下的 `viewport.rows`，`assert!(rows.is_empty())` 红。
+    /// `CELL` 是一个 `static Mutex<WindowCell>`（窗口过程拿不到环境，状态只能放全局），
+    /// 而 `cargo test` 默认**并行**跑同一二进制里的测试。锁只保护**单次**访问的顺序，
+    /// 保护不了「一条测试的写入」与「另一条测试的断言」之间的顺序 —— 那才是红的来源：
     ///
-    /// 实测：单跑必绿、整套跑偶发红。反复跑 5 次单跑全绿、整套跑 1/2 次红 ——
-    /// 这正是「断言共享可变状态」这一类测试的典型症状（P5 §8.8 第 4、5 条同族）。
+    /// - `set_content_installs_rows_and_status`（装一个「打开成功」的结果）与
+    ///   `open_failure_shows_a_message_instead_of_rows`（装一个「打开失败」的结果）
+    ///   互相覆盖，后者读到前者留下的 `viewport.rows`，`assert!(rows.is_empty())` 红；
+    /// - `tab_never_reaches_the_document_in_any_intercepting_mode` 断言「搜索条关着」，
+    ///   而 `the_search_bar_intercepts_keys_before_they_reach_the_document` 正把搜索条
+    ///   开着写进同一个 `CELL`；
+    /// - `the_sync_reads_a_window_not_the_document` 用**增量**判读量，而 `preview::tests`
+    ///   里任何一条读字节的测试都在同一个 `PREVIEW_READS` 上加一（那是**另一类**共享
+    ///   状态，由 `preview::reads_lock` 管；同一个测试可以两把都要）。
     ///
-    /// 修法：不是给 `CELL` 加锁粒度（它本来就一把锁），而是让**测试之间**不重叠。
-    /// 用一把测试专用锁；`Mutex` 被 poison 过也继续用（`into_inner`）——
-    /// 一条测试 panic 不该让其余测试一起报错。
-    static CELL_TEST_LOCK: Mutex<()> = Mutex::new(());
+    /// 实测：单跑必绿、整套跑偶发红 —— 这正是「断言共享可变状态」这一类测试的典型症状
+    /// （P5 §8.8 第 4、5 条同族）。
+    ///
+    /// # 为什么不是「给 142 处逐个加锁」
+    ///
+    /// 历史版本正是那样：`with_cell` 有 142 处调用点，而 `cell_guard()` 只有 32 处。漏在
+    /// 外面的那一百多处里既有「装一份 `AppState` 供自己读」的，也有「读别人留下的
+    /// `AppState` 来断言」的。**逐条加锁治不了这件事**：断言与写入在**不同测试**里，
+    /// 漏一个就复现，而且每加一条新测试都要重新论证一遍它该拿哪把锁。
+    ///
+    /// 所以反过来做 —— 让「进这个门」成为**唯一的资格**：所有读写 `CELL` 的测试都从
+    /// [`with_cell_test`] 进来。它同时做三件事，且都是「一条测试」的粒度：
+    /// 拿门、清入口基线、退出时把 `CELL` **复原**成进门前那一份。最后那一半是
+    /// 「与顺序无关」的落点 —— 于是不同测试之间不再需要论证「谁先跑」。
+    ///
+    /// `Mutex` 被 poison 过也继续用（`into_inner`）：一条测试 panic 不该让其余测试
+    /// 一起报错。
+    static CELL_TEST_GATE: Mutex<()> = Mutex::new(());
 
-    /// 取测试串行化锁（返回 guard，离开作用域时释放）。
+    /// 跨测试的那把门：拿到它的测试独占 `CELL`，并且**退出时复原**。
+    ///
+    /// 释放顺序是「先放锁、再复原」：复原要调 `with_cell`，而那一层自己会再锁 `CELL`
+    /// （`CELL_TEST_GATE` 与 `CELL` 是两把不同的锁，不冲突）。先把门还回去可以让下一个
+    /// 测试在复原跑完之前就开始等 `CELL` —— 它读到的仍然是复原后的状态，因为复原的那次
+    /// `with_cell` 与它的读在同一把 `Mutex` 上排队。
+    struct CellGuard {
+        /// 进门前那一份（`Drop` 里还回去）。
+        ///
+        /// `Option` 只为让 `Drop` 能把它**移出来**：那时手上有的是 `&mut Self`，而赋值给
+        /// `CELL` 需要一个值而不是引用。
+        saved: Option<WindowCell>,
+        /// 一直持有到 `Drop` —— 即本条测试的整段运行期。
+        gate: Option<std::sync::MutexGuard<'static, ()>>,
+    }
+
+    impl CellGuard {
+        fn restore(&mut self) {
+            if let Some(saved) = self.saved.take() {
+                with_cell(|c| *c = saved);
+            }
+        }
+    }
+
+    impl Drop for CellGuard {
+        /// 交还独占权：先开门，再把 `CELL` 复原成进门前那一份。
+        ///
+        /// # 为什么释放顺序是「先放锁、再复原」
+        ///
+        /// 复原要调 `with_cell`，而那一层自己会再锁 `CELL`（`CELL_TEST_GATE` 与 `CELL`
+        /// 是两把不同的锁，不冲突）。先把门还回去可以让下一个测试在复原跑完之前就开始
+        /// 等 `CELL` —— 它读到的仍然是复原后的状态，因为复原的那次 `with_cell` 与它的
+        /// 读在同一把 `Mutex` 上排队。
+        ///
+        /// # 为什么它必须存在（而不是让测试显式收尾）
+        ///
+        /// 断言失败 / `unwrap` 炸时走不到测试体最后一行，而**一条**失败的测试不能把
+        /// 全局状态留给后面所有测试 —— `Drop` 在 panic 展开时也会跑。
+        fn drop(&mut self) {
+            // `MutexGuard` 没有「显式解锁」的 API；`take` 走之后原来的 guard 当场被
+            // drop、门被放掉。能这么写的前提：此刻持有者只有自己，门必然空着。
+            let _released = self.gate.take();
+            self.restore();
+        }
+    }
+
+    /// **测试里访问 `CELL` 的唯一入口** —— 拿门、给基线、退出时复原。
+    ///
+    /// # 为什么是「一块区域」而不是「一次调用」
+    ///
+    /// 一条测试通常要调好几次 `with_cell` / 生产函数（`set_content` / `refresh_tabs` /
+    /// `key_ops` …），它们**全部**得在同一段独占期里。所以这里不是给单次访问包一层，
+    /// 而是给**一段区域**开一个门；区域内照旧写 `with_cell(...)`，一个字都不用改。
     ///
     /// # 它同时把 `CELL` 的**模式状态**清成「什么面板都没开」
     ///
-    /// `CELL` 是**进程级**的全局槽，而 `key_ops` / `search_open` / `close_prompt_open`
-    /// 读的是它（不是 `&WindowRun`）。于是「A 测试断言搜索条关着」这件事取决于
-    /// **B 测试有没有把搜索条留下** —— 而测试顺序由框架决定。批次 2.4 的两条
-    /// 接线测试会调 `rebuild_after_switch`（它 `set_content`，装一份 `AppState`），
-    /// 于是这个既有隐患第一次真的红了。
+    /// 入口基线：拿到门的那一刻，九个「上一次装进去的模式状态」字段都是空的 ——
+    /// 与「新进程刚起来、什么面板都没开」一样。为什么要清：`key_ops` / `search_open` /
+    /// `close_prompt_open` 读的是 `CELL`（不是 `&WindowRun`），于是「A 测试断言搜索条
+    /// 关着」这件事曾经取决于 **B 测试有没有把搜索条留下**。
     ///
-    /// 正确的修法不是让每个测试自己收拾干净（已有 20 多个测试各收拾一部分，
-    /// 漏一个就红），而是**在入口处给一个确定的基线**：拿到锁的那一刻，三个
-    /// 「模式拦截」字段都是空的 —— 与「新进程刚起来、什么面板都没开」一样。
-    ///
-    /// 为什么只清这三样、不整个 `state = None`：别的测试依赖「装一次 `AppState`
+    /// 为什么只清这九样、不整个 `state = None`：别的测试依赖「装一次 `AppState`
     /// 之后它一直在」（`refresh_tabs` / `push_file` 都往它的镜像里写）。清掉整个
     /// 槽会让那些测试在 `unwrap` 上红 —— 那是**另一个**前置条件，不该被这里改。
     ///
-    /// 这条不改变任何生产路径：`cell_guard` 只在 `#[cfg(test)]` 里存在。
-    fn cell_guard() -> std::sync::MutexGuard<'static, ()> {
-        let guard = CELL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        with_cell(|c| {
-            if let Some(s) = c.state.as_mut() {
-                s.search_bar = None;
-                s.quick = None;
-                s.close_prompt = None;
-                s.prompt = None;
-                // **批次 4.4 补**：`tabs` 也是「上一次装进去的模式状态」，不清它会让
-                // 「单文档不画标签栏」这类断言取决于上一个测试有没有留下三个标签。
-                // 与上面四种同一个病：`key_ops`/断言读进程级 `CELL`，而 `CELL` 的
-                // 生命周期是整个测试进程。侧栏那三样同理。
-                s.tabs = None;
-                s.tree = None;
-                s.results = None;
-                s.outline = None;
-                s.preview = None;
-            }
+    /// `tabs` / `tree` / `results` / `outline` / `preview` 与前面四样同一个病：
+    /// 断言读进程级 `CELL`，而 `CELL` 的生命周期是整个测试进程。
+    ///
+    /// 这条不改变任何生产路径：`with_cell_test` 只在 `#[cfg(test)]` 里存在。
+    ///
+    /// # 用法（三行，伸缩性来自这里）
+    ///
+    /// ```ignore
+    /// let gate = with_cell_test();      // ① 拿门 + 清基线（测试体在这里就开始了）
+    /// …原有测试体，一个字不改…
+    /// drop(gate);                       // ② 复位并开门
+    /// ```
+    ///
+    /// ② 写成 `drop(gate)` 而不是靠作用域结束，是因为测试体里常有
+    /// `let run = …;` 这类绑定，而 **`drop` 顺序是「后声明的先 drop」** —— `gate` 声明在
+    /// 最前面，于是它会**最后**才 drop，那一刻 `CELL` 的复原要等别的绑定都拆完。
+    /// 显式 `drop` 把「独占到哪一行」写在纸面上。
+    ///
+    /// # 为什么进门前要留一份、退出时要还
+    ///
+    /// 清基线只解决「上一个测试留下的脏状态」，不解决「下一个测试读到我的」。把进门前
+    /// 那一份还回去之后，`CELL` 对**任何**不在门内的读者都是稳定的 —— 于是这条测试
+    /// 装了什么、读到什么，与它前后跑的是谁完全无关。这是「与顺序无关」的落点，
+    /// 也是「不许改断言」的前提：断言仍然断言绝对状态，只是那段绝对状态现在归它独占。
+    ///
+    /// # 为什么先锁门、再快照
+    ///
+    /// 反过来会读到别人正在写的中间态。门是唯一允许碰 `CELL` 的凭证，所以快照必须在
+    /// 拿到它之后。
+    ///
+    /// # 不可重入
+    ///
+    /// 区域内**不许**再调一次本函数（门是不可重入的 `Mutex`，会自我死锁）。已有的复合
+    /// 辅助函数（`run_for_sidebar_tests` 之类）因此改成「假定调用方已经拿了门」。
+    fn with_cell_test() -> CellGuard {
+        let gate = CELL_TEST_GATE.lock().unwrap_or_else(|e| e.into_inner());
+        // 快照 = 进门前那一刻的 `CELL`（含 `state` / `first_stats` / `trace` 三项）。
+        let saved = with_cell(|c| WindowCell {
+            state: c.state.clone(),
+            first_stats: c.first_stats,
+            trace: c.trace,
         });
-        guard
+        // 基线：装一份**空白** `AppState`（`state` 本身在，九个模式字段全空）。
+        //
+        // # 为什么是「装一份干净的」而不是「清一清已有的字段」
+        //
+        // 历史版本只清字段，前提是「`state` 已经是 `Some`」。那个前提本身是**顺序依赖**：
+        // 一条从不装 `AppState` 的测试（比如 `tab_never_reaches…`）之所以曾经绿，是因为
+        // **别的**测试碰巧把 `state` 留在了槽里；一旦门的入口不再帮它兜底，它里面那句
+        // `if let Some(s) = c.state.as_mut() { … }` 就静默变成空操作 —— 搜索条根本没装上，
+        // `key_ops` 于是给出正文模式的 `Edit(Indent)`。
+        //
+        // 这不是「放宽断言」能救的：断言是对的（搜索条开着时 `Tab` 不许进正文），错的是
+        // 前提没有成立过。所以门必须自己把前提造出来 —— 每条测试都从**同一个确定的起点**
+        // 出发，与「窗口刚打开、什么都没装过」等价。
+        with_cell(|c| {
+            c.state = Some(AppState::new(Vec::new(), StatusParts::default()));
+            c.first_stats = None;
+            c.trace = None;
+        });
+        CellGuard {
+            saved: Some(saved),
+            gate: Some(gate),
+        }
     }
 
     #[test]
@@ -10408,7 +10522,7 @@ mod tests {
             editing,
             file.path().to_path_buf(),
         );
-        let mut run = WindowRun {
+        let run = WindowRun {
             // 窗口句柄在测试里用不到：下面只调不碰 GDI 的那几个函数。
             hwnd: HWND(std::ptr::null_mut()),
             documents: crate::documents::Documents::single(buffer),
@@ -10445,7 +10559,7 @@ mod tests {
         //
         // 不装的话，`refresh_tabs` 与随后的 `with_cell` 读的是**上一个测试**留下的
         // `AppState`（或 `None`）——「单文档不画标签栏」就会取决于测试执行顺序。
-        // 这与 `cell_guard` 清字段是同一件事的两半：一个保证入口干净，一个保证初值在场。
+        // 这与 `with_cell_test` 清字段是同一件事的两半：一个保证入口干净，一个保证初值在场。
         if let Some(buf) = run.documents.active() {
             set_content(&buf.opened, 0);
         }
@@ -10461,7 +10575,7 @@ mod tests {
         // 若 `activate_document` 忘了调 `set_content`（或调的是旧缓冲），
         // 下面的 `viewport.rows[0]` 仍然会是 "alpha" 而不是 "gamma" —— 用户看到的
         // 就是「切了标签但屏幕还是上一个文件」。
-        let _cell = cell_guard();
+        let gate = with_cell_test();
         let a = projectdocs_testutil::TempPath::with_ext(
             "shell/app",
             "multi-a",
@@ -10529,13 +10643,14 @@ mod tests {
             !run.documents.take_pending_focus(),
             "切换标记被 activate_document 消费掉了"
         );
+        drop(gate);
     }
 
     #[test]
     fn switching_back_and_forth_never_changes_document_contents() {
         // 「切换 active 只改一个下标」这条不变量的**窗口侧**证据：
         // 在两个文档之间来回切 5 次，两个 `Document` 的长度/脏标记/撤销深度一字不变。
-        let _cell = cell_guard();
+        let gate = with_cell_test();
         let a = projectdocs_testutil::TempPath::with_ext(
             "shell/app",
             "multi-sw-a",
@@ -10581,6 +10696,8 @@ mod tests {
         assert!(!run.documents.buffers()[1].is_dirty());
         assert_eq!(run.documents.buffers()[0].len(), 5);
         assert_eq!(run.documents.buffers()[1].len(), 5);
+
+        drop(gate);
     }
 
     #[test]
@@ -10611,7 +10728,7 @@ mod tests {
 
     #[test]
     fn set_content_installs_rows_and_status() {
-        let _cell = cell_guard();
+        let gate = with_cell_test();
         // 落在仓库内的 `.pdc-tmp/`（见 `projectdocs-testutil` 的模块文档）。
         let file = projectdocs_testutil::TempPath::with_ext("shell/app", "content", ".txt", b"alpha\nbeta\n");
         let mut trace = StartupTrace::new(std::time::Instant::now());
@@ -10629,6 +10746,8 @@ mod tests {
             assert_eq!(text, "alpha");
             assert!(!s.first_painted);
         });
+
+        drop(gate);
     }
 
     #[test]
@@ -10664,7 +10783,7 @@ mod tests {
 
     #[test]
     fn open_failure_shows_a_message_instead_of_rows() {
-        let _cell = cell_guard();
+        let gate = with_cell_test();
         let mut trace = StartupTrace::new(std::time::Instant::now());
         let absent = projectdocs_testutil::TempPath::missing("shell/app", "absent");
         let r = open_file(absent.str(), false, 10, &mut trace);
@@ -10679,17 +10798,21 @@ mod tests {
             let status = String::from_utf16(&s.status).unwrap();
             assert!(status.contains("打开失败"), "{status}");
         });
+
+        drop(gate);
     }
 
     #[test]
     fn trace_guard_clears_slot_on_drop() {
-        let _cell = cell_guard();
+        let gate = with_cell_test();
         let mut t = StartupTrace::new(std::time::Instant::now());
         {
             let _g = install_trace(&mut t);
             with_cell(|c| assert!(c.trace.is_some()));
         }
         with_cell(|c| assert!(c.trace.is_none(), "guard 释放后必须摘掉 trace 指针"));
+
+        drop(gate);
     }
 
     // ── P6：脏标记 / 标题栏 / 关窗决策的接线 ────────────────────────────
@@ -10832,7 +10955,7 @@ mod tests {
     ///    （后者会往文档里插一个换行）。
     #[test]
     fn the_search_bar_intercepts_keys_before_they_reach_the_document() {
-        let _guard = CELL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let gate = with_cell_test();
         let file = projectdocs_testutil::TempPath::with_ext(
             "shell/app",
             "search-keys",
@@ -10902,6 +11025,7 @@ mod tests {
                 s.search_bar = None;
             }
         });
+        drop(gate);
     }
 
     // ── 0.2：`Tab` 的四种模式（FR-2.6）──────────────────────────────────
@@ -10909,7 +11033,7 @@ mod tests {
     #[test]
     fn tab_in_the_body_inserts_an_indent_and_shift_tab_outdents() {
         // 前提：正文模式下三层拦截都不生效（关窗面板没开、搜索条没开、输入条没开）。
-        let _guard = cell_guard();
+        let gate = with_cell_test();
         with_cell(|c| {
             if let Some(s) = c.state.as_mut() {
                 s.close_prompt = None;
@@ -10952,6 +11076,8 @@ mod tests {
             key_ops(VK_TAB, true, true, false, false),
             vec![ScrollOp::CycleTab { forward: false }]
         );
+
+        drop(gate);
     }
 
     #[test]
@@ -10959,7 +11085,7 @@ mod tests {
         // **0.2 的回归护栏**：新加的 `VK_TAB` 分支必须写在三层拦截**之后**。
         // 判据是「不能产生 `Edit(Indent)` / `Edit(Outdent)`」—— 任何一条模式
         // 里出现它，就说明分支被挪到了前面。
-        let _guard = cell_guard();
+        let gate = with_cell_test();
         const VK_TAB: u16 = 0x09;
 
         // ① 输入条（`Ctrl+G`）开着：保持现状 —— 吞掉（空 `Vec`）。
@@ -11026,6 +11152,8 @@ mod tests {
                 s.close_prompt = None;
             }
         });
+
+        drop(gate);
     }
 
     #[test]
@@ -11286,7 +11414,7 @@ mod tests {
         //
         // 起点：三个文档各按不同的 `top_line` / `head` / `anchor` 盖一个戳，
         // 于是任何一批状态被串到别人身上都能看出来。
-        let _cell = cell_guard();
+        let gate = with_cell_test();
         let files = run_with_documents(&[
             ("tabs-a", b"a1\na2\na3\na4\na5\na6\na7\na8\na9\na10\n"),
             ("tabs-b", b"b1\nb2\nb3\nb4\nb5\nb6\nb7\nb8\nb9\nb10\n"),
@@ -11320,6 +11448,8 @@ mod tests {
                 );
             }
         }
+
+        drop(gate);
     }
 
     #[test]
@@ -11331,7 +11461,7 @@ mod tests {
         // 为什么另写一条而不是只留 1.1 那条：1.1 那条测的是「切过去之后
         // `viewport.rows` 换了」，这一条额外断言**标签栏的活动标记**也跟着换
         // （`refresh_tabs` 在 `rebuild_after_switch` 里，是本批次新增的一步）。
-        let _cell = cell_guard();
+        let gate = with_cell_test();
         let files = run_with_documents(&[
             ("act-a", b"alpha\nbeta\n"),
             ("act-b", b"gamma\ndelta\n"),
@@ -11367,6 +11497,8 @@ mod tests {
             );
         });
         assert!(!run.documents.take_pending_focus(), "标记被消费掉了");
+
+        drop(gate);
     }
 
     #[test]
@@ -11379,7 +11511,7 @@ mod tests {
         // `Documents::cycle` 的环绕已由 1.1 的单测钉住。这里验的是**接上来之后**
         // 那条路径：`cycle_tab` 调容器走一步、再问 `active_index` 重建 —— 若它
         // 忘了重建，`AppState` 的标签活动标记会停在旧的那一个。
-        let _cell = cell_guard();
+        let gate = with_cell_test();
         let files = run_with_documents(&[
             ("cyc-a", b"a\n"),
             ("cyc-b", b"b\n"),
@@ -11410,13 +11542,15 @@ mod tests {
             assert!(cycle_tab(hwnd, &mut run, false), "反向应当真的切了");
             assert_eq!(run.documents.active_index(), want, "反向环绕");
         }
+
+        drop(gate);
     }
 
     #[test]
     fn cycle_tab_does_nothing_with_a_single_document() {
         // 单文档时 `Ctrl+Tab` 是**明确的空操作**（不提示 —— 与 `Ctrl+W` 不同，
         // 见 `cycle_tab` 的文档）。
-        let _cell = cell_guard();
+        let gate = with_cell_test();
         let files = run_with_documents(&[("cyc-solo", b"only\n")]);
         let mut run = run_with_one_document(&files[0]);
         let hwnd = HWND(std::ptr::null_mut());
@@ -11431,6 +11565,8 @@ mod tests {
                 "一个标签的标签栏除了占 26 px 之外不告诉用户任何事"
             );
         });
+
+        drop(gate);
     }
 
     #[test]
@@ -11446,7 +11582,7 @@ mod tests {
         // 会返回 `false`（I1 在容器里也守着一道），但**提示不会出现** ——
         // 那时用户按 `Ctrl+W` 看不到任何反应。所以这条测试既要断言「容器没变」，
         // 也要断言「提示出现了」。
-        let _cell = cell_guard();
+        let gate = with_cell_test();
         let files = run_with_documents(&[("last-only", b"x\n")]);
         let mut run = run_with_one_document(&files[0]);
         let hwnd = HWND(std::ptr::null_mut());
@@ -11464,6 +11600,8 @@ mod tests {
             msg.contains("Alt+F4"),
             "提示要给出下一步（怎么真的关窗口），实际：{msg}"
         );
+
+        drop(gate);
     }
 
     #[test]
@@ -11472,7 +11610,7 @@ mod tests {
         //
         // 判据：① 容器少了一个；② `asking_close` 仍是 `false`（面板没弹）；
         // ③ `AppState::tabs` 跟着少一个。
-        let _cell = cell_guard();
+        let gate = with_cell_test();
         let files = run_with_documents(&[
             ("clean-a", b"aa\n"),
             ("clean-b", b"bb\n"),
@@ -11501,6 +11639,8 @@ mod tests {
                 "只剩一个文档时标签栏要收起来（`refresh_tabs` 存 `None`）"
             );
         });
+
+        drop(gate);
     }
 
     #[test]
@@ -11517,7 +11657,7 @@ mod tests {
         //
         // 然后模拟用户按 `N`（不保存退出这一支）—— 走 `apply_close_choice`，
         // 断言标签真的关了、而且**没有**退出窗口（`quit_after_save` 仍为假）。
-        let _cell = cell_guard();
+        let gate = with_cell_test();
         let files = run_with_documents(&[
             ("dirty-a", b"aa\nbb\n"),
             ("dirty-b", b"cc\n"),
@@ -11574,6 +11714,8 @@ mod tests {
             !run.quit_after_save,
             "关标签**不是**关窗口 —— 这条路径绝不能把窗口送走"
         );
+
+        drop(gate);
     }
 
     #[test]
@@ -11585,7 +11727,7 @@ mod tests {
         // 一个没被消费的 `closing_tab` 会让**下一次**「关窗口」的面板在用户按
         // `S` 之后去关一个标签 —— 而那个标签可能正是用户想保存的那个。
         // `apply_close_choice` 用 `take()` 保证了一次一配，这条测试钉住它。
-        let _cell = cell_guard();
+        let gate = with_cell_test();
         let files = run_with_documents(&[
             ("cancel-a", b"aa\n"),
             ("cancel-b", b"bb\n"),
@@ -11606,6 +11748,8 @@ mod tests {
         assert_eq!(run.documents.len(), 2, "取消之后标签一个都不能少");
         assert_eq!(run.closing_tab, None, "取消也要消费掉标记");
         assert!(!run.asking_close);
+
+        drop(gate);
     }
 
     #[test]
@@ -11689,7 +11833,7 @@ mod tests {
         //
         // 判据：`refresh_tabs` 在单文档时存 `None`、多文档时存 `Some`，
         // 且 `titles` 的顺序与 `Documents::buffers` 一致（标签的顺序 = 打开顺序）。
-        let _cell = cell_guard();
+        let gate = with_cell_test();
         let files = run_with_documents(&[
             ("vis-a", b"a\n"),
             ("vis-b", b"b\n"),
@@ -11715,13 +11859,15 @@ mod tests {
             }
             assert_eq!(strip.active, Some(2), "最后打开的那个是活动的");
         });
+
+        drop(gate);
     }
 
     #[test]
     fn a_dirty_tab_gets_the_dirty_flag_in_the_strip() {
         // 脏标记：`TabStrip::dirty` 与 `Buffer::is_dirty` 逐项对应 ——
         // 这是「标签上的 ● 与标题栏的 * 同源」的可执行形式。
-        let _cell = cell_guard();
+        let gate = with_cell_test();
         let files = run_with_documents(&[
             ("dflag-a", b"a\n"),
             ("dflag-b", b"b\n"),
@@ -11750,6 +11896,8 @@ mod tests {
                 "只有被编辑的那个带脏标记"
             );
         });
+
+        drop(gate);
     }
 
     #[test]
@@ -11761,7 +11909,7 @@ mod tests {
         //
         // 第一次追加 → 容器多一个；第二次传同一个路径 → **切过去**而不是再开一个
         // （否则两个 `Document` 映射同一个文件，谁保存都覆盖谁）。
-        let _cell = cell_guard();
+        let gate = with_cell_test();
         let files = run_with_documents(&[
             ("oo-a", b"aa\n"),
             ("oo-b", b"bb\n"),
@@ -11779,6 +11927,8 @@ mod tests {
         // 同一个路径再来一次：**不**多开。
         open_into_window(hwnd, &mut run, files[1].str(), false, false, None);
         assert_eq!(run.documents.len(), 2, "同一路径不该开第二个标签");
+
+        drop(gate);
     }
 
     #[test]
@@ -11787,7 +11937,7 @@ mod tests {
         // 的用户期望看到两个标签，其中一个说明打不开 —— 而不是「第二个被静默忽略」。
         //
         // 这也顺带证明了标签标题带 `（打不开）` 那个后缀（`refresh_tabs` 里的分支）。
-        let _cell = cell_guard();
+        let gate = with_cell_test();
         let files = run_with_documents(&[("fail-a", b"aa\n")]);
         let mut run = run_with_one_document(&files[0]);
         let absent = projectdocs_testutil::TempPath::missing("shell/app", "fail-absent");
@@ -11806,6 +11956,8 @@ mod tests {
                 "打不开的标签要有可辨认的标记，实际：{second}"
             );
         });
+
+        drop(gate);
     }
 
     // ── 批次 2.3：链式查询的**接线**测试 ─────────────────────────────────
@@ -11854,7 +12006,7 @@ mod tests {
         // 直接验 `apply_scroll(ToLine)` 在一个**真的** `WindowRun` 上把你的
         // 视口挪到目标行。这条测试同时证明「`文件:行` 要用的那个动作是可用的」——
         // 而不是「它的注释声称它调了某个东西」。
-        let _cell = cell_guard();
+        let gate = with_cell_test();
         let mut lines = Vec::new();
         for i in 1..=200 {
             lines.extend_from_slice(format!("line {i}\n").as_bytes());
@@ -11908,6 +12060,8 @@ mod tests {
             top >= 119,
             "越界行号不该让视口**往回**跳（那是「忽略输入」而不是「复用 ToLine」）：{top}"
         );
+
+        drop(gate);
     }
 
     #[test]
@@ -11969,11 +12123,14 @@ mod tests {
         // **`RealScanner`**：它证明「池子里存的是 `/` 分隔的相对路径」这个
         // 约定与 `resolve_file` 的比较口径真的对得上 —— 而那一对不上正是
         // 本项目 2.2 里最容易出的一类 bug（Windows 上 `\` 与 `/` 混用）。
-        let _cell = cell_guard();
+        let gate = with_cell_test();
         // **先拿 `real_fs_lock`**：`RealScanner` 会加 `quickopen::FS_READS`，
         // 而别的测试（`real_scanner_reads_one_layer_and_counts_the_read`）断言的是
         // **精确增量**。两者并发会让那条测试偶发地红（2.2 已经踩过一次）。
         let _fs = crate::filetree::real_fs_lock();
+        // 而且 `chain_catalog` 真的从磁盘读文件（`RealTextSource`），会让
+        // `chain::FILE_READS` 加一 —— 而 `main::tests` 那条启动断言要求它**恰好 0**。
+        let _reads = crate::chain::file_reads_lock();
         let dir = projectdocs_testutil::TempDir::new("shell/app", "chain-resolve");
         std::fs::create_dir_all(dir.path().join("src")).unwrap();
         std::fs::write(dir.path().join("src").join("main.rs"), b"fn main() {}\n").unwrap();
@@ -12002,6 +12159,8 @@ mod tests {
             crate::chain::resolve_file(&c, "nope.rs", 1),
             crate::chain::FileLineHit::Missing
         );
+
+        drop(gate);
     }
 
     // ── 批次 2.4：最近文件的**接线**测试 ────────────────────────────────
@@ -12024,7 +12183,7 @@ mod tests {
 
     #[test]
     fn opening_a_file_records_it_in_its_own_workspace() {
-        let _cell = cell_guard();
+        let gate = with_cell_test();
         // 让 `key_ops` 的「搜索条开着吗」回到基线：`rebuild_after_switch` 会写 `AppState`，
         // 而 `key_ops` 读的是 `CELL` 里的全局状态。别的测试（`open_search`）可能已经
         // 留下一个开着的搜索条 —— 那会让后续测试「搜条关着」那几条断言变红。
@@ -12057,6 +12216,8 @@ mod tests {
         assert_eq!(recent.list.get(0), Some(third.path()), "后打开的在前");
         assert_eq!(recent.list.get(1), Some(second.path()), "先打开的在后面");
         assert_eq!(recent.list.len(), 2, "同一个工作区的两个文件都在");
+
+        drop(gate);
     }
 
     #[test]
@@ -12064,7 +12225,10 @@ mod tests {
         // 落盘那一半（**沙箱目录**，不碰真实的 `%LOCALAPPDATA%`）：
         // `record_recent_in` 读 → 合并 → 触碰 → 写；再登记一个**新**的 `WindowRun`
         // （= 下次启动），它应当从同一个文件里读回同一份列表。
-        let _cell = cell_guard();
+        let gate = with_cell_test();
+        // `record_recent_in` 内部会调 `recent::load`（真实出口），让 `RECENT_READS` 加一 ——
+        // 而 `main::tests` 那条启动断言要求它**恰好 0**。所以两边共用 `recent::reads_lock`。
+        let _reads = crate::recent::reads_lock();
         let store = projectdocs_testutil::TempDir::new("shell/app", "recent-store");
         let ws = projectdocs_testutil::TempDir::new("shell/app", "recent-ws");
         let a = ws.write("a.txt", b"a\n");
@@ -12094,6 +12258,8 @@ mod tests {
             "测试绝不许写真实的应用数据目录：{}",
             stored.display()
         );
+
+        drop(gate);
     }
 
     /// 一个空句柄（测试里任何 GDI 调用都不会走，但签名要一个）。
@@ -12124,7 +12290,7 @@ mod tests {
         // 它由 `refresh_quick` 在**算出候选的那一帧**写下来 —— 这条测试证明两个
         // 分支各写各的值（最近文件 = true，清单 = false），于是 `Enter` 不可能
         // 拿最近列表的下标去清单里查。
-        let _cell = cell_guard();
+        let gate = with_cell_test();
         let files = run_with_documents(&[("recpanel-base", b"a\n")]);
         let mut run = run_with_one_document(&files[0]);
         // 装一份 `AppState`（`refresh_quick` 要写它）。
@@ -12154,6 +12320,8 @@ mod tests {
         });
         assert_eq!(is_recent, Some(true), "最近文件非空时画的是最近文件");
         assert_eq!(first_row, Some(1), "画出来一行候选（那一条最近文件）");
+
+        drop(gate);
     }
 
     // ══════════════════════════════════════════════════════════════════
@@ -12161,8 +12329,13 @@ mod tests {
     // ══════════════════════════════════════════════════════════════════
 
     /// 装一份 `AppState` 并把「三样侧栏都没开」摆好（`hide_other_sidebars` 要写它）。
+    ///
+    /// # 它**不**拿门，调用方必须已经拿了
+    ///
+    /// 门的持有单位是**一整条测试**（否则 `CELL` 会在两条断言之间被别的测试改掉），
+    /// 而本函数只是那条测试里的一步。它自己取门会和调用方已经持有的那把撞上 ——
+    /// 不可重入的 `Mutex` 当场自死锁（本测试第一版就是这样，挂了 10 分钟没输出）。
     fn run_for_sidebar_tests(file: &projectdocs_testutil::TempPath) -> WindowRun {
-        let _cell = cell_guard();
         let run = run_with_one_document(file);
         set_content(&run.documents.active().unwrap().opened, 0);
         run
@@ -12191,6 +12364,7 @@ mod tests {
 
     #[test]
     fn folding_nothing_changes_every_coordinate() {
+        let gate = with_cell_test();
         // **批次 4.2 最重要的一条**：没有折叠时，坐标系与 4.1 逐字相同。
         //
         // # 它量的是哪几件事
@@ -12207,8 +12381,8 @@ mod tests {
         // 前者可能在「两侧同时错」时假绿。所以这里同时断言**结构性质**
         // （`is_identity()`、`page_targets() == None`）—— 那两条决定了生产路径走
         // 的是**另一条分支**（`Page::Contiguous`），而不是「碰巧相等的表」。
-        // un_for_sidebar_tests **自己**会拿 cell_guard（那是一个不可重入的
-        // Mutex）—— 这里再拿一次会自我死锁（本测试第一版就是，跑了 10 分钟
+        // `run_for_sidebar_tests` **自己**不拿门（那是一个不可重入的 Mutex，而调用方
+        // 已经拿着了）—— 这里再拿一次会自我死锁（本测试第一版就是，跑了 10 分钟
         // 一行输出都没有）。
         let file = projectdocs_testutil::TempPath::with_ext(
             "shell/app",
@@ -12268,11 +12442,12 @@ mod tests {
         run.outline = None;
         let cmd = crate::scroll::ScrollRequest::Lines(2);
         assert_eq!(translate_scroll(&mut run, cmd).0, cmd);
-        reset_cell_state();
+        drop(gate);
     }
 
     #[test]
     fn a_folded_section_hides_its_body_from_the_viewport() {
+        let gate = with_cell_test();
         // 折叠之后：`ToLine` 落到被折的那一段里 → 视口顶停在**折叠头**，
         // 且状态栏给出解释（坐标系表第 4 条）。
         let file = projectdocs_testutil::TempPath::with_ext(
@@ -12313,11 +12488,12 @@ mod tests {
         );
         // 折叠状态**没变**（跳转不展开）。
         assert_eq!(run.outline.as_ref().unwrap().set.count(), 1, "跳转不许展开");
-        reset_cell_state();
+        drop(gate);
     }
 
     #[test]
     fn refollow_unfolds_a_block_that_hides_the_caret() {
+        let gate = with_cell_test();
         // 坐标系表第 6 条：光标落在被折叠的行上 → `refollow` **展开**。
         //
         // 它怎么才会红：`refollow` 忘了调 `reveal_for_caret`（于是光标画不出来，
@@ -12357,7 +12533,7 @@ mod tests {
             0,
             "光标所在的行必须被展开 —— 否则光标画不出来"
         );
-        reset_cell_state();
+        drop(gate);
     }
 
     // ══════════════════════════════════════════════════════════════════
@@ -12372,12 +12548,13 @@ mod tests {
     /// 与 `flow` 跟着动。手搓一个会话会绕过 `PreviewState::new` 与 `refresh_preview`
     /// 的初始化，于是「第一次同步」那条分支永远走不到 —— 而那正是最容易漏的一条。
     ///
-    /// # 为什么它自己**不**取 `cell_guard`
+    /// # 为什么它自己**不**取门
     ///
-    /// 调用方（每条 4.4 的测试）开头已经取了 — 而 `cell_guard` 是一把**不可重入**的
+    /// 调用方（每条 4.4 的测试）开头已经取了 — 而门是一把**不可重入**的
     /// `std::sync::Mutex`。第一版这里又取了一次，整个测试进程当场死锁（`cargo test`
     /// 挂住 10 分钟没有任何输出）。所以预览相关的测试**不调** `run_for_sidebar_tests`
-    /// （它内部会取锁），而是直接走 `run_with_one_document` + `set_content`。
+    /// （那是给「已经拿了门、但只差装一份 `AppState`」的测试用的），而是直接走
+    /// `run_with_one_document` + `set_content`。
     fn run_with_preview(file: &projectdocs_testutil::TempPath) -> WindowRun {
         let mut run = run_with_one_document(file);
         set_content(&run.documents.active().unwrap().opened, 0);
@@ -12406,7 +12583,7 @@ mod tests {
         //
         // ① `apply_scroll` 里的 `refresh_preview` 那一行被删掉 → 预览永远停在 0；
         // ② `sync_delta` / `sync_target` 算错 → 位置变了但方向或量不对。
-        let _cell = cell_guard();
+        let gate = with_cell_test();
         let mut body = String::new();
         for i in 0..200 {
             body.push_str(&format!("## 第 {i} 节\n\n这是第 {i} 节的内容。\n\n"));
@@ -12450,13 +12627,15 @@ mod tests {
             "40 个缓冲行应当前进 10–200 个流行（实际 {after_scroll}）"
         );
         reset_cell_state();
+
+        drop(gate);
     }
 
     #[test]
     fn scrolling_back_up_moves_the_preview_back_up() {
         // 反向：正文回到文档头，预览也要回到头。**这条防的是「同步只增不减」**
         // —— 那看起来像「预览卡在下面了」，而用户在正文里明明已经回到开头。
-        let _cell = cell_guard();
+        let gate = with_cell_test();
         let mut body = String::new();
         for i in 0..200 {
             body.push_str(&format!("## 第 {i} 节\n\n这是第 {i} 节的内容。\n\n"));
@@ -12498,6 +12677,8 @@ mod tests {
             "预览这一屏必须回到文档开头的几块（实际 {block:?}）"
         );
         reset_cell_state();
+
+        drop(gate);
     }
 
     #[test]
@@ -12508,7 +12689,7 @@ mod tests {
         //
         // `preview_scroll` 忘了把 `follow` 翻成 `false` → 下面的 `ToLine(80)` 会把
         // 预览直接拉回正文所在的位置，用户「在预览上滚动」看起来**没有反应**。
-        let _cell = cell_guard();
+        let gate = with_cell_test();
         let mut body = String::new();
         for i in 0..200 {
             body.push_str(&format!("## 第 {i} 节\n\n这是第 {i} 节的内容。\n\n"));
@@ -12561,6 +12742,8 @@ mod tests {
             "回到跟随之后预览必须重新同步（仍是 {own} 说明没接上）"
         );
         reset_cell_state();
+
+        drop(gate);
     }
 
     #[test]
@@ -12570,7 +12753,16 @@ mod tests {
         // 这份语料是「4 万块」的 Markdown（约 1.5 MB），从文档中段同步一次读量必须
         // 仍然是一个常数级窗口 —— 也就是 4.3 的「读量与文档大小无关」没有被 4.4
         // 破坏。判据用与 `--preview-probe` 同一个结构性上界。
-        let _cell = cell_guard();
+        //
+        // # 为什么它也要 `preview::reads_lock()`
+        //
+        // 它读的是**增量**（`after > before`），本来不需要独占计数器；但它也会让
+        // `PREVIEW_READS` 加一 —— 而 `main::tests` 里那条
+        // `the_startup_path_never_reads_anything_for_the_preview` 断言的是**恰好为 0**。
+        // 只拿门是不够的：门管的是 `CELL`，与这把计数器锁是两件事。所以「凡是要碰
+        // `PREVIEW_READS` 的测试」一律拿它 —— 不管自己是断言方还是打扰方。
+        let _reads = crate::preview::reads_lock();
+        let gate = with_cell_test();
         let mut body = String::new();
         for i in 0..40_000 {
             body.push_str(&format!("## 第 {i} 节\n\n这是第 {i} 节的内容。\n\n"));
@@ -12606,6 +12798,8 @@ mod tests {
             body.len()
         );
         reset_cell_state();
+
+        drop(gate);
     }
 
     #[test]
@@ -12626,7 +12820,7 @@ mod tests {
         // 折上第一节之后，预览的**块数与那一屏的内容**一个字节都不变。它怎么才会红：
         // 有人让 `refresh_preview` 去读 `run.outline` 的折叠位图（那会立刻让「同一份
         // 文档」在两种折叠状态下给出两个不同的预览）。
-        let _cell = cell_guard();
+        let gate = with_cell_test();
         let body = b"# A\n\nl2\nl3\nl4\n\n## B\n\nl7\n\n## C\n\nl9\n";
         let file = projectdocs_testutil::TempPath::with_ext(
             "shell/app",
@@ -12662,6 +12856,8 @@ mod tests {
         assert_eq!(run.preview.as_ref().unwrap().scroll, before_scroll);
         assert_eq!(run.preview.as_ref().unwrap().flow.rows.len(), before_rows);
         reset_cell_state();
+
+        drop(gate);
     }
 
     #[test]
@@ -12670,7 +12866,7 @@ mod tests {
         //
         // 它怎么才会红：有人做了「预览 → 正文」那一条边（那正是本批次**刻意没做**的
         // 双向同步；PLAN §6 / 4.4 说「只做单向也不影响交付」）。
-        let _cell = cell_guard();
+        let gate = with_cell_test();
         let mut body = String::new();
         for i in 0..200 {
             body.push_str(&format!("## 第 {i} 节\n\n这是第 {i} 节的内容。\n\n"));
@@ -12697,10 +12893,13 @@ mod tests {
             "预览滚了 5 格，正文的视口顶却变了 —— 那是双向同步，本批次没有做"
         );
         reset_cell_state();
+
+        drop(gate);
     }
 
     #[test]
     fn the_three_sidebars_are_mutually_exclusive() {
+        let gate = with_cell_test();
         // 批次 4.1 的验收：「侧栏与文件树 / 结果列表**共用同一条垂直通道**（互斥）」。
         //
         // # 它怎么才会红
@@ -12778,7 +12977,7 @@ mod tests {
             (false, true, false),
             "开大纲必须关掉结果列表"
         );
-        reset_cell_state();
+        drop(gate);
     }
 
     #[test]

@@ -144,6 +144,22 @@ pub(crate) fn file_reads() -> u64 {
     FILE_READS.load(Ordering::Relaxed)
 }
 
+/// 让**所有**碰 [`FILE_READS`] 的测试串行 —— 它是进程级计数器。
+///
+/// # 为什么需要它（与 `filetree::real_fs_lock` / `outline::outline_reads_lock` 同一个坑）
+///
+/// 断言的是差**恰好等于**某个数（`main::tests` 那条启动断言要求是 0）。`cargo test`
+/// 默认多线程，同一时刻另一个测试真的读一个文件，它就会变成「多 1」。
+///
+/// 本模块自己的测试全用替身来源（[`FakeFs`]），**不**加这个计数器，
+/// 所以它们不需要它；需要它的是「真的从磁盘读」的那几条（`main` 的启动断言、
+/// `app` 的清单解析）。规则写在这里一处：**谁碰这个计数器，谁拿这把锁**。
+#[cfg(test)]
+pub(crate) fn file_reads_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// `文件:行` 里那个行号的语义 —— **1 基**，与命令行 `editor a.txt:12` 完全一致。
 ///
 /// 用 `u64` 而不是 `usize`：SPEC §5.3 要求行号是 `u64`，而 [`crate::target::split`]
@@ -1812,6 +1828,10 @@ mod tests {
         //
         // 怎么才会红：`parse` 里——为了判「这个文件存不存在」——顺手 `metadata()`
         // 或读一次文件；或者 `resolve_file` 在 `Catalog` 还没建时自己去读目录。
+        //
+        // **必须串行**：断言的是**恰好 0**，而真读文件的测试（`main` 的启动断言、
+        // `app` 的清单解析）会让同一个计数器加一。
+        let _reads = file_reads_lock();
         let before = file_reads();
         for raw in [
             "a.txt:12",
@@ -1852,6 +1872,9 @@ mod tests {
         // 与 `--quickopen-probe` 会红。两条合起来才让「零读取」是强断言。
         //
         // 这里额外证明：**一个候选都没有时**，一次 `read` 调用都不会发生。
+        //
+        // **必须串行**：同上 —— 断言的是**恰好 0**。
+        let _reads = file_reads_lock();
         let before = file_reads();
         let fs = FakeFs::default().with("a.rs", b"fn a() {}\n");
         let pat = Pattern::new(b"fn", Default::default()).unwrap();

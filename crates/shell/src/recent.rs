@@ -188,6 +188,23 @@ pub(crate) fn reads() -> u64 {
     RECENT_READS.load(Ordering::Relaxed)
 }
 
+/// 让**所有**碰 [`RECENT_READS`] 的测试串行 —— 它是进程级计数器。
+///
+/// # 为什么需要它（与 `filetree::real_fs_lock` / `outline::outline_reads_lock` 同一个坑）
+///
+/// 断言的是差**恰好等于**某个数（`main::tests` 那条启动断言要求是 0）。`cargo test`
+/// 默认多线程，同一时刻另一个测试读一次最近列表，它就会变成「多 1」。
+///
+/// 本模块自己的测试大多走 `load(dir, ws)` / `write(dir, ws, list)` 这类**显式带目录**
+/// 的函数（见 `recent/tests.rs` 的模块文档），它们不碰 `recent_dir()`、也**不经过**
+/// 那个会自增的出口 —— 所以这里唯一的打扰方是 `app` / `main` 里走真实路径的那几条。
+/// 规则仍然写在这里一处：**谁碰这个计数器，谁拿这把锁**。
+#[cfg(test)]
+pub(crate) fn reads_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 // ══════════════════════════════════════════════════════════════════════
 // 1. 工作区
 // ══════════════════════════════════════════════════════════════════════

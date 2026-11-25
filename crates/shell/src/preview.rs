@@ -2299,7 +2299,7 @@ fn scale_px(v96: i32, scale: f32) -> i32 {
     (v96 as f32 * scale).round() as i32
 }
 
-/// 让**所有**断言「恰好读了几段」的测试串行 —— [`PREVIEW_READS`] 是进程级计数器。
+/// 让**所有**碰 [`PREVIEW_READS`] 的测试串行 —— 它是进程级计数器。
 ///
 /// # 为什么需要它（与 `outline::outline_reads_lock` 同一个坑）
 ///
@@ -2307,7 +2307,15 @@ fn scale_px(v96: i32, scale: f32) -> i32 {
 /// 字节，它就会变成「多 1」。修法与 2.1 的 `real_fs_lock` / 4.1 的 `outline_reads_lock`
 /// 同一条。
 ///
-/// 它是 `pub(crate)`：`main::tests` 那条启动路径断言也要拿它。
+/// # 它只有**一把**，而且全项目共用
+///
+/// 本文件曾经同时存在两把「叫 `reads_lock`」的锁：这一把 `pub(crate)` 的，和
+/// `preview/tests.rs` 里自己 `static` 一份的。名字与签名完全一样，于是谁也没发现
+/// 它们不是同一把 `Mutex` —— 两条测试各拿各的，等于都没锁。
+///
+/// 现在的纪律是：**本模块的测试一条都不自己定义锁**，全部调到这一处；
+/// `main::tests` 里那条启动断言（它也断言 `PREVIEW_READS` 的增量为 0）调同一处。
+/// 谁改、谁断言，都必须用这一把。
 #[cfg(test)]
 pub(crate) fn reads_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
