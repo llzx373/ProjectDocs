@@ -10308,6 +10308,15 @@ mod tests {
                 s.quick = None;
                 s.close_prompt = None;
                 s.prompt = None;
+                // **批次 4.4 补**：`tabs` 也是「上一次装进去的模式状态」，不清它会让
+                // 「单文档不画标签栏」这类断言取决于上一个测试有没有留下三个标签。
+                // 与上面四种同一个病：`key_ops`/断言读进程级 `CELL`，而 `CELL` 的
+                // 生命周期是整个测试进程。侧栏那三样同理。
+                s.tabs = None;
+                s.tree = None;
+                s.results = None;
+                s.outline = None;
+                s.preview = None;
             }
         });
         guard
@@ -10399,7 +10408,7 @@ mod tests {
             editing,
             file.path().to_path_buf(),
         );
-        WindowRun {
+        let mut run = WindowRun {
             // 窗口句柄在测试里用不到：下面只调不碰 GDI 的那几个函数。
             hwnd: HWND(std::ptr::null_mut()),
             documents: crate::documents::Documents::single(buffer),
@@ -10431,7 +10440,16 @@ mod tests {
             sidebar_open: false,
             // **批次 2.4**：测试里也不读最近文件 —— 与启动路径同一个初值。
             recent: None,
+        };
+        // **批次 4.4 补**：把这份初值真的装进 `CELL`，与 `push_file` 的结尾同一条纪律。
+        //
+        // 不装的话，`refresh_tabs` 与随后的 `with_cell` 读的是**上一个测试**留下的
+        // `AppState`（或 `None`）——「单文档不画标签栏」就会取决于测试执行顺序。
+        // 这与 `cell_guard` 清字段是同一件事的两半：一个保证入口干净，一个保证初值在场。
+        if let Some(buf) = run.documents.active() {
+            set_content(&buf.opened, 0);
         }
+        run
     }
 
     #[test]
