@@ -6,6 +6,58 @@
 
 ## [未发布]
 
+> ### 阶段四批次 1（编辑体验）已交付 —— 三件完整、软换行到「层 + 探针」
+>
+> **一句话结论**：另存为换编码（流式转码）、实时重载（指纹比对）、IME 候选框定位三件
+> **完整交付**；软换行只交付了**折行层与无屏幕探针**，**没有**接进实时编辑器——
+> 因为缺「视觉行 ↔ 缓冲行」映射，接上去会让光标 / 选区画错行，比不换行更糟。
+> `cargo test --workspace` **1443 passed / 0 failed、零警告**、`-Verify` **9 项全过**。
+> 完整实测见 [research/phase-4/RESULTS-batch-1.md](research/phase-4/RESULTS-batch-1.md)。
+>
+> **能干什么（本批新增）**：`--save-as <目标> --encoding <名> [--eol <名>]` 换编码/换行
+> 导出（6 编码 + 3 换行，永远全量重写，Latin-1 有损如实计数）；文件被外部改时**干净文档
+> 自动重载、脏文档提示 + `Ctrl+R` 两次确认**（`--reload-probe --mutate` 四模式可造红）；
+> 输入法候选框 / 合成串**贴到光标处**（`ImmSetCompositionWindow` 客户区 /
+> `ImmSetCandidateWindow` 屏幕）。
+>
+> **未做（如实）**：软换行的**实时接线**（折行层 `crates/text/src/wrap.rs` 与
+> `--wrap-probe` 已交付并测过；编辑器仍横向截断）；交互式 `Ctrl+Shift+S` 的编码下拉框
+> （下拉框属于自绘 UI，另一批）。
+
+### 新增
+
+- **阶段四批次 1：编辑体验四项**（`a4c00f5` / `4ba6971` / `359dcba` / `c384d26`）
+
+  #### 1.4 另存为换编码 / 换行符（`a4c00f5`）
+
+  新模块 `crates/text/src/transcode.rs`（流式 `Converter`：解码 → 换行归一化 → 编码，
+  **27** 单测）+ `crates/shell/src/save_convert.rs`（按 1 MiB 读→转→写→原子替换，**10**
+  单测）。**永远是全量重写**（换编码后每字节含义都变）。语义是**导出**：原文件不动、
+  编辑器不接管目标（否则下次 `Ctrl+S` 会写坏它）。首版**四个真 bug**：UTF-8/UTF-16 的
+  块边界半个字符被吞（`LineDecoder` 只给 GB18030 维护 carry-over）、空文档转 UTF-16 漏
+  BOM、一条断言写反（GB18030 比 UTF-8 **短**）。
+
+  #### 1.2 实时重载（`4ba6971`）
+
+  `crates/shell/src/reload.rs`：`Fingerprint`（len + mtime 纳秒 + exists）、`Watch`
+  （每 1 秒节流一次 `stat`）、`Change` / `Decision` 判据。**用指纹比对而非
+  `ReadDirectoryChangesW`** —— 后者要常驻句柄 + 阻塞线程，与「空闲不烧 CPU」冲突。
+  干净文档自动重载、脏文档提示（`Ctrl+R` 两次确认）。**自己保存后 rebless** 基线（否则
+  每次保存都报假警报）。`--reload-probe --mutate {none|equal|append|delete}` 四模式可造红。
+
+  #### 1.3 IME 合成串 / 候选框定位（`359dcba`）
+
+  `crates/shell/src/ime.rs`：`composition_point` / `candidate_point` 纯算术（**7** 单测），
+  `place_at_caret` 是 `ImmSet*` 薄壳。**两类窗口两个原点**（合成串客户区、候选列表屏幕）
+  显式分开。上屏的字符本就对（`WM_CHAR` 不丢不吞），本批只补位置。
+
+  #### 1.1 软换行的折行层（`c384d26`）
+
+  `crates/text/src/wrap.rs`：`segments(bytes, 列宽)` 按列切视觉行（**14** 单测，含「关掉
+  换行时逐字节等价」「不拆宽字符」「5120 上界仍生效」）。`TextView::set_wrap` 让一行产出
+  多个 `RenderedRow`。`--wrap-probe` 无屏幕实测（20 行 ×127 列在 80 列下 → 40 视觉行）。
+  **实时编辑器暂不启用**（缺视觉行映射，见 README 能力表该行的 ⚠️ 说明）。
+
 > ### 阶段三（上）（项目与 Markdown）已交付并验收 —— 批次 0–4
 >
 > **一句话结论**：编辑器从「一次只能开一个文件」变成**能开一个项目**，
