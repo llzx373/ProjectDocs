@@ -24,6 +24,40 @@ use super::pixel_tests::{blank, ink, render, rgb, row, to_wide};
 use super::*;
 use crate::chrome::{ChromeRows, Rect};
 
+/// **阶段六批次 4**：带工具栏的 chrome 帧。
+fn toolbar_band(
+    w: i32,
+    h: i32,
+    ctx: &crate::commands::CommandContext,
+) -> crate::view::ChromeBand {
+    let rects = crate::chrome::layout(w, h, 1.0, ChromeRows::ALL, false, 34);
+    let layout = crate::toolbar::layout(rects.toolbar, 1.0, ctx.has_doc);
+    let enabled = std::array::from_fn(|i| {
+        crate::commands::enabled(crate::toolbar::BUTTONS[i].command, ctx)
+    });
+    let checked = std::array::from_fn(|i| {
+        crate::commands::checked(crate::toolbar::BUTTONS[i].command, ctx)
+    });
+    let mut b = band(w, h, 2);
+    b.rects = rects;
+    b.toolbar = Some(ToolbarStrip {
+        layout,
+        hover: None,
+        pressed: None,
+        enabled,
+        checked,
+        path: ctx.has_doc.then(|| to_wide("C:\\srcs\\ProjectDocs\\sample\\hello.md")),
+    });
+    b
+}
+
+/// 一个矩形里有没有**恰好等于** `colour` 的像素（用于「图标用的是哪个前景色」）。
+fn has_colour(canvas: &super::pixel_tests::Canvas, rect: Rect, colour: u32) -> bool {
+    (rect.top..rect.bottom).any(|y| {
+        (rect.left..rect.right).any(|x| canvas.at(x, y) == colour)
+    })
+}
+
 /// 造一个 `modern` 的 `ChromeBand`（单文档：活动标题单元）。
 fn band(w: i32, h: i32, titles: usize) -> crate::view::ChromeBand {
     let rects = crate::chrome::layout(w, h, 1.0, ChromeRows::TITLE_ONLY, false, 34);
@@ -50,6 +84,7 @@ fn band(w: i32, h: i32, titles: usize) -> crate::view::ChromeBand {
         maximized: false,
         menu: None,
         popup: None,
+        toolbar: None,
     }
 }
 
@@ -217,6 +252,7 @@ fn chrome_multiple_tabs_paint_slots_with_active_and_inactive_backgrounds() {
         maximized: true,
         menu: None,
         popup: None,
+        toolbar: None,
     };
     let stub: Vec<String> = vec![String::new(); 3];
     b.tabs = Some(TabStrip {
@@ -353,6 +389,7 @@ fn the_title_text_is_never_truncated_at_either_dpi() {
             maximized: false,
             menu: None,
             popup: None,
+            toolbar: None,
         };
         let frame = blank_with_chrome(&theme, &status, &rows, &b);
         let canvas = super::pixel_tests::Canvas::new(w, h);
@@ -409,6 +446,129 @@ fn caret_rect_is_shifted_below_the_chrome() {
         "光标不能画在 chrome 里（y = {}）",
         y + 1
     );
+}
+
+/// **阶段六批次 4（FR-8.6.1–8.6.6）**：工具栏八个按钮、三态、路径条。
+#[test]
+fn toolbar_paints_buttons_states_and_path_chip() {
+    let theme = Theme::ALL[0];
+    let status = to_wide("ok");
+    let rows = vec![row("hello")];
+    let ctx = crate::commands::CommandContext {
+        has_doc: true,
+        can_undo: false,
+        can_redo: true,
+        has_workspace: true,
+        sidebar_open: true,
+        preview_open: true,
+        markdown: true,
+        wrap: true,
+        ..crate::commands::CommandContext::default()
+    };
+    let mut b = toolbar_band(1024, 400, &ctx);
+    b.toolbar.as_mut().unwrap().hover = Some(0);
+    b.toolbar.as_mut().unwrap().pressed = Some(6);
+    let frame = blank_with_chrome(&theme, &status, &rows, &b);
+    let (canvas, stats) = render(&frame, 1024, 400);
+
+    assert_eq!(stats.toolbar_h, 30, "工具栏 30 px（96 DPI）");
+    assert_eq!(stats.toolbar_buttons_drawn, 8, "1024 宽放得下八个按钮");
+    let strip = b.toolbar.as_ref().unwrap();
+    let button = |i: usize| {
+        strip
+            .layout
+            .buttons
+            .iter()
+            .find(|(_, j)| *j == i)
+            .map(|(r, _)| *r)
+            .expect("按钮必须可见")
+    };
+    // ① hover：保存按钮铺 `chrome_hover_bg`。
+    let save = button(0);
+    assert_eq!(
+        canvas.at(save.left + 2, save.top + 2),
+        rgb(theme.ui.chrome_hover_bg),
+        "hover 的按钮要有 hover 底色"
+    );
+    // ② 勾选：文件树按钮铺 `chrome_active_bg`（ctx.sidebar_open = true）。
+    let tree = button(3);
+    assert_eq!(
+        canvas.at(tree.right - 2, tree.top + 2),
+        rgb(theme.ui.chrome_active_bg),
+        "开关类按钮的「已开」底色必须与菜单勾选态同源"
+    );
+    // ③ 禁用：撤销（can_undo=false）的图标用 disabled 色，不用正常前景色。
+    let undo = button(1);
+    assert!(
+        has_colour(&canvas, undo, rgb(theme.ui.chrome_fg_disabled)),
+        "禁用按钮的图标 / 文字必须用 chrome_fg_disabled"
+    );
+    assert!(
+        !has_colour(&canvas, undo, rgb(theme.ui.chrome_fg)),
+        "禁用按钮里不能出现正常前景色"
+    );
+    // ④ 可用：重做（can_redo=true）的图标用正常前景色。
+    let redo = button(2);
+    assert!(has_colour(&canvas, redo, rgb(theme.ui.chrome_fg)));
+    // ⑤ 按下：查找按钮铺 `chrome_active_bg`（与勾选同一档，但这里没有 checked）。
+    let find = button(6);
+    assert_eq!(
+        canvas.at(find.left + 2, find.top + 2),
+        rgb(theme.ui.chrome_active_bg),
+        "按下的按钮要有 active 底色"
+    );
+    // ⑥ 每个画出来的按钮都真的画了东西（不是空矩形）。
+    for (rect, _) in &strip.layout.buttons {
+        assert!(
+            ink(
+                &canvas,
+                (rect.left, rect.top, rect.right, rect.bottom),
+                rgb(theme.ui.chrome_bg),
+            ) > 0,
+            "按钮矩形里必须有墨迹"
+        );
+    }
+    // ⑦ 路径条：非空且有文字墨迹。
+    assert!(!strip.layout.path_chip.is_empty());
+    assert!(
+        ink(
+            &canvas,
+            (
+                strip.layout.path_chip.left,
+                strip.layout.path_chip.top,
+                strip.layout.path_chip.right,
+                strip.layout.path_chip.bottom,
+            ),
+            rgb(theme.ui.chrome_bg),
+        ) > 0,
+        "路径条必须画出文字"
+    );
+}
+
+/// **阶段六批次 4（FR-8.6.7）**：窄窗口先挤掉路径条，再整按钮让出。
+#[test]
+fn toolbar_shrinks_path_chip_before_buttons() {
+    let theme = Theme::ALL[0];
+    let status = to_wide("ok");
+    let rows = vec![row("hello")];
+    let ctx = crate::commands::CommandContext {
+        has_doc: true,
+        has_workspace: true,
+        ..crate::commands::CommandContext::default()
+    };
+    // 650：八个按钮全在，路径条已被挤掉。
+    let b = toolbar_band(650, 400, &ctx);
+    let frame = blank_with_chrome(&theme, &status, &rows, &b);
+    let (_, stats) = render(&frame, 650, 400);
+    assert_eq!(stats.toolbar_buttons_drawn, 8);
+    assert!(b.toolbar.as_ref().unwrap().layout.path_chip.is_empty());
+
+    // 500：从右端整按钮让出。
+    let b = toolbar_band(500, 400, &ctx);
+    let frame = blank_with_chrome(&theme, &status, &rows, &b);
+    let (_, stats) = render(&frame, 500, 400);
+    assert!(stats.toolbar_buttons_drawn < 8);
+    assert!(stats.toolbar_buttons_drawn > 0);
 }
 
 /// 让 `Rect` 的 `is_empty` 在测试里被用到一次（它在生产路径上由绘制层调）。

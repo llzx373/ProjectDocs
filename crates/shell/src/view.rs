@@ -58,10 +58,11 @@
 
 use windows::Win32::Foundation::{COLORREF, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateFontIndirectW, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW,
-    ExtTextOutW, FillRect, GetTextExtentPoint32W, GetTextMetricsW, SelectObject, SetBkMode,
-    SetTextColor, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_PATH_ELLIPSIS,
-    DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HDC, HGDIOBJ, LOGFONTW, TEXTMETRICW, TRANSPARENT,
+    CreateCompatibleDC, CreateFontIndirectW, CreatePen, CreateSolidBrush, DeleteDC, DeleteObject,
+    DrawTextW, ExtTextOutW, FillRect, GetStockObject, GetTextExtentPoint32W, GetTextMetricsW,
+    LineTo, MoveToEx, SelectObject, SetBkMode, SetTextColor, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
+    DT_NOPREFIX, DT_PATH_ELLIPSIS, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HDC, HGDIOBJ, LOGFONTW,
+    NULL_BRUSH, PS_SOLID, TEXTMETRICW, TRANSPARENT,
 };
 
 use crate::theme::Theme;
@@ -219,6 +220,10 @@ pub struct FrameStats {
     pub menu_items_drawn: usize,
     /// **阶段六批次 3**：这一帧画出来的弹出层行数（0 = 没画）。
     pub popup_rows_drawn: usize,
+    /// **阶段六批次 4**：这一帧工具栏的实际高度（0 = 没画）。
+    pub toolbar_h: i32,
+    /// **阶段六批次 4**：这一帧画出来的工具按钮数（0 = 没画）。
+    pub toolbar_buttons_drawn: usize,
     /// **批次 1.2**：这一帧画出来的标签数（0 = 没画标签栏）。
     ///
     /// # 为什么它值得单独一个字段（而不是「看 `Frame::tabs` 就有」）
@@ -526,6 +531,25 @@ pub struct ChromeBand {
     pub menu: Option<MenuBarStrip>,
     /// **阶段六批次 3**：弹出菜单（覆盖层，最后画）。
     pub popup: Option<PopupStrip>,
+    /// **阶段六批次 4**：工具栏（按钮 + 分隔线 + 右侧路径条）。
+    pub toolbar: Option<ToolbarStrip>,
+}
+
+/// **阶段六批次 4（FR-8.6）**：工具栏这一帧画什么。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolbarStrip {
+    /// 按钮 / 分隔线 / 路径条的几何。
+    pub layout: crate::toolbar::Layout,
+    /// 鼠标 hover 的按钮（`BUTTONS` 下标）。
+    pub hover: Option<usize>,
+    /// 鼠标按下的按钮（按下那一刻的视觉；松开后回到 hover）。
+    pub pressed: Option<usize>,
+    /// 每个按钮是否可用（与菜单读同一个 `CommandContext`）。
+    pub enabled: [bool; crate::toolbar::BUTTONS.len()],
+    /// 每个按钮是否处于「已开」态（文件树 / 换行 / 预览）。
+    pub checked: [bool; crate::toolbar::BUTTONS.len()],
+    /// 右端路径条（`None` = 没有文档 / 被挤掉）。
+    pub path: Option<Vec<u16>>,
 }
 
 /// **阶段六批次 3（FR-8.4）**：这一帧菜单栏画什么。
@@ -978,6 +1002,176 @@ fn draw_popup(
             }
         }
         SelectObject(hdc, old);
+    }
+}
+
+/// **阶段六批次 4（FR-8.6）**：画工具栏（底 + 按钮 + 分隔线 + 右侧路径条）。
+///
+/// # 为什么图标用 `MoveToEx/LineTo`
+///
+/// 八个图标全是折线 / 矩形，16×16 的网格坐标写在 `toolbar::Icon::strokes()` 里。
+/// 用 GDI 的画笔路径而不是 `DrawTextW` 画 Unicode 符号：后者要挑一个**含有**
+/// 那些字形的字体，而本项目只建了 Consolas / 雅黑两支 —— 缺字形时会画出豆腐块。
+///
+/// # 为什么按钮底色在文字之前
+///
+/// `FillRect` 会把 `SetBkMode` 重置回 `OPAQUE`；先铺底、再写字，且写字前重设
+/// `TRANSPARENT` —— 与标题行 / 菜单栏同一条纪律。
+fn draw_toolbar(
+    hdc: HDC,
+    ui: &crate::theme::UiColours,
+    res: &Resources,
+    band: &ChromeBand,
+    scale: f32,
+) {
+    let area = band.rects.toolbar;
+    if area.is_empty() {
+        return;
+    }
+    let _ = fill(
+        hdc,
+        &res.chrome_bg,
+        RECT {
+            left: area.left,
+            top: area.top,
+            right: area.right,
+            bottom: area.bottom,
+        },
+    );
+    let Some(strip) = &band.toolbar else {
+        return;
+    };
+    let pad = scale_px(crate::toolbar::BUTTON_PAD_X, scale).max(0);
+    let icon = scale_px(crate::toolbar::ICON_SIZE, scale).max(1);
+    let gap = scale_px(crate::toolbar::ICON_GAP, scale).max(0);
+
+    // SAFETY: 画笔 / 画刷 / 字体都只在本函数内使用；每个 `SelectObject` 都会
+    // 在返回前选回旧对象，最后删除自己建的两支画笔。
+    unsafe {
+        let old_font = SelectObject(hdc, res.tab_font.0);
+        let _ = SetBkMode(hdc, TRANSPARENT);
+
+        // 分隔线：一条 1 px 的竖线，颜色与弹出层描边同族。
+        for sep in &strip.layout.separators {
+            let _ = fill(
+                hdc,
+                &res.menu_popup_edge,
+                RECT {
+                    left: sep.left,
+                    top: sep.top,
+                    right: sep.right,
+                    bottom: sep.bottom,
+                },
+            );
+        }
+
+        let stroke_w = scale.max(1.0) as i32;
+        let enabled_pen = CreatePen(PS_SOLID, stroke_w, COLORREF(ui.chrome_fg));
+        let disabled_pen = CreatePen(
+            PS_SOLID,
+            stroke_w,
+            COLORREF(ui.chrome_fg_disabled),
+        );
+        let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+
+        for &(rect, i) in &strip.layout.buttons {
+            let enabled = strip.enabled.get(i).copied().unwrap_or(false);
+            let checked = strip.checked.get(i).copied().unwrap_or(false);
+            let hovered = strip.hover == Some(i);
+            let pressed = strip.pressed == Some(i);
+            if enabled {
+                if checked || pressed {
+                    let _ = fill(
+                        hdc,
+                        &res.chrome_active_bg,
+                        RECT {
+                            left: rect.left,
+                            top: rect.top,
+                            right: rect.right,
+                            bottom: rect.bottom,
+                        },
+                    );
+                } else if hovered {
+                    let _ = fill(
+                        hdc,
+                        &res.chrome_hover_bg,
+                        RECT {
+                            left: rect.left,
+                            top: rect.top,
+                            right: rect.right,
+                            bottom: rect.bottom,
+                        },
+                    );
+                }
+            }
+            let fg = if enabled {
+                ui.chrome_fg
+            } else {
+                ui.chrome_fg_disabled
+            };
+            let _ = SetTextColor(hdc, COLORREF(fg));
+            if let Some(button) = crate::toolbar::BUTTONS.get(i) {
+                let label_left = rect.left + pad + icon + gap;
+                let mut text = to_wide(button.label);
+                let mut rc = RECT {
+                    left: label_left,
+                    top: rect.top,
+                    right: (rect.right - pad).max(label_left),
+                    bottom: rect.bottom,
+                };
+                let _ = DrawTextW(
+                    hdc,
+                    &mut text,
+                    &mut rc,
+                    DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS,
+                );
+                // 图标：把 16×16 网格映射到物理像素。
+                let ix = rect.left + pad;
+                let iy = rect.top + (rect.height() - icon).max(0) / 2;
+                let pen = if enabled { enabled_pen } else { disabled_pen };
+                if !pen.is_invalid() {
+                    let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
+                    for &((x1, y1), (x2, y2)) in button.icon.strokes() {
+                        let to_x = |x: i8| ix + i32::from(x) * icon / 16;
+                        let to_y = |y: i8| iy + i32::from(y) * icon / 16;
+                        let _ = MoveToEx(hdc, to_x(x1), to_y(y1), None);
+                        let _ = LineTo(hdc, to_x(x2), to_y(y2));
+                    }
+                    SelectObject(hdc, old_pen);
+                }
+            }
+        }
+
+        SelectObject(hdc, old_brush);
+        if !enabled_pen.is_invalid() {
+            let _ = DeleteObject(HGDIOBJ(enabled_pen.0));
+        }
+        if !disabled_pen.is_invalid() {
+            let _ = DeleteObject(HGDIOBJ(disabled_pen.0));
+        }
+
+        // 路径条：最后画，但布局保证它不与按钮相交。`DT_PATH_ELLIPSIS`
+        // 保留末尾文件名，正是「看全路径」时最有用的一段。
+        if let Some(path) = &strip.path {
+            if !strip.layout.path_chip.is_empty() && !path.is_empty() {
+                let chip = strip.layout.path_chip;
+                let _ = SetTextColor(hdc, COLORREF(ui.chrome_fg_disabled));
+                let mut rc = RECT {
+                    left: chip.left,
+                    top: chip.top,
+                    right: chip.right,
+                    bottom: chip.bottom,
+                };
+                let mut buf = path.clone();
+                let _ = DrawTextW(
+                    hdc,
+                    &mut buf,
+                    &mut rc,
+                    DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX | DT_PATH_ELLIPSIS,
+                );
+            }
+        }
+        SelectObject(hdc, old_font);
     }
 }
 
@@ -2507,6 +2701,7 @@ pub fn draw_frame(
     let draw_status = frame.dirty.status_bar || frame.dirty.whole_window;
     let draw_title = frame.dirty.chrome_title || frame.dirty.whole_window;
     let draw_menu = frame.dirty.chrome_menu || frame.dirty.whole_window;
+    let draw_toolbar_band = frame.dirty.chrome_toolbar || frame.dirty.whole_window;
 
     // ── 0) 窗口 chrome（阶段六批次 1 / 3）──────────────────────────────
     //
@@ -2535,6 +2730,15 @@ pub fn draw_frame(
             draw_menu_bar(hdc, ui, &res, band, scale);
             stats.menu_h = band.rects.menu.height();
             stats.menu_items_drawn = band.menu.as_ref().map(|m| m.layout.items.len()).unwrap_or(0);
+        }
+        if draw_toolbar_band {
+            draw_toolbar(hdc, ui, &res, band, scale);
+            stats.toolbar_h = band.rects.toolbar.height();
+            stats.toolbar_buttons_drawn = band
+                .toolbar
+                .as_ref()
+                .map(|t| t.layout.buttons.len())
+                .unwrap_or(0);
         }
     }
 

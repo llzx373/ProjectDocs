@@ -25,7 +25,8 @@ public class Shot4 {
       var sb = new System.Text.StringBuilder(400);
       GetWindowTextW(h, sb, 400);
       // 只要**我们自己**的窗口：标题以 `ProjectDocs` 开头（不是 exe 路径那条）。
-      if (!sb.ToString().StartsWith("ProjectDocs")) return true;
+      // 未保存时标题是 `* ProjectDocs — …`，先去掉前导 `* ` 再判。
+      if (!sb.ToString().TrimStart('*', ' ').StartsWith("ProjectDocs")) return true;
       RECT r; GetWindowRect(h, out r);
       if (r.right-r.left > 400 && r.bottom-r.top > 300) found = h.ToInt64().ToString();
       return true;

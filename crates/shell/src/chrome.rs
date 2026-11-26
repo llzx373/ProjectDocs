@@ -157,6 +157,7 @@ impl ChromeRows {
     };
 
     /// `--chrome=modern` 的批次 3 形态：标题行 + 菜单栏。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub const TITLE_AND_MENU: Self = Self {
         title: true,
         menu: true,

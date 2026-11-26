@@ -73,6 +73,8 @@ mod chrome_mode;
 // **阶段六批次 3（FR-8.4 / 8.9）**：菜单栏与弹出层的纯逻辑 —— 六个顶级菜单、
 // 布局、命中、焦点状态机。零 Win32，于是「菜单开着时哪些键被吞」能写成断言。
 mod menu;
+/// **阶段六批次 4（FR-8.6）**：工具栏的纯几何、按钮表与图标线段。
+mod toolbar;
 mod clipboard;
 mod close;
 mod cli;

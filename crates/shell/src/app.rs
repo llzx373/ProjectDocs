@@ -965,6 +965,21 @@ struct AppState {
     /// **阶段六批次 3**：这次助记键打开菜单之后，紧随其后的 `WM_SYSCHAR`
     /// 必须被吞掉（否则系统会响一声）。
     suppress_syschar: bool,
+    /// **阶段六批次 4**：工具栏每帧读的**最新**命令可用态（不冻结）。
+    ///
+    /// 菜单读的是打开那一刻的冻结副本；工具栏读这一份。两者都来自
+    /// [`command_context`]，所以「菜单里勾着、工具栏没按下」不可能发生。
+    /// 写入点只有两个：`set_content`（首帧还没有 `WindowRun`）与
+    /// `publish_toolbar_ctx`（每个 `ScrollOp` 执行完之后）。
+    toolbar_ctx: crate::commands::CommandContext,
+    /// **阶段六批次 4**：工具栏右端路径条的文字（完整路径；首帧没有路径时退化成文件名）。
+    toolbar_path: Option<Vec<u16>>,
+    /// **阶段六批次 4**：鼠标 hover 的工具按钮（`BUTTONS` 下标）。
+    toolbar_hover: Option<usize>,
+    /// **阶段六批次 4**：鼠标按下的工具按钮（按下那一刻的视觉）。
+    toolbar_pressed: Option<usize>,
+    /// **阶段六批次 4**：上一帧画出的工具栏几何（命中读它，与菜单栏同一条纪律）。
+    toolbar_last_layout: crate::toolbar::Layout,
     /// **批次 2.1（PLAN §4 / FR-6.1）**：文件树侧边栏要画的东西（`None` = 不画）。
     ///
     /// # 它是 `WindowRun::tree` 的**绘制镜像**
@@ -1259,6 +1274,11 @@ impl AppState {
             mouse_leave_tracked: false,
             alt_pending: false,
             suppress_syschar: false,
+            toolbar_ctx: crate::commands::CommandContext::default(),
+            toolbar_path: None,
+            toolbar_hover: None,
+            toolbar_pressed: None,
+            toolbar_last_layout: crate::toolbar::Layout::default(),
             prompt: None,
             page_rows: 1,
             columns: LAYOUT_MAX_COLUMNS,
@@ -5638,6 +5658,7 @@ pub fn run_window(
             // **1.1d**：`Auto` 换行要等窗口度量出来才能定列宽 —— 在首帧之前补上。
             apply_wrap_preference(hwnd, &mut r);
             set_content(&r, t1_hint_ms());
+            note_toolbar_path(hwnd, path);
             // **P8**：首屏颜色。必须在**首帧之前**算好 —— 否则第一帧是灰的，
             // 而用户看到的第一个画面就是「没有高亮」（然后第二帧才变色，闪一下）。
             //
@@ -5679,6 +5700,7 @@ pub fn run_window(
             // 首帧在下面才发生（repaint_now），所以这里换真实内容仍然公平：
             // 两种顺序的「首帧」画的都是真实内容。
             set_content(&r, t1_hint_ms());
+            note_toolbar_path(hwnd, path);
             highlight_first_screen(&mut r);
             r
         }
@@ -6656,6 +6678,29 @@ fn set_content(r: &OpenResult, _t1_ms: u64) {
         }
         // `set_viewport` 换掉整个 `Viewport`（含 `rows`），所以打开失败时的空
         // `OpenResult` 会把上一次装进去的行清掉 —— 这是「装内容」这个词的字面意思。
+        //
+        // **阶段六批次 4**：首帧还没有 `WindowRun`（Eager 在显示前装内容），
+        // 所以这里给工具栏一份「刚打开」的最小可用态。之后每个 `ScrollOp` 结束
+        // 时由 `publish_toolbar_ctx` 用完整的 `command_context` 覆盖它。
+        let mut ctx = s.toolbar_ctx;
+        ctx.has_doc = r.error.is_none();
+        ctx.can_undo = false;
+        ctx.can_redo = false;
+        ctx.has_workspace = r.error.is_none();
+        ctx.markdown = matches!(
+            projectdocs_text::lang::detect_by_path(&r.file_name).lang,
+            projectdocs_text::Lang::Markdown
+        );
+        ctx.wrap = r.view.wrap_columns().is_some();
+        ctx.sidebar_open = s.tree.is_some() || s.results.is_some() || s.outline.is_some();
+        ctx.preview_open = s.preview.is_some();
+        ctx.search_open = s.search_bar.is_some();
+        s.toolbar_ctx = ctx;
+        // 首帧先放文件名；真正打开之后 `note_toolbar_path` 会用完整路径覆盖它。
+        s.toolbar_path = r
+            .error
+            .is_none()
+            .then(|| view::to_wide(&r.file_name));
         s.set_viewport(vp);
         // 首屏 / 重新装内容：整窗重画。
         s.pending = DirtyRegion::whole();
@@ -7173,6 +7218,10 @@ pub fn reload_active(hwnd: HWND, run: &mut WindowRun) {
 pub fn set_content_from_active(run: &mut WindowRun) {
     if let Some(buf) = run.documents.active() {
         set_content(&buf.opened, 0);
+        note_toolbar_path(run.hwnd, buf.path());
+        // **阶段六批次 4**：切标签 / 重载之后，工具栏要读**这个缓冲**的撤销深度、
+        // 换行与语言，而不是 `set_content` 里那份最小态。
+        publish_toolbar_ctx(run.hwnd, run);
     }
 }
 
@@ -7650,6 +7699,20 @@ unsafe extern "system" fn wnd_proc(
             unsafe {
                 let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
             }
+            // **阶段六批次 4**：松开鼠标 = 按钮回到 hover 态。
+            let was_pressed = with_cell(|c| {
+                let Some(s) = c.state.as_mut() else {
+                    return false;
+                };
+                let p = s.toolbar_pressed.take().is_some();
+                if p {
+                    s.pending.merge(DirtyRegion::toolbar_only());
+                }
+                p
+            });
+            if was_pressed {
+                invalidate(hwnd, DirtyRegion::toolbar_only());
+            }
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
@@ -7772,6 +7835,15 @@ unsafe extern "system" fn wnd_proc(
                     }
                 }
             }
+            // **阶段六批次 4**：窗口变大时系统通常只失效「新暴露的 L 形区域」。
+            // 我们的自绘 chrome 每一帧都按**新的**客户区重排，如果 `WM_PAINT` 的
+            // 裁剪区只有那块 L 形，旧标题行 / 旧状态栏就会留在原处 —— 真窗口把
+            // 1024×640 拉到 1600×900 时看到的正是「两套窗口控件 + 两条状态栏」。
+            //
+            // 这里补一次全窗失效（不立刻 `UpdateWindow`：让同一个 `WM_PAINT`
+            // 合并系统那次与这次），保证下一次绘制的裁剪区覆盖整个客户区。
+            // SAFETY: hwnd 有效；`None` = 整个客户区。
+            let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
             result
         }
         WM_CLOSE => {
@@ -9029,6 +9101,68 @@ fn menu_is_available() -> bool {
     })
 }
 
+/// **阶段六批次 4**：把最新可用态写进 `AppState`，工具栏下一帧读它。
+///
+/// 只在**工具栏真的看得见的状态**变化时失效工具栏那一条带：撤销深度 / 选区
+/// 这些字段在每次移动光标时都会变，但工具栏没有「剪切 / 复制」按钮 —— 无差别
+/// 失效会让每次点击都多刷一条 30 px 的带。
+fn publish_toolbar_ctx(hwnd: HWND, run: &WindowRun) {
+    let new = command_context(run);
+    let changed = with_cell(|c| {
+        let Some(s) = c.state.as_mut() else {
+            return false;
+        };
+        let old = s.toolbar_ctx;
+        let before = toolbar_visible_state(&old);
+        let after = toolbar_visible_state(&new);
+        s.toolbar_ctx = new;
+        if before == after {
+            return false;
+        }
+        s.pending.merge(DirtyRegion::toolbar_only());
+        true
+    });
+    if changed {
+        invalidate(hwnd, DirtyRegion::toolbar_only());
+    }
+}
+
+/// **阶段六批次 4**：把当前文档的完整路径交给工具栏路径条。
+///
+/// 与 `toolbar_ctx` 分开：路径条的文字不是命令可用态，但它同样只在「变了」时
+/// 失效工具栏那一条带。
+fn note_toolbar_path(hwnd: HWND, path: impl AsRef<std::path::Path>) {
+    let text = view::to_wide(&path.as_ref().display().to_string());
+    let changed = with_cell(|c| {
+        let Some(s) = c.state.as_mut() else {
+            return false;
+        };
+        if s.toolbar_path.as_deref() == Some(text.as_slice()) {
+            return false;
+        }
+        s.toolbar_path = Some(text);
+        s.pending.merge(DirtyRegion::toolbar_only());
+        true
+    });
+    if changed {
+        invalidate(hwnd, DirtyRegion::toolbar_only());
+    }
+}
+
+/// 工具栏按钮真正读取的字段（用于「值变了才重画」的比较）。
+fn toolbar_visible_state(c: &crate::commands::CommandContext) -> [bool; 8] {
+    [
+        c.has_doc,
+        c.can_undo,
+        c.can_redo,
+        c.has_workspace,
+        c.sidebar_open,
+        c.preview_open,
+        c.markdown,
+        c.wrap,
+    ]
+}
+
 /// **阶段六批次 3**：`Alt` / `F10` —— 菜单栏获得焦点，或收起已打开的菜单。
 fn toggle_menu_bar(hwnd: HWND, run: &mut WindowRun) {
     if run.chrome != crate::chrome_mode::ChromeMode::Modern {
@@ -9215,6 +9349,9 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
         ScrollOp::MenuOpen(menu) => open_menu_popup(hwnd, run, menu),
         ScrollOp::RunCommand(command) => dispatch_command(hwnd, run, command),
     }
+    // **阶段六批次 4**：任何动作执行完都把最新可用态交给工具栏。
+    // 它自己比较「工具栏看得见的状态」，没变就不重画。
+    publish_toolbar_ctx(hwnd, run);
 }
 
 // ── P4b：正文区的编辑路径 ────────────────────────────────────────────────
@@ -9506,6 +9643,13 @@ fn note_chrome_hover(hwnd: HWND, x: i32, y: i32) {
         // ── 菜单层开着：菜单优先，窗口控件不参与 ────────────────────
         if s.menu.focus != crate::menu::Focus::Document {
             let mut dirty = DirtyRegion::none();
+            // 菜单层接管指针：工具栏的 hover / 按下不该留在下面。
+            if s.toolbar_hover.take().is_some() {
+                dirty.merge(DirtyRegion::toolbar_only());
+            }
+            if s.toolbar_pressed.take().is_some() {
+                dirty.merge(DirtyRegion::toolbar_only());
+            }
             // ① 菜单栏 hover（展开中**首次进入**另一个顶级项 = 切过去，FR-8.4.3）。
             //
             // 判据必须是「hover **变化**」，不能是「hover 与当前菜单不同」：
@@ -9558,9 +9702,27 @@ fn note_chrome_hover(hwnd: HWND, x: i32, y: i32) {
             s.menu.hover_bar = bar_hit;
             dirty.merge(DirtyRegion::menu_only());
         }
+        // **阶段六批次 4**：工具栏 hover（菜单栏优先；两者在 y 上不重叠）。
+        let toolbar_hit = if bar_hit.is_none() {
+            s.toolbar_last_layout.hit(x, y)
+        } else {
+            crate::toolbar::ToolbarHit::Blank
+        };
+        let next_toolbar = match toolbar_hit {
+            crate::toolbar::ToolbarHit::Button(i) => Some(i),
+            _ => None,
+        };
+        if s.toolbar_hover != next_toolbar {
+            s.toolbar_hover = next_toolbar;
+            dirty.merge(DirtyRegion::toolbar_only());
+        }
         let hit = crate::chrome::hit(&s.chrome, x, y);
         let next_button = match hit {
-            crate::chrome::Hit::WindowButton(i) if bar_hit.is_none() => Some(i),
+            crate::chrome::Hit::WindowButton(i)
+                if bar_hit.is_none() && next_toolbar.is_none() =>
+            {
+                Some(i)
+            }
             _ => None,
         };
         if s.hover_chrome_button != next_button {
@@ -9601,6 +9763,12 @@ fn clear_chrome_hover(hwnd: HWND) {
         }
         if s.menu.hover_row.take().is_some() {
             dirty.merge(DirtyRegion::menu_and_body());
+        }
+        if s.toolbar_hover.take().is_some() {
+            dirty.merge(DirtyRegion::toolbar_only());
+        }
+        if s.toolbar_pressed.take().is_some() {
+            dirty.merge(DirtyRegion::toolbar_only());
         }
         if !dirty.is_empty() {
             s.pending = dirty;
@@ -9718,13 +9886,75 @@ fn menu_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, drag: bool) -> bo
 /// | `WindowButton(1)` | `SW_MAXIMIZE` / `SW_RESTORE`（看当前是不是最大化） |
 /// | `WindowButton(2)` | `WM_CLOSE` —— 走**已有的**未保存确认链，不新开退出路径 |
 /// | `Tabs` | 交给 `tabbar::hit_test`（与 classic 那条路径同一个函数） |
-/// | `Overflow` / `Menu` / `Toolbar` / `PathChip` / `ChromeBlank` / `TitleBlank` | 吞掉 |
+/// | `Overflow` / `Menu` / `PathChip` / `ChromeBlank` / `TitleBlank` | 吞掉 |
+/// | `Toolbar` | 交给 [`toolbar_click`]（按钮派发命令；路径条 / 空白吞掉） |
 /// | `None` | 返回 `false`，让 `apply_click` 继续问正文 |
 ///
 /// 菜单层先于本函数（[`menu_click`]）：弹出层是最高层的覆盖物。
+/// **阶段六批次 4（FR-8.6.3 / 8.6.5）**：工具栏上的点击。返回 `true` = 已吞掉。
+///
+/// 与菜单项走**同一个** [`dispatch_command`]：点击工具栏的「保存」与按 `Ctrl+S`
+/// 产生的动作序列逐条相同。`pressed` 只负责视觉（按下那一刻的深色底），
+/// 命令仍然在按下时执行 —— 与原生按钮的「按下即触发」一致。
+fn toolbar_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, drag: bool) -> bool {
+    let (mode, in_toolbar, layout) = with_cell(|c| {
+        c.state
+            .as_ref()
+            .map(|s| {
+                (
+                    s.chrome_mode,
+                    s.chrome.toolbar.contains(x, y),
+                    s.toolbar_last_layout.clone(),
+                )
+            })
+            .unwrap_or((
+                crate::chrome_mode::ChromeMode::Classic,
+                false,
+                crate::toolbar::Layout::default(),
+            ))
+    });
+    if mode != crate::chrome_mode::ChromeMode::Modern || !in_toolbar {
+        return false;
+    }
+    match layout.hit(x, y) {
+        crate::toolbar::ToolbarHit::Button(i) => {
+            if !drag {
+                let enabled = with_cell(|c| {
+                    c.state.as_ref().is_some_and(|s| {
+                        crate::toolbar::BUTTONS.get(i).is_some_and(|b| {
+                            crate::commands::enabled(b.command, &s.toolbar_ctx)
+                        })
+                    })
+                });
+                // 禁用按钮既不亮按下态，也不派发命令（与菜单里灰掉的项一致）。
+                if !enabled {
+                    return true;
+                }
+                with_cell(|c| {
+                    if let Some(s) = c.state.as_mut() {
+                        s.toolbar_pressed = Some(i);
+                        s.pending.merge(DirtyRegion::toolbar_only());
+                    }
+                });
+                invalidate(hwnd, DirtyRegion::toolbar_only());
+                if let Some(button) = crate::toolbar::BUTTONS.get(i) {
+                    dispatch_command(hwnd, run, button.command);
+                }
+            }
+            true
+        }
+        // 路径条 / 空白 / 分隔线：吞掉，不落到正文。
+        crate::toolbar::ToolbarHit::PathChip | crate::toolbar::ToolbarHit::Blank => true,
+    }
+}
+
 fn chrome_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, drag: bool) -> bool {
     // **阶段六批次 3**：菜单层最先问 —— 弹出层是最高层的覆盖物。
     if menu_click(hwnd, run, x, y, drag) {
+        return true;
+    }
+    // **阶段六批次 4**：工具栏。
+    if toolbar_click(hwnd, run, x, y, drag) {
         return true;
     }
     let (mode, rects) = with_cell(|c| {
@@ -10835,6 +11065,8 @@ pub fn poll_save(hwnd: HWND, run: &mut WindowRun) -> bool {
                     settle_save_as(run, target);
                     set_save_status(Some(format!("已另存为 {}", target.display())));
                 }
+                // **阶段六批次 4**：另存为之后路径条跟着换成新路径。
+                note_toolbar_path(hwnd, target);
                 // 保存成功：该原文件（**新**路径）的崩溃备份已经没价值了。
                 crate::recovery::discard_for(target);
                 // 备份提示（如果刚才显示过）也要撤掉：内容已经落盘。
@@ -11157,6 +11389,9 @@ fn settle_save_as(run: &mut WindowRun, target: &std::path::Path) {
         s.notice = None;
         s.pending = DirtyRegion::whole();
     });
+    // **阶段六批次 4**：另存为会清撤销栈（`adopt_saved_file_with(..., false)`），
+    // 工具栏的撤销 / 重做可用态要立刻跟上，不能等下一次按键。
+    publish_toolbar_ctx(run.hwnd, run);
 }
 
 // ── P6：未保存确认 ─────────────────────────────────────────────────────────
@@ -11907,6 +12142,10 @@ fn paint(hwnd: HWND, hdc: HDC) {
         outline_panel,
         preview_panel,
         menu_state,
+        toolbar_ctx,
+        toolbar_path,
+        toolbar_hover,
+        toolbar_pressed,
     )) = with_cell(|c| {
         c.state.as_ref().map(|s| {
             // 本帧的脏区域 = 上次请求的；画过一次就清空（下一次请求会重新写）。
@@ -11969,6 +12208,11 @@ fn paint(hwnd: HWND, hdc: HDC) {
                 s.preview.clone(),
                 // **阶段六批次 3**：菜单层状态（Copy，五个字段）。
                 s.menu,
+                // **阶段六批次 4**：工具栏读的最新可用态 + 完整路径。
+                s.toolbar_ctx,
+                s.toolbar_path.clone(),
+                s.toolbar_hover,
+                s.toolbar_pressed,
             )
         })
     }) else {
@@ -12171,6 +12415,28 @@ fn paint(hwnd: HWND, hdc: HDC) {
             }
             _ => None,
         };
+        // **阶段六批次 4**：工具栏几何 + 每个按钮的可用 / 勾选态。
+        //
+        // 几何只依赖 rects.toolbar / scale / has_doc；可用态读 `toolbar_ctx`
+        // （`ScrollOp` 执行完由 `publish_toolbar_ctx` 更新）。两者在同一帧里取，
+        // 所以「按钮画成灰色但它其实可用」这种中间帧不存在。
+        let toolbar_layout = crate::toolbar::layout(rects.toolbar, scale, toolbar_ctx.has_doc);
+        let toolbar_enabled: [bool; crate::toolbar::BUTTONS.len()] =
+            std::array::from_fn(|i| {
+                crate::commands::enabled(crate::toolbar::BUTTONS[i].command, &toolbar_ctx)
+            });
+        let toolbar_checked: [bool; crate::toolbar::BUTTONS.len()] =
+            std::array::from_fn(|i| {
+                crate::commands::checked(crate::toolbar::BUTTONS[i].command, &toolbar_ctx)
+            });
+        let toolbar_strip = (!rects.toolbar.is_empty()).then(|| view::ToolbarStrip {
+            layout: toolbar_layout,
+            hover: toolbar_hover,
+            pressed: toolbar_pressed,
+            enabled: toolbar_enabled,
+            checked: toolbar_checked,
+            path: toolbar_path.filter(|_| toolbar_ctx.has_doc),
+        });
         // 标题行里的内容：多文档 → 标签槽位；单文档 → 活动标题单元。
         let (tab_strip, single) = match tabs.as_ref() {
             Some(strip) if strip.titles.len() >= 2 => {
@@ -12205,6 +12471,7 @@ fn paint(hwnd: HWND, hdc: HDC) {
             maximized,
             menu: menu_strip,
             popup: popup_strip,
+            toolbar: toolbar_strip,
         })
     };
     // 写回这一帧的几何（命中测试与 `invalidate` 读它）。
@@ -12224,6 +12491,12 @@ fn paint(hwnd: HWND, hdc: HDC) {
                     .popup
                     .as_ref()
                     .map(|p| p.layout.clone())
+                    .unwrap_or_default();
+                // **阶段六批次 4**：工具栏几何也写回（窗口过程 / 命中读它）。
+                s.toolbar_last_layout = band
+                    .toolbar
+                    .as_ref()
+                    .map(|t| t.layout.clone())
                     .unwrap_or_default();
                 // **标签的几何也要写回**：`chrome_click` 里的 `Tabs` 分支用
                 // `tabs_last_layout` + `tabbar::hit_test`（与 classic 同一条路）。

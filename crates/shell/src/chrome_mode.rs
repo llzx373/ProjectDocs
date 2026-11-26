@@ -83,7 +83,7 @@ impl ChromeMode {
     pub fn rows(self) -> crate::chrome::ChromeRows {
         match self {
             Self::Classic => crate::chrome::ChromeRows::NONE,
-            Self::Modern => crate::chrome::ChromeRows::TITLE_AND_MENU,
+            Self::Modern => crate::chrome::ChromeRows::ALL,
         }
     }
 
@@ -125,7 +125,7 @@ mod tests {
     }
 
     #[test]
-    fn classic_enables_no_chrome_bands_and_modern_enables_the_title_and_menu_rows() {
+    fn classic_enables_no_chrome_bands_and_modern_enables_all_three_rows() {
         assert_eq!(
             ChromeMode::Classic.rows(),
             crate::chrome::ChromeRows::NONE,
@@ -134,7 +134,7 @@ mod tests {
         let m = ChromeMode::Modern.rows();
         assert!(m.title, "modern 必须开标题行");
         assert!(m.menu, "批次 3 起菜单栏开着");
-        assert!(!m.toolbar, "批次 4 之前工具栏不开");
+        assert!(m.toolbar, "批次 4 起工具栏开着");
     }
 
     #[test]
