@@ -1336,6 +1336,10 @@ pub struct TabStrip {
     ///
     /// 关闭格只在「活动标签或 hover 标签」上画；命中测试与绘制读同一个值。
     pub hover: Option<usize>,
+    /// **阶段六批次 5（FR-8.12）**：正在拖动的标签 / 插入位置。
+    ///
+    /// 拖动期间不画 hover、不画关闭格；`indicator_x` 给出 2 px 竖线的 x。
+    pub drag: Option<crate::tabbar::Drag>,
 }
 
 /// **批次 2.1**：文件树侧边栏这一帧要画的东西（与 `filetree::TreeLayout` 配对）。
@@ -3383,6 +3387,7 @@ fn draw_tab_strip(
     let Some(bar) = tabs.layout.bar else {
         return;
     };
+    let dragging = tabs.drag.is_some_and(|d| d.active);
     // ① 底带：铺满整宽（右侧空带也是标签栏的一部分，不能露出正文底）。
     //
     // **批次 2.1**：整条的左缘从 `origin_x` 起（侧边栏关着时是 0）——
@@ -3430,7 +3435,7 @@ fn draw_tab_strip(
             let i = slot_i + tabs.layout.first;
             let active = tabs.active == Some(i);
             let fg = if active { ui.tab_active_fg } else { ui.tab_fg };
-            let show_close = active || tabs.hover == Some(i);
+            let show_close = !dragging && (active || tabs.hover == Some(i));
             // 脏标记：固定格宽，画在最左（与有没有它无关，文件名都从同一列起）。
             let dirty = tabs.dirty.get(i).copied().unwrap_or(false);
             if dirty {
@@ -3499,6 +3504,23 @@ fn draw_tab_strip(
                         active,
                     );
                 }
+            }
+        }
+        // **阶段六批次 5（FR-8.12.2）**：落点 2 px 竖线。画在所有标签之后，
+        // 不移动标签本身；拖动期间也不画 hover / 关闭格。
+        if dragging {
+            if let Some(x) = tabs.drag.and_then(|d| d.indicator_x(&tabs.layout)) {
+                let line_w = ((2.0 * scale).round() as i32).max(1);
+                let _ = fill(
+                    hdc,
+                    &res.selection,
+                    RECT {
+                        left: x + origin_x - line_w / 2,
+                        top: bar.top + 2,
+                        right: x + origin_x + line_w - line_w / 2,
+                        bottom: bar.bottom - 2,
+                    },
+                );
             }
         }
         SelectObject(hdc, old);

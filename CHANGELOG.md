@@ -6,6 +6,27 @@
 
 ## [未发布]
 
+> ### 阶段六批次 5 —— 标签拖拽排序（FR-8.12）
+>
+> **一句话结论**：`--chrome=modern` 的标签现在可以拖动排序；超过 4 逻辑像素
+> 才进入拖动，落点画 2 px 竖线，松手后活动文件跟着被拖的那一个，而不是下标。
+>
+> **新增**：
+>
+> 1. `tabbar::Drag`：纯状态机（起点 / 阈值 / 插入位 / 指示线 x），4 px 阈值按
+>    `scale` 换算；插入位按槽位中心判定。
+> 2. `Documents::move_buffer(from, to)`：`remove + insert` 的最终下标语义；
+>    搬之前记活动文件路径，搬完按路径重定位。
+> 3. `view::draw_tab_strip`：拖动期间不画 hover / 关闭格，在所有标签之后画
+>    2 px `selection_bg` 竖线。
+> 4. 取消：`Esc`（`handle_key` 在菜单层之前只放 `Esc`）、指针拖出标题行、
+>    `WM_ACTIVATE` 失活。拖动期间其它键盘全部吞掉。
+>
+> **验证**：`cargo test --release -p projectdocs-shell` **901 passed / 0 failed**
+> （批次 2 后 894，本批 +7）；真窗口 192 DPI 截图见
+> [research/phase-6/RESULTS-batch-5.md](research/phase-6/RESULTS-batch-5.md)。
+> **边界**：不撕离窗口（PLAN §6）；classic 模式不启动拖动。
+
 > ### 阶段六批次 2 —— 标签进标题行（FR-8.3 / 8.3a）
 >
 > **一句话结论**：`--chrome=modern` 的标题行现在是完整的标签条 —— 关闭格、

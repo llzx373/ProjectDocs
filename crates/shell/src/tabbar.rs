@@ -686,6 +686,95 @@ fn scale_px(v96: i32, scale: f32) -> i32 {
     (v96 as f32 * scale).round() as i32
 }
 
+/// **阶段六批次 5（FR-8.12）**：拖动标签的纯状态机。
+///
+/// 它只记「从哪个标签开始、是否已经过阈值、松手时插到第几个位置」，
+/// 不碰 `Documents`、不画像素。`Esc` / 拖出标题行由 [`Drag::update`] 的
+/// `Cancel` 或调用方显式清除。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Drag {
+    /// 被拖的标签（按下那一刻的下标）。
+    pub from: usize,
+    /// 按下点（客户区 x）。
+    pub start_x: i32,
+    /// 按下点（客户区 y）。
+    pub start_y: i32,
+    /// 是否已超过 4 逻辑像素阈值。
+    pub active: bool,
+    /// 松手时的**插入位置**（`0..=titles.len()`；不是最终下标）。
+    pub insert: usize,
+}
+
+/// [`Drag::update`] 的结论。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DragUpdate {
+    /// 还没过阈值 / 已过阈值但位置没变。
+    Stay,
+    /// 进入或更新了拖动。
+    Active,
+    /// 指针离开了标题行 —— 取消。
+    Cancel,
+}
+
+impl Drag {
+    /// 按下时开始（还没进入拖动）。
+    pub fn begin(from: usize, x: i32, y: i32) -> Self {
+        Self {
+            from,
+            start_x: x,
+            start_y: y,
+            active: false,
+            insert: from,
+        }
+    }
+
+    /// 鼠标移动。`layout.bar` 是当前标题行的标签区；`scale` 用于把 4 逻辑像素
+    /// 换成物理像素。
+    pub fn update(&mut self, layout: &TabLayout, x: i32, y: i32, scale: f32) -> DragUpdate {
+        let Some(bar) = layout.bar else {
+            return DragUpdate::Cancel;
+        };
+        if y < bar.top || y >= bar.bottom {
+            return DragUpdate::Cancel;
+        }
+        if !self.active {
+            let threshold = (4.0 * scale).round().max(1.0) as i32;
+            if (x - self.start_x).abs() < threshold && (y - self.start_y).abs() < threshold {
+                return DragUpdate::Stay;
+            }
+            self.active = true;
+        }
+        self.insert = insertion_at(layout, x);
+        DragUpdate::Active
+    }
+
+    /// 2 px 指示线应该画在哪（`None` = 还没进入拖动）。
+    pub fn indicator_x(&self, layout: &TabLayout) -> Option<i32> {
+        if !self.active {
+            return None;
+        }
+        let last = layout.first + layout.slots.len();
+        if self.insert < last {
+            layout
+                .slots
+                .get(self.insert.saturating_sub(layout.first))
+                .map(|s| s.left)
+        } else {
+            layout.slots.last().map(|s| s.right)
+        }
+    }
+}
+
+/// 插入位置：按「槽位中心」判定，返回**绝对标签下标**（含 `first` 偏移）。
+fn insertion_at(layout: &TabLayout, x: i32) -> usize {
+    for (i, slot) in layout.slots.iter().enumerate() {
+        if x < (slot.left + slot.right) / 2 {
+            return layout.first + i;
+        }
+    }
+    layout.first + layout.slots.len()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -700,6 +789,57 @@ mod tests {
     // ══════════════════════════════════════════════════════════════════
     // 布局：宽度分配
     // ══════════════════════════════════════════════════════════════════
+
+    #[test]
+    fn drag_needs_four_logical_pixels_before_it_reorders() {
+        let region = crate::chrome::Rect {
+            left: 8,
+            top: 0,
+            right: 808,
+            bottom: 30,
+        };
+        let l = layout_in_active(&region, &titles(3), 1.0, Some(0));
+        let mut d = Drag::begin(0, l.slots[0].left + 10, 15);
+        assert_eq!(d.update(&l, l.slots[0].left + 13, 15, 1.0), DragUpdate::Stay);
+        assert!(!d.active, "3 px 还是点击");
+        assert_eq!(d.update(&l, l.slots[1].left + 5, 15, 1.0), DragUpdate::Active);
+        assert!(d.active);
+        assert_eq!(d.insert, 1, "指针在第二个槽的左半边 → 插到 1");
+        assert_eq!(
+            d.update(&l, l.slots[2].right + 10, 15, 1.0),
+            DragUpdate::Active
+        );
+        assert_eq!(d.insert, 3, "最右槽的右边 → 插到末尾");
+    }
+
+    #[test]
+    fn drag_cancels_outside_the_title_row_and_has_no_indicator_before_the_threshold() {
+        let region = crate::chrome::Rect {
+            left: 8,
+            top: 0,
+            right: 808,
+            bottom: 30,
+        };
+        let l = layout_in_active(&region, &titles(3), 1.0, Some(0));
+        let mut d = Drag::begin(1, 200, 15);
+        assert_eq!(d.indicator_x(&l), None);
+        assert_eq!(d.update(&l, 201, 31, 1.0), DragUpdate::Cancel);
+        assert_eq!(d.update(&l, 201, 15, 1.0), DragUpdate::Stay);
+    }
+
+    #[test]
+    fn drag_indicator_points_at_the_insertion_slot_left_edge() {
+        let region = crate::chrome::Rect {
+            left: 8,
+            top: 0,
+            right: 808,
+            bottom: 30,
+        };
+        let l = layout_in_active(&region, &titles(3), 1.0, Some(0));
+        let mut d = Drag::begin(0, 20, 15);
+        d.update(&l, 700, 15, 1.0);
+        assert_eq!(d.indicator_x(&l), Some(l.slots.last().unwrap().right));
+    }
 
     #[test]
     fn modern_layout_has_no_slot_for_a_single_document_but_has_a_close_cell() {

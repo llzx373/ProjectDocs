@@ -917,6 +917,8 @@ struct AppState {
     tabs_last_layout: crate::tabbar::TabLayout,
     /// **阶段六批次 2（FR-8.3.5）**：鼠标 hover 的标签（关闭格只在它或活动标签上画）。
     tab_hover: Option<usize>,
+    /// **阶段六批次 5（FR-8.12）**：正在拖动的标签（`None` = 没在拖）。
+    tab_drag: Option<crate::tabbar::Drag>,
     /// **阶段六批次 1（FR-8.11）**：这一帧的 chrome 几何（标题行 / 菜单栏 / 工具栏 /
     /// 正文 / 状态栏的矩形）。
     ///
@@ -1302,6 +1304,7 @@ impl AppState {
             tabs: None,
             tabs_last_layout: crate::tabbar::TabLayout::default(),
             tab_hover: None,
+            tab_drag: None,
             // **批次 2.1**：启动时没有侧边栏（与 `WindowRun::tree: None` 同一件事）。
             tree: None,
             tree_last_layout: crate::filetree::TreeLayout::default(),
@@ -6700,6 +6703,7 @@ fn set_content(r: &OpenResult, _t1_ms: u64) {
                 // `Buffer::is_dirty()` 得到的结果一致（那时还没有任何编辑）。
                 dirty: vec![false],
                 hover: None,
+                drag: None,
             });
         }
         // `set_viewport` 换掉整个 `Viewport`（含 `rows`），所以打开失败时的空
@@ -7604,6 +7608,7 @@ unsafe extern "system" fn wnd_proc(
             if (wparam.0 & 0xFFFF) == 0 {
                 close_menu(hwnd);
                 clear_chrome_hover(hwnd);
+                post_request(ScrollOp::CancelTabDrag);
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
@@ -7730,6 +7735,7 @@ unsafe extern "system" fn wnd_proc(
                     alt,
                     ctrl,
                 });
+                post_request(ScrollOp::TabDragMove { x, y });
             }
             LRESULT(0)
         }
@@ -7752,6 +7758,8 @@ unsafe extern "system" fn wnd_proc(
             if was_pressed {
                 invalidate(hwnd, DirtyRegion::toolbar_only());
             }
+            // **阶段六批次 5（FR-8.12.3）**：松开 = 结束拖动；没越过阈值时只清理。
+            post_request(ScrollOp::TabDragDrop);
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
@@ -8051,6 +8059,17 @@ pub enum ScrollOp {
     /// 参数是 **0 基**下标；`Ctrl+9` 由 `key_ops` 映射成「最后一个」的哨兵
     /// [`usize::MAX`]，由 `run_op` 用当前标签数解析（`key_ops` 看不到文档）。
     ActivateTab(usize),
+    /// **阶段六批次 5（FR-8.12）**：拖动中的鼠标移动。
+    TabDragMove {
+        /// 客户区 x。
+        x: i32,
+        /// 客户区 y。
+        y: i32,
+    },
+    /// **阶段六批次 5（FR-8.12）**：松开鼠标 —— 若已过阈值则重排。
+    TabDragDrop,
+    /// **阶段六批次 5（FR-8.12.4）**：`Esc` / 失焦 —— 取消拖动，不重排。
+    CancelTabDrag,
     /// **批次 1.2**：`Ctrl+W` —— 关掉当前标签。
     ///
     /// 它**不**直接关：脏标签要走进已有的未保存确认路径
@@ -8570,6 +8589,16 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
         };
     }
 
+    // **阶段六批次 5（FR-8.12.4）**：拖标签期间键盘只认 `Esc`（取消），
+    // 其余一律吞掉 —— 否则拖到一半按 `Ctrl+W` 会把用户想搬的标签关掉。
+    if tab_drag_active() {
+        return if vk == K::VK_ESCAPE.0 {
+            vec![ScrollOp::CancelTabDrag]
+        } else {
+            Vec::new()
+        };
+    }
+
     // **P6**：关窗确认面板开着时，键盘只回答那个问题。
     //
     // 两个理由：
@@ -8991,6 +9020,14 @@ fn handle_key(hwnd: HWND, wparam: WPARAM, _lparam: LPARAM) {
     } else {
         (ctrl, shift)
     };
+    // **阶段六批次 5（FR-8.12.4）**：拖标签期间键盘只认 `Esc`。必须排在菜单层
+    // 与 `F10` / `Alt+助记` 之前 —— 否则拖到一半按 `F10` 会把菜单打开。
+    if tab_drag_active() {
+        if vk == K::VK_ESCAPE.0 {
+            post_request(ScrollOp::CancelTabDrag);
+        }
+        return;
+    }
     // **阶段六批次 3**：菜单层排在所有输入模式之后、`F6` 与正文之前。
     // 菜单开着时方向键 / `Enter` / `Esc` 由状态机处理；普通字符被吞掉。
     match menu_key_event(hwnd, vk, ctrl, shift, alt) {
@@ -9475,6 +9512,9 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
                 activate_document(hwnd, run, target);
             }
         }
+        ScrollOp::TabDragMove { x, y } => tab_drag_move(hwnd, x, y),
+        ScrollOp::TabDragDrop => tab_drag_drop(hwnd, run),
+        ScrollOp::CancelTabDrag => cancel_tab_drag(hwnd),
         ScrollOp::MiddleClick { x, y } => middle_click(hwnd, run, x, y),
         ScrollOp::CopyFileName => copy_active_path(hwnd, run, false),
         ScrollOp::CopyFullPath => copy_active_path(hwnd, run, true),
@@ -10196,6 +10236,99 @@ fn middle_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32) {
     }
 }
 
+/// **阶段六批次 5（FR-8.12）**：在标签上按下 —— 记下起点（还没进入拖动）。
+fn start_tab_drag(hwnd: HWND, index: usize, x: i32, y: i32) {
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.tab_drag = Some(crate::tabbar::Drag::begin(index, x, y));
+        }
+    });
+    let _ = hwnd;
+}
+
+/// **阶段六批次 5（FR-8.12.1 / 8.12.4）**：拖动移动；越过阈值后更新插入位置，
+/// 离开标题行则取消。
+fn tab_drag_move(hwnd: HWND, x: i32, y: i32) {
+    let scale = projectdocs_platform::dpi_scale(hwnd);
+    let (outcome, changed) = with_cell(|c| {
+        let Some(s) = c.state.as_mut() else {
+            return (crate::tabbar::DragUpdate::Stay, false);
+        };
+        let Some(mut drag) = s.tab_drag else {
+            return (crate::tabbar::DragUpdate::Stay, false);
+        };
+        let outcome = drag.update(&s.tabs_last_layout, x, y, scale);
+        match outcome {
+            crate::tabbar::DragUpdate::Cancel => {
+                s.tab_drag = None;
+                (outcome, true)
+            }
+            crate::tabbar::DragUpdate::Active => {
+                let changed = s.tab_drag != Some(drag);
+                s.tab_drag = Some(drag);
+                (outcome, changed)
+            }
+            crate::tabbar::DragUpdate::Stay => (outcome, false),
+        }
+    });
+    let _ = outcome;
+    if changed {
+        with_cell(|c| {
+            if let Some(s) = c.state.as_mut() {
+                s.pending.merge(DirtyRegion::title_only());
+            }
+        });
+        invalidate(hwnd, DirtyRegion::title_only());
+    }
+}
+
+/// **阶段六批次 5（FR-8.12.3）**：松开 —— 只有进入拖动才重排。
+fn tab_drag_drop(hwnd: HWND, run: &mut WindowRun) {
+    let drag = with_cell(|c| c.state.as_mut().and_then(|s| s.tab_drag.take()));
+    let Some(drag) = drag else {
+        return;
+    };
+    if drag.active {
+        let to = if drag.insert > drag.from {
+            drag.insert - 1
+        } else {
+            drag.insert
+        };
+        if to < run.documents.len() && to != drag.from && run.documents.move_buffer(drag.from, to) {
+            refresh_tabs(run);
+        }
+    }
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.pending.merge(DirtyRegion::title_only());
+        }
+    });
+    invalidate(hwnd, DirtyRegion::title_only());
+}
+
+/// **阶段六批次 5（FR-8.12.4）**：取消拖动（`Esc` / 失焦）。
+fn cancel_tab_drag(hwnd: HWND) {
+    let had = with_cell(|c| {
+        let Some(s) = c.state.as_mut() else {
+            return false;
+        };
+        if s.tab_drag.take().is_some() {
+            s.pending.merge(DirtyRegion::title_only());
+            true
+        } else {
+            false
+        }
+    });
+    if had {
+        invalidate(hwnd, DirtyRegion::title_only());
+    }
+}
+
+/// 拖标签期间键盘只认 `Esc`。
+fn tab_drag_active() -> bool {
+    with_cell(|c| c.state.as_ref().is_some_and(|s| s.tab_drag.is_some()))
+}
+
 /// **阶段六批次 2（FR-8.7.6）**：复制当前标签的文件名 / 完整路径。
 ///
 /// 只写剪贴板，**不改文档**；状态栏说一句结果（与其它「静默动作」一致）。
@@ -10268,6 +10401,7 @@ fn chrome_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, drag: bool) -> 
                 match crate::tabbar::hit_test_with(&layout, x, y, active, hover) {
                     crate::tabbar::Hit::Tab(i) => {
                         activate_document(hwnd, run, i);
+                        start_tab_drag(hwnd, i, x, y);
                     }
                     crate::tabbar::Hit::Close(i) => {
                         request_close_tab_at(hwnd, run, i);
@@ -12137,6 +12271,7 @@ fn refresh_tabs(run: &mut WindowRun) {
                 active: Some(active),
                 dirty,
                 hover: None,
+                drag: None,
             });
         }
     });
@@ -12449,6 +12584,7 @@ fn paint(hwnd: HWND, hdc: HDC) {
         toolbar_hover,
         toolbar_pressed,
         tab_hover,
+        tab_drag,
     )) = with_cell(|c| {
         c.state.as_ref().map(|s| {
             // 本帧的脏区域 = 上次请求的；画过一次就清空（下一次请求会重新写）。
@@ -12517,6 +12653,7 @@ fn paint(hwnd: HWND, hdc: HDC) {
                 s.toolbar_hover,
                 s.toolbar_pressed,
                 s.tab_hover,
+                s.tab_drag,
             )
         })
     }) else {
@@ -12619,6 +12756,7 @@ fn paint(hwnd: HWND, hdc: HDC) {
             active: strip.active,
             dirty: strip.dirty.clone(),
             hover: tab_hover,
+            drag: None,
         }
     });
     // 把这一帧的几何写回去 —— 点击命中测试读它（`tabs_last_layout`），
@@ -12765,6 +12903,7 @@ fn paint(hwnd: HWND, hdc: HDC) {
                         active: strip.active,
                         dirty: strip.dirty.clone(),
                         hover: tab_hover,
+                        drag: tab_drag,
                     }),
                     None,
                 )
@@ -14597,6 +14736,42 @@ mod tests {
     }
 
     #[test]
+    fn dragging_swallows_every_key_except_escape() {
+        let gate = with_cell_test();
+        with_cell(|c| {
+            let s = c
+                .state
+                .get_or_insert_with(|| AppState::new(Vec::new(), StatusParts::default()));
+            s.tab_drag = Some(crate::tabbar::Drag {
+                from: 0,
+                start_x: 0,
+                start_y: 0,
+                active: true,
+                insert: 1,
+            });
+        });
+        assert_eq!(
+            key_ops(0x1B, false, false, false, false),
+            vec![ScrollOp::CancelTabDrag],
+            "Esc 取消拖动"
+        );
+        assert!(
+            key_ops(0x41, false, false, false, false).is_empty(),
+            "拖动期间字母键不能进文档"
+        );
+        assert!(
+            key_ops(0x57, true, false, false, false).is_empty(),
+            "拖动期间 Ctrl+W 不能关标签"
+        );
+        with_cell(|c| {
+            if let Some(s) = c.state.as_mut() {
+                s.tab_drag = None;
+            }
+        });
+        drop(gate);
+    }
+
+    #[test]
     fn tab_never_reaches_the_document_in_any_intercepting_mode() {
         // **0.2 的回归护栏**：新加的 `VK_TAB` 分支必须写在三层拦截**之后**。
         // 判据是「不能产生 `Edit(Indent)` / `Edit(Outdent)`」—— 任何一条模式
@@ -15293,6 +15468,51 @@ mod tests {
         assert!(
             run.documents.position_of(&closed_path).is_none(),
             "被关的缓冲必须真的从容器里消失"
+        );
+        drop(gate);
+    }
+
+    #[test]
+    fn dropping_a_tab_reorders_the_documents_and_keeps_the_active_file() {
+        let gate = with_cell_test();
+        let files = run_with_documents(&[
+            ("drag-a", b"aa\n"),
+            ("drag-b", b"bb\n"),
+            ("drag-c", b"cc\n"),
+        ]);
+        let mut run = run_with_one_document(&files[0]);
+        push_file(&mut run, &files[1]);
+        push_file(&mut run, &files[2]);
+        run.documents.switch_to(0);
+        refresh_tabs(&mut run);
+        let active = run.documents.active().unwrap().path().to_path_buf();
+        with_cell(|c| {
+            if let Some(s) = c.state.as_mut() {
+                s.tab_drag = Some(crate::tabbar::Drag {
+                    from: 0,
+                    start_x: 10,
+                    start_y: 10,
+                    active: true,
+                    insert: 3,
+                });
+            }
+        });
+        tab_drag_drop(HWND(std::ptr::null_mut()), &mut run);
+        let order: Vec<_> = run
+            .documents
+            .buffers()
+            .iter()
+            .map(|b| b.file_name().to_string())
+            .collect();
+        assert_eq!(order.len(), 3);
+        assert!(
+            order[0].contains("drag-b") && order[1].contains("drag-c") && order[2].contains("drag-a"),
+            "拖到末尾后顺序应是 b,c,a：{order:?}"
+        );
+        assert_eq!(
+            run.documents.active().unwrap().path(),
+            active.as_path(),
+            "活动文件必须跟着被拖的 a"
         );
         drop(gate);
     }

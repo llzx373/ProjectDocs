@@ -329,6 +329,33 @@ impl Documents {
         self.buffers.iter().position(|b| b.path == path)
     }
 
+    /// **阶段六批次 5（FR-8.12.3）**：把第 `from` 个缓冲搬到下标 `to`（最终位置）。
+    ///
+    /// # 语义
+    ///
+    /// `to` 是**搬完之后**的下标（`0..len`），不是「插到谁前面」。实现用
+    /// `remove` + `insert`：`[A,B,C,D]` 的 `move_buffer(0, 2)` 得到
+    /// `[B,C,A,D]`。这样拖拽落点（第几个槽位中心右侧）可以直接换算成最终下标。
+    ///
+    /// # 活动标签跟随的是**文件**，不是下标
+    ///
+    /// 搬之前记下活动缓冲的路径，搬完按路径重新定位。否则把活动标签拖到右边会
+    /// 让用户正在看的文档悄悄变成另一个。
+    pub fn move_buffer(&mut self, from: usize, to: usize) -> bool {
+        if from >= self.buffers.len() || to >= self.buffers.len() || from == to {
+            return false;
+        }
+        let active_path = self.buffers[self.active].path.clone();
+        let buffer = self.buffers.remove(from);
+        self.buffers.insert(to.min(self.buffers.len()), buffer);
+        self.active = self
+            .buffers
+            .iter()
+            .position(|b| b.path == active_path)
+            .unwrap_or(self.active);
+        true
+    }
+
     /// 切换当前缓冲。
     ///
     /// 返回 `true` 表示**真的换了**（`index` 合法且与当前不同）。
@@ -632,6 +659,63 @@ mod tests {
     //
     // 8 秒的代价主要在两件事：造 1 GiB（顺序写）+ 五个文档各自的首屏排版。
     // 这条是 PLAN 的验收标准，所以它**常驻**而不是 `#[ignore]`。
+    #[test]
+    fn move_buffer_reorders_files_and_keeps_the_active_document() {
+        let mut docs = Documents::single(buf("move-a", b"aaa\n"));
+        for (name, bytes) in [
+            ("move-b", b"bbb\n".as_slice()),
+            ("move-c", b"ccc\n".as_slice()),
+            ("move-d", b"ddd\n".as_slice()),
+            ("move-e", b"eee\n".as_slice()),
+        ] {
+            docs.push(buf(name, bytes));
+        }
+        docs.switch_to(2);
+        let active = docs.active().unwrap().path().to_path_buf();
+        let before: Vec<_> = docs
+            .buffers()
+            .iter()
+            .map(|b| b.path().to_path_buf())
+            .collect();
+        assert!(docs.move_buffer(0, 3), "0 → 3 必须真的搬");
+        let after: Vec<_> = docs
+            .buffers()
+            .iter()
+            .map(|b| b.path().to_path_buf())
+            .collect();
+        assert_eq!(
+            after,
+            vec![
+                before[1].clone(),
+                before[2].clone(),
+                before[3].clone(),
+                before[0].clone(),
+                before[4].clone()
+            ]
+        );
+        assert_eq!(docs.active().unwrap().path(), active.as_path(), "活动文件不能变");
+        // 每个缓冲的内容仍跟着文件走。
+        for (i, b) in docs.buffers_mut().iter_mut().enumerate() {
+            let name = after[i].file_name().unwrap().to_string_lossy().into_owned();
+            let expected: &[u8] = if name.contains("move-a") {
+                b"aaa\n"
+            } else if name.contains("move-b") {
+                b"bbb\n"
+            } else if name.contains("move-c") {
+                b"ccc\n"
+            } else if name.contains("move-d") {
+                b"ddd\n"
+            } else {
+                b"eee\n"
+            };
+            assert_eq!(
+                b.doc_mut().unwrap().read_range(0, 8).unwrap(),
+                expected,
+                "第 {i} 个内容错位"
+            );
+        }
+    }
+
     #[test]
     fn five_documents_edit_undo_and_save_independently() {
         let small: [&[u8]; 4] = [

@@ -58,6 +58,39 @@ fn has_colour(canvas: &super::pixel_tests::Canvas, rect: Rect, colour: u32) -> b
     })
 }
 
+/// **阶段六批次 5（FR-8.12.2）**：拖动时在插入位置画 2 px 竖线，且不画关闭格。
+#[test]
+fn dragging_a_tab_paints_a_two_pixel_insertion_line() {
+    let theme = Theme::ALL[0];
+    let status = to_wide("ok");
+    let rows = vec![row("hello")];
+    let mut b = band(640, 400, 3);
+    let (slot, close) = {
+        let tabs = b.tabs.as_mut().unwrap();
+        let slot = tabs.layout.slots[1];
+        let close = tabs.layout.close[0];
+        tabs.drag = Some(crate::tabbar::Drag {
+            from: 0,
+            start_x: 10,
+            start_y: 15,
+            active: true,
+            insert: 1,
+        });
+        (slot, close)
+    };
+    let (canvas, _) = render(&blank_with_chrome(&theme, &status, &rows, &b), 640, 400);
+    let line = rgb(theme.ui.selection_bg);
+    let x = slot.left;
+    let painted = (slot.top + 2..slot.bottom - 2).filter(|y| canvas.at(x, *y) == line).count();
+    assert!(painted >= 10, "插入位置应有竖线，实际 {painted} px");
+    // 拖动期间关闭格不画：活动标签的关闭格位置不该有文字色的 × 笔画。
+    let ink = (close.left..close.right)
+        .flat_map(|x| (close.top..close.bottom).map(move |y| (x, y)))
+        .filter(|(x, y)| canvas.at(*x, *y) == rgb(theme.ui.tab_active_fg))
+        .count();
+    assert_eq!(ink, 0, "拖动期间不应画关闭格");
+}
+
 /// **阶段六批次 2（FR-8.3a.2 / 8.3a.3）**：单文档标题单元与多文档第一个标签同左缘，
 /// 关闭格也同 x。
 #[test]
@@ -106,6 +139,7 @@ fn band(w: i32, h: i32, titles: usize) -> crate::view::ChromeBand {
                 active: Some(0),
                 dirty: vec![false; titles],
                 hover: None,
+                drag: None,
             }),
             None,
         )
@@ -298,6 +332,7 @@ fn chrome_multiple_tabs_paint_slots_with_active_and_inactive_backgrounds() {
         active: Some(1),
         dirty: vec![false, true, false],
         hover: None,
+        drag: None,
     });
     let frame = blank_with_chrome(&theme, &status, &rows, &b);
     let (canvas, stats) = render(&frame, 640, 400);
