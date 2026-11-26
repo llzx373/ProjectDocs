@@ -6,6 +6,36 @@
 
 ## [未发布]
 
+> ### 交互缺陷修复 —— 拖选闪烁 / 选区偏移 / 滚轮
+>
+> **一句话结论**：拖选闪烁与选区偏移是**两条真 bug**，已修且各带造红验证；
+> 滚轮经 `PostMessage` 与真实滚轮两种探针实测，**代码路径正常**
+> （`top_line` 0→3→6→9，方向/步长/读量都对），根因在窗口的
+> `SW_SHOWNOACTIVATE`（不激活）与系统滚轮路由。
+>
+> **修了什么**：
+>
+> 1. **字宽/行高/行号槽**。`app::metrics()` 过去用 `row_h × 0.55` **猜**字宽、
+>    `(5×char_w + row_h/2).max(56)` 猜行号槽；而绘制侧用的是
+>    `GetTextMetricsW` 的 `tmAveCharWidth` / `tmHeight` 与
+>    `digits × char_w + GUTTER_PADDING`。造红实验实测：**命中侧字宽 11 vs 绘制侧 8**
+>    （差 37.5%）、行号槽 **88 vs 100**。→ 新增 `view::body_metrics()`，
+>    建同一支字体、问同一台 GDI、用与绘制逐字相同的算式。
+> 2. **列数**。`app` 三处都是 `(w - 100) / char_w`，与绘制的
+>    `(w - text_x) / char_w` 无关（`100` vs 真实 `text_x` 56/112）→
+>    排版列数每一档都偏少，拖到最右边也选不满一行。→ 新增 `app::body_columns()` 唯一来源。
+> 3. **拖选闪烁**。`WM_MOUSEMOVE` 每条都投 `ClickAt{drag:true}`，而邮箱只合并
+>    `Scroll` → 每秒上千次「整屏重排 + `UpdateWindow` 同步全屏重绘」
+>    （GDI 无双缓冲，"刷背景→画字" 肉眼可见地闪），同时主线程积压让选区追不上鼠标。
+>    → 邮箱也合并连续拖动；拖动路径改 `invalidate_later`（只标脏，让系统合并 `WM_PAINT`）。
+>    滚动仍同步（`scroll` 基准量的是单帧耗时，拖动量的是流畅度）。
+> 4. `measure_body_font` 按 `scale` 缓存（一次命中路径上被调 4 次，每次约 10 µs）。
+>
+> **新增 6 条回归断言**，全部造红验证过（其中一条第一版是**假断言**，
+> 用反解 `text_x` + 一个字宽容差，把旧魔数放回去照样绿 —— 已改成直接对
+> `FrameStats.gutter_width` 精确比较）。实测与取证过程见
+> [research/phase-6/RESULTS-interaction.md](research/phase-6/RESULTS-interaction.md)。
+
 > ### 阶段五批次 1 —— 正则搜索 + 捕获组（FR-3.3 / FR-3.6 后半）
 >
 > **一句话结论**：搜索条 **`Alt+E`** 打开正则、`--regex` 是命令行入口；零依赖
