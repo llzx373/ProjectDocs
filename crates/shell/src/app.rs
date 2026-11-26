@@ -15711,6 +15711,33 @@ mod tests {
         }
     }
 
+    /// `REQUESTS` 那把门：**一次只允许一条测试**用邮箱。
+    ///
+    /// # 为什么需要它（本批次跑全量 `cargo test --workspace` 时抓到的既有竞态）
+    ///
+    /// `REQUESTS` 是进程级的 `Mutex<Vec<ScrollOp>>`（窗口过程唯一的出口），而下面
+    /// 五条「合并 / 保序」测试各自 `post_all(…)` 再 `drain_all()` 一次。
+    /// `cargo test` 默认**并行**跑它们，于是 A 的 `drain_all` 会把 B 刚投进去的 op
+    /// 一起取走。实测红：
+    ///
+    /// ```text
+    /// a_click_that_is_not_a_drag_is_never_coalesced
+    ///   期望 3，实际 [Click(1), Click(1), Click(1), Click(1), Save]
+    /// a_non_coalescible_action_flushes_what_came_before_it
+    ///   期望 2，实际 3
+    /// ```
+    ///
+    /// 与 `CELL` 那条是同一类病（断言共享可变状态），只是共享的是**另一个**静态变量
+    /// —— `with_cell_test` 那把门管不到它，所以这里给它自己一把。五条测试的第一行
+    /// 都取它：拿到门的那条独占邮箱，其余排队。
+    static MAILBOX_GATE: Mutex<()> = Mutex::new(());
+
+    /// 进 `MAILBOX_GATE`。被 poison 过也继续用（一条测试 panic 不该让其余一起报错）——
+    /// 与 [`CELL_TEST_GATE`] 同一条。
+    fn mailbox_guard() -> std::sync::MutexGuard<'static, ()> {
+        MAILBOX_GATE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn drain_all() -> Vec<ScrollOp> {
         let mut out = Vec::new();
         while let Some(op) = take_op() {
@@ -15732,6 +15759,7 @@ mod tests {
 
     #[test]
     fn consecutive_drags_coalesce_into_the_last_one() {
+        let _mailbox = mailbox_guard();
         post_all(&[drag(1), drag(2), drag(3), drag(4), drag(5), drag(6)]);
         let got = drain_all();
         assert_eq!(got.len(), 1, "连续的拖动必须合并成一次，实际 {got:?}");
@@ -15743,6 +15771,7 @@ mod tests {
 
     #[test]
     fn consecutive_scrolls_still_coalesce() {
+        let _mailbox = mailbox_guard();
         // R5 起就有的行为，本修复不得让它退化。
         use crate::scroll::ScrollRequest;
         post_all(&[
@@ -15757,6 +15786,7 @@ mod tests {
 
     #[test]
     fn scroll_and_drag_do_not_merge_with_each_other() {
+        let _mailbox = mailbox_guard();
         // 两类动作语义不同（一个改视口、一个改选区），合并会丢掉其中一件。
         use crate::scroll::ScrollRequest;
         post_all(&[
@@ -15773,6 +15803,7 @@ mod tests {
 
     #[test]
     fn a_non_coalescible_action_flushes_what_came_before_it() {
+        let _mailbox = mailbox_guard();
         // 保序：`Save` 之前的拖动必须先执行完，否则「拖动途中按 Ctrl+S」
         // 会把选区停在旧位置。
         post_all(&[drag(1), drag(2), ScrollOp::Save]);
@@ -15784,6 +15815,7 @@ mod tests {
 
     #[test]
     fn a_click_that_is_not_a_drag_is_never_coalesced() {
+        let _mailbox = mailbox_guard();
         // 单击是**独立**事件（双击/三击靠它计数），合并会吃掉计数。
         let click = ScrollOp::ClickAt {
             x: 1,
