@@ -58,10 +58,10 @@
 
 use windows::Win32::Foundation::{COLORREF, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::{
-    CreateFontIndirectW, CreateSolidBrush, DeleteObject, DrawTextW, ExtTextOutW, FillRect,
-    GetTextExtentPoint32W, GetTextMetricsW, SelectObject, SetBkMode, SetTextColor, DT_END_ELLIPSIS,
-    DT_LEFT, DT_NOPREFIX, DT_PATH_ELLIPSIS, DT_SINGLELINE, DT_VCENTER, HDC, HGDIOBJ, LOGFONTW,
-    TEXTMETRICW, TRANSPARENT,
+    CreateCompatibleDC, CreateFontIndirectW, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW,
+    ExtTextOutW, FillRect, GetTextExtentPoint32W, GetTextMetricsW, SelectObject, SetBkMode,
+    SetTextColor, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_PATH_ELLIPSIS, DT_SINGLELINE,
+    DT_VCENTER, HDC, HGDIOBJ, LOGFONTW, TEXTMETRICW, TRANSPARENT,
 };
 
 use crate::theme::Theme;
@@ -1314,6 +1314,119 @@ pub(crate) fn scale_px(v96: i32, scale: f32) -> i32 {
         return 0;
     }
     (v96 as f32 * scale).round() as i32
+}
+
+/// **修复（滚轮/选区偏移）**：正文的**真实**度量，供 `app` 的鼠标命中与光标定位使用。
+///
+/// # 为什么必须存在这个函数（这是一个真 bug 的修复）
+///
+/// 绘制侧（[`Geometry::measure`]）从 `GetTextMetricsW` 取 `tmAveCharWidth` 与
+/// `tmHeight`；而 `app::metrics()` 过去用 `row_h * 0.55` **猜**字宽、用
+/// `scale_px(LINE_HEIGHT)` 猜行高。200% DPI 下 Consolas 的真实值是
+/// `char_w = 16`、`row_h = 36`，而猜出来是 `22` 与 `40` ——
+///
+/// - 字宽偏大 37% → 命中的列比鼠标位置**偏左**（同一个 x 被算成更靠前的列）；
+/// - 行高偏大 11% → 拖到底部时命中的行提前到达末行，**选不到那么长**。
+///
+/// 两者合起来正是「选区没对齐文字、也选不满」的观感。
+///
+/// # 它怎么做到「与绘制同一口径」
+///
+/// 用**同一支字体**（`BODY_FACE` / `-15 px` × `scale`）建一次 `Font`、选进一个
+/// 临时 DC、`GetTextMetricsW`，然后立刻释放 —— 与 `Resources::new` 里那一支
+/// 完全同源。每次调用约 10 µs（一个 `CreateFontIndirectW` + 一次度量 + 删除），
+/// 只在**鼠标事件**与 `WM_SIZE` 上发生，不在滚动/按键热路径上。
+///
+/// 失败时退回常量估算（与 `scaled_line_height` / `scaled_status_bar_height`
+/// 同一条口径），所以调用方**永远**拿得到一个可用的值。
+///
+/// 返回 `(char_w, row_h, gutter_w)`，三者都是物理像素。
+///
+/// # 为什么必须传 `top_line` 与 `rows_drawn`
+///
+/// 行号槽宽度取决于**行号的位数**（`Geometry::measure` 里是
+/// `digits × char_w + GUTTER_PADDING`，且 `digits` 有下限 5）。这个宽度同时是
+/// 正文的**左缘**：绘制侧从 `gutter_w` 起画字，命中侧必须从同一个 x 起数，
+/// 否则「点到的列」与「看到的列」会差一整段行号槽。
+///
+/// 本函数存在的意义就是**把第三个副本消掉**：过去 `app::metrics()` 用的是
+/// `(5 × char_w + row_h / 2).max(56)` —— 与绘制那条公式毫无关系，200% DPI 下
+/// 差了 30 px。
+pub fn body_metrics(scale: f32, top_line: u64, rows_drawn: usize) -> (i32, i32, i32) {
+    let fallback_row = scaled_line_height(scale);
+    // 兜底字宽：只在拿不到 GDI 度量时才用（Consolas 的 `tmAveCharWidth / tmHeight`
+    // 约 7/20，混排汉字后略宽）。
+    let fallback_char = ((fallback_row as f32 * 0.55) as i32).max(1);
+    let (char_w, row_h) = measure_body_font(scale).unwrap_or((fallback_char, fallback_row));
+    // 以下三行与 `Geometry::measure` **逐字相同**（那条是绘制侧的唯一来源）。
+    let last = top_line.saturating_add(rows_drawn.saturating_sub(1) as u64);
+    let digits = digit_count(last.saturating_add(1)).max(5) as i32;
+    let gutter = (digits * char_w + scale_px(GUTTER_PADDING, scale))
+        .max(scale_px(GUTTER_MIN_WIDTH, scale));
+    (char_w.max(1), row_h.max(1), gutter.max(1))
+}
+
+/// 建一次正文字体、量出 `(tmAveCharWidth, max(tmHeight, LINE_HEIGHT×scale))`。
+///
+/// 与 [`Geometry::measure`] 的算式同源 —— 那一条是绘制时用的，这一条是
+/// 鼠标命中的来源。**两处的 `max(...)` 也必须一致**，否则行高又会分叉。
+///
+/// # 为什么结果按 `scale` 缓存（拖动时每秒调上千次）
+///
+/// 每次调用要 `CreateFontIndirectW` + `CreateCompatibleDC` + `GetTextMetricsW`
+/// + 两次释放，量级 **10 µs**。而鼠标命中的一条路径上会调它 4 次
+/// （`current_grid` → `metrics` / `body_columns`，再加 `caret_pixel`），
+/// 拖动时每秒上千条 —— 不缓存就是几十毫秒/秒的纯开销，而那正是「选区追不上鼠标」
+/// 的一部分。
+///
+/// 字体度量只取决于 `scale`（字体名与字号都是常量），所以按 `scale` 缓存是安全的。
+/// 进程内 scale 只会在 `WM_DPICHANGED` 时变，且数量是个别几个 —— 缓存表用
+/// 一个 `Mutex<Vec<(f32, (i32, i32))>>` 就够，读路径上是一次比较 + 一次拷贝。
+fn measure_body_font(scale: f32) -> Option<(i32, i32)> {
+    use std::sync::Mutex;
+    static CACHE: Mutex<Vec<(f32, Option<(i32, i32)>)>> = Mutex::new(Vec::new());
+    if let Some(hit) = CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(s, _)| (*s - scale).abs() < 0.001)
+        .map(|(_, v)| *v)
+    {
+        return hit;
+    }
+    let measured = measure_body_font_uncached(scale);
+    CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((scale, measured));
+    measured
+}
+
+/// [`measure_body_font`] 的未缓存实现（每次都真的问 GDI）。
+fn measure_body_font_uncached(scale: f32) -> Option<(i32, i32)> {
+    let font = Font::new(BODY_FACE, scale_px(BODY_FONT_HEIGHT, scale), true)?;
+    // SAFETY: `CreateCompatibleDC(None)` 返回一个内存 DC，本函数的 `Drop` 都会释放。
+    let hdc = unsafe { CreateCompatibleDC(None) };
+    if hdc.0.is_null() {
+        return None;
+    }
+    // SAFETY: hdc 有效；字体与旧对象都在本函数内成对处理。
+    let measured = unsafe {
+        let old = SelectObject(hdc, font.0);
+        let mut tm = TEXTMETRICW::default();
+        let ok = GetTextMetricsW(hdc, &mut tm).as_bool();
+        SelectObject(hdc, old);
+        if ok && tm.tmAveCharWidth > 0 && tm.tmHeight > 0 {
+            Some((tm.tmAveCharWidth, tm.tmHeight.max(scale_px(LINE_HEIGHT, scale))))
+        } else {
+            None
+        }
+    };
+    // SAFETY: hdc 由上面创建、只在本函数内使用。
+    unsafe {
+        let _ = DeleteDC(hdc);
+    }
+    measured
 }
 
 /// 当前 DPI 下的正文行高（物理像素）。

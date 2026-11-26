@@ -117,8 +117,34 @@ pub fn wrap_pref() -> WrapPref {
 /// 这个窗口的正文列数（与 `refollow` / `WM_SIZE` 同一公式）。
 fn columns_for_window(hwnd: HWND) -> u32 {
     let (w, _) = client_size(hwnd);
-    let (char_w, _, _) = metrics(hwnd);
-    ((w - 100).max(0) / char_w.max(1)) as u32
+    body_columns(hwnd, w)
+}
+
+/// **修复（选区偏移）**：正文一屏能放多少列 —— **唯一来源**。
+///
+/// # 为什么必须是一个函数（这是一个真 bug 的修复）
+///
+/// 绘制侧算的是 `(width - text_x) / char_w`，其中 `text_x = gutter_w + TEXT_LEFT_PAD`
+/// （见 `view::Geometry::measure`）。而 `app` 过去在**三处**各写了一遍
+/// `(w - 100) / char_w` —— 那个 `100` 与行号槽的真实宽度毫无关系：
+///
+/// | 场景 | 真实 `text_x` | 旧代码用的 |
+/// |---|---:|---:|
+/// | 96 DPI / 5 位行号 | `5×8 + 10 + 6 = 56` | 100 |
+/// | 200% DPI / 5 位行号 | `5×16 + 20 + 12 = 112` | 100 |
+///
+/// 于是排版用的列数**每一档都偏少**（少 44～0 px 的字），最后那几列永远画不出来
+/// —— 而 `caret` 的 `column_at_x` 又把鼠标 x 夹到 `columns` 上，所以**拖到最右边
+/// 也选不满一行**。这正是「选不到那么长」的第二个成因（第一个是字宽猜错）。
+///
+/// 现在三处都调它，参数 `client_w` 由调用方给（`WM_SIZE` 拿到的是新宽度，
+/// 还没生效到 `AppState` 里，所以不能由本函数自己去查）。
+fn body_columns(hwnd: HWND, client_w: i32) -> u32 {
+    let scale = projectdocs_platform::dpi_scale(hwnd);
+    let (char_w, _, gutter_w) = metrics(hwnd);
+    // 与 `Geometry::measure` 的第二行**逐字相同**：正文文字从 `text_x` 起画。
+    let text_x = gutter_w + view::scaled_text_left_pad(scale);
+    ((client_w - text_x).max(0) / char_w.max(1)) as u32
 }
 
 // ── trace 标记名 ───────────────────────────────────────────────────────────
@@ -8142,35 +8168,77 @@ fn post_request(op: ScrollOp) {
 
 static REQUESTS: Mutex<Vec<ScrollOp>> = Mutex::new(Vec::new());
 
-/// 取一个待处理动作（滚动请求会被合并：连续 5 次 PageDown 只执行最后一次）。
+/// 取一个待处理动作（滚动请求会被合并：连续 5 次 PageDown 只执行最后一次；
+/// **连续拖动同理**，见下）。
 ///
-/// 合并的理由：连续滚动的**中间帧**用户看不到（DWM 只合成最后一帧），
-/// 重排 5 次等于白烧 4 次 128 KiB 的读取与 4 次 26 行的排版。
+/// # 为什么滚动可以合并
+///
+/// 连续滚动的**中间帧**用户看不到（DWM 只合成最后一帧），重排 5 次等于白烧
+/// 4 次 128 KiB 的读取与 4 次 26 行的排版。
+///
+/// # 为什么**拖动**也必须合并（一条真 bug 的修复）
+///
+/// `WM_MOUSEMOVE`（左键按着）每来一条就投一个 `ClickAt { drag: true }`，而鼠标
+/// 在 1000 Hz 的鼠标上每秒可以来**一千条**。每一条都走
+/// `apply_click → refollow → rebuild_viewport（读 ≤128 KiB + 重排一屏）
+/// → invalidate(UpdateWindow)（同步画一整屏）`。
+///
+/// 后果不是「慢」，是**闪**：`UpdateWindow` 是同步重画，于是窗口在两次重绘之间
+/// 被 `FillRect` 刷成背景色再逐行画字；用户拖选时会看到边界在抖、画面在闪，
+/// 而且主线程被这些必被丢弃的中间帧占满 —— 鼠标事件的积压又让「拖到哪儿」比
+/// 「选区停在哪儿」慢一拍，选区因此**追不上鼠标**（选不满）。
+///
+/// 合并的语义是安全的：拖动只改「另一端」（`caret.head`），中间位置没有任何
+/// 可观察的结果 —— 最终位置才是用户松手时看到的那一个。
 pub fn take_op() -> Option<ScrollOp> {
     let mut q = REQUESTS.lock().unwrap_or_else(|e| e.into_inner());
     if q.is_empty() {
         return None;
     }
-    // 从头找：跳过前面连续的滚动，只留最后一个；一遇到非滚动就停（保序）。
-    let mut last_scroll = None;
+    // 从头找：跳过前面连续的同类动作，只留最后一个；一遇到别的类型就停（保序）。
+    //
+    // 两类可合并的动作，判据写在 `coalescible` 一处：
+    //   ① `Scroll(_)`      —— 滚动（R5 起）；
+    //   ② `ClickAt{drag}`  —— 拖动（本修复）。
+    let mut last = None;
     for (i, op) in q.iter().enumerate() {
-        match op {
-            ScrollOp::Scroll(_) => last_scroll = Some(i),
-            _ => {
-                if let Some(idx) = last_scroll.take() {
-                    // 前面那段滚动合并成第 idx 个。
-                    let merged = q[idx];
-                    q.drain(0..=idx);
+        if coalescible(op) {
+            // 前一个可合并项与它同类时，保留后面这个；不同类时先把前一段交出去。
+            match last {
+                Some(prev) if !same_kind(&q[prev], op) => {
+                    let merged = q[prev];
+                    q.drain(0..=prev);
                     return Some(merged);
                 }
-                return Some(q.remove(0));
+                _ => last = Some(i),
             }
+        } else {
+            if let Some(idx) = last.take() {
+                let merged = q[idx];
+                q.drain(0..=idx);
+                return Some(merged);
+            }
+            return Some(q.remove(0));
         }
     }
-    let idx = last_scroll.unwrap_or(0);
+    let idx = last.unwrap_or(0);
     let op = q[idx];
     q.drain(0..=idx);
     Some(op)
+}
+
+/// 这个动作能否与**紧随其后的同类动作**合并（只保留最后一个）。
+fn coalescible(op: &ScrollOp) -> bool {
+    matches!(op, ScrollOp::Scroll(_)) || matches!(op, ScrollOp::ClickAt { drag: true, .. })
+}
+
+/// 两个动作是不是「同一种可合并动作」（滚动 vs 拖动 —— 这两类**不能**互相合并）。
+fn same_kind(a: &ScrollOp, b: &ScrollOp) -> bool {
+    matches!(
+        (a, b),
+        (ScrollOp::Scroll(_), ScrollOp::Scroll(_))
+            | (ScrollOp::ClickAt { drag: true, .. }, ScrollOp::ClickAt { drag: true, .. })
+    )
 }
 
 /// 主线程执行一个动作。
@@ -8864,7 +8932,14 @@ fn apply_click(
     }
     run.block_anchor = new_block_anchor;
     let _ = vp_columns;
-    refollow(hwnd, run, 0);
+    // **修复（拖选闪烁 / 选不满）**：拖动走**异步**重绘。
+    //
+    // 同步重绘（`refollow`）意味着「每条 `WM_MOUSEMOVE` 都把整屏刷成背景色再逐行画字」
+    // —— 一秒上千次，用户看到的是闪；而且主线程被占满之后鼠标事件积压，
+    // 选区追不上鼠标，看起来就是「选不满」。
+    //
+    // 单击/双击/三击/加光标仍然同步（它们是一次性动作，要立刻看到反馈）。
+    refollow_with(hwnd, run, 0, !drag);
 }
 
 /// `(offset → 缓冲行, 屏幕列)`。列选择用它把鼠标命中的字节位置换成矩阵坐标。
@@ -9063,6 +9138,26 @@ fn toggle_wrap(hwnd: HWND, run: &mut WindowRun) {
 /// 「算出新 `top_line` → 按它重排 → 重绘」。把这三件事写在一处，就不可能出现
 /// 某条路径（比如鼠标）漏掉其中一步。
 fn refollow(hwnd: HWND, run: &mut WindowRun, edit_us: u64) {
+    refollow_with(hwnd, run, edit_us, true)
+}
+
+/// [`refollow`] 的完整版：`sync == false` 时只标脏、**不**同步重绘。
+///
+/// # 谁用 `false`（一条真 bug 的修复）
+///
+/// **鼠标拖动**（`apply_click` 的 `drag` 分支）。`WM_MOUSEMOVE` 每秒可以来上千条，
+/// 而每一条都要「重排一屏 + 同步全屏重绘」：
+///
+/// - 同步重绘 = `WM_PAINT` 里先 `FillRect` 成背景色，再逐行画字。一秒上千次
+///   「刷背景 → 画字」就是用户看到的**整片正文在闪**；
+/// - 主线程被这些必被丢弃的中间帧占满 → 鼠标事件的积压 → 选区**追不上**鼠标。
+///
+/// 拖动与滚动的区别在于：滚动要「这一帧画完才算一帧」（`scroll` 基准量的是它），
+/// 而拖动量的是**流畅度**。所以拖动走标脏、让系统合并 `WM_PAINT`。
+///
+/// 其余所有调用点（打字、撤销、粘贴、跳转、搜索跳转、`Ctrl+Z` …）仍然传 `true`
+/// —— 它们都是**单次**动作，同步重绘让「画面立刻更新」，而且不会连成一片。
+fn refollow_with(hwnd: HWND, run: &mut WindowRun, edit_us: u64, sync: bool) {
     // **P5**：标题栏的 `*` 跟着脏标记走。放在这里而不是每条编辑路径上：
     // 所有改文档的动作（打字、删除、撤销、剪切、粘贴）都会走到 `refollow`，
     // 所以这是**唯一**不会漏的地方（与「坐标换算只有一条链」同一套纪律）。
@@ -9072,10 +9167,13 @@ fn refollow(hwnd: HWND, run: &mut WindowRun, edit_us: u64) {
     refresh_title(hwnd, run);
     let (w, h) = client_size(hwnd);
     let scale = projectdocs_platform::dpi_scale(hwnd);
-    let (char_w, row_h, _) = metrics(hwnd);
+    // **锁外**取一次度量（`gutter` 后面两处 `caret_pixel` 要用；它们在那段
+    // `with_cell` 闭包内部，**不能**再自己取 `CELL` —— 见 `metrics_for` 的文档）。
+    let (char_w, row_h, gutter_w) = metrics(hwnd);
     let body_h = (h - view::scaled_status_bar_height(scale)).max(0);
     let page_rows = crate::scroll::rows_for_height(body_h, row_h);
-    let columns = ((w - 100).max(0) / char_w.max(1)) as u32;
+    // **修复（选区偏移）**：列数的唯一来源，与绘制侧同一个 `text_x`。
+    let columns = body_columns(hwnd, w);
 
     // **批次 1.1**：`(doc, editing, view)` 三样都从**同一个缓冲**借出来。
     // 这一点在单文档时与旧代码等价，在多文档时是「互不干扰」的关键：
@@ -9252,7 +9350,7 @@ fn refollow(hwnd: HWND, run: &mut WindowRun, edit_us: u64) {
             s.viewport.wrap = wrap_now;
         }
         // 光标在视口里的位置（`caret_rect` 是唯一的换算点）。
-        s.caret_px = caret_pixel(hwnd, doc, &s.viewport, caret.head, char_w, row_h);
+        s.caret_px = caret_pixel(hwnd, doc, &s.viewport, caret.head, char_w, row_h, gutter_w);
         // **FR-2.3**：所有光标的选区矩形 + 额外光标矩形。
         let mut selection_rows = Vec::new();
         for c in &all_carets {
@@ -9270,7 +9368,7 @@ fn refollow(hwnd: HWND, run: &mut WindowRun, edit_us: u64) {
         s.selection_rows = selection_rows;
         s.extra_caret_px.clear();
         for c in all_carets.iter().skip(1) {
-            if let Some(px) = caret_pixel(hwnd, doc, &s.viewport, c.head, char_w, row_h) {
+            if let Some(px) = caret_pixel(hwnd, doc, &s.viewport, c.head, char_w, row_h, gutter_w) {
                 s.extra_caret_px.push(px);
             }
         }
@@ -9299,7 +9397,13 @@ fn refollow(hwnd: HWND, run: &mut WindowRun, edit_us: u64) {
     // 保持同步的额外状态 —— 那种状态正是最难查的 bug 的温床。
     refresh_tabs(run);
     let _ = edit_us;
-    invalidate(hwnd, dirty);
+    if sync {
+        invalidate(hwnd, dirty);
+    } else {
+        // **拖动路径**：只标脏。`WM_PAINT` 由系统合并 —— 连续拖动只真的画一帧，
+        // 而不是每条 `WM_MOUSEMOVE` 都刷一次背景。
+        invalidate_later(hwnd, dirty);
+    }
 }
 
 // ── P5：保存 ──────────────────────────────────────────────────────────────
@@ -11183,7 +11287,37 @@ pub fn apply_scroll(hwnd: HWND, run: &mut WindowRun, request: crate::scroll::Scr
 /// 读到的就是真实的一帧。
 ///
 /// 唯一的例外也是首帧：那里同样用 `repaint_now`，理由相同。
+///
+/// # 异步变体见 [`invalidate_later`]（拖动路径用）
 fn invalidate(hwnd: HWND, dirty: DirtyRegion) {
+    invalidate_with(hwnd, dirty, true)
+}
+
+/// **修复（拖选闪烁）**：只标脏、**不**同步重绘。
+///
+/// # 为什么拖动必须走这一条
+///
+/// [`invalidate`] 末尾的 `UpdateWindow` 会**同步**走一遍 `WM_PAINT`；而 `WM_PAINT`
+/// 的第一件事是把脏矩形 `FillRect` 成背景色，再逐行画字。
+///
+/// 拖动时鼠标每秒可以投一千条 `WM_MOUSEMOVE`，于是「刷背景 → 画字 → 刷背景 → 画字」
+/// 在一秒内重复上千次。用户看到的就是**整片正文在闪**（GDI 没有双缓冲，
+/// 两次绘制之间窗口上就是背景色）。
+///
+/// 异步标脏之后，`WM_PAINT` 由系统按它自己的节奏（一次 `GetMessage` 轮转内合并）
+/// 处理 —— 一帧只画一次，中间那些被覆盖的脏矩形直接消失。这也是 Win32 里
+/// **拖动 / 滚动 / 调整尺寸**的标准做法：标脏即可，别自己逼一次重绘。
+///
+/// # 它不改变「滚动帧 ≤ 8 ms」那条验收
+///
+/// 滚动走 [`invalidate`]（同步），因为那条基准量的就是「绘制本身花多久」。
+/// 拖动走这一条，因为它量的是**流畅度**，而不是单帧耗时。
+fn invalidate_later(hwnd: HWND, dirty: DirtyRegion) {
+    invalidate_with(hwnd, dirty, false)
+}
+
+/// [`invalidate`] / [`invalidate_later`] 的共同实现。
+fn invalidate_with(hwnd: HWND, dirty: DirtyRegion, sync: bool) {
     // 先记进全局状态：`WM_PAINT` 会读它决定画哪几块。
     with_cell(|c| {
         if let Some(s) = c.state.as_mut() {
@@ -11224,7 +11358,9 @@ fn invalidate(hwnd: HWND, dirty: DirtyRegion) {
         for r in &rects {
             let _ = InvalidateRect(Some(hwnd), Some(r), false);
         }
-        let _ = UpdateWindow(hwnd);
+        if sync {
+            let _ = UpdateWindow(hwnd);
+        }
     }
 }
 
@@ -14573,6 +14709,118 @@ mod tests {
 
     /// `second_abs_path` 的序列号（同进程内并行测试不撞名）。
     static RECENT_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+    // ══════════════════════════════════════════════════════════════════
+    // 邮箱合并（`take_op`）—— 一条真 bug 的回归断言
+    // ══════════════════════════════════════════════════════════════════
+    //
+    // # 它守的是什么
+    //
+    // `WM_MOUSEMOVE`（左键按着）每来一条就投一个 `ClickAt { drag: true }`。
+    // 1000 Hz 的鼠标一秒能投一千条，而每一条都走「整屏重排 + `UpdateWindow`
+    // 同步全屏重绘」—— 用户看到的是**闪**，而且选区追不上鼠标。
+    //
+    // 合并之后：连续的拖动只执行最后一个。中间位置没有任何可观察的结果。
+    //
+    // # 它怎么才会红
+    //
+    // 把 `coalescible()` 里那条 `ClickAt { drag: true }` 删掉 → 第一条断言红
+    // （6 次拖动会逐个交出，而不是合并成 1 次）。
+
+    /// 把一串动作一次投进邮箱（测试用小工具 —— `post_request` 是私有的，
+    /// 但在同一模块里可见）。
+    fn post_all(ops: &[ScrollOp]) {
+        for op in ops {
+            post_request(*op);
+        }
+    }
+
+    fn drain_all() -> Vec<ScrollOp> {
+        let mut out = Vec::new();
+        while let Some(op) = take_op() {
+            out.push(op);
+        }
+        out
+    }
+
+    fn drag(x: i32) -> ScrollOp {
+        ScrollOp::ClickAt {
+            x,
+            y: 0,
+            clicks: 1,
+            drag: true,
+            alt: false,
+            ctrl: false,
+        }
+    }
+
+    #[test]
+    fn consecutive_drags_coalesce_into_the_last_one() {
+        post_all(&[drag(1), drag(2), drag(3), drag(4), drag(5), drag(6)]);
+        let got = drain_all();
+        assert_eq!(got.len(), 1, "连续的拖动必须合并成一次，实际 {got:?}");
+        assert!(
+            matches!(got[0], ScrollOp::ClickAt { x: 6, drag: true, .. }),
+            "留下的必须是**最后**那一个（松手时的位置），实际 {got:?}"
+        );
+    }
+
+    #[test]
+    fn consecutive_scrolls_still_coalesce() {
+        // R5 起就有的行为，本修复不得让它退化。
+        use crate::scroll::ScrollRequest;
+        post_all(&[
+            ScrollOp::Scroll(ScrollRequest::Lines(3)),
+            ScrollOp::Scroll(ScrollRequest::Lines(6)),
+            ScrollOp::Scroll(ScrollRequest::Lines(9)),
+        ]);
+        let got = drain_all();
+        assert_eq!(got.len(), 1);
+        assert!(matches!(got[0], ScrollOp::Scroll(ScrollRequest::Lines(9))));
+    }
+
+    #[test]
+    fn scroll_and_drag_do_not_merge_with_each_other() {
+        // 两类动作语义不同（一个改视口、一个改选区），合并会丢掉其中一件。
+        use crate::scroll::ScrollRequest;
+        post_all(&[
+            ScrollOp::Scroll(ScrollRequest::Lines(3)),
+            drag(7),
+            ScrollOp::Scroll(ScrollRequest::Lines(9)),
+        ]);
+        let got = drain_all();
+        assert_eq!(got.len(), 3, "不同类不许合并，实际 {got:?}");
+        assert!(matches!(got[0], ScrollOp::Scroll(ScrollRequest::Lines(3))));
+        assert!(matches!(got[1], ScrollOp::ClickAt { x: 7, .. }));
+        assert!(matches!(got[2], ScrollOp::Scroll(ScrollRequest::Lines(9))));
+    }
+
+    #[test]
+    fn a_non_coalescible_action_flushes_what_came_before_it() {
+        // 保序：`Save` 之前的拖动必须先执行完，否则「拖动途中按 Ctrl+S」
+        // 会把选区停在旧位置。
+        post_all(&[drag(1), drag(2), ScrollOp::Save]);
+        let got = drain_all();
+        assert_eq!(got.len(), 2, "实际 {got:?}");
+        assert!(matches!(got[0], ScrollOp::ClickAt { x: 2, .. }), "拖动已合并");
+        assert!(matches!(got[1], ScrollOp::Save));
+    }
+
+    #[test]
+    fn a_click_that_is_not_a_drag_is_never_coalesced() {
+        // 单击是**独立**事件（双击/三击靠它计数），合并会吃掉计数。
+        let click = ScrollOp::ClickAt {
+            x: 1,
+            y: 0,
+            clicks: 1,
+            drag: false,
+            alt: false,
+            ctrl: false,
+        };
+        post_all(&[click, click, click]);
+        let got = drain_all();
+        assert_eq!(got.len(), 3, "单击不许合并，实际 {got:?}");
+    }
 }
 
 
@@ -15449,28 +15697,59 @@ fn update_search_visible(run: &mut WindowRun) {
 
 /// 正文字体的实际像素度量：`(字宽, 行高, 行号槽宽)`。
 ///
-/// # 为什么不能直接用 `view::LINE_HEIGHT` 常量
+/// # 数据来源：**GDI 实测**，不是猜（这是一条真 bug 的修复）
 ///
-/// 那个是 **96 DPI** 的常量。本机 200% 缩放下真实行高是 36 px（见
-/// `view::scaled_line_height` 的注释）。鼠标坐标是物理像素，若用 96 DPI 的口径
-/// 去除，点到的行会比看到的多一倍 —— 这正是 R4 踩过的那个坑的同族。
-fn metrics(hwnd: HWND) -> (i32, i32, i32) {
+/// 过去这里写的是 `row_h = scale_px(LINE_HEIGHT, scale)` 与
+/// `char_w = row_h * 0.55`，而绘制侧（`view::Geometry::measure`）用的是
+/// `GetTextMetricsW` 的 `tmAveCharWidth` / `tmHeight`。造红实验打出来的实测差：
+///
+/// | 量 | 绘制（真实） | 本函数（旧） | 后果 |
+/// |---|---:|---:|---|
+/// | 字宽 | 8 | 11 | 命中列偏左 → 选区不贴文字 |
+/// | 行号槽 | 100 | 88 | 正文左缘偏移 → 选不满一行 |
+///
+/// 现在整条换算的唯一来源是 [`view::body_metrics`] —— 它与绘制用的是同一支字体、
+/// 同一台度量、同一行算式。
+///
+/// # 为什么**不**自己取 `CELL`（这条曾经让整个测试进程死锁）
+///
+/// 行号槽宽度取决于「当前行号有几位」，所以第一版在这里调 `with_cell` 去读
+/// `viewport.top_line`。但本函数有一个调用点在
+/// **`with_cell` 的闭包内部**（`refollow_with` 里的 `caret_pixel`）——
+/// 而 `CELL` 是一把**不可重入**的 `std::sync::Mutex`，同一线程再取一次就是
+/// **自我死锁**：`cargo test` 挂住十几分钟、CPU 占用 0.02 s、没有任何输出。
+///
+/// 所以把「行号到第几行」这件事交给**调用方**：它要么已经持有锁（那就顺手把
+/// `top_line` 传进来），要么在锁外先取一次。见 [`metrics_global`] 与
+/// [`metrics_for`]。
+fn metrics_for(scale: f32, top_line: u64, rows_drawn: usize) -> (i32, i32, i32) {
+    view::body_metrics(scale, top_line, rows_drawn)
+}
+
+/// 在**锁外**取一次视口信息，再算度量。
+///
+/// 只允许在「当前线程没有持有 `CELL`」的地方调用 —— 见 [`metrics_for`] 的文档。
+fn metrics_global(hwnd: HWND) -> (i32, i32, i32) {
     let scale = projectdocs_platform::dpi_scale(hwnd);
-    let row_h = view::scaled_line_height(scale).max(1);
-    // 字宽按 0.55 × 行高估：Consolas 在 -15 px 下 `tmAveCharWidth = 7`、`tmHeight = 20`
-    // （比值 0.35），但汉字回退到雅黑之后比 Consolas 宽，混排的实际均值更接近 0.5。
-    // 这个估计只影响**鼠标点击的容差**（键盘路径不受影响），取宽一点比取窄好：
-    // 窄了会「点右边却落到左边一个字」。
-    let char_w = ((row_h as f32 * 0.55) as i32).max(1);
-    let gutter = (5 * char_w + view::scaled_line_height(scale) / 2).max(56);
-    (char_w, row_h, gutter)
+    let (top_line, rows_drawn) = with_cell(|c| {
+        c.state
+            .as_ref()
+            .map(|s| (s.viewport.top_line, s.viewport.rows.len()))
+            .unwrap_or((0, 0))
+    });
+    metrics_for(scale, top_line, rows_drawn)
+}
+
+/// [`metrics_global`] 的旧名字（绝大多数调用点在锁外，用这个更顺）。
+fn metrics(hwnd: HWND) -> (i32, i32, i32) {
+    metrics_global(hwnd)
 }
 
 /// 当前视口的网格（不看全局状态里的旧值，直接按窗口尺寸重算）。
 fn current_grid(hwnd: HWND) -> crate::caret::Grid {
     let (w, h) = client_size(hwnd);
     let scale = projectdocs_platform::dpi_scale(hwnd);
-    let (char_w, row_h, _) = metrics(hwnd);
+    let (_, row_h, _) = metrics(hwnd);
     let body_h = (h - view::scaled_status_bar_height(scale)).max(0);
     let top = with_cell(|c| {
         c.state
@@ -15481,11 +15760,15 @@ fn current_grid(hwnd: HWND) -> crate::caret::Grid {
     crate::caret::Grid {
         top_line: top,
         page_rows: crate::scroll::rows_for_height(body_h, row_h),
-        columns: ((w - 100).max(0) / char_w.max(1)) as u32,
+        columns: body_columns(hwnd, w),
     }
 }
 
 /// 光标在视口里的像素矩形（相对**正文区**左上角）。
+///
+/// `gutter` 由调用方给（与 `char_w` / `row_h` 同源，来自 [`metrics_for`]）——
+/// **本函数绝不自己取 `CELL`**：它唯一的调用点在 `with_cell` 的闭包内部
+/// （见 [`metrics_for`] 的文档里那条自我死锁的教训）。
 fn caret_pixel(
     hwnd: HWND,
     doc: &mut Document,
@@ -15493,8 +15776,8 @@ fn caret_pixel(
     offset: u64,
     char_w: i32,
     row_h: i32,
+    gutter: i32,
 ) -> Option<(i32, i32, i32, i32)> {
-    let (_, _, gutter) = metrics(hwnd);
     let scale = projectdocs_platform::dpi_scale(hwnd);
     // **阶段四 1.1c**：光标位置走视觉行映射（`caret_rect` 的 Grid 版假设
     // 「一缓冲行 = 一屏幕行」，软换行之后不再成立）。不换行时两者逐值相同

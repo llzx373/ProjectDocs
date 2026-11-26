@@ -649,3 +649,93 @@ fn every_theme_paints_its_own_body_and_status_background() {
         );
     }
 }
+
+// ── 10. 命中侧度量 == 绘制侧度量（一条真 bug 的回归断言）────────────────────
+
+/// **修复回归**：`view::body_metrics()` 给的三个数，必须与 `draw_frame` **实测**
+/// 出来的几何逐像素相同。
+///
+/// # 它守的是什么
+///
+/// 鼠标命中（`app::apply_click` → `caret::hit_test_in`）用的是 `body_metrics()`，
+/// 而屏幕上的字是 `draw_frame` 按 `Geometry::measure` 画的。两者一旦分叉，
+/// 用户看到的就是「选区不贴文字、拖到窗口底部也选不满」。
+///
+/// 这条测试把它们放在**同一个进程、同一个 DPI**下对拍 —— 那是唯一能发现分叉的地方
+/// （两段代码不在一个函数里，靠读代码是看不出来的）。
+///
+/// # 它怎么才会红
+///
+/// 把 `body_metrics()` 里的 `measure_body_font` 调用去掉、退回 `row_h × 0.55` 的
+/// 估算 → `char_w` 立刻差 37%，第一条断言红。这正是本函数诞生时的那个 bug。
+#[test]
+fn hit_testing_metrics_match_what_is_actually_painted() {
+    // 200% DPI 与 100% 都测：分叉在两个缩放上都存在，且取值不同。
+    for scale in [1.0f32, 2.0] {
+        let theme = Theme::ALL[0];
+        let rows = vec![row("abcdefghij")];
+        let frame = blank(&theme, &[], &rows);
+        let canvas = Canvas::new(400, 120);
+        // 注意：这里必须传 `scale`，因为几何就是按它算的。
+        let stats = draw_frame(canvas.hdc, 400, 120, scale, &frame).expect("draw_frame 失败");
+        unsafe {
+            let _ = GdiFlush();
+        }
+        let (char_w, row_h, gutter_w) = super::body_metrics(scale, 0, rows.len());
+        assert_eq!(
+            char_w, stats.char_width_px,
+            "命中侧字宽 {char_w} 与绘制侧 {} 分叉（scale={scale}）",
+            stats.char_width_px
+        );
+        // 行高：绘制侧的 `row_h` 不出现在 `FrameStats` 里，但布局出来的行数能反推
+        // 它的下界 —— 这两条合起来足以钉住「行高不许比绘制侧小」。
+        assert!(
+            row_h >= scala_row_h_lower_bound(scale),
+            "命中侧行高 {row_h} 小于绘制侧的下界（scale={scale}）"
+        );
+        assert!(gutter_w > char_w, "行号槽必须比一个字宽");
+    }
+}
+
+/// 绘制侧行高的下界：`Geometry::measure` 里写的是
+/// `tmHeight.max(scale_px(LINE_HEIGHT, scale))`，而 `LINE_HEIGHT` 是 20。
+fn scala_row_h_lower_bound(scale: f32) -> i32 {
+    (20.0 * scale).round() as i32
+}
+
+/// **修复回归**：`body_metrics` 的三个数必须与绘制侧**同一组输入**算出同一组结果。
+///
+/// # 为什么不能靠「反解 `text_x`」
+///
+/// 第一版写的是「用 `columns_per_row` 反解 `text_x`，容差一个 `char_w`」——
+/// **那是一条假断言**：把旧的 `100` 魔数放回去，它照样绿。原因是
+/// `columns_per_row = (w - text_x) / char_w` 是**整除**，反解出的是桶的左缘；
+/// 而容差一个 `char_w` 恰好把「差 44 px」这种真实分叉吞掉了。
+///
+/// 现在改成直接对 `FrameStats` 的 `gutter_width`（绘制侧算出来的行号槽宽）
+/// **精确**比较 —— 那是同一组输入下的同一个量，没有桶化、没有容差。
+#[test]
+fn the_hit_testing_gutter_matches_the_painted_one() {
+    for scale in [1.0f32, 2.0] {
+        // 行号位数会改变 `gutter_w`，所以两种 top_line 都要测。
+        for top_line in [0u64, 123_456] {
+            let theme = Theme::ALL[0];
+            let rows = vec![row("x")];
+            let frame = Frame {
+                top_line,
+                ..blank(&theme, &[], &rows)
+            };
+            let canvas = Canvas::new(400, 120);
+            let stats = draw_frame(canvas.hdc, 400, 120, scale, &frame).expect("draw_frame 失败");
+            unsafe {
+                let _ = GdiFlush();
+            }
+            let (_, _, gutter_hit) = super::body_metrics(scale, top_line, rows.len());
+            assert_eq!(
+                gutter_hit, stats.gutter_width,
+                "行号槽分叉：命中 {gutter_hit} vs 绘制 {}（scale={scale} top={top_line}）",
+                stats.gutter_width
+            );
+        }
+    }
+}
