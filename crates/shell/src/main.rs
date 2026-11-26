@@ -3474,6 +3474,18 @@ fn run_with_title(
                 while let Some(op) = app::take_op() {
                     app::run_op(hwnd, &mut run, op);
                 }
+                // **修复（尺寸变化后内容不跟着刷新）**：`WM_SIZE` 只置了一个
+                // 标志 —— 侧栏 / 预览 / 浮层的「一屏几行」要读 `Document`，
+                // 窗口过程够不着。放在这一轮所有动作**之后**：
+                //
+                // - 本轮的动作可能**自己**改了窗口尺寸（`window_button_click`
+                //   → `ShowWindow(SW_MAXIMIZE)` 同步派发 `WM_SIZE`），所以检查
+                //   必须在 `while` 之后才看得到；
+                // - 本轮结束时下一条消息还没被 `GetMessage` 取走，所以紧接着
+                //   那次 `WM_PAINT` 画的就是重算后的内容（不会「先旧后新」闪一下）。
+                if app::take_size_pending() {
+                    app::refresh_after_resize(run.hwnd, &mut run);
+                }
             });
             trace.mark("message_loop_exit");
 

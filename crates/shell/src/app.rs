@@ -792,15 +792,16 @@ struct AppState {
     first_painted: bool,
     /// R4：状态栏文字的各段（重组状态栏时用）。
     status_parts: StatusParts,
-    /// **R5**：本帧的脏区域。每次请求重画时由主线程写入，`WM_PAINT` 读完清空。
-    pending: DirtyRegion,
-    /// **R5**：上一帧画过的脏区域 —— `WM_PAINT` 实际使用的那个。
+    /// **R5**：本帧**请求过**的脏区域。每次请求重画时由主线程写入，`WM_PAINT` 读完清空。
     ///
-    /// 与 `pending` 分开的理由：`BeginPaint` 拿到的失效矩形才是**真正要画的**，
-    /// 而我们自己记的 `pending` 只是「我们请求过什么」。两者在同一次同步重绘里相同，
-    /// 但在消息队列里排着的 `WM_PAINT` 可能对应更早的请求 —— 用 `pending` 更保守
-    /// （宁可多画一块，也不能少画）。
-    last_painted: DirtyRegion,
+    /// # 它不是「要画的全部」（这是一条真 bug 的修复）
+    ///
+    /// 系统真正要求画的那一块由 `BeginPaint` 的 `ps.rcPaint` 给出，它可能比这里
+    /// **大**（例如 `WM_SIZE` 的整窗失效还没被消费，随后一条 hover 把这里改成
+    /// 一条窄带）。所以 `paint` 把两者并起来用：
+    /// [`crate::dirty::DirtyRegion::for_paint_rect`]。
+    /// 只信这一个字段会让「最大化后保留旧窗口状态」永远留在屏幕上。
+    pending: DirtyRegion,
     /// **R5**：`Ctrl+G` 输入条的状态。`None` = 不在输入模式。
     prompt: Option<PromptState>,
     /// **R5**：视口能显示多少行（`WM_SIZE` 之后重算）。
@@ -1260,7 +1261,6 @@ impl AppState {
             first_painted: false,
             status_parts: parts,
             pending: DirtyRegion::whole(),
-            last_painted: DirtyRegion::none(),
             // **阶段六批次 1**：chrome 的三项初值。
             //
             // `chrome` 用 `default()`（全零矩形）—— 它在第一帧 `paint` 里被真实几何
@@ -6974,6 +6974,32 @@ pub fn take_index_timer_hit() -> bool {
     INDEX_TIMER_HIT.swap(false, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// **修复（尺寸变化后内容不跟着刷新）**：客户区尺寸变过、但主线程还没按新高度
+/// 重算过侧栏 / 预览 / 浮层的「一屏几行」。
+///
+/// # 为什么不能直接在 `WM_SIZE` 里算
+///
+/// 那些重算要读 `Document`（预览只读一小段、结果列表要读一屏行文本），而窗口
+/// 过程拿不到 `WindowRun` —— 与 `INDEX_TIMER_HIT` / `SaveWorker` 完全同一条纪律：
+/// 窗口过程只置位，真正需要 `&mut WindowRun` 的活由主线程在消息间隙做。
+///
+/// # 不补这一段会看到什么
+///
+/// 最大化 / 拉高窗口之后，`page_rows` 与状态栏容量都更新了（它们在 `AppState`
+/// 里），但侧栏的行数、预览的行数、快速打开浮层的宽度仍是**旧尺寸**算的。
+/// 下一帧不报错、也不崩 —— 它只是把旧内容画进新窗口：侧栏底部一条空白、
+/// 预览少几行、浮层停在旧宽度，直到用户下一次滚动/按键才补上。
+/// 这正是「状态变得快、页面刷新跟不上」的另一个入口。
+static SIZE_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// 主线程侧：取一次「尺寸变了」标志并清掉。
+///
+/// 消费点在消息泵末尾（`main` 的 `run_with_pump` 回调）—— 那里既能拿到
+/// `&mut WindowRun`，又正好在「下一条消息（可能是 `WM_PAINT`）派发之前」。
+pub fn take_size_pending() -> bool {
+    SIZE_PENDING.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// `WM_TIMER` 的处理：只置标志。
 ///
 /// 与 `WM_PAINT` 同一条纪律：窗口过程只做分派，**不做重活**。
@@ -7310,7 +7336,19 @@ unsafe extern "system" fn wnd_proc(
             // ps 是栈上结构，与紧随其后的 EndPaint 配对。
             unsafe {
                 let hdc: HDC = BeginPaint(hwnd, &mut ps);
-                paint(hwnd, hdc);
+                // **修复（最大化后残留旧画面）**：把系统给的失效矩形交给 `paint`。
+                //
+                // 只靠 `AppState::pending` 会**少画**：`WM_SIZE` 的整窗失效可能
+                // 被随后一条鼠标 hover 的 `pending = title_only` 覆盖，而
+                // `BeginPaint` 的失效区仍是整窗。`paint` 用这个矩形把覆盖到的带
+                // 并进脏区域，于是「系统要求画什么」与「我们真的画什么」同源。
+                let paint_rect = crate::chrome::Rect {
+                    left: ps.rcPaint.left,
+                    top: ps.rcPaint.top,
+                    right: ps.rcPaint.right,
+                    bottom: ps.rcPaint.bottom,
+                };
+                paint(hwnd, hdc, paint_rect);
                 // 必须 EndPaint：否则失效区域永不消失，窗口会无限收到 WM_PAINT（忙刷）。
                 let _ = EndPaint(hwnd, &ps);
             }
@@ -7791,7 +7829,10 @@ unsafe extern "system" fn wnd_proc(
             );
             // **阶段六批次 1**：最大化状态变了（`WM_SIZE` 是它必然发生的两个点之一，
             // 另一个是 `paint`）。刷新它，`WM_NCHITTEST` 读缓存。
-            let maximized = unsafe { IsZoomed(hwnd).as_bool() };
+            //
+            // **修复（状态落后一帧）**：走 `refresh_maximized` —— 它同时把返回值
+            // 写回缓存，于是「本地判断」与「全局缓存」不可能各说各话。
+            let maximized = refresh_maximized(hwnd);
             // **R6**：状态栏能放多少码元。状态栏字体比正文小（`-15` vs `-15`，但
             // 状态栏是非等宽的雅黑），这里按「半个字宽」保守估：宁可早一点开始省略，
             // 也不要让文字被窗口右边框硬切。左边留 10 px 内边距 + 右侧留 10 px。
@@ -7800,8 +7841,6 @@ unsafe extern "system" fn wnd_proc(
                 if let Some(s) = c.state.as_mut() {
                     s.page_rows = rows;
                     s.viewport.page_rows = rows;
-                    // **阶段六批次 1**：最大化状态（`WM_NCHITTEST` 读缓存）。
-                    s.window_maximized = maximized;
                     s.status_parts.max_units = capacity;
                     // 宽度变了 → 状态栏文字要按新容量重拼一次。
                     let total = s.total_segment.clone();
@@ -7891,6 +7930,10 @@ unsafe extern "system" fn wnd_proc(
             // 合并系统那次与这次），保证下一次绘制的裁剪区覆盖整个客户区。
             // SAFETY: hwnd 有效；`None` = 整个客户区。
             let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+            // **修复（尺寸变化后内容不跟着刷新）**：置位给主线程。见
+            // [`SIZE_PENDING`] 与 [`refresh_after_resize`] —— 窗口过程拿不到
+            // `WindowRun`，侧栏 / 预览 / 浮层的「一屏几行」只能由主线程重算。
+            SIZE_PENDING.store(true, std::sync::atomic::Ordering::Relaxed);
             result
         }
         WM_CLOSE => {
@@ -11602,6 +11645,14 @@ fn then_maybe_quit(run: &mut WindowRun, ok: bool, cancelled: bool, edited_during
         crate::close::AfterSave::Stay => {
             // 失败 / 取消 / 期间有新输入 → 留在文档里，把问题重新摆到用户面前。
             note_close_prompt(run, true);
+            // **修复（面板要等下一次事件才出现）**：`note_close_prompt` 只写
+            // `AppState::pending`，**不**发重绘；而本函数的两个调用点都在
+            // 「保存结果的状态栏重绘」**之后**才走到这里。于是那句
+            // `pending = body_only` 会一直躺在账本上，直到下一次鼠标移动 /
+            // 按键才被某个 `invalidate` 顺带画出来 —— 用户看到的是「保存失败，
+            // 但关窗面板没回来」。这里补一次正文重绘。
+            refresh_tabs(run);
+            invalidate(run.hwnd, DirtyRegion::body_only());
         }
     }
 }
@@ -12277,6 +12328,54 @@ fn refresh_tabs(run: &mut WindowRun) {
     });
 }
 
+/// **修复（尺寸变化后内容不跟着刷新）**：按新的客户区尺寸重算所有**可见**面板。
+///
+/// # 调用点
+///
+/// `main` 的消息泵末尾：`take_size_pending()` 为真时调一次。位置保证了
+/// 「处理完这条消息 → 重算内容 → 下一条 `WM_PAINT`」的顺序，于是用户看到的
+/// 第一帧就是新高度下的内容，而不是「先按旧高度画一帧、再闪一下补上」。
+///
+/// # 为什么只重算看得见的那几个
+///
+/// 每个 `refresh_*` 都自己读 `client_size` 并夹紧滚动位置（内容变短时旧的
+/// 滚动位置会越界），所以这里只需要按「开着没有」逐个调。关着的面板一份
+/// 内容都不该重算 —— 那是白花钱，且会把「关闭状态」的镜像写脏。
+///
+/// # 代价
+///
+/// 树 / 大纲 / 结果列表都只摊**一屏**；预览是**一次小段读取**
+/// （≤ 75,776 B，与文件大小无关，见 `preview::window_from`）。它只在尺寸
+/// 真的变过之后跑一次，不在滚动 / 键入的热路径上。
+pub fn refresh_after_resize(hwnd: HWND, run: &mut WindowRun) {
+    let mut touched = false;
+    if run.sidebar_open {
+        refresh_tree(run);
+        touched = true;
+    }
+    if run.results.is_some() {
+        refresh_results(hwnd, run);
+        touched = true;
+    }
+    if run.outline.is_some() {
+        refresh_outline(run);
+        touched = true;
+    }
+    if run.preview.is_some() {
+        refresh_preview(run);
+        touched = true;
+    }
+    if run.quick.is_some() {
+        refresh_quick(hwnd, run);
+        touched = true;
+    }
+    if touched {
+        // 只有真的重算过内容才补一次重绘：否则 `WM_SIZE` 末尾那次
+        // `InvalidateRect(None)` 已经足够，再逼一次是白画。
+        invalidate(hwnd, DirtyRegion::whole());
+    }
+}
+
 /// **批次 2.1（PLAN §4 / FR-6.1）**：`Ctrl+B` —— 开/关文件树侧边栏。
 ///
 /// # 铁律 2 的执行点：**树在第一次按 `Ctrl+B` 时才建**
@@ -12553,11 +12652,18 @@ fn tree_scroll(hwnd: HWND, run: &mut WindowRun, lines: i32) {
 /// **批次 2.1**：它也**不碰文件树**。`paint` 只读 `AppState::tree`（主线程算好的
 /// 绘制镜像），一次 `read_dir` 都不发 —— 于是「重绘不读目录」与「重绘不读文件」
 /// 是同一条纪律的两个面。
-fn paint(hwnd: HWND, hdc: HDC) {
+fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
     if hdc.0.is_null() {
         return;
     }
     let (w, h) = client_size(hwnd);
+    // DPI 一帧只取一次：本帧的 chrome 几何、脏区域判定与 `draw_frame` 都必须用
+    // 同一个缩放值 —— 两次查询之间若跨过一次 `WM_DPICHANGED`，同一帧会算出
+    // 两套几何（那正是「刷新跟不上」的另一条入口）。
+    let scale = projectdocs_platform::dpi_scale(hwnd);
+    // **修复（最大化状态落后一帧）**：以系统为准刷新它，见 [`refresh_maximized`]。
+    // 必须在下面那次快照**之前** —— 这一帧画出来的最大化图标要读同一个值。
+    refresh_maximized(hwnd);
     // 先在锁内把要画的东西 clone 出来，再在锁外绘制 —— GDI 调用要几毫秒，
     // 绝不能握着锁做（窗口过程会在同一线程上重入）。
     let Some((
@@ -12565,7 +12671,7 @@ fn paint(hwnd: HWND, hdc: HDC) {
         rows,
         top_line,
         message,
-        dirty,
+        pending_dirty,
         prompt,
         caret_px,
         extra_caret_px,
@@ -12587,18 +12693,15 @@ fn paint(hwnd: HWND, hdc: HDC) {
         tab_drag,
     )) = with_cell(|c| {
         c.state.as_ref().map(|s| {
-            // 本帧的脏区域 = 上次请求的；画过一次就清空（下一次请求会重新写）。
-            let dirty = if s.pending.is_empty() {
-                s.last_painted
-            } else {
-                s.pending
-            };
+            // **注意**：这只是「主线程**请求过**重画哪几块」。
+            // 真正要画的区域还要并上 `BeginPaint` 给的失效矩形 ——
+            // 见下面的 `DirtyRegion::for_paint_rect` 与它文档里那条真 bug。
             (
                 s.status.clone(),
                 s.viewport.rows.clone(),
                 s.viewport.top_line,
                 s.message.clone(),
-                dirty,
+                s.pending,
                 // **P6**：正文区顶部那一条的优先级 ——
                 // 关窗面板 > 备份提示 > `Ctrl+G` 输入条。
                 //
@@ -12747,7 +12850,7 @@ fn paint(hwnd: HWND, hdc: HDC) {
         let layout = crate::tabbar::layout(
             &stub,
             (tab_right - tab_left).max(0),
-            projectdocs_platform::dpi_scale(hwnd),
+            scale,
             top,
         );
         view::TabStrip {
@@ -12792,7 +12895,6 @@ fn paint(hwnd: HWND, hdc: HDC) {
     let chrome_frame = if chrome_mode == crate::chrome_mode::ChromeMode::Classic {
         None
     } else {
-        let scale = projectdocs_platform::dpi_scale(hwnd);
         // 标签数决定要不要给溢出钮留位置。`tabbar::layout` 会告诉我们「放不下」，
         // 但那是**内容层**的判断，这里只需要「有没有溢出」这个布尔。
         let n_docs = tabs.as_ref().map(|t| t.titles.len()).unwrap_or(0);
@@ -12927,6 +13029,24 @@ fn paint(hwnd: HWND, hdc: HDC) {
             toolbar: toolbar_strip,
         })
     };
+    // ── ①.8 **修复（最大化后残留旧画面）**：本帧真正要画的区域 ─────────────
+    //
+    // `pending_dirty` 只是「主线程请求过哪几块」；`paint_rect` 是系统这一次
+    // **要求**我们画的那一块（`BeginPaint` 的 `ps.rcPaint`）。两者取并集，
+    // 于是「消息队列里排着一个更早的窄请求」不会把整窗失效区画成半屏。
+    //
+    // 场景（真窗口实测的因果）：`WM_SIZE` 末尾 `InvalidateRect(None)` 之后，
+    // 一条 `WM_MOUSEMOVE` 的 hover 把 `pending` 改成 `title_only` 并同步重绘；
+    // 旧实现只画标题行，而 `EndPaint` 把整窗失效区标记为已处理 —— 正文与
+    // 状态栏停在旧窗口尺寸上，直到下一次整窗失效才「闪一下」恢复。
+    let dirty = DirtyRegion::for_paint_rect(
+        pending_dirty,
+        chrome_frame.as_ref().map(|band| &band.rects),
+        w,
+        h,
+        view::scaled_status_bar_height(scale),
+        paint_rect,
+    );
     // 写回这一帧的几何（命中测试与 `invalidate` 读它）。
     if let Some(band) = &chrome_frame {
         with_cell(|c| {
@@ -12962,7 +13082,7 @@ fn paint(hwnd: HWND, hdc: HDC) {
                     // 命中测试需要这份「只有 close、没有 slots」的布局。
                     let close = crate::tabbar::single_close_rect(
                         &band.rects.tabs,
-                        projectdocs_platform::dpi_scale(hwnd),
+                        scale,
                     );
                     s.tabs_last_layout = crate::tabbar::TabLayout {
                         slots: Vec::new(),
@@ -13082,7 +13202,7 @@ fn paint(hwnd: HWND, hdc: HDC) {
     // 所以整个计时块被一个 env 判断包住，判断结果缓存在 `OnceLock` 里。
     let timing = scroll_debug();
     let t0 = timing.then(std::time::Instant::now);
-    let drawn = view::draw_frame(hdc, w, h, projectdocs_platform::dpi_scale(hwnd), &frame);
+    let drawn = view::draw_frame(hdc, w, h, scale, &frame);
     let elapsed_us = t0.map(|t| t.elapsed().as_micros() as u64).unwrap_or(0);
     let Ok(stats) = drawn else {
         return;
@@ -13197,8 +13317,10 @@ fn paint(hwnd: HWND, hdc: HDC) {
             _ => false,
         };
         if let Some(s) = c.state.as_mut() {
-            s.last_painted = frame.dirty;
             // 画完之后清空待画集合：下一次请求重画时会重新置位。
+            //
+            // 不再记「上一帧画过什么」：本帧画了什么由 `frame.dirty`（= 请求 ∪
+            // 系统失效区）决定，而下一帧若被系统要求重画，`ps.rcPaint` 会告诉我们。
             s.pending = DirtyRegion::none();
         }
         if first && c.first_stats.is_none() {
@@ -13593,6 +13715,45 @@ fn work_area_rect() -> Option<(i32, i32, i32, i32)> {
     ok.then(|| (r.right - r.left, r.bottom - r.top, r.left, r.top))
 }
 
+/// **修复（最大化 / 还原状态落后一帧）**：以系统为准刷新 `window_maximized`。
+///
+/// # 它修的是什么
+///
+/// 缓存本身是对的（`WM_NCHITTEST` 每移动一个像素就来一条，不能每次都
+/// `IsZoomed`）。但**写入点只有 `WM_SIZE`**，而字段文档与 `nchittest` 的
+/// 注释都写着「缓存由 `paint` / `WM_SIZE` 刷新」—— `paint` 从来没写过。
+///
+/// 于是有一条真实的落后路径：
+///
+/// ```text
+/// 窗口已经最大化（IsZoomed = true）
+///   → 但这次状态变化没有伴随 WM_SIZE（尺寸恰好没变 / 由 SetWindowPos 只改
+///     状态位 / 系统在两次 WM_SIZE 之间派发了 WM_PAINT）
+///   → paint 读到 false → 标题行画「最大化」图标（而窗口已经是最大化）
+///   → WM_NCHITTEST 也按 false 判「有四条可缩放边」
+/// ```
+///
+/// 用户看到的就是「最大化之后图标 / 边缘命中还是旧状态，下一次重绘才对」。
+///
+/// # 为什么放在 `paint` 开头
+///
+/// `paint` 是**每帧必到**的唯一位置，而且它画出来的东西（最大化图标）与它
+/// 写回来的缓存必须是同一时刻的事实。一次 `IsZoomed` 是几十纳秒，相对一帧
+/// 的几毫秒可以忽略。
+///
+/// 返回值给 `WM_SIZE` 用：那一处本来就要用这个布尔判「客户区 == 窗口」的
+/// 自愈分支，直接复用同一次查询，不重复调系统。
+fn refresh_maximized(hwnd: HWND) -> bool {
+    // SAFETY: hwnd 有效（本线程的窗口）；IsZoomed 对无效句柄返回 FALSE。
+    let maximized = unsafe { IsZoomed(hwnd).as_bool() };
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.window_maximized = maximized;
+        }
+    });
+    maximized
+}
+
 /// **阶段六批次 1（FR-8.1 / 8.2）**：`WM_NCHITTEST` —— 这一点算什么部件。
 ///
 /// # 它决定四件事
@@ -13758,9 +13919,15 @@ fn invalidate_later(hwnd: HWND, dirty: DirtyRegion) {
 /// [`invalidate`] / [`invalidate_later`] 的共同实现。
 fn invalidate_with(hwnd: HWND, dirty: DirtyRegion, sync: bool) {
     // 先记进全局状态：`WM_PAINT` 会读它决定画哪几块。
+    //
+    // **合并**而不是覆盖：同一个消息间隙里可能连续发生两处状态变化
+    // （例如「状态栏文字变了」之后紧跟着「正文区顶部弹出了面板」），
+    // 只保留最后一个会把前一块脏区域从账本上抹掉。`paint` 还有
+    // `ps.rcPaint` 兜底（见 `DirtyRegion::for_paint_rect`），但账本本身
+    // 也该是并集 —— 否则 `pending` 不再等于「这一批里请求过什么」。
     with_cell(|c| {
         if let Some(s) = c.state.as_mut() {
-            s.pending = dirty;
+            s.pending.merge(dirty);
         }
     });
     let (w, h) = client_size(hwnd);
@@ -17647,6 +17814,127 @@ mod tests {
             maximized_client_rect(work, (100, 100, 3940, 2164)),
             (100, 100, 3940, 2164)
         );
+    }
+
+    // ══════════════════════════════════════════════════════════════════
+    // 修复（状态变了、画面跟不上）：最大化状态 / 尺寸变化后的内容
+    // ══════════════════════════════════════════════════════════════════
+
+    /// **造红方式**：让 `refresh_maximized` 只读缓存、不调 `IsZoomed`。
+    ///
+    /// 那正是修复前的状态：`window_maximized` 只由 `WM_SIZE` 写。而字段文档与
+    /// `nchittest` 的注释都写着「缓存由 `paint` / `WM_SIZE` 刷新」—— `paint`
+    /// 从没写过。于是「窗口已经是最大化、但没有伴随 `WM_SIZE`」的那一帧会画出
+    /// 旧状态的最大化图标，`WM_NCHITTEST` 也会按旧状态返回四条可缩放边。
+    ///
+    /// 无效句柄上的 `IsZoomed` 返回 `FALSE`（与 `InvalidateRect` / `UpdateWindow`
+    /// 那几条测试同一个做法），所以这里能断言「缓存被系统值覆盖」。
+    #[test]
+    fn the_maximized_cache_follows_the_system_every_frame() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "maximized-cache",
+            ".txt",
+            b"alpha\nbeta\n",
+        );
+        let _run = run_with_one_document(&file);
+        // 装一个「缓存说已最大化」的假状态。
+        with_cell(|c| {
+            if let Some(s) = c.state.as_mut() {
+                s.window_maximized = true;
+            }
+        });
+        let hwnd = HWND(std::ptr::null_mut());
+        let from_system = refresh_maximized(hwnd);
+        assert!(!from_system, "无效句柄上的 IsZoomed 必须是 FALSE");
+        let cached = with_cell(|c| c.state.as_ref().is_some_and(|s| s.window_maximized));
+        assert!(
+            !cached,
+            "paint 每帧都要把系统值回写缓存（只读缓存 = 修复前那个 bug）"
+        );
+        drop(gate);
+    }
+
+    /// `WM_SIZE` 必须给主线程留一个「重算内容」的信号。
+    ///
+    /// **造红方式**：把 `WM_SIZE` 末尾的 `SIZE_PENDING.store(true, …)` 删掉。
+    /// 那样侧栏 / 预览 / 浮层的「一屏几行」永远不会在尺寸变化后重算，用户看到
+    /// 的是「最大化后侧栏底部一条空白 / 预览少几行」，直到下一次滚动或按键。
+    #[test]
+    fn wm_size_tells_the_main_thread_to_recompute_the_panels() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "resize-signal",
+            ".txt",
+            b"alpha\n",
+        );
+        let _run = run_with_one_document(&file);
+        // 清掉进入本测试之前可能残留的信号（全局原子，与 `CELL` 同一条纪律）。
+        let _ = take_size_pending();
+        // 800×600 客户区（低字宽、高字高）—— 走的是与真窗口同一条解码路径。
+        let lparam = LPARAM(((600u32) << 16 | 800u32) as isize);
+        // SAFETY: `wnd_proc` 对无效句柄上的系统调用一律 `let _ =`（与 1.1
+        // 那几条测试同一个做法）；本测试只断言它置的标志。
+        let _ = unsafe { wnd_proc(HWND(std::ptr::null_mut()), WM_SIZE, WPARAM(0), lparam) };
+        assert!(
+            take_size_pending(),
+            "WM_SIZE 之后主线程必须知道「内容是旧尺寸算的」"
+        );
+        assert!(!take_size_pending(), "标志只能被消费一次");
+        drop(gate);
+    }
+
+    /// **造红方式**：删掉 `refresh_after_resize` 里的 `refresh_outline(run)`。
+    ///
+    /// 断言的是「主线程消费信号之后，真的按当前尺寸重建了可见面板的镜像」：
+    /// 先把镜像清掉、把滚动位置推到末尾之外，再调一次；镜像必须回来。
+    #[test]
+    fn a_resize_rebuilds_the_visible_panel_mirrors() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "resize-refresh",
+            ".md",
+            b"# A\n\nbody a\n## A1\n\nbody a1\n",
+        );
+        let mut run = run_for_sidebar_tests(&file);
+        run.outline = Some(OutlineState::new(file.path().to_path_buf(), {
+            let read = crate::outline::read_file(file.path()).expect("读得到");
+            crate::outline::Tree::from_bytes(&read.bytes, read.truncated)
+        }));
+        let hwnd = HWND(std::ptr::null_mut());
+        refresh_outline(&mut run);
+        assert!(
+            with_cell(|c| c
+                .state
+                .as_ref()
+                .and_then(|s| s.outline.as_ref())
+                .is_some()),
+            "前置：镜像先有内容"
+        );
+        // 模拟「尺寸变了，但镜像还是旧尺寸算的」：清镜像 + 越界的滚动位置。
+        with_cell(|c| {
+            if let Some(s) = c.state.as_mut() {
+                s.outline = None;
+            }
+        });
+        run.outline.as_mut().unwrap().scroll = 10_000;
+        refresh_after_resize(hwnd, &mut run);
+        assert!(
+            with_cell(|c| c
+                .state
+                .as_ref()
+                .and_then(|s| s.outline.as_ref())
+                .is_some()),
+            "尺寸变化后必须重建大纲镜像（否则侧栏停在旧高度）"
+        );
+        assert!(
+            run.outline.as_ref().unwrap().scroll < 10_000,
+            "重算时必须夹紧越界的滚动位置 —— 这条同时证明 refresh_outline 真的跑了"
+        );
+        drop(gate);
     }
 }
 

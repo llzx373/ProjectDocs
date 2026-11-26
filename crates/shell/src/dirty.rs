@@ -184,6 +184,123 @@ impl DirtyRegion {
             && !self.whole_window
     }
 
+    /// **修复（最大化 / 拉伸后残留旧画面）**：一帧**实际**要重画的区域。
+    ///
+    /// # 为什么不能只信 `pending`
+    ///
+    /// `pending` 是「我们**请求过**重画哪几块」，而 `BeginPaint` 给出的失效矩形
+    /// 才是「系统**要求**我们画哪几块」。同步重绘时两者相同，但排进消息队列的
+    /// `WM_PAINT` 可能比 `pending` **更大** —— 这就是那条真 bug：
+    ///
+    /// ```text
+    /// WM_SIZE   → pending = whole，InvalidateRect(None)      （系统失效区 = 整窗）
+    /// WM_MOUSEMOVE → pending = title_only，invalidate() 同步画
+    /// WM_PAINT  → 旧实现只画标题行；BeginPaint 却把**整窗**失效区标记为已处理
+    ///           → 正文 / 状态栏 / 菜单栏保留旧窗口尺寸的像素，直到下一次整窗失效
+    /// ```
+    ///
+    /// 用户看到的就是「最大化时保留原先的状态，闪一下才消失」。所以本函数把
+    /// `paint_rect` 覆盖到的带**并进** `pending`：只会多画，绝不会少画
+    /// （多的部分会被 `BeginPaint` 的裁剪区挡住，不产生像素）。
+    ///
+    /// # 为什么整窗要退化成 `whole_window`
+    ///
+    /// `draw_frame` 在 `whole_window` 时会先铺一层整窗背景再各画各的带；
+    /// 只置五个布尔虽然也能画全，但「整窗」这个事实在 `strip_count` /
+    /// 统计 / 单测里应当只有一个表示。
+    pub fn for_paint_rect(
+        pending: Self,
+        chrome: Option<&crate::chrome::ChromeRects>,
+        client_w: i32,
+        client_h: i32,
+        status_h: i32,
+        paint_rect: crate::chrome::Rect,
+    ) -> Self {
+        use crate::chrome::Rect;
+        if paint_rect.is_empty() {
+            // 没有失效区：保留调用方请求过的那一份（理论上它也该是空的）。
+            return pending;
+        }
+        let client = Rect {
+            left: 0,
+            top: 0,
+            right: client_w.max(1),
+            bottom: client_h.max(1),
+        };
+        // 注意参数顺序：要问的是「失效矩形盖住了整个客户区」，
+        // 不是「失效矩形落在客户区里」（后者恒真，会把每一帧都变成整窗）。
+        if contains(paint_rect, client) {
+            return Self::whole();
+        }
+        // classic（`chrome == None` 或 `chrome_h == 0`）没有三条 chrome 带，
+        // 正文 / 状态栏退化成「整窗减状态栏」—— 与 `draw_frame` 同一口径。
+        let fallback_status = Rect {
+            left: 0,
+            top: (client.bottom - status_h).max(0),
+            right: client.right,
+            bottom: client.bottom,
+        };
+        let fallback_body = Rect {
+            left: 0,
+            top: 0,
+            right: client.right,
+            bottom: fallback_status.top,
+        };
+        let (title, menu, toolbar, body, status) = match chrome {
+            Some(c) if !c.is_classic() => (
+                c.title,
+                c.menu,
+                c.toolbar,
+                if c.body.is_empty() {
+                    fallback_body
+                } else {
+                    c.body
+                },
+                if c.status.is_empty() {
+                    fallback_status
+                } else {
+                    c.status
+                },
+            ),
+            _ => (
+                Rect::default(),
+                Rect::default(),
+                Rect::default(),
+                fallback_body,
+                fallback_status,
+            ),
+        };
+        let mut dirty = pending;
+        let mut hit = false;
+        if overlaps(paint_rect, title) {
+            dirty.chrome_title = true;
+            hit = true;
+        }
+        if overlaps(paint_rect, menu) {
+            dirty.chrome_menu = true;
+            hit = true;
+        }
+        if overlaps(paint_rect, toolbar) {
+            dirty.chrome_toolbar = true;
+            hit = true;
+        }
+        if overlaps(paint_rect, body) {
+            dirty.body = true;
+            hit = true;
+        }
+        if overlaps(paint_rect, status) {
+            dirty.status_bar = true;
+            hit = true;
+        }
+        // 五条带按 `chrome::layout` 的不变量铺满客户区，所以「一处都不沾」在
+        // 几何上不可能。真发生了（几何被改坏 / 极小窗口的夹紧）也**不能赌**：
+        // 整窗重画是唯一不会留下旧像素的答案。
+        if !hit {
+            dirty.whole_window = true;
+        }
+        dirty
+    }
+
     /// 把 `other` 并进来（同一帧内多个动作叠加时用）。
     pub fn merge(&mut self, other: DirtyRegion) {
         self.chrome_title |= other.chrome_title;
@@ -289,6 +406,24 @@ impl DirtyRegion {
         }
         (out, n)
     }
+}
+
+/// `outer` 是否把 `inner` 整个包住（用来判「这次失效区就是整窗」）。
+fn contains(outer: crate::chrome::Rect, inner: crate::chrome::Rect) -> bool {
+    outer.left <= inner.left
+        && outer.top <= inner.top
+        && outer.right >= inner.right
+        && outer.bottom >= inner.bottom
+}
+
+/// 两个矩形是否相交（半开区间，空矩形不沾任何东西）。
+fn overlaps(a: crate::chrome::Rect, b: crate::chrome::Rect) -> bool {
+    !a.is_empty()
+        && !b.is_empty()
+        && a.left < b.right
+        && b.left < a.right
+        && a.top < b.bottom
+        && b.top < a.bottom
 }
 
 #[cfg(test)]
@@ -436,6 +571,154 @@ mod tests {
                 right: 800,
                 bottom: 532
             }
+        );
+    }
+
+    // ══════════════════════════════════════════════════════════════════
+    // 修复（最大化后残留旧画面）：`for_paint_rect`
+    // ══════════════════════════════════════════════════════════════════
+
+    /// 一个「整窗」的失效矩形（`BeginPaint` 在 `InvalidateRect(None)` 之后给的）。
+    fn whole_rect(w: i32, h: i32) -> Rect {
+        Rect {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        }
+    }
+
+    /// **本修复的核心断言（造红方式：把实现换回「只用 pending」）**。
+    ///
+    /// `pending` 只有标题行脏，而系统给的失效区是整窗 —— 场景就是
+    /// 「`WM_SIZE` 刚 `InvalidateRect(None)`，一条 `WM_MOUSEMOVE` 把 pending
+    /// 改成 `title_only` 并同步重绘」。旧实现只画标题行，`EndPaint` 却把整窗
+    /// 失效区标记为已处理 → 其余四条带永远是旧窗口的像素。
+    #[test]
+    fn a_narrow_pending_never_shrinks_a_whole_window_paint_rect() {
+        let d = DirtyRegion::for_paint_rect(
+            DirtyRegion::title_only(),
+            Some(&rects()),
+            1024,
+            640,
+            34,
+            whole_rect(1024, 640),
+        );
+        assert_eq!(d, DirtyRegion::whole(), "整窗失效必须整窗重画");
+    }
+
+    /// 整窗失效时，哪怕 `pending` 是空/窄的，也要铺满整窗背景。
+    #[test]
+    fn a_whole_client_paint_rect_is_whole_window() {
+        let d = DirtyRegion::for_paint_rect(
+            DirtyRegion::none(),
+            Some(&rects()),
+            1024,
+            640,
+            34,
+            whole_rect(1024, 640),
+        );
+        assert!(d.whole_window);
+        assert_eq!(d.strip_count(), 5);
+    }
+
+    /// 只失效标题行那一条时，不该顺手重画正文/状态栏（R5 的「只重绘脏矩形」）。
+    #[test]
+    fn a_title_band_paint_rect_repaints_only_the_title() {
+        let d = DirtyRegion::for_paint_rect(
+            DirtyRegion::none(),
+            Some(&rects()),
+            1024,
+            640,
+            34,
+            rects().title,
+        );
+        assert!(d.chrome_title);
+        assert!(!d.chrome_menu && !d.chrome_toolbar);
+        assert!(!d.body && !d.status_bar);
+        assert_eq!(d.strip_count(), 1);
+    }
+
+    /// 正文区的失效矩形只该重画正文那一条（滚动帧的常规情形）。
+    #[test]
+    fn a_body_paint_rect_repaints_only_the_body() {
+        let d = DirtyRegion::for_paint_rect(
+            DirtyRegion::none(),
+            Some(&rects()),
+            1024,
+            640,
+            34,
+            rects().body,
+        );
+        assert!(d.body);
+        assert!(!d.chrome_title && !d.chrome_menu && !d.chrome_toolbar);
+        assert!(!d.status_bar);
+    }
+
+    /// `pending` 比失效区**宽**时不能被缩窄（宁可多画，不能少画）。
+    #[test]
+    fn a_wide_pending_is_never_narrowed() {
+        let d = DirtyRegion::for_paint_rect(
+            DirtyRegion::whole(),
+            Some(&rects()),
+            1024,
+            640,
+            34,
+            rects().status,
+        );
+        assert_eq!(d, DirtyRegion::whole());
+    }
+
+    /// classic：没有 chrome 三带，正文 = 整窗减状态栏、状态栏 = 贴底那一条。
+    #[test]
+    fn classic_paint_rects_map_to_body_and_status() {
+        let classic = crate::chrome::ChromeRects::default();
+        let status = DirtyRegion::for_paint_rect(
+            DirtyRegion::none(),
+            Some(&classic),
+            800,
+            600,
+            68,
+            Rect {
+                left: 0,
+                top: 532,
+                right: 800,
+                bottom: 600,
+            },
+        );
+        assert!(status.status_bar);
+        assert!(!status.body, "状态栏那一条不该把正文也拖进来");
+        let body = DirtyRegion::for_paint_rect(
+            DirtyRegion::none(),
+            Some(&classic),
+            800,
+            600,
+            68,
+            Rect {
+                left: 0,
+                top: 10,
+                right: 800,
+                bottom: 100,
+            },
+        );
+        assert!(body.body);
+        assert!(!body.status_bar);
+    }
+
+    /// 五条带必须铺满客户区 —— 否则「按失效矩形推带」会留下覆盖不到的缝。
+    /// 这条不变量是 `for_paint_rect` 的兜底分支存在的前提，而兜底本身不该被走到。
+    #[test]
+    fn the_five_bands_tile_the_whole_client() {
+        let r = rects();
+        assert_eq!(r.title.top, 0);
+        assert_eq!(r.menu.top, r.title.bottom);
+        assert_eq!(r.toolbar.top, r.menu.bottom);
+        assert_eq!(r.body.top, r.toolbar.bottom);
+        assert_eq!(r.status.top, r.body.bottom);
+        assert_eq!(r.status.bottom, 640);
+        assert_eq!(
+            r.title.height() + r.menu.height() + r.toolbar.height() + r.body.height(),
+            640 - 34
         );
     }
 }
