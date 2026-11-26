@@ -5679,6 +5679,8 @@ pub fn run_window(
     let t1_us = trace.us_at(TRACE_FIRST_FRAME_COMMITTED).unwrap_or(0);
     finalize_t1(hwnd, &opened, t1_us);
 
+
+
     // ── P4b：建编辑器 ────────────────────────────────────────────────
     //
     // 光标落在**命令行指定的位置**（`文件:行:列` / `--goto-line`）—— 也就是
@@ -7444,7 +7446,70 @@ unsafe extern "system" fn wnd_proc(
             // 必须在 `DefWindowProcW` **之后**：它会改客户区尺寸，而
             // `refresh_tabs` 要读新的客户区宽度算布局。放在前面就会按旧宽度
             // 算出「标签只铺到旧窗口的右边」。
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            let result = unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            // **阶段六批次 1c**：「客户区 == 窗口」这条不变量的自愈。
+            //
+            // # 它防的是什么
+            //
+            // `modern` 下 `WM_NCCALCSIZE` 返回 0 = 客户区覆盖整窗，于是**未最大化**时
+            // 客户区尺寸必须与窗口尺寸逐像素相等。而 `WM_NCCALCSIZE` 只在
+            // 「窗口矩形变了」时由系统派发 —— `SetWindowPos` **不带宽高重算标志**、
+            // 或第三方用 `MoveWindow` 改尺寸时，它可能一次都不来，客户区就停在旧值。
+            //
+            // 实测（真窗口，200% DPI）：最大化后 `SetWindowPos(1200×800)` →
+            // `window=1200x800` 但 `client=3840x2064` —— 一屏内容画进一个 1200×800
+            // 的窗口，用户看到的就是「排版全乱」。那正是本批次要修的第二个症状。
+            //
+            // 修法不是「猜现在该多大」，而是**让系统重算一次**：补一条
+            // `SWP_FRAMECHANGED`，系统就会再问一次 `WM_NCCALCSIZE`（我们的配方
+            // 在那里保证答案正确）。
+            //
+            // # 为什么不会递归
+            //
+            // 重算之后客户区就等于窗口尺寸了，下面这次判断不再成立。
+            // 最大化时客户区**应当**小于窗口（工作区 vs 屏幕），所以那条分支跳过。
+            //
+            // # 为什么只看 `modern`
+            //
+            // classic 下 `WM_NCCALCSIZE` 交回系统，窗口有真的 NC 区，
+            // 「客户区 == 窗口」本来就不成立。
+            if chrome_mode_from_u8(CHROME_MODE.load(std::sync::atomic::Ordering::Relaxed))
+                == crate::chrome_mode::ChromeMode::Modern
+            {
+                let (cw, ch) = client_size(hwnd);
+                let mut wr = RECT::default();
+                // SAFETY: hwnd 有效；wr 是栈上结构。
+                let got_window = unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut wr)
+                }
+                .is_ok();
+                if got_window {
+                    let (ww, wh) = (wr.right - wr.left, wr.bottom - wr.top);
+                    // ① 客户区比窗口还大 —— 任何模式下都不可能（外部改过窗口尺寸
+                    //    却没走 `WM_NCCALCSIZE`）。
+                    // ② 未最大化时客户区必须**等于**窗口（`modern` 的配方）。
+                    let stale = cw > ww || ch > wh || (!maximized && (cw != ww || ch != wh));
+                    if stale {
+                        // SAFETY: 只请求重算 NC 区，不动位置与尺寸。
+                        unsafe {
+                            let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
+                                hwnd,
+                                None,
+                                0,
+                                0,
+                                0,
+                                0,
+                                windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE
+                                    | windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
+                                    | windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER
+                                    | windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE
+                                    | windows::Win32::UI::WindowsAndMessaging::SWP_FRAMECHANGED,
+                            );
+                        }
+                    }
+                }
+            }
+            result
         }
         WM_CLOSE => {
             // **P6**：关窗不再是「直接退出」。决策在这里**只投邮箱**，真正的判断与
@@ -11815,15 +11880,36 @@ pub fn apply_scroll(hwnd: HWND, run: &mut WindowRun, request: crate::scroll::Scr
 /// | `classic` | 交回 `DefWindowProcW` | 系统标题栏要它自己的 NC 区 |
 /// | `modern` + `wParam == FALSE` | 交回 `DefWindowProcW` | 这条消息的 `FALSE` 形式是「告诉我默认值」，不该动 |
 /// | `modern` + `wParam == TRUE` + 未最大化 | `LRESULT(0)` | **0 = 客户区覆盖整个窗口**（自绘标题栏的前提） |
-/// | `modern` + `wParam == TRUE` + 最大化 | `LRESULT(0)`，但先内缩 | 最大化时窗口会溢出到屏幕边框之外，必须收回工作区 |
+/// | `modern` + `wParam == TRUE` + 最大化 | `LRESULT(0)`，但先把 `rgrc[0]` 改成工作区 | 最大化后窗口矩形比工作区大一圈，客户区必须收回工作区 |
 ///
-/// # 最大化为什么不能用 `SM_CXSIZEFRAME`
+/// # 最大化时为什么**直接**把客户区设成工作区（批次 1c 修正）
+///
+/// 批次 1b 的写法是「按 `(窗口 − 工作区) / 2` 现算内缩」，其中窗口矩形取
+/// `GetWindowRect`。**这条是错的**：`WM_NCCALCSIZE` 在窗口被真正改尺寸**之前**
+/// 到达，那时 `GetWindowRect` 还是**旧**窗口矩形。真实的实测（200% DPI，从
+/// 1600×1000 最大化到 3840×2064 工作区）：
+///
+/// ```text
+/// debug_nccalc: win=1600x1000@(60,40) work=3840x2064@(0,0) d=(-1120,-532)
+///               rgrc0_before=(-12,-12,3852,2172)
+/// ```
+///
+/// 内缩量算成负数 → 客户区被推到窗口左上角之外（客户区原点在窗口坐标
+/// `(-1108, -520)`）→ 屏幕上只剩客户区**右下那一块**：
+///
+/// ```text
+/// 最大化后的真实截图：左上 2720×1531 一块底色 + 一条蓝色状态栏，其余全黑
+/// ```
+///
+/// 正确的答案与窗口矩形**无关**：最大化时客户区就是工作区（screen 坐标）。
+/// 窗口矩形比工作区多出来那一圈是 resize 边框，它铺到屏幕外或被任务栏盖住，
+/// 用户看不见 —— 这正是系统自己处理最大化窗口的方式。
+///
+/// # 为什么也不能用 `SM_CXSIZEFRAME`
 ///
 /// 阶段六批次 0 实测：`SM_CXSIZEFRAME`(5) 与 `SM_CXPADDEDBORDER`(8) 在 96 与 192 DPI 下
 /// **取值相同**（它们不随 DPI 变），而最大化时窗口溢出的那一圈随 DPI 变。
 /// 用常量会得到 `client ≠ work_area`（实测差 94 px 高）。
-///
-/// 可靠做法是**现算**：`(窗口宽 − 工作区宽) / 2` 就是每边该收多少。
 fn nccalc(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     // # 为什么读 atomic 而不是 `AppState`
     //
@@ -11841,20 +11927,61 @@ fn nccalc(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
         if IsZoomed(hwnd).as_bool() {
             let p = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
-            if let Some((work_w, work_h, work_l, work_t)) = work_area_rect() {
-                let mut wr = RECT::default();
-                let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut wr);
-                let dx = ((wr.right - wr.left) - work_w) / 2;
-                let dy = ((wr.bottom - wr.top) - work_h) / 2;
-                p.rgrc[0].left = work_l + dx;
-                p.rgrc[0].top = work_t + dy;
-                p.rgrc[0].right = work_l + dx + work_w;
-                p.rgrc[0].bottom = work_t + dy + work_h;
+            if let Some(work) = work_area_rect() {
+                // `work_area_rect` 给的是 `(宽, 高, 左, 上)`；本函数与判据统一用
+                // `(左, 上, 右, 下)` —— 一处换算，换在紧邻调用的地方。
+                let (work_w, work_h, work_l, work_t) = work;
+                let work_rect = (work_l, work_t, work_l + work_w, work_t + work_h);
+                // `rgrc[0]` 是系统**提议**的窗口矩形（screen 坐标）。
+                let proposed = (
+                    p.rgrc[0].left,
+                    p.rgrc[0].top,
+                    p.rgrc[0].right,
+                    p.rgrc[0].bottom,
+                );
+                let (left, top, right, bottom) = maximized_client_rect(work_rect, proposed);
+                p.rgrc[0].left = left;
+                p.rgrc[0].top = top;
+                p.rgrc[0].right = right;
+                p.rgrc[0].bottom = bottom;
             }
         }
     }
-    // 0 = 系统不再做任何 NC 计算 → 客户区 = 整个窗口。
+    // 0 = 系统不再做任何 NC 计算 → 客户区 = 我们刚写进 `rgrc[0]` 的那个矩形。
     LRESULT(0)
+}
+
+/// 最大化时客户区该落在哪里 —— 输入输出统一是 `(left, top, right, bottom)`（screen 坐标）。
+///
+/// # 判据：提议矩形**真的盖住了工作区**才算最大化
+///
+/// `IsZoomed` 与窗口矩形可能互相矛盾 —— 实测（真窗口）：对一个最大化的窗口调
+/// `SetWindowPos(1200×800)`，`IsZoomed` 仍然返回真，而窗口已经是 1200×800。
+/// 若那时仍把客户区设成工作区（3840×2064），就是「一屏内容画进一个 1200×800
+/// 的窗口」—— 用户看到的排版全乱。
+///
+/// 所以这里加一道**几何判据**：提议矩形（screen 坐标，系统准备给窗口的那个）
+/// 必须覆盖整个工作区，才把客户区收进工作区；否则客户区 = 整窗（返回提议矩形）。
+/// 最大化时系统给的提议矩形 = 屏幕 + 每边一圈边框，必然覆盖工作区；
+/// 而上面那个坏状态的提议矩形是 1200×800，覆盖不了 → 判为非最大化 → 自愈。
+///
+/// 单测 `the_maximized_client_is_the_work_area_not_a_centered_inset` 用三个
+/// **都盖住工作区**但大小各不相同的提议矩形喂它，断言答案恒等于工作区 ——
+/// 造红方式是把实现换回 `(窗口 − 工作区) / 2` 的居中算法，那个算法会给出三个
+/// 不同（且错）的答案。
+fn maximized_client_rect(
+    work: (i32, i32, i32, i32),
+    proposed: (i32, i32, i32, i32),
+) -> (i32, i32, i32, i32) {
+    let (work_l, work_t, work_r, work_b) = work;
+    let (px, py, pw, ph) = proposed;
+    let covers_work_area = pw >= work_r && ph >= work_b && px <= work_l && py <= work_t;
+    if covers_work_area {
+        (work_l, work_t, work_r, work_b)
+    } else {
+        // 不是真的最大化：客户区 = 整窗（与 `LRESULT(0)` 的语义一致）。
+        (px, py, pw, ph)
+    }
 }
 
 /// 显示器工作区：`(宽, 高, 左, 上)`。取不到时 `None`（那时不内缩，交回系统的默认 NC）。
@@ -11964,9 +12091,29 @@ fn nchittest(hwnd: HWND, lparam: LPARAM) -> LRESULT {
         let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
     }
     let rects = with_cell(|c| c.state.as_ref().map(|s| s.chrome)).unwrap_or_default();
-    match crate::chrome::hit(&rects, pt.x, pt.y) {
-        // **标题行空白 → 拖动窗口**（这一条是 Aero Snap 的来源）。
-        crate::chrome::Hit::TitleBlank => LRESULT(HTCAPTION as isize),
+    let hit = crate::chrome::hit(&rects, pt.x, pt.y);
+    // **批次 1c**：标签区里**有没有真的标签**？
+    //
+    // 只有 `Hit::Tabs` 需要它（其余命中与标签无关）。读的是「上一帧真的画出去」
+    // 那份布局（`AppState::tabs_last_layout`）—— 与点击命中用的是**同一个值**，
+    // 于是「拖动区」与「可点区」不可能各说各话。
+    //
+    // 单文档时那份布局是空的（`bar == None` → `Hit::None`），于是整条标题行
+    // 都是拖动区 —— 这正是批次 1b 拖不动窗口的原因，见 `chrome::drags_window`。
+    let on_tab = matches!(hit, crate::chrome::Hit::Tabs)
+        && with_cell(|c| {
+            c.state.as_ref().is_some_and(|s| {
+                matches!(
+                    crate::tabbar::hit_test(&s.tabs_last_layout, pt.x, pt.y),
+                    crate::tabbar::Hit::Tab(_)
+                )
+            })
+        });
+    if crate::chrome::drags_window(hit, on_tab) {
+        // **标题行空白 → 拖动窗口**（这一条是 Aero Snap 与双击最大化的来源）。
+        return LRESULT(HTCAPTION as isize);
+    }
+    match hit {
         // 其余 chrome 元素（窗口控件 / 标签 / 溢出钮 / 菜单 / 工具栏 / 路径条）
         // 都是**客户区**里的控件：返回 `HTCLIENT`，让 `WM_LBUTTONDOWN` 正常到来。
         crate::chrome::Hit::WindowButton(_)
@@ -11976,6 +12123,9 @@ fn nchittest(hwnd: HWND, lparam: LPARAM) -> LRESULT {
         | crate::chrome::Hit::Toolbar
         | crate::chrome::Hit::PathChip
         | crate::chrome::Hit::ChromeBlank
+        // `TitleBlank` 走不到这里（上面 `drags_window` 已经返回了）；留着是为了
+        // 让这个 `match` 在类型上仍然穷举 —— 半年后谁改了判据，编译器会提醒他。
+        | crate::chrome::Hit::TitleBlank
         | crate::chrome::Hit::None => LRESULT(HTCLIENT as isize),
     }
 }
@@ -15630,6 +15780,78 @@ mod tests {
         post_all(&[click, click, click]);
         let got = drain_all();
         assert_eq!(got.len(), 3, "单击不许合并，实际 {got:?}");
+    }
+
+    // ══════════════════════════════════════════════════════════════════
+    // 阶段六批次 1c：最大化时的客户区几何（`WM_NCCALCSIZE`）
+    // ══════════════════════════════════════════════════════════════════
+
+    /// **批次 1c 的真 bug**：最大化后只有左上角一块有内容，其余全黑。
+    ///
+    /// # 造红方式
+    ///
+    /// 把 `maximized_client_rect` 换回批次 1b 的「居中内缩」算法：
+    ///
+    /// ```ignore
+    /// let dx = (proposed.2 - work.0) / 2;
+    /// let dy = (proposed.3 - work.1) / 2;
+    /// (work.2 + dx, work.3 + dy, work.2 + dx + work.0, work.3 + dy + work.1)
+    /// ```
+    ///
+    /// 三种窗口矩形会给出三个**不同**的答案，其中两个把客户区推到窗口之外 ——
+    /// 本测试立刻红。真窗口截图（200% DPI，1600×1000 → 工作区 3840×2064）当时是
+    /// 「左上 2720×1531 一块底色 + 一条蓝色状态栏，其余全黑」。
+    #[test]
+    fn the_maximized_client_is_the_work_area_not_a_centered_inset() {
+        let work = (0, 0, 3840, 2064);
+        // 三个**都盖住工作区**、但大小各不相同的提议矩形：
+        // ① 真实的最大化窗口矩形（屏幕 + 每边 12 px 边框）
+        // ② 恰好等于屏幕（比工作区高出一个任务栏）
+        // ③ 更夸张的一圈边框
+        //
+        // 旧的「(窗口 − 工作区) / 2 居中」算法在这三种输入下给出
+        // (12,60,…) / (0,48,…) / (80,118,…) 三个**不同**的答案，全都不是工作区 ——
+        // 本测试会逐个红。这正是批次 1b 在真窗口上暴露的 bug。
+        for proposed in [
+            (-12, -12, 3852, 2172),
+            (0, 0, 3840, 2160),
+            (-80, -118, 3920, 2182),
+        ] {
+            assert_eq!(
+                maximized_client_rect(work, proposed),
+                (0, 0, 3840, 2064),
+                "proposed={proposed:?}：客户区必须等于工作区（与窗口矩形无关）"
+            );
+        }
+        // 有任务栏偏移的工作区：客户区要跟着它，而不是跟着屏幕原点。
+        assert_eq!(
+            maximized_client_rect((0, 40, 1920, 1080), (-8, -8, 1928, 1088)),
+            (0, 40, 1920, 1080),
+            "工作区不在原点时（顶边任务栏）客户区必须落在工作区里"
+        );
+    }
+
+    /// `IsZoomed` 与窗口矩形**互相矛盾**时（实测：最大化后被人 `SetWindowPos`
+    /// 改成 1200×800），不许把客户区设成工作区 —— 那会让一屏内容画进一个小窗口。
+    #[test]
+    fn a_zoomed_window_that_is_smaller_than_the_work_area_is_not_treated_as_maximized() {
+        let work = (0, 0, 3840, 2064);
+        // 提议矩形 1200×800：盖不住工作区 → 客户区 = 整窗（自愈）。
+        assert_eq!(
+            maximized_client_rect(work, (100, 80, 1300, 880)),
+            (100, 80, 1300, 880),
+            "盖不住工作区时客户区必须等于窗口（否则排版会按 3840×2064 算）"
+        );
+        // 单方向也够：只盖住宽、不够高 → 仍不算最大化。
+        assert_eq!(
+            maximized_client_rect(work, (0, 0, 3840, 1200)),
+            (0, 0, 3840, 1200)
+        );
+        // 位置错开（尺寸够但没盖住工作区第一列/第一行）也算「盖不住」。
+        assert_eq!(
+            maximized_client_rect(work, (100, 100, 3940, 2164)),
+            (100, 100, 3940, 2164)
+        );
     }
 }
 

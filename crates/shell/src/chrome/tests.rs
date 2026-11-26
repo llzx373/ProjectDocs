@@ -284,3 +284,82 @@ fn classic_mode_never_hits_any_chrome_control() {
         }
     }
 }
+
+// ══════════════════════════════════════════════════════════════════════
+// 「这一点能不能拖动窗口」（`WM_NCHITTEST` → `HTCAPTION`）
+// ══════════════════════════════════════════════════════════════════════
+
+/// **批次 1c 的真 bug**：整条标题行都拖不动窗口。
+///
+/// # 造红方式
+///
+/// 把 [`drags_window`] 的 `Hit::Tabs` 那一支改回 `false`（批次 1b 的行为），
+/// 本测试立刻红。当时的真窗口探针打出来的正是这个：
+///
+/// ```text
+/// y=20…58（整条标题行）：x=10 → HTCAPTION，x=100…974 → HTCLIENT
+/// ```
+///
+/// 标签区在单文档时铺满整条标题行，而 `Hit::Tabs` 一律 `HTCLIENT` ——
+/// 于是用户抓哪儿都拖不动，只有左边 8 px 的边距能拖。
+#[test]
+fn the_empty_part_of_the_title_row_drags_the_window() {
+    let r = title_only(1024, 640, 1.0);
+    // 标签区中点：单文档时这里**没有标签**（布局是空的）→ 应当能拖。
+    let cx = (r.tabs.left + r.tabs.right) / 2;
+    let cy = (r.tabs.top + r.tabs.bottom) / 2;
+    assert_eq!(hit(&r, cx, cy), Hit::Tabs, "（前提）命中仍然是 Tabs");
+    assert!(
+        drags_window(Hit::Tabs, false),
+        "标签区里没有标签的地方必须能拖动窗口 —— 批次 1b 正是这里拖不动"
+    );
+    // 标题行右侧的空白（标签区右缘与三控件之间）本来就能拖。
+    assert!(drags_window(Hit::TitleBlank, false));
+    assert!(drags_window(Hit::TitleBlank, true), "on_tab 对 TitleBlank 无意义");
+}
+
+#[test]
+fn a_real_tab_is_a_control_not_a_drag_handle() {
+    // 真指着标签：点击要切文档，绝不能变成拖窗口。
+    assert!(!drags_window(Hit::Tabs, true));
+}
+
+#[test]
+fn buttons_and_chrome_bands_never_drag_the_window() {
+    for h in [
+        Hit::WindowButton(0),
+        Hit::WindowButton(1),
+        Hit::WindowButton(2),
+        Hit::Overflow,
+        Hit::Menu,
+        Hit::Toolbar,
+        Hit::PathChip,
+        Hit::ChromeBlank,
+        Hit::None,
+    ] {
+        // `on_tab` 两个取值都试：这些命中与标签无关，不该受它影响。
+        assert!(!drags_window(h, false), "{h:?} 不该拖动窗口");
+        assert!(!drags_window(h, true), "{h:?} 不该拖动窗口（on_tab=true）");
+    }
+}
+
+/// classic 下 `nchittest` 根本不会问这个函数（一律交回 `DefWindowProcW`），
+/// 但仍要钉住「chrome 关着时任何点都命不中 `TitleBlank`」—— 否则
+/// 一个 `chrome_h == 0` 的窗口会有半屏像素「能拖」。这条是 `hit` 侧的守卫。
+#[test]
+fn classic_has_no_drag_handle_anywhere() {
+    let r = layout(1024, 640, 1.0, ChromeRows::NONE, false, 34);
+    let mut dragged = Vec::new();
+    for y in [0, 5, 20, 40, 100] {
+        for x in [0, 8, 500, 1000, 1023] {
+            let h = hit(&r, x, y);
+            if drags_window(h, false) {
+                dragged.push((x, y, h));
+            }
+        }
+    }
+    assert!(
+        dragged.is_empty(),
+        "classic 模式不该有任何拖动区，却命中了：{dragged:?}"
+    );
+}
