@@ -249,6 +249,44 @@ pub struct ParsedArgs {
     /// SPEC §8.2：「用户可手动切换，状态栏显示当前档位」。这是**唯一**允许把档位
     /// 定到自动判定之外的途径。
     pub tier: Option<projectdocs_text::Tier>,
+    /// **阶段六批次 1（FR-8.10）**：`--chrome=modern|classic` —— 窗口 chrome 的形态。
+    ///
+    /// # 三条来源的优先级
+    ///
+    /// ```text
+    /// --chrome=<值>   ← 本字段（命令行，最高）
+    /// PDC_CHROME=<值> ← 环境变量
+    /// ChromeMode::DEFAULT
+    /// ```
+    ///
+    /// `None` = 命令行没给，让调用方回落到环境变量/缺省。
+    /// 未知值在解析期就报错（`ArgError::BadValue`），**不静默回退** ——
+    /// 「拼错 `--chrome=modren` 却什么都能用」是最难查的一类配置问题。
+    pub chrome: Option<crate::chrome_mode::ChromeMode>,
+    /// **阶段六批次 1（FR-8.10）**：`--chrome-probe`（隐藏）—— 无屏幕输出 chrome 几何。
+    ///
+    /// # 它回答三个不需要屏幕的问题
+    ///
+    /// 1. 三条带各多高、正文能放几行（NFR-8.8 的 `body_rows ≥ 8`）；
+    /// 2. 活动标签是否在可见窗口内（FR-8.3.10）；
+    /// 3. 溢出钮 / 窗口控件 / 标签槽位是否互不重叠（`chrome::layout` 的公式）。
+    ///
+    /// 与 `--wrap-probe` / `--reload-probe` 同一个形状：不开窗口、打一行 JSON、
+    /// 判据不符就退出非零。`--client WxH` 指定要算的客户区（缺省 1024×640）。
+    pub chrome_probe: bool,
+    /// **阶段六批次 1**：`--chrome-probe` 的客户区尺寸（`WxH`，缺省 `1024x640`）。
+    pub client: Option<(i32, i32)>,
+    /// **阶段六批次 1**：`--chrome-probe` 的标签数（用来验溢出与滚动，缺省 3）。
+    pub tabs_probe: Option<usize>,
+    /// **阶段六批次 1**：`--chrome-probe` 的 DPI 缩放，存成**百分数整数**
+    /// （`200` = 2.0）。
+    ///
+    /// # 为什么不是 `f32`
+    ///
+    /// `ParsedArgs` 整个结构派生了 `Eq`（测试里会整体比对两份解析结果），
+    /// 而 `f32` 没有 `Eq`。存百分数整数既保住 `Eq`，又把精度定在 1%
+    /// —— 探针需要的是「200% / 150% / 100%」这种档位，不是任意小数。
+    pub probe_scale: Option<u16>,
     /// **R8**：`--json` —— 所有诊断输出改成一行 JSON 到 stdout。
     ///
     /// # 它换掉的是「哪几行」，不是「输出到哪个流」
@@ -465,6 +503,11 @@ impl ParsedArgs {
             goto_line: None,
             goto_end: false,
             tier: None,
+            chrome: None,
+            chrome_probe: false,
+            client: None,
+            tabs_probe: None,
+            probe_scale: None,
             json: false,
             wait: false,
             save_as: None,
@@ -539,6 +582,12 @@ where
     let mut goto_line = None;
     let mut goto_end = false;
     let mut tier = None;
+    // **阶段六批次 1**：`--chrome` 的取值（`None` = 命令行没给）。
+    let mut chrome = None;
+    let mut chrome_probe = false;
+    let mut client: Option<(i32, i32)> = None;
+    let mut tabs_probe: Option<usize> = None;
+    let mut probe_scale: Option<u16> = None;
     let mut want_help = false;
     let mut want_version = false;
     let mut json = false;
@@ -645,6 +694,63 @@ where
                     projectdocs_text::Tier::parse(&v)
                         .ok_or_else(|| ArgError::Unknown(format!("--tier {v}")))?,
                 );
+            }
+            // **阶段六批次 1（FR-8.10）**：`--chrome modern` 与 `--chrome=modern` 两种写法。
+            //
+            // 与 `--tier` 同一个形状：写错就报错，**不静默退回缺省**。
+            //
+            // # 为什么这里特别要支持等号形式
+            //
+            // 本项目的其余长选项都是空格式（`--tier plain`），而这一条在需求文档
+            // （PLAN §1.5 / `--chrome=modern|classic`）里从头到尾写成等号形式 ——
+            // 用户按文档敲就会敲等号。两条都支持，语义完全相同。
+            s if s == "--chrome" || s.starts_with("--chrome=") => {
+                let v = if let Some(rest) = s.strip_prefix("--chrome=") {
+                    rest.to_string()
+                } else {
+                    take_value(&mut iter, "--chrome")?
+                };
+                chrome = Some(
+                    crate::chrome_mode::ChromeMode::parse(&v)
+                        .ok_or_else(|| ArgError::Unknown(format!("--chrome {v}")))?,
+                );
+            }
+            // **阶段六批次 1**：chrome 几何的无屏幕探针与它的三个输入。
+            "--chrome-probe" => chrome_probe = true,
+            "--client" => {
+                let v = take_value(&mut iter, "--client")?;
+                let (w, h) = v
+                    .split_once(['x', 'X', ','])
+                    .ok_or_else(|| ArgError::BadValue("--client 需要 WxH（如 1024x640）".into()))?;
+                let w = w
+                    .trim()
+                    .parse::<i32>()
+                    .map_err(|_| ArgError::BadValue("--client 的宽不是整数".into()))?;
+                let h = h
+                    .trim()
+                    .parse::<i32>()
+                    .map_err(|_| ArgError::BadValue("--client 的高不是整数".into()))?;
+                if w <= 0 || h <= 0 {
+                    return Err(ArgError::BadValue("--client 的宽高必须为正".into()));
+                }
+                client = Some((w, h));
+            }
+            "--tabs" => {
+                let v = take_value(&mut iter, "--tabs")?;
+                tabs_probe = Some(
+                    v.parse::<usize>()
+                        .map_err(|_| ArgError::BadValue("--tabs 需要正整数".into()))?,
+                );
+            }
+            "--scale" => {
+                let v = take_value(&mut iter, "--scale")?;
+                let s = v
+                    .parse::<f32>()
+                    .map_err(|_| ArgError::BadValue("--scale 需要小数（如 2.0）".into()))?;
+                if !(0.5..=8.0).contains(&s) {
+                    return Err(ArgError::BadValue("--scale 必须在 0.5–8.0 之间".into()));
+                }
+                probe_scale = Some((s * 100.0).round() as u16);
             }
             "--goto-line" => {
                 let v = take_value(&mut iter, "--goto-line")?;
@@ -972,6 +1078,11 @@ where
             goto_line,
             goto_end,
             tier,
+            chrome,
+            chrome_probe,
+            client,
+            tabs_probe,
+            probe_scale,
             json,
             wait,
             save_as: save_as.clone(),
@@ -1008,6 +1119,14 @@ where
         parsed.goto_line = goto_line;
         parsed.goto_end = goto_end;
         parsed.tier = tier;
+        // **阶段六批次 1**：`--chrome` 与 `--chrome-probe` 在「没有文件」这条路径上
+        // 也必须赋值 —— 与 `--outline-probe` 那条注释里记的同一个坑：
+        // `no_file()` 是另一条构造路径，漏一个字段就让那个开关恒为 `false`。
+        parsed.chrome = chrome;
+        parsed.chrome_probe = chrome_probe;
+        parsed.client = client;
+        parsed.tabs_probe = tabs_probe;
+        parsed.probe_scale = probe_scale;
         parsed.wait = wait;
         parsed.save_as = save_as.clone();
         parsed.quit_without_save = quit_without_save;
@@ -1074,6 +1193,18 @@ where
     parsed.goto_line = goto_line;
     parsed.goto_end = goto_end;
     parsed.tier = tier;
+    // **阶段六批次 1**：同一类事故的第二次 —— 上面那段 `--outline-probe` 的注释
+    // 记的正是这个坑，而我第一次加 `--chrome` 时**又漏了这里**。
+    //
+    // 症状完全一样：`--chrome=modern` 解析成功（`parse` 里那次 `eprintln` 打出
+    // `Some(Modern)`），但 `parsed.chrome` 是 `None` → `main` 回落到缺省
+    // `Classic` → 窗口样式与绘制全走旧路径，而**没有任何一步报错**。
+    // 诊断方式是给每一跳加一行 `PDC_DEBUG_CHROME` 打印，那三行立刻指出断点。
+    parsed.chrome = chrome;
+    parsed.chrome_probe = chrome_probe;
+    parsed.client = client;
+    parsed.tabs_probe = tabs_probe;
+    parsed.probe_scale = probe_scale;
     parsed.json = json;
     parsed.wait = wait;
     parsed.save_as = save_as.clone();
@@ -1331,6 +1462,84 @@ mod tests {
         assert!(got.readonly && got.no_index);
         let got = p(&["--tier", "plain", "a.txt"]).unwrap();
         assert_eq!(got.tier, Some(projectdocs_text::Tier::Plain));
+    }
+
+    /// **阶段六批次 1（FR-8.10）**：`--chrome` 的两种写法都必须被接受，且
+    /// **有文件**与**无文件**两条构造路径都要把它带出来。
+    ///
+    /// # 为什么这条测试必须同时覆盖两条路径
+    ///
+    /// `parse` 里 `ParsedArgs` 有**两处**赋值点（`no_file()` 早返回 与
+    /// 有位置参数那条）。我第一次加 `--chrome` 时只补了前者 ——
+    /// 于是 `editor --chrome=modern a.txt` 解析成功但 `parsed.chrome` 是 `None`，
+    /// 行为**静默退回 `classic`**，没有任何一步报错。这与 `--outline-probe`
+    /// 当年那个「探针开了窗口」的 bug 是同一类事故（见那里的注释）。
+    #[test]
+    fn chrome_is_parsed_in_both_forms_and_on_both_construction_paths() {
+        use crate::chrome_mode::ChromeMode;
+        // ① 空格式。
+        assert_eq!(
+            p(&["--chrome", "modern", "a.txt"]).unwrap().chrome,
+            Some(ChromeMode::Modern),
+            "有文件那条路径必须带上 chrome"
+        );
+        // ② 等号形式（需求文档从头到尾这么写）。
+        assert_eq!(
+            p(&["--chrome=modern", "a.txt"]).unwrap().chrome,
+            Some(ChromeMode::Modern)
+        );
+        assert_eq!(
+            p(&["--chrome=classic", "a.txt"]).unwrap().chrome,
+            Some(ChromeMode::Classic)
+        );
+        // ③ 没有文件时（`--chrome-probe` 走这条，而探针本身要读它）。
+        assert_eq!(
+            p(&["--chrome=modern", "--chrome-probe"])
+                .unwrap()
+                .chrome,
+            Some(ChromeMode::Modern),
+            "无文件那条路径也必须带上 chrome"
+        );
+        // ④ 没给 → `None`（由调用方回落到环境变量/缺省）。
+        assert_eq!(p(&["a.txt"]).unwrap().chrome, None);
+        // ⑤ 写错 → 报错，**不静默回退**。
+        assert_eq!(
+            p(&["--chrome=modren", "a.txt"]).unwrap_err(),
+            ArgError::Unknown("--chrome modren".into())
+        );
+        assert_eq!(
+            p(&["--chrome"]).unwrap_err(),
+            ArgError::MissingValue("--chrome")
+        );
+    }
+
+    /// `--chrome-probe` 的三个输入：缺省、显式、以及越界报错。
+    #[test]
+    fn chrome_probe_inputs_parse_and_reject_bad_values() {
+        let got = p(&["--chrome-probe"]).unwrap();
+        assert!(got.chrome_probe);
+        assert_eq!(got.client, None, "客户区缺省由探针自己给");
+        assert_eq!(got.tabs_probe, None);
+        assert_eq!(got.probe_scale, None);
+
+        let got = p(&["--chrome-probe", "--client", "800x600", "--tabs", "20", "--scale", "1.5"])
+            .unwrap();
+        assert_eq!(got.client, Some((800, 600)));
+        assert_eq!(got.tabs_probe, Some(20));
+        // 存百分数整数：1.5 → 150（`ParsedArgs` 派生 `Eq`，`f32` 不满足）。
+        assert_eq!(got.probe_scale, Some(150));
+
+        // `WxH` 的三种分隔符都认，空格不认（那会变成两个参数）。
+        for s in ["800x600", "800X600", "800,600"] {
+            assert_eq!(
+                p(&["--chrome-probe", "--client", s]).unwrap().client,
+                Some((800, 600)),
+                "{s}"
+            );
+        }
+        assert!(p(&["--chrome-probe", "--client", "800"]).is_err());
+        assert!(p(&["--chrome-probe", "--client", "0x600"]).is_err());
+        assert!(p(&["--chrome-probe", "--scale", "99"]).is_err());
     }
 
     #[test]

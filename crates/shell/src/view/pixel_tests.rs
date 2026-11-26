@@ -37,8 +37,8 @@ use super::{draw_frame, Frame, FrameStats, PreviewRow, PreviewSegment, TabStrip,
 use projectdocs_text::RenderedRow;
 
 /// 一块可以读像素的内存画布。
-struct Canvas {
-    hdc: HDC,
+pub(super) struct Canvas {
+    pub(super) hdc: HDC,
     bitmap: HBITMAP,
     old: HGDIOBJ,
     bits: *mut u8,
@@ -47,7 +47,7 @@ struct Canvas {
 }
 
 impl Canvas {
-    fn new(width: i32, height: i32) -> Self {
+    pub(super) fn new(width: i32, height: i32) -> Self {
         assert!(width > 0 && height > 0, "画布尺寸必须为正");
         let hdc = unsafe { CreateCompatibleDC(None) };
         assert!(!hdc.0.is_null(), "CreateCompatibleDC 失败");
@@ -82,7 +82,7 @@ impl Canvas {
     }
 
     /// 取一个像素，返回 `0x00RRGGBB`（**不是** GDI 的 `COLORREF` `0x00BBGGRR`）。
-    fn at(&self, x: i32, y: i32) -> u32 {
+    pub(super) fn at(&self, x: i32, y: i32) -> u32 {
         assert!(
             x >= 0 && y >= 0 && (x as usize) < self.width && (y as usize) < self.height,
             "({x}, {y}) 越出 {}×{} 画布",
@@ -112,15 +112,15 @@ impl Drop for Canvas {
 }
 
 /// `COLORREF`（`0x00BBGGRR`）→ 画布像素（`0x00RRGGBB`）。
-fn rgb(colour: u32) -> u32 {
+pub(super) fn rgb(colour: u32) -> u32 {
     ((colour & 0xFF) << 16) | (colour & 0x00FF_00) | ((colour >> 16) & 0xFF)
 }
 
-fn to_wide(text: &str) -> Vec<u16> {
+pub(super) fn to_wide(text: &str) -> Vec<u16> {
     text.encode_utf16().collect()
 }
 
-fn blank<'a>(theme: &'a Theme, status: &'a [u16], rows: &'a [RenderedRow]) -> Frame<'a> {
+pub(super) fn blank<'a>(theme: &'a Theme, status: &'a [u16], rows: &'a [RenderedRow]) -> Frame<'a> {
     Frame {
         status,
         rows,
@@ -142,10 +142,13 @@ fn blank<'a>(theme: &'a Theme, status: &'a [u16], rows: &'a [RenderedRow]) -> Fr
         results: None,
         outline: None,
         preview: None,
+        // **阶段六批次 1**：缺省不画 chrome（= `--chrome=classic`），
+        // 于是既有那 10 组像素断言测的仍是「今天那条路径」。
+        chrome: None,
     }
 }
 
-fn render(frame: &Frame<'_>, width: i32, height: i32) -> (Canvas, FrameStats) {
+pub(super) fn render(frame: &Frame<'_>, width: i32, height: i32) -> (Canvas, FrameStats) {
     let canvas = Canvas::new(width, height);
     let stats = draw_frame(canvas.hdc, width, height, 1.0, frame).expect("draw_frame 失败");
     // GDI 会批处理绘制；读像素前必须 flush。
@@ -156,7 +159,7 @@ fn render(frame: &Frame<'_>, width: i32, height: i32) -> (Canvas, FrameStats) {
 }
 
 /// `rect`（左闭右开）里与 `background` 不同的像素数 —— 「这里有没有墨迹」。
-fn ink(canvas: &Canvas, rect: (i32, i32, i32, i32), background: u32) -> usize {
+pub(super) fn ink(canvas: &Canvas, rect: (i32, i32, i32, i32), background: u32) -> usize {
     let (left, top, right, bottom) = rect;
     let mut n = 0;
     for y in top..bottom {
@@ -169,7 +172,7 @@ fn ink(canvas: &Canvas, rect: (i32, i32, i32, i32), background: u32) -> usize {
     n
 }
 
-fn row(text: &str) -> RenderedRow {
+pub(super) fn row(text: &str) -> RenderedRow {
     let mut rendered = projectdocs_text::RenderedLine::default();
     projectdocs_text::layout_line(text.as_bytes(), 0, 400, &mut rendered);
     RenderedRow {

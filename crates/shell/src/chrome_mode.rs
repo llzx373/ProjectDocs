@@ -78,13 +78,7 @@ impl ChromeMode {
     pub fn rows(self) -> crate::chrome::ChromeRows {
         match self {
             Self::Classic => crate::chrome::ChromeRows::NONE,
-            Self::Modern => crate::chrome::ChromeRows {
-                title: true,
-                // 批次 3 打开菜单栏时改这里。
-                menu: false,
-                // 批次 4 打开工具栏时改这里。
-                toolbar: false,
-            },
+            Self::Modern => crate::chrome::ChromeRows::TITLE_ONLY,
         }
     }
 

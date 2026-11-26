@@ -398,6 +398,17 @@ fn main() -> ExitCode {
         });
     }
 
+    // **阶段六批次 1（FR-8.10）**：`--chrome-probe` —— chrome 几何的无屏幕实测。
+    //
+    // # 为什么它在 `match &parsed.action` **之前**
+    //
+    // 它与文件无关（只算矩形与行数），而 `Action::Open` 那个分支会去找路径参数。
+    // 排在前面就不需要「给一个假文件名」这种别扭用法 —— 与 `--tree-probe` 那种
+    // 「必须给一个目录」的探针不同，本探针的输入是数字。
+    if parsed.chrome_probe {
+        return chrome_probe(&parsed);
+    }
+
     match &parsed.action {
         // **阶段四 2.4**：`--select` / `--pipe`（选区管道，无窗口）。
         Action::Open { path, .. } if !parsed.pipe.is_none() => pipe_run(path, &parsed),
@@ -3188,6 +3199,19 @@ fn run_with_title(
         .collect();
     let extras = args::extra_files(parsed, &all);
 
+    // **阶段六批次 1（FR-8.10）**：chrome 模式的三条来源，按优先级取第一个。
+    //
+    //   --chrome=<值>  >  PDC_CHROME=<值>  >  ChromeMode::DEFAULT
+    //
+    // 命令行的未知值在 `parse` 里已经报错（不静默回退）；**环境变量**的未知值
+    // 只警告一次并退回缺省 —— 环境变量不该阻止程序启动（它可能被别人的脚本设过）。
+    let chrome = parsed.chrome.unwrap_or_else(|| {
+        match crate::chrome_mode::ChromeMode::from_env() {
+            Some(m) => m,
+            None => crate::chrome_mode::ChromeMode::DEFAULT,
+        }
+    });
+
     match app::run_window(
         &title,
         layer,
@@ -3195,6 +3219,7 @@ fn run_with_title(
         !parsed.no_index,
         parsed.tier,
         path,
+        chrome,
         trace,
     ) {
         Ok(run) => {
@@ -3492,6 +3517,130 @@ fn run_with_title(
     }
 }
 
+/// **阶段六批次 1（FR-8.10）**：`--chrome-probe` —— chrome 几何的无屏幕实测。
+///
+/// # 它回答三个不需要屏幕的问题
+///
+/// | # | 问题 | 判据 |
+/// |---|---|---|
+/// | ① | 三条带各多高、正文能放几行 | `body_rows ≥ 8`（NFR-8.8） |
+/// | ② | 活动标签是否在可见窗口内 | FR-8.3.10 |
+/// | ③ | 溢出钮 / 窗口控件 / 标签槽位互不重叠 | `chrome::layout` 的公式 |
+///
+/// # 它判「红」的三条（退出非零）
+///
+/// 1. `body_rows < 8`（200% DPI 下正文太少，用户没法工作）；
+/// 2. 活动标签不在可见窗口内（`layout_in_active` 的滚动窗口坏了）；
+/// 3. 任何一个标签槽位与窗口控件 / 溢出钮相交（几何算错了）。
+///
+/// # 为什么它是探针而不是单测
+///
+/// 单测已经覆盖了 ① 与 ③（`chrome::tests` 那 18 条）。这条探针的价值是**用真实
+/// 的一组输入**（本机 200% DPI、1024×640、20 个标签）把三件事一起走一遍，
+/// 并把结果打成一行 JSON —— 那是 `-Verify` 与人工验收都能读的证据。
+fn chrome_probe(parsed: &args::ParsedArgs) -> ExitCode {
+    let (w, h) = parsed.client.unwrap_or((1024, 640));
+    let scale = parsed.probe_scale.map(|p| p as f32 / 100.0).unwrap_or(2.0);
+    let n_tabs = parsed.tabs_probe.unwrap_or(3).max(1);
+    let mode = parsed
+        .chrome
+        .or_else(crate::chrome_mode::ChromeMode::from_env)
+        .unwrap_or(crate::chrome_mode::ChromeMode::DEFAULT);
+
+    let status_h = (34.0 * scale).round() as i32;
+    let rows = mode.rows();
+    // 标签是否溢出：先按「不溢出」算一次，看槽位够不够。
+    let probe_rects = crate::chrome::layout(w, h, scale, rows, false, status_h);
+    let stub: Vec<String> = vec![String::new(); n_tabs];
+    let no_ov = crate::tabbar::layout_in_active(&probe_rects.tabs, &stub, scale, Some(n_tabs - 1));
+    let has_overflow = rows.title && no_ov.slots.len() < n_tabs;
+    let rects = crate::chrome::layout(w, h, scale, rows, has_overflow, status_h);
+
+    // 活动标签必可见（FR-8.3.10）。
+    let active = n_tabs - 1;
+    let tabs_layout = crate::tabbar::layout_in_active(&rects.tabs, &stub, scale, Some(active));
+    let active_visible = if rows.title {
+        active >= tabs_layout.first && active < tabs_layout.first + tabs_layout.slots.len()
+    } else {
+        // classic 下标签不画在标题行里，这条判据不适用。
+        true
+    };
+
+    // 槽位与窗口控件 / 溢出钮是否相交（几何错了会在这里露出来）。
+    let overlaps = {
+        let mut bad = false;
+        for s in &tabs_layout.slots {
+            for b in &rects.window_buttons {
+                if s.left < b.right && b.left < s.right && s.top < b.bottom && b.top < s.bottom {
+                    bad = true;
+                }
+            }
+            if let Some(ov) = rects.overflow {
+                if s.left < ov.right && ov.left < s.right && s.top < ov.bottom && ov.top < s.bottom {
+                    bad = true;
+                }
+            }
+        }
+        bad
+    };
+
+    // 正文能放几行：用真实行高（与本机一致：200% 下 36）。
+    let line_h = (20.0 * scale).round() as i32;
+    let body_rows = (rects.body.height() / line_h.max(1)).max(0);
+
+    let ok = body_rows >= 8 && active_visible && !overlaps;
+    let mut out = String::from("{");
+    out.push_str(&format!("\"probe\":\"chrome\",\"chrome\":\"{}\"", mode.name()));
+    out.push_str(&format!(",\"scale\":{scale},\"client\":[{w},{h}]"));
+    out.push_str(&format!(",\"status_h\":{status_h}"));
+    out.push_str(&format!(
+        ",\"title_h\":{},\"menu_h\":{},\"toolbar_h\":{},\"chrome_h\":{}",
+        rects.title.height(),
+        rects.menu.height(),
+        rects.toolbar.height(),
+        rects.chrome_h
+    ));
+    out.push_str(&format!(
+        ",\"body\":{{\"top\":{},\"h\":{},\"rows\":{body_rows}}}",
+        rects.body.top,
+        rects.body.height()
+    ));
+    out.push_str(&format!(
+        ",\"tabs\":{{\"region\":[{},{},{},{}],\"n\":{n_tabs},\"slots\":{},\"first\":{},\"overflow\":{has_overflow},\"active\":{active},\"active_visible\":{active_visible}}}",
+        rects.tabs.left,
+        rects.tabs.top,
+        rects.tabs.right,
+        rects.tabs.bottom,
+        tabs_layout.slots.len(),
+        tabs_layout.first
+    ));
+    out.push_str(",\"window_buttons\":[");
+    for (i, b) in rects.window_buttons.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!("[{},{},{},{}]", b.left, b.top, b.right, b.bottom));
+    }
+    out.push_str("]");
+    if let Some(ov) = rects.overflow {
+        out.push_str(&format!(
+            ",\"overflow_rect\":[{},{},{},{}]",
+            ov.left, ov.top, ov.right, ov.bottom
+        ));
+    }
+    out.push_str(&format!(",\"overlaps\":{overlaps},\"ok\":{ok}}}"));
+    println!("{out}");
+    if ok {
+        ExitCode::SUCCESS
+    } else {
+        eprintln!(
+            "chrome-probe: 判据不符 —— body_rows={body_rows}（要 ≥8）\
+             active_visible={active_visible} overlaps={overlaps}"
+        );
+        ExitCode::FAILURE
+    }
+}
+
 /// 最终输出一次诊断（短路径与退出前共用）。
 fn emit(
     metrics: &report::RunMetrics,
@@ -3706,9 +3855,16 @@ fn startup_report(run: &app::WindowRun, trace: &StartupTrace) -> String {
     ));
     // 中文字形是否真的被解析出来：状态栏码元数应与 UTF-16 长度一致，宽度 > 0。
     // 正文行数 > 0 则是「真的画了文件内容」的证据。
+    //
+    // **阶段六批次 1**：`chrome_h` / `title_h` 是「chrome 到底有没有画」的唯一证据。
+    // 两者为 0 = 走了 classic（那是缺省，也是本批次之前的唯一路径）。
     out.push_str(&format!(
-        "status_bar units={} width={}px body_h={}px\n",
-        run.first_frame.status_units, run.first_frame.status_width_px, run.first_frame.body_height,
+        "status_bar units={} width={}px body_h={}px chrome_h={}px title_h={}px\n",
+        run.first_frame.status_units,
+        run.first_frame.status_width_px,
+        run.first_frame.body_height,
+        run.first_frame.chrome_h,
+        run.first_frame.title_h,
     ));
     out.push_str(&format!(
         "text text_rows={} cols_per_row={} char_w={}px gutter={}px\n",

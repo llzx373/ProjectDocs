@@ -57,9 +57,9 @@ use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, InvalidateRect, UpdateWindow, HDC, PAINTSTRUCT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, GetClientRect, PostQuitMessage, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SIZE, WM_TIMER,
-    WM_VSCROLL,
+    DefWindowProcW, GetClientRect, IsZoomed, PostQuitMessage, WM_CHAR, WM_CLOSE, WM_DESTROY,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE,
+    WM_NCHITTEST, WM_PAINT, WM_SIZE, WM_TIMER, WM_VSCROLL, NCCALCSIZE_PARAMS,
 };
 
 use crate::caret::TextSource;
@@ -936,6 +936,11 @@ struct AppState {
     /// 而 `IsZoomed` 是一次系统调用。缓存之后那里只读一个 `bool`。
     /// 刷新点：`WM_SIZE` 与 `WM_PAINT`（两个都会在「最大化/还原」之后必然发生）。
     window_maximized: bool,
+    /// **阶段六批次 1（FR-8.2）**：鼠标正指着哪个窗口控件（`None` = 没有）。
+    ///
+    /// hover 只在 `WM_MOUSEMOVE` 里更新、只在**变化时**才重画标题行 ——
+    /// 所以它是一份状态而不是每帧算出来的（见 `hover` 函数的文档）。
+    hover_chrome_button: Option<usize>,
     /// **批次 2.1（PLAN §4 / FR-6.1）**：文件树侧边栏要画的东西（`None` = 不画）。
     ///
     /// # 它是 `WindowRun::tree` 的**绘制镜像**
@@ -1222,6 +1227,7 @@ impl AppState {
             chrome: crate::chrome::ChromeRects::default(),
             chrome_mode: crate::chrome_mode::ChromeMode::DEFAULT,
             window_maximized: false,
+            hover_chrome_button: None,
             prompt: None,
             page_rows: 1,
             columns: LAYOUT_MAX_COLUMNS,
@@ -1286,6 +1292,43 @@ static CELL: Mutex<WindowCell> = Mutex::new(WindowCell {
     trace: None,
 });
 
+/// **阶段六批次 1**：进程级的 chrome 模式。`run_window` 开头写一次，之后只读。
+///
+/// # 为什么它不能只存在 `WindowRun` / `AppState` 里
+///
+/// 消费者有三处，各自的可见性都不同：
+///
+/// | 消费者 | 拿得到什么 | 所以要读哪里 |
+/// |---|---|---|
+/// | `AppState`（绘制 / 命中） | 只有 `CELL` | `AppState::chrome_mode` |
+/// | `WM_NCCALCSIZE` / `WM_NCHITTEST` | 只有 `HWND` | 同上（`with_cell`） |
+/// | `AppState::new`（`get_or_insert_with` 里） | 还没有 `AppState` | **本 atomic** |
+///
+/// 第三处是必须有一个进程级值的原因：状态对象本身还不存在，而它一旦建成
+/// 就该带着正确的模式（否则首帧按 classic 画 —— 第一次跑真实窗口时
+/// `body_h=501px` 在两种模式下完全相同，正是这个坑）。
+static CHROME_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// 把 `ChromeMode` 编码成 `AtomicU8` 的取值 / 反解。
+///
+/// # 为什么手写而不用 `#[repr(u8)]` + transmute
+///
+/// 两个变体、两行算术；`transmute` 会在新增变体时静默给出一个**非法值**，
+/// 而这里的 `match` 会在编译期被逼着回答「新变体怎么办」（返回缺省即可）。
+fn chrome_mode_to_u8(m: crate::chrome_mode::ChromeMode) -> u8 {
+    match m {
+        crate::chrome_mode::ChromeMode::Classic => 0,
+        crate::chrome_mode::ChromeMode::Modern => 1,
+    }
+}
+
+fn chrome_mode_from_u8(v: u8) -> crate::chrome_mode::ChromeMode {
+    match v {
+        1 => crate::chrome_mode::ChromeMode::Modern,
+        _ => crate::chrome_mode::ChromeMode::Classic,
+    }
+}
+
 /// 加锁并执行。锁被 poison 只可能是窗口过程里 panic 过 —— 那时也应当继续画，
 /// 而不是再抛一次 panic（`unwrap_or_else(into_inner)`）。
 fn with_cell<R>(f: impl FnOnce(&mut WindowCell) -> R) -> R {
@@ -1321,6 +1364,15 @@ pub struct WindowRun {
     pub documents: crate::documents::Documents,
     /// 本次采用的分层顺序。
     pub layer: Layer,
+    /// **阶段六批次 1（FR-8.10）**：窗口 chrome 模式（`classic` / `modern`）。
+    ///
+    /// # 为什么它住在 `WindowRun` 而 `AppState` 还要镜像一份
+    ///
+    /// 权威值在这里（启动时由 `--chrome` / `PDC_CHROME` 定下，之后不变）；
+    /// 而窗口过程与 `paint` 拿不到 `WindowRun`（它们只有 `HWND` 与全局 `CELL`），
+    /// 所以 `AppState::chrome_mode` 是它的镜像。两者只在 `set_content` 附近同步一次
+    /// —— 模式在进程生命周期里不会变，不需要「每帧同步」。
+    pub chrome: crate::chrome_mode::ChromeMode,
     /// DPI 感知是否设置成功。
     pub dpi_ok: bool,
     /// 首帧是否是「真的画了」（`false` = 首帧是空窗口，不该出现在合格版本里）。
@@ -5432,6 +5484,8 @@ fn select_result_hit(hwnd: HWND, run: &mut WindowRun, nav: &crate::results::Nav)
 }
 
 /// 跑一次完整的窗口启动：建窗 →（映射）→ 显示 → 首帧 → 提交。
+///
+/// `chrome` 是这一层解析好的模式（命令行已优先于环境变量，见 `chrome_mode`）。
 pub fn run_window(
     title: &str,
     layer: Layer,
@@ -5439,6 +5493,7 @@ pub fn run_window(
     index_enabled: bool,
     manual_tier: Option<projectdocs_text::Tier>,
     path: &str,
+    chrome: crate::chrome_mode::ChromeMode,
     trace: &mut StartupTrace,
 ) -> Result<WindowRun, String> {
     // ── ① DPI 感知 ──────────────────────────────────────────────────────
@@ -5446,6 +5501,22 @@ pub fn run_window(
     // 失败只可能因为「已经设过」或「系统太老」，两者都不该挡住启动。
     let dpi_ok = projectdocs_platform::enable_per_monitor_v2();
     trace.mark(TRACE_DPI_AWARE);
+
+    // ── ①.5 阶段六批次 1：把 chrome 模式写进进程级 atomic ────────────────
+    //
+    // # 为什么必须在建窗**之前**
+    //
+    // `WM_NCCALCSIZE` 在 `CreateWindowExW` **期间**就到，而它要靠这个模式决定
+    // 「客户区覆盖多大」。建窗后才写就晚了 —— 系统已经按旧答案算过 NC 区。
+    //
+    // # 为什么不是 `AppState`
+    //
+    // 状态对象要到第一次 `set_content` 才建出来（见那里的注释）。所以这里的顺序是
+    // 「先 atomic，后 `AppState`」——`set_content` 建状态时从 atomic 取一次。
+    CHROME_MODE.store(
+        chrome_mode_to_u8(chrome),
+        std::sync::atomic::Ordering::Relaxed,
+    );
 
     // ── ② RegisterClassW ────────────────────────────────────────────────
     // 用默认过程注册：建窗期间的消息（WM_NCCREATE 等）走 DefWindowProcW，
@@ -5460,7 +5531,10 @@ pub fn run_window(
     // ── ③ CreateWindowExW（不可见）─────────────────────────────────────
     // SPEC §7.1「先画一帧纯色」：窗口必须在**首帧准备好之后**才可见，
     // 否则用户会先看到一个空窗口再被内容覆盖 —— 那是两次合成。
-    let hwnd = projectdocs_platform::create_main_window(&class, title)
+    //
+    // **阶段六批次 1**：样式由 `chrome` 决定。`modern` 去掉 `WS_CAPTION` 换成
+    // `WS_POPUP | WS_THICKFRAME | …`（配方见 `WindowStyle` 的文档与批次 0 成果）。
+    let hwnd = projectdocs_platform::create_window_with_style(&class, title, chrome.window_style())
         .map_err(|e| format!("创建窗口失败：{e}"))?;
     trace.mark(TRACE_WINDOW_CREATED);
 
@@ -5514,6 +5588,12 @@ pub fn run_window(
             // ── ⑤ ShowWindow ──────────────────────────────────────────
             projectdocs_platform::show(hwnd);
             trace.mark(TRACE_WINDOW_SHOWN);
+            // **阶段六批次 1**：`modern` 必须在 `ShowWindow` **之后**补一次
+            // `SWP_FRAMECHANGED` —— 否则系统会按 `WS_THICKFRAME` 把客户区重算成
+            // 「整窗 − 边框」，自绘标题栏就白做了。见 `WindowStyle::needs_frame_recalc`。
+            if chrome.window_style().needs_frame_recalc() {
+                projectdocs_platform::recalc_frame(hwnd);
+            }
             r
         }
         Layer::Lazy => {
@@ -5527,6 +5607,10 @@ pub fn run_window(
             );
             projectdocs_platform::show(hwnd);
             trace.mark(TRACE_WINDOW_SHOWN);
+            // **阶段六批次 1**：同 Eager 分支 —— `modern` 在显示之后补一次 frame 重算。
+            if chrome.window_style().needs_frame_recalc() {
+                projectdocs_platform::recalc_frame(hwnd);
+            }
 
             // ── ④ 映射 + 建 Document（在可见之后）──────────────────────
             let mut r = open_file_indexed(path, readonly, rows, index_enabled, manual_tier, trace);
@@ -5615,6 +5699,8 @@ pub fn run_window(
         hwnd,
         documents: crate::documents::Documents::single(buffer),
         layer,
+        // **阶段六批次 1**：模式在进程生命周期里不变，这里存一份权威值。
+        chrome,
         dpi_ok,
         painted,
         first_frame,
@@ -6454,6 +6540,42 @@ fn set_content(r: &OpenResult, _t1_ms: u64) {
         s.message = message;
         s.status_parts = parts;
         s.total_segment = total_segment;
+        // **阶段六批次 1**：把进程级的 chrome 模式写进**刚建出来的**状态。
+        //
+        // # 为什么在这里写而不是建窗之后
+        //
+        // `AppState` 是在**第一次 `set_content`** 时由 `get_or_insert_with` 建出来的
+        // （见 `run_window` 的两条分支：Eager 在显示前、Lazy 在显示后）。
+        // 建窗之后那次赋值时 `c.state` 还是 `None`，于是它被静默跳过 ——
+        // 首帧就按 classic 画了。第一次跑真实窗口时正是这样：`body_h=501px`
+        // 在 modern 与 classic 下**完全相同**。
+        //
+        // `CHROME_MODE` 是一个进程级 atomic（`run_window` 开头写一次），
+        // 于是这里读到的永远是权威值，而 Lazy 分支的「第二次 set_content」
+        // 也仍然拿到同一个值。
+        s.chrome_mode =
+            chrome_mode_from_u8(CHROME_MODE.load(std::sync::atomic::Ordering::Relaxed));
+        // **阶段六批次 1**：`--chrome=modern` 下标题行需要**文件名**（单文档时
+        // 画「活动标题单元」）。`refresh_tabs` 的判据是「文档数 > 1 或 chrome 开着」，
+        // 而它的所有既有调用点都在**打开/切换标签**之后 —— 启动路径一次都不经过，
+        // 于是首帧的标题行是空的（第一张真实截图正是这样）。
+        //
+        // 这里补一次即可：`set_content` 在两条启动顺序里都必然经过
+        // （Eager 在显示前、Lazy 在显示后），且它就是「装进去的内容变了」那件事。
+        // 它**不取 `CELL` 锁**（我们正握着），所以直接读 atomic 判模式。
+        if chrome_mode_from_u8(CHROME_MODE.load(std::sync::atomic::Ordering::Relaxed))
+            == crate::chrome_mode::ChromeMode::Modern
+        {
+            let name = r.file_name.to_string();
+            s.tabs = Some(view::TabStrip {
+                layout: crate::tabbar::TabLayout::default(),
+                titles: vec![view::to_wide(&name)],
+                active: Some(0),
+                // 刚打开的文件必然是干净的 —— 与 `refresh_tabs` 读
+                // `Buffer::is_dirty()` 得到的结果一致（那时还没有任何编辑）。
+                dirty: vec![false],
+            });
+        }
         // `set_viewport` 换掉整个 `Viewport`（含 `rows`），所以打开失败时的空
         // `OpenResult` 会把上一次装进去的行清掉 —— 这是「装内容」这个词的字面意思。
         s.set_viewport(vp);
@@ -7016,6 +7138,15 @@ unsafe extern "system" fn wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        // ── 阶段六批次 1：自绘标题栏的两条窗口层消息 ──────────────────────
+        //
+        // # 为什么它们排在 `WM_PAINT` 之前
+        //
+        // 两条都是**系统在绘制之前**问我们的：`WM_NCCALCSIZE` 决定「客户区在哪」，
+        // `WM_NCHITTEST` 决定「这一点算什么部件」。它们与 `WM_PAINT` 没有先后依赖，
+        // 但把窗口层放在最前面让「绘制相关」的整段留在后面，读起来是一层一层往下。
+        WM_NCCALCSIZE => nccalc(hwnd, wparam, lparam),
+        WM_NCHITTEST => nchittest(hwnd, lparam),
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             // SAFETY: 由系统在本线程派发 WM_PAINT，hwnd 有效；
@@ -7218,6 +7349,19 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
+            // **阶段六批次 1（FR-8.2）**：窗口控件的 hover。
+            //
+            // # 为什么它在这里直接改状态，而不走邮箱
+            //
+            // 邮箱那条路的每个动作都走「读文档 → 重排 → 重绘」（有界但仍是几百 µs）。
+            // hover 只需要改一个 `Option<usize>` 并在**变化时**重画标题行那一条 ——
+            // 走邮箱会让鼠标划过标题栏时触发一串与文档无关的重排。
+            //
+            // 依据 NFR-8.7（mouse move ≤ 5 µs）：这里是一次 `with_cell` + 几次比较。
+            {
+                let (x, y) = mouse_xy(lparam);
+                note_chrome_hover(hwnd, x, y);
+            }
             // 只在左键按着时算拖动：否则每次移动都会投一个请求、白白重排一屏。
             if (wparam.0 & 0x0001) != 0 {
                 let (x, y) = mouse_xy(lparam);
@@ -7258,12 +7402,21 @@ unsafe extern "system" fn wnd_proc(
             //
             // R5 的改动只有一点：`page_rows` 从新的客户区高度重新算出来，
             // 否则 `PageDown` 会一直按「窗口刚建时那么大」翻页。
+            //
+            // **阶段六批次 1（PLAN §1.6 的既有偏差修正）**：正文高度现在由
+            // `body_height_for` 给 —— 它扣掉了 chrome 三行。批次 1 之前这里只扣
+            // 状态栏，而 `draw_frame` 又把正文下移了标签栏高度，于是「`page_rows`
+            // 以为能显示 N 行、实际只画得下 N-1 行」（`view.rs` 那段注释如实记着）。
+            // chrome 变成三行之后那条偏差会放大成「PageDown 少走两行」，不能再留。
             let (w, h) = projectdocs_platform::size_from_lparam(lparam);
             let scale = projectdocs_platform::dpi_scale(hwnd);
             let rows = crate::scroll::rows_for_height(
-                (h - view::scaled_status_bar_height(scale)).max(0),
+                body_height_for(w, h, scale),
                 view::scaled_line_height(scale),
             );
+            // **阶段六批次 1**：最大化状态变了（`WM_SIZE` 是它必然发生的两个点之一，
+            // 另一个是 `paint`）。刷新它，`WM_NCHITTEST` 读缓存。
+            let maximized = unsafe { IsZoomed(hwnd).as_bool() };
             // **R6**：状态栏能放多少码元。状态栏字体比正文小（`-15` vs `-15`，但
             // 状态栏是非等宽的雅黑），这里按「半个字宽」保守估：宁可早一点开始省略，
             // 也不要让文字被窗口右边框硬切。左边留 10 px 内边距 + 右侧留 10 px。
@@ -7272,6 +7425,8 @@ unsafe extern "system" fn wnd_proc(
                 if let Some(s) = c.state.as_mut() {
                     s.page_rows = rows;
                     s.viewport.page_rows = rows;
+                    // **阶段六批次 1**：最大化状态（`WM_NCHITTEST` 读缓存）。
+                    s.window_maximized = maximized;
                     s.status_parts.max_units = capacity;
                     // 宽度变了 → 状态栏文字要按新容量重拼一次。
                     let total = s.total_segment.clone();
@@ -8639,6 +8794,187 @@ fn apply_edit(hwnd: HWND, run: &mut WindowRun, key: EditKey) {
     refollow(hwnd, run, edit_us);
 }
 
+/// **阶段六批次 1（FR-8.2 / NFR-8.7）**：更新窗口控件的 hover，**只在变化时**重画。
+///
+/// # 为什么「只在变化时」是硬要求
+///
+/// `WM_MOUSEMOVE` 在 1000 Hz 的鼠标上每秒可以来上千条。无条件重画标题行
+/// （一次 `FillRect` + 三个图标 + N 次 `DrawTextW`）会把它变成一条持续烧 CPU 的路径，
+/// 而其中 99.9% 的帧与上一帧**完全相同**。
+///
+/// 所以本函数做两件事：算「现在指着哪个控件」，与上次比；**变了**才置
+/// `pending = body_only` 并 `InvalidateRect` 标题行那一条。
+///
+/// # 为什么失效的是「整个 body」而不是「标题行一条」
+///
+/// `DirtyRegion` 本批次仍是三个开关（body / status / whole）—— 给 chrome 开第四、
+/// 第五个开关是批次 3/4 的事（那时菜单栏与工具栏各自需要）。
+/// 现在用 `body_only` 的代价是「hover 变化时重画一屏正文」（亚毫秒）；
+/// 收益是 `dirty` 模块的每一条断言都不用改。hover 是**低频事件**（只在跨控件时变），
+/// 所以这条取舍在热路径上不可观测。
+fn note_chrome_hover(hwnd: HWND, x: i32, y: i32) {
+    let (next, mode) = with_cell(|c| {
+        let s = match c.state.as_ref() {
+            Some(s) => s,
+            None => return (None, crate::chrome_mode::ChromeMode::Classic),
+        };
+        // classic 下 chrome 不存在，hover 恒为 `None`。
+        if s.chrome_mode == crate::chrome_mode::ChromeMode::Classic {
+            return (None, s.chrome_mode);
+        }
+        let hit = crate::chrome::hit(&s.chrome, x, y);
+        let h = match hit {
+            crate::chrome::Hit::WindowButton(i) => Some(i),
+            _ => None,
+        };
+        (h, s.chrome_mode)
+    });
+    if mode == crate::chrome_mode::ChromeMode::Classic {
+        return;
+    }
+    let changed = with_cell(|c| {
+        let Some(s) = c.state.as_mut() else {
+            return false;
+        };
+        if s.hover_chrome_button == next {
+            return false;
+        }
+        s.hover_chrome_button = next;
+        s.pending = DirtyRegion::body_only();
+        true
+    });
+    if changed {
+        // 只失效标题行那一条：`body_only` 已经让 `WM_PAINT` 重画正文，
+        // 而 `InvalidateRect` 这一条让**系统**也认为标题行脏了（否则它在
+        // `UpdateWindow` 之前不会被擦）。两者一起覆盖「标题行 + 正文」。
+        let (w, h) = client_size(hwnd);
+        let _ = (w, h);
+        let rects = with_cell(|c| c.state.as_ref().map(|s| s.chrome)).unwrap_or_default();
+        if !rects.title.is_empty() {
+            // SAFETY: hwnd 有效；rect 是栈上值。
+            unsafe {
+                let r = RECT {
+                    left: rects.title.left,
+                    top: rects.title.top,
+                    right: rects.title.right,
+                    bottom: rects.title.bottom,
+                };
+                let _ = InvalidateRect(Some(hwnd), Some(&r), false);
+                let _ = UpdateWindow(hwnd);
+            }
+        }
+    }
+}
+
+/// **阶段六批次 1（FR-8.2 / 8.3）**：chrome 上的点击。返回 `true` = **已吞掉**。
+///
+/// # 它处理哪几种
+///
+/// | 命中 | 动作 |
+/// |---|---|
+/// | `WindowButton(0)` | `ShowWindow(SW_MINIMIZE)` |
+/// | `WindowButton(1)` | `SW_MAXIMIZE` / `SW_RESTORE`（看当前是不是最大化） |
+/// | `WindowButton(2)` | `WM_CLOSE` —— 走**已有的**未保存确认链，不新开退出路径 |
+/// | `Tabs` | 交给 `tabbar::hit_test`（与 classic 那条路径同一个函数） |
+/// | `Overflow` / `Menu` / `Toolbar` / `PathChip` / `ChromeBlank` / `TitleBlank` | 吞掉 |
+/// | `None` | 返回 `false`，让 `apply_click` 继续问正文 |
+///
+/// `TitleBlank` 实际上到不了这里（`WM_NCHITTEST` 已经把它变成窗口拖动），
+/// 但它也必须吞掉 —— 万一某个平台不派发拖动，光标跳到正文第一行是更坏的结果。
+///
+/// # 拖动不触发任何 chrome 动作
+///
+/// 与标签栏那条纪律相同：拖选的语义是「在正文里扩选」，而用户往上拖到标题行
+/// 很常见。那时切标签 / 最小化窗口都不能发生。
+fn chrome_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, drag: bool) -> bool {
+    let (mode, rects) = with_cell(|c| {
+        c.state
+            .as_ref()
+            .map(|s| (s.chrome_mode, s.chrome))
+            .unwrap_or((crate::chrome_mode::ChromeMode::Classic, crate::chrome::ChromeRects::default()))
+    });
+    if mode == crate::chrome_mode::ChromeMode::Classic {
+        return false;
+    }
+    match crate::chrome::hit(&rects, x, y) {
+        crate::chrome::Hit::WindowButton(i) => {
+            if !drag {
+                window_button_click(hwnd, i);
+            }
+            true
+        }
+        crate::chrome::Hit::Tabs => {
+            if !drag {
+                // 与 classic 那条路径**同一个函数**（含 `first` 偏移）。
+                let layout = with_cell(|c| {
+                    c.state
+                        .as_ref()
+                        .map(|s| s.tabs_last_layout.clone())
+                        .unwrap_or_default()
+                });
+                if let crate::tabbar::Hit::Tab(i) = crate::tabbar::hit_test(&layout, x, y) {
+                    activate_document(hwnd, run, i);
+                }
+            }
+            true
+        }
+        // 其余全是「chrome 里的非正文区域」—— 吞掉。
+        crate::chrome::Hit::Overflow
+        | crate::chrome::Hit::Menu
+        | crate::chrome::Hit::Toolbar
+        | crate::chrome::Hit::PathChip
+        | crate::chrome::Hit::ChromeBlank
+        | crate::chrome::Hit::TitleBlank => true,
+        crate::chrome::Hit::None => false,
+    }
+}
+
+/// **阶段六批次 1（FR-8.2）**：窗口控件被点击。
+///
+/// # 关闭为什么发 `WM_CLOSE` 而不是直接退出
+///
+/// `WM_CLOSE` 是**关窗请求**的既有唯一入口（`--chrome=classic` 下系统 × 也发它）。
+/// 走它，未保存确认面板、崩溃备份、`--quit-without-save` 全部照常生效 ——
+/// 自己调 `DestroyWindow` 会绕过那一整条链。
+fn window_button_click(hwnd: HWND, index: usize) {
+    use windows::Win32::UI::WindowsAndMessaging::{SW_MINIMIZE, SW_RESTORE};
+    match index {
+        0 => {
+            // SAFETY: hwnd 有效；`SW_MINIMIZE` 只改窗口状态。
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(hwnd, SW_MINIMIZE);
+            }
+        }
+        1 => {
+            let maximized = with_cell(|c| c.state.as_ref().is_some_and(|s| s.window_maximized));
+            let cmd = if maximized {
+                SW_RESTORE
+            } else {
+                windows::Win32::UI::WindowsAndMessaging::SW_MAXIMIZE
+            };
+            // SAFETY: 同上。
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(hwnd, cmd);
+            }
+            // 最大化状态会在紧随其后的 `WM_SIZE` 里刷新；这里不抢先写，
+            // 免得「写了一个与系统不一致的值」。
+        }
+        _ => {
+            // **走既有的关窗链**（未保存确认 / 备份 / 强制退出都在那里）。
+            // SAFETY: hwnd 有效；`WM_CLOSE` 只是投一条消息（`DefWindowProcW` 会转成
+            // `DestroyWindow`，而我们的 `wnd_proc` 在 `WM_CLOSE` 上是投邮箱）。
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    Some(hwnd),
+                    WM_CLOSE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+    }
+}
+
 /// 鼠标命中 → 光标（单击定位、双击选词、三击选行、拖动扩选）。
 ///
 /// # 批次 1.2：先问标签栏，**再**问正文
@@ -8673,6 +9009,22 @@ fn apply_click(
     alt: bool,
     ctrl: bool,
 ) {
+    // ── 阶段六批次 1：窗口 chrome **最先问** ────────────────────────────
+    //
+    // # 为什么它在浮层之前
+    //
+    // chrome 是**常驻最高层**（标题行 + 窗口控件），而快速打开浮层盖的是**正文**
+    // 那一片。用户在标题行上点 × 时不该被浮层截走 —— 那会让「关窗口」变成
+    // 「选中一个文件」。所以 chrome 的命中排在所有正文侧元素之前。
+    //
+    // # 为什么这里只处理 chrome 那几种，其余 return
+    //
+    // 与 `apply_click` 的整条纪律一致：**吞掉 = return**。落在 chrome 里但不在
+    // 任何控件上（标题行空白，但 `WM_NCHITTEST` 已经把它变成拖动窗口了 ——
+    // 走到这里只可能是 classic 或极端情况）也 return，不让光标跳到正文第一行。
+    if chrome_click(hwnd, run, x, y, drag) {
+        return;
+    }
     // **批次 2.2**：快速打开浮层开着时，它**最先**问，而且是**最后一道**门。
     //
     // # 为什么它排在侧边栏之前
@@ -9217,7 +9569,9 @@ fn refollow_with(hwnd: HWND, run: &mut WindowRun, edit_us: u64, sync: bool) {
     // **锁外**取一次度量（`gutter` 后面两处 `caret_pixel` 要用；它们在那段
     // `with_cell` 闭包内部，**不能**再自己取 `CELL` —— 见 `metrics_for` 的文档）。
     let (char_w, row_h, gutter_w) = metrics(hwnd);
-    let body_h = (h - view::scaled_status_bar_height(scale)).max(0);
+    // **阶段六批次 1**：正文可用高度由 `body_height_for` 给（扣 chrome 三行）——
+    // 与 `draw_frame` 用的**同一份** `chrome::layout`。
+    let body_h = body_height_for(w, h, scale);
     let page_rows = crate::scroll::rows_for_height(body_h, row_h);
     // **修复（选区偏移）**：列数的唯一来源，与绘制侧同一个 `text_x`。
     let columns = body_columns(hwnd, w);
@@ -10360,8 +10714,21 @@ fn confirm_prompt(hwnd: HWND, run: &mut WindowRun) {
 /// 「要不要有标签栏」是产品决定（与 `Documents::cycle` 在单缓冲时返回 `false`
 /// 是同一条），判据写在这里**一处**，于是 `paint` 与点击命中都不必再判一次。
 fn refresh_tabs(run: &mut WindowRun) {
-    // 只有一个文档时不画：一个标签的标签栏除了占 26 px 之外不告诉用户任何事。
-    if run.documents.len() <= 1 {
+    // 只有一个文档时，`--chrome=classic` 下**不画**标签栏：
+    // 一个标签的标签栏除了占 26 px 之外不告诉用户任何事。
+    //
+    // # 阶段六批次 1：`--chrome=modern` 下仍然要填
+    //
+    // 那时它不画在正文区顶部，而是供**标题行**里的「活动标题单元」用
+    // （PLAN §2.3.1 拍板：单文档时标题行画脏标记 + 文件名 + 关闭格）。
+    // 所以判据从「文档数 > 1」变成「文档数 > 1 **或** chrome 开着」——
+    // 而 classic 那条路径的行为**逐字节不变**（那正是 `is_visible()` 的判据）。
+    // **阶段六批次 1**：模式从 `run` 读（**不取 `CELL` 锁**）—— 本函数有 20 个
+    // 调用点，其中若干个在 `with_cell` 闭包里（`set_content` / `apply_click` 那几条）。
+    // 在闭包里再取一次同一把 `Mutex` 会**自我死锁** —— `app.rs` 里已经有过
+    // 一次完全相同的事故（见 `metrics_for` 的文档）。
+    let modern = run.chrome == crate::chrome_mode::ChromeMode::Modern;
+    if run.documents.len() <= 1 && !modern {
         with_cell(|c| {
             if let Some(s) = c.state.as_mut() {
                 s.tabs = None;
@@ -10866,6 +11233,103 @@ fn paint(hwnd: HWND, hdc: HDC) {
             }
         });
     }
+
+    // ── ①.7 阶段六批次 1：窗口 chrome 的几何与内容 ──────────────────────
+    //
+    // # 三件事在这里一次算完
+    //
+    // ① 模式（`chrome_mode`）决定「哪几条带在画」；
+    // ② `chrome::layout` 按**这一帧**的客户区宽高算出九个矩形 —— 唯一几何；
+    // ③ 标题行里放什么：≥2 个文档放标签槽位，**1 个文档放「活动标题单元」**
+    //    （你拍板的决策，PLAN §2.3.1）。
+    //
+    // # 与 `tabs_frame` 的互斥
+    //
+    // `chrome.is_some()` 时标签在标题行里，`tabs_frame` 必须是 `None` ——
+    // 否则同一批标签会被画两遍（一遍在标题行、一遍在正文区顶部）。
+    // 所以下面 `Frame::tabs` 的赋值要跟着改（见那里的三元表达式）。
+    let (chrome_mode, maximized, hover_button) = with_cell(|c| {
+        c.state
+            .as_ref()
+            .map(|s| (s.chrome_mode, s.window_maximized, s.hover_chrome_button))
+            .unwrap_or((crate::chrome_mode::ChromeMode::Classic, false, None))
+    });
+    let chrome_frame = if chrome_mode == crate::chrome_mode::ChromeMode::Classic {
+        None
+    } else {
+        let scale = projectdocs_platform::dpi_scale(hwnd);
+        // 标签数决定要不要给溢出钮留位置。`tabbar::layout` 会告诉我们「放不下」，
+        // 但那是**内容层**的判断，这里只需要「有没有溢出」这个布尔。
+        let n_docs = tabs.as_ref().map(|t| t.titles.len()).unwrap_or(0);
+        let has_overflow = n_docs > 1 && {
+            // 用同一个可用宽度问一次「挤不挤得下」：`tabbar::layout` 在放不下时
+            // 返回的 `slots` 会少 —— 所以「slots 数 < 文档数」就是溢出的判据。
+            let margin = (crate::chrome::TABS_MARGIN as f32 * scale).round() as i32;
+            let avail = (w - margin * 2 - (crate::chrome::WINDOW_BUTTON_W as f32 * scale).round() as i32 * 3)
+                .max(0);
+            let stub: Vec<String> = vec![String::new(); n_docs];
+            let probe = crate::tabbar::layout(&stub, avail, scale, None);
+            probe.slots.len() < n_docs
+        };
+        let rects = crate::chrome::layout(
+            w,
+            h,
+            scale,
+            chrome_mode.rows(),
+            has_overflow,
+            view::scaled_status_bar_height(scale),
+        );
+        // 标题行里的内容：多文档 → 标签槽位；单文档 → 活动标题单元。
+        let (tab_strip, single) = match tabs.as_ref() {
+            Some(strip) if strip.titles.len() >= 2 => {
+                let stub: Vec<String> = vec![String::new(); strip.titles.len()];
+                // **FR-8.3.10**：把活动标签传进去，于是「切到被挤掉的标签」时
+                // 标签区会滚动到让它可见（classic 那条路径不滚动）。
+                let layout =
+                    crate::tabbar::layout_in_active(&rects.tabs, &stub, scale, strip.active);
+                (
+                    Some(view::TabStrip {
+                        layout,
+                        titles: strip.titles.clone(),
+                        active: strip.active,
+                        dirty: strip.dirty.clone(),
+                    }),
+                    None,
+                )
+            }
+            Some(strip) => (None, strip.titles.first().cloned()),
+            None => (None, None),
+        };
+        let dirty = tabs
+            .as_ref()
+            .map(|t| t.dirty.first().copied().unwrap_or(false))
+            .unwrap_or(false);
+        Some(view::ChromeBand {
+            rects,
+            tabs: tab_strip,
+            single_title: single,
+            dirty,
+            hover_button,
+            maximized,
+        })
+    };
+    // 写回这一帧的几何（命中测试与 `invalidate` 读它）。
+    if let Some(band) = &chrome_frame {
+        with_cell(|c| {
+            if let Some(s) = c.state.as_mut() {
+                s.chrome = band.rects;
+                // **标签的几何也要写回**：`chrome_click` 里的 `Tabs` 分支用
+                // `tabs_last_layout` + `tabbar::hit_test`（与 classic 同一条路）。
+                // chrome 开着时那份布局是**标题行里的**（含 `first` 滚动偏移）——
+                // 不写的话，点第 0 个槽位会切到标签 0 而不是它真正代表的那一个。
+                if let Some(strip) = &band.tabs {
+                    s.tabs_last_layout = strip.layout.clone();
+                } else {
+                    s.tabs_last_layout = crate::tabbar::TabLayout::default();
+                }
+            }
+        });
+    }
     // **批次 2.1**：同一件事对侧边栏做一遍 —— 点击命中读的是这一份
     // （**上一帧真的画出去**的那份，见 `AppState::tree_last_layout`）。
     if let Some(panel) = &tree_panel {
@@ -10928,7 +11392,15 @@ fn paint(hwnd: HWND, hdc: HDC) {
         // 「换主题」在绘制路径上没有增加任何分支。
         theme: &theme,
         // **批次 1.2**：标签栏。`None` = 这一帧不画（只有一个文档 / 顶部通道被占）。
-        tabs: tabs_frame.as_ref(),
+        //
+        // **阶段六批次 1**：chrome 开着时**恒 `None`** —— 那时标签在标题行里
+        // （`chrome_frame.tabs`），把它同时填在这里会让同一批标签被画两遍。
+        // 见 `view::Frame::chrome` 的文档「同一个标签列表，两种画法」。
+        tabs: if chrome_frame.is_some() {
+            None
+        } else {
+            tabs_frame.as_ref()
+        },
         // **批次 2.1**：文件树侧边栏（`None` = 不画）与「其余内容的左缘」。
         // 侧边栏关着时 `tree` 是 `None`、`left_edge` 是 0 —— 绘制路径
         // 与 2.1 之前逐字节相同（见 `view::Frame::tree` 的文档）。
@@ -10949,6 +11421,8 @@ fn paint(hwnd: HWND, hdc: HDC) {
         // 与左边那条侧栏通道**结构上不相交**（见 `view::Frame::preview` 的文档）——
         // 于是它可以与大纲 / 文件树 / 结果列表同时开着，`left_edge` 仍然只有一个来源。
         preview: preview_panel.as_ref(),
+        // **阶段六批次 1**：窗口 chrome（`None` = `--chrome=classic`，今天那条路径）。
+        chrome: chrome_frame.as_ref(),
     };
     // ── R5：滚动帧计时（只在 `PDC_DEBUG_SCROLL=1` 时记）────────────────
     //
@@ -10978,7 +11452,15 @@ fn paint(hwnd: HWND, hdc: HDC) {
     // 正文整体下移了 `stats.tab_bar_height`，所以这里把 y 补上它 —— 否则候选框会
     // 比光标高出一条标签栏。
     if let Some(caret) = caret_px {
-        let shifted = (caret.0, caret.1 + stats.tab_bar_height, caret.2, caret.3);
+        // **阶段六批次 1**：chrome 开着时正文从 `body.top` 起（三行 chrome 的高度），
+        // classic 时还是 `tab_bar_height`（标签栏那一条）。两者都是「光标上方被占掉
+        // 多少像素」，所以用同一个加法 —— 只是那个数的来源随模式变。
+        let above = if stats.chrome_h > 0 {
+            stats.chrome_h
+        } else {
+            stats.tab_bar_height
+        };
+        let shifted = (caret.0, caret.1 + above, caret.2, caret.3);
         if let Some(point) = crate::ime::composition_point(Some(shifted), (0, 0)) {
             crate::ime::place_at_caret(hwnd, point);
         }
@@ -11322,6 +11804,180 @@ pub fn apply_scroll(hwnd: HWND, run: &mut WindowRun, request: crate::scroll::Scr
         eprintln!("scroll move: top_line={new_top} bytes={bytes} status_changed={status_changed}");
     }
     let _ = (page_rows, columns);
+}
+
+/// **阶段六批次 1（FR-8.1）**：`WM_NCCALCSIZE` —— 决定客户区覆盖多大。
+///
+/// # 配方（阶段六批次 0 探针实测，三条缺一不可）
+///
+/// | 情形 | 返回 | 为什么 |
+/// |---|---|---|
+/// | `classic` | 交回 `DefWindowProcW` | 系统标题栏要它自己的 NC 区 |
+/// | `modern` + `wParam == FALSE` | 交回 `DefWindowProcW` | 这条消息的 `FALSE` 形式是「告诉我默认值」，不该动 |
+/// | `modern` + `wParam == TRUE` + 未最大化 | `LRESULT(0)` | **0 = 客户区覆盖整个窗口**（自绘标题栏的前提） |
+/// | `modern` + `wParam == TRUE` + 最大化 | `LRESULT(0)`，但先内缩 | 最大化时窗口会溢出到屏幕边框之外，必须收回工作区 |
+///
+/// # 最大化为什么不能用 `SM_CXSIZEFRAME`
+///
+/// 阶段六批次 0 实测：`SM_CXSIZEFRAME`(5) 与 `SM_CXPADDEDBORDER`(8) 在 96 与 192 DPI 下
+/// **取值相同**（它们不随 DPI 变），而最大化时窗口溢出的那一圈随 DPI 变。
+/// 用常量会得到 `client ≠ work_area`（实测差 94 px 高）。
+///
+/// 可靠做法是**现算**：`(窗口宽 − 工作区宽) / 2` 就是每边该收多少。
+fn nccalc(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // # 为什么读 atomic 而不是 `AppState`
+    //
+    // 这条消息在 `CreateWindowExW` **期间**就到，那时 `AppState` 还不存在
+    // （它要到第一次 `set_content` 才建出来）。`CHROME_MODE` 是 `run_window`
+    // 在建窗**之前**写好的 —— 顺序见那里 ①.5 步。
+    let modern = chrome_mode_from_u8(CHROME_MODE.load(std::sync::atomic::Ordering::Relaxed))
+        == crate::chrome_mode::ChromeMode::Modern;
+    // classic / 没有状态 / wParam=FALSE：全部交回系统。
+    if !modern || wparam.0 == 0 {
+        return unsafe { DefWindowProcW(hwnd, WM_NCCALCSIZE, wparam, lparam) };
+    }
+    // SAFETY: `WM_NCCALCSIZE` 的 `wParam == TRUE` 形式下 lParam 是
+    // `NCCALCSIZE_PARAMS*`（Win32 文档保证）。本函数只在该分支里解引用它。
+    unsafe {
+        if IsZoomed(hwnd).as_bool() {
+            let p = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
+            if let Some((work_w, work_h, work_l, work_t)) = work_area_rect() {
+                let mut wr = RECT::default();
+                let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut wr);
+                let dx = ((wr.right - wr.left) - work_w) / 2;
+                let dy = ((wr.bottom - wr.top) - work_h) / 2;
+                p.rgrc[0].left = work_l + dx;
+                p.rgrc[0].top = work_t + dy;
+                p.rgrc[0].right = work_l + dx + work_w;
+                p.rgrc[0].bottom = work_t + dy + work_h;
+            }
+        }
+    }
+    // 0 = 系统不再做任何 NC 计算 → 客户区 = 整个窗口。
+    LRESULT(0)
+}
+
+/// 显示器工作区：`(宽, 高, 左, 上)`。取不到时 `None`（那时不内缩，交回系统的默认 NC）。
+///
+/// 用 `SPI_GETWORKAREA` 而不是 `MonitorFromWindow` + `GetMonitorInfoW`：
+/// 后者要多两个 API 与一个结构体，而本项目的窗口从不跨屏摆放（坐标是常量）。
+/// 代价是**多显示器时它总是报主屏的工作区** —— 那条限制写在附录里，不在本函数里藏。
+fn work_area_rect() -> Option<(i32, i32, i32, i32)> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SystemParametersInfoW, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    };
+    let mut r = RECT::default();
+    // SAFETY: r 是栈上结构；SPI_GETWORKAREA 只写它。
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some(&mut r as *mut RECT as *mut core::ffi::c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .is_ok();
+    ok.then(|| (r.right - r.left, r.bottom - r.top, r.left, r.top))
+}
+
+/// **阶段六批次 1（FR-8.1 / 8.2）**：`WM_NCHITTEST` —— 这一点算什么部件。
+///
+/// # 它决定四件事
+///
+/// | 返回 | 行为 |
+/// |---|---|
+/// | `HTCAPTION`（标题行空白） | 拖动窗口、双击最大化、**Aero Snap**（拖到屏幕边缘吸附） |
+/// | `HTLEFT…HTBOTTOMRIGHT`（四周 4 逻辑像素） | 缩放窗口，光标由系统给 |
+/// | `HTCLIENT`（其余） | 正常客户区（菜单栏/工具栏/正文的点击照常走 `WM_LBUTTONDOWN`） |
+/// | `classic` 模式 | **一律交回 `DefWindowProcW`** —— 系统标题栏的拖动/缩放交给系统 |
+///
+/// # 为什么空白处必须返回 `HTCAPTION` 而不是自己实现拖动
+///
+/// 自己实现拖动要 `SetCapture` + 跟 `WM_MOUSEMOVE` + 自己算 `SetWindowPos`，
+/// 而且**拿不到 Aero Snap**（吸附判定在系统内部的标题栏拖动循环里）。
+/// 返回 `HTCAPTION` 就是把那次拖动交给系统 —— 吸附、双击最大化、拖到边缘分屏全部免费。
+///
+/// # 为什么这里读缓存的 `window_maximized` 而不是调 `IsZoomed`
+///
+/// `WM_NCHITTEST` 在鼠标每移动一个像素时就可能来一条。`IsZoomed` 是一次系统调用，
+/// 而「现在是不是最大化」在两次 `WM_SIZE` 之间不会变 —— 缓存由 `paint` / `WM_SIZE` 刷新。
+fn nchittest(hwnd: HWND, lparam: LPARAM) -> LRESULT {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP,
+        HTTOPLEFT, HTTOPRIGHT,
+    };
+    // 同 `nccalc`：读 atomic（`AppState` 可能还不存在）。
+    let modern = chrome_mode_from_u8(CHROME_MODE.load(std::sync::atomic::Ordering::Relaxed))
+        == crate::chrome_mode::ChromeMode::Modern;
+    if !modern {
+        // classic：系统标题栏的拖动/缩放/双击全交给系统。
+        return unsafe { DefWindowProcW(hwnd, WM_NCHITTEST, WPARAM(0), lparam) };
+    }
+    // `lParam` 是**屏幕**坐标（`WM_NCHITTEST` 的约定）。
+    let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+    let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+    let mut wr = RECT::default();
+    // SAFETY: hwnd 有效；wr 是栈上结构。
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut wr);
+    }
+    let (maximized, band) = with_cell(|c| {
+        let s = c.state.as_ref();
+        let max = s.is_some_and(|s| s.window_maximized);
+        let scale = s.map(|_| projectdocs_platform::dpi_scale(hwnd)).unwrap_or(1.0);
+        (max, (crate::chrome::RESIZE_BAND as f32 * scale).round() as i32)
+    });
+    // 最大化时**没有可缩放边缘**（否则会在屏幕上拖出一个比工作区大的窗口）。
+    if !maximized {
+        let left = sx < wr.left + band;
+        let right = sx >= wr.right - band;
+        let top = sy < wr.top + band;
+        let bottom = sy >= wr.bottom - band;
+        let code = if top && left {
+            HTTOPLEFT
+        } else if top && right {
+            HTTOPRIGHT
+        } else if bottom && left {
+            HTBOTTOMLEFT
+        } else if bottom && right {
+            HTBOTTOMRIGHT
+        } else if left {
+            HTLEFT
+        } else if right {
+            HTRIGHT
+        } else if top {
+            HTTOP
+        } else if bottom {
+            HTBOTTOM
+        } else {
+            // 落到下面「标题行空白 / 客户区」的判断。
+            windows::Win32::UI::WindowsAndMessaging::HTNOWHERE
+        };
+        if code != windows::Win32::UI::WindowsAndMessaging::HTNOWHERE {
+            return LRESULT(code as isize);
+        }
+    }
+    // 客户区坐标（`chrome::hit` 用的是客户区坐标）。
+    let mut pt = windows::Win32::Foundation::POINT { x: sx, y: sy };
+    // SAFETY: hwnd 有效；pt 是栈上值。
+    unsafe {
+        let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
+    }
+    let rects = with_cell(|c| c.state.as_ref().map(|s| s.chrome)).unwrap_or_default();
+    match crate::chrome::hit(&rects, pt.x, pt.y) {
+        // **标题行空白 → 拖动窗口**（这一条是 Aero Snap 的来源）。
+        crate::chrome::Hit::TitleBlank => LRESULT(HTCAPTION as isize),
+        // 其余 chrome 元素（窗口控件 / 标签 / 溢出钮 / 菜单 / 工具栏 / 路径条）
+        // 都是**客户区**里的控件：返回 `HTCLIENT`，让 `WM_LBUTTONDOWN` 正常到来。
+        crate::chrome::Hit::WindowButton(_)
+        | crate::chrome::Hit::Overflow
+        | crate::chrome::Hit::Tabs
+        | crate::chrome::Hit::Menu
+        | crate::chrome::Hit::Toolbar
+        | crate::chrome::Hit::PathChip
+        | crate::chrome::Hit::ChromeBlank
+        | crate::chrome::Hit::None => LRESULT(HTCLIENT as isize),
+    }
 }
 
 /// 把脏区域翻译成 `InvalidateRect` 并同步重绘（`UpdateWindow`）。
@@ -11733,6 +12389,9 @@ mod tests {
             hwnd: HWND(std::ptr::null_mut()),
             documents: crate::documents::Documents::single(buffer),
             layer: Layer::Eager,
+            // **阶段六批次 1**：测试走 classic —— 与生产缺省一致，
+            // 于是这些测试测的仍是「今天那条路径」。
+            chrome: crate::chrome_mode::ChromeMode::Classic,
             dpi_ok: true,
             painted: true,
             first_frame: FrameStats::default(),
@@ -15846,6 +16505,48 @@ fn update_search_visible(run: &mut WindowRun) {
 
 
 
+/// **阶段六批次 1（FR-8.11 / PLAN §1.6）**：正文可用高度（物理像素）。
+///
+/// # 它扣什么
+///
+/// `客户区高 − chrome 三行 − 状态栏` —— 三者都来自**同一个** `chrome::layout`。
+/// 这是 `page_rows` 的唯一来源（`WM_SIZE`、`refollow`、`current_grid` 三处都调它）。
+///
+/// # 它修掉的那条既有偏差
+///
+/// 批次 1 之前这里是 `h − 状态栏`，而 `draw_frame` 又把正文下移了标签栏高度 ——
+/// 于是「`page_rows` 以为能显示 N 行、实际只画得下 N-1 行」，`PageDown` 每次
+/// 少走一行。`view.rs` 里那段注释如实记着这个取舍（「版本 A 多排一行」）。
+///
+/// chrome 变成三行之后那条偏差会放大到两三行，所以本批次把它改对：
+/// **绘制与 `page_rows` 用同一份几何**（`chrome::layout` 算的那个 `body`）。
+///
+/// # 为什么 classic 下与昨天逐字节相同
+///
+/// `ChromeRows::NONE` 时 `chrome_h == 0`，于是 `body.top == 0`、
+/// `body.height() == h − 状态栏` —— 与批次 1 之前那个表达式**完全相等**。
+/// # 为什么它不收 `HWND`
+///
+/// 它只依赖「客户区宽高 + DPI + chrome 模式 + 状态栏高」四个数，而 `HWND` 在这里
+/// 唯一的用途是取 DPI —— 那是调用方每次都已经握着的值（`scale`）。
+fn body_height_for(w: i32, h: i32, scale: f32) -> i32 {
+    let rows = with_cell(|c| {
+        c.state
+            .as_ref()
+            .map(|s| s.chrome_mode.rows())
+            .unwrap_or(crate::chrome::ChromeRows::NONE)
+    });
+    let rects = crate::chrome::layout(
+        w,
+        h,
+        scale,
+        rows,
+        false,
+        view::scaled_status_bar_height(scale),
+    );
+    rects.body.height()
+}
+
 /// 正文字体的实际像素度量：`(字宽, 行高, 行号槽宽)`。
 ///
 /// # 数据来源：**GDI 实测**，不是猜（这是一条真 bug 的修复）
@@ -15901,7 +16602,8 @@ fn current_grid(hwnd: HWND) -> crate::caret::Grid {
     let (w, h) = client_size(hwnd);
     let scale = projectdocs_platform::dpi_scale(hwnd);
     let (_, row_h, _) = metrics(hwnd);
-    let body_h = (h - view::scaled_status_bar_height(scale)).max(0);
+    // **阶段六批次 1**：与 `WM_SIZE` / `refollow` 同一个正文高度来源。
+    let body_h = body_height_for(w, h, scale);
     let top = with_cell(|c| {
         c.state
             .as_ref()

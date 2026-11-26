@@ -156,6 +156,12 @@ impl ChromeRows {
     };
 
     /// 三条全开（批次 4 之后的最终形态）。
+    ///
+    /// `dead_code` 的理由：它现在只被 `--chrome-probe --all` 与单测用到，
+    /// 而生产路径要等批次 3（菜单栏）与批次 4（工具栏）各自打开自己那一条。
+    /// 留着它是因为「三条全开」这组几何**现在**就必须正确 —— `chrome` 的单测
+    /// 用它验证「带不重叠 / 高度守恒」，而那两条不变量与「哪几条带已实现」无关。
+    #[allow(dead_code)]
     pub const ALL: Self = Self {
         title: true,
         menu: true,

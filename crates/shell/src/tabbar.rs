@@ -173,6 +173,16 @@ pub struct TabLayout {
     /// 它比所有 `slots` 宽（从 0 到客户区右缘）：标签栏的**底色**要铺满整条，
     /// 否则右边那截空带会露出正文背景，看起来像「标签栏断了一截」。
     pub bar: Option<TabRect>,
+    /// **阶段六批次 1（FR-8.3.10）**：第一个**画出来的**槽位对应第几个标签。
+    ///
+    /// # 为什么它必须是一个字段
+    ///
+    /// `--chrome=modern` 下标签会在标题行里**滚动**（活动标签必可见）。于是
+    /// 「屏幕上第 0 个槽位」可能属于第 7 个标签 —— 命中测试必须知道这个偏移，
+    /// 否则点第 0 个槽位会切到标签 0 而不是 7。
+    ///
+    /// classic 路径（`layout`）恒为 0（不滚动）。
+    pub first: usize,
 }
 
 impl TabLayout {
@@ -201,12 +211,22 @@ impl TabLayout {
         self.slots.iter().position(|r| x >= r.left && x < r.right)
     }
 
-    /// `(x, y)` 落在第几个标签里（含 `y` 的判据）。
+    /// `(x, y)` 落在第几个**标签**里（含 `y` 的判据）。
     ///
     /// 它是 [`TabRect::contains`] 的**唯一**生产调用点 —— 两个函数一起构成
     /// 「一个点属于哪个标签」的全部判据。
+    ///
+    /// # 阶段六批次 1：返回值已加上 `first` 偏移
+    ///
+    /// `--chrome=modern` 下标签会在标题行里滚动，于是「屏幕上第 0 个槽位」可能
+    /// 属于第 7 个标签。返回的是**标签号**（不是槽位号）—— 调用方拿去
+    /// `activate_document(i)` 时不需要再换算。classic 路径 `first` 恒 0，所以
+    /// 这条偏移在那里是恒等变换（与批次 1.2 逐字节相同）。
     pub fn tab_at(&self, x: i32, y: i32) -> Option<usize> {
-        self.slots.iter().position(|r| r.contains(x, y))
+        self.slots
+            .iter()
+            .position(|r| r.contains(x, y))
+            .map(|i| i + self.first)
     }
 }
 
@@ -326,7 +346,122 @@ pub fn tabbar_visible(top_channel: Option<TopChannel>) -> bool {
     top_channel.is_none()
 }
 
-/// 算一帧的标签栏布局。
+/// **阶段六批次 1（FR-8.3 / 8.3.10）**：在**标题行里的那块区域**排标签槽位。
+///
+/// # 与 [`layout`] 的关系：同一个算法的两个入口
+///
+/// `layout(client_width, …, top_channel)` 是批次 1.2 那条「标签栏在正文区顶部、
+/// 要给顶部通道让位」的入口 —— `--chrome=classic` 仍然用它。
+/// 本函数是 `--chrome=modern` 的入口：区域由 `chrome::ChromeRects::tabs` 给定，
+/// **不让位**（标签在标题行，与正文顶部通道不在同一块像素上）。
+///
+/// # 三处与 `layout` 的实质差异
+///
+/// | 项 | `layout`（classic） | 本函数（modern） |
+/// |---|---|---|
+/// | 坐标 | 从 0 起（相对客户区） | 从 `region.left` 起（相对客户区，**已是绝对坐标**） |
+/// | 让位 | `top_channel` 被占 → 空布局 | **永不让位** |
+/// | 溢出 | 挤不下就不画（`break`） | 同样不画，但调用方会看到 `slots.len() < n` 从而给 `▾` 留位置 |
+///
+/// # 活动标签必在可见窗口内（FR-8.3.10）
+///
+/// 这是本函数与 `layout` 唯一**行为上**的加强：`layout` 从第一个标签开始排，
+/// 排不下就停 —— 于是第 20 个标签被 `Ctrl+Tab` 选中时它**根本不存在**（用户看不到
+/// 自己切到了哪）。
+///
+/// 本函数的做法是**滚动窗口**：先按等宽算出能放几个（`visible`），
+/// 再让 `first` 保证 `active ∈ [first, first + visible)`。
+///
+/// 返回布局本身；`first` 与「总共几个」由调用方从 `slots` 与 `titles.len()` 推。
+/// 为了让命中测试能正确处理「第 2 个槽位其实是第 7 个标签」，
+/// `TabLayout` 需要一个新的 `first` 字段 —— 见它的文档。
+///
+/// # 两个入口
+///
+/// | 函数 | 什么时候用 |
+/// |---|---|
+/// | [`layout_in_active`] | **生产路径**（`app::paint` 总把活动标签传进去） |
+/// | [`layout_in`] | 单测 / 「不滚动」形态（从第一个标签开始排） |
+pub fn layout_in_active(
+    region: &crate::chrome::Rect,
+    titles: &[String],
+    scale: f32,
+    active: Option<usize>,
+) -> TabLayout {
+    if titles.is_empty() || region.is_empty() {
+        return TabLayout::default();
+    }
+    let gap = scale_px(TAB_GAP, scale).max(0);
+    let n = titles.len();
+    let total_w = region.width();
+    // 每个标签的宽度：等宽，夹在 [MIN, MAX]。
+    let min_w = scale_px(MIN_TAB_WIDTH, scale).max(1);
+    let max_w = scale_px(MAX_TAB_WIDTH, scale).max(min_w);
+    // 「能放几个」按最小宽度算（保守）—— 于是不会出现「半个标签」。
+    let each = {
+        let want = (total_w - gap * (n as i32 - 1).max(0)) / n as i32;
+        want.clamp(min_w, max_w)
+    };
+    // 实际能放几个。
+    let visible = {
+        let mut k = 0i32;
+        let mut used = 0i32;
+        while (k as usize) < n {
+            let need = if k == 0 { each } else { each + gap };
+            if used + need > total_w {
+                break;
+            }
+            used += need;
+            k += 1;
+        }
+        k.max(0) as usize
+    };
+    if visible == 0 {
+        return TabLayout::default();
+    }
+    // 滚动窗口：让活动标签落在 [first, first + visible)。
+    let first = match active {
+        Some(a) if a >= visible => (a + 1 - visible).min(n - visible),
+        _ => 0,
+    };
+    let mut slots = Vec::with_capacity(visible);
+    let mut x = region.left;
+    for _ in 0..visible {
+        slots.push(TabRect {
+            left: x,
+            top: region.top,
+            right: x + each,
+            bottom: region.bottom,
+        });
+        x += each + gap;
+    }
+    TabLayout {
+        slots,
+        // **标签区整块当底带**：`draw_tab_strip` 靠 `bar` 定位「文字那一行」的
+        // 上下缘，且 `bar` 为 `None` 时它会**直接 return**（不画任何东西）。
+        // 标题行里的这块区域正是「底色铺满、文字垂直居中」那个矩形 ——
+        // 与 classic 那条路径的 `bar` 是同一个角色，只是坐标由 `chrome` 给。
+        bar: Some(TabRect {
+            left: region.left,
+            top: region.top,
+            right: region.right,
+            bottom: region.bottom,
+        }),
+        first,
+    }
+}
+
+/// [`layout_in_active`] 的便捷入口：不滚动（从第一个标签开始排）。
+///
+/// `dead_code` 的理由：生产路径全部走 `layout_in_active`（`app::paint` 总要把
+/// 活动标签传进去，否则 `Ctrl+Tab` 切到被挤掉的标签时用户看不到它）。
+/// 本函数是它的「无活动标签」形态，只被单测用来验证「不滚动时 `first == 0`」。
+#[allow(dead_code)]
+pub fn layout_in(region: &crate::chrome::Rect, titles: &[String], scale: f32) -> TabLayout {
+    layout_in_active(region, titles, scale, None)
+}
+
+/// 算一帧的标签栏布局（**classic** 路径：标签在正文区顶部）。
 ///
 /// # 输入
 ///
@@ -390,6 +525,8 @@ pub fn layout(
                 right: client_width,
                 bottom: bar_h,
             }),
+            // classic 路径不滚动。
+            first: 0,
         };
     }
     let min_w = scale_px(MIN_TAB_WIDTH, scale).max(1);
@@ -419,6 +556,8 @@ pub fn layout(
             right: client_width,
             bottom: bar_h,
         }),
+        // classic 路径不滚动。
+        first: 0,
     }
 }
 

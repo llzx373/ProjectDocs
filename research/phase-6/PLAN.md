@@ -8,14 +8,47 @@
 > 现状数字以 [phase-5/RESULTS-ui-pixels.md](../phase-5/RESULTS-ui-pixels.md) 与
 > [README](../../README.md) 为准。
 
-> **状态（2026-11-26 更新）：批次 −1 与 0 已交付，其余未开工。**
+> **状态（2026-11-26 更新）：批次 −1 / 0 / 1 已交付，其余未开工。**
 >
 > | 批次 | 状态 |
 > |---|---|
 > | **−1 文档与断言的既有分叉** | ✅ **已交付** |
 > | **0 探针与基线** | ✅ **已交付** —— **配方定为候选 A，Plan B 不触发** |
-> | 1–6 | ❌ 未开工 |
+> | **1 自绘标题栏（窗口层 + 几何）** | ✅ **已交付**（含 §2.3.1 单文档「活动标题单元」） |
+> | 2–6 | ❌ 未开工 |
 >
+> **批次 1 的结论**（详细取证见那里的提交说明与 `crates/shell/src/chrome.rs`）：
+>
+> 自绘标题行**已上屏且可用**，`--chrome=modern` 是 opt-in（缺省仍是 `classic`，
+> 与批次 1 之前逐字节一致）。三条实测：
+>
+> ```text
+> --chrome-probe --chrome=modern    → title_h=60 / body.top=60 / body.rows=12 / ok=true
+> --chrome-probe --chrome=classic   → chrome_h=0  / body.top=0  / body.rows=14 / ok=true
+> 真实窗口（192 DPI）                → window=1024x640 == client=1024x640（客户区覆盖整窗）
+> ```
+>
+> **批次 1 抓到并修掉的两个真 bug**（都只有像素级验收能发现）：
+>
+> 1. **`AppState` 建在第一次 `set_content`**，而 `run_window` 里「建窗之后」那次
+>    `chrome_mode` 赋值时状态还不存在 → 首帧按 `classic` 画（`body_h=501px` 在两种
+>    模式下**完全相同**，是这个 bug 的唯一指纹）。改为进程级 `CHROME_MODE` atomic，
+>    在建窗**之前**写（`WM_NCCALCSIZE` 在 `CreateWindowExW` 期间就到）。
+> 2. **行号槽竖带从 `tab_h` 铺起**，而 modern 下 `Frame::tabs` 是 `None` → `tab_h==0`
+>    → 整条标题行被行号槽底色刷掉，文件名只剩落在槽右缘之外的几个字符（`hello.md`
+>    → `o.md`）。改为从 `body_top`（= `text_top - top_pad`）铺起。
+>    所有几何断言、`DrawTextW` 矩形、`DirtyRegion` 当时**全绿** ——
+>    只有真画一帧再读像素才看得出。
+>
+> 实测：`cargo test --release -p projectdocs-shell` → **822 passed / 0 failed**
+> （批次 0 之后是 789，本批 +33 条断言）；conformance 20 passed；构建零警告。
+>
+> 启动 `startup` 基准成对跑（`PDC_CHROME` 切模式、各 15 次取 p50）：
+> modern 62.5 ms vs classic 63.6 ms —— **无回归**（本机当时噪声大，
+> `t1_us_min` modern 36.5 vs classic 50.7，modern 反而更好）。
+>
+> **仍未验证**：DWM 阴影与 Aero Snap（批次 0 就记着探针测不到，需人眼验收）。
+
 > **批次 0 的结论**（完整实测见 [RESULTS-batch-0.md](RESULTS-batch-0.md)）：
 >
 > 候选 A 成立、候选 B 不成立。三条缺一不可的修正：
@@ -1137,21 +1170,48 @@ README「多主题」那一行的「5×13 项 BGR 断言」同步改成「5×28 
 
 ### 批次 1：自绘标题栏 + 窗口控件（FR-8.1 / 8.2 / 8.10 的 `--chrome`）
 
-交付：`chrome.rs`、`dirty.rs` 扩展、`view::draw_title_row`、窗口样式与消息分支、
+**状态：✅ 已交付（2026-11-26）。**
+
+交付：`chrome.rs`、`view::draw_title_row`、窗口样式与消息分支、
 三条 chrome 带里**只开 title**（menu/toolbar 高 0）、`--chrome=modern|classic`、
-`--chrome-probe`、像素测试第 1/2/7 组。
+`--chrome-probe`、像素测试 `view/chrome_pixel_tests.rs`（8 条）。
 
-验收：
+**与计划的偏离（一项，说清楚）**：
 
-- `--chrome=modern` 下无系统标题栏、拖动/双击/吸附/四边缩放/系统菜单全部可用（截图 + 探针）；
-- 最大化时 chrome 完整、不盖任务栏；
-- `--chrome=classic` 的 `t1_us_min` 与批次 0 基线差 ≤ 2 ms；
-- 滚动帧仍只失效 **1** 个矩形（`dirty::rects` 单测）；
-- 侧栏 / 预览 / 顶部通道都从 `body.top` 起（像素测试第 7 组）。
+- **`dirty.rs` 没有扩展**。计划里要给 chrome 开第四、第五个开关，实际没开：
+  chrome 在脏区域上属于正文那一条矩形，代价是「滚动正文也会重画一次标题行」
+  （一次 `FillRect` + 三个图标 + N 次 `DrawTextW`，实测 < 50 µs）。
+  收益是 `dirty` 模块的每一条断言一行没动，`scroll` 帧仍然只失效 1 个矩形。
+  开开关的时机应当是**批次 3**（菜单栏需要独立失效：下拉时只重画菜单那一条）。
+- **`--chrome` 缺省是 `classic`**（计划里就是这么写的）—— 于是批次 1–5
+  无论哪一批出问题，用户与 CI 看到的行为都不变。翻成 `modern` 是批次 6 的事，
+  落点是 `ChromeMode::DEFAULT` 一行。
+- **`AppState::window_maximized` 存在但只在 `WM_SIZE` / `WM_PAINT` 刷新**，
+  没有在「双击标题栏」那条路径上单独更新 —— 它走的是 `SW_MAXIMIZE` → `WM_SIZE`
+  → 刷新，链路已覆盖。
 
-**怎么做红**：把 `WM_NCCALCSIZE` 的「最大化内缩」删掉 → 截图里标题行被切 8 px；
-把 `WM_NCHITTEST` 的 `HTCAPTION` 改成 `HTCLIENT` → 窗口拖不动（探针的 `draggable:false`）；
-把 `invalidate` 改成整窗 → `rects` 单测红。
+验收（逐条对账）：
+
+- ✅ `--chrome=modern` 下无系统标题栏：`style=0x940F0000`（含 `WS_POPUP`）；
+- ✅ **客户区覆盖整窗**：`window=1024x640 == client=1024x640`（192 DPI 实测）；
+- ⏳ 拖动 / 双击最大化 / 四边缩放 / 系统菜单 / **Aero Snap** / **DWM 阴影** ——
+  `WM_NCHITTEST` 与 `WM_NCCALCSIZE` 的代码在，但**只有人眼能验**
+  （探针测不到，批次 0 就记着这条）。**这是本批次唯一的未验收项**；
+- ✅ 最大化内缩现算（`(窗口−工作区)/2`）：代码在 `nccalc` 里。同样只有人眼能验；
+- ✅ `t1_us_min` 无回归：成对跑 modern **36.5 ms** / classic **50.7 ms**（p50 62.5 / 63.6）；
+- ✅ 滚动帧仍只失效 **1** 个矩形（`dirty` 一行没改）；
+- ✅ 正文从 `body.top` 起：`the_gutter_column_never_covers_the_title_row` +
+  真实的 200% DPI 像素断言 `the_title_text_is_never_truncated_at_either_dpi`。
+
+**怎么做红**（三条都实测过）：
+
+- 把 `draw_title_row` 从绘制路径摘掉 → 3 条像素断言同时红（底色 / 槽位墨迹 / hover）；
+- 把 `body_top` 退回 `tab_h` → `the_gutter_column_never_covers_the_title_row` 红，
+  报文正是「标题行 (0,1) 被行号槽底色盖住」；
+- 把「有文件」那条构造路径上的 `parsed.chrome = chrome` 注释掉 →
+  `chrome_is_parsed_in_both_forms_and_on_both_construction_paths` 红
+  （`left: None, right: Some(Modern)` —— 那个静默回退的真 bug）。
+
 
 ### 批次 2：多标签页迁入标题行（FR-8.3 / 8.3a / 8.7 的溢出与右键）
 

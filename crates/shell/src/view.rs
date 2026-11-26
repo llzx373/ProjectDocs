@@ -60,8 +60,8 @@ use windows::Win32::Foundation::{COLORREF, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateFontIndirectW, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW,
     ExtTextOutW, FillRect, GetTextExtentPoint32W, GetTextMetricsW, SelectObject, SetBkMode,
-    SetTextColor, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_PATH_ELLIPSIS, DT_SINGLELINE,
-    DT_VCENTER, HDC, HGDIOBJ, LOGFONTW, TEXTMETRICW, TRANSPARENT,
+    SetTextColor, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_PATH_ELLIPSIS,
+    DT_SINGLELINE, DT_VCENTER, HDC, HGDIOBJ, LOGFONTW, TEXTMETRICW, TRANSPARENT,
 };
 
 use crate::theme::Theme;
@@ -203,6 +203,13 @@ pub struct FrameStats {
     /// 它不进 `body_height`（那是**总**高，标签栏是它里面的一条）—— 与
     /// `status_bar_height` 同一条口径（那个也不从 `body_height` 里扣）。
     pub tab_bar_height: i32,
+    /// **阶段六批次 1**：这一帧窗口 chrome（标题行 + 菜单栏 + 工具栏）的总高。
+    ///
+    /// 0 = `--chrome=classic`（今天那条路径）。它是 `--chrome-probe` 与
+    /// `PDC_DEBUG_CHROME` 的证据链：三者之和就是正文上方的固定开销。
+    pub chrome_h: i32,
+    /// **阶段六批次 1**：这一帧标题行的实际高度（0 = 没画）。
+    pub title_h: i32,
     /// **批次 1.2**：这一帧画出来的标签数（0 = 没画标签栏）。
     ///
     /// # 为什么它值得单独一个字段（而不是「看 `Frame::tabs` 就有」）
@@ -459,11 +466,374 @@ pub struct Frame<'a> {
     /// 调用、`body_right` 不被查询）—— 于是那一帧的绘制路径与 4.2 完全相同，
     /// `scroll` / `keystroke` 基准因此不可能受影响。
     pub preview: Option<&'a PreviewPanel>,
+    /// **阶段六批次 1（FR-8.1 / 8.11）**：这一帧的窗口 chrome。
+    ///
+    /// `None` = `--chrome=classic`，即**今天那条路径**（系统标题栏、标签栏在正文区顶部）。
+    /// 本文件里 `None` 时**没有任何一个 chrome 分支会被走到** —— 与 4.2 时期的路径
+    /// 逐字节相同，`t1_us` / `scroll` / `keystroke` 因此不可能被它影响（一条断言钉住）。
+    ///
+    /// # 为什么它带几何而不只是「开关」
+    ///
+    /// 几何（`ChromeRects`）由 `app::paint` 用**当前**客户区宽高算好传进来。
+    /// 绘制层不自己算：一旦它算，命中测试与绘制就会有两份几何 ——
+    /// 而那正是 `chrome` 模块整段文档要挡住的事。
+    ///
+    /// # 它与 `Frame::tabs` 的关系：**同一个标签列表，两种画法**
+    ///
+    /// - `chrome.is_none()` → 标签由 `Frame::tabs`（`TabStrip`）画在**正文区顶部**；
+    /// - `chrome.is_some()` → 标签由 `ChromeBand::tabs` 画在**标题行**里，`Frame::tabs` 是 `None`。
+    ///
+    /// 两者互斥由 `app::paint` 保证（它在一帧里只会填其中一个）。这条互斥必须是
+    /// 类型上可见的：两个都填就会把同一批标签画两遍，而屏幕上只有一个位置是对的。
+    pub chrome: Option<&'a ChromeBand>,
+}
+
+/// **阶段六批次 1**：这一帧的窗口 chrome（标题行 + 将来的菜单栏/工具栏）。
+///
+/// 与 [`TabStrip`] / [`TreePanel`] 同一个形状与同一条分工：
+/// `rects` 说**画哪儿**、`tabs` 说**画什么**。
+///
+/// # 为什么 `ChromeRects` 是**值**而不是引用
+///
+/// 它是 `Copy` 的九个小矩形（72 字节），复制一次比多一层引用更直白；
+/// 而 `paint` 每帧本来就要算一个新的（客户区可能变了）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChromeBand {
+    /// 这一帧的几何（唯一来源）。
+    pub rects: crate::chrome::ChromeRects,
+    /// 标题行里的标签（`None` = 只有 1 个文档，不画槽位 —— 见 PLAN §2.3.1）。
+    ///
+    /// 单文档时 `None`，绘制层改为画「活动标题单元」：脏标记 + 文件名 + 关闭格。
+    pub tabs: Option<TabStrip>,
+    /// 单文档时那个「活动标题单元」的文字（`tabs` 为 `None` 时才有意义）。
+    pub single_title: Option<Vec<u16>>,
+    /// 当前文档是不是脏的（单文档时画 `●` 用）。
+    pub dirty: bool,
+    /// 三个窗口控件的 hover 状态（`Some(i)` = 第 i 个被鼠标指着）。
+    pub hover_button: Option<usize>,
+    /// 窗口当前是否最大化（决定了中间那个按钮画「最大化」还是「还原」）。
+    pub maximized: bool,
+}
+
+/// **阶段六批次 1（FR-8.1 / 8.2 / 8.3 / 8.3a）**：画标题行。
+///
+/// # 它画什么
+///
+/// ```text
+///   ┌──────────────────────────────────────────────────────────┐
+///   │ ◆ a.txt ×│ b.txt* ×│            [▾] [─] [□] [×]           │
+///   └──────────────────────────────────────────────────────────┘
+///    ↑ 标签区（≥2 个文档时是等宽槽位；只有 1 个时是「活动标题单元」）  ↑ 三控件
+/// ```
+///
+/// # 三种内容，一条判据
+///
+/// | 情况 | 画什么 | 判据 |
+/// |---|---|---|
+/// | 文档数 ≥ 2 | 等宽标签槽位（`band.tabs`） | `band.tabs.is_some()` |
+/// | 文档数 = 1 | 一个「活动标题单元」铺满标签区（`band.single_title`） | `band.tabs.is_none()` |
+/// | 什么都没有 | 只有底色与三控件 | `single_title` 也是 `None` |
+///
+/// 「单文档不画槽位」是已拍板的决策（PLAN §1.3 / §2.3.1）。
+///
+/// # 单文档时为什么复用标签那一套绘制
+///
+/// 单文档的标题单元 = 脏标记格 + 文件名 + 关闭格，**与活动标签一模一样**。
+/// 于是「1 个 → 2 个文档」时用户看到的是文件名**没动**、只是旁边多了一个标签。
+fn draw_title_row(
+    hdc: HDC,
+    ui: &crate::theme::UiColours,
+    res: &Resources,
+    band: &ChromeBand,
+    scale: f32,
+) {
+    let rects = &band.rects;
+    let title = rects.title;
+    if title.is_empty() {
+        return;
+    }
+    // ① 底带：铺满整条标题行。
+    let _ = fill(
+        hdc,
+        &res.tabbar_bg,
+        RECT {
+            left: title.left,
+            top: title.top,
+            right: title.right,
+            bottom: title.bottom,
+        },
+    );
+
+    // ② 标签（或单文档的活动标题单元）。
+    if let Some(tabs) = &band.tabs {
+        // 多文档：几何已经是「标题行里的那份」（`app::paint` 用 `tabbar::layout_in`
+        // 排的，**坐标是绝对客户区坐标**）。直接复用 `draw_tab_strip` —— 再写一遍
+        // 就有两份「标签长什么样」。
+        //
+        // `origin_x` 必须传 **0**：`draw_tab_strip` 会给槽位再加一次 `origin_x`
+        // （那是批次 2.1 为侧边栏加的偏移），而 `layout_in` 的槽位已经是绝对的。
+        draw_tab_strip(hdc, 0, 0, ui, res, tabs, scale);
+    } else if let Some(text) = &band.single_title {
+        draw_single_title_unit(hdc, ui, res, band, text, scale);
+    }
+
+    // ③ 三个窗口控件。
+    for (i, r) in rects.window_buttons.iter().enumerate() {
+        if r.is_empty() {
+            continue;
+        }
+        draw_window_button(
+            hdc,
+            ui,
+            res,
+            *r,
+            i,
+            band.hover_button == Some(i),
+            band.maximized,
+            scale,
+        );
+    }
+
+    // ④ 溢出钮（`▾`）。
+    if let Some(ov) = rects.overflow {
+        if !ov.is_empty() {
+            let _ = fill(
+                hdc,
+                &res.tabbar_bg,
+                RECT {
+                    left: ov.left,
+                    top: ov.top,
+                    right: ov.right,
+                    bottom: ov.bottom,
+                },
+            );
+            // SAFETY: hdc 在 BeginPaint/EndPaint 之间；字体选入一次、返回前选回。
+            unsafe {
+                let old = SelectObject(hdc, res.tab_font.0);
+                // 同 `draw_single_title_unit`：`FillRect` 之后必须重设 `TRANSPARENT`。
+                let _ = SetBkMode(hdc, TRANSPARENT);
+                let _ = SetTextColor(hdc, COLORREF(ui.tab_fg));
+                let mut mark: Vec<u16> = "▾".encode_utf16().collect();
+                let mut rc = RECT {
+                    left: ov.left,
+                    top: ov.top,
+                    right: ov.right,
+                    bottom: ov.bottom,
+                };
+                let _ = DrawTextW(
+                    hdc,
+                    &mut mark[..],
+                    &mut rc,
+                    DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX,
+                );
+                SelectObject(hdc, old);
+            }
+        }
+    }
+}
+
+/// **阶段六批次 1（FR-8.3a）**：单文档时那个「活动标题单元」。
+///
+/// 它是「一个标签铺满整条标签区」的形态：脏标记格 + 文件名（右截断）+ 关闭格。
+/// 与活动标签用**同一套**格子宽度与颜色，所以 `1 → 2` 个文档时文字不跳。
+fn draw_single_title_unit(
+    hdc: HDC,
+    ui: &crate::theme::UiColours,
+    res: &Resources,
+    band: &ChromeBand,
+    text: &[u16],
+    scale: f32,
+) {
+    let area = band.rects.tabs;
+    if area.is_empty() {
+        return;
+    }
+    // 活动标签的底色（与多文档时的活动标签一致）。
+    let _ = fill(
+        hdc,
+        &res.tab_active_bg,
+        RECT {
+            left: area.left,
+            top: area.top,
+            right: area.right,
+            bottom: area.bottom,
+        },
+    );
+    let pad = scale_px(TAB_TEXT_PAD, scale);
+    let dirty_w = scale_px(TAB_DIRTY_SLOT, scale);
+    // SAFETY: 字体选入一次、返回前选回旧对象。
+    unsafe {
+        let old = SelectObject(hdc, res.tab_font.0);
+        // **必须是 `TRANSPARENT`**：`DrawTextW` 默认会用 `SetBkColor` 的颜色把
+        // 文字矩形刷一遍 —— 而我们在它下面已经铺好了底色，再刷一次就是一块
+        // **白底**（第一张真实截图里那块 `o.md` 正是它）。
+        // `draw_frame` 开头设过 `TRANSPARENT`，但 `FillRect` 会把它重置回
+        // `OPAQUE` —— 所以每个「先铺底、再写字」的地方都得自己设一次。
+        let _ = SetBkMode(hdc, TRANSPARENT);
+        // 脏标记。
+        if band.dirty {
+            let _ = SetTextColor(hdc, COLORREF(ui.tab_dirty_fg));
+            let mut mark: Vec<u16> = "●".encode_utf16().collect();
+            let mut rc = RECT {
+                left: area.left + pad,
+                top: area.top,
+                right: area.left + pad + dirty_w,
+                bottom: area.bottom,
+            };
+            let _ = DrawTextW(
+                hdc,
+                &mut mark[..],
+                &mut rc,
+                DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
+            );
+        }
+        // 文件名。
+        let left = area.left + pad + dirty_w;
+        let right = area.right - pad;
+        if right > left && !text.is_empty() {
+            let _ = SetTextColor(hdc, COLORREF(ui.tab_active_fg));
+            let mut buf: Vec<u16> = text.to_vec();
+            let mut rc = RECT {
+                left,
+                top: area.top,
+                right,
+                bottom: area.bottom,
+            };
+            let _ = DrawTextW(
+                hdc,
+                &mut buf[..],
+                &mut rc,
+                DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS,
+            );
+        }
+        SelectObject(hdc, old);
+    }
+}
+
+/// **关闭按钮 hover 的底色**：固定的深红，**不随主题**。
+///
+/// `#C42B1C` 是 Win11 的 close-button hover 色（`COLORREF` 是 0x00BBGGRR）。
+/// 不放进 `UiColours`：5 套主题里它**永远是同一个值**，
+/// 加字段只会让「主题之间有什么不同」那张表多一行恒等的项。
+const WINDOW_CLOSE_HOVER_BG: u32 = 0x001C_2BC4;
+
+/// 窗口控件 hover 时的底色（最小化 / 最大化用）。
+///
+/// 取 `current_line_bg`：它在 5 套主题里都是「比底亮/深一档」的那一格，
+/// 正好是「鼠标指着这里」需要的那点反馈。
+fn window_button_hover_bg(ui: &crate::theme::UiColours) -> u32 {
+    ui.current_line_bg
+}
+
+/// **阶段六批次 1（FR-8.2）**：画一个窗口控件。
+///
+/// 四个图标全部是**几何自绘**（横线 / 方框 / 双框 / 叉）：用字形会有字体依赖，
+/// 而这些图标的位置与线宽本来就该由我们按 DPI 定。
+fn draw_window_button(
+    hdc: HDC,
+    ui: &crate::theme::UiColours,
+    res: &Resources,
+    r: crate::chrome::Rect,
+    index: usize,
+    hover: bool,
+    maximized: bool,
+    scale: f32,
+) {
+    let _ = res;
+    // ① hover 底色。
+    if hover {
+        let colour = if index == 2 {
+            WINDOW_CLOSE_HOVER_BG
+        } else {
+            window_button_hover_bg(ui)
+        };
+        if let Some(b) = Brush::solid(colour) {
+            let _ = fill(
+                hdc,
+                &b,
+                RECT {
+                    left: r.left,
+                    top: r.top,
+                    right: r.right,
+                    bottom: r.bottom,
+                },
+            );
+        }
+    }
+    // ② 图标。
+    //
+    // 颜色：关闭按钮 hover 时用白（压在深红上）；其余用 `tab_active_fg`（与标签文字同档）。
+    let fg = if hover && index == 2 {
+        0x00FF_FFFF
+    } else {
+        ui.tab_active_fg
+    };
+    // SAFETY: hdc 在 BeginPaint/EndPaint 之间；画笔与空画刷都在返回前复原。
+    unsafe {
+        use windows::Win32::Graphics::Gdi::{
+            CreatePen, DeleteObject, GetStockObject, LineTo, MoveToEx, SelectObject as Sel,
+            NULL_BRUSH, PS_SOLID,
+        };
+        let pen = CreatePen(PS_SOLID, (scale.max(1.0)) as i32, COLORREF(fg));
+        if pen.is_invalid() {
+            return;
+        }
+        // `CreatePen` 返回 `HPEN`，而 `SelectObject` 要 `HGDIOBJ` —— 包一层。
+        let old_pen = Sel(hdc, windows::Win32::Graphics::Gdi::HGDIOBJ(pen.0));
+        let old_brush = Sel(hdc, GetStockObject(NULL_BRUSH));
+        let s = scale_px(5, scale).max(3);
+        let cx = (r.left + r.right) / 2;
+        let cy = (r.top + r.bottom) / 2;
+        let line = |x0: i32, y0: i32, x1: i32, y1: i32| {
+            let _ = MoveToEx(hdc, x0, y0, None);
+            let _ = LineTo(hdc, x1, y1);
+        };
+        match index {
+            // 最小化：一条横线。
+            0 => line(cx - s, cy, cx + s, cy),
+            // 最大化 / 还原。
+            1 => {
+                if maximized {
+                    // 还原：两个错开的方框（前框完整，后框只露右上两条边）。
+                    line(cx - s, cy - s + 2, cx + s - 2, cy - s + 2);
+                    line(cx + s - 2, cy - s + 2, cx + s - 2, cy + s);
+                    line(cx + s - 2, cy + s, cx - s, cy + s);
+                    line(cx - s, cy + s, cx - s, cy - s + 2);
+                    line(cx - s + 2, cy - s, cx + s, cy - s);
+                    line(cx + s, cy - s, cx + s, cy + s - 2);
+                } else {
+                    line(cx - s, cy - s, cx + s, cy - s);
+                    line(cx + s, cy - s, cx + s, cy + s);
+                    line(cx + s, cy + s, cx - s, cy + s);
+                    line(cx - s, cy + s, cx - s, cy - s);
+                }
+            }
+            // 关闭：一个叉。
+            _ => {
+                line(cx - s, cy - s, cx + s, cy + s);
+                line(cx + s, cy - s, cx - s, cy + s);
+            }
+        }
+        Sel(hdc, old_brush);
+        Sel(hdc, old_pen);
+        let _ = DeleteObject(windows::Win32::Graphics::Gdi::HGDIOBJ(pen.0));
+    }
+}
+
+/// 单个标签的矩形 → `RECT`（供绘制内部逐标签用）。
+///
+/// 与 `tabbar::TabRect` 同构，但只在本文件内用 —— 不引入第二个几何类型。
+#[allow(dead_code)]
+fn slot_rect(r: crate::tabbar::TabRect) -> RECT {
+    RECT {
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
+    }
 }
 
 /// **批次 1.2**：标签栏这一帧要画的东西（与 `tabbar::TabLayout` 配对）。
-///
-/// 两个字段的分工：`layout` 说**画哪儿**，`titles` 说**画什么**。
 /// 分开是因为 `TabLayout` 是纯几何（可以只用数字构造）、而标题是 UTF-16
 /// （GDI 要的形态）—— 混成一个结构会让命中测试的测试需要造一堆字符串。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1765,7 +2135,26 @@ pub fn draw_frame(
         .min(body_h);
     // 正文第一行的 y（相对客户区）。没有标签栏时它就是 `top_pad`（与批次 1.2
     // 之前**逐字节相同**）。所有用到 `top_pad` 的地方都改用它。
-    let text_top = top_pad + tab_h;
+    //
+    // **阶段六批次 1（FR-8.11）**：chrome 开着时正文从 `body.top` 起 ——
+    // 那是**唯一几何**给的（见 `crate::chrome`）。`chrome.is_none()` 时这一段
+    // 与上面那行**完全等价**（`tab_h` 来自 `Frame::tabs`，与今天一致）。
+    let text_top = match frame.chrome {
+        Some(band) => band.rects.body.top + top_pad,
+        None => top_pad + tab_h,
+    };
+    // **阶段六批次 1**：正文区**之上**那一段的高度（chrome 三行 / 标签栏一条 / 0）。
+    //
+    // # 为什么必须单独一个值
+    //
+    // 正文区的竖带（行号槽底色）与逐行 y 都以它为基准。批次 1.2 只认 `tab_h`，
+    // 而 `--chrome=modern` 下 `Frame::tabs` 是 `None`（标签画在标题行里）——
+    // 于是 `tab_h == 0`，行号槽从 **y=0** 铺起，整条标题行被它刷掉。
+    // 第一张真实的 modern 截图正是这样：标题行只剩行号槽底色 `#151515`，
+    // 文件名只有落在行号槽右缘之外的那几个字符露出来（`o.md`）。
+    //
+    // `text_top - top_pad` 就是它：chrome 时 = `body.top`，classic 时 = `tab_h`。
+    let body_top = text_top - top_pad;
 
     let res = Resources::new(scale, ui)?;
     // （`content_right` 已在上文算好 —— 它是正文区右缘，预览关着时等于客户区右缘。）
@@ -1823,6 +2212,29 @@ pub fn draw_frame(
     // 只画脏了的区域：`draw_body` 与「状态栏」各由自己的开关守着。
     let draw_body = frame.dirty.body || frame.dirty.whole_window;
     let draw_status = frame.dirty.status_bar || frame.dirty.whole_window;
+
+    // ── 0) 窗口 chrome（阶段六批次 1）──────────────────────────────────
+    //
+    // # 为什么画在最前面（正文与其它 chrome 之前）
+    //
+    // 它占的是客户区**顶部那几条带**，而正文从 `text_top`（= `body.top + top_pad`）
+    // 往下画 —— 两者在像素上不重叠，所以「谁先画」不影响结果。放在最前让
+    // 「正文那一大段循环」保持为最后一件做的事（与预览那一段同一条纪律）。
+    //
+    // # 为什么只在 `draw_body` 时画
+    //
+    // 与标签栏同一条：chrome 在脏区域上属于正文那一条矩形（`DirtyRegion` 本批次
+    // 仍是三个开关）。代价是「滚动正文」也会重画一次 chrome（一次 FillRect + 几个
+    // 图标，实测 < 50 µs）；收益是 `dirty` 模块一行都不用动。
+    //
+    // **批次 3/4 会给 menu/toolbar 各开一个开关** —— 那时这里会拆成三段。
+    if draw_body {
+        if let Some(band) = frame.chrome {
+            draw_title_row(hdc, ui, &res, band, scale);
+            stats.title_h = band.rects.title.height();
+            stats.chrome_h = band.rects.chrome_h;
+        }
+    }
 
     // ── 1.5) 标签栏（批次 1.2）────────────────────────────────────────
     //
@@ -1942,18 +2354,19 @@ pub fn draw_frame(
 
             // 行号槽底色（全高的一条竖带）。
             //
-            // **阶段五批次 5**：从 `tab_h` 起，而不是从 0 起 —— 否则它会盖住
-            // 标签栏最左边那一条。快速打开浮层开着时从浮层底缘起：输入条与候选
-            // 都不该被行号槽刷掉（浮层自己盖住的那几行正文本来就不画）。
+            // **阶段五批次 5**：从 `body_top` 起，而不是从 0 起 —— 否则它会盖住
+            // 标签栏（classic）或整条标题行（`--chrome=modern`）最左边那一条。
+            // 快速打开浮层开着时从浮层底缘起：输入条与候选都不该被行号槽刷掉
+            // （浮层自己盖住的那几行正文本来就不画）。
             let gutter_top = match frame.quick {
                 Some(q) => q
                     .layout
                     .popup
                     .bottom
                     .max(q.layout.input.bottom)
-                    .max(tab_h)
+                    .max(body_top)
                     .min(body_h),
-                None => tab_h.min(body_h),
+                None => body_top.min(body_h),
             };
             let _ = fill(
                 hdc,
@@ -3823,6 +4236,13 @@ fn push_grouped(out: &mut String, value: u64) {
 
 #[cfg(test)]
 mod pixel_tests;
+
+/// **阶段六批次 1**：chrome 的像素级验收（真画一帧、再读像素）。
+///
+/// 与 `pixel_tests` 分开是因为它测的是另一层：那 10 组测「正文/标签栏/侧栏
+/// 画得对不对」，本文件测「**自绘标题行有没有真的画出来**」。
+#[cfg(test)]
+mod chrome_pixel_tests;
 
 #[cfg(test)]
 mod tests {
