@@ -70,15 +70,20 @@ impl ChromeMode {
 
     /// 这一模式下三条 chrome 带各自是否启用。
     ///
-    /// # 为什么批次 1 只开标题行
+    /// # 批次状态
     ///
-    /// 菜单栏（批次 3）与工具栏（批次 4）还没实现。把它们的布尔置 `false`，
-    /// 于是**几何是 0 高**、那一帧与「只有标题行」逐像素一致 ——
+    /// | 批次 | `modern` 开哪几条 |
+    /// |---|---|
+    /// | 1 | 标题行 |
+    /// | 3（本批） | 标题行 + 菜单栏 |
+    /// | 4 | 三条全开 |
+    ///
+    /// 把布尔置 `false` 的带几何是 0 高、那一帧与「上一批」逐像素一致 ——
     /// 不需要在绘制层写 `if menu_ready` 这类判据。
     pub fn rows(self) -> crate::chrome::ChromeRows {
         match self {
             Self::Classic => crate::chrome::ChromeRows::NONE,
-            Self::Modern => crate::chrome::ChromeRows::TITLE_ONLY,
+            Self::Modern => crate::chrome::ChromeRows::TITLE_AND_MENU,
         }
     }
 
@@ -120,7 +125,7 @@ mod tests {
     }
 
     #[test]
-    fn classic_enables_no_chrome_bands_and_modern_enables_the_title_row() {
+    fn classic_enables_no_chrome_bands_and_modern_enables_the_title_and_menu_rows() {
         assert_eq!(
             ChromeMode::Classic.rows(),
             crate::chrome::ChromeRows::NONE,
@@ -128,8 +133,8 @@ mod tests {
         );
         let m = ChromeMode::Modern.rows();
         assert!(m.title, "modern 必须开标题行");
-        assert!(!m.menu, "批次 1 还没实现菜单栏");
-        assert!(!m.toolbar, "批次 1 还没实现工具栏");
+        assert!(m.menu, "批次 3 起菜单栏开着");
+        assert!(!m.toolbar, "批次 4 之前工具栏不开");
     }
 
     #[test]

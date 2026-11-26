@@ -1,0 +1,906 @@
+//! **阶段六批次 3（FR-8.5 / 8.6）**：命令表 —— 菜单项、工具按钮与右键项共同的
+//! 那一份**唯一事实**。
+//!
+//! # 这一层是什么
+//!
+//! 一个 [`Command`] 回答三件事：
+//!
+//! | 问题 | 在哪 |
+//! |---|---|
+//! | 它叫什么、加速键是什么 | [`table`] 里的 [`CommandMeta`] |
+//! | 它现在能不能点、是不是勾着 | [`enabled`] / [`checked`]（输入是 [`CommandContext`]） |
+//! | 点下去要投哪些 [`ScrollOp`] | [`Command::ops`] |
+//!
+//! 菜单（`crate::menu`）、工具栏（`crate::toolbar`）与 `app::dispatch` 全部只认
+//! 这一个枚举。于是「菜单里有一项、工具栏里没有」「菜单项写着 `Ctrl+S`、按下去
+//! 却是另一样」这类分叉在**类型上**没有入口。
+//!
+//! # 为什么它不接管 `key_ops`
+//!
+//! `app::key_ops` 是全窗口唯一稳定的输入通道（它已经被 800 多条断言与 50 多个
+//! 键位守着）。本阶段**不**把它改成查这张表 —— 那会把新功能的风险扩散到每一条
+//! 按键上。两者的一致性由 `app` 里的交叉断言守（见 `menu` 的 `key` 与
+//! `app::tests::every_menu_accel_has_a_matching_key_ops_action`）：
+//!
+//! ```text
+//! 表里的 key ──→ key_ops ──→ 第一个 ScrollOp == Command::ops()[0]
+//! ```
+//!
+//! # 零 Win32
+//!
+//! 本模块只存**虚拟键码的数字**（`0x53` = `S`）与显示字符串，不 `use windows`。
+//! 于是「哪一项可用 / 哪一项勾着 / 点下去投什么」全部能在 `cargo test` 里钉住。
+//! 虚拟键码是 Win32 的稳定 ABI（从 Windows 1.0 起没变过），把它写成数字与
+//! `tabbar` 复制一份 `scale_px` 同一条理由：少一层依赖，多一条可单测的边界。
+//!
+//! # 上下文为什么是一个纯数据快照
+//!
+//! [`CommandContext`] 是 `Copy` 的二十来个布尔/计数。菜单打开那一刻**冻结**它
+//! （FR-8.4.6：打开期间不实时更新，否则项会在光标下跳动），工具栏则每帧读最新的
+//! 那一份。两者读的是**同一个结构**，所以「菜单里勾着、工具栏里没按下」不可能发生。
+
+use crate::app::{EditKey, ScrollOp};
+use crate::caret::{Motion, Select};
+
+/// 一个可以出现在菜单 / 工具栏 / 右键菜单里的命令。
+///
+/// # 为什么是枚举而不是字符串
+///
+/// 字符串命令（`"save"`）在编译期查不出拼写错误，而这张表有 37 项、四个消费者。
+/// 枚举让「加一个命令忘了给 `ops()`」变成**编译错误**（`match` 不穷尽），
+/// 也让菜单定义里的拼写错误在编译期就撞墙。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Command {
+    /// 保存。
+    Save,
+    /// 另存为。
+    SaveAs,
+    /// 从磁盘重新载入。
+    Reload,
+    /// 关闭当前标签。
+    CloseTab,
+    /// 退出（走未保存确认链）。
+    Quit,
+    /// 撤销。
+    Undo,
+    /// 重做。
+    Redo,
+    /// 剪切。
+    Cut,
+    /// 复制。
+    Copy,
+    /// 粘贴。
+    Paste,
+    /// 全选。
+    SelectAll,
+    /// 查找。
+    Find,
+    /// 替换。
+    Replace,
+    /// 加下一处匹配。
+    AddNextOccurrence,
+    /// 跳过一处匹配。
+    SkipOccurrence,
+    /// 选中所有出现。
+    SelectAllOccurrences,
+    /// 向上加光标。
+    AddCursorUp,
+    /// 向下加光标。
+    AddCursorDown,
+    /// 收起额外光标。
+    CollapseCursors,
+    /// 下一处命中（只在搜索条开着时可用）。
+    FindNext,
+    /// 上一处命中（只在搜索条开着时可用）。
+    FindPrev,
+    /// 仅在选区搜索（搜索条开着时可用，勾选项）。
+    ToggleRange,
+    /// 正则表达式（搜索条开着时可用，勾选项）。
+    ToggleRegex,
+    /// 区分大小写（搜索条开着时可用，勾选项）。
+    ToggleCase,
+    /// 全词匹配（搜索条开着时可用，勾选项）。
+    ToggleWord,
+    /// 在项目中搜索。
+    ProjectSearch,
+    /// 开/关文件树侧边栏。
+    ToggleSidebar,
+    /// 开/关大纲侧栏。
+    ToggleOutline,
+    /// 开/关 Markdown 预览。
+    TogglePreview,
+    /// 开/关自动换行。
+    ToggleWrap,
+    /// 循环下一套主题。
+    NextTheme,
+    /// 转到行。
+    GotoLine,
+    /// 快速打开。
+    QuickOpen,
+    /// 下一个标签。
+    NextTab,
+    /// 上一个标签。
+    PrevTab,
+    /// 文档开头。
+    DocStart,
+    /// 文档末尾。
+    DocEnd,
+}
+
+/// 一个键位组合（虚拟键码 + 三个修饰键）。
+///
+/// `vk` 是 Win32 的虚拟键码数字。`commands` 模块刻意不依赖 `windows` crate；
+/// 数字的稳定性由 `app` 里的交叉断言负责 —— 那里用真实的 `VK_*` 常量把表里的
+/// 每一个组合喂给 `key_ops`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyChord {
+    /// Win32 虚拟键码。
+    pub vk: u16,
+    /// `Ctrl` 按住。
+    pub ctrl: bool,
+    /// `Shift` 按住。
+    pub shift: bool,
+    /// `Alt` 按住。
+    pub alt: bool,
+}
+
+impl KeyChord {
+    /// 无修饰键。
+    const fn plain(vk: u16) -> Self {
+        Self {
+            vk,
+            ctrl: false,
+            shift: false,
+            alt: false,
+        }
+    }
+
+    /// `Ctrl+<vk>`。
+    const fn ctrl(vk: u16) -> Self {
+        Self {
+            vk,
+            ctrl: true,
+            shift: false,
+            alt: false,
+        }
+    }
+
+    /// `Ctrl+Shift+<vk>`。
+    const fn ctrl_shift(vk: u16) -> Self {
+        Self {
+            vk,
+            ctrl: true,
+            shift: true,
+            alt: false,
+        }
+    }
+
+    /// `Ctrl+Alt+<vk>`。
+    const fn ctrl_alt(vk: u16) -> Self {
+        Self {
+            vk,
+            ctrl: true,
+            shift: false,
+            alt: true,
+        }
+    }
+
+    /// `Alt+<vk>`。
+    const fn alt(vk: u16) -> Self {
+        Self {
+            vk,
+            ctrl: false,
+            shift: false,
+            alt: true,
+        }
+    }
+
+    /// 显示的加速键字符串（规范的 `Ctrl+Alt+↑` 形式）。
+    ///
+    /// 菜单表里的 `accel` 必须与它逐字相同 —— 由
+    /// `the_displayed_accel_is_the_real_key_chord` 断言。两处手写是必要的：
+    /// 一处给用户看、一处给 `key_ops` 交叉断言用；让其中一处由另一处生成会
+    /// 把「写错了」变成「两处一起错」。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn accel(self) -> String {
+        let mut out = String::new();
+        if self.ctrl {
+            out.push_str("Ctrl+");
+        }
+        if self.shift {
+            out.push_str("Shift+");
+        }
+        if self.alt {
+            out.push_str("Alt+");
+        }
+        out.push_str(vk_name(self.vk));
+        out
+    }
+}
+
+/// 虚拟键码的显示名（只覆盖本表用到的那些）。
+#[cfg_attr(not(test), allow(dead_code))]
+fn vk_name(vk: u16) -> &'static str {
+    match vk {
+        0x09 => "Tab",
+        0x1B => "Esc",
+        0x23 => "End",
+        0x24 => "Home",
+        0x26 => "↑",
+        0x28 => "↓",
+        v if (0x30..=0x5A).contains(&v) => {
+            // A–Z 与 0–9：用一个 `match` 的 `&'static str` 表。
+            LETTERS[(v - 0x30) as usize]
+        }
+        0x72 => "F3",
+        0x73 => "F4",
+        0x75 => "F6",
+        _ => "?",
+    }
+}
+
+/// `0x30`–`0x5A` 的显示名表（数字 + 字母；中间那几个标点不用）。
+#[cfg_attr(not(test), allow(dead_code))]
+const LETTERS: [&str; 0x5A - 0x30 + 1] = [
+    "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
+    // 0x3A–0x40 是标点，本表不用；给一个可读的占位而不是 panic。
+    ":", ";", "<", "=", ">", "?", "@",
+    "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M",
+    "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z",
+];
+
+/// 一行命令元数据。
+#[derive(Debug, Clone, Copy)]
+pub struct CommandMeta {
+    /// 命令本身。
+    pub command: Command,
+    /// 显示文字（中文，菜单与工具按钮共用）。
+    pub label: &'static str,
+    /// 显示的加速键文字。
+    pub accel: &'static str,
+    /// 真实的键位（`None` = 这个命令没有键位，例如「退出」走系统 `Alt+F4`）。
+    ///
+    /// 有值的行会被 `app` 的交叉断言喂进 `key_ops`；因此这里写下的是
+    /// **真的能在正文模式产生同一个动作**的键位。
+    ///
+    /// 生产路径只读 `label` / `accel` / `command`；这两个字段是给交叉断言与
+    /// 文档测试读的（`#[allow(dead_code)]` 只关掉「非测试构建」的警告）。
+    #[allow(dead_code)]
+    pub key: Option<KeyChord>,
+    /// 加速键只在搜索条里生效（`Alt+R` / `Alt+E` / `Alt+C` / `Alt+W`）。
+    ///
+    /// 这四项不参加交叉断言 1：在正文模式下 `Alt+E` 是「展开编辑菜单」，
+    /// 而搜索条开着时才是「正则开关」—— 同一个键位在两个上下文里含义不同，
+    /// 断言必须按上下文分开。
+    #[allow(dead_code)]
+    pub in_search_only: bool,
+}
+
+/// 全部命令元数据。**顺序 = 单测遍历顺序**，与菜单顺序无关。
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn table() -> &'static [CommandMeta] {
+    &TABLE
+}
+
+/// 按命令查一行元数据（线性扫 37 项；菜单每帧只查十几项）。
+pub fn meta(command: Command) -> &'static CommandMeta {
+    TABLE
+        .iter()
+        .find(|m| m.command == command)
+        .expect("`Command` 的每个变体都必须在 TABLE 里有一行")
+}
+
+/// 37 条命令的元数据表。
+///
+/// 数字虚拟键码：字母就是 ASCII（`A`=0x41…），`Esc`=0x1B，`Tab`=0x09，
+/// `Home`=0x24，`End`=0x23，`↑`=0x26，`↓`=0x28，`F3`=0x72，`F4`=0x73，
+/// `F6`=0x75。`Alt+F4` 的真实路径是 `WM_SYSKEYDOWN` → `DefWindowProcW`，
+/// 这里保留它只是为了菜单显示（`key` 是 `None`，见 [`Command::Quit`] 的条目）。
+static TABLE: [CommandMeta; 37] = [
+    CommandMeta {
+        command: Command::Save,
+        label: "保存",
+        accel: "Ctrl+S",
+        key: Some(KeyChord::ctrl(0x53)),
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::SaveAs,
+        label: "另存为…",
+        accel: "Ctrl+Shift+S",
+        key: Some(KeyChord::ctrl_shift(0x53)),
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::Reload,
+        label: "重新载入",
+        accel: "Ctrl+R",
+        key: Some(KeyChord::ctrl(0x52)),
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::CloseTab,
+        label: "关闭标签",
+        accel: "Ctrl+W",
+        key: Some(KeyChord::ctrl(0x57)),
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::Quit,
+        label: "退出",
+        accel: "Alt+F4",
+        // 系统的 `Alt+F4` 走 `DefWindowProcW` → `WM_CLOSE`；它**不经过**
+        // `key_ops`，所以不能登记成交叉断言的输入。菜单只把它当文字显示。
+        key: None,
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::Undo,
+        label: "撤销",
+        accel: "Ctrl+Z",
+        key: Some(KeyChord::ctrl(0x5A)),
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::Redo,
+        label: "重做",
+        accel: "Ctrl+Y",
+        key: Some(KeyChord::ctrl(0x59)),
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::Cut,
+        label: "剪切",
+        accel: "Ctrl+X",
+        key: Some(KeyChord::ctrl(0x58)),
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::Copy,
+        label: "复制",
+        accel: "Ctrl+C",
+        key: Some(KeyChord::ctrl(0x43)),
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::Paste,
+        label: "粘贴",
+        accel: "Ctrl+V",
+        key: Some(KeyChord::ctrl(0x56)),
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::SelectAll,
+        label: "全选",
+        accel: "Ctrl+A",
+        key: Some(KeyChord::ctrl(0x41)),
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::Find,
+        label: "查找",
+        accel: "Ctrl+F",
+        key: Some(KeyChord::ctrl(0x46)),
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::Replace,
+        label: "替换",
+        accel: "Ctrl+H",
+        key: Some(KeyChord::ctrl(0x48)),
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::AddNextOccurrence,
+        label: "加下一处匹配",
+        accel: "Ctrl+D",
+        key: Some(KeyChord::ctrl(0x44)),
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::SkipOccurrence,
+        label: "跳过一处",
+        accel: "Ctrl+Shift+D",
+        key: Some(KeyChord::ctrl_shift(0x44)),
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::SelectAllOccurrences,
+        label: "选中所有出现",
+        accel: "Ctrl+Shift+L",
+        key: Some(KeyChord::ctrl_shift(0x4C)),
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::AddCursorUp,
+        label: "向上加光标",
+        accel: "Ctrl+Alt+↑",
+        key: Some(KeyChord::ctrl_alt(0x26)),
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::AddCursorDown,
+        label: "向下加光标",
+        accel: "Ctrl+Alt+↓",
+        key: Some(KeyChord::ctrl_alt(0x28)),
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::CollapseCursors,
+        label: "收起额外光标",
+        accel: "Esc",
+        key: Some(KeyChord::plain(0x1B)),
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::FindNext,
+        label: "下一处",
+        accel: "F3",
+        key: Some(KeyChord::plain(0x72)),
+        in_search_only: true,
+    },
+    CommandMeta {
+        command: Command::FindPrev,
+        label: "上一处",
+        accel: "Shift+F3",
+        key: Some(KeyChord {
+            vk: 0x72,
+            ctrl: false,
+            shift: true,
+            alt: false,
+        }),
+        in_search_only: true,
+    },
+    CommandMeta {
+        command: Command::ToggleRange,
+        label: "仅在选区搜索",
+        accel: "Alt+R",
+        key: Some(KeyChord::alt(0x52)),
+        in_search_only: true,
+    },
+    CommandMeta {
+        command: Command::ToggleRegex,
+        label: "正则表达式",
+        accel: "Alt+E",
+        key: Some(KeyChord::alt(0x45)),
+        in_search_only: true,
+    },
+    CommandMeta {
+        command: Command::ToggleCase,
+        label: "区分大小写",
+        accel: "Alt+C",
+        key: Some(KeyChord::alt(0x43)),
+        in_search_only: true,
+    },
+    CommandMeta {
+        command: Command::ToggleWord,
+        label: "全词匹配",
+        accel: "Alt+W",
+        key: Some(KeyChord::alt(0x57)),
+        in_search_only: true,
+    },
+    CommandMeta {
+        command: Command::ProjectSearch,
+        label: "在项目中搜索",
+        accel: "Ctrl+Shift+F",
+        key: Some(KeyChord::ctrl_shift(0x46)),
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::ToggleSidebar,
+        label: "文件树",
+        accel: "Ctrl+B",
+        key: Some(KeyChord::ctrl(0x42)),
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::ToggleOutline,
+        label: "大纲",
+        accel: "Ctrl+Shift+O",
+        key: Some(KeyChord::ctrl_shift(0x4F)),
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::TogglePreview,
+        label: "预览",
+        accel: "Ctrl+Shift+V",
+        key: Some(KeyChord::ctrl_shift(0x56)),
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::ToggleWrap,
+        label: "自动换行",
+        accel: "Alt+Z",
+        key: Some(KeyChord::alt(0x5A)),
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::NextTheme,
+        label: "循环主题",
+        accel: "F6",
+        key: Some(KeyChord::plain(0x75)),
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::GotoLine,
+        label: "转到行…",
+        accel: "Ctrl+G",
+        key: Some(KeyChord::ctrl(0x47)),
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::QuickOpen,
+        label: "快速打开…",
+        accel: "Ctrl+P",
+        key: Some(KeyChord::ctrl(0x50)),
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::NextTab,
+        label: "下一个标签",
+        accel: "Ctrl+Tab",
+        key: Some(KeyChord::ctrl(0x09)),
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::PrevTab,
+        label: "上一个标签",
+        accel: "Ctrl+Shift+Tab",
+        key: Some(KeyChord::ctrl_shift(0x09)),
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::DocStart,
+        label: "文档开头",
+        accel: "Ctrl+Home",
+        key: Some(KeyChord::ctrl(0x24)),
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::DocEnd,
+        label: "文档末尾",
+        accel: "Ctrl+End",
+        key: Some(KeyChord::ctrl(0x23)),
+        in_search_only: false,
+    },
+];
+
+/// 一张命令现在能不能用的**纯数据**快照。
+///
+/// # 为什么所有字段都是布尔 / 计数，没有引用
+///
+/// 菜单打开那一刻要**冻结**它（FR-8.4.6）；`Copy` 的纯数据让冻结就是一次
+/// memcpy，不必持有 `&WindowRun`（窗口过程拿不到它）。工具栏每帧读的是同一份
+/// 结构，只是不冻结。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CommandContext {
+    /// 当前缓冲有可编辑文档（打开失败 / 二进制档时为假）。
+    pub has_doc: bool,
+    /// 有可撤销的编辑。
+    pub can_undo: bool,
+    /// 有可重做的编辑。
+    pub can_redo: bool,
+    /// 当前有选区（剪切 / 复制）。
+    pub has_selection: bool,
+    /// 有多个光标（收起额外光标）。
+    pub multi_cursor: bool,
+    /// 打开的标签数（≥ 1）。
+    pub tab_count: usize,
+    /// 搜索条开着。
+    pub search_open: bool,
+    /// 搜索框里有查询词。
+    pub search_has_query: bool,
+    /// 搜索条处于替换模式。
+    pub search_replace: bool,
+    /// 「仅在选区」勾着。
+    pub only_selection: bool,
+    /// 正则勾着。
+    pub regex: bool,
+    /// 区分大小写勾着。
+    pub case_sensitive: bool,
+    /// 全词匹配勾着。
+    pub whole_word: bool,
+    /// 有一个可以用来打开文件的工作区。
+    pub has_workspace: bool,
+    /// 文件树侧边栏开着。
+    pub sidebar_open: bool,
+    /// 大纲侧栏开着。
+    pub outline_open: bool,
+    /// 预览开着。
+    pub preview_open: bool,
+    /// 当前文档是 Markdown（大纲 / 预览可用）。
+    pub markdown: bool,
+    /// 软换行开着。
+    pub wrap: bool,
+}
+
+/// 这条命令现在可用吗。
+pub fn enabled(command: Command, ctx: &CommandContext) -> bool {
+    match command {
+        Command::Save | Command::SaveAs | Command::Reload => ctx.has_doc,
+        Command::CloseTab => ctx.tab_count > 1,
+        Command::Quit => true,
+        Command::Undo => ctx.can_undo,
+        Command::Redo => ctx.can_redo,
+        Command::Cut | Command::Copy => ctx.has_selection,
+        Command::Paste | Command::SelectAll => ctx.has_doc,
+        Command::Find | Command::Replace => ctx.has_doc,
+        Command::AddNextOccurrence => ctx.has_doc,
+        // 「跳过一处」只在真的选了点什么之后才有对象可跳。
+        Command::SkipOccurrence => ctx.has_selection,
+        Command::SelectAllOccurrences => ctx.has_doc,
+        Command::AddCursorUp | Command::AddCursorDown => ctx.has_doc,
+        Command::CollapseCursors => ctx.multi_cursor,
+        // 下一处 / 上一处与四个搜索选项只在搜索条开着时才有意义。
+        Command::FindNext | Command::FindPrev => ctx.search_open && ctx.search_has_query,
+        Command::ToggleRange | Command::ToggleRegex | Command::ToggleCase | Command::ToggleWord => {
+            ctx.search_open && ctx.has_doc
+        }
+        Command::ProjectSearch => ctx.has_workspace,
+        Command::ToggleSidebar => true,
+        Command::ToggleOutline | Command::TogglePreview => ctx.markdown,
+        Command::ToggleWrap => ctx.has_doc,
+        Command::NextTheme => true,
+        Command::GotoLine => ctx.has_doc,
+        Command::QuickOpen => ctx.has_workspace,
+        Command::NextTab | Command::PrevTab => ctx.tab_count > 1,
+        Command::DocStart | Command::DocEnd => ctx.has_doc,
+    }
+}
+
+/// 这条命令现在是不是勾选态（开关类命令才有）。
+pub fn checked(command: Command, ctx: &CommandContext) -> bool {
+    match command {
+        Command::ToggleRange => ctx.only_selection,
+        Command::ToggleRegex => ctx.regex,
+        Command::ToggleCase => ctx.case_sensitive,
+        Command::ToggleWord => ctx.whole_word,
+        Command::ToggleSidebar => ctx.sidebar_open,
+        Command::ToggleOutline => ctx.outline_open,
+        Command::TogglePreview => ctx.preview_open,
+        Command::ToggleWrap => ctx.wrap,
+        _ => false,
+    }
+}
+
+/// 命令要投给主线程的动作。**顺序有意义**（逐条投邮箱、逐条执行）。
+impl Command {
+    /// 这个命令对应的 `ScrollOp` 序列。
+    ///
+    /// # 为什么返回 `Vec` 而不是单个 `ScrollOp`
+    ///
+    /// 现在每一条都只有 1 个动作，但接口先按「可以有多个」定：将来「保存并关闭」
+    /// 这类命令天然是两件事。让调用方（`app::dispatch`）现在就写成循环，
+    /// 以后加一条复合命令不必改 **3** 处调用点。
+    pub fn ops(self) -> Vec<ScrollOp> {
+        match self {
+            Command::Save => vec![ScrollOp::Save],
+            Command::SaveAs => vec![ScrollOp::SaveAs],
+            Command::Reload => vec![ScrollOp::Reload],
+            Command::CloseTab => vec![ScrollOp::CloseTab],
+            // 关窗口走**已有的** `RequestClose`（未保存确认链），不新开退出路径。
+            Command::Quit => vec![ScrollOp::RequestClose],
+            Command::Undo => vec![ScrollOp::Edit(EditKey::Undo)],
+            Command::Redo => vec![ScrollOp::Edit(EditKey::Redo)],
+            Command::Cut => vec![ScrollOp::Edit(EditKey::Cut)],
+            Command::Copy => vec![ScrollOp::Edit(EditKey::Copy)],
+            Command::Paste => vec![ScrollOp::Edit(EditKey::Paste)],
+            Command::SelectAll => vec![ScrollOp::Edit(EditKey::SelectAll)],
+            Command::Find => vec![ScrollOp::OpenSearch { replace: false }],
+            Command::Replace => vec![ScrollOp::OpenSearch { replace: true }],
+            Command::AddNextOccurrence => vec![ScrollOp::Edit(EditKey::AddNextOccurrence)],
+            Command::SkipOccurrence => vec![ScrollOp::Edit(EditKey::SkipNextOccurrence)],
+            Command::SelectAllOccurrences => vec![ScrollOp::Edit(EditKey::SelectAllOccurrences)],
+            Command::AddCursorUp => vec![ScrollOp::Edit(EditKey::AddCursorUp)],
+            Command::AddCursorDown => vec![ScrollOp::Edit(EditKey::AddCursorDown)],
+            // `Esc` 在 `run_op` 里会先收额外光标，再取消保存 —— 与键盘同一个动作。
+            Command::CollapseCursors => vec![ScrollOp::Escape],
+            Command::FindNext => vec![ScrollOp::Search(crate::search_panel::Action::Next)],
+            Command::FindPrev => vec![ScrollOp::Search(crate::search_panel::Action::Previous)],
+            Command::ToggleRange => vec![ScrollOp::Search(crate::search_panel::Action::ToggleSelection)],
+            Command::ToggleRegex => vec![ScrollOp::Search(crate::search_panel::Action::ToggleRegex)],
+            Command::ToggleCase => vec![ScrollOp::Search(crate::search_panel::Action::ToggleCase)],
+            Command::ToggleWord => vec![ScrollOp::Search(crate::search_panel::Action::ToggleWord)],
+            Command::ProjectSearch => vec![ScrollOp::OpenResults],
+            Command::ToggleSidebar => vec![ScrollOp::ToggleSidebar],
+            // 两个 `Open*` 本身就是**开关**（开着再按一次 = 关），与 `Ctrl+Shift+O/V` 同源。
+            Command::ToggleOutline => vec![ScrollOp::OpenOutline],
+            Command::TogglePreview => vec![ScrollOp::OpenPreview],
+            Command::ToggleWrap => vec![ScrollOp::ToggleWrap],
+            Command::NextTheme => vec![ScrollOp::NextTheme],
+            Command::GotoLine => vec![ScrollOp::OpenPrompt],
+            Command::QuickOpen => vec![ScrollOp::OpenQuick],
+            Command::NextTab => vec![ScrollOp::CycleTab { forward: true }],
+            Command::PrevTab => vec![ScrollOp::CycleTab { forward: false }],
+            Command::DocStart => vec![ScrollOp::Edit(EditKey::Move(Motion::DocStart, Select::Move))],
+            Command::DocEnd => vec![ScrollOp::Edit(EditKey::Move(Motion::DocEnd, Select::Move))],
+        }
+    }
+}
+
+/// **显式的例外清单**：这些键存在，但菜单里没有同名独立项。
+///
+/// 断言 2（`key_ops` 能产出的每个命令都必须在 `table()` 里有行）允许这些例外，
+/// 但每一条都必须给出理由，并且 README 的快捷键表里也列着它 —— 三处一致
+/// （`crate::conformance` 的文档测试会读 README）。
+#[cfg_attr(not(test), allow(dead_code))]
+pub const MENU_LESS_KEYS: &[(&str, &str)] = &[
+    (
+        "Ctrl+1…9",
+        "位置性快捷键（第 N 个标签）；菜单里对应「转到 → 下一个 / 上一个标签」，\
+         而标签列表本来就在标题行的溢出钮里",
+    ),
+    (
+        "Shift+Alt+1 / Shift+Alt+0",
+        "大纲整折 / 整展；属于大纲侧栏的上下文菜单，六张主菜单里没有这一族",
+    ),
+    (
+        "Ctrl+↑ / Ctrl+↓",
+        "视口首行 / 末行，是导航而不是有名动作；与 Ctrl+Home/End（跳文档首末）不同",
+    ),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ctx() -> CommandContext {
+        CommandContext {
+            has_doc: true,
+            tab_count: 3,
+            has_workspace: true,
+            markdown: true,
+            ..CommandContext::default()
+        }
+    }
+
+    #[test]
+    fn every_command_has_exactly_one_row_and_at_least_one_op() {
+        // 37 个变体：加一个命令而忘了给表 / `ops()` 时，这里会红。
+        assert_eq!(TABLE.len(), 37);
+        let mut seen = Vec::new();
+        for m in table() {
+            assert!(
+                seen.iter().all(|c| *c != m.command),
+                "{:?} 在表里出现了两次",
+                m.command
+            );
+            seen.push(m.command);
+            assert!(!m.label.is_empty(), "{:?} 没有显示文字", m.command);
+            assert!(
+                !m.command.ops().is_empty(),
+                "{:?} 点下去什么都不做",
+                m.command
+            );
+        }
+    }
+
+    #[test]
+    fn the_displayed_accel_is_the_real_key_chord() {
+        // 交叉断言 3（FR-8.5）：显示的加速键必须由真实键位生成。
+        // 手写两处（`accel` 与 `key`）是必要的 —— 这条断言把「两处分叉」变成红色。
+        for m in table() {
+            if let Some(key) = m.key {
+                assert_eq!(
+                    m.accel,
+                    key.accel(),
+                    "{:?} 的显示文字与真实键位不一致",
+                    m.command
+                );
+            } else {
+                // 唯一没有 `key` 的是「退出」：它走系统的 Alt+F4。
+                assert_eq!(m.command, Command::Quit);
+                assert_eq!(m.accel, "Alt+F4");
+            }
+        }
+    }
+
+    #[test]
+    fn every_command_is_in_the_table_exactly_once() {
+        // 用 ops() 的 match 穷举保证「变体 → 动作」不会漏；这里再保证
+        // 「变体 → 元数据」也不会漏（上面按表遍历，这里按已知集合）。
+        let all = [
+            Command::Save, Command::SaveAs, Command::Reload, Command::CloseTab,
+            Command::Quit, Command::Undo, Command::Redo, Command::Cut, Command::Copy,
+            Command::Paste, Command::SelectAll, Command::Find, Command::Replace,
+            Command::AddNextOccurrence, Command::SkipOccurrence, Command::SelectAllOccurrences,
+            Command::AddCursorUp, Command::AddCursorDown, Command::CollapseCursors,
+            Command::FindNext, Command::FindPrev, Command::ToggleRange, Command::ToggleRegex,
+            Command::ToggleCase, Command::ToggleWord, Command::ProjectSearch,
+            Command::ToggleSidebar, Command::ToggleOutline, Command::TogglePreview,
+            Command::ToggleWrap, Command::NextTheme, Command::GotoLine, Command::QuickOpen,
+            Command::NextTab, Command::PrevTab, Command::DocStart, Command::DocEnd,
+        ];
+        assert_eq!(all.len(), TABLE.len());
+        for c in all {
+            let _ = meta(c);
+        }
+    }
+
+    #[test]
+    fn visibility_follows_the_context() {
+        let mut c = CommandContext::default();
+        assert!(!enabled(Command::Save, &c), "没有文档时不能保存");
+        assert!(!enabled(Command::CloseTab, &c), "只有一个标签时不能关标签");
+        assert!(enabled(Command::Quit, &c), "退出永远可用");
+        assert!(!enabled(Command::Undo, &c));
+        c.has_doc = true;
+        c.tab_count = 2;
+        c.can_undo = true;
+        c.has_selection = true;
+        c.multi_cursor = true;
+        c.search_open = true;
+        c.search_has_query = true;
+        assert!(enabled(Command::Save, &c));
+        assert!(enabled(Command::CloseTab, &c));
+        assert!(enabled(Command::Undo, &c));
+        assert!(enabled(Command::Cut, &c));
+        assert!(enabled(Command::CollapseCursors, &c));
+        assert!(enabled(Command::FindNext, &c));
+        assert!(enabled(Command::ToggleRegex, &c));
+        // Markdown 关掉 → 大纲 / 预览不可用；文件树仍然可用（它不依赖语言）。
+        c.markdown = false;
+        assert!(!enabled(Command::ToggleOutline, &c));
+        assert!(!enabled(Command::TogglePreview, &c));
+        assert!(enabled(Command::ToggleSidebar, &c));
+    }
+
+    #[test]
+    fn checked_reads_the_same_fields_as_the_keys() {
+        let mut c = ctx();
+        c.wrap = true;
+        c.regex = true;
+        c.only_selection = true;
+        c.case_sensitive = true;
+        c.whole_word = true;
+        c.sidebar_open = true;
+        c.outline_open = true;
+        c.preview_open = true;
+        for (cmd, want) in [
+            (Command::ToggleWrap, true),
+            (Command::ToggleRegex, true),
+            (Command::ToggleRange, true),
+            (Command::ToggleCase, true),
+            (Command::ToggleWord, true),
+            (Command::ToggleSidebar, true),
+            (Command::ToggleOutline, true),
+            (Command::TogglePreview, true),
+            (Command::Save, false),
+        ] {
+            assert_eq!(checked(cmd, &c), want, "{cmd:?}");
+        }
+    }
+
+    #[test]
+    fn the_in_search_only_set_is_exactly_the_alt_keys_and_f3() {
+        // `F3` / `Shift+F3` 的语义是「搜索条的下一处 / 上一处」；正文模式下
+        // `key_ops` 不产出它们（没有搜索就没有「下一处」可去）。
+        let got: Vec<&str> = table()
+            .iter()
+            .filter(|m| m.in_search_only)
+            .map(|m| m.accel)
+            .collect();
+        assert_eq!(
+            got,
+            ["F3", "Shift+F3", "Alt+R", "Alt+E", "Alt+C", "Alt+W"]
+        );
+    }
+
+    #[test]
+    fn menu_less_keys_are_few_and_explained() {
+        // 例外清单必须**短且有理由**：13 个数字键压成一条，三条键族共三行。
+        assert_eq!(MENU_LESS_KEYS.len(), 3);
+        for (keys, why) in MENU_LESS_KEYS {
+            assert!(!keys.is_empty() && !why.is_empty());
+        }
+    }
+
+    #[test]
+    fn accel_formatting_is_stable() {
+        assert_eq!(KeyChord::ctrl(0x53).accel(), "Ctrl+S");
+        assert_eq!(KeyChord::ctrl_shift(0x46).accel(), "Ctrl+Shift+F");
+        assert_eq!(KeyChord::ctrl_alt(0x26).accel(), "Ctrl+Alt+↑");
+        assert_eq!(KeyChord::plain(0x1B).accel(), "Esc");
+        assert_eq!(KeyChord::plain(0x09).accel(), "Tab");
+    }
+}

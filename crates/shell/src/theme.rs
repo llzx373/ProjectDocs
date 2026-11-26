@@ -140,6 +140,44 @@ pub struct UiColours {
     /// 取与 `tab_dirty_fg` 相同的口径（各主题自己最醒目的那一档），
     /// 因为「脏」与「出错」在本项目里是同一等级的「需要你注意」。
     pub tree_error_fg: u32,
+    /// **阶段六批次 3（FR-8.8）**：菜单栏 / 工具栏的底。
+    ///
+    /// # 为什么它恒等于 `tabbar_bg`
+    ///
+    /// 标题行、菜单栏、工具栏是**同一条 chrome** 的三段（见 `crate::chrome` 的
+    /// 布局图）。它们用同一个底色，用户看到的是一整块从窗口上缘垂下来的 chrome，
+    /// 而不是三条颜色各异的横带。这条相等是**设计意图**，与 `tree_bg == tabbar_bg`
+    /// 同属一类，由单测钉住（不是巧合）。
+    pub chrome_bg: u32,
+    /// 菜单栏 / 工具栏的文字（命令名 / 按钮标签）。
+    ///
+    /// 与正文同为 `fg`：菜单项是用户**要读的内容**（他在找那条命令），不是行号
+    /// 那种辅助信息。这条相等同样由单测钉住。
+    pub chrome_fg: u32,
+    /// 禁用项与路径条的字色（淡一档 —— 与行号槽同色）。
+    pub chrome_fg_disabled: u32,
+    /// 菜单项 / 工具按钮的 hover 底。
+    ///
+    /// 深色主题里比 `chrome_bg` **亮**一档，浅色主题里**深**一档 —— 判据是
+    /// 「与 `chrome_bg` 的亮度差足够大」，由 `chrome_hover_is_visible_on_chrome_bg`
+    /// 逐套断言。
+    pub chrome_hover_bg: u32,
+    /// 已打开的顶级菜单 / 按下的工具按钮的底（比 hover 再一档）。
+    pub chrome_active_bg: u32,
+    /// 弹出菜单的底。
+    ///
+    /// **必须与 `chrome_bg` 可区分**：否则用户看不出浮层从哪里开始。这一条由
+    /// `the_popup_is_distinguishable_from_the_chrome_band` 逐套断言。
+    pub menu_popup_bg: u32,
+    /// 弹出菜单的 1 px 描边（与 `selection_bg` 同族 —— 两者都是「有边界的东西」）。
+    pub menu_popup_edge: u32,
+    /// 窗口关闭按钮 hover 的底。
+    ///
+    /// **5 套主题里都是 `#C42B1C`**：这是 Windows 自己的「关闭」红，不随主题走。
+    /// 一个会随主题变成浅红/深灰的关闭按钮会让用户迟疑 —— 而迟疑在「关掉一个
+    /// 有未保存改动的窗口」这件事上是最不该有的。相等由
+    /// `the_close_button_is_the_same_red_in_every_theme` 钉住。
+    pub window_close_hover_bg: u32,
 }
 
 impl UiColours {
@@ -173,6 +211,16 @@ impl UiColours {
         tree_bg: 0x0026_2525,         // #252526（= tabbar_bg）
         tree_fg: 0x00D4_D4D4,         // #D4D4D4（= fg）
         tree_error_fg: 0x00FF_FFFF,   // #FFFFFF
+        // **阶段六批次 3**：三段 chrome 共用 `tabbar_bg`；hover / active
+        // 依次亮一档（深色主题里「更亮」= 更容易看出指针在哪）。
+        chrome_bg: 0x0026_2525,       // #252526（= tabbar_bg）
+        chrome_fg: 0x00D4_D4D4,       // #D4D4D4（= fg）
+        chrome_fg_disabled: 0x0085_8585, // #858585（= gutter_fg）
+        chrome_hover_bg: 0x0030_2F2F, // #2F2F30
+        chrome_active_bg: 0x003C_3A3A, // #3A3A3C
+        menu_popup_bg: 0x0030_2D2D,   // #2D2D30（VS Code 的菜单底）
+        menu_popup_edge: 0x0078_4F26, // #264F78（与选区同族）
+        window_close_hover_bg: 0x001C_2BC4, // #C42B1C（Windows 的关闭红）
     };
 
     /// **VS Code Light+** 的界面色。
@@ -213,6 +261,16 @@ impl UiColours {
         tree_bg: 0x00EC_ECEC,         // #ECECEC（= tabbar_bg）
         tree_fg: 0x0000_0000,         // #000000（= fg）
         tree_error_fg: 0x0000_0000,   // #000000
+        // **阶段六批次 3**：浅色主题的 hover 比 chrome 底**深**一档 ——
+        // 与深色主题方向相反，但「指针在哪」这个判据相同。
+        chrome_bg: 0x00EC_ECEC,       // #ECECEC（= tabbar_bg）
+        chrome_fg: 0x0000_0000,       // #000000（= fg）
+        chrome_fg_disabled: 0x006E_6E6E, // #6E6E6E（= gutter_fg）
+        chrome_hover_bg: 0x00E0_E0E0, // #E0E0E0
+        chrome_active_bg: 0x00D0_D0D0, // #D0D0D0
+        menu_popup_bg: 0x00FF_FFFF,   // #FFFFFF（与 chrome 的灰底拉开）
+        menu_popup_edge: 0x00FF_D6AD, // #ADD6FF（与选区同族）
+        window_close_hover_bg: 0x001C_2BC4, // #C42B1C（Windows 的关闭红）
     };
 
     /// **Solarized Dark** 的界面色（十六色表里的 `base03` / `base02` / `base01` / `base0`）。
@@ -249,6 +307,15 @@ impl UiColours {
         tree_bg: 0x0042_3607,         // #073642 base02（= tabbar_bg）
         tree_fg: 0x00A1_8394,         // #839496 base0（= fg）
         tree_error_fg: 0x002F_32DC,   // #DC322F red 的 BGR
+        // **阶段六批次 3**：hover / active 取 Solarized 的 base01 / base00。
+        chrome_bg: 0x0042_3607,       // #073642 base02（= tabbar_bg）
+        chrome_fg: 0x00A1_8394,       // #839496 base0（= fg）
+        chrome_fg_disabled: 0x00A1_9189, // #8991A1 base1（= gutter_fg）
+        chrome_hover_bg: 0x0050_420A, // #0A4250（base02 再亮一档）
+        chrome_active_bg: 0x0057_4A0E, // #0E4A57（比 hover 更亮）
+        menu_popup_bg: 0x0036_2B00,   // #002B36 base03（比 chrome 底深一档）
+        menu_popup_edge: 0x00D2_8B26, // #268BD2 blue（Solarized 的强调蓝）
+        window_close_hover_bg: 0x001C_2BC4, // #C42B1C（Windows 的关闭红）
     };
 
     /// **VS Code Dark High Contrast** 的界面色：纯黑底 + 纯白字 + 一条白框感的
@@ -279,6 +346,16 @@ impl UiColours {
         tree_bg: 0x0000_0000,         // #000000（= tabbar_bg）
         tree_fg: 0x00FF_FFFF,         // #FFFFFF（= fg）
         tree_error_fg: 0x00FF_FFFF,   // #FFFFFF
+        // **阶段六批次 3**：高对比主题里 hover / active 也只能用极深的灰
+        // （任何亮灰都会把对比度拉下来）。弹出层用 #101010 + 纯白描边区分。
+        chrome_bg: 0x0000_0000,       // #000000（= tabbar_bg）
+        chrome_fg: 0x00FF_FFFF,       // #FFFFFF（= fg）
+        chrome_fg_disabled: 0x0080_8080, // #808080（与 `tab_fg` 同档）
+        chrome_hover_bg: 0x001A_1A1A, // #1A1A1A
+        chrome_active_bg: 0x0033_3333, // #333333
+        menu_popup_bg: 0x0010_1010,   // #101010（与 chrome 底可区分）
+        menu_popup_edge: 0x00FF_FFFF, // #FFFFFF（高对比的边界只能是白）
+        window_close_hover_bg: 0x001C_2BC4, // #C42B1C（Windows 的关闭红）
     };
 
     /// **Monokai** 的界面色（Monokai 的 `background` / `foreground` / `selection`）。
@@ -322,6 +399,16 @@ impl UiColours {
         tree_bg: 0x001C_1F1E,         // #1E1F1C（= tabbar_bg）
         tree_fg: 0x00F8_F8F2,         // #F8F8F2（= fg）
         tree_error_fg: 0x0072_26F9,   // #F92672 pink 的 BGR
+        // **阶段六批次 3**：hover / active 取正文底与当前行带那一档；
+        // 弹出层取正文底（比 chrome 底浅一档），描边用 Monokai 的粉。
+        chrome_bg: 0x001C_1F1E,       // #1E1F1C（= tabbar_bg）
+        chrome_fg: 0x00F8_F8F2,       // #F8F8F2（= fg）
+        chrome_fg_disabled: 0x005E_7175, // #75715E（= gutter_fg）
+        chrome_hover_bg: 0x002A_2E2D, // #2D2E2A
+        chrome_active_bg: 0x003D_3E3E, // #3E3E3D
+        menu_popup_bg: 0x0022_2827,   // #272822（正文底，与 chrome 底拉开）
+        menu_popup_edge: 0x0072_26F9, // #F92672 pink（与文件树错误色同色）
+        window_close_hover_bg: 0x001C_2BC4, // #C42B1C（Windows 的关闭红）
     };
 }
 
@@ -535,12 +622,13 @@ mod tests {
     /// | 批次 1.2 | **17** | + 标签栏 5 项 |
     /// | 批次 2.1（**曾漏**） | 20 | 加了 `tree_bg` / `tree_fg` / `tree_error_fg`，但**没加进这张表** —— 于是那三个颜色从来没跑过 BGR 断言 |
     /// | 阶段六批次 −1（本行） | **20** | 把漏掉的 3 项补进来 |
+    /// | 阶段六批次 3 | **28** | + 菜单栏 / 工具栏 / 弹出层 8 项 |
     ///
     /// 那次遗漏是「字段加了、断言表忘了」的典型：`UiColours` 有 20 个字段，
     /// 而这张表只有 17 项 —— **编译通过、测试全绿**，因为没人拿两边对过数。
     /// 现在由 `every_ui_colour_field_is_covered_by_the_bgr_assertion` 守着
     /// （它拿 `UiColours` 的字段数与这张表的长度对比）。
-    fn ui_fields(ui: &UiColours) -> [(&'static str, u32); 20] {
+    fn ui_fields(ui: &UiColours) -> [(&'static str, u32); 28] {
         [
             ("bg", ui.bg),
             ("fg", ui.fg),
@@ -563,6 +651,15 @@ mod tests {
             ("tree_bg", ui.tree_bg),
             ("tree_fg", ui.tree_fg),
             ("tree_error_fg", ui.tree_error_fg),
+            // **阶段六批次 3**：菜单栏 / 工具栏 / 弹出层。
+            ("chrome_bg", ui.chrome_bg),
+            ("chrome_fg", ui.chrome_fg),
+            ("chrome_fg_disabled", ui.chrome_fg_disabled),
+            ("chrome_hover_bg", ui.chrome_hover_bg),
+            ("chrome_active_bg", ui.chrome_active_bg),
+            ("menu_popup_bg", ui.menu_popup_bg),
+            ("menu_popup_edge", ui.menu_popup_edge),
+            ("window_close_hover_bg", ui.window_close_hover_bg),
         ]
     }
 
@@ -586,7 +683,7 @@ mod tests {
     /// 给 `UiColours` 加一个字段而不同步改这里 → **编译失败**（「pattern does not
     /// mention field」），于是「加字段」这件事在编译期就撞上一堵墙。
     ///
-    /// 而 `ui_fields()` 的返回类型是 `[...; 20]`，它的长度是编译期常量；
+    /// 而 `ui_fields()` 的返回类型是 `[...; 28]`，它的长度是编译期常量；
     /// 下面那句 `assert_eq!` 把它与解构出来的字段数对上 —— 两处任一处漏改都红。
     #[test]
     fn every_ui_colour_field_is_covered_by_the_bgr_assertion() {
@@ -613,6 +710,14 @@ mod tests {
             tree_bg,
             tree_fg,
             tree_error_fg,
+            chrome_bg,
+            chrome_fg,
+            chrome_fg_disabled,
+            chrome_hover_bg,
+            chrome_active_bg,
+            menu_popup_bg,
+            menu_popup_edge,
+            window_close_hover_bg,
         } = ui;
         // 显式用掉每一个绑定 —— 否则编译器会报「unused variable」，
         // 而那会把「加字段忘了改断言表」这件事**再一次**藏起来。
@@ -637,6 +742,14 @@ mod tests {
             tree_bg,
             tree_fg,
             tree_error_fg,
+            chrome_bg,
+            chrome_fg,
+            chrome_fg_disabled,
+            chrome_hover_bg,
+            chrome_active_bg,
+            menu_popup_bg,
+            menu_popup_edge,
+            window_close_hover_bg,
         ]
         .len();
         assert_eq!(
@@ -700,10 +813,10 @@ mod tests {
         // 沿用 `view.rs` 的 `colors_are_bgr_not_rgb`：`COLORREF` 是 0x00BBGGRR，
         // 高字节必须为 0（GDI 把它当保留位/系统色索引）。
         //
-        // 这条对 **5 套 × 20 项**都跑 —— 新增一套主题时最容易犯的错就是
+        // 这条对 **5 套 × 28 项**都跑 —— 新增一套主题时最容易犯的错就是
         // 抄了 RGB 顺序（`#007ACC` 写成 0x00007ACC，状态栏会变成橙色）。
         //
-        // 「20」这个数与 `ui_fields()` 的返回类型绑定；`UiColours` 加字段时
+        // 「28」这个数与 `ui_fields()` 的返回类型绑定；`UiColours` 加字段时
         // `every_ui_colour_field_is_covered_by_the_bgr_assertion` 会在编译期拦下。
         for (name, theme) in each() {
             for (field, v) in ui_fields(&theme.ui) {
@@ -740,6 +853,102 @@ mod tests {
         assert_eq!(ui.tab_active_fg, 0x00D4_D4D4);
         assert_eq!(ui.tab_fg, 0x0085_8585);
         assert_eq!(ui.tab_dirty_fg, 0x00FF_FFFF);
+        // **阶段六批次 3**：新加 8 项也在这里钉住（它们是先有像素测试、
+        // 后有主题表的那一批值）。
+        assert_eq!(ui.chrome_bg, 0x0026_2525);
+        assert_eq!(ui.chrome_fg, 0x00D4_D4D4);
+        assert_eq!(ui.chrome_fg_disabled, 0x0085_8585);
+        assert_eq!(ui.chrome_hover_bg, 0x0030_2F2F);
+        assert_eq!(ui.chrome_active_bg, 0x003C_3A3A);
+        assert_eq!(ui.menu_popup_bg, 0x0030_2D2D);
+        assert_eq!(ui.menu_popup_edge, 0x0078_4F26);
+        assert_eq!(ui.window_close_hover_bg, 0x001C_2BC4);
+    }
+
+    /// **阶段六批次 3**：三段 chrome 的底必须是同一个颜色。
+    ///
+    /// 标题行、菜单栏、工具栏在用户眼里是**一整块** chrome；三者底色不同会让它
+    /// 看起来像三条互不相干的横带。这条相等与 `tree_bg == tabbar_bg` 同属一类：
+    /// 它是设计意图，不是巧合。
+    #[test]
+    fn the_three_chrome_bands_share_one_background() {
+        for (name, theme) in each() {
+            assert_eq!(
+                theme.ui.chrome_bg, theme.ui.tabbar_bg,
+                "{name}：chrome_bg 必须等于 tabbar_bg（三段 chrome 同一块底）"
+            );
+            assert_eq!(
+                theme.ui.chrome_fg, theme.ui.fg,
+                "{name}：chrome_fg 必须等于 fg（菜单项是要读的内容）"
+            );
+        }
+    }
+
+    /// **阶段六批次 3**：关闭按钮的 hover 红在 5 套主题里是同一个值。
+    ///
+    /// 主题化一个「关闭」按钮会让用户在「关掉一个脏窗口」的瞬间迟疑 —— 那个迟疑
+    /// 正是这条断言要挡住的东西。`#C42B1C` 是 Windows 自己的关闭红。
+    #[test]
+    fn the_close_button_is_the_same_red_in_every_theme() {
+        for (name, theme) in each() {
+            assert_eq!(
+                theme.ui.window_close_hover_bg, 0x001C_2BC4,
+                "{name}：关闭按钮 hover 必须固定为 #C42B1C（不随主题）"
+            );
+        }
+    }
+
+    /// **阶段六批次 3**：hover / 弹出层必须与 chrome 底可区分。
+    ///
+    /// 这是「用户能看出指针在哪 / 浮层从哪开始」的可执行形式。判据用三通道和
+    /// 相差 24 以上 —— 比正文那条（200）松得多，因为 hover 只要求「一眼能分出
+    /// 两档」，而不是「读得清字」。
+    #[test]
+    fn chrome_hover_and_popup_are_visible_against_the_chrome_background() {
+        let lum = |v: u32| -> i32 {
+            (((v >> 16) & 0xFF) + ((v >> 8) & 0xFF) + (v & 0xFF)) as i32
+        };
+        for (name, theme) in each() {
+            let ui = &theme.ui;
+            for (what, c) in [
+                ("chrome_hover_bg", ui.chrome_hover_bg),
+                ("chrome_active_bg", ui.chrome_active_bg),
+                ("menu_popup_bg", ui.menu_popup_bg),
+            ] {
+                assert!(
+                    (lum(c) - lum(ui.chrome_bg)).abs() >= 24,
+                    "{name}：{what} {c:#010x} 与 chrome_bg {:#010x} 太接近",
+                    ui.chrome_bg
+                );
+            }
+        }
+    }
+
+    /// **阶段六批次 3**：菜单文字在三种底上都必须读得出来。
+    ///
+    /// 菜单项会落在 `chrome_bg`（普通）、`chrome_hover_bg`（hover）、
+    /// `menu_popup_bg`（弹出层）三种底上 —— 三处都要过「三通道和相差 ≥ 200」，
+    /// 与 `tab_labels_stay_readable_in_both_states` 同一条口径。
+    #[test]
+    fn chrome_text_stays_readable_on_every_chrome_background() {
+        let lum = |v: u32| -> i32 {
+            (((v >> 16) & 0xFF) + ((v >> 8) & 0xFF) + (v & 0xFF)) as i32
+        };
+        for (name, theme) in each() {
+            let ui = &theme.ui;
+            for (bg_name, bg) in [
+                ("chrome_bg", ui.chrome_bg),
+                ("chrome_hover_bg", ui.chrome_hover_bg),
+                ("chrome_active_bg", ui.chrome_active_bg),
+                ("menu_popup_bg", ui.menu_popup_bg),
+            ] {
+                assert!(
+                    (lum(ui.chrome_fg) - lum(bg)).abs() >= 200,
+                    "{name}：chrome_fg {:#010x} 在 {bg_name} {bg:#010x} 上太接近",
+                    ui.chrome_fg
+                );
+            }
+        }
     }
 
     #[test]

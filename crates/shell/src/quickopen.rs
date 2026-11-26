@@ -1555,6 +1555,8 @@ impl QuickLayout {
 /// 100 px 高。那时若照画 12 行，后 9 行会画到状态栏上甚至窗口外 —— GDI 会裁掉它，
 /// 但**赚不到**任何东西：用户看不到，而点击命中会认为「那里有一行」。
 /// 所以行数按可用高度夹紧一次，`rows.len()` 就是**真的画得出来的**那个数。
+/// [`layout_in`] 的经典入口：浮层从客户区 `y = 0` 起。
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn layout(
     left: i32,
     client_w: i32,
@@ -1565,16 +1567,33 @@ pub fn layout(
     count: usize,
     scroll: usize,
 ) -> QuickLayout {
+    layout_in(left, client_w, client_h, scale, prompt_h, row_h, count, scroll, 0)
+}
+
+/// **阶段六批次 3**：与 [`layout`] 相同，但浮层从 `top_offset` 起
+/// （`ChromeRects::body.top`；classic 传 0）。
+pub fn layout_in(
+    left: i32,
+    client_w: i32,
+    client_h: i32,
+    scale: f32,
+    prompt_h: i32,
+    row_h: i32,
+    count: usize,
+    scroll: usize,
+    top_offset: i32,
+) -> QuickLayout {
     let left = left.max(0).min(client_w.max(0));
     let row_h = row_h.max(1);
-    let prompt_h = prompt_h.max(1).min(client_h.max(0));
+    let base = top_offset.max(0).min(client_h.max(0));
+    let prompt_h = prompt_h.max(1).min((client_h - base).max(0));
     let input = Rect {
         left,
-        top: 0,
+        top: base,
         right: client_w.max(left),
-        bottom: prompt_h,
+        bottom: base + prompt_h,
     };
-    if count == 0 || client_h <= prompt_h {
+    if count == 0 || client_h <= base + prompt_h {
         return QuickLayout {
             input,
             ..Default::default()
@@ -1583,7 +1602,7 @@ pub fn layout(
     // 浮层底部的留白（逻辑像素）：让最后一行不与状态栏贴死。
     let gap = scale_px(QUICK_POPUP_GAP, scale);
     let status_h = scale_px(QUICK_STATUS_RESERVE, scale);
-    let available = (client_h - prompt_h - status_h - gap).max(0);
+    let available = (client_h - base - prompt_h - status_h - gap).max(0);
     let fit = (available / row_h) as usize;
     let n = fit.min(VISIBLE_ROWS).min(count);
     if n == 0 {
@@ -1597,7 +1616,7 @@ pub fn layout(
     // 顶端从 `scroll` 起，但不能越过「末 N 条」（`scroll` 已由 `Overlay` 夹紧，
     // 这里再夹一次是为了让本函数对任何输入都不越界）。
     let first_row = scroll.min(count.saturating_sub(n));
-    let top = prompt_h + gap;
+    let top = base + prompt_h + gap;
     let mut rows = Vec::with_capacity(n);
     let mut y = top;
     for _ in 0..n {

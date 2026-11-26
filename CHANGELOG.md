@@ -6,6 +6,58 @@
 
 ## [未发布]
 
+> ### 阶段六批次 3 —— 自绘菜单栏（FR-8.4 / 8.7）
+>
+> **一句话结论**：`--chrome=modern` 现在有一条真菜单栏 —— 六张顶级菜单、鼠标与
+> 键盘两条路径、弹出层最后画在正文之上；`Alt` / `F10` / `Alt+<助记>` 都能打开，
+> `Esc` 两级退出。菜单项点击与快捷键走**同一条** `ScrollOp` 动作路径。
+>
+> **新增**：
+>
+> 1. `commands.rs`：37 条命令的元数据表 + `CommandContext` + `ops()`。菜单与工具栏
+>    将来读同一份「哪一项可用 / 哪一项勾着」，所以不存在两处状态各说各话。
+> 2. `menu.rs`：六张菜单（文件 / 编辑 / 选择 / 搜索 / 查看 / 转到）、菜单栏与弹出层
+>    的纯几何布局、命中、`Focus` 状态机、`MenuKey` 翻译。零 Win32，全部可在
+>    `cargo test` 里断言。
+> 3. 打开菜单时**冻结** `CommandContext`（FR-8.4.6）；切换菜单复用同一份冻结值，
+>    所以项不会在光标下变灰 / 变亮。
+> 4. `DirtyRegion` 从 3 个布尔扩到 6 个；标题行 hover 只脏 `title_only()`，
+>    菜单栏 hover 只脏 `menu_only()`，弹出层开合才脏 `menu_and_body()`。
+> 5. 侧栏 / 预览 / 快速打开新增 `layout_in(..., top_offset)`：modern 下从
+>    `ChromeRects::body.top` 起，不再盖住标题行与菜单栏；classic 传 0，保持原样。
+>
+> **顺手修掉的既有缺陷**：
+>
+> - `WM_SYSKEYDOWN` 从未被处理 —— 真实窗口上 `Alt+Z`（软换行）、
+>   `Shift+Alt+1/0`（大纲整折 / 整展）一直没生效。本批次补上该分支，把同一批键位
+>   交给既有 `handle_key`。
+> - `F3` / `Shift+F3` 的 `in_search_only` 标错，导致「快捷键 → 命令」交叉断言
+>   暴露出 `key_ops` 在正文模式下不产出它们。已改成 `true`。
+> - 菜单开着时按 `Alt+F4` 会被吞掉（`PassSystem` 分支返回了 `LRESULT(0)`）；
+>   现在先关菜单，再原样交回 `DefWindowProcW`。
+> - **光标画进 chrome**：`caret_rect` 的坐标是相对正文区左上角的，绘制层却直接
+>   当客户区坐标用 —— modern 下光标会画进菜单栏，classic 下会画进标签栏。现在
+>   绘制主 / 额外光标时补 `body.top`，并由一条像素测试钉住。
+> - `chrome_h` 只在 `draw_title` 的帧里赋值；打字触发的 body-only 帧会让 IME
+>   候选框跳到正文顶上。现在只要 `frame.chrome` 存在就写这个**几何**值。
+> - 菜单开着按 `Alt+F4` 会弹出「选择」菜单而不是关窗：`VK_F4 = 0x73`，而
+>   `char::from_u32(0x73) == 's'`，助记键路径把 F4 当成了 `Alt+S`。新增
+>   `menu::mnemonic_for_vk`，只认大写字母 VK 段 `0x41..=0x5A`。
+>
+> **本批次引入后抓到并已修**：
+>
+> - 弹出层宽度没乘 DPI：真窗口上 `Ctrl+Shift+S` 直接溢出到正文上；
+> - hover 判据写成「hover 项 ≠ 当前菜单」而不是「hover **变化**」：键盘 `→`
+>   切到编辑菜单后，任何一条与指针无关的 `WM_MOUSEMOVE` 都会把菜单弹回文件。
+>
+> **验证**：`cargo test --release -p projectdocs-shell` **876 passed / 0 failed**
+> （本批次 +39）；`cargo test --workspace` 1705 passed / 0 failed。新增菜单像素测试、28 个键位的
+> 「快捷键 → 命令」交叉断言、`MENU_LESS_KEYS` 反向断言；真窗口 1024×640 @ 192 DPI
+> 截图见 [research/phase-6/RESULTS-batch-3.md](research/phase-6/RESULTS-batch-3.md)。
+> 菜单开着时敲 `x` 再 `Esc`，文档仍是 907 字节、无脏标记。
+> BREAKING（行为）：`--chrome=modern` 下 `Alt+<字母>` 与 `F10` 现在归菜单栏；
+> classic 模式不画菜单层，但 `Alt+Z` 等键位在两种模式下都开始真正生效。
+
 > ### 阶段六批次 1c —— 三个用户可见缺陷：启动黑窗 / 最大化排版错位 / 标题栏拖不动
 >
 > **一句话结论**：三条都是真缺陷，根因全在**窗口层**（PE 子系统 / `WM_NCCALCSIZE` /

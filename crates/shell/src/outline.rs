@@ -1054,6 +1054,8 @@ pub enum Hit {
 ///
 /// `count` 可能是几千，而窗口只放得下三十行。全部算出来意味着每帧分配几千个
 /// [`Rect`] —— 与 `filetree::layout` 逐字同一条理由。
+/// [`layout_in`] 的经典入口：面板从客户区 `y = 0` 起。
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn layout(
     client_height: i32,
     status_height: i32,
@@ -1063,14 +1065,31 @@ pub fn layout(
     scroll_rows: usize,
     row_height: i32,
 ) -> Layout {
+    layout_in(
+        client_height, status_height, header_height, width, count, scroll_rows, row_height, 0,
+    )
+}
+
+/// **阶段六批次 3**：与 [`layout`] 相同，但面板从 `top_offset` 起。
+pub fn layout_in(
+    client_height: i32,
+    status_height: i32,
+    header_height: i32,
+    width: i32,
+    count: usize,
+    scroll_rows: usize,
+    row_height: i32,
+    top_offset: i32,
+) -> Layout {
     if width <= 0 || client_height <= 0 {
         return Layout::default();
     }
     let bottom = (client_height - status_height).max(0);
-    let top = header_height.max(0).min(bottom);
+    let base = top_offset.max(0).min(bottom);
+    let top = (base + header_height.max(0)).min(bottom);
     let panel = Rect {
         left: 0,
-        top: 0,
+        top: base,
         right: width,
         bottom,
     };

@@ -149,9 +149,17 @@ pub struct ChromeRows {
 
 impl ChromeRows {
     /// `--chrome=modern` 的批次 1 形态：只有标题行。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub const TITLE_ONLY: Self = Self {
         title: true,
         menu: false,
+        toolbar: false,
+    };
+
+    /// `--chrome=modern` 的批次 3 形态：标题行 + 菜单栏。
+    pub const TITLE_AND_MENU: Self = Self {
+        title: true,
+        menu: true,
         toolbar: false,
     };
 

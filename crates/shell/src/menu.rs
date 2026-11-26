@@ -1,0 +1,951 @@
+//! **阶段六批次 3（FR-8.4 / 8.7 / 8.9）**：菜单栏与弹出层的**纯逻辑**。
+//!
+//! # 这一层是什么
+//!
+//! 三件东西，全部不碰 Win32：
+//!
+//! | 类型 / 函数 | 回答什么 |
+//! |---|---|
+//! | [`MENUS`] / [`rows`] | 六个顶级菜单各有哪些项、哪些勾着、哪些禁用 |
+//! | [`bar_layout`] / [`popup_layout`] | 每一项 / 每一行画在哪个矩形 |
+//! | [`MenuState`] / [`key`] | 键盘把焦点从哪儿移到哪儿（**转移表就是实现**） |
+//!
+//! 绘制（`view::draw_menu_bar` / `draw_popup`）、命中（`app::chrome_click` /
+//! `app::note_menu_hover`）与状态机读的是**同一个** `MenuState` 与同一份布局，
+//! 所以「点到的位置」与「看到的位置」不可能偏。
+//!
+//! # 零 Win32
+//!
+//! 输入是几个数字（客户区宽高、DPI 缩放、虚拟键码），输出是矩形 / 枚举。
+//! `cargo test` 能直接调 [`key`]，不必开窗口 —— 这正是「菜单开着时哪些键被吞」
+//! 能写成断言的原因。
+//!
+//! # 与 `commands` 的分工
+//!
+//! `commands` 是**表**（命令叫什么、能不能点、点下去投什么），本模块是**摆法**
+//! （六个菜单怎么排、弹出层多宽、方向键怎么走）。菜单项的文字与加速键全部从
+//! `commands::meta` 取 —— 本模块**不写第二份**。
+//!
+//! # 冻结（FR-8.4.6）
+//!
+//! 打开菜单那一刻把 [`CommandContext`] 复制进 [`MenuState::freeze`]。从那一刻到
+//! 关闭之间，**可用态与勾选态不再更新** —— 否则后台搜索完成、文档变脏都会让
+//! 光标底下的项跳动，用户点到的可能不是他看到的。菜单项文字是静态表，不冻结。
+
+use crate::chrome::Rect;
+use crate::commands::{self, Command, CommandContext};
+
+/// 顶级菜单项的宽度（96 DPI 逻辑像素）。
+///
+/// # 为什么是常量而不是按文字测量
+///
+/// 与 `TAB_DIRTY_SLOT` / `TREE_ARROW_SLOT` 同一条理由：测量要 `GetTextExtentPoint32W`，
+/// 而这是**每帧**都要跑的布局；更重要的是「悬停时按钮不位移」—— 一旦宽度随文字
+/// 变化，鼠标划过菜单栏时项会左右跳。
+///
+/// 60 px 的依据：`文件(F)` 在 13 px 雅黑下约 47 px，加上左右各 6 px 的呼吸 = 59。
+/// 200% DPI 下六个项 = 720 物理像素，最小窗口（360 逻辑宽 × 200%）正好放得下。
+pub const BAR_ITEM_W: i32 = 60;
+
+/// 弹出层一行的高度（96 DPI）。
+pub const POPUP_ROW_H: i32 = 24;
+
+/// 弹出层分隔线的高度（96 DPI）。
+pub const POPUP_SEP_H: i32 = 7;
+
+/// 弹出层左侧的勾选列宽度（96 DPI）。
+pub const POPUP_CHECK_W: i32 = 20;
+
+/// 弹出层内边距（96 DPI）。
+pub const POPUP_PAD: i32 = 8;
+
+/// 标签与加速键之间的最小间隔（96 DPI）。
+pub const POPUP_LABEL_GAP: i32 = 16;
+
+/// 弹出层最小宽度（96 DPI）。
+pub const POPUP_MIN_W: i32 = 120;
+
+/// 当前焦点在哪一层。
+///
+/// # 为什么没有 `TabMenu` / `Overflow`
+///
+/// 那两个是批次 2（标签右键菜单 / 溢出列表）的形态，本批次的范围是**菜单栏**。
+/// 类型上留好位置会让「菜单栏的弹出层」与「标签右键」共用一套视觉，但它们的
+/// 数据来源不同（前者是命令表，后者是标签列表），所以现在不提前造一个空壳。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Focus {
+    /// 正文（今天的行为）。
+    #[default]
+    Document,
+    /// 菜单栏有焦点、还没有展开（`Alt` / `F10` 之后）。
+    MenuBar,
+    /// 第 `i` 个顶级菜单展开着。
+    Popup(usize),
+}
+
+/// 菜单层的全部状态（住在 `AppState`，`WM_PAINT` 每帧读它）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MenuState {
+    /// 焦点层。
+    pub focus: Focus,
+    /// `MenuBar` 档下选中的顶级项。
+    pub bar_selected: usize,
+    /// 当前展开菜单里的高亮行（**行下标**，可能指向分隔线 —— 但正常路径不会）。
+    pub highlighted: usize,
+    /// 打开那一刻冻结的可用 / 勾选态。
+    pub freeze: Option<CommandContext>,
+    /// 鼠标指着的顶级项（与 `bar_selected` 分开：hover 不影响键盘选择）。
+    pub hover_bar: Option<usize>,
+    /// 鼠标指着的弹出层行（行下标）。
+    pub hover_row: Option<usize>,
+}
+
+impl MenuState {
+    /// `Document → MenuBar`：冻结上下文、选中第一项。
+    pub fn open_bar(&mut self, ctx: CommandContext) {
+        self.focus = Focus::MenuBar;
+        self.bar_selected = 0;
+        self.highlighted = 0;
+        self.freeze = Some(ctx);
+        self.hover_row = None;
+    }
+
+    /// `Document → Popup(i)`：冻结上下文、高亮第一个可用项。
+    pub fn open_popup(&mut self, menu: usize, ctx: CommandContext) {
+        self.focus = Focus::Popup(menu.min(MENUS.len().saturating_sub(1)));
+        self.bar_selected = menu.min(MENUS.len().saturating_sub(1));
+        let rows = rows(menu, &ctx);
+        self.highlighted = first_enabled(&rows, 0, 1).unwrap_or(0);
+        self.freeze = Some(ctx);
+        self.hover_row = None;
+    }
+
+    /// 收起菜单层，回到正文。
+    pub fn close(&mut self) {
+        self.focus = Focus::Document;
+        self.freeze = None;
+        self.hover_row = None;
+    }
+}
+
+/// 一个顶级菜单的定义。
+#[derive(Debug, Clone, Copy)]
+pub struct MenuDef {
+    /// 显示文字（含助记符括号，例如 `文件(F)`）。
+    pub label: &'static str,
+    /// 助记字母（`Alt+F` 的 `F`）。
+    pub mnemonic: char,
+    /// 菜单项（`Separator` 是分隔线）。
+    pub items: &'static [MenuEntry],
+}
+
+/// 菜单里的一项。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuEntry {
+    /// 一条命令。
+    Command(Command),
+    /// 一条分隔线。
+    Separator,
+}
+
+static FILE_ITEMS: [MenuEntry; 7] = [
+    MenuEntry::Command(Command::Save),
+    MenuEntry::Command(Command::SaveAs),
+    MenuEntry::Command(Command::Reload),
+    MenuEntry::Separator,
+    MenuEntry::Command(Command::CloseTab),
+    MenuEntry::Separator,
+    MenuEntry::Command(Command::Quit),
+];
+
+static EDIT_ITEMS: [MenuEntry; 11] = [
+    MenuEntry::Command(Command::Undo),
+    MenuEntry::Command(Command::Redo),
+    MenuEntry::Separator,
+    MenuEntry::Command(Command::Cut),
+    MenuEntry::Command(Command::Copy),
+    MenuEntry::Command(Command::Paste),
+    MenuEntry::Separator,
+    MenuEntry::Command(Command::SelectAll),
+    MenuEntry::Separator,
+    MenuEntry::Command(Command::Find),
+    MenuEntry::Command(Command::Replace),
+];
+
+static SELECT_ITEMS: [MenuEntry; 7] = [
+    MenuEntry::Command(Command::AddNextOccurrence),
+    MenuEntry::Command(Command::SkipOccurrence),
+    MenuEntry::Command(Command::SelectAllOccurrences),
+    MenuEntry::Separator,
+    MenuEntry::Command(Command::AddCursorUp),
+    MenuEntry::Command(Command::AddCursorDown),
+    MenuEntry::Command(Command::CollapseCursors),
+];
+
+static SEARCH_ITEMS: [MenuEntry; 12] = [
+    MenuEntry::Command(Command::Find),
+    MenuEntry::Command(Command::Replace),
+    MenuEntry::Separator,
+    MenuEntry::Command(Command::FindNext),
+    MenuEntry::Command(Command::FindPrev),
+    MenuEntry::Separator,
+    MenuEntry::Command(Command::ToggleRange),
+    MenuEntry::Command(Command::ToggleRegex),
+    MenuEntry::Command(Command::ToggleCase),
+    MenuEntry::Command(Command::ToggleWord),
+    MenuEntry::Separator,
+    MenuEntry::Command(Command::ProjectSearch),
+];
+
+static VIEW_ITEMS: [MenuEntry; 7] = [
+    MenuEntry::Command(Command::ToggleSidebar),
+    MenuEntry::Command(Command::ToggleOutline),
+    MenuEntry::Command(Command::TogglePreview),
+    MenuEntry::Separator,
+    MenuEntry::Command(Command::ToggleWrap),
+    MenuEntry::Separator,
+    MenuEntry::Command(Command::NextTheme),
+];
+
+static GO_ITEMS: [MenuEntry; 8] = [
+    MenuEntry::Command(Command::GotoLine),
+    MenuEntry::Command(Command::QuickOpen),
+    MenuEntry::Separator,
+    MenuEntry::Command(Command::NextTab),
+    MenuEntry::Command(Command::PrevTab),
+    MenuEntry::Separator,
+    MenuEntry::Command(Command::DocStart),
+    MenuEntry::Command(Command::DocEnd),
+];
+
+/// 六个顶级菜单，**顺序 = 菜单栏从左到右的顺序**。
+pub static MENUS: [MenuDef; 6] = [
+    MenuDef {
+        label: "文件(F)",
+        mnemonic: 'F',
+        items: &FILE_ITEMS,
+    },
+    MenuDef {
+        label: "编辑(E)",
+        mnemonic: 'E',
+        items: &EDIT_ITEMS,
+    },
+    MenuDef {
+        label: "选择(S)",
+        mnemonic: 'S',
+        items: &SELECT_ITEMS,
+    },
+    MenuDef {
+        label: "搜索(N)",
+        mnemonic: 'N',
+        items: &SEARCH_ITEMS,
+    },
+    MenuDef {
+        label: "查看(V)",
+        mnemonic: 'V',
+        items: &VIEW_ITEMS,
+    },
+    MenuDef {
+        label: "转到(G)",
+        mnemonic: 'G',
+        items: &GO_ITEMS,
+    },
+];
+
+/// 一个顶级菜单项在菜单栏里的矩形。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BarItem {
+    /// 矩形。
+    pub rect: Rect,
+    /// 第几个顶级菜单。
+    pub menu: usize,
+}
+
+/// 菜单栏的布局。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BarLayout {
+    /// 六个项（`region` 为空时可能是空表）。
+    pub items: Vec<BarItem>,
+}
+
+/// 算菜单栏布局。
+pub fn bar_layout(region: Rect, scale: f32) -> BarLayout {
+    if region.is_empty() {
+        return BarLayout::default();
+    }
+    let item_w = scale_px(BAR_ITEM_W, scale).max(1);
+    let mut items = Vec::with_capacity(MENUS.len());
+    let mut x = region.left;
+    for menu in 0..MENUS.len() {
+        let right = x.saturating_add(item_w);
+        items.push(BarItem {
+            rect: Rect {
+                left: x,
+                top: region.top,
+                right: right.min(region.right),
+                bottom: region.bottom,
+            },
+            menu,
+        });
+        x = right;
+    }
+    BarLayout { items }
+}
+
+/// 命中了第几个顶级菜单。
+pub fn hit_bar(layout: &BarLayout, x: i32, y: i32) -> Option<usize> {
+    layout
+        .items
+        .iter()
+        .find(|item| item.rect.contains(x, y))
+        .map(|item| item.menu)
+}
+
+/// 弹出层里的一行（供绘制）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PopupRow {
+    /// 这一行是命令还是分隔线。
+    pub kind: PopupRowKind,
+    /// 命令（分隔线为 `None`）。
+    pub command: Option<Command>,
+    /// 显示文字。
+    pub label: &'static str,
+    /// 显示的加速键（分隔线为空串）。
+    pub accel: &'static str,
+    /// 可用吗（分隔线恒为假）。
+    pub enabled: bool,
+    /// 勾着吗。
+    pub checked: bool,
+}
+
+/// 弹出层行的类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopupRowKind {
+    /// 一条命令。
+    Item,
+    /// 分隔线。
+    Separator,
+}
+
+impl PopupRow {
+    /// 是不是一条可以执行的命令。
+    pub fn is_enabled_item(self) -> bool {
+        self.kind == PopupRowKind::Item && self.enabled && self.command.is_some()
+    }
+}
+
+/// 按**冻结的上下文**算出第 `menu` 个菜单的可见行。
+///
+/// # 为什么每次绘制都重算（而不是打开时缓存一份）
+///
+/// 冻结的是 [`CommandContext`]（一份纯数据），不是算好的行。行里只有静态字符串
+/// 与几个布尔，重算一次是 12 次数组下标 —— 比「维护一份缓存并在关闭时清掉」
+/// 少一个可能忘记清的状态。
+pub fn rows(menu: usize, ctx: &CommandContext) -> Vec<PopupRow> {
+    let Some(def) = MENUS.get(menu) else {
+        return Vec::new();
+    };
+    def.items
+        .iter()
+        .map(|entry| match entry {
+            MenuEntry::Separator => PopupRow {
+                kind: PopupRowKind::Separator,
+                command: None,
+                label: "",
+                accel: "",
+                enabled: false,
+                checked: false,
+            },
+            MenuEntry::Command(command) => {
+                let meta = commands::meta(*command);
+                PopupRow {
+                    kind: PopupRowKind::Item,
+                    command: Some(*command),
+                    label: meta.label,
+                    accel: meta.accel,
+                    enabled: commands::enabled(*command, ctx),
+                    checked: commands::checked(*command, ctx),
+                }
+            }
+        })
+        .collect()
+}
+
+/// 从 `start` 开始按 `dir` 找第一个可用项，**跳过**分隔线与禁用项（可环绕）。
+pub fn first_enabled(rows: &[PopupRow], start: usize, dir: i32) -> Option<usize> {
+    if rows.is_empty() || dir == 0 {
+        return None;
+    }
+    let n = rows.len() as i64;
+    let step = if dir > 0 { 1 } else { -1 };
+    let mut i = (start as i64).rem_euclid(n);
+    for _ in 0..n {
+        if rows[i as usize].is_enabled_item() {
+            return Some(i as usize);
+        }
+        i = (i + step).rem_euclid(n);
+    }
+    None
+}
+
+/// 弹出层里一行的矩形。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PopupRowRect {
+    /// 矩形（已扣掉 1 px 描边）。
+    pub rect: Rect,
+    /// 对应 [`rows`] 的下标。
+    pub row: usize,
+}
+
+/// 弹出层的布局。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PopupLayout {
+    /// 整个弹出层（含描边）。
+    pub rect: Rect,
+    /// 每一行的矩形。
+    pub rows: Vec<PopupRowRect>,
+}
+
+/// 一个字符在 13 px 雅黑下的估算宽度（96 DPI）。
+///
+/// 中文按 13、ASCII 按 7。与 `view::draw_*` 用的是同一支字体（-13 px 雅黑），
+/// 所以「量出来」与「画出来」的偏差在一两个像素内 —— 弹出层宽度留了 8 px
+/// 内边距，足够吸收它。这里**不调 GDI**：布局是纯函数，能在单测里跑。
+pub fn char_w(ch: char) -> i32 {
+    if ch.is_ascii() {
+        7
+    } else {
+        13
+    }
+}
+
+/// 一段文字的估算宽度（96 DPI）。
+pub fn text_w(s: &str) -> i32 {
+    s.chars().map(char_w).sum()
+}
+
+/// 算弹出层布局。
+///
+/// - `anchor`：顶级菜单项的矩形（弹出层贴在它下面）。
+/// - `rows`：这一菜单的可见行。
+/// - `client`：客户区（弹出层不许越界）。
+pub fn popup_layout(anchor: Rect, rows: &[PopupRow], client: Rect, scale: f32) -> PopupLayout {
+    if rows.is_empty() || client.is_empty() {
+        return PopupLayout::default();
+    }
+    let pad = scale_px(POPUP_PAD, scale).max(1);
+    let check_w = scale_px(POPUP_CHECK_W, scale).max(1);
+    let gap = scale_px(POPUP_LABEL_GAP, scale).max(0);
+    let row_h = scale_px(POPUP_ROW_H, scale).max(1);
+    let sep_h = scale_px(POPUP_SEP_H, scale).max(1);
+    let min_w = scale_px(POPUP_MIN_W, scale).max(1);
+
+    let content_w = rows
+        .iter()
+        .filter(|r| r.kind == PopupRowKind::Item)
+        .map(|r| {
+            check_w
+                + scale_px(text_w(r.label), scale)
+                + gap
+                + scale_px(text_w(r.accel), scale)
+        })
+        .max()
+        .unwrap_or(0);
+    let width = (content_w + pad * 2).max(min_w).min(client.width().max(1));
+    let height: i32 = rows
+        .iter()
+        .map(|r| {
+            if r.kind == PopupRowKind::Separator {
+                sep_h
+            } else {
+                row_h
+            }
+        })
+        .sum();
+
+    let mut left = anchor.left;
+    if left + width > client.right {
+        left = client.right - width;
+    }
+    left = left.max(client.left);
+    let mut top = anchor.bottom;
+    if top + height > client.bottom {
+        // 下缘上翻（FR-8.4.7）：放到锚点上面去。
+        top = anchor.top - height;
+    }
+    top = top.max(client.top);
+
+    let rect = Rect {
+        left,
+        top,
+        right: (left + width).min(client.right),
+        bottom: (top + height).min(client.bottom),
+    };
+    let mut y = rect.top;
+    let mut rects = Vec::with_capacity(rows.len());
+    for (i, row) in rows.iter().enumerate() {
+        let h = if row.kind == PopupRowKind::Separator {
+            sep_h
+        } else {
+            row_h
+        };
+        rects.push(PopupRowRect {
+            rect: Rect {
+                left: rect.left + 1,
+                top: y,
+                right: (rect.right - 1).max(rect.left + 1),
+                bottom: (y + h).min(rect.bottom),
+            },
+            row: i,
+        });
+        y += h;
+    }
+    PopupLayout { rect, rows: rects }
+}
+
+/// 弹出层命中的结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopupHit {
+    /// 命中一条命令（行下标；调用方要自己看它是不是分隔线 / 禁用）。
+    Item(usize),
+    /// 在弹出层里、但不在任何一行上（1 px 描边 / 内边距）。
+    Inside,
+    /// 不在弹出层里。
+    Outside,
+}
+
+/// 命中弹出层。
+pub fn hit_popup(layout: &PopupLayout, x: i32, y: i32) -> PopupHit {
+    for item in &layout.rows {
+        if item.rect.contains(x, y) {
+            // 分隔线的判据由调用方给的行表决定 —— 这里只给下标，
+            // 因为 `PopupLayout` 刻意不复制一份行内容（那会分叉）。
+            return PopupHit::Item(item.row);
+        }
+    }
+    if layout.rect.contains(x, y) {
+        PopupHit::Inside
+    } else {
+        PopupHit::Outside
+    }
+}
+
+/// 菜单层的一次按键。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuKey {
+    /// 吞掉这次按键（不落进正文）。
+    Swallow,
+    /// 放行给既有的 `key_ops`（只在菜单层**之前**的键位：`Ctrl+Shift+F/O/V`
+    /// 与系统键 `Alt+F4` / `Alt+Space` / `Alt+Tab`）。
+    PassThrough,
+    /// 收起全部菜单层（`Esc` 在 `MenuBar` 档 / `F10` / 失焦）。
+    CloseAll,
+    /// `Popup → MenuBar`（`Esc` 一级退出）。
+    ToBar,
+    /// `MenuBar` 里左右移动选中项。
+    MoveBar(i32),
+    /// `MenuBar` 里展开选中的项（`↓` / `Enter`）。
+    OpenSelected,
+    /// `Popup` 里上下移动高亮。
+    MoveRow(i32),
+    /// `Popup` 里左右切到相邻顶级菜单。
+    SwitchMenu(i32),
+    /// 执行高亮项。
+    Command(Command),
+}
+
+/// 菜单层的键位判据（纯函数）。
+///
+/// # 拦截顺序
+///
+/// 本函数只在 `app::handle_key` 确认「菜单层开着」之后调用。它比所有输入模式
+/// 都低（那些层更早 `return`），但比 `F6` 与正文都高 —— 菜单开着时 `F6` 被吞。
+///
+/// # 放行清单
+///
+/// `Ctrl+Shift+F/O/V` 在 `key_ops` 里排在菜单层**之前**（计划 §2.9 的次序 2），
+/// 所以它们必须穿过去；`Alt+F4` / `Alt+Space` / `Alt+Tab` 是系统动作，也必须
+/// 交回 `DefWindowProcW`。其余一律吞掉。
+pub fn key(state: &MenuState, vk: u16, ctrl: bool, shift: bool, alt: bool) -> MenuKey {
+    // 系统键：Alt+F4（关窗）/ Alt+Space（系统菜单）/ Alt+Tab（切窗口）。
+    if alt && !ctrl && !shift && matches!(vk, 0x73 | 0x20 | 0x09) {
+        return MenuKey::PassThrough;
+    }
+    // 这三个侧栏 / 预览开关在 key_ops 里更早返回（计划 §2.9 第 2 位）。
+    if ctrl && shift && matches!(vk, 0x46 | 0x4F | 0x56) {
+        return MenuKey::PassThrough;
+    }
+    match state.focus {
+        Focus::Document => MenuKey::Swallow,
+        Focus::MenuBar => match vk {
+            0x1B | 0x79 => MenuKey::CloseAll, // Esc / F10
+            0x25 => MenuKey::MoveBar(-1),     // ←
+            0x27 => MenuKey::MoveBar(1),      // →
+            0x28 | 0x0D => MenuKey::OpenSelected, // ↓ / Enter
+            _ => MenuKey::Swallow,
+        },
+        Focus::Popup(_) => match vk {
+            0x1B => MenuKey::ToBar,
+            0x25 => MenuKey::SwitchMenu(-1),
+            0x27 => MenuKey::SwitchMenu(1),
+            0x26 => MenuKey::MoveRow(-1),
+            0x28 => MenuKey::MoveRow(1),
+            0x0D => {
+                let Some(ctx) = state.freeze else {
+                    return MenuKey::Swallow;
+                };
+                let Focus::Popup(menu) = state.focus else {
+                    return MenuKey::Swallow;
+                };
+                let rows = rows(menu, &ctx);
+                match rows.get(state.highlighted).and_then(|r| r.command) {
+                    Some(command) if commands::enabled(command, &ctx) => MenuKey::Command(command),
+                    _ => MenuKey::Swallow,
+                }
+            }
+            0x79 => MenuKey::CloseAll, // F10
+            _ => MenuKey::Swallow,
+        },
+    }
+}
+
+/// `Alt+<字母>` 对应的顶级菜单下标。
+pub fn mnemonic_index(ch: char) -> Option<usize> {
+    let upper = ch.to_ascii_uppercase();
+    MENUS.iter().position(|m| m.mnemonic == upper)
+}
+
+/// **虚拟键码 → 顶级菜单下标**，只认 `A`–`Z`（`0x41..=0x5A`）。
+///
+/// # 为什么不能直接 `char::from_u32(vk)`
+///
+/// 功能键的 VK 码与 ASCII 字母**重叠**：`VK_F4 = 0x73` 正是 `'s'`。
+/// 直接用 `char::from_u32` 会把 `Alt+F4` 当成 `Alt+S`，打开「选择」菜单 ——
+/// 真窗口实测就是这个症状（菜单开着按 `Alt+F4`，窗口没关，反而弹出了选择菜单）。
+/// 助记键只可能是字母，所以这个函数的定义域就是那 26 个码。
+pub fn mnemonic_for_vk(vk: u16) -> Option<usize> {
+    // Windows 给字母键的虚拟键码是**大写 ASCII**（`A`=0x41…`Z`=0x5A）。
+    // 不能用 `is_ascii_alphabetic()`：它会把 0x61–0x7A 也算进来，而那一段
+    // 与 `VK_F1`–`VK_F11` 重叠（`VK_F4`=0x73='s'）。
+    if !(0x41..=0x5A).contains(&vk) {
+        return None;
+    }
+    mnemonic_index(char::from(u32::from(vk) as u8))
+}
+
+fn scale_px(v96: i32, scale: f32) -> i32 {
+    if v96 == 0 {
+        return 0;
+    }
+    (v96 as f32 * scale).round() as i32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ctx() -> CommandContext {
+        CommandContext {
+            has_doc: true,
+            tab_count: 2,
+            has_workspace: true,
+            markdown: true,
+            can_undo: true,
+            has_selection: true,
+            ..CommandContext::default()
+        }
+    }
+
+    #[test]
+    fn six_top_level_menus_with_unique_mnemonics() {
+        assert_eq!(MENUS.len(), 6);
+        for (i, a) in MENUS.iter().enumerate() {
+            for b in MENUS.iter().skip(i + 1) {
+                assert_ne!(a.mnemonic, b.mnemonic, "助记字母重复：{}", a.mnemonic);
+            }
+            assert_eq!(mnemonic_index(a.mnemonic), Some(i));
+        }
+        assert_eq!(mnemonic_index('f'), Some(0), "小写也认");
+        assert_eq!(mnemonic_index('X'), None);
+    }
+
+    #[test]
+    fn function_key_vk_codes_are_not_mistaken_for_mnemonics() {
+        // `VK_F4 == 0x73`，而 `0x73` 作为 ASCII 是 `'s'`。直接用
+        // `char::from_u32(vk)` 会把 `Alt+F4` 变成 `Alt+S` —— 真窗口实测过。
+        assert_eq!(mnemonic_for_vk(0x46), Some(0), "F → 文件");
+        assert_eq!(mnemonic_for_vk(0x53), Some(2), "S → 选择");
+        assert_eq!(mnemonic_for_vk(0x73), None, "VK_F4 不是 Alt+S");
+        assert_eq!(mnemonic_for_vk(0x70), None, "VK_F1 不是 Alt+P");
+        assert_eq!(mnemonic_for_vk(0x1B), None, "Esc 不是助记键");
+    }
+
+    #[test]
+    fn menu_items_only_name_commands_that_exist_in_the_table() {
+        // 菜单里写一个 `Command` 变体但表里没有 → `commands::meta` panic；
+        // 这条测试在单测阶段就把它跑一遍。
+        for def in MENUS.iter() {
+            for entry in def.items {
+                if let MenuEntry::Command(c) = entry {
+                    let _ = commands::meta(*c);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_longest_menu_is_short_enough_to_fit_without_scrolling() {
+        // FR-8.4.8：最长一张 ≤ 12 项，理论上界远小于客户区高度。
+        let longest = MENUS
+            .iter()
+            .map(|m| m.items.len())
+            .max()
+            .unwrap_or(0);
+        assert!(longest <= 12, "最长菜单有 {longest} 行（要 ≤ 12）");
+        let height = longest as i32 * POPUP_ROW_H + 3 * POPUP_SEP_H;
+        assert!(height < 400, "最长的弹出层估算 {height} px（要 < 400）");
+    }
+
+    #[test]
+    fn bar_layout_is_six_equal_items_that_never_overlap() {
+        let region = Rect {
+            left: 0,
+            top: 30,
+            right: 1024,
+            bottom: 54,
+        };
+        let layout = bar_layout(region, 1.0);
+        assert_eq!(layout.items.len(), 6);
+        for w in layout.items.windows(2) {
+            assert_eq!(w[0].rect.right, w[1].rect.left, "相邻项必须紧贴");
+        }
+        assert_eq!(layout.items[0].rect.left, region.left);
+        // 200% 下宽度也按比例放大。
+        let hi = bar_layout(region, 2.0);
+        assert_eq!(hi.items[0].rect.width(), BAR_ITEM_W * 2);
+        // 极窄窗口：矩形被夹到 region.right，仍然不越界。
+        let narrow = Rect {
+            left: 0,
+            top: 0,
+            right: 100,
+            bottom: 24,
+        };
+        for item in bar_layout(narrow, 1.0).items {
+            assert!(item.rect.right <= 100, "菜单项越出客户区");
+        }
+    }
+
+    #[test]
+    fn hit_bar_finds_exactly_one_item_per_x() {
+        let region = Rect {
+            left: 0,
+            top: 0,
+            right: 640,
+            bottom: 24,
+        };
+        let layout = bar_layout(region, 1.0);
+        for (i, item) in layout.items.iter().enumerate() {
+            assert_eq!(hit_bar(&layout, item.rect.left + 1, 5), Some(i));
+        }
+        assert_eq!(hit_bar(&layout, 10_000, 5), None);
+    }
+
+    #[test]
+    fn rows_follow_the_frozen_context() {
+        let mut c = ctx();
+        c.can_undo = false;
+        let edit = rows(1, &c);
+        let undo = edit
+            .iter()
+            .find(|r| r.command == Some(Command::Undo))
+            .unwrap();
+        assert!(!undo.enabled, "撤销深度为 0 时必须禁用");
+        let select = rows(1, &c);
+        let copy = select
+            .iter()
+            .find(|r| r.command == Some(Command::Copy))
+            .unwrap();
+        assert!(copy.enabled, "有选区时复制可用");
+        let search = rows(3, &c);
+        let next = search
+            .iter()
+            .find(|r| r.command == Some(Command::FindNext))
+            .unwrap();
+        assert!(!next.enabled, "搜索条没开时「下一处」必须禁用");
+    }
+
+    #[test]
+    fn first_enabled_skips_separators_and_disabled_rows_and_wraps() {
+        let mut c = ctx();
+        c.can_undo = false;
+        c.can_redo = true;
+        let edit = rows(1, &c);
+        // 第 0 行是禁用（Undo），第 1 行可用（Redo）。
+        assert_eq!(first_enabled(&edit, 0, 1), Some(1));
+        assert_eq!(first_enabled(&edit, 2, 1), Some(3), "跳过分隔线");
+        // 反向从 0 开始会环绕到最后一个可用项。
+        assert!(first_enabled(&edit, 0, -1).is_some());
+    }
+
+    #[test]
+    fn popup_layout_never_escapes_the_client_and_flips_up_at_the_bottom() {
+        let client = Rect {
+            left: 0,
+            top: 0,
+            right: 640,
+            bottom: 400,
+        };
+        let rows = rows(3, &ctx()); // 搜索菜单（最长）
+        // 正常：在菜单栏下面。
+        let anchor = Rect {
+            left: 180,
+            top: 0,
+            right: 240,
+            bottom: 24,
+        };
+        let normal = popup_layout(anchor, &rows, client, 1.0);
+        assert!(normal.rect.left >= 0 && normal.rect.right <= 640);
+        assert!(normal.rect.top >= 24);
+        assert!(normal.rect.bottom <= 400);
+        // 靠右下：右缘内收、下缘上翻。
+        let low = Rect {
+            left: 620,
+            top: 360,
+            right: 640,
+            bottom: 384,
+        };
+        let flipped = popup_layout(low, &rows, client, 1.0);
+        assert!(flipped.rect.right <= 640, "右缘必须内收");
+        assert!(flipped.rect.bottom <= 384, "下缘必须上翻到锚点之上");
+        assert!(flipped.rect.top >= 0);
+    }
+
+    #[test]
+    fn popup_rows_stay_inside_the_popup_and_are_half_open() {
+        let client = Rect {
+            left: 0,
+            top: 0,
+            right: 640,
+            bottom: 400,
+        };
+        let anchor = Rect {
+            left: 0,
+            top: 0,
+            right: 60,
+            bottom: 24,
+        };
+        let layout = popup_layout(anchor, &rows(0, &ctx()), client, 1.0);
+        for (i, r) in layout.rows.iter().enumerate() {
+            assert!(r.rect.top >= layout.rect.top);
+            assert!(r.rect.bottom <= layout.rect.bottom);
+            assert_eq!(r.row, i);
+            assert!(r.rect.left >= layout.rect.left + 1);
+            assert!(r.rect.right <= layout.rect.right - 1);
+        }
+    }
+
+    #[test]
+    fn hit_popup_distinguishes_rows_inside_and_outside() {
+        let client = Rect {
+            left: 0,
+            top: 0,
+            right: 640,
+            bottom: 400,
+        };
+        let anchor = Rect {
+            left: 0,
+            top: 0,
+            right: 60,
+            bottom: 24,
+        };
+        let layout = popup_layout(anchor, &rows(0, &ctx()), client, 1.0);
+        let first = layout.rows[0].rect;
+        assert_eq!(
+            hit_popup(&layout, first.left + 2, first.top + 2),
+            PopupHit::Item(0)
+        );
+        assert_eq!(
+            hit_popup(&layout, layout.rect.right - 1, layout.rect.top + 1),
+            PopupHit::Inside
+        );
+        assert_eq!(hit_popup(&layout, 1000, 1000), PopupHit::Outside);
+    }
+
+    #[test]
+    fn esc_walks_from_popup_to_bar_to_document() {
+        let mut s = MenuState::default();
+        s.open_popup(1, ctx());
+        assert_eq!(key(&s, 0x1B, false, false, false), MenuKey::ToBar);
+        s.focus = Focus::MenuBar;
+        assert_eq!(key(&s, 0x1B, false, false, false), MenuKey::CloseAll);
+        s.close();
+        assert_eq!(s.focus, Focus::Document);
+        assert!(s.freeze.is_none());
+    }
+
+    #[test]
+    fn arrows_moves_and_enter_runs_the_highlighted_command() {
+        let mut s = MenuState::default();
+        s.open_popup(1, ctx());
+        assert_eq!(key(&s, 0x28, false, false, false), MenuKey::MoveRow(1));
+        assert_eq!(key(&s, 0x26, false, false, false), MenuKey::MoveRow(-1));
+        assert_eq!(key(&s, 0x27, false, false, false), MenuKey::SwitchMenu(1));
+        assert_eq!(key(&s, 0x25, false, false, false), MenuKey::SwitchMenu(-1));
+        // 第 0 行是 Undo（可用）。
+        assert_eq!(
+            key(&s, 0x0D, false, false, false),
+            MenuKey::Command(Command::Undo)
+        );
+    }
+
+    #[test]
+    fn the_menu_layer_swallows_typing_and_passes_through_four_special_keys() {
+        let mut s = MenuState::default();
+        s.open_bar(ctx());
+        // 普通字符键被吞。
+        assert_eq!(key(&s, 0x41, false, false, false), MenuKey::Swallow);
+        // Ctrl+Shift+F/O/V 放行给 key_ops。
+        assert_eq!(key(&s, 0x46, true, true, false), MenuKey::PassThrough);
+        assert_eq!(key(&s, 0x4F, true, true, false), MenuKey::PassThrough);
+        assert_eq!(key(&s, 0x56, true, true, false), MenuKey::PassThrough);
+        // Alt+F4 / Alt+Space / Alt+Tab 交回系统。
+        assert_eq!(key(&s, 0x73, false, false, true), MenuKey::PassThrough);
+        assert_eq!(key(&s, 0x20, false, false, true), MenuKey::PassThrough);
+        assert_eq!(key(&s, 0x09, false, false, true), MenuKey::PassThrough);
+    }
+
+    #[test]
+    fn bar_arrows_and_enter_do_not_escape_the_six_menus() {
+        let mut s = MenuState::default();
+        s.open_bar(ctx());
+        assert_eq!(key(&s, 0x25, false, false, false), MenuKey::MoveBar(-1));
+        assert_eq!(key(&s, 0x27, false, false, false), MenuKey::MoveBar(1));
+        assert_eq!(key(&s, 0x28, false, false, false), MenuKey::OpenSelected);
+        assert_eq!(key(&s, 0x0D, false, false, false), MenuKey::OpenSelected);
+    }
+
+    #[test]
+    fn freezing_means_later_context_changes_do_not_affect_rows() {
+        let mut c = ctx();
+        let mut s = MenuState::default();
+        s.open_popup(1, c);
+        // 打开之后上下文变了（例如撤销栈空了）—— 冻结的那一份不该跟着变。
+        c.can_undo = false;
+        let frozen = s.freeze.unwrap();
+        let edit = rows(1, &frozen);
+        assert!(edit[0].enabled, "冻结上下文里 Undo 仍然可用");
+    }
+
+    #[test]
+    fn every_menu_has_at_least_one_enabled_item_in_a_normal_context() {
+        let c = ctx();
+        for (i, def) in MENUS.iter().enumerate() {
+            let rows = rows(i, &c);
+            assert!(
+                rows.iter().any(|r| r.is_enabled_item()),
+                "{} 菜单里没有任何可用项",
+                def.label
+            );
+        }
+    }
+}

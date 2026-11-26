@@ -57,10 +57,15 @@ use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, InvalidateRect, UpdateWindow, HDC, PAINTSTRUCT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, GetClientRect, IsZoomed, PostQuitMessage, WM_CHAR, WM_CLOSE, WM_DESTROY,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE,
-    WM_NCHITTEST, WM_PAINT, WM_SIZE, WM_TIMER, WM_VSCROLL, NCCALCSIZE_PARAMS,
+    DefWindowProcW, GetClientRect, IsZoomed, PostQuitMessage, WM_ACTIVATE, WM_CHAR, WM_CLOSE,
+    WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_TIMER, WM_VSCROLL, NCCALCSIZE_PARAMS,
 };
+
+/// `WM_MOUSELEAVE`（0x02A3）。`windows` 0.62 没有导出这个常量，而它只是一个
+/// 固定消息号 —— 在这里写一次，比为了它开一族 feature 更小。
+const WM_MOUSELEAVE: u32 = 0x02A3;
 
 use crate::caret::TextSource;
 use crate::dirty::DirtyRegion;
@@ -941,6 +946,25 @@ struct AppState {
     /// hover 只在 `WM_MOUSEMOVE` 里更新、只在**变化时**才重画标题行 ——
     /// 所以它是一份状态而不是每帧算出来的（见 `hover` 函数的文档）。
     hover_chrome_button: Option<usize>,
+    /// **阶段六批次 3（FR-8.4 / 8.9）**：菜单层的状态机（焦点 / 高亮 / 冻结上下文）。
+    ///
+    /// 它住在 `AppState` 而不是 `WindowRun`：窗口过程要处理菜单的键盘与 hover，
+    /// 而它拿不到 `WindowRun`。真正需要文档的动作（执行命令）走邮箱到主线程。
+    menu: crate::menu::MenuState,
+    /// **阶段六批次 3**：上一帧真的画出去的菜单栏几何（命中读它）。
+    menu_bar_last_layout: crate::menu::BarLayout,
+    /// **阶段六批次 3**：上一帧真的画出去的弹出层几何（命中读它）。
+    popup_last_layout: crate::menu::PopupLayout,
+    /// **阶段六批次 3**：`TrackMouseEvent(TME_LEAVE)` 是否已经为这次进入装过。
+    ///
+    /// 只在**首次** `WM_MOUSEMOVE` 时装一次；否则每来一条鼠标消息都做一次系统调用。
+    mouse_leave_tracked: bool,
+    /// **阶段六批次 3**：`Alt` 是按下的，而且期间没有按别的键（`Alt` 单独按一下
+    /// 要切换菜单栏焦点；`Alt+F` 则已经处理了助记键，松开 `Alt` 不该再切一次）。
+    alt_pending: bool,
+    /// **阶段六批次 3**：这次助记键打开菜单之后，紧随其后的 `WM_SYSCHAR`
+    /// 必须被吞掉（否则系统会响一声）。
+    suppress_syschar: bool,
     /// **批次 2.1（PLAN §4 / FR-6.1）**：文件树侧边栏要画的东西（`None` = 不画）。
     ///
     /// # 它是 `WindowRun::tree` 的**绘制镜像**
@@ -1228,6 +1252,13 @@ impl AppState {
             chrome_mode: crate::chrome_mode::ChromeMode::DEFAULT,
             window_maximized: false,
             hover_chrome_button: None,
+            // **阶段六批次 3**：启动时菜单层是关着的；两份几何在首帧 `paint` 里填。
+            menu: crate::menu::MenuState::default(),
+            menu_bar_last_layout: crate::menu::BarLayout::default(),
+            popup_last_layout: crate::menu::PopupLayout::default(),
+            mouse_leave_tracked: false,
+            alt_pending: false,
+            suppress_syschar: false,
             prompt: None,
             page_rows: 1,
             columns: LAYOUT_MAX_COLUMNS,
@@ -2954,7 +2985,16 @@ fn refresh_outline(run: &mut WindowRun) {
         // 截断要**如实**标在顶栏上（与 2.3 的 `#文本` 同一条纪律：不静默截断）。
         if truncated { "（已截断）" } else { "" },
     );
-    let layout = crate::outline::layout(h, status_h, header_h, width, count, first, row_h);
+    let layout = crate::outline::layout_in(
+        h,
+        status_h,
+        header_h,
+        width,
+        count,
+        first,
+        row_h,
+        chrome_body_top(run.hwnd),
+    );
     let texts: Vec<Vec<u16>> = rows.iter().map(|r| view::to_wide(&r.text)).collect();
     let depths: Vec<u32> = rows.iter().map(|r| r.depth).collect();
     // **批次 4.2**：这一屏每一行是不是折叠头、折了几行（绘制层画 `▸`/`▾` 与 `[+N]`）。
@@ -3241,8 +3281,21 @@ fn refresh_preview(run: &mut WindowRun) {
     // 正文区左缘：左边那条垂直通道被侧栏占着时的宽度。预览的几何以它为下限 ——
     // 否则「整窗模式」（窄窗口）会把面板铺到侧栏底下。
     let left_edge = left_edge_from_mirror();
-    let layout = crate::preview::layout(w, h, status_h, left_edge, header_h, scale);
-    let capacity = (((h - status_h).max(0) - header_h).max(0) / row_h).max(1) as usize;
+    let layout = crate::preview::layout_in(
+        w,
+        h,
+        status_h,
+        left_edge,
+        header_h,
+        scale,
+        chrome_body_top(run.hwnd),
+    );
+    let capacity = (layout
+        .content
+        .map(|c| c.height())
+        .unwrap_or(0)
+        / row_h)
+        .max(1) as usize;
     // 一屏的**列数**（折行用）。上下各留 `PREVIEW_TEXT_PAD` 的内边距。
     let char_w = view::scaled_preview_char_w(scale).max(1);
     let cols = {
@@ -4319,16 +4372,22 @@ fn quick_layout_for(hwnd: HWND, q: &QuickState) -> crate::quickopen::QuickLayout
     with_cell(|c| {
         c.state
             .as_ref()
-            .map(|s| crate::quickopen::layout(
-                s.tree_last_layout.right_edge(),
-                s.client_w_for_quick,
-                s.client_h_for_quick,
-                projectdocs_platform::dpi_scale(hwnd),
-                view::scaled_prompt_height(projectdocs_platform::dpi_scale(hwnd)),
-                view::scaled_line_height(projectdocs_platform::dpi_scale(hwnd)),
-                q.overlay.count(),
-                q.overlay.scroll(),
-            ))
+            .map(|s| {
+                crate::quickopen::layout_in(
+                    s.tree_last_layout.right_edge(),
+                    s.client_w_for_quick,
+                    s.client_h_for_quick,
+                    projectdocs_platform::dpi_scale(hwnd),
+                    view::scaled_prompt_height(projectdocs_platform::dpi_scale(hwnd)),
+                    view::scaled_line_height(projectdocs_platform::dpi_scale(hwnd)),
+                    q.overlay.count(),
+                    q.overlay.scroll(),
+                    match s.chrome_mode {
+                        crate::chrome_mode::ChromeMode::Modern => s.chrome.body.top.max(0),
+                        crate::chrome_mode::ChromeMode::Classic => 0,
+                    },
+                )
+            })
     })
     .unwrap_or_default()
 }
@@ -5076,7 +5135,7 @@ fn refresh_results(hwnd: HWND, run: &mut WindowRun) {
         .lock()
         .map(|g| crate::results::rows_to_count(&g))
         .unwrap_or(0);
-    let layout = crate::results::layout(
+    let layout = crate::results::layout_in(
         h,
         status_h,
         header_h,
@@ -5085,6 +5144,7 @@ fn refresh_results(hwnd: HWND, run: &mut WindowRun) {
         state.scroll,
         row_h,
         if footer.is_some() { footer_h } else { 0 },
+        chrome_body_top(hwnd),
     );
     let panel = view::ResultsPanel {
         layout,
@@ -7200,6 +7260,14 @@ unsafe extern "system" fn wnd_proc(
         }
         // ── R5：三个滚动入口，全部只投邮箱 ────────────────────────────────
         WM_MOUSEWHEEL => {
+            // **阶段六批次 3**：菜单层开着时滚轮被吞掉（弹出层下面不能滚正文）。
+            if with_cell(|c| {
+                c.state
+                    .as_ref()
+                    .is_some_and(|s| s.menu.focus != crate::menu::Focus::Document)
+            }) {
+                return LRESULT(0);
+            }
             // **批次 2.1**：指针在侧边栏上时，滚轮滚的是**树**，不是正文。
             //
             // 判据：`GET_X/Y_LPARAM` 给的是**屏幕**坐标，而侧边栏的几何是客户区
@@ -7288,10 +7356,20 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_KEYDOWN => {
-            handle_key(wparam, lparam);
+            handle_key(hwnd, wparam, lparam);
             LRESULT(0)
         }
         WM_CHAR => {
+            // **阶段六批次 3**：菜单开着时，任何字符都不许进文档（也不许进
+            // 输入条 —— 那时菜单层比它们高）。这一条是「菜单开着时打字不进文档」
+            // 的可执行落点。
+            if with_cell(|c| {
+                c.state
+                    .as_ref()
+                    .is_some_and(|s| s.menu.focus != crate::menu::Focus::Document)
+            }) {
+                return LRESULT(0);
+            }
             // **P4b**：正文区现在收可打印字符；输入条模式下收数字。
             //
             // 控制字符一律**不在这里**处理（`is_control` 分支为空）：`Enter` /
@@ -7322,6 +7400,137 @@ unsafe extern "system" fn wnd_proc(
                 }
             }
             LRESULT(0)
+        }
+        // ── 阶段六批次 3：`Alt` 组合键 ────────────────────────────────
+        //
+        // # 为什么必须单独接 `WM_SYSKEYDOWN`
+        //
+        // 按住 `Alt` 时 Windows 派发的是 `WM_SYSKEYDOWN`（不是 `WM_KEYDOWN`）。
+        // 菜单助记键、`Alt+Z`（软换行）与搜索条的 `Alt+C/W/E/R` 全在这条消息上。
+        // 本批次只**新增**这一条分支：它把同一批键位交给既有的 `handle_key`，
+        // 于是那些键的行为与之前完全一致（之前它们只在 `WM_KEYDOWN` 分支里，
+        // 而真实窗口上根本走不到 —— 这也是本批次顺手修掉的一条既有缺口）。
+        WM_SYSKEYDOWN => {
+            use windows::Win32::UI::Input::KeyboardAndMouse as K;
+            let vk = (wparam.0 & 0xFFFF) as u16;
+            // SAFETY: GetKeyState 无前置条件。
+            let pressed = |vk: i32| -> bool {
+                (unsafe { K::GetKeyState(vk) } as u16 & 0x8000) != 0
+            };
+            let ctrl = pressed(0x11);
+            let shift = pressed(0x10);
+            let alt = pressed(0x12);
+            if vk == 0x12 {
+                // 单独按 `Alt`：先记下来，`WM_SYSKEYUP` 时再决定要不要切菜单栏。
+                with_cell(|c| {
+                    if let Some(s) = c.state.as_mut() {
+                        s.alt_pending = true;
+                    }
+                });
+                return LRESULT(0);
+            }
+            with_cell(|c| {
+                if let Some(s) = c.state.as_mut() {
+                    s.alt_pending = false;
+                }
+            });
+            match menu_key_event(hwnd, vk, ctrl, shift, alt) {
+                MenuKeyRoute::Handled => return LRESULT(0),
+                // 系统键（`Alt+F4` / `Alt+Space` / `Alt+Tab`）必须交回默认过程：
+                // 菜单层已经关掉了，但关窗 / 系统菜单 / 切窗口是系统的动作。
+                MenuKeyRoute::PassSystem => {
+                    return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+                }
+                MenuKeyRoute::PassKeyOps => {
+                    handle_key(hwnd, wparam, lparam);
+                    return LRESULT(0);
+                }
+                MenuKeyRoute::NotHandled => {}
+            }
+            // 系统键：`Alt+F4` / `Alt+Space` / `Alt+Tab` 必须原样交回。
+            if alt && !ctrl && !shift && matches!(vk, 0x73 | 0x20 | 0x09) {
+                return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            }
+            let prompt_open = with_cell(|c| c.state.as_ref().is_some_and(|s| s.prompt.is_some()));
+            let mode_open =
+                prompt_open || close_prompt_open() || search_open() || quick_open();
+            if mode_open {
+                // 输入模式里 `Alt+E` 等仍是搜索条的开关（见 `key_ops`）。
+                handle_key(hwnd, wparam, lparam);
+                return LRESULT(0);
+            }
+            if alt && !ctrl && !shift && menu_is_available() {
+                if let Some(menu) = crate::menu::mnemonic_for_vk(vk) {
+                    with_cell(|c| {
+                        if let Some(s) = c.state.as_mut() {
+                            s.suppress_syschar = true;
+                        }
+                    });
+                    post_request(ScrollOp::MenuOpen(menu));
+                    return LRESULT(0);
+                }
+            }
+            // 其余 `Alt+<键>`（`Alt+Z` / `Shift+Alt+1/0`）与普通按键走同一条表。
+            handle_key(hwnd, wparam, lparam);
+            LRESULT(0)
+        }
+        WM_SYSKEYUP => {
+            use windows::Win32::UI::Input::KeyboardAndMouse as K;
+            let vk = (wparam.0 & 0xFFFF) as u16;
+            if vk == K::VK_MENU.0 {
+                let pending = with_cell(|c| {
+                    let Some(s) = c.state.as_mut() else {
+                        return false;
+                    };
+                    let p = s.alt_pending;
+                    s.alt_pending = false;
+                    p
+                });
+                if pending {
+                    let menu_open = with_cell(|c| {
+                        c.state
+                            .as_ref()
+                            .is_some_and(|s| s.menu.focus != crate::menu::Focus::Document)
+                    });
+                    if menu_open {
+                        close_menu(hwnd);
+                    } else {
+                        post_request(ScrollOp::MenuBar);
+                    }
+                }
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_SYSCHAR => {
+            let suppress = with_cell(|c| {
+                let Some(s) = c.state.as_mut() else {
+                    return false;
+                };
+                let v = s.suppress_syschar;
+                s.suppress_syschar = false;
+                v
+            });
+            let menu_open = with_cell(|c| {
+                c.state
+                    .as_ref()
+                    .is_some_and(|s| s.menu.focus != crate::menu::Focus::Document)
+            });
+            if suppress || menu_open {
+                // 吞掉助记键产生的 `WM_SYSCHAR`，否则系统会响一声。
+                LRESULT(0)
+            } else {
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+        }
+        WM_ACTIVATE => {
+            // **阶段六批次 3**：窗口失活 → 收起菜单（否则 Alt+Tab 回来会看到一个
+            // 旧弹出层）。
+            if (wparam.0 & 0xFFFF) == 0 {
+                close_menu(hwnd);
+                clear_chrome_hover(hwnd);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         // ── P4b：鼠标定位 / 拖动选词 ──────────────────────────────────────
         //
@@ -7378,6 +7587,34 @@ unsafe extern "system" fn wnd_proc(
             // 依据 NFR-8.7（mouse move ≤ 5 µs）：这里是一次 `with_cell` + 几次比较。
             {
                 let (x, y) = mouse_xy(lparam);
+                // **阶段六批次 3**：进入窗口后装一次 `TME_LEAVE`，于是指针从
+                // 菜单栏直接移出窗口时也能收到 `WM_MOUSELEAVE` 去清 hover。
+                let need_track = with_cell(|c| {
+                    let Some(s) = c.state.as_mut() else {
+                        return false;
+                    };
+                    if s.chrome_mode == crate::chrome_mode::ChromeMode::Classic
+                        || s.mouse_leave_tracked
+                    {
+                        return false;
+                    }
+                    s.mouse_leave_tracked = true;
+                    true
+                });
+                if need_track {
+                    // SAFETY: hwnd 有效；tme 是栈上结构，调用期间有效。
+                    unsafe {
+                        let mut tme = windows::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT {
+                            cbSize: std::mem::size_of::<
+                                windows::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT,
+                            >() as u32,
+                            dwFlags: windows::Win32::UI::Input::KeyboardAndMouse::TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        };
+                        let _ = windows::Win32::UI::Input::KeyboardAndMouse::TrackMouseEvent(&mut tme);
+                    }
+                }
                 note_chrome_hover(hwnd, x, y);
             }
             // 只在左键按着时算拖动：否则每次移动都会投一个请求、白白重排一屏。
@@ -7413,6 +7650,16 @@ unsafe extern "system" fn wnd_proc(
             unsafe {
                 let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
             }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            // **阶段六批次 3**：指针离开窗口 → 清掉全部 hover（菜单层不因此关闭）。
+            with_cell(|c| {
+                if let Some(s) = c.state.as_mut() {
+                    s.mouse_leave_tracked = false;
+                }
+            });
+            clear_chrome_hover(hwnd);
             LRESULT(0)
         }
         WM_SIZE => {
@@ -7808,6 +8055,19 @@ pub enum ScrollOp {
     /// **不进** `ScrollRequest`（那个枚举描述的是正文视口）。混在一起会让「在预览上
     /// 滚滚轮、正文跟着动一屏」。
     PreviewScroll(i32),
+    /// **阶段六批次 3（FR-8.4）**：`Alt` / `F10` —— 菜单栏获得焦点。
+    MenuBar,
+    /// **阶段六批次 3**：展开第 `i` 个顶级菜单（`Alt+<助记>` / 点击 / `↓`）。
+    ///
+    /// 它走邮箱而不是直接在窗口过程里改状态：打开菜单要**冻结 `CommandContext`**，
+    /// 而那要读当前文档（撤销深度 / 选区 / 搜索开关）—— 窗口过程拿不到
+    /// `WindowRun`。
+    MenuOpen(usize),
+    /// **阶段六批次 3**：执行一条命令（菜单 / 工具栏的唯一派发入口）。
+    ///
+    /// `commands::Command::ops()` 给出它对应的 `ScrollOp` 序列，逐条投给
+    /// [`run_op`] —— 于是「点菜单」与「按快捷键」走的是**同一条**动作路径。
+    RunCommand(crate::commands::Command),
 }
 
 /// 正文区的一个编辑/导航动作（由 `WM_KEYDOWN` 的虚拟键翻译而来）。
@@ -7867,6 +8127,162 @@ pub enum EditKey {
     AddNextOccurrence,
     /// **FR-2.3**：`Ctrl+Shift+D` —— 跳过一个匹配。
     SkipNextOccurrence,
+}
+
+/// **阶段六批次 3**：菜单层对一条按键的处理结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MenuKeyRoute {
+    /// 菜单层不参与（焦点在正文）。
+    NotHandled,
+    /// 已处理 / 已吞掉，调用方直接返回。
+    Handled,
+    /// 放行给既有的 `key_ops`（`Ctrl+Shift+F/O/V`）。
+    PassKeyOps,
+    /// 交回 `DefWindowProcW`（`Alt+F4` / `Alt+Space` / `Alt+Tab`）。
+    PassSystem,
+}
+
+/// **阶段六批次 3**：把一次按键交给菜单状态机并落实状态转移。
+///
+/// # 为什么状态转移在窗口过程里做
+///
+/// 方向键 / `Esc` / `Enter` 只改 `AppState::menu`（几个整数与枚举），不碰文档；
+/// 而窗口过程**能**改 `AppState`。唯一不能在这里做的是「执行命令」——它要
+/// `WindowRun`，所以投 `ScrollOp::RunCommand` 到主线程。
+fn menu_key_event(hwnd: HWND, vk: u16, ctrl: bool, shift: bool, alt: bool) -> MenuKeyRoute {
+    let (mode, state) = with_cell(|c| {
+        c.state
+            .as_ref()
+            .map(|s| (s.chrome_mode, s.menu))
+            .unwrap_or((crate::chrome_mode::ChromeMode::Classic, crate::menu::MenuState::default()))
+    });
+    if mode != crate::chrome_mode::ChromeMode::Modern
+        || state.focus == crate::menu::Focus::Document
+    {
+        return MenuKeyRoute::NotHandled;
+    }
+    // `Alt+F` 在菜单层里也认：菜单开着时按另一个助记字母 = 直接切到那一个。
+    if alt && !ctrl && !shift {
+        if let Some(menu) = crate::menu::mnemonic_for_vk(vk) {
+            with_cell(|c| {
+                if let Some(s) = c.state.as_mut() {
+                    let ctx = s.menu.freeze.unwrap_or_default();
+                    let rows = crate::menu::rows(menu, &ctx);
+                    s.menu.focus = crate::menu::Focus::Popup(menu);
+                    s.menu.bar_selected = menu;
+                    s.menu.highlighted = crate::menu::first_enabled(&rows, 0, 1).unwrap_or(0);
+                    s.menu.hover_row = None;
+                    s.pending = DirtyRegion::menu_and_body();
+                }
+            });
+            invalidate(hwnd, DirtyRegion::menu_and_body());
+            return MenuKeyRoute::Handled;
+        }
+    }
+    match crate::menu::key(&state, vk, ctrl, shift, alt) {
+        crate::menu::MenuKey::Swallow => MenuKeyRoute::Handled,
+        crate::menu::MenuKey::PassThrough => {
+            // 放行之前先收起菜单：`Ctrl+Shift+F` 打开的结果列表不该被一个
+            // 仍然开着的弹出层盖住；`Alt+Space` 也不该留着菜单。
+            close_menu(hwnd);
+            if alt && !ctrl && !shift && matches!(vk, 0x73 | 0x20 | 0x09) {
+                MenuKeyRoute::PassSystem
+            } else {
+                MenuKeyRoute::PassKeyOps
+            }
+        }
+        crate::menu::MenuKey::CloseAll => {
+            close_menu(hwnd);
+            MenuKeyRoute::Handled
+        }
+        crate::menu::MenuKey::ToBar => {
+            with_cell(|c| {
+                if let Some(s) = c.state.as_mut() {
+                    s.menu.focus = crate::menu::Focus::MenuBar;
+                    s.menu.highlighted = 0;
+                    s.menu.hover_row = None;
+                    s.pending = DirtyRegion::menu_and_body();
+                }
+            });
+            invalidate(hwnd, DirtyRegion::menu_and_body());
+            MenuKeyRoute::Handled
+        }
+        crate::menu::MenuKey::MoveBar(dir) => {
+            with_cell(|c| {
+                if let Some(s) = c.state.as_mut() {
+                    let n = crate::menu::MENUS.len() as i32;
+                    s.menu.bar_selected = (s.menu.bar_selected as i32 + dir).rem_euclid(n) as usize;
+                    s.pending = DirtyRegion::menu_only();
+                }
+            });
+            invalidate(hwnd, DirtyRegion::menu_only());
+            MenuKeyRoute::Handled
+        }
+        crate::menu::MenuKey::OpenSelected => {
+            with_cell(|c| {
+                if let Some(s) = c.state.as_mut() {
+                    let ctx = s.menu.freeze.unwrap_or_default();
+                    let selected = s.menu.bar_selected;
+                    s.menu.open_popup(selected, ctx);
+                    s.pending = DirtyRegion::menu_and_body();
+                }
+            });
+            invalidate(hwnd, DirtyRegion::menu_and_body());
+            MenuKeyRoute::Handled
+        }
+        crate::menu::MenuKey::MoveRow(dir) => {
+            with_cell(|c| {
+                if let Some(s) = c.state.as_mut() {
+                    let crate::menu::Focus::Popup(menu) = s.menu.focus else {
+                        return;
+                    };
+                    let Some(ctx) = s.menu.freeze else {
+                        return;
+                    };
+                    let rows = crate::menu::rows(menu, &ctx);
+                    if rows.is_empty() {
+                        return;
+                    }
+                    let n = rows.len() as i32;
+                    let start = (s.menu.highlighted as i32 + dir).rem_euclid(n) as usize;
+                    if let Some(next) = crate::menu::first_enabled(&rows, start, dir) {
+                        s.menu.highlighted = next;
+                    }
+                    s.menu.hover_row = None;
+                    s.pending = DirtyRegion::menu_and_body();
+                }
+            });
+            invalidate(hwnd, DirtyRegion::menu_and_body());
+            MenuKeyRoute::Handled
+        }
+        crate::menu::MenuKey::SwitchMenu(dir) => {
+            with_cell(|c| {
+                if let Some(s) = c.state.as_mut() {
+                    let crate::menu::Focus::Popup(menu) = s.menu.focus else {
+                        return;
+                    };
+                    let Some(ctx) = s.menu.freeze else {
+                        return;
+                    };
+                    let n = crate::menu::MENUS.len() as i32;
+                    let next = (menu as i32 + dir).rem_euclid(n) as usize;
+                    let rows = crate::menu::rows(next, &ctx);
+                    s.menu.focus = crate::menu::Focus::Popup(next);
+                    s.menu.bar_selected = next;
+                    s.menu.highlighted = crate::menu::first_enabled(&rows, 0, 1).unwrap_or(0);
+                    s.menu.hover_row = None;
+                    s.pending = DirtyRegion::menu_and_body();
+                }
+            });
+            invalidate(hwnd, DirtyRegion::menu_and_body());
+            MenuKeyRoute::Handled
+        }
+        crate::menu::MenuKey::Command(command) => {
+            close_menu(hwnd);
+            post_request(ScrollOp::RunCommand(command));
+            MenuKeyRoute::Handled
+        }
+    }
 }
 
 /// 按键 → 正文动作，翻译在这里完成（`WM_KEYDOWN` 里只查表、不干活）。
@@ -8409,7 +8825,7 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
 
 
 /// `WM_KEYDOWN` 的处理：查表 → 投邮箱。**不做任何读文件的事**。
-fn handle_key(wparam: WPARAM, _lparam: LPARAM) {
+fn handle_key(hwnd: HWND, wparam: WPARAM, _lparam: LPARAM) {
     use windows::Win32::UI::Input::KeyboardAndMouse as K;
     let vk = (wparam.0 & 0xFFFF) as u16;
     // `GetKeyState(VK_CONTROL)` 的**最高位**才是「当前按下」；低位的「toggle」位
@@ -8432,6 +8848,31 @@ fn handle_key(wparam: WPARAM, _lparam: LPARAM) {
     } else {
         (ctrl, shift)
     };
+    // **阶段六批次 3**：菜单层排在所有输入模式之后、`F6` 与正文之前。
+    // 菜单开着时方向键 / `Enter` / `Esc` 由状态机处理；普通字符被吞掉。
+    match menu_key_event(hwnd, vk, ctrl, shift, alt) {
+        MenuKeyRoute::Handled | MenuKeyRoute::PassSystem => return,
+        MenuKeyRoute::PassKeyOps | MenuKeyRoute::NotHandled => {}
+    }
+    let mode_open =
+        prompt_open || close_prompt_open() || search_open() || quick_open();
+    // **阶段六批次 3**：`F10` 打开菜单栏（与 `Alt` 单独按一下等价）。
+    if !mode_open && menu_is_available() && vk == 0x79 {
+        post_request(ScrollOp::MenuBar);
+        return;
+    }
+    // `Alt+<助记>`：没有输入模式占着键盘时打开对应的顶级菜单。
+    if !mode_open && menu_is_available() && alt && !ctrl && !shift {
+        if let Some(menu) = crate::menu::mnemonic_for_vk(vk) {
+            with_cell(|c| {
+                if let Some(s) = c.state.as_mut() {
+                    s.suppress_syschar = true;
+                }
+            });
+            post_request(ScrollOp::MenuOpen(menu));
+            return;
+        }
+    }
     for op in key_ops(vk, ctrl, shift, alt, prompt_open) {
         post_request(op);
     }
@@ -8522,6 +8963,160 @@ fn same_kind(a: &ScrollOp, b: &ScrollOp) -> bool {
         (ScrollOp::Scroll(_), ScrollOp::Scroll(_))
             | (ScrollOp::ClickAt { drag: true, .. }, ScrollOp::ClickAt { drag: true, .. })
     )
+}
+
+/// **阶段六批次 3**：把 `WindowRun` 的当前状态压成一份命令可用态快照。
+///
+/// 菜单打开那一刻调一次并**冻结**（FR-8.4.6）；工具栏每帧读的是另一份由
+/// `AppState` 镜像算出来的快照，两者读同一个 [`crate::commands::CommandContext`]。
+///
+/// # 为什么这里可以读 `SearchState` 的私有字段
+///
+/// 因为 `SearchState` 就在本模块里。命令表刻意不依赖它 —— `commands` 只认
+/// 一个纯数据结构，于是「哪一项可用」能在 `cargo test` 里脱离窗口断言。
+fn command_context(run: &WindowRun) -> crate::commands::CommandContext {
+    let active = run.documents.active();
+    let doc = active.and_then(|b| b.doc());
+    let editing = active.and_then(|b| b.editing.as_ref());
+    let options = run
+        .search
+        .as_ref()
+        .map(|s| s.panel.options())
+        .unwrap_or_default();
+    crate::commands::CommandContext {
+        has_doc: doc.is_some(),
+        can_undo: doc.is_some_and(|d| d.undo_depth() > 0),
+        can_redo: doc.is_some_and(|d| d.redo_depth() > 0),
+        has_selection: editing.is_some_and(|e| e.editor.has_selection()),
+        multi_cursor: editing.is_some_and(|e| e.editor.cursor_count() > 1),
+        tab_count: run.documents.len(),
+        search_open: run.search.is_some(),
+        search_has_query: run
+            .search
+            .as_ref()
+            .is_some_and(|s| !s.panel.find_bytes().is_empty()),
+        search_replace: run
+            .search
+            .as_ref()
+            .is_some_and(|s| s.panel.is_replace_mode()),
+        only_selection: run
+            .search
+            .as_ref()
+            .is_some_and(|s| s.panel.only_selection()),
+        regex: options.regex,
+        case_sensitive: options.case_sensitive,
+        whole_word: options.whole_word,
+        has_workspace: active.is_some_and(|b| b.path().parent().is_some()),
+        sidebar_open: run.sidebar_open,
+        outline_open: run.outline.is_some(),
+        preview_open: run.preview.is_some(),
+        markdown: active.is_some_and(|b| b.lang == projectdocs_text::Lang::Markdown),
+        wrap: active
+            .and_then(|b| b.opened.view.wrap_columns())
+            .is_some(),
+    }
+}
+
+/// **阶段六批次 3**：当前是否真的有菜单层（`--chrome=modern`）。
+///
+/// classic 下菜单栏不在屏幕上，所以 `F10` / `Alt+<助记>` 不能抢键，也不能
+/// 设置 `suppress_syschar`（否则下一条无关的 `WM_SYSCHAR` 会被白白吞掉）。
+fn menu_is_available() -> bool {
+    with_cell(|c| {
+        c.state
+            .as_ref()
+            .is_some_and(|s| s.chrome_mode == crate::chrome_mode::ChromeMode::Modern)
+    })
+}
+
+/// **阶段六批次 3**：`Alt` / `F10` —— 菜单栏获得焦点，或收起已打开的菜单。
+fn toggle_menu_bar(hwnd: HWND, run: &mut WindowRun) {
+    if run.chrome != crate::chrome_mode::ChromeMode::Modern {
+        return;
+    }
+    let open = with_cell(|c| {
+        c.state
+            .as_ref()
+            .is_some_and(|s| s.menu.focus != crate::menu::Focus::Document)
+    });
+    if open {
+        close_menu(hwnd);
+        return;
+    }
+    let ctx = command_context(run);
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.menu.open_bar(ctx);
+            s.pending = DirtyRegion::menu_only();
+        }
+    });
+    invalidate(hwnd, DirtyRegion::menu_only());
+}
+
+/// **阶段六批次 3**：展开第 `i` 个顶级菜单（`Alt+<助记>` / 点击 / `↓`）。
+fn open_menu_popup(hwnd: HWND, run: &mut WindowRun, menu: usize) {
+    if run.chrome != crate::chrome_mode::ChromeMode::Modern {
+        return;
+    }
+    let ctx = with_cell(|c| c.state.as_ref().and_then(|s| s.menu.freeze))
+        .unwrap_or_else(|| command_context(run));
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.menu.open_popup(menu, ctx);
+            // 弹出层盖在正文上：正文那一片必须重画（否则旧位置会留下残影）。
+            s.pending = DirtyRegion::menu_and_body();
+        }
+    });
+    invalidate(hwnd, DirtyRegion::menu_and_body());
+}
+
+/// **阶段六批次 3**：收起菜单层（`Esc` / 失焦 / 点击外部）。
+///
+/// 有没有弹出层决定脏区：只有菜单栏有焦点时只需重画那 24 px；弹出层开着时
+/// 它盖住的正文也必须重画。
+fn close_menu(hwnd: HWND) {
+    let (changed, had_popup) = with_cell(|c| {
+        let Some(s) = c.state.as_mut() else {
+            return (false, false);
+        };
+        let had_popup = matches!(s.menu.focus, crate::menu::Focus::Popup(_));
+        if s.menu.focus == crate::menu::Focus::Document {
+            return (false, had_popup);
+        }
+        s.menu.close();
+        let dirty = if had_popup {
+            DirtyRegion::menu_and_body()
+        } else {
+            DirtyRegion::menu_only()
+        };
+        s.pending = dirty;
+        (true, had_popup)
+    });
+    if changed {
+        invalidate(
+            hwnd,
+            if had_popup {
+                DirtyRegion::menu_and_body()
+            } else {
+                DirtyRegion::menu_only()
+            },
+        );
+    }
+}
+
+/// **阶段六批次 3**：执行一条命令（菜单 / 工具栏的唯一派发入口）。
+///
+/// # 为什么是「逐条投给 `run_op`」
+///
+/// 菜单项与快捷键必须走**同一条**动作路径：`Command::ops()` 产出的就是
+/// `key_ops` 会产出的那些 `ScrollOp`。任何「菜单直接改文档」的捷径都会让
+/// 「点击与快捷键行为一致」这条验收失败。
+fn dispatch_command(hwnd: HWND, run: &mut WindowRun, command: crate::commands::Command) {
+    // 菜单执行完就结束（菜单不是常驻模式，见 PLAN §4.6）。
+    close_menu(hwnd);
+    for op in command.ops() {
+        run_op(hwnd, run, op);
+    }
 }
 
 /// 主线程执行一个动作。
@@ -8615,6 +9210,10 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
         ScrollOp::OpenPreview => open_preview(hwnd, run),
         ScrollOp::ClosePreview => close_preview(hwnd, run),
         ScrollOp::PreviewScroll(lines) => preview_scroll(hwnd, run, lines),
+        // 阶段六批次 3：菜单层。
+        ScrollOp::MenuBar => toggle_menu_bar(hwnd, run),
+        ScrollOp::MenuOpen(menu) => open_menu_popup(hwnd, run, menu),
+        ScrollOp::RunCommand(command) => dispatch_command(hwnd, run, command),
     }
 }
 
@@ -8875,73 +9474,235 @@ fn apply_edit(hwnd: HWND, run: &mut WindowRun, key: EditKey) {
     refollow(hwnd, run, edit_us);
 }
 
-/// **阶段六批次 1（FR-8.2 / NFR-8.7）**：更新窗口控件的 hover，**只在变化时**重画。
+/// **阶段六批次 1 / 3（FR-8.2 / 8.4 / NFR-8.7）**：更新 chrome 的 hover，
+/// **只在变化时**重画受影响的那一条带。
 ///
 /// # 为什么「只在变化时」是硬要求
 ///
-/// `WM_MOUSEMOVE` 在 1000 Hz 的鼠标上每秒可以来上千条。无条件重画标题行
-/// （一次 `FillRect` + 三个图标 + N 次 `DrawTextW`）会把它变成一条持续烧 CPU 的路径，
-/// 而其中 99.9% 的帧与上一帧**完全相同**。
+/// `WM_MOUSEMOVE` 在 1000 Hz 的鼠标上每秒可以来上千条。无条件重画 chrome
+/// 会把它变成一条持续烧 CPU 的路径，而其中 99.9% 的帧与上一帧**完全相同**。
 ///
-/// 所以本函数做两件事：算「现在指着哪个控件」，与上次比；**变了**才置
-/// `pending = body_only` 并 `InvalidateRect` 标题行那一条。
+/// # 三条带各脏各的（阶段六批次 3）
 ///
-/// # 为什么失效的是「整个 body」而不是「标题行一条」
+/// | 变化 | 脏区 |
+/// |---|---|
+/// | 窗口控件 hover | `title_only()`（**不再重画整个正文**） |
+/// | 菜单栏 hover | `menu_only()` |
+/// | 弹出层 hover / 换菜单 | `menu_and_body()`（弹出层盖在正文上，旧位置要盖回去） |
 ///
-/// `DirtyRegion` 本批次仍是三个开关（body / status / whole）—— 给 chrome 开第四、
-/// 第五个开关是批次 3/4 的事（那时菜单栏与工具栏各自需要）。
-/// 现在用 `body_only` 的代价是「hover 变化时重画一屏正文」（亚毫秒）；
-/// 收益是 `dirty` 模块的每一条断言都不用改。hover 是**低频事件**（只在跨控件时变），
-/// 所以这条取舍在热路径上不可观测。
+/// # 弹出层在 hover 时**不关闭**
+///
+/// 鼠标移出菜单栏 / 弹出层只清 hover；只有 `Esc` / `Alt` / 失焦 / 点击外部才关
+/// （PLAN §4.6 的转移表：移出只清 hover，避免误关）。
 fn note_chrome_hover(hwnd: HWND, x: i32, y: i32) {
-    let (next, mode) = with_cell(|c| {
-        let s = match c.state.as_ref() {
-            Some(s) => s,
-            None => return (None, crate::chrome_mode::ChromeMode::Classic),
+    let (mode, dirty) = with_cell(|c| {
+        let Some(s) = c.state.as_mut() else {
+            return (crate::chrome_mode::ChromeMode::Classic, DirtyRegion::none());
         };
-        // classic 下 chrome 不存在，hover 恒为 `None`。
         if s.chrome_mode == crate::chrome_mode::ChromeMode::Classic {
-            return (None, s.chrome_mode);
+            return (s.chrome_mode, DirtyRegion::none());
+        }
+        let bar_hit = crate::menu::hit_bar(&s.menu_bar_last_layout, x, y);
+        // ── 菜单层开着：菜单优先，窗口控件不参与 ────────────────────
+        if s.menu.focus != crate::menu::Focus::Document {
+            let mut dirty = DirtyRegion::none();
+            // ① 菜单栏 hover（展开中**首次进入**另一个顶级项 = 切过去，FR-8.4.3）。
+            //
+            // 判据必须是「hover **变化**」，不能是「hover 与当前菜单不同」：
+            // 键盘 `→` 切到下一个菜单之后，指针仍然停在原来那一项上；那时任何
+            // 一条与指针位置无关的 `WM_MOUSEMOVE` 都会把菜单又切回去 —— 用户会
+            // 看到「按右键换过去，一眨眼又弹回」。
+            let hover_changed = s.menu.hover_bar != bar_hit;
+            if hover_changed {
+                s.menu.hover_bar = bar_hit;
+                dirty.merge(DirtyRegion::menu_only());
+            }
+            if hover_changed {
+                if let (crate::menu::Focus::Popup(open), Some(other)) = (s.menu.focus, bar_hit) {
+                    if other != open {
+                        if let Some(ctx) = s.menu.freeze {
+                            let rows = crate::menu::rows(other, &ctx);
+                            s.menu.bar_selected = other;
+                            s.menu.focus = crate::menu::Focus::Popup(other);
+                            s.menu.highlighted =
+                                crate::menu::first_enabled(&rows, 0, 1).unwrap_or(0);
+                            s.menu.hover_row = None;
+                        }
+                        dirty = DirtyRegion::menu_and_body();
+                    }
+                }
+            }
+            // ② 弹出层里的 hover 行。
+            let row_hit = match s.menu.focus {
+                crate::menu::Focus::Popup(_) => {
+                    match crate::menu::hit_popup(&s.popup_last_layout, x, y) {
+                        crate::menu::PopupHit::Item(i) => Some(i),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            if s.menu.hover_row != row_hit {
+                s.menu.hover_row = row_hit;
+                // 弹出层那一片像素属于正文矩形（见 `DirtyRegion::menu_and_body`）。
+                dirty.merge(DirtyRegion::menu_and_body());
+            }
+            if !dirty.is_empty() {
+                s.pending = dirty;
+            }
+            return (s.chrome_mode, dirty);
+        }
+        // ── 正文模式：菜单栏 hover + 窗口控件 hover ──────────────────
+        let mut dirty = DirtyRegion::none();
+        if s.menu.hover_bar != bar_hit {
+            s.menu.hover_bar = bar_hit;
+            dirty.merge(DirtyRegion::menu_only());
         }
         let hit = crate::chrome::hit(&s.chrome, x, y);
-        let h = match hit {
-            crate::chrome::Hit::WindowButton(i) => Some(i),
+        let next_button = match hit {
+            crate::chrome::Hit::WindowButton(i) if bar_hit.is_none() => Some(i),
             _ => None,
         };
-        (h, s.chrome_mode)
+        if s.hover_chrome_button != next_button {
+            s.hover_chrome_button = next_button;
+            // **阶段六批次 3**：标题行单独一条带，不再借 `body_only` 重画正文。
+            dirty.merge(DirtyRegion::title_only());
+        }
+        if !dirty.is_empty() {
+            s.pending = dirty;
+        }
+        (s.chrome_mode, dirty)
     });
-    if mode == crate::chrome_mode::ChromeMode::Classic {
+    if mode == crate::chrome_mode::ChromeMode::Classic || dirty.is_empty() {
         return;
     }
-    let changed = with_cell(|c| {
+    invalidate(hwnd, dirty);
+}
+
+/// **阶段六批次 1 / 3**：鼠标离开窗口时清掉全部 hover。
+///
+/// 没有它，指针从菜单栏直接移出窗口之后，那一项会一直亮着 —— 用户会以为
+/// 菜单还开着。`WM_MOUSELEAVE` 只在 `TrackMouseEvent(TME_LEAVE)` 装过之后才来，
+/// 而装它的位置是 `WM_MOUSEMOVE` 的首次进入（见 `wnd_proc`）。
+fn clear_chrome_hover(hwnd: HWND) {
+    let dirty = with_cell(|c| {
         let Some(s) = c.state.as_mut() else {
-            return false;
+            return DirtyRegion::none();
         };
-        if s.hover_chrome_button == next {
-            return false;
+        if s.chrome_mode == crate::chrome_mode::ChromeMode::Classic {
+            return DirtyRegion::none();
         }
-        s.hover_chrome_button = next;
-        s.pending = DirtyRegion::body_only();
-        true
+        let mut dirty = DirtyRegion::none();
+        if s.hover_chrome_button.take().is_some() {
+            dirty.merge(DirtyRegion::title_only());
+        }
+        if s.menu.hover_bar.take().is_some() {
+            dirty.merge(DirtyRegion::menu_only());
+        }
+        if s.menu.hover_row.take().is_some() {
+            dirty.merge(DirtyRegion::menu_and_body());
+        }
+        if !dirty.is_empty() {
+            s.pending = dirty;
+        }
+        dirty
     });
-    if changed {
-        // 只失效标题行那一条：`body_only` 已经让 `WM_PAINT` 重画正文，
-        // 而 `InvalidateRect` 这一条让**系统**也认为标题行脏了（否则它在
-        // `UpdateWindow` 之前不会被擦）。两者一起覆盖「标题行 + 正文」。
-        let (w, h) = client_size(hwnd);
-        let _ = (w, h);
-        let rects = with_cell(|c| c.state.as_ref().map(|s| s.chrome)).unwrap_or_default();
-        if !rects.title.is_empty() {
-            // SAFETY: hwnd 有效；rect 是栈上值。
-            unsafe {
-                let r = RECT {
-                    left: rects.title.left,
-                    top: rects.title.top,
-                    right: rects.title.right,
-                    bottom: rects.title.bottom,
-                };
-                let _ = InvalidateRect(Some(hwnd), Some(&r), false);
-                let _ = UpdateWindow(hwnd);
+    if !dirty.is_empty() {
+        invalidate(hwnd, dirty);
+    }
+}
+
+/// **阶段六批次 3（FR-8.4 / 8.7）**：菜单层上的点击。返回 `true` = 已吞掉。
+///
+/// # 三层优先级（这张表就是实现）
+///
+/// ```text
+/// ① 菜单层的弹出层开着
+///      命中菜单栏的另一个顶级项      → 切到那一个（冻结的上下文不变）
+///      命中同一个顶级项              → 收起全部（再点一次 = 关）
+///      命中可用项                    → 执行命令
+///      命中分隔线 / 禁用项 / 描边    → 吞掉，不执行
+///      点在弹出层外面                → 收起全部，且**吞掉这次点击**
+/// ② 只有菜单栏有焦点（Alt/F10）
+///      命中顶级项                    → 展开
+///      点在别处                      → 收起，吞掉
+/// ③ 正文模式
+///      命中顶级项                    → 展开
+///      其它                          → 返回 false（交给窗口控件 / 标签 / 正文）
+/// ```
+fn menu_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, drag: bool) -> bool {
+    let (mode, state, bar_layout, popup_layout) = with_cell(|c| {
+        c.state
+            .as_ref()
+            .map(|s| (s.chrome_mode, s.menu, s.menu_bar_last_layout.clone(), s.popup_last_layout.clone()))
+            .unwrap_or((
+                crate::chrome_mode::ChromeMode::Classic,
+                crate::menu::MenuState::default(),
+                crate::menu::BarLayout::default(),
+                crate::menu::PopupLayout::default(),
+            ))
+    });
+    if mode != crate::chrome_mode::ChromeMode::Modern {
+        return false;
+    }
+    let bar_hit = crate::menu::hit_bar(&bar_layout, x, y);
+    match state.focus {
+        crate::menu::Focus::Document => {
+            if let Some(menu) = bar_hit {
+                if !drag {
+                    open_menu_popup(hwnd, run, menu);
+                }
+                return true;
+            }
+            false
+        }
+        crate::menu::Focus::MenuBar => {
+            if let Some(menu) = bar_hit {
+                if !drag {
+                    open_menu_popup(hwnd, run, menu);
+                }
+            } else if !drag {
+                close_menu(hwnd);
+            }
+            true
+        }
+        crate::menu::Focus::Popup(menu) => {
+            if let Some(other) = bar_hit {
+                if !drag {
+                    if other == menu {
+                        close_menu(hwnd);
+                    } else {
+                        open_menu_popup(hwnd, run, other);
+                    }
+                }
+                return true;
+            }
+            match crate::menu::hit_popup(&popup_layout, x, y) {
+                crate::menu::PopupHit::Item(row) => {
+                    let Some(ctx) = state.freeze else {
+                        return true;
+                    };
+                    let rows = crate::menu::rows(menu, &ctx);
+                    if !drag {
+                        if let Some(cmd) = rows.get(row).and_then(|r| {
+                            r.is_enabled_item().then_some(r.command).flatten()
+                        }) {
+                            // 关菜单 + 执行：`dispatch_command` 自己会再关一次（幂等）。
+                            close_menu(hwnd);
+                            dispatch_command(hwnd, run, cmd);
+                        }
+                    }
+                    true
+                }
+                // 描边 / 内边距：吞掉，不执行也不关菜单。
+                crate::menu::PopupHit::Inside => true,
+                // 点在外面：收起菜单，**吞掉**这次点击（不落到正文）。
+                crate::menu::PopupHit::Outside => {
+                    if !drag {
+                        close_menu(hwnd);
+                    }
+                    true
+                }
             }
         }
     }
@@ -8960,14 +9721,12 @@ fn note_chrome_hover(hwnd: HWND, x: i32, y: i32) {
 /// | `Overflow` / `Menu` / `Toolbar` / `PathChip` / `ChromeBlank` / `TitleBlank` | 吞掉 |
 /// | `None` | 返回 `false`，让 `apply_click` 继续问正文 |
 ///
-/// `TitleBlank` 实际上到不了这里（`WM_NCHITTEST` 已经把它变成窗口拖动），
-/// 但它也必须吞掉 —— 万一某个平台不派发拖动，光标跳到正文第一行是更坏的结果。
-///
-/// # 拖动不触发任何 chrome 动作
-///
-/// 与标签栏那条纪律相同：拖选的语义是「在正文里扩选」，而用户往上拖到标题行
-/// 很常见。那时切标签 / 最小化窗口都不能发生。
+/// 菜单层先于本函数（[`menu_click`]）：弹出层是最高层的覆盖物。
 fn chrome_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, drag: bool) -> bool {
+    // **阶段六批次 3**：菜单层最先问 —— 弹出层是最高层的覆盖物。
+    if menu_click(hwnd, run, x, y, drag) {
+        return true;
+    }
     let (mode, rects) = with_cell(|c| {
         c.state
             .as_ref()
@@ -10974,14 +11733,18 @@ fn refresh_tree(run: &mut WindowRun) {
     let status_h = view::scaled_status_bar_height(scale);
     let header_h = view::scaled_line_height(scale);
     let row_h = view::scaled_line_height(scale).max(1);
-    let capacity = (((h - status_h).max(0) - header_h).max(0) / row_h) as usize;
+    let capacity = (((h - status_h).max(0)
+        - chrome_body_top(run.hwnd).max(0)
+        - header_h)
+        .max(0)
+        / row_h) as usize;
     // 滚动夹紧：折叠之后可见行可能变少，此时旧的 `tree_scroll` 会指到末尾之外。
     let total = tree.row_count();
     let max_scroll = total.saturating_sub(capacity);
     run.tree_scroll = run.tree_scroll.min(max_scroll);
     let rows = tree.rows(run.tree_scroll + capacity.max(1));
     let rows = rows.into_iter().skip(run.tree_scroll).collect::<Vec<_>>();
-    let layout = crate::filetree::layout(
+    let layout = crate::filetree::layout_in(
         &rows,
         h,
         status_h,
@@ -10989,6 +11752,7 @@ fn refresh_tree(run: &mut WindowRun) {
         width,
         run.tree_scroll,
         row_h,
+        chrome_body_top(run.hwnd),
     );
     let names: Vec<Vec<u16>> = rows.iter().map(|r| view::to_wide(&r.name)).collect();
     let depths: Vec<u32> = rows.iter().map(|r| r.depth).collect();
@@ -11142,6 +11906,7 @@ fn paint(hwnd: HWND, hdc: HDC) {
         results_panel,
         outline_panel,
         preview_panel,
+        menu_state,
     )) = with_cell(|c| {
         c.state.as_ref().map(|s| {
             // 本帧的脏区域 = 上次请求的；画过一次就清空（下一次请求会重新写）。
@@ -11202,6 +11967,8 @@ fn paint(hwnd: HWND, hdc: HDC) {
                 s.outline.clone(),
                 // **批次 4.3**：预览的绘制镜像（同一条纪律，也只装一屏）。
                 s.preview.clone(),
+                // **阶段六批次 3**：菜单层状态（Copy，五个字段）。
+                s.menu,
             )
         })
     }) else {
@@ -11360,6 +12127,50 @@ fn paint(hwnd: HWND, hdc: HDC) {
             has_overflow,
             view::scaled_status_bar_height(scale),
         );
+        // ── 阶段六批次 3：菜单栏与弹出层 ────────────────────────────────
+        //
+        // 菜单栏的几何每帧按当前客户区宽度重算（六个等宽项），弹出层按**冻结**的
+        // 上下文算行内容。两者都写回 `AppState` 供命中测试读 —— 与标签栏同一条
+        // 「画在哪 = 点在哪」纪律。
+        let menu_layout = crate::menu::bar_layout(rects.menu, scale);
+        let menu_strip = (!rects.menu.is_empty()).then(|| view::MenuBarStrip {
+            layout: menu_layout.clone(),
+            selected: match menu_state.focus {
+                crate::menu::Focus::MenuBar => Some(menu_state.bar_selected),
+                crate::menu::Focus::Popup(i) => Some(i),
+                crate::menu::Focus::Document => None,
+            },
+            open: match menu_state.focus {
+                crate::menu::Focus::Popup(i) => Some(i),
+                _ => None,
+            },
+            hover: menu_state.hover_bar,
+        });
+        let popup_strip = match menu_state.focus {
+            crate::menu::Focus::Popup(i) if !rects.menu.is_empty() => {
+                let ctx = menu_state.freeze.unwrap_or_default();
+                let rows = crate::menu::rows(i, &ctx);
+                let anchor = menu_layout
+                    .items
+                    .get(i)
+                    .map(|item| item.rect)
+                    .unwrap_or_default();
+                let client = crate::chrome::Rect {
+                    left: 0,
+                    top: 0,
+                    right: w,
+                    bottom: h,
+                };
+                let layout = crate::menu::popup_layout(anchor, &rows, client, scale);
+                Some(view::PopupStrip {
+                    layout,
+                    rows,
+                    highlighted: menu_state.highlighted,
+                    hover_row: menu_state.hover_row,
+                })
+            }
+            _ => None,
+        };
         // 标题行里的内容：多文档 → 标签槽位；单文档 → 活动标题单元。
         let (tab_strip, single) = match tabs.as_ref() {
             Some(strip) if strip.titles.len() >= 2 => {
@@ -11392,6 +12203,8 @@ fn paint(hwnd: HWND, hdc: HDC) {
             dirty,
             hover_button,
             maximized,
+            menu: menu_strip,
+            popup: popup_strip,
         })
     };
     // 写回这一帧的几何（命中测试与 `invalidate` 读它）。
@@ -11399,6 +12212,19 @@ fn paint(hwnd: HWND, hdc: HDC) {
         with_cell(|c| {
             if let Some(s) = c.state.as_mut() {
                 s.chrome = band.rects;
+                // **阶段六批次 3**：菜单栏 / 弹出层的几何也写回（命中读它）。
+                // 菜单关着时 `popup_last_layout` 被清成默认值 —— 于是「菜单刚关、
+                // 下一次点击」不会被一个已经不在屏幕上的旧弹出层截走。
+                s.menu_bar_last_layout = band
+                    .menu
+                    .as_ref()
+                    .map(|m| m.layout.clone())
+                    .unwrap_or_default();
+                s.popup_last_layout = band
+                    .popup
+                    .as_ref()
+                    .map(|p| p.layout.clone())
+                    .unwrap_or_default();
                 // **标签的几何也要写回**：`chrome_click` 里的 `Tabs` 分支用
                 // `tabs_last_layout` + `tabbar::hit_test`（与 classic 同一条路）。
                 // chrome 开着时那份布局是**标题行里的**（含 `first` 滚动偏移）——
@@ -12196,36 +13022,28 @@ fn invalidate_with(hwnd: HWND, dirty: DirtyRegion, sync: bool) {
     let (w, h) = client_size(hwnd);
     let scale = projectdocs_platform::dpi_scale(hwnd);
     let status_h = view::scaled_status_bar_height(scale).min(h);
-    let mut rects: Vec<RECT> = Vec::with_capacity(2);
-    if dirty.whole_window {
-        rects.push(RECT {
-            left: 0,
-            top: 0,
-            right: w,
-            bottom: h,
-        });
-    } else {
-        if dirty.body {
-            rects.push(RECT {
-                left: 0,
-                top: 0,
-                right: w,
-                bottom: (h - status_h).max(0),
-            });
-        }
-        if dirty.status_bar {
-            rects.push(RECT {
-                left: 0,
-                top: (h - status_h).max(0),
-                right: w,
-                bottom: h,
-            });
-        }
-    }
+    // **阶段六批次 3**：矩形表由 `dirty::DirtyRegion::rects` 一处生成（纯函数、
+    // 可单测）。它读 `ChromeRects` —— 与绘制、命中共用同一份几何。
+    //
+    // classic 下 `ChromeRects` 是全零（`paint` 不写回），此时 `rects()` 把正文
+    // 退化成「整窗减状态栏」—— 与阶段六之前逐字节相同。
+    let chrome = with_cell(|c| {
+        c.state
+            .as_ref()
+            .map(|s| s.chrome)
+            .unwrap_or_default()
+    });
+    let (rects, n) = dirty.rects(&chrome, w, h, status_h);
     // SAFETY: hwnd 有效；每个 rect 都是栈上结构的值的引用，只在本次调用期间有效。
     unsafe {
-        for r in &rects {
-            let _ = InvalidateRect(Some(hwnd), Some(r), false);
+        for r in rects.iter().take(n) {
+            let wr = RECT {
+                left: r.left,
+                top: r.top,
+                right: r.right,
+                bottom: r.bottom,
+            };
+            let _ = InvalidateRect(Some(hwnd), Some(&wr), false);
         }
         if sync {
             let _ = UpdateWindow(hwnd);
@@ -15636,6 +16454,53 @@ mod tests {
     }
 
     #[test]
+    fn every_menu_accelerator_reaches_the_same_first_action_as_the_menu_command() {
+        // **阶段六批次 3**：菜单与快捷键的**唯一**交叉断言。
+        //
+        // 对 `commands::TABLE` 里每一条登记了真实键位的命令：
+        // `key_ops(该键位)` 的**第一个**动作 == `Command::ops()` 的第一个动作。
+        //
+        // 为什么只比第一个：有的命令是「先关掉某个面板再开另一个」的两步，
+        // 而快捷键路径与菜单路径必须从同一步出发；后续步骤由该动作自己的
+        // `run_op` 负责。比整条 Vec 会把「两步命令」误判成不一致。
+        let _gate = with_cell_test();
+        for meta in crate::commands::table() {
+            if meta.in_search_only {
+                continue;
+            }
+            let Some(chord) = meta.key else {
+                continue;
+            };
+            let got = key_ops(chord.vk, chord.ctrl, chord.shift, chord.alt, false);
+            let want = meta.command.ops();
+            assert_eq!(
+                got.first(),
+                want.first(),
+                "菜单项「{}」({}) 的快捷键路径与命令路径不一致：key_ops={:?}",
+                meta.label,
+                meta.accel,
+                got
+            );
+        }
+    }
+
+    #[test]
+    fn the_menu_less_keys_are_really_absent_from_the_menu_table() {
+        // 反向：`MENU_LESS_KEYS` 里的每一条都必须**真的**不在 `TABLE` 里 ——
+        // 否则「例外清单」会悄悄变成「重复清单」。
+        let _gate = with_cell_test();
+        for (accel, why) in crate::commands::MENU_LESS_KEYS {
+            assert!(
+                !crate::commands::table()
+                    .iter()
+                    .filter_map(|m| m.key)
+                    .any(|k| k.accel() == *accel),
+                "`{accel}` 在 MENU_LESS_KEYS 里，但 TABLE 里也有同名字段（{why}）"
+            );
+        }
+    }
+
+    #[test]
     fn the_outline_key_is_shadowed_by_the_close_prompt_only() {
         // 批次 4.1：`Ctrl+Shift+O` 的**拦截关系**。
         //
@@ -16774,6 +17639,23 @@ fn update_search_visible(run: &mut WindowRun) {
 /// 后台任务不在这条链上，所以「画一帧」不碰任何搜索状态。
 
 
+
+/// **阶段六批次 3**：面板 / 顶部通道的起点（客户区 y）。
+///
+/// modern 下是 `ChromeRects::body.top`（标题行 + 菜单栏 + 工具栏的高度）；
+/// classic 下是 0（侧边栏 / 预览 / 快速打开从窗口顶起，与阶段六之前一致）。
+fn chrome_body_top(hwnd: HWND) -> i32 {
+    let _ = hwnd;
+    with_cell(|c| {
+        c.state
+            .as_ref()
+            .map(|s| match s.chrome_mode {
+                crate::chrome_mode::ChromeMode::Modern => s.chrome.body.top.max(0),
+                crate::chrome_mode::ChromeMode::Classic => 0,
+            })
+            .unwrap_or(0)
+    })
+}
 
 /// **阶段六批次 1（FR-8.11 / PLAN §1.6）**：正文可用高度（物理像素）。
 ///

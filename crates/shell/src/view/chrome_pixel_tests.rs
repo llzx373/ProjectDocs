@@ -48,7 +48,52 @@ fn band(w: i32, h: i32, titles: usize) -> crate::view::ChromeBand {
         dirty: false,
         hover_button: None,
         maximized: false,
+        menu: None,
+        popup: None,
     }
+}
+
+/// **阶段六批次 3**：带菜单栏的 chrome 帧（活动项 = 文件，hover 项 = 编辑）。
+fn menu_band(w: i32, h: i32) -> crate::view::ChromeBand {
+    let rects = crate::chrome::layout(w, h, 1.0, ChromeRows::TITLE_AND_MENU, false, 34);
+    let layout = crate::menu::bar_layout(rects.menu, 1.0);
+    let mut b = band(w, h, 2);
+    b.rects = rects;
+    b.menu = Some(MenuBarStrip {
+        layout,
+        selected: Some(0),
+        open: None,
+        hover: Some(1),
+    });
+    b
+}
+
+/// **阶段六批次 3**：菜单栏 + 文件菜单的弹出层。
+fn popup_band(w: i32, h: i32, menu: usize, ctx: &crate::commands::CommandContext) -> crate::view::ChromeBand {
+    let mut b = menu_band(w, h);
+    let bar = b.menu.as_ref().unwrap().layout.clone();
+    let rows = crate::menu::rows(menu, ctx);
+    let anchor = bar.items[menu].rect;
+    let layout = crate::menu::popup_layout(
+        anchor,
+        &rows,
+        Rect {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        },
+        1.0,
+    );
+    b.menu.as_mut().unwrap().selected = Some(menu);
+    b.menu.as_mut().unwrap().open = Some(menu);
+    b.popup = Some(PopupStrip {
+        layout,
+        rows,
+        highlighted: usize::MAX,
+        hover_row: None,
+    });
+    b
 }
 
 /// 带 chrome 的帧。
@@ -170,6 +215,8 @@ fn chrome_multiple_tabs_paint_slots_with_active_and_inactive_backgrounds() {
         dirty: true,
         hover_button: None,
         maximized: true,
+        menu: None,
+        popup: None,
     };
     let stub: Vec<String> = vec![String::new(); 3];
     b.tabs = Some(TabStrip {
@@ -304,6 +351,8 @@ fn the_title_text_is_never_truncated_at_either_dpi() {
             dirty: false,
             hover_button: None,
             maximized: false,
+            menu: None,
+            popup: None,
         };
         let frame = blank_with_chrome(&theme, &status, &rows, &b);
         let canvas = super::pixel_tests::Canvas::new(w, h);
@@ -334,6 +383,34 @@ fn the_title_text_is_never_truncated_at_either_dpi() {
     }
 }
 
+/// **阶段六批次 3**：`caret_rect` 是相对正文区左上角的 —— 绘制层必须补上
+/// `body.top`，否则光标会画进菜单栏（或 classic 下的标签栏）。
+#[test]
+fn caret_rect_is_shifted_below_the_chrome() {
+    let theme = Theme::ALL[0];
+    let status = to_wide("ok");
+    let rows = vec![row("hello")];
+    let b = menu_band(640, 400);
+    let mut frame = blank_with_chrome(&theme, &status, &rows, &b);
+    let (x, y) = (100, 4);
+    frame.caret_rect = Some((x, y, 2, 18));
+    frame.caret_row = 0;
+    let (canvas, _) = render(&frame, 640, 400);
+    let caret = rgb(theme.ui.caret_fg);
+    let body_top = b.rects.body.top;
+    assert_eq!(
+        canvas.at(x, body_top + y + 1),
+        caret,
+        "光标必须在正文区内（body.top = {body_top}）"
+    );
+    assert_ne!(
+        canvas.at(x, y + 1),
+        caret,
+        "光标不能画在 chrome 里（y = {}）",
+        y + 1
+    );
+}
+
 /// 让 `Rect` 的 `is_empty` 在测试里被用到一次（它在生产路径上由绘制层调）。
 #[test]
 fn chrome_layout_rects_are_the_same_ones_the_band_carries() {
@@ -341,4 +418,126 @@ fn chrome_layout_rects_are_the_same_ones_the_band_carries() {
     let expected: Rect = b.rects.title;
     assert_eq!(expected, b.rects.title);
     assert!(!expected.is_empty());
+}
+
+/// **阶段六批次 3（FR-8.4.1 / 8.4.2）**：菜单栏六项真的被画出来，且
+/// 活动项 / hover 项各自的底色与普通项不同。
+#[test]
+fn menu_bar_paints_six_labels_and_active_and_hover_backgrounds() {
+    let theme = Theme::ALL[0];
+    let status = to_wide("ok");
+    let rows = vec![row("hello")];
+    let b = menu_band(640, 400);
+    let frame = blank_with_chrome(&theme, &status, &rows, &b);
+    let (canvas, stats) = render(&frame, 640, 400);
+
+    assert_eq!(stats.menu_h, 24, "菜单栏 24 px（96 DPI）");
+    assert_eq!(stats.menu_items_drawn, 6, "六个顶级菜单项都要画");
+    let chrome_bg = rgb(theme.ui.chrome_bg);
+    let active_bg = rgb(theme.ui.chrome_active_bg);
+    let hover_bg = rgb(theme.ui.chrome_hover_bg);
+    let items = &b.menu.as_ref().unwrap().layout.items;
+    // ① 每个菜单项里都有文字墨迹（只可能由 `draw_menu_bar` 画）。
+    for (i, item) in items.iter().enumerate() {
+        let ink_n = ink(
+            &canvas,
+            (item.rect.left, item.rect.top, item.rect.right, item.rect.bottom),
+            chrome_bg,
+        );
+        assert!(ink_n > 10, "第 {i} 个菜单项没有文字墨迹（{ink_n} px）");
+    }
+    // ② 活动项与 hover 项的底色。
+    let active = items[0].rect;
+    assert_eq!(canvas.at(active.left + 2, active.top + 2), active_bg);
+    let hover = items[1].rect;
+    assert_eq!(canvas.at(hover.left + 2, hover.top + 2), hover_bg);
+    // ③ 其余项是普通底色。
+    let plain = items[2].rect;
+    assert_eq!(canvas.at(plain.left + 2, plain.top + 2), chrome_bg);
+}
+
+/// **阶段六批次 3（FR-8.4.4 / 8.4.5 / 8.4.6）**：弹出层有独立底色、盖住正文，
+/// 并且勾选列 / 分隔线 / 禁用项三条视觉都真的画了。
+#[test]
+fn popup_paints_background_check_separator_and_disabled_row() {
+    let theme = Theme::ALL[0];
+    let status = to_wide("ok");
+    let rows = vec![row("hello")];
+    let ctx = crate::commands::CommandContext {
+        has_doc: true,
+        tab_count: 1,
+        can_undo: true,
+        can_redo: true,
+        has_selection: true,
+        wrap: true,
+        ..crate::commands::CommandContext::default()
+    };
+    // 「查看」菜单 = 4：里面有换行项且 `ctx.wrap = true`，勾选列必然有墨迹。
+    let b = popup_band(640, 400, 4, &ctx);
+    let frame = blank_with_chrome(&theme, &status, &rows, &b);
+    let (canvas, stats) = render(&frame, 640, 400);
+
+    let popup = &b.popup.as_ref().unwrap();
+    assert_eq!(stats.popup_rows_drawn, popup.rows.len());
+    let popup_bg = rgb(theme.ui.menu_popup_bg);
+    let body_bg = rgb(theme.ui.bg);
+    assert_ne!(popup_bg, body_bg, "前提：弹出层底色必须与正文底不同");
+    // ① 弹出层内部是自己的底色（不是正文底）。
+    let r = popup.layout.rect;
+    assert_eq!(canvas.at(r.left + 2, r.top + 2), popup_bg);
+    // ② 弹出层下面仍然是正文底 —— 证明「盖住正文」只发生在弹出层矩形内。
+    assert_eq!(
+        canvas.at((r.right + 100).min(639), (r.bottom + 20).min(399)),
+        body_bg
+    );
+    // ③ 分隔线：行内至少有一个像素不是弹出层底色。
+    let sep = popup
+        .rows
+        .iter()
+        .zip(&popup.layout.rows)
+        .find(|(row, _)| row.kind == crate::menu::PopupRowKind::Separator)
+        .map(|(_, rect)| rect.rect)
+        .expect("「查看」菜单里必须有分隔线");
+    assert!(
+        ink(&canvas, (sep.left, sep.top, sep.right, sep.bottom), popup_bg) > 0,
+        "分隔线没有画出来"
+    );
+    // ④ 勾选列：换行项的 ✓ 在 `[row.left + 8, row.left + 28]` 这一列里。
+    let (wrap_row, wrap_rect) = popup
+        .rows
+        .iter()
+        .zip(&popup.layout.rows)
+        .find(|(row, _)| row.command == Some(crate::commands::Command::ToggleWrap))
+        .map(|(row, rect)| (row, rect.rect))
+        .expect("「查看」菜单里必须有换行项");
+    assert!(wrap_row.checked, "前提：ctx.wrap = true 时换行项是勾着的");
+    assert!(
+        ink(
+            &canvas,
+            (wrap_rect.left + 8, wrap_rect.top, wrap_rect.left + 28, wrap_rect.bottom),
+            popup_bg,
+        ) > 0,
+        "勾选列的 ✓ 没有画出来"
+    );
+    // ⑤ 禁用项：「文件 → 关闭标签」在只有一个标签时禁用，但它仍有文字墨迹。
+    let file = popup_band(640, 400, 0, &ctx);
+    let file_popup = file.popup.as_ref().unwrap();
+    let (close_row, close_rect) = file_popup
+        .rows
+        .iter()
+        .zip(&file_popup.layout.rows)
+        .find(|(row, _)| row.command == Some(crate::commands::Command::CloseTab))
+        .map(|(row, rect)| (row, rect.rect))
+        .expect("文件菜单里必须有关闭标签项");
+    assert!(!close_row.enabled, "只有一个标签时「关闭标签」必须禁用");
+    let frame = blank_with_chrome(&theme, &status, &rows, &file);
+    let (canvas, _) = render(&frame, 640, 400);
+    assert!(
+        ink(
+            &canvas,
+            (close_rect.left, close_rect.top, close_rect.right, close_rect.bottom),
+            popup_bg,
+        ) > 10,
+        "禁用项的文字也要画出来（只是颜色不同）"
+    );
 }

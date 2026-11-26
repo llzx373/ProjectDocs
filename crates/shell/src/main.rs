@@ -70,9 +70,16 @@ mod chrome;
 // 与 `chrome` 分开是因为两者被不同的东西依赖：几何被绘制/命中依赖，
 // 模式被建窗与 `AppState` 依赖。
 mod chrome_mode;
+// **阶段六批次 3（FR-8.4 / 8.9）**：菜单栏与弹出层的纯逻辑 —— 六个顶级菜单、
+// 布局、命中、焦点状态机。零 Win32，于是「菜单开着时哪些键被吞」能写成断言。
+mod menu;
 mod clipboard;
 mod close;
 mod cli;
+// **阶段六批次 3（FR-8.5）**：菜单项 / 工具按钮 / 右键菜单共同的**命令表**。
+// 一个 `Command` 同时回答「叫什么 / 加速键是什么 / 现在能不能点 / 勾着没有 /
+// 点下去投哪些 `ScrollOp`」。绘制与派发都只认这一个枚举。
+mod commands;
 mod dirty;
 // **批次 1.1（PLAN §3）**：多缓冲的模型层 —— `Documents` 容器 + `Buffer`。
 // 它**不碰** `projectdocs_core::Document` 本身（片段树 / 事务 / 撤销栈一字未改），

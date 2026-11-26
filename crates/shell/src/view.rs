@@ -61,7 +61,7 @@ use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateFontIndirectW, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW,
     ExtTextOutW, FillRect, GetTextExtentPoint32W, GetTextMetricsW, SelectObject, SetBkMode,
     SetTextColor, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_PATH_ELLIPSIS,
-    DT_SINGLELINE, DT_VCENTER, HDC, HGDIOBJ, LOGFONTW, TEXTMETRICW, TRANSPARENT,
+    DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HDC, HGDIOBJ, LOGFONTW, TEXTMETRICW, TRANSPARENT,
 };
 
 use crate::theme::Theme;
@@ -137,6 +137,9 @@ const TAB_TEXT_PAD: i32 = 6;
 /// 每个标签一次 `GetTextExtentPoint32W`。
 const TAB_DIRTY_SLOT: i32 = 12;
 
+/// **阶段六批次 3**：弹出菜单内部左右内边距（逻辑像素，96 DPI）。
+const POPUP_TEXT_PAD: i32 = 8;
+
 /// **批次 2.1**：文件树里「展开箭头」那一格的宽度（逻辑像素，96 DPI）。
 ///
 /// 固定宽度与 [`TAB_DIRTY_SLOT`] 同一条理由：有没有箭头都不影响名字的起始列
@@ -210,6 +213,12 @@ pub struct FrameStats {
     pub chrome_h: i32,
     /// **阶段六批次 1**：这一帧标题行的实际高度（0 = 没画）。
     pub title_h: i32,
+    /// **阶段六批次 3**：这一帧菜单栏的实际高度（0 = 没画）。
+    pub menu_h: i32,
+    /// **阶段六批次 3**：这一帧画出来的顶级菜单项数（0 = 没画）。
+    pub menu_items_drawn: usize,
+    /// **阶段六批次 3**：这一帧画出来的弹出层行数（0 = 没画）。
+    pub popup_rows_drawn: usize,
     /// **批次 1.2**：这一帧画出来的标签数（0 = 没画标签栏）。
     ///
     /// # 为什么它值得单独一个字段（而不是「看 `Frame::tabs` 就有」）
@@ -513,6 +522,41 @@ pub struct ChromeBand {
     pub hover_button: Option<usize>,
     /// 窗口当前是否最大化（决定了中间那个按钮画「最大化」还是「还原」）。
     pub maximized: bool,
+    /// **阶段六批次 3**：菜单栏（`None` = 这一帧不画，只有 `classic` 或带高 0 时）。
+    pub menu: Option<MenuBarStrip>,
+    /// **阶段六批次 3**：弹出菜单（覆盖层，最后画）。
+    pub popup: Option<PopupStrip>,
+}
+
+/// **阶段六批次 3（FR-8.4）**：这一帧菜单栏画什么。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MenuBarStrip {
+    /// 六个顶级项的矩形。
+    pub layout: crate::menu::BarLayout,
+    /// 键盘选中的顶级项（`MenuBar` 档、没有展开时）。
+    pub selected: Option<usize>,
+    /// 展开着的顶级项（`Some(i)` = 那一项用 `chrome_active_bg`）。
+    pub open: Option<usize>,
+    /// 鼠标指着的顶级项。
+    pub hover: Option<usize>,
+}
+
+/// **阶段六批次 3（FR-8.7）**：弹出菜单这一帧画什么。
+///
+/// # 为什么行内容与布局分两半
+///
+/// `layout` 只有矩形（纯几何、可单测）；`rows` 是「每行写什么字、禁用/勾选」。
+/// 绘制层把它们按同一下标配对 —— 与 `TabStrip` 的 `layout` + `titles` 同一个形状。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PopupStrip {
+    /// 弹出层几何。
+    pub layout: crate::menu::PopupLayout,
+    /// 每行的内容（与 `layout.rows` 等长、同序）。
+    pub rows: Vec<crate::menu::PopupRow>,
+    /// 键盘高亮行（行下标）。
+    pub highlighted: usize,
+    /// 鼠标 hover 行（行下标）。
+    pub hover_row: Option<usize>,
 }
 
 /// **阶段六批次 1（FR-8.1 / 8.2 / 8.3 / 8.3a）**：画标题行。
@@ -710,12 +754,232 @@ fn draw_single_title_unit(
     }
 }
 
-/// **关闭按钮 hover 的底色**：固定的深红，**不随主题**。
+/// **阶段六批次 3（FR-8.4）**：画菜单栏（六个顶级项）。
 ///
-/// `#C42B1C` 是 Win11 的 close-button hover 色（`COLORREF` 是 0x00BBGGRR）。
-/// 不放进 `UiColours`：5 套主题里它**永远是同一个值**，
-/// 加字段只会让「主题之间有什么不同」那张表多一行恒等的项。
-const WINDOW_CLOSE_HOVER_BG: u32 = 0x001C_2BC4;
+/// # 三种底
+///
+/// | 状态 | 底色 |
+/// |---|---|
+/// | 普通 | `chrome_bg` |
+/// | 鼠标 hover | `chrome_hover_bg` |
+/// | 展开着 / 键盘选中 | `chrome_active_bg` |
+///
+/// 三种底都在 5 套主题里与 `chrome_bg` 可区分（`theme` 的
+/// `chrome_hover_and_popup_are_visible_against_the_chrome_background` 钉住）。
+fn draw_menu_bar(
+    hdc: HDC,
+    ui: &crate::theme::UiColours,
+    res: &Resources,
+    band: &ChromeBand,
+    scale: f32,
+) {
+    let area = band.rects.menu;
+    if area.is_empty() {
+        return;
+    }
+    // 底带铺满整条菜单栏 —— 即使某一帧只重画了一个项，也不会露出正文色。
+    let _ = fill(
+        hdc,
+        &res.chrome_bg,
+        RECT {
+            left: area.left,
+            top: area.top,
+            right: area.right,
+            bottom: area.bottom,
+        },
+    );
+    let Some(strip) = &band.menu else {
+        return;
+    };
+    let pad = scale_px(TAB_TEXT_PAD, scale).max(0);
+    // SAFETY: 字体选入一次、返回前选回；`FillRect` 之后必须重设 `TRANSPARENT`。
+    unsafe {
+        let old = SelectObject(hdc, res.tab_font.0);
+        let _ = SetBkMode(hdc, TRANSPARENT);
+        for item in &strip.layout.items {
+            let menu = item.menu;
+            let bg = if strip.open == Some(menu) || strip.selected == Some(menu) {
+                &res.chrome_active_bg
+            } else if strip.hover == Some(menu) {
+                &res.chrome_hover_bg
+            } else {
+                continue;
+            };
+            let _ = fill(
+                hdc,
+                bg,
+                RECT {
+                    left: item.rect.left,
+                    top: item.rect.top,
+                    right: item.rect.right,
+                    bottom: item.rect.bottom,
+                },
+            );
+        }
+        let _ = SetTextColor(hdc, COLORREF(ui.chrome_fg));
+        for item in &strip.layout.items {
+            let Some(def) = crate::menu::MENUS.get(item.menu) else {
+                continue;
+            };
+            let mut text = to_wide(def.label);
+            let mut rc = RECT {
+                left: item.rect.left + pad,
+                top: item.rect.top,
+                right: item.rect.right.max(item.rect.left + pad),
+                bottom: item.rect.bottom,
+            };
+            let _ = DrawTextW(
+                hdc,
+                &mut text,
+                &mut rc,
+                DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
+            );
+        }
+        SelectObject(hdc, old);
+    }
+}
+
+/// **阶段六批次 3（FR-8.7）**：画弹出菜单（覆盖层，`draw_frame` 的最后一步）。
+///
+/// # 为什么它必须最后画
+///
+/// 它盖在正文 / 状态栏 / 快速打开浮层之上。GDI 没有真正的 z 序，所以「盖住」
+/// 就是「最后画」—— 一条像素测试专门断言「弹出层下面那一块被换成了
+/// `menu_popup_bg`」（`popup_paints_background_check_separator_and_disabled_row` 的第 ② 条）。
+fn draw_popup(
+    hdc: HDC,
+    ui: &crate::theme::UiColours,
+    res: &Resources,
+    strip: &PopupStrip,
+    scale: f32,
+) {
+    let area = strip.layout.rect;
+    if area.is_empty() {
+        return;
+    }
+    // ① 底。
+    let _ = fill(
+        hdc,
+        &res.menu_popup_bg,
+        RECT {
+            left: area.left,
+            top: area.top,
+            right: area.right,
+            bottom: area.bottom,
+        },
+    );
+    // ② 1 px 描边（四条边各一次 `FillRect`，不碰画笔状态机）。
+    let edge = scale_px(1, scale).max(1);
+    for r in [
+        RECT { left: area.left, top: area.top, right: area.right, bottom: area.top + edge },
+        RECT { left: area.left, top: area.bottom - edge, right: area.right, bottom: area.bottom },
+        RECT { left: area.left, top: area.top, right: area.left + edge, bottom: area.bottom },
+        RECT { left: area.right - edge, top: area.top, right: area.right, bottom: area.bottom },
+    ] {
+        let _ = fill(hdc, &res.menu_popup_edge, r);
+    }
+    let pad = scale_px(POPUP_TEXT_PAD, scale).max(0);
+    let check_w = scale_px(crate::menu::POPUP_CHECK_W, scale).max(1);
+    // SAFETY: 字体选入一次、返回前选回；`FillRect` 之后必须重设 `TRANSPARENT`。
+    unsafe {
+        let old = SelectObject(hdc, res.tab_font.0);
+        let _ = SetBkMode(hdc, TRANSPARENT);
+        for (i, item) in strip.layout.rows.iter().enumerate() {
+            let Some(row) = strip.rows.get(item.row) else {
+                continue;
+            };
+            if row.kind == crate::menu::PopupRowKind::Separator {
+                let y = (item.rect.top + item.rect.bottom) / 2;
+                let _ = fill(
+                    hdc,
+                    &res.menu_popup_edge,
+                    RECT {
+                        left: item.rect.left + pad,
+                        top: y,
+                        right: item.rect.right - pad,
+                        bottom: y + edge,
+                    },
+                );
+                continue;
+            }
+            let hovered = strip.hover_row == Some(i);
+            let highlighted = strip.highlighted == i;
+            if hovered || highlighted {
+                let bg = if highlighted {
+                    &res.chrome_active_bg
+                } else {
+                    &res.chrome_hover_bg
+                };
+                let _ = fill(
+                    hdc,
+                    bg,
+                    RECT {
+                        left: item.rect.left,
+                        top: item.rect.top,
+                        right: item.rect.right,
+                        bottom: item.rect.bottom,
+                    },
+                );
+            }
+            let fg = if row.enabled {
+                ui.chrome_fg
+            } else {
+                ui.chrome_fg_disabled
+            };
+            let _ = SetTextColor(hdc, COLORREF(fg));
+            if row.checked {
+                let mut mark: Vec<u16> = "✓".encode_utf16().collect();
+                let mut rc = RECT {
+                    left: item.rect.left + pad,
+                    top: item.rect.top,
+                    right: item.rect.left + pad + check_w,
+                    bottom: item.rect.bottom,
+                };
+                let _ = DrawTextW(
+                    hdc,
+                    &mut mark[..],
+                    &mut rc,
+                    DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
+                );
+            }
+            let label_left = item.rect.left + pad + check_w;
+            let accel_right = item.rect.right - pad;
+            let accel_w = scale_px(crate::menu::text_w(row.accel), scale).max(0);
+            let label_right = (accel_right - accel_w - pad).max(label_left);
+            if label_right > label_left {
+                let mut text = to_wide(row.label);
+                let mut rc = RECT {
+                    left: label_left,
+                    top: item.rect.top,
+                    right: label_right,
+                    bottom: item.rect.bottom,
+                };
+                let _ = DrawTextW(
+                    hdc,
+                    &mut text,
+                    &mut rc,
+                    DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS,
+                );
+            }
+            if !row.accel.is_empty() && accel_right > label_left {
+                let mut text = to_wide(row.accel);
+                let mut rc = RECT {
+                    left: label_right.max(label_left),
+                    top: item.rect.top,
+                    right: accel_right,
+                    bottom: item.rect.bottom,
+                };
+                let _ = DrawTextW(
+                    hdc,
+                    &mut text,
+                    &mut rc,
+                    DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX,
+                );
+            }
+        }
+        SelectObject(hdc, old);
+    }
+}
 
 /// 窗口控件 hover 时的底色（最小化 / 最大化用）。
 ///
@@ -743,7 +1007,7 @@ fn draw_window_button(
     // ① hover 底色。
     if hover {
         let colour = if index == 2 {
-            WINDOW_CLOSE_HOVER_BG
+            ui.window_close_hover_bg
         } else {
             window_button_hover_bg(ui)
         };
@@ -1484,6 +1748,16 @@ struct Resources {
     /// 字段都要在 5 套主题里各调一次，而「预览的代码底」这件事没有任何一个主题会
     /// 想让它与其他 chrome 不同。
     preview_code_bg: Brush,
+    /// **阶段六批次 3**：菜单栏 / 工具栏的底（`ui.chrome_bg`）。
+    chrome_bg: Brush,
+    /// **阶段六批次 3**：菜单项 / 工具按钮 hover 的底。
+    chrome_hover_bg: Brush,
+    /// **阶段六批次 3**：已打开的顶级菜单 / 按下的工具按钮的底。
+    chrome_active_bg: Brush,
+    /// **阶段六批次 3**：弹出菜单的底。
+    menu_popup_bg: Brush,
+    /// **阶段六批次 3**：弹出菜单的 1 px 描边。
+    menu_popup_edge: Brush,
     body_font: Font,
     gutter_font: Font,
     status_font: Font,
@@ -1617,6 +1891,18 @@ impl Resources {
             // **批次 4.3**：预览代码块的底框（理由见字段文档）。
             preview_code_bg: Brush::solid(ui.gutter_bg)
                 .ok_or(DrawFault::NoResource("CreateSolidBrush(preview_code_bg)"))?,
+            // **阶段六批次 3**：菜单栏 / 弹出层的五把画刷。与其余资源同一条纪律 ——
+            // 常驻建出来，`Resources::new` 的形状不随「这一帧画什么」变化。
+            chrome_bg: Brush::solid(ui.chrome_bg)
+                .ok_or(DrawFault::NoResource("CreateSolidBrush(chrome_bg)"))?,
+            chrome_hover_bg: Brush::solid(ui.chrome_hover_bg)
+                .ok_or(DrawFault::NoResource("CreateSolidBrush(chrome_hover_bg)"))?,
+            chrome_active_bg: Brush::solid(ui.chrome_active_bg)
+                .ok_or(DrawFault::NoResource("CreateSolidBrush(chrome_active_bg)"))?,
+            menu_popup_bg: Brush::solid(ui.menu_popup_bg)
+                .ok_or(DrawFault::NoResource("CreateSolidBrush(menu_popup_bg)"))?,
+            menu_popup_edge: Brush::solid(ui.menu_popup_edge)
+                .ok_or(DrawFault::NoResource("CreateSolidBrush(menu_popup_edge)"))?,
             body_font: Font::new(BODY_FACE, body_h, true)
                 .ok_or(DrawFault::NoResource("CreateFontIndirectW(body)"))?,
             gutter_font: Font::new(BODY_FACE, gutter_h, true)
@@ -2193,7 +2479,14 @@ pub fn draw_frame(
             &res.bg,
             RECT {
                 left,
-                top: 0,
+                // **阶段六批次 3**：正文背景只从 `body.top` 起刷。
+                //
+                // 批次 1 的写法是从 0 起，于是「滚动正文」会把标题行/菜单栏一起
+                // 刷成正文色，只能靠同一帧再画一遍 chrome 盖回来。分开之后
+                // 「只失效正文」才真的只画正文 —— 这是菜单栏/工具栏能独立重绘的
+                // 前提。classic 下 `body_top == tab_h`（标签栏自己会铺满那一条），
+                // 没有标签栏时 `body_top == 0`，与旧路径逐字节等价。
+                top: body_top.max(0),
                 right: content_right,
                 bottom: body_h,
             },
@@ -2209,11 +2502,13 @@ pub fn draw_frame(
         ..Default::default()
     };
 
-    // 只画脏了的区域：`draw_body` 与「状态栏」各由自己的开关守着。
+    // 只画脏了的区域：每一条带各由自己的开关守着（阶段六批次 3 起）。
     let draw_body = frame.dirty.body || frame.dirty.whole_window;
     let draw_status = frame.dirty.status_bar || frame.dirty.whole_window;
+    let draw_title = frame.dirty.chrome_title || frame.dirty.whole_window;
+    let draw_menu = frame.dirty.chrome_menu || frame.dirty.whole_window;
 
-    // ── 0) 窗口 chrome（阶段六批次 1）──────────────────────────────────
+    // ── 0) 窗口 chrome（阶段六批次 1 / 3）──────────────────────────────
     //
     // # 为什么画在最前面（正文与其它 chrome 之前）
     //
@@ -2221,18 +2516,25 @@ pub fn draw_frame(
     // 往下画 —— 两者在像素上不重叠，所以「谁先画」不影响结果。放在最前让
     // 「正文那一大段循环」保持为最后一件做的事（与预览那一段同一条纪律）。
     //
-    // # 为什么只在 `draw_body` 时画
+    // # 三条带各有自己的脏开关（阶段六批次 3）
     //
-    // 与标签栏同一条：chrome 在脏区域上属于正文那一条矩形（`DirtyRegion` 本批次
-    // 仍是三个开关）。代价是「滚动正文」也会重画一次 chrome（一次 FillRect + 几个
-    // 图标，实测 < 50 µs）；收益是 `dirty` 模块一行都不用动。
-    //
-    // **批次 3/4 会给 menu/toolbar 各开一个开关** —— 那时这里会拆成三段。
-    if draw_body {
-        if let Some(band) = frame.chrome {
+    // 滚动只失效 `body`，菜单 hover 只失效 `chrome_menu`，工具栏 hover 只失效
+    // `chrome_toolbar`。背景填充也从 `body.top` 起（见上面那条），于是
+    // 「只画正文」不会把上面那几条带刷掉。
+    if let Some(band) = frame.chrome {
+        // **阶段六批次 3**：`chrome_h` 是**几何**，不是「这一帧画了没有」。
+        // IME 定位（`place_ime`）读它算「光标上方被占掉多少像素」；如果它只在
+        // `draw_title` 的帧里才有值，那么「打字触发的 body-only 帧」会让 IME
+        // 候选框突然跳到正文顶上。三条带的脏开关与这个统计量必须解耦。
+        stats.chrome_h = band.rects.chrome_h;
+        if draw_title {
             draw_title_row(hdc, ui, &res, band, scale);
             stats.title_h = band.rects.title.height();
-            stats.chrome_h = band.rects.chrome_h;
+        }
+        if draw_menu {
+            draw_menu_bar(hdc, ui, &res, band, scale);
+            stats.menu_h = band.rects.menu.height();
+            stats.menu_items_drawn = band.menu.as_ref().map(|m| m.layout.items.len()).unwrap_or(0);
         }
     }
 
@@ -2601,8 +2903,14 @@ pub fn draw_frame(
                     // 差别，光标就会与它指示的那个字错开半格到一整格。
                     //
                     // `caret_rect` 是唯一的换算点；这一层只做填充。
+                    //
+                    // **阶段六批次 3**：它的坐标是**相对正文区左上角**的
+                    // （`caret_pixel` 只加行号槽 / 内边距 / 顶边距，不加 chrome）。
+                    // 绘制层必须补上 `body_top` —— 否则 modern 下光标会画到菜单栏
+                    // 里，classic 下会画到标签栏里。`caret_row` 也由同一个 y 导出，
+                    // 但它是**相对行号**，所以不能把 `body_top` 加进 `caret_px`。
                     let (cx, cy_caret, cw, ch) = match frame.caret_rect {
-                        Some((x, y, w, h)) => (x, y, w, h),
+                        Some((x, y, w, h)) => (x, y + body_top.max(0), w, h),
                         // 没有矩形（还没来得及算）：按旧口径画在行首。
                         None => (
                             text_x + frame.caret_col as i32 * geo.char_w,
@@ -2626,6 +2934,7 @@ pub fn draw_frame(
                 // 算好（含行号槽与内边距），这一层只填充。当前行竖线仍只画主光标
                 // 那一行 —— 多光标的主要视觉信号是「多条光标」，不是「多条行号边」。
                 for &(ex, ey, ew, eh) in frame.extra_caret_rects {
+                    let ey = ey + body_top.max(0);
                     let _ = fill(
                         hdc,
                         &res.caret,
@@ -2651,12 +2960,17 @@ pub fn draw_frame(
         if let (Some(prompt), true) = (frame.prompt, draw_body) {
             // **批次 2.1**：顶部通道从 left 起（侧边栏开着时它不盖住树）。
             // 侧边栏关着时 left == 0，与 2.1 之前逐字节相同。
-            let bar_h = scale_px(PROMPT_HEIGHT, scale).min(body_h);
+            //
+            // **阶段六批次 3**：从 `body_top` 起（chrome 之下），不再是客户区 y=0。
+            // 否则 `Ctrl+G` 输入条会盖住菜单栏 —— 那是 chrome 之后最明显的一条
+            // 坐标分叉。
+            let bar_top = body_top.max(0).min(body_h);
+            let bar_h = scale_px(PROMPT_HEIGHT, scale).min((body_h - bar_top).max(0));
             let bar = RECT {
                 left,
-                top: 0,
+                top: bar_top,
                 right: w,
-                bottom: bar_h,
+                bottom: bar_top + bar_h,
             };
             let _ = fill(hdc, &res.prompt_bg, bar);
             // 底部强调线：一条 2 px，让「这是输入条」一眼可见（否则会像"第一行没了"）。
@@ -2665,9 +2979,9 @@ pub fn draw_frame(
                 &res.prompt_edge,
                 RECT {
                     left,
-                    top: (bar_h - scale_px(2, scale)).max(0),
+                    top: (bar_top + bar_h - scale_px(2, scale)).max(bar_top),
                     right: w,
-                    bottom: bar_h,
+                    bottom: bar_top + bar_h,
                 },
             );
             let old = SelectObject(hdc, res.status_font.0);
@@ -2678,9 +2992,9 @@ pub fn draw_frame(
             let text_l = left + scale_px(10, scale);
             let mut rc = RECT {
                 left: text_l,
-                top: 0,
+                top: bar_top,
                 right: w.max(text_l),
-                bottom: bar_h,
+                bottom: bar_top + bar_h,
             };
             let mut buf: Vec<u16> = prompt.to_vec();
             let _ = DrawTextW(
@@ -2750,6 +3064,23 @@ pub fn draw_frame(
                 }
             }
             SelectObject(hdc, old);
+        }
+
+        // ── 阶段六批次 3：弹出菜单是**最后一件事** ────────────────────
+        //
+        // 它盖住正文 / 状态栏 / 快速打开浮层。GDI 没有 z 序，所以必须最后画；
+        // 这条次序由像素测试 `popup_paints_background_check_separator_and_disabled_row`
+        // 的第 ② 条钉住。
+        //
+        // 只在「下面的东西可能刚被重画」时画：如果这一帧只有状态栏脏，弹出层
+        // 那一块像素没有被碰过，不重画也不会消失。
+        if draw_body || draw_menu || draw_status {
+            if let Some(band) = frame.chrome {
+                if let Some(popup) = &band.popup {
+                    draw_popup(hdc, ui, &res, popup, scale);
+                    stats.popup_rows_drawn = popup.rows.len();
+                }
+            }
         }
     }
 

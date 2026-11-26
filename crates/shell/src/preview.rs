@@ -2246,6 +2246,8 @@ pub fn panel_width(client_width: i32, scale: f32) -> i32 {
 /// 是为「一列」设计的，加第四样东西进去会让它变成一张优先级表。锚在**右边**之后，
 /// 预览与侧栏在结构上不相交：两者可以同时存在（大纲在左、预览在右），而正文被夹在
 /// 中间。这是本批次关于「预览占哪里」的**核心决定**，理由写在提交正文与模块文档里。
+/// [`layout_in`] 的经典入口：面板从客户区 `y = 0` 起。
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn layout(
     client_width: i32,
     client_height: i32,
@@ -2254,10 +2256,32 @@ pub fn layout(
     header_height: i32,
     scale: f32,
 ) -> Layout {
+    layout_in(
+        client_width,
+        client_height,
+        status_height,
+        left_edge,
+        header_height,
+        scale,
+        0,
+    )
+}
+
+/// **阶段六批次 3**：与 [`layout`] 相同，但面板从 `top_offset` 起。
+pub fn layout_in(
+    client_width: i32,
+    client_height: i32,
+    status_height: i32,
+    left_edge: i32,
+    header_height: i32,
+    scale: f32,
+    top_offset: i32,
+) -> Layout {
     if client_width <= 0 || client_height <= 0 {
         return Layout::default();
     }
     let bottom = (client_height - status_height).max(0);
+    let base = top_offset.max(0).min(bottom);
     let left = left_edge.max(0).min(client_width);
     let want = panel_width((client_width - left).max(0), scale);
     let (panel_left, full_window) = if want <= 0 {
@@ -2265,23 +2289,23 @@ pub fn layout(
     } else {
         ((client_width - want).max(left), false)
     };
-    if client_width - panel_left <= 1 || bottom <= 0 {
+    if client_width - panel_left <= 1 || bottom <= base {
         return Layout::default();
     }
     let panel = Rect {
         left: panel_left,
-        top: 0,
+        top: base,
         right: client_width,
         bottom,
     };
-    let header_h = header_height.max(0).min(bottom);
+    let header_h = header_height.max(0).min(bottom - base);
     Layout {
         panel: Some(panel),
         full_window,
         header_height: header_h,
         content: Some(Rect {
             left: panel.left,
-            top: header_h,
+            top: base + header_h,
             right: panel.right,
             bottom,
         }),

@@ -907,6 +907,8 @@ pub enum TreeHit {
 /// 面板可以开着而树还没 `open`（`Ctrl+B` 打开侧边栏那一刻）：`rows` 为一个根行
 /// （`Tree::rows` 恒给根），所以「开着但只有根」是画得出来的 —— 不会有「空白面板」
 /// 那种「程序坏了」的观感。
+/// [`layout_in`] 的经典入口：面板从客户区 `y = 0` 起（classic 那条路径）。
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn layout(
     rows: &[TreeRow],
     client_height: i32,
@@ -916,14 +918,42 @@ pub fn layout(
     scroll_rows: usize,
     row_height: i32,
 ) -> TreeLayout {
+    layout_in(
+        rows,
+        client_height,
+        status_height,
+        header_height,
+        width,
+        scroll_rows,
+        row_height,
+        0,
+    )
+}
+
+/// **阶段六批次 3**：与 [`layout`] 相同，但面板从 `top_offset` 起。
+///
+/// `top_offset` 是 `ChromeRects::body.top`（modern 下三条 chrome 带的总高）。
+/// classic 传 0，于是与阶段六之前逐字节相同。侧边栏必须让出 chrome ——
+/// 否则它会盖住标题行 / 菜单栏（PLAN §4.3 第一条「最容易漏」）。
+pub fn layout_in(
+    rows: &[TreeRow],
+    client_height: i32,
+    status_height: i32,
+    header_height: i32,
+    width: i32,
+    scroll_rows: usize,
+    row_height: i32,
+    top_offset: i32,
+) -> TreeLayout {
     if width <= 0 || client_height <= 0 {
         return TreeLayout::default();
     }
     let bottom = (client_height - status_height).max(0);
-    let top = header_height.max(0).min(bottom);
+    let base = top_offset.max(0).min(bottom);
+    let top = (base + header_height.max(0)).min(bottom);
     let panel = TreeRect {
         left: 0,
-        top: 0,
+        top: base,
         right: width,
         bottom,
     };

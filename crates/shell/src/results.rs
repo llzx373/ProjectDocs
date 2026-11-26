@@ -973,6 +973,8 @@ impl Layout {
 /// 与 `filetree::layout` 逐字同一条理由：`count` 可能是几万，而窗口只放得下三十行。
 /// 全部算出来意味着每帧几万个 `Rect`（每个 16 字节 = 几百 KB）。
 /// `layout_only_gives_rects_to_the_rows_that_fit` 钉住这件事。
+/// [`layout_in`] 的经典入口：面板从客户区 `y = 0` 起。
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn layout(
     client_h: i32,
     status_h: i32,
@@ -983,14 +985,33 @@ pub fn layout(
     row_h: i32,
     footer_h: i32,
 ) -> Layout {
+    layout_in(
+        client_h, status_h, header_h, width, count, first, row_h, footer_h, 0,
+    )
+}
+
+/// **阶段六批次 3**：与 [`layout`] 相同，但面板从 `top_offset` 起
+/// （`ChromeRects::body.top`；classic 传 0）。
+pub fn layout_in(
+    client_h: i32,
+    status_h: i32,
+    header_h: i32,
+    width: i32,
+    count: usize,
+    first: usize,
+    row_h: i32,
+    footer_h: i32,
+    top_offset: i32,
+) -> Layout {
     if width <= 0 || client_h <= 0 {
         return Layout::default();
     }
     let bottom = (client_h - status_h).max(0);
-    let top = header_h.max(0).min(bottom);
+    let base = top_offset.max(0).min(bottom);
+    let top = (base + header_h.max(0)).min(bottom);
     let panel = Rect {
         left: 0,
-        top: 0,
+        top: base,
         right: width,
         bottom,
     };
