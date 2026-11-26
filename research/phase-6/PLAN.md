@@ -7,8 +7,28 @@
 > `cargo test --workspace` 1609 passed / 0 failed，`-Verify` 10 项全过。
 > 现状数字以 [phase-5/RESULTS-ui-pixels.md](../phase-5/RESULTS-ui-pixels.md) 与
 > [README](../../README.md) 为准。
+
+> **状态（2026-11-26 更新）：批次 −1 已交付，其余未开工。**
 >
-> **状态：未开工。** 全部条目都还是 `❌ 未实现`，没有任何代码为它改动过。
+> | 批次 | 状态 |
+> |---|---|
+> | **−1 文档与断言的既有分叉** | ✅ **已交付**（见下） |
+> | 0 探针与基线 | ❌ 未开工 |
+> | 1–6 | ❌ 未开工 |
+>
+> **批次 −1 交付了什么**（三项都是既有问题，不引入新行为）：
+>
+> 1. `tabbar.rs` 模块文档 / `ScrollOp::CycleTab` / `ScrollOp::ToggleSidebar`
+>    三处曾写「`Ctrl+Tab` / `Ctrl+W` / `Ctrl+B` 不被模式拦截吞掉」，而 `key_ops`
+>    实际把它们吞掉 —— 改成按代码描述，并加
+>    `intercepting_modes_swallow_tab_and_sidebar_keys` 守着（造红：去掉搜索条拦截 → 红）。
+> 2. `ui_fields()` 补齐批次 2.1 漏掉的 `tree_bg` / `tree_fg` / `tree_error_fg`
+>    （17 → **20**），并加 `every_ui_colour_field_is_covered_by_the_bgr_assertion`
+>    用**穷举解构**在编译期拦住「加字段忘改断言表」（造红：加一个字段 → E0027）。
+> 3. README 的「5×13 项 BGR 断言」改成 **5×20**，`theme.rs` 里两处过时计数同步。
+>
+> 实测：`cargo test --release -p projectdocs-shell` → **789 passed / 0 failed**
+> （批次前 787，+2 条断言）；conformance 20 passed；构建零警告。
 
 ---
 

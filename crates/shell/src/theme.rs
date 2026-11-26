@@ -527,10 +527,20 @@ mod tests {
 
     /// `COLORREF` 的全部字段（顺序不影响断言，只为遍历）。
     ///
-    /// **批次 1.2 起是 17 项**（原 12 + 标签栏 5）。新增主题时最容易犯的错
-    /// （抄 RGB 顺序）在这一条上对**每一套 × 每一项**都跑 —— 所以漏一个字段
-    /// 就等于少一格保护，字段数在这里是硬编码的、改了要改这里。
-    fn ui_fields(ui: &UiColours) -> [(&'static str, u32); 17] {
+    /// # 数量是硬编码的，改了要改这里（这是一条被漏过两次的纪律）
+    ///
+    /// | 时点 | 字段数 | 备注 |
+    /// |---|---:|---|
+    /// | 批次 0.4 | 12 | 11 个常量 + `prompt_edge` |
+    /// | 批次 1.2 | **17** | + 标签栏 5 项 |
+    /// | 批次 2.1（**曾漏**） | 20 | 加了 `tree_bg` / `tree_fg` / `tree_error_fg`，但**没加进这张表** —— 于是那三个颜色从来没跑过 BGR 断言 |
+    /// | 阶段六批次 −1（本行） | **20** | 把漏掉的 3 项补进来 |
+    ///
+    /// 那次遗漏是「字段加了、断言表忘了」的典型：`UiColours` 有 20 个字段，
+    /// 而这张表只有 17 项 —— **编译通过、测试全绿**，因为没人拿两边对过数。
+    /// 现在由 `every_ui_colour_field_is_covered_by_the_bgr_assertion` 守着
+    /// （它拿 `UiColours` 的字段数与这张表的长度对比）。
+    fn ui_fields(ui: &UiColours) -> [(&'static str, u32); 20] {
         [
             ("bg", ui.bg),
             ("fg", ui.fg),
@@ -549,7 +559,93 @@ mod tests {
             ("tab_active_fg", ui.tab_active_fg),
             ("tab_fg", ui.tab_fg),
             ("tab_dirty_fg", ui.tab_dirty_fg),
+            // **批次 −1.3（阶段六）**：批次 2.1 加的这三项从未进入本表。
+            ("tree_bg", ui.tree_bg),
+            ("tree_fg", ui.tree_fg),
+            ("tree_error_fg", ui.tree_error_fg),
         ]
+    }
+
+    /// **批次 −1.3（阶段六）**：`UiColours` 的字段数必须等于 `ui_fields()` 的项数。
+    ///
+    /// # 为什么需要它（一条真实的遗漏）
+    ///
+    /// 批次 2.1 给 `UiColours` 加了 `tree_bg` / `tree_fg` / `tree_error_fg` 三个字段，
+    /// 但**忘了**把它们加进 `ui_fields()`。于是那三个颜色从来没有跑过 BGR 断言
+    /// （「`COLORREF` 的高字节必须为 0」）—— 而抄错成 RGB 顺序正是那条断言要抓的
+    /// 唯一错误。编译不报、测试全绿，因为没有任何地方把两边对过数。
+    ///
+    /// # 为什么用「穷举解构」而不是「两个数组比长度」
+    ///
+    /// 第一版写的是 `[u32; 20]` 手写数组与 `ui_fields().len()` 比 —— **那守不住任何
+    /// 东西**：两边都是人写的，加字段时要么都忘（测试仍绿）、要么都加。
+    ///
+    /// 现在用**结构体解构**：`let UiColours { bg, fg, .. } = ui;` 只对**已知字段**
+    /// 生效，而 `..` 会静默吞掉新字段 —— 所以还不够。真正起作用的是下面这句
+    /// 穷举解构：把**每一个**字段都写进模式里，**不许有 `..`**。
+    /// 给 `UiColours` 加一个字段而不同步改这里 → **编译失败**（「pattern does not
+    /// mention field」），于是「加字段」这件事在编译期就撞上一堵墙。
+    ///
+    /// 而 `ui_fields()` 的返回类型是 `[...; 20]`，它的长度是编译期常量；
+    /// 下面那句 `assert_eq!` 把它与解构出来的字段数对上 —— 两处任一处漏改都红。
+    #[test]
+    fn every_ui_colour_field_is_covered_by_the_bgr_assertion() {
+        let ui = UiColours::DARK;
+        // 穷举解构：**不许 `..`**。加字段时编译器会要求把它加进这个模式。
+        let UiColours {
+            bg,
+            fg,
+            gutter_fg,
+            gutter_bg,
+            current_line_bg,
+            current_line_edge,
+            status_bg,
+            status_fg,
+            caret_fg,
+            selection_bg,
+            prompt_bg,
+            prompt_edge,
+            tabbar_bg,
+            tab_active_bg,
+            tab_active_fg,
+            tab_fg,
+            tab_dirty_fg,
+            tree_bg,
+            tree_fg,
+            tree_error_fg,
+        } = ui;
+        // 显式用掉每一个绑定 —— 否则编译器会报「unused variable」，
+        // 而那会把「加字段忘了改断言表」这件事**再一次**藏起来。
+        let listed = [
+            bg,
+            fg,
+            gutter_fg,
+            gutter_bg,
+            current_line_bg,
+            current_line_edge,
+            status_bg,
+            status_fg,
+            caret_fg,
+            selection_bg,
+            prompt_bg,
+            prompt_edge,
+            tabbar_bg,
+            tab_active_bg,
+            tab_active_fg,
+            tab_fg,
+            tab_dirty_fg,
+            tree_bg,
+            tree_fg,
+            tree_error_fg,
+        ]
+        .len();
+        assert_eq!(
+            listed,
+            ui_fields(&ui).len(),
+            "`UiColours` 有 {listed} 个字段，而 BGR 断言只覆盖 {} 项 —— \
+             新加的颜色必须同时加进 `ui_fields()`",
+            ui_fields(&ui).len()
+        );
     }
 
     #[test]
@@ -604,8 +700,11 @@ mod tests {
         // 沿用 `view.rs` 的 `colors_are_bgr_not_rgb`：`COLORREF` 是 0x00BBGGRR，
         // 高字节必须为 0（GDI 把它当保留位/系统色索引）。
         //
-        // 这条对 **5 套 × 12 项**都跑 —— 新增一套主题时最容易犯的错就是
+        // 这条对 **5 套 × 20 项**都跑 —— 新增一套主题时最容易犯的错就是
         // 抄了 RGB 顺序（`#007ACC` 写成 0x00007ACC，状态栏会变成橙色）。
+        //
+        // 「20」这个数与 `ui_fields()` 的返回类型绑定；`UiColours` 加字段时
+        // `every_ui_colour_field_is_covered_by_the_bgr_assertion` 会在编译期拦下。
         for (name, theme) in each() {
             for (field, v) in ui_fields(&theme.ui) {
                 assert_eq!(

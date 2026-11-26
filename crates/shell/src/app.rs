@@ -7380,11 +7380,19 @@ pub enum ScrollOp {
     /// 条件完全相同**（都只在正文模式下有效、都要在多文档时吞键），分成两个
     /// 变体就会让「这一层只处理标签」这件事出现两处副本。
     ///
-    /// # 它为什么**不**被模式拦截吞掉
+    /// # 它在**有模式拦截时会被吞掉**（这条曾经写反过）
     ///
-    /// 输入条 / 搜索条 / 关窗面板开着时，`Ctrl+Tab` 仍然切换标签。理由写在
-    /// `tabbar` 模块文档的「让位只影响像素」一段：键盘不需要坐标，而用户很可能
-    /// 正是在搜索条开着时想切到另一个文件去。
+    /// 输入条（`Ctrl+G`）/ 关窗确认面板 / 搜索条 / 快速打开这四层各自在本函数
+    /// 更早的位置 `return`，所以 `Ctrl+Tab` / `Ctrl+Shift+Tab` **到不了** `Ctrl` 组
+    /// —— 那四种模式下按它是**没有反应**的。
+    ///
+    /// 这是**有意的**，理由写在 `Ctrl+Tab` 那一支的注释里（用户正在回答一个带
+    /// 对象的问题，切走标签会让那个对象消失）。需要切标签时先 `Esc` 关掉那一层。
+    ///
+    /// 本枚举的文档曾经写着「它**不**被模式拦截吞掉，理由见 `tabbar` 模块文档的
+    /// 『让位只影响像素』」，而 `tabbar` 那句也是错的 —— 两处一起把设计意图写成了
+    /// 实现事实。现在两处都按代码的实际行为描述，并由
+    /// `intercepting_modes_swallow_tab_and_sidebar_keys` 钉住。
     CycleTab {
         /// `true` = 下一个（`Ctrl+Tab`）；`false` = 上一个（`Ctrl+Shift+Tab`）。
         forward: bool,
@@ -7402,13 +7410,17 @@ pub enum ScrollOp {
     /// （`Ctrl+W` 关标签、`Ctrl+Tab` 切标签、`Ctrl+Shift+E` 留给将来的资源管理器）
     /// 也都是那一套。用户从别的编辑器过来时不该重新学「侧边栏是哪个键」。
     ///
-    /// # 它**不被**模式拦截吞掉
+    /// # 它在**有模式拦截时会被吞掉**（这条曾经写反过）
     ///
-    /// 与 `Ctrl+Tab` 同一条理由（见 `tabbar` 模块文档「让位只影响像素」）：
-    /// 输入条 / 搜索条 / 关窗面板开着时 `Ctrl+B` 仍然开关侧边栏 —— 那三个面板
-    /// 都不住在侧边栏里，开关它不会让用户正在回答的问题消失。而关窗面板那一层
-    /// 会把 `Ctrl`/`Shift` 归零（见 `handle_key`），所以面板开着时 `Ctrl+B`
-    /// 到不了这里 —— 那是**既有**行为，本批次不改。
+    /// 输入条（`Ctrl+G`）/ 搜索条 / 快速打开这三层的拦截段在 `key_ops` 里**更早
+    /// 返回**，所以 `Ctrl+B` 到不了 `Ctrl` 组 —— 那三种模式下它是**没有反应**的。
+    /// 关窗确认面板那一层更进一步：`handle_key` 在进 `key_ops` **之前**就把
+    /// `Ctrl`/`Shift` 归零了（理由见那里的注释），于是那时按出来的是**裸 `B`**，
+    /// 也不会有侧边栏动作。
+    ///
+    /// 早先这里写的是「输入条 / 搜索条 / 关窗面板开着时 `Ctrl+B` 仍然开关侧边栏 ——
+    /// 那三个面板都不住在侧边栏里」，那描述的是**设计意图**，不是实现。
+    /// 现在按代码写，并由 `intercepting_modes_swallow_tab_and_sidebar_keys` 钉住。
     ToggleSidebar,
     /// **批次 2.1**：侧边栏滚了一格（`WHEEL_DELTA` 的格数，正 = 向下）。
     ///
@@ -12351,6 +12363,110 @@ mod tests {
             }
         });
 
+        drop(gate);
+    }
+
+    /// **批次 −1.2（阶段六）**：四种模式拦截把标签 / 侧边栏的键**也吞掉**。
+    ///
+    /// # 它守的是什么（一条既有的文档—代码分叉）
+    ///
+    /// 三处文档曾写着 `Ctrl+Tab` / `Ctrl+W` / `Ctrl+B`「**不**被模式拦截吞掉」：
+    /// `tabbar.rs` 的模块文档、`ScrollOp::CycleTab`、`ScrollOp::ToggleSidebar`。
+    /// 而 `key_ops` 里那四层拦截各自**更早 `return`**，`Ctrl` 组根本走不到 ——
+    /// 代码是对的，文档把设计意图写成了实现事实。
+    ///
+    /// 这条测试把「实际行为」钉住：四种模式下那三个键（+ `Ctrl+Shift+Tab`）都返回
+    /// 空 `Vec`。将来谁想**改变**行为（让它们穿过拦截），必须先改这条断言并回答
+    /// 「那时用户正在回答的那个问题怎么办」。
+    ///
+    /// # 它怎么才会红
+    ///
+    /// 把输入条那段 `if prompt_open { return … }` 改成只吞 `Ctrl` 之外的键 →
+    /// 第 ① 组红。把搜索条 / 快速打开 / 关窗面板任意一段的早返回挪到 `Ctrl` 组之后
+    /// → 对应那一组红。
+    #[test]
+    fn intercepting_modes_swallow_tab_and_sidebar_keys() {
+        use windows::Win32::UI::Input::KeyboardAndMouse as K;
+        let gate = with_cell_test();
+
+        let tab = K::VK_TAB.0;
+        let w = K::VK_W.0;
+        let b = K::VK_B.0;
+        // 四个组合：(vk, ctrl, shift) —— 全部应当被吞掉。
+        let combos: [(u16, bool, bool); 4] = [
+            (tab, true, false), // Ctrl+Tab
+            (tab, true, true),  // Ctrl+Shift+Tab
+            (w, true, false),   // Ctrl+W
+            (b, true, false),   // Ctrl+B
+        ];
+
+        // ① 输入条（`prompt_open` 是参数）。
+        for (vk, ctrl, shift) in combos {
+            assert!(
+                key_ops(vk, ctrl, shift, false, true).is_empty(),
+                "输入条开着时 vk={vk} ctrl={ctrl} shift={shift} 必须被吞掉"
+            );
+        }
+
+        // ② 搜索条。
+        with_cell(|c| {
+            if let Some(s) = c.state.as_mut() {
+                s.search_bar = Some(SearchBar {
+                    panel: crate::search_panel::Panel::new(false),
+                    display: view::to_wide("查找："),
+                });
+            }
+        });
+        for (vk, ctrl, shift) in combos {
+            assert!(
+                key_ops(vk, ctrl, shift, false, false).is_empty(),
+                "搜索条开着时 vk={vk} ctrl={ctrl} shift={shift} 必须被吞掉"
+            );
+        }
+
+        // ③ 快速打开。
+        with_cell(|c| {
+            if let Some(s) = c.state.as_mut() {
+                s.search_bar = None;
+                s.quick = Some(crate::view::QuickPanel {
+                    layout: Default::default(),
+                    prompt: view::to_wide("打开："),
+                    rows: Vec::new(),
+                    selected: None,
+                    is_dir: Vec::new(),
+                    is_recent: false,
+                });
+            }
+        });
+        for (vk, ctrl, shift) in combos {
+            assert!(
+                key_ops(vk, ctrl, shift, false, false).is_empty(),
+                "快速打开开着时 vk={vk} ctrl={ctrl} shift={shift} 必须被吞掉"
+            );
+        }
+
+        // ④ 关窗确认面板。这一层有两重保护：`key_ops` 自己的早返回，
+        //    以及 `handle_key` 在进 `key_ops` **之前**把 `Ctrl`/`Shift` 归零。
+        //    这里测的是 `key_ops` 那一重（归零在 `handle_key`，不经由它）。
+        with_cell(|c| {
+            if let Some(s) = c.state.as_mut() {
+                s.quick = None;
+                s.close_prompt = Some(view::to_wide("要保存吗？（S / N / Esc）"));
+            }
+        });
+        for (vk, ctrl, shift) in combos {
+            assert!(
+                key_ops(vk, ctrl, shift, false, false).is_empty(),
+                "关窗面板开着时 vk={vk} ctrl={ctrl} shift={shift} 必须被吞掉"
+            );
+        }
+
+        // 收尾：回到「什么都没有开」。
+        with_cell(|c| {
+            if let Some(s) = c.state.as_mut() {
+                s.close_prompt = None;
+            }
+        });
         drop(gate);
     }
 
