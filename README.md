@@ -209,7 +209,7 @@
 | 软换行 × 折叠（光标/命中） | 5 条新测试（2 visual + 2 app + 1 conformance）：可见段表 / 上下移动 / 点击命中 | ✅ |
 | 软换行 × 折叠（滚动/refollow） | 1 条新 scroll 测试 + 扩展 app / conformance：`ToPosition` / 滚轮步长 / 跟随落点 | ✅ |
 | 自绘 UI 像素验收 | **17 条新测试**：`CreateDIBSection` + `draw_frame`，覆盖标签栏 / 树 / 浮层 / 结果 / 大纲 / 预览 / 光标 / 状态栏 / **菜单栏与弹出层** / **工具栏三态与收缩** / **单文档标题单元不跳** / **拖动落点线** / 五主题；抓到并修复「行号槽 / 正文覆盖 chrome」的真 bug | ✅ |
-| 测试 | **1730 passed / 0 failed** | ✅ |
+| 测试 | **1740 passed / 0 failed** | ✅ |
 
 ### 已实现 vs 未实现
 

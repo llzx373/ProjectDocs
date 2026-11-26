@@ -6,6 +6,53 @@
 
 ## [未发布]
 
+> ### 修复（状态变了、画面跟不上）—— 失效区 / 最大化状态 / 尺寸变化
+>
+> **一句话结论**：三处「状态已经变了，屏幕上还是旧的」各修一处成因 ——
+> `WM_PAINT` 不再只信自己记的脏区域（与 `BeginPaint` 的真实失效矩形取并集）；
+> 最大化状态每帧以 `IsZoomed` 为准回写；尺寸变化后由主线程重算侧栏 / 预览 /
+> 浮层的「一屏几行」。另顺手修掉「保存失败后关窗面板要等下一次事件才出现」。
+>
+> **症状与成因**：
+>
+> 1. **最大化 / 拉伸后保留旧窗口内容**（旧标题行、旧状态栏、正文停在旧右缘），
+>    要等下一次整窗失效才「闪一下」恢复。成因：`WM_SIZE` 的 `InvalidateRect(None)`
+>    还没被 `WM_PAINT` 消费时，一条 hover 的同步重绘把 `pending` 改成窄带；
+>    `paint` 只画窄带，而 `EndPaint` 把整窗失效区标记为已处理 —— 少画的像素
+>    再也不会被要求重画。`AppState::last_painted` 的注释其实已经指出「失效矩形才
+>    是真正要画的」，但实现选错了那一侧。
+> 2. **最大化图标 / `WM_NCHITTEST` 的最大化判断落后一帧**：字段文档与注释都写着
+>    「缓存由 `paint` / `WM_SIZE` 刷新」，而 `paint` 从来没写过它。
+> 3. **最大化后侧栏底部一条空白、预览少几行、快速打开浮层停在旧宽度**：这些
+>    行数是主线程按 `client_size` 算的，`WM_SIZE` 只更新了 `page_rows` 与状态栏容量。
+> 4. **保存失败（为退出而保存）后，关窗面板要等下一次鼠标 / 按键才回来**：那条
+>    路径只写了 `pending`，没有发重绘。
+>
+> **改动**：
+>
+> 1. `DirtyRegion::for_paint_rect`：`pending ∪ ps.rcPaint 覆盖的带`；整窗失效直接
+>    退化成 `whole_window`。`WM_PAINT` 把 `ps.rcPaint` 传给 `paint`，`paint` 用
+>    **本帧**的 chrome 几何判带（与 `draw_frame` 同一份 `ChromeRects`）。删掉
+>    `AppState::last_painted`。
+> 2. `invalidate_with` 记账从「覆盖」改成「合并」：一个消息间隙里的两处状态变化
+>    不再互相抹掉脏位。
+> 3. `refresh_maximized`：一次 `IsZoomed` + 回写缓存，`paint` 每帧调；`WM_SIZE`
+>    复用同一次查询的返回值。
+> 4. `SIZE_PENDING`（原子）+ 消息泵末尾的 `refresh_after_resize`：只重算开着的
+>    面板，重算过才补一次整窗失效。标志的消费点在「本轮 `ScrollOp` 全部执行完」
+>    之后 —— `window_button_click` 的 `ShowWindow(SW_MAXIMIZE)` 会同步派发
+>    `WM_SIZE`，检查放前面会漏掉它。
+> 5. `then_maybe_quit` 的 `Stay` 分支补 `refresh_tabs` + 正文重绘。
+> 6. `paint` 里的 `dpi_scale` 收敛成一帧一次（几何、脏区、`draw_frame` 同一个值）。
+>
+> **验证**：`cargo test --workspace` **1740 passed / 0 failed**（本批 +11；
+> shell 911）。真窗口 200% DPI、同一文件在 `2000×1240` 与最大化之间来回：
+> 修复前侧栏三档都是 **9 行**（底部整块空白）；修复后 **24 → 44 → 24** 行
+> （[refresh-prefix-maximized.png](research/phase-6/data/shots/refresh-prefix-maximized.png) /
+> [refresh-fixed-maximized.png](research/phase-6/data/shots/refresh-fixed-maximized.png)）。
+> 完整审查（含「确认存在但刻意不改」的三条边界）见
+> [research/phase-6/RESULTS-refresh.md](research/phase-6/RESULTS-refresh.md)。
+
 > ### 阶段六批次 6 —— 缺省 modern + 收尾
 >
 > **一句话结论**：`--chrome=modern` 从本批起是缺省；`--chrome=classic`
