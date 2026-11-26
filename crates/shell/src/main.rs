@@ -28,6 +28,22 @@
 //! **`--json` 时退出码不变** —— JSON 是输出版式，不是另一套语义。脚本可以既读
 //! `exit_code` 字段又看进程退出码，两者永远一致（[`report::RunMetrics::exit_code`]）。
 
+// **阶段六批次 1c（问题 1）**：**GUI 子系统** —— 双击启动时不再有黑色命令行窗口。
+//
+// # 为什么这条必须是文件级属性
+//
+// PE 子系统的位是**链接器**写进 exe 头里的，Rust 只能通过 `windows_subsystem`
+// 这条 crate 级属性告诉链接器。放了它就等于说「本程序不是控制台程序」——
+// Windows 于是**不会**在创建进程时给它配 `conhost`，那个黑窗口从头到尾不存在
+// （隐藏 / `FreeConsole` 都拦不住，实测见 `console` 的模块文档）。
+//
+// # `not(test)` 不能少
+//
+// `cargo test` 会把这个 bin 编成**测试 harness**：一个 GUI 子系统的测试进程
+// 没有控制台，`cargo test` 的输出会全部丢掉、看起来像挂住了。
+// `cfg(test)` 只在 `--test` 编译时成立，正好把这条属性从测试构建里摘掉。
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -107,6 +123,13 @@ mod outline;
 // 与 `outline::is_fence`（不造第三套），并有两条对拍测试（大纲 / highlight）。
 // 它是**第六个**独立计数器（`preview::PREVIEW_READS`）的持有者。
 mod preview;
+// **阶段六批次 1c（问题 1）**：标准流怎么接上「谁启动了本进程」那条控制台。
+// 它同时回答两件事：双击启动时**没有**黑色命令行窗口（靠文件级 `windows_subsystem`），
+// 命令行启动时输出照常（`AttachConsole` + `CONOUT$`）。四种启动方式的实测表见模块文档。
+mod console;
+// **阶段六批次 1c（问题 1 的后半）**：去掉本 exe 的 `Zone.Identifier`（网络来源标记）——
+// 「打开文件 - 安全警告 / 发布者：未知发布者」就是它引起的。详见模块文档。
+mod motw;
 // **批次 2.2（PLAN §4 / FR-6.2）**：快速打开的**纯逻辑** —— 文件清单（按需构建、// 可取消、有进度）、模糊匹配打分、浮层的键盘状态机与几何。零 Win32 类型。
 // 它把唯一的 IO 出口收进 `Scanner`，于是「启动零目录读取」在**本模块**也有一个
 // 独立于 `filetree` 的计数器与断言（见模块文档的「铁律 2 的落点」）。
@@ -227,71 +250,6 @@ pub fn t3_ready(trace: &StartupTrace, painted: bool, editing: bool) -> bool {
         && editing
 }
 
-/// `stdout` 是否被重定向到文件/管道（即调用者是一个脚本）。
-///
-/// # 实测出来的四种情形（本机逐一验证过）
-///
-/// | 启动方式 | 句柄值 | `GetFileType` | 结论 |
-/// |---|---|---|---|
-/// | 资源管理器双击（无任何标准句柄） | **0xc (=12)** | **3**（假象！） | 交互式 |
-/// | 从 cmd / PowerShell 直接敲 | 真实控制台句柄 | 2 (CHAR) | 交互式 |
-/// | `editor > out.txt` | 真实文件句柄 | 1 (DISK) | 脚本式 |
-/// | `editor \| more` | 真实管道句柄 | 3 (PIPE) | 脚本式 |
-///
-/// # 为什么不能只看 `GetFileType`
-///
-/// 双击启动时进程**没有继承任何标准句柄**，Windows 的 `GetStdHandle(STD_OUTPUT_HANDLE)`
-/// 返回的是**伪值 12**（就是 `STD_OUTPUT_HANDLE` 这个常量本身，值为 -11 的绝对值相关
-/// 哨兵），而对它调 `GetFileType` **返回 3** —— 跟「真的接了一个管道」一模一样。
-/// 这就是「不是 2 就算重定向」那版把双击判成脚本、用户那边依然闪退的原因。
-///
-/// # 为什么也不能只用 `GetHandleInformation`
-///
-/// 实测：`GetHandleInformation(12)` **返回 True**（伪值 12 会被当作有效句柄
-/// 接受，flags=0）。所以「句柄有效」这条检查也挡不住它。
-///
-/// # 最终判据
-///
-/// ① `0` / `-1`（NULL / INVALID_HANDLE_VALUE）→ 无句柄 → 交互式；
-/// ② `12` 这个哨兵值 → 从未设置过标准输出 → 交互式；
-/// ③ 其余：`GetFileType` 为 DISK(1)/PIPE(3) → 脚本式，否则（控制台 CHAR=2）交互式。
-///
-/// 非 Windows 恒 `true`（没有窗口路径，行为退回「打印用法」）。
-#[cfg(windows)]
-fn is_stdout_redirected() -> bool {
-    use std::os::windows::io::AsRawHandle;
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetFileType(h: *mut core::ffi::c_void) -> u32;
-    }
-
-    let handle = std::io::stdout().as_raw_handle();
-    let raw = handle as isize;
-
-    // ① 没有句柄。
-    if raw == 0 || raw == -1 {
-        return false;
-    }
-    // ② 哨兵 12：`STD_OUTPUT_HANDLE` 常量本身。
-    //
-    // 它在「进程没有任何标准句柄」时由 `GetStdHandle` 原样返回（Windows 的
-    // 伪句柄约定），`GetFileType(12)` 会误报成 PIPE(3)。必须显式排除。
-    if raw == 12 {
-        return false;
-    }
-
-    // ③ 有效句柄才看类型：DISK(1) / PIPE(3) 才是脚本式重定向。
-    // SAFETY: 只查询类型，不解引用、不转移所有权。
-    let kind = unsafe { GetFileType(handle.cast()) };
-    matches!(kind, 1 | 3)
-}
-
-#[cfg(not(windows))]
-fn is_stdout_redirected() -> bool {
-    true
-}
-
 /// 为「无标题文档」造一个空的临时文件，返回其路径。
 ///
 /// # 为什么不用 `std::env::temp_dir()`
@@ -354,6 +312,33 @@ fn make_untitled_file() -> Result<String, std::io::Error> {
 fn main() -> ExitCode {
     // 必须是 main 的第一条语句：这之前的耗时属于加载器，本记录器测不到。
     let proc_start = Instant::now();
+
+    // **阶段六批次 1c（问题 1）**：把标准流接到「谁启动了本进程」那条控制台上。
+    //
+    // # 为什么它在 `trace.mark("main_enter")` 之前、在解析参数之前
+    //
+    // ① 之后每一条输出（包括**参数错误**那条 `eprintln!`）都要用这两个句柄；
+    // ② GUI 子系统下「双击启动」根本没有句柄，而 Rust 的 `println!` 写失败会 panic
+    //    （发行配置是 `panic = "abort"`，等于直接死）—— 必须先把它们接到 `NUL`。
+    //
+    // # 为什么先问「去向」再改
+    //
+    // `stdout_kind` 要读**改之前**的句柄才能分辨「重定向 / 管道 / 控制台 / 没有」。
+    // 改完再问就永远得到「NUL（字符设备）」—— 双击与脚本两种情形会混成一个。
+    //
+    // 成本：两条 `GetStdHandle` / `GetFileType` 级别的查询（各 ~1 µs），
+    // 双击路径再各加一次 `AttachConsole`（失败，~10 µs）。T1 预算 60 ms 里可以忽略。
+    let stdio = console::stdout_kind();
+    let stdio_plan = console::adopt_stdio(stdio);
+    // 诊断（`PDC_DEBUG_STDIO=1`）：模块文档那张「四种启动方式」的表就是靠这一行
+    // 在真机上逐条核对的 —— 纯粹读一个环境变量，双击路径上一次都不会打。
+    if std::env::var("PDC_DEBUG_STDIO").is_ok() {
+        eprintln!(
+            "debug_stdio: kind={} plan={:?}",
+            stdio.name(),
+            stdio_plan
+        );
+    }
 
     let mut trace = StartupTrace::new(proc_start);
     trace.mark("main_enter");
@@ -481,11 +466,15 @@ fn main() -> ExitCode {
             // │ 否则脚本会挂在一个永远不退出的窗口上。
             // └───────────────────────────────────────────────────────
             //
-            // 判据：stdout 没有被重定向 ⇒ 用户是双击/从资源管理器起的（此时
-            // stdout 指向一个「控制台伪句柄」，不是文件也不是管道）。
+            // 判据：stdout 没有被重定向 ⇒ 用户是双击/从资源管理器起的（那时
+            // `stdout` 既不是文件也不是管道，本模块会把它接给 `NUL`）。
             // 这个判据比「有没有控制台」更准确 —— 从命令行窗口里直接敲
             // `editor.exe` 也算交互式，那时同样应该开窗口。
-            let interactive = !is_stdout_redirected()
+            //
+            // **阶段六批次 1c**：判据的**取值**在 `main` 第一行就算好了
+            // （`console::stdout_kind`），因为那一步同时会改句柄 —— 改完再问就
+            // 分辨不出「双击」与「重定向」了（两者都成了 NUL / 文件）。
+            let interactive = !stdio.is_redirected()
                 && !parsed.json
                 && !parsed.startuptime
                 // `--readonly` 的空文档没有意义（没法保存），那就仍然报用法。
@@ -4724,5 +4713,6 @@ mod wrap_probe_tests {
         );
     }
 }
+
 
 

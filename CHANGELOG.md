@@ -6,6 +6,45 @@
 
 ## [未发布]
 
+> ### 阶段六批次 1c —— 三个用户可见缺陷：启动黑窗 / 最大化排版错位 / 标题栏拖不动
+>
+> **一句话结论**：三条都是真缺陷，根因全在**窗口层**（PE 子系统 / `WM_NCCALCSIZE` /
+> `WM_NCHITTEST`），不是配置问题。每条都有一份**真窗口取证**（截图 + 探针输出），
+> 整份取证与复跑方式见
+> [research/phase-6/RESULTS-batch-1c.md](research/phase-6/RESULTS-batch-1c.md)。
+>
+> 1. **启动时的黑色命令行窗口**。进程是控制台子系统（PE subsystem = 3），`conhost`
+>    在 `main` **之前**就建好了窗口 —— 实测「`ShowWindow(SW_HIDE)` / 每 12 ms 重藏 /
+>    `FreeConsole()`」三种做法分别还剩 **134 / 79 / 76 ms** 可见（`conhost` 在 ≈300 ms
+>    才显示它）。改成 **GUI 子系统**（`windows_subsystem = "windows"`，`not(test)`
+>    排除测试 harness），再用新模块 `console.rs` 在 `main` 第一行把标准流接回
+>    「谁启动了本进程」那条控制台：双击 → 接 `NUL`（没有窗口、`println!` 也不会 panic）、
+>    从 cmd/PowerShell 敲 → `AttachConsole` + `CONOUT$`、重定向/管道 → **原样保留**。
+>    实测：进程里**没有** `ConsoleWindowClass`；`cmd /c`、`> out.txt`、`| Out-String`
+>    三种捕获都照常。**代价如实记下**：PowerShell 的 `$x = & editor …` 捕获不到输出
+>    （它判 PE 子系统位决定要不要等子进程），`run.ps1` 的 T3 与大纲探针两处已改成管道形态。
+> 2. **最大化 / 拖窗口后排版错位**（只剩左上角一块内容、其余全黑）。`WM_NCCALCSIZE`
+>    里用 `GetWindowRect` 算最大化内缩，而**那一刻它还是旧窗口矩形** —— 实测
+>    `win=1600x1000 work=3840x2064 d=(-1120,-532)`，客户区被推到窗口之外
+>    （原点在窗口坐标 `(-1108,-520)`），截图里那块 2720×1531 与算式逐像素吻合。
+>    改成「客户区 = 工作区」，并加一条几何判据（提议矩形必须真的盖住工作区）+ `WM_SIZE`
+>    里的自愈（客户区比窗口大 / 未最大化时两者不等 → 补 `SWP_FRAMECHANGED`）。
+> 3. **标题栏拖不动窗口**（只有最左 8 px 能拖）。单文档时标签区铺满整条标题行，而
+>    `Hit::Tabs` 一律 `HTCLIENT`。实测探针：整条标题行只有 `x=10` 是 `HTCAPTION`。
+>    新增 `chrome::drags_window(hit, on_tab)`：真的指着标签才是控件，标签区的空白
+>    也是拖动区（同时保住双击最大化与 Aero Snap）。修完实测：普通状态拖动
+>    (80,40)→(340,220)，从最大化拖出 → 还原 + 移动 + 排版正常。
+> 4. **「打开文件 - 安全警告／发布者：未知发布者」**。那是文件的 `Zone.Identifier`
+>    数据流（网络来源标记）引起的，弹窗发生在**进程创建之前**。新模块 `motw.rs` 在
+>    首帧之后删掉自己那份流（第二次双击起不再弹；失败静默），发行打包侧补
+>    `Unblock-File`。**第一次仍会弹** —— 这一点写在 `RELEASE.txt` 与 README 里，
+>    彻底消除需要代码签名证书。
+>
+> **新增 15 条断言**（chrome 4 / app 2 / console 6 / motw 3，其中 motw 那条用真文件
+> 造 `Zone.Identifier` 流再删）；`cargo test --workspace` 0 failed（shell 837 passed）。
+> BREAKING（行为）：`editor.exe` 从控制台子系统变成 GUI 子系统；PowerShell 里
+> `$x = & editor …` 不再能捕获输出。
+
 > ### 交互缺陷修复 —— 拖选闪烁 / 选区偏移 / 滚轮
 >
 > **一句话结论**：拖选闪烁与选区偏移是**两条真 bug**，已修且各带造红验证；

@@ -820,6 +820,42 @@ $p.CloseMainWindow(); $p.WaitForExit(); $p.HasExited   # → True
 多光标、落盘模式等），由 `UNIMPLEMENTED_FEATURES` 常量渲染并与本 README 对拍。
 一份写着支持、跑起来却做不到的帮助比没有帮助更坏。
 
+### 双击启动 vs 命令行启动（阶段六批次 1c）
+
+`editor.exe` 是 **GUI 子系统**的 PE 文件（subsystem = 2）。资源管理器**双击**它不会
+再带出一个黑色命令行窗口 —— 那个窗口以前是「控制台子系统」的必然产物：系统在
+`main` 之前就给进程配好了 `conhost`，代码里藏不掉（`ShowWindow(SW_HIDE)` 与
+`FreeConsole()` 实测都还会闪 76–134 ms，见
+[`crates/shell/src/console.rs`](crates/shell/src/console.rs) 的模块文档）。
+
+命令行用法**照常**，靠启动时「借」父进程的控制台（`AttachConsole` + `CONOUT$`）：
+
+| 启动方式 | 输出去哪 | 备注 |
+|---|---|---|
+| 资源管理器双击 | 无（接到 `NUL`） | 没有控制台窗口；打印静默丢弃，不会 panic |
+| `cmd` / PowerShell 直接敲 | 父进程的控制台 | 启动时挂到父控制台 |
+| `editor > out.txt` | 文件 | **重定向优先**，不换成控制台 |
+| `editor \| more` | 管道 | 同上 |
+| PowerShell `$x = & editor …` | **空** | PowerShell 判「要不要等子进程」看的是 PE 子系统，对 GUI 程序**不等**；改用 `& editor … \| Out-String` 或 `cmd /c "editor …"` |
+
+> **为什么偏偏是 GUI 子系统**：控制台窗口的创建发生在进程启动**之前**，所以
+> 「藏起来」永远只能缩短闪烁、不能消除。唯一能做到「从来没有过这个窗口」的办法
+> 是不让系统去建它 —— 代价是标准流没了，由 `AttachConsole` 补回来。
+> 四种启动方式的实测表与取舍见 [research/phase-6/RESULTS-batch-1c.md](research/phase-6/RESULTS-batch-1c.md)。
+
+### 「打开文件 - 安全警告 / 发布者：未知发布者」
+
+那不是本程序的 UI，也不是 UAC，而是 Windows **附件管理器**对带 `Zone.Identifier`
+数据流（「来自 Internet」标记）的 exe 的提示 —— 它发生在进程被创建**之前**。
+本程序的处理与**如实的边界**：
+
+| 手段 | 管什么 | 落点 |
+|---|---|---|
+| 启动时（首帧之后）删掉自己那份 `Zone.Identifier` | 从别处拷来的 exe：**第二次**双击起不再弹 | [`crates/shell/src/motw.rs`](crates/shell/src/motw.rs) |
+| 打包时 `Unblock-File` | 本机产出的发行包**从不带**这个流 | `RELEASE.txt` |
+| **第一次仍会弹** | 那个对话框在进程创建前就弹了，程序抢不到前面 | — |
+| 彻底消除「未知发布者」 | 需要 Authenticode 代码签名证书（OV/EV），本仓库没有 | `RELEASE.txt` |
+
 ### 启动顺序（R2 起，**顺序本身是需求**）
 
 ```

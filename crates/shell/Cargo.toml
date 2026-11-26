@@ -46,5 +46,20 @@ windows = { version = "0.62", features = [
     # `ClientToScreen` 已在 `Win32_UI_WindowsAndMessaging` 里（上面已有），
     # 这里新增的只有 IMM 一族。只在合成串发生变化时调用，不在启动路径上。
     "Win32_UI_Input_Ime",
+    # **阶段六批次 1c（问题 1）**：双击启动时不建黑色命令行窗口，但命令行输出照常。
+    #
+    # `System_Console`：`AttachConsole`（借父进程的控制台）、`GetConsoleWindow`
+    # （判断「本进程是否已经挂着一个控制台」）、`GetStdHandle` / `SetStdHandle`
+    # （把标准流指到 `CONOUT$` 或 `NUL`）。
+    # `Storage_FileSystem`：`CreateFileW`（打开 `CONOUT$` / `NUL`）与 `GetFileType`
+    # （分辨「重定向 / 管道 / 控制台 / 没有句柄」）。
+    #
+    # 这两族只在 `main` 的第一行各走一次（~2 µs），不在任何热路径上。
+    "Win32_System_Console",
+    "Win32_Storage_FileSystem",
+    # `CreateFileW` 的第四个参数是 `*const SECURITY_ATTRIBUTES` —— 那一族类型
+    # 住在 `Win32_Security` 里，没有它 `CreateFileW` 会被「configured out」。
+    "Win32_Security",
 ] }
+
 

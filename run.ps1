@@ -334,7 +334,12 @@ if ($Verify) {
     if (-not (Test-Path $outlineExe)) {
         $verifyFailures.Add("找不到 $outlineExe")
     } else {
-        $out = & $outlineExe --outline-probe $md --runs 10 --json 2>&1
+        # **批次 1c**：`editor.exe` 现在是 **GUI 子系统**（双击不再有黑色命令行窗口）。
+        # PowerShell 判「要不要等子进程」看的是 PE 子系统位 —— 对 GUI 程序它**不等**，
+        # 直接 `$out = & $editorExe …` 会拿到空数组。加一个管道消费者
+        # （`Out-String -Stream`）就回到「等它跑完再收输出」的路径（实测）。
+        # 另一种写法是 `cmd /c`；见 `crates/shell/src/console.rs` 的模块文档。
+        $out = & $outlineExe --outline-probe $md --runs 10 --json 2>&1 | Out-String -Stream
         $code = $LASTEXITCODE
         if ($code -ne 0) {
             $verifyFailures.Add("outline 失败（退出码 $code）：4.1 读的字节数不得超过 outline::MAX_BYTES（1 MiB）")
@@ -372,7 +377,12 @@ if ($Verify) {
         # 真启动一次窗口并加载 1 GiB：本机约 1–2 秒。`2>&1` 因为有 stderr 混入，
         # 照 ③ 节的形状只挑以 `{` 开头的那一行（这里会输出两行：启动一行 + 退出时
         # 补上 `quit_after_first_message` 打点的一行；两行的 `t3_us` 相同，取第一行）。
-        $out = & $editorExe --json --startuptime --quit-after-first-message $s1g 2>&1
+        #
+        # **批次 1c**：末尾的 `| Out-String -Stream` **不是**装饰 —— `editor.exe` 是
+        # GUI 子系统，PowerShell 的 `&` 对它不等（会拿到空数组，T3 变成「没测到」）。
+        # 管道消费者让 PowerShell 等（实测：一个 1.5 s 的 GUI 探针，`&` 0.03 s 就返回，
+        # `| Out-String` 则等满 1.6 s 并收到输出）。
+        $out = & $editorExe --json --startuptime --quit-after-first-message $s1g 2>&1 | Out-String -Stream
         $t3JsonLine = @($out | Where-Object { "$_".TrimStart().StartsWith('{') }) | Select-Object -First 1
         $t3 = $null
         if (-not $t3JsonLine) {
