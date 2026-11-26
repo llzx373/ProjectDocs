@@ -8,13 +8,28 @@
 > 现状数字以 [phase-5/RESULTS-ui-pixels.md](../phase-5/RESULTS-ui-pixels.md) 与
 > [README](../../README.md) 为准。
 
-> **状态（2026-11-26 更新）：批次 −1 已交付，其余未开工。**
+> **状态（2026-11-26 更新）：批次 −1 与 0 已交付，其余未开工。**
 >
 > | 批次 | 状态 |
 > |---|---|
-> | **−1 文档与断言的既有分叉** | ✅ **已交付**（见下） |
-> | 0 探针与基线 | ❌ 未开工 |
+> | **−1 文档与断言的既有分叉** | ✅ **已交付** |
+> | **0 探针与基线** | ✅ **已交付** —— **配方定为候选 A，Plan B 不触发** |
 > | 1–6 | ❌ 未开工 |
+>
+> **批次 0 的结论**（完整实测见 [RESULTS-batch-0.md](RESULTS-batch-0.md)）：
+>
+> 候选 A 成立、候选 B 不成立。三条缺一不可的修正：
+>
+> ```text
+> WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX
+> + WM_NCCALCSIZE(wParam=TRUE) 返回 0
+> + ShowWindow 之后补 SetWindowPos(SWP_FRAMECHANGED)     ← 少了它客户区就是不对
+> + 最大化按 (窗口 - 工作区) / 2 现算内缩                 ← SM_CXSIZEFRAME 不可用
+> ```
+>
+> 实测：正常态客户区 **900×600 = 整窗**；最大化 **3840×2064 = 工作区**。
+> **阴影与 Aero Snap 探针测不到**（DWM 属性本机不支持、Snap 要真实拖动），
+> 由批次 1 的人眼验收负责，失败则触发 §7 的 Plan B。
 >
 > **批次 −1 交付了什么**（三项都是既有问题，不引入新行为）：
 >

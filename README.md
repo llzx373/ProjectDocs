@@ -546,6 +546,9 @@ R3 的实测（保留作对照）：8 MiB 首屏布局 128 µs、1 GiB 150 µs �
 | [research/phase-5/RESULTS-wrap-fold.md](research/phase-5/RESULTS-wrap-fold.md) | **阶段五批次 3 成果** — 软换行 × 折叠合成：`compose_visible_rows` 把折叠可见行按 `layout_line` 展开成可见段表；`caret_page_now` 上下移动、`hit_folded_wrap` 鼠标命中都读同一张表。含 2 条 visual 测试、2 条 app 测试、1 条 conformance 测试；滚动/跟随由批次 4 接续 |
 | [research/phase-5/RESULTS-scroll-fold.md](research/phase-5/RESULTS-scroll-fold.md) | **阶段五批次 4 成果** — 滚动 / refollow 合成：`ScrollRequest::ToPosition` + `translate_scroll_composed` 把滚轮/Page 步长按可见段表算；`composed_follow_target` 让 refollow 用同一张表决定顶行/顶段。含 1 条 scroll 测试、扩展 app/conformance 与「正文绘制仍连续」的如实边界 |
 | [research/phase-5/RESULTS-ui-pixels.md](research/phase-5/RESULTS-ui-pixels.md) | **阶段五批次 5 成果** — 自绘 UI 像素验收：`CreateDIBSection` + `draw_frame` 在内存 DIB 里真画一帧，读 BGRA 断言 10 组组件颜色/墨迹；抓到并修复「行号槽盖住标签栏 / 快速打开 / 全窗预览」的真 bug。含边界（合成帧、非 golden、非窗口合成） |
+| [research/phase-6/PLAN.md](research/phase-6/PLAN.md) | **阶段六需求与设计** — 窗口 chrome：自绘标题栏 + 标题行里的多标签页 + 菜单栏 + 工具栏。含 FR-8 / NFR-8、布局常量、命令表、焦点评级表、`ChromeRects` 唯一几何、窗口配方两候选、七个批次（−1 → 6，每批带造红方式）、Plan B |
+| [research/phase-6/RESULTS-batch-0.md](research/phase-6/RESULTS-batch-0.md) | **阶段六批次 0 成果** — 自绘标题栏探针：**候选 A 成立、候选 B 不成立**；三条缺一不可的修正（`WM_NCCREATE` 里取标记 / `SWP_FRAMECHANGED` / 最大化现算内缩），以及阴影与 Aero Snap **测不到**的如实记录 |
+| [research/phase-6/RESULTS-interaction.md](research/phase-6/RESULTS-interaction.md) | **交互缺陷修复实测** — 拖选闪烁 / 选区偏移两条真 bug 的造红数字（字宽 11 vs 8、行号槽 88 vs 100）、滚轮两种探针的正常取证、以及修复过程中自己引入又修掉的自我死锁 |
 | [SPEC.md](SPEC.md) | **需求与设计说明书** — 需求、架构、数据模型、性能设计、实施计划（§11 / §13 已按阶段二–五实测修订，修订处标了「修订」） |
 | [CHANGELOG.md](CHANGELOG.md) | **变更记录** — R0–R9 / P0–P9 与阶段四、阶段五各批的完整变更，含「现在能干什么 / 不能干什么」一览 |
 | [GUI-DEV-MODE.md](research/gui-mode/GUI-DEV-MODE.md) | **GUI 开发模式调查报告** — 选型结论、本机启动实测、待验项、开工建议 |
