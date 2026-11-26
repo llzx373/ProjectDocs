@@ -110,6 +110,10 @@ ProjectDocs editor {VERSION} — 启动极快、打开时间与文件大小无�
       --no-index         不建行索引（状态栏不显示行数；给「只想看文字」用）
       --tier <档位>      手动指定降级档位：full | viewport | structural | plain
                          （SPEC §8.2：用户可手动切换，状态栏显示当前档位）
+      --chrome <模式>    窗口 chrome：modern（缺省）| classic
+                         modern = 自绘标题栏 / 标题行里的标签 / 菜单栏 / 工具栏；
+                         classic = 系统标题栏 + 正文区顶部的标签栏（旧外观）。
+                         也可用 PDC_CHROME 环境变量给同一个值。
       --wrap             启用自动换行（列宽 = 窗口正文列数；Alt+Z 运行时开关）
       --wrap-columns <N> 指定换行列宽（隐含 --wrap；与 --wrap-probe 共用）
       --diff <a> <b>     输出 a → b 的行级统一 diff，不开窗口

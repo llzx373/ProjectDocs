@@ -6,6 +6,27 @@
 
 ## [未发布]
 
+> ### 阶段六批次 6 —— 缺省 modern + 收尾
+>
+> **一句话结论**：`--chrome=modern` 从本批起是缺省；`--chrome=classic`
+> 仍是阶段六之前的旧外观。`run.ps1 -Verify` 全绿（零警告 / 1730 tests /
+> 10 项基准）。
+>
+> **改动**：
+>
+> 1. `ChromeMode::DEFAULT` 与 `#[default]` 都翻成 `Modern`；单测同时断言
+>    `DEFAULT` 与 `Default::default()`。
+> 2. `--help` 新增 `--chrome <模式>`，写明 modern（缺省）/ classic / `PDC_CHROME`。
+> 3. README 的「自绘窗口 chrome」「多文档 + 标签栏」「菜单栏」「工具栏」四处
+>    同步缺省值与 classic 回退；SPEC §2.8 状态改为批次 −1…6 全部交付。
+> 4. 批次 0 的临时窗口探针名称从代码与 PLAN 移除（grep 无匹配）。
+>
+> **复测**：`run.ps1 -Verify` T3 76,668 µs（预算 120,000）；`--chrome-probe`
+> 1024×640 / 1440×900 / classic 三组 `ok=true`；T1 eager 的 modern 与 classic
+> 分布重叠（p50 60.1–70.6 ms，受本轮机器负载影响），lazy 模式的预热失败对
+> 两种 chrome 完全相同、是既有基准模式问题。完整数字见
+> [research/phase-6/RESULTS-chrome.md](research/phase-6/RESULTS-chrome.md)。
+
 > ### 阶段六批次 5 —— 标签拖拽排序（FR-8.12）
 >
 > **一句话结论**：`--chrome=modern` 的标签现在可以拖动排序；超过 4 逻辑像素

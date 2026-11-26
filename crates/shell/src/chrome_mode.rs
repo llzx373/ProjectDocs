@@ -16,8 +16,8 @@
 //! 缺省值
 //! ```
 //!
-//! **缺省值在批次 1–5 是 `classic`，批次 6 才翻成 `modern`**（PLAN §5 的收尾项）。
-//! 这样前五批任何一批出问题，用户/CI 看到的行为都不变。
+//! **缺省值从批次 6 起是 `modern`**（前五批是 `classic`，保证每批可回滚；
+//! 翻转的唯一落点是 [`ChromeMode::DEFAULT`]）。
 //!
 //! # 为什么是 `Copy` 的枚举而不是 `bool`
 //!
@@ -27,10 +27,10 @@
 /// 窗口 chrome 的模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ChromeMode {
-    /// 系统标题栏 + 标签栏在正文区顶部（**今天的行为**，一行不改）。
-    #[default]
+    /// 系统标题栏 + 标签栏在正文区顶部（**阶段六之前的模式**）。
     Classic,
     /// 自绘标题栏 + 标签在标题行里 + 菜单栏 + 工具栏。
+    #[default]
     Modern,
 }
 
@@ -57,9 +57,9 @@ impl ChromeMode {
 
     /// `--chrome` 的缺省值。
     ///
-    /// **批次 1–5 是 `classic`**（新路径先以 opt-in 形态存在）；批次 6 翻成 `modern`。
-    /// 这个常量是那一行翻转**唯一的落点**（见 PLAN §5 批次 6）。
-    pub const DEFAULT: Self = Self::Classic;
+    /// **批次 6 起缺省是 `modern`**（前五批 opt-in 以保证可回滚）。
+    /// 这个常量是缺省值**唯一的落点**（见 PLAN §5 批次 6）。
+    pub const DEFAULT: Self = Self::Modern;
 
     /// 从环境变量解析（`PDC_CHROME`）。
     ///
@@ -119,9 +119,9 @@ mod tests {
     }
 
     #[test]
-    fn the_default_is_classic_until_batch_six() {
-        // PLAN §5 批次 6 会把这一行翻成 Modern。它是**唯一的落点**。
-        assert_eq!(ChromeMode::DEFAULT, ChromeMode::Classic);
+    fn the_default_is_modern_after_batch_six() {
+        assert_eq!(ChromeMode::DEFAULT, ChromeMode::Modern);
+        assert_eq!(ChromeMode::default(), ChromeMode::Modern);
     }
 
     #[test]
