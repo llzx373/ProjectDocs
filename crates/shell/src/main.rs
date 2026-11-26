@@ -45,6 +45,15 @@ mod visual;
 // （**按需**读一个文件的前 N 字节），于是「启动没读任何文件内容」是一条能红的断言
 // （`chain::FILE_READS` 计数器，与 2.1/2.2 的两个计数器各算各的）。
 mod chain;
+// **阶段六批次 1（FR-8.1 / 8.2 / 8.11）**：窗口 chrome 的**唯一几何**。
+// 标题行 / 菜单栏 / 工具栏 / 正文 / 状态栏的矩形只在这里算一次，绘制、命中、
+// `InvalidateRect`、IME 贴位、`page_rows` 五处都读同一个值。
+// **零 Win32**：输入是几个数字，输出是矩形与命中枚举 —— 于是全部可单测。
+mod chrome;
+// **阶段六批次 1（FR-8.10）**：`--chrome=modern|classic` 与 `PDC_CHROME` 的解析。
+// 与 `chrome` 分开是因为两者被不同的东西依赖：几何被绘制/命中依赖，
+// 模式被建窗与 `AppState` 依赖。
+mod chrome_mode;
 mod clipboard;
 mod close;
 mod cli;

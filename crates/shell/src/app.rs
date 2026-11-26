@@ -910,6 +910,32 @@ struct AppState {
     /// `tabs_last_layout` 画的。用「将要画」的那份去命中，就会出现「点到了
     /// 一个还没画出来的位置」。
     tabs_last_layout: crate::tabbar::TabLayout,
+    /// **阶段六批次 1（FR-8.11）**：这一帧的 chrome 几何（标题行 / 菜单栏 / 工具栏 /
+    /// 正文 / 状态栏的矩形）。
+    ///
+    /// # 它是**唯一几何**
+    ///
+    /// 绘制、命中、`InvalidateRect`、IME 贴位、`page_rows` 五处都读这一份 ——
+    /// 见 `crate::chrome` 的模块文档。与 `tabs_last_layout` 的「上一帧真的画出去」
+    /// 不同：chrome 的几何**每帧在 `paint` 里重算并写回**，且它只依赖客户区尺寸 +
+    /// DPI + 三个开关，所以「将要画」与「真的画出去」在正常路径上恒等。
+    /// 窗口刚被拖宽的那一刻可能差一帧，而 chrome 的命中（标题行空白 / 窗口控件）
+    /// 差一帧的后果只是「按旧位置判了 1 px」，远轻于标签栏那种「切到别的文件」。
+    chrome: crate::chrome::ChromeRects,
+    /// **阶段六批次 1**：这一帧的 chrome 模式（`classic` / `modern`）。
+    ///
+    /// 它在 `WindowRun` 里定下（启动时由 `--chrome` / `PDC_CHROME` 决定），
+    /// 但窗口过程与 `paint` 都拿不到 `WindowRun` —— 所以镜像一份在这里。
+    /// 与 `AppState::theme` 同一条理由（那是「窗口过程需要而 `WindowRun` 给不了」的
+    /// 第二份）。
+    chrome_mode: crate::chrome_mode::ChromeMode,
+    /// **阶段六批次 1**：`WM_NCHITTEST` 要用的「三控件是否可点」等判断所需的
+    /// **最大化状态**（`IsZoomed` 每帧一次，缓存在这里）。
+    ///
+    /// 为什么缓存：`WM_NCHITTEST` 是**鼠标每动一个像素**就会来的消息，
+    /// 而 `IsZoomed` 是一次系统调用。缓存之后那里只读一个 `bool`。
+    /// 刷新点：`WM_SIZE` 与 `WM_PAINT`（两个都会在「最大化/还原」之后必然发生）。
+    window_maximized: bool,
     /// **批次 2.1（PLAN §4 / FR-6.1）**：文件树侧边栏要画的东西（`None` = 不画）。
     ///
     /// # 它是 `WindowRun::tree` 的**绘制镜像**
@@ -1187,6 +1213,15 @@ impl AppState {
             status_parts: parts,
             pending: DirtyRegion::whole(),
             last_painted: DirtyRegion::none(),
+            // **阶段六批次 1**：chrome 的三项初值。
+            //
+            // `chrome` 用 `default()`（全零矩形）—— 它在第一帧 `paint` 里被真实几何
+            // 覆盖；在那之前任何命中都不会发生（窗口还没画过，也就没有点击）。
+            // `chrome_mode` 取解析链的缺省（`DEFAULT`），启动时 `run_window` 会用
+            // 命令行/环境变量给的那个再写一次。
+            chrome: crate::chrome::ChromeRects::default(),
+            chrome_mode: crate::chrome_mode::ChromeMode::DEFAULT,
+            window_maximized: false,
             prompt: None,
             page_rows: 1,
             columns: LAYOUT_MAX_COLUMNS,

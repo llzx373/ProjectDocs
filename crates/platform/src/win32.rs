@@ -31,9 +31,10 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer,
     LoadCursorW, PostQuitMessage, RegisterClassW, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, TranslateMessage, GWLP_WNDPROC, IDC_ARROW, MSG, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_SHOW, SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WM_QUIT,
-    WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    ShowWindow, TranslateMessage, GWLP_WNDPROC, IDC_ARROW, MSG, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_SHOW, SW_SHOWNOACTIVATE,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_QUIT, WNDCLASSW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 
 /// Win32 调用失败。
@@ -329,6 +330,59 @@ impl MessageLoop {
     }
 }
 
+/// 窗口的「外观配方」（阶段六批次 0 探针选定的那一套）。
+///
+/// # 为什么这是一个枚举而不是三个布尔
+///
+/// 两种形态的**样式位**是互斥的整组（`classic` 用 `WS_OVERLAPPEDWINDOW`；
+/// `modern` 去掉 `WS_CAPTION` 并换成 `WS_POPUP | WS_THICKFRAME | …`）。
+/// 用一个枚举，编译器会逼着每个 `match` 回答「这个形态怎么办」——
+/// 与 `tabbar::TopChannel` 那张表同一条纪律。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowStyle {
+    /// 系统标题栏（今天的行为，`--chrome=classic`）。
+    Classic,
+    /// 自绘标题栏（`--chrome=modern`）。**配方见 `chrome` 模块与阶段六批次 0 成果**。
+    Modern,
+}
+
+impl WindowStyle {
+    /// 这个形态下 `CreateWindowExW` 用的样式位。
+    ///
+    /// # `modern` 为什么是这一组（阶段六批次 0 逐位实测）
+    ///
+    /// | 位 | 为什么要在 |
+    /// |---|---|
+    /// | `WS_POPUP` | 去掉系统 caption 的前提（`WS_CAPTION = WS_BORDER\|WS_DLGFRAME`） |
+    /// | `WS_THICKFRAME` | 保留**可缩放边框**与 DWM 阴影 —— 去掉它窗口会变成无边框硬直角且没有阴影 |
+    /// | `WS_SYSMENU` | `Alt+Space` 系统菜单、任务栏右键菜单需要它 |
+    /// | `WS_MINIMIZEBOX` / `WS_MAXIMIZEBOX` | 任务栏缩略图与 Aero Snap 的判据 |
+    ///
+    /// 刻意**不加** `WS_CAPTION`：加了系统就会画自己的标题栏。
+    pub fn style_bits(self) -> u32 {
+        match self {
+            WindowStyle::Classic => WS_OVERLAPPEDWINDOW.0,
+            WindowStyle::Modern => {
+                WS_POPUP.0 | WS_THICKFRAME.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0
+            }
+        }
+    }
+
+    /// 显示之后要不要补一次 `SetWindowPos(SWP_FRAMECHANGED)`。
+    ///
+    /// # 这是阶段六批次 0 抓到的最重要一条
+    ///
+    /// `WM_NCCALCSIZE` 已经正确返回 0（客户区 = 整窗），但 `ShowWindow` 之后系统
+    /// **又**按 `WS_THICKFRAME` 重算了一次 NC 区，把客户区覆盖回「整窗 − 边框」。
+    /// 现象是 900×600 的窗口只有 876×576 的客户区 —— 而配方看起来完全正确。
+    ///
+    /// 补一次 `SWP_FRAMECHANGED` 强制系统再问一次 `WM_NCCALCSIZE`，这一次我们的
+    /// 分支赢。实测补上之后客户区就是 900×600。
+    pub fn needs_frame_recalc(self) -> bool {
+        matches!(self, WindowStyle::Modern)
+    }
+}
+
 /// 创建一个**尚未显示**的顶层窗口。
 ///
 /// # 位置与尺寸（三条都来自实测，不是审美）
@@ -347,6 +401,15 @@ impl MessageLoop {
 ///    (80, 80) + 1280×800 在任何 ≥ 1360×880 的桌面上都完整可见，更小的屏幕上系统会
 ///    自动裁剪到可见工作区内。
 pub fn create_main_window(class: &WindowClass, title: &str) -> Result<HWND, Win32Error> {
+    create_window_with_style(class, title, WindowStyle::Classic)
+}
+
+/// [`create_main_window`] 的完整版：显式指定外观配方。
+pub fn create_window_with_style(
+    class: &WindowClass,
+    title: &str,
+    style: WindowStyle,
+) -> Result<HWND, Win32Error> {
     let title = HSTRING::from(title);
     // SAFETY: 类名与标题都是本函数持有的有效缓冲区；无父窗口、无菜单。
     //
@@ -367,7 +430,7 @@ pub fn create_main_window(class: &WindowClass, title: &str) -> Result<HWND, Win3
             WINDOW_EX_STYLE::default(),
             windows::core::PCWSTR(class.name.as_ptr()),
             &title,
-            WS_OVERLAPPEDWINDOW,
+            WINDOW_STYLE(style.style_bits()),
             WINDOW_X,
             WINDOW_Y,
             DEFAULT_WIDTH,
@@ -382,6 +445,29 @@ pub fn create_main_window(class: &WindowClass, title: &str) -> Result<HWND, Win3
         Ok(h) if !h.is_invalid() => Ok(h),
         _ => Err(last_error("CreateWindowExW")),
     }
+}
+
+/// **阶段六批次 1**：`ShowWindow` 之后补一次 `SWP_FRAMECHANGED`（`modern` 专用）。
+///
+/// 见 [`WindowStyle::needs_frame_recalc`] 的文档 —— 少了这一步，自绘标题栏的客户区
+/// 会被系统按 `WS_THICKFRAME` 重算回「整窗 − 边框」。
+///
+/// 必须在 `ShowWindow` **之后**调用：显示之前 `SWP_FRAMECHANGED` 的请求会被
+/// `ShowWindow` 自己那次重算覆盖掉。
+pub fn recalc_frame(hwnd: HWND) -> bool {
+    // SAFETY: hwnd 由调用方保证有效；四个 NO* 标志保证不改位置 / 尺寸 / z 序。
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    }
+    .is_ok()
 }
 
 /// 默认窗口宽（**物理像素**）。
