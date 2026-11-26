@@ -58,6 +58,42 @@ fn has_colour(canvas: &super::pixel_tests::Canvas, rect: Rect, colour: u32) -> b
     })
 }
 
+/// **阶段六批次 2（FR-8.3a.2 / 8.3a.3）**：单文档标题单元与多文档第一个标签同左缘，
+/// 关闭格也同 x。
+#[test]
+fn single_title_unit_does_not_jump_when_a_second_tab_opens() {
+    let theme = Theme::ALL[0];
+    let status = to_wide("ok");
+    let rows = vec![row("hello")];
+    let one = band(640, 400, 1);
+    let two = band(640, 400, 2);
+    let (canvas_one, _) = render(&blank_with_chrome(&theme, &status, &rows, &one), 640, 400);
+    let (canvas_two, _) = render(&blank_with_chrome(&theme, &status, &rows, &two), 640, 400);
+    let first_x = |canvas: &super::pixel_tests::Canvas| {
+        (one.rects.tabs.left..one.rects.tabs.right)
+            .find(|x| {
+                (one.rects.tabs.top..one.rects.tabs.bottom)
+                    .any(|y| canvas.at(*x, y) == rgb(theme.ui.tab_active_fg))
+            })
+            .expect("标题文字必须有墨迹")
+    };
+    let x1 = first_x(&canvas_one);
+    let x2 = first_x(&canvas_two);
+    assert!(
+        (x1 - x2).abs() <= 1,
+        "1 → 2 个文档时标题左缘不能跳：{x1} vs {x2}"
+    );
+    let close1 = crate::tabbar::single_close_rect(&one.rects.tabs, 1.0);
+    let two_layout = crate::tabbar::layout_in_active(
+        &one.rects.tabs,
+        &[String::new(), String::new()],
+        1.0,
+        Some(0),
+    );
+    assert_eq!(close1.left, two_layout.close[0].left);
+    assert_eq!(close1.right, two_layout.close[0].right);
+}
+
 /// 造一个 `modern` 的 `ChromeBand`（单文档：活动标题单元）。
 fn band(w: i32, h: i32, titles: usize) -> crate::view::ChromeBand {
     let rects = crate::chrome::layout(w, h, 1.0, ChromeRows::TITLE_ONLY, false, 34);
@@ -69,6 +105,7 @@ fn band(w: i32, h: i32, titles: usize) -> crate::view::ChromeBand {
                 titles: (0..titles).map(|i| to_wide(&format!("{i}.md"))).collect(),
                 active: Some(0),
                 dirty: vec![false; titles],
+                hover: None,
             }),
             None,
         )
@@ -260,6 +297,7 @@ fn chrome_multiple_tabs_paint_slots_with_active_and_inactive_backgrounds() {
         titles: vec![to_wide("a.md"), to_wide("b.md"), to_wide("c.md")],
         active: Some(1),
         dirty: vec![false, true, false],
+        hover: None,
     });
     let frame = blank_with_chrome(&theme, &status, &rows, &b);
     let (canvas, stats) = render(&frame, 640, 400);

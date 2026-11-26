@@ -113,6 +113,11 @@ pub const MAX_TAB_WIDTH: i32 = 220;
 /// 它同时是**命中测试的「间隙」归属**：落在间隙里的点击算什么，见 [`Hit::Gap`]。
 pub const TAB_GAP: i32 = 2;
 
+/// **阶段六批次 2（FR-8.3.5）**：右侧关闭格的宽度（逻辑像素）。
+///
+/// 它是**固定格**：显示与不显示都不改变标签宽度，只影响文件名右缘。
+pub const TAB_CLOSE_W: i32 = 16;
+
 /// 标签栏左边距（第一个标签距客户区左缘）。
 pub const TAB_MARGIN: i32 = 6;
 
@@ -168,6 +173,11 @@ impl TabRect {
 pub struct TabLayout {
     /// 每个标签占的矩形（长度 = 标签数，顺序 = `Documents::buffers` 的顺序）。
     pub slots: Vec<TabRect>,
+    /// **阶段六批次 2（FR-8.3.5）**：每个槽位右侧的关闭格（与 `slots` 一一对应）。
+    ///
+    /// 关闭格**总是**占这 16 px（固定格）；画不画 `×` 由活动 / hover 决定。
+    /// 命中测试只在「这一格真的画着」时才把它当成关闭，见 [`hit_test_with`]。
+    pub close: Vec<TabRect>,
     /// 整条标签栏的矩形（`None` = 这一帧不画标签栏）。
     ///
     /// 它比所有 `slots` 宽（从 0 到客户区右缘）：标签栏的**底色**要铺满整条，
@@ -242,6 +252,10 @@ impl TabLayout {
 pub enum Hit {
     /// 点在第 `index` 个标签上 —— 切过去。
     Tab(usize),
+    /// **阶段六批次 2**：点在第 `index` 个标签的关闭格上 —— 关这个标签。
+    ///
+    /// 只有活动标签或 hover 的标签才会返回它（关闭格在其它时刻不画）。
+    Close(usize),
     /// 点在标签栏里、但没落在任何标签上（间隙 / 右侧空带 / 上下留白）——
     /// **吞掉**这次点击，不动光标。
     Gap,
@@ -391,6 +405,12 @@ pub fn layout_in_active(
     if titles.is_empty() || region.is_empty() {
         return TabLayout::default();
     }
+    // FR-8.3.1 / 8.3a.1：单文档**不分配槽位**，标题行由 `draw_single_title_unit`
+    // 画成「活动标题单元」。生产路径也按 `titles.len() >= 2` 分支，这里再守一次
+    // 是为了让 `layout_in` 自己的契约与需求一致（单测直接调它）。
+    if titles.len() == 1 {
+        return TabLayout::default();
+    }
     let gap = scale_px(TAB_GAP, scale).max(0);
     let n = titles.len();
     let total_w = region.width();
@@ -435,8 +455,19 @@ pub fn layout_in_active(
         });
         x += each + gap;
     }
+    let close_w = scale_px(TAB_CLOSE_W, scale).max(1);
+    let close = slots
+        .iter()
+        .map(|s| TabRect {
+            left: (s.right - close_w).max(s.left),
+            top: s.top,
+            right: s.right,
+            bottom: s.bottom,
+        })
+        .collect();
     TabLayout {
         slots,
+        close,
         // **标签区整块当底带**：`draw_tab_strip` 靠 `bar` 定位「文字那一行」的
         // 上下缘，且 `bar` 为 `None` 时它会**直接 return**（不画任何东西）。
         // 标题行里的这块区域正是「底色铺满、文字垂直居中」那个矩形 ——
@@ -459,6 +490,29 @@ pub fn layout_in_active(
 #[allow(dead_code)]
 pub fn layout_in(region: &crate::chrome::Rect, titles: &[String], scale: f32) -> TabLayout {
     layout_in_active(region, titles, scale, None)
+}
+
+/// **阶段六批次 2（FR-8.3a.3）**：单文档「活动标题单元」的关闭格。
+///
+/// 单元宽度取「如果有两个标签，第一个槽位会有多宽」—— 于是 `1 → 2` 时
+/// 关闭格**不动**（8.3a.7 的同一类许诺），不会从靠左跳到右边。
+pub fn single_close_rect(region: &crate::chrome::Rect, scale: f32) -> TabRect {
+    if region.is_empty() {
+        return TabRect::default();
+    }
+    let gap = scale_px(TAB_GAP, scale).max(0);
+    let min_w = scale_px(MIN_TAB_WIDTH, scale).max(1);
+    let max_w = scale_px(MAX_TAB_WIDTH, scale).max(min_w);
+    let unit_w = ((region.width() - gap) / 2)
+        .clamp(min_w, max_w)
+        .min(region.width());
+    let close_w = scale_px(TAB_CLOSE_W, scale).max(1);
+    TabRect {
+        left: (region.left + unit_w - close_w).max(region.left),
+        top: region.top,
+        right: (region.left + unit_w).min(region.right),
+        bottom: region.bottom,
+    }
 }
 
 /// 算一帧的标签栏布局（**classic** 路径：标签在正文区顶部）。
@@ -519,6 +573,7 @@ pub fn layout(
         // 于是「标签栏在，但没有可点的标签」—— 比整条消失更诚实。
         return TabLayout {
             slots: Vec::new(),
+            close: Vec::new(),
             bar: Some(TabRect {
                 left: 0,
                 top: 0,
@@ -550,6 +605,8 @@ pub fn layout(
     }
     TabLayout {
         slots,
+        // classic 路径不画关闭格（本批次只改 modern 标题行）。
+        close: Vec::new(),
         bar: Some(TabRect {
             left: 0,
             top: 0,
@@ -580,11 +637,35 @@ pub fn layout(
 /// 落在 `y < 0`（窗口上缘之外）或 `y >= bar.bottom` 一律是 `None`：
 /// 标签栏只占顶部那一条，它**不向下延伸**。
 pub fn hit_test(layout: &TabLayout, x: i32, y: i32) -> Hit {
+    hit_test_with(layout, x, y, None, None)
+}
+
+/// **阶段六批次 2**：带「关闭格是否画着」的命中。
+///
+/// `active` / `hover` 是标签下标；关闭格只在 `i == active || i == hover` 时可见
+/// （FR-8.3.5）。可见性与绘制共用这一条判据 —— 用户不会点到看不见的关闭格。
+pub fn hit_test_with(
+    layout: &TabLayout,
+    x: i32,
+    y: i32,
+    active: Option<usize>,
+    hover: Option<usize>,
+) -> Hit {
     let Some(bar) = layout.bar else {
         return Hit::None;
     };
     if y < bar.top || y >= bar.bottom {
         return Hit::None;
+    }
+    // 先问关闭格：它压在标签右缘，属于「标签内部」的一个更小的热区。
+    if let Some(i) = layout
+        .close
+        .iter()
+        .enumerate()
+        .find(|(i, r)| (Some(*i) == active || Some(*i) == hover) && r.contains(x, y))
+        .map(|(i, _)| i)
+    {
+        return Hit::Close(i);
     }
     match layout.tab_at(x, y) {
         Some(i) => Hit::Tab(i),
@@ -619,6 +700,88 @@ mod tests {
     // ══════════════════════════════════════════════════════════════════
     // 布局：宽度分配
     // ══════════════════════════════════════════════════════════════════
+
+    #[test]
+    fn modern_layout_has_no_slot_for_a_single_document_but_has_a_close_cell() {
+        let region = crate::chrome::Rect {
+            left: 8,
+            top: 0,
+            right: 408,
+            bottom: 30,
+        };
+        let l = layout_in_active(&region, &titles(1), 1.0, Some(0));
+        assert!(l.slots.is_empty(), "单文档不分配槽位（FR-8.3.1）");
+        assert!(l.bar.is_none());
+        let single = single_close_rect(&region, 1.0);
+        // 单文档的关闭格与「两个标签时第一个槽位」的关闭格同 x（FR-8.3a.3）。
+        let two = layout_in_active(&region, &titles(2), 1.0, Some(0));
+        assert_eq!(single.left, two.close[0].left);
+        assert_eq!(single.right, two.close[0].right);
+    }
+
+    #[test]
+    fn close_cells_are_only_hit_for_active_or_hovered_tabs() {
+        let region = crate::chrome::Rect {
+            left: 8,
+            top: 0,
+            right: 608,
+            bottom: 30,
+        };
+        let l = layout_in_active(&region, &titles(3), 1.0, Some(0));
+        let c = l.close[1];
+        assert_eq!(
+            hit_test_with(&l, c.left + 1, c.top + 1, Some(0), None),
+            Hit::Tab(1),
+            "非活动、非 hover 的关闭格不画，点击属于标签"
+        );
+        assert_eq!(
+            hit_test_with(&l, c.left + 1, c.top + 1, Some(0), Some(1)),
+            Hit::Close(1),
+            "hover 后关闭格可点"
+        );
+        assert_eq!(
+            hit_test_with(&l, c.left + 1, c.top + 1, Some(1), None),
+            Hit::Close(1),
+            "活动标签的关闭格始终可点"
+        );
+    }
+
+    #[test]
+    fn every_close_cell_is_right_aligned_inside_its_slot() {
+        let region = crate::chrome::Rect {
+            left: 8,
+            top: 0,
+            right: 1008,
+            bottom: 30,
+        };
+        let l = layout_in_active(&region, &titles(4), 2.0, Some(2));
+        for (slot, close) in l.slots.iter().zip(&l.close) {
+            assert_eq!(close.right, slot.right);
+            assert_eq!(close.left, slot.right - TAB_CLOSE_W * 2);
+            assert!(close.left >= slot.left);
+        }
+    }
+
+    #[test]
+    fn the_active_tab_is_always_inside_the_scrolled_window() {
+        for width in [400, 640, 900] {
+            for active in [0, 7, 19] {
+                let region = crate::chrome::Rect {
+                    left: 8,
+                    top: 0,
+                    right: width,
+                    bottom: 30,
+                };
+                let l = layout_in_active(&region, &titles(20), 1.0, Some(active));
+                assert!(
+                    active >= l.first && active < l.first + l.slots.len(),
+                    "宽度 {width}、活动 {active}：first={} slots={}",
+                    l.first,
+                    l.slots.len()
+                );
+            }
+        }
+    }
 
     #[test]
     fn three_tabs_get_equal_width_and_never_overlap() {

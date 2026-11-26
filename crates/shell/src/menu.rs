@@ -98,6 +98,13 @@ pub struct MenuState {
     pub hover_bar: Option<usize>,
     /// 鼠标指着的弹出层行（行下标）。
     pub hover_row: Option<usize>,
+    /// **阶段六批次 2**：标签右键 / 溢出列表的锚点矩形（`None` = 普通菜单）。
+    pub tab_anchor: Option<Rect>,
+    /// **阶段六批次 2**：标签右键菜单作用的标签下标。
+    pub tab_target: Option<usize>,
+    /// **阶段六批次 2**：溢出列表从第几个标签开始显示（窗口太矮时只显示末尾
+    /// 一段，保证活动标签可见）。
+    pub tab_list_start: usize,
 }
 
 impl MenuState {
@@ -108,6 +115,9 @@ impl MenuState {
         self.highlighted = 0;
         self.freeze = Some(ctx);
         self.hover_row = None;
+        self.tab_anchor = None;
+        self.tab_target = None;
+        self.tab_list_start = 0;
     }
 
     /// `Document → Popup(i)`：冻结上下文、高亮第一个可用项。
@@ -118,6 +128,29 @@ impl MenuState {
         self.highlighted = first_enabled(&rows, 0, 1).unwrap_or(0);
         self.freeze = Some(ctx);
         self.hover_row = None;
+        self.tab_anchor = None;
+        self.tab_target = None;
+        self.tab_list_start = 0;
+    }
+
+    /// **阶段六批次 2**：打开标签右键菜单 / 溢出列表（行是动态的）。
+    pub fn open_tab_popup(
+        &mut self,
+        menu: usize,
+        rows: &[PopupRow],
+        anchor: Rect,
+        target: Option<usize>,
+        ctx: CommandContext,
+        list_start: usize,
+    ) {
+        self.focus = Focus::Popup(menu);
+        self.bar_selected = 0;
+        self.highlighted = first_enabled(rows, 0, 1).unwrap_or(0);
+        self.freeze = Some(ctx);
+        self.hover_row = None;
+        self.tab_anchor = Some(anchor);
+        self.tab_target = target;
+        self.tab_list_start = list_start;
     }
 
     /// 收起菜单层，回到正文。
@@ -125,6 +158,9 @@ impl MenuState {
         self.focus = Focus::Document;
         self.freeze = None;
         self.hover_row = None;
+        self.tab_anchor = None;
+        self.tab_target = None;
+        self.tab_list_start = 0;
     }
 }
 
@@ -302,16 +338,18 @@ pub fn hit_bar(layout: &BarLayout, x: i32, y: i32) -> Option<usize> {
 }
 
 /// 弹出层里的一行（供绘制）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PopupRow {
     /// 这一行是命令还是分隔线。
     pub kind: PopupRowKind,
     /// 命令（分隔线为 `None`）。
     pub command: Option<Command>,
+    /// **阶段六批次 2**：标签列表里的标签下标（命令行为 `None`）。
+    pub tab: Option<usize>,
     /// 显示文字。
-    pub label: &'static str,
+    pub label: String,
     /// 显示的加速键（分隔线为空串）。
-    pub accel: &'static str,
+    pub accel: String,
     /// 可用吗（分隔线恒为假）。
     pub enabled: bool,
     /// 勾着吗。
@@ -329,8 +367,8 @@ pub enum PopupRowKind {
 
 impl PopupRow {
     /// 是不是一条可以执行的命令。
-    pub fn is_enabled_item(self) -> bool {
-        self.kind == PopupRowKind::Item && self.enabled && self.command.is_some()
+    pub fn is_enabled_item(&self) -> bool {
+        self.kind == PopupRowKind::Item && self.enabled && (self.command.is_some() || self.tab.is_some())
     }
 }
 
@@ -351,8 +389,9 @@ pub fn rows(menu: usize, ctx: &CommandContext) -> Vec<PopupRow> {
             MenuEntry::Separator => PopupRow {
                 kind: PopupRowKind::Separator,
                 command: None,
-                label: "",
-                accel: "",
+                tab: None,
+                label: String::new(),
+                accel: String::new(),
                 enabled: false,
                 checked: false,
             },
@@ -361,12 +400,68 @@ pub fn rows(menu: usize, ctx: &CommandContext) -> Vec<PopupRow> {
                 PopupRow {
                     kind: PopupRowKind::Item,
                     command: Some(*command),
-                    label: meta.label,
-                    accel: meta.accel,
+                    tab: None,
+                    label: meta.label.to_string(),
+                    accel: meta.accel.to_string(),
                     enabled: commands::enabled(*command, ctx),
                     checked: commands::checked(*command, ctx),
                 }
             }
+        })
+        .collect()
+}
+
+/// **阶段六批次 2（FR-8.3.9 / 8.3.11）**：标签右键菜单与溢出列表的哨兵菜单号。
+///
+/// 它们不在 `MENUS` 表里（行是动态的），但复用同一个 `PopupLayout` / 绘制 /
+/// 键盘状态机。`rows()` 对这两个值返回空；调用方用下面两个构造函数。
+pub const TAB_CONTEXT_MENU: usize = MENUS.len();
+pub const TAB_LIST_MENU: usize = MENUS.len() + 1;
+
+/// 标签右键菜单三项（FR-8.7.6）。
+pub fn tab_context_rows(ctx: &CommandContext) -> Vec<PopupRow> {
+    [
+        Command::CloseTab,
+        Command::CopyFileName,
+        Command::CopyFullPath,
+    ]
+    .iter()
+    .map(|command| {
+        let meta = commands::meta(*command);
+        PopupRow {
+            kind: PopupRowKind::Item,
+            command: Some(*command),
+            tab: None,
+            label: meta.label.to_string(),
+            accel: meta.accel.to_string(),
+            enabled: commands::enabled(*command, ctx),
+            checked: false,
+        }
+    })
+    .collect()
+}
+
+/// 溢出钮的标签列表：每项 = 文件名 + 活动标记（用 `checked` 画 `●`）。
+pub fn tab_list_rows(
+    titles: &[String],
+    dirty: &[bool],
+    active: Option<usize>,
+) -> Vec<PopupRow> {
+    titles
+        .iter()
+        .enumerate()
+        .map(|(i, title)| PopupRow {
+            kind: PopupRowKind::Item,
+            command: None,
+            tab: Some(i),
+            label: if dirty.get(i).copied().unwrap_or(false) {
+                format!("● {title}")
+            } else {
+                title.clone()
+            },
+            accel: String::new(),
+            enabled: true,
+            checked: active == Some(i),
         })
         .collect()
 }
@@ -445,9 +540,9 @@ pub fn popup_layout(anchor: Rect, rows: &[PopupRow], client: Rect, scale: f32) -
         .filter(|r| r.kind == PopupRowKind::Item)
         .map(|r| {
             check_w
-                + scale_px(text_w(r.label), scale)
+                + scale_px(text_w(&r.label), scale)
                 + gap
-                + scale_px(text_w(r.accel), scale)
+                + scale_px(text_w(&r.accel), scale)
         })
         .max()
         .unwrap_or(0);
@@ -667,6 +762,31 @@ mod tests {
         }
         assert_eq!(mnemonic_index('f'), Some(0), "小写也认");
         assert_eq!(mnemonic_index('X'), None);
+    }
+
+    #[test]
+    fn tab_context_and_tab_list_are_dynamic_popups() {
+        let ctx = CommandContext {
+            has_doc: true,
+            tab_count: 3,
+            ..CommandContext::default()
+        };
+        let context = tab_context_rows(&ctx);
+        assert_eq!(context.len(), 3);
+        assert_eq!(context[0].command, Some(Command::CloseTab));
+        assert_eq!(context[1].command, Some(Command::CopyFileName));
+        assert_eq!(context[2].command, Some(Command::CopyFullPath));
+        assert!(context.iter().all(|r| r.is_enabled_item()));
+
+        let list = tab_list_rows(
+            &["a.md".into(), "b.md".into()],
+            &[false, true],
+            Some(1),
+        );
+        assert_eq!(list[0].tab, Some(0));
+        assert_eq!(list[1].tab, Some(1));
+        assert!(list[1].label.starts_with('●'), "脏标签带 ●");
+        assert!(list[1].checked, "活动标签有勾选 / ● 标记");
     }
 
     #[test]

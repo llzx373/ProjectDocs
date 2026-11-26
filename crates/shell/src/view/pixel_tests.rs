@@ -206,6 +206,7 @@ fn tab_bar_pixels_show_the_bar_active_tab_dirty_mark_and_title_ink() {
         titles: vec![to_wide("a.txt"), to_wide("b.txt")],
         active: Some(0),
         dirty: vec![true, false],
+        hover: None,
     };
     let mut frame = blank(&theme, &status, &rows);
     frame.tabs = Some(&strip);

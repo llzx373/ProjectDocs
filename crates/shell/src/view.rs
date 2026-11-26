@@ -729,6 +729,7 @@ fn draw_single_title_unit(
     );
     let pad = scale_px(TAB_TEXT_PAD, scale);
     let dirty_w = scale_px(TAB_DIRTY_SLOT, scale);
+    let close = crate::tabbar::single_close_rect(&area, scale);
     // SAFETY: 字体选入一次、返回前选回旧对象。
     unsafe {
         let old = SelectObject(hdc, res.tab_font.0);
@@ -757,7 +758,7 @@ fn draw_single_title_unit(
         }
         // 文件名。
         let left = area.left + pad + dirty_w;
-        let right = area.right - pad;
+        let right = (close.left - pad).max(left);
         if right > left && !text.is_empty() {
             let _ = SetTextColor(hdc, COLORREF(ui.tab_active_fg));
             let mut buf: Vec<u16> = text.to_vec();
@@ -769,11 +770,12 @@ fn draw_single_title_unit(
             };
             let _ = DrawTextW(
                 hdc,
-                &mut buf[..],
+                &mut buf,
                 &mut rc,
                 DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS,
             );
         }
+        draw_tab_close_cell(hdc, ui, close, true);
         SelectObject(hdc, old);
     }
 }
@@ -952,7 +954,9 @@ fn draw_popup(
             };
             let _ = SetTextColor(hdc, COLORREF(fg));
             if row.checked {
-                let mut mark: Vec<u16> = "✓".encode_utf16().collect();
+                // 标签列表用 `●` 标活动标签；命令菜单用 `✓` 标勾选项。
+                let glyph = if row.tab.is_some() { "●" } else { "✓" };
+                let mut mark: Vec<u16> = glyph.encode_utf16().collect();
                 let mut rc = RECT {
                     left: item.rect.left + pad,
                     top: item.rect.top,
@@ -968,10 +972,10 @@ fn draw_popup(
             }
             let label_left = item.rect.left + pad + check_w;
             let accel_right = item.rect.right - pad;
-            let accel_w = scale_px(crate::menu::text_w(row.accel), scale).max(0);
+            let accel_w = scale_px(crate::menu::text_w(&row.accel), scale).max(0);
             let label_right = (accel_right - accel_w - pad).max(label_left);
             if label_right > label_left {
-                let mut text = to_wide(row.label);
+                let mut text = to_wide(&row.label);
                 let mut rc = RECT {
                     left: label_left,
                     top: item.rect.top,
@@ -986,7 +990,7 @@ fn draw_popup(
                 );
             }
             if !row.accel.is_empty() && accel_right > label_left {
-                let mut text = to_wide(row.accel);
+                let mut text = to_wide(&row.accel);
                 let mut rc = RECT {
                     left: label_right.max(label_left),
                     top: item.rect.top,
@@ -1328,6 +1332,10 @@ pub struct TabStrip {
     /// `Buffer::is_dirty()` 直接填，不经过任何字符串拼装 —— 于是它不可能与
     /// 标题栏那个 `*` 的口径分叉（两者都读同一个 `Document::is_dirty`）。
     pub dirty: Vec<bool>,
+    /// **阶段六批次 2（FR-8.3.5）**：鼠标 hover 的标签下标。
+    ///
+    /// 关闭格只在「活动标签或 hover 标签」上画；命中测试与绘制读同一个值。
+    pub hover: Option<usize>,
 }
 
 /// **批次 2.1**：文件树侧边栏这一帧要画的东西（与 `filetree::TreeLayout` 配对）。
@@ -3291,6 +3299,41 @@ pub fn draw_frame(
     Ok(stats)
 }
 
+/// **阶段六批次 2（FR-8.3.5）**：画一个标签的关闭格。
+///
+/// 调用方必须已经选入 `tab_font` 并把 `BkMode` 设成 `TRANSPARENT`（与标签文字
+/// 同一次 `SelectObject`）—— 关闭格不另建字体。
+fn draw_tab_close_cell(
+    hdc: HDC,
+    ui: &crate::theme::UiColours,
+    rect: crate::tabbar::TabRect,
+    active: bool,
+) {
+    if rect.right <= rect.left {
+        return;
+    }
+    // SAFETY: 调用方已选入字体；两个 GDI 调用都只写文字颜色与文字。
+    unsafe {
+        let _ = SetTextColor(
+            hdc,
+            COLORREF(if active { ui.tab_active_fg } else { ui.tab_fg }),
+        );
+        let mut glyph: Vec<u16> = "×".encode_utf16().collect();
+        let mut rc = RECT {
+            left: rect.left,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.bottom,
+        };
+        let _ = DrawTextW(
+            hdc,
+            &mut glyph,
+            &mut rc,
+            DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX,
+        );
+    }
+}
+
 /// **批次 1.2**：把标签栏画出来（底色两条 + 每个标签一行字）。
 ///
 /// # 它为什么是一个独立函数
@@ -3359,7 +3402,8 @@ fn draw_tab_strip(
     // **批次 2.1**：槽位是**相对标签栏左缘**的（`tabbar::layout` 不知道侧边栏），
     // 所以这里加 `origin_x`。`origin_x == 0` 时与 2.1 之前逐字节相同。
     if let Some(i) = tabs.active {
-        let _ = tabs.layout.slots.get(i).map(|slot| {
+        let slot_i = i.saturating_sub(tabs.layout.first);
+        let _ = tabs.layout.slots.get(slot_i).map(|slot| {
             fill(
                 hdc,
                 &res.tab_active_bg,
@@ -3380,9 +3424,13 @@ fn draw_tab_strip(
         let old = SelectObject(hdc, res.tab_font.0);
         let pad = scale_px(TAB_TEXT_PAD, scale);
         let dirty_w = scale_px(TAB_DIRTY_SLOT, scale);
-        for (i, slot) in tabs.layout.slots.iter().enumerate() {
+        for (slot_i, slot) in tabs.layout.slots.iter().enumerate() {
+            // **阶段六批次 2**：槽位 0 可能代表第 `first` 个标签（滚动窗口）。
+            // 绘制与命中必须用同一个偏移，否则第 20 个标签被切到时画出来的是第 1 个。
+            let i = slot_i + tabs.layout.first;
             let active = tabs.active == Some(i);
             let fg = if active { ui.tab_active_fg } else { ui.tab_fg };
+            let show_close = active || tabs.hover == Some(i);
             // 脏标记：固定格宽，画在最左（与有没有它无关，文件名都从同一列起）。
             let dirty = tabs.dirty.get(i).copied().unwrap_or(false);
             if dirty {
@@ -3401,7 +3449,7 @@ fn draw_tab_strip(
                     DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
                 );
             }
-            // 文件名：从脏标记格子之后起，到标签右缘减一个内边距。
+            // 文件名：从脏标记格子之后起，到关闭格（显示时）或标签右缘减内边距。
             let Some(title) = tabs.titles.get(i) else {
                 continue;
             };
@@ -3409,7 +3457,15 @@ fn draw_tab_strip(
                 continue;
             }
             let left = slot.left + origin_x + pad + dirty_w;
-            let right = slot.right + origin_x - pad;
+            let right = if show_close {
+                tabs.layout
+                    .close
+                    .get(slot_i)
+                    .map(|c| c.left + origin_x - pad)
+                    .unwrap_or(slot.right + origin_x - pad)
+            } else {
+                slot.right + origin_x - pad
+            };
             if right <= left {
                 // 标签窄到连一个字都放不下（`MIN_TAB_WIDTH` 之下不该发生，
                 // 但右边距在极小窗口下可能把它压到 0）：不画，而不是画出格子。
@@ -3429,6 +3485,21 @@ fn draw_tab_strip(
                 &mut rc,
                 DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS,
             );
+            if show_close {
+                if let Some(close) = tabs.layout.close.get(slot_i) {
+                    draw_tab_close_cell(
+                        hdc,
+                        ui,
+                        crate::tabbar::TabRect {
+                            left: close.left + origin_x,
+                            top: close.top,
+                            right: close.right + origin_x,
+                            bottom: close.bottom,
+                        },
+                        active,
+                    );
+                }
+            }
         }
         SelectObject(hdc, old);
     }

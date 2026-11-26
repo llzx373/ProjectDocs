@@ -915,6 +915,8 @@ struct AppState {
     /// `tabs_last_layout` 画的。用「将要画」的那份去命中，就会出现「点到了
     /// 一个还没画出来的位置」。
     tabs_last_layout: crate::tabbar::TabLayout,
+    /// **阶段六批次 2（FR-8.3.5）**：鼠标 hover 的标签（关闭格只在它或活动标签上画）。
+    tab_hover: Option<usize>,
     /// **阶段六批次 1（FR-8.11）**：这一帧的 chrome 几何（标题行 / 菜单栏 / 工具栏 /
     /// 正文 / 状态栏的矩形）。
     ///
@@ -1299,6 +1301,7 @@ impl AppState {
             theme: crate::theme::from_env(),
             tabs: None,
             tabs_last_layout: crate::tabbar::TabLayout::default(),
+            tab_hover: None,
             // **批次 2.1**：启动时没有侧边栏（与 `WindowRun::tree: None` 同一件事）。
             tree: None,
             tree_last_layout: crate::filetree::TreeLayout::default(),
@@ -6435,6 +6438,23 @@ fn timer_decision(building: bool, timer_installed: bool) -> TimerDecision {
 /// 而这里的 `has_doc` 是「这个标签有文档」。那个 `Quit` 语义在「关标签」的
 /// 语境里就是「直接关」—— 见下面的 `close_tab_now`。
 fn request_close_tab(hwnd: HWND, run: &mut WindowRun) -> bool {
+    let index = run.documents.active_index();
+    request_close_tab_at(hwnd, run, index)
+}
+
+/// **阶段六批次 2**：关**指定**标签（中键 / 关闭格 / 标签右键菜单都走这里）。
+///
+/// 若目标不是活动标签，先 `activate_document` 切过去：这样后面的未保存确认
+/// 面板、保存路径、备份都仍然只面对「当前文档」这一条既有实现，不需要为
+/// 「后台标签」再写一套保存逻辑。代价是用户会看到视图切到要关的那个标签 ——
+/// 比「弹一个关于别处的面板」更容易理解。
+fn request_close_tab_at(hwnd: HWND, run: &mut WindowRun, index: usize) -> bool {
+    if index >= run.documents.len() {
+        return false;
+    }
+    if index != run.documents.active_index() && !activate_document(hwnd, run, index) {
+        return false;
+    }
     let Some(active) = run.documents.active() else {
         return false;
     };
@@ -6475,7 +6495,7 @@ fn request_close_tab(hwnd: HWND, run: &mut WindowRun) -> bool {
     match crate::close::decide(&ctx) {
         // 干净 + 没在保存：直接关。
         crate::close::Action::Quit { .. } => {
-            close_tab_now(hwnd, run);
+            close_tab_now(hwnd, run, index);
             true
         }
         // 脏：记下「关的是哪一个」，再把面板画出来。
@@ -6535,9 +6555,14 @@ fn request_close_tab(hwnd: HWND, run: &mut WindowRun) -> bool {
 /// 判据不是「关的是不是当前」，而是 **`active` 变了没有**：容器已经在
 /// `close` 里把该移的下标移过了，所以 `active_index` 前后相等 ⇔ 用户看到的
 /// 还是同一个文档 ⇔ 不需要重建。这个判据比「关的是不是当前」更难写错。
-pub fn close_tab_now(hwnd: HWND, run: &mut WindowRun) {
-    let index = run.documents.active_index();
+pub fn close_tab_now(hwnd: HWND, run: &mut WindowRun, index: usize) {
     let before = run.documents.active().map(|b| b.path().to_path_buf());
+    // **阶段六批次 2**：要丢弃的是**被关那个**的崩溃备份，不是活动标签的。
+    let closing_path = run
+        .documents
+        .buffers()
+        .get(index)
+        .map(|b| b.path().to_path_buf());
     if !run.documents.close(index) {
         // I1：最后一个关不掉。`request_close_tab` 已经判过，这里是第二道
         // —— `close_tab_now` 是 `pub` 的，将来的调用方可能忘了判。
@@ -6552,7 +6577,7 @@ pub fn close_tab_now(hwnd: HWND, run: &mut WindowRun) {
     //
     // 不这样做的话，用户「关掉一个脏标签」之后再打开同名文件会看到一个恢复提示，
     // 而那份内容他已经明确表示不要了。
-    if let Some(path) = &before {
+    if let Some(path) = &closing_path {
         crate::recovery::discard_for(path);
     }
     // 关掉之后一定重画：标签少了一个（无论 active 变没变）。
@@ -6674,6 +6699,7 @@ fn set_content(r: &OpenResult, _t1_ms: u64) {
                 // 刚打开的文件必然是干净的 —— 与 `refresh_tabs` 读
                 // `Buffer::is_dirty()` 得到的结果一致（那时还没有任何编辑）。
                 dirty: vec![false],
+                hover: None,
             });
         }
         // `set_viewport` 换掉整个 `Viewport`（含 `rows`），所以打开失败时的空
@@ -7593,6 +7619,19 @@ unsafe extern "system" fn wnd_proc(
         //
         // 配对的 `ReleaseCapture` 在 `WM_LBUTTONUP`；**不能**只在 `WM_MOUSEMOVE`
         // 里判断键是否松开 —— 松开的那一刻可能正好在客户区外，那条消息收不到。
+        // **阶段六批次 2（FR-8.3.7）**：中键关闭标签。常量用数值而不是
+        // `windows` 的导出名（`WM_MBUTTONDOWN` 在 0.62 里没有按预期导出）。
+        0x0207 => {
+            let (x, y) = mouse_xy(lparam);
+            post_request(ScrollOp::MiddleClick { x, y });
+            LRESULT(0)
+        }
+        // **阶段六批次 2（FR-8.3.9）**：右键标签 → 标签右键菜单。
+        0x0204 => {
+            let (x, y) = mouse_xy(lparam);
+            post_request(ScrollOp::TabContext { x, y });
+            LRESULT(0)
+        }
         WM_LBUTTONDOWN => {
             let (x, y) = mouse_xy(lparam);
             let clicks = click_count();
@@ -7917,6 +7956,26 @@ pub enum ScrollOp {
     },
     /// **P5**：`Ctrl+S` —— 保存。
     Save,
+    /// **阶段六批次 2（FR-8.3.7）**：中键单击标签 —— 关掉它。
+    ///
+    /// 只带坐标：`wnd_proc` 不碰 `Document`，命中与关闭都在主线程做。
+    MiddleClick {
+        /// 客户区 x。
+        x: i32,
+        /// 客户区 y。
+        y: i32,
+    },
+    /// **阶段六批次 2（FR-8.7.6）**：把当前标签的文件名写入剪贴板。
+    CopyFileName,
+    /// **阶段六批次 2（FR-8.7.6）**：把当前标签的完整路径写入剪贴板。
+    CopyFullPath,
+    /// **阶段六批次 2（FR-8.3.9）**：在标签上按右键 —— 打开标签右键菜单。
+    TabContext {
+        /// 客户区 x。
+        x: i32,
+        /// 客户区 y。
+        y: i32,
+    },
     /// **FR-2.3**：`Esc` —— 有额外光标时先收起它们；否则取消保存。
     ///
     /// 分成一个独立动作而不是让 `key_ops` 去读 `WindowRun`：`key_ops` 是裸函数，
@@ -7987,6 +8046,11 @@ pub enum ScrollOp {
         /// `true` = 下一个（`Ctrl+Tab`）；`false` = 上一个（`Ctrl+Shift+Tab`）。
         forward: bool,
     },
+    /// **阶段六批次 2（FR-8.3.12）**：`Ctrl+1`…`Ctrl+9` 直接切到第 N 个标签。
+    ///
+    /// 参数是 **0 基**下标；`Ctrl+9` 由 `key_ops` 映射成「最后一个」的哨兵
+    /// [`usize::MAX`]，由 `run_op` 用当前标签数解析（`key_ops` 看不到文档）。
+    ActivateTab(usize),
     /// **批次 1.2**：`Ctrl+W` —— 关掉当前标签。
     ///
     /// 它**不**直接关：脏标签要走进已有的未保存确认路径
@@ -8778,6 +8842,13 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
             // （返回空 `Vec`）。这是有意的：输入条开着时用户正在输入一个行号，
             // 那时切标签会让「按 Enter 跳到哪一行」这个问题的对象消失。
             // 搜索条与关窗面板同理（后者的理由更强：那是一个待回答的问题）。
+            // **阶段六批次 2（FR-8.3.12）**：`Ctrl+1`…`Ctrl+9` 直接切标签。
+            // `Ctrl+9` = 最后一个；`key_ops` 看不到标签数，所以用 `usize::MAX`
+            // 作哨兵，由 `run_op` 解析。
+            v if !shift && (0x31..=0x39).contains(&v) => {
+                let n = usize::from(v - 0x31);
+                out.push(ScrollOp::ActivateTab(if n == 8 { usize::MAX } else { n }));
+            }
             v if v == K::VK_TAB.0 => out.push(ScrollOp::CycleTab { forward: !shift }),
             // **批次 1.2**：`Ctrl+W` 关当前标签。
             //
@@ -9204,6 +9275,86 @@ fn open_menu_popup(hwnd: HWND, run: &mut WindowRun, menu: usize) {
     invalidate(hwnd, DirtyRegion::menu_and_body());
 }
 
+/// **阶段六批次 2（FR-8.3.9）**：标签右键菜单。
+fn open_tab_context(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32) {
+    if run.chrome != crate::chrome_mode::ChromeMode::Modern {
+        return;
+    }
+    let (layout, active, hover) = with_cell(|c| {
+        c.state
+            .as_ref()
+            .map(|s| {
+                (
+                    s.tabs_last_layout.clone(),
+                    s.tabs.as_ref().and_then(|t| t.active),
+                    s.tab_hover,
+                )
+            })
+            .unwrap_or_default()
+    });
+    let index = match crate::tabbar::hit_test_with(&layout, x, y, active, hover) {
+        crate::tabbar::Hit::Tab(i) | crate::tabbar::Hit::Close(i) => i,
+        _ => return,
+    };
+    let slot = layout
+        .slots
+        .get(index.saturating_sub(layout.first))
+        .copied()
+        .unwrap_or_default();
+    let anchor = crate::chrome::Rect {
+        left: slot.left,
+        top: slot.top,
+        right: slot.right,
+        bottom: slot.bottom,
+    };
+    let ctx = command_context(run);
+    let rows = crate::menu::tab_context_rows(&ctx);
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.menu
+                .open_tab_popup(crate::menu::TAB_CONTEXT_MENU, &rows, anchor, Some(index), ctx, 0);
+            s.pending = DirtyRegion::menu_and_body();
+        }
+    });
+    invalidate(hwnd, DirtyRegion::menu_and_body());
+}
+
+/// **阶段六批次 2（FR-8.3.11）**：溢出钮 → 标签列表。
+fn open_tab_list(hwnd: HWND, run: &mut WindowRun) {
+    if run.chrome != crate::chrome_mode::ChromeMode::Modern {
+        return;
+    }
+    let anchor = with_cell(|c| c.state.as_ref().and_then(|s| s.chrome.overflow));
+    let Some(anchor) = anchor else {
+        return;
+    };
+    let rows = tab_list_rows_from_state(0);
+    if rows.is_empty() {
+        return;
+    }
+    let scale = projectdocs_platform::dpi_scale(hwnd);
+    let (_, h) = client_size(hwnd);
+    let row_h = ((crate::menu::POPUP_ROW_H as f32) * scale).max(1.0) as usize;
+    let max_rows = ((h as f32 - 16.0 * scale).max(1.0) as usize / row_h).max(1);
+    let start = rows.len().saturating_sub(max_rows);
+    let rows = &rows[start..];
+    let ctx = command_context(run);
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.menu.open_tab_popup(
+                crate::menu::TAB_LIST_MENU,
+                rows,
+                anchor,
+                None,
+                ctx,
+                start,
+            );
+            s.pending = DirtyRegion::menu_and_body();
+        }
+    });
+    invalidate(hwnd, DirtyRegion::menu_and_body());
+}
+
 /// **阶段六批次 3**：收起菜单层（`Esc` / 失焦 / 点击外部）。
 ///
 /// 有没有弹出层决定脏区：只有菜单栏有焦点时只需重画那 24 px；弹出层开着时
@@ -9316,6 +9467,18 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
         ScrollOp::CycleTab { forward } => {
             let _ = cycle_tab(hwnd, run, forward);
         }
+        // **阶段六批次 2（FR-8.3.12）**：位置性快捷键。
+        ScrollOp::ActivateTab(i) => {
+            let n = run.documents.len();
+            let target = if i == usize::MAX { n.saturating_sub(1) } else { i };
+            if target < n && run.documents.active_index() != target {
+                activate_document(hwnd, run, target);
+            }
+        }
+        ScrollOp::MiddleClick { x, y } => middle_click(hwnd, run, x, y),
+        ScrollOp::CopyFileName => copy_active_path(hwnd, run, false),
+        ScrollOp::CopyFullPath => copy_active_path(hwnd, run, true),
+        ScrollOp::TabContext { x, y } => open_tab_context(hwnd, run, x, y),
         ScrollOp::CloseTab => {
             let _ = request_close_tab(hwnd, run);
         }
@@ -9650,6 +9813,9 @@ fn note_chrome_hover(hwnd: HWND, x: i32, y: i32) {
             if s.toolbar_pressed.take().is_some() {
                 dirty.merge(DirtyRegion::toolbar_only());
             }
+            if s.tab_hover.take().is_some() {
+                dirty.merge(DirtyRegion::title_only());
+            }
             // ① 菜单栏 hover（展开中**首次进入**另一个顶级项 = 切过去，FR-8.4.3）。
             //
             // 判据必须是「hover **变化**」，不能是「hover 与当前菜单不同」：
@@ -9716,6 +9882,17 @@ fn note_chrome_hover(hwnd: HWND, x: i32, y: i32) {
             s.toolbar_hover = next_toolbar;
             dirty.merge(DirtyRegion::toolbar_only());
         }
+        // **阶段六批次 2**：标签 hover（关闭格只在活动 / hover 标签上出现）。
+        // 命中用 `hit_test`（不带关闭格）—— 关闭格是否可点由 `chrome_click` 的
+        // `hit_test_with` 决定；这里只需要「指针在哪一个标签上」。
+        let next_tab = match crate::tabbar::hit_test(&s.tabs_last_layout, x, y) {
+            crate::tabbar::Hit::Tab(i) => Some(i),
+            _ => None,
+        };
+        if s.tab_hover != next_tab {
+            s.tab_hover = next_tab;
+            dirty.merge(DirtyRegion::title_only());
+        }
         let hit = crate::chrome::hit(&s.chrome, x, y);
         let next_button = match hit {
             crate::chrome::Hit::WindowButton(i)
@@ -9770,6 +9947,9 @@ fn clear_chrome_hover(hwnd: HWND) {
         if s.toolbar_pressed.take().is_some() {
             dirty.merge(DirtyRegion::toolbar_only());
         }
+        if s.tab_hover.take().is_some() {
+            dirty.merge(DirtyRegion::title_only());
+        }
         if !dirty.is_empty() {
             s.pending = dirty;
         }
@@ -9798,6 +9978,22 @@ fn clear_chrome_hover(hwnd: HWND) {
 ///      命中顶级项                    → 展开
 ///      其它                          → 返回 false（交给窗口控件 / 标签 / 正文）
 /// ```
+/// **阶段六批次 2**：从 `AppState` 的标签镜像造溢出列表的行。
+fn tab_list_rows_from_state(start: usize) -> Vec<crate::menu::PopupRow> {
+    with_cell(|c| {
+        let Some(strip) = c.state.as_ref().and_then(|s| s.tabs.as_ref()) else {
+            return Vec::new();
+        };
+        let titles: Vec<String> = strip
+            .titles
+            .iter()
+            .map(|v| String::from_utf16_lossy(v))
+            .collect();
+        let mut rows = crate::menu::tab_list_rows(&titles, &strip.dirty, strip.active);
+        rows.split_off(start.min(rows.len()))
+    })
+}
+
 fn menu_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, drag: bool) -> bool {
     let (mode, state, bar_layout, popup_layout) = with_cell(|c| {
         c.state
@@ -9850,14 +10046,52 @@ fn menu_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, drag: bool) -> bo
                     let Some(ctx) = state.freeze else {
                         return true;
                     };
-                    let rows = crate::menu::rows(menu, &ctx);
+                    let rows = match menu {
+                        crate::menu::TAB_CONTEXT_MENU => crate::menu::tab_context_rows(&ctx),
+                        crate::menu::TAB_LIST_MENU => {
+                            tab_list_rows_from_state(state.tab_list_start)
+                        }
+                        _ => crate::menu::rows(menu, &ctx),
+                    };
                     if !drag {
-                        if let Some(cmd) = rows.get(row).and_then(|r| {
-                            r.is_enabled_item().then_some(r.command).flatten()
-                        }) {
-                            // 关菜单 + 执行：`dispatch_command` 自己会再关一次（幂等）。
-                            close_menu(hwnd);
-                            dispatch_command(hwnd, run, cmd);
+                        if let Some(r) = rows.get(row) {
+                            if r.is_enabled_item() {
+                                let command = r.command;
+                                let tab = r.tab;
+                                // 标签右键的「关闭」作用于**右键那个标签**，
+                                // 不是「当前标签」（右键不切换活动标签）。
+                                if command == Some(crate::commands::Command::CloseTab) {
+                                    if let Some(i) = state.tab_target {
+                                        close_menu(hwnd);
+                                        request_close_tab_at(hwnd, run, i);
+                                        return true;
+                                    }
+                                }
+                                if matches!(
+                                    command,
+                                    Some(
+                                        crate::commands::Command::CopyFileName
+                                            | crate::commands::Command::CopyFullPath
+                                    )
+                                ) {
+                                    if let Some(i) = state.tab_target {
+                                        close_menu(hwnd);
+                                        copy_tab_path(
+                                            hwnd,
+                                            run,
+                                            i,
+                                            command == Some(crate::commands::Command::CopyFullPath),
+                                        );
+                                        return true;
+                                    }
+                                }
+                                close_menu(hwnd);
+                                if let Some(i) = tab {
+                                    activate_document(hwnd, run, i);
+                                } else if let Some(cmd) = command {
+                                    dispatch_command(hwnd, run, cmd);
+                                }
+                            }
                         }
                     }
                     true
@@ -9948,6 +10182,55 @@ fn toolbar_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, drag: bool) ->
     }
 }
 
+/// **阶段六批次 2（FR-8.3.7）**：中键点了标签 → 走与关闭格 / `Ctrl+W`
+/// 完全相同的确认链（脏标签不会静默丢改动）。
+fn middle_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32) {
+    let layout = with_cell(|c| {
+        c.state
+            .as_ref()
+            .map(|s| s.tabs_last_layout.clone())
+            .unwrap_or_default()
+    });
+    if let crate::tabbar::Hit::Tab(i) = crate::tabbar::hit_test(&layout, x, y) {
+        request_close_tab_at(hwnd, run, i);
+    }
+}
+
+/// **阶段六批次 2（FR-8.7.6）**：复制当前标签的文件名 / 完整路径。
+///
+/// 只写剪贴板，**不改文档**；状态栏说一句结果（与其它「静默动作」一致）。
+fn copy_active_path(hwnd: HWND, run: &mut WindowRun, full: bool) {
+    let index = run.documents.active_index();
+    copy_tab_path(hwnd, run, index, full);
+}
+
+/// **阶段六批次 2**：复制第 `index` 个标签的路径（右键菜单可能指向非活动标签）。
+fn copy_tab_path(hwnd: HWND, run: &mut WindowRun, index: usize, full: bool) {
+    let Some(buf) = run.documents.buffers().get(index) else {
+        return;
+    };
+    let text = if full {
+        buf.path().display().to_string()
+    } else {
+        buf.path()
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| buf.path().display().to_string())
+    };
+    let ok = crate::clipboard::set_text(&text);
+    set_save_status(Some(if ok {
+        if full {
+            format!("已复制完整路径：{text}")
+        } else {
+            format!("已复制文件名：{text}")
+        }
+    } else {
+        "复制失败：剪贴板被别的程序占用".into()
+    }));
+    update_status_position(hwnd, run);
+    invalidate(hwnd, DirtyRegion::status_only());
+}
+
 fn chrome_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, drag: bool) -> bool {
     // **阶段六批次 3**：菜单层最先问 —— 弹出层是最高层的覆盖物。
     if menu_click(hwnd, run, x, y, drag) {
@@ -9976,21 +10259,33 @@ fn chrome_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, drag: bool) -> 
         crate::chrome::Hit::Tabs => {
             if !drag {
                 // 与 classic 那条路径**同一个函数**（含 `first` 偏移）。
-                let layout = with_cell(|c| {
+                let (layout, active, hover) = with_cell(|c| {
                     c.state
                         .as_ref()
-                        .map(|s| s.tabs_last_layout.clone())
+                        .map(|s| (s.tabs_last_layout.clone(), s.tabs.as_ref().and_then(|t| t.active), s.tab_hover))
                         .unwrap_or_default()
                 });
-                if let crate::tabbar::Hit::Tab(i) = crate::tabbar::hit_test(&layout, x, y) {
-                    activate_document(hwnd, run, i);
+                match crate::tabbar::hit_test_with(&layout, x, y, active, hover) {
+                    crate::tabbar::Hit::Tab(i) => {
+                        activate_document(hwnd, run, i);
+                    }
+                    crate::tabbar::Hit::Close(i) => {
+                        request_close_tab_at(hwnd, run, i);
+                    }
+                    crate::tabbar::Hit::Gap | crate::tabbar::Hit::None => {}
                 }
             }
             true
         }
+        // **阶段六批次 2**：溢出钮 → 标签列表。
+        crate::chrome::Hit::Overflow => {
+            if !drag {
+                open_tab_list(hwnd, run);
+            }
+            true
+        }
         // 其余全是「chrome 里的非正文区域」—— 吞掉。
-        crate::chrome::Hit::Overflow
-        | crate::chrome::Hit::Menu
+        crate::chrome::Hit::Menu
         | crate::chrome::Hit::Toolbar
         | crate::chrome::Hit::PathChip
         | crate::chrome::Hit::ChromeBlank
@@ -10216,6 +10511,12 @@ fn apply_click(
         crate::tabbar::Hit::Tab(i) => {
             if !drag {
                 activate_document(hwnd, run, i);
+            }
+            return;
+        }
+        crate::tabbar::Hit::Close(i) => {
+            if !drag {
+                request_close_tab_at(hwnd, run, i);
             }
             return;
         }
@@ -11509,11 +11810,11 @@ fn apply_close_choice(hwnd: HWND, run: &mut WindowRun, choice: crate::close::Clo
             //
             // 在 `close_tab_now` **之前**写：那个函数会把 `Buffer` drop 掉
             // （连同 `Document` 与它的映射），之后就再也读不到内容了。
-            Some(_) => {
+            Some(i) => {
                 if backup {
                     write_exit_backup(run);
                 }
-                close_tab_now(hwnd, run);
+                close_tab_now(hwnd, run, i);
             }
             None => quit_now(run, backup),
         },
@@ -11835,6 +12136,7 @@ fn refresh_tabs(run: &mut WindowRun) {
                 titles,
                 active: Some(active),
                 dirty,
+                hover: None,
             });
         }
     });
@@ -12146,6 +12448,7 @@ fn paint(hwnd: HWND, hdc: HDC) {
         toolbar_path,
         toolbar_hover,
         toolbar_pressed,
+        tab_hover,
     )) = with_cell(|c| {
         c.state.as_ref().map(|s| {
             // 本帧的脏区域 = 上次请求的；画过一次就清空（下一次请求会重新写）。
@@ -12213,6 +12516,7 @@ fn paint(hwnd: HWND, hdc: HDC) {
                 s.toolbar_path.clone(),
                 s.toolbar_hover,
                 s.toolbar_pressed,
+                s.tab_hover,
             )
         })
     }) else {
@@ -12314,6 +12618,7 @@ fn paint(hwnd: HWND, hdc: HDC) {
             titles: strip.titles.clone(),
             active: strip.active,
             dirty: strip.dirty.clone(),
+            hover: tab_hover,
         }
     });
     // 把这一帧的几何写回去 —— 点击命中测试读它（`tabs_last_layout`），
@@ -12391,14 +12696,22 @@ fn paint(hwnd: HWND, hdc: HDC) {
             hover: menu_state.hover_bar,
         });
         let popup_strip = match menu_state.focus {
-            crate::menu::Focus::Popup(i) if !rects.menu.is_empty() => {
+            crate::menu::Focus::Popup(i) if !rects.menu.is_empty() || i >= crate::menu::MENUS.len() => {
                 let ctx = menu_state.freeze.unwrap_or_default();
-                let rows = crate::menu::rows(i, &ctx);
-                let anchor = menu_layout
-                    .items
-                    .get(i)
-                    .map(|item| item.rect)
-                    .unwrap_or_default();
+                let rows = match i {
+                    crate::menu::TAB_CONTEXT_MENU => crate::menu::tab_context_rows(&ctx),
+                    crate::menu::TAB_LIST_MENU => {
+                        tab_list_rows_from_state(menu_state.tab_list_start)
+                    }
+                    _ => crate::menu::rows(i, &ctx),
+                };
+                let anchor = menu_state.tab_anchor.unwrap_or_else(|| {
+                    menu_layout
+                        .items
+                        .get(i)
+                        .map(|item| item.rect)
+                        .unwrap_or_default()
+                });
                 let client = crate::chrome::Rect {
                     left: 0,
                     top: 0,
@@ -12451,6 +12764,7 @@ fn paint(hwnd: HWND, hdc: HDC) {
                         titles: strip.titles.clone(),
                         active: strip.active,
                         dirty: strip.dirty.clone(),
+                        hover: tab_hover,
                     }),
                     None,
                 )
@@ -12504,6 +12818,24 @@ fn paint(hwnd: HWND, hdc: HDC) {
                 // 不写的话，点第 0 个槽位会切到标签 0 而不是它真正代表的那一个。
                 if let Some(strip) = &band.tabs {
                     s.tabs_last_layout = strip.layout.clone();
+                } else if band.single_title.is_some() {
+                    // **阶段六批次 2**：单文档没有槽位，但标题单元有一个关闭格。
+                    // 命中测试需要这份「只有 close、没有 slots」的布局。
+                    let close = crate::tabbar::single_close_rect(
+                        &band.rects.tabs,
+                        projectdocs_platform::dpi_scale(hwnd),
+                    );
+                    s.tabs_last_layout = crate::tabbar::TabLayout {
+                        slots: Vec::new(),
+                        close: vec![close],
+                        bar: Some(crate::tabbar::TabRect {
+                            left: band.rects.tabs.left,
+                            top: band.rects.tabs.top,
+                            right: band.rects.tabs.right,
+                            bottom: band.rects.tabs.bottom,
+                        }),
+                        first: 0,
+                    };
                 } else {
                     s.tabs_last_layout = crate::tabbar::TabLayout::default();
                 }
@@ -14242,6 +14574,29 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_digits_activate_the_nth_tab_and_nine_means_last() {
+        let gate = with_cell_test();
+        for (vk, want) in [(0x31u16, 0usize), (0x32, 1), (0x38, 7)] {
+            assert_eq!(
+                key_ops(vk, true, false, false, false),
+                vec![ScrollOp::ActivateTab(want)],
+                "Ctrl+{}",
+                vk - 0x30
+            );
+        }
+        assert_eq!(
+            key_ops(0x39, true, false, false, false),
+            vec![ScrollOp::ActivateTab(usize::MAX)],
+            "Ctrl+9 = 最后一个"
+        );
+        assert!(
+            key_ops(0x31, true, true, false, false).is_empty(),
+            "Ctrl+Shift+1 不是位置性快捷键"
+        );
+        drop(gate);
+    }
+
+    #[test]
     fn tab_never_reaches_the_document_in_any_intercepting_mode() {
         // **0.2 的回归护栏**：新加的 `VK_TAB` 分支必须写在三层拦截**之后**。
         // 判据是「不能产生 `Edit(Indent)` / `Edit(Outdent)`」—— 任何一条模式
@@ -14905,6 +15260,40 @@ mod tests {
             );
         });
 
+        drop(gate);
+    }
+
+    #[test]
+    fn closing_a_non_active_tab_keeps_the_active_document() {
+        // **阶段六批次 2**：中键 / 关闭格可以关一个**不是当前**的标签。
+        // 判据：① 容器少一个；② 活动标签仍是原来那个文件（不是「关掉后顶上来」）；
+        // ③ 被关的缓冲真的 drop（`position_of` 找不到它）。
+        let gate = with_cell_test();
+        let files = run_with_documents(&[
+            ("nactive-a", b"aa\n"),
+            ("nactive-b", b"bb\n"),
+            ("nactive-c", b"cc\n"),
+        ]);
+        let mut run = run_with_one_document(&files[0]);
+        push_file(&mut run, &files[1]);
+        push_file(&mut run, &files[2]);
+        refresh_tabs(&mut run);
+        let hwnd = HWND(std::ptr::null_mut());
+        let active_path = run.documents.active().unwrap().path().to_path_buf();
+        let closed_path = run.documents.buffers()[0].path().to_path_buf();
+        assert_eq!(run.documents.active_index(), 2);
+
+        close_tab_now(hwnd, &mut run, 0);
+        assert_eq!(run.documents.len(), 2);
+        assert_eq!(
+            run.documents.active().unwrap().path(),
+            active_path.as_path(),
+            "关掉左边的标签不能把用户正在看的文档换掉"
+        );
+        assert!(
+            run.documents.position_of(&closed_path).is_none(),
+            "被关的缓冲必须真的从容器里消失"
+        );
         drop(gate);
     }
 

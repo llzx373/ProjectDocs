@@ -69,6 +69,10 @@ pub enum Command {
     Cut,
     /// 复制。
     Copy,
+    /// **阶段六批次 2（FR-8.7.6）**：复制当前标签的文件名。
+    CopyFileName,
+    /// **阶段六批次 2（FR-8.7.6）**：复制当前标签的完整路径。
+    CopyFullPath,
     /// 粘贴。
     Paste,
     /// 全选。
@@ -296,7 +300,7 @@ pub fn meta(command: Command) -> &'static CommandMeta {
 /// `Home`=0x24，`End`=0x23，`↑`=0x26，`↓`=0x28，`F3`=0x72，`F4`=0x73，
 /// `F6`=0x75。`Alt+F4` 的真实路径是 `WM_SYSKEYDOWN` → `DefWindowProcW`，
 /// 这里保留它只是为了菜单显示（`key` 是 `None`，见 [`Command::Quit`] 的条目）。
-static TABLE: [CommandMeta; 37] = [
+static TABLE: [CommandMeta; 39] = [
     CommandMeta {
         command: Command::Save,
         label: "保存",
@@ -563,6 +567,20 @@ static TABLE: [CommandMeta; 37] = [
         key: Some(KeyChord::ctrl(0x23)),
         in_search_only: false,
     },
+    CommandMeta {
+        command: Command::CopyFileName,
+        label: "复制文件名",
+        accel: "",
+        key: None,
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::CopyFullPath,
+        label: "复制完整路径",
+        accel: "",
+        key: None,
+        in_search_only: false,
+    },
 ];
 
 /// 一张命令现在能不能用的**纯数据**快照。
@@ -623,6 +641,7 @@ pub fn enabled(command: Command, ctx: &CommandContext) -> bool {
         Command::Undo => ctx.can_undo,
         Command::Redo => ctx.can_redo,
         Command::Cut | Command::Copy => ctx.has_selection,
+        Command::CopyFileName | Command::CopyFullPath => ctx.has_doc,
         Command::Paste | Command::SelectAll => ctx.has_doc,
         Command::Find | Command::Replace => ctx.has_doc,
         Command::AddNextOccurrence => ctx.has_doc,
@@ -684,6 +703,8 @@ impl Command {
             Command::Redo => vec![ScrollOp::Edit(EditKey::Redo)],
             Command::Cut => vec![ScrollOp::Edit(EditKey::Cut)],
             Command::Copy => vec![ScrollOp::Edit(EditKey::Copy)],
+            Command::CopyFileName => vec![ScrollOp::CopyFileName],
+            Command::CopyFullPath => vec![ScrollOp::CopyFullPath],
             Command::Paste => vec![ScrollOp::Edit(EditKey::Paste)],
             Command::SelectAll => vec![ScrollOp::Edit(EditKey::SelectAll)],
             Command::Find => vec![ScrollOp::OpenSearch { replace: false }],
@@ -756,8 +777,8 @@ mod tests {
 
     #[test]
     fn every_command_has_exactly_one_row_and_at_least_one_op() {
-        // 37 个变体：加一个命令而忘了给表 / `ops()` 时，这里会红。
-        assert_eq!(TABLE.len(), 37);
+        // 39 个变体：加一个命令而忘了给表 / `ops()` 时，这里会红。
+        assert_eq!(TABLE.len(), 39);
         let mut seen = Vec::new();
         for m in table() {
             assert!(
@@ -788,9 +809,15 @@ mod tests {
                     m.command
                 );
             } else {
-                // 唯一没有 `key` 的是「退出」：它走系统的 Alt+F4。
-                assert_eq!(m.command, Command::Quit);
-                assert_eq!(m.accel, "Alt+F4");
+                // 没有 `key` 的只剩两类：退出（系统 Alt+F4）与两条剪贴板命令
+                // （只在标签右键菜单里出现，没有键盘加速键）。
+                match m.command {
+                    Command::Quit => assert_eq!(m.accel, "Alt+F4"),
+                    Command::CopyFileName | Command::CopyFullPath => {
+                        assert!(m.accel.is_empty(), "{:?} 不该有显示加速键", m.command)
+                    }
+                    _ => panic!("{:?} 没有 key 也没有豁免", m.command),
+                }
             }
         }
     }
@@ -802,6 +829,7 @@ mod tests {
         let all = [
             Command::Save, Command::SaveAs, Command::Reload, Command::CloseTab,
             Command::Quit, Command::Undo, Command::Redo, Command::Cut, Command::Copy,
+            Command::CopyFileName, Command::CopyFullPath,
             Command::Paste, Command::SelectAll, Command::Find, Command::Replace,
             Command::AddNextOccurrence, Command::SkipOccurrence, Command::SelectAllOccurrences,
             Command::AddCursorUp, Command::AddCursorDown, Command::CollapseCursors,
