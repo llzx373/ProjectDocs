@@ -6,6 +6,26 @@
 
 ## [未发布]
 
+> ### 新增（设置页 P2：行号槽开关）
+>
+> `show_line_numbers`（默认开）从「内置常量」变成可改、立即生效的第 8 个键。
+>
+> **改动**：
+> 1. `Geometry::measure` 与 `body_metrics` 是**同一段**槽宽计算：关掉行号时一起把
+>    `gutter_w` 算成 0、正文左缘退到左侧内边距 —— 两处若只改一处，「点到的列」会
+>    偏一整段槽（56 px 以上）。行号槽底色与数字字形也一起不画（否则会留下一条
+>    没有数字的灰带）。
+> 2. 开关住在 `AppState`：绘制侧（`Frame::show_line_numbers`）与命中侧
+>    （`view::body_metrics`）读同一个字段；列数、光标像素、选区在 `refollow` 里
+>    按新槽宽重算。
+> 3. 首帧前读一次 `settings.txt` 时也带上它（`RuntimePrefs`；纯值、无 IO 影响）。
+>    运行期修改走 `AppState`，不写进程级全局 —— 并行的单测不会互相污染。
+>
+> **验证**：`cargo test -p projectdocs-shell`（1088 passed / 1 ignored）——
+> 像素测试比较「显示 / 隐藏」两帧：槽底色消失、左上角变正文底、`gutter_width`
+> 与列数按预期变化；命中侧槽宽同步为 0；app 级「改设置 → 盘上落 false → 镜像
+> 变 false → 再改回 true」。
+>
 > ### 新增（设置页 P2：滚轮行数 / 光标闪烁可改，启动时读一次设置）
 >
 > 两项「改完立刻能感觉到」的运行时偏好从内置常量变成可改：`mouse_wheel_lines`

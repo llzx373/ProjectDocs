@@ -219,7 +219,7 @@ fn apply_labels_are_stable() {
                 assert_eq!(spec.apply, Apply::NextOpen, "{}", spec.key)
             }
             "convert_limit_mb" => assert_eq!(spec.apply, Apply::NextSave),
-            "mouse_wheel_lines" | "caret_blink_ms" => {
+            "mouse_wheel_lines" | "caret_blink_ms" | "show_line_numbers" => {
                 assert_eq!(spec.apply, Apply::Live, "{}", spec.key)
             }
             other => panic!("schema 里多了一个没有应用时机的键：{other}"),

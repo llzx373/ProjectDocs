@@ -341,6 +341,12 @@ pub struct Frame<'a> {
     pub visible_columns: u32,
     /// 首屏第一个可见行的行号（行号槽显示它 + 1）。
     pub top_line: u64,
+    /// **P2**：是否画行号槽（设置项 `show_line_numbers`）。
+    ///
+    /// `false` 时 `Geometry::measure` 把 `gutter_w` 算成 0、正文从左侧内边距起画 ——
+    /// 槽的宽度与正文左缘必须**一起**变，否则「点到的列」与「看到的列」会差一整段
+    /// 行号槽（这正是 `body_metrics` 那段注释警告的错位）。
+    pub show_line_numbers: bool,
     /// 打开失败时的提示：画在正文区，替代文本内容。
     pub message: Option<&'a [u16]>,
     /// **E16**：保存转码的前台进度 `(百分比, 是否暂停)`。
@@ -2319,7 +2325,12 @@ pub(crate) fn scale_px(v96: i32, scale: f32) -> i32 {
 /// 本函数存在的意义就是**把第三个副本消掉**：过去 `app::metrics()` 用的是
 /// `(5 × char_w + row_h / 2).max(56)` —— 与绘制那条公式毫无关系，200% DPI 下
 /// 差了 30 px。
-pub fn body_metrics(scale: f32, top_line: u64, rows_drawn: usize) -> (i32, i32, i32) {
+pub fn body_metrics(
+    scale: f32,
+    top_line: u64,
+    rows_drawn: usize,
+    show_line_numbers: bool,
+) -> (i32, i32, i32) {
     let fallback_row = scaled_line_height(scale);
     // 兜底字宽：只在拿不到 GDI 度量时才用（Consolas 的 `tmAveCharWidth / tmHeight`
     // 约 7/20，混排汉字后略宽）。
@@ -2328,9 +2339,14 @@ pub fn body_metrics(scale: f32, top_line: u64, rows_drawn: usize) -> (i32, i32, 
     // 以下三行与 `Geometry::measure` **逐字相同**（那条是绘制侧的唯一来源）。
     let last = top_line.saturating_add(rows_drawn.saturating_sub(1) as u64);
     let digits = digit_count(last.saturating_add(1)).max(5) as i32;
-    let gutter = (digits * char_w + scale_px(GUTTER_PADDING, scale))
-        .max(scale_px(GUTTER_MIN_WIDTH, scale));
-    (char_w.max(1), row_h.max(1), gutter.max(1))
+    // **P2**：与 `Geometry::measure` 同一条分支 —— 行号槽关掉时宽度为 0。
+    let gutter = if show_line_numbers {
+        (digits * char_w + scale_px(GUTTER_PADDING, scale))
+            .max(scale_px(GUTTER_MIN_WIDTH, scale))
+    } else {
+        0
+    };
+    (char_w.max(1), row_h.max(1), gutter)
 }
 
 /// 建一次正文字体、量出 `(tmAveCharWidth, max(tmHeight, LINE_HEIGHT×scale))`。
@@ -2469,7 +2485,14 @@ struct Geometry {
 }
 
 impl Geometry {
-    fn measure(hdc: HDC, width: i32, rows_drawn: usize, top_line: u64, scale: f32) -> Self {
+    fn measure(
+        hdc: HDC,
+        width: i32,
+        rows_drawn: usize,
+        top_line: u64,
+        scale: f32,
+        show_line_numbers: bool,
+    ) -> Self {
         // SAFETY: hdc 由调用方保证有效（在 BeginPaint/EndPaint 之间）。
         let mut tm = TEXTMETRICW::default();
         let ok = unsafe { GetTextMetricsW(hdc, &mut tm) }.as_bool();
@@ -2496,8 +2519,14 @@ impl Geometry {
         };
         let last = top_line + rows_drawn.saturating_sub(1) as u64;
         let digits = digit_count(last.saturating_add(1)).max(5) as i32;
-        let gutter_w = (digits * char_w + scale_px(GUTTER_PADDING, scale))
-            .max(scale_px(GUTTER_MIN_WIDTH, scale));
+        // **P2**：行号槽关掉时宽度为 0，正文直接从左内边距起画 —— 槽宽与正文左缘
+        // 是同一次计算的两个结果，不可能只改一个（错位 56 px 是这里最典型的历史 bug）。
+        let gutter_w = if show_line_numbers {
+            (digits * char_w + scale_px(GUTTER_PADDING, scale))
+                .max(scale_px(GUTTER_MIN_WIDTH, scale))
+        } else {
+            0
+        };
         let text_x = gutter_w + scale_px(TEXT_LEFT_PAD, scale);
         let columns_per_row = ((width - text_x).max(0) / char_w.max(1)) as u32;
         Self {
@@ -2994,7 +3023,14 @@ pub fn draw_frame(
             // `Geometry::measure` 的 `width` 参数只用来算「一屏能放多少列」，
             // 所以这里传的是**正文可用宽**（客户区宽减侧边栏），而不是客户区宽 ——
             // 否则侧边栏开着时会多算出几列，`columns` 与屏幕上真正能写的列数分叉。
-            let geo = Geometry::measure(hdc, content_w, frame.rows.len(), frame.top_line, scale);
+            let geo = Geometry::measure(
+                hdc,
+                content_w,
+                frame.rows.len(),
+                frame.top_line,
+                scale,
+                frame.show_line_numbers,
+            );
             stats.gutter_width = geo.gutter_w;
             stats.char_width_px = geo.char_w;
             stats.columns_per_row = geo.columns_per_row;
@@ -3020,16 +3056,20 @@ pub fn draw_frame(
                     .min(body_h),
                 None => body_top.min(body_h),
             };
-            let _ = fill(
-                hdc,
-                &res.gutter_bg,
-                RECT {
-                    left,
-                    top: gutter_top,
-                    right: gutter_x,
-                    bottom: body_h,
-                },
-            );
+            // **P2**：行号槽关掉时连底色也不画 —— 否则正文左边会留下一条
+            // 没有数字的灰带（那看起来像「行号没渲染出来」，而不是「关掉了」）。
+            if frame.show_line_numbers && gutter_x > left {
+                let _ = fill(
+                    hdc,
+                    &res.gutter_bg,
+                    RECT {
+                        left,
+                        top: gutter_top,
+                        right: gutter_x,
+                        bottom: body_h,
+                    },
+                );
+            }
 
             if let Some(msg) = frame.message {
                 // 打开失败：正文区只画一行提示，不画行号、不画光标。
@@ -3196,34 +3236,37 @@ pub fn draw_frame(
                 // 每个数字的宽度都是 `tmAveCharWidth`，所以「N 位数」的宽度就是
                 // `N * char_w`。这样省掉的是**每行一次** GDI 调用（25 行就是 25 次），
                 // 而结果完全相同 —— 前提是字体确实等宽，所以 `Font::new` 里给了 FF_MODERN。
-                let old_gutter = SelectObject(hdc, res.gutter_font.0);
-                let _ = SetTextColor(hdc, COLORREF(ui.gutter_fg));
-                // **批次 2.2**：行号与正文跳同样那几行 —— 否则浮层底下会露出一列
-                // 属于被盖住那几行的行号（用户会以为「这些行号对应的是我看到的行」）。
-                for (i, row) in frame.rows.iter().enumerate().take(draw_n).skip(cover) {
-                    // **阶段四 1.1c**：续行不画行号 —— 同一缓冲行的几段视觉行共用一个
-                    // 行号，每段都画会让用户以为「这是一行新行」。行号是**缓冲行**
-                    // 的坐标（与状态栏、Ctrl+G 一致），不是视觉行的坐标。
-                    if row.seg_index > 0 {
-                        continue;
+                // **P2**：行号槽关掉时同理（`gutter_w` 已经是 0，这里只是不画字）。
+                if frame.show_line_numbers && geo.gutter_w > 0 {
+                    let old_gutter = SelectObject(hdc, res.gutter_font.0);
+                    let _ = SetTextColor(hdc, COLORREF(ui.gutter_fg));
+                    // **批次 2.2**：行号与正文跳同样那几行 —— 否则浮层底下会露出一列
+                    // 属于被盖住那几行的行号（用户会以为「这些行号对应的是我看到的行」）。
+                    for (i, row) in frame.rows.iter().enumerate().take(draw_n).skip(cover) {
+                        // **阶段四 1.1c**：续行不画行号 —— 同一缓冲行的几段视觉行共用一个
+                        // 行号，每段都画会让用户以为「这是一行新行」。行号是**缓冲行**
+                        // 的坐标（与状态栏、Ctrl+G 一致），不是视觉行的坐标。
+                        if row.seg_index > 0 {
+                            continue;
+                        }
+                        let label = (row.line_no + 1).to_string();
+                        let wide: Vec<u16> = label.encode_utf16().collect();
+                        let tw = geo.char_w * wide.len() as i32;
+                        // 右对齐：终点固定在 `gutter_w - GUTTER_PADDING`。
+                        let y = text_top + i as i32 * geo.row_h + geo.baseline_off;
+                        let _ = ExtTextOutW(
+                            hdc,
+                            gutter_x - scale_px(GUTTER_PADDING, scale) - tw,
+                            y,
+                            Default::default(),
+                            None,
+                            windows::core::PCWSTR(wide.as_ptr()),
+                            wide.len() as u32,
+                            None,
+                        );
                     }
-                    let label = (row.line_no + 1).to_string();
-                    let wide: Vec<u16> = label.encode_utf16().collect();
-                    let tw = geo.char_w * wide.len() as i32;
-                    // 右对齐：终点固定在 `gutter_w - GUTTER_PADDING`。
-                    let y = text_top + i as i32 * geo.row_h + geo.baseline_off;
-                    let _ = ExtTextOutW(
-                        hdc,
-                        gutter_x - scale_px(GUTTER_PADDING, scale) - tw,
-                        y,
-                        Default::default(),
-                        None,
-                        windows::core::PCWSTR(wide.as_ptr()),
-                        wide.len() as u32,
-                        None,
-                    );
+                    SelectObject(hdc, old_gutter);
                 }
-                SelectObject(hdc, old_gutter);
 
                 // ── 静态光标：2 px 竖条，位于 (caret_row, caret_col) ───────
                 //

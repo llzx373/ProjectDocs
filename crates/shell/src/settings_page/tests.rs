@@ -612,7 +612,7 @@ fn only_schema_backed_items_are_editable() {
     assert!(builtin.blocked_reason().unwrap().contains("内置"));
     let planned = page.items().iter().find(|i| i.key == "minimap").unwrap();
     assert!(planned.blocked_reason().unwrap().contains("未接线"));
-    // 七个已接线的键都可改（默认来源）。
+    // 八个已接线的键都可改（默认来源）。
     for key in [
         "theme",
         "wrap",
@@ -622,6 +622,8 @@ fn only_schema_backed_items_are_editable() {
         // **P2 第二轮**：两项运行时偏好。
         "mouse_wheel_lines",
         "caret_blink_ms",
+        // **P2 第三轮**：行号槽开关。
+        "show_line_numbers",
     ] {
         let item = page.items().iter().find(|i| i.key == key).unwrap();
         assert!(item.editable(), "{key} 应该可改（来源 {:?}）", item.source);

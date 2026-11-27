@@ -1142,6 +1142,11 @@ struct AppState {
     /// （分类列切分类、列表改值）—— 所以焦点必须和 `settings` 一起放进 `AppState`。
     /// `refresh_settings` 是唯一同步点。
     settings_focus: crate::settings_page::Focus,
+    /// **P2**：是否画行号槽（设置 `show_line_numbers`）。
+    ///
+    /// 绘制（`Frame::show_line_numbers`）与命中（`view::body_metrics` 的槽宽）都读
+    /// 这一份 —— 两处读同一个字段，就不可能「数字藏了但点击还按有槽算」。
+    show_line_numbers: bool,
 }
 
 /// **P7**：搜索条在窗口过程那一侧的形态（只有绘制需要的东西）。
@@ -1398,6 +1403,9 @@ impl AppState {
             settings: None,
             settings_last_layout: crate::settings_page::Layout::default(),
             settings_focus: crate::settings_page::Focus::Search,
+            // **P2**：首帧前读到的外观偏好（`RUNTIME_PREFS` 由 `run_window` 装一次；
+            // 测试里没装过 → 默认显示行号）。
+            show_line_numbers: runtime_prefs().show_line_numbers,
         }
     }
     /// 把视口的行搬进来（首屏与每次滚动都走这里）。
@@ -3092,6 +3100,17 @@ fn apply_setting_live(
         ("caret_blink_ms", Value::Int(n)) => {
             run.caret_blink_ms = (*n).max(1) as u32;
             rearm_caret_timer(hwnd, run);
+        }
+        // **P2**：行号槽开关。绘制与命中都读 `AppState` 的同名字段；槽宽变了
+        // 意味着列数与光标像素都要重算 —— `refollow` 是现成的唯一刷新路径。
+        ("show_line_numbers", Value::Bool(on)) => {
+            let on = *on;
+            with_cell(|c| {
+                if let Some(s) = c.state.as_mut() {
+                    s.show_line_numbers = on;
+                }
+            });
+            refollow(hwnd, run, 0);
         }
         _ => {}
     }
@@ -6796,6 +6815,7 @@ pub fn run_window(
     // 走）。计划允许「首帧前只读一个小文件」：这里读一次 `settings.txt`（≤ 64 KiB，
     // 见 `settings::load` 的上限），不扫目录、不碰最近文件。
     let prefs = startup_prefs();
+    let _ = RUNTIME_PREFS.set(prefs);
     let run = WindowRun {
         hwnd,
         documents: crate::documents::Documents::single(buffer),
@@ -15369,6 +15389,7 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
         toolbar_pressed,
         tab_hover,
         tab_drag,
+        show_line_numbers,
     )) = with_cell(|c| {
         c.state.as_ref().map(|s| {
             // **注意**：这只是「主线程**请求过**重画哪几块」。
@@ -15443,6 +15464,7 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
                 s.toolbar_pressed,
                 s.tab_hover,
                 s.tab_drag,
+                s.show_line_numbers,
             )
         })
     }) else {
@@ -15873,6 +15895,7 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
         status: &status,
         rows: &rows,
         top_line,
+        show_line_numbers,
         scroll_total: total_lines,
         x_offset: x_offset,
         scroll_columns: scroll_columns,
@@ -16197,11 +16220,35 @@ fn wheel_lines_of(run: &WindowRun) -> i32 {
     run.wheel_lines.clamp(1, 20)
 }
 
-/// 首帧之前就要就位的运行时偏好（滚轮行数 / 光标闪烁）。
+/// 首帧之前就要就位的运行时偏好（滚轮行数 / 光标闪烁 / 行号槽）。
 #[derive(Debug, Clone, Copy)]
 struct RuntimePrefs {
     wheel_lines: i32,
     caret_blink_ms: u32,
+    show_line_numbers: bool,
+}
+
+impl Default for RuntimePrefs {
+    fn default() -> Self {
+        Self {
+            wheel_lines: DEFAULT_WHEEL_LINES,
+            caret_blink_ms: CARET_BLINK_MS,
+            show_line_numbers: true,
+        }
+    }
+}
+
+/// `run_window` 装一次；之后只读。
+///
+/// # 为什么是进程级
+///
+/// `AppState::new` 在几个地方**惰性**创建（首帧、测试、`set_content`），它拿不到
+/// `WindowRun`。而这两项在首帧之前就得是对的。装一次之后不再改：运行期的修改走
+/// `AppState` 字段（设置页 P2 的 `apply_setting_live`），单测因此可以放心并行。
+static RUNTIME_PREFS: std::sync::OnceLock<RuntimePrefs> = std::sync::OnceLock::new();
+
+fn runtime_prefs() -> RuntimePrefs {
+    RUNTIME_PREFS.get().copied().unwrap_or_default()
 }
 
 /// 从 `settings.txt` 读一次首帧前的偏好；读不到 / 非法 → 缺省值。
@@ -16222,6 +16269,7 @@ fn startup_prefs() -> RuntimePrefs {
             CARET_BLINK_MS as i32,
         )
         .max(1) as u32,
+        show_line_numbers: crate::settings_schema::bool_or(&settings, "show_line_numbers", true),
     }
 }
 
@@ -20395,6 +20443,44 @@ mod tests {
     }
 
     #[test]
+    fn settings_edit_line_numbers_persists_and_updates_the_mirror() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "settings-edit-gutter",
+            ".txt",
+            b"aa\n",
+        );
+        let mut run = run_with_one_document(&file);
+        let dir = projectdocs_testutil::TempDir::new("shell/app", "settings-edit-gutter");
+        let path = dir.path().join("settings.txt");
+        let hwnd = open_settings_at(&mut run, path.clone());
+        settings_query(&mut run, hwnd, "show_line_numbers");
+        assert_eq!(
+            run.settings.as_ref().unwrap().selected_item().unwrap().key,
+            "show_line_numbers"
+        );
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Activate));
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Adjust(1)));
+        // 默认是「开」→ 改成「关」：盘上落 `false`，镜像也变（绘制与命中同一字段）。
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("show_line_numbers=false"));
+        assert!(!with_cell(|c| c.state.as_ref().unwrap().show_line_numbers));
+        let item = run.settings.as_ref().unwrap().selected_item().unwrap();
+        assert_eq!(item.value, "关");
+        assert_eq!(item.source, crate::settings_page::Source::File);
+
+        // 再改一次 → 回到「开」。
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Adjust(1)));
+        assert!(with_cell(|c| c.state.as_ref().unwrap().show_line_numbers));
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("show_line_numbers=true"));
+        drop(gate);
+    }
+
+    #[test]
     fn settings_edit_wrap_persists_and_flips_the_active_document() {
         let gate = with_cell_test();
         let _wrap = WrapPrefGuard::new();
@@ -24485,8 +24571,13 @@ fn body_height_for(w: i32, h: i32, scale: f32) -> i32 {
 /// 所以把「行号到第几行」这件事交给**调用方**：它要么已经持有锁（那就顺手把
 /// `top_line` 传进来），要么在锁外先取一次。见 [`metrics_global`] 与
 /// [`metrics_for`]。
-fn metrics_for(scale: f32, top_line: u64, rows_drawn: usize) -> (i32, i32, i32) {
-    view::body_metrics(scale, top_line, rows_drawn)
+fn metrics_for(
+    scale: f32,
+    top_line: u64,
+    rows_drawn: usize,
+    show_line_numbers: bool,
+) -> (i32, i32, i32) {
+    view::body_metrics(scale, top_line, rows_drawn, show_line_numbers)
 }
 
 /// 在**锁外**取一次视口信息，再算度量。
@@ -24494,13 +24585,13 @@ fn metrics_for(scale: f32, top_line: u64, rows_drawn: usize) -> (i32, i32, i32) 
 /// 只允许在「当前线程没有持有 `CELL`」的地方调用 —— 见 [`metrics_for`] 的文档。
 fn metrics_global(hwnd: HWND) -> (i32, i32, i32) {
     let scale = projectdocs_platform::dpi_scale(hwnd);
-    let (top_line, rows_drawn) = with_cell(|c| {
+    let (top_line, rows_drawn, show_line_numbers) = with_cell(|c| {
         c.state
             .as_ref()
-            .map(|s| (s.viewport.top_line, s.viewport.rows.len()))
-            .unwrap_or((0, 0))
+            .map(|s| (s.viewport.top_line, s.viewport.rows.len(), s.show_line_numbers))
+            .unwrap_or((0, 0, true))
     });
-    metrics_for(scale, top_line, rows_drawn)
+    metrics_for(scale, top_line, rows_drawn, show_line_numbers)
 }
 
 /// [`metrics_global`] 的旧名字（绝大多数调用点在锁外，用这个更顺）。

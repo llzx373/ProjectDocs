@@ -296,6 +296,7 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
         pref_int(file, "caret_blink_ms", crate::app::CARET_BLINK_MS as i32);
     let (wheel_lines, wheel_lines_source) =
         pref_int(file, "mouse_wheel_lines", crate::app::DEFAULT_WHEEL_LINES);
+    let (line_numbers, line_numbers_source) = pref_bool(file, "show_line_numbers", true);
 
     // ── 1. 外观 ──────────────────────────────────────────────────────────
     // 主题：环境变量给的**启动值**与屏幕上的**当前值**可能是两个（`F6` 改过）。
@@ -356,12 +357,15 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
         "true",
         "状态栏开关；当前没有关闭入口",
     );
-    b.planned(
+    b.add_raw(
         "show_line_numbers",
         Category::Appearance,
-        "始终显示（未接线）",
+        if line_numbers { "开" } else { "关" },
+        if line_numbers { "true" } else { "false" },
+        line_numbers_source,
         "true",
-        "行号槽开关；当前没有关闭入口",
+        "行号槽开关；关掉后正文从左侧内边距起画，列数随之变多",
+        false,
     );
     b.add_raw(
         "caret_blink_ms",
@@ -1318,6 +1322,24 @@ fn pref_int(
     }
 }
 
+/// 读一项布尔设置 → `(值, 来源)`。非法值按默认值算（与 [`pref_int`] 同一条纪律）。
+fn pref_bool(
+    file: Option<&crate::settings::Settings>,
+    key: &str,
+    default: bool,
+) -> (bool, Source) {
+    let Some(spec) = crate::settings_schema::spec(key) else {
+        return (default, Source::Default);
+    };
+    match file {
+        Some(settings) => match crate::settings_schema::read(settings, spec) {
+            Ok(crate::settings_schema::Value::Bool(on)) => (on, Source::File),
+            _ => (default, Source::Default),
+        },
+        None => (default, Source::Default),
+    }
+}
+
 /// 布尔结果 → [`Outcome`]。
 fn changed(changed: bool) -> Outcome {
     if changed {
@@ -1336,6 +1358,8 @@ pub fn display_value(key: &str, value: &crate::settings_schema::Value) -> String
     match (key, value) {
         ("wrap", Value::Bool(true)) => "开".to_string(),
         ("wrap", Value::Bool(false)) => "关".to_string(),
+        ("show_line_numbers", Value::Bool(true)) => "开".to_string(),
+        ("show_line_numbers", Value::Bool(false)) => "关".to_string(),
         ("indent.style", Value::Enum("language")) => "按语言".to_string(),
         ("indent.style", Value::Enum("spaces")) => "空格".to_string(),
         ("indent.style", Value::Enum("tabs")) => "Tab".to_string(),

@@ -129,6 +129,7 @@ pub(super) fn blank<'a>(theme: &'a Theme, status: &'a [u16], rows: &'a [Rendered
         scroll_columns: 0,
         visible_columns: 0,
         top_line: 0,
+        show_line_numbers: true,
         message: None,
         search_buttons: &[],
         convert: None,
@@ -821,7 +822,7 @@ fn hit_testing_metrics_match_what_is_actually_painted() {
         unsafe {
             let _ = GdiFlush();
         }
-        let (char_w, row_h, gutter_w) = super::body_metrics(scale, 0, rows.len());
+        let (char_w, row_h, gutter_w) = super::body_metrics(scale, 0, rows.len(), true);
         assert_eq!(
             char_w, stats.char_width_px,
             "命中侧字宽 {char_w} 与绘制侧 {} 分叉（scale={scale}）",
@@ -870,7 +871,7 @@ fn the_hit_testing_gutter_matches_the_painted_one() {
             unsafe {
                 let _ = GdiFlush();
             }
-            let (_, _, gutter_hit) = super::body_metrics(scale, top_line, rows.len());
+            let (_, _, gutter_hit) = super::body_metrics(scale, top_line, rows.len(), true);
             assert_eq!(
                 gutter_hit, stats.gutter_width,
                 "行号槽分叉：命中 {gutter_hit} vs 绘制 {}（scale={scale} top={top_line}）",
@@ -879,6 +880,62 @@ fn the_hit_testing_gutter_matches_the_painted_one() {
         }
     }
 }
+// ── P2：行号槽开关 ───────────────────────────────────────────────────────
+
+/// 关掉行号后：槽宽 = 0、列数变多、左上角是正文底而不是 `gutter_bg`。
+///
+/// # 它怎么才会红
+///
+/// 只把「画行号」那一圈 `if` 去掉而 `Geometry::measure` 仍算槽宽 → 左上角
+/// 还是 `gutter_bg`（第一帧比较红），而且「点到的列」会偏一整段槽。
+#[test]
+fn hiding_line_numbers_removes_the_gutter_band_and_widens_the_grid() {
+    let theme = Theme::ALL[0];
+    let rows = vec![row("abc")];
+    let canvas = Canvas::new(300, 120);
+    let mut frame = blank(&theme, &[], &rows);
+    frame.show_line_numbers = true;
+    let shown = draw_frame(canvas.hdc, 300, 120, 1.0, &frame).expect("draw_frame 失败");
+    unsafe {
+        let _ = GdiFlush();
+    }
+    assert!(shown.gutter_width > 0, "显示行号时槽宽必须为正");
+    // 取一行**在正文空白的下方**（第一行有当前行高亮带，会盖住底色的判据）。
+    assert_eq!(
+        canvas.at(2, 60),
+        rgb(theme.ui.gutter_bg),
+        "显示行号时左上角是行号槽底色"
+    );
+
+    let canvas = Canvas::new(300, 120);
+    frame.show_line_numbers = false;
+    let hidden = draw_frame(canvas.hdc, 300, 120, 1.0, &frame).expect("draw_frame 失败");
+    unsafe {
+        let _ = GdiFlush();
+    }
+    assert_eq!(hidden.gutter_width, 0, "关掉行号后槽宽必须是 0");
+    assert!(
+        hidden.columns_per_row > shown.columns_per_row,
+        "关掉行号后正文列数必须变多（{} vs {}）",
+        hidden.columns_per_row,
+        shown.columns_per_row
+    );
+    assert_eq!(
+        canvas.at(2, 60),
+        rgb(theme.ui.bg),
+        "关掉行号后左上角必须是正文底（不能留一条没有数字的灰带）"
+    );
+}
+
+/// 命中侧与绘制侧在「行号关掉」时仍然同一条分支。
+#[test]
+fn hidden_line_numbers_zero_the_hit_testing_gutter_too() {
+    let (char_w, row_h, gutter) = super::body_metrics(1.0, 0, 10, true);
+    assert!(char_w > 0 && row_h > 0 && gutter > 0);
+    let (_, _, hidden) = super::body_metrics(1.0, 0, 10, false);
+    assert_eq!(hidden, 0, "命中侧的槽宽也必须是 0，否则点击会偏一整段槽");
+}
+
 // ── P1：设置页（只读） ───────────────────────────────────────────────────
 
 /// 造一个 800×600 的设置页（3 项、10 个分类），返回几何与绘制数据。

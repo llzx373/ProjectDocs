@@ -11,7 +11,7 @@
 //! # 为什么只有「已接线」的键在这里
 //!
 //! 一个键进了 schema、页面就能改它，用户会期待「改了有用」。所以本表只收 P2
-//! **真的会生效**的七个键（主题 / 软换行 / 转码上限 / 缩进风格 / 缩进宽度 / 滚轮行数 /`n//! 光标闪烁）。
+//! **真的会生效**的八个键（主题 / 软换行 / 转码上限 / 缩进风格 / 缩进宽度 / 滚轮行数 /`n//! 光标闪烁 / 行号开关）。
 //! 计划里其余几十项留在 `settings_page` 的展示表里标「未接线」，等对应的 P3/P4
 //! 批次接上读写路径后再搬进来 —— 那比提前声明一堆「能改但没用」的键诚实。
 //!
@@ -161,6 +161,14 @@ pub static SPECS: &[Spec] = &[
             max: 2000,
         },
         default: "530",
+        apply: Apply::Live,
+    },
+    // **P2 第三轮**：外观开关。行号槽关掉时 `Geometry::measure` 与 `body_metrics`
+    // 一起把槽宽算成 0（两处同一条分支，错位 56 px 是这里的典型 bug）。
+    Spec {
+        key: "show_line_numbers",
+        kind: Kind::Bool,
+        default: "true",
         apply: Apply::Live,
     },
 ];
@@ -356,6 +364,17 @@ pub fn int_or(settings: &Settings, key: &str, fallback: i32) -> i32 {
     };
     match read(settings, spec) {
         Ok(Value::Int(n)) => n as i32,
+        _ => fallback,
+    }
+}
+
+/// 读一个布尔设置；缺失或非法 → `fallback`（与 [`int_or`] 同一条纪律）。
+pub fn bool_or(settings: &Settings, key: &str, fallback: bool) -> bool {
+    let Some(spec) = spec(key) else {
+        return fallback;
+    };
+    match read(settings, spec) {
+        Ok(Value::Bool(on)) => on,
         _ => fallback,
     }
 }
