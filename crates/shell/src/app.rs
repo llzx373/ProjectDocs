@@ -3006,7 +3006,7 @@ fn refresh_outline(run: &mut WindowRun) {
     let header_h = view::scaled_line_height(scale);
     let row_h = view::scaled_line_height(scale).max(1);
     let status_h = view::scaled_status_bar_height(scale);
-    let capacity = (((h - status_h).max(0) - header_h).max(0) / row_h) as usize;
+    let capacity = panel_rows(h, status_h, chrome_top(), header_h, 0, row_h);
     // 滚动夹紧：重新解析之后标题可能变少，旧的 `scroll` 会指到末尾之外。
     //
     // **批次 4.2**：这里的 `total` 是**可见行数**（折叠之后比节点数少）。夹紧与
@@ -3286,12 +3286,38 @@ impl crate::preview::BlockSource for DocSource<'_> {
     }
 }
 
+/// **B02**：侧栏/结果/大纲/预览共用的一屏行数。
+///
+/// 四处的旧公式都只减状态栏与自己的顶栏，漏了 modern 的 chrome（标题+菜单+
+/// 工具栏）。统一成一处，并让测试能直接断言「chrome 占掉几行」。
+fn panel_rows(
+    client_h: i32,
+    status_h: i32,
+    chrome_h: i32,
+    header_h: i32,
+    footer_h: i32,
+    row_h: i32,
+) -> usize {
+    let usable = (client_h - status_h - chrome_h - header_h - footer_h).max(0);
+    (usable / row_h.max(1)) as usize
+}
+
+/// modern 下正文/侧栏顶部被 chrome 占掉的高度（classic = 0）。
+fn chrome_top() -> i32 {
+    with_cell(|c| {
+        c.state
+            .as_ref()
+            .map(|s| s.chrome.body.top.max(0))
+            .unwrap_or(0)
+    })
+}
+
 /// **批次 4.3**：预览的一屏有几行（按面板高度与行高算）。
 fn preview_capacity(hwnd: HWND, scale: f32, header_h: i32) -> usize {
     let (_, h) = client_size(hwnd);
     let status_h = view::scaled_status_bar_height(scale);
     let row_h = view::scaled_line_height(scale).max(1);
-    (((h - status_h).max(0) - header_h).max(0) / row_h) as usize
+    panel_rows(h, status_h, chrome_top(), header_h, 0, row_h)
 }
 
 /// **批次 4.3**：重算预览**要画的内容**，写进 `AppState::preview`。
@@ -3779,7 +3805,7 @@ fn outline_scroll(hwnd: HWND, run: &mut WindowRun, lines: i32) {
     let status_h = view::scaled_status_bar_height(scale);
     let header_h = view::scaled_line_height(scale);
     let row_h = view::scaled_line_height(scale).max(1);
-    let capacity = (((h - status_h).max(0) - header_h).max(0) / row_h) as usize;
+    let capacity = panel_rows(h, status_h, chrome_top(), header_h, 0, row_h);
     let max_scroll = state.tree.row_count().saturating_sub(capacity);
     let next = (state.scroll as i64 + lines as i64 * 3).max(0) as usize;
     let next = next.min(max_scroll);
@@ -5162,7 +5188,7 @@ fn refresh_results(hwnd: HWND, run: &mut WindowRun) {
     {
         let guard = state.list.lock().unwrap_or_else(|e| e.into_inner());
         let count = crate::results::rows_to_count(&guard);
-        capacity = ((((h - status_h).max(0) - header_h - footer_h).max(0)) / row_h as i32) as usize;
+        capacity = panel_rows(h, status_h, chrome_top(), header_h, footer_h, row_h as i32).max(1);
         let capacity = capacity.max(1);
         // 结果在流式增长（「到底了」会变），也可能换词重扫时缩短 —— 两种情况都夹一次。
         state.scroll = state.scroll.min(count.saturating_sub(capacity));
@@ -5468,7 +5494,7 @@ fn results_capacity(hwnd: HWND) -> usize {
     let header_h = view::scaled_line_height(scale);
     let footer_h = view::scaled_line_height(scale);
     let row_h = view::scaled_line_height(scale).max(1);
-    ((((h - status_h).max(0) - header_h - footer_h).max(0)) / row_h).max(1) as usize
+    panel_rows(h, status_h, chrome_top(), header_h, footer_h, row_h).max(1)
 }
 
 /// **批次 3.2**：打开选中的那一条结果（`Enter` / 点击之后调）。
@@ -12939,7 +12965,7 @@ fn tree_scroll(hwnd: HWND, run: &mut WindowRun, lines: i32) {
     let status_h = view::scaled_status_bar_height(scale);
     let header_h = view::scaled_line_height(scale);
     let row_h = view::scaled_line_height(scale).max(1);
-    let capacity = (((h - status_h).max(0) - header_h).max(0) / row_h) as usize;
+    let capacity = panel_rows(h, status_h, chrome_top(), header_h, 0, row_h);
     let max_scroll = total.saturating_sub(capacity);
     let next = (run.tree_scroll as i64 + lines as i64 * 3).max(0) as usize;
     let next = next.min(max_scroll);
@@ -16227,6 +16253,15 @@ mod tests {
         let n = std::fs::read_dir(&dir).unwrap().count();
         assert_eq!(n, 2, "两个脏缓冲必须各有一份备份");
         drop(gate);
+    }
+
+    #[test]
+    fn panel_rows_subtracts_chrome_and_own_header_footer() {
+        // **B02**：600 高、状态栏 28、modern chrome 84、顶栏 20、页脚 20、行高 20：
+        // (600−28−84−20−20)/20 = 22 行；classic 不扣 chrome，是 26 行。
+        assert_eq!(panel_rows(600, 28, 84, 20, 20, 20), 22);
+        assert_eq!(panel_rows(600, 28, 0, 20, 20, 20), 26);
+        assert_eq!(panel_rows(40, 28, 84, 20, 20, 20), 0, "极小窗口夹到 0，不 panic");
     }
 
     #[test]

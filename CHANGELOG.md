@@ -6,6 +6,17 @@
 
 ## [未发布]
 
+> ### 修复（modern 下侧栏/结果/大纲/预览多算几行）—— 容量统一扣 chrome
+>
+> 四处容量公式都只减状态栏与自己的顶栏（结果再加页脚），没减 modern 的
+> 标题+菜单+工具栏。600 高窗口里每处多算 4 行，最后一行被画到状态栏下面。
+>
+> **改动**：抽出 `panel_rows(client_h, status_h, chrome_h, header_h, footer_h, row_h)`
+> 与 `chrome_top()`；大纲刷新/滚动、文件树滚动、结果容量/刷新、预览容量全部走它。
+> `panel_rows_subtracts_chrome_and_own_header_footer` 直接断言 22 vs 26 行。
+>
+> **验证**：`cargo test -p projectdocs-shell` **929 passed / 0 failed**。
+
 > ### 修复（modern 正文点击整体偏 2–3 行）—— 命中与绘制共用 `body.top`
 >
 > `draw_frame` 从 `ChromeRects::body.top` 起画正文（标题 30 + 菜单 24 + 工具栏 30
