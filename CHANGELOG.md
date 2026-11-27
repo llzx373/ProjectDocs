@@ -6,6 +6,20 @@
 
 ## [未发布]
 
+> ### 新增（状态栏「行 N」段可点）
+>
+> 状态栏只是一行文字，`行 12, 列 3` 不能点；用户要跳转只能记住 `Ctrl+G`。
+>
+> **改动**：`FrameStats::status_segments` 在绘制时按 `" · "` 切段并测量 x 范围
+> （状态栏字体下的真实宽度）；`AppState::status_segments` 保存几何；
+> `apply_click` 命中 `行 ` 段时打开 `Ctrl+G` 输入条。
+>
+> **边界**：编码 / 换行 / 语言段还没有对应的切换后端，本轮只做「转到行」；
+> README 已如实标注。
+>
+> **验证**：新增 `status_position_segment_opens_goto`；
+> `cargo test -p projectdocs-shell` **996 passed / 0 failed**。
+
 > ### 新增（搜索条可点按钮）
 >
 > 搜索条只有一行文字提示，`×` / `Aa` / 全词 / 上一处 / 下一处只能靠键盘。

@@ -180,7 +180,7 @@ const PREVIEW_HEADING_HEIGHT: i32 = -24;
 const PREVIEW_CHAR_W: i32 = 9;
 
 /// 一帧的布局事实（首帧与每次重绘都返回，供断言与诊断）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FrameStats {
     /// 画出来的正文行数。
     pub text_rows: usize,
@@ -290,6 +290,8 @@ pub struct FrameStats {
     pub scrollbar: Option<crate::scrollbar::Layout>,
     /// **D02**：这一帧画出来的水平滚动条几何。
     pub hscrollbar: Option<crate::scrollbar::Layout>,
+    /// **E16**：状态栏各段的客户区 x 范围与文字（左→右）。
+    pub status_segments: Vec<(i32, i32, String)>,
 }
 
 /// 绘制失败的原因（**不 panic**：画不出来应当是「窗口空着但进程活着」）。
@@ -3421,6 +3423,19 @@ pub fn draw_frame(
                 let mut sz = SIZE::default();
                 if GetTextExtentPoint32W(hdc, frame.status, &mut sz).as_bool() {
                     stats.status_width_px = sz.cx;
+                }
+                // **E16**：把绘制出来的状态栏按 `" · "` 切成可命中段。
+                let text = String::from_utf16_lossy(frame.status);
+                let mut x = rc.left;
+                let mut seg = SIZE::default();
+                let mut sep = SIZE::default();
+                let sep_u: Vec<u16> = " · ".encode_utf16().collect();
+                let _ = GetTextExtentPoint32W(hdc, &sep_u, &mut sep);
+                for part in text.split(" · ") {
+                    let u: Vec<u16> = part.encode_utf16().collect();
+                    let _ = GetTextExtentPoint32W(hdc, &u, &mut seg);
+                    stats.status_segments.push((x, x + seg.cx, part.to_string()));
+                    x += seg.cx + sep.cx;
                 }
             }
             SelectObject(hdc, old);

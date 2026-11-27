@@ -885,6 +885,8 @@ struct AppState {
     search_bar: Option<SearchBar>,
     /// **E17**：搜索条右侧按钮的命中矩形（上一帧画出去的那份）。
     search_buttons: Vec<view::SearchButton>,
+    /// **E16**：状态栏各段的命中矩形与文字（上一帧画出去的那份）。
+    status_segments: Vec<(crate::chrome::Rect, String)>,
     /// **B12**：上一个未配对的高代理 UTF-16 码元（`WM_CHAR` 两条消息合成一个
     /// 非 BMP 字符）。没有待配对时为 `None`。
     high_surrogate: Option<u16>,
@@ -1335,6 +1337,7 @@ impl AppState {
             backup_notice: None,
             search_bar: None,
             search_buttons: Vec::new(),
+            status_segments: Vec::new(),
             high_surrogate: None,
             wheel_accum: 0,
             colours: Vec::new(),
@@ -6114,12 +6117,12 @@ pub fn run_window(
 
     let (first_frame, painted) = with_cell(|c| {
         (
-            c.first_stats.unwrap_or_default(),
+            c.first_stats.clone().unwrap_or_default(),
             // 「真的画了」的判据：状态栏被 GDI 接受**且**正文本至少画了一行。
             // 只判状态栏不足以证明正文渲染成功（R2 时正文只有一行自检文字）。
             c.first_stats
-                .map(|s| s.status_units > 0 && (s.text_rows > 0 || !s.filled))
-                .unwrap_or(false),
+                .as_ref()
+                .is_some_and(|s| s.status_units > 0 && (s.text_rows > 0 || !s.filled)),
         )
     });
 
@@ -11625,6 +11628,25 @@ fn preview_contains(run: &WindowRun, x: i32, y: i32) -> bool {
     })
 }
 
+/// **E16**：状态栏「行 N」段 → 打开 ``Ctrl+G`` 输入条。
+fn status_segment_click(hwnd: HWND, x: i32, y: i32) -> bool {
+    let text = with_cell(|c| {
+        c.state.as_ref().and_then(|s| {
+            s.status_segments
+                .iter()
+                .find(|(rect, _)| rect.contains(x, y))
+                .map(|(_, t)| t.clone())
+        })
+    });
+    let Some(text) = text else {
+        return false;
+    };
+    if text.trim_start().starts_with("行 ") {
+        open_prompt(hwnd);
+    }
+    true
+}
+
 /// **E17**：命中搜索条右侧按钮并执行对应动作。返回 `true` = 已消费这次点击。
 fn search_button_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32) -> bool {
     if run.search.is_none() {
@@ -11837,6 +11859,10 @@ fn apply_click(
     }
     // **E17**：搜索条右侧按钮先于「整条吞掉」判定。
     if search_button_click(hwnd, run, x, y) {
+        return;
+    }
+    // **E16**：状态栏「行 N」段可点，打开 ``Ctrl+G`` 输入条。
+    if status_segment_click(hwnd, x, y) {
         return;
     }
     if top_channel_contains(hwnd, run, x, y) || status_bar_contains(hwnd, x, y) {
@@ -14893,6 +14919,21 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
         if let Some(s) = c.state.as_mut() {
             s.scrollbar_last = stats.scrollbar;
             s.hscrollbar_last = stats.hscrollbar;
+            s.status_segments = stats
+                .status_segments
+                .iter()
+                .map(|(l, r, t)| {
+                    (
+                        crate::chrome::Rect {
+                            left: *l,
+                            top: h - stats.status_bar_height,
+                            right: *r,
+                            bottom: h,
+                        },
+                        t.clone(),
+                    )
+                })
+                .collect();
         }
     });
     // **批次 1.3（FR-2.6 后半）**：把输入法的合成串 / 候选窗口贴到光标处。
@@ -15012,7 +15053,7 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
             s.pending = DirtyRegion::none();
         }
         if first && c.first_stats.is_none() {
-            c.first_stats = Some(stats);
+            c.first_stats = Some(stats.clone());
         }
         first
     });
@@ -15889,7 +15930,7 @@ mod tests {
         // 快照 = 进门前那一刻的 `CELL`（含 `state` / `first_stats` / `trace` 三项）。
         let saved = with_cell(|c| WindowCell {
             state: c.state.clone(),
-            first_stats: c.first_stats,
+            first_stats: c.first_stats.clone(),
             trace: c.trace,
         });
         // 基线：装一份**空白** `AppState`（`state` 本身在，九个模式字段全空）。
@@ -16539,6 +16580,34 @@ mod tests {
                 "保存后标签脏点必须清掉"
             );
         });
+        drop(gate);
+    }
+
+    #[test]
+    fn status_position_segment_opens_goto() {
+        // **E16**：状态栏「行 N」段可点，等价于 Ctrl+G。
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "status-goto",
+            ".txt",
+            b"aa\n",
+        );
+        let _run = run_with_one_document(&file);
+        with_cell(|c| {
+            c.state.as_mut().unwrap().status_segments = vec![(
+                crate::chrome::Rect {
+                    left: 0,
+                    top: 500,
+                    right: 60,
+                    bottom: 600,
+                },
+                "行 12".to_string(),
+            )];
+        });
+        let hwnd = HWND(std::ptr::null_mut());
+        assert!(status_segment_click(hwnd, 10, 520));
+        with_cell(|c| assert!(c.state.as_ref().unwrap().prompt.is_some()));
         drop(gate);
     }
 
