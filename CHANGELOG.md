@@ -6,6 +6,17 @@
 
 ## [未发布]
 
+> ### 修复（双击目录展开又立刻收起）
+>
+> `WM_LBUTTONDOWN` 对双击的第一击和第二击各投一次 `ClickAt`，`tree_click` 两次都
+> `toggle`：目录展开后立刻收起，用户看到「双击没反应」。
+>
+> **改动**：树行只在 `clicks == 1` 时 toggle；双击第二次是 no-op（文件双击仍由
+> 第一次单击打开）。
+>
+> **验证**：新增 `tree_double_click_toggles_once`；
+> `cargo test -p projectdocs-shell` **993 passed / 0 failed**。
+
 > ### 文档对账（`--help` 补新键位）
 >
 > `--help` 的键位表还停在 D/E 批之前：没有 `Ctrl+N` / `Ctrl+O` /

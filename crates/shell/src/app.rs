@@ -11726,6 +11726,11 @@ fn scrollbar_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, drag: bool) 
     true
 }
 
+/// **E18**：双击的第二次点击不该再 toggle 一次目录（第一次已展开）。
+fn tree_click_should_toggle(clicks: u8) -> bool {
+    clicks == 1
+}
+
 fn apply_click(
     hwnd: HWND,
     run: &mut WindowRun,
@@ -11869,7 +11874,9 @@ fn apply_click(
     });
     match crate::filetree::hit_test(&tree_layout, x, y) {
         crate::filetree::TreeHit::Row(i) => {
-            if !drag {
+            // **E18**：双击只算一次。`WM_LBUTTONDOWN` 会对第一击和第二击各发一次；
+            // 两次都 toggle 会让目录「展开又立刻收起」，净效果等于没反应。
+            if !drag && tree_click_should_toggle(clicks) {
                 tree_click(hwnd, run, i);
             }
             return;
@@ -16445,6 +16452,13 @@ mod tests {
             );
         });
         drop(gate);
+    }
+
+    #[test]
+    fn tree_double_click_toggles_once() {
+        // **E18**：第一次按下 toggle，第二次（双击）不再 toggle。
+        assert!(tree_click_should_toggle(1));
+        assert!(!tree_click_should_toggle(2));
     }
 
     #[test]
