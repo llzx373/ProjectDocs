@@ -68,7 +68,7 @@ pub fn limit_mb() -> u64 {
     }
     settings_path()
         .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|t| parse_limit(&t))
+        .and_then(|t| crate::settings::Settings::parse(&t).get_u64("convert_limit_mb"))
         .unwrap_or(1024)
 }
 
@@ -81,32 +81,21 @@ pub fn settings_path() -> Option<std::path::PathBuf> {
     })
 }
 
-/// 从设置文本里取 `convert_limit_mb`（纯函数，测试用）。
-pub fn parse_limit(text: &str) -> Option<u64> {
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let (key, value) = line.split_once('=')?;
-        if key.trim() == "convert_limit_mb" {
-            return value.trim().parse().ok().filter(|v| *v > 0);
-        }
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn settings_file_parses_limit() {
-        assert_eq!(parse_limit("# x\nconvert_limit_mb=2048\n"), Some(2048));
-        assert_eq!(parse_limit("  convert_limit_mb = 64 \n"), Some(64));
-        assert_eq!(parse_limit("convert_limit_mb=0"), None);
-        assert_eq!(parse_limit("other=1"), None);
-        assert_eq!(parse_limit("garbage"), None);
+        assert_eq!(
+            crate::settings::Settings::parse("# x\nconvert_limit_mb=2048\n")
+                .get_u64("convert_limit_mb"),
+            Some(2048)
+        );
+        assert_eq!(crate::settings::Settings::parse("  convert_limit_mb = 64 \n").get_u64("convert_limit_mb"), Some(64));
+        assert_eq!(crate::settings::Settings::parse("convert_limit_mb=0").get_u64("convert_limit_mb"), None);
+        assert_eq!(crate::settings::Settings::parse("other=1").get_u64("convert_limit_mb"), None);
+        assert_eq!(crate::settings::Settings::parse("garbage").get_u64("convert_limit_mb"), None);
     }
 
     #[test]

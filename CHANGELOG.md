@@ -6,6 +6,14 @@
 
 ## [未发布]
 
+> ### 接入（转换上限走统一设置模型）
+>
+> `convert_limit_mb` 之前由 `save_format::parse_limit` 单独解析；现在改用
+> `settings::Settings`，为设置页面 P1 打好单一入口。
+>
+> **验证**：`cargo test -p projectdocs-shell save_format::tests::settings_file_parses_limit`；
+> `cargo build --release` 零警告。
+
 > ### 新增（设置文件模型 P1）
 >
 > 设置页面尚未实现；先落地 `settings.txt` 的解析/写回模型：`key=value`、`#` 注释、
