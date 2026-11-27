@@ -6,6 +6,30 @@
 
 ## [未发布]
 
+> ### 新增（设置页 P2：正文字号 / 行高，重启生效）
+>
+> `font.size`（8–32，默认 15 px）与 `font.line_height`（12–48，默认 20 px）从
+> 「内置常量」变成可改的第 11 / 12 个键。
+>
+> **改动**：
+> 1. 新增 `view::FontMetrics { size_px, line_height_px }`：**行高 = max(行距, 字号)**
+>    —— 行高必须容得下字体本身，绘制（`Geometry::measure`）与命中
+>    （`body_metrics` / `scaled_line_height`）都读这一条，于是「屏幕上一行多高」
+>    与「PageDown 走几行」永远是同一个数。
+> 2. 正文字体在每帧的 `Resources::new` 里按 `frame.font` 建（字号 × DPI）；
+>    字体度量缓存的键从 `scale` 扩成 `(scale, 字号)`，不会把旧字号的度量用在
+>    新字号上。
+> 3. 首帧前从 `settings.txt` 读一次（`RuntimePrefs` → `view::set_font_metrics`），
+>    启动即按用户字号排版。
+> 4. **重启生效**：字号 / 行高参与字体对象、行高、列宽、光标换算与各侧栏容量，
+>    运行期换字号要重算的缓存比状态栏还多；schema 写 `Apply::Restart`，页面显示
+>    「需重启」，`settings.txt` 立即落盘。
+>
+> **验证**：`cargo test -p projectdocs-shell`（1099 passed / 1 ignored）——
+> 像素测试同样高度下「大字号 = 字更宽 + 列数更少 + 行数更少」；夹紧规则单测
+> （行距 < 字号时按字号、范围夹紧）；页面（`16 px` / `Apply::Restart`）与 app 级
+> （落盘、本次运行字号不变）各一条。
+>
 > ### 新增（设置页 P2：滚动条宽度）
 >
 > `scrollbar.width`（8–24，默认 14）从「内置常量」变成可改、立即生效的第 10 个键。

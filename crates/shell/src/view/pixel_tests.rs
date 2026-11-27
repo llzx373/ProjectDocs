@@ -132,6 +132,7 @@ pub(super) fn blank<'a>(theme: &'a Theme, status: &'a [u16], rows: &'a [Rendered
         show_line_numbers: true,
         show_status_bar: true,
         scrollbar_width: crate::scrollbar::WIDTH,
+        font: super::FontMetrics::DEFAULT,
         message: None,
         search_buttons: &[],
         convert: None,
@@ -1005,6 +1006,77 @@ fn the_painted_scrollbar_width_follows_the_frame_field() {
             "画出来的轨道宽度必须等于 Frame 的 {width}"
         );
     }
+}
+
+// ── P2：正文字号 / 行高 ──────────────────────────────────────────────────
+
+/// 字号变大 → 字更宽、一屏列数变少、同样高度画得下的行数变少。
+///
+/// # 它怎么才会红
+///
+/// 只把 `Resources` 的字体换大、`Geometry::measure` 仍按常量算行高/字宽 →
+/// 列数不变（或光标位置比字宽偏），这正是「字号设置只改了字、没改布局」的样子。
+#[test]
+fn larger_fonts_widen_glyphs_and_shrink_the_grid() {
+    let theme = Theme::ALL[0];
+    let rows: Vec<_> = (0..10).map(|_| row("abcdefghij")).collect();
+    let mut small = blank(&theme, &[], &rows);
+    small.font = super::FontMetrics {
+        size_px: 10,
+        line_height_px: 12,
+    };
+    let mut big = blank(&theme, &[], &rows);
+    big.font = super::FontMetrics {
+        size_px: 24,
+        line_height_px: 30,
+    };
+    let (_, s) = render(&small, 400, 200);
+    let (_, b) = render(&big, 400, 200);
+    assert!(
+        b.char_width_px > s.char_width_px,
+        "大字号的字宽必须更大（{} vs {}）",
+        b.char_width_px,
+        s.char_width_px
+    );
+    assert!(
+        b.columns_per_row < s.columns_per_row,
+        "大字号一屏列数必须更少（{} vs {}）",
+        b.columns_per_row,
+        s.columns_per_row
+    );
+    assert!(
+        b.text_rows < s.text_rows,
+        "大字号一屏行数必须更少（{} vs {}）",
+        b.text_rows,
+        s.text_rows
+    );
+}
+
+/// 行高夹紧规则：行距小于字号时按字号算（绘制与命中同一条）。
+#[test]
+fn the_effective_line_height_never_drops_below_the_font_size() {
+    let m = super::FontMetrics {
+        size_px: 24,
+        line_height_px: 20,
+    };
+    assert_eq!(m.effective_line_height(), 24);
+    let m = super::FontMetrics {
+        size_px: 12,
+        line_height_px: 30,
+    };
+    assert_eq!(m.effective_line_height(), 30);
+    assert_eq!(super::FontMetrics::DEFAULT.effective_line_height(), 20);
+    assert_eq!(
+        super::FontMetrics {
+            size_px: 99,
+            line_height_px: 99
+        }
+        .clamped(),
+        super::FontMetrics {
+            size_px: 32,
+            line_height_px: 48
+        }
+    );
 }
 
 // ── P1：设置页（只读） ───────────────────────────────────────────────────

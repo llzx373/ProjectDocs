@@ -1,6 +1,6 @@
 # 设置页面规划（草案）
 
-> 状态：**P1 已实现；P2 进行中**（存储、schema 与 10 个键的编辑已完成，其余外观 /
+> 状态：**P1 已实现；P2 进行中**（存储、schema 与 12 个键的编辑已完成，其余外观 /
 > 编辑器项还没有渲染层接线）；P3–P6 仍是计划。
 >
 > P1 的交付范围：`Ctrl+,` 打开自绘模态页（`settings_page` + `view::draw_settings_panel`），
@@ -10,7 +10,7 @@
 >
 > P2 已交付的部分：`settings.txt` 的**原子写回**（`settings_store`，失败回滚）、
 > 设置项的**类型 schema**（`settings_schema`：开关 / 整数区间 / 枚举 / 文本，
-> 含范围校验与应用时机），以及 10 个键的编辑 —— `theme` / `wrap` / `show_line_numbers` / `show_status_bar`（重启生效）/ `scrollbar.width` /
+> 含范围校验与应用时机），以及 12 个键的编辑 —— `theme` / `wrap` / `show_line_numbers` / `show_status_bar`（重启生效）/ `scrollbar.width` / `font.size` / `font.line_height`（重启生效）/
 > `mouse_wheel_lines` / `caret_blink_ms`（立即生效）、`indent.style` /
 > `indent.width`（下次打开）、`convert_limit_mb`（下次保存），
 > `←→` 改值、`Backspace` 恢复默认、即时写盘、失败不生效。**其余可调项仍只有
@@ -215,10 +215,10 @@
    打开、`Esc` 关闭；页面开着时字符与快捷键不进正文。
 2. **P2 外观与编辑器**：主题、字体、行高、Tab、行号、状态栏、换行、滚轮。
    **进行中**：存储（原子写回 + 失败回滚）、schema（类型 / 范围 / 应用时机）与
-   10 个键（`theme` / `wrap` / `mouse_wheel_lines` / `caret_blink_ms` /
+   12 个键（`theme` / `wrap` / `mouse_wheel_lines` / `caret_blink_ms` /
    `show_line_numbers` / `show_status_bar`（重启生效）/ `scrollbar.width` /
-   `indent.style` / `indent.width` / `convert_limit_mb`）已交付；
-   字体 / 行高还没有渲染层接线。
+   `font.size` / `font.line_height`（重启生效）/ `indent.style` / `indent.width` /
+   `convert_limit_mb`）已交付；只剩**字体族**（`font.family`）没有接线。
 3. **P3 文件/编码/保存**：转码目标、上限、自动保存、备份。
 4. **P4 搜索/侧栏/标签**。
 5. **P5 键位自定义**（含冲突检测）。

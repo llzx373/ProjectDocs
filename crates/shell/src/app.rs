@@ -6827,6 +6827,11 @@ pub fn run_window(
     view::set_show_status_bar(prefs.show_status_bar);
     // **P2**：滚动条宽度同样首帧即生效（绘制侧每帧读它）。
     view::set_scrollbar_width(prefs.scrollbar_width);
+    // **P2**：正文字号 / 行高同样首帧即生效（字体在每帧 `Resources::new` 里建）。
+    view::set_font_metrics(view::FontMetrics {
+        size_px: prefs.font_size,
+        line_height_px: prefs.font_line_height,
+    });
     let run = WindowRun {
         hwnd,
         documents: crate::documents::Documents::single(buffer),
@@ -15909,6 +15914,7 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
         show_line_numbers,
         show_status_bar: view::show_status_bar(),
         scrollbar_width: view::scrollbar_width(),
+        font: view::font_metrics(),
         scroll_total: total_lines,
         x_offset: x_offset,
         scroll_columns: scroll_columns,
@@ -16241,6 +16247,8 @@ struct RuntimePrefs {
     show_line_numbers: bool,
     show_status_bar: bool,
     scrollbar_width: i32,
+    font_size: i32,
+    font_line_height: i32,
 }
 
 impl Default for RuntimePrefs {
@@ -16251,6 +16259,8 @@ impl Default for RuntimePrefs {
             show_line_numbers: true,
             show_status_bar: true,
             scrollbar_width: crate::scrollbar::WIDTH,
+            font_size: view::FontMetrics::DEFAULT.size_px,
+            font_line_height: view::FontMetrics::DEFAULT.line_height_px,
         }
     }
 }
@@ -16292,6 +16302,16 @@ fn startup_prefs() -> RuntimePrefs {
             &settings,
             "scrollbar.width",
             crate::scrollbar::WIDTH,
+        ),
+        font_size: crate::settings_schema::int_or(
+            &settings,
+            "font.size",
+            view::FontMetrics::DEFAULT.size_px,
+        ),
+        font_line_height: crate::settings_schema::int_or(
+            &settings,
+            "font.line_height",
+            view::FontMetrics::DEFAULT.line_height_px,
         ),
     }
 }
@@ -20576,6 +20596,44 @@ mod tests {
         assert_eq!(crate::view::scrollbar_width(), 15, "立即生效");
         let item = run.settings.as_ref().unwrap().selected_item().unwrap();
         assert_eq!(item.value, "15 px");
+        drop(gate);
+    }
+
+    #[test]
+    fn settings_edit_font_size_persists_and_is_marked_restart() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "settings-edit-font",
+            ".txt",
+            b"aa\n",
+        );
+        let mut run = run_with_one_document(&file);
+        let dir = projectdocs_testutil::TempDir::new("shell/app", "settings-edit-font");
+        let path = dir.path().join("settings.txt");
+        let hwnd = open_settings_at(&mut run, path.clone());
+        settings_query(&mut run, hwnd, "font.size");
+        assert_eq!(
+            run.settings.as_ref().unwrap().selected_item().unwrap().key,
+            "font.size"
+        );
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Activate));
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Adjust(1)));
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("font.size=16"));
+        let page = run.settings.as_ref().unwrap();
+        let item = page.selected_item().unwrap();
+        assert_eq!(item.value, "16 px");
+        assert_eq!(
+            page.selected_spec().unwrap().apply,
+            crate::settings_schema::Apply::Restart
+        );
+        assert_eq!(
+            crate::view::font_metrics().size_px,
+            15,
+            "重启项：本次运行的字号不变"
+        );
         drop(gate);
     }
 

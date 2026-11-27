@@ -570,6 +570,27 @@ fn scrollbar_width_is_an_editable_live_int_in_pixels() {
 }
 
 #[test]
+fn font_metrics_are_restart_ints_in_pixels() {
+    let mut page = fresh_page();
+    focus_item(&mut page, "font.size");
+    assert_eq!(page.selected_item().unwrap().value, "15 px");
+    let edit = edit_of(page.apply(Action::Adjust(1), 10));
+    assert_eq!(edit.value, Value::Int(16));
+    assert_eq!(edit.apply, Apply::Restart);
+    assert!(page.commit_edit(&edit));
+    assert_eq!(page.selected_item().unwrap().value, "16 px");
+
+    let mut page = fresh_page();
+    focus_item(&mut page, "font.line_height");
+    assert_eq!(page.selected_item().unwrap().value, "20 px");
+    let edit = edit_of(page.apply(Action::Adjust(1), 10));
+    assert_eq!(edit.value, Value::Int(21));
+    assert_eq!(edit.apply, Apply::Restart);
+    assert!(page.commit_edit(&edit));
+    assert_eq!(page.selected_item().unwrap().value, "21 px");
+}
+
+#[test]
 fn env_sourced_items_refuse_edits_and_explain_why() {
     let env = Env::from_pairs(&[("PDC_THEME", "monokai")]);
     let live = Live {
@@ -635,7 +656,7 @@ fn only_schema_backed_items_are_editable() {
     let builtin = page
         .items()
         .iter()
-        .find(|i| i.key == "font.size")
+        .find(|i| i.key == "font.family")
         .unwrap();
     assert!(
         !builtin.editable(),
@@ -644,7 +665,7 @@ fn only_schema_backed_items_are_editable() {
     assert!(builtin.blocked_reason().unwrap().contains("内置"));
     let planned = page.items().iter().find(|i| i.key == "minimap").unwrap();
     assert!(planned.blocked_reason().unwrap().contains("未接线"));
-    // 十个已接线的键都可改（默认来源）。
+    // 十二个已接线的键都可改（默认来源）。
     for key in [
         "theme",
         "wrap",
@@ -658,6 +679,9 @@ fn only_schema_backed_items_are_editable() {
         "show_line_numbers",
         // **P2 第四轮**：状态栏开关（重启生效）。
         "show_status_bar",
+        // **P2 第五轮**：正文字号 / 行高（重启生效）。
+        "font.size",
+        "font.line_height",
     ] {
         let item = page.items().iter().find(|i| i.key == key).unwrap();
         assert!(item.editable(), "{key} 应该可改（来源 {:?}）", item.source);

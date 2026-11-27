@@ -356,6 +356,11 @@ pub struct Frame<'a> {
     /// 缺省 `scrollbar::WIDTH`；绘制时传给 `scrollbar::layout_with_width`，
     /// 命中用的是这一帧缓存下来的矩形，所以两者不会分叉。
     pub scrollbar_width: i32,
+    /// **P2**：正文字体度量（字号 / 行高，重启生效）。
+    ///
+    /// 它同时喂给 `Resources::new`（建字体）与 `Geometry::measure`（算行高与列宽），
+    /// 所以「字多大」与「一行多高」不可能各说各话。
+    pub font: FontMetrics,
     /// 打开失败时的提示：画在正文区，替代文本内容。
     pub message: Option<&'a [u16]>,
     /// **E16**：保存转码的前台进度 `(百分比, 是否暂停)`。
@@ -2169,8 +2174,9 @@ impl Resources {
     ///
     /// 一帧建一次画刷（与批次 0.4 之前**同样是 9 个**），换主题只是换那次创建的
     /// 入参。所以「`F6` 切主题」不会让滚动路径多任何一个 GDI 调用。
-    fn new(scale: f32, ui: &crate::theme::UiColours) -> Result<Self, DrawFault> {
-        let body_h = scale_px(BODY_FONT_HEIGHT, scale);
+    fn new(scale: f32, ui: &crate::theme::UiColours, font: FontMetrics) -> Result<Self, DrawFault> {
+        // **P2**：正文字号来自设置（`font.size`）；负值 = 字面高度。
+        let body_h = -scale_px(font.size_px.max(1), scale);
         let gutter_h = scale_px(GUTTER_FONT_HEIGHT, scale);
         let status_h = scale_px(STATUS_FONT_HEIGHT, scale);
         Ok(Self {
@@ -2340,11 +2346,15 @@ pub fn body_metrics(
     rows_drawn: usize,
     show_line_numbers: bool,
 ) -> (i32, i32, i32) {
-    let fallback_row = scaled_line_height(scale);
+    let metrics = font_metrics();
+    // **P2**：字号 / 行高来自设置；行高下限 = `max(行距, 字号)`（与绘制侧同一条）。
+    let fallback_row = scale_px(metrics.effective_line_height(), scale).max(1);
     // 兜底字宽：只在拿不到 GDI 度量时才用（Consolas 的 `tmAveCharWidth / tmHeight`
     // 约 7/20，混排汉字后略宽）。
     let fallback_char = ((fallback_row as f32 * 0.55) as i32).max(1);
-    let (char_w, row_h) = measure_body_font(scale).unwrap_or((fallback_char, fallback_row));
+    let (char_w, row_h) = measure_body_font(scale, metrics.size_px)
+        .map(|(cw, th)| (cw, th.max(fallback_row)))
+        .unwrap_or((fallback_char, fallback_row));
     // 以下三行与 `Geometry::measure` **逐字相同**（那条是绘制侧的唯一来源）。
     let last = top_line.saturating_add(rows_drawn.saturating_sub(1) as u64);
     let digits = digit_count(last.saturating_add(1)).max(5) as i32;
@@ -2374,29 +2384,30 @@ pub fn body_metrics(
 /// 字体度量只取决于 `scale`（字体名与字号都是常量），所以按 `scale` 缓存是安全的。
 /// 进程内 scale 只会在 `WM_DPICHANGED` 时变，且数量是个别几个 —— 缓存表用
 /// 一个 `Mutex<Vec<(f32, (i32, i32))>>` 就够，读路径上是一次比较 + 一次拷贝。
-fn measure_body_font(scale: f32) -> Option<(i32, i32)> {
+fn measure_body_font(scale: f32, size_px: i32) -> Option<(i32, i32)> {
     use std::sync::Mutex;
-    static CACHE: Mutex<Vec<(f32, Option<(i32, i32)>)>> = Mutex::new(Vec::new());
+    // **P2**：缓存键是 `(scale, 字号)` —— 字号来自设置，进程里可能是非缺省值。
+    static CACHE: Mutex<Vec<((f32, i32), Option<(i32, i32)>)>> = Mutex::new(Vec::new());
     if let Some(hit) = CACHE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
-        .find(|(s, _)| (*s - scale).abs() < 0.001)
+        .find(|((s, z), _)| (*s - scale).abs() < 0.001 && *z == size_px)
         .map(|(_, v)| *v)
     {
         return hit;
     }
-    let measured = measure_body_font_uncached(scale);
+    let measured = measure_body_font_uncached(scale, size_px);
     CACHE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push((scale, measured));
+        .push(((scale, size_px), measured));
     measured
 }
 
 /// [`measure_body_font`] 的未缓存实现（每次都真的问 GDI）。
-fn measure_body_font_uncached(scale: f32) -> Option<(i32, i32)> {
-    let font = Font::new(BODY_FACE, scale_px(BODY_FONT_HEIGHT, scale), true)?;
+fn measure_body_font_uncached(scale: f32, size_px: i32) -> Option<(i32, i32)> {
+    let font = Font::new(BODY_FACE, -scale_px(size_px.max(1), scale), true)?;
     // SAFETY: `CreateCompatibleDC(None)` 返回一个内存 DC，本函数的 `Drop` 都会释放。
     let hdc = unsafe { CreateCompatibleDC(None) };
     if hdc.0.is_null() {
@@ -2409,7 +2420,7 @@ fn measure_body_font_uncached(scale: f32) -> Option<(i32, i32)> {
         let ok = GetTextMetricsW(hdc, &mut tm).as_bool();
         SelectObject(hdc, old);
         if ok && tm.tmAveCharWidth > 0 && tm.tmHeight > 0 {
-            Some((tm.tmAveCharWidth, tm.tmHeight.max(scale_px(LINE_HEIGHT, scale))))
+            Some((tm.tmAveCharWidth, tm.tmHeight))
         } else {
             None
         }
@@ -2439,7 +2450,7 @@ fn measure_body_font_uncached(scale: f32) -> Option<(i32, i32)> {
 /// 一旦字体或 DPI 变化，这个数会由 `Geometry::measure` 的真实度量接管（它才是绘制时用的）。
 #[inline]
 pub fn scaled_line_height(scale: f32) -> i32 {
-    scale_px(LINE_HEIGHT, scale).max(1)
+    scale_px(font_metrics().effective_line_height(), scale).max(1)
 }
 
 /// **P4b**：当前 DPI 下的正文左侧内边距（物理像素）。
@@ -2455,6 +2466,60 @@ pub fn scaled_text_left_pad(scale: f32) -> i32 {
 #[inline]
 pub fn scaled_text_top_pad(scale: f32) -> i32 {
     scale_px(TEXT_TOP_PAD, scale)
+}
+
+/// 正文字体的两个度量（设置项 `font.size` / `font.line_height`）。
+///
+/// 单位是 **96 DPI 下的逻辑像素**（与 `LINE_HEIGHT` / `BODY_FONT_HEIGHT` 同一套），
+/// 进 GDI 之前统一过 `scale`。
+///
+/// # 为什么行高要取两者较大值
+///
+/// 行高必须容得下字体本身：字号 24、行高 20 时若按 20 排行，字会压到下一行。
+/// [`FontMetrics::effective_line_height`] 就是这条夹紧规则，绘制（`Geometry`）
+/// 与命中（`body_metrics` / `scaled_line_height`）都读它 —— 于是「屏幕上一行多高」
+/// 与「PageDown 走几行」永远是同一个数。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FontMetrics {
+    /// 字号（px 高度，正数；进 GDI 时取负值表示「字面高度」）。
+    pub size_px: i32,
+    /// 行距（px，96 DPI）。
+    pub line_height_px: i32,
+}
+
+impl FontMetrics {
+    /// 与既有常量完全一致的缺省值（-15 字号 / 20 行高）。
+    pub const DEFAULT: Self = Self {
+        size_px: -BODY_FONT_HEIGHT,
+        line_height_px: LINE_HEIGHT,
+    };
+
+    /// 实际行高 = `max(行距, 字号)`。
+    pub fn effective_line_height(self) -> i32 {
+        self.line_height_px.max(self.size_px).max(1)
+    }
+
+    /// 夹到界面允许的范围（字号 8–32、行高 12–48）。
+    pub fn clamped(self) -> Self {
+        Self {
+            size_px: self.size_px.clamp(8, 32),
+            line_height_px: self.line_height_px.clamp(12, 48),
+        }
+    }
+}
+
+/// 当前正文字体度量（设置页改它需要重启：字体对象与布局缓存都按它建）。
+static FONT_METRICS: std::sync::Mutex<FontMetrics> =
+    std::sync::Mutex::new(FontMetrics::DEFAULT);
+
+/// 装当前字体度量（启动时读设置一次）。
+pub fn set_font_metrics(metrics: FontMetrics) {
+    *FONT_METRICS.lock().unwrap_or_else(|e| e.into_inner()) = metrics.clamped();
+}
+
+/// 当前正文字体度量。
+pub fn font_metrics() -> FontMetrics {
+    *FONT_METRICS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// 当前竖直滚动条宽度（物理像素；设置 `scrollbar.width`，8–24）。
@@ -2554,6 +2619,7 @@ impl Geometry {
         top_line: u64,
         scale: f32,
         show_line_numbers: bool,
+        min_line_px: i32,
     ) -> Self {
         // SAFETY: hdc 由调用方保证有效（在 BeginPaint/EndPaint 之间）。
         let mut tm = TEXTMETRICW::default();
@@ -2572,7 +2638,7 @@ impl Geometry {
         // 而实际字体的 `tmHeight` 在 200% 缩放下是 36 px —— 取 `max` 之后行距就是 36。
         // 字体度量由 GDI 按**已选入的字体**给出，字体本身已按 `scale` 建好，
         // 所以 `char_w` / `line_h` 天然是缩放后的物理像素，不要再乘一次。
-        let row_h = line_h.max(scale_px(LINE_HEIGHT, scale));
+        let row_h = line_h.max(scale_px(min_line_px.max(1), scale));
         let baseline_off = if ok {
             // 单元格内垂直居中：把 (row_h - line_h) 的一半放到上面。
             (row_h - line_h) / 2 + tm.tmAscent
@@ -2844,7 +2910,7 @@ pub fn draw_frame(
     // `text_top - top_pad` 就是它：chrome 时 = `body.top`，classic 时 = `tab_h`。
     let body_top = text_top - top_pad;
 
-    let res = Resources::new(scale, ui)?;
+    let res = Resources::new(scale, ui, frame.font)?;
     // （`content_right` 已在上文算好 —— 它是正文区右缘，预览关着时等于客户区右缘。）
 
     // ── 1) 背景：**只填脏区域** ────────────────────────────────────────
@@ -3093,6 +3159,7 @@ pub fn draw_frame(
                 frame.top_line,
                 scale,
                 frame.show_line_numbers,
+                frame.font.effective_line_height(),
             );
             stats.gutter_width = geo.gutter_w;
             stats.char_width_px = geo.char_w;
@@ -5662,7 +5729,7 @@ mod tests {
     /// 用法：`cargo test -p projectdocs-shell measure_gdi -- --ignored --nocapture`。
     fn measure_gdi(scale: f32, text: &str) -> Option<i32> {
         // 字体与颜色无关（主题只换色值），所以这里取默认主题即可。
-        let res = Resources::new(scale, &crate::theme::UiColours::DARK).ok()?;
+        let res = Resources::new(scale, &crate::theme::UiColours::DARK, FontMetrics::DEFAULT).ok()?;
         let wide = to_wide(text);
         let mut sz = SIZE::default();
         // SAFETY: 内存 DC，句柄有效且在本函数内释放。

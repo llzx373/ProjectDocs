@@ -300,6 +300,16 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
     let (status_bar, status_bar_source) = pref_bool(file, "show_status_bar", true);
     let (scrollbar_width, scrollbar_width_source) =
         pref_int(file, "scrollbar.width", crate::scrollbar::WIDTH);
+    let (font_size, font_size_source) = pref_int(
+        file,
+        "font.size",
+        crate::view::FontMetrics::DEFAULT.size_px,
+    );
+    let (font_line_height, font_line_height_source) = pref_int(
+        file,
+        "font.line_height",
+        crate::view::FontMetrics::DEFAULT.line_height_px,
+    );
 
     // ── 1. 外观 ──────────────────────────────────────────────────────────
     // 主题：环境变量给的**启动值**与屏幕上的**当前值**可能是两个（`F6` 改过）。
@@ -332,19 +342,25 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
         "Consolas",
         "正文字体族；非等宽字体没有校验，排版按等宽假设",
     );
-    b.builtin(
+    b.add_raw(
         "font.size",
         Category::Appearance,
-        format!("{} px", -crate::view::BODY_FONT_HEIGHT),
-        "15 px",
-        "正文字号（像素高度；随 DPI 缩放）",
+        format!("{font_size} px"),
+        font_size.to_string(),
+        font_size_source,
+        "15",
+        "正文字号（像素高度；随 DPI 缩放）；**重启生效**",
+        true,
     );
-    b.builtin(
+    b.add_raw(
         "font.line_height",
         Category::Appearance,
-        format!("{} px", crate::view::LINE_HEIGHT),
-        "20 px",
-        "正文行高；与字号独立，改了会影响一屏行数",
+        format!("{font_line_height} px"),
+        font_line_height.to_string(),
+        font_line_height_source,
+        "20",
+        "正文行高（px）；小于字号时按字号算；**重启生效**",
+        true,
     );
     b.builtin(
         "ui_scale",
@@ -1379,6 +1395,8 @@ pub fn display_value(key: &str, value: &crate::settings_schema::Value) -> String
         ("mouse_wheel_lines", Value::Int(n)) => format!("{n} 行/格"),
         ("caret_blink_ms", Value::Int(n)) => format!("{n} ms"),
         ("scrollbar.width", Value::Int(n)) => format!("{n} px"),
+        ("font.size", Value::Int(n)) => format!("{n} px"),
+        ("font.line_height", Value::Int(n)) => format!("{n} px"),
         (_, other) => other.render(),
     }
 }
