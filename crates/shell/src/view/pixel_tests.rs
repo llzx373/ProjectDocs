@@ -279,7 +279,7 @@ fn tree_panel_pixels_show_background_edge_and_row_ink() {
     ];
     let tree_layout = crate::filetree::layout(&tree_rows, 300, 34, 24, 220, 0, 20);
     let panel = TreePanel {
-        selected: None,
+        selected: Some(0),
         layout: tree_layout.clone(),
         names: vec![to_wide("src"), to_wide("main.rs")],
         depths: vec![0, 1],
@@ -309,6 +309,11 @@ fn tree_panel_pixels_show_background_edge_and_row_ink() {
     assert!(
         ink(&canvas, (0, area.top + 30, 210, area.top + 44), tree_bg) > 5,
         "第一行必须真的留下字/箭头墨迹"
+    );
+    assert_eq!(
+        canvas.at(area.right - 10, tree_layout.rows[0].top + 5),
+        rgb(theme.ui.current_line_bg),
+        "选中行的底色必须是 current_bg"
     );
     assert_eq!(
         canvas.at(400, 100),
