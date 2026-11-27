@@ -9311,7 +9311,7 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
         v if v == K::VK_RIGHT.0 => out.push(ScrollOp::Edit(EditKey::Move(Motion::CharRight, sel))),
         v if v == K::VK_PRIOR.0 => out.push(ScrollOp::Edit(EditKey::Move(Motion::PageUp, sel))),
         v if v == K::VK_NEXT.0 => out.push(ScrollOp::Edit(EditKey::Move(Motion::PageDown, sel))),
-        v if v == K::VK_HOME.0 => out.push(ScrollOp::Edit(EditKey::Move(Motion::LineStart, sel))),
+        v if v == K::VK_HOME.0 => out.push(ScrollOp::Edit(EditKey::Move(Motion::LineStartSmart, sel))),
         v if v == K::VK_END.0 => out.push(ScrollOp::Edit(EditKey::Move(Motion::LineEnd, sel))),
         v if v == K::VK_RETURN.0 => out.push(ScrollOp::Edit(EditKey::Enter)),
         v if v == K::VK_BACK.0 => out.push(ScrollOp::Edit(EditKey::Backspace)),

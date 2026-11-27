@@ -6,6 +6,18 @@
 
 ## [未发布]
 
+> ### 新增（smart Home）
+>
+> `Home` 原来一律到第 0 列。缩进后的代码按 Home 会先跳到行首空白，再按一次才到
+> 文字 —— 与主流编辑器相反。
+>
+> **改动**：新增 `Motion::LineStartSmart`；`Home` 映射到它：先到首个非空白，
+> 已在那儿再到第 0 列。`Shift+Home` 走同一逻辑（扩选到目标）。
+>
+> **验证**：新增 `smart_home_goes_to_first_non_blank_then_column_zero`
+> （`"    foo"`：0→4、4→0、2→4；无缩进/空行不 panic）；`cargo test -p
+> projectdocs-shell` **959 passed / 0 failed**。
+
 > ### 新增（Ctrl+Backspace / Ctrl+Delete 按词删除）
 >
 > `key_ops` 的 Ctrl 组只列了方向键、Home/End、Z/Y 等；`Ctrl+Backspace` 与

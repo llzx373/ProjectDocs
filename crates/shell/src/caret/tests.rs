@@ -564,6 +564,19 @@ fn double_click_selects_a_word_and_triple_click_a_whole_line() {
 // ── 超长行 ──────────────────────────────────────────────────────────────
 
 #[test]
+fn smart_home_goes_to_first_non_blank_then_column_zero() {
+    // **D10**：Home 先到首个非空白；已在那儿再到第 0 列。
+    let mut m = Mem::new("    foo\n");
+    assert_eq!(step(&mut m, 0, Motion::LineStartSmart), 4);
+    assert_eq!(step(&mut m, 4, Motion::LineStartSmart), 0);
+    assert_eq!(step(&mut m, 2, Motion::LineStartSmart), 4);
+    // 没有缩进 / 空行：落在行首，不 panic。
+    let mut n = Mem::new("foo\n\n");
+    assert_eq!(step(&mut n, 1, Motion::LineStartSmart), 0);
+    assert_eq!(step(&mut n, 4, Motion::LineStartSmart), 4);
+}
+
+#[test]
 fn long_line_end_and_char_moves_go_beyond_the_first_window() {
     // **A04**：一行 1 MiB，`Row::text` 只有 64 KiB；End / ← / → 必须按真实行边界走。
     let mut m = Mem::from_bytes(vec![b'x'; 1 << 20]);

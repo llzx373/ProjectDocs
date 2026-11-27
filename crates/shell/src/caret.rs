@@ -464,7 +464,10 @@ pub enum Motion {
     /// 到下一个词首（`Ctrl+→`）。
     WordRight,
     /// 行首。
+    #[cfg_attr(not(test), allow(dead_code))]
     LineStart,
+    /// **D10**：智能行首 —— 先到首个非空白字符；已在那儿则到第 0 列。
+    LineStartSmart,
     /// 行尾。
     LineEnd,
     /// 文档首。
@@ -712,6 +715,16 @@ pub fn move_caret(
         Motion::CharLeft => write_head(c, char_left(src, &row, head, line), select),
         Motion::CharRight => write_head(c, next_char(src, &row, head, line, total), select),
         Motion::LineStart => write_head(c, row.start.unwrap_or(head), select),
+        Motion::LineStartSmart => {
+            let start = row.start.unwrap_or(head);
+            let indent = row
+                .text
+                .iter()
+                .position(|b| *b != b' ' && *b != b'\t')
+                .unwrap_or(row.text.len()) as u64;
+            let first = start + indent;
+            write_head(c, if head == first { start } else { first }, select)
+        }
         Motion::LineEnd => write_head(c, real_line_end(src, &row, line, len), select),
         Motion::WordLeft => write_head(c, word_left(src, &row, head, line), select),
         Motion::WordRight => write_head(c, word_right(src, &row, head, line, total), select),
