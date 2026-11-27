@@ -6,6 +6,24 @@
 
 ## [未发布]
 
+> ### 新增（设置文件原子写回）
+>
+> P2「改完即时保存」的前置：在此之前 `settings.rs` 只有 `parse` / `render`，
+> 程序**从未**创建过 `settings.txt` 的目录、也没有原子替换。这一步补齐写通道，
+> 先不接 UI（设置页仍只读）。
+>
+> **改动**：
+> 1. `settings::path()` 成为设置文件的**唯一**路径定义；`save_format::settings_path`
+>    改为转手 —— 两处各拼一次路径，迟早出现「保存写 A、读取读 B」而没人发现。
+> 2. `settings::load()` 读并解析；不存在 / 读不到 → `None`。
+> 3. `Settings::save_to` / `save`：临时文件（同目录、同主名 + `.pdcset.<pid>`）+
+>    `projectdocs_core::save::sys::replace_file`（`ReplaceFileW` / `MoveFileExW`）——
+>    复用保存文档那条已验证的纪律，不写第二份。失败时删临时文件、**旧文件原样保留**。
+>
+> **验证**：`cargo test -p projectdocs-shell settings::`（7 passed，新增 4 条：
+> roundtrip 保留注释与未知键且不留临时文件 / 自动建父目录 / 替换目标是目录时失败
+> 且不动旧文件 / 临时文件命名同目录且带 pid）。
+
 > ### 新增（设置页 P1：只读页与 `Ctrl+,`）
 >
 > 以前想知道「这一项现在到底谁说了算」只能去翻 `settings.txt` 和文档。现在 `Ctrl+,`

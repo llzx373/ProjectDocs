@@ -65,12 +65,11 @@ pub fn limit_mb() -> u64 {
 }
 
 /// 设置文件路径；取不到 `%LOCALAPPDATA%` 时返回 `None`（静默用默认值）。
+///
+/// **唯一**的路径定义在 [`crate::settings::path`]：这里只是转手，避免两处各拼一次
+/// （否则「保存写 A、读取读 B」不会有任何测试发现）。
 pub fn settings_path() -> Option<std::path::PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(|base| {
-        std::path::PathBuf::from(base)
-            .join("ProjectDocs")
-            .join("settings.txt")
-    })
+    crate::settings::path()
 }
 
 #[cfg(test)]

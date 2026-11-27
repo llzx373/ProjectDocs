@@ -67,6 +67,107 @@ impl Settings {
         }
         out
     }
+
+    /// 写到 `path`：**临时文件 + 原子替换**（与保存文档同一条纪律）。
+    ///
+    /// # 为什么用 `save::sys::replace_file` 而不是 `fs::write`
+    ///
+    /// 因为一次写了一半的设置比没有设置更糟：`settings.txt` 里多一行半截的数字，
+    /// 下一次启动就会把一个「用户从没写过的值」当成他的选择。`fs::rename` 在
+    /// Windows 上**不覆盖**已存在的目标，所以覆盖式替换只能走 `ReplaceFileW` /
+    /// `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)` —— 那两条已经由保存路径的
+    /// `replace_file` 实现并有自己的测试，这里复用它，不写第二份。
+    ///
+    /// # 失败时旧文件**原样保留**
+    ///
+    /// 替换是最后一步：写临时文件失败就删掉临时文件返回错误，替换失败同样删掉
+    /// 临时文件 —— 目标文件在两种失败下都没有被碰过。
+    ///
+    /// # 静默失败的边界
+    ///
+    /// 本函数**返回**错误，但**不打印、不弹窗**：调用方（设置页）负责把它变成一句
+    /// 状态栏提示。启动路径不调用它（设置页 P1 只读；P2 只在用户按键之后写）。
+    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
+        use std::io::Write;
+        let parent = path.parent().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "设置文件路径没有父目录",
+            )
+        })?;
+        std::fs::create_dir_all(parent)?;
+        let temp = temp_path(path);
+        let written = (|| -> std::io::Result<()> {
+            let mut file = std::fs::File::create(&temp)?;
+            file.write_all(self.render().as_bytes())?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = written {
+            // 写入中途失败：把半截临时文件删掉（删不掉也只剩一个 .pdcset.<pid>，
+            // 不会被当成设置文件读）。
+            let _ = std::fs::remove_file(&temp);
+            return Err(e);
+        }
+        match projectdocs_core::save::sys::replace_file(path, &temp) {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                let _ = std::fs::remove_file(&temp);
+                Err(std::io::Error::other(format!("原子替换失败：{e}")))
+            }
+        }
+    }
+
+    /// 写回默认路径（`%LOCALAPPDATA%\ProjectDocs\settings.txt`）。
+    pub fn save(&self) -> std::io::Result<()> {
+        let path = path().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "取不到 LOCALAPPDATA，设置文件没有默认位置",
+            )
+        })?;
+        self.save_to(&path)
+    }
+}
+
+/// 设置文件的路径：`%LOCALAPPDATA%\ProjectDocs\settings.txt`。
+///
+/// # 为什么它是**唯一**的路径定义
+///
+/// `save_format::settings_path` 与设置页都从这里取 —— 两个地方各拼一次路径，
+/// 迟早会出现「保存时写 A、读取时读 B」而没有任何测试能发现（两处都自洽）。
+/// 取不到 `LOCALAPPDATA` 时返回 `None`：调用方静默用默认值（设置不是启动阻塞项）。
+pub fn path() -> Option<std::path::PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|base| {
+        std::path::PathBuf::from(base)
+            .join("ProjectDocs")
+            .join("settings.txt")
+    })
+}
+
+/// 读设置文件；不存在 / 读不到 / 没有 `LOCALAPPDATA` → `None`。
+///
+/// 生产路径目前只有 `save_format::limit_mb` 与设置页 P1 的快照在用（后者拿的是
+/// 原文，因为 `resolve_convert_limit` 的判据就是「文件里那一行」）。P2 起设置页
+/// 用这个返回值做**改写**的底稿 —— 于是「读进来的未知键」与「写回去的未知键」
+/// 是同一份对象，不经过文本转手。
+pub fn load() -> Option<Settings> {
+    let text = std::fs::read_to_string(path()?).ok()?;
+    Some(Settings::parse(&text))
+}
+
+/// 临时文件路径：与目标**同目录、同主名**，加 `.pdcset.<pid>` 后缀。
+///
+/// 与保存路径的 `sibling()` 同一条理由（`a.tar.gz` 用 `with_extension` 会变成
+/// `a.tar.pdtmp`，与目标主名不同，崩溃后残留的用户认不出它是谁的）；这里更简单 ——
+/// 设置文件只有一个名字，加后缀既一眼可辨，也不会与 `settings.txt` 本身混淆。
+fn temp_path(path: &std::path::Path) -> std::path::PathBuf {
+    let mut name = path
+        .file_name()
+        .map(std::ffi::OsString::from)
+        .unwrap_or_else(|| std::ffi::OsString::from("settings.txt"));
+    name.push(format!(".pdcset.{}", std::process::id()));
+    path.with_file_name(name)
 }
 
 /// 一个设置值**由谁提供**（设置页面 P1 要显示“谁生效”）。
@@ -152,5 +253,75 @@ mod tests {
         let s = Settings::parse("convert_limit_mb=0\nx=abc\n");
         assert_eq!(s.get_u64("convert_limit_mb"), None);
         assert_eq!(s.get_u64("x"), None);
+    }
+
+    /// 目录里有没有残留的临时文件（`*.pdcset.<pid>`）。
+    fn has_temp_file(dir: &std::path::Path) -> bool {
+        std::fs::read_dir(dir)
+            .map(|rd| {
+                rd.flatten()
+                    .any(|e| e.file_name().to_string_lossy().contains(".pdcset."))
+            })
+            .unwrap_or(false)
+    }
+
+    #[test]
+    fn save_to_round_trips_values_and_keeps_unknown_lines() {
+        let dir = projectdocs_testutil::TempDir::new("shell/settings", "save-roundtrip");
+        let target = dir.path().join("settings.txt");
+        let mut s = Settings::parse("# 我的注释\nconvert_limit_mb=2048\nfuture_key=keep-me\n");
+        s.set("convert_limit_mb", "64");
+        s.set("theme", "monokai");
+        s.save_to(&target).expect("写回必须成功");
+
+        let text = std::fs::read_to_string(&target).expect("读回");
+        let back = Settings::parse(&text);
+        assert_eq!(back.get_u64("convert_limit_mb"), Some(64), "新值必须落盘");
+        assert_eq!(back.get("theme"), Some("monokai"));
+        assert!(text.contains("# 我的注释"), "注释必须保留");
+        assert!(text.contains("future_key=keep-me"), "未知键必须保留");
+        assert!(!has_temp_file(dir.path()), "成功路径不能留下临时文件");
+    }
+
+    #[test]
+    fn save_to_creates_the_parent_directory() {
+        let dir = projectdocs_testutil::TempDir::new("shell/settings", "save-mkdir");
+        // 父目录不存在：`save_to` 负责建出来（`settings.txt` 自己的目录在有设置
+        // 之前可能从来没人建过 —— 程序从不主动创建它）。
+        let target = dir.path().join("nested").join("deeper").join("settings.txt");
+        let mut s = Settings::default();
+        s.set("convert_limit_mb", "8");
+        s.save_to(&target).expect("必须建父目录");
+        assert_eq!(
+            Settings::parse(&std::fs::read_to_string(&target).unwrap()).get_u64("convert_limit_mb"),
+            Some(8)
+        );
+    }
+
+    #[test]
+    fn save_to_failure_keeps_the_old_file_and_leaves_no_temp() {
+        let dir = projectdocs_testutil::TempDir::new("shell/settings", "save-fail");
+        // 目标位置是一个**目录** —— `replace_file` 必须失败（不能把目录换成文件）。
+        let target = dir.path().join("settings.txt");
+        std::fs::create_dir(&target).expect("建目录");
+        let mut s = Settings::default();
+        s.set("convert_limit_mb", "8");
+        let err = s.save_to(&target).expect_err("替换目录必须失败");
+        assert!(
+            !err.to_string().is_empty(),
+            "失败必须带一句能显示给用户的话"
+        );
+        assert!(target.is_dir(), "失败不能动目标（这里它还是那个目录）");
+        assert!(!has_temp_file(dir.path()), "失败路径必须删掉临时文件");
+    }
+
+    #[test]
+    fn temp_path_sits_next_to_the_target_and_names_the_process() {
+        let target = std::path::Path::new(r"C:\x\ProjectDocs\settings.txt");
+        let temp = temp_path(target);
+        assert_eq!(temp.parent(), target.parent(), "临时文件必须与目标同目录");
+        let name = temp.file_name().unwrap().to_string_lossy();
+        assert!(name.starts_with("settings.txt.pdcset."));
+        assert!(name.ends_with(&std::process::id().to_string()));
     }
 }
