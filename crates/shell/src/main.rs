@@ -4776,3 +4776,7 @@ mod wrap_probe_tests {
 
 
 
+/// **P5 第一步**：键位纯逻辑（解析 / 冲突检测）。接线（`key_ops` + 设置页）在
+/// 下一轮，所以本轮它在生产构建里没有调用点 —— 如实标注，而不是塞一个假调用。
+#[cfg_attr(not(test), allow(dead_code))]
+mod keymap;
