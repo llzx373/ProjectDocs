@@ -34,6 +34,11 @@ pub struct Layout {
 }
 
 /// 算一帧的滚动条；`total <= visible`（不需要滚）时返回 `None`。
+///
+/// **仅测试用**：生产路径一律走 [`layout_with_width`]（宽度来自设置
+/// `scrollbar.width`）；保留这个缺省宽度的版本是为了让「既有几何」有一个
+/// 不依赖设置的参照物（单测拿它与 `WIDTH` 对拍）。
+#[cfg(test)]
 pub fn layout(
     body_left: i32,
     body_top: i32,
@@ -43,12 +48,43 @@ pub fn layout(
     visible: u64,
     total: u64,
 ) -> Option<Layout> {
+    layout_with_width(
+        body_left,
+        body_top,
+        body_right,
+        body_bottom,
+        first,
+        visible,
+        total,
+        WIDTH,
+    )
+}
+
+/// 同 [`layout`]，但显式给定竖直滚动条宽度（设置 `scrollbar.width`，8–24）。
+///
+/// # 为什么要一个带宽度参数的版本
+///
+/// 宽度决定了「轨道占正文右边多少像素」——绘制侧算出的 `track`/`thumb` 会经
+/// `FrameStats` 缓存下来供点击命中使用，而命中的矩形必须就是用户看到的那个。
+/// 于是宽度只能从**一处**来：缺省 `layout` 走常量，设置页改过的值走这个函数。
+#[allow(clippy::too_many_arguments)]
+pub fn layout_with_width(
+    body_left: i32,
+    body_top: i32,
+    body_right: i32,
+    body_bottom: i32,
+    first: u64,
+    visible: u64,
+    total: u64,
+    width: i32,
+) -> Option<Layout> {
+    let width = width.max(1);
     let track_h = (body_bottom - body_top).max(0);
-    if track_h <= 0 || total <= visible || body_right - body_left <= WIDTH {
+    if track_h <= 0 || total <= visible || body_right - body_left <= width {
         return None;
     }
     let track = Rect {
-        left: body_right - WIDTH,
+        left: body_right - width,
         top: body_top,
         right: body_right,
         bottom: body_bottom,
@@ -172,6 +208,27 @@ mod tests {
         let l = layout(0, 0, 800, 600, 0, 1, 10_000).unwrap();
         assert!(l.thumb.height() >= MIN_THUMB);
         assert!(l.thumb.height() <= l.track.height());
+    }
+
+    /// **P2**：设置里的 `scrollbar.width`（8–24）直接改轨道宽度。
+    #[test]
+    fn the_track_width_follows_the_setting() {
+        for width in [8, 14, 24] {
+            let l = layout_with_width(0, 0, 800, 600, 0, 26, 260, width).unwrap();
+            assert_eq!(
+                l.track.width(),
+                width,
+                "轨道宽度必须等于设置值（{width}）"
+            );
+            assert_eq!(l.track.right, 800);
+            assert_eq!(l.thumb.left, 800 - width + 2);
+            assert_eq!(l.thumb.right, 800 - 2);
+        }
+        // 缺省 `layout` 与显式给 `WIDTH` 完全一致。
+        assert_eq!(
+            layout(0, 0, 800, 600, 0, 26, 260),
+            layout_with_width(0, 0, 800, 600, 0, 26, 260, WIDTH)
+        );
     }
 
     #[test]

@@ -131,6 +131,7 @@ pub(super) fn blank<'a>(theme: &'a Theme, status: &'a [u16], rows: &'a [Rendered
         top_line: 0,
         show_line_numbers: true,
         show_status_bar: true,
+        scrollbar_width: crate::scrollbar::WIDTH,
         message: None,
         search_buttons: &[],
         convert: None,
@@ -979,6 +980,31 @@ fn status_bar_height_has_a_zero_case() {
     assert_eq!(super::status_bar_height(1.0, false), 0);
     assert_eq!(super::status_bar_height(2.0, true), 68);
     assert_eq!(super::status_bar_height(2.0, false), 0);
+}
+
+// ── P2：滚动条宽度 ───────────────────────────────────────────────────────
+
+/// `Frame::scrollbar_width` 直接决定这一帧画出来的轨道宽度。
+///
+/// 命中用的是 `FrameStats.scrollbar` 缓存下来的矩形 —— 所以这条断言同时钉住
+/// 「改设置之后点击热区跟着变」的前提。
+#[test]
+fn the_painted_scrollbar_width_follows_the_frame_field() {
+    let theme = Theme::ALL[0];
+    let rows = vec![row("x")];
+    let mut frame = blank(&theme, &[], &rows);
+    frame.scroll_total = 400;
+    frame.visible_columns = 80;
+    for width in [8, 14, 22, 24] {
+        frame.scrollbar_width = width;
+        let (_, stats) = render(&frame, 300, 200);
+        let bar = stats.scrollbar.expect("总行数 > 一屏时必须画滚动条");
+        assert_eq!(
+            bar.track.right - bar.track.left,
+            width,
+            "画出来的轨道宽度必须等于 Frame 的 {width}"
+        );
+    }
 }
 
 // ── P1：设置页（只读） ───────────────────────────────────────────────────

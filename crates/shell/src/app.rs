@@ -3112,6 +3112,12 @@ fn apply_setting_live(
             });
             refollow(hwnd, run, 0);
         }
+        // **P2**：滚动条宽度。绘制侧每帧从 `view::scrollbar_width()` 取，
+        // 命中用的是绘制时缓存的矩形 —— 改完重画一帧即可。
+        ("scrollbar.width", Value::Int(n)) => {
+            crate::view::set_scrollbar_width(*n as i32);
+            invalidate(hwnd, DirtyRegion::whole());
+        }
         _ => {}
     }
 }
@@ -6819,6 +6825,8 @@ pub fn run_window(
     // **P2**：状态栏显隐是重启项（`Apply::Restart`）—— 在首帧前装一次，
     // 之后所有 `scaled_status_bar_height` 的调用点自然一致。
     view::set_show_status_bar(prefs.show_status_bar);
+    // **P2**：滚动条宽度同样首帧即生效（绘制侧每帧读它）。
+    view::set_scrollbar_width(prefs.scrollbar_width);
     let run = WindowRun {
         hwnd,
         documents: crate::documents::Documents::single(buffer),
@@ -15900,6 +15908,7 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
         top_line,
         show_line_numbers,
         show_status_bar: view::show_status_bar(),
+        scrollbar_width: view::scrollbar_width(),
         scroll_total: total_lines,
         x_offset: x_offset,
         scroll_columns: scroll_columns,
@@ -16231,6 +16240,7 @@ struct RuntimePrefs {
     caret_blink_ms: u32,
     show_line_numbers: bool,
     show_status_bar: bool,
+    scrollbar_width: i32,
 }
 
 impl Default for RuntimePrefs {
@@ -16240,6 +16250,7 @@ impl Default for RuntimePrefs {
             caret_blink_ms: CARET_BLINK_MS,
             show_line_numbers: true,
             show_status_bar: true,
+            scrollbar_width: crate::scrollbar::WIDTH,
         }
     }
 }
@@ -16277,6 +16288,11 @@ fn startup_prefs() -> RuntimePrefs {
         .max(1) as u32,
         show_line_numbers: crate::settings_schema::bool_or(&settings, "show_line_numbers", true),
         show_status_bar: crate::settings_schema::bool_or(&settings, "show_status_bar", true),
+        scrollbar_width: crate::settings_schema::int_or(
+            &settings,
+            "scrollbar.width",
+            crate::scrollbar::WIDTH,
+        ),
     }
 }
 
@@ -20523,6 +20539,43 @@ mod tests {
             crate::view::show_status_bar(),
             "重启项：本次运行里的状态栏仍然在"
         );
+        drop(gate);
+    }
+
+    #[test]
+    fn settings_edit_scrollbar_width_persists_and_updates_the_pref() {
+        let gate = with_cell_test();
+        /// 进程级滚动条宽度：测试结束还原，避免污染并行的绘制测试。
+        struct Guard(i32);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                crate::view::set_scrollbar_width(self.0);
+            }
+        }
+        let _guard = Guard(crate::view::scrollbar_width());
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "settings-edit-scrollbar",
+            ".txt",
+            b"aa\n",
+        );
+        let mut run = run_with_one_document(&file);
+        let dir = projectdocs_testutil::TempDir::new("shell/app", "settings-edit-scrollbar");
+        let path = dir.path().join("settings.txt");
+        let hwnd = open_settings_at(&mut run, path.clone());
+        settings_query(&mut run, hwnd, "scrollbar.width");
+        assert_eq!(
+            run.settings.as_ref().unwrap().selected_item().unwrap().key,
+            "scrollbar.width"
+        );
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Activate));
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Adjust(1)));
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("scrollbar.width=15"));
+        assert_eq!(crate::view::scrollbar_width(), 15, "立即生效");
+        let item = run.settings.as_ref().unwrap().selected_item().unwrap();
+        assert_eq!(item.value, "15 px");
         drop(gate);
     }
 

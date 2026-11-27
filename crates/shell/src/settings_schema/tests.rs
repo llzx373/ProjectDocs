@@ -223,6 +223,7 @@ fn apply_labels_are_stable() {
                 assert_eq!(spec.apply, Apply::Live, "{}", spec.key)
             }
             "show_status_bar" => assert_eq!(spec.apply, Apply::Restart),
+            "scrollbar.width" => assert_eq!(spec.apply, Apply::Live),
             other => panic!("schema 里多了一个没有应用时机的键：{other}"),
         }
     }

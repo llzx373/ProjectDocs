@@ -351,6 +351,11 @@ pub struct Frame<'a> {
     ///
     /// 关掉时 `status_h` 为 0：状态栏那一行不画，正文区一直到客户区下缘。
     pub show_status_bar: bool,
+    /// **P2**：竖直滚动条宽度（设置项 `scrollbar.width`）。
+    ///
+    /// 缺省 `scrollbar::WIDTH`；绘制时传给 `scrollbar::layout_with_width`，
+    /// 命中用的是这一帧缓存下来的矩形，所以两者不会分叉。
+    pub scrollbar_width: i32,
     /// 打开失败时的提示：画在正文区，替代文本内容。
     pub message: Option<&'a [u16]>,
     /// **E16**：保存转码的前台进度 `(百分比, 是否暂停)`。
@@ -2452,6 +2457,25 @@ pub fn scaled_text_top_pad(scale: f32) -> i32 {
     scale_px(TEXT_TOP_PAD, scale)
 }
 
+/// 当前竖直滚动条宽度（物理像素；设置 `scrollbar.width`，8–24）。
+///
+/// 绘制（`Frame::scrollbar_width` → `scrollbar::layout_with_width`）与命中（上一帧
+/// `FrameStats.scrollbar` 缓存下来的矩形）因此永远同宽 —— 改设置只需重画一帧。
+static SCROLLBAR_WIDTH: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(crate::scrollbar::WIDTH);
+
+/// 装当前宽度（启动时读设置；运行期改设置立即生效）。
+pub fn set_scrollbar_width(px: i32) {
+    SCROLLBAR_WIDTH.store(px.clamp(4, 48), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 当前竖直滚动条宽度。
+pub fn scrollbar_width() -> i32 {
+    SCROLLBAR_WIDTH
+        .load(std::sync::atomic::Ordering::Relaxed)
+        .clamp(1, 64)
+}
+
 /// 状态栏是否显示（设置项 `show_status_bar`）。
 ///
 /// # 为什么现在是**重启生效**
@@ -2882,7 +2906,7 @@ pub fn draw_frame(
     };
     // **D01**：滚动条覆盖正文右缘；比例按「总行数 / 当前屏行数」。
     let scrollbar = if frame.scroll_total > 0 {
-        crate::scrollbar::layout(
+        crate::scrollbar::layout_with_width(
             0,
             body_top,
             w,
@@ -2890,6 +2914,7 @@ pub fn draw_frame(
             frame.top_line,
             frame.rows.len() as u64,
             frame.scroll_total,
+            frame.scrollbar_width,
         )
     } else {
         None

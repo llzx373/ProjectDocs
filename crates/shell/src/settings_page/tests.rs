@@ -555,6 +555,21 @@ fn runtime_prefs_are_editable_ints_with_live_apply() {
 }
 
 #[test]
+fn scrollbar_width_is_an_editable_live_int_in_pixels() {
+    let mut page = fresh_page();
+    focus_item(&mut page, "scrollbar.width");
+    assert_eq!(page.selected_item().unwrap().key, "scrollbar.width");
+    assert_eq!(page.selected_item().unwrap().value, "14 px");
+    let edit = edit_of(page.apply(Action::Adjust(1), 10));
+    assert_eq!(edit.value, Value::Int(15));
+    assert_eq!(edit.apply, Apply::Live);
+    assert!(page.commit_edit(&edit));
+    assert_eq!(page.selected_item().unwrap().value, "15 px");
+    assert_eq!(page.selected_item().unwrap().raw.as_deref(), Some("15"));
+    assert_eq!(page.selected_item().unwrap().source, Source::File);
+}
+
+#[test]
 fn env_sourced_items_refuse_edits_and_explain_why() {
     let env = Env::from_pairs(&[("PDC_THEME", "monokai")]);
     let live = Live {
@@ -620,13 +635,16 @@ fn only_schema_backed_items_are_editable() {
     let builtin = page
         .items()
         .iter()
-        .find(|i| i.key == "scrollbar.width")
+        .find(|i| i.key == "font.size")
         .unwrap();
-    assert!(!builtin.editable());
+    assert!(
+        !builtin.editable(),
+        "字体 / 字号是 P2 后半段才接线的项（当前仍是内置常量）"
+    );
     assert!(builtin.blocked_reason().unwrap().contains("内置"));
     let planned = page.items().iter().find(|i| i.key == "minimap").unwrap();
     assert!(planned.blocked_reason().unwrap().contains("未接线"));
-    // 九个已接线的键都可改（默认来源）。
+    // 十个已接线的键都可改（默认来源）。
     for key in [
         "theme",
         "wrap",

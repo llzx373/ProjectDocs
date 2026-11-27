@@ -298,6 +298,8 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
         pref_int(file, "mouse_wheel_lines", crate::app::DEFAULT_WHEEL_LINES);
     let (line_numbers, line_numbers_source) = pref_bool(file, "show_line_numbers", true);
     let (status_bar, status_bar_source) = pref_bool(file, "show_status_bar", true);
+    let (scrollbar_width, scrollbar_width_source) =
+        pref_int(file, "scrollbar.width", crate::scrollbar::WIDTH);
 
     // ── 1. 外观 ──────────────────────────────────────────────────────────
     // 主题：环境变量给的**启动值**与屏幕上的**当前值**可能是两个（`F6` 改过）。
@@ -381,12 +383,15 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
         "光标闪烁半周期；改完立即按新间隔重装定时器",
         false,
     );
-    b.builtin(
+    b.add_raw(
         "scrollbar.width",
         Category::Appearance,
-        format!("{} px", crate::scrollbar::WIDTH),
-        "14 px",
-        "自绘垂直滚动条宽度；水平条另算",
+        format!("{scrollbar_width} px"),
+        scrollbar_width.to_string(),
+        scrollbar_width_source,
+        "14",
+        "自绘垂直滚动条宽度；水平条厚度另算",
+        false,
     );
 
     // ── 2. 编辑器 ────────────────────────────────────────────────────────
@@ -1373,6 +1378,7 @@ pub fn display_value(key: &str, value: &crate::settings_schema::Value) -> String
         ("convert_limit_mb", Value::Int(n)) => format!("{n} MB"),
         ("mouse_wheel_lines", Value::Int(n)) => format!("{n} 行/格"),
         ("caret_blink_ms", Value::Int(n)) => format!("{n} ms"),
+        ("scrollbar.width", Value::Int(n)) => format!("{n} px"),
         (_, other) => other.render(),
     }
 }

@@ -6,6 +6,24 @@
 
 ## [未发布]
 
+> ### 新增（设置页 P2：滚动条宽度）
+>
+> `scrollbar.width`（8–24，默认 14）从「内置常量」变成可改、立即生效的第 10 个键。
+>
+> **改动**：
+> 1. `scrollbar::layout_with_width(..., width)` 让轨道宽度由调用方给；缺省
+>    `layout` 仍走常量（既有单测一个不改）。轨道 / 拇指矩形都按同一宽度算。
+> 2. `Frame::scrollbar_width` 决定这一帧画出来的宽度；命中用的是**这一帧缓存下来**
+>    的矩形（`FrameStats.scrollbar`），两者天然同宽。改设置 → `view::set_scrollbar_width`
+>    → 重画一帧即生效。
+> 3. 启动时读一次（`RuntimePrefs`），首帧就是用户设置的宽度。
+> 4. 设置页该项可编辑（`←→` 改、`Backspace` 恢复默认），页面显示 `N px`。
+>
+> **验证**：`cargo test -p projectdocs-shell`（1095 passed / 1 ignored）——
+> `scrollbar` 单测覆盖 8 / 14 / 24 三种宽度的轨道与拇指边界、缺省 `layout` 与
+> 显式给 `WIDTH` 完全一致；像素测试断言 `FrameStats.scrollbar` 的轨道宽度等于帧字段；
+> 页面与 app 级各一条（改设置 → 落盘 → 全局宽度立即变 → 页面显示 `15 px`）。
+>
 > ### 新增（设置页 P2：状态栏开关，重启生效）
 >
 > `show_status_bar`（默认开）从「未接线」变成可改的第 9 个键。
