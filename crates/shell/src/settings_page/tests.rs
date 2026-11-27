@@ -768,6 +768,18 @@ fn tabs_close_button_mode_is_editable_and_live() {
 }
 
 #[test]
+fn sidebar_width_is_editable_and_live() {
+    let mut page = fresh_page();
+    focus_item(&mut page, "sidebar.width");
+    assert_eq!(page.selected_item().unwrap().value, "240 px（文件树）");
+    let edit = edit_of(page.apply(Action::Adjust(1), 10));
+    assert_eq!(edit.value, Value::Int(241));
+    assert_eq!(edit.apply, Apply::Live);
+    assert!(page.commit_edit(&edit));
+    assert_eq!(page.selected_item().unwrap().value, "241 px（文件树）");
+}
+
+#[test]
 fn env_sourced_items_refuse_edits_and_explain_why() {
     let env = Env::from_pairs(&[("PDC_THEME", "monokai")]);
     let live = Live {
@@ -842,7 +854,7 @@ fn only_schema_backed_items_are_editable() {
     assert!(builtin.blocked_reason().unwrap().contains("内置"));
     let planned = page.items().iter().find(|i| i.key == "minimap").unwrap();
     assert!(planned.blocked_reason().unwrap().contains("未接线"));
-    // 二十七个已接线的键都可改（默认来源）。
+    // 二十八个已接线的键都可改（默认来源）。
     for key in [
         "theme",
         "wrap",
@@ -882,6 +894,8 @@ fn only_schema_backed_items_are_editable() {
         "search.default_regex",
         // **P4**：标签关闭格模式（立即生效）。
         "tabs.close_button",
+        // **P4**：侧栏宽度（立即生效）。
+        "sidebar.width",
     ] {
         let item = page.items().iter().find(|i| i.key == key).unwrap();
         assert!(item.editable(), "{key} 应该可改（来源 {:?}）", item.source);

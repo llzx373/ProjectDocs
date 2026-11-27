@@ -6,6 +6,22 @@
 
 ## [未发布]
 
+> ### 新增（P4：侧栏宽度）
+>
+> `sidebar.width`（120–600，默认 240）成为可改的第 28 个键，**立即生效**。
+>
+> **改动**：
+> 1. `filetree` 的缺省宽度从 `const PANEL_WIDTH` 改成进程级可设置值
+>    （`panel_width_setting()` / `set_panel_width()`，夹 120–640）。
+> 2. `panel_width` 拆成「读设置的薄壳」+ 纯内核 `panel_width_for(want, client, scale)`：
+>    窗口窄时仍然退化成客户区的一半（一条判据管绘制与命中，不会出现「画 320、
+>    点在 240」）。
+> 3. 设置页显示 `N px（文件树）` 与来源；改完立即重排（整窗脏一次）。
+>
+> **验证**：`cargo test -p projectdocs-shell`（1134 passed / 1 ignored）——
+> 纯内核的上界 640 / 窄窗一半 / 0 宽 / 200% 缩放；页面编辑与显示；
+> app 级「落盘、`panel_width_setting()` 立即变、`panel_width()` 同源生效」。
+>
 > ### 新增（P4：标签关闭格的显示时机）
 >
 > `tabs.close_button`（active / always / hover，默认 active）成为可改的第 27 个键，

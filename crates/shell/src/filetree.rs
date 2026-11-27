@@ -85,7 +85,7 @@
 //! 假承诺 —— 那需要一次 `read_dir` 才知道，而那正是本批次不许做的事。
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 
 // ══════════════════════════════════════════════════════════════════════
 // 1. IO：唯一的出口（可替换，因而可测「零读取」）
@@ -762,6 +762,30 @@ pub const PANEL_WIDTH: i32 = 240;
 /// 侧边栏的最小宽度（再窄就拖不动了，也点不准）。
 pub const MIN_PANEL_WIDTH: i32 = 120;
 
+/// **P4**：设置项 `sidebar.width` 的当前值（启动装一次；改设置立即生效）。
+///
+/// # 为什么是进程级
+///
+/// 绘制与**命中**都经过 [`panel_width`]（`app` 把 `stats.tree_panel_width` 写进
+/// `AppState`，鼠标路径再读回来）。两处读同一个数，才不会被用户点到「已经变窄的
+/// 正文」上。
+static PANEL_WIDTH_SETTING: AtomicI32 = AtomicI32::new(PANEL_WIDTH);
+
+/// 当前侧边栏宽度（夹在 120–600；窗口再窄由 [`panel_width`] 继续夹）。
+pub fn panel_width_setting() -> i32 {
+    PANEL_WIDTH_SETTING
+        .load(Ordering::Relaxed)
+        .clamp(MIN_PANEL_WIDTH, MAX_PANEL_WIDTH)
+}
+
+/// 装当前侧边栏宽度。
+pub fn set_panel_width(width: i32) {
+    PANEL_WIDTH_SETTING.store(
+        width.clamp(MIN_PANEL_WIDTH, MAX_PANEL_WIDTH),
+        Ordering::Relaxed,
+    );
+}
+
 /// 侧边栏的最大宽度。
 ///
 /// 上限存在的理由与标签栏不同：它是「不能吃掉正文」。窗口宽 800 px 时若面板
@@ -1011,10 +1035,18 @@ pub fn hit_test(layout: &TreeLayout, x: i32, y: i32) -> TreeHit {
 /// 写在 `layout` 里会让它和「行矩形怎么算」混在一个函数里，写在 `app` 里会让
 /// 单测够不着。
 pub fn panel_width(client_width: i32, scale: f32) -> i32 {
+    panel_width_for(panel_width_setting(), client_width, scale)
+}
+
+/// [`panel_width`] 的纯内核：给定「想要的逻辑宽度」，按窗口与缩放夹出一个像素宽。
+///
+/// 拆出来是为了让「设置改了」「窗口很窄」这两件事可以分别测，而不用改进程级
+/// 设置值（那会让并行的绘制测试互相踩）。
+pub fn panel_width_for(want_v96: i32, client_width: i32, scale: f32) -> i32 {
     if client_width <= 0 {
         return 0;
     }
-    let want = scale_px(PANEL_WIDTH, scale);
+    let want = scale_px(want_v96, scale);
     let min = scale_px(MIN_PANEL_WIDTH, scale);
     let max = scale_px(MAX_PANEL_WIDTH, scale).min(client_width / 2);
     // 窗口窄到连 `min` 都不该占（客户区 < 2×min）：退化成客户区的一半，
@@ -1631,6 +1663,19 @@ mod tests {
         assert_eq!(scaled.rows.len(), base.rows.len(), "200% 下行数与 100% 相同");
         assert_eq!(scaled.rows[0].bottom - scaled.rows[0].top, 40);
         assert_eq!(scaled.panel.unwrap().right, 480);
+    }
+
+    #[test]
+    fn the_setting_is_clamped_and_the_window_still_wins() {
+        // 纯函数：不改进程级设置值，于是与并行测试互不影响。
+        assert_eq!(super::panel_width_for(320, 1920, 1.0), 320);
+        assert_eq!(super::panel_width_for(100, 1920, 1.0), 120, "下界");
+        assert_eq!(super::panel_width_for(800, 1920, 1.0), 640, "窄窗上限仍是 640");
+        assert_eq!(super::panel_width_for(600, 1920, 1.0), 600);
+        assert_eq!(super::panel_width_for(600, 400, 1.0), 200, "窄窗口仍不超过一半");
+        assert_eq!(super::panel_width_for(240, 0, 1.0), 0);
+        assert_eq!(super::panel_width_for(320, 1920, 2.0), 640, "200% 下翻倍");
+        assert_eq!(super::panel_width_setting(), super::PANEL_WIDTH, "缺省仍是 240");
     }
 
     #[test]

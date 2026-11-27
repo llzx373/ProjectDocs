@@ -3172,6 +3172,11 @@ fn apply_setting_live(
             d.regex = *on;
             crate::search_panel::set_defaults(d);
         }
+        // **P4**：侧栏宽度 —— 绘制与命中都经过 `filetree::panel_width`。
+        ("sidebar.width", Value::Int(n)) => {
+            crate::filetree::set_panel_width(*n as i32);
+            invalidate(hwnd, DirtyRegion::whole());
+        }
         // **P4**：关闭格模式 —— 下一次画帧与下一次点击就用新模式。
         ("tabs.close_button", Value::Enum(name)) => {
             crate::tabbar::set_close_buttons(crate::tabbar::close_buttons_from_name(name));
@@ -6905,6 +6910,7 @@ pub fn run_window(
     // **P4**：新搜索默认值。
     crate::search_panel::set_defaults(prefs.search_defaults);
     crate::tabbar::set_close_buttons(prefs.close_buttons);
+    crate::filetree::set_panel_width(prefs.sidebar_width);
     let run = WindowRun {
         hwnd,
         documents: crate::documents::Documents::single(buffer),
@@ -16516,6 +16522,7 @@ struct RuntimePrefs {
     search_defaults: projectdocs_core::search::SearchOptions,
     /// **P4**：标签关闭格模式。
     close_buttons: crate::tabbar::CloseButtons,
+    sidebar_width: i32,
 }
 
 impl Default for RuntimePrefs {
@@ -16545,6 +16552,7 @@ impl Default for RuntimePrefs {
             tree_refresh_on_activate: true,
             search_defaults: projectdocs_core::search::SearchOptions::default(),
             close_buttons: crate::tabbar::CloseButtons::Active,
+            sidebar_width: crate::filetree::PANEL_WIDTH,
         }
     }
 }
@@ -16635,6 +16643,15 @@ fn startup_prefs() -> RuntimePrefs {
             "tabs.close_button",
             "active",
         )),
+        sidebar_width: crate::settings_schema::int_or(
+            &settings,
+            "sidebar.width",
+            crate::filetree::PANEL_WIDTH,
+        )
+        .clamp(
+            crate::filetree::MIN_PANEL_WIDTH,
+            crate::filetree::MAX_PANEL_WIDTH,
+        ),
     }
 }
 
@@ -21383,6 +21400,39 @@ mod tests {
             crate::tabbar::CloseButtons::Always,
             "绘制与命中下一次就用新模式"
         );
+        drop(gate);
+    }
+
+    #[test]
+    fn settings_edit_sidebar_width_applies_immediately() {
+        let gate = with_cell_test();
+        struct Guard(i32);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                crate::filetree::set_panel_width(self.0);
+            }
+        }
+        let _guard = Guard(crate::filetree::panel_width_setting());
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "settings-edit-sidebar",
+            ".txt",
+            b"aa\n",
+        );
+        let mut run = run_with_one_document(&file);
+        let dir = projectdocs_testutil::TempDir::new("shell/app", "settings-edit-sidebar");
+        let path = dir.path().join("settings.txt");
+        let hwnd = open_settings_at(&mut run, path.clone());
+        settings_query(&mut run, hwnd, "sidebar.width");
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Activate));
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Adjust(1)));
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("sidebar.width=241"));
+        assert_eq!(crate::filetree::panel_width_setting(), 241, "立即生效");
+        // 绘制与命中同源：同一个函数按新宽度排版，窄窗口仍然只占一半。
+        assert_eq!(crate::filetree::panel_width(1920, 1.0), 241);
+        assert_eq!(crate::filetree::panel_width(400, 1.0), 200);
         drop(gate);
     }
 

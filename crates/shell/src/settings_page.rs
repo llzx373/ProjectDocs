@@ -328,6 +328,8 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
     let (recent_max, recent_max_source) =
         pref_int(file, "recent.max", crate::recent::MAX_ENTRIES as i32);
     let (close_mode, close_mode_source) = pref_enum(file, "tabs.close_button", "active");
+    let (sidebar_width, sidebar_width_source) =
+        pref_int(file, "sidebar.width", crate::filetree::PANEL_WIDTH);
     let (tree_refresh_on_activate, tree_refresh_on_activate_source) =
         pref_bool(file, "tree.refresh_on_activate", true);
     let (search_case, search_case_source) = pref_bool(file, "search.default_case_sensitive", false);
@@ -791,12 +793,15 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
         "切回窗口时重读一次文件树（外部新建 / 删除可见）；立即生效",
         false,
     );
-    b.builtin(
+    b.add_raw(
         "sidebar.width",
         Category::Panels,
-        format!("{} px（文件树）", crate::filetree::PANEL_WIDTH),
-        "240 px",
-        "侧栏宽度；当前按窗口算，不可拖动",
+        format!("{sidebar_width} px（文件树）"),
+        sidebar_width.to_string(),
+        sidebar_width_source,
+        "240",
+        "侧栏宽度（120–600）；窄窗口仍按客户区一半夹住；立即生效",
+        false,
     );
     b.builtin(
         "outline.max_bytes",
@@ -1578,6 +1583,7 @@ pub fn display_value(key: &str, value: &crate::settings_schema::Value) -> String
         ("tabs.close_button", Value::Enum("always")) => "始终".to_string(),
         ("tabs.close_button", Value::Enum("active")) => "活动 + 悬停".to_string(),
         ("tabs.close_button", Value::Enum("hover")) => "仅悬停".to_string(),
+        ("sidebar.width", Value::Int(n)) => format!("{n} px（文件树）"),
         ("tree.refresh_on_activate", Value::Bool(true)) => "开".to_string(),
         ("tree.refresh_on_activate", Value::Bool(false)) => "关".to_string(),
         ("search.default_case_sensitive", Value::Bool(true)) => "开".to_string(),
