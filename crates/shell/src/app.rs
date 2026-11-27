@@ -6314,6 +6314,11 @@ fn cycle_tab(hwnd: HWND, run: &mut WindowRun, forward: bool) -> bool {
 ///
 /// 于是这条链只有一份实现，两个入口都调它。
 fn rebuild_after_switch(hwnd: HWND, run: &mut WindowRun) {
+    // **A05**：搜索会话属于**一个文档**。切标签（以及 cycle/关标签都走这里）时
+    // 直接关闭搜索条——旧 `hits` 的偏移在新文档里没有意义，继续用会改错文字。
+    if run.search.is_some() {
+        close_search(hwnd, run);
+    }
     // ② 标题模板跟着当前文档（与 `run_window` / `settle_save_as` 同一条拼法）。
     if let Some(path) = run.documents.active().map(|b| b.path().to_path_buf()) {
         run.title_base = format!("ProjectDocs — {}", path.display());
@@ -16000,6 +16005,38 @@ mod tests {
         assert!(run.close_session.is_none(), "关窗会话必须整体取消");
         assert!(!run.asking_close);
         assert_eq!(run.documents.len(), 2, "取消不关任何标签");
+        drop(gate);
+    }
+
+    #[test]
+    fn switching_tabs_closes_search_session() {
+        // **A05**：搜索条属于当前文档；切标签必须关闭它，旧 hits 不能留给新文档。
+        let gate = with_cell_test();
+        let files = run_with_documents(&[
+            ("search-switch-a", b"alpha foo\n"),
+            ("search-switch-b", b"beta bar\n"),
+        ]);
+        let mut run = run_with_one_document(&files[0]);
+        push_file(&mut run, &files[1]);
+        run.documents.switch_to(0);
+        let hwnd = HWND(std::ptr::null_mut());
+        open_search(hwnd, &mut run, false);
+        assert!(run.search.is_some(), "搜索条必须先打开");
+        with_cell(|c| {
+            assert!(
+                c.state.as_ref().is_some_and(|s| s.search_bar.is_some()),
+                "绘制镜像也要开着"
+            );
+        });
+
+        assert!(activate_document(hwnd, &mut run, 1));
+        assert!(run.search.is_none(), "切标签后搜索会话必须关闭");
+        with_cell(|c| {
+            assert!(
+                c.state.as_ref().is_some_and(|s| s.search_bar.is_none()),
+                "切标签后搜索条必须消失"
+            );
+        });
         drop(gate);
     }
 

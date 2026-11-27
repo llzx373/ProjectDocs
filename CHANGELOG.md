@@ -6,6 +6,18 @@
 
 ## [未发布]
 
+> ### 修复（切标签后搜索命中串到新文档）—— 搜索会话随标签关闭
+>
+> `rebuild_after_switch` 只重建标题/首屏/高亮/标签/大纲/预览，不碰 `run.search`。
+> 在 A 里搜完再点标签 B，搜索条仍显示 A 的「共 N 处」；此时 `Ctrl+Enter` /
+> `Alt+Enter` 会拿 A 的偏移在 B 上执行替换。
+>
+> **改动**：切活动文档时（`activate_document` / `cycle_tab` / 关标签都汇到
+> `rebuild_after_switch`）先 `close_search`：取消后台任务、清结果与绘制镜像。
+>
+> **验证**：新增 `switching_tabs_closes_search_session`；`cargo test -p
+> projectdocs-shell` **922 passed / 0 failed**。
+
 > ### 修复（超长行 End/←/Backspace 按 64 KiB 截断）—— 单行 1 MiB 也只删一个字符
 >
 > `Row::text` 只读一窗（64 KiB），`End` 用 `end_of_text()`、`prev_char` 只扫
