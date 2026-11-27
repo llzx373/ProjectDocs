@@ -896,6 +896,27 @@ fn search_context_lines_is_editable_and_live() {
 }
 
 #[test]
+fn chain_budgets_are_editable_and_live() {
+    let mut page = fresh_page();
+    focus_item(&mut page, "search.project_max_files");
+    assert_eq!(page.selected_item().unwrap().value, "2000 个文件");
+    let edit = edit_of(page.apply(Action::Adjust(1), 10));
+    assert_eq!(edit.value, Value::Int(2001));
+    assert_eq!(edit.apply, Apply::Live);
+    assert!(page.commit_edit(&edit));
+    assert_eq!(page.selected_item().unwrap().value, "2001 个文件");
+
+    let mut page = fresh_page();
+    focus_item(&mut page, "search.project_max_bytes");
+    assert_eq!(page.selected_item().unwrap().value, "1 MiB");
+    let edit = edit_of(page.apply(Action::Adjust(1), 10));
+    assert_eq!(edit.value, Value::Int(2));
+    assert_eq!(edit.apply, Apply::Live);
+    assert!(page.commit_edit(&edit));
+    assert_eq!(page.selected_item().unwrap().value, "2 MiB");
+}
+
+#[test]
 fn env_sourced_items_refuse_edits_and_explain_why() {
     let env = Env::from_pairs(&[("PDC_THEME", "monokai")]);
     let live = Live {
@@ -970,7 +991,7 @@ fn only_schema_backed_items_are_editable() {
     assert!(builtin.blocked_reason().unwrap().contains("内置"));
     let planned = page.items().iter().find(|i| i.key == "minimap").unwrap();
     assert!(planned.blocked_reason().unwrap().contains("未接线"));
-    // 三十六个已接线的键都可改（默认来源）。
+    // 三十八个已接线的键都可改（默认来源）。
     for key in [
         "theme",
         "wrap",
@@ -1028,6 +1049,9 @@ fn only_schema_backed_items_are_editable() {
         "restore_session",
         // **P4**：结果列表上下文行数（立即生效）。
         "search.context_lines",
+        // **P4**：链式查询预算（立即生效）。
+        "search.project_max_files",
+        "search.project_max_bytes",
     ] {
         let item = page.items().iter().find(|i| i.key == key).unwrap();
         assert!(item.editable(), "{key} 应该可改（来源 {:?}）", item.source);

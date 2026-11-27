@@ -543,6 +543,25 @@ impl TextSource for RealTextSource {
 ///    没看」—— 那是一个可测的事实（`text_scan_marks_a_file_that_hit_the_byte_cap`）。
 pub const MAX_BYTES_PER_FILE: usize = 1 << 20;
 
+/// **P4**：设置项 `search.project_max_bytes`（MiB）的当前值，换算成字节。
+static MAX_BYTES_PER_FILE_SETTING: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(MAX_BYTES_PER_FILE);
+
+/// 当前单文件扫描上限（字节；1–64 MiB）。
+pub fn max_bytes_per_file() -> usize {
+    MAX_BYTES_PER_FILE_SETTING
+        .load(std::sync::atomic::Ordering::Relaxed)
+        .clamp(1 << 20, 64 << 20)
+}
+
+/// 装当前单文件扫描上限（按 MiB 给，夹 1–64）。
+pub fn set_max_bytes_per_file_mb(mb: usize) {
+    MAX_BYTES_PER_FILE_SETTING.store(
+        mb.clamp(1, 64) * (1 << 20),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
 /// `#文本` / `@符号` 每次最多扫多少个候选文件。
 ///
 /// # 为什么是 2000 而不是「全部」
@@ -561,6 +580,22 @@ pub const MAX_BYTES_PER_FILE: usize = 1 << 20;
 ///
 /// 批次 3 会用「并行 + 增量」把「全仓库」做成可行的事；本批次不做那个。
 pub const MAX_FILES_SCANNED: usize = 2000;
+
+/// **P4**：设置项 `search.project_max_files` 的当前值（100–50000）。
+static MAX_FILES_SCANNED_SETTING: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(MAX_FILES_SCANNED);
+
+/// 当前候选文件数上限（100–50000）。
+pub fn max_files_scanned() -> usize {
+    MAX_FILES_SCANNED_SETTING
+        .load(std::sync::atomic::Ordering::Relaxed)
+        .clamp(100, 50_000)
+}
+
+/// 装当前候选文件数上限。
+pub fn set_max_files_scanned(n: usize) {
+    MAX_FILES_SCANNED_SETTING.store(n.clamp(100, 50_000), std::sync::atomic::Ordering::Relaxed);
+}
 
 /// 一次内容扫描最多返回多少处命中。
 ///
@@ -1003,7 +1038,7 @@ pub fn scan_symbols_cancellable(
         }
         let lang = Lang::of(rel);
         let abs = root.join_file(f);
-        let Ok(bytes) = source.read(&abs, MAX_BYTES_PER_FILE) else {
+        let Ok(bytes) = source.read(&abs, max_bytes_per_file()) else {
             continue;
         };
         if looks_binary(&bytes) {
@@ -1407,7 +1442,7 @@ fn is_word_byte(b: u8) -> bool {
 /// 同一套算法、同一个比较器，只是截断长度不同（2000 vs 4096）。
 pub fn rank_candidates(catalog: &crate::quickopen::Catalog, text: &str) -> Vec<FileRef> {
     let q = compile(text);
-    let mut buf: Vec<(u32, i32)> = Vec::with_capacity(catalog.len().min(MAX_FILES_SCANNED * 4));
+    let mut buf: Vec<(u32, i32)> = Vec::with_capacity(catalog.len().min(max_files_scanned() * 4));
     for i in 0..catalog.len() {
         let Some(p) = catalog.path(i) else { continue };
         // 目录不是候选（`#文本` 不搜目录，`@符号` 也不在目录里找定义）。
@@ -1554,6 +1589,28 @@ mod tests {
     use crate::quickopen::{Catalog, Scanner};
     use std::collections::HashMap;
 
+    /// **P4**：两个预算的夹紧与缺省（纯测试，不改进程级值）。
+    #[test]
+    fn the_chain_budgets_are_range_checked() {
+        assert_eq!(super::max_files_scanned(), super::MAX_FILES_SCANNED, "缺省 2000");
+        assert_eq!(super::max_bytes_per_file(), super::MAX_BYTES_PER_FILE, "缺省 1 MiB");
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                super::set_max_files_scanned(super::MAX_FILES_SCANNED);
+                super::set_max_bytes_per_file_mb(1);
+            }
+        }
+        let _g = Guard;
+        super::set_max_files_scanned(1);
+        assert_eq!(super::max_files_scanned(), 100, "下界");
+        super::set_max_files_scanned(99_999);
+        assert_eq!(super::max_files_scanned(), 50_000, "上界");
+        super::set_max_bytes_per_file_mb(0);
+        assert_eq!(super::max_bytes_per_file(), 1 << 20, "下界 1 MiB");
+        super::set_max_bytes_per_file_mb(999);
+        assert_eq!(super::max_bytes_per_file(), 64 << 20, "上界 64 MiB");
+    }
     /// 一个可控的「文件系统」：(相对路径 → 内容)。
     ///
     /// # 为什么它是**一张内容表**而不是像 `quickopen::FakeScanner` 那样的目录树

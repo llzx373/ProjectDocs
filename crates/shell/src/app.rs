@@ -3184,6 +3184,13 @@ fn apply_setting_live(
         }
         // **P4**：退出时记住窗口位置 / 尺寸。
         ("window.remember_geometry", Value::Bool(on)) => set_remember_geometry(*on),
+        // **P4**：链式查询的预算。
+        ("search.project_max_files", Value::Int(n)) => {
+            crate::chain::set_max_files_scanned(*n as usize)
+        }
+        ("search.project_max_bytes", Value::Int(n)) => {
+            crate::chain::set_max_bytes_per_file_mb(*n as usize)
+        }
         // **P4**：结果列表的上下文行数。
         ("search.context_lines", Value::Int(n)) => {
             crate::results::set_context_lines(*n as usize);
@@ -6949,6 +6956,8 @@ pub fn run_window(
     set_remember_geometry(prefs.remember_geometry);
     set_restore_session(prefs.restore_session);
     crate::results::set_context_lines(prefs.results_context_lines);
+    crate::chain::set_max_files_scanned(prefs.project_max_files);
+    crate::chain::set_max_bytes_per_file_mb(prefs.project_max_bytes_mb);
     let run = WindowRun {
         hwnd,
         documents: crate::documents::Documents::single(buffer),
@@ -16666,6 +16675,8 @@ struct RuntimePrefs {
     remember_geometry: bool,
     restore_session: bool,
     results_context_lines: usize,
+    project_max_files: usize,
+    project_max_bytes_mb: usize,
 }
 
 impl Default for RuntimePrefs {
@@ -16704,6 +16715,8 @@ impl Default for RuntimePrefs {
             remember_geometry: true,
             restore_session: false,
             results_context_lines: 0,
+            project_max_files: crate::chain::MAX_FILES_SCANNED,
+            project_max_bytes_mb: 1,
         }
     }
 }
@@ -16822,6 +16835,14 @@ fn startup_prefs() -> RuntimePrefs {
         restore_session: crate::settings_schema::bool_or(&settings, "restore_session", false),
         results_context_lines: crate::settings_schema::int_or(&settings, "search.context_lines", 0)
             .clamp(0, 5) as usize,
+        project_max_files: crate::settings_schema::int_or(
+            &settings,
+            "search.project_max_files",
+            crate::chain::MAX_FILES_SCANNED as i32,
+        )
+        .clamp(100, 50_000) as usize,
+        project_max_bytes_mb: crate::settings_schema::int_or(&settings, "search.project_max_bytes", 1)
+            .clamp(1, 64) as usize,
     }
 }
 
@@ -21915,6 +21936,51 @@ mod tests {
             .unwrap()
             .contains("search.context_lines=1"));
         assert_eq!(crate::results::context_lines(), 1, "下一次刷新结果列表就用新值");
+        drop(gate);
+    }
+
+    #[test]
+    fn settings_edit_chain_budgets_apply_immediately() {
+        let gate = with_cell_test();
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                crate::chain::set_max_files_scanned(crate::chain::MAX_FILES_SCANNED);
+                crate::chain::set_max_bytes_per_file_mb(1);
+            }
+        }
+        let _guard = Guard;
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "settings-edit-chain-budget",
+            ".txt",
+            b"aa\n",
+        );
+        let mut run = run_with_one_document(&file);
+        let dir = projectdocs_testutil::TempDir::new("shell/app", "settings-edit-chain-budget");
+        let path = dir.path().join("settings.txt");
+        let hwnd = open_settings_at(&mut run, path.clone());
+        settings_query(&mut run, hwnd, "search.project_max_files");
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Activate));
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Adjust(1)));
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("search.project_max_files=2001"));
+        assert_eq!(crate::chain::max_files_scanned(), 2001, "立即生效");
+
+        // 清查询再改字节上限。
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Focus(-1)));
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Focus(-1)));
+        for _ in 0.."search.project_max_files".len() {
+            run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Backspace));
+        }
+        settings_query(&mut run, hwnd, "search.project_max_bytes");
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Activate));
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Adjust(1)));
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("search.project_max_bytes=2"));
+        assert_eq!(crate::chain::max_bytes_per_file(), 2 << 20);
         drop(gate);
     }
 

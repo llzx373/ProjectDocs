@@ -340,6 +340,13 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
         pref_bool(file, "preview.sync_scroll", true);
     let (search_max_hits, search_max_hits_source) = pref_int(file, "search.max_hits", 1_000_000);
     let (context_lines, context_lines_source) = pref_int(file, "search.context_lines", 0);
+    let (project_max_files, project_max_files_source) = pref_int(
+        file,
+        "search.project_max_files",
+        crate::chain::MAX_FILES_SCANNED as i32,
+    );
+    let (project_max_bytes_mb, project_max_bytes_mb_source) =
+        pref_int(file, "search.project_max_bytes", 1);
     let (tree_refresh_on_activate, tree_refresh_on_activate_source) =
         pref_bool(file, "tree.refresh_on_activate", true);
     let (search_case, search_case_source) = pref_bool(file, "search.default_case_sensitive", false);
@@ -751,19 +758,25 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
         "结果列表里每处命中上下各显示几行上下文（0–5）；0 = 只显示命中行；立即生效",
         false,
     );
-    b.builtin(
+    b.add_raw(
         "search.project_max_files",
         Category::Search,
-        format!("{}", crate::chain::MAX_FILES_SCANNED),
+        format!("{project_max_files} 个文件"),
+        project_max_files.to_string(),
+        project_max_files_source,
         "2000",
-        "链式查询 `#文本` 最多扫多少文件；撞界标截断",
+        "链式查询 `#文本` 最多扫多少候选文件（100–50000）；撞界标截断；立即生效",
+        false,
     );
-    b.builtin(
+    b.add_raw(
         "search.project_max_bytes",
         Category::Search,
-        format!("{} MiB", crate::chain::MAX_BYTES_PER_FILE >> 20),
-        "1 MiB",
-        "链式查询单文件扫描上限；超过的部分不读",
+        format!("{project_max_bytes_mb} MiB"),
+        project_max_bytes_mb.to_string(),
+        project_max_bytes_mb_source,
+        "1",
+        "链式查询单文件扫描上限（1–64 MiB）；超过的部分不读；立即生效",
+        false,
     );
 
     // ── 6. 标签与工作区 ──────────────────────────────────────────────────
@@ -1658,6 +1671,8 @@ pub fn display_value(key: &str, value: &crate::settings_schema::Value) -> String
         ("preview.sync_scroll", Value::Bool(false)) => "关".to_string(),
         ("search.max_hits", Value::Int(n)) => format!("{n} 处"),
         ("search.context_lines", Value::Int(n)) => format!("{n} 行"),
+        ("search.project_max_files", Value::Int(n)) => format!("{n} 个文件"),
+        ("search.project_max_bytes", Value::Int(n)) => format!("{n} MiB"),
         ("tree.refresh_on_activate", Value::Bool(true)) => "开".to_string(),
         ("tree.refresh_on_activate", Value::Bool(false)) => "关".to_string(),
         ("search.default_case_sensitive", Value::Bool(true)) => "开".to_string(),

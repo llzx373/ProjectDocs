@@ -255,6 +255,9 @@ fn apply_labels_are_stable() {
             "window.remember_geometry" => assert_eq!(spec.apply, Apply::Live, "{}", spec.key),
             "restore_session" => assert_eq!(spec.apply, Apply::Restart, "{}", spec.key),
             "search.context_lines" => assert_eq!(spec.apply, Apply::Live, "{}", spec.key),
+            "search.project_max_files" | "search.project_max_bytes" => {
+                assert_eq!(spec.apply, Apply::Live, "{}", spec.key)
+            }
             other => panic!("schema 里多了一个没有应用时机的键：{other}"),
         }
     }
