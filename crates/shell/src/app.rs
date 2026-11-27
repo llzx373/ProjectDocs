@@ -58,7 +58,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, GetClientRect, IsZoomed, PostQuitMessage, WM_ACTIVATE, WM_CHAR, WM_CLOSE,
-    WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_DESTROY, WM_DPICHANGED, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP,
     WM_TIMER, WM_VSCROLL, NCCALCSIZE_PARAMS,
 };
@@ -7798,6 +7798,11 @@ fn repaint_status_bar(hwnd: HWND) {
 ///
 /// 其余消息一律交回 `DefWindowProcW` —— 包括 `WM_NCHITTEST` 这类「不处理就没法拖窗口」
 /// 的系统消息，自己接管只会引入偏差。
+/// **E13**：最小窗口的物理像素尺寸（SPEC：360×200 逻辑像素）。
+fn minimum_window_size(scale: f32) -> (i32, i32) {
+    ((360.0 * scale).round() as i32, (200.0 * scale).round() as i32)
+}
+
 /// **B13**：`WM_DPICHANGED` 给出的建议矩形 → `SetWindowPos` 的 `(x,y,w,h)`。
 ///
 /// 宽高至少 1：系统在极端情况下可能给出退化矩形，`SetWindowPos` 收 0 不合法。
@@ -7824,6 +7829,21 @@ unsafe extern "system" fn wnd_proc(
         // 两条都是**系统在绘制之前**问我们的：`WM_NCCALCSIZE` 决定「客户区在哪」，
         // `WM_NCHITTEST` 决定「这一点算什么部件」。它们与 `WM_PAINT` 没有先后依赖，
         // 但把窗口层放在最前面让「绘制相关」的整段留在后面，读起来是一层一层往下。
+        // **E13**：最小窗口尺寸（SPEC 的 360×200 逻辑像素）。
+        WM_GETMINMAXINFO => {
+            let scale = projectdocs_platform::dpi_scale(hwnd);
+            let scale = if scale > 0.0 { scale } else { 1.0 };
+            let (w, h) = minimum_window_size(scale);
+            if lparam.0 != 0 {
+                // SAFETY: lparam 由系统指向一个可写的 MINMAXINFO。
+                let info = unsafe {
+                    &mut *(lparam.0 as *mut windows::Win32::UI::WindowsAndMessaging::MINMAXINFO)
+                };
+                info.ptMinTrackSize.x = w;
+                info.ptMinTrackSize.y = h;
+            }
+            LRESULT(0)
+        }
         WM_NCCALCSIZE => nccalc(hwnd, wparam, lparam),
         WM_NCHITTEST => nchittest(hwnd, lparam),
         WM_PAINT => {
@@ -16577,6 +16597,14 @@ mod tests {
             }
         });
         drop(gate);
+    }
+
+    #[test]
+    fn minimum_window_size_scales_with_dpi() {
+        // **E13**：360×200 逻辑像素；200% 下翻倍。
+        assert_eq!(minimum_window_size(1.0), (360, 200));
+        assert_eq!(minimum_window_size(2.0), (720, 400));
+        assert_eq!(minimum_window_size(1.5), (540, 300));
     }
 
     #[test]

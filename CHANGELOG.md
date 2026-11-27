@@ -6,6 +6,17 @@
 
 ## [未发布]
 
+> ### 新增（强制最小窗口 360×200）
+>
+> SPEC 写了最小 360×200 逻辑像素，但 `WM_GETMINMAXINFO` 从未处理，窗口可被拖到
+> 小于一屏、面板/正文布局退化。
+>
+> **改动**：`WM_GETMINMAXINFO` 写入 `ptMinTrackSize = 360×200 × dpi_scale`；
+> 纯函数 `minimum_window_size(scale)` 可单测。
+>
+> **验证**：新增 `minimum_window_size_scales_with_dpi`（1×/1.5×/2×）；
+> `cargo test -p projectdocs-shell` **978 passed / 0 failed**。
+
 > ### 修复（重载后光标/选区回到文件开头）
 >
 > `reload_active` 只保留 `viewport.top_line`，新缓冲的编辑器从偏移 0 开始；
