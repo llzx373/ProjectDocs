@@ -190,6 +190,14 @@ pub struct FrameStats {
     pub status_width_px: i32,
     /// 正文区高度（像素）。
     pub body_height: i32,
+    /// 正文第一行的**客户区** y（像素）。
+    ///
+    /// 命中测试（`app::apply_click`）与 IME 贴位必须与它逐像素一致：
+    /// modern 下它是 `ChromeRects::body.top + TEXT_TOP_PAD`，classic 下是
+    /// `tab_bar_height + TEXT_TOP_PAD`。把「画出来的原点」记进统计值，测试才能
+    /// 在无窗口环境里对拍「点到的 y」与「看到的 y」——这正是阶段六坐标收口漏掉
+    /// 的那一项（见 `research/REVIEW-2026-11-27.md` P1-1）。
+    pub text_top: i32,
     /// 状态栏高度（像素）。
     pub status_bar_height: i32,
     /// 状态栏文字基线的 y（客户区坐标）。
@@ -2704,6 +2712,7 @@ pub fn draw_frame(
     let mut stats = FrameStats {
         body_height: body_h,
         status_bar_height: status_h,
+        text_top,
         filled: true,
         ..Default::default()
     };

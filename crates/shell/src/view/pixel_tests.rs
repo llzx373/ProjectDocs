@@ -655,7 +655,58 @@ fn every_theme_paints_its_own_body_and_status_background() {
     }
 }
 
-// ── 10. 命中侧度量 == 绘制侧度量（一条真 bug 的回归断言）────────────────────
+// ── 10. 正文 y 原点（阶段六坐标收口的回归断言）────────────────────────────
+
+/// **修复回归**：`FrameStats::text_top` 必须等于正文真正的绘制原点。
+///
+/// # 它守的是什么
+///
+/// `app::apply_click` 的 `ly` 必须减掉同一个值。阶段六把正文从 `body.top` 起画，
+/// 但命中侧只减了 `tab_h`（标题行），于是 modern 下点击整体偏 2–3 行。这里先用
+/// 绘制侧的唯一来源钉住原点，B01 再断言点击用的也是它。
+#[test]
+fn painted_text_top_matches_chrome_body_top() {
+    let theme = Theme::ALL[0];
+    let rows = vec![row("x")];
+    let rects = crate::chrome::layout(
+        400,
+        120,
+        1.0,
+        crate::chrome::ChromeRows::ALL,
+        false,
+        super::scaled_status_bar_height(1.0),
+    );
+    let band = super::ChromeBand {
+        rects,
+        tabs: None,
+        single_title: None,
+        dirty: false,
+        hover_button: None,
+        maximized: false,
+        menu: None,
+        popup: None,
+        toolbar: None,
+    };
+    let mut frame = blank(&theme, &[], &rows);
+    frame.chrome = Some(&band);
+    let (_canvas, stats) = render(&frame, 400, 120);
+    assert_eq!(
+        stats.text_top,
+        rects.body.top + super::scaled_text_top_pad(1.0),
+        "正文绘制原点必须是 body.top + TEXT_TOP_PAD"
+    );
+
+    // classic：没有 chrome，原点 = 标签栏（这里没有标签）+ 内边距。
+    let frame = blank(&theme, &[], &rows);
+    let (_canvas, stats) = render(&frame, 400, 120);
+    assert_eq!(
+        stats.text_top,
+        super::scaled_text_top_pad(1.0),
+        "classic 下与阶段六之前逐字节相同"
+    );
+}
+
+// ── 11. 命中侧度量 == 绘制侧度量（一条真 bug 的回归断言）────────────────────
 
 /// **修复回归**：`view::body_metrics()` 给的三个数，必须与 `draw_frame` **实测**
 /// 出来的几何逐像素相同。
