@@ -19704,30 +19704,10 @@ fn open_search(hwnd: HWND, run: &mut WindowRun, replace: bool) {
             // 已经在跑了：`Ctrl+F` 只重画；`Ctrl+H` 升级成替换条并重新起任务
             // （选项没变，所以那股后台任务其实可以留着 —— 内容与选项都没动，
             // 命中集仍然有效）。
-            if replace && !st.panel.is_replace_mode() {
-                let options = st.panel.options();
-                let find = st.panel.find_bytes().to_vec();
-                let mut panel = crate::search_panel::Panel::new(true);
-                for b in find {
-                    // `push` 收 `char`；模式里可能有 CJK，所以要按 UTF-8 解码。
-                    // 这里用 lossy 解码而不是逐字节 push：面板的输入通道本来就是
-                    // 字符级的（见 `search_panel::Panel::push`）。
-                    if let Ok(s) = std::str::from_utf8(&[b]) {
-                        if let Some(c) = s.chars().next() {
-                            panel.push(c);
-                        }
-                    }
-                }
-                if options.case_sensitive {
-                    panel.toggle_case();
-                }
-                if options.whole_word {
-                    panel.toggle_word();
-                }
-                if options.regex {
-                    panel.toggle_regex();
-                }
-                st.panel = panel;
+            if replace {
+                // **C06**：原地升级。旧的「重建 Panel + 逐字节搬 find」会丢掉
+                // CJK（`from_utf8(&[b])` 对多字节字符返回 Err）以及「仅选区」等选项。
+                st.panel.upgrade_to_replace();
             }
             true
         }

@@ -280,6 +280,19 @@ impl Panel {
         self.replace_mode
     }
 
+    /// **C06**：把查找条原地升级成替换条。
+    ///
+    /// 不能重新 `Panel::new(true)` 再逐字节搬 find：`find` 是 UTF-8，逐字节
+    /// `from_utf8(&[b])` 会把 CJK 全部丢掉；而且会忘掉 `only_selection` 等选项。
+    pub fn upgrade_to_replace(&mut self) -> bool {
+        if self.replace_mode {
+            return false;
+        }
+        self.replace_mode = true;
+        self.field = Field::Find;
+        true
+    }
+
     /// 当前字段（界面诊断与单测用；生产路径只用 `target_mut`）。
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn field(&self) -> Field {

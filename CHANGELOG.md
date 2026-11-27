@@ -6,6 +6,19 @@
 
 ## [未发布]
 
+> ### 修复（Ctrl+H 升级替换条丢掉中文和「仅选区」）—— 原地升级
+>
+> `open_search` 在已有查找条时按 `Ctrl+H` 会 `Panel::new(true)` 重建，再把
+> `find_bytes` **逐字节** `from_utf8(&[b])` 搬过去。CJK 是多字节 UTF-8，逐字节
+> 解码全部失败，中文查询被清空；`only_selection` 等开关也没有复制。
+>
+> **改动**：`Panel::upgrade_to_replace` 原地把 `replace_mode` 置 true、焦点留在
+> 查找字段，find/replace 与全部选项原样保留；`open_search` 改调它。
+>
+> **验证**：新增 `upgrade_preserves_non_ascii_query_and_options`（「中文」+ 大小写
+> + 仅选区升级后全保留，幂等）；`cargo test -p projectdocs-shell`
+> **955 passed / 0 failed**。
+
 > ### 修复（替换当前后不跳下一处、提示被搜索进度冲掉）
 >
 > `replace_current` 成功后调 `restart_search`：清空 `hits/current`、重起后台

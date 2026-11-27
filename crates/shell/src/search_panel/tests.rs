@@ -785,3 +785,21 @@ fn navigation_wraps_inside_the_range_and_never_leaves_it() {
     assert_eq!(back.offset, 30);
 }
 
+
+// ── C06：查找条升级替换条 ────────────────────────────────────────────────
+#[test]
+fn upgrade_preserves_non_ascii_query_and_options() {
+    let mut p = Panel::new(false);
+    for ch in "中文".chars() {
+        assert!(p.push(ch));
+    }
+    p.toggle_case();
+    p.toggle_only_selection();
+    assert!(p.upgrade_to_replace());
+    assert!(p.is_replace_mode());
+    assert_eq!(p.field(), Field::Find, "升级后焦点仍在查找字段");
+    assert_eq!(p.find_bytes(), "中文".as_bytes(), "CJK 不能被逐字节丢掉");
+    assert!(p.options().case_sensitive);
+    assert!(p.only_selection(), "仅选区开关必须保留");
+    assert!(!p.upgrade_to_replace(), "已经是替换条时是幂等的");
+}
