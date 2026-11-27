@@ -6,6 +6,19 @@
 
 ## [未发布]
 
+> ### 修复（Ctrl+D 第二次起匹配到词的前缀）—— 始终整词
+>
+> 第一次 Ctrl+D 用 `word_span_at` 选中整词，第二次起 `occurrence_pattern` 因为
+> 「已有选区」把 `whole_word` 设为 false。于是 `foo` 会命中 `foobar` 的前三个
+> 字节，加出一个错位的多光标。
+>
+> **改动**：`occurrence_pattern` 始终 `whole_word: true`；Ctrl+D 与
+> Ctrl+Shift+L 都走同一口径。
+>
+> **验证**：新增 `ctrl_d_still_whole_word_after_first_selection`
+> （`foo foobar foo` 只命中 0 与 11，不命中 4）；`cargo test -p
+> projectdocs-shell` **949 passed / 0 failed**。
+
 > ### 修复（粘贴进来的 CRLF/LF 混进行尾）—— 按文档 EOL 归一化
 >
 > `EditKey::Paste` 把剪贴板字节原样 `insert`。CRLF 文档里粘贴 LF 文本会出现

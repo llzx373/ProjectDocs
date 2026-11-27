@@ -652,6 +652,19 @@ fn multi_cursor_insert_applies_to_every_caret_in_one_undo_unit() {
 }
 
 #[test]
+fn ctrl_d_still_whole_word_after_first_selection() {
+    // **C09**：第二次 Ctrl+D 不能把 `foobar` 的前三个字节当成 `foo`。
+    let mut f = Fixture::new("ctrl-d-word", b"foo foobar foo\n");
+    let mut ed = editor_at(false, 1);
+    assert!(ed.add_next_occurrence(&mut f.doc), "第一次选中 foo");
+    assert_eq!(ed.caret.selection(), Some((0, 3)));
+    assert!(ed.add_next_occurrence(&mut f.doc), "第二次加下一处");
+    let starts: Vec<u64> = ed.all_carets().iter().map(|c| c.start()).collect();
+    assert!(starts.contains(&11), "必须命中独立的 foo：{starts:?}");
+    assert!(!starts.contains(&4), "不能命中 foobar 的前缀：{starts:?}");
+}
+
+#[test]
 fn paste_normalizes_lf_and_crlf_to_the_document_eol() {
     // **C02**：CRLF 文档粘贴 LF/CRLF/裸 CR，全部变成 CRLF；反向亦然。
     assert_eq!(

@@ -857,7 +857,9 @@ impl Editor {
         let bytes = read_span(&mut src, start, end);
         let options = SearchOptions {
             case_sensitive: true,
-            whole_word: from_word,
+            // **C09**：Ctrl+D 的第二次起仍按整词匹配。只按选区字面量匹配时，
+            // `foo` 会命中 `foobar` 的前三个字节，加出一个错位的多光标。
+            whole_word: true,
             regex: false,
         };
         Pattern::new(&bytes, options).ok().map(|p| (p, from_word))
