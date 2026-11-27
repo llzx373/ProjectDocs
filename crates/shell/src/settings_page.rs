@@ -1145,6 +1145,8 @@ pub enum Action {
     Adjust(i32),
     /// `Enter`：列表 = 下一个值；其他焦点 = 把焦点交给列表。
     Activate,
+    /// `Ctrl+Backspace`：全部恢复默认（删掉设置文件里的全部已知键）。
+    ResetAll,
     /// 这个键属于页面，但什么都不做。
     Swallow,
 }
@@ -1164,6 +1166,7 @@ pub enum Action {
 /// | 键 | 动作 |
 /// |---|---|
 /// | `Esc` / `Ctrl+,` | 关闭（`Ctrl+,` 是再次切换） |
+/// | `Ctrl+Backspace` | 全部恢复默认（删掉设置文件里的已知键；状态栏确认） |
 /// | `Tab` / `Shift+Tab` | 焦点循环（搜索 → 分类 → 列表） |
 /// | `↑` / `↓` | 移动选中项 |
 /// | `PgUp` / `PgDn` | 按一屏移动 |
@@ -1182,6 +1185,9 @@ pub fn key_action(vk: u16, ctrl: bool, shift: bool, alt: bool, focus: Focus) -> 
     let _ = alt;
     if vk == K::VK_ESCAPE.0 {
         return Action::Escape;
+    }
+    if ctrl && !alt && vk == K::VK_BACK.0 {
+        return Action::ResetAll;
     }
     if vk == K::VK_TAB.0 {
         return Action::Focus(if shift { -1 } else { 1 });
@@ -1563,6 +1569,8 @@ impl Page {
                 _ => changed(self.set_focus(Focus::List)),
             },
             Action::Swallow => Outcome::None,
+            // 由 `app::settings_action` 处理（它要碰磁盘）：页面自己不改文件。
+            Action::ResetAll => Outcome::None,
         }
     }
 

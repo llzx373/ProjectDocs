@@ -61,6 +61,12 @@ impl Store {
         &self.settings
     }
 
+    /// 这份底稿要写回哪个文件（测试用 `Store::at`，生产用默认位置；
+    /// `None` = 取不到 `LOCALAPPDATA`，只能只读）。
+    pub fn path(&self) -> Option<&std::path::Path> {
+        self.path.as_deref()
+    }
+
     /// 改一个键：校验 → 原子写回 → 成功后才进内存。返回一句能显示给用户的话。
     pub fn set(&mut self, spec: &'static Spec, value: &Value) -> Result<(), String> {
         let mut next = self.settings.clone();

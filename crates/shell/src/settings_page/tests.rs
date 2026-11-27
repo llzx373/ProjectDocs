@@ -1271,3 +1271,19 @@ fn empty_area_paints_nothing() {
     assert_eq!(layout.rows.len(), 0);
     assert_eq!(layout.row_at(0, 0), None);
 }
+
+#[test]
+fn ctrl_backspace_means_reset_all() {
+    use windows::Win32::UI::Input::KeyboardAndMouse as K;
+    assert_eq!(
+        crate::settings_page::key_action(K::VK_BACK.0, false, false, false, Focus::List),
+        Action::Backspace
+    );
+    assert_eq!(
+        crate::settings_page::key_action(K::VK_BACK.0, true, false, false, Focus::List),
+        Action::ResetAll
+    );
+    // 页面自己不碰磁盘：ResetAll 在 `apply` 里是 no-op。
+    let mut page = fresh_page();
+    assert_eq!(page.apply(Action::ResetAll, 10), Outcome::None);
+}

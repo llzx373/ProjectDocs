@@ -3294,6 +3294,10 @@ fn settings_action(hwnd: HWND, run: &mut WindowRun, action: crate::settings_page
         close_settings(hwnd, run);
         return;
     }
+    if action == crate::settings_page::Action::ResetAll {
+        settings_reset_all(hwnd, run);
+        return;
+    }
     let scale = projectdocs_platform::dpi_scale(hwnd);
     let scale = if scale > 0.0 { scale } else { 1.0 };
     let capacity = settings_capacity(hwnd, scale);
@@ -3309,6 +3313,40 @@ fn settings_action(hwnd: HWND, run: &mut WindowRun, action: crate::settings_page
             invalidate(hwnd, DirtyRegion::body_only());
         }
         crate::settings_page::Outcome::Edit(edit) => settings_commit(hwnd, run, edit),
+    }
+}
+
+/// **P6**：`Ctrl+Backspace` —— 全部恢复默认。
+///
+/// 做的是「把已知键从文件里删掉」（与单项恢复默认同一条语义），**不碰**注释与
+/// 未知键；`version` 保留。写盘失败时页面与磁盘都不变，并在状态栏说明。
+fn settings_reset_all(hwnd: HWND, run: &mut WindowRun) {
+    let Some(store) = run.settings_store.as_ref() else {
+        return;
+    };
+    let Some(path) = store.path().map(|p| p.to_path_buf()) else {
+        set_save_status(Some("重置失败：取不到设置文件位置".into()));
+        invalidate(hwnd, DirtyRegion::status_only());
+        return;
+    };
+    let mut draft = crate::settings::load_at(&path).unwrap_or_default();
+    for spec in crate::settings_schema::SPECS {
+        draft.remove(spec.key);
+    }
+    match draft.save_to(&path) {
+        Ok(()) => {
+            // 页面要按新值重读：丢掉重建（与 `sidebar.show_hidden` 的 live arm
+            // 同一条理由 —— 屏幕上已有的行不能与新设置不一致）。
+            close_settings(hwnd, run);
+            set_save_status(Some(
+                "已恢复全部默认（部分设置需重启才生效）".into(),
+            ));
+            invalidate(hwnd, DirtyRegion::whole());
+        }
+        Err(e) => {
+            set_save_status(Some(format!("重置失败：{e}")));
+            invalidate(hwnd, DirtyRegion::status_only());
+        }
     }
 }
 
@@ -22115,6 +22153,40 @@ mod tests {
         );
         // 无 Ctrl / Alt 的自定义不会被查（正文输入不受影响）。
         assert!(key_ops(0x55, false, true, false, false).is_empty());
+        drop(gate);
+    }
+
+    #[test]
+    fn reset_all_deletes_known_keys_but_keeps_comments_and_unknown() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "reset-all-doc",
+            ".txt",
+            b"aa\n",
+        );
+        let mut run = run_with_one_document(&file);
+        let dir = projectdocs_testutil::TempDir::new("shell/app", "reset-all");
+        let path = dir.path().join("settings.txt");
+        std::fs::write(
+            &path,
+            "theme=light\nwrap=true\nfuture.key=1\n# keep me\nversion=1\n",
+        )
+        .unwrap();
+        let hwnd = open_settings_at(&mut run, path.clone());
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::ResetAll));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("theme=light"), "已知键被删掉：{text}");
+        assert!(!text.contains("wrap=true"), "已知键被删掉：{text}");
+        assert!(text.contains("future.key=1"), "未知键保留：{text}");
+        assert!(text.contains("# keep me"), "注释保留：{text}");
+        assert!(text.contains("version=1"), "版本号保留：{text}");
+        assert!(run.settings.is_none(), "重置后页面关闭（下一次打开按新值读）");
+        let status = with_cell(|c| c.state.as_ref().and_then(|s| s.save_status.clone()));
+        assert!(
+            status.as_deref().unwrap_or("").contains("已恢复全部默认"),
+            "状态栏要说明发生了什么：{status:?}"
+        );
         drop(gate);
     }
 
