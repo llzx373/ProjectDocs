@@ -8466,6 +8466,9 @@ unsafe extern "system" fn wnd_proc(
                 close_menu(hwnd);
                 clear_chrome_hover(hwnd);
                 post_request(ScrollOp::CancelTabDrag);
+            } else if with_cell(|c| c.state.as_ref().is_some_and(|s| s.tree.is_some())) {
+                // **E18**：回到窗口时重读一次根目录（外部新建/删除可见）。
+                post_request(ScrollOp::RefreshTreeFromDisk);
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
@@ -8927,6 +8930,8 @@ pub enum ScrollOp {
     },
     /// **E16**：设置当前缓冲的保存格式（编码 / EOL 目标）。
     SetSaveFormat(crate::save_format::SaveFormat),
+    /// **E18**：重新读一次文件树根目录。
+    RefreshTreeFromDisk,
     /// **D03**：弹系统「打开文件」对话框。
     OpenFile,
     /// **E10**：拖放进来的一批路径。
@@ -10647,6 +10652,7 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
             shift,
         } => apply_click(hwnd, run, x, y, clicks, drag, alt, ctrl, shift),
         // ── P5：保存 ───────────────────────────────────────────────────
+        ScrollOp::RefreshTreeFromDisk => refresh_tree_from_disk(hwnd, run),
         ScrollOp::OpenFile => open_file_dialog(hwnd, run),
         ScrollOp::OpenPaths(paths) => {
             for path in paths {
@@ -14471,6 +14477,28 @@ fn refresh_tree(run: &mut WindowRun) {
 /// `Tree::toggle` 只读那一层（见它的文档与 `filetree` 的
 /// `opening_the_root_reads_exactly_one_directory`）。这里不再做任何额外 IO ——
 /// 尤其**不**递归：用户点一层，就只读一层。
+/// **E18**：回到窗口时重读根目录；展开状态不保留（明确的一次刷新）。
+fn refresh_tree_from_disk(hwnd: HWND, run: &mut WindowRun) {
+    if !run.sidebar_open {
+        return;
+    }
+    let Some(root) = run.tree.as_ref().map(|t| t.root().to_path_buf()) else {
+        return;
+    };
+    let mut tree = crate::filetree::Tree::new(root);
+    tree.open(&crate::filetree::RealFs);
+    run.tree = Some(tree);
+    run.tree_scroll = 0;
+    refresh_tree(run);
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.tree_selected = None;
+            s.pending = DirtyRegion::whole();
+        }
+    });
+    invalidate(hwnd, DirtyRegion::whole());
+}
+
 fn tree_click(hwnd: HWND, run: &mut WindowRun, row: usize) {
     if !run.sidebar_open {
         return;
