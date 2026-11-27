@@ -26,7 +26,7 @@ pub use win32::{
     create_main_window, create_window_with_style, destroy, dpi_scale, enable_per_monitor_v2,
     flush_to_compositor, hi_dpi_awareness_available, is_visible, post_quit, recalc_frame,
     repaint_now, set_window_proc, set_window_text, show, size_from_lparam, MessageLoop, Timer,
-    Win32Error, WindowClass, WindowStyle, WndProc,
+    Win32Error, WindowClass, WindowStyle, WndProc, open_file_dialog,
 };
 
 /// 非 Windows 平台上的统一存根。

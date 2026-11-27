@@ -593,6 +593,40 @@ pub fn show(hwnd: HWND) -> bool {
 ///
 /// 返回 `Err` 时调用方**不要**当成致命错误：标题设置失败不影响编辑正确性
 /// （NFR-2.5 的同一条纪律），用户最多看到一个过时的标题。
+/// **D03**：弹系统「打开文件」对话框，返回用户选中的路径（取消 = `None`）。
+///
+/// 在**主线程**同步调用；对话框自己跑消息循环，调用期间本窗口不处理输入 ——
+/// 这正是模态对话框的语义。调用点只在用户按 Ctrl+O / 菜单「打开」时。
+pub fn open_file_dialog(owner: HWND) -> Option<std::path::PathBuf> {
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::UI::Controls::Dialogs::{
+        GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+    let mut file = vec![0u16; 32 * 1024];
+    // 双 NUL 结尾的过滤器；第一段是显示名，第二段是模式。
+    let filter: Vec<u16> = "所有文件\0*.*\0文本文件\0*.txt;*.md;*.rs;*.toml\0\0"
+        .encode_utf16()
+        .collect();
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(file.as_mut_ptr()),
+        nMaxFile: file.len() as u32,
+        Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST,
+        ..Default::default()
+    };
+    // SAFETY: 缓冲区与过滤器在调用期间存活；OPENFILENAMEW 由系统按 lStructSize 读。
+    if unsafe { GetOpenFileNameW(&mut ofn) }.as_bool() {
+        let len = file.iter().position(|&c| c == 0).unwrap_or(file.len());
+        Some(std::path::PathBuf::from(String::from_utf16_lossy(
+            &file[..len],
+        )))
+    } else {
+        None
+    }
+}
+
 pub fn set_window_text(hwnd: HWND, text: &str) -> Result<(), Win32Error> {
     use windows::core::HSTRING;
     use windows::Win32::UI::WindowsAndMessaging::SetWindowTextW;

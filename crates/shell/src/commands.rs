@@ -51,6 +51,8 @@ use crate::caret::{Motion, Select};
 /// 也让菜单定义里的拼写错误在编译期就撞墙。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Command {
+    /// **D03**：打开文件。
+    Open,
     /// 保存。
     Save,
     /// 另存为。
@@ -300,7 +302,14 @@ pub fn meta(command: Command) -> &'static CommandMeta {
 /// `Home`=0x24，`End`=0x23，`↑`=0x26，`↓`=0x28，`F3`=0x72，`F4`=0x73，
 /// `F6`=0x75。`Alt+F4` 的真实路径是 `WM_SYSKEYDOWN` → `DefWindowProcW`，
 /// 这里保留它只是为了菜单显示（`key` 是 `None`，见 [`Command::Quit`] 的条目）。
-static TABLE: [CommandMeta; 39] = [
+static TABLE: [CommandMeta; 40] = [
+    CommandMeta {
+        command: Command::Open,
+        label: "打开…",
+        accel: "Ctrl+O",
+        key: Some(KeyChord::ctrl(0x4F)),
+        in_search_only: false,
+    },
     CommandMeta {
         command: Command::Save,
         label: "保存",
@@ -635,6 +644,7 @@ pub struct CommandContext {
 /// 这条命令现在可用吗。
 pub fn enabled(command: Command, ctx: &CommandContext) -> bool {
     match command {
+        Command::Open => true,
         Command::Save | Command::SaveAs | Command::Reload => ctx.has_doc,
         Command::CloseTab => ctx.tab_count > 1,
         Command::Quit => true,
@@ -693,6 +703,7 @@ impl Command {
     /// 以后加一条复合命令不必改 **3** 处调用点。
     pub fn ops(self) -> Vec<ScrollOp> {
         match self {
+            Command::Open => vec![ScrollOp::OpenFile],
             Command::Save => vec![ScrollOp::Save],
             Command::SaveAs => vec![ScrollOp::SaveAs],
             Command::Reload => vec![ScrollOp::Reload],
@@ -777,8 +788,8 @@ mod tests {
 
     #[test]
     fn every_command_has_exactly_one_row_and_at_least_one_op() {
-        // 39 个变体：加一个命令而忘了给表 / `ops()` 时，这里会红。
-        assert_eq!(TABLE.len(), 39);
+        // 40 个变体：加一个命令而忘了给表 / `ops()` 时，这里会红。
+        assert_eq!(TABLE.len(), 40);
         let mut seen = Vec::new();
         for m in table() {
             assert!(
@@ -827,6 +838,7 @@ mod tests {
         // 用 ops() 的 match 穷举保证「变体 → 动作」不会漏；这里再保证
         // 「变体 → 元数据」也不会漏（上面按表遍历，这里按已知集合）。
         let all = [
+            Command::Open,
             Command::Save, Command::SaveAs, Command::Reload, Command::CloseTab,
             Command::Quit, Command::Undo, Command::Redo, Command::Cut, Command::Copy,
             Command::CopyFileName, Command::CopyFullPath,

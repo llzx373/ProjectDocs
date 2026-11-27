@@ -6048,6 +6048,25 @@ pub fn run_window(
 /// # 返回值
 ///
 /// `true` = 容器里多了一个（或切到了已存在的那个）；`false` = 没有变化。
+/// **D03**：File > Open / Ctrl+O。系统对话框返回路径后走已有的 `open_into_window`。
+fn open_file_dialog(hwnd: HWND, run: &mut WindowRun) {
+    if run.asking_close || run.close_session.is_some() {
+        return;
+    }
+    let Some(path) = projectdocs_platform::open_file_dialog(hwnd) else {
+        return;
+    };
+    let _ = open_into_window(
+        hwnd,
+        run,
+        &path.to_string_lossy(),
+        false,
+        true,
+        None,
+        true,
+    );
+}
+
 pub fn open_into_window(
     hwnd: HWND,
     run: &mut WindowRun,
@@ -8262,6 +8281,8 @@ pub enum ScrollOp {
         /// **D08**：`Shift` 按住 —— 从当前 anchor 扩选。
         shift: bool,
     },
+    /// **D03**：弹系统「打开文件」对话框。
+    OpenFile,
     /// **P5**：`Ctrl+S` —— 保存。
     Save,
     /// **阶段六批次 2（FR-8.3.7）**：中键单击标签 —— 关掉它。
@@ -9346,6 +9367,7 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
             // **P6**：`Ctrl+Shift+S` 是**另存为** —— 只在这里分派，重启后弹系统
             // 对话框。`shift` 在 P5 里被刻意忽略（那时另存为还没实现，接一个什么都
             // 不做的键比不接更糟）；现在它是真的。
+            v if v == K::VK_O.0 => out.push(ScrollOp::OpenFile),
             v if v == K::VK_S.0 && shift => out.push(ScrollOp::SaveAs),
             v if v == K::VK_S.0 => out.push(ScrollOp::Save),
             // **批次 1.2（FR-1.8）**：`Ctrl+R` 从磁盘重新载入当前文件。
@@ -9889,6 +9911,7 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
             shift,
         } => apply_click(hwnd, run, x, y, clicks, drag, alt, ctrl, shift),
         // ── P5：保存 ───────────────────────────────────────────────────
+        ScrollOp::OpenFile => open_file_dialog(hwnd, run),
         ScrollOp::Save => {
             let _ = start_save(hwnd, run);
         }
@@ -19597,8 +19620,12 @@ mod tests {
         // **这是有意的**：输入条开着时用户正在输入一个行号，此时开一个侧栏会让
         // 「按 Enter 跳到哪一行」这个问题失去对象（与 `Ctrl+Tab` 被吞同一条理由）。
         assert!(key_ops(K::VK_O.0, true, true, false, true).is_empty(), "输入条吞掉它");
-        // `Ctrl+O` / `Ctrl+Shift+F` 不受影响（这两个键各有各的语义）。
-        assert!(key_ops(K::VK_O.0, true, false, false, false).is_empty(), "`Ctrl+O` 不是大纲");
+        // `Ctrl+O` 是「打开文件」；`Ctrl+Shift+F` 仍然开结果列表。
+        assert_eq!(
+            key_ops(K::VK_O.0, true, false, false, false),
+            vec![ScrollOp::OpenFile],
+            "`Ctrl+O` 不是大纲，而是打开文件"
+        );
         assert_eq!(
             key_ops(K::VK_F.0, true, true, false, false),
             vec![ScrollOp::OpenResults],

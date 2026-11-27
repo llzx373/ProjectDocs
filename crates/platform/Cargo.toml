@@ -22,4 +22,6 @@ windows = { version = "0.62", features = [
     "Win32_System_SystemInformation",
     "Win32_UI_HiDpi",
     "Win32_UI_WindowsAndMessaging",
+    # **D03**：File > Open 的系统文件对话框（GetOpenFileNameW）。
+    "Win32_UI_Controls_Dialogs",
 ] }

@@ -6,6 +6,21 @@
 
 ## [未发布]
 
+> ### 新增（File > Open / Ctrl+O）
+>
+> 菜单 File 里没有「打开」，`Ctrl+O` 也没有绑定；用户只能靠命令行/文件树/快速打开。
+>
+> **改动**：
+> 1. `platform::open_file_dialog` 封装 `GetOpenFileNameW`（所有文件 / 文本过滤器，
+>    文件必须存在）。
+> 2. 新增 `Command::Open`（菜单 File 首项、`Ctrl+O`）与 `ScrollOp::OpenFile`；
+>    对话框返回后复用 `open_into_window`（追加标签、切过去、记录最近文件）。
+> 3. 关窗/确认面板开着时不弹对话框。
+>
+> **验证**：命令表 / 菜单 / `key_ops` 的交叉断言更新并通过（`Ctrl+O` →
+> `OpenFile`，File 首项是 `Open`）；`cargo test -p projectdocs-shell`
+> **965 passed / 0 failed**。系统对话框本身需真窗口手测。
+
 > ### 新增（双击/三击后拖动按词/行扩选）
 >
 > 拖动分支硬编码 `Granularity::Char`，双击选中词后继续拖仍按字符扩，选区
