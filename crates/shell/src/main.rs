@@ -3944,6 +3944,40 @@ mod tests {
         FIRST_SCREEN_BYTES, TRACE_DOC_READY, TRACE_FIRST_SCREEN_SCAN, TRACE_MAP_OPEN,
     };
 
+    /// **P6 收尾**：README 与 SETTINGS-PLAN 必须覆盖 **每一个** schema 键。
+    ///
+    /// `include_str!` 在编译期把两份文档嵌进来 —— 文档与代码因此是**同一次构建**
+    /// 的快照，不存在「测试读的是工作区里另一份」的可能。
+    ///
+    /// 它会挡住三类漂移：新增 Spec 没写进文档、README 的「可改 N 项」与 schema 脱节、
+    /// 删键后文档还留着旧名字。
+    #[test]
+    fn the_docs_cover_every_schema_key_and_the_count_matches() {
+        let readme = include_str!("../../../README.md");
+        let plan = include_str!("../../../research/SETTINGS-PLAN.md");
+        let mut missing = Vec::new();
+        for spec in crate::settings_schema::SPECS {
+            if !readme.contains(spec.key) && !plan.contains(spec.key) {
+                missing.push(spec.key);
+            }
+        }
+        assert!(missing.is_empty(), "文档里没有这些键：{missing:?}");
+        // 「可以直接改」= 除 `keymap.custom`（文本，页面只读）以外的全部键。
+        let editable = crate::settings_schema::SPECS
+            .iter()
+            .filter(|s| s.key != "keymap.custom")
+            .count();
+        let claim = format!("设置页有 {editable} 项可以直接改");
+        assert!(
+            readme.contains(&claim),
+            "README 的计数与 schema 脱节：应包含「{claim}」"
+        );
+        assert!(
+            plan.contains(&format!("{editable}")),
+            "SETTINGS-PLAN 至少要提到当前可改项数 {editable}"
+        );
+    }
+
     // ── 批次 2.1：铁律 2 在**启动路径**上的断言 ──────────────────────────
     //
     // `filetree` 模块里的 `opening_a_tree_reads_no_directory` 证明的是

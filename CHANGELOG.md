@@ -6,6 +6,19 @@
 
 ## [未发布]
 
+> ### 测试（文档 ⇄ schema 的守卫）
+>
+> 新增 `the_docs_cover_every_schema_key_and_the_count_matches`：用 `include_str!`
+> 把 `README.md` 与 `research/SETTINGS-PLAN.md` 嵌进测试，断言**每个 schema 键**至少
+> 出现在其中一份，并断言 README 的「设置页有 N 项可以直接改」与 schema 的实际可改数
+> 一致（N 由 schema 算出，不写死）。
+>
+> 文档：`SETTINGS-PLAN` 新增「本阶段明确留下的缺口」表 —— 页面内编辑
+> `keymap.custom`、页面内导入/导出按钮、JSON 格式、预设更细的差异、
+> 会话光标位置，逐条给出理由。
+>
+> **验证**：`cargo test -p projectdocs-shell`（1192 passed / 1 ignored）。
+>
 > ### 测试（设置页像素验收第 4 条：列表空白区）
 >
 > 新增 `settings_list_stops_at_the_last_row_instead_of_painting_stale_bands`：
