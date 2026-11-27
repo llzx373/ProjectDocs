@@ -786,6 +786,8 @@ struct AppState {
     status: Vec<u16>,
     /// **R5**：视口（`top_line` / 已排版行 / 是否精确 / 本次读量）。
     viewport: crate::scroll::Viewport,
+    /// **D08**：本次拖动的粒度（单击=Char、双击=Word、三击=Line）。
+    drag_granularity: crate::caret::Granularity,
     /// 打开失败时的提示（画在正文区，替代文本内容）。
     message: Option<Vec<u16>>,
     /// 首帧是否已画过。
@@ -1262,6 +1264,7 @@ impl AppState {
         Self {
             status,
             viewport: crate::scroll::Viewport::new(1, LAYOUT_MAX_COLUMNS),
+            drag_granularity: crate::caret::Granularity::Char,
             message: None,
             first_painted: false,
             status_parts: parts,
@@ -7891,6 +7894,12 @@ unsafe extern "system" fn wnd_proc(
             } as u16
                 & 0x8000)
                 != 0;
+            // **D08**：把本次点击粒度记下来；拖动分支按它扩选（双击后拖=按词）。
+            with_cell(|c| {
+                if let Some(s) = c.state.as_mut() {
+                    s.drag_granularity = granularity_for_clicks(clicks);
+                }
+            });
             // SAFETY: 抓鼠标只影响本线程的消息路由，无前置条件。
             unsafe {
                 let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(hwnd);
@@ -11245,11 +11254,7 @@ fn apply_click(
     };
     let ly = y - view::scaled_text_top_pad(scale) - body_top;
 
-    let granularity = match clicks {
-        2 => crate::caret::Granularity::Word,
-        n if n >= 3 => crate::caret::Granularity::Line,
-        _ => crate::caret::Granularity::Char,
-    };
+    let granularity = granularity_for_clicks(clicks);
     // **批次 4.2（坐标系表第 3 条）**：屏幕像素 → **显示行** → 缓冲行。
     //
     // # 为什么把 `ly` 换成「一行之内的偏移」
@@ -11329,8 +11334,14 @@ fn apply_click(
     } else if drag {
         // 拖动：保持 `anchor`，只动 `head`（这是「拖出一个选区」的定义）。
         //
-        // 为什么不用 `hit_test` 的词/行粒度：拖动过程中鼠标一直在动，按「命中处
-        // 那个词的边界」扩选会一跳一跳地跳词。拖动只按字符粒度扩，与所有编辑器一致。
+        // **D08**：粒度取本次点击次数（双击后拖=按词、三击后拖=按行）；
+        // 普通拖仍是字符粒度。
+        let drag_granularity = with_cell(|c| {
+            c.state
+                .as_ref()
+                .map(|s| s.drag_granularity)
+                .unwrap_or(crate::caret::Granularity::Char)
+        });
         let Some(pure) = hit_current(
             doc,
             fold_grid.as_ref(),
@@ -11342,7 +11353,7 @@ fn apply_click(
             char_w,
             row_h,
             vp_page_rows,
-            crate::caret::Granularity::Char,
+            drag_granularity,
         ) else {
             return;
         };
@@ -16960,6 +16971,23 @@ mod tests {
     }
 
     #[test]
+    fn double_click_drag_uses_word_granularity() {
+        // **D08**：点击次数决定拖动粒度；第二次按下是 Word、第三次是 Line。
+        assert_eq!(
+            granularity_for_clicks(1),
+            crate::caret::Granularity::Char
+        );
+        assert_eq!(
+            granularity_for_clicks(2),
+            crate::caret::Granularity::Word
+        );
+        assert_eq!(
+            granularity_for_clicks(3),
+            crate::caret::Granularity::Line
+        );
+    }
+
+    #[test]
     fn drag_autoscroll_triggers_near_edges() {
         // **D08**：正文顶/底 8 px 带内触发滚动，中间不触发。
         assert_eq!(drag_autoscroll_lines(84, 84, 572, 8), -1);
@@ -21314,6 +21342,15 @@ fn wheel_lines(wparam: WPARAM) -> Option<i32> {
             .unwrap_or(0)
     });
     (lines != 0).then_some(lines)
+}
+
+/// **D08**：点击次数 → 选区粒度（双击按词、三击按行）。
+fn granularity_for_clicks(clicks: u8) -> crate::caret::Granularity {
+    match clicks {
+        2 => crate::caret::Granularity::Word,
+        n if n >= 3 => crate::caret::Granularity::Line,
+        _ => crate::caret::Granularity::Char,
+    }
 }
 
 /// 这次点击是第几次（1 = 单击、2 = 双击、3 = 三击）。

@@ -6,6 +6,17 @@
 
 ## [未发布]
 
+> ### 新增（双击/三击后拖动按词/行扩选）
+>
+> 拖动分支硬编码 `Granularity::Char`，双击选中词后继续拖仍按字符扩，选区
+> 一跳一跳地越过词边界。
+>
+> **改动**：`AppState::drag_granularity` 在 `WM_LBUTTONDOWN` 记录本次点击粒度
+> （`granularity_for_clicks`：1=Char、2=Word、≥3=Line）；拖动分支按它扩选。
+>
+> **验证**：新增 `double_click_drag_uses_word_granularity`（1/2/3 次点击 →
+> Char/Word/Line）；`cargo test -p projectdocs-shell` **965 passed / 0 failed**。
+
 > ### 新增（拖选到正文边缘自动滚动）
 >
 > 拖选时光标移出正文上下边缘不会滚动，选区停在当前屏。
