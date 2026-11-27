@@ -1030,6 +1030,8 @@ struct AppState {
     /// `paint` 只多了一个 `Option`，而 `top_channel_winner` 那边借用的仍是
     /// `Prompt` 那一档（见 `quickopen` 模块文档「浮层的层级」）。
     quick: Option<view::QuickPanel>,
+    /// **D06**：当前的 `QuickPanel` 是命令面板（不是快速打开）—— 键盘/字符路由要区分。
+    palette_open: bool,
     /// **批次 2.2**：上一帧**真的画出去**的浮层几何（点击命中读它）。
     ///
     /// 与 `tabs_last_layout` / `tree_last_layout` 同一条理由：用户点的是他眼睛
@@ -1320,6 +1322,7 @@ impl AppState {
             tree_last_layout: crate::filetree::TreeLayout::default(),
             // **批次 2.2**：启动时没有浮层（与 `WindowRun::quick: None` 同一件事）。
             quick: None,
+            palette_open: false,
             quick_last_layout: crate::quickopen::QuickLayout::default(),
             client_w_for_quick: 0,
             client_h_for_quick: 0,
@@ -1554,6 +1557,8 @@ pub struct WindowRun {
     /// 被吞掉）—— 与其余模式拦截同一条纪律：**键盘是唯一入口**，所以判据放在
     /// 键盘那一层就够了，不必在状态里再判一次。
     pub quick: Option<QuickState>,
+    /// **D06**：命令面板（`None` = 关着）。
+    pub palette: Option<PaletteState>,
     /// **批次 1.2（PLAN §3）**：关窗确认面板正在问的是**哪一个标签**要关
     /// （`None` = 面板问的是「要不要退出窗口」）。
     /// # 为什么一个 `Option<usize>` 就够（而不是一个枚举）
@@ -1830,6 +1835,47 @@ impl OutlineState {
     #[cfg_attr(not(test), allow(dead_code))]
     fn folds(&self) -> &crate::fold::Folds {
         &self.folds
+    }
+}
+
+/// **D06**：最小命令面板的状态（查询 + 过滤后的命令 + 选中项）。
+pub(crate) struct PaletteState {
+    query: String,
+    rows: Vec<crate::commands::Command>,
+    selected: usize,
+}
+
+impl PaletteState {
+    fn new() -> Self {
+        let mut s = Self {
+            query: String::new(),
+            rows: Vec::new(),
+            selected: 0,
+        };
+        s.refilter();
+        s
+    }
+
+    fn refilter(&mut self) {
+        let needle = self.query.to_lowercase();
+        self.rows = crate::commands::table()
+            .iter()
+            .filter(|m| {
+                needle.is_empty()
+                    || m.label.to_lowercase().contains(&needle)
+                    || m.accel.to_lowercase().contains(&needle)
+            })
+            .map(|m| m.command)
+            .collect();
+        if self.rows.is_empty() {
+            self.selected = 0;
+        } else {
+            self.selected = self.selected.min(self.rows.len() - 1);
+        }
+    }
+
+    fn selected_command(&self) -> Option<crate::commands::Command> {
+        self.rows.get(self.selected).copied()
     }
 }
 
@@ -2436,6 +2482,114 @@ impl Drop for ChainJob {
 ///
 /// 另外「最坏情况」不止 117 ms：一个网络驱动器上的仓库、或者一个 50 万文件的
 /// 巨型 monorepo（撞到 `MAX_ENTRIES`）都可能是几秒。异步 + 可取消正是为它们。
+/// **D06**：打开命令面板（`Ctrl+Shift+P`）。
+fn open_palette(hwnd: HWND, run: &mut WindowRun) {
+    if run.palette.is_some() {
+        close_palette(hwnd, run);
+    }
+    run.palette = Some(PaletteState::new());
+    refresh_palette(hwnd, run);
+    invalidate(hwnd, DirtyRegion::whole());
+}
+
+/// 把过滤后的命令写成 `QuickPanel`（复用快速打开的绘制与顶部通道几何）。
+fn refresh_palette(hwnd: HWND, run: &mut WindowRun) {
+    let Some(p) = run.palette.as_mut() else {
+        return;
+    };
+    let (w, h) = client_size(hwnd);
+    let scale = projectdocs_platform::dpi_scale(hwnd);
+    let scale = if scale > 0.0 { scale } else { 1.0 };
+    let count = p.rows.len().min(crate::quickopen::VISIBLE_ROWS);
+    let layout = crate::quickopen::layout_in(
+        0,
+        w,
+        h,
+        scale,
+        view::scaled_prompt_height(scale),
+        view::scaled_line_height(scale).max(1),
+        count,
+        0,
+        chrome_top(),
+    );
+    let rows: Vec<Vec<u16>> = p
+        .rows
+        .iter()
+        .take(crate::quickopen::VISIBLE_ROWS)
+        .map(|c| view::to_wide(crate::commands::meta(*c).label))
+        .collect();
+    let panel = view::QuickPanel {
+        layout,
+        prompt: view::to_wide(&format!("命令：{}", p.query)),
+        rows,
+        selected: (!p.rows.is_empty()).then_some(p.selected),
+        is_dir: Vec::new(),
+        is_recent: false,
+    };
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.quick = Some(panel);
+            s.palette_open = true;
+            s.pending = DirtyRegion::body_only();
+        }
+    });
+}
+
+/// 关闭命令面板。
+fn close_palette(hwnd: HWND, run: &mut WindowRun) {
+    run.palette = None;
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.quick = None;
+            s.palette_open = false;
+            s.pending = DirtyRegion::body_only();
+        }
+    });
+    invalidate(hwnd, DirtyRegion::whole());
+}
+
+/// 命令面板收一个字符。
+fn palette_char(hwnd: HWND, run: &mut WindowRun, ch: char) {
+    if let Some(p) = run.palette.as_mut() {
+        p.query.push(ch);
+        p.selected = 0;
+        p.refilter();
+    }
+    refresh_palette(hwnd, run);
+    invalidate(hwnd, DirtyRegion::body_only());
+}
+
+fn palette_backspace(hwnd: HWND, run: &mut WindowRun) {
+    if let Some(p) = run.palette.as_mut() {
+        p.query.pop();
+        p.selected = 0;
+        p.refilter();
+    }
+    refresh_palette(hwnd, run);
+    invalidate(hwnd, DirtyRegion::body_only());
+}
+
+fn palette_move(hwnd: HWND, run: &mut WindowRun, delta: i32) {
+    if let Some(p) = run.palette.as_mut() {
+        if p.rows.is_empty() {
+            return;
+        }
+        let n = p.rows.len() as i32;
+        p.selected = ((p.selected as i32 + delta).rem_euclid(n)) as usize;
+    }
+    refresh_palette(hwnd, run);
+    invalidate(hwnd, DirtyRegion::body_only());
+}
+
+/// 执行选中的命令。
+fn palette_confirm(hwnd: HWND, run: &mut WindowRun) {
+    let command = run.palette.as_ref().and_then(|p| p.selected_command());
+    close_palette(hwnd, run);
+    if let Some(command) = command {
+        dispatch_command(hwnd, run, command);
+    }
+}
+
 fn open_quick_open(hwnd: HWND, run: &mut WindowRun) {
     // 已经开着：关掉再重开（保留清单？不 —— 见下）。
     if run.quick.is_some() {
@@ -5984,6 +6138,7 @@ pub fn run_window(
         // **批次 2.2**：启动时**没有**快速打开（连一份空清单都没建）——
         // 与 2.1 的 `tree: None` 同一条形状：一个 `None` 值，零次 IO。
         quick: None,
+        palette: None,
         // **批次 3.2**：启动时**没有**项目搜索结果（连一份空结果集都没建）——
         // 一个 None 值，零次 IO（open_results 是唯一给它赋值的入口）。
         results: None,
@@ -7764,6 +7919,7 @@ unsafe extern "system" fn wnd_proc(
                             s.is_some_and(|s| s.search_bar.is_some()),
                             s.is_some_and(|s| s.quick.is_some()),
                             results_is_idle(),
+                            palette_open(),
                         )
                     });
                     match route {
@@ -7771,6 +7927,7 @@ unsafe extern "system" fn wnd_proc(
                         CharRoute::Prompt => post_request(ScrollOp::Char(c)),
                         CharRoute::Search => post_request(ScrollOp::SearchChar(c)),
                         CharRoute::Quick => post_request(ScrollOp::QuickChar(c)),
+                        CharRoute::Palette => post_request(ScrollOp::PaletteChar(c)),
                         CharRoute::Type => post_request(ScrollOp::TypeChar(c)),
                     }
                 }
@@ -8502,6 +8659,18 @@ pub enum ScrollOp {
     QuickBackspace,
     /// **批次 2.2**：快速打开的一个动作（上下 / 翻页 / 打开 / 取消）。
     Quick(crate::quickopen::Action),
+    /// **D06**：打开命令面板。
+    OpenPalette,
+    /// **D06**：命令面板输入。
+    PaletteChar(char),
+    /// **D06**：命令面板退格。
+    PaletteBackspace,
+    /// **D06**：命令面板上下移动选中项。
+    PaletteMove(i32),
+    /// **D06**：执行选中命令。
+    PaletteConfirm,
+    /// **D06**：关闭命令面板。
+    PaletteEscape,
     /// **批次 3.2（PLAN §5 / FR-3.7）**：`Ctrl+Shift+F` —— 打开（或重扫）项目搜索结果列表。
     ///
     /// # 为什么是 `Ctrl+Shift+F`
@@ -8680,6 +8849,8 @@ enum CharRoute {
     Search,
     /// 快速打开。
     Quick,
+    /// **D06**：命令面板。
+    Palette,
     /// 正文。
     Type,
 }
@@ -8710,10 +8881,14 @@ fn char_route(
     search: bool,
     quick: bool,
     results_idle: bool,
-) -> CharRoute {    if menu_open || close_prompt {
+    palette: bool,
+) -> CharRoute {
+    if menu_open || close_prompt {
         CharRoute::Swallow
     } else if prompt {
         CharRoute::Prompt
+    } else if palette {
+        CharRoute::Palette
     } else if search {
         CharRoute::Search
     } else if quick {
@@ -8959,7 +9134,16 @@ fn search_open() -> bool {
 /// 而浮层在**那之前**就已经存在（显示「正在建立文件清单…」）。键盘必须从第一
 /// 毫秒就被它占住 —— 否则用户在等待期间敲的字符会进文档。
 fn quick_open() -> bool {
-    with_cell(|c| c.state.as_ref().is_some_and(|s| s.quick.is_some()))
+    with_cell(|c| {
+        c.state
+            .as_ref()
+            .is_some_and(|s| s.quick.is_some() && !s.palette_open)
+    })
+}
+
+/// **D06**：命令面板开着吗。
+fn palette_open() -> bool {
+    with_cell(|c| c.state.as_ref().is_some_and(|s| s.palette_open))
 }
 
 /// **批次 3.2**：项目搜索结果列表开着吗（`key_ops` 的唯一查询点）。
@@ -9241,6 +9425,20 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
         };
     }
 
+    // **D06**：命令面板是独立输入层；只认导航、Enter、Esc、Backspace。
+    if palette_open() {
+        return match vk {
+            v if v == K::VK_ESCAPE.0 => vec![ScrollOp::PaletteEscape],
+            v if v == K::VK_RETURN.0 => vec![ScrollOp::PaletteConfirm],
+            v if v == K::VK_BACK.0 => vec![ScrollOp::PaletteBackspace],
+            v if v == K::VK_UP.0 => vec![ScrollOp::PaletteMove(-1)],
+            v if v == K::VK_DOWN.0 => vec![ScrollOp::PaletteMove(1)],
+            v if v == K::VK_PRIOR.0 => vec![ScrollOp::PaletteMove(-8)],
+            v if v == K::VK_NEXT.0 => vec![ScrollOp::PaletteMove(8)],
+            _ => Vec::new(),
+        };
+    }
+
     // **批次 2.2**：快速打开是**第四级**模式拦截（关窗面板 > 输入条 > 搜索条 > 快速打开）。
     //
     // # 为什么它排在搜索条之后
@@ -9392,6 +9590,7 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
             // 相邻。它排在三层模式拦截**之后**，所以输入条 / 搜索条 / 关窗面板
             // 开着时它被吞掉 —— 理由见 `open_quick_open` 的文档（三者都会争
             // 正文区顶部那一条通道）。
+            v if v == K::VK_P.0 && shift => out.push(ScrollOp::OpenPalette),
             v if v == K::VK_P.0 => out.push(ScrollOp::OpenQuick),
             // **P7**：`Ctrl+F` 打开搜索条、`Ctrl+H` 打开替换条。
             //
@@ -10045,6 +10244,12 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
         ScrollOp::QuickChar(c) => quick_char(hwnd, run, c),
         ScrollOp::QuickBackspace => quick_backspace(hwnd, run),
         ScrollOp::Quick(a) => quick_action(hwnd, run, a),
+        ScrollOp::OpenPalette => open_palette(hwnd, run),
+        ScrollOp::PaletteChar(c) => palette_char(hwnd, run, c),
+        ScrollOp::PaletteBackspace => palette_backspace(hwnd, run),
+        ScrollOp::PaletteMove(delta) => palette_move(hwnd, run, delta),
+        ScrollOp::PaletteConfirm => palette_confirm(hwnd, run),
+        ScrollOp::PaletteEscape => close_palette(hwnd, run),
         // 批次 3.2：项目搜索结果列表。
         ScrollOp::OpenResults => open_results(hwnd, run),
         ScrollOp::CloseResults => close_results(hwnd, run),
@@ -11093,6 +11298,10 @@ fn apply_click(
     // **A06**：关窗确认面板是真模态 —— 点标签/树/工具栏/正文一律吞掉。
     // 否则面板问 A、用户点 B 之后按 N，回答会作用到 B（或关掉 A 的标签）。
     if run.asking_close {
+        return;
+    }
+    // **D06**：命令面板是模态浮层；点击只吞掉（键盘 Enter 才是执行）。
+    if run.palette.is_some() {
         return;
     }
     // ── 阶段六批次 1：窗口 chrome **最先问** ────────────────────────────
@@ -15158,6 +15367,7 @@ mod tests {
             last_search: None,
             // **批次 2.2**：测试里也不建快速打开 —— 与启动路径同一个初值。
             quick: None,
+            palette: None,
             // **批次 3.2**：测试里也不建结果列表 —— 与启动路径同一个初值。
             results: None,
             // **批次 4.1**：测试里也不解析大纲 —— 与启动路径同一个初值。
@@ -17076,6 +17286,51 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_shift_p_opens_the_command_palette() {
+        // **D06**：Ctrl+Shift+P 是命令面板；Ctrl+P 仍是快速打开。
+        let gate = with_cell_test();
+        const VK_P: u16 = 0x50;
+        assert_eq!(
+            key_ops(VK_P, true, true, false, false),
+            vec![ScrollOp::OpenPalette]
+        );
+        assert_eq!(
+            key_ops(VK_P, true, false, false, false),
+            vec![ScrollOp::OpenQuick]
+        );
+        let mut p = PaletteState::new();
+        assert_eq!(p.rows.len(), crate::commands::table().len());
+        p.query = "保存".into();
+        p.refilter();
+        assert!(
+            p.rows.contains(&crate::commands::Command::Save),
+            "中文标签必须能过滤：{:?}",
+            p.rows
+        );
+
+        // 打开/关闭走同一条面板状态。
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "palette-open",
+            ".txt",
+            b"aa\n",
+        );
+        let mut run = run_with_one_document(&file);
+        let hwnd = HWND(std::ptr::null_mut());
+        open_palette(hwnd, &mut run);
+        assert!(run.palette.is_some());
+        with_cell(|c| {
+            let s = c.state.as_ref().unwrap();
+            assert!(s.palette_open);
+            assert!(s.quick.is_some(), "命令面板复用 QuickPanel 绘制");
+        });
+        close_palette(hwnd, &mut run);
+        assert!(run.palette.is_none());
+        with_cell(|c| assert!(!c.state.as_ref().unwrap().palette_open));
+        drop(gate);
+    }
+
+    #[test]
     fn new_document_is_untitled() {
         // **D04**：新建后标签/标题/状态栏都显示「无标题」，不暴露临时路径。
         let gate = with_cell_test();
@@ -17475,7 +17730,7 @@ mod tests {
     fn typing_while_results_are_idle_does_not_edit_the_document() {
         // **B07**：空态列表没有输入框；字符要被吞掉，不能进正文。
         assert_eq!(
-            char_route(false, false, false, false, false, true),
+            char_route(false, false, false, false, false, true, false),
             CharRoute::Swallow
         );
         let gate = with_cell_test();
@@ -17682,14 +17937,14 @@ mod tests {
     #[test]
     fn char_route_swallows_everything_under_the_close_prompt() {
         // **A06**：字符通道与按键通道同一张表；面板/菜单开着时一律 Swallow。
-        assert_eq!(char_route(true, false, false, false, false, false), CharRoute::Swallow);
-        assert_eq!(char_route(false, true, false, false, false, false), CharRoute::Swallow);
-        assert_eq!(char_route(false, true, true, true, true, false), CharRoute::Swallow);
-        assert_eq!(char_route(false, false, true, true, true, false), CharRoute::Prompt);
-        assert_eq!(char_route(false, false, false, true, true, false), CharRoute::Search);
-        assert_eq!(char_route(false, false, false, false, true, false), CharRoute::Quick);
-        assert_eq!(char_route(false, false, false, false, false, true), CharRoute::Swallow);
-        assert_eq!(char_route(false, false, false, false, false, false), CharRoute::Type);
+        assert_eq!(char_route(true, false, false, false, false, false, false), CharRoute::Swallow);
+        assert_eq!(char_route(false, true, false, false, false, false, false), CharRoute::Swallow);
+        assert_eq!(char_route(false, true, true, true, true, false, false), CharRoute::Swallow);
+        assert_eq!(char_route(false, false, true, true, true, false, false), CharRoute::Prompt);
+        assert_eq!(char_route(false, false, false, true, true, false, false), CharRoute::Search);
+        assert_eq!(char_route(false, false, false, false, true, false, false), CharRoute::Quick);
+        assert_eq!(char_route(false, false, false, false, false, true, false), CharRoute::Swallow);
+        assert_eq!(char_route(false, false, false, false, false, false, false), CharRoute::Type);
     }
 
     #[test]

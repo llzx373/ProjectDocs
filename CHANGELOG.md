@@ -6,6 +6,22 @@
 
 ## [未发布]
 
+> ### 新增（最小命令面板 Ctrl+Shift+P）
+>
+> NFR-3.2 要求可搜索的命令入口；此前只能从菜单点。
+>
+> **改动**：
+> 1. `PaletteState`：查询串 + 过滤后的 `Command` + 选中项；按 label/accel 过滤。
+> 2. `Ctrl+Shift+P` → `OpenPalette`；面板复用快速打开的 `QuickPanel` 绘制与顶部
+>    通道几何（`AppState::palette_open` 区分两者）。
+> 3. 字符 / Backspace / ↑↓ / Enter / Esc 走独立 `ScrollOp`；Enter 执行
+>    `dispatch_command`，因此与菜单/快捷键是同一条动作路径。
+> 4. 面板开着时点击只吞掉（键盘 Enter 才是执行）。
+>
+> **验证**：新增 `ctrl_shift_p_opens_the_command_palette`（快捷键、命令数、
+> 中文标签过滤、打开/关闭状态与 `QuickPanel` 镜像）；`cargo test -p
+> projectdocs-shell` **967 passed / 0 failed**。
+
 > ### 新增（新建临时无标题文档 / Ctrl+N）
 >
 > 没有「新建」入口；只能打开已有文件。
