@@ -7883,6 +7883,14 @@ unsafe extern "system" fn wnd_proc(
             } as u16
                 & 0x8000)
                 != 0;
+            // **D08**：Shift+单击 = 从当前 anchor 扩选，而不是把光标放到新位置。
+            let shift = (unsafe {
+                windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(
+                    windows::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT.0 as i32,
+                )
+            } as u16
+                & 0x8000)
+                != 0;
             // SAFETY: 抓鼠标只影响本线程的消息路由，无前置条件。
             unsafe {
                 let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(hwnd);
@@ -7894,6 +7902,7 @@ unsafe extern "system" fn wnd_proc(
                 drag: false,
                 alt,
                 ctrl,
+                shift,
             });
             LRESULT(0)
         }
@@ -7956,6 +7965,13 @@ unsafe extern "system" fn wnd_proc(
                 } as u16
                     & 0x8000)
                     != 0;
+                let shift = (unsafe {
+                    windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(
+                        windows::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT.0 as i32,
+                    )
+                } as u16
+                    & 0x8000)
+                    != 0;
                 post_request(ScrollOp::ClickAt {
                     x,
                     y,
@@ -7963,6 +7979,7 @@ unsafe extern "system" fn wnd_proc(
                     drag: true,
                     alt,
                     ctrl,
+                    shift,
                 });
                 post_request(ScrollOp::TabDragMove { x, y });
             }
@@ -8222,6 +8239,8 @@ pub enum ScrollOp {
         alt: bool,
         /// **FR-2.3**：`Ctrl` 按住 —— `Ctrl+单击` 加一个光标。
         ctrl: bool,
+        /// **D08**：`Shift` 按住 —— 从当前 anchor 扩选。
+        shift: bool,
     },
     /// **P5**：`Ctrl+S` —— 保存。
     Save,
@@ -9847,7 +9866,8 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
             drag,
             alt,
             ctrl,
-        } => apply_click(hwnd, run, x, y, clicks, drag, alt, ctrl),
+            shift,
+        } => apply_click(hwnd, run, x, y, clicks, drag, alt, ctrl, shift),
         // ── P5：保存 ───────────────────────────────────────────────────
         ScrollOp::Save => {
             let _ = start_save(hwnd, run);
@@ -10969,6 +10989,7 @@ fn apply_click(
     drag: bool,
     alt: bool,
     ctrl: bool,
+    shift: bool,
 ) {
     // **A06**：关窗确认面板是真模态 —— 点标签/树/工具栏/正文一律吞掉。
     // 否则面板问 A、用户点 B 之后按 N，回答会作用到 B（或关掉 A 的标签）。
@@ -11316,6 +11337,17 @@ fn apply_click(
         };
         ed.editor.caret.head = pure.head;
         ed.editor.caret.goal = None;
+    } else if shift {
+        // **D08**：Shift+单击从当前 anchor 扩选到点击处；清掉多光标，
+        // 与「单击 = 一处主光标」的既有语义一致。
+        let anchor = ed.editor.caret.anchor;
+        ed.editor.clear_extra_cursors();
+        new_block_anchor = None;
+        ed.editor.caret = crate::caret::Caret {
+            anchor,
+            head: hit.head,
+            goal: None,
+        };
     } else {
         // 普通单击：清掉多光标（与所有编辑器一致），把主光标放到点击处。
         ed.editor.clear_extra_cursors();
@@ -15882,7 +15914,7 @@ mod tests {
         let mut run = run_with_one_document(&file);
         let hwnd = HWND(std::ptr::null_mut());
         run_op(hwnd, &mut run, ScrollOp::TypeChar('x'));
-        apply_click(hwnd, &mut run, 100, chrome_top() + 4, 1, false, false, false);
+        apply_click(hwnd, &mut run, 100, chrome_top() + 4, 1, false, false, false, false);
         run_op(hwnd, &mut run, ScrollOp::TypeChar('y'));
         run_op(hwnd, &mut run, ScrollOp::Edit(EditKey::Undo));
         let text = run
@@ -16874,7 +16906,7 @@ mod tests {
             });
         });
         let before = run.documents.active().and_then(|b| b.editing.as_ref()).map(|e| e.editor.offset()).unwrap();
-        apply_click(HWND(std::ptr::null_mut()), &mut run, 400, 200, 1, false, false, false);
+        apply_click(HWND(std::ptr::null_mut()), &mut run, 400, 200, 1, false, false, false, false);
         let after = run.documents.active().and_then(|b| b.editing.as_ref()).map(|e| e.editor.offset()).unwrap();
         assert_eq!(before, after, "点预览不能移动正文光标");
         drop(gate);
@@ -16897,9 +16929,57 @@ mod tests {
         let bar_y = chrome_top() + 5;
         assert!(top_channel_contains(HWND(std::ptr::null_mut()), &run, 0, bar_y), "顶部通道命中");
         let before = run.documents.active().and_then(|b| b.editing.as_ref()).map(|e| e.editor.offset()).unwrap();
-        apply_click(HWND(std::ptr::null_mut()), &mut run, 0, bar_y, 1, false, false, false);
+        apply_click(HWND(std::ptr::null_mut()), &mut run, 0, bar_y, 1, false, false, false, false);
         let after = run.documents.active().and_then(|b| b.editing.as_ref()).map(|e| e.editor.offset()).unwrap();
         assert_eq!(before, after, "点搜索条不能移动正文光标");
+        drop(gate);
+    }
+
+    #[test]
+    fn shift_click_extends_selection() {
+        // **D08**：Shift+单击保留原 anchor，把 head 放到点击处。
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "shift-click",
+            ".txt",
+            b"abcdef\n",
+        );
+        let mut run = run_with_one_document(&file);
+        if let Some(ed) = run
+            .documents
+            .active_mut()
+            .and_then(|b| b.editing.as_mut())
+        {
+            ed.editor.caret = crate::caret::Caret::at(2);
+        }
+        let (char_w, row_h, gutter_w) = metrics(HWND(std::ptr::null_mut()));
+        let x = gutter_w
+            + view::scaled_text_left_pad(1.0)
+            + char_w * 4
+            + 2;
+        let y = chrome_top() + view::scaled_text_top_pad(1.0) + row_h / 2;
+        apply_click(
+            HWND(std::ptr::null_mut()),
+            &mut run,
+            x,
+            y,
+            1,
+            false,
+            false,
+            false,
+            true,
+        );
+        let selection = run
+            .documents
+            .active()
+            .and_then(|b| b.editing.as_ref())
+            .and_then(|e| e.editor.caret.selection());
+        let Some((anchor, head)) = selection else {
+            panic!("Shift+单击后必须有选区");
+        };
+        assert_eq!(anchor, 2, "anchor 必须留在原光标");
+        assert!(head > 2, "head 必须扩到点击处：{head}");
         drop(gate);
     }
 
@@ -17358,7 +17438,7 @@ mod tests {
         });
         let y = rects.body.top + view::scaled_text_top_pad(1.0) + row_h + 2;
         let x = gutter_w + view::scaled_text_left_pad(1.0) + char_w + 2;
-        apply_click(hwnd, &mut run, x, y, 1, false, false, false);
+        apply_click(hwnd, &mut run, x, y, 1, false, false, false, false);
         let offset = run
             .documents
             .active()
@@ -17456,7 +17536,7 @@ mod tests {
             .and_then(|b| b.editing.as_ref())
             .map(|e| e.editor.offset())
             .unwrap();
-        apply_click(hwnd, &mut run, 40, 200, 1, false, false, false);
+        apply_click(hwnd, &mut run, 40, 200, 1, false, false, false, false);
         let after = run
             .documents
             .active()
@@ -19554,6 +19634,7 @@ mod tests {
             drag: true,
             alt: false,
             ctrl: false,
+            shift: false,
         }
     }
 
@@ -19624,6 +19705,7 @@ mod tests {
             drag: false,
             alt: false,
             ctrl: false,
+            shift: false,
         };
         post_all(&[click, click, click]);
         let got = drain_all();

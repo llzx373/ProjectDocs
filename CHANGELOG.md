@@ -6,6 +6,19 @@
 
 ## [未发布]
 
+> ### 新增（Shift+单击扩选）
+>
+> 鼠标点击消息只带 Alt/Ctrl，Shift+单击被当成普通单击：原选区被清掉，光标
+> 落到点击处。
+>
+> **改动**：`ClickAt` 增加 `shift`；`WM_LBUTTONDOWN`/拖动都读 `VK_SHIFT`。
+> `apply_click` 的 Shift 分支保留原 `anchor`、只把 `head` 放到点击处（清掉
+> 多光标）。
+>
+> **验证**：新增 `shift_click_extends_selection`（光标 2，Shift+点第 4 列，
+> 选区 anchor 仍是 2、head > 2）；`cargo test -p projectdocs-shell`
+> **963 passed / 0 failed**。
+
 > ### 新增（Alt+↑/↓ 移动当前行）
 >
 > `Alt+↑/↓` 原来落到普通方向键，只是移动光标。
