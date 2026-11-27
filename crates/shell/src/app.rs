@@ -16935,6 +16935,39 @@ mod tests {
     }
 
     #[test]
+    fn refresh_tree_from_disk_sees_new_files() {
+        // **E18**：重新读根目录后，新文件出现在树里。
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "tree-refresh-open",
+            ".txt",
+            b"x\n",
+        );
+        let root = file.path().parent().unwrap().to_path_buf();
+        let mut run = run_with_one_document(&file);
+        let mut tree = crate::filetree::Tree::new(root.clone());
+        tree.open(&crate::filetree::RealFs);
+        run.tree = Some(tree);
+        run.sidebar_open = true;
+        refresh_tree(&mut run);
+        let new_name = format!("b-refresh-{}.txt", std::process::id());
+        std::fs::write(root.join(&new_name), b"b\n").unwrap();
+        refresh_tree_from_disk(HWND(std::ptr::null_mut()), &mut run);
+        let names: Vec<String> = run
+            .tree
+            .as_ref()
+            .unwrap()
+            .rows(5000)
+            .into_iter()
+            .map(|r| r.name)
+            .collect();
+        assert!(names.iter().any(|n| n == &new_name), "{names:?}");
+        let _ = std::fs::remove_file(root.join(&new_name));
+        drop(gate);
+    }
+
+    #[test]
     fn escape_closes_tree_sidebar() {
         // **E18**：Esc（无修饰键）关树；带修饰键或树没开时不抢。
         assert!(escape_closes_tree(0x1B, false, false, true));
