@@ -8496,6 +8496,10 @@ pub enum EditKey {
     Enter,
     /// 退格。
     Backspace,
+    /// 退格（按词）。
+    DeleteWordLeft,
+    /// `Delete`（按词）。
+    DeleteWordRight,
     /// `Delete`。
     Delete,
     /// 全选。
@@ -9293,6 +9297,8 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
             v if v == K::VK_RIGHT.0 => {
                 out.push(ScrollOp::Edit(EditKey::Move(Motion::WordRight, sel)))
             }
+            v if v == K::VK_BACK.0 => out.push(ScrollOp::Edit(EditKey::DeleteWordLeft)),
+            v if v == K::VK_DELETE.0 => out.push(ScrollOp::Edit(EditKey::DeleteWordRight)),
             _ => {}
         }
         return out;
@@ -10083,6 +10089,8 @@ fn apply_edit(hwnd: HWND, run: &mut WindowRun, key: EditKey) {
         EditKey::Enter => ed.editor.insert(doc, ed.editor.eol),
         EditKey::Backspace => ed.editor.backspace(doc),
         EditKey::Delete => ed.editor.delete_forward(doc),
+        EditKey::DeleteWordLeft => ed.editor.delete_word_left(doc),
+        EditKey::DeleteWordRight => ed.editor.delete_word_right(doc),
         EditKey::Undo => ed.editor.undo(doc),
         EditKey::Redo => ed.editor.redo(doc),
         EditKey::SelectAll => {

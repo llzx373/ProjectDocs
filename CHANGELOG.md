@@ -6,6 +6,19 @@
 
 ## [未发布]
 
+> ### 新增（Ctrl+Backspace / Ctrl+Delete 按词删除）
+>
+> `key_ops` 的 Ctrl 组只列了方向键、Home/End、Z/Y 等；`Ctrl+Backspace` 与
+> `Ctrl+Delete` 落进 `_ => {}` 被吞掉，按键没有任何反应。
+>
+> **改动**：新增 `EditKey::DeleteWordLeft/DeleteWordRight` 与
+> `Editor::delete_word_left/right`；`delete_carets` 增加 `word` 标志，用
+> `Motion::WordLeft/Right` 算删除区间。有选区时仍删选区。
+>
+> **验证**：新增 `ctrl_backspace_and_delete_remove_one_word`
+> （`foo bar baz`：11 处 Ctrl+Backspace → `foo bar `；4 处 Ctrl+Delete →
+> `foo  baz`）；`cargo test -p projectdocs-shell` **958 passed / 0 failed**。
+
 > ### 新增（Ctrl+Shift+Z 重做）—— 与 Ctrl+Y 同义
 >
 > 旧表里 `Ctrl+Shift+Z` 落进 `Ctrl+Z` 的撤销分支，按重做键反而撤销一步。

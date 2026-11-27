@@ -679,6 +679,19 @@ fn paste_normalizes_lf_and_crlf_to_the_document_eol() {
 }
 
 #[test]
+fn ctrl_backspace_and_delete_remove_one_word() {
+    // **D07**：Ctrl+Backspace 删左边一个词，Ctrl+Delete 删右边一个词。
+    let mut f = Fixture::new("word-delete", b"foo bar baz\n");
+    let mut ed = editor_at(false, 11); // baz 末尾
+    ed.delete_word_left(&mut f.doc);
+    assert_eq!(f.text(), "foo bar \n", "删掉 baz，保留前面的空格");
+    let mut f = Fixture::new("word-delete-right", b"foo bar baz\n");
+    let mut ed = editor_at(false, 4); // bar 开头
+    ed.delete_word_right(&mut f.doc);
+    assert_eq!(f.text(), "foo  baz\n", "删掉 bar，两侧空格保留");
+}
+
+#[test]
 fn cut_with_mixed_carets_does_not_delete_unselected_neighbours() {
     // **C01**：一个有选区、一个零宽；剪切只删选区，零宽光标不能吃掉左边字符。
     let mut f = Fixture::new("cut-mixed", b"abcdef\n");

@@ -703,12 +703,22 @@ impl Editor {
 
     /// 退格：有选区删选区，否则删光标左边一个字符（跨行时连行尾一起删）。
     pub fn backspace(&mut self, doc: &mut Document) -> EditOutcome {
-        self.delete_carets(doc, false, false)
+        self.delete_carets(doc, false, false, false)
     }
 
     /// `Delete`：有选区删选区，否则删光标右边一个字符（跨行时连行尾一起删）。
     pub fn delete_forward(&mut self, doc: &mut Document) -> EditOutcome {
-        self.delete_carets(doc, true, false)
+        self.delete_carets(doc, true, false, false)
+    }
+
+    /// **D07**：`Ctrl+Backspace` —— 删左边一个词。
+    pub fn delete_word_left(&mut self, doc: &mut Document) -> EditOutcome {
+        self.delete_carets(doc, false, false, true)
+    }
+
+    /// **D07**：`Ctrl+Delete` —— 删右边一个词。
+    pub fn delete_word_right(&mut self, doc: &mut Document) -> EditOutcome {
+        self.delete_carets(doc, true, false, true)
     }
 
     /// **C01**：只删有选区的那几处。没有选区的光标**不删字符**。
@@ -716,7 +726,7 @@ impl Editor {
     /// 剪切（`Ctrl+X`）是「复制选区 + 删除选区」；若它退化成 `backspace`，
     /// 多光标里那个零宽光标会额外吃掉左边一个字符。
     pub fn delete_selection(&mut self, doc: &mut Document) -> EditOutcome {
-        self.delete_carets(doc, false, true)
+        self.delete_carets(doc, false, true, false)
     }
 
     /// 多光标删除的**唯一实现**（`backspace` / `Delete` / 剪切共用）。
@@ -724,7 +734,13 @@ impl Editor {
     /// 先按**原始文档**给每个光标算一个删除区间，再把重叠区间合并，最后从后往前
     /// 删除。合并是必须的：两个光标如果选中了重叠的两段，逐条删会把中间的字节
     /// 删两遍（第二遍删到的是别人的内容）。
-    fn delete_carets(&mut self, doc: &mut Document, forward: bool, selection_only: bool) -> EditOutcome {
+    fn delete_carets(
+        &mut self,
+        doc: &mut Document,
+        forward: bool,
+        selection_only: bool,
+        word: bool,
+    ) -> EditOutcome {
         if self.readonly {
             return EditOutcome::Rejected {
                 reason: "只读文档：不能删除（去掉 --readonly 重新打开）",
@@ -746,20 +762,30 @@ impl Editor {
                         goal: None,
                     };
                     if forward {
+                        let motion = if word {
+                            Motion::WordRight
+                        } else {
+                            Motion::CharRight
+                        };
                         let next = crate::caret::move_caret(
                             &mut src,
                             probe,
-                            Motion::CharRight,
+                            motion,
                             Select::Extend,
                             &crate::caret::Page::Contiguous,
                         )
                         .end();
                         Some((c.head, next))
                     } else {
+                        let motion = if word {
+                            Motion::WordLeft
+                        } else {
+                            Motion::CharLeft
+                        };
                         let prev = crate::caret::move_caret(
                             &mut src,
                             probe,
-                            Motion::CharLeft,
+                            motion,
                             Select::Extend,
                             &crate::caret::Page::Contiguous,
                         )
