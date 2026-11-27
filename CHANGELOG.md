@@ -6,6 +6,29 @@
 
 ## [未发布]
 
+> ### 修复（关窗只问当前标签）—— 后台未保存标签不再静默丢失
+>
+> **一句话结论**：`close_context` 原来只取 `active` 的 dirty；编辑 A、切到干净的 B
+> 再关窗，A 既不询问也不备份。现在关窗先收集**所有未保存标签**，按标签顺序逐个问；
+> 全部处理完才退出。已保存的标签不打扰。
+>
+> **改动**：
+>
+> 1. `WindowRun::close_session` + `CloseSession`（路径队列）—— 用路径而不是下标，
+>    避免关标签/切标签导致下标漂移；关窗期间不关标签，所以没有「最后一个标签关不掉」
+>    的边界。
+> 2. `request_close` 不再只看 active：无脏直接退；`--quit-without-save` 仍不问但
+>    对每个脏标签写备份；有保存在跑则等它完成再推进。
+> 3. `apply_close_choice` 的窗口分支走 `apply_close_session_choice`：`S` 起保存并
+>    在 `then_maybe_quit` 里推进，`N` 为当前标签写备份后推进，`Esc` 取消整个会话。
+> 4. `quit_now(backup=true)` 改为遍历所有脏缓冲写备份（原来只写 active）。
+>
+> **验证**：新增 `dirty_buffer_paths_reports_background_dirty_and_skips_clean`、
+> `close_session_asks_each_dirty_buffer_once`、
+> `close_session_stays_on_current_after_failed_or_edited_save`、
+> `backup_writes_every_dirty_buffer_not_just_active`；`cargo test -p projectdocs-shell`
+> **916 passed / 0 failed**。
+
 > ### 修复（状态变了、画面跟不上）—— 失效区 / 最大化状态 / 尺寸变化
 >
 > **一句话结论**：三处「状态已经变了，屏幕上还是旧的」各修一处成因 ——

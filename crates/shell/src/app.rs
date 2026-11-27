@@ -1393,6 +1393,29 @@ fn with_cell<R>(f: impl FnOnce(&mut WindowCell) -> R) -> R {
     f(&mut guard)
 }
 
+/// **A01（REVIEW P0-1）**：关窗时「还有哪些未保存标签要问」的会话。
+///
+/// # 为什么是路径而不是下标
+///
+/// 用户关窗期间仍可能（在 A06 真模态之前）切标签/关标签；下标会漂移，而路径
+/// 是「哪个文件」的稳定身份。每个路径处理一次，重复路径（同一文件开两次）由
+/// `Documents::position_of` 的精确匹配兜底 —— 与打开去重同一口径。
+///
+/// # 为什么 `current` 与 `remaining` 同时存在
+///
+/// `current` 是正在问的那一个（面板上的文件名取自 active，所以它必须也是 active）；
+/// `remaining` 含 current 与之后的所有脏标签。回答后先从 `remaining` 移除，再取
+/// 下一个。`awaiting_save` 表示「已经起保存、等 `poll_save` 收口」。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CloseSession {
+    /// 还有哪些 dirty 标签要处理（按标签顺序；含 current）。
+    remaining: Vec<std::path::PathBuf>,
+    /// 当前正在问的标签（`None` = 刚建好、还没激活第一个）。
+    current: Option<std::path::PathBuf>,
+    /// 是否在等一次「保存并继续」的保存完成。
+    awaiting_save: bool,
+}
+
 /// 一次窗口启动的结果。
 pub struct WindowRun {
     /// 窗口句柄（进消息循环后还要用它回填 T1）。
@@ -1534,6 +1557,9 @@ pub struct WindowRun {
     /// 同生共死 —— 两个字段一起进、一起出（`note_close_prompt` 之后的那一行），
     /// 放进两个地方就会有一次「面板关了但标记还在」的可能。
     pub closing_tab: Option<usize>,
+    /// **A01（REVIEW P0-1）**：关窗时的「逐个确认未保存标签」会话
+    /// （`None` = 没有关窗会话；普通的 Ctrl+W 关标签仍只走 `closing_tab`）。
+    pub close_session: Option<CloseSession>,
     /// **批次 2.1（PLAN §4 / FR-6.1）**：文件树侧边栏（`None` = 侧边栏关着）。
     ///
     /// # 它**只在 `Ctrl+B` 之后才存在** —— 这是铁律 2 的执行点
@@ -5835,6 +5861,7 @@ pub fn run_window(
         // `main::tests::the_startup_path_never_reads_anything_for_the_preview` 钉住它。
         preview: None,
         closing_tab: None,
+        close_session: None,
         // **批次 2.1**：启动时**没有**文件树（连 `Tree::new` 都没调）——
         // 这是铁律 2 在代码上的形状：一个 `None` 值，零次 IO。
         tree: None,
@@ -9505,7 +9532,9 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
             ctrl,
         } => apply_click(hwnd, run, x, y, clicks, drag, alt, ctrl),
         // ── P5：保存 ───────────────────────────────────────────────────
-        ScrollOp::Save => start_save(hwnd, run),
+        ScrollOp::Save => {
+            let _ = start_save(hwnd, run);
+        }
         ScrollOp::Escape => escape_action(hwnd, run),
         // ── P6：另存为 + 未保存确认 ─────────────────────────────────────
         ScrollOp::SaveAs => start_save_as(hwnd, run),
@@ -11375,7 +11404,7 @@ fn refollow_with(hwnd: HWND, run: &mut WindowRun, edit_us: u64, sync: bool) {
 // 主线程照常跑消息循环（进度条在动、Esc 能收到），保存线程只碰一份不可变快照。
 
 /// `Ctrl+S`：开始一次保存。
-fn start_save(hwnd: HWND, run: &mut WindowRun) {
+fn start_save(hwnd: HWND, run: &mut WindowRun) -> bool {
     // 已经有一次保存在跑：**不排队、不打断**，只提示一句。
     //
     // 为什么不做「排队等它完成再存一次」：那会引入一个待办队列，而用户连按
@@ -11388,16 +11417,16 @@ fn start_save(hwnd: HWND, run: &mut WindowRun) {
         set_save_status(Some("正在保存…（稍候，或按 Esc 取消）".into()));
         update_status_position(hwnd, run);
         invalidate(hwnd, DirtyRegion::status_only());
-        return;
+        return false;
     }
     let Some(buf) = run.documents.active_mut() else {
-        return;
+        return false;
     };
     let Some(doc) = buf.opened.doc.as_mut() else {
         // 没有文档（打开失败）：明确说一句，而不是静默无效（需求：不静默失败）。
         set_save_status(Some("没有可保存的文档".into()));
         invalidate(hwnd, DirtyRegion::status_only());
-        return;
+        return false;
     };
 
     // 保存期间不再允许编辑？—— **允许**。理由是 `save_worker` 的快照语义：
@@ -11411,12 +11440,14 @@ fn start_save(hwnd: HWND, run: &mut WindowRun) {
             // 保存中光标照常可用，位置段要重拼。
             update_status_position(hwnd, run);
             invalidate(hwnd, DirtyRegion::status_only());
+            true
         }
         Err(e) => {
             // 连快照都做不了（只读文档 / 起线程失败）—— 立刻报，别让用户等。
             set_save_status(Some(crate::save_worker::failed_text(&e)));
             update_status_position(hwnd, run);
             invalidate(hwnd, DirtyRegion::status_only());
+            false
         }
     }
 }
@@ -11631,6 +11662,27 @@ pub fn poll_save(hwnd: HWND, run: &mut WindowRun) -> bool {
 /// 成功且期间没有新编辑 → 退出；否则**留在文档里**并把关窗面板重新弹出来 ——
 /// 需求原文：「保存失败时**不能**退出，回到文档并报错」。
 fn then_maybe_quit(run: &mut WindowRun, ok: bool, cancelled: bool, edited_during: bool) {
+    // **A01**：关窗会话正等这一次「保存并继续」。
+    //
+    // 只有成功且期间没有新输入才推进到下一个脏标签；失败/取消/期间编辑都留在
+    // 当前标签，把同一个问题重新摆出来（与单文档关窗的 `AfterSave::Stay` 同义）。
+    let awaiting_close_save = run
+        .close_session
+        .as_ref()
+        .is_some_and(|s| s.awaiting_save);
+    if awaiting_close_save {
+        if let Some(session) = run.close_session.as_mut() {
+            session.awaiting_save = false;
+        }
+        if ok && !cancelled && !edited_during {
+            advance_close_session(run.hwnd, run);
+        } else {
+            note_close_prompt(run, true);
+            refresh_tabs(run);
+            invalidate(run.hwnd, DirtyRegion::body_only());
+        }
+        return;
+    }
     // 先取出「这次是不是为了退出」，无论结论如何都要清掉它 —— 一个没被消费的
     // 「保存完就退出」标志会让**下一次**保存意外关掉窗口。
     let want_quit = std::mem::take(&mut run.quit_after_save);
@@ -11897,34 +11949,199 @@ fn close_context(run: &WindowRun) -> crate::close::CloseContext {
     }
 }
 
-/// `WM_CLOSE` 到达（主线程侧）：按 [`crate::close::decide`] 的结论行动。
-fn request_close(hwnd: HWND, run: &mut WindowRun) {
-    // 面板开着时的「再关一次」也要让用户听见一声：把面板重新画出来（它没变，
-    // 但重画一次能挡住「按了没反应」的感觉）。
-    let ctx = close_context(run);
-    match crate::close::decide(&ctx) {
-        crate::close::Action::Ignore => {
-            if run.asking_close {
-                invalidate(hwnd, DirtyRegion::body_only());
+/// **A01**：按标签顺序收集所有**未保存**缓冲的路径（已保存的不打扰）。
+///
+/// 这是关窗会话的唯一输入。用路径而不是下标：关窗期间仍可能切标签/关标签
+/// （A06 真模态之前），下标会漂移。
+fn dirty_buffer_paths(run: &WindowRun) -> Vec<std::path::PathBuf> {
+    run.documents
+        .buffers()
+        .iter()
+        .filter(|b| b.is_dirty())
+        .map(|b| b.path().to_path_buf())
+        .collect()
+}
+
+/// 建一个关窗会话并问第一个脏标签。
+///
+/// 没有脏标签时直接退出；`force_quit` 不走这里（`request_close` 直接备份后退出）。
+fn begin_close_session(hwnd: HWND, run: &mut WindowRun) {
+    let paths = dirty_buffer_paths(run);
+    if paths.is_empty() {
+        quit_now(run, false);
+        return;
+    }
+    run.close_session = Some(CloseSession {
+        remaining: paths,
+        current: None,
+        awaiting_save: false,
+    });
+    advance_close_session(hwnd, run);
+}
+
+/// 关窗会话：处理完当前标签后，切到下一个脏标签；全部处理完才退出。
+///
+/// # 为什么**不**关标签
+///
+/// `Ctrl+W` 的「最后一个标签不可关」不适用于关窗。这里只把标签标记为「已处理」
+/// （从 `remaining` 移除），不调用 `close_tab_now` —— 于是没有下标漂移、没有
+/// 「关到最后一个时关不掉」的边界，也不会在用户中途按 `Esc` 时误关已经问过的标签。
+/// 已保存的标签在最终 `quit_now` 时自然是干净的；选了 `N` 的标签已经写过备份。
+fn advance_close_session(hwnd: HWND, run: &mut WindowRun) {
+    loop {
+        // 先把「当前」从 remaining 里移除（第一次进入时 current 是 None，不移除）。
+        let next = {
+            let Some(session) = run.close_session.as_mut() else {
+                return;
+            };
+            if let Some(current) = session.current.take() {
+                session.remaining.retain(|p| p != &current);
             }
+            session.remaining.first().cloned()
+        };
+        let Some(path) = next else {
+            // 全部处理完：面板收起，退出。备份已经按每个 N 的选择写过了。
+            run.close_session = None;
+            note_close_prompt(run, false);
+            set_save_status(None);
+            quit_now(run, false);
+            return;
+        };
+        let Some(index) = run.documents.position_of(&path) else {
+            // 路径已经不在了（被外部关掉）：从队列里删掉，继续下一个。
+            if let Some(session) = run.close_session.as_mut() {
+                session.remaining.retain(|p| p != &path);
+            }
+            continue;
+        };
+        // 可能已经是 active（第一个）；`activate_document` 返回 false 不是失败。
+        let _ = activate_document(hwnd, run, index);
+        if let Some(session) = run.close_session.as_mut() {
+            session.current = Some(path);
+            session.awaiting_save = false;
         }
-        crate::close::Action::Ask => {
-            note_close_prompt(run, true);
+        note_close_prompt(run, true);
+        set_save_status(None);
+        update_status_position(hwnd, run);
+        refresh_tabs(run);
+        invalidate(hwnd, DirtyRegion::whole());
+        return;
+    }
+}
+
+/// **A01**：面板上对「关窗会话」的一个回答。
+///
+/// 与关单个标签的区别：这里不调 `close_tab_now`，只推进队列；`N` 写当前标签的
+/// 备份，`S` 起保存并等 `poll_save` 收口（`then_maybe_quit` 里推进）。
+fn apply_close_session_choice(
+    hwnd: HWND,
+    run: &mut WindowRun,
+    action: crate::close::Action,
+) {
+    match action {
+        crate::close::Action::Ignore => {
+            run.close_session = None;
             set_save_status(None);
             update_status_position(hwnd, run);
+            refresh_tabs(run);
             invalidate(hwnd, DirtyRegion::whole());
         }
         crate::close::Action::SaveThenQuit => {
-            // 已经有保存在跑：把这次关窗挂在它上面。
-            run.quit_after_save = true;
-            if !run.asking_close {
-                // 没有保存在跑的情形走不到这里（`decide` 会先给 `Ask`），
-                // 但为了自洽：没在保存就直接起一次保存。
-                start_save(hwnd, run);
+            if run
+                .close_session
+                .as_ref()
+                .is_some_and(|s| s.awaiting_save)
+            {
+                return;
+            }
+            let already_saving = run
+                .documents
+                .active()
+                .is_some_and(|b| b.save_job.is_some());
+            if let Some(session) = run.close_session.as_mut() {
+                session.awaiting_save = true;
+            }
+            if already_saving {
+                // 关窗请求到达时已经有一次保存在跑：等它，不另起一次。
+                set_save_status(Some("正在保存…（保存完继续关窗）".into()));
+                update_status_position(hwnd, run);
+                invalidate(hwnd, DirtyRegion::status_only());
+                return;
+            }
+            if start_save(hwnd, run) {
+                set_save_status(Some("保存中…（保存完继续关窗）".into()));
+                update_status_position(hwnd, run);
+                invalidate(hwnd, DirtyRegion::status_only());
+            } else {
+                // 起不来（只读/线程失败）：留在当前标签，把面板重新摆出来。
+                if let Some(session) = run.close_session.as_mut() {
+                    session.awaiting_save = false;
+                }
+                note_close_prompt(run, true);
+                refresh_tabs(run);
+                invalidate(hwnd, DirtyRegion::body_only());
             }
         }
-        crate::close::Action::Quit { backup } => quit_now(run, backup),
+        crate::close::Action::Quit { backup } => {
+            if backup {
+                // 写的是 active（= current，见 advance 的激活顺序）。
+                let _ = write_exit_backup(run);
+            }
+            advance_close_session(hwnd, run);
+        }
+        crate::close::Action::Ask => {
+            // resolve 不会返回 Ask；保留穷尽性。
+            note_close_prompt(run, true);
+            invalidate(hwnd, DirtyRegion::body_only());
+        }
     }
+}
+
+/// `WM_CLOSE` 到达（主线程侧）：按 [`crate::close::decide`] 的结论行动。
+fn request_close(hwnd: HWND, run: &mut WindowRun) {
+    // 已经有一个关窗会话：重复按关闭键只把当前问题重画一次，不排第二个会话。
+    if let Some(session) = run.close_session.as_ref() {
+        if session.awaiting_save {
+            set_save_status(Some("正在保存…（保存完继续关窗）".into()));
+            update_status_position(hwnd, run);
+            invalidate(hwnd, DirtyRegion::status_only());
+        } else {
+            note_close_prompt(run, true);
+            update_status_position(hwnd, run);
+            invalidate(hwnd, DirtyRegion::whole());
+        }
+        return;
+    }
+    // 关标签面板开着：`WM_CLOSE` 只重画，不另起一个「关窗」问题。
+    if run.asking_close {
+        invalidate(hwnd, DirtyRegion::body_only());
+        return;
+    }
+    let paths = dirty_buffer_paths(run);
+    if paths.is_empty() {
+        quit_now(run, false);
+        return;
+    }
+    if run.force_quit {
+        // 不问，但每个脏标签都要写备份（不能只写 active）。
+        quit_now(run, true);
+        return;
+    }
+    // 已经有一次保存在跑：把这次关窗挂在它上面；保存完由 poll_save 推进。
+    if run.documents.active().is_some_and(|b| b.save_job.is_some()) {
+        let active_path = run.documents.active().map(|b| b.path().to_path_buf());
+        run.close_session = Some(CloseSession {
+            remaining: paths,
+            current: active_path,
+            awaiting_save: true,
+        });
+        note_close_prompt(run, false);
+        set_save_status(Some("正在保存…（保存完继续关窗）".into()));
+        update_status_position(hwnd, run);
+        invalidate(hwnd, DirtyRegion::status_only());
+        return;
+    }
+    begin_close_session(hwnd, run);
 }
 
 /// 面板上的一个选择。
@@ -11950,7 +12167,12 @@ fn apply_close_choice(hwnd: HWND, run: &mut WindowRun, choice: crate::close::Clo
     // 与面板的这一次回答**一一配对** —— 留下一个没被消费的 `Some(i)` 会让
     // 下一次「关窗」的那一面板在用户按 S 之后**关掉一个标签**。
     let tab = run.closing_tab.take();
+    let in_close_session = run.close_session.is_some() && tab.is_none();
     note_close_prompt(run, false);
+    if in_close_session {
+        apply_close_session_choice(hwnd, run, action);
+        return;
+    }
     match action {
         crate::close::Action::Ignore => {
             // 「取消」：回到文档继续编辑。两种情形都得把面板撤掉并重画
@@ -12026,7 +12248,11 @@ fn apply_close_choice(hwnd: HWND, run: &mut WindowRun, choice: crate::close::Clo
 /// **不改变他的决定**（不弹任何东西、不阻止退出）。
 fn quit_now(run: &mut WindowRun, backup: bool) {
     if backup {
-        write_exit_backup(run);
+        // **A01**：关窗时每一个未保存标签都要留一份备份，不能只备份 active。
+        let dir = crate::recovery::backup_dir();
+        for index in 0..run.documents.len() {
+            let _ = write_exit_backup_at(run, index, Some(&dir));
+        }
     }
     // SAFETY: hwnd 来自 `run_window`，仍然有效。`DestroyWindow` 会派发 `WM_DESTROY`，
     // 我们的窗口过程在那里 `PostQuitMessage` —— 消息循环因此退出。
@@ -12041,7 +12267,20 @@ fn quit_now(run: &mut WindowRun, backup: bool) {
 /// 对 1 GiB 文档它要 0.5–1 s，而那正是「崩溃不丢数据」的价格 —— 并且只有用户
 /// **明确**选了「不保存退出」或者带着 dirty 被 `--quit-without-save` 送走时才付。
 fn write_exit_backup(run: &mut WindowRun) -> Option<std::path::PathBuf> {
-    let buf = run.documents.active_mut()?;
+    let index = run.documents.active_index();
+    write_exit_backup_at(run, index, None)
+}
+
+/// **A01**：对**指定**缓冲写备份（关窗会话按标签逐个写）。
+///
+/// 目录是参数而不是现取 `backup_dir()`：测试用临时目录注入，避免动真实
+/// `%LOCALAPPDATA%`，也避免并行测试互相踩环境变量。`None` 走生产目录。
+fn write_exit_backup_at(
+    run: &mut WindowRun,
+    index: usize,
+    dir: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    let buf = run.documents.buffers_mut().get_mut(index)?;
     let doc = buf.opened.doc.as_mut()?;
     if !doc.is_dirty() {
         return None;
@@ -12058,7 +12297,11 @@ fn write_exit_backup(run: &mut WindowRun) -> Option<std::path::PathBuf> {
         }
     };
     let origin = doc.path().to_path_buf();
-    match crate::recovery::write(&origin, &bytes) {
+    let result = match dir {
+        Some(dir) => crate::recovery::write_in(dir, &origin, &bytes),
+        None => crate::recovery::write(&origin, &bytes),
+    };
+    match result {
         Ok(b) => {
             if std::env::var("PDC_DEBUG_SAVE").is_ok() {
                 eprintln!(
@@ -14310,6 +14553,7 @@ mod tests {
             // **批次 4.3**：测试里也不建预览 —— 与启动路径同一个初值。
             preview: None,
             closing_tab: None,
+        close_session: None,
             // **批次 2.1**：测试里也不建树 —— 与启动路径同一个初值。
             tree: None,
             tree_scroll: 0,
@@ -15192,6 +15436,19 @@ mod tests {
         }
     }
 
+    /// 把第 `index` 个缓冲弄脏（走真实 `Document` 编辑，不伪造 `is_dirty`）。
+    fn make_dirty(run: &mut WindowRun, index: usize) {
+        let doc = run
+            .documents
+            .buffers_mut()
+            .get_mut(index)
+            .and_then(|b| b.doc_mut())
+            .expect("测试缓冲必须有文档");
+        doc.insert(0, b"X").unwrap();
+        doc.end_edit();
+        assert!(run.documents.buffers()[index].is_dirty());
+    }
+
     // ── 批次 1.3：索引定时器跟着标签走 ──────────────────────────────────
 
     /// **缺陷 ② 的钉子**：切到一个「后台在建」的标签之后，定时器必须被装上。
@@ -15681,6 +15938,134 @@ mod tests {
             active.as_path(),
             "活动文件必须跟着被拖的 a"
         );
+        drop(gate);
+    }
+
+    #[test]
+    fn dirty_buffer_paths_reports_background_dirty_and_skips_clean() {
+        // **A01 的输入**：关窗会话只看 dirty；已保存的标签不打扰。
+        let gate = with_cell_test();
+        let files = run_with_documents(&[
+            ("close-input-a", b"aa\n"),
+            ("close-input-b", b"bb\n"),
+            ("close-input-c", b"cc\n"),
+        ]);
+        let mut run = run_with_one_document(&files[0]);
+        push_file(&mut run, &files[1]);
+        push_file(&mut run, &files[2]);
+        make_dirty(&mut run, 0);
+        make_dirty(&mut run, 2);
+        let paths = dirty_buffer_paths(&run);
+        assert_eq!(paths.len(), 2, "只有 0 与 2 脏，1 已保存：{paths:?}");
+        assert_eq!(paths[0], files[0].path());
+        assert_eq!(paths[1], files[2].path());
+        drop(gate);
+    }
+
+    #[test]
+    fn close_session_asks_each_dirty_buffer_once() {
+        // 两个脏标签：先问第一个；保存完成后推进到第二个；再完成才退出。
+        // 不真的写盘：把 `awaiting_save` 置起来后直接喂 `then_maybe_quit`。
+        let gate = with_cell_test();
+        let files = run_with_documents(&[
+            ("close-session-a", b"aa\n"),
+            ("close-session-b", b"bb\n"),
+        ]);
+        let mut run = run_with_one_document(&files[0]);
+        push_file(&mut run, &files[1]);
+        make_dirty(&mut run, 0);
+        make_dirty(&mut run, 1);
+        run.documents.switch_to(0);
+        let hwnd = HWND(std::ptr::null_mut());
+
+        request_close(hwnd, &mut run);
+        assert!(run.asking_close, "第一个脏标签必须问");
+        assert_eq!(
+            run.close_session.as_ref().and_then(|s| s.current.clone()),
+            Some(files[0].path().to_path_buf()),
+            "先问标签 0"
+        );
+
+        // 第一次保存成功 → 推进到标签 1。
+        if let Some(session) = run.close_session.as_mut() {
+            session.awaiting_save = true;
+        }
+        then_maybe_quit(&mut run, true, false, false);
+        assert!(run.asking_close, "第二个脏标签必须继续问");
+        assert_eq!(run.documents.active_index(), 1, "已经切到第二个脏标签");
+        assert_eq!(
+            run.close_session.as_ref().and_then(|s| s.current.clone()),
+            Some(files[1].path().to_path_buf())
+        );
+
+        // 第二次保存成功 → 全部处理完，会话结束。
+        if let Some(session) = run.close_session.as_mut() {
+            session.awaiting_save = true;
+        }
+        then_maybe_quit(&mut run, true, false, false);
+        assert!(run.close_session.is_none(), "全部处理完后会话必须结束");
+        assert!(!run.asking_close);
+        drop(gate);
+    }
+
+    #[test]
+    fn close_session_stays_on_current_after_failed_or_edited_save() {
+        // 保存失败 / 期间有新输入：不能推进，必须把同一个问题重新摆出来。
+        let gate = with_cell_test();
+        let files = run_with_documents(&[
+            ("close-stay-a", b"aa\n"),
+            ("close-stay-b", b"bb\n"),
+        ]);
+        let mut run = run_with_one_document(&files[0]);
+        push_file(&mut run, &files[1]);
+        make_dirty(&mut run, 0);
+        make_dirty(&mut run, 1);
+        run.documents.switch_to(0);
+        let hwnd = HWND(std::ptr::null_mut());
+        request_close(hwnd, &mut run);
+
+        if let Some(session) = run.close_session.as_mut() {
+            session.awaiting_save = true;
+        }
+        then_maybe_quit(&mut run, false, false, false); // 保存失败
+        assert_eq!(
+            run.close_session.as_ref().and_then(|s| s.current.clone()),
+            Some(files[0].path().to_path_buf()),
+            "失败后仍停在第一个"
+        );
+        assert!(run.asking_close, "面板必须重新出现");
+
+        if let Some(session) = run.close_session.as_mut() {
+            session.awaiting_save = true;
+        }
+        then_maybe_quit(&mut run, true, false, true); // 保存期间又编辑
+        assert_eq!(
+            run.close_session.as_ref().and_then(|s| s.current.clone()),
+            Some(files[0].path().to_path_buf()),
+            "edited_during 时也不能推进"
+        );
+        drop(gate);
+    }
+
+    #[test]
+    fn backup_writes_every_dirty_buffer_not_just_active() {
+        // **A01**：关窗的备份要对每个脏缓冲各写一份，不能只写 active。
+        let gate = with_cell_test();
+        let files = run_with_documents(&[
+            ("backup-all-a", b"aa\n"),
+            ("backup-all-b", b"bb\n"),
+        ]);
+        let mut run = run_with_one_document(&files[0]);
+        push_file(&mut run, &files[1]);
+        make_dirty(&mut run, 0);
+        make_dirty(&mut run, 1);
+        let dir = projectdocs_testutil::process_dir("shell/backup-all");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(write_exit_backup_at(&mut run, 0, Some(&dir)).is_some());
+        assert!(write_exit_backup_at(&mut run, 1, Some(&dir)).is_some());
+        let n = std::fs::read_dir(&dir).unwrap().count();
+        assert_eq!(n, 2, "两个脏缓冲必须各有一份备份");
         drop(gate);
     }
 
