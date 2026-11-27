@@ -9580,6 +9580,16 @@ fn search_open() -> bool {
     with_cell(|c| c.state.as_ref().is_some_and(|s| s.search_bar.is_some()))
 }
 
+/// **E18**：文件树侧栏开着吗（`Esc` 的唯一查询点）。
+fn tree_sidebar_open() -> bool {
+    with_cell(|c| c.state.as_ref().is_some_and(|s| s.tree.is_some()))
+}
+
+/// **E18**：`Esc` 是否应该先关文件树（无 Ctrl/Alt、树开着）。
+fn escape_closes_tree(vk: u16, ctrl: bool, alt: bool, tree_open: bool) -> bool {
+    !ctrl && !alt && vk == 0x1B && tree_open
+}
+
 /// **批次 2.2**：快速打开浮层开着吗（第四级模式拦截的唯一查询点）。
 ///
 /// 与 [`search_open`] 同一条纪律：`key_ops` 是裸函数拿不到 `&WindowRun`，
@@ -9788,6 +9798,10 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
     // 两条 `if` 的先后就是那个顺序，不需要额外的状态。
     if preview_open() && !ctrl && vk == K::VK_ESCAPE.0 {
         return vec![ScrollOp::ClosePreview];
+    }
+    // **E18**：文件树开着时 `Esc` 关树（在其他「取消」语义之前）。
+    if escape_closes_tree(vk, ctrl, alt, tree_sidebar_open()) {
+        return vec![ScrollOp::ToggleSidebar];
     }
     // **批次 4.2**：`Shift+Alt+1` / `Shift+Alt+0` —— 折到一级 / 全展。
     //
@@ -16880,6 +16894,15 @@ mod tests {
         let bytes = std::fs::read(dst.path()).unwrap();
         assert_eq!(&bytes[..2], &[0xFF, 0xFE], "另存为后必须是 UTF-16 LE");
         drop(gate);
+    }
+
+    #[test]
+    fn escape_closes_tree_sidebar() {
+        // **E18**：Esc（无修饰键）关树；带修饰键或树没开时不抢。
+        assert!(escape_closes_tree(0x1B, false, false, true));
+        assert!(!escape_closes_tree(0x1B, true, false, true));
+        assert!(!escape_closes_tree(0x1B, false, true, true));
+        assert!(!escape_closes_tree(0x1B, false, false, false));
     }
 
     #[test]

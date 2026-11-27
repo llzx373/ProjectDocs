@@ -6,6 +6,16 @@
 
 ## [未发布]
 
+> ### 新增（Esc 关闭文件树）
+>
+> 文件树开着时 `Esc` 会落到「取消保存 / 多光标」；没有关闭侧栏的键盘路径。
+>
+> **改动**：`key_ops` 在无 Ctrl/Alt 的 `Esc` 且树开着时返回 `ToggleSidebar`；
+> 纯函数 `escape_closes_tree` 可单测。
+>
+> **验证**：新增 `escape_closes_tree_sidebar`；
+> `cargo test -p projectdocs-shell` **1002 passed / 0 failed**。
+
 > ### 修复（另存为不应用所选保存格式）
 >
 > `Ctrl+Shift+S` 成功后走 `settle_save_as`，但没有像 `Ctrl+S` 那样调用
