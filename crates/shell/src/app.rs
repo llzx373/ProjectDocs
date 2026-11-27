@@ -6156,6 +6156,9 @@ pub fn open_into_window(
         record_recent_file(run, Some(recorded.as_path()));
     }
     rebuild_after_switch(hwnd, run);
+    // **B14**：运行期打开一个带崩溃备份的文件，也要像启动时一样提示恢复；
+    // 否则只有「启动时正好打开它」才能看到备份。
+    offer_backup(hwnd, run);
     true
 }
 
@@ -6721,6 +6724,14 @@ pub fn close_tab_now(hwnd: HWND, run: &mut WindowRun, index: usize) {
         .buffers()
         .get(index)
         .map(|b| b.path().to_path_buf());
+    // **B14**：`N` 路径会先给这个脏标签写备份，再调 `close_tab_now`。旧的
+    // `discard_for` 会把刚写的那份删掉，等于「不保存退出」没有备份。
+    // 干净标签才丢掉旧备份（它已经被保存覆盖）。
+    let closing_dirty = run
+        .documents
+        .buffers()
+        .get(index)
+        .is_some_and(|b| b.is_dirty());
     if !run.documents.close(index) {
         // I1：最后一个关不掉。`request_close_tab` 已经判过，这里是第二道
         // —— `close_tab_now` 是 `pub` 的，将来的调用方可能忘了判。
@@ -6736,7 +6747,9 @@ pub fn close_tab_now(hwnd: HWND, run: &mut WindowRun, index: usize) {
     // 不这样做的话，用户「关掉一个脏标签」之后再打开同名文件会看到一个恢复提示，
     // 而那份内容他已经明确表示不要了。
     if let Some(path) = &closing_path {
-        crate::recovery::discard_for(path);
+        if !closing_dirty {
+            crate::recovery::discard_for(path);
+        }
     }
     // 关掉之后一定重画：标签少了一个（无论 active 变没变）。
     //
@@ -16535,6 +16548,59 @@ mod tests {
         assert_eq!(paths.len(), 2, "只有 0 与 2 脏，1 已保存：{paths:?}");
         assert_eq!(paths[0], files[0].path());
         assert_eq!(paths[1], files[2].path());
+        drop(gate);
+    }
+
+    #[test]
+    fn discard_close_tab_keeps_the_backup_it_wrote() {
+        // **B14**：N 先写备份再关标签；关标签不能把刚写的备份删掉。
+        let gate = with_cell_test();
+        let files = run_with_documents(&[
+            ("keep-backup-a", b"aa\n"),
+            ("keep-backup-b", b"bb\n"),
+        ]);
+        let mut run = run_with_one_document(&files[0]);
+        push_file(&mut run, &files[1]);
+        run.documents.switch_to(0);
+        make_dirty(&mut run, 0);
+        let backup = crate::recovery::write(files[0].path(), b"unsaved").expect("写备份");
+        assert!(crate::recovery::find_for(files[0].path()).is_some());
+        close_tab_now(HWND(std::ptr::null_mut()), &mut run, 0);
+        assert!(
+            crate::recovery::find_for(files[0].path()).is_some(),
+            "关掉脏标签后备份必须还在（否则 N 等于没备份）"
+        );
+        crate::recovery::discard_for(files[0].path());
+        let _ = backup;
+        drop(gate);
+    }
+
+    #[test]
+    fn opening_file_with_backup_offers_recovery() {
+        // **B14**：运行期打开带备份的文件也要提示恢复。
+        let gate = with_cell_test();
+        let files = run_with_documents(&[
+            ("open-backup-a", b"aa\n"),
+            ("open-backup-b", b"bb\n"),
+        ]);
+        let mut run = run_with_one_document(&files[0]);
+        let backup = crate::recovery::write(files[1].path(), b"unsaved").expect("写备份");
+        let path = files[1].path().to_string_lossy().into_owned();
+        assert!(open_into_window(
+            HWND(std::ptr::null_mut()),
+            &mut run,
+            &path,
+            false,
+            false,
+            None,
+            false,
+        ));
+        assert!(
+            run.backup_found.is_some(),
+            "打开带备份的文件必须提示恢复"
+        );
+        crate::recovery::discard_for(files[1].path());
+        let _ = backup;
         drop(gate);
     }
 

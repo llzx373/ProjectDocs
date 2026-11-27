@@ -6,6 +6,23 @@
 
 ## [未发布]
 
+> ### 修复（关脏标签把刚写的备份删掉；运行期打开不提示恢复）
+>
+> `close_tab_now` 无条件 `recovery::discard_for(path)`。用户选 `N` 时
+> `write_exit_backup` 刚写完备份，紧接着关标签就把它删掉 —— 等于「不保存」没有
+> 备份。另一方面 `offer_backup` 只在启动首帧后调一次；运行期从文件树/快速打开
+> 进入一个带备份的文件时，看不到恢复提示。
+>
+> **改动**：
+> 1. `close_tab_now` 先记 `closing_dirty`；只有干净标签才丢弃旧备份，脏标签
+>    保留刚写的那一份。
+> 2. `open_into_window` 在 `rebuild_after_switch` 之后调用 `offer_backup`；
+>    启动路径不变（仍然只在首帧后查一次）。
+>
+> **验证**：新增 `discard_close_tab_keeps_the_backup_it_wrote`、
+> `opening_file_with_backup_offers_recovery`；`cargo test -p
+> projectdocs-shell` **946 passed / 0 failed**。
+
 > ### 修复（跨 DPI 显示器不重排）—— 处理 `WM_DPICHANGED`
 >
 > 窗口被拖到另一块 DPI 不同的显示器时，程序只声明了 per-monitor-v2，却没有处理
