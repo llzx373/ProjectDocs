@@ -16846,6 +16846,7 @@ mod tests {
         let p = run.palette.as_ref().expect("必须打开命令面板");
         assert!(!p.languages);
         assert_eq!(p.query, "保存格式");
+        assert!(!p.rows.is_empty(), "过滤词必须命中保存格式命令");
         close_palette(hwnd, &mut run);
 
         with_cell(|c| {
