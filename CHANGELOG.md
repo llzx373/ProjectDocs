@@ -6,6 +6,16 @@
 
 ## [未发布]
 
+> ### 修复（保存成功后标签脏点还在）
+>
+> `poll_save` 成功收口时调了 `refresh_title`，但没调 `refresh_tabs`。标题栏的
+> `*` 去掉了，标签上的 `●` 要等下一次编辑/切标签才消失。
+>
+> **改动**：保存成功分支补 `refresh_tabs(run)`；`edited_during` 时仍保持脏点。
+>
+> **验证**：新增 `tab_dirty_marker_clears_after_save`（真实后台保存 → 脏点清掉）；
+> `cargo test -p projectdocs-shell` **976 passed / 0 failed**。
+
 > ### 修复（关后台标签会切视图；保存并关标签要按两次）
 >
 > `request_close_tab_at` 对非活动标签一律先 `activate_document`，即使那个标签

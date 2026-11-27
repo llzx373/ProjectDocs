@@ -12582,6 +12582,8 @@ pub fn poll_save(hwnd: HWND, run: &mut WindowRun) -> bool {
             }
             // 标题栏：去掉 `*`。
             refresh_title(hwnd, run);
+            // **E01**：标签上的脏点也要跟着清掉（保存成功后文档变干净）。
+            refresh_tabs(run);
             if edited_during {
                 // 期间有编辑 → 仍然是 dirty（`adopt_saved_file` 没跑，`dirty` 还是 true）。
                 refresh_title(hwnd, run);
@@ -16024,6 +16026,48 @@ mod tests {
         assert_eq!(run.documents.len(), 1);
         assert_eq!(run.documents.active().unwrap().path(), files[1].path());
         assert!(run.close_tab_after_save.is_none());
+        drop(gate);
+    }
+
+    #[test]
+    fn tab_dirty_marker_clears_after_save() {
+        // **E01**：保存成功后标签上的脏点必须清掉，不能等下一次编辑。
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "tab-dirty-save",
+            ".txt",
+            b"aa\n",
+        );
+        let mut run = run_with_one_document(&file);
+        run.chrome = crate::chrome_mode::ChromeMode::Modern;
+        make_dirty(&mut run, 0);
+        refresh_tabs(&mut run);
+        with_cell(|c| {
+            let s = c.state.as_ref().unwrap();
+            assert!(s.tabs.as_ref().unwrap().dirty[0], "保存前必须是脏点");
+        });
+        let hwnd = HWND(std::ptr::null_mut());
+        assert!(start_save(hwnd, &mut run));
+        for _ in 0..2000 {
+            if run
+                .documents
+                .active()
+                .and_then(|b| b.save_job.as_ref())
+                .is_none_or(|j| j.is_done())
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(poll_save(hwnd, &mut run), "保存必须完成");
+        with_cell(|c| {
+            let s = c.state.as_ref().unwrap();
+            assert!(
+                !s.tabs.as_ref().unwrap().dirty[0],
+                "保存后标签脏点必须清掉"
+            );
+        });
         drop(gate);
     }
 
