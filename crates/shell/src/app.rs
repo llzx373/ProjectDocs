@@ -9270,6 +9270,7 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
             v if v == K::VK_C.0 => out.push(ScrollOp::Edit(EditKey::Copy)),
             v if v == K::VK_X.0 => out.push(ScrollOp::Edit(EditKey::Cut)),
             v if v == K::VK_V.0 => out.push(ScrollOp::Edit(EditKey::Paste)),
+            v if v == K::VK_Z.0 && shift => out.push(ScrollOp::Edit(EditKey::Redo)),
             v if v == K::VK_Z.0 => out.push(ScrollOp::Edit(EditKey::Undo)),
             v if v == K::VK_Y.0 => out.push(ScrollOp::Edit(EditKey::Redo)),
             // **P5**：`Ctrl+S` 保存。
@@ -15370,6 +15371,21 @@ mod tests {
     ///    否则按第二次会重建一个空条，把用户输入的模式清掉）；
     /// 3. 搜条开着时，`Enter` 产生 `Search(Next)` 而**不是** `Edit(Enter)`
     ///    （后者会往文档里插一个换行）。
+    #[test]
+    fn ctrl_shift_z_redoes() {
+        // **D05**：Ctrl+Shift+Z 是重做；Ctrl+Z 仍是撤销。
+        let _gate = with_cell_test();
+        const VK_Z: u16 = 0x5A;
+        assert_eq!(
+            key_ops(VK_Z, true, true, false, false),
+            vec![ScrollOp::Edit(EditKey::Redo)]
+        );
+        assert_eq!(
+            key_ops(VK_Z, true, false, false, false),
+            vec![ScrollOp::Edit(EditKey::Undo)]
+        );
+    }
+
     #[test]
     fn multi_cursor_keys_map_to_the_right_actions() {
         let _gate = with_cell_test();

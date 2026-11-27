@@ -6,6 +6,15 @@
 
 ## [未发布]
 
+> ### 新增（Ctrl+Shift+Z 重做）—— 与 Ctrl+Y 同义
+>
+> 旧表里 `Ctrl+Shift+Z` 落进 `Ctrl+Z` 的撤销分支，按重做键反而撤销一步。
+>
+> **改动**：`VK_Z && shift` → `Redo`；`Ctrl+Z` 仍是 `Undo`，`Ctrl+Y` 保留。
+>
+> **验证**：新增 `ctrl_shift_z_redoes`；`cargo test -p projectdocs-shell`
+> **957 passed / 0 failed**。
+
 > ### 修复（仅选区搜索的兜底/可见层仍搜全文）
 >
 > `goto_hit` 的第 2 层兜底用 `panel.pattern()`，`update_search_visible` 也是。
