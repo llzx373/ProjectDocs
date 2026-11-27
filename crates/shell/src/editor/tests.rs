@@ -652,6 +652,30 @@ fn multi_cursor_insert_applies_to_every_caret_in_one_undo_unit() {
 }
 
 #[test]
+fn cut_with_mixed_carets_does_not_delete_unselected_neighbours() {
+    // **C01**：一个有选区、一个零宽；剪切只删选区，零宽光标不能吃掉左边字符。
+    let mut f = Fixture::new("cut-mixed", b"abcdef\n");
+    let mut ed = editor_at(false, 0);
+    ed.set_carets(
+        Caret {
+            anchor: 1,
+            head: 3,
+            goal: None,
+        },
+        vec![Caret::at(4)],
+    );
+    let out = ed.delete_selection(&mut f.doc);
+    assert!(
+        matches!(out, EditOutcome::Replaced { deleted: 2, .. }),
+        "{out:?}"
+    );
+    assert_eq!(f.text(), "adef\n", "只删 b、c；e 必须留下");
+    let mut heads: Vec<u64> = ed.all_carets().iter().map(|c| c.head).collect();
+    heads.sort_unstable();
+    assert_eq!(heads, vec![1, 2]);
+}
+
+#[test]
 fn multi_cursor_second_keystroke_keeps_order() {
     // 两光标各打 X 再各打 Y：第二个光标必须停在自己的 X 之后，否则第二键会把
     // Y 插到 X 前面，得到 "XYabc\nYXdef\n"（字序被写反）。

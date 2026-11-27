@@ -6,6 +6,18 @@
 
 ## [未发布]
 
+> ### 修复（多光标剪切吃掉零宽光标的邻居）—— 只删有选区的光标
+>
+> `Ctrl+X` 复制成功后直接调 `backspace`。多光标里若一个有选区、一个零宽，
+> 零宽那个会额外删掉左边一个字符，而剪贴板里没有它 —— 内容静默消失。
+>
+> **改动**：`Editor::delete_carets` 增加 `selection_only`；新增
+> `delete_selection`，Cut 改调它。`backspace` / `Delete` 仍走原语义。
+>
+> **验证**：新增 `cut_with_mixed_carets_does_not_delete_unselected_neighbours`
+> （选区 1..3 + 零宽 4，剪切后 `abcdef` → `adef`，只删 b/c）；
+> `cargo test -p projectdocs-shell` **947 passed / 0 failed**。
+
 > ### 修复（关脏标签把刚写的备份删掉；运行期打开不提示恢复）
 >
 > `close_tab_now` 无条件 `recovery::discard_for(path)`。用户选 `N` 时

@@ -10087,7 +10087,8 @@ fn apply_edit(hwnd: HWND, run: &mut WindowRun, key: EditKey) {
         }
         EditKey::Cut => {
             if copy_selection_to_clipboard(doc, ed) {
-                ed.editor.backspace(doc)
+                // **C01**：只删有选区的光标；零宽光标不能额外吃字符。
+                ed.editor.delete_selection(doc)
             } else {
                 crate::editor::EditOutcome::Unchanged
             }

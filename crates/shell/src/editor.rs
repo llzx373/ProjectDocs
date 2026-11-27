@@ -676,20 +676,28 @@ impl Editor {
 
     /// 退格：有选区删选区，否则删光标左边一个字符（跨行时连行尾一起删）。
     pub fn backspace(&mut self, doc: &mut Document) -> EditOutcome {
-        self.delete_carets(doc, false)
+        self.delete_carets(doc, false, false)
     }
 
     /// `Delete`：有选区删选区，否则删光标右边一个字符（跨行时连行尾一起删）。
     pub fn delete_forward(&mut self, doc: &mut Document) -> EditOutcome {
-        self.delete_carets(doc, true)
+        self.delete_carets(doc, true, false)
     }
 
-    /// 多光标删除的**唯一实现**（`backspace` / `Delete` 共用）。
+    /// **C01**：只删有选区的那几处。没有选区的光标**不删字符**。
+    ///
+    /// 剪切（`Ctrl+X`）是「复制选区 + 删除选区」；若它退化成 `backspace`，
+    /// 多光标里那个零宽光标会额外吃掉左边一个字符。
+    pub fn delete_selection(&mut self, doc: &mut Document) -> EditOutcome {
+        self.delete_carets(doc, false, true)
+    }
+
+    /// 多光标删除的**唯一实现**（`backspace` / `Delete` / 剪切共用）。
     ///
     /// 先按**原始文档**给每个光标算一个删除区间，再把重叠区间合并，最后从后往前
     /// 删除。合并是必须的：两个光标如果选中了重叠的两段，逐条删会把中间的字节
     /// 删两遍（第二遍删到的是别人的内容）。
-    fn delete_carets(&mut self, doc: &mut Document, forward: bool) -> EditOutcome {
+    fn delete_carets(&mut self, doc: &mut Document, forward: bool, selection_only: bool) -> EditOutcome {
         if self.readonly {
             return EditOutcome::Rejected {
                 reason: "只读文档：不能删除（去掉 --readonly 重新打开）",
@@ -702,7 +710,8 @@ impl Editor {
         let mut ranges: Vec<Option<(u64, u64)>> = Vec::with_capacity(carets.len());
         for c in &carets {
             let r = match c.selection() {
-                Some((a, b)) => (a, b),
+                Some((a, b)) => Some((a, b)),
+                None if selection_only => None,
                 None => {
                     let probe = Caret {
                         anchor: c.head,
@@ -718,7 +727,7 @@ impl Editor {
                             &crate::caret::Page::Contiguous,
                         )
                         .end();
-                        (c.head, next)
+                        Some((c.head, next))
                     } else {
                         let prev = crate::caret::move_caret(
                             &mut src,
@@ -728,12 +737,15 @@ impl Editor {
                             &crate::caret::Page::Contiguous,
                         )
                         .start();
-                        (prev, c.head)
+                        Some((prev, c.head))
                     }
                 }
             };
-            let (s, e) = (r.0.min(len), r.1.min(len));
-            ranges.push((s < e).then_some((s, e)));
+            let ranged = r.map(|(a, b)| {
+                let (s, e) = (a.min(len), b.min(len));
+                (s < e).then_some((s, e))
+            });
+            ranges.push(ranged.unwrap_or(None));
         }
         let doc = src.document_mut();
         let mut sorted: Vec<(u64, u64)> = ranges.iter().flatten().copied().collect();
