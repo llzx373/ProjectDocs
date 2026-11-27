@@ -6,6 +6,17 @@
 
 ## [未发布]
 
+> ### 修复（Alt 之后裸助记字母不打开菜单）
+>
+> Windows 的标准两段式助记键是「先按 Alt 让菜单栏获得焦点，再按裸 `F`/`E`」。
+> 之前只有按住 `Alt` 的组合才被识别，菜单栏有焦点时裸字母被当成普通按键。
+>
+> **改动**：`menu_key_event` 在 `Focus::MenuBar` 且无修饰键时也用
+> `mnemonic_for_vk` 打开对应弹出菜单。
+>
+> **验证**：新增 `menu_mnemonic_works_after_alt`（Alt 后按 `F` 打开文件菜单）；
+> `cargo test -p projectdocs-shell` **992 passed / 0 failed**。
+
 > ### 回归护栏（结果列表内容不变时不再刷新）
 >
 > 审查担心 `poll_results` 每处理一条消息都重排/读盘。现有实现已经比较

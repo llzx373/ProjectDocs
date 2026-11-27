@@ -9261,6 +9261,29 @@ fn menu_key_event(hwnd: HWND, vk: u16, ctrl: bool, shift: bool, alt: bool) -> Me
     {
         return MenuKeyRoute::NotHandled;
     }
+    // **E15**：`Alt` 已把焦点交给菜单栏时，**裸字母**（不再按 Alt）也应当
+    // 打开对应菜单 —— Windows 的标准两段式助记键。
+    if !alt
+        && !ctrl
+        && !shift
+        && state.focus == crate::menu::Focus::MenuBar
+    {
+        if let Some(menu) = crate::menu::mnemonic_for_vk(vk) {
+            with_cell(|c| {
+                if let Some(s) = c.state.as_mut() {
+                    let ctx = s.menu.freeze.unwrap_or_default();
+                    let rows = crate::menu::rows(menu, &ctx);
+                    s.menu.focus = crate::menu::Focus::Popup(menu);
+                    s.menu.bar_selected = menu;
+                    s.menu.highlighted = crate::menu::first_enabled(&rows, 0, 1).unwrap_or(0);
+                    s.menu.hover_row = None;
+                    s.pending = DirtyRegion::menu_and_body();
+                }
+            });
+            invalidate(hwnd, DirtyRegion::menu_and_body());
+            return MenuKeyRoute::Handled;
+        }
+    }
     // `Alt+F` 在菜单层里也认：菜单开着时按另一个助记字母 = 直接切到那一个。
     if alt && !ctrl && !shift {
         if let Some(menu) = crate::menu::mnemonic_for_vk(vk) {
@@ -16419,6 +16442,35 @@ mod tests {
             assert!(
                 !s.tabs.as_ref().unwrap().dirty[0],
                 "保存后标签脏点必须清掉"
+            );
+        });
+        drop(gate);
+    }
+
+    #[test]
+    fn menu_mnemonic_works_after_alt() {
+        // **E15**：Alt 之后菜单栏有焦点，裸 `F` 直接打开「文件」菜单。
+        let gate = with_cell_test();
+        with_cell(|c| {
+            let s = c.state.as_mut().unwrap();
+            s.chrome_mode = crate::chrome_mode::ChromeMode::Modern;
+            s.menu.focus = crate::menu::Focus::MenuBar;
+        });
+        let route = menu_key_event(
+            HWND(std::ptr::null_mut()),
+            0x46, // F
+            false,
+            false,
+            false,
+        );
+        assert_eq!(route, MenuKeyRoute::Handled);
+        with_cell(|c| {
+            assert!(
+                matches!(
+                    c.state.as_ref().unwrap().menu.focus,
+                    crate::menu::Focus::Popup(0)
+                ),
+                "F 必须打开文件菜单"
             );
         });
         drop(gate);
