@@ -1136,6 +1136,12 @@ struct AppState {
     /// 看到的那个矩形。窗口刚被拉宽、还没有任何一帧画出来时，「将要排的」与
     /// 「屏幕上显示的」不同 —— 而点击/滚轮恰恰可能发生在那一刻。
     settings_last_layout: crate::settings_page::Layout,
+    /// **P2**：设置页焦点落在哪个控件（搜索 / 分类 / 列表）。
+    ///
+    /// `key_ops` 是裸函数（拿不到 `&WindowRun`），但左右键的含义**随焦点变**
+    /// （分类列切分类、列表改值）—— 所以焦点必须和 `settings` 一起放进 `AppState`。
+    /// `refresh_settings` 是唯一同步点。
+    settings_focus: crate::settings_page::Focus,
 }
 
 /// **P7**：搜索条在窗口过程那一侧的形态（只有绘制需要的东西）。
@@ -1391,6 +1397,7 @@ impl AppState {
             // `open_settings`）。与 `preview: None` 同一个形状：一个 `None` 值，零次 IO。
             settings: None,
             settings_last_layout: crate::settings_page::Layout::default(),
+            settings_focus: crate::settings_page::Focus::Search,
         }
     }
     /// 把视口的行搬进来（首屏与每次滚动都走这里）。
@@ -1758,6 +1765,11 @@ pub struct WindowRun {
     /// 设置文件（`settings.txt`）与 `PDC_*` 快照只在按 `Ctrl+,` 之后才读，所以
     /// 首帧与 T3 打点之前**一次 IO 都没有**（`run_window` 里这一行就是一个 `None`）。
     pub settings: Option<crate::settings_page::Page>,
+    /// **P2**：设置页的写通道（`None` = 页面关着）。
+    ///
+    /// 与 `settings` 同生共死：打开页面时 `Store::load` 读一次文件，之后每一次
+    /// 改值都写这一份底稿（保留未知键与注释），关页面时一起丢掉。
+    pub settings_store: Option<crate::settings_store::Store>,
 }
 
 /// **批次 4.3（PLAN §6 / 4.3）**：一次预览会话的状态。
@@ -2811,9 +2823,10 @@ fn open_settings(hwnd: HWND, run: &mut WindowRun) {
         close_settings(hwnd, run);
         return;
     }
-    // ① 快照：环境变量与设置文件都**只在这里**读。
+    // ① 快照：环境变量与设置文件都**只在这里**读。文件读两遍没有意义 ——
+    // `Store::load` 读一次，页面拿的也是同一份模型（写通道改的也是它）。
     let env = crate::settings_page::Env::capture();
-    let file = crate::save_format::settings_path().and_then(|p| std::fs::read_to_string(p).ok());
+    let store = crate::settings_store::Store::load();
     let (theme, chrome) = with_cell(|c| {
         c.state
             .as_ref()
@@ -2824,8 +2837,9 @@ fn open_settings(hwnd: HWND, run: &mut WindowRun) {
             ))
     });
     let live = crate::settings_page::Live::capture(theme, chrome);
-    let items = crate::settings_page::collect(&env, file.as_deref(), &live);
+    let items = crate::settings_page::collect(&env, Some(store.settings()), &live);
     run.settings = Some(crate::settings_page::Page::new(items));
+    run.settings_store = Some(store);
     // ② 菜单层让位：页面开着时 `Alt+F` 不该在它上面弹一个菜单（`WM_SYSKEYDOWN`
     // 那条路径在 `menu_key_event` 里先问菜单焦点，所以必须真的收起菜单）。
     close_menu(hwnd);
@@ -2833,18 +2847,21 @@ fn open_settings(hwnd: HWND, run: &mut WindowRun) {
     invalidate(hwnd, DirtyRegion::body_only());
 }
 
-/// 关闭设置页：**权威值、绘制镜像与命中几何一起清**。
+/// 关闭设置页：**权威值、写通道、绘制镜像与命中几何一起清**。
 ///
-/// 只清其中两个是这类面板最典型的 bug：屏幕上看不见了，但点击仍命中一个幽灵
-/// 矩形（`settings_last_layout` 还留着上一帧的几何）。
+/// 只清其中几个是这类面板最典型的 bug：屏幕上看不见了，但点击仍命中一个幽灵
+/// 矩形（`settings_last_layout` 还留着上一帧的几何），或者下一次打开时写通道
+/// 还拿着上一次的底稿（用户会以为文件被重新读过了）。
 fn close_settings(hwnd: HWND, run: &mut WindowRun) {
     if run.settings.take().is_none() {
         return;
     }
+    run.settings_store = None;
     with_cell(|c| {
         if let Some(s) = c.state.as_mut() {
             s.settings = None;
             s.settings_last_layout = crate::settings_page::Layout::default();
+            s.settings_focus = crate::settings_page::Focus::Search;
             s.pending = DirtyRegion::body_only();
         }
     });
@@ -2940,12 +2957,24 @@ fn refresh_settings(hwnd: HWND, run: &mut WindowRun) {
             source: view::to_wide(item.source.label()),
         })
         .collect();
-    // 说明行：选中项的「它影响什么」+ 默认值 + P1 的边界（只读）。
+    // 说明行：选中项的「它影响什么」+ 默认值 + **能不能改 / 什么时候生效**。
+    //
+    // 这一行是 P2 的「可解释」落点：能改的项给出按键提示与应用时机，不能改的项
+    // 说明原因（环境变量优先 / 内置常量 / 未接线）—— 一个「看着能按但不生效」
+    // 的键比一个说明了原因的只读值糟得多。
     let footer = match page.selected_item() {
-        Some(item) => view::to_wide(&format!(
-            "说明：{} · 默认 {} · P1 只读（Esc 关闭）",
-            item.note, item.default
-        )),
+        Some(item) => {
+            let mut text = format!("说明：{} · 默认 {}", item.note, item.default);
+            if let Some(reason) = item.blocked_reason() {
+                text.push_str(&format!(" · {reason}"));
+            } else if let Some(spec) = page.selected_spec() {
+                text.push_str(&format!(
+                    " · {}（←→ 改值，Backspace 恢复默认）",
+                    spec.apply.label()
+                ));
+            }
+            view::to_wide(&text)
+        }
         None => view::to_wide("没有匹配的设置项 · Backspace 删一个字符 · Esc 关闭"),
     };
     // 搜索行：空查询时给一句操作提示；焦点在搜索框时末尾带光标标记（与
@@ -2969,6 +2998,8 @@ fn refresh_settings(hwnd: HWND, run: &mut WindowRun) {
         if let Some(s) = c.state.as_mut() {
             s.settings = Some(panel);
             s.settings_last_layout = layout;
+            // 焦点也进 `AppState`：`key_ops` 靠它决定左右键是「切分类」还是「改值」。
+            s.settings_focus = page.focus();
             s.pending = DirtyRegion::body_only();
         }
     });
@@ -2983,21 +3014,111 @@ fn settings_char(hwnd: HWND, run: &mut WindowRun, ch: char) {
     }
 }
 
-/// 设置页退格。
-#[allow(dead_code)]
-fn settings_backspace(hwnd: HWND, run: &mut WindowRun) {
-    let changed = run
-        .settings
-        .as_mut()
-        .map(|p| p.backspace())
-        .unwrap_or(false);
-    if changed {
-        refresh_settings(hwnd, run);
-        invalidate(hwnd, DirtyRegion::body_only());
+/// **P2**：落实一次「改值 / 恢复默认」—— 先写盘，成功后才改页面与运行时。
+///
+/// 顺序与理由见 [`crate::settings_page::Edit`] 的文档：失败时屏幕上是原来那个值，
+/// 与磁盘一致。
+fn settings_commit(hwnd: HWND, run: &mut WindowRun, edit: crate::settings_page::Edit) {
+    let Some(spec) = crate::settings_schema::spec(edit.key) else {
+        return;
+    };
+    let shown = crate::settings_page::display_value(edit.key, &edit.value);
+    let Some(store) = run.settings_store.as_mut() else {
+        set_save_status(Some("设置没有保存：写通道没准备好".to_string()));
+        repaint_status_bar(hwnd);
+        return;
+    };
+    match if edit.reset {
+        store.reset(spec)
+    } else {
+        store.set(spec, &edit.value)
+    } {
+        Ok(()) => {
+            if let Some(page) = run.settings.as_mut() {
+                page.commit_edit(&edit);
+            }
+            apply_setting_live(hwnd, run, spec, &edit.value);
+            if edit.reset {
+                set_save_status(Some(format!("已恢复默认：{} = {}", edit.key, shown)));
+            } else {
+                set_save_status(Some(format!("设置已保存：{} = {}", edit.key, shown)));
+            }
+            repaint_status_bar(hwnd);
+            refresh_settings(hwnd, run);
+            invalidate(hwnd, DirtyRegion::body_only());
+        }
+        Err(message) => {
+            // **不静默失败**：文件没写成时页面保持原值，状态栏说清楚为什么。
+            set_save_status(Some(format!("设置没有保存：{message}")));
+            repaint_status_bar(hwnd);
+        }
     }
 }
 
-/// 设置页的一个导航动作（上下 / 翻页 / 首尾 / 切分类 / 切焦点 / 关闭）。
+/// **P2**：让一次修改按 schema 声明的**应用时机**生效。
+///
+/// 只有 `Apply::Live` 的键在这里有动作：主题（立即重绘整窗）与软换行（重排当前
+/// 文档）。`NextOpen` / `NextSave` 的键**什么都不做** —— 那正是它们声明的语义
+/// （缩进在打开文件时定下、转码上限在保存时读）。
+fn apply_setting_live(
+    hwnd: HWND,
+    run: &mut WindowRun,
+    spec: &'static crate::settings_schema::Spec,
+    value: &crate::settings_schema::Value,
+) {
+    use crate::settings_schema::Value;
+    match (spec.key, value) {
+        ("theme", Value::Enum(name)) => {
+            if let Some(theme) = crate::theme::ThemeName::parse(name) {
+                set_theme_named(hwnd, theme);
+            }
+        }
+        ("wrap", Value::Bool(on)) => set_wrap_live(hwnd, run, *on),
+        _ => {}
+    }
+}
+
+/// 把主题切到指定的那一套（`F6` 是「下一套」，这里是「就是这一套」）。
+fn set_theme_named(hwnd: HWND, name: crate::theme::ThemeName) {
+    let changed = with_cell(|c| {
+        let Some(s) = c.state.as_mut() else {
+            return false;
+        };
+        if s.theme == name {
+            return false;
+        }
+        s.theme = name;
+        // 与 `cycle_theme` 同一条：状态栏按新主题重拼（简称前缀跟着变）。
+        let total = s.total_segment.clone();
+        s.status = s
+            .status_parts
+            .render_with_position(total.as_deref(), s.position_text.as_deref(), s.theme);
+        s.pending = DirtyRegion::whole();
+        true
+    });
+    if changed {
+        invalidate(hwnd, DirtyRegion::whole());
+    }
+}
+
+/// 把软换行切到**指定状态**（`Alt+Z` 是「翻转」，这里是「就是开 / 就是关」）。
+fn set_wrap_live(hwnd: HWND, run: &mut WindowRun, on: bool) {
+    let currently = run
+        .documents
+        .active()
+        .is_some_and(|b| b.opened.view.wrap_columns().is_some());
+    if currently != on {
+        toggle_wrap(hwnd, run);
+    }
+    // 没有文档时 `toggle_wrap` 会早退，偏好仍然要记下（新开的文件跟随）。
+    set_wrap_pref(if on {
+        WrapPref::Auto
+    } else {
+        WrapPref::Off
+    });
+}
+
+/// 设置页的一个动作（导航 / 改值 / 恢复默认 / 切焦点 / 关闭）。
 fn settings_action(hwnd: HWND, run: &mut WindowRun, action: crate::settings_page::Action) {
     if action == crate::settings_page::Action::Escape {
         close_settings(hwnd, run);
@@ -3006,14 +3127,18 @@ fn settings_action(hwnd: HWND, run: &mut WindowRun, action: crate::settings_page
     let scale = projectdocs_platform::dpi_scale(hwnd);
     let scale = if scale > 0.0 { scale } else { 1.0 };
     let capacity = settings_capacity(hwnd, scale);
-    let changed = run
+    let outcome = run
         .settings
         .as_mut()
         .map(|p| p.apply(action, capacity))
-        .unwrap_or(false);
-    if changed {
-        refresh_settings(hwnd, run);
-        invalidate(hwnd, DirtyRegion::body_only());
+        .unwrap_or(crate::settings_page::Outcome::None);
+    match outcome {
+        crate::settings_page::Outcome::None => {}
+        crate::settings_page::Outcome::Changed => {
+            refresh_settings(hwnd, run);
+            invalidate(hwnd, DirtyRegion::body_only());
+        }
+        crate::settings_page::Outcome::Edit(edit) => settings_commit(hwnd, run, edit),
     }
 }
 
@@ -3053,36 +3178,29 @@ fn settings_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32) {
     }
     let mut changed = false;
     if layout.in_search(x, y) {
-        if run
+        changed |= run
             .settings
-            .as_ref()
-            .is_some_and(|p| p.focus() != crate::settings_page::Focus::Search)
-        {
-            changed |= run
-                .settings
-                .as_mut()
-                .map(|p| p.toggle_focus())
-                .unwrap_or(false);
-        }
+            .as_mut()
+            .map(|p| p.set_focus(crate::settings_page::Focus::Search))
+            .unwrap_or(false);
     } else if let Some(category) = layout.category_at(x, y) {
+        changed |= run
+            .settings
+            .as_mut()
+            .map(|p| p.set_focus(crate::settings_page::Focus::Categories))
+            .unwrap_or(false);
         changed |= run
             .settings
             .as_mut()
             .map(|p| p.set_category(category))
             .unwrap_or(false);
     } else if let Some(row) = layout.row_at(x, y) {
-        // 点列表 = 把焦点交给列表（之后打字不再改搜索词，与 `Tab` 同一语义）。
-        if run
+        // 点列表 = 把焦点交给列表（之后打字不再改搜索词，`←→` 改值）。
+        changed |= run
             .settings
-            .as_ref()
-            .is_some_and(|p| p.focus() != crate::settings_page::Focus::List)
-        {
-            changed |= run
-                .settings
-                .as_mut()
-                .map(|p| p.toggle_focus())
-                .unwrap_or(false);
-        }
+            .as_mut()
+            .map(|p| p.set_focus(crate::settings_page::Focus::List))
+            .unwrap_or(false);
         changed |= run
             .settings
             .as_mut()
@@ -6678,6 +6796,8 @@ pub fn run_window(
         // **P1**：启动时**没有**设置页 —— `settings.txt` 一次都没读过
         // （那一读发生在 `open_settings`，即用户按 `Ctrl+,` 之后）。
         settings: None,
+        // **P2**：写通道同样只在页面打开时存在。
+        settings_store: None,
         closing_tab: None,
         close_session: None,
         close_tab_after_save: None,
@@ -10050,6 +10170,16 @@ fn settings_open() -> bool {
     with_cell(|c| c.state.as_ref().is_some_and(|s| s.settings.is_some()))
 }
 
+/// **P2**：设置页焦点落在哪个控件（`key_ops` 用它决定左右键的含义）。
+fn settings_focus() -> crate::settings_page::Focus {
+    with_cell(|c| {
+        c.state
+            .as_ref()
+            .map(|s| s.settings_focus)
+            .unwrap_or(crate::settings_page::Focus::Search)
+    })
+}
+
 /// **批次 3.2**：项目搜索结果列表开着吗（`key_ops` 的唯一查询点）。
 ///
 /// 与 [`quick_open`] 同一条纪律：`key_ops` 是裸函数拿不到 `&WindowRun`，而
@@ -10183,7 +10313,7 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
     // 否则用户在「搜索设置」时敲的字会插进正文，而那时他正盯着页面，看不见那个
     // 字符。`key_action` 是纯函数（有 14 条单测），这里只做「虚拟键 → ScrollOp」。
     if settings_open() {
-        return match crate::settings_page::key_action(vk, ctrl, shift, alt) {
+        return match crate::settings_page::key_action(vk, ctrl, shift, alt, settings_focus()) {
             crate::settings_page::Action::Swallow => Vec::new(),
             action => vec![ScrollOp::Settings(action)],
         };
@@ -16940,6 +17070,7 @@ mod tests {
             preview: None,
             // **P1**：测试里也不建设置页 —— 与启动路径同一个初值。
             settings: None,
+            settings_store: None,
             closing_tab: None,
         close_session: None,
         close_tab_after_save: None,
@@ -19921,7 +20052,7 @@ mod tests {
         // 页面说 1024 MB 而保存按别的上限转码是最糟的一类「文档说谎」。
         let items = crate::settings_page::collect(
             &crate::settings_page::Env::from_pairs(&[("PDC_CONVERT_LIMIT_MB", "7")]),
-            Some("convert_limit_mb=3\n"),
+            Some(&crate::settings::Settings::parse("convert_limit_mb=3\n")),
             &crate::settings_page::Live {
                 theme: crate::theme::ThemeName::DEFAULT,
                 chrome: crate::chrome_mode::ChromeMode::DEFAULT,
@@ -19939,6 +20070,212 @@ mod tests {
         let saved = crate::settings::resolve_convert_limit(Some("7"), Some("convert_limit_mb=3\n"));
         assert_eq!(shown.value, format!("{} MB", saved.value));
         assert_eq!(shown.source.label(), saved.origin.label());
+    }
+
+    // ── P2：设置页编辑（写盘 + 生效）────────────────────────────────
+
+    /// 用**测试指定路径**打开设置页（不碰真实 `LOCALAPPDATA`）。
+    ///
+    /// 与 `open_settings` 的差别只有「设置文件在哪」：页面 / 写通道 / 镜像的接线
+    /// 全部走生产函数，所以下面几条测的是真实路径。
+    fn open_settings_at(run: &mut WindowRun, path: std::path::PathBuf) -> HWND {
+        let hwnd = HWND(std::ptr::null_mut());
+        let store = crate::settings_store::Store::at(path);
+        let (theme, chrome) = with_cell(|c| {
+            let s = c.state.as_ref().expect("测试必须先装好 AppState");
+            (s.theme, s.chrome_mode)
+        });
+        let live = crate::settings_page::Live::capture(theme, chrome);
+        let items = crate::settings_page::collect(
+            &crate::settings_page::Env::default(),
+            Some(store.settings()),
+            &live,
+        );
+        run.settings = Some(crate::settings_page::Page::new(items));
+        run.settings_store = Some(store);
+        refresh_settings(hwnd, run);
+        hwnd
+    }
+
+    /// 在页面里输入查询（走与真实按键同一条 `ScrollOp` 路径）。
+    fn settings_query(run: &mut WindowRun, hwnd: HWND, needle: &str) {
+        for c in needle.chars() {
+            run_op(hwnd, run, ScrollOp::SettingsChar(c));
+        }
+    }
+
+    /// 测试期间临时改软换行的进程级偏好 —— 离开作用域还原，避免污染并行测试。
+    struct WrapPrefGuard(WrapPref);
+    impl WrapPrefGuard {
+        fn new() -> Self {
+            Self(wrap_pref())
+        }
+    }
+    impl Drop for WrapPrefGuard {
+        fn drop(&mut self) {
+            set_wrap_pref(self.0);
+        }
+    }
+
+    #[test]
+    fn settings_edit_theme_writes_the_file_applies_live_and_updates_the_row() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "settings-edit-theme",
+            ".txt",
+            b"aa\n",
+        );
+        let mut run = run_with_one_document(&file);
+        let dir = projectdocs_testutil::TempDir::new("shell/app", "settings-edit-theme");
+        let path = dir.path().join("settings.txt");
+        let hwnd = open_settings_at(&mut run, path.clone());
+        // 过滤到 theme 并把焦点交给列表（与用户按键同一条路径）。
+        settings_query(&mut run, hwnd, "theme");
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Activate));
+        let item = run.settings.as_ref().unwrap().selected_item().unwrap();
+        assert_eq!(item.key, "theme", "查询 theme 后第一项必须就是它");
+        assert_eq!(item.value, "dark");
+
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Adjust(1)));
+
+        // ① 盘上真的有 theme=light。
+        let text = std::fs::read_to_string(&path).expect("设置文件必须被创建");
+        assert!(text.contains("theme=light"), "{text}");
+        // ② 立即生效：屏幕上的主题已经换了。
+        assert_eq!(
+            with_cell(|c| c.state.as_ref().unwrap().theme),
+            crate::theme::ThemeName::parse("light").unwrap(),
+            "Apply::Live 的键必须立即生效"
+        );
+        // ③ 页面上那一行更新了值 / 文件形态 / 来源。
+        let item = run.settings.as_ref().unwrap().selected_item().unwrap();
+        assert_eq!(item.value, "light");
+        assert_eq!(item.raw.as_deref(), Some("light"));
+        assert_eq!(item.source, crate::settings_page::Source::File);
+        // ④ 状态栏说「已保存」。
+        with_cell(|c| {
+            let status = c
+                .state
+                .as_ref()
+                .unwrap()
+                .save_status
+                .clone()
+                .unwrap_or_default();
+            assert!(status.contains("设置已保存"), "状态栏：{status}");
+        });
+        drop(gate);
+    }
+
+    #[test]
+    fn settings_reset_removes_the_key_from_the_file() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "settings-reset-theme",
+            ".txt",
+            b"aa\n",
+        );
+        let mut run = run_with_one_document(&file);
+        let dir = projectdocs_testutil::TempDir::new("shell/app", "settings-reset-theme");
+        let path = dir.path().join("settings.txt");
+        let hwnd = open_settings_at(&mut run, path.clone());
+        settings_query(&mut run, hwnd, "theme");
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Activate));
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Adjust(1)));
+        assert!(std::fs::read_to_string(&path).unwrap().contains("theme=light"));
+
+        // Backspace = 恢复默认：删掉这一行（不是写一个和默认一样的值）。
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Backspace));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("theme="), "默认值不该留在文件里：{text}");
+        let item = run.settings.as_ref().unwrap().selected_item().unwrap();
+        assert_eq!(item.value, "dark");
+        assert_eq!(item.source, crate::settings_page::Source::Default);
+        assert_eq!(
+            with_cell(|c| c.state.as_ref().unwrap().theme),
+            crate::theme::ThemeName::DEFAULT,
+            "恢复默认必须立即切回默认主题"
+        );
+        drop(gate);
+    }
+
+    #[test]
+    fn a_failed_settings_write_keeps_the_row_and_reports_it() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "settings-write-fail",
+            ".txt",
+            b"aa\n",
+        );
+        let mut run = run_with_one_document(&file);
+        let dir = projectdocs_testutil::TempDir::new("shell/app", "settings-write-fail");
+        // 设置文件的位置是一个**目录**：原子替换必然失败。
+        let path = dir.path().join("settings.txt");
+        std::fs::create_dir(&path).unwrap();
+        let hwnd = open_settings_at(&mut run, path);
+        settings_query(&mut run, hwnd, "theme");
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Activate));
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Adjust(1)));
+
+        // 页面保持原值（与磁盘一致），状态栏说明没保存。
+        let item = run.settings.as_ref().unwrap().selected_item().unwrap();
+        assert_eq!(item.value, "dark", "写盘失败时页面不能显示一个没保存的值");
+        assert_eq!(item.source, crate::settings_page::Source::Default);
+        assert_eq!(
+            with_cell(|c| c.state.as_ref().unwrap().theme),
+            crate::theme::ThemeName::DEFAULT,
+            "写盘失败时不能悄悄生效"
+        );
+        with_cell(|c| {
+            let status = c
+                .state
+                .as_ref()
+                .unwrap()
+                .save_status
+                .clone()
+                .unwrap_or_default();
+            assert!(status.contains("没有保存"), "状态栏：{status}");
+        });
+        drop(gate);
+    }
+
+    #[test]
+    fn settings_edit_wrap_persists_and_flips_the_active_document() {
+        let gate = with_cell_test();
+        let _wrap = WrapPrefGuard::new();
+        // 软换行偏好是**进程级**的（`WRAP_PREF`），而 `reload_confirmation_is_consumed_once`
+        // 会在另一个测试里真的 `Alt+Z` 一次并留下 `Auto`。这里显式从「关」开始，
+        // 否则本测试的结果取决于两个测试谁先跑 —— 那种测试比没有更糟。
+        set_wrap_pref(WrapPref::Off);
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "settings-edit-wrap",
+            ".txt",
+            b"aa\n",
+        );
+        let mut run = run_with_one_document(&file);
+        let dir = projectdocs_testutil::TempDir::new("shell/app", "settings-edit-wrap");
+        let path = dir.path().join("settings.txt");
+        let hwnd = open_settings_at(&mut run, path.clone());
+        settings_query(&mut run, hwnd, "wrap");
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Activate));
+        assert_eq!(
+            run.settings.as_ref().unwrap().selected_item().unwrap().key,
+            "wrap"
+        );
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Adjust(1)));
+        assert!(std::fs::read_to_string(&path).unwrap().contains("wrap=true"));
+        assert_eq!(wrap_pref(), WrapPref::Auto);
+        assert!(
+            run.documents
+                .active()
+                .and_then(|b| b.opened.view.wrap_columns())
+                .is_some(),
+            "当前文档必须真的开上软换行"
+        );
+        drop(gate);
     }
 
     #[test]

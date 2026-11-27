@@ -170,6 +170,8 @@ mod settings_schema;
 // 列出、可搜索、可滚动，**只读不写盘**。纯逻辑、零 Win32（`search_panel` 同一个形状），
 // 于是「环境变量压过设置文件」这类判据都能在 `cargo test` 里钉住。
 mod settings_page;
+// **P2**：设置页的写通道 —— 内存底稿 + 原子写回 + 失败回滚（见模块文档）。
+mod settings_store;
 mod save_worker;
 mod savedialog;
 mod scroll;

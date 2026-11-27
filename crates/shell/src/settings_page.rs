@@ -165,16 +165,52 @@ pub struct Item {
     pub key: &'static str,
     /// 所属分类。
     pub category: Category,
-    /// 当前值（已格式化，含单位）。
+    /// 当前值（已格式化，含单位 —— 给人看的那一列）。
     pub value: String,
+    /// 当前值的**文件形态**（`key=value` 的右边；`None` = 这项没有设置键）。
+    ///
+    /// # 为什么显示值与文件形态分开
+    ///
+    /// 页面显示 `1024 MB` / `开` / `按语言`，而设置文件里存的是 `1024` / `true` /
+    /// `language`。编辑时要拿**文件形态**去喂 schema（`parse`），拿显示值去画 ——
+    /// 两者混在一起就会出现「把『1024 MB』当整数解析」这种只在编辑时才暴露的错。
+    pub raw: Option<String>,
     /// 这个值由谁提供。
     pub source: Source,
     /// 默认值（设置页的「默认」一列）。
     pub default: &'static str,
     /// 一句话说明它影响什么。
     pub note: &'static str,
-    /// 改完要不要重启才生效。
+    /// 改完要不要重启才生效（**旧的展示字段**；应用时机现在由
+    /// `settings_schema::Apply` 给出）。
     pub restart: bool,
+}
+
+impl Item {
+    /// 这一项现在能被用户改吗。
+    ///
+    /// 三个条件：① schema 认识这个键（已接线）；② 有文件形态可解析；
+    /// ③ 来源不是「压过文件的东西」—— 环境变量优先时改文件不会生效，
+    /// 内置常量与未接线的项根本没有设置键。
+    pub fn editable(&self) -> bool {
+        self.raw.is_some()
+            && crate::settings_schema::spec(self.key).is_some()
+            && matches!(self.source, Source::Default | Source::File | Source::Runtime)
+    }
+
+    /// 不可改的原因（可改时 `None`）。页面把这句话放进说明行 —— 一个「看着能点
+    /// 但改了没反应」的控件比一个说明了原因的只读值糟得多。
+    pub fn blocked_reason(&self) -> Option<&'static str> {
+        if self.editable() {
+            return None;
+        }
+        Some(match self.source {
+            Source::Env => "环境变量优先，改设置文件不会生效",
+            Source::Builtin => "内置常量，当前不可改",
+            Source::NotImplemented => "未接线（计划里有，代码里还没有读写路径）",
+            _ => "这一项暂时不可改",
+        })
+    }
 }
 
 /// 打开页面时抓的环境变量快照（**只为可测试**：`collect` 不读全局环境）。
@@ -250,10 +286,10 @@ impl Live {
 
 /// 把「环境变量 + 设置文件 + 运行期状态」收集成一张设置项表（顺序 = 分类顺序）。
 ///
-/// `file` 是设置文件的**原文**（`None` = 读不到 / 不存在）。这里不读盘 ——
-/// 读盘只有 [`crate::app::open_settings`] 一处，于是「打开页面之前零 IO」
-/// 是一条看得见的形状。
-pub fn collect(env: &Env, file: Option<&str>, live: &Live) -> Vec<Item> {
+/// `file` 是设置文件的**模型**（`None` = 读不到 / 不存在）。这里不读盘 ——
+/// 读盘只有 [`crate::app::open_settings`] 一处（它同时把同一份 `Settings` 交给
+/// 写通道），于是「打开页面之前零 IO」是一条看得见的形状。
+pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live) -> Vec<Item> {
     let mut b = Builder::default();
 
     // ── 1. 外观 ──────────────────────────────────────────────────────────
@@ -270,9 +306,10 @@ pub fn collect(env: &Env, file: Option<&str>, live: &Live) -> Vec<Item> {
     } else {
         Source::Runtime
     };
-    b.add(
+    b.add_raw(
         "theme",
         Category::Appearance,
+        live.theme.ascii(),
         live.theme.ascii(),
         theme_source,
         "dark",
@@ -351,12 +388,20 @@ pub fn collect(env: &Env, file: Option<&str>, live: &Live) -> Vec<Item> {
     } else {
         Source::Default
     };
-    b.add(
+    // 缩进风格的文件形态与显示形态是两套词：`language` / `spaces` / `tabs`
+    // 对应用户看到的「按语言 / 空格 / Tab」。
+    let indent_raw = match live.indent.use_spaces {
+        Some(true) => "spaces",
+        Some(false) => "tabs",
+        None => "language",
+    };
+    b.add_raw(
         "indent.style",
         Category::Editor,
         indent_style,
+        indent_raw,
         indent_style_source,
-        "按语言",
+        "language",
         "Tab 键插入什么；按语言判定，环境变量可强制",
         false,
     );
@@ -366,12 +411,13 @@ pub fn collect(env: &Env, file: Option<&str>, live: &Live) -> Vec<Item> {
     } else {
         Source::Default
     };
-    b.add(
+    b.add_raw(
         "indent.width",
         Category::Editor,
         format!("{indent_width} 空格"),
+        indent_width.to_string(),
         indent_width_source,
-        "4 空格",
+        "4",
         "一级缩进的空格数；**显示**制表位仍按项目常量算（见 tab_width）",
         false,
     );
@@ -387,12 +433,17 @@ pub fn collect(env: &Env, file: Option<&str>, live: &Live) -> Vec<Item> {
         crate::app::WrapPref::Auto => "开（跟随窗口）".to_string(),
         crate::app::WrapPref::Fixed(n) => format!("开（固定 {n} 列）"),
     };
-    b.add(
+    b.add_raw(
         "wrap",
         Category::Editor,
         wrap_text,
+        if matches!(live.wrap, crate::app::WrapPref::Off) {
+            "false"
+        } else {
+            "true"
+        },
         Source::Runtime,
-        "关",
+        "false",
         "软换行；Alt+Z 切换当前文档，偏好只在本会话有效",
         false,
     );
@@ -440,13 +491,14 @@ pub fn collect(env: &Env, file: Option<&str>, live: &Live) -> Vec<Item> {
         "LF",
         "没有换行符的新文件用什么行尾",
     );
-    let limit = crate::settings::resolve_convert_limit(env.get("PDC_CONVERT_LIMIT_MB"), file);
-    b.add(
+    let limit = crate::settings::resolve_convert_limit_in(env.get("PDC_CONVERT_LIMIT_MB"), file);
+    b.add_raw(
         "convert_limit_mb",
         Category::Files,
         format!("{} MB", limit.value),
+        limit.value.to_string(),
         Source::from_origin(limit.origin),
-        "1024 MB",
+        "1024",
         "保存时转码的大小上限；超过则不转码，只按原格式写",
         false,
     );
@@ -649,6 +701,33 @@ impl Builder {
             key,
             category,
             value: value.into(),
+            // 没有 schema 的项（内置常量 / 未接线）没有文件形态。
+            raw: None,
+            source,
+            default,
+            note,
+            restart,
+        });
+    }
+
+    /// 有设置键的项：显示值 + **文件形态** + 来源。
+    #[allow(clippy::too_many_arguments)]
+    fn add_raw(
+        &mut self,
+        key: &'static str,
+        category: Category,
+        value: impl Into<String>,
+        raw: impl Into<String>,
+        source: Source,
+        default: &'static str,
+        note: &'static str,
+        restart: bool,
+    ) {
+        self.items.push(Item {
+            key,
+            category,
+            value: value.into(),
+            raw: Some(raw.into()),
             source,
             default,
             note,
@@ -681,16 +760,67 @@ impl Builder {
     }
 }
 
-/// 键盘焦点落在哪一半（`Tab` 切换）。
+/// 键盘焦点落在哪个控件（`Tab` 循环）。
 ///
-/// P1 只有两个「控件」：搜索框与列表。`Search` 时字符进查询；`List` 时字符被吞掉
-/// （否则用户按 `Tab` 想「离开输入框」之后打字，会把字符悄悄塞进搜索词）。
+/// 三个控件对应页面上的三块：搜索框、左侧分类列、右侧设置项列表。`Tab` 按
+/// [`Focus::ORDER`] 循环 —— 与 SETTINGS-PLAN §6「`Tab` 在控件间移动」同一条。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Focus {
-    /// 搜索框。
+    /// 搜索框：字符进查询。
     Search,
-    /// 右侧列表。
+    /// 左侧分类列：`↑↓` / `←→` 选分类。
+    Categories,
+    /// 右侧设置项列表：`↑↓` 选行、`←→` 改值、`Backspace` 恢复默认。
     List,
+}
+
+impl Focus {
+    /// 循环顺序（`Tab` 正向、`Shift+Tab` 反向）。
+    pub const ORDER: [Focus; 3] = [Focus::Search, Focus::Categories, Focus::List];
+
+    /// 下一个焦点（`dir > 0` 正向、`dir < 0` 反向）。
+    pub fn cycle(self, dir: i32) -> Focus {
+        let i = Self::ORDER
+            .iter()
+            .position(|f| *f == self)
+            .unwrap_or(0) as i32;
+        let n = Self::ORDER.len() as i32;
+        Self::ORDER[(i + dir).rem_euclid(n) as usize]
+    }
+}
+
+/// 一次**待落盘**的设置修改（`app` 负责校验 → 写盘 → 再更新页面）。
+///
+/// # 为什么 `Page::apply` 只算出它、不直接改值
+///
+/// 写盘可能失败。若先改显示再写盘、失败再改回来，用户会看到值跳了两下；而
+/// 「先算出新值 → 写盘成功 → 才更新页面」只有一种状态变化，且失败时屏幕上是
+/// 原来那个值（与磁盘一致）。这条纪律由 `Store` 的回滚与页面这两半共同保证。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Edit {
+    /// 键名。
+    pub key: &'static str,
+    /// 新值（已按 schema 规范化）。
+    pub value: crate::settings_schema::Value,
+    /// 应用时机（`app` 据此决定要不要立即重排）。
+    pub apply: crate::settings_schema::Apply,
+    /// 这是不是「恢复默认」。
+    ///
+    /// `true` 时 `app` 要把键**从文件里删掉**，而不是写一个与默认值相同的值 ——
+    /// 否则文件里会长期留着一行用户从没选过的设置，以后默认值改了它就把旧默认
+    /// 钉死（见 [`crate::settings::Settings::remove`] 的文档）。
+    pub reset: bool,
+}
+
+/// 一个动作落实之后发生了什么。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// 什么都没变（不用重绘）。
+    None,
+    /// 页面状态变了（焦点 / 选中 / 分类 / 查询）—— 重画镜像即可。
+    Changed,
+    /// 用户要改一个设置：`app` 先写盘，成功后才调 [`Page::commit_edit`]。
+    Edit(Edit),
 }
 
 /// 设置页的一项动作（由 [`key_action`] 产出，`app::run_op` 消费）。
@@ -698,21 +828,25 @@ pub enum Focus {
 pub enum Action {
     /// 关闭页面（`Esc` / 再按一次 `Ctrl+,`）。
     Escape,
-    /// `Tab`：在搜索框与列表之间切换焦点。
-    ToggleFocus,
-    /// `Backspace`：删查询的最后一个字符（只在搜索框有焦点时）。
+    /// `Tab` / `Shift+Tab`：焦点循环（`+1` / `-1`）。
+    Focus(i32),
+    /// `Backspace`：搜索框删查询字符 / 列表恢复默认 / 分类列无操作。
     Backspace,
     /// `↑` / `↓`：移动选中项。
     Move(i32),
     /// `PgUp` / `PgDn`：按一屏移动。
     Page(i32),
-    /// `Home` / `End`：第一项 / 最后一项。
+    /// `Home`：第一项。
     Home,
-    /// `Home` / `End`：第一项 / 最后一项。
+    /// `End`：最后一项。
     End,
-    /// `←` / `→`：切换分类。
+    /// `←` / `→`（分类列有焦点时）：切换分类。
     Category(i32),
-    /// 这个键属于页面，但什么都不做（P1 只读：`Enter` 不落盘）。
+    /// `←` / `→`（列表有焦点时）：改值（`-1` 上一个 / `+1` 下一个）。
+    Adjust(i32),
+    /// `Enter`：列表 = 下一个值；其他焦点 = 把焦点交给列表。
+    Activate,
+    /// 这个键属于页面，但什么都不做。
     Swallow,
 }
 
@@ -720,32 +854,38 @@ pub enum Action {
 ///
 /// 与 `search_panel::key_action` 同一个形状与同一条纪律：页面开着时**其余键一律
 /// 吞掉**（返回 [`Action::Swallow`] 而不是 `None`），否则用户在页面上按 `a`
-/// 会把字符送进正文 —— 那是 P1 最不该有的行为。
+/// 会把字符送进正文。
+///
+/// # 左右键的含义随焦点走
+///
+/// `←/→` 在分类列里切分类、在列表里改值。这不是含糊，而是**控件的语义**：
+/// 左右键在「一行分类」上就是左右移动，在「一个值」上就是减小 / 增大。
+/// 搜索框里没有光标（P2 还没有文本输入），所以左右键在那里被吞掉。
 ///
 /// | 键 | 动作 |
 /// |---|---|
 /// | `Esc` / `Ctrl+,` | 关闭（`Ctrl+,` 是再次切换） |
-/// | `Tab` / `Shift+Tab` | 切换焦点（搜索 / 列表） |
+/// | `Tab` / `Shift+Tab` | 焦点循环（搜索 → 分类 → 列表） |
 /// | `↑` / `↓` | 移动选中项 |
 /// | `PgUp` / `PgDn` | 按一屏移动 |
 /// | `Home` / `End` | 第一项 / 最后一项 |
-/// | `←` / `→` | 切换分类 |
-/// | `Backspace` | 删查询字符（只在搜索框有焦点时生效，见 [`Page::apply`]） |
+/// | `←` / `→` | 分类列：切分类；列表：上一个 / 下一个值；搜索框：吞掉 |
+/// | `Enter` | 列表：下一个值；其他：焦点交给列表 |
+/// | `Backspace` | 搜索框：删一个字符；列表：恢复默认；分类：吞掉 |
 /// | 其余 | 吞掉 |
-pub fn key_action(vk: u16, ctrl: bool, shift: bool, alt: bool) -> Action {
+pub fn key_action(vk: u16, ctrl: bool, shift: bool, alt: bool, focus: Focus) -> Action {
     use windows::Win32::UI::Input::KeyboardAndMouse as K;
     // `Ctrl+,`（`VK_OEM_COMMA`）：**不带** `Ctrl` 时它是普通字符 `,`，会走
     // `WM_CHAR` 的字符通道进搜索词；这里只认带 `Ctrl` 的那一个。
     if ctrl && !alt && vk == K::VK_OEM_COMMA.0 {
         return Action::Escape;
     }
+    let _ = alt;
     if vk == K::VK_ESCAPE.0 {
         return Action::Escape;
     }
     if vk == K::VK_TAB.0 {
-        // `Shift+Tab` 与 `Tab` 同义（P1 只有两个控件，反向切换是同一个动作）。
-        let _ = shift;
-        return Action::ToggleFocus;
+        return Action::Focus(if shift { -1 } else { 1 });
     }
     match vk {
         v if v == K::VK_UP.0 => Action::Move(-1),
@@ -754,9 +894,16 @@ pub fn key_action(vk: u16, ctrl: bool, shift: bool, alt: bool) -> Action {
         v if v == K::VK_NEXT.0 => Action::Page(1),
         v if v == K::VK_HOME.0 => Action::Home,
         v if v == K::VK_END.0 => Action::End,
-        v if v == K::VK_LEFT.0 => Action::Category(-1),
-        v if v == K::VK_RIGHT.0 => Action::Category(1),
+        v if v == K::VK_RETURN.0 => Action::Activate,
         v if v == K::VK_BACK.0 => Action::Backspace,
+        v if v == K::VK_LEFT.0 || v == K::VK_RIGHT.0 => {
+            let dir = if v == K::VK_LEFT.0 { -1 } else { 1 };
+            match focus {
+                Focus::Categories => Action::Category(dir),
+                Focus::List => Action::Adjust(dir),
+                Focus::Search => Action::Swallow,
+            }
+        }
         _ => Action::Swallow,
     }
 }
@@ -896,12 +1043,100 @@ impl Page {
         true
     }
 
-    /// `Tab`：切换焦点。
-    pub fn toggle_focus(&mut self) -> bool {
-        self.focus = match self.focus {
-            Focus::Search => Focus::List,
-            Focus::List => Focus::Search,
+    /// `Tab` / `Shift+Tab`：焦点循环。
+    pub fn cycle_focus(&mut self, dir: i32) -> bool {
+        let next = self.focus.cycle(dir);
+        if next == self.focus {
+            return false;
+        }
+        self.focus = next;
+        true
+    }
+
+    /// 直接把焦点交给某个控件（点击用）。
+    pub fn set_focus(&mut self, focus: Focus) -> bool {
+        if self.focus == focus {
+            return false;
+        }
+        self.focus = focus;
+        true
+    }
+
+    /// 选中的那一项如果**可以改**，返回它的 schema 定义。
+    ///
+    /// 「可以改」的判据只有 [`Item::editable`] 一处（schema 认不认识 +
+    /// 来源是不是环境变量/内置常量/未接线），这里不重复判断。
+    pub fn selected_spec(&self) -> Option<&'static crate::settings_schema::Spec> {
+        let item = self.selected_item()?;
+        if !item.editable() {
+            return None;
+        }
+        crate::settings_schema::spec(item.key)
+    }
+
+    /// 算出「上一个 / 下一个值」（**不落盘、不改显示**）。
+    ///
+    /// 返回 `None` 的三种情形都是「没有变化」：不可改、值本身不是合法 schema 值、
+    /// 或者已经到了端点（整数夹紧后与当前相同）。
+    pub fn adjust_intent(&self, dir: i32) -> Option<Edit> {
+        let spec = self.selected_spec()?;
+        let item = self.selected_item()?;
+        let current = crate::settings_schema::parse(spec, item.raw.as_deref()?).ok()?;
+        let value = if dir >= 0 {
+            crate::settings_schema::next(spec, &current)
+        } else {
+            crate::settings_schema::prev(spec, &current)
         };
+        if value == current {
+            return None;
+        }
+        Some(Edit {
+            key: spec.key,
+            value,
+            apply: spec.apply,
+            reset: false,
+        })
+    }
+
+    /// 算出「恢复默认」的意图（`app` 会把它变成「从设置文件里删掉这一行」）。
+    pub fn reset_intent(&self) -> Option<Edit> {
+        let spec = self.selected_spec()?;
+        let item = self.selected_item()?;
+        let value = crate::settings_schema::parse(spec, spec.default).ok()?;
+        let current = item
+            .raw
+            .as_deref()
+            .and_then(|raw| crate::settings_schema::parse(spec, raw).ok());
+        if current.as_ref() == Some(&value) {
+            return None;
+        }
+        Some(Edit {
+            key: spec.key,
+            value,
+            apply: spec.apply,
+            reset: true,
+        })
+    }
+
+    /// 写盘成功之后：把这一项的值 / 文件形态 / 来源改掉（并重算可见集）。
+    ///
+    /// 来源按「是不是默认值」变成 `默认值` 或 `设置文件` —— 用户改完再看这一行，
+    /// 能看到自己的改动现在**由文件提供**。
+    pub fn commit_edit(&mut self, edit: &Edit) -> bool {
+        let Some(spec) = crate::settings_schema::spec(edit.key) else {
+            return false;
+        };
+        let Some(item) = self.items.iter_mut().find(|i| i.key == edit.key) else {
+            return false;
+        };
+        item.value = display_value(edit.key, &edit.value);
+        item.raw = Some(edit.value.render());
+        item.source = if crate::settings_schema::is_default(spec, &edit.value) {
+            Source::Default
+        } else {
+            Source::File
+        };
+        self.refilter();
         true
     }
 
@@ -990,18 +1225,45 @@ impl Page {
         self.first_row = self.first_row.min(max_first);
     }
 
-    /// 落实一个 [`Action`]（`Escape` 由 `app` 处理，这里不动）。返回「要重画吗」。
-    pub fn apply(&mut self, action: Action, capacity: usize) -> bool {
+    /// 落实一个 [`Action`]（`Escape` 由 `app` 处理，这里不动）。
+    ///
+    /// 返回 [`Outcome::Edit`] 时**页面状态没有变** —— `app` 要先写盘，成功后再调
+    /// [`Page::commit_edit`]。见 [`Edit`] 的文档。
+    pub fn apply(&mut self, action: Action, capacity: usize) -> Outcome {
         match action {
-            Action::Escape => false,
-            Action::ToggleFocus => self.toggle_focus(),
-            Action::Backspace => self.backspace(),
-            Action::Move(delta) => self.move_selection(delta, capacity),
-            Action::Page(delta) => self.page(delta, capacity),
-            Action::Home => self.home(capacity),
-            Action::End => self.end(capacity),
-            Action::Category(delta) => self.switch_category(delta),
-            Action::Swallow => false,
+            Action::Escape => Outcome::None,
+            Action::Focus(dir) => changed(self.cycle_focus(dir)),
+            Action::Backspace => match self.focus {
+                Focus::Search => changed(self.backspace()),
+                Focus::List => self
+                    .reset_intent()
+                    .map(Outcome::Edit)
+                    .unwrap_or(Outcome::None),
+                // 分类列没有「删除」语义：吞掉。
+                Focus::Categories => Outcome::None,
+            },
+            Action::Move(delta) => changed(self.move_selection(delta, capacity)),
+            Action::Page(delta) => changed(self.page(delta, capacity)),
+            Action::Home => changed(self.home(capacity)),
+            Action::End => changed(self.end(capacity)),
+            Action::Category(delta) => changed(self.switch_category(delta)),
+            Action::Adjust(dir) => {
+                if self.focus != Focus::List {
+                    return Outcome::None;
+                }
+                self.adjust_intent(dir)
+                    .map(Outcome::Edit)
+                    .unwrap_or(Outcome::None)
+            }
+            Action::Activate => match self.focus {
+                Focus::List => self
+                    .adjust_intent(1)
+                    .map(Outcome::Edit)
+                    .unwrap_or(Outcome::None),
+                // 搜索框 / 分类列里按 Enter = 把焦点交给列表（下一步就能改值）。
+                _ => changed(self.set_focus(Focus::List)),
+            },
+            Action::Swallow => Outcome::None,
         }
     }
 
@@ -1021,6 +1283,33 @@ impl Page {
             .collect();
         self.selected = self.selected.min(self.len().saturating_sub(1));
         self.first_row = self.first_row.min(self.len().saturating_sub(1));
+    }
+}
+
+/// 布尔结果 → [`Outcome`]。
+fn changed(changed: bool) -> Outcome {
+    if changed {
+        Outcome::Changed
+    } else {
+        Outcome::None
+    }
+}
+
+/// 一个合法值在页面上的**显示形态**（与 `Item::value` 同一条格式）。
+///
+/// 读它的地方只有两处：`collect`（首次快照）与 [`Page::commit_edit`]（改完之后
+/// 重写这一行）—— 两处若各写一套格式，改一次值就会看到同一项换了种写法。
+pub fn display_value(key: &str, value: &crate::settings_schema::Value) -> String {
+    use crate::settings_schema::Value;
+    match (key, value) {
+        ("wrap", Value::Bool(true)) => "开".to_string(),
+        ("wrap", Value::Bool(false)) => "关".to_string(),
+        ("indent.style", Value::Enum("language")) => "按语言".to_string(),
+        ("indent.style", Value::Enum("spaces")) => "空格".to_string(),
+        ("indent.style", Value::Enum("tabs")) => "Tab".to_string(),
+        ("indent.width", Value::Int(n)) => format!("{n} 空格"),
+        ("convert_limit_mb", Value::Int(n)) => format!("{n} MB"),
+        (_, other) => other.render(),
     }
 }
 

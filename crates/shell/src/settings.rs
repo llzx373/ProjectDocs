@@ -52,6 +52,17 @@ impl Settings {
         self.values.insert(key.to_string(), value.into());
     }
 
+    /// 删掉一个键（「恢复默认」= 从文件里去掉它，而不是写一个和默认一样的值）。
+    ///
+    /// # 为什么删而不是写默认值
+    ///
+    /// 写默认值会让文件里**长期留着一行用户从没选过的东西**：以后默认值改了
+    /// （比如转码上限从 1024 变成 2048），这一行就会把旧默认钉死，而用户以为
+    /// 自己在用默认值。删掉之后「没设置」与「默认值」重新是同一件事。
+    pub fn remove(&mut self, key: &str) -> Option<String> {
+        self.values.remove(key)
+    }
+
     /// 写回：已知键排序输出，保留原注释/未知行。
     pub fn render(&self) -> String {
         let mut out = String::new();
@@ -204,13 +215,20 @@ pub struct Resolved<T> {
 
 /// 解析转换上限：环境变量 > 设置文件 > 默认 1024。
 pub fn resolve_convert_limit(env: Option<&str>, file: Option<&str>) -> Resolved<u64> {
+    let parsed = file.map(Settings::parse);
+    resolve_convert_limit_in(env, parsed.as_ref())
+}
+
+/// 同 [`resolve_convert_limit`]，但底稿是**已经解析好**的设置。
+///
+/// 设置页的写通道手里就是一份 [`Settings`]（它要保住未知键与注释），不必把它
+/// 再渲染回文本、再解析一次 —— 那条往返里任何一个格式化偏差都会让「页面上显示的
+/// 上限」与「保存时用的上限」不是同一件事。
+pub fn resolve_convert_limit_in(env: Option<&str>, file: Option<&Settings>) -> Resolved<u64> {
     if let Some(v) = env.and_then(|v| v.parse().ok()).filter(|v| *v > 0) {
         return Resolved { value: v, origin: Origin::Env };
     }
-    if let Some(v) = file
-        .map(Settings::parse)
-        .and_then(|s| s.get_u64("convert_limit_mb"))
-    {
+    if let Some(v) = file.and_then(|s| s.get_u64("convert_limit_mb")) {
         return Resolved { value: v, origin: Origin::File };
     }
     Resolved { value: 1024, origin: Origin::Default }
