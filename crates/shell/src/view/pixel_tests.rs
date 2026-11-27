@@ -669,6 +669,17 @@ fn every_theme_paints_its_own_body_and_status_background() {
 }
 
 #[test]
+fn convert_progress_overlay_paints() {
+    // **E16**：转码进度框覆盖在正文中央。
+    let theme = Theme::ALL[0];
+    let rows = vec![row("x")];
+    let mut frame = blank(&theme, &[], &rows);
+    frame.convert = Some((50, false));
+    let (canvas, _stats) = render(&frame, 800, 600);
+    assert_ne!(canvas.at(400, 300), rgb(theme.ui.bg));
+}
+
+#[test]
 fn status_bar_segments_have_measured_x_ranges() {
     // **E16**：状态栏按 `" · "` 切段，段的 x 范围来自真实字体测量。
     let theme = Theme::ALL[0];
