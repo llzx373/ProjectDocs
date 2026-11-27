@@ -6,6 +6,17 @@
 
 ## [未发布]
 
+> ### 新增（拖选到正文边缘自动滚动）
+>
+> 拖选时光标移出正文上下边缘不会滚动，选区停在当前屏。
+>
+> **改动**：`WM_MOUSEMOVE`（左键按着）在正文顶/底 8 px 带内先投
+> `Scroll(Lines(±1))` 再投 `ClickAt`；邮箱顺序保证先滚动、再在新视口里扩选。
+>
+> **验证**：新增 `drag_autoscroll_triggers_near_edges`（顶/底触发、中间不触发、
+> 出窗口继续按方向滚）；`cargo test -p projectdocs-shell`
+> **964 passed / 0 failed**。
+
 > ### 新增（Shift+单击扩选）
 >
 > 鼠标点击消息只带 Alt/Ctrl，Shift+单击被当成普通单击：原选区被清掉，光标

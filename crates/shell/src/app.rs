@@ -7972,6 +7972,17 @@ unsafe extern "system" fn wnd_proc(
                 } as u16
                     & 0x8000)
                     != 0;
+                // **D08**：拖到正文上下边缘之外时先滚一行，再让 ClickAt 在新视口里
+                // 扩选。邮箱顺序保证 apply_scroll 先于 apply_click。
+                let (_, client_h) = client_size(hwnd);
+                let body_top = chrome_top();
+                let body_bottom = (client_h
+                    - view::scaled_status_bar_height(projectdocs_platform::dpi_scale(hwnd)))
+                .max(body_top);
+                let delta = drag_autoscroll_lines(y, body_top, body_bottom, 8);
+                if delta != 0 {
+                    post_request(ScrollOp::Scroll(crate::scroll::ScrollRequest::Lines(delta)));
+                }
                 post_request(ScrollOp::ClickAt {
                     x,
                     y,
@@ -14711,6 +14722,19 @@ fn wheel_request(wparam: WPARAM) -> Option<crate::scroll::ScrollRequest> {
     (lines != 0).then_some(crate::scroll::ScrollRequest::Lines(lines))
 }
 
+/// **D08**：拖选自动滚动的方向（-1 上、1 下、0 不滚）。
+///
+/// `edge` 是触发带：指针进入正文顶/底这么近就滚一行；真正出窗口也按同方向。
+fn drag_autoscroll_lines(y: i32, body_top: i32, body_bottom: i32, edge: i32) -> i32 {
+    if y < body_top + edge {
+        -1
+    } else if y >= body_bottom - edge {
+        1
+    } else {
+        0
+    }
+}
+
 /// `WM_VSCROLL` 的 `LOWORD(wparam)` 翻译成滚动语义。
 fn vscroll_request(wparam: WPARAM) -> Option<crate::scroll::ScrollRequest> {
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -16933,6 +16957,15 @@ mod tests {
         let after = run.documents.active().and_then(|b| b.editing.as_ref()).map(|e| e.editor.offset()).unwrap();
         assert_eq!(before, after, "点搜索条不能移动正文光标");
         drop(gate);
+    }
+
+    #[test]
+    fn drag_autoscroll_triggers_near_edges() {
+        // **D08**：正文顶/底 8 px 带内触发滚动，中间不触发。
+        assert_eq!(drag_autoscroll_lines(84, 84, 572, 8), -1);
+        assert_eq!(drag_autoscroll_lines(300, 84, 572, 8), 0);
+        assert_eq!(drag_autoscroll_lines(570, 84, 572, 8), 1);
+        assert_eq!(drag_autoscroll_lines(999, 84, 572, 8), 1);
     }
 
     #[test]
