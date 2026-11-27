@@ -6,6 +6,28 @@
 
 ## [未发布]
 
+> ### 新增（设置页 P2：状态栏开关，重启生效）
+>
+> `show_status_bar`（默认开）从「未接线」变成可改的第 9 个键。
+>
+> **取舍**：状态栏高度参与大量布局缓存（`page_rows`、四个侧栏容量、状态栏各段
+> 命中矩形、顶部通道、鼠标命中换算）。运行期把它改成 0 需要重算这些缓存并处理
+> 「页面底部多出 34 px」的所有分支，P2 先做成**诚实的重启项**：schema 写
+> `Apply::Restart`、页面显示「需重启」、`settings.txt` 立即落盘，下次启动生效。
+>
+> **改动**：
+> 1. `view::status_bar_height(scale, show)` 是纯函数（关掉 = 0）；`draw_frame`
+>    用它算状态栏高度，`Frame::show_status_bar` 决定画不画 —— 两帧像素对比
+>    （关掉时窗口底部是正文底、`status_bar_height == 0`）钉住这条。
+> 2. 启动时 `run_window` 从 `settings.txt` 读一次并 `view::set_show_status_bar`；
+>    之后所有 `scaled_status_bar_height` 调用点自动一致（正文高度、侧栏容量、
+>    状态栏命中、设置页几何都从这一个函数来）。
+> 3. 设置页该项可编辑（`←→` 改、`Backspace` 恢复默认），应用时机显示「需重启」。
+>
+> **验证**：`cargo test -p projectdocs-shell`（1091 passed / 1 ignored）——
+> 像素测试两帧对比 + 纯函数两种取值 + app 级「改设置 → 落盘 false → 本次运行
+> 布局不动（重启项）→ 页面显示关」。`cargo test -p projectdocs-conformance` 10 passed。
+>
 > ### 新增（设置页 P2：行号槽开关）
 >
 > `show_line_numbers`（默认开）从「内置常量」变成可改、立即生效的第 8 个键。

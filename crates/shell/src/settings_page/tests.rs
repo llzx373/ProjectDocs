@@ -538,6 +538,20 @@ fn runtime_prefs_are_editable_ints_with_live_apply() {
     assert_eq!(edit.apply, Apply::Live);
     assert!(page.commit_edit(&edit));
     assert_eq!(page.selected_item().unwrap().value, "531 ms");
+
+    // 状态栏开关是**重启项**：同一套编辑意图、不同的应用时机。
+    let mut page = fresh_page();
+    focus_item(&mut page, "show_status_bar");
+    assert_eq!(page.selected_item().unwrap().key, "show_status_bar");
+    let edit = edit_of(page.apply(Action::Adjust(1), 10));
+    assert_eq!(edit.value, Value::Bool(false));
+    assert_eq!(
+        edit.apply,
+        Apply::Restart,
+        "状态栏要重算大量布局，P2 先做成诚实的重启项"
+    );
+    assert!(page.commit_edit(&edit));
+    assert_eq!(page.selected_item().unwrap().value, "关");
 }
 
 #[test]
@@ -612,7 +626,7 @@ fn only_schema_backed_items_are_editable() {
     assert!(builtin.blocked_reason().unwrap().contains("内置"));
     let planned = page.items().iter().find(|i| i.key == "minimap").unwrap();
     assert!(planned.blocked_reason().unwrap().contains("未接线"));
-    // 八个已接线的键都可改（默认来源）。
+    // 九个已接线的键都可改（默认来源）。
     for key in [
         "theme",
         "wrap",
@@ -624,6 +638,8 @@ fn only_schema_backed_items_are_editable() {
         "caret_blink_ms",
         // **P2 第三轮**：行号槽开关。
         "show_line_numbers",
+        // **P2 第四轮**：状态栏开关（重启生效）。
+        "show_status_bar",
     ] {
         let item = page.items().iter().find(|i| i.key == key).unwrap();
         assert!(item.editable(), "{key} 应该可改（来源 {:?}）", item.source);

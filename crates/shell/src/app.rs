@@ -6816,6 +6816,9 @@ pub fn run_window(
     // 见 `settings::load` 的上限），不扫目录、不碰最近文件。
     let prefs = startup_prefs();
     let _ = RUNTIME_PREFS.set(prefs);
+    // **P2**：状态栏显隐是重启项（`Apply::Restart`）—— 在首帧前装一次，
+    // 之后所有 `scaled_status_bar_height` 的调用点自然一致。
+    view::set_show_status_bar(prefs.show_status_bar);
     let run = WindowRun {
         hwnd,
         documents: crate::documents::Documents::single(buffer),
@@ -15896,6 +15899,7 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
         rows: &rows,
         top_line,
         show_line_numbers,
+        show_status_bar: view::show_status_bar(),
         scroll_total: total_lines,
         x_offset: x_offset,
         scroll_columns: scroll_columns,
@@ -16226,6 +16230,7 @@ struct RuntimePrefs {
     wheel_lines: i32,
     caret_blink_ms: u32,
     show_line_numbers: bool,
+    show_status_bar: bool,
 }
 
 impl Default for RuntimePrefs {
@@ -16234,6 +16239,7 @@ impl Default for RuntimePrefs {
             wheel_lines: DEFAULT_WHEEL_LINES,
             caret_blink_ms: CARET_BLINK_MS,
             show_line_numbers: true,
+            show_status_bar: true,
         }
     }
 }
@@ -16270,6 +16276,7 @@ fn startup_prefs() -> RuntimePrefs {
         )
         .max(1) as u32,
         show_line_numbers: crate::settings_schema::bool_or(&settings, "show_line_numbers", true),
+        show_status_bar: crate::settings_schema::bool_or(&settings, "show_status_bar", true),
     }
 }
 
@@ -20477,6 +20484,45 @@ mod tests {
         assert!(std::fs::read_to_string(&path)
             .unwrap()
             .contains("show_line_numbers=true"));
+        drop(gate);
+    }
+
+    #[test]
+    fn settings_edit_status_bar_persists_and_is_marked_restart() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "settings-edit-statusbar",
+            ".txt",
+            b"aa\n",
+        );
+        let mut run = run_with_one_document(&file);
+        let dir = projectdocs_testutil::TempDir::new("shell/app", "settings-edit-statusbar");
+        let path = dir.path().join("settings.txt");
+        let hwnd = open_settings_at(&mut run, path.clone());
+        settings_query(&mut run, hwnd, "show_status_bar");
+        assert_eq!(
+            run.settings.as_ref().unwrap().selected_item().unwrap().key,
+            "show_status_bar"
+        );
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Activate));
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Adjust(1)));
+        // 盘上落 false；这一行标「需重启」，本次运行的布局**不动**。
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("show_status_bar=false"));
+        let page = run.settings.as_ref().unwrap();
+        let item = page.selected_item().unwrap();
+        assert_eq!(item.value, "关");
+        assert_eq!(item.source, crate::settings_page::Source::File);
+        assert_eq!(
+            page.selected_spec().unwrap().apply,
+            crate::settings_schema::Apply::Restart
+        );
+        assert!(
+            crate::view::show_status_bar(),
+            "重启项：本次运行里的状态栏仍然在"
+        );
         drop(gate);
     }
 

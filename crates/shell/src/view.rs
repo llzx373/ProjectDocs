@@ -347,6 +347,10 @@ pub struct Frame<'a> {
     /// 槽的宽度与正文左缘必须**一起**变，否则「点到的列」与「看到的列」会差一整段
     /// 行号槽（这正是 `body_metrics` 那段注释警告的错位）。
     pub show_line_numbers: bool,
+    /// **P2**：是否画状态栏（设置项 `show_status_bar`，重启生效）。
+    ///
+    /// 关掉时 `status_h` 为 0：状态栏那一行不画，正文区一直到客户区下缘。
+    pub show_status_bar: bool,
     /// 打开失败时的提示：画在正文区，替代文本内容。
     pub message: Option<&'a [u16]>,
     /// **E16**：保存转码的前台进度 `(百分比, 是否暂停)`。
@@ -2448,10 +2452,44 @@ pub fn scaled_text_top_pad(scale: f32) -> i32 {
     scale_px(TEXT_TOP_PAD, scale)
 }
 
-/// 当前 DPI 下的状态栏高度（物理像素）。
+/// 状态栏是否显示（设置项 `show_status_bar`）。
+///
+/// # 为什么现在是**重启生效**
+///
+/// 状态栏高度参与大量布局缓存：`page_rows`、四个侧栏的容量、状态栏各段命中矩形、
+/// 顶部通道、鼠标命中换算…… 运行期把它改成 0 要重算这些缓存并处理「页面底部多出
+/// 34 px」的所有分支。P2 先把它接成**诚实的重启项**（schema 写 `Apply::Restart`，
+/// 页面显示「需重启」），而不是一个改了没反应的开关。
+static SHOW_STATUS_BAR: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+/// 启动时装一次（`run_window` 从 `settings.txt` 读）。
+pub fn set_show_status_bar(on: bool) {
+    SHOW_STATUS_BAR.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 当前是否显示状态栏。
+pub fn show_status_bar() -> bool {
+    SHOW_STATUS_BAR.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// 状态栏高度：`show == false` 时为 0。
+///
+/// 纯函数：绘制侧的 `Frame::show_status_bar` 与「重排后应该多高」的计算都走它，
+/// 单测可以直接断言两种取值，不碰进程级开关。
+#[inline]
+pub fn status_bar_height(scale: f32, show: bool) -> i32 {
+    if show {
+        scale_px(STATUS_BAR_HEIGHT, scale).max(1)
+    } else {
+        0
+    }
+}
+
+/// 当前 DPI 下的状态栏高度（物理像素；设置里关掉时为 0）。
 #[inline]
 pub fn scaled_status_bar_height(scale: f32) -> i32 {
-    scale_px(STATUS_BAR_HEIGHT, scale).max(1)
+    status_bar_height(scale, show_status_bar())
 }
 
 /// **批次 2.2**：当前 DPI 下顶部通道（输入条 / 快速打开浮层的输入行）的高度。
@@ -2704,7 +2742,7 @@ pub fn draw_frame(
     }
     let w = width.max(1);
     let h = height.max(1);
-    let status_h = scale_px(STATUS_BAR_HEIGHT, scale).min(h);
+    let status_h = status_bar_height(scale, frame.show_status_bar).min(h);
     let body_h = h - status_h;
     let top_pad = scale_px(TEXT_TOP_PAD, scale);
     // **帧开始时取一次**（见本函数文档的「主题在帧开始时取一次」）。

@@ -130,6 +130,7 @@ pub(super) fn blank<'a>(theme: &'a Theme, status: &'a [u16], rows: &'a [Rendered
         visible_columns: 0,
         top_line: 0,
         show_line_numbers: true,
+        show_status_bar: true,
         message: None,
         search_buttons: &[],
         convert: None,
@@ -934,6 +935,50 @@ fn hidden_line_numbers_zero_the_hit_testing_gutter_too() {
     assert!(char_w > 0 && row_h > 0 && gutter > 0);
     let (_, _, hidden) = super::body_metrics(1.0, 0, 10, false);
     assert_eq!(hidden, 0, "命中侧的槽宽也必须是 0，否则点击会偏一整段槽");
+}
+
+// ── P2：状态栏开关 ───────────────────────────────────────────────────────
+
+/// 关掉状态栏：高度 0、正文占满整个客户区、最底下一行是正文底。
+///
+/// # 它怎么才会红
+///
+/// 只在绘制里跳过状态栏、`draw_frame` 的 `status_h` 仍按常量扣 → 最后一帧的
+/// 底部会被涂成 `status_bg`（或者正文少一行），这正是「隐藏了但布局没变」的样子。
+#[test]
+fn hiding_the_status_bar_gives_the_body_the_whole_window() {
+    let theme = Theme::ALL[0];
+    let status = to_wide("README.md — 1,024 字节");
+    let rows = vec![row("abc")];
+    let mut frame = blank(&theme, &status, &rows);
+    frame.show_status_bar = false;
+    let (canvas, stats) = render(&frame, 640, 240);
+    assert_eq!(stats.status_bar_height, 0, "关掉后状态栏高度必须是 0");
+    assert_eq!(
+        canvas.at(200, 210),
+        rgb(theme.ui.bg),
+        "最底下一行必须是正文底（不能留一条空的 status_bg）：实际 0x{:06X} 期望 0x{:06X}",
+        canvas.at(200, 210),
+        rgb(theme.ui.bg)
+    );
+
+    frame.show_status_bar = true;
+    let (canvas, stats) = render(&frame, 640, 240);
+    assert!(stats.status_bar_height > 0, "显示时高度必须为正");
+    assert_eq!(
+        canvas.at(200, 210),
+        rgb(theme.ui.status_bg),
+        "显示时最底下一行是状态栏底"
+    );
+}
+
+/// 纯函数：两种取值都在这里钉住（绘制与布局都走它）。
+#[test]
+fn status_bar_height_has_a_zero_case() {
+    assert_eq!(super::status_bar_height(1.0, true), 34);
+    assert_eq!(super::status_bar_height(1.0, false), 0);
+    assert_eq!(super::status_bar_height(2.0, true), 68);
+    assert_eq!(super::status_bar_height(2.0, false), 0);
 }
 
 // ── P1：设置页（只读） ───────────────────────────────────────────────────

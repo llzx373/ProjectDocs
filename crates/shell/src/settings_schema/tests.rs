@@ -222,6 +222,7 @@ fn apply_labels_are_stable() {
             "mouse_wheel_lines" | "caret_blink_ms" | "show_line_numbers" => {
                 assert_eq!(spec.apply, Apply::Live, "{}", spec.key)
             }
+            "show_status_bar" => assert_eq!(spec.apply, Apply::Restart),
             other => panic!("schema 里多了一个没有应用时机的键：{other}"),
         }
     }

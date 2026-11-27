@@ -297,6 +297,7 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
     let (wheel_lines, wheel_lines_source) =
         pref_int(file, "mouse_wheel_lines", crate::app::DEFAULT_WHEEL_LINES);
     let (line_numbers, line_numbers_source) = pref_bool(file, "show_line_numbers", true);
+    let (status_bar, status_bar_source) = pref_bool(file, "show_status_bar", true);
 
     // ── 1. 外观 ──────────────────────────────────────────────────────────
     // 主题：环境变量给的**启动值**与屏幕上的**当前值**可能是两个（`F6` 改过）。
@@ -350,12 +351,15 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
         "自动",
         "界面缩放；进程是 per-monitor-v2，切换显示器会跟着变",
     );
-    b.planned(
+    b.add_raw(
         "show_status_bar",
         Category::Appearance,
-        "始终显示（未接线）",
+        if status_bar { "开" } else { "关" },
+        if status_bar { "true" } else { "false" },
+        status_bar_source,
         "true",
-        "状态栏开关；当前没有关闭入口",
+        "状态栏显隐；**重启生效**（它参与大量布局缓存，故在首帧前装）",
+        true,
     );
     b.add_raw(
         "show_line_numbers",
@@ -1360,6 +1364,8 @@ pub fn display_value(key: &str, value: &crate::settings_schema::Value) -> String
         ("wrap", Value::Bool(false)) => "关".to_string(),
         ("show_line_numbers", Value::Bool(true)) => "开".to_string(),
         ("show_line_numbers", Value::Bool(false)) => "关".to_string(),
+        ("show_status_bar", Value::Bool(true)) => "开".to_string(),
+        ("show_status_bar", Value::Bool(false)) => "关".to_string(),
         ("indent.style", Value::Enum("language")) => "按语言".to_string(),
         ("indent.style", Value::Enum("spaces")) => "空格".to_string(),
         ("indent.style", Value::Enum("tabs")) => "Tab".to_string(),
