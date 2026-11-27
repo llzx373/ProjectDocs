@@ -6,6 +6,18 @@
 
 ## [未发布]
 
+> ### 修复（另存为不应用所选保存格式）
+>
+> `Ctrl+Shift+S` 成功后走 `settle_save_as`，但没有像 `Ctrl+S` 那样调用
+> `save_converted`；用户选了 UTF-16 后另存为，目标仍是源编码。
+>
+> **改动**：`poll_save` 的另存为成功分支在 `settle_save_as` 之后、且
+> `edited_during == false` 时，按 `Buffer::save_format` 再跑一次
+> `save_converted`（与 Ctrl+S 同一条转码路径）。
+>
+> **验证**：新增 `save_as_applies_selected_format`（另存为后目标是 UTF-16 LE
+> 且带 BOM）；`cargo test -p projectdocs-shell` **1001 passed / 0 failed**。
+
 > ### 新增（状态栏菜单：保存格式与语言覆盖）
 >
 > E16 剩余部分：状态栏编码 / EOL / 语言段可点，保存时可转码 / 转换行尾。

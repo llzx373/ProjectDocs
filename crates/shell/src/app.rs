@@ -13170,6 +13170,17 @@ pub fn poll_save(hwnd: HWND, run: &mut WindowRun) -> bool {
                 } else {
                     settle_save_as(run, target);
                     set_save_status(Some(format!("已另存为 {}", target.display())));
+                    // **E16**：另存为也要应用用户选的保存格式（与 Ctrl+S 同一条
+                    // 转码路径）。期间有新编辑时不转 —— 那会把未保存的新改动
+                    // 也写成「已保存」。
+                    let fmt = run
+                        .documents
+                        .active()
+                        .map(|b| b.save_format)
+                        .unwrap_or_default();
+                    if !fmt.is_plain() {
+                        let _ = save_converted(hwnd, run, fmt);
+                    }
                 }
                 // **阶段六批次 4**：另存为之后路径条跟着换成新路径。
                 note_toolbar_path(hwnd, target);
@@ -16817,6 +16828,57 @@ mod tests {
                 "保存后标签脏点必须清掉"
             );
         });
+        drop(gate);
+    }
+
+    #[test]
+    fn save_as_applies_selected_format() {
+        // **E16**：另存为后也走同一条转码路径。
+        let gate = with_cell_test();
+        let src = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "as-format-src",
+            ".txt",
+            b"a\nb\n",
+        );
+        let dst = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "as-format-dst",
+            ".txt",
+            b"old\n",
+        );
+        let mut run = run_with_one_document(&src);
+        run.documents.active_mut().unwrap().save_format =
+            crate::save_format::SaveFormat {
+                encoding: Some(projectdocs_text::Encoding::Utf16Le),
+                eol: Some(projectdocs_text::eol::Basic::Crlf),
+            };
+        let hwnd = HWND(std::ptr::null_mut());
+        {
+            let buf = run.documents.active_mut().unwrap();
+            let doc = buf.doc_mut().unwrap();
+            let job = crate::save_worker::SaveJob::spawn_to(
+                doc,
+                dst.path().to_path_buf(),
+                projectdocs_core::SaveOptions::new(),
+            )
+            .unwrap();
+            buf.save_job = Some(job);
+        }
+        for _ in 0..2000 {
+            if run
+                .documents
+                .active()
+                .and_then(|b| b.save_job.as_ref())
+                .is_none_or(|j| j.is_done())
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(poll_save(hwnd, &mut run));
+        let bytes = std::fs::read(dst.path()).unwrap();
+        assert_eq!(&bytes[..2], &[0xFF, 0xFE], "另存为后必须是 UTF-16 LE");
         drop(gate);
     }
 
