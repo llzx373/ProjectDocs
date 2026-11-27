@@ -938,6 +938,18 @@ fn tree_and_outline_data_settings_are_editable_and_live() {
 }
 
 #[test]
+fn sidebar_show_hidden_is_editable_and_live() {
+    let mut page = fresh_page();
+    focus_item(&mut page, "sidebar.show_hidden");
+    assert_eq!(page.selected_item().unwrap().value, "关");
+    let edit = edit_of(page.apply(Action::Adjust(1), 10));
+    assert_eq!(edit.value, Value::Bool(true));
+    assert_eq!(edit.apply, Apply::Live);
+    assert!(page.commit_edit(&edit));
+    assert_eq!(page.selected_item().unwrap().value, "开");
+}
+
+#[test]
 fn env_sourced_items_refuse_edits_and_explain_why() {
     let env = Env::from_pairs(&[("PDC_THEME", "monokai")]);
     let live = Live {
@@ -1076,6 +1088,7 @@ fn only_schema_backed_items_are_editable() {
         // **P4**：文件树 / 大纲数据项（立即生效）。
         "tree.respect_gitignore",
         "outline.max_bytes",
+        "sidebar.show_hidden",
     ] {
         let item = page.items().iter().find(|i| i.key == key).unwrap();
         assert!(item.editable(), "{key} 应该可改（来源 {:?}）", item.source);

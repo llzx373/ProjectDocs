@@ -85,7 +85,7 @@
 //! 假承诺 —— 那需要一次 `read_dir` 才知道，而那正是本批次不许做的事。
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 
 // ══════════════════════════════════════════════════════════════════════
 // 1. IO：唯一的出口（可替换，因而可测「零读取」）
@@ -736,6 +736,9 @@ fn read_layer(fs: &impl DirReader, dir: &Path) -> Result<Vec<Entry>, String> {
     let raw = fs.read_dir(dir).map_err(|e| e.to_string())?;
     let mut out: Vec<Entry> = raw
         .into_iter()
+        // **P4**：默认不显示隐藏项（点开头的名字）。开关是进程级的，改设置后
+        // 下一次读目录就生效；`app` 的 live arm 会把已建好的树丢掉以便立即重读。
+        .filter(|(name, _)| show_hidden() || !name.starts_with('.'))
         .map(|(name, is_dir)| {
             // 路径由父目录 + 名字拼出来 —— **不**用 `entry.path()`，
             // 因为 `DirReader` 的契约里只有名字（测试替身没有 `DirEntry`）。
@@ -758,6 +761,19 @@ fn read_layer(fs: &impl DirReader, dir: &Path) -> Result<Vec<Entry>, String> {
 /// `view::draw_tree_panel`）。再窄就会让 `▸ documents.rs` 之外什么都看不见，
 /// 那种树没有导航价值。
 pub const PANEL_WIDTH: i32 = 240;
+
+/// **P4**：设置项 `sidebar.show_hidden` 的当前值（启动装一次；改设置立即生效）。
+static SHOW_HIDDEN: AtomicBool = AtomicBool::new(false);
+
+/// 侧栏是否显示隐藏文件（点开头的名字）；缺省不显示。
+pub fn show_hidden() -> bool {
+    SHOW_HIDDEN.load(Ordering::Relaxed)
+}
+
+/// 装「侧栏显示隐藏文件」开关。
+pub fn set_show_hidden(on: bool) {
+    SHOW_HIDDEN.store(on, Ordering::Relaxed);
+}
 
 /// 侧边栏的最小宽度（再窄就拖不动了，也点不准）。
 pub const MIN_PANEL_WIDTH: i32 = 120;
@@ -1763,3 +1779,6 @@ mod tests {
         assert!(got.is_err(), "不存在的目录必须返回 Err");
     }
 }
+
+#[cfg(test)]
+mod hidden_tests;

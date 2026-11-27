@@ -412,6 +412,13 @@ pub static SPECS: &[Spec] = &[
         default: "1",
         apply: Apply::Live,
     },
+    // **P4**：侧栏是否显示隐藏文件 —— 立即生效（下一次读目录时过滤）。
+    Spec {
+        key: "sidebar.show_hidden",
+        kind: Kind::Bool,
+        default: "false",
+        apply: Apply::Live,
+    },
 ];
 
 /// 按键名找定义。

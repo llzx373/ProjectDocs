@@ -351,6 +351,7 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
         pref_bool(file, "tree.respect_gitignore", true);
     let (outline_max_bytes_mb, outline_max_bytes_mb_source) =
         pref_int(file, "outline.max_bytes", 1);
+    let (show_hidden, show_hidden_source) = pref_bool(file, "sidebar.show_hidden", false);
     let (tree_refresh_on_activate, tree_refresh_on_activate_source) =
         pref_bool(file, "tree.refresh_on_activate", true);
     let (search_case, search_case_source) = pref_bool(file, "search.default_case_sensitive", false);
@@ -867,6 +868,16 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
         sidebar_width_source,
         "240",
         "侧栏宽度（120–600）；窄窗口仍按客户区一半夹住；立即生效",
+        false,
+    );
+    b.add_raw(
+        "sidebar.show_hidden",
+        Category::Panels,
+        if show_hidden { "开" } else { "关" },
+        if show_hidden { "true" } else { "false" },
+        show_hidden_source,
+        "false",
+        "文件树显示隐藏文件（点开头的名字）；关掉后它们不出现；立即生效",
         false,
     );
     b.add_raw(
@@ -1693,6 +1704,8 @@ pub fn display_value(key: &str, value: &crate::settings_schema::Value) -> String
         ("tree.respect_gitignore", Value::Bool(true)) => "开".to_string(),
         ("tree.respect_gitignore", Value::Bool(false)) => "关".to_string(),
         ("outline.max_bytes", Value::Int(n)) => format!("{n} MiB"),
+        ("sidebar.show_hidden", Value::Bool(true)) => "开".to_string(),
+        ("sidebar.show_hidden", Value::Bool(false)) => "关".to_string(),
         ("tree.refresh_on_activate", Value::Bool(true)) => "开".to_string(),
         ("tree.refresh_on_activate", Value::Bool(false)) => "关".to_string(),
         ("search.default_case_sensitive", Value::Bool(true)) => "开".to_string(),

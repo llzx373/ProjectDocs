@@ -261,6 +261,7 @@ fn apply_labels_are_stable() {
             "tree.respect_gitignore" | "outline.max_bytes" => {
                 assert_eq!(spec.apply, Apply::Live, "{}", spec.key)
             }
+            "sidebar.show_hidden" => assert_eq!(spec.apply, Apply::Live, "{}", spec.key),
             other => panic!("schema 里多了一个没有应用时机的键：{other}"),
         }
     }

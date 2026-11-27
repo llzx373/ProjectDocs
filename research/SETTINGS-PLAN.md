@@ -1,6 +1,6 @@
 # 设置页面规划（草案）
 
-> 状态：**P1–P3 已实现；P4 进行中**；P5–P6 仍是计划。
+> 状态：**P1–P4 已实现**；P5–P6 仍是计划。
 >
 > P2 交付：`settings.txt` 的**原子写回**（`settings_store`，失败回滚）、设置项的
 > **类型 schema**（`settings_schema`：开关 / 整数区间 / 枚举 / 文本，含范围校验与
@@ -237,8 +237,8 @@
    （启动恢复上次的标签；**光标位置暂不恢复**）、`search.context_lines`
    （结果列表上下各几行上下文）、`search.project_max_files` /
    `search.project_max_bytes`（链式查询预算）、`tree.respect_gitignore`
-   （遍历遵守 `.gitignore`）与 `outline.max_bytes`（大纲解析上限）已接入；
-   只剩 `sidebar.show_hidden`（文件树是否显示隐藏文件）仍是内置常量。
+   （遍历遵守 `.gitignore`）、`outline.max_bytes`（大纲解析上限）与
+   `sidebar.show_hidden`（文件树显示隐藏文件）已接入 —— **P4 全部交付**。
 5. **P5 键位自定义**（含冲突检测）。
 6. **P6 设置文件迁移、未知键保留、导入/导出**。
 
