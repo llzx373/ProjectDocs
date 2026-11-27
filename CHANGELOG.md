@@ -6,6 +6,17 @@
 
 ## [未发布]
 
+> ### 回归护栏（结果列表内容不变时不再刷新）
+>
+> 审查担心 `poll_results` 每处理一条消息都重排/读盘。现有实现已经比较
+> `rows.len()` 与 `List::state`，没变就直接返回；此前没有测试钉住这个行为。
+>
+> **改动**：无行为改动；新增回归断言，防止以后把「每次轮询都 refresh」加回来。
+>
+> **验证**：新增 `results_poll_does_not_refresh_when_unchanged`
+> （第一次建立镜像返回 true，第二次返回 false）；`cargo test -p
+> projectdocs-shell` **991 passed / 0 failed**。
+
 > ### 修复（项目搜索按磁盘旧字节取查询词）
 >
 > `selected_text_one_line` 用选区偏移直接 `read_span_from_disk`。文档改过但没保存

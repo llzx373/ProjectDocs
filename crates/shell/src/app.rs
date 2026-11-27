@@ -16413,6 +16413,28 @@ mod tests {
     }
 
     #[test]
+    fn results_poll_does_not_refresh_when_unchanged() {
+        // **E22**：结果集没变时 poll_results 不再重排/重绘。
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "results-poll",
+            ".txt",
+            b"x\n",
+        );
+        let mut run = run_with_one_document(&file);
+        let root = quick_root_for(&run);
+        run.results = Some(ResultsState::new(root, "needle"));
+        let hwnd = HWND(std::ptr::null_mut());
+        assert!(poll_results(hwnd, &mut run), "第一次要建立绘制镜像");
+        assert!(
+            !poll_results(hwnd, &mut run),
+            "内容没变时不许再刷新"
+        );
+        drop(gate);
+    }
+
+    #[test]
     fn project_search_query_comes_from_document_memory() {
         // **E21**：脏文档里刚改过的选区必须按内存内容搜，不能按偏移读磁盘旧字节。
         let gate = with_cell_test();
