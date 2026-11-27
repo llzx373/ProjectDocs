@@ -6,6 +6,15 @@
 
 ## [未发布]
 
+> ### 新增（文件树选中态）
+>
+> 文件树点击后没有可见的选中行，用户不知道当前看着哪一项。
+>
+> **改动**：`TreePanel::selected` + `AppState::tree_selected`；`tree_click` 记下
+> 点击行，绘制时用 `current_bg` 填选中行。
+>
+> **验证**：`cargo test -p projectdocs-shell` **1003 passed / 0 failed**。
+
 > ### 新增（转换上限可在设置文件里调整）
 >
 > 上限此前只能靠 `PDC_CONVERT_LIMIT_MB`。现在也读

@@ -1034,6 +1034,8 @@ struct AppState {
     /// 拉高、还没有任何一帧画出来时，「将要排的」与「屏幕上显示的」不同，
     /// 而点击恰恰可能发生在那一刻。
     tree_last_layout: crate::filetree::TreeLayout,
+    /// **E18**：文件树选中的行。
+    tree_selected: Option<usize>,
     /// **批次 2.2**：快速打开的输入条文字 + 候选行的文字（`None` = 不画）。
     ///
     /// # 它是 `WindowRun::quick` 的**绘制镜像**
@@ -1352,6 +1354,7 @@ impl AppState {
             // **批次 2.1**：启动时没有侧边栏（与 `WindowRun::tree: None` 同一件事）。
             tree: None,
             tree_last_layout: crate::filetree::TreeLayout::default(),
+            tree_selected: None,
             // **批次 2.2**：启动时没有浮层（与 `WindowRun::quick: None` 同一件事）。
             quick: None,
             palette_open: false,
@@ -14452,6 +14455,7 @@ fn refresh_tree(run: &mut WindowRun) {
                 depths,
                 is_dir,
                 expanded,
+                selected: s.tree_selected,
                 errors,
             });
         }
@@ -14471,6 +14475,12 @@ fn tree_click(hwnd: HWND, run: &mut WindowRun, row: usize) {
     if !run.sidebar_open {
         return;
     }
+    // **E18**：单击留下选中态（即使下面打开文件/切换目录）。
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.tree_selected = Some(row);
+        }
+    });
     // 用**同一个** `Tree::rows` 的结果去取那一行 —— 与绘制用的是同一份数据，
     // 于是「点到的行」与「看到的行」不可能差一行。
     let Some(tree) = run.tree.as_ref() else {

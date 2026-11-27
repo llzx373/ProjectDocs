@@ -1399,6 +1399,8 @@ pub struct TreePanel {
     pub is_dir: Vec<bool>,
     /// 每一行如果是目录，展开着吗（箭头 `▾` / `▸`）。
     pub expanded: Vec<bool>,
+    /// **E18**：当前选中的树行（`None` = 没选中）。
+    pub selected: Option<usize>,
     /// 每一行的错误文案（`Some` = 这一行画成错误色，并把原因拼在名字后面）。
     pub errors: Vec<Option<String>>,
 }
@@ -3766,6 +3768,19 @@ fn draw_tree_panel(
             let is_dir = panel.is_dir.get(i).copied().unwrap_or(false);
             let expanded = panel.expanded.get(i).copied().unwrap_or(false);
             let error = panel.errors.get(i).and_then(|e| e.as_deref());
+            // **E18**：选中行底色（与标签 hover 同一档）。
+            if panel.selected == Some(i) {
+                let _ = fill(
+                    hdc,
+                    &res.current_bg,
+                    RECT {
+                        left: rect.left,
+                        top: rect.top,
+                        right: rect.right,
+                        bottom: rect.bottom,
+                    },
+                );
+            }
 
             // 缩进：`depth × INDENT_STEP × scale`。箭头格子恒占 `arrow_w`，
             // 于是「文件」与「目录」的名字从**同一列**起笔 —— 一列里名字左缘

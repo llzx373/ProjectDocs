@@ -279,6 +279,7 @@ fn tree_panel_pixels_show_background_edge_and_row_ink() {
     ];
     let tree_layout = crate::filetree::layout(&tree_rows, 300, 34, 24, 220, 0, 20);
     let panel = TreePanel {
+        selected: None,
         layout: tree_layout.clone(),
         names: vec![to_wide("src"), to_wide("main.rs")],
         depths: vec![0, 1],
