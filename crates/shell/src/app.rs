@@ -16841,6 +16841,49 @@ mod tests {
     }
 
     #[test]
+    fn only_selection_fallback_respects_clamps() {
+        // **C07**：全文结果还没到时，第 2 层兜底也必须只搜选区。
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "search-only-selection",
+            ".txt",
+            b"foo foo\n",
+        );
+        let mut run = run_with_one_document(&file);
+        let mut st = SearchState::new(
+            false,
+            crate::search_panel::range::Snapshot {
+                selection: Some((0, 4)),
+                doc_len: 8,
+            },
+        );
+        for ch in "foo".chars() {
+            st.panel.push(ch);
+        }
+        st.panel.toggle_only_selection();
+        run.search = Some(st);
+        // 光标在第二处（选区外）。兜底若没夹范围会跳到 7。
+        if let Some(ed) = run
+            .documents
+            .active_mut()
+            .and_then(|b| b.editing.as_mut())
+        {
+            ed.editor.caret = crate::caret::Caret::at(5);
+        }
+        goto_hit(HWND(std::ptr::null_mut()), &mut run, true);
+        let selection = run
+            .documents
+            .active()
+            .and_then(|b| b.editing.as_ref())
+            .and_then(|e| e.editor.caret.selection());
+        if let Some((a, b)) = selection {
+            assert!(b <= 4, "仅选区兜底不能选中第二处：{a}..{b}");
+        }
+        drop(gate);
+    }
+
+    #[test]
     fn replace_current_advances_and_keeps_its_status() {
         // **C04**：替换当前后跳到下一处；「已替换」提示不能被搜索刷新冲掉。
         let gate = with_cell_test();
@@ -20087,8 +20130,13 @@ fn goto_hit(hwnd: HWND, run: &mut WindowRun, forward: bool) {
             None => {
                 // 第 2 层兜底：光标附近。模式非法或没有文档时**返回 `None`**
                 // （而不是 `?` —— 本函数要负责把「无结果」说给用户听）。
-                let nearby = match (st.panel.pattern(), active.as_mut().and_then(|b| b.doc_mut())) {
-                    (Ok(pattern), Some(doc)) => {
+                let nearby = match (active.as_mut().and_then(|b| b.doc_mut()), st.snapshot.doc_len) {
+                    (Some(doc), _) => {
+                        // **C07**：兜底也要用**夹过范围**的模式；否则「仅选区」
+                        // 在全文结果还没到时会把光标附近选区外的命中跳出来。
+                        let pattern = st
+                            .panel
+                            .ranged_pattern(&st.snapshot, doc.len());
                         projectdocs_core::search_around(doc, &pattern, caret)
                     }
                     _ => Vec::new(),
@@ -20491,6 +20539,7 @@ fn group_u64(n: u64) -> String {
 /// （`grid.top_line ..= grid.last_line()`），上限 [`VISIBLE_CAP`]（1 MiB）。
 /// 实测 26 行 ≈ 2 KiB 的内容上它是**几微秒**。
 fn update_search_visible(run: &mut WindowRun) {
+    let doc_len = run.documents.active().map(|b| b.len()).unwrap_or(0);
     let Some(st) = run.search.as_mut() else {
         return;
     };
@@ -20498,9 +20547,11 @@ fn update_search_visible(run: &mut WindowRun) {
         // 第 3 层在跑时状态栏显示进度，第 1 层的数字没人看 —— 省掉这次扫描。
         return;
     }
-    let Ok(pattern) = st.panel.pattern() else {
+    if st.panel.pattern().is_err() {
         return;
-    };
+    }
+    // **C07**：可见层也用夹过范围的模式（见 `goto_hit` 的同一条注释）。
+    let pattern = st.panel.ranged_pattern(&st.snapshot, doc_len);
     // **批次 1.1**：第 1 层扫的是**当前缓冲**的视口。
     let Some(doc) = run
         .documents

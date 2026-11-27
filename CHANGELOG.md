@@ -6,6 +6,19 @@
 
 ## [未发布]
 
+> ### 修复（仅选区搜索的兜底/可见层仍搜全文）
+>
+> `goto_hit` 的第 2 层兜底用 `panel.pattern()`，`update_search_visible` 也是。
+> 两者都没带 `Pattern::clamps`，于是「Alt+R 仅在选区」时，全文结果未到的兜底
+> 会跳到选区外；状态栏的「本屏 N 处」也会把选区外算进去。
+>
+> **改动**：两处都先校验模式、再用 `ranged_pattern(&snapshot, doc_len)`；兜底
+> 与可见层和全文层（`restart_search`）读同一个夹过范围的 Pattern。
+>
+> **验证**：新增 `only_selection_fallback_respects_clamps`（选区 0..4、光标在
+> 第二处 5，兜底不得选中 7..10）；`cargo test -p projectdocs-shell`
+> **956 passed / 0 failed**。
+
 > ### 修复（Ctrl+H 升级替换条丢掉中文和「仅选区」）—— 原地升级
 >
 > `open_search` 在已有查找条时按 `Ctrl+H` 会 `Panel::new(true)` 重建，再把
