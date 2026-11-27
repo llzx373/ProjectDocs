@@ -12984,6 +12984,7 @@ fn save_converted(hwnd: HWND, run: &mut WindowRun, fmt: crate::save_format::Save
         }
     });
     let mut space_prev = key_down(VK_SPACE);
+    let mut lb_prev = key_down(VK_LBUTTON);
     let cancel_cb = cancel.clone();
     let mut progress = |done: u64, total: u64| {
         let pct = if total == 0 { 100 } else { (done * 100 / total).min(100) as u32 };
@@ -13003,6 +13004,18 @@ fn save_converted(hwnd: HWND, run: &mut WindowRun, fmt: crate::save_format::Save
             });
         }
         space_prev = space;
+        match convert_mouse_action(hwnd, &mut lb_prev) {
+            Some(true) => {
+                paused = with_cell(|c| {
+                    c.state.as_mut().and_then(|s| s.convert.as_mut()).map(|u| {
+                        u.paused = !u.paused;
+                        u.paused
+                    }).unwrap_or(false)
+                });
+            }
+            Some(false) => cancel_cb.store(true, std::sync::atomic::Ordering::Relaxed),
+            None => {}
+        }
         if key_down(VK_ESCAPE) {
             cancel_cb.store(true, std::sync::atomic::Ordering::Relaxed);
         }
@@ -13020,6 +13033,18 @@ fn save_converted(hwnd: HWND, run: &mut WindowRun, fmt: crate::save_format::Save
                 });
             }
             space_prev = space;
+            match convert_mouse_action(hwnd, &mut lb_prev) {
+                Some(true) => {
+                    paused = with_cell(|c| {
+                        c.state.as_mut().and_then(|s| s.convert.as_mut()).map(|u| {
+                            u.paused = !u.paused;
+                            u.paused
+                        }).unwrap_or(false)
+                    });
+                }
+                Some(false) => cancel_cb.store(true, std::sync::atomic::Ordering::Relaxed),
+                None => {}
+            }
             if key_down(VK_ESCAPE) {
                 cancel_cb.store(true, std::sync::atomic::Ordering::Relaxed);
             }
@@ -23528,6 +23553,29 @@ fn granularity_for_clicks(clicks: u8) -> crate::caret::Granularity {
 /// **E16**：全局键状态（转换进度条用；不依赖消息循环）。
 const VK_SPACE: u16 = 0x20;
 const VK_ESCAPE: u16 = 0x1B;
+const VK_LBUTTON: u16 = 0x01;
+
+/// **E16**：进度框的点击区（左半 = 暂停/继续，右半 = 取消）。返回 `true` = 暂停。
+fn convert_mouse_action(hwnd: HWND, prev: &mut bool) -> Option<bool> {
+    let now = key_down(VK_LBUTTON);
+    if !now || *prev {
+        *prev = now;
+        return None;
+    }
+    *prev = now;
+    let mut pt = windows::Win32::Foundation::POINT::default();
+    // SAFETY: 只读全局光标位置；hwnd 有效时换算到客户区。
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt);
+        let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
+    }
+    let (w, _) = client_size(hwnd);
+    if pt.x >= 0 && pt.x < w {
+        Some(pt.x < w / 2)
+    } else {
+        None
+    }
+}
 
 fn key_down(vk: u16) -> bool {
     // SAFETY: GetAsyncKeyState 只读全局键盘状态，无前置条件。

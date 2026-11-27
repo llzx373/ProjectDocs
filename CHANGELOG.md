@@ -17,10 +17,12 @@
 >    检测空格/Esc，暂停时在回调内等待，取消置 `CancelFlag`。
 > 3. 转换结束（成功/失败/取消）清掉进度框并重绘。
 >
-> **边界**：转换仍在前台线程；暂停/取消目前只支持键盘，进度框里的按钮不可点。
+> **边界**：转换仍在前台线程；暂停/取消支持键盘（空格/Esc）与**点击进度框左半
+> （暂停/继续）/右半（取消）**，没有独立的按钮控件。
 >
 > **验证**：`save_with_conversion_writes_utf16_and_eol` 断言结束后 `convert` 为空；
-> `cargo test -p projectdocs-shell` **1004 passed / 0 failed**。
+> `convert_progress_overlay_paints` 断言覆盖层像素；
+> `cargo test -p projectdocs-shell` **1006 passed / 0 failed**。
 
 > ### 修复（菜单命令在鼠标按下时就执行）
 >

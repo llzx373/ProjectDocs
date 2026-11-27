@@ -3263,7 +3263,7 @@ pub fn draw_frame(
                 RECT { left: bar.left, top: bar.top, right: filled, bottom: bar.bottom },
             );
             let mut text = to_wide(&format!(
-                "{} {}%（空格暂停 / Esc 取消）",
+                "{} {}%（空格暂停 / Esc 取消；左半点击暂停 / 右半取消）",
                 if paused { "已暂停" } else { "正在转换…" },
                 percent.min(100)
             ));

@@ -228,7 +228,7 @@
 | 首屏渲染（GDI `ExtTextOutW`，CJK / Tab / emoji） | ✅ **已实现** | 25 行正文 + 行号 + 状态栏 |
 | 滚动（滚轮 / 键盘 / 自绘垂直与水平滚动条） | ✅ **已实现** | 帧 p50 123 µs；每帧读 128 KiB 且与文件大小无关；水平条与 `wrap` 互斥，`Shift+滚轮` 可水平滚 |
 | **命令面板**（NFR-3.2） | ✅ **已实现（D06）** | `Ctrl+Shift+P`，按中文标签/加速键过滤，`Enter` 走 `dispatch_command` 与菜单同一条路径 |
-| **保存格式 / 状态栏菜单**（E16） | ✅ **已实现** | `行 N` 段 → `Ctrl+G`；编码 / EOL 段 → 命令面板「保存格式」；语言段 → 完整语言列表手动覆盖。保存时按所选格式转码（目标只支持 UTF-8 / UTF-8 BOM / UTF-16 LE / UTF-16 BE；EOL 支持 LF/CRLF/CR；上限默认 1 GiB，可在 `%LOCALAPPDATA%\ProjectDocs\settings.txt` 写 `convert_limit_mb=…` 或用 `PDC_CONVERT_LIMIT_MB` 调整）。转码时前台显示进度条，**空格暂停 / Esc 取消**（按钮不可点） |
+| **保存格式 / 状态栏菜单**（E16） | ✅ **已实现** | `行 N` 段 → `Ctrl+G`；编码 / EOL 段 → 命令面板「保存格式」；语言段 → 完整语言列表手动覆盖。保存时按所选格式转码（目标只支持 UTF-8 / UTF-8 BOM / UTF-16 LE / UTF-16 BE；EOL 支持 LF/CRLF/CR；上限默认 1 GiB，可在 `%LOCALAPPDATA%\ProjectDocs\settings.txt` 写 `convert_limit_mb=…` 或用 `PDC_CONVERT_LIMIT_MB` 调整）。转码时前台显示进度条，**空格暂停 / Esc 取消**，也可点击进度框左半暂停/继续、右半取消 |
 | 跳转到行（`Ctrl+G`、`文件:行:列`） | ✅ **已实现** | 两者走同一条路径；无索引时显示 `≈` |
 | 跳到末尾（`Ctrl+End`） | ✅ **已实现** | 反向切行，**36 µs**，读 64 KiB |
 | 稀疏两级行索引 + 后台并行 + 侧车 | ✅ **已实现** | 1 GiB **231 ms**（冷侧车，P9）/ 6.8 ms（侧车命中）；索引内存 400 字节 |
