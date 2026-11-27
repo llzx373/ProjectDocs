@@ -6,6 +6,20 @@
 
 ## [未发布]
 
+> ### 修复（多行选区按 Tab 把整段替换成一级缩进）—— 逐行缩进、文字保留
+>
+> `body_tab` 对任何选区都返回「替换选区」，`Editor::indent` 直接 `insert`。
+> 选中三行按 Tab，三行文字消失，只剩四个空格。
+>
+> **改动**：`Editor::indent` / `outdent` 在有选区时先取选区覆盖的每一行，逐行
+> 行首插入/剪掉一级缩进；多行合并成一个事务、一个撤销单元；光标与选区按插入/
+> 删除量平移。无选区时仍走原来的光标处插入路径（多光标行为不变）。
+>
+> **验证**：新增 `tab_on_multiline_selection_indents_each_line`、
+> `tab_on_a_single_line_selection_indents_the_line_without_deleting`、
+> `shift_tab_on_multiline_selection_outdents_each_line`；`cargo test -p
+> projectdocs-shell` **927 passed / 0 failed**。
+
 > ### 修复（关窗确认面板不是真模态）—— 字符、鼠标、其他面板都抢不走它
 >
 > 面板开着时 `WM_CHAR` 仍把字符送进正文：按 `S` 会先启动保存、再把 `s` 插进文档，

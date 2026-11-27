@@ -472,7 +472,8 @@ fn tab_with_tabs_commits_a_single_tab_byte() {
 }
 
 #[test]
-fn tab_on_a_selection_replaces_it() {
+fn tab_on_a_single_line_selection_indents_the_line_without_deleting() {
+    // **A07**：单行选区也不再替换成一级缩进；文字必须保留。
     let mut f = Fixture::new("tab-sel", b"abcdef\n");
     let mut ed = editor_at(false, 0);
     ed.caret = Caret {
@@ -482,11 +483,52 @@ fn tab_on_a_selection_replaces_it() {
     };
     let out = ed.indent(&mut f.doc, spaces());
     assert!(
-        matches!(out, EditOutcome::Replaced { inserted: 4, deleted: 3, .. }),
+        matches!(out, EditOutcome::Replaced { inserted: 4, deleted: 0, .. }),
         "{out:?}"
     );
-    assert_eq!(f.text(), "a    ef\n");
-    assert!(!ed.has_selection(), "插入之后选区必须收拢");
+    assert_eq!(f.text(), "    abcdef\n", "选区文字不能消失");
+    assert!(ed.has_selection(), "缩进后选区保留");
+    assert_eq!((ed.caret.anchor, ed.caret.head), (5, 8));
+}
+
+#[test]
+fn tab_on_multiline_selection_indents_each_line() {
+    // **A07**：三行选区按一次 Tab = 三行各缩进一级，文字一个不少，一个撤销单元。
+    let mut f = Fixture::new("tab-multi", b"a\nb\nc\n");
+    let mut ed = editor_at(false, 0);
+    ed.caret = Caret {
+        anchor: 0,
+        head: 6,
+        goal: None,
+    };
+    let out = ed.indent(&mut f.doc, spaces());
+    assert!(
+        matches!(out, EditOutcome::Replaced { inserted: 12, deleted: 0, .. }),
+        "{out:?}"
+    );
+    assert_eq!(f.text(), "    a\n    b\n    c\n");
+    ed.undo(&mut f.doc);
+    assert_eq!(f.text(), "a\nb\nc\n", "一次 Tab 必须是一个撤销单元");
+}
+
+#[test]
+fn shift_tab_on_multiline_selection_outdents_each_line() {
+    // **A07**：多行 Shift+Tab 每行各剪一级，文字保留、一次撤销。
+    let mut f = Fixture::new("shift-tab-multi", b"    a\n    b\n    c\n");
+    let mut ed = editor_at(false, 0);
+    ed.caret = Caret {
+        anchor: 0,
+        head: 18,
+        goal: None,
+    };
+    let out = ed.outdent(&mut f.doc, spaces());
+    assert!(
+        matches!(out, EditOutcome::Replaced { inserted: 0, deleted: 12, .. }),
+        "{out:?}"
+    );
+    assert_eq!(f.text(), "a\nb\nc\n");
+    ed.undo(&mut f.doc);
+    assert_eq!(f.text(), "    a\n    b\n    c\n");
 }
 
 #[test]

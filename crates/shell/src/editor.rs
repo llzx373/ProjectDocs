@@ -308,19 +308,93 @@ impl Editor {
     /// 其余语义与 [`Editor::insert`] 完全一致（有选区先替换、只读拒绝、立刻
     /// `end_edit`），因为**它调的就是** `insert`：本项目只有一条写路径。
     pub fn indent(&mut self, doc: &mut Document, style: crate::indent::IndentStyle) -> EditOutcome {
-        let plan = crate::indent::body_tab(self.caret, style);
-        // 只读检查必须在**断开批次之前**：否则一次被拒绝的按键也会改掉撤销栈的分组，
-        // 用户下一次可用的 `Ctrl+Z` 就会撤错东西。
         if self.readonly {
             return EditOutcome::Rejected {
                 reason: "只读文档：不能缩进（去掉 --readonly 重新打开）",
             };
         }
+        // **A07**：有选区时按**被选区覆盖的每一行**缩进，而不是把整个选区替换成
+        // 一级缩进（`body_tab` 的旧语义）。选中三行按 Tab 必须得到三行各缩进一级、
+        // 文字一个不少。
+        if self.all_carets().iter().any(|c| c.selection().is_some()) {
+            if let Some(outcome) = self.indent_selected_lines(doc, style) {
+                return outcome;
+            }
+        }
+        let plan = crate::indent::body_tab(self.caret, style);
         doc.break_undo_batch();
         // `insert` 会按 `bytes.len()` 自己算新 `head`；而 `plan.caret` 是同一条公式
         // （`start + len`）的**唯一**来源，两者不一致就说明其中一处算错了。
         debug_assert_eq!(plan.caret, plan.start + plan.bytes.len() as u64);
         self.insert(doc, &plan.bytes)
+    }
+
+    /// 选区覆盖的所有行首（去重、升序）。没有选区时返回空（调用方走插入路径）。
+    fn selected_line_starts(&mut self, doc: &mut Document) -> Vec<u64> {
+        let carets = self.all_carets();
+        let mut src = DocSource::new(doc);
+        let mut starts = Vec::new();
+        for c in &carets {
+            let Some((anchor, head)) = c.selection() else {
+                continue;
+            };
+            let last = if head > anchor { head - 1 } else { anchor };
+            let Some(first_line) = src.line_of(anchor) else {
+                continue;
+            };
+            let Some(last_line) = src.line_of(last) else {
+                continue;
+            };
+            for line in first_line..=last_line {
+                if let Some(start) = src.line_start(line) {
+                    starts.push(start);
+                }
+            }
+        }
+        starts.sort_unstable();
+        starts.dedup();
+        starts
+    }
+
+    /// 多行选区缩进：每行行首插入一级缩进，文字保持；一个事务、一个撤销单元。
+    fn indent_selected_lines(
+        &mut self,
+        doc: &mut Document,
+        style: crate::indent::IndentStyle,
+    ) -> Option<EditOutcome> {
+        let starts = self.selected_line_starts(doc);
+        if starts.is_empty() {
+            return None;
+        }
+        let bytes = style.unit();
+        let carets = self.all_carets();
+        doc.break_undo_batch();
+        for start in starts.iter().rev() {
+            if let Err(err) = doc.replace(*start, *start, &bytes) {
+                return Some(reject(&err));
+            }
+        }
+        doc.end_edit();
+        let shift = |p: u64| {
+            let n = starts.iter().filter(|&&s| s <= p).count() as u64;
+            p + n * bytes.len() as u64
+        };
+        let mut new_carets = Vec::with_capacity(carets.len());
+        for c in &carets {
+            new_carets.push(Caret {
+                anchor: shift(c.anchor),
+                head: shift(c.head),
+                goal: c.goal,
+            });
+        }
+        self.caret = new_carets[0];
+        self.extras = new_carets[1..].to_vec();
+        self.normalize_cursors();
+        Some(EditOutcome::Replaced {
+            start: starts[0],
+            inserted: bytes.len() as u64 * starts.len() as u64,
+            deleted: 0,
+        })
     }
 
     /// 减少当前行行首的一级缩进（`Shift+Tab`，FR-2.6）。
@@ -344,6 +418,12 @@ impl Editor {
             return EditOutcome::Rejected {
                 reason: "只读文档：不能减少缩进（去掉 --readonly 重新打开）",
             };
+        }
+        // **A07**：多行选区逐行反缩进；单行/无选区仍走下面的原路径。
+        if self.all_carets().iter().any(|c| c.selection().is_some()) {
+            if let Some(outcome) = self.outdent_selected_lines(doc, style) {
+                return outcome;
+            }
         }
         self.normalize_cursors();
         let carets = self.all_carets();
@@ -425,6 +505,74 @@ impl Editor {
             inserted,
             deleted,
         }
+    }
+
+    /// 多行选区反缩进：每行行首剪掉一级（没有缩进的行跳过）。
+    fn outdent_selected_lines(
+        &mut self,
+        doc: &mut Document,
+        style: crate::indent::IndentStyle,
+    ) -> Option<EditOutcome> {
+        let starts = self.selected_line_starts(doc);
+        if starts.is_empty() {
+            return None;
+        }
+        let carets = self.all_carets();
+        let mut src = DocSource::new(doc);
+        let mut edits: Vec<(u64, u64)> = Vec::new();
+        for start in &starts {
+            let Some(line) = src.line_of(*start) else {
+                continue;
+            };
+            let row = src.row_at(line);
+            if let Some(plan) =
+                crate::indent::body_shift_tab(Caret::at(*start), *start, &row.text, style)
+            {
+                edits.push((plan.start, plan.end));
+            }
+        }
+        if edits.is_empty() {
+            return Some(EditOutcome::Unchanged);
+        }
+        edits.sort_unstable();
+        edits.dedup();
+        let doc = src.document_mut();
+        doc.break_undo_batch();
+        let mut deleted = 0u64;
+        for (start, end) in edits.iter().rev() {
+            if let Err(err) = doc.replace(*start, *end, &[]) {
+                return Some(reject(&err));
+            }
+            deleted += end - start;
+        }
+        doc.end_edit();
+        let shift_back = |p: u64| {
+            let mut q = p;
+            for (start, end) in &edits {
+                if p >= *end {
+                    q = q.saturating_sub(end - start);
+                } else if p > *start {
+                    q = *start;
+                }
+            }
+            q
+        };
+        let mut new_carets = Vec::with_capacity(carets.len());
+        for c in &carets {
+            new_carets.push(Caret {
+                anchor: shift_back(c.anchor),
+                head: shift_back(c.head),
+                goal: c.goal,
+            });
+        }
+        self.caret = new_carets[0];
+        self.extras = new_carets[1..].to_vec();
+        self.normalize_cursors();
+        Some(EditOutcome::Replaced {
+            start: edits[0].0,
+            inserted: 0,
+            deleted,
+        })
     }
 
     /// 光标所在行（`None` = 查不出，调用方按「不用滚」处理）。
