@@ -288,6 +288,8 @@ pub struct FrameStats {
     pub preview_panel_width: i32,
     /// **D01**：这一帧画出来的垂直滚动条几何（`None` = 没画/不需要）。
     pub scrollbar: Option<crate::scrollbar::Layout>,
+    /// **D02**：这一帧画出来的水平滚动条几何。
+    pub hscrollbar: Option<crate::scrollbar::Layout>,
 }
 
 /// 绘制失败的原因（**不 panic**：画不出来应当是「窗口空着但进程活着」）。
@@ -309,6 +311,11 @@ pub struct Frame<'a> {
     pub rows: &'a [RenderedRow],
     /// **D01**：当前文档总行数（`0` = 不画滚动条）。
     pub scroll_total: u64,
+    /// **D02**：水平滚动偏移（列）与总列数。
+    pub x_offset: u32,
+    pub scroll_columns: u32,
+    /// **D02**：一屏能显示的列数（水平条比例用）。
+    pub visible_columns: u32,
     /// 首屏第一个可见行的行号（行号槽显示它 + 1）。
     pub top_line: u64,
     /// 打开失败时的提示：画在正文区，替代文本内容。
@@ -2735,6 +2742,19 @@ pub fn draw_frame(
         None
     };
     stats.scrollbar = scrollbar;
+    let hscrollbar = if frame.scroll_columns > frame.visible_columns {
+        crate::scrollbar::horizontal_layout(
+            0,
+            w,
+            body_h,
+            frame.x_offset,
+            frame.visible_columns,
+            frame.scroll_columns,
+        )
+    } else {
+        None
+    };
+    stats.hscrollbar = hscrollbar;
 
     // 只画脏了的区域：每一条带各由自己的开关守着（阶段六批次 3 起）。
     let draw_body = frame.dirty.body || frame.dirty.whole_window;
@@ -2992,8 +3012,10 @@ pub fn draw_frame(
                     }
                     let y = text_top + row as i32 * geo.row_h;
                     // 变量名不再用 left —— 外层已经有一个 left（正文区左缘）。
-                    let sel_l = text_x + x0 as i32 * geo.char_w;
-                    let sel_r = text_x + x1 as i32 * geo.char_w;
+                    let sel_l =
+                        text_x - frame.x_offset as i32 * geo.char_w + x0 as i32 * geo.char_w;
+                    let sel_r =
+                        text_x - frame.x_offset as i32 * geo.char_w + x1 as i32 * geo.char_w;
                     let _ = fill(
                         hdc,
                         &res.selection,
@@ -3049,7 +3071,7 @@ pub fn draw_frame(
                     // 分配，且**列宽口径**会与 `crates/text::width` 的两套（GDI 的
                     // 真值 vs 本项目的近似）分叉。累加测量的写法与「不分段时」的
                     // 绘制路径完全一致，只在段边界多看一次宽度。
-                    let mut cursor_x = text_x;
+                    let mut cursor_x = text_x - frame.x_offset as i32 * geo.char_w;
                     for seg in &segs {
                         let _ = SetTextColor(hdc, COLORREF(seg.colour));
                         let slice = &row.line.units[seg.start..seg.start + seg.len];
@@ -3157,7 +3179,8 @@ pub fn draw_frame(
                         Some((x, y, w, h)) => (x, y + body_top.max(0), w, h),
                         // 没有矩形（还没来得及算）：按旧口径画在行首。
                         None => (
-                            text_x + frame.caret_col as i32 * geo.char_w,
+                            text_x - frame.x_offset as i32 * geo.char_w
+                                + frame.caret_col as i32 * geo.char_w,
                             cy,
                             scale_px(CARET_WIDTH, scale),
                             geo.row_h,
@@ -3196,8 +3219,7 @@ pub fn draw_frame(
 
         // ── D01：垂直滚动条（覆盖在正文右缘）────────────────────────────
         if draw_body {
-            if let Some(scrollbar) = scrollbar {
-                let track = scrollbar.track;
+            if let Some(scrollbar) = scrollbar {                let track = scrollbar.track;
                 let _ = fill(
                     hdc,
                     &res.gutter_bg,
@@ -3217,6 +3239,31 @@ pub fn draw_frame(
                         top: thumb.top,
                         right: thumb.right,
                         bottom: thumb.bottom,
+                    },
+                );
+            }
+        }
+        // ── D02：水平滚动条（覆盖在正文底缘）────────────────────────────
+        if draw_body {
+            if let Some(bar) = hscrollbar {
+                let _ = fill(
+                    hdc,
+                    &res.gutter_bg,
+                    RECT {
+                        left: bar.track.left,
+                        top: bar.track.top,
+                        right: bar.track.right,
+                        bottom: bar.track.bottom,
+                    },
+                );
+                let _ = fill(
+                    hdc,
+                    &res.current_edge,
+                    RECT {
+                        left: bar.thumb.left,
+                        top: bar.thumb.top,
+                        right: bar.thumb.right,
+                        bottom: bar.thumb.bottom,
                     },
                 );
             }

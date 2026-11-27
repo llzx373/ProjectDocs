@@ -83,6 +83,65 @@ pub fn line_at_y(layout: &Layout, y: i32, visible: u64, total: u64) -> u64 {
     ((rel * max_first as i64) / usable as i64) as u64
 }
 
+/// 水平滚动条高度（物理像素）。
+pub const H_HEIGHT: i32 = 10;
+
+/// **D02**：底部水平滚动条；`total <= visible` 时不画。
+pub fn horizontal_layout(
+    body_left: i32,
+    body_right: i32,
+    body_bottom: i32,
+    first_col: u32,
+    visible: u32,
+    total: u32,
+) -> Option<Layout> {
+    let track_w = (body_right - body_left).max(0);
+    if track_w <= 0 || total <= visible {
+        return None;
+    }
+    let track = Rect {
+        left: body_left,
+        top: body_bottom - H_HEIGHT,
+        right: body_right,
+        bottom: body_bottom,
+    };
+    let thumb_w = ((i64::from(track_w) * i64::from(visible)) / i64::from(total))
+        .clamp(i64::from(MIN_THUMB.min(track_w)), i64::from(track_w)) as i32;
+    let max_first = total - visible;
+    let x = if max_first == 0 {
+        0
+    } else {
+        ((i64::from(track_w - thumb_w) * i64::from(first_col.min(max_first))) / i64::from(max_first))
+            as i32
+    };
+    let thumb = Rect {
+        left: track.left + x,
+        top: track.top + 2,
+        right: track.left + x + thumb_w,
+        bottom: track.bottom - 2,
+    };
+    Some(Layout { track, thumb })
+}
+
+/// 水平拖动/点击的 x → 起始列。
+pub fn column_at_x(layout: &Layout, x: i32, visible: u32, total: u32) -> u32 {
+    let max_first = total.saturating_sub(visible);
+    if max_first == 0 {
+        return 0;
+    }
+    let usable = (layout.track.right - layout.track.left - layout.thumb.width()).max(1);
+    let rel = (x - layout.track.left - layout.thumb.width() / 2)
+        .max(0)
+        .min(usable);
+    ((i64::from(rel) * i64::from(max_first)) / i64::from(usable)) as u32
+}
+
+impl Rect {
+    pub fn width(&self) -> i32 {
+        (self.right - self.left).max(0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -113,5 +172,16 @@ mod tests {
         let l = layout(0, 0, 800, 600, 0, 1, 10_000).unwrap();
         assert!(l.thumb.height() >= MIN_THUMB);
         assert!(l.thumb.height() <= l.track.height());
+    }
+
+    #[test]
+    fn horizontal_thumb_moves_and_maps_back() {
+        let l = horizontal_layout(0, 800, 600, 0, 80, 400).unwrap();
+        assert_eq!(l.track.top, 590);
+        assert_eq!(l.thumb.left, 0);
+        let end = horizontal_layout(0, 800, 600, 320, 80, 400).unwrap();
+        assert_eq!(end.thumb.right, 800, "滚到最右时贴住轨道右缘");
+        assert_eq!(column_at_x(&end, 800, 80, 400), 320);
+        assert!(horizontal_layout(0, 800, 600, 0, 80, 80).is_none());
     }
 }

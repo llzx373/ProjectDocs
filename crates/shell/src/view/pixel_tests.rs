@@ -125,6 +125,9 @@ pub(super) fn blank<'a>(theme: &'a Theme, status: &'a [u16], rows: &'a [Rendered
         status,
         rows,
         scroll_total: 0,
+        x_offset: 0,
+        scroll_columns: 0,
+        visible_columns: 0,
         top_line: 0,
         message: None,
         caret_col: 0,
@@ -654,6 +657,27 @@ fn every_theme_paints_its_own_body_and_status_background() {
             "状态栏底必须是这一套主题的 ui.status_bg"
         );
     }
+}
+
+#[test]
+fn horizontal_scrollbar_paints_when_line_is_wider_than_viewport() {
+    // **D02**：总列数 > 可见列数时底部画水平条；偏移不改变轨道位置。
+    let theme = Theme::ALL[0];
+    let rows = vec![row(&"x".repeat(200))];
+    let mut frame = blank(&theme, &[], &rows);
+    frame.scroll_columns = 200;
+    frame.visible_columns = 80;
+    frame.x_offset = 20;
+    let (canvas, stats) = render(&frame, 800, 600);
+    let bar = stats.hscrollbar.expect("超宽时必须画水平条");
+    assert!(bar.track.bottom <= 600 && bar.track.top >= 500, "条底贴正文底");
+    assert_eq!(bar.track.left, 0);
+    assert_eq!(bar.track.right, 800);
+    assert!(
+        canvas.at(bar.thumb.left + 2, bar.thumb.top + 2)
+            != canvas.at(bar.track.left, bar.track.top + 2),
+        "thumb 与轨道必须不同色"
+    );
 }
 
 #[test]

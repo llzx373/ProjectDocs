@@ -6,6 +6,23 @@
 
 ## [未发布]
 
+> ### 新增（自绘水平滚动条 / 长行可达）
+>
+> 长行在 wrap 关闭时右侧永远看不到；README 的「滚动条」只说到了垂直方向。
+>
+> **改动**：
+> 1. `scrollbar::horizontal_layout` / `column_at_x`：正文底部 10 px 轨道、
+>    最小 thumb 宽度、拖动映射；与 `wrap` 互斥（wrap 开着时总列数按 0 处理）。
+> 2. `Frame::x_offset/scroll_columns/visible_columns`；正文文字、选区、光标
+>    都按 `x_offset` 左移，`FrameStats::hscrollbar` 记录几何。
+> 3. `AppState::x_offset/hscrollbar_last/hscrollbar_drag`；点击/拖动底部条改变
+>    偏移；`Shift+滚轮` 水平滚动。
+> 4. 命中测试把 `x_offset` 加回 `lx`，点击可见列映射到正确文档列。
+>
+> **验证**：新增 `horizontal_thumb_moves_and_maps_back`、
+> `horizontal_scrollbar_paints_when_line_is_wider_than_viewport`；
+> `cargo test -p projectdocs-shell` **973 passed / 0 failed**。
+
 > ### 新增（自绘垂直滚动条）
 >
 > README 曾宣称有滚动条，实际只有滚轮/键盘；没有可视的滚动位置，也不能拖。

@@ -817,8 +817,14 @@ struct AppState {
     total_segment: Option<String>,
     /// **D01**：当前文档总行数（滚动条比例用；`0` = 未知/空）。
     total_lines: u64,
+    /// **D02**：水平滚动偏移（列）与总列数（本屏可见行的最大宽度）。
+    x_offset: u32,
+    scroll_columns: u32,
     /// **D01**：上一帧画出的滚动条几何（命中/拖动读它）。
     scrollbar_last: Option<crate::scrollbar::Layout>,
+    /// **D02**：水平滚动条几何与拖动状态。
+    hscrollbar_last: Option<crate::scrollbar::Layout>,
+    hscrollbar_drag: bool,
     /// **D01**：正在拖滚动条 thumb。
     scrollbar_drag: bool,
     /// **P4b**：光标矩形的像素位置（相对正文区左上角）：`(x, y, 宽, 高)`。
@@ -1304,7 +1310,11 @@ impl AppState {
             columns: LAYOUT_MAX_COLUMNS,
             total_segment: None,
             total_lines: 0,
+            x_offset: 0,
+            scroll_columns: 0,
             scrollbar_last: None,
+            hscrollbar_last: None,
+            hscrollbar_drag: false,
             scrollbar_drag: false,
             caret_px: None,
             extra_caret_px: Vec::new(),
@@ -7089,6 +7099,7 @@ fn set_content(r: &OpenResult, _t1_ms: u64) {
         s.status_parts = parts;
         s.total_segment = total_segment;
         s.total_lines = total_lines;
+        s.x_offset = 0;
         // **阶段六批次 1**：把进程级的 chrome 模式写进**刚建出来的**状态。
         //
         // # 为什么在这里写而不是建窗之后
@@ -7818,6 +7829,28 @@ unsafe extern "system" fn wnd_proc(
             }) {
                 return LRESULT(0);
             }
+            // **D02**：Shift+滚轮 = 水平滚动。
+            let shift = (unsafe {
+                windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(
+                    windows::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT.0 as i32,
+                )
+            } as u16
+                & 0x8000)
+                != 0;
+            if shift {
+                if let Some(lines) = wheel_lines(wparam) {
+                    with_cell(|c| {
+                        if let Some(s) = c.state.as_mut() {
+                            let max = s.scroll_columns.saturating_sub(s.viewport.columns);
+                            s.x_offset = (i64::from(s.x_offset) + i64::from(lines) * 3)
+                                .clamp(0, i64::from(max)) as u32;
+                            s.pending = DirtyRegion::body_only();
+                        }
+                    });
+                    invalidate(hwnd, DirtyRegion::body_only());
+                }
+                return LRESULT(0);
+            }
             // **批次 2.1**：指针在侧边栏上时，滚轮滚的是**树**，不是正文。
             //
             // 判据：`GET_X/Y_LPARAM` 给的是**屏幕**坐标，而侧边栏的几何是客户区
@@ -8251,6 +8284,7 @@ unsafe extern "system" fn wnd_proc(
             with_cell(|c| {
                 if let Some(s) = c.state.as_mut() {
                     s.scrollbar_drag = false;
+                    s.hscrollbar_drag = false;
                 }
             });
             // SAFETY: 与上面的 `SetCapture` 配对。没抓过时调用也无害。
@@ -11305,6 +11339,41 @@ fn status_bar_at(client_h: i32, status_h: i32, y: i32) -> bool {
 
 /// **D01**：滚动条命中/拖动。返回 `true` = 这次点击归滚动条。
 fn scrollbar_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, drag: bool) -> bool {
+    // **D02**：先判水平条（在正文底部）。
+    let hbar = with_cell(|c| {
+        c.state.as_ref().and_then(|s| {
+            s.hscrollbar_last.map(|l| {
+                (l, s.scroll_columns, s.viewport.columns)
+            })
+        })
+    });
+    if let Some((layout, total_cols, visible_cols)) = hbar {
+        if layout.track.contains(x, y) {
+            let was = with_cell(|c| {
+                c.state
+                    .as_ref()
+                    .is_some_and(|s| s.hscrollbar_drag)
+            });
+            if !drag {
+                with_cell(|c| {
+                    if let Some(s) = c.state.as_mut() {
+                        s.hscrollbar_drag = true;
+                        s.scrollbar_drag = false;
+                    }
+                });
+            } else if !was {
+                return false;
+            }
+            let col = crate::scrollbar::column_at_x(&layout, x, visible_cols, total_cols);
+            with_cell(|c| {
+                if let Some(s) = c.state.as_mut() {
+                    s.x_offset = col;
+                }
+            });
+            invalidate(hwnd, DirtyRegion::body_only());
+            return true;
+        }
+    }
     let Some((layout, total, visible)) = with_cell(|c| {
         c.state.as_ref().and_then(|s| {
             s.scrollbar_last.map(|l| {
@@ -11575,7 +11644,14 @@ fn apply_click(
     // **批次 2.1**：正文整体右移了侧边栏的宽度（`view::Frame::left_edge`）。
     // 侧边栏关着时它是 0，与 2.1 之前逐字节相同。
     let tree_w = tree_layout.right_edge().max(0);
-    let lx = x - tree_w - gutter_w - view::scaled_text_left_pad(scale);
+    let x_offset = with_cell(|c| {
+        c.state
+            .as_ref()
+            .map(|s| s.x_offset)
+            .unwrap_or(0)
+    });
+    let lx = x - tree_w - gutter_w - view::scaled_text_left_pad(scale)
+        + x_offset as i32 * char_w;
     // **批次 1.2**：正文整体下移了标签栏的高度（见 `view::draw_frame` 的
     // `text_top`）。所以从 y 里减掉的不只是内边距，还要减标签栏。
     //
@@ -12151,7 +12227,16 @@ fn refollow_with(hwnd: HWND, run: &mut WindowRun, edit_us: u64, sync: bool) {
             s.viewport.wrap = wrap_now;
         }
         // 光标在视口里的位置（`caret_rect` 是唯一的换算点）。
-        s.caret_px = caret_pixel(hwnd, doc, &s.viewport, caret.head, char_w, row_h, gutter_w);
+        s.caret_px = caret_pixel(
+            hwnd,
+            doc,
+            &s.viewport,
+            caret.head,
+            char_w,
+            row_h,
+            gutter_w,
+            s.x_offset,
+        );
         // **FR-2.3**：所有光标的选区矩形 + 额外光标矩形。
         let mut selection_rows = Vec::new();
         for c in &all_carets {
@@ -12169,7 +12254,16 @@ fn refollow_with(hwnd: HWND, run: &mut WindowRun, edit_us: u64, sync: bool) {
         s.selection_rows = selection_rows;
         s.extra_caret_px.clear();
         for c in all_carets.iter().skip(1) {
-            if let Some(px) = caret_pixel(hwnd, doc, &s.viewport, c.head, char_w, row_h, gutter_w) {
+            if let Some(px) = caret_pixel(
+                hwnd,
+                doc,
+                &s.viewport,
+                c.head,
+                char_w,
+                row_h,
+                gutter_w,
+                s.x_offset,
+            ) {
                 s.extra_caret_px.push(px);
             }
         }
@@ -13770,6 +13864,8 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
         rows,
         top_line,
         total_lines,
+        x_offset,
+        visible_columns,
         message,
         pending_dirty,
         prompt,
@@ -13801,6 +13897,8 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
                 s.viewport.rows.clone(),
                 s.viewport.top_line,
                 s.total_lines,
+                s.x_offset,
+                s.viewport.columns,
                 s.message.clone(),
                 s.pending,
                 // **P6**：正文区顶部那一条的优先级 ——
@@ -13866,6 +13964,24 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
     // 主题的**颜色表**在这里展开一次（`ThemeName → Theme` 是一次数组下标 +
     // 一次 48 字节 memcpy）。`Frame::theme` 拿的是它的引用，整帧不再查表。
     let theme = theme.theme();
+    // **D02**：本屏可见行的最大列数（水平滚动条比例与拖动映射用）。
+    let scroll_columns = if with_cell(|c| {
+        c.state
+            .as_ref()
+            .is_some_and(|s| s.viewport.wrap.is_some())
+    }) {
+        0
+    } else {
+        rows.iter()
+            .map(|r| r.line.unit_count() as u32)
+            .max()
+            .unwrap_or(0)
+    };
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.scroll_columns = scroll_columns;
+        }
+    });
     // ── ①.5 批次 1.2：标签栏的几何按**这一帧**的客户区宽度算 ──────────────
     //
     // # 为什么在这里算（而不是在 `refresh_tabs` 里）
@@ -14244,6 +14360,9 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
         rows: &rows,
         top_line,
         scroll_total: total_lines,
+        x_offset: x_offset,
+        scroll_columns: scroll_columns,
+        visible_columns: visible_columns,
         message: message.as_deref(),
         // **P4b**：光标位置由 `caret::caret_rect` 算好放在 `caret_px` 里
         // （相对正文区左上角，含行号槽与内边距）。`caret_row`/`caret_col`
@@ -14313,6 +14432,7 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
     with_cell(|c| {
         if let Some(s) = c.state.as_mut() {
             s.scrollbar_last = stats.scrollbar;
+            s.hscrollbar_last = stats.hscrollbar;
         }
     });
     // **批次 1.3（FR-2.6 后半）**：把输入法的合成串 / 候选窗口贴到光标处。
@@ -21474,6 +21594,7 @@ fn caret_pixel(
     char_w: i32,
     row_h: i32,
     gutter: i32,
+    x_offset: u32,
 ) -> Option<(i32, i32, i32, i32)> {
     let scale = projectdocs_platform::dpi_scale(hwnd);
     // **阶段四 1.1c**：光标位置走视觉行映射（`caret_rect` 的 Grid 版假设
@@ -21490,7 +21611,7 @@ fn caret_pixel(
         vp.columns,
     )?;
     Some((
-        gutter + view::scaled_text_left_pad(scale) + x,
+        gutter + view::scaled_text_left_pad(scale) + x - x_offset as i32 * char_w,
         view::scaled_text_top_pad(scale) + y,
         w,
         h,
