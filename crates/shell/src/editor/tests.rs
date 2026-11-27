@@ -586,11 +586,29 @@ fn multi_cursor_insert_applies_to_every_caret_in_one_undo_unit() {
     assert_eq!(f.text(), "Xabc\nXdef\n");
     assert_eq!(ed.cursor_count(), 2);
     assert_eq!(ed.caret.head, 1);
-    assert_eq!(ed.extras[0].head, 5);
+    // 第二个光标原在 4（`d` 前）。插入 X 后它在 6（X 之后、d 之前）：
+    // 低位插入（0）把高位那段整体右移了 1，不能只用「原起点 + 1」。
+    assert_eq!(ed.extras[0].head, 6);
 
     ed.undo(&mut f.doc);
     assert_eq!(f.text(), "abc\ndef\n", "一次 Ctrl+Z 回到全部替换前");
     assert_eq!(ed.cursor_count(), 1, "撤销收起多光标");
+}
+
+#[test]
+fn multi_cursor_second_keystroke_keeps_order() {
+    // 两光标各打 X 再各打 Y：第二个光标必须停在自己的 X 之后，否则第二键会把
+    // Y 插到 X 前面，得到 "XYabc\nYXdef\n"（字序被写反）。
+    let mut f = Fixture::new("multi-two-keys", b"abc\ndef\n");
+    let mut ed = editor_at(false, 0);
+    ed.set_carets(Caret::at(0), vec![Caret::at(4)]);
+
+    ed.insert(&mut f.doc, b"X");
+    ed.insert(&mut f.doc, b"Y");
+    assert_eq!(f.text(), "XYabc\nXYdef\n", "两个光标处必须是同样的顺序");
+    let mut heads: Vec<u64> = ed.all_carets().iter().map(|c| c.head).collect();
+    heads.sort_unstable();
+    assert_eq!(heads, vec![2, 8], "每个光标都在自己刚插入的 Y 之后");
 }
 
 #[test]

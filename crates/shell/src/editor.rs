@@ -497,10 +497,19 @@ impl Editor {
             deleted += e - s;
         }
         doc.end_edit();
-        // 每处的新光标 = 自己那个起点的原地（低位不受高位编辑影响）。
+        // 每处的新光标 = 自己那个起点 + 本次插入长度 + **所有更低起点**编辑的净位移。
+        //
+        // 低位插入会把高位光标整体右移，低位「替换选区」则可能左移；只加自己的
+        // 插入长度会让除最低那个之外的光标全部落在插入字符**之前**，下一次输入
+        // 就把字序写反（`multi_cursor_second_keystroke_keeps_order` 抓的就是它）。
         let mut positions = vec![0u64; n];
-        for (i, s, _) in &edits {
-            positions[*i] = s + bytes.len() as u64;
+        let mut ascending = edits.clone();
+        ascending.sort_by_key(|(_, s, _)| *s);
+        let mut shift = 0i64;
+        for (i, s, e) in &ascending {
+            let at = *s as i64 + bytes.len() as i64 + shift;
+            positions[*i] = at.max(0) as u64;
+            shift += bytes.len() as i64 - (*e as i64 - *s as i64);
         }
         self.caret = Caret::at(positions[0]);
         self.extras = positions[1..].iter().map(|p| Caret::at(*p)).collect();
