@@ -30,8 +30,8 @@
 > **改动**：`MenuState::pressed` 记住按下的 `(菜单, 行)`；按下只记录，`WM_LBUTTONUP`
 > 在同一行才执行，抬起在别处则丢弃。
 >
-> **验证**：`cargo test -p projectdocs-shell` **1004 passed / 0 failed**；
-> 该项暂无专门自动化用例（需构造菜单几何），已列为后续测试缺口。
+> **验证**：`menu_command_waits_for_release`（合成弹出层几何：按下只记录、
+> 抬起在别处不执行）；`cargo test -p projectdocs-shell` **1006 passed / 0 failed**。
 
 > ### 新增（切回窗口刷新文件树）
 >
