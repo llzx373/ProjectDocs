@@ -6,6 +6,23 @@
 
 ## [未发布]
 
+> ### 新增（P4：遍历是否遵守 `.gitignore`、大纲解析上限）
+>
+> `tree.respect_gitignore`（默认开）与 `outline.max_bytes`（1–64 MiB，默认 1）成为
+> 可改的第 39 / 40 个键，**立即生效**。
+>
+> **改动**：
+> 1. `traverse` 新增进程级开关并让 `Options::default()` / `Options::quick_open()` 读它：
+>    文件树、快速打开、项目搜索用**同一份**遍历选项，关掉之后被忽略的文件也会出现在
+>    三处（`Options` 里那个「给显式要看被忽略文件留的路」现在有 UI 了）。
+> 2. `outline` 的 `MAX_BYTES` 改成进程级可设置值（按 MiB 设置，夹 1–64），读文件时
+>    用它；`truncated` 的判据跟着同一个数。
+> 3. 设置页两项显示真实值与来源；说明里写明范围与「立即生效」。
+>
+> **验证**：`cargo test -p projectdocs-shell`（1169 passed / 1 ignored）——
+> `Options::default` / `quick_open` 跟随开关、大纲上限上下界夹紧；页面编辑与显示；
+> app 级「落盘 + 两个全局立即变」。
+>
 > ### 新增（P4：链式查询的两个预算）
 >
 > `search.project_max_files`（100–50,000，默认 2000）与

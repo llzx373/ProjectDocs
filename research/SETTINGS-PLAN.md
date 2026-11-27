@@ -236,9 +236,9 @@
    `window.remember_geometry`（退出记住窗口位置 / 尺寸）与 `restore_session`
    （启动恢复上次的标签；**光标位置暂不恢复**）、`search.context_lines`
    （结果列表上下各几行上下文）、`search.project_max_files` /
-   `search.project_max_bytes`（链式查询预算）已接入；
-   其余侧栏 / 标签项（`tree.respect_gitignore` / `sidebar.show_hidden` /
-   `outline.max_bytes`）仍是内置常量。
+   `search.project_max_bytes`（链式查询预算）、`tree.respect_gitignore`
+   （遍历遵守 `.gitignore`）与 `outline.max_bytes`（大纲解析上限）已接入；
+   只剩 `sidebar.show_hidden`（文件树是否显示隐藏文件）仍是内置常量。
 5. **P5 键位自定义**（含冲突检测）。
 6. **P6 设置文件迁移、未知键保留、导入/导出**。
 

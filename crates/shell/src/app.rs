@@ -3184,6 +3184,9 @@ fn apply_setting_live(
         }
         // **P4**：退出时记住窗口位置 / 尺寸。
         ("window.remember_geometry", Value::Bool(on)) => set_remember_geometry(*on),
+        // **P4**：文件树 / 大纲的数据项。
+        ("tree.respect_gitignore", Value::Bool(on)) => crate::traverse::set_respect_gitignore(*on),
+        ("outline.max_bytes", Value::Int(n)) => crate::outline::set_max_bytes_mb(*n as usize),
         // **P4**：链式查询的预算。
         ("search.project_max_files", Value::Int(n)) => {
             crate::chain::set_max_files_scanned(*n as usize)
@@ -6958,6 +6961,8 @@ pub fn run_window(
     crate::results::set_context_lines(prefs.results_context_lines);
     crate::chain::set_max_files_scanned(prefs.project_max_files);
     crate::chain::set_max_bytes_per_file_mb(prefs.project_max_bytes_mb);
+    crate::traverse::set_respect_gitignore(prefs.respect_gitignore);
+    crate::outline::set_max_bytes_mb(prefs.outline_max_bytes_mb);
     let run = WindowRun {
         hwnd,
         documents: crate::documents::Documents::single(buffer),
@@ -16677,6 +16682,8 @@ struct RuntimePrefs {
     results_context_lines: usize,
     project_max_files: usize,
     project_max_bytes_mb: usize,
+    respect_gitignore: bool,
+    outline_max_bytes_mb: usize,
 }
 
 impl Default for RuntimePrefs {
@@ -16717,6 +16724,8 @@ impl Default for RuntimePrefs {
             results_context_lines: 0,
             project_max_files: crate::chain::MAX_FILES_SCANNED,
             project_max_bytes_mb: 1,
+            respect_gitignore: true,
+            outline_max_bytes_mb: 1,
         }
     }
 }
@@ -16842,6 +16851,9 @@ fn startup_prefs() -> RuntimePrefs {
         )
         .clamp(100, 50_000) as usize,
         project_max_bytes_mb: crate::settings_schema::int_or(&settings, "search.project_max_bytes", 1)
+            .clamp(1, 64) as usize,
+        respect_gitignore: crate::settings_schema::bool_or(&settings, "tree.respect_gitignore", true),
+        outline_max_bytes_mb: crate::settings_schema::int_or(&settings, "outline.max_bytes", 1)
             .clamp(1, 64) as usize,
     }
 }
@@ -21981,6 +21993,50 @@ mod tests {
             .unwrap()
             .contains("search.project_max_bytes=2"));
         assert_eq!(crate::chain::max_bytes_per_file(), 2 << 20);
+        drop(gate);
+    }
+
+    #[test]
+    fn settings_edit_tree_and_outline_data_apply_immediately() {
+        let gate = with_cell_test();
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                crate::traverse::set_respect_gitignore(true);
+                crate::outline::set_max_bytes_mb(1);
+            }
+        }
+        let _guard = Guard;
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "settings-edit-tree-outline",
+            ".txt",
+            b"aa\n",
+        );
+        let mut run = run_with_one_document(&file);
+        let dir = projectdocs_testutil::TempDir::new("shell/app", "settings-edit-tree-outline");
+        let path = dir.path().join("settings.txt");
+        let hwnd = open_settings_at(&mut run, path.clone());
+        settings_query(&mut run, hwnd, "tree.respect_gitignore");
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Activate));
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Adjust(1)));
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("tree.respect_gitignore=false"));
+        assert!(!crate::traverse::respect_gitignore(), "立即生效");
+
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Focus(-1)));
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Focus(-1)));
+        for _ in 0.."tree.respect_gitignore".len() {
+            run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Backspace));
+        }
+        settings_query(&mut run, hwnd, "outline.max_bytes");
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Activate));
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Adjust(1)));
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("outline.max_bytes=2"));
+        assert_eq!(crate::outline::max_bytes(), 2 << 20);
         drop(gate);
     }
 

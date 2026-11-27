@@ -741,7 +741,11 @@ impl<S: Scanner + ?Sized> crate::filetree::DirReader for ScannerAsDirReader<'_, 
 /// 一个没法解释的现象。`#文本` 那一侧**是**跳的（[`crate::traverse::Options::text_search`]）
 /// —— 那里的判据不同（「在这个文件里搜一段文字」对二进制没意义）。
 fn root_options() -> crate::traverse::Options {
-    crate::traverse::Options::quick_open()
+    let mut opts = crate::traverse::Options::quick_open();
+    // **P4**：生产口径跟随设置 `tree.respect_gitignore`（`Options` 的预设值保持
+    // 常量，避免测试并行时被进程级开关带跑）。
+    opts.respect_gitignore = crate::traverse::respect_gitignore();
+    opts
 }
 
 /// 把一条相对路径记进池子（[`Catalog::build_with`] 的收件人）。

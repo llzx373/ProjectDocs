@@ -197,14 +197,15 @@ pub struct ReadResult {
 /// `metadata()` 是**第二次**系统调用，而且它在「文件正在被写」时给出的长度与后来
 /// 读到的不一定一致。按块读到 [`MAX_BYTES`] 就停，既不 peek 也不猜。
 pub fn read_file(path: &Path) -> std::io::Result<ReadResult> {
+    let max = max_bytes();
     let mut file = std::fs::File::open(path)?;
     OUTLINE_READS.fetch_add(1, Ordering::Relaxed);
     let mut bytes = Vec::with_capacity(64 * 1024);
     // `take` 让「读到上界」与「读完了」在返回值上分得开：`read_to_end` 返回的
     // 长度恰好等于上界时，我们不知道文件是不是还有内容 —— 再读一个字节才知道。
-    let mut limited = (&mut file).take(MAX_BYTES as u64);
+    let mut limited = (&mut file).take(max as u64);
     limited.read_to_end(&mut bytes)?;
-    let truncated = if bytes.len() < MAX_BYTES {
+    let truncated = if bytes.len() < max {
         false
     } else {
         // 恰好读满：再多读一个字节判「是不是真的还有」。
@@ -224,6 +225,22 @@ pub fn read_file(path: &Path) -> std::io::Result<ReadResult> {
 /// 是「读」的上界，那个数是「认」的上界，两者分开报（与 2.3 的 `#文本` 同一条纪律：
 /// 「读了 1 MiB」与「命中数封顶」是两件事）。
 pub const MAX_BYTES: usize = 1 << 20;
+
+/// **P4**：设置项 `outline.max_bytes`（MiB）的当前值。
+static MAX_BYTES_SETTING: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(MAX_BYTES);
+
+/// 当前大纲解析上限（字节；1–64 MiB）。
+pub fn max_bytes() -> usize {
+    MAX_BYTES_SETTING
+        .load(std::sync::atomic::Ordering::Relaxed)
+        .clamp(1 << 20, 64 << 20)
+}
+
+/// 装当前大纲解析上限（按 MiB 给，夹 1–64）。
+pub fn set_max_bytes_mb(mb: usize) {
+    MAX_BYTES_SETTING.store(mb.clamp(1, 64) * (1 << 20), std::sync::atomic::Ordering::Relaxed);
+}
 
 /// 最多认多少个标题。
 ///
@@ -1219,6 +1236,22 @@ pub(crate) fn outline_reads_lock() -> std::sync::MutexGuard<'static, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_outline_budget_is_range_checked() {
+        assert_eq!(max_bytes(), MAX_BYTES, "缺省 1 MiB");
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                set_max_bytes_mb(1);
+            }
+        }
+        let _g = Guard;
+        set_max_bytes_mb(0);
+        assert_eq!(max_bytes(), 1 << 20, "下界");
+        set_max_bytes_mb(999);
+        assert_eq!(max_bytes(), 64 << 20, "上界");
+    }
 
     /// 把所有标题摊成 `(层级, 行号, 文字)` 便于逐条断言。
     fn heads(src: &str) -> Vec<(u8, u64, String)> {

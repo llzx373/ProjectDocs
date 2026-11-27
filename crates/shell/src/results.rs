@@ -1375,6 +1375,8 @@ pub fn run(
     let opts = crate::traverse::Options {
         // **`want_dirs = false`**：见本函数文档。
         want_dirs: false,
+        // **P4**：项目搜索跟随设置 `tree.respect_gitignore`。
+        respect_gitignore: crate::traverse::respect_gitignore(),
         ..crate::traverse::Options::quick_open()
     };
     let mut files: Vec<String> = Vec::new();

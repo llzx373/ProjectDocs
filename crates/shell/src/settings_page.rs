@@ -347,6 +347,10 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
     );
     let (project_max_bytes_mb, project_max_bytes_mb_source) =
         pref_int(file, "search.project_max_bytes", 1);
+    let (respect_gitignore, respect_gitignore_source) =
+        pref_bool(file, "tree.respect_gitignore", true);
+    let (outline_max_bytes_mb, outline_max_bytes_mb_source) =
+        pref_int(file, "outline.max_bytes", 1);
     let (tree_refresh_on_activate, tree_refresh_on_activate_source) =
         pref_bool(file, "tree.refresh_on_activate", true);
     let (search_case, search_case_source) = pref_bool(file, "search.default_case_sensitive", false);
@@ -865,12 +869,25 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
         "侧栏宽度（120–600）；窄窗口仍按客户区一半夹住；立即生效",
         false,
     );
-    b.builtin(
+    b.add_raw(
+        "tree.respect_gitignore",
+        Category::Panels,
+        if respect_gitignore { "开" } else { "关" },
+        if respect_gitignore { "true" } else { "false" },
+        respect_gitignore_source,
+        "true",
+        "文件树 / 项目搜索遵守 `.gitignore`（逐级合并）；关掉后连被忽略的文件也能看到；立即生效",
+        false,
+    );
+    b.add_raw(
         "outline.max_bytes",
         Category::Panels,
-        format!("{} MiB", crate::outline::MAX_BYTES >> 20),
-        "1 MiB",
-        "大纲解析上限；超过的部分不参与标题抽取",
+        format!("{outline_max_bytes_mb} MiB"),
+        outline_max_bytes_mb.to_string(),
+        outline_max_bytes_mb_source,
+        "1",
+        "大纲解析上限（1–64 MiB）；超过的部分不参与标题抽取；立即生效",
+        false,
     );
     b.add_raw(
         "preview.width",
@@ -1673,6 +1690,9 @@ pub fn display_value(key: &str, value: &crate::settings_schema::Value) -> String
         ("search.context_lines", Value::Int(n)) => format!("{n} 行"),
         ("search.project_max_files", Value::Int(n)) => format!("{n} 个文件"),
         ("search.project_max_bytes", Value::Int(n)) => format!("{n} MiB"),
+        ("tree.respect_gitignore", Value::Bool(true)) => "开".to_string(),
+        ("tree.respect_gitignore", Value::Bool(false)) => "关".to_string(),
+        ("outline.max_bytes", Value::Int(n)) => format!("{n} MiB"),
         ("tree.refresh_on_activate", Value::Bool(true)) => "开".to_string(),
         ("tree.refresh_on_activate", Value::Bool(false)) => "关".to_string(),
         ("search.default_case_sensitive", Value::Bool(true)) => "开".to_string(),

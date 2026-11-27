@@ -258,6 +258,9 @@ fn apply_labels_are_stable() {
             "search.project_max_files" | "search.project_max_bytes" => {
                 assert_eq!(spec.apply, Apply::Live, "{}", spec.key)
             }
+            "tree.respect_gitignore" | "outline.max_bytes" => {
+                assert_eq!(spec.apply, Apply::Live, "{}", spec.key)
+            }
             other => panic!("schema 里多了一个没有应用时机的键：{other}"),
         }
     }

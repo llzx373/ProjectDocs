@@ -238,6 +238,20 @@ pub struct Options {
     pub probe_binaries: bool,
 }
 
+/// **P4**：设置项 `tree.respect_gitignore` 的当前值（启动装一次；改设置立即生效）。
+static RESPECT_GITIGNORE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+/// 当前遍历是否遵守 `.gitignore`。
+pub fn respect_gitignore() -> bool {
+    RESPECT_GITIGNORE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// 装「遍历遵守 `.gitignore`」开关。
+pub fn set_respect_gitignore(on: bool) {
+    RESPECT_GITIGNORE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 impl Default for Options {
     fn default() -> Self {
         Self {
@@ -625,6 +639,15 @@ fn read_gitignore(dir: &Path) -> Result<Vec<u8>, std::io::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_gitignore_switch_defaults_to_on_and_round_trips() {
+        // 这里**不**翻转全局：`Options` 的预设值不读它（生产调用点显式覆盖），
+        // 翻转会与并行跑着的遍历 / 快速打开测试抢同一个进程级值。
+        assert!(respect_gitignore(), "缺省遵守");
+        assert!(Options::default().respect_gitignore);
+        assert!(Options::quick_open().respect_gitignore);
+    }
     use std::collections::BTreeMap;
 
     /// 一个可控的目录树：`相对路径 → 那一层的 (名字, 是目录)`。
