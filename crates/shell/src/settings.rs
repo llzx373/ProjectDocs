@@ -156,14 +156,29 @@ pub fn path() -> Option<std::path::PathBuf> {
     })
 }
 
-/// 读设置文件；不存在 / 读不到 / 没有 `LOCALAPPDATA` → `None`。
+/// 设置文件的大小上限（字节）。
 ///
-/// 生产路径目前只有 `save_format::limit_mb` 与设置页 P1 的快照在用（后者拿的是
-/// 原文，因为 `resolve_convert_limit` 的判据就是「文件里那一行」）。P2 起设置页
-/// 用这个返回值做**改写**的底稿 —— 于是「读进来的未知键」与「写回去的未知键」
-/// 是同一份对象，不经过文本转手。
+/// 设置文件是**用户可改的**，而它现在在首帧之前读一次（`app::startup_prefs`）：
+/// 一行手滑写进去几 MB 的垃圾不该拖慢启动。超过上限按「没有设置」处理 ——
+/// 与「文件不存在」同一条路径。
+pub const MAX_BYTES: u64 = 64 * 1024;
+
+/// 读设置文件；不存在 / 读不到 / 太大 / 没有 `LOCALAPPDATA` → `None`。
+///
+/// 生产路径现在有三处：`save_format::limit_mb`、`app::startup_prefs`（首帧前的
+/// 两项偏好）与设置页的写通道（它拿返回值做**改写**的底稿 —— 于是「读进来的
+/// 未知键」与「写回去的未知键」是同一份对象，不经过文本转手）。
 pub fn load() -> Option<Settings> {
-    let text = std::fs::read_to_string(path()?).ok()?;
+    load_at(&path()?)
+}
+
+/// 读指定路径（`load` 的实现；测试不碰真实 `%LOCALAPPDATA%`）。
+pub fn load_at(path: &std::path::Path) -> Option<Settings> {
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() > MAX_BYTES {
+        return None;
+    }
+    let text = std::fs::read_to_string(path).ok()?;
     Some(Settings::parse(&text))
 }
 
@@ -341,5 +356,25 @@ mod tests {
         let name = temp.file_name().unwrap().to_string_lossy();
         assert!(name.starts_with("settings.txt.pdcset."));
         assert!(name.ends_with(&std::process::id().to_string()));
+    }
+    #[test]
+    fn load_at_reads_a_small_file() {
+        let dir = projectdocs_testutil::TempDir::new("shell/settings", "load-small");
+        let path = dir.path().join("settings.txt");
+        std::fs::write(&path, "theme=light\n").unwrap();
+        let loaded = load_at(&path).expect("小文件必须读出来");
+        assert_eq!(loaded.get("theme"), Some("light"));
+    }
+
+    #[test]
+    fn load_at_ignores_a_file_over_the_size_cap() {
+        let dir = projectdocs_testutil::TempDir::new("shell/settings", "load-cap");
+        let path = dir.path().join("settings.txt");
+        // 第一行是一个合法设置：如果实现「先读后截断」，它会出现在返回值里 ——
+        // 断言 `None` 才能区分「整份忽略」与「读了前 64 KiB」。
+        let mut text = String::from("theme=light\n");
+        text.push_str(&"#".repeat(MAX_BYTES as usize));
+        std::fs::write(&path, &text).unwrap();
+        assert!(load_at(&path).is_none(), "超过上限按没有设置处理");
     }
 }

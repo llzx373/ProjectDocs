@@ -219,9 +219,29 @@ fn apply_labels_are_stable() {
                 assert_eq!(spec.apply, Apply::NextOpen, "{}", spec.key)
             }
             "convert_limit_mb" => assert_eq!(spec.apply, Apply::NextSave),
+            "mouse_wheel_lines" | "caret_blink_ms" => {
+                assert_eq!(spec.apply, Apply::Live, "{}", spec.key)
+            }
             other => panic!("schema 里多了一个没有应用时机的键：{other}"),
         }
     }
+}
+
+#[test]
+fn int_or_falls_back_on_missing_invalid_or_unknown_keys() {
+    let settings = Settings::default();
+    assert_eq!(int_or(&settings, "mouse_wheel_lines", 3), 3, "没写 = 默认");
+    let settings = Settings::parse("mouse_wheel_lines=7\n");
+    assert_eq!(int_or(&settings, "mouse_wheel_lines", 3), 7);
+    let settings = Settings::parse("mouse_wheel_lines=99\n");
+    assert_eq!(
+        int_or(&settings, "mouse_wheel_lines", 3),
+        3,
+        "越界必须回落默认（启动路径没有地方显示错误）"
+    );
+    let settings = Settings::parse("mouse_wheel_lines=abc\n");
+    assert_eq!(int_or(&settings, "mouse_wheel_lines", 3), 3);
+    assert_eq!(int_or(&Settings::default(), "not_a_key", 9), 9);
 }
 
 #[test]

@@ -11,7 +11,7 @@
 //! # 为什么只有「已接线」的键在这里
 //!
 //! 一个键进了 schema、页面就能改它，用户会期待「改了有用」。所以本表只收 P2
-//! **真的会生效**的五个键（主题 / 软换行 / 转码上限 / 缩进风格 / 缩进宽度）。
+//! **真的会生效**的七个键（主题 / 软换行 / 转码上限 / 缩进风格 / 缩进宽度 / 滚轮行数 /`n//! 光标闪烁）。
 //! 计划里其余几十项留在 `settings_page` 的展示表里标「未接线」，等对应的 P3/P4
 //! 批次接上读写路径后再搬进来 —— 那比提前声明一堆「能改但没用」的键诚实。
 //!
@@ -145,6 +145,23 @@ pub static SPECS: &[Spec] = &[
         },
         default: "1024",
         apply: Apply::NextSave,
+    },
+    // **P2 第二轮**：滚轮行数与光标闪烁 —— 两项都是「启动时读、改完立即生效」的
+    // 运行时偏好（见 `app::startup_prefs` 与 `app::apply_setting_live`）。
+    Spec {
+        key: "mouse_wheel_lines",
+        kind: Kind::Int { min: 1, max: 20 },
+        default: "3",
+        apply: Apply::Live,
+    },
+    Spec {
+        key: "caret_blink_ms",
+        kind: Kind::Int {
+            min: 200,
+            max: 2000,
+        },
+        default: "530",
+        apply: Apply::Live,
     },
 ];
 
@@ -326,6 +343,21 @@ pub fn prev(spec: &Spec, value: &Value) -> Value {
 /// 这个值是不是默认值（页面的「恢复默认」只在它上面才有意义）。
 pub fn is_default(spec: &Spec, value: &Value) -> bool {
     parse(spec, spec.default).map(|d| d == *value).unwrap_or(false)
+}
+
+/// 读一个整数设置；缺失或非法 → `fallback`。
+///
+/// 启动路径用它（`startup_prefs`）：那里没有地方显示错误，也不该因为一行手改坏
+/// 的设置就拒绝启动 —— 与 [`read`] 的「写了但非法 = 错误」不同，这一条是
+/// 「**读不到就用默认值**」的显式版本。
+pub fn int_or(settings: &Settings, key: &str, fallback: i32) -> i32 {
+    let Some(spec) = spec(key) else {
+        return fallback;
+    };
+    match read(settings, spec) {
+        Ok(Value::Int(n)) => n as i32,
+        _ => fallback,
+    }
 }
 
 #[cfg(test)]

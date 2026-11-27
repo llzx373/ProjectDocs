@@ -291,6 +291,11 @@ impl Live {
 /// 写通道），于是「打开页面之前零 IO」是一条看得见的形状。
 pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live) -> Vec<Item> {
     let mut b = Builder::default();
+    // **P2**：两项运行时偏好的当前值与来源（缺省 = 默认值，文件里有 = 设置文件）。
+    let (caret_blink, caret_blink_source) =
+        pref_int(file, "caret_blink_ms", crate::app::CARET_BLINK_MS as i32);
+    let (wheel_lines, wheel_lines_source) =
+        pref_int(file, "mouse_wheel_lines", crate::app::DEFAULT_WHEEL_LINES);
 
     // ── 1. 外观 ──────────────────────────────────────────────────────────
     // 主题：环境变量给的**启动值**与屏幕上的**当前值**可能是两个（`F6` 改过）。
@@ -358,12 +363,15 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
         "true",
         "行号槽开关；当前没有关闭入口",
     );
-    b.builtin(
+    b.add_raw(
         "caret_blink_ms",
         Category::Appearance,
-        format!("{} ms", crate::app::CARET_BLINK_MS),
-        "530 ms",
-        "光标闪烁周期（半个周期；只让光标格失效）",
+        format!("{caret_blink} ms"),
+        caret_blink.to_string(),
+        caret_blink_source,
+        "530",
+        "光标闪烁半周期；改完立即按新间隔重装定时器",
+        false,
     );
     b.builtin(
         "scrollbar.width",
@@ -447,12 +455,15 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
         "软换行；Alt+Z 切换当前文档，偏好只在本会话有效",
         false,
     );
-    b.builtin(
+    b.add_raw(
         "mouse_wheel_lines",
         Category::Editor,
-        format!("{} 行", crate::app::WHEEL_LINES),
-        "3 行",
-        "滚轮一格的正文行数（高精度滚轮按分数累积）",
+        format!("{wheel_lines} 行/格"),
+        wheel_lines.to_string(),
+        wheel_lines_source,
+        "3",
+        "滚轮一格的正文行数（高精度滚轮按分数累积）；改完立即生效",
+        false,
     );
     b.builtin(
         "multi_cursor_limit",
@@ -1286,6 +1297,27 @@ impl Page {
     }
 }
 
+/// 读一项整数设置 → `(值, 来源)`。
+///
+/// 非法值按默认值算 —— 与启动路径（`settings_schema::int_or`）同一条判据：
+/// 页面显示的那个数必须就是**真正生效**的那个数。
+fn pref_int(
+    file: Option<&crate::settings::Settings>,
+    key: &str,
+    default: i32,
+) -> (i32, Source) {
+    let Some(spec) = crate::settings_schema::spec(key) else {
+        return (default, Source::Default);
+    };
+    match file {
+        Some(settings) => match crate::settings_schema::read(settings, spec) {
+            Ok(crate::settings_schema::Value::Int(n)) => (n as i32, Source::File),
+            _ => (default, Source::Default),
+        },
+        None => (default, Source::Default),
+    }
+}
+
 /// 布尔结果 → [`Outcome`]。
 fn changed(changed: bool) -> Outcome {
     if changed {
@@ -1309,6 +1341,8 @@ pub fn display_value(key: &str, value: &crate::settings_schema::Value) -> String
         ("indent.style", Value::Enum("tabs")) => "Tab".to_string(),
         ("indent.width", Value::Int(n)) => format!("{n} 空格"),
         ("convert_limit_mb", Value::Int(n)) => format!("{n} MB"),
+        ("mouse_wheel_lines", Value::Int(n)) => format!("{n} 行/格"),
+        ("caret_blink_ms", Value::Int(n)) => format!("{n} ms"),
         (_, other) => other.render(),
     }
 }

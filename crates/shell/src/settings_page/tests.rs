@@ -517,6 +517,30 @@ fn enum_adjustment_wraps_and_integer_adjustment_clamps() {
 }
 
 #[test]
+fn runtime_prefs_are_editable_ints_with_live_apply() {
+    let mut page = fresh_page();
+    focus_item(&mut page, "mouse_wheel_lines");
+    assert_eq!(page.selected_item().unwrap().key, "mouse_wheel_lines");
+    let edit = edit_of(page.apply(Action::Adjust(1), 10));
+    assert_eq!(edit.value, Value::Int(4));
+    assert_eq!(edit.apply, Apply::Live);
+    assert!(page.commit_edit(&edit));
+    let item = page.selected_item().unwrap();
+    assert_eq!(item.value, "4 行/格");
+    assert_eq!(item.raw.as_deref(), Some("4"));
+    assert_eq!(item.source, Source::File);
+
+    let mut page = fresh_page();
+    focus_item(&mut page, "caret_blink_ms");
+    assert_eq!(page.selected_item().unwrap().key, "caret_blink_ms");
+    let edit = edit_of(page.apply(Action::Adjust(1), 10));
+    assert_eq!(edit.value, Value::Int(531));
+    assert_eq!(edit.apply, Apply::Live);
+    assert!(page.commit_edit(&edit));
+    assert_eq!(page.selected_item().unwrap().value, "531 ms");
+}
+
+#[test]
 fn env_sourced_items_refuse_edits_and_explain_why() {
     let env = Env::from_pairs(&[("PDC_THEME", "monokai")]);
     let live = Live {
@@ -588,13 +612,16 @@ fn only_schema_backed_items_are_editable() {
     assert!(builtin.blocked_reason().unwrap().contains("内置"));
     let planned = page.items().iter().find(|i| i.key == "minimap").unwrap();
     assert!(planned.blocked_reason().unwrap().contains("未接线"));
-    // 五个已接线的键都可改（默认来源）。
+    // 七个已接线的键都可改（默认来源）。
     for key in [
         "theme",
         "wrap",
         "indent.style",
         "indent.width",
         "convert_limit_mb",
+        // **P2 第二轮**：两项运行时偏好。
+        "mouse_wheel_lines",
+        "caret_blink_ms",
     ] {
         let item = page.items().iter().find(|i| i.key == key).unwrap();
         assert!(item.editable(), "{key} 应该可改（来源 {:?}）", item.source);

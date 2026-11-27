@@ -1532,6 +1532,18 @@ pub struct WindowRun {
     pub chrome: crate::chrome_mode::ChromeMode,
     /// DPI 感知是否设置成功。
     pub dpi_ok: bool,
+    /// **P2**：滚轮一格滚几行。启动时从 `settings.txt` 的 `mouse_wheel_lines`
+    /// 读（缺省 [`DEFAULT_WHEEL_LINES`]），设置页可改、立即生效。
+    ///
+    /// # 为什么它是 `WindowRun` 的字段而不是全局常量
+    ///
+    /// `WHEEL_LINES` 原先是一个 `const`，改设置就只能重启。放进 `WindowRun`
+    /// 之后「改值」与「下一次滚动读到几行」之间没有缓存要同步 —— 而全局可变
+    /// 状态会让并行的单测互相污染（滚动步长的测试是有的）。
+    pub wheel_lines: i32,
+    /// **P2**：光标闪烁半周期（毫秒）。启动时读 `caret_blink_ms`（缺省
+    /// [`CARET_BLINK_MS`]），设置页可改：改完按新间隔**重装**定时器。
+    pub caret_blink_ms: u32,
     /// 首帧是否是「真的画了」（`false` = 首帧是空窗口，不该出现在合格版本里）。
     pub painted: bool,
     /// 首帧的绘制事实。
@@ -3074,8 +3086,32 @@ fn apply_setting_live(
             }
         }
         ("wrap", Value::Bool(on)) => set_wrap_live(hwnd, run, *on),
+        // **P2**：两项运行时偏好。滚轮行数只改字段（下一次滚动就读到新值）；
+        // 光标闪烁要重装定时器 —— 旧的 `Drop` 会 `KillTimer`，所以必须先清空。
+        ("mouse_wheel_lines", Value::Int(n)) => run.wheel_lines = *n as i32,
+        ("caret_blink_ms", Value::Int(n)) => {
+            run.caret_blink_ms = (*n).max(1) as u32;
+            rearm_caret_timer(hwnd, run);
+        }
         _ => {}
     }
+}
+
+/// 按 `run.caret_blink_ms` 重装光标闪烁定时器。
+///
+/// # 为什么先 `None` 再装
+///
+/// [`Timer`] 的 `Drop` 会 `KillTimer`。如果直接 `run.caret_timer = Timer::every(..)`，
+/// 右边先执行（`SetTimer` 同一个 id 只是**改**间隔），随后旧值被丢弃 → 一次
+/// `KillTimer` 把刚装的定时器杀掉：光标从此不再闪。先清空再装，顺序就不会错。
+fn rearm_caret_timer(hwnd: HWND, run: &mut WindowRun) {
+    run.caret_timer = None;
+    // 测试里没有窗口（`HWND` 是空指针）：`SetTimer(NULL, ..)` 会建一个**线程**
+    // 定时器，测试进程里没人收那条消息 —— 直接不装。
+    if hwnd.0.is_null() {
+        return;
+    }
+    run.caret_timer = Timer::every(hwnd, CARET_TIMER_ID, run.caret_blink_ms);
 }
 
 /// 把主题切到指定的那一套（`F6` 是「下一套」，这里是「就是这一套」）。
@@ -3142,7 +3178,7 @@ fn settings_action(hwnd: HWND, run: &mut WindowRun, action: crate::settings_page
     }
 }
 
-/// 滚轮滚设置项列表（一格 = `WHEEL_LINES` 项，方向与正文一致）。
+/// 滚轮滚设置项列表（一格 = `wheel_lines_of` 项，方向与正文一致）。
 fn settings_scroll(hwnd: HWND, run: &mut WindowRun, lines: i32) {
     if lines == 0 || run.settings.is_none() {
         return;
@@ -3150,7 +3186,7 @@ fn settings_scroll(hwnd: HWND, run: &mut WindowRun, lines: i32) {
     let scale = projectdocs_platform::dpi_scale(hwnd);
     let scale = if scale > 0.0 { scale } else { 1.0 };
     let capacity = settings_capacity(hwnd, scale);
-    let delta = -lines.saturating_mul(WHEEL_LINES);
+    let delta = -lines.saturating_mul(wheel_lines_of(run));
     let changed = run
         .settings
         .as_mut()
@@ -3592,7 +3628,7 @@ fn translate_scroll_composed(
         .position(|r| r.line == top && r.seg_index == top_seg)
         .or_else(|| rows.iter().position(|r| r.line == top))?;
     let step = match request {
-        ScrollRequest::Lines(n) => i64::from(n) * i64::from(WHEEL_LINES).max(1),
+        ScrollRequest::Lines(n) => i64::from(n) * i64::from(wheel_lines_of(run)),
         ScrollRequest::Page(p) => i64::from(p) * page_rows as i64,
         ScrollRequest::ToEnd | ScrollRequest::ToPosition { .. } => return None,
         ScrollRequest::ToLine(_) => unreachable!("上面已经返回"),
@@ -3660,7 +3696,7 @@ fn translate_scroll(
     let top_screen = folds.screen_of(current_top);
     match request {
         crate::scroll::ScrollRequest::Lines(n) => {
-            let step = i64::from(n) * i64::from(WHEEL_LINES).max(1);
+            let step = i64::from(n) * i64::from(wheel_lines_of(run));
             let target = screen_plus(top_screen, step);
             (
                 crate::scroll::ScrollRequest::ToLine(folds.disp(target)),
@@ -6365,7 +6401,7 @@ fn results_scroll(hwnd: HWND, run: &mut WindowRun, lines: i32) {
         let guard = state.list.lock().unwrap_or_else(|e| e.into_inner());
         crate::results::rows_to_count(&guard)
     };
-    // 一“格”= 一屏的 3/4（与 `WHEEL_LINES` 同一量级），一“页”= 一屏。
+    // 一“格”= 一屏的 3/4（与滚轮一格同一量级），一“页”= 一屏。
     let step = if lines.abs() >= 1 && lines.unsigned_abs() == 1 {
         capacity.max(1)
     } else {
@@ -6756,6 +6792,10 @@ pub fn run_window(
     // **批次 1.1**：单文档路径等价于 `Documents::single(Buffer::new(..))` ——
     // 一个缓冲、`active = 0`、没有待重建标记。行为与上一版逐字节一致。
     let buffer = crate::documents::Buffer::new(opened, editing, std::path::PathBuf::from(path));
+    // **P2**：滚轮行数与光标闪烁要在**首帧之前**就位（第一格滚轮就得按用户的设置
+    // 走）。计划允许「首帧前只读一个小文件」：这里读一次 `settings.txt`（≤ 64 KiB，
+    // 见 `settings::load` 的上限），不扫目录、不碰最近文件。
+    let prefs = startup_prefs();
     let run = WindowRun {
         hwnd,
         documents: crate::documents::Documents::single(buffer),
@@ -6763,11 +6803,13 @@ pub fn run_window(
         // **阶段六批次 1**：模式在进程生命周期里不变，这里存一份权威值。
         chrome,
         dpi_ok,
+        wheel_lines: prefs.wheel_lines,
+        caret_blink_ms: prefs.caret_blink_ms,
         painted,
         first_frame,
         committed,
         index_timer: timer,
-        caret_timer: Timer::every(hwnd, CARET_TIMER_ID, CARET_BLINK_MS),
+        caret_timer: Timer::every(hwnd, CARET_TIMER_ID, prefs.caret_blink_ms),
         title_base: title.to_string(),
         title_shown: String::new(),
         asking_close: false,
@@ -16145,7 +16187,43 @@ fn install_trace(trace: &mut StartupTrace) -> TraceGuard {
 // ── R5：滚动 / 跳转 / 输入条 ──────────────────────────────────────────────
 
 /// 滚轮一格几行（需求的取值）。设置页读它显示「滚轮一格 = 3 行」。
-pub(crate) const WHEEL_LINES: i32 = 3;
+pub(crate) const DEFAULT_WHEEL_LINES: i32 = 3;
+
+/// **P2**：滚轮一格滚几行（设置页可改；[`WindowRun::wheel_lines`] 的唯读法）。
+///
+/// 再夹一次范围：文件里的值可能被手改过（schema 只在**写**的时候校验，启动读
+/// 时非法值已经回落默认），这里防的是 `run.wheel_lines` 被别处改坏。
+fn wheel_lines_of(run: &WindowRun) -> i32 {
+    run.wheel_lines.clamp(1, 20)
+}
+
+/// 首帧之前就要就位的运行时偏好（滚轮行数 / 光标闪烁）。
+#[derive(Debug, Clone, Copy)]
+struct RuntimePrefs {
+    wheel_lines: i32,
+    caret_blink_ms: u32,
+}
+
+/// 从 `settings.txt` 读一次首帧前的偏好；读不到 / 非法 → 缺省值。
+///
+/// 这是**唯一**一处「启动时读设置」：计划允许「首帧前只读一个小文件」，而滚轮
+/// 与光标闪烁若等到用户第一次按 `Ctrl+,` 才生效，就等于没接线。
+fn startup_prefs() -> RuntimePrefs {
+    let settings = crate::settings::load().unwrap_or_default();
+    RuntimePrefs {
+        wheel_lines: crate::settings_schema::int_or(
+            &settings,
+            "mouse_wheel_lines",
+            DEFAULT_WHEEL_LINES,
+        ),
+        caret_blink_ms: crate::settings_schema::int_or(
+            &settings,
+            "caret_blink_ms",
+            CARET_BLINK_MS as i32,
+        )
+        .max(1) as u32,
+    }
+}
 
 /// 一次滚动/跳转请求的入口：**主线程调用**（不是窗口过程）。
 ///
@@ -16188,6 +16266,10 @@ pub fn apply_scroll(hwnd: HWND, run: &mut WindowRun, request: crate::scroll::Scr
     });
     // **批次 1.1**：`doc`、`index`、`file_len` 取自**同一个缓冲**。这是「切换文档
     // 之后滚动位置与索引互不污染」的落点：滚动写回的是当前缓冲自己的 `view`。
+    //
+    // **P2**：滚轮行数先取出来（`run` 马上要按 `&mut` 借给 `documents`，
+    // 借出之后不能再读 `run.wheel_lines`）。
+    let wheel_lines = wheel_lines_of(run);
     let Some(buf) = run.documents.active_mut() else {
         return;
     };
@@ -16208,7 +16290,7 @@ pub fn apply_scroll(hwnd: HWND, run: &mut WindowRun, request: crate::scroll::Scr
         index,
         file_len,
     };
-    let out = crate::scroll::scroll(&current, &mut ctx, request, WHEEL_LINES);
+    let out = crate::scroll::scroll(&current, &mut ctx, request, wheel_lines);
     let new_top = out.viewport.top_line;
     let bytes = out.viewport.bytes_read;
     // **批次 4.2**：目标被折叠时，状态栏说一句为什么没跳过去。
@@ -17043,6 +17125,8 @@ mod tests {
             // 于是这些测试测的仍是「今天那条路径」。
             chrome: crate::chrome_mode::ChromeMode::Classic,
             dpi_ok: true,
+            wheel_lines: DEFAULT_WHEEL_LINES,
+            caret_blink_ms: CARET_BLINK_MS,
             painted: true,
             first_frame: FrameStats::default(),
             committed: true,
@@ -19901,7 +19985,7 @@ mod tests {
         run_op(hwnd, &mut run, ScrollOp::SettingsScroll(-1));
         assert_eq!(
             run.settings.as_ref().unwrap().selected(),
-            1 + WHEEL_LINES as usize
+            1 + wheel_lines_of(&run) as usize
         );
         run_op(hwnd, &mut run, ScrollOp::Settings(Action::Home));
         assert_eq!(run.settings.as_ref().unwrap().selected(), 0);
@@ -20238,6 +20322,75 @@ mod tests {
                 .unwrap_or_default();
             assert!(status.contains("没有保存"), "状态栏：{status}");
         });
+        drop(gate);
+    }
+
+    #[test]
+    fn settings_edit_wheel_lines_persists_and_updates_the_scroll_step() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "settings-edit-wheel",
+            ".txt",
+            b"l0\nl1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\n",
+        );
+        let mut run = run_for_sidebar_tests(&file);
+        let dir = projectdocs_testutil::TempDir::new("shell/app", "settings-edit-wheel");
+        let path = dir.path().join("settings.txt");
+        let hwnd = open_settings_at(&mut run, path.clone());
+        settings_query(&mut run, hwnd, "mouse_wheel_lines");
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Activate));
+        assert_eq!(
+            run.settings.as_ref().unwrap().selected_item().unwrap().key,
+            "mouse_wheel_lines"
+        );
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Adjust(1)));
+        // ① 盘上 3 → 4，`WindowRun` 也更新了（下一次滚动就读到 4）。
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("mouse_wheel_lines=4"));
+        assert_eq!(run.wheel_lines, 4);
+        // ② 滚一格真的走 4 行（不是常量 3）。
+        {
+            let mut run = run;
+            with_cell(|c| {
+                let s = c.state.as_mut().unwrap();
+                s.viewport.top_line = 0;
+                s.viewport.page_rows = 4;
+                s.viewport.columns = 80;
+            });
+            apply_scroll(hwnd, &mut run, crate::scroll::ScrollRequest::Lines(1));
+            assert_eq!(viewport_top_line(&run), 4, "一格 = 设置里的 4 行");
+            run.wheel_lines = 1;
+            apply_scroll(hwnd, &mut run, crate::scroll::ScrollRequest::Lines(-1));
+            assert_eq!(viewport_top_line(&run), 3, "把设置改小，步长立刻跟着变");
+        }
+        drop(gate);
+    }
+
+    #[test]
+    fn settings_edit_caret_blink_persists_and_updates_the_interval() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "settings-edit-caret",
+            ".txt",
+            b"aa\n",
+        );
+        let mut run = run_with_one_document(&file);
+        let dir = projectdocs_testutil::TempDir::new("shell/app", "settings-edit-caret");
+        let path = dir.path().join("settings.txt");
+        let hwnd = open_settings_at(&mut run, path.clone());
+        settings_query(&mut run, hwnd, "caret_blink_ms");
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Activate));
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Adjust(1)));
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("caret_blink_ms=531"));
+        assert_eq!(run.caret_blink_ms, 531);
+        // 测试里没有窗口：`rearm_caret_timer` 不装定时器（否则会留下线程定时器），
+        // 但字段已经按新间隔更新。
+        assert!(run.caret_timer.is_none());
         drop(gate);
     }
 
