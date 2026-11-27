@@ -262,7 +262,9 @@ fn apply_labels_are_stable() {
                 assert_eq!(spec.apply, Apply::Live, "{}", spec.key)
             }
             "sidebar.show_hidden" => assert_eq!(spec.apply, Apply::Live, "{}", spec.key),
-            "keymap.custom" => assert_eq!(spec.apply, Apply::Restart, "{}", spec.key),
+            "keymap.custom" | "keymap.preset" => {
+                assert_eq!(spec.apply, Apply::Restart, "{}", spec.key)
+            }
             other => panic!("schema 里多了一个没有应用时机的键：{other}"),
         }
     }

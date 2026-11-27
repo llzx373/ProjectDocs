@@ -926,6 +926,8 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
     );
 
     // ── 8. 键位 ──────────────────────────────────────────────────────────
+    let (keymap_preset, keymap_preset_source) =
+        pref_enum(file, "keymap.preset", "default");
     let custom_report = crate::keymap::Report::from_text(&keymap_custom);
     b.add_raw(
         "keymap.custom",
@@ -937,12 +939,15 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
         "自定义键位：在设置文件里写 `keymap.custom=ctrl+shift+p=quick_open;alt+s=save`；页面只读显示条数 / 写错行 / 冲突；需重启",
         true,
     );
-    b.planned(
+    b.add_raw(
         "keymap.preset",
         Category::Keys,
-        "固定键位（自定义未实现）",
+        keymap_preset,
+        keymap_preset,
+        keymap_preset_source,
         "default",
-        "键位预设 / 自定义映射；当前键位写死在 key_ops 与菜单表里",
+        "键位预设：default（Ctrl+Tab 切标签）/ vscode（Ctrl+PageDown / PageUp 切标签）；其余键位与自定义见 `keymap.custom`；需重启",
+        true,
     );
 
     // ── 9. 高级 / 性能 ───────────────────────────────────────────────────
@@ -1729,6 +1734,7 @@ pub fn display_value(key: &str, value: &crate::settings_schema::Value) -> String
         ("outline.max_bytes", Value::Int(n)) => format!("{n} MiB"),
         ("sidebar.show_hidden", Value::Bool(true)) => "开".to_string(),
         ("sidebar.show_hidden", Value::Bool(false)) => "关".to_string(),
+        ("keymap.preset", Value::Enum(name)) => name.to_string(),
         ("keymap.custom", Value::Text(text)) => {
             crate::keymap::Report::from_text(text).summary()
         }

@@ -200,7 +200,6 @@ fn every_planned_item_is_honestly_marked() {
     for key in [
         "auto_indent",
         "match_brackets",
-        "keymap.preset",
         "minimap",
     ] {
         assert!(
@@ -1323,4 +1322,15 @@ fn every_schema_key_is_listed_and_displays_its_default() {
         crate::settings_schema::SPECS.len(),
         "可改行数与 schema 键数不一致"
     );
+}
+#[test]
+fn keymap_preset_is_editable_and_restart_only() {
+    let mut page = fresh_page();
+    focus_item(&mut page, "keymap.preset");
+    assert_eq!(page.selected_item().unwrap().value, "default");
+    let edit = edit_of(page.apply(Action::Adjust(1), 10));
+    assert_eq!(edit.value, Value::Enum("vscode"));
+    assert_eq!(edit.apply, Apply::Restart);
+    assert!(page.commit_edit(&edit));
+    assert_eq!(page.selected_item().unwrap().value, "vscode");
 }

@@ -7010,6 +7010,7 @@ pub fn run_window(
     crate::outline::set_max_bytes_mb(prefs.outline_max_bytes_mb);
     crate::filetree::set_show_hidden(prefs.show_hidden);
     crate::keymap::set_custom(&prefs.keymap_custom);
+    crate::keymap::set_preset(crate::keymap::Preset::from_key(prefs.keymap_preset));
     let run = WindowRun {
         hwnd,
         documents: crate::documents::Documents::single(buffer),
@@ -10625,6 +10626,11 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
     // **P5**：自定义键位优先于硬编码分派（只认带 Ctrl / Alt 的组合键）。
     if let Some(action) = crate::keymap::resolve(vk, ctrl, shift, alt) {
         return action.command().ops();
+    }
+    match crate::keymap::override_for(vk, ctrl, shift, alt) {
+        crate::keymap::Override::Suppress => return Vec::new(),
+        crate::keymap::Override::Run(action) => return action.command().ops(),
+        crate::keymap::Override::NotHandled => {}
     }
     if prompt_open {
         // 输入条模式下只认三个键；其余一律吞掉（不让它们去滚动正文）。
@@ -16737,6 +16743,7 @@ struct RuntimePrefs {
     outline_max_bytes_mb: usize,
     show_hidden: bool,
     keymap_custom: String,
+    keymap_preset: &'static str,
 }
 
 impl Default for RuntimePrefs {
@@ -16781,6 +16788,7 @@ impl Default for RuntimePrefs {
             outline_max_bytes_mb: 1,
             show_hidden: false,
             keymap_custom: String::new(),
+            keymap_preset: "default",
         }
     }
 }
@@ -16912,6 +16920,7 @@ fn startup_prefs() -> RuntimePrefs {
             .clamp(1, 64) as usize,
         show_hidden: crate::settings_schema::bool_or(&settings, "sidebar.show_hidden", false),
         keymap_custom: settings.get("keymap.custom").unwrap_or("").to_string(),
+        keymap_preset: crate::settings_schema::enum_or(&settings, "keymap.preset", "default"),
     }
 }
 
@@ -22186,6 +22195,38 @@ mod tests {
         assert!(
             status.as_deref().unwrap_or("").contains("已恢复全部默认"),
             "状态栏要说明发生了什么：{status:?}"
+        );
+        drop(gate);
+    }
+
+    #[test]
+    fn the_vscode_preset_switches_tabs_with_page_keys() {
+        let gate = with_cell_test();
+        struct Guard(crate::keymap::Preset);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                crate::keymap::set_preset(self.0);
+            }
+        }
+        let _guard = Guard(crate::keymap::preset());
+        assert_eq!(
+            key_ops(0x09, true, false, false, false),
+            crate::commands::Command::NextTab.ops(),
+            "缺省 Ctrl+Tab 是下一个标签"
+        );
+        crate::keymap::set_preset(crate::keymap::Preset::Vscode);
+        assert!(
+            key_ops(0x09, true, false, false, false).is_empty(),
+            "vscode 组取消 Ctrl+Tab"
+        );
+        assert_eq!(
+            key_ops(0x22, true, false, false, false),
+            crate::commands::Command::NextTab.ops(),
+            "vscode 组用 Ctrl+PageDown 切下一个"
+        );
+        assert_eq!(
+            key_ops(0x53, true, false, false, false),
+            crate::commands::Command::Save.ops()
         );
         drop(gate);
     }

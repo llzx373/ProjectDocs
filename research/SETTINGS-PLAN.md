@@ -240,12 +240,14 @@
    （遍历遵守 `.gitignore`）、`outline.max_bytes`（大纲解析上限）与
    `sidebar.show_hidden`（文件树显示隐藏文件）已接入 —— **P4 全部交付**。
 5. **P5 键位自定义**（含冲突检测）。
-   **进行中（第二步）**：`crates/shell/src/keymap.rs` 交付纯逻辑 —— 16 个可重绑命令
+   **进行中（第三步）**：`crates/shell/src/keymap.rs` 交付纯逻辑 —— 16 个可重绑命令
    的清单、组合键解析 / 显示、自定义键位串解析（`ctrl+shift+p=quick_open;...`）、
    冲突检测与如实的问题清单。`keymap.custom` 已进 schema（文本、允许空串、需重启），
    `run_window` 装进进程级表，`app::key_ops` 在硬编码分派**之前**查它，设置页在
-   「键位」分类里**只读**显示摘要（条数 / 写错行 / 冲突）。尚未做：页面内编辑与
-   `keymap.preset` 预设。
+   「键位」分类里**只读**显示摘要（条数 / 写错行 / 冲突）。`keymap.preset`
+   （default / vscode）也已接线：vscode 组把标签切换改成 `Ctrl+PageDown` /
+   `Ctrl+PageUp` 并取消 `Ctrl+Tab`（其余键位两套一致，页面说明如实写明）。
+   尚未做：页面内编辑自定义键位（缺文本输入控件）。
 6. **P6 设置文件迁移、未知键保留、导入/导出**。
    **进行中（第二步）**：`version` 字段 + `migrate`（0 → 1，只做加法、不降级；
    `load_at` 读入时在内存里补版本）；`merge_into`（导入覆盖同名键、未提到的键保留、

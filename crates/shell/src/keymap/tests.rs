@@ -98,3 +98,33 @@ fn modifierless_bindings_are_rejected_and_resolve_only_installs_ok() {
     assert!(custom_bindings().is_empty());
     assert_eq!(resolve(0x55, true, true, false), None);
 }
+#[test]
+fn the_vscode_preset_switches_tabs_with_page_keys() {
+    assert_eq!(Preset::from_key("default"), Preset::Default);
+    assert_eq!(Preset::from_key("vscode"), Preset::Vscode);
+    assert_eq!(Preset::from_key("nope"), Preset::Default, "未知名字回落缺省");
+    assert_eq!(Preset::default().key(), "default");
+    assert_eq!(Preset::Vscode.label(), "VS Code 风格");
+    // Ctrl+Tab（0x09）在 vscode 组被取消；Ctrl+PageDown / PageUp 接管。
+    assert_eq!(
+        preset_override(Preset::Vscode, 0x09, true, false, false),
+        Override::Suppress
+    );
+    assert_eq!(
+        preset_override(Preset::Vscode, 0x22, true, false, false),
+        Override::Run(Action::NextTab)
+    );
+    assert_eq!(
+        preset_override(Preset::Vscode, 0x21, true, false, false),
+        Override::Run(Action::PrevTab)
+    );
+    assert_eq!(
+        preset_override(Preset::Default, 0x09, true, false, false),
+        Override::NotHandled
+    );
+    assert_eq!(
+        preset_override(Preset::Vscode, 0x53, true, false, false),
+        Override::NotHandled,
+        "Ctrl+S 不受预设影响"
+    );
+}

@@ -421,6 +421,13 @@ pub static SPECS: &[Spec] = &[
         default: "false",
         apply: Apply::Live,
     },
+    // **P5**：键位预设（当前只影响标签切换：vscode 组用 Ctrl+PageDown / PageUp）。
+    Spec {
+        key: "keymap.preset",
+        kind: Kind::Enum(crate::keymap::PRESETS),
+        default: "default",
+        apply: Apply::Restart,
+    },
     // **P5**：自定义键位（`组合键=命令;...`；空串 = 什么都没绑）。
     Spec {
         key: "keymap.custom",

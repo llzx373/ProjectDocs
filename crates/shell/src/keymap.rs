@@ -163,6 +163,79 @@ impl Action {
     }
 }
 
+/// **P5**：键位预设。当前只影响**标签切换**（这是两套键位真的不同的一条）：
+/// 缺省组是 `Ctrl+Tab` / `Ctrl+Shift+Tab`；VS Code 组是 `Ctrl+PageDown` /
+/// `Ctrl+PageUp`，并且**取消** `Ctrl+Tab`（在 VS Code 里它是「最近标签」面板，
+/// 不是单纯的下一个）。其余键位两套一致。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Preset {
+    /// 缺省（Sublime 风格）。
+    #[default]
+    Default,
+    /// VS Code 风格。
+    Vscode,
+}
+
+/// 预设的名字（设置文件里写的值）。
+pub const PRESETS: &[&str] = &["default", "vscode"];
+
+impl Preset {
+    /// 设置文件里的名字 → 预设；未知名字回落缺省。
+    pub fn from_key(key: &str) -> Preset {
+        match key {
+            "vscode" => Preset::Vscode,
+            _ => Preset::Default,
+        }
+    }
+
+    /// 预设的名字。
+    pub fn key(self) -> &'static str {
+        match self {
+            Preset::Default => "default",
+            Preset::Vscode => "vscode",
+        }
+    }
+
+    /// 给人看的中文名。
+    pub fn label(self) -> &'static str {
+        match self {
+            Preset::Default => "缺省（Sublime 风格）",
+            Preset::Vscode => "VS Code 风格",
+        }
+    }
+}
+
+/// 预设对某个组合键的处置。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Override {
+    /// 预设不管这个组合键（落回硬编码分派）。
+    NotHandled,
+    /// 预设**取消**这个组合键。
+    Suppress,
+    /// 预设把它绑到某个动作。
+    Run(Action),
+}
+
+/// 预设对 `(vk, 修饰键)` 的处置。
+pub fn preset_override(
+    preset: Preset,
+    vk: u16,
+    ctrl: bool,
+    _shift: bool,
+    alt: bool,
+) -> Override {
+    if preset == Preset::Vscode && ctrl && !alt {
+        // VK_TAB / VK_NEXT（PageDown）/ VK_PRIOR（PageUp）。
+        return match vk {
+            0x09 => Override::Suppress,
+            0x22 => Override::Run(Action::NextTab),
+            0x21 => Override::Run(Action::PrevTab),
+            _ => Override::NotHandled,
+        };
+    }
+    Override::NotHandled
+}
+
 /// 一个组合键：虚拟键码 + 三个修饰键。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Chord {
@@ -416,6 +489,33 @@ impl Report {
         }
         parts.join("，")
     }
+}
+
+/// **P5**：当前预设（启动装一次；`keymap.preset` 标了「需重启」）。
+static PRESET: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// 当前预设。
+pub fn preset() -> Preset {
+    match PRESET.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => Preset::Vscode,
+        _ => Preset::Default,
+    }
+}
+
+/// 装当前预设。
+pub fn set_preset(preset: Preset) {
+    PRESET.store(
+        match preset {
+            Preset::Default => 0,
+            Preset::Vscode => 1,
+        },
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// 按**当前**预设处置这个组合键（`app::key_ops` 在自定义之后、硬编码之前查）。
+pub fn override_for(vk: u16, ctrl: bool, shift: bool, alt: bool) -> Override {
+    preset_override(preset(), vk, ctrl, shift, alt)
 }
 
 /// **P5**：进程级自定义表（启动装一次；`keymap.custom` 标了「需重启」）。

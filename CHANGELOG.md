@@ -6,6 +6,27 @@
 
 ## [未发布]
 
+> ### 新增（P5 第三步：`keymap.preset` 键位预设）
+>
+> `keymap.preset`（`default` / `vscode`，默认 `default`，**需重启**）成为可改的
+> 第 42 个键。
+>
+> **交付范围（如实）**：两套预设**只差标签切换这一条真的不同**——
+> `default` 是 `Ctrl+Tab` / `Ctrl+Shift+Tab`；`vscode` 是 `Ctrl+PageDown` /
+> `Ctrl+PageUp`，且**取消** `Ctrl+Tab`（在 VS Code 里它是「最近标签」面板，不是
+> 单纯的下一个）。其余 15 个命令两套键位一致，页面说明里就这么写，不编造差异。
+>
+> **改动**：
+> 1. `keymap::Preset`（`from_key` / `key` / `label`）+ `preset_override`；
+>    进程级 `set_preset` / `override_for`。
+> 2. `app::key_ops`：**自定义 > 预设 > 硬编码**三层顺序；预设可以「取消」一个组合键
+>    （返回空 `Vec`），也可以接管（`Override::Run`）。
+> 3. 设置页从「未实现」变成可改的枚举行；说明写明两套键位的唯一差别与「需重启」。
+>
+> **验证**：`cargo test -p projectdocs-shell`（1190 passed / 1 ignored）——
+> 预设解析 / 未知名字回落 / `Ctrl+Tab` 取消 / PageDown、PageUp 接管 / `Ctrl+S`
+> 不受影响；app 级 `key_ops` 的三条断言；页面编辑（default → vscode）。
+>
 > ### 测试（设置项 ⇄ 页面的一致性守卫）
 >
 > 新增 `every_schema_key_is_listed_and_displays_its_default`：遍历
