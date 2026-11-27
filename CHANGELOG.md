@@ -6,6 +6,20 @@
 
 ## [未发布]
 
+> ### 修复（跨 DPI 显示器不重排）—— 处理 `WM_DPICHANGED`
+>
+> 窗口被拖到另一块 DPI 不同的显示器时，程序只声明了 per-monitor-v2，却没有处理
+> `WM_DPICHANGED`：窗口矩形不按系统建议缩放，字体/行高/侧栏仍按旧 DPI 计算。
+> 这是 `research/phase-6/RESULTS-refresh.md` 明确登记过的缺口。
+>
+> **改动**：`WM_DPICHANGED` 用 `dpi_suggested_window_rect` 把系统建议矩形转成
+> `SetWindowPos` 的 `(x,y,w,h)`（宽高至少 1），置 `SIZE_PENDING` 并整窗失效；
+> 后续 `WM_SIZE` / `refresh_after_resize` 重算 page_rows、侧栏与预览。
+>
+> **验证**：新增 `dpi_change_uses_the_suggested_window_rect`（100,200,1100,1000
+> → 100,200,1000,800；退化矩形 → 1×1）；`cargo test -p projectdocs-shell`
+> **944 passed / 0 failed**。真多显示器手测仍建议在发布前补一次。
+
 > ### 修复（emoji 等非 BMP 字符打不出来）—— 代理对合成一个 `char`
 >
 > `WM_CHAR` 只做 `char::from_u32(u16)`。Windows 对 emoji 发两条 `WM_CHAR`

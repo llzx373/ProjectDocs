@@ -58,7 +58,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, GetClientRect, IsZoomed, PostQuitMessage, WM_ACTIVATE, WM_CHAR, WM_CLOSE,
-    WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP,
     WM_TIMER, WM_VSCROLL, NCCALCSIZE_PARAMS,
 };
@@ -7469,6 +7469,18 @@ fn repaint_status_bar(hwnd: HWND) {
 ///
 /// 其余消息一律交回 `DefWindowProcW` —— 包括 `WM_NCHITTEST` 这类「不处理就没法拖窗口」
 /// 的系统消息，自己接管只会引入偏差。
+/// **B13**：`WM_DPICHANGED` 给出的建议矩形 → `SetWindowPos` 的 `(x,y,w,h)`。
+///
+/// 宽高至少 1：系统在极端情况下可能给出退化矩形，`SetWindowPos` 收 0 不合法。
+fn dpi_suggested_window_rect(r: RECT) -> (i32, i32, i32, i32) {
+    (
+        r.left,
+        r.top,
+        (r.right - r.left).max(1),
+        (r.bottom - r.top).max(1),
+    )
+}
+
 unsafe extern "system" fn wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -7964,6 +7976,33 @@ unsafe extern "system" fn wnd_proc(
                 }
             });
             clear_chrome_hover(hwnd);
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            // **B13**：窗口被拖到另一块 DPI 不同的显示器 / DPI 设置改变。
+            // 用系统建议的矩形重设窗口；随后的 `WM_SIZE` 会重算 page_rows、侧栏
+            // 与预览，`SIZE_PENDING` 是那条路径的既有入口。不处理这条消息时，
+            // 字体按旧 DPI 画在新像素密度上，窗口客户区也不会跟着缩放。
+            let suggested = lparam.0 as *const RECT;
+            if !suggested.is_null() {
+                let r = unsafe { *suggested };
+                let (x, y, w, h) = dpi_suggested_window_rect(r);
+                // SAFETY: hwnd 是本进程窗口；suggested 由系统在 lparam 里给出。
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
+                        hwnd,
+                        None,
+                        x,
+                        y,
+                        w,
+                        h,
+                        windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER
+                            | windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
+                    );
+                }
+            }
+            SIZE_PENDING.store(true, std::sync::atomic::Ordering::Relaxed);
+            invalidate(hwnd, DirtyRegion::whole());
             LRESULT(0)
         }
         WM_SIZE => {
@@ -15696,6 +15735,25 @@ mod tests {
             }
         });
         drop(gate);
+    }
+
+    #[test]
+    fn dpi_change_uses_the_suggested_window_rect() {
+        // **B13**：系统建议矩形原样变成 SetWindowPos 的 x/y/w/h；退化宽高夹到 1。
+        let r = RECT {
+            left: 100,
+            top: 200,
+            right: 1100,
+            bottom: 1000,
+        };
+        assert_eq!(dpi_suggested_window_rect(r), (100, 200, 1000, 800));
+        let degenerate = RECT {
+            left: 5,
+            top: 6,
+            right: 5,
+            bottom: 6,
+        };
+        assert_eq!(dpi_suggested_window_rect(degenerate), (5, 6, 1, 1));
     }
 
     #[test]
