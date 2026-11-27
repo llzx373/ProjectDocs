@@ -17043,6 +17043,42 @@ mod tests {
     }
 
     #[test]
+    fn menu_command_waits_for_release() {
+        // **E15**：按下菜单项只记录，不执行；抬起在别处也不执行。
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "menu-release",
+            ".txt",
+            b"aa\n",
+        );
+        let mut run = run_with_one_document(&file);
+        let hwnd = HWND(std::ptr::null_mut());
+        with_cell(|c| {
+            let s = c.state.as_mut().unwrap();
+            s.chrome_mode = crate::chrome_mode::ChromeMode::Modern;
+            s.menu.focus = crate::menu::Focus::Popup(0);
+            s.menu.freeze = Some(command_context(&run));
+            s.popup_last_layout = crate::menu::PopupLayout {
+                rect: crate::chrome::Rect { left: 90, top: 90, right: 400, bottom: 300 },
+                rows: vec![crate::menu::PopupRowRect {
+                    rect: crate::chrome::Rect { left: 100, top: 100, right: 300, bottom: 130 },
+                    row: 0,
+                }],
+            };
+        });
+        assert!(menu_click(hwnd, &mut run, 110, 105, false, false));
+        assert_eq!(run.documents.len(), 1, "按下不能执行 New");
+        assert_eq!(
+            with_cell(|c| c.state.as_ref().unwrap().menu.pressed),
+            Some((0, 0))
+        );
+        assert!(menu_click(hwnd, &mut run, 500, 500, false, true));
+        assert_eq!(run.documents.len(), 1, "抬起在别处不能执行");
+        drop(gate);
+    }
+
+    #[test]
     fn refresh_tree_from_disk_sees_new_files() {
         // **E18**：重新读根目录后，新文件出现在树里。
         let gate = with_cell_test();
