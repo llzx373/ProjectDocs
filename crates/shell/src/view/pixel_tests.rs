@@ -1024,11 +1024,13 @@ fn larger_fonts_widen_glyphs_and_shrink_the_grid() {
     small.font = super::FontMetrics {
         size_px: 10,
         line_height_px: 12,
+        ..super::FontMetrics::DEFAULT
     };
     let mut big = blank(&theme, &[], &rows);
     big.font = super::FontMetrics {
         size_px: 24,
         line_height_px: 30,
+        ..super::FontMetrics::DEFAULT
     };
     let (_, s) = render(&small, 400, 200);
     let (_, b) = render(&big, 400, 200);
@@ -1058,25 +1060,65 @@ fn the_effective_line_height_never_drops_below_the_font_size() {
     let m = super::FontMetrics {
         size_px: 24,
         line_height_px: 20,
+        ..super::FontMetrics::DEFAULT
     };
     assert_eq!(m.effective_line_height(), 24);
     let m = super::FontMetrics {
         size_px: 12,
         line_height_px: 30,
+        ..super::FontMetrics::DEFAULT
     };
     assert_eq!(m.effective_line_height(), 30);
     assert_eq!(super::FontMetrics::DEFAULT.effective_line_height(), 20);
     assert_eq!(
         super::FontMetrics {
             size_px: 99,
-            line_height_px: 99
+            line_height_px: 99,
+            ..super::FontMetrics::DEFAULT
         }
         .clamped(),
         super::FontMetrics {
             size_px: 32,
-            line_height_px: 48
+            line_height_px: 48,
+            ..super::FontMetrics::DEFAULT
         }
     );
+}
+
+/// 白名单里的每个字体族都能建出字体并画出字（找不到就由 GDI 回落，但不能画空）。
+#[test]
+fn every_whitelisted_font_family_draws_something() {
+    let theme = Theme::ALL[0];
+    let rows = vec![row("abc")];
+    for (name, _) in super::FONT_FAMILIES {
+        let mut frame = blank(&theme, &[], &rows);
+        frame.font.family = super::font_face(name).expect("白名单里的名字必须能映射");
+        let (canvas, stats) = render(&frame, 400, 120);
+        assert!(
+            stats.char_width_px > 0 && stats.columns_per_row > 0,
+            "{name} 的列宽 / 列数必须为正"
+        );
+        assert!(
+            ink(&canvas, (0, 0, 400, 60), rgb(theme.ui.bg)) > 0,
+            "{name} 必须真的画出字（不是空白帧）"
+        );
+    }
+}
+
+/// 字体族映射与夹紧：白名单之外的名字一律回落 Consolas。
+#[test]
+fn font_family_names_map_to_whitelisted_faces() {
+    assert_eq!(super::font_face("consolas"), Some("Consolas"));
+    assert_eq!(super::font_face("cascadia"), Some("Cascadia Mono"));
+    assert_eq!(super::font_face("courier"), Some("Courier New"));
+    assert_eq!(super::font_face("comic-sans"), None);
+    assert_eq!(super::font_name("Courier New"), "courier");
+    assert_eq!(super::font_name("Some Unknown Face"), "consolas");
+    let bad = super::FontMetrics {
+        family: "Some Unknown Face",
+        ..super::FontMetrics::DEFAULT
+    };
+    assert_eq!(bad.clamped().family, "Consolas", "白名单之外必须回落");
 }
 
 // ── P1：设置页（只读） ───────────────────────────────────────────────────

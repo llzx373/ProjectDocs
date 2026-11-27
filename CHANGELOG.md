@@ -6,6 +6,28 @@
 
 ## [未发布]
 
+> ### 新增（设置页 P2：字体族，P2 收尾）
+>
+> `font.family` 从「内置常量」变成可改的第 13 个键（重启生效），P2 的全部可调项
+> 到此接入完毕。
+>
+> **改动**：
+> 1. `FontMetrics` 增加 `family`：正文字体与行号字体都按它建；字体度量缓存的键
+>    扩成 `(scale, 字号, 字体族)`。
+> 2. **白名单**：`consolas` / `cascadia` / `courier`（设置值名 → GDI 字体名）。
+>    排版层按等宽假设算列宽与点击列号，让用户写一个比例字体会立刻打破这条假设；
+>    P2 没有文本输入控件，白名单同时是「可发现」与「不撒谎」。白名单之外的值
+>    在启动读取与 `FontMetrics::clamped` 两处都回落 Consolas。
+> 3. 文件里存**设置值名**（`font.family=cascadia`），页面显示 GDI 字体名
+>    （`Cascadia Mono`）—— 与 `indent.style` 的 `language`/`按语言` 同一套做法。
+> 4. 重启生效：schema 写 `Apply::Restart`，页面显示「需重启」，`settings.txt`
+>    立即落盘。
+>
+> **验证**：`cargo test -p projectdocs-shell`（1103 passed / 1 ignored）——
+> 白名单三个字体逐一看图（每帧都有字、列宽为正）；映射与夹紧单测（未知字体名
+> 回落、GDI 名往返）；页面（循环到 `Cascadia Mono`、文件里存 `cascadia`）与
+> app 级（落盘、本次运行字体族不变）各一条。
+>
 > ### 新增（设置页 P2：正文字号 / 行高，重启生效）
 >
 > `font.size`（8–32，默认 15 px）与 `font.line_height`（12–48，默认 20 px）从

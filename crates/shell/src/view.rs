@@ -2235,9 +2235,9 @@ impl Resources {
                 .ok_or(DrawFault::NoResource("CreateSolidBrush(menu_popup_bg)"))?,
             menu_popup_edge: Brush::solid(ui.menu_popup_edge)
                 .ok_or(DrawFault::NoResource("CreateSolidBrush(menu_popup_edge)"))?,
-            body_font: Font::new(BODY_FACE, body_h, true)
+            body_font: Font::new(font.family, body_h, true)
                 .ok_or(DrawFault::NoResource("CreateFontIndirectW(body)"))?,
-            gutter_font: Font::new(BODY_FACE, gutter_h, true)
+            gutter_font: Font::new(font.family, gutter_h, true)
                 .ok_or(DrawFault::NoResource("CreateFontIndirectW(gutter)"))?,
             status_font: Font::new(STATUS_FACE, status_h, false)
                 .ok_or(DrawFault::NoResource("CreateFontIndirectW(status)"))?,
@@ -2352,7 +2352,7 @@ pub fn body_metrics(
     // 兜底字宽：只在拿不到 GDI 度量时才用（Consolas 的 `tmAveCharWidth / tmHeight`
     // 约 7/20，混排汉字后略宽）。
     let fallback_char = ((fallback_row as f32 * 0.55) as i32).max(1);
-    let (char_w, row_h) = measure_body_font(scale, metrics.size_px)
+    let (char_w, row_h) = measure_body_font(scale, metrics.size_px, metrics.family)
         .map(|(cw, th)| (cw, th.max(fallback_row)))
         .unwrap_or((fallback_char, fallback_row));
     // 以下三行与 `Geometry::measure` **逐字相同**（那条是绘制侧的唯一来源）。
@@ -2384,30 +2384,31 @@ pub fn body_metrics(
 /// 字体度量只取决于 `scale`（字体名与字号都是常量），所以按 `scale` 缓存是安全的。
 /// 进程内 scale 只会在 `WM_DPICHANGED` 时变，且数量是个别几个 —— 缓存表用
 /// 一个 `Mutex<Vec<(f32, (i32, i32))>>` 就够，读路径上是一次比较 + 一次拷贝。
-fn measure_body_font(scale: f32, size_px: i32) -> Option<(i32, i32)> {
+fn measure_body_font(scale: f32, size_px: i32, family: &'static str) -> Option<(i32, i32)> {
     use std::sync::Mutex;
-    // **P2**：缓存键是 `(scale, 字号)` —— 字号来自设置，进程里可能是非缺省值。
-    static CACHE: Mutex<Vec<((f32, i32), Option<(i32, i32)>)>> = Mutex::new(Vec::new());
+    // **P2**：缓存键是 `(scale, 字号, 字体族)` —— 三者都来自设置。
+    static CACHE: Mutex<Vec<((f32, i32, &'static str), Option<(i32, i32)>)>> =
+        Mutex::new(Vec::new());
     if let Some(hit) = CACHE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
-        .find(|((s, z), _)| (*s - scale).abs() < 0.001 && *z == size_px)
+        .find(|((s, z, f), _)| (*s - scale).abs() < 0.001 && *z == size_px && *f == family)
         .map(|(_, v)| *v)
     {
         return hit;
     }
-    let measured = measure_body_font_uncached(scale, size_px);
+    let measured = measure_body_font_uncached(scale, size_px, family);
     CACHE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push(((scale, size_px), measured));
+        .push(((scale, size_px, family), measured));
     measured
 }
 
 /// [`measure_body_font`] 的未缓存实现（每次都真的问 GDI）。
-fn measure_body_font_uncached(scale: f32, size_px: i32) -> Option<(i32, i32)> {
-    let font = Font::new(BODY_FACE, -scale_px(size_px.max(1), scale), true)?;
+fn measure_body_font_uncached(scale: f32, size_px: i32, family: &'static str) -> Option<(i32, i32)> {
+    let font = Font::new(family, -scale_px(size_px.max(1), scale), true)?;
     // SAFETY: `CreateCompatibleDC(None)` 返回一个内存 DC，本函数的 `Drop` 都会释放。
     let hdc = unsafe { CreateCompatibleDC(None) };
     if hdc.0.is_null() {
@@ -2481,15 +2482,53 @@ pub fn scaled_text_top_pad(scale: f32) -> i32 {
 /// 与「PageDown 走几行」永远是同一个数。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FontMetrics {
+    /// 字体族（GDI 字体名，如 `Consolas`）。
+    pub family: &'static str,
     /// 字号（px 高度，正数；进 GDI 时取负值表示「字面高度」）。
     pub size_px: i32,
     /// 行距（px，96 DPI）。
     pub line_height_px: i32,
 }
 
+/// **P2**：可选的正文字体族（设置值名 → GDI 字体名）。
+///
+/// # 为什么是白名单而不是自由字符串
+///
+/// 排版层**按等宽假设**算列宽（`tmAveCharWidth`）、光标位置与点击列号。让用户
+/// 填一个比例字体（比如微软雅黑）会让「点到的列」与「看到的列」立刻分叉。
+/// P2 没有文本输入控件，白名单同时是「可发现」与「不撒谎」：三项都是 Windows
+/// 上常见的等宽字体，选不到时 GDI 会回落到系统字体（列宽仍按它的度量算，只是
+/// 观感变了）。
+pub const FONT_FAMILIES: &[(&str, &str)] = &[
+    ("consolas", "Consolas"),
+    ("cascadia", "Cascadia Mono"),
+    ("courier", "Courier New"),
+];
+
+/// 白名单里的设置值名（schema 的枚举表用；顺序 = 设置页 `←→` 的顺序）。
+pub const FONT_FAMILY_KEYS: &[&str] = &["consolas", "cascadia", "courier"];
+
+/// 设置值名 → GDI 字体名；不认识的名字返回 `None`（调用方回落缺省）。
+pub fn font_face(name: &str) -> Option<&'static str> {
+    FONT_FAMILIES
+        .iter()
+        .find(|(key, _)| *key == name)
+        .map(|(_, face)| *face)
+}
+
+/// GDI 字体名 → 设置值名（设置页显示用；不认识的名字给 `consolas`）。
+pub fn font_name(face: &str) -> &'static str {
+    FONT_FAMILIES
+        .iter()
+        .find(|(_, f)| *f == face)
+        .map(|(key, _)| *key)
+        .unwrap_or("consolas")
+}
+
 impl FontMetrics {
-    /// 与既有常量完全一致的缺省值（-15 字号 / 20 行高）。
+    /// 与既有常量完全一致的缺省值（Consolas / -15 字号 / 20 行高）。
     pub const DEFAULT: Self = Self {
+        family: BODY_FACE,
         size_px: -BODY_FONT_HEIGHT,
         line_height_px: LINE_HEIGHT,
     };
@@ -2499,9 +2538,10 @@ impl FontMetrics {
         self.line_height_px.max(self.size_px).max(1)
     }
 
-    /// 夹到界面允许的范围（字号 8–32、行高 12–48）。
+    /// 夹到界面允许的范围（字号 8–32、行高 12–48；字体族只接受白名单）。
     pub fn clamped(self) -> Self {
         Self {
+            family: font_face(font_name(self.family)).unwrap_or(BODY_FACE),
             size_px: self.size_px.clamp(8, 32),
             line_height_px: self.line_height_px.clamp(12, 48),
         }

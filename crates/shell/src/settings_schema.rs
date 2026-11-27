@@ -11,7 +11,7 @@
 //! # 为什么只有「已接线」的键在这里
 //!
 //! 一个键进了 schema、页面就能改它，用户会期待「改了有用」。所以本表只收 P2
-//! **真的会生效**的十二个键（主题 / 软换行 / 转码上限 / 缩进风格 / 缩进宽度 / 滚轮行数 /`n//! 光标闪烁 / 行号开关 / 状态栏开关 / 滚动条宽度 / 字号 / 行高）。
+//! **真的会生效**的十三个键（主题 / 软换行 / 转码上限 / 缩进风格 / 缩进宽度 / 滚轮行数 /`n//! 光标闪烁 / 行号开关 / 状态栏开关 / 滚动条宽度 / 字号 / 行高 / 字体族）。
 //! 计划里其余几十项留在 `settings_page` 的展示表里标「未接线」，等对应的 P3/P4
 //! 批次接上读写路径后再搬进来 —— 那比提前声明一堆「能改但没用」的键诚实。
 //!
@@ -202,6 +202,13 @@ pub static SPECS: &[Spec] = &[
             max: 48,
         },
         default: "20",
+        apply: Apply::Restart,
+    },
+    // **P2 第六轮**：字体族 —— 白名单（等宽字体），重启生效。
+    Spec {
+        key: "font.family",
+        kind: Kind::Enum(crate::view::FONT_FAMILY_KEYS),
+        default: "consolas",
         apply: Apply::Restart,
     },
 ];
@@ -408,6 +415,17 @@ pub fn bool_or(settings: &Settings, key: &str, fallback: bool) -> bool {
     };
     match read(settings, spec) {
         Ok(Value::Bool(on)) => on,
+        _ => fallback,
+    }
+}
+
+/// 读一个枚举设置；缺失或非法 → `fallback`。
+pub fn enum_or(settings: &Settings, key: &str, fallback: &'static str) -> &'static str {
+    let Some(spec) = spec(key) else {
+        return fallback;
+    };
+    match read(settings, spec) {
+        Ok(Value::Enum(name)) => name,
         _ => fallback,
     }
 }

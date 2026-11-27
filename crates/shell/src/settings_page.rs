@@ -310,6 +310,7 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
         "font.line_height",
         crate::view::FontMetrics::DEFAULT.line_height_px,
     );
+    let (font_family, font_family_source) = pref_enum(file, "font.family", "consolas");
 
     // ── 1. 外观 ──────────────────────────────────────────────────────────
     // 主题：环境变量给的**启动值**与屏幕上的**当前值**可能是两个（`F6` 改过）。
@@ -335,12 +336,15 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
         "启动主题；F6 循环切换 5 套，但不写盘",
         true,
     );
-    b.builtin(
+    b.add_raw(
         "font.family",
         Category::Appearance,
-        crate::view::BODY_FACE,
-        "Consolas",
-        "正文字体族；非等宽字体没有校验，排版按等宽假设",
+        crate::view::font_face(font_family).unwrap_or(crate::view::BODY_FACE),
+        font_family,
+        font_family_source,
+        "consolas",
+        "正文字体族（白名单里的等宽字体）；**重启生效**",
+        true,
     );
     b.add_raw(
         "font.size",
@@ -1365,6 +1369,24 @@ fn pref_bool(
     }
 }
 
+/// 读一项枚举设置 → `(值名, 来源)`。非法值按默认值算。
+fn pref_enum(
+    file: Option<&crate::settings::Settings>,
+    key: &str,
+    default: &'static str,
+) -> (&'static str, Source) {
+    let Some(spec) = crate::settings_schema::spec(key) else {
+        return (default, Source::Default);
+    };
+    match file {
+        Some(settings) => match crate::settings_schema::read(settings, spec) {
+            Ok(crate::settings_schema::Value::Enum(name)) => (name, Source::File),
+            _ => (default, Source::Default),
+        },
+        None => (default, Source::Default),
+    }
+}
+
 /// 布尔结果 → [`Outcome`]。
 fn changed(changed: bool) -> Outcome {
     if changed {
@@ -1397,6 +1419,9 @@ pub fn display_value(key: &str, value: &crate::settings_schema::Value) -> String
         ("scrollbar.width", Value::Int(n)) => format!("{n} px"),
         ("font.size", Value::Int(n)) => format!("{n} px"),
         ("font.line_height", Value::Int(n)) => format!("{n} px"),
+        ("font.family", Value::Enum(name)) => crate::view::font_face(name)
+            .unwrap_or(crate::view::BODY_FACE)
+            .to_string(),
         (_, other) => other.render(),
     }
 }

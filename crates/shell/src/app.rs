@@ -6829,6 +6829,7 @@ pub fn run_window(
     view::set_scrollbar_width(prefs.scrollbar_width);
     // **P2**：正文字号 / 行高同样首帧即生效（字体在每帧 `Resources::new` 里建）。
     view::set_font_metrics(view::FontMetrics {
+        family: prefs.font_family,
         size_px: prefs.font_size,
         line_height_px: prefs.font_line_height,
     });
@@ -16249,6 +16250,7 @@ struct RuntimePrefs {
     scrollbar_width: i32,
     font_size: i32,
     font_line_height: i32,
+    font_family: &'static str,
 }
 
 impl Default for RuntimePrefs {
@@ -16261,6 +16263,7 @@ impl Default for RuntimePrefs {
             scrollbar_width: crate::scrollbar::WIDTH,
             font_size: view::FontMetrics::DEFAULT.size_px,
             font_line_height: view::FontMetrics::DEFAULT.line_height_px,
+            font_family: view::FontMetrics::DEFAULT.family,
         }
     }
 }
@@ -16313,6 +16316,12 @@ fn startup_prefs() -> RuntimePrefs {
             "font.line_height",
             view::FontMetrics::DEFAULT.line_height_px,
         ),
+        font_family: view::font_face(crate::settings_schema::enum_or(
+            &settings,
+            "font.family",
+            "consolas",
+        ))
+        .unwrap_or(view::FontMetrics::DEFAULT.family),
     }
 }
 
@@ -20633,6 +20642,44 @@ mod tests {
             crate::view::font_metrics().size_px,
             15,
             "重启项：本次运行的字号不变"
+        );
+        drop(gate);
+    }
+
+    #[test]
+    fn settings_edit_font_family_persists_and_is_marked_restart() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "settings-edit-family",
+            ".txt",
+            b"aa\n",
+        );
+        let mut run = run_with_one_document(&file);
+        let dir = projectdocs_testutil::TempDir::new("shell/app", "settings-edit-family");
+        let path = dir.path().join("settings.txt");
+        let hwnd = open_settings_at(&mut run, path.clone());
+        settings_query(&mut run, hwnd, "font.family");
+        assert_eq!(
+            run.settings.as_ref().unwrap().selected_item().unwrap().key,
+            "font.family"
+        );
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Activate));
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Adjust(1)));
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("font.family=cascadia"));
+        let page = run.settings.as_ref().unwrap();
+        let item = page.selected_item().unwrap();
+        assert_eq!(item.value, "Cascadia Mono");
+        assert_eq!(
+            page.selected_spec().unwrap().apply,
+            crate::settings_schema::Apply::Restart
+        );
+        assert_eq!(
+            crate::view::font_metrics().family,
+            "Consolas",
+            "重启项：本次运行的字体族不变"
         );
         drop(gate);
     }

@@ -591,6 +591,30 @@ fn font_metrics_are_restart_ints_in_pixels() {
 }
 
 #[test]
+fn font_family_cycles_through_the_whitelist_with_readable_labels() {
+    let mut page = fresh_page();
+    focus_item(&mut page, "font.family");
+    assert_eq!(page.selected_item().unwrap().value, "Consolas");
+    let edit = edit_of(page.apply(Action::Adjust(1), 10));
+    assert_eq!(edit.value, Value::Enum("cascadia"));
+    assert_eq!(edit.apply, Apply::Restart);
+    assert!(page.commit_edit(&edit));
+    assert_eq!(page.selected_item().unwrap().value, "Cascadia Mono");
+    assert_eq!(
+        page.selected_item().unwrap().raw.as_deref(),
+        Some("cascadia"),
+        "文件里存的是设置值名，不是 GDI 字体名"
+    );
+    // 从第一项往回 = 最后一项。
+    let mut page = fresh_page();
+    focus_item(&mut page, "font.family");
+    let edit = edit_of(page.apply(Action::Adjust(-1), 10));
+    assert_eq!(edit.value, Value::Enum("courier"));
+    assert!(page.commit_edit(&edit));
+    assert_eq!(page.selected_item().unwrap().value, "Courier New");
+}
+
+#[test]
 fn env_sourced_items_refuse_edits_and_explain_why() {
     let env = Env::from_pairs(&[("PDC_THEME", "monokai")]);
     let live = Live {
@@ -656,7 +680,7 @@ fn only_schema_backed_items_are_editable() {
     let builtin = page
         .items()
         .iter()
-        .find(|i| i.key == "font.family")
+        .find(|i| i.key == "ui_scale")
         .unwrap();
     assert!(
         !builtin.editable(),
@@ -665,7 +689,7 @@ fn only_schema_backed_items_are_editable() {
     assert!(builtin.blocked_reason().unwrap().contains("内置"));
     let planned = page.items().iter().find(|i| i.key == "minimap").unwrap();
     assert!(planned.blocked_reason().unwrap().contains("未接线"));
-    // 十二个已接线的键都可改（默认来源）。
+    // 十三个已接线的键都可改（默认来源）。
     for key in [
         "theme",
         "wrap",
@@ -682,6 +706,8 @@ fn only_schema_backed_items_are_editable() {
         // **P2 第五轮**：正文字号 / 行高（重启生效）。
         "font.size",
         "font.line_height",
+        // **P2 第六轮**：字体族（重启生效）。
+        "font.family",
     ] {
         let item = page.items().iter().find(|i| i.key == key).unwrap();
         assert!(item.editable(), "{key} 应该可改（来源 {:?}）", item.source);
