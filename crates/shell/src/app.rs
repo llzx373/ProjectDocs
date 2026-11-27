@@ -867,6 +867,8 @@ struct AppState {
     /// **B12**：上一个未配对的高代理 UTF-16 码元（`WM_CHAR` 两条消息合成一个
     /// 非 BMP 字符）。没有待配对时为 `None`。
     high_surrogate: Option<u16>,
+    /// **C10**：触控板滚轮的分数格累积（`WHEEL_DELTA` = 120 才算一格）。
+    wheel_accum: i32,
     /// **P8**：当前视口每一行的颜色区间（与 `viewport.rows` **一一对应**）。
     ///
     /// # 为什么放在 `AppState`（窗口过程能看到的地方）而不是 `WindowRun`
@@ -1300,6 +1302,7 @@ impl AppState {
             backup_notice: None,
             search_bar: None,
             high_surrogate: None,
+            wheel_accum: 0,
             colours: Vec::new(),
             // 启动默认值由 `PDC_THEME` 决定（见 `crate::theme::from_env` 的文档）。
             // 在这里读一次而不是每次绘制：环境变量只在启动时可信，而且
@@ -14596,22 +14599,33 @@ fn invalidate_with(hwnd: HWND, dirty: DirtyRegion, sync: bool) {
     }
 }
 
-/// `WM_MOUSEWHEEL`：`GET_WHEEL_DELTA_WPARAM(wparam)` 的正负决定方向。
+/// **C10**：把一次滚轮的分数格累加，返回这次真正跨过的整格数。
 ///
-/// 一格 = `WHEEL_DELTA`（120）。用整数除法而不是浮点：触控板会给出 40、80 这种
-/// 分数格，`delta / 120` 会得到 0（不动）或 1，反正是「按格滚」的语义。
+/// 触控板/精密滚轮会给 40、80 这种小于 120 的 delta。旧实现「小于一格按符号
+/// 算 1」，三次 40 就滚三格；这里先攒够 120 再动，攒不够就是 0。
+fn wheel_steps(delta: i32, accum: &mut i32) -> i32 {
+    if delta == 0 {
+        return 0;
+    }
+    *accum = accum.saturating_add(delta);
+    let steps = *accum / 120;
+    *accum -= steps * 120;
+    steps
+}
+
+/// `WM_MOUSEWHEEL`：`GET_WHEEL_DELTA_WPARAM(wparam)` 的正负决定方向。
 fn wheel_request(wparam: WPARAM) -> Option<crate::scroll::ScrollRequest> {
     let raw = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
-    let lines = raw / 120;
-    if lines == 0 {
-        // 小于一格：按格的符号滚一格，否则触控板的细滚动会完全没反应。
-        return (raw != 0).then_some(crate::scroll::ScrollRequest::Lines(if raw > 0 {
-            1
-        } else {
-            -1
-        }));
+    if raw == 0 {
+        return None;
     }
-    Some(crate::scroll::ScrollRequest::Lines(lines))
+    let lines = with_cell(|c| {
+        c.state
+            .as_mut()
+            .map(|s| wheel_steps(raw, &mut s.wheel_accum))
+            .unwrap_or(0)
+    });
+    (lines != 0).then_some(crate::scroll::ScrollRequest::Lines(lines))
 }
 
 /// `WM_VSCROLL` 的 `LOWORD(wparam)` 翻译成滚动语义。
@@ -16820,6 +16834,24 @@ mod tests {
         let after = run.documents.active().and_then(|b| b.editing.as_ref()).map(|e| e.editor.offset()).unwrap();
         assert_eq!(before, after, "点搜索条不能移动正文光标");
         drop(gate);
+    }
+
+    #[test]
+    fn fractional_wheel_delta_accumulates() {
+        // **C10**：三次 40 只滚一格（不是三格）；反向同理。
+        let mut acc = 0;
+        assert_eq!(wheel_steps(40, &mut acc), 0);
+        assert_eq!(wheel_steps(40, &mut acc), 0);
+        assert_eq!(wheel_steps(40, &mut acc), 1);
+        assert_eq!(acc, 0);
+        let mut acc = 0;
+        assert_eq!(wheel_steps(80, &mut acc), 0);
+        assert_eq!(wheel_steps(80, &mut acc), 1);
+        assert_eq!(acc, 40, "余数必须留到下一次");
+        let mut acc = 0;
+        assert_eq!(wheel_steps(-40, &mut acc), 0);
+        assert_eq!(wheel_steps(-40, &mut acc), 0);
+        assert_eq!(wheel_steps(-40, &mut acc), -1);
     }
 
     #[test]
@@ -20758,8 +20790,13 @@ fn wheel_lines(wparam: WPARAM) -> Option<i32> {
     if raw == 0 {
         return None;
     }
-    let lines = raw / 120;
-    Some(if lines == 0 { raw.signum() } else { lines })
+    let lines = with_cell(|c| {
+        c.state
+            .as_mut()
+            .map(|s| wheel_steps(raw, &mut s.wheel_accum))
+            .unwrap_or(0)
+    });
+    (lines != 0).then_some(lines)
 }
 
 /// 这次点击是第几次（1 = 单击、2 = 双击、3 = 三击）。

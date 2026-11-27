@@ -6,6 +6,19 @@
 
 ## [未发布]
 
+> ### 修复（触控板滚轮每次 40 都当一格）—— 分数格累积
+>
+> `wheel_request` / `wheel_lines` 对小于 120 的 delta 按符号算 1。触控板连续
+> 三次 40 会滚三格；一次 80 也会立刻滚一格，细滚动完全失真。
+>
+> **改动**：`AppState::wheel_accum` + 纯函数 `wheel_steps(delta, accum)`：
+> 累加、每 120 才输出一格、余数留到下一次；正反向都按有符号净额处理。
+> 正文/树/结果/大纲/预览共用同一累积器。
+>
+> **验证**：新增 `fractional_wheel_delta_accumulates`（40×3 → 1，80+80 →
+> 1 且余 40，-40×3 → -1）；`cargo test -p projectdocs-shell`
+> **950 passed / 0 failed**。
+
 > ### 修复（Ctrl+D 第二次起匹配到词的前缀）—— 始终整词
 >
 > 第一次 Ctrl+D 用 `word_span_at` 选中整词，第二次起 `occurrence_pattern` 因为
