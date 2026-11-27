@@ -1506,6 +1506,10 @@ pub struct WindowRun {
     /// `HWND` 上），不是某个文件的。批次 1.2 切换标签时不该重装它。
     pub index_timer: Option<Timer>,
     /// **E12**：光标闪烁定时器（530 ms，绑在窗口上）。
+    ///
+    /// 只靠 `Drop` 调 `KillTimer`，没有读点；`allow` 是为了不把「持有即生效」
+    /// 误读成「没用」。
+    #[allow(dead_code)]
     pub caret_timer: Option<Timer>,
     /// **P5**：窗口标题的模板（`ProjectDocs — <路径>`）。
     ///
