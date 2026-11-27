@@ -11183,6 +11183,11 @@ fn apply_click(
         new_block_anchor = None;
         ed.editor.caret = hit;
     }
+    // **B11**：鼠标点击是一次「离开当前输入位置」的动作，必须断开撤销批次。
+    // 否则「打字 → 点击 → 打字 → Ctrl+Z」会把两段字一起撤掉。
+    if !drag {
+        doc.break_undo_batch();
+    }
     run.block_anchor = new_block_anchor;
     let _ = vp_columns;
     // **修复（拖选闪烁 / 选不满）**：拖动走**异步**重绘。
@@ -15662,6 +15667,34 @@ mod tests {
                 s.close_prompt = None;
             }
         });
+        drop(gate);
+    }
+
+    #[test]
+    fn click_then_type_is_two_undo_units() {
+        // **B11**：打字 → 点击 → 打字，Ctrl+Z 只撤后一段。
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "undo-click",
+            ".txt",
+            b"aa\n",
+        );
+        let mut run = run_with_one_document(&file);
+        let hwnd = HWND(std::ptr::null_mut());
+        run_op(hwnd, &mut run, ScrollOp::TypeChar('x'));
+        apply_click(hwnd, &mut run, 100, chrome_top() + 4, 1, false, false, false);
+        run_op(hwnd, &mut run, ScrollOp::TypeChar('y'));
+        run_op(hwnd, &mut run, ScrollOp::Edit(EditKey::Undo));
+        let text = run
+            .documents
+            .active_mut()
+            .and_then(|b| b.doc_mut())
+            .map(|d| d.read_range(0, d.committed_len() as u32).unwrap())
+            .unwrap();
+        let text = String::from_utf8_lossy(&text);
+        assert!(text.contains('x'), "第一段必须保留：{text:?}");
+        assert!(!text.contains('y'), "只撤掉点击之后的 y：{text:?}");
         drop(gate);
     }
 

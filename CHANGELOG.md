@@ -6,6 +6,17 @@
 
 ## [未发布]
 
+> ### 修复（打字 → 点击 → 打字被合成一个撤销单元）—— 点击断开批次
+>
+> `apply_click` 改光标时没调 `doc.break_undo_batch()`；`Document` 的撤销合并
+> 仍把点击前后的两段输入算作同一批，Ctrl+Z 一次撤掉两段。
+>
+> **改动**：非拖动点击在落光标后 `break_undo_batch`；拖动不重复断（一次拖动
+> 不应制造几十个空批次）。
+>
+> **验证**：新增 `click_then_type_is_two_undo_units`（打 x → 点击 → 打 y →
+> Ctrl+Z 只撤 y）；`cargo test -p projectdocs-shell` **942 passed / 0 failed**。
+
 > ### 修复（Ctrl+R 确认长期残留）—— 只对紧接的下一次重载有效
 >
 > `reload_confirm` 只在 `Reload` 分支里写；注释说「任何其它动作都该把它清掉」，
