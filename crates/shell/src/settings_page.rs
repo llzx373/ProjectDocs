@@ -39,9 +39,6 @@
 //! [RESEARCH/SETTINGS-PLAN.MD]: ../../research/SETTINGS-PLAN.md
 //! [SETTINGS-PLAN §1]: ../../research/SETTINGS-PLAN.md
 
-// P1 只落模型与布局，UI 接线前没有生产读点（与 `settings.rs` 同一个理由）。
-#![allow(dead_code)]
-
 use crate::settings::Origin;
 
 /// 页面内边距（96 DPI 下的逻辑像素，绘制/布局都过 [`crate::view::scale_px`]）。
@@ -208,6 +205,10 @@ impl Env {
     }
 
     /// 测试用：从一组键值对造一份快照。
+    ///
+    /// 生产路径只有 [`Env::capture`] 一个入口（它读进程环境）；这里显式 `cfg(test)`，
+    /// 免得「造快照」变成第二个能被生产代码调用的入口。
+    #[cfg(test)]
     pub fn from_pairs(pairs: &[(&str, &str)]) -> Self {
         let mut values = std::collections::BTreeMap::new();
         for (k, v) in pairs {
@@ -796,11 +797,19 @@ impl Page {
     }
 
     /// 全部设置项（未过滤）。
+    ///
+    /// 生产路径不需要它（页面只画过滤后的那一屏），但它是「快照里到底有什么」
+    /// 的**唯一**读法 —— 单测用它断言分类覆盖、键唯一性与「未接线」的标注。
+    #[cfg(test)]
     pub fn items(&self) -> &[Item] {
         &self.items
     }
 
     /// 当前过滤结果（`items` 的下标表）。
+    ///
+    /// 与 [`Page::items`] 同一条理由：绘制只读 `selected_item`，而单测要能断言
+    /// 「这一页到底剩下哪几项」。
+    #[cfg(test)]
     pub fn visible(&self) -> &[usize] {
         &self.visible
     }

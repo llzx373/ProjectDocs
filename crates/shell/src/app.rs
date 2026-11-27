@@ -1124,6 +1124,18 @@ struct AppState {
     /// 看到的那个矩形。窗口刚被拖宽、还没有任何一帧画出来时，「将要排的」与
     /// 「屏幕上显示的」不同 —— 而滚轮恰恰可能发生在那一刻。
     preview_last_layout: crate::preview::Layout,
+    /// **P1**：设置页的绘制镜像（`None` = 这一帧不画）。
+    ///
+    /// 与 `preview` / `outline` 同一个形状：`refresh_settings` 是**唯一**写入点，
+    /// 且只装一屏（`SettingsPanel::rows` 的长度 ≤ 一屏）—— 整份设置表留在
+    /// `WindowRun::settings`，绘制路径不认识「一共有多少项设置」。
+    settings: Option<view::SettingsPanel>,
+    /// **P1**：上一帧**真的画出去**的设置页几何（点击与滚轮命中读它）。
+    ///
+    /// 与 `tree_last_layout` / `preview_last_layout` 同一条理由：用户点的是他眼睛
+    /// 看到的那个矩形。窗口刚被拉宽、还没有任何一帧画出来时，「将要排的」与
+    /// 「屏幕上显示的」不同 —— 而点击/滚轮恰恰可能发生在那一刻。
+    settings_last_layout: crate::settings_page::Layout,
 }
 
 /// **P7**：搜索条在窗口过程那一侧的形态（只有绘制需要的东西）。
@@ -1375,6 +1387,10 @@ impl AppState {
             // **批次 4.3**：启动时没有预览面板（与 `WindowRun::preview: None` 同一件事）。
             preview: None,
             preview_last_layout: crate::preview::Layout::default(),
+            // **P1**：启动时没有设置页 —— 连 `settings.txt` 都没读过（那一读发生在
+            // `open_settings`）。与 `preview: None` 同一个形状：一个 `None` 值，零次 IO。
+            settings: None,
+            settings_last_layout: crate::settings_page::Layout::default(),
         }
     }
     /// 把视口的行搬进来（首屏与每次滚动都走这里）。
@@ -1728,6 +1744,20 @@ pub struct WindowRun {
     /// 意味着 [`crate::preview::window_from`] 与 `Document::read_range` 都**没被调用过**。
     /// 可执行的断言见 `main::tests::the_startup_path_never_reads_anything_for_the_preview`。
     pub preview: Option<PreviewState>,
+    /// **P1（SETTINGS-PLAN §7）**：设置页的交互状态（`None` = 页面关着）。
+    ///
+    /// # 快照在这里，不在 `AppState`
+    ///
+    /// `AppState` 那份是**绘制镜像**（`view::SettingsPanel`，只装一屏的三列文字）。
+    /// 这里是权威值：整份 [`crate::settings_page::Item`] 表 + 查询/分类/选中/滚动。
+    /// `WM_PAINT` 读不到 `WindowRun`（`Document` 由 `&mut` 独占），所以两处分开 ——
+    /// 与 `quick` / `results` / `outline` / `preview` 同一条纪律。
+    ///
+    /// # 启动时它必须是 `None` —— 铁律 2 在这一页上的执行点
+    ///
+    /// 设置文件（`settings.txt`）与 `PDC_*` 快照只在按 `Ctrl+,` 之后才读，所以
+    /// 首帧与 T3 打点之前**一次 IO 都没有**（`run_window` 里这一行就是一个 `None`）。
+    pub settings: Option<crate::settings_page::Page>,
 }
 
 /// **批次 4.3（PLAN §6 / 4.3）**：一次预览会话的状态。
@@ -2748,6 +2778,321 @@ fn set_language(hwnd: HWND, run: &mut WindowRun, lang: projectdocs_text::Lang) {
     set_save_status(Some(format!("语言已设为 {}", lang.name())));
     update_status_position(hwnd, run);
     invalidate(hwnd, DirtyRegion::whole());
+}
+
+// ── P1（SETTINGS-PLAN §7）：设置页 ──────────────────────────────────────
+//
+// # 五件事，顺序固定
+//
+// ```text
+// ① open_settings：拍快照（环境变量 + settings.txt + 运行期状态 → Item 表）
+// ② refresh_settings：把「这一屏要画的三列文字 + 几何」写进 AppState 的绘制镜像
+// ③ settings_*：键盘 / 滚轮 / 点击只改 Page（查询、分类、选中、滚动）
+// ④ paint：读镜像，把 Frame::settings 交给 `view::draw_settings_panel`
+// ⑤ close_settings：同时清镜像与几何（下一次点击不会命中一个看不见的矩形）
+// ```
+//
+// # 为什么读盘只发生在 ①
+//
+// 设置页是「只读快照」，所以 `settings.txt` 只在用户按下 `Ctrl+,` 的那一刻读一次。
+// 首帧与 T3 打点之前一次 IO 都没有 —— 这正是 SETTINGS-PLAN §1「不破坏启动预算」
+// 在代码上的形状（与 `recent` / `quick` / `preview` 的「启动零读取」同一条纪律）。
+//
+// # 为什么页面必须是**模态**的
+//
+// 它盖住了整个正文区。若键盘还能落到正文，用户会把「以为在搜索设置」时敲的字
+// 插进文档里 —— 而那时他正盯着设置页，看不到那个字符。所以 `key_ops` /
+// `CharRoute` / `apply_click` / `WM_MOUSEWHEEL` 四处都在**第一时间**把它拦下来，
+// 与关窗确认面板同一个形状。
+
+/// 打开 / 关闭设置页（`Ctrl+,` 是切换）。
+fn open_settings(hwnd: HWND, run: &mut WindowRun) {
+    if run.settings.is_some() {
+        close_settings(hwnd, run);
+        return;
+    }
+    // ① 快照：环境变量与设置文件都**只在这里**读。
+    let env = crate::settings_page::Env::capture();
+    let file = crate::save_format::settings_path().and_then(|p| std::fs::read_to_string(p).ok());
+    let (theme, chrome) = with_cell(|c| {
+        c.state
+            .as_ref()
+            .map(|s| (s.theme, s.chrome_mode))
+            .unwrap_or((
+                crate::theme::ThemeName::DEFAULT,
+                crate::chrome_mode::ChromeMode::DEFAULT,
+            ))
+    });
+    let live = crate::settings_page::Live::capture(theme, chrome);
+    let items = crate::settings_page::collect(&env, file.as_deref(), &live);
+    run.settings = Some(crate::settings_page::Page::new(items));
+    // ② 菜单层让位：页面开着时 `Alt+F` 不该在它上面弹一个菜单（`WM_SYSKEYDOWN`
+    // 那条路径在 `menu_key_event` 里先问菜单焦点，所以必须真的收起菜单）。
+    close_menu(hwnd);
+    refresh_settings(hwnd, run);
+    invalidate(hwnd, DirtyRegion::body_only());
+}
+
+/// 关闭设置页：**权威值、绘制镜像与命中几何一起清**。
+///
+/// 只清其中两个是这类面板最典型的 bug：屏幕上看不见了，但点击仍命中一个幽灵
+/// 矩形（`settings_last_layout` 还留着上一帧的几何）。
+fn close_settings(hwnd: HWND, run: &mut WindowRun) {
+    if run.settings.take().is_none() {
+        return;
+    }
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.settings = None;
+            s.settings_last_layout = crate::settings_page::Layout::default();
+            s.pending = DirtyRegion::body_only();
+        }
+    });
+    invalidate(hwnd, DirtyRegion::body_only());
+}
+
+/// 设置页占的正文区（`settings_page` 的几何与绘制都从这里出发）。
+///
+/// 上缘是 `chrome_top()`（modern = 标题+菜单+工具栏之下，classic = 0），
+/// 下缘是状态栏之上 —— 状态栏继续显示文档状态，页面不盖它。
+fn settings_area(hwnd: HWND, scale: f32) -> crate::settings_page::Rect {
+    let (w, h) = client_size(hwnd);
+    let status_h = view::scaled_status_bar_height(scale);
+    let top = chrome_top().max(0);
+    crate::settings_page::Rect {
+        left: 0,
+        top,
+        right: w.max(0),
+        bottom: (h - status_h).max(top),
+    }
+}
+
+/// 设置页一屏能放几行（与 `settings_page::layout_in` 同一个公式）。
+fn settings_capacity(hwnd: HWND, scale: f32) -> usize {
+    let area = settings_area(hwnd, scale);
+    crate::settings_page::list_capacity(
+        area.height(),
+        view::scaled_prompt_height(scale),
+        view::scaled_line_height(scale).max(1),
+        scale,
+    )
+}
+
+/// 把 `Page` 翻译成「这一屏幕画什么」，写进 `AppState` 的绘制镜像。
+///
+/// 只装**一屏**：`rows` 的长度 = `layout.rows.len()`（≤ 一屏行数），整份设置表
+/// 留在 `WindowRun::settings`。与 `refresh_results` / `refresh_outline` 同一条纪律。
+fn refresh_settings(hwnd: HWND, run: &mut WindowRun) {
+    if run.settings.is_none() {
+        with_cell(|c| {
+            if let Some(s) = c.state.as_mut() {
+                s.settings = None;
+                s.settings_last_layout = crate::settings_page::Layout::default();
+            }
+        });
+        return;
+    }
+    let scale = projectdocs_platform::dpi_scale(hwnd);
+    let scale = if scale > 0.0 { scale } else { 1.0 };
+    let capacity = settings_capacity(hwnd, scale);
+    // 选中项必须在可见窗口里（键盘移动之后、窗口缩小之后都是）。
+    if let Some(page) = run.settings.as_mut() {
+        page.ensure_visible(capacity);
+    }
+    let Some(page) = run.settings.as_ref() else {
+        return;
+    };
+    let area = settings_area(hwnd, scale);
+    let prompt_h = view::scaled_prompt_height(scale);
+    let row_h = view::scaled_line_height(scale).max(1);
+    let layout = crate::settings_page::layout_in(
+        area,
+        scale,
+        prompt_h,
+        row_h,
+        crate::settings_page::Category::COUNT + 1,
+        page.len(),
+        page.selected(),
+        page.first_row(),
+        page.category(),
+    );
+    // 分类列：每一项带当前查询下的匹配数（`全部 (43)`、`编辑器 (8)`…）。
+    let counts = page.counts();
+    let mut categories = Vec::with_capacity(counts.len());
+    categories.push(view::to_wide(&format!("全部 ({})", counts[0])));
+    for category in crate::settings_page::Category::ALL {
+        categories.push(view::to_wide(&format!(
+            "{} ({})",
+            category.name(),
+            counts[category.index() + 1]
+        )));
+    }
+    // 一屏的三列文字（「需重启」直接拼进值列 —— 见 `view::SettingsRow` 的文档）。
+    let rows: Vec<view::SettingsRow> = (0..layout.rows.len())
+        .filter_map(|i| page.item_at(layout.first_row + i))
+        .map(|item| view::SettingsRow {
+            key: view::to_wide(item.key),
+            value: view::to_wide(&if item.restart {
+                format!("{}（重启）", item.value)
+            } else {
+                item.value.clone()
+            }),
+            source: view::to_wide(item.source.label()),
+        })
+        .collect();
+    // 说明行：选中项的「它影响什么」+ 默认值 + P1 的边界（只读）。
+    let footer = match page.selected_item() {
+        Some(item) => view::to_wide(&format!(
+            "说明：{} · 默认 {} · P1 只读（Esc 关闭）",
+            item.note, item.default
+        )),
+        None => view::to_wide("没有匹配的设置项 · Backspace 删一个字符 · Esc 关闭"),
+    };
+    // 搜索行：空查询时给一句操作提示；焦点在搜索框时末尾带光标标记（与
+    // `view.rs` 里那个「静态光标 ▏」同一个先例）。
+    let mut search = if page.query().is_empty() {
+        "设置 · 搜索全部设置（直接输入过滤）".to_string()
+    } else {
+        format!("设置 · 搜索：{}", page.query())
+    };
+    if page.focus() == crate::settings_page::Focus::Search {
+        search.push('▏');
+    }
+    let panel = view::SettingsPanel {
+        layout: layout.clone(),
+        search: view::to_wide(&search),
+        categories,
+        rows,
+        footer,
+    };
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.settings = Some(panel);
+            s.settings_last_layout = layout;
+            s.pending = DirtyRegion::body_only();
+        }
+    });
+}
+
+/// 设置页收一个字符（进搜索词）。
+fn settings_char(hwnd: HWND, run: &mut WindowRun, ch: char) {
+    let changed = run.settings.as_mut().map(|p| p.char(ch)).unwrap_or(false);
+    if changed {
+        refresh_settings(hwnd, run);
+        invalidate(hwnd, DirtyRegion::body_only());
+    }
+}
+
+/// 设置页退格。
+#[allow(dead_code)]
+fn settings_backspace(hwnd: HWND, run: &mut WindowRun) {
+    let changed = run
+        .settings
+        .as_mut()
+        .map(|p| p.backspace())
+        .unwrap_or(false);
+    if changed {
+        refresh_settings(hwnd, run);
+        invalidate(hwnd, DirtyRegion::body_only());
+    }
+}
+
+/// 设置页的一个导航动作（上下 / 翻页 / 首尾 / 切分类 / 切焦点 / 关闭）。
+fn settings_action(hwnd: HWND, run: &mut WindowRun, action: crate::settings_page::Action) {
+    if action == crate::settings_page::Action::Escape {
+        close_settings(hwnd, run);
+        return;
+    }
+    let scale = projectdocs_platform::dpi_scale(hwnd);
+    let scale = if scale > 0.0 { scale } else { 1.0 };
+    let capacity = settings_capacity(hwnd, scale);
+    let changed = run
+        .settings
+        .as_mut()
+        .map(|p| p.apply(action, capacity))
+        .unwrap_or(false);
+    if changed {
+        refresh_settings(hwnd, run);
+        invalidate(hwnd, DirtyRegion::body_only());
+    }
+}
+
+/// 滚轮滚设置项列表（一格 = `WHEEL_LINES` 项，方向与正文一致）。
+fn settings_scroll(hwnd: HWND, run: &mut WindowRun, lines: i32) {
+    if lines == 0 || run.settings.is_none() {
+        return;
+    }
+    let scale = projectdocs_platform::dpi_scale(hwnd);
+    let scale = if scale > 0.0 { scale } else { 1.0 };
+    let capacity = settings_capacity(hwnd, scale);
+    let delta = -lines.saturating_mul(WHEEL_LINES);
+    let changed = run
+        .settings
+        .as_mut()
+        .map(|p| p.move_selection(delta, capacity))
+        .unwrap_or(false);
+    if changed {
+        refresh_settings(hwnd, run);
+        invalidate(hwnd, DirtyRegion::body_only());
+    }
+}
+
+/// 设置页里的点击：搜索行换焦点、分类行换分类、设置项行换选中项。
+///
+/// 命中用的是**上一帧真的画出去**的几何（`AppState::settings_last_layout`）——
+/// 与标签栏 / 侧边栏 / 浮层同一条纪律：用户点的是他眼睛看到的那个矩形。
+fn settings_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32) {
+    let layout = with_cell(|c| {
+        c.state
+            .as_ref()
+            .map(|s| s.settings_last_layout.clone())
+            .unwrap_or_default()
+    });
+    if run.settings.is_none() || !layout.contains(x, y) {
+        return;
+    }
+    let mut changed = false;
+    if layout.in_search(x, y) {
+        if run
+            .settings
+            .as_ref()
+            .is_some_and(|p| p.focus() != crate::settings_page::Focus::Search)
+        {
+            changed |= run
+                .settings
+                .as_mut()
+                .map(|p| p.toggle_focus())
+                .unwrap_or(false);
+        }
+    } else if let Some(category) = layout.category_at(x, y) {
+        changed |= run
+            .settings
+            .as_mut()
+            .map(|p| p.set_category(category))
+            .unwrap_or(false);
+    } else if let Some(row) = layout.row_at(x, y) {
+        // 点列表 = 把焦点交给列表（之后打字不再改搜索词，与 `Tab` 同一语义）。
+        if run
+            .settings
+            .as_ref()
+            .is_some_and(|p| p.focus() != crate::settings_page::Focus::List)
+        {
+            changed |= run
+                .settings
+                .as_mut()
+                .map(|p| p.toggle_focus())
+                .unwrap_or(false);
+        }
+        changed |= run
+            .settings
+            .as_mut()
+            .map(|p| p.select(row))
+            .unwrap_or(false);
+    }
+    if changed {
+        refresh_settings(hwnd, run);
+        invalidate(hwnd, DirtyRegion::body_only());
+    }
 }
 
 fn open_quick_open(hwnd: HWND, run: &mut WindowRun) {
@@ -6330,6 +6675,9 @@ pub fn run_window(
         // **批次 4.3**：启动时**没有**预览 —— 一次 `read_range` 都没发过。
         // `main::tests::the_startup_path_never_reads_anything_for_the_preview` 钉住它。
         preview: None,
+        // **P1**：启动时**没有**设置页 —— `settings.txt` 一次都没读过
+        // （那一读发生在 `open_settings`，即用户按 `Ctrl+,` 之后）。
+        settings: None,
         closing_tab: None,
         close_session: None,
         close_tab_after_save: None,
@@ -8216,6 +8564,21 @@ unsafe extern "system" fn wnd_proc(
             // 典型的一类「这程序不听使唤」。两者共用一个 `ScrollOp::Scroll`
             // 就等于让这个 bug 有入口 —— 所以 `TreeScroll` 是**独立**的变体。
             let (x, y) = screen_to_client(hwnd, lparam);
+            // **P1**：设置页是模态 —— 滚轮只滚页面里的列表，页面外一律吞掉
+            // （否则「在设置页上滚滚轮、正文跟着动一屏」）。
+            if settings_open() {
+                let over_settings = with_cell(|c| {
+                    c.state
+                        .as_ref()
+                        .is_some_and(|s| s.settings_last_layout.contains(x, y))
+                });
+                if over_settings {
+                    if let Some(lines) = wheel_lines(wparam) {
+                        post_request(ScrollOp::SettingsScroll(lines));
+                    }
+                }
+                return LRESULT(0);
+            }
             let over_tree = with_cell(|c| {
                 c.state
                     .as_ref()
@@ -8327,6 +8690,7 @@ unsafe extern "system" fn wnd_proc(
                         char_route(
                             s.is_some_and(|s| s.menu.focus != crate::menu::Focus::Document),
                             s.is_some_and(|s| s.close_prompt.is_some()),
+                            s.is_some_and(|s| s.settings.is_some()),
                             s.is_some_and(|s| s.prompt.is_some()),
                             s.is_some_and(|s| s.search_bar.is_some()),
                             s.is_some_and(|s| s.quick.is_some()),
@@ -8336,6 +8700,7 @@ unsafe extern "system" fn wnd_proc(
                     });
                     match route {
                         CharRoute::Swallow => {}
+                        CharRoute::Settings => post_request(ScrollOp::SettingsChar(c)),
                         CharRoute::Prompt => post_request(ScrollOp::Char(c)),
                         CharRoute::Search => post_request(ScrollOp::SearchChar(c)),
                         CharRoute::Quick => post_request(ScrollOp::QuickChar(c)),
@@ -8397,8 +8762,13 @@ unsafe extern "system" fn wnd_proc(
                 return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
             }
             let prompt_open = with_cell(|c| c.state.as_ref().is_some_and(|s| s.prompt.is_some()));
-            let mode_open =
-                prompt_open || close_prompt_open() || search_open() || quick_open();
+            // **P1**：设置页也算「输入模式」—— `Alt+<字母>` 必须交回 `key_ops` 被吞掉，
+            // 而不是在页面上面弹一个菜单（页面是模态的）。
+            let mode_open = prompt_open
+                || close_prompt_open()
+                || search_open()
+                || quick_open()
+                || settings_open();
             if mode_open {
                 // 输入模式里 `Alt+E` 等仍是搜索条的开关（见 `key_ops`）。
                 handle_key(hwnd, wparam, lparam);
@@ -9139,6 +9509,21 @@ pub enum ScrollOp {
     PaletteConfirm,
     /// **D06**：关闭命令面板。
     PaletteEscape,
+    /// **P1（SETTINGS-PLAN §7）**：`Ctrl+,` —— 打开（或关闭）设置页。
+    ///
+    /// # 只在「没有别的浮层」时生效
+    ///
+    /// `key_ops` 里它排在输入条 / 关窗面板 / 搜索 / 快速打开 / 命令面板之后：
+    /// 那几层各自会先把按键吞掉，于是设置页只可能从**正文模式**打开。这条约束是
+    /// 有意的 —— 页面占满正文区，若从搜索条上面再叠一层，用户按 `Esc` 之后会
+    /// 落到「搜索条还在、但页面没了」的中间态，而他记不住那是怎么来的。
+    OpenSettings,
+    /// **P1**：设置页收一个字符（进搜索词；列表有焦点时被吞掉）。
+    SettingsChar(char),
+    /// **P1**：设置页的一个导航动作（上下 / 翻页 / 首尾 / 切分类 / 切焦点 / 退格 / 关闭）。
+    Settings(crate::settings_page::Action),
+    /// **P1**：设置页列表滚动（滚轮）。
+    SettingsScroll(i32),
     /// **批次 3.2（PLAN §5 / FR-3.7）**：`Ctrl+Shift+F` —— 打开（或重扫）项目搜索结果列表。
     ///
     /// # 为什么是 `Ctrl+Shift+F`
@@ -9313,6 +9698,8 @@ pub enum EditKey {
 enum CharRoute {
     /// 菜单 / 关窗确认面板：字符一律吞掉。
     Swallow,
+    /// **P1**：设置页（进搜索词；页面里列表有焦点时由 `Page::char` 再吞一次）。
+    Settings,
     /// `Ctrl+G` 输入条。
     Prompt,
     /// 搜索条。
@@ -9347,6 +9734,7 @@ fn feed_char_unit(pending: &mut Option<u16>, unit: u16) -> Option<char> {
 fn char_route(
     menu_open: bool,
     close_prompt: bool,
+    settings: bool,
     prompt: bool,
     search: bool,
     quick: bool,
@@ -9355,6 +9743,9 @@ fn char_route(
 ) -> CharRoute {
     if menu_open || close_prompt {
         CharRoute::Swallow
+    } else if settings {
+        // **P1**：页面开着时字符只能进它的搜索词 —— 绝不能落到正文。
+        CharRoute::Settings
     } else if prompt {
         CharRoute::Prompt
     } else if palette {
@@ -9649,6 +10040,16 @@ fn palette_open() -> bool {
     with_cell(|c| c.state.as_ref().is_some_and(|s| s.palette_open))
 }
 
+/// **P1**：设置页开着吗（`key_ops` / `char_route` / 点击 / 滚轮的唯一查询点）。
+///
+/// 与 [`palette_open`] 同一条纪律：`key_ops` 是裸函数拿不到 `&WindowRun`，而
+/// 「页面开着」住在 `AppState` 的绘制镜像里（`s.settings.is_some()` 与
+/// `run.settings.is_some()` 恒同生共死 —— `refresh_settings` / `close_settings`
+/// 是唯一同步点）。
+fn settings_open() -> bool {
+    with_cell(|c| c.state.as_ref().is_some_and(|s| s.settings.is_some()))
+}
+
 /// **批次 3.2**：项目搜索结果列表开着吗（`key_ops` 的唯一查询点）。
 ///
 /// 与 [`quick_open`] 同一条纪律：`key_ops` 是裸函数拿不到 `&WindowRun`，而
@@ -9773,6 +10174,18 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
         return match ch.and_then(crate::close::CloseChoice::from_key) {
             Some(c) => vec![ScrollOp::CloseChoice(c)],
             None => Vec::new(),
+        };
+    }
+
+    // **P1（SETTINGS-PLAN §6）**：设置页是**真模态**（与关窗面板同一个形状）。
+    //
+    // 它只认 `settings_page::key_action` 定义的那几个键，其余一律吞掉 ——
+    // 否则用户在「搜索设置」时敲的字会插进正文，而那时他正盯着页面，看不见那个
+    // 字符。`key_action` 是纯函数（有 14 条单测），这里只做「虚拟键 → ScrollOp」。
+    if settings_open() {
+        return match crate::settings_page::key_action(vk, ctrl, shift, alt) {
+            crate::settings_page::Action::Swallow => Vec::new(),
+            action => vec![ScrollOp::Settings(action)],
         };
     }
 
@@ -10054,6 +10467,10 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
             v if v == K::VK_HOME.0 => out.push(ScrollOp::Edit(EditKey::Move(Motion::DocStart, sel))),
             v if v == K::VK_END.0 => out.push(ScrollOp::Edit(EditKey::Move(Motion::DocEnd, sel))),
             v if v == K::VK_G.0 => out.push(ScrollOp::OpenPrompt),
+            // **P1**：`Ctrl+,` 打开/关闭设置页 —— 所有编辑器通用的「首选项」键位。
+            // 它排在模式拦截**之后**，所以搜索条/输入条/快速打开开着时被吞掉：
+            // 页面占满正文区，从别的浮层上面再叠一层只会留下一个说不清的中间态。
+            v if v == K::VK_OEM_COMMA.0 && !shift && !alt => out.push(ScrollOp::OpenSettings),
             // **批次 1.2（PLAN §3）**：`Ctrl+Tab` / `Ctrl+Shift+Tab` 循环切标签。
             //
             // # 位置：在 `Ctrl` 组里，**不在**正文那条 `VK_TAB` 分支
@@ -10242,8 +10659,12 @@ fn handle_key(hwnd: HWND, wparam: WPARAM, _lparam: LPARAM) {
         MenuKeyRoute::Handled | MenuKeyRoute::PassSystem => return,
         MenuKeyRoute::PassKeyOps | MenuKeyRoute::NotHandled => {}
     }
-    let mode_open =
-        prompt_open || close_prompt_open() || search_open() || quick_open();
+    let mode_open = prompt_open
+        || close_prompt_open()
+        || search_open()
+        || quick_open()
+        // **P1**：设置页也占着键盘 —— `F10` 与 `Alt+助记` 都不该在它上面弹菜单。
+        || settings_open();
     // **阶段六批次 3**：`F10` 打开菜单栏（与 `Alt` 单独按一下等价）。
     if !mode_open && menu_is_available() && vk == 0x79 {
         post_request(ScrollOp::MenuBar);
@@ -10799,6 +11220,11 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
         ScrollOp::PaletteMove(delta) => palette_move(hwnd, run, delta),
         ScrollOp::PaletteConfirm => palette_confirm(hwnd, run),
         ScrollOp::PaletteEscape => close_palette(hwnd, run),
+        // **P1**：设置页。
+        ScrollOp::OpenSettings => open_settings(hwnd, run),
+        ScrollOp::SettingsChar(c) => settings_char(hwnd, run, c),
+        ScrollOp::Settings(a) => settings_action(hwnd, run, a),
+        ScrollOp::SettingsScroll(lines) => settings_scroll(hwnd, run, lines),
         // 批次 3.2：项目搜索结果列表。
         ScrollOp::OpenResults => open_results(hwnd, run),
         ScrollOp::CloseResults => close_results(hwnd, run),
@@ -12064,6 +12490,18 @@ fn apply_click(
     // **A06**：关窗确认面板是真模态 —— 点标签/树/工具栏/正文一律吞掉。
     // 否则面板问 A、用户点 B 之后按 N，回答会作用到 B（或关掉 A 的标签）。
     if run.asking_close {
+        return;
+    }
+    // **P1**：设置页也是真模态 —— 页面里的点击只改页面自己（搜索焦点 / 分类 /
+    // 选中项），页面外（标签栏 / 正文 / 工具栏）一律吞掉。
+    //
+    // 为什么它排在 `scrollbar_click` / `chrome_click` 之前：页面盖住了正文区的
+    // 滚动条与工具栏下方的区域，而「盖住的东西不该还能点」只有一处实现
+    // 才不会有漏网之鱼（与关窗面板同一个理由）。
+    if settings_open() {
+        if !drag {
+            settings_click(hwnd, run, x, y);
+        }
         return;
     }
     // **D06**：命令面板是模态浮层；点击只吞掉（键盘 Enter 才是执行）。
@@ -14396,6 +14834,11 @@ pub fn refresh_after_resize(hwnd: HWND, run: &mut WindowRun) {
         refresh_quick(hwnd, run);
         touched = true;
     }
+    // **P1**：设置页的几何按客户区算 —— 窗口变了就重排（与上面五个同一条纪律）。
+    if run.settings.is_some() {
+        refresh_settings(hwnd, run);
+        touched = true;
+    }
     if touched {
         // 只有真的重算过内容才补一次重绘：否则 `WM_SIZE` 末尾那次
         // `InvalidateRect(None)` 已经足够，再逼一次是白画。
@@ -14746,6 +15189,7 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
         results_panel,
         outline_panel,
         preview_panel,
+        settings_panel,
         menu_state,
         toolbar_ctx,
         toolbar_path,
@@ -14816,6 +15260,8 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
                 s.outline.clone(),
                 // **批次 4.3**：预览的绘制镜像（同一条纪律，也只装一屏）。
                 s.preview.clone(),
+                // **P1**：设置页的绘制镜像（同一条纪律，也只装一屏）。
+                s.settings.clone(),
                 // **阶段六批次 3**：菜单层状态（Copy，五个字段）。
                 s.menu,
                 // **阶段六批次 4**：工具栏读的最新可用态 + 完整路径。
@@ -15243,6 +15689,12 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
                     ..crate::preview::Layout::default()
                 };
             }
+            // **P1**：设置页同理 —— 点击/滚轮的命中读的是「上一帧真的画出去」
+            // 那一份几何（`settings_last_layout`）。它同时是**关闭时**要清掉的
+            // 那份：不清就会留下一个看不见但点得到的矩形。
+            if let Some(panel) = &settings_panel {
+                s.settings_last_layout = panel.layout.clone();
+            }
         }
     });
     let frame = Frame {
@@ -15306,9 +15758,8 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
         // 与左边那条侧栏通道**结构上不相交**（见 `view::Frame::preview` 的文档）——
         // 于是它可以与大纲 / 文件树 / 结果列表同时开着，`left_edge` 仍然只有一个来源。
         preview: preview_panel.as_ref(),
-        // **P1**：设置页。先只把通道接上（`None` = 不画）；打开/关闭与内容在
-        // 下一步接（见 `open_settings` / `refresh_settings`）。
-        settings: None,
+        // **P1**：设置页（`None` = 不画）。
+        settings: settings_panel.as_ref(),
         // **阶段六批次 1**：窗口 chrome（`None` = `--chrome=classic`，今天那条路径）。
         chrome: chrome_frame.as_ref(),
     };
@@ -16487,6 +16938,8 @@ mod tests {
             outline_dirty: false,
             // **批次 4.3**：测试里也不建预览 —— 与启动路径同一个初值。
             preview: None,
+            // **P1**：测试里也不建设置页 —— 与启动路径同一个初值。
+            settings: None,
             closing_tab: None,
         close_session: None,
         close_tab_after_save: None,
@@ -19183,6 +19636,311 @@ mod tests {
         drop(gate);
     }
 
+    // ── P1：设置页 ────────────────────────────────────────────────────
+
+    #[test]
+    fn ctrl_comma_opens_the_settings_page_with_a_snapshot() {
+        use windows::Win32::UI::Input::KeyboardAndMouse as K;
+        let gate = with_cell_test();
+        // 正文模式下 `Ctrl+,` 是「打开设置页」；裸逗号是字符（走 WM_CHAR）。
+        assert_eq!(
+            key_ops(K::VK_OEM_COMMA.0, true, false, false, false),
+            vec![ScrollOp::OpenSettings]
+        );
+        assert!(
+            key_ops(K::VK_OEM_COMMA.0, false, false, false, false).is_empty(),
+            "裸逗号不是快捷键"
+        );
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "settings-open",
+            ".txt",
+            b"aa\n",
+        );
+        let mut run = run_with_one_document(&file);
+        assert!(run.settings.is_none(), "构造出来的 WindowRun 里设置页是关着的");
+        let hwnd = HWND(std::ptr::null_mut());
+        open_settings(hwnd, &mut run);
+        let page = run.settings.as_ref().expect("必须打开");
+        assert!(page.len() >= 20, "快照里应当有整张设置表");
+        with_cell(|c| {
+            let s = c.state.as_ref().unwrap();
+            let panel = s.settings.as_ref().expect("绘制镜像必须同时写");
+            assert_eq!(
+                panel.categories.len(),
+                crate::settings_page::Category::COUNT + 1,
+                "分类列 = 全部 + 9 个分类"
+            );
+            assert!(
+                !panel.search.is_empty(),
+                "搜索行文字必须准备好（空查询也要有操作提示）"
+            );
+        });
+        // 再按一次 = 关闭，且命中的几何一起清掉。
+        run_op(hwnd, &mut run, ScrollOp::OpenSettings);
+        assert!(run.settings.is_none());
+        with_cell(|c| {
+            let s = c.state.as_ref().unwrap();
+            assert!(s.settings.is_none());
+            assert_eq!(
+                s.settings_last_layout.panel, None,
+                "关闭必须清掉命中几何（否则会点到一个看不见的矩形）"
+            );
+        });
+        drop(gate);
+        let _ = run;
+    }
+
+    #[test]
+    fn settings_page_owns_the_keyboard_and_escape_closes_it() {
+        use windows::Win32::UI::Input::KeyboardAndMouse as K;
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "settings-keys",
+            ".txt",
+            b"aa\n",
+        );
+        let mut run = run_with_one_document(&file);
+        assert!(run.settings.is_none(), "构造出来的 WindowRun 里设置页是关着的");
+        let hwnd = HWND(std::ptr::null_mut());
+        open_settings(hwnd, &mut run);
+        // 页面开着时，正文的键一个都不能漏下去：字母、Ctrl+S、F3。
+        for (vk, ctrl) in [
+            (K::VK_A.0, false),
+            (K::VK_S.0, true),
+            (K::VK_F3.0, false),
+        ] {
+            assert!(
+                key_ops(vk, ctrl, false, false, false).is_empty(),
+                "设置页开着时 vk=0x{vk:02X} 必须被吞掉"
+            );
+        }
+        // 它认得的那几个键
+        assert_eq!(
+            key_ops(K::VK_ESCAPE.0, false, false, false, false),
+            vec![ScrollOp::Settings(crate::settings_page::Action::Escape)]
+        );
+        assert_eq!(
+            key_ops(K::VK_OEM_COMMA.0, true, false, false, false),
+            vec![ScrollOp::Settings(crate::settings_page::Action::Escape)],
+            "Ctrl+, 是切换：开着时它等于关闭"
+        );
+        assert_eq!(
+            key_ops(K::VK_DOWN.0, false, false, false, false),
+            vec![ScrollOp::Settings(crate::settings_page::Action::Move(1))]
+        );
+        // 字符进搜索词，文档一个字都不变。
+        let before = run
+            .documents
+            .active()
+            .and_then(|b| b.doc().map(|d| d.len()));
+        run_op(hwnd, &mut run, ScrollOp::SettingsChar('t'));
+        run_op(hwnd, &mut run, ScrollOp::SettingsChar('h'));
+        assert_eq!(run.settings.as_ref().unwrap().query(), "th");
+        assert_eq!(
+            run.documents
+                .active()
+                .and_then(|b| b.doc().map(|d| d.len())),
+            before,
+            "搜索词绝不能进文档"
+        );
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Escape));
+        assert!(run.settings.is_none(), "Esc 必须关掉页面");
+        drop(gate);
+    }
+
+    #[test]
+    fn settings_navigation_moves_selection_scrolls_and_switches_category() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "settings-nav",
+            ".txt",
+            b"aa\n",
+        );
+        let mut run = run_with_one_document(&file);
+        assert!(run.settings.is_none(), "构造出来的 WindowRun 里设置页是关着的");
+        let hwnd = HWND(std::ptr::null_mut());
+        open_settings(hwnd, &mut run);
+        use crate::settings_page::Action;
+        run_op(hwnd, &mut run, ScrollOp::Settings(Action::Move(1)));
+        assert_eq!(run.settings.as_ref().unwrap().selected(), 1);
+        // 滚轮向下（`SettingsScroll(-1)`）= 选中项向后 3 项。
+        run_op(hwnd, &mut run, ScrollOp::SettingsScroll(-1));
+        assert_eq!(
+            run.settings.as_ref().unwrap().selected(),
+            1 + WHEEL_LINES as usize
+        );
+        run_op(hwnd, &mut run, ScrollOp::Settings(Action::Home));
+        assert_eq!(run.settings.as_ref().unwrap().selected(), 0);
+        // 换分类：选中与滚动都归零，且只剩该分类的项。
+        run_op(hwnd, &mut run, ScrollOp::Settings(Action::Category(1)));
+        let page = run.settings.as_ref().unwrap();
+        assert_eq!(page.category(), 1);
+        assert_eq!(page.selected(), 0);
+        assert!(page
+            .visible()
+            .iter()
+            .all(|i| page.items()[*i].category == crate::settings_page::Category::ALL[0]));
+        // 键盘翻页不会把选中项推出列表。
+        run_op(hwnd, &mut run, ScrollOp::Settings(Action::End));
+        let page = run.settings.as_ref().unwrap();
+        assert_eq!(page.selected(), page.len() - 1);
+        drop(gate);
+    }
+
+    #[test]
+    fn settings_click_picks_category_and_row_without_moving_the_caret() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "settings-click",
+            ".txt",
+            b"aa\n",
+        );
+        let mut run = run_with_one_document(&file);
+        assert!(run.settings.is_none(), "构造出来的 WindowRun 里设置页是关着的");
+        let hwnd = HWND(std::ptr::null_mut());
+        open_settings(hwnd, &mut run);
+        // 测试环境没有真窗口，`client_size` 是 0×0 —— 这里注入一份 800×600 的
+        // 合成几何，模拟「上一帧真的画出去」的那一份。**每次状态变化之后都要
+        // 重新注入**：`refresh_settings` 会按真实客户区把它重算成 0×0。
+        let area = crate::settings_page::Rect {
+            left: 0,
+            top: 0,
+            right: 800,
+            bottom: 600,
+        };
+        fn inject_layout(
+            run: &WindowRun,
+            area: crate::settings_page::Rect,
+        ) -> crate::settings_page::Layout {
+            let page = run.settings.as_ref().expect("页面开着");
+            let layout = crate::settings_page::layout_in(
+                area,
+                1.0,
+                34,
+                20,
+                crate::settings_page::Category::COUNT + 1,
+                page.len(),
+                page.selected(),
+                page.first_row(),
+                page.category(),
+            );
+            with_cell(|c| {
+                c.state.as_mut().unwrap().settings_last_layout = layout.clone();
+            });
+            layout
+        }
+        let layout = inject_layout(&run, area);
+        let caret_before = run
+            .documents
+            .active()
+            .and_then(|b| b.editing.as_ref().map(|e| e.editor.caret.head));
+        // ① 点第 3 个分类（下标 2）。
+        let cat = layout.categories[2];
+        apply_click(
+            hwnd,
+            &mut run,
+            (cat.left + cat.right) / 2,
+            (cat.top + cat.bottom) / 2,
+            1,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(run.settings.as_ref().unwrap().category(), 2);
+        // ② 点第 3 项（当前分类有 5 项，够用）。
+        let layout = inject_layout(&run, area);
+        let row = layout.rows[2];
+        apply_click(
+            hwnd,
+            &mut run,
+            (row.left + row.right) / 2,
+            (row.top + row.bottom) / 2,
+            1,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(
+            run.settings.as_ref().unwrap().selected(),
+            2,
+            "点第 3 行必须选中第 3 项"
+        );
+        assert_eq!(
+            run.documents
+                .active()
+                .and_then(|b| b.editing.as_ref().map(|e| e.editor.caret.head)),
+            caret_before,
+            "点设置页绝不能移动正文光标"
+        );
+        drop(gate);
+    }
+
+    #[test]
+    fn settings_page_shadows_other_overlays_and_menu() {
+        // 页面开着时快速打开 / 命令面板 / 搜索条 / F10 都被吞掉 —— 它们与页面
+        // 同时出现只会留下一个说不清的中间态。
+        use windows::Win32::UI::Input::KeyboardAndMouse as K;
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "settings-modal",
+            ".txt",
+            b"aa\n",
+        );
+        let mut run = run_with_one_document(&file);
+        assert!(run.settings.is_none(), "构造出来的 WindowRun 里设置页是关着的");
+        let hwnd = HWND(std::ptr::null_mut());
+        open_settings(hwnd, &mut run);
+        assert!(key_ops(K::VK_P.0, true, false, false, false).is_empty());
+        assert!(key_ops(K::VK_P.0, true, true, false, false).is_empty());
+        assert!(key_ops(K::VK_F.0, true, false, false, false).is_empty());
+        assert!(key_ops(K::VK_B.0, true, false, false, false).is_empty());
+        // 关掉之后恢复：`Ctrl+P` 又是快速打开。
+        run.settings = None;
+        with_cell(|c| {
+            let s = c.state.as_mut().unwrap();
+            s.settings = None;
+            s.settings_last_layout = crate::settings_page::Layout::default();
+        });
+        assert_eq!(
+            key_ops(K::VK_P.0, true, false, false, false),
+            vec![ScrollOp::OpenQuick]
+        );
+        drop(gate);
+    }
+
+    #[test]
+    fn settings_page_snapshot_agrees_with_the_save_path_limit() {
+        // 设置页显示的 `convert_limit_mb` 与真正保存时用的是**同一个**解析函数 ——
+        // 页面说 1024 MB 而保存按别的上限转码是最糟的一类「文档说谎」。
+        let items = crate::settings_page::collect(
+            &crate::settings_page::Env::from_pairs(&[("PDC_CONVERT_LIMIT_MB", "7")]),
+            Some("convert_limit_mb=3\n"),
+            &crate::settings_page::Live {
+                theme: crate::theme::ThemeName::DEFAULT,
+                chrome: crate::chrome_mode::ChromeMode::DEFAULT,
+                indent: crate::indent::Prefs {
+                    use_spaces: None,
+                    width: None,
+                },
+                wrap: WrapPref::Off,
+            },
+        );
+        let shown = items
+            .iter()
+            .find(|i| i.key == "convert_limit_mb")
+            .expect("必须有这一项");
+        let saved = crate::settings::resolve_convert_limit(Some("7"), Some("convert_limit_mb=3\n"));
+        assert_eq!(shown.value, format!("{} MB", saved.value));
+        assert_eq!(shown.source.label(), saved.origin.label());
+    }
+
     #[test]
     fn new_document_is_untitled() {
         // **D04**：新建后标签/标题/状态栏都显示「无标题」，不暴露临时路径。
@@ -19583,7 +20341,7 @@ mod tests {
     fn typing_while_results_are_idle_does_not_edit_the_document() {
         // **B07**：空态列表没有输入框；字符要被吞掉，不能进正文。
         assert_eq!(
-            char_route(false, false, false, false, false, true, false),
+            char_route(false, false, false, false, false, false, true, false),
             CharRoute::Swallow
         );
         let gate = with_cell_test();
@@ -19790,14 +20548,49 @@ mod tests {
     #[test]
     fn char_route_swallows_everything_under_the_close_prompt() {
         // **A06**：字符通道与按键通道同一张表；面板/菜单开着时一律 Swallow。
-        assert_eq!(char_route(true, false, false, false, false, false, false), CharRoute::Swallow);
-        assert_eq!(char_route(false, true, false, false, false, false, false), CharRoute::Swallow);
-        assert_eq!(char_route(false, true, true, true, true, false, false), CharRoute::Swallow);
-        assert_eq!(char_route(false, false, true, true, true, false, false), CharRoute::Prompt);
-        assert_eq!(char_route(false, false, false, true, true, false, false), CharRoute::Search);
-        assert_eq!(char_route(false, false, false, false, true, false, false), CharRoute::Quick);
-        assert_eq!(char_route(false, false, false, false, false, true, false), CharRoute::Swallow);
-        assert_eq!(char_route(false, false, false, false, false, false, false), CharRoute::Type);
+        // 参数顺序：(菜单, 关窗面板, 设置页, 输入条, 搜索条, 快速打开, 结果空态, 命令面板)。
+        assert_eq!(
+            char_route(true, false, false, false, false, false, false, false),
+            CharRoute::Swallow
+        );
+        assert_eq!(
+            char_route(false, true, false, false, false, false, false, false),
+            CharRoute::Swallow
+        );
+        assert_eq!(
+            char_route(false, true, true, true, true, false, false, false),
+            CharRoute::Swallow,
+            "关窗面板压过设置页与其他浮层"
+        );
+        // **P1**：设置页压过其余浮层（它盖住整个正文区）。
+        assert_eq!(
+            char_route(false, false, true, true, true, true, false, false),
+            CharRoute::Settings
+        );
+        assert_eq!(
+            char_route(false, false, true, true, true, true, true, true),
+            CharRoute::Settings
+        );
+        assert_eq!(
+            char_route(false, false, false, true, true, true, false, false),
+            CharRoute::Prompt
+        );
+        assert_eq!(
+            char_route(false, false, false, false, true, true, false, false),
+            CharRoute::Search
+        );
+        assert_eq!(
+            char_route(false, false, false, false, false, true, false, false),
+            CharRoute::Quick
+        );
+        assert_eq!(
+            char_route(false, false, false, false, false, false, true, false),
+            CharRoute::Swallow
+        );
+        assert_eq!(
+            char_route(false, false, false, false, false, false, false, false),
+            CharRoute::Type
+        );
     }
 
     #[test]

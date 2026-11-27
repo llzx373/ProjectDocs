@@ -6,26 +6,37 @@
 
 ## [未发布]
 
-> ### 新增（设置页 P1 数据模型：值与来源）
+> ### 新增（设置页 P1：只读页与 `Ctrl+,`）
 >
-> 设置页仍然没有接线；先落地「打开时要显示什么」的那一半纯逻辑：一条设置项 =
-> `{ 分类, 键, 当前值, 来源, 默认值, 说明, 需重启 }`，外加分类过滤、搜索、
-> 选中/滚动、页面几何与收键。零 Win32 类型，于是「环境变量压过设置文件」这类
-> 判据都能在 `cargo test` 里**比较**，而不是靠开窗口看一眼。
+> 以前想知道「这一项现在到底谁说了算」只能去翻 `settings.txt` 和文档。现在 `Ctrl+,`
+> 打开一个自绘的模态设置页：左边「全部 + 9 个分类」，右边每项三列
+> （**键 / 当前值 / 来源**），顶部搜索按「键名 / 值 / 说明 / 分类名」过滤并带分类匹配数，
+> 底部说明行给出选中项的「它影响什么」与默认值。
 >
 > **改动**：
-> 1. 新增 `crates/shell/src/settings_page.rs`（`collect` / `Page` / `key_action` /
->    `layout_in`），以及它自己的 23 条测试。收集表里**未接线**的项（自动保存、
->    自动缩进、键位自定义、minimap……）如实标成「未接线」，不把默认值伪装成可改。
-> 2. `settings::Resolved` 的 `source: &'static str` 改成 `origin: Origin`
->    （`Env` / `File` / `Default`）：来源要参与比较，字符串写错一个字就是静默不等的判据。
->    `save_format::limit_mb` 只读 `.value`，行为不变。
-> 3. 把 `view::BODY_FACE` / `BODY_FONT_HEIGHT`、`editor::MAX_CURSORS`、
->    `app::WHEEL_LINES`、`app::CARET_BLINK_MS` 收成 `pub(crate)`：设置页显示的值
->    直接引用这些常量，不手抄数字。
+> 1. `Ctrl+,` 打开/关闭页面（`Ctrl+,` 再按一次也关）；`Esc` 关闭；`↑↓` / `PgUp`
+>    `PgDn` / `Home` `End` / `←→` 切分类、`Tab` 在搜索框与列表之间换焦点、
+>    `Backspace` 删查询字符、点击分类/行与滚轮也生效。
+> 2. 页面是**真模态**：开着时字符走 `CharRoute::Settings`（只进搜索词）、
+>    `key_ops` 只认页面自己的键、点击与滚轮在 `apply_click` / `WM_MOUSEWHEEL`
+>    第一时间被拦下、`F10`/`Alt+助记` 不再弹菜单 —— 一个字都不会漏进正文。
+> 3. **只读快照**：`settings.txt` 与 `PDC_*` 只在按 `Ctrl+,` 之后读一次
+>    （启动路径仍然零读取、T3 不受影响）；P1 **不写盘**。来源用枚举表示：
+>    环境变量 / 设置文件 / 默认值 / 当前会话 / 内置常量 / 未接线。
+> 4. 「未接线」的项（自动保存、自动缩进、键位自定义、minimap、恢复会话……）如实
+>    标注并显示当前固定行为，不把默认值伪装成可改 —— 由
+>    `every_planned_item_is_honestly_marked` 钉住。
+> 5. 页面盖住正文区但**不盖状态栏**，也**不盖顶部通道**（关窗确认面板 / 备份提示 /
+>    `Ctrl+G` / 搜索条画在它之后）。
+> 6. 数据模型 `settings_page`（`Item` / `Page` / `key_action` / `layout_in`，零 Win32 类型）
+>    与 `settings::Origin`：来源从 `&'static str` 改成枚举，「环境变量 > 设置文件 >
+>    默认值」这条优先级可以被单测**比较**，而不是比对字符串。
 >
-> **验证**：`cargo test -p projectdocs-shell settings_page::`（23 passed）；
-> `settings::tests`（3 passed）；`cargo test -p projectdocs-shell` 全绿。
+> **验证**：`cargo test -p projectdocs-shell`（1044 passed / 1 ignored）；
+> `cargo test -p projectdocs-conformance`（10 passed）。新增测试：`settings_page` 23 条
+> （收集 / 来源优先级 / 过滤 / 分类计数 / 滚动窗口 / 收键 / 布局与命中）、像素 3 条、
+> app 级 6 条（打开快照 / 键盘吞噬与 `Esc` / 导航与滚轮 / 点击不动光标 /
+> 压过其他浮层 / 显示值与保存上限同源）。
 
 > ### 修复（搜索条里的 `Alt` 用了全局键盘状态）
 >

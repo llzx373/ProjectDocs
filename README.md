@@ -118,9 +118,12 @@
 
 - **主题导入标准格式**（FR-4.4 后半句）：5 套内置已有，但要解析 `.json` tokenColors /
   `.tmTheme` 还没做；
-- **设置页面**：还没有图形设置界面。当前可调项只有
-  `%LOCALAPPDATA%\ProjectDocs\settings.txt`（`convert_limit_mb=…`）与少量环境变量；
-  完整规划见 [research/SETTINGS-PLAN.md](research/SETTINGS-PLAN.md)（**规划，未实现**）；
+- **设置页的写入**：P1 是只读快照（`Ctrl+,` 能看当前值与来源，不写盘）。即时保存、
+  回写 `settings.txt`、原子替换与版本迁移在 SETTINGS-PLAN 的 P2–P6；
+- **设置页面（只读）**（`Ctrl+,`，SETTINGS-PLAN P1）：自绘模态页按 **9 个分类**列出全部设置项的
+  **当前值 + 来源**（环境变量 / 设置文件 / 默认值 / 当前会话 / 内置常量 / 未接线），顶部搜索
+  按「键名 / 值 / 说明 / 分类名」过滤、分类列带匹配数；打开那一刻拍快照，**一个字节都不写盘**
+  （P2 起才即时保存）。完整规划见 [research/SETTINGS-PLAN.md](research/SETTINGS-PLAN.md)；
 - **HTML / XML 标签名着色**：`<div>` 的 `div` 是默认色，只着色属性字符串与注释；
 - **2 个变体回落纯文本**（**Assembly**（助记符不是关键字，见「语法高亮」行的说明）/ **PlainText**）；
 - **正则的进阶语法**：反向引用 / 环视 / Unicode 属性类 / 非 ASCII 字符类，以及可匹配
@@ -228,6 +231,7 @@
 | 首屏渲染（GDI `ExtTextOutW`，CJK / Tab / emoji） | ✅ **已实现** | 25 行正文 + 行号 + 状态栏 |
 | 滚动（滚轮 / 键盘 / 自绘垂直与水平滚动条） | ✅ **已实现** | 帧 p50 123 µs；每帧读 128 KiB 且与文件大小无关；水平条与 `wrap` 互斥，`Shift+滚轮` 可水平滚 |
 | **命令面板**（NFR-3.2） | ✅ **已实现（D06）** | `Ctrl+Shift+P`，按中文标签/加速键过滤，`Enter` 走 `dispatch_command` 与菜单同一条路径 |
+| **设置页面（只读）**（SETTINGS-PLAN P1） | ✅ **已实现（P1）** | `Ctrl+,` 打开自绘**模态**页（占正文区、不盖状态栏）：左侧「全部 + 9 个分类」，右侧每项三列（键 / 当前值 / 来源），顶部搜索（键名 / 值 / 说明 / 分类名都能匹配，分类列带匹配数），底部说明行（选中项的「它影响什么」+ 默认值）。`↑↓` / `PgUp` `PgDn` / `Home` `End` / `←→` 切分类、`Tab` 在搜索与列表间换焦点、`Esc` 关闭；页面开着时字符与快捷键**一律不进正文**。**只读快照**：打开那一刻读 `settings.txt` 与 `PDC_*`（启动路径零读取），一个字节都不写盘；未接线的项如实标「未接线」。像素验收 3 条 |
 | **保存格式 / 状态栏菜单**（E16） | ✅ **已实现** | `行 N` 段 → `Ctrl+G`；编码 / EOL 段 → 命令面板「保存格式」；语言段 → 完整语言列表手动覆盖。保存时按所选格式转码（目标只支持 UTF-8 / UTF-8 BOM / UTF-16 LE / UTF-16 BE；EOL 支持 LF/CRLF/CR；上限默认 1 GiB，可在 `%LOCALAPPDATA%\ProjectDocs\settings.txt` 写 `convert_limit_mb=…` 或用 `PDC_CONVERT_LIMIT_MB` 调整）。转码时前台显示进度条，**空格暂停 / Esc 取消**，也可点击进度框左半暂停/继续、右半取消 |
 | 跳转到行（`Ctrl+G`、`文件:行:列`） | ✅ **已实现** | 两者走同一条路径；无索引时显示 `≈` |
 | 跳到末尾（`Ctrl+End`） | ✅ **已实现** | 反向切行，**36 µs**，读 64 KiB |
@@ -487,6 +491,7 @@ R3 的实测（保留作对照）：8 MiB 首屏布局 128 µs、1 GiB 150 µs �
 | **`Ctrl+B`** | **文件树侧栏开 / 关** | 懒加载，**启动读目录 0 次**（2.1） |
 | **`Ctrl+P`** | **快速打开浮层** | 模糊匹配 + `文件:行` / `@符号` / `#文本` 链式查询（2.2 / 2.3） |
 | **`Ctrl+Shift+F`** | **项目级搜索** | 遵守 `.gitignore`；与文件树、大纲**互斥**（同一条垂直通道，3.2） |
+| **`Ctrl+,`** | **设置页（只读）开 / 关** | 分类 + 搜索 + 来源标注；`Esc` 关闭；P1 不写盘（SETTINGS-PLAN） |
 | **`Ctrl+Shift+O`** | **Markdown 大纲侧栏** | 标题树，点击跳转（4.1） |
 | **`Ctrl+Shift+V`** | **Markdown 自绘预览开 / 关** | 与正文滚动**单向**同步（4.3 / 4.4） |
 | **`F6`** | **循环切换主题** | 5 套：dark / light / solarized-dark / high-contrast / monokai（0.4）；`PDC_THEME` 设启动默认 |
@@ -566,6 +571,7 @@ R3 的实测（保留作对照）：8 MiB 首屏布局 128 µs、1 GiB 150 µs �
 | [research/phase-6/PLAN.md](research/phase-6/PLAN.md) | **阶段六需求与设计** — 窗口 chrome：自绘标题栏 + 标题行里的多标签页 + 菜单栏 + 工具栏。含 FR-8 / NFR-8、布局常量、命令表、焦点评级表、`ChromeRects` 唯一几何、窗口配方两候选、七个批次（−1 → 6，每批带造红方式）、Plan B |
 | [research/phase-6/RESULTS-batch-0.md](research/phase-6/RESULTS-batch-0.md) | **阶段六批次 0 成果** — 自绘标题栏探针：**候选 A 成立、候选 B 不成立**；三条缺一不可的修正（`WM_NCCREATE` 里取标记 / `SWP_FRAMECHANGED` / 最大化现算内缩），以及阴影与 Aero Snap **测不到**的如实记录 |
 | [research/phase-6/RESULTS-interaction.md](research/phase-6/RESULTS-interaction.md) | **交互缺陷修复实测** — 拖选闪烁 / 选区偏移两条真 bug 的造红数字（字宽 11 vs 8、行号槽 88 vs 100）、滚轮两种探针的正常取证、以及修复过程中自己引入又修掉的自我死锁 |
+| [research/SETTINGS-PLAN.md](research/SETTINGS-PLAN.md) | **设置页面规划** — 四目标（可发现 / 可解释 / 可撤销 / 可持久化）、9 个分类的设置项清单、存储格式与原子写、应用时机、界面与交互、P1–P6 分阶段交付与测试计划。**P1（只读页）已实现，P2–P6 仍是计划** |
 | [SPEC.md](SPEC.md) | **需求与设计说明书** — 需求、架构、数据模型、性能设计、实施计划（§11 / §13 已按阶段二–五实测修订，修订处标了「修订」） |
 | [CHANGELOG.md](CHANGELOG.md) | **变更记录** — R0–R9 / P0–P9 与阶段四、阶段五各批的完整变更，含「现在能干什么 / 不能干什么」一览 |
 | [GUI-DEV-MODE.md](research/gui-mode/GUI-DEV-MODE.md) | **GUI 开发模式调查报告** — 选型结论、本机启动实测、待验项、开工建议 |
