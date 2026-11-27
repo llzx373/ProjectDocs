@@ -6,6 +6,16 @@
 
 ## [未发布]
 
+> ### 文档对账（`--help` 补新键位）
+>
+> `--help` 的键位表还停在 D/E 批之前：没有 `Ctrl+N` / `Ctrl+O` /
+> `Ctrl+Shift+P`，也没写 `Shift+滚轮` 与拖文件打开。
+>
+> **改动**：补齐上述键位/鼠标说明。
+>
+> **验证**：`cargo test -p projectdocs-conformance` 10/10；`cargo test
+> --workspace` 全绿。
+
 > ### 修复（Alt 之后裸助记字母不打开菜单）
 >
 > Windows 的标准两段式助记键是「先按 Alt 让菜单栏获得焦点，再按裸 `F`/`E`」。

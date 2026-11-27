@@ -198,6 +198,9 @@ ProjectDocs editor {VERSION} — 启动极快、打开时间与文件大小无�
   Ctrl+G                            跳转到行（输入行号后回车；Esc 取消）
   Ctrl+S                            保存
   Ctrl+Shift+S                      另存为（弹系统对话框）
+  Ctrl+N                            新建临时无标题文档
+  Ctrl+O                            打开文件（系统对话框）
+  Ctrl+Shift+P                      命令面板（搜索命令并回车执行）
   Ctrl+R                            从磁盘重新载入（外部改动后；脏文档按两次确认）
   Ctrl+Z / Ctrl+Y                   撤销 / 重做
   Alt+Z                             自动换行开 / 关（列宽 = 当前窗口正文列数）
@@ -209,7 +212,8 @@ ProjectDocs editor {VERSION} — 启动极快、打开时间与文件大小无�
   Alt+拖动                          列选择（每行一个光标）
   Esc                               先收起多光标；没有多光标时取消保存
   鼠标单击 / 双击 / 三击 / 拖动      定位 / 选词 / 选行 / 扩选
-  鼠标滚轮                           每格 3 行
+  鼠标滚轮                           每格 3 行（Shift+滚轮 = 水平滚动）
+  从资源管理器拖入文件               按 Ctrl+O 打开同样的路径（可多个）
 
 键位（搜索条，Ctrl+F / Ctrl+H）：
   Enter / F3                        下一处（Shift 加上则上一处）
