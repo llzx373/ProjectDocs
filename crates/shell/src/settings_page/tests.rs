@@ -705,6 +705,27 @@ fn autosave_settings_are_editable_and_live() {
 }
 
 #[test]
+fn p4_recent_and_tree_settings_are_editable_and_live() {
+    let mut page = fresh_page();
+    focus_item(&mut page, "recent.max");
+    assert_eq!(page.selected_item().unwrap().value, "30 条");
+    let edit = edit_of(page.apply(Action::Adjust(1), 10));
+    assert_eq!(edit.value, Value::Int(31));
+    assert_eq!(edit.apply, Apply::Live);
+    assert!(page.commit_edit(&edit));
+    assert_eq!(page.selected_item().unwrap().value, "31 条");
+
+    let mut page = fresh_page();
+    focus_item(&mut page, "tree.refresh_on_activate");
+    assert_eq!(page.selected_item().unwrap().value, "开");
+    let edit = edit_of(page.apply(Action::Adjust(1), 10));
+    assert_eq!(edit.value, Value::Bool(false));
+    assert_eq!(edit.apply, Apply::Live);
+    assert!(page.commit_edit(&edit));
+    assert_eq!(page.selected_item().unwrap().value, "关");
+}
+
+#[test]
 fn env_sourced_items_refuse_edits_and_explain_why() {
     let env = Env::from_pairs(&[("PDC_THEME", "monokai")]);
     let live = Live {
@@ -779,7 +800,7 @@ fn only_schema_backed_items_are_editable() {
     assert!(builtin.blocked_reason().unwrap().contains("内置"));
     let planned = page.items().iter().find(|i| i.key == "minimap").unwrap();
     assert!(planned.blocked_reason().unwrap().contains("未接线"));
-    // 二十一个已接线的键都可改（默认来源）。
+    // 二十三个已接线的键都可改（默认来源）。
     for key in [
         "theme",
         "wrap",
@@ -810,6 +831,9 @@ fn only_schema_backed_items_are_editable() {
         // **P3**：自动保存（立即生效）。
         "auto_save",
         "auto_save_ms",
+        // **P4**：最近文件条数 / 切回窗口刷新文件树（立即生效）。
+        "recent.max",
+        "tree.refresh_on_activate",
     ] {
         let item = page.items().iter().find(|i| i.key == key).unwrap();
         assert!(item.editable(), "{key} 应该可改（来源 {:?}）", item.source);

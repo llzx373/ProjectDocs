@@ -239,6 +239,9 @@ fn apply_labels_are_stable() {
             "auto_save" | "auto_save_ms" => {
                 assert_eq!(spec.apply, Apply::Live, "{}", spec.key)
             }
+            "recent.max" | "tree.refresh_on_activate" => {
+                assert_eq!(spec.apply, Apply::Live, "{}", spec.key)
+            }
             other => panic!("schema 里多了一个没有应用时机的键：{other}"),
         }
     }

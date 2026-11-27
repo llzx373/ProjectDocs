@@ -156,7 +156,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use crate::recovery::path_hash;
 
@@ -164,7 +164,31 @@ use crate::recovery::path_hash;
 ///
 /// 依据见模块文档的「上限与淘汰」：快速打开一屏 12 行，30 条 = 两屏半；
 /// 30 之后命中率极低，而列表越长读盘与 `stat` 的代价越大（每次 `Ctrl+P` 一次）。
+/// 最近文件条数的缺省值（设置项 `recent.max` 的范围是 1–50）。
 pub const MAX_ENTRIES: usize = 30;
+
+/// 设置项 `recent.max` 的当前值（启动装一次；改设置立即生效）。
+///
+/// # 为什么是进程级
+///
+/// [`parse`] / [`List::touch`] 在**打开文件 / 写最近列表**时调用，它们拿不到
+/// `WindowRun`；每开一个文件读一遍 `settings.txt` 会把「打开」变成 IO ×2。
+static MAX_ENTRIES_SETTING: AtomicUsize = AtomicUsize::new(MAX_ENTRIES);
+
+/// 当前最近文件条数（夹在 1–50）。
+pub fn max_entries() -> usize {
+    clamp_max(MAX_ENTRIES_SETTING.load(Ordering::Relaxed))
+}
+
+/// 把条数夹进 1–50（纯函数；`max_entries` 与 `set_max_entries` 共用）。
+pub fn clamp_max(n: usize) -> usize {
+    n.clamp(1, 50)
+}
+
+/// 装当前最近文件条数。
+pub fn set_max_entries(n: usize) {
+    MAX_ENTRIES_SETTING.store(clamp_max(n), Ordering::Relaxed);
+}
 
 /// 一行最多记多少个字符。
 ///
@@ -389,7 +413,7 @@ pub fn parse(text: &str) -> List {
             continue;
         }
         entries.push(PathBuf::from(ok));
-        if entries.len() >= MAX_ENTRIES {
+        if entries.len() >= max_entries() {
             break;
         }
     }
@@ -471,7 +495,7 @@ impl List {
         self.entries.insert(0, path.to_path_buf());
         // 超上限时裁掉**尾部**（最久没碰的）。`touch` 在尾部被裁掉之后
         // `to_text` 的字节数也跟着回落 —— 于是文件不会无限增长。
-        self.entries.truncate(MAX_ENTRIES);
+        self.entries.truncate(max_entries());
         true
     }
 
@@ -519,7 +543,7 @@ impl List {
                 out.entries.push(p.clone());
             }
         }
-        out.entries.truncate(MAX_ENTRIES);
+        out.entries.truncate(max_entries());
         out
     }
 

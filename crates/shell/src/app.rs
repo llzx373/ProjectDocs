@@ -3153,6 +3153,9 @@ fn apply_setting_live(
             run.autosave_ms = (*n).clamp(200, 60_000) as u32;
             arm_autosave(hwnd, run);
         }
+        // **P4**：最近文件条数 / 切回窗口刷新文件树。
+        ("recent.max", Value::Int(n)) => crate::recent::set_max_entries(*n as usize),
+        ("tree.refresh_on_activate", Value::Bool(on)) => set_tree_refresh_on_activate(*on),
         _ => {}
     }
 }
@@ -6875,6 +6878,9 @@ pub fn run_window(
     crate::recovery::set_stale_days(prefs.backup_keep_days);
     // **P3**：保存前整理开关（下一次 Ctrl+S / 另存为就按它走）。
     crate::save_format::set_cleanup(prefs.cleanup);
+    // **P4**：最近文件条数 / 切回窗口刷新文件树。
+    crate::recent::set_max_entries(prefs.recent_max);
+    set_tree_refresh_on_activate(prefs.tree_refresh_on_activate);
     let run = WindowRun {
         hwnd,
         documents: crate::documents::Documents::single(buffer),
@@ -9172,7 +9178,9 @@ unsafe extern "system" fn wnd_proc(
                 // **P3**：窗口失活 = 用户去看别的窗口了 —— `on_focus_lost` 模式的
                 // 自动保存在这里记一个标志（真正的保存在主循环里做）。
                 note_focus_lost();
-            } else if with_cell(|c| c.state.as_ref().is_some_and(|s| s.tree.is_some())) {
+            } else if tree_refresh_on_activate()
+                && with_cell(|c| c.state.as_ref().is_some_and(|s| s.tree.is_some()))
+            {
                 // **E18**：回到窗口时重读一次根目录（外部新建/删除可见）。
                 post_request(ScrollOp::RefreshTreeFromDisk);
             }
@@ -14891,6 +14899,20 @@ fn apply_save_cleanup(run: &mut WindowRun) {
     }
 }
 
+/// **P4**：切回窗口时是否重读一次文件树（设置 `tree.refresh_on_activate`）。
+///
+/// 进程级：`WM_ACTIVATE` 的窗口过程里拿不到 `WindowRun`。
+static TREE_REFRESH_ON_ACTIVATE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+fn tree_refresh_on_activate() -> bool {
+    TREE_REFRESH_ON_ACTIVATE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn set_tree_refresh_on_activate(on: bool) {
+    TREE_REFRESH_ON_ACTIVATE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// 把**当前文档内容**写进崩溃备份（失败不报错、不阻止退出）。
 ///
 /// 内容取自 `Document::read_range(0, len)`：这是退出路径上**唯一**一次全文读。
@@ -16463,6 +16485,9 @@ struct RuntimePrefs {
     /// **P3**：自动保存模式与延迟。
     autosave_mode: crate::save_format::AutoSave,
     autosave_ms: u32,
+    /// **P4**：最近文件条数 / 切回窗口刷新文件树。
+    recent_max: usize,
+    tree_refresh_on_activate: bool,
 }
 
 impl Default for RuntimePrefs {
@@ -16488,6 +16513,8 @@ impl Default for RuntimePrefs {
             },
             autosave_mode: crate::save_format::AutoSave::Off,
             autosave_ms: 1000,
+            recent_max: crate::recent::MAX_ENTRIES,
+            tree_refresh_on_activate: true,
         }
     }
 }
@@ -16561,6 +16588,17 @@ fn startup_prefs() -> RuntimePrefs {
             "off",
         )),
         autosave_ms: crate::settings_schema::int_or(&settings, "auto_save_ms", 1000).max(200) as u32,
+        recent_max: crate::settings_schema::int_or(
+            &settings,
+            "recent.max",
+            crate::recent::MAX_ENTRIES as i32,
+        )
+        .clamp(1, 50) as usize,
+        tree_refresh_on_activate: crate::settings_schema::bool_or(
+            &settings,
+            "tree.refresh_on_activate",
+            true,
+        ),
     }
 }
 
@@ -21186,6 +21224,58 @@ mod tests {
             .unwrap()
             .contains("auto_save=after_delay"));
         assert_eq!(run.autosave_mode, crate::save_format::AutoSave::AfterDelay);
+        drop(gate);
+    }
+
+    #[test]
+    fn settings_edit_p4_recent_and_tree_apply_immediately() {
+        let gate = with_cell_test();
+        struct Guard {
+            recent: usize,
+            tree: bool,
+        }
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                crate::recent::set_max_entries(self.recent);
+                set_tree_refresh_on_activate(self.tree);
+            }
+        }
+        let _guard = Guard {
+            recent: crate::recent::max_entries(),
+            tree: tree_refresh_on_activate(),
+        };
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "settings-edit-p4",
+            ".txt",
+            b"aa\n",
+        );
+        let mut run = run_with_one_document(&file);
+        let dir = projectdocs_testutil::TempDir::new("shell/app", "settings-edit-p4");
+        let path = dir.path().join("settings.txt");
+        let hwnd = open_settings_at(&mut run, path.clone());
+
+        settings_query(&mut run, hwnd, "recent.max");
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Activate));
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Adjust(1)));
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("recent.max=31"));
+        assert_eq!(crate::recent::max_entries(), 31, "立即生效");
+
+        // 清掉查询再改下一项（焦点从列表退回搜索框）。
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Focus(-1)));
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Focus(-1)));
+        for _ in 0.."recent.max".len() {
+            run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Backspace));
+        }
+        settings_query(&mut run, hwnd, "tree.refresh_on_activate");
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Activate));
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Adjust(1)));
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("tree.refresh_on_activate=false"));
+        assert!(!tree_refresh_on_activate(), "立即生效");
         drop(gate);
     }
 

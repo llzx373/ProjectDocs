@@ -1,6 +1,6 @@
 # 设置页面规划（草案）
 
-> 状态：**P1 / P2 / P3 已实现**；P4–P6 仍是计划。
+> 状态：**P1–P3 已实现；P4 进行中**；P5–P6 仍是计划。
 >
 > P2 交付：`settings.txt` 的**原子写回**（`settings_store`，失败回滚）、设置项的
 > **类型 schema**（`settings_schema`：开关 / 整数区间 / 枚举 / 文本，含范围校验与
@@ -226,6 +226,8 @@
    `trim_trailing_whitespace_on_save` / `ensure_final_newline`、
    `auto_save`（off / after_delay / on_focus_lost）/ `auto_save_ms`（立即生效）。
 4. **P4 搜索/侧栏/标签**。
+   **进行中**：`recent.max`（最近文件条数）与 `tree.refresh_on_activate`
+   （切回窗口刷新文件树）已接入；其余搜索 / 侧栏 / 标签项仍是内置常量。
 5. **P5 键位自定义**（含冲突检测）。
 6. **P6 设置文件迁移、未知键保留、导入/导出**。
 

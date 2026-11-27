@@ -325,6 +325,10 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
     let (final_newline, final_newline_source) = pref_bool(file, "ensure_final_newline", false);
     let (autosave_mode, autosave_mode_source) = pref_enum(file, "auto_save", "off");
     let (autosave_ms, autosave_ms_source) = pref_int(file, "auto_save_ms", 1000);
+    let (recent_max, recent_max_source) =
+        pref_int(file, "recent.max", crate::recent::MAX_ENTRIES as i32);
+    let (tree_refresh_on_activate, tree_refresh_on_activate_source) =
+        pref_bool(file, "tree.refresh_on_activate", true);
 
     // ── 1. 外观 ──────────────────────────────────────────────────────────
     // 主题：环境变量给的**启动值**与屏幕上的**当前值**可能是两个（`F6` 改过）。
@@ -725,12 +729,15 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
     );
 
     // ── 6. 标签与工作区 ──────────────────────────────────────────────────
-    b.builtin(
+    b.add_raw(
         "recent.max",
         Category::Tabs,
-        format!("{}", crate::recent::MAX_ENTRIES),
+        format!("{recent_max} 条"),
+        recent_max.to_string(),
+        recent_max_source,
         "30",
-        "最近文件条数；按工作区隔离，零配置",
+        "最近文件条数（1–50）；按工作区隔离，零配置；立即生效",
+        false,
     );
     b.builtin(
         "window.remember_geometry",
@@ -748,6 +755,16 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
     );
 
     // ── 7. 文件树 / 大纲 / 预览 ──────────────────────────────────────────
+    b.add_raw(
+        "tree.refresh_on_activate",
+        Category::Panels,
+        if tree_refresh_on_activate { "开" } else { "关" },
+        if tree_refresh_on_activate { "true" } else { "false" },
+        tree_refresh_on_activate_source,
+        "true",
+        "切回窗口时重读一次文件树（外部新建 / 删除可见）；立即生效",
+        false,
+    );
     b.builtin(
         "sidebar.width",
         Category::Panels,
@@ -1531,6 +1548,9 @@ pub fn display_value(key: &str, value: &crate::settings_schema::Value) -> String
         ("auto_save", Value::Enum("after_delay")) => "停止输入后".to_string(),
         ("auto_save", Value::Enum("on_focus_lost")) => "失焦时".to_string(),
         ("auto_save_ms", Value::Int(n)) => format!("{n} ms"),
+        ("recent.max", Value::Int(n)) => format!("{n} 条"),
+        ("tree.refresh_on_activate", Value::Bool(true)) => "开".to_string(),
+        ("tree.refresh_on_activate", Value::Bool(false)) => "关".to_string(),
         (_, other) => other.render(),
     }
 }

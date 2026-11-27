@@ -6,6 +6,24 @@
 
 ## [未发布]
 
+> ### 新增（P4 起步：最近文件条数 / 切回窗口刷新文件树）
+>
+> `recent.max`（1–50，默认 30）与 `tree.refresh_on_activate`（默认开）成为可改的
+> 第 22 / 23 个键，**立即生效**。
+>
+> **改动**：
+> 1. `recent` 的条数上限从 `const MAX_ENTRIES` 改成进程级可设置值
+>    （`max_entries()` / `set_max_entries()`，夹 1–50）；解析、`touch`、`merged`
+>    三处截断都读同一个数，于是「列表里到底几条」不再取决于调用点。
+> 2. `tree.refresh_on_activate = false` 时不发 `RefreshTreeFromDisk`：切回窗口
+>    不再重读目录（大目录 / 网络盘上这一条很贵），文件树保持切走前的样子。
+> 3. 两项都住在进程级开关里（`parse` / `WM_ACTIVATE` 拿不到 `WindowRun`），启动装
+>    一次、设置页改完立即更新。
+>
+> **验证**：`cargo test -p projectdocs-shell`（1123 passed / 1 ignored）——
+> 上限夹紧纯函数与默认值；页面编辑与显示（30 条 → 31 条、开 → 关）；
+> app 级「落盘、`max_entries()` 与树刷新全局立即变」。
+>
 > ### 新增（P3 收尾：自动保存）
 >
 > `auto_save`（off / after_delay / on_focus_lost，默认关）与 `auto_save_ms`

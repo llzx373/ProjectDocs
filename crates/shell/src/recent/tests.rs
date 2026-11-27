@@ -528,3 +528,13 @@ fn text_round_trip_is_stable() {    let ws = Dir::new("roundtrip");
     // 再写一遍：字节完全一样（幂等 —— 文件不会因为「写两次」而变形）。
     assert_eq!(parse(&text).to_text(), text);
 }
+
+#[test]
+fn the_recent_limit_is_range_checked() {
+    assert_eq!(super::max_entries(), super::MAX_ENTRIES, "缺省仍是 30");
+    assert_eq!(super::clamp_max(0), 1);
+    assert_eq!(super::clamp_max(1), 1);
+    assert_eq!(super::clamp_max(50), 50);
+    assert_eq!(super::clamp_max(51), 50);
+    assert_eq!(super::clamp_max(usize::MAX), 50);
+}
