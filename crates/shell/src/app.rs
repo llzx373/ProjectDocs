@@ -3182,6 +3182,11 @@ fn apply_setting_live(
             crate::preview::set_panel_width(*n as i32);
             invalidate(hwnd, DirtyRegion::whole());
         }
+        // **P4**：同时可见的槽位上限。
+        ("tabs.max_visible", Value::Int(n)) => {
+            crate::tabbar::set_max_visible(*n as usize);
+            invalidate(hwnd, DirtyRegion::whole());
+        }
         // **P4**：单文档也显示标签槽位。
         ("tabs.show_single", Value::Bool(on)) => {
             crate::tabbar::set_show_single(*on);
@@ -6929,6 +6934,7 @@ pub fn run_window(
     crate::preview::set_sync_scroll(prefs.preview_sync_scroll);
     crate::search_panel::set_max_hits(prefs.search_max_hits);
     crate::tabbar::set_show_single(prefs.show_single);
+    crate::tabbar::set_max_visible(prefs.max_visible_tabs);
     let run = WindowRun {
         hwnd,
         documents: crate::documents::Documents::single(buffer),
@@ -16550,6 +16556,7 @@ struct RuntimePrefs {
     preview_sync_scroll: bool,
     search_max_hits: usize,
     show_single: bool,
+    max_visible_tabs: usize,
 }
 
 impl Default for RuntimePrefs {
@@ -16584,6 +16591,7 @@ impl Default for RuntimePrefs {
             preview_sync_scroll: true,
             search_max_hits: 1_000_000,
             show_single: false,
+            max_visible_tabs: 20,
         }
     }
 }
@@ -16696,6 +16704,8 @@ fn startup_prefs() -> RuntimePrefs {
         search_max_hits: crate::settings_schema::int_or(&settings, "search.max_hits", 1_000_000)
             .clamp(100, 1_000_000) as usize,
         show_single: crate::settings_schema::bool_or(&settings, "tabs.show_single", false),
+        max_visible_tabs: crate::settings_schema::int_or(&settings, "tabs.max_visible", 20)
+            .clamp(1, 20) as usize,
     }
 }
 
@@ -21643,6 +21653,36 @@ mod tests {
             .contains("tabs.show_single=true"));
         assert!(crate::tabbar::show_single(), "下一帧就按标签槽位画");
         assert!(crate::tabbar::shows_tab_strip(1));
+        drop(gate);
+    }
+
+    #[test]
+    fn settings_edit_tabs_max_visible_applies_immediately() {
+        let gate = with_cell_test();
+        struct Guard(usize);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                crate::tabbar::set_max_visible(self.0);
+            }
+        }
+        let _guard = Guard(crate::tabbar::max_visible());
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "settings-edit-max-visible",
+            ".txt",
+            b"aa\n",
+        );
+        let mut run = run_with_one_document(&file);
+        let dir = projectdocs_testutil::TempDir::new("shell/app", "settings-edit-max-visible");
+        let path = dir.path().join("settings.txt");
+        let hwnd = open_settings_at(&mut run, path.clone());
+        settings_query(&mut run, hwnd, "tabs.max_visible");
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Activate));
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Adjust(-1)));
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("tabs.max_visible=19"));
+        assert_eq!(crate::tabbar::max_visible(), 19, "下一帧就按新上限排");
         drop(gate);
     }
 

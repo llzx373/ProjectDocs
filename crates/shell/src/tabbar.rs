@@ -430,15 +430,19 @@ pub fn layout_in_active_with_single(
     let min_w = scale_px(MIN_TAB_WIDTH, scale).max(1);
     let max_w = scale_px(MAX_TAB_WIDTH, scale).max(min_w);
     // 「能放几个」按最小宽度算（保守）—— 于是不会出现「半个标签」。
+    // **P4**：同时可见的槽位上限（设置 `tabs.max_visible`；20 = 不额外限制）。
+    // 宽度按**可见个数**摊，而不是按标签总数：上限 3 时三个槽位应当摊满整条，
+    // 而不是只占前三个「窄槽」、右边留一大块空。
+    let n_eff = n.min(max_visible());
     let each = {
-        let want = (total_w - gap * (n as i32 - 1).max(0)) / n as i32;
+        let want = (total_w - gap * (n_eff as i32 - 1).max(0)) / n_eff as i32;
         want.clamp(min_w, max_w)
     };
     // 实际能放几个。
     let visible = {
         let mut k = 0i32;
         let mut used = 0i32;
-        while (k as usize) < n {
+        while (k as usize) < n_eff {
             let need = if k == 0 { each } else { each + gap };
             if used + need > total_w {
                 break;
@@ -691,6 +695,23 @@ static SHOW_SINGLE: std::sync::atomic::AtomicBool =
 /// 单文档是否也显示标签槽位。
 pub fn show_single() -> bool {
     SHOW_SINGLE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// **P4**：设置项 `tabs.max_visible` 的当前值（启动装一次；改设置立即生效）。
+///
+/// 取值 1–20；**20 = 不额外限制**（只受窗口宽度的物理限制）。
+static MAX_VISIBLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(20);
+
+/// 同时可见的槽位上限（1–20）。
+pub fn max_visible() -> usize {
+    MAX_VISIBLE
+        .load(std::sync::atomic::Ordering::Relaxed)
+        .clamp(1, 20)
+}
+
+/// 装同时可见的槽位上限。
+pub fn set_max_visible(n: usize) {
+    MAX_VISIBLE.store(n.clamp(1, 20), std::sync::atomic::Ordering::Relaxed);
 }
 
 /// 装「单文档也显示标签槽位」开关。
@@ -973,6 +994,43 @@ mod tests {
         let two = layout_in_active(&region, &titles(2), 1.0, Some(0));
         assert_eq!(single.left, two.close[0].left);
         assert_eq!(single.right, two.close[0].right);
+    }
+
+    #[test]
+    fn the_visible_slot_cap_scrolls_to_the_active_tab() {
+        struct Guard(usize);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                super::set_max_visible(self.0);
+            }
+        }
+        let _g = Guard(super::max_visible());
+        let region = crate::chrome::Rect {
+            left: 0,
+            top: 0,
+            right: 1200,
+            bottom: 30,
+        };
+        let titles: Vec<String> = (0..6).map(|i| format!("t{i}")).collect();
+        // 缺省（20）时 1200 px 足够放下全部 6 个。
+        assert_eq!(
+            super::layout_in_active(&region, &titles, 1.0, Some(0))
+                .slots
+                .len(),
+            6
+        );
+        super::set_max_visible(3);
+        let l = super::layout_in_active(&region, &titles, 1.0, Some(5));
+        assert_eq!(l.slots.len(), 3, "上限 3 时只画 3 个槽位");
+        assert_eq!(l.first, 3, "活动标签是第 6 个 → 窗口滚到 [3,6)");
+        assert_eq!(l.close.len(), 3, "关闭格与槽位一一对应");
+        let l0 = super::layout_in_active(&region, &titles, 1.0, Some(0));
+        assert_eq!((l0.slots.len(), l0.first), (3, 0), "活动标签在前 → 不滚动");
+        // 上限按 1–20 夹。
+        super::set_max_visible(0);
+        assert_eq!(super::max_visible(), 1);
+        super::set_max_visible(99);
+        assert_eq!(super::max_visible(), 20);
     }
 
     #[test]
