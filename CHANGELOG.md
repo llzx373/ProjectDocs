@@ -6,6 +6,18 @@
 
 ## [未发布]
 
+> ### 修复（另存为对话框不跟随当前目录/扩展名）
+>
+> `GetSaveFileNameW` 没设 `lpstrInitialDir` / `lpstrDefExt`：用户在 `F:\work`
+> 的文件上按另存为，对话框却从系统「上次位置」开始；输入无扩展名的名字也不会
+> 按当前文件类型补全。
+>
+> **改动**：纯函数 `initial_dir(current)` / `default_ext(current)`；
+> `OPENFILENAMEW` 写入 `lpstrInitialDir` 与 `lpstrDefExt`（字符串与结构同寿）。
+>
+> **验证**：新增 `dialog_defaults_to_current_dir_and_extension`；
+> `cargo test -p projectdocs-shell` **983 passed / 0 failed**。
+
 > ### 新增（Win11 贴靠布局）
 >
 > 自绘标题栏的最大化按钮一直返回 `HTCLIENT`，Win11 不会在悬停时弹出贴靠布局。

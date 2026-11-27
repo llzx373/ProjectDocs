@@ -62,6 +62,21 @@ pub fn initial_name(current: &std::path::Path) -> String {
         .unwrap_or_else(|| "未命名.txt".to_string())
 }
 
+/// **E06**：对话框的初始目录 = 当前文件所在目录。
+pub fn initial_dir(current: &std::path::Path) -> Option<PathBuf> {
+    current.parent().map(|p| p.to_path_buf())
+}
+
+/// **E06**：默认扩展名 = 当前文件的扩展名（不含点）；没有扩展名时不加。
+///
+/// 只在用户**完全没输扩展名**时由系统追加，所以不会把 `a.rs` 变成 `a.rs.txt`。
+pub fn default_ext(current: &std::path::Path) -> Option<String> {
+    current
+        .extension()
+        .map(|e| e.to_string_lossy().into_owned())
+        .filter(|e| !e.is_empty())
+}
+
 /// 对话框标题（简体中文，含当前文件名 —— 用户同时开着多个窗口时能认出来）。
 pub fn title_for(current: &std::path::Path) -> String {
     format!("另存为 — {}", initial_name(current))
@@ -112,6 +127,9 @@ pub fn pick(owner: windows::Win32::Foundation::HWND, current: &std::path::Path) 
 
     let title = HSTRING::from(title_for(current));
     let filter = filter_spec();
+    // **E06**：初始目录与默认扩展名（字符串必须在 OPENFILENAMEW 存活期间有效）。
+    let dir_h = initial_dir(current).map(|p| HSTRING::from(p.to_string_lossy().as_ref()));
+    let ext_h = default_ext(current).map(HSTRING::from);
     let mut buf = vec![0u16; 1024];
     let name: Vec<u16> = initial_name(current).encode_utf16().collect();
     for (dst, src) in buf.iter_mut().zip(name.iter()) {
@@ -124,6 +142,12 @@ pub fn pick(owner: windows::Win32::Foundation::HWND, current: &std::path::Path) 
         lpstrFile: PWSTR(buf.as_mut_ptr()),
         nMaxFile: buf.len() as u32,
         lpstrTitle: PCWSTR(title.as_ptr()),
+        lpstrInitialDir: dir_h
+            .as_ref()
+            .map_or(PCWSTR::null(), |h| PCWSTR(h.as_ptr())),
+        lpstrDefExt: ext_h
+            .as_ref()
+            .map_or(PCWSTR::null(), |h| PCWSTR(h.as_ptr())),
         // `Flags` 的每一项都对应上表的一行；这里逐个写清理由，别让下一个人以为可以随手加：
         // - `OFN_OVERWRITEPROMPT`：目标已存在 → 系统问「要替换吗？」
         // - `OFN_PATHMUSTEXIST`：目录必须存在（见上面的文档）
@@ -164,6 +188,16 @@ pub fn pick(_owner: usize, _current: &std::path::Path) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dialog_defaults_to_current_dir_and_extension() {
+        // **E06**：初始目录是当前文件目录；默认扩展名跟随当前文件。
+        let p = std::path::Path::new(r"F:\work\notes\a.rs");
+        assert_eq!(initial_dir(p), Some(std::path::PathBuf::from(r"F:\work\notes")));
+        assert_eq!(default_ext(p).as_deref(), Some("rs"));
+        assert_eq!(default_ext(std::path::Path::new("README")), None);
+        assert_eq!(initial_dir(std::path::Path::new("a.txt")), Some(std::path::PathBuf::new()));
+    }
 
     #[test]
     fn initial_name_keeps_the_current_file_name() {
