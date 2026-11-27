@@ -330,6 +330,8 @@ pub struct Frame<'a> {
     pub top_line: u64,
     /// 打开失败时的提示：画在正文区，替代文本内容。
     pub message: Option<&'a [u16]>,
+    /// **E16**：保存转码的前台进度 `(百分比, 是否暂停)`。
+    pub convert: Option<(u32, bool)>,
     /// **E17**：搜索条右侧按钮（空 = 不是搜索条 / 不画）。
     pub search_buttons: &'a [SearchButton],
     /// **E12**：光标闪烁相位（`false` = 这一帧不画光标）。
@@ -3233,6 +3235,53 @@ pub fn draw_frame(
                 }
                 SelectObject(hdc, old_body);
             }
+        }
+
+        // ── E16：前台转码进度 ───────────────────────────────────────────
+        if let Some((percent, paused)) = frame.convert {
+            let w_box = 420.min(w - 40).max(200);
+            let h_box = scale_px(84, scale);
+            let x = (w - w_box) / 2;
+            let y = body_top + (body_h - body_top - h_box) / 2;
+            let _ = fill(
+                hdc,
+                &res.prompt_bg,
+                RECT { left: x, top: y, right: x + w_box, bottom: y + h_box },
+            );
+            let bar = RECT {
+                left: x + scale_px(16, scale),
+                top: y + h_box - scale_px(28, scale),
+                right: x + w_box - scale_px(16, scale),
+                bottom: y + h_box - scale_px(18, scale),
+            };
+            let _ = fill(hdc, &res.gutter_bg, bar);
+            let filled = bar.left
+                + ((bar.right - bar.left) as i64 * i64::from(percent.min(100)) / 100) as i32;
+            let _ = fill(
+                hdc,
+                &res.current_edge,
+                RECT { left: bar.left, top: bar.top, right: filled, bottom: bar.bottom },
+            );
+            let mut text = to_wide(&format!(
+                "{} {}%（空格暂停 / Esc 取消）",
+                if paused { "已暂停" } else { "正在转换…" },
+                percent.min(100)
+            ));
+            let mut rc = RECT {
+                left: x + scale_px(16, scale),
+                top: y + scale_px(10, scale),
+                right: x + w_box - scale_px(16, scale),
+                bottom: bar.top,
+            };
+            let old = SelectObject(hdc, res.status_font.0);
+            let _ = SetTextColor(hdc, COLORREF(ui.status_fg));
+            let _ = DrawTextW(
+                hdc,
+                &mut text,
+                &mut rc,
+                DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
+            );
+            SelectObject(hdc, old);
         }
 
         // ── D01：垂直滚动条（覆盖在正文右缘）────────────────────────────

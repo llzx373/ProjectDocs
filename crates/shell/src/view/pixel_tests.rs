@@ -131,6 +131,7 @@ pub(super) fn blank<'a>(theme: &'a Theme, status: &'a [u16], rows: &'a [Rendered
         top_line: 0,
         message: None,
         search_buttons: &[],
+        convert: None,
         caret_col: 0,
         caret_on: true,
         caret_row: 0,

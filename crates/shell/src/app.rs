@@ -883,6 +883,8 @@ struct AppState {
     /// `paint` 要看它画那一行字），两处只在 [`note_search`] 里一起改 ——
     /// 与 `close_prompt` / `prompt` 同一条纪律。
     search_bar: Option<SearchBar>,
+    /// **E16**：前台转码进度（`None` = 没在转）。
+    convert: Option<ConvertUi>,
     /// **E17**：搜索条右侧按钮的命中矩形（上一帧画出去的那份）。
     search_buttons: Vec<view::SearchButton>,
     /// **E16**：状态栏各段的命中矩形与文字（上一帧画出去的那份）。
@@ -1338,6 +1340,7 @@ impl AppState {
             close_prompt: None,
             backup_notice: None,
             search_bar: None,
+            convert: None,
             search_buttons: Vec::new(),
             status_segments: Vec::new(),
             high_surrogate: None,
@@ -1976,6 +1979,13 @@ impl PaletteState {
                 .map(|c| crate::commands::meta(*c).label)
         }
     }
+}
+
+/// **E16**：前台转码进度。
+#[derive(Clone, Copy)]
+struct ConvertUi {
+    percent: u32,
+    paused: bool,
 }
 
 /// **批次 3.2（PLAN §5 / FR-3.7）**：一次项目搜索会话。
@@ -12967,7 +12977,56 @@ fn save_converted(hwnd: HWND, run: &mut WindowRun, fmt: crate::save_format::Save
         invalidate(hwnd, DirtyRegion::status_only());
         return false;
     }
-    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.convert = Some(ConvertUi { percent: 0, paused: false });
+        }
+    });
+    let mut space_prev = key_down(VK_SPACE);
+    let cancel_cb = cancel.clone();
+    let mut progress = |done: u64, total: u64| {
+        let pct = if total == 0 { 100 } else { (done * 100 / total).min(100) as u32 };
+        let mut paused = with_cell(|c| {
+            c.state.as_mut().and_then(|s| s.convert.as_mut()).map(|u| {
+                u.percent = pct;
+                u.paused
+            }).unwrap_or(false)
+        });
+        let space = key_down(VK_SPACE);
+        if space && !space_prev {
+            paused = with_cell(|c| {
+                c.state.as_mut().and_then(|s| s.convert.as_mut()).map(|u| {
+                    u.paused = !u.paused;
+                    u.paused
+                }).unwrap_or(false)
+            });
+        }
+        space_prev = space;
+        if key_down(VK_ESCAPE) {
+            cancel_cb.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        invalidate(hwnd, DirtyRegion::body_only());
+        projectdocs_platform::repaint_now(hwnd);
+        while paused && !cancel_cb.load(std::sync::atomic::Ordering::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            let space = key_down(VK_SPACE);
+            if space && !space_prev {
+                paused = with_cell(|c| {
+                    c.state.as_mut().and_then(|s| s.convert.as_mut()).map(|u| {
+                        u.paused = !u.paused;
+                        u.paused
+                    }).unwrap_or(false)
+                });
+            }
+            space_prev = space;
+            if key_down(VK_ESCAPE) {
+                cancel_cb.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            invalidate(hwnd, DirtyRegion::body_only());
+            projectdocs_platform::repaint_now(hwnd);
+        }
+    };
     let report = {
         let Some(buf) = run.documents.active_mut() else {
             return false;
@@ -12976,14 +13035,22 @@ fn save_converted(hwnd: HWND, run: &mut WindowRun, fmt: crate::save_format::Save
             return false;
         };
         doc.end_edit();
-        match crate::save_convert::export_converted(
+        let out = crate::save_convert::export_converted(
             doc,
             &path,
             source,
             target,
-            &cancel,
-            &mut |_, _| {},
-        ) {
+            cancel.as_ref(),
+            &mut progress,
+        );
+        with_cell(|c| {
+            if let Some(s) = c.state.as_mut() {
+                s.convert = None;
+            }
+        });
+        invalidate(hwnd, DirtyRegion::body_only());
+        projectdocs_platform::repaint_now(hwnd);
+        match out {
             Ok(r) => r,
             Err(e) => {
                 set_save_status(Some(crate::save_worker::failed_text(&e)));
@@ -14665,6 +14732,7 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
         visible_columns,
         caret_on,
         search_bar_open,
+        convert_state,
         message,
         pending_dirty,
         prompt,
@@ -14700,6 +14768,7 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
                 s.viewport.columns,
                 s.caret_on,
                 s.search_bar.is_some(),
+                s.convert.as_ref().map(|c| (c.percent, c.paused)),
                 s.message.clone(),
                 s.pending,
                 // **P6**：正文区顶部那一条的优先级 ——
@@ -15191,6 +15260,7 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
         // 从 R3 起就是「当前行高亮带」的输入，现在它们由同一个矩形导出 ——
         // 两套坐标不可能再各自漂移。
         search_buttons: &search_buttons,
+        convert: convert_state,
         caret_col: caret_px.map(|(x, _, _, _)| x.max(0) as u32).unwrap_or(0),
         caret_on: caret_on,
         caret_row: caret_px
@@ -17084,6 +17154,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(text, "a\r\nb\r\n");
+        with_cell(|c| assert!(c.state.as_ref().unwrap().convert.is_none()));
         drop(gate);
     }
 
@@ -23416,6 +23487,17 @@ fn granularity_for_clicks(clicks: u8) -> crate::caret::Granularity {
         n if n >= 3 => crate::caret::Granularity::Line,
         _ => crate::caret::Granularity::Char,
     }
+}
+
+/// **E16**：全局键状态（转换进度条用；不依赖消息循环）。
+const VK_SPACE: u16 = 0x20;
+const VK_ESCAPE: u16 = 0x1B;
+
+fn key_down(vk: u16) -> bool {
+    // SAFETY: GetAsyncKeyState 只读全局键盘状态，无前置条件。
+    (unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(vk as i32) } as u16
+        & 0x8000)
+        != 0
 }
 
 /// 这次点击是第几次（1 = 单击、2 = 双击、3 = 三击）。

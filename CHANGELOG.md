@@ -6,6 +6,22 @@
 
 ## [未发布]
 
+> ### 新增（转码前台进度条，可暂停/取消）
+>
+> 转码同步执行时窗口没有任何反馈，用户不知道还要多久，也无法中途停止。
+>
+> **改动**：
+> 1. `ConvertUi` + `AppState::convert`；`Frame::convert` 在正文中间画进度框、
+>    进度条与提示（空格暂停 / Esc 取消）。
+> 2. `save_converted` 的进度回调更新百分比、`repaint_now`；按 `GetAsyncKeyState`
+>    检测空格/Esc，暂停时在回调内等待，取消置 `CancelFlag`。
+> 3. 转换结束（成功/失败/取消）清掉进度框并重绘。
+>
+> **边界**：转换仍在前台线程；暂停/取消目前只支持键盘，进度框里的按钮不可点。
+>
+> **验证**：`save_with_conversion_writes_utf16_and_eol` 断言结束后 `convert` 为空；
+> `cargo test -p projectdocs-shell` **1004 passed / 0 failed**。
+
 > ### 修复（菜单命令在鼠标按下时就执行）
 >
 > `WM_LBUTTONDOWN` 直接把菜单项命令投进邮箱；用户按下后拖走也会执行，和 Windows
