@@ -564,6 +564,29 @@ fn double_click_selects_a_word_and_triple_click_a_whole_line() {
 // ── 超长行 ──────────────────────────────────────────────────────────────
 
 #[test]
+fn long_line_end_and_char_moves_go_beyond_the_first_window() {
+    // **A04**：一行 1 MiB，`Row::text` 只有 64 KiB；End / ← / → 必须按真实行边界走。
+    let mut m = Mem::from_bytes(vec![b'x'; 1 << 20]);
+    let len = 1u64 << 20;
+    assert_eq!(step(&mut m, 0, Motion::LineEnd), len, "End 必须到真实行尾");
+    assert_eq!(
+        step(&mut m, len, Motion::CharLeft),
+        len - 1,
+        "从文件尾按 ← 只退一个字符"
+    );
+    assert_eq!(
+        step(&mut m, len - 1, Motion::CharRight),
+        len,
+        "从倒数第一个字符按 → 到行尾"
+    );
+    assert_eq!(
+        step(&mut m, 1 << 16, Motion::CharRight),
+        1 + (1 << 16),
+        "越过第一窗后仍能前进一个字符"
+    );
+}
+
+#[test]
 fn a_one_megabyte_line_costs_only_one_window() {
     // 一条 1 MiB 的单行（没有行尾）：光标读量必须 = ROW_READ。
     let mut bytes = vec![b'x'; 1 << 20];

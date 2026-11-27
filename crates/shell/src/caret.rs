@@ -385,6 +385,65 @@ pub trait TextSource {
         let bytes = self.read(start, want);
         row_from(start, &bytes, doc_len)
     }
+
+    /// **A04**：这一行文本的**真实**结束偏移（不含行尾；文件尾时 = 文件长度）。
+    ///
+    /// `row_at` 只读一窗（[`ROW_READ`]），所以 `Row::end_of_text()` 对超过 64 KiB
+    /// 的行只是「窗口末尾」。`End`、跨行退格等必须用这个函数；它按窗口扫到行尾，
+    /// 只在这些**低频**动作上付线性代价。
+    fn line_text_end(&mut self, line: u64) -> Option<u64> {
+        let start = self.line_start(line)?;
+        let len = self.len();
+        let mut pos = start;
+        loop {
+            let want = len.saturating_sub(pos).min(u64::from(ROW_READ)) as u32;
+            if want == 0 {
+                return Some(pos);
+            }
+            let bytes = self.read(pos, want);
+            if bytes.is_empty() {
+                return Some(pos);
+            }
+            if let Some(i) = bytes.iter().position(|&b| b == b'\n' || b == b'\r') {
+                return Some(pos + i as u64);
+            }
+            pos += bytes.len() as u64;
+            if pos >= len {
+                return Some(len);
+            }
+        }
+    }
+
+    /// **A04**：这一行行尾之后的位置（含 CRLF 两字节；文件尾时 = 文件长度）。
+    fn line_after_eol(&mut self, line: u64) -> Option<u64> {
+        let end = self.line_text_end(line)?;
+        let bytes = self.read(end, 2);
+        match bytes.first() {
+            Some(b'\r') if bytes.get(1) == Some(&b'\n') => Some(end + 2),
+            Some(b'\r') | Some(b'\n') => Some(end + 1),
+            _ => Some(end),
+        }
+    }
+
+    /// **A04**：`head` 左边那个字符的起点；不越过 `floor`。
+    ///
+    /// 只读 `head` 前最多 4 个字节（UTF-8 单字符最长 4 字节），所以与行有多长无关。
+    /// 光标在行首时返回 `floor`。
+    fn prev_char_offset(&mut self, floor: u64, head: u64) -> Option<u64> {
+        if head <= floor {
+            return None;
+        }
+        let from = head.saturating_sub(4).max(floor);
+        let bytes = self.read(from, (head - from) as u32);
+        let mut best = None;
+        for (off, _ch) in chars_with_offsets(&bytes) {
+            let p = from + off as u64;
+            if p < head {
+                best = Some(p);
+            }
+        }
+        best.or(Some(floor))
+    }
 }
 
 // ── 光标 ────────────────────────────────────────────────────────────────
@@ -653,7 +712,7 @@ pub fn move_caret(
         Motion::CharLeft => write_head(c, char_left(src, &row, head, line), select),
         Motion::CharRight => write_head(c, next_char(src, &row, head, line, total), select),
         Motion::LineStart => write_head(c, row.start.unwrap_or(head), select),
-        Motion::LineEnd => write_head(c, row.end_of_text().min(len), select),
+        Motion::LineEnd => write_head(c, real_line_end(src, &row, line, len), select),
         Motion::WordLeft => write_head(c, word_left(src, &row, head, line), select),
         Motion::WordRight => write_head(c, word_right(src, &row, head, line, total), select),
         Motion::LineUp | Motion::LineDown => {
@@ -665,7 +724,7 @@ pub fn move_caret(
                     if delta < 0 {
                         row.start.unwrap_or(head)
                     } else {
-                        row.end_of_text().min(len)
+                        real_line_end(src, &row, line, len)
                     }
                 }
             };
@@ -675,7 +734,7 @@ pub fn move_caret(
             // 独立调用（没经 `motion_sequence`）：按一行处理，**不假装知道一屏几行**。
             let delta: i64 = if motion == Motion::PageUp { -1 } else { 1 };
             let target = vertical_target(src, line, rel, delta, goal, page)
-                .unwrap_or(row.end_of_text().min(len));
+                .unwrap_or_else(|| real_line_end(src, &row, line, len));
             write_head(c, target, select)
         }
         Motion::DocStart | Motion::DocEnd => unreachable!("已在上面提前返回"),
@@ -686,6 +745,13 @@ pub fn move_caret(
         goal: if vertical { Some(goal) } else { None },
         ..out
     }
+}
+
+/// **A04**：真实行尾（超长行也正确）；查不出行尾时退回一窗内的末尾。
+fn real_line_end(src: &mut dyn TextSource, row: &Row, line: u64, len: u64) -> u64 {
+    src.line_text_end(line)
+        .unwrap_or_else(|| row.end_of_text())
+        .min(len)
 }
 
 /// 移动的收尾：写 `head`，按 `Select` 决定 `anchor`。
@@ -833,31 +899,14 @@ fn adjacent_in_page(rows: &[u64], line: u64, down: bool) -> Option<u64> {
 ///
 /// 跨行落在**上一行行内容的最后一个字节**（不含行尾）：让光标落在 CRLF 里是一个
 /// 「写在文件里、用户看不见」的位置，那种位置会让「按 End 再按 →」看起来毫无反应。
-fn prev_char(row: &Row, head: u64) -> u64 {
+fn prev_char(src: &mut dyn TextSource, row: &Row, head: u64) -> u64 {
     let start = row.start.unwrap_or(head);
     if head <= start {
         return start;
     }
-    let rel = (head - start) as u32;
-    // 「光标左边那个字符」= 起点严格小于 `rel` 的**最后一个**字符的起点。
-    //
-    // # 这里不能用 `off >= rel { break }`
-    //
-    // `off` 是**字符的起点**。`off == rel` 的那个字符就是「光标所在位置的那个
-    // 字符」，它的起点不是「左边那个字符的起点」。曾经的实现写成
-    // `if off >= rel { break }` → `prev` 落在 `off == rel` 时仍停在前一个，
-    // 看起来对；但把 `off == rel` 当成「已经越过」就会一路退到 `rel` 本身，
-    // 于是「连按退格只生效一次」——P4b 的
-    // `deleting_several_times_in_a_row_is_one_undo_unit` 抓到的就是这个。
-    let mut prev = 0u32;
-    for (off, _ch) in chars_with_offsets(&row.text) {
-        let o = off as u32;
-        if o >= rel {
-            break;
-        }
-        prev = o;
-    }
-    start + u64::from(prev)
+    // **A04**：不再只从 `row.text`（≤ 64 KiB）里找。读 head 前最多 4 字节，
+    // 超长行上与行长无关；`floor = start` 防止跨到上一行。
+    src.prev_char_offset(start, head).unwrap_or(start)
 }
 
 /// 左移一个字符（跨行回到上一行行尾；已在文档首时返回 `head` 本身）。
@@ -871,13 +920,14 @@ fn prev_char(row: &Row, head: u64) -> u64 {
 fn char_left(src: &mut dyn TextSource, row: &Row, head: u64, line: u64) -> u64 {
     let start = row.start.unwrap_or(head);
     if head > start {
-        return prev_char(row, head);
+        return prev_char(src, row, head);
     }
     if line == 0 {
         return head;
     }
-    let prev = src.row_at(line - 1);
-    prev.end_of_text()
+    // **A04**：上一行也可能是 > 64 KiB 的超长行；不能用被截断的 row.text。
+    src.line_text_end(line - 1)
+        .unwrap_or_else(|| src.row_at(line - 1).end_of_text())
 }
 
 /// 右移一个字符（跨行进入下一行行首 —— **跳过行尾字节**）。
@@ -892,11 +942,24 @@ fn next_char(src: &mut dyn TextSource, row: &Row, head: u64, line: u64, total: u
         }
         return start + u64::from(rel);
     }
-    if row.eof || line + 1 >= total {
+    // **A04**：一窗之外。先看 head 处到底有没有字节；有就前进一个字符。
+    // 这里**不能**先 `row.eof`：超长行的一窗之外仍然有内容，而 `row.eof` 为假。
+    let bytes = src.read(head, 4);
+    if bytes.is_empty() {
+        // 文件尾。
         return head;
     }
-    let _ = src;
-    row.end_after_eol()
+    if bytes[0] == b'\r' || bytes[0] == b'\n' {
+        // 行尾：跳过 EOL，落在下一行行首；最后一行则停在行尾。
+        if line + 1 >= total {
+            return src.line_text_end(line).unwrap_or(head);
+        }
+        return src.line_after_eol(line).unwrap_or(head);
+    }
+    match chars_with_offsets(&bytes).first() {
+        Some((off, ch)) if *off == 0 => head + ch.len_utf8() as u64,
+        _ => head,
+    }
 }
 
 /// 「词」的字符判定：字母数字与下划线算词内，其余（含 CJK）各自成词。
@@ -917,12 +980,13 @@ fn word_left(src: &mut dyn TextSource, row: &Row, head: u64, line: u64) -> u64 {
         if line == 0 {
             return head;
         }
-        let prev = src.row_at(line - 1);
-        return prev.end_of_text();
+        return src
+            .line_text_end(line - 1)
+            .unwrap_or_else(|| src.row_at(line - 1).end_of_text());
     }
     // 先退一格（跳过 `head` 左边那个字符自己的位置），再从那里往回找词首。
     // 不先退这一格的话，「从词中间按 Ctrl+←」会原地不动（当前位置本身就是一个边界）。
-    let at = prev_char(row, head);
+    let at = prev_char(src, row, head);
     let at_rel = (at - start) as u32;
     let chars = chars_with_offsets(&row.text);
     // 目标：≤ `at_rel` 的最右一个「词首」。
@@ -974,11 +1038,16 @@ fn word_right(src: &mut dyn TextSource, row: &Row, head: u64, line: u64, total: 
     let chars = chars_with_offsets(&row.text);
     // 第 1 步：找到 `rel` 所在的那个字符，并把光标挪到它**之后**。
     let Some(at) = chars.iter().position(|&(o, _)| o as u32 >= rel) else {
-        // 已在行尾：跨行。
-        if row.eof || line + 1 >= total {
-            return row.end_of_text();
+        // 一窗之外 / 行尾：先看真实行尾。仍在行内就前进一个字符（至少不原地卡住）；
+        // 到行尾则跨行。
+        let line_end = src.line_text_end(line).unwrap_or_else(|| row.end_of_text());
+        if head < line_end {
+            return next_char(src, row, head, line, total);
         }
-        return row.end_after_eol();
+        if line + 1 >= total {
+            return line_end;
+        }
+        return src.line_after_eol(line).unwrap_or(head);
     };
     let after = chars[at].0 as u32 + chars[at].1.len_utf8() as u32;
     // 第 2 步：从 `after` 起找第一个「词性变了」的边界。
@@ -988,7 +1057,13 @@ fn word_right(src: &mut dyn TextSource, row: &Row, head: u64, line: u64, total: 
             return start + u64::from(p);
         }
     }
-    let _ = src;
+    if after as u64 >= row.text_len() as u64 {
+        // 一窗之外还有内容：至少前进一个字符，不能停在窗口末尾。
+        let line_end = src.line_text_end(line).unwrap_or_else(|| row.end_of_text());
+        if start + u64::from(after) < line_end {
+            return next_char(src, row, head, line, total);
+        }
+    }
     start + u64::from(after).max(u64::from(rel))
 }
 

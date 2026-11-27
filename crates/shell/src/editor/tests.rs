@@ -572,6 +572,20 @@ fn outdent_is_one_undo_unit_even_though_it_deletes_four_bytes() {
 // ── 多光标（FR-2.3）──────────────────────────────────────────────────────
 
 #[test]
+fn backspace_at_eof_on_a_one_megabyte_line_deletes_one_char() {
+    // **A04**：1 MiB 单行，光标在文件尾按退格只能删最后一个字符 —— 旧实现会把
+    // `(64 KiB, len)` 当成一次删除，整行尾部消失。
+    let mut f = Fixture::new("long-line-backspace", &vec![b'x'; 1 << 20]);
+    let len = 1u64 << 20;
+    let mut ed = editor_at(false, len);
+    ed.backspace(&mut f.doc);
+    assert_eq!(f.doc.len(), len - 1, "只能少一个字节");
+    let text = f.text();
+    assert_eq!(text.len(), (len - 1) as usize);
+    assert!(text.bytes().all(|b| b == b'x'), "除最后一个字节外内容不变");
+}
+
+#[test]
 fn multi_cursor_insert_applies_to_every_caret_in_one_undo_unit() {
     let mut f = Fixture::new("multi-insert", b"abc\ndef\n");
     let mut ed = editor_at(false, 0);

@@ -6,6 +6,21 @@
 
 ## [未发布]
 
+> ### 修复（超长行 End/←/Backspace 按 64 KiB 截断）—— 单行 1 MiB 也只删一个字符
+>
+> `Row::text` 只读一窗（64 KiB），`End` 用 `end_of_text()`、`prev_char` 只扫
+> `row.text`。单行超过 64 KiB 时 `End` 停在 64 KiB，`Ctrl+End` 后按 `←` 会跳回
+> 64 KiB，`Backspace` 甚至把 `(64 KiB, len)` 当成一次删除。
+>
+> **改动**：`TextSource` 新增 `line_text_end` / `line_after_eol` /
+> `prev_char_offset`（读 head 前最多 4 字节，与行长无关）；`LineEnd`、跨行 ←/→、
+> 词移动与退格改读真实行边界；`line_after_eol` 修正 LF/CRLF 识别（2 字节窗口的
+> 首字节判定）。
+>
+> **验证**：新增 `long_line_end_and_char_moves_go_beyond_the_first_window`、
+> `backspace_at_eof_on_a_one_megabyte_line_deletes_one_char`；`cargo test -p
+> projectdocs-shell` **921 passed / 0 failed**（含原有跨行/词移动断言）。
+
 > ### 修复（多光标第二次输入把字序写反）—— 光标按累计位移落点
 >
 > `Editor::insert` 给每个光标算新位置时只用「自己的起点 + 插入长度」。低位插入会
