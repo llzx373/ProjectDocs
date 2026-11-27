@@ -388,6 +388,8 @@ pub enum State {
     Done,
     /// 扫完了，一条都没有。
     Empty,
+    /// **B07**：还没开始搜（没有选区/查询词为空），显示「先选中要搜索的文本」。
+    Idle,
 }
 
 impl State {
@@ -403,7 +405,7 @@ impl State {
         match self {
             Self::Streaming => Some("…仍在搜索"),
             Self::Cancelled => Some("已取消 —— 结果可能不全"),
-            Self::Searching | Self::CancelledEmpty | Self::Done | Self::Empty => None,
+            Self::Searching | Self::CancelledEmpty | Self::Done | Self::Empty | Self::Idle => None,
         }
     }
 
@@ -413,6 +415,7 @@ impl State {
             Self::Searching => Some("正在搜索…"),
             Self::CancelledEmpty => Some("已取消，没有找到"),
             Self::Empty => Some("没有找到"),
+            Self::Idle => Some("先选中要搜索的文本"),
             Self::Streaming | Self::Cancelled | Self::Done => None,
         }
     }
@@ -502,6 +505,11 @@ impl List {
             started,
             first_hit: None,
         }
+    }
+
+    /// **B07**：没有查询词时把列表置为空态，而不是永远「正在搜索」。
+    pub fn idle(&mut self) {
+        self.state = State::Idle;
     }
 
     /// 扫的根。

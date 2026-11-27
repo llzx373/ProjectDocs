@@ -6,6 +6,22 @@
 
 ## [未发布]
 
+> ### 修复（项目搜索空查询永远「正在搜索」且字符漏进正文）—— 空态 + 吞字符
+>
+> `Ctrl+Shift+F` 在没有选区时用空查询建 `ResultsState`：`List::start` 状态是
+> `Searching`，却没有后台任务，于是永远显示「正在搜索…」。此时敲字母还会走
+> `WM_CHAR` 的正文分支，把字写进文档。
+>
+> **改动**：
+> 1. `results::State::Idle` + `List::idle()`；空查询的 `ResultsState::new` 置
+>    Idle，顶栏/占位行显示「先选中要搜索的文本」。
+> 2. `CharRoute` 增加 `results_idle`：空态列表没有输入框，字符一律 Swallow；
+>    `key_ops` 的 results 分支对非导航键也返回空。
+>
+> **验证**：新增 `project_search_without_selection_is_idle`、
+> `typing_while_results_are_idle_does_not_edit_the_document`；`cargo test -p
+> projectdocs-shell` **937 passed / 0 failed**。
+
 > ### 修复（折叠后点大纲跳到错误标题）—— 显示行映射到节点，且移动光标
 >
 > `outline_click` 把 `hit_test` 给的显示行直接当节点下标传给 `Tree::rows`。

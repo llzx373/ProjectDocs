@@ -1862,7 +1862,11 @@ pub struct ResultsState {
 impl ResultsState {
     /// 起一个会话：建一份空的 `List`，**零 IO**（扫描是 `ResultsJob::spawn` 的事）。
     fn new(root: std::path::PathBuf, needle: &str) -> Self {
-        let list = crate::results::List::start(root, needle, std::time::Instant::now());
+        let mut list = crate::results::List::start(root, needle, std::time::Instant::now());
+        if needle.is_empty() {
+            // **B07**：没有查询词就不该出现「正在搜索…」；这是一个空态。
+            list.idle();
+        }
         Self {
             query: needle.to_string(),
             list: std::sync::Arc::new(std::sync::Mutex::new(list)),
@@ -5414,6 +5418,7 @@ fn results_title(list: &crate::results::List, query: &str) -> String {
         State::Empty => s.push_str("（没有找到）"),
         State::CancelledEmpty => s.push_str("（已取消，无命中）"),
         State::Cancelled => s.push_str(&format!("（{n} 处 · 已取消）")),
+        State::Idle => s.push_str("（先选中要搜索的文本）"),
     }
     if list.is_truncated() && n > 0 {
         s.push_str("· 结果可能不全");
@@ -7638,6 +7643,7 @@ unsafe extern "system" fn wnd_proc(
                             s.is_some_and(|s| s.prompt.is_some()),
                             s.is_some_and(|s| s.search_bar.is_some()),
                             s.is_some_and(|s| s.quick.is_some()),
+                            results_is_idle(),
                         )
                     });
                     match route {
@@ -8488,6 +8494,7 @@ fn char_route(
     prompt: bool,
     search: bool,
     quick: bool,
+    results_idle: bool,
 ) -> CharRoute {
     if menu_open || close_prompt {
         CharRoute::Swallow
@@ -8497,6 +8504,9 @@ fn char_route(
         CharRoute::Search
     } else if quick {
         CharRoute::Quick
+    } else if results_idle {
+        // **B07**：空的项目搜索列表没有输入框；字符既不能进正文，也没有接收者。
+        CharRoute::Swallow
     } else {
         CharRoute::Type
     }
@@ -8758,6 +8768,16 @@ fn results_has_selection() -> bool {
     })
 }
 
+/// **B07**：结果列表是不是「没有查询词」的空态。
+fn results_is_idle() -> bool {
+    with_cell(|c| {
+        c.state
+            .as_ref()
+            .and_then(|s| s.results.as_ref())
+            .is_some_and(|r| r.state == crate::results::State::Idle)
+    })
+}
+
 /// 搜索条开着时，它是替换模式吗（`key_ops` 要用它决定 `Ctrl+Enter` 的含义）。
 fn search_replace_mode() -> bool {
     with_cell(|c| {
@@ -8954,6 +8974,10 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
             v if v == K::VK_PRIOR.0 => return vec![ScrollOp::ResultsScroll(-1)],
             v if v == K::VK_NEXT.0 => return vec![ScrollOp::ResultsScroll(1)],
             _ => {}
+        }
+        // **B07**：空查询没有任何接收者；其余按键（含字母）一律吞掉，不能漏进正文。
+        if results_is_idle() {
+            return Vec::new();
         }
     }
 
@@ -16415,6 +16439,54 @@ mod tests {
     }
 
     #[test]
+    fn project_search_without_selection_is_idle() {
+        // **B07**：没有选区时不是「正在搜索…」，而是一个明确的空态。
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "results-idle",
+            ".txt",
+            b"TODO\n",
+        );
+        let mut run = run_with_one_document(&file);
+        assert!(selected_text_one_line(&run).is_none(), "默认没有选区");
+        open_results(HWND(std::ptr::null_mut()), &mut run);
+        let state = run.results.as_ref().expect("列表开着");
+        assert!(state.job.is_none(), "空查询不应起后台扫描");
+        let list = state.list.lock().unwrap();
+        assert_eq!(list.state(), crate::results::State::Idle);
+        assert_eq!(list.state().placeholder(), Some("先选中要搜索的文本"));
+        drop(list);
+        drop(gate);
+    }
+
+    #[test]
+    fn typing_while_results_are_idle_does_not_edit_the_document() {
+        // **B07**：空态列表没有输入框；字符要被吞掉，不能进正文。
+        assert_eq!(
+            char_route(false, false, false, false, false, true),
+            CharRoute::Swallow
+        );
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "results-idle-typing",
+            ".txt",
+            b"TODO\n",
+        );
+        let mut run = run_with_one_document(&file);
+        open_results(HWND(std::ptr::null_mut()), &mut run);
+        use windows::Win32::UI::Input::KeyboardAndMouse as K;
+        assert_eq!(
+            key_ops(K::VK_X.0, false, false, false, false),
+            Vec::<ScrollOp>::new(),
+            "空态列表吞掉字母键"
+        );
+        drop(run);
+        drop(gate);
+    }
+
+    #[test]
     fn quick_open_owns_enter_above_results() {
         // **B03**：快速打开画在结果列表上面；Enter 必须先归它，不能打开一条仓库结果。
         let gate = with_cell_test();
@@ -16599,13 +16671,14 @@ mod tests {
     #[test]
     fn char_route_swallows_everything_under_the_close_prompt() {
         // **A06**：字符通道与按键通道同一张表；面板/菜单开着时一律 Swallow。
-        assert_eq!(char_route(true, false, false, false, false), CharRoute::Swallow);
-        assert_eq!(char_route(false, true, false, false, false), CharRoute::Swallow);
-        assert_eq!(char_route(false, true, true, true, true), CharRoute::Swallow);
-        assert_eq!(char_route(false, false, true, true, true), CharRoute::Prompt);
-        assert_eq!(char_route(false, false, false, true, true), CharRoute::Search);
-        assert_eq!(char_route(false, false, false, false, true), CharRoute::Quick);
-        assert_eq!(char_route(false, false, false, false, false), CharRoute::Type);
+        assert_eq!(char_route(true, false, false, false, false, false), CharRoute::Swallow);
+        assert_eq!(char_route(false, true, false, false, false, false), CharRoute::Swallow);
+        assert_eq!(char_route(false, true, true, true, true, false), CharRoute::Swallow);
+        assert_eq!(char_route(false, false, true, true, true, false), CharRoute::Prompt);
+        assert_eq!(char_route(false, false, false, true, true, false), CharRoute::Search);
+        assert_eq!(char_route(false, false, false, false, true, false), CharRoute::Quick);
+        assert_eq!(char_route(false, false, false, false, false, true), CharRoute::Swallow);
+        assert_eq!(char_route(false, false, false, false, false, false), CharRoute::Type);
     }
 
     #[test]
