@@ -6,6 +6,20 @@
 
 ## [未发布]
 
+> ### 修复（折叠后点大纲跳到错误标题）—— 显示行映射到节点，且移动光标
+>
+> `outline_click` 把 `hit_test` 给的显示行直接当节点下标传给 `Tree::rows`。
+> 折叠后显示行 1 可能是节点 2；点击会跳到被折掉的 `## A1`（或别的行），而不是
+> 屏幕上看到的 `# B`。它也只滚动、不移动光标。
+>
+> **改动**：先用 `Folds::visible_nodes` 把显示行映射成节点，再取 `node.line`；
+> 跳转后把光标放到该行并 `refollow`。`outline_toggle` 的三角命中仍用同一张
+> 可见表（它原本就按显示行取）。
+>
+> **验证**：新增 `outline_click_after_fold_jumps_to_the_displayed_heading`
+> （折掉 A 后点第 2 个显示行，光标必须落在 `# B`）；`cargo test -p
+> projectdocs-shell` **935 passed / 0 failed**。
+
 > ### 修复（大纲显示磁盘旧内容）—— 从内存文档解析，编辑后可刷新
 >
 > `open_outline` 调 `outline::read_file(path)` 读磁盘；编辑标题后打开大纲，看到的

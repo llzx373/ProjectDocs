@@ -3834,18 +3834,38 @@ fn outline_click(hwnd: HWND, run: &mut WindowRun, row: usize) {
     let Some(state) = run.outline.as_ref() else {
         return;
     };
-    // 用**同一个** `Tree::rows` 的口径去取那一行（与 `refresh_outline` 一致：
-    // `row` 已经是屏幕行序 + `first_row`，而 `Tree::rows(first, max)` 的 `index`
-    // 就是节点下标）。
-    let node = state.tree.rows(row, 1).first().and_then(|r| {
-        // 占位行（`index == usize::MAX`）**不跳**：它不是标题。
-        (r.index != usize::MAX).then_some(r.line)
-    });
-    let Some(line) = node else {
+    // **B06**：`row` 是**显示行**（`hit_test` 已经加过 `first_row`）。折叠之后
+    // 显示行 1 可能是节点 3；不能把它当节点下标去问 `Tree::rows`。
+    let visible = state.folds.visible_nodes(state.tree.nodes());
+    let node = match &visible {
+        Some(v) => v.get(row).copied(),
+        None => (row < state.tree.nodes().len()).then_some(row),
+    };
+    let Some(line) = node
+        .and_then(|n| state.tree.nodes().get(n))
+        .map(|n| n.line)
+    else {
         return;
     };
     // 1 基 → 0 基：**唯一的**换算点。
     apply_scroll(hwnd, run, crate::scroll::ScrollRequest::ToLine(line.saturating_sub(1)));
+    // **B06**：点击标题不仅滚动，还要把光标放到那一行（主流编辑器的行为）。
+    let offset = run
+        .documents
+        .active_mut()
+        .and_then(|b| b.doc_mut())
+        .and_then(|doc| doc.offset_of_line(line.saturating_sub(1)));
+    if let Some(offset) = offset {
+        if let Some(ed) = run
+            .documents
+            .active_mut()
+            .and_then(|b| b.editing.as_mut())
+        {
+            ed.editor
+                .set_carets(crate::caret::Caret::at(offset), Vec::new());
+        }
+        refollow(hwnd, run, 0);
+    }
     if outline_debug() {
         eprintln!("outline: goto line {line}（0 基 {}）", line.saturating_sub(1));
     }
@@ -17712,6 +17732,47 @@ mod tests {
         run.outline = None;
         let cmd = crate::scroll::ScrollRequest::Lines(2);
         assert_eq!(translate_scroll(&mut run, cmd).0, cmd);
+        drop(gate);
+    }
+
+    #[test]
+    fn outline_click_after_fold_jumps_to_the_displayed_heading() {
+        // **B06**：折叠后显示行 1 是节点 2（# B），不是节点 1（被折掉的 ## A1）。
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "outline-click-fold",
+            ".md",
+            b"# A\n\nbody a\n## A1\n\nbody a1\n# B\n\nbody b\n",
+        );
+        let mut run = run_for_sidebar_tests(&file);
+        open_outline(HWND(std::ptr::null_mut()), &mut run);
+        sync_folds(&mut run);
+        {
+            let st = run.outline.as_mut().unwrap();
+            let unit = st.folds.unit_of_node(0).expect("A 可折");
+            st.folds.set_folded(&mut st.set, unit, true);
+        }
+        sync_folds(&mut run);
+        refresh_outline(&mut run);
+        let b_line = run.outline.as_ref().unwrap().tree.nodes()[2].line;
+        outline_click(HWND(std::ptr::null_mut()), &mut run, 1);
+        let offset = run
+            .documents
+            .active()
+            .and_then(|b| b.editing.as_ref())
+            .map(|e| e.editor.offset())
+            .unwrap();
+        let line = run
+            .documents
+            .active_mut()
+            .and_then(|b| b.doc_mut())
+            .and_then(|doc| doc.line_of_offset(offset));
+        assert_eq!(
+            line,
+            Some(b_line.saturating_sub(1)),
+            "折叠后点第 2 个显示行必须跳到 # B"
+        );
         drop(gate);
     }
 
