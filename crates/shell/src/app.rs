@@ -1639,6 +1639,9 @@ pub struct WindowRun {
     /// 读大纲文件内容的唯一出口，`outline::OUTLINE_READS` 计数）。可执行的断言见
     /// `main::tests::the_startup_path_never_reads_anything_for_the_outline`。
     pub outline: Option<OutlineState>,
+    /// **B05**：文档自上次解析大纲以来是否改过。置位后下一次 `refresh_outline`
+    /// 从内存重解析；不在每个按键上重解析（1 MiB 的代价不能进打字热路径）。
+    pub outline_dirty: bool,
     /// **批次 4.3（PLAN §6 / 4.3）**：Markdown 自绘预览（`None` = 预览没开）。
     ///
     /// # 它占**右边**那一列，所以**不进** `hide_other_sidebars`
@@ -3021,6 +3024,21 @@ fn screen_plus(from: u64, delta: i64) -> u64 {    if delta >= 0 {
 /// `rows` —— 于是这条纪律与那条断言一字未改。
 
 fn refresh_outline(run: &mut WindowRun) {
+    // **B05**：编辑后第一次刷新时从内存重解析。只在这里做，不在每个按键上做。
+    if run.outline_dirty {
+        let tree = outline_tree_from_active(run);
+        if let Some(state) = run.outline.as_mut() {
+            // 标题数量变了就丢掉旧的折叠位图：位图按节点下标存，沿用会折错行。
+            if state.tree.nodes().len() != tree.nodes().len() {
+                state.set = crate::fold::FoldSet::new();
+                state.folds = crate::fold::Folds::new();
+                state.scroll = 0;
+            }
+            state.tree = tree;
+        }
+        run.outline_dirty = false;
+        sync_folds(run);
+    }
     let Some(state) = run.outline.as_ref() else {
         // 没有大纲：把镜像清掉（**不重绘** —— 调用方负责）。
         with_cell(|c| {
@@ -3180,6 +3198,28 @@ fn state_is_empty(rows: &[crate::outline::OutlineRow]) -> bool {
 ///
 /// 第三次刻意重解析：用户按它通常是「我刚改了标题，让我看看新的」—— 复用旧的一份
 /// 会让他以为编辑没生效。本批次没有文件监视器，所以「重新读一次」是唯一诚实的做法。
+/// **B05**：从**内存里的当前文档**读一份大纲（不再读磁盘）。
+///
+/// 最多读 `outline::MAX_BYTES`；`truncated` 由真实长度决定（不是文件名/磁盘状态）。
+/// 调用方负责只在需要时调它 —— 每个按键都解析 1 MiB 是不可接受的。
+fn outline_tree_from_active(run: &mut WindowRun) -> crate::outline::Tree {
+    let Some(buf) = run.documents.active_mut() else {
+        return crate::outline::Tree::default();
+    };
+    let Some(doc) = buf.opened.doc.as_mut() else {
+        return crate::outline::Tree::default();
+    };
+    // 未提交事务里的字节还没进树；与退出备份同一条前提。
+    doc.end_edit();
+    let len = doc.committed_len();
+    let want = len.min(crate::outline::MAX_BYTES as u64);
+    let bytes = match doc.read_range(0, u32::try_from(want).unwrap_or(u32::MAX)) {
+        Ok(b) => b,
+        Err(_) => return crate::outline::Tree::default(),
+    };
+    crate::outline::Tree::from_bytes(&bytes, len > want)
+}
+
 fn open_outline(hwnd: HWND, run: &mut WindowRun) {
     // 先收起另外两个侧栏（同一条垂直通道）。
     hide_other_sidebars(run, hwnd, Sidebar::Outline);
@@ -3199,20 +3239,9 @@ fn open_outline(hwnd: HWND, run: &mut WindowRun) {
         // 没有当前文档（不该发生，I1 保证至少一个缓冲）：什么都不做。
         return;
     };
-    // ── 读 + 解析（这是本批次**唯一**一次为大纲读文件内容的地方）────────────
-    //
-    // 读失败（文件在两步之间被删、权限变了）**不静默**：给一个空树，顶栏会显示
-    // 「大纲：<文件名>」而侧栏里是「（这个文件里没有标题）」——那是可见的降级，
-    // 不是 panic（与 `filetree` 的「打不开的目录画成一行错误」同一条纪律）。
-    let tree = match crate::outline::read_file(&path) {
-        Ok(read) => crate::outline::Tree::from_bytes(&read.bytes, read.truncated),
-        Err(e) => {
-            if outline_debug() {
-                eprintln!("outline: 读 {} 失败：{e}", path.display());
-            }
-            crate::outline::Tree::default()
-        }
-    };
+    // **B05**：解析的是**内存文档**，不是磁盘。否则编辑标题后大纲仍是旧标题，
+    // 甚至显示一个与屏幕内容无关的树。
+    let tree = outline_tree_from_active(run);
     if outline_debug() {
         eprintln!(
             "outline: {} 标题={} 截断={} 解析={}µs 读计数={}",
@@ -3224,6 +3253,7 @@ fn open_outline(hwnd: HWND, run: &mut WindowRun) {
         );
     }
     run.outline = Some(OutlineState::new(path, tree));
+    run.outline_dirty = false;
     refresh_outline(run);
     // 侧栏宽度从 0 变成 240 ⇒ 整窗脏（与 `toggle_sidebar` 同一条理由：旧内容的
     // 每一处都可能已经错位）。
@@ -5918,6 +5948,7 @@ pub fn run_window(
         // 与 `tree` / `results` 同一条形状：一个 `None` 值，零次 IO。
         // `main::tests::the_startup_path_never_reads_anything_for_the_outline` 钉住它。
         outline: None,
+        outline_dirty: false,
         // **批次 4.3**：启动时**没有**预览 —— 一次 `read_range` 都没发过。
         // `main::tests::the_startup_path_never_reads_anything_for_the_preview` 钉住它。
         preview: None,
@@ -10001,6 +10032,8 @@ fn apply_edit(hwnd: HWND, run: &mut WindowRun, key: EditKey) {
         }
         crate::editor::EditOutcome::Replaced { .. } => {
             clear_notice();
+            // **B05**：内容变了，大纲缓存作废；下次刷新从内存重解析。
+            run.outline_dirty = true;
         }
     }
 
@@ -14695,6 +14728,7 @@ mod tests {
             results: None,
             // **批次 4.1**：测试里也不解析大纲 —— 与启动路径同一个初值。
             outline: None,
+            outline_dirty: false,
             // **批次 4.3**：测试里也不建预览 —— 与启动路径同一个初值。
             preview: None,
             closing_tab: None,
@@ -17678,6 +17712,67 @@ mod tests {
         run.outline = None;
         let cmd = crate::scroll::ScrollRequest::Lines(2);
         assert_eq!(translate_scroll(&mut run, cmd).0, cmd);
+        drop(gate);
+    }
+
+    #[test]
+    fn outline_reads_buffer_not_disk() {
+        // **B05**：打开大纲读的是内存文档；磁盘上还是旧标题。
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "outline-memory",
+            ".md",
+            b"# Disk\n\nbody\n",
+        );
+        let mut run = run_for_sidebar_tests(&file);
+        {
+            let doc = run.documents.active_mut().unwrap().doc_mut().unwrap();
+            let len = doc.len();
+            doc.replace(0, len, b"# Memory\n\nbody\n").unwrap();
+            doc.end_edit();
+        }
+        open_outline(HWND(std::ptr::null_mut()), &mut run);
+        let node = run
+            .outline
+            .as_ref()
+            .and_then(|s| s.tree.nodes().first())
+            .expect("大纲至少有一个标题");
+        assert_eq!(node.text, "Memory", "必须读内存，不是磁盘上的 Disk");
+        assert_eq!(
+            std::fs::read(file.path()).unwrap(),
+            b"# Disk\n\nbody\n",
+            "磁盘内容没有因为打开大纲而改变"
+        );
+        drop(gate);
+    }
+
+    #[test]
+    fn outline_refreshes_after_heading_edit() {
+        // **B05**：编辑后标脏，下一次 refresh_outline 从内存重解析。
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "outline-refresh",
+            ".md",
+            b"# A\n\nbody\n",
+        );
+        let mut run = run_for_sidebar_tests(&file);
+        open_outline(HWND(std::ptr::null_mut()), &mut run);
+        assert_eq!(run.outline.as_ref().unwrap().tree.nodes()[0].text, "A");
+        {
+            let doc = run.documents.active_mut().unwrap().doc_mut().unwrap();
+            let len = doc.len();
+            doc.replace(0, len, b"# B\n\nbody\n").unwrap();
+            doc.end_edit();
+        }
+        run.outline_dirty = true;
+        refresh_outline(&mut run);
+        assert_eq!(
+            run.outline.as_ref().unwrap().tree.nodes()[0].text,
+            "B",
+            "刷新后必须看到新标题"
+        );
         drop(gate);
     }
 

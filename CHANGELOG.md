@@ -6,6 +6,24 @@
 
 ## [未发布]
 
+> ### 修复（大纲显示磁盘旧内容）—— 从内存文档解析，编辑后可刷新
+>
+> `open_outline` 调 `outline::read_file(path)` 读磁盘；编辑标题后打开大纲，看到的
+> 仍是文件里的旧标题（甚至与屏幕正文完全无关）。`sync_outline` 又只在路径变化时
+> 重开，编辑不会触发刷新。
+>
+> **改动**：
+> 1. `outline_tree_from_active` 从当前 `Document::read_range` 读 ≤ `MAX_BYTES`，
+>    `truncated` 按真实长度判定；`open_outline` 改用它，不再读磁盘。
+> 2. `WindowRun::outline_dirty`：编辑产生 `Replaced` 时置位；`refresh_outline`
+>    见到脏位就从内存重解析，并调用 `sync_folds`。重解析只在刷新/滚动时发生，
+>    不进打字热路径。
+> 3. 标题数量变化时丢掉按节点下标存的折叠位图，避免折错行。
+>
+> **验证**：新增 `outline_reads_buffer_not_disk`（磁盘 `# Disk`、内存 `# Memory`，
+> 断言大纲是 Memory 且磁盘未变）、`outline_refreshes_after_heading_edit`；
+> `cargo test -p projectdocs-shell` **934 passed / 0 failed**。
+
 > ### 修复（快速打开扫描时整段持有清单锁）—— 后台私有构建，完成再换入
 >
 > `open_quick_open` 的扫描线程 `job.lock().build(...)` 把共享 `Mutex<Catalog>`
