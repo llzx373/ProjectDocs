@@ -16841,6 +16841,25 @@ mod tests {
     }
 
     #[test]
+    fn status_shows_visible_hit_count() {
+        // **C08**：状态栏要出现「本屏 N 处」，而不是只显示全文命中数。
+        let mut st = SearchState::new(
+            false,
+            crate::search_panel::range::Snapshot {
+                selection: None,
+                doc_len: 0,
+            },
+        );
+        st.complete = true;
+        st.hit_count = 5;
+        st.visible_hits = 2;
+        st.panel.push('x');
+        let text = search_status_text(&st);
+        assert!(text.contains("共 5 处"), "{text}");
+        assert!(text.contains("本屏 2 处"), "{text}");
+    }
+
+    #[test]
     fn truncated_status_uses_hit_count_not_vec_len() {
         // **C05**：命中被截断时 hits 只有 MAX_HITS 条；状态栏要显示真实总数。
         let mut st = SearchState::new(
@@ -20289,6 +20308,24 @@ fn doc_len(run: &WindowRun) -> u64 {
     run.documents.active().map(|b| b.len()).unwrap_or(0)
 }
 
+/// **C08**：搜索状态栏那一整句（含本屏命中数）。
+fn search_status_text(st: &SearchState) -> String {
+    let mut text = if st.truncated {
+        match st.progress() {
+            Some((n, _, true)) => format!("共 {} 处（已截断，只保留前 100 万处）", group_u64(n)),
+            _ => st.panel.status(st.progress()),
+        }
+    } else {
+        st.panel.status(st.progress())
+    };
+    // 本屏命中数是第 1 层的唯一产物，必须让用户看见；它是「当前这一屏有几处」，
+    // 与全文命中数不是同一个量，所以用 `·` 分开说。
+    if st.visible_hits > 0 {
+        text.push_str(&format!(" · 本屏 {} 处", group_u64(st.visible_hits)));
+    }
+    text
+}
+
 /// 把搜索那一句写进状态栏（只在**文字变了**的时候重画）。
 ///
 /// # 为什么占用 `save_status` 那个槽位
@@ -20301,14 +20338,7 @@ fn refresh_search_status(hwnd: HWND, run: &mut WindowRun) -> bool {
     let Some(st) = run.search.as_ref() else {
         return false;
     };
-    let text = if st.truncated {
-        match st.progress() {
-            Some((n, _, true)) => format!("共 {} 处（已截断，只保留前 100 万处）", group_u64(n)),
-            _ => st.panel.status(st.progress()),
-        }
-    } else {
-        st.panel.status(st.progress())
-    };
+    let text = search_status_text(st);
     let changed = with_cell(|c| {
         let Some(s) = c.state.as_mut() else {
             return false;

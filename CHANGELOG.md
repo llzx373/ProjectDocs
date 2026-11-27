@@ -6,6 +6,18 @@
 
 ## [未发布]
 
+> ### 修复（本屏命中数算出来却没人显示）—— 状态栏追加「本屏 N 处」
+>
+> `update_search_visible` 每帧算 `visible_hits`，但 `refresh_search_status` 从不读
+> 它。用户只能看到全文命中数，滚动到别的屏也没有即时反馈（FR-3.1 的缺口）。
+>
+> **改动**：抽出纯函数 `search_status_text(st)`，在原有状态句后追加
+> `· 本屏 N 处`（N > 0 时）；状态栏只在文字变化时重绘。
+>
+> **验证**：新增 `status_shows_visible_hit_count`（hit_count=5、visible_hits=2
+> → 句子同时含「共 5 处」与「本屏 2 处」）；`cargo test -p projectdocs-shell`
+> **952 passed / 0 failed**。
+
 > ### 修复（命中截断时状态栏显示向量长度）—— 用真实 hit_count
 >
 > `SearchState::progress` 完成时返回 `hits.len()`。超过 `SearchJob::MAX_HITS`
