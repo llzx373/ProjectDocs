@@ -7687,6 +7687,16 @@ pub fn reload_active(hwnd: HWND, run: &mut WindowRun) {
     let visible = buf.opened.initial_rows.max(1);
     let index_enabled = !matches!(buf.opened.index, IndexState::Disabled);
     let readonly = buf.doc().is_some_and(|d| d.is_read_only());
+    // **E03**：重载保留光标与选区（偏移不变时逐字节相同；变短则 clamp）。
+    let old_caret = buf
+        .editing
+        .as_ref()
+        .map(|e| e.editor.caret);
+    let old_extras = buf
+        .editing
+        .as_ref()
+        .map(|e| e.editor.all_carets())
+        .unwrap_or_default();
     // 记住滚动到的行，重载后回到原处附近（用户「看着第 500 行」时文件被改，
     // 跳回第 1 行比留在附近更意外）。
     let top = with_cell(|c| {
@@ -7708,6 +7718,29 @@ pub fn reload_active(hwnd: HWND, run: &mut WindowRun) {
     let editing = build_editing(&mut opened, readonly);
     let new_buffer = crate::documents::Buffer::new(opened, editing, path.clone());
     run.documents.replace_active(new_buffer);
+    if let Some(old) = old_caret {
+        let doc_len = run
+            .documents
+            .active()
+            .map(|b| b.len())
+            .unwrap_or(0);
+        if let Some(editing) = run
+            .documents
+            .active_mut()
+            .and_then(|b| b.editing.as_mut())
+        {
+            let mut carets = old_extras;
+            if carets.is_empty() {
+                carets.push(old);
+            }
+            for c in &mut carets {
+                c.clamp(doc_len);
+            }
+            let primary = carets.first().copied().unwrap_or(old);
+            let extras = carets.iter().skip(1).copied().collect();
+            editing.editor.set_carets(primary, extras);
+        }
+    }
     // 把滚动位置尽量恢复到原处。
     if top > 0 {
         apply_scroll(hwnd, run, crate::scroll::ScrollRequest::ToLine(top));
@@ -16026,6 +16059,39 @@ mod tests {
         assert_eq!(run.documents.len(), 1);
         assert_eq!(run.documents.active().unwrap().path(), files[1].path());
         assert!(run.close_tab_after_save.is_none());
+        drop(gate);
+    }
+
+    #[test]
+    fn reload_keeps_caret_and_selection() {
+        // **E03**：重载之后光标/选区还在（偏移未变）。
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "reload-caret",
+            ".txt",
+            b"aa\nbb\n",
+        );
+        let mut run = run_with_one_document(&file);
+        if let Some(ed) = run
+            .documents
+            .active_mut()
+            .and_then(|b| b.editing.as_mut())
+        {
+            ed.editor.caret = crate::caret::Caret {
+                anchor: 2,
+                head: 5,
+                goal: None,
+            };
+        }
+        reload_active(HWND(std::ptr::null_mut()), &mut run);
+        let caret = run
+            .documents
+            .active()
+            .and_then(|b| b.editing.as_ref())
+            .map(|e| e.editor.caret)
+            .unwrap();
+        assert_eq!((caret.anchor, caret.head), (2, 5));
         drop(gate);
     }
 

@@ -6,6 +6,17 @@
 
 ## [未发布]
 
+> ### 修复（重载后光标/选区回到文件开头）
+>
+> `reload_active` 只保留 `viewport.top_line`，新缓冲的编辑器从偏移 0 开始；
+> 用户看着第 500 行第 30 列重载后，光标跳回文件开头。
+>
+> **改动**：重载前取主/额外光标，`replace_active` 后按新文档长度 `clamp` 并
+> `set_carets`；偏移未变时选区逐字节保留。
+>
+> **验证**：新增 `reload_keeps_caret_and_selection`（选区 2..5，重载后仍是
+> 2..5）；`cargo test -p projectdocs-shell` **977 passed / 0 failed**。
+
 > ### 修复（保存成功后标签脏点还在）
 >
 > `poll_save` 成功收口时调了 `refresh_title`，但没调 `refresh_tabs`。标题栏的
