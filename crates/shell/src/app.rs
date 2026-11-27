@@ -8666,6 +8666,15 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONUP => {
+            let (mx, my) = mouse_xy(lparam);
+            if with_cell(|c| {
+                c.state
+                    .as_ref()
+                    .is_some_and(|s| s.menu.focus != crate::menu::Focus::Document)
+            }) {
+                // **E15**：菜单命令在抬起时执行（按下只记下按在哪一行）。
+                post_request(ScrollOp::MenuRelease { x: mx, y: my });
+            }
             with_cell(|c| {
                 if let Some(s) = c.state.as_mut() {
                     s.scrollbar_drag = false;
@@ -9200,6 +9209,8 @@ pub enum ScrollOp {
     /// **不进** `ScrollRequest`（那个枚举描述的是正文视口）。混在一起会让「在预览上
     /// 滚滚轮、正文跟着动一屏」。
     PreviewScroll(i32),
+    /// **E15**：鼠标抬起时执行按下的菜单项。
+    MenuRelease { x: i32, y: i32 },
     /// **阶段六批次 3（FR-8.4）**：`Alt` / `F10` —— 菜单栏获得焦点。
     MenuBar,
     /// **阶段六批次 3**：展开第 `i` 个顶级菜单（`Alt+<助记>` / 点击 / `↓`）。
@@ -10482,6 +10493,7 @@ fn open_menu_popup(hwnd: HWND, run: &mut WindowRun, menu: usize) {
     with_cell(|c| {
         if let Some(s) = c.state.as_mut() {
             s.menu.open_popup(menu, ctx);
+            s.menu.pressed = None;
             // 弹出层盖在正文上：正文那一片必须重画（否则旧位置会留下残影）。
             s.pending = DirtyRegion::menu_and_body();
         }
@@ -10583,6 +10595,7 @@ fn close_menu(hwnd: HWND) {
             return (false, had_popup);
         }
         s.menu.close();
+        s.menu.pressed = None;
         let dirty = if had_popup {
             DirtyRegion::menu_and_body()
         } else {
@@ -10783,6 +10796,9 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
         ScrollOp::ClosePreview => close_preview(hwnd, run),
         ScrollOp::PreviewScroll(lines) => preview_scroll(hwnd, run, lines),
         // 阶段六批次 3：菜单层。
+        ScrollOp::MenuRelease { x, y } => {
+            let _ = menu_click(hwnd, run, x, y, false, true);
+        }
         ScrollOp::MenuBar => toggle_menu_bar(hwnd, run),
         ScrollOp::MenuOpen(menu) => open_menu_popup(hwnd, run, menu),
         ScrollOp::RunCommand(command) => dispatch_command(hwnd, run, command),
@@ -11290,7 +11306,7 @@ fn tab_list_rows_from_state(start: usize) -> Vec<crate::menu::PopupRow> {
     })
 }
 
-fn menu_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, drag: bool) -> bool {
+fn menu_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, drag: bool, release: bool) -> bool {
     let (mode, state, bar_layout, popup_layout) = with_cell(|c| {
         c.state
             .as_ref()
@@ -11339,6 +11355,28 @@ fn menu_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, drag: bool) -> bo
             }
             match crate::menu::hit_popup(&popup_layout, x, y) {
                 crate::menu::PopupHit::Item(row) => {
+                    // **E15**：按下只记「按在哪」，抬起仍在同一行才执行。
+                    let pressed = with_cell(|c| {
+                        c.state.as_ref().and_then(|s| s.menu.pressed)
+                    });
+                    if !release {
+                        if !drag {
+                            with_cell(|c| {
+                                if let Some(s) = c.state.as_mut() {
+                                    s.menu.pressed = Some((menu, row));
+                                }
+                            });
+                        }
+                        return true;
+                    }
+                    if pressed != Some((menu, row)) {
+                        return true;
+                    }
+                    with_cell(|c| {
+                        if let Some(s) = c.state.as_mut() {
+                            s.menu.pressed = None;
+                        }
+                    });
                     let Some(ctx) = state.freeze else {
                         return true;
                     };
@@ -11622,7 +11660,7 @@ fn copy_tab_path(hwnd: HWND, run: &mut WindowRun, index: usize, full: bool) {
 
 fn chrome_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, drag: bool) -> bool {
     // **阶段六批次 3**：菜单层最先问 —— 弹出层是最高层的覆盖物。
-    if menu_click(hwnd, run, x, y, drag) {
+    if menu_click(hwnd, run, x, y, drag, false) {
         return true;
     }
     // **阶段六批次 4**：工具栏。

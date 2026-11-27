@@ -105,6 +105,8 @@ pub struct MenuState {
     /// **阶段六批次 2**：溢出列表从第几个标签开始显示（窗口太矮时只显示末尾
     /// 一段，保证活动标签可见）。
     pub tab_list_start: usize,
+    /// **E15**：鼠标按下时记住 `(菜单, 行)`；抬起在同一行才执行命令。
+    pub pressed: Option<(usize, usize)>,
 }
 
 impl MenuState {
