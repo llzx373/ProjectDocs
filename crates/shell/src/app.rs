@@ -13517,65 +13517,6 @@ fn clear_backup_notice() {
     });
 }
 
-/// **P6**：`--save-as <路径>` 的入口 —— 不弹对话框，直接按给定路径另存。
-///
-/// 它是 [`start_save_as`] 的「对话框那一步换成命令行给的路径」版本，**其余完全一样**
-/// （`begin_save_to` 之后是同一条后台保存）。这样「截图验收演示的东西」与「用户按
-/// `Ctrl+Shift+S` 演示的东西」是同一段代码。
-pub fn request_save_as_to(hwnd: HWND, run: &mut WindowRun, target: std::path::PathBuf) {
-    if run.documents.active().is_some_and(|b| b.save_job.is_some()) {
-        set_save_status(Some("正在保存…（另存为要等它完成）".into()));
-        update_status_position(hwnd, run);
-        invalidate(hwnd, DirtyRegion::status_only());
-        return;
-    }
-    // 第二道：真的没有文档可用（打开失败 / 二进制档）—— 明确说一句，不静默无效。
-    if run
-        .documents
-        .active()
-        .is_none_or(|b| b.doc().is_none())
-    {
-        set_save_status(Some("没有可另存的文档".into()));
-        invalidate(hwnd, DirtyRegion::status_only());
-        return;
-    }
-    begin_save_to(hwnd, run, target);
-}
-
-/// 有界地等一次保存完成，并把结果收口（**只给 `--save-as` 这类命令行路径用**）。
-///
-/// # 为什么交互路径上不能有这个函数
-///
-/// 它会阻塞调用线程（每 1 ms 轮询一次）。交互路径上一阻塞，窗口就不响应
-/// `WM_PAINT` —— 那正是 P5 用后台线程换掉的东西。命令行路径不同：`--save-as`
-/// 的调用方是脚本，它要的是「进程返回时文件已经在磁盘上」，而不是「窗口还能拖」。
-/// 所以这个等待**只**在 `main` 里被调，且只在命令行给了 `--save-as` 时。
-///
-/// # 有界
-///
-/// 上限 30 秒（1 GiB 全量重写实测 1.78 s，30 s 已是 17 倍余量）。超时不算错误：
-/// 保存线程有自己的 `Drop` 收尾，这里只是不再等 —— 状态栏会停留在「保存中」。
-pub fn await_save(hwnd: HWND, run: &mut WindowRun) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while run
-        .documents
-        .active()
-        .and_then(|b| b.save_job.as_ref())
-        .is_some_and(|j| !j.is_done())
-    {
-        if std::time::Instant::now() > deadline {
-            set_save_status(Some("保存超时（后台仍在继续）".into()));
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
-    // 收口：与消息循环里的那次轮询**同一个函数**，所以命令行与交互走的是
-    // 完全一样的「失败不退出 / 成功才换路径」逻辑。
-    poll_save(hwnd, run);
-    // 让状态栏/正文真的画出来（脚本会截图）。
-    projectdocs_platform::repaint_now(hwnd);
-}
-
 /// 记住一条保存状态（`None` = 清掉）。
 fn set_save_status(text: Option<String>) {
     with_cell(|c| {

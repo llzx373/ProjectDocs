@@ -138,12 +138,56 @@ pub fn export_converted(
     cancel: &CancelFlag,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<ConvertReport, SaveError> {
-    let started = std::time::Instant::now();
-    let mut converter = Converter::new(source.encoding, target).map_err(|e| SaveError::Io {
+    let converter = Converter::new(source.encoding, target).map_err(|e| SaveError::Io {
         step: "准备转码",
         path: dest.display().to_string(),
         source: std::io::Error::other(e.to_string()),
     })?;
+    export_inner(
+        doc,
+        dest,
+        source,
+        target.encoding,
+        target.eol,
+        cancel,
+        progress,
+        Some(converter),
+    )
+}
+
+/// **`--save-as` 统一成导出之后的无转换档**：把文档字节**原样**写到 `dest`。
+///
+/// # 为什么不直接 `std::fs::copy`
+///
+/// 导出的是**文档**，不是那个文件。命令行路径上两者眼下等价（打开后没有任何编辑），
+/// 但把「导出文档」写成一次文件复制，就再也接不上「文档被改过」的情形了 —— 那是
+/// 一个静默的错误来源。这里走同一条「读文档 → 写临时文件 → 原子替换」的流式路径，
+/// 只是不过转码器，字节逐个照抄（非法 UTF-8 也照抄，不做 U+FFFD 替换）。
+pub fn export_verbatim(
+    doc: &mut Document,
+    dest: &Path,
+    source: SourceFormat,
+    cancel: &CancelFlag,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<ConvertReport, SaveError> {
+    export_inner(
+        doc, dest, source, source.encoding, None, cancel, progress, None,
+    )
+}
+
+/// 导出的唯一实现：转码档把 `converter` 传 `Some`，无转换档传 `None`。
+#[allow(clippy::too_many_arguments)]
+fn export_inner(
+    doc: &mut Document,
+    dest: &Path,
+    source: SourceFormat,
+    to: Encoding,
+    eol: Option<Basic>,
+    cancel: &CancelFlag,
+    progress: &mut dyn FnMut(u64, u64),
+    mut converter: Option<Converter>,
+) -> Result<ConvertReport, SaveError> {
+    let started = std::time::Instant::now();
 
     let total = doc.len();
     // ── 空间预检 ────────────────────────────────────────────────────────
@@ -195,7 +239,10 @@ pub fn export_converted(
         }
         read += chunk.len() as u64;
         out.clear();
-        converter.push(&chunk, &mut out);
+        match converter.as_mut() {
+            Some(c) => c.push(&chunk, &mut out),
+            None => out.extend_from_slice(&chunk),
+        }
         write_all(&mut file, &out, &tmp, dest)?;
         written += out.len() as u64;
         progress(read, total);
@@ -204,12 +251,15 @@ pub fn export_converted(
     //
     // 空文档也会走到这里：目标带 BOM 时 `finish` 写出 BOM（一个合法的空文件）——
     // 所以**不能**用「`read == 0` 就跳过」来省这一步。
-    out.clear();
-    converter.finish(&mut out);
-    if !out.is_empty() {
-        write_all(&mut file, &out, &tmp, dest)?;
-        written += out.len() as u64;
+    if let Some(c) = converter.as_mut() {
+        out.clear();
+        c.finish(&mut out);
+        if !out.is_empty() {
+            write_all(&mut file, &out, &tmp, dest)?;
+            written += out.len() as u64;
+        }
     }
+    let replaced = converter.as_ref().map(Converter::replaced).unwrap_or(0);
 
     // ── 落盘 + 原子替换 ─────────────────────────────────────────────────
     flush_to_disk(&file, &tmp).map_err(|e| {
@@ -236,11 +286,11 @@ pub fn export_converted(
 
     Ok(ConvertReport {
         from: source.encoding,
-        to: target.encoding,
-        eol: target.eol,
+        to,
+        eol,
         bytes_read: read,
         bytes_written: written,
-        replaced: converter.replaced(),
+        replaced,
         replace_mode,
         elapsed_us: started.elapsed().as_micros() as u64,
     })

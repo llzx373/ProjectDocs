@@ -127,14 +127,15 @@ ProjectDocs editor {VERSION} — 启动极快、打开时间与文件大小无�
                          （%LOCALAPPDATA%\\ProjectDocs\\backup\\），下次打开同名文件
                          时会提示恢复。给脚本与基准用（它们不能卡在对话框上）。
 
-转换导出（阶段四 1.4，FR-2.8 后半段）：
-  --save-as <目标> --encoding <名> [--eol <名>]
-                         把文件按指定编码 / 换行**导出**到目标路径，不开窗口。
+ 导出（阶段四 1.4 + E24）：
+  --save-as <目标> [--encoding <名>] [--eol <名>]
+                         把文件**导出**到目标路径，**不开窗口**、不接管文档。
+                         不给 --encoding / --eol 时就是逐字节复制。
                          编码：utf8 / utf8bom / utf16le / utf16be / gb18030 / latin1
                          换行：lf / crlf / cr
-                         不给 --encoding 时保持原编码（可只换换行）。
                          这是**导出**：原文件不动、编辑器不接管目标（内存里的字节仍是
                          源编码）。要接着编辑导出结果，重新打开它即可。
+                         要在窗口里「另存为」，用 Ctrl+Shift+S（路径由你选）。
 
 替换预览（阶段四 2.2）：
   --preview-replace --find <模式> --replace-with <文本> <文件>

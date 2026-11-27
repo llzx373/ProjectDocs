@@ -6,6 +6,25 @@
 
 ## [未发布]
 
+> ### 变更（`--save-as` 统一成导出，一律不开窗口）
+>
+> 同一个参数以前有两种意思：带 `--encoding` / `--eol` 时是**导出**（不开窗口、不接管
+> 文档），不带时反而**开窗口并按路径另存为**（接管文档）。脚本很容易踩到。
+>
+> **改动**：
+> 1. `--save-as` 一律走无窗口导出（[`export_to`]）；没有转换要求时用新的
+>    `save_convert::export_verbatim` —— 逐字节照抄文档字节，**不做**解码/编码往返，
+>    于是非法 UTF-8 也原样保留（转码档会替换成 U+FFFD，那是它的约定）。
+> 2. `export_converted` 与 `export_verbatim` 共用同一份流式写出实现（临时文件 + 原子
+>    替换 + 取消 + 进度）。
+> 3. 删掉 `app::request_save_as_to` 与 `app::await_save`（窗口里那条「按命令行路径
+>    另存」的路径不再存在）；`--save-as` 但没给输入文件 → 参数错误并退出 1。
+> 4. `--help` 与 `args` 文档同步；窗口里的「另存为」仍是 `Ctrl+Shift+S`。
+>
+> **验证**：新增 `verbatim_export_copies_bytes_and_does_not_adopt_the_document`
+> （字节原样 / 文档不换路径 / 原文件不动，含非法 UTF-8）；
+> `cargo test -p projectdocs-shell` **1012 passed / 0 failed**。
+
 > ### 新增（悬停禁用菜单项时说明原因）
 >
 > 菜单里的禁用项只是一片灰，用户只能猜「为什么不能点」。Windows 菜单的惯例是把

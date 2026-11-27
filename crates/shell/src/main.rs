@@ -427,14 +427,22 @@ fn main() -> ExitCode {
         // 三种探针里只有这一条有这个需要（另外两条不吃取值）。
         Action::Open { path, .. } if parsed.search_probe => results_probe(path, &parsed),
         Action::NoFile if parsed.search_probe => results_probe(".", &parsed),
-        // **阶段四 1.4**：`--save-as <目标>` 且要求换编码 / 换行 —— 无窗口导出。
+        // **E24**：`--save-as <目标>` —— **一律导出**，不开窗口。
         //
-        // 排在 `Action::Open` 的窗口路径**之前**：这是一次性的文件转换，不需要
-        // （也不应该）开窗口等用户关掉它。没要求转换时 `--save-as` 仍走原来的
-        // 窗口保存路径（下面 `run` 里那段），行为与 1.4 之前完全一致。
-        Action::Open { path, .. } if parsed.save_as.is_some() && !parsed.convert.is_none() => {
+        // 排在 `Action::Open` 的窗口路径**之前**：脚本要的是「进程返回时文件已在磁盘
+        // 上」，开窗口就得等用户关掉它。有没有 `--encoding` / `--eol` 都一样 ——
+        // 同一个参数只有一种语义（以前带转换才导出、不带转换反而开窗口另存为，
+        // 那是同一个参数因为多带一个开关就换了意思）。
+        Action::Open { path, .. } if parsed.save_as.is_some() => {
             let dest = parsed.save_as.as_deref().unwrap_or_default();
-            export_with_conversion(path, dest, &parsed)
+            export_to(path, dest, &parsed)
+        }
+        // 没有输入文件却给了 `--save-as`：不猜「导出什么」，直接报参数错误。
+        Action::NoFile if parsed.save_as.is_some() => {
+            eprintln!(
+                "editor {VERSION}：--save-as 需要一个输入文件（例如 editor a.txt --save-as b.txt）"
+            );
+            ExitCode::from(cli::EXIT_FAILURE)
         }
         Action::Help => {
             cli::print_help();
@@ -2564,24 +2572,27 @@ fn outline_probe(path: &str, parsed: &ParsedArgs) -> ExitCode {
     ExitCode::from(cli::EXIT_OK)
 }
 
-/// **阶段四 1.4**：`--save-as <目标> --encoding <名> [--eol <名>]` —— 换编码 / 换行导出。
+/// **阶段四 1.4 + E24**：`--save-as <目标>` —— **导出**（无窗口），可带编码 / 换行转换。
 ///
 /// # 为什么它**不开窗口**
 ///
 /// 这条能力的用户是脚本与 AI（SPEC §1.1 的定位：「AI 生成代码、人阅读修改」）。
 /// 开窗口意味着要等用户关掉它，而脚本要的是「进程返回时文件已经在磁盘上」。
-/// 本函数直接走 `save_convert::export_converted` —— 与 GUI 里将来接的**同一条**写路径。
 ///
-/// # 它是**导出**，不是「另存为之后接着编辑」
+/// # 它是**导出**，不是「另存为之后接着编辑」（**2026-11-27 决定统一成导出**）
 ///
 /// 见 `save_convert` 模块文档：文档内存里的字节是源编码的，接管目标文件会让下一次
 /// `Ctrl+S` 写坏它。所以本函数写完就退，原文件一个字节都不动。
+///
+/// **没有 `--encoding` / `--eol` 时也是导出**，只是不转码（[`export_verbatim`] 逐字节
+/// 照抄文档字节）。这条以前是「开窗口 + 另存为」，与「同一个参数因为多带一个开关就
+/// 换了语义」是同一种不一致 —— 现在一个参数一种语义。
 ///
 /// # 退出码
 ///
 /// 与打开失败同一套：[`cli::EXIT_FAILURE`]（读不到 / 写不出）、[`cli::EXIT_OK`]。
 /// `--json` 给一行可消费的结果。
-fn export_with_conversion(path: &str, dest: &str, parsed: &ParsedArgs) -> ExitCode {
+fn export_to(path: &str, dest: &str, parsed: &ParsedArgs) -> ExitCode {
     use projectdocs_text::transcode::Target;
     use std::sync::atomic::AtomicBool;
 
@@ -2616,14 +2627,22 @@ fn export_with_conversion(path: &str, dest: &str, parsed: &ParsedArgs) -> ExitCo
     };
     let dest_path = std::path::PathBuf::from(dest);
     let cancel = AtomicBool::new(false);
-    let report = match crate::save_convert::export_converted(
-        &mut doc,
-        &dest_path,
-        source,
-        target,
-        &cancel,
-        &mut |_, _| {},
-    ) {
+    // **E24**：完全没要求转换时走逐字节导出 —— 不做解码/编码往返，
+    // 于是非法 UTF-8 的字节也原样照抄（转码档会用 U+FFFD 替换，那是它的约定）。
+    let verbatim = parsed.convert.is_none();
+    let exported = if verbatim {
+        crate::save_convert::export_verbatim(&mut doc, &dest_path, source, &cancel, &mut |_, _| {})
+    } else {
+        crate::save_convert::export_converted(
+            &mut doc,
+            &dest_path,
+            source,
+            target,
+            &cancel,
+            &mut |_, _| {},
+        )
+    };
+    let report = match exported {
         Ok(r) => r,
         Err(e) => {
             if parsed.json {
@@ -3283,22 +3302,11 @@ fn run_with_title(
             // 与截图脚本失去意义。
             run.force_quit = parsed.quit_without_save;
 
-            // ── P6：`--save-as <路径>` ─────────────────────────────────
+            // ── `--save-as <路径>` 在窗口路径上**没有**分支 ─────────────
             //
-            // 走的是与 `Ctrl+Shift+S` **同一条保存路径**（`app::begin_save_to` →
-            // `SaveJob::spawn_to` → `core::save::save_snapshot`），区别只有
-            // 「路径由命令行给、不弹对话框」。
-            //
-            // 放在首帧之后（这里）而不是启动路径上：它要写盘，而「打开」这件事
-            // 不该为一个保存动作多等一毫秒。
-            if let Some(target) = &parsed.save_as {
-                app::request_save_as_to(run.hwnd, &mut run, std::path::PathBuf::from(target));
-                // 同步等它完成：脚本/自动化调用 `--save-as` 时期望「进程返回时文件已在」。
-                // 等待是**有界**的（保存失败/取消时立刻返回），且只在命令行给了这个
-                // 开关时才发生 —— 交互路径上没有任何一处等后台线程。
-                app::await_save(run.hwnd, &mut run);
-                metrics.error = active_error(&run);
-            }
+            // **E24**：它一律走导出的无窗口路径（上面的 `export_to`）。窗口里再也
+            // 没有「命令行指定路径的另存为」这件事了 —— 那是接管语义，而脚本想要
+            // 的是导出。要接管就在窗口里按 `Ctrl+Shift+S`，路径由用户自己选。
 
             // ── P6：发现上次未保存的崩溃备份 ────────────────────────────
             //

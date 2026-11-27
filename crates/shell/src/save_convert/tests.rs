@@ -19,6 +19,35 @@ fn source(encoding: Encoding, eol: Eol) -> SourceFormat {
 }
 
 #[test]
+fn verbatim_export_copies_bytes_and_does_not_adopt_the_document() {
+    // **E24**：`--save-as` 不带转换时 = 逐字节导出。
+    //
+    // 三条断言各自守一件事：
+    // ① 字节原样（含**非法 UTF-8**：转码档会用 U+FFFD 替换，这里必须照抄）；
+    // ② 文档仍指向原文件（没被接管）；
+    // ③ 原文件一个字节都没动。
+    let original = b"abc\xFF\xFEdef\n\xE4\xB8\xAD\n";
+    let (path, mut doc) = open("verbatim", original);
+    let dest = path.with_file_name("verbatim.out");
+    let report = export_verbatim(
+        &mut doc,
+        &dest,
+        source(Encoding::Utf8, Eol::Lf),
+        &no_cancel(),
+        &mut |_, _| {},
+    )
+    .unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), original, "字节必须原样照抄");
+    assert_eq!(report.bytes_read, original.len() as u64);
+    assert_eq!(report.bytes_written, original.len() as u64);
+    assert_eq!(report.replaced, 0, "逐字节导出不做替换");
+    assert_eq!(doc.path(), path.as_path(), "导出不接管文档");
+    assert_eq!(std::fs::read(&path).unwrap(), original, "原文件不能被动");
+    let _ = std::fs::remove_file(&dest);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
 fn utf8_crlf_to_utf8_lf_writes_the_expected_bytes() {
     let (path, mut doc) = open("crlf-to-lf", b"a\r\nb\r\nc\r\n");
     let dest = path.with_file_name("crlf-to-lf.out");
