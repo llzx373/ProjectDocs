@@ -1,6 +1,7 @@
 # 设置页面规划（草案）
 
-> 状态：**P1–P4 已实现**；P5–P6 仍是计划。
+> 状态：**P1–P6 已实现**（每阶段独立提交、均有单测 / 像素 / 文档一致性测试与全量回归）；
+> 本阶段刻意留下的缺口见 §9「非目标」里的「本阶段明确留下的缺口」表。
 >
 > P2 交付：`settings.txt` 的**原子写回**（`settings_store`，失败回滚）、设置项的
 > **类型 schema**（`settings_schema`：开关 / 整数区间 / 枚举 / 文本，含范围校验与
@@ -226,7 +227,7 @@
    `trim_trailing_whitespace_on_save` / `ensure_final_newline`、
    `auto_save`（off / after_delay / on_focus_lost）/ `auto_save_ms`（立即生效）。
 4. **P4 搜索/侧栏/标签**。
-   **进行中**：`recent.max`（最近文件条数）、`tree.refresh_on_activate`
+   **✅ 已实现（20 项）**：`recent.max`（最近文件条数）、`tree.refresh_on_activate`
    （切回窗口刷新文件树）、`search.default_case_sensitive` / `default_whole_word` /
    `default_regex`（新搜索默认值）、`tabs.close_button`（关闭格时机）、
    `sidebar.width`（侧栏宽度）、`preview.width`（预览宽度，范围由规划的 240–1200
@@ -240,22 +241,22 @@
    （遍历遵守 `.gitignore`）、`outline.max_bytes`（大纲解析上限）与
    `sidebar.show_hidden`（文件树显示隐藏文件）已接入 —— **P4 全部交付**。
 5. **P5 键位自定义**（含冲突检测）。
-   **进行中（第三步）**：`crates/shell/src/keymap.rs` 交付纯逻辑 —— 16 个可重绑命令
+   **✅ 已实现（三步）**：`crates/shell/src/keymap.rs` 交付纯逻辑 —— 16 个可重绑命令
    的清单、组合键解析 / 显示、自定义键位串解析（`ctrl+shift+p=quick_open;...`）、
    冲突检测与如实的问题清单。`keymap.custom` 已进 schema（文本、允许空串、需重启），
    `run_window` 装进进程级表，`app::key_ops` 在硬编码分派**之前**查它，设置页在
    「键位」分类里**只读**显示摘要（条数 / 写错行 / 冲突）。`keymap.preset`
    （default / vscode）也已接线：vscode 组把标签切换改成 `Ctrl+PageDown` /
    `Ctrl+PageUp` 并取消 `Ctrl+Tab`（其余键位两套一致，页面说明如实写明）。
-   尚未做：页面内编辑自定义键位（缺文本输入控件）。
+   页面内编辑自定义键位（缺文本输入控件）列入 §9 的缺口表。
 6. **P6 设置文件迁移、未知键保留、导入/导出**。
-   **进行中（第二步）**：`version` 字段 + `migrate`（0 → 1，只做加法、不降级；
+   **✅ 已实现（两步）**：`version` 字段 + `migrate`（0 → 1，只做加法、不降级；
    `load_at` 读入时在内存里补版本）；`merge_into`（导入覆盖同名键、未提到的键保留、
    未知键原样导入并计数、已知键的非法值跳过并报原因）；`--export-settings <路径>` /
    `--import-settings <路径>`（在 `args::parse` 之前处理，不打开窗口；两个都给 = 先合并
    再导出）；**`Ctrl+Backspace` 全部恢复默认**（只删设置文件里的已知键，注释 /
    未知键 / `version` 保留，状态栏确认，页面关闭以便下一次按新值重读）。
-   尚未做：页面内的导入/导出按钮、JSON 格式。
+   页面内的导入/导出按钮与 JSON 格式列入 §9 的缺口表。
 
 每阶段独立提交；P1 之前先加 `settings` 模块与 schema 测试（解析/默认/未知键保留）。
 
