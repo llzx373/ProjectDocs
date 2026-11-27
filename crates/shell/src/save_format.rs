@@ -59,17 +59,9 @@ impl SaveFormat {
 /// 设置文件：`%LOCALAPPDATA%\ProjectDocs\settings.txt`，一行
 /// `convert_limit_mb=1024`（`#` 开头为注释）。
 pub fn limit_mb() -> u64 {
-    if let Some(v) = std::env::var("PDC_CONVERT_LIMIT_MB")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .filter(|v| *v > 0)
-    {
-        return v;
-    }
-    settings_path()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|t| crate::settings::Settings::parse(&t).get_u64("convert_limit_mb"))
-        .unwrap_or(1024)
+    let env = std::env::var("PDC_CONVERT_LIMIT_MB").ok();
+    let file = settings_path().and_then(|p| std::fs::read_to_string(p).ok());
+    crate::settings::resolve_convert_limit(env.as_deref(), file.as_deref()).value
 }
 
 /// 设置文件路径；取不到 `%LOCALAPPDATA%` 时返回 `None`（静默用默认值）。

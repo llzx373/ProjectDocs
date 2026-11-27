@@ -6,6 +6,15 @@
 
 ## [未发布]
 
+> ### 新增（设置值来源模型）
+>
+> 设置页 P1 需要显示“当前值来自哪里”。新增
+> `settings::resolve_convert_limit(env, file)`，返回 `{ value, source }`
+> （环境变量 / 设置文件 / 默认值）；`save_format::limit_mb` 改用它。
+>
+> **验证**：`limit_precedence_is_env_then_file_then_default`；
+> `cargo test -p projectdocs-shell` **1009 passed / 0 failed**。
+
 > ### 接入（转换上限走统一设置模型）
 >
 > `convert_limit_mb` 之前由 `save_format::parse_limit` 单独解析；现在改用
