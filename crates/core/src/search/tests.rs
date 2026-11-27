@@ -1115,6 +1115,38 @@ fn background_job_streams_hits_and_reports_progress() {
 }
 
 #[test]
+fn cancelled_partial_results_survive_immediate_take_finished() {
+    // **C03**：取消之后不等 `is_done` 就取结果，也必须拿回已找到的命中，
+    // 而不是 `None`（那会让 Esc 丢掉全部结果）。
+    let mut content = Vec::with_capacity(16 * 1024 * 1024);
+    while content.len() < 16 * 1024 * 1024 {
+        content.extend_from_slice(b"MARK");
+        content.extend(std::iter::repeat(b'.').take(8191));
+    }
+    let (_fx, mut doc) = Fixture::new("job-cancel-take", &content);
+    let source = SearchSource::capture(&mut doc);
+    let p = Pattern::from_str("MARK", SearchOptions::case_only()).unwrap();
+    let job = SearchJob::spawn(source, p);
+    for _ in 0..500 {
+        if job.hit_count() >= 4 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    job.cancel();
+    let out = job
+        .take_finished()
+        .expect("取消也必须能取回部分结果");
+    assert!(out.cancelled, "结果必须标记为已取消");
+    assert!(!out.complete, "取消不是完整扫完");
+    assert!(!out.hits.is_empty(), "已经找到的命中不能丢");
+    assert_eq!(
+        out.hits.len() as u64,
+        out.hit_count.min(SearchJob::MAX_HITS as u64)
+    );
+}
+
+#[test]
 fn background_job_cancels_and_keeps_partial_results() {
     let mut content = Vec::with_capacity(16 * 1024 * 1024);
     while content.len() < 16 * 1024 * 1024 {

@@ -16841,6 +16841,56 @@ mod tests {
     }
 
     #[test]
+    fn escape_cancel_keeps_partial_hits() {
+        // **C03**：Esc 取消正在跑的搜索时，已找到的命中必须留下。
+        let gate = with_cell_test();
+        let mut content = Vec::with_capacity(8 * 1024 * 1024);
+        while content.len() < 8 * 1024 * 1024 {
+            content.extend_from_slice(b"MARK");
+            content.extend(std::iter::repeat(b'.').take(8191));
+        }
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "search-cancel",
+            ".txt",
+            &content,
+        );
+        let mut run = run_with_one_document(&file);
+        let mut st = SearchState::new(
+            false,
+            crate::search_panel::range::Snapshot {
+                selection: None,
+                doc_len: 0,
+            },
+        );
+        for ch in "MARK".chars() {
+            st.panel.push(ch);
+        }
+        let pattern = st.panel.pattern().expect("MARK 是合法模式");
+        let source = projectdocs_core::SearchSource::capture(
+            run.documents.active_mut().unwrap().doc_mut().unwrap(),
+        );
+        st.job = Some(projectdocs_core::SearchJob::spawn(source, pattern));
+        run.search = Some(st);
+        for _ in 0..500 {
+            if run
+                .search
+                .as_ref()
+                .and_then(|s| s.job.as_ref())
+                .is_some_and(|j| j.hit_count() >= 4)
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(cancel_search(HWND(std::ptr::null_mut()), &mut run));
+        let st = run.search.as_ref().unwrap();
+        assert!(!st.hits.is_empty(), "取消后已找到的命中不能丢");
+        assert!(!st.complete, "取消不是完整扫完");
+        drop(gate);
+    }
+
+    #[test]
     fn status_shows_visible_hit_count() {
         // **C08**：状态栏要出现「本屏 N 处」，而不是只显示全文命中数。
         let mut st = SearchState::new(

@@ -3283,9 +3283,18 @@ impl SearchJob {
     }
 
     /// 取走任务（`Drop` 会取消并 join，把线程收干净）。
-    pub fn take_finished(self) -> Option<SearchOutcome> {
+    pub fn take_finished(mut self) -> Option<SearchOutcome> {
         if !self.is_done() {
-            return None;
+            // **C03**：取消之后线程可能还没跑到 `done`。主线程若立刻取结果并
+            // drop（drop 会 join），`hits` 只能拿到取消前的某一瞬；更糟的是
+            // `None` 会让 `cancel_search` 把已找到的命中全丢掉。这里对「已取消」
+            // 的任务先 join，保证拿回的是线程停止那一刻的完整部分结果。
+            if !self.is_cancelled() {
+                return None;
+            }
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
         }
         Some(SearchOutcome {
             hits: self.hits(),

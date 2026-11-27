@@ -6,6 +6,20 @@
 
 ## [未发布]
 
+> ### 修复（Esc 取消搜索丢掉已找到的命中）—— 取消时先 join 再取部分结果
+>
+> `cancel_search` 调 `job.cancel()` 后立刻 `take_finished()`。`take_finished`
+> 只在 `is_done()` 时返回；取消刚发出、线程还没跑到 `done`，于是返回 `None`，
+> 已找到的 `hits` 全部丢掉。字段注释却写着「保留已找到的命中」。
+>
+> **改动**：`SearchJob::take_finished` 对「已取消但未 done」的任务先 `join`
+> 线程，再构造 `SearchOutcome`；未取消且未完成仍返回 `None`（保持原语义）。
+>
+> **验证**：新增 core 测试
+> `cancelled_partial_results_survive_immediate_take_finished` 与 app 测试
+> `escape_cancel_keeps_partial_hits`（8 MiB 文档、至少 4 处后 Esc，`hits` 非空、
+> `complete=false`）；`cargo test -p projectdocs-shell` **953 passed / 0 failed**。
+
 > ### 修复（本屏命中数算出来却没人显示）—— 状态栏追加「本屏 N 处」
 >
 > `update_search_visible` 每帧算 `visible_hits`，但 `refresh_search_status` 从不读
