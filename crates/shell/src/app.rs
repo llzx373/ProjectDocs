@@ -3182,6 +3182,11 @@ fn apply_setting_live(
             crate::preview::set_panel_width(*n as i32);
             invalidate(hwnd, DirtyRegion::whole());
         }
+        // **P4**：单文档也显示标签槽位。
+        ("tabs.show_single", Value::Bool(on)) => {
+            crate::tabbar::set_show_single(*on);
+            invalidate(hwnd, DirtyRegion::whole());
+        }
         // **P4**：命中保留上限。
         ("search.max_hits", Value::Int(n)) => crate::search_panel::set_max_hits(*n as usize),
         // **P4**：预览跟随正文（单向同步）。
@@ -6923,6 +6928,7 @@ pub fn run_window(
     crate::preview::set_panel_width(prefs.preview_width);
     crate::preview::set_sync_scroll(prefs.preview_sync_scroll);
     crate::search_panel::set_max_hits(prefs.search_max_hits);
+    crate::tabbar::set_show_single(prefs.show_single);
     let run = WindowRun {
         hwnd,
         documents: crate::documents::Documents::single(buffer),
@@ -16023,12 +16029,17 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
         });
         // 标题行里的内容：多文档 → 标签槽位；单文档 → 活动标题单元。
         let (tab_strip, single) = match tabs.as_ref() {
-            Some(strip) if strip.titles.len() >= 2 => {
+            Some(strip) if crate::tabbar::shows_tab_strip(strip.titles.len()) => {
                 let stub: Vec<String> = vec![String::new(); strip.titles.len()];
                 // **FR-8.3.10**：把活动标签传进去，于是「切到被挤掉的标签」时
                 // 标签区会滚动到让它可见（classic 那条路径不滚动）。
-                let layout =
-                    crate::tabbar::layout_in_active(&rects.tabs, &stub, scale, strip.active);
+                let layout = crate::tabbar::layout_in_active_with_single(
+                    &rects.tabs,
+                    &stub,
+                    scale,
+                    strip.active,
+                    strip.titles.len() == 1 && crate::tabbar::show_single(),
+                );
                 (
                     Some(view::TabStrip {
                         layout,
@@ -16538,6 +16549,7 @@ struct RuntimePrefs {
     preview_width: i32,
     preview_sync_scroll: bool,
     search_max_hits: usize,
+    show_single: bool,
 }
 
 impl Default for RuntimePrefs {
@@ -16571,6 +16583,7 @@ impl Default for RuntimePrefs {
             preview_width: crate::preview::PANEL_WIDTH,
             preview_sync_scroll: true,
             search_max_hits: 1_000_000,
+            show_single: false,
         }
     }
 }
@@ -16682,6 +16695,7 @@ fn startup_prefs() -> RuntimePrefs {
         preview_sync_scroll: crate::settings_schema::bool_or(&settings, "preview.sync_scroll", true),
         search_max_hits: crate::settings_schema::int_or(&settings, "search.max_hits", 1_000_000)
             .clamp(100, 1_000_000) as usize,
+        show_single: crate::settings_schema::bool_or(&settings, "tabs.show_single", false),
     }
 }
 
@@ -21598,6 +21612,37 @@ mod tests {
             .unwrap()
             .contains("search.max_hits=999999"));
         assert_eq!(crate::search_panel::max_hits(), 999_999, "下一次搜索就用新上限");
+        drop(gate);
+    }
+
+    #[test]
+    fn settings_edit_tabs_show_single_applies_immediately() {
+        let gate = with_cell_test();
+        struct Guard(bool);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                crate::tabbar::set_show_single(self.0);
+            }
+        }
+        let _guard = Guard(crate::tabbar::show_single());
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "settings-edit-show-single",
+            ".txt",
+            b"aa\n",
+        );
+        let mut run = run_with_one_document(&file);
+        let dir = projectdocs_testutil::TempDir::new("shell/app", "settings-edit-show-single");
+        let path = dir.path().join("settings.txt");
+        let hwnd = open_settings_at(&mut run, path.clone());
+        settings_query(&mut run, hwnd, "tabs.show_single");
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Activate));
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Adjust(1)));
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("tabs.show_single=true"));
+        assert!(crate::tabbar::show_single(), "下一帧就按标签槽位画");
+        assert!(crate::tabbar::shows_tab_strip(1));
         drop(gate);
     }
 

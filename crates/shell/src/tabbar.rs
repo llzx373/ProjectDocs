@@ -402,13 +402,25 @@ pub fn layout_in_active(
     scale: f32,
     active: Option<usize>,
 ) -> TabLayout {
+    layout_in_active_with_single(region, titles, scale, active, false)
+}
+
+/// **P4**：`allow_single = true` 时也允许单文档排出一个槽位（设置
+/// `tabs.show_single`）。其余规则与 [`layout_in_active`] 逐字相同。
+pub fn layout_in_active_with_single(
+    region: &crate::chrome::Rect,
+    titles: &[String],
+    scale: f32,
+    active: Option<usize>,
+    allow_single: bool,
+) -> TabLayout {
     if titles.is_empty() || region.is_empty() {
         return TabLayout::default();
     }
     // FR-8.3.1 / 8.3a.1：单文档**不分配槽位**，标题行由 `draw_single_title_unit`
     // 画成「活动标题单元」。生产路径也按 `titles.len() >= 2` 分支，这里再守一次
     // 是为了让 `layout_in` 自己的契约与需求一致（单测直接调它）。
-    if titles.len() == 1 {
+    if titles.len() == 1 && !allow_single {
         return TabLayout::default();
     }
     let gap = scale_px(TAB_GAP, scale).max(0);
@@ -668,6 +680,30 @@ pub enum CloseButtons {
 
 /// `tabs.close_button` 的可选值（设置值名；顺序 = 设置页 `←→` 的顺序）。
 pub const CLOSE_MODES: &[&str] = &["active", "always", "hover"];
+
+/// **P4**：设置项 `tabs.show_single` 的当前值（启动装一次；改设置立即生效）。
+///
+/// `true` 时单文档也画成「一个标签槽位」，而不是「活动标题单元」—— 两者视觉相近，
+/// 但槽位有悬停 / 关闭格的标签语义（与多文档一致）。
+static SHOW_SINGLE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// 单文档是否也显示标签槽位。
+pub fn show_single() -> bool {
+    SHOW_SINGLE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// 装「单文档也显示标签槽位」开关。
+pub fn set_show_single(on: bool) {
+    SHOW_SINGLE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// **P4**：这一帧要不要按「标签槽位」画（而不是单文档的标题单元）。
+///
+/// 多文档永远是标签栏；单文档看设置。
+pub fn shows_tab_strip(count: usize) -> bool {
+    count >= 2 || (count == 1 && show_single())
+}
 
 /// 设置值名 → 模式（未知 → `Active`）。
 pub fn close_buttons_from_name(name: &str) -> CloseButtons {
@@ -937,6 +973,22 @@ mod tests {
         let two = layout_in_active(&region, &titles(2), 1.0, Some(0));
         assert_eq!(single.left, two.close[0].left);
         assert_eq!(single.right, two.close[0].right);
+    }
+
+    #[test]
+    fn a_single_document_shows_a_strip_only_when_asked() {
+        assert!(super::shows_tab_strip(2), "多文档永远是标签栏");
+        assert!(!super::shows_tab_strip(1), "缺省：单文档用活动标题单元");
+        assert!(!super::shows_tab_strip(0));
+        struct Guard(bool);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                super::set_show_single(self.0);
+            }
+        }
+        let _g = Guard(super::show_single());
+        super::set_show_single(true);
+        assert!(super::shows_tab_strip(1), "打开设置后单文档也走标签槽位");
     }
 
     #[test]

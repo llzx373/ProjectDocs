@@ -328,6 +328,7 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
     let (recent_max, recent_max_source) =
         pref_int(file, "recent.max", crate::recent::MAX_ENTRIES as i32);
     let (close_mode, close_mode_source) = pref_enum(file, "tabs.close_button", "active");
+    let (show_single, show_single_source) = pref_bool(file, "tabs.show_single", false);
     let (sidebar_width, sidebar_width_source) =
         pref_int(file, "sidebar.width", crate::filetree::PANEL_WIDTH);
     let (preview_width, preview_width_source) = pref_int(file, "preview.width", crate::preview::PANEL_WIDTH);
@@ -751,6 +752,16 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
     );
 
     // ── 6. 标签与工作区 ──────────────────────────────────────────────────
+    b.add_raw(
+        "tabs.show_single",
+        Category::Tabs,
+        if show_single { "开" } else { "关" },
+        if show_single { "true" } else { "false" },
+        show_single_source,
+        "false",
+        "单文档时也显示标签槽位（与多文档同一套关闭格 / 悬停语义）；立即生效",
+        false,
+    );
     b.add_raw(
         "tabs.close_button",
         Category::Tabs,
@@ -1603,6 +1614,8 @@ pub fn display_value(key: &str, value: &crate::settings_schema::Value) -> String
         ("tabs.close_button", Value::Enum("always")) => "始终".to_string(),
         ("tabs.close_button", Value::Enum("active")) => "活动 + 悬停".to_string(),
         ("tabs.close_button", Value::Enum("hover")) => "仅悬停".to_string(),
+        ("tabs.show_single", Value::Bool(true)) => "开".to_string(),
+        ("tabs.show_single", Value::Bool(false)) => "关".to_string(),
         ("sidebar.width", Value::Int(n)) => format!("{n} px（文件树）"),
         ("preview.width", Value::Int(n)) => format!("{n} px"),
         ("preview.sync_scroll", Value::Bool(true)) => "开".to_string(),

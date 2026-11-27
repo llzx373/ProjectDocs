@@ -6,6 +6,24 @@
 
 ## [未发布]
 
+> ### 新增（P4：单文档是否显示标签槽位）
+>
+> `tabs.show_single`（默认关）成为可改的第 32 个键，**立即生效**。
+>
+> **改动**：
+> 1. `tabbar` 新增进程级开关与纯判据 `shows_tab_strip(count)`：
+>    多文档永远是标签栏；单文档看设置。
+> 2. `layout_in_active_with_single(..., allow_single)`：`true` 时单文档也排出一个
+>    槽位；`layout_in_active` 保持旧契约（`allow_single = false`），所以单测与
+>    `layout_in` 的「单文档不分配槽位」断言一条都没改。
+> 3. `app` 建 chrome band 的分支改用 `tabbar::shows_tab_strip(len)`，并把
+>    `show_single` 传给布局；打开后单文档走与多文档**同一套**槽位 / 关闭格 / 悬停语义。
+> 4. 新增像素验收：单标签槽位的底色必须是 `tab_active_bg`（不是标题单元）。
+>
+> **验证**：`cargo test -p projectdocs-shell`（1147 passed / 1 ignored）——
+> `shows_tab_strip` 的三种计数、页面（关 → 开）、app 级「落盘且全局立即变」、
+> 单标签槽位像素。
+>
 > ### 新增（P4：单文档搜索的命中保留上限）
 >
 > `search.max_hits`（100–1,000,000，默认 1,000,000）成为可改的第 31 个键，

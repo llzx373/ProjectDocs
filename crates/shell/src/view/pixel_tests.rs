@@ -259,6 +259,43 @@ fn tab_bar_pixels_show_the_bar_active_tab_dirty_mark_and_title_ink() {
 }
 
 #[test]
+fn a_single_tab_strip_paints_an_active_slot_instead_of_the_title_unit() {
+    let theme = Theme::ALL[0];
+    let status = to_wide("ok");
+    let rows = vec![];
+    let region = crate::chrome::Rect {
+        left: 0,
+        top: 0,
+        right: 640,
+        bottom: 30,
+    };
+    let layout = crate::tabbar::layout_in_active_with_single(
+        &region,
+        &["a.txt".to_string()],
+        1.0,
+        Some(0),
+        true,
+    );
+    let strip = TabStrip {
+        layout: layout.clone(),
+        titles: vec![to_wide("a.txt")],
+        active: Some(0),
+        dirty: vec![false],
+        hover: None,
+        drag: None,
+    };
+    let mut frame = blank(&theme, &status, &rows);
+    frame.tabs = Some(&strip);
+    let (canvas, stats) = render(&frame, 640, 240);
+    let slot = layout.slots[0];
+    assert_eq!(stats.tabs_drawn, 1, "单文档打开设置时也要画一个槽位");
+    assert_eq!(
+        canvas.at(slot.left + 2, slot.top + 3),
+        rgb(theme.ui.tab_active_bg),
+        "单标签槽位的底色必须是 tab_active_bg（不是标题单元）"
+    );
+}
+#[test]
 fn close_cells_are_painted_on_every_tab_in_always_mode() {
     let theme = Theme::ALL[0];
     let status = to_wide("ok");
