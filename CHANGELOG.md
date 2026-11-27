@@ -6,6 +6,21 @@
 
 ## [未发布]
 
+> ### 测试（设置项 ⇄ 页面的一致性守卫）
+>
+> 新增 `every_schema_key_is_listed_and_displays_its_default`：遍历
+> `settings_schema::SPECS`，要求**每个键**都在设置页出现、当前值非空、默认值能解析、
+> `display_value` 有分支；并断言「可改行数 == schema 键数」。
+>
+> 这条测试把三类长期风险变成 CI 红灯：新增 Spec 忘了加页面行、忘了加显示文案、
+> 页面出现没有 schema 的野键。当前 42 个 schema 键全部通过。
+>
+> 文档：`SETTINGS-PLAN` 新增 §10「一致性验收」—— 三条守卫测试的职责 + 按应用时机
+> 分组的验收矩阵（立即生效 29 键 / 重启 6 键 / 下次打开 4 键 / 下次保存 1 键），
+> 以及 CLI 导入导出与全部重置的覆盖点。
+>
+> **验证**：`cargo test -p projectdocs-shell`（1187 passed / 1 ignored）。
+>
 > ### 新增（P6 第二步：设置页「全部恢复默认」）
 >
 > `Ctrl+Backspace`（设置页里）成为「全部重置」：删掉设置文件里的**全部已知键**，

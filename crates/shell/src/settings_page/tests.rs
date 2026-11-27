@@ -1287,3 +1287,40 @@ fn ctrl_backspace_means_reset_all() {
     let mut page = fresh_page();
     assert_eq!(page.apply(Action::ResetAll, 10), Outcome::None);
 }
+/// **P6 收尾**：schema 里的**每一个键**都必须在页面上出现，且默认值能显示。
+///
+/// 这条测试是「文档与代码一致」的守卫：新增一个 Spec 却忘了加页面行（或忘了给
+/// `display_value` 加分支）时，它会在 CI 里红，而不是等用户打开页面才发现缺一项。
+#[test]
+fn every_schema_key_is_listed_and_displays_its_default() {
+    let page = fresh_page();
+    let mut missing = Vec::new();
+    for spec in crate::settings_schema::SPECS {
+        let Some(item) = page.items().iter().find(|i| i.key == spec.key) else {
+            missing.push(spec.key);
+            continue;
+        };
+        assert!(
+            !item.value.is_empty(),
+            "{} 的当前值是空的（页面说谎）",
+            spec.key
+        );
+        let value = crate::settings_schema::parse(spec, spec.default)
+            .unwrap_or_else(|e| panic!("{} 的默认值解析不了：{e:?}", spec.key));
+        let shown = crate::settings_page::display_value(spec.key, &value);
+        assert!(
+            !shown.is_empty(),
+            "{} 没有可显示的文案（display_value 缺分支）",
+            spec.key
+        );
+    }
+    assert!(missing.is_empty(), "页面缺这些键：{missing:?}");
+    // 可改的行数必须等于 schema 的键数：多出来的可改行 = 没有 schema 的野键，
+    // 少掉的 = 有 schema 却不让改（页面与写通道不一致）。
+    let editable = page.items().iter().filter(|i| i.editable()).count();
+    assert_eq!(
+        editable,
+        crate::settings_schema::SPECS.len(),
+        "可改行数与 schema 键数不一致"
+    );
+}

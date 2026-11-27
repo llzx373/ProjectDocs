@@ -273,3 +273,26 @@
 - 云同步；
 - 每语言独立设置（可作为 P6 之后）；
 - 设置搜索的模糊匹配（先用子串）。
+
+## 10. 一致性验收（代码 ⇄ 文档）
+
+P1–P4 与 P5/P6 的主要步骤落地后，**每一个 schema 键**都被下面两条守卫测试覆盖，
+不再依赖「记得加页面行 / 记得加文案」：
+
+| 守卫 | 位置 | 挡住什么 |
+|---|---|---|
+| `every_schema_key_is_listed_and_displays_its_default` | `settings_page::tests` | 新增 Spec 却忘了加页面行；`display_value` 缺分支；默认值解析不了；可改行数与 schema 键数不一致 |
+| `only_schema_backed_items_are_editable` | 同上 | 页面出现没有 schema 的「可改」行（写通道会拒） |
+| `apply_labels_are_stable` | `settings_schema::tests` | 应用时机标签与 `Apply` 不一致 |
+
+验收矩阵（按应用时机分组；每组的代表测试见「验证」列）：
+
+| 时机 | 键 | 验证 |
+|---|---|---|
+| 立即生效 | `theme` / `wrap` / `mouse_wheel_lines` / `caret_blink_ms` / `show_line_numbers` / `scrollbar.width` / `backup_on_exit` / `backup_keep_days` / `trim_trailing_whitespace_on_save` / `ensure_final_newline` / `auto_save` / `auto_save_ms` / `recent.max` / `tree.refresh_on_activate` / `search.default_*` / `tabs.close_button` / `sidebar.width` / `preview.width` / `preview.sync_scroll` / `search.max_hits` / `tabs.show_single` / `tabs.max_visible` / `tree.respect_gitignore` / `outline.max_bytes` / `sidebar.show_hidden` / `window.remember_geometry` / `search.context_lines` / `search.project_max_files` / `search.project_max_bytes` | 每个键一条「页面改值 → 全局立即变 → 落盘」的 app 级测试（`settings_edit_*_applies_immediately`） |
+| 重启生效 | `show_status_bar` / `font.size` / `font.line_height` / `font.family` / `restore_session` / `keymap.custom` | 页面标「需重启」+ `startup_prefs` 测试 |
+| 下次打开 | `indent.style` / `indent.width` / `save_encoding_target` / `save_eol_target` | `save_format::defaults_from_settings` 测试 |
+| 下次保存 | `convert_limit_mb` | `resolve_convert_limit*` 测试 |
+
+CLI（不经过页面）：`--export-settings` / `--import-settings` 由 `settings::cli` 的
+4 条测试覆盖；全部重置（`Ctrl+Backspace`）由 `reset_all_deletes_known_*` 覆盖。
