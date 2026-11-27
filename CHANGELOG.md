@@ -6,6 +6,18 @@
 
 ## [未发布]
 
+> ### 修复（快速打开候选数慢一次；第二次 Ctrl+P 丢输入）
+>
+> `Overlay::prune` 在拼完标题之后才调用，标题里的「N 个候选」永远是**上一次**
+> 查询的数字；第二次 `Ctrl+P` 先关再重开，已输入查询串被清空并重扫。
+>
+> **改动**：
+> 1. `prune(q.rows.len())` 移到 `title()` 之前 —— 本次候选数进本次标题。
+> 2. `open_quick_open` 在浮层已开着时直接返回（no-op），不丢查询、不重扫。
+>
+> **验证**：新增 `second_ctrl_p_keeps_quick_query`（输入 `a` 后再按 Ctrl+P，
+> 查询仍是 `a`）；`cargo test -p projectdocs-shell` **989 passed / 0 failed**。
+
 > ### 修复（非 Markdown 文档能打开空大纲/空预览）
 >
 > 菜单里「大纲/预览」在非 Markdown 上是禁用态，但 `Ctrl+Shift+O` / `Ctrl+Shift+V`

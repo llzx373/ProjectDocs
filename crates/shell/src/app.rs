@@ -2627,9 +2627,10 @@ fn palette_confirm(hwnd: HWND, run: &mut WindowRun) {
 }
 
 fn open_quick_open(hwnd: HWND, run: &mut WindowRun) {
-    // 已经开着：关掉再重开（保留清单？不 —— 见下）。
+    // **E20**：第二次 `Ctrl+P` **不重开会话** —— 那会丢掉已输入的查询串并重扫
+    // 整个工作区。浮层已经开着时它是一个 no-op。
     if run.quick.is_some() {
-        close_quick_open(hwnd, run);
+        return;
     }
     let root = quick_root_for(run);
     // **批次 2.4（FR-6.3）**：顺带读一次这个工作区的最近文件。
@@ -4653,6 +4654,9 @@ fn refresh_quick(hwnd: HWND, run: &mut WindowRun) {
         // 原子读 —— 而那把 `Arc` 在会话建立时就存进了 `QuickState::progress`
         // （见那个字段的文档：这里已经持着 `catalog` 那把锁在画候选，所以省下的
         // 只是**这一行**的等待，但那是每帧都发生的一行）。
+        // **E20**：先按**这一次**的候选数夹紧 overlay，再拼标题 —— 否则标题里的
+        // 候选数总是上一次查询留下的旧值（「慢一次查询」）。
+        q.overlay.prune(q.rows.len());
         let title = if q.scanning && !catalog.is_complete() {
             format!(
                 "{}（{}）",
@@ -4675,9 +4679,7 @@ fn refresh_quick(hwnd: HWND, run: &mut WindowRun) {
         } else {
             q.overlay.title()
         };
-        drop(catalog);        // `prune` 要在**解锁之后**调：它只动 `overlay`/`rows` 的长度关系，
-        // 与清单无关，而握着锁调它只会让后台线程多等一会儿。
-        q.overlay.prune(q.rows.len());
+        drop(catalog);
         let layout = quick_layout_for(hwnd, q);
         let panel = view::QuickPanel {
             layout,
@@ -16415,6 +16417,32 @@ mod tests {
                 "保存后标签脏点必须清掉"
             );
         });
+        drop(gate);
+    }
+
+    #[test]
+    fn second_ctrl_p_keeps_quick_query() {
+        // **E20**：第二次 Ctrl+P 不重开会话、不丢已输入查询。
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "second-ctrl-p",
+            ".txt",
+            b"aa\n",
+        );
+        let mut run = run_with_one_document(&file);
+        let hwnd = HWND(std::ptr::null_mut());
+        open_quick_open(hwnd, &mut run);
+        assert!(run.quick.is_some());
+        quick_char(hwnd, &mut run, 'a');
+        assert_eq!(run.quick.as_ref().unwrap().overlay.query(), "a");
+        open_quick_open(hwnd, &mut run);
+        assert_eq!(
+            run.quick.as_ref().unwrap().overlay.query(),
+            "a",
+            "第二次 Ctrl+P 不许丢掉查询串"
+        );
+        close_quick_open(hwnd, &mut run);
         drop(gate);
     }
 
