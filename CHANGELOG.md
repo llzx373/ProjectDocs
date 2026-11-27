@@ -6,6 +6,21 @@
 
 ## [未发布]
 
+> ### 新增（F3 重复上次搜索、Ctrl+F 预填选区）
+>
+> 关闭搜索条后查询与选项全部丢掉：F3 没有绑定；再按 Ctrl+F 是空条，有选区也
+> 不会预填。
+>
+> **改动**：
+> 1. `WindowRun::last_search` 在 `close_search` 时保存 `Panel`（查询 + 选项）。
+> 2. 新建会话时：有单行选区 → 用选区文本预填；否则沿用 `last_search`。
+> 3. `F3` → `ScrollOp::RepeatSearch`：搜索条开着时等同「下一处」；关着时用上次
+>    查询重开并跳一处；没有上次查询则状态栏提示。
+>
+> **验证**：新增 `ctrl_f_prefills_selection_and_f3_reopens_last_query`
+> （选区 `alpha` → Ctrl+F 预填 → 关闭 → F3 重开仍是 `alpha`）；
+> `cargo test -p projectdocs-shell` **960 passed / 0 failed**。
+
 > ### 新增（smart Home）
 >
 > `Home` 原来一律到第 0 列。缩进后的代码按 Home 会先跳到行首空白，再按一次才到

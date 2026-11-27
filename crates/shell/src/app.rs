@@ -1528,6 +1528,8 @@ pub struct WindowRun {
     /// `active()` 的文档）。把它搬进 `Buffer` 会让 1.1 顺带定义「每个标签一个独立
     /// 搜索会话」这个产品决定，而那不是本批次的范围。留在这里，1.2 改一行即可。
     pub search: Option<SearchState>,
+    /// **D09**：上一次搜索条的纯逻辑状态（`Esc` / 关闭时留一份，供 F3 重用）。
+    pub last_search: Option<crate::search_panel::Panel>,
     /// **批次 2.2（PLAN §4 / FR-6.2）**：快速打开（`None` = 浮层关着）。
     ///
     /// # 它**只在 `Ctrl+P` 之后才存在** —— 本批次对铁律 2 的执行点
@@ -5975,6 +5977,7 @@ pub fn run_window(
         block_anchor: None,
         backup_found: None,
         search: None,
+        last_search: None,
         // **批次 2.2**：启动时**没有**快速打开（连一份空清单都没建）——
         // 与 2.1 的 `tree: None` 同一条形状：一个 `None` 值，零次 IO。
         quick: None,
@@ -8267,6 +8270,8 @@ pub enum ScrollOp {
         /// `true` = 替换条（`Ctrl+H`）。
         replace: bool,
     },
+    /// **D09**：`F3` —— 搜索条开着 = 下一处；关着 = 用上一次查询重开。
+    RepeatSearch,
     /// **P7**：搜索条收一个字符（**绝不**进文档）。
     ///
     /// 与 `ScrollOp::Char`（`Ctrl+G` 输入条）分开：那一个由 `run_op` 交给
@@ -9099,6 +9104,10 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
         if vk == K::VK_BACK.0 && !ctrl {
             return vec![ScrollOp::SearchBackspace];
         }
+        // **D09**：搜索条开着时 F3 = 下一处（与 Enter 同义）。
+        if vk == K::VK_F3.0 && !ctrl {
+            return vec![ScrollOp::Search(crate::search_panel::Action::Next)];
+        }
         if vk == K::VK_TAB.0 {
             // `Tab` 在替换条里切字段；在查找条里什么都不做（但**仍然吞掉**）。
             return if crate::search_panel::tab_switches_field(replace) {
@@ -9146,8 +9155,12 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
         };
     }
 
+    // **D09**：`F3` —— 搜索条开着时由上面的 search 分支转成「下一处」；
+    // 关着时重开上一次查询。
+    if vk == K::VK_F3.0 && !ctrl && !shift && !alt {
+        return vec![ScrollOp::RepeatSearch];
+    }
     // **批次 0.4（FR-4.4）**：`F6` 循环下一套主题。
-    //
     // # 为什么排在 `Ctrl` 组**之前**
     //
     // 它是一级快捷键（不带修饰键），而下面的 `Ctrl` 组是按 `ctrl` 分支进去的；
@@ -9865,6 +9878,7 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
         }
         // ── P7：搜索 / 替换 ─────────────────────────────────────────────
         ScrollOp::OpenSearch { replace } => open_search(hwnd, run, replace),
+        ScrollOp::RepeatSearch => repeat_search(hwnd, run),
         ScrollOp::SearchChar(c) => search_char(hwnd, run, c),
         ScrollOp::SearchBackspace => search_backspace(hwnd, run),
         ScrollOp::Search(a) => search_action(hwnd, run, a),
@@ -14962,6 +14976,7 @@ mod tests {
             block_anchor: None,
             backup_found: None,
             search: None,
+            last_search: None,
             // **批次 2.2**：测试里也不建快速打开 —— 与启动路径同一个初值。
             quick: None,
             // **批次 3.2**：测试里也不建结果列表 —— 与启动路径同一个初值。
@@ -16861,6 +16876,51 @@ mod tests {
         apply_click(HWND(std::ptr::null_mut()), &mut run, 0, bar_y, 1, false, false, false);
         let after = run.documents.active().and_then(|b| b.editing.as_ref()).map(|e| e.editor.offset()).unwrap();
         assert_eq!(before, after, "点搜索条不能移动正文光标");
+        drop(gate);
+    }
+
+    #[test]
+    fn ctrl_f_prefills_selection_and_f3_reopens_last_query() {
+        // **D09**：Ctrl+F 有选区时预填选区；关闭后 F3 重开上一次查询。
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "search-prefill",
+            ".txt",
+            b"alpha beta\n",
+        );
+        let mut run = run_with_one_document(&file);
+        if let Some(ed) = run
+            .documents
+            .active_mut()
+            .and_then(|b| b.editing.as_mut())
+        {
+            ed.editor.caret = crate::caret::Caret {
+                anchor: 0,
+                head: 5,
+                goal: None,
+            };
+        }
+        let hwnd = HWND(std::ptr::null_mut());
+        open_search(hwnd, &mut run, false);
+        assert_eq!(
+            run.search.as_ref().unwrap().panel.find_bytes(),
+            b"alpha",
+            "Ctrl+F 必须预填选中的词"
+        );
+        close_search(hwnd, &mut run);
+        assert_eq!(
+            run.last_search.as_ref().unwrap().find_bytes(),
+            b"alpha",
+            "关闭时留下上一次查询"
+        );
+        run_op(hwnd, &mut run, ScrollOp::RepeatSearch);
+        assert!(run.search.is_some(), "F3 必须重开搜索条");
+        assert_eq!(
+            run.search.as_ref().unwrap().panel.find_bytes(),
+            b"alpha",
+            "F3 重用上一次查询"
+        );
         drop(gate);
     }
 
@@ -19803,12 +19863,39 @@ fn open_search(hwnd: HWND, run: &mut WindowRun, replace: bool) {
             },
             None => crate::search_panel::range::Snapshot::new(None, 0),
         };
-        run.search = Some(SearchState::new(replace, snapshot));
+        let mut st = SearchState::new(replace, snapshot);
+        // **D09**：有选区时用选区预填 Ctrl+F；否则沿用上一次查询（若有）。
+        if let Some(seed) = selected_text_one_line(run) {
+            for ch in seed.chars() {
+                st.panel.push(ch);
+            }
+        } else if let Some(last) = run.last_search.clone() {
+            st.panel = last;
+            if replace {
+                st.panel.upgrade_to_replace();
+            }
+        }
+        run.search = Some(st);
     }
     note_search(run, true);
     invalidate(hwnd, DirtyRegion::body_and_status());
     // 一开条就起第 3 层（模式为空时它会立刻报「请输入」，不起线程）。
     restart_search(hwnd, run);
+}
+
+/// **D09**：`F3` —— 搜索条开着就跳下一处；关着就用上一次查询重开并跳一处。
+fn repeat_search(hwnd: HWND, run: &mut WindowRun) {
+    if run.search.is_some() {
+        search_action(hwnd, run, crate::search_panel::Action::Next);
+        return;
+    }
+    if run.last_search.is_none() {
+        set_save_status(Some("没有上一次搜索".into()));
+        invalidate(hwnd, DirtyRegion::status_only());
+        return;
+    }
+    open_search(hwnd, run, false);
+    goto_hit(hwnd, run, true);
 }
 
 /// 打开 / 关闭搜索条（**唯一的写入点**：`WindowRun::search` 与 `AppState`
@@ -19841,6 +19928,8 @@ fn note_search(run: &mut WindowRun, open: bool) {
 /// 意图可读，也让将来改成「不 join」时不必改调用点。
 fn close_search(hwnd: HWND, run: &mut WindowRun) {
     if let Some(mut st) = run.search.take() {
+        // **D09**：留下查询与选项，供 F3 / 下一次 Ctrl+F 重用。
+        run.last_search = Some(st.panel.clone());
         if let Some(job) = st.job.take() {
             job.cancel();
         }
