@@ -6,6 +6,16 @@
 
 ## [未发布]
 
+> ### 新增（Win11 贴靠布局）
+>
+> 自绘标题栏的最大化按钮一直返回 `HTCLIENT`，Win11 不会在悬停时弹出贴靠布局。
+>
+> **改动**：`nchittest` 命中 `Hit::WindowButton(1)` 时返回 `HTMAXBUTTON`；
+> 其余窗口控件仍是 `HTCLIENT`（点击路径不变）。纯函数 `is_max_button_hit` 可单测。
+>
+> **验证**：新增 `max_button_hit_is_htmaxbutton`；
+> `cargo test -p projectdocs-shell` **982 passed / 0 failed**。
+
 > ### 新增（拖文件进窗口打开）
 >
 > 窗口没有登记 `DragAcceptFiles`，用户把文件从资源管理器拖进来没有任何反应。

@@ -15232,6 +15232,11 @@ fn refresh_maximized(hwnd: HWND) -> bool {
 ///
 /// `WM_NCHITTEST` 在鼠标每移动一个像素时就可能来一条。`IsZoomed` 是一次系统调用，
 /// 而「现在是不是最大化」在两次 `WM_SIZE` 之间不会变 —— 缓存由 `paint` / `WM_SIZE` 刷新。
+/// **E11**：命中最大化按钮吗（Win11 贴靠布局要求 `HTMAXBUTTON`）。
+fn is_max_button_hit(hit: crate::chrome::Hit) -> bool {
+    matches!(hit, crate::chrome::Hit::WindowButton(1))
+}
+
 fn nchittest(hwnd: HWND, lparam: LPARAM) -> LRESULT {
     use windows::Win32::UI::WindowsAndMessaging::{
         HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP,
@@ -15316,6 +15321,12 @@ fn nchittest(hwnd: HWND, lparam: LPARAM) -> LRESULT {
     if crate::chrome::drags_window(hit, on_tab) {
         // **标题行空白 → 拖动窗口**（这一条是 Aero Snap 与双击最大化的来源）。
         return LRESULT(HTCAPTION as isize);
+    }
+    // **E11**：最大化按钮返回 `HTMAXBUTTON`，Win11 才会在悬停时弹出贴靠布局。
+    if is_max_button_hit(hit) {
+        return LRESULT(
+            windows::Win32::UI::WindowsAndMessaging::HTMAXBUTTON as isize,
+        );
     }
     match hit {
         // 其余 chrome 元素（窗口控件 / 标签 / 溢出钮 / 菜单 / 工具栏 / 路径条）
@@ -16761,6 +16772,15 @@ mod tests {
         assert_eq!(run.documents.len(), 2);
         assert_eq!(run.documents.active().unwrap().path(), b.path());
         drop(gate);
+    }
+
+    #[test]
+    fn max_button_hit_is_htmaxbutton() {
+        // **E11**：最大化按钮必须识别成 HTMAXBUTTON，其余窗口控件不是。
+        assert!(is_max_button_hit(crate::chrome::Hit::WindowButton(1)));
+        assert!(!is_max_button_hit(crate::chrome::Hit::WindowButton(0)));
+        assert!(!is_max_button_hit(crate::chrome::Hit::WindowButton(2)));
+        assert!(!is_max_button_hit(crate::chrome::Hit::Menu));
     }
 
     #[test]
