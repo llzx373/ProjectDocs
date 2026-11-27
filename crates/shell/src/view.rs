@@ -95,14 +95,14 @@ use projectdocs_text::RenderedRow;
 
 // ── 度量 ───────────────────────────────────────────────────────────────
 /// 正文字体名（等宽首选）。
-const BODY_FACE: &str = "Consolas";
+pub(crate) const BODY_FACE: &str = "Consolas";
 /// 状态栏字体名（必须自己覆盖中文）。
 const STATUS_FACE: &str = "Microsoft YaHei UI";
 /// 正文行高（逻辑像素，96 DPI）。
 pub const LINE_HEIGHT: i32 = 20;
 /// 正文字号：**负值**表示「字面高度」而非「单元格高度」。正值会被 GDI 解释成单元格总高
 /// （含行距），它会挑一个更小的字号来凑 —— 请求 15 px 画出 ~13 px 的字。
-const BODY_FONT_HEIGHT: i32 = -15;
+pub(crate) const BODY_FONT_HEIGHT: i32 = -15;
 /// 行号字号（略小，视觉上不喧宾夺主）。
 const GUTTER_FONT_HEIGHT: i32 = -13;
 /// 状态栏高度（R2 实测：34 px 才装得下汉字，见 R2 的 `STATUS_BAR_HEIGHT` 注释）。

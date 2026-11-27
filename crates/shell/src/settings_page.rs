@@ -1,0 +1,1240 @@
+//! **设置页面 P1（只读）**：设置快照 + 分类 / 搜索 / 滚动 / 布局 —— 纯逻辑，零 Win32 类型。
+//!
+//! # P1 做什么、不做什么
+//!
+//! [RESEARCH/SETTINGS-PLAN.MD] 把设置页拆成六个阶段；P1 是**只读页**：
+//! 打开时把「当前真正生效的值」连同**来源**收集成一份快照，按分类列出、可搜索、
+//! 可滚动，**一个字节都不写盘**。写入（`settings.txt` 回写 / 即时生效 / 原子替换）
+//! 从 P2 才开始。
+//!
+//! 这一层刻意不知道窗口、GDI、DPI 之外的任何东西：
+//!
+//! | 职责 | 入口 |
+//! |---|---|
+//! | 收集「值 + 来源」 | [`collect`]（输入 [`Env`] / 设置文件文本 / [`Live`]） |
+//! | 查询过滤 / 分类 / 选中 / 滚动 | [`Page`] |
+//! | 虚拟键 → 动作 | [`key_action`] |
+//! | 页面几何与命中 | [`layout_in`] / [`Layout::row_at`] / [`layout::Layout::category_at`] |
+//!
+//! # 为什么「来源」是类型而不是字符串
+//!
+//! 设置页的价值有一半在「这一项现在到底谁说了算」：`convert_limit_mb` 可能是
+//! 环境变量、可能是设置文件、也可能只是默认值；用户改了设置文件却没生效时，
+//! 他要看见的第一个东西就是这行字。来源用 [`Source`] 枚举表示，于是
+//! 「环境变量压过设置文件」这条优先级可以被单测**比较**，而不是被肉眼比对。
+//!
+//! # 为什么快照在**打开时**拍
+//!
+//! 因为 P1 只读：打开页面之后的改动都不该被它看见（那会让「我明明没改」变成
+//! 一次假象）。同时这也避开了启动预算：设置文件在**用户按 `Ctrl+,` 之后**才读，
+//! 首帧与 T3 打点之前一次 IO 都没有（[SETTINGS-PLAN §1] 的「不破坏启动预算」）。
+//!
+//! # 如实标注「未接线」
+//!
+//! 计划里列了七十多项设置，代码里真正可调的只有一小撮。本模块把**没有接线的
+//! 项**也列出来，但来源标成 [`Source::NotImplemented`]：一个只显示已实现项的
+//! 设置页会让用户以为「没这一项」，而一个把默认值说成「可改」的页面更糟。
+//! 这一条由 `every_planned_item_is_honestly_marked` 钉住。
+//!
+//! [RESEARCH/SETTINGS-PLAN.MD]: ../../research/SETTINGS-PLAN.md
+//! [SETTINGS-PLAN §1]: ../../research/SETTINGS-PLAN.md
+
+// P1 只落模型与布局，UI 接线前没有生产读点（与 `settings.rs` 同一个理由）。
+#![allow(dead_code)]
+
+use crate::settings::Origin;
+
+/// 页面内边距（96 DPI 下的逻辑像素，绘制/布局都过 [`crate::view::scale_px`]）。
+pub const PAD: i32 = 8;
+
+/// 左侧分类列的宽度（96 DPI）。
+///
+/// 与设置计划的「左侧 220 px」一致；窄窗口下由 [`layout_in`] 压到面板宽度的一半，
+/// 否则分类列会把右侧表单挤成一条缝。
+pub const CATEGORY_WIDTH: i32 = 220;
+
+/// 页面分类（顺序即左侧列表的顺序，也是 [`Category::ALL`] 的下标）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Category {
+    /// 外观：主题 / 字体 / 行号 / 状态栏。
+    Appearance,
+    /// 编辑器：缩进 / 换行 / 滚轮 / 多光标。
+    Editor,
+    /// 文件与编码：默认编码 / EOL / 转码上限 / 大文件档位。
+    Files,
+    /// 保存与备份：自动保存 / 备份保留 / 原子替换。
+    Saving,
+    /// 搜索：默认选项 / 命中与扫描上限。
+    Search,
+    /// 标签与工作区：最近文件 / 窗口几何 / 会话恢复。
+    Tabs,
+    /// 文件树 / 大纲 / 预览：侧栏宽度 / 解析上限 / 同步滚动。
+    Panels,
+    /// 键位：预设（P1 只读）。
+    Keys,
+    /// 高级 / 性能：索引线程 / 启动诊断 / 预留项。
+    Advanced,
+}
+
+impl Category {
+    /// 全部分类（下标 = [`Category::index`]）。
+    pub const ALL: [Category; 9] = [
+        Category::Appearance,
+        Category::Editor,
+        Category::Files,
+        Category::Saving,
+        Category::Search,
+        Category::Tabs,
+        Category::Panels,
+        Category::Keys,
+        Category::Advanced,
+    ];
+
+    /// 分类个数。
+    pub const COUNT: usize = Self::ALL.len();
+
+    /// 左侧列表里的名字（也是搜索时匹配的关键字之一）。
+    pub fn name(self) -> &'static str {
+        match self {
+            Category::Appearance => "外观",
+            Category::Editor => "编辑器",
+            Category::Files => "文件与编码",
+            Category::Saving => "保存与备份",
+            Category::Search => "搜索",
+            Category::Tabs => "标签与工作区",
+            Category::Panels => "文件树 / 大纲 / 预览",
+            Category::Keys => "键位",
+            Category::Advanced => "高级 / 性能",
+        }
+    }
+
+    /// 在 [`Category::ALL`] 里的下标（0 基）。
+    pub fn index(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|c| *c == self)
+            .expect("Category::ALL 必须列出全部分类")
+    }
+}
+
+/// 一个设置值的来源。
+///
+/// `Env` / `File` / `Default` 与 [`Origin`] 一一对应（前三个就是文件模型的三种
+/// 来源）；后三个是**设置页自己的**分类：运行期状态、代码常量、以及「计划里有、
+/// 代码里没有」的未接线项。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    /// 环境变量（`PDC_*`）。
+    Env,
+    /// `%LOCALAPPDATA%\ProjectDocs\settings.txt`。
+    File,
+    /// 代码里的默认值。
+    Default,
+    /// 当前会话的运行期状态（例如 `Alt+Z` 改过的软换行），**不持久化**。
+    Runtime,
+    /// 代码里写死的常量 —— 有真实值、但用户改不了。
+    Builtin,
+    /// 计划里有这一项，代码里没有接线（显示默认值并如实标注）。
+    NotImplemented,
+}
+
+impl Source {
+    /// 设置页上显示的短标签。
+    pub fn label(self) -> &'static str {
+        match self {
+            Source::Env => "环境变量",
+            Source::File => "设置文件",
+            Source::Default => "默认值",
+            Source::Runtime => "当前会话",
+            Source::Builtin => "内置常量",
+            Source::NotImplemented => "未接线",
+        }
+    }
+
+    /// 文件模型的来源 → 页面来源。
+    pub fn from_origin(origin: Origin) -> Self {
+        match origin {
+            Origin::Env => Source::Env,
+            Origin::File => Source::File,
+            Origin::Default => Source::Default,
+        }
+    }
+}
+
+/// 一条设置项（**打开页面那一刻的快照**）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Item {
+    /// 键名（英文，与设置文件里的键同一套拼写）。
+    pub key: &'static str,
+    /// 所属分类。
+    pub category: Category,
+    /// 当前值（已格式化，含单位）。
+    pub value: String,
+    /// 这个值由谁提供。
+    pub source: Source,
+    /// 默认值（设置页的「默认」一列）。
+    pub default: &'static str,
+    /// 一句话说明它影响什么。
+    pub note: &'static str,
+    /// 改完要不要重启才生效。
+    pub restart: bool,
+}
+
+/// 打开页面时抓的环境变量快照（**只为可测试**：`collect` 不读全局环境）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Env {
+    values: std::collections::BTreeMap<String, String>,
+}
+
+/// 设置页关心的全部环境变量（其余 `PDC_*` 是诊断开关，不进设置页）。
+pub const ENV_KEYS: [&str; 5] = [
+    "PDC_CONVERT_LIMIT_MB",
+    "PDC_THEME",
+    "PDC_CHROME",
+    "PDC_USE_SPACES",
+    "PDC_TAB_WIDTH",
+];
+
+impl Env {
+    /// 从当前进程环境读一份快照（打开设置页时调一次）。
+    pub fn capture() -> Self {
+        let mut values = std::collections::BTreeMap::new();
+        for key in ENV_KEYS {
+            if let Some(v) = std::env::var(key).ok().filter(|v| !v.is_empty()) {
+                values.insert(key.to_string(), v);
+            }
+        }
+        Self { values }
+    }
+
+    /// 测试用：从一组键值对造一份快照。
+    pub fn from_pairs(pairs: &[(&str, &str)]) -> Self {
+        let mut values = std::collections::BTreeMap::new();
+        for (k, v) in pairs {
+            values.insert((*k).to_string(), (*v).to_string());
+        }
+        Self { values }
+    }
+
+    /// 取一个环境变量。
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.values.get(key).map(String::as_str)
+    }
+}
+
+/// 打开页面那一刻的**运行期**状态（来自 `AppState` / `WindowRun`，不是环境变量）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Live {
+    /// 屏幕上的主题（可能已被 `F6` 改过）。
+    pub theme: crate::theme::ThemeName,
+    /// 当前 chrome 形态。
+    pub chrome: crate::chrome_mode::ChromeMode,
+    /// 缩进偏好（`PDC_USE_SPACES` / `PDC_TAB_WIDTH` 的解析结果）。
+    pub indent: crate::indent::Prefs,
+    /// 软换行偏好。
+    pub wrap: crate::app::WrapPref,
+}
+
+impl Live {
+    /// 用当前进程的真实状态造一份（`app::open_settings` 的入口）。
+    pub fn capture(theme: crate::theme::ThemeName, chrome: crate::chrome_mode::ChromeMode) -> Self {
+        Self {
+            theme,
+            chrome,
+            indent: crate::indent::Prefs::from_env(),
+            wrap: crate::app::wrap_pref(),
+        }
+    }
+}
+
+/// 把「环境变量 + 设置文件 + 运行期状态」收集成一张设置项表（顺序 = 分类顺序）。
+///
+/// `file` 是设置文件的**原文**（`None` = 读不到 / 不存在）。这里不读盘 ——
+/// 读盘只有 [`crate::app::open_settings`] 一处，于是「打开页面之前零 IO」
+/// 是一条看得见的形状。
+pub fn collect(env: &Env, file: Option<&str>, live: &Live) -> Vec<Item> {
+    let mut b = Builder::default();
+
+    // ── 1. 外观 ──────────────────────────────────────────────────────────
+    // 主题：环境变量给的**启动值**与屏幕上的**当前值**可能是两个（`F6` 改过）。
+    // 三个来源的判据写在一处：
+    //   ① 环境变量认得出、且与屏幕一致 → 环境变量；
+    //   ② 屏幕就是内置默认（dark） → 默认值；
+    //   ③ 其余（`F6` 改过） → 当前会话（不写盘）。
+    let env_theme = env.get("PDC_THEME").and_then(crate::theme::ThemeName::parse);
+    let theme_source = if env_theme == Some(live.theme) {
+        Source::Env
+    } else if live.theme == crate::theme::ThemeName::DEFAULT {
+        Source::Default
+    } else {
+        Source::Runtime
+    };
+    b.add(
+        "theme",
+        Category::Appearance,
+        live.theme.ascii(),
+        theme_source,
+        "dark",
+        "启动主题；F6 循环切换 5 套，但不写盘",
+        true,
+    );
+    b.builtin(
+        "font.family",
+        Category::Appearance,
+        crate::view::BODY_FACE,
+        "Consolas",
+        "正文字体族；非等宽字体没有校验，排版按等宽假设",
+    );
+    b.builtin(
+        "font.size",
+        Category::Appearance,
+        format!("{} px", -crate::view::BODY_FONT_HEIGHT),
+        "15 px",
+        "正文字号（像素高度；随 DPI 缩放）",
+    );
+    b.builtin(
+        "font.line_height",
+        Category::Appearance,
+        format!("{} px", crate::view::LINE_HEIGHT),
+        "20 px",
+        "正文行高；与字号独立，改了会影响一屏行数",
+    );
+    b.builtin(
+        "ui_scale",
+        Category::Appearance,
+        "自动（跟随 DPI）",
+        "自动",
+        "界面缩放；进程是 per-monitor-v2，切换显示器会跟着变",
+    );
+    b.planned(
+        "show_status_bar",
+        Category::Appearance,
+        "始终显示（未接线）",
+        "true",
+        "状态栏开关；当前没有关闭入口",
+    );
+    b.planned(
+        "show_line_numbers",
+        Category::Appearance,
+        "始终显示（未接线）",
+        "true",
+        "行号槽开关；当前没有关闭入口",
+    );
+    b.builtin(
+        "caret_blink_ms",
+        Category::Appearance,
+        format!("{} ms", crate::app::CARET_BLINK_MS),
+        "530 ms",
+        "光标闪烁周期（半个周期；只让光标格失效）",
+    );
+    b.builtin(
+        "scrollbar.width",
+        Category::Appearance,
+        format!("{} px", crate::scrollbar::WIDTH),
+        "14 px",
+        "自绘垂直滚动条宽度；水平条另算",
+    );
+
+    // ── 2. 编辑器 ────────────────────────────────────────────────────────
+    let indent_style = match live.indent.use_spaces {
+        Some(true) => "空格",
+        Some(false) => "Tab",
+        None => "按语言",
+    };
+    let indent_style_source = if env
+        .get("PDC_USE_SPACES")
+        .and_then(crate::indent::parse_bool)
+        .is_some()
+    {
+        Source::Env
+    } else {
+        Source::Default
+    };
+    b.add(
+        "indent.style",
+        Category::Editor,
+        indent_style,
+        indent_style_source,
+        "按语言",
+        "Tab 键插入什么；按语言判定，环境变量可强制",
+        false,
+    );
+    let indent_width = live.indent.width.unwrap_or(crate::indent::DEFAULT_WIDTH);
+    let indent_width_source = if live.indent.width.is_some() {
+        Source::Env
+    } else {
+        Source::Default
+    };
+    b.add(
+        "indent.width",
+        Category::Editor,
+        format!("{indent_width} 空格"),
+        indent_width_source,
+        "4 空格",
+        "一级缩进的空格数；**显示**制表位仍按项目常量算（见 tab_width）",
+        false,
+    );
+    b.builtin(
+        "tab_width",
+        Category::Editor,
+        format!("{} 列", projectdocs_text::TAB_WIDTH),
+        "4 列",
+        "正文里一个制表位显示成几列（显示宽度，不是插入宽度）",
+    );
+    let wrap_text = match live.wrap {
+        crate::app::WrapPref::Off => "关".to_string(),
+        crate::app::WrapPref::Auto => "开（跟随窗口）".to_string(),
+        crate::app::WrapPref::Fixed(n) => format!("开（固定 {n} 列）"),
+    };
+    b.add(
+        "wrap",
+        Category::Editor,
+        wrap_text,
+        Source::Runtime,
+        "关",
+        "软换行；Alt+Z 切换当前文档，偏好只在本会话有效",
+        false,
+    );
+    b.builtin(
+        "mouse_wheel_lines",
+        Category::Editor,
+        format!("{} 行", crate::app::WHEEL_LINES),
+        "3 行",
+        "滚轮一格的正文行数（高精度滚轮按分数累积）",
+    );
+    b.builtin(
+        "multi_cursor_limit",
+        Category::Editor,
+        format!("{}", crate::editor::MAX_CURSORS),
+        "10000",
+        "多光标上限；撞上界时新加的光标被拒绝",
+    );
+    b.planned(
+        "auto_indent",
+        Category::Editor,
+        "未实现",
+        "false",
+        "Enter 自动缩进；当前 Enter 只插入换行",
+    );
+    b.planned(
+        "match_brackets",
+        Category::Editor,
+        "未实现",
+        "false",
+        "括号配对高亮",
+    );
+
+    // ── 3. 文件与编码 ────────────────────────────────────────────────────
+    b.builtin(
+        "default_encoding",
+        Category::Files,
+        "UTF-8",
+        "UTF-8",
+        "无 BOM 且识别不出时的编码；打开已有文件按识别结果",
+    );
+    b.builtin(
+        "default_eol",
+        Category::Files,
+        "LF",
+        "LF",
+        "没有换行符的新文件用什么行尾",
+    );
+    let limit = crate::settings::resolve_convert_limit(env.get("PDC_CONVERT_LIMIT_MB"), file);
+    b.add(
+        "convert_limit_mb",
+        Category::Files,
+        format!("{} MB", limit.value),
+        Source::from_origin(limit.origin),
+        "1024 MB",
+        "保存时转码的大小上限；超过则不转码，只按原格式写",
+        false,
+    );
+    b.builtin(
+        "large_file_tier",
+        Category::Files,
+        "自动判定（--tier 可覆盖）",
+        "自动",
+        "大文件降级档位；打开时一次决定，永不提升",
+    );
+    b.builtin(
+        "long_line_chars",
+        Category::Files,
+        format!("{} 字符", projectdocs_text::longline::LONG_LINE_CHARS),
+        "20000 字符",
+        "单行超过它就按纯文本处理（不着色）",
+    );
+
+    // ── 4. 保存与备份 ────────────────────────────────────────────────────
+    b.planned(
+        "auto_save",
+        Category::Saving,
+        "未实现",
+        "off",
+        "自动保存（off / 延迟 / 失焦）；当前只能按 Ctrl+S",
+    );
+    b.builtin(
+        "backup_keep_days",
+        Category::Saving,
+        format!("{} 天", crate::recovery::STALE_DAYS),
+        "30 天",
+        "崩溃备份的保留天数；更老的备份不再提示恢复",
+    );
+    b.builtin(
+        "atomic_replace",
+        Category::Saving,
+        "开（ReplaceFileW）",
+        "true",
+        "全量写用临时文件 + 原子替换；等长改动仍是原位写",
+    );
+    b.builtin(
+        "confirm_quit_with_unsaved",
+        Category::Saving,
+        "开",
+        "true",
+        "关窗 / 关标签时逐个确认未保存的文档",
+    );
+
+    // ── 5. 搜索 ──────────────────────────────────────────────────────────
+    b.builtin(
+        "search.default_case_sensitive",
+        Category::Search,
+        "关",
+        "false",
+        "新搜索的大小写敏感默认；搜索条里 Alt+C 可切",
+    );
+    b.builtin(
+        "search.default_whole_word",
+        Category::Search,
+        "关",
+        "false",
+        "新搜索的全词匹配默认；Alt+W 可切",
+    );
+    b.builtin(
+        "search.default_regex",
+        Category::Search,
+        "关",
+        "false",
+        "新搜索的正则默认；Alt+E 可切",
+    );
+    b.builtin(
+        "search.max_hits",
+        Category::Search,
+        format!("{}", crate::results::MAX_MATCHES),
+        "20000",
+        "项目搜索/全量替换预览保留的命中上限",
+    );
+    b.builtin(
+        "search.project_max_files",
+        Category::Search,
+        format!("{}", crate::chain::MAX_FILES_SCANNED),
+        "2000",
+        "链式查询 `#文本` 最多扫多少文件；撞界标截断",
+    );
+    b.builtin(
+        "search.project_max_bytes",
+        Category::Search,
+        format!("{} MiB", crate::chain::MAX_BYTES_PER_FILE >> 20),
+        "1 MiB",
+        "链式查询单文件扫描上限；超过的部分不读",
+    );
+
+    // ── 6. 标签与工作区 ──────────────────────────────────────────────────
+    b.builtin(
+        "recent.max",
+        Category::Tabs,
+        format!("{}", crate::recent::MAX_ENTRIES),
+        "30",
+        "最近文件条数；按工作区隔离，零配置",
+    );
+    b.builtin(
+        "window.remember_geometry",
+        Category::Tabs,
+        "开（window.txt）",
+        "true",
+        "退出时记住窗口位置/尺寸，下次启动读回",
+    );
+    b.planned(
+        "restore_session",
+        Category::Tabs,
+        "未实现",
+        "false",
+        "启动恢复上次的标签与光标位置",
+    );
+
+    // ── 7. 文件树 / 大纲 / 预览 ──────────────────────────────────────────
+    b.builtin(
+        "sidebar.width",
+        Category::Panels,
+        format!("{} px（文件树）", crate::filetree::PANEL_WIDTH),
+        "240 px",
+        "侧栏宽度；当前按窗口算，不可拖动",
+    );
+    b.builtin(
+        "outline.max_bytes",
+        Category::Panels,
+        format!("{} MiB", crate::outline::MAX_BYTES >> 20),
+        "1 MiB",
+        "大纲解析上限；超过的部分不参与标题抽取",
+    );
+    b.builtin(
+        "preview.sync_scroll",
+        Category::Panels,
+        "开（单向）",
+        "true",
+        "正文滚动带动预览；反向映射要读全文，未实现",
+    );
+
+    // ── 8. 键位 ──────────────────────────────────────────────────────────
+    b.planned(
+        "keymap.preset",
+        Category::Keys,
+        "固定键位（自定义未实现）",
+        "default",
+        "键位预设 / 自定义映射；当前键位写死在 key_ops 与菜单表里",
+    );
+
+    // ── 9. 高级 / 性能 ───────────────────────────────────────────────────
+    b.builtin(
+        "perf.index_threads",
+        Category::Advanced,
+        "每文档 1 线程",
+        "1",
+        "后台建索引的线程数；多个文档各自一条",
+    );
+    b.builtin(
+        "perf.index_sidecar",
+        Category::Advanced,
+        "开",
+        "true",
+        "行索引侧车缓存（`.pdindex`）；命中时跳过重新扫描",
+    );
+    b.builtin(
+        "debug.startup_trace",
+        Category::Advanced,
+        "关（--startuptime）",
+        "false",
+        "启动各阶段耗时；命令行开关打开，不进常驻设置",
+    );
+    b.planned(
+        "minimap",
+        Category::Advanced,
+        "未实现",
+        "false",
+        "代码缩略图；预留项",
+    );
+
+    b.items
+}
+
+/// 收集表的小工具：把「来源」的三种常见形状收成三个方法，让上面那张表读起来像表。
+#[derive(Default)]
+struct Builder {
+    items: Vec<Item>,
+}
+
+impl Builder {
+    #[allow(clippy::too_many_arguments)]
+    fn add(
+        &mut self,
+        key: &'static str,
+        category: Category,
+        value: impl Into<String>,
+        source: Source,
+        default: &'static str,
+        note: &'static str,
+        restart: bool,
+    ) {
+        self.items.push(Item {
+            key,
+            category,
+            value: value.into(),
+            source,
+            default,
+            note,
+            restart,
+        });
+    }
+
+    /// 代码常量：值 == 默认值（用户改不了，但值得让他看见）。
+    fn builtin(
+        &mut self,
+        key: &'static str,
+        category: Category,
+        value: impl Into<String>,
+        default: &'static str,
+        note: &'static str,
+    ) {
+        self.add(key, category, value, Source::Builtin, default, note, false);
+    }
+
+    /// 计划里有、代码里没有：如实说「未接线」。
+    fn planned(
+        &mut self,
+        key: &'static str,
+        category: Category,
+        value: impl Into<String>,
+        default: &'static str,
+        note: &'static str,
+    ) {
+        self.add(key, category, value, Source::NotImplemented, default, note, false);
+    }
+}
+
+/// 键盘焦点落在哪一半（`Tab` 切换）。
+///
+/// P1 只有两个「控件」：搜索框与列表。`Search` 时字符进查询；`List` 时字符被吞掉
+/// （否则用户按 `Tab` 想「离开输入框」之后打字，会把字符悄悄塞进搜索词）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Focus {
+    /// 搜索框。
+    Search,
+    /// 右侧列表。
+    List,
+}
+
+/// 设置页的一项动作（由 [`key_action`] 产出，`app::run_op` 消费）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    /// 关闭页面（`Esc` / 再按一次 `Ctrl+,`）。
+    Escape,
+    /// `Tab`：在搜索框与列表之间切换焦点。
+    ToggleFocus,
+    /// `Backspace`：删查询的最后一个字符（只在搜索框有焦点时）。
+    Backspace,
+    /// `↑` / `↓`：移动选中项。
+    Move(i32),
+    /// `PgUp` / `PgDn`：按一屏移动。
+    Page(i32),
+    /// `Home` / `End`：第一项 / 最后一项。
+    Home,
+    /// `Home` / `End`：第一项 / 最后一项。
+    End,
+    /// `←` / `→`：切换分类。
+    Category(i32),
+    /// 这个键属于页面，但什么都不做（P1 只读：`Enter` 不落盘）。
+    Swallow,
+}
+
+/// **设置页收键**：虚拟键 → [`Action`]。
+///
+/// 与 `search_panel::key_action` 同一个形状与同一条纪律：页面开着时**其余键一律
+/// 吞掉**（返回 [`Action::Swallow`] 而不是 `None`），否则用户在页面上按 `a`
+/// 会把字符送进正文 —— 那是 P1 最不该有的行为。
+///
+/// | 键 | 动作 |
+/// |---|---|
+/// | `Esc` / `Ctrl+,` | 关闭（`Ctrl+,` 是再次切换） |
+/// | `Tab` / `Shift+Tab` | 切换焦点（搜索 / 列表） |
+/// | `↑` / `↓` | 移动选中项 |
+/// | `PgUp` / `PgDn` | 按一屏移动 |
+/// | `Home` / `End` | 第一项 / 最后一项 |
+/// | `←` / `→` | 切换分类 |
+/// | `Backspace` | 删查询字符（只在搜索框有焦点时生效，见 [`Page::apply`]） |
+/// | 其余 | 吞掉 |
+pub fn key_action(vk: u16, ctrl: bool, shift: bool, alt: bool) -> Action {
+    use windows::Win32::UI::Input::KeyboardAndMouse as K;
+    // `Ctrl+,`（`VK_OEM_COMMA`）：**不带** `Ctrl` 时它是普通字符 `,`，会走
+    // `WM_CHAR` 的字符通道进搜索词；这里只认带 `Ctrl` 的那一个。
+    if ctrl && !alt && vk == K::VK_OEM_COMMA.0 {
+        return Action::Escape;
+    }
+    if vk == K::VK_ESCAPE.0 {
+        return Action::Escape;
+    }
+    if vk == K::VK_TAB.0 {
+        // `Shift+Tab` 与 `Tab` 同义（P1 只有两个控件，反向切换是同一个动作）。
+        let _ = shift;
+        return Action::ToggleFocus;
+    }
+    match vk {
+        v if v == K::VK_UP.0 => Action::Move(-1),
+        v if v == K::VK_DOWN.0 => Action::Move(1),
+        v if v == K::VK_PRIOR.0 => Action::Page(-1),
+        v if v == K::VK_NEXT.0 => Action::Page(1),
+        v if v == K::VK_HOME.0 => Action::Home,
+        v if v == K::VK_END.0 => Action::End,
+        v if v == K::VK_LEFT.0 => Action::Category(-1),
+        v if v == K::VK_RIGHT.0 => Action::Category(1),
+        v if v == K::VK_BACK.0 => Action::Backspace,
+        _ => Action::Swallow,
+    }
+}
+
+/// 设置页的**可交互状态**：查询、焦点、分类、选中、滚动。
+///
+/// 它不含 [`Item`] 之外的任何 IO —— 打开页面时由 `collect` 填一次，之后只在
+/// 本结构里过滤与移动。`app::refresh_settings` 把它翻译成「这一帧画什么」，
+/// 绘制层不读这个类型（它只读 `view::SettingsPanel`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Page {
+    items: Vec<Item>,
+    query: String,
+    focus: Focus,
+    /// 0 = 「全部」，1..=9 = `Category::ALL[i-1]`。
+    category: usize,
+    /// 选中项在 `visible` 里的下标。
+    selected: usize,
+    /// 第一条可见项在 `visible` 里的下标（滚动偏移）。
+    first_row: usize,
+    visible: Vec<usize>,
+}
+
+impl Page {
+    /// 用一份快照建页面：默认「全部」分类、查询为空、选中第一项。
+    pub fn new(items: Vec<Item>) -> Self {
+        let mut page = Self {
+            items,
+            query: String::new(),
+            focus: Focus::Search,
+            category: 0,
+            selected: 0,
+            first_row: 0,
+            visible: Vec::new(),
+        };
+        page.refilter();
+        page
+    }
+
+    /// 全部设置项（未过滤）。
+    pub fn items(&self) -> &[Item] {
+        &self.items
+    }
+
+    /// 当前过滤结果（`items` 的下标表）。
+    pub fn visible(&self) -> &[usize] {
+        &self.visible
+    }
+
+    /// 过滤后的项数。
+    pub fn len(&self) -> usize {
+        self.visible.len()
+    }
+
+    /// 过滤后没有一项（搜索词没有命中）。
+    pub fn is_empty(&self) -> bool {
+        self.visible.is_empty()
+    }
+
+    /// 查询词。
+    pub fn query(&self) -> &str {
+        &self.query
+    }
+
+    /// 焦点在哪一半。
+    pub fn focus(&self) -> Focus {
+        self.focus
+    }
+
+    /// 当前分类（0 = 全部）。
+    pub fn category(&self) -> usize {
+        self.category
+    }
+
+    /// 选中项在 `visible` 里的下标。
+    pub fn selected(&self) -> usize {
+        self.selected
+    }
+
+    /// 滚动偏移（第一条可见项的 `visible` 下标）。
+    pub fn first_row(&self) -> usize {
+        self.first_row
+    }
+
+    /// 过滤结果里的第 `i` 项。
+    pub fn item_at(&self, i: usize) -> Option<&Item> {
+        self.visible.get(i).and_then(|raw| self.items.get(*raw))
+    }
+
+    /// 选中的那一项（空结果时 `None`）。
+    pub fn selected_item(&self) -> Option<&Item> {
+        self.item_at(self.selected)
+    }
+
+    /// 每个分类当前的匹配数（下标 0 = 全部）。
+    ///
+    /// 分类列要显示 `名称 (N)`：不显示计数的话，用户输入查询后只能逐个分类点过去
+    /// 才知道哪一栏有命中 —— 那正是「可发现」想避免的动作。
+    pub fn counts(&self) -> Vec<usize> {
+        let needle = self.query.to_lowercase();
+        let mut out = vec![0usize; Category::COUNT + 1];
+        for item in &self.items {
+            if !needle.is_empty() && !haystack(item).contains(&needle) {
+                continue;
+            }
+            out[0] += 1;
+            out[item.category.index() + 1] += 1;
+        }
+        out
+    }
+
+    /// 一个字符进查询（只在焦点搜索框时）。返回「要重画吗」。
+    pub fn char(&mut self, c: char) -> bool {
+        if self.focus != Focus::Search || c.is_control() {
+            return false;
+        }
+        self.query.push(c);
+        self.refilter();
+        true
+    }
+
+    /// 退格（只在焦点搜索框时）。
+    pub fn backspace(&mut self) -> bool {
+        if self.focus != Focus::Search || self.query.is_empty() {
+            return false;
+        }
+        self.query.pop();
+        self.refilter();
+        true
+    }
+
+    /// `Tab`：切换焦点。
+    pub fn toggle_focus(&mut self) -> bool {
+        self.focus = match self.focus {
+            Focus::Search => Focus::List,
+            Focus::List => Focus::Search,
+        };
+        true
+    }
+
+    /// 选中第 `index` 个分类（0 = 全部）。切分类把选中与滚动都归零 ——
+    /// 保留旧的行号会让用户落在「新分类的第 37 项」这种莫名其妙的位置。
+    pub fn set_category(&mut self, index: usize) -> bool {
+        let index = index.min(Category::COUNT);
+        if index == self.category {
+            return false;
+        }
+        self.category = index;
+        self.selected = 0;
+        self.first_row = 0;
+        self.refilter();
+        true
+    }
+
+    /// `←` / `→`：循环切换分类（到两端会绕回去 —— 与命令面板的上下移动一致）。
+    pub fn switch_category(&mut self, delta: i32) -> bool {
+        let n = (Category::COUNT + 1) as i32;
+        let next = (self.category as i32 + delta).rem_euclid(n) as usize;
+        self.set_category(next)
+    }
+
+    /// 把选中项移到第 `index` 项（点击用）。
+    pub fn select(&mut self, index: usize) -> bool {
+        if index >= self.len() || index == self.selected {
+            return false;
+        }
+        self.selected = index;
+        true
+    }
+
+    /// 移动选中项 `delta` 项（不跨出边界）。
+    pub fn move_selection(&mut self, delta: i32, capacity: usize) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        let last = self.len() as i64 - 1;
+        let next = (self.selected as i64 + i64::from(delta)).clamp(0, last) as usize;
+        if next == self.selected {
+            return false;
+        }
+        self.selected = next;
+        self.ensure_visible(capacity);
+        true
+    }
+
+    /// 按一屏移动（`PgUp` / `PgDn`）。
+    pub fn page(&mut self, delta: i32, capacity: usize) -> bool {
+        let step = capacity.max(1) as i32;
+        self.move_selection(delta * step, capacity)
+    }
+
+    /// 选中第一项（并把滚动窗口拉回顶部）。
+    pub fn home(&mut self, capacity: usize) -> bool {
+        let changed = self.select(0);
+        self.ensure_visible(capacity);
+        changed
+    }
+
+    /// 选中最后一项（并把滚动窗口拉到底）。
+    pub fn end(&mut self, capacity: usize) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        let changed = self.select(self.len() - 1);
+        self.ensure_visible(capacity);
+        changed
+    }
+
+    /// 把选中项保持在 `capacity` 行的可见窗口里。
+    ///
+    /// `capacity` 由 `app` 按当前客户区算（与 [`layout_in`] 同一公式——
+    /// `app::settings_capacity`），所以「键盘滚到的位置」与「画出来的窗口」同源。
+    pub fn ensure_visible(&mut self, capacity: usize) {
+        if capacity == 0 || self.is_empty() {
+            return;
+        }
+        if self.selected < self.first_row {
+            self.first_row = self.selected;
+        } else if self.selected >= self.first_row + capacity {
+            self.first_row = self.selected + 1 - capacity;
+        }
+        let max_first = self.len().saturating_sub(capacity);
+        self.first_row = self.first_row.min(max_first);
+    }
+
+    /// 落实一个 [`Action`]（`Escape` 由 `app` 处理，这里不动）。返回「要重画吗」。
+    pub fn apply(&mut self, action: Action, capacity: usize) -> bool {
+        match action {
+            Action::Escape => false,
+            Action::ToggleFocus => self.toggle_focus(),
+            Action::Backspace => self.backspace(),
+            Action::Move(delta) => self.move_selection(delta, capacity),
+            Action::Page(delta) => self.page(delta, capacity),
+            Action::Home => self.home(capacity),
+            Action::End => self.end(capacity),
+            Action::Category(delta) => self.switch_category(delta),
+            Action::Swallow => false,
+        }
+    }
+
+    /// 按「查询 + 分类」重算可见集；选中项夹紧到合法范围。
+    fn refilter(&mut self) {
+        let needle = self.query.to_lowercase();
+        let category = self.category;
+        self.visible = self
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| {
+                (category == 0 || item.category.index() + 1 == category)
+                    && (needle.is_empty() || haystack(item).contains(&needle))
+            })
+            .map(|(i, _)| i)
+            .collect();
+        self.selected = self.selected.min(self.len().saturating_sub(1));
+        self.first_row = self.first_row.min(self.len().saturating_sub(1));
+    }
+}
+
+/// 一项的搜索文本（键 + 值 + 说明 + 分类名，全部小写）。
+///
+/// 分类名也进去：用户输入「编码」时，`convert_limit_mb` 的说明里没有「编码」，
+/// 但它属于「文件与编码」—— 不把分类名算进去，搜索就会漏掉一整栏。
+fn haystack(item: &Item) -> String {
+    let mut s = String::with_capacity(
+        item.key.len() + item.value.len() + item.note.len() + item.category.name().len() + 3,
+    );
+    for part in [item.key, &item.value, item.note, item.category.name()] {
+        s.push_str(part);
+        s.push(' ');
+    }
+    s.to_lowercase()
+}
+
+/// 一个矩形（左闭右开）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Rect {
+    /// 左缘。
+    pub left: i32,
+    /// 上缘。
+    pub top: i32,
+    /// 右缘（不含）。
+    pub right: i32,
+    /// 下缘（不含）。
+    pub bottom: i32,
+}
+
+impl Rect {
+    /// 宽（可能为 0）。
+    pub fn width(self) -> i32 {
+        (self.right - self.left).max(0)
+    }
+
+    /// 高（可能为 0）。
+    pub fn height(self) -> i32 {
+        (self.bottom - self.top).max(0)
+    }
+
+    /// 空矩形（没有面积）。
+    pub fn is_empty(self) -> bool {
+        self.width() == 0 || self.height() == 0
+    }
+
+    /// 点在矩形里吗（左闭右开，与 GDI / `quickopen::Rect` 同一口径）。
+    pub fn contains(self, x: i32, y: i32) -> bool {
+        x >= self.left && x < self.right && y >= self.top && y < self.bottom
+    }
+}
+
+/// 一帧要画的设置页几何（绘制与命中共用**同一份**，见模块文档）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Layout {
+    /// 整个页面的矩形（`None` = 不画）。
+    pub panel: Option<Rect>,
+    /// 顶部搜索行。
+    pub search: Rect,
+    /// 左侧分类列的底板。
+    pub category_column: Rect,
+    /// 分类行（下标 0 = 「全部」）。
+    pub categories: Vec<Rect>,
+    /// 一屏可见的设置项行。
+    pub rows: Vec<Rect>,
+    /// 底部说明行（选中项的「它影响什么」+ 默认值）。
+    pub footer: Rect,
+    /// 第一条可见项在过滤结果里的下标。
+    pub first_row: usize,
+    /// 选中项在过滤结果里的下标。
+    pub selected: usize,
+    /// 当前分类（0 = 全部）。
+    pub category: usize,
+    /// 一屏能放几行（滚动/翻页与它同源）。
+    pub capacity: usize,
+}
+
+impl Layout {
+    /// 命中了第几项（返回**过滤结果里的绝对下标**）。
+    pub fn row_at(&self, x: i32, y: i32) -> Option<usize> {
+        self.rows
+            .iter()
+            .position(|r| r.contains(x, y))
+            .map(|i| self.first_row + i)
+    }
+
+    /// 命中了第几个分类（0 = 全部）。
+    pub fn category_at(&self, x: i32, y: i32) -> Option<usize> {
+        self.categories.iter().position(|r| r.contains(x, y))
+    }
+
+    /// 点在搜索行上吗。
+    pub fn in_search(&self, x: i32, y: i32) -> bool {
+        self.search.contains(x, y)
+    }
+
+    /// 点在页面里吗（页面开着时**页面内**的空白也要吞掉点击）。
+    pub fn contains(&self, x: i32, y: i32) -> bool {
+        self.panel.is_some_and(|p| p.contains(x, y))
+    }
+}
+
+/// 一屏能放几行设置项。
+///
+/// # 为什么它单独成一个函数（而不是只由 [`layout_in`] 算）
+///
+/// 因为「键盘滚动」发生在**绘制之前**：`app` 需要先知道一屏几行才能把选中项
+/// 拉进可见窗口。两处若各算一遍，就会出现「键盘翻一页、屏幕上少一行」的偏差 ——
+/// 与 `panel_rows` 抽出来解决的是同一类问题（B02）。
+///
+/// 公式：面板高 − 上下内边距 − 搜索行 − 两处间隙 − 说明行。
+pub fn list_capacity(panel_h: i32, prompt_h: i32, row_h: i32, scale: f32) -> usize {
+    let pad = crate::view::scale_px(PAD, scale).max(1);
+    let row_h = row_h.max(1);
+    let footer_h = row_h + 2 * pad;
+    let usable = (panel_h - 2 * pad - prompt_h - 2 * pad - footer_h).max(0);
+    (usable / row_h) as usize
+}
+
+/// 算一帧的设置页几何。
+///
+/// 布局（从上到下）：
+///
+/// ```text
+/// ┌──────────────────────────────────────────────┐  panel
+/// │  [pad] 搜索行（prompt_h）                     │  search
+/// │  [pad]                                       │
+/// │  ┌───────────┐  ┌──────────────────────────┐ │
+/// │  │ 分类列     │  │ 设置项列表（row_h × N）   │ │  category_column / rows
+/// │  └───────────┘  └──────────────────────────┘ │
+/// │  [pad] 说明行（row_h + 2×pad）                │  footer
+/// └──────────────────────────────────────────────┘
+/// ```
+///
+/// # 分类列为什么可能变窄
+///
+/// 窗口很窄时 220 px 的分类列会把列表挤成一条缝。这里把它夹到面板宽度的一半
+/// （留出 3 个 pad 的间隙），于是「分类还能读、列表还能看」在最小窗口下也成立。
+#[allow(clippy::too_many_arguments)]
+pub fn layout_in(
+    area: Rect,
+    scale: f32,
+    prompt_h: i32,
+    row_h: i32,
+    category_count: usize,
+    count: usize,
+    selected: usize,
+    first_row: usize,
+    category: usize,
+) -> Layout {
+    if area.is_empty() {
+        return Layout::default();
+    }
+    let pad = crate::view::scale_px(PAD, scale).max(1);
+    let row_h = row_h.max(1);
+    let prompt_h = prompt_h.max(1);
+    let search = Rect {
+        left: area.left + pad,
+        top: area.top + pad,
+        right: (area.right - pad).max(area.left + pad),
+        bottom: area.top + pad + prompt_h,
+    };
+    let footer_h = row_h + 2 * pad;
+    let footer = Rect {
+        left: area.left + pad,
+        top: (area.bottom - pad - footer_h).max(search.bottom),
+        right: (area.right - pad).max(area.left + pad),
+        bottom: (area.bottom - pad).max(search.bottom),
+    };
+    let middle_top = search.bottom + pad;
+    let middle_bottom = (footer.top - pad).max(middle_top);
+    let category_width = crate::view::scale_px(CATEGORY_WIDTH, scale)
+        .max(pad * 4)
+        .min(((area.right - area.left) / 2).max(pad * 4));
+    let category_column = Rect {
+        left: area.left + pad,
+        top: middle_top,
+        right: (area.left + pad + category_width).min(area.right - pad),
+        bottom: middle_bottom,
+    };
+    let mut categories = Vec::with_capacity(category_count.min(16));
+    let mut y = category_column.top;
+    for _ in 0..category_count {
+        if y + row_h > category_column.bottom {
+            break;
+        }
+        categories.push(Rect {
+            left: category_column.left,
+            top: y,
+            right: category_column.right,
+            bottom: y + row_h,
+        });
+        y += row_h;
+    }
+    let capacity = list_capacity(area.height(), prompt_h, row_h, scale);
+    let first_row = first_row.min(count.saturating_sub(capacity.max(1)));
+    let list_left = category_column.right + pad;
+    let list_right = (area.right - pad).max(list_left);
+    let mut rows = Vec::with_capacity(capacity.min(count));
+    let mut y = middle_top;
+    for _ in 0..capacity.min(count.saturating_sub(first_row)) {
+        rows.push(Rect {
+            left: list_left,
+            top: y,
+            right: list_right,
+            bottom: y + row_h,
+        });
+        y += row_h;
+    }
+    Layout {
+        panel: Some(area),
+        search,
+        category_column,
+        categories,
+        rows,
+        footer,
+        first_row,
+        selected,
+        category,
+        capacity,
+    }
+}
+
+#[cfg(test)]
+mod tests;

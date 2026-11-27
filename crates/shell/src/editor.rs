@@ -51,7 +51,7 @@ use crate::caret::{Caret, Grid, Motion, Select, TextSource};
 /// 巨型选区当搜索模式。
 const MAX_OCCURRENCE_BYTES: u64 = 4096;
 /// 「选中所有匹配」最多生成多少个光标（1 万个已经远超可用性）。
-const MAX_CURSORS: usize = 10_000;
+pub(crate) const MAX_CURSORS: usize = 10_000;
 /// 列选择最多跨多少行（Alt+拖动一般只在一屏内；这个上界防的是脚本化滥用）。
 const MAX_BLOCK_LINES: u64 = 10_000;
 

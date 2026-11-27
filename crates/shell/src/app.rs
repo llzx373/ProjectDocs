@@ -6304,7 +6304,7 @@ pub fn run_window(
         first_frame,
         committed,
         index_timer: timer,
-        caret_timer: Timer::every(hwnd, CARET_TIMER_ID, 530),
+        caret_timer: Timer::every(hwnd, CARET_TIMER_ID, CARET_BLINK_MS),
         title_base: title.to_string(),
         title_shown: String::new(),
         asking_close: false,
@@ -7584,6 +7584,8 @@ fn t1_hint_ms() -> u64 {
 const INDEX_TIMER_ID: usize = 1;
 /// **E12**：光标闪烁定时器 id（与索引定时器分开）。
 const CARET_TIMER_ID: usize = 2;
+/// **E12**：光标闪烁的半周期（毫秒）。设置页把它作为 `caret_blink_ms` 的当前值。
+pub(crate) const CARET_BLINK_MS: u32 = 530;
 
 /// 轮询间隔（毫秒）。
 ///
@@ -15558,8 +15560,8 @@ fn install_trace(trace: &mut StartupTrace) -> TraceGuard {
 
 // ── R5：滚动 / 跳转 / 输入条 ──────────────────────────────────────────────
 
-/// 滚轮一格几行（需求的取值）。
-const WHEEL_LINES: i32 = 3;
+/// 滚轮一格几行（需求的取值）。设置页读它显示「滚轮一格 = 3 行」。
+pub(crate) const WHEEL_LINES: i32 = 3;
 
 /// 一次滚动/跳转请求的入口：**主线程调用**（不是窗口过程）。
 ///

@@ -6,6 +6,27 @@
 
 ## [未发布]
 
+> ### 新增（设置页 P1 数据模型：值与来源）
+>
+> 设置页仍然没有接线；先落地「打开时要显示什么」的那一半纯逻辑：一条设置项 =
+> `{ 分类, 键, 当前值, 来源, 默认值, 说明, 需重启 }`，外加分类过滤、搜索、
+> 选中/滚动、页面几何与收键。零 Win32 类型，于是「环境变量压过设置文件」这类
+> 判据都能在 `cargo test` 里**比较**，而不是靠开窗口看一眼。
+>
+> **改动**：
+> 1. 新增 `crates/shell/src/settings_page.rs`（`collect` / `Page` / `key_action` /
+>    `layout_in`），以及它自己的 23 条测试。收集表里**未接线**的项（自动保存、
+>    自动缩进、键位自定义、minimap……）如实标成「未接线」，不把默认值伪装成可改。
+> 2. `settings::Resolved` 的 `source: &'static str` 改成 `origin: Origin`
+>    （`Env` / `File` / `Default`）：来源要参与比较，字符串写错一个字就是静默不等的判据。
+>    `save_format::limit_mb` 只读 `.value`，行为不变。
+> 3. 把 `view::BODY_FACE` / `BODY_FONT_HEIGHT`、`editor::MAX_CURSORS`、
+>    `app::WHEEL_LINES`、`app::CARET_BLINK_MS` 收成 `pub(crate)`：设置页显示的值
+>    直接引用这些常量，不手抄数字。
+>
+> **验证**：`cargo test -p projectdocs-shell settings_page::`（23 passed）；
+> `settings::tests`（3 passed）；`cargo test -p projectdocs-shell` 全绿。
+
 > ### 修复（搜索条里的 `Alt` 用了全局键盘状态）
 >
 > `key_ops` 的搜索条分支自己调用 `GetKeyState(VK_MENU)`，而不是用调用方传进来的

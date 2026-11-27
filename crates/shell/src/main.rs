@@ -162,6 +162,10 @@ mod results;
 mod save_convert;
 mod save_format;
 mod settings;
+// **P1（SETTINGS-PLAN §7）**：设置页面 —— 打开时拍一份「值 + 来源」快照，按分类
+// 列出、可搜索、可滚动，**只读不写盘**。纯逻辑、零 Win32（`search_panel` 同一个形状），
+// 于是「环境变量压过设置文件」这类判据都能在 `cargo test` 里钉住。
+mod settings_page;
 mod save_worker;
 mod savedialog;
 mod scroll;

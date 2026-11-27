@@ -316,7 +316,7 @@ impl Prefs {
 ///
 /// 认六种写法而不是只认 `1`/`0`：环境变量是手敲的，`true` / `spaces` 是最自然的
 /// 两种写法，而写错时回退到「按语言判」（`None`）比回退到一个猜测值安全。
-fn parse_bool(v: &str) -> Option<bool> {
+pub(crate) fn parse_bool(v: &str) -> Option<bool> {
     match v.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "spaces" | "space" => Some(true),
         "0" | "false" | "no" | "tabs" | "tab" => Some(false),

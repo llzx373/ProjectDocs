@@ -1,0 +1,587 @@
+//! 设置页 P1 的纯逻辑测试：收集 / 过滤 / 分类 / 滚动 / 布局 / 收键。
+//!
+//! 这一层**不碰 Win32**（`key_action` 只用 `VK_*` 常量），所以下面每一条都能在
+//! 无屏幕环境里跑 —— 这正是把设置页拆成 `settings_page` 与 `view` 两半的理由。
+
+use super::*;
+use crate::app::WrapPref;
+use crate::chrome_mode::ChromeMode;
+use crate::indent::Prefs;
+use crate::theme::ThemeName;
+
+fn default_live() -> Live {
+    Live {
+        theme: ThemeName::DEFAULT,
+        chrome: ChromeMode::Modern,
+        indent: Prefs {
+            use_spaces: None,
+            width: None,
+        },
+        wrap: WrapPref::Off,
+    }
+}
+
+fn fresh_page() -> Page {
+    Page::new(collect(&Env::default(), None, &default_live()))
+}
+
+fn find<'a>(items: &'a [Item], key: &str) -> &'a Item {
+    items
+        .iter()
+        .find(|i| i.key == key)
+        .unwrap_or_else(|| panic!("设置项 {key} 不在表里"))
+}
+
+// ── 收集：值 + 来源 ───────────────────────────────────────────────────────
+
+#[test]
+fn collect_covers_every_category_with_unique_keys() {
+    let items = collect(&Env::default(), None, &default_live());
+    for category in Category::ALL {
+        assert!(
+            items.iter().any(|i| i.category == category),
+            "分类「{}」一项都没有",
+            category.name()
+        );
+    }
+    let mut keys: Vec<&str> = items.iter().map(|i| i.key).collect();
+    keys.sort_unstable();
+    let unique = keys.len();
+    keys.dedup();
+    assert_eq!(unique, keys.len(), "设置有重复键：{keys:?}");
+    for item in &items {
+        assert!(!item.key.is_empty(), "空键");
+        assert!(!item.value.is_empty(), "{} 没有当前值", item.key);
+        assert!(!item.default.is_empty(), "{} 没有默认值", item.key);
+        assert!(!item.note.is_empty(), "{} 没有说明", item.key);
+    }
+}
+
+#[test]
+fn convert_limit_reports_env_then_file_then_default() {
+    let env = Env::from_pairs(&[("PDC_CONVERT_LIMIT_MB", "64")]);
+    let items = collect(&env, Some("convert_limit_mb=2048\n"), &default_live());
+    let limit = find(&items, "convert_limit_mb");
+    assert_eq!(limit.value, "64 MB");
+    assert_eq!(limit.source, Source::Env, "环境变量必须压过设置文件");
+
+    let items = collect(&Env::default(), Some("convert_limit_mb=2048\n"), &default_live());
+    let limit = find(&items, "convert_limit_mb");
+    assert_eq!(limit.value, "2048 MB");
+    assert_eq!(limit.source, Source::File);
+
+    let items = collect(&Env::default(), None, &default_live());
+    let limit = find(&items, "convert_limit_mb");
+    assert_eq!(limit.value, "1024 MB");
+    assert_eq!(limit.source, Source::Default);
+}
+
+#[test]
+fn invalid_convert_limit_falls_back_to_the_next_source() {
+    // 环境变量是 0（非法）→ 用设置文件的 8；设置文件也是 0 → 用默认。
+    let env = Env::from_pairs(&[("PDC_CONVERT_LIMIT_MB", "0")]);
+    let items = collect(&env, Some("convert_limit_mb=8\n"), &default_live());
+    assert_eq!(find(&items, "convert_limit_mb").value, "8 MB");
+    let items = collect(&env, Some("convert_limit_mb=0\n"), &default_live());
+    assert_eq!(find(&items, "convert_limit_mb").value, "1024 MB");
+    assert_eq!(find(&items, "convert_limit_mb").source, Source::Default);
+}
+
+#[test]
+fn theme_source_tracks_env_default_and_f6() {
+    // ① 环境变量与屏幕一致 → 环境变量。
+    let env = Env::from_pairs(&[("PDC_THEME", "monokai")]);
+    let live = Live {
+        theme: ThemeName::parse("monokai").unwrap(),
+        ..default_live()
+    };
+    let items = collect(&env, None, &live);
+    let theme = find(&items, "theme");
+    assert_eq!(theme.value, "monokai");
+    assert_eq!(theme.source, Source::Env);
+
+    // ② 没有环境变量、屏幕是默认 → 默认值。
+    let items = collect(&Env::default(), None, &default_live());
+    let theme = find(&items, "theme");
+    assert_eq!(theme.value, "dark");
+    assert_eq!(theme.source, Source::Default);
+
+    // ③ 没有环境变量、但 F6 改过 → 当前会话（不写盘）。
+    let live = Live {
+        theme: ThemeName::parse("light").unwrap(),
+        ..default_live()
+    };
+    let items = collect(&Env::default(), None, &live);
+    assert_eq!(find(&items, "theme").source, Source::Runtime);
+
+    // ④ 环境变量给了 monokai，但 F6 又改成 light → 屏幕上的才是真值。
+    let env = Env::from_pairs(&[("PDC_THEME", "monokai")]);
+    let items = collect(&env, None, &live);
+    let theme = find(&items, "theme");
+    assert_eq!(theme.value, "light");
+    assert_eq!(theme.source, Source::Runtime);
+    assert!(theme.restart, "PDC_THEME 是启动期读的，改完要重启");
+}
+
+#[test]
+fn indent_values_track_the_environment() {
+    let env = Env::from_pairs(&[("PDC_USE_SPACES", "tabs"), ("PDC_TAB_WIDTH", "8")]);
+    let live = Live {
+        indent: Prefs {
+            use_spaces: Some(false),
+            width: Some(8),
+        },
+        ..default_live()
+    };
+    let items = collect(&env, None, &live);
+    let style = find(&items, "indent.style");
+    assert_eq!(style.value, "Tab");
+    assert_eq!(style.source, Source::Env);
+    let width = find(&items, "indent.width");
+    assert_eq!(width.value, "8 空格");
+    assert_eq!(width.source, Source::Env);
+    // 显示宽度是另一个键，且与插入宽度是两件事（显示仍按项目常量）。
+    assert_eq!(
+        find(&items, "tab_width").value,
+        format!("{} 列", projectdocs_text::TAB_WIDTH)
+    );
+
+    let items = collect(&Env::default(), None, &default_live());
+    assert_eq!(find(&items, "indent.style").value, "按语言");
+    assert_eq!(find(&items, "indent.style").source, Source::Default);
+    assert_eq!(find(&items, "indent.width").source, Source::Default);
+}
+
+#[test]
+fn wrap_value_reflects_the_session_preference() {
+    for (pref, want) in [
+        (WrapPref::Off, "关"),
+        (WrapPref::Auto, "开（跟随窗口）"),
+        (WrapPref::Fixed(90), "开（固定 90 列）"),
+    ] {
+        let live = Live {
+            wrap: pref,
+            ..default_live()
+        };
+        let items = collect(&Env::default(), None, &live);
+        let wrap = find(&items, "wrap");
+        assert_eq!(wrap.value, want);
+        assert_eq!(wrap.source, Source::Runtime, "软换行只在会话里有效");
+    }
+}
+
+#[test]
+fn every_planned_item_is_honestly_marked() {
+    let items = collect(&Env::default(), None, &default_live());
+    for item in &items {
+        let planned = item.source == Source::NotImplemented;
+        if planned {
+            assert!(
+                item.value.contains("未实现") || item.value.contains("未接线"),
+                "{} 标了「未接线」，但当前值 {:?} 没说清楚",
+                item.key,
+                item.value
+            );
+        } else {
+            assert!(
+                !item.value.contains("未实现") && !item.value.contains("未接线"),
+                "{} 的值说「未实现」，来源却是 {:?}",
+                item.key,
+                item.source
+            );
+        }
+    }
+    // 「未接线」清单不能悄悄变空（那会让这条测试变成永真）。
+    let planned = items
+        .iter()
+        .filter(|i| i.source == Source::NotImplemented)
+        .count();
+    assert!(planned >= 5, "未接线项只剩 {planned} 条，计划里的项被删了？");
+}
+
+#[test]
+fn source_labels_are_stable() {
+    for (source, label) in [
+        (Source::Env, "环境变量"),
+        (Source::File, "设置文件"),
+        (Source::Default, "默认值"),
+        (Source::Runtime, "当前会话"),
+        (Source::Builtin, "内置常量"),
+        (Source::NotImplemented, "未接线"),
+    ] {
+        assert_eq!(source.label(), label);
+    }
+}
+
+// ── 过滤 / 分类 / 选中 / 滚动 ─────────────────────────────────────────────
+
+#[test]
+fn filter_matches_key_value_note_and_category() {
+    let mut page = fresh_page();
+    assert_eq!(page.focus(), Focus::Search);
+
+    // 键名
+    assert!(page.char('c'));
+    assert!(page.char('o'));
+    assert!(page.char('n'));
+    assert!(page.char('v'));
+    assert!(
+        page.visible()
+            .iter()
+            .all(|i| page.items()[*i].key.contains("conv")),
+        "`conv` 只该命中 convert_limit_mb，实际：{:?}",
+        page.visible()
+            .iter()
+            .map(|i| page.items()[*i].key)
+            .collect::<Vec<_>>()
+    );
+
+    // 分类名：搜「键位」应命中键位分类里的项（说明里没有「键位」两个字）。
+    let mut page = fresh_page();
+    for c in "键位".chars() {
+        assert!(page.char(c));
+    }
+    assert!(!page.is_empty(), "分类名必须参与匹配");
+    assert!(page
+        .visible()
+        .iter()
+        .any(|i| page.items()[*i].category == Category::Keys));
+}
+
+#[test]
+fn filter_is_case_insensitive_for_ascii() {
+    let mut page = fresh_page();
+    for c in "Theme".chars() {
+        page.char(c);
+    }
+    assert!(page
+        .visible()
+        .iter()
+        .any(|i| page.items()[*i].key == "theme"));
+}
+
+#[test]
+fn switching_category_filters_and_resets_the_selection() {
+    let mut page = fresh_page();
+    page.move_selection(5, 10);
+    assert_eq!(page.selected(), 5);
+
+    let saving = Category::Saving.index() + 1;
+    assert!(page.set_category(saving));
+    assert_eq!(page.category(), saving);
+    assert_eq!(page.selected(), 0, "换分类必须回到第一项");
+    assert_eq!(page.first_row(), 0);
+    assert!(page
+        .visible()
+        .iter()
+        .all(|i| page.items()[*i].category == Category::Saving));
+    assert!(!page.visible().is_empty());
+
+    // 再选同一个分类：没有变化（调用方据此决定要不要重画）。
+    assert!(!page.set_category(saving));
+
+    // 「全部」把每一条都放回来（查询为空时）。
+    assert!(page.set_category(0));
+    assert_eq!(page.len(), page.items().len());
+
+    // 循环切换：从「全部」向左 → 最后一个分类；向右绕回「全部」。
+    assert!(page.switch_category(-1));
+    assert_eq!(page.category(), Category::COUNT);
+    assert!(page.switch_category(1));
+    assert_eq!(page.category(), 0);
+}
+
+#[test]
+fn category_counts_follow_the_query() {
+    let mut page = fresh_page();
+    let before = page.counts();
+    assert_eq!(before.len(), Category::COUNT + 1);
+    assert_eq!(before[0], page.items().len(), "空查询时「全部」= 项数");
+    assert!(
+        before[1..].iter().sum::<usize>() == before[0],
+        "分类计数之和必须等于总数"
+    );
+
+    for c in "wrap".chars() {
+        page.char(c);
+    }
+    let after = page.counts();
+    assert!(after[0] < before[0], "过滤之后总数必须变小");
+    assert_eq!(after[0], page.len());
+    assert!(
+        after[Category::Editor.index() + 1] >= 1,
+        "wrap 属于编辑器分类"
+    );
+}
+
+#[test]
+fn typing_while_the_list_has_focus_is_ignored() {
+    let mut page = fresh_page();
+    assert!(page.toggle_focus());
+    assert_eq!(page.focus(), Focus::List);
+    assert!(!page.char('x'), "列表有焦点时字符必须被吞掉");
+    assert_eq!(page.query(), "");
+    assert!(!page.backspace());
+    assert!(page.toggle_focus());
+    assert_eq!(page.focus(), Focus::Search);
+}
+
+#[test]
+fn backspace_only_edits_the_query_and_stops_at_empty() {
+    let mut page = fresh_page();
+    assert!(!page.backspace(), "空查询时退格无事可做");
+    page.char('a');
+    assert_eq!(page.query(), "a");
+    assert!(page.backspace());
+    assert_eq!(page.query(), "");
+    assert!(!page.backspace());
+}
+
+#[test]
+fn no_match_leaves_an_empty_list_without_panicking() {
+    let mut page = fresh_page();
+    for c in "zzzzzz".chars() {
+        page.char(c);
+    }
+    assert!(page.is_empty());
+    assert_eq!(page.len(), 0);
+    assert_eq!(page.selected_item(), None);
+    assert!(!page.move_selection(1, 10));
+    assert!(!page.end(10));
+    // 换回「全部」也不该恢复 —— 查询还在。
+    page.set_category(0);
+    assert!(page.is_empty());
+}
+
+#[test]
+fn page_move_keeps_the_selection_inside_the_visible_window() {
+    let mut page = fresh_page();
+    let capacity = 5;
+    assert!(page.move_selection(10, capacity));
+    assert_eq!(page.selected(), 10);
+    assert_eq!(page.first_row(), 6, "选中项在最下面一行时窗口跟到 6");
+    assert!(page.selected() < page.first_row() + capacity);
+    assert!(page.selected() >= page.first_row());
+
+    assert!(page.home(capacity));
+    assert_eq!(page.selected(), 0);
+    assert_eq!(page.first_row(), 0, "回到第一项时窗口也要回顶");
+
+    assert!(page.end(capacity));
+    assert_eq!(page.selected(), page.len() - 1);
+    assert!(page.selected() < page.first_row() + capacity);
+
+    // 上移一个：窗口不动（还在可见范围里）。
+    let first = page.first_row();
+    assert!(page.move_selection(-1, capacity));
+    assert_eq!(page.first_row(), first);
+
+    // `Page` 按一屏走。
+    assert!(page.home(capacity));
+    assert!(page.page(1, capacity));
+    assert_eq!(page.selected(), capacity);
+    assert_eq!(page.first_row(), 1);
+}
+
+#[test]
+fn key_actions_cover_every_documented_key() {
+    use windows::Win32::UI::Input::KeyboardAndMouse as K;
+    let cases = [
+        (K::VK_ESCAPE.0, false, Action::Escape),
+        (K::VK_OEM_COMMA.0, true, Action::Escape),
+        (K::VK_TAB.0, false, Action::ToggleFocus),
+        (K::VK_UP.0, false, Action::Move(-1)),
+        (K::VK_DOWN.0, false, Action::Move(1)),
+        (K::VK_PRIOR.0, false, Action::Page(-1)),
+        (K::VK_NEXT.0, false, Action::Page(1)),
+        (K::VK_HOME.0, false, Action::Home),
+        (K::VK_END.0, false, Action::End),
+        (K::VK_LEFT.0, false, Action::Category(-1)),
+        (K::VK_RIGHT.0, false, Action::Category(1)),
+        (K::VK_BACK.0, false, Action::Backspace),
+        // P1 只读：`Enter` 不落盘，只有「吞掉」这一个答案。
+        (K::VK_RETURN.0, false, Action::Swallow),
+        (K::VK_S.0, true, Action::Swallow),
+    ];
+    for (vk, ctrl, want) in cases {
+        assert_eq!(key_action(vk, ctrl, false, false), want, "vk=0x{vk:02X}");
+    }
+    // 裸逗号是字符而不是快捷键（它要走 `WM_CHAR` 进搜索词）。
+    assert_eq!(key_action(K::VK_OEM_COMMA.0, false, false, false), Action::Swallow);
+}
+
+#[test]
+fn apply_handles_navigation_and_ignores_escape() {
+    let mut page = fresh_page();
+    assert!(!page.apply(Action::Escape, 10), "关闭由 app 处理");
+    assert!(page.apply(Action::Move(1), 10));
+    assert_eq!(page.selected(), 1);
+    assert!(page.apply(Action::Home, 10));
+    assert_eq!(page.selected(), 0);
+    assert!(page.apply(Action::Category(1), 10));
+    assert_eq!(page.category(), 1);
+    assert!(!page.apply(Action::Swallow, 10));
+}
+
+// ── 布局与命中 ────────────────────────────────────────────────────────────
+
+fn area(w: i32, h: i32) -> Rect {
+    Rect {
+        left: 0,
+        top: 0,
+        right: w,
+        bottom: h,
+    }
+}
+
+fn layout_800x600(scale: f32) -> Layout {
+    let page = fresh_page();
+    layout_in(
+        area(800, 600),
+        scale,
+        34,
+        20,
+        Category::COUNT + 1,
+        page.len(),
+        page.selected(),
+        page.first_row(),
+        page.category(),
+    )
+}
+
+#[test]
+fn layout_bands_are_ordered_and_inside_the_panel() {
+    let layout = layout_800x600(1.0);
+    let panel = layout.panel.expect("800×600 必须给出面板");
+    assert!(!layout.search.is_empty());
+    assert!(!layout.footer.is_empty());
+    assert!(layout.search.top >= panel.top);
+    assert!(layout.search.bottom < layout.footer.top);
+    assert!(layout.footer.bottom <= panel.bottom);
+    assert!(layout.categories.len() >= Category::COUNT, "10 个分类行都放得下");
+    let first_row = layout.rows.first().expect("至少要有一行");
+    let last_row = layout.rows.last().unwrap();
+    assert!(
+        first_row.top >= layout.search.bottom,
+        "列表不能压住搜索行"
+    );
+    assert!(
+        last_row.bottom <= layout.footer.top,
+        "列表不能压住说明行"
+    );
+    assert!(
+        first_row.left > layout.category_column.right,
+        "列表在分类列右边"
+    );
+    assert!(layout.category_column.width() >= 100, "分类列不能挤没了");
+    assert_eq!(
+        layout.capacity,
+        list_capacity(panel.height(), 34, 20, 1.0),
+        "布局与滚动必须用同一个容量公式"
+    );
+    // 行是连续的（相邻两行没有缝）：绘制时不涂底也不会露出旧像素。
+    for pair in layout.rows.windows(2) {
+        assert_eq!(pair[0].bottom, pair[1].top);
+    }
+}
+
+#[test]
+fn layout_scales_with_dpi_and_stays_consistent() {
+    let a = layout_800x600(1.0);
+    let b = layout_in(
+        area(1600, 1200),
+        2.0,
+        68,
+        40,
+        Category::COUNT + 1,
+        fresh_page().len(),
+        0,
+        0,
+        0,
+    );
+    // 200% 下所有几何翻倍（±1 px 舍入），行数不变。
+    assert_eq!(a.rows.len().max(1), b.rows.len().max(1));
+    assert_eq!(a.categories.len(), b.categories.len());
+    assert!((b.search.top - a.search.top * 2).abs() <= 2);
+    assert!((b.rows[0].top - a.rows[0].top * 2).abs() <= 2);
+}
+
+#[test]
+fn layout_hit_tests_use_absolute_rows() {
+    let page = fresh_page();
+    let layout = layout_in(
+        area(800, 600),
+        1.0,
+        34,
+        20,
+        Category::COUNT + 1,
+        page.len(),
+        12,
+        7,
+        0,
+    );
+    let row = layout.rows[2];
+    let (cx, cy) = ((row.left + row.right) / 2, (row.top + row.bottom) / 2);
+    assert_eq!(layout.row_at(cx, cy), Some(7 + 2), "返回的是过滤结果里的绝对下标");
+    assert_eq!(layout.row_at(row.left, row.top), Some(9), "左闭");
+    assert_eq!(layout.row_at(row.left - 1, cy), None);
+    assert_eq!(
+        layout.row_at(cx, layout.rows.last().unwrap().bottom),
+        None,
+        "最后一行下面没有行"
+    );
+
+    let cat = layout.categories[3];
+    let (kx, ky) = ((cat.left + cat.right) / 2, cat.top + 2);
+    assert_eq!(layout.category_at(kx, ky), Some(3));
+    // 分类行也是连续的：下一行的上缘就是这一行的下缘（右开区间）。
+    assert_eq!(layout.category_at(kx, cat.bottom), Some(4));
+    let last = layout.categories.last().unwrap();
+    assert_eq!(layout.category_at(kx, last.bottom), None);
+
+    assert!(layout.in_search(layout.search.left + 1, layout.search.top + 1));
+    assert!(!layout.in_search(layout.search.left - 1, layout.search.top + 1));
+    assert!(layout.contains(cx, cy));
+    assert!(!layout.contains(9000, 9000));
+}
+
+#[test]
+fn narrow_windows_shrink_the_category_column_instead_of_the_list() {
+    let layout = layout_in(
+        area(320, 400),
+        1.0,
+        34,
+        20,
+        Category::COUNT + 1,
+        fresh_page().len(),
+        0,
+        0,
+        0,
+    );
+    let panel = layout.panel.unwrap();
+    assert!(layout.category_column.width() < CATEGORY_WIDTH);
+    assert!(
+        layout.rows[0].width() >= 40,
+        "320 px 宽下列表还要能看（实际 {} px）",
+        layout.rows[0].width()
+    );
+    assert!(layout.rows[0].right <= panel.right);
+}
+
+#[test]
+fn empty_area_paints_nothing() {
+    let layout = layout_in(
+        Rect::default(),
+        1.0,
+        34,
+        20,
+        10,
+        5,
+        0,
+        0,
+        0,
+    );
+    assert_eq!(layout.panel, None);
+    assert_eq!(layout.rows.len(), 0);
+    assert_eq!(layout.row_at(0, 0), None);
+}
