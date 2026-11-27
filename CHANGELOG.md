@@ -6,6 +6,20 @@
 
 ## [未发布]
 
+> ### 修复（快速打开扫描时整段持有清单锁）—— 后台私有构建，完成再换入
+>
+> `open_quick_open` 的扫描线程 `job.lock().build(...)` 把共享 `Mutex<Catalog>`
+> 持有整个遍历（20 万文件约 0.3 s）。主线程每次按键 `refresh_quick` 也要拿同一
+> 把锁，于是「按下 Ctrl+P 后马上打字」会卡到扫描结束。
+>
+> **改动**：`spawn_catalog_build` 在线程里建私有 `Catalog`，扫描完成后一次性
+> 换进共享槽；扫描期间主线程锁到的是一份空清单（微秒级）。`Catalog::share_progress`
+> 让新旧清单共用同一个 `Arc<Progress>`，进度仍然实时可见。
+>
+> **验证**：新增 `quick_catalog_build_does_not_hold_the_shared_lock`（阻塞
+> `read_dir`，构建期间 `job.try_lock()` 必须成功）；`cargo test -p
+> projectdocs-shell` **932 passed / 0 failed**。
+
 > ### 修复（结果列表抢走快速打开/搜索条/正文的 Enter）—— 浮层按顺序收键
 >
 > 结果列表的键盘分支排在搜索条与快速打开之前，且不检查有没有选中行。于是

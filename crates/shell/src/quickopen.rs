@@ -484,6 +484,14 @@ impl Catalog {
         self.progress.clone()
     }
 
+    /// **B04**：让一个新清单复用调用方手里的进度句柄。
+    ///
+    /// 后台线程现在先在**私有** `Catalog` 里扫描，完成后再一次性换进共享槽；
+    /// 但进度必须在扫描**过程中**就能被主线程读到，所以两边的 `Arc` 必须是同一个。
+    pub fn share_progress(&mut self, progress: std::sync::Arc<crate::traverse::Progress>) {
+        self.progress = progress;
+    }
+
     /// **批次 3.1**：上一次 [`Catalog::build`] 的遍历统计。
     ///
     /// 它回答「为什么清单里少了东西」：被 `.gitignore` 排除多少、被黑名单跳过多少、

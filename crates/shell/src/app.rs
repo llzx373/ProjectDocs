@@ -2447,36 +2447,21 @@ fn open_quick_open(hwnd: HWND, run: &mut WindowRun) {
     // 扫描线程拿的是**清单容器**与**取消标志**的克隆 —— 不拿 `run`，
     // 也不拿 `HWND`。理由：`WindowRun` 里有 `Document`（主线程独占），
     // 而窗口过程是裸函数指针，任何跨线程的 `HWND` 用法都要自己保证同步。
-    // 这个线程只做一件事：把文件清单写进那个 `Mutex`。
+    //
+    // **B04**：它先建一份**私有** `Catalog` 扫描，完成后再一次性换进共享槽；
+    // 扫描期间主线程仍能锁一下空清单（微秒级），不会等整次遍历。
     if let Some(job) = state.job.clone() {
         let cancel = state.cancel.clone();
-        let hwnd_val = hwnd.0 as usize;
-        // `std::thread::Builder` 而不是 `thread::spawn`：给它一个能认得出的名字
-        // （任务管理器 / 调试器里看得出来），并且**不忽略** `spawn` 的失败 ——
-        // 线程起不来时清单永远建不好，用户会看到「正在建立文件清单…」永远停着。
-        // 失败时把状态如实写回：`scanning` 留在 `false` 且清单是空的，于是
-        // 输入条上那一行会变成「无匹配」（而不是一个骗人的进行中）。
-        let ok = std::thread::Builder::new()
-            .name("pdc-quickopen".into())
-            .spawn(move || {
-                let mut guard = job.lock().unwrap_or_else(|e| e.into_inner());
-                guard.build(&crate::quickopen::RealScanner, &cancel);
-                drop(guard);
-                // 扫描完成 → 让主线程刷一次候选。用 `PostMessageW` 而不是
-                // 「等下一次按键」：用户可能一个键都不按，就盯着「正在建立…」。
-                //
-                // SAFETY: `hwnd_val` 是这个进程自己的窗口；`PostMessageW` 只排队
-                // 一条消息、不碰窗口对象的内容，即使窗口刚被销毁也只是返回错误。
-                unsafe {
-                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                        Some(HWND(hwnd_val as *mut core::ffi::c_void)),
-                        crate::app::WM_PDC_QUICK_READY,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
-                }
-            })
-            .is_ok();
+        let progress = state.progress.clone();
+        let ok = spawn_catalog_build(
+            hwnd,
+            job,
+            root.clone(),
+            progress,
+            cancel,
+            crate::quickopen::RealScanner,
+        )
+        .is_ok();
         if ok {
             // SAFETY: 见 `QuickState::scanning` 的文档。
             let mut s = state;
@@ -2490,6 +2475,53 @@ fn open_quick_open(hwnd: HWND, run: &mut WindowRun) {
     }
     refresh_quick(hwnd, run);
     invalidate(hwnd, DirtyRegion::body_only());
+}
+
+/// **B04**：在后台把文件清单扫进一份私有 `Catalog`，完成后再换进 `job`。
+///
+/// # 为什么不能直接 `job.lock().build(...)`
+///
+/// 那会把共享锁持有整个扫描过程（20 万文件约 0.3 s）。主线程每次按键都要
+/// `job.lock()` 跑 `rank`，于是「按下 Ctrl+P 后打字」会卡到扫描结束。
+/// 现在扫描线程不碰共享锁，主线程在扫描期间锁到的是一份空清单（微秒级）。
+///
+/// `progress` 与 `job` 内部清单共享同一个 `Arc<Progress>`，所以扫描进度仍然
+/// 能在主线程实时读到。
+fn spawn_catalog_build<F>(
+    hwnd: HWND,
+    job: std::sync::Arc<std::sync::Mutex<crate::quickopen::Catalog>>,
+    root: std::path::PathBuf,
+    progress: std::sync::Arc<crate::traverse::Progress>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    scanner: F,
+) -> std::io::Result<std::thread::JoinHandle<()>>
+where
+    F: crate::filetree::DirReader + Send + 'static,
+{
+    let hwnd_val = hwnd.0 as usize;
+    std::thread::Builder::new()
+        .name("pdc-quickopen".into())
+        .spawn(move || {
+            let mut fresh = crate::quickopen::Catalog::new(root);
+            fresh.share_progress(progress);
+            fresh.build(&scanner, &cancel);
+            let mut guard = job.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = fresh;
+            drop(guard);
+            // 扫描完成 → 让主线程刷一次候选。用 `PostMessageW` 而不是
+            // 「等下一次按键」：用户可能一个键都不按，就盯着「正在建立…」。
+            //
+            // SAFETY: `hwnd_val` 是这个进程自己的窗口；`PostMessageW` 只排队
+            // 一条消息、不碰窗口对象的内容，即使窗口刚被销毁也只是返回错误。
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    Some(HWND(hwnd_val as *mut core::ffi::c_void)),
+                    crate::app::WM_PDC_QUICK_READY,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        })
 }
 
 /// 快速打开的根目录：**当前文档所在目录**（不读目录就能算出来）。
@@ -16269,6 +16301,62 @@ mod tests {
         assert!(write_exit_backup_at(&mut run, 1, Some(&dir)).is_some());
         let n = std::fs::read_dir(&dir).unwrap().count();
         assert_eq!(n, 2, "两个脏缓冲必须各有一份备份");
+        drop(gate);
+    }
+
+    #[test]
+    fn quick_catalog_build_does_not_hold_the_shared_lock() {
+        // **B04**：扫描线程在私有 Catalog 里构建；构建期间主线程必须能锁一下
+        // 共享槽（否则按键卡到扫描结束）。
+        use std::sync::mpsc;
+        use std::sync::{Arc, Mutex};
+
+        struct Blocking {
+            started: Mutex<Option<mpsc::Sender<()>>>,
+            release: Mutex<mpsc::Receiver<()>>,
+        }
+        impl crate::filetree::DirReader for Blocking {
+            fn read_dir(&self, _path: &std::path::Path) -> std::io::Result<Vec<(String, bool)>> {
+                if let Some(tx) = self.started.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let _ = self.release.lock().unwrap().recv();
+                Ok(vec![("a.txt".into(), false)])
+            }
+        }
+
+        let gate = with_cell_test();
+        let root = projectdocs_testutil::process_dir("shell/quick-lock");
+        let job = Arc::new(Mutex::new(crate::quickopen::Catalog::new(root.clone())));
+        let progress = job.lock().unwrap().progress();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let scanner = Blocking {
+            started: Mutex::new(Some(started_tx)),
+            release: Mutex::new(release_rx),
+        };
+        let handle = spawn_catalog_build(
+            HWND(std::ptr::null_mut()),
+            job.clone(),
+            root,
+            progress,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            scanner,
+        )
+        .expect("线程必须起得来");
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("扫描线程必须已经进入 read_dir");
+        assert!(
+            job.try_lock().is_ok(),
+            "构建期间共享锁必须可用（主线程要能跑 rank）"
+        );
+        release_tx.send(()).unwrap();
+        handle.join().unwrap();
+        assert!(
+            job.lock().unwrap().is_complete(),
+            "构建完成后清单必须换进共享槽"
+        );
         drop(gate);
     }
 
