@@ -883,6 +883,8 @@ struct AppState {
     /// `paint` 要看它画那一行字），两处只在 [`note_search`] 里一起改 ——
     /// 与 `close_prompt` / `prompt` 同一条纪律。
     search_bar: Option<SearchBar>,
+    /// **E17**：搜索条右侧按钮的命中矩形（上一帧画出去的那份）。
+    search_buttons: Vec<view::SearchButton>,
     /// **B12**：上一个未配对的高代理 UTF-16 码元（`WM_CHAR` 两条消息合成一个
     /// 非 BMP 字符）。没有待配对时为 `None`。
     high_surrogate: Option<u16>,
@@ -1332,6 +1334,7 @@ impl AppState {
             close_prompt: None,
             backup_notice: None,
             search_bar: None,
+            search_buttons: Vec::new(),
             high_surrogate: None,
             wheel_accum: 0,
             colours: Vec::new(),
@@ -11622,6 +11625,30 @@ fn preview_contains(run: &WindowRun, x: i32, y: i32) -> bool {
     })
 }
 
+/// **E17**：命中搜索条右侧按钮并执行对应动作。返回 `true` = 已消费这次点击。
+fn search_button_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32) -> bool {
+    if run.search.is_none() {
+        return false;
+    }
+    let id = with_cell(|c| {
+        c.state
+            .as_ref()
+            .and_then(|s| s.search_buttons.iter().find(|b| b.rect.contains(x, y)).map(|b| b.id))
+    });
+    let Some(id) = id else {
+        return false;
+    };
+    let action = match id {
+        0 => crate::search_panel::Action::Escape,
+        1 => crate::search_panel::Action::ToggleCase,
+        2 => crate::search_panel::Action::ToggleWord,
+        3 => crate::search_panel::Action::Previous,
+        _ => crate::search_panel::Action::Next,
+    };
+    search_action(hwnd, run, action);
+    true
+}
+
 /// **B08**：顶部通道（搜索条 / `Ctrl+G` 输入条）当前是否可见，且点击落在它里面。
 fn top_channel_contains(hwnd: HWND, _run: &WindowRun, x: i32, y: i32) -> bool {
     let prompt_open = with_cell(|c| {
@@ -11731,6 +11758,39 @@ fn tree_click_should_toggle(clicks: u8) -> bool {
     clicks == 1
 }
 
+/// **E17**：搜索条右侧按钮的几何（`id`：0 ×、1 Aa、2 全词、3 ↑、4 ↓）。
+fn search_button_layout(
+    left: i32,
+    right: i32,
+    top: i32,
+    height: i32,
+    scale: f32,
+) -> Vec<view::SearchButton> {
+    const LABELS: [&str; 5] = ["×", "Aa", "W", "↑", "↓"];
+    let w = view::scaled_prompt_height(scale).max(1);
+    let button_w = (w as i32).min((right - left) / 6).max(16);
+    let mut out = Vec::with_capacity(5);
+    let mut x = right - 4;
+    // 视觉顺序（左→右）是 ↑ ↓ Aa W ×；从右往左建。
+    for (slot, id) in [0u8, 2, 1, 4, 3].into_iter().enumerate() {
+        let _ = slot;
+        let rect = crate::chrome::Rect {
+            left: (x - button_w).max(left),
+            top,
+            right: x,
+            bottom: top + height,
+        };
+        out.push(view::SearchButton {
+            label: LABELS[id as usize],
+            rect,
+            id,
+        });
+        x -= button_w + 2;
+    }
+    out.reverse();
+    out
+}
+
 fn apply_click(
     hwnd: HWND,
     run: &mut WindowRun,
@@ -11773,6 +11833,10 @@ fn apply_click(
     }
     // **B08**：预览、搜索条、状态栏都是覆盖层；点击不能穿透到正文。
     if preview_contains(run, x, y) {
+        return;
+    }
+    // **E17**：搜索条右侧按钮先于「整条吞掉」判定。
+    if search_button_click(hwnd, run, x, y) {
         return;
     }
     if top_channel_contains(hwnd, run, x, y) || status_bar_contains(hwnd, x, y) {
@@ -14236,6 +14300,7 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
         x_offset,
         visible_columns,
         caret_on,
+        search_bar_open,
         message,
         pending_dirty,
         prompt,
@@ -14270,6 +14335,7 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
                 s.x_offset,
                 s.viewport.columns,
                 s.caret_on,
+                s.search_bar.is_some(),
                 s.message.clone(),
                 s.pending,
                 // **P6**：正文区顶部那一条的优先级 ——
@@ -14335,6 +14401,27 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
     // 主题的**颜色表**在这里展开一次（`ThemeName → Theme` 是一次数组下标 +
     // 一次 48 字节 memcpy）。`Frame::theme` 拿的是它的引用，整帧不再查表。
     let theme = theme.theme();
+    // **E17**：搜索条按钮几何（只在搜索条开着时画/命中）。
+    let search_buttons = if search_bar_open {
+        let left = tree_panel
+            .as_ref()
+            .map(|p| p.layout.right_edge())
+            .unwrap_or(0);
+        search_button_layout(
+            left,
+            w,
+            chrome_body_top(hwnd),
+            view::scaled_prompt_height(scale),
+            scale,
+        )
+    } else {
+        Vec::new()
+    };
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.search_buttons = search_buttons.clone();
+        }
+    });
     // **D02**：本屏可见行的最大列数（水平滚动条比例与拖动映射用）。
     let scroll_columns = if with_cell(|c| {
         c.state
@@ -14739,6 +14826,7 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
         // （相对正文区左上角，含行号槽与内边距）。`caret_row`/`caret_col`
         // 从 R3 起就是「当前行高亮带」的输入，现在它们由同一个矩形导出 ——
         // 两套坐标不可能再各自漂移。
+        search_buttons: &search_buttons,
         caret_col: caret_px.map(|(x, _, _, _)| x.max(0) as u32).unwrap_or(0),
         caret_on: caret_on,
         caret_row: caret_px
@@ -16452,6 +16540,43 @@ mod tests {
             );
         });
         drop(gate);
+    }
+
+    #[test]
+    fn search_bar_button_click_toggles_case() {
+        // **E17**：点 `Aa` 与按 Alt+C 走同一条动作。
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "search-button-click",
+            ".txt",
+            b"aa\n",
+        );
+        let mut run = run_with_one_document(&file);
+        let hwnd = HWND(std::ptr::null_mut());
+        open_search(hwnd, &mut run, false);
+        let buttons = search_button_layout(0, 800, 0, 28, 1.0);
+        with_cell(|c| c.state.as_mut().unwrap().search_buttons = buttons.clone());
+        let aa = buttons.iter().find(|b| b.id == 1).unwrap();
+        assert!(!run.search.as_ref().unwrap().panel.options().case_sensitive);
+        assert!(search_button_click(
+            hwnd,
+            &mut run,
+            aa.rect.left + 2,
+            aa.rect.top + 2
+        ));
+        assert!(run.search.as_ref().unwrap().panel.options().case_sensitive);
+        drop(gate);
+    }
+
+    #[test]
+    fn search_bar_buttons_have_hit_rects() {
+        // **E17**：五个按钮从搜索条右缘向左排，id 与位置一一对应。
+        let buttons = search_button_layout(0, 800, 28, 28, 1.0);
+        assert_eq!(buttons.len(), 5);
+        assert_eq!(buttons.iter().map(|b| b.id).collect::<Vec<_>>(), vec![3, 4, 1, 2, 0]);
+        assert_eq!(buttons.last().unwrap().rect.right, 796, "最右是 ×");
+        assert!(buttons.iter().all(|b| b.rect.contains(b.rect.left + 1, b.rect.top + 1)));
     }
 
     #[test]

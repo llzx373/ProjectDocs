@@ -303,6 +303,14 @@ pub enum DrawFault {
     FillFailed,
 }
 
+/// **E17**：搜索条上的一个可点按钮（`id` 由 app 解释）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchButton {
+    pub label: &'static str,
+    pub rect: crate::chrome::Rect,
+    pub id: u8,
+}
+
 /// 一帧要画什么。
 pub struct Frame<'a> {
     /// 状态栏那一行（已格式化好的 UTF-16）。
@@ -320,6 +328,8 @@ pub struct Frame<'a> {
     pub top_line: u64,
     /// 打开失败时的提示：画在正文区，替代文本内容。
     pub message: Option<&'a [u16]>,
+    /// **E17**：搜索条右侧按钮（空 = 不是搜索条 / 不画）。
+    pub search_buttons: &'a [SearchButton],
     /// **E12**：光标闪烁相位（`false` = 这一帧不画光标）。
     pub caret_on: bool,
     /// 光标所在列（0 基）。
@@ -3326,6 +3336,33 @@ pub fn draw_frame(
                 &mut rc,
                 DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS,
             );
+            // **E17**：右侧按钮（× / Aa / 全词 / ↑ / ↓）。
+            for button in frame.search_buttons {
+                let r = button.rect;
+                let _ = fill(
+                    hdc,
+                    &res.prompt_edge,
+                    RECT {
+                        left: r.left,
+                        top: r.top + scale_px(3, scale),
+                        right: r.right,
+                        bottom: r.bottom - scale_px(3, scale),
+                    },
+                );
+                let mut label: Vec<u16> = button.label.encode_utf16().collect();
+                let mut lr = RECT {
+                    left: r.left,
+                    top: r.top,
+                    right: r.right,
+                    bottom: r.bottom,
+                };
+                let _ = DrawTextW(
+                    hdc,
+                    &mut label,
+                    &mut lr,
+                    DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX,
+                );
+            }
             SelectObject(hdc, old);
         }
 

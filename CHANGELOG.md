@@ -6,6 +6,22 @@
 
 ## [未发布]
 
+> ### 新增（搜索条可点按钮）
+>
+> 搜索条只有一行文字提示，`×` / `Aa` / 全词 / 上一处 / 下一处只能靠键盘。
+>
+> **改动**：
+> 1. `view::SearchButton` + `Frame::search_buttons`；`draw_frame` 在输入条右缘画
+>    五个按钮（`prompt_edge` 底、居中文字）。
+> 2. 纯函数 `search_button_layout` 从右缘向左排 `× / W / Aa / ↓ / ↑`；
+>    `AppState::search_buttons` 保存上一帧几何。
+> 3. `apply_click` 先命中按钮再吞整条；按钮走与 Alt+C / Alt+W / Enter / Esc
+>    同一个 `search_action`。
+>
+> **验证**：新增 `search_bar_buttons_have_hit_rects`、
+> `search_bar_button_click_toggles_case`；`cargo test -p projectdocs-shell`
+> **995 passed / 0 failed**。
+
 > ### 文档对账（如实列出剩余交互缺口）
 >
 > README 的「现在不能干什么」补上 E15–E18 里尚未做的部分：搜索条按钮鼠标操作、
