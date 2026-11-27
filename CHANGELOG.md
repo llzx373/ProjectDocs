@@ -73,7 +73,8 @@
 >
 > **改动**：
 > 1. `WindowRun::recent_store` 测试注入目录；`record_recent_file` 优先用它。
-> 2. `run_window` 在首帧之后记录启动文件（不影响 T1）。
+> 2. `run_window` 不再记录；主循环在 **T3 打点之后** 调 `record_startup_recent`
+>    补写启动文件（它要读写磁盘，放进启动路径会把 T3 从 ~65 ms 拉到 167 ms）。
 > 3. `settle_save_as` 记录新路径。
 >
 > **验证**：新增 `save_as_records_the_new_path_as_recent`；

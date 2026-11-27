@@ -1661,6 +1661,8 @@ pub struct WindowRun {
     pub recent: Option<RecentState>,
     /// **E04**：最近文件存储目录的测试注入点（`None` = 生产路径）。
     pub recent_store: Option<std::path::PathBuf>,
+    /// **E04**：启动文件的最近记录是否已经补写（必须在 T3 打点之后）。
+    pub startup_recent_recorded: bool,
     /// **批次 3.2（PLAN §5 / FR-3.7）**：项目搜索的结果列表（`None` = 侧边栏没开）。
     ///
     /// # 它与 `tree` **互斥** —— 同一个垂直通道只装得下一个
@@ -6169,7 +6171,7 @@ pub fn run_window(
     // **批次 1.1**：单文档路径等价于 `Documents::single(Buffer::new(..))` ——
     // 一个缓冲、`active = 0`、没有待重建标记。行为与上一版逐字节一致。
     let buffer = crate::documents::Buffer::new(opened, editing, std::path::PathBuf::from(path));
-    let mut run = WindowRun {
+    let run = WindowRun {
         hwnd,
         documents: crate::documents::Documents::single(buffer),
         layer,
@@ -6220,10 +6222,8 @@ pub fn run_window(
         // `main::tests::the_startup_path_never_touches_the_recent_list` 钉住它。
         recent: None,
         recent_store: None,
+        startup_recent_recorded: false,
     };
-    // **E04**：启动时打开的文件也进最近列表（首帧之后，不影响 T1）。
-    let startup_path = run.documents.active().map(|b| b.path().to_path_buf());
-    record_recent_file(&mut run, startup_path.as_deref());
     Ok(run)
 }
 
@@ -6575,6 +6575,17 @@ fn record_recent_file(run: &mut WindowRun, path: Option<&std::path::Path>) {
         .clone()
         .unwrap_or_else(crate::recent::recent_dir);
     record_recent_in(run, &dir, path);
+}
+
+/// **E04**：把启动文件补进最近列表。**必须在 T3 打点之后调用** —— 它要读写
+/// 文件系统，放进启动路径会把 T3 从 ~65 ms 拉到 160 ms（实测回归）。
+pub fn record_startup_recent(run: &mut WindowRun) {
+    if run.startup_recent_recorded {
+        return;
+    }
+    run.startup_recent_recorded = true;
+    let path = run.documents.active().map(|b| b.path().to_path_buf());
+    record_recent_file(run, path.as_deref());
 }
 
 /// [`record_recent_file`] 的内核：目录是参数。
@@ -15918,6 +15929,7 @@ mod tests {
             // **批次 2.4**：测试里也不读最近文件 —— 与启动路径同一个初值。
             recent: None,
             recent_store: None,
+            startup_recent_recorded: false,
         };
         // **批次 4.4 补**：把这份初值真的装进 `CELL`，与 `push_file` 的结尾同一条纪律。
         //
