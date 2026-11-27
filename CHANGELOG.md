@@ -6,6 +6,18 @@
 
 ## [未发布]
 
+> ### 修复（取消等长保存仍说「文件未改动」）
+>
+> 等长档是**原位写**：用户在写入过程中按 `Esc`，已经写下去的字节不会回滚，
+> 但状态栏固定显示「保存已取消（文件未改动）」—— 与事实不符。
+>
+> **改动**：`cancelled_text` 改为「已开始的写入可能只写了一部分，请重新保存」；
+> 全量档有临时文件兜底，同一句也成立。
+>
+> **验证**：更新 `failed_and_cancelled_text_are_different_and_readable`
+> （必须含「只写了一部分」「重新保存」）；`cargo test -p projectdocs-shell`
+> **983 passed / 0 failed**。
+
 > ### 修复（另存为对话框不跟随当前目录/扩展名）
 >
 > `GetSaveFileNameW` 没设 `lpstrInitialDir` / `lpstrDefExt`：用户在 `F:\work`

@@ -149,8 +149,12 @@ fn failed_and_cancelled_text_are_different_and_readable() {
     let cancelled = cancelled_text();
     assert!(cancelled.contains("取消"), "{cancelled}");
     assert!(
-        cancelled.contains("文件未改动"),
-        "取消要说明文件没被改：{cancelled}"
+        cancelled.contains("只写了一部分"),
+        "等长档取消可能已写一半，不能声称文件未改动：{cancelled}"
+    );
+    assert!(
+        cancelled.contains("重新保存"),
+        "取消后要告诉用户下一步：{cancelled}"
     );
     assert_ne!(failed, cancelled, "两种结果的措辞必须不同");
 }
