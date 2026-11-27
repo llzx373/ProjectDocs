@@ -3434,6 +3434,9 @@ fn run_with_title(
                 // 代价是每轮一次无争用的 `Mutex::lock` + 一个原子读。
                 app::poll_save(run.hwnd, &mut run);
                 app::poll_status(run.hwnd, &mut run);
+                if app::take_caret_tick() {
+                    app::blink_caret(run.hwnd, &mut run);
+                }
                 // **P7**：搜索进度/完成。与保存同一条形状（每轮都查 —— 后台线程
                 // 只写共享状态、不 PostMessage，而搜索常在几毫秒内完成）。
                 app::poll_search(run.hwnd, &mut run);

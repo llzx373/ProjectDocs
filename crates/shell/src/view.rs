@@ -320,7 +320,9 @@ pub struct Frame<'a> {
     pub top_line: u64,
     /// 打开失败时的提示：画在正文区，替代文本内容。
     pub message: Option<&'a [u16]>,
-    /// 光标所在列（0 基）。只读阶段恒为 0。
+    /// **E12**：光标闪烁相位（`false` = 这一帧不画光标）。
+    pub caret_on: bool,
+    /// 光标所在列（0 基）。
     pub caret_col: u32,
     /// 光标所在行（相对可见区，0 基）。
     pub caret_row: u32,
@@ -3147,6 +3149,7 @@ pub fn draw_frame(
                 // 白色、浅色主题是黑色 —— 那正是「改成运行时取值」要解决的问题之一：
                 // 白光标画在白底上等于没有光标）；当前行另有一条行首竖线
                 // （`ui.current_line_edge`）作为更柔和的锚点。
+                if frame.caret_on {
                 if (frame.caret_row as usize) < draw_n {
                     let cy = text_top + frame.caret_row as i32 * geo.row_h;
                     // 行首竖线（贴着行号槽右缘，与正文左缘对齐）。
@@ -3212,6 +3215,7 @@ pub fn draw_frame(
                             bottom: (ey + eh.max(2) - 1).min(body_h),
                         },
                     );
+                }
                 }
                 SelectObject(hdc, old_body);
             }

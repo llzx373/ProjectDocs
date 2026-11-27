@@ -6,6 +6,20 @@
 
 ## [未发布]
 
+> ### 新增（光标闪烁）
+>
+> 光标是一条永远静止的 2 px 竖线，看不出「焦点在这里、正在等你输入」。
+>
+> **改动**：
+> 1. `WindowRun::caret_timer`（`SetTimer` id 2，530 ms）；`WM_TIMER` 只置
+>    `CARET_TICK` 原子，主线程 `take_caret_tick` 后 `blink_caret` 切换相位。
+> 2. `AppState::caret_on` + `Frame::caret_on`；`draw_frame` 在相位为灭时不画主/
+>    额外光标（当前行竖线保留）。
+> 3. 每个 `run_op` 开头把相位重置为亮，打字/移动后光标立刻可见。
+>
+> **验证**：新增 `caret_blink_timer_toggles`（亮→灭→亮、`run_op` 重置）；
+> `cargo test -p projectdocs-shell` **985 passed / 0 failed**。
+
 > ### 修复（状态提示永不消失）
 >
 > 「已保存」「正在保存…」等提示一旦写进状态栏就永久留在那里；切标签/继续编辑

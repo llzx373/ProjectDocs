@@ -823,6 +823,8 @@ struct AppState {
     scroll_columns: u32,
     /// **E08**：状态提示的过期时刻（`None` = 没有提示）。
     status_deadline: Option<std::time::Instant>,
+    /// **E12**：光标当前是否可见（闪烁相位）。
+    caret_on: bool,
     /// **D01**：上一帧画出的滚动条几何（命中/拖动读它）。
     scrollbar_last: Option<crate::scrollbar::Layout>,
     /// **D02**：水平滚动条几何与拖动状态。
@@ -1316,6 +1318,7 @@ impl AppState {
             x_offset: 0,
             scroll_columns: 0,
             status_deadline: None,
+            caret_on: true,
             scrollbar_last: None,
             hscrollbar_last: None,
             hscrollbar_drag: false,
@@ -1502,6 +1505,8 @@ pub struct WindowRun {
     /// 留在 `WindowRun` 而不是 `Buffer`：它是**一个窗口**的定时器（`SetTimer` 绑在
     /// `HWND` 上），不是某个文件的。批次 1.2 切换标签时不该重装它。
     pub index_timer: Option<Timer>,
+    /// **E12**：光标闪烁定时器（530 ms，绑在窗口上）。
+    pub caret_timer: Option<Timer>,
     /// **P5**：窗口标题的模板（`ProjectDocs — <路径>`）。
     ///
     /// 保存成功后要按「有没有未保存改动」重新拼标题（`*` 前缀），所以得记住原始
@@ -6154,6 +6159,7 @@ pub fn run_window(
         first_frame,
         committed,
         index_timer: timer,
+        caret_timer: Timer::every(hwnd, CARET_TIMER_ID, 530),
         title_base: title.to_string(),
         title_shown: String::new(),
         asking_close: false,
@@ -7413,6 +7419,8 @@ fn t1_hint_ms() -> u64 {
 
 /// 索引进度定时器的 id（Win32 允许 1..=0x7FFF，取一个不与系统冲突的值）。
 const INDEX_TIMER_ID: usize = 1;
+/// **E12**：光标闪烁定时器 id（与索引定时器分开）。
+const CARET_TIMER_ID: usize = 2;
 
 /// 轮询间隔（毫秒）。
 ///
@@ -7427,6 +7435,8 @@ const INDEX_POLL_MS: u32 = 60;
 /// 拿不到 `WindowRun`；而轮询需要 `&mut WindowRun`，它那时正被 `main` 借走。
 /// 所以协议是：`WndProc` 只置标志，真正的轮询由主线程在消息派发的间隙做。
 static INDEX_TIMER_HIT: AtomicBool = AtomicBool::new(false);
+/// **E12**：光标闪烁的「该切换了」标志（与索引定时器同一条形状）。
+static CARET_TICK: AtomicBool = AtomicBool::new(false);
 
 /// 主线程侧：取一次「该轮询了」标志并清掉。
 pub fn take_index_timer_hit() -> bool {
@@ -7465,7 +7475,30 @@ pub fn take_size_pending() -> bool {
 fn note_index_timer(id: usize) {
     if id == INDEX_TIMER_ID {
         INDEX_TIMER_HIT.store(true, std::sync::atomic::Ordering::Relaxed);
+    } else if id == CARET_TIMER_ID {
+        CARET_TICK.store(true, std::sync::atomic::Ordering::Relaxed);
     }
+}
+
+/// **E12**：取一次光标闪烁标志。
+pub fn take_caret_tick() -> bool {
+    CARET_TICK.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// 闪烁的下一个相位（纯函数，测试用）。
+fn blink_toggle(on: bool) -> bool {
+    !on
+}
+
+/// **E12**：定时器到点，切换光标相位并只重画正文区。
+pub fn blink_caret(hwnd: HWND, _run: &mut WindowRun) {
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.caret_on = blink_toggle(s.caret_on);
+            s.pending = DirtyRegion::body_only();
+        }
+    });
+    invalidate(hwnd, DirtyRegion::body_only());
 }
 
 /// 后台索引完成时被调用的检查点。
@@ -10393,6 +10426,12 @@ fn dispatch_command(hwnd: HWND, run: &mut WindowRun, command: crate::commands::C
 
 /// 主线程执行一个动作。
 pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
+    // **E12**：任何操作都让光标立即可见（闪烁从「亮」重新开始）。
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.caret_on = true;
+        }
+    });
     // **B10**：`Ctrl+R` 的确认只对**紧接着的下一次** `Reload` 有效。任何别的
     // 动作（移动、打字、切标签、点鼠标……）都必须把它清掉；否则用户第一次
     // Ctrl+R 后做了别的事，很久以后再按一次会直接丢掉未保存内容。
@@ -14123,6 +14162,7 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
         total_lines,
         x_offset,
         visible_columns,
+        caret_on,
         message,
         pending_dirty,
         prompt,
@@ -14156,6 +14196,7 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
                 s.total_lines,
                 s.x_offset,
                 s.viewport.columns,
+                s.caret_on,
                 s.message.clone(),
                 s.pending,
                 // **P6**：正文区顶部那一条的优先级 ——
@@ -14626,6 +14667,7 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
         // 从 R3 起就是「当前行高亮带」的输入，现在它们由同一个矩形导出 ——
         // 两套坐标不可能再各自漂移。
         caret_col: caret_px.map(|(x, _, _, _)| x.max(0) as u32).unwrap_or(0),
+        caret_on: caret_on,
         caret_row: caret_px
             .map(|(_, y, _, h)| ((y / h.max(1)).max(0)) as u32)
             .unwrap_or(0),
@@ -15812,6 +15854,7 @@ mod tests {
             first_frame: FrameStats::default(),
             committed: true,
             index_timer: None,
+            caret_timer: None,
             title_base: "ProjectDocs — test".into(),
             title_shown: String::new(),
             asking_close: false,
@@ -16333,6 +16376,30 @@ mod tests {
                 "保存后标签脏点必须清掉"
             );
         });
+        drop(gate);
+    }
+
+    #[test]
+    fn caret_blink_timer_toggles() {
+        // **E12**：定时器一次切换一个相位；run_op 把相位重置为亮。
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "caret-blink",
+            ".txt",
+            b"aa\n",
+        );
+        let mut run = run_with_one_document(&file);
+        let hwnd = HWND(std::ptr::null_mut());
+        assert!(with_cell(|c| c.state.as_ref().unwrap().caret_on));
+        blink_caret(hwnd, &mut run);
+        assert!(!with_cell(|c| c.state.as_ref().unwrap().caret_on));
+        blink_caret(hwnd, &mut run);
+        assert!(with_cell(|c| c.state.as_ref().unwrap().caret_on));
+        blink_caret(hwnd, &mut run);
+        run_op(hwnd, &mut run, ScrollOp::Scroll(crate::scroll::ScrollRequest::Lines(1)));
+        assert!(with_cell(|c| c.state.as_ref().unwrap().caret_on));
+        assert_eq!(blink_toggle(true), false);
         drop(gate);
     }
 
