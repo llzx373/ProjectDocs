@@ -6,6 +6,23 @@
 
 ## [未发布]
 
+> ### 新增（P6 第一步：版本迁移与设置导入 / 导出）
+>
+> **交付**：
+> 1. `settings::VERSION = 1` + `stored_version` / `migrate`：`version` 缺省按 0 处理，
+>    迁移**只做加法**（补版本号，不删键、不改值），更高版本不降级；`load_at` 读入时
+>    在内存里补到当前版本，下一次保存自然写回。
+> 2. `merge_into`：导入覆盖同名键、导入文件没提到的键保留；未知键原样导入并计数；
+>    **已知键的非法值跳过**并带 schema 的错误原句（一次导入不该把设置页变成一片红）。
+> 3. `--export-settings <路径>` / `--import-settings <路径>`：在 `args::parse`
+>    **之前**处理（不打开窗口）；两个都给 = 先合并再导出；`--import-settings`
+>    写到默认位置，`--export-settings` 写当前生效设置。CLI 帮助同步。
+>
+> **验证**：`cargo test -p projectdocs-shell`（1184 passed / 1 ignored）——
+> 迁移幂等 / 不降级、合并的四个计数（updated / added / unknown / invalid）、
+> 导出带 `version` 且导入往返、目标原有键保留、读不到的导入文件不动目标、
+> CLI 只认这两个开关（缺路径 = 退出码 2）。
+>
 > ### 新增（P5 第二步：自定义键位真的生效）
 >
 > `keymap.custom`（文本，默认空 = 不绑）成为 schema 项（**需重启**）。

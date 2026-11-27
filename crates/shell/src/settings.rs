@@ -179,7 +179,10 @@ pub fn load_at(path: &std::path::Path) -> Option<Settings> {
         return None;
     }
     let text = std::fs::read_to_string(path).ok()?;
-    Some(Settings::parse(&text))
+    let mut settings = Settings::parse(&text);
+    // **P6**：读进来的旧文件在内存里补到当前版本；用户下一次保存时写回。
+    migrate(&mut settings);
+    Some(settings)
 }
 
 /// 临时文件路径：与目标**同目录、同主名**，加 `.pdcset.<pid>` 后缀。
@@ -249,10 +252,273 @@ pub fn resolve_convert_limit_in(env: Option<&str>, file: Option<&Settings>) -> R
     Resolved { value: 1024, origin: Origin::Default }
 }
 
+/// **P6**：设置文件的格式版本（`version=N`）。
+///
+/// # 为什么是「缺省也算 0」
+///
+/// 早期的设置文件没有这一行；把它当成 0 之后，「没有 version」与「version=0」走
+/// 同一条迁移路径，不需要两套判断。
+pub const VERSION: u64 = 1;
+
+/// 文件里写的版本（缺省 / 非法 → 0）。
+pub fn stored_version(settings: &Settings) -> u64 {
+    settings
+        .get("version")
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// 逐版迁移（目前只有 0 → 1：补上 `version`）。返回**是否改动过**。
+///
+/// 迁移只做**加法**：不删用户的键、不改已有值。更高版本（用户手改出来的
+/// `version=99`）不降级 —— 那会被当成「未来版本」，本次运行按原样读，不写回。
+pub fn migrate(settings: &mut Settings) -> bool {
+    let stored = stored_version(settings);
+    if stored >= VERSION {
+        return false;
+    }
+    settings.set("version", VERSION.to_string());
+    true
+}
+
+/// 一次导入的结果（`--import-settings` 与设置页将来都可能用）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImportReport {
+    /// 覆盖了已有键。
+    pub updated: usize,
+    /// 新增的键。
+    pub added: usize,
+    /// 导入文件里**不是已知设置**的键（照样导入，向前兼容）。
+    pub unknown: usize,
+    /// 已知键但值非法 —— 跳过并在 `invalid` 里带原因。
+    pub invalid: Vec<(String, String)>,
+    /// 是否补写了版本号。
+    pub migrated: bool,
+}
+
+impl ImportReport {
+    /// 一行给人看的话（CLI 直接打印）。
+    pub fn summary(&self) -> String {
+        let mut s = format!("导入 {} 个键（新增 {}，覆盖 {}", self.updated + self.added, self.added, self.updated);
+        if self.unknown > 0 {
+            s.push_str(&format!("，未知键 {} 个已原样保留", self.unknown));
+        }
+        if !self.invalid.is_empty() {
+            s.push_str(&format!("，跳过 {} 个非法值", self.invalid.len()));
+        }
+        if self.migrated {
+            s.push_str("，已补写版本号");
+        }
+        s.push('）');
+        s
+    }
+}
+
+/// 把 `imported` 合并进 `base`：导入的键覆盖同名键，其余保留。
+///
+/// 已知键按 schema 校验；非法值**不写**（否则一次导入就能把设置页变成一片红）。
+pub fn merge_into(base: &mut Settings, imported: &Settings) -> ImportReport {
+    let mut report = ImportReport::default();
+    for (key, value) in &imported.values {
+        match crate::settings_schema::spec(key) {
+            Some(spec) => match crate::settings_schema::parse(spec, value) {
+                Ok(_) => {
+                    if base.get(key).is_some() {
+                        report.updated += 1;
+                    } else {
+                        report.added += 1;
+                    }
+                    base.set(key, value.clone());
+                }
+                Err(e) => report
+                    .invalid
+                    .push((key.clone(), e.message(spec))),
+            },
+            None => {
+                report.unknown += 1;
+                if base.get(key).is_some() {
+                    report.updated += 1;
+                } else {
+                    report.added += 1;
+                }
+                base.set(key, value.clone());
+            }
+        }
+    }
+    report.migrated = migrate(base);
+    report
+}
+
+/// 导出到 `path`：当前设置（含未保存的默认值）+ 版本号，原子写。
+pub fn export_to(path: &std::path::Path, settings: &Settings) -> std::io::Result<()> {
+    let mut out = settings.clone();
+    migrate(&mut out);
+    out.save_to(path)
+}
+
+/// 从 `source` 导入到 `target`（目标文件是设置文件本身）。
+///
+/// 读不到 `source` → `Err`；目标写失败也 `Err`，且旧目标**原样保留**
+/// （`save_to` 的原子替换保证）。
+pub fn import_to(
+    source: &std::path::Path,
+    target: &std::path::Path,
+) -> std::io::Result<ImportReport> {
+    let imported = load_at(source).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("读不到导入文件：{}", source.display()),
+        )
+    })?;
+    let mut base = load_at(target).unwrap_or_default();
+    let report = merge_into(&mut base, &imported);
+    base.save_to(target)?;
+    Ok(report)
+}
+
+/// **P6**：`--export-settings <路径>` / `--import-settings <路径>`。
+///
+/// 在 `args::parse` **之前**处理：这两个开关不打开窗口，也不需要 `ParsedArgs`
+/// 的四个构造点各加一个字段。返回 `Some(退出码)` = 本次进程只干这件事。
+pub fn cli(argv: &[String]) -> Option<i32> {
+    let mut export = None;
+    let mut import = None;
+    let mut saw_flag = false;
+    let mut i = 0;
+    while i < argv.len() {
+        match argv[i].as_str() {
+            "--export-settings" => {
+                saw_flag = true;
+                export = argv.get(i + 1).cloned();
+            }
+            "--import-settings" => {
+                saw_flag = true;
+                import = argv.get(i + 1).cloned();
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if !saw_flag {
+        return None;
+    }
+    if export.is_none() && import.is_none() {
+        eprintln!("settings：--export-settings / --import-settings 都需要一个路径");
+        return Some(2);
+    }
+    // 三种组合：只导出（默认设置 → 指定路径）、只导入（指定文件 → 默认位置）、
+    // 两个都给（先合并再导出到第一个路径）。
+    let result = match (export, import) {
+        (Some(out), Some(src)) => {
+            import_to(std::path::Path::new(&src), std::path::Path::new(&out)).map(|r| r.summary())
+        }
+        (Some(out), None) => {
+            let base = load().unwrap_or_default();
+            export_to(std::path::Path::new(&out), &base)
+                .map(|_| {
+                    let mut clone = base.clone();
+                    migrate(&mut clone);
+                    format!("导出 {} 个键", clone.values.len())
+                })
+        }
+        (None, Some(src)) => {
+            let Some(target) = path() else {
+                eprintln!("settings：取不到 LOCALAPPDATA，没有默认设置位置");
+                return Some(1);
+            };
+            import_to(std::path::Path::new(&src), &target).map(|r| r.summary())
+        }
+        (None, None) => unreachable!(),
+    };
+    match result {
+        Ok(summary) => {
+            println!("settings：{summary}");
+            Some(0)
+        }
+        Err(e) => {
+            eprintln!("settings：{e}");
+            Some(1)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn version_migration_is_additive_and_idempotent() {
+        let mut s = Settings::parse("theme=light\nfuture_key=1\n");
+        assert_eq!(stored_version(&s), 0);
+        assert!(migrate(&mut s), "0 → 1 要补版本号");
+        assert_eq!(s.get("version"), Some("1"));
+        assert_eq!(s.get("theme"), Some("light"));
+        assert_eq!(s.get("future_key"), Some("1"), "迁移只做加法");
+        assert!(!migrate(&mut s), "已经是 1 就不再动");
+        // 更高的版本（用户手改 / 未来版本）不降级。
+        let mut s = Settings::parse("version=99\ntheme=dark\n");
+        assert!(!migrate(&mut s));
+        assert_eq!(s.get("version"), Some("99"));
+    }
+
+    #[test]
+    fn merge_counts_updated_added_unknown_and_invalid() {
+        let mut base = Settings::parse("theme=dark\nwrap=false\n");
+        let imported = Settings::parse(
+            "theme=light\nsave_encoding_target=bogus\nkeymap.custom=ctrl+p=quick_open\nfuture.key=1\n",
+        );
+        let report = merge_into(&mut base, &imported);
+        assert_eq!(report.updated, 1, "theme 覆盖");
+        assert_eq!(report.added, 2, "keymap.custom + future.key；版本号算「迁移」");
+        assert_eq!(report.unknown, 1, "future.key 不是已知设置，照导入并记未知");
+        assert_eq!(report.invalid.len(), 1, "bogus 枚举值被跳过");
+        assert_eq!(base.get("theme"), Some("light"));
+        assert_eq!(base.get("wrap"), Some("false"), "导入文件没提到的键要保留");
+        assert_eq!(base.get("save_encoding_target"), None, "非法值不写");
+        assert_eq!(base.get("version"), Some("1"), "导入时补版本号");
+        assert!(report.summary().contains("已补写版本号"));
+    }
+
+    #[test]
+    fn export_and_import_round_trip_through_files() {
+        let dir = projectdocs_testutil::TempDir::new("shell/settings", "p6-roundtrip");
+        let out = dir.path().join("exported.txt");
+        let mut s = Settings::parse("theme=light\nwrap=true\n");
+        export_to(&out, &s).unwrap();
+        let text = std::fs::read_to_string(&out).unwrap();
+        assert!(text.contains("version=1"), "导出必须带版本号：{text}");
+        assert!(text.contains("theme=light"));
+
+        let target = dir.path().join("target.txt");
+        std::fs::write(&target, "theme=dark\nindent.width=2\n").unwrap();
+        let report = import_to(&out, &target).unwrap();
+        assert!(report.invalid.is_empty());
+        let merged = load_at(&target).unwrap();
+        assert_eq!(merged.get("theme"), Some("light"), "导入覆盖");
+        assert_eq!(merged.get("wrap"), Some("true"), "导入新增");
+        assert_eq!(merged.get("indent.width"), Some("2"), "目标里原有的键保留");
+
+        // 读不到的导入文件 → 错误，目标文件不被碰。
+        let err = import_to(&dir.path().join("missing.txt"), &target);
+        assert!(err.is_err());
+        assert_eq!(load_at(&target).unwrap().get("theme"), Some("light"));
+    }
+
+    #[test]
+    fn the_cli_only_answers_the_two_settings_flags() {
+        assert_eq!(cli(&[]), None);
+        assert_eq!(cli(&["--version".into()]), None);
+        assert_eq!(cli(&["--export-settings".into()]), Some(2), "缺路径是用法错误");
+        let dir = projectdocs_testutil::TempDir::new("shell/settings", "p6-cli");
+        let out = dir.path().join("cli-export.txt");
+        let code = cli(&[
+            "--export-settings".into(),
+            out.display().to_string(),
+        ]);
+        assert_eq!(code, Some(0));
+        let text = std::fs::read_to_string(&out).unwrap();
+        assert!(text.contains("version=1"));
+    }
     #[test]
     fn limit_precedence_is_env_then_file_then_default() {
         assert_eq!(

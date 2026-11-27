@@ -119,6 +119,10 @@ ProjectDocs editor {VERSION} — 启动极快、打开时间与文件大小无�
       --diff <a> <b>     输出 a → b 的行级统一 diff，不开窗口
                          成功即退出 0（文件相同也是 0；差异由输出表达）。
                          --json 时一行 JSON，`unified_diff` 是同一份 diff。
+      --export-settings <路径>
+                         把当前设置（含 version）写到指定文件后退出
+      --import-settings <路径>
+                         把指定文件合并进默认设置并写回（导入的键覆盖同名键）
 
 其他：
       --quit-without-save

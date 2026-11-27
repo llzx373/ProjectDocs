@@ -366,6 +366,18 @@ fn main() -> ExitCode {
     let mut trace = StartupTrace::new(proc_start);
     trace.mark("main_enter");
 
+    // **P6**：`--export-settings` / `--import-settings`（不打开窗口）。
+    // 必须在 `args::parse` 之前：这两个开关不属于 `ParsedArgs`。
+    if let Some(code) = settings::cli(
+        &std::env::args_os()
+            .skip(1)
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect::<Vec<_>>(),
+    ) {
+        trace.mark("settings_cli");
+        return ExitCode::from(code as u8);
+    }
+
     let parsed = match args::parse(std::env::args_os().skip(1)) {
         Ok(p) => p,
         Err(e) => {
