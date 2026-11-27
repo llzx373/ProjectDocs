@@ -6,6 +6,17 @@
 
 ## [未发布]
 
+> ### 测试（设置页像素验收第 4 条：列表空白区）
+>
+> 新增 `settings_list_stops_at_the_last_row_instead_of_painting_stale_bands`：
+> 页面容量 8 行、实际只有 3 行时，第 4 行开始必须回到页面底 —— 既不是选中条，
+> 也不是上一行残留的底色。这条断言覆盖「按分类 / 搜索过滤后行变少」的视觉风险，
+> 那正是自绘列表最容易留下旧像素的地方。
+>
+> **验证**：`cargo test -p projectdocs-shell`（1191 passed / 1 ignored）；像素验收
+> 计数从 12 条更新为 13 条（设置页 4 + 行号槽 2 + 状态栏 2 + 滚动条 1 + 字号 1 +
+> 字体族 1 + 关闭格 1 + 单标签 1）。
+
 > ### 新增（P5 第三步：`keymap.preset` 键位预设）
 >
 > `keymap.preset`（`default` / `vscode`，默认 `default`，**需重启**）成为可改的

@@ -1468,3 +1468,88 @@ fn settings_page_without_rows_still_paints_the_frame_and_search_line() {
         "没有匹配项时说明行也要画（那正是「没有匹配」的提示）"
     );
 }
+
+/// **P6 收尾**：列表只有 3 行、页面却给了 8 行的容量 —— 第 4 行开始的空白区必须
+/// 回到页面底，不能残留上一帧的选中条 / 行底色（那是「按分类过滤后看不出变化」
+/// 这类 bug 的像素形态）。
+#[test]
+fn settings_list_stops_at_the_last_row_instead_of_painting_stale_bands() {
+    let theme = Theme::ALL[0];
+    let status = to_wide("ok");
+    let rows = vec![row("body")];
+    let area = crate::settings_page::Rect {
+        left: 0,
+        top: 0,
+        right: 800,
+        bottom: 300,
+    };
+    let layout = crate::settings_page::layout_in(
+        area,
+        1.0,
+        34,
+        20,
+        crate::settings_page::Category::COUNT + 1,
+        3,
+        0,
+        0,
+        0,
+    );
+    assert!(
+        layout.capacity >= 5,
+        "这条测试要的是「容量大于行数」，实际容量 {}",
+        layout.capacity
+    );
+    let panel = super::SettingsPanel {
+        layout: layout.clone(),
+        search: to_wide("设置 · 搜索："),
+        categories: (0..crate::settings_page::Category::COUNT + 1)
+            .map(|i| to_wide(&format!("分类 {i}")))
+            .collect(),
+        rows: vec![
+            super::SettingsRow {
+                key: to_wide("convert_limit_mb"),
+                value: to_wide("1024 MB"),
+                source: to_wide("默认值"),
+            },
+            super::SettingsRow {
+                key: to_wide("theme"),
+                value: to_wide("dark"),
+                source: to_wide("设置文件"),
+            },
+            super::SettingsRow {
+                key: to_wide("wrap"),
+                value: to_wide("关"),
+                source: to_wide("当前会话"),
+            },
+        ],
+        footer: to_wide("说明：保存时转码上限"),
+    };
+    let mut frame = blank(&theme, &status, &rows);
+    frame.settings = Some(&panel);
+    let (canvas, stats) = render(&frame, 800, 300);
+    assert_eq!(stats.settings_rows_drawn, 3, "只画三行");
+
+    // 选中第 0 行：它的底是选中色，第 1 行开始就不是。
+    assert_eq!(
+        canvas.at(layout.rows[0].right - 5, layout.rows[0].top + 2),
+        rgb(theme.ui.selection_bg),
+        "选中行的底"
+    );
+    let idle = layout.rows[1];
+    assert_eq!(
+        canvas.at(idle.right - 5, idle.top + 2),
+        rgb(theme.ui.tab_active_bg),
+        "非选中行的底"
+    );
+    // 第 3 行之后（容量还够）必须是页面底，不是选中条，也不是行底色。
+    let below = crate::settings_page::Rect {
+        left: layout.rows[0].left,
+        top: layout.rows[2].bottom + 2,
+        right: layout.rows[0].right,
+        bottom: layout.footer.top,
+    };
+    assert!(below.height() >= 4, "空白区太小，测试没意义");
+    let probe = canvas.at(below.right - 5, below.top + 1);
+    assert_eq!(probe, rgb(theme.ui.tab_active_bg), "空白区回到页面底");
+    assert_ne!(probe, rgb(theme.ui.selection_bg), "空白区不能残留选中条");
+}
