@@ -6,6 +6,19 @@
 
 ## [未发布]
 
+> ### 修复（搜索条里的 `Alt` 用了全局键盘状态）
+>
+> `key_ops` 的搜索条分支自己调用 `GetKeyState(VK_MENU)`，而不是用调用方传进来的
+> `alt` —— 于是这个「纯函数」有一半在读全局键盘：单元测试控制不了真实 `Alt`，
+> 在系统里 `Alt` 恰好按着的机器上 `Ctrl+W` 会被翻成 `Alt+W`（全词开关），
+> `intercepting_modes_swallow_tab_and_sidebar_keys` 随机变红。
+>
+> **改动**：删掉那次重读，直接用参数 `alt`（`handle_key` 本来就用 `GetKeyState`
+> 算好再传进来）。
+>
+> **验证**：该测试此前在本机稳定复现失败（`git stash` 掉的干净 HEAD 也失败），
+> 修好后通过；`cargo test -p projectdocs-shell` 全绿。
+
 > ### 变更（`--save-as` 统一成导出，一律不开窗口）
 >
 > 同一个参数以前有两种意思：带 `--encoding` / `--eol` 时是**导出**（不开窗口、不接管

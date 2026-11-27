@@ -9897,8 +9897,13 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
     // ③ 退格单独走一个 `ScrollOp`（它不需要翻译成 `Action`，与输入条同一条通道）。
     if search_open() {
         let replace = search_replace_mode();
-        // `Alt` 用同一套 `GetKeyState` 判据（最高位才是「当前按下」）。
-        let alt = (unsafe { K::GetKeyState(K::VK_MENU.0 as i32) } as u16 & 0x8000) != 0;
+        // **E25**：`Alt` 用**参数**里的 `alt`，不再自己调 `GetKeyState`。
+        //
+        // 那一版让 `key_ops` 变成「一半纯、一半读全局键盘」：它的单元测试无法控制
+        // 真实的 `Alt`，于是在「系统里 `Alt` 恰好按着」的机器上 `Ctrl+W` 会被翻成
+        // `Alt+W`（= 全词开关），`intercepting_modes_swallow_tab_and_sidebar_keys`
+        // 随机变红。调用方 `handle_key` 本来就是用 `GetKeyState` 算出 `alt` 再传进来，
+        // 这里重读一次只是把同一个事实读两遍。
         // **批次 2.2**：搜索条开着时 `Ctrl+P` 被吞掉（它只会是「快速打开」——
         // 而两者占同一条通道）。这里显式列出来而不是依赖 `key_action` 的兜底：
         // 那个函数的兜底确实会 `Swallow`，但**它不看 `Ctrl`** —— 一行明确的
