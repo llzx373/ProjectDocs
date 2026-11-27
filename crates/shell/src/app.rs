@@ -864,6 +864,9 @@ struct AppState {
     /// `paint` 要看它画那一行字），两处只在 [`note_search`] 里一起改 ——
     /// 与 `close_prompt` / `prompt` 同一条纪律。
     search_bar: Option<SearchBar>,
+    /// **B12**：上一个未配对的高代理 UTF-16 码元（`WM_CHAR` 两条消息合成一个
+    /// 非 BMP 字符）。没有待配对时为 `None`。
+    high_surrogate: Option<u16>,
     /// **P8**：当前视口每一行的颜色区间（与 `viewport.rows` **一一对应**）。
     ///
     /// # 为什么放在 `AppState`（窗口过程能看到的地方）而不是 `WindowRun`
@@ -1296,6 +1299,7 @@ impl AppState {
             close_prompt: None,
             backup_notice: None,
             search_bar: None,
+            high_surrogate: None,
             colours: Vec::new(),
             // 启动默认值由 `PDC_THEME` 决定（见 `crate::theme::from_env` 的文档）。
             // 在这里读一次而不是每次绘制：环境变量只在启动时可信，而且
@@ -7631,8 +7635,14 @@ unsafe extern "system" fn wnd_proc(
             // **A06**：字符与按键走同一张模式表。关窗确认面板开着时一个字符都不能
             // 进文档（否则按 S 会同时插入 s，保存快照不含它 → edited_during 留在
             // 面板里）。菜单开着时同理。
-            let ch = (wparam.0 & 0xFFFF) as u16;
-            if let Some(c) = char::from_u32(u32::from(ch)) {
+            let unit = (wparam.0 & 0xFFFF) as u16;
+            let decoded = with_cell(|cell| {
+                let Some(s) = cell.state.as_mut() else {
+                    return None;
+                };
+                feed_char_unit(&mut s.high_surrogate, unit)
+            });
+            if let Some(c) = decoded {
                 if c.is_control() {
                     // 控制字符由 `WM_KEYDOWN` 处理（见下）。
                 } else {
@@ -8489,6 +8499,25 @@ enum CharRoute {
     Type,
 }
 
+/// **B12**：吃一个 UTF-16 码元，返回可插入的 `char`。
+///
+/// 高代理先存起来等低代理；低代理没有配对就丢弃（不能插一个孤立代理）。
+fn feed_char_unit(pending: &mut Option<u16>, unit: u16) -> Option<char> {
+    if (0xD800..=0xDBFF).contains(&unit) {
+        *pending = Some(unit);
+        return None;
+    }
+    if (0xDC00..=0xDFFF).contains(&unit) {
+        let high = pending.take()?;
+        let scalar = 0x1_0000
+            + ((u32::from(high) - 0xD800) << 10)
+            + (u32::from(unit) - 0xDC00);
+        return char::from_u32(scalar);
+    }
+    *pending = None;
+    char::from_u32(u32::from(unit))
+}
+
 fn char_route(
     menu_open: bool,
     close_prompt: bool,
@@ -8496,8 +8525,7 @@ fn char_route(
     search: bool,
     quick: bool,
     results_idle: bool,
-) -> CharRoute {
-    if menu_open || close_prompt {
+) -> CharRoute {    if menu_open || close_prompt {
         CharRoute::Swallow
     } else if prompt {
         CharRoute::Prompt
@@ -15668,6 +15696,20 @@ mod tests {
             }
         });
         drop(gate);
+    }
+
+    #[test]
+    fn emoji_surrogate_pair_is_inserted_once() {
+        // **B12**：高代理 + 低代理 → 一个非 BMP 字符；孤立代理丢弃。
+        let mut pending = None;
+        assert_eq!(feed_char_unit(&mut pending, 0xD83D), None);
+        assert_eq!(pending, Some(0xD83D));
+        assert_eq!(feed_char_unit(&mut pending, 0xDE00), Some('😀'));
+        assert_eq!(pending, None, "配对后必须清掉");
+        assert_eq!(feed_char_unit(&mut pending, 0xDE00), None, "孤低代理丢弃");
+        assert_eq!(feed_char_unit(&mut pending, 0xD83D), None);
+        assert_eq!(feed_char_unit(&mut pending, b'a' as u16), Some('a'));
+        assert_eq!(pending, None, "普通字符不能留下半对");
     }
 
     #[test]

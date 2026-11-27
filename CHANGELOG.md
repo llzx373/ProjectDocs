@@ -6,6 +6,19 @@
 
 ## [未发布]
 
+> ### 修复（emoji 等非 BMP 字符打不出来）—— 代理对合成一个 `char`
+>
+> `WM_CHAR` 只做 `char::from_u32(u16)`。Windows 对 emoji 发两条 `WM_CHAR`
+> （高代理 + 低代理），两条都解不出字符，于是 emoji 键盘输入被静默丢弃。
+>
+> **改动**：`AppState::high_surrogate` + `feed_char_unit`：高代理暂存、低代理
+> 合成；孤立代理丢弃；普通字符先清半对再返回。合成后的 `char` 仍走同一张
+> `CharRoute` 表。
+>
+> **验证**：新增 `emoji_surrogate_pair_is_inserted_once`（D83D/DE00 → 😀，
+> 孤立代理为 None，普通字符不留半对）；`cargo test -p projectdocs-shell`
+> **943 passed / 0 failed**。
+
 > ### 修复（打字 → 点击 → 打字被合成一个撤销单元）—— 点击断开批次
 >
 > `apply_click` 改光标时没调 `doc.break_undo_batch()`；`Document` 的撤销合并
