@@ -227,6 +227,9 @@ fn apply_labels_are_stable() {
             "font.size" | "font.line_height" | "font.family" => {
                 assert_eq!(spec.apply, Apply::Restart)
             }
+            "save_encoding_target" | "save_eol_target" => {
+                assert_eq!(spec.apply, Apply::NextOpen, "{}", spec.key)
+            }
             other => panic!("schema 里多了一个没有应用时机的键：{other}"),
         }
     }

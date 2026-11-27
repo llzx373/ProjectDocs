@@ -311,6 +311,9 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
         crate::view::FontMetrics::DEFAULT.line_height_px,
     );
     let (font_family, font_family_source) = pref_enum(file, "font.family", "consolas");
+    let (save_encoding, save_encoding_source) =
+        pref_enum(file, "save_encoding_target", "auto");
+    let (save_eol, save_eol_source) = pref_enum(file, "save_eol_target", "auto");
 
     // ── 1. 外观 ──────────────────────────────────────────────────────────
     // 主题：环境变量给的**启动值**与屏幕上的**当前值**可能是两个（`F6` 改过）。
@@ -521,6 +524,32 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
     );
 
     // ── 3. 文件与编码 ────────────────────────────────────────────────────
+    b.add_raw(
+        "save_encoding_target",
+        Category::Files,
+        display_value(
+            "save_encoding_target",
+            &crate::settings_schema::Value::Enum(save_encoding),
+        ),
+        save_encoding,
+        save_encoding_source,
+        "auto",
+        "新开 / 新建缓冲默认保存为哪种编码；**下次打开**生效（仍受转码上限约束）",
+        false,
+    );
+    b.add_raw(
+        "save_eol_target",
+        Category::Files,
+        display_value(
+            "save_eol_target",
+            &crate::settings_schema::Value::Enum(save_eol),
+        ),
+        save_eol,
+        save_eol_source,
+        "auto",
+        "新开 / 新建缓冲默认保存为哪种行尾；**下次打开**生效",
+        false,
+    );
     b.builtin(
         "default_encoding",
         Category::Files,
@@ -1422,6 +1451,15 @@ pub fn display_value(key: &str, value: &crate::settings_schema::Value) -> String
         ("font.family", Value::Enum(name)) => crate::view::font_face(name)
             .unwrap_or(crate::view::BODY_FACE)
             .to_string(),
+        ("save_encoding_target", Value::Enum("auto")) => "自动（保持源编码）".to_string(),
+        ("save_encoding_target", Value::Enum("utf8")) => "UTF-8".to_string(),
+        ("save_encoding_target", Value::Enum("utf8-bom")) => "UTF-8 BOM".to_string(),
+        ("save_encoding_target", Value::Enum("utf16le")) => "UTF-16 LE".to_string(),
+        ("save_encoding_target", Value::Enum("utf16be")) => "UTF-16 BE".to_string(),
+        ("save_eol_target", Value::Enum("auto")) => "自动（保持源行尾）".to_string(),
+        ("save_eol_target", Value::Enum("lf")) => "LF".to_string(),
+        ("save_eol_target", Value::Enum("crlf")) => "CRLF".to_string(),
+        ("save_eol_target", Value::Enum("cr")) => "CR".to_string(),
         (_, other) => other.render(),
     }
 }

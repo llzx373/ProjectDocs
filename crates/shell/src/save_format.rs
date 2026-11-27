@@ -72,6 +72,75 @@ pub fn settings_path() -> Option<std::path::PathBuf> {
     crate::settings::path()
 }
 
+// ── P3：新缓冲的默认保存格式（`save_encoding_target` / `save_eol_target`）──
+//
+// # 语义
+//
+// 这两项是**新开 / 新建缓冲的初始 `SaveFormat`**：`auto` = 保持源格式（今天的行为），
+// 其余值 = 该缓冲第一次保存就按它转码（仍受 `convert_limit_mb` 上限约束）。
+// 命令菜单里显式选的格式仍然逐缓冲覆盖它 —— 全局默认不该改写用户刚刚做过的选择。
+
+/// `save_encoding_target` 的可选值（设置值名；`auto` = 保持源编码）。
+pub const ENCODING_TARGETS: &[&str] = &["auto", "utf8", "utf8-bom", "utf16le", "utf16be"];
+
+/// `save_eol_target` 的可选值（设置值名；`auto` = 保持源行尾）。
+pub const EOL_TARGETS: &[&str] = &["auto", "lf", "crlf", "cr"];
+
+/// 设置值名 → 目标编码（`auto` / 未知 → `None`）。
+pub fn encoding_target(name: &str) -> Option<Encoding> {
+    match name {
+        "utf8" => Some(Encoding::Utf8),
+        "utf8-bom" => Some(Encoding::Utf8Bom),
+        "utf16le" => Some(Encoding::Utf16Le),
+        "utf16be" => Some(Encoding::Utf16Be),
+        _ => None,
+    }
+}
+
+/// 设置值名 → 目标行尾（`auto` / 未知 → `None`）。
+pub fn eol_target(name: &str) -> Option<Basic> {
+    match name {
+        "lf" => Some(Basic::Lf),
+        "crlf" => Some(Basic::Crlf),
+        "cr" => Some(Basic::Cr),
+        _ => None,
+    }
+}
+
+/// 从设置底稿算出新缓冲的默认 `SaveFormat`（纯函数）。
+pub fn defaults_from_settings(settings: &crate::settings::Settings) -> SaveFormat {
+    SaveFormat {
+        encoding: encoding_target(crate::settings_schema::enum_or(
+            settings,
+            "save_encoding_target",
+            "auto",
+        )),
+        eol: eol_target(crate::settings_schema::enum_or(
+            settings,
+            "save_eol_target",
+            "auto",
+        )),
+    }
+}
+
+/// 进程内的默认保存格式（启动时从设置装一次；改设置后由 `settings_commit` 刷新）。
+///
+/// 为什么是进程级：`Buffer::new` 在打开文件 / 新建标签时调用，它拿不到
+/// `WindowRun`；而每开一个文件读一次 `settings.txt` 会把「打开文件」变成 IO ×2。
+/// 装一次之后运行期只读，单测因此可以并行。
+static DEFAULTS: std::sync::Mutex<SaveFormat> =
+    std::sync::Mutex::new(SaveFormat { encoding: None, eol: None });
+
+/// 装当前默认保存格式。
+pub fn set_defaults(fmt: SaveFormat) {
+    *DEFAULTS.lock().unwrap_or_else(|e| e.into_inner()) = fmt;
+}
+
+/// 当前默认保存格式（`auto` 时两个字段都是 `None`）。
+pub fn defaults() -> SaveFormat {
+    *DEFAULTS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -101,5 +170,40 @@ mod tests {
         let t = f.target(Encoding::Utf8).unwrap();
         assert_eq!(t.encoding, Encoding::Utf16Be);
         assert_eq!(t.eol, Some(Basic::Crlf));
+    }
+
+    /// **P3**：设置名 → 默认保存格式；`auto` / 未知都是「保持源格式」。
+    #[test]
+    fn defaults_follow_the_save_target_settings() {
+        let s = crate::settings::Settings::parse(
+            "save_encoding_target=utf8-bom\nsave_eol_target=crlf\n",
+        );
+        let f = defaults_from_settings(&s);
+        assert_eq!(f.encoding, Some(Encoding::Utf8Bom));
+        assert_eq!(f.eol, Some(Basic::Crlf));
+
+        let f = defaults_from_settings(&crate::settings::Settings::default());
+        assert!(f.is_plain(), "没设置 = 保持源格式");
+        let s = crate::settings::Settings::parse(
+            "save_encoding_target=auto\nsave_eol_target=auto\n",
+        );
+        assert!(defaults_from_settings(&s).is_plain());
+        // 非法值按 auto 处理（启动读取不因为一行手改坏的值就改文件格式）。
+        let s = crate::settings::Settings::parse(
+            "save_encoding_target=latin1\nsave_eol_target=cr\n",
+        );
+        let f = defaults_from_settings(&s);
+        assert_eq!(f.encoding, None);
+        assert_eq!(f.eol, Some(Basic::Cr));
+    }
+
+    #[test]
+    fn the_whitelists_cover_the_documented_names() {
+        assert_eq!(ENCODING_TARGETS, &["auto", "utf8", "utf8-bom", "utf16le", "utf16be"]);
+        assert_eq!(EOL_TARGETS, &["auto", "lf", "crlf", "cr"]);
+        assert_eq!(encoding_target("auto"), None);
+        assert_eq!(encoding_target("utf16be"), Some(Encoding::Utf16Be));
+        assert_eq!(eol_target("cr"), Some(Basic::Cr));
+        assert_eq!(eol_target("nope"), None);
     }
 }

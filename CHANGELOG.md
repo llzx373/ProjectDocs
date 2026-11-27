@@ -6,6 +6,31 @@
 
 ## [未发布]
 
+> ### 新增（P3 起步：新缓冲的默认保存编码 / 行尾）
+>
+> `save_encoding_target`（auto / utf8 / utf8-bom / utf16le / utf16be）与
+> `save_eol_target`（auto / lf / crlf / cr）从「计划」变成可改的第 14 / 15 个键。
+>
+> **语义**：这两项是**新开 / 新建缓冲的初始 `SaveFormat`**。`auto` = 保持源格式
+> （今天的行为）；其余值 = 该缓冲第一次保存就按它转码（仍受 `convert_limit_mb`
+> 上限约束）。命令菜单里显式选的格式仍逐缓冲覆盖它 —— 全局默认不该改写用户刚刚
+> 做过的选择。
+>
+> **改动**：
+> 1. `save_format` 新增白名单（`ENCODING_TARGETS` / `EOL_TARGETS`）、
+>    设置名 → `Encoding` / `Basic` 的映射、`defaults_from_settings`（纯函数）与
+>    进程内的 `defaults()` / `set_defaults()`。
+> 2. `Buffer::new` 的 `save_format` 从 `default()` 改成 `defaults()`：打开的文件与
+>    新建标签都按设置初始化；已经在编辑的缓冲保留自己的选择。
+> 3. 启动时随 `RuntimePrefs` 装一次；设置页改完用**同一份 Store 底稿**刷新
+>    （不重新读盘，避免「页面上的值」与「新缓冲拿到的格式」来自两个时间点）。
+> 4. 非法值（手改坏的文件）按 `auto` 处理，启动不会因为一行坏设置就改用户文件格式。
+>
+> **验证**：`cargo test -p projectdocs-shell`（1107 passed / 1 ignored）——
+> `save_format` 映射 / 白名单 / 非法值回落 / 默认仍为 plain；页面循环与显示
+> （`自动（保持源编码）` → `UTF-8`、`CR`）与 app 级（落盘、`defaults()` 立即变、
+> 应用时机标「下次打开」）各一条。
+>
 > ### 新增（设置页 P2：字体族，P2 收尾）
 >
 > `font.family` 从「内置常量」变成可改的第 13 个键（重启生效），P2 的全部可调项

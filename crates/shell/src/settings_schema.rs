@@ -11,7 +11,7 @@
 //! # 为什么只有「已接线」的键在这里
 //!
 //! 一个键进了 schema、页面就能改它，用户会期待「改了有用」。所以本表只收 P2
-//! **真的会生效**的十三个键（主题 / 软换行 / 转码上限 / 缩进风格 / 缩进宽度 / 滚轮行数 /`n//! 光标闪烁 / 行号开关 / 状态栏开关 / 滚动条宽度 / 字号 / 行高 / 字体族）。
+//! **真的会生效**的十五个键（主题 / 软换行 / 转码上限 / 缩进风格 / 缩进宽度 / 滚轮行数 /`n//! 光标闪烁 / 行号开关 / 状态栏开关 / 滚动条宽度 / 字号 / 行高 / 字体族 / 保存目标）。
 //! 计划里其余几十项留在 `settings_page` 的展示表里标「未接线」，等对应的 P3/P4
 //! 批次接上读写路径后再搬进来 —— 那比提前声明一堆「能改但没用」的键诚实。
 //!
@@ -210,6 +210,20 @@ pub static SPECS: &[Spec] = &[
         kind: Kind::Enum(crate::view::FONT_FAMILY_KEYS),
         default: "consolas",
         apply: Apply::Restart,
+    },
+    // **P3**：新缓冲的默认保存格式（`auto` = 保持源格式）。应用时机是「下次打开」：
+    // 改动只影响之后打开 / 新建的缓冲，已经在编辑的缓冲保留自己的 `SaveFormat`。
+    Spec {
+        key: "save_encoding_target",
+        kind: Kind::Enum(crate::save_format::ENCODING_TARGETS),
+        default: "auto",
+        apply: Apply::NextOpen,
+    },
+    Spec {
+        key: "save_eol_target",
+        kind: Kind::Enum(crate::save_format::EOL_TARGETS),
+        default: "auto",
+        apply: Apply::NextOpen,
     },
 ];
 

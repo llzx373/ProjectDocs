@@ -3054,6 +3054,13 @@ fn settings_commit(hwnd: HWND, run: &mut WindowRun, edit: crate::settings_page::
         store.set(spec, &edit.value)
     } {
         Ok(()) => {
+            // **P3**：默认保存格式以**同一份 Store 底稿**为准 —— 不去重新读盘，
+            // 否则「页面上改的值」与「新缓冲拿到的默认格式」可能来自两个时间点。
+            if let Some(store) = run.settings_store.as_ref() {
+                crate::save_format::set_defaults(crate::save_format::defaults_from_settings(
+                    store.settings(),
+                ));
+            }
             if let Some(page) = run.settings.as_mut() {
                 page.commit_edit(&edit);
             }
@@ -6833,6 +6840,8 @@ pub fn run_window(
         size_px: prefs.font_size,
         line_height_px: prefs.font_line_height,
     });
+    // **P3**：新开 / 新建缓冲的默认保存格式。
+    crate::save_format::set_defaults(prefs.save);
     let run = WindowRun {
         hwnd,
         documents: crate::documents::Documents::single(buffer),
@@ -16251,6 +16260,8 @@ struct RuntimePrefs {
     font_size: i32,
     font_line_height: i32,
     font_family: &'static str,
+    /// **P3**：新缓冲的默认保存格式（`save_encoding_target` / `save_eol_target`）。
+    save: crate::save_format::SaveFormat,
 }
 
 impl Default for RuntimePrefs {
@@ -16264,6 +16275,10 @@ impl Default for RuntimePrefs {
             font_size: view::FontMetrics::DEFAULT.size_px,
             font_line_height: view::FontMetrics::DEFAULT.line_height_px,
             font_family: view::FontMetrics::DEFAULT.family,
+            save: crate::save_format::SaveFormat {
+                encoding: None,
+                eol: None,
+            },
         }
     }
 }
@@ -16322,6 +16337,7 @@ fn startup_prefs() -> RuntimePrefs {
             "consolas",
         ))
         .unwrap_or(view::FontMetrics::DEFAULT.family),
+        save: crate::save_format::defaults_from_settings(&settings),
     }
 }
 
@@ -20681,6 +20697,49 @@ mod tests {
             "Consolas",
             "重启项：本次运行的字体族不变"
         );
+        drop(gate);
+    }
+
+    #[test]
+    fn settings_edit_save_target_persists_and_is_marked_next_open() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "settings-edit-save-target",
+            ".txt",
+            b"aa\n",
+        );
+        let mut run = run_with_one_document(&file);
+        let dir = projectdocs_testutil::TempDir::new("shell/app", "settings-edit-save-target");
+        let path = dir.path().join("settings.txt");
+        let hwnd = open_settings_at(&mut run, path.clone());
+        settings_query(&mut run, hwnd, "save_encoding_target");
+        assert_eq!(
+            run.settings.as_ref().unwrap().selected_item().unwrap().key,
+            "save_encoding_target"
+        );
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Activate));
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Adjust(1)));
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("save_encoding_target=utf8"));
+        let page = run.settings.as_ref().unwrap();
+        let item = page.selected_item().unwrap();
+        assert_eq!(item.value, "UTF-8");
+        assert_eq!(
+            page.selected_spec().unwrap().apply,
+            crate::settings_schema::Apply::NextOpen
+        );
+        // **P3**：新缓冲的默认保存格式以同一份 Store 底稿为准（本次编辑已生效）。
+        assert_eq!(
+            crate::save_format::defaults().encoding,
+            Some(projectdocs_text::Encoding::Utf8),
+            "改完就应该影响之后打开的缓冲"
+        );
+        crate::save_format::set_defaults(crate::save_format::SaveFormat {
+            encoding: None,
+            eol: None,
+        });
         drop(gate);
     }
 

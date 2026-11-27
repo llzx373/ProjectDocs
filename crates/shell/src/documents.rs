@@ -153,7 +153,7 @@ impl Buffer {
             watch: crate::reload::Watch::new(&path),
             path,
             untitled: false,
-            save_format: crate::save_format::SaveFormat::default(),
+            save_format: crate::save_format::defaults(),
         }
     }
 

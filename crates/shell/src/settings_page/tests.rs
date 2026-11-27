@@ -615,6 +615,31 @@ fn font_family_cycles_through_the_whitelist_with_readable_labels() {
 }
 
 #[test]
+fn save_targets_cycle_through_the_documented_names() {
+    let mut page = fresh_page();
+    focus_item(&mut page, "save_encoding_target");
+    assert_eq!(
+        page.selected_item().unwrap().value,
+        "自动（保持源编码）"
+    );
+    let edit = edit_of(page.apply(Action::Adjust(1), 10));
+    assert_eq!(edit.value, Value::Enum("utf8"));
+    assert_eq!(edit.apply, Apply::NextOpen);
+    assert!(page.commit_edit(&edit));
+    assert_eq!(page.selected_item().unwrap().value, "UTF-8");
+    assert_eq!(page.selected_item().unwrap().raw.as_deref(), Some("utf8"));
+
+    let mut page = fresh_page();
+    focus_item(&mut page, "save_eol_target");
+    assert_eq!(page.selected_item().unwrap().value, "自动（保持源行尾）");
+    let edit = edit_of(page.apply(Action::Adjust(-1), 10));
+    assert_eq!(edit.value, Value::Enum("cr"));
+    assert_eq!(edit.apply, Apply::NextOpen);
+    assert!(page.commit_edit(&edit));
+    assert_eq!(page.selected_item().unwrap().value, "CR");
+}
+
+#[test]
 fn env_sourced_items_refuse_edits_and_explain_why() {
     let env = Env::from_pairs(&[("PDC_THEME", "monokai")]);
     let live = Live {
@@ -689,7 +714,7 @@ fn only_schema_backed_items_are_editable() {
     assert!(builtin.blocked_reason().unwrap().contains("内置"));
     let planned = page.items().iter().find(|i| i.key == "minimap").unwrap();
     assert!(planned.blocked_reason().unwrap().contains("未接线"));
-    // 十三个已接线的键都可改（默认来源）。
+    // 十五个已接线的键都可改（默认来源）。
     for key in [
         "theme",
         "wrap",
@@ -708,6 +733,9 @@ fn only_schema_backed_items_are_editable() {
         "font.line_height",
         // **P2 第六轮**：字体族（重启生效）。
         "font.family",
+        // **P3**：新缓冲默认保存格式（下次打开）。
+        "save_encoding_target",
+        "save_eol_target",
     ] {
         let item = page.items().iter().find(|i| i.key == key).unwrap();
         assert!(item.editable(), "{key} 应该可改（来源 {:?}）", item.source);
