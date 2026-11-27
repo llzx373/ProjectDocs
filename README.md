@@ -118,10 +118,9 @@
 
 - **主题导入标准格式**（FR-4.4 后半句）：5 套内置已有，但要解析 `.json` tokenColors /
   `.tmTheme` 还没做；
-- **文件树刷新**（E18）：切回窗口时会重读根目录（展开状态会重置）；选中态、
-  `Esc` 关闭已实现；
-- **菜单悬停提示**（E15）：助记键、点击、按下/抬起执行、禁用项原因（显示在状态栏）
-  均已可用；
+- **设置页面**：还没有图形设置界面。当前可调项只有
+  `%LOCALAPPDATA%\ProjectDocs\settings.txt`（`convert_limit_mb=…`）与少量环境变量；
+  完整规划见 [research/SETTINGS-PLAN.md](research/SETTINGS-PLAN.md)（**规划，未实现**）；
 - **HTML / XML 标签名着色**：`<div>` 的 `div` 是默认色，只着色属性字符串与注释；
 - **2 个变体回落纯文本**（**Assembly**（助记符不是关键字，见「语法高亮」行的说明）/ **PlainText**）；
 - **正则的进阶语法**：反向引用 / 环视 / Unicode 属性类 / 非 ASCII 字符类，以及可匹配
