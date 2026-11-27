@@ -792,6 +792,18 @@ fn preview_width_is_editable_and_live() {
 }
 
 #[test]
+fn preview_sync_scroll_is_editable_and_live() {
+    let mut page = fresh_page();
+    focus_item(&mut page, "preview.sync_scroll");
+    assert_eq!(page.selected_item().unwrap().value, "开");
+    let edit = edit_of(page.apply(Action::Adjust(1), 10));
+    assert_eq!(edit.value, Value::Bool(false));
+    assert_eq!(edit.apply, Apply::Live);
+    assert!(page.commit_edit(&edit));
+    assert_eq!(page.selected_item().unwrap().value, "关");
+}
+
+#[test]
 fn env_sourced_items_refuse_edits_and_explain_why() {
     let env = Env::from_pairs(&[("PDC_THEME", "monokai")]);
     let live = Live {
@@ -866,7 +878,7 @@ fn only_schema_backed_items_are_editable() {
     assert!(builtin.blocked_reason().unwrap().contains("内置"));
     let planned = page.items().iter().find(|i| i.key == "minimap").unwrap();
     assert!(planned.blocked_reason().unwrap().contains("未接线"));
-    // 二十九个已接线的键都可改（默认来源）。
+    // 三十个已接线的键都可改（默认来源）。
     for key in [
         "theme",
         "wrap",
@@ -910,6 +922,8 @@ fn only_schema_backed_items_are_editable() {
         "sidebar.width",
         // **P4**：预览宽度（立即生效）。
         "preview.width",
+        // **P4**：预览跟随正文（立即生效）。
+        "preview.sync_scroll",
     ] {
         let item = page.items().iter().find(|i| i.key == key).unwrap();
         assert!(item.editable(), "{key} 应该可改（来源 {:?}）", item.source);

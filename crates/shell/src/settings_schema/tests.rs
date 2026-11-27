@@ -248,6 +248,7 @@ fn apply_labels_are_stable() {
             "tabs.close_button" => assert_eq!(spec.apply, Apply::Live, "{}", spec.key),
             "sidebar.width" => assert_eq!(spec.apply, Apply::Live, "{}", spec.key),
             "preview.width" => assert_eq!(spec.apply, Apply::Live, "{}", spec.key),
+            "preview.sync_scroll" => assert_eq!(spec.apply, Apply::Live, "{}", spec.key),
             other => panic!("schema 里多了一个没有应用时机的键：{other}"),
         }
     }

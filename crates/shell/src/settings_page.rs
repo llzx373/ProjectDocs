@@ -331,6 +331,8 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
     let (sidebar_width, sidebar_width_source) =
         pref_int(file, "sidebar.width", crate::filetree::PANEL_WIDTH);
     let (preview_width, preview_width_source) = pref_int(file, "preview.width", crate::preview::PANEL_WIDTH);
+    let (preview_sync_scroll, preview_sync_scroll_source) =
+        pref_bool(file, "preview.sync_scroll", true);
     let (tree_refresh_on_activate, tree_refresh_on_activate_source) =
         pref_bool(file, "tree.refresh_on_activate", true);
     let (search_case, search_case_source) = pref_bool(file, "search.default_case_sensitive", false);
@@ -821,12 +823,15 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
         "预览面板宽度（240–900）；窗口窄时退化成整窗预览；立即生效",
         false,
     );
-    b.builtin(
+    b.add_raw(
         "preview.sync_scroll",
         Category::Panels,
-        "开（单向）",
+        if preview_sync_scroll { "开" } else { "关" },
+        if preview_sync_scroll { "true" } else { "false" },
+        preview_sync_scroll_source,
         "true",
-        "正文滚动带动预览；反向映射要读全文，未实现",
+        "正文滚动带动预览（单向同步）；关掉之后预览停在你滚到的地方；立即生效",
+        false,
     );
 
     // ── 8. 键位 ──────────────────────────────────────────────────────────
@@ -1596,6 +1601,8 @@ pub fn display_value(key: &str, value: &crate::settings_schema::Value) -> String
         ("tabs.close_button", Value::Enum("hover")) => "仅悬停".to_string(),
         ("sidebar.width", Value::Int(n)) => format!("{n} px（文件树）"),
         ("preview.width", Value::Int(n)) => format!("{n} px"),
+        ("preview.sync_scroll", Value::Bool(true)) => "开".to_string(),
+        ("preview.sync_scroll", Value::Bool(false)) => "关".to_string(),
         ("tree.refresh_on_activate", Value::Bool(true)) => "开".to_string(),
         ("tree.refresh_on_activate", Value::Bool(false)) => "关".to_string(),
         ("search.default_case_sensitive", Value::Bool(true)) => "开".to_string(),

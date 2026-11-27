@@ -2183,6 +2183,22 @@ pub fn set_panel_width(width: i32) {
     );
 }
 
+/// **P4**：设置项 `preview.sync_scroll` 的当前值（启动装一次；改设置立即生效）。
+///
+/// `false` 时预览**完全不跟随正文**：用户滚到哪就停在哪（与「在预览上滚过一格」
+/// 之后的形状相同）。`true`（缺省）保持批次 4.4 的单向同步。
+static SYNC_SCROLL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// 当前是否「正文滚动带动预览」。
+pub fn sync_scroll() -> bool {
+    SYNC_SCROLL.load(Ordering::Relaxed)
+}
+
+/// 装「正文滚动带动预览」开关。
+pub fn set_sync_scroll(on: bool) {
+    SYNC_SCROLL.store(on, Ordering::Relaxed);
+}
+
 /// 最大宽度（占客户区的一半，见 [`panel_width`]）。
 pub const MAX_PANEL_WIDTH: i32 = 900;
 

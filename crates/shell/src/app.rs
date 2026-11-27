@@ -3182,6 +3182,8 @@ fn apply_setting_live(
             crate::preview::set_panel_width(*n as i32);
             invalidate(hwnd, DirtyRegion::whole());
         }
+        // **P4**：预览跟随正文（单向同步）。
+        ("preview.sync_scroll", Value::Bool(on)) => crate::preview::set_sync_scroll(*on),
         // **P4**：关闭格模式 —— 下一次画帧与下一次点击就用新模式。
         ("tabs.close_button", Value::Enum(name)) => {
             crate::tabbar::set_close_buttons(crate::tabbar::close_buttons_from_name(name));
@@ -4358,7 +4360,7 @@ fn refresh_preview(run: &mut WindowRun) {
     };
     let path = state.path.clone();
     let scroll = state.scroll;
-    let follow = state.follow;
+    let follow = state.follow && crate::preview::sync_scroll();
     let (w, h) = client_size(run.hwnd);
     let scale = projectdocs_platform::dpi_scale(run.hwnd);
     let status_h = view::scaled_status_bar_height(scale);
@@ -6917,6 +6919,7 @@ pub fn run_window(
     crate::tabbar::set_close_buttons(prefs.close_buttons);
     crate::filetree::set_panel_width(prefs.sidebar_width);
     crate::preview::set_panel_width(prefs.preview_width);
+    crate::preview::set_sync_scroll(prefs.preview_sync_scroll);
     let run = WindowRun {
         hwnd,
         documents: crate::documents::Documents::single(buffer),
@@ -16530,6 +16533,7 @@ struct RuntimePrefs {
     close_buttons: crate::tabbar::CloseButtons,
     sidebar_width: i32,
     preview_width: i32,
+    preview_sync_scroll: bool,
 }
 
 impl Default for RuntimePrefs {
@@ -16561,6 +16565,7 @@ impl Default for RuntimePrefs {
             close_buttons: crate::tabbar::CloseButtons::Active,
             sidebar_width: crate::filetree::PANEL_WIDTH,
             preview_width: crate::preview::PANEL_WIDTH,
+            preview_sync_scroll: true,
         }
     }
 }
@@ -16669,6 +16674,7 @@ fn startup_prefs() -> RuntimePrefs {
             crate::preview::MIN_PANEL_WIDTH,
             crate::preview::MAX_PANEL_WIDTH,
         ),
+        preview_sync_scroll: crate::settings_schema::bool_or(&settings, "preview.sync_scroll", true),
     }
 }
 
@@ -21481,6 +21487,36 @@ mod tests {
             .contains("preview.width=561"));
         assert_eq!(crate::preview::panel_width_setting(), 561, "立即生效");
         assert_eq!(crate::preview::panel_width(1920, 1.0), 561, "绘制与命中共用同一个数");
+        drop(gate);
+    }
+
+    #[test]
+    fn settings_edit_preview_sync_scroll_applies_immediately() {
+        let gate = with_cell_test();
+        struct Guard(bool);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                crate::preview::set_sync_scroll(self.0);
+            }
+        }
+        let _guard = Guard(crate::preview::sync_scroll());
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "settings-edit-preview-sync",
+            ".txt",
+            b"aa\n",
+        );
+        let mut run = run_with_one_document(&file);
+        let dir = projectdocs_testutil::TempDir::new("shell/app", "settings-edit-preview-sync");
+        let path = dir.path().join("settings.txt");
+        let hwnd = open_settings_at(&mut run, path.clone());
+        settings_query(&mut run, hwnd, "preview.sync_scroll");
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Activate));
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Adjust(1)));
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("preview.sync_scroll=false"));
+        assert!(!crate::preview::sync_scroll(), "下一次刷新预览就不再跟随");
         drop(gate);
     }
 

@@ -1411,3 +1411,7 @@ fn the_preview_width_setting_is_clamped_and_the_window_wins() {
     assert_eq!(super::panel_width_for(560, 700, 1.0), 0, "放不下正文 = 整窗预览");
     assert_eq!(super::panel_width_setting(), super::PANEL_WIDTH, "缺省仍是 560");
 }
+#[test]
+fn scroll_sync_is_on_by_default() {
+    assert!(super::sync_scroll(), "缺省跟随正文（批次 4.4 的形状）");
+}
