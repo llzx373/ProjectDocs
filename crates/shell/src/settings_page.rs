@@ -327,6 +327,7 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
     let (autosave_ms, autosave_ms_source) = pref_int(file, "auto_save_ms", 1000);
     let (recent_max, recent_max_source) =
         pref_int(file, "recent.max", crate::recent::MAX_ENTRIES as i32);
+    let (close_mode, close_mode_source) = pref_enum(file, "tabs.close_button", "active");
     let (tree_refresh_on_activate, tree_refresh_on_activate_source) =
         pref_bool(file, "tree.refresh_on_activate", true);
     let (search_case, search_case_source) = pref_bool(file, "search.default_case_sensitive", false);
@@ -741,6 +742,19 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
     );
 
     // ── 6. 标签与工作区 ──────────────────────────────────────────────────
+    b.add_raw(
+        "tabs.close_button",
+        Category::Tabs,
+        display_value(
+            "tabs.close_button",
+            &crate::settings_schema::Value::Enum(close_mode),
+        ),
+        close_mode,
+        close_mode_source,
+        "active",
+        "标签上的关闭按钮何时出现；单文档时始终显示；立即生效",
+        false,
+    );
     b.add_raw(
         "recent.max",
         Category::Tabs,
@@ -1561,6 +1575,9 @@ pub fn display_value(key: &str, value: &crate::settings_schema::Value) -> String
         ("auto_save", Value::Enum("on_focus_lost")) => "失焦时".to_string(),
         ("auto_save_ms", Value::Int(n)) => format!("{n} ms"),
         ("recent.max", Value::Int(n)) => format!("{n} 条"),
+        ("tabs.close_button", Value::Enum("always")) => "始终".to_string(),
+        ("tabs.close_button", Value::Enum("active")) => "活动 + 悬停".to_string(),
+        ("tabs.close_button", Value::Enum("hover")) => "仅悬停".to_string(),
         ("tree.refresh_on_activate", Value::Bool(true)) => "开".to_string(),
         ("tree.refresh_on_activate", Value::Bool(false)) => "关".to_string(),
         ("search.default_case_sensitive", Value::Bool(true)) => "开".to_string(),

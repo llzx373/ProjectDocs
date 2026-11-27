@@ -245,6 +245,7 @@ fn apply_labels_are_stable() {
             "search.default_case_sensitive"
             | "search.default_whole_word"
             | "search.default_regex" => assert_eq!(spec.apply, Apply::Live, "{}", spec.key),
+            "tabs.close_button" => assert_eq!(spec.apply, Apply::Live, "{}", spec.key),
             other => panic!("schema 里多了一个没有应用时机的键：{other}"),
         }
     }

@@ -258,6 +258,55 @@ fn tab_bar_pixels_show_the_bar_active_tab_dirty_mark_and_title_ink() {
     );
 }
 
+#[test]
+fn close_cells_are_painted_on_every_tab_in_always_mode() {
+    let theme = Theme::ALL[0];
+    let status = to_wide("ok");
+    let rows = vec![];
+    let region = crate::chrome::Rect {
+        left: 0,
+        top: 0,
+        right: 640,
+        bottom: 30,
+    };
+    // classic 的 `tabbar::layout` 不建关闭格（那是 modern 标题行的东西）；
+    // 这一条测的是**关闭格**，所以用 modern 那条构造。
+    let layout = crate::tabbar::layout_in_active(
+        &region,
+        &["a.txt".to_string(), "b.txt".to_string()],
+        1.0,
+        Some(0),
+    );
+    let strip = TabStrip {
+        layout: layout.clone(),
+        titles: vec![to_wide("a.txt"), to_wide("b.txt")],
+        active: Some(0),
+        dirty: vec![false, false],
+        hover: None,
+        drag: None,
+    };
+    let mut frame = blank(&theme, &status, &rows);
+    frame.tabs = Some(&strip);
+    let bar_bg = rgb(theme.ui.tabbar_bg);
+    let c = layout.close[1];
+    let area = (c.left + 1, c.top + 1, c.right - 1, c.bottom - 1);
+
+    // 缺省 Active：非活动标签的关闭格位置没有 ✕ 墨迹。
+    crate::tabbar::set_close_buttons(crate::tabbar::CloseButtons::Active);
+    let (canvas, _) = render(&frame, 640, 240);
+    let before = ink(&canvas, area, bar_bg);
+
+    // Always：每一个标签都画 ✕，于是非活动标签那一格也出现墨迹。
+    crate::tabbar::set_close_buttons(crate::tabbar::CloseButtons::Always);
+    let (canvas, _) = render(&frame, 640, 240);
+    let after = ink(&canvas, area, bar_bg);
+    crate::tabbar::set_close_buttons(crate::tabbar::CloseButtons::Active);
+
+    assert!(
+        after > before,
+        "Always 模式下非活动标签也要有 ✕ 墨迹（Active {before} -> Always {after}）"
+    );
+}
 // ── 2. 文件树 ────────────────────────────────────────────────────────────
 
 #[test]

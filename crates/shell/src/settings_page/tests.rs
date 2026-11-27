@@ -745,6 +745,29 @@ fn search_defaults_are_editable_and_live() {
 }
 
 #[test]
+fn tabs_close_button_mode_is_editable_and_live() {
+    let mut page = fresh_page();
+    focus_item(&mut page, "tabs.close_button");
+    assert_eq!(page.selected_item().unwrap().value, "活动 + 悬停");
+    let edit = edit_of(page.apply(Action::Adjust(1), 10));
+    assert_eq!(edit.value, Value::Enum("always"));
+    assert_eq!(edit.apply, Apply::Live);
+    assert!(page.commit_edit(&edit));
+    assert_eq!(page.selected_item().unwrap().value, "始终");
+    let edit = edit_of(page.apply(Action::Adjust(1), 10));
+    assert_eq!(edit.value, Value::Enum("hover"));
+    assert!(page.commit_edit(&edit));
+    assert_eq!(page.selected_item().unwrap().value, "仅悬停");
+    // 再往回一项回到缺省。
+    let edit = edit_of(page.apply(Action::Adjust(-1), 10));
+    assert_eq!(edit.value, Value::Enum("always"));
+    assert!(page.commit_edit(&edit));
+    let edit = edit_of(page.apply(Action::Adjust(-1), 10));
+    assert_eq!(edit.value, Value::Enum("active"));
+    assert!(page.commit_edit(&edit));
+}
+
+#[test]
 fn env_sourced_items_refuse_edits_and_explain_why() {
     let env = Env::from_pairs(&[("PDC_THEME", "monokai")]);
     let live = Live {
@@ -819,7 +842,7 @@ fn only_schema_backed_items_are_editable() {
     assert!(builtin.blocked_reason().unwrap().contains("内置"));
     let planned = page.items().iter().find(|i| i.key == "minimap").unwrap();
     assert!(planned.blocked_reason().unwrap().contains("未接线"));
-    // 二十六个已接线的键都可改（默认来源）。
+    // 二十七个已接线的键都可改（默认来源）。
     for key in [
         "theme",
         "wrap",
@@ -857,6 +880,8 @@ fn only_schema_backed_items_are_editable() {
         "search.default_case_sensitive",
         "search.default_whole_word",
         "search.default_regex",
+        // **P4**：标签关闭格模式（立即生效）。
+        "tabs.close_button",
     ] {
         let item = page.items().iter().find(|i| i.key == key).unwrap();
         assert!(item.editable(), "{key} 应该可改（来源 {:?}）", item.source);

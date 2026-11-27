@@ -3172,6 +3172,11 @@ fn apply_setting_live(
             d.regex = *on;
             crate::search_panel::set_defaults(d);
         }
+        // **P4**：关闭格模式 —— 下一次画帧与下一次点击就用新模式。
+        ("tabs.close_button", Value::Enum(name)) => {
+            crate::tabbar::set_close_buttons(crate::tabbar::close_buttons_from_name(name));
+            invalidate(hwnd, DirtyRegion::whole());
+        }
         _ => {}
     }
 }
@@ -6899,6 +6904,7 @@ pub fn run_window(
     set_tree_refresh_on_activate(prefs.tree_refresh_on_activate);
     // **P4**：新搜索默认值。
     crate::search_panel::set_defaults(prefs.search_defaults);
+    crate::tabbar::set_close_buttons(prefs.close_buttons);
     let run = WindowRun {
         hwnd,
         documents: crate::documents::Documents::single(buffer),
@@ -11316,7 +11322,7 @@ fn open_tab_context(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32) {
             })
             .unwrap_or_default()
     });
-    let index = match crate::tabbar::hit_test_with(&layout, x, y, active, hover) {
+    let index = match crate::tabbar::hit_test_with_mode(&layout, x, y, active, hover, crate::tabbar::close_buttons()) {
         crate::tabbar::Hit::Tab(i) | crate::tabbar::Hit::Close(i) => i,
         _ => return,
     };
@@ -12518,7 +12524,7 @@ fn chrome_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, drag: bool) -> 
                         .map(|s| (s.tabs_last_layout.clone(), s.tabs.as_ref().and_then(|t| t.active), s.tab_hover))
                         .unwrap_or_default()
                 });
-                match crate::tabbar::hit_test_with(&layout, x, y, active, hover) {
+                match crate::tabbar::hit_test_with_mode(&layout, x, y, active, hover, crate::tabbar::close_buttons()) {
                     crate::tabbar::Hit::Tab(i) => {
                         activate_document(hwnd, run, i);
                         start_tab_drag(hwnd, i, x, y);
@@ -16508,6 +16514,8 @@ struct RuntimePrefs {
     tree_refresh_on_activate: bool,
     /// **P4**：新搜索默认值。
     search_defaults: projectdocs_core::search::SearchOptions,
+    /// **P4**：标签关闭格模式。
+    close_buttons: crate::tabbar::CloseButtons,
 }
 
 impl Default for RuntimePrefs {
@@ -16536,6 +16544,7 @@ impl Default for RuntimePrefs {
             recent_max: crate::recent::MAX_ENTRIES,
             tree_refresh_on_activate: true,
             search_defaults: projectdocs_core::search::SearchOptions::default(),
+            close_buttons: crate::tabbar::CloseButtons::Active,
         }
     }
 }
@@ -16621,6 +16630,11 @@ fn startup_prefs() -> RuntimePrefs {
             true,
         ),
         search_defaults: crate::search_panel::defaults_from_settings(&settings),
+        close_buttons: crate::tabbar::close_buttons_from_name(crate::settings_schema::enum_or(
+            &settings,
+            "tabs.close_button",
+            "active",
+        )),
     }
 }
 
@@ -21335,6 +21349,40 @@ mod tests {
         let options = run.search.as_ref().unwrap().panel.options();
         assert!(options.case_sensitive, "新搜索必须带上设置的默认值");
         assert!(!options.regex, "没改的那一项保持默认");
+        drop(gate);
+    }
+
+    #[test]
+    fn settings_edit_tabs_close_button_applies_immediately() {
+        let gate = with_cell_test();
+        struct Guard(crate::tabbar::CloseButtons);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                crate::tabbar::set_close_buttons(self.0);
+            }
+        }
+        let _guard = Guard(crate::tabbar::close_buttons());
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "settings-edit-tabs-close",
+            ".txt",
+            b"aa\n",
+        );
+        let mut run = run_with_one_document(&file);
+        let dir = projectdocs_testutil::TempDir::new("shell/app", "settings-edit-tabs-close");
+        let path = dir.path().join("settings.txt");
+        let hwnd = open_settings_at(&mut run, path.clone());
+        settings_query(&mut run, hwnd, "tabs.close_button");
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Activate));
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Adjust(1)));
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("tabs.close_button=always"));
+        assert_eq!(
+            crate::tabbar::close_buttons(),
+            crate::tabbar::CloseButtons::Always,
+            "绘制与命中下一次就用新模式"
+        );
         drop(gate);
     }
 

@@ -3944,7 +3944,13 @@ fn draw_tab_strip(
             let i = slot_i + tabs.layout.first;
             let active = tabs.active == Some(i);
             let fg = if active { ui.tab_active_fg } else { ui.tab_fg };
-            let show_close = !dragging && (active || tabs.hover == Some(i));
+            let show_close = !dragging
+                && crate::tabbar::close_visible(
+                    crate::tabbar::close_buttons(),
+                    i,
+                    tabs.active,
+                    tabs.hover,
+                );
             // 脏标记：固定格宽，画在最左（与有没有它无关，文件名都从同一列起）。
             let dirty = tabs.dirty.get(i).copied().unwrap_or(false);
             if dirty {

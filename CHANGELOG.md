@@ -6,6 +6,28 @@
 
 ## [未发布]
 
+> ### 新增（P4：标签关闭格的显示时机）
+>
+> `tabs.close_button`（active / always / hover，默认 active）成为可改的第 27 个键，
+> **立即生效**。
+>
+> **改动**：
+> 1. `tabbar` 新增 `CloseButtons` 与 `close_visible(mode, i, active, hover)`：
+>    - `active`（缺省）= 活动标签 + 悬停标签（今天的形状）；
+>    - `always` = 每个标签都画；
+>    - `hover` = 只有鼠标下的那个标签。
+> 2. **绘制与命中读同一个数**：`view::draw_tab_strip` 与 `app` 的鼠标路径都调
+>    `tabbar::close_buttons()`（进程级，启动装一次、改设置立即更新）—— 用户不会点到
+>    看不见的关闭格，也不会看见点不到的关闭格。
+> 3. 单文档「活动标题单元」的关闭格**始终显示**：没有标签栏时它是唯一的鼠标关闭入口。
+> 4. 新增像素验收：同样两个标签，`always` 下非活动标签的关闭格里也必须有 ✕ 墨迹
+>    （`active` 下那一格是纯背景）。
+>
+> **验证**：`cargo test -p projectdocs-shell`（1131 passed / 1 ignored）——
+> 可见性真值表（三种模式 × 活动/悬停）、`hit_test_with_mode` 的三种结果、
+> 像素墨迹对比；页面循环与显示（活动 + 悬停 → 始终 → 仅悬停）；
+> app 级「改完落盘且全局立即变」。
+>
 > ### 新增（P4：新搜索的三个默认开关）
 >
 > `search.default_case_sensitive` / `search.default_whole_word` /

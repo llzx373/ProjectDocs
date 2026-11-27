@@ -651,6 +651,86 @@ pub fn hit_test_with(
     active: Option<usize>,
     hover: Option<usize>,
 ) -> Hit {
+    hit_test_with_mode(layout, x, y, active, hover, CloseButtons::Active)
+}
+
+/// **P4**：可选的「关闭格何时出现」三种模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CloseButtons {
+    /// 每个标签都显示（等宽排布下会挤占文件名宽度）。
+    Always,
+    /// 活动标签 + 鼠标悬停的标签（缺省，今天的形状）。
+    #[default]
+    Active,
+    /// 只有鼠标悬停的那个标签（最省空间，但活动标签也不显示）。
+    Hover,
+}
+
+/// `tabs.close_button` 的可选值（设置值名；顺序 = 设置页 `←→` 的顺序）。
+pub const CLOSE_MODES: &[&str] = &["active", "always", "hover"];
+
+/// 设置值名 → 模式（未知 → `Active`）。
+pub fn close_buttons_from_name(name: &str) -> CloseButtons {
+    match name {
+        "always" => CloseButtons::Always,
+        "hover" => CloseButtons::Hover,
+        _ => CloseButtons::Active,
+    }
+}
+
+/// 设置值名（测试与页面显示用）。
+#[cfg(test)]
+pub fn close_buttons_name(mode: CloseButtons) -> &'static str {
+    match mode {
+        CloseButtons::Always => "always",
+        CloseButtons::Active => "active",
+        CloseButtons::Hover => "hover",
+    }
+}
+
+/// 运行时模式（启动装一次；设置页改完立即生效）。
+///
+/// # 为什么是进程级而不是 `Frame` 字段
+///
+/// 绘制（`view::draw_tab_strip`）与命中（`app` 的鼠标路径）必须读**同一个**数，
+/// 而它们中间隔着一条「画帧」的通道；把模式放进 `Frame` 会让「这一帧用的是哪套」
+/// 与「这次点击用的是哪套」变成两个时间点（用户的鼠标不会等下一帧）。
+static CLOSE_BUTTONS: std::sync::Mutex<CloseButtons> =
+    std::sync::Mutex::new(CloseButtons::Active);
+
+/// 装当前的关闭格模式。
+pub fn set_close_buttons(mode: CloseButtons) {
+    *CLOSE_BUTTONS.lock().unwrap_or_else(|e| e.into_inner()) = mode;
+}
+
+/// 当前的关闭格模式。
+pub fn close_buttons() -> CloseButtons {
+    *CLOSE_BUTTONS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 第 `i` 个标签的关闭格是否可见（绘制与命中**共用**这一条）。
+pub fn close_visible(
+    mode: CloseButtons,
+    i: usize,
+    active: Option<usize>,
+    hover: Option<usize>,
+) -> bool {
+    match mode {
+        CloseButtons::Always => true,
+        CloseButtons::Active => Some(i) == active || Some(i) == hover,
+        CloseButtons::Hover => Some(i) == hover,
+    }
+}
+
+/// **P4**：按指定模式做命中（`hit_test_with` 是「缺省模式」的简写）。
+pub fn hit_test_with_mode(
+    layout: &TabLayout,
+    x: i32,
+    y: i32,
+    active: Option<usize>,
+    hover: Option<usize>,
+    mode: CloseButtons,
+) -> Hit {
     let Some(bar) = layout.bar else {
         return Hit::None;
     };
@@ -662,7 +742,7 @@ pub fn hit_test_with(
         .close
         .iter()
         .enumerate()
-        .find(|(i, r)| (Some(*i) == active || Some(*i) == hover) && r.contains(x, y))
+        .find(|(i, r)| close_visible(mode, *i, active, hover) && r.contains(x, y))
         .map(|(i, _)| i)
     {
         return Hit::Close(i);
@@ -859,6 +939,62 @@ mod tests {
         assert_eq!(single.right, two.close[0].right);
     }
 
+    #[test]
+    fn close_visibility_follows_the_mode() {
+        use super::CloseButtons::*;
+        // (mode, i, active, hover) -> 可见？
+        let cases = [
+            (Always, 1, Some(0), None, true),
+            (Always, 0, Some(0), None, true),
+            (Active, 1, Some(0), None, false),
+            (Active, 0, Some(0), None, true),
+            (Active, 1, Some(0), Some(1), true),
+            (Hover, 0, Some(0), None, false),
+            (Hover, 1, Some(0), Some(1), true),
+            (Hover, 1, Some(0), None, false),
+        ];
+        for (mode, i, active, hover, want) in cases {
+            assert_eq!(
+                super::close_visible(mode, i, active, hover),
+                want,
+                "mode={mode:?} i={i} active={active:?} hover={hover:?}"
+            );
+        }
+        for mode in [Always, Active, Hover] {
+            assert_eq!(super::close_buttons_from_name(super::close_buttons_name(mode)), mode);
+        }
+        assert_eq!(super::CLOSE_MODES, &["active", "always", "hover"]);
+    }
+
+    #[test]
+    fn hit_testing_follows_the_close_mode() {
+        let region = crate::chrome::Rect {
+            left: 0,
+            top: 0,
+            right: 400,
+            bottom: 30,
+        };
+        let l = super::layout_in_active(&region, &["a".into(), "b".into()], 1.0, Some(0));
+        let c = l.close[1];
+        // 非活动标签的关闭格：缺省（Active）不吞，Always 才可点。
+        assert_eq!(
+            hit_test_with(&l, c.left + 1, c.top + 1, Some(0), None),
+            Hit::Tab(1),
+            "Active 模式下非活动标签的关闭格不可点"
+        );
+        assert_eq!(
+            super::hit_test_with_mode(&l, c.left + 1, c.top + 1, Some(0), None, super::CloseButtons::Always),
+            Hit::Close(1),
+            "Always 模式下每一格都可点"
+        );
+        // Hover 模式：活动标签的关闭格反而不可点（除非正悬停）。
+        let act = l.close[0];
+        assert_eq!(
+            super::hit_test_with_mode(&l, act.left + 1, act.top + 1, Some(0), None, super::CloseButtons::Hover),
+            Hit::Tab(0),
+            "Hover 模式下活动标签不显示关闭格"
+        );
+    }
     #[test]
     fn close_cells_are_only_hit_for_active_or_hovered_tabs() {
         let region = crate::chrome::Rect {
