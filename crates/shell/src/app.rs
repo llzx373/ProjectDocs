@@ -6048,6 +6048,58 @@ pub fn run_window(
 /// # 返回值
 ///
 /// `true` = 容器里多了一个（或切到了已存在的那个）；`false` = 没有变化。
+/// **D04**：新建一个临时无标题文档。
+fn new_untitled(hwnd: HWND, run: &mut WindowRun) {
+    static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = format!("ProjectDocs-untitled-{}-{n}.txt", std::process::id());
+    let mut dirs = vec![std::env::temp_dir()];
+    if let Some(parent) = run
+        .documents
+        .active()
+        .and_then(|b| b.path().parent())
+        .map(|p| p.to_path_buf())
+    {
+        dirs.push(parent);
+    }
+    dirs.push(
+        std::env::current_dir()
+            .unwrap_or_else(|_| std::path::PathBuf::from("."))
+            .join(".pdc-tmp"),
+    );
+    let mut written = None;
+    for dir in dirs {
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join(&name);
+        if std::fs::write(&path, b"").is_ok() {
+            written = Some(path);
+            break;
+        }
+    }
+    let Some(path) = written else {
+        set_save_status(Some("新建文档失败：临时目录不可写".into()));
+        invalidate(hwnd, DirtyRegion::status_only());
+        return;
+    };
+    if !open_into_window(hwnd, run, &path.to_string_lossy(), false, true, None, false) {
+        return;
+    }
+    if let Some(buf) = run.documents.active_mut() {
+        buf.set_untitled(true);
+    }
+    run.title_base = "ProjectDocs — 无标题".to_string();
+    refresh_title(hwnd, run);
+    refresh_tabs(run);
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.status_parts.file_name = "无标题".to_string();
+        }
+    });
+    set_save_status(Some("已新建临时文档（保存时请另存为）".into()));
+    update_status_position(hwnd, run);
+    invalidate(hwnd, DirtyRegion::whole());
+}
+
 /// **D03**：File > Open / Ctrl+O。系统对话框返回路径后走已有的 `open_into_window`。
 fn open_file_dialog(hwnd: HWND, run: &mut WindowRun) {
     if run.asking_close || run.close_session.is_some() {
@@ -8283,6 +8335,8 @@ pub enum ScrollOp {
     },
     /// **D03**：弹系统「打开文件」对话框。
     OpenFile,
+    /// **D04**：新建临时无标题文档。
+    NewFile,
     /// **P5**：`Ctrl+S` —— 保存。
     Save,
     /// **阶段六批次 2（FR-8.3.7）**：中键单击标签 —— 关掉它。
@@ -9367,6 +9421,7 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
             // **P6**：`Ctrl+Shift+S` 是**另存为** —— 只在这里分派，重启后弹系统
             // 对话框。`shift` 在 P5 里被刻意忽略（那时另存为还没实现，接一个什么都
             // 不做的键比不接更糟）；现在它是真的。
+            v if v == K::VK_N.0 => out.push(ScrollOp::NewFile),
             v if v == K::VK_O.0 => out.push(ScrollOp::OpenFile),
             v if v == K::VK_S.0 && shift => out.push(ScrollOp::SaveAs),
             v if v == K::VK_S.0 => out.push(ScrollOp::Save),
@@ -9912,6 +9967,7 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
         } => apply_click(hwnd, run, x, y, clicks, drag, alt, ctrl, shift),
         // ── P5：保存 ───────────────────────────────────────────────────
         ScrollOp::OpenFile => open_file_dialog(hwnd, run),
+        ScrollOp::NewFile => new_untitled(hwnd, run),
         ScrollOp::Save => {
             let _ = start_save(hwnd, run);
         }
@@ -11903,6 +11959,15 @@ fn refollow_with(hwnd: HWND, run: &mut WindowRun, edit_us: u64, sync: bool) {
 
 /// `Ctrl+S`：开始一次保存。
 fn start_save(hwnd: HWND, run: &mut WindowRun) -> bool {
+    // **D04**：临时文档没有真实目标路径，Ctrl+S 必须先问「另存为」。
+    if run
+        .documents
+        .active()
+        .is_some_and(|b| b.is_untitled())
+    {
+        start_save_as(hwnd, run);
+        return false;
+    }
     // 已经有一次保存在跑：**不排队、不打断**，只提示一句。
     //
     // 为什么不做「排队等它完成再存一次」：那会引入一个待办队列，而用户连按
@@ -17008,6 +17073,34 @@ mod tests {
             granularity_for_clicks(3),
             crate::caret::Granularity::Line
         );
+    }
+
+    #[test]
+    fn new_document_is_untitled() {
+        // **D04**：新建后标签/标题/状态栏都显示「无标题」，不暴露临时路径。
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "new-untitled",
+            ".txt",
+            b"aa\n",
+        );
+        let mut run = run_with_one_document(&file);
+        new_untitled(HWND(std::ptr::null_mut()), &mut run);
+        assert_eq!(run.documents.len(), 2, "新建必须追加一个标签");
+        assert_eq!(
+            run.documents.active().unwrap().file_name(),
+            "无标题",
+            "标签名必须是「无标题」"
+        );
+        assert!(run.title_base.contains("无标题"), "标题模板必须是无标题");
+        with_cell(|c| {
+            assert_eq!(
+                c.state.as_ref().unwrap().status_parts.file_name,
+                "无标题"
+            );
+        });
+        drop(gate);
     }
 
     #[test]

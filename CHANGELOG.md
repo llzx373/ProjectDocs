@@ -6,6 +6,21 @@
 
 ## [未发布]
 
+> ### 新增（新建临时无标题文档 / Ctrl+N）
+>
+> 没有「新建」入口；只能打开已有文件。
+>
+> **改动**：
+> 1. `Command::New`（菜单 File 首项、`Ctrl+N`）与 `ScrollOp::NewFile`。
+> 2. `new_untitled` 在临时目录（不可写时回退到当前文档目录）建一个空文件，
+>    走 `open_into_window` 追加标签并标 `Buffer::untitled`。
+> 3. `Buffer::file_name()` 对无标题返回「无标题」；标题模板与状态栏同步；
+>    `Ctrl+S` 对无标题改走「另存为」，不写临时路径。
+>
+> **验证**：新增 `new_document_is_untitled`（追加标签、文件名/标题/状态栏都是
+> 「无标题」）；命令表/菜单/key 交叉断言通过；`cargo test -p projectdocs-shell`
+> **966 passed / 0 failed**。
+
 > ### 新增（File > Open / Ctrl+O）
 >
 > 菜单 File 里没有「打开」，`Ctrl+O` 也没有绑定；用户只能靠命令行/文件树/快速打开。

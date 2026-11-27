@@ -106,6 +106,8 @@ pub struct Buffer {
     /// （切回去不该「忘了自己上次是什么样」）。所以它与 `Viewport` / `Engine` 同寿，
     /// 是 `Buffer` 的字段而不是一个进程级表 —— 与 1.4 拒绝全局编码表的同一条理由。
     pub(crate) watch: crate::reload::Watch,
+    /// **D04**：临时无标题文档（文件名显示「无标题」，保存走另存为）。
+    pub(crate) untitled: bool,
 }
 
 impl Buffer {
@@ -134,6 +136,7 @@ impl Buffer {
             // 也会得到一个 `exists: false` 的基线 —— 于是它不会反复报「文件不见了」。
             watch: crate::reload::Watch::new(&path),
             path,
+            untitled: false,
         }
     }
 
@@ -177,7 +180,21 @@ impl Buffer {
     /// `OpenResult::file_name`），测试用它做断言。
     #[allow(dead_code)]
     pub(crate) fn file_name(&self) -> &str {
-        &self.opened.file_name
+        if self.untitled {
+            "无标题"
+        } else {
+            &self.opened.file_name
+        }
+    }
+
+    /// **D04**：标成临时无标题文档（标签/标题显示「无标题」）。
+    pub(crate) fn set_untitled(&mut self, untitled: bool) {
+        self.untitled = untitled;
+    }
+
+    /// **D04**：临时无标题文档吗（保存时要走另存为）。
+    pub(crate) fn is_untitled(&self) -> bool {
+        self.untitled
     }
 
     /// 完整路径（标题栏 `ProjectDocs — <路径>` 与 `recovery::find_for` 用它）。
@@ -187,6 +204,7 @@ impl Buffer {
 
     /// 改这个缓冲归属的路径（`另存为` 之后）。
     pub(crate) fn set_path(&mut self, path: std::path::PathBuf) {
+        self.untitled = false;
         self.opened.file_name = path
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
