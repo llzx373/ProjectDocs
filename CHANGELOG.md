@@ -6,6 +6,17 @@
 
 ## [未发布]
 
+> ### 修复（非 Markdown 文档能打开空大纲/空预览）
+>
+> 菜单里「大纲/预览」在非 Markdown 上是禁用态，但 `Ctrl+Shift+O` / `Ctrl+Shift+V`
+> 仍然执行并打开一个空侧栏 —— 菜单、键位、实际行为三处不一致。
+>
+> **改动**：`open_outline` / `open_preview` 先判 `active_is_markdown`；不满足时
+> 不打开侧栏，状态栏说明「只对 Markdown 文档可用」。
+>
+> **验证**：新增 `non_markdown_commands_match_keys`；
+> `cargo test -p projectdocs-shell` **988 passed / 0 failed**。
+
 > ### 修复（同一文件不同拼写会开两个标签）
 >
 > `Documents::position_of` 只做字面路径相等；命令行 `a.txt` 与文件树给的

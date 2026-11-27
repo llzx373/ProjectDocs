@@ -3427,7 +3427,21 @@ fn outline_tree_from_active(run: &mut WindowRun) -> crate::outline::Tree {
     crate::outline::Tree::from_bytes(&bytes, len > want)
 }
 
+/// **E19**：当前文档是不是 Markdown（大纲/预览的可用性判据）。
+fn active_is_markdown(run: &WindowRun) -> bool {
+    run.documents
+        .active()
+        .is_some_and(|b| matches!(b.lang, projectdocs_text::Lang::Markdown))
+}
+
 fn open_outline(hwnd: HWND, run: &mut WindowRun) {
+    // **E19**：非 Markdown 与菜单禁用态保持一致 —— 不打开空侧栏，给一句提示。
+    if !active_is_markdown(run) {
+        set_save_status(Some("大纲只对 Markdown 文档可用".into()));
+        update_status_position(hwnd, run);
+        invalidate(hwnd, DirtyRegion::status_only());
+        return;
+    }
     // 先收起另外两个侧栏（同一条垂直通道）。
     hide_other_sidebars(run, hwnd, Sidebar::Outline);
     // 已经开着：关掉（零 IO）。
@@ -4165,6 +4179,13 @@ fn sync_outline(hwnd: HWND, run: &mut WindowRun) {
 ///   一个拒绝打开预览的键会让用户以为功能坏了。
 /// - **不落盘**（没有「记住预览开关」）：那是跨会话偏好，与大纲不落盘同一条取舍。
 fn open_preview(hwnd: HWND, run: &mut WindowRun) {
+    // **E19**：非 Markdown 与菜单禁用态一致。
+    if !active_is_markdown(run) {
+        set_save_status(Some("预览只对 Markdown 文档可用".into()));
+        update_status_position(hwnd, run);
+        invalidate(hwnd, DirtyRegion::status_only());
+        return;
+    }
     // 已经开着：关掉（零 IO）。
     if run.preview.is_some() {
         run.preview = None;
@@ -16388,6 +16409,33 @@ mod tests {
             assert!(
                 !s.tabs.as_ref().unwrap().dirty[0],
                 "保存后标签脏点必须清掉"
+            );
+        });
+        drop(gate);
+    }
+
+    #[test]
+    fn non_markdown_commands_match_keys() {
+        // **E19**：菜单禁用「大纲/预览」；键盘按同一判据不打开空侧栏。
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "non-md",
+            ".txt",
+            b"plain\n",
+        );
+        let mut run = run_with_one_document(&file);
+        let hwnd = HWND(std::ptr::null_mut());
+        open_outline(hwnd, &mut run);
+        assert!(run.outline.is_none(), "非 Markdown 不开大纲");
+        open_preview(hwnd, &mut run);
+        assert!(run.preview.is_none(), "非 Markdown 不开预览");
+        with_cell(|c| {
+            let s = c.state.as_ref().unwrap();
+            assert!(
+                s.save_status.as_deref().unwrap_or("").contains("Markdown"),
+                "必须说明原因：{:?}",
+                s.save_status
             );
         });
         drop(gate);
