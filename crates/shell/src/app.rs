@@ -16841,6 +16841,65 @@ mod tests {
     }
 
     #[test]
+    fn replace_current_advances_and_keeps_its_status() {
+        // **C04**：替换当前后跳到下一处；「已替换」提示不能被搜索刷新冲掉。
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "replace-next",
+            ".txt",
+            b"foo\nfoo\n",
+        );
+        let mut run = run_with_one_document(&file);
+        let mut st = SearchState::new(
+            true,
+            crate::search_panel::range::Snapshot {
+                selection: None,
+                doc_len: 0,
+            },
+        );
+        for ch in "foo".chars() {
+            st.panel.push(ch);
+        }
+        assert!(st.panel.tab(), "切到替换字段");
+        for ch in "bar".chars() {
+            st.panel.push(ch);
+        }
+        st.hits = vec![
+            projectdocs_core::Hit { offset: 0, len: 3 },
+            projectdocs_core::Hit { offset: 4, len: 3 },
+        ];
+        st.hit_count = 2;
+        st.complete = true;
+        st.current = Some(0);
+        run.search = Some(st);
+        replace_current(HWND(std::ptr::null_mut()), &mut run);
+        let text = {
+            let doc = run.documents.active_mut().unwrap().doc_mut().unwrap();
+            let len = doc.committed_len() as u32;
+            String::from_utf8(doc.read_range(0, len).unwrap()).unwrap()
+        };
+        assert_eq!(text, "bar\nfoo\n", "只替换第一处");
+        let status = with_cell(|c| c.state.as_ref().and_then(|s| s.save_status.clone()));
+        assert!(
+            status.as_deref().is_some_and(|s| s.contains("已替换")),
+            "替换提示不能被搜索刷新冲掉：{status:?}"
+        );
+        let st = run.search.as_ref().unwrap();
+        assert_eq!(st.current, Some(0), "当前项应指向下一处（移位后 index 0）");
+        assert_eq!(st.hits.len(), 1);
+
+        replace_current(HWND(std::ptr::null_mut()), &mut run);
+        let text = {
+            let doc = run.documents.active_mut().unwrap().doc_mut().unwrap();
+            let len = doc.committed_len() as u32;
+            String::from_utf8(doc.read_range(0, len).unwrap()).unwrap()
+        };
+        assert_eq!(text, "bar\nbar\n", "第二次替换下一处");
+        drop(gate);
+    }
+
+    #[test]
     fn escape_cancel_keeps_partial_hits() {
         // **C03**：Esc 取消正在跑的搜索时，已找到的命中必须留下。
         let gate = with_cell_test();
@@ -20130,17 +20189,35 @@ fn replace_current(hwnd: HWND, run: &mut WindowRun) {
     };
     match result {
         Ok(report) => {
-            set_save_status(Some(format!("已替换 1 处（{} 字节）", report.len_delta + i64::from(hit.len))));
-            // 替换之后偏移全变了：结果集失效，重起第 3 层。
-            restart_search(hwnd, run);
-            // 光标停在替换后的位置。
-            if let Some(ed) = run
-                .documents
-                .active_mut()
-                .and_then(|b| b.editing.as_mut())
-            {
-                ed.editor.caret = crate::caret::Caret::at(hit.offset + replacement.len() as u64);
+            // **C04**：不要整场 `restart_search`。那会清空 hits/current，并把
+            // 状态栏改成「搜索中」，既不会跳到下一处，也把「已替换」提示冲掉。
+            // 这里从结果集里移除这一处，后面命中的偏移按替换的净长度平移，
+            // 然后把光标/当前项推进到下一处。
+            let delta = replacement.len() as i64 - i64::from(hit.len);
+            let mut next = None;
+            if let Some(st) = run.search.as_mut() {
+                st.hits.remove(index);
+                for h in st.hits.iter_mut().skip(index) {
+                    h.offset = (h.offset as i64 + delta).max(0) as u64;
+                }
+                st.hit_count = st.hit_count.saturating_sub(1);
+                next = if st.hits.is_empty() {
+                    None
+                } else {
+                    Some(index.min(st.hits.len() - 1))
+                };
+                st.current = next;
             }
+            if next.is_some() {
+                goto_hit(hwnd, run, true);
+            }
+            // 状态必须最后写：`goto_hit` 会刷新「第 n/m 处」。
+            set_save_status(Some(format!(
+                "已替换 1 处（{} 字节）",
+                report.len_delta + i64::from(hit.len)
+            )));
+            // 替换之后偏移变了：重算本屏命中数（不重起全文搜索）。
+            update_search_visible(run);
             refollow(hwnd, run, 0);
         }
         Err(e) => {

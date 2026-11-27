@@ -6,6 +6,21 @@
 
 ## [未发布]
 
+> ### 修复（替换当前后不跳下一处、提示被搜索进度冲掉）
+>
+> `replace_current` 成功后调 `restart_search`：清空 `hits/current`、重起后台
+> 搜索，状态栏也从「已替换 1 处」变成「搜索中…」。用户按一次 Ctrl+Enter 后
+> 既没有跳到下一处，也看不到替换反馈。
+>
+> **改动**：不重起全文搜索；从 `hits` 移除当前项，后面命中的偏移按
+> `replacement.len - hit.len` 平移，`current` 指向下一处并 `goto_hit`；状态
+> **最后**写（`goto_hit` 会刷新「第 n/m 处」）；再 `update_search_visible`
+> 重算本屏数。
+>
+> **验证**：新增 `replace_current_advances_and_keeps_its_status`
+> （`foo\nfoo\n` 替换两次 → `bar\nbar\n`，每次都保留「已替换」提示，当前项
+> 推进到下一处）；`cargo test -p projectdocs-shell` **954 passed / 0 failed**。
+
 > ### 修复（Esc 取消搜索丢掉已找到的命中）—— 取消时先 join 再取部分结果
 >
 > `cancel_search` 调 `job.cancel()` 后立刻 `take_finished()`。`take_finished`
