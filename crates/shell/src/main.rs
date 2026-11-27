@@ -162,6 +162,10 @@ mod results;
 mod save_convert;
 mod save_format;
 mod settings;
+// **P2（SETTINGS-PLAN §4 / §5）**：设置项的 schema —— 键 → 类型 / 默认值 / 合法范围 /
+// 应用时机。P1 只展示（值可以是任何字符串）；P2 起用户能改，于是「什么值算合法」
+// 必须是一份可执行的判据。只收**已接线**的键，其余留在展示表里标「未接线」。
+mod settings_schema;
 // **P1（SETTINGS-PLAN §7）**：设置页面 —— 打开时拍一份「值 + 来源」快照，按分类
 // 列出、可搜索、可滚动，**只读不写盘**。纯逻辑、零 Win32（`search_panel` 同一个形状），
 // 于是「环境变量压过设置文件」这类判据都能在 `cargo test` 里钉住。

@@ -1,0 +1,332 @@
+//! **设置项的 schema（P2）**：键 → 类型 / 默认值 / 合法范围 / 应用时机。
+//!
+//! # 为什么需要一份独立的 schema
+//!
+//! P1 是只读页，值可以是任何字符串 —— 最坏结果是「显示了一个看不懂的值」。P2 起
+//! 用户能改，于是「什么值算合法」必须是一份**可执行的**定义：`convert_limit_mb=0`
+//! 如果被写进设置文件，下一次保存就会静默地拒绝转码（`settings::get_u64` 把 0
+//! 当成「没设置」）。schema 是唯一的判据 —— 页面校验、写盘、将来的迁移都读它，
+//! 而不是各处再写一遍 `if !(1..=4096).contains(&n)`。
+//!
+//! # 为什么只有「已接线」的键在这里
+//!
+//! 一个键进了 schema、页面就能改它，用户会期待「改了有用」。所以本表只收 P2
+//! **真的会生效**的五个键（主题 / 软换行 / 转码上限 / 缩进风格 / 缩进宽度）。
+//! 计划里其余几十项留在 `settings_page` 的展示表里标「未接线」，等对应的 P3/P4
+//! 批次接上读写路径后再搬进来 —— 那比提前声明一堆「能改但没用」的键诚实。
+//!
+//! # 应用时机（`Apply`）
+//!
+//! schema 里写死每个键**什么时候生效**，页面据此在值后面标注「立即 / 下次打开 /
+//! 下次保存 / 需重启」。这是 SETTINGS-PLAN §5「应用时机」那张表的可执行版本。
+
+// P2 的编辑 UI 在下一步接（与 `settings.rs` / `settings_page.rs` 同一写法）。
+#![allow(dead_code)]
+
+use crate::settings::Settings;
+
+/// 一个设置项的值类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// 开关（`true` / `false`）。
+    Bool,
+    /// 整数，闭区间 `min..=max`。
+    Int {
+        /// 下界。
+        min: u32,
+        /// 上界。
+        max: u32,
+    },
+    /// 枚举；`allowed[0]` 必须等于 [`Spec::default`]。
+    Enum(&'static [&'static str]),
+    /// 单行文本（字节上限）。
+    Text {
+        /// 最大字节数。
+        max: usize,
+    },
+}
+
+impl Kind {
+    /// 类型的中文短名（页面「类型」列与错误提示用）。
+    pub fn label(self) -> &'static str {
+        match self {
+            Kind::Bool => "开关",
+            Kind::Int { .. } => "整数",
+            Kind::Enum(_) => "枚举",
+            Kind::Text { .. } => "文本",
+        }
+    }
+}
+
+/// 改完什么时候生效。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Apply {
+    /// 立即（改完这一帧就重排 / 重绘）。
+    Live,
+    /// 下一次打开文件才生效（缩进在打开时定下 —— 见 `Editing::indent` 的文档）。
+    NextOpen,
+    /// 下一次保存才生效（转码上限只在保存路径上读）。
+    NextSave,
+    /// 下一次启动才生效（启动期读一次的键）。
+    Restart,
+}
+
+impl Apply {
+    /// 页面上的短标注。
+    pub fn label(self) -> &'static str {
+        match self {
+            Apply::Live => "立即",
+            Apply::NextOpen => "下次打开",
+            Apply::NextSave => "下次保存",
+            Apply::Restart => "需重启",
+        }
+    }
+}
+
+/// 一个设置项的定义。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Spec {
+    /// 键名（设置文件里的拼写）。
+    pub key: &'static str,
+    /// 值类型与范围。
+    pub kind: Kind,
+    /// 默认值（必须是该类型的合法值）。
+    pub default: &'static str,
+    /// 应用时机。
+    pub apply: Apply,
+}
+
+/// 主题的 5 个 ASCII 名（与 `theme::ThemeName::ASCII` 同一组）。
+const THEME_NAMES: &[&str] = &[
+    "dark",
+    "light",
+    "solarized-dark",
+    "high-contrast",
+    "monokai",
+];
+
+/// 缩进风格：`language` = 按语言（FR-2.6）。
+const INDENT_STYLES: &[&str] = &["language", "spaces", "tabs"];
+
+/// P2 已接线的全部设置项。
+///
+/// 顺序 = 页面「外观 / 编辑器 / 文件与编码」各分类里的显示顺序（`settings_page`
+/// 的展示表按分类排；这里按「先外观、后编辑器、再文件」排，与之一致）。
+pub static SPECS: &[Spec] = &[
+    Spec {
+        key: "theme",
+        kind: Kind::Enum(THEME_NAMES),
+        default: "dark",
+        apply: Apply::Live,
+    },
+    Spec {
+        key: "wrap",
+        kind: Kind::Bool,
+        default: "false",
+        apply: Apply::Live,
+    },
+    Spec {
+        key: "indent.style",
+        kind: Kind::Enum(INDENT_STYLES),
+        default: "language",
+        apply: Apply::NextOpen,
+    },
+    Spec {
+        key: "indent.width",
+        kind: Kind::Int { min: 1, max: 16 },
+        default: "4",
+        apply: Apply::NextOpen,
+    },
+    Spec {
+        key: "convert_limit_mb",
+        kind: Kind::Int {
+            min: 1,
+            max: 4096,
+        },
+        default: "1024",
+        apply: Apply::NextSave,
+    },
+];
+
+/// 按键名找定义。
+pub fn spec(key: &str) -> Option<&'static Spec> {
+    SPECS.iter().find(|s| s.key == key)
+}
+
+/// 一个合法的设置值。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Value {
+    /// 开关。
+    Bool(bool),
+    /// 整数。
+    Int(u32),
+    /// 枚举（存 `allowed` 里的那个规范拼写，不是用户输入的原文）。
+    Enum(&'static str),
+    /// 文本。
+    Text(String),
+}
+
+impl Value {
+    /// 写进设置文件时的那一行（`key=value` 的右边）。
+    pub fn render(&self) -> String {
+        match self {
+            Value::Bool(b) => (if *b { "true" } else { "false" }).to_string(),
+            Value::Int(n) => n.to_string(),
+            Value::Enum(s) => (*s).to_string(),
+            Value::Text(s) => s.clone(),
+        }
+    }
+}
+
+/// 值不合法的原因（每一种都能变成一句给用户看的话）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Invalid {
+    /// 开关只认 `true` / `false`（以及 `1` / `0`、`on` / `off`、`yes` / `no`）。
+    NotBool,
+    /// 不是整数（或带了负号 / 小数）。
+    NotInt,
+    /// 整数越界。
+    IntRange {
+        /// 下界。
+        min: u32,
+        /// 上界。
+        max: u32,
+    },
+    /// 不在枚举的允许值里。
+    EnumNotAllowed,
+    /// 文本为空（或只有空白）。
+    Empty,
+    /// 文本超过字节上限。
+    TooLong {
+        /// 上限。
+        max: usize,
+    },
+}
+
+impl Invalid {
+    /// 一句能显示在设置页说明行里的话。
+    pub fn message(self, spec: &Spec) -> String {
+        match self {
+            Invalid::NotBool => format!("{} 只认 true / false", spec.key),
+            Invalid::NotInt => format!("{} 必须是整数", spec.key),
+            Invalid::IntRange { min, max } => {
+                format!("{} 必须是 {min}–{max} 之间的整数", spec.key)
+            }
+            Invalid::EnumNotAllowed => match spec.kind {
+                Kind::Enum(allowed) => format!("{} 只能是 {}", spec.key, allowed.join(" | ")),
+                _ => format!("{} 的取值不在允许范围内", spec.key),
+            },
+            Invalid::Empty => format!("{} 不能为空", spec.key),
+            Invalid::TooLong { max } => format!("{} 最多 {max} 字节", spec.key),
+        }
+    }
+}
+
+/// 把设置文件里的一行原文解析成合法值。
+///
+/// 大小写不敏感（枚举存的是**规范拼写**，所以用户写 `Dark` 也会落成 `dark`）；
+/// 整数只认十进制非负整数（`+5` / `0x10` 都拒绝 —— 设置文件是给人读的，
+/// 接受太多写法只会让「看起来一样的两行」行为不同）。
+pub fn parse(spec: &Spec, raw: &str) -> Result<Value, Invalid> {
+    let raw = raw.trim();
+    match spec.kind {
+        Kind::Bool => parse_bool(raw)
+            .map(Value::Bool)
+            .ok_or(Invalid::NotBool),
+        Kind::Int { min, max } => {
+            if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(Invalid::NotInt);
+            }
+            let n: u64 = raw.parse().map_err(|_| Invalid::NotInt)?;
+            if n < u64::from(min) || n > u64::from(max) {
+                return Err(Invalid::IntRange { min, max });
+            }
+            Ok(Value::Int(n as u32))
+        }
+        Kind::Enum(allowed) => allowed
+            .iter()
+            .find(|a| a.eq_ignore_ascii_case(raw))
+            .copied()
+            .map(Value::Enum)
+            .ok_or(Invalid::EnumNotAllowed),
+        Kind::Text { max } => {
+            if raw.is_empty() {
+                return Err(Invalid::Empty);
+            }
+            if raw.len() > max {
+                return Err(Invalid::TooLong { max });
+            }
+            Ok(Value::Text(raw.to_string()))
+        }
+    }
+}
+
+/// 开关的接受写法。**不**接受空串（空值应该当作「没设置」由调用方处理）。
+fn parse_bool(raw: &str) -> Option<bool> {
+    match raw.to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Some(true),
+        "false" | "0" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// 读一个键的当前值：缺省 → 默认值；写了但非法 → `Err`（**不悄悄回落**）。
+///
+/// 「写了但非法」与「没写」是两件事：前者是用户犯了个错，页面要标红；后者只是
+/// 用默认值。`settings.rs` 的 `get_u64` 把两者都变成 `None` —— 那对保存路径够用，
+/// 对设置页不够（用户会看到一个默认值，却不知道自己那一行被忽略了）。
+pub fn read(settings: &Settings, spec: &Spec) -> Result<Value, Invalid> {
+    match settings.get(spec.key) {
+        Some(raw) => parse(spec, raw),
+        None => parse(spec, spec.default),
+    }
+}
+
+/// 写一个键：**先校验再落内存**；非法值不会进 `Settings`。
+pub fn write(settings: &mut Settings, spec: &Spec, value: &Value) -> Result<(), Invalid> {
+    let rendered = value.render();
+    parse(spec, &rendered)?;
+    settings.set(spec.key, rendered);
+    Ok(())
+}
+
+/// 值的「下一个」（`→` / `Enter`）：开关翻转、整数 +1（夹紧）、枚举循环、文本不变。
+///
+/// 文本没有「下一个」—— 它需要输入框，而 P2 还没有；返回原值是刻意的，
+/// 于是调用方拿到的是「没有变化」，不会制造一个假的编辑。
+pub fn next(spec: &Spec, value: &Value) -> Value {
+    match (spec.kind, value) {
+        (Kind::Bool, Value::Bool(b)) => Value::Bool(!*b),
+        (Kind::Int { min, max }, Value::Int(n)) => {
+            Value::Int((*n).saturating_add(1).clamp(min, max))
+        }
+        (Kind::Enum(allowed), Value::Enum(cur)) => {
+            let i = allowed.iter().position(|a| a == cur).unwrap_or(0);
+            Value::Enum(allowed[(i + 1) % allowed.len()])
+        }
+        _ => value.clone(),
+    }
+}
+
+/// 值的「上一个」（`←`）：与 [`next`] 对称（枚举反向循环、整数 -1 夹紧）。
+pub fn prev(spec: &Spec, value: &Value) -> Value {
+    match (spec.kind, value) {
+        (Kind::Bool, Value::Bool(b)) => Value::Bool(!*b),
+        (Kind::Int { min, max }, Value::Int(n)) => {
+            Value::Int(n.saturating_sub(1).clamp(min, max))
+        }
+        (Kind::Enum(allowed), Value::Enum(cur)) => {
+            let i = allowed.iter().position(|a| a == cur).unwrap_or(0);
+            Value::Enum(allowed[(i + allowed.len() - 1) % allowed.len()])
+        }
+        _ => value.clone(),
+    }
+}
+
+/// 这个值是不是默认值（页面的「恢复默认」只在它上面才有意义）。
+pub fn is_default(spec: &Spec, value: &Value) -> bool {
+    parse(spec, spec.default).map(|d| d == *value).unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests;

@@ -6,6 +6,27 @@
 
 ## [未发布]
 
+> ### 新增（设置项 schema：类型 / 范围 / 应用时机）
+>
+> P2 要让用户**改**设置，于是「什么值算合法」必须是一份可执行的判据：
+> `convert_limit_mb=0` 如果被写进设置文件，下一次保存会静默拒绝转码
+> （`get_u64` 把 0 当成「没设置」）。这一步先落 schema，编辑 UI 在下一步接。
+>
+> **改动**：
+> 1. 新增 `crates/shell/src/settings_schema.rs`：`Kind`（开关 / 整数区间 / 枚举 /
+>    文本上限）、`Apply`（立即 / 下次打开 / 下次保存 / 需重启）、`Spec`、
+>    `Value`、`Invalid`，以及 `parse` / `read` / `write` / `next` / `prev` / `is_default`。
+> 2. **只收已接线的 5 个键**：`theme` / `wrap`（立即）、`indent.style` /
+>    `indent.width`（下次打开）、`convert_limit_mb`（下次保存）。计划里其余项留在
+>    设置页展示表里标「未接线」—— 提前声明一堆「能改但没用」的键比不声明更糟。
+> 3. **非法值不落盘**（`write` 先校验再写内存）；`read` 对「写了但非法」返回
+>    `Err` 而不是悄悄回落默认 —— 页面要能把那一行标红，而「没写」才该用默认值。
+>    枚举大小写不敏感，但**存的是规范拼写**（`Dark` → `dark`）。
+>
+> **验证**：`cargo test -p projectdocs-shell settings_schema::`（13 passed：默认值
+> 可解析、布尔/整数/枚举/文本的接受与拒绝、next/prev 的循环与夹紧、读写 roundtrip、
+> 非法值不动 `Settings`、错误文案带键名与范围、应用时机逐键核对）。
+
 > ### 新增（设置文件原子写回）
 >
 > P2「改完即时保存」的前置：在此之前 `settings.rs` 只有 `parse` / `render`，
