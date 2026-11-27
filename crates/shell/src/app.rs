@@ -5400,35 +5400,27 @@ fn open_results(hwnd: HWND, run: &mut WindowRun) {
 /// 长度上限 [`crate::search_panel::MAX_PATTERN_BYTES`]（与 `Ctrl+F` 同一个上界）：
 /// 一个 2000 字符的查询词在 `Pattern::new` 那里会被拒，而「按了就报错」比
 /// 「按了但什么都不发生」更糟 —— 所以这里先判，超长就当没有选区。
-fn selected_text_one_line(run: &WindowRun) -> Option<String> {
-    let buf = run.documents.active()?;
-    let ed = buf.editing.as_ref()?;
-    let (start, end) = ed.editor.caret.selection()?;
-    let len = end.saturating_sub(start);
-    if len == 0 || len > crate::search_panel::MAX_PATTERN_BYTES as u64 {
-        return None;
-    }
-    // 用一个**只读**的取行来源：`Document` 的 `read_range` 要 `&mut`（索引缓存），
-    // 而这里只有 `&WindowRun`。`Buffer::view()` 是首屏排版好的行 —— 但它只有首屏，
-    // 选区可能在下面。所以直接按字节读文件：那是一次 `ReadFile`，几十 KB 页缓存热，
-    // 而按 `Ctrl+Shift+F` 是**用户动作**（不是启动路径、不是绘制路径）。
-    let bytes = read_span_from_disk(buf.path(), start, len as u32)?;
+fn selected_text_one_line(run: &mut WindowRun) -> Option<String> {
+    // **E21**：从**内存文档**取选中的字节，不按偏移去磁盘读旧内容。脏文档里
+    // 刚改过的文本也能被项目搜索使用，且不会读到另一段文本。
+    let (start, len) = {
+        let buf = run.documents.active()?;
+        let ed = buf.editing.as_ref()?;
+        let (start, end) = ed.editor.caret.selection()?;
+        let len = end.saturating_sub(start);
+        if len == 0 || len > crate::search_panel::MAX_PATTERN_BYTES as u64 {
+            return None;
+        }
+        (start, len as u32)
+    };
+    let buf = run.documents.active_mut()?;
+    let doc = buf.opened.doc.as_mut()?;
+    let bytes = doc.read_range(start, len).ok()?;
     if bytes.iter().any(|b| *b == b'\n' || *b == b'\r') {
         return None;
     }
     let text = String::from_utf8_lossy(&bytes).trim().to_string();
-    // 全空白的选区与「没有选区」是同一件事：没有可搜的词。
     (!text.is_empty()).then_some(text)
-}
-
-/// 从磁盘读 `[start, start+len)` —— 选区的原文（见 [`selected_text_one_line`]）。
-fn read_span_from_disk(path: &std::path::Path, start: u64, len: u32) -> Option<Vec<u8>> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut f = std::fs::File::open(path).ok()?;
-    f.seek(SeekFrom::Start(start)).ok()?;
-    let mut buf = Vec::with_capacity(len as usize);
-    f.take(u64::from(len)).read_to_end(&mut buf).ok()?;
-    Some(buf)
 }
 
 /// 关掉项目搜索列表（`Esc` / 切到树 / 关窗）。
@@ -16421,6 +16413,50 @@ mod tests {
     }
 
     #[test]
+    fn project_search_query_comes_from_document_memory() {
+        // **E21**：脏文档里刚改过的选区必须按内存内容搜，不能按偏移读磁盘旧字节。
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "search-memory",
+            ".txt",
+            b"foo\n",
+        );
+        let mut run = run_with_one_document(&file);
+        {
+            let ed = run
+                .documents
+                .active_mut()
+                .and_then(|b| b.editing.as_mut())
+                .unwrap();
+            ed.editor.caret = crate::caret::Caret {
+                anchor: 0,
+                head: 3,
+                goal: None,
+            };
+        }
+        run.documents
+            .active_mut()
+            .unwrap()
+            .doc_mut()
+            .unwrap()
+            .replace(0, 3, b"bar")
+            .unwrap();
+        run.documents
+            .active_mut()
+            .unwrap()
+            .doc_mut()
+            .unwrap()
+            .flush();
+        assert_eq!(
+            selected_text_one_line(&mut run).as_deref(),
+            Some("bar"),
+            "查询词必须来自内存文档，而不是磁盘上的 foo"
+        );
+        drop(gate);
+    }
+
+    #[test]
     fn second_ctrl_p_keeps_quick_query() {
         // **E20**：第二次 Ctrl+P 不重开会话、不丢已输入查询。
         let gate = with_cell_test();
@@ -18570,7 +18606,7 @@ mod tests {
             b"TODO\n",
         );
         let mut run = run_with_one_document(&file);
-        assert!(selected_text_one_line(&run).is_none(), "默认没有选区");
+        assert!(selected_text_one_line(&mut run).is_none(), "默认没有选区");
         open_results(HWND(std::ptr::null_mut()), &mut run);
         let state = run.results.as_ref().expect("列表开着");
         assert!(state.job.is_none(), "空查询不应起后台扫描");

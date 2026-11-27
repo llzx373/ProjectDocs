@@ -6,6 +6,19 @@
 
 ## [未发布]
 
+> ### 修复（项目搜索按磁盘旧字节取查询词）
+>
+> `selected_text_one_line` 用选区偏移直接 `read_span_from_disk`。文档改过但没保存
+> 时，磁盘上还是旧内容：用户选中刚打的 `bar` 按 `Ctrl+Shift+F`，搜的却是磁盘上的
+> `foo`（或搜到另一段文本）。
+>
+> **改动**：改为 `Document::read_range` 从**内存文档**取同一区间；`&WindowRun`
+> 改成 `&mut WindowRun`（`read_range` 需要索引缓存）；删除 `read_span_from_disk`。
+>
+> **验证**：新增 `project_search_query_comes_from_document_memory`
+> （磁盘 `foo`、内存改成 `bar`，查询词必须是 `bar`）；`cargo test -p
+> projectdocs-shell` **990 passed / 0 failed**。
+
 > ### 修复（快速打开候选数慢一次；第二次 Ctrl+P 丢输入）
 >
 > `Overlay::prune` 在拼完标题之后才调用，标题里的「N 个候选」永远是**上一次**
