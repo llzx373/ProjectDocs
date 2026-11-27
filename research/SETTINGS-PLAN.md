@@ -1,0 +1,224 @@
+# 设置页面规划（草案）
+
+> 状态：**仅规划，未实现**。当前可用配置只有设置文件
+> `%LOCALAPPDATA%\ProjectDocs\settings.txt` 与少量环境变量（如
+> `PDC_CONVERT_LIMIT_MB`）。本文件描述一个独立的、较大的需求。
+
+## 1. 目标
+
+一般文本编辑器需要的设置都能在图形界面里找到、修改、立即看到效果，并且：
+
+- **可发现**：按类别分组、可搜索；
+- **可解释**：每一项有默认值、当前值和一句“它影响什么”；
+- **可撤销**：改错能恢复默认 / 重置整组；
+- **可持久化**：写入 `%LOCALAPPDATA%\ProjectDocs\settings.json`，启动时读；
+- **不破坏启动预算**：设置读取在首帧之后，或在首帧前只读一个小文件（目标 < 1 ms）。
+
+## 2. 信息架构
+
+左侧分类，右侧表单；顶部搜索框（按设置名/关键字过滤）。底部“恢复本页默认”、
+“取消”、“应用”。设置立即预览，点“应用”才落盘（与 VS Code 的“即时保存”二选一；
+建议**即时保存 + 顶部提示“已保存”**，减少“取消”语义）。
+
+分类：
+
+1. 外观
+2. 编辑器
+3. 文件与编码
+4. 保存与备份
+5. 搜索
+6. 标签与工作区
+7. 文件树 / 大纲 / 预览
+8. 键位
+9. 高级 / 性能
+
+## 3. 设置项清单
+
+### 3.1 外观
+
+| 键 | 类型 | 默认 | 说明 |
+|---|---|---|---|
+| `theme` | 枚举：dark/light/solarized-dark/high-contrast/monokai | dark | 启动主题 |
+| `ui_scale` | 百分比 / 自动 | 自动 | 100%–200%，自动跟随 DPI |
+| `font.family` | 字符串 | Consolas | 正文字体；等宽校验 |
+| `font.size` | 整数 8–32 | 11 | 正文字号 |
+| `font.line_height` | 整数 | 字体默认 | 行高倍数 1.0–2.0 |
+| `tab_width` | 整数 1–16 | 4 | 制表位宽度（显示） |
+| `show_line_numbers` | bool | true | 行号槽 |
+| `show_status_bar` | bool | true | 状态栏 |
+| `show_toolbar` | bool | true | 工具栏（modern chrome） |
+| `caret_blink` | bool | true | 光标闪烁 |
+| `caret_blink_ms` | 整数 200–2000 | 530 | 闪烁周期 |
+| `scrollbar.width` | 整数 8–24 | 14 | 自绘滚动条宽度 |
+| `minimap` | bool | false | 预留；当前无实现，置灰 |
+
+### 3.2 编辑器
+
+| 键 | 类型 | 默认 | 说明 |
+|---|---|---|---|
+| `indent.style` | 枚举 tab/spaces | 按语言 | Tab 键插入什么 |
+| `indent.width` | 整数 1–16 | 4 | 空格缩进宽度 |
+| `auto_indent` | bool | false | Enter 自动缩进（当前未实现，置灰） |
+| `wrap` | bool | false | 软换行 |
+| `wrap_column` | 整数 / 窗口 | 窗口 | 固定列宽时生效 |
+| `highlight_current_line` | bool | true | 当前行底色 |
+| `match_brackets` | bool | false | 预留；当前未实现，置灰 |
+| `multi_cursor_limit` | 整数 1–10000 | 10000 | 多光标上限 |
+| `undo_group_ms` | 整数 0–2000 | 0 | 连续输入合批窗口 |
+| `mouse_wheel_lines` | 整数 1–20 | 3 | 滚轮一格行数 |
+| `shift_wheel_horizontal` | bool | true | Shift+滚轮水平滚动 |
+| `drag_autoscroll` | bool | true | 拖选到边缘自动滚动 |
+
+### 3.3 文件与编码
+
+| 键 | 类型 | 默认 | 说明 |
+|---|---|---|---|
+| `default_encoding` | 枚举 | UTF-8 | 新文件/无 BOM 的默认 |
+| `default_eol` | 枚举 LF/CRLF/CR | 按平台 | 新文件 |
+| `save_encoding_target` | 枚举 auto/UTF-8/BOM/UTF-16LE/BE | auto | 保存转码目标 |
+| `save_eol_target` | 枚举 auto/LF/CRLF/CR | auto | 保存行尾目标 |
+| `convert_limit_mb` | 整数 1–4096 | 1024 | 转码上限 |
+| `detect_encoding` | bool | true | 打开时识别 |
+| `large_file_tier` | 枚举自动/完整/视口/结构/文本 | 自动 | 覆盖档位决策 |
+| `long_line_limit` | 整数 | 5120 | 单行显示列上限 |
+| `trim_trailing_whitespace_on_save` | bool | false | 保存前清理 |
+| `ensure_final_newline` | bool | false | 保存时补最后换行 |
+
+### 3.4 保存与备份
+
+| 键 | 类型 | 默认 | 说明 |
+|---|---|---|---|
+| `auto_save` | 枚举 off/after_delay/on_focus_lost | off | 自动保存 |
+| `auto_save_ms` | 整数 200–60000 | 1000 | 延迟 |
+| `backup_on_exit` | bool | true | 未保存内容写备份 |
+| `backup_keep_days` | 整数 1–365 | 30 | 备份保留 |
+| `atomic_replace` | bool | true | 全量写用临时文件 + 原子替换 |
+| `write_ahead_log` | bool | false | 等长原位写前日志 |
+| `confirm_quit_with_unsaved` | bool | true | 关窗确认 |
+| `save_on_close_tab` | 枚举 ask/always/never | ask | 关标签语义 |
+
+### 3.5 搜索
+
+| 键 | 类型 | 默认 | 说明 |
+|---|---|---|---|
+| `search.default_case_sensitive` | bool | false | 新搜索默认 |
+| `search.default_whole_word` | bool | false | |
+| `search.default_regex` | bool | false | |
+| `search.context_lines` | 整数 0–5 | 0 | 结果上下文 |
+| `search.max_hits` | 整数 100–1000000 | 默认上限 | |
+| `search.project_max_files` | 整数 100–50000 | 2000 | 链式查询预算 |
+| `search.project_max_bytes` | MiB | 1 | 单文件扫描上限 |
+
+### 3.6 标签与工作区
+
+| 键 | 类型 | 默认 | 说明 |
+|---|---|---|---|
+| `tabs.show_single` | bool | false | 单文档是否显示标签 |
+| `tabs.max_visible` | 整数 1–20 | 动态 | 溢出策略 |
+| `tabs.close_button` | 枚举 always/active/hover | active | |
+| `restore_session` | bool | false | 启动恢复上次标签/光标 |
+| `recent.max` | 整数 1–50 | 30 | 最近文件条数 |
+| `window.remember_geometry` | bool | true | 记忆位置/尺寸 |
+
+### 3.7 侧栏 / 大纲 / 预览
+
+| 键 | 类型 | 默认 | 说明 |
+|---|---|---|---|
+| `sidebar.width` | 整数 120–600 | 220 | 文件树宽度 |
+| `sidebar.show_hidden` | bool | false | 隐藏文件 |
+| `tree.respect_gitignore` | bool | true | |
+| `tree.refresh_on_activate` | bool | true | 切回窗口刷新 |
+| `outline.max_bytes` | MiB | 1 | 大纲解析上限 |
+| `preview.sync_scroll` | bool | true | 正文 → 预览单向同步 |
+| `preview.width` | 整数 240–1200 | 480 | |
+
+### 3.8 键位
+
+| 键 | 类型 | 默认 | 说明 |
+|---|---|---|---|
+| `keymap.preset` | 枚举 default/vscode/sublime | default | 预设 |
+| `keymap.custom` | 映射表 | 空 | 命令 → 组合键；冲突检测 |
+
+第一阶段只展示并允许**查看/重置**；自定义键位需要冲突检测与持久化，放第二阶段。
+
+### 3.9 高级 / 性能
+
+| 键 | 类型 | 默认 | 说明 |
+|---|---|---|---|
+| `perf.index_threads` | 整数 1–64 | 8 | 后台索引线程 |
+| `perf.index_sidecar` | bool | true | 侧车缓存 |
+| `perf.open_eager` | bool | 自动 | 打开顺序 |
+| `perf.scroll_margin` | 整数 0–200 | 默认 | 预排版行数 |
+| `debug.chrome_mode` | 枚举 classic/modern | modern | 需重启 |
+| `debug.startup_trace` | bool | false | 启动诊断 |
+
+## 4. 存储格式
+
+`%LOCALAPPDATA%\ProjectDocs\settings.json`：
+
+```json
+{
+  "version": 1,
+  "appearance": { "theme": "dark", "font": { "family": "Consolas", "size": 11 } },
+  "editor": { "wrap": false, "tab_width": 4 },
+  "files": { "convert_limit_mb": 1024 }
+}
+```
+
+规则：
+
+- **未知键保留**（向前兼容）：读入后保留原始 JSON，写回时不丢未知字段；
+- **类型错误**：回落默认值并在设置页标红，不阻止启动；
+- **版本迁移**：`version` 升级时逐版迁移，失败则备份旧文件并回落默认；
+- **原子写**：临时文件 + `ReplaceFileW`；与 `save` 同一条纪律；
+- **路径**：只写 `%LOCALAPPDATA%`，失败静默（设置不是启动阻塞项）。
+
+## 5. 应用时机
+
+| 类别 | 时机 |
+|---|---|
+| 主题 / 字体 / 行高 / 滚动条宽 | 立即重排 + 重绘 |
+| 制表位 / 行号 / 状态栏 / 工具栏 | 立即重排 |
+| 缩进 / 换行 / 搜索默认 | 下一次操作 |
+| 编码 / EOL 目标 | 下一次保存 |
+| 自动保存 | 立即重新调度 |
+| 键位 | 立即重建键表（第二阶段） |
+| chrome 模式 / 索引线程 | 下次启动（标注“需重启”） |
+
+## 6. 界面与交互
+
+- 自绘窗口（与主窗一致，不新建 Win32 对话框类），模态；
+- 左侧 220 px 分类列表，右侧滚动表单；
+- 每项：标签、控件、默认值按钮、简短说明；
+- 顶部搜索：过滤后只显示匹配项，分类自动展开；
+- 底部：`恢复本页默认` / `全部重置` / 关闭；
+- 键盘：`Ctrl+,` 打开；`Esc` 关闭；`Tab` 在控件间移动；`Enter` 应用文本输入；
+- 非法输入：控件红边 + 行内错误，不写盘。
+
+## 7. 分阶段交付
+
+1. **P1 只读设置页**：读取现有环境变量/设置文件，展示值与来源；无写入。
+2. **P2 外观与编辑器**：主题、字体、行高、Tab、行号、状态栏、换行、滚轮。
+3. **P3 文件/编码/保存**：转码目标、上限、自动保存、备份。
+4. **P4 搜索/侧栏/标签**。
+5. **P5 键位自定义**（含冲突检测）。
+6. **P6 设置文件迁移、未知键保留、导入/导出**。
+
+每阶段独立提交；P1 之前先加 `settings` 模块与 schema 测试（解析/默认/未知键保留）。
+
+## 8. 测试计划
+
+- schema：默认值、非法值回落、未知键保留、版本迁移；
+- 应用时机：改主题立即生效、转码目标只影响下一次保存；
+- 持久化：原子写、只读目录失败静默、重启读回；
+- 还原：单页恢复默认、全部重置；
+- 启动预算：设置读取在首帧后，T3 不回归；
+- 视觉：设置页像素测试（分类、选中、输入框、错误态）；
+- 键位：冲突检测与重置（P5）。
+
+## 9. 非目标（本阶段）
+
+- 插件/扩展设置；
+- 云同步；
+- 每语言独立设置（可作为 P6 之后）；
+- 设置搜索的模糊匹配（先用子串）。
