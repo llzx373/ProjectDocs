@@ -6,6 +6,18 @@
 
 ## [未发布]
 
+> ### 修复（同一文件不同拼写会开两个标签）
+>
+> `Documents::position_of` 只做字面路径相等；命令行 `a.txt` 与文件树给的
+> `F:\...\A.TXT`、或带 `..` 的相对路径会被当成两个文件，各开一个标签，保存时
+> 以最后写的为准。
+>
+> **改动**：先按字面比较（零 IO）；不匹配时 `canonicalize` 两边再比；Windows
+> 上再兜底大小写不敏感比较。只在字面失败的少数路径付一次文件系统调用。
+>
+> **验证**：新增 `same_file_different_case_reuses_buffer`；
+> `cargo test -p projectdocs-shell` **987 passed / 0 failed**。
+
 > ### 修复（启动文件/另存路径不进最近文件）
 >
 > 只有 `open_into_window`（命令行第二个文件之后、文件树、快速打开、Ctrl+O）会

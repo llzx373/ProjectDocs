@@ -110,6 +110,20 @@ pub struct Buffer {
     pub(crate) untitled: bool,
 }
 
+/// **E05**：两个路径是否指向同一文件（字面 → 规范化 → Windows 大小写）。
+fn same_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Ok(ca), Ok(cb)) = (
+        std::fs::canonicalize(a),
+        std::fs::canonicalize(b),
+    ) {
+        return ca == cb;
+    }
+    cfg!(windows) && a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+}
+
 impl Buffer {
     /// 从一个打开结果建缓冲。
     ///
@@ -344,7 +358,13 @@ impl Documents {
     /// 按路径找缓冲（批次 1.2 的「已经打开过就切过去」要用它）。
     #[allow(dead_code)]
     pub fn position_of(&self, path: &std::path::Path) -> Option<usize> {
-        self.buffers.iter().position(|b| b.path == path)
+        // 先按字面（零 IO 的常见路径）。
+        if let Some(i) = self.buffers.iter().position(|b| b.path == path) {
+            return Some(i);
+        }
+        // **E05**：同一文件的不同拼写（大小写 / 相对路径 / `..`）。只在字面
+        // 不匹配时才付一次 `canonicalize`。
+        self.buffers.iter().position(|b| same_path(&b.path, path))
     }
 
     /// **阶段六批次 5（FR-8.12.3）**：把第 `from` 个缓冲搬到下标 `to`（最终位置）。
@@ -991,6 +1011,19 @@ mod tests {
         assert_eq!(docs.active_index(), 1);
         assert!(docs.cycle(), "1 → 0 要绕回来");
         assert_eq!(docs.active_index(), 0);
+    }
+
+    #[test]
+    fn same_file_different_case_reuses_buffer() {
+        // **E05**：同一路径换大小写不再开第二个标签。
+        let b = buf("e05-case", b"x\n");
+        let upper = b.path().to_string_lossy().to_uppercase();
+        let docs = Documents::single(b);
+        assert_eq!(
+            docs.position_of(std::path::Path::new(&upper)),
+            Some(0),
+            "大小写不同的同一路径必须命中"
+        );
     }
 
     #[test]
