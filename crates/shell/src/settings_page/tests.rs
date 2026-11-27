@@ -884,6 +884,18 @@ fn restore_session_is_editable_and_marked_restart() {
 }
 
 #[test]
+fn search_context_lines_is_editable_and_live() {
+    let mut page = fresh_page();
+    focus_item(&mut page, "search.context_lines");
+    assert_eq!(page.selected_item().unwrap().value, "0 行");
+    let edit = edit_of(page.apply(Action::Adjust(1), 10));
+    assert_eq!(edit.value, Value::Int(1));
+    assert_eq!(edit.apply, Apply::Live);
+    assert!(page.commit_edit(&edit));
+    assert_eq!(page.selected_item().unwrap().value, "1 行");
+}
+
+#[test]
 fn env_sourced_items_refuse_edits_and_explain_why() {
     let env = Env::from_pairs(&[("PDC_THEME", "monokai")]);
     let live = Live {
@@ -958,7 +970,7 @@ fn only_schema_backed_items_are_editable() {
     assert!(builtin.blocked_reason().unwrap().contains("内置"));
     let planned = page.items().iter().find(|i| i.key == "minimap").unwrap();
     assert!(planned.blocked_reason().unwrap().contains("未接线"));
-    // 三十五个已接线的键都可改（默认来源）。
+    // 三十六个已接线的键都可改（默认来源）。
     for key in [
         "theme",
         "wrap",
@@ -1014,6 +1026,8 @@ fn only_schema_backed_items_are_editable() {
         "window.remember_geometry",
         // **P4**：启动恢复上次的标签（需重启）。
         "restore_session",
+        // **P4**：结果列表上下文行数（立即生效）。
+        "search.context_lines",
     ] {
         let item = page.items().iter().find(|i| i.key == key).unwrap();
         assert!(item.editable(), "{key} 应该可改（来源 {:?}）", item.source);

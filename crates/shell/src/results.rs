@@ -304,6 +304,12 @@ impl Row {
     pub fn hit_cols(&self) -> Option<(usize, usize)> {
         self.hit_cols
     }
+
+    /// **P4**：这一行点下去要跳到**第几处命中**（上下文行与命中行同值）。
+    #[cfg(test)]
+    pub fn index(&self) -> usize {
+        self.index
+    }
 }
 
 impl std::fmt::Debug for Row {
@@ -675,7 +681,10 @@ impl List {
     /// # 返回
     ///
     /// `None` = 这一条结果已经无法导航（结果集里没有它 —— 点击坐标来自上一帧）。
-    pub fn navigation(&self, index: usize) -> Option<Nav> {
+    pub fn navigation(&self, row: usize) -> Option<Nav> {
+        // **P4**：调用方给的是**虚拟行**（每处命中占 `2c+1` 行）；换算成命中下标。
+        let stride = 2 * context_lines() + 1;
+        let index = row / stride;
         let path = self.path_of(index)?;
         let line = self.line_of(index)?;
         let m = self.matches.get(index)?;
@@ -807,22 +816,37 @@ impl List {
                 .into_iter()
                 .collect();
         }
-        // **切片在前、格式化在后**：`skip`/`take` 必须在 `Row::new` 之前 ——
-        // 反过来（先 map 全部再 take）会构造 `len()` 个 `Row`，而那个数可能是几千。
-        // `rows_touches_only_the_visible_slice` 用 `ROWS_BUILT` 钉住这个次序。
-        self.matches
-            .iter()
-            .enumerate()
-            .skip(first)
-            .take(max)
-            .map(|(i, m)| {
-                let rel = self.files.get(m.file as usize).map(|s| s.as_str()).unwrap_or("");
-                // 预览里的命中区间由回调的返回值带哨兵表达（见 [`HIT_OPEN`]）；
-                // `Row::new` 负责把它换算成整行的列区间并去掉哨兵。
-                let raw = preview(rel, m.line);
-                Row::new(i, rel, m.line, &raw, cols)
-            })
-            .collect()
+        // **P4**：每处命中占 `2c+1` 个虚拟行（c = `search.context_lines`）。
+        // `c == 0` 时与旧实现逐字等价；上下文行与命中行共用同一个 `index`，
+        // 于是「点上下文行」等于「跳到那一处命中」。
+        let context = context_lines();
+        let stride = 2 * context + 1;
+        let total = self.matches.len().saturating_mul(stride);
+        let end = (first.saturating_add(max)).min(total);
+        let mut out = Vec::with_capacity(end.saturating_sub(first));
+        for v in first..end {
+            let i = v / stride;
+            let k = v % stride;
+            let Some(m) = self.matches.get(i) else {
+                break;
+            };
+            let rel = self.files.get(m.file as usize).map(|s| s.as_str()).unwrap_or("");
+            let offset = k as isize - context as isize;
+            let line = m.line as isize + offset;
+            if line < 1 {
+                // 文件开头之前的「上下文」不存在：仍然占一个虚拟行（长度与
+                // `rows_to_count` 一致），但不格式化 —— 返回空行。
+                out.push(Row {
+                    text: String::new(),
+                    index: i,
+                    hit_cols: None,
+                });
+                continue;
+            }
+            let raw = preview(rel, line as u64);
+            out.push(Row::new(i, rel, line as u64, &raw, cols));
+        }
+        out
     }
 }
 
@@ -1076,8 +1100,26 @@ pub fn rows_to_count(list: &List) -> usize {
         // 连「搜索中」也不例外 —— 它那一句是「正在搜索…」。
         1
     } else {
-        n
+        // **P4**：每处命中占 `2c+1` 个虚拟行（与 [`List::rows`] 同一条算术）。
+        n.saturating_mul(2 * context_lines() + 1)
     }
+}
+
+/// **P4**：设置项 `search.context_lines` 的当前值（0–5）。
+///
+/// 结果列表里每处命中上下各显示几行上下文；`0` = 只显示命中行（旧行为）。
+static CONTEXT_LINES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// 当前上下文行数（0–5）。
+pub fn context_lines() -> usize {
+    CONTEXT_LINES
+        .load(std::sync::atomic::Ordering::Relaxed)
+        .min(5)
+}
+
+/// 装当前上下文行数。
+pub fn set_context_lines(n: usize) {
+    CONTEXT_LINES.store(n.min(5), std::sync::atomic::Ordering::Relaxed);
 }
 
 /// 把逻辑像素乘上缩放系数（与 `tabbar` / `filetree` / `quickopen` 里那三个副本同一个口径）。
@@ -1711,6 +1753,68 @@ mod tests {
         assert_eq!(b - a, 4, "`TODO` 是 4 列");
     }
 
+    /// **P4**：上下文行把每处命中摊成 `2c+1` 行；第 1 行命中的上方占一个空行。
+    #[test]
+    fn context_lines_expand_rows_around_each_hit() {
+        struct Guard(usize);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                super::set_context_lines(self.0);
+            }
+        }
+        let _g = Guard(super::context_lines());
+        super::set_context_lines(0);
+        let mut list = List::start(root(), "TODO", Instant::now());
+        list.publish(Batch {
+            files: vec!["a.rs".into()],
+            matches: vec![vec![
+                Hit { line: 5, offset: 0 },
+                Hit { line: 9, offset: 0 },
+            ]],
+            matches_scanned: 1,
+            bytes: 1,
+            truncated: false,
+        });
+        assert_eq!(super::rows_to_count(&list), 2, "缺省只显示命中行");
+        assert!(list.rows(0, 2, 40, &mut |_, _| String::new())[0]
+            .text()
+            .starts_with("a.rs:5:"));
+
+        super::set_context_lines(1);
+        assert_eq!(super::rows_to_count(&list), 6, "每处命中 3 行");
+        let rows = list.rows(0, 6, 40, &mut |_, line| format!("L{line}"));
+        assert_eq!(rows.len(), 6);
+        assert_eq!(rows[0].text(), "a.rs:4: L4", "命中行上方一行");
+        assert_eq!(rows[1].text(), "a.rs:5: L5");
+        assert_eq!(rows[2].text(), "a.rs:6: L6");
+        assert_eq!(rows[3].text(), "a.rs:8: L8", "第二处命中的上方一行");
+        assert_eq!(rows[4].text(), "a.rs:9: L9");
+        assert_eq!(rows[5].text(), "a.rs:10: L10");
+        assert_eq!(rows[0].index(), rows[1].index(), "上下文行跳到同一处命中");
+        assert_ne!(rows[0].index(), rows[3].index());
+        // 导航同样按虚拟行换算：上下两行上下文都跳回命中行本身。
+        let n0 = list.navigation(0).expect("第 0 行可导航");
+        let n1 = list.navigation(1).expect("命中行可导航");
+        let n2 = list.navigation(2).expect("下方上下文可导航");
+        assert_eq!(n0.line, n1.line);
+        assert_eq!(n2.line, n1.line);
+        assert_ne!(list.navigation(3).unwrap().line, n1.line, "下一处的行号不同");
+
+        // 命中在第 1 行：上方没有上下文，但仍占一个空行（行数与计数同源）。
+        let mut list = List::start(root(), "TODO", Instant::now());
+        list.publish(Batch {
+            files: vec!["b.rs".into()],
+            matches: vec![vec![Hit { line: 1, offset: 0 }]],
+            matches_scanned: 1,
+            bytes: 1,
+            truncated: false,
+        });
+        let rows = list.rows(0, 3, 40, &mut |_, line| format!("L{line}"));
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].text(), "", "第 1 行上方没有上下文");
+        assert_eq!(rows[1].text(), "b.rs:1: L1");
+        assert_eq!(rows[2].text(), "b.rs:2: L2");
+    }
     /// **窄到放不下前缀**时行仍然可读（画的是 `路径:行号` 的截断）。
     #[test]
     fn a_row_narrower_than_its_prefix_still_says_which_file() {

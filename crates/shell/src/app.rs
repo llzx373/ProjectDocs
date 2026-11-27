@@ -3184,6 +3184,11 @@ fn apply_setting_live(
         }
         // **P4**：退出时记住窗口位置 / 尺寸。
         ("window.remember_geometry", Value::Bool(on)) => set_remember_geometry(*on),
+        // **P4**：结果列表的上下文行数。
+        ("search.context_lines", Value::Int(n)) => {
+            crate::results::set_context_lines(*n as usize);
+            invalidate(hwnd, DirtyRegion::whole());
+        }
         // **P4**：启动恢复上次的标签（下一次启动才真正生效）。
         ("restore_session", Value::Bool(on)) => set_restore_session(*on),
         // **P4**：同时可见的槽位上限。
@@ -6943,6 +6948,7 @@ pub fn run_window(
     crate::tabbar::set_max_visible(prefs.max_visible_tabs);
     set_remember_geometry(prefs.remember_geometry);
     set_restore_session(prefs.restore_session);
+    crate::results::set_context_lines(prefs.results_context_lines);
     let run = WindowRun {
         hwnd,
         documents: crate::documents::Documents::single(buffer),
@@ -16659,6 +16665,7 @@ struct RuntimePrefs {
     max_visible_tabs: usize,
     remember_geometry: bool,
     restore_session: bool,
+    results_context_lines: usize,
 }
 
 impl Default for RuntimePrefs {
@@ -16696,6 +16703,7 @@ impl Default for RuntimePrefs {
             max_visible_tabs: 20,
             remember_geometry: true,
             restore_session: false,
+            results_context_lines: 0,
         }
     }
 }
@@ -16812,6 +16820,8 @@ fn startup_prefs() -> RuntimePrefs {
             .clamp(1, 20) as usize,
         remember_geometry: crate::settings_schema::bool_or(&settings, "window.remember_geometry", true),
         restore_session: crate::settings_schema::bool_or(&settings, "restore_session", false),
+        results_context_lines: crate::settings_schema::int_or(&settings, "search.context_lines", 0)
+            .clamp(0, 5) as usize,
     }
 }
 
@@ -21872,6 +21882,39 @@ mod tests {
             .unwrap()
             .contains("restore_session=true"));
         assert!(restore_session_enabled(), "下一次退出就会写会话");
+        drop(gate);
+    }
+
+    #[test]
+    fn settings_edit_search_context_lines_applies_immediately() {
+        let gate = with_cell_test();
+        struct Guard(usize);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                crate::results::set_context_lines(self.0);
+            }
+        }
+        let _guard = Guard(crate::results::context_lines());
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "settings-edit-context-lines",
+            ".txt",
+            b"aa\n",
+        );
+        let mut run = run_with_one_document(&file);
+        let dir = projectdocs_testutil::TempDir::new(
+            "shell/app",
+            "settings-edit-context-lines",
+        );
+        let path = dir.path().join("settings.txt");
+        let hwnd = open_settings_at(&mut run, path.clone());
+        settings_query(&mut run, hwnd, "search.context_lines");
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Activate));
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Adjust(1)));
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("search.context_lines=1"));
+        assert_eq!(crate::results::context_lines(), 1, "下一次刷新结果列表就用新值");
         drop(gate);
     }
 

@@ -339,6 +339,7 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
     let (preview_sync_scroll, preview_sync_scroll_source) =
         pref_bool(file, "preview.sync_scroll", true);
     let (search_max_hits, search_max_hits_source) = pref_int(file, "search.max_hits", 1_000_000);
+    let (context_lines, context_lines_source) = pref_int(file, "search.context_lines", 0);
     let (tree_refresh_on_activate, tree_refresh_on_activate_source) =
         pref_bool(file, "tree.refresh_on_activate", true);
     let (search_case, search_case_source) = pref_bool(file, "search.default_case_sensitive", false);
@@ -738,6 +739,16 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
         search_max_hits_source,
         "1000000",
         "单文档搜索保留的命中上限（100–1000000）；计数仍准确，超出时如实标截断",
+        false,
+    );
+    b.add_raw(
+        "search.context_lines",
+        Category::Search,
+        format!("{context_lines} 行"),
+        context_lines.to_string(),
+        context_lines_source,
+        "0",
+        "结果列表里每处命中上下各显示几行上下文（0–5）；0 = 只显示命中行；立即生效",
         false,
     );
     b.builtin(
@@ -1646,6 +1657,7 @@ pub fn display_value(key: &str, value: &crate::settings_schema::Value) -> String
         ("preview.sync_scroll", Value::Bool(true)) => "开".to_string(),
         ("preview.sync_scroll", Value::Bool(false)) => "关".to_string(),
         ("search.max_hits", Value::Int(n)) => format!("{n} 处"),
+        ("search.context_lines", Value::Int(n)) => format!("{n} 行"),
         ("tree.refresh_on_activate", Value::Bool(true)) => "开".to_string(),
         ("tree.refresh_on_activate", Value::Bool(false)) => "关".to_string(),
         ("search.default_case_sensitive", Value::Bool(true)) => "开".to_string(),
