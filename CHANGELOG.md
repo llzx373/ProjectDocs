@@ -6,6 +6,21 @@
 
 ## [未发布]
 
+> ### 新增（自绘垂直滚动条）
+>
+> README 曾宣称有滚动条，实际只有滚轮/键盘；没有可视的滚动位置，也不能拖。
+>
+> **改动**：
+> 1. 新增 `scrollbar` 模块（纯几何）：右缘 14 px 轨道、最小 20 px thumb、
+>    `line_at_y` 拖动映射，带 3 条单测。
+> 2. `Frame::scroll_total` + `FrameStats::scrollbar`；`draw_frame` 在正文右缘画
+>    轨道/thumb（`gutter_bg` / `current_edge`）。
+> 3. `AppState::scrollbar_last/total_lines/scrollbar_drag`；`apply_click` 先判
+>    轨道/thumb，拖动时 `ToLine` 映射；`WM_LBUTTONUP` 结束拖动。
+>
+> **验证**：新增 `scrollbar` 3 条几何测试 + `vertical_scrollbar_paints_track_and_thumb`
+> 像素测试；`cargo test -p projectdocs-shell` **971 passed / 0 failed**。
+
 > ### 新增（最小命令面板 Ctrl+Shift+P）
 >
 > NFR-3.2 要求可搜索的命令入口；此前只能从菜单点。

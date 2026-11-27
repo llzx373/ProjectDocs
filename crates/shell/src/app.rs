@@ -815,6 +815,12 @@ struct AppState {
     /// 它必须**独立保存**：滚动时我们只改「行 M」，不能顺手把这个段丢掉 ——
     /// 早期版本正是用一个字段同时装两者，结果显示成「共 5000000 行」。
     total_segment: Option<String>,
+    /// **D01**：当前文档总行数（滚动条比例用；`0` = 未知/空）。
+    total_lines: u64,
+    /// **D01**：上一帧画出的滚动条几何（命中/拖动读它）。
+    scrollbar_last: Option<crate::scrollbar::Layout>,
+    /// **D01**：正在拖滚动条 thumb。
+    scrollbar_drag: bool,
     /// **P4b**：光标矩形的像素位置（相对正文区左上角）：`(x, y, 宽, 高)`。
     ///
     /// `None` = 不画（光标不在视口里、或还没有编辑器）。它是
@@ -1297,6 +1303,9 @@ impl AppState {
             page_rows: 1,
             columns: LAYOUT_MAX_COLUMNS,
             total_segment: None,
+            total_lines: 0,
+            scrollbar_last: None,
+            scrollbar_drag: false,
             caret_px: None,
             extra_caret_px: Vec::new(),
             selection_rows: Vec::new(),
@@ -7067,6 +7076,10 @@ fn set_content(r: &OpenResult, _t1_ms: u64) {
         flags,
         max_units: 0,
     };
+    let total_lines = match &r.index {
+        IndexState::Ready(idx) => idx.total_lines().unwrap_or(0),
+        IndexState::Building(_) | IndexState::Disabled => 0,
+    };
     with_cell(|c| {
         let s = c
             .state
@@ -7075,6 +7088,7 @@ fn set_content(r: &OpenResult, _t1_ms: u64) {
         s.message = message;
         s.status_parts = parts;
         s.total_segment = total_segment;
+        s.total_lines = total_lines;
         // **阶段六批次 1**：把进程级的 chrome 模式写进**刚建出来的**状态。
         //
         // # 为什么在这里写而不是建窗之后
@@ -8234,6 +8248,11 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONUP => {
+            with_cell(|c| {
+                if let Some(s) = c.state.as_mut() {
+                    s.scrollbar_drag = false;
+                }
+            });
             // SAFETY: 与上面的 `SetCapture` 配对。没抓过时调用也无害。
             unsafe {
                 let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
@@ -11284,6 +11303,43 @@ fn status_bar_at(client_h: i32, status_h: i32, y: i32) -> bool {
     y >= (client_h - status_h).max(0) && y < client_h
 }
 
+/// **D01**：滚动条命中/拖动。返回 `true` = 这次点击归滚动条。
+fn scrollbar_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, drag: bool) -> bool {
+    let Some((layout, total, visible)) = with_cell(|c| {
+        c.state.as_ref().and_then(|s| {
+            s.scrollbar_last.map(|l| {
+                (
+                    l,
+                    s.total_lines,
+                    s.viewport.page_rows as u64,
+                )
+            })
+        })
+    }) else {
+        return false;
+    };
+    if total == 0 || !layout.track.contains(x, y) {
+        return false;
+    }
+    let was_dragging = with_cell(|c| {
+        c.state
+            .as_ref()
+            .is_some_and(|s| s.scrollbar_drag)
+    });
+    if !drag {
+        with_cell(|c| {
+            if let Some(s) = c.state.as_mut() {
+                s.scrollbar_drag = true;
+            }
+        });
+    } else if !was_dragging {
+        return false;
+    }
+    let line = crate::scrollbar::line_at_y(&layout, y, visible, total);
+    apply_scroll(hwnd, run, crate::scroll::ScrollRequest::ToLine(line));
+    true
+}
+
 fn apply_click(
     hwnd: HWND,
     run: &mut WindowRun,
@@ -11302,6 +11358,10 @@ fn apply_click(
     }
     // **D06**：命令面板是模态浮层；点击只吞掉（键盘 Enter 才是执行）。
     if run.palette.is_some() {
+        return;
+    }
+    // **D01**：滚动条先于正文命中；拖动 thumb 时按 y 映射到行。
+    if scrollbar_click(hwnd, run, x, y, drag) {
         return;
     }
     // ── 阶段六批次 1：窗口 chrome **最先问** ────────────────────────────
@@ -13709,6 +13769,7 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
         status,
         rows,
         top_line,
+        total_lines,
         message,
         pending_dirty,
         prompt,
@@ -13739,6 +13800,7 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
                 s.status.clone(),
                 s.viewport.rows.clone(),
                 s.viewport.top_line,
+                s.total_lines,
                 s.message.clone(),
                 s.pending,
                 // **P6**：正文区顶部那一条的优先级 ——
@@ -14181,6 +14243,7 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
         status: &status,
         rows: &rows,
         top_line,
+        scroll_total: total_lines,
         message: message.as_deref(),
         // **P4b**：光标位置由 `caret::caret_rect` 算好放在 `caret_px` 里
         // （相对正文区左上角，含行号槽与内边距）。`caret_row`/`caret_col`
@@ -14246,6 +14309,12 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
     let Ok(stats) = drawn else {
         return;
     };
+    // **D01**：把这一帧画出去的滚动条几何留给命中/拖动。
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.scrollbar_last = stats.scrollbar;
+        }
+    });
     // **批次 1.3（FR-2.6 后半）**：把输入法的合成串 / 候选窗口贴到光标处。
     //
     // # 为什么在 `paint` 里做，而不是在每次按键之后

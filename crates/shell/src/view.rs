@@ -286,6 +286,8 @@ pub struct FrameStats {
     /// 「预览开着时正文真的变窄了」在无屏幕环境里也能被读出来 —— 与
     /// `tree_panel_width` 同一个用法，只是方向相反（一个吃左边、一个吃右边）。
     pub preview_panel_width: i32,
+    /// **D01**：这一帧画出来的垂直滚动条几何（`None` = 没画/不需要）。
+    pub scrollbar: Option<crate::scrollbar::Layout>,
 }
 
 /// 绘制失败的原因（**不 panic**：画不出来应当是「窗口空着但进程活着」）。
@@ -305,6 +307,8 @@ pub struct Frame<'a> {
     pub status: &'a [u16],
     /// 要画的行。
     pub rows: &'a [RenderedRow],
+    /// **D01**：当前文档总行数（`0` = 不画滚动条）。
+    pub scroll_total: u64,
     /// 首屏第一个可见行的行号（行号槽显示它 + 1）。
     pub top_line: u64,
     /// 打开失败时的提示：画在正文区，替代文本内容。
@@ -2716,6 +2720,21 @@ pub fn draw_frame(
         filled: true,
         ..Default::default()
     };
+    // **D01**：滚动条覆盖正文右缘；比例按「总行数 / 当前屏行数」。
+    let scrollbar = if frame.scroll_total > 0 {
+        crate::scrollbar::layout(
+            0,
+            body_top,
+            w,
+            body_h,
+            frame.top_line,
+            frame.rows.len() as u64,
+            frame.scroll_total,
+        )
+    } else {
+        None
+    };
+    stats.scrollbar = scrollbar;
 
     // 只画脏了的区域：每一条带各由自己的开关守着（阶段六批次 3 起）。
     let draw_body = frame.dirty.body || frame.dirty.whole_window;
@@ -3172,6 +3191,34 @@ pub fn draw_frame(
                     );
                 }
                 SelectObject(hdc, old_body);
+            }
+        }
+
+        // ── D01：垂直滚动条（覆盖在正文右缘）────────────────────────────
+        if draw_body {
+            if let Some(scrollbar) = scrollbar {
+                let track = scrollbar.track;
+                let _ = fill(
+                    hdc,
+                    &res.gutter_bg,
+                    RECT {
+                        left: track.left,
+                        top: track.top,
+                        right: track.right,
+                        bottom: track.bottom,
+                    },
+                );
+                let thumb = scrollbar.thumb;
+                let _ = fill(
+                    hdc,
+                    &res.current_edge,
+                    RECT {
+                        left: thumb.left,
+                        top: thumb.top,
+                        right: thumb.right,
+                        bottom: thumb.bottom,
+                    },
+                );
             }
         }
 

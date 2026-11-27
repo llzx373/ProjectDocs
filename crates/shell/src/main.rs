@@ -163,6 +163,7 @@ mod save_convert;
 mod save_worker;
 mod savedialog;
 mod scroll;
+mod scrollbar;
 // **P7**：搜索/替换条的状态机（纯逻辑，与 Win32 无关 —— 见模块文档）。
 mod search_panel;
 // **批次 1.2（PLAN §3）**：标签栏的**纯逻辑** —— 布局、命中测试、与正文顶部

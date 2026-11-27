@@ -124,6 +124,7 @@ pub(super) fn blank<'a>(theme: &'a Theme, status: &'a [u16], rows: &'a [Rendered
     Frame {
         status,
         rows,
+        scroll_total: 0,
         top_line: 0,
         message: None,
         caret_col: 0,
@@ -653,6 +654,23 @@ fn every_theme_paints_its_own_body_and_status_background() {
             "状态栏底必须是这一套主题的 ui.status_bg"
         );
     }
+}
+
+#[test]
+fn vertical_scrollbar_paints_track_and_thumb() {
+    // **D01**：有总行数时右缘真的留下滚动条像素。
+    let theme = Theme::ALL[0];
+    let rows = vec![row("x"), row("y")];
+    let mut frame = blank(&theme, &[], &rows);
+    frame.scroll_total = 100;
+    let (canvas, stats) = render(&frame, 800, 600);
+    let layout = stats.scrollbar.expect("总行数 > 可见行时必须画滚动条");
+    assert_eq!(layout.track.left, 786);
+    assert_eq!(layout.track.right, 800);
+    assert!(
+        canvas.at(790, layout.thumb.top + 2) != canvas.at(790, layout.thumb.bottom + 2),
+        "thumb 与轨道必须不同色"
+    );
 }
 
 // ── 10. 正文 y 原点（阶段六坐标收口的回归断言）────────────────────────────
