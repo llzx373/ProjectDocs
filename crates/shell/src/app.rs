@@ -3184,6 +3184,8 @@ fn apply_setting_live(
         }
         // **P4**：退出时记住窗口位置 / 尺寸。
         ("window.remember_geometry", Value::Bool(on)) => set_remember_geometry(*on),
+        // **P4**：启动恢复上次的标签（下一次启动才真正生效）。
+        ("restore_session", Value::Bool(on)) => set_restore_session(*on),
         // **P4**：同时可见的槽位上限。
         ("tabs.max_visible", Value::Int(n)) => {
             crate::tabbar::set_max_visible(*n as usize);
@@ -6940,6 +6942,7 @@ pub fn run_window(
     crate::tabbar::set_show_single(prefs.show_single);
     crate::tabbar::set_max_visible(prefs.max_visible_tabs);
     set_remember_geometry(prefs.remember_geometry);
+    set_restore_session(prefs.restore_session);
     let run = WindowRun {
         hwnd,
         documents: crate::documents::Documents::single(buffer),
@@ -14905,9 +14908,80 @@ fn quit_now(run: &mut WindowRun, backup: bool) {
     }
     // SAFETY: hwnd 来自 `run_window`，仍然有效。`DestroyWindow` 会派发 `WM_DESTROY`，
     // 我们的窗口过程在那里 `PostQuitMessage` —— 消息循环因此退出。
+    save_last_session(run);
     save_window_geometry(run.hwnd);
     unsafe {
         let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(run.hwnd);
+    }
+}
+
+/// **P4**：设置项 `restore_session` 的当前值（启动装一次；影响下一次启动 / 退出）。
+static RESTORE_SESSION: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn restore_session_enabled() -> bool {
+    RESTORE_SESSION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn set_restore_session(on: bool) {
+    RESTORE_SESSION.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// **P4**：把当前打开的标签收集成一份会话（只收**有路径**的缓冲）。
+fn session_of(run: &WindowRun) -> Option<crate::session::Session> {
+    let paths: Vec<std::path::PathBuf> = run
+        .documents
+        .buffers()
+        .iter()
+        .filter(|b| !b.is_untitled())
+        .map(|b| b.path().to_path_buf())
+        .filter(|p| !p.as_os_str().is_empty())
+        .take(crate::session::MAX_TABS)
+        .collect();
+    if paths.is_empty() {
+        return None;
+    }
+    Some(crate::session::Session {
+        active: run.documents.active_index().min(paths.len() - 1),
+        paths,
+    })
+}
+
+/// **P4**：退出时写会话（`restore_session` 关着就什么都不做）。
+fn save_last_session(run: &WindowRun) {
+    if !restore_session_enabled() {
+        return;
+    }
+    if let Some(session) = session_of(run) {
+        let _ = crate::session::save(&session);
+    }
+}
+
+/// **P4**：启动时恢复上次的标签（`restore_session` 关着就什么都不做）。
+///
+/// 不存在的文件被跳过（用户可能把项目搬走了）；活动标签按**路径**找回，
+/// 找不到就停在最后打开的那个。
+pub fn restore_last_session(hwnd: HWND, run: &mut WindowRun) {
+    if !restore_session_enabled() {
+        return;
+    }
+    let Some(session) = crate::session::load() else {
+        return;
+    };
+    for path in &session.paths {
+        if !path.exists() {
+            continue;
+        }
+        let s = path.to_string_lossy().into_owned();
+        let _ = open_into_window(hwnd, run, &s, false, true, None, false);
+    }
+    if let Some(path) = session.paths.get(session.active) {
+        if let Some(index) = run.documents.position_of(path) {
+            if run.documents.active_index() != index {
+                run.documents.switch_to(index);
+                rebuild_after_switch(hwnd, run);
+            }
+        }
     }
 }
 
@@ -16584,6 +16658,7 @@ struct RuntimePrefs {
     show_single: bool,
     max_visible_tabs: usize,
     remember_geometry: bool,
+    restore_session: bool,
 }
 
 impl Default for RuntimePrefs {
@@ -16620,6 +16695,7 @@ impl Default for RuntimePrefs {
             show_single: false,
             max_visible_tabs: 20,
             remember_geometry: true,
+            restore_session: false,
         }
     }
 }
@@ -16735,6 +16811,7 @@ fn startup_prefs() -> RuntimePrefs {
         max_visible_tabs: crate::settings_schema::int_or(&settings, "tabs.max_visible", 20)
             .clamp(1, 20) as usize,
         remember_geometry: crate::settings_schema::bool_or(&settings, "window.remember_geometry", true),
+        restore_session: crate::settings_schema::bool_or(&settings, "restore_session", false),
     }
 }
 
@@ -21742,6 +21819,59 @@ mod tests {
             .unwrap()
             .contains("window.remember_geometry=false"));
         assert!(!remember_geometry(), "下一次退出不再写 window.txt");
+        drop(gate);
+    }
+
+    #[test]
+    fn session_snapshot_lists_saved_documents_and_the_active_tab() {
+        let gate = with_cell_test();
+        let files = run_with_documents(&[
+            ("session-a", b"aa\n"),
+            ("session-b", b"bb\n"),
+            ("session-c", b"cc\n"),
+        ]);
+        let mut run = run_with_one_document(&files[0]);
+        push_file(&mut run, &files[1]);
+        push_file(&mut run, &files[2]);
+        run.documents.switch_to(1);
+        let session = session_of(&run).expect("三个有路径的文档");
+        assert_eq!(session.paths.len(), 3);
+        assert_eq!(session.active, 1);
+        assert_eq!(session.paths[0], files[0].path());
+        // 关着时退出不写会话；开着时才写（这里只验证快照本身）。
+        drop(gate);
+    }
+
+    #[test]
+    fn settings_edit_restore_session_applies_immediately() {
+        let gate = with_cell_test();
+        struct Guard(bool);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                set_restore_session(self.0);
+            }
+        }
+        let _guard = Guard(restore_session_enabled());
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "settings-edit-restore-session",
+            ".txt",
+            b"aa\n",
+        );
+        let mut run = run_with_one_document(&file);
+        let dir = projectdocs_testutil::TempDir::new(
+            "shell/app",
+            "settings-edit-restore-session",
+        );
+        let path = dir.path().join("settings.txt");
+        let hwnd = open_settings_at(&mut run, path.clone());
+        settings_query(&mut run, hwnd, "restore_session");
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Activate));
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Adjust(1)));
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("restore_session=true"));
+        assert!(restore_session_enabled(), "下一次退出就会写会话");
         drop(gate);
     }
 

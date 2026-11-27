@@ -232,8 +232,9 @@
    `sidebar.width`（侧栏宽度）、`preview.width`（预览宽度，范围由规划的 240–1200
    收窄为 240–900 —— 引擎的 `MAX_PANEL_WIDTH` 就是 900）、`preview.sync_scroll`
    （正文滚动带动预览）、`search.max_hits`（单文档搜索保留的命中上限）、
-   `tabs.show_single`（单文档也显示标签槽位）、`tabs.max_visible`（可见槽位上限）与
-   `window.remember_geometry`（退出记住窗口位置 / 尺寸）已接入；
+   `tabs.show_single`（单文档也显示标签槽位）、`tabs.max_visible`（可见槽位上限）、
+   `window.remember_geometry`（退出记住窗口位置 / 尺寸）与 `restore_session`
+   （启动恢复上次的标签；**光标位置暂不恢复**）已接入；
    其余搜索 / 侧栏 / 标签项仍是内置常量。
 5. **P5 键位自定义**（含冲突检测）。
 6. **P6 设置文件迁移、未知键保留、导入/导出**。

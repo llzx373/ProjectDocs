@@ -332,6 +332,7 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
     let (max_visible_tabs, max_visible_tabs_source) = pref_int(file, "tabs.max_visible", 20);
     let (remember_geometry, remember_geometry_source) =
         pref_bool(file, "window.remember_geometry", true);
+    let (restore_session, restore_session_source) = pref_bool(file, "restore_session", false);
     let (sidebar_width, sidebar_width_source) =
         pref_int(file, "sidebar.width", crate::filetree::PANEL_WIDTH);
     let (preview_width, preview_width_source) = pref_int(file, "preview.width", crate::preview::PANEL_WIDTH);
@@ -808,12 +809,15 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
         "退出时记住窗口位置/尺寸，下次启动读回；关掉之后两边都不读写 window.txt；立即生效",
         false,
     );
-    b.planned(
+    b.add_raw(
         "restore_session",
         Category::Tabs,
-        "未实现",
+        if restore_session { "开" } else { "关" },
+        if restore_session { "true" } else { "false" },
+        restore_session_source,
         "false",
-        "启动恢复上次的标签与光标位置",
+        "启动恢复上次打开的标签（**光标位置暂不恢复**）；需重启",
+        true,
     );
 
     // ── 7. 文件树 / 大纲 / 预览 ──────────────────────────────────────────
@@ -1635,6 +1639,8 @@ pub fn display_value(key: &str, value: &crate::settings_schema::Value) -> String
         ("tabs.max_visible", Value::Int(n)) => format!("{n} 个"),
         ("window.remember_geometry", Value::Bool(true)) => "开".to_string(),
         ("window.remember_geometry", Value::Bool(false)) => "关".to_string(),
+        ("restore_session", Value::Bool(true)) => "开".to_string(),
+        ("restore_session", Value::Bool(false)) => "关".to_string(),
         ("sidebar.width", Value::Int(n)) => format!("{n} px（文件树）"),
         ("preview.width", Value::Int(n)) => format!("{n} px"),
         ("preview.sync_scroll", Value::Bool(true)) => "开".to_string(),

@@ -196,7 +196,21 @@ fn every_planned_item_is_honestly_marked() {
         .iter()
         .filter(|i| i.source == Source::NotImplemented)
         .count();
-    assert!(planned >= 5, "未接线项只剩 {planned} 条，计划里的项被删了？");
+    // 具体名字也钉住：少一条要么是真的接线了（那就该改这里），要么是误删。
+    for key in [
+        "auto_indent",
+        "match_brackets",
+        "keymap.preset",
+        "minimap",
+    ] {
+        assert!(
+            items
+                .iter()
+                .any(|i| i.key == key && i.source == Source::NotImplemented),
+            "{key} 必须仍如实标「未接线」"
+        );
+    }
+    assert!(planned >= 3, "未接线项只剩 {planned} 条，计划里的项被删了？");
 }
 
 #[test]
@@ -852,6 +866,24 @@ fn remember_geometry_is_editable_and_live() {
 }
 
 #[test]
+fn restore_session_is_editable_and_marked_restart() {
+    let mut page = fresh_page();
+    focus_item(&mut page, "restore_session");
+    assert_eq!(page.selected_item().unwrap().value, "关");
+    let edit = edit_of(page.apply(Action::Adjust(1), 10));
+    assert_eq!(edit.value, Value::Bool(true));
+    assert_eq!(edit.apply, Apply::Restart);
+    assert!(page.commit_edit(&edit));
+    assert_eq!(page.selected_item().unwrap().value, "开");
+    // 说明里必须如实写着「光标位置暂不恢复」。
+    assert!(page
+        .selected_item()
+        .unwrap()
+        .note
+        .contains("光标位置暂不恢复"));
+}
+
+#[test]
 fn env_sourced_items_refuse_edits_and_explain_why() {
     let env = Env::from_pairs(&[("PDC_THEME", "monokai")]);
     let live = Live {
@@ -926,7 +958,7 @@ fn only_schema_backed_items_are_editable() {
     assert!(builtin.blocked_reason().unwrap().contains("内置"));
     let planned = page.items().iter().find(|i| i.key == "minimap").unwrap();
     assert!(planned.blocked_reason().unwrap().contains("未接线"));
-    // 三十四个已接线的键都可改（默认来源）。
+    // 三十五个已接线的键都可改（默认来源）。
     for key in [
         "theme",
         "wrap",
@@ -980,6 +1012,8 @@ fn only_schema_backed_items_are_editable() {
         "tabs.max_visible",
         // **P4**：记住窗口位置 / 尺寸（立即生效）。
         "window.remember_geometry",
+        // **P4**：启动恢复上次的标签（需重启）。
+        "restore_session",
     ] {
         let item = page.items().iter().find(|i| i.key == key).unwrap();
         assert!(item.editable(), "{key} 应该可改（来源 {:?}）", item.source);

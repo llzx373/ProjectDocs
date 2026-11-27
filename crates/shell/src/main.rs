@@ -149,6 +149,7 @@ mod quickopen;
 // 唯一的 IO 出口是 `load` / `write`，于是「启动路径一次都没读过最近文件」
 // 是一条能红的断言（`recent::RECENT_READS` 计数器，与前三者各算各的）。
 mod recent;
+mod session;
 mod reload;
 mod recovery;
 // **阶段四 2.2**：替换预览的只读标签页 —— 把真 hunk 写成一份 `*.diff` 快照。
@@ -3303,6 +3304,8 @@ fn run_with_title(
                 for f in &failed_extra {
                     eprintln!("editor {VERSION}：{f} 打不开（该标签里会显示原因）");
                 }
+                // **P4**：恢复上次会话（`restore_session` 关着时什么都不做）。
+                app::restore_last_session(run.hwnd, &mut run);
             }
 
             // ── P6：未保存确认的开关 ───────────────────────────────────
