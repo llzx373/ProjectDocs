@@ -9562,7 +9562,12 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
         ScrollOp::RequestClose => request_close(hwnd, run),
         ScrollOp::CloseChoice(c) => apply_close_choice(hwnd, run, c),
         ScrollOp::CancelClose => {
+            // **A02**：Esc 必须把「这次问的是谁」一起取消。只关面板会留下
+            // `closing_tab`/`close_session`，下一次关窗的 S/N 会配对上一次的标签。
+            run.closing_tab = None;
+            run.close_session = None;
             note_close_prompt(run, false);
+            refresh_tabs(run);
             invalidate(hwnd, DirtyRegion::body_and_status());
         }
         // ── P7：搜索 / 替换 ─────────────────────────────────────────────
@@ -15938,6 +15943,63 @@ mod tests {
             active.as_path(),
             "活动文件必须跟着被拖的 a"
         );
+        drop(gate);
+    }
+
+    #[test]
+    fn cancel_close_prompt_clears_pending_tab() {
+        // **A02**：Esc 取消关标签后，`closing_tab` 不能留下；否则下一次关窗的
+        // S/N 会关掉上一次那个标签，而不是退出。
+        let gate = with_cell_test();
+        let files = run_with_documents(&[
+            ("cancel-tab-a", b"aa\n"),
+            ("cancel-tab-b", b"bb\n"),
+        ]);
+        let mut run = run_with_one_document(&files[0]);
+        push_file(&mut run, &files[1]);
+        run.documents.switch_to(0);
+        make_dirty(&mut run, 0);
+        let hwnd = HWND(std::ptr::null_mut());
+        assert!(!request_close_tab(hwnd, &mut run));
+        assert_eq!(run.closing_tab, Some(0));
+        assert!(run.asking_close);
+
+        run_op(hwnd, &mut run, ScrollOp::CancelClose);
+        assert!(!run.asking_close, "面板必须关掉");
+        assert_eq!(run.closing_tab, None, "待关标签必须一起清掉");
+        assert!(run.close_session.is_none(), "不能留下关窗会话");
+
+        // 再关窗（B 干净、A 仍脏）必须重新问 A，而不是沿用旧状态。
+        request_close(hwnd, &mut run);
+        assert!(run.asking_close);
+        assert_eq!(
+            run.close_session.as_ref().and_then(|s| s.current.clone()),
+            Some(files[0].path().to_path_buf())
+        );
+        drop(gate);
+    }
+
+    #[test]
+    fn cancel_close_session_clears_window_session() {
+        // **A02**：关窗会话的 Esc 也要清 `close_session`；否则下一次关窗的 N
+        // 会直接关掉旧标签。
+        let gate = with_cell_test();
+        let files = run_with_documents(&[
+            ("cancel-session-a", b"aa\n"),
+            ("cancel-session-b", b"bb\n"),
+        ]);
+        let mut run = run_with_one_document(&files[0]);
+        push_file(&mut run, &files[1]);
+        make_dirty(&mut run, 0);
+        make_dirty(&mut run, 1);
+        let hwnd = HWND(std::ptr::null_mut());
+        request_close(hwnd, &mut run);
+        assert!(run.close_session.is_some());
+
+        run_op(hwnd, &mut run, ScrollOp::CancelClose);
+        assert!(run.close_session.is_none(), "关窗会话必须整体取消");
+        assert!(!run.asking_close);
+        assert_eq!(run.documents.len(), 2, "取消不关任何标签");
         drop(gate);
     }
 

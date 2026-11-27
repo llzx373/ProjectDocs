@@ -6,6 +6,16 @@
 
 ## [未发布]
 
+> ### 修复（取消关标签后残留待关状态）—— 下一次关窗不再关错标签
+>
+> `ScrollOp::CancelClose` 原来只收起面板，不清 `closing_tab`；关标签面板按 Esc 后
+> 再关窗，面板的 N/S 会配对到上一次那个标签。现在 Esc 同时清 `closing_tab` 与
+> `close_session`，并刷新标签栏。
+>
+> **验证**：新增 `cancel_close_prompt_clears_pending_tab`、
+> `cancel_close_session_clears_window_session`；`cargo test -p projectdocs-shell`
+> 全绿。
+
 > ### 修复（关窗只问当前标签）—— 后台未保存标签不再静默丢失
 >
 > **一句话结论**：`close_context` 原来只取 `active` 的 dirty；编辑 A、切到干净的 B
