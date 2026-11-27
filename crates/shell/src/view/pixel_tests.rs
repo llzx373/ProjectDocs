@@ -662,6 +662,25 @@ fn every_theme_paints_its_own_body_and_status_background() {
 }
 
 #[test]
+fn status_bar_segments_have_measured_x_ranges() {
+    // **E16**：状态栏按 `" · "` 切段，段的 x 范围来自真实字体测量。
+    let theme = Theme::ALL[0];
+    let rows = vec![row("x")];
+    let status = to_wide("a.txt · 行 12, 列 3 · UTF-8 · LF");
+    let frame = blank(&theme, &status, &rows);
+    let (_canvas, stats) = render(&frame, 800, 600);
+    assert_eq!(
+        stats.status_segments.len(),
+        4,
+        "{:?}",
+        stats.status_segments
+    );
+    assert_eq!(stats.status_segments[1].2, "行 12, 列 3");
+    assert!(stats.status_segments[0].1 < stats.status_segments[1].0);
+    assert!(stats.status_segments[3].1 > stats.status_segments[0].1);
+}
+
+#[test]
 fn horizontal_scrollbar_paints_when_line_is_wider_than_viewport() {
     // **D02**：总列数 > 可见列数时底部画水平条；偏移不改变轨道位置。
     let theme = Theme::ALL[0];
