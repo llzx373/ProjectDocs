@@ -1655,6 +1655,8 @@ pub struct WindowRun {
     /// 往 B 的文件里记一条」—— 那是本模块最坏的一种错（一个工作区的记录被污染，
     /// 而用户完全看不出来）。
     pub recent: Option<RecentState>,
+    /// **E04**：最近文件存储目录的测试注入点（`None` = 生产路径）。
+    pub recent_store: Option<std::path::PathBuf>,
     /// **批次 3.2（PLAN §5 / FR-3.7）**：项目搜索的结果列表（`None` = 侧边栏没开）。
     ///
     /// # 它与 `tree` **互斥** —— 同一个垂直通道只装得下一个
@@ -6148,7 +6150,7 @@ pub fn run_window(
     // **批次 1.1**：单文档路径等价于 `Documents::single(Buffer::new(..))` ——
     // 一个缓冲、`active = 0`、没有待重建标记。行为与上一版逐字节一致。
     let buffer = crate::documents::Buffer::new(opened, editing, std::path::PathBuf::from(path));
-    Ok(WindowRun {
+    let mut run = WindowRun {
         hwnd,
         documents: crate::documents::Documents::single(buffer),
         layer,
@@ -6198,7 +6200,12 @@ pub fn run_window(
         // 与 `tree` / `quick` 同一条形状：一个 `None` 值，零次 IO。
         // `main::tests::the_startup_path_never_touches_the_recent_list` 钉住它。
         recent: None,
-    })
+        recent_store: None,
+    };
+    // **E04**：启动时打开的文件也进最近列表（首帧之后，不影响 T1）。
+    let startup_path = run.documents.active().map(|b| b.path().to_path_buf());
+    record_recent_file(&mut run, startup_path.as_deref());
+    Ok(run)
 }
 
 /// **批次 1.2**：往一个已经显示着的窗口里再开一个文件（`editor a.txt b.txt`
@@ -6543,7 +6550,11 @@ fn record_recent_file(run: &mut WindowRun, path: Option<&std::path::Path>) {
     // 生产路径上唯一的调用点就是这里。测试**不调**它（它要读 `%LOCALAPPDATA%`），
     // 而是调 `record_recent_in` 并传 `.pdc-tmp/` 下的沙箱目录 —— 与
     // `recovery` 的 `write` / `write_in` 同一条纪律。
-    let dir = crate::recent::recent_dir();
+    // **E04**：测试可注入目录；生产走 `%LOCALAPPDATA%`。
+    let dir = run
+        .recent_store
+        .clone()
+        .unwrap_or_else(crate::recent::recent_dir);
     record_recent_in(run, &dir, path);
 }
 
@@ -13166,6 +13177,8 @@ fn settle_save_as(run: &mut WindowRun, target: &std::path::Path) {
     publish_toolbar_ctx(run.hwnd, run);
     // **B09**：标签名也要跟着新路径换（状态栏静态段已在上面的 `with_cell` 里换）。
     refresh_tabs(run);
+    // **E04**：另存为的新路径也要进最近文件。
+    record_recent_file(run, Some(target));
 }
 
 // ── P6：未保存确认 ─────────────────────────────────────────────────────────
@@ -15885,6 +15898,7 @@ mod tests {
             sidebar_open: false,
             // **批次 2.4**：测试里也不读最近文件 —— 与启动路径同一个初值。
             recent: None,
+            recent_store: None,
         };
         // **批次 4.4 补**：把这份初值真的装进 `CELL`，与 `push_file` 的结尾同一条纪律。
         //
@@ -16376,6 +16390,39 @@ mod tests {
                 "保存后标签脏点必须清掉"
             );
         });
+        drop(gate);
+    }
+
+    #[test]
+    fn save_as_records_the_new_path_as_recent() {
+        // **E04**：另存为之后新路径必须进最近文件。
+        let gate = with_cell_test();
+        let src = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "recent-src",
+            ".txt",
+            b"aa\n",
+        );
+        let dst = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "recent-dst",
+            ".txt",
+            b"aa\n",
+        );
+        let mut run = run_with_one_document(&src);
+        run.recent_store = Some(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
+                .join(".pdc-tmp/recent-e04"),
+        );
+        let _ = std::fs::remove_dir_all(run.recent_store.as_ref().unwrap());
+        settle_save_as(&mut run, dst.path());
+        let recent = run.recent.as_ref().expect("settle_save_as 必须刷新 recent");
+        assert!(
+            recent.list.entries().iter().any(|p| p == dst.path()),
+            "最近文件必须包含新路径：{:?}",
+            recent.list.entries()
+        );
         drop(gate);
     }
 

@@ -6,6 +6,20 @@
 
 ## [未发布]
 
+> ### 修复（启动文件/另存路径不进最近文件）
+>
+> 只有 `open_into_window`（命令行第二个文件之后、文件树、快速打开、Ctrl+O）会
+> 记最近文件；**启动时第一个文件**和**另存为的新路径**都不记，`Ctrl+P` 的空查询
+> 最近列表里永远缺它们。
+>
+> **改动**：
+> 1. `WindowRun::recent_store` 测试注入目录；`record_recent_file` 优先用它。
+> 2. `run_window` 在首帧之后记录启动文件（不影响 T1）。
+> 3. `settle_save_as` 记录新路径。
+>
+> **验证**：新增 `save_as_records_the_new_path_as_recent`；
+> `cargo test -p projectdocs-shell` **986 passed / 0 failed**。
+
 > ### 新增（光标闪烁）
 >
 > 光标是一条永远静止的 2 px 竖线，看不出「焦点在这里、正在等你输入」。
