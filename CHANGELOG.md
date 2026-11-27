@@ -6,6 +6,16 @@
 
 ## [未发布]
 
+> ### 新增（设置文件模型 P1）
+>
+> 设置页面尚未实现；先落地 `settings.txt` 的解析/写回模型：`key=value`、`#` 注释、
+> 未知键保留、非法数字回落 `None`。
+>
+> **改动**：新增 `settings::Settings`（`parse` / `get_u64` / `set` / `render`）与
+> 两条单测；不接 UI、不改现有 `convert_limit_mb` 的读取路径。
+>
+> **验证**：`cargo test -p projectdocs-shell settings::tests`（2 passed）。
+
 > ### 新增（转码前台进度条，可暂停/取消）
 >
 > 转码同步执行时窗口没有任何反馈，用户不知道还要多久，也无法中途停止。

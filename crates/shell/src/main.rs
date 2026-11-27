@@ -161,6 +161,7 @@ mod report;
 mod results;
 mod save_convert;
 mod save_format;
+mod settings;
 mod save_worker;
 mod savedialog;
 mod scroll;
