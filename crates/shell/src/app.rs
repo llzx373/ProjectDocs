@@ -8663,6 +8663,18 @@ fn results_open() -> bool {
     with_cell(|c| c.state.as_ref().is_some_and(|s| s.results.is_some()))
 }
 
+/// **B03**：结果列表当前有没有选中行。没有选中时 `Enter` 必须留给正文换行，
+/// 不能静默变成一次「打开结果」。
+fn results_has_selection() -> bool {
+    with_cell(|c| {
+        c.state
+            .as_ref()
+            .and_then(|s| s.results.as_ref())
+            .and_then(|r| r.selected)
+            .is_some()
+    })
+}
+
 /// 搜索条开着时，它是替换模式吗（`key_ops` 要用它决定 `Ctrl+Enter` 的含义）。
 fn search_replace_mode() -> bool {
     with_cell(|c| {
@@ -8845,10 +8857,15 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
     // 结果列表开着时：`↑` / `↓` / `PageUp` / `PageDown` / `Enter` / `Esc` / 滚轮
     // 都归它。**其余按键照常进正文** —— 与浮层不同：结果列表不是输入模式
     // （它没有输入条），用户完全应该在看着结果的同时继续编辑正文。
-    if results_open() && !ctrl {
+    // **B03**：结果列表只在下层没有输入浮层时收键。快速打开/搜索条画在它上面，
+    // Enter/Esc 必须先归上面那一层；否则用户正在挑文件时按 Enter，结果会打开
+    // 一个**仓库搜索结果**而不是选中的文件。
+    if results_open() && !ctrl && !quick_open() && !search_open() {
         match vk {
             v if v == K::VK_ESCAPE.0 => return vec![ScrollOp::CloseResults],
-            v if v == K::VK_RETURN.0 => return vec![ScrollOp::ResultsConfirm],
+            v if v == K::VK_RETURN.0 && results_has_selection() => {
+                return vec![ScrollOp::ResultsConfirm]
+            }
             v if v == K::VK_UP.0 => return vec![ScrollOp::ResultsSelect(-1)],
             v if v == K::VK_DOWN.0 => return vec![ScrollOp::ResultsSelect(1)],
             v if v == K::VK_PRIOR.0 => return vec![ScrollOp::ResultsScroll(-1)],
@@ -16252,6 +16269,84 @@ mod tests {
         assert!(write_exit_backup_at(&mut run, 1, Some(&dir)).is_some());
         let n = std::fs::read_dir(&dir).unwrap().count();
         assert_eq!(n, 2, "两个脏缓冲必须各有一份备份");
+        drop(gate);
+    }
+
+    #[test]
+    fn quick_open_owns_enter_above_results() {
+        // **B03**：快速打开画在结果列表上面；Enter 必须先归它，不能打开一条仓库结果。
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "focus-quick",
+            ".txt",
+            b"aa\n",
+        );
+        let _run = run_with_one_document(&file);
+        with_cell(|c| {
+            let s = c.state.as_mut().unwrap();
+            s.quick = Some(view::QuickPanel {
+                layout: crate::quickopen::QuickLayout::default(),
+                prompt: vec![],
+                rows: vec![],
+                selected: None,
+                is_dir: vec![],
+                is_recent: false,
+            });
+            s.results = Some(view::ResultsPanel {
+                layout: crate::results::Layout::default(),
+                title: vec![],
+                rows: vec![],
+                hits: vec![],
+                selected: None,
+                footer: None,
+                state: crate::results::State::Empty,
+            });
+        });
+        use windows::Win32::UI::Input::KeyboardAndMouse as K;
+        assert_eq!(
+            key_ops(K::VK_RETURN.0, false, false, false, false),
+            vec![ScrollOp::Quick(crate::quickopen::Action::Confirm)],
+            "快速打开必须赢过结果列表的 Enter"
+        );
+        assert_eq!(
+            key_ops(K::VK_ESCAPE.0, false, false, false, false),
+            vec![ScrollOp::Quick(crate::quickopen::Action::Escape)],
+            "Esc 也必须先关快速打开"
+        );
+        drop(gate);
+    }
+
+    #[test]
+    fn results_without_a_selected_row_leave_enter_to_the_document() {
+        // **B03**：结果列表开着但没有选中行时，Enter 必须还是正文换行；不能
+        // 静默调用 ResultsConfirm。
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "focus-results",
+            ".txt",
+            b"aa\n",
+        );
+        let _run = run_with_one_document(&file);
+        with_cell(|c| {
+            let s = c.state.as_mut().unwrap();
+            s.results = Some(view::ResultsPanel {
+                layout: crate::results::Layout::default(),
+                title: vec![],
+                rows: vec![],
+                hits: vec![],
+                selected: None,
+                footer: None,
+                state: crate::results::State::Empty,
+            });
+        });
+        use windows::Win32::UI::Input::KeyboardAndMouse as K;
+        assert_eq!(
+            key_ops(K::VK_RETURN.0, false, false, false, false),
+            vec![ScrollOp::Edit(EditKey::Enter)],
+            "没有选中结果时 Enter 归正文"
+        );
         drop(gate);
     }
 

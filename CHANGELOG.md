@@ -6,6 +6,19 @@
 
 ## [未发布]
 
+> ### 修复（结果列表抢走快速打开/搜索条/正文的 Enter）—— 浮层按顺序收键
+>
+> 结果列表的键盘分支排在搜索条与快速打开之前，且不检查有没有选中行。于是
+> 「快速打开开着 + 结果列表也开着」按 Enter 会打开一条仓库结果；结果列表空着时
+> Enter 也不会给正文换行。
+>
+> **改动**：结果列表只在没有快速打开/搜索条时收键；`Enter` 还要求真有选中行，
+> 否则落回正文换行。`Esc`/方向键仍归结果列表。
+>
+> **验证**：新增 `quick_open_owns_enter_above_results`、
+> `results_without_a_selected_row_leave_enter_to_the_document`；`cargo test -p
+> projectdocs-shell` **931 passed / 0 failed**。
+
 > ### 修复（modern 下侧栏/结果/大纲/预览多算几行）—— 容量统一扣 chrome
 >
 > 四处容量公式都只减状态栏与自己的顶栏（结果再加页脚），没减 modern 的
