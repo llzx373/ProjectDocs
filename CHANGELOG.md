@@ -6,6 +6,20 @@
 
 ## [未发布]
 
+> ### 修复（命中截断时状态栏显示向量长度）—— 用真实 hit_count
+>
+> `SearchState::progress` 完成时返回 `hits.len()`。超过 `SearchJob::MAX_HITS`
+> 时 `hits` 只保留截断后的条数，状态栏会显示「共 100 万处」，而屏幕/排序都知道
+> 还有更多。
+>
+> **改动**：`SearchState` 增加 `hit_count`，`poll_search`/`cancel_search` 从
+> `SearchOutcome.hit_count` 写入；`progress` 完成时 `hit_count.max(hits.len())`；
+> 重起搜索时清零。
+>
+> **验证**：新增 `truncated_status_uses_hit_count_not_vec_len`（hits=1、
+> hit_count=2,000,000 → 状态数字 2,000,000）；`cargo test -p
+> projectdocs-shell` **951 passed / 0 failed**。
+
 > ### 修复（触控板滚轮每次 40 都当一格）—— 分数格累积
 >
 > `wheel_request` / `wheel_lines` 对小于 120 的 delta 按符号算 1。触控板连续

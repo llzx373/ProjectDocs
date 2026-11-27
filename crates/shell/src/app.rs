@@ -2039,6 +2039,9 @@ pub struct SearchState {
     complete: bool,
     /// 命中被截断了吗（超过 `SearchJob::MAX_HITS`）。
     truncated: bool,
+    /// **C05**：命中总数（截断时 > `hits.len()`）。状态栏显示它，而不是截断后的
+    /// 向量长度。
+    hit_count: u64,
     /// 当前停在「第几处」对应的下标（跳转与「n/m」显示用；`None` = 没有）。
     current: Option<usize>,
     /// **第 1 层**的命中数（视口内）—— 每帧重算，只用于状态栏那一个数字。
@@ -2066,6 +2069,7 @@ impl SearchState {
             hits: Vec::new(),
             complete: false,
             truncated: false,
+            hit_count: 0,
             current: None,
             visible_hits: 0,
             snapshot,
@@ -2076,7 +2080,7 @@ impl SearchState {
     fn progress(&self) -> Option<(u64, u32, bool)> {
         match &self.job {
             Some(job) => Some((job.hit_count(), job.percent(), false)),
-            None if self.complete => Some((self.hits.len() as u64, 100, true)),
+            None if self.complete => Some((self.hit_count.max(self.hits.len() as u64), 100, true)),
             // 还没有全文件结果（模式刚改、后台还没起）。
             None => None,
         }
@@ -16837,6 +16841,25 @@ mod tests {
     }
 
     #[test]
+    fn truncated_status_uses_hit_count_not_vec_len() {
+        // **C05**：命中被截断时 hits 只有 MAX_HITS 条；状态栏要显示真实总数。
+        let mut st = SearchState::new(
+            false,
+            crate::search_panel::range::Snapshot {
+                selection: None,
+                doc_len: 0,
+            },
+        );
+        st.hits = vec![projectdocs_core::Hit { offset: 0, len: 1 }];
+        st.complete = true;
+        st.hit_count = 2_000_000;
+        let (n, pct, complete) = st.progress().expect("已完成");
+        assert_eq!(n, 2_000_000, "必须用 hit_count，不是 hits.len()");
+        assert_eq!(pct, 100);
+        assert!(complete);
+    }
+
+    #[test]
     fn fractional_wheel_delta_accumulates() {
         // **C10**：三次 40 只滚一格（不是三格）；反向同理。
         let mut acc = 0;
@@ -19722,6 +19745,7 @@ fn restart_search(hwnd: HWND, run: &mut WindowRun) {
     st.hits.clear();
     st.complete = false;
     st.truncated = false;
+    st.hit_count = 0;
     st.current = None;
 
     // 先校验模式合法（空模式 / 元字符非法）。**这一步的返回值不用**，但必须走：
@@ -19797,6 +19821,7 @@ pub fn poll_search(hwnd: HWND, run: &mut WindowRun) -> bool {
     let outcome = job.take_finished();
     if let Some(out) = outcome {
         st.hits = out.hits;
+        st.hit_count = out.hit_count.max(st.hits.len() as u64);
         st.complete = out.complete;
         st.truncated = out.truncated;
         // 截断时状态栏要如实说 —— 「共 1,234 处」而其实有两千万处是骗人。
@@ -19822,6 +19847,7 @@ fn cancel_search(hwnd: HWND, run: &mut WindowRun) -> bool {
     // `take_finished` 在「已取消」时也会成功 —— 拿回已完成的那部分。
     if let Some(out) = job.take_finished() {
         st.hits = out.hits;
+        st.hit_count = out.hit_count.max(st.hits.len() as u64);
         st.complete = false;
         st.truncated = out.truncated;
     }
