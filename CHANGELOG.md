@@ -6,6 +6,26 @@
 
 ## [未发布]
 
+> ### 新增（P5 第二步：自定义键位真的生效）
+>
+> `keymap.custom`（文本，默认空 = 不绑）成为 schema 项（**需重启**）。
+>
+> **改动**：
+> 1. `settings_schema::Kind::Text` 增加 `allow_empty` —— `keymap.custom` 的
+>    「什么都没绑」就是空串，而不是一个哨兵值。
+> 2. `run_window` 把设置文件里那一行装进 `keymap` 的进程级表；`app::key_ops`
+>    在硬编码分派**之前**查自定义绑定，命中就返回对应 `Command::ops()`。
+>    不带 Ctrl / Alt 的绑定在解析阶段就被拒绝（否则会抢正文输入）。
+> 3. 设置页「键位」分类新增只读行：摘要（`2 条，1 行写错，1 处冲突`）与写法说明；
+>    改法是在设置文件里写 `keymap.custom=ctrl+shift+p=quick_open;alt+s=save`。
+> 4. `RuntimePrefs` 不再是 `Copy`（多了 `String` 字段），`runtime_prefs()` 改为
+>    返回 `&'static` 引用。
+>
+> **验证**：`cargo test -p projectdocs-shell`（1180 passed / 1 ignored）——
+> 解析阶段拒收无修饰键绑定、`resolve` 只认已安装的绑定；app 级 `key_ops`：
+> 自定义 Ctrl+Shift+U → 撤销命令、Ctrl+Z 仍是撤销、无 Ctrl/Alt 不查表；
+> 页面只读摘要与「文本项没有下一个」。
+>
 > ### 新增（P5 第一步：键位表的纯逻辑与冲突检测）
 >
 > 新模块 `keymap`：这是键位自定义的**地基**，不含任何窗口 / 按键分派改动。

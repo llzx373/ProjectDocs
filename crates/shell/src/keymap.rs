@@ -308,6 +308,12 @@ pub fn parse_custom(text: &str) -> (Vec<Binding>, Vec<Issue>) {
             issues.push(Issue::BadChord(chord_text.trim().to_string()));
             continue;
         };
+        // 不带 Ctrl / Alt 的绑定会抢走正文输入（`shift+f` 就是打大写 F）：
+        // 一律拒绝，并在报告里说清楚。
+        if !(chord.ctrl || chord.alt) {
+            issues.push(Issue::NeedsModifier(chord_text.trim().to_string()));
+            continue;
+        }
         let Some(action) = Action::from_key(action_text.trim()) else {
             issues.push(Issue::UnknownAction(action_text.trim().to_string()));
             continue;
@@ -326,6 +332,8 @@ pub enum Issue {
     BadChord(String),
     /// 右边不是已知命令。
     UnknownAction(String),
+    /// 组合键不带 Ctrl / Alt（会抢正文输入）。
+    NeedsModifier(String),
 }
 
 impl Issue {
@@ -335,6 +343,7 @@ impl Issue {
             Issue::Syntax(s) => format!("「{s}」不是「组合键=命令」"),
             Issue::BadChord(s) => format!("组合键「{s}」写不出来"),
             Issue::UnknownAction(s) => format!("没有叫「{s}」的命令"),
+            Issue::NeedsModifier(s) => format!("「{s}」没有 Ctrl / Alt，会抢正文输入"),
         }
     }
 }
@@ -407,6 +416,43 @@ impl Report {
         }
         parts.join("，")
     }
+}
+
+/// **P5**：进程级自定义表（启动装一次；`keymap.custom` 标了「需重启」）。
+static CUSTOM: std::sync::Mutex<Vec<Binding>> = std::sync::Mutex::new(Vec::new());
+
+/// 装自定义键位（解析失败的行被忽略 —— 它们已经在 [`Report::issues`] 里报过）。
+pub fn set_custom(text: &str) {
+    let (bindings, _) = parse_custom(text);
+    let mut slot = CUSTOM.lock().unwrap_or_else(|e| e.into_inner());
+    *slot = bindings;
+}
+
+/// 当前自定义绑定（测试 / 设置页摘要用）。
+pub fn custom_bindings() -> Vec<Binding> {
+    CUSTOM
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// 按键 → 自定义动作（没有绑 / 组合键不带 Ctrl+Alt → `None`）。
+///
+/// 调用方是 `app::key_ops`：命中自定义就**先走**，否则落回硬编码分派。
+pub fn resolve(vk: u16, ctrl: bool, shift: bool, alt: bool) -> Option<Action> {
+    if !(ctrl || alt) {
+        return None;
+    }
+    let want = Chord {
+        vk,
+        ctrl,
+        shift,
+        alt,
+    };
+    custom_bindings()
+        .iter()
+        .find(|b| b.chord == want)
+        .map(|b| b.action)
 }
 
 #[cfg(test)]

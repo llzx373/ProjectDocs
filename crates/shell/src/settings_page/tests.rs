@@ -950,6 +950,19 @@ fn sidebar_show_hidden_is_editable_and_live() {
 }
 
 #[test]
+fn keymap_custom_shows_a_read_only_summary() {
+    let mut page = fresh_page();
+    focus_item(&mut page, "keymap.custom");
+    assert_eq!(page.selected_item().unwrap().value, "空");
+    assert_eq!(page.selected_item().unwrap().source, Source::Default);
+    // 文本项没有「下一个」：`Adjust` 不会制造一个假编辑。
+    assert!(matches!(
+        page.apply(Action::Adjust(1), 10),
+        Outcome::None
+    ));
+}
+
+#[test]
 fn env_sourced_items_refuse_edits_and_explain_why() {
     let env = Env::from_pairs(&[("PDC_THEME", "monokai")]);
     let live = Live {

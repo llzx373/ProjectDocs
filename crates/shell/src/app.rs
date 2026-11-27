@@ -6932,7 +6932,7 @@ pub fn run_window(
     // 走）。计划允许「首帧前只读一个小文件」：这里读一次 `settings.txt`（≤ 64 KiB，
     // 见 `settings::load` 的上限），不扫目录、不碰最近文件。
     let prefs = startup_prefs();
-    let _ = RUNTIME_PREFS.set(prefs);
+    let _ = RUNTIME_PREFS.set(prefs.clone());
     // **P2**：状态栏显隐是重启项（`Apply::Restart`）—— 在首帧前装一次，
     // 之后所有 `scaled_status_bar_height` 的调用点自然一致。
     view::set_show_status_bar(prefs.show_status_bar);
@@ -6971,6 +6971,7 @@ pub fn run_window(
     crate::traverse::set_respect_gitignore(prefs.respect_gitignore);
     crate::outline::set_max_bytes_mb(prefs.outline_max_bytes_mb);
     crate::filetree::set_show_hidden(prefs.show_hidden);
+    crate::keymap::set_custom(&prefs.keymap_custom);
     let run = WindowRun {
         hwnd,
         documents: crate::documents::Documents::single(buffer),
@@ -10583,6 +10584,10 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
     use windows::Win32::UI::Input::KeyboardAndMouse as K;
     use crate::caret::{Motion, Select};
 
+    // **P5**：自定义键位优先于硬编码分派（只认带 Ctrl / Alt 的组合键）。
+    if let Some(action) = crate::keymap::resolve(vk, ctrl, shift, alt) {
+        return action.command().ops();
+    }
     if prompt_open {
         // 输入条模式下只认三个键；其余一律吞掉（不让它们去滚动正文）。
         return match vk {
@@ -16653,7 +16658,7 @@ fn wheel_lines_of(run: &WindowRun) -> i32 {
 }
 
 /// 首帧之前就要就位的运行时偏好（滚轮行数 / 光标闪烁 / 行号槽）。
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct RuntimePrefs {
     wheel_lines: i32,
     caret_blink_ms: u32,
@@ -16693,6 +16698,7 @@ struct RuntimePrefs {
     respect_gitignore: bool,
     outline_max_bytes_mb: usize,
     show_hidden: bool,
+    keymap_custom: String,
 }
 
 impl Default for RuntimePrefs {
@@ -16736,6 +16742,7 @@ impl Default for RuntimePrefs {
             respect_gitignore: true,
             outline_max_bytes_mb: 1,
             show_hidden: false,
+            keymap_custom: String::new(),
         }
     }
 }
@@ -16749,8 +16756,8 @@ impl Default for RuntimePrefs {
 /// `AppState` 字段（设置页 P2 的 `apply_setting_live`），单测因此可以放心并行。
 static RUNTIME_PREFS: std::sync::OnceLock<RuntimePrefs> = std::sync::OnceLock::new();
 
-fn runtime_prefs() -> RuntimePrefs {
-    RUNTIME_PREFS.get().copied().unwrap_or_default()
+fn runtime_prefs() -> &'static RuntimePrefs {
+    RUNTIME_PREFS.get_or_init(RuntimePrefs::default)
 }
 
 /// 从 `settings.txt` 读一次首帧前的偏好；读不到 / 非法 → 缺省值。
@@ -16866,6 +16873,7 @@ fn startup_prefs() -> RuntimePrefs {
         outline_max_bytes_mb: crate::settings_schema::int_or(&settings, "outline.max_bytes", 1)
             .clamp(1, 64) as usize,
         show_hidden: crate::settings_schema::bool_or(&settings, "sidebar.show_hidden", false),
+        keymap_custom: settings.get("keymap.custom").unwrap_or("").to_string(),
     }
 }
 
@@ -22079,6 +22087,34 @@ mod tests {
             .contains("sidebar.show_hidden=true"));
         assert!(crate::filetree::show_hidden(), "下一次展开就重读");
         assert!(run.tree.is_none(), "已建的树被丢掉，下一次展开按新值读");
+        drop(gate);
+    }
+
+    #[test]
+    fn custom_chords_run_before_the_hardcoded_table() {
+        let gate = with_cell_test();
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                crate::keymap::set_custom("");
+            }
+        }
+        let _guard = Guard;
+        // 缺省：Ctrl+Shift+U 什么都不做。
+        assert!(key_ops(0x55, true, true, false, false).is_empty());
+        crate::keymap::set_custom("ctrl+shift+u=undo");
+        assert_eq!(
+            key_ops(0x55, true, true, false, false),
+            crate::commands::Command::Undo.ops(),
+            "命中自定义就走对应命令"
+        );
+        // 其他的仍走硬编码：Ctrl+Z 还是撤销。
+        assert_eq!(
+            key_ops(0x5A, true, false, false, false),
+            crate::commands::Command::Undo.ops()
+        );
+        // 无 Ctrl / Alt 的自定义不会被查（正文输入不受影响）。
+        assert!(key_ops(0x55, false, true, false, false).is_empty());
         drop(gate);
     }
 

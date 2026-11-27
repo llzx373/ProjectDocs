@@ -11,7 +11,7 @@
 //! # 为什么只有「已接线」的键在这里
 //!
 //! 一个键进了 schema、页面就能改它，用户会期待「改了有用」。所以本表只收 P2
-//! **真的会生效**的四十个键（主题 / 软换行 / 转码上限 / 缩进风格 / 缩进宽度 / 滚轮行数 /`n//! 光标闪烁 / 行号开关 / 状态栏开关 / 滚动条宽度 / 字号 / 行高 / 字体族 / 保存目标）。
+//! **真的会生效**的四十一个键（另有 `keymap.custom` 只读显示、在设置文件里改）（主题 / 软换行 / 转码上限 / 缩进风格 / 缩进宽度 / 滚轮行数 /`n//! 光标闪烁 / 行号开关 / 状态栏开关 / 滚动条宽度 / 字号 / 行高 / 字体族 / 保存目标）。
 //! 计划里其余几十项留在 `settings_page` 的展示表里标「未接线」，等对应的 P3/P4
 //! 批次接上读写路径后再搬进来 —— 那比提前声明一堆「能改但没用」的键诚实。
 //!
@@ -43,6 +43,8 @@ pub enum Kind {
     Text {
         /// 最大字节数。
         max: usize,
+        /// 空串是否合法（`keymap.custom` 的「什么都没绑」就是空串）。
+        allow_empty: bool,
     },
 }
 
@@ -419,6 +421,16 @@ pub static SPECS: &[Spec] = &[
         default: "false",
         apply: Apply::Live,
     },
+    // **P5**：自定义键位（`组合键=命令;...`；空串 = 什么都没绑）。
+    Spec {
+        key: "keymap.custom",
+        kind: Kind::Text {
+            max: 4096,
+            allow_empty: true,
+        },
+        default: "",
+        apply: Apply::Restart,
+    },
 ];
 
 /// 按键名找定义。
@@ -522,8 +534,8 @@ pub fn parse(spec: &Spec, raw: &str) -> Result<Value, Invalid> {
             .copied()
             .map(Value::Enum)
             .ok_or(Invalid::EnumNotAllowed),
-        Kind::Text { max } => {
-            if raw.is_empty() {
+        Kind::Text { max, allow_empty } => {
+            if raw.is_empty() && !allow_empty {
                 return Err(Invalid::Empty);
             }
             if raw.len() > max {

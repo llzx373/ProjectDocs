@@ -83,3 +83,18 @@ fn the_report_summary_counts_bindings_issues_and_conflicts() {
     assert!(report.issues[0].message().contains("不是"));
     assert!(report.conflicts[0].actions.len() == 2);
 }
+
+#[test]
+fn modifierless_bindings_are_rejected_and_resolve_only_installs_ok() {
+    let report = Report::from_text("f2=save;ctrl+shift+u=undo");
+    assert_eq!(report.bindings.len(), 1, "f2 会抢正文输入，必须拒收");
+    assert!(matches!(report.issues[0], Issue::NeedsModifier(_)));
+
+    set_custom("ctrl+shift+u=undo");
+    assert_eq!(resolve(0x55, true, true, false), Some(Action::Undo));
+    assert_eq!(resolve(0x55, true, false, false), None);
+    assert_eq!(resolve(0x55, false, true, false), None, "无 Ctrl/Alt 不查自定义");
+    set_custom("");
+    assert!(custom_bindings().is_empty());
+    assert_eq!(resolve(0x55, true, true, false), None);
+}

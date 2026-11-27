@@ -352,6 +352,10 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
     let (outline_max_bytes_mb, outline_max_bytes_mb_source) =
         pref_int(file, "outline.max_bytes", 1);
     let (show_hidden, show_hidden_source) = pref_bool(file, "sidebar.show_hidden", false);
+    let (keymap_custom, keymap_custom_source) = match file.and_then(|s| s.get("keymap.custom")) {
+        Some(text) => (text.to_string(), Source::File),
+        None => (String::new(), Source::Default),
+    };
     let (tree_refresh_on_activate, tree_refresh_on_activate_source) =
         pref_bool(file, "tree.refresh_on_activate", true);
     let (search_case, search_case_source) = pref_bool(file, "search.default_case_sensitive", false);
@@ -922,6 +926,17 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
     );
 
     // ── 8. 键位 ──────────────────────────────────────────────────────────
+    let custom_report = crate::keymap::Report::from_text(&keymap_custom);
+    b.add_raw(
+        "keymap.custom",
+        Category::Keys,
+        custom_report.summary(),
+        keymap_custom.clone(),
+        keymap_custom_source,
+        "（空）",
+        "自定义键位：在设置文件里写 `keymap.custom=ctrl+shift+p=quick_open;alt+s=save`；页面只读显示条数 / 写错行 / 冲突；需重启",
+        true,
+    );
     b.planned(
         "keymap.preset",
         Category::Keys,
@@ -1706,6 +1721,9 @@ pub fn display_value(key: &str, value: &crate::settings_schema::Value) -> String
         ("outline.max_bytes", Value::Int(n)) => format!("{n} MiB"),
         ("sidebar.show_hidden", Value::Bool(true)) => "开".to_string(),
         ("sidebar.show_hidden", Value::Bool(false)) => "关".to_string(),
+        ("keymap.custom", Value::Text(text)) => {
+            crate::keymap::Report::from_text(text).summary()
+        }
         ("tree.refresh_on_activate", Value::Bool(true)) => "开".to_string(),
         ("tree.refresh_on_activate", Value::Bool(false)) => "关".to_string(),
         ("search.default_case_sensitive", Value::Bool(true)) => "开".to_string(),

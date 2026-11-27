@@ -93,7 +93,7 @@ fn enum_is_case_insensitive_but_stores_the_canonical_spelling() {
 fn text_requires_non_empty_and_bounded() {
     let spec = Spec {
         key: "font.family",
-        kind: Kind::Text { max: 8 },
+        kind: Kind::Text { max: 8, allow_empty: false },
         default: "Consolas",
         apply: Apply::Restart,
     };
@@ -129,7 +129,7 @@ fn next_and_prev_cycle_enums_and_clamp_ints() {
     // 文本没有「下一个」—— 原样返回（调用方据此判断「没有变化」）。
     let text = Spec {
         key: "font.family",
-        kind: Kind::Text { max: 8 },
+        kind: Kind::Text { max: 8, allow_empty: false },
         default: "Consolas",
         apply: Apply::Restart,
     };
@@ -262,6 +262,7 @@ fn apply_labels_are_stable() {
                 assert_eq!(spec.apply, Apply::Live, "{}", spec.key)
             }
             "sidebar.show_hidden" => assert_eq!(spec.apply, Apply::Live, "{}", spec.key),
+            "keymap.custom" => assert_eq!(spec.apply, Apply::Restart, "{}", spec.key),
             other => panic!("schema 里多了一个没有应用时机的键：{other}"),
         }
     }
