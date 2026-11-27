@@ -6,6 +6,27 @@
 
 ## [未发布]
 
+> ### 新增（悬停禁用菜单项时说明原因）
+>
+> 菜单里的禁用项只是一片灰，用户只能猜「为什么不能点」。Windows 菜单的惯例是把
+> 说明放进状态栏，这里照做。
+>
+> **改动**：
+> 1. `commands::disabled_reason(command, ctx)` —— 与 `enabled` 逐条同源的「为什么
+>    不可用」，可用时返回 `None`。
+> 2. `note_chrome_hover` 在悬停行变化时算出提示，写进 `AppState::menu_hint`；
+>    离开弹出层或关菜单即清空。
+> 3. `update_status_position` 把 `menu_hint` 放进描述段（优先级高于保存状态 ——
+>    用户此刻正指着那一项）。
+>
+> **踩坑记录**：第一版在 `with_cell` 闭包里调了 `tab_list_rows_from_state`（它自己
+> 也 `with_cell`），那把锁不可重入，`cargo test` 直接挂死十几分钟；第二版同理在
+> `update_status_position` 里再调 `with_cell`。两处都改成直接读已锁定的 `s`。
+>
+> **验证**：`every_disabled_command_has_a_reason`（全表交叉断言）、
+> `hovering_a_disabled_menu_row_sets_the_status_hint`（悬停置位/离开清空，兼守
+> 重入死锁）；`cargo test -p projectdocs-shell` **1011 passed / 0 failed**。
+
 > ### 新增（设置值来源模型）
 >
 > 设置页 P1 需要显示“当前值来自哪里”。新增

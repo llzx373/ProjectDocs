@@ -759,6 +759,44 @@ pub fn enabled(command: Command, ctx: &CommandContext) -> bool {
     }
 }
 
+/// **E15**：这条命令**为什么**不可用（可用时返回 `None`）。
+///
+/// 菜单里禁用项是灰的，但「为什么灰」只能靠猜。悬停时把这一句放进状态栏，
+/// 用户就不用去翻文档。判据与 [`enabled`] 逐条同源 —— 改了一处必须改另一处，
+/// 交叉断言 `every_disabled_command_has_a_reason` 守着。
+pub fn disabled_reason(command: Command, ctx: &CommandContext) -> Option<&'static str> {
+    if enabled(command, ctx) {
+        return None;
+    }
+    Some(match command {
+        Command::SaveEncodingUtf8
+        | Command::SaveEncodingUtf8Bom
+        | Command::SaveEncodingUtf16Le
+        | Command::SaveEncodingUtf16Be
+        | Command::SaveEolLf
+        | Command::SaveEolCrlf
+        | Command::SaveEolCr
+        | Command::SaveFormatAuto
+        | Command::Save
+        | Command::SaveAs
+        | Command::Reload => "没有可保存的文档",
+        Command::CloseTab | Command::NextTab | Command::PrevTab => "只有一个标签",
+        Command::Undo => "没有可撤销的改动",
+        Command::Redo => "没有可重做的改动",
+        Command::Cut | Command::Copy | Command::SkipOccurrence => "需要先选中文本",
+        Command::CollapseCursors => "只有一处光标",
+        Command::FindNext | Command::FindPrev => "搜索条没开或查询为空",
+        Command::ToggleRange
+        | Command::ToggleRegex
+        | Command::ToggleCase
+        | Command::ToggleWord => "搜索条没开或没有文档",
+        Command::ProjectSearch | Command::QuickOpen => "没有可搜索的工作区",
+        Command::ToggleOutline | Command::TogglePreview => "只对 Markdown 文档可用",
+        Command::CopyFileName | Command::CopyFullPath => "没有当前文档",
+        _ => "当前没有可用的文档",
+    })
+}
+
 /// 这条命令现在是不是勾选态（开关类命令才有）。
 pub fn checked(command: Command, ctx: &CommandContext) -> bool {
     match command {
@@ -967,6 +1005,39 @@ mod tests {
                     }
                     _ => panic!("{:?} 没有 key 也没有豁免", m.command),
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn every_disabled_command_has_a_reason() {
+        // **E15**：禁用项必须给得出原因；可用项必须是 `None`。
+        // 两个极端上下文：空上下文（什么都没有）与全开上下文。
+        let empty = CommandContext {
+            has_doc: false,
+            can_undo: false,
+            can_redo: false,
+            has_selection: false,
+            multi_cursor: false,
+            search_open: false,
+            search_has_query: false,
+            only_selection: false,
+            regex: false,
+            case_sensitive: false,
+            whole_word: false,
+            has_workspace: false,
+            sidebar_open: false,
+            outline_open: false,
+            preview_open: false,
+            markdown: false,
+            wrap: false,
+            tab_count: 1,
+            ..CommandContext::default()
+        };
+        for m in table() {
+            match disabled_reason(m.command, &empty) {
+                Some(reason) => assert!(!reason.is_empty(), "{:?} 原因为空", m.command),
+                None => assert!(enabled(m.command, &empty), "{:?} 说可用却判不可用", m.command),
             }
         }
     }

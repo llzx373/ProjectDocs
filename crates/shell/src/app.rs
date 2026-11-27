@@ -864,6 +864,8 @@ struct AppState {
     /// 一次取消的保存），而它们消失的时机不同（提示在下次成功编辑时清、保存在
     /// 下一次保存时被覆盖）。
     save_status: Option<String>,
+    /// **E15**：悬停的禁用菜单项给出的「为什么不可用」。
+    menu_hint: Option<String>,
     /// **P6**：关窗确认面板的内容（`None` = 面板没开）。
     ///
     /// 它是 `WindowRun::asking_close` 的**镜像**（窗口过程要看它决定键盘怎么走），
@@ -1337,6 +1339,7 @@ impl AppState {
             position_text: None,
             notice: None,
             save_status: None,
+            menu_hint: None,
             close_prompt: None,
             backup_notice: None,
             search_bar: None,
@@ -10606,6 +10609,7 @@ fn close_menu(hwnd: HWND) {
         }
         s.menu.close();
         s.menu.pressed = None;
+        s.menu_hint = None;
         let dirty = if had_popup {
             DirtyRegion::menu_and_body()
         } else {
@@ -11176,8 +11180,30 @@ fn note_chrome_hover(hwnd: HWND, x: i32, y: i32) {
             };
             if s.menu.hover_row != row_hit {
                 s.menu.hover_row = row_hit;
+                // **E15**：悬停禁用项时把「为什么不可用」写进状态栏。
+                s.menu_hint = match (s.menu.focus, row_hit) {
+                    (crate::menu::Focus::Popup(menu), Some(row)) => s.menu.freeze.and_then(|ctx| {
+                        // **注意**：这里在 `with_cell` 的闭包里，绝不能调用会再加锁的
+                        // 函数（`tab_list_rows_from_state` 就是那种）—— 那把锁不可重入。
+                        // 溢出列表的行没有命令，本来就给不出原因，直接跳过。
+                        let rows = match menu {
+                            crate::menu::TAB_CONTEXT_MENU => crate::menu::tab_context_rows(&ctx),
+                            crate::menu::TAB_LIST_MENU => return None,
+                            _ => crate::menu::rows(menu, &ctx),
+                        };
+                        rows.get(row).and_then(|r| {
+                            r.command.and_then(|c| {
+                                crate::commands::disabled_reason(c, &ctx).map(|why| {
+                                    format!("{} — {why}", crate::commands::meta(c).label)
+                                })
+                            })
+                        })
+                    }),
+                    _ => None,
+                };
                 // 弹出层那一片像素属于正文矩形（见 `DirtyRegion::menu_and_body`）。
                 dirty.merge(DirtyRegion::menu_and_body());
+                dirty.merge(DirtyRegion::status_only());
             }
             if !dirty.is_empty() {
                 s.pending = dirty;
@@ -17064,6 +17090,61 @@ mod tests {
         assert!(poll_save(hwnd, &mut run));
         let bytes = std::fs::read(dst.path()).unwrap();
         assert_eq!(&bytes[..2], &[0xFF, 0xFE], "另存为后必须是 UTF-16 LE");
+        drop(gate);
+    }
+
+    #[test]
+    fn hovering_a_disabled_menu_row_sets_the_status_hint() {
+        // **E15**：悬停禁用项 → `menu_hint` 给出「为什么不可用」；离开 → 清空。
+        // 这个测试同时守着「hover 路径不得在 `with_cell` 里再调 `with_cell`」
+        // —— 那样的重入会当场自死锁（本轮真踩过一次）。
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "menu-hint",
+            ".txt",
+            b"aa\n",
+        );
+        let mut run = run_with_one_document(&file);
+        let hwnd = HWND(std::ptr::null_mut());
+        with_cell(|c| {
+            let s = c.state.as_mut().unwrap();
+            s.chrome_mode = crate::chrome_mode::ChromeMode::Modern;
+            s.menu.focus = crate::menu::Focus::Popup(0);
+            // 空上下文：任何需要文档的命令都是禁用项。
+            s.menu.freeze = Some(crate::commands::CommandContext::default());
+            s.popup_last_layout = crate::menu::PopupLayout {
+                rect: crate::chrome::Rect { left: 90, top: 90, right: 400, bottom: 300 },
+                // 「保存」那一行（菜单 0 的第 2 行 = Save，前面是「新建 / 打开 / 分隔线」）。
+                rows: (0..6)
+                    .map(|i| crate::menu::PopupRowRect {
+                        rect: crate::chrome::Rect {
+                            left: 100,
+                            top: 100 + i as i32 * 30,
+                            right: 300,
+                            bottom: 130 + i as i32 * 30,
+                        },
+                        row: i as usize,
+                    })
+                    .collect(),
+            };
+        });
+        // 逐行悬停，至少一行会给出原因（「保存」在空上下文里不可用）。
+        let mut found = None;
+        for i in 0..6 {
+            note_chrome_hover(hwnd, 110, 105 + i * 30);
+            let hint = with_cell(|c| c.state.as_ref().unwrap().menu_hint.clone());
+            if hint.is_some() {
+                found = hint;
+                break;
+            }
+        }
+        let hint = found.expect("悬停到任一禁用项必须给出原因");
+        assert!(hint.contains('—'), "提示要带命令名与原因：{hint}");
+        // 离开弹出层 → 提示清空。
+        note_chrome_hover(hwnd, 700, 700);
+        assert!(with_cell(|c| c.state.as_ref().unwrap().menu_hint.is_none()));
+        let _ = &mut run;
         drop(gate);
     }
 
@@ -23393,6 +23474,12 @@ fn update_status_position(hwnd: HWND, run: &mut WindowRun) {
         // 属于「描述段」，放不下时先丢，不会挤掉文件名/行号/档位。
         if let Some(save) = &save_status {
             parts.describe = Some(save.clone());
+        }
+        // **E15**：悬停禁用菜单项时的原因说明优先级最高 —— 用户此刻正指着它。
+        // 这里已经在 `with_cell` 的闭包里，直接读 `s.menu_hint`（不可再调 `with_cell`：
+        // 那把锁不可重入，重入会当场自死锁）。
+        if let Some(h) = s.menu_hint.clone() {
+            parts.describe = Some(h);
         }
         s.status = parts.render_with_position(s.total_segment.as_deref(), pos.as_deref(), s.theme);
     });
