@@ -54,18 +54,60 @@ impl SaveFormat {
     }
 }
 
-/// 转换上限（MB）。默认 1 GiB；`PDC_CONVERT_LIMIT_MB` 可覆盖。
+/// 转换上限（MB）。优先级：`PDC_CONVERT_LIMIT_MB` > 设置文件 > 1024。
+///
+/// 设置文件：`%LOCALAPPDATA%\ProjectDocs\settings.txt`，一行
+/// `convert_limit_mb=1024`（`#` 开头为注释）。
 pub fn limit_mb() -> u64 {
-    std::env::var("PDC_CONVERT_LIMIT_MB")
+    if let Some(v) = std::env::var("PDC_CONVERT_LIMIT_MB")
         .ok()
         .and_then(|v| v.parse().ok())
         .filter(|v| *v > 0)
+    {
+        return v;
+    }
+    settings_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|t| parse_limit(&t))
         .unwrap_or(1024)
+}
+
+/// 设置文件路径；取不到 `%LOCALAPPDATA%` 时返回 `None`（静默用默认值）。
+pub fn settings_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|base| {
+        std::path::PathBuf::from(base)
+            .join("ProjectDocs")
+            .join("settings.txt")
+    })
+}
+
+/// 从设置文本里取 `convert_limit_mb`（纯函数，测试用）。
+pub fn parse_limit(text: &str) -> Option<u64> {
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (key, value) = line.split_once('=')?;
+        if key.trim() == "convert_limit_mb" {
+            return value.trim().parse().ok().filter(|v| *v > 0);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_file_parses_limit() {
+        assert_eq!(parse_limit("# x\nconvert_limit_mb=2048\n"), Some(2048));
+        assert_eq!(parse_limit("  convert_limit_mb = 64 \n"), Some(64));
+        assert_eq!(parse_limit("convert_limit_mb=0"), None);
+        assert_eq!(parse_limit("other=1"), None);
+        assert_eq!(parse_limit("garbage"), None);
+    }
 
     #[test]
     fn only_unicode_targets_are_allowed() {

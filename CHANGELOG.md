@@ -6,6 +6,15 @@
 
 ## [未发布]
 
+> ### 新增（转换上限可在设置文件里调整）
+>
+> 上限此前只能靠 `PDC_CONVERT_LIMIT_MB`。现在也读
+> `%LOCALAPPDATA%\ProjectDocs\settings.txt` 的 `convert_limit_mb=…`（`#` 注释），
+> 环境变量仍优先；取不到时默认 1024 MB。
+>
+> **验证**：新增 `settings_file_parses_limit`；
+> `cargo test -p projectdocs-shell` **1003 passed / 0 failed**。
+
 > ### 新增（Esc 关闭文件树）
 >
 > 文件树开着时 `Esc` 会落到「取消保存 / 多光标」；没有关闭侧栏的键盘路径。
