@@ -323,6 +323,8 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
     let (trim_on_save, trim_on_save_source) =
         pref_bool(file, "trim_trailing_whitespace_on_save", false);
     let (final_newline, final_newline_source) = pref_bool(file, "ensure_final_newline", false);
+    let (autosave_mode, autosave_mode_source) = pref_enum(file, "auto_save", "off");
+    let (autosave_ms, autosave_ms_source) = pref_int(file, "auto_save_ms", 1000);
 
     // ── 1. 外观 ──────────────────────────────────────────────────────────
     // 主题：环境变量给的**启动值**与屏幕上的**当前值**可能是两个（`F6` 改过）。
@@ -600,12 +602,28 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
     );
 
     // ── 4. 保存与备份 ────────────────────────────────────────────────────
-    b.planned(
+    b.add_raw(
         "auto_save",
         Category::Saving,
-        "未实现",
+        display_value(
+            "auto_save",
+            &crate::settings_schema::Value::Enum(autosave_mode),
+        ),
+        autosave_mode,
+        autosave_mode_source,
         "off",
-        "自动保存（off / 延迟 / 失焦）；当前只能按 Ctrl+S",
+        "自动保存：关 / 停止输入后 / 失焦时；只对已有路径的文档生效",
+        false,
+    );
+    b.add_raw(
+        "auto_save_ms",
+        Category::Saving,
+        format!("{autosave_ms} ms"),
+        autosave_ms.to_string(),
+        autosave_ms_source,
+        "1000",
+        "「停止输入后」的等待时间（200–60000 ms）",
+        false,
     );
     b.add_raw(
         "trim_trailing_whitespace_on_save",
@@ -1509,6 +1527,10 @@ pub fn display_value(key: &str, value: &crate::settings_schema::Value) -> String
         ("trim_trailing_whitespace_on_save", Value::Bool(false)) => "关".to_string(),
         ("ensure_final_newline", Value::Bool(true)) => "开".to_string(),
         ("ensure_final_newline", Value::Bool(false)) => "关".to_string(),
+        ("auto_save", Value::Enum("off")) => "关".to_string(),
+        ("auto_save", Value::Enum("after_delay")) => "停止输入后".to_string(),
+        ("auto_save", Value::Enum("on_focus_lost")) => "失焦时".to_string(),
+        ("auto_save_ms", Value::Int(n)) => format!("{n} ms"),
         (_, other) => other.render(),
     }
 }

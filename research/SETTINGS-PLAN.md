@@ -1,6 +1,6 @@
 # 设置页面规划（草案）
 
-> 状态：**P1 / P2 已实现；P3 进行中**（保存编码 / 行尾目标已接入）；P4–P6 仍是计划。
+> 状态：**P1 / P2 / P3 已实现**；P4–P6 仍是计划。
 >
 > P2 交付：`settings.txt` 的**原子写回**（`settings_store`，失败回滚）、设置项的
 > **类型 schema**（`settings_schema`：开关 / 整数区间 / 枚举 / 文本，含范围校验与
@@ -221,9 +221,10 @@
    `font.size` / `font.line_height` / `font.family`；下次打开：`indent.style` /
    `indent.width`；下次保存：`convert_limit_mb`）。
 3. **P3 文件/编码/保存**：转码目标、上限、自动保存、备份。
-   **进行中**：`save_encoding_target` / `save_eol_target`（新缓冲默认保存格式，下次打开）、
-   `backup_on_exit` / `backup_keep_days`、`trim_trailing_whitespace_on_save` /
-   `ensure_final_newline`（立即生效）与 `convert_limit_mb` 已接入；自动保存仍未实现。
+   **✅ 已实现**：`save_encoding_target` / `save_eol_target`（新缓冲默认保存格式，
+   下次打开）、`convert_limit_mb`、`backup_on_exit` / `backup_keep_days`、
+   `trim_trailing_whitespace_on_save` / `ensure_final_newline`、
+   `auto_save`（off / after_delay / on_focus_lost）/ `auto_save_ms`（立即生效）。
 4. **P4 搜索/侧栏/标签**。
 5. **P5 键位自定义**（含冲突检测）。
 6. **P6 设置文件迁移、未知键保留、导入/导出**。

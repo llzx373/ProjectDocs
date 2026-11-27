@@ -3461,6 +3461,13 @@ fn run_with_title(
                 if app::take_caret_tick() {
                     app::blink_caret(run.hwnd, &mut run);
                 }
+                // **P3**：自动保存（`after_delay` 定时器 / 失焦）。
+                if app::take_autosave_tick() {
+                    app::autosave_tick(run.hwnd, &mut run);
+                }
+                if app::take_autosave_focus_lost() {
+                    app::autosave_on_focus_lost(run.hwnd, &mut run);
+                }
                 // **P7**：搜索进度/完成。与保存同一条形状（每轮都查 —— 后台线程
                 // 只写共享状态、不 PostMessage，而搜索常在几毫秒内完成）。
                 app::poll_search(run.hwnd, &mut run);

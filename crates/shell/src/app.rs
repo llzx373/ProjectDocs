@@ -1569,6 +1569,11 @@ pub struct WindowRun {
     /// 误读成「没用」。
     #[allow(dead_code)]
     pub caret_timer: Option<Timer>,
+    /// **P3**：自动保存的模式与延迟（设置页可改；定时器见 `autosave_timer`）。
+    pub autosave_mode: crate::save_format::AutoSave,
+    pub autosave_ms: u32,
+    /// `after_delay` 模式的去抖定时器：每次编辑/滚动重置一次，到点就尝试保存。
+    pub autosave_timer: Option<Timer>,
     /// **P5**：窗口标题的模板（`ProjectDocs — <路径>`）。
     ///
     /// 保存成功后要按「有没有未保存改动」重新拼标题（`*` 前缀），所以得记住原始
@@ -3138,6 +3143,15 @@ fn apply_setting_live(
             let mut c = crate::save_format::cleanup();
             c.final_newline = *on;
             crate::save_format::set_cleanup(c);
+        }
+        // **P3**：自动保存 —— 更新模式 / 延迟并立即重算定时器。
+        ("auto_save", Value::Enum(name)) => {
+            run.autosave_mode = crate::save_format::autosave_from_name(name);
+            arm_autosave(hwnd, run);
+        }
+        ("auto_save_ms", Value::Int(n)) => {
+            run.autosave_ms = (*n).clamp(200, 60_000) as u32;
+            arm_autosave(hwnd, run);
         }
         _ => {}
     }
@@ -6875,6 +6889,9 @@ pub fn run_window(
         committed,
         index_timer: timer,
         caret_timer: Timer::every(hwnd, CARET_TIMER_ID, prefs.caret_blink_ms),
+        autosave_mode: prefs.autosave_mode,
+        autosave_ms: prefs.autosave_ms,
+        autosave_timer: None,
         title_base: title.to_string(),
         title_shown: String::new(),
         asking_close: false,
@@ -8159,6 +8176,8 @@ fn t1_hint_ms() -> u64 {
 const INDEX_TIMER_ID: usize = 1;
 /// **E12**：光标闪烁定时器 id（与索引定时器分开）。
 const CARET_TIMER_ID: usize = 2;
+/// **P3**：自动保存去抖定时器 id。
+const AUTOSAVE_TIMER_ID: usize = 3;
 /// **E12**：光标闪烁的半周期（毫秒）。设置页把它作为 `caret_blink_ms` 的当前值。
 pub(crate) const CARET_BLINK_MS: u32 = 530;
 
@@ -8217,12 +8236,84 @@ fn note_index_timer(id: usize) {
         INDEX_TIMER_HIT.store(true, std::sync::atomic::Ordering::Relaxed);
     } else if id == CARET_TIMER_ID {
         CARET_TICK.store(true, std::sync::atomic::Ordering::Relaxed);
+    } else if id == AUTOSAVE_TIMER_ID {
+        AUTOSAVE_TICK.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
 /// **E12**：取一次光标闪烁标志。
 pub fn take_caret_tick() -> bool {
     CARET_TICK.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// **P3**：自动保存定时器到点（窗口过程只标原子，真正的保存在这里做）。
+static AUTOSAVE_TICK: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+/// **P3**：窗口失焦（`on_focus_lost` 模式用；窗口过程拿不到 `WindowRun`）。
+static AUTOSAVE_FOCUS_LOST: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// 取一次自动保存定时器标志。
+pub fn take_autosave_tick() -> bool {
+    AUTOSAVE_TICK.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// 取一次「窗口刚失焦」标志。
+pub fn take_autosave_focus_lost() -> bool {
+    AUTOSAVE_FOCUS_LOST.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// 窗口过程在 `WM_KILLFOCUS` 里调：只记一个标志。
+pub fn note_focus_lost() {
+    AUTOSAVE_FOCUS_LOST.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 自动保存「该不该动手」的当前状态（把 `WindowRun` 的三件事合成纯判据）。
+fn autosave_ready(run: &WindowRun) -> bool {
+    run.documents.active().is_some_and(|b| {
+        crate::save_format::autosave_should_run(
+            run.autosave_mode,
+            b.is_dirty(),
+            b.is_untitled(),
+            b.save_job.is_some(),
+        )
+    })
+}
+
+/// **P3**：按 `after_delay` 模式装 / 重置去抖定时器。
+///
+/// 每次编辑都会走 `refollow`：这里就重置一次间隔（`SetTimer` 同一个 id = 改间隔），
+/// 于是「停止输入 N ms」是**最后一次动作**之后 N ms，而不是第一次编辑之后。
+fn arm_autosave(hwnd: HWND, run: &mut WindowRun) {
+    // 先清空再装：`Timer` 的 `Drop` 会 `KillTimer`，直接覆盖会把刚装的杀掉
+    // （与 `rearm_caret_timer` 同一个坑）。
+    run.autosave_timer = None;
+    if run.autosave_mode != crate::save_format::AutoSave::AfterDelay {
+        return;
+    }
+    if hwnd.0.is_null() || !autosave_ready(run) {
+        return;
+    }
+    run.autosave_timer = Timer::every(hwnd, AUTOSAVE_TIMER_ID, run.autosave_ms);
+}
+
+/// **P3**：定时器到点 —— 拆掉定时器，条件仍然成立就真的保存一次。
+pub fn autosave_tick(hwnd: HWND, run: &mut WindowRun) {
+    run.autosave_timer = None;
+    if run.autosave_mode != crate::save_format::AutoSave::AfterDelay || !autosave_ready(run) {
+        return;
+    }
+    // `start_save` 自己会处理「无标题 / 正在保存 / 只读」这些分支；走到这里说明
+    // 已经满足条件，直接复用 Ctrl+S 那条路径（写出的字节与手动保存完全一致）。
+    let _ = start_save(hwnd, run);
+}
+
+/// **P3**：窗口失焦 —— `on_focus_lost` 模式下保存一次。
+pub fn autosave_on_focus_lost(hwnd: HWND, run: &mut WindowRun) {
+    if run.autosave_mode != crate::save_format::AutoSave::OnFocusLost || !autosave_ready(run) {
+        return;
+    }
+    let _ = start_save(hwnd, run);
 }
 
 /// 闪烁的下一个相位（纯函数，测试用）。
@@ -9078,6 +9169,9 @@ unsafe extern "system" fn wnd_proc(
                 close_menu(hwnd);
                 clear_chrome_hover(hwnd);
                 post_request(ScrollOp::CancelTabDrag);
+                // **P3**：窗口失活 = 用户去看别的窗口了 —— `on_focus_lost` 模式的
+                // 自动保存在这里记一个标志（真正的保存在主循环里做）。
+                note_focus_lost();
             } else if with_cell(|c| c.state.as_ref().is_some_and(|s| s.tree.is_some())) {
                 // **E18**：回到窗口时重读一次根目录（外部新建/删除可见）。
                 post_request(ScrollOp::RefreshTreeFromDisk);
@@ -13339,7 +13433,9 @@ fn toggle_wrap(hwnd: HWND, run: &mut WindowRun) {
 /// 「算出新 `top_line` → 按它重排 → 重绘」。把这三件事写在一处，就不可能出现
 /// 某条路径（比如鼠标）漏掉其中一步。
 fn refollow(hwnd: HWND, run: &mut WindowRun, edit_us: u64) {
-    refollow_with(hwnd, run, edit_us, true)
+    refollow_with(hwnd, run, edit_us, true);
+    // **P3**：每次编辑 / 滚动之后重置自动保存的去抖间隔（`after_delay` 模式）。
+    arm_autosave(hwnd, run);
 }
 
 /// [`refollow`] 的完整版：`sync == false` 时只标脏、**不**同步重绘。
@@ -16364,6 +16460,9 @@ struct RuntimePrefs {
     backup_keep_days: u64,
     /// **P3**：保存前整理（去行尾空白 / 补最后换行）。
     cleanup: crate::save_format::Cleanup,
+    /// **P3**：自动保存模式与延迟。
+    autosave_mode: crate::save_format::AutoSave,
+    autosave_ms: u32,
 }
 
 impl Default for RuntimePrefs {
@@ -16387,6 +16486,8 @@ impl Default for RuntimePrefs {
                 trim_trailing_ws: false,
                 final_newline: false,
             },
+            autosave_mode: crate::save_format::AutoSave::Off,
+            autosave_ms: 1000,
         }
     }
 }
@@ -16454,6 +16555,12 @@ fn startup_prefs() -> RuntimePrefs {
         )
         .max(1) as u64,
         cleanup: crate::save_format::cleanup_from_settings(&settings),
+        autosave_mode: crate::save_format::autosave_from_name(crate::settings_schema::enum_or(
+            &settings,
+            "auto_save",
+            "off",
+        )),
+        autosave_ms: crate::settings_schema::int_or(&settings, "auto_save_ms", 1000).max(200) as u32,
     }
 }
 
@@ -17364,6 +17471,9 @@ mod tests {
             committed: true,
             index_timer: None,
             caret_timer: None,
+            autosave_mode: crate::save_format::AutoSave::Off,
+            autosave_ms: 1000,
+            autosave_timer: None,
             title_base: "ProjectDocs — test".into(),
             title_shown: String::new(),
             asking_close: false,
@@ -21000,6 +21110,82 @@ mod tests {
             !crate::save_format::cleanup().trim_trailing_ws,
             "只翻了被改的那一项"
         );
+        drop(gate);
+    }
+
+    #[test]
+    fn autosave_tick_and_focus_lost_respect_the_mode() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "autosave-tick",
+            ".txt",
+            b"aa\n",
+        );
+        let mut run = run_with_one_document(&file);
+        make_dirty(&mut run, 0);
+        // 关着：定时器到点也不写盘。
+        run.autosave_mode = crate::save_format::AutoSave::Off;
+        autosave_tick(hwnd_null(), &mut run);
+        assert!(run.documents.active().unwrap().save_job.is_none());
+
+        // after_delay：到点就保存（复用 Ctrl+S 的路径）。
+        run.autosave_mode = crate::save_format::AutoSave::AfterDelay;
+        autosave_tick(hwnd_null(), &mut run);
+        assert!(
+            run.documents.active().unwrap().save_job.is_some(),
+            "after_delay 到点必须真的起保存任务"
+        );
+
+        // 失焦只在 on_focus_lost 模式下动手；after_delay 模式下失焦不重复保存。
+        let mut run = run_with_one_document(&file);
+        make_dirty(&mut run, 0);
+        run.autosave_mode = crate::save_format::AutoSave::AfterDelay;
+        autosave_on_focus_lost(hwnd_null(), &mut run);
+        assert!(run.documents.active().unwrap().save_job.is_none());
+        run.autosave_mode = crate::save_format::AutoSave::OnFocusLost;
+        autosave_on_focus_lost(hwnd_null(), &mut run);
+        assert!(
+            run.documents.active().unwrap().save_job.is_some(),
+            "失焦模式必须保存"
+        );
+        drop(gate);
+    }
+
+    #[test]
+    fn settings_edit_autosave_applies_immediately() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "settings-edit-autosave",
+            ".txt",
+            b"aa\n",
+        );
+        let mut run = run_with_one_document(&file);
+        let dir = projectdocs_testutil::TempDir::new("shell/app", "settings-edit-autosave");
+        let path = dir.path().join("settings.txt");
+        let hwnd = open_settings_at(&mut run, path.clone());
+        settings_query(&mut run, hwnd, "auto_save_ms");
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Activate));
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Adjust(1)));
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("auto_save_ms=1001"));
+        assert_eq!(run.autosave_ms, 1001, "立即生效");
+
+        // 再把模式改成「停止输入后」：文件里存的是设置值名。
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Focus(-1)));
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Focus(-1)));
+        for _ in 0.."auto_save_ms".len() {
+            run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Backspace));
+        }
+        settings_query(&mut run, hwnd, "auto_save");
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Activate));
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Adjust(1)));
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("auto_save=after_delay"));
+        assert_eq!(run.autosave_mode, crate::save_format::AutoSave::AfterDelay);
         drop(gate);
     }
 

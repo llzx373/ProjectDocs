@@ -141,6 +141,55 @@ pub fn defaults() -> SaveFormat {
     *DEFAULTS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+// ── P3：自动保存（`auto_save` / `auto_save_ms`）──
+
+/// 自动保存的三种模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AutoSave {
+    /// 关（默认）。
+    #[default]
+    Off,
+    /// 停止输入 `auto_save_ms` 之后保存。
+    AfterDelay,
+    /// 窗口失焦时保存。
+    OnFocusLost,
+}
+
+/// `auto_save` 的可选值（设置值名；顺序 = 设置页 `←→` 的顺序）。
+pub const AUTOSAVE_MODES: &[&str] = &["off", "after_delay", "on_focus_lost"];
+
+/// 设置值名 → 模式（未知 → `Off`）。
+pub fn autosave_from_name(name: &str) -> AutoSave {
+    match name {
+        "after_delay" => AutoSave::AfterDelay,
+        "on_focus_lost" => AutoSave::OnFocusLost,
+        _ => AutoSave::Off,
+    }
+}
+
+/// 设置值名（测试与页面显示用；生产路径用 `enum_or` 读回来）。
+#[cfg(test)]
+pub fn autosave_name(mode: AutoSave) -> &'static str {
+    match mode {
+        AutoSave::Off => "off",
+        AutoSave::AfterDelay => "after_delay",
+        AutoSave::OnFocusLost => "on_focus_lost",
+    }
+}
+
+/// 这一次「自动保存该不该真的写盘」的纯判据。
+///
+/// 三个条件缺一不可：**有改动**、**有真实路径**（无标题标签没有目标）、**没有正在
+/// 跑的保存任务**（排队会与用户 Ctrl+S 抢同一个文件）。
+pub fn autosave_should_run(
+    mode: AutoSave,
+    dirty: bool,
+    untitled: bool,
+    save_in_flight: bool,
+) -> bool {
+    mode != AutoSave::Off && dirty && !untitled && !save_in_flight
+}
+
 // ── P3：保存前整理（`trim_trailing_whitespace_on_save` / `ensure_final_newline`）──
 
 /// 保存前整理的两项开关。
@@ -371,5 +420,32 @@ mod tests {
         let c = cleanup_from_settings(&s);
         assert!(c.trim_trailing_ws);
         assert!(c.final_newline);
+    }
+
+    #[test]
+    fn autosave_only_runs_when_enabled_dirty_saved_and_idle() {
+        use AutoSave::*;
+        for mode in [AfterDelay, OnFocusLost] {
+            for (dirty, untitled, in_flight) in [
+                (true, false, false),
+                (false, false, false),
+                (true, true, false),
+                (true, false, true),
+            ] {
+                let want = dirty && !untitled && !in_flight;
+                assert_eq!(
+                    autosave_should_run(mode, dirty, untitled, in_flight),
+                    want,
+                    "mode={mode:?} dirty={dirty} untitled={untitled} in_flight={in_flight}"
+                );
+            }
+        }
+        assert!(!autosave_should_run(Off, true, false, false), "关着就不写盘");
+        // 名字往返（设置页显示 / 文件读回）。
+        for mode in [Off, AfterDelay, OnFocusLost] {
+            assert_eq!(autosave_from_name(autosave_name(mode)), mode);
+        }
+        assert_eq!(autosave_from_name("nope"), Off);
+        assert_eq!(AUTOSAVE_MODES, &["off", "after_delay", "on_focus_lost"]);
     }
 }

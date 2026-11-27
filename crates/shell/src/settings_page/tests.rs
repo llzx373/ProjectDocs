@@ -680,6 +680,31 @@ fn save_cleanup_toggles_are_editable_and_live() {
 }
 
 #[test]
+fn autosave_settings_are_editable_and_live() {
+    let mut page = fresh_page();
+    focus_item(&mut page, "auto_save");
+    assert_eq!(page.selected_item().unwrap().value, "关");
+    let edit = edit_of(page.apply(Action::Adjust(1), 10));
+    assert_eq!(edit.value, Value::Enum("after_delay"));
+    assert_eq!(edit.apply, Apply::Live);
+    assert!(page.commit_edit(&edit));
+    assert_eq!(page.selected_item().unwrap().value, "停止输入后");
+    let edit = edit_of(page.apply(Action::Adjust(1), 10));
+    assert_eq!(edit.value, Value::Enum("on_focus_lost"));
+    assert!(page.commit_edit(&edit));
+    assert_eq!(page.selected_item().unwrap().value, "失焦时");
+
+    let mut page = fresh_page();
+    focus_item(&mut page, "auto_save_ms");
+    assert_eq!(page.selected_item().unwrap().value, "1000 ms");
+    let edit = edit_of(page.apply(Action::Adjust(1), 10));
+    assert_eq!(edit.value, Value::Int(1001));
+    assert_eq!(edit.apply, Apply::Live);
+    assert!(page.commit_edit(&edit));
+    assert_eq!(page.selected_item().unwrap().value, "1001 ms");
+}
+
+#[test]
 fn env_sourced_items_refuse_edits_and_explain_why() {
     let env = Env::from_pairs(&[("PDC_THEME", "monokai")]);
     let live = Live {
@@ -754,7 +779,7 @@ fn only_schema_backed_items_are_editable() {
     assert!(builtin.blocked_reason().unwrap().contains("内置"));
     let planned = page.items().iter().find(|i| i.key == "minimap").unwrap();
     assert!(planned.blocked_reason().unwrap().contains("未接线"));
-    // 十九个已接线的键都可改（默认来源）。
+    // 二十一个已接线的键都可改（默认来源）。
     for key in [
         "theme",
         "wrap",
@@ -782,6 +807,9 @@ fn only_schema_backed_items_are_editable() {
         // **P3**：保存前整理两项（立即生效）。
         "trim_trailing_whitespace_on_save",
         "ensure_final_newline",
+        // **P3**：自动保存（立即生效）。
+        "auto_save",
+        "auto_save_ms",
     ] {
         let item = page.items().iter().find(|i| i.key == key).unwrap();
         assert!(item.editable(), "{key} 应该可改（来源 {:?}）", item.source);
