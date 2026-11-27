@@ -1401,3 +1401,13 @@ fn the_window_anchor_costs_nothing_on_a_bigger_document() {
     assert!(s.anchor_exact && l.anchor_exact);
 }
 
+
+#[test]
+fn the_preview_width_setting_is_clamped_and_the_window_wins() {
+    assert_eq!(super::panel_width_for(320, 1920, 1.0), 320);
+    assert_eq!(super::panel_width_for(100, 1920, 1.0), 240, "下界");
+    assert_eq!(super::panel_width_for(1200, 1920, 1.0), 900, "上界");
+    assert_eq!(super::panel_width_for(560, 1920, 2.0), 960, "窗口一半仍压过设置");
+    assert_eq!(super::panel_width_for(560, 700, 1.0), 0, "放不下正文 = 整窗预览");
+    assert_eq!(super::panel_width_setting(), super::PANEL_WIDTH, "缺省仍是 560");
+}

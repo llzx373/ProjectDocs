@@ -330,6 +330,7 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
     let (close_mode, close_mode_source) = pref_enum(file, "tabs.close_button", "active");
     let (sidebar_width, sidebar_width_source) =
         pref_int(file, "sidebar.width", crate::filetree::PANEL_WIDTH);
+    let (preview_width, preview_width_source) = pref_int(file, "preview.width", crate::preview::PANEL_WIDTH);
     let (tree_refresh_on_activate, tree_refresh_on_activate_source) =
         pref_bool(file, "tree.refresh_on_activate", true);
     let (search_case, search_case_source) = pref_bool(file, "search.default_case_sensitive", false);
@@ -809,6 +810,16 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
         format!("{} MiB", crate::outline::MAX_BYTES >> 20),
         "1 MiB",
         "大纲解析上限；超过的部分不参与标题抽取",
+    );
+    b.add_raw(
+        "preview.width",
+        Category::Panels,
+        format!("{preview_width} px"),
+        preview_width.to_string(),
+        preview_width_source,
+        "560",
+        "预览面板宽度（240–900）；窗口窄时退化成整窗预览；立即生效",
+        false,
     );
     b.builtin(
         "preview.sync_scroll",
@@ -1584,6 +1595,7 @@ pub fn display_value(key: &str, value: &crate::settings_schema::Value) -> String
         ("tabs.close_button", Value::Enum("active")) => "活动 + 悬停".to_string(),
         ("tabs.close_button", Value::Enum("hover")) => "仅悬停".to_string(),
         ("sidebar.width", Value::Int(n)) => format!("{n} px（文件树）"),
+        ("preview.width", Value::Int(n)) => format!("{n} px"),
         ("tree.refresh_on_activate", Value::Bool(true)) => "开".to_string(),
         ("tree.refresh_on_activate", Value::Bool(false)) => "关".to_string(),
         ("search.default_case_sensitive", Value::Bool(true)) => "开".to_string(),

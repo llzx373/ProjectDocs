@@ -228,8 +228,10 @@
 4. **P4 搜索/侧栏/标签**。
    **进行中**：`recent.max`（最近文件条数）、`tree.refresh_on_activate`
    （切回窗口刷新文件树）、`search.default_case_sensitive` / `default_whole_word` /
-   `default_regex`（新搜索默认值）、`tabs.close_button`（关闭格时机）与
-   `sidebar.width`（侧栏宽度）已接入；其余搜索 / 侧栏 / 标签项仍是内置常量。
+   `default_regex`（新搜索默认值）、`tabs.close_button`（关闭格时机）、
+   `sidebar.width`（侧栏宽度）与 `preview.width`（预览宽度，范围由规划的 240–1200
+   收窄为 240–900 —— 引擎的 `MAX_PANEL_WIDTH` 就是 900）已接入；
+   其余搜索 / 侧栏 / 标签项仍是内置常量。
 5. **P5 键位自定义**（含冲突检测）。
 6. **P6 设置文件迁移、未知键保留、导入/导出**。
 

@@ -128,7 +128,7 @@
 //! **编辑器里正在编辑的**内容 —— 用户改了正文再看预览，看到的是改后的样子。这条取舍
 //! 记在这里，因为它是「为什么预览不能复用 `outline::read_file`」的答案。
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 
 // ══════════════════════════════════════════════════════════════════════
 // 1. 计数器与上界
@@ -2162,6 +2162,27 @@ pub const PANEL_WIDTH: i32 = 560;
 /// 最小宽度（再窄就不画预览，而是**整个窗口**显示预览 —— 见 [`layout`]）。
 pub const MIN_PANEL_WIDTH: i32 = 240;
 
+/// **P4**：设置项 `preview.width` 的当前值（启动装一次；改设置立即生效）。
+///
+/// 与 `filetree` / `outline` 同一条纪律：绘制与命中都经过 [`panel_width`]，
+/// 一处改、两处同源。
+static PANEL_WIDTH_SETTING: AtomicI32 = AtomicI32::new(PANEL_WIDTH);
+
+/// 当前预览面板宽度（夹在 240–900；窗口窄时由 [`panel_width`] 继续夹）。
+pub fn panel_width_setting() -> i32 {
+    PANEL_WIDTH_SETTING
+        .load(Ordering::Relaxed)
+        .clamp(MIN_PANEL_WIDTH, MAX_PANEL_WIDTH)
+}
+
+/// 装当前预览面板宽度。
+pub fn set_panel_width(width: i32) {
+    PANEL_WIDTH_SETTING.store(
+        width.clamp(MIN_PANEL_WIDTH, MAX_PANEL_WIDTH),
+        Ordering::Relaxed,
+    );
+}
+
 /// 最大宽度（占客户区的一半，见 [`panel_width`]）。
 pub const MAX_PANEL_WIDTH: i32 = 900;
 
@@ -2210,10 +2231,15 @@ impl Layout {
 /// 正文），但返回 `0` 的语义不同：**预览宽度为 0 = 整窗显示预览**（而不是「不显示」）。
 /// 那一步由 [`layout`] 决定 —— 宽度算出来是 0 时它给 `full_window = true`。
 pub fn panel_width(client_width: i32, scale: f32) -> i32 {
+    panel_width_for(panel_width_setting(), client_width, scale)
+}
+
+/// [`panel_width`] 的纯内核：给定「想要的逻辑宽度」，按窗口与缩放夹出像素宽。
+pub fn panel_width_for(want_v96: i32, client_width: i32, scale: f32) -> i32 {
     if client_width <= 0 {
         return 0;
     }
-    let want = scale_px(PANEL_WIDTH, scale);
+    let want = scale_px(want_v96, scale);
     let min = scale_px(MIN_PANEL_WIDTH, scale);
     let max = scale_px(MAX_PANEL_WIDTH, scale).min(client_width / 2);
     if max < min || client_width - want < scale_px(MIN_BODY_WIDTH, scale) {

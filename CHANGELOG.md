@@ -6,6 +6,24 @@
 
 ## [未发布]
 
+> ### 新增（P4：预览面板宽度）
+>
+> `preview.width`（240–900，默认 560）成为可改的第 29 个键，**立即生效**。
+>
+> **改动**：
+> 1. `preview` 的缺省宽度从 `const PANEL_WIDTH` 改成进程级可设置值
+>    （`panel_width_setting()` / `set_panel_width()`）。
+> 2. `panel_width` 同样拆出纯内核 `panel_width_for(want, client, scale)`：分屏放不下
+>    正文时仍然返回 `0`（= 整窗预览），这条语义没有改变。
+> 3. 范围取 **240–900** 而不是规划里的 240–1200：引擎的 `MAX_PANEL_WIDTH` 就是 900，
+>    写到 1200 也不会真的更宽 —— 页面只提供**真的会生效**的范围。
+> 4. 设置页显示 `N px` 与来源；改完立即重排。
+>
+> **验证**：`cargo test -p projectdocs-shell`（1137 passed / 1 ignored）——
+> 纯内核（下界 240 / 上界 900 / 200% 下按窗口一半 960 / 放不下正文 = 0 / 缺省 560）；
+> 页面（560 → 561 px）；app 级「落盘、`panel_width_setting()` 立即变、
+> `panel_width()` 同源生效」。
+>
 > ### 新增（P4：侧栏宽度）
 >
 > `sidebar.width`（120–600，默认 240）成为可改的第 28 个键，**立即生效**。
