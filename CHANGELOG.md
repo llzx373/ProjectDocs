@@ -6,6 +6,31 @@
 
 ## [未发布]
 
+> ### 新增（P4：新搜索的三个默认开关）
+>
+> `search.default_case_sensitive` / `search.default_whole_word` /
+> `search.default_regex`（默认都关）成为可改的第 24–26 个键，**立即生效**。
+>
+> **语义**：三项只在**新开搜索条**那一刻生效；搜索条里的 `Alt+C` / `Alt+W` /
+> `Alt+E` 仍可逐次覆盖 —— 与「新缓冲默认保存格式」同一条纪律：全局默认不改写
+> 用户刚做过的选择。
+>
+> **改动**：
+> 1. `search_panel` 新增进程级默认值（`set_defaults` / `defaults` /
+>    `defaults_from_settings`）与 `Panel::set_defaults`（直接赋值三个布尔，
+>    不走 `toggle_*` —— 那三个方法还会动焦点与错误缓存）。
+> 2. `open_search` 在**建好面板、复用上一次查询之后**套用默认值，再起搜索任务：
+>    被复用的查询与默认值互不覆盖。
+> 3. 设置页三项从「内置常量」变成可改，显示来源（设置文件 / 默认值）与「立即生效」。
+>
+> **验证**：`cargo test -p projectdocs-shell`（1126 passed / 1 ignored）——
+> 默认值映射（全开 / 缺省全关）与 `Panel::set_defaults`；页面编辑与显示；
+> app 级「改完设置后新开的搜索条带上了大小写敏感、没改的那项保持默认」。
+>
+> 顺带修掉一条**测试顺序**导致的随机红：`the_outline_key_is_shadowed_by_the_close_prompt_only`
+> 会读进程级 `tab_drag_active()`，却不拿 `with_cell_test()` 锁 —— 并行的拖标签测试
+> 正好处在「已 `Some`」的那一瞬间时，`Ctrl+Shift+O` 会被当成拖标签期间而吞掉。
+>
 > ### 新增（P4 起步：最近文件条数 / 切回窗口刷新文件树）
 >
 > `recent.max`（1–50，默认 30）与 `tree.refresh_on_activate`（默认开）成为可改的

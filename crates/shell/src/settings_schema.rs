@@ -11,7 +11,7 @@
 //! # 为什么只有「已接线」的键在这里
 //!
 //! 一个键进了 schema、页面就能改它，用户会期待「改了有用」。所以本表只收 P2
-//! **真的会生效**的二十三个键（主题 / 软换行 / 转码上限 / 缩进风格 / 缩进宽度 / 滚轮行数 /`n//! 光标闪烁 / 行号开关 / 状态栏开关 / 滚动条宽度 / 字号 / 行高 / 字体族 / 保存目标）。
+//! **真的会生效**的二十六个键（主题 / 软换行 / 转码上限 / 缩进风格 / 缩进宽度 / 滚轮行数 /`n//! 光标闪烁 / 行号开关 / 状态栏开关 / 滚动条宽度 / 字号 / 行高 / 字体族 / 保存目标）。
 //! 计划里其余几十项留在 `settings_page` 的展示表里标「未接线」，等对应的 P3/P4
 //! 批次接上读写路径后再搬进来 —— 那比提前声明一堆「能改但没用」的键诚实。
 //!
@@ -278,6 +278,25 @@ pub static SPECS: &[Spec] = &[
         key: "tree.refresh_on_activate",
         kind: Kind::Bool,
         default: "true",
+        apply: Apply::Live,
+    },
+    // **P4**：新搜索的三个默认开关 —— 立即生效（下一次 `Ctrl+F` 就用新默认值）。
+    Spec {
+        key: "search.default_case_sensitive",
+        kind: Kind::Bool,
+        default: "false",
+        apply: Apply::Live,
+    },
+    Spec {
+        key: "search.default_whole_word",
+        kind: Kind::Bool,
+        default: "false",
+        apply: Apply::Live,
+    },
+    Spec {
+        key: "search.default_regex",
+        kind: Kind::Bool,
+        default: "false",
         apply: Apply::Live,
     },
 ];

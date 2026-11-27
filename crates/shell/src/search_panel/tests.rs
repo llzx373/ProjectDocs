@@ -803,3 +803,26 @@ fn upgrade_preserves_non_ascii_query_and_options() {
     assert!(p.only_selection(), "仅选区开关必须保留");
     assert!(!p.upgrade_to_replace(), "已经是替换条时是幂等的");
 }
+
+#[test]
+fn new_panel_defaults_come_from_the_settings() {
+    let s = crate::settings::Settings::parse(
+        "search.default_case_sensitive=true\nsearch.default_whole_word=true\nsearch.default_regex=true\n",
+    );
+    let defaults = super::defaults_from_settings(&s);
+    assert!(defaults.case_sensitive && defaults.whole_word && defaults.regex);
+    // 缺省全关（与 `SearchOptions::default()` 同一口径）。
+    let defaults = super::defaults_from_settings(&crate::settings::Settings::default());
+    assert!(!defaults.case_sensitive && !defaults.whole_word && !defaults.regex);
+
+    let mut panel = super::Panel::new(false);
+    panel.set_defaults(super::SearchOptions {
+        case_sensitive: true,
+        whole_word: false,
+        regex: true,
+    });
+    let got = panel.options();
+    assert!(got.case_sensitive);
+    assert!(!got.whole_word);
+    assert!(got.regex);
+}

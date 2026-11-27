@@ -242,6 +242,9 @@ fn apply_labels_are_stable() {
             "recent.max" | "tree.refresh_on_activate" => {
                 assert_eq!(spec.apply, Apply::Live, "{}", spec.key)
             }
+            "search.default_case_sensitive"
+            | "search.default_whole_word"
+            | "search.default_regex" => assert_eq!(spec.apply, Apply::Live, "{}", spec.key),
             other => panic!("schema 里多了一个没有应用时机的键：{other}"),
         }
     }

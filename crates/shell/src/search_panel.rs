@@ -279,7 +279,6 @@ impl Panel {
     pub fn is_replace_mode(&self) -> bool {
         self.replace_mode
     }
-
     /// **C06**：把查找条原地升级成替换条。
     ///
     /// 不能重新 `Panel::new(true)` 再逐字节搬 find：`find` 是 UTF-8，逐字节
@@ -302,6 +301,15 @@ impl Panel {
     /// 选项。
     pub fn options(&self) -> SearchOptions {
         self.options
+    }
+
+    /// **P4**：按设置里的「新搜索默认值」初始化三个开关。
+    ///
+    /// 直接赋值而不是连按 `toggle_*`：那三个方法是给按键用的，它们还会动别的
+    /// 状态（焦点 / 错误缓存），这里只想要三个布尔。
+    pub fn set_defaults(&mut self, defaults: SearchOptions) {
+        self.options = defaults;
+        self.error = Some(PatternError::Empty);
     }
 
     /// 「查找」框的原文。
@@ -847,6 +855,40 @@ fn group(n: u64) -> String {
         out.push(ch);
     }
     out
+}
+
+// ── P4：新搜索默认值（`search.default_case_sensitive` / `_whole_word` / `_regex`）──
+//
+// 三项只在**新开搜索条**那一刻生效；搜索条里的 `Alt+C` / `Alt+W` / `Alt+E` 仍然
+// 逐次覆盖它 —— 与「新缓冲默认保存格式」同一条纪律：全局默认不改写用户刚做过的选择。
+
+static DEFAULTS: std::sync::Mutex<SearchOptions> = std::sync::Mutex::new(SearchOptions {
+    case_sensitive: false,
+    whole_word: false,
+    regex: false,
+});
+
+/// 装当前的新搜索默认值。
+pub fn set_defaults(defaults: SearchOptions) {
+    *DEFAULTS.lock().unwrap_or_else(|e| e.into_inner()) = defaults;
+}
+
+/// 当前的新搜索默认值。
+pub fn defaults() -> SearchOptions {
+    *DEFAULTS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 从设置底稿算出新搜索默认值（纯函数）。
+pub fn defaults_from_settings(settings: &crate::settings::Settings) -> SearchOptions {
+    SearchOptions {
+        case_sensitive: crate::settings_schema::bool_or(
+            settings,
+            "search.default_case_sensitive",
+            false,
+        ),
+        whole_word: crate::settings_schema::bool_or(settings, "search.default_whole_word", false),
+        regex: crate::settings_schema::bool_or(settings, "search.default_regex", false),
+    }
 }
 
 #[cfg(test)]

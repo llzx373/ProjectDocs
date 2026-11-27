@@ -726,6 +726,25 @@ fn p4_recent_and_tree_settings_are_editable_and_live() {
 }
 
 #[test]
+fn search_defaults_are_editable_and_live() {
+    let mut page = fresh_page();
+    focus_item(&mut page, "search.default_case_sensitive");
+    assert_eq!(page.selected_item().unwrap().value, "关");
+    let edit = edit_of(page.apply(Action::Adjust(1), 10));
+    assert_eq!(edit.value, Value::Bool(true));
+    assert_eq!(edit.apply, Apply::Live);
+    assert!(page.commit_edit(&edit));
+    assert_eq!(page.selected_item().unwrap().value, "开");
+
+    let mut page = fresh_page();
+    focus_item(&mut page, "search.default_regex");
+    let edit = edit_of(page.apply(Action::Adjust(1), 10));
+    assert_eq!(edit.value, Value::Bool(true));
+    assert!(page.commit_edit(&edit));
+    assert_eq!(page.selected_item().unwrap().value, "开");
+}
+
+#[test]
 fn env_sourced_items_refuse_edits_and_explain_why() {
     let env = Env::from_pairs(&[("PDC_THEME", "monokai")]);
     let live = Live {
@@ -800,7 +819,7 @@ fn only_schema_backed_items_are_editable() {
     assert!(builtin.blocked_reason().unwrap().contains("内置"));
     let planned = page.items().iter().find(|i| i.key == "minimap").unwrap();
     assert!(planned.blocked_reason().unwrap().contains("未接线"));
-    // 二十三个已接线的键都可改（默认来源）。
+    // 二十六个已接线的键都可改（默认来源）。
     for key in [
         "theme",
         "wrap",
@@ -834,6 +853,10 @@ fn only_schema_backed_items_are_editable() {
         // **P4**：最近文件条数 / 切回窗口刷新文件树（立即生效）。
         "recent.max",
         "tree.refresh_on_activate",
+        // **P4**：新搜索默认值（立即生效）。
+        "search.default_case_sensitive",
+        "search.default_whole_word",
+        "search.default_regex",
     ] {
         let item = page.items().iter().find(|i| i.key == key).unwrap();
         assert!(item.editable(), "{key} 应该可改（来源 {:?}）", item.source);

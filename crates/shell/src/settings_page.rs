@@ -329,6 +329,9 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
         pref_int(file, "recent.max", crate::recent::MAX_ENTRIES as i32);
     let (tree_refresh_on_activate, tree_refresh_on_activate_source) =
         pref_bool(file, "tree.refresh_on_activate", true);
+    let (search_case, search_case_source) = pref_bool(file, "search.default_case_sensitive", false);
+    let (search_whole, search_whole_source) = pref_bool(file, "search.default_whole_word", false);
+    let (search_regex, search_regex_source) = pref_bool(file, "search.default_regex", false);
 
     // ── 1. 外观 ──────────────────────────────────────────────────────────
     // 主题：环境变量给的**启动值**与屏幕上的**当前值**可能是两个（`F6` 改过）。
@@ -685,26 +688,35 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
     );
 
     // ── 5. 搜索 ──────────────────────────────────────────────────────────
-    b.builtin(
+    b.add_raw(
         "search.default_case_sensitive",
         Category::Search,
-        "关",
+        if search_case { "开" } else { "关" },
+        if search_case { "true" } else { "false" },
+        search_case_source,
         "false",
-        "新搜索的大小写敏感默认；搜索条里 Alt+C 可切",
+        "新搜索的大小写敏感默认；搜索条里 Alt+C 仍可逐次覆盖",
+        false,
     );
-    b.builtin(
+    b.add_raw(
         "search.default_whole_word",
         Category::Search,
-        "关",
+        if search_whole { "开" } else { "关" },
+        if search_whole { "true" } else { "false" },
+        search_whole_source,
         "false",
-        "新搜索的全词匹配默认；Alt+W 可切",
+        "新搜索的全词匹配默认；Alt+W 仍可逐次覆盖",
+        false,
     );
-    b.builtin(
+    b.add_raw(
         "search.default_regex",
         Category::Search,
-        "关",
+        if search_regex { "开" } else { "关" },
+        if search_regex { "true" } else { "false" },
+        search_regex_source,
         "false",
-        "新搜索的正则默认；Alt+E 可切",
+        "新搜索的正则默认；Alt+E 仍可逐次覆盖",
+        false,
     );
     b.builtin(
         "search.max_hits",
@@ -1551,6 +1563,12 @@ pub fn display_value(key: &str, value: &crate::settings_schema::Value) -> String
         ("recent.max", Value::Int(n)) => format!("{n} 条"),
         ("tree.refresh_on_activate", Value::Bool(true)) => "开".to_string(),
         ("tree.refresh_on_activate", Value::Bool(false)) => "关".to_string(),
+        ("search.default_case_sensitive", Value::Bool(true)) => "开".to_string(),
+        ("search.default_case_sensitive", Value::Bool(false)) => "关".to_string(),
+        ("search.default_whole_word", Value::Bool(true)) => "开".to_string(),
+        ("search.default_whole_word", Value::Bool(false)) => "关".to_string(),
+        ("search.default_regex", Value::Bool(true)) => "开".to_string(),
+        ("search.default_regex", Value::Bool(false)) => "关".to_string(),
         (_, other) => other.render(),
     }
 }

@@ -3156,6 +3156,22 @@ fn apply_setting_live(
         // **P4**：最近文件条数 / 切回窗口刷新文件树。
         ("recent.max", Value::Int(n)) => crate::recent::set_max_entries(*n as usize),
         ("tree.refresh_on_activate", Value::Bool(on)) => set_tree_refresh_on_activate(*on),
+        // **P4**：新搜索默认值 —— 只翻被改的那一项。
+        ("search.default_case_sensitive", Value::Bool(on)) => {
+            let mut d = crate::search_panel::defaults();
+            d.case_sensitive = *on;
+            crate::search_panel::set_defaults(d);
+        }
+        ("search.default_whole_word", Value::Bool(on)) => {
+            let mut d = crate::search_panel::defaults();
+            d.whole_word = *on;
+            crate::search_panel::set_defaults(d);
+        }
+        ("search.default_regex", Value::Bool(on)) => {
+            let mut d = crate::search_panel::defaults();
+            d.regex = *on;
+            crate::search_panel::set_defaults(d);
+        }
         _ => {}
     }
 }
@@ -6881,6 +6897,8 @@ pub fn run_window(
     // **P4**：最近文件条数 / 切回窗口刷新文件树。
     crate::recent::set_max_entries(prefs.recent_max);
     set_tree_refresh_on_activate(prefs.tree_refresh_on_activate);
+    // **P4**：新搜索默认值。
+    crate::search_panel::set_defaults(prefs.search_defaults);
     let run = WindowRun {
         hwnd,
         documents: crate::documents::Documents::single(buffer),
@@ -16488,6 +16506,8 @@ struct RuntimePrefs {
     /// **P4**：最近文件条数 / 切回窗口刷新文件树。
     recent_max: usize,
     tree_refresh_on_activate: bool,
+    /// **P4**：新搜索默认值。
+    search_defaults: projectdocs_core::search::SearchOptions,
 }
 
 impl Default for RuntimePrefs {
@@ -16515,6 +16535,7 @@ impl Default for RuntimePrefs {
             autosave_ms: 1000,
             recent_max: crate::recent::MAX_ENTRIES,
             tree_refresh_on_activate: true,
+            search_defaults: projectdocs_core::search::SearchOptions::default(),
         }
     }
 }
@@ -16599,6 +16620,7 @@ fn startup_prefs() -> RuntimePrefs {
             "tree.refresh_on_activate",
             true,
         ),
+        search_defaults: crate::search_panel::defaults_from_settings(&settings),
     }
 }
 
@@ -21280,6 +21302,43 @@ mod tests {
     }
 
     #[test]
+    fn settings_edit_search_defaults_apply_to_the_next_search() {
+        let gate = with_cell_test();
+        struct Guard(projectdocs_core::search::SearchOptions);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                crate::search_panel::set_defaults(self.0);
+            }
+        }
+        let _guard = Guard(crate::search_panel::defaults());
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "settings-edit-search-defaults",
+            ".txt",
+            b"aa\nbb\n",
+        );
+        let mut run = run_with_one_document(&file);
+        let dir = projectdocs_testutil::TempDir::new(
+            "shell/app",
+            "settings-edit-search-defaults",
+        );
+        let path = dir.path().join("settings.txt");
+        let hwnd = open_settings_at(&mut run, path.clone());
+        settings_query(&mut run, hwnd, "search.default_case_sensitive");
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Activate));
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Adjust(1)));
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("search.default_case_sensitive=true"));
+        // 新默认值只在**下一次**打开搜索条时生效。
+        open_search(hwnd_null(), &mut run, false);
+        let options = run.search.as_ref().unwrap().panel.options();
+        assert!(options.case_sensitive, "新搜索必须带上设置的默认值");
+        assert!(!options.regex, "没改的那一项保持默认");
+        drop(gate);
+    }
+
+    #[test]
     fn settings_edit_wrap_persists_and_flips_the_active_document() {
         let gate = with_cell_test();
         let _wrap = WrapPrefGuard::new();
@@ -23970,6 +24029,10 @@ mod tests {
 
     #[test]
     fn the_outline_key_is_shadowed_by_the_close_prompt_only() {
+        // `key_ops` 会读 `tab_drag_active()`（进程级 AppState）：不拿锁的话，
+        // 并行的拖标签测试正好把 `tab_drag` 设成 `Some` 的那一瞬间会被这里看见 ——
+        // 拖标签期间键盘只认 `Esc`，于是 `Ctrl+Shift+O` 返回空，断言随机变红。
+        let _gate = with_cell_test();
         // 批次 4.1：`Ctrl+Shift+O` 的**拦截关系**。
         //
         // | 哪一层 | `Ctrl+Shift+O` | 为什么 |
@@ -24456,6 +24519,8 @@ fn open_search(hwnd: HWND, run: &mut WindowRun, replace: bool) {
                 st.panel.upgrade_to_replace();
             }
         }
+        // **P4**：新搜索默认值 —— 只影响**之后打开**的搜索条。
+        st.panel.set_defaults(crate::search_panel::defaults());
         run.search = Some(st);
     }
     note_search(run, true);
