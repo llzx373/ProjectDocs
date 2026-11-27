@@ -230,6 +230,9 @@ fn apply_labels_are_stable() {
             "save_encoding_target" | "save_eol_target" => {
                 assert_eq!(spec.apply, Apply::NextOpen, "{}", spec.key)
             }
+            "backup_on_exit" | "backup_keep_days" => {
+                assert_eq!(spec.apply, Apply::Live, "{}", spec.key)
+            }
             other => panic!("schema 里多了一个没有应用时机的键：{other}"),
         }
     }

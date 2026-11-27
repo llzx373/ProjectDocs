@@ -314,6 +314,12 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
     let (save_encoding, save_encoding_source) =
         pref_enum(file, "save_encoding_target", "auto");
     let (save_eol, save_eol_source) = pref_enum(file, "save_eol_target", "auto");
+    let (backup_on_exit, backup_on_exit_source) = pref_bool(file, "backup_on_exit", true);
+    let (backup_keep_days, backup_keep_days_source) = pref_int(
+        file,
+        "backup_keep_days",
+        crate::recovery::STALE_DAYS as i32,
+    );
 
     // ── 1. 外观 ──────────────────────────────────────────────────────────
     // 主题：环境变量给的**启动值**与屏幕上的**当前值**可能是两个（`F6` 改过）。
@@ -598,12 +604,25 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
         "off",
         "自动保存（off / 延迟 / 失焦）；当前只能按 Ctrl+S",
     );
-    b.builtin(
+    b.add_raw(
+        "backup_on_exit",
+        Category::Saving,
+        if backup_on_exit { "开" } else { "关" },
+        if backup_on_exit { "true" } else { "false" },
+        backup_on_exit_source,
+        "true",
+        "退出时把未保存内容写进崩溃备份（下次启动提示恢复）；立即生效",
+        false,
+    );
+    b.add_raw(
         "backup_keep_days",
         Category::Saving,
-        format!("{} 天", crate::recovery::STALE_DAYS),
-        "30 天",
-        "崩溃备份的保留天数；更老的备份不再提示恢复",
+        format!("{backup_keep_days} 天"),
+        backup_keep_days.to_string(),
+        backup_keep_days_source,
+        "30",
+        "崩溃备份的保留天数；更老的备份不再提示恢复；立即生效",
+        false,
     );
     b.builtin(
         "atomic_replace",
@@ -1460,6 +1479,9 @@ pub fn display_value(key: &str, value: &crate::settings_schema::Value) -> String
         ("save_eol_target", Value::Enum("lf")) => "LF".to_string(),
         ("save_eol_target", Value::Enum("crlf")) => "CRLF".to_string(),
         ("save_eol_target", Value::Enum("cr")) => "CR".to_string(),
+        ("backup_on_exit", Value::Bool(true)) => "开".to_string(),
+        ("backup_on_exit", Value::Bool(false)) => "关".to_string(),
+        ("backup_keep_days", Value::Int(n)) => format!("{n} 天"),
         (_, other) => other.render(),
     }
 }

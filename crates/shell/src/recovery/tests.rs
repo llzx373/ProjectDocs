@@ -322,3 +322,15 @@ fn stamp_text_is_fixed_width_and_sorts_lexicographically() {
     };
     assert!(y2.day_number() > b.day_number());
 }
+
+#[test]
+fn the_retention_window_has_a_pure_predicate_and_a_clamped_setter() {
+    assert!(!super::is_stale(30, 30), "恰好 30 天不算老");
+    assert!(super::is_stale(31, 30), "超过保留天数才算老");
+    assert!(!super::is_stale(1, 1));
+    assert!(super::is_stale(2, 1));
+    // 设置值 0 / 1000 都夹到 1–365（页面只给 1–365，手改文件也不会失控）。
+    assert!(!super::is_stale(365, 1000), "超过 365 按 365 算");
+    assert!(super::is_stale(366, 1000));
+    assert!(!super::is_stale(1, 0), "下界夹到 1 天");
+}

@@ -3125,6 +3125,9 @@ fn apply_setting_live(
             crate::view::set_scrollbar_width(*n as i32);
             invalidate(hwnd, DirtyRegion::whole());
         }
+        // **P3**：备份两项 —— 下一次退出 / 下一次查备份就用新值。
+        ("backup_on_exit", Value::Bool(on)) => set_backup_on_exit(*on),
+        ("backup_keep_days", Value::Int(n)) => crate::recovery::set_stale_days(*n as u64),
         _ => {}
     }
 }
@@ -6842,6 +6845,9 @@ pub fn run_window(
     });
     // **P3**：新开 / 新建缓冲的默认保存格式。
     crate::save_format::set_defaults(prefs.save);
+    // **P3**：备份两项在首帧之前就位（之后的退出与提示都用它们）。
+    set_backup_on_exit(prefs.backup_on_exit);
+    crate::recovery::set_stale_days(prefs.backup_keep_days);
     let run = WindowRun {
         hwnd,
         documents: crate::documents::Documents::single(buffer),
@@ -14701,6 +14707,23 @@ fn quit_now(run: &mut WindowRun, backup: bool) {
     }
 }
 
+/// **P3**：退出时是否把未保存内容写进崩溃备份（设置 `backup_on_exit`）。
+///
+/// 进程级：`write_exit_backup_at` 在退出路径上被调用，拿不到 `WindowRun`；启动时
+/// 装一次，设置页改完立即更新。
+static BACKUP_ON_EXIT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+/// 当前是否写退出备份。
+fn backup_on_exit() -> bool {
+    BACKUP_ON_EXIT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// 装「退出时写备份」的开关。
+fn set_backup_on_exit(on: bool) {
+    BACKUP_ON_EXIT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// 把**当前文档内容**写进崩溃备份（失败不报错、不阻止退出）。
 ///
 /// 内容取自 `Document::read_range(0, len)`：这是退出路径上**唯一**一次全文读。
@@ -14722,6 +14745,10 @@ fn write_exit_backup_at(
 ) -> Option<std::path::PathBuf> {
     let buf = run.documents.buffers_mut().get_mut(index)?;
     let doc = buf.opened.doc.as_mut()?;
+    // **P3**：`backup_on_exit = false` 时不写（用户明确关掉了「退出时留备份」）。
+    if !backup_on_exit() {
+        return None;
+    }
     if !doc.is_dirty() {
         return None;
     }
@@ -16262,6 +16289,8 @@ struct RuntimePrefs {
     font_family: &'static str,
     /// **P3**：新缓冲的默认保存格式（`save_encoding_target` / `save_eol_target`）。
     save: crate::save_format::SaveFormat,
+    backup_on_exit: bool,
+    backup_keep_days: u64,
 }
 
 impl Default for RuntimePrefs {
@@ -16279,6 +16308,8 @@ impl Default for RuntimePrefs {
                 encoding: None,
                 eol: None,
             },
+            backup_on_exit: true,
+            backup_keep_days: crate::recovery::STALE_DAYS,
         }
     }
 }
@@ -16338,6 +16369,13 @@ fn startup_prefs() -> RuntimePrefs {
         ))
         .unwrap_or(view::FontMetrics::DEFAULT.family),
         save: crate::save_format::defaults_from_settings(&settings),
+        backup_on_exit: crate::settings_schema::bool_or(&settings, "backup_on_exit", true),
+        backup_keep_days: crate::settings_schema::int_or(
+            &settings,
+            "backup_keep_days",
+            crate::recovery::STALE_DAYS as i32,
+        )
+        .max(1) as u64,
     }
 }
 
@@ -20740,6 +20778,68 @@ mod tests {
             encoding: None,
             eol: None,
         });
+        drop(gate);
+    }
+
+    #[test]
+    fn settings_edit_backup_toggles_apply_immediately() {
+        let gate = with_cell_test();
+        /// 备份两项都是进程级开关：测试结束还原，避免污染并行的退出路径测试。
+        struct Guard {
+            on: bool,
+            days: u64,
+        }
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                set_backup_on_exit(self.on);
+                crate::recovery::set_stale_days(self.days);
+            }
+        }
+        let _guard = Guard {
+            on: backup_on_exit(),
+            days: crate::recovery::stale_days(),
+        };
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "settings-edit-backup",
+            ".txt",
+            b"aa\n",
+        );
+        let mut run = run_with_one_document(&file);
+        let dir = projectdocs_testutil::TempDir::new("shell/app", "settings-edit-backup");
+        let path = dir.path().join("settings.txt");
+        let hwnd = open_settings_at(&mut run, path.clone());
+
+        // ① 关掉「退出时备份」：立即生效，且退出路径真的不写。
+        settings_query(&mut run, hwnd, "backup_on_exit");
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Activate));
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Adjust(1)));
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("backup_on_exit=false"));
+        assert!(!backup_on_exit(), "关掉之后退出路径必须看得到");
+        make_dirty(&mut run, 0);
+        let backup_dir = dir.path().join("backups");
+        std::fs::create_dir_all(&backup_dir).unwrap();
+        assert!(
+            write_exit_backup_at(&mut run, 0, Some(&backup_dir)).is_none(),
+            "关掉之后不能写退出备份"
+        );
+
+        // ② 保留天数：30 → 31（默认 30，`→` 加一）。
+        //    先把查询清掉：焦点从列表退回搜索框，退格删掉 `backup_on_exit`。
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Focus(-1)));
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Focus(-1)));
+        for _ in 0.."backup_on_exit".len() {
+            run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Backspace));
+        }
+        settings_query(&mut run, hwnd, "backup_keep_days");
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Activate));
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Adjust(1)));
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("backup_keep_days=31"));
+        assert_eq!(crate::recovery::stale_days(), 31, "立即生效");
         drop(gate);
     }
 

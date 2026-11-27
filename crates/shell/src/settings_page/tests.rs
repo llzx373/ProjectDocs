@@ -640,6 +640,27 @@ fn save_targets_cycle_through_the_documented_names() {
 }
 
 #[test]
+fn backup_settings_are_editable_and_live() {
+    let mut page = fresh_page();
+    focus_item(&mut page, "backup_on_exit");
+    assert_eq!(page.selected_item().unwrap().value, "开");
+    let edit = edit_of(page.apply(Action::Adjust(1), 10));
+    assert_eq!(edit.value, Value::Bool(false));
+    assert_eq!(edit.apply, Apply::Live);
+    assert!(page.commit_edit(&edit));
+    assert_eq!(page.selected_item().unwrap().value, "关");
+
+    let mut page = fresh_page();
+    focus_item(&mut page, "backup_keep_days");
+    assert_eq!(page.selected_item().unwrap().value, "30 天");
+    let edit = edit_of(page.apply(Action::Adjust(1), 10));
+    assert_eq!(edit.value, Value::Int(31));
+    assert_eq!(edit.apply, Apply::Live);
+    assert!(page.commit_edit(&edit));
+    assert_eq!(page.selected_item().unwrap().value, "31 天");
+}
+
+#[test]
 fn env_sourced_items_refuse_edits_and_explain_why() {
     let env = Env::from_pairs(&[("PDC_THEME", "monokai")]);
     let live = Live {
@@ -714,7 +735,7 @@ fn only_schema_backed_items_are_editable() {
     assert!(builtin.blocked_reason().unwrap().contains("内置"));
     let planned = page.items().iter().find(|i| i.key == "minimap").unwrap();
     assert!(planned.blocked_reason().unwrap().contains("未接线"));
-    // 十五个已接线的键都可改（默认来源）。
+    // 十七个已接线的键都可改（默认来源）。
     for key in [
         "theme",
         "wrap",
@@ -736,6 +757,9 @@ fn only_schema_backed_items_are_editable() {
         // **P3**：新缓冲默认保存格式（下次打开）。
         "save_encoding_target",
         "save_eol_target",
+        // **P3**：备份两项（立即生效）。
+        "backup_on_exit",
+        "backup_keep_days",
     ] {
         let item = page.items().iter().find(|i| i.key == key).unwrap();
         assert!(item.editable(), "{key} 应该可改（来源 {:?}）", item.source);

@@ -60,12 +60,36 @@
 //! 磁盘上等用户处置）—— 一条「三个月前的备份」的提示只会训练用户无脑点掉它。
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// 备份文件的扩展名（`report.txt.<hash>.<时间>.<pid>.pdcbak`）。
 pub const BACKUP_EXT: &str = "pdcbak";
 
 /// 超过这么多天的备份**不再提示**（文件仍留在磁盘上）。
 pub const STALE_DAYS: u64 = 30;
+
+/// 设置项 `backup_keep_days` 的当前值（启动时装一次；改设置立即生效）。
+///
+/// # 为什么是进程级而不是参数
+///
+/// [`find_for`] 在**首帧提交之后**被调用一次（提示「发现可恢复的备份」），它拿不到
+/// `WindowRun`；而每查一次读一遍 `settings.txt` 会把一次目录列举变成 IO ×2。
+static STALE_DAYS_SETTING: AtomicU64 = AtomicU64::new(STALE_DAYS);
+
+/// 当前保留天数（夹在 1–365）。
+pub fn stale_days() -> u64 {
+    STALE_DAYS_SETTING.load(Ordering::Relaxed).clamp(1, 365)
+}
+
+/// 装当前保留天数。
+pub fn set_stale_days(days: u64) {
+    STALE_DAYS_SETTING.store(days.clamp(1, 365), Ordering::Relaxed);
+}
+
+/// 一个备份「太老、不再提示」的纯判据（`age_days > days`）。
+pub fn is_stale(age_days: i64, days: u64) -> bool {
+    age_days > days.clamp(1, 365) as i64
+}
 
 /// 原文件名最多占多少个字符（文件名总长要受 260 字符的经典上限约束）。
 const MAX_STEM_CHARS: usize = 60;
@@ -483,7 +507,7 @@ pub fn find_in(dir: &Path, origin: &Path) -> Option<Backup> {
             second: b.stamp[13..15].parse().unwrap_or(0),
         };
         let age = today - stamp.day_number();
-        if age > STALE_DAYS as i64 {
+        if is_stale(age, stale_days()) {
             continue;
         }
         let Ok(meta) = e.metadata() else {
