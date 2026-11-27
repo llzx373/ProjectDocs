@@ -679,6 +679,28 @@ fn paste_normalizes_lf_and_crlf_to_the_document_eol() {
 }
 
 #[test]
+fn alt_up_down_moves_the_current_line() {
+    // **D11**：整行交换；最后一行没有 EOL 时不能多出空行。
+    let mut f = Fixture::new("move-line-up", b"aa\nbb\ncc\n");
+    let mut ed = editor_at(false, 4);
+    ed.move_line(&mut f.doc, true);
+    assert_eq!(f.text(), "bb\naa\ncc\n");
+    assert_eq!(ed.offset(), 1, "光标跟着行走");
+
+    let mut f = Fixture::new("move-line-down", b"aa\nbb\ncc\n");
+    let mut ed = editor_at(false, 4);
+    ed.move_line(&mut f.doc, false);
+    assert_eq!(f.text(), "aa\ncc\nbb\n");
+    assert_eq!(ed.offset(), 7, "光标跟着行走");
+
+    let mut f = Fixture::new("move-line-eof", b"aa\nbb");
+    let mut ed = editor_at(false, 4);
+    ed.move_line(&mut f.doc, true);
+    assert_eq!(f.text(), "bb\naa", "文件尾仍然没有 EOL");
+    assert_eq!(ed.offset(), 1);
+}
+
+#[test]
 fn ctrl_backspace_and_delete_remove_one_word() {
     // **D07**：Ctrl+Backspace 删左边一个词，Ctrl+Delete 删右边一个词。
     let mut f = Fixture::new("word-delete", b"foo bar baz\n");

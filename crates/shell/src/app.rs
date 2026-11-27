@@ -8533,6 +8533,9 @@ pub enum EditKey {
     /// （按语言判定 + `PDC_USE_SPACES` 覆盖）。让按键路径带上「插几个空格」会把
     /// 「这个文件怎么缩进」这个判断第二次写进热路径，两处迟早不一致。
     Indent,
+    /// **D11**：`Alt+↑` / `Alt+↓` 移动当前行。
+    MoveLineUp,
+    MoveLineDown,
     /// **0.2**：`Shift+Tab` —— 剪掉光标所在行行首的一级缩进。
     ///
     /// 与 [`EditKey::Indent`] 分成两个变体而不是带一个 `reverse: bool`：
@@ -9208,6 +9211,15 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
     // 与 VS Code 的 `Alt+Z` 一致（那是「切换自动换行」最通用的键位）。
     // 它排在 `Ctrl` 组之前，所以不会与 `Ctrl+Z`（撤销）撞车；`Shift` 不在
     // 这个组合里（带 Shift 的版本留给将来的「切换并记住偏好」之类）。
+    // **D11**：`Alt+↑/↓` 移动当前行。
+    if alt && !ctrl && !shift {
+        if vk == K::VK_UP.0 {
+            return vec![ScrollOp::Edit(EditKey::MoveLineUp)];
+        }
+        if vk == K::VK_DOWN.0 {
+            return vec![ScrollOp::Edit(EditKey::MoveLineDown)];
+        }
+    }
     if alt && !ctrl && !shift && vk == K::VK_Z.0 {
         return vec![ScrollOp::ToggleWrap];
     }
@@ -10157,6 +10169,8 @@ fn apply_edit(hwnd: HWND, run: &mut WindowRun, key: EditKey) {
         // 行号查不出来（索引缺失）时**什么都不做**而不是猜：猜错就是把缩进删进了正文。
         EditKey::Indent => ed.editor.indent(doc, ed.indent),
         EditKey::Outdent => ed.editor.outdent(doc, ed.indent),
+        EditKey::MoveLineUp => ed.editor.move_line(doc, true),
+        EditKey::MoveLineDown => ed.editor.move_line(doc, false),
         EditKey::AddCursorUp => {
             ed.editor.add_cursor_vertical(doc, false, &page);
             crate::editor::EditOutcome::Unchanged

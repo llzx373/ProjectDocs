@@ -116,6 +116,19 @@ pub fn normalize_paste(bytes: &[u8], eol: &[u8]) -> Vec<u8> {
     out
 }
 
+/// **D11**：拆掉行尾（本文档 EOL 优先，其次兼容 CRLF/LF/CR）。
+fn split_line_eol<'a>(b: &'a [u8], eol: &[u8]) -> (&'a [u8], bool) {
+    if b.len() >= eol.len() && &b[b.len() - eol.len()..] == eol {
+        (&b[..b.len() - eol.len()], true)
+    } else if b.ends_with(b"\r\n") {
+        (&b[..b.len() - 2], true)
+    } else if b.ends_with(b"\n") || b.ends_with(b"\r") {
+        (&b[..b.len() - 1], true)
+    } else {
+        (b, false)
+    }
+}
+
 /// 编辑器：光标 + 数据源的组合。
 ///
 /// 它**不持有** `Document` —— 数据源由调用方按需借出（`&mut dyn TextSource`）。
@@ -600,6 +613,86 @@ impl Editor {
             inserted: 0,
             deleted,
         })
+    }
+
+    /// **D11**：`Alt+↑/↓` 把当前行与相邻行交换（整行含 EOL）。
+    ///
+    /// 只处理单光标。最后一行可能没有 EOL：交换时按「哪一行在文件尾」决定
+    /// 结果末尾是否带行尾，不能把 EOF 变成多一个空行。
+    pub fn move_line(&mut self, doc: &mut Document, up: bool) -> EditOutcome {
+        if self.readonly {
+            return EditOutcome::Rejected {
+                reason: "只读文档：不能移动行（去掉 --readonly 重新打开）",
+            };
+        }
+        if !self.extras.is_empty() {
+            return EditOutcome::Unchanged;
+        }
+        self.normalize_cursors();
+        let mut src = DocSource::new(doc);
+        let Some(line) = src.line_of(self.caret.head) else {
+            return EditOutcome::Unchanged;
+        };
+        let Some(cur_start) = src.line_start(line) else {
+            return EditOutcome::Unchanged;
+        };
+        let cur_end = src.line_start(line + 1).unwrap_or_else(|| src.len());
+        let target_line = if up {
+            line.checked_sub(1)
+        } else {
+            Some(line + 1)
+        };
+        let Some(target_line) = target_line else {
+            return EditOutcome::Unchanged;
+        };
+        let Some(target_start) = src.line_start(target_line) else {
+            return EditOutcome::Unchanged;
+        };
+        let target_end = src
+            .line_start(target_line + 1)
+            .unwrap_or_else(|| src.len());
+        let (range_start, range_end) = if up {
+            (target_start, cur_end)
+        } else {
+            (cur_start, target_end)
+        };
+        let cur = read_span(&mut src, cur_start, cur_end);
+        let other = read_span(&mut src, target_start, target_end);
+        let eol = self.eol;
+        let (cur_text, cur_had_eol) = split_line_eol(&cur, eol);
+        let (other_text, other_had_eol) = split_line_eol(&other, eol);
+        let mut new = Vec::with_capacity(range_end.saturating_sub(range_start) as usize + eol.len());
+        let rel = (self.caret.head - cur_start).min(cur_text.len() as u64);
+        let new_caret;
+        if up {
+            new.extend_from_slice(cur_text);
+            new.extend_from_slice(eol);
+            new.extend_from_slice(other_text);
+            if cur_had_eol {
+                new.extend_from_slice(eol);
+            }
+            new_caret = range_start + rel;
+        } else {
+            new.extend_from_slice(other_text);
+            new.extend_from_slice(eol);
+            new.extend_from_slice(cur_text);
+            if other_had_eol {
+                new.extend_from_slice(eol);
+            }
+            new_caret = range_start + other_text.len() as u64 + eol.len() as u64 + rel;
+        }
+        let doc = src.document_mut();
+        doc.break_undo_batch();
+        if let Err(err) = doc.replace(range_start, range_end, &new) {
+            return reject(&err);
+        }
+        doc.end_edit();
+        self.caret = Caret::at(new_caret);
+        EditOutcome::Replaced {
+            start: range_start,
+            inserted: new.len() as u64,
+            deleted: range_end - range_start,
+        }
     }
 
     /// 光标所在行（`None` = 查不出，调用方按「不用滚」处理）。

@@ -6,6 +6,18 @@
 
 ## [未发布]
 
+> ### 新增（Alt+↑/↓ 移动当前行）
+>
+> `Alt+↑/↓` 原来落到普通方向键，只是移动光标。
+>
+> **改动**：新增 `EditKey::MoveLineUp/Down` 与 `Editor::move_line`：与相邻行
+> 整行交换（含 EOL），光标跟着行走；最后一行没有 EOL 时保持 EOF 无空行。
+> 多光标时暂不处理（返回 Unchanged）。
+>
+> **验证**：新增 `alt_up_down_moves_the_current_line`（`aa\nbb\ncc` 上移/下移、
+> `aa\nbb`（无尾 EOL）上移后仍是 `bb\naa`）；`cargo test -p
+> projectdocs-shell` **962 passed / 0 failed**。
+
 > ### 新增（无选区 Ctrl+C/Ctrl+X 复制/剪切整行）
 >
 > `Ctrl+C` / `Ctrl+X` 只在有选区时工作；没有选区时 `copy_selection_to_clipboard`
