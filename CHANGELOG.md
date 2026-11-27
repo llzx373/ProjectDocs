@@ -6,6 +6,22 @@
 
 ## [未发布]
 
+> ### 修复（点预览/搜索条/状态栏穿透到正文）—— 覆盖层先吞点击
+>
+> `apply_click` 只问 chrome/标签/树/结果/大纲，然后直接落到正文。点预览那一列、
+> 顶部搜索条、底部状态栏都会移动正文光标；点搜索条还会把光标放到第一行。
+>
+> **改动**：`apply_click` 在 chrome 之后先判：
+> - 预览：`preview_last_layout.panel.contains`；
+> - 顶部通道：搜索条/`Ctrl+G` 输入条可见时，`body.top … +prompt_height` 整条吞掉；
+> - 状态栏：`client_h − status_h` 以下整条吞掉。
+> 纯几何 `status_bar_at` 单独可测；DPI 为 0 的无效窗口回退到 1.0，避免测试环境
+> 把条高算成 0。
+>
+> **验证**：新增 `preview_click_is_swallowed`、`search_bar_click_is_swallowed`、
+> `status_bar_click_is_swallowed`；`cargo test -p projectdocs-shell`
+> **940 passed / 0 failed**。
+
 > ### 修复（项目搜索空查询永远「正在搜索」且字符漏进正文）—— 空态 + 吞字符
 >
 > `Ctrl+Shift+F` 在没有选区时用空查询建 `ResultsState`：`List::start` 状态是

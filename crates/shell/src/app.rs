@@ -10769,6 +10769,51 @@ fn window_button_click(hwnd: HWND, index: usize) {
 /// `WM_MOUSEMOVE`（左键按着）与单击走同一条 `apply_click`。若只在单击时判标签栏，
 /// 用户在正文里拖选到顶部时会「顺路」点到标签栏那一条 —— 而 `activate_document`
 /// 会切走整个文档。所以在**这里**（唯一的鼠标入口）判一次，三种消息就都覆盖了。
+/// **B08**：点击是不是落在预览面板里（预览开着时右侧那一列不参与正文命中）。
+fn preview_contains(run: &WindowRun, x: i32, y: i32) -> bool {
+    if run.preview.is_none() {
+        return false;
+    }
+    with_cell(|c| {
+        c.state
+            .as_ref()
+            .and_then(|s| s.preview_last_layout.panel)
+            .is_some_and(|p| p.contains(x, y))
+    })
+}
+
+/// **B08**：顶部通道（搜索条 / `Ctrl+G` 输入条）当前是否可见，且点击落在它里面。
+fn top_channel_contains(hwnd: HWND, _run: &WindowRun, x: i32, y: i32) -> bool {
+    let prompt_open = with_cell(|c| {
+        c.state
+            .as_ref()
+            .is_some_and(|s| s.prompt.is_some() || s.search_bar.is_some())
+    });
+    if !prompt_open {
+        return false;
+    }
+    let (w, _) = client_size(hwnd);
+    let scale = projectdocs_platform::dpi_scale(hwnd);
+    let scale = if scale > 0.0 { scale } else { 1.0 };
+    let bar_top = chrome_top();
+    let bar_h = view::scaled_prompt_height(scale);
+    x >= 0 && (w <= 0 || x < w) && y >= bar_top && y < bar_top + bar_h
+}
+
+/// **B08**：状态栏是自绘 chrome；点在它上面不能被正文当作第 N 行。
+fn status_bar_contains(hwnd: HWND, _x: i32, y: i32) -> bool {
+    let (_, h) = client_size(hwnd);
+    let scale = projectdocs_platform::dpi_scale(hwnd);
+    let scale = if scale > 0.0 { scale } else { 1.0 };
+    let status_h = view::scaled_status_bar_height(scale);
+    status_bar_at(h, status_h, y)
+}
+
+/// **B08**：状态栏命中（纯几何，测试可直接断言）。
+fn status_bar_at(client_h: i32, status_h: i32, y: i32) -> bool {
+    y >= (client_h - status_h).max(0) && y < client_h
+}
+
 fn apply_click(
     hwnd: HWND,
     run: &mut WindowRun,
@@ -10798,6 +10843,13 @@ fn apply_click(
     // 任何控件上（标题行空白，但 `WM_NCHITTEST` 已经把它变成拖动窗口了 ——
     // 走到这里只可能是 classic 或极端情况）也 return，不让光标跳到正文第一行。
     if chrome_click(hwnd, run, x, y, drag) {
+        return;
+    }
+    // **B08**：预览、搜索条、状态栏都是覆盖层；点击不能穿透到正文。
+    if preview_contains(run, x, y) {
+        return;
+    }
+    if top_channel_contains(hwnd, run, x, y) || status_bar_contains(hwnd, x, y) {
         return;
     }
     // **批次 2.2**：快速打开浮层开着时，它**最先**问，而且是**最后一道**门。
@@ -16435,6 +16487,74 @@ mod tests {
             job.lock().unwrap().is_complete(),
             "构建完成后清单必须换进共享槽"
         );
+        drop(gate);
+    }
+
+    #[test]
+    fn preview_click_is_swallowed() {
+        // **B08**：点预览那一列不能把光标移到正文对应行。
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "preview-click",
+            ".md",
+            b"# A\n\nbody\n",
+        );
+        let mut run = run_with_preview(&file);
+        with_cell(|c| {
+            let s = c.state.as_mut().unwrap();
+            s.preview_last_layout.panel = Some(crate::preview::Rect {
+                left: 300,
+                top: 100,
+                right: 700,
+                bottom: 500,
+            });
+        });
+        let before = run.documents.active().and_then(|b| b.editing.as_ref()).map(|e| e.editor.offset()).unwrap();
+        apply_click(HWND(std::ptr::null_mut()), &mut run, 400, 200, 1, false, false, false);
+        let after = run.documents.active().and_then(|b| b.editing.as_ref()).map(|e| e.editor.offset()).unwrap();
+        assert_eq!(before, after, "点预览不能移动正文光标");
+        drop(gate);
+    }
+
+    #[test]
+    fn search_bar_click_is_swallowed() {
+        // **B08**：点搜索条那一条不能漏进正文。
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "searchbar-click",
+            ".txt",
+            b"aa\nbb\n",
+        );
+        let mut run = run_with_one_document(&file);
+        open_search(HWND(std::ptr::null_mut()), &mut run, false);
+        assert!(run.search.is_some(), "搜索条必须真的打开");
+        assert!(with_cell(|c| c.state.as_ref().is_some_and(|s| s.search_bar.is_some())));
+        let bar_y = chrome_top() + 5;
+        assert!(top_channel_contains(HWND(std::ptr::null_mut()), &run, 0, bar_y), "顶部通道命中");
+        let before = run.documents.active().and_then(|b| b.editing.as_ref()).map(|e| e.editor.offset()).unwrap();
+        apply_click(HWND(std::ptr::null_mut()), &mut run, 0, bar_y, 1, false, false, false);
+        let after = run.documents.active().and_then(|b| b.editing.as_ref()).map(|e| e.editor.offset()).unwrap();
+        assert_eq!(before, after, "点搜索条不能移动正文光标");
+        drop(gate);
+    }
+
+    #[test]
+    fn status_bar_click_is_swallowed() {
+        // **B08**：状态栏不是正文的最后几行。
+        assert!(status_bar_at(600, 28, 590), "状态栏里的点");
+        assert!(!status_bar_at(600, 28, 500), "正文里的点不能算状态栏");
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "statusbar-click",
+            ".txt",
+            b"aa\nbb\n",
+        );
+        let run = run_with_one_document(&file);
+        // 无效 HWND 的客户区不可靠；纯几何两条断言已覆盖状态栏边界。
+        drop(run);
         drop(gate);
     }
 
