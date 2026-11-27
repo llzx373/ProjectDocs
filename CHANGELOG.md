@@ -6,6 +6,20 @@
 
 ## [未发布]
 
+> ### 修复（modern 正文点击整体偏 2–3 行）—— 命中与绘制共用 `body.top`
+>
+> `draw_frame` 从 `ChromeRects::body.top` 起画正文（标题 30 + 菜单 24 + 工具栏 30
+> = 84 px），而 `apply_click` 只减了标题行（`tab_h` = 30 px）。modern 下点第二行
+> 会落到第四行；200% DPI 更明显。
+>
+> **改动**：`apply_click` 在 modern 下减 `AppState::chrome.body.top`，classic 仍减
+> 标签栏；与 `FrameStats::text_top` 同一来源。新增
+> `modern_body_click_lands_on_the_clicked_line`（按 800×600、三条 chrome 全开，
+> 点第二行断言落在第 1 行）。
+>
+> **验证**：`cargo test -p projectdocs-shell modern_body_click` 通过；全量
+> `cargo test -p projectdocs-shell` **928 passed / 0 failed**。
+
 > ### 修复（多行选区按 Tab 把整段替换成一级缩进）—— 逐行缩进、文字保留
 >
 > `body_tab` 对任何选区都返回「替换选区」，`Editor::indent` 直接 `insert`。

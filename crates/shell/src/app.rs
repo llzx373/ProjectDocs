@@ -10847,7 +10847,21 @@ fn apply_click(
         .bar
         .map(|b| (b.bottom - b.top).max(0))
         .unwrap_or(0);
-    let ly = y - view::scaled_text_top_pad(scale) - tab_h;
+    // **B01**：modern 的正文起点是 `body.top`（标题行 + 菜单栏 + 工具栏），
+    // 而 `tab_h` 只是标题行；只减 tab_h 会让点击整体上移 54 逻辑像素（2–3 行）。
+    // classic 没有 chrome，仍按标签栏算 —— 与 `draw_frame` 的 `text_top` 同源。
+    let chrome_top = with_cell(|c| {
+        c.state
+            .as_ref()
+            .map(|s| s.chrome.body.top.max(0))
+            .unwrap_or(0)
+    });
+    let body_top = if run.chrome == crate::chrome_mode::ChromeMode::Modern {
+        chrome_top
+    } else {
+        tab_h
+    };
+    let ly = y - view::scaled_text_top_pad(scale) - body_top;
 
     let granularity = match clicks {
         2 => crate::caret::Granularity::Word,
@@ -16212,6 +16226,53 @@ mod tests {
         assert!(write_exit_backup_at(&mut run, 1, Some(&dir)).is_some());
         let n = std::fs::read_dir(&dir).unwrap().count();
         assert_eq!(n, 2, "两个脏缓冲必须各有一份备份");
+        drop(gate);
+    }
+
+    #[test]
+    fn modern_body_click_lands_on_the_clicked_line() {
+        // **B01**：modern 正文从 `chrome.body.top` 起画；点击必须减同一个值。
+        // 只减标题行（54 px 差值）会让点在第二行落到第四行。
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "modern-click",
+            ".txt",
+            b"aa\nbb\ncc\n",
+        );
+        let mut run = run_with_one_document(&file);
+        let hwnd = HWND(std::ptr::null_mut());
+        let (char_w, row_h, gutter_w) = metrics(hwnd);
+        let status_h = view::scaled_status_bar_height(1.0);
+        let rects = crate::chrome::layout(
+            800,
+            600,
+            1.0,
+            crate::chrome::ChromeRows::ALL,
+            false,
+            status_h,
+        );
+        run.chrome = crate::chrome_mode::ChromeMode::Modern;
+        with_cell(|c| {
+            let s = c.state.as_mut().unwrap();
+            s.chrome_mode = crate::chrome_mode::ChromeMode::Modern;
+            s.chrome = rects;
+        });
+        let y = rects.body.top + view::scaled_text_top_pad(1.0) + row_h + 2;
+        let x = gutter_w + view::scaled_text_left_pad(1.0) + char_w + 2;
+        apply_click(hwnd, &mut run, x, y, 1, false, false, false);
+        let offset = run
+            .documents
+            .active()
+            .and_then(|b| b.editing.as_ref())
+            .map(|e| e.editor.offset())
+            .unwrap();
+        let line = run
+            .documents
+            .active_mut()
+            .and_then(|b| b.doc_mut())
+            .and_then(|doc| doc.line_of_offset(offset));
+        assert_eq!(line, Some(1), "点第二行必须落在第二行（offset={offset}）");
         drop(gate);
     }
 
