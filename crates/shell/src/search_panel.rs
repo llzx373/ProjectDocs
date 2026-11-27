@@ -878,9 +878,27 @@ pub fn defaults() -> SearchOptions {
     *DEFAULTS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// 命中保留上限（设置项 `search.max_hits`；缺省 1,000,000，与
+/// `SearchJob::MAX_HITS` 同一口径）。
+///
+/// 只影响**保留**多少处命中：计数仍然准确，撞上限时 `truncated = true`。
+static MAX_HITS_SETTING: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(1_000_000);
+
+/// 当前命中保留上限（夹在 100–1,000,000）。
+pub fn max_hits() -> usize {
+    MAX_HITS_SETTING
+        .load(std::sync::atomic::Ordering::Relaxed)
+        .clamp(100, 1_000_000)
+}
+
+/// 装当前命中保留上限。
+pub fn set_max_hits(n: usize) {
+    MAX_HITS_SETTING.store(n.clamp(100, 1_000_000), std::sync::atomic::Ordering::Relaxed);
+}
+
 /// 从设置底稿算出新搜索默认值（纯函数）。
-pub fn defaults_from_settings(settings: &crate::settings::Settings) -> SearchOptions {
-    SearchOptions {
+pub fn defaults_from_settings(settings: &crate::settings::Settings) -> SearchOptions {    SearchOptions {
         case_sensitive: crate::settings_schema::bool_or(
             settings,
             "search.default_case_sensitive",

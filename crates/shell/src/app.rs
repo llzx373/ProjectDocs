@@ -3182,6 +3182,8 @@ fn apply_setting_live(
             crate::preview::set_panel_width(*n as i32);
             invalidate(hwnd, DirtyRegion::whole());
         }
+        // **P4**：命中保留上限。
+        ("search.max_hits", Value::Int(n)) => crate::search_panel::set_max_hits(*n as usize),
         // **P4**：预览跟随正文（单向同步）。
         ("preview.sync_scroll", Value::Bool(on)) => crate::preview::set_sync_scroll(*on),
         // **P4**：关闭格模式 —— 下一次画帧与下一次点击就用新模式。
@@ -6920,6 +6922,7 @@ pub fn run_window(
     crate::filetree::set_panel_width(prefs.sidebar_width);
     crate::preview::set_panel_width(prefs.preview_width);
     crate::preview::set_sync_scroll(prefs.preview_sync_scroll);
+    crate::search_panel::set_max_hits(prefs.search_max_hits);
     let run = WindowRun {
         hwnd,
         documents: crate::documents::Documents::single(buffer),
@@ -16534,6 +16537,7 @@ struct RuntimePrefs {
     sidebar_width: i32,
     preview_width: i32,
     preview_sync_scroll: bool,
+    search_max_hits: usize,
 }
 
 impl Default for RuntimePrefs {
@@ -16566,6 +16570,7 @@ impl Default for RuntimePrefs {
             sidebar_width: crate::filetree::PANEL_WIDTH,
             preview_width: crate::preview::PANEL_WIDTH,
             preview_sync_scroll: true,
+            search_max_hits: 1_000_000,
         }
     }
 }
@@ -16675,6 +16680,8 @@ fn startup_prefs() -> RuntimePrefs {
             crate::preview::MAX_PANEL_WIDTH,
         ),
         preview_sync_scroll: crate::settings_schema::bool_or(&settings, "preview.sync_scroll", true),
+        search_max_hits: crate::settings_schema::int_or(&settings, "search.max_hits", 1_000_000)
+            .clamp(100, 1_000_000) as usize,
     }
 }
 
@@ -21521,6 +21528,80 @@ mod tests {
     }
 
     #[test]
+    fn search_hit_limit_keeps_only_the_first_hits() {
+        let gate = with_cell_test();
+        struct Guard(usize);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                crate::search_panel::set_max_hits(self.0);
+            }
+        }
+        let _guard = Guard(crate::search_panel::max_hits());
+        let content = "MARK\n".repeat(300);
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "search-hit-limit",
+            ".txt",
+            content.as_bytes(),
+        );
+        let mut run = run_with_one_document(&file);
+        crate::search_panel::set_max_hits(100);
+        let mut st = SearchState::new(
+            false,
+            crate::search_panel::range::Snapshot {
+                selection: None,
+                doc_len: 0,
+            },
+        );
+        for ch in "MARK".chars() {
+            st.panel.push(ch);
+        }
+        run.search = Some(st);
+        restart_search(hwnd_null(), &mut run);
+        for _ in 0..2000 {
+            poll_search(hwnd_null(), &mut run);
+            if run.search.as_ref().is_some_and(|s| s.job.is_none()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let st = run.search.as_ref().unwrap();
+        assert_eq!(st.hits.len(), 100, "只保留前 100 处（上限来自设置）");
+        assert_eq!(st.hit_count, 300, "计数不受上限影响，仍然准确");
+        drop(gate);
+    }
+
+    #[test]
+    fn settings_edit_search_max_hits_applies_immediately() {
+        let gate = with_cell_test();
+        struct Guard(usize);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                crate::search_panel::set_max_hits(self.0);
+            }
+        }
+        let _guard = Guard(crate::search_panel::max_hits());
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "settings-edit-max-hits",
+            ".txt",
+            b"aa\n",
+        );
+        let mut run = run_with_one_document(&file);
+        let dir = projectdocs_testutil::TempDir::new("shell/app", "settings-edit-max-hits");
+        let path = dir.path().join("settings.txt");
+        let hwnd = open_settings_at(&mut run, path.clone());
+        settings_query(&mut run, hwnd, "search.max_hits");
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Activate));
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Adjust(-1)));
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("search.max_hits=999999"));
+        assert_eq!(crate::search_panel::max_hits(), 999_999, "下一次搜索就用新上限");
+        drop(gate);
+    }
+
+    #[test]
     fn settings_edit_wrap_persists_and_flips_the_active_document() {
         let gate = with_cell_test();
         let _wrap = WrapPrefGuard::new();
@@ -21837,7 +21918,11 @@ mod tests {
         let source = projectdocs_core::SearchSource::capture(
             run.documents.active_mut().unwrap().doc_mut().unwrap(),
         );
-        st.job = Some(projectdocs_core::SearchJob::spawn(source, pattern));
+        st.job = Some(projectdocs_core::SearchJob::spawn_with_max_hits(
+        source,
+        pattern,
+        crate::search_panel::max_hits(),
+    ));
         run.search = Some(st);
         for _ in 0..500 {
             if run
@@ -24885,7 +24970,11 @@ fn restart_search(hwnd: HWND, run: &mut WindowRun) {
         crate::search_panel::range::Choice::WholeDocument
         | crate::search_panel::range::Choice::Degraded(_) => projectdocs_core::SearchSource::capture(doc),
     };
-    st.job = Some(projectdocs_core::SearchJob::spawn(source, pattern));
+    st.job = Some(projectdocs_core::SearchJob::spawn_with_max_hits(
+        source,
+        pattern,
+        crate::search_panel::max_hits(),
+    ));
     refresh_search_status(hwnd, run);
 }
 

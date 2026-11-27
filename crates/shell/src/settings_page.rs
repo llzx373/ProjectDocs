@@ -333,6 +333,7 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
     let (preview_width, preview_width_source) = pref_int(file, "preview.width", crate::preview::PANEL_WIDTH);
     let (preview_sync_scroll, preview_sync_scroll_source) =
         pref_bool(file, "preview.sync_scroll", true);
+    let (search_max_hits, search_max_hits_source) = pref_int(file, "search.max_hits", 1_000_000);
     let (tree_refresh_on_activate, tree_refresh_on_activate_source) =
         pref_bool(file, "tree.refresh_on_activate", true);
     let (search_case, search_case_source) = pref_bool(file, "search.default_case_sensitive", false);
@@ -724,12 +725,15 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
         "新搜索的正则默认；Alt+E 仍可逐次覆盖",
         false,
     );
-    b.builtin(
+    b.add_raw(
         "search.max_hits",
         Category::Search,
-        format!("{}", crate::results::MAX_MATCHES),
-        "20000",
-        "项目搜索/全量替换预览保留的命中上限",
+        format!("{search_max_hits} 处"),
+        search_max_hits.to_string(),
+        search_max_hits_source,
+        "1000000",
+        "单文档搜索保留的命中上限（100–1000000）；计数仍准确，超出时如实标截断",
+        false,
     );
     b.builtin(
         "search.project_max_files",
@@ -1603,6 +1607,7 @@ pub fn display_value(key: &str, value: &crate::settings_schema::Value) -> String
         ("preview.width", Value::Int(n)) => format!("{n} px"),
         ("preview.sync_scroll", Value::Bool(true)) => "开".to_string(),
         ("preview.sync_scroll", Value::Bool(false)) => "关".to_string(),
+        ("search.max_hits", Value::Int(n)) => format!("{n} 处"),
         ("tree.refresh_on_activate", Value::Bool(true)) => "开".to_string(),
         ("tree.refresh_on_activate", Value::Bool(false)) => "关".to_string(),
         ("search.default_case_sensitive", Value::Bool(true)) => "开".to_string(),

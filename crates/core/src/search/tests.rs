@@ -1916,3 +1916,21 @@ fn regex_preview_and_diff_use_the_expanded_replacement() {
         .collect();
     assert_eq!(inserted, vec!["example:alice"], "预览与执行必须用同一条展开规则");
 }
+
+#[test]
+fn a_custom_hit_limit_truncates_the_vector_but_not_the_count() {
+    let (_fx, mut doc) = Fixture::new("job-limit", b"MARK\nMARK\nMARK\nMARK\nMARK\n");
+    let source = SearchSource::capture(&mut doc);
+    let p = Pattern::from_str("MARK", SearchOptions::case_only()).unwrap();
+    let job = SearchJob::spawn_with_max_hits(source, p, 3);
+    for _ in 0..500 {
+        if job.is_done() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let out = job.take_finished().expect("扫描必须能完成");
+    assert_eq!(out.hit_count, 5, "计数不受上限影响：共 5 处");
+    assert_eq!(out.hits.len(), 3, "只保留前 3 处");
+    assert!(out.truncated, "被截断必须如实标注");
+}

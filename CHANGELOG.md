@@ -6,6 +6,26 @@
 
 ## [未发布]
 
+> ### 新增（P4：单文档搜索的命中保留上限）
+>
+> `search.max_hits`（100–1,000,000，默认 1,000,000）成为可改的第 31 个键，
+> **立即生效**。这是本轮唯一跨 crate 的改动。
+>
+> **改动**：
+> 1. `core::SearchJob::spawn_with_max_hits(source, pattern, max_hits)` 新增；原
+>    `spawn` 变成「用 `MAX_HITS` 调它」的简写。上限进 `JobState`，`publish` 读它
+>    （`max_hits.max(1)`：0 会让结果静默变空）。
+> 2. 计数 `hit_count` **不受**上限影响——「共 N 处」仍准确，只有 `hits` 向量被截断，
+>    并如实置 `truncated`。
+> 3. shell 侧：`search_panel::max_hits()` / `set_max_hits()`（夹 100–1,000,000），
+>    两处 `SearchJob` 启动都改用带上限的构造；启动装一次、改设置立即更新。
+> 4. 设置页原先拿 `results::MAX_MATCHES`（20000，项目搜索的另一个上限）当这一项的
+>    值，现在改为真实值 `N 处` 与来源，说明里写清「计数仍准确」。
+>
+> **验证**：`cargo test -p projectdocs-shell`（1143 passed / 1 ignored）与
+> `cargo test -p projectdocs-core`——核心单测「300 处、上限 3 → 保留 3、计数 5」；
+> app 级「300 处、设置 100 → 命中恰好 100、计数 300」；页面与落盘。
+>
 > ### 新增（P4：预览是否跟随正文）
 >
 > `preview.sync_scroll`（默认开）成为可改的第 30 个键，**立即生效**。

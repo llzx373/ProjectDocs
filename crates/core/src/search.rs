@@ -3066,6 +3066,8 @@ struct JobState {
     /// 有意义（`SearchSource::len`）。
     window_start: ByteOffset,
     window_end: ByteOffset,
+    /// **P4**：最多保留多少处命中（设置项 `search.max_hits`；缺省 = `MAX_HITS`）。
+    max_hits: usize,
     /// 首结果出现时刻（µs，相对任务起点；`u64::MAX` = 还没有）。
     first_hit_us: AtomicU64,
     elapsed_us: AtomicU64,
@@ -3088,6 +3090,19 @@ impl SearchJob {
     /// 只要一个合法的 `[start, end)`。界面那一侧用 `range::live` 把两者对齐，
     /// 单测钉在 `search_panel::tests`。
     pub fn spawn(source: SearchSource, pattern: Pattern) -> Self {
+        Self::spawn_with_max_hits(source, pattern, Self::MAX_HITS)
+    }
+
+    /// **P4**：与 [`spawn`](Self::spawn) 相同，但命中保留上限由调用方给（设置项）。
+    ///
+    /// 计数（`hit_count`）**不受**它影响：「共 N 处」永远是准确的；只有
+    /// `hits` 这个向量被截断（`truncated = true`）。上限至少按 1 处理 ——
+    /// `0` 会让「找到的命中一条都留不下」变成一次静默的空结果。
+    pub fn spawn_with_max_hits(
+        source: SearchSource,
+        pattern: Pattern,
+        max_hits: usize,
+    ) -> Self {
         let (start, end) = source.range();
         let shared = Arc::new(JobState {
             cancel: Arc::new(AtomicBool::new(false)),
@@ -3100,6 +3115,7 @@ impl SearchJob {
             truncated: AtomicBool::new(false),
             window_start: start,
             window_end: end,
+            max_hits: max_hits.max(1),
             first_hit_us: AtomicU64::new(u64::MAX),
             elapsed_us: AtomicU64::new(0),
             started: std::time::Instant::now(),
@@ -3163,7 +3179,7 @@ impl SearchJob {
             return;
         }
         let mut v = st.hits.lock().unwrap_or_else(|e| e.into_inner());
-        let room = Self::MAX_HITS.saturating_sub(v.len());
+        let room = st.max_hits.saturating_sub(v.len());
         if room == 0 {
             st.truncated.store(true, Ordering::Relaxed);
         } else {
