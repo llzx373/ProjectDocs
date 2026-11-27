@@ -250,6 +250,8 @@ pub enum Source {
     Content,
     /// 都没认出 → 纯文本。
     None,
+    /// **E16**：用户在状态栏里手动指定。
+    Manual,
 }
 
 impl Source {
@@ -262,7 +264,15 @@ impl Source {
             Self::FirstLine => "first_line",
             Self::Content => "content",
             Self::None => "none",
+            Self::Manual => "manual",
         }
+    }
+}
+
+impl Lang {
+    /// **E16**：状态栏语言菜单的全部候选（按 `LANG_NAMES` 顺序）。
+    pub fn all() -> impl Iterator<Item = Lang> {
+        LANG_NAMES.iter().map(|(l, _)| *l)
     }
 }
 

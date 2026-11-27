@@ -160,6 +160,7 @@ mod report;
 // 能红的断言（`results::ROWS_BUILT` 计数器，与那四个 IO 计数器各算各的）。
 mod results;
 mod save_convert;
+mod save_format;
 mod save_worker;
 mod savedialog;
 mod scroll;

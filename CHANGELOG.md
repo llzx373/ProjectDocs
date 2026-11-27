@@ -6,6 +6,27 @@
 
 ## [未发布]
 
+> ### 新增（状态栏菜单：保存格式与语言覆盖）
+>
+> E16 剩余部分：状态栏编码 / EOL / 语言段可点，保存时可转码 / 转换行尾。
+>
+> **改动**：
+> 1. `save_format::SaveFormat`（目标编码 + EOL）存到 `Buffer`；命令面板新增 8 条
+>    「保存编码 / 保存换行 / 跟随源文件」命令。
+> 2. 状态栏编码 / EOL 段打开命令面板并预填「保存格式」；语言段打开完整
+>    `Lang::all()` 列表，选中后改 `Buffer.lang`、清高亮引擎并重建（`LangSource::Manual`）。
+> 3. `Ctrl+S` 在选了保存格式时走 `save_convert::export_converted`（流式、原子替换），
+>    成功后 `adopt_saved_file` 接管新内容；目标只允许 Unicode 超集，上限默认 1 GiB
+>    （`PDC_CONVERT_LIMIT_MB`）。
+> 4. `Lang::all()` / `Source::Manual` 公开；`FrameStats` 状态栏分段作为命中几何。
+>
+> **边界**：转换是按键路径上的**同步**调用（沿用 `export_converted` 的现有接口）；
+> 超大文件在转换期间窗口不处理消息。上限可在设置里调低。
+>
+> **验证**：新增 `save_with_conversion_writes_utf16_and_eol`、
+> `status_encoding_and_language_segments_open_pickers`；
+> `cargo test -p projectdocs-shell` **1000 passed / 0 failed**。
+
 > ### 新增（状态栏「行 N」段可点）
 >
 > 状态栏只是一行文字，`行 12, 列 3` 不能点；用户要跳转只能记住 `Ctrl+G`。

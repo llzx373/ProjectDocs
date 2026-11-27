@@ -1886,6 +1886,9 @@ impl OutlineState {
 pub(crate) struct PaletteState {
     query: String,
     rows: Vec<crate::commands::Command>,
+    /// **E16**：语言选择模式（行来自 `lang_rows` 而不是命令表）。
+    languages: bool,
+    lang_rows: Vec<projectdocs_text::Lang>,
     selected: usize,
 }
 
@@ -1894,6 +1897,20 @@ impl PaletteState {
         let mut s = Self {
             query: String::new(),
             rows: Vec::new(),
+            languages: false,
+            lang_rows: Vec::new(),
+            selected: 0,
+        };
+        s.refilter();
+        s
+    }
+
+    fn new_languages() -> Self {
+        let mut s = Self {
+            query: String::new(),
+            rows: Vec::new(),
+            languages: true,
+            lang_rows: Vec::new(),
             selected: 0,
         };
         s.refilter();
@@ -1902,6 +1919,19 @@ impl PaletteState {
 
     fn refilter(&mut self) {
         let needle = self.query.to_lowercase();
+        if self.languages {
+            self.lang_rows = projectdocs_text::Lang::all()
+                .filter(|l| {
+                    needle.is_empty() || l.name().to_lowercase().contains(&needle)
+                })
+                .collect();
+            if self.lang_rows.is_empty() {
+                self.selected = 0;
+            } else {
+                self.selected = self.selected.min(self.lang_rows.len() - 1);
+            }
+            return;
+        }
         self.rows = crate::commands::table()
             .iter()
             .filter(|m| {
@@ -1920,6 +1950,28 @@ impl PaletteState {
 
     fn selected_command(&self) -> Option<crate::commands::Command> {
         self.rows.get(self.selected).copied()
+    }
+
+    fn selected_language(&self) -> Option<projectdocs_text::Lang> {
+        self.lang_rows.get(self.selected).copied()
+    }
+
+    fn len(&self) -> usize {
+        if self.languages {
+            self.lang_rows.len()
+        } else {
+            self.rows.len()
+        }
+    }
+
+    fn label(&self, i: usize) -> Option<&'static str> {
+        if self.languages {
+            self.lang_rows.get(i).map(|l| l.name())
+        } else {
+            self.rows
+                .get(i)
+                .map(|c| crate::commands::meta(*c).label)
+        }
     }
 }
 
@@ -2536,6 +2588,26 @@ fn open_palette(hwnd: HWND, run: &mut WindowRun) {
     invalidate(hwnd, DirtyRegion::whole());
 }
 
+/// **E16**：打开命令面板并预填查询（状态栏编码/EOL 段用）。
+fn open_palette_query(hwnd: HWND, run: &mut WindowRun, query: &str) {
+    open_palette(hwnd, run);
+    if let Some(p) = run.palette.as_mut() {
+        p.query.clear();
+        p.query.push_str(query);
+        p.selected = 0;
+        p.refilter();
+    }
+    refresh_palette(hwnd, run);
+    invalidate(hwnd, DirtyRegion::body_only());
+}
+
+/// **E16**：语言手动覆盖的选择面板。
+fn open_language_palette(hwnd: HWND, run: &mut WindowRun) {
+    run.palette = Some(PaletteState::new_languages());
+    refresh_palette(hwnd, run);
+    invalidate(hwnd, DirtyRegion::body_only());
+}
+
 /// 把过滤后的命令写成 `QuickPanel`（复用快速打开的绘制与顶部通道几何）。
 fn refresh_palette(hwnd: HWND, run: &mut WindowRun) {
     let Some(p) = run.palette.as_mut() else {
@@ -2544,7 +2616,7 @@ fn refresh_palette(hwnd: HWND, run: &mut WindowRun) {
     let (w, h) = client_size(hwnd);
     let scale = projectdocs_platform::dpi_scale(hwnd);
     let scale = if scale > 0.0 { scale } else { 1.0 };
-    let count = p.rows.len().min(crate::quickopen::VISIBLE_ROWS);
+    let count = p.len().min(crate::quickopen::VISIBLE_ROWS);
     let layout = crate::quickopen::layout_in(
         0,
         w,
@@ -2556,17 +2628,19 @@ fn refresh_palette(hwnd: HWND, run: &mut WindowRun) {
         0,
         chrome_top(),
     );
-    let rows: Vec<Vec<u16>> = p
-        .rows
-        .iter()
+    let rows: Vec<Vec<u16>> = (0..p.len())
         .take(crate::quickopen::VISIBLE_ROWS)
-        .map(|c| view::to_wide(crate::commands::meta(*c).label))
+        .filter_map(|i| p.label(i).map(view::to_wide))
         .collect();
     let panel = view::QuickPanel {
         layout,
-        prompt: view::to_wide(&format!("命令：{}", p.query)),
+        prompt: view::to_wide(&format!(
+            "{}：{}",
+            if p.languages { "语言" } else { "命令" },
+            p.query
+        )),
         rows,
-        selected: (!p.rows.is_empty()).then_some(p.selected),
+        selected: (p.len() > 0).then_some(p.selected),
         is_dir: Vec::new(),
         is_recent: false,
     };
@@ -2615,10 +2689,10 @@ fn palette_backspace(hwnd: HWND, run: &mut WindowRun) {
 
 fn palette_move(hwnd: HWND, run: &mut WindowRun, delta: i32) {
     if let Some(p) = run.palette.as_mut() {
-        if p.rows.is_empty() {
+        if p.len() == 0 {
             return;
         }
-        let n = p.rows.len() as i32;
+        let n = p.len() as i32;
         p.selected = ((p.selected as i32 + delta).rem_euclid(n)) as usize;
     }
     refresh_palette(hwnd, run);
@@ -2627,11 +2701,37 @@ fn palette_move(hwnd: HWND, run: &mut WindowRun, delta: i32) {
 
 /// 执行选中的命令。
 fn palette_confirm(hwnd: HWND, run: &mut WindowRun) {
+    if run.palette.as_ref().is_some_and(|p| p.languages) {
+        let lang = run.palette.as_ref().and_then(|p| p.selected_language());
+        close_palette(hwnd, run);
+        if let Some(lang) = lang {
+            set_language(hwnd, run, lang);
+        }
+        return;
+    }
     let command = run.palette.as_ref().and_then(|p| p.selected_command());
     close_palette(hwnd, run);
     if let Some(command) = command {
         dispatch_command(hwnd, run, command);
     }
+}
+
+/// **E16**：手动覆盖当前文档语言，并重建高亮引擎。
+fn set_language(hwnd: HWND, run: &mut WindowRun, lang: projectdocs_text::Lang) {
+    if let Some(buf) = run.documents.active_mut() {
+        buf.lang = lang;
+        buf.engine = None;
+        if let Some(c) = buf.opened.conformance.as_mut() {
+            c.lang = lang;
+            c.lang_source = projectdocs_text::LangSource::Manual;
+        }
+    }
+    refresh_tabs(run);
+    set_content_from_active(run);
+    refresh_highlight(hwnd, run);
+    set_save_status(Some(format!("语言已设为 {}", lang.name())));
+    update_status_position(hwnd, run);
+    invalidate(hwnd, DirtyRegion::whole());
 }
 
 fn open_quick_open(hwnd: HWND, run: &mut WindowRun) {
@@ -8822,6 +8922,8 @@ pub enum ScrollOp {
         /// **D08**：`Shift` 按住 —— 从当前 anchor 扩选。
         shift: bool,
     },
+    /// **E16**：设置当前缓冲的保存格式（编码 / EOL 目标）。
+    SetSaveFormat(crate::save_format::SaveFormat),
     /// **D03**：弹系统「打开文件」对话框。
     OpenFile,
     /// **E10**：拖放进来的一批路径。
@@ -10543,6 +10645,20 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
             }
         }
         ScrollOp::NewFile => new_untitled(hwnd, run),
+        ScrollOp::SetSaveFormat(fmt) => {
+            if let Some(buf) = run.documents.active_mut() {
+                buf.save_format = fmt;
+            }
+            let source = run
+                .documents
+                .active()
+                .and_then(|b| b.opened.conformance.as_ref())
+                .map(|c| c.encoding)
+                .unwrap_or(projectdocs_text::Encoding::Utf8);
+            set_save_status(Some(format!("保存格式已设为 {}", fmt.label(source))));
+            update_status_position(hwnd, run);
+            invalidate(hwnd, DirtyRegion::status_only());
+        }
         ScrollOp::Save => {
             let _ = start_save(hwnd, run);
         }
@@ -11628,8 +11744,9 @@ fn preview_contains(run: &WindowRun, x: i32, y: i32) -> bool {
     })
 }
 
-/// **E16**：状态栏「行 N」段 → 打开 ``Ctrl+G`` 输入条。
-fn status_segment_click(hwnd: HWND, x: i32, y: i32) -> bool {
+/// **E16**：状态栏「行 N」段 → 打开 ``Ctrl+G`` 输入条；编码 / EOL 段 → 打开
+/// 命令面板并按「保存格式」过滤。
+fn status_segment_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32) -> bool {
     let text = with_cell(|c| {
         c.state.as_ref().and_then(|s| {
             s.status_segments
@@ -11641,8 +11758,24 @@ fn status_segment_click(hwnd: HWND, x: i32, y: i32) -> bool {
     let Some(text) = text else {
         return false;
     };
-    if text.trim_start().starts_with("行 ") {
+    let t = text.trim();
+    if t.starts_with("行 ") {
         open_prompt(hwnd);
+    } else if matches!(
+        t,
+        "UTF-8"
+            | "UTF-8 BOM"
+            | "UTF-16 LE"
+            | "UTF-16 BE"
+            | "GB18030"
+            | "Latin-1"
+            | "LF"
+            | "CRLF"
+            | "CR"
+    ) {
+        open_palette_query(hwnd, run, "保存格式");
+    } else if projectdocs_text::Lang::all().any(|l| l.name() == t) {
+        open_language_palette(hwnd, run);
     }
     true
 }
@@ -11861,8 +11994,8 @@ fn apply_click(
     if search_button_click(hwnd, run, x, y) {
         return;
     }
-    // **E16**：状态栏「行 N」段可点，打开 ``Ctrl+G`` 输入条。
-    if status_segment_click(hwnd, x, y) {
+    // **E16**：状态栏「行 N」/ 编码 / EOL 段可点。
+    if status_segment_click(hwnd, run, x, y) {
         return;
     }
     if top_channel_contains(hwnd, run, x, y) || status_bar_contains(hwnd, x, y) {
@@ -12734,6 +12867,101 @@ fn refollow_with(hwnd: HWND, run: &mut WindowRun, edit_us: u64, sync: bool) {
 // `crate::save_worker` 的模块文档；结论是**后台线程 + 共享进度状态**：
 // 主线程照常跑消息循环（进度条在动、Esc 能收到），保存线程只碰一份不可变快照。
 
+/// **E16**：按用户选的格式同步转码保存。
+///
+/// 现有 `save_convert::export_converted` 是流式的（峰值内存与文件大小无关），
+/// 但接口需要 `&mut Document`，所以这里在**按键路径**上同步调用；上限默认
+/// 1 GiB（`PDC_CONVERT_LIMIT_MB` 可调）。转换成功后把文档接管到新文件内容。
+fn save_converted(hwnd: HWND, run: &mut WindowRun, fmt: crate::save_format::SaveFormat) -> bool {
+    let Some(buf) = run.documents.active() else {
+        return false;
+    };
+    let path = buf.path().to_path_buf();
+    let source = buf
+        .opened
+        .conformance
+        .as_ref()
+        .map(|c| crate::save_convert::SourceFormat {
+            encoding: c.encoding,
+            eol: c.eol,
+        })
+        .unwrap_or(crate::save_convert::SourceFormat {
+            encoding: projectdocs_text::Encoding::Utf8,
+            eol: projectdocs_text::eol::Eol::Lf,
+        });
+    let Some(target) = fmt.target(source.encoding) else {
+        set_save_status(Some("保存格式只支持 Unicode 编码（UTF-8 / UTF-16）".into()));
+        update_status_position(hwnd, run);
+        invalidate(hwnd, DirtyRegion::status_only());
+        return false;
+    };
+    let limit = crate::save_format::limit_mb();
+    let len = buf.len();
+    if len > limit.saturating_mul(1024 * 1024) {
+        set_save_status(Some(format!(
+            "文件 {:.1} MiB 超过转换上限 {limit} MiB（可在设置里调整）",
+            len as f64 / (1024.0 * 1024.0)
+        )));
+        update_status_position(hwnd, run);
+        invalidate(hwnd, DirtyRegion::status_only());
+        return false;
+    }
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let report = {
+        let Some(buf) = run.documents.active_mut() else {
+            return false;
+        };
+        let Some(doc) = buf.opened.doc.as_mut() else {
+            return false;
+        };
+        doc.end_edit();
+        match crate::save_convert::export_converted(
+            doc,
+            &path,
+            source,
+            target,
+            &cancel,
+            &mut |_, _| {},
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                set_save_status(Some(crate::save_worker::failed_text(&e)));
+                update_status_position(hwnd, run);
+                invalidate(hwnd, DirtyRegion::status_only());
+                return false;
+            }
+        }
+    };
+    let eol = fmt.eol;
+    if let Some(buf) = run.documents.active_mut() {
+        if let Some(doc) = buf.opened.doc.as_mut() {
+            doc.adopt_saved_file(None);
+        }
+        if let Some(c) = buf.opened.conformance.as_mut() {
+            c.encoding = report.to;
+            if let Some(e) = eol {
+                c.eol = match e {
+                    projectdocs_text::eol::Basic::Lf => projectdocs_text::eol::Eol::Lf,
+                    projectdocs_text::eol::Basic::Crlf => projectdocs_text::eol::Eol::Crlf,
+                    projectdocs_text::eol::Basic::Cr => projectdocs_text::eol::Eol::Cr,
+                };
+            }
+        }
+        buf.watch.rebless(&path);
+    }
+    set_save_status(Some(format!(
+        "已保存为 {} · {}（{} 字节）",
+        report.to.name(),
+        eol.map(|e| e.name()).unwrap_or("保持源 EOL"),
+        report.bytes_written
+    )));
+    refresh_title(hwnd, run);
+    refresh_tabs(run);
+    set_content_from_active(run);
+    invalidate(hwnd, DirtyRegion::whole());
+    true
+}
+
 /// `Ctrl+S`：开始一次保存。
 fn start_save(hwnd: HWND, run: &mut WindowRun) -> bool {
     // **D04**：临时文档没有真实目标路径，Ctrl+S 必须先问「另存为」。
@@ -12744,6 +12972,15 @@ fn start_save(hwnd: HWND, run: &mut WindowRun) -> bool {
     {
         start_save_as(hwnd, run);
         return false;
+    }
+    // **E16**：选了保存格式 → 走转码写出（同步；上限 1 GiB，可在设置里调整）。
+    let fmt = run
+        .documents
+        .active()
+        .map(|b| b.save_format)
+        .unwrap_or_default();
+    if !fmt.is_plain() {
+        return save_converted(hwnd, run, fmt);
     }
     // 已经有一次保存在跑：**不排队、不打断**，只提示一句。
     //
@@ -16584,6 +16821,78 @@ mod tests {
     }
 
     #[test]
+    fn status_encoding_and_language_segments_open_pickers() {
+        // **E16**：编码段打开「保存格式」过滤的命令面板；语言段打开语言列表。
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "status-pickers",
+            ".rs",
+            b"fn main() {}\n",
+        );
+        let mut run = run_with_one_document(&file);
+        let hwnd = HWND(std::ptr::null_mut());
+        let rect = crate::chrome::Rect {
+            left: 0,
+            top: 500,
+            right: 80,
+            bottom: 600,
+        };
+        with_cell(|c| {
+            c.state.as_mut().unwrap().status_segments =
+                vec![(rect, "UTF-8".to_string())];
+        });
+        assert!(status_segment_click(hwnd, &mut run, 10, 520));
+        let p = run.palette.as_ref().expect("必须打开命令面板");
+        assert!(!p.languages);
+        assert_eq!(p.query, "保存格式");
+        close_palette(hwnd, &mut run);
+
+        with_cell(|c| {
+            c.state.as_mut().unwrap().status_segments =
+                vec![(rect, "Rust".to_string())];
+        });
+        assert!(status_segment_click(hwnd, &mut run, 10, 520));
+        assert!(run.palette.as_ref().unwrap().languages);
+        close_palette(hwnd, &mut run);
+
+        set_language(hwnd, &mut run, projectdocs_text::Lang::Markdown);
+        assert_eq!(run.documents.active().unwrap().lang, projectdocs_text::Lang::Markdown);
+        drop(gate);
+    }
+
+    #[test]
+    fn save_with_conversion_writes_utf16_and_eol() {
+        // **E16**：保存时按选择转成 UTF-16 LE + CRLF，并接管新内容。
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "save-utf16",
+            ".txt",
+            b"a\nb\n",
+        );
+        let mut run = run_with_one_document(&file);
+        run.documents.active_mut().unwrap().save_format =
+            crate::save_format::SaveFormat {
+                encoding: Some(projectdocs_text::Encoding::Utf16Le),
+                eol: Some(projectdocs_text::eol::Basic::Crlf),
+            };
+        let hwnd = HWND(std::ptr::null_mut());
+        assert!(start_save(hwnd, &mut run), "转码保存应成功");
+        let bytes = std::fs::read(file.path()).unwrap();
+        assert_eq!(&bytes[..2], &[0xFF, 0xFE], "必须有 UTF-16 LE BOM");
+        let text = String::from_utf16(
+            &bytes[2..]
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert_eq!(text, "a\r\nb\r\n");
+        drop(gate);
+    }
+
+    #[test]
     fn status_position_segment_opens_goto() {
         // **E16**：状态栏「行 N」段可点，等价于 Ctrl+G。
         let gate = with_cell_test();
@@ -16593,7 +16902,7 @@ mod tests {
             ".txt",
             b"aa\n",
         );
-        let _run = run_with_one_document(&file);
+        let mut run = run_with_one_document(&file);
         with_cell(|c| {
             c.state.as_mut().unwrap().status_segments = vec![(
                 crate::chrome::Rect {
@@ -16606,7 +16915,7 @@ mod tests {
             )];
         });
         let hwnd = HWND(std::ptr::null_mut());
-        assert!(status_segment_click(hwnd, 10, 520));
+        assert!(status_segment_click(hwnd, &mut run, 10, 520));
         with_cell(|c| assert!(c.state.as_ref().unwrap().prompt.is_some()));
         drop(gate);
     }

@@ -59,6 +59,15 @@ pub enum Command {
     Save,
     /// 另存为。
     SaveAs,
+    /// **E16**：保存编码 / EOL 目标。
+    SaveEncodingUtf8,
+    SaveEncodingUtf8Bom,
+    SaveEncodingUtf16Le,
+    SaveEncodingUtf16Be,
+    SaveEolLf,
+    SaveEolCrlf,
+    SaveEolCr,
+    SaveFormatAuto,
     /// 从磁盘重新载入。
     Reload,
     /// 关闭当前标签。
@@ -304,7 +313,63 @@ pub fn meta(command: Command) -> &'static CommandMeta {
 /// `Home`=0x24，`End`=0x23，`↑`=0x26，`↓`=0x28，`F3`=0x72，`F4`=0x73，
 /// `F6`=0x75。`Alt+F4` 的真实路径是 `WM_SYSKEYDOWN` → `DefWindowProcW`，
 /// 这里保留它只是为了菜单显示（`key` 是 `None`，见 [`Command::Quit`] 的条目）。
-static TABLE: [CommandMeta; 41] = [
+static TABLE: [CommandMeta; 49] = [
+    CommandMeta {
+        command: Command::SaveEncodingUtf8,
+        label: "保存编码：UTF-8",
+        accel: "",
+        key: None,
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::SaveEncodingUtf8Bom,
+        label: "保存编码：UTF-8 BOM",
+        accel: "",
+        key: None,
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::SaveEncodingUtf16Le,
+        label: "保存编码：UTF-16 LE",
+        accel: "",
+        key: None,
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::SaveEncodingUtf16Be,
+        label: "保存编码：UTF-16 BE",
+        accel: "",
+        key: None,
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::SaveEolLf,
+        label: "保存换行：LF",
+        accel: "",
+        key: None,
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::SaveEolCrlf,
+        label: "保存换行：CRLF",
+        accel: "",
+        key: None,
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::SaveEolCr,
+        label: "保存换行：CR",
+        accel: "",
+        key: None,
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::SaveFormatAuto,
+        label: "保存格式：跟随源文件",
+        accel: "",
+        key: None,
+        in_search_only: false,
+    },
     CommandMeta {
         command: Command::New,
         label: "新建",
@@ -654,6 +719,14 @@ pub struct CommandContext {
 pub fn enabled(command: Command, ctx: &CommandContext) -> bool {
     match command {
         Command::New | Command::Open => true,
+        Command::SaveEncodingUtf8
+        | Command::SaveEncodingUtf8Bom
+        | Command::SaveEncodingUtf16Le
+        | Command::SaveEncodingUtf16Be
+        | Command::SaveEolLf
+        | Command::SaveEolCrlf
+        | Command::SaveEolCr
+        | Command::SaveFormatAuto => ctx.has_doc,
         Command::Save | Command::SaveAs | Command::Reload => ctx.has_doc,
         Command::CloseTab => ctx.tab_count > 1,
         Command::Quit => true,
@@ -712,6 +785,51 @@ impl Command {
     /// 以后加一条复合命令不必改 **3** 处调用点。
     pub fn ops(self) -> Vec<ScrollOp> {
         match self {
+            Command::SaveEncodingUtf8 => vec![ScrollOp::SetSaveFormat(
+                crate::save_format::SaveFormat {
+                    encoding: Some(projectdocs_text::Encoding::Utf8),
+                    eol: None,
+                },
+            )],
+            Command::SaveEncodingUtf8Bom => vec![ScrollOp::SetSaveFormat(
+                crate::save_format::SaveFormat {
+                    encoding: Some(projectdocs_text::Encoding::Utf8Bom),
+                    eol: None,
+                },
+            )],
+            Command::SaveEncodingUtf16Le => vec![ScrollOp::SetSaveFormat(
+                crate::save_format::SaveFormat {
+                    encoding: Some(projectdocs_text::Encoding::Utf16Le),
+                    eol: None,
+                },
+            )],
+            Command::SaveEncodingUtf16Be => vec![ScrollOp::SetSaveFormat(
+                crate::save_format::SaveFormat {
+                    encoding: Some(projectdocs_text::Encoding::Utf16Be),
+                    eol: None,
+                },
+            )],
+            Command::SaveEolLf => vec![ScrollOp::SetSaveFormat(
+                crate::save_format::SaveFormat {
+                    encoding: None,
+                    eol: Some(projectdocs_text::eol::Basic::Lf),
+                },
+            )],
+            Command::SaveEolCrlf => vec![ScrollOp::SetSaveFormat(
+                crate::save_format::SaveFormat {
+                    encoding: None,
+                    eol: Some(projectdocs_text::eol::Basic::Crlf),
+                },
+            )],
+            Command::SaveEolCr => vec![ScrollOp::SetSaveFormat(
+                crate::save_format::SaveFormat {
+                    encoding: None,
+                    eol: Some(projectdocs_text::eol::Basic::Cr),
+                },
+            )],
+            Command::SaveFormatAuto => {
+                vec![ScrollOp::SetSaveFormat(crate::save_format::SaveFormat::default())]
+            }
             Command::New => vec![ScrollOp::NewFile],
             Command::Open => vec![ScrollOp::OpenFile],
             Command::Save => vec![ScrollOp::Save],
@@ -799,7 +917,7 @@ mod tests {
     #[test]
     fn every_command_has_exactly_one_row_and_at_least_one_op() {
         // 40 个变体：加一个命令而忘了给表 / `ops()` 时，这里会红。
-        assert_eq!(TABLE.len(), 41);
+        assert_eq!(TABLE.len(), 49);
         let mut seen = Vec::new();
         for m in table() {
             assert!(
@@ -837,6 +955,16 @@ mod tests {
                     Command::CopyFileName | Command::CopyFullPath => {
                         assert!(m.accel.is_empty(), "{:?} 不该有显示加速键", m.command)
                     }
+                    Command::SaveEncodingUtf8
+                    | Command::SaveEncodingUtf8Bom
+                    | Command::SaveEncodingUtf16Le
+                    | Command::SaveEncodingUtf16Be
+                    | Command::SaveEolLf
+                    | Command::SaveEolCrlf
+                    | Command::SaveEolCr
+                    | Command::SaveFormatAuto => {
+                        assert!(m.accel.is_empty(), "{:?} 不该有显示加速键", m.command)
+                    }
                     _ => panic!("{:?} 没有 key 也没有豁免", m.command),
                 }
             }
@@ -848,6 +976,14 @@ mod tests {
         // 用 ops() 的 match 穷举保证「变体 → 动作」不会漏；这里再保证
         // 「变体 → 元数据」也不会漏（上面按表遍历，这里按已知集合）。
         let all = [
+            Command::SaveEncodingUtf8,
+            Command::SaveEncodingUtf8Bom,
+            Command::SaveEncodingUtf16Le,
+            Command::SaveEncodingUtf16Be,
+            Command::SaveEolLf,
+            Command::SaveEolCrlf,
+            Command::SaveEolCr,
+            Command::SaveFormatAuto,
             Command::New,
             Command::Open,
             Command::Save, Command::SaveAs, Command::Reload, Command::CloseTab,

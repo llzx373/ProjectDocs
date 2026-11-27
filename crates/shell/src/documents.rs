@@ -108,6 +108,8 @@ pub struct Buffer {
     pub(crate) watch: crate::reload::Watch,
     /// **D04**：临时无标题文档（文件名显示「无标题」，保存走另存为）。
     pub(crate) untitled: bool,
+    /// **E16**：下次保存的目标格式（`None` = 按源编码 / 源 EOL 原样写）。
+    pub(crate) save_format: crate::save_format::SaveFormat,
 }
 
 /// **E05**：两个路径是否指向同一文件（字面 → 规范化 → Windows 大小写）。
@@ -151,6 +153,7 @@ impl Buffer {
             watch: crate::reload::Watch::new(&path),
             path,
             untitled: false,
+            save_format: crate::save_format::SaveFormat::default(),
         }
     }
 
