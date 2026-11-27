@@ -320,6 +320,9 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
         "backup_keep_days",
         crate::recovery::STALE_DAYS as i32,
     );
+    let (trim_on_save, trim_on_save_source) =
+        pref_bool(file, "trim_trailing_whitespace_on_save", false);
+    let (final_newline, final_newline_source) = pref_bool(file, "ensure_final_newline", false);
 
     // ── 1. 外观 ──────────────────────────────────────────────────────────
     // 主题：环境变量给的**启动值**与屏幕上的**当前值**可能是两个（`F6` 改过）。
@@ -603,6 +606,26 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
         "未实现",
         "off",
         "自动保存（off / 延迟 / 失焦）；当前只能按 Ctrl+S",
+    );
+    b.add_raw(
+        "trim_trailing_whitespace_on_save",
+        Category::Saving,
+        if trim_on_save { "开" } else { "关" },
+        if trim_on_save { "true" } else { "false" },
+        trim_on_save_source,
+        "false",
+        "保存前删掉每行末尾的空格 / 制表符（≤ 32 MiB 的文档；一次可撤销编辑）",
+        false,
+    );
+    b.add_raw(
+        "ensure_final_newline",
+        Category::Saving,
+        if final_newline { "开" } else { "关" },
+        if final_newline { "true" } else { "false" },
+        final_newline_source,
+        "false",
+        "保存时若文件末尾没有换行就补一个（用文件自己的行尾风格）",
+        false,
     );
     b.add_raw(
         "backup_on_exit",
@@ -1482,6 +1505,10 @@ pub fn display_value(key: &str, value: &crate::settings_schema::Value) -> String
         ("backup_on_exit", Value::Bool(true)) => "开".to_string(),
         ("backup_on_exit", Value::Bool(false)) => "关".to_string(),
         ("backup_keep_days", Value::Int(n)) => format!("{n} 天"),
+        ("trim_trailing_whitespace_on_save", Value::Bool(true)) => "开".to_string(),
+        ("trim_trailing_whitespace_on_save", Value::Bool(false)) => "关".to_string(),
+        ("ensure_final_newline", Value::Bool(true)) => "开".to_string(),
+        ("ensure_final_newline", Value::Bool(false)) => "关".to_string(),
         (_, other) => other.render(),
     }
 }

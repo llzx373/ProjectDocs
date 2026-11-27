@@ -233,6 +233,9 @@ fn apply_labels_are_stable() {
             "backup_on_exit" | "backup_keep_days" => {
                 assert_eq!(spec.apply, Apply::Live, "{}", spec.key)
             }
+            "trim_trailing_whitespace_on_save" | "ensure_final_newline" => {
+                assert_eq!(spec.apply, Apply::Live, "{}", spec.key)
+            }
             other => panic!("schema 里多了一个没有应用时机的键：{other}"),
         }
     }

@@ -3128,6 +3128,17 @@ fn apply_setting_live(
         // **P3**：备份两项 —— 下一次退出 / 下一次查备份就用新值。
         ("backup_on_exit", Value::Bool(on)) => set_backup_on_exit(*on),
         ("backup_keep_days", Value::Int(n)) => crate::recovery::set_stale_days(*n as u64),
+        // **P3**：保存前整理 —— 只翻对应的那一项，不重新读盘。
+        ("trim_trailing_whitespace_on_save", Value::Bool(on)) => {
+            let mut c = crate::save_format::cleanup();
+            c.trim_trailing_ws = *on;
+            crate::save_format::set_cleanup(c);
+        }
+        ("ensure_final_newline", Value::Bool(on)) => {
+            let mut c = crate::save_format::cleanup();
+            c.final_newline = *on;
+            crate::save_format::set_cleanup(c);
+        }
         _ => {}
     }
 }
@@ -6848,6 +6859,8 @@ pub fn run_window(
     // **P3**：备份两项在首帧之前就位（之后的退出与提示都用它们）。
     set_backup_on_exit(prefs.backup_on_exit);
     crate::recovery::set_stale_days(prefs.backup_keep_days);
+    // **P3**：保存前整理开关（下一次 Ctrl+S / 另存为就按它走）。
+    crate::save_format::set_cleanup(prefs.cleanup);
     let run = WindowRun {
         hwnd,
         documents: crate::documents::Documents::single(buffer),
@@ -13821,6 +13834,11 @@ fn start_save(hwnd: HWND, run: &mut WindowRun) -> bool {
         start_save_as(hwnd, run);
         return false;
     }
+    // **P3**：保存前整理（去行尾空白 / 补最后换行）。
+    //
+    // 必须在**任何一条**保存路径之前：转码写出、普通保存、另存为都读同一份
+    // 缓冲区；只在其中一条做整理会让「Ctrl+S 与另存为写出的字节不一样」。
+    apply_save_cleanup(run);
     // **E16**：选了保存格式 → 走转码写出（同步；上限 1 GiB，可在设置里调整）。
     let fmt = run
         .documents
@@ -14284,6 +14302,8 @@ fn start_save_as(hwnd: HWND, run: &mut WindowRun) {
 /// （否则后台线程没有可读通道），但「写去哪」必须显式传进来 —— 所以这里另写一个
 /// `spawn_to`，两者共用 `save::plan` / `rewrite_plan_with_spans` / `save_snapshot`。
 fn begin_save_to(hwnd: HWND, run: &mut WindowRun, target: std::path::PathBuf) {
+    // **P3**：另存为也走同一份保存前整理（与 Ctrl+S 写出的字节保持一致）。
+    apply_save_cleanup(run);
     let Some(buf) = run.documents.active_mut() else {
         return;
     };
@@ -14722,6 +14742,57 @@ fn backup_on_exit() -> bool {
 /// 装「退出时写备份」的开关。
 fn set_backup_on_exit(on: bool) {
     BACKUP_ON_EXIT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// **P3**：保存前整理缓冲区（设置 `trim_trailing_whitespace_on_save` /
+/// `ensure_final_newline`）。
+///
+/// # 什么时候什么都不做
+///
+/// 两项都关、空文档、超过 [`crate::save_format::CLEANUP_MAX_BYTES`]、或整理之后
+/// 与原文**逐字节相同** —— 这些情况下一次 GDI / 磁盘操作都不发。
+///
+/// # 为什么是「改缓冲区」而不是「改写出的字节」
+///
+/// 保存管线（`save_worker`）用「等长改动原位写」省掉整篇重写；如果只在写出的字节
+/// 上做后处理，那个优化与 `save::plan` 的记账全部失效，而且用户看到的内容与文件
+/// 内容会悄悄不同。整理成**一个可撤销单元**（`Document::replace` 一次事务），
+/// 用户 `Ctrl+Z` 能退回整理之前的样子。
+fn apply_save_cleanup(run: &mut WindowRun) {
+    let cleanup = crate::save_format::cleanup();
+    if !cleanup.any() {
+        return;
+    }
+    let Some(buf) = run.documents.active_mut() else {
+        return;
+    };
+    let Some(doc) = buf.opened.doc.as_mut() else {
+        return;
+    };
+    let len = doc.committed_len();
+    if len == 0 || len > crate::save_format::CLEANUP_MAX_BYTES {
+        return;
+    }
+    doc.end_edit();
+    let Ok(bytes) = doc.read_range(0, len as u32) else {
+        return;
+    };
+    let cleaned = crate::save_format::clean_for_save(&bytes, cleanup);
+    if cleaned == bytes {
+        return;
+    }
+    let new_len = cleaned.len() as u64;
+    if doc.replace(0, len, &cleaned).is_err() {
+        return;
+    }
+    doc.end_edit();
+    // 整理会改变每一行的长度：把主光标夹到新长度，多余光标清空（保留旧列号会
+    // 指向别的位置 —— 那比清空更难解释）。
+    if let Some(ed) = buf.editing.as_mut() {
+        let offset = ed.editor.offset().min(new_len);
+        ed.editor
+            .set_carets(crate::caret::Caret::at(offset), Vec::new());
+    }
 }
 
 /// 把**当前文档内容**写进崩溃备份（失败不报错、不阻止退出）。
@@ -16291,6 +16362,8 @@ struct RuntimePrefs {
     save: crate::save_format::SaveFormat,
     backup_on_exit: bool,
     backup_keep_days: u64,
+    /// **P3**：保存前整理（去行尾空白 / 补最后换行）。
+    cleanup: crate::save_format::Cleanup,
 }
 
 impl Default for RuntimePrefs {
@@ -16310,6 +16383,10 @@ impl Default for RuntimePrefs {
             },
             backup_on_exit: true,
             backup_keep_days: crate::recovery::STALE_DAYS,
+            cleanup: crate::save_format::Cleanup {
+                trim_trailing_ws: false,
+                final_newline: false,
+            },
         }
     }
 }
@@ -16376,6 +16453,7 @@ fn startup_prefs() -> RuntimePrefs {
             crate::recovery::STALE_DAYS as i32,
         )
         .max(1) as u64,
+        cleanup: crate::save_format::cleanup_from_settings(&settings),
     }
 }
 
@@ -20840,6 +20918,88 @@ mod tests {
             .unwrap()
             .contains("backup_keep_days=31"));
         assert_eq!(crate::recovery::stale_days(), 31, "立即生效");
+        drop(gate);
+    }
+
+    #[test]
+    fn save_cleanup_trims_and_adds_a_final_newline_before_writing() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "save-cleanup",
+            ".txt",
+            b"a  \nb\t\nc",
+        );
+        let mut run = run_with_one_document(&file);
+        // 关着时一个字节都不动。
+        apply_save_cleanup(&mut run);
+        assert_eq!(doc_bytes(&mut run), b"a  \nb\t\nc");
+
+        crate::save_format::set_cleanup(crate::save_format::Cleanup {
+            trim_trailing_ws: true,
+            final_newline: true,
+        });
+        apply_save_cleanup(&mut run);
+        assert_eq!(
+            doc_bytes(&mut run),
+            b"a\nb\nc\n",
+            "行尾空白删掉、末尾补一个换行"
+        );
+        // 整理是一个可撤销单元。
+        let buf = run.documents.active_mut().unwrap();
+        let ed = buf.editing.as_mut().unwrap();
+        ed.editor.undo(buf.opened.doc.as_mut().unwrap());
+        assert_eq!(doc_bytes(&mut run), b"a  \nb\t\nc", "Ctrl+Z 退回整理前");
+        crate::save_format::set_cleanup(crate::save_format::Cleanup::default());
+        drop(gate);
+    }
+
+    /// 当前文档全文（测试用）。
+    fn doc_bytes(run: &mut WindowRun) -> Vec<u8> {
+        let doc = run
+            .documents
+            .active_mut()
+            .and_then(|b| b.opened.doc.as_mut())
+            .expect("测试必须有文档");
+        doc.end_edit();
+        let len = doc.committed_len();
+        doc.read_range(0, len as u32).unwrap_or_default()
+    }
+
+    #[test]
+    fn settings_edit_save_cleanup_toggles_apply_immediately() {
+        let gate = with_cell_test();
+        struct Guard(crate::save_format::Cleanup);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                crate::save_format::set_cleanup(self.0);
+            }
+        }
+        let _guard = Guard(crate::save_format::cleanup());
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "settings-edit-cleanup",
+            ".txt",
+            b"aa\n",
+        );
+        let mut run = run_with_one_document(&file);
+        let dir = projectdocs_testutil::TempDir::new("shell/app", "settings-edit-cleanup");
+        let path = dir.path().join("settings.txt");
+        let hwnd = open_settings_at(&mut run, path.clone());
+        settings_query(&mut run, hwnd, "ensure_final_newline");
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Activate));
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Adjust(1)));
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("ensure_final_newline=true"));
+        assert!(
+            crate::save_format::cleanup().final_newline,
+            "下次保存就用新开关"
+        );
+        assert!(
+            !crate::save_format::cleanup().trim_trailing_ws,
+            "只翻了被改的那一项"
+        );
         drop(gate);
     }
 

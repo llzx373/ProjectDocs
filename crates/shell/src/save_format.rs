@@ -141,6 +141,116 @@ pub fn defaults() -> SaveFormat {
     *DEFAULTS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+// ── P3：保存前整理（`trim_trailing_whitespace_on_save` / `ensure_final_newline`）──
+
+/// 保存前整理的两项开关。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Cleanup {
+    /// 去掉每一行末尾的空格 / 制表符。
+    pub trim_trailing_ws: bool,
+    /// 文件末尾补一个换行（用文件自己的行尾风格）。
+    pub final_newline: bool,
+}
+
+impl Cleanup {
+    /// 两项都关 = 不动文档（保存路径上零读零写）。
+    pub fn any(self) -> bool {
+        self.trim_trailing_ws || self.final_newline
+    }
+}
+
+/// 整理只对**不超过 32 MiB** 的文档做。
+///
+/// 整理要把全文读出来、必要时整篇替换：对 1 GiB 文档那是秒级操作，而 Ctrl+S 的
+/// 承诺是「快」。超过上限就按「未启用」处理，并在设置页的说明里如实写着。
+pub const CLEANUP_MAX_BYTES: u64 = 32 * 1024 * 1024;
+
+/// 进程内的整理开关（启动装一次；改设置立即生效）。
+static CLEANUP: std::sync::Mutex<Cleanup> = std::sync::Mutex::new(Cleanup {
+    trim_trailing_ws: false,
+    final_newline: false,
+});
+
+/// 装当前整理开关。
+pub fn set_cleanup(cleanup: Cleanup) {
+    *CLEANUP.lock().unwrap_or_else(|e| e.into_inner()) = cleanup;
+}
+
+/// 当前整理开关。
+pub fn cleanup() -> Cleanup {
+    *CLEANUP.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 从设置底稿算出整理开关（纯函数）。
+pub fn cleanup_from_settings(settings: &crate::settings::Settings) -> Cleanup {
+    Cleanup {
+        trim_trailing_ws: crate::settings_schema::bool_or(
+            settings,
+            "trim_trailing_whitespace_on_save",
+            false,
+        ),
+        final_newline: crate::settings_schema::bool_or(settings, "ensure_final_newline", false),
+    }
+}
+
+/// 按开关整理一份文本（纯函数；返回 `Vec<u8>`，没变化时与输入等长同内容）。
+///
+/// - `trim_trailing_ws`：删掉每个行尾 `\n` / `\r\n` / `\r` 之前的空格与制表符，
+///   以及文件最后一行末尾的同类空白；
+/// - `final_newline`：若最后一行非空且末尾不是换行，补上**文件自己的**行尾风格
+///   （出现 `\r\n` 就用 `\r\n`，否则 `\n`；只有 `\r` 的文件补 `\r`）。
+pub fn clean_for_save(bytes: &[u8], cleanup: Cleanup) -> Vec<u8> {
+    if !cleanup.any() {
+        return bytes.to_vec();
+    }
+    let mut out = Vec::with_capacity(bytes.len() + 2);
+    let mut i = 0;
+    // 逐行复制：翻到行尾符时先退掉本行末尾的空白（只退本行复制进来的部分）。
+    let mut line_start = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\n' | b'\r' => {
+                let mut end = i;
+                if cleanup.trim_trailing_ws {
+                    while end > line_start && matches!(bytes[end - 1], b' ' | b'\t') {
+                        end -= 1;
+                    }
+                }
+                out.extend_from_slice(&bytes[line_start..end]);
+                // 行尾符原样保留（`\r\n` 两个字节）。
+                if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+                    out.extend_from_slice(b"\r\n");
+                    i += 2;
+                } else {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+                line_start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    // 最后一行（文件末尾没有换行）。
+    let mut end = bytes.len();
+    if cleanup.trim_trailing_ws {
+        while end > line_start && matches!(bytes[end - 1], b' ' | b'\t') {
+            end -= 1;
+        }
+    }
+    out.extend_from_slice(&bytes[line_start..end]);
+
+    if cleanup.final_newline && !out.is_empty() && !matches!(out.last(), Some(b'\n' | b'\r')) {
+        if out.windows(2).any(|w| w == b"\r\n") {
+            out.extend_from_slice(b"\r\n");
+        } else if out.contains(&b'\r') {
+            out.push(b'\r');
+        } else {
+            out.push(b'\n');
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,5 +315,61 @@ mod tests {
         assert_eq!(encoding_target("utf16be"), Some(Encoding::Utf16Be));
         assert_eq!(eol_target("cr"), Some(Basic::Cr));
         assert_eq!(eol_target("nope"), None);
+    }
+
+    fn trim_only() -> Cleanup {
+        Cleanup {
+            trim_trailing_ws: true,
+            final_newline: false,
+        }
+    }
+
+    fn newline_only() -> Cleanup {
+        Cleanup {
+            trim_trailing_ws: false,
+            final_newline: true,
+        }
+    }
+
+    #[test]
+    fn trailing_whitespace_is_trimmed_before_every_line_break() {
+        let c = trim_only();
+        assert_eq!(clean_for_save(b"a  \nb\t\nc  ", c), b"a\nb\nc");
+        assert_eq!(clean_for_save(b"a  \r\nb\t\r\n", c), b"a\r\nb\r\n");
+        assert_eq!(clean_for_save(b"a  \rb\t\r", c), b"a\rb\r");
+        // 行首 / 行内空白不动。
+        assert_eq!(clean_for_save(b"  a b  \n", c), b"  a b\n");
+        // 两项都关 = 逐字节原样。
+        let off = Cleanup::default();
+        assert_eq!(clean_for_save(b"a  \nb", off), b"a  \nb");
+    }
+
+    #[test]
+    fn the_final_newline_uses_the_files_own_eol_style() {
+        let c = newline_only();
+        assert_eq!(clean_for_save(b"a", c), b"a\n");
+        assert_eq!(clean_for_save(b"a\r\nb", c), b"a\r\nb\r\n");
+        assert_eq!(clean_for_save(b"a\rb", c), b"a\rb\r");
+        // 已经有换行 / 空文件不动。
+        assert_eq!(clean_for_save(b"a\n", c), b"a\n");
+        assert_eq!(clean_for_save(b"a\r\n", c), b"a\r\n");
+        assert_eq!(clean_for_save(b"", c), b"");
+        // 先 trim 再补换行：`"a  "` → `"a\n"`。
+        let both = Cleanup {
+            trim_trailing_ws: true,
+            final_newline: true,
+        };
+        assert_eq!(clean_for_save(b"a  ", both), b"a\n");
+    }
+
+    #[test]
+    fn cleanup_settings_are_off_by_default_and_readable() {
+        assert!(!cleanup_from_settings(&crate::settings::Settings::default()).any());
+        let s = crate::settings::Settings::parse(
+            "trim_trailing_whitespace_on_save=true\nensure_final_newline=on\n",
+        );
+        let c = cleanup_from_settings(&s);
+        assert!(c.trim_trailing_ws);
+        assert!(c.final_newline);
     }
 }

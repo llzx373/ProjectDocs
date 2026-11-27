@@ -222,8 +222,8 @@
    `indent.width`；下次保存：`convert_limit_mb`）。
 3. **P3 文件/编码/保存**：转码目标、上限、自动保存、备份。
    **进行中**：`save_encoding_target` / `save_eol_target`（新缓冲默认保存格式，下次打开）、
-   `backup_on_exit` / `backup_keep_days`（立即生效）与 `convert_limit_mb` 已接入；
-   自动保存仍未实现。
+   `backup_on_exit` / `backup_keep_days`、`trim_trailing_whitespace_on_save` /
+   `ensure_final_newline`（立即生效）与 `convert_limit_mb` 已接入；自动保存仍未实现。
 4. **P4 搜索/侧栏/标签**。
 5. **P5 键位自定义**（含冲突检测）。
 6. **P6 设置文件迁移、未知键保留、导入/导出**。
