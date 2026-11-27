@@ -1477,11 +1477,12 @@ pub struct WindowRun {
     /// 放在窗口这一侧是因为标题栏只有一个 —— 它显示的是「当前这个文档」的标题，
     /// 而「当前是哪个」这件事由 `documents.active()` 决定。
     pub title_base: String,
-    /// **P5**：标题栏当前是否显示着 `*`。
+    /// **P5**：标题栏当前显示着的那一整串字（含 `* ` 前缀）。
     ///
-    /// 只在**跨过一次变化**时才调 `SetWindowTextW`：拖窗口、滚动、按键都不是
-    /// 「标题变了」，每帧调一次会让 `WM_SETTEXT` 进入热路径（它会走一遍窗口过程）。
-    pub title_dirty_shown: bool,
+    /// **B09**：原来只记「是否显示 `*`」，于是另存为换了 `title_base` 而 dirty
+    /// 仍为 false 时 `refresh_title` 会早退，标题一直停在旧路径。记整串之后，
+    /// 「模板变了」与「dirty 变了」都会触发一次 `SetWindowTextW`。
+    pub title_shown: String,
     /// **P6**：关窗确认面板是否开着（`WM_CLOSE` 投过来、用户还没回答）。
     ///
     /// 它是「模态性」的唯一状态：面板开着时，`WM_CLOSE` 只画面板、`--save-as` 不执行。
@@ -5955,7 +5956,7 @@ pub fn run_window(
         committed,
         index_timer: timer,
         title_base: title.to_string(),
-        title_dirty_shown: false,
+        title_shown: String::new(),
         asking_close: false,
         quit_after_save: false,
         force_quit: false,
@@ -11837,6 +11838,26 @@ pub fn poll_save(hwnd: HWND, run: &mut WindowRun) -> bool {
                     // 路径还是要换（字节确实写到新路径去了），只是不收口内容。
                     buf.set_path(target.clone());
                     run.title_base = format!("ProjectDocs — {}", target.display());
+                    // **B09**：路径变了，标签名/状态栏文件名/标题模板都要跟着换；
+                    // 内容仍 dirty，所以标题保留 `*`。
+                    let name = target
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| target.display().to_string());
+                    let bytes = buf
+                        .opened
+                        .doc
+                        .as_ref()
+                        .map(|d| d.committed_len())
+                        .unwrap_or_default();
+                    with_cell(|c| {
+                        if let Some(s) = c.state.as_mut() {
+                            s.status_parts.file_name = name;
+                            s.status_parts.bytes = bytes;
+                        }
+                    });
+                    refresh_tabs(run);
+                    refresh_title(hwnd, run);
                     set_save_status(Some(
                         "已另存到磁盘（保存期间的新改动仍未保存）".into(),
                     ));
@@ -12179,8 +12200,6 @@ fn settle_save_as(run: &mut WindowRun, target: &std::path::Path) {
     buf.watch.rebless(target);
     // 标题栏模板同样换掉：`ProjectDocs — <路径>`。
     run.title_base = format!("ProjectDocs — {}", target.display());
-    // 标题栏的「当前是否显示着 *」与新的模板对齐（下面是强制重发标题）。
-    run.title_dirty_shown = !run.title_dirty_shown;
     // 状态栏的**静态段**也要换（文件名 + 字节数）。`--save-as` 之后字节数也可能变。
     let bytes = buf
         .opened
@@ -12200,6 +12219,8 @@ fn settle_save_as(run: &mut WindowRun, target: &std::path::Path) {
     // **阶段六批次 4**：另存为会清撤销栈（`adopt_saved_file_with(..., false)`），
     // 工具栏的撤销 / 重做可用态要立刻跟上，不能等下一次按键。
     publish_toolbar_ctx(run.hwnd, run);
+    // **B09**：标签名也要跟着新路径换（状态栏静态段已在上面的 `with_cell` 里换）。
+    refresh_tabs(run);
 }
 
 // ── P6：未保存确认 ─────────────────────────────────────────────────────────
@@ -12667,9 +12688,6 @@ fn refresh_title(hwnd: HWND, run: &mut WindowRun) {
     // **批次 1.1**：`*` 跟着**当前文档**的脏标记。单文档时与旧版恒等。
     // 1.2 切换标签时要调一次本函数（`title_base` 会跟着换）。
     let dirty = run.documents.active().is_some_and(|b| b.is_dirty());
-    if dirty == run.title_dirty_shown {
-        return;
-    }
     // `* ` 放在**文件名之前**（`ProjectDocs — *a.txt`）还是最前面？
     //
     // 选最前面（`* ProjectDocs — a.txt`）：窗口管理器在任务栏缩略图里常把标题
@@ -12679,10 +12697,13 @@ fn refresh_title(hwnd: HWND, run: &mut WindowRun) {
     } else {
         run.title_base.clone()
     };
-    run.title_dirty_shown = dirty;
-    if let Ok(wide) = projectdocs_platform::set_window_text(hwnd, &title) {
-        let _ = wide;
+    // **B09**：比较整串，不只比较 dirty。另存为只换 `title_base`（dirty 不变），
+    // 旧实现会在这里早退，标题停在旧路径。
+    if title == run.title_shown {
+        return;
     }
+    let _ = projectdocs_platform::set_window_text(hwnd, &title);
+    run.title_shown = title;
 }
 
 /// 打开 `Ctrl+G` 输入条。
@@ -14810,7 +14831,7 @@ mod tests {
             committed: true,
             index_timer: None,
             title_base: "ProjectDocs — test".into(),
-            title_dirty_shown: false,
+            title_shown: String::new(),
             asking_close: false,
             quit_after_save: false,
             force_quit: false,
@@ -15639,22 +15660,46 @@ mod tests {
     }
 
     #[test]
-    fn save_as_settlement_moves_the_status_parts_to_the_new_name() {
-        // 「另存为之后状态栏文件名要变」—— 这条测的是 `settle_save_as` 的那几行
-        // 赋值，不碰 `HWND`（它只改 `WindowRun` 与 `AppState`）。
-        //
-        // 用法：把 `AppState` 装进全局槽（`set_content` 就干这个），再调
-        // `settle_save_as` 的**核心赋值规则**。
-        let new = std::path::Path::new(r"F:\out\renamed.txt");
-        let name = new
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        assert_eq!(name, "renamed.txt");
-        // `title_base` 的规则与 `main` 拼启动标题时**同一条**。
-        let title = format!("ProjectDocs — {}", new.display());
-        assert_eq!(title, r"ProjectDocs — F:\out\renamed.txt");
-        assert!(title.contains("renamed.txt"));
+    fn save_as_dirty_updates_title_tabs_and_status() {
+        // **B09**：另存为换了 path/title_base；标题、标签名、状态栏文件名必须
+        // 同步，即使文档已经不 dirty（旧实现此时会在 refresh_title 里早退）。
+        let gate = with_cell_test();
+        let source = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "save-as-src",
+            ".txt",
+            b"aa\n",
+        );
+        let target = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "save-as-dst",
+            ".txt",
+            b"",
+        );
+        let mut run = run_with_one_document(&source);
+        run.chrome = crate::chrome_mode::ChromeMode::Modern;
+        make_dirty(&mut run, 0);
+        settle_save_as(&mut run, target.path());
+        refresh_title(HWND(std::ptr::null_mut()), &mut run);
+        let name = target.path().file_name().unwrap().to_string_lossy();
+        assert!(
+            run.title_shown.contains(name.as_ref()),
+            "标题必须换成新路径：{}",
+            run.title_shown
+        );
+        assert!(
+            !run.title_shown.starts_with('*'),
+            "另存为成功后不应再有 *：{}",
+            run.title_shown
+        );
+        with_cell(|c| {
+            let s = c.state.as_ref().unwrap();
+            let tab = s.tabs.as_ref().expect("modern 单文档也有标签标题");
+            let text = String::from_utf16_lossy(&tab.titles[0]);
+            assert!(text.contains(name.as_ref()), "标签名必须是新文件名：{text}");
+            assert_eq!(s.status_parts.file_name, name.to_string());
+        });
+        drop(gate);
     }
 
     // ══════════════════════════════════════════════════════════════════

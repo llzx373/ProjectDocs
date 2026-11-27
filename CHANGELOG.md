@@ -6,6 +6,22 @@
 
 ## [未发布]
 
+> ### 修复（另存为后标题/标签/状态栏停在旧路径）—— 比较整串标题
+>
+> `refresh_title` 只在 `dirty != title_dirty_shown` 时才 `SetWindowTextW`。另存为
+> 只换 `title_base`、dirty 不变（保存成功后是 false），于是标题早退在旧路径；
+> `settle_save_as` 也没刷新标签名；「保存期间有新编辑」分支同样漏了状态栏/标签。
+>
+> **改动**：
+> 1. `title_dirty_shown: bool` → `title_shown: String`；`refresh_title` 比较
+>    完整的 `* ProjectDocs — path` 串，模板或 dirty 任一变化都会重发。
+> 2. `settle_save_as` 末尾 `refresh_tabs`；edited_during 另存为分支也更新
+>    `status_parts.file_name/bytes`、`refresh_tabs`、`refresh_title`。
+>
+> **验证**：新增 `save_as_dirty_updates_title_tabs_and_status`（dirty 文档另存为
+> 后标题/标签/状态栏都换成新文件名，且没有 `*`）；`cargo test -p
+> projectdocs-shell` **940 passed / 0 failed**。
+
 > ### 修复（点预览/搜索条/状态栏穿透到正文）—— 覆盖层先吞点击
 >
 > `apply_click` 只问 chrome/标签/树/结果/大纲，然后直接落到正文。点预览那一列、
