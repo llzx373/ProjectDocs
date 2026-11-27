@@ -1560,6 +1560,9 @@ pub struct WindowRun {
     /// **A01（REVIEW P0-1）**：关窗时的「逐个确认未保存标签」会话
     /// （`None` = 没有关窗会话；普通的 Ctrl+W 关标签仍只走 `closing_tab`）。
     pub close_session: Option<CloseSession>,
+    /// **A06**：面板打开那一刻的关窗上下文。回答时用它，而不是用「回答这一刻的
+    /// active」重算 —— 否则面板问 A、期间切到 B，S/N 会作用到 B。
+    pub asking_ctx: Option<crate::close::CloseContext>,
     /// **批次 2.1（PLAN §4 / FR-6.1）**：文件树侧边栏（`None` = 侧边栏关着）。
     ///
     /// # 它**只在 `Ctrl+B` 之后才存在** —— 这是铁律 2 的执行点
@@ -5862,6 +5865,7 @@ pub fn run_window(
         preview: None,
         closing_tab: None,
         close_session: None,
+        asking_ctx: None,
         // **批次 2.1**：启动时**没有**文件树（连 `Tree::new` 都没调）——
         // 这是铁律 2 在代码上的形状：一个 `None` 值，零次 IO。
         tree: None,
@@ -7509,43 +7513,31 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_CHAR => {
-            // **阶段六批次 3**：菜单开着时，任何字符都不许进文档（也不许进
-            // 输入条 —— 那时菜单层比它们高）。这一条是「菜单开着时打字不进文档」
-            // 的可执行落点。
-            if with_cell(|c| {
-                c.state
-                    .as_ref()
-                    .is_some_and(|s| s.menu.focus != crate::menu::Focus::Document)
-            }) {
-                return LRESULT(0);
-            }
-            // **P4b**：正文区现在收可打印字符；输入条模式下收数字。
-            //
-            // 控制字符一律**不在这里**处理（`is_control` 分支为空）：`Enter` /
-            // `Esc` / `Backspace` 走 `WM_KEYDOWN`。中文输入法下 `WM_CHAR` 对这几个键
-            // 的语义不稳（有的 IME 吐 `\r`、有的什么都不吐、有的把 `\x08` 当成
-            // 「删掉一个拼音字母」），按键路径由虚拟键决定、与 IME 无关。
+            // **A06**：字符与按键走同一张模式表。关窗确认面板开着时一个字符都不能
+            // 进文档（否则按 S 会同时插入 s，保存快照不含它 → edited_during 留在
+            // 面板里）。菜单开着时同理。
             let ch = (wparam.0 & 0xFFFF) as u16;
             if let Some(c) = char::from_u32(u32::from(ch)) {
                 if c.is_control() {
-                    // 见上：由 `WM_KEYDOWN` 处理。
-                } else if with_cell(|s| s.state.as_ref().is_some_and(|st| st.prompt.is_some())) {
-                    // 输入条开着：字符进输入条，**绝不**进文档。
-                    post_request(ScrollOp::Char(c));
-                } else if with_cell(|s| {
-                    s.state.as_ref().is_some_and(|st| st.search_bar.is_some())
-                }) {
-                    // **P7**：搜索条开着：字符进搜索框，**绝不**进文档
-                    // （`ScrollOp::SearchChar` 与输入条的 `Char` 分成两个变体，
-                    // 让「进哪条通道」在类型上可见）。
-                    post_request(ScrollOp::SearchChar(c));
-                } else if with_cell(|s| s.state.as_ref().is_some_and(|st| st.quick.is_some())) {
-                    // **批次 2.2**：快速打开开着：字符进查询串，**绝不**进文档。
-                    // 与搜索条同一个理由，而这里更重要的一点是**建立清单期间**
-                    // 也走这一支 —— 那时用户已经在打字了，而清单还没建好。
-                    post_request(ScrollOp::QuickChar(c));
+                    // 控制字符由 `WM_KEYDOWN` 处理（见下）。
                 } else {
-                    post_request(ScrollOp::TypeChar(c));
+                    let route = with_cell(|cell| {
+                        let s = cell.state.as_ref();
+                        char_route(
+                            s.is_some_and(|s| s.menu.focus != crate::menu::Focus::Document),
+                            s.is_some_and(|s| s.close_prompt.is_some()),
+                            s.is_some_and(|s| s.prompt.is_some()),
+                            s.is_some_and(|s| s.search_bar.is_some()),
+                            s.is_some_and(|s| s.quick.is_some()),
+                        )
+                    });
+                    match route {
+                        CharRoute::Swallow => {}
+                        CharRoute::Prompt => post_request(ScrollOp::Char(c)),
+                        CharRoute::Search => post_request(ScrollOp::SearchChar(c)),
+                        CharRoute::Quick => post_request(ScrollOp::QuickChar(c)),
+                        CharRoute::Type => post_request(ScrollOp::TypeChar(c)),
+                    }
                 }
             }
             LRESULT(0)
@@ -7636,6 +7628,12 @@ unsafe extern "system" fn wnd_proc(
                     p
                 });
                 if pending {
+                    // **A06**：确认面板开着时，单独 Alt 不能把菜单层拉起来。
+                    if with_cell(|c| {
+                        c.state.as_ref().is_some_and(|s| s.close_prompt.is_some())
+                    }) {
+                        return LRESULT(0);
+                    }
                     let menu_open = with_cell(|c| {
                         c.state
                             .as_ref()
@@ -8359,6 +8357,42 @@ pub enum EditKey {
     SkipNextOccurrence,
 }
 
+/// **A06**：`WM_CHAR` 的字符去向。键盘（`key_ops`）与字符通道必须用同一张表，
+/// 否则「面板上按 S 不进文档、但字符 s 进了」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CharRoute {
+    /// 菜单 / 关窗确认面板：字符一律吞掉。
+    Swallow,
+    /// `Ctrl+G` 输入条。
+    Prompt,
+    /// 搜索条。
+    Search,
+    /// 快速打开。
+    Quick,
+    /// 正文。
+    Type,
+}
+
+fn char_route(
+    menu_open: bool,
+    close_prompt: bool,
+    prompt: bool,
+    search: bool,
+    quick: bool,
+) -> CharRoute {
+    if menu_open || close_prompt {
+        CharRoute::Swallow
+    } else if prompt {
+        CharRoute::Prompt
+    } else if search {
+        CharRoute::Search
+    } else if quick {
+        CharRoute::Quick
+    } else {
+        CharRoute::Type
+    }
+}
+
 /// **阶段六批次 3**：菜单层对一条按键的处理结果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MenuKeyRoute {
@@ -8616,6 +8650,8 @@ fn search_replace_mode() -> bool {
 /// 打开 / 关闭关窗确认面板（唯一的写入点，两处状态一起改）。
 fn note_close_prompt(run: &mut WindowRun, open: bool) {
     run.asking_close = open;
+    // **A06**：打开这一刻冻结上下文；回答时不再看 active。
+    run.asking_ctx = open.then(|| close_context(run));
     with_cell(|c| {
         let Some(s) = c.state.as_mut() else {
             return;
@@ -8681,6 +8717,23 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
     //    而那个 `s` 还同时是「保存并退出」。
     // ② 面板上给的是三个键（S / N / Esc），其余一律吞掉：一个开着的问题不该被
     //    「随便按了个键」解雇。
+    // **A06**：关窗确认面板是**最高优先级**的输入模式，必须排在预览/大纲/结果之前。
+    // 面板只认 `S` / `N` / `Esc`；其余一律吞掉。`WM_CHAR` 走同一张 `CharRoute` 表。
+    if close_prompt_open() {
+        if vk == K::VK_ESCAPE.0 {
+            return vec![ScrollOp::CancelClose];
+        }
+        let ch = match vk {
+            v if v == K::VK_S.0 => Some('s'),
+            v if v == K::VK_N.0 => Some('n'),
+            _ => None,
+        };
+        return match ch.and_then(crate::close::CloseChoice::from_key) {
+            Some(c) => vec![ScrollOp::CloseChoice(c)],
+            None => Vec::new(),
+        };
+    }
+
     // **批次 3.2**：`Ctrl+Shift+F` —— 项目搜索。
     //
     // # 为什么它排在**三层拦截之前**
@@ -8776,23 +8829,6 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
             v if v == K::VK_NEXT.0 => return vec![ScrollOp::ResultsScroll(1)],
             _ => {}
         }
-    }
-
-    if close_prompt_open() {
-        if vk == K::VK_ESCAPE.0 {
-            return vec![ScrollOp::CancelClose];
-        }
-        // `WM_KEYDOWN` 只给虚拟键，没有字符。面板只认 `S` / `N` 两个字母键，
-        // 所以这里按虚拟键直接映射（与 `CloseChoice::from_key` 的语义一致）。
-        let ch = match vk {
-            v if v == K::VK_S.0 => Some('s'),
-            v if v == K::VK_N.0 => Some('n'),
-            _ => None,
-        };
-        return match ch.and_then(crate::close::CloseChoice::from_key) {
-            Some(c) => vec![ScrollOp::CloseChoice(c)],
-            None => Vec::new(),
-        };
     }
 
     // **P7**：搜索条是**第三级**模式拦截（关窗面板 > 输入条 > 搜索条）。
@@ -9571,6 +9607,7 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
             // `closing_tab`/`close_session`，下一次关窗的 S/N 会配对上一次的标签。
             run.closing_tab = None;
             run.close_session = None;
+            run.asking_ctx = None;
             note_close_prompt(run, false);
             refresh_tabs(run);
             invalidate(hwnd, DirtyRegion::body_and_status());
@@ -10590,6 +10627,11 @@ fn apply_click(
     alt: bool,
     ctrl: bool,
 ) {
+    // **A06**：关窗确认面板是真模态 —— 点标签/树/工具栏/正文一律吞掉。
+    // 否则面板问 A、用户点 B 之后按 N，回答会作用到 B（或关掉 A 的标签）。
+    if run.asking_close {
+        return;
+    }
     // ── 阶段六批次 1：窗口 chrome **最先问** ────────────────────────────
     //
     // # 为什么它在浮层之前
@@ -12171,7 +12213,11 @@ fn request_close(hwnd: HWND, run: &mut WindowRun) {
 /// | `note_close_prompt(run, false)` | 面板必须先消失 —— 下面的 `close_tab_now` 会触发整窗重绘，若面板还开着就会再画一帧问题 |
 /// | 读 `closing_tab` | 只有在这里读，才能保证它一定与面板的**这一次**回答配对 |
 fn apply_close_choice(hwnd: HWND, run: &mut WindowRun, choice: crate::close::CloseChoice) {
-    let ctx = close_context(run);
+    // **A06**：用面板打开那一刻的上下文，不用「回答这一刻」的 active。
+    let ctx = run
+        .asking_ctx
+        .take()
+        .unwrap_or_else(|| close_context(run));
     let action = crate::close::resolve(choice, &ctx);
     // **批次 1.2**：取走「这次问的是哪个标签」。取走（而不是读）是因为它必须
     // 与面板的这一次回答**一一配对** —— 留下一个没被消费的 `Some(i)` 会让
@@ -14564,6 +14610,7 @@ mod tests {
             preview: None,
             closing_tab: None,
         close_session: None,
+        asking_ctx: None,
             // **批次 2.1**：测试里也不建树 —— 与启动路径同一个初值。
             tree: None,
             tree_scroll: 0,
@@ -16165,6 +16212,99 @@ mod tests {
         assert!(write_exit_backup_at(&mut run, 1, Some(&dir)).is_some());
         let n = std::fs::read_dir(&dir).unwrap().count();
         assert_eq!(n, 2, "两个脏缓冲必须各有一份备份");
+        drop(gate);
+    }
+
+    #[test]
+    fn close_prompt_owns_escape_over_overlays() {
+        // **A06**：结果列表 / 预览都排在关窗面板之前过；面板开着时 Esc 必须只取消面板。
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "close-modal-key",
+            ".txt",
+            b"aa\nbb\n",
+        );
+        let mut run = run_with_one_document(&file);
+        with_cell(|c| {
+            let s = c.state.as_mut().unwrap();
+            s.close_prompt = Some(view::to_wide("要保存吗？（S / N / Esc）"));
+            s.results = Some(view::ResultsPanel {
+                layout: crate::results::Layout::default(),
+                title: vec![],
+                rows: vec![],
+                hits: vec![],
+                selected: None,
+                footer: None,
+                state: crate::results::State::Empty,
+            });
+            s.preview = Some(view::PreviewPanel {
+                panel: None,
+                title: vec![],
+                header_height: 0,
+                rows: vec![],
+                first_row: 0,
+                scroll: 0,
+                total_rows: None,
+                empty_reason: None,
+            });
+        });
+        use windows::Win32::UI::Input::KeyboardAndMouse as K;
+        assert_eq!(
+            key_ops(K::VK_ESCAPE.0, false, false, false, false),
+            vec![ScrollOp::CancelClose],
+            "关窗面板必须抢在预览/结果之前收 Esc"
+        );
+        assert_eq!(
+            key_ops(K::VK_RETURN.0, false, false, false, false),
+            Vec::<ScrollOp>::new(),
+            "面板只认 S/N/Esc，Enter 不能打开结果"
+        );
+        drop(gate);
+    }
+
+    #[test]
+    fn char_route_swallows_everything_under_the_close_prompt() {
+        // **A06**：字符通道与按键通道同一张表；面板/菜单开着时一律 Swallow。
+        assert_eq!(char_route(true, false, false, false, false), CharRoute::Swallow);
+        assert_eq!(char_route(false, true, false, false, false), CharRoute::Swallow);
+        assert_eq!(char_route(false, true, true, true, true), CharRoute::Swallow);
+        assert_eq!(char_route(false, false, true, true, true), CharRoute::Prompt);
+        assert_eq!(char_route(false, false, false, true, true), CharRoute::Search);
+        assert_eq!(char_route(false, false, false, false, true), CharRoute::Quick);
+        assert_eq!(char_route(false, false, false, false, false), CharRoute::Type);
+    }
+
+    #[test]
+    fn close_prompt_blocks_body_mouse() {
+        // **A06**：面板开着时点正文不能移动光标（否则用户点 B 的选区再回答）。
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "close-modal-mouse",
+            ".txt",
+            b"aa\nbb\ncc\ndd\n",
+        );
+        let mut run = run_with_one_document(&file);
+        make_dirty(&mut run, 0);
+        let hwnd = HWND(std::ptr::null_mut());
+        request_close(hwnd, &mut run);
+        assert!(run.asking_close);
+        let before = run
+            .documents
+            .active()
+            .and_then(|b| b.editing.as_ref())
+            .map(|e| e.editor.offset())
+            .unwrap();
+        apply_click(hwnd, &mut run, 40, 200, 1, false, false, false);
+        let after = run
+            .documents
+            .active()
+            .and_then(|b| b.editing.as_ref())
+            .map(|e| e.editor.offset())
+            .unwrap();
+        assert_eq!(before, after, "面板开着时点正文不能移动光标");
+        assert!(run.asking_close);
         drop(gate);
     }
 

@@ -6,6 +6,24 @@
 
 ## [未发布]
 
+> ### 修复（关窗确认面板不是真模态）—— 字符、鼠标、其他面板都抢不走它
+>
+> 面板开着时 `WM_CHAR` 仍把字符送进正文：按 `S` 会先启动保存、再把 `s` 插进文档，
+> 保存完成时 `edited_during=true`，窗口不退出还多一个 `s`。鼠标也能点标签/树/
+> 工具栏切换文档，结果/预览/大纲的 `Esc/Enter` 还排在面板之前。
+>
+> **改动**：
+> 1. 抽出 `CharRoute`：菜单/关窗面板 → Swallow；`WM_CHAR` 与 `key_ops` 共用。
+> 2. `key_ops` 的 close_prompt 分支移到预览/大纲/结果/搜索之前，面板只认 `S/N/Esc`。
+> 3. `apply_click` 在 `asking_close` 时直接吞掉点击；单独 `Alt` 不再拉起菜单栏。
+> 4. `WindowRun::asking_ctx`：面板打开时冻结 `CloseContext`，`apply_close_choice`
+>    用它而不是回答时的 active。
+>
+> **验证**：新增 `close_prompt_owns_escape_over_overlays`、
+> `char_route_swallows_everything_under_the_close_prompt`、
+> `close_prompt_blocks_body_mouse`；`cargo test -p projectdocs-shell`
+> **925 passed / 0 failed**。
+
 > ### 修复（切标签后搜索命中串到新文档）—— 搜索会话随标签关闭
 >
 > `rebuild_after_switch` 只重建标题/首屏/高亮/标签/大纲/预览，不碰 `run.search`。
