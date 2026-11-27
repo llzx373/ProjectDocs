@@ -3182,6 +3182,8 @@ fn apply_setting_live(
             crate::preview::set_panel_width(*n as i32);
             invalidate(hwnd, DirtyRegion::whole());
         }
+        // **P4**：退出时记住窗口位置 / 尺寸。
+        ("window.remember_geometry", Value::Bool(on)) => set_remember_geometry(*on),
         // **P4**：同时可见的槽位上限。
         ("tabs.max_visible", Value::Int(n)) => {
             crate::tabbar::set_max_visible(*n as usize);
@@ -6719,7 +6721,9 @@ pub fn run_window(
         .map_err(|e| format!("创建窗口失败：{e}"))?;
     trace.mark(TRACE_WINDOW_CREATED);
     // **E14**：恢复上次窗口位置（在 Show 之前，避免用户看到窗口跳一下）。
-    restore_window_geometry(hwnd);
+    if remember_geometry() {
+        restore_window_geometry(hwnd);
+    }
     // **E10**：接受拖文件进窗口。
     projectdocs_platform::accept_dropped_files(hwnd);
 
@@ -6935,6 +6939,7 @@ pub fn run_window(
     crate::search_panel::set_max_hits(prefs.search_max_hits);
     crate::tabbar::set_show_single(prefs.show_single);
     crate::tabbar::set_max_visible(prefs.max_visible_tabs);
+    set_remember_geometry(prefs.remember_geometry);
     let run = WindowRun {
         hwnd,
         documents: crate::documents::Documents::single(buffer),
@@ -8762,8 +8767,29 @@ fn geometry_file() -> Option<std::path::PathBuf> {
     )
 }
 
+/// **P4**：设置项 `window.remember_geometry` 的当前值。
+///
+/// `false` 时**既不写也不读** `window.txt`：退出不记、启动不恢复（用户可能故意要
+/// 「每次都由窗口管理器决定位置」）。
+static REMEMBER_GEOMETRY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+/// 当前是否记住窗口位置 / 尺寸。
+fn remember_geometry() -> bool {
+    REMEMBER_GEOMETRY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// 装「记住窗口位置 / 尺寸」开关。
+fn set_remember_geometry(on: bool) {
+    REMEMBER_GEOMETRY.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// **E14**：把当前窗口矩形写到 `%LOCALAPPDATA%\ProjectDocs\window.txt`。
 fn save_window_geometry(hwnd: HWND) {
+    // **P4**：关掉就一个字节都不写（连目录都不建）。
+    if !remember_geometry() {
+        return;
+    }
     let Some(path) = geometry_file() else {
         return;
     };
@@ -16557,6 +16583,7 @@ struct RuntimePrefs {
     search_max_hits: usize,
     show_single: bool,
     max_visible_tabs: usize,
+    remember_geometry: bool,
 }
 
 impl Default for RuntimePrefs {
@@ -16592,6 +16619,7 @@ impl Default for RuntimePrefs {
             search_max_hits: 1_000_000,
             show_single: false,
             max_visible_tabs: 20,
+            remember_geometry: true,
         }
     }
 }
@@ -16706,6 +16734,7 @@ fn startup_prefs() -> RuntimePrefs {
         show_single: crate::settings_schema::bool_or(&settings, "tabs.show_single", false),
         max_visible_tabs: crate::settings_schema::int_or(&settings, "tabs.max_visible", 20)
             .clamp(1, 20) as usize,
+        remember_geometry: crate::settings_schema::bool_or(&settings, "window.remember_geometry", true),
     }
 }
 
@@ -21683,6 +21712,36 @@ mod tests {
             .unwrap()
             .contains("tabs.max_visible=19"));
         assert_eq!(crate::tabbar::max_visible(), 19, "下一帧就按新上限排");
+        drop(gate);
+    }
+
+    #[test]
+    fn settings_edit_remember_geometry_applies_immediately() {
+        let gate = with_cell_test();
+        struct Guard(bool);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                set_remember_geometry(self.0);
+            }
+        }
+        let _guard = Guard(remember_geometry());
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "settings-edit-geometry",
+            ".txt",
+            b"aa\n",
+        );
+        let mut run = run_with_one_document(&file);
+        let dir = projectdocs_testutil::TempDir::new("shell/app", "settings-edit-geometry");
+        let path = dir.path().join("settings.txt");
+        let hwnd = open_settings_at(&mut run, path.clone());
+        settings_query(&mut run, hwnd, "window.remember_geometry");
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Activate));
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Adjust(1)));
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("window.remember_geometry=false"));
+        assert!(!remember_geometry(), "下一次退出不再写 window.txt");
         drop(gate);
     }
 

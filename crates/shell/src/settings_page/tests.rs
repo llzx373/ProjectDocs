@@ -840,6 +840,18 @@ fn tabs_max_visible_is_editable_and_live() {
 }
 
 #[test]
+fn remember_geometry_is_editable_and_live() {
+    let mut page = fresh_page();
+    focus_item(&mut page, "window.remember_geometry");
+    assert_eq!(page.selected_item().unwrap().value, "开");
+    let edit = edit_of(page.apply(Action::Adjust(1), 10));
+    assert_eq!(edit.value, Value::Bool(false));
+    assert_eq!(edit.apply, Apply::Live);
+    assert!(page.commit_edit(&edit));
+    assert_eq!(page.selected_item().unwrap().value, "关");
+}
+
+#[test]
 fn env_sourced_items_refuse_edits_and_explain_why() {
     let env = Env::from_pairs(&[("PDC_THEME", "monokai")]);
     let live = Live {
@@ -914,7 +926,7 @@ fn only_schema_backed_items_are_editable() {
     assert!(builtin.blocked_reason().unwrap().contains("内置"));
     let planned = page.items().iter().find(|i| i.key == "minimap").unwrap();
     assert!(planned.blocked_reason().unwrap().contains("未接线"));
-    // 三十三个已接线的键都可改（默认来源）。
+    // 三十四个已接线的键都可改（默认来源）。
     for key in [
         "theme",
         "wrap",
@@ -966,6 +978,8 @@ fn only_schema_backed_items_are_editable() {
         "tabs.show_single",
         // **P4**：同时可见的槽位上限（立即生效）。
         "tabs.max_visible",
+        // **P4**：记住窗口位置 / 尺寸（立即生效）。
+        "window.remember_geometry",
     ] {
         let item = page.items().iter().find(|i| i.key == key).unwrap();
         assert!(item.editable(), "{key} 应该可改（来源 {:?}）", item.source);

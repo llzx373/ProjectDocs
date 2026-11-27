@@ -330,6 +330,8 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
     let (close_mode, close_mode_source) = pref_enum(file, "tabs.close_button", "active");
     let (show_single, show_single_source) = pref_bool(file, "tabs.show_single", false);
     let (max_visible_tabs, max_visible_tabs_source) = pref_int(file, "tabs.max_visible", 20);
+    let (remember_geometry, remember_geometry_source) =
+        pref_bool(file, "window.remember_geometry", true);
     let (sidebar_width, sidebar_width_source) =
         pref_int(file, "sidebar.width", crate::filetree::PANEL_WIDTH);
     let (preview_width, preview_width_source) = pref_int(file, "preview.width", crate::preview::PANEL_WIDTH);
@@ -796,12 +798,15 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
         "最近文件条数（1–50）；按工作区隔离，零配置；立即生效",
         false,
     );
-    b.builtin(
+    b.add_raw(
         "window.remember_geometry",
         Category::Tabs,
-        "开（window.txt）",
+        if remember_geometry { "开" } else { "关" },
+        if remember_geometry { "true" } else { "false" },
+        remember_geometry_source,
         "true",
-        "退出时记住窗口位置/尺寸，下次启动读回",
+        "退出时记住窗口位置/尺寸，下次启动读回；关掉之后两边都不读写 window.txt；立即生效",
+        false,
     );
     b.planned(
         "restore_session",
@@ -1628,6 +1633,8 @@ pub fn display_value(key: &str, value: &crate::settings_schema::Value) -> String
         ("tabs.show_single", Value::Bool(true)) => "开".to_string(),
         ("tabs.show_single", Value::Bool(false)) => "关".to_string(),
         ("tabs.max_visible", Value::Int(n)) => format!("{n} 个"),
+        ("window.remember_geometry", Value::Bool(true)) => "开".to_string(),
+        ("window.remember_geometry", Value::Bool(false)) => "关".to_string(),
         ("sidebar.width", Value::Int(n)) => format!("{n} px（文件树）"),
         ("preview.width", Value::Int(n)) => format!("{n} px"),
         ("preview.sync_scroll", Value::Bool(true)) => "开".to_string(),
