@@ -24,4 +24,6 @@ windows = { version = "0.62", features = [
     "Win32_UI_WindowsAndMessaging",
     # **D03**：File > Open 的系统文件对话框（GetOpenFileNameW）。
     "Win32_UI_Controls_Dialogs",
+    # **E10**：拖文件进窗口（DragAcceptFiles / WM_DROPFILES）。
+    "Win32_UI_Shell",
 ] }

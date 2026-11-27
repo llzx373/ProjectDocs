@@ -6,6 +6,21 @@
 
 ## [未发布]
 
+> ### 新增（拖文件进窗口打开）
+>
+> 窗口没有登记 `DragAcceptFiles`，用户把文件从资源管理器拖进来没有任何反应。
+>
+> **改动**：
+> 1. 平台层 `accept_dropped_files` / `dropped_files`（`DragQueryFileW` +
+>    `DragFinish`），新增 `Win32_UI_Shell` feature。
+> 2. `CreateWindow` 之后登记；`WM_DROPFILES` 取出路径后投
+>    `ScrollOp::OpenPaths`，主线程逐个走 `open_into_window`（与 Ctrl+O 同一条）。
+> 3. `ScrollOp` 去掉 `Copy`（`OpenPaths` 带 `Vec<PathBuf>`），邮箱合并处改用
+>    `clone`；行为不变。
+>
+> **验证**：新增 `dropped_paths_open_as_tabs`（拖入一个路径 → 新标签并切过去）；
+> `cargo test -p projectdocs-shell` **981 passed / 0 failed**。
+
 > ### 新增（正文 I-beam 光标）
 >
 > 整个客户区都是系统箭头光标，正文里没有“可以点/可以选”的反馈。

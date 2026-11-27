@@ -593,6 +593,42 @@ pub fn show(hwnd: HWND) -> bool {
 ///
 /// 返回 `Err` 时调用方**不要**当成致命错误：标题设置失败不影响编辑正确性
 /// （NFR-2.5 的同一条纪律），用户最多看到一个过时的标题。
+/// **E10**：允许把文件拖进窗口（`WM_DROPFILES`）。
+pub fn accept_dropped_files(hwnd: HWND) {
+    use windows::Win32::UI::Shell::DragAcceptFiles;
+    // SAFETY: hwnd 由调用方保证有效；只登记一次，无返回值。
+    unsafe { DragAcceptFiles(hwnd, true) };
+}
+
+/// **E10**：取出一次拖放的全部路径并结束这次 drop。
+pub fn dropped_files(drop: windows::Win32::UI::Shell::HDROP) -> Vec<std::path::PathBuf> {
+    use windows::Win32::UI::Shell::{DragFinish, DragQueryFileW};
+    let count = {
+        // SAFETY: drop 是系统在 WM_DROPFILES 里给的句柄。
+        unsafe { DragQueryFileW(drop, 0xFFFF_FFFF, None) }
+    };
+    let mut out = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        let len = {
+            // SAFETY: 同上；传 None 只问长度。
+            unsafe { DragQueryFileW(drop, i, None) }
+        };
+        let mut buf = vec![0u16; len as usize + 1];
+        let got = {
+            // SAFETY: 缓冲区足够长；系统写入 NUL 结尾。
+            unsafe { DragQueryFileW(drop, i, Some(&mut buf)) }
+        };
+        if got > 0 {
+            out.push(std::path::PathBuf::from(String::from_utf16_lossy(
+                &buf[..got as usize],
+            )));
+        }
+    }
+    // SAFETY: 同一 drop 句柄只结束一次。
+    unsafe { DragFinish(drop) };
+    out
+}
+
 /// **D03**：弹系统「打开文件」对话框，返回用户选中的路径（取消 = `None`）。
 ///
 /// 在**主线程**同步调用；对话框自己跑消息循环，调用期间本窗口不处理输入 ——

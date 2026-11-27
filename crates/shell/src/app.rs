@@ -59,7 +59,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, GetClientRect, IsZoomed, PostQuitMessage, WM_ACTIVATE, WM_CHAR, WM_CLOSE,
     WM_DESTROY, WM_DPICHANGED, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_SETCURSOR,
+    WM_SETCURSOR, WM_DROPFILES,
     WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP,
     WM_TIMER, WM_VSCROLL, NCCALCSIZE_PARAMS,
 };
@@ -5960,6 +5960,8 @@ pub fn run_window(
     trace.mark(TRACE_WINDOW_CREATED);
     // **E14**：恢复上次窗口位置（在 Show 之前，避免用户看到窗口跳一下）。
     restore_window_geometry(hwnd);
+    // **E10**：接受拖文件进窗口。
+    projectdocs_platform::accept_dropped_files(hwnd);
 
     // 断言「不可见」这件事本身：这是启动顺序能被验证的前提，
     // 也是「CreateWindowExW 不带 WS_VISIBLE」这条纪律的唯一可执行检查。
@@ -8094,6 +8096,16 @@ unsafe extern "system" fn wnd_proc(
             handle_key(hwnd, wparam, lparam);
             LRESULT(0)
         }
+        // **E10**：把拖进来的路径交给主线程，逐个 open_into_window。
+        WM_DROPFILES => {
+            let paths = projectdocs_platform::dropped_files(
+                windows::Win32::UI::Shell::HDROP(wparam.0 as _),
+            );
+            if !paths.is_empty() {
+                post_request(ScrollOp::OpenPaths(paths));
+            }
+            LRESULT(0)
+        }
         WM_CHAR => {
             // **A06**：字符与按键走同一张模式表。关窗确认面板开着时一个字符都不能
             // 进文档（否则按 S 会同时插入 s，保存快照不含它 → edited_during 留在
@@ -8688,7 +8700,7 @@ unsafe extern "system" fn wnd_proc(
 ///
 /// 所以窗口过程**只做三件事**：读键码/鼠标坐标 → 投一个 `ScrollOp` → 返回。
 /// 真正的编辑、重排、失效全部发生在主线程的消息间隙（[`run_op`]）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScrollOp {
     /// 滚动或跳转。
     Scroll(crate::scroll::ScrollRequest),
@@ -8729,6 +8741,8 @@ pub enum ScrollOp {
     },
     /// **D03**：弹系统「打开文件」对话框。
     OpenFile,
+    /// **E10**：拖放进来的一批路径。
+    OpenPaths(Vec<std::path::PathBuf>),
     /// **D04**：新建临时无标题文档。
     NewFile,
     /// **P5**：`Ctrl+S` —— 保存。
@@ -10037,13 +10051,13 @@ pub fn take_op() -> Option<ScrollOp> {
     // 两类可合并的动作，判据写在 `coalescible` 一处：
     //   ① `Scroll(_)`      —— 滚动（R5 起）；
     //   ② `ClickAt{drag}`  —— 拖动（本修复）。
-    let mut last = None;
+    let mut last: Option<usize> = None;
     for (i, op) in q.iter().enumerate() {
         if coalescible(op) {
             // 前一个可合并项与它同类时，保留后面这个；不同类时先把前一段交出去。
             match last {
                 Some(prev) if !same_kind(&q[prev], op) => {
-                    let merged = q[prev];
+                    let merged: ScrollOp = (*q)[prev].clone();
                     q.drain(0..=prev);
                     return Some(merged);
                 }
@@ -10051,7 +10065,7 @@ pub fn take_op() -> Option<ScrollOp> {
             }
         } else {
             if let Some(idx) = last.take() {
-                let merged = q[idx];
+                let merged: ScrollOp = (*q)[idx].clone();
                 q.drain(0..=idx);
                 return Some(merged);
             }
@@ -10059,7 +10073,7 @@ pub fn take_op() -> Option<ScrollOp> {
         }
     }
     let idx = last.unwrap_or(0);
-    let op = q[idx];
+    let op: ScrollOp = (*q)[idx].clone();
     q.drain(0..=idx);
     Some(op)
 }
@@ -10403,6 +10417,19 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
         } => apply_click(hwnd, run, x, y, clicks, drag, alt, ctrl, shift),
         // ── P5：保存 ───────────────────────────────────────────────────
         ScrollOp::OpenFile => open_file_dialog(hwnd, run),
+        ScrollOp::OpenPaths(paths) => {
+            for path in paths {
+                let _ = open_into_window(
+                    hwnd,
+                    run,
+                    &path.to_string_lossy(),
+                    false,
+                    true,
+                    None,
+                    true,
+                );
+            }
+        }
         ScrollOp::NewFile => new_untitled(hwnd, run),
         ScrollOp::Save => {
             let _ = start_save(hwnd, run);
@@ -16713,6 +16740,30 @@ mod tests {
     }
 
     #[test]
+    fn dropped_paths_open_as_tabs() {
+        // **E10**：WM_DROPFILES 取出的路径走同一条开放路径。
+        let gate = with_cell_test();
+        let a = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "drop-a",
+            ".txt",
+            b"aa\n",
+        );
+        let b = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "drop-b",
+            ".txt",
+            b"bb\n",
+        );
+        let mut run = run_with_one_document(&a);
+        let hwnd = HWND(std::ptr::null_mut());
+        run_op(hwnd, &mut run, ScrollOp::OpenPaths(vec![b.path().to_path_buf()]));
+        assert_eq!(run.documents.len(), 2);
+        assert_eq!(run.documents.active().unwrap().path(), b.path());
+        drop(gate);
+    }
+
+    #[test]
     fn ibeam_cursor_covers_body_only() {
         // **E09**：正文区（含行号槽）是 I-beam；标题行/状态栏不是。
         assert!(cursor_is_ibeam(40, 28, 572));
@@ -20560,7 +20611,7 @@ mod tests {
     /// 但在同一模块里可见）。
     fn post_all(ops: &[ScrollOp]) {
         for op in ops {
-            post_request(*op);
+            post_request(op.clone());
         }
     }
 
@@ -20680,7 +20731,7 @@ mod tests {
             ctrl: false,
             shift: false,
         };
-        post_all(&[click, click, click]);
+        post_all(&[click.clone(), click.clone(), click]);
         let got = drain_all();
         assert_eq!(got.len(), 3, "单击不许合并，实际 {got:?}");
     }
