@@ -292,6 +292,19 @@ pub struct FrameStats {
     pub hscrollbar: Option<crate::scrollbar::Layout>,
     /// **E16**：状态栏各段的客户区 x 范围与文字（左→右）。
     pub status_segments: Vec<(i32, i32, String)>,
+    /// **P1**：这一帧画出来的设置项行数（0 = 没画设置页）。
+    ///
+    /// 与 `tabs_drawn` / `tree_rows_drawn` 同一条理由：它记的是**画出来的**那个数，
+    /// 而 `Frame::settings.rows` 说的是**想画的**那个数。两者在正常路径上相等，
+    /// 而 `PDC_DEBUG_SETTINGS=1` 与像素测试要的是前者。
+    pub settings_rows_drawn: usize,
+    /// **P1**：这一帧画出来的分类行数（0 = 没画设置页）。
+    pub settings_categories_drawn: usize,
+    /// **P1**：这一帧设置页占的高度（0 = 没画）。
+    ///
+    /// 它在无屏幕环境里证明「页面真的按正文区高度铺开」，与
+    /// `tree_panel_width` / `preview_panel_width` 同一个用法。
+    pub settings_panel_height: i32,
 }
 
 /// 绘制失败的原因（**不 panic**：画不出来应当是「窗口空着但进程活着」）。
@@ -515,6 +528,19 @@ pub struct Frame<'a> {
     /// 调用、`body_right` 不被查询）—— 于是那一帧的绘制路径与 4.2 完全相同，
     /// `scroll` / `keystroke` 基准因此不可能受影响。
     pub preview: Option<&'a PreviewPanel>,
+    /// **P1（SETTINGS-PLAN §6）**：设置页（`None` = 不画）。
+    ///
+    /// # 它是最上层的**页面**，但**不盖顶部通道**
+    ///
+    /// 页面占的是正文区（`chrome` 之下、状态栏之上），所以标签栏/菜单栏/工具栏/
+    /// 状态栏都还在 —— 用户按 `Esc` 关掉页面时看到的是「正文还在原处」。
+    /// 顶部那一条（关窗面板 / 备份提示 / 输入条 / 搜索条）在它**之后**画：
+    /// 一个「现在必须回答」的问题不该被一个页面挡住。
+    ///
+    /// # 关闭时逐字节等价
+    ///
+    /// `None` 时本文件里没有任何一个设置页分支会被走到 —— 与 P1 之前完全相同。
+    pub settings: Option<&'a SettingsPanel>,
     /// **阶段六批次 1（FR-8.1 / 8.11）**：这一帧的窗口 chrome。
     ///
     /// `None` = `--chrome=classic`，即**今天那条路径**（系统标题栏、标签栏在正文区顶部）。
@@ -1442,6 +1468,48 @@ pub struct QuickPanel {
     /// —— 两个判据给出不同答案，而那时他打开的是一个**没点过**的文件。
     /// 这个布尔在**算出候选的那一帧**写下来，于是打开时它只可能是对的。
     pub is_recent: bool,
+}
+
+/// **P1（SETTINGS-PLAN §6）**：设置页这一帧要画的东西。
+///
+/// 与 [`QuickPanel`] / [`ResultsPanel`] 完全同一个形状与同一条分工：`layout` 说
+/// **画哪儿**，其余字段说**画什么**。分开的理由也一样 —— `settings_page::Layout`
+/// 是纯几何（可以只用数字构造），文本是 GDI 要的 UTF-16。
+///
+/// # 为什么一行要拆成三列（键 / 值 / 来源）
+///
+/// 设置页的价值有一半在「这一项现在到底谁说了算」。把三者拼成一行字符串也能画，
+/// 但来源就没法按档着色、也没法右对齐 —— 而右对齐正是「值」与「来源」能一眼分开
+/// 的原因。三列各自一个矩形，绘制层不做任何测量。
+///
+/// # 它盖住正文，但**让位给顶部通道**
+///
+/// 顶部那一条（关窗确认面板 / 备份提示 / `Ctrl+G` 输入条 / 搜索条）画在设置页
+/// **之后**：关窗面板是一个「现在必须回答」的问题，任何页面都不该把它盖住。
+/// 见 `draw_frame` 里那段插入位置的注释。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingsPanel {
+    /// 这一帧的几何（`layout.rows[i]` 与 `rows[i]` 一一对应）。
+    pub layout: crate::settings_page::Layout,
+    /// 搜索行那一行字（`设置 · 搜索：…`；焦点在搜索框时末尾带光标标记）。
+    pub search: Vec<u16>,
+    /// 分类列每一行的字（下标 0 = 「全部」）。
+    pub categories: Vec<Vec<u16>>,
+    /// 一屏设置项（长度 == `layout.rows.len()`）。
+    pub rows: Vec<SettingsRow>,
+    /// 说明行（选中项的「它影响什么」+ 默认值 + P1 只读提示）。
+    pub footer: Vec<u16>,
+}
+
+/// 设置页里一行的三列文字。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SettingsRow {
+    /// 键名（左列）。
+    pub key: Vec<u16>,
+    /// 当前值（中列；「需重启」的标记由 `app::refresh_settings` 拼进这一列）。
+    pub value: Vec<u16>,
+    /// 来源标签（右列，右对齐）。
+    pub source: Vec<u16>,
 }
 
 /// **批次 3.2（PLAN §5 / FR-3.7）**：项目搜索结果列表这一帧要画的东西。
@@ -3336,6 +3404,24 @@ pub fn draw_frame(
             }
         }
 
+        // ── P1：设置页（只读）──────────────────────────────────────────
+        //
+        // # 为什么插在这里（正文/侧栏/滚动条之后、顶部通道之前）
+        //
+        // 页面占的是正文区那一整块，所以它必须盖住正文 / 侧栏 / 结果列表 / 浮层 ——
+        // GDI 没有 z 序，谁后画谁在上面。而顶部那一条（关窗面板 / 备份提示 /
+        // `Ctrl+G` 输入条 / 搜索条）画在它**之后**：关窗面板是一个「现在必须回答」
+        // 的问题，不该被一个页面挡住（打开设置页时 `app::open_settings` 已经先把
+        // 其他浮层关掉了，所以正常路径上两者不会同时出现）。
+        if let Some(panel) = frame.settings {
+            if draw_body {
+                draw_settings_panel(hdc, ui, &res, panel, scale);
+                stats.settings_rows_drawn = panel.rows.len();
+                stats.settings_categories_drawn = panel.categories.len();
+                stats.settings_panel_height = panel.layout.panel.map(|p| p.height()).unwrap_or(0);
+            }
+        }
+
         // ── R5：`Ctrl+G` 的输入条 ─────────────────────────────────────
         //
         // 画在正文区顶部，盖住第一行。用的是与状态栏同一套 `DrawTextW + DT_VCENTER`
@@ -4789,6 +4875,250 @@ fn draw_quick_panel(
                 DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_PATH_ELLIPSIS,
             );
         }
+        SelectObject(hdc, old);
+    }
+}
+
+/// **P1（SETTINGS-PLAN §6）**：把设置页画出来。
+///
+/// 画什么，按顺序（顺序 = 层级的执行点）：
+///
+/// ```text
+/// ① 页面底 + 一圈 1 px 边框（`quick_bg` / `quick_edge`）
+/// ② 左侧分类列的底（`tree_bg`）与选中分类的条（`quick_sel`）
+/// ③ 顶部搜索行（`prompt_bg` + 2 px 强调线 `prompt_edge`）
+/// ④ 设置项：选中行的底（`quick_sel`）+ 三列文字（键 / 值 / 来源）
+/// ⑤ 底部说明行（`status_bg` + `status_fg`）
+/// ```
+///
+/// # 为什么复用快速打开那三把画刷，而不是给主题加字段
+///
+/// `UiColours` 的每个字段都要在 5 套主题里各调一次（`theme::tests` 的 BGR 断言表
+/// 长度 == 字段数）。而「设置页的底」没有任何一个主题会想让它与别的 chrome 不同 ——
+/// 它和快速打开浮层是同一类东西（盖在正文上的一块面板）。复用之后，新增这个页面
+/// **一个主题字段都没加**，`theme.rs` 的穷举解构也不用动。
+///
+/// # 三列的宽度为什么按比例算
+///
+/// 绘制层拿不到字体度量（`status_font` 是非等宽的雅黑，中文与数字字宽不同），
+/// 所以「按内容宽度排版」只能靠 `GetTextExtentPoint32W` 逐行量 —— 那是每行 3 次
+/// 调用换来的几像素对齐。按 45% / 33% / 22% 切三段既够读，又把测量留给了
+/// 将来（P2 的输入框才真的需要精确宽度）。
+fn draw_settings_panel(
+    hdc: HDC,
+    ui: &crate::theme::UiColours,
+    res: &Resources,
+    panel: &SettingsPanel,
+    scale: f32,
+) {
+    /// `settings_page::Rect` → `RECT`。本文件是**唯一**做这个转换的地方 ——
+    /// `settings_page` 不认识 `windows` 的类型（与 `draw_quick_panel` 里同一个形状）。
+    fn rect(r: crate::settings_page::Rect) -> RECT {
+        RECT {
+            left: r.left,
+            top: r.top,
+            right: r.right,
+            bottom: r.bottom,
+        }
+    }
+    let Some(area) = panel.layout.panel else {
+        return;
+    };
+    if area.is_empty() {
+        return;
+    }
+    let edge = scale_px(1, scale).max(1);
+    let pad = scale_px(10, scale);
+
+    // ① 页面底 + 边框（四条 1 px 的 `FillRect` —— 不用 `FrameRect`，理由见
+    // `draw_quick_panel`：那要多建一把画刷）。
+    let _ = fill(hdc, &res.quick_bg, rect(area));
+    for band in [
+        RECT {
+            left: area.left,
+            top: area.top,
+            right: area.right,
+            bottom: area.top + edge,
+        },
+        RECT {
+            left: area.left,
+            top: (area.bottom - edge).max(area.top),
+            right: area.right,
+            bottom: area.bottom,
+        },
+        RECT {
+            left: area.left,
+            top: area.top,
+            right: area.left + edge,
+            bottom: area.bottom,
+        },
+        RECT {
+            left: (area.right - edge).max(area.left),
+            top: area.top,
+            right: area.right,
+            bottom: area.bottom,
+        },
+    ] {
+        let _ = fill(hdc, &res.quick_edge, band);
+    }
+
+    // ② 分类列：一整列底色（`tree_bg` —— 与正文底不同的一档，于是「左栏 / 右栏」
+    // 在深色主题下也分得开），选中的那一行再盖一条 `selection_bg`。
+    let _ = fill(hdc, &res.tree_bg, rect(panel.layout.category_column));
+    if let Some(sel) = panel.layout.categories.get(panel.layout.category) {
+        let _ = fill(hdc, &res.quick_sel, rect(*sel));
+    }
+
+    // ③ 搜索行。
+    let search = panel.layout.search;
+    let _ = fill(hdc, &res.prompt_bg, rect(search));
+    let _ = fill(
+        hdc,
+        &res.prompt_edge,
+        RECT {
+            left: search.left,
+            top: (search.bottom - scale_px(2, scale)).max(search.top),
+            right: search.right,
+            bottom: search.bottom,
+        },
+    );
+
+    // ④ 设置项：选中行的底先铺，再写三列字。
+    if let Some(i) = panel
+        .layout
+        .selected
+        .checked_sub(panel.layout.first_row)
+        .filter(|i| *i < panel.layout.rows.len())
+    {
+        let _ = fill(hdc, &res.quick_sel, rect(panel.layout.rows[i]));
+    }
+
+    // SAFETY: hdc 由 `draw_frame` 保证在 BeginPaint/EndPaint 之间；两处
+    // `SelectObject` 都会把旧对象选回去（与 `draw_quick_panel` 同一个形状）。
+    unsafe {
+        let old = SelectObject(hdc, res.status_font.0);
+
+        // 搜索行：与 `Ctrl+G` 输入条同一支字体、同一个 `DrawTextW` 形状。
+        let _ = SetTextColor(hdc, COLORREF(ui.status_fg));
+        let mut buf: Vec<u16> = panel.search.clone();
+        let mut rc = RECT {
+            left: search.left + pad,
+            top: search.top,
+            right: search.right.max(search.left + pad),
+            bottom: search.bottom,
+        };
+        let _ = DrawTextW(
+            hdc,
+            &mut buf[..],
+            &mut rc,
+            DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS,
+        );
+
+        // 分类列：选中项用正文前景色，其余用树的前景色（暗一档）。
+        for (i, r) in panel.layout.categories.iter().enumerate() {
+            let Some(text) = panel.categories.get(i) else {
+                continue;
+            };
+            let colour = if i == panel.layout.category {
+                ui.fg
+            } else {
+                ui.tree_fg
+            };
+            let _ = SetTextColor(hdc, COLORREF(colour));
+            let mut buf: Vec<u16> = text.clone();
+            let mut rc = RECT {
+                left: r.left + pad,
+                top: r.top,
+                right: r.right.max(r.left + pad),
+                bottom: r.bottom,
+            };
+            let _ = DrawTextW(
+                hdc,
+                &mut buf[..],
+                &mut rc,
+                DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS,
+            );
+        }
+
+        // 设置项：键 / 值 / 来源三列。
+        for (i, r) in panel.layout.rows.iter().enumerate() {
+            let Some(row) = panel.rows.get(i) else {
+                continue;
+            };
+            let selected = panel.layout.selected == panel.layout.first_row + i;
+            let width = r.width();
+            if width <= 0 {
+                continue;
+            }
+            let key_right = r.left + width * 45 / 100;
+            let value_left = (key_right + pad).min(r.right);
+            let value_right = r.left + width * 78 / 100;
+            let source_left = (value_right + pad).min(r.right);
+
+            let _ = SetTextColor(hdc, COLORREF(if selected { ui.fg } else { ui.tab_fg }));
+            let mut key = row.key.clone();
+            let mut key_rc = RECT {
+                left: r.left + pad,
+                top: r.top,
+                right: key_right.max(r.left + pad),
+                bottom: r.bottom,
+            };
+            let _ = DrawTextW(
+                hdc,
+                &mut key[..],
+                &mut key_rc,
+                DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS,
+            );
+
+            let _ = SetTextColor(hdc, COLORREF(ui.fg));
+            let mut value = row.value.clone();
+            let mut value_rc = RECT {
+                left: value_left,
+                top: r.top,
+                right: value_right.max(value_left),
+                bottom: r.bottom,
+            };
+            let _ = DrawTextW(
+                hdc,
+                &mut value[..],
+                &mut value_rc,
+                DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS,
+            );
+
+            let _ = SetTextColor(hdc, COLORREF(ui.gutter_fg));
+            let mut source = row.source.clone();
+            let mut source_rc = RECT {
+                left: source_left,
+                top: r.top,
+                right: (r.right - pad).max(source_left),
+                bottom: r.bottom,
+            };
+            let _ = DrawTextW(
+                hdc,
+                &mut source[..],
+                &mut source_rc,
+                DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX | DT_END_ELLIPSIS,
+            );
+        }
+
+        // ⑤ 说明行：与状态栏同一块底色，因为它是「关于选中项的状态」。
+        let footer = panel.layout.footer;
+        let _ = fill(hdc, &res.status_bg, rect(footer));
+        let _ = SetTextColor(hdc, COLORREF(ui.status_fg));
+        let mut buf: Vec<u16> = panel.footer.clone();
+        let mut rc = RECT {
+            left: footer.left + pad,
+            top: footer.top,
+            right: footer.right.max(footer.left + pad),
+            bottom: footer.bottom,
+        };
+        let _ = DrawTextW(
+            hdc,
+            &mut buf[..],
+            &mut rc,
+            DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS,
+        );
+
         SelectObject(hdc, old);
     }
 }

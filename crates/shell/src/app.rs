@@ -15306,6 +15306,9 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
         // 与左边那条侧栏通道**结构上不相交**（见 `view::Frame::preview` 的文档）——
         // 于是它可以与大纲 / 文件树 / 结果列表同时开着，`left_edge` 仍然只有一个来源。
         preview: preview_panel.as_ref(),
+        // **P1**：设置页。先只把通道接上（`None` = 不画）；打开/关闭与内容在
+        // 下一步接（见 `open_settings` / `refresh_settings`）。
+        settings: None,
         // **阶段六批次 1**：窗口 chrome（`None` = `--chrome=classic`，今天那条路径）。
         chrome: chrome_frame.as_ref(),
     };

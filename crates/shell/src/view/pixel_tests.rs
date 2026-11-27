@@ -149,6 +149,9 @@ pub(super) fn blank<'a>(theme: &'a Theme, status: &'a [u16], rows: &'a [Rendered
         results: None,
         outline: None,
         preview: None,
+        // **P1**：缺省不画设置页（与 `chrome: None` 同一条纪律：既有那批像素断言
+        // 测的仍是「没有新页面」的那条路径）。
+        settings: None,
         // **阶段六批次 1**：缺省不画 chrome（= `--chrome=classic`），
         // 于是既有那 10 组像素断言测的仍是「今天那条路径」。
         chrome: None,
@@ -875,4 +878,265 @@ fn the_hit_testing_gutter_matches_the_painted_one() {
             );
         }
     }
+}
+// ── P1：设置页（只读） ───────────────────────────────────────────────────
+
+/// 造一个 800×600 的设置页（3 项、10 个分类），返回几何与绘制数据。
+fn settings_panel_800x600(
+    selected: usize,
+    category: usize,
+) -> (crate::settings_page::Layout, super::SettingsPanel) {
+    let area = crate::settings_page::Rect {
+        left: 0,
+        top: 0,
+        right: 800,
+        bottom: 600,
+    };
+    let layout = crate::settings_page::layout_in(
+        area,
+        1.0,
+        34,
+        20,
+        crate::settings_page::Category::COUNT + 1,
+        3,
+        selected,
+        0,
+        category,
+    );
+    let rows = vec![
+        super::SettingsRow {
+            key: to_wide("convert_limit_mb"),
+            value: to_wide("1024 MB"),
+            source: to_wide("默认值"),
+        },
+        super::SettingsRow {
+            key: to_wide("theme"),
+            value: to_wide("monokai（重启）"),
+            source: to_wide("环境变量"),
+        },
+        super::SettingsRow {
+            key: to_wide("wrap"),
+            value: to_wide("关"),
+            source: to_wide("当前会话"),
+        },
+    ];
+    let panel = super::SettingsPanel {
+        layout: layout.clone(),
+        search: to_wide("设置 · 搜索："),
+        categories: (0..crate::settings_page::Category::COUNT + 1)
+            .map(|i| to_wide(&format!("分类 {i}")))
+            .collect(),
+        rows,
+        footer: to_wide("说明：保存时转码上限 · 默认 1024 MB · P1 只读"),
+    };
+    (layout, panel)
+}
+
+#[test]
+fn settings_panel_pixels_show_background_search_selection_and_footer() {
+    let theme = Theme::ALL[0];
+    let status = to_wide("ok");
+    let rows = vec![row("body line under the page")];
+    let (layout, panel) = settings_panel_800x600(1, 2);
+    let mut frame = blank(&theme, &status, &rows);
+    frame.settings = Some(&panel);
+    let (canvas, stats) = render(&frame, 800, 600);
+
+    let area = layout.panel.expect("800×600 必须给出面板");
+    assert_eq!(stats.settings_rows_drawn, 3);
+    assert_eq!(stats.settings_categories_drawn, 10);
+    assert_eq!(stats.settings_panel_height, 600);
+
+    // ① 边框：页面四边是 `prompt_edge`（与快速打开浮层同一圈颜色）。
+    assert_eq!(
+        canvas.at(area.left + 60, area.top),
+        rgb(theme.ui.prompt_edge),
+        "设置页顶边"
+    );
+    // ② 搜索行：底色 + 底部 2 px 强调线。
+    assert_eq!(
+        canvas.at(layout.search.left + 3, layout.search.top + 3),
+        rgb(theme.ui.prompt_bg),
+        "搜索行底必须是 prompt_bg"
+    );
+    assert_eq!(
+        canvas.at(layout.search.left + 3, layout.search.bottom - 1),
+        rgb(theme.ui.prompt_edge),
+        "搜索行底部必须有强调线"
+    );
+    // ③ 分类列：底是 tree_bg，选中的分类盖 selection_bg。
+    assert_eq!(
+        canvas.at(
+            layout.category_column.right - 3,
+            layout.category_column.bottom - 3
+        ),
+        rgb(theme.ui.tree_bg),
+        "分类列底必须是 tree_bg"
+    );
+    let selected_category = layout.categories[2];
+    assert_eq!(
+        canvas.at(selected_category.right - 3, selected_category.top + 2),
+        rgb(theme.ui.selection_bg),
+        "选中的分类必须有选中条"
+    );
+    // ④ 设置项：选中行底是 selection_bg，非选中行底回到页面底（quick_bg）。
+    let selected = layout.rows[1];
+    assert_eq!(
+        canvas.at(selected.right - 5, selected.top + 2),
+        rgb(theme.ui.selection_bg),
+        "选中设置项的底必须是 selection_bg"
+    );
+    let idle = layout.rows[0];
+    assert_eq!(
+        canvas.at(idle.right - 5, idle.top + 2),
+        rgb(theme.ui.tab_active_bg),
+        "非选中项的底必须回到页面底"
+    );
+    assert!(
+        ink(
+            &canvas,
+            (
+                idle.left + 6,
+                idle.top + 2,
+                idle.left + 140,
+                idle.bottom - 2
+            ),
+            rgb(theme.ui.tab_active_bg)
+        ) > 5,
+        "键列必须真的画出文字"
+    );
+    assert!(
+        ink(
+            &canvas,
+            (
+                selected.left + 6,
+                selected.top + 2,
+                selected.right - 6,
+                selected.bottom - 2
+            ),
+            rgb(theme.ui.selection_bg)
+        ) > 5,
+        "选中项那一行必须真的画出文字"
+    );
+    // ⑤ 说明行：状态栏底 + 墨迹。
+    assert_eq!(
+        canvas.at(layout.footer.left + 3, layout.footer.top + 1),
+        rgb(theme.ui.status_bg),
+        "说明行的底必须是 status_bg"
+    );
+    assert!(
+        ink(
+            &canvas,
+            (
+                layout.footer.left + 6,
+                layout.footer.top + 1,
+                layout.footer.right - 6,
+                layout.footer.bottom - 1
+            ),
+            rgb(theme.ui.status_bg)
+        ) > 5,
+        "说明行必须真的画出文字"
+    );
+}
+
+#[test]
+fn settings_page_covers_the_body_but_not_the_status_bar() {
+    let theme = Theme::ALL[0];
+    let status = to_wide("ok");
+    let rows = vec![row("body")];
+    // 正文区到状态栏为止（600 - 34 = 566）：这与 `app::settings_area` 同一条口径。
+    let area = crate::settings_page::Rect {
+        left: 0,
+        top: 0,
+        right: 800,
+        bottom: 566,
+    };
+    let layout = crate::settings_page::layout_in(
+        area,
+        1.0,
+        34,
+        20,
+        crate::settings_page::Category::COUNT + 1,
+        1,
+        0,
+        0,
+        0,
+    );
+    let panel = super::SettingsPanel {
+        layout: layout.clone(),
+        search: to_wide("设置 · 搜索：w"),
+        categories: vec![to_wide("全部 (1)")],
+        rows: vec![super::SettingsRow {
+            key: to_wide("wrap"),
+            value: to_wide("关"),
+            source: to_wide("当前会话"),
+        }],
+        footer: to_wide("说明：软换行"),
+    };
+    let mut frame = blank(&theme, &status, &rows);
+    frame.settings = Some(&panel);
+    let (canvas, _) = render(&frame, 800, 600);
+
+    assert_eq!(
+        canvas.at(area.right - 2, area.bottom - 2),
+        rgb(theme.ui.tab_active_bg),
+        "页面（含底部内边距）铺到正文区下缘：这里不能露出正文底"
+    );
+    assert_eq!(
+        canvas.at(layout.footer.right - 2, layout.footer.top + 2),
+        rgb(theme.ui.status_bg),
+        "页面自己的说明行用 status_bg"
+    );
+    assert_eq!(
+        canvas.at(700, 590),
+        rgb(theme.ui.status_bg),
+        "状态栏仍然在页面下方：设置页不该盖住它"
+    );
+}
+
+#[test]
+fn settings_page_without_rows_still_paints_the_frame_and_search_line() {
+    let theme = Theme::ALL[0];
+    let status = to_wide("ok");
+    let rows = vec![];
+    let area = crate::settings_page::Rect {
+        left: 0,
+        top: 0,
+        right: 800,
+        bottom: 600,
+    };
+    // 查询没有命中：一行都没有，但页面本身必须还在（否则看起来像程序坏了）。
+    let layout = crate::settings_page::layout_in(
+        area,
+        1.0,
+        34,
+        20,
+        crate::settings_page::Category::COUNT + 1,
+        0,
+        0,
+        0,
+        0,
+    );
+    let panel = super::SettingsPanel {
+        layout: layout.clone(),
+        search: to_wide("设置 · 搜索：zzz"),
+        categories: vec![to_wide("全部 (0)")],
+        rows: vec![],
+        footer: to_wide("没有匹配的设置项"),
+    };
+    let mut frame = blank(&theme, &status, &rows);
+    frame.settings = Some(&panel);
+    let (canvas, stats) = render(&frame, 800, 600);
+
+    assert_eq!(stats.settings_rows_drawn, 0);
+    assert_eq!(
+        canvas.at(layout.search.left + 3, layout.search.top + 3),
+        rgb(theme.ui.prompt_bg),
+        "没有匹配项时搜索行也要画"
+    );
+    assert_eq!(
+        canvas.at(layout.footer.left + 3, layout.footer.top + 1),
+        rgb(theme.ui.status_bg),
+        "没有匹配项时说明行也要画（那正是「没有匹配」的提示）"
+    );
 }
