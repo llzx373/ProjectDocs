@@ -5957,6 +5957,8 @@ pub fn run_window(
     let hwnd = projectdocs_platform::create_window_with_style(&class, title, chrome.window_style())
         .map_err(|e| format!("创建窗口失败：{e}"))?;
     trace.mark(TRACE_WINDOW_CREATED);
+    // **E14**：恢复上次窗口位置（在 Show 之前，避免用户看到窗口跳一下）。
+    restore_window_geometry(hwnd);
 
     // 断言「不可见」这件事本身：这是启动顺序能被验证的前提，
     // 也是「CreateWindowExW 不带 WS_VISIBLE」这条纪律的唯一可执行检查。
@@ -7798,6 +7800,78 @@ fn repaint_status_bar(hwnd: HWND) {
 ///
 /// 其余消息一律交回 `DefWindowProcW` —— 包括 `WM_NCHITTEST` 这类「不处理就没法拖窗口」
 /// 的系统消息，自己接管只会引入偏差。
+/// **E14**：窗口几何的持久化文本（`x y w h`）。
+fn geometry_text(x: i32, y: i32, w: i32, h: i32) -> String {
+    format!("{x} {y} {w} {h}")
+}
+
+/// 解析并夹紧到最小窗口尺寸；失败/过小返回 `None`。
+fn parse_geometry(s: &str) -> Option<(i32, i32, i32, i32)> {
+    let mut it = s.split_whitespace();
+    let x = it.next()?.parse().ok()?;
+    let y = it.next()?.parse().ok()?;
+    let w: i32 = it.next()?.parse().ok()?;
+    let h: i32 = it.next()?.parse().ok()?;
+    if w < 360 || h < 200 {
+        return None;
+    }
+    Some((x, y, w, h))
+}
+
+fn geometry_file() -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")?;
+    Some(
+        std::path::PathBuf::from(base)
+            .join("ProjectDocs")
+            .join("window.txt"),
+    )
+}
+
+/// **E14**：把当前窗口矩形写到 `%LOCALAPPDATA%\ProjectDocs\window.txt`。
+fn save_window_geometry(hwnd: HWND) {
+    let Some(path) = geometry_file() else {
+        return;
+    };
+    let mut rect = RECT::default();
+    // SAFETY: hwnd 有效；rect 是栈上值。
+    if unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut rect) }.is_err() {
+        return;
+    }
+    let w = rect.right - rect.left;
+    let h = rect.bottom - rect.top;
+    if w < 360 || h < 200 {
+        return;
+    }
+    let _ = std::fs::create_dir_all(path.parent().unwrap_or(std::path::Path::new(".")));
+    let _ = std::fs::write(path, geometry_text(rect.left, rect.top, w, h));
+}
+
+/// **E14**：启动时恢复上次窗口位置；失败时保持系统给的矩形。
+fn restore_window_geometry(hwnd: HWND) {
+    let Some(path) = geometry_file() else {
+        return;
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let Some((x, y, w, h)) = parse_geometry(&text) else {
+        return;
+    };
+    // SAFETY: hwnd 有效；矩形来自上次自己的窗口，参数越界由系统夹紧。
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
+            hwnd,
+            None,
+            x,
+            y,
+            w,
+            h,
+            windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER
+                | windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
+        );
+    }
+}
+
 /// **E13**：最小窗口的物理像素尺寸（SPEC：360×200 逻辑像素）。
 fn minimum_window_size(scale: f32) -> (i32, i32) {
     ((360.0 * scale).round() as i32, (200.0 * scale).round() as i32)
@@ -13295,6 +13369,7 @@ fn quit_now(run: &mut WindowRun, backup: bool) {
     }
     // SAFETY: hwnd 来自 `run_window`，仍然有效。`DestroyWindow` 会派发 `WM_DESTROY`，
     // 我们的窗口过程在那里 `PostQuitMessage` —— 消息循环因此退出。
+    save_window_geometry(run.hwnd);
     unsafe {
         let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(run.hwnd);
     }
@@ -16597,6 +16672,16 @@ mod tests {
             }
         });
         drop(gate);
+    }
+
+    #[test]
+    fn window_geometry_round_trips_and_rejects_tiny() {
+        // **E14**：几何文本可往返；小于最小窗口的旧值直接丢弃。
+        let s = geometry_text(100, 200, 1200, 800);
+        assert_eq!(parse_geometry(&s), Some((100, 200, 1200, 800)));
+        assert_eq!(parse_geometry("1 2 359 800"), None);
+        assert_eq!(parse_geometry("1 2 1200 199"), None);
+        assert_eq!(parse_geometry("garbage"), None);
     }
 
     #[test]

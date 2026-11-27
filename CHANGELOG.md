@@ -6,6 +6,19 @@
 
 ## [未发布]
 
+> ### 新增（记住窗口位置与尺寸）
+>
+> 每次启动窗口都回到系统默认位置；用户把窗口挪到副屏、调好大小后，下次全部丢失。
+>
+> **改动**：
+> 1. `geometry_text` / `parse_geometry`（`x y w h`，小于 360×200 的旧值丢弃）。
+> 2. 退出时 `save_window_geometry` 写 `%LOCALAPPDATA%\ProjectDocs\window.txt`。
+> 3. `CreateWindow` 之后、`ShowWindow` 之前 `restore_window_geometry`
+>    （`SetWindowPos` 不激活、不改 Z 序），避免启动时窗口跳一下。
+>
+> **验证**：新增 `window_geometry_round_trips_and_rejects_tiny`；
+> `cargo test -p projectdocs-shell` **979 passed / 0 failed**。
+
 > ### 新增（强制最小窗口 360×200）
 >
 > SPEC 写了最小 360×200 逻辑像素，但 `WM_GETMINMAXINFO` 从未处理，窗口可被拖到
