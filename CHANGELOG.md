@@ -6,6 +6,19 @@
 
 ## [未发布]
 
+> ### 新增（无选区 Ctrl+C/Ctrl+X 复制/剪切整行）
+>
+> `Ctrl+C` / `Ctrl+X` 只在有选区时工作；没有选区时 `copy_selection_to_clipboard`
+> 返回 false，按键毫无反应。主流编辑器此时复制/剪切当前整行。
+>
+> **改动**：`current_line_range` 算整行（含行尾，最后一行到文件尾）；
+> `copy_line_to_clipboard` / `cut_line_to_clipboard` 接在选区路径之后。
+> 剪切是一个撤销单元，光标落到被删行行首。
+>
+> **验证**：新增 `current_line_range_covers_the_whole_line`
+> （`aa\nbb\ncc`：0→(0,3)、3→(3,6)、6→(6,8)）；`cargo test -p
+> projectdocs-shell` **961 passed / 0 failed**。
+
 > ### 新增（F3 重复上次搜索、Ctrl+F 预填选区）
 >
 > 关闭搜索条后查询与选项全部丢掉：F3 没有绑定；再按 Ctrl+F 是空条，有选区也

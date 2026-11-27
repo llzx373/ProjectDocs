@@ -10112,13 +10112,23 @@ fn apply_edit(hwnd: HWND, run: &mut WindowRun, key: EditKey) {
             crate::editor::EditOutcome::Unchanged
         }
         EditKey::Copy => {
-            copy_selection_to_clipboard(doc, ed);
+            if !copy_selection_to_clipboard(doc, ed) {
+                // **D11**：没有选区时 Ctrl+C 复制整行（含行尾）。
+                copy_line_to_clipboard(doc, ed);
+            }
             crate::editor::EditOutcome::Unchanged
         }
         EditKey::Cut => {
             if copy_selection_to_clipboard(doc, ed) {
                 // **C01**：只删有选区的光标；零宽光标不能额外吃字符。
                 ed.editor.delete_selection(doc)
+            } else if let Some(deleted) = cut_line_to_clipboard(doc, ed) {
+                // 整行剪切：已经从文档里删掉，返回 Replaced 让撤销/重绘走同一条路。
+                crate::editor::EditOutcome::Replaced {
+                    start: ed.editor.offset(),
+                    inserted: 0,
+                    deleted,
+                }
             } else {
                 crate::editor::EditOutcome::Unchanged
             }
@@ -16880,6 +16890,24 @@ mod tests {
     }
 
     #[test]
+    fn current_line_range_covers_the_whole_line() {
+        // **D11**：无选区 Ctrl+C/X 的整行范围：含行尾，最后一行到文件尾。
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "line-range",
+            ".txt",
+            b"aa\nbb\ncc",
+        );
+        let mut run = run_with_one_document(&file);
+        let doc = run.documents.active_mut().unwrap().doc_mut().unwrap();
+        assert_eq!(current_line_range(doc, 0), Some((0, 3)));
+        assert_eq!(current_line_range(doc, 3), Some((3, 6)));
+        assert_eq!(current_line_range(doc, 6), Some((6, 8)));
+        drop(gate);
+    }
+
+    #[test]
     fn ctrl_f_prefills_selection_and_f3_reopens_last_query() {
         // **D09**：Ctrl+F 有选区时预填选区；关闭后 F3 重开上一次查询。
         let gate = with_cell_test();
@@ -21059,6 +21087,39 @@ fn copy_selection_to_clipboard(doc: &mut Document, ed: &mut Editing) -> bool {
         return false;
     };
     crate::clipboard::set_text(&String::from_utf8_lossy(&bytes))
+}
+
+/// **D11**：当前光标所在整行的字节区间（含行尾；最后一行可以不含 EOL）。
+fn current_line_range(doc: &mut Document, offset: u64) -> Option<(u64, u64)> {
+    let line = doc.line_of_offset(offset)?;
+    let start = doc.offset_of_line(line)?;
+    let end = doc.offset_of_line(line + 1).unwrap_or_else(|| doc.len());
+    Some((start, end.max(start)))
+}
+
+/// 没有选区时复制整行（含行尾）。
+fn copy_line_to_clipboard(doc: &mut Document, ed: &Editing) -> bool {
+    let Some((start, end)) = current_line_range(doc, ed.editor.offset()) else {
+        return false;
+    };
+    let len = u32::try_from(end - start).unwrap_or(u32::MAX);
+    let Ok(bytes) = doc.read_range(start, len) else {
+        return false;
+    };
+    crate::clipboard::set_text(&String::from_utf8_lossy(&bytes))
+}
+
+/// 没有选区时剪切整行：复制成功才删，返回删掉的字节数。
+fn cut_line_to_clipboard(doc: &mut Document, ed: &mut Editing) -> Option<u64> {
+    if !copy_line_to_clipboard(doc, ed) {
+        return None;
+    }
+    let (start, end) = current_line_range(doc, ed.editor.offset())?;
+    doc.break_undo_batch();
+    doc.delete(start, end).ok()?;
+    doc.end_edit();
+    ed.editor.caret = crate::caret::Caret::at(start.min(doc.len()));
+    Some(end - start)
 }
 
 /// 读剪贴板文本（`None` = 剪贴板里没有文本 / 打不开）。
