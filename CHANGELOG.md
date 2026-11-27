@@ -6,6 +6,20 @@
 
 ## [未发布]
 
+> ### 修复（关后台标签会切视图；保存并关标签要按两次）
+>
+> `request_close_tab_at` 对非活动标签一律先 `activate_document`，即使那个标签
+> 是干净的；选「保存」关标签时只起保存、不自动关，要求用户再按一次 `Ctrl+W`。
+>
+> **改动**：
+> 1. 干净且没在保存的后台标签直接 `close_tab_now`，不切换活动文档。
+> 2. `close_tab_after_save` 记录要关的路径；`then_maybe_quit` 在保存成功且期间
+>    无新输入时按路径找到标签并关闭；失败/取消/edited_during 清掉待关。
+>
+> **验证**：新增 `close_background_tab_keeps_active`、
+> `save_then_close_tab_completes_after_save`；`cargo test -p
+> projectdocs-shell` **975 passed / 0 failed**。
+
 > ### 新增（自绘水平滚动条 / 长行可达）
 >
 > 长行在 wrap 关闭时右侧永远看不到；README 的「滚动条」只说到了垂直方向。

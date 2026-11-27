@@ -1597,6 +1597,8 @@ pub struct WindowRun {
     /// **A01（REVIEW P0-1）**：关窗时的「逐个确认未保存标签」会话
     /// （`None` = 没有关窗会话；普通的 Ctrl+W 关标签仍只走 `closing_tab`）。
     pub close_session: Option<CloseSession>,
+    /// **E02**：关标签时选了「保存」，保存完成后要关的是哪个路径。
+    pub close_tab_after_save: Option<std::path::PathBuf>,
     /// **A06**：面板打开那一刻的关窗上下文。回答时用它，而不是用「回答这一刻的
     /// active」重算 —— 否则面板问 A、期间切到 B，S/N 会作用到 B。
     pub asking_ctx: Option<crate::close::CloseContext>,
@@ -6171,6 +6173,7 @@ pub fn run_window(
         preview: None,
         closing_tab: None,
         close_session: None,
+        close_tab_after_save: None,
         asking_ctx: None,
         // **批次 2.1**：启动时**没有**文件树（连 `Tree::new` 都没调）——
         // 这是铁律 2 在代码上的形状：一个 `None` 值，零次 IO。
@@ -6871,8 +6874,24 @@ fn request_close_tab_at(hwnd: HWND, run: &mut WindowRun, index: usize) -> bool {
     if index >= run.documents.len() {
         return false;
     }
-    if index != run.documents.active_index() && !activate_document(hwnd, run, index) {
+    // **E02**：干净的后台标签直接关，不把视图切过去。只有需要问/保存时才激活
+    // （那时代码路径仍复用「当前文档」这一套）。
+    if run.asking_close {
         return false;
+    }
+    if index != run.documents.active_index() {
+        let clean = run
+            .documents
+            .buffers()
+            .get(index)
+            .is_some_and(|b| !b.is_dirty() && b.save_job.is_none());
+        if clean {
+            close_tab_now(hwnd, run, index);
+            return true;
+        }
+        if !activate_document(hwnd, run, index) {
+            return false;
+        }
     }
     let Some(active) = run.documents.active() else {
         return false;
@@ -12629,6 +12648,16 @@ fn then_maybe_quit(run: &mut WindowRun, ok: bool, cancelled: bool, edited_during
         }
         return;
     }
+    // **E02**：关标签的「保存并关闭」。
+    if let Some(path) = run.close_tab_after_save.clone() {
+        run.close_tab_after_save = None;
+        if ok && !cancelled && !edited_during {
+            if let Some(index) = run.documents.position_of(&path) {
+                close_tab_now(run.hwnd, run, index);
+            }
+        }
+        return;
+    }
     // 先取出「这次是不是为了退出」，无论结论如何都要清掉它 —— 一个没被消费的
     // 「保存完就退出」标志会让**下一次**保存意外关掉窗口。
     let want_quit = std::mem::take(&mut run.quit_after_save);
@@ -13143,8 +13172,13 @@ fn apply_close_choice(hwnd: HWND, run: &mut WindowRun, choice: crate::close::Clo
             // 为什么这是安全的：`start_save` 成功之后文档变干净，用户再按一次
             // `Ctrl+W` 就走「直接关」那一条。丢数据的风险是 0 —— 代价是两步。
             Some(_) => {
-                set_save_status(Some("正在保存…（保存完再按一次 Ctrl+W 即可关闭）".into()));
-                start_save(hwnd, run);
+                // **E02**：保存完成后自动关这个标签（不再要求按第二次 Ctrl+W）。
+                run.close_tab_after_save = run
+                    .documents
+                    .active()
+                    .map(|b| b.path().to_path_buf());
+                set_save_status(Some("正在保存…（保存完自动关闭标签）".into()));
+                let _ = start_save(hwnd, run);
                 refresh_tabs(run);
                 invalidate(hwnd, DirtyRegion::body_only());
             }
@@ -15566,6 +15600,7 @@ mod tests {
             preview: None,
             closing_tab: None,
         close_session: None,
+        close_tab_after_save: None,
         asking_ctx: None,
             // **批次 2.1**：测试里也不建树 —— 与启动路径同一个初值。
             tree: None,
@@ -15972,6 +16007,50 @@ mod tests {
     ///    否则按第二次会重建一个空条，把用户输入的模式清掉）；
     /// 3. 搜条开着时，`Enter` 产生 `Search(Next)` 而**不是** `Edit(Enter)`
     ///    （后者会往文档里插一个换行）。
+    #[test]
+    fn save_then_close_tab_completes_after_save() {
+        // **E02**：保存成功后自动关闭那个标签，不需要第二次 Ctrl+W。
+        let gate = with_cell_test();
+        let files = run_with_documents(&[
+            ("save-close-a", b"aa\n"),
+            ("save-close-b", b"bb\n"),
+        ]);
+        let mut run = run_with_one_document(&files[0]);
+        push_file(&mut run, &files[1]);
+        run.documents.switch_to(0);
+        make_dirty(&mut run, 0);
+        run.close_tab_after_save = Some(files[0].path().to_path_buf());
+        then_maybe_quit(&mut run, true, false, false);
+        assert_eq!(run.documents.len(), 1);
+        assert_eq!(run.documents.active().unwrap().path(), files[1].path());
+        assert!(run.close_tab_after_save.is_none());
+        drop(gate);
+    }
+
+    #[test]
+    fn close_background_tab_keeps_active() {
+        // **E02**：关一个干净的后台标签不切换活动文档。
+        let gate = with_cell_test();
+        let files = run_with_documents(&[
+            ("bg-close-a", b"aa\n"),
+            ("bg-close-b", b"bb\n"),
+            ("bg-close-c", b"cc\n"),
+        ]);
+        let mut run = run_with_one_document(&files[0]);
+        push_file(&mut run, &files[1]);
+        push_file(&mut run, &files[2]);
+        run.documents.switch_to(0);
+        let hwnd = HWND(std::ptr::null_mut());
+        assert!(request_close_tab_at(hwnd, &mut run, 1));
+        assert_eq!(run.documents.len(), 2);
+        assert_eq!(
+            run.documents.active().unwrap().path(),
+            files[0].path(),
+            "活动标签必须还是 a"
+        );
+        drop(gate);
+    }
+
     #[test]
     fn ctrl_shift_z_redoes() {
         // **D05**：Ctrl+Shift+Z 是重做；Ctrl+Z 仍是撤销。
