@@ -59,6 +59,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, GetClientRect, IsZoomed, PostQuitMessage, WM_ACTIVATE, WM_CHAR, WM_CLOSE,
     WM_DESTROY, WM_DPICHANGED, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_SETCURSOR,
     WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP,
     WM_TIMER, WM_VSCROLL, NCCALCSIZE_PARAMS,
 };
@@ -7800,6 +7801,11 @@ fn repaint_status_bar(hwnd: HWND) {
 ///
 /// 其余消息一律交回 `DefWindowProcW` —— 包括 `WM_NCHITTEST` 这类「不处理就没法拖窗口」
 /// 的系统消息，自己接管只会引入偏差。
+/// **E09**：y 是否在正文区（含行号槽，不含状态栏）。
+fn cursor_is_ibeam(y: i32, body_top: i32, body_bottom: i32) -> bool {
+    y >= body_top && y < body_bottom
+}
+
 /// **E14**：窗口几何的持久化文本（`x y w h`）。
 fn geometry_text(x: i32, y: i32, w: i32, h: i32) -> String {
     format!("{x} {y} {w} {h}")
@@ -8335,6 +8341,38 @@ unsafe extern "system" fn wnd_proc(
                 shift,
             });
             LRESULT(0)
+        }
+        // **E09**：正文区显示 I-beam（文本光标），其余客户区保持箭头。
+        WM_SETCURSOR => {
+            if (lparam.0 & 0xFFFF) == 1 {
+                let mut pt = windows::Win32::Foundation::POINT::default();
+                // SAFETY: 取当前光标位置并换算到客户区；失败时保持默认箭头。
+                if unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt).is_ok()
+                        && windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt)
+                            .as_bool()
+                } {
+                    let (_, h) = client_size(hwnd);
+                    let scale = projectdocs_platform::dpi_scale(hwnd);
+                    let body_top = chrome_body_top(hwnd);
+                    let body_bottom = h - view::scaled_status_bar_height(scale);
+                    if cursor_is_ibeam(pt.y, body_top, body_bottom) {
+                        // SAFETY: IDC_IBEAM 是系统资源；SetCursor 只改本线程光标。
+                        unsafe {
+                            let _ = windows::Win32::UI::WindowsAndMessaging::SetCursor(Some(
+                                windows::Win32::UI::WindowsAndMessaging::LoadCursorW(
+                                    None,
+                                    windows::Win32::UI::WindowsAndMessaging::IDC_IBEAM,
+                                )
+                                .unwrap_or_default(),
+                            ));
+                        }
+                        return LRESULT(1);
+                    }
+                }
+            }
+            // SAFETY: 其余情形交回系统（箭头/边框缩放光标）。
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_MOUSEMOVE => {
             // **阶段六批次 1（FR-8.2）**：窗口控件的 hover。
@@ -16672,6 +16710,14 @@ mod tests {
             }
         });
         drop(gate);
+    }
+
+    #[test]
+    fn ibeam_cursor_covers_body_only() {
+        // **E09**：正文区（含行号槽）是 I-beam；标题行/状态栏不是。
+        assert!(cursor_is_ibeam(40, 28, 572));
+        assert!(!cursor_is_ibeam(20, 28, 572));
+        assert!(!cursor_is_ibeam(580, 28, 572));
     }
 
     #[test]

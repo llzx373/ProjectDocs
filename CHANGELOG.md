@@ -6,6 +6,17 @@
 
 ## [未发布]
 
+> ### 新增（正文 I-beam 光标）
+>
+> 整个客户区都是系统箭头光标，正文里没有“可以点/可以选”的反馈。
+>
+> **改动**：`WM_SETCURSOR` 在 `HTCLIENT` 且 y 落在正文区（`chrome_body_top` 到
+> 状态栏上缘）时 `SetCursor(IDC_IBEAM)`；标题栏/状态栏/滚动条仍交回
+> `DefWindowProcW`。`cursor_is_ibeam` 是纯函数，可单测。
+>
+> **验证**：新增 `ibeam_cursor_covers_body_only`；
+> `cargo test -p projectdocs-shell` **980 passed / 0 failed**。
+
 > ### 新增（记住窗口位置与尺寸）
 >
 > 每次启动窗口都回到系统默认位置；用户把窗口挪到副屏、调好大小后，下次全部丢失。
