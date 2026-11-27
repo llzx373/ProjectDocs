@@ -89,6 +89,33 @@ pub struct Moved {
     pub needs_scroll: bool,
 }
 
+/// **C02**：把剪贴板文本的行尾统一成当前文档的 EOL。
+///
+/// `Document` 只应有一种行尾；从浏览器/别的编辑器粘贴来的 CRLF 混进 LF 文档会
+/// 让「一行」在保存后变成两种字节，后续按行操作全部对不齐。`\r\n`、裸 `\r`、
+/// `\n` 都归一成 `eol`，其它字节原样保留。
+pub fn normalize_paste(bytes: &[u8], eol: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len() + bytes.len() / 16);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\r' => {
+                i += if bytes.get(i + 1) == Some(&b'\n') { 2 } else { 1 };
+                out.extend_from_slice(eol);
+            }
+            b'\n' => {
+                i += 1;
+                out.extend_from_slice(eol);
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
 /// 编辑器：光标 + 数据源的组合。
 ///
 /// 它**不持有** `Document` —— 数据源由调用方按需借出（`&mut dyn TextSource`）。

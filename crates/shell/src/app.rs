@@ -10094,7 +10094,11 @@ fn apply_edit(hwnd: HWND, run: &mut WindowRun, key: EditKey) {
             }
         }
         EditKey::Paste => match paste_from_clipboard() {
-            Some(bytes) => ed.editor.insert(doc, &bytes),
+            Some(bytes) => {
+                // **C02**：剪贴板行尾统一成当前文档的 EOL。
+                let normalized = crate::editor::normalize_paste(&bytes, ed.editor.eol);
+                ed.editor.insert(doc, &normalized)
+            }
             None => crate::editor::EditOutcome::Unchanged,
         },
         // **0.2**：`Tab` / `Shift+Tab`。

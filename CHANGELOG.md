@@ -6,6 +6,18 @@
 
 ## [未发布]
 
+> ### 修复（粘贴进来的 CRLF/LF 混进行尾）—— 按文档 EOL 归一化
+>
+> `EditKey::Paste` 把剪贴板字节原样 `insert`。CRLF 文档里粘贴 LF 文本会出现
+> 两种行尾；保存后同一行在不同工具里被算成一行/两行。
+>
+> **改动**：新增纯函数 `editor::normalize_paste(bytes, eol)`，把 `\r\n`、裸 `\r`、
+> `\n` 统一成目标 EOL；Paste 先归一化再插入。其它字节不变。
+>
+> **验证**：新增 `paste_normalizes_lf_and_crlf_to_the_document_eol`
+> （CRLF 目标：`a\nb\r\nc\rd` → `a\r\nb\r\nc\r\nd`；LF 目标反向；无换行不变）；
+> `cargo test -p projectdocs-shell` **948 passed / 0 failed**。
+
 > ### 修复（多光标剪切吃掉零宽光标的邻居）—— 只删有选区的光标
 >
 > `Ctrl+X` 复制成功后直接调 `backspace`。多光标里若一个有选区、一个零宽，

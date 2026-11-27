@@ -652,6 +652,20 @@ fn multi_cursor_insert_applies_to_every_caret_in_one_undo_unit() {
 }
 
 #[test]
+fn paste_normalizes_lf_and_crlf_to_the_document_eol() {
+    // **C02**：CRLF 文档粘贴 LF/CRLF/裸 CR，全部变成 CRLF；反向亦然。
+    assert_eq!(
+        super::normalize_paste(b"a\nb\r\nc\rd", b"\r\n"),
+        b"a\r\nb\r\nc\r\nd"
+    );
+    assert_eq!(
+        super::normalize_paste(b"a\r\nb\r\nc", b"\n"),
+        b"a\nb\nc"
+    );
+    assert_eq!(super::normalize_paste(b"no newline", b"\r\n"), b"no newline");
+}
+
+#[test]
 fn cut_with_mixed_carets_does_not_delete_unselected_neighbours() {
     // **C01**：一个有选区、一个零宽；剪切只删选区，零宽光标不能吃掉左边字符。
     let mut f = Fixture::new("cut-mixed", b"abcdef\n");
