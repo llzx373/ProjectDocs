@@ -3433,6 +3433,7 @@ fn run_with_title(
                 // 60 ms 的定时器会让等长档的「已保存」迟迟不显示。
                 // 代价是每轮一次无争用的 `Mutex::lock` + 一个原子读。
                 app::poll_save(run.hwnd, &mut run);
+                app::poll_status(run.hwnd, &mut run);
                 // **P7**：搜索进度/完成。与保存同一条形状（每轮都查 —— 后台线程
                 // 只写共享状态、不 PostMessage，而搜索常在几毫秒内完成）。
                 app::poll_search(run.hwnd, &mut run);

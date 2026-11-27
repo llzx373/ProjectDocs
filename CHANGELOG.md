@@ -6,6 +6,18 @@
 
 ## [未发布]
 
+> ### 修复（状态提示永不消失）
+>
+> 「已保存」「正在保存…」等提示一旦写进状态栏就永久留在那里；切标签/继续编辑
+> 之后仍显示上一条，用户无法判断当前状态。
+>
+> **改动**：`AppState::status_deadline`；`set_save_status(Some(..))` 每次重新计时
+> 5 秒，`None` 清掉；新增 `poll_status` 在主线程消息间隙检查到期，清提示并重绘
+> 状态栏。
+>
+> **验证**：新增 `transient_status_expires`（deadline 设为现在 → 下一轮清空）；
+> `cargo test -p projectdocs-shell` **984 passed / 0 failed**。
+
 > ### 修复（取消等长保存仍说「文件未改动」）
 >
 > 等长档是**原位写**：用户在写入过程中按 `Esc`，已经写下去的字节不会回滚，

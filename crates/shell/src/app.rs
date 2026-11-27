@@ -821,6 +821,8 @@ struct AppState {
     /// **D02**：水平滚动偏移（列）与总列数（本屏可见行的最大宽度）。
     x_offset: u32,
     scroll_columns: u32,
+    /// **E08**：状态提示的过期时刻（`None` = 没有提示）。
+    status_deadline: Option<std::time::Instant>,
     /// **D01**：上一帧画出的滚动条几何（命中/拖动读它）。
     scrollbar_last: Option<crate::scrollbar::Layout>,
     /// **D02**：水平滚动条几何与拖动状态。
@@ -1313,6 +1315,7 @@ impl AppState {
             total_lines: 0,
             x_offset: 0,
             scroll_columns: 0,
+            status_deadline: None,
             scrollbar_last: None,
             hscrollbar_last: None,
             hscrollbar_drag: false,
@@ -12950,9 +12953,34 @@ pub fn await_save(hwnd: HWND, run: &mut WindowRun) {
 fn set_save_status(text: Option<String>) {
     with_cell(|c| {
         if let Some(s) = c.state.as_mut() {
+            // **E08**：任何新提示都重新计时；持续进度会不断刷新它。
+            s.status_deadline = text.as_ref().map(|_| {
+                std::time::Instant::now() + std::time::Duration::from_secs(5)
+            });
             s.save_status = text;
         }
     });
+}
+
+/// **E08**：状态提示到期后清掉（主线程每轮消息间隙调用）。
+pub fn poll_status(hwnd: HWND, run: &mut WindowRun) {
+    let expired = with_cell(|c| {
+        c.state.as_mut().is_some_and(|s| {
+            s.status_deadline
+                .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+        })
+    });
+    if !expired {
+        return;
+    }
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.save_status = None;
+            s.status_deadline = None;
+        }
+    });
+    update_status_position(hwnd, run);
+    invalidate(hwnd, DirtyRegion::status_only());
 }
 
 // ── P6：另存为（Ctrl+Shift+S / --save-as）──────────────────────────────────
@@ -16304,6 +16332,31 @@ mod tests {
                 !s.tabs.as_ref().unwrap().dirty[0],
                 "保存后标签脏点必须清掉"
             );
+        });
+        drop(gate);
+    }
+
+    #[test]
+    fn transient_status_expires() {
+        // **E08**：5 秒后提示自动消失；持续进度会刷新 deadline。
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "status-expire",
+            ".txt",
+            b"aa\n",
+        );
+        let mut run = run_with_one_document(&file);
+        set_save_status(Some("临时提示".into()));
+        with_cell(|c| {
+            let s = c.state.as_mut().unwrap();
+            assert!(s.save_status.is_some());
+            s.status_deadline = Some(std::time::Instant::now());
+        });
+        poll_status(HWND(std::ptr::null_mut()), &mut run);
+        with_cell(|c| {
+            assert!(c.state.as_ref().unwrap().save_status.is_none());
+            assert!(c.state.as_ref().unwrap().status_deadline.is_none());
         });
         drop(gate);
     }
