@@ -6,6 +6,19 @@
 
 ## [未发布]
 
+> ### 修复（Ctrl+R 确认长期残留）—— 只对紧接的下一次重载有效
+>
+> `reload_confirm` 只在 `Reload` 分支里写；注释说「任何其它动作都该把它清掉」，
+> 但 `run_op` 从未清。第一次 Ctrl+R 提示后去打字/切标签，很久以后再按一次
+> Ctrl+R 会直接重载并丢掉未保存内容。
+>
+> **改动**：`run_op` 对任何非 `Reload` 的动作先清 `reload_confirm`；连续两次
+> Ctrl+R 的「提示 → 重载」语义保持不变。
+>
+> **验证**：新增 `reload_confirmation_is_consumed_once`（Reload → 中间动作 →
+> Reload 必须重新提示，紧接的第二次才重载）；`cargo test -p
+> projectdocs-shell` **941 passed / 0 failed**。
+
 > ### 修复（另存为后标题/标签/状态栏停在旧路径）—— 比较整串标题
 >
 > `refresh_title` 只在 `dirty != title_dirty_shown` 时才 `SetWindowTextW`。另存为

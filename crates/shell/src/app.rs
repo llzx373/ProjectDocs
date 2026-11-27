@@ -9705,6 +9705,12 @@ fn dispatch_command(hwnd: HWND, run: &mut WindowRun, command: crate::commands::C
 
 /// 主线程执行一个动作。
 pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
+    // **B10**：`Ctrl+R` 的确认只对**紧接着的下一次** `Reload` 有效。任何别的
+    // 动作（移动、打字、切标签、点鼠标……）都必须把它清掉；否则用户第一次
+    // Ctrl+R 后做了别的事，很久以后再按一次会直接丢掉未保存内容。
+    if !matches!(op, ScrollOp::Reload) {
+        run.reload_confirm = false;
+    }
     match op {
         ScrollOp::Scroll(req) => apply_scroll(hwnd, run, req),
         ScrollOp::OpenPrompt => open_prompt(hwnd),
@@ -15656,6 +15662,33 @@ mod tests {
                 s.close_prompt = None;
             }
         });
+        drop(gate);
+    }
+
+    #[test]
+    fn reload_confirmation_is_consumed_once() {
+        // **B10**：第一次 Ctrl+R 只提示；中间做了别的动作后，下一次 Ctrl+R 必须
+        // 重新提示，不能直接丢改动。
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "reload-confirm",
+            ".txt",
+            b"aa\n",
+        );
+        let mut run = run_with_one_document(&file);
+        make_dirty(&mut run, 0);
+        let hwnd = HWND(std::ptr::null_mut());
+        run_op(hwnd, &mut run, ScrollOp::Reload);
+        assert!(run.reload_confirm, "第一次只提示");
+        assert!(run.documents.active().unwrap().is_dirty());
+        run_op(hwnd, &mut run, ScrollOp::ToggleWrap);
+        assert!(!run.reload_confirm, "别的动作必须清掉确认");
+        run_op(hwnd, &mut run, ScrollOp::Reload);
+        assert!(run.reload_confirm, "中间隔了动作时要重新提示");
+        assert!(run.documents.active().unwrap().is_dirty(), "不能偷偷重载");
+        run_op(hwnd, &mut run, ScrollOp::Reload);
+        assert!(!run.documents.active().unwrap().is_dirty(), "紧接的第二次才重载");
         drop(gate);
     }
 
