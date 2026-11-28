@@ -2641,8 +2641,13 @@ struct Geometry {
     char_w: i32,
     /// 行高（px）。
     row_h: i32,
-    /// 单元格顶部到基线的距离。
-    baseline_off: i32,
+    /// 行顶到**字符单元顶部**的距离（px）。
+    ///
+    /// 它直接就是 `ExtTextOutW` 的 `y`：GDI 默认对齐是 `TA_LEFT | TA_TOP`，
+    /// `y` 指的是**字符单元的顶边**，不是基线（基线 = 这个 y + `tmAscent`，
+    /// 由 GDI 自己推）。所以这里只放「把 `tmHeight` 高的单元格在 `row_h` 里
+    /// 垂直居中」所差的那一半 —— 见 [`Geometry::measure`] 里那条坑的说明。
+    cell_off: i32,
     /// 行号槽宽度（px）。
     gutter_w: i32,
     /// 正文文字起始 x。
@@ -2679,12 +2684,26 @@ impl Geometry {
         // 字体度量由 GDI 按**已选入的字体**给出，字体本身已按 `scale` 建好，
         // 所以 `char_w` / `line_h` 天然是缩放后的物理像素，不要再乘一次。
         let row_h = line_h.max(scale_px(min_line_px.max(1), scale));
-        let baseline_off = if ok {
-            // 单元格内垂直居中：把 (row_h - line_h) 的一半放到上面。
-            (row_h - line_h) / 2 + tm.tmAscent
-        } else {
-            row_h - scale_px(5, scale)
-        };
+        // 单元格在行内垂直居中：上下各留 `(row_h - line_h) / 2`。
+        //
+        // # 这里**不能**再加 `tmAscent`（那是一整行字往下掉的 bug）
+        //
+        // 第一版写的是 `(row_h - line_h) / 2 + tm.tmAscent`，名字也起成
+        // `baseline_off` —— 那是把 `ExtTextOutW` 的 `y` 当成了**基线**。它不是：
+        // GDI 默认的文本对齐是 `TA_LEFT | TA_TOP`，`y` 是**字符单元的顶边**，
+        // 基线由 `y + tmAscent` 推出（实测：30 px 的 Consolas 在 `y = 100` 画
+        // `Hgjy`，墨迹顶就在 100，`tmAscent = 26`、`tmHeight = 30`）。
+        //
+        // 多算一个 `tmAscent` 的后果不是「差几像素」：整套排版（行高、光标、
+        // 选区、命中、`PageDown`）都按行格子算，而字被画到格子**底部**再往下探出
+        // 大半行 —— 200% DPI 下每行 40 px、字下沉 31 px，于是
+        // **当前行高亮带落在它自己那行字的上方一格**：带子的上沿压住上一行字的
+        // 下半截、下沿切在下一行字的字头上（用户看到的就是「高亮低了一截、
+        // 盖住下一行的字头」）。选区比文字高一行、首行上方空出一条，也都是同一个根。
+        //
+        // 所以这里只留居中那一半。`line_h` 拿不到真实度量时已经退化成
+        // `LINE_HEIGHT × scale`，两条分支的算式因此完全一致，不需要再分岔。
+        let cell_off = ((row_h - line_h) / 2).max(0);
         let last = top_line + rows_drawn.saturating_sub(1) as u64;
         let digits = digit_count(last.saturating_add(1)).max(5) as i32;
         // **P2**：行号槽关掉时宽度为 0，正文直接从左内边距起画 —— 槽宽与正文左缘
@@ -2700,7 +2719,7 @@ impl Geometry {
         Self {
             char_w,
             row_h,
-            baseline_off,
+            cell_off,
             gutter_w,
             text_x,
             columns_per_row,
@@ -3256,7 +3275,7 @@ pub fn draw_frame(
                 let _ = ExtTextOutW(
                     hdc,
                     text_x,
-                    text_top + geo.baseline_off,
+                    text_top + geo.cell_off,
                     Default::default(),
                     None,
                     windows::core::PCWSTR(msg.as_ptr()),
@@ -3349,7 +3368,7 @@ pub fn draw_frame(
                     if row.line.units.is_empty() {
                         continue; // 空行没有要画的字形；跳过这次调用能省一点
                     }
-                    let y = text_top + i as i32 * geo.row_h + geo.baseline_off;
+                    let y = text_top + i as i32 * geo.row_h + geo.cell_off;
                     // 这一行的颜色区间（不足时当空 —— 那一行整行默认色）。
                     let spans = frame.colours.get(i).filter(|s| !s.is_empty());
                     // `frame.theme` 是引用，传进纯函数不复制任何东西；
@@ -3432,7 +3451,7 @@ pub fn draw_frame(
                         let wide: Vec<u16> = label.encode_utf16().collect();
                         let tw = geo.char_w * wide.len() as i32;
                         // 右对齐：终点固定在 `gutter_w - GUTTER_PADDING`。
-                        let y = text_top + i as i32 * geo.row_h + geo.baseline_off;
+                        let y = text_top + i as i32 * geo.row_h + geo.cell_off;
                         let _ = ExtTextOutW(
                             hdc,
                             gutter_x - scale_px(GUTTER_PADDING, scale) - tw,

@@ -1553,3 +1553,79 @@ fn settings_list_stops_at_the_last_row_instead_of_painting_stale_bands() {
     assert_eq!(probe, rgb(theme.ui.tab_active_bg), "空白区回到页面底");
     assert_ne!(probe, rgb(theme.ui.selection_bg), "空白区不能残留选中条");
 }
+
+/// **修复回归**：当前行高亮带必须**包住它自己那一行的字**。
+///
+/// # 这条 bug 长什么样（用户报的「高亮压到下一行字头」）
+///
+/// `Geometry` 早先把 `ExtTextOutW` 的 `y` 当成**基线**用，在居中量之外又加了
+/// 一个 `tmAscent`。但 GDI 默认对齐是 `TA_LEFT | TA_TOP`，`y` 是**字符单元顶边**：
+/// 那一加等于把每一行字整体往下推了一整个 ascent（200% DPI、40 px 行高时是 31 px）。
+/// 后果不是「差几像素」，而是**当前行带落到自己那行字的上方** ——
+/// 带子上沿压住上一行字的下半截、下沿切在下一行字的字头上；
+/// 同一个根因还让选区整体比文字高一行、首行上方空出一条。
+///
+/// # 它怎么才会红
+///
+/// 把 `cell_off` 改回 `(row_h - line_h) / 2 + tm.tmAscent`：第一条断言
+/// （本行墨迹落在本行带内）立刻红 —— 旧口径下 scale=1 时第 0 行的墨迹在
+/// `4+19..4+31`，而带子是 `4..24`。
+///
+/// # 为什么用像素而不是几何
+///
+/// 这条 bug 的全部内容就是「`y` 的含义错了」，而 `row_h` / `cell_off` 自己
+/// 算得都对：只有**真的画一遍再读像素**才能分出「字画在格子里」与「字画在格子下」。
+#[test]
+fn the_current_line_band_encloses_the_glyphs_it_belongs_to() {
+    for scale in [1.0f32, 2.0] {
+        let theme = Theme::ALL[0];
+        let rows = vec![row("Hxg"), row("Hxg"), row("Hxg")];
+        let mut frame = blank(&theme, &[], &rows);
+        // 光标也是一根亮色竖条，会把「墨迹」与「本行」混在一起；这条测的是排版。
+        frame.caret_on = false;
+        let canvas = Canvas::new(800, 400);
+        let stats = draw_frame(canvas.hdc, 800, 400, scale, &frame).expect("draw_frame 失败");
+        unsafe {
+            let _ = GdiFlush();
+        }
+
+        // 带子：在最右侧那一列（正文里没有字）读 `current_line_bg` 的 y 范围。
+        let band_colour = rgb(theme.ui.current_line_bg);
+        let band_rows: Vec<i32> = (0..400)
+            .filter(|y| canvas.at(795, *y) == band_colour)
+            .collect();
+        assert!(!band_rows.is_empty(), "当前行带必须画出来（scale={scale}）");
+        let band_top = band_rows[0];
+        let row_h = band_rows.len() as i32;
+        assert_eq!(
+            band_top, stats.text_top,
+            "第 0 行的带子必须从正文首行的 y 起（scale={scale}）"
+        );
+
+        // 墨迹：只数正文区（跳过行号槽 —— 行号是另一支字体、另一套 y）。
+        let x_from = stats.gutter_width + 2;
+        let ink_rows: Vec<i32> = (0..400)
+            .filter(|y| (x_from..800).any(|x| (canvas.at(x, *y) >> 16) & 0xFF > 150))
+            .collect();
+        let runs: Vec<(i32, i32)> = ink_rows
+            .chunk_by(|a, b| *b == *a + 1)
+            .map(|c| (c[0], c[c.len() - 1]))
+            .collect();
+        assert_eq!(
+            runs.len(),
+            3,
+            "三行字必须各成一段墨迹（粘成一段 = 行距又被吃掉）：{runs:?}（scale={scale}）"
+        );
+
+        for (i, (top, bottom)) in runs.iter().enumerate() {
+            let cell_top = band_top + i as i32 * row_h;
+            let cell_bottom = cell_top + row_h;
+            assert!(
+                *top > cell_top && *bottom < cell_bottom,
+                "第 {i} 行的墨迹 {top}..{bottom} 越出了它自己的行格子 \
+                 {cell_top}..{cell_bottom}（字被画到了格子下面 → 当前行带看上去低了一截、\
+                 还压住下一行字头）scale={scale}"
+            );
+        }
+    }
+}
