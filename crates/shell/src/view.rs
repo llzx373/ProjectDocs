@@ -2156,6 +2156,20 @@ struct PreviewFonts {
     /// 这里留一个字段是为了让绘制层能画「等宽字体下按列对齐」的东西（表格的竖线）
     /// 而不必再量一次。
     char_w: i32,
+    /// 标题 / 正文 / 代码三支字号的 `tmAscent`（物理像素）。
+    ///
+    /// # 为什么预览必须知道它
+    ///
+    /// [`PreviewRow::baseline`] 是**基线**（行底往上 4 px），而 `ExtTextOutW` 的
+    /// `y` 是**字符单元的顶边**（默认 `TA_TOP`）。两者差一个 `tmAscent`：
+    /// 绘制时必须 `y = 基线 - ascent`。少减这一步，每一行的字都往下掉一整个
+    /// ascent（200% 缩放下 ≈ 26 px）—— 代码块的底框包不住自己的字，表格横线
+    /// 也会从字中间穿过去。正文那边同一个坑的完整说明见 [`Geometry::measure`]。
+    ///
+    /// 三支强调体（粗 / 斜 / 粗斜）与 `body` **同字号同字族**，共用 `body_ascent`。
+    heading_ascent: i32,
+    body_ascent: i32,
+    code_ascent: i32,
 }
 
 impl Resources {
@@ -2277,19 +2291,85 @@ impl PreviewFonts {
         if fallbacks > 0 {
             crate::preview::BOLD_FALLBACKS.fetch_add(fallbacks, std::sync::atomic::Ordering::Relaxed);
         }
+        let code_h = scale_px(PREVIEW_CODE_HEIGHT, scale);
+        let code = Font::new(PREVIEW_CODE_FACE, code_h, true)?;
+        let heading_h = scale_px(PREVIEW_HEADING_HEIGHT, scale);
+        let heading = Font::styled(PREVIEW_FACE, heading_h, false, true, false)
+            .or_else(|| Font::new(PREVIEW_FACE, heading_h, false))
+            // 连标题字体都建不出来时退到正文字体 —— 那时标题只剩颜色与缩进可辨。
+            .or(Some(Font::new(PREVIEW_FACE, body_h, false)?))
+            .map(|f| f)?;
+        // 三支字号各量一次 `tmAscent`（一次内存 DC 全量出来；与每帧建 7 支字体同一档
+        // 成本，只在 `Resources::new` 里发生一次）。
+        let (heading_ascent, body_ascent, code_ascent) = measure_preview_ascents(
+            &heading, heading_h, &body, body_h, &code, code_h,
+        );
         Some(Self {
-            heading: Font::styled(PREVIEW_FACE, scale_px(PREVIEW_HEADING_HEIGHT, scale), false, true, false)
-                .or_else(|| Font::new(PREVIEW_FACE, scale_px(PREVIEW_HEADING_HEIGHT, scale), false))
-                // 连标题字体都建不出来时退到正文字体 —— 那时标题只剩颜色与缩进可辨。
-                .or(Some(Font::new(PREVIEW_FACE, body_h, false)?))
-                .map(|f| f)?,
+            heading,
             body,
-            code: Font::new(PREVIEW_CODE_FACE, scale_px(PREVIEW_CODE_HEIGHT, scale), true)?,
+            code,
             body_bold,
             body_italic,
             body_bold_italic,
             char_w: scale_px(PREVIEW_CHAR_W, scale).max(1),
+            heading_ascent,
+            body_ascent,
+            code_ascent,
         })
+    }
+
+    /// 这一行文字的 `tmAscent`：`ExtTextOutW` 的 `y = 基线 - ascent`（见字段文档）。
+    fn ascent_for(&self, kind: PreviewRowKind) -> i32 {
+        match kind {
+            PreviewRowKind::Heading(_) => self.heading_ascent,
+            PreviewRowKind::Code => self.code_ascent,
+            _ => self.body_ascent,
+        }
+    }
+}
+
+/// 量三支预览字体的 `tmAscent`（物理像素；拿不到时按单元格高度的 0.8 估）。
+///
+/// 为什么要一次量三支：预览的三支字号（标题 / 正文 / 代码）**不一样大**，而
+/// `PreviewRow::baseline` 只有一个口径（行底往上 4 px）—— 基线到单元顶边的距离
+/// 必须用**这一行实际用的那支字体**去量，否则标题会比正文更歪。
+fn measure_preview_ascents(
+    heading: &Font,
+    heading_h: i32,
+    body: &Font,
+    body_h: i32,
+    code: &Font,
+    code_h: i32,
+) -> (i32, i32, i32) {
+    /// 拿不到度量时的估算：字体的 ascent 通常是单元格高度的 0.8 上下。
+    fn estimate(cell_h: i32) -> i32 {
+        ((cell_h.abs() as f32) * 0.8).round() as i32
+    }
+    // SAFETY: `CreateCompatibleDC(None)` 返回内存 DC，本函数只用它做三次
+    // `SelectObject` + `GetTextMetricsW`，退出前成对释放。
+    unsafe {
+        let hdc = CreateCompatibleDC(None);
+        if hdc.0.is_null() {
+            return (estimate(heading_h), estimate(body_h), estimate(code_h));
+        }
+        let ascent_of = |font: &Font, cell_h: i32| {
+            let old = SelectObject(hdc, font.0);
+            let mut tm = TEXTMETRICW::default();
+            let ok = GetTextMetricsW(hdc, &mut tm).as_bool();
+            SelectObject(hdc, old);
+            if ok && tm.tmAscent > 0 {
+                tm.tmAscent
+            } else {
+                estimate(cell_h)
+            }
+        };
+        let out = (
+            ascent_of(heading, heading_h),
+            ascent_of(body, body_h),
+            ascent_of(code, code_h),
+        );
+        let _ = DeleteDC(hdc);
+        out
     }
 }
 
@@ -4616,10 +4696,11 @@ fn draw_preview_panel(
                 let old = SelectObject(hdc, fonts.body.0);
                 let _ = SetTextColor(hdc, COLORREF(ui.fg));
                 let bx = area.left + row.bullet_x;
+                // 符号用正文字体画 —— 基线同样是 `row.baseline`，换算同上。
                 let _ = ExtTextOutW(
                     hdc,
                     bx,
-                    y + row.baseline,
+                    y + row.baseline - fonts.body_ascent,
                     Default::default(),
                     None,
                     windows::core::PCWSTR(bullet.as_ptr()),
@@ -4629,6 +4710,15 @@ fn draw_preview_panel(
                 SelectObject(hdc, old);
             }
             // f. 颜色段。
+            //
+            // # `row.baseline` 是**基线**，`ExtTextOutW` 的 `y` 是**字符单元顶边**
+            //
+            // 这里必须减掉这一行所用字体的 `tmAscent`：`PreviewRow::baseline` 的口径是
+            // 「基线在行底往上 4 px」，而 `ExtTextOutW` 默认 `TA_LEFT | TA_TOP` 的 `y`
+            // 指单元格顶边。少减这一步，整行的字往下掉一个 ascent（200% 缩放 ≈ 26 px）：
+            // 代码块的底框包不住自己的字、表格横线从字中间穿过、行距也看着变紧。
+            // 三支字号（标题 / 正文 / 代码）的 ascent 各不相同，所以按行取（`ascent_for`）。
+            let text_y = y + row.baseline - fonts.ascent_for(row.kind);
             let mut cursor_x = area.left + row.indent;
             for seg in &row.segments {
                 if seg.units.is_empty() {
@@ -4640,7 +4730,7 @@ fn draw_preview_panel(
                 let _ = ExtTextOutW(
                     hdc,
                     cursor_x,
-                    y + row.baseline,
+                    text_y,
                     Default::default(),
                     None,
                     windows::core::PCWSTR(seg.units.as_ptr()),
@@ -4856,8 +4946,15 @@ fn draw_results_panel(
                 if end_units > start_units && end_units <= buf.len() {
                     let x0 = r.left + pad + a as i32 * char_w;
                     let y = if ok {
-                        // 与 `DT_VCENTER` 同一个基线：行内垂直居中。
-                        r.top + ((r.bottom - r.top) - tm.tmHeight) / 2 + tm.tmAscent
+                        // 与 `DT_VCENTER` **同一个 y**：那里 GDI 把 `tmHeight` 高的字符
+                        // 单元在行矩形里垂直居中，也就是单元顶边落在
+                        // `top + (高 - tmHeight) / 2`。`ExtTextOutW` 的 `y` 同样是
+                        // **单元顶边**（默认 `TA_TOP`），所以就是这个值。
+                        //
+                        // 这里原来写的是「`+ tm.tmAscent`」—— 那是把 `y` 当成基线。
+                        // 后果是命中的那几个字被**再画一遍在下面一个 ascent 处**：
+                        // 行内是正常颜色的一行，行底下面还多出半截同样内容的字。
+                        r.top + ((r.bottom - r.top) - tm.tmHeight) / 2
                     } else {
                         r.top
                     };

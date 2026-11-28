@@ -566,6 +566,69 @@ fn results_panel_pixels_show_background_selection_and_result_ink() {
     );
 }
 
+/// **修复回归**：搜索结果里「命中那一段」的重画必须留在**它自己那一行**里。
+///
+/// # 这条 bug 长什么样
+///
+/// 整行是 `DrawTextW + DT_VCENTER` 画的（GDI 自己居中），而命中段为了换色要用
+/// `ExtTextOutW` 单独再画一遍。那份代码把 `y` 算成了**基线**
+/// （`top + (高 - tmHeight)/2 + tmAscent`），可 `ExtTextOutW` 的 `y` 是**单元顶边** ——
+/// 于是命中那几个字被多画了一份在**低一个 `tmAscent`** 的位置：行内是正常的一行，
+/// 行底下面还挂着半截同样内容的字。
+///
+/// # 它怎么才会红
+///
+/// 把 `the y = ...` 那句加回 `+ tm.tmAscent`：最后一行（本测试把它做成**列表最后一行**，
+/// 下面只有底色）会多出一段墨迹，第二条断言红。
+#[test]
+fn the_search_hit_redraw_stays_inside_its_result_row() {
+    let theme = Theme::ALL[0];
+    let status = to_wide("ok");
+    let rows = vec![];
+    // `footer_h = 0`：页面在最后一行之后只剩底色，任何墨迹都只能是画错的那一份。
+    let layout = crate::results::layout(400, 34, 24, 300, 3, 0, 20, 0);
+    let panel = super::ResultsPanel {
+        layout: layout.clone(),
+        title: to_wide("项目搜索：TODO（3 处）"),
+        rows: vec![
+            to_wide("src/a.rs:1: fn main"),
+            to_wide("src/b.rs:2: fn helper"),
+            to_wide("src/c.rs:3: fn test"),
+        ],
+        // 命中放在**最后一行**：它下面没有别的行，越界墨迹不可能被误认。
+        hits: vec![None, None, Some((2, 8))],
+        selected: None,
+        footer: None,
+        state: crate::results::State::Done,
+    };
+    let mut frame = blank(&theme, &status, &rows);
+    frame.results = Some(&panel);
+    frame.left_edge = 300;
+    let (canvas, stats) = render(&frame, 800, 400);
+    assert_eq!(stats.results_rows_drawn, 3);
+
+    let area = layout.panel.expect("结果列表必须有整块矩形");
+    let last = layout.rows[2];
+    let panel_bg = rgb(theme.ui.tree_bg);
+    assert!(
+        ink(
+            &canvas,
+            (last.left + 1, last.top, last.right - 1, last.bottom),
+            panel_bg
+        ) > 5,
+        "最后一行（带命中高亮）必须真的画出字"
+    );
+    let below = ink(
+        &canvas,
+        (last.left + 1, last.bottom, last.right - 1, area.bottom),
+        panel_bg,
+    );
+    assert_eq!(
+        below, 0,
+        "命中高亮被画到了自己那一行之外（`ExtTextOutW` 的 y 被当成基线 = 多加了一个 tmAscent）"
+    );
+}
+
 // ── 5. 大纲侧栏 ──────────────────────────────────────────────────────────
 
 #[test]
@@ -688,6 +751,112 @@ fn preview_panel_pixels_show_header_code_background_and_content_ink() {
         ) > 5,
         "代码块必须真的画出文字"
     );
+}
+
+/// **修复回归**：预览的每一行字必须落在**自己那一行**的竖条里（代码块底框包住字）。
+///
+/// # 这条 bug 长什么样
+///
+/// `PreviewRow::baseline` 的口径是**基线**（行底往上 4 px），而 `ExtTextOutW` 的 `y`
+/// 是**字符单元的顶边**。绘制层原来直接写 `y + row.baseline`，等于把基线当成了
+/// 单元顶边 —— 每一行的字都往下掉一整个 `tmAscent`（200% 缩放、雅黑 17 px 下 ≈ 26 px）：
+/// 代码块的底框包不住自己的字，表格横线从字中间穿过。
+///
+/// # 它怎么才会红
+///
+/// 把 `draw_preview_panel` 里的 `y + row.baseline - fonts.ascent_for(row.kind)` 改回
+/// `y + row.baseline`：三行墨迹整体下移一个 ascent，第 0 行的墨迹直接越出自己的
+/// 20 px 行格（跑到下一行里），第一条断言红。
+#[test]
+fn preview_rows_paint_their_glyphs_inside_their_own_bands() {
+    let theme = Theme::ALL[0];
+    let status = to_wide("ok");
+    let body_rows: Vec<projectdocs_text::RenderedRow> = vec![];
+    // 1× 与 2× 都测：200% 下这一处错位是 26 px（一整个 ascent），肉眼一眼可见。
+    for scale in [1.0f32, 2.0] {
+        let row_h = (20.0 * scale).round() as i32;
+        // 与 `preview_rows` 同一个口径：基线在行底往上 4 px（同样是物理像素）。
+        let baseline = row_h - (4.0 * scale).round() as i32;
+        let (w, h, status_h, header_h) = (
+            (800.0 * scale).round() as i32,
+            (400.0 * scale).round() as i32,
+            (34.0 * scale).round() as i32,
+            (24.0 * scale).round() as i32,
+        );
+        let layout = crate::preview::layout(w, h, status_h, 0, header_h, scale);
+        let area = layout.panel.expect("预览必须有整块矩形");
+        let make = |kind: super::PreviewRowKind, code_bg: bool| PreviewRow {
+            kind,
+            height: row_h,
+            baseline,
+            code_bg,
+            segments: vec![PreviewSegment {
+                units: to_wide("Hxg"),
+                colour: theme.ui.fg,
+                style: projectdocs_highlight::Style::Default,
+            }],
+            ..PreviewRow::default()
+        };
+        let rows = vec![
+            make(super::PreviewRowKind::Code, true),
+            make(super::PreviewRowKind::Body, false),
+            make(super::PreviewRowKind::Body, false),
+        ];
+        let panel = super::PreviewPanel {
+            panel: layout.panel,
+            title: to_wide("预览：a.md"),
+            header_height: layout.header_height,
+            rows: rows.clone(),
+            first_row: 0,
+            scroll: 0,
+            total_rows: Some(rows.len() as u64),
+            empty_reason: None,
+        };
+        let mut frame = blank(&theme, &status, &body_rows);
+        frame.preview = Some(&panel);
+        let canvas = Canvas::new(w, h);
+        let stats = draw_frame(canvas.hdc, w, h, scale, &frame).expect("draw_frame 失败");
+        // GDI 会批处理绘制；读像素前必须 flush。
+        unsafe {
+            let _ = GdiFlush();
+        }
+        assert_eq!(
+            stats.preview_rows_drawn,
+            3,
+            "三行都要真的画出来（scale={scale}）"
+        );
+
+        // 逐行的「墨迹 y」：只数面板正文区（跳过左缘 1 px 分隔线与内边距）。
+        let x_from = area.left + 2;
+        let x_to = (area.right - 2).max(x_from + 1);
+        let first_top = area.top + layout.header_height;
+        let last_bottom = first_top + row_h * rows.len() as i32;
+        let ink_rows: Vec<i32> = (first_top..last_bottom)
+            .filter(|y| (x_from..x_to).any(|x| (canvas.at(x, *y) >> 16) & 0xFF > 150))
+            .collect();
+        let runs: Vec<(i32, i32)> = ink_rows
+            .chunk_by(|a, b| *b == *a + 1)
+            .map(|c| (c[0], c[c.len() - 1]))
+            .collect();
+        assert_eq!(
+            runs.len(),
+            rows.len(),
+            "每一行各自成一段墨迹（粘成一段 = 行距被吃掉）：{runs:?}（scale={scale}）"
+        );
+        for (i, (top, bottom)) in runs.iter().enumerate() {
+            let band_top = first_top + row_h * i as i32;
+            let band_bottom = band_top + row_h;
+            // 底缘允许**贴到**行底：基线的口径是「行底往上 4 px」，200% 下字的下缘
+            // 正好压在行底上（相邻行之间仍然没有重叠，因为下一行的墨迹从它自己的
+            // 行顶往下才开始）。越界一个 ascent 才是这条测试要抓的 bug。
+            assert!(
+                *top > band_top && *bottom <= band_bottom,
+                "第 {i} 行的墨迹 {top}..{bottom} 越出了自己的行格 \
+                 {band_top}..{band_bottom}（把 `ExtTextOutW` 的 y 当基线用，\
+                 字会往下掉一个 tmAscent）scale={scale}"
+            );
+        }
+    }
 }
 
 // ── 7. 光标与多光标 ──────────────────────────────────────────────────────
