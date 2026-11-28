@@ -2711,7 +2711,16 @@ impl Geometry {
 /// 用一把画刷填一个矩形。
 fn fill(hdc: HDC, brush: &Brush, r: RECT) -> bool {
     // SAFETY: hdc 由调用方保证在 BeginPaint/EndPaint 之间；r 是栈上结构。
-    unsafe { FillRect(hdc, &r, windows::Win32::Graphics::Gdi::HBRUSH(brush.0 .0)) != 0 }
+    let ok = unsafe { FillRect(hdc, &r, windows::Win32::Graphics::Gdi::HBRUSH(brush.0 .0)) != 0 };
+    // **`FillRect` 会把 `BkMode` 重置成 `OPAQUE`，而 `SetBkColor` 从未被设置过
+    // （默认白色）。** 于是「先 `fill` 铺底、再 `DrawTextW`」的每一处都会给文字
+    // 加一块白底：深色主题里标签页 / 大纲 / 预览的每一行都变成一个白方块，
+    // 浅色主题里完全看不出来（白底白背景）。这里统一恢复 `TRANSPARENT` ——
+    // 比在每个面板里各补一句 `SetBkMode` 可靠：少一处就是一次回归。
+    unsafe {
+        let _ = SetBkMode(hdc, TRANSPARENT);
+    }
+    ok
 }
 
 // ── P8：一行的「颜色分段」是纯逻辑，可以单测 ──────────────────────────────
@@ -3936,6 +3945,11 @@ fn draw_tab_strip(
     // 选入一次、函数返回前选回旧对象。
     unsafe {
         let old = SelectObject(hdc, res.tab_font.0);
+        // **`FillRect` 会把 `BkMode` 重置回 `OPAQUE`**（见 `draw_menu_bar` /
+        // `draw_popup` / `draw_single_title_unit` 的同一句注释）。这里漏了它，
+        // 于是活动标签的白字被画在**白色文字底**上 —— 深色主题里每个标签变成
+        // 一个白方块（`F6` 切到 dark/monokai 一眼可见），浅色主题里看不出来。
+        let _ = SetBkMode(hdc, TRANSPARENT);
         let pad = scale_px(TAB_TEXT_PAD, scale);
         let dirty_w = scale_px(TAB_DIRTY_SLOT, scale);
         for (slot_i, slot) in tabs.layout.slots.iter().enumerate() {

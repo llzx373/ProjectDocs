@@ -9160,6 +9160,18 @@ unsafe extern "system" fn wnd_proc(
                 if c.is_control() {
                     // 控制字符由 `WM_KEYDOWN` 处理（见下）。
                 } else {
+                    // **两个谓词必须在 `with_cell` 之外求值。**
+                    //
+                    // `results_is_idle` / `palette_open` 自己会去锁 `CELL`；把它们
+                    // 写在闭包里就是在持有 `CELL` 的同时再锁一次 —— `std::sync::Mutex`
+                    // 不可重入，主线程会**自己把自己锁死**。表现是「敲任意一个可打印
+                    // 字符，编辑器整个窗口不再响应」（实测：WM_KEYDOWN → 消息循环里的
+                    // `TranslateMessage` 生成 WM_CHAR → 这里死锁；进程 CPU 停在 0）。
+                    //
+                    // 这不是理论风险：`results_is_idle()` 与 `palette_open()` 是
+                    // 两个真实函数，不是宏；只有在进入闭包之前先取好值才安全。
+                    let results_idle = results_is_idle();
+                    let palette = palette_open();
                     let route = with_cell(|cell| {
                         let s = cell.state.as_ref();
                         char_route(
@@ -9169,8 +9181,8 @@ unsafe extern "system" fn wnd_proc(
                             s.is_some_and(|s| s.prompt.is_some()),
                             s.is_some_and(|s| s.search_bar.is_some()),
                             s.is_some_and(|s| s.quick.is_some()),
-                            results_is_idle(),
-                            palette_open(),
+                            results_idle,
+                            palette,
                         )
                     });
                     match route {
@@ -15144,9 +15156,15 @@ fn set_tree_refresh_on_activate(on: bool) {
     TREE_REFRESH_ON_ACTIVATE.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// 退出备份的块大小：与保存路径的 `WRITE_CHUNK` 同一个量级。
+///
+/// 一块缓冲、与文档大小无关 —— 备份之所以要流式写，就是为了不再出现
+/// 「1 GiB 文档 → 1 GiB 分配」这件事（见 `recovery::write_stream_in`）。
+const BACKUP_CHUNK: usize = 4 * 1024 * 1024;
+
 /// 把**当前文档内容**写进崩溃备份（失败不报错、不阻止退出）。
 ///
-/// 内容取自 `Document::read_range(0, len)`：这是退出路径上**唯一**一次全文读。
+/// 内容一块一块从 `Document` 里取（4 MiB/块）：这是退出路径上**唯一**一次全文读。
 /// 对 1 GiB 文档它要 0.5–1 s，而那正是「崩溃不丢数据」的价格 —— 并且只有用户
 /// **明确**选了「不保存退出」或者带着 dirty 被 `--quit-without-save` 送走时才付。
 fn write_exit_backup(run: &mut WindowRun) -> Option<std::path::PathBuf> {
@@ -15174,19 +15192,30 @@ fn write_exit_backup_at(
     }
     doc.end_edit();
     let len = doc.committed_len();
-    let bytes = match doc.read_range(0, u32::try_from(len).unwrap_or(u32::MAX)) {
-        Ok(b) => b,
-        Err(e) => {
-            if std::env::var("PDC_DEBUG_SAVE").is_ok() {
-                eprintln!("debug_recovery: 读取文档失败 {e}");
-            }
-            return None;
-        }
-    };
     let origin = doc.path().to_path_buf();
+    // **流式写**：一块 4 MiB，峰值额外内存与文件大小无关。
+    //
+    // 这里原来是 `doc.read_range(0, len)` 一次性读全文再 `fs::write` —— 1 GiB 文档
+    // 写备份就要分配 1 GiB（SPEC §1.3 的预算是 50 MB）。保存路径早就是"一段一块缓冲"
+    // 的写法了，备份没有理由不吃同一份红利；顺带还去掉了那份内存拷贝。
+    let mut at = 0u64;
+    let mut produce = |out: &mut dyn std::io::Write| -> Result<(), String> {
+        let mut buf: Vec<u8> = Vec::with_capacity(BACKUP_CHUNK);
+        while at < len {
+            let n = (len - at).min(BACKUP_CHUNK as u64);
+            buf.clear();
+            doc.read_range_into(at, at + n, &mut buf)
+                .map_err(|e| format!("读取文档失败：{e}"))?;
+            if let Err(e) = std::io::Write::write_all(out, &buf) {
+                return Err(format!("写备份失败：{e}"));
+            }
+            at += n;
+        }
+        Ok(())
+    };
     let result = match dir {
-        Some(dir) => crate::recovery::write_in(dir, &origin, &bytes),
-        None => crate::recovery::write(&origin, &bytes),
+        Some(dir) => crate::recovery::write_stream_in(dir, &origin, len, &mut produce),
+        None => crate::recovery::write_stream(&origin, len, &mut produce),
     };
     match result {
         Ok(b) => {

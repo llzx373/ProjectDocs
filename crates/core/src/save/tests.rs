@@ -1,4 +1,4 @@
-//! `save` 模块的验收测试：三档策略、原子性、取消、空间预检、保存后的状态收口。
+//! `save` 模块的验收测试：四档策略、断电语义、取消、空间预检、保存后的状态收口。
 //!
 //! # 这些测试的口径只有一条
 //!
@@ -1016,7 +1016,7 @@ fn write_ahead_log_contains_the_overwritten_bytes() {
         .open(f.path())
         .unwrap();
     let wal = wal_path_for(f.path());
-    write_wal(&mut file, &plan.chunks, &wal).unwrap();
+    write_undo_log(&mut file, &plan.chunks, &wal).unwrap();
     let body = std::fs::read(&wal).unwrap();
     assert_eq!(&body[0..8], b"PDCWAL01");
     let count = u32::from_le_bytes(body[8..12].try_into().unwrap());
@@ -1081,13 +1081,20 @@ fn human_bytes_reads_like_a_person_wrote_it() {
 fn strategy_names_and_reasons_are_stable() {
     // 名字进诊断与文档表格；理由是状态栏文案。两者都不可随意改。
     assert_eq!(SaveStrategy::InPlace.name(), "in-place");
+    assert_eq!(SaveStrategy::TailInPlace.name(), "tail-in-place");
     assert_eq!(SaveStrategy::Rewrite.name(), "rewrite");
     assert_eq!(SaveStrategy::RewriteCrossVolume.name(), "rewrite-cross-volume");
     assert!(SaveStrategy::InPlace.reason().contains("等长"));
+    assert!(SaveStrategy::TailInPlace.reason().contains("尾部"));
     assert!(SaveStrategy::Rewrite.reason().contains("长度"));
     assert!(!SaveStrategy::InPlace.is_full_rewrite());
+    assert!(!SaveStrategy::TailInPlace.is_full_rewrite());
     assert!(SaveStrategy::Rewrite.is_full_rewrite());
     assert!(SaveStrategy::RewriteCrossVolume.is_full_rewrite());
+    // 「原位」这一族要能被单独认出来：另存到别的路径时它们必须被升级成全量档。
+    assert!(SaveStrategy::InPlace.is_in_place());
+    assert!(SaveStrategy::TailInPlace.is_in_place());
+    assert!(!SaveStrategy::Rewrite.is_in_place());
 }
 
 #[test]
@@ -1572,7 +1579,7 @@ fn save_as_then_ctrl_s_saves_to_the_new_path() {
 
 #[test]
 fn cross_volume_strategy_upgrades_in_place_and_labels_other_volumes() {
-    // 判据单测：三档 × (同一文件 / 同卷不同文件 / 跨卷) —— 不碰磁盘。
+    // 判据单测：四档 × (同一文件 / 同卷不同文件 / 跨卷) —— 不碰磁盘。
     //
     // # 为什么这里要「跨卷」的模拟路径
     //
@@ -1592,6 +1599,17 @@ fn cross_volume_strategy_upgrades_in_place_and_labels_other_volumes() {
         cross_volume_strategy(SaveStrategy::InPlace, same, same),
         SaveStrategy::InPlace,
         "保存回自己 → 等长档保留"
+    );
+    // 尾部档与等长档同属「原位」一族：对别的文件一律不成立（目标里没有旧内容可改）。
+    assert_eq!(
+        cross_volume_strategy(SaveStrategy::TailInPlace, same, &same_dir),
+        SaveStrategy::Rewrite,
+        "尾部档对「别的文件」也不成立"
+    );
+    assert_eq!(
+        cross_volume_strategy(SaveStrategy::TailInPlace, same, same),
+        SaveStrategy::TailInPlace,
+        "保存回自己 → 尾部档保留"
     );
     assert_eq!(
         cross_volume_strategy(SaveStrategy::Rewrite, same, &same_dir),
@@ -1623,6 +1641,11 @@ fn cross_volume_strategy_upgrades_in_place_and_labels_other_volumes() {
         cross_volume_strategy(SaveStrategy::InPlace, same, other_volume),
         SaveStrategy::Rewrite,
         "先满足「不得原位写别的文件」，再谈跨卷"
+    );
+    assert_eq!(
+        cross_volume_strategy(SaveStrategy::TailInPlace, same, other_volume),
+        SaveStrategy::Rewrite,
+        "尾部档同理：先升级成全量档"
     );
 }
 
@@ -1688,4 +1711,239 @@ fn other_writable_volume() -> Option<PathBuf> {
         }
     }
     None
+}
+
+// ── ⑩ 尾部原位档（`TailInPlace`）──────────────────────────────────────────
+//
+// 这一档存在的全部理由是「长度变了不等于整份要重写」。判据只有两条：
+// `P <= 文件长度` 且 `[P, 文档长度)` 全是 `Add`。下面每条测试都钉住其中一条，
+// 以及「写出去的字节与参考模型逐字节相同」这条总判据。
+
+#[test]
+fn appending_at_eof_picks_the_tail_tier_and_writes_only_the_delta() {
+    let mut data = vec![b'a'; 64 * 1024];
+    let f = Fixture::new("tail-append", &data);
+    let mut doc = f.open();
+
+    let add = b"APPENDED\n";
+    let old_len = data.len() as u64;
+    doc.insert(old_len, add).unwrap();
+    doc.end_edit();
+    data.extend_from_slice(add);
+
+    let p = plan(&doc, old_len);
+    assert_eq!(
+        p.strategy,
+        SaveStrategy::TailInPlace,
+        "只有尾部变了 → 尾部原位档"
+    );
+    assert_eq!(p.bytes_to_write(), add.len() as u64, "只该写 delta");
+    assert_eq!(p.chunk_count(), 1);
+    assert_eq!(p.tail_from(), Some(old_len), "改写起点必须是文件末尾");
+
+    let out = save_plain(&mut doc).unwrap();
+    assert_eq!(out.strategy, SaveStrategy::TailInPlace);
+    assert_eq!(out.strategy.name(), "tail-in-place");
+    assert_eq!(out.bytes_written, add.len() as u64, "实际只写 delta");
+    assert_eq!(out.chunks_written, 1);
+    assert!(out.wal_written, "尾部档必须写重做日志");
+    assert!(f.leftovers().is_empty(), "日志与临时文件都必须清干净");
+    assert_eq!(out.file_len, data.len() as u64);
+    compare_with_reference(f.path(), &data).unwrap();
+    // 保存之后文档重新对齐：再存一次应当是「无事可做」的等长档（0 字节）。
+    let again = plan(&doc, data.len() as u64);
+    assert_eq!(again.strategy, SaveStrategy::InPlace);
+    assert_eq!(again.bytes_to_write(), 0);
+}
+
+#[test]
+fn deleting_at_eof_stays_on_the_rewrite_tier() {
+    // **纯截断故意不接尾部原位档。** 缩长度要 `SetEndOfFile`，而被本进程映射着的
+    // 文件会拒绝它（`ERROR_USER_MAPPED_FILE`，实测 os error 1224）—— 编辑器的整个读
+    // 路径都靠那张映射，保存线程又替 UI 线程放不掉它。
+    //
+    // 这条测试的用处是把这条边界钉住：哪天有人给这个档加了 `set_len`，这里会红。
+    let mut data = b"line1\nline2\nline3\n".to_vec();
+    let f = Fixture::new("tail-truncate", &data);
+    let mut doc = f.open();
+
+    let file_len = data.len() as u64;
+    let keep = file_len - 6; // 删掉 "line3\n"
+    doc.delete(keep, file_len).unwrap();
+    doc.end_edit();
+    data.truncate(keep as usize);
+
+    let p = plan(&doc, file_len);
+    assert_eq!(
+        p.strategy,
+        SaveStrategy::Rewrite,
+        "纯截断留在全量档（映射中的文件不认 SetEndOfFile）"
+    );
+    assert_eq!(p.tail_from(), None);
+
+    let out = save_plain(&mut doc).unwrap();
+    assert_eq!(out.strategy, SaveStrategy::Rewrite);
+    assert_eq!(out.file_len, keep);
+    compare_with_reference(f.path(), &data).unwrap();
+}
+
+#[test]
+fn replacing_the_last_line_rewrites_only_the_tail() {
+    let mut data = b"aaa\nbbb\nccc\n".to_vec();
+    let f = Fixture::new("tail-replace", &data);
+    let mut doc = f.open();
+
+    let file_len = data.len() as u64;
+    doc.replace(file_len - 4, file_len, b"ZZZZ\n").unwrap();
+    doc.end_edit();
+    data.truncate(file_len as usize - 4);
+    data.extend_from_slice(b"ZZZZ\n");
+
+    let p = plan(&doc, file_len);
+    assert_eq!(p.strategy, SaveStrategy::TailInPlace);
+    assert_eq!(p.bytes_to_write(), 5, "只写新的尾巴");
+    assert_eq!(p.tail_from(), Some(file_len - 4));
+
+    let out = save_plain(&mut doc).unwrap();
+    assert_eq!(out.bytes_written, 5);
+    assert_eq!(out.file_len, data.len() as u64);
+    compare_with_reference(f.path(), &data).unwrap();
+}
+
+#[test]
+fn a_middle_insert_still_falls_back_to_the_full_rewrite() {
+    // 反例：偏离点之后还有 `Original`（尾部仍然引用原文）→ 不能就地写，必须整份重写。
+    let f = Fixture::new("tail-middle", b"0123456789");
+    let mut doc = f.open();
+    doc.insert(5, b"X").unwrap();
+    doc.end_edit();
+
+    let p = plan(&doc, 10);
+    assert_eq!(p.strategy, SaveStrategy::Rewrite);
+    assert_eq!(p.bytes_to_write(), 11, "全量档写整份文档");
+    assert_eq!(p.tail_from(), None);
+    let out = save_plain(&mut doc).unwrap();
+    assert_eq!(out.strategy, SaveStrategy::Rewrite);
+    compare_with_reference(f.path(), b"01234X56789").unwrap();
+}
+
+#[test]
+fn a_changed_prefix_plus_a_changed_tail_still_rewrites_everything() {
+    // 「改了头部 + 又追加」：尾部虽然全是 Add，但 `[0, P)` 已经不再是文件里的那段
+    // （头部插入了两个字节），所以只能整份重写。
+    let f = Fixture::new("tail-prefix-and-tail", b"abcdef\n");
+    let mut doc = f.open();
+    doc.insert(0, b"XY").unwrap();
+    doc.end_edit();
+    let end = doc.committed_len();
+    doc.insert(end, b"tail\n").unwrap();
+    doc.end_edit();
+
+    let p = plan(&doc, 7);
+    assert_eq!(p.strategy, SaveStrategy::Rewrite, "头部变了就不是尾部档");
+    let out = save_plain(&mut doc).unwrap();
+    assert_eq!(out.strategy, SaveStrategy::Rewrite);
+    compare_with_reference(f.path(), b"XYabcdef\ntail\n").unwrap();
+}
+
+#[test]
+fn the_tail_tier_writes_a_redo_log_with_the_documented_layout() {
+    // 日志要能真的用来恢复：头是 `PDCWAL02` + 目标长度 + 段数，每段
+    // `(文件偏移, 长度, 新字节)`。`save` 成功后会删掉它，所以直接调内部函数。
+    let f = Fixture::new("tail-log", b"0123456789");
+    let mut doc = f.open();
+    doc.insert(10, b"AB").unwrap();
+    doc.end_edit();
+
+    let p = plan(&doc, 10);
+    assert_eq!(p.strategy, SaveStrategy::TailInPlace);
+    let wal = wal_path_for(f.path());
+    let mut src = DocSource { doc: &mut doc };
+    write_redo_log(&mut src, &p.chunks, p.doc_len, &wal).unwrap();
+
+    let body = std::fs::read(&wal).unwrap();
+    assert_eq!(&body[0..8], WAL_MAGIC_REDO);
+    assert_eq!(
+        u64::from_le_bytes(body[8..16].try_into().unwrap()),
+        12,
+        "头里的 target_len 必须是保存后的文档长度"
+    );
+    assert_eq!(
+        u32::from_le_bytes(body[16..20].try_into().unwrap()),
+        1,
+        "一段"
+    );
+    let off = u64::from_le_bytes(body[20..28].try_into().unwrap());
+    let len = u64::from_le_bytes(body[28..36].try_into().unwrap());
+    assert_eq!((off, len), (10, 2));
+    assert_eq!(&body[36..38], b"AB", "日志里必须是**要写的新字节**");
+    let _ = std::fs::remove_file(&wal);
+}
+
+#[test]
+fn cancelling_before_the_first_byte_leaves_the_target_untouched() {
+    let data = b"hello\n".to_vec();
+    let f = Fixture::new("tail-cancel", &data);
+    let mut doc = f.open();
+    doc.insert(6, b"world\n").unwrap();
+    doc.end_edit();
+    assert_eq!(plan(&doc, 6).strategy, SaveStrategy::TailInPlace);
+
+    // 取消标志在**开工之前**就置位：日志会写、然后立刻被删掉，目标文件一个字节没动。
+    let cancel = AtomicBool::new(true);
+    let mut progress = |_: &SaveReport| {};
+    let err = save(&mut doc, SaveOptions::new(), &cancel, &mut progress).unwrap_err();
+    assert!(err.is_cancelled(), "{err}");
+    assert_eq!(f.bytes(), data, "取消之后目标文件必须原样");
+    assert!(f.leftovers().is_empty(), "取消时日志要删掉");
+    assert!(doc.is_dirty(), "取消之后文档仍然是 dirty");
+}
+
+#[test]
+fn typing_into_an_empty_file_uses_the_tail_tier() {
+    // 边界：文件 0 字节、文档全是 `Add`。`P == file_len == 0`，尾部档成立 ——
+    // 它连 `SetEndOfFile` 都不需要（写下去就把长度顶到了 6）。
+    let f = Fixture::new("tail-from-empty", b"");
+    let mut doc = f.open();
+    doc.insert(0, b"hello\n").unwrap();
+    doc.end_edit();
+
+    let p = plan(&doc, 0);
+    assert_eq!(p.strategy, SaveStrategy::TailInPlace);
+    assert_eq!(p.bytes_to_write(), 6);
+    assert_eq!(p.tail_from(), Some(0));
+
+    let out = save_plain(&mut doc).unwrap();
+    assert_eq!(out.bytes_written, 6);
+    assert_eq!(out.file_len, 6);
+    assert!(f.leftovers().is_empty());
+    compare_with_reference(f.path(), b"hello\n").unwrap();
+}
+
+#[test]
+fn rewrite_with_a_tail_that_is_not_a_multiple_of_4k_matches_the_reference() {
+    // `NO_BUFFERING`（`FILE_FLAG_NO_BUFFERING`）要求**长度**是 4 KiB 的整数倍，
+    // 而最后一段几乎总不是。这一条钉住「补零 → 写 → 截断」这条分支：
+    // 真实字节数要如实报，文件长度要精确。
+    let mut data = vec![b'x'; WRITE_CHUNK as usize + 3];
+    assert_ne!(data.len() % 4096, 0, "这条测试要求尾部不对齐");
+    let f = Fixture::new("rewrite-odd-tail", &data);
+    let mut doc = f.open();
+    // 头部插入 1 字节 → 长度变了、又是头部 → 全量档（不是尾部档）。
+    doc.insert(0, b"Z").unwrap();
+    doc.end_edit();
+    data.insert(0, b'Z');
+
+    let p = plan(&doc, WRITE_CHUNK + 3);
+    assert_eq!(p.strategy, SaveStrategy::Rewrite, "头部插入必须整份重写");
+    assert_eq!(p.chunk_count(), 2, "4 MiB 一段 + 尾巴一段");
+
+    let out = save_plain(&mut doc).unwrap();
+    assert_eq!(
+        out.bytes_written,
+        data.len() as u64,
+        "报出去的字节数不含为对齐补的零"
+    );
+    assert_eq!(out.file_len, data.len() as u64);
+    compare_with_reference(f.path(), &data).unwrap();
 }

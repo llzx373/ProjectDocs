@@ -6,6 +6,71 @@
 
 ## [未发布]
 
+> ### 保存：第四档「尾部原位」+ 全量档写侧 `NO_BUFFERING` + 备份流式写
+>
+> **① 新增 `SaveStrategy::TailInPlace`（1 GiB 末尾追加 1 字节：1.15 s → 2.6 ms）。**
+> 判据只有两条：第一个偏离点 `P <= 文件长度`，且 `[P, 文档长度)` 全由 `Add` 组成
+> （尾部不再引用原文）。满足就**就地改写尾部**，不再整份重写 —— 覆盖「在文件末尾敲字、
+> 改最后几行、`--pipe --in-place` 追加、AI 往生成物尾部写」这一大类。
+> 判据复用 `plan()` 里已有的游标遍历，**不读一个字节**。
+> 崩溃安全：动目标文件**之前**先落盘重做日志（`<文件>.pdwal.<pid>`，magic `PDCWAL02`，
+> 内容 = 目标长度 + 新字节），崩了重放一遍即可；日志写不出来就保存失败（与全量档
+> 需要在同目录建临时文件同一约束）。因此 NFR-2.2 的措辞一并修订为
+> 「断电不留**不可恢复**的半成品」。
+> **已知边界**：纯截断（文档变短）仍走全量档 —— 缩长度要 `SetEndOfFile`，而被本进程
+> 映射着的文件会拒绝它（`ERROR_USER_MAPPED_FILE`），要接它得先做 UI 与保存线程的
+> 「交出映射」握手。实测截断本身 0.7 ms，记在待办里。
+>
+> **② 全量档写侧改用 `FILE_FLAG_NO_BUFFERING`（1 GiB 顺序写 1.22 s → 0.68 s）。**
+> 端到端 `save` 基准 p50 **1.63 s → 1.15 s**（1 GiB 中间插 1 字节）。约束是
+> 「偏移与长度都必须是 4 KiB 整数倍」：最后一段由「补零 → 写 → 截掉补的字节」处理，
+> 报出去的 `bytes_written` 仍是真实字节数；个别过滤器拒绝 `NO_BUFFERING` 时自动
+> 退回缓冲写并从 0 重来（结果一样，只是慢一点）。**用户缓冲的地址不需要对齐**
+> （实测 NTFS 只校验偏移与长度）。
+>
+> **③ 崩溃备份改成流式写**（`Document` → 4 MiB 一块 → `BufWriter`）：
+> 1 GiB 文档退出时不再分配 1 GiB，峰值额外内存与保存路径同量级。
+>
+> **④ 新增 `save --only tail` 基准档**，把「末尾追加 1 字节」这条路径也纳入实测
+> （`strategy=tail-in-place`、`plan_bytes=1`、`chunks_written=1`）。
+>
+> **依据**：`research/NTFS-SAVE-FEATURES.md` + `research/ntfs-save-probe.ps1`
+> （`FSCTL_INSERT_FILE_REGION` 在公开 API 里不存在；NTFS 无块克隆 —— 卷标志
+> `BLOCK_REFCOUNTING=False` 且 ioctl 返回 `ERROR_INVALID_FUNCTION`；
+> `NO_BUFFERING` 5 轮交替 A/B；VDL 空洞陷阱 0.44 s→0.002 s）。
+>
+> **验证**：`cargo test --workspace` 全绿（core **398** + shell **1193** + conformance **20** +
+> text 226 + benches 5 …，1 ignored），新增 **9** 条 save 测试并扩写 2 条（含「中间插入仍走全量档」
+> 「纯截断仍走全量档」「重做日志布局」「4 KiB 不对齐的尾巴」「空文件里打字」）。
+> 基准（同机、`benchdata/s1g.bin`、`--runs 3`）：`--only tail` p50 **2,620 µs**、
+> `--only insert` p50 **1,154,335 µs**、`--only equal` p50 188,207 µs。
+
+> ### 修复（输入死锁 / 标签与侧栏文字白底 / 快速打开路径少一个分隔符）+ 用户手册
+>
+> **① 输入任意可打印字符会让整个窗口死锁（P0）。**
+> `WM_CHAR` 的处理里，`char_route(...)` 的参数 `results_is_idle()` / `palette_open()`
+> 在持有 `CELL` 锁的闭包内求值，而这两个函数自己又要锁 `CELL` ——
+> `std::sync::Mutex` 不可重入，主线程把自己锁死（实测：`WM_KEYDOWN` →
+> `TranslateMessage` → `WM_CHAR` → 进程不再响应，CPU 停在 0）。
+> 修法：两个谓词在进入 `with_cell` **之前**求值。
+>
+> **② 标签页 / 大纲 / 预览等面板的文字被画在白色底上（深色主题下像一个个白方块）。**
+> 根因是 `fill()` 里的 `FillRect` 会把 `BkMode` 重置成 `OPAQUE`，而本程序从不设
+> `SetBkColor`（默认白）。修法：`fill()` 统一在 `FillRect` 之后恢复
+> `SetBkMode(TRANSPARENT)`——比在每个面板各补一句可靠，少一处就是一次回归。
+>
+> **③ 快速打开候选行显示的绝对路径少一个分隔符**（`F:\work\myappsrc\main.rs`）。
+> `Catalog::display` 用 `format!("{}{}", root, rel)` 拼路径，`root` 不带尾分隔符。
+> 修法：拼接前补 `\`（已存在则不重复），并加一条单测钉住。
+>
+> **④ 新增 `docs/USER-MANUAL.md`**：面向用户的完整手册（15 章 + 3 个附录、
+> 24 张在本版本上真实运行后截取的界面图）。手册同时如实记录了当前版本的
+> 已知缺口（预览行距重叠、`theme`/`wrap`/`indent.*` 写了但启动不读回、
+> 命令面板绘制、文件树/大纲无键盘导航等）。
+>
+> **验证**：`cargo test --workspace`（1193 + 226 + 5 passed / 0 failed，另有 1 ignored）；
+> 截图脚本在 `.pdc-tmp/manual/`（不入库）。
+
 > ### 测试（文档 ⇄ schema 的守卫）
 >
 > 新增 `the_docs_cover_every_schema_key_and_the_count_matches`：用 `include_str!`

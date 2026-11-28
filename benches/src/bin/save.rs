@@ -143,9 +143,11 @@ const DEFAULT_RUNS: u32 = 5;
 enum Mode {
     /// 等长：替换 1 个字节。
     Equal,
-    /// 长度变化：插入 1 个字节。
+    /// 长度变化：插入 1 个字节（**中间**插入 → 全量档）。
     Insert,
-    /// 两种都跑。
+    /// 长度变化：在**文件末尾**追加 1 个字节 → 尾部原位档（`tail-in-place`）。
+    Tail,
+    /// `equal` + `insert` 两种都跑（`tail` 要显式点名，见 `--help`）。
     Both,
 }
 
@@ -154,6 +156,7 @@ impl Mode {
         match self {
             Self::Equal => "equal",
             Self::Insert => "insert",
+            Self::Tail => "tail",
             Self::Both => "both",
         }
     }
@@ -181,8 +184,13 @@ fn parse(args: &[String]) -> Result<Args, String> {
                 mode = match v.as_str() {
                     "equal" => Mode::Equal,
                     "insert" => Mode::Insert,
+                    "tail" => Mode::Tail,
                     "both" => Mode::Both,
-                    other => return Err(format!("--only 只接受 equal|insert|both，得到 {other:?}")),
+                    other => {
+                        return Err(format!(
+                            "--only 只接受 equal|insert|tail|both，得到 {other:?}"
+                        ))
+                    }
                 };
                 i += 2;
             }
@@ -216,11 +224,12 @@ fn print_help() {
 save — 保存一个文档要多久、峰值额外内存多少、等长档是否只写改动字节（P5）
 
 用法：
-  save --path <文件> [--only equal|insert|both] [--runs N]
+  save --path <文件> [--only equal|insert|tail|both] [--runs N]
 
 选项：
   --path <文件>   源文件（会**复制**到 .pdc-tmp/bench-save/ 之后再存，不动原文件）
-  --only <模式>   equal = 只测等长替换；insert = 只测插入；both（默认）= 两种都测
+  --only <模式>   equal = 等长替换 1 字节；insert = 中间插入 1 字节（全量档）；
+                  tail = 末尾追加 1 字节（尾部原位档）；both（默认）= equal + insert
   --runs <N>      每种模式跑几轮，默认 {DEFAULT_RUNS}
 
 输出：一行 JSON 到 stdout
@@ -229,6 +238,7 @@ save — 保存一个文档要多久、峰值额外内存多少、等长档是�
               \"plan_bytes\":..,\"bytes_written\":..,\"chunks_written\":..,
               \"chunks_planned\":..,\"peak_extra_bytes\":..}},
     \"insert\":{{..同上..}},
+    \"tail\":{{..同上..}},          ← 只有 --only tail 时非 null
     \"budget_in_place_bytes\":{IN_PLACE_BYTES_BUDGET},
     \"budget_peak_extra_bytes\":{PEAK_EXTRA_BUDGET},\"ok\":true|false}}"
     );
@@ -282,6 +292,13 @@ fn run(args: &[String]) -> Result<bool, String> {
     } else {
         None
     };
+    // `tail` 只在显式点名时跑：它问的是另一个问题（"长度变了但只动尾部，还要多久"），
+    // 而 `-Bench` 一把跑完时的口径要保持稳定（多一项就多几十秒）。
+    let tail = if matches!(a.mode, Mode::Tail) {
+        Some(measure(Mode::Tail, src, file_bytes, a.runs)?)
+    } else {
+        None
+    };
 
     // ── 断言（`ok` 的可执行形式）───────────────────────────────────────
     //
@@ -304,7 +321,7 @@ fn run(args: &[String]) -> Result<bool, String> {
             ok = false;
         }
     }
-    for (label, m) in [("equal", equal), ("insert", insert)] {
+    for (label, m) in [("equal", equal), ("insert", insert), ("tail", tail)] {
         let Some(m) = m else { continue };
         if m.peak_extra_bytes > PEAK_EXTRA_BUDGET {
             eprintln!(
@@ -325,11 +342,12 @@ chunks_planned={} chunks_written={}",
 
     println!(
         "{{\"probe\":\"save\",\"file_bytes\":{file_bytes},\
-\"equal\":{},\"insert\":{},\
+\"equal\":{},\"insert\":{},\"tail\":{},\
 \"budget_in_place_bytes\":{IN_PLACE_BYTES_BUDGET},\
 \"budget_peak_extra_bytes\":{PEAK_EXTRA_BUDGET},\"ok\":{ok}}}",
         equal.map_or("null".to_string(), json_of),
         insert.map_or("null".to_string(), json_of),
+        tail.map_or("null".to_string(), json_of),
     );
     Ok(ok)
 }
@@ -385,6 +403,8 @@ fn measure(mode: Mode, src: &Path, file_bytes: u64, runs: u32) -> Result<Measure
         match mode {
             Mode::Equal => doc.replace(at, at + 1, b"~").map_err(|e| e.to_string())?,
             Mode::Insert | Mode::Both => doc.insert(at, b"~").map_err(|e| e.to_string())?,
+            // 尾部档：在**文件末尾**追加 1 个字节（= 「在 1 GiB 文件末尾敲一个字」）。
+            Mode::Tail => doc.insert(file_bytes, b"~").map_err(|e| e.to_string())?,
         }
         doc.end_edit();
 

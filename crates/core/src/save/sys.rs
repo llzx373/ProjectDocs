@@ -97,6 +97,87 @@ pub fn free_space(_path: &Path) -> Result<Option<Space>, CoreError> {
     Ok(None)
 }
 
+// ── 顺序写的句柄（`NO_BUFFERING` 优先）─────────────────────────────────────
+
+/// 顺序写整份文件时的块对齐：4096 字节（NTFS 簇大小）。
+///
+/// `FILE_FLAG_NO_BUFFERING` 要求**偏移与长度**都是这个数的整数倍。实测（本机 NTFS，
+/// Windows 11 26300）三条边界，`research/NTFS-SAVE-FEATURES.md` §3.3 有原始数据：
+///
+/// - 偏移 12345（不对齐）→ 错误码 **87**（`ERROR_INVALID_PARAMETER`）
+/// - 长度 100（不对齐）→ **87**
+/// - **用户缓冲的地址**不对齐（`Vec<u8>` 的指针 `% 4096 == 64`）→ **照样成功**
+///
+/// 所以本模块只需要保证「偏移 + 长度」对齐，不必为缓冲地址做额外分配。
+pub const WRITE_ALIGN: u64 = 4096;
+
+/// `FILE_FLAG_NO_BUFFERING` 的数值（`winbase.h`）。
+///
+/// 为什么写死而不是从 `windows` crate 取：`std::os::windows::fs::OpenOptionsExt::custom_flags`
+/// 只收一个 `u32`，而这个常量自 Windows NT 起没变过；写死省掉一次 feature 开关。
+#[cfg(windows)]
+const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
+
+/// `ERROR_INVALID_PARAMETER`：`NO_BUFFERING` 的对齐要求被违反时的错误码。
+const ERROR_INVALID_PARAMETER: i32 = 87;
+
+/// 是不是「对齐要求被违反」这一类错误（用它决定要不要退回缓冲写）。
+pub fn is_alignment_error(e: &std::io::Error) -> bool {
+    e.raw_os_error() == Some(ERROR_INVALID_PARAMETER)
+}
+
+/// 打开一个「从 0 开始顺序写整份文件」的新句柄：**先试 `NO_BUFFERING`，失败退回缓冲**。
+///
+/// 返回 `(句柄, 是否拿到了 NO_BUFFERING)`。第二条信息必须往上传：只有拿到了
+/// `NO_BUFFERING`，调用方才有「尾巴要补齐到 4 KiB 再截断」这件事要做。
+///
+/// # 为什么值得（实测，1 GiB 顺序写 + 落盘，5 轮交替 A/B）
+///
+/// | 写侧 | 中位 | 区间 |
+/// |---|---|---|
+/// | 缓冲 | **1.224 s** | 1.159–1.910 s |
+/// | `NO_BUFFERING` | **0.679 s** | 0.657–0.708 s |
+///
+/// 快 1.8×，而且抖动小得多：缓冲写要把整份数据拷进页缓存、再由惰性写线程搬上盘、
+/// 最后等 `FlushFileBuffers` 排空；`NO_BUFFERING` 从同一块用户缓冲直接 DMA 下去。
+/// 峰值内存不变（仍然是一块 [`super::WRITE_CHUNK`]），打开路径一行都不经过这里。
+///
+/// # 为什么必须保留缓冲这条路
+///
+/// 少数重定向器、加密/压缩过滤器会把 `NO_BUFFERING` 直接拒掉。那时退回缓冲写，
+/// 结果一样正确、只是慢一点 —— **保存的正确性不允许依赖一个性能开关**。
+#[cfg(windows)]
+pub fn create_sequential_write(path: &Path) -> std::io::Result<(std::fs::File, bool)> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let unbuffered = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .custom_flags(FILE_FLAG_NO_BUFFERING)
+        .open(path);
+    if let Ok(f) = unbuffered {
+        return Ok((f, true));
+    }
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)?;
+    Ok((f, false))
+}
+
+/// 非 Windows：没有 `NO_BUFFERING` 这一说，永远走缓冲。
+#[cfg(not(windows))]
+pub fn create_sequential_write(path: &Path) -> std::io::Result<(std::fs::File, bool)> {
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)?;
+    Ok((f, false))
+}
+
 // ── 落盘 ──────────────────────────────────────────────────────────────────
 
 /// 把已写入的字节**真的推到介质上**（`FlushFileBuffers`）。

@@ -688,7 +688,20 @@ impl Catalog {
         if self.root.as_os_str().is_empty() {
             return Some(rel.to_string());
         }
-        Some(format!("{}{}", self.root.display(), rel.replace('/', "\\")))
+        // **根与相对路径之间必须有分隔符。**
+        //
+        // `root` 是「文件树根 / 打开文件所在目录」，`rel` 是扫描器给的相对路径
+        // （`src\main.rs`，**不带**前导分隔符）。原来这里是裸的
+        // `format!("{}{}", root.display(), rel)`，于是候选行会显示成
+        // `F:\work\myappsrc\main.rs` —— 少一个 `\`，看起来像另一个目录。
+        // 用户按 `Enter` 打开的是对的文件，但**显示**的那条路径是错的：
+        // 这一行正是用户判断「我选的是哪个文件」的唯一依据。
+        let mut out = self.root.display().to_string();
+        if !out.ends_with('\\') && !out.ends_with('/') {
+            out.push('\\');
+        }
+        out.push_str(&rel.replace('/', "\\"));
+        Some(out)
     }
 }
 
@@ -1844,6 +1857,24 @@ mod tests {
             "清单里应当有根那一层的四项 + 两个子目录 + 四个子文件"
         );
         assert_eq!(c.dirs_read(), 3, "读了根 + src + docs 三层目录");
+    }
+
+    /// **候选行显示的绝对路径必须真的能拼回那个文件。**
+    ///
+    /// 怎么才会红：把 `display` 写回 `format!("{}{}", root, rel)` —— 那样
+    /// `root/src/main.rs` 会显示成 `rootsrc/main.rs`，用户按路径判断要打开哪个
+    /// 文件时看到的是错的（虽然 `Enter` 打开的是对的）。
+    #[test]
+    fn display_joins_root_and_relative_path_with_a_separator() {
+        let c = built(&repo());
+        let idx = (0..c.len())
+            .find(|i| c.path(*i) == Some("src/main.rs"))
+            .expect("清单里应当有 src/main.rs");
+        assert_eq!(
+            c.display(idx).as_deref(),
+            Some("root\\src\\main.rs"),
+            "根与相对路径之间少了一个分隔符"
+        );
     }
 
     #[test]

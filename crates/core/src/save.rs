@@ -1,22 +1,57 @@
 //! **分层保存**（SPEC §6.3 / FR-2.7 / NFR-2.2）—— 「改动能进内存」到「能写回文件」的最后一步。
 //!
-//! # 三档策略，以及各自的判据
+//! # 四档策略，以及各自的判据
 //!
-//! SPEC §6.3 按**改动规模**分层。本模块把它们落成三条可判定、可断言、**可报出**的路径
+//! SPEC §6.3 按**改动规模**分层。本模块把它们落成四条可判定、可断言、**可报出**的路径
 //! （[`SaveStrategy`]）：
 //!
 //! | 档 | 判据 | 做法 | 与文件大小的关系 |
 //! |---|---|---|---|
 //! | [`SaveStrategy::InPlace`] | 全部 `Add` 片段的长度 == 被替换掉的 `Original` 区间长度（等长替换），且这些区间在编辑期间**没有被右移过** | 原位写：`seek`+`write` 只写改动的那几段字节 | **无关**（只写改动字节） |
-//! | [`SaveStrategy::Rewrite`] | 别的所有情况（长度变了、有未覆盖的编辑） | 逐段写临时文件 → 落盘 → 原子替换 | O(n)，有进度、可取消 |
+//! | [`SaveStrategy::TailInPlace`] | 只有**尾部**变了：设 `P` 为文档与文件第一个不再逐字节对应的偏移，则 `P <= 文件长度` 且 `[P, 文档长度)` **全由 `Add` 组成**（尾部不再引用原文） | 就地改写 `[P, 文档长度)` → `SetEndOfFile` | **无关**（只写 delta） |
+//! | [`SaveStrategy::Rewrite`] | 别的所有情况（中间插入/删除、尾部还引用原文……） | 逐段写临时文件 → 落盘 → 原子替换 | O(n)，有进度、可取消 |
 //! | [`SaveStrategy::RewriteCrossVolume`] | 目标文件所在卷与我们要写的临时文件**不在同一卷**（仅有「另存到别的盘」时才会发生；P5 的主路径不产生它） | 同上，但临时文件写在**目标那一边** | O(n) |
 //!
-//! 「为什么是这三档」以及每一档的**理由与代价**写在对应的分节里。三档的共同前提只有一条：
+//! 「为什么是这四档」以及每一档的**理由与代价**写在对应的分节里。四档的共同前提只有一条：
 //!
 //! > **文档内容必须与用 `Vec<u8>` 参考模型逐字节相同。**
 //!
 //! 本模块的所有正确性断言最终都归结到这一条（`save_matches_a_reference_byte_buffer`
 //! 在随机编辑上对拍）。
+//!
+//! # 为什么要有「尾部原位」这一档（以及它和文件系统无关）
+//!
+//! 在它之前，"长度变了"一律等于"整份重写"：**在 1 GiB 文件末尾敲一个字要 1.6 秒**，
+//! 而那一秒多里 99.99% 的字节和磁盘上的完全一样。
+//!
+//! 有人会想到 `FSCTL_INSERT_FILE_REGION` / 块克隆一类的"现代文件系统特性"。实测结论
+//! （`research/NTFS-SAVE-FEATURES.md`）：
+//!
+//! - 那个 FSCTL **在 Windows 公开 API 里不存在**（SDK 全树无此宏、协议文档无此 op）；
+//! - 块克隆 `FSCTL_DUPLICATE_EXTENTS_TO_FILE` **NTFS 没实现**（卷标志
+//!   `BLOCK_REFCOUNTING=False`，ioctl 返回 `ERROR_INVALID_FUNCTION`），只有 ReFS 有；
+//! - 而且克隆保留字节偏移，一次 1 字节的改动就把整条尾巴的落点打歪，克隆不了。
+//!
+//! 所以这一档**一分钱文件系统特性都不用**：判据只看片段序列的偏移与长度（不读字节），
+//! 写的就是内存里那几个 `Add` 字节。1 GiB 文件追加 1 个字节实测 **0.7 ms**（同一台机器、
+//! 同一个卷）。它覆盖的日常操作是"改在文件尾部"这一大类：追加一行、改最后几行、
+//! 删掉尾部若干行、`--pipe --in-place` 追加、AI 往生成物尾部写。
+//!
+//! # 尾部原位档为什么不原子，以及用它换来的东西
+//!
+//! 前两档的原子性来自"目标文件一个字节都不动"；`Rewrite` 的原子性来自"只动临时文件 +
+//! `ReplaceFileW`"。尾部原位**直接改目标文件**，所以它必须用另一种方式兑现 NFR-2.2：
+//!
+//! > **动目标文件之前**先把"这次要写的新字节 + 目标长度"落盘（重做日志
+//! > [`WAL_MAGIC_REDO`]），崩了就把日志重放一遍。
+//!
+//! 为什么是**重做**而不是回滚：回滚要把**被丢掉的那段尾巴**存一遍（截断 1 GiB 文件的
+//! 尾巴就要存 1 GiB），而重做只存 delta；何况崩溃之后用户要的是"我刚保存的内容"。
+//! 日志写不出来（目录不可写等）时保存**直接失败** —— 这与今天走 `Rewrite` 时的要求一样
+//! （那条路也要在同一个目录里建临时文件），不是新加的约束。
+//!
+//! 代价要说清楚：这一档**没有中途取消点**（写起来之后不再理会 `Esc`）。半途停下只会把
+//! "要么旧、要么新"变成"一半一半"，比多等几毫秒糟得多；而它要写的东西按定义只是 delta。
 //!
 //! # 为什么等长档要判两件事，而不是只判长度
 //!
@@ -62,13 +97,13 @@
 //! 这两条都由 [`plan`] 一次遍历算出来 —— **不读字节**（片段序列自带偏移与长度），
 //! 所以判断档位本身是 O(片段数)，与文件大小无关。
 //!
-//! # 原位写的写前日志（write-ahead log）
+//! # 两种日志：回滚（等长档，可选）与重做（尾部档，必须）
 //!
 //! SPEC §6.3 对等长档的要求是「写前日志 + 原位写」。日志的意义是：写到一半崩溃时，
 //! 能把**被覆盖掉的原始字节**放回去。本模块的日志是**惰性**的：
 //!
 //! - 只有 `InPlace` 档且 `--in-place-wal` 打开时才写（默认关，见下）；
-//! - 日志文件与目标同目录，名为 `<文件>.pdwal`，内容是「被覆盖区间的原始字节」；
+//! - 日志文件与目标同目录，名为 `<文件>.pdwal.<pid>`，内容是「被覆盖区间的原始字节」；
 //! - 全部写完之后才删掉它 —— 半途崩溃时用户手上还有一份能手工恢复的副本。
 //!
 //! 为什么**默认关**：写日志的代价是「再写一遍改动字节 + 一次落盘」，而它救的是
@@ -77,6 +112,18 @@
 //! 崩溃后文件仍然是**一个完整的、语法上合法的**文件，只是少了一两处改动；用户重开
 //! 一次就能看出 `is_dirty` 的内容没了。默认关是权衡后的选择，而不是省事 ——
 //! 打开它只是 `SaveOptions::write_ahead_log = true` 一个字段。
+//!
+//! **尾部原位档的日志是另一种东西，而且必须写**（见上文「为什么不原子」）：
+//!
+//! | | 等长档（`PDCWAL01`，可选） | 尾部档（`PDCWAL02`，必须） |
+//! |---|---|---|
+//! | 记什么 | 被覆盖的**原文** | 要写的**新字节** + 目标长度 |
+//! | 恢复动作 | 把原文放回去（回滚） | 把新字节重放一遍（重做） |
+//! | 体量 | 改动字节数 | **delta**（追加 1 字节 = 8+8+4+8+8+1 字节） |
+//! | 为什么 | 崩了文件仍然合法，日志只是"能找回来" | 崩了文件**不合法**（半截尾巴/长度不对） |
+//!
+//! 两种日志都只做"留下可恢复的痕迹"，**不做自动恢复**：格式在
+//! `research/NTFS-SAVE-FEATURES.md` §4.1 与本节里写死，恢复是「按格式读一遍再写一遍」。
 //!
 //! # 全量重写：为什么必须逐段写、为什么必须有进度与取消
 //!
@@ -138,11 +185,10 @@ use crate::error::CoreError;
 use crate::map::SegmentReader;
 use crate::piece::Source;
 use crate::save::sys::{flush_to_disk, free_space, replace_file, ReplaceMode, Space};
-
 /// 保存路径的系统动作（可用空间 / 落盘 / 原子替换）。
 ///
 /// **单独一个子模块**而不是直接写在 `save.rs` 里：那三个动作是唯一带 `unsafe` 的
-/// 地方，收在一处才审得动；而且它们与「三档策略」的正确性无关，只是执行手段。
+/// 地方，收在一处才审得动；而且它们与「四档策略」的正确性无关，只是执行手段。
 pub mod sys;
 
 /// 全量重写时每一次 `write` 的上限：4 MiB。
@@ -162,6 +208,13 @@ pub const WRITE_CHUNK: u64 = 4 * 1024 * 1024;
 /// 等长原位写的写前日志扩展名（见模块文档「写前日志」一节）。
 pub const WAL_EXT: &str = "pdwal";
 
+/// 回滚日志的 magic（`PDCWAL01`）：内容是「被覆盖的**原文**」，恢复 = 放回去。
+pub const WAL_MAGIC_UNDO: &[u8; 8] = b"PDCWAL01";
+
+/// 重做日志的 magic（`PDCWAL02`）：内容是「要写的**新字节** + 目标长度」，
+/// 恢复 = 重放一遍。尾部原位档用这一种（理由见 [`write_redo_log`]）。
+pub const WAL_MAGIC_REDO: &[u8; 8] = b"PDCWAL02";
+
 // ── 策略 ──────────────────────────────────────────────────────────────────
 
 /// 本次保存采用的策略（**必须报出来**：需求要求「明确报出用了哪一档、为什么」）。
@@ -169,6 +222,9 @@ pub const WAL_EXT: &str = "pdwal";
 pub enum SaveStrategy {
     /// 纯替换（等长）：写前日志 + 原位写，只写改动的字节。
     InPlace,
+    /// **只有尾部变了**：文件里 `[P, 文件长度)` 整段可以被丢弃、`[P, 文档长度)` 全由
+    /// `Add` 决定 —— 于是就地改写尾部并 `SetEndOfFile`。见模块文档与 [`plan`]。
+    TailInPlace,
     /// 全量写临时文件 + 原子替换（长度变化，或无法证明等长）。
     Rewrite,
     /// 兜底/跨卷：与 [`Rewrite`](Self::Rewrite) 同一条路径，但临时文件写在目标那一侧。
@@ -180,6 +236,7 @@ impl SaveStrategy {
     pub const fn name(self) -> &'static str {
         match self {
             Self::InPlace => "in-place",
+            Self::TailInPlace => "tail-in-place",
             Self::Rewrite => "rewrite",
             Self::RewriteCrossVolume => "rewrite-cross-volume",
         }
@@ -189,6 +246,7 @@ impl SaveStrategy {
     pub const fn reason(self) -> &'static str {
         match self {
             Self::InPlace => "所有改动等长，只写改动字节",
+            Self::TailInPlace => "只有尾部有变化，就地改写尾部",
             Self::Rewrite => "长度有变化，需整份重写",
             Self::RewriteCrossVolume => "临时文件与目标不在同一卷，走跨卷兜底",
         }
@@ -196,7 +254,17 @@ impl SaveStrategy {
 
     /// 是否要写完整份文档（决定要不要进度、预检、逐段写）。
     pub const fn is_full_rewrite(self) -> bool {
-        !matches!(self, Self::InPlace)
+        !self.is_in_place()
+    }
+
+    /// 是否**直接改目标文件本身**（`InPlace` / `TailInPlace`）。
+    ///
+    /// 这条判据只有一个用途，但它很硬：原位档成立的前提是「文件里已经有旧内容」。
+    /// 另存到**别的路径**时那个前提不成立（目标可能是空文件、也可能是别的文档），
+    /// 按偏移就地写会把无关的字节混进新文件 —— 所以 [`cross_volume_strategy`] 见到
+    /// 原位档而路径不同时，会把它升级成 [`SaveStrategy::Rewrite`]。
+    pub const fn is_in_place(self) -> bool {
+        matches!(self, Self::InPlace | Self::TailInPlace)
     }
 }
 
@@ -261,7 +329,7 @@ impl WritePiece {
 pub struct SavePlan {
     /// 采用哪一档，以及**为什么**（判据的结果）。
     pub strategy: SaveStrategy,
-    /// 要写的段（按文档偏移升序）。`InPlace` 时只含 `Add` 片段覆盖的区间；
+    /// 要写的段（按文档偏移升序）。`InPlace` / `TailInPlace` 时只含 `Add` 片段覆盖的区间；
     /// 全量重写时是整份文档按 [`WRITE_CHUNK`] 切开后的每一段。
     pub chunks: Vec<WritePiece>,
     /// 文档当前长度。
@@ -285,6 +353,24 @@ impl SavePlan {
     pub fn is_empty(&self) -> bool {
         self.chunks.is_empty()
     }
+
+    /// 尾部原位档的**改写起点** `P`（文件里从这一字节开始的东西都可以丢）。
+    ///
+    /// - `Some(P)`：`[P, doc_len)` 要写、`[doc_len, file_len)` 要截掉；
+    /// - `None`：不是尾部原位档（诊断与测试用；分档本身只看 [`Self::strategy`]）。
+    ///
+    /// 纯截断时 `chunks` 是空的，`P` 就是 `doc_len` —— 所以不能用
+    /// `chunks.first()` 反推，这里显式处理。
+    pub fn tail_from(&self) -> Option<u64> {
+        if !matches!(self.strategy, SaveStrategy::TailInPlace) {
+            return None;
+        }
+        Some(
+            self.chunks
+                .first()
+                .map_or(self.doc_len, |c| c.doc_offset),
+        )
+    }
 }
 
 /// 规划一次保存。**不读任何字节**（只看片段序列的偏移与长度），也不碰文件系统。
@@ -303,6 +389,17 @@ pub fn plan(doc: &Document, file_len: u64) -> SavePlan {
     // 长度不等时一概全量重写，那时 `file_cursor` 只是随着同一步长前进（值不重要）。
     let mut file_cursor = 0u64;
     let mut in_place_ok = doc_len == file_len;
+    // ④ 档（[`SaveStrategy::TailInPlace`]）的两条判据，与上面那两条**同时**算出来：
+    //
+    // - `deviated_at`：文档与文件**第一个**不再逐字节对应的偏移 `P`；
+    // - `tail_all_add`：`[P, doc_len)` 里的片段是否**全是 `Add`**（文档尾部不再引用原文）。
+    //
+    // 两条都成 + `P <= file_len`，就说明「文件里 `[P, file_len)` 这一整段可以随便丢，
+    // 文档尾部要的字节全在内存里」—— 于是可以就地改写尾部，不必整份重写。
+    // 这就是 1 GiB 文件末尾追加一个字节从 1.6 s 变成 0.7 ms 的全部秘密：
+    // **不需要任何文件系统特性**，只需要把"长度变了"这件事再分一次类。
+    let mut deviated_at: Option<u64> = None;
+    let mut tail_all_add = true;
 
     for piece in doc.chunks(0, doc_len) {
         let len = u64::from(piece.len);
@@ -328,6 +425,16 @@ pub fn plan(doc: &Document, file_len: u64) -> SavePlan {
                 // 两者在纯等长替换时总是相等；一旦被插入/删除打散过，就不等了。
                 if piece.offset != file_cursor {
                     in_place_ok = false;
+                    if deviated_at.is_none() {
+                        // 偏离点自身就是一片 `Original`：尾部当然不是「纯 Add」。
+                        deviated_at = Some(cursor);
+                        tail_all_add = false;
+                    } else {
+                        tail_all_add = false;
+                    }
+                } else if deviated_at.is_some() {
+                    // 平移量对，但它出现在偏离点之后 —— 尾部仍引用着原文（要搬，不是写）。
+                    tail_all_add = false;
                 }
             }
             Source::Add => {
@@ -337,6 +444,9 @@ pub fn plan(doc: &Document, file_len: u64) -> SavePlan {
                 // `spans` 也要填：后台线程的 `save_snapshot` 走同一份计划，而它在快照上
                 // 无法自己查「这个文档偏移落在哪一片」。等长档的 `Add` 段整段同源，
                 // 所以这里只有一项 —— 而 `Original` 段不写文件，不需要 spans。
+                if deviated_at.is_none() {
+                    deviated_at = Some(cursor);
+                }
                 chunks.push(WritePiece {
                     doc_offset: cursor,
                     file_offset: cursor,
@@ -359,6 +469,36 @@ pub fn plan(doc: &Document, file_len: u64) -> SavePlan {
     if in_place_ok {
         return SavePlan {
             strategy: SaveStrategy::InPlace,
+            chunks,
+            doc_len,
+            file_len,
+        };
+    }
+    // ④ 尾部原位。
+    //
+    // `deviated_at == None` 表示「全文都还逐字节对应原文件」—— 那时 `doc_len < file_len`
+    // 就是纯截断，这种情形**故意不接**，理由见下面 `doc_len >= file_len` 那一行。
+    let deviated = deviated_at.unwrap_or(doc_len);
+    //
+    // # 为什么要求 `doc_len >= file_len`（只增不减）
+    //
+    // 缩长度要 `SetEndOfFile`，而**被映射的文件拒绝这一步**：本进程的 `SegmentedMap`
+    // 正开着这个文件（编辑器的整个读取路径都靠它），NTFS 直接返回
+    // `ERROR_USER_MAPPED_FILE`（实测 os error **1224**，
+    // `deleting_at_eof_stays_on_the_rewrite_tier` 钉着这条）。
+    //
+    // 想接它就得让 UI 线程与保存线程做一次"交出映射"的握手，而保存线程**无法**替 UI
+    // 线程放掉映射（那是 `&mut Document` 才有的能力）—— 用户只要在保存期间滚动一下，
+    // 握手就白做。所以纯截断先留在全量档：它 O(n)，但正确、可取消、永不与读路径打架。
+    // （实测截断本身只要 0.0007 s，见 `research/NTFS-SAVE-FEATURES.md` §4 —— 这笔账
+    // 记在"将来做映射握手"那一栏，不是忘了。）
+    if tail_all_add && deviated <= file_len && doc_len >= file_len {
+        debug_assert!(
+            chunks.iter().all(|c| c.doc_offset >= deviated),
+            "尾部原位档的段必须全部落在偏离点之后"
+        );
+        return SavePlan {
+            strategy: SaveStrategy::TailInPlace,
             chunks,
             doc_len,
             file_len,
@@ -745,10 +885,14 @@ pub fn save_to_path(
     // `ReplaceFileW` 做不到原子替换 —— 那是 `RewriteCrossVolume` 存在的全部理由
     // （见 [`cross_volume_strategy`]）。
     let strategy = cross_volume_strategy(plan.strategy, doc.path(), target);
-    let written: Written = if strategy == SaveStrategy::InPlace {
-        write_in_place(doc, target, &plan, options, cancel, progress, report)?
-    } else {
-        write_rewrite(doc, target, &plan, cancel, progress, report)?
+    let written: Written = match strategy {
+        SaveStrategy::InPlace => {
+            write_in_place(doc, target, &plan, options, cancel, progress, report)?
+        }
+        SaveStrategy::TailInPlace => {
+            write_tail_in_place(doc, target, &plan, options, cancel, progress, report)?
+        }
+        _ => write_rewrite(doc, target, &plan, cancel, progress, report)?,
     };
 
     // ⑤ 只有走到这里才动文档状态。**失败路径上文档仍然 dirty**（需求：失败不静默、
@@ -820,10 +964,14 @@ pub fn save_as(
         chunks_total: plan.chunk_count(),
     };
     let strategy = cross_volume_strategy(plan.strategy, doc.path(), target);
-    let written = if strategy == SaveStrategy::InPlace {
-        write_in_place(doc, target, &plan, options, cancel, progress, report)?
-    } else {
-        write_rewrite(doc, target, &plan, cancel, progress, report)?
+    let written = match strategy {
+        SaveStrategy::InPlace => {
+            write_in_place(doc, target, &plan, options, cancel, progress, report)?
+        }
+        SaveStrategy::TailInPlace => {
+            write_tail_in_place(doc, target, &plan, options, cancel, progress, report)?
+        }
+        _ => write_rewrite(doc, target, &plan, cancel, progress, report)?,
     };
 
     // ② 收口：路径换成新路径，撤销栈丢掉（理由见函数文档 ②）。
@@ -870,7 +1018,7 @@ pub fn save_as(
 /// 里已经有「旧内容」，而另存为的目标可能根本不存在或装着别的内容 ——
 /// 按偏移覆盖会把旧文件的字节混进新文件里（测试 `save_as_never_uses_in_place` 钉它）。
 pub fn cross_volume_strategy(planned: SaveStrategy, from: &Path, to: &Path) -> SaveStrategy {
-    if !planned.is_full_rewrite() {
+    if planned.is_in_place() {
         return if same_path(from, to) {
             planned
         } else {
@@ -999,6 +1147,32 @@ fn write_in_place(
         &plan.chunks,
         &mut src,
         options,
+        InPlaceKind::Equal,
+        plan.doc_len,
+        cancel,
+        progress,
+        report,
+    )
+}
+
+/// 尾部原位写（`Document` 路径）：只改写尾部 + 设长度，日志是重做日志。
+fn write_tail_in_place(
+    doc: &mut Document,
+    target: &Path,
+    plan: &SavePlan,
+    options: SaveOptions,
+    cancel: &CancelFlag,
+    progress: &mut SaveProgress<'_>,
+    report: SaveReport,
+) -> Result<Written, SaveError> {
+    let mut src = DocSource { doc };
+    write_segments_in_place(
+        target,
+        &plan.chunks,
+        &mut src,
+        options,
+        InPlaceKind::Tail,
+        plan.doc_len,
         cancel,
         progress,
         report,
@@ -1006,6 +1180,19 @@ fn write_in_place(
 }
 
 /// 全量重写的**段级**实现：两条路径（`Document` / 快照）共用。
+///
+/// # 写侧用 `NO_BUFFERING`（实测 1 GiB 1.224 s → 0.679 s）
+///
+/// 见 [`sys::create_sequential_write`]。这里的全部额外工作是**对齐**：
+///
+/// - 每一段的**文件偏移**必须是 [`WRITE_ALIGN`] 的整数倍 —— 由 [`rewrite_plan`]
+///   按 `WRITE_CHUNK`（4 MiB）切段保证；
+/// - 每一段的**长度**也必须是整数倍，只有最后一段可能不是。它的处理是
+///   「把缓冲补零到整数倍 → 写 → `SetEndOfFile(doc_len)` 把补的那几个字节截掉」。
+///   报出去的 `bytes_written` 仍然是**真实字节数**，不含补零。
+///
+/// 少数过滤器/重定向器会直接把 `NO_BUFFERING` 的对齐要求当成参数错误，
+/// 那时退回缓冲写并从 0 重写（`SaveError` 里不会出现这件事 —— 它是内部的降级）。
 fn write_segments_rewrite(
     target: &Path,
     chunks: &[WritePiece],
@@ -1019,14 +1206,15 @@ fn write_segments_rewrite(
     check_space(target, doc_len)?;
 
     let tmp = tmp_path_for(target);
-    // 上一轮崩溃留下的同名临时文件：先删。删不掉不算错误（下面 `File::create` 会覆盖它）。
+    // 上一轮崩溃留下的同名临时文件：先删。删不掉不算错误（下面会覆盖它）。
     let _ = std::fs::remove_file(&tmp);
 
-    let mut file = std::fs::File::create(&tmp).map_err(|e| SaveError::Io {
-        step: "创建临时文件",
-        path: tmp.display().to_string(),
-        source: preserve(e, &tmp),
-    })?;
+    let (mut file, mut unbuffered) =
+        sys::create_sequential_write(&tmp).map_err(|e| SaveError::Io {
+            step: "创建临时文件",
+            path: tmp.display().to_string(),
+            source: preserve(e, &tmp),
+        })?;
 
     // ── 逐段写 ─────────────────────────────────────────────────────────
     //
@@ -1035,40 +1223,88 @@ fn write_segments_rewrite(
     // 每块 4 MiB（`WRITE_CHUNK`），取消响应延迟就是「一块的顺序写」。若改成
     // 「每行检查一次」，一次 1 GiB 的保存要多几百万次原子读（那比写本身还贵）；
     // 若只在开始检查一次，用户按 Esc 之后要等整份文件写完才停。
+    //
+    // # 为什么是 `loop`（最多转两圈）
+    //
+    // 第一圈 `NO_BUFFERING`。只有「对齐被拒」这一种错误值得退回重来：
+    // 那时文件里可能已经写进去一截，所以重来要**从 0 开始**（句柄重新
+    // `create` 会截断），并把这轮读过的字节再读一遍 —— 罕见路径，正确性优先。
     let mut buf: Vec<u8> = Vec::with_capacity(WRITE_CHUNK as usize);
-    let mut written = 0u64;
-    let mut chunks_done = 0usize;
-    for piece in chunks {
-        if cancel.load(Ordering::Relaxed) {
-            drop(file);
-            let _ = std::fs::remove_file(&tmp);
-            return Err(SaveError::Cancelled);
+    let (written, chunks_done) = 'attempt: loop {
+        let mut written = 0u64;
+        let mut chunks_done = 0usize;
+        // 补零只可能发生在最后一段；记下来，写完要截掉。
+        let mut padded = false;
+
+        for piece in chunks {
+            if cancel.load(Ordering::Relaxed) {
+                drop(file);
+                let _ = std::fs::remove_file(&tmp);
+                return Err(SaveError::Cancelled);
+            }
+            buf.clear();
+            let n = src.fill(piece, &mut buf).map_err(|e| {
+                // 读不出来也是失败：临时文件必须删掉（否则下次「创建临时文件」会撞上一个
+                // 半截的文件，而重新创建会截断它 —— 那就是静默的错内容）。
+                let _ = std::fs::remove_file(&tmp);
+                SaveError::Io {
+                    step: "读取文档字节",
+                    path: target.display().to_string(),
+                    source: std::io::Error::other(e.to_string()),
+                }
+            })?;
+            let mut len = n;
+            if unbuffered && (len as u64) % sys::WRITE_ALIGN != 0 {
+                // 只有最后一段会走到这里（前面每段都是 WRITE_CHUNK 的整数倍）。
+                let padded_len = (((len as u64) / sys::WRITE_ALIGN + 1) * sys::WRITE_ALIGN) as usize;
+                debug_assert!(padded_len <= WRITE_CHUNK as usize, "补零不得超过块大小");
+                buf.resize(padded_len, 0);
+                len = padded_len;
+                padded = true;
+            }
+            if let Err(e) = file.write_all(&buf[..len]) {
+                if unbuffered && sys::is_alignment_error(&e) {
+                    // 这次保存的这台机器不吃 `NO_BUFFERING`：退回缓冲，从 0 重来。
+                    drop(file);
+                    file = std::fs::File::create(&tmp).map_err(|e| SaveError::Io {
+                        step: "创建临时文件",
+                        path: tmp.display().to_string(),
+                        source: preserve(e, &tmp),
+                    })?;
+                    unbuffered = false;
+                    report.done = 0;
+                    report.chunks_done = 0;
+                    progress(&report);
+                    continue 'attempt;
+                }
+                let _ = std::fs::remove_file(&tmp);
+                return Err(SaveError::Io {
+                    step: "写临时文件",
+                    path: tmp.display().to_string(),
+                    source: preserve(e, &tmp),
+                });
+            }
+            written += n as u64;
+            chunks_done += 1;
+            report.done = written;
+            report.chunks_done = chunks_done;
+            progress(&report);
         }
-        buf.clear();
-        let n = src.fill(piece, &mut buf).map_err(|e| {
-            // 读不出来也是失败：临时文件必须删掉（否则下次「创建临时文件」会撞上一个
-            // 半截的文件，而 `File::create` 会截断它 —— 那就是静默的错内容）。
-            let _ = std::fs::remove_file(&tmp);
-            SaveError::Io {
-                step: "读取文档字节",
-                path: target.display().to_string(),
-                source: std::io::Error::other(e.to_string()),
-            }
-        })?;
-        file.write_all(&buf[..n]).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            SaveError::Io {
-                step: "写临时文件",
-                path: tmp.display().to_string(),
-                source: preserve(e, &tmp),
-            }
-        })?;
-        written += n as u64;
-        chunks_done += 1;
-        report.done = written;
-        report.chunks_done = chunks_done;
-        progress(&report);
-    }
+
+        // 把补到 4 KiB 的那几个零字节截掉（长度必须精确等于 doc_len）。
+        if padded {
+            file.set_len(doc_len).map_err(|e| {
+                let _ = std::fs::remove_file(&tmp);
+                SaveError::Io {
+                    step: "截掉补齐的尾部",
+                    path: tmp.display().to_string(),
+                    source: preserve(e, &tmp),
+                }
+            })?;
+        }
+        break (written, chunks_done);
+    };
+
     // ── 落盘：没有这一步，`ReplaceFileW` 之后掉电会留下「长度正确、内容为零」────
     flush_to_disk(&file, &tmp).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
@@ -1105,12 +1341,27 @@ fn write_segments_rewrite(
     })
 }
 
-/// 等长原位写的**段级**实现（两条路径共用）。
+/// 原位写的两种收尾方式（决定要不要动文件长度、日志记哪一侧）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InPlaceKind {
+    /// 等长替换：长度不变。日志（可选）记「被覆盖的**原文**」。
+    Equal,
+    /// 尾部原位：写完把长度设成 `doc_len`（会长也会短）。日志（**必须**）记
+    /// 「要写的**新**字节 + 目标长度」—— 恢复时把它重放一遍就得到保存后的内容。
+    Tail,
+}
+
+/// 原位写的**段级**实现（两条路径共用）。
+///
+/// `kind` 决定两件事：收尾要不要 `SetEndOfFile`、日志是「原文」还是「新字节」。
+/// 段怎么写（`seek` + `write`）两条完全一样 —— 所以它们共用一个循环。
 fn write_segments_in_place(
     target: &Path,
     chunks: &[WritePiece],
     src: &mut dyn ByteSource,
     options: SaveOptions,
+    kind: InPlaceKind,
+    doc_len: u64,
     cancel: &CancelFlag,
     progress: &mut SaveProgress<'_>,
     mut report: SaveReport,
@@ -1120,7 +1371,10 @@ fn write_segments_in_place(
     // 为什么仍然要「写」一次：不写的话 `is_dirty` 永远不会变干净（用户按 Ctrl+S
     // 之后标题栏还是 `*`）。所以这里只改文档状态，一个字节都不写 —— 这正是等长档
     // 「与文件大小无关」的极端形式。
-    if chunks.is_empty() {
+    //
+    // 尾部原位档没有「无事可做」的形态：它的判据要求 `doc_len >= file_len` 且尾部
+    // 至少有一处变化，所以 `chunks` 一定非空（纯截断已按 `plan` 的判据排除）。
+    if chunks.is_empty() && kind == InPlaceKind::Equal {
         return Ok(Written {
             bytes: 0,
             chunks: 0,
@@ -1139,22 +1393,40 @@ fn write_segments_in_place(
             source: preserve(e, target),
         })?;
 
-    // ── 写前日志（可选，默认关；见模块文档）─────────────────────────────
+    // ── 日志：两种语义，方向相反（见 [`InPlaceKind`]）───────────────────
     //
-    // 日志记录的是**当前文件里那几个区间的原始字节** —— 也就是「如果这次写到一半
-    // 崩了，要把它们放回去」的那份内容。先读原文、再写日志、再写目标。
+    // 等长档：日志记「当前文件里那几个区间的原始字节」—— 半途崩了要放回去的是它。
+    //         默认关（窗口只有几毫秒，且崩了文件仍然语法合法，理由见模块文档）。
+    // 尾部档：日志记「这次要写进去的新字节 + 目标长度」—— 半途崩了要**重放**的是它。
+    //         **默认必写**：尾部写坏与等长写坏不是一回事（前者会留下半截的尾巴、
+    //         甚至长度都对不上），没有日志就真的只剩半个文件了。
     let mut wal_written = false;
-    if options.write_ahead_log {
-        let wal = wal_path_for(target);
-        write_wal(&mut file, chunks, &wal)?;
-        wal_written = true;
+    match kind {
+        InPlaceKind::Equal if options.write_ahead_log => {
+            let wal = wal_path_for(target);
+            write_undo_log(&mut file, chunks, &wal)?;
+            wal_written = true;
+        }
+        InPlaceKind::Tail => {
+            let wal = wal_path_for(target);
+            write_redo_log(src, chunks, doc_len, &wal)?;
+            wal_written = true;
+            // 取消窗口：日志已经落盘、目标文件**一个字节都还没动**。
+            if cancel.load(Ordering::Relaxed) {
+                let _ = std::fs::remove_file(&wal);
+                return Err(SaveError::Cancelled);
+            }
+        }
+        InPlaceKind::Equal => {}
     }
 
     let mut written = 0u64;
     let mut chunks_done = 0usize;
     let mut buf: Vec<u8> = Vec::with_capacity(WRITE_CHUNK as usize);
     for piece in chunks {
-        if cancel.load(Ordering::Relaxed) {
+        // 取消只对等长档有意义。尾部档一旦开始改目标文件就不再理会取消：
+        // 半途停下只会把「要么旧、要么新」变成「一半一半」，比多等几毫秒糟得多。
+        if kind == InPlaceKind::Equal && cancel.load(Ordering::Relaxed) {
             // 原位写是**逐段覆盖**的：取消时已经写进去的段留在文件里（目标文件长度
             // 与语法都仍然合法）。这是原位写无法避免的代价 —— 也正是写前日志存在的
             // 理由（打开 `write_ahead_log` 就能把被覆盖的原文找回来）。
@@ -1177,6 +1449,15 @@ fn write_segments_in_place(
         report.chunks_done = chunks_done;
         progress(&report);
     }
+
+    // ── 收尾 ───────────────────────────────────────────────────────────
+    //
+    // 尾部档**不**调 `SetEndOfFile`：它只接「长度不减」的编辑（`plan` 的判据保证），
+    // 而把 `[P, doc_len)` 连续写下去本身就把长度顶到了 `doc_len`。
+    // 缩长度需要 `SetEndOfFile`，而被本进程映射着的文件会拒绝它（`ERROR_USER_MAPPED_FILE`）
+    // —— 理由与实测见 `plan` 里「为什么要求 doc_len >= file_len」那一段。
+    // 日志里仍然记了目标长度，恢复时按它写一遍就得到同样的结果。
+
     // 落盘：与原位写同理 —— 不 flush 的话「保存成功」只是一句话，页缓存掉了就没了。
     flush_to_disk(&file, target).map_err(|e| SaveError::Io {
         step: "落盘（FlushFileBuffers）",
@@ -1185,7 +1466,7 @@ fn write_segments_in_place(
     })?;
     drop(file);
 
-    // 全部写成功之后才删日志：半途崩溃时它还在，用户能手工恢复。
+    // 全部写成功之后才删日志：半途崩溃时它还在，用户能按它的格式恢复。
     if wal_written {
         let _ = std::fs::remove_file(wal_path_for(target));
     }
@@ -1197,7 +1478,7 @@ fn write_segments_in_place(
     })
 }
 
-/// 写写前日志：内容是「被覆盖区间的**原始**字节」。
+/// 写**回滚**日志（`PDCWAL01`）：内容是「被覆盖区间的**原始**字节」。
 ///
 /// 格式是一个极小的头 + 每段 `(文件偏移: u64, 长度: u64, 原字节)` —— 让手工恢复
 /// 不必猜结构：
@@ -1207,7 +1488,7 @@ fn write_segments_in_place(
 /// count  u32          段数
 /// 每段：  offset u64 | len u64 | 原字节 len
 /// ```
-fn write_wal(
+fn write_undo_log(
     file: &mut std::fs::File,
     chunks: &[WritePiece],
     wal: &Path,
@@ -1218,7 +1499,7 @@ fn write_wal(
         source: preserve(e, wal),
     })?;
     let mut body: Vec<u8> = Vec::new();
-    body.extend_from_slice(b"PDCWAL01");
+    body.extend_from_slice(WAL_MAGIC_UNDO);
     body.extend_from_slice(&(chunks.len() as u32).to_le_bytes());
     let mut original = vec![0u8; WRITE_CHUNK as usize];
     for piece in chunks {
@@ -1244,6 +1525,74 @@ fn write_wal(
     })?;
     flush_to_disk(&out, wal).map_err(|e| SaveError::Io {
         step: "写前日志落盘",
+        path: wal.display().to_string(),
+        source: std::io::Error::other(e.to_string()),
+    })?;
+    Ok(())
+}
+
+/// 写**重做**日志（`PDCWAL02`）：内容是「这次要写进去的**新**字节 + 目标长度」。
+///
+/// 恢复动作（手工或将来接自动恢复）就是**把它重放一遍** —— 这比"存原文再回滚"便宜：
+/// 回滚要存**被删掉的那段尾巴**（截断一个 1 GiB 文件的尾巴就要存 1 GiB），
+/// 重做只存**新写进去的 delta**（追加 1 个字节就是 1 个字节）。
+/// 而且崩溃之后用户要的是「我刚保存的内容」，不是「保存前的样子」。
+///
+/// ```text
+/// magic      "PDCWAL02"   8 字节
+/// target_len u64          写完之后文件应有的长度（= 文档长度）
+/// count      u32          段数
+/// 每段：      offset u64 | len u64 | 新字节 len      ← offset 是**文件**里的偏移
+/// ```
+///
+/// 体量是**流式**的（一段一块缓冲），不把整份 delta 攒在内存里。
+fn write_redo_log(
+    src: &mut dyn ByteSource,
+    chunks: &[WritePiece],
+    target_len: u64,
+    wal: &Path,
+) -> Result<(), SaveError> {
+    let mut out = std::fs::File::create(wal).map_err(|e| SaveError::Io {
+        step: "创建崩溃保护日志",
+        path: wal.display().to_string(),
+        source: preserve(e, wal),
+    })?;
+    let mut head: Vec<u8> = Vec::with_capacity(20);
+    head.extend_from_slice(WAL_MAGIC_REDO);
+    head.extend_from_slice(&target_len.to_le_bytes());
+    head.extend_from_slice(&(chunks.len() as u32).to_le_bytes());
+    out.write_all(&head).map_err(|e| SaveError::Io {
+        step: "创建崩溃保护日志",
+        path: wal.display().to_string(),
+        source: preserve(e, wal),
+    })?;
+    let mut buf: Vec<u8> = Vec::with_capacity(WRITE_CHUNK as usize);
+    for piece in chunks {
+        buf.clear();
+        let n = src.fill(piece, &mut buf).map_err(|e| {
+            let _ = std::fs::remove_file(wal);
+            SaveError::Io {
+                step: "读取文档字节（写崩溃保护日志）",
+                path: wal.display().to_string(),
+                source: std::io::Error::other(e.to_string()),
+            }
+        })?;
+        let mut rec: Vec<u8> = Vec::with_capacity(16 + n);
+        rec.extend_from_slice(&piece.file_offset.to_le_bytes());
+        rec.extend_from_slice(&(n as u64).to_le_bytes());
+        rec.extend_from_slice(&buf[..n]);
+        if let Err(e) = out.write_all(&rec) {
+            let _ = std::fs::remove_file(wal);
+            return Err(SaveError::Io {
+                step: "写崩溃保护日志",
+                path: wal.display().to_string(),
+                source: preserve(e, wal),
+            });
+        }
+    }
+    // 日志必须在碰目标文件**之前**落盘 —— 否则它救不了任何东西。
+    flush_to_disk(&out, wal).map_err(|e| SaveError::Io {
+        step: "崩溃保护日志落盘",
         path: wal.display().to_string(),
         source: std::io::Error::other(e.to_string()),
     })?;
@@ -1448,18 +1797,30 @@ pub fn save_snapshot(
         chunks_total: chunks.len(),
     };
 
-    let written = if strategy == SaveStrategy::InPlace {
-        write_segments_in_place(
+    let written = match strategy {
+        SaveStrategy::InPlace => write_segments_in_place(
             target,
             chunks,
             &mut source,
             options,
+            InPlaceKind::Equal,
+            doc_len,
             cancel,
             progress,
             report,
-        )?
-    } else {
-        write_segments_rewrite(target, chunks, doc_len, &mut source, cancel, progress, report)?
+        )?,
+        SaveStrategy::TailInPlace => write_segments_in_place(
+            target,
+            chunks,
+            &mut source,
+            options,
+            InPlaceKind::Tail,
+            doc_len,
+            cancel,
+            progress,
+            report,
+        )?,
+        _ => write_segments_rewrite(target, chunks, doc_len, &mut source, cancel, progress, report)?,
     };
 
     let new_len = file_len_of(target);

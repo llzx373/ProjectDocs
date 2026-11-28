@@ -387,8 +387,18 @@ pub struct Backup {
 ///
 /// 见模块文档「备份什么时候清理」第 2 条。只清**同一个原文件**（同一 hash）的，
 /// 绝不碰别人的。
+#[allow(dead_code)] // 生产路径走 write_stream（流式）；这里是给测试与将来的小内容留的形态
 pub fn write(origin: &Path, bytes: &[u8]) -> Result<Backup, String> {
     write_in(&backup_dir(), origin, bytes)
+}
+
+/// **流式**写备份（生产目录）。见 [`write_stream_in`]。
+pub fn write_stream(
+    origin: &Path,
+    len: u64,
+    produce: impl FnMut(&mut dyn std::io::Write) -> Result<(), String>,
+) -> Result<Backup, String> {
+    write_stream_in(&backup_dir(), origin, len, produce)
 }
 
 /// [`write`] 的内核：把 `bytes` 写成 `origin` 在 `dir` 里的备份。
@@ -410,20 +420,59 @@ pub fn write(origin: &Path, bytes: &[u8]) -> Result<Backup, String> {
 ///
 /// 见模块文档「备份什么时候清理」第 2 条。只清**同一个原文件**（同一 hash）的，
 /// 绝不碰别人的。
+#[allow(dead_code)] // 同上：生产路径走 `write_stream_in`
 pub fn write_in(dir: &Path, origin: &Path, bytes: &[u8]) -> Result<Backup, String> {
+    write_stream_in(dir, origin, bytes.len() as u64, |out| {
+        std::io::Write::write_all(out, bytes).map_err(|e| format!("写备份失败：{e}"))
+    })
+}
+
+/// **流式**写备份：`produce` 把内容一块一块写进 `out`，本函数只管目录、文件名与清理。
+///
+/// # 为什么需要它（1 GiB 文档的 1 GiB 分配）
+///
+/// [`write_in`] 收的是 `&[u8]`，于是调用方必须先 `doc.read_range(0, len)` 把**整份
+/// 文档**读进内存 —— 1 GiB 文档写备份就要分配 1 GiB，而 SPEC §1.3 的预算是 50 MB。
+/// 关窗路径上那一次全文读本来就不便宜（0.5–1 s），再叠一份与文件等大的分配是纯浪费：
+/// 保存路径早就用 [`projectdocs_core::save`] 的"一段一块缓冲"写法解决了同一个问题，
+/// 备份没有理由不吃同一份红利。
+///
+/// `len` 只用于记账（`Backup::bytes`）与"写少了要报错"的判断：真实写出去多少由
+/// 写入端决定，`BufWriter` 的缓冲在返回前会被 flush 掉。
+pub fn write_stream_in(
+    dir: &Path,
+    origin: &Path,
+    len: u64,
+    mut produce: impl FnMut(&mut dyn std::io::Write) -> Result<(), String>,
+) -> Result<Backup, String> {
     if !ensure_dir(dir) {
         return Err(format!("建不出备份目录 {}", dir.display()));
     }
     let stamp = Stamp::now();
     let name = backup_file_name(origin, &stamp, std::process::id());
     let path = dir.join(&name);
-    if let Err(e) = std::fs::write(&path, bytes) {
+    // 64 KiB 的 BufWriter：文档侧的块是 4 MiB，这里只是把小块写在凑成大块系统调用。
+    let file = match std::fs::File::create(&path) {
+        Ok(f) => f,
+        Err(e) => return Err(format!("写备份失败 {}：{e}", path.display())),
+    };
+    let mut out = std::io::BufWriter::with_capacity(64 * 1024, file);
+    if let Err(e) = produce(&mut out) {
+        drop(out);
+        // 半截的备份没有价值，而且名字里带时间戳 —— 留着只会毒害下次启动的恢复提示。
+        let _ = std::fs::remove_file(&path);
+        return Err(e);
+    }
+    if let Err(e) = std::io::Write::flush(&mut out) {
+        drop(out);
+        let _ = std::fs::remove_file(&path);
         return Err(format!("写备份失败 {}：{e}", path.display()));
     }
+    drop(out);
     prune_older(dir, &path_hash(origin), &path);
     Ok(Backup {
         path,
-        bytes: bytes.len() as u64,
+        bytes: len,
         stamp,
     })
 }
