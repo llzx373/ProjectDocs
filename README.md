@@ -884,14 +884,33 @@ $p.CloseMainWindow(); $p.WaitForExit(); $p.HasExited   # → True
 
 那不是本程序的 UI，也不是 UAC，而是 Windows **附件管理器**对带 `Zone.Identifier`
 数据流（「来自 Internet」标记）的 exe 的提示 —— 它发生在进程被创建**之前**。
-本程序的处理与**如实的边界**：
+「发布者」那一行取自 exe 的 **Authenticode 签名**：没签名就写「未知发布者」。
+
+**已解决（阶段六批次 7）**：`sign.ps1` 生成一张**自签名代码签名证书**（EKU =
+Code Signing），装进 `CurrentUser` 的 `My` / `TrustedPublisher` / `Root` 三个存储，
+再给 exe 签名。于是**本机**的发布者显示为 `ProjectDocs Editor (self-signed)`，
+「未知发布者」不再出现。
 
 | 手段 | 管什么 | 落点 |
 |---|---|---|
+| `sign.ps1` 签名 + 装 `TrustedPublisher` | **发布者名字**：不再显示「未知发布者」 | [`sign.ps1`](sign.ps1) |
+| `sign.ps1` 装 `Root` | 自签名证书的链根要可信，否则签名状态是 `UnknownError` | [`sign.ps1`](sign.ps1) |
 | 启动时（首帧之后）删掉自己那份 `Zone.Identifier` | 从别处拷来的 exe：**第二次**双击起不再弹 | [`crates/shell/src/motw.rs`](crates/shell/src/motw.rs) |
 | 打包时 `Unblock-File` | 本机产出的发行包**从不带**这个流 | `RELEASE.txt` |
-| **第一次仍会弹** | 那个对话框在进程创建前就弹了，程序抢不到前面 | — |
-| 彻底消除「未知发布者」 | 需要 Authenticode 代码签名证书（OV/EV），本仓库没有 | `RELEASE.txt` |
+| **第一次从网络来的 exe 仍会弹** | 那个对话框在进程创建前就弹了，程序抢不到前面 | — |
+| **别的机器** | 装 `certs/ProjectDocs-CodeSigning.cer` 到它自己的 `TrustedPublisher` + `Root`（命令见 `sign.ps1` 输出）| [`certs/`](certs) |
+| 任何人的机器都默认信任 | **只能**买 OV/EV 代码签名证书（EV 可立即建立 SmartScreen 信誉）；自签名做不到，也不该假装能做到 | — |
+
+```powershell
+.\sign.ps1                                   # 签 target\release\editor.exe（幂等）
+.\sign.ps1 -Exe dist\<发行目录>\editor.exe    # 签发行包
+.\sign.ps1 -ExportCer certs\ProjectDocs-CodeSigning.cer
+Get-AuthenticodeSignature .\target\release\editor.exe | Select-Object Status, @{n='Signer';e={$_.SignerCertificate.Subject}}
+```
+
+实测（本机）：`Status=Valid`，发布者 `ProjectDocs Editor (self-signed)`，
+`TrustedPublisher` 与 `Root` 两条都在。
+
 
 ### 启动顺序（R2 起，**顺序本身是需求**）
 

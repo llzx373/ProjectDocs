@@ -44,4 +44,5 @@ desktop.ini
 # 工具状态（Command Code 的 taste 学习目录，由工具自己维护）
 /.commandcode/
 
-
+# 代码签名私钥（sign.ps1 生成在 %LOCALAPPDATA%，任何情况下都不该进仓库）
+*.pfx
