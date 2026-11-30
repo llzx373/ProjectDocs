@@ -125,6 +125,35 @@ pub fn enabled() -> bool {
     ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// **实验开关**（`PDC_TSF_VARIANT`）：给存储的几个答案换一种口径，用来定位
+/// 「某个输入法为什么拿到光标位置就停下」。
+///
+/// # 为什么要有这个东西
+///
+/// 实测豆包（1.1.3.3）每按一键只做四件事：`GetStatus` → `GetActiveView` →
+/// `GetTextExt` → `RequestLock(读)`，然后**什么都不写**。它到底卡在哪个答案上，
+/// 光看日志分不出来 —— 只能把答案换掉再试一次：哪一种换法能让它开始合成，
+/// 就说明它在意哪一个。
+///
+/// 取值（逗号分隔，可叠加）：
+///
+/// | 值 | 换的是什么 |
+/// |---|---|
+/// | `seed` | 空存储也报「有 1 个字符」（`GetEndACP`/`GetSelection`/`GetText` 一致地多一个空格），试「空文档不收字」这条 |
+/// | `static` | `GetStatus` 报 `TS_SD_INPUTMODECOMPARTMENT`，试「它想要 compartment 式输入模式」这条 |
+/// | `acp` | `GetACPFromPoint` 返回光标 ACP（而不是 `TS_E_NOLAYOUT`），试「它要按坐标查字符」这条 |
+/// | `screen` | `GetTextExt` 返回整个客户区（而不是光标那一格），试「它要文档矩形」这条 |
+///
+/// 诊断开关，不在 `--help` 里；正常使用不需要设它。
+pub fn variant(name: &str) -> bool {
+    static RAW: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let raw = RAW.get_or_init(|| std::env::var("PDC_TSF_VARIANT").ok());
+    match raw.as_deref() {
+        Some(v) => v.split(',').any(|part| part.trim().eq_ignore_ascii_case(name)),
+        None => false,
+    }
+}
+
 /// 注册光标矩形提供者（app 在窗口建好之后调一次）。
 pub fn set_caret_provider(f: fn() -> Option<(i32, i32, i32, i32)>) {
     if let Ok(mut slot) = CARET.lock() {
@@ -358,6 +387,20 @@ mod win32 {
         tag: u32,
     }
 
+    /// 记一条存储方法调用（`PDC_IME_LOG` 打开时才写）。
+    ///
+    /// # 为什么值得给每个方法都插一行
+    ///
+    /// 「输入法什么都不做」有两种完全不同的原因，只有完整调用序列能分清：
+    /// ① 它**没被叫到**（按键根本没送到它的键处理器）；
+    /// ② 它**被叫到了但半路放弃**（比如先问 `GetFormattedText` / `GetACPFromPoint`
+    ///    拿到 `TS_E_...` 就收手）。少了这几行日志，两种现象在日志里长得一模一样。
+    fn store_trace(method: &str) {
+        if crate::ime::log_enabled() {
+            crate::ime::log_line("tsf-call", method);
+        }
+    }
+
     /// 把 `State.dirty`/`version` 标脏（app 下一轮取走并重画）。
     fn touch() {
         if let Ok(mut s) = STATE.lock() {
@@ -437,13 +480,14 @@ mod win32 {
         }
 
         fn GetStatus(&self) -> WinResult<TS_STATUS> {
-            crate::ime::log_line("tsf-store", "GetStatus");
+            // 实验开关 `static`：额外报 `TS_SD_INPUTMODECOMPARTMENT`
+            // （「输入模式用 compartment 管」），见 `variant` 的表格。
+            let dynamic = if super::variant("static") { 0x0000_0004 } else { 0 };
             Ok(TS_STATUS {
-                dwDynamicFlags: 0,
+                dwDynamicFlags: dynamic,
                 dwStaticFlags: 0,
             })
         }
-
         fn QueryInsert(
             &self,
             acpteststart: i32,
@@ -452,6 +496,7 @@ mod win32 {
             pacpresultstart: *mut i32,
             pacpresultend: *mut i32,
         ) -> WinResult<()> {
+            store_trace("QueryInsert");
             let len = STATE.lock().map(|s| s.comp.len()).unwrap_or(0);
             let (start, end) = clamp_range(acpteststart, acptestend, len);
             // SAFETY: 两个出参由 TSF 提供。
@@ -504,6 +549,7 @@ mod win32 {
         }
 
         fn SetSelection(&self, ulcount: u32, pselection: *const TS_SELECTION_ACP) -> WinResult<()> {
+            store_trace("SetSelection");
             if ulcount == 0 || pselection.is_null() {
                 return Ok(());
             }
@@ -603,6 +649,7 @@ mod win32 {
         }
 
         fn GetFormattedText(&self, _acpstart: i32, _acpend: i32) -> WinResult<windows::Win32::System::Com::IDataObject> {
+            store_trace("GetFormattedText");
             Err(windows::core::Error::from_hresult(
                 windows::Win32::UI::TextServices::TS_E_FORMAT,
             ))
@@ -717,6 +764,7 @@ mod win32 {
 
         // 显示属性（字体/下划线/颜色）：本存储不提供任何属性 —— 合成串由我们自己画。
         fn RequestSupportedAttrs(&self, _dwflags: u32, _cfilterattrs: u32, _pafilterattrs: *const GUID) -> WinResult<()> {
+            store_trace("RequestSupportedAttrs");
             Ok(())
         }
 
@@ -774,11 +822,15 @@ mod win32 {
         }
 
         fn GetEndACP(&self) -> WinResult<i32> {
-            crate::ime::log_line("tsf-store", &format!("GetEndACP len={}", STATE.lock().map(|s| s.comp.len()).unwrap_or(0)));
-            Ok(STATE.lock().map(|s| s.comp.len() as i32).unwrap_or(0))
+            // 实验开关 `seed`：空存储也报「有 1 个字符」（见 `variant` 的表格）。
+            let seed = i32::from(super::variant("seed"));
+            let len = STATE.lock().map(|s| s.comp.len()).unwrap_or(0) as i32;
+            crate::ime::log_line("tsf-store", &format!("GetEndACP len={len}"));
+            Ok(len + seed)
         }
 
         fn GetActiveView(&self) -> WinResult<u32> {
+            store_trace("GetActiveView");
             Ok(get_view())
         }
 
@@ -788,6 +840,12 @@ mod win32 {
             _ptscreen: *const POINT,
             _dwflags: u32,
         ) -> WinResult<i32> {
+            store_trace("GetACPFromPoint");
+            // 实验开关 `acp`：不管问哪个点都回「光标所在的 ACP」（见 `variant` 的表）。
+            if super::variant("acp") {
+                let len = STATE.lock().map(|s| s.comp.len()).unwrap_or(0) as i32;
+                return Ok(len + i32::from(super::variant("seed")));
+            }
             // 本存储没有排版信息（合成串由 app 画），所以「屏幕点 → ACP」不实现。
             Err(windows::core::Error::from_hresult(
                 windows::Win32::UI::TextServices::TS_E_NOLAYOUT,
@@ -802,6 +860,21 @@ mod win32 {
             prc: *mut RECT,
             pfclipped: *mut BOOL,
         ) -> WinResult<()> {
+            store_trace("GetTextExt");
+            // 实验开关 `screen`：把整个客户区当作文本矩形（见 `variant` 的表）。
+            if super::variant("screen") {
+                let r = screen_ext().unwrap_or_default();
+                // SAFETY: 出参由 TSF 提供。
+                unsafe {
+                    if !prc.is_null() {
+                        *prc = r;
+                    }
+                    if !pfclipped.is_null() {
+                        *pfclipped = BOOL(0);
+                    }
+                }
+                return Ok(());
+            }
             text_ext(prc, pfclipped)
         }
 
@@ -1089,7 +1162,10 @@ mod win32 {
                 // 这也是为什么 `Store` 要同时实现 `ITextStoreACP` 与
                 // `ITfContextOwnerCompositionSink`：CreateContext 的 `punk` 必须就是
                 // 那个「也支持合成通知」的对象。
-                let _ = doc.Push(Some(&ctx));
+                // **这里不 push**：`on_focus(true)` 会在窗口真正拿到焦点时 push 一次。
+                // 两处都 push 会让同一个上下文在文档管理器的栈上**出现两次** ——
+                // 输入法/msctf 通过 `GetTop` 找「当前上下文」时就会拿到重复项，
+                // 那是一种只在某些输入法上才发作的怪问题（微软拼音与豆包的反应就不同）。
                 // **把文档管理器与窗口绑定**（`ITfThreadMgr::AssociateFocus`）。
                 //
                 // # 为什么这条不能少
