@@ -1101,6 +1101,86 @@ mod win32 {
         at
     }
 
+    /// 把这个线程的**输入法 profile** 真正激活（`ITfInputProcessorProfileMgr::ActivateProfile`）。
+    ///
+    /// # 为什么宿主需要管这件事
+    ///
+    /// 一个文本服务（输入法）要被用起来，得先有人对**本线程**激活它 —— 之后 msctf 才会把
+    /// 它实例化、调 `ITfTextInputProcessor::Activate(tid, threadmgr)`，它自己的引擎状态
+    /// 才会就位。切输入法（`Win+Space`）时系统会做这件事，但应用自建线程管理器
+    /// （`TF_CreateThreadMgr`）时**不一定**轮得到：实测本程序里豆包 DLL 确实加载了、
+    /// 也拿到了读锁，却只在 `GetStatus` / `GetActiveView` / `GetTextExt` 之后就没了 ——
+    /// 这正是「对象在、但没被激活」的样子（微软拼音是系统默认，哪条路都带着它，所以
+    /// 它不受影响）。
+    ///
+    /// # 只对**本进程**生效
+    ///
+    /// 标志用 `TF_IPPMF_FORPROCESS`（**不能**用 `…FORSESSION`：那会改掉用户的全局输入法）。
+    /// 已经激活过就什么都不做（`GetActiveProfile` 会告诉我们）。
+    fn activate_profile() {
+        use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+        use windows::Win32::UI::TextServices::{
+            ITfInputProcessorProfileMgr, ITfInputProcessorProfiles,
+            CLSID_TF_InputProcessorProfiles, GUID_TFCAT_TIP_KEYBOARD,
+            TF_IPPMF_DONTCARECURRENTINPUTLANGUAGE, TF_IPPMF_FORPROCESS,
+            TF_PROFILETYPE_INPUTPROCESSOR, TF_INPUTPROCESSORPROFILE,
+        };
+        // SAFETY: 标准 COM 用法；所有出参都是本栈帧上的变量。
+        unsafe {
+            // 一个对象两个接口：`ITfInputProcessorProfiles` 查默认 profile，
+            // `ITfInputProcessorProfileMgr` 真正激活它。
+            let Ok(profiles) = CoCreateInstance::<_, ITfInputProcessorProfiles>(
+                &CLSID_TF_InputProcessorProfiles,
+                None,
+                CLSCTX_INPROC_SERVER,
+            ) else {
+                crate::ime::log_line("tsf", "profile mgr: 拿不到（跳过激活）");
+                return;
+            };
+            let Ok(mgr) = profiles.cast::<ITfInputProcessorProfileMgr>() else {
+                crate::ime::log_line("tsf", "profile mgr: 拿不到 Mgr 接口（跳过激活）");
+                return;
+            };
+            let mut active = TF_INPUTPROCESSORPROFILE::default();
+            let got = mgr.GetActiveProfile(&GUID_TFCAT_TIP_KEYBOARD, &mut active);
+            if got.is_ok() && active.dwProfileType == TF_PROFILETYPE_INPUTPROCESSOR {
+                crate::ime::log_line(
+                    "tsf",
+                    &format!(
+                        "profile 已激活：lang=0x{:04x} clsid={:?} guid={:?}",
+                        active.langid, active.clsid, active.guidProfile
+                    ),
+                );
+                return;
+            }
+            // 没有激活的 profile：把**当前输入语言**的默认键盘 profile 激活起来。
+            let hkl = windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout(0);
+            let langid = (hkl.0 as usize & 0xFFFF) as u16;
+            let mut clsid = windows::core::GUID::zeroed();
+            let mut guid = windows::core::GUID::zeroed();
+            if profiles
+                .GetDefaultLanguageProfile(langid, &GUID_TFCAT_TIP_KEYBOARD, &mut clsid, &mut guid)
+                .is_err()
+            {
+                crate::ime::log_line("tsf", "profile 激活失败：查不到默认语言 profile");
+                return;
+            }
+            let flags = TF_IPPMF_FORPROCESS | TF_IPPMF_DONTCARECURRENTINPUTLANGUAGE;
+            let r = mgr.ActivateProfile(
+                TF_PROFILETYPE_INPUTPROCESSOR,
+                langid,
+                &clsid,
+                &guid,
+                hkl,
+                flags,
+            );
+            crate::ime::log_line(
+                "tsf",
+                &format!("profile 激活 lang=0x{langid:04x} clsid={clsid:?} guid={guid:?} -> {r:?}"),
+            );
+        }
+    }
+
     /// 建一个 TSF 会话（**只调一次**，在窗口建好之后）。
     ///
     /// 返回 `true` = 从此这个线程是 TSF 线程（CUAS 不再介入）；`false` = 没建成，
@@ -1132,6 +1212,8 @@ mod win32 {
                 // 的返回值（不是 `ITfClientId::GetClientId` —— 那个拿到的是另一种 id，
                 // 拿它去 `CreateContext` 会被判 `E_INVALIDARG`，实测如此）。
                 let tid = mgr.Activate()?;
+                // 把本线程的输入法 profile 真正激活（见 `activate_profile` 的文档）。
+                activate_profile();
                 crate::ime::log_line("tsf-step", &format!("activate ok tid={tid}"));
                 let doc = mgr.CreateDocumentMgr()?;
                 crate::ime::log_line("tsf-step", "docmgr ok");
