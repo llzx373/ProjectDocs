@@ -9579,6 +9579,9 @@ unsafe extern "system" fn wnd_proc(
             if !crate::tsf::enabled() {
                 let frame = crate::ime::composition_frame(lparam.0 as u32);
                 let (interim, result) = crate::ime::read_composition(hwnd, frame);
+                if interim.is_some() || result.is_some() {
+                    crate::ime::note_produced();
+                }
                 // ① 正在拼的串 → 画在光标处（不进文档）。
                 if frame.interim {
                     set_composing(hwnd, interim);
@@ -9607,6 +9610,8 @@ unsafe extern "system" fn wnd_proc(
             if !crate::ime::accept_char(unit) {
                 return LRESULT(0);
             }
+            // 输入法确实送出了字 —— 吞键计数清零（提示不该再出现）。
+            crate::ime::note_produced();
             let decoded = with_cell(|cell| {
                 let Some(s) = cell.state.as_mut() else {
                     return None;
@@ -11736,6 +11741,18 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
 fn handle_key(hwnd: HWND, wparam: WPARAM, _lparam: LPARAM) {
     use windows::Win32::UI::Input::KeyboardAndMouse as K;
     let vk = (wparam.0 & 0xFFFF) as u16;
+    // **`VK_PROCESSKEY`(0xE5)**：这个键被输入法吃掉了（它自己会去处理）。
+    //
+    // # 为什么要数它
+    //
+    // 正常输入时输入法**每个键都会送点东西出来**（合成串更新或字符）。连着被吃掉
+    // 好几个键、屏幕上却一个字都没有，只可能是它自己卡住了 —— 而用户看到的是
+    // 「键盘坏了」。计数在这里做，提示由消息间隙里的 `poll_ime_warning` 统一给
+    // （状态栏只能在主线程改）。
+    if vk == 0xE5 {
+        crate::ime::note_swallowed_key();
+        return;
+    }
     // `GetKeyState(VK_CONTROL)` 的**最高位**才是「当前按下」；低位的「toggle」位
     // 对 Ctrl 没有意义（那是 CapsLock 之类）。用 `GetKeyState` 而不是 `GetAsyncKeyState`：
     // 前者对「正在处理这条按键消息」的上下文给出的答案与我们在处理的那次按键一致。
@@ -12736,14 +12753,35 @@ fn set_composing(hwnd: HWND, text: Option<String>) -> bool {
     changed
 }
 
-pub fn poll_tsf(hwnd: HWND, run: &mut WindowRun) {
-    if !crate::tsf::enabled() {
+/// **输入法吞键检测**（两条路径共用）：连着好几个键被输入法吃掉、却一个字都没
+/// 送出来时，往状态栏写一句人话。
+///
+/// # 为什么要专门做这个
+///
+/// 那种故障的表现是「键盘像坏了」：按键有反应（`VK_PROCESSKEY`），正文一个字都不动。
+/// 用户没法判断是编辑器坏了、键盘坏了、还是输入法卡住了 —— 而我们的日志他也看不到。
+/// 一句「输入法没送出文字 · Win+Space 换一个 / PDC_IME=imm」就把范围缩到输入法上，
+/// 并给出两条立刻能走的路。
+///
+/// 阈值与文案在 `crate::ime`（纯逻辑 + 单测），这里只负责写状态栏与重画。
+/// `poll_ime_warning` 用 `set_notice`。
+pub fn poll_ime_warning(hwnd: HWND) {
+    if !crate::ime::take_swallow_warning() {
+        return;
+    }
+    set_notice(crate::ime::SWALLOWED_KEYS_NOTICE);
+    crate::ime::log_line("ime-warn", crate::ime::SWALLOWED_KEYS_NOTICE);
+    invalidate(hwnd, DirtyRegion::status_only());
+}
+
+pub fn poll_tsf(hwnd: HWND, run: &mut WindowRun) {    if !crate::tsf::enabled() {
         return;
     }
     if let Some(text) = crate::tsf::take_committed() {
         insert_committed_text(hwnd, run, &text);
     }
     if crate::tsf::take_dirty() {
+        crate::ime::note_produced();
         let composing = crate::tsf::composition();
         let changed = with_cell(|c| {
             let Some(s) = c.state.as_mut() else {

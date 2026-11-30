@@ -3616,6 +3616,8 @@ fn run_with_title(
                 // 放在这一轮的最后：它可能插入文字，而插入会再投一个动作 —— 下一轮
                 // 的消息间隙里取走它（一条消息的延迟，肉眼不可见）。
                 app::poll_tsf(run.hwnd, &mut run);
+                // 「输入法把键吃了却没送出字」——两条路径共用的一条人话提示。
+                app::poll_ime_warning(run.hwnd);
             },
             // **TSF 的按键过滤**（`should_dispatch`）：返回 false = 这条键归输入法，
             // 不要 `TranslateMessage`/`DispatchMessage`（否则拼音字母会同时进文档）。

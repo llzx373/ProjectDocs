@@ -158,3 +158,52 @@ fn an_empty_result_clears_the_queue() {
     assert_eq!(d.pending_len(), 0);
     assert!(d.accept('你' as u16), "队列空了，字符照常插入");
 }
+// ── `SwallowMonitor`：输入法连吃几个键却什么都不送 → 给一次人话提示 ─────────
+
+#[test]
+fn three_swallowed_keys_without_output_warn_once() {
+    let mut m = SwallowMonitor::default();
+    m.swallowed();
+    m.swallowed();
+    assert!(!m.take_warning(), "两个键还不够，可能是正常输入");
+    m.swallowed();
+    assert_eq!(m.count(), SWALLOWED_KEYS_WARN);
+    assert!(m.take_warning(), "连吃三个、什么都不送 → 该提示");
+    assert!(!m.take_warning(), "同一段吞键期只提示一次（不刷屏）");
+}
+
+#[test]
+fn any_output_resets_the_counter_and_allows_a_new_warning() {
+    let mut m = SwallowMonitor::default();
+    for _ in 0..SWALLOWED_KEYS_WARN {
+        m.swallowed();
+    }
+    assert!(m.take_warning());
+    m.produced();                       // 输入法送出了字
+    assert_eq!(m.count(), 0);
+    assert!(!m.take_warning());
+    for _ in 0..SWALLOWED_KEYS_WARN {
+        m.swallowed();
+    }
+    assert!(m.take_warning(), "停了之后又开始吞键 → 应该再提示一次");
+}
+
+#[test]
+fn produced_between_keys_never_warns() {
+    // 正常打字：吃键、出字、吃键、出字…… 永远不该提示。
+    let mut m = SwallowMonitor::default();
+    for _ in 0..50 {
+        m.swallowed();
+        m.swallowed();
+        m.produced();
+    }
+    assert!(!m.take_warning());
+}
+
+#[test]
+fn the_notice_is_short_enough_for_the_status_bar() {
+    // 状态栏的位置段在 200% 缩放下只有约 30 个码元（见 `set_notice` 的注释）。
+    let units = SWALLOWED_KEYS_NOTICE.encode_utf16().count();
+    assert!(units <= 40, "提示太长会挤掉位置段：{units} 个码元");
+    assert!(SWALLOWED_KEYS_NOTICE.contains("Win+Space"), "要给出第一条能走的路");
+}

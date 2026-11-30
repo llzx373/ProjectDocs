@@ -776,6 +776,86 @@ pub fn accept_char(unit: u16) -> bool {
     }
 }
 
+// ── 「输入法把键吃了，却什么都没送出来」的检测 ─────────────────────────────
+
+/// 连着一个字都没送出来、且被吃掉的按键达到这个数量，就给一次提示。
+///
+/// 3 是「不像误触」的最小值：正常输入时输入法**每个键都会送点东西**（合成串或字符），
+/// 连吃三键还一片空白，只可能是它自己卡住了。
+pub const SWALLOWED_KEYS_WARN: u32 = 3;
+
+/// 提示语（写进状态栏；够短，见 `set_notice` 的注释）。
+pub const SWALLOWED_KEYS_NOTICE: &str = "输入法没送出文字 · Win+Space 换一个 / PDC_IME=imm";
+
+/// 「被吃掉的键」计数器。
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SwallowMonitor {
+    swallowed: u32,
+    warned: bool,
+}
+
+impl SwallowMonitor {
+    /// 一个键被输入法吃掉了（`WM_KEYDOWN` 的 `wParam == VK_PROCESSKEY`）。
+    pub fn swallowed(&mut self) {
+        self.swallowed = self.swallowed.saturating_add(1);
+    }
+
+    /// 输入法送出了东西（字符 / 合成串 / 上屏结果）—— 计数清零。
+    pub fn produced(&mut self) {
+        self.swallowed = 0;
+        self.warned = false;
+    }
+
+    /// 该给提示吗（每个「连续吃键期」只给一次）。
+    pub fn take_warning(&mut self) -> bool {
+        if !self.warned && self.swallowed >= SWALLOWED_KEYS_WARN {
+            self.warned = true;
+            return true;
+        }
+        false
+    }
+
+    /// 当前连续被吃掉的键数（测试用）。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn count(&self) -> u32 {
+        self.swallowed
+    }
+}
+
+/// 全局的「吞键检测器」。
+static SWALLOW: std::sync::Mutex<SwallowMonitor> = std::sync::Mutex::new(SwallowMonitor {
+    swallowed: 0,
+    warned: false,
+});
+
+/// 记一次「键被输入法吃掉了」。
+///
+/// # 目前只有 IMM32 / CUAS 路径能数到
+///
+/// TSF 方式下输入法**在我们的消息循环之前**就把键拿走了，`WM_KEYDOWN` 根本不会到
+/// 我们手里（实测：日志里只有 `WM_KEYUP`），所以那里数不到。`PDC_IME=imm` 时会走
+/// CUAS，`VK_PROCESSKEY` 能正常到达，提示就有效。这是已知边界，不是遗漏。
+pub fn note_swallowed_key() {
+    if let Ok(mut m) = SWALLOW.lock() {
+        m.swallowed();
+    }
+}
+
+/// 记一次「输入法送出了东西」。
+pub fn note_produced() {
+    if let Ok(mut m) = SWALLOW.lock() {
+        m.produced();
+    }
+}
+
+/// 该不该给「输入法没送出文字」的提示（每段连续吞键只返回一次 `true`）。
+pub fn take_swallow_warning() -> bool {
+    match SWALLOW.lock() {
+        Ok(mut m) => m.take_warning(),
+        Err(_) => false,
+    }
+}
+
 /// 非 Windows 构建：没有 IMM，什么也不做（架构预留跨平台，见 SPEC §2.1）。
 #[cfg(not(windows))]
 pub fn place_at_caret(_hwnd: isize, _composition: (i32, i32)) {}
