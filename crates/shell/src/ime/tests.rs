@@ -207,3 +207,36 @@ fn the_notice_is_short_enough_for_the_status_bar() {
     assert!(units <= 40, "提示太长会挤掉位置段：{units} 个码元");
     assert!(SWALLOWED_KEYS_NOTICE.contains("Win+Space"), "要给出第一条能走的路");
 }
+// ── `log_mode`：`PDC_IME_LOG` 的三种语义（默认写日志是后加的那条） ──────────
+
+#[test]
+fn log_mode_unset_means_default_file() {
+    // 没设环境变量 → 走默认路径。这条最要紧：第一版这里返回「不写」，用户照说明
+    // 操作少一步就只能拿到空文件（真实踩过）。
+    assert_eq!(log_mode(None), LogMode::Default);
+}
+
+#[test]
+fn log_mode_off_switches_logging_off() {
+    for v in ["off", "OFF", "  off  ", "0", "", "   "] {
+        assert_eq!(log_mode(Some(v)), LogMode::Off, "取值 {v:?} 应该关闭日志");
+    }
+}
+
+#[test]
+fn log_mode_custom_path_is_trimmed() {
+    assert_eq!(
+        log_mode(Some("  C:\\temp\\ime.log  ")),
+        LogMode::Custom("C:\\temp\\ime.log".to_owned())
+    );
+}
+
+#[test]
+fn default_log_path_ends_with_the_documented_file() {
+    // 说明文档里写死的路径：`%LOCALAPPDATA%\ProjectDocs\log\ime.log`。
+    // `LOCALAPPDATA` 在测试进程里一般都有；没有时函数返回 `None`，也算合理。
+    if let Some(path) = default_log_path() {
+        let text = path.to_string_lossy().replace('/', "\\");
+        assert!(text.ends_with("ProjectDocs\\log\\ime.log"), "实际 {text}");
+    }
+}

@@ -75,6 +75,10 @@ mod imp {
         hwnd: isize,
     }
 
+    /// 存储被调用的次数与被**写**的次数：用来区分「输入法没来」和「来了但只读」。
+    static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static WRITES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
     static STATE: Mutex<State> = Mutex::new(State {
         buf: Vec::new(),
         sel: (0, 0),
@@ -83,6 +87,7 @@ mod imp {
     });
 
     fn log(msg: &str) {
+        CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         eprintln!("tsf-min: {msg}");
     }
 
@@ -220,6 +225,7 @@ mod imp {
 
         fn SetText(&self, _flags: u32, start: i32, end: i32, text: &PCWSTR, cch: u32) -> WinResult<TS_TEXTCHANGE> {
             // SAFETY: TSF 保证 text 指向 cch 个码元。
+            WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let units: Vec<u16> = unsafe { std::slice::from_raw_parts(text.0, cch as usize) }.to_vec();
             log(&format!("SetText [{start},{end}) cch={cch} {:?}", String::from_utf16_lossy(&units)));
             let (a, old_end, new_end) = {
@@ -261,6 +267,7 @@ mod imp {
             change: *mut TS_TEXTCHANGE,
         ) -> WinResult<()> {
             // SAFETY: TSF 保证 text 指向 cch 个码元。
+            WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let units: Vec<u16> = unsafe { std::slice::from_raw_parts(text.0, cch as usize) }.to_vec();
             log(&format!("InsertTextAtSelection flags=0x{flags:x} {:?}", String::from_utf16_lossy(&units)));
             let sel = STATE.lock().map(|s| s.sel).unwrap_or((0, 0));
@@ -687,6 +694,14 @@ mod imp {
         };
         let text = committed.clone().unwrap_or(buf);
         let _ = std::fs::write(&out, text.as_bytes());
+        let calls = CALLS.load(std::sync::atomic::Ordering::Relaxed);
+        let writes = WRITES.load(std::sync::atomic::Ordering::Relaxed);
         log(&format!("写出 {out}（committed={committed:?}）"));
+        // 结论一行写清楚：「空」不代表探针坏了，而是输入法什么都没写。
+        if text.is_empty() {
+            eprintln!("tsf-min: 结论：输入法没有送出任何文字（存储被调 {calls} 次、写操作 {writes} 次）");
+        } else {
+            eprintln!("tsf-min: 结论：输入法送出了 [{text}]（存储被调 {calls} 次、写操作 {writes} 次）");
+        }
     }
 }

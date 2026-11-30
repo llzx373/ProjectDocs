@@ -1373,7 +1373,7 @@ A：用 `--select a:b`、`--lines a:b`、`--json`，或 `--diff`。完整配方�
 | `PDC_CONVERT_LIMIT_MB` | 保存转码的大小上限（MB，> 0 才认） | 高于设置文件 `convert_limit_mb` |
 | `PDC_LAYER` | 启动分层顺序：`eager`（缺省）/ `lazy` | 内部开关，不在 `--help` 里 |
 | `PDC_IME` | `imm` / `0` / `off` → **不建 TSF 会话**，退回纯 CUAS/IMM32 输入法路径（默认走 TSF） | 仅诊断，不在 `--help` 里 |
-| `PDC_IME_LOG` | 一个文件路径：把输入法相关消息、TSF 初始化步骤、模块表写进去（排查「某个输入法打不进去字」时用） | 仅诊断，不在 `--help` 里 |
+| `PDC_IME_LOG` | 输入法诊断日志**默认就开着**，写在 `%LOCALAPPDATA%\ProjectDocs\log\ime.log`（超过 1 MiB 自动重来）。设成路径可换文件；设成 `off` 关闭 | 仅诊断，不在 `--help` 里 |
 | `PDC_DEBUG_*` | 诊断输出到 stderr（`PDC_DEBUG_VIEW` / `TREE` / `TABS` / `SEARCH` / `SAVE` / `SETTINGS` / `RECENT` / …） | 仅诊断，不影响界面 |
 
 ## 附录 C：给脚本与 AI 调用方

@@ -298,22 +298,57 @@ mod diag {
     static SINK: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
     static T0: OnceLock<std::time::Instant> = OnceLock::new();
 
-    /// 日志目的地（`PDC_IME_LOG` 指的文件）；没设时返回 `None`。
+    /// 诊断日志的上限：超过就重来一份（见 `log_path`）。
+    const LOG_MAX_BYTES: u64 = 1024 * 1024;
+
     fn sink() -> Option<&'static Mutex<std::fs::File>> {
         SINK.get_or_init(|| {
-            let path = std::env::var_os("PDC_IME_LOG")?;
-            if path.is_empty() {
-                return None;
+            let path = log_path()?;
+            // 超过上限就重来一份：诊断日志的价值在「最近发生了什么」，不在历史。
+            if let Ok(meta) = std::fs::metadata(&path) {
+                if meta.len() > LOG_MAX_BYTES {
+                    let _ = std::fs::remove_file(&path);
+                }
             }
             let file = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
-                .open(std::path::Path::new(&path))
+                .open(&path)
                 .ok()?;
             T0.get_or_init(std::time::Instant::now);
             Some(Mutex::new(file))
         })
         .as_ref()
+    }
+
+    /// 诊断日志写到哪儿。
+    ///
+    /// # 为什么**默认就有**日志（不需要设环境变量）
+    ///
+    /// 第一版只在 `PDC_IME_LOG` 设了才写。结果是：用户按「取证据」的说明操作时，只要
+    /// 少了一步（双击启动、在另一个窗口里设的变量、用管理员权限重开），拿到的就是一
+    /// 个**空文件** —— 而恰好那时候最需要日志。现在默认写到
+    /// `%LOCALAPPDATA%\ProjectDocs\log\ime.log`（单文件滚动，超过 1 MiB 重来），
+    /// 用户只要「复现一次，然后把那个文件发过来」。
+    ///
+    /// | `PDC_IME_LOG` 的取值 | 行为 |
+    /// |---|---|
+    /// | 未设置 | 写默认路径（见上） |
+    /// | `off` / `0` / 空串 | **不写**（在意磁盘/性能时用） |
+    /// | 其它值 | 写到指定路径（原有行为，`--help` 之外的老用法照旧） |
+    fn log_path() -> Option<std::path::PathBuf> {
+        match super::log_mode(std::env::var("PDC_IME_LOG").ok().as_deref()) {
+            super::LogMode::Off => None,
+            super::LogMode::Custom(path) => Some(std::path::PathBuf::from(path)),
+            super::LogMode::Default => {
+                let base = std::env::var_os("LOCALAPPDATA")?;
+                let dir = std::path::PathBuf::from(base)
+                    .join("ProjectDocs")
+                    .join("log");
+                std::fs::create_dir_all(&dir).ok()?;
+                Some(dir.join("ime.log"))
+            }
+        }
     }
 
     /// 日志开着吗（热路径上只问这个：一次原子读）。
@@ -607,6 +642,10 @@ mod win32 {
         if !super::log_enabled() {
             return;
         }
+        // 第一行就把「日志在哪」写进去：用户要发回来的就是这条路径指向的文件。
+        if let Some(path) = super::default_log_path() {
+            super::log_line("log", &path.display().to_string());
+        }
         let hwnd = HWND(hwnd as *mut core::ffi::c_void);
         // SAFETY: hwnd 由调用方保证是本线程的窗口；其余都是只读查询。
         unsafe {
@@ -848,6 +887,47 @@ pub fn note_produced() {
     }
 }
 
+/// 诊断日志的去向（`PDC_IME_LOG` 的语义，纯函数、可单测）。
+///
+/// # 为什么把「怎么解释这个环境变量」单独提出来
+///
+/// 它有三个分支（`off` / 指定路径 / 没设就走默认），而**默认那条是后加的**：
+/// 第一版没设就不写，用户照说明操作少一步就拿到空文件。把它做成纯函数，就能用单测
+/// 把三种语义钉住，不必真的去动进程环境变量（并行测试里改环境是雷区）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LogMode {
+    /// 不写日志（`PDC_IME_LOG=off` / `0` / 空串）。
+    Off,
+    /// 写到指定路径。
+    Custom(String),
+    /// 没设 → 写默认位置（见 [`default_log_path`]）。
+    Default,
+}
+
+/// 解释 `PDC_IME_LOG` 的取值（`None` = 没设）。
+pub fn log_mode(value: Option<&str>) -> LogMode {
+    match value {
+        None => LogMode::Default,
+        Some(v) => {
+            let s = v.trim();
+            if s.is_empty() || s == "0" || s.eq_ignore_ascii_case("off") {
+                LogMode::Off
+            } else {
+                LogMode::Custom(s.to_owned())
+            }
+        }
+    }
+}
+/// 诊断日志的默认位置（`%LOCALAPPDATA%\ProjectDocs\log\ime.log`）。
+///
+/// # 为什么给用户看的说明里要写死这个路径
+///
+/// 以前只有设了 `PDC_IME_LOG` 才写日志，用户少做一步就拿到一个空文件。现在默认就写，
+/// 所以「出问题 → 复现一次 → 把这个文件发过来」是完整可执行的步骤，不需要环境变量。
+pub fn default_log_path() -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")?;
+    Some(std::path::PathBuf::from(base).join("ProjectDocs").join("log").join("ime.log"))
+}
 /// 该不该给「输入法没送出文字」的提示（每段连续吞键只返回一次 `true`）。
 pub fn take_swallow_warning() -> bool {
     match SWALLOW.lock() {

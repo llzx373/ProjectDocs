@@ -86,13 +86,17 @@ tsf-store  RequestLock 0x3     ← 读锁，session=S_OK（×2）
 在**用户的桌面会话**里跑一次（两条都便宜）：
 
 ```powershell
-# ① 编辑器
-$env:PDC_IME_LOG = "$env:TEMP\ime1.log"
+# ① 编辑器：**不用设任何环境变量**，日志默认就写
 .\editor.exe 你的文件.txt        # 切豆包 → nihao + 空格 → Ctrl+S → 关窗
+notepad "$env:LOCALAPPDATA\ProjectDocs\log\ime.log"   # ← 要发回来的就是这个文件
 
 # ② 最小宿主探针（30 秒，更轻）
 pwsh -NoProfile -File research\gui-mode\ime-probe-tsf-min.ps1
 ```
+
+> 之前这里写的是 `$env:PDC_IME_LOG = "$env:TEMP\ime1.log"`。实测**用户照做却拿到空文件**
+> —— 少一步（双击启动、变量设在另一个窗口）就是空的。现在默认写
+> `%LOCALAPPDATA%\ProjectDocs\log\ime.log`，第一行就是这条路径，`PDC_IME_LOG=off` 才关。
 
 判据：
 
@@ -105,6 +109,6 @@ pwsh -NoProfile -File research\gui-mode\ime-probe-tsf-min.ps1
 
 | 变量 | 作用 |
 |---|---|
-| `PDC_IME_LOG=<文件>` | 输入法全链路日志：`WM_IME_*`（含 `IMR_*`/`IMN_*` 名字）、`imm-status`、`tsf-call`、`tsf-store`、`tsf` 的 `OnStart/OnEndComposition`、模块表、活动输入法 |
+| （默认就开着）`%LOCALAPPDATA%\ProjectDocs\log\ime.log` | 输入法全链路日志：`WM_IME_*`（含 `IMR_*`/`IMN_*` 名字）、`imm-status`、`tsf-call`、`tsf-store`、`tsf` 的 `OnStart/OnEndComposition`、模块表、活动输入法 |
 | `PDC_IME=imm` | 不建 TSF 会话，走 IMM32/CUAS 老路（那条路同样处理合成串） |
 | `PDC_TSF_VARIANT=seed,static,acp,screen` | 把存储的几个答案换口径，用来定位「输入法在意哪个答案」 |
