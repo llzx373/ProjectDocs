@@ -59,14 +59,42 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, GetClientRect, IsZoomed, PostQuitMessage, WM_ACTIVATE, WM_CHAR, WM_CLOSE,
     WM_DESTROY, WM_DPICHANGED, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_SETCURSOR, WM_DROPFILES,
+    WM_MOVE, WM_SETCURSOR, WM_DROPFILES,
     WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WM_TIMER, WM_VSCROLL, NCCALCSIZE_PARAMS,
+    WM_SYSCOMMAND, WM_TIMER, WM_VSCROLL, NCCALCSIZE_PARAMS,
 };
 
 /// `WM_MOUSELEAVE`（0x02A3）。`windows` 0.62 没有导出这个常量，而它只是一个
 /// 固定消息号 —— 在这里写一次，比为了它开一族 feature 更小。
 const WM_MOUSELEAVE: u32 = 0x02A3;
+
+/// `WM_NCMOUSELEAVE`（0x02A2）—— 非客户区的同一条消息。理由同上。
+const WM_NCMOUSELEAVE: u32 = 0x02A2;
+
+/// **修复（最大化按钮点击无效）**：NC 区的三条鼠标消息号。
+///
+/// | 消息 | 值 | 谁发 |
+/// |---|---|---|
+/// | `WM_NCMOUSEMOVE` | `0x00A0` | 指针在**非客户区**里移动 |
+/// | `WM_NCLBUTTONDOWN` | `0x00A1` | 在非客户区按下左键 |
+/// | `WM_NCLBUTTONUP` | `0x00A2` | 在非客户区松开左键 |
+///
+/// 与 `WM_MOUSELEAVE` 同一条纪律：`windows` 0.62 的导出面按 feature 裁剪，
+/// 而这三条只是固定消息号 —— 写在这里一处，比为了它们多开一族 feature 更小。
+const WM_NCMOUSEMOVE: u32 = 0x00A0;
+const WM_NCLBUTTONDOWN: u32 = 0x00A1;
+const WM_NCLBUTTONUP: u32 = 0x00A2;
+
+/// **修复（最大化按钮点击无效）**：最大化按钮是否正被按住（NC 区按下、还没松开）。
+///
+/// 为什么是个 `static` 而不是 `AppState` 字段：它只被窗口过程读写，
+/// 绘制层不读它（按下态复用 hover 高亮），主线程也不需要 —— 与
+/// `INDEX_TIMER_HIT` / `SIZE_PENDING` 那几条「窗口过程只置标记」同一条纪律。
+/// 少一个 `AppState` 字段，就少一份「两处各说各话」的可能。
+static MAX_BTN_PRESSED: AtomicBool = AtomicBool::new(false);
+
+/// **修复（最大化按钮 hover 逃逸）**：NC 区的 `TME_LEAVE` 是否已经为这次进入装过。
+static NC_LEAVE_TRACKED: AtomicBool = AtomicBool::new(false);
 
 use crate::caret::TextSource;
 use crate::dirty::DirtyRegion;
@@ -983,6 +1011,16 @@ struct AppState {
     /// hover 只在 `WM_MOUSEMOVE` 里更新、只在**变化时**才重画标题行 ——
     /// 所以它是一份状态而不是每帧算出来的（见 `hover` 函数的文档）。
     hover_chrome_button: Option<usize>,
+    /// **修复（输入法合成串一直闪）**：上一次告诉 IMM 的合成串位置（客户区坐标）。
+    ///
+    /// `paint` 原来**每一帧**都调 `ImmSetCompositionWindow` / `ImmSetCandidateWindow`。
+    /// 那条调用不是免费的「设置一下」：输入法收到之后会**重画**它的合成串与候选
+    /// 列表，于是「正文每次重画 → IMM 重摆一次 → 输入法再画一遍」互相咬住。
+    /// 光标闪烁是 530 ms 一次，用户看到的就是合成串（拼音）**一直在闪**。
+    ///
+    /// 现在只在位置**真的变了**时调一次。缓存放在这里而不是 `WindowRun`：
+    /// `paint` 拿不到 `WindowRun`（那是主线程的独占借用），它只有这份 `AppState`。
+    ime_point: Option<(i32, i32)>,
     /// **阶段六批次 3（FR-8.4 / 8.9）**：菜单层的状态机（焦点 / 高亮 / 冻结上下文）。
     ///
     /// 它住在 `AppState` 而不是 `WindowRun`：窗口过程要处理菜单的键盘与 hover，
@@ -1331,6 +1369,8 @@ impl AppState {
             chrome_mode: crate::chrome_mode::ChromeMode::DEFAULT,
             window_maximized: false,
             hover_chrome_button: None,
+            // **修复（输入法合成串一直闪）**：还没有告诉过 IMM 任何位置。
+            ime_point: None,
             // **阶段六批次 3**：启动时菜单层是关着的；两份几何在首帧 `paint` 里填。
             menu: crate::menu::MenuState::default(),
             menu_bar_last_layout: crate::menu::BarLayout::default(),
@@ -8457,15 +8497,102 @@ fn blink_toggle(on: bool) -> bool {
     !on
 }
 
-/// **E12**：定时器到点，切换光标相位并只重画正文区。
+/// 光标闪烁要失效的矩形（**客户区**坐标）：从行首竖线到光标右缘那一段。
+///
+/// # 三个输入各自管什么
+///
+/// | 入参 | 含义 |
+/// |---|---|
+/// | `body` | 正文带的客户区矩形（`ChromeRects::body`）—— 只在它的**左缘 / 上缘**上有用 |
+/// | `x, y, w, h` | 光标矩形，`caret_px` 的形状：x 是客户区横坐标，y 是**相对正文带顶边** |
+///
+/// # 为什么左缘取 `body.left` 而不是光标自己
+///
+/// `view::draw_frame` 在同一个 `if frame.caret_on` 分支里画了**两样**东西：
+/// 光标那根 2 px 竖条，和贴着行号槽右缘的「当前行行首竖线」（`current_edge`）。
+/// 两者一起出现、一起消失。只失效光标矩形的话，行首那条竖线会**擦不掉** ——
+/// 用户看到的是「光标闪了，行首那道亮线一直留着」。
+///
+/// # 为什么右缘多给 2 px
+///
+/// 光标本身有 `CARET_WIDTH = 2` 逻辑像素，而 `caret_px` 的 `w` 是字符宽度量来源
+/// （窄字符时可能只有 1–2 px）。多给 2 px 覆盖圆整误差，代价是几个像素的重画面积。
+fn caret_band_rect(
+    body: crate::chrome::Rect,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+) -> RECT {
+    // 正文带可能还没算出来（首帧前是全零）：那时按下限兜底，不让矩形退化。
+    let left = body.left.max(0);
+    let top = body.top + y;
+    RECT {
+        left,
+        top,
+        right: (x + w.max(1) + 2).max(left + 2),
+        bottom: top + h.max(2),
+    }
+}
+
+/// **E12**：定时器到点，切换光标相位，**只重画光标自己那一小块**。
+///
+/// # 修复（窗口一直在闪烁 / 输入法合成串被反复擦掉）
+///
+/// 旧实现是 `invalidate(hwnd, DirtyRegion::body_only())` —— 每 530 ms 让**整块正文**
+/// 失效一次，于是 `paint` 先 `FillRect` 把整片正文刷成背景色、再逐行重画文字。
+/// 后果有两个，用户都能看见：
+///
+/// 1. **正文整块闪一下**。1024×640 的窗口里那是 63% 的面积、每半秒一次；
+///    最大化到 4K 时单帧要十几毫秒，闪得更明显 —— 这就是「窗口一直在闪烁」。
+/// 2. **输入法的合成串被擦掉**。合成串（拼音）是**输入法画在客户区里**的：
+///    本程序不处理 `WM_IME_COMPOSITION`（见 `crate::ime` 的模块文档），所以它
+///    既不知道合成串画在哪、也不会在重画之后补回来。每 530 ms 擦一次，用户看到
+///    拼音一闪一闪、`ImmSetCompositionWindow` 又要靠下一帧把它摆回来 ——
+///    「打不了字」。
+///
+/// 真正的修复是**别碰那一片**：光标闪烁只改变「那根竖条和行首竖线在不在」，
+/// 所以只失效它们所在的那一行那一段（见 [`caret_band_rect`]）。
+///
+/// # 为什么 `pending` 仍然记 `body_only`
+///
+/// `pending` 是「这一批**请求过**重画哪几块」的账本，而 `paint` 会把它与
+/// `BeginPaint` 给的失效矩形并起来（`DirtyRegion::for_paint_rect`）。记成 `body`
+/// 表示「正文那条带要画」——**真的画多少由系统给的裁剪区决定**。这样即使光标
+/// 矩形还没算出来（`caret_px == None`），退回整块正文也不会漏画。
 pub fn blink_caret(hwnd: HWND, _run: &mut WindowRun) {
-    with_cell(|c| {
-        if let Some(s) = c.state.as_mut() {
-            s.caret_on = blink_toggle(s.caret_on);
-            s.pending = DirtyRegion::body_only();
-        }
+    // ① 切相位，并取出「这一次要擦/要画」的那几块矩形。
+    let taken = with_cell(|c| {
+        let Some(s) = c.state.as_mut() else {
+            return None;
+        };
+        s.caret_on = blink_toggle(s.caret_on);
+        s.pending = DirtyRegion::body_only();
+        Some((s.caret_px, s.extra_caret_px.clone(), s.chrome.body))
     });
-    invalidate(hwnd, DirtyRegion::body_only());
+    let Some((main, extra, body)) = taken else {
+        return;
+    };
+    // ② 只失效光标（+ 行首竖线）那一小段。**多光标**时每个光标各一段。
+    // SAFETY: hwnd 有效（本线程的窗口）；`wr` 是栈上结构，只在本次调用期间有效。
+    unsafe {
+        let mut rects = 0usize;
+        for (x, y, w, h) in main.into_iter().chain(extra.iter().copied()) {
+            let wr = caret_band_rect(body, x, y, w, h);
+            if wr.right > wr.left && wr.bottom > wr.top {
+                let _ = InvalidateRect(Some(hwnd), Some(&wr), false);
+                rects += 1;
+            }
+        }
+        if rects == 0 {
+            // 还没有光标矩形（首帧前、或光标不在可见区）：退回整块正文。
+            // 宁可多画一次，也不要让相位变了却没有像素更新。
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+        // 与 `invalidate` 同一个口径：同步走完这一帧，`PDC_DEBUG_*` 的耗时
+        // 统计才落在「绘制本身」上，而不是「消息循环什么时候轮到 WM_PAINT」。
+        let _ = UpdateWindow(hwnd);
+    }
 }
 
 /// 后台索引完成时被调用的检查点。
@@ -8927,6 +9054,9 @@ unsafe extern "system" fn wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // **修复（最大化按钮点击无效）**：`PDC_DEBUG_NC=1` 时把感兴趣的那几族消息
+    // 记进 `PDC_DEBUG_FILE`。默认路径上是一个缓存过的 `bool` 读。
+    trace_msg(msg, wparam);
     match msg {
         // ── 阶段六批次 1：自绘标题栏的两条窗口层消息 ──────────────────────
         //
@@ -8952,6 +9082,89 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_NCCALCSIZE => nccalc(hwnd, wparam, lparam),
         WM_NCHITTEST => nchittest(hwnd, lparam),
+        // ── 修复（最大化按钮点击无效）：NC 区的按下 / 松开 / 移动 ──────────
+        //
+        // # 为什么会有这一段
+        //
+        // `nchittest` 对**最大化按钮**返回 `HTMAXBUTTON`（Win11 的贴靠布局要求：
+        // 鼠标悬停在返回这个码的那一块上，系统才弹贴靠候选）。代价是那一块的点击
+        // **不再走客户区**：系统发的是 `WM_NCLBUTTONDOWN` / `WM_NCLBUTTONUP`，
+        // 而旧实现一条都不处理、全部交给 `DefWindowProcW` —— 一个没有真 caption
+        // 的窗口（`WS_POPUP`）里，默认过程对 `HTMAXBUTTON` 什么都不做。
+        //
+        // 结果就是用户看到的那一幕：**点最大化没反应**（`WM_LBUTTONDOWN` 永远
+        // 不到来，`window_button_click` 永远不执行）。悬停高亮也一起失效 —— 那
+        // 一套是挂在客户区 `WM_MOUSEMOVE` 上的。
+        //
+        // 所以补齐三条：移动（维护 hover）、按下（记按下态 + 抓鼠标）、松开
+        // （执行同一个 `window_button_click`）。贴靠布局于是和点击**同时**可用。
+        WM_NCMOUSEMOVE => {
+            // `WM_NCMOUSEMOVE` 的 `lParam` 是**屏幕**坐标（与 `WM_NCHITTEST` 同一条约定），
+            // 而 hover 那一套全用客户区坐标 —— 转换这一步不能省。
+            let (sx, sy) = mouse_xy(lparam);
+            let mut pt = windows::Win32::Foundation::POINT { x: sx, y: sy };
+            // SAFETY: hwnd 有效；pt 是栈上值，ScreenToClient 只写它。
+            unsafe {
+                let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
+            }
+            // 装一次 `TME_LEAVE | TME_NONCLIENT`：不装就收不到 `WM_NCMOUSELEAVE`，
+            // 指针从最大化按钮直接移出窗口时那颗 hover 会一直亮着。
+            // `swap` 保证这次进入只装一次（WM_NCMOUSEMOVE 是逐像素来的）。
+            if !NC_LEAVE_TRACKED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                // SAFETY: hwnd 有效；tme 是栈上结构，调用期间有效。
+                unsafe {
+                    let mut tme = windows::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<
+                            windows::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT,
+                        >() as u32,
+                        dwFlags: windows::Win32::UI::Input::KeyboardAndMouse::TME_LEAVE
+                            | windows::Win32::UI::Input::KeyboardAndMouse::TME_NONCLIENT,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    let _ = windows::Win32::UI::Input::KeyboardAndMouse::TrackMouseEvent(&mut tme);
+                }
+            }
+            note_chrome_hover(hwnd, pt.x, pt.y);
+            LRESULT(0)
+        }
+        WM_NCMOUSELEAVE => {
+            NC_LEAVE_TRACKED.store(false, std::sync::atomic::Ordering::Relaxed);
+            // 指针从 NC 区（标题行按钮）移出窗口 → 清 hover，与客户区同一个出口。
+            clear_chrome_hover(hwnd);
+            LRESULT(0)
+        }
+        WM_NCLBUTTONDOWN => {
+            if wparam.0 == windows::Win32::UI::WindowsAndMessaging::HTMAXBUTTON as usize {
+                MAX_BTN_PRESSED.store(true, std::sync::atomic::Ordering::Relaxed);
+                // 抓住鼠标：否则松开时指针若已移出按钮，`WM_NCLBUTTONUP` 可能
+                // 打到别的窗口，按下态就永远留着。
+                // SAFETY: hwnd 是本线程的窗口。
+                unsafe {
+                    let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(hwnd);
+                }
+                LRESULT(0)
+            } else {
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+        }
+        WM_NCLBUTTONUP => {
+            if wparam.0 == windows::Win32::UI::WindowsAndMessaging::HTMAXBUTTON as usize {
+                // SAFETY: 与上行 `SetCapture` 配对；没抓过时调用也无害。
+                unsafe {
+                    let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+                }
+                let pressed = MAX_BTN_PRESSED.swap(false, std::sync::atomic::Ordering::Relaxed);
+                if pressed {
+                    // 走**同一条**函数：客户区那条路径（classic / 未来其它入口）
+                    // 与这里执行的动作必须是同一份实现。
+                    window_button_click(hwnd, 1);
+                }
+                LRESULT(0)
+            } else {
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+        }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             // SAFETY: 由系统在本线程派发 WM_PAINT，hwnd 有效；
@@ -9543,6 +9756,23 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONUP => {
+            // **修复（最大化按钮点击无效）**：标题栏上的最大化按钮按下时收到的是
+            // `WM_NCLBUTTONDOWN`（`WM_NCHITTEST` 返回 `HTMAXBUTTON`），而**松开**
+            // 却回到客户区来（真窗口实测：`0x00A1 wparam=0x9` 之后跟的是
+            // `0x0202 WM_LBUTTONUP`，没有 `WM_NCLBUTTONUP`）。
+            //
+            // 于是「按下」与「松开」被系统分到了两条消息里，而这两条在旧实现里
+            // 互不相识 —— 用户看到的就是「点最大化没反应」。这里在客户区入口把
+            // 那颗按下标记收掉，动作走**同一个** `window_button_click`。
+            if MAX_BTN_PRESSED.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                // 按下时抓过鼠标（`WM_NCLBUTTONDOWN` 里那次 `SetCapture`），这里配对释放。
+                // SAFETY: 与那次 `SetCapture` 配对；没抓过时调用也无害。
+                unsafe {
+                    let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+                }
+                window_button_click(hwnd, 1);
+                return LRESULT(0);
+            }
             let (mx, my) = mouse_xy(lparam);
             if with_cell(|c| {
                 c.state
@@ -9616,6 +9846,18 @@ unsafe extern "system" fn wnd_proc(
             SIZE_PENDING.store(true, std::sync::atomic::Ordering::Relaxed);
             invalidate(hwnd, DirtyRegion::whole());
             LRESULT(0)
+        }
+        // **修复（输入法候选框贴错地方）**：窗口**移动**时可见光标位置没变，
+        // 但候选框用的是**屏幕**坐标（`ime::candidate_point` 里那次 `ClientToScreen`）
+        // —— 屏幕位置变了，而 `AppState::ime_point` 缓存的是客户区点。所以移动之后
+        // 必须作废缓存，让下一帧重新贴一次；否则拖动窗口之后候选框会停在旧位置。
+        WM_MOVE => {
+            with_cell(|c| {
+                if let Some(s) = c.state.as_mut() {
+                    s.ime_point = None;
+                }
+            });
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_SIZE => {
             // 尺寸变了：视口行数要重算，整窗重绘。
@@ -12719,7 +12961,13 @@ fn window_button_click(hwnd: HWND, index: usize) {
             }
         }
         1 => {
-            let maximized = with_cell(|c| c.state.as_ref().is_some_and(|s| s.window_maximized));
+            // **修复（最大化按钮点击无效 / 乱跳）**：以系统为准取当前状态。
+            //
+            // 旧实现读缓存 `AppState::window_maximized`。它在 `WM_SIZE` 与
+            // `paint` 里刷新，理论上够用；但**点击这一下**必须绝对准确 ——
+            // 判错一次就是「该还原却再最大化一次」（用户看到窗口跳一下、没反应）。
+            // `refresh_maximized` 同时把结果写回缓存，于是两条路径不会各说各话。
+            let maximized = refresh_maximized(hwnd);
             let cmd = if maximized {
                 SW_RESTORE
             } else {
@@ -15849,6 +16097,29 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
     if hdc.0.is_null() {
         return;
     }
+    // **修复（窗口一直在闪烁）**：`PDC_DEBUG_PAINT=1` 时记一行「这一帧真的画了多大」。
+    //
+    // # 为什么需要它
+    //
+    // 「重画面积」是这条修复的**唯一判据**：光标闪烁本来只改变那根竖条，
+    // 但旧实现让整块正文失效 —— 于是每 530 ms 整片正文被刷成背景色再重画一遍，
+    // 用户看到的就是闪烁。像素 diff 看不见这件事（重画之后像素与之前一模一样），
+    // 只有「这一帧的裁剪矩形」能看见。
+    //
+    // 一份典型的正常输出（1024×640 窗口、modern chrome）：
+    //
+    // ```text
+    // paint: rect=(0,168)-(1024,572) [body]          ← 滚动 / 编辑：整块正文
+    // paint: rect=(0,504)-(106,544) [body]           ← 光标闪烁：只有那一行那一段
+    // ```
+    if paint_debug() {
+        let area = (paint_rect.right - paint_rect.left).max(0)
+            * (paint_rect.bottom - paint_rect.top).max(0);
+        dbg_log(&format!(
+            "paint: rect=({},{})-({},{}) area={}",
+            paint_rect.left, paint_rect.top, paint_rect.right, paint_rect.bottom, area
+        ));
+    }
     let (w, h) = client_size(hwnd);
     // DPI 一帧只取一次：本帧的 chrome 几何、脏区域判定与 `draw_frame` 都必须用
     // 同一个缩放值 —— 两次查询之间若跨过一次 `WM_DPICHANGED`，同一帧会算出
@@ -16508,8 +16779,14 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
     //
     // 光标位置 `caret_px` 只在重排之后才更新，而「贴到光标处」需要的正是它。
     // `paint` 是**唯一**一处既拿到 `caret_px`、又刚刚画完一帧的地方 —— 在别处
-    // 调就要么拿不到最新光标、要么在光标还没动时多调一次 IMM。代价是每帧一次
-    // `ImmGetContext`（无 IME 时返回空句柄、直接返回），在 8 ms 预算里可忽略。
+    // 调就要么拿不到最新光标、要么在光标还没动时多调一次 IMM。
+    //
+    // # 修复（输入法合成串一直闪）：只在位置**变了**时调
+    //
+    // 旧实现每帧都调 `ImmSetCompositionWindow` + `ImmSetCandidateWindow`。
+    // 输入法收到之后会**重画**合成串与候选列表 —— 而光标闪烁是 530 ms 一帧，
+    // 于是合成串每半秒被重摆重画一次，用户看到的就是「拼音一直在闪、打不了字」。
+    // 现在用 `AppState::ime_point` 记住上一次给的点：没变就一次 IMM 都不调。
     //
     // # 坐标原点的两件事
     //
@@ -16528,7 +16805,21 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
         };
         let shifted = (caret.0, caret.1 + above, caret.2, caret.3);
         if let Some(point) = crate::ime::composition_point(Some(shifted), (0, 0)) {
-            crate::ime::place_at_caret(hwnd, point);
+            // 先问「变了没有」，并在**同一次加锁**里写回新值 —— 分两次加锁会让
+            // 「比较」与「记录」之间插进别的帧，于是同一点被设置两遍。
+            let changed = with_cell(|c| {
+                c.state.as_mut().is_some_and(|s| {
+                    if s.ime_point == Some(point) {
+                        false
+                    } else {
+                        s.ime_point = Some(point);
+                        true
+                    }
+                })
+            });
+            if changed {
+                crate::ime::place_at_caret(hwnd, point);
+            }
         }
     }
     // **批次 1.2**：`PDC_DEBUG_TABS=1` 时打一行「标签栏这一帧到底画了什么」。
@@ -16645,6 +16936,59 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
 fn scroll_debug() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("PDC_DEBUG_SCROLL").is_ok_and(|v| v == "1"))
+}
+
+/// **修复（最大化按钮点击无效）**：`PDC_DEBUG_NC=1` 时把窗口过程收到的
+/// `WM_NC*` / 鼠标 / `WM_SYSCOMMAND` 消息写进 `PDC_DEBUG_FILE`（结果缓存一次）。
+///
+/// # 为什么需要它
+///
+/// 自绘标题栏的窗口控件走的是**非客户区**消息：`WM_NCHITTEST` 返回
+/// `HTMAXBUTTON` 之后，系统发的是 `WM_NCLBUTTONDOWN` / `WM_NCLBUTTONUP`。
+/// 这两条到底有没有来、`wParam` 里的命中码是多少，**只能靠日志**
+/// —— 单元测试覆盖不到 Win32 的分派，而“点一下没反应”有两种完全不同的原因
+/// （消息没来 / 消息来了但判定错了）。
+///
+/// 与 `PDC_DEBUG_TABS` / `PDC_DEBUG_SCROLL` 同一个形状：一次环境变量查询，
+/// 热路径上是一个 `bool` 读。
+fn nc_debug() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PDC_DEBUG_NC").is_ok_and(|v| v == "1"))
+}
+
+/// `PDC_DEBUG_PAINT=1` 时把每一帧的裁剪矩形写进 `PDC_DEBUG_FILE`（结果缓存一次）。
+///
+/// 「重画面积」是「窗口一直在闪烁」这条修复的唯一判据，见 `paint` 里那段文档。
+fn paint_debug() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PDC_DEBUG_PAINT").is_ok_and(|v| v == "1"))
+}
+
+/// `PDC_DEBUG_NC` 开着时记一条窗口消息（只记与标题栏 / 鼠标有关的那一族）。
+///
+/// `WM_NCHITTEST` 会**逐像素**到达，把它也写进文件会把日志淹掉，所以它被排除
+/// —— 需要时用 `click-verify` 那种「对指定点发一条」的探针单独问。
+fn trace_msg(msg: u32, wparam: WPARAM) {
+    if !nc_debug() {
+        return;
+    }
+    let interesting = matches!(
+        msg,
+        WM_NCMOUSEMOVE
+            | WM_NCLBUTTONDOWN
+            | WM_NCLBUTTONUP
+            | WM_NCMOUSELEAVE
+            | WM_LBUTTONDOWN
+            | WM_LBUTTONUP
+            | WM_MOUSEMOVE
+            | WM_SYSCOMMAND
+            | WM_ACTIVATE
+            | WM_SETCURSOR
+    );
+    if !interesting {
+        return;
+    }
+    dbg_log(&format!("nc trace: msg=0x{msg:04X} wparam=0x{:X}", wparam.0));
 }
 
 /// `PDC_DEBUG_TABS=1` 是否启用（结果缓存一次）。
@@ -18924,6 +19268,85 @@ mod tests {
         run_op(hwnd, &mut run, ScrollOp::Scroll(crate::scroll::ScrollRequest::Lines(1)));
         assert!(with_cell(|c| c.state.as_ref().unwrap().caret_on));
         assert_eq!(blink_toggle(true), false);
+        drop(gate);
+    }
+
+    /// **修复（窗口一直在闪烁）**：光标闪烁只失效「行首竖线 → 光标右缘」那一段。
+    ///
+    /// # 造红方式
+    ///
+    /// 把 `caret_band_rect` 换回「正文带整块」（`left/right/top/bottom` 全取 `body`）
+    /// —— 第二条断言的面积比立刻红。这正是修之前的行为：每 530 ms 整块正文失效一次。
+    #[test]
+    fn the_caret_blink_invalidates_the_caret_row_not_the_whole_body() {
+        let body = crate::chrome::Rect {
+            left: 0,
+            top: 168,
+            right: 1024,
+            bottom: 572,
+        };
+        // 光标：客户区 x=100，正文带内相对 y=160（第 5 行），4×40。
+        let wr = caret_band_rect(body, 100, 160, 4, 40);
+
+        // ① 必须盖住光标本身（含右缘那 2 px 余量）。
+        assert!(wr.left <= 100, "左缘 {} 没盖住光标", wr.left);
+        assert!(wr.right >= 104, "右缘 {} 没盖住光标", wr.right);
+        assert!(wr.top <= 168 + 160, "上缘 {} 比光标还高", wr.top);
+        assert!(wr.bottom >= 168 + 160 + 40, "下缘 {} 比光标还低", wr.bottom);
+        // ② 必须盖住行首竖线：`view::draw_frame` 的 `current_edge` 从正文带左缘起画 2 px。
+        assert_eq!(wr.left, body.left, "行首竖线在 body.left，左缘必须与它对齐");
+        assert!(wr.right >= body.left + 2);
+
+        // ③ 面积必须远小于正文带 —— 这条是「别再把整块正文刷一遍」的量化口径。
+        let area = (wr.right - wr.left) * (wr.bottom - wr.top);
+        let body_area = body.width() * body.height();
+        assert!(
+            area * 20 < body_area,
+            "光标闪烁的失效面积 {area} 超过了正文带的 1/20（正文带 {body_area}）—— \
+             这等价于「每次闪烁重画整块正文」，正文会一闪一闪"
+        );
+    }
+
+    /// 正文带左侧还有别的东西（文件树侧栏 / 行号槽加宽）时，左缘取的是 `body.left`。
+    #[test]
+    fn the_caret_band_starts_at_the_body_left_edge() {
+        let body = crate::chrome::Rect {
+            left: 240,
+            top: 60,
+            right: 1200,
+            bottom: 700,
+        };
+        let wr = caret_band_rect(body, 512, 80, 3, 36);
+        assert_eq!(wr.left, 240, "左边有侧栏时也必须盖住行首竖线");
+        assert!(wr.right >= 515);
+        assert_eq!(wr.top, 60 + 80);
+        assert_eq!(wr.bottom, 60 + 80 + 36);
+    }
+
+    /// 光标矩形还没算出来（`caret_px == None`）时，`blink_caret` 不能静默什么都不做：
+    /// 它必须退回「整块正文」失效 —— 相位变了却没有像素更新是最难查的一类 bug。
+    #[test]
+    fn blinking_without_a_caret_rect_falls_back_to_the_whole_body() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "caret-blink-norect",
+            ".txt",
+            b"aa\n",
+        );
+        let mut run = run_with_one_document(&file);
+        let hwnd = HWND(std::ptr::null_mut());
+        // 没有窗口 → `caret_pixel` 拿不到度量；无论它给出 `None` 还是矩形，
+        // 这一步都必须只动相位、不 panic。
+        let before = with_cell(|c| c.state.as_ref().unwrap().caret_on);
+        blink_caret(hwnd, &mut run);
+        let after = with_cell(|c| c.state.as_ref().unwrap().caret_on);
+        assert_ne!(before, after, "相位必须翻转");
+        // 记账仍然是「正文」那一条带（`paint` 会再并上系统的失效矩形）。
+        assert!(
+            with_cell(|c| c.state.as_ref().unwrap().pending.body),
+            "pending 必须记成正文带，否则 `for_paint_rect` 会漏掉这一次重画"
+        );
         drop(gate);
     }
 

@@ -6,6 +6,116 @@
 
 ## [未发布]
 
+> ### 修复：最大化按钮点不动（Win11 贴靠布局把它变成了非客户区）
+>
+> **症状**：标题栏右上角那个「□」按下去**什么也不发生**；连点两下有时像「跳了一下」。
+> 最小化（`—`）与关闭（`×`）都正常，只有最大化这个不行。悬停高亮对它也不起作用。
+>
+> **根因**：`WM_NCHITTEST` 对它返回 `HTMAXBUTTON`（`0x9`）—— 这是 Win11 贴靠布局的
+> 前提（鼠标停在返回这个码的那一块上，系统才弹贴靠候选）。代价是**点击不再走客户区**：
+> 窗口过程收到的是 `WM_NCLBUTTONDOWN` / `WM_NCLBUTTONUP`，而当时**一条都没处理**，全部
+> 交给 `DefWindowProcW`；一个没有真 caption（`WS_POPUP`）的窗口里，默认过程对
+> `HTMAXBUTTON` 什么都不做。于是 `WM_LBUTTONDOWN` 永远不到来、`window_button_click`
+> 永远不执行。真窗口消息追踪（`PDC_DEBUG_NC=1`）实测到的序列：
+>
+> ```text
+> msg=0x00A0 wparam=0x9    WM_NCMOUSEMOVE   ← 悬停进按钮
+> msg=0x00A1 wparam=0x9    WM_NCLBUTTONDOWN ← 按下（旧代码：没人接）
+> msg=0x0202 wparam=0x0    WM_LBUTTONUP     ← 松开回到**客户区**（没有 WM_NCLBUTTONUP）
+> msg=0x02A2 wparam=0x0    WM_NCMOUSELEAVE
+> ```
+>
+> **修法**（`crates/shell/src/app.rs`）：
+> - 补 `WM_NCLBUTTONDOWN` / `WM_NCLBUTTONUP` / `WM_NCMOUSEMOVE` / `WM_NCMOUSELEAVE`
+>   四条分支：按下记标记 + `SetCapture`，松开执行**同一个** `window_button_click`；
+> - **松开真的落在客户区**（上面那行 `0x0202`）时也在 `WM_LBUTTONUP` 入口收掉标记
+>   —— 否则按下与松开分在两条消息里，仍然「点了没反应」；
+> - NC 区的悬停也接上（`note_chrome_hover` + `TME_LEAVE|TME_NONCLIENT`），
+>   于是按钮的 hover 高亮恢复；
+> - `window_button_click` 改成用 `refresh_maximized(hwnd)`（调 `IsZoomed`）而不是
+>   读缓存 —— 判错一次就是「该还原却再最大化一次」，用户看到的是窗口跳一下。
+>
+> **验证**：真窗口（200% DPI，`SendMessage` 精确投递 + 真实鼠标事件两种都测）：
+>
+> ```text
+> WM_NCHITTEST：最小化=1(HTCLIENT)  最大化=9(HTMAXBUTTON)  关闭=1  标题行空白=2(HTCAPTION)
+> 真实鼠标第 1 次点 (966,70)：zoom False → True    窗口 3864x2184
+> 真实鼠标第 2 次点 (3714,18)：zoom True  → False   窗口 1024x640
+> 只按下不松开：不变；松开：变 —— 按下态确实在起作用
+> ```
+
+> ### 修复：窗口一直在闪烁、字打不进去（光标闪烁每 530 ms 重画整块正文）
+>
+> **症状**：窗口静止不动也一直**闪**；输入法里敲拼音时更明显（拼音一闪一闪、
+> 有时整段消失），中文基本打不进去。英文照常。
+>
+> **根因**：`blink_caret`（E12 光标闪烁，`caret_blink_ms` 缺省 530 ms）调的是
+> `invalidate(hwnd, DirtyRegion::body_only())` —— **整块正文**失效。于是每半秒
+> `paint` 先 `FillRect` 把整片正文刷成背景色、再逐行重画文字。两个后果：
+>
+> 1. **正文整块闪一次**。1024×640 窗口里那是 63% 的面积；最大化到 4K 时单帧
+>    十几毫秒，闪得更明显。
+> 2. **输入法的合成串被擦掉**。本程序**不处理** `WM_IME_COMPOSITION`（见
+>    `crates/shell/src/ime.rs` 的模块文档：只做候选框定位、上屏靠 `WM_CHAR`），
+>    所以拼音是**输入法自己画在客户区里**的 —— 应用每半秒把那一块重画一次，
+>    拼音就被擦掉一次。而且 `paint` 原来**每帧**都调 `ImmSetCompositionWindow`，
+>    输入法于是每半秒被要求重摆一次重画一次：擦 → 摆 → 画，肉眼就是「一直在闪」。
+>
+> **修法**：
+> - `blink_caret` 只失效**光标自己那一小块**（新纯函数 `caret_band_rect`：
+>   从行首竖线到光标右缘、只那一行）—— 光标闪烁本来只改变「那根竖条和行首竖线
+>   在不在」；
+> - `paint` 里的 IME 贴位换成一个 `AppState::ime_point` 缓存，**位置真的变了**才调
+>   `ImmSet*`（原来每帧一次）。
+>
+> **验证**：新增单测 `the_caret_blink_invalidates_the_caret_row_not_the_whole_body`
+> （断言失效面积 ≤ 正文带 1/20；把实现换回整块正文立刻红）、
+> `the_caret_band_starts_at_the_body_left_edge`、
+> `blinking_without_a_caret_rect_falls_back_to_the_whole_body`。
+> 真窗口取证据（新增 `PDC_DEBUG_PAINT=1`，把每一帧的裁剪矩形写进 `PDC_DEBUG_FILE`），
+> 1024×640、静止 3 秒：
+>
+> ```text
+> 修前（等价于整块正文）：area=413696     ← 每 530 ms 一次
+> 修后：            paint: rect=(0,296)-(214,336) area=8560     ×5 次（正好是闪烁节拍）
+> ```
+>
+> 失效面积 **413 696 → 8 560 px（48× 更小）**，且只碰光标那一行 —— 正文与输入法
+> 合成串都不会再被整片刷掉。
+>
+> **如实的边界**：合成串仍然由**输入法**绘制（本程序不做自绘合成串），所以它跟着
+> 光标移动时会由输入法自己重画一次；这条修复消除的是「应用每半秒主动擦一遍」。
+
+> ### 修复：「未知发布者」—— 现在有签名了
+>
+> **症状**：双击 `editor.exe` 弹「打开文件 - 安全警告／发布者：未知发布者」。
+>
+> **根因**：exe **没有 Authenticode 签名**。那个对话框里「发布者」一行取自签名；
+> 它由附件管理器在 `ShellExecute` **之前**弹出，程序自己抢不到前面 —— 所以只能在
+> exe 上补签名，`motw.rs` 那条「启动时删掉自己的 `Zone.Identifier`」管不了它。
+>
+> **修法**：新增 [`sign.ps1`](sign.ps1)：
+> 1. 生成一张**自签名代码签名证书**（3072 位 RSA / SHA-256 / 5 年 / EKU=Code Signing），
+>    私钥存 `%LOCALAPPDATA%\ProjectDocs\codesign\codesign.pfx`（进不了仓库）；
+> 2. 装进 `CurrentUser` 的 `My`、`TrustedPublisher`（发布者信任）、`Root`（链根）——
+>    装 `Root` 时 Windows 会强制弹一次「安全警告」，脚本用 `certutil` + 自动确认
+>    （`Install-UserRoot`）把它变成非交互；幂等，跑第二遍 0 次确认；
+> 3. 用 `Set-AuthenticodeSignature` 签 exe，再复核状态。
+>
+> **验证**：
+>
+> ```text
+> 签前：NotSigned
+> 签后：Valid
+> 发布者：ProjectDocs Editor (self-signed)
+> TrustedPublisher：在 ✓    Root：在 ✓
+> 签名后 editor.exe --version 正常（签名不影响执行）
+> ```
+>
+> **如实的边界**：自签名证书只对**装过它**的机器生效（`certs/ProjectDocs-CodeSigning.cer`
+> 随仓库给别的机器用）；要让任何人的机器都默认信任，只能买 OV/EV 证书 —— 这条写在
+> README「发行与签名」与 `sign.ps1` 的输出里，不假装自签名能解决。
+>
 > ### 修复：Markdown 预览的每一行字比自己的行框低了一个 `tmAscent`
 >
 > **症状**：预览里正文 / 表格 / 引用行的字都往下沉一截；代码块的灰底框**包不住**
