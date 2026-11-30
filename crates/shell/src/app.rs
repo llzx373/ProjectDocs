@@ -9796,6 +9796,8 @@ unsafe extern "system" fn wnd_proc(
             // 「有焦点的上下文」上收键。放在这里而不是 `WM_SETFOCUS`：TSF 的
             // 上下文是**文档级**的，窗口被别的窗口盖住时它也不该继续收键。
             crate::tsf::on_focus((wparam.0 & 0xFFFF) != 0);
+            // 输入法「开 / 关」与「中 / 英」的真实状态（诊断日志里最有用的两行之一）。
+            crate::ime::status_report(hwnd.0 as isize);
             if (wparam.0 & 0xFFFF) == 0 {
                 close_menu(hwnd);
                 clear_chrome_hover(hwnd);

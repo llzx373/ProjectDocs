@@ -380,6 +380,10 @@ mod diag {
         };
         // `WM_IME_REQUEST` 的 `wParam` 是 `IMR_*`：不打出来的话日志里只有
         // 「`WM_IME_REQUEST wparam=0x6`」，读的人还得去查表才知道那是「问光标位置」。
+        //
+        // `WM_IME_NOTIFY` 的 `wParam` 是 `IMN_*`，同样值得打出来 —— 它比消息名更有信息：
+        // `IMN_OPENCANDIDATE`(5) / `IMN_CHANGECANDIDATE`(3) 说明输入法的候选窗**真的开了**，
+        // 那与「输入法根本没反应」是两种完全不同的故障（前者只是字没送到窗口）。
         let extra = match (msg, wparam as u32) {
             (0x0288, 0x0001) => " (IMR_COMPOSITIONWINDOW)",
             (0x0288, 0x0002) => " (IMR_CANDIDATEWINDOW)",
@@ -388,6 +392,20 @@ mod diag {
             (0x0288, 0x0005) => " (IMR_CONFIRMRECONVERTSTRING)",
             (0x0288, 0x0006) => " (IMR_QUERYCHARPOSITION)",
             (0x0288, 0x0007) => " (IMR_DOCUMENTFEED)",
+            (0x0282, 0x0001) => " (IMN_CLOSESTATUSWINDOW)",
+            (0x0282, 0x0002) => " (IMN_OPENSTATUSWINDOW)",
+            (0x0282, 0x0003) => " (IMN_CHANGECANDIDATE)",
+            (0x0282, 0x0004) => " (IMN_CLOSECANDIDATE)",
+            (0x0282, 0x0005) => " (IMN_OPENCANDIDATE)",
+            (0x0282, 0x0006) => " (IMN_SETCONVERSIONMODE)",
+            (0x0282, 0x0007) => " (IMN_SETSENTENCEMODE)",
+            (0x0282, 0x0008) => " (IMN_SETOPENSTATUS)",
+            (0x0282, 0x0009) => " (IMN_SETCANDIDATEPOS)",
+            (0x0282, 0x000A) => " (IMN_SETCOMPOSITIONFONT)",
+            (0x0282, 0x000B) => " (IMN_SETCOMPOSITIONWINDOW)",
+            (0x0282, 0x000C) => " (IMN_SETSTATUSWINDOWPOS)",
+            (0x0282, 0x000D) => " (IMN_GUIDELINE)",
+            (0x0282, 0x000E) => " (IMN_PRIVATE)",
             _ => "",
         };
         line(
@@ -547,6 +565,44 @@ mod win32 {
     /// | `imm_ctx` / `imm_open` | 本窗口有没有 IMM 上下文、输入法是否处于打开状态（CUAS 桥的前提）|
     /// | `msctf` / `tsf-oime*` | 输入法的 TSF DLL **有没有被加载进本进程**（最硬的一条：没加载 = 系统根本没让它接管）|
     /// | `active_profile` | TSF 自己认为的活动 TIP（CLSID + GUID + 人类可读描述）|
+    /// **输入法「开 / 关」与「转换模式」的当前状态**（`PDC_IME_LOG` 里的一行）。
+    ///
+    /// # 为什么值得单独记一行
+    ///
+    /// 「打不进字」最常见的两种状态差异就是这两项：
+    /// `open=false`（输入法**关着**，按键会当英文直接过）与
+    /// `conversion=0x0`（`IME_CMODE_ALPHANUMERIC`，中文输入法在**英文**模式）。
+    /// 两者都不是程序的错，但排查时必须先排掉 —— 没有这一行，日志里看不出区别。
+    ///
+    /// 它在每次窗口拿到焦点时记一次（`WM_ACTIVATE`），与 TSF 的 compartment 那份
+    /// 互为印证：TSF 侧是我们写进上下文的，这一份是 IMM32 侧的真实状态。
+    pub fn status_report(hwnd: isize) {
+        if !super::log_enabled() {
+            return;
+        }
+        use windows::Win32::UI::Input::Ime::{ImmGetContext, ImmGetConversionStatus, ImmGetOpenStatus, ImmReleaseContext};
+        let hwnd = HWND(hwnd as *mut core::ffi::c_void);
+        // SAFETY: hwnd 由调用方保证是本线程的窗口；三个查询都是只读，句柄用完即还。
+        unsafe {
+            let himc = ImmGetContext(hwnd);
+            if himc.0.is_null() {
+                super::log_line("imm-status", "ctx_null=true");
+                return;
+            }
+            let open = ImmGetOpenStatus(himc).as_bool();
+            let (mut conv, mut sent) = (Default::default(), Default::default());
+            let ok = ImmGetConversionStatus(himc, Some(&mut conv), Some(&mut sent)).as_bool();
+            let _ = ImmReleaseContext(hwnd, himc);
+            super::log_line(
+                "imm-status",
+                &format!(
+                    "open={open} conversion=0x{:x} sentence=0x{:x} ok={ok}",
+                    conv.0, sent.0
+                ),
+            );
+        }
+    }
+
     pub fn startup_report(hwnd: isize) {
         if !super::log_enabled() {
             return;
@@ -696,7 +752,7 @@ mod win32 {
 }
 
 #[cfg(windows)]
-pub use win32::{finish_report, place_at_caret, read_composition, startup_report};
+pub use win32::{finish_report, place_at_caret, read_composition, startup_report, status_report};
 
 
 static DEDUPE: std::sync::Mutex<CharDeduper> = std::sync::Mutex::new(CharDeduper::new());
@@ -723,6 +779,10 @@ pub fn accept_char(unit: u16) -> bool {
 /// 非 Windows 构建：没有 IMM，什么也不做（架构预留跨平台，见 SPEC §2.1）。
 #[cfg(not(windows))]
 pub fn place_at_caret(_hwnd: isize, _composition: (i32, i32)) {}
+
+/// 非 Windows 构建：没有 IMM32 状态可报。
+#[cfg(not(windows))]
+pub fn status_report(_hwnd: isize) {}
 
 /// 非 Windows 构建：没有 IMM32 合成串可读。
 #[cfg(not(windows))]

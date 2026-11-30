@@ -980,7 +980,13 @@ mod win32 {
             return;
         };
         // `IME_CMODE_NATIVE` = 0x1：中文（本地）输入模式。
+        // `IME_CMODE_FULLSHAPE` = 0x8：全角。
         // `IME_CMODE_ALPHANUMERIC` = 0x0：英文。
+        //
+        // 初值取 `NATIVE`（0x1）：实测本机系统自己报出来的中文状态就是
+        // `conversion=0x1`（见日志里的 `imm-status` 行），所以这是**照抄系统的值**，
+        // 而不是「猜一个更全的位」。试过 0x9（`NATIVE|FULLSHAPE`）：豆包一样不做
+        // 合成，微软拼音一样正常 —— 那一版没有必要留着。
         for (name, guid, default) in [
             ("openclose", &GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, 1i32),
             ("conversion", &GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION, 1i32),
