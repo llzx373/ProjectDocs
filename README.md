@@ -62,7 +62,9 @@
   这是任何输入法摆合成串的前提；② 本窗口是**真 TSF 应用**（实现了
   `ITextStoreACP`），纯 TSF 输入法把合成串写进存储、上屏时走 `Editor::insert`
   （`Ctrl+Z` 一次撤销），合成串画在光标处并带下划线。`PDC_IME=imm` 可退回纯 CUAS
-  老路（那条路同样处理 `WM_IME_COMPOSITION` 的合成串与上屏结果，见 `crates/shell/src/tsf.rs` 与 `crates/shell/src/ime.rs` 模块文档）；
+  老路（那条路同样处理 `WM_IME_COMPOSITION` 的合成串与上屏结果，见 `crates/shell/src/tsf.rs` 与 `crates/shell/src/ime.rs` 模块文档）。
+  某个输入法「吃了键却不出字」时按 [research/ime/TSF-DIAGNOSIS.md](research/ime/TSF-DIAGNOSIS.md)
+  里的步骤取证（含一个照 MSDN 示例写的最小 TSF 宿主探针 `tsf_min`，用来做对照）；
 - **崩溃备份**（NFR-2.1）：带未保存改动退出时写到 `%LOCALAPPDATA%\ProjectDocs\backup\`，
   下次打开同名文件时提示恢复；
 - **运行时崩溃捕捉**：Rust panic / 访问违例 / 栈溢出 / 疑似卡死都会在

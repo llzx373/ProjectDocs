@@ -15,7 +15,9 @@
 param(
     [int]$Seconds = 20,
     [string]$Probe = '',
-    [string]$Out = ''
+    [string]$Out = '',
+    # 发键前按几次 `Win+Space`（切输入法）。0 = 不动当前输入法。
+    [int]$Switches = 0
 )
 
 $ErrorActionPreference = 'Stop'
@@ -43,6 +45,11 @@ public static class ProbeWin {
     public static void Tap(ushort vk) {
         IN d = new IN(); d.type = 1; d.ki.wVk = vk; SendInput(1, new IN[]{d}, Marshal.SizeOf(typeof(IN)));
         IN u = new IN(); u.type = 1; u.ki.wVk = vk; u.ki.dwFlags = 2; SendInput(1, new IN[]{u}, Marshal.SizeOf(typeof(IN)));
+    }
+    public static void Chord(ushort mod, ushort key) {
+        IN a = new IN(); a.type = 1; a.ki.wVk = mod; SendInput(1, new IN[]{a}, Marshal.SizeOf(typeof(IN)));
+        Tap(key);
+        IN b = new IN(); b.type = 1; b.ki.wVk = mod; b.ki.dwFlags = 2; SendInput(1, new IN[]{b}, Marshal.SizeOf(typeof(IN)));
     }
     public static void Nudge() { mouse_event(0x0001, 0, 0, 0, IntPtr.Zero); }
     public static IntPtr Find(string part) {
@@ -86,6 +93,14 @@ Start-Sleep -Milliseconds 800
 if ([ProbeWin]::GetForegroundWindow() -ne $hwnd) {
     if (-not $proc.HasExited) { $proc.Kill() }
     throw "探针窗口没拿到前台焦点，为安全起见不发按键"
+}
+
+if ($Switches -gt 0) {
+    Add-Type -AssemblyName System.Windows.Forms
+    for ($n = 0; $n -lt $Switches; $n++) {
+        [ProbeWin]::Chord(0x5B, 0x20)
+        Start-Sleep -Milliseconds 500
+    }
 }
 
 foreach ($c in 'N', 'I', 'H', 'A', 'O') {

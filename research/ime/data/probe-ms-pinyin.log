@@ -1,0 +1,392 @@
+tsf-min: 窗口 hwnd=0x19b152a
+tsf-min: AdviseSink
+tsf-min: TSF 会话就绪
+tsf-min: GetStatus
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetTextExt
+tsf-min: RequestSupportedAttrs
+tsf-min: GetStatus
+tsf-min: GetStatus
+tsf-min: GetStatus
+tsf-min: GetStatus
+tsf-min: GetStatus
+tsf-min: RequestSupportedAttrs
+tsf-min: RequestSupportedAttrs
+tsf-min: GetStatus
+tsf-min: GetStatus
+tsf-min: RequestSupportedAttrs
+tsf-min: RequestSupportedAttrs
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetTextExt
+tsf-min: GetStatus
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetTextExt
+tsf-min: GetStatus
+tsf-min: RequestSupportedAttrs
+tsf-min: GetStatus
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetTextExt
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetTextExt
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetTextExt
+tsf-min: RequestSupportedAttrs
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetTextExt
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetTextExt
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetTextExt
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetTextExt
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetStatus
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetTextExt
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetStatus
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetTextExt
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: RequestSupportedAttrs
+tsf-min: GetStatus
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: RequestSupportedAttrs
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetSelection idx=4294967295
+tsf-min: OnStartComposition
+tsf-min: SetText [0,0) cch=1 "n"
+tsf-min: GetText [0,-1) req=128
+tsf-min: OnUpdateComposition
+tsf-min: SetSelection
+tsf-min: GetTextExt
+tsf-min: GetTextExt
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: SetText [0,1) cch=2 "ni"
+tsf-min: GetText [0,-1) req=128
+tsf-min: OnUpdateComposition
+tsf-min: SetSelection
+tsf-min: GetTextExt
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: SetText [0,2) cch=4 "ni'h"
+tsf-min: GetText [0,-1) req=128
+tsf-min: OnUpdateComposition
+tsf-min: SetSelection
+tsf-min: GetTextExt
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: SetText [0,4) cch=5 "ni'ha"
+tsf-min: GetText [0,-1) req=128
+tsf-min: OnUpdateComposition
+tsf-min: SetSelection
+tsf-min: GetTextExt
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: SetText [0,5) cch=6 "ni'hao"
+tsf-min: GetText [0,-1) req=128
+tsf-min: OnUpdateComposition
+tsf-min: SetSelection
+tsf-min: GetTextExt
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: SetText [0,6) cch=2 "你好"
+tsf-min: GetText [0,-1) req=128
+tsf-min: OnUpdateComposition
+tsf-min: SetSelection
+tsf-min: OnEndComposition -> "你好"
+tsf-min: GetTextExt
+tsf-min: GetTextExt
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetTextExt
+tsf-min: RequestSupportedAttrs
+tsf-min: GetStatus
+tsf-min: GetStatus
+tsf-min: GetStatus
+tsf-min: RequestSupportedAttrs
+tsf-min: RequestSupportedAttrs
+tsf-min: GetStatus
+tsf-min: GetStatus
+tsf-min: RequestSupportedAttrs
+tsf-min: RequestSupportedAttrs
+tsf-min: GetStatus
+tsf-min: RequestSupportedAttrs
+tsf-min: GetStatus
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetTextExt
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: RequestSupportedAttrs
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetSelection idx=4294967295
+tsf-min: OnStartComposition
+tsf-min: GetTextExt
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetTextExt
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: OnEndComposition -> "\u{1b}"
+tsf-min: RequestSupportedAttrs
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetSelection idx=4294967295
+tsf-min: OnStartComposition
+tsf-min: GetTextExt
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetTextExt
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: OnEndComposition -> ""
+tsf-min: RequestSupportedAttrs
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetSelection idx=4294967295
+tsf-min: OnStartComposition
+tsf-min: SetText [0,0) cch=1 "n"
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: OnUpdateComposition
+tsf-min: SetSelection
+tsf-min: GetTextExt
+tsf-min: GetTextExt
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: SetText [0,1) cch=2 "ni"
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: OnUpdateComposition
+tsf-min: SetSelection
+tsf-min: GetTextExt
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: SetText [0,2) cch=4 "ni'h"
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: OnUpdateComposition
+tsf-min: SetSelection
+tsf-min: GetTextExt
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: SetText [0,4) cch=5 "ni'ha"
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: OnUpdateComposition
+tsf-min: SetSelection
+tsf-min: GetTextExt
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: SetText [0,5) cch=6 "ni'hao"
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: OnUpdateComposition
+tsf-min: SetSelection
+tsf-min: GetTextExt
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: SetText [0,6) cch=5 "nihao"
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: OnUpdateComposition
+tsf-min: SetSelection
+tsf-min: OnEndComposition -> "nihao"
+tsf-min: GetTextExt
+tsf-min: GetTextExt
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetTextExt
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: RequestSupportedAttrs
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetSelection idx=4294967295
+tsf-min: OnStartComposition
+tsf-min: SetText [0,0) cch=1 "n"
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: OnUpdateComposition
+tsf-min: SetSelection
+tsf-min: GetTextExt
+tsf-min: GetTextExt
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: SetText [0,1) cch=2 "ni"
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: OnUpdateComposition
+tsf-min: SetSelection
+tsf-min: GetTextExt
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: SetText [0,2) cch=4 "ni'h"
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: OnUpdateComposition
+tsf-min: SetSelection
+tsf-min: GetTextExt
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: SetText [0,4) cch=5 "ni'ha"
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: OnUpdateComposition
+tsf-min: SetSelection
+tsf-min: GetTextExt
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: SetText [0,5) cch=6 "ni'hao"
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: OnUpdateComposition
+tsf-min: SetSelection
+tsf-min: GetTextExt
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: SetText [0,6) cch=2 "你好"
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: OnUpdateComposition
+tsf-min: SetSelection
+tsf-min: OnEndComposition -> "你好"
+tsf-min: GetTextExt
+tsf-min: GetTextExt
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetTextExt
+tsf-min: 写出 F:\srcs\ProjectDocs\.pdc-tmp\ime\tsf-min-probe.txt（committed=Some("你好")）

@@ -1,0 +1,295 @@
+tsf-min: 窗口 hwnd=0xa731618
+tsf-min: AdviseSink
+tsf-min: GetStatus
+tsf-min: RequestSupportedAttrs
+tsf-min: GetStatus
+tsf-min: TSF 会话就绪
+tsf-min: GetStatus
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetTextExt
+tsf-min: RequestSupportedAttrs
+tsf-min: GetStatus
+tsf-min: GetStatus
+tsf-min: GetStatus
+tsf-min: GetStatus
+tsf-min: GetStatus
+tsf-min: RequestSupportedAttrs
+tsf-min: RequestSupportedAttrs
+tsf-min: GetStatus
+tsf-min: GetStatus
+tsf-min: RequestSupportedAttrs
+tsf-min: RequestSupportedAttrs
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetTextExt
+tsf-min: GetStatus
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetTextExt
+tsf-min: GetStatus
+tsf-min: RequestSupportedAttrs
+tsf-min: GetStatus
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetTextExt
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetTextExt
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: RequestSupportedAttrs
+tsf-min: GetStatus
+tsf-min: GetStatus
+tsf-min: GetStatus
+tsf-min: RequestSupportedAttrs
+tsf-min: GetStatus
+tsf-min: GetStatus
+tsf-min: RequestSupportedAttrs
+tsf-min: RequestSupportedAttrs
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetTextExt
+tsf-min: GetStatus
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetTextExt
+tsf-min: GetStatus
+tsf-min: RequestSupportedAttrs
+tsf-min: GetStatus
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetTextExt
+tsf-min: RequestSupportedAttrs
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetTextExt
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetTextExt
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetTextExt
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetTextExt
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetTextExt
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetTextExt
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetTextExt
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetTextExt
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetStatus
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetTextExt
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetStatus
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetTextExt
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: RequestSupportedAttrs
+tsf-min: GetStatus
+tsf-min: RequestSupportedAttrs
+tsf-min: GetStatus
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: GetStatus
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetTextExt
+tsf-min: RequestSupportedAttrs
+tsf-min: GetStatus
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetTextExt
+tsf-min: GetStatus
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetTextExt
+tsf-min: GetStatus
+tsf-min: RequestLock 0x6
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetTextExt
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetTextExt
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetTextExt
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetTextExt
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetTextExt
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetTextExt
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetTextExt
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetTextExt
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetTextExt
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetTextExt
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetTextExt
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetTextExt
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetTextExt
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetTextExt
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetTextExt
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetTextExt
+tsf-min: RequestLock 0x3
+tsf-min: GetSelection idx=4294967295
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: GetText [0,-1) req=128
+tsf-min: 写出 F:\srcs\ProjectDocs\.pdc-tmp\ime\tsf-min-probe.txt（committed=None）
