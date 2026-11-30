@@ -65,6 +65,11 @@ tsf-store  RequestLock 0x3     ← 读锁，session=S_OK（×2）
 | 上下文被 push 两次（栈里出现两份） | 去掉 `init` 里那次 push | 已修 |
 | IMM32/CUAS 回退路径缺合成串处理 | 补 `WM_IME_STARTCOMPOSITION`/`COMPOSITION`/`ENDCOMPOSITION` + 上屏去重 | 已补；微软拼音在 `PDC_IME=imm` 下实测出「你好」（无重复） |
 | **宿主写法有问题** | 最小宿主探针（§2） | **排除** —— 最小宿主同样拿不到豆包的字 |
+| 没有 UI 元素管理器（现代输入法的候选界面靠它） | 改用 `ITfThreadMgr2::ActivateEx` 并记录 `ITfUIElementMgr` | **排除** —— 实测 `ActivateEx=true`、`UIElementMgr: 可用`，豆包仍零输出 |
+| 本会话屏蔽命名管道，输入法连不上自己的 `ImeService` | 在子进程里真建管道服务端/客户端 | **排除** —— 管道可用 |
+| 豆包的 `ImeService` 崩了 | 读 `%APPDATA%\DoubaoIME\log\crash_server.log` | 11-21 崩过一次（`0xE06D7363`），但**今天仍在写日志**，服务是活的 |
+| 进程完整性级别太低（UIPI 拦住输入法） | `whoami /groups` 看 Mandatory Label | **排除** —— `Medium`，与普通用户进程相同 |
+| 输入法按**进程名**决定兼容模式（未知 exe 走坏的那条） | 把编辑器复制成 `notepad.exe` / `chrome.exe` / `WeChat.exe` 再跑 | **排除** —— 三个名字都是零输出 |
 
 ## 5. 现在能确定的结论
 
