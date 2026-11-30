@@ -71,6 +71,57 @@ pub fn composition_point(caret: Option<(i32, i32, i32, i32)>, text_origin: (i32,
     ))
 }
 
+/// 输入法问「光标在屏幕上哪儿」时的答案（`IMR_QUERYCHARPOSITION`）。
+///
+/// # 为什么这条消息是「豆包打不进字」的真正原因
+///
+/// `WM_IME_REQUEST`（**0x0288**）是**输入法发问、窗口回答**的消息，`wParam` 是
+/// `IMR_*`。合成串摆在哪里，靠的是这个提问的答案 —— `wParam = 6`
+/// （`IMR_QUERYCHARPOSITION`）时窗口必须把 `IMECHARPOSITION` 填好并返回 `TRUE`；
+/// 返回 `FALSE`（`DefWindowProc` 的默认行为）等于告诉输入法「我不知道光标在哪」。
+///
+/// 本程序原来就是那个「不知道」：日志里那一串被误读成
+/// `WM_IME_STARTCOMPOSITION wparam=0x6` 的行，其实是豆包在连问
+/// `IMR_QUERYCHARPOSITION`，而每一问都被 `DefWindowProc` 回了 0。它拿不到位置，
+/// 就把合成收起来不干了 —— 用户看到的就是「拼音打不进去」。
+///
+/// # 字段（`IMECHARPOSITION`）
+///
+/// | 字段 | 这里给什么 |
+/// |---|---|
+/// | `dwSize` | 结构体大小（输入法用它校验版本，必须填） |
+/// | `dwCharPos` | 光标在文档里的字符偏移 —— 我们不提供（填 0），只被「重转换」用 |
+/// | `pt` | **屏幕**坐标：光标左上角（`ClientToScreen` 之后，由调用方加） |
+/// | `cLineHeight` | 一行的高度（光标矩形的高度就是行高） |
+/// | `rcDocument` | 文档窗口的**客户区**矩形（屏幕坐标） |
+///
+/// 返回的是**客户区**坐标的那一半；屏幕转换留给调用方（`ClientToScreen` 要窗口
+/// 句柄，而这里保持纯算术、可单测）。
+pub fn char_position(caret: (i32, i32, i32, i32)) -> CharPosition {
+    let (x, y, _w, h) = caret;
+    CharPosition {
+        x,
+        y,
+        line_height: h.max(1),
+        char_pos: 0,
+    }
+}
+
+/// [`char_position`] 的答案（客户区坐标）。
+///
+/// 定义在 `char_position` **之后**（先看「怎么算」，再看「算出什么」），
+/// 与 `composition_point` / `candidate_point` 同一节。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CharPosition {
+    /// 光标左上角的 x（客户区）。
+    pub x: i32,
+    /// 光标左上角的 y（客户区）。
+    pub y: i32,
+    /// 行高（`cLineHeight`）。
+    pub line_height: i32,
+    /// 光标在文档里的字符偏移（`dwCharPos`）。
+    pub char_pos: u32,
+}
 /// 算出**候选列表**的点（**屏幕坐标**）。
 ///
 /// # 为什么它不是 `composition_point` 的直接复用
@@ -134,8 +185,15 @@ pub fn interesting_message(msg: u32) -> bool {
         | 0x0007 | 0x0008
         // WM_ACTIVATE
         | 0x0006
-        // WM_IME_*（0x0281 ..= 0x028D）与 WM_IME_CHAR(0x0286)/WM_IME_REQUEST(0x0288)
+        // WM_IME_*：0x0281..=0x0286 那一段（SETCONTEXT / NOTIFY / CONTROL /
+        // COMPOSITIONFULL / SELECT / CHAR）、WM_IME_REQUEST(0x0288)、
+        // WM_IME_KEYDOWN/UP(0x0290/0x0291)，以及**不在这两段里**的
+        // WM_IME_STARTCOMPOSITION / ENDCOMPOSITION / COMPOSITION(0x010D..=0x010F)。
+        // 头一行那个 `..=0x0106` 的区间**不含**它们 —— 少了这一条，
+        // 「合成串开始/结束」这两个关键事件在日志里根本不会出现。
+        | 0x010D..=0x010F
         | 0x0281..=0x028D
+        | 0x0290..=0x0291
         // WM_INPUTLANGCHANGE / WM_INPUTLANGCHANGEREQUEST
         | 0x0051 | 0x0050
     )
@@ -187,11 +245,26 @@ mod diag {
 
     /// 一条窗口消息。
     pub fn message(msg: u32, wparam: usize, lparam: isize) {
-        // 消息号带名字（读日志的人不必背 0x281 = `WM_IME_STARTCOMPOSITION`）。
+        // 消息号带名字（读日志的人不必背 `0x281` = `WM_IME_SETCONTEXT`）。
+        //
+        // # 这张表的第一版是错的，而那条错误把诊断带偏了一整天
+        //
+        // 第一版按「`WM_IME_*` 从 0x0281 起连续排」推出来的，于是把
+        // `0x0288` 写成 `WM_IME_STARTCOMPOSITION`。真实的表里
+        // **`WM_IME_STARTCOMPOSITION` 是 0x010D**（紧挨着 `WM_IME_COMPOSITION`
+        // 那两个），`0x0288` 是 **`WM_IME_REQUEST`** —— 一个**由输入法发问、
+        // 由窗口回答**的消息。于是那天所有「豆包只发了 STARTCOMPOSITION 就没了」
+        // 的结论都建立在错误的名字上：它其实一直在问 `IMR_QUERYCHARPOSITION`
+        // （`wparam = 6`），而我们用 `DefWindowProc` 回了 0 —— 输入法拿不到
+        // 光标位置，就不再往下走了。
+        //
+        // 教训写在这里：**消息号要照 winuser.h 抄，不要按「看起来连续」推**。
+        // 值见 `windows` crate 的 `Win32::UI::Input::Ime`（`WM_IME_*` 常量）。
         let name = match msg {
             0x0100 => "WM_KEYDOWN",
             0x0101 => "WM_KEYUP",
             0x0102 => "WM_CHAR",
+            0x0103 => "WM_CHAR(dead?)",
             0x0104 => "WM_SYSKEYDOWN",
             0x0105 => "WM_SYSKEYUP",
             0x0106 => "WM_SYSCHAR",
@@ -200,21 +273,36 @@ mod diag {
             0x0008 => "WM_KILLFOCUS",
             0x0050 => "WM_INPUTLANGCHANGEREQUEST",
             0x0051 => "WM_INPUTLANGCHANGE",
+            0x010D => "WM_IME_STARTCOMPOSITION",
+            0x010E => "WM_IME_ENDCOMPOSITION",
+            0x010F => "WM_IME_COMPOSITION",
             0x0281 => "WM_IME_SETCONTEXT",
             0x0282 => "WM_IME_NOTIFY",
             0x0283 => "WM_IME_CONTROL",
             0x0284 => "WM_IME_COMPOSITIONFULL",
             0x0285 => "WM_IME_SELECT",
             0x0286 => "WM_IME_CHAR",
-            0x0287 => "WM_IME_REQUEST",
-            0x0288 => "WM_IME_STARTCOMPOSITION",
-            0x0289 => "WM_IME_ENDCOMPOSITION",
-            0x028A => "WM_IME_COMPOSITION",
-            0x028B => "WM_IME_KEYDOWN",
-            0x028C => "WM_IME_KEYUP",
+            0x0288 => "WM_IME_REQUEST",
+            0x0290 => "WM_IME_KEYDOWN",
+            0x0291 => "WM_IME_KEYUP",
             _ => "?",
         };
-        line(name, &format!("msg=0x{msg:04x} wparam=0x{wparam:x} lparam=0x{lparam:x}"));
+        // `WM_IME_REQUEST` 的 `wParam` 是 `IMR_*`：不打出来的话日志里只有
+        // 「`WM_IME_REQUEST wparam=0x6`」，读的人还得去查表才知道那是「问光标位置」。
+        let extra = match (msg, wparam as u32) {
+            (0x0288, 0x0001) => " (IMR_COMPOSITIONWINDOW)",
+            (0x0288, 0x0002) => " (IMR_CANDIDATEWINDOW)",
+            (0x0288, 0x0003) => " (IMR_COMPOSITIONFONT)",
+            (0x0288, 0x0004) => " (IMR_RECONVERTSTRING)",
+            (0x0288, 0x0005) => " (IMR_CONFIRMRECONVERTSTRING)",
+            (0x0288, 0x0006) => " (IMR_QUERYCHARPOSITION)",
+            (0x0288, 0x0007) => " (IMR_DOCUMENTFEED)",
+            _ => "",
+        };
+        line(
+            name,
+            &format!("msg=0x{msg:04x} wparam=0x{wparam:x} lparam=0x{lparam:x}{extra}"),
+        );
     }
 }
 

@@ -55,3 +55,26 @@ fn a_wide_caret_keeps_its_left_edge() {
     let wide = composition_point(caret(10, 0, 80, 20), (0, 0)).unwrap();
     assert_eq!(narrow.0, wide.0, "合成串对齐左缘，与光标宽度无关");
 }
+
+// ── `WM_IME_REQUEST` / `IMR_QUERYCHARPOSITION`（豆包打不进字的那条根因）───────
+
+#[test]
+fn char_position_takes_the_caret_rect_as_is() {
+    // 光标矩形本来就带着正文区偏移（`caret_px` 的口径），所以这里**不加**任何东西。
+    let p = char_position((120, 216, 2, 40));
+    assert_eq!((p.x, p.y), (120, 216), "x/y 就是光标矩形本身的左上角");
+    assert_eq!(p.line_height, 40, "行高 = 光标矩形的高度");
+    assert_eq!(p.char_pos, 0, "dwCharPos 我们不给（只被「重转换」用）");
+}
+
+#[test]
+fn a_degenerate_caret_still_reports_a_positive_line_height() {
+    // 行高 0 会让输入法把候选窗压扁到看不见；至少给 1。
+    assert_eq!(char_position((0, 0, 0, 0)).line_height, 1);
+}
+
+#[test]
+fn char_position_of_the_first_cell_is_the_origin() {
+    let p = char_position((0, 0, 2, 20));
+    assert_eq!((p.x, p.y), (0, 0));
+}

@@ -57,10 +57,12 @@
 - **未保存确认**：关窗时弹出一个**居中的三按钮对话框**（保存 `S` / 放弃修改 `N` /
   取消 `Esc`，`Tab`/`←→` 移焦点、`Enter`/`空格` 确认，鼠标可点），保存失败**不退出**
   （理由与四条被否掉的实现见 `crates/shell/src/close.rs` 模块文档）；
-- **输入法**：IMM32 与 TSF 两条路都通 —— 本窗口是**真 TSF 应用**（实现了
-  `ITextStoreACP`），微软拼音、豆包这类纯 TSF 输入法把合成串写进来，上屏时走
-  `Editor::insert`（`Ctrl+Z` 一次撤销）；合成串画在光标处并带下划线。`PDC_IME=imm`
-  可退回纯 CUAS 老路（诊断用，见 `crates/shell/src/tsf.rs` 模块文档）；
+- **输入法**：IMM32 与 TSF 两条路都通 ——
+  ① 窗口**回答**输入法的 `WM_IME_REQUEST`（`IMR_QUERYCHARPOSITION` = 「光标在哪」），
+  这是任何输入法摆合成串的前提；② 本窗口是**真 TSF 应用**（实现了
+  `ITextStoreACP`），纯 TSF 输入法把合成串写进存储、上屏时走 `Editor::insert`
+  （`Ctrl+Z` 一次撤销），合成串画在光标处并带下划线。`PDC_IME=imm` 可退回纯 CUAS
+  老路（诊断用，见 `crates/shell/src/tsf.rs` 与 `crates/shell/src/ime.rs` 模块文档）；
 - **崩溃备份**（NFR-2.1）：带未保存改动退出时写到 `%LOCALAPPDATA%\ProjectDocs\backup\`，
   下次打开同名文件时提示恢复；
 - **运行时崩溃捕捉**：Rust panic / 访问违例 / 栈溢出 / 疑似卡死都会在

@@ -52,7 +52,7 @@ use std::sync::atomic::AtomicBool;
 
 use projectdocs_core::{Document, LineIndex, OpenOptions, StartupTrace};
 use projectdocs_platform::Timer;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, InvalidateRect, UpdateWindow, HDC, PAINTSTRUCT,
 };
@@ -8506,6 +8506,104 @@ pub fn take_autosave_focus_lost() -> bool {
     AUTOSAVE_FOCUS_LOST.swap(false, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// 窗口过程在 `WM_IME_REQUEST` 里调：回答输入法的问题（见调用处的长注释）。
+///
+/// # 为什么只答 `IMR_QUERYCHARPOSITION`
+///
+/// | `wParam` | 是什么 | 这里怎么办 |
+/// |---|---|---|
+/// | `IMR_QUERYCHARPOSITION`(6) | 「光标在屏幕上的哪个像素」 | **填 `IMECHARPOSITION` 并返回 1** |
+/// | `IMR_COMPOSITIONWINDOW`(1) / `IMR_CANDIDATEWINDOW`(2) | 「合成串/候选窗该摆哪」 | 交回 `DefWindowProc`：本程序用 `ImmSetCompositionWindow` / `ImmSetCandidateWindow` **主动**摆（`paint` 里做，只在位置变了时调一次），不需要输入法来问 |
+/// | `IMR_RECONVERTSTRING`(4) / `IMR_DOCUMENTFEED`(7) | 「重转换」/「把整篇文档喂给我」 | 不答：整篇文档不在内存里（打开 1 GiB 是 O(1)），答了就要扫全文 |
+///
+/// 答不了的一律 `DefWindowProc`（它返回 0 = 「不支持」）—— 那是标准做法，
+/// 输入法会退回自己的默认位置。
+fn answer_ime_request(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    use windows::Win32::Graphics::Gdi::ClientToScreen;
+    let request = wparam.0 as u32;
+    if request != windows::Win32::UI::Input::Ime::IMR_QUERYCHARPOSITION || lparam.0 == 0 {
+        // SAFETY: 未处理的 `WM_IME_REQUEST` 交回默认窗口过程。
+        return unsafe { DefWindowProcW(hwnd, 0x0288, wparam, lparam) };
+    }
+    // 光标矩形由 `paint` 每帧写回（客户区坐标）。没有它（首帧之前 / 光标不可见）
+    // 就老实说不知道 —— 报一个假位置会让合成串画到别处去。
+    let Some(caret) = with_cell(|c| c.state.as_ref().and_then(|s| s.caret_client)) else {
+        return LRESULT(0);
+    };
+    let pos = crate::ime::char_position(caret);
+    let mut pt = POINT { x: pos.x, y: pos.y };
+    let mut client = RECT::default();
+    let mut origin = POINT { x: 0, y: 0 };
+    // SAFETY: 三个出参都是本栈帧上的变量；hwnd 是本线程的窗口。
+    let (client_ok, origin_ok, pt_ok) = unsafe {
+        (
+            GetClientRect(hwnd, &mut client).is_ok(),
+            ClientToScreen(hwnd, &mut origin).as_bool(),
+            ClientToScreen(hwnd, &mut pt).as_bool(),
+        )
+    };
+    if !pt_ok || !client_ok || !origin_ok {
+        return LRESULT(0);
+    }
+    // **合理性检查**：`caret_client` 是「上一帧」的值，窗口刚建好 / 首帧之前它可能
+    // 是一个**没意义的矩形**（实测拿到过 `pt=(-31888,-31992)`、客户区 `314×50`）。
+    // 与其把一个荒谬的点交给输入法（它会照着画到屏幕外面，然后判定「这程序坏了」），
+    // 不如老实回 0 —— 一帧之后位置就正常了。
+    let (cw, ch) = (client.right, client.bottom);
+    let _ = ();
+    let scale = projectdocs_platform::dpi_scale(hwnd).max(1.0);
+    let slack = (4.0 * scale) as i32;
+    let inside = pt.x >= origin.x - slack
+        && pt.y >= origin.y - slack
+        && pt.x <= origin.x + cw + slack
+        && pt.y <= origin.y + ch + slack;
+    if !inside {
+        if crate::ime::log_enabled() {
+            crate::ime::log_line(
+                "ime-req",
+                &format!(
+                    "IMR_QUERYCHARPOSITION -> 放弃：光标 ({},{}) 不在客户区 ({},{})-({},{}) 里",
+                    pt.x,
+                    pt.y,
+                    origin.x,
+                    origin.y,
+                    origin.x + cw,
+                    origin.y + ch
+                ),
+            );
+        }
+        return LRESULT(0);
+    }
+    let info = windows::Win32::UI::Input::Ime::IMECHARPOSITION {
+        dwSize: core::mem::size_of::<windows::Win32::UI::Input::Ime::IMECHARPOSITION>() as u32,
+        dwCharPos: pos.char_pos,
+        pt,
+        cLineHeight: pos.line_height as u32,
+        rcDocument: RECT {
+            left: origin.x,
+            top: origin.y,
+            right: origin.x + client.right,
+            bottom: origin.y + client.bottom,
+        },
+    };
+    // SAFETY: `IMR_QUERYCHARPOSITION` 的 lParam 是一个由输入法提供的、可写的
+    // `IMECHARPOSITION`；`dwSize` 由我们填写告诉它版本。
+    unsafe {
+        std::ptr::write(lparam.0 as *mut windows::Win32::UI::Input::Ime::IMECHARPOSITION, info);
+    }
+    if crate::ime::log_enabled() {
+        crate::ime::log_line(
+            "ime-req",
+            &format!(
+                "IMR_QUERYCHARPOSITION -> pt=({},{}) line_h={} client=({}x{})",
+                pt.x, pt.y, info.cLineHeight, client.right, client.bottom
+            ),
+        );
+    }
+    // 1 = `TRUE`：`IMECHARPOSITION` 已填好。
+    LRESULT(1)
+}
+
 /// 窗口过程在 `WM_KILLFOCUS` 里调：只记一个标志。
 pub fn note_focus_lost() {
     AUTOSAVE_FOCUS_LOST.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -9432,6 +9530,22 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        // ── **输入法问「光标在屏幕上哪儿」**（`WM_IME_REQUEST`）───────────
+        //
+        // # 这条消息就是「豆包打不进字」的根因
+        //
+        // `0x0288` 是 `WM_IME_REQUEST`（**不是** `WM_IME_STARTCOMPOSITION` ——
+        // 那是 0x010D，见 `crate::ime` 里日志表的注释）：输入法发问、窗口回答，
+        // `wParam` 是 `IMR_*`。豆包发来的 `wParam = 6` 是
+        // `IMR_QUERYCHARPOSITION` —— 「光标在屏幕上的哪个像素」。
+        //
+        // 本程序原来落到 `DefWindowProc` → 返回 0 → 输入法认定「不知道光标在哪」，
+        // 于是合成串摆不出来，干脆不往下走（用户看到的正是「拼音打不进去」）。
+        // 日志里那一串被误读成 `WM_IME_STARTCOMPOSITION wparam=0x6` 的行就是它。
+        //
+        // 回答只需要三样东西：光标的屏幕坐标、行高、客户区矩形 ——
+        // `AppState::caret_client` 每帧由 `paint` 记好（见该字段文档）。
+        0x0288 => answer_ime_request(hwnd, wparam, lparam),
         WM_CHAR => {
             // **A06**：字符与按键走同一张模式表。关窗对话框开着时一个字符都不能
             // 进文档（否则按 S 会同时插入 s，保存快照不含它 → edited_during 留在

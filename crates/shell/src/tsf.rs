@@ -404,14 +404,34 @@ mod win32 {
         /// 锁请求：**当场**把锁交给 sink（TSF 的约定：`OnLockGranted` 里才是真正干活的地方）。
         ///
         /// 返回值是「这次会话的结果」，写进 TSF 的 `phrsession`：`S_OK` = 已同步完成。
+        ///
+        /// # 这里**不能**把会话的错误往外抛（曾经的 bug）
+        ///
+        /// 第一版写的是 `sink.OnLockGranted(..)?;` —— 会话里输入法返回失败时，
+        /// `RequestLock` 本身就以失败告终。但 TSF 的约定是：`RequestLock` 的**返回值**
+        /// 是「锁给了没有」，**会话的结果**走 `phrsession`。方法自身报错会让 msctf
+        /// 认为「这个存储的锁机制坏了」，之后它就再也不来要锁了 —— 输入法于是
+        /// **静悄悄地什么都不做**（正是豆包那半天的现象：只看到 `RequestLock`
+        /// 之后就没了）。现在把会话结果原样返回、并记进日志，一眼就能看出
+        /// 会话里到底失败在哪一步。
         fn RequestLock(&self, dwlockflags: u32) -> WinResult<HRESULT> {
-            crate::ime::log_line("tsf-store", &format!("RequestLock flags=0x{dwlockflags:x}"));
             let sink = SINK.with(|s| s.borrow().clone());
-            if let Some(sink) = sink {
-                // SAFETY: 只转发标志位；不为这次会话分配任何资源。
-                unsafe { sink.OnLockGranted(TEXT_STORE_LOCK_FLAGS(dwlockflags)) }?;
+            let Some(sink) = sink else {
+                return Ok(S_OK);
+            };
+            // SAFETY: 只转发标志位；不为这次会话分配任何资源。
+            let session = unsafe { sink.OnLockGranted(TEXT_STORE_LOCK_FLAGS(dwlockflags)) };
+            let hr = match &session {
+                Ok(()) => S_OK,
+                Err(e) => e.code(),
+            };
+            if crate::ime::log_enabled() {
+                crate::ime::log_line(
+                    "tsf-store",
+                    &format!("RequestLock flags=0x{dwlockflags:x} session={hr:?}"),
+                );
             }
-            Ok(S_OK)
+            Ok(hr)
         }
 
         fn GetStatus(&self) -> WinResult<TS_STATUS> {

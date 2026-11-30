@@ -6,45 +6,58 @@
 
 ## [未发布]
 
-> ### 新增：豆包这类纯 TSF 输入法现在能打字了（窗口成为真正的 TSF 应用）
+> ### 新增：回答输入法的「光标在哪」查询（`WM_IME_REQUEST`）+ 窗口成为真正的 TSF 应用
 >
-> **症状**：切到豆包输入法后，拼音打不进正文 —— 敲 `nihao` 什么都没有；
-> 换成 Windows 自带的微软拼音则正常。
+> **症状**：切到豆包输入法后拼音打不进正文（敲 `nihao` 什么都没有），Windows 自带的
+> 微软拼音正常。
 >
-> **怎么定位的**（可复现的证据链，不靠猜）：
+> #### 根因（第一次诊断是错的，这里记的是改正后的）
 >
-> 1. 打开 `PDC_IME_LOG`，用 `research/gui-mode/drive-keys.ps1 -Mode input` 真发键：
-> 2. 微软拼音：`WM_IME_STARTCOMPOSITION` → `WM_IME_NOTIFY` → **`WM_IME_CHAR`（你/好）**
->    → `WM_CHAR`，字进文档；
-> 3. 豆包：`WM_IME_STARTCOMPOSITION` ×N + `WM_IME_NOTIFY`，**再没有
->    `WM_IME_COMPOSITION` / `WM_IME_CHAR`**；每个按键只剩
->    `WM_KEYDOWN wparam=0xE5`（`VK_PROCESSKEY`）。退出时模块表里
->    `tsf-oime.dll=1 tsf-oime-core.dll=1` —— 它**确实被注入了本进程**，不是没加载。
+> 第一版诊断说「豆包只发了 `WM_IME_STARTCOMPOSITION` 就不动了」，并据此判定
+> 「本窗口不是 TSF 应用」—— **那条结论建立在一张错的消息号表上**：
+> `WM_IME_STARTCOMPOSITION` 是 **0x010D**，而 `0x0288` 是 **`WM_IME_REQUEST`**
+> （输入法发问、窗口回答的消息）。日志里那一串
+> 「`WM_IME_STARTCOMPOSITION wparam=0x6`」，实际是豆包在连问
+> **`IMR_QUERYCHARPOSITION`（wParam = 6）——「光标在屏幕上的哪个像素」**，
+> 而每一问都被 `DefWindowProc` 回了 0。输入法拿不到位置 → 合成串摆不出来 →
+> 干脆不收字。这才是「豆包打不进字」的直接原因。
 >
-> 结论：两个输入法都只实现了 TSF（注册表里只有 `CTF\TIP\{clsid}`，没有 IMM32 的
-> `Keyboard Layouts` 入口）。微软拼音靠 Windows 给**非 TSF 应用**准备的 CUAS 兼容层
-> 勉强走通，豆包走不通 —— 所以根因不是「豆包坏了」，而是**本窗口不是 TSF 应用**。
+> 教训：消息号照 `winuser.h` 抄，不要按「看起来连续」推。
 >
-> **修法**（新模块 `crates/shell/src/tsf.rs`，约 1000 行含文档与单测）：
+> #### 改了什么
 >
-> - 建 `ITfThreadMgr` / `ITfDocumentMgr` / `ITfContext`，并实现 **`ITextStoreACP`**
->   —— 一个只装「正在输入的合成串」的文本存储（不把整篇文档交给 TSF：打开 1 GiB
->   文件仍然是 O(1)，见模块文档的取舍表）；
-> - `ITfContextView::GetTextExt` 把候选框贴到光标（每帧由 `paint` 记下光标矩形，
->   TSF 侧再 `ClientToScreen`）；
-> - `ITfContextOwnerCompositionSink`（必须与存储是**同一个对象**：MSDN 说 TSF 在
->   `CreateContext` 时直接查 `punk`；手动 `AdviseSink` 会被判 `TS_E_NOOBJECT`）；
->   合成结束 → 一次性交给 app，走**唯一的写路径** `Editor::insert`；
-> - 键盘：消息循环里 `TranslateMessage` **之前**问 `ITfKeystrokeMgr::TestKeyDown`，
->   被输入法吃掉的键整条丢弃（否则拼音字母会同时进文档）；新增
->   `MessageLoop::run_with_pump_filter`；
-> - 合成串画在光标处（下划线 + 主题强调色），**不进文档**，所以不碰撤销栈；
-> - `PDC_IME=imm` 一条命令退回今天的 CUAS 路径；初始化失败自动回退。
+> 1. **回答 `WM_IME_REQUEST`**（`app::answer_ime_request`）：`IMR_QUERYCHARPOSITION`
+>    时填好 `IMECHARPOSITION`（光标的屏幕坐标 / 行高 / 客户区矩形）并返回 `TRUE`；
+>    光标矩形取自 `AppState::caret_client`（`paint` 每帧写回），并做**合理性检查**
+>    （窗口刚建好时那里可能是没意义的矩形，宁可回 0 也不报假位置）。
+>    `IMR_COMPOSITIONWINDOW` / `IMR_CANDIDATEWINDOW` / `IMR_RECONVERTSTRING` /
+>    `IMR_DOCUMENTFEED` 仍交回 `DefWindowProc`（本程序主动用 `ImmSet*` 摆窗口；
+>    整篇文档不在内存里，喂不了）。
+> 2. **窗口成为真正的 TSF 应用**（新模块 `crates/shell/src/tsf.rs`）：`ITfThreadMgr` /
+>    `ITfDocumentMgr` / `ITfContext` + 自实现 `ITextStoreACP`（只装合成串，打开
+>    1 GiB 仍是 O(1)）、`ITfContextView::GetTextExt` 贴候选框、
+>    `ITfContextOwnerCompositionSink` 与存储同一对象（TSF 在 `CreateContext` 时直接
+>    查 `punk`；手动 `AdviseSink` 会被判 `TS_E_NOOBJECT`）、合成结束一次性走
+>    `Editor::insert`。消息循环新增 `run_with_pump_filter`，在 `TranslateMessage`
+>    之前问 `ITfKeystrokeMgr`，被吃掉的键整条丢弃。
+> 3. **修 `RequestLock` 的协议错误**：原来把 `OnLockGranted` 的失败用 `?` 往外抛，
+>    于是 `RequestLock` 本身报错 —— TSF 会认为这个存储的锁机制坏了，之后再也不来
+>    要锁（输入法静悄悄地什么都不做）。现在会话结果原样返回并记进日志。
+> 4. 合成串画在光标处（2 px 下划线 + 主题强调色），**不进**文档、不碰撤销栈；
+>    `PDC_IME=imm` 一条命令退回纯 CUAS 老路。
 >
-> **实测**：微软拼音 `nihao`+空格 → 存储收到 `SetText "n"/"ni"/"ni'h"/…/"你好"` →
-> `OnEndComposition` → 文档里出现「你好」并保存成功；`cargo test` 1251 项全绿
-> （新增 9 条 `tsf` 纯逻辑单测：ACP 夹紧、替换、长度护栏）。
-
+> #### 验证
+>
+> - 微软拼音（真前台发键，`research/gui-mode/drive-keys.ps1 -Mode input`）：存储依次收到
+>   `SetText "n"/"ni"/"ni'h"/…/"你好"` → `OnEndComposition` → 文档里出现「你好」，
+>   `Ctrl+S` 后读文件确认；
+> - `WM_IME_REQUEST` 现在在日志里有问必答（`ime-req` 行：`pt`、行高、客户区）；
+> - **豆包**：本机（本会话）复测仍然只吃键不产出合成串 —— 它加载了
+>   `tsf-oime.dll` / `tsf-oime-core.dll`，要了锁、问了光标位置，之后就什么都不做。
+>   这一步需要用户在**自己的桌面会话**里跑一次新构建来判定（`PDC_IME_LOG`
+>   可以把证据带回来）；
+> - `cargo test -p projectdocs-shell`：**1254 通过 / 0 失败**（新增 3 条
+>   `ime::char_position` 单测 + 9 条 `tsf` 单测）。
 > ### 改变：关窗时的未保存确认，从「顶部提示条」改为真正的对话框
 >
 > **症状/期望**：关闭有未保存改动的窗口时，原来是在正文区顶部显示一条提示条，
