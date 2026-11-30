@@ -1353,6 +1353,11 @@ pub struct DocSource<'a> {
     doc: &'a mut Document,
     /// 累计读了多少字节（`benches/keystroke` 的 `bytes_read_per_key` 取自这里）。
     pub bytes_read: u64,
+    /// 文件尾虚拟空行的行号（`None` = 这次调用不认为有虚拟行）。
+    ///
+    /// 只有 `caret_pixel` 这条路径会设它：行号来自**光标当前行**，不扫全文；
+    /// 其它路径（滚动、合成行表、搜索）保持 `None`，行为不变。
+    tail_line: Option<u64>,
 }
 
 impl<'a> DocSource<'a> {
@@ -1361,6 +1366,16 @@ impl<'a> DocSource<'a> {
         Self {
             doc,
             bytes_read: 0,
+            tail_line: None,
+        }
+    }
+
+    /// 借用文档，并告诉它「文件尾的虚拟空行是第 `line` 行」。
+    pub fn with_tail(doc: &'a mut Document, line: Option<u64>) -> Self {
+        Self {
+            doc,
+            bytes_read: 0,
+            tail_line: line,
         }
     }
 
@@ -1383,6 +1398,19 @@ impl<'a> DocSource<'a> {
     }
 }
 
+/// 文档最后一个字节是不是行尾（`\n` / `\r`，CRLF 看 `\n`）。
+///
+/// 只读**一个字节**，与文件大小无关。UTF-16 等编码的尾部不是 ASCII 行尾，
+/// 返回 `false`（不猜编码；那些文档的编辑面不补文件尾虚拟行）。
+pub(crate) fn document_ends_with_eol(doc: &mut Document) -> bool {
+    if doc.len() == 0 {
+        return false;
+    }
+    doc.read_range(doc.len() - 1, 1)
+        .map(|b| b.first().is_some_and(|&c| c == b'\n' || c == b'\r'))
+        .unwrap_or(false)
+}
+
 impl TextSource for DocSource<'_> {
     fn len(&self) -> u64 {
         self.doc.len()
@@ -1401,7 +1429,16 @@ impl TextSource for DocSource<'_> {
         if line == 0 && self.doc.len() == 0 {
             return Some(0);
         }
-        self.doc.offset_of_line(line)
+        // 文件尾的虚拟空行：行号由调用方从光标当前行给出（`with_tail`），
+        // 先于 `offset_of_line` 判断 —— 后者在文件尾会走 `ensure_all_lines`，
+        // 白白扫一遍；这里只读最后一个字节确认它确实以行尾结束。
+        if self.tail_line == Some(line) && line > 0 && document_ends_with_eol(self.doc) {
+            return Some(self.doc.len());
+        }
+        if let Some(start) = self.doc.offset_of_line(line) {
+            return Some(start);
+        }
+        None
     }
 
     fn read(&mut self, offset: u64, want: u32) -> Vec<u8> {

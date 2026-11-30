@@ -70,6 +70,10 @@
 >   打开（`set_content`）、编辑后重排（`rebuild_viewport`）、滚动（`apply_scroll`）；
 > - `DocSource::line_start` 对「0 字节文档的第 0 行」返回 `Some(0)` —— 这是
 >   编辑面的虚拟空行，不是 `Document` 的行数口径（后者仍是 0 行）；
+> - 文件以换行结尾时（`"a\n"`），光标停在文件尾（第 2 行）也有可见落点：
+>   `DocSource::with_tail` 只把**光标当前行**按虚拟行回答（行号来自光标，
+>   不扫全文），`ensure_editing_tail` 在视口末尾补一条空行。此前 `Ctrl+End` /
+>   `↓` 到文件尾时光标会消失，属于同一个 `row.start?` 根因；
 > - 新增 `prime_caret`：编辑器在首帧之后才建（T1 预算），所以在打开路径尾部与
 >   `rebuild_after_switch` 里按当前视口补算一次光标矩形，并用 `invalidate_later`
 >   异步标脏（不把这次补画算进 T3）。
@@ -79,7 +83,9 @@
 > `deleting_everything_keeps_the_caret_visible`、
 > `prime_caret_gives_an_opened_empty_document_a_caret`、
 > `repeated_new_empty_documents_and_delete_all_do_not_hang`（25 轮「新建空文档 →
-> 打字 → 全选删除」，空文档始终 `rows == 1` 且 `caret_px.is_some()`）。
+> 打字 → 全选删除」，空文档始终 `rows == 1` 且 `caret_px.is_some()`）、
+> `a_caret_at_the_end_of_a_trailing_newline_is_visible`、
+> `a_tail_aware_source_knows_the_virtual_line_at_the_end_of_a_trailing_newline`。
 > 真窗口（200% DPI）截图确认：打开 0 字节文件时第 1 行有光标；删空之后光标仍在。
 
 > ### 新增：运行时崩溃捕捉（panic / 未处理异常 / 疑似卡死）

@@ -13963,7 +13963,7 @@ fn refollow_with(hwnd: HWND, run: &mut WindowRun, edit_us: u64, sync: bool) {
     }
     // **阶段五批次 4**：折叠 + 软换行的跟随要读同一张合成表。这两份快照必须在
     // 借出 `doc` 之前取好（`page_targets_now` 读 `run.outline`，`wrap` 读视图）。
-    let (top_before, top_seg_before, rows_before_view) = with_cell(|c| {
+    let (top_before, top_seg_before, mut rows_before_view) = with_cell(|c| {
         c.state
             .as_ref()
             .map(|s| {
@@ -13999,8 +13999,18 @@ fn refollow_with(hwnd: HWND, run: &mut WindowRun, edit_us: u64, sync: bool) {
     // **1.1c**：先按视觉行判断光标是否可见。旧 `Grid::scroll_for` 只知道
     // 「行」，不知道一行折成几段 —— 光标在续行、或续行超出屏幕时它会说「可见」。
     let caret = ed.editor.caret;
+    // **文件尾虚拟空行**：光标在文件尾且文件以 EOL 结尾时，行号就是
+    // `caret_line`（来自光标，不扫全文）。先补进当前行表，可见性判断才找得到它。
+    let tail_line = if caret.head == doc.len() && crate::editor::document_ends_with_eol(doc) {
+        caret_line
+    } else {
+        None
+    };
+    if let Some(tail) = tail_line {
+        crate::scroll::ensure_editing_tail(&mut rows_before_view, doc.len(), tail);
+    }
     let caret_rel = caret_line.and_then(|line| {
-        let mut src = crate::editor::DocSource::new(doc);
+        let mut src = crate::editor::DocSource::with_tail(doc, tail_line);
         src.row_at(line)
             .start
             .map(|s| caret.head.saturating_sub(s) as u32)
@@ -14075,7 +14085,13 @@ fn refollow_with(hwnd: HWND, run: &mut WindowRun, edit_us: u64, sync: bool) {
             .map(|p| p.byte_offset),
         _ => None,
     }
-    .unwrap_or_else(|| doc.offset_of_line(new_top).unwrap_or(0));
+    .unwrap_or_else(|| {
+        if tail_line == Some(new_top) {
+            doc.len()
+        } else {
+            doc.offset_of_line(new_top).unwrap_or(0)
+        }
+    });
     let wrap_now = opened.view.wrap_columns();
     let t0 = std::time::Instant::now();
     let rebuilt = rebuild_viewport(
@@ -14086,6 +14102,7 @@ fn refollow_with(hwnd: HWND, run: &mut WindowRun, edit_us: u64, sync: bool) {
         new_top_seg,
         page_rows,
         columns,
+        tail_line,
     );
     ed.last_reflow_us = t0.elapsed().as_micros() as u64;
 
@@ -14119,6 +14136,7 @@ fn refollow_with(hwnd: HWND, run: &mut WindowRun, edit_us: u64, sync: bool) {
             doc,
             &s.viewport,
             caret.head,
+            tail_line,
             char_w,
             row_h,
             gutter_w,
@@ -14146,6 +14164,7 @@ fn refollow_with(hwnd: HWND, run: &mut WindowRun, edit_us: u64, sync: bool) {
                 doc,
                 &s.viewport,
                 c.head,
+                tail_line,
                 char_w,
                 row_h,
                 gutter_w,
@@ -24993,6 +25012,28 @@ mod tests {
     }
 
     #[test]
+    fn a_caret_at_the_end_of_a_trailing_newline_is_visible() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "trailing-newline-caret",
+            ".txt",
+            b"a\n",
+        );
+        let mut run = run_with_one_document(&file);
+        {
+            let buf = run.documents.active_mut().unwrap();
+            let ed = buf.editing.as_mut().unwrap();
+            // `"a\n"` 的编辑面有第 2 行（空的），光标在文件尾 = 2。
+            ed.editor.caret = crate::caret::Caret::at(2);
+        }
+        refollow(hwnd_null(), &mut run, 0);
+        let caret = with_cell(|c| c.state.as_ref().unwrap().caret_px);
+        assert!(caret.is_some(), "光标停在文件尾时也必须可见");
+        drop(gate);
+    }
+
+    #[test]
     fn deleting_everything_keeps_the_caret_visible() {
         let gate = with_cell_test();
         let file = projectdocs_testutil::TempPath::with_ext(
@@ -25040,7 +25081,7 @@ mod tests {
         let offset = doc.offset_of_line(1).expect("第 1 行存在");
         let mut view = TextView::new();
         view.set_wrap(Some(5));
-        let rows = rebuild_viewport(&mut doc, &mut view, 1, offset, 1, 2, 400)
+        let rows = rebuild_viewport(&mut doc, &mut view, 1, offset, 1, 2, 400, None)
             .expect("重排成功");
         assert_eq!(rows[0].line_no, 1, "不是第 0 行（旧实现会标成 0）");
         assert_eq!(rows[0].seg_index, 1, "从第 1 段开始");
@@ -27013,6 +27054,7 @@ fn caret_pixel(
     doc: &mut Document,
     vp: &crate::scroll::Viewport,
     offset: u64,
+    tail_line: Option<u64>,
     char_w: i32,
     row_h: i32,
     gutter: i32,
@@ -27022,7 +27064,7 @@ fn caret_pixel(
     // **阶段四 1.1c**：光标位置走视觉行映射（`caret_rect` 的 Grid 版假设
     // 「一缓冲行 = 一屏幕行」，软换行之后不再成立）。不换行时两者逐值相同
     // （`unwrapped_visual_functions_match_the_buffer_line_versions` 钉住）。
-    let mut src = crate::editor::DocSource::new(doc);
+    let mut src = crate::editor::DocSource::with_tail(doc, tail_line);
     let (x, y, w, h) = crate::caret::caret_rect_in(
         &mut src,
         &vp.rows,
@@ -27076,15 +27118,26 @@ fn prime_caret(hwnd: HWND, run: &mut WindowRun) {
         .copied()
         .unwrap_or_else(|| crate::caret::Caret::at(0));
     let extra_offsets: Vec<crate::caret::Caret> = all_carets.iter().skip(1).copied().collect();
+    // 文件尾虚拟空行：光标就在文件尾且文档以 EOL 结尾时，补一条可绘制行。
+    // 行号来自光标（`caret_line`），不扫全文。
+    let tail_line = if primary.head == doc.len() && crate::editor::document_ends_with_eol(doc) {
+        ed.editor.caret_line(doc)
+    } else {
+        None
+    };
     with_cell(|c| {
         let Some(s) = c.state.as_mut() else {
             return;
         };
+        if let Some(tail) = tail_line {
+            crate::scroll::ensure_editing_tail(&mut s.viewport.rows, doc.len(), tail);
+        }
         s.caret_px = caret_pixel(
             hwnd,
             doc,
             &s.viewport,
             primary.head,
+            tail_line,
             char_w,
             row_h,
             gutter_w,
@@ -27097,6 +27150,7 @@ fn prime_caret(hwnd: HWND, run: &mut WindowRun) {
                 doc,
                 &s.viewport,
                 c.head,
+                tail_line,
                 char_w,
                 row_h,
                 gutter_w,
@@ -27160,6 +27214,7 @@ fn rebuild_viewport(
     top_seg: u32,
     page_rows: usize,
     columns: u32,
+    tail_line: Option<u64>,
 ) -> Option<Vec<projectdocs_text::RenderedRow>> {
     view.set_top_segment(top_seg);
     view.load_window(doc, top_offset, top_line, page_rows, columns, 0)
@@ -27169,6 +27224,9 @@ fn rebuild_viewport(
     // 必须有一条空行，否则光标矩形算不出来、`draw_frame` 也会因 `caret_row <
     // rows.len()` 不成立而不画光标 —— 用户看到的就是「删完东西光标消失了」。
     crate::scroll::ensure_editing_line(&mut rows, top_line, top_offset);
+    if let Some(tail) = tail_line {
+        crate::scroll::ensure_editing_tail(&mut rows, doc.len(), tail);
+    }
     Some(rows)
 }
 

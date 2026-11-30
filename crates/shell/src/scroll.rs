@@ -65,6 +65,46 @@ pub enum ScrollRequest {
     ToEnd,
 }
 
+/// 光标停在文件尾的**虚拟空行**时，给视口补一条空行。
+///
+/// `"a\n"` 在「读文件」口径下只有 1 行（`TextView::rows` 也排 1 行），但编辑面
+/// 把光标放在文件尾时它在第 2 行（空行）。少了这一条，`caret_rect_in` 找不到
+/// 行号对应的视觉行，光标会在**文件尾**消失 —— 与空文档同一条根因。
+///
+/// 只在「视口已经排到最后一条实际行的最后一个视觉段」时补；否则会把虚拟空行
+/// 插在长行/折行的中间。`last.line.truncated` 与 `last.seg.end < unit_count`
+/// 一起排除「最后一行没排完」。
+///
+/// 参数 `tail_line` 由调用方从**光标当前行**取得（不是扫全文算出来的），
+/// 所以 1 GiB 文档的按键路径也不会多读一个字节。
+pub fn ensure_editing_tail(
+    rows: &mut Vec<projectdocs_text::RenderedRow>,
+    doc_len: u64,
+    tail_line: u64,
+) -> bool {
+    if doc_len == 0 || tail_line == 0 {
+        return false;
+    }
+    let Some(last) = rows.last() else {
+        return false;
+    };
+    if last.line_no + 1 != tail_line {
+        return false;
+    }
+    if last.line.truncated || last.seg.end < last.line.unit_count() {
+        return false;
+    }
+    rows.push(projectdocs_text::RenderedRow {
+        line_no: tail_line,
+        line: projectdocs_text::RenderedLine::default(),
+        seg: projectdocs_text::wrap::Segment::default(),
+        seg_index: 0,
+        start_col: 0,
+        offset: doc_len,
+    });
+    true
+}
+
 /// 视口里**一条行都没有**时，给编辑面补一条空行（光标/当前行带的落点）。
 ///
 /// # 为什么排版层不给它，而这里给

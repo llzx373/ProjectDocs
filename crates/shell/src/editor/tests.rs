@@ -415,6 +415,20 @@ fn doc_source_read_is_hard_clamped_to_one_window() {
 }
 
 #[test]
+fn a_tail_aware_source_knows_the_virtual_line_at_the_end_of_a_trailing_newline() {
+    let mut f = Fixture::new("tail-line", b"a\n");
+    let mut src = DocSource::with_tail(&mut f.doc, Some(1));
+    assert_eq!(src.line_of(2), Some(1));
+    assert_eq!(src.line_start(1), Some(2), "虚拟行首 = 文件长度");
+    let row = src.row_at(1);
+    assert_eq!(row.start, Some(2));
+    assert!(row.text.is_empty());
+    // 不传 tail 时行为不变：读文件口径没有第 2 行。
+    let mut plain = DocSource::new(&mut f.doc);
+    assert_eq!(plain.line_start(1), None);
+}
+
+#[test]
 fn locating_a_line_in_a_multi_megabyte_document_reads_only_a_window_per_step() {
     // 4 MiB / 100 字节一行的文件：查行号 + 取一行，读量必须与文件大小无关。
     let mut data = Vec::with_capacity(4 << 20);
