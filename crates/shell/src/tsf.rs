@@ -264,6 +264,8 @@ mod win32 {
         keys: ITfKeystrokeMgr,
         #[allow(dead_code)]
         store: ITextStoreACP,
+        /// `ITfThreadMgr::Activate` 返回的客户端 id —— **也是**写 compartment 要的 `tid`。
+        tid: u32,
         cookie: u32,
         // 上一次 push 是否已经做过（`on_focus(true)` 幂等）。
         pushed: bool,
@@ -918,6 +920,97 @@ mod win32 {
         }
     }
 
+    /// 把 `i32` 包成 `VT_I4` 的 `VARIANT`（compartment 的值就是它）。
+    fn variant_i4(v: i32) -> windows::Win32::System::Variant::VARIANT {
+        use windows::Win32::System::Variant::{VARIANT, VARIANT_0_0, VT_I4};
+        // 直接**构造**整个结构，而不是「先 default 再逐字段赋值」：`VARIANT` 里那些
+        // 字段在 `ManuallyDrop` 之后，逐字段写会被 rustc 拦下来（「给引用赋值会析构
+        // 旧值」）。整份构造既没有那个问题，也保证 `vt` 与成员**同时**就位。
+        let mut inner = VARIANT_0_0::default();
+        inner.vt = VT_I4;
+        // union 的字段写对 `Copy` 成员是**安全**的（不需要 `unsafe`），前提是
+        // `vt` 已经指向同一支 —— 上面刚设好。
+        inner.Anonymous.lVal = v;
+        let mut out = VARIANT::default();
+        out.Anonymous = windows::Win32::System::Variant::VARIANT_0 {
+            Anonymous: core::mem::ManuallyDrop::new(inner),
+        };
+        out
+    }
+
+    /// 读一个 compartment 的值（`VT_I4` / `VT_BOOL` 都认；空值/别的类型给 `None`）。
+    fn compartment_i32(v: &windows::Win32::System::Variant::VARIANT) -> Option<i32> {
+        use windows::Win32::System::Variant::{VT_BOOL, VT_I4};
+        // SAFETY: 先看 `vt`，只在匹配时读对应成员。
+        unsafe {
+            let inner = &*v.Anonymous.Anonymous;
+            match inner.vt {
+                t if t == VT_I4 => Some(inner.Anonymous.lVal),
+                t if t == VT_BOOL => Some(i32::from(inner.Anonymous.boolVal.as_bool())),
+                _ => None,
+            }
+        }
+    }
+
+    /// 给上下文的两个关键 compartment 上初值，并把「改前 / 改后」写进诊断日志。
+    ///
+    /// # 为什么这是 TSF 应用的**义务**（而不是可选的润色）
+    ///
+    /// TSF 把「这个输入上下文现在是开还是关 / 中英哪种转换模式」存在上下文的
+    /// **compartment** 里，键是 `GUID_COMPARTMENT_KEYBOARD_OPENCLOSE` 与
+    /// `GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION`。文本服务（输入法）
+    /// 读它们决定「这一键要不要吃、要不要开合成串」。
+    ///
+    /// 应用自己建的上下文里这两个 compartment **一开始是空的**。空值对不同的
+    /// 输入法意味着不同的事：微软拼音当作「默认开、中文」，而豆包这类输入法会当成
+    /// 「关闭 / 英文」—— 于是它把按键吃掉却不产出合成串，用户看到的就是
+    /// 「拼音打不进去，字母也不出现」。
+    ///
+    /// # 为什么只在**没有值**时写
+    ///
+    /// 用户按 `Shift` 主动切到英文时，输入法会把 `KEYBOARD_OPENCLOSE` 置成 `FALSE`。
+    /// 那是用户的选择，`WM_ACTIVATE` 回来时**不该**被我们改回去。
+    fn init_compartments(ctx: &ITfContext, tid: u32) {
+        use windows::Win32::UI::TextServices::{
+            GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE,
+            ITfCompartmentMgr,
+        };
+        let Ok(mgr) = ctx.cast::<ITfCompartmentMgr>() else {
+            crate::ime::log_line("tsf", "compartment manager: 拿不到（上下文不支持）");
+            return;
+        };
+        // `IME_CMODE_NATIVE` = 0x1：中文（本地）输入模式。
+        // `IME_CMODE_ALPHANUMERIC` = 0x0：英文。
+        for (name, guid, default) in [
+            ("openclose", &GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, 1i32),
+            ("conversion", &GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION, 1i32),
+        ] {
+            let comp = match unsafe { mgr.GetCompartment(guid) } {
+                Ok(c) => c,
+                Err(e) => {
+                    crate::ime::log_line("tsf", &format!("compartment {name}: 取不到 {e}"));
+                    continue;
+                }
+            };
+            let before = unsafe { comp.GetValue() }.ok();
+            let current = before.as_ref().and_then(compartment_i32);
+            match current {
+                Some(v) => crate::ime::log_line(
+                    "tsf",
+                    &format!("compartment {name} 已有值 {v}（保持用户的选择）"),
+                ),
+                None => {
+                    let value = variant_i4(default);
+                    // SAFETY: `value` 是本地栈上的 `VARIANT`，调用期间有效。
+                    let set = unsafe { comp.SetValue(tid, &value) };
+                    crate::ime::log_line(
+                        "tsf",
+                        &format!("compartment {name} 空 → 写初值 {default}（{set:?}）"),
+                    );
+                }
+            }
+        }
+    }
     /// 本线程的 COM 套间类型（诊断用：TSF 要求 STA）。
     fn apartment() -> windows::Win32::System::Com::APTTYPE {
         use windows::Win32::System::Com::{CoGetApartmentType, APTTYPE, APTTYPEQUALIFIER};
@@ -991,6 +1084,10 @@ mod win32 {
                 // `ITfContextOwnerCompositionSink`：CreateContext 的 `punk` 必须就是
                 // 那个「也支持合成通知」的对象。
                 let _ = doc.Push(Some(&ctx));
+                // **状态舱（compartment）**：TSF 应用必须给上下文的「键盘开/关」与
+                // 「转换模式」一个初值，否则输入法可能把这个上下文当成**英文/关闭**
+                // 状态 —— 按键照吃、合成串永远不出来（见 `init_compartments`）。
+                init_compartments(&ctx, tid);
                 let keys = mgr.cast::<ITfKeystrokeMgr>()?;
                 Ok(Session {
                     mgr,
@@ -998,6 +1095,7 @@ mod win32 {
                     ctx,
                     keys,
                     store,
+                    tid,
                     cookie: TS_VCOOKIE_NUL,
                     pushed: false,
                 })
@@ -1038,6 +1136,12 @@ mod win32 {
                 };
                 session.pushed = ok;
                 crate::ime::log_line("tsf", &format!("push+focus ok={ok}"));
+                // 上下文刚被 push 上来：再核一次两个 compartment 有没有值
+                // （`init_compartments` 只在**空**时写，所以用户按 Shift 切英文的
+                // 状态不会被这里改掉，但「拿回焦点后输入法处于关闭态」能被兜住）。
+                if ok {
+                    init_compartments(&session.ctx, session.tid);
+                }
             } else if session.pushed {
                 // SAFETY: 对象有效；`SetFocus(None)` 是「本线程暂时没有焦点文档」。
                 unsafe {

@@ -43,7 +43,14 @@
 > 3. **修 `RequestLock` 的协议错误**：原来把 `OnLockGranted` 的失败用 `?` 往外抛，
 >    于是 `RequestLock` 本身报错 —— TSF 会认为这个存储的锁机制坏了，之后再也不来
 >    要锁（输入法静悄悄地什么都不做）。现在会话结果原样返回并记进日志。
-> 4. 合成串画在光标处（2 px 下划线 + 主题强调色），**不进**文档、不碰撤销栈；
+> 4. **给上下文的两个「状态舱」上初值**（`GUID_COMPARTMENT_KEYBOARD_OPENCLOSE` 与
+>    `GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION`，见 `tsf::init_compartments`）：
+>    应用自建的 TSF 上下文里这两个 compartment 一开始是**空**的 —— 微软拼音把空值当
+>    「默认开、中文」，而豆包这类输入法会当成「关闭 / 英文」，于是按键照吃、合成串
+>    永远不出来。现在只在**空**时写初值（`openclose=1`、`conversion=1`=中文），
+>    用户按 `Shift` 切英文不会被覆盖；每次拿回焦点再核一次。
+>    （实测日志：`compartment openclose 空 → 写初值 1`，之后 `已有值 1（保持用户的选择）`）
+> 5. 合成串画在光标处（2 px 下划线 + 主题强调色），**不进**文档、不碰撤销栈；
 >    `PDC_IME=imm` 一条命令退回纯 CUAS 老路。
 >
 > #### 验证
