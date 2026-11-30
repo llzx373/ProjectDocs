@@ -1084,6 +1084,19 @@ mod win32 {
                 // `ITfContextOwnerCompositionSink`：CreateContext 的 `punk` 必须就是
                 // 那个「也支持合成通知」的对象。
                 let _ = doc.Push(Some(&ctx));
+                // **把文档管理器与窗口绑定**（`ITfThreadMgr::AssociateFocus`）。
+                //
+                // # 为什么这条不能少
+                //
+                // TSF 内部要回答「这个 `HWND` 当前用的是哪个文档管理器」。应用自己建的
+                // 文档管理器**不会**自动绑定到窗口上 —— 不调这一句，`GetFocus()` 与
+                // 「按窗口找上下文」的那条路是空的。有的输入法（豆包就是）会先顺着
+                // 窗口找上下文，找不到就什么都不做（按键照吃、合成串不出来）。
+                //
+                // 文档里的用法就是在 `Push` 之后、`SetFocus` 之前调它：此后这个窗口
+                // 的焦点与这个文档管理器成对出现。返回的「上一个文档管理器」我们不需要。
+                // SAFETY: `hwnd` 是本线程的窗口；`doc` 仍存活。
+                let _ = mgr.AssociateFocus(HWND(hwnd as *mut core::ffi::c_void), &doc);
                 // **状态舱（compartment）**：TSF 应用必须给上下文的「键盘开/关」与
                 // 「转换模式」一个初值，否则输入法可能把这个上下文当成**英文/关闭**
                 // 状态 —— 按键照吃、合成串永远不出来（见 `init_compartments`）。
