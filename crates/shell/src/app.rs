@@ -894,24 +894,29 @@ struct AppState {
     save_status: Option<String>,
     /// **E15**：悬停的禁用菜单项给出的「为什么不可用」。
     menu_hint: Option<String>,
-    /// **P6**：关窗确认面板的内容（`None` = 面板没开）。
+    /// **P6（重做）**：关窗确认**对话框**的状态（`None` = 对话框没开）。
     ///
-    /// 它是 `WindowRun::asking_close` 的**镜像**（窗口过程要看它决定键盘怎么走），
-    /// 两处只在 `note_close_prompt` 里一起改。绘制走的是 `Frame::prompt` 那条已有
-    /// 通道（`Ctrl+G` 输入条同一个位置、同一套 `DrawTextW`）—— 所以「三选一面板」
-    /// 没有引入任何新的绘制代码。
-    close_prompt: Option<Vec<u16>>,
+    /// 它是 `WindowRun::asking_close` 的**镜像**（窗口过程要看它决定键盘/鼠标怎么走），
+    /// 两处只在 `note_close_prompt` 里一起改。
+    ///
+    /// # 它装的是「文字 + 焦点 + 悬停 + 上一帧的几何」，不是一行字
+    ///
+    /// 早期版本这里是一个 `Option<Vec<u16>>`，画在正文区顶部那条提示条上（与
+    /// `Ctrl+G` 输入条同一个矩形）—— 用户的原话是「不是在上面显示一个提示」。
+    /// 现在它是一个真的对话框：三个可点的按钮、一个焦点、一个悬停位置，
+    /// 以及**上一帧真的画出去**的几何（命中测试只认它，见 `crate::close::Dialog`）。
+    close_dialog: Option<crate::close::Dialog>,
     /// **P6**：打开时发现的崩溃备份提示（正文区顶部那一条，`None` = 没有）。
     ///
-    /// 与 `close_prompt` 分开：两者**互斥显示**（关窗面板优先，见
-    /// `close::notice_preempted_by_panel`），但生命周期完全不同 —— 备份提示在用户
-    /// 第一次编辑或第一次保存时清掉，关窗面板由用户按键关掉。
+    /// 与 `close_dialog` 分开：两者**可以同时存在**（对话框画在正文区正中、盖在
+    /// 备份提示上面），生命周期也完全不同 —— 备份提示在用户第一次编辑或第一次
+    /// 保存时清掉，对话框由用户回答（或 `Esc`）关掉。
     backup_notice: Option<Vec<u16>>,
     /// **P7**：搜索条（`None` = 没开）。
     ///
     /// 它是 [`WindowRun::search`] 的**镜像**（窗口过程要看它决定键盘怎么走、
     /// `paint` 要看它画那一行字），两处只在 [`note_search`] 里一起改 ——
-    /// 与 `close_prompt` / `prompt` 同一条纪律。
+    /// 与 `close_dialog` / `prompt` 同一条纪律。
     search_bar: Option<SearchBar>,
     /// **E16**：前台转码进度（`None` = 没在转）。
     convert: Option<ConvertUi>,
@@ -953,7 +958,7 @@ struct AppState {
     ///
     /// `WM_PAINT` 读不到 `WindowRun`（那里是主线程的权威值，`Document` 由
     /// `&mut` 独占）。所以主线程每帧算好一份「画什么」写在这里，
-    /// 与 `close_prompt` / `search_bar` / `colours` 同一条纪律：
+    /// 与 `close_dialog` / `search_bar` / `colours` 同一条纪律：
     /// 窗口过程能看到的只是**要画什么**，不是结果集。
     ///
     /// # 为什么不是「N 个标题 + 活动下标」而是**一个已经算好的布局**
@@ -1021,6 +1026,23 @@ struct AppState {
     /// 现在只在位置**真的变了**时调一次。缓存放在这里而不是 `WindowRun`：
     /// `paint` 拿不到 `WindowRun`（那是主线程的独占借用），它只有这份 `AppState`。
     ime_point: Option<(i32, i32)>,
+    /// **TSF**：光标矩形（**客户区**坐标，已含行号槽 / 内边距 / chrome）。
+    ///
+    /// # 为什么它要在 `AppState` 里（而不是现算）
+    ///
+    /// TSF 会在**任意回调里**问「文字在屏幕上的哪一块」（`ITfContextView::GetTextExt`），
+    /// 那时主线程可能正处在编辑会话中间 —— 那次回调只允许读 `CELL` 里的一份快照，
+    /// 不允许重排一屏去算光标。所以 `paint` 每帧把光标矩形记在这里（它是唯一
+    /// 知道 chrome / 标签栏高度的地方），TSF 侧再把它 `ClientToScreen` 成屏幕坐标。
+    ///
+    /// 一帧的滞后是无害的：候选框比光标晚一帧（16 ms）跟着动，用户看不出来。
+    caret_client: Option<(i32, i32, i32, i32)>,
+    /// **TSF**：正在合成的串（`None` = 没在合成）。
+    ///
+    /// 它是 `crate::tsf` 那份状态的**绘制镜像**（与 `close_dialog` / `quick` 同一条
+    /// 纪律）：窗口过程与 `paint` 只读它，真正的合成串住在 `crate::tsf` 里（输入法写
+    /// 的那一份）。主线程在消息间隙用 `poll_tsf` 同步一次。
+    composing: Option<Vec<u16>>,
     /// **阶段六批次 3（FR-8.4 / 8.9）**：菜单层的状态机（焦点 / 高亮 / 冻结上下文）。
     ///
     /// 它住在 `AppState` 而不是 `WindowRun`：窗口过程要处理菜单的键盘与 hover，
@@ -1191,7 +1213,7 @@ struct AppState {
 ///
 /// # 为什么这里只有「一行字」与「面板」
 ///
-/// 与 `AppState::close_prompt` 同一条纪律：窗口过程能看到的应当只是**要画什么**，
+/// 与 `AppState::close_dialog` 同一条纪律：窗口过程能看到的应当只是**要画什么**，
 /// 而不是结果集、后台任务、命中向量 —— 那些留在 [`WindowRun::search`]（主线程的
 /// 权威值）。于是「谁拥有搜索结果」永远只有一个答案。
 #[derive(Debug, Clone)]
@@ -1371,6 +1393,8 @@ impl AppState {
             hover_chrome_button: None,
             // **修复（输入法合成串一直闪）**：还没有告诉过 IMM 任何位置。
             ime_point: None,
+            caret_client: None,
+            composing: None,
             // **阶段六批次 3**：启动时菜单层是关着的；两份几何在首帧 `paint` 里填。
             menu: crate::menu::MenuState::default(),
             menu_bar_last_layout: crate::menu::BarLayout::default(),
@@ -1403,7 +1427,7 @@ impl AppState {
             notice: None,
             save_status: None,
             menu_hint: None,
-            close_prompt: None,
+            close_dialog: None,
             backup_notice: None,
             search_bar: None,
             convert: None,
@@ -1631,7 +1655,7 @@ pub struct WindowRun {
     /// 仍为 false 时 `refresh_title` 会早退，标题一直停在旧路径。记整串之后，
     /// 「模板变了」与「dirty 变了」都会触发一次 `SetWindowTextW`。
     pub title_shown: String,
-    /// **P6**：关窗确认面板是否开着（`WM_CLOSE` 投过来、用户还没回答）。
+    /// **P6**：关窗对话框是否开着（`WM_CLOSE` 投过来、用户还没回答）。
     ///
     /// 它是「模态性」的唯一状态：面板开着时，`WM_CLOSE` 只画面板、`--save-as` 不执行。
     pub asking_close: bool,
@@ -1694,7 +1718,7 @@ pub struct WindowRun {
     pub quick: Option<QuickState>,
     /// **D06**：命令面板（`None` = 关着）。
     pub palette: Option<PaletteState>,
-    /// **批次 1.2（PLAN §3）**：关窗确认面板正在问的是**哪一个标签**要关
+    /// **批次 1.2（PLAN §3）**：关窗对话框正在问的是**哪一个标签**要关
     /// （`None` = 面板问的是「要不要退出窗口」）。
     /// # 为什么一个 `Option<usize>` 就够（而不是一个枚举）
     ///
@@ -2880,7 +2904,7 @@ fn set_language(hwnd: HWND, run: &mut WindowRun, lang: projectdocs_text::Lang) {
 // 它盖住了整个正文区。若键盘还能落到正文，用户会把「以为在搜索设置」时敲的字
 // 插进文档里 —— 而那时他正盯着设置页，看不到那个字符。所以 `key_ops` /
 // `CharRoute` / `apply_click` / `WM_MOUSEWHEEL` 四处都在**第一时间**把它拦下来，
-// 与关窗确认面板同一个形状。
+// 与关窗对话框同一个形状。
 
 /// 打开 / 关闭设置页（`Ctrl+,` 是切换）。
 fn open_settings(hwnd: HWND, run: &mut WindowRun) {
@@ -6843,6 +6867,17 @@ pub fn run_window(
         projectdocs_platform::set_window_proc(hwnd, wnd_proc);
     }
 
+    // ── **输入法（TSF）**：把这个线程变成 TSF 线程 ──────────────────────
+    //
+    // 位置在 `set_window_proc` **之后**、`ShowWindow` **之前**：焦点消息（以及输入法
+    // 的上下文激活）都是显示之后才来的，所以这里建会话正好赶在它们前面。
+    //
+    // 失败不回滚任何东西：`init` 返回 `false` 时整个 `tsf` 模块保持「没启用」，
+    // 按键照旧走 `WM_KEYDOWN`/`WM_CHAR`（CUAS 那条老路，微软拼音可用）。
+    // 所以这是一个**纯增益**的接线点：成功了多支持一类输入法，失败了与今天一模一样。
+    crate::tsf::set_caret_provider(current_caret_screen_rect);
+    let _ = crate::tsf::init(hwnd.0 as isize);
+
     // ── ④ / ⑤：顺序在这里分叉 ─────────────────────────────────────────
     //
     // 两种顺序都需要「视口能显示多少行」才能排版首屏。先量一次客户区：
@@ -7914,7 +7949,9 @@ fn request_close_tab_at(hwnd: HWND, run: &mut WindowRun, index: usize) -> bool {
             // 就是当前那个）。这条注释是为了让下一个人知道**不是巧合**。
             set_save_status(None);
             update_status_position(hwnd, run);
-            // **关键**：标签栏要让位（`refresh_tabs` 会看到 `close_prompt` 已开）。
+            // **关键**：对话框是**画在正文区正中**的，不占顶部那条通道 ——
+            // 所以标签栏不必让位（`refresh_tabs` 不再看对话框）。仍然要重排一次：
+            // 「关的是哪个标签」的标题变化会写到标签栏上。
             refresh_tabs(run);
             invalidate(hwnd, DirtyRegion::whole());
             false
@@ -9087,6 +9124,13 @@ unsafe extern "system" fn wnd_proc(
     // **修复（最大化按钮点击无效）**：`PDC_DEBUG_NC=1` 时把感兴趣的那几族消息
     // 记进 `PDC_DEBUG_FILE`。默认路径上是一个缓存过的 `bool` 读。
     trace_msg(msg, wparam);
+    // **输入法诊断（`PDC_IME_LOG`）**：只记输入法相关的消息（按键 / 字符 /
+    // `WM_IME_*` / 焦点 / 输入法切换），一条一行、立刻 flush。
+    // 没设环境变量时 `log_enabled()` 是一次原子读，`interesting_message` 是一次
+    // 区间比较 —— 每条消息多几纳秒（见 `crate::ime` 的模块文档）。
+    if crate::ime::log_enabled() && crate::ime::interesting_message(msg) {
+        crate::ime::log_message(msg, wparam.0, lparam.0);
+    }
     match msg {
         // ── 阶段六批次 1：自绘标题栏的两条窗口层消息 ──────────────────────
         //
@@ -9389,7 +9433,7 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_CHAR => {
-            // **A06**：字符与按键走同一张模式表。关窗确认面板开着时一个字符都不能
+            // **A06**：字符与按键走同一张模式表。关窗对话框开着时一个字符都不能
             // 进文档（否则按 S 会同时插入 s，保存快照不含它 → edited_during 留在
             // 面板里）。菜单开着时同理。
             let unit = (wparam.0 & 0xFFFF) as u16;
@@ -9419,7 +9463,7 @@ unsafe extern "system" fn wnd_proc(
                         let s = cell.state.as_ref();
                         char_route(
                             s.is_some_and(|s| s.menu.focus != crate::menu::Focus::Document),
-                            s.is_some_and(|s| s.close_prompt.is_some()),
+                            s.is_some_and(|s| s.close_dialog.is_some()),
                             s.is_some_and(|s| s.settings.is_some()),
                             s.is_some_and(|s| s.prompt.is_some()),
                             s.is_some_and(|s| s.search_bar.is_some()),
@@ -9534,7 +9578,7 @@ unsafe extern "system" fn wnd_proc(
                 if pending {
                     // **A06**：确认面板开着时，单独 Alt 不能把菜单层拉起来。
                     if with_cell(|c| {
-                        c.state.as_ref().is_some_and(|s| s.close_prompt.is_some())
+                        c.state.as_ref().is_some_and(|s| s.close_dialog.is_some())
                     }) {
                         return LRESULT(0);
                     }
@@ -9577,6 +9621,11 @@ unsafe extern "system" fn wnd_proc(
         WM_ACTIVATE => {
             // **阶段六批次 3**：窗口失活 → 收起菜单（否则 Alt+Tab 回来会看到一个
             // 旧弹出层）。
+            //
+            // **TSF**：窗口得失活就是输入法上下文的 push/pop 时刻 —— 输入法只在
+            // 「有焦点的上下文」上收键。放在这里而不是 `WM_SETFOCUS`：TSF 的
+            // 上下文是**文档级**的，窗口被别的窗口盖住时它也不该继续收键。
+            crate::tsf::on_focus((wparam.0 & 0xFFFF) != 0);
             if (wparam.0 & 0xFFFF) == 0 {
                 close_menu(hwnd);
                 clear_chrome_hover(hwnd);
@@ -9619,6 +9668,28 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_LBUTTONDOWN => {
             let (x, y) = mouse_xy(lparam);
+            // **P6（重做）**：关窗确认对话框是**模态**的 —— 先问「点到了哪个按钮」，
+            // 然后无论点在哪儿都**吞掉**这一次点击（卡片外面也一样）。
+            //
+            // 三条理由：
+            // ① 「点正文 = 把光标挪过去」在对话框开着时没有意义，而且会让用户以为
+            //    那个问题已经消失了（光标动了、文字没动）；
+            // ② 命中用的是**上一帧真的画出去**的几何（`Dialog::layout`），与绘制
+            //    同源，所以「看到的位置」与「点到的位置」不可能分叉；
+            // ③ 点卡片空白处不取消（见 `close::Layout::hit` 的文档）：静默取消是
+            //    一次不可见的"放弃"，而这个对话框问的正是要不要放弃。
+            let hit_button = with_cell(|c| {
+                c.state
+                    .as_ref()
+                    .and_then(|s| s.close_dialog.as_ref())
+                    .and_then(|d| d.hit(x, y))
+            });
+            if close_prompt_open() {
+                if let Some(choice) = hit_button {
+                    post_request(ScrollOp::CloseChoice(choice));
+                }
+                return LRESULT(0);
+            }
             let clicks = click_count();
             let alt = (unsafe {
                 windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(
@@ -9665,6 +9736,11 @@ unsafe extern "system" fn wnd_proc(
         }
         // **E09**：正文区显示 I-beam（文本光标），其余客户区保持箭头。
         WM_SETCURSOR => {
+            // **P6（重做）**：对话框开着时没有"文本区"这回事 —— 整个客户区都是箭头
+            // （三个按钮不是可拖选的文本，I-beam 会让人以为能在对话框里选字）。
+            if close_prompt_open() {
+                return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            }
             if (lparam.0 & 0xFFFF) == 1 {
                 let mut pt = windows::Win32::Foundation::POINT::default();
                 // SAFETY: 取当前光标位置并换算到客户区；失败时保持默认箭头。
@@ -9696,6 +9772,34 @@ unsafe extern "system" fn wnd_proc(
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_MOUSEMOVE => {
+            // **P6（重做）**：对话框开着时，鼠标移动只有一个含义 —— 悬停在哪一个按钮上。
+            //
+            // # 为什么在这里直接改状态（与窗口控件的 hover 同一条纪律）
+            //
+            // 邮箱那条路的每个动作都走「读文档 → 重排 → 重绘」；而悬停只需要改一个
+            // `Option<usize>`，并且**只在真的变了**的时候重画一次正文区。
+            // 走邮箱会让鼠标划过对话框时触发一串与文档无关的重排。
+            {
+                let (x, y) = mouse_xy(lparam);
+                let changed = with_cell(|c| {
+                    let Some(s) = c.state.as_mut() else {
+                        return None;
+                    };
+                    let dialog = s.close_dialog.as_mut()?;
+                    let hover = dialog
+                        .layout
+                        .buttons
+                        .iter()
+                        .position(|(_, r)| r.contains(x, y));
+                    Some(dialog.set_hover(hover))
+                });
+                if let Some(changed) = changed {
+                    if changed {
+                        invalidate(hwnd, DirtyRegion::body_only());
+                    }
+                    return LRESULT(0);
+                }
+            }
             // **阶段六批次 1（FR-8.2）**：窗口控件的 hover。
             //
             // # 为什么它在这里直接改状态，而不走邮箱
@@ -10134,9 +10238,19 @@ pub enum ScrollOp {
     ToggleWrap,
     /// **P6**：`WM_CLOSE` —— 关窗请求（要不要问用户由 [`crate::close::decide`] 定）。
     RequestClose,
-    /// **P6**：关窗确认面板上按了 `S` / `N`。
+    /// **P6**：关窗对话框上按了 `S` / `N`。
     CloseChoice(crate::close::CloseChoice),
-    /// **P6**：关窗确认面板按了 `Esc` —— 取消关窗，回到文档。
+    /// **P6（重做）**：对话框里移动焦点（`+1` = `→` / `Tab`，`−1` = `←` / `Shift+Tab`）。
+    ///
+    /// # 为什么它是一条**动作**而不是在 `wnd_proc` 里直接改状态
+    ///
+    /// 与 R5 起所有输入同一条纪律：窗口过程只把请求投进邮箱，改状态与重绘在主线程
+    /// 的消息间隙做。焦点虽然只是个 `usize`，但它决定**下一帧画哪个按钮是实心的** ——
+    /// 而「画哪一帧」由 `invalidate` 决定，那一步只能在主线程做。
+    DialogFocus(i32),
+    /// **P6（重做）**：对话框里按了 `Enter` / 空格 —— 激活当前焦点那个按钮。
+    DialogConfirm,
+    /// **P6**：关窗确认对话框按了 `Esc` —— 取消关窗，回到文档。
     CancelClose,
     /// **P7**：`Ctrl+F` / `Ctrl+H` —— 打开搜索条 / 替换条。
     OpenSearch {
@@ -10175,7 +10289,7 @@ pub enum ScrollOp {
     ///
     /// # 它在**有模式拦截时会被吞掉**（这条曾经写反过）
     ///
-    /// 输入条（`Ctrl+G`）/ 关窗确认面板 / 搜索条 / 快速打开这四层各自在本函数
+    /// 输入条（`Ctrl+G`）/ 关窗对话框 / 搜索条 / 快速打开这四层各自在本函数
     /// 更早的位置 `return`，所以 `Ctrl+Tab` / `Ctrl+Shift+Tab` **到不了** `Ctrl` 组
     /// —— 那四种模式下按它是**没有反应**的。
     ///
@@ -10223,11 +10337,11 @@ pub enum ScrollOp {
     ///
     /// 输入条（`Ctrl+G`）/ 搜索条 / 快速打开这三层的拦截段在 `key_ops` 里**更早
     /// 返回**，所以 `Ctrl+B` 到不了 `Ctrl` 组 —— 那三种模式下它是**没有反应**的。
-    /// 关窗确认面板那一层更进一步：`handle_key` 在进 `key_ops` **之前**就把
+    /// 关窗对话框那一层更进一步：`handle_key` 在进 `key_ops` **之前**就把
     /// `Ctrl`/`Shift` 归零了（理由见那里的注释），于是那时按出来的是**裸 `B`**，
     /// 也不会有侧边栏动作。
     ///
-    /// 早先这里写的是「输入条 / 搜索条 / 关窗面板开着时 `Ctrl+B` 仍然开关侧边栏 ——
+    /// 早先这里写的是「输入条 / 搜索条 / 关窗对话框开着时 `Ctrl+B` 仍然开关侧边栏 ——
     /// 那三个面板都不住在侧边栏里」，那描述的是**设计意图**，不是实现。
     /// 现在按代码写，并由 `intercepting_modes_swallow_tab_and_sidebar_keys` 钉住。
     ToggleSidebar,
@@ -10245,7 +10359,7 @@ pub enum ScrollOp {
     /// （Go to File）。本项目已占用的 `Ctrl` 组合里没有它，而 `Ctrl+O` 留给
     /// 「系统打开对话框」（`Ctrl+S` 的对照物）。
     ///
-    /// # 它**不被**关窗面板之外的任何一层拦截吞掉
+    /// # 它**不被**关窗对话框之外的任何一层拦截吞掉
     ///
     /// 输入条（`Ctrl+G`）/ 搜索条开着时它也被吞掉 —— 理由与 `Ctrl+Tab` 那三条
     /// 不同：快速打开**自己就是一个输入条**，而顶部通道一次只装得下一个。
@@ -10277,7 +10391,7 @@ pub enum ScrollOp {
     ///
     /// # 只在「没有别的浮层」时生效
     ///
-    /// `key_ops` 里它排在输入条 / 关窗面板 / 搜索 / 快速打开 / 命令面板之后：
+    /// `key_ops` 里它排在输入条 / 关窗对话框 / 搜索 / 快速打开 / 命令面板之后：
     /// 那几层各自会先把按键吞掉，于是设置页只可能从**正文模式**打开。这条约束是
     /// 有意的 —— 页面占满正文区，若从搜索条上面再叠一层，用户按 `Esc` 之后会
     /// 落到「搜索条还在、但页面没了」的中间态，而他记不住那是怎么来的。
@@ -10327,7 +10441,7 @@ pub enum ScrollOp {
     /// 两者可以同时存在（用户可以在浮层里挑文件的同时看着大纲）。所以它在
     /// `key_ops` 里排在快速打开那一段**之前**判断。
     ///
-    /// # 它**被**关窗面板吞掉
+    /// # 它**被**关窗对话框吞掉
     ///
     /// 那个面板在 `handle_key` 里把 `Ctrl`/`Shift` 归零，所以 `Ctrl+Shift+O` 到不了
     /// 这里 —— 既有行为，与 `Ctrl+B` / `Ctrl+Shift+F` 相同。
@@ -10460,7 +10574,7 @@ pub enum EditKey {
 /// 否则「面板上按 S 不进文档、但字符 s 进了」。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CharRoute {
-    /// 菜单 / 关窗确认面板：字符一律吞掉。
+    /// 菜单 / 关窗对话框：字符一律吞掉。
     Swallow,
     /// **P1**：设置页（进搜索词；页面里列表有焦点时由 `Page::char` 再吞一次）。
     Settings,
@@ -10720,27 +10834,28 @@ fn menu_key_event(hwnd: HWND, vk: u16, ctrl: bool, shift: bool, alt: bool) -> Me
 /// 中文输入法下 `WM_CHAR` 对这些键的语义不稳（有的 IME 会吐 `\r`，有的什么都不吐，
 /// 有的把 `\x08` 当成「删掉一个拼音字母」）。按键路径由虚拟键决定，与 IME 无关。
 ///
-/// # 关窗确认面板是否开着（`key_ops` 的唯一查询点）
+/// # 关窗确认对话框是否开着（`key_ops` 的唯一查询点）
 ///
 /// `wnd_proc` / `key_ops` 是裸函数，拿不到 `&WindowRun`；而 `AppState` 本来就是
 /// 「窗口过程能看到的状态」的唯一位置（与 `prompt` / `save_status` 同一条纪律）。
-/// `WindowRun::asking_close` 是**主线程**的权威值，`AppState::close_prompt` 是它的
+/// `WindowRun::asking_close` 是**主线程**的权威值，`AppState::close_dialog` 是它的
 /// 镜像 —— 两处只在 [`note_close_prompt`] 一个函数里一起改，所以不会分叉。
 ///
-/// # `Tab` 在**四种模式**下各自是什么（0.2，契约表）
+/// # `Tab` 在**四种模式**下各自是什么（0.2 的契约表，P6 重做时更新了一行）
 ///
 /// | 模式 | `Tab` | `Shift+Tab` | 拦在哪 |
 /// |---|---|---|---|
 /// | **正文**（默认） | 在光标处插入一级缩进（真 `\t` 或 N 空格） | 剪掉当前行行首一级缩进 | 这个函数**末尾**的 `VK_TAB` 分支 |
 /// | **输入条**（`Ctrl+G` 跳转行，`prompt_open`） | 吞掉（无动作） | 吞掉 | 第一个 `if prompt_open` |
 /// | **搜索条**（`Ctrl+F` / `Ctrl+H`，`search_open`） | 替换条：切「查找/替换为」字段；查找条：吞掉 | 与 `Tab` 相同 | 第三个 `if search_open()` |
-/// | **关窗确认面板**（`WM_CLOSE` 之后） | 吞掉（面板只认 `S` / `N` / `Esc`） | 吞掉 | 第二个 `if close_prompt_open()` |
+/// | **关窗确认对话框**（`WM_CLOSE` 之后） | 焦点移到下一个按钮 | 焦点移到上一个按钮 | 第二个 `if close_prompt_open()` |
 ///
-/// 后三行**都是本批次之前就有的行为，一行没改** —— 0.2 只补「正文里 `Tab` 什么都
-/// 不做」这一个缺口。纪律：`Tab` 的分支必须写在**正文那一段**（所有模式拦截之后），
-/// 一旦挪到前面，输入条里按 `Tab` 就会往文档里插一个缩进，而搜索条里按 `Tab`
-/// 会既切字段又插缩进。三条回归测试（见本文件 `mod tests` 的
-/// `tab_never_reaches_the_document_in_any_intercepting_mode`）钉住这件事。
+/// 最后一行在 **P6 重做**时从「吞掉」改成了「移动焦点」：那时它从一条提示条变成了
+/// 一个有三个按钮的对话框，而「`Tab` 在对话框里什么也不做」是没有道理的。
+/// 另外三行**一行没改**。纪律仍然成立：`Tab` 的分支必须写在**正文那一段**（所有
+/// 模式拦截之后），一旦挪到前面，输入条里按 `Tab` 就会往文档里插一个缩进，而搜索条
+/// 里按 `Tab` 会既切字段又插缩进（回归测试见 `mod tests` 的
+/// `tab_never_reaches_the_document_in_any_intercepting_mode`）。
 ///
 /// # 批次 1.2：`Ctrl+Tab` / `Ctrl+W` 是**另外两个键**，不受这张表约束
 ///
@@ -10754,9 +10869,9 @@ fn menu_key_event(hwnd: HWND, vk: u16, ctrl: bool, shift: bool, alt: bool) -> Me
 /// |---|---|
 /// | 输入条（`Ctrl+G`） | 用户正在输入一个行号，切标签会让「按 Enter 跳到哪一行」这个问题的对象消失 |
 /// | 搜索条（`Ctrl+F`/`H`） | 同上：搜索的范围属于**当前**文档，切走之后「共 N 处」就成了另一个文件的数 |
-/// | 关窗确认面板 | 那是一个**待回答的问题**，不该被「关掉一个标签」悄悄解雇 |
+/// | 关窗对话框 | 那是一个**待回答的问题**，不该被「关掉一个标签」悄悄解雇 |
 fn close_prompt_open() -> bool {
-    with_cell(|c| c.state.as_ref().is_some_and(|s| s.close_prompt.is_some()))
+    with_cell(|c| c.state.as_ref().is_some_and(|s| s.close_dialog.is_some()))
 }
 
 /// **P7**：搜索条开着吗（第三级模式拦截的唯一查询点）。
@@ -10864,7 +10979,14 @@ fn search_replace_mode() -> bool {
     })
 }
 
-/// 打开 / 关闭关窗确认面板（唯一的写入点，两处状态一起改）。
+/// 打开 / 关闭关窗确认**对话框**（唯一的写入点，两处状态一起改）。
+///
+/// # 打开时**重置焦点与悬停**，关闭时整个 `Dialog` 一起丢掉
+///
+/// 焦点回到第一个按钮（`保存`）是刻意的：对话框问的是「要保存吗」，用户按下
+/// 关闭键时的意图就是「存完了关」；把焦点留在上一次按过的「放弃修改」上，
+/// 会让一个 `Enter` 丢掉数据。关闭时连 `Dialog` 一起丢（不只是清几何）——
+/// 命中测试读的是上一帧的几何，留着一个看不见的对话框就会留下一个看不见但点得到的按钮。
 fn note_close_prompt(run: &mut WindowRun, open: bool) {
     run.asking_close = open;
     // **A06**：打开这一刻冻结上下文；回答时不再看 active。
@@ -10873,9 +10995,9 @@ fn note_close_prompt(run: &mut WindowRun, open: bool) {
         let Some(s) = c.state.as_mut() else {
             return;
         };
-        s.close_prompt = open.then(|| {
+        s.close_dialog = open.then(|| {
             let name = s.status_parts.file_name.clone();
-            view::to_wide(&crate::close::CloseChoice::panel_text(&name))
+            crate::close::Dialog::new(&name)
         });
         s.pending = DirtyRegion::body_only();
     });
@@ -10936,18 +11058,43 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
         };
     }
 
-    // **P6**：关窗确认面板开着时，键盘只回答那个问题。
+    // **P6（重做）**：关窗确认**对话框**开着时，键盘只回答那个问题。
     //
-    // 两个理由：
-    // ① 否则用户在面板上打 `s` 会**同时**输入一个字符进文档（`WM_CHAR` 不看面板）——
-    //    而那个 `s` 还同时是「保存并退出」。
-    // ② 面板上给的是三个键（S / N / Esc），其余一律吞掉：一个开着的问题不该被
-    //    「随便按了个键」解雇。
-    // **A06**：关窗确认面板是**最高优先级**的输入模式，必须排在预览/大纲/结果之前。
-    // 面板只认 `S` / `N` / `Esc`；其余一律吞掉。`WM_CHAR` 走同一张 `CharRoute` 表。
+    // 三个理由：
+    // ① 否则用户在对话框上打 `s` 会**同时**输入一个字符进文档（`WM_CHAR` 不看对话框）——
+    //    而那个 `s` 还同时是「保存」这个按钮的加速键。
+    // ② 一个开着的问题不该被「随便按了个键」解雇 —— 除此之外的键一律吞掉。
+    // ③ 但它**不再**是一条只能按键回答的提示条：`Tab` / `←` `→` 移动焦点、
+    //    `Enter` / 空格按当前焦点那个按钮。这三条是用户「像用对话框那样用它」的前提，
+    //    也是本模块从提示条改成对话框时必须一起加上的东西。
+    //
+    // **A06**：它是**最高优先级**的输入模式，必须排在预览/大纲/结果之前。
+    // `WM_CHAR` 走同一张 `CharRoute` 表（对话框开着时一个字符都不进文档）。
     if close_prompt_open() {
+        // `Esc` = 取消（按钮 `取消` 的加速键）。它**先**判：`Esc` 在对话框里永远
+        // 是「离开这个问题」，不受焦点在哪一格影响。
         if vk == K::VK_ESCAPE.0 {
             return vec![ScrollOp::CancelClose];
+        }
+        // **修饰键归零**：`handle_key` 在对话框开着时已经把 `Ctrl` / `Shift` 归零
+        // （见那里的注释），所以下面这几个 `!ctrl && !alt` 在真实路径上恒成立 ——
+        // 它们守的是**直接调用 `key_ops`** 的那条路（单测，以及将来别的调用点）：
+        // `Ctrl+Tab` 不能因为「`vk` 恰好是 Tab」就变成一次焦点移动。
+        let plain = !ctrl && !alt;
+        if plain && vk == K::VK_TAB.0 {
+            // `Shift+Tab` 反向（与 `←` 相同），与系统对话框一致。
+            return vec![ScrollOp::DialogFocus(if shift { -1 } else { 1 })];
+        }
+        if plain {
+            match vk {
+                v if v == K::VK_LEFT.0 => return vec![ScrollOp::DialogFocus(-1)],
+                v if v == K::VK_RIGHT.0 => return vec![ScrollOp::DialogFocus(1)],
+                // 空格在 `WM_KEYDOWN` 里是 `VK_SPACE`（字符那一份 `' '` 被 `char_route` 吞掉）。
+                v if v == K::VK_RETURN.0 || v == K::VK_SPACE.0 => {
+                    return vec![ScrollOp::DialogConfirm]
+                }
+                _ => {}
+            }
         }
         let ch = match vk {
             v if v == K::VK_S.0 => Some('s'),
@@ -10960,7 +11107,7 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
         };
     }
 
-    // **P1（SETTINGS-PLAN §6）**：设置页是**真模态**（与关窗面板同一个形状）。
+    // **P1（SETTINGS-PLAN §6）**：设置页是**真模态**（与关窗对话框同一个形状）。
     //
     // 它只认 `settings_page::key_action` 定义的那几个键，其余一律吞掉 ——
     // 否则用户在「搜索设置」时敲的字会插进正文，而那时他正盯着页面，看不见那个
@@ -10976,9 +11123,9 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
     //
     // # 为什么它排在**三层拦截之前**
     //
-    // 另外三档（关窗面板 / 输入条 / 搜索条）各自占着顶部那一行，而项目搜索的
+    // 另外三档（关窗对话框 / 输入条 / 搜索条）各自占着顶部那一行，而项目搜索的
     // 结果列表占的是**左边一列** —— 两者不争同一块像素，所以「搜索条开着时按
-    // `Ctrl+Shift+F`」这件事没有理由被吞掉。唯一例外是关窗面板（它问的是一个
+    // `Ctrl+Shift+F`」这件事没有理由被吞掉。唯一例外是关窗对话框（它问的是一个
     // 必须现在回答的问题，见下面那一段的早返回）—— 那一段在本行之前，所以
     // 面板开着时这个键到不了这里。
     //
@@ -10999,7 +11146,7 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
     //
     // 理由与它逐字相同：大纲占的是**左边一列**，而三层拦截管的是顶部那一行 /
     // 一个必须现在回答的问题 —— 两者不争同一块像素，所以「搜索条开着时按
-    // `Ctrl+Shift+O`」不该被吞掉。而关窗面板那一支在 `handle_key` 里已经把
+    // `Ctrl+Shift+O`」不该被吞掉。而关窗对话框那一支在 `handle_key` 里已经把
     // `Ctrl`/`Shift` 归零，所以面板开着时这个键到不了这里。
     if ctrl && shift && vk == K::VK_O.0 {
         return vec![ScrollOp::OpenOutline];
@@ -11009,7 +11156,7 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
     // # 位置：与 `Ctrl+Shift+F` / `Ctrl+Shift+O` 并列，在**三层拦截之前**
     //
     // 理由与它们逐字相同：预览占的是**右边一列**，而三层拦截管的是顶部那一行 /
-    // 一个必须现在回答的问题 —— 两者不争同一块像素。而关窗面板那一支在 `handle_key`
+    // 一个必须现在回答的问题 —— 两者不争同一块像素。而关窗对话框那一支在 `handle_key`
     // 里已经把 `Ctrl`/`Shift` 归零，所以面板开着时这个键到不了这里。
     //
     // # 为什么不是 `Ctrl+Shift+P`
@@ -11082,7 +11229,7 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
         }
     }
 
-    // **P7**：搜索条是**第三级**模式拦截（关窗面板 > 输入条 > 搜索条）。
+    // **P7**：搜索条是**第三级**模式拦截（关窗对话框 > 输入条 > 搜索条）。
     //
     // 判据与理由见 `crate::search_panel` 的模块文档「三层模式拦截」一节；这里只
     // 做一件事：把键交给那个**纯函数**，把结果包成 `ScrollOp`。三条纪律：
@@ -11147,7 +11294,7 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
         };
     }
 
-    // **批次 2.2**：快速打开是**第四级**模式拦截（关窗面板 > 输入条 > 搜索条 > 快速打开）。
+    // **批次 2.2**：快速打开是**第四级**模式拦截（关窗对话框 > 输入条 > 搜索条 > 快速打开）。
     //
     // # 为什么它排在搜索条之后
     //
@@ -11266,13 +11413,13 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
             //
             // # 为什么它排在模式拦截**之后**、却仍然对它们生效
             //
-            // 上面三层拦截（输入条 / 关窗面板 / 搜索条）各自 `return` 过了，所以
+            // 上面三层拦截（输入条 / 关窗对话框 / 搜索条）各自 `return` 过了，所以
             // 走到这里的 `Ctrl+Tab` 一定来自「没有开任何面板」的正文模式 ——
             // **不对**，那三层是对 `Tab` 而言的：输入条那层只认
             // `Return/Esc/Backspace`，所以 `Ctrl+Tab` 在输入条开着时会被**吞掉**
             // （返回空 `Vec`）。这是有意的：输入条开着时用户正在输入一个行号，
             // 那时切标签会让「按 Enter 跳到哪一行」这个问题的对象消失。
-            // 搜索条与关窗面板同理（后者的理由更强：那是一个待回答的问题）。
+            // 搜索条与关窗对话框同理（后者的理由更强：那是一个待回答的问题）。
             // **阶段六批次 2（FR-8.3.12）**：`Ctrl+1`…`Ctrl+9` 直接切标签。
             // `Ctrl+9` = 最后一个；`key_ops` 看不到标签数，所以用 `usize::MAX`
             // 作哨兵，由 `run_op` 解析。
@@ -11299,7 +11446,7 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
             // **批次 2.2（PLAN §4 / FR-6.2）**：`Ctrl+P` 打开快速打开。
             //
             // 位置与其他「窗口布局」那一类（`Ctrl+B` / `Ctrl+Tab` / `Ctrl+W`）
-            // 相邻。它排在三层模式拦截**之后**，所以输入条 / 搜索条 / 关窗面板
+            // 相邻。它排在三层模式拦截**之后**，所以输入条 / 搜索条 / 关窗对话框
             // 开着时它被吞掉 —— 理由见 `open_quick_open` 的文档（三者都会争
             // 正文区顶部那一条通道）。
             v if v == K::VK_P.0 && shift => out.push(ScrollOp::OpenPalette),
@@ -11372,12 +11519,12 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
         //
         // # 为什么这个分支必须在这里（`key_ops` 的**最末尾**）
         //
-        // 上面三层模式拦截（输入条 → 关窗面板 → 搜索条）都已经 `return` 过了，
+        // 上面三层模式拦截（输入条 → 关窗对话框 → 搜索条）都已经 `return` 过了，
         // 走到这里的一定是「正文」。把它写在更前面就会污染那三层：
         // ① 输入条开着时 `Tab` 会变成「往文档里插一个缩进」而不只是被吞掉；
         // ② 搜索条（替换模式）开着时 `Tab` 会**既**切字段**又**改文档 ——
         //    用户在「替换为」框里按 `Tab` 结果正文多了一个缩进，是最后才会被发现的坑；
-        // ③ 关窗面板开着时 `Tab` 会改一个马上要退出的文档。
+        // ③ 关窗对话框开着时 `Tab` 会改一个马上要退出的文档。
         // 三条都有回归测试（`tab_never_reaches_the_document_in_any_intercepting_mode`）。
         //
         // # 为什么 `Shift+Tab` 与 `Tab` 共用这个分支
@@ -11421,7 +11568,7 @@ fn handle_key(hwnd: HWND, wparam: WPARAM, _lparam: LPARAM) {
     // `key_ops` 是纯函数（可单测），而 `GetKeyState` 不是。
     let alt = pressed(0x12);
     let prompt_open = with_cell(|c| c.state.as_ref().is_some_and(|s| s.prompt.is_some()));
-    // **P6**：关窗面板开着时，`Ctrl` / `Shift` 不参与解释（面板只认 S / N / Esc）——
+    // **P6**：关窗对话框开着时，`Ctrl` / `Shift` 不参与解释（面板只认 S / N / Esc）——
     // 否则 `Ctrl+N` 在面板上会是「不保存退出」，而用户的意图可能是「新建」。
     let (ctrl, shift) = if close_prompt_open() {
         (false, false)
@@ -11949,6 +12096,37 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
         }
         ScrollOp::RequestClose => request_close(hwnd, run),
         ScrollOp::CloseChoice(c) => apply_close_choice(hwnd, run, c),
+        // **P6（重做）**：对话框的焦点走一格 / 按下当前焦点那个按钮。
+        //
+        // 两条都只在对话框真的开着时生效（`Dialog` 已经从 `AppState` 里拿掉时是
+        // 一次 no-op）：邮箱里可能还躺着一条对话框关掉之前投进来的焦点请求，
+        // 而它不该在对话框已经消失之后再动任何东西。
+        ScrollOp::DialogFocus(delta) => {
+            let moved = with_cell(|c| {
+                let Some(s) = c.state.as_mut() else {
+                    return false;
+                };
+                let Some(dialog) = s.close_dialog.as_mut() else {
+                    return false;
+                };
+                dialog.move_focus(delta);
+                true
+            });
+            if moved {
+                invalidate(hwnd, DirtyRegion::body_only());
+            }
+        }
+        ScrollOp::DialogConfirm => {
+            let focused = with_cell(|c| {
+                c.state
+                    .as_ref()
+                    .and_then(|s| s.close_dialog.as_ref())
+                    .map(|d| d.focused())
+            });
+            if let Some(choice) = focused {
+                apply_close_choice(hwnd, run, choice);
+            }
+        }
         ScrollOp::CancelClose => {
             // **A02**：Esc 必须把「这次问的是谁」一起取消。只关面板会留下
             // `closing_tab`/`close_session`，下一次关窗的 S/N 会配对上一次的标签。
@@ -12317,6 +12495,98 @@ fn apply_edit(hwnd: HWND, run: &mut WindowRun, key: EditKey) {
     }
 
     // ③ 重排一屏 + ④ 视口跟随 + 状态栏。两者共用同一个函数，鼠标路径也调它。
+    refollow(hwnd, run, edit_us);
+}
+
+// ── **输入法（TSF）**：合成串的绘制镜像 + 上屏 ─────────────────────────────
+
+/// **TSF**：光标矩形（**客户区**坐标）—— `crate::tsf` 的 `GetTextExt` 的唯一输入。
+///
+/// 读 `AppState::caret_client`（由 `paint` 每帧写回）。TSF 侧再 `ClientToScreen`，
+/// 所以这里不需要窗口句柄，也就不存在「回调里拿了 `HWND` 却不能用」的问题。
+fn current_caret_screen_rect() -> Option<(i32, i32, i32, i32)> {
+    with_cell(|c| c.state.as_ref().and_then(|s| s.caret_client))
+}
+
+/// **TSF**：主线程在消息间隙调一次 —— 把输入法写进合成串的文字搬到屏幕上。
+///
+/// # 两件事，顺序不能反
+///
+/// 1. **上屏**（`take_committed`）：输入法结束了合成、给出了终稿 → 走唯一的写路径
+///    （`insert_committed_text`）进文档。它可能再投一个动作，所以放在前面。
+/// 2. **合成串的镜像**（`take_dirty` + `composition`）：正在拼的字画在光标处。
+///
+/// # 为什么用「取脏位」而不是每次都比字符串
+///
+/// `Composition` 每敲一个字母都会变，而 `poll_tsf` 每条消息都被调用一次
+/// （鼠标移动、绘制……）。比较一次 `Vec<u16>` 是 O(n) 的，而脏位是一次原子读。
+/// 脏位置位之后才 clone 那十几个字 —— 代价落在「真的变了」的那几次上。
+pub fn poll_tsf(hwnd: HWND, run: &mut WindowRun) {
+    if !crate::tsf::enabled() {
+        return;
+    }
+    if let Some(text) = crate::tsf::take_committed() {
+        insert_committed_text(hwnd, run, &text);
+    }
+    if crate::tsf::take_dirty() {
+        let composing = crate::tsf::composition();
+        let changed = with_cell(|c| {
+            let Some(s) = c.state.as_mut() else {
+                return false;
+            };
+            if s.composing == composing {
+                return false;
+            }
+            s.composing = composing;
+            true
+        });
+        if changed {
+            invalidate(hwnd, DirtyRegion::body_only());
+        }
+    }
+}
+
+/// **TSF**：把一段「输入法上屏的文本」插到光标处。
+///
+/// # 为什么它不是另一个 `apply_edit`
+///
+/// 它走的是与 `Ctrl+V` **完全相同**的一步（`Editor::insert`），只是内容来自输入法
+/// 而不是剪贴板；收尾的三步（清提示 / 大纲作废 / `refollow`）也逐字相同。
+/// 单独一个函数是因为 `EditKey` 是 `Copy` 的按键枚举，塞不进一个 `String`。
+///
+/// 中途没有任何「合成串」的痕迹：合成串住在 `crate::tsf` 里，上屏这一刻才变成
+/// 文档里的字 —— 于是撤销栈看到的是「一次普通的插入」（`Ctrl+Z` 一次就撤掉它）。
+fn insert_committed_text(hwnd: HWND, run: &mut WindowRun, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    let Some(buf) = run.documents.active_mut() else {
+        return;
+    };
+    let Some(ed) = buf.editing.as_mut() else {
+        return;
+    };
+    let Some(doc) = buf.opened.doc.as_mut() else {
+        return;
+    };
+    crate::crash::breadcrumb("ime-commit", ed.editor.offset(), doc.len());
+    let normalized = crate::editor::normalize_paste(text.as_bytes(), ed.editor.eol);
+    let outcome = ed.editor.insert(doc, &normalized);
+    let edit_us = 0u64;
+    match outcome {
+        crate::editor::EditOutcome::Rejected { reason } => {
+            // 只读文档：与按键路径同一条口径 —— 必须给提示，不能静默无效。
+            set_notice(reason);
+            update_status_position(hwnd, run);
+            invalidate(hwnd, DirtyRegion::status_only());
+            return;
+        }
+        crate::editor::EditOutcome::Unchanged => {}
+        crate::editor::EditOutcome::Replaced { .. } => {
+            clear_notice();
+            run.outline_dirty = true;
+        }
+    }
     refollow(hwnd, run, edit_us);
 }
 
@@ -13280,7 +13550,7 @@ fn apply_click(
     ctrl: bool,
     shift: bool,
 ) {
-    // **A06**：关窗确认面板是真模态 —— 点标签/树/工具栏/正文一律吞掉。
+    // **A06**：关窗对话框是真模态 —— 点标签/树/工具栏/正文一律吞掉。
     // 否则面板问 A、用户点 B 之后按 N，回答会作用到 B（或关掉 A 的标签）。
     if run.asking_close {
         return;
@@ -13290,7 +13560,7 @@ fn apply_click(
     //
     // 为什么它排在 `scrollbar_click` / `chrome_click` 之前：页面盖住了正文区的
     // 滚动条与工具栏下方的区域，而「盖住的东西不该还能点」只有一处实现
-    // 才不会有漏网之鱼（与关窗面板同一个理由）。
+    // 才不会有漏网之鱼（与关窗对话框同一个理由）。
     if settings_open() {
         if !drag {
             settings_click(hwnd, run, x, y);
@@ -14716,7 +14986,7 @@ pub fn poll_save(hwnd: HWND, run: &mut WindowRun) -> bool {
             update_status_position(hwnd, run);
             invalidate(hwnd, DirtyRegion::status_only());
             // **P6**：为退出而保存却失败了 → **不能退出**（需求原文），
-            // 关窗面板重新出现，用户至少知道自己还在文档里。
+            // 关窗对话框重新出现，用户至少知道自己还在文档里。
             then_maybe_quit(run, false, e.is_cancelled(), edited_during);
         }
     }
@@ -14725,7 +14995,7 @@ pub fn poll_save(hwnd: HWND, run: &mut WindowRun) -> bool {
 
 /// 「为退出而保存」结束之后的第二个决策（`close::decide_after_save`）。
 ///
-/// 成功且期间没有新编辑 → 退出；否则**留在文档里**并把关窗面板重新弹出来 ——
+/// 成功且期间没有新编辑 → 退出；否则**留在文档里**并把关窗对话框重新弹出来 ——
 /// 需求原文：「保存失败时**不能**退出，回到文档并报错」。
 fn then_maybe_quit(run: &mut WindowRun, ok: bool, cancelled: bool, edited_during: bool) {
     // **A01**：关窗会话正等这一次「保存并继续」。
@@ -14778,7 +15048,7 @@ fn then_maybe_quit(run: &mut WindowRun, ok: bool, cancelled: bool, edited_during
             // 「保存结果的状态栏重绘」**之后**才走到这里。于是那句
             // `pending = body_only` 会一直躺在账本上，直到下一次鼠标移动 /
             // 按键才被某个 `invalidate` 顺带画出来 —— 用户看到的是「保存失败，
-            // 但关窗面板没回来」。这里补一次正文重绘。
+            // 但关窗对话框没回来」。这里补一次正文重绘。
             refresh_tabs(run);
             invalidate(run.hwnd, DirtyRegion::body_only());
         }
@@ -15601,9 +15871,9 @@ pub fn offer_backup(hwnd: HWND, run: &mut WindowRun) {
         let Some(s) = c.state.as_mut() else {
             return;
         };
-        // 正文区顶部那一条（与关窗面板同一个位置）。状态栏放不下完整文案，
+        // 正文区顶部那一条（与关窗对话框同一个位置）。状态栏放不下完整文案，
         // 用短句（见 `recovery::notice_short`）。
-        s.close_prompt = None;
+        s.close_dialog = None;
         s.backup_notice = Some(view::to_wide(&long));
         s.save_status = Some(crate::recovery::notice_short().to_string());
         s.pending = DirtyRegion::whole();
@@ -16226,6 +16496,8 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
         outline_panel,
         preview_panel,
         settings_panel,
+        close_dialog,
+        composing,
         menu_state,
         toolbar_ctx,
         toolbar_path,
@@ -16251,17 +16523,18 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
                 s.convert.as_ref().map(|c| (c.percent, c.paused)),
                 s.message.clone(),
                 s.pending,
-                // **P6**：正文区顶部那一条的优先级 ——
-                // 关窗面板 > 备份提示 > `Ctrl+G` 输入条。
+                // **P6（重做）**：关窗对话框**不再**占正文区顶部那条通道 —— 它有
+                // 自己的绘制路径（居中卡片 + 三个按钮）。这条链因此只剩三档：
+                // 备份提示 > `Ctrl+G` 输入条 > 搜索条，与
+                // `tabbar::TopChannel::ORDER` 一一对应。
                 //
-                // 三条都是「正文区顶部的一条字」，共用一个绘制通道（`Frame::prompt`）。
-                // 关窗面板排在最前是因为它要求用户**现在**做一个决定；备份提示其次
-                // （用户刚打开文件，还没动手）；输入条最后（它是用户自己叫出来的）。
-                s.close_prompt
+                // 历史：P6 最初把关窗提示条排在这条链的最前面，于是标签栏要让位；
+                // 用户说「不是在上面显示一个提示，而是弹出对话框」之后，「谁占着
+                // 顶部那一条」这个问题里就没有它了。
+                s.backup_notice
                     .clone()
-                    .or_else(|| s.backup_notice.clone())
                     .or_else(|| s.prompt.as_ref().map(|p| p.display.clone()))
-                    // **P7**：搜索条排在最后（关窗面板 > 备份提示 > 输入条 > 搜索条）。
+                    // **P7**：搜索条排在最后（备份提示 > 输入条 > 搜索条）。
                     //
                     // **批次 1.2**：这个顺序现在是 `tabbar::TopChannel::ORDER` 的
                     // **复制品** —— `refresh_tabs` 用那张表决定标签栏让不让位，两处
@@ -16299,6 +16572,11 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
                 s.preview.clone(),
                 // **P1**：设置页的绘制镜像（同一条纪律，也只装一屏）。
                 s.settings.clone(),
+                // **P6（重做）**：关窗对话框的绘制镜像 —— 与别的字段**同一次加锁**取，
+                // 否则一帧里可能画出「焦点在保存 + 悬停在不保存」这种来自两个时刻的组合。
+                s.close_dialog.clone(),
+                // **TSF**：正在合成的串（同一次加锁取，否则一帧里可能画出两段不同的拼音）。
+                s.composing.clone(),
                 // **阶段六批次 3**：菜单层状态（Copy，五个字段）。
                 s.menu,
                 // **阶段六批次 4**：工具栏读的最新可用态 + 完整路径。
@@ -16402,9 +16680,11 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
     let tabs_frame = tabs.as_ref().map(|strip| {
         // 顶部通道被占 ⇒ `layout` 返回空布局 ⇒ `is_visible()` 为假 ⇒ 不画。
         // 「谁赢」的判据只有 `tabbar::TopChannel::winner` 一处（它读的是
-        // `AppState` 当前的四个 `Option`，与 `prompt` 那条 `.or_else()` 链同源）。
+        // `AppState` 当前的那三个 `Option`，与 `prompt` 那条 `.or_else()` 链同源）。
+        //
+        // **P6 重做**：关窗对话框**不在**这张表里 —— 它画在正文区正中，不与标签栏
+        // 争同一块像素（见 `crate::close` 的模块文档）。
         let top = crate::tabbar::TopChannel::winner(
-            close_prompt_open(),
             with_cell(|c| {
                 c.state
                     .as_ref()
@@ -16740,6 +17020,62 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
             }
         }
     });
+    // ── **P6（重做）**：关窗对话框的几何按**这一帧**的正文区算 ─────────────
+    //
+    // # 为什么每帧重算（而不是打开时算一次）
+    //
+    // 窗口可能在对话框开着的时候被拖动 / 缩放（`WM_SIZE` 后 `paint` 会重跑）。
+    // 若几何是打开那一刻算的，用户把一个窄窗口拉宽之后会看到卡片停在原来的位置，
+    // 而鼠标点的却是**新**位置 —— 那不是"看起来不居中"，而是"点不中"。
+    //
+    // # 为什么写回 `AppState` 的是同一份
+    //
+    // `Dialog::layout` 既是**画的输入**也是**命中测试的输入**（`WM_LBUTTONDOWN` /
+    // `WM_MOUSEMOVE` 只认它）。写回一次、用两处，于是两者不可能分叉。
+    let mut close_dialog = close_dialog;
+    if let Some(dialog) = close_dialog.as_mut() {
+        let body_top = chrome_body_top(hwnd);
+        let body_right = preview_panel
+            .as_ref()
+            .and_then(|p| p.panel)
+            .map(|p| p.left)
+            .unwrap_or(w)
+            .max(tab_left)
+            .min(w);
+        let body = crate::chrome::Rect {
+            left: tab_left,
+            top: body_top,
+            right: body_right,
+            bottom: (h - view::scaled_status_bar_height(scale)).max(body_top),
+        };
+        dialog.layout = crate::close::layout(body, scale);
+        // 诊断（`PDC_DEBUG_DIALOG=1`）：这一帧用的正文区、缩放与卡片矩形。
+        // 截图脚本靠它核对「卡片真的居中」（`research/gui-mode/shot-close-dialog.ps1`）。
+        if std::env::var_os("PDC_DEBUG_DIALOG").is_some() {
+            eprintln!(
+                "dialog: client={}x{} scale={} body=({},{})-({},{}) panel=({},{})-({},{})",
+                w,
+                h,
+                scale,
+                body.left,
+                body.top,
+                body.right,
+                body.bottom,
+                dialog.layout.panel.left,
+                dialog.layout.panel.top,
+                dialog.layout.panel.right,
+                dialog.layout.panel.bottom
+            );
+        }
+        let layout = dialog.layout;
+        with_cell(|c| {
+            if let Some(s) = c.state.as_mut() {
+                if let Some(live) = s.close_dialog.as_mut() {
+                    live.layout = layout;
+                }
+            }
+        });
+    }
     let frame = Frame {
         status: &status,
         rows: &rows,
@@ -16766,9 +17102,14 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
             .unwrap_or(0),
         dirty,
         prompt: prompt.as_deref(),
+        // **P6（重做）**：对话框（`None` = 这一帧没有对话框）。几何已经在上面
+        // 按本帧正文区算好并写回 `AppState`，`view` 只照抄。
+        dialog: close_dialog.as_ref(),
         selection_rows: &selection_rows,
         caret_rect: caret_px,
         extra_caret_rects: &extra_caret_px,
+        // **TSF**：合成串（None = 没在合成）。坐标由 caret_rect 给，这一层只画。
+        composing: composing.as_deref(),
         // **P8**：这一屏的颜色区间（与 `rows` 平行，见 `Frame::colours`）。
         colours: &colours,
         // **批次 0.4**：整套主题（语法色 + 界面色）。绘制层只认它，
@@ -16875,6 +17216,13 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
             stats.tab_bar_height
         };
         let shifted = (caret.0, caret.1 + above, caret.2, caret.3);
+        // **TSF**：这一帧的光标矩形（客户区坐标）写回 `AppState` —— TSF 的
+        // `GetTextExt` 在任意回调里读它（它不允许重排一屏去算光标，见字段文档）。
+        with_cell(|c| {
+            if let Some(s) = c.state.as_mut() {
+                s.caret_client = Some(shifted);
+            }
+        });
         if let Some(point) = crate::ime::composition_point(Some(shifted), (0, 0)) {
             // 先问「变了没有」，并在**同一次加锁**里写回新值 —— 分两次加锁会让
             // 「比较」与「记录」之间插进别的帧，于是同一点被设置两遍。
@@ -19606,11 +19954,11 @@ mod tests {
 
     #[test]
     fn tab_in_the_body_inserts_an_indent_and_shift_tab_outdents() {
-        // 前提：正文模式下三层拦截都不生效（关窗面板没开、搜索条没开、输入条没开）。
+        // 前提：正文模式下三层拦截都不生效（关窗对话框没开、搜索条没开、输入条没开）。
         let gate = with_cell_test();
         with_cell(|c| {
             if let Some(s) = c.state.as_mut() {
-                s.close_prompt = None;
+                s.close_dialog = None;
                 s.search_bar = None;
                 s.prompt = None;
             }
@@ -19733,7 +20081,7 @@ mod tests {
         // ② 搜索条开着：替换条切字段、查找条吞掉；两种都不能碰正文。
         with_cell(|c| {
             if let Some(s) = c.state.as_mut() {
-                s.close_prompt = None;
+                s.close_dialog = None;
                 s.search_bar = Some(SearchBar {
                     panel: crate::search_panel::Panel::new(true),
                     display: view::to_wide("查找："),
@@ -19765,24 +20113,45 @@ mod tests {
             );
         }
 
-        // ③ 关窗确认面板开着：保持现状 —— 除 S / N / Esc 外一律吞掉。
+        // ③ 关窗确认对话框开着：`Tab` / `Shift+Tab` 改成**移动焦点**（P6 重做）。
+        //
+        // 它仍然是「不能进正文」—— 只是不再被吞掉，而是变成一条对话框内的动作
+        // （`DialogFocus`）。这一条与「对话框像对话框那样用」是同一件事：
+        // 三个按钮、一个焦点、`Tab` 换焦点、`Enter` 按下它。
         with_cell(|c| {
             if let Some(s) = c.state.as_mut() {
                 s.search_bar = None;
-                s.close_prompt = Some(view::to_wide("要保存吗？（S / N / Esc）"));
+                s.close_dialog = Some(crate::close::Dialog::new("测试.txt"));
             }
         });
-        for shift in [false, true] {
-            assert!(
-                key_ops(VK_TAB, false, shift, false, false).is_empty(),
-                "关窗面板上 Tab（shift={shift}）必须被吞掉，不能改一个马上要退出的文档"
+        for (shift, want) in [(false, 1), (true, -1)] {
+            assert_eq!(
+                key_ops(VK_TAB, false, shift, false, false),
+                vec![ScrollOp::DialogFocus(want)],
+                "关窗对话框上 Tab（shift={shift}）必须是焦点移动，绝不能进正文"
             );
         }
+        // `Enter` = 按下当前焦点那个按钮；`←` `→` 也是焦点移动。
+        // （`VK_RETURN` / `VK_LEFT` / `VK_RIGHT` 在本测试里就地写数值 —— 与
+        // `VK_TAB` 同一条纪律：单测不引 `windows` 常量，改的是「这个键位是否被认」，
+        // 不是「枚举叫什么」。）
+        assert_eq!(
+            key_ops(0x0D, false, false, false, false),
+            vec![ScrollOp::DialogConfirm]
+        );
+        assert_eq!(
+            key_ops(0x25, false, false, false, false),
+            vec![ScrollOp::DialogFocus(-1)]
+        );
+        assert_eq!(
+            key_ops(0x27, false, false, false, false),
+            vec![ScrollOp::DialogFocus(1)]
+        );
 
         // 收尾：把面板关掉，免得影响同一二进制里的其它测试。
         with_cell(|c| {
             if let Some(s) = c.state.as_mut() {
-                s.close_prompt = None;
+                s.close_dialog = None;
             }
         });
 
@@ -19805,7 +20174,7 @@ mod tests {
     /// # 它怎么才会红
     ///
     /// 把输入条那段 `if prompt_open { return … }` 改成只吞 `Ctrl` 之外的键 →
-    /// 第 ① 组红。把搜索条 / 快速打开 / 关窗面板任意一段的早返回挪到 `Ctrl` 组之后
+    /// 第 ① 组红。把搜索条 / 快速打开 / 关窗对话框任意一段的早返回挪到 `Ctrl` 组之后
     /// → 对应那一组红。
     #[test]
     fn intercepting_modes_swallow_tab_and_sidebar_keys() {
@@ -19868,26 +20237,26 @@ mod tests {
             );
         }
 
-        // ④ 关窗确认面板。这一层有两重保护：`key_ops` 自己的早返回，
+        // ④ 关窗对话框。这一层有两重保护：`key_ops` 自己的早返回，
         //    以及 `handle_key` 在进 `key_ops` **之前**把 `Ctrl`/`Shift` 归零。
         //    这里测的是 `key_ops` 那一重（归零在 `handle_key`，不经由它）。
         with_cell(|c| {
             if let Some(s) = c.state.as_mut() {
                 s.quick = None;
-                s.close_prompt = Some(view::to_wide("要保存吗？（S / N / Esc）"));
+                s.close_dialog = Some(crate::close::Dialog::new("测试.txt"));
             }
         });
         for (vk, ctrl, shift) in combos {
             assert!(
                 key_ops(vk, ctrl, shift, false, false).is_empty(),
-                "关窗面板开着时 vk={vk} ctrl={ctrl} shift={shift} 必须被吞掉"
+                "关窗对话框开着时 vk={vk} ctrl={ctrl} shift={shift} 必须被吞掉"
             );
         }
 
         // 收尾：回到「什么都没有开」。
         with_cell(|c| {
             if let Some(s) = c.state.as_mut() {
-                s.close_prompt = None;
+                s.close_dialog = None;
             }
         });
         drop(gate);
@@ -23358,7 +23727,7 @@ mod tests {
 
     #[test]
     fn close_prompt_owns_escape_over_overlays() {
-        // **A06**：结果列表 / 预览都排在关窗面板之前过；面板开着时 Esc 必须只取消面板。
+        // **A06**：结果列表 / 预览都排在关窗对话框之前过；面板开着时 Esc 必须只取消面板。
         let gate = with_cell_test();
         let file = projectdocs_testutil::TempPath::with_ext(
             "shell/app",
@@ -23369,7 +23738,7 @@ mod tests {
         let mut run = run_with_one_document(&file);
         with_cell(|c| {
             let s = c.state.as_mut().unwrap();
-            s.close_prompt = Some(view::to_wide("要保存吗？（S / N / Esc）"));
+            s.close_dialog = Some(crate::close::Dialog::new("测试.txt"));
             s.results = Some(view::ResultsPanel {
                 layout: crate::results::Layout::default(),
                 title: vec![],
@@ -23394,12 +23763,14 @@ mod tests {
         assert_eq!(
             key_ops(K::VK_ESCAPE.0, false, false, false, false),
             vec![ScrollOp::CancelClose],
-            "关窗面板必须抢在预览/结果之前收 Esc"
+            "关窗对话框必须抢在预览/结果之前收 Esc"
         );
+        // **P6 重做**：`Enter` 现在是「按下当前焦点那个按钮」（焦点默认在「保存」）——
+        // 关键是它**不能**穿透到结果列表去「打开选中的那一处」。
         assert_eq!(
             key_ops(K::VK_RETURN.0, false, false, false, false),
-            Vec::<ScrollOp>::new(),
-            "面板只认 S/N/Esc，Enter 不能打开结果"
+            vec![ScrollOp::DialogConfirm],
+            "对话框里的 Enter 只能按下它自己的按钮，不能打开结果"
         );
         drop(gate);
     }
@@ -23407,7 +23778,7 @@ mod tests {
     #[test]
     fn char_route_swallows_everything_under_the_close_prompt() {
         // **A06**：字符通道与按键通道同一张表；面板/菜单开着时一律 Swallow。
-        // 参数顺序：(菜单, 关窗面板, 设置页, 输入条, 搜索条, 快速打开, 结果空态, 命令面板)。
+        // 参数顺序：(菜单, 关窗对话框, 设置页, 输入条, 搜索条, 快速打开, 结果空态, 命令面板)。
         assert_eq!(
             char_route(true, false, false, false, false, false, false, false),
             CharRoute::Swallow
@@ -23419,7 +23790,7 @@ mod tests {
         assert_eq!(
             char_route(false, true, true, true, true, false, false, false),
             CharRoute::Swallow,
-            "关窗面板压过设置页与其他浮层"
+            "关窗对话框压过设置页与其他浮层"
         );
         // **P1**：设置页压过其余浮层（它盖住整个正文区）。
         assert_eq!(
@@ -23544,7 +23915,7 @@ mod tests {
             // `refresh_tabs` 存的是内容，几何在 `paint` 里算 —— 所以这里断言
             // 「内容还在」，而「让位」由 `tabbar` 的层级单测与 `paint` 的
             // `TopChannel::winner` 覆盖。
-            assert!(s.close_prompt.is_some(), "关窗面板的镜像也必须开着");
+            assert!(s.close_dialog.is_some(), "关窗对话框的镜像也必须开着");
         });
 
         // ④ 用户按 `N`（不保存）—— 走**已有**的 `apply_close_choice`。
@@ -23613,19 +23984,18 @@ mod tests {
         //
         // 链本身在 `paint` 里（那段代码无法脱离 GDI 调用），所以这里把它**抄**成
         // 一个等价的纯函数 —— 而抄的那一份必须与 `paint` 里的字面一致。若有人
-        // 改了 `paint` 的链而忘了改这里，`the_close_panel_beats_everything_...`
+        // 改了 `paint` 的链而忘了改这里，`the_backup_notice_beats_the_prompt_...`
         // 那一组仍然会红（它断言的是 `ORDER`），而这条会在「两处给出不同赢家」时红。
+        //
+        // **P6 重做**：关窗对话框从这张表里消失了（它画在正文区正中），
+        // 所以这里的自变量从四个变成三个。
         fn chain_winner(
-            close_panel: bool,
             backup: bool,
             prompt: bool,
             search: bool,
         ) -> Option<crate::tabbar::TopChannel> {
-            // 与 `paint` 里那句 `.or_else()` 链**逐项对应**（关窗面板 > 备份提示
-            // > 输入条 > 搜索条）。
-            if close_panel {
-                Some(crate::tabbar::TopChannel::ClosePanel)
-            } else if backup {
+            // 与 `paint` 里那句 `.or_else()` 链**逐项对应**（备份提示 > 输入条 > 搜索条）。
+            if backup {
                 Some(crate::tabbar::TopChannel::BackupNotice)
             } else if prompt {
                 Some(crate::tabbar::TopChannel::Prompt)
@@ -23635,38 +24005,28 @@ mod tests {
                 None
             }
         }
-        // 16 种组合全对拍。
-        for bits in 0u8..16 {
-            let (cp, bk, pr, se) = (
-                bits & 1 != 0,
-                bits & 2 != 0,
-                bits & 4 != 0,
-                bits & 8 != 0,
-            );
+        // 8 种组合全对拍。
+        for bits in 0u8..8 {
+            let (bk, pr, se) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
             assert_eq!(
-                chain_winner(cp, bk, pr, se),
-                crate::tabbar::TopChannel::winner(cp, bk, pr, se),
-                "组合 {bits:04b}（关窗={cp} 备份={bk} 输入条={pr} 搜索={se}）两处结论不一致"
+                chain_winner(bk, pr, se),
+                crate::tabbar::TopChannel::winner(bk, pr, se),
+                "组合 {bits:03b}（备份={bk} 输入条={pr} 搜索={se}）两处结论不一致"
             );
         }
         // 而且：**任何一个**占着通道时，标签栏都必须让位。
-        for bits in 1u8..16 {
-            let (cp, bk, pr, se) = (
-                bits & 1 != 0,
-                bits & 2 != 0,
-                bits & 4 != 0,
-                bits & 8 != 0,
-            );
-            let winner = crate::tabbar::TopChannel::winner(cp, bk, pr, se);
+        for bits in 1u8..8 {
+            let (bk, pr, se) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
+            let winner = crate::tabbar::TopChannel::winner(bk, pr, se);
             assert!(
                 !crate::tabbar::tabbar_visible(winner),
-                "组合 {bits:04b} 有占据者时标签栏必须让位"
+                "组合 {bits:03b} 有占据者时标签栏必须让位"
             );
         }
         // 空着时标签栏是常态。
-        assert!(crate::tabbar::tabbar_visible(crate::tabbar::TopChannel::winner(
-            false, false, false, false
-        )));
+        assert!(crate::tabbar::tabbar_visible(
+            crate::tabbar::TopChannel::winner(false, false, false)
+        ));
     }
 
     #[test]
@@ -25594,12 +25954,12 @@ mod tests {
         //
         // | 哪一层 | `Ctrl+Shift+O` | 为什么 |
         // |---|---|---|
-        // | 关窗面板 | **吞掉** | 它问一个现在必须回答的问题（`handle_key` 把修饰键归零）|
+        // | 关窗对话框 | **吞掉** | 它问一个现在必须回答的问题（`handle_key` 把修饰键归零）|
         // | 输入条 | **不吞** | 它只管顶部那一行，大纲在左边一列 |
         // | 搜索条 | **不吞** | 同上 |
         // | 快速打开 | **不吞** | 同上（浮层在顶部，大纲在左侧 —— 两者可以同时存在）|
         //
-        // 这里断言的是**后面四行的实现**（关窗面板那一支在 `handle_key` 里，
+        // 这里断言的是**后面四行的实现**（关窗对话框那一支在 `handle_key` 里，
         // 它把 `ctrl`/`shift` 归零，所以从 `key_ops` 的视角看根本没有这个组合键）。
         use windows::Win32::UI::Input::KeyboardAndMouse as K;
         let ops = key_ops(K::VK_O.0, true, true, false, false);
@@ -26896,12 +27256,12 @@ fn update_search_visible(run: &mut WindowRun) {
 
 /// 搜索条开着时，正文顶部那一条要画什么（`paint` 用）。
 ///
-/// 优先级与 `close_prompt` / `backup_notice` / `prompt` 同一张表：关窗面板 >
+/// 优先级与 `close_prompt` / `backup_notice` / `prompt` 同一张表：关窗对话框 >
 /// 备份提示 > 输入条 > **搜索条**。搜索条排最后是因为它是用户自己叫出来的、
 /// 且最容易再叫一次（`Ctrl+F`）。
 /// 搜索条开着时，正文顶部那一条要画什么（`paint` 用）。
 ///
-/// 优先级与 `close_prompt` / `backup_notice` / `prompt` 同一张表：关窗面板 >
+/// 优先级与 `close_prompt` / `backup_notice` / `prompt` 同一张表：关窗对话框 >
 /// 备份提示 > 输入条 > **搜索条**。搜索条排最后是因为它是用户自己叫出来的、
 /// 且最容易再叫一次（`Ctrl+F`）。
 ///

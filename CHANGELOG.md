@@ -6,6 +6,66 @@
 
 ## [未发布]
 
+> ### 新增：豆包这类纯 TSF 输入法现在能打字了（窗口成为真正的 TSF 应用）
+>
+> **症状**：切到豆包输入法后，拼音打不进正文 —— 敲 `nihao` 什么都没有；
+> 换成 Windows 自带的微软拼音则正常。
+>
+> **怎么定位的**（可复现的证据链，不靠猜）：
+>
+> 1. 打开 `PDC_IME_LOG`，用 `research/gui-mode/drive-keys.ps1 -Mode input` 真发键：
+> 2. 微软拼音：`WM_IME_STARTCOMPOSITION` → `WM_IME_NOTIFY` → **`WM_IME_CHAR`（你/好）**
+>    → `WM_CHAR`，字进文档；
+> 3. 豆包：`WM_IME_STARTCOMPOSITION` ×N + `WM_IME_NOTIFY`，**再没有
+>    `WM_IME_COMPOSITION` / `WM_IME_CHAR`**；每个按键只剩
+>    `WM_KEYDOWN wparam=0xE5`（`VK_PROCESSKEY`）。退出时模块表里
+>    `tsf-oime.dll=1 tsf-oime-core.dll=1` —— 它**确实被注入了本进程**，不是没加载。
+>
+> 结论：两个输入法都只实现了 TSF（注册表里只有 `CTF\TIP\{clsid}`，没有 IMM32 的
+> `Keyboard Layouts` 入口）。微软拼音靠 Windows 给**非 TSF 应用**准备的 CUAS 兼容层
+> 勉强走通，豆包走不通 —— 所以根因不是「豆包坏了」，而是**本窗口不是 TSF 应用**。
+>
+> **修法**（新模块 `crates/shell/src/tsf.rs`，约 1000 行含文档与单测）：
+>
+> - 建 `ITfThreadMgr` / `ITfDocumentMgr` / `ITfContext`，并实现 **`ITextStoreACP`**
+>   —— 一个只装「正在输入的合成串」的文本存储（不把整篇文档交给 TSF：打开 1 GiB
+>   文件仍然是 O(1)，见模块文档的取舍表）；
+> - `ITfContextView::GetTextExt` 把候选框贴到光标（每帧由 `paint` 记下光标矩形，
+>   TSF 侧再 `ClientToScreen`）；
+> - `ITfContextOwnerCompositionSink`（必须与存储是**同一个对象**：MSDN 说 TSF 在
+>   `CreateContext` 时直接查 `punk`；手动 `AdviseSink` 会被判 `TS_E_NOOBJECT`）；
+>   合成结束 → 一次性交给 app，走**唯一的写路径** `Editor::insert`；
+> - 键盘：消息循环里 `TranslateMessage` **之前**问 `ITfKeystrokeMgr::TestKeyDown`，
+>   被输入法吃掉的键整条丢弃（否则拼音字母会同时进文档）；新增
+>   `MessageLoop::run_with_pump_filter`；
+> - 合成串画在光标处（下划线 + 主题强调色），**不进文档**，所以不碰撤销栈；
+> - `PDC_IME=imm` 一条命令退回今天的 CUAS 路径；初始化失败自动回退。
+>
+> **实测**：微软拼音 `nihao`+空格 → 存储收到 `SetText "n"/"ni"/"ni'h"/…/"你好"` →
+> `OnEndComposition` → 文档里出现「你好」并保存成功；`cargo test` 1251 项全绿
+> （新增 9 条 `tsf` 纯逻辑单测：ACP 夹紧、替换、长度护栏）。
+
+> ### 改变：关窗时的未保存确认，从「顶部提示条」改为真正的对话框
+>
+> **症状/期望**：关闭有未保存改动的窗口时，原来是在正文区顶部显示一条提示条，
+> 需要按 `S` / `N` / `Esc`。用户要求的是**弹出对话框**，明确让他选「保存 / 放弃
+> 修改 / 取消」。
+>
+> **修法**（`crates/shell/src/close.rs` 重写 + `view::draw_close_dialog`）：
+>
+> - 居中卡片：标题「有未保存的改动」、一句说明（带文件名）、三个按钮右对齐一行：
+>   `保存(S)` / `放弃修改(N)` / `取消(Esc)`；
+> - 键盘：`Tab` / `Shift+Tab` / `←` `→` 移焦点（焦点按钮强调色边框）、
+>   `Enter` / `空格` 按下焦点按钮、`S` / `N` 仍是快捷键、`Esc` 取消；
+> - 鼠标：按钮可点，hover 变色；点卡片空白处**不**取消（取消只有三条明确路径）；
+>   对话框开着时正文区的键盘与鼠标全部不响应；
+> - 保存失败**不退出**：对话框再次出现，状态栏给出原因（行为与改版前一致）；
+> - **没有**用 `MessageBoxW` / TaskDialog（本项目的窗口过程里禁止嵌套消息循环）、
+>   也没有再退回提示条 —— 四条被否掉的方案与理由写在 `close.rs` 模块文档的表格里。
+>
+> 单测：`close` 的 28 项（布局 / 焦点环绕 / 键映射 / 命中 / DPI）与像素测试
+> `close_dialog_pixels_show_a_centred_card_and_three_buttons` 全绿。
+
 > ### 修复：反复输入 / 删除之后编辑器卡死（CPU 100%、窗口无响应）
 >
 > **症状**：打开一个空文档，反复「输入几个字 → 退格删掉」几轮之后，窗口突然

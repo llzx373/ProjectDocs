@@ -305,6 +305,12 @@ pub struct FrameStats {
     /// 它在无屏幕环境里证明「页面真的按正文区高度铺开」，与
     /// `tree_panel_width` / `preview_panel_width` 同一个用法。
     pub settings_panel_height: i32,
+    /// **P6（重做）**：这一帧画出来的对话框按钮数（0 = 没画对话框）。
+    ///
+    /// 与 `settings_rows_drawn` 同一条理由：它记的是**画出来的**那个数。像素测试
+    /// 用它证明「卡片真的上屏了、三个按钮一个不少」，`PDC_DEBUG_CLOSE=1` 也用它
+    /// 在无屏幕环境里回答同一个问题。
+    pub dialog_buttons_drawn: usize,
 }
 
 /// 绘制失败的原因（**不 panic**：画不出来应当是「窗口空着但进程活着」）。
@@ -316,6 +322,166 @@ pub enum DrawFault {
     NoResource(&'static str),
     /// `FillRect` 失败。
     FillFailed,
+}
+
+/// **P6（重做）**：把关窗确认**对话框**画出来（居中的卡片 + 三个按钮）。
+///
+/// # 画什么，按顺序
+///
+/// ```text
+/// ① 卡片边框：2 px 的 `prompt_edge`（"这是要你回答的东西"，与输入条同色）
+/// ② 卡片底：`menu_popup_bg`（与菜单弹出层同一档 —— 它是浮层，不是正文）
+/// ③ 标题：`chrome_fg`，说明行：`chrome_fg_disabled`（淡一档）
+/// ④ 三个按钮：底（焦点 = `chrome_active_bg` / 悬停 = `chrome_hover_bg` / 常态 =
+///    `chrome_bg`）+ 1 px 边 + 居中的文字 + 右对齐的加速键
+/// ```
+///
+/// # 几何从 `dialog.layout` 来，这里**一个坐标都不算**
+///
+/// 这是本批次的纪律（与 `quick` / `settings` 相反的方向）：卡片内每一块矩形都由
+/// `app::paint` 用 `crate::close::layout` 算好写进 `Dialog::layout`，而**命中测试
+/// 读的是同一份**。若在这里自己算一遍，就会有两个可能不一致的坐标链 ——
+/// 「按钮画在左边、点起来却在右边」正是那样来的。
+///
+/// 返回画出来的按钮数（`FrameStats::dialog_buttons_drawn`）。
+fn draw_close_dialog(
+    hdc: HDC,
+    ui: &crate::theme::UiColours,
+    res: &Resources,
+    dialog: &crate::close::Dialog,
+    scale: f32,
+) -> usize {
+    /// `chrome::Rect` → `RECT`（本文件是唯一做这个转换的地方）。
+    fn rect(r: crate::chrome::Rect) -> RECT {
+        RECT {
+            left: r.left,
+            top: r.top,
+            right: r.right,
+            bottom: r.bottom,
+        }
+    }
+    let l = dialog.layout;
+    if l.is_empty() {
+        return 0;
+    }
+    // ① 边框 + ② 底：先铺整块强调色，再用浮层色盖住里面那圈，于是剩下的一圈
+    // 就是 2 px 的边框（比 4 次 `FillRect` 便宜，也不会在圆角处留缝）。
+    let edge = scale_px(2, scale).max(1);
+    let _ = fill(hdc, &res.prompt_edge, rect(l.panel));
+    let body = crate::chrome::Rect {
+        left: l.panel.left + edge,
+        top: l.panel.top + edge,
+        right: (l.panel.right - edge).max(l.panel.left + edge),
+        bottom: (l.panel.bottom - edge).max(l.panel.top + edge),
+    };
+    let _ = fill(hdc, &res.menu_popup_bg, rect(body));
+    // ③ 标题与说明。
+    // SAFETY: hdc 由 `draw_frame` 保证在 BeginPaint/EndPaint 之间；每个
+    // `SelectObject` 都把旧对象选回去（与 `draw_quick_panel` 同一个形状）。
+    unsafe {
+        let old = SelectObject(hdc, res.status_font.0);
+        let flags = DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS;
+        let _ = SetTextColor(hdc, COLORREF(ui.chrome_fg));
+        let mut title: Vec<u16> = dialog.title.clone();
+        let mut rc = rect(l.title);
+        let _ = DrawTextW(hdc, &mut title[..], &mut rc, flags);
+        let _ = SetTextColor(hdc, COLORREF(ui.chrome_fg_disabled));
+        let mut message: Vec<u16> = dialog.message.clone();
+        let mut rc = rect(l.message);
+        let _ = DrawTextW(hdc, &mut message[..], &mut rc, flags);
+        SelectObject(hdc, old);
+    }
+    // ④ 按钮（先底、后字：GDI 没有 z 序，后画的压前面）。
+    for (i, (_, r)) in l.buttons.iter().enumerate() {
+        let focused = i == dialog.focus;
+        let hovered = dialog.hover == Some(i);
+        let bg = if focused {
+            &res.chrome_active_bg
+        } else if hovered {
+            &res.chrome_hover_bg
+        } else {
+            &res.chrome_bg
+        };
+        let _ = fill(hdc, bg, rect(*r));
+        // 一圈 1 px 边：焦点那一个用强调色（`prompt_edge`），其余用浮层边色。
+        let border = if focused {
+            &res.prompt_edge
+        } else {
+            &res.menu_popup_edge
+        };
+        let one = scale_px(1, scale).max(1);
+        let _ = fill(
+            hdc,
+            border,
+            RECT {
+                left: r.left,
+                top: r.top,
+                right: r.right,
+                bottom: (r.top + one).min(r.bottom),
+            },
+        );
+        let _ = fill(
+            hdc,
+            border,
+            RECT {
+                left: r.left,
+                top: (r.bottom - one).max(r.top),
+                right: r.right,
+                bottom: r.bottom,
+            },
+        );
+        let _ = fill(
+            hdc,
+            border,
+            RECT {
+                left: r.left,
+                top: r.top,
+                right: (r.left + one).min(r.right),
+                bottom: r.bottom,
+            },
+        );
+        let _ = fill(
+            hdc,
+            border,
+            RECT {
+                left: (r.right - one).max(r.left),
+                top: r.top,
+                right: r.right,
+                bottom: r.bottom,
+            },
+        );
+        // SAFETY: 同 ③。
+        unsafe {
+            let old = SelectObject(hdc, res.status_font.0);
+            let _ = SetTextColor(hdc, COLORREF(ui.chrome_fg));
+            let mut label: Vec<u16> = crate::close::BUTTONS[i].label.encode_utf16().collect();
+            let mut lr = rect(*r);
+            let _ = DrawTextW(
+                hdc,
+                &mut label[..],
+                &mut lr,
+                DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX,
+            );
+            // 加速键画在右边那一小格，淡一档 —— 它与居中的按钮名是两个视觉层级。
+            let _ = SetTextColor(hdc, COLORREF(ui.chrome_fg_disabled));
+            let mut accel: Vec<u16> = crate::close::BUTTONS[i].accel.encode_utf16().collect();
+            let pad = scale_px(8, scale);
+            let mut ar = RECT {
+                left: r.left,
+                top: r.top,
+                right: (r.right - pad).max(r.left),
+                bottom: r.bottom,
+            };
+            let _ = DrawTextW(
+                hdc,
+                &mut accel[..],
+                &mut ar,
+                DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX,
+            );
+            SelectObject(hdc, old);
+        }
+    }
+    l.buttons.len()
 }
 
 /// **E17**：搜索条上的一个可点按钮（`id` 由 app 解释）。
@@ -384,6 +550,19 @@ pub struct Frame<'a> {
     /// 子窗口要多一次 `CreateWindowExW` + 焦点管理 + 自己的窗口过程，
     /// 而需求只要「一个自绘的单行输入框」。
     pub prompt: Option<&'a [u16]>,
+    /// **P6（重做）**：关窗时的「有未保存的改动」**对话框**（`None` = 没有对话框）。
+    ///
+    /// # 为什么它是 `Frame` 里唯一一个「整个结构体」而不是几个切片
+    ///
+    /// 因为它要画的东西是**一组带几何的按钮**：卡片、标题行、说明行、三个按钮矩形，
+    /// 外加「焦点在第几个」「鼠标悬停在第几个」。这五样必须来自**同一次**布局计算
+    /// （见 `crate::close` 的模块文档：点到的矩形与画出的矩形不能分叉），
+    /// 所以几何由 `app::paint` 一次算好放进 `Dialog::layout`，`view` 只照抄。
+    ///
+    /// 与 `prompt` 的关系：**互斥**（对话框开着时 `Ctrl+G` 输入条不可能被叫出来 ——
+    /// `app::key_ops` 把其余键全吞了）。早期版本把「未保存」提示也画在 `prompt`
+    /// 那条横条上，用户的原话是「不是在上面显示一个提示」—— 所以这里另开一条通道。
+    pub dialog: Option<&'a crate::close::Dialog>,
     /// **P4b**：选区在可见区里占的每一段：`(相对行号, 起屏幕列, 止屏幕列)`。
     ///
     /// 由 `caret::selection_rows` 产出（它只返回**可见**的行，所以一条 5 万行的
@@ -403,6 +582,12 @@ pub struct Frame<'a> {
     /// **FR-2.3**：额外光标的矩形（主光标之外）。坐标口径与 `caret_rect` 相同：
     /// 相对正文区左上角，已含行号槽与内边距。绘制层只填充，不做换算。
     pub extra_caret_rects: &'a [(i32, i32, i32, i32)],
+    /// **TSF**：正在合成的串（None = 没在合成）。画在光标那一格起、带下划线。
+    ///
+    /// 它**不是**文档内容：输入法把合成串写在 crate::tsf 的存储里，上屏（合成
+    /// 结束）那一刻才变成文档里的字。绘制侧只把它画出来，于是「拼音在闪、字不来」
+    /// 这类问题与文档模型无关。
+    pub composing: Option<&'a [u16]>,
     /// **P8**：每行的颜色区间（与 `rows` **一一对应**，长度不足时按「不着色」处理）。
     ///
     /// # 为什么是「与 rows 平行的切片」而不是塞进 `RenderedRow`
@@ -439,7 +624,7 @@ pub struct Frame<'a> {
     /// **批次 1.2（PLAN §3）**：这一帧的标签栏 —— 布局 + 每个标签要画的字。
     ///
     /// `None` = 这一帧不画标签栏（只有一个文档 / 或者正文区顶部那条通道被
-    /// 关窗面板、备份提示、输入条、搜索条之一占着 —— 见 `tabbar` 模块文档的
+    /// 关窗对话框、备份提示、输入条、搜索条之一占着 —— 见 `tabbar` 模块文档的
     /// 「两者不共存」）。**判据不在本文件里**：`app::paint` 用
     /// `tabbar::layout` 算好再传进来，绘制层只照着画。
     ///
@@ -454,7 +639,7 @@ pub struct Frame<'a> {
     ///
     /// # 与 `tabs` 的关系：**垂直通道 vs 水平通道**
     ///
-    /// 标签栏占的是正文区**顶部一行**（`y ∈ [0, 26)`），与关窗面板 / 备份提示 /
+    /// 标签栏占的是正文区**顶部一行**（`y ∈ [0, 26)`），与关窗对话框 / 备份提示 /
     /// 输入条 / 搜索条共用那一条通道，规则是「独占」（见 `tabbar` 模块文档）。
     /// 侧边栏占的是**左边一列**（`x ∈ [0, panel.right)`，全高），与它们**不争
     /// 同一块像素** —— 所以它不进 `tabbar::TopChannel::ORDER`。
@@ -538,7 +723,7 @@ pub struct Frame<'a> {
     /// # 它与标签栏 / 顶部通道的关系
     ///
     /// 预览**不占** `y = 0` 那一条水平通道（它自带一行顶栏，在自己的矩形内部），
-    /// 所以它不进 `tabbar::TopChannel::ORDER`：关窗面板、备份提示、输入条、搜索条
+    /// 所以它不进 `tabbar::TopChannel::ORDER`：关窗对话框、备份提示、输入条、搜索条
     /// 照常占着顶部那一条，与预览在像素上不重叠（它们从 `left_edge` 起、到
     /// `preview.left` 止 —— 见 [`Frame::left_edge`] 与 `app::paint` 里的 `tab_left`）。
     ///
@@ -554,7 +739,7 @@ pub struct Frame<'a> {
     ///
     /// 页面占的是正文区（`chrome` 之下、状态栏之上），所以标签栏/菜单栏/工具栏/
     /// 状态栏都还在 —— 用户按 `Esc` 关掉页面时看到的是「正文还在原处」。
-    /// 顶部那一条（关窗面板 / 备份提示 / 输入条 / 搜索条）在它**之后**画：
+    /// 顶部那一条（关窗对话框 / 备份提示 / 输入条 / 搜索条）在它**之后**画：
     /// 一个「现在必须回答」的问题不该被一个页面挡住。
     ///
     /// # 关闭时逐字节等价
@@ -1504,8 +1689,8 @@ pub struct QuickPanel {
 ///
 /// # 它盖住正文，但**让位给顶部通道**
 ///
-/// 顶部那一条（关窗确认面板 / 备份提示 / `Ctrl+G` 输入条 / 搜索条）画在设置页
-/// **之后**：关窗面板是一个「现在必须回答」的问题，任何页面都不该把它盖住。
+/// 顶部那一条（关窗对话框 / 备份提示 / `Ctrl+G` 输入条 / 搜索条）画在设置页
+/// **之后**：关窗对话框是一个「现在必须回答」的问题，任何页面都不该把它盖住。
 /// 见 `draw_frame` 里那段插入位置的注释。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsPanel {
@@ -2990,7 +3175,7 @@ pub fn draw_frame(
     //
     // # 与标签栏那条通道的关系（这里是唯一的接线点）
     //
-    // `tabbar::TopChannel::ORDER` 管的是 `y = 0` 那一条**水平**通道（关窗面板 /
+    // `tabbar::TopChannel::ORDER` 管的是 `y = 0` 那一条**水平**通道（关窗对话框 /
     // 备份提示 / 输入条 / 搜索条，规则是「独占」）。侧边栏占的是**垂直**一列，
     // 两者不争同一块像素 —— 所以侧边栏不进那张优先级表。
     //
@@ -3621,6 +3806,71 @@ pub fn draw_frame(
                         },
                     );
                 }
+        // ── **TSF**：正在合成的串（拼音 / 假名）─────────────────────────
+        //
+        // # 画在哪、为什么这么画
+        //
+        // 就在光标那一格起、向右铺开，底铺正文色（盖住底下那几个字），文字用正文色 +
+        // 一条 2 px 的下划线（`prompt_edge`，与输入条/焦点按钮同一个强调色）。
+        //
+        // 这是「合成串**不**进文档」那条取舍的渲染侧（理由见 `crate::tsf` 的模块
+        // 文档）：真实编辑器会把合成串插进缓冲区再加下划线，而本项目的排版是
+        // 「一屏行格子 + 软换行 + 折叠」合成的可见行表，临时插入要动那条表与撤销栈。
+        // 覆盖绘制只花 3 次 `FillRect` + 1 次 `DrawTextW`，且**不改**文档模型。
+        //
+        // 长度上限：合成串最多几十个字符，超出的部分被 `w` 裁掉（不换行）——
+        // 那是「输入法疯了也不会画出屏幕」的护栏，不是排版。
+        if let (Some(composing), Some((cx, cy0, _, ch0))) = (frame.composing, frame.caret_rect) {
+            if !composing.is_empty() {
+                let cy = cy0 + body_top.max(0);
+                let cell_h = ch0.max(2);
+                // 宽度：等宽字体按列数算（CJK 两列），与正文同一套宽度定义。
+                let cols: i32 = composing
+                    .iter()
+                    .filter_map(|u| char::from_u32(u32::from(*u)))
+                    .map(|c| projectdocs_text::char_width(c) as i32)
+                    .sum();
+                let width = (cols.max(1) * geo.char_w).min((w - cx).max(0));
+                let band = RECT {
+                    left: cx,
+                    top: cy,
+                    right: cx + width,
+                    bottom: (cy + cell_h).min(body_h),
+                };
+                let _ = fill(hdc, &res.bg, band);
+                // SAFETY: 与正文同一支字体、同一套 `SelectObject` 形状。
+                {
+                    let old = SelectObject(hdc, res.body_font.0);
+                    let _ = SetTextColor(hdc, COLORREF(ui.fg));
+                    let mut buf: Vec<u16> = composing.to_vec();
+                    let mut rc = RECT {
+                        left: cx,
+                        top: cy,
+                        right: (cx + width).max(cx),
+                        bottom: (cy + cell_h).min(body_h),
+                    };
+                    let _ = DrawTextW(
+                        hdc,
+                        &mut buf[..],
+                        &mut rc,
+                        DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS,
+                    );
+                    SelectObject(hdc, old);
+                }
+                // 下划线：2 px，紧贴格子底缘。
+                let _ = fill(
+                    hdc,
+                    &res.prompt_edge,
+                    RECT {
+                        left: cx,
+                        top: (cy + cell_h - scale_px(2, scale)).max(cy),
+                        right: cx + width,
+                        bottom: (cy + cell_h).min(body_h),
+                    },
+                );
+            }
+        }
+
                 }
                 SelectObject(hdc, old_body);
             }
@@ -3730,8 +3980,8 @@ pub fn draw_frame(
         // # 为什么插在这里（正文/侧栏/滚动条之后、顶部通道之前）
         //
         // 页面占的是正文区那一整块，所以它必须盖住正文 / 侧栏 / 结果列表 / 浮层 ——
-        // GDI 没有 z 序，谁后画谁在上面。而顶部那一条（关窗面板 / 备份提示 /
-        // `Ctrl+G` 输入条 / 搜索条）画在它**之后**：关窗面板是一个「现在必须回答」
+        // GDI 没有 z 序，谁后画谁在上面。而顶部那一条（关窗对话框 / 备份提示 /
+        // `Ctrl+G` 输入条 / 搜索条）画在它**之后**：关窗对话框是一个「现在必须回答」
         // 的问题，不该被一个页面挡住（打开设置页时 `app::open_settings` 已经先把
         // 其他浮层关掉了，所以正常路径上两者不会同时出现）。
         if let Some(panel) = frame.settings {
@@ -3824,6 +4074,20 @@ pub fn draw_frame(
                 );
             }
             SelectObject(hdc, old);
+        }
+
+        // ── **P6（重做）**：关窗确认对话框 ──────────────────────────────
+        //
+        // # 为什么画在这里（正文、侧栏、浮层、设置页、顶部通道**全部之后**）
+        //
+        // 它是这个窗口里唯一一个**模态**的东西：对话框开着时键盘、鼠标、字符
+        // 全被它截走（见 `app::wnd_proc` 与 `app::key_ops`）。GDI 没有 z 序，
+        // 谁后画谁在上面 —— 所以它必须排在最后，否则「设置页开着时按关闭键」
+        // 会让问题被页面盖住。它仍画在状态栏**之前**：状态栏是 chrome，
+        // 对话框属于正文区那块画布（卡片在正文区内居中）。
+        if let (Some(dialog), true) = (frame.dialog, draw_body) {
+            stats.dialog_buttons_drawn =
+                draw_close_dialog(hdc, ui, &res, dialog, scale);
         }
 
         // ── 状态栏 ────────────────────────────────────────────────────

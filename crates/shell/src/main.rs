@@ -196,6 +196,7 @@ mod traverse;
 // （本模块的 `UiColours`）。分层论证见该模块文档 —— 一句话：界面色描述的是
 // 编辑器 chrome（`FillRect` 的矩形），不是语法，所以它属于 shell。
 mod theme;
+mod tsf;
 mod view;
 
 use args::{Action, ParsedArgs};
@@ -3313,6 +3314,12 @@ fn run_with_title(
     ) {
         Ok(run) => {
             let mut run = run;
+            // **输入法诊断**：窗口建好、首帧已提交之后报一次「这个进程眼里输入法
+            // 是什么状态」（`PDC_IME_LOG` 没设时什么都不做）。
+            //
+            // 位置在**这里**而不是 `run_window` 里面：`run_window` 还要被基准与
+            // 探针反复调用，诊断只该出现在「真的要用这个窗口」的那条路径上。
+            crate::ime::startup_report(run.hwnd.0 as isize);
             // **正常退出的确认**：`run_with_title` 的所有返回路径（关窗 /
             // `--quit-after-*` / 打开失败）都会 drop 它，把 `latest-crash.log`
             // 改名为 `previous-crash.log` —— 下次启动就不会再提示「上次崩溃」。
@@ -3522,7 +3529,8 @@ fn run_with_title(
             // **看门狗从这一刻起负责**：下面就是消息循环，主线程每处理一条消息
             // 都会 `heartbeat()`；不再心跳 = 卡死。
             crate::crash::start_watchdog();
-            let code = projectdocs_platform::MessageLoop::run_with_pump(|_msg| {
+            let code = projectdocs_platform::MessageLoop::run_with_pump_filter(
+                |_msg| {
                 // **崩溃看门狗的心跳**：消息泵每转一圈就在这里 +1。主线程若卡在
                 // 某个锁/循环里，这一行不再执行，看门狗就会在阈值后写一份
                 // 「疑似卡死」报告（含所有线程的小程序转储）。
@@ -3602,8 +3610,21 @@ fn run_with_title(
                 if app::take_size_pending() {
                     app::refresh_after_resize(run.hwnd, &mut run);
                 }
-            });
+                // **TSF**：输入法刚写进合成串 / 刚决定上屏。两件事都是「主线程的活」：
+                // 画合成串要改 `AppState`，上屏要走唯一的写路径（`Editor::insert`）。
+                //
+                // 放在这一轮的最后：它可能插入文字，而插入会再投一个动作 —— 下一轮
+                // 的消息间隙里取走它（一条消息的延迟，肉眼不可见）。
+                app::poll_tsf(run.hwnd, &mut run);
+            },
+            // **TSF 的按键过滤**（`should_dispatch`）：返回 false = 这条键归输入法，
+            // 不要 `TranslateMessage`/`DispatchMessage`（否则拼音字母会同时进文档）。
+            |msg| !crate::tsf::filter_key(msg.message, msg.wParam.0, msg.lParam.0),
+        );
             trace.mark("message_loop_exit");
+            // **输入法诊断**：退出前再报一次模块表 —— 输入法的 TSF DLL 是按需注入的，
+            // 「启动时没有、退出时有」正是「它确实被激活过」的证据（见 `crate::ime`）。
+            crate::ime::finish_report();
 
             // ── R8：`--wait` 的真实含义 ────────────────────────────────
             //

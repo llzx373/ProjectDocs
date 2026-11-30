@@ -141,9 +141,12 @@ pub(super) fn blank<'a>(theme: &'a Theme, status: &'a [u16], rows: &'a [Rendered
         caret_row: 0,
         dirty: crate::dirty::DirtyRegion::whole(),
         prompt: None,
+        // **P6（重做）**：缺省不画对话框（既有那批像素断言测的仍是「没有对话框」的路径）。
+        dialog: None,
         selection_rows: &[],
         caret_rect: None,
         extra_caret_rects: &[],
+        composing: None,
         colours: &[],
         theme,
         tabs: None,
@@ -1797,4 +1800,109 @@ fn the_current_line_band_encloses_the_glyphs_it_belongs_to() {
             );
         }
     }
+}
+
+// ── P6（重做）：关窗确认对话框 ──────────────────────────────────────────────
+
+/// 用户验收口径的可执行形式：**关窗时弹出来的是正文区正中一块卡片 + 三个按钮**，
+/// 而不是正文区顶部一条提示（旧实现）。三条断言：
+///
+/// 1. 卡片在正文区**正中**（水平与垂直都居中，允许 1 px 取整误差）；
+/// 2. 卡片里是浮层色（`menu_popup_bg`），**卡片外面**仍是正文底色 —— 也就是
+///    「上面没有多出一条横条」；
+/// 3. 三个按钮各有自己的底：焦点那个是 `chrome_active_bg`，另外两个是 `chrome_bg`，
+///    而且按钮矩形里都有墨迹（文字真的画出来了）。
+#[test]
+fn close_dialog_pixels_show_a_centred_card_and_three_buttons() {
+    let theme = Theme::ALL[0];
+    let status = to_wide("ok");
+    let rows = vec![];
+    let mut dialog = crate::close::Dialog::new("报告.md");
+    let body = crate::chrome::Rect {
+        left: 0,
+        top: 40,
+        right: 800,
+        bottom: 560,
+    };
+    dialog.layout = crate::close::layout(body, 1.0);
+    let mut frame = blank(&theme, &status, &rows);
+    frame.dialog = Some(&dialog);
+    let (canvas, stats) = render(&frame, 800, 600);
+
+    assert_eq!(stats.dialog_buttons_drawn, 3, "三个按钮一个都不能少");
+
+    let l = dialog.layout;
+    // ① 居中（与 `close::layout` 的算术同源，但这里问的是**画出来的像素**）。
+    let left_gap = l.panel.left - body.left;
+    let right_gap = body.right - l.panel.right;
+    assert!(
+        (left_gap - right_gap).abs() <= 1,
+        "卡片必须水平居中：left_gap={left_gap} right_gap={right_gap}"
+    );
+    // ② 卡片里是浮层色、卡片外是正文色。
+    let popup = rgb(theme.ui.menu_popup_bg);
+    let bg = rgb(theme.ui.bg);
+    assert_eq!(
+        canvas.at(l.title.left + 2, l.title.top + 2),
+        popup,
+        "卡片里必须是 menu_popup_bg"
+    );
+    assert_eq!(
+        canvas.at(l.panel.left - 8, l.panel.top - 8),
+        bg,
+        "卡片左上方那块仍是正文底色（对话框不是一条横条）"
+    );
+    // 左边那一列是行号槽（`gutter_bg`），所以取它右边一点：正文底色。
+    assert_eq!(
+        canvas.at(stats.gutter_width + 4, l.panel.top - 8),
+        bg,
+        "正文区最左边在对话框那一行上仍是正文底色"
+    );
+    // ③ 三个按钮：焦点实心 / 常态底色 / 都有墨迹。
+    let active = rgb(theme.ui.chrome_active_bg);
+    let normal = rgb(theme.ui.chrome_bg);
+    let focused = l.button_at(dialog.focus).expect("焦点按钮必须存在");
+    assert_eq!(
+        canvas.at(focused.left + 3, focused.top + 3),
+        active,
+        "焦点按钮的底必须是 chrome_active_bg"
+    );
+    for (i, (choice, r)) in l.buttons.iter().enumerate() {
+        let base = if i == dialog.focus { active } else { normal };
+        if i != dialog.focus {
+            assert_eq!(
+                canvas.at(r.left + 3, r.top + 3),
+                normal,
+                "{choice:?} 的底必须是 chrome_bg（未聚焦、未悬停）"
+            );
+        }
+        assert!(
+            ink(&canvas, (r.left + 2, r.top + 2, r.right - 2, r.bottom - 2), base) > 5,
+            "{choice:?} 的按钮上必须有文字墨迹"
+        );
+    }
+    // 标题与说明行也有墨迹（否则就是一块空卡片）。
+    assert!(
+        ink(&canvas, (l.title.left, l.title.top, l.title.right, l.title.bottom), popup) > 5,
+        "标题行必须有墨迹"
+    );
+    assert!(
+        ink(
+            &canvas,
+            (l.message.left, l.message.top, l.message.right, l.message.bottom),
+            popup
+        ) > 5,
+        "说明行必须有墨迹"
+    );
+
+    // 把对话框关掉之后，同一块区域必须变回正文底色（没有残留的卡片）。
+    let mut without = blank(&theme, &status, &rows);
+    without.dialog = None;
+    let (plain, stats) = render(&without, 800, 600);
+    assert_eq!(stats.dialog_buttons_drawn, 0);
+    assert_eq!(
+        plain.at(l.title.left + 2, l.title.top + 2),
+        bg,
+        "没有对话框时那块就是正文底"
+    );
 }

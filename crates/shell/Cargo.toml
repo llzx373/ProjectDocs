@@ -25,6 +25,10 @@ projectdocs-testutil.workspace = true
 # 可复用的裸调用。非 Windows 构建下整个窗口路径编译为存根，因此这个依赖
 # 只在 Windows 上引入。
 [target.'cfg(windows)'.dependencies]
+# `#[implement]`（`crate::tsf` 里实现 `ITextStoreACP` / `ITfContextView`）生成的代码
+# 用的是 `windows_core::` 的**绝对路径**，所以实现方必须直接依赖它 —— 只依赖
+# `windows` 不够（那是 `windows::core` 的再导出，宏看不到）。版本与 `windows` 对齐。
+windows-core = "0.62"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
@@ -46,6 +50,16 @@ windows = { version = "0.62", features = [
     # `ClientToScreen` 已在 `Win32_UI_WindowsAndMessaging` 里（上面已有），
     # 这里新增的只有 IMM 一族。只在合成串发生变化时调用，不在启动路径上。
     "Win32_UI_Input_Ime",
+    # **输入法诊断（`PDC_IME_LOG`）**：`ITfInputProcessorProfiles` 用来回答
+    # 「系统现在挂的是哪个 TSF 输入法」。它只在诊断开关打开时被查询一次
+    # （启动时），生产路径一次都不会创建 COM 对象。
+    #
+    # `Win32_System_Com` 是它必需的：`CoCreateInstance` / `CoTaskMemFree` 与
+    # `CLSCTX_INPROC_SERVER` 都在那一族里。
+    "Win32_UI_TextServices",
+    "Win32_System_Com",
+    # `ITextStoreACP` 那一族的生成代码要求 `Variant`（`crate::tsf` 实现它）。
+    "Win32_System_Variant",
     # **阶段六批次 1c（问题 1）**：双击启动时不建黑色命令行窗口，但命令行输出照常。
     #
     # `System_Console`：`AttachConsole`（借父进程的控制台）、`GetConsoleWindow`

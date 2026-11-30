@@ -39,7 +39,7 @@
 //!
 //! # 与正文区顶部那条通道（`Frame::prompt`）的层级：**两者不共存**
 //!
-//! 这是一个**真实的冲突点**：`Ctrl+G` 输入条、关窗确认面板、备份提示、搜索条
+//! 这是一个**真实的冲突点**：`Ctrl+G` 输入条、关窗对话框、备份提示、搜索条
 //! 全都画在正文区**最顶上的那一条**（`view::draw_frame` 的 `y = 0`）。标签栏如果
 //! 也画在那里，就会和它们抢同一块像素。
 //!
@@ -47,7 +47,7 @@
 //!
 //! ```text
 //!   y = 0 ┌──────────────────────────────────────┐
-//!         │ 关窗面板 / 备份提示 / 输入条 / 搜索条  │  ← 只有一条，用完就关
+//!         │ 关窗对话框 / 备份提示 / 输入条 / 搜索条  │  ← 只有一条，用完就关
 //!         │        （Frame::prompt，28 px）       │
 //!         ├──────────────────────────────────────┤  ← 这 4 px 是两者之间的分隔带
 //!         │ [a.txt] [b.txt*] [c.txt]              │  ← 标签栏，常驻
@@ -58,7 +58,7 @@
 //! **输入条出现时标签栏让位**（`layout` 的 `prompt` 参数为 `true` 时整条不画），
 //! 而不是把它们叠成两层。理由三条：
 //!
-//! 1. **那条通道是全窗口最高的交互优先级**。用户按了 `Ctrl+G` 或关窗面板弹出来时，
+//! 1. **那条通道是全窗口最高的交互优先级**。用户按了 `Ctrl+G` 或关窗对话框弹出来时，
 //!    他要回答的就是那一行 —— 把标签栏留在它下面只会让「这一行字是标签还是问题」
 //!    多一次辨认。
 //! 2. **省一次绘制**。让位就是「少画 N 个矩形 + N 次 `DrawTextW`」，而输入条出现
@@ -76,7 +76,7 @@
 //! ## 实际行为（以 `key_ops` 为准，2026-11-26 逐行核对）
 //!
 //! `Ctrl+Tab` / `Ctrl+Shift+Tab` / `Ctrl+W` / `Ctrl+B` 在**输入条（`Ctrl+G`）、
-//! 关窗确认面板、搜索条、快速打开**这四种模式下**都会被吞掉**（返回空 `Vec`）——
+//! 关窗对话框、搜索条、快速打开**这四种模式下**都会被吞掉**（返回空 `Vec`）——
 //! 那四段在 `key_ops` 里各自 `return`，`Ctrl` 组根本走不到。
 //!
 //! 这不是疏忽，是**有意的**：那四种模式各自代表「用户正在回答一个问题」
@@ -266,12 +266,20 @@ pub enum Hit {
 /// 正文区顶部那条通道的占据者（`Frame::prompt` 画的是它）。
 ///
 /// 这张枚举只做一件事：把「谁在占那条通道」变成**可枚举的**，从而
-/// [`promotion`] 可以是一张表而不是一段 `if` 链。加第四个占据者时编译器会
+/// [`promotion`] 可以是一张表而不是一段 `if` 链。加新的占据者时编译器会
 /// 逼着你回答「它排在哪儿」。
+///
+/// # P6 重做：关窗确认**不再是**这里的占据者
+///
+/// 它当初是第一个变体（`ClosePanel`）—— 因为它那时候就画在**这条通道**上
+/// （一条与 `Ctrl+G` 输入条同款的横条）。用户的原话是「不是在上面显示一个提示，
+/// 而是弹出对话框」，于是它改成了一个画在正文区正中的模态对话框
+/// （`crate::close::Dialog` + `Frame::dialog`）：**不再与标签栏争同一块像素**，
+/// 所以它从这张表里消失了，标签栏也不必再为它让位。
+///
+/// 留在表里的三个都是「正文区顶部的一条字」，它们之间仍然互斥。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TopChannel {
-    /// 关窗确认面板（`P6`）。
-    ClosePanel,
     /// 打开时的崩溃备份提示（`P6`）。
     BackupNotice,
     /// `Ctrl+G` 跳转行输入条（`R5`）。
@@ -281,7 +289,7 @@ pub enum TopChannel {
 }
 
 impl TopChannel {
-    /// 四个占据者的**优先级表**（越靠前越优先）。
+    /// 三个占据者的**优先级表**（越靠前越优先）。
     ///
     /// 这张表就是 `app::paint` 里那串 `.or_else()` 的**权威定义**：
     /// 那边的链只负责按这个顺序取第一个 `Some`，顺序本身写在这里，
@@ -291,12 +299,10 @@ impl TopChannel {
     ///
     /// | 序 | 谁 | 为什么在这一档 |
     /// |---|---|---|
-    /// | 1 | 关窗面板 | 它问的是「要不要保存」，答案决定数据丢不丢；而且它在模态意义上压住了整个窗口 |
-    /// | 2 | 备份提示 | 用户刚打开文件、还没动手，这是**唯一**一个「不读就再也看不到」的提示 |
-    /// | 3 | 输入条 | 用户自己叫出来的、且带一个明确的 `Esc` 出口 |
-    /// | 4 | 搜索条 | 同上，但它可以再叫一次（`Ctrl+F`），且内容不会丢 |
-    pub const ORDER: [TopChannel; 4] = [
-        TopChannel::ClosePanel,
+    /// | 1 | 备份提示 | 用户刚打开文件、还没动手，这是**唯一**一个「不读就再也看不到」的提示 |
+    /// | 2 | 输入条 | 用户自己叫出来的、且带一个明确的 `Esc` 出口 |
+    /// | 3 | 搜索条 | 同上，但它可以再叫一次（`Ctrl+F`），且内容不会丢 |
+    pub const ORDER: [TopChannel; 3] = [
         TopChannel::BackupNotice,
         TopChannel::Prompt,
         TopChannel::Search,
@@ -312,17 +318,16 @@ impl TopChannel {
         Self::ORDER
             .iter()
             .position(|c| *c == self)
-            .expect("ORDER 必须包含全部四个变体")
+            .expect("ORDER 必须包含全部三个变体")
     }
 
     /// 这一帧占据那条通道的是谁（`None` = 那条通道空着）。
     ///
-    /// 参数是四个 `bool`（每个占据者在这一帧是否"想显示"）：`app::paint` 手里
-    /// 是四个 `Option<Vec<u16>>`，它只要各自 `.is_some()` 一下就能喂进来。
-    /// 用 `bool` 而不是泛型 `Option<&T>`：本模块不该知道那四条文字的类型。
-    pub fn winner(close_panel: bool, backup: bool, prompt: bool, search: bool) -> Option<Self> {
+    /// 参数是三个 `bool`（每个占据者在这一帧是否"想显示"）：`app::paint` 手里
+    /// 是三个 `Option<Vec<u16>>`，它只要各自 `.is_some()` 一下就能喂进来。
+    /// 用 `bool` 而不是泛型 `Option<&T>`：本模块不该知道那三条文字的类型。
+    pub fn winner(backup: bool, prompt: bool, search: bool) -> Option<Self> {
         let want = [
-            (Self::ClosePanel, close_panel),
             (Self::BackupNotice, backup),
             (Self::Prompt, prompt),
             (Self::Search, search),
@@ -349,7 +354,7 @@ impl TopChannel {
 ///
 /// # 为什么标签栏永远是输的那一方
 ///
-/// 三个占据者（输入条 / 搜索条 / 关窗面板）都是**临时**的：它们出现的那一刻
+/// 三个占据者（输入条 / 搜索条 / 关窗对话框）都是**临时**的：它们出现的那一刻
 /// 用户有一件明确的事要做，而这件事只需要几秒钟。标签栏是持久的、随时可以再看 ——
 /// 让持久的东西给临时的东西让路，是这一整条纪律的最短表述。
 ///
@@ -1320,7 +1325,6 @@ mod tests {
         assert_eq!(
             TopChannel::ORDER,
             [
-                TopChannel::ClosePanel,
                 TopChannel::BackupNotice,
                 TopChannel::Prompt,
                 TopChannel::Search,
@@ -1333,29 +1337,24 @@ mod tests {
     }
 
     #[test]
-    fn the_close_panel_beats_everything_and_search_loses() {
-        // 四个同时想显示：关窗面板赢。
+    fn the_backup_notice_beats_the_prompt_and_search_loses() {
+        // 三个同时想显示：备份提示赢。
         assert_eq!(
-            TopChannel::winner(true, true, true, true),
-            Some(TopChannel::ClosePanel)
-        );
-        // 去掉关窗面板：备份提示赢。
-        assert_eq!(
-            TopChannel::winner(false, true, true, true),
+            TopChannel::winner(true, true, true),
             Some(TopChannel::BackupNotice)
         );
-        // 再去掉备份提示：输入条赢。
+        // 去掉备份提示：输入条赢。
         assert_eq!(
-            TopChannel::winner(false, false, true, true),
+            TopChannel::winner(false, true, true),
             Some(TopChannel::Prompt)
         );
         // 只剩搜索条。
         assert_eq!(
-            TopChannel::winner(false, false, false, true),
+            TopChannel::winner(false, false, true),
             Some(TopChannel::Search)
         );
         // 一个都没有：那条通道空着。
-        assert_eq!(TopChannel::winner(false, false, false, false), None);
+        assert_eq!(TopChannel::winner(false, false, false), None);
     }
 
     #[test]

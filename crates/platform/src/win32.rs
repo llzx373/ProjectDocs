@@ -288,6 +288,48 @@ impl MessageLoop {
         Self::run_with_pump(|_| {})
     }
 
+    /// 带**输入法过滤**的消息循环（TSF 用）。
+    ///
+    /// `should_dispatch` 在 `TranslateMessage` **之前**被问一次：返回 `false` 表示
+    /// 「这条消息已经被别人处理掉了，不要翻译也不要派发」。
+    ///
+    /// # 为什么这个钩子必须在这里（而不是在窗口过程里）
+    ///
+    /// TSF 输入法判定「这个按键归我」之后，`WM_KEYDOWN` 就不能再进
+    /// `TranslateMessage` —— 否则它会翻出一个 `WM_CHAR`，用户敲的拼音字母会同时
+    /// 进文档（而输入法那边的合成串也在长）。窗口过程拿到消息时 `TranslateMessage`
+    /// 早就跑过了，所以过滤点只能在这条循环里。
+    ///
+    /// 被吞掉的消息**仍然**会走 `on_msg`：那是「每处理一条消息之后」的空闲检查点
+    /// （心跳、后台结果回填），它与「这条消息要不要派发」是两件事。
+    pub fn run_with_pump_filter<F, G>(mut on_msg: F, mut should_dispatch: G) -> i32
+    where
+        F: FnMut(&MSG),
+        G: FnMut(&MSG) -> bool,
+    {
+        let mut msg = MSG::default();
+        loop {
+            // SAFETY: msg 由本函数拥有；无窗口时 GetMessageW 也可以阻塞等待线程消息。
+            let ret = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+            if ret.0 == 0 || ret.0 == -1 {
+                // 0 = WM_QUIT，-1 = 出错；两者都结束循环。
+                break;
+            }
+            if msg.message == WM_QUIT {
+                break;
+            }
+            if should_dispatch(&msg) {
+                // SAFETY: msg 已由 GetMessageW 填充。
+                unsafe {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            on_msg(&msg);
+        }
+        msg.wParam.0 as i32
+    }
+
     /// 带**空闲检查点**的消息循环（R4）。
     ///
     /// `on_msg` 在每处理完一条消息之后被调用一次 —— 它就是「找到一个可以干点杂事、

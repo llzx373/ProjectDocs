@@ -232,14 +232,14 @@ fn force_quit_does_not_override_an_open_panel() {
     assert_eq!(decide(&c), Action::Ignore);
 }
 
-// ── 面板本身的文案与键位 ──────────────────────────────────────────────────
+// ── 对话框本身的文案、按钮与键位（P6 重做：从提示条改成对话框）────────────
 
 #[test]
-fn panel_offers_three_choices_with_their_keys() {
-    // 需求原文的三个选项，缺一不可；顺序也钉住（截图脚本按这些字找面板）。
-    let items: Vec<&str> = CloseChoice::ITEMS.iter().map(|(t, _)| *t).collect();
-    assert_eq!(items, vec!["S 保存并退出", "N 不保存退出", "Esc 取消"]);
-    let choices: Vec<CloseChoice> = CloseChoice::ITEMS.iter().map(|(_, c)| *c).collect();
+fn the_dialog_offers_three_buttons_with_their_accels() {
+    // 需求原文的三个选项，缺一不可；顺序也钉住（截图脚本与像素测试按这些字找按钮）。
+    let labels: Vec<&str> = BUTTONS.iter().map(|b| b.label).collect();
+    assert_eq!(labels, vec!["保存", "放弃修改", "取消"]);
+    let choices: Vec<CloseChoice> = BUTTONS.iter().map(|b| b.choice).collect();
     assert_eq!(
         choices,
         vec![
@@ -248,6 +248,54 @@ fn panel_offers_three_choices_with_their_keys() {
             CloseChoice::Cancel
         ]
     );
+    // 每个按钮都印着它的加速键（三个按钮三条不同的路）。
+    let accels: Vec<&str> = BUTTONS.iter().map(|b| b.accel).collect();
+    assert_eq!(accels, vec!["S", "N", "Esc"]);
+}
+
+#[test]
+fn the_dialog_says_which_file_and_what_the_question_is() {
+    let text = message("report.txt");
+    assert!(text.contains("report.txt"), "对话框要说明是哪个文件：{text}");
+    assert!(text.contains("未保存"), "{text}");
+    // 标题是一个固定的短句（画在卡片顶部，不随文件变化）。
+    assert!(TITLE.contains("未保存"));
+    // 说明行足够短：卡片宽 460 逻辑像素、一行放得下 24 个汉字左右。
+    assert!(text.chars().count() < 40, "这是一行说明，不是一段话：{text}");
+}
+
+#[test]
+fn the_dialog_message_is_deterministic() {
+    // 同一个输入必须得到同一个字符串：截图比对与 grep 都依赖这一点。
+    assert_eq!(message("a.txt"), message("a.txt"));
+    assert_ne!(message("a.txt"), message("b.txt"));
+}
+
+#[test]
+fn a_new_dialog_puts_the_focus_on_save() {
+    // 焦点默认在「保存」：用户按下关闭键时的意图就是「存完了关」，
+    // 而 `Enter` 必须打到那个最常见的答案上。
+    let d = Dialog::new("a.txt");
+    assert_eq!(d.focus, 0);
+    assert_eq!(d.focused(), CloseChoice::SaveAndQuit);
+    assert_eq!(d.hover, None);
+}
+
+#[test]
+fn focus_walks_the_three_buttons_and_wraps() {
+    let mut d = Dialog::new("a.txt");
+    d.move_focus(1);
+    assert_eq!(d.focused(), CloseChoice::DiscardAndQuit);
+    d.move_focus(1);
+    assert_eq!(d.focused(), CloseChoice::Cancel);
+    // 循环：最后一个再往右回到第一个（不能让焦点"走丢"）。
+    d.move_focus(1);
+    assert_eq!(d.focused(), CloseChoice::SaveAndQuit);
+    // 反方向同理。
+    d.move_focus(-1);
+    assert_eq!(d.focused(), CloseChoice::Cancel);
+    assert_eq!(step_focus(0, -1), 2);
+    assert_eq!(step_focus(2, 1), 0);
 }
 
 #[test]
@@ -262,27 +310,129 @@ fn keys_map_to_the_right_choice_in_both_cases() {
     }
 }
 
-#[test]
-fn panel_text_names_the_file_and_the_three_actions() {
-    let text = CloseChoice::panel_text("report.txt");
-    assert!(text.contains("report.txt"), "面板要说明是哪个文件：{text}");
-    assert!(text.contains("未保存"), "{text}");
-    for (label, _) in CloseChoice::ITEMS {
-        assert!(text.contains(label), "面板上必须有「{label}」：{text}");
+// ── 几何：卡片居中、按钮在卡片里、命中与绘制同源 ────────────────────────────
+
+/// 一块 1024×600 的正文区（客户区坐标）。
+fn body() -> crate::chrome::Rect {
+    crate::chrome::Rect {
+        left: 0,
+        top: 40,
+        right: 1024,
+        bottom: 600,
     }
-    // 状态栏塞不下这么长，所以它的**短**版本另有一句（见 `recovery::notice_short`）。
-    assert!(text.chars().count() > 30, "这是一条正文区文案，不是状态栏文案");
 }
 
 #[test]
-fn panel_text_is_deterministic() {
-    // 同一个输入必须得到同一个字符串：截图比对与 grep 都依赖这一点。
-    assert_eq!(
-        CloseChoice::panel_text("a.txt"),
-        CloseChoice::panel_text("a.txt")
+fn the_card_is_centred_in_the_body_area() {
+    let l = layout(body(), 1.0);
+    let b = body();
+    // 水平居中：左右留白相等（允许 1 px 的整数除法误差）。
+    let left_gap = l.panel.left - b.left;
+    let right_gap = b.right - l.panel.right;
+    assert!(
+        (left_gap - right_gap).abs() <= 1,
+        "卡片必须水平居中：left_gap={left_gap} right_gap={right_gap}"
     );
-    assert_ne!(
-        CloseChoice::panel_text("a.txt"),
-        CloseChoice::panel_text("b.txt")
+    // 垂直也居中（对话框"浮在正文区中间"，而不是贴在顶部 —— 那正是用户
+    // 抱怨的旧行为）。
+    let top_gap = l.panel.top - b.top;
+    let bottom_gap = b.bottom - l.panel.bottom;
+    assert!(
+        (top_gap - bottom_gap).abs() <= 1,
+        "卡片必须垂直居中：top_gap={top_gap} bottom_gap={bottom_gap}"
     );
+    // 卡片不超出正文区。
+    assert!(l.panel.left >= b.left && l.panel.right <= b.right);
+    assert!(l.panel.top >= b.top && l.panel.bottom <= b.bottom);
+}
+
+#[test]
+fn the_three_buttons_sit_inside_the_card_on_one_row() {
+    let l = layout(body(), 1.0);
+    for (choice, r) in l.buttons {
+        assert!(
+            r.left >= l.panel.left && r.right <= l.panel.right,
+            "{choice:?} 的按钮跑出卡片了：{r:?} vs {:?}",
+            l.panel
+        );
+        assert!(r.top >= l.panel.top && r.bottom <= l.panel.bottom);
+        assert!(r.width() > 0 && r.height() > 0);
+    }
+    // 三个按钮同一行、从左到右依次是 保存 / 放弃修改 / 取消，互不重叠。
+    let tops: Vec<i32> = l.buttons.iter().map(|(_, r)| r.top).collect();
+    assert!(tops.iter().all(|t| *t == tops[0]), "三个按钮必须同一行");
+    for w in l.buttons.windows(2) {
+        assert!(w[0].1.right <= w[1].1.left, "按钮之间不能重叠");
+    }
+    // 按钮行在说明行**下面**（标题 → 说明 → 按钮，从上到下）。
+    assert!(l.title.bottom <= l.message.top);
+    assert!(l.message.bottom <= l.buttons[0].1.top);
+}
+
+#[test]
+fn clicking_a_button_hits_exactly_that_button() {
+    let l = layout(body(), 1.0);
+    for (choice, r) in l.buttons {
+        // 按钮正中必中它自己。
+        let (x, y) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+        assert_eq!(l.hit(x, y), Some(choice), "{choice:?} 的正中必须命中它");
+        assert_eq!(l.hit(r.left, r.top), Some(choice), "左上角（闭区间）也命中");
+        // 右缘/下缘是开区间：那一个像素属于下一块（或者什么都不属于）。
+        assert_ne!(l.hit(r.right, r.top), Some(choice));
+        assert_ne!(l.hit(r.left, r.bottom), Some(choice));
+    }
+    // 卡片空白处与卡片外面都不命中任何按钮（点空白不取消 —— 见 `Layout::hit`）。
+    assert_eq!(l.hit(l.title.left, l.title.top), None);
+    assert_eq!(l.hit(0, 0), None);
+}
+
+#[test]
+fn the_layout_follows_the_dpi_scale() {
+    let small = layout(body(), 1.0);
+    let big = layout(body(), 2.0);
+    assert!(
+        big.panel.height() > small.panel.height(),
+        "2 倍缩放下卡片必须更高（字与按钮都跟着放大）"
+    );
+    assert!(big.panel.width() >= small.panel.width());
+    // 仍然居中，且仍在正文区里（高 DPI 不是"跑出屏幕"的理由）。
+    let b = body();
+    assert!(big.panel.left >= b.left && big.panel.right <= b.right);
+    assert!(big.panel.top >= b.top && big.panel.bottom <= b.bottom);
+}
+
+#[test]
+fn a_tiny_body_area_still_produces_a_usable_layout() {
+    // 窗口被拖到极窄/极矮：卡片可以比最小宽度还窄，但**不能**出现负坐标、
+    // 也不能让按钮互相重叠（那会让"点到了哪个"变成一次猜测）。
+    let tiny = crate::chrome::Rect {
+        left: 0,
+        top: 0,
+        right: 120,
+        bottom: 90,
+    };
+    let l = layout(tiny, 1.0);
+    assert!(l.panel.width() >= 0 && l.panel.height() >= 0);
+    for (_, r) in l.buttons {
+        assert!(r.width() >= 0);
+        assert!(r.left >= l.panel.left);
+    }
+}
+
+#[test]
+fn a_dialog_created_empty_has_no_hit_area() {
+    // 还没画过（`layout` 是默认值）时，命中测试必须返回 `None` —— 否则
+    // 「对话框还没上屏，点一下就命中了一个看不见的按钮」。
+    let d = Dialog::new("a.txt");
+    assert!(d.layout.is_empty());
+    assert_eq!(d.hit(100, 100), None);
+}
+
+#[test]
+fn the_geometry_targets_a_wide_enough_card_for_the_message() {
+    // 卡片的目标宽度（460 逻辑像素）要能装下标题 + 说明 + 三个按钮，
+    // 而最小宽度不小于三个按钮的最小宽度之和 —— 否则"最小宽度"这个词没有意义。
+    assert!(WIDTH > MIN_WIDTH);
+    assert!(MIN_WIDTH >= BUTTON_MIN_W * 3);
+    assert!(WIDTH >= BUTTON_MIN_W * 3);
 }

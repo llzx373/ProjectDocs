@@ -150,6 +150,7 @@ dependencies = [
  "projectdocs-testutil",
  "projectdocs-text",
  "windows",
+ "windows-core",
 ]
 
 [[package]]
