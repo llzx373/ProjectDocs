@@ -78,3 +78,83 @@ fn char_position_of_the_first_cell_is_the_origin() {
     let p = char_position((0, 0, 2, 20));
     assert_eq!((p.x, p.y), (0, 0));
 }
+// ── `WM_IME_COMPOSITION` 的 `GCS_*` 解释（IMM32/CUAS 回退路径）──────────────
+
+#[test]
+fn composition_frame_reads_the_two_bits_it_needs() {
+    // `GCS_RESULTSTR` 单独出现：这一帧只有「上屏结果」。
+    let f = composition_frame(GCS_RESULTSTR);
+    assert!(f.result && !f.interim);
+    // `GCS_COMPSTR` 单独出现：只有「还在拼」。
+    let f = composition_frame(GCS_COMPSTR);
+    assert!(f.interim && !f.result);
+    // 两位同时出现（一次按键既更新合成串又上屏）。
+    let f = composition_frame(GCS_COMPSTR | GCS_RESULTSTR);
+    assert!(f.interim && f.result);
+}
+
+#[test]
+fn composition_frame_ignores_the_bits_it_does_not_use() {
+    // `GCS_CURSORPOS`(0x0080) / `GCS_COMPATTR`(0x0010) / `GCS_DELTASTART`(0x0100)
+    // 与「要不要取串」无关 —— 只看这两位，别的位一个都不该触发动作。
+    let f = composition_frame(0x0080 | 0x0010 | 0x0100);
+    assert!(!f.interim && !f.result);
+    assert_eq!(f, CompositionFrame::default());
+}
+
+#[test]
+fn an_empty_lparam_asks_for_nothing() {
+    assert_eq!(composition_frame(0), CompositionFrame::default());
+}
+
+#[test]
+fn the_result_bit_is_not_confused_with_the_composition_bit() {
+    // 两位的值差得远（0x0800 vs 0x0008），这条防的是「抄错常数」这类笔误。
+    assert_eq!(GCS_RESULTSTR, 0x0800);
+    assert_eq!(GCS_COMPSTR, 0x0008);
+    assert_eq!(GCS_RESULTSTR & GCS_COMPSTR, 0, "两位不重叠，同时置起来才合法");
+}
+// ── `CharDeduper`：`WM_IME_COMPOSITION` 的结果与随后的 `WM_IME_CHAR` 去重 ────
+
+#[test]
+fn the_composition_result_swallows_the_char_that_repeats_it() {
+    // 实测顺序：结果串「你好」先插，然后 WM_IME_CHAR 你 / 好 各来一次。
+    let mut d = CharDeduper::new();
+    d.remember("你好");
+    assert_eq!(d.pending_len(), 2);
+    let units: Vec<u16> = "你好".encode_utf16().collect();
+    assert!(!d.accept(units[0]), "第一个字是重复，跳过");
+    assert!(!d.accept(units[1]), "第二个字也是重复，跳过");
+    assert_eq!(d.pending_len(), 0);
+}
+
+#[test]
+fn chars_that_do_not_match_are_kept() {
+    // 没经过合成结果的普通字符（输入法直接送 `WM_IME_CHAR` 的那种）照常插入。
+    let mut d = CharDeduper::new();
+    assert!(d.accept('a' as u16));
+    // 记了一串之后来了个不相干的字：它不该被吃掉，队列也不该被清空。
+    d.remember("你好");
+    assert!(d.accept('x' as u16), "不匹配 → 该插入");
+    assert_eq!(d.pending_len(), 2, "队列不动，后面的你/好仍会被跳过");
+}
+
+#[test]
+fn remembering_a_second_result_replaces_the_queue() {
+    let mut d = CharDeduper::new();
+    d.remember("你好");
+    d.remember("世界");
+    assert_eq!(d.pending_len(), 2);
+    let units: Vec<u16> = "世界".encode_utf16().collect();
+    assert!(!d.accept(units[0]));
+    assert!(!d.accept(units[1]));
+}
+
+#[test]
+fn an_empty_result_clears_the_queue() {
+    let mut d = CharDeduper::new();
+    d.remember("你");
+    d.remember("");
+    assert_eq!(d.pending_len(), 0);
+    assert!(d.accept('你' as u16), "队列空了，字符照常插入");
+}

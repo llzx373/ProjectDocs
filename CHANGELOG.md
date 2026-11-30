@@ -50,8 +50,21 @@
 >    永远不出来。现在只在**空**时写初值（`openclose=1`、`conversion=1`=中文），
 >    用户按 `Shift` 切英文不会被覆盖；每次拿回焦点再核一次。
 >    （实测日志：`compartment openclose 空 → 写初值 1`，之后 `已有值 1（保持用户的选择）`）
-> 5. 合成串画在光标处（2 px 下划线 + 主题强调色），**不进**文档、不碰撤销栈；
->    `PDC_IME=imm` 一条命令退回纯 CUAS 老路。
+> 5. **补齐 IMM32 / CUAS 回退路径**（这一版新增）：原来窗口**完全不处理**
+>    `WM_IME_STARTCOMPOSITION`(0x010D) / `WM_IME_COMPOSITION`(0x010F) /
+>    `WM_IME_ENDCOMPOSITION`(0x010E)，只靠 `WM_IME_CHAR` 一个个字收 —— 于是「先拼
+>    拼音再上屏」的输入法在这条路上**什么都不送**。现在：
+>    · `GCS_COMPSTR` → 画在光标处（与 TSF 那条路共用 `AppState::composing`）；
+>    · `GCS_RESULTSTR` → `ImmGetCompositionStringW` 取出来，投
+>      `ScrollOp::CommitText`，走同一个 `insert_committed_text`；
+>    · TSF 可用时这三条消息仍交回 `DefWindowProcW`（两条路只留一条，不会双份）。
+> 6. **修「上屏两次」**（`ime::CharDeduper`）：处理了 `GCS_RESULTSTR` 之后，输入法
+>    还会把同样的字以 `WM_IME_CHAR` 再送一遍（那是给不处理合成串的老程序的兼容
+>    路径）。实测微软拼音的顺序是「结果帧 → `WM_IME_CHAR` 你 → `WM_IME_CHAR` 好」，
+>    两条路都插就成了「你好你好」。现在记住刚上屏的那串、按字符逐个跳过；
+>    不匹配的字符照常插入（只发 `WM_IME_CHAR` 的输入法不受影响）。
+> 7. 合成串画在光标处（2 px 下划线 + 主题强调色），**不进**文档、不碰撤销栈；
+>    `PDC_IME=imm` 一条命令退回纯 CUAS 老路（那条路现在也处理合成串，见第 5 条）。
 >
 > #### 验证
 >
@@ -63,8 +76,11 @@
 >   `tsf-oime.dll` / `tsf-oime-core.dll`，要了锁、问了光标位置，之后就什么都不做。
 >   这一步需要用户在**自己的桌面会话**里跑一次新构建来判定（`PDC_IME_LOG`
 >   可以把证据带回来）；
-> - `cargo test -p projectdocs-shell`：**1254 通过 / 0 失败**（新增 3 条
+> - IMM32 回退路径（`PDC_IME=imm` + 微软拼音）：`WM_IME_COMPOSITION` 的结果帧进文档，
+>   随后的 `WM_IME_CHAR` 被去重 → 文件内容是「你好f4」而不是「你好你好f4」；
+> - `cargo test -p projectdocs-shell`：**1262 通过 / 0 失败**（新增 3 条
 >   `ime::char_position` 单测 + 9 条 `tsf` 单测）。
+
 > ### 改变：关窗时的未保存确认，从「顶部提示条」改为真正的对话框
 >
 > **症状/期望**：关闭有未保存改动的窗口时，原来是在正文区顶部显示一条提示条，

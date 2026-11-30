@@ -9546,11 +9546,67 @@ unsafe extern "system" fn wnd_proc(
         // 回答只需要三样东西：光标的屏幕坐标、行高、客户区矩形 ——
         // `AppState::caret_client` 每帧由 `paint` 记好（见该字段文档）。
         0x0288 => answer_ime_request(hwnd, wparam, lparam),
+        // ── **IMM32 / CUAS 的合成串**（`WM_IME_STARTCOMPOSITION` /
+        //    `WM_IME_COMPOSITION` / `WM_IME_ENDCOMPOSITION`，0x010D / 0x010F / 0x010E）
+        //
+        // # 什么时候这条路是**主路**
+        //
+        // TSF 会话建不起来时（`PDC_IME=imm` 或初始化失败），本窗口就是一个普通的
+        // IMM32 应用：合成串由 CUAS 桥用这三条消息送过来。不处理它们，输入法就只能
+        // 靠 `WM_IME_CHAR` 一个个字地送（微软拼音会这么退化），而「先拼音后上屏」
+        // 的输入法（豆包这类）会**什么都不送** —— 用户看到的就是「打不进字」。
+        //
+        // # TSF 开着时为什么**不**处理
+        //
+        // 两条路都能到「上屏」这一步。TSF 开着时合成串走 `crate::tsf` 的存储
+        // （`OnEndComposition` → `insert_committed_text`），若这里再插一次就成了
+        // 双份。所以这三个分支在 TSF 可用时原样交给 `DefWindowProcW`。
+        0x010D => {
+            // 合成开始：清掉上一段（正常路径上它已经在上屏时被清空了）。
+            if !crate::tsf::enabled() {
+                set_composing(hwnd, None);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        0x010E => {
+            // 合成结束：没有结果串就只把「正在拼」的串清掉（取消合成时是这种）。
+            if !crate::tsf::enabled() {
+                set_composing(hwnd, None);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        0x010F => {
+            if !crate::tsf::enabled() {
+                let frame = crate::ime::composition_frame(lparam.0 as u32);
+                let (interim, result) = crate::ime::read_composition(hwnd, frame);
+                // ① 正在拼的串 → 画在光标处（不进文档）。
+                if frame.interim {
+                    set_composing(hwnd, interim);
+                }
+                // ② 上屏结果 → 走主线程的唯一写路径。
+                if let Some(text) = result {
+                    if !text.is_empty() {
+                        set_composing(hwnd, None);
+                        // 同样的字马上还会以 `WM_IME_CHAR`（→ 默认窗口过程翻成
+                        // `WM_CHAR`）再来一遍。先记下来，`WM_CHAR` 那边会跳掉。
+                        crate::ime::remember_composition_result(&text);
+                        post_request(ScrollOp::CommitText(text));
+                    }
+                }
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_CHAR => {
             // **A06**：字符与按键走同一张模式表。关窗对话框开着时一个字符都不能
             // 进文档（否则按 S 会同时插入 s，保存快照不含它 → edited_during 留在
             // 面板里）。菜单开着时同理。
             let unit = (wparam.0 & 0xFFFF) as u16;
+            // **去重**：刚通过 `WM_IME_COMPOSITION` 的 `GCS_RESULTSTR` 插过的字，
+            // 输入法还会以 `WM_IME_CHAR` 再送一遍（默认窗口过程把它翻成 `WM_CHAR`）。
+            // 不去重文档里就是「你好你好」（实测）。
+            if !crate::ime::accept_char(unit) {
+                return LRESULT(0);
+            }
             let decoded = with_cell(|cell| {
                 let Some(s) = cell.state.as_mut() else {
                     return None;
@@ -10364,6 +10420,15 @@ pub enum ScrollOp {
     DialogFocus(i32),
     /// **P6（重做）**：对话框里按了 `Enter` / 空格 —— 激活当前焦点那个按钮。
     DialogConfirm,
+    /// **输入法（IMM32/CUAS 回退）**：`WM_IME_COMPOSITION` 里带着 `GCS_RESULTSTR`
+    /// —— 输入法已经决定上屏，把这段文本插到光标处。
+    ///
+    /// # 为什么也走邮箱（而不是在窗口过程里直接插）
+    ///
+    /// 与所有编辑动作同一条纪律：插入要 `&mut Document`（主线程独占），而窗口过程
+    /// 只拿到 `AppState` 快照。TSF 那条路（`crate::tsf`）的提交也**最终**落到同一个
+    /// 函数 `insert_committed_text`，于是「输入法上屏」在全程序只有一处实现。
+    CommitText(String),
     /// **P6**：关窗确认对话框按了 `Esc` —— 取消关窗，回到文档。
     CancelClose,
     /// **P7**：`Ctrl+F` / `Ctrl+H` —— 打开搜索条 / 替换条。
@@ -12241,6 +12306,10 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
                 apply_close_choice(hwnd, run, choice);
             }
         }
+        // **输入法上屏（IMM32/CUAS 回退路径）**：与 TSF 的提交同一个落点。
+        ScrollOp::CommitText(text) => {
+            insert_committed_text(hwnd, run, &text);
+        }
         ScrollOp::CancelClose => {
             // **A02**：Esc 必须把「这次问的是谁」一起取消。只关面板会留下
             // `closing_tab`/`close_session`，下一次关窗的 S/N 会配对上一次的标签。
@@ -12635,6 +12704,36 @@ fn current_caret_screen_rect() -> Option<(i32, i32, i32, i32)> {
 /// `Composition` 每敲一个字母都会变，而 `poll_tsf` 每条消息都被调用一次
 /// （鼠标移动、绘制……）。比较一次 `Vec<u16>` 是 O(n) 的，而脏位是一次原子读。
 /// 脏位置位之后才 clone 那十几个字 —— 代价落在「真的变了」的那几次上。
+/// **IMM32 / CUAS**：把「正在拼的串」写进 `AppState` 并标脏，返回是否真的变了。
+///
+/// 三条 `WM_IME_*`（开始 / 更新 / 结束）都调它：`None` = 清空（合成结束或被取消）。
+/// 与 TSF 那条路共用同一个字段 `AppState::composing`，所以**画法也只有一处**
+/// （`view::draw_frame` 画在光标处、带下划线）。
+///
+/// # 为什么「只在变了时」才标脏
+///
+/// 输入法会为同一个合成串发好几次 `WM_IME_COMPOSITION`（属性变、光标位置变、串没变）。
+/// 每次都重画整块正文是白烧 —— 光标闪烁 530 ms 一次，那样会让合成串跟着闪。
+fn set_composing(hwnd: HWND, text: Option<String>) -> bool {
+    let next = text.map(|t| t.encode_utf16().collect::<Vec<u16>>());
+    // 空串与 `None` 是同一件事（没有正在拼的内容）。
+    let next = next.filter(|v| !v.is_empty());
+    let changed = with_cell(|c| {
+        let Some(s) = c.state.as_mut() else {
+            return false;
+        };
+        if s.composing == next {
+            return false;
+        }
+        s.composing = next;
+        true
+    });
+    if changed {
+        invalidate(hwnd, DirtyRegion::body_only());
+    }
+    changed
+}
+
 pub fn poll_tsf(hwnd: HWND, run: &mut WindowRun) {
     if !crate::tsf::enabled() {
         return;

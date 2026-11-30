@@ -71,6 +71,97 @@ pub fn composition_point(caret: Option<(i32, i32, i32, i32)>, text_origin: (i32,
     ))
 }
 
+/// `WM_IME_COMPOSITION` 那一帧要做的两件事（**纯逻辑**，可单测）。
+///
+/// # `WM_IME_COMPOSITION` 的两个位
+///
+/// 消息的 `lParam` 是一组 `GCS_*` 标志：
+///
+/// | 位 | 值 | 含义 | 本程序怎么办 |
+/// |---|---|---|---|
+/// | `GCS_RESULTSTR` | 0x0800 | **已经决定上屏**的字符串 | 取出来，**插入文档** |
+/// | `GCS_COMPSTR` | 0x0008 | **还在拼**的字符串 | 取出来，画在光标处（不进文档） |
+///
+/// 两个位可能同时置（一次按键既更新合成串又上屏）。都不置时（比如只有
+/// `GCS_CURSORPOS` / `GCS_COMPATTR`）什么都不用做 —— 位置与光标由 `paint` 里的
+/// `ImmSetCompositionWindow` 负责。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CompositionFrame {
+    /// 有 `GCS_COMPSTR`：该刷新「正在拼」的串。
+    pub interim: bool,
+    /// 有 `GCS_RESULTSTR`：该把结果插进文档。
+    pub result: bool,
+}
+
+/// `GCS_RESULTSTR`：`WM_IME_COMPOSITION` 里「这就是上屏结果」的位。
+pub const GCS_RESULTSTR: u32 = 0x0800;
+/// `GCS_COMPSTR`：`WM_IME_COMPOSITION` 里「这是还在拼的串」的位。
+pub const GCS_COMPSTR: u32 = 0x0008;
+
+/// 把 `WM_IME_COMPOSITION` 的 `lParam` 解释成 [`CompositionFrame`]。
+pub fn composition_frame(lparam_flags: u32) -> CompositionFrame {
+    CompositionFrame {
+        interim: lparam_flags & GCS_COMPSTR != 0,
+        result: lparam_flags & GCS_RESULTSTR != 0,
+    }
+}
+
+/// 「合成结果已经插过了，接下来的 `WM_IME_CHAR` 不要再插一遍」的去重器。
+///
+/// # 为什么需要它（实测踩到的双份）
+///
+/// 处理了 `WM_IME_COMPOSITION` 的 `GCS_RESULTSTR` 之后，输入法**仍然**会把同一个字
+/// 再以 `WM_IME_CHAR` 送一遍 —— 那是给「不处理合成串的老程序」留的兼容路径。
+/// 实测微软拼音的顺序是：
+///
+/// ```text
+/// WM_IME_COMPOSITION lparam=0x1c00   ← GCS_RESULTSTR|GCS_COMPSTR：结果「你好」
+/// WM_IME_CHAR   你
+/// WM_IME_CHAR   好
+/// WM_IME_ENDCOMPOSITION
+/// ```
+///
+/// 两条路都插一遍，文档里就变成「你好你好」（这一版第一次跑就是这个结果）。
+///
+/// # 为什么按字符排队比「一刀切关掉 `WM_IME_CHAR`」稳
+///
+/// 有的输入法**只**发 `WM_IME_CHAR`（不送合成串）。一刀切会把那种输入法整死。
+/// 这里记住「刚上屏的那几个字符」，来一个匹配的就跳过一个；不匹配就照常插入 ——
+/// 两种输入法都活得下来，而且队列自己会排空，不需要任何超时。
+#[derive(Debug, Default)]
+pub struct CharDeduper {
+    pending: Vec<u16>,
+}
+
+impl CharDeduper {
+    /// 空队列（`static` 初始化要 `const fn`）。
+    pub const fn new() -> Self {
+        Self { pending: Vec::new() }
+    }
+
+    /// 记下「刚刚通过合成结果插入的文本」。
+    pub fn remember(&mut self, text: &str) {
+        self.pending.clear();
+        self.pending.extend(text.encode_utf16());
+    }
+
+    /// 来了一记 `WM_IME_CHAR`：`true` = 该插入，`false` = 这是刚上屏内容的重复。
+    pub fn accept(&mut self, unit: u16) -> bool {
+        if self.pending.first() == Some(&unit) {
+            self.pending.remove(0);
+            false
+        } else {
+            true
+        }
+    }
+
+    /// 队列里还剩几个「待跳过」的字符（测试与诊断用）。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+}
+
 /// 输入法问「光标在屏幕上哪儿」时的答案（`IMR_QUERYCHARPOSITION`）。
 ///
 /// # 为什么这条消息是「豆包打不进字」的真正原因
@@ -330,8 +421,71 @@ mod win32 {
         CANDIDATEFORM, COMPOSITIONFORM, CFS_CANDIDATEPOS, CFS_POINT,
     };
 
-    /// 把合成串窗口与候选列表都放到 `composition`（客户区坐标）那个点。
+    /// 从 IMM32 读一段合成串（`GCS_COMPSTR`）或上屏结果（`GCS_RESULTSTR`）。
     ///
+    /// # 两段式读取
+    ///
+    /// `ImmGetCompositionStringW` 的用法是「先问字节数、再读内容」，而且**没有内容
+    /// 时返回 0** —— 这两点在上面那个纯函数 [`need_composition_string`] 里已经判过
+    /// 一次（它决定「要不要去问」），这里只负责 Win32 那一段。
+    ///
+    /// 返回 `None` = 没有上下文 / 没有内容 / 读失败（三种都当「没有」）。
+    fn imm_composition_string(hwnd: HWND, flag: windows::Win32::UI::Input::Ime::IME_COMPOSITION_STRING) -> Option<String> {
+        use windows::Win32::UI::Input::Ime::ImmGetCompositionStringW;
+        // SAFETY: hwnd 是本线程的窗口；先问长度、再按长度分配、最后读。
+        unsafe {
+            let himc = ImmGetContext(hwnd);
+            if himc.0.is_null() {
+                return None;
+            }
+            let bytes = ImmGetCompositionStringW(himc, flag, None, 0);
+            if bytes <= 0 {
+                let _ = ImmReleaseContext(hwnd, himc);
+                return None;
+            }
+            let mut buf = vec![0u8; bytes as usize];
+            let read = ImmGetCompositionStringW(
+                himc,
+                flag,
+                Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+                bytes as u32,
+            );
+            let _ = ImmReleaseContext(hwnd, himc);
+            if read <= 0 {
+                return None;
+            }
+            let units: Vec<u16> = buf[..read as usize]
+                .chunks_exact(2)
+                .map(|c| u16::from_ne_bytes([c[0], c[1]]))
+                .collect();
+            Some(String::from_utf16_lossy(&units))
+        }
+    }
+
+    /// 读这一帧的「正在拼的串」与「上屏结果」：返回 `(interim, result)`。
+    ///
+    /// `frame` 由纯函数 [`super::composition_frame`] 从 `WM_IME_COMPOSITION` 的
+    /// `lParam` 算好 —— 它决定要问哪一段（也可能两段都问），这里只负责把字取出来。
+    /// 读不到就是 `None`（没有上下文 / 这一位没置 / 内容为空，三种都一样处理）。
+    pub fn read_composition(
+        hwnd: HWND,
+        frame: super::CompositionFrame,
+    ) -> (Option<String>, Option<String>) {
+        use windows::Win32::UI::Input::Ime::{GCS_COMPSTR, GCS_RESULTSTR};
+        let interim = if frame.interim {
+            imm_composition_string(hwnd, GCS_COMPSTR)
+        } else {
+            None
+        };
+        let result = if frame.result {
+            imm_composition_string(hwnd, GCS_RESULTSTR)
+        } else {
+            None
+        };
+        (interim, result)
+    }
+
+    /// 把合成串窗口与候选列表都放到 `composition`（客户区坐标）那个点。
     /// # 失败一律静默
     ///
     /// `ImmGetContext` 在没有输入法上下文时返回空句柄（比如焦点在别的窗口、或这个
@@ -542,11 +696,42 @@ mod win32 {
 }
 
 #[cfg(windows)]
-pub use win32::{finish_report, place_at_caret, startup_report};
+pub use win32::{finish_report, place_at_caret, read_composition, startup_report};
+
+
+static DEDUPE: std::sync::Mutex<CharDeduper> = std::sync::Mutex::new(CharDeduper::new());
+
+/// 记下「刚刚通过 `WM_IME_COMPOSITION` 的 `GCS_RESULTSTR` 插入的文本」。
+///
+/// 接下来的 `WM_IME_CHAR`（被默认窗口过程翻成 `WM_CHAR`）若与它逐字相同，
+/// [`accept_char`] 会把那些字跳掉 —— 否则文档里会出现双份（实测「你好你好」）。
+pub fn remember_composition_result(text: &str) {
+    if let Ok(mut d) = DEDUPE.lock() {
+        d.remember(text);
+    }
+}
+
+/// 一记字符进文档之前问一句：`false` = 它是刚上屏内容的重复，别插。
+pub fn accept_char(unit: u16) -> bool {
+    match DEDUPE.lock() {
+        Ok(mut d) => d.accept(unit),
+        // 锁中毒（别的线程 panic 在持锁时）→ 放行：宁可重复一个字，也别丢用户的输入。
+        Err(_) => true,
+    }
+}
 
 /// 非 Windows 构建：没有 IMM，什么也不做（架构预留跨平台，见 SPEC §2.1）。
 #[cfg(not(windows))]
 pub fn place_at_caret(_hwnd: isize, _composition: (i32, i32)) {}
+
+/// 非 Windows 构建：没有 IMM32 合成串可读。
+#[cfg(not(windows))]
+pub fn read_composition(
+    _hwnd: isize,
+    _frame: CompositionFrame,
+) -> (Option<String>, Option<String>) {
+    (None, None)
+}
 
 /// 非 Windows 构建：没有 TSF，诊断报空。
 #[cfg(not(windows))]
