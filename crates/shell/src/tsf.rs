@@ -1211,7 +1211,30 @@ mod win32 {
                 // **文档说的就是这一句**：应用的 `tidOwner` 来自 `ITfThreadMgr::Activate`
                 // 的返回值（不是 `ITfClientId::GetClientId` —— 那个拿到的是另一种 id，
                 // 拿它去 `CreateContext` 会被判 `E_INVALIDARG`，实测如此）。
-                let tid = mgr.Activate()?;
+                // **`ITfThreadMgr2::ActivateEx`**：老接口 `Activate` 不给 TIP 准备 UI 元素
+                // （候选窗由输入法通过 `ITfUIElementMgr` 交给我们管），现代输入法
+                // （豆包这类自带 WebView2 候选界面的）可能因此**静默放弃合成**。
+                // 有 `ITfThreadMgr2` 就用它；没有就退回 `Activate`，行为与以前一致。
+                let mut tid = 0u32;
+                let mut activated_ex = false;
+                if let Ok(mgr2) = mgr.cast::<windows::Win32::UI::TextServices::ITfThreadMgr2>() {
+                    // SAFETY: 出参 tid 是栈上变量。
+                    match mgr2.ActivateEx(&mut tid, 0) {
+                        Ok(()) => activated_ex = true,
+                        Err(e) => {
+                            crate::ime::log_line("tsf", &format!("ActivateEx 失败：{e}"));
+                        }
+                    }
+                }
+                if !activated_ex {
+                    tid = mgr.Activate()?;
+                }
+                crate::ime::log_line("tsf", &format!("activate ok tid={tid} ActivateEx={activated_ex}"));
+                // UI 元素管理器在不在：这是「输入法能不能把候选界面交给我们」的关键。
+                match mgr.cast::<windows::Win32::UI::TextServices::ITfUIElementMgr>() {
+                    Ok(_) => crate::ime::log_line("tsf", "UIElementMgr: 可用"),
+                    Err(e) => crate::ime::log_line("tsf", &format!("UIElementMgr: 不可用（{e}）")),
+                }
                 // 把本线程的输入法 profile 真正激活（见 `activate_profile` 的文档）。
                 activate_profile();
                 crate::ime::log_line("tsf-step", &format!("activate ok tid={tid}"));
