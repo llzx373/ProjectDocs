@@ -96,7 +96,7 @@
 | FR-2.7 | 保存 | 原子替换；超大文件显示进度、可取消 | P0 |
 | FR-2.8 | 另存为 | 支持改变编码/换行符 | P2 |
 | FR-2.9 | 未保存确认 | 关窗 / 关标签且有未保存改动时，弹**居中三按钮对话框**（保存 / 放弃修改 / 取消）；键盘与鼠标都能选；保存失败不退出 | P0 |
-| FR-2.10 | 输入法 | IMM32 与 TSF 双通：本窗口实现 `ITextStoreACP`，纯 TSF 输入法（豆包、微软拼音）可输入；合成串画在光标处，上屏走一次 `Editor::insert`（一次 `Ctrl+Z` 撤销） | P1 |
+| FR-2.10 | 输入法 | IMM32 与 TSF 双通：本窗口实现 `ITextStoreACP`，纯 TSF 输入法可输入；回答 `WM_IME_REQUEST`/`IMR_QUERYCHARPOSITION`；合成串画在光标处，上屏走一次 `Editor::insert`（一次 `Ctrl+Z` 撤销）。某个输入法「吃键不出字」时状态栏给提示（`VK_PROCESSKEY` 连击 3 次而零输出），取证步骤见 `research/ime/TSF-DIAGNOSIS.md` | P1 |
 
 ### 2.3 搜索与替换（FR-3）
 
