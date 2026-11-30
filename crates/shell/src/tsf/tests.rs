@@ -89,3 +89,66 @@ fn the_default_state_has_no_composition() {
     assert_eq!(s.version, 0);
     assert!(!s.dirty);
 }
+
+// ── ACP 空间：光标前正文 + 合成串 + 光标后正文 ─────────────────────────────
+//
+// 这段逻辑的形状是「输入法看到的世界」：ACP 坐标必须覆盖整个文档，合成串只是其中
+// 一段。做错了输入法读到的正文会错位 —— 而且错得很隐蔽（它只是切词变差/不合成）。
+
+fn state_with(before: &str, comp: &str, after: &str) -> State {
+    let mut s = State::new();
+    s.before = before.encode_utf16().collect();
+    s.after = after.encode_utf16().collect();
+    s.comp = comp.encode_utf16().collect();
+    s
+}
+
+fn text(s: &State, start: i32, end: i32) -> String {
+    String::from_utf16_lossy(&s.acp_text(start, end))
+}
+
+#[test]
+fn comp_starts_right_after_the_text_before_the_caret() {
+    let s = state_with("前面", "", "后面");
+    assert_eq!(s.comp_start(), 2, "「前面」两个字 = 2 个码元");
+    assert_eq!(s.acp_len(), 4);
+}
+
+#[test]
+fn acp_text_spans_all_three_parts() {
+    let s = state_with("AB", "xy", "CD");
+    assert_eq!(text(&s, 0, 6), "ABxyCD");
+    assert_eq!(text(&s, 0, 2), "AB", "只读光标前正文");
+    assert_eq!(text(&s, 2, 4), "xy", "只读合成串");
+    assert_eq!(text(&s, 4, 6), "CD", "只读光标后正文");
+    assert_eq!(text(&s, 1, 5), "BxyC", "跨三段");
+}
+
+#[test]
+fn acp_text_clamps_out_of_range_requests() {
+    // 输入法会用 `[0, -1)` 表示「整篇」这类边界请求，越界必须夹住而不是 panic。
+    let s = state_with("AB", "", "CD");
+    assert_eq!(text(&s, 0, -1), "ABCD", "end=-1 夹到范围外 → 取到末尾");
+    assert_eq!(text(&s, -5, 99), "ABCD");
+    assert_eq!(text(&s, 4, 4), "");
+}
+
+#[test]
+fn writes_map_back_into_the_composition_only() {
+    let s = state_with("之前", "ni", "之后");
+    let base = s.comp_start();
+    // 落在合成串内的绝对区间 → 相对坐标
+    assert_eq!(s.to_comp_range(base, base + 2), (0, 2));
+    // 落在光标前正文里 → 压到合成串起点（正文不会被存储改写）
+    assert_eq!(s.to_comp_range(0, 1), (0, 0));
+    // 落在光标后正文里 → 压到合成串末尾
+    assert_eq!(s.to_comp_range(base + 2, base + 9), (2, 2));
+}
+
+#[test]
+fn empty_composition_keeps_the_document_visible() {
+    let s = state_with("文档正文", "", "");
+    assert_eq!(s.acp_len(), 4);
+    assert_eq!(text(&s, 0, 4), "文档正文");
+    assert_eq!(s.to_comp_range(4, 4), (0, 0), "光标处插入 → 合成串起点");
+}

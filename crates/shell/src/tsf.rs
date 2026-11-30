@@ -70,7 +70,20 @@ pub const MAX_COMPOSITION: usize = 4096;
 
 /// 跨线程可见的合成状态（只有数据，**没有** COM 指针 —— 于是它可以是 `Send + Sync`）。
 pub struct State {
-    /// 合成串（UTF-16 码元；ACP 就是这个向量的下标）。
+    /// 文档里**光标之前**的正文（UTF-16 码元，由 app 通过
+    /// [`set_document_provider`] 提供，截到最近若干千码元）。
+    ///
+    /// # 为什么存储必须能回答「光标前是什么」
+    ///
+    /// 只装合成串的存储，对输入法来说就是一个**空文档**：`GetText([0,-1))` 永远返回空。
+    /// 联网/整句输入的输入法（豆包就是这一类）通常先读上下文再决定怎么切词 ——
+    /// 读到「什么都没有」时，它的行为完全可能是不合成（它的调用序列里确实有
+    /// `GetText [0,-1) req=128`）。
+    before: Vec<u16>,
+    /// 文档里**光标之后**的正文（同上）。
+    after: Vec<u16>,
+    /// 合成串（UTF-16 码元；在 ACP 空间里位于
+    /// `[before.len(), before.len() + comp.len())`）。
     comp: Vec<u16>,
     /// 合成串内的选区（ACP）。`(n, n)` = 光标在末尾、没有选中。
     sel: (i32, i32),
@@ -86,8 +99,50 @@ pub struct State {
 }
 
 impl State {
+    /// 合成串起点在 ACP 空间里的下标（= 光标前正文的长度）。
+    fn comp_start(&self) -> i32 {
+        self.before.len() as i32
+    }
+
+    /// ACP 空间总长（光标前正文 + 合成串 + 光标后正文）。
+    fn acp_len(&self) -> usize {
+        self.before.len() + self.comp.len() + self.after.len()
+    }
+
+    /// 把 ACP 区间切成实际文本（跨三段拼接：前文 / 合成串 / 后文）。
+    fn acp_text(&self, start: i32, end: i32) -> Vec<u16> {
+        // **负数 ACP 的约定**：输入法用 `-1` 表示「到末尾/从开头」。豆包实测就发
+        // `GetText [0,-1) req=128`；如果照字面夹成 `[0,0)`，它读到的就是「这个文档
+        // 是空的」—— 一个联网/整句输入法很可能因此不作合成。所以这里把负数解释成
+        // 边界，而不是「夹到 0」。
+        let len = self.acp_len() as i32;
+        let start = if start < 0 { 0 } else { start };
+        let end = if end < 0 { len } else { end };
+        let (a, b) = clamp_range(start, end, len as usize);
+        let mut out = Vec::with_capacity(b - a);
+        let mut push = |src: &[u16], base: usize| {
+            let from = a.saturating_sub(base);
+            let to = b.saturating_sub(base);
+            if from < to && from < src.len() {
+                out.extend_from_slice(&src[from..to.min(src.len())]);
+            }
+        };
+        push(&self.before, 0);
+        push(&self.comp, self.before.len());
+        push(&self.after, self.before.len() + self.comp.len());
+        out
+    }
+
+    /// 把 ACP 区间压进合成串的**相对**坐标（越界部分夹到边界）。
+    fn to_comp_range(&self, start: i32, end: i32) -> (usize, usize) {
+        let base = self.before.len() as i32;
+        clamp_range(start - base, end - base, self.comp.len())
+    }
+
     const fn new() -> Self {
         Self {
+            before: Vec::new(),
+            after: Vec::new(),
             comp: Vec::new(),
             sel: (0, 0),
             committed: None,
@@ -110,6 +165,74 @@ static ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::ne
 /// （`GetTextExt` 可能在 TSF 的任意回调里被问到）。返回的是**客户区**坐标 ——
 /// client → screen 那一步在 `text_ext` 里做（TSF 要屏幕坐标）。
 static CARET: Mutex<Option<fn() -> Option<(i32, i32, i32, i32)>>> = Mutex::new(None);
+
+/// 文档上下文提供者：返回 `(光标前的正文, 光标后的正文)`（UTF-16 码元）。
+///
+/// # 为什么要给输入法看正文
+///
+/// `ITextStoreACP` 里的 ACP 是**整个文档**的坐标；输入法读 `GetText([0,-1))` 时
+/// 期待拿到光标附近的正文（用来做上下文联想、整句输入）。本编辑器的存储原来只有
+/// 合成串，等于告诉输入法「这个文档是空的」。联网/整句输入法（豆包）的调用序列里
+/// 确实有 `GetText [0,-1) req=128` —— 读到空就可能是它不作合成的原因之一。
+///
+/// 由 app 注册（它能读文档），存储只负责把两段拼进 ACP 空间。
+static DOC: Mutex<Option<fn() -> Option<(Vec<u16>, Vec<u16>)>>> = Mutex::new(None);
+
+/// 注册文档上下文提供者（app 在窗口建好之后调一次）。
+///
+/// 目前**还没有调用点**：存储侧的 ACP 空间已经按「光标前正文 + 合成串 + 光标后正文」
+/// 改好了（见 [`State::acp_text`] / [`State::to_comp_range`]），接上它只差 app 侧一个
+/// 「读光标附近字节」的入口。留成 `allow(dead_code)` 是为了让这一步有迹可循。
+#[allow(dead_code)]
+pub fn set_document_provider(f: fn() -> Option<(Vec<u16>, Vec<u16>)>) {
+    if let Ok(mut slot) = DOC.lock() {
+        *slot = Some(f);
+    }
+}
+
+/// 把最新的光标前后正文拉进存储状态。
+///
+/// 每次输入法要锁（= 每次它准备读写）时刷新一次：既够新，又不必在绘制路径上干活。
+/// 提供者返回 `None`（没有文档/没有光标）时保持上一次的快照 —— 合成过程中文档不会变，
+/// 变的是合成串本身。
+fn refresh_document() {
+    // 实验开关 `doc`：即使 app 没提供上下文，也塞一段示例正文，用来单独验证
+    // 「输入法在没有上下文时不肯合成」这条假设（见 `variant` 的表）。
+    if variant("doc") {
+        if let Ok(mut s) = STATE.lock() {
+            if s.before.is_empty() {
+                s.before = "这是一个用来测试输入法的示例文件，前面有一些中文正文。"
+                    .encode_utf16()
+                    .collect();
+                s.after = "后面也有一点。".encode_utf16().collect();
+            }
+        }
+    }
+    let provider = DOC.lock().ok().and_then(|f| *f);
+    let Some(provider) = provider else {
+        return;
+    };
+    let Some((before, after)) = provider() else {
+        return;
+    };
+    // 上限：只保留光标附近的这些码元。太长的上下文对输入法没用，却会让每次
+    // `GetText` 都多拷一份。
+    const KEEP: usize = 4096;
+    let before = if before.len() > KEEP {
+        before[before.len() - KEEP..].to_vec()
+    } else {
+        before
+    };
+    let after = if after.len() > KEEP {
+        after[..KEEP].to_vec()
+    } else {
+        after
+    };
+    if let Ok(mut s) = STATE.lock() {
+        s.before = before;
+        s.after = after;
+    }
+}
 
 /// 是否要启用 TSF（`PDC_IME=imm` 关闭）。
 fn wanted() -> bool {
@@ -155,8 +278,7 @@ pub fn variant(name: &str) -> bool {
 }
 
 /// 注册光标矩形提供者（app 在窗口建好之后调一次）。
-pub fn set_caret_provider(f: fn() -> Option<(i32, i32, i32, i32)>) {
-    if let Ok(mut slot) = CARET.lock() {
+pub fn set_caret_provider(f: fn() -> Option<(i32, i32, i32, i32)>) {    if let Ok(mut slot) = CARET.lock() {
         *slot = Some(f);
     }
 }
@@ -460,6 +582,8 @@ mod win32 {
         /// 之后就没了）。现在把会话结果原样返回、并记进日志，一眼就能看出
         /// 会话里到底失败在哪一步。
         fn RequestLock(&self, dwlockflags: u32) -> WinResult<HRESULT> {
+            // 输入法要读写之前刷新一次「光标前后正文」，让 `GetText` 答得出来。
+            super::refresh_document();
             let sink = SINK.with(|s| s.borrow().clone());
             let Some(sink) = sink else {
                 return Ok(S_OK);
@@ -497,7 +621,7 @@ mod win32 {
             pacpresultend: *mut i32,
         ) -> WinResult<()> {
             store_trace("QueryInsert");
-            let len = STATE.lock().map(|s| s.comp.len()).unwrap_or(0);
+            let len = STATE.lock().map(|s| s.acp_len()).unwrap_or(0);
             let (start, end) = clamp_range(acpteststart, acptestend, len);
             // SAFETY: 两个出参由 TSF 提供。
             unsafe {
@@ -530,7 +654,13 @@ mod win32 {
                     windows::Win32::UI::TextServices::TS_E_NOSELECTION,
                 ));
             }
-            let sel = STATE.lock().map(|s| s.sel).unwrap_or((0, 0));
+            let sel = STATE
+                .lock()
+                .map(|s| {
+                    let base = s.comp_start();
+                    (base + s.sel.0, base + s.sel.1)
+                })
+                .unwrap_or((0, 0));
             if pselection.is_null() {
                 return Ok(());
             }
@@ -556,8 +686,8 @@ mod win32 {
             // SAFETY: TSF 保证 pselection 指向 ulcount 个结构体。
             let sel0 = unsafe { *pselection };
             if let Ok(mut s) = STATE.lock() {
-                let len = s.comp.len();
-                let (a, b) = clamp_range(sel0.acpStart, sel0.acpEnd, len);
+                // 输入法给的是**绝对** ACP（含光标前正文），这里压回合成串的相对坐标。
+                let (a, b) = s.to_comp_range(sel0.acpStart, sel0.acpEnd);
                 s.sel = (a as i32, b as i32);
             }
             touch();
@@ -586,8 +716,7 @@ mod win32 {
         ) -> WinResult<()> {
             let copy = {
                 let s = STATE.lock().map_err(|_| windows::core::Error::from_hresult(windows::Win32::UI::TextServices::TS_E_NOLOCK))?;
-                let (start, end) = clamp_range(acpstart, acpend, s.comp.len());
-                s.comp[start..end].to_vec()
+                s.acp_text(acpstart, acpend)
             };
             let n = copy.len().min(cchplainreq as usize);
             // SAFETY: TSF 保证 `pchplain` 至少有 `cchplainreq` 个码元的空间。
@@ -635,9 +764,12 @@ mod win32 {
             );
             let (start, old_end, new_end) = {
                 let mut s = STATE.lock().map_err(|_| windows::core::Error::from_hresult(windows::Win32::UI::TextServices::TS_E_NOLOCK))?;
-                let r = replace_range(&mut s.comp, acpstart, acpend, &text);
+                // 绝对 ACP → 合成串相对坐标（写操作只落进合成串，正文由 app 负责）。
+                let (a, b) = s.to_comp_range(acpstart, acpend);
+                let r = replace_range(&mut s.comp, a as i32, b as i32, &text);
+                let base = s.comp_start();
                 s.sel = (r.2, r.2);
-                r
+                (r.0 + base, r.1 + base, r.2 + base)
             };
             touch();
             notify_change(start, old_end, new_end);
@@ -708,7 +840,13 @@ mod win32 {
             }
             // SAFETY: TSF 保证 `pchtext` 指向 cch 个码元。
             let text: Vec<u16> = unsafe { std::slice::from_raw_parts(pchtext.0, cch as usize) }.to_vec();
-            let sel = STATE.lock().map(|s| s.sel).unwrap_or((0, 0));
+            let sel = STATE
+                .lock()
+                .map(|s| {
+                    let base = s.comp_start();
+                    (base + s.sel.0, base + s.sel.1)
+                })
+                .unwrap_or((0, 0));
             // `TF_IAS_QUERYONLY`：只问「会插到哪」，不改文本。
             if dwflags & TF_IAS_QUERYONLY.0 != 0 {
                 // SAFETY: 出参由 TSF 提供。
@@ -724,9 +862,11 @@ mod win32 {
             }
             let (start, old_end, new_end) = {
                 let mut s = STATE.lock().map_err(|_| windows::core::Error::from_hresult(windows::Win32::UI::TextServices::TS_E_NOLOCK))?;
-                let r = replace_range(&mut s.comp, sel.0, sel.1, &text);
+                let (a, b) = s.to_comp_range(sel.0, sel.1);
+                let r = replace_range(&mut s.comp, a as i32, b as i32, &text);
+                let base = s.comp_start();
                 s.sel = (r.2, r.2);
-                r
+                (r.0 + base, r.1 + base, r.2 + base)
             };
             touch();
             // SAFETY: 出参由 TSF 提供。
@@ -824,7 +964,7 @@ mod win32 {
         fn GetEndACP(&self) -> WinResult<i32> {
             // 实验开关 `seed`：空存储也报「有 1 个字符」（见 `variant` 的表格）。
             let seed = i32::from(super::variant("seed"));
-            let len = STATE.lock().map(|s| s.comp.len()).unwrap_or(0) as i32;
+            let len = STATE.lock().map(|s| s.acp_len()).unwrap_or(0) as i32;
             crate::ime::log_line("tsf-store", &format!("GetEndACP len={len}"));
             Ok(len + seed)
         }
