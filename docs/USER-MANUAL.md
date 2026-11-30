@@ -1077,6 +1077,24 @@ $p.CloseMainWindow(); $p.WaitForExit(); $p.HasExited   # → True
   `Ctrl+Shift+S` 另存回原路径。程序**不会**自动覆盖原文件，也没有单独的「恢复」按钮 —— 这是刻意的。
 - 关闭备份：设置 `backup_on_exit=false`。
 
+### 11.6 崩溃报告（给排查用）
+
+程序在**崩溃 / 卡死**时会自己留一份现场，不再只有「它崩了」这一句话：
+
+- **写在哪**：`%LOCALAPPDATA%\ProjectDocs\crash\`（`PDC_CRASH_DIR` 可覆盖）。
+  里面有 `crash-*.log`（人读：消息、位置、当前文件、编辑面状态、最近 96 条动作、
+  调用栈）、`crash-*.dmp`（小程序转储，WinDbg / Visual Studio 可打开）、
+  `latest-crash.log` / `latest-crash.json`。
+- **什么时候写**：Rust `panic!`、访问违例/栈溢出/除零、以及主线程超过
+  `PDC_CRASH_HANG_SECS`（缺省 20 秒）没有处理消息的**疑似卡死**。
+- **下次启动**：如果上次没有正常退出，状态栏会提示
+  `⚠ 上次异常退出（崩溃报告已保存）`；命令行启动时 stderr 还会打出完整路径。
+  正常退出后 `latest-crash.log` 改名为 `previous-crash.log`，不会反复提醒。
+- **自测**：设置 `PDC_CRASH_PROBE=panic|av|hang` 再启动，可以直接验证本机
+  能写出报告；配合 `PDC_CRASH_DIR` 指到临时目录，别污染真实目录。
+- **隐私**：报告只写到本机，不上传、不联网。里面会包含当前文件的**路径**与
+  命令行（排查需要）；介意的话发送前先看一眼。
+
 ---
 
 ## 12. 快捷键总表

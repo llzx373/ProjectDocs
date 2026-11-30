@@ -6,6 +6,130 @@
 
 ## [未发布]
 
+> ### 修复：反复输入 / 删除之后编辑器卡死（CPU 100%、窗口无响应）
+>
+> **症状**：打开一个空文档，反复「输入几个字 → 退格删掉」几轮之后，窗口突然
+> 不再响应（任务管理器里 CPU 100%）；继续点击/打字会像「卡死崩溃」，只能结束
+> 进程。这正是用户报的第三件事。
+>
+> **怎么定位的**：本次同时落地的运行时崩溃捕捉（下一条）在真窗口里抓到了
+> `hang-*.log`：主线程栈停在
+> `PieceTree::line_of_offset` → `record_anchor` → `partition_point`，最近动作
+> 是连续的 `edit/refollow`，`doc_len=1 caret=1`。用小程序转储 + 面包屑复现
+> 到一条 2000 轮的无窗口压测（`cargo test` 直接挂住）。>
+> **根因**（`crates/core/src/piece.rs`）：
+>
+> 1. `remap_anchors` 在**纯删除**时，把「裂缝之后」的锚点平移到裂缝处，而裂缝处
+>    本来就可能已经有一个被保留的锚点 —— 第一版直接 `push`，于是数组里出现
+>    **两个相同偏移**，违反 `LineAnchor` 的「偏移升序且唯一」契约；
+> 2. `settled_anchor_count` 依赖「确定锚点是数组前缀」。重复偏移让一个确定锚点
+>    落在前缀之外；
+> 3. `line_of_offset` 每轮都从同一个 `from` 出发；`record_anchor` 把那个前缀外的
+>    锚点又「确定」一遍（数组没变），`continue` 回到循环头 —— **原地转**。
+>
+> **修法**：
+>
+> - 新增 `push_anchor_unique`：`remap_anchors` 的每个出口都走它，同偏移保留
+>   **已确定**的那一份（行号是数出来的；暂定的只有位置）；
+> - `record_anchor` 命中同一偏移时把**该偏移上的所有重复项一起定住**（防御
+>   旧数据/其它路径再留重复）；
+> - `ensure_first_anchor` 不再把「偏移非 0 的首个锚点」覆盖成 0，而是插入一个
+>   恒等式锚点，保住原来那份位置信息；
+> - `line_of_offset` 加最后一道闸：连续两轮 `from` 相同 → 清空锚点、退回
+>   `line_of_offset_without_anchors`（慢但正确）。以后就算再出现锚点数组的
+>   不一致，用户也不会再看到「窗口卡死」。
+>
+> **验证**：
+>
+> - 新增 `typing_and_deleting_at_the_end_keeps_line_queries_progressing`
+>   （2000 轮「输入 a/b/c + 退格」，每键之后查 `line_of_offset`；修前这条测试
+>   直接挂住，修后 0.09 s 通过）；
+> - 真窗口（200% DPI）：空文档连续 200 轮「输入 4 个字符 → 退格 4 次」，
+>   全程 `Responding=True`、CPU 1.95 s、GDI/USER 句柄稳定（11/12）、零崩溃报告；
+>   修前同样的操作在第 6 轮左右就产生 `hang-*.log`。
+
+> ### 修复：空文档看不到光标 / 删完内容光标消失
+>
+> **症状**：双击打开一个 0 字节文件，或者把已有文件的内容全选删掉之后，正文区
+> 是空的、**没有光标**；光标闪烁定时器还在跑，但画面上什么都看不到。
+>
+> **根因**（三层，缺一层都复现）：
+>
+> 1. 排版层对 0 字节文件排 **0 行**（`TextView` 的既有语义，`--json` 的 `rows`
+>    与打开探针都依赖它，不能改）；
+> 2. `caret_rect_in` 要求「光标所在行有一个行首」—— `DocSource::line_start(0)`
+>    对空文档返回 `None`，于是直接返回 `None`；
+> 3. `draw_frame` 画光标前判 `caret_row < rows.len()` —— `rows` 为空时这一条
+>    永远不成立，即使光标矩形算出来也不会画。
+>
+> **修法**（都在**视口层**，排版层一个字未改）：
+>
+> - 新增 `scroll::ensure_editing_line`：`rows` 为空时补一条「空行」
+>   （`line_no = top_line`、`seg = 0..0`、0 列）。判据是「这一屏没有排出行」而不是
+>   「文件 0 字节」—— 只有 BOM 的 UTF-16 空文件也覆盖。三处视口入口都调它：
+>   打开（`set_content`）、编辑后重排（`rebuild_viewport`）、滚动（`apply_scroll`）；
+> - `DocSource::line_start` 对「0 字节文档的第 0 行」返回 `Some(0)` —— 这是
+>   编辑面的虚拟空行，不是 `Document` 的行数口径（后者仍是 0 行）；
+> - 新增 `prime_caret`：编辑器在首帧之后才建（T1 预算），所以在打开路径尾部与
+>   `rebuild_after_switch` 里按当前视口补算一次光标矩形，并用 `invalidate_later`
+>   异步标脏（不把这次补画算进 T3）。
+>
+> **验证**：新增
+> `an_empty_document_still_has_a_visible_caret`、
+> `deleting_everything_keeps_the_caret_visible`、
+> `prime_caret_gives_an_opened_empty_document_a_caret`、
+> `repeated_new_empty_documents_and_delete_all_do_not_hang`（25 轮「新建空文档 →
+> 打字 → 全选删除」，空文档始终 `rows == 1` 且 `caret_px.is_some()`）。
+> 真窗口（200% DPI）截图确认：打开 0 字节文件时第 1 行有光标；删空之后光标仍在。
+
+> ### 新增：运行时崩溃捕捉（panic / 未处理异常 / 疑似卡死）
+>
+> **背景**：发行配置是 `panic = "abort"`，双击启动又没有控制台 —— 崩溃时用户
+> 能提供的只有「它崩了」。不稳定阶段不能再靠「再复现一次」。
+>
+> **落盘位置**：`%LOCALAPPDATA%\ProjectDocs\crash\`（`PDC_CRASH_DIR` 可覆盖；
+> 取不到时按 `%APPDATA%` → `%TEMP%` → `.pdc-crash` 回退）：
+>
+> ```text
+> crash-<时间>-<pid>.log   人读报告：消息/位置/当前文件/编辑面状态/最近 96 条动作/调用栈
+> crash-<时间>-<pid>.dmp   MiniDumpNormal（所有线程的栈 + 模块表），WinDbg 可直接打开
+> latest-crash.log         最近一次（下次启动据此提示）
+> latest-crash.json        机器可读一行（脚本/看门狗可消费）
+> previous-crash.log       已在下一次正常退出时确认过的报告
+> ```
+>
+> **三条发现路径**：
+>
+> | 事件 | 发现者 | 留下什么 |
+> |---|---|---|
+> | Rust `panic!` | `std::panic::set_hook`（`panic=abort` 下仍会执行） | 报告 + `.dmp` + 调用栈 |
+> | 访问违例 / 栈溢出 / 除零 | `SetUnhandledExceptionFilter` | 报告 + 带异常指针的 `.dmp`；同时 `SetErrorMode(SEM_NOGPFAULTERRORBOX)` 去掉会阻塞脚本的「程序已停止工作」框 |
+> | 主线程死锁 / 死循环 | 看门狗线程 + 消息泵心跳（`PDC_CRASH_HANG_SECS`，缺省 20 秒） | `hang-*.log` + 所有线程的 `.dmp` |
+>
+> **报告里有什么**：`breadcrumb` 环形缓冲记录最近 96 条动作（打开 / 编辑 / 重排 /
+> 滚动，静态标签 + 几个数字，热路径不分配）；原子快照记
+> `doc_len / caret / rows / top_line / caret_visible`，外加 GDI / USER 句柄数
+> （单进程上限各 10,000，区分「逻辑 bug」与「资源耗尽」）；当前文件、命令行、
+> 工作目录、版本与 pid/线程名。打开崩溃目录即可定位「崩之前用户在做什么」。
+>
+> **下一次启动**：若 `latest-crash.log` 还在（说明上次没走正常退出），状态栏提示
+> `⚠ 上次异常退出（崩溃报告已保存）`，stderr 打出完整路径；正常退出后它被改名为
+> `previous-crash.log`，不会反复提醒。
+>
+> **自测**（不需要真的等一次崩溃）：
+>
+> ```powershell
+> $env:PDC_CRASH_DIR = "$PWD\.pdc-tmp\crash-probe"
+> $env:PDC_CRASH_PROBE = 'panic'   # 或 av / hang
+> cmd /c start /wait "" .\target\debug\editor.exe
+> Get-ChildItem $env:PDC_CRASH_DIR
+> ```
+>
+> `panic` / `av` 应当留下 `crash-*.log`（`av` 还有 `.dmp`）；`hang` 在
+> `PDC_CRASH_HANG_SECS` 之后留下 `hang-*.log` + `.dmp`。
+> 三个自测值都已在真机跑过（panic 的栈能读到 `crash_probe`，AV 报告
+> `0xC0000005` + 地址，hang 转储 70 KB）。
+
 > ### 修复：最大化按钮点不动（Win11 贴靠布局把它变成了非客户区）
 >
 > **症状**：标题栏右上角那个「□」按下去**什么也不发生**；连点两下有时像「跳了一下」。

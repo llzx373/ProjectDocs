@@ -65,6 +65,53 @@ pub enum ScrollRequest {
     ToEnd,
 }
 
+/// 视口里**一条行都没有**时，给编辑面补一条空行（光标/当前行带的落点）。
+///
+/// # 为什么排版层不给它，而这里给
+///
+/// `TextView` 对空文件排 0 行是**正确**的：文件里确实一行都没有，而 `--json`
+/// 的 `rows`、打开探针与 `benches/open` 都在读那个数，改它会让「空文件 0 行」
+/// 这条诊断口径整体变味。
+///
+/// 但编辑器不是「读文件」，是「一块可输入的面」：空文档里光标必须有一个落脚点，
+/// 主流编辑器也都把空缓冲区显示成「一行空行 + 光标」。所以这一条**只加在视口层**
+/// （`top_line` 那一条空行），排版层一个字都不改。
+///
+/// # 判据是「这一屏一条行都没有」，不是「文件 0 字节」
+///
+/// 只有 BOM 的 UTF-16 文件也是「空文档」（解码后 0 个字符），但 `Document::len()`
+/// 是 2–3；只用字节数判会漏掉它。反过来，这个函数只在三个「编辑面」入口被调用
+/// （打开 / 重排 / 滚动），调用方已经保证有 `Document`，所以「没有行」在这里
+/// 只可能是「没有可画的内容」——补一条空行正是编辑面该有的兜底。
+///
+/// # 参数
+///
+/// - `rows`：排版结果；**非空时什么都不做**。
+/// - `line` / `offset`：补出来的空行在文档里的行号与行首字节偏移。
+///
+/// 返回是否真的补了一行（诊断/测试用）。
+pub fn ensure_editing_line(
+    rows: &mut Vec<projectdocs_text::RenderedRow>,
+    line: u64,
+    offset: u64,
+) -> bool {
+    if !rows.is_empty() {
+        return false;
+    }
+    rows.push(projectdocs_text::RenderedRow {
+        line_no: line,
+        // 空行的排版结果：0 个码元、0 列、未截断。绘制层按它画行号与当前行带。
+        line: projectdocs_text::RenderedLine::default(),
+        // 空段 `0..0`：`visual::Map::row_of` 专门为它留了一条「空段也要接住
+        // `rel == 0`」的分支，所以光标能落进这一行。
+        seg: projectdocs_text::wrap::Segment::default(),
+        seg_index: 0,
+        start_col: 0,
+        offset,
+    });
+    true
+}
+
 /// 滚动之后的显示状态（`app.rs` 把它整体装进全局状态，`WM_PAINT` 只读它）。
 #[derive(Debug, Clone)]
 pub struct Viewport {

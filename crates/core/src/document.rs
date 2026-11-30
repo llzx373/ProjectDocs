@@ -2528,6 +2528,34 @@ mod tests {
     }
 
     #[test]
+    fn typing_and_deleting_at_the_end_keeps_line_queries_progressing() {
+        // 真窗口里「输入 a → 退格 → 再输入 a → 再退格」的循环，每一键之后
+        // `refollow` 都会查一次 `line_of_offset`。用它压锚点数组。
+        let (_f, mut doc) = editable("anchor-loop2", b"");
+        for i in 0..2000u64 {
+            for ch in [b'a', b'b', b'c'] {
+                let at = doc.len();
+                doc.insert(at, &[ch]).unwrap();
+                doc.end_edit();
+                assert_eq!(
+                    doc.line_of_offset(doc.len()),
+                    Some(0),
+                    "第 {i} 轮：输入之后"
+                );
+            }
+            for _ in 0..3 {
+                let len = doc.len();
+                doc.delete(len - 1, len).unwrap();
+                doc.end_edit();
+                if doc.len() > 0 {
+                    assert_eq!(doc.line_of_offset(doc.len()), Some(0), "第 {i} 轮：退格之后");
+                }
+            }
+            assert_eq!(doc.len(), 0, "第 {i} 轮：必须删空");
+        }
+    }
+
+    #[test]
     fn line_of_offset_on_an_empty_document_is_zero() {
         let (_f, mut doc) = editable("lines-empty", b"");
         assert_eq!(doc.total_lines(), (0, true));

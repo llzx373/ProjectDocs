@@ -7051,7 +7051,7 @@ pub fn run_window(
     crate::filetree::set_show_hidden(prefs.show_hidden);
     crate::keymap::set_custom(&prefs.keymap_custom);
     crate::keymap::set_preset(crate::keymap::Preset::from_key(prefs.keymap_preset));
-    let run = WindowRun {
+    let mut run = WindowRun {
         hwnd,
         documents: crate::documents::Documents::single(buffer),
         layer,
@@ -7114,6 +7114,19 @@ pub fn run_window(
         recent_store: None,
         startup_recent_recorded: false,
     };
+    // **空文档/首帧修复**：编辑器是在首帧之后才建的（T1 预算），所以首帧里
+    // `caret_px` 还是 `None`。这里补算一次，并**异步**标脏 —— 用 `invalidate_later`
+    // 而不是同步 `invalidate`，是为了不让这次补画进入 T3 的计时窗口。
+    crate::crash::set_current_file(path);
+    crate::crash::set_main_window(hwnd.0 as isize);
+    let startup_len = run
+        .documents
+        .active()
+        .and_then(|b| b.doc().map(|d| d.len()))
+        .unwrap_or(0);
+    crate::crash::breadcrumb("open.startup", startup_len, 0);
+    prime_caret(hwnd, &mut run);
+    invalidate_later(hwnd, DirtyRegion::body_only());
     Ok(run)
 }
 
@@ -7212,6 +7225,9 @@ fn open_file_dialog(hwnd: HWND, run: &mut WindowRun) {
     if run.asking_close || run.close_session.is_some() {
         return;
     }
+    // 系统对话框跑自己的消息循环：主线程不会经过我们的泵，心跳自然不动。
+    // 这是**唯一**合法的长阻塞，必须显式豁免看门狗（否则 20 秒后误报「卡死」）。
+    let _pause = crate::crash::pause_watchdog();
     let Some(path) = projectdocs_platform::open_file_dialog(hwnd) else {
         return;
     };
@@ -7654,11 +7670,17 @@ fn rebuild_after_switch(hwnd: HWND, run: &mut WindowRun) {
     // ② 标题模板跟着当前文档（与 `run_window` / `settle_save_as` 同一条拼法）。
     if let Some(path) = run.documents.active().map(|b| b.path().to_path_buf()) {
         run.title_base = format!("ProjectDocs — {}", path.display());
+        // 崩溃报告里的「当前文件」。切标签/打开新文件是低频路径，允许一次分配。
+        crate::crash::set_current_file(&path.to_string_lossy());
     }
     // ③ 装新文档的首屏行与状态栏静态段。
     if let Some(buf) = run.documents.active() {
         set_content(&buf.opened, t1_hint_ms());
     }
+    // ③.5 **空文档/切标签修复**：光标必须换成新缓冲自己的那一个。
+    // `rebuild_after_switch` 不重排（这是「切换不丢滚动位置」的前提），所以不能
+    // 走 `refollow`；这里只按已装好的视口重算光标矩形。
+    prime_caret(hwnd, run);
     // ④ 标题栏的 `*`。
     refresh_title(hwnd, run);
     // ⑤ 颜色（每个文档一个引擎；`active` 已指向新文档）。
@@ -8031,10 +8053,18 @@ fn set_content(r: &OpenResult, _t1_ms: u64) {
         .error
         .as_ref()
         .map(|err| view::to_wide(&format!("打不开这个文件：{err}")));
+    let mut vp_rows = r.view.rows().to_vec();
+    // **空文档修复**：与 `rebuild_viewport` 同一条口径 —— 打开一个 0 字节文件时，
+    // 视口也要有一条空行，否则首帧连行号与光标都没有落点（用户看到的正是
+    // 「打开空文档看不到第一个光标」）。判据是「首屏没有排出行」，不是字节数：
+    // 只有 BOM 的 UTF-16 文件同样解码成 0 个字符。打开失败时**不补**：那不是「编辑面」。
+    if r.error.is_none() {
+        crate::scroll::ensure_editing_line(&mut vp_rows, r.view.top_line(), 0);
+    }
     let vp = crate::scroll::Viewport {
         top_line: r.view.top_line(),
         top_seg: r.view.top_segment_effective(),
-        rows: r.view.rows().to_vec(),
+        rows: vp_rows,
         exact: r.view.top_line() == 0,
         bytes_read: r.view.bytes_read(),
         page_rows: r.initial_rows.max(1),
@@ -12160,6 +12190,10 @@ fn apply_edit(hwnd: HWND, run: &mut WindowRun, key: EditKey) {
     let Some(doc) = buf.opened.doc.as_mut() else {
         return;
     };
+    // **崩溃现场记录**：按键路径上只记两个数字（光标 + 文档长度），不格式化。
+    // 报告里看到「edit 12 0 → edit 0 0 → edit 0 0 …」就能认出「全选删除 → 空文档
+    // → 再删」这条序列，而调用栈只能说明它崩在哪一行。
+    crate::crash::breadcrumb("edit", ed.editor.offset(), doc.len());
     let t0 = std::time::Instant::now();
     let outcome = match key {
         EditKey::TypeChar(ch) => {
@@ -14063,6 +14097,9 @@ fn refollow_with(hwnd: HWND, run: &mut WindowRun, edit_us: u64, sync: bool) {
     // （按 `count_chars` 从区间里数），所以这里只用它做一次一致性断言。
     debug_assert_eq!(caret.selection_len(), sel.map(|(a, b)| b - a).unwrap_or(0));
     let dirty = DirtyRegion::body_and_status();
+    // **崩溃报告的状态快照**：`doc.len()` 必须在下面那次 `with_cell` 之前取 ——
+    // 闭包之后再碰 `doc` 会让它的借用与 `update_status_position(hwnd, run)` 冲突。
+    let doc_len = doc.len();
     with_cell(|c| {
         let Some(s) = c.state.as_mut() else {
             return;
@@ -14123,6 +14160,16 @@ fn refollow_with(hwnd: HWND, run: &mut WindowRun, edit_us: u64, sync: bool) {
             .status_parts
             .render_with_position(s.total_segment.as_deref(), s.position_text.as_deref(), s.theme);
     });
+    // **崩溃报告的状态快照 + 最后动作**：一次编辑/一次重排之后的事实。
+    // `caret_visible` 正是这次修复的两个症状的判据（空文档 / 删空之后它必须是 true）。
+    let (rows_len, top_line, caret_visible) = with_cell(|c| {
+        c.state
+            .as_ref()
+            .map(|s| (s.viewport.rows.len() as u64, s.viewport.top_line, s.caret_px.is_some()))
+            .unwrap_or_default()
+    });
+    crate::crash::set_state(doc_len, caret.head, rows_len, top_line, caret_visible);
+    crate::crash::breadcrumb3("refollow", caret.head, doc_len, rows_len);
     update_status_position(hwnd, run);
     // **P7**：第 1 层（可见区）的命中数 —— 视口变了（滚动/编辑/跳转都要走
     // 这条路径），所以这里重算一次。搜索条没开时它是 no-op。
@@ -14802,7 +14849,12 @@ fn start_save_as(hwnd: HWND, run: &mut WindowRun) {
         return;
     };
     // ① 系统对话框（**唯一的调用点**）。
-    match crate::savedialog::pick(hwnd, &current) {
+    // 与打开对话框同一条：它跑自己的模态消息循环，必须豁免看门狗。
+    let picked = {
+        let _pause = crate::crash::pause_watchdog();
+        crate::savedialog::pick(hwnd, &current)
+    };
+    match picked {
         crate::savedialog::Outcome::Cancelled => {
             // 需求原文：用户取消 → 什么都不做，文档仍 dirty。
             //
@@ -17362,9 +17414,14 @@ pub fn apply_scroll(hwnd: HWND, run: &mut WindowRun, request: crate::scroll::Scr
         index,
         file_len,
     };
-    let out = crate::scroll::scroll(&current, &mut ctx, request, wheel_lines);
+    let mut out = crate::scroll::scroll(&current, &mut ctx, request, wheel_lines);
+    // **空文档修复**：滚动层对空内容排 0 行（它只负责字节 → 行）。视口是
+    // 编辑面，必须留下一条空行 —— 否则在空文档上按 Ctrl+End / 滚轮之后，光标
+    // 与当前行带都会消失（`refollow` 与打开路径已经补过同一条，这里补第三处）。
+    crate::scroll::ensure_editing_line(&mut out.viewport.rows, out.viewport.top_line, 0);
     let new_top = out.viewport.top_line;
     let bytes = out.viewport.bytes_read;
+    crate::crash::breadcrumb3("scroll", new_top, file_len, u64::from(bytes));
     // **批次 4.2**：目标被折叠时，状态栏说一句为什么没跳过去。
     //
     // # 为什么这句提示是必要的
@@ -24854,6 +24911,116 @@ mod tests {
         drop(gate);
     }
 
+    #[test]
+    fn an_empty_document_still_has_a_visible_caret() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "empty-caret",
+            ".txt",
+            b"",
+        );
+        let mut run = run_with_one_document(&file);
+        refollow(hwnd_null(), &mut run, 0);
+        let (rows, caret) = with_cell(|c| {
+            let s = c.state.as_ref().unwrap();
+            (s.viewport.rows.len(), s.caret_px)
+        });
+        assert_eq!(rows, 1, "空文档也必须有一行（不然光标无处可画）");
+        assert!(caret.is_some(), "空文档的光标必须画得出来");
+        drop(gate);
+    }
+
+    #[test]
+    fn prime_caret_gives_an_opened_empty_document_a_caret() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "prime-empty-caret",
+            ".txt",
+            b"",
+        );
+        let mut run = run_with_one_document(&file);
+        // `run_with_one_document` 只调 `set_content`（打开路径的前半）——
+        // 那时 `caret_px` 还是 `None`，正是「打开空文档看不到光标」的状态。
+        prime_caret(hwnd_null(), &mut run);
+        let caret = with_cell(|c| c.state.as_ref().unwrap().caret_px);
+        assert!(caret.is_some(), "空文档打开之后必须算得出第一个光标");
+        drop(gate);
+    }
+
+    #[test]
+    fn repeated_new_empty_documents_and_delete_all_do_not_hang() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "repeat-empty-start",
+            ".txt",
+            b"",
+        );
+        let mut run = run_with_one_document(&file);
+        let mut made = Vec::new();
+        for i in 0..25 {
+            new_untitled(hwnd_null(), &mut run);
+            if let Some(path) = run.documents.active().map(|b| b.path().to_path_buf()) {
+                made.push(path);
+            }
+            // 打一个字，再全选删掉 —— 正是用户报的那条操作序列。
+            apply_edit(hwnd_null(), &mut run, EditKey::TypeChar('x'));
+            apply_edit(hwnd_null(), &mut run, EditKey::SelectAll);
+            apply_edit(hwnd_null(), &mut run, EditKey::Delete);
+            assert_eq!(
+                run.documents
+                    .active()
+                    .and_then(|b| b.doc())
+                    .map(|d| d.len())
+                    .unwrap_or(1),
+                0,
+                "第 {i} 轮必须删空"
+            );
+            refollow(hwnd_null(), &mut run, 0);
+            let (rows, caret) = with_cell(|c| {
+                let s = c.state.as_ref().unwrap();
+                (s.viewport.rows.len(), s.caret_px)
+            });
+            assert_eq!(rows, 1, "第 {i} 轮：空文档必须还有一行");
+            assert!(caret.is_some(), "第 {i} 轮：光标必须还在");
+        }
+        for p in made {
+            let _ = std::fs::remove_file(p);
+        }
+        drop(gate);
+    }
+
+    #[test]
+    fn deleting_everything_keeps_the_caret_visible() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "delete-all-caret",
+            ".txt",
+            b"abc\n",
+        );
+        let mut run = run_with_one_document(&file);
+        // 全选 + 删除：文档变空。
+        {
+            let buf = run.documents.active_mut().unwrap();
+            let doc = buf.opened.doc.as_mut().unwrap();
+            let ed = buf.editing.as_mut().unwrap();
+            ed.editor.select_all(doc);
+            ed.editor.delete_selection(doc);
+            assert_eq!(doc.len(), 0, "必须真的删空");
+        }
+        refollow(hwnd_null(), &mut run, 0);
+        let (rows, caret) = with_cell(|c| {
+            let s = c.state.as_ref().unwrap();
+            (s.viewport.rows.len(), s.caret_px)
+        });
+        assert_eq!(rows, 1, "删空之后仍然要有一行");
+        assert!(caret.is_some(), "删空之后光标必须还在");
+        drop(gate);
+    }
+
     // ══════════════════════════════════════════════════════════════════
     // 阶段四 1.1c：重排必须用「行号 + 字节偏移 + 顶段」三个坐标
     // ══════════════════════════════════════════════════════════════════
@@ -26873,6 +27040,108 @@ fn caret_pixel(
     ))
 }
 
+/// 只重算「光标矩形 + 选区行」（不重排视口、不滚动）。
+///
+/// # 为什么需要它（首帧看不到光标）
+///
+/// 编辑器的创建被刻意放在首帧之后（T1 预算，见 `run_window` 的「P4b」一节），
+/// 而 `caret_px` 只在 `refollow` / `apply_scroll` 里更新。于是「打开一个文件、
+/// 什么都不按」时 `caret_px` 是 `None` —— 屏幕上没有光标。空文档尤其明显：
+/// 用户看到的是一个没有任何落点的空白编辑面。
+///
+/// 本函数补的就是这一格：按**当前**视口算一次光标矩形，然后由调用方标脏。
+/// 它不重排、不滚动、不读新的一屏字节（`caret_pixel` 只读光标所在那一行，
+/// ≤ `ROW_READ`），所以放在打开路径的尾部不会改变 T1/T3 的量级。
+///
+/// 切换标签也走它：`rebuild_after_switch` 不重排（每个缓冲保留自己的视口），
+/// 但光标必须换成新缓冲自己那个 —— 否则切过去之后屏幕上留着上一个文档的光标。
+fn prime_caret(hwnd: HWND, run: &mut WindowRun) {
+    let (char_w, row_h, gutter_w) = metrics(hwnd);
+    let Some(buf) = run.documents.active_mut() else {
+        return;
+    };
+    let (Some(doc), Some(ed)) = (buf.opened.doc.as_mut(), buf.editing.as_mut()) else {
+        // 打开失败 / 二进制档：没有编辑面，也就不该有光标。
+        with_cell(|c| {
+            if let Some(s) = c.state.as_mut() {
+                s.caret_px = None;
+                s.extra_caret_px.clear();
+            }
+        });
+        return;
+    };
+    let all_carets = ed.editor.all_carets();
+    let primary = all_carets
+        .first()
+        .copied()
+        .unwrap_or_else(|| crate::caret::Caret::at(0));
+    let extra_offsets: Vec<crate::caret::Caret> = all_carets.iter().skip(1).copied().collect();
+    with_cell(|c| {
+        let Some(s) = c.state.as_mut() else {
+            return;
+        };
+        s.caret_px = caret_pixel(
+            hwnd,
+            doc,
+            &s.viewport,
+            primary.head,
+            char_w,
+            row_h,
+            gutter_w,
+            s.x_offset,
+        );
+        s.extra_caret_px.clear();
+        for c in &extra_offsets {
+            if let Some(px) = caret_pixel(
+                hwnd,
+                doc,
+                &s.viewport,
+                c.head,
+                char_w,
+                row_h,
+                gutter_w,
+                s.x_offset,
+            ) {
+                s.extra_caret_px.push(px);
+            }
+        }
+        s.pending = DirtyRegion::body_only();
+    });
+    // 首帧之后的第一份状态快照（崩溃报告里能看到「刚打开、还没按键」时的状态）。
+    let doc_len = doc.len();
+    let (rows_len, top_line, caret_visible) = with_cell(|c| {
+        c.state
+            .as_ref()
+            .map(|s| (s.viewport.rows.len() as u64, s.viewport.top_line, s.caret_px.is_some()))
+            .unwrap_or_default()
+    });
+    crate::crash::set_state(doc_len, primary.head, rows_len, top_line, caret_visible);
+    crate::crash::breadcrumb3("prime_caret", primary.head, doc_len, rows_len);
+}
+
+/// 上次运行异常退出时，在状态栏提醒一次（详情在崩溃目录的 `latest-crash.log`）。
+///
+/// # 为什么只提醒、不弹模态框
+///
+/// 崩溃后的第一个画面应该是**用户要编辑的内容**，不是我们的对话框。状态栏那一格
+/// 与只读拒绝提示共用（`AppState::notice`），第一次成功编辑就会被清掉；而完整
+/// 报告已经落在 `%LOCALAPPDATA%\ProjectDocs\crash\` 下，**同时**打一行到 stderr
+/// （命令行启动时能立刻看到路径）。
+pub fn notice_previous_crash(hwnd: HWND) {
+    let Some(path) = crate::crash::previous_crash() else {
+        return;
+    };
+    eprintln!("editor: 上次运行未正常退出，崩溃报告：{}", path.display());
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.notice = Some("⚠ 上次异常退出（崩溃报告已保存）".to_string());
+        }
+    });
+    // 异步标脏：这次提示发生在 T3 打点之前，同步 `UpdateWindow` 会把一次
+    // 状态栏重画算进「启动到可输入」的预算里。
+    invalidate_later(hwnd, DirtyRegion::status_only());
+}
+
 /// 重排一屏，返回新的已排版行。
 ///
 /// # 参数为什么是**两个**坐标（`top_line` 与 `top_offset`）
@@ -26895,7 +27164,12 @@ fn rebuild_viewport(
     view.set_top_segment(top_seg);
     view.load_window(doc, top_offset, top_line, page_rows, columns, 0)
         .ok()?;
-    Some(view.rows().to_vec())
+    let mut rows = view.rows().to_vec();
+    // **空文档修复**：`TextView` 对空内容排 0 行是「读文件」的正确口径，但编辑面
+    // 必须有一条空行，否则光标矩形算不出来、`draw_frame` 也会因 `caret_row <
+    // rows.len()` 不成立而不画光标 —— 用户看到的就是「删完东西光标消失了」。
+    crate::scroll::ensure_editing_line(&mut rows, top_line, top_offset);
+    Some(rows)
 }
 
 /// 状态栏位置段：`行 N, 列 M`（**1 基**），有选区时 `· 选中 K 字`。

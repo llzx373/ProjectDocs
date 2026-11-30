@@ -81,6 +81,34 @@ fn editor_at(readonly: bool, offset: u64) -> Editor {
     Editor::new(offset, b"\n", readonly)
 }
 
+#[test]
+fn delete_all_and_retype_stays_stable() {
+    let mut f = Fixture::new("delete-all-loop", b"abc\n");
+    let mut ed = editor_at(false, 0);
+    for i in 0..2000 {
+        ed.select_all(&mut f.doc);
+        ed.delete_selection(&mut f.doc);
+        assert_eq!(f.doc.len(), 0, "第 {i} 轮必须删空");
+        ed.insert(&mut f.doc, b"abc\n");
+        assert_eq!(ed.offset(), 4, "第 {i} 轮光标");
+    }
+    assert_eq!(f.text(), "abc\n");
+}
+
+#[test]
+fn delete_all_then_undo_redo_stays_stable() {
+    let mut f = Fixture::new("delete-all-undo", b"abc\n");
+    let mut ed = editor_at(false, 0);
+    for _ in 0..500 {
+        ed.select_all(&mut f.doc);
+        ed.delete_selection(&mut f.doc);
+        ed.undo(&mut f.doc);
+        assert_eq!(f.text(), "abc\n");
+        ed.redo(&mut f.doc);
+        assert_eq!(f.doc.len(), 0);
+    }
+}
+
 // ── 插入 ────────────────────────────────────────────────────────────────
 
 #[test]

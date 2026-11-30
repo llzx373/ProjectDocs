@@ -1393,6 +1393,14 @@ impl TextSource for DocSource<'_> {
     }
 
     fn line_start(&mut self, line: u64) -> Option<u64> {
+        // **空文档修复**：`Document` 的行口径是「空文档 0 行」（与索引、`--json`
+        // 一致），但**编辑面**上它有一条可落脚的空行 —— 否则 `caret_rect_in`
+        // 会在 `row.start?` 处直接返回 `None`，光标就永远画不出来。
+        //
+        // 只回答第 0 行，且只在真的 0 字节时；其它情况走真实行首。
+        if line == 0 && self.doc.len() == 0 {
+            return Some(0);
+        }
         self.doc.offset_of_line(line)
     }
 

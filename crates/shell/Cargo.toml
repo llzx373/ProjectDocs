@@ -60,6 +60,19 @@ windows = { version = "0.62", features = [
     # `CreateFileW` 的第四个参数是 `*const SECURITY_ATTRIBUTES` —— 那一族类型
     # 住在 `Win32_Security` 里，没有它 `CreateFileW` 会被「configured out」。
     "Win32_Security",
+    # **运行时崩溃捕捉（crash.rs）**：`SetUnhandledExceptionFilter`（访问违例 /
+    # 栈溢出 / 除零的兜底）、`MiniDumpWriteDump`（小程序转储，WinDbg 可打开）、
+    # `GetCurrentProcess*` / `GetCurrentThreadId`（转储头与报告里的 pid/tid）。
+    #
+    # `Win32_System_Kernel` 不是可选的：`EXCEPTION_POINTERS` 与
+    # `MINIDUMP_EXCEPTION_INFORMATION` 两个类型都挂在它下面，缺了它
+    # `Win32_System_Diagnostics_Debug` 会被「configured out」。
+    #
+    # 这四族只在**出错路径**上被调用（外加启动时一次 `SetUnhandledExceptionFilter`），
+    # 热路径一次都不会碰。
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Kernel",
+    "Win32_System_Threading",
 ] }
 
 

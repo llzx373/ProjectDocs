@@ -259,6 +259,30 @@ impl LineAnchor {
     }
 }
 
+/// 往锚点数组尾部追加，**保证偏移唯一**（升序由调用方保证）。
+///
+/// # 为什么必须有它（真窗口里的一次 CPU 100%）
+///
+/// `remap_anchors` 在**纯删除**时会把「裂缝之后」的锚点平移到裂缝处，而裂缝处
+/// 本来就可能已经有一个锚点（`offset == start` 那个被保留下来）。第一版直接
+/// `push`，于是数组里出现**两个相同偏移**：先是保留的那个（确定），后是平移来的
+/// （暂定）。`settled_anchor_count` 把「确定」当数组前缀，于是某个确定锚点被
+/// 挤在前缀之外；`line_of_offset` 的循环每轮都从同一个 `from` 出发，`record_anchor`
+/// 又把那个「前缀之外」的锚点再确定一遍 —— 原地转，窗口不再响应。
+///
+/// 去重规则：同偏移时**保留已确定的那个**（它的行号是数出来的；暂定那个只有位置）。
+fn push_anchor_unique(out: &mut Vec<LineAnchor>, a: LineAnchor) {
+    if let Some(last) = out.last_mut() {
+        if last.offset == a.offset {
+            if !last.is_settled() && a.is_settled() {
+                *last = a;
+            }
+            return;
+        }
+    }
+    out.push(a);
+}
+
 /// 一次查询得到的一段：`(来源, 来源内偏移, 长度)`。
 ///
 /// 刻意用**值**返回而不是 `&Piece`：调用方只该知道「这段字节从哪来」，
@@ -523,6 +547,7 @@ impl PieceTree {
         // （8 MiB）。每轮把区间收缩到「最近的确定锚点 → min(下一个锚点, +8 MiB)」，
         // 数完这一段就把结果**落成一个新的确定锚点**，下一轮从它出发。
         // 于是每轮最多 8 MiB，且每轮都把结果记下来（后续查询直接命中）。
+        let mut last_from: Option<ByteOffset> = None;
         loop {
             let settled = self.settled_anchor_count();
             let idx = self.anchors[..settled].partition_point(|a| a.offset <= offset);
@@ -530,6 +555,16 @@ impl PieceTree {
             debug_assert!(idx >= 1);
             let from = self.anchors[idx - 1].offset;
             let line = self.anchors[idx - 1].line;
+            // **防死循环的最后一道闸**（真窗口里踩过一次：锚点数组里出现重复
+            // 偏移之后，`record_anchor` 可能把一个已经确定的锚点又「确定」一遍，
+            // 而 `settled_anchor_count` 的前缀里仍卡在重复的那个上 —— 循环原地转，
+            // CPU 100%、窗口不响应）。正确的修法在 `remap_anchors` 的去重里；
+            // 这里只保证「就算再出现一次，也不会变成用户看到的卡死」。
+            if last_from == Some(from) {
+                self.invalidate_all_anchors();
+                return self.line_of_offset_without_anchors(offset, src);
+            }
+            last_from = Some(from);
             // 终点：`offset`、`+ANCHOR_WINDOW`、下一个锚点（无论确定与否）三者取最小。
             let next = self.anchors.get(idx).map(|a| a.offset);
             let mut stop = from.saturating_add(ANCHOR_WINDOW).min(offset);
@@ -587,11 +622,16 @@ impl PieceTree {
     /// 这正是「暂定锚点在第一次查询命中时变成确定」的那一步。
     fn record_anchor(&mut self, offset: ByteOffset, line: u64) {
         let pos = self.anchors.partition_point(|a| a.offset < offset);
-        if let Some(a) = self.anchors.get_mut(pos) {
-            if a.offset == offset {
-                a.line = line;
-                return;
+        if self.anchors.get(pos).is_some_and(|a| a.offset == offset) {
+            // **同一偏移上的锚点必须一起定住**：`settled_anchor_count` 把
+            // 「确定」当成数组前缀，只改其中一个是给后续循环留一个永远
+            // 不会进入前缀的确定锚点 —— 真窗口里那次 CPU 100% 就是这样来的。
+            let mut i = pos;
+            while i < self.anchors.len() && self.anchors[i].offset == offset {
+                self.anchors[i].line = line;
+                i += 1;
             }
+            return;
         }
         if self.anchors.len() >= MAX_ANCHORS {
             // 满了：**替换最接近的一半**而不是直接丢弃。
@@ -841,10 +881,19 @@ impl PieceTree {
                 offset: 0,
                 line: 0,
             });
-        } else {
+        } else if self.anchors[0].offset == 0 {
             // `anchors[0]` 始终是偏移 0；「确定」只需要行号归位。
-            self.anchors[0].offset = 0;
             self.anchors[0].line = 0;
+        } else {
+            // 首个锚点不在 0（理论上不该出现；出现了也**不要覆盖**它 —— 那是
+            // 唯一一份位置正确、只是行号待定的信息）。在它前面补恒等式锚点。
+            self.anchors.insert(
+                0,
+                LineAnchor {
+                    offset: 0,
+                    line: 0,
+                },
+            );
         }
         Some(true)
     }
@@ -909,16 +958,19 @@ impl PieceTree {
         for a in self.anchors.iter().copied() {
             if a.offset <= start {
                 // 裂缝之前：位置与行号都还有效。
-                out.push(a);
+                push_anchor_unique(&mut out, a);
             } else if a.offset < end {
                 // 落在被替换区间内：那个位置连同它的行首已经不存在了。
                 continue;
             } else {
                 // 区间之后：整体平移，行号待数。
-                out.push(LineAnchor {
-                    offset: a.offset - end + start + new_len,
-                    line: LINE_COUNT_UNKNOWN,
-                });
+                push_anchor_unique(
+                    &mut out,
+                    LineAnchor {
+                        offset: a.offset - end + start + new_len,
+                        line: LINE_COUNT_UNKNOWN,
+                    },
+                );
             }
         }
         // 裂缝处的锚点：位置是**新内容的终点**（= 后缀的起点），行号暂定。
@@ -926,12 +978,20 @@ impl PieceTree {
         if out.len() < MAX_ANCHORS {
             let at = start + new_len;
             if out.last().is_none_or(|a| a.offset < at) {
-                out.push(LineAnchor {
-                    offset: at,
-                    line: LINE_COUNT_UNKNOWN,
-                });
+                push_anchor_unique(
+                    &mut out,
+                    LineAnchor {
+                        offset: at,
+                        line: LINE_COUNT_UNKNOWN,
+                    },
+                );
             }
         }
+        debug_assert!(
+            out.windows(2).all(|w| w[0].offset < w[1].offset),
+            "锚点偏移必须严格升序且唯一：{:?}",
+            out
+        );
         self.anchors = out;
     }
 

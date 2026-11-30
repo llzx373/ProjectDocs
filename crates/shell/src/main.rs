@@ -136,6 +136,9 @@ mod preview;
 // 它同时回答两件事：双击启动时**没有**黑色命令行窗口（靠文件级 `windows_subsystem`），
 // 命令行启动时输出照常（`AttachConsole` + `CONOUT$`）。四种启动方式的实测表见模块文档。
 mod console;
+// **运行时崩溃捕捉**：panic / 未处理异常 / 疑似卡死 → `%LOCALAPPDATA%\ProjectDocs\crash\`
+// 下的一份人读报告 + 小程序转储。它是 `main` 的第一条语句（见 `crash` 的模块文档）。
+mod crash;
 // **阶段六批次 1c（问题 1 的后半）**：去掉本 exe 的 `Zone.Identifier`（网络来源标记）——
 // 「打开文件 - 安全警告 / 发布者：未知发布者」就是它引起的。详见模块文档。
 mod motw;
@@ -332,8 +335,51 @@ fn make_untitled_file() -> Result<String, std::io::Error> {
     }))
 }
 
+/// 崩溃捕捉的自测（`PDC_CRASH_PROBE`）。生产路径上只读一次环境变量，没设就返回。
+///
+/// | 值 | 制造的事件 | 期望留下什么 |
+/// |---|---|---|
+/// | `panic` | Rust `panic!` | `crash-*.log`（含消息/位置/最近动作/栈），`panic=abort` 下进程当场退出 |
+/// | `av` | 向空指针写入（访问违例） | `crash-*.log` + `crash-*.dmp`（`0xC0000005`） |
+/// | `hang` | 主线程长睡 | 看门狗阈值后一份 `hang-*.log` + 所有线程的 `.dmp` |
+///
+/// 这不是给用户的功能，而是「崩溃捕捉本身必须可验证」的落点：没有它，我们只能
+/// 等下一次真崩溃才知道报告路径写错了。
+fn crash_probe() {
+    let Ok(kind) = std::env::var("PDC_CRASH_PROBE") else {
+        return;
+    };
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "panic" => panic!("PDC_CRASH_PROBE=panic（崩溃捕捉自测）"),
+        "av" => {
+            // SAFETY: 这个分支的唯一目的就是制造一次访问违例。
+            unsafe {
+                std::ptr::write_volatile(std::ptr::null_mut::<u8>(), 1);
+            }
+        }
+        "hang" => {
+            // 长睡不心跳：看门狗会在 `PDC_CRASH_HANG_SECS` 之后写一份报告。
+            // 自测路径不走窗口，所以在这里手动起看门狗。
+            crate::crash::start_watchdog();
+            std::thread::sleep(std::time::Duration::from_secs(3600));
+        }
+        _ => {}
+    }
+}
+
 fn main() -> ExitCode {
-    // 必须是 main 的第一条语句：这之前的耗时属于加载器，本记录器测不到。
+    // **必须是第一条语句**：在这之前发生的 panic / 访问违例没有任何人接。
+    // `install` 自己不建目录、不写文件（只装 hook + 异常过滤器），
+    // 所以它不进 T1 预算（见 `crash` 的模块文档）。
+    crate::crash::install();
+
+    // **崩溃捕捉的自测开关**（诊断用，不进 `--help`）：
+    // `PDC_CRASH_PROBE=panic|av|hang` 直接制造一次对应的故障，用来验证本机真的
+    // 能在 `%LOCALAPPDATA%\ProjectDocs\crash\` 里读到报告。它必须在任何窗口/文件
+    // 之前执行，所以就在 install 之后。
+    crash_probe();
+
+    // 启动计时从这一行开始：这之前的耗时属于加载器与崩溃钩子，本记录器测不到。
     let proc_start = Instant::now();
 
     // **阶段六批次 1c（问题 1）**：把标准流接到「谁启动了本进程」那条控制台上。
@@ -3267,10 +3313,22 @@ fn run_with_title(
     ) {
         Ok(run) => {
             let mut run = run;
+            // **正常退出的确认**：`run_with_title` 的所有返回路径（关窗 /
+            // `--quit-after-*` / 打开失败）都会 drop 它，把 `latest-crash.log`
+            // 改名为 `previous-crash.log` —— 下次启动就不会再提示「上次崩溃」。
+            // panic 展开时它自己会跳过（见 `crash::clean_exit`）。
+            let _clean = crate::crash::CleanExit::new();
             metrics.open = open_metrics(&run, trace);
             metrics.timeline = Some(timeline_before_t3(trace, &run));
             metrics.index = index_state_name(&run);
             metrics.error = active_error(&run);
+
+            // **崩溃报告的第一时间发现**：上一次运行留下了未确认的
+            // `latest-crash.log` → 状态栏提醒 + stderr 打出完整路径。
+            // 基准模式不提示（它们不看画面，也不该多一行输出）。
+            if !parsed.quit_after_first_frame && !parsed.quit_after_first_message {
+                app::notice_previous_crash(run.hwnd);
+            }
 
             // ── 批次 1.2：把命令行的其余文件开成标签 ───────────────────
             //
@@ -3461,7 +3519,14 @@ fn run_with_title(
                 return ExitCode::from(metrics.exit_code());
             }
 
+            // **看门狗从这一刻起负责**：下面就是消息循环，主线程每处理一条消息
+            // 都会 `heartbeat()`；不再心跳 = 卡死。
+            crate::crash::start_watchdog();
             let code = projectdocs_platform::MessageLoop::run_with_pump(|_msg| {
+                // **崩溃看门狗的心跳**：消息泵每转一圈就在这里 +1。主线程若卡在
+                // 某个锁/循环里，这一行不再执行，看门狗就会在阈值后写一份
+                // 「疑似卡死」报告（含所有线程的小程序转储）。
+                crate::crash::heartbeat();
                 // R4：`WM_TIMER` 只置了一个标志；真正的轮询在这里做（此时
                 // `run` 是本函数的局部变量，可以安全地可变借用）。
                 if app::take_index_timer_hit() {
