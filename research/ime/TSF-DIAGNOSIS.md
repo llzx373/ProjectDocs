@@ -2,6 +2,11 @@
 
 > 这份文档记的是**实测过程**，不是推测。每条结论后面都跟着能重跑的命令或日志文件。
 > 时间：2026-11-30；机器：Windows 11 / 200% DPI；豆包输入法 1.1.3.3；微软拼音（系统自带）。
+>
+> **后续修正（原生 IMM + 路径对照）**：本文早期把故障归因于豆包/会话，证据不足。
+> 同一个 `editor.exe` 在普通源码目录中，TSF 与 IMM 都能输入；在 `target\\release`、
+> `dist`、`out`、`.pdc-tmp` 中则没有合成。关键变量是**可执行文件路径**，不是窗口代码或进程名。
+> 详见 §8。
 
 ## 1. 现象
 
@@ -69,41 +74,30 @@ tsf-store  RequestLock 0x3     ← 读锁，session=S_OK（×2）
 | 本会话屏蔽命名管道，输入法连不上自己的 `ImeService` | 在子进程里真建管道服务端/客户端 | **排除** —— 管道可用 |
 | 豆包的 `ImeService` 崩了 | 读 `%APPDATA%\DoubaoIME\log\crash_server.log` | 11-21 崩过一次（`0xE06D7363`），但**今天仍在写日志**，服务是活的 |
 | 进程完整性级别太低（UIPI 拦住输入法） | `whoami /groups` 看 Mandatory Label | **排除** —— `Medium`，与普通用户进程相同 |
-| 输入法按**进程名**决定兼容模式（未知 exe 走坏的那条） | 把编辑器复制成 `notepad.exe` / `chrome.exe` / `WeChat.exe` 再跑 | **排除** —— 三个名字都是零输出 |
+| 输入法按**进程名**决定兼容模式 | 早期把编辑器复制成 `notepad.exe` / `chrome.exe` / `WeChat.exe` 再跑 | **原结论作废** —— 副本位于 `.pdc-tmp`，与故障路径重合；后来同目录改名 `editor2.exe` 能正常输入 |
 
-## 5. 现在能确定的结论
+## 5. 阶段性结论（已被 §8 修订）
 
-1. 编辑器这一侧的 TSF 宿主是**完整的、被验证过的**：微软拼音在 TSF 路径与 IMM32 路径
-   都能出字；最小宿主探针对照同样通过。
-2. 豆包在**本会话**里对任何 TSF 宿主都不送合成串：它要了锁、问了光标位置、之后就停，
-   `tsf-oime.dll` / `tsf-oime-core.dll` 确实加载在进程里。
-3. 用户报告豆包在别的程序里正常 —— 这条与 (2) 并不矛盾：本会话是自动化/沙箱会话
-   （同一台机器上记事本窗口都起不来、WinForms 编辑框连纯 ASCII 都收不到），
-   输入法链路本身可能不完整。
+早期的最小探针和编辑器实验都在 `target` / `.pdc-tmp` 等故障路径中进行，因此只能证明
+“豆包在这些路径中没有启动合成”，不能推出“豆包对任何 TSF 宿主都不送字”，也不能推出
+“宿主写法已经完整排除”。§8 的原生 IMM 和路径对照推翻了这三条早期结论。
 
-## 6. 下一步要什么证据
-
-在**用户的桌面会话**里跑一次（两条都便宜）：
+## 6. 复现与验收路径
 
 ```powershell
-# ① 编辑器：**不用设任何环境变量**，日志默认就写
-.\editor.exe 你的文件.txt        # 切豆包 → nihao + 空格 → Ctrl+S → 关窗
-notepad "$env:LOCALAPPDATA\ProjectDocs\log\ime.log"   # ← 要发回来的就是这个文件
+# 原生 IMM 探针（MSVC 2022/2026）
+pwsh -NoProfile -File research\gui-mode\probes\imm_msg\build.ps1
+pwsh -NoProfile -File research\gui-mode\ime-probe-tsf-min.ps1 `
+  -Probe research\gui-mode\probes\imm_msg\imm_msg.exe `
+  -Out .pdc-tmp\ime\native-imm.txt
 
-# ② 最小宿主探针（30 秒，更轻）
-pwsh -NoProfile -File research\gui-mode\ime-probe-tsf-min.ps1
+# 真正的 ProjectDocs，放入普通源码目录后做 TSF / IMM 对照
+pwsh -NoProfile -File research\gui-mode\drive-keys.ps1 `
+  -Exe <普通目录>\editor.exe -File <测试文件> -Mode input
 ```
 
-> 之前这里写的是 `$env:PDC_IME_LOG = "$env:TEMP\ime1.log"`。实测**用户照做却拿到空文件**
-> —— 少一步（双击启动、变量设在另一个窗口）就是空的。现在默认写
-> `%LOCALAPPDATA%\ProjectDocs\log\ime.log`，第一行就是这条路径，`PDC_IME_LOG=off` 才关。
-
-判据：
-
-- ① 能出「你好」→ 修复生效，收尾；
-- ① 不出、② 出 → 编辑器里多出来的东西（绘制/状态/窗口样式）挡住了，沿这条线查；
-- ①② 都不出 → 该机器的豆包对任何 TSF 宿主都不送字（与本编辑器无关），
-  建议重装/更新豆包；`tsf_min.exe` 的日志足以证明「宿主这边该做的都做了」。
+验收必须同时记录**可执行文件全路径**。`target` / `dist` / 临时目录中的失败不能单独作为
+修改 TSF 协议的依据，详见 §8。
 
 ## 7. 诊断开关一览（都不在 `--help` 里）
 
@@ -112,3 +106,46 @@ pwsh -NoProfile -File research\gui-mode\ime-probe-tsf-min.ps1
 | （默认就开着）`%LOCALAPPDATA%\ProjectDocs\log\ime.log` | 输入法全链路日志：`WM_IME_*`（含 `IMR_*`/`IMN_*` 名字）、`imm-status`、`tsf-call`、`tsf-store`、`tsf` 的 `OnStart/OnEndComposition`、模块表、活动输入法 |
 | `PDC_IME=imm` | 不建 TSF 会话，走 IMM32/CUAS 老路（那条路同样处理合成串） |
 | `PDC_TSF_VARIANT=seed,static,acp,screen` | 把存储的几个答案换口径，用来定位「输入法在意哪个答案」 |
+
+## 8. 原生 IMM 与可执行路径对照（决定性证据）
+
+新增独立 C++ 探针 `research/gui-mode/probes/imm_msg`：只走 IMM32，不创建任何 TSF 对象。
+它记录 `WM_IME_*`、`IMR_QUERYCHARPOSITION`、合成串和最终文本，使用与旧脚本相同的
+`SendInput` 发键方式。构建：
+
+```powershell
+pwsh -NoProfile -File research\gui-mode\probes\imm_msg\build.ps1
+pwsh -NoProfile -File research\gui-mode\ime-probe-tsf-min.ps1 `
+  -Probe research\gui-mode\probes\imm_msg\imm_msg.exe `
+  -Out .pdc-tmp\ime\native-imm.txt
+```
+
+原生探针在普通源码目录中成功：`WM_IME_STARTCOMPOSITION` → `GCS_COMPSTR` 逐键更新
+→ `GCS_RESULTSTR("你好")` → `WM_IME_ENDCOMPOSITION`。随后把**真正的 ProjectDocs**
+复制到 `research/gui-mode/probes/imm_msg_copy/editor.exe`：
+
+- `PDC_IME=imm`：输出“你好”；
+- 默认 TSF：出现 `OnStartComposition`、逐键 `SetText` 和 `OnEndComposition`，同样输出“你好”。
+
+因此 ProjectDocs 的输入代码能够工作，早期关于“自研宿主写法导致必然失败”的判断不成立。
+
+### 路径对照
+
+| 可执行文件 | 所在目录 | 豆包结果 |
+|---|---|---|
+| 原生 C++ 探针 | `research/gui-mode/probes/imm_msg` | 成功 |
+| 原生探针改名为 `editor2.exe` | 同上 | 成功 |
+| 原生探针 | `research/gui-mode/probes/other` | 成功 |
+| 真正的 ProjectDocs（IMM 与 TSF） | `research/gui-mode/probes/imm_msg_copy` | 成功 |
+| 同一原生二进制 | `target/release`、`target/native` | 无合成、零写入 |
+| 同一原生二进制 | `dist/...`、`dist/native` | 无合成、零写入 |
+| 同一原生二进制 | `out/imm_msg.exe`、`out/a/b/c/imm_msg.exe` | 无合成、零写入 |
+| 同一原生二进制 | `.pdc-tmp/...` | 无合成、零写入 |
+
+进程名、目录深度、DPI、窗口样式、`WS_POPUP`、运行期子类化、初始离屏坐标、
+`CFS_POINT`/`CFS_FORCE_POSITION`、重复定位、原生 caret 和 `VK_PROCESSKEY` 的默认处理，
+都在原生探针里逐项做过对照，均不能单独解释失败。
+
+**当前结论**：豆包对可执行文件所在路径存在差异化行为。具体规则需要豆包厂商确认；
+不要把 `target` / `dist` / 临时目录中的失败直接当成 ProjectDocs 的 TSF 协议错误。
+开发和验收时应同时保留一份普通安装目录中的对照，后续修复以该对照为准。
