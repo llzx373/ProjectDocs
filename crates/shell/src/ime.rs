@@ -296,6 +296,14 @@ mod diag {
     use std::sync::{Mutex, OnceLock};
 
     static SINK: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
+    /// 真正在写的那个文件（`startup_report` 要把它打进日志里）。
+    static ACTIVE: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+
+    /// 当前实际在写的日志文件（没写日志时为 `None`）。
+    pub fn active_log_path() -> Option<std::path::PathBuf> {
+        ACTIVE.get().cloned().flatten()
+    }
+
     static T0: OnceLock<std::time::Instant> = OnceLock::new();
 
     /// 诊断日志的上限：超过就重来一份（见 `log_path`）。
@@ -304,6 +312,7 @@ mod diag {
     fn sink() -> Option<&'static Mutex<std::fs::File>> {
         SINK.get_or_init(|| {
             let path = log_path()?;
+            let _ = ACTIVE.set(Some(path.clone()));
             // 超过上限就重来一份：诊断日志的价值在「最近发生了什么」，不在历史。
             if let Ok(meta) = std::fs::metadata(&path) {
                 if meta.len() > LOG_MAX_BYTES {
@@ -643,7 +652,8 @@ mod win32 {
             return;
         }
         // 第一行就把「日志在哪」写进去：用户要发回来的就是这条路径指向的文件。
-        if let Some(path) = super::default_log_path() {
+        // 打**实际在写**的那个文件：只打「默认位置」会让人找错文件（真实踩过）。
+        if let Some(path) = super::active_log_path().or_else(super::default_log_path) {
             super::log_line("log", &path.display().to_string());
         }
         let hwnd = HWND(hwnd as *mut core::ffi::c_void);
@@ -924,6 +934,10 @@ pub fn log_mode(value: Option<&str>) -> LogMode {
 ///
 /// 以前只有设了 `PDC_IME_LOG` 才写日志，用户少做一步就拿到一个空文件。现在默认就写，
 /// 所以「出问题 → 复现一次 → 把这个文件发过来」是完整可执行的步骤，不需要环境变量。
+pub fn active_log_path() -> Option<std::path::PathBuf> {
+    diag::active_log_path()
+}
+
 pub fn default_log_path() -> Option<std::path::PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA")?;
     Some(std::path::PathBuf::from(base).join("ProjectDocs").join("log").join("ime.log"))
