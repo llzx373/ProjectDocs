@@ -214,7 +214,9 @@ fn apply_labels_are_stable() {
     // P2 只收已接线的键：每个键都必须声明应用时机。
     for spec in SPECS {
         match spec.key {
-            "theme" | "wrap" => assert_eq!(spec.apply, Apply::Live, "{}", spec.key),
+            "theme" | "wrap" | "match_brackets" => {
+                assert_eq!(spec.apply, Apply::Live, "{}", spec.key)
+            }
             "indent.style" | "indent.width" | "reader.default_read_only" => {
                 assert_eq!(spec.apply, Apply::NextOpen, "{}", spec.key)
             }

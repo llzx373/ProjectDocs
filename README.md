@@ -33,7 +33,7 @@
 [phase-5/RESULTS-multicursor.md](research/phase-5/RESULTS-multicursor.md)（**数字以那几份为准**）。
 下一阶段的候选见 [phase-4/PLAN.md §9](research/phase-4/PLAN.md)。
 
-> **当前产品收敛（2026-12-01）**：目标是“快速打开 AI 工作区、阅读文档和代码”，不是继续扩张编辑功能。完整需求编号、提交顺序与行为验收见 [AI-WORKSPACE-READER-PLAN.md](research/AI-WORKSPACE-READER-PLAN.md)。目录入口与稳定工作区根已由 C03/C04 交付；真实行列定位已由 C05 交付；项目搜索与过滤已由 C07/C08 交付；树/大纲/命令面板键盘导航已由 C09 交付；真实折叠正文与本地链接/锚点已由 C10/C11 交付；有界本地 PNG/JPEG 图片已由 C12 交付；全标签外部更新、文件树事件刷新和外部截断读取安全已由 C13–C15 交付；默认阅读模式与设置读回已由 C16 交付；按工作区恢复完整阅读会话已由 C17 交付；per-user 安装/卸载与终端/文件夹入口已由 C18 交付；括号配对由后续 C19 交付；当前 T1/T3/冷索引回退由 C20–C24 最后处理，历史“达标”数字不代表当前工作树。
+> **当前产品收敛（2026-12-01）**：目标是“快速打开 AI 工作区、阅读文档和代码”，不是继续扩张编辑功能。完整需求编号、提交顺序与行为验收见 [AI-WORKSPACE-READER-PLAN.md](research/AI-WORKSPACE-READER-PLAN.md)。目录入口与稳定工作区根已由 C03/C04 交付；真实行列定位已由 C05 交付；项目搜索与过滤已由 C07/C08 交付；树/大纲/命令面板键盘导航已由 C09 交付；真实折叠正文与本地链接/锚点已由 C10/C11 交付；有界本地 PNG/JPEG 图片已由 C12 交付；全标签外部更新、文件树事件刷新和外部截断读取安全已由 C13–C15 交付；默认阅读模式与设置读回已由 C16 交付；按工作区恢复完整阅读会话已由 C17 交付；per-user 安装/卸载与终端/文件夹入口已由 C18 交付；有界括号配对已由 C19 交付；当前 T1/T3/冷索引回退由 C20–C24 最后处理，历史“达标”数字不代表当前工作树。
 
 ### 现在能干什么
 
@@ -106,6 +106,7 @@
 - **工作区阅读会话（C17 / RD-10）**：`restore_session=true` 时按工作区原子保存并恢复标签顺序、活动路径、光标/选区、滚动、侧栏与折叠行；最多 20 个标签、4096 条折叠，兼容旧格式，缺失文件计数提示，显式改根不会混入旧工作区；
 - **安装闭环（C18 / RD-10）**：per-user 安装无需管理员；新终端可执行 `editor .`，文件夹/目录背景右键传递 `%V`，常见文本/代码类型加入 OpenWith 而不抢默认关联。覆盖升级幂等；卸载只移除本安装器创建的 PATH/注册值和程序文件，保留用户文件、设置与日志。`installer/test-install.ps1` 在沙箱中跑完整闭环并启动真实子进程；
 - **工作区入口（C04 / RD-01）**：`editor .` 或 `editor <目录>` 打开目录并显示欢迎页与文件树；`文件 > 打开工作区…` 使用系统目录选择器；目录与文件混合传入、拖放目录也可使用；首个真实文件会替换无后备的欢迎页；
+- **括号配对（C19 / RD-09）**：当前光标旁的 `()[]{}` 以两条下划线标出；只读/编辑一致，复用高亮排除字符串与注释，软换行/折叠共用光标坐标；只读可见邻域，单行 64 KiB、256 行、4096 对硬上限。设置页 `match_brackets` 默认开并可即时切换；
 - **项目导航**：**文件树**（`Ctrl+B`，方向键/Enter 完整键盘导航，**启动读目录 0 次**；外部新建/删除/重命名自动刷新，保留展开、选中与滚动）、**快速打开**
   （`Ctrl+P`，20 万文件 3 字符 **max 11.5 ms**）、**链式查询**（`文件:行` / `@符号` / `#文本`）、
   **最近文件**（按工作区隔离、零配置）、**项目级搜索**（`Ctrl+Shift+F`，可直接输入，
@@ -137,8 +138,8 @@
   `--pipe-cmd` 可重复、参数原样传递；
 - **设置页面**（`Ctrl+,`，SETTINGS-PLAN P1/P2）：自绘模态页按 **9 个分类**列出全部设置项的
   **当前值 + 来源**（环境变量 / 设置文件 / 默认值 / 当前会话 / 内置常量 / 未接线），顶部搜索
-  按「键名 / 值 / 说明 / 分类名」过滤、分类列带匹配数；**设置页有 43 项可以直接改**（另有 `keymap.custom` 在设置文件里写、页面只读显示摘要，需重启）：
-  `theme` / `wrap` / `mouse_wheel_lines` / `caret_blink_ms` / `show_line_numbers` /
+  按「键名 / 值 / 说明 / 分类名」过滤、分类列带匹配数；**设置页有 44 项可以直接改**（另有 `keymap.custom` 在设置文件里写、页面只读显示摘要，需重启）：
+  `theme` / `wrap` / `match_brackets` / `mouse_wheel_lines` / `caret_blink_ms` / `show_line_numbers` /
   `scrollbar.width`（立即生效）、`show_status_bar` / `font.size` / `font.line_height` / `font.family`（重启生效）、
   `indent.style` / `indent.width` / `reader.default_read_only` / `save_encoding_target` / `save_eol_target`（下次打开生效）、`convert_limit_mb`（下次保存生效）、`backup_on_exit` / `backup_keep_days` / `trim_trailing_whitespace_on_save` / `ensure_final_newline` / `auto_save` / `auto_save_ms` / `recent.max` / `tree.refresh_on_activate` / `search.default_case_sensitive` / `search.default_whole_word` / `search.default_regex` / `tabs.close_button` / `sidebar.width` / `preview.width` / `preview.sync_scroll` / `search.max_hits` / `tabs.show_single` / `tabs.max_visible` / `tree.respect_gitignore` / `outline.max_bytes` / `sidebar.show_hidden` / `window.remember_geometry`（立即生效）、`restore_session`（重启生效）——
   `←→` 改值、`Backspace` 恢复默认，**即时原子写回** `settings.txt`（失败不生效、状态栏
@@ -269,7 +270,7 @@
 | 首屏渲染（GDI `ExtTextOutW`，CJK / Tab / emoji） | ✅ **已实现** | 25 行正文 + 行号 + 状态栏 |
 | 滚动（滚轮 / 键盘 / 自绘垂直与水平滚动条） | ✅ **已实现** | 帧 p50 123 µs；每帧读 128 KiB 且与文件大小无关；水平条与 `wrap` 互斥，`Shift+滚轮` 可水平滚 |
 | **命令面板**（NFR-3.2） | ✅ **已实现（D06）** | `Ctrl+Shift+P`，按中文标签/加速键过滤，`Enter` 走 `dispatch_command` 与菜单同一条路径 |
-| **设置页面**（SETTINGS-PLAN P1–P4 全部交付） | ✅ **已实现（P1 + P2 13 项 + P3 8 项 + P4 20 项）** | `Ctrl+,` 打开自绘**模态**页（占正文区、不盖状态栏）：左侧「全部 + 9 个分类」，右侧每项三列（键 / 当前值 / 来源），顶部搜索（键名 / 值 / 说明 / 分类名都能匹配，分类列带匹配数），底部说明行给出选中项的「它影响什么」+ 默认值 + **应用时机**（立即 / 下次打开 / 下次保存）。`↑↓` / `PgUp` `PgDn` / `Home` `End` 选行、`Tab` 在搜索 / 分类 / 列表之间循环、`←→` 在分类列切分类 / 在列表改值、`Backspace` 在列表恢复默认、`Ctrl+Backspace` 全部恢复默认、`Esc` 关闭；页面开着时字符与快捷键**一律不进正文**。**可改 43 项**（另有 `keymap.custom` 在设置文件里写、页面只读显示，需重启）：`theme` / `wrap` / `mouse_wheel_lines` / `caret_blink_ms` / `show_line_numbers` / `scrollbar.width`（立即生效）、`show_status_bar` / `font.size` / `font.line_height` / `font.family`（重启生效）、`indent.style` / `indent.width` / `reader.default_read_only` / `save_encoding_target` / `save_eol_target`（下次打开）、`convert_limit_mb`（下次保存）、`backup_on_exit` / `backup_keep_days` / `trim_trailing_whitespace_on_save` / `ensure_final_newline` / `auto_save` / `auto_save_ms` / `recent.max` / `tree.refresh_on_activate` / `search.default_case_sensitive` / `search.default_whole_word` / `search.default_regex` / `tabs.close_button` / `sidebar.width` / `preview.width` / `preview.sync_scroll` / `search.max_hits` / `tabs.show_single` / `tabs.max_visible` / `tree.respect_gitignore` / `outline.max_bytes` / `sidebar.show_hidden` / `window.remember_geometry`（立即生效）、`restore_session`（重启生效）；`keymap.preset`（需重启）。改完**即时原子写回** `settings.txt`（临时文件 + `ReplaceFileW`，保留注释与未知键），失败时页面保持原值与磁盘一致并在状态栏说明。环境变量优先 / 内置常量 / 未接线的项**如实标注原因**。首帧前读取有界小文件（主题 / 换行 / 滚轮行数 / 光标闪烁 / 行号槽 / 状态栏要立刻生效；≤ 64 KiB，超限按没有设置处理），打开页面时读完整设置。`--export-settings <路径>` 导出（带 `version`）、`--import-settings <路径>` 合并导入（未知键保留、非法值跳过），两者都不开窗口。像素验收 13 条（设置页 4 + 行号槽 2 + 状态栏 2 + 滚动条 1 + 字号 1 + 字体族 1 + 关闭格 1 + 单标签 1） |
+| **设置页面**（SETTINGS-PLAN P1–P4 全部交付） | ✅ **已实现（P1 + P2 13 项 + P3 8 项 + P4 20 项）** | `Ctrl+,` 打开自绘**模态**页（占正文区、不盖状态栏）：左侧「全部 + 9 个分类」，右侧每项三列（键 / 当前值 / 来源），顶部搜索（键名 / 值 / 说明 / 分类名都能匹配，分类列带匹配数），底部说明行给出选中项的「它影响什么」+ 默认值 + **应用时机**（立即 / 下次打开 / 下次保存）。`↑↓` / `PgUp` `PgDn` / `Home` `End` 选行、`Tab` 在搜索 / 分类 / 列表之间循环、`←→` 在分类列切分类 / 在列表改值、`Backspace` 在列表恢复默认、`Ctrl+Backspace` 全部恢复默认、`Esc` 关闭；页面开着时字符与快捷键**一律不进正文**。**可改 44 项**（另有 `keymap.custom` 在设置文件里写、页面只读显示，需重启）：`theme` / `wrap` / `match_brackets` / `mouse_wheel_lines` / `caret_blink_ms` / `show_line_numbers` / `scrollbar.width`（立即生效）、`show_status_bar` / `font.size` / `font.line_height` / `font.family`（重启生效）、`indent.style` / `indent.width` / `reader.default_read_only` / `save_encoding_target` / `save_eol_target`（下次打开）、`convert_limit_mb`（下次保存）、`backup_on_exit` / `backup_keep_days` / `trim_trailing_whitespace_on_save` / `ensure_final_newline` / `auto_save` / `auto_save_ms` / `recent.max` / `tree.refresh_on_activate` / `search.default_case_sensitive` / `search.default_whole_word` / `search.default_regex` / `tabs.close_button` / `sidebar.width` / `preview.width` / `preview.sync_scroll` / `search.max_hits` / `tabs.show_single` / `tabs.max_visible` / `tree.respect_gitignore` / `outline.max_bytes` / `sidebar.show_hidden` / `window.remember_geometry`（立即生效）、`restore_session`（重启生效）；`keymap.preset`（需重启）。改完**即时原子写回** `settings.txt`（临时文件 + `ReplaceFileW`，保留注释与未知键），失败时页面保持原值与磁盘一致并在状态栏说明。环境变量优先 / 内置常量 / 未接线的项**如实标注原因**。首帧前读取有界小文件（主题 / 换行 / 滚轮行数 / 光标闪烁 / 行号槽 / 状态栏要立刻生效；≤ 64 KiB，超限按没有设置处理），打开页面时读完整设置。`--export-settings <路径>` 导出（带 `version`）、`--import-settings <路径>` 合并导入（未知键保留、非法值跳过），两者都不开窗口。像素验收 13 条（设置页 4 + 行号槽 2 + 状态栏 2 + 滚动条 1 + 字号 1 + 字体族 1 + 关闭格 1 + 单标签 1） |
 | **保存格式 / 状态栏菜单**（E16） | ✅ **已实现** | `行 N` 段 → `Ctrl+G`；编码 / EOL 段 → 命令面板「保存格式」；语言段 → 完整语言列表手动覆盖。保存时按所选格式转码（目标只支持 UTF-8 / UTF-8 BOM / UTF-16 LE / UTF-16 BE；EOL 支持 LF/CRLF/CR；上限默认 1 GiB，可在 `%LOCALAPPDATA%\ProjectDocs\settings.txt` 写 `convert_limit_mb=…` 或用 `PDC_CONVERT_LIMIT_MB` 调整）。转码时前台显示进度条，**空格暂停 / Esc 取消**，也可点击进度框左半暂停/继续、右半取消 |
 | 跳转到行（`Ctrl+G`、`文件:行:列`） | ✅ **已实现** | 两者走同一条路径；无索引时显示 `≈` |
 | 跳到末尾（`Ctrl+End`） | ✅ **已实现** | 反向切行，**36 µs**，读 64 KiB |
@@ -302,7 +303,7 @@
 | **搜索 / 替换** | ✅ **已实现（P7）** | 三层：可见区（同步，微秒）/ 光标附近一屏（同步，毫秒）/ 全文件（后台线程 + 流式 + 可取消）。`Ctrl+F` 查找、`Ctrl+H` 替换；`Enter`/`F3` 下一处、`Shift+Enter`/`Shift+F3` 上一处、`Esc` 关闭（搜索中先取消）。大小写 / 全词可切（`Alt+C` / `Alt+W`）。**1 GiB 首结果 1.7 ms**（有命中）、扫完 **436 ms**（无命中，2.46 GB/s）/ 2.5 s（3500 万处命中）、取消延迟 **0.49 ms**、扫的字节数 = 文件大小。替换从后往前应用，**全部替换是一个撤销单元**。正则与全量 diff 预览见下面各自的已实现行 |
 | **选区范围内搜索**（FR-3.5） | ✅ **已实现（批次 0.5）** | 搜索条里 `Alt+R` 开关。三条范围规则写死在 `search_panel::range` 且各有单测：开着 + 选区有效 → 只搜那一段（**快照**）；开着 + 选区已失效 → **降级成全文档并如实标注原因**（而不是悄悄搜不到）；关着 → 全文档 |
 | **`Tab` 插入缩进**（FR-2.6 前半） | ⚠️ **部分实现（批次 0.2）** | Tab/空格切换、多行选区逐行缩进已实现；**`Enter` 自动缩进未实现**（FR-2.6 后半，见 SPEC §2）。 |
-| **括号匹配**（FR-2.5） | ❌ **未实现** | 打开/关闭括号不自动高亮配对；超长行降级规则也未落地。 |
+| **括号匹配**（FR-2.5 / C19） | ✅ **已实现** | 视口内词法 `()[]{}` 配对，当前对画两条下划线；排除字符串/注释，只读/编辑一致，软换行/折叠走同一坐标链。单行 64 KiB、256 行、4096 对上界；找不到或超限就不配对，不扫全文。`match_brackets` 默认开、设置页即时切换；覆盖嵌套、mismatch、CJK、真实高亮与内存像素 |
 | **多主题**（FR-4.4 前半句） | ✅ **已实现（批次 0.4）** | **5 套**：`dark`（默认，VS Code Dark+）/ `light` / `solarized-dark` / `high-contrast` / `monokai`。无阅读面板时 `F6` 热切换（循环）；启动按 `PDC_THEME` > 设置文件 `theme` > `dark` 读回，设置页修改立即生效并持久化。11 个编译期颜色常量改成帧首取值；**5×20 项 BGR 断言**每套都跑（批次 2.1 加的 `tree_bg` / `tree_fg` / `tree_error_fg` 曾漏在断言表外，阶段六批次 −1 补齐，并由 `every_ui_colour_field_is_covered_by_the_bgr_assertion` 守着「字段数与断言表长度必须相等」） |
 | **Markdown 强调（粗体 / 斜体）** | ✅ **已实现（批次 0.3）** | `**b**` / `*i*` / `***bi***` / 跨行强调各有测试；`Context` **仍是 1 字节**（编译期断言钉住）。**视觉上靠颜色区分** —— 正文只有一支 `lfWeight=400`，真粗体字形留后续 |
 | **Markdown 大纲**（FR-5.4） | ✅ **已实现（批次 4.1 / C09）** | `Ctrl+Shift+O` 侧栏标题树，点击或 `↑↓` / `←→` / `Enter` 导航、折叠和跳转；`F6` 循环正文/侧栏/预览焦点。纯文本解析、**启动零新增解析**；读有上界（1 MiB / 2000 标题）并**如实标截断** |
@@ -530,7 +531,7 @@ R3 的实测（保留作对照）：8 MiB 首屏布局 128 µs、1 GiB 150 µs �
 | **`Ctrl+B`** | **文件树侧栏开 / 关** | 懒加载，**启动读目录 0 次**（2.1） |
 | **`Ctrl+P`** | **快速打开浮层** | 模糊匹配 + `文件:行` / `@符号` / `#文本` 链式查询（2.2 / 2.3） |
 | **`Ctrl+Shift+F`** | **项目级搜索** | 遵守 `.gitignore`；与文件树、大纲**互斥**（同一条垂直通道，3.2） |
-| **`Ctrl+,`** | **设置页开 / 关** | 分类 + 搜索 + 来源标注；`←→` 改值、`Backspace` 恢复默认、`Ctrl+Backspace` 全部恢复默认、`Esc` 关闭；可改 43 项并即时写盘；`--export-settings <路径>` 导出（带 `version`）、`--import-settings <路径>` 合并导入（未知键保留、非法值跳过），两者都不开窗口（SETTINGS-PLAN） |
+| **`Ctrl+,`** | **设置页开 / 关** | 分类 + 搜索 + 来源标注；`←→` 改值、`Backspace` 恢复默认、`Ctrl+Backspace` 全部恢复默认、`Esc` 关闭；可改 44 项并即时写盘；`--export-settings <路径>` 导出（带 `version`）、`--import-settings <路径>` 合并导入（未知键保留、非法值跳过），两者都不开窗口（SETTINGS-PLAN） |
 | **`Ctrl+Shift+O`** | **Markdown 大纲侧栏** | 标题树，点击跳转（4.1） |
 | **`Ctrl+Shift+V`** | **Markdown 自绘预览开 / 关** | 与正文滚动**单向**同步（4.3 / 4.4） |
 | **`F6`** | **阅读面板焦点 / 循环主题** | 在正文、树/大纲与预览间循环（C09/C11）；无阅读面板时循环 5 套主题（0.4） |

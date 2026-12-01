@@ -208,11 +208,7 @@ fn every_planned_item_is_honestly_marked() {
         .filter(|i| i.source == Source::NotImplemented)
         .count();
     // 具体名字也钉住：少一条要么是真的接线了（那就该改这里），要么是误删。
-    for key in [
-        "auto_indent",
-        "match_brackets",
-        "minimap",
-    ] {
+    for key in ["auto_indent", "minimap"] {
         assert!(
             items
                 .iter()
@@ -220,7 +216,7 @@ fn every_planned_item_is_honestly_marked() {
             "{key} 必须仍如实标「未接线」"
         );
     }
-    assert!(planned >= 3, "未接线项只剩 {planned} 条，计划里的项被删了？");
+    assert!(planned >= 2, "未接线项只剩 {planned} 条，计划里的项被删了？");
 }
 
 #[test]

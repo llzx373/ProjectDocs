@@ -37,7 +37,6 @@ pub const UNIMPLEMENTED_FEATURES: &[&str] = &[
     "主题导入标准格式",
     "预览 ↔ 正文双向同步",
     "HTML / XML 标签名着色",
-    "括号配对（C19 交付）",
     "2 个变体回落纯文本",
 ];
 

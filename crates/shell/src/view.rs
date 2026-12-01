@@ -585,6 +585,8 @@ pub struct Frame<'a> {
     /// **FR-2.3**：额外光标的矩形（主光标之外）。坐标口径与 `caret_rect` 相同：
     /// 相对正文区左上角，已含行号槽与内边距。绘制层只填充，不做换算。
     pub extra_caret_rects: &'a [(i32, i32, i32, i32)],
+    /// **C19**：当前配对括号的下划线；坐标与光标来自同一条换算链。
+    pub bracket_rects: &'a [(i32, i32, i32, i32)],
     /// **TSF**：正在合成的串（None = 没在合成）。画在光标那一格起、带下划线。
     ///
     /// 它**不是**文档内容：输入法把合成串写在 crate::tsf 的存储里，上屏（合成
@@ -3960,6 +3962,20 @@ pub fn draw_frame(
             }
         }
 
+                }
+                // C19：配对下划线不随光标闪烁熄灭；折叠区或屏外没有矩形。
+                for &(x, y, width, height) in frame.bracket_rects {
+                    let y = y + body_top.max(0);
+                    let _ = fill(
+                        hdc,
+                        &res.current_edge,
+                        RECT {
+                            left: x,
+                            top: y,
+                            right: (x + width.max(1)).min(w),
+                            bottom: (y + height.max(1)).min(body_h),
+                        },
+                    );
                 }
                 SelectObject(hdc, old_body);
             }

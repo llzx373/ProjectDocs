@@ -312,6 +312,7 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
         crate::view::FontMetrics::DEFAULT.line_height_px,
     );
     let (font_family, font_family_source) = pref_enum(file, "font.family", "consolas");
+    let (match_brackets, match_brackets_source) = pref_bool(file, "match_brackets", true);
     let (default_read_only, default_read_only_source) =
         pref_bool(file, "reader.default_read_only", true);
     let (save_encoding, save_encoding_source) =
@@ -593,12 +594,15 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
         "false",
         "Enter 自动缩进；当前 Enter 只插入换行",
     );
-    b.planned(
+    b.add_raw(
         "match_brackets",
         Category::Editor,
-        "未实现",
-        "false",
-        "括号配对高亮",
+        if match_brackets { "开" } else { "关" },
+        if match_brackets { "true" } else { "false" },
+        match_brackets_source,
+        "true",
+        "视口内 ()[]{} 词法配对；排除字符串/注释，超长行降级；立即生效",
+        false,
     );
 
     // ── 3. 文件与编码 ────────────────────────────────────────────────────

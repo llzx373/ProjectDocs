@@ -140,6 +140,12 @@ pub static SPECS: &[Spec] = &[
         apply: Apply::NextOpen,
     },
     Spec {
+        key: "match_brackets",
+        kind: Kind::Bool,
+        default: "true",
+        apply: Apply::Live,
+    },
+    Spec {
         key: "reader.default_read_only",
         kind: Kind::Bool,
         default: "true",

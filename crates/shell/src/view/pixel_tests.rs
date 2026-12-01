@@ -146,6 +146,7 @@ pub(super) fn blank<'a>(theme: &'a Theme, status: &'a [u16], rows: &'a [Rendered
         selection_rows: &[],
         caret_rect: None,
         extra_caret_rects: &[],
+        bracket_rects: &[],
         composing: None,
         colours: &[],
         theme,
@@ -1184,6 +1185,21 @@ fn carets_paint_exact_theme_colour_for_main_and_extra_cursors() {
         rgb(theme.ui.bg),
         "光标之外的正文必须还是 bg"
     );
+}
+
+#[test]
+fn bracket_pair_paints_two_underlines_in_the_current_line_accent() {
+    let theme = Theme::ALL[0];
+    let status = to_wide("ok");
+    let rows = vec![row("(x)")];
+    let underlines = [(50, 30, 8, 2), (90, 30, 8, 2)];
+    let mut frame = blank(&theme, &status, &rows);
+    frame.bracket_rects = &underlines;
+    frame.caret_on = false;
+    let (canvas, _) = render(&frame, 400, 200);
+    let accent = rgb(theme.ui.current_line_edge);
+    assert_eq!(canvas.at(52, 31), accent);
+    assert_eq!(canvas.at(92, 31), accent);
 }
 
 // ── 8. 状态栏 ────────────────────────────────────────────────────────────

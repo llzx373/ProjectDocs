@@ -76,6 +76,7 @@ mod menu;
 /// **阶段六批次 4（FR-8.6）**：工具栏的纯几何、按钮表与图标线段。
 mod toolbar;
 mod clipboard;
+mod brackets;
 mod close;
 mod cli;
 // **阶段六批次 3（FR-8.5）**：菜单项 / 工具按钮 / 右键菜单共同的**命令表**。

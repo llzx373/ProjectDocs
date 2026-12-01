@@ -76,7 +76,7 @@
 | `wrap` | bool | false | 软换行 |
 | `wrap_column` | 整数 / 窗口 | 窗口 | 固定列宽时生效 |
 | `highlight_current_line` | bool | true | 当前行底色 |
-| `match_brackets` | bool | false | 预留；当前未实现，置灰 |
+| `match_brackets` | bool | true | C19 已接线：有界视口词法配对，立即生效 |
 | `multi_cursor_limit` | 整数 1–10000 | 10000 | 多光标上限 |
 | `undo_group_ms` | 整数 0–2000 | 0 | 连续输入合批窗口 |
 | `mouse_wheel_lines` | 整数 1–20 | 3 | 滚轮一格行数 |
@@ -289,7 +289,7 @@
 
 ## 10. 一致性验收（代码 ⇄ 文档）
 
-当前 **43 个 schema 键**，其中 **42 个可以在页面上直接改**（`keymap.custom` 是文本，
+当前 **45 个 schema 键**，其中 **44 个可以在页面上直接改**（`keymap.custom` 是文本，
 页面只读显示摘要、在设置文件里改）。下面两条守卫测试把「文档 / 页面 / schema」钉在
 一起，任何一边多一个或少一个都会红。
 

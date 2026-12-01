@@ -930,6 +930,8 @@ struct AppState {
     ///
     /// 与 `caret_px` 同一条坐标链（`caret_pixel`）；绘制层只填充，不做换算。
     extra_caret_px: Vec<(i32, i32, i32, i32)>,
+    /// 当前配对括号的两个下划线矩形；为空 = 无配对或功能关闭。
+    bracket_px: Vec<(i32, i32, i32, i32)>,
     /// **P4b**：选区在可见区里占的每一行 `(相对行号, 起列, 止列)`。
     selection_rows: Vec<(u32, u32, u32)>,
     /// **P4b**：状态栏的位置段文字（`行 N, 列 M` 或 `行 N, 列 M · 选中 K 字`）。
@@ -1484,6 +1486,7 @@ impl AppState {
             scrollbar_drag: false,
             caret_px: None,
             extra_caret_px: Vec::new(),
+            bracket_px: Vec::new(),
             selection_rows: Vec::new(),
             position_text: None,
             notice: None,
@@ -3332,6 +3335,10 @@ fn apply_setting_live(
         }
         ("wrap", Value::Bool(on)) => set_wrap_live(hwnd, run, *on),
         ("reader.default_read_only", Value::Bool(on)) => run.edit_allowed = !on,
+        ("match_brackets", Value::Bool(on)) => {
+            crate::brackets::set_enabled(*on);
+            refresh_brackets(hwnd, run);
+        }
         // **P2**：两项运行时偏好。滚轮行数只改字段（下一次滚动就读到新值）；
         // 光标闪烁要重装定时器 —— 旧的 `Drop` 会 `KillTimer`，所以必须先清空。
         ("mouse_wheel_lines", Value::Int(n)) => run.wheel_lines = *n as i32,
@@ -7942,6 +7949,7 @@ pub fn run_window(
     set_tree_refresh_on_activate(prefs.tree_refresh_on_activate);
     // **P4**：新搜索默认值。
     crate::search_panel::set_defaults(prefs.search_defaults);
+    crate::brackets::set_enabled(prefs.match_brackets);
     crate::tabbar::set_close_buttons(prefs.close_buttons);
     crate::filetree::set_panel_width(prefs.sidebar_width);
     crate::preview::set_panel_width(prefs.preview_width);
@@ -9239,7 +9247,108 @@ fn refresh_highlight(hwnd: HWND, run: &mut WindowRun) {
             s.colours = out.spans;
         }
     });
-    let _ = hwnd;
+    refresh_brackets(hwnd, run);
+}
+
+/// 在当前可见行内配对，并用光标的同一坐标链生成两个下划线。
+fn refresh_brackets(hwnd: HWND, run: &mut WindowRun) {
+    let (caret, viewport, colours, x_offset) = with_cell(|cell| {
+        let Some(state) = cell.state.as_mut() else {
+            return (0, crate::scroll::Viewport::default(), Vec::new(), 0);
+        };
+        state.bracket_px.clear();
+        let caret = run
+            .documents
+            .active()
+            .and_then(|buffer| buffer.editing.as_ref())
+            .map(|editing| editing.editor.caret.head)
+            .unwrap_or(0);
+        (
+            caret,
+            state.viewport.clone(),
+            state.colours.clone(),
+            state.x_offset,
+        )
+    });
+    let rows = &viewport.rows;
+    if !crate::brackets::enabled() || rows.is_empty() {
+        return;
+    }
+    let Some(buffer) = run.documents.active_mut() else {
+        return;
+    };
+    let Some(doc) = buffer.opened.doc.as_mut() else {
+        return;
+    };
+    let mut source = crate::editor::DocSource::new(doc);
+    let mut owned: Vec<(u64, Vec<u8>, u16, projectdocs_highlight::Spans)> = Vec::new();
+    let mut row = 0usize;
+    while row < rows.len() && owned.len() < crate::brackets::MAX_LINES {
+        let line = rows[row].line_no;
+        let mut group_end = row + 1;
+        while group_end < rows.len() && rows[group_end].line_no == line {
+            group_end += 1;
+        }
+        let Some(start) = source.line_start(line) else {
+            row = group_end;
+            continue;
+        };
+        let end = source.line_start(line + 1).unwrap_or_else(|| source.len());
+        if end.saturating_sub(start) <= crate::brackets::MAX_LINE_BYTES as u64 {
+            let bytes = crate::editor::read_span(&mut source, start, end);
+            let mut spans = projectdocs_highlight::Spans::new();
+            let mut units = 0u32;
+            for visible in row..group_end {
+                let unit_base = units.min(u16::MAX as u32) as u16;
+                if let Some(source_spans) = colours.get(visible) {
+                    for run in source_spans.as_slice() {
+                        spans.push(projectdocs_highlight::Run {
+                            start: run.start.saturating_add(unit_base),
+                            end: run.end.saturating_add(unit_base),
+                            style: run.style,
+                        });
+                    }
+                }
+                units = units.saturating_add(rows[visible].line.unit_count());
+            }
+            owned.push((start, bytes, units.min(u16::MAX as u32) as u16, spans));
+        }
+        row = group_end;
+    }
+    let lines: Vec<crate::brackets::TokenLine<'_>> = owned
+        .iter()
+        .map(|(start, bytes, units, spans)| crate::brackets::TokenLine {
+            start: *start,
+            bytes,
+            units: *units,
+            spans,
+        })
+        .collect();
+    let pair = crate::brackets::pair_at(&lines, caret);
+    let (char_w, row_h, gutter) = metrics(hwnd);
+    let mut rectangles = Vec::new();
+    if let Some(pair) = pair {
+        for offset in [pair.open, pair.close] {
+            if let Some((x, y, _, height)) = caret_pixel(
+                hwnd,
+                source.document_mut(),
+                &viewport,
+                offset,
+                None,
+                char_w,
+                row_h,
+                gutter,
+                x_offset,
+            ) {
+                rectangles.push((x, y + (height - 2).max(0), char_w.max(1), 2));
+            }
+        }
+    }
+    with_cell(|cell| {
+        if let Some(state) = cell.state.as_mut() {
+            state.bracket_px = rectangles;
+        }
+    });
 }
 
 /// `PDC_DEBUG_HIGHLIGHT=1` 是否启用（结果缓存一次 —— 与 `scroll_debug` 同一条纪律：
@@ -18358,6 +18467,7 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
         prompt,
         caret_px,
         extra_caret_px,
+        bracket_px,
         selection_rows,
         colours,
         theme,
@@ -18418,6 +18528,7 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
                     .or_else(|| s.search_bar.as_ref().map(|b| b.display.clone())),
                 s.caret_px,
                 s.extra_caret_px.clone(),
+                s.bracket_px.clone(),
                 s.selection_rows.clone(),
                 // **P8**：颜色区间。clone 是必要的：绘制在锁外进行，而
                 // `AppState::colours` 每帧都可能被下一帧重写。26 行的区间表
@@ -18974,6 +19085,7 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
         selection_rows: &selection_rows,
         caret_rect: caret_px,
         extra_caret_rects: &extra_caret_px,
+        bracket_rects: &bracket_px,
         // **TSF**：合成串（None = 没在合成）。坐标由 caret_rect 给，这一层只画。
         composing: composing.as_deref(),
         // **P8**：这一屏的颜色区间（与 `rows` 平行，见 `Frame::colours`）。
@@ -19384,6 +19496,7 @@ struct RuntimePrefs {
     tree_refresh_on_activate: bool,
     /// **P4**：新搜索默认值。
     search_defaults: projectdocs_core::search::SearchOptions,
+    match_brackets: bool,
     /// **P4**：标签关闭格模式。
     close_buttons: crate::tabbar::CloseButtons,
     sidebar_width: i32,
@@ -19430,6 +19543,7 @@ impl Default for RuntimePrefs {
             recent_max: crate::recent::MAX_ENTRIES,
             tree_refresh_on_activate: true,
             search_defaults: projectdocs_core::search::SearchOptions::default(),
+            match_brackets: true,
             close_buttons: crate::tabbar::CloseButtons::Active,
             sidebar_width: crate::filetree::PANEL_WIDTH,
             preview_width: crate::preview::PANEL_WIDTH,
@@ -19532,6 +19646,7 @@ fn startup_prefs() -> RuntimePrefs {
             true,
         ),
         search_defaults: crate::search_panel::defaults_from_settings(&settings),
+        match_brackets: crate::settings_schema::bool_or(&settings, "match_brackets", true),
         close_buttons: crate::tabbar::close_buttons_from_name(crate::settings_schema::enum_or(
             &settings,
             "tabs.close_button",
@@ -22838,6 +22953,52 @@ mod tests {
             run.hwnd, &mut run, third.str(), false, false, None, false,
         ));
         assert!(!run.documents.active().unwrap().doc().unwrap().is_read_only());
+        drop(gate);
+    }
+
+    #[test]
+    fn bracket_pairs_use_real_caret_coordinates_in_readonly_and_wrapped_views() {
+        let gate = with_cell_test();
+        let old_wrap = wrap_pref();
+        let old_enabled = crate::brackets::enabled();
+        struct Restore(WrapPref, bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                set_wrap_pref(self.0);
+                crate::brackets::set_enabled(self.1);
+            }
+        }
+        let _restore = Restore(old_wrap, old_enabled);
+        let text = "fn main() { call([1, 2]); }\n";
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app", "bracket-view", ".rs", text.as_bytes(),
+        );
+        let mut run = run_with_one_document(&file);
+        let open = text.find('[').unwrap() as u64;
+        let close = text.find(']').unwrap() as u64;
+        run.documents.active_mut().unwrap().editing.as_mut().unwrap().editor.caret = crate::caret::Caret::at(open);
+        refollow(run.hwnd, &mut run, 0);
+        let (rectangles, caret) = with_cell(|cell| {
+            (cell.state.as_ref().unwrap().bracket_px.clone(), cell.state.as_ref().unwrap().caret_px)
+        });
+        assert_eq!(rectangles.len(), 2);
+        assert_eq!(rectangles[0].0, caret.unwrap().0, "开括号与光标共用 x 坐标");
+        run.documents.active_mut().unwrap().editing.as_mut().unwrap().editor.caret = crate::caret::Caret::at(close + 1);
+        set_wrap_pref(WrapPref::Fixed(12));
+        refollow(run.hwnd, &mut run, 0);
+        assert_eq!(with_cell(|cell| cell.state.as_ref().unwrap().bracket_px.len()), 2);
+
+        run.documents.active_mut().unwrap().doc_mut().unwrap().set_read_only(true);
+        run.documents.active_mut().unwrap().editing.as_mut().unwrap().editor.readonly = true;
+        refollow(run.hwnd, &mut run, 0);
+        assert_eq!(with_cell(|cell| cell.state.as_ref().unwrap().bracket_px.len()), 2);
+        apply_setting_live(
+            run.hwnd,
+            &mut run,
+            crate::settings_schema::spec("match_brackets").unwrap(),
+            &crate::settings_schema::Value::Bool(false),
+        );
+        assert!(with_cell(|cell| cell.state.as_ref().unwrap().bracket_px.is_empty()));
         drop(gate);
     }
 
@@ -30546,6 +30707,7 @@ fn prime_caret(hwnd: HWND, run: &mut WindowRun) {
             if let Some(s) = c.state.as_mut() {
                 s.caret_px = None;
                 s.extra_caret_px.clear();
+                s.bracket_px.clear();
             }
         });
         return;
@@ -30615,6 +30777,7 @@ fn prime_caret(hwnd: HWND, run: &mut WindowRun) {
     });
     crate::crash::set_state(doc_len, primary.head, rows_len, top_line, caret_visible);
     crate::crash::breadcrumb3("prime_caret", primary.head, doc_len, rows_len);
+    refresh_brackets(hwnd, run);
 }
 
 /// 上次运行异常退出时，在状态栏提醒一次（详情在崩溃目录的 `latest-crash.log`）。
