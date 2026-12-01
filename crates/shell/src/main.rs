@@ -3366,6 +3366,7 @@ fn run_with_title(
             // 位置在**这里**而不是 `run_window` 里面：`run_window` 还要被基准与
             // 探针反复调用，诊断只该出现在「真的要用这个窗口」的那条路径上。
             crate::ime::startup_report(run.hwnd.0 as isize);
+            trace.mark("ime_startup_report");
             // **正常退出的确认**：`run_with_title` 的所有返回路径（关窗 /
             // `--quit-after-*` / 打开失败）都会 drop 它，把 `latest-crash.log`
             // 改名为 `previous-crash.log` —— 下次启动就不会再提示「上次崩溃」。
@@ -3375,6 +3376,7 @@ fn run_with_title(
             metrics.timeline = Some(timeline_before_t3(trace, &run));
             metrics.index = index_state_name(&run);
             metrics.error = active_error(&run);
+            trace.mark("open_metrics");
             if std::path::Path::new(path).is_dir() {
                 if let Err(error) = app::open_workspace(
                     run.hwnd,
@@ -3384,6 +3386,7 @@ fn run_with_title(
                     metrics.error = Some(error);
                 }
             }
+            trace.mark("workspace_open");
 
             // **崩溃报告的第一时间发现**：上一次运行留下了未确认的
             // `latest-crash.log` → 状态栏提醒 + stderr 打出完整路径。
@@ -3391,6 +3394,7 @@ fn run_with_title(
             if !parsed.quit_after_first_frame && !parsed.quit_after_first_message {
                 app::notice_previous_crash(run.hwnd);
             }
+            trace.mark("previous_crash");
 
             // ── 批次 1.2：把命令行的其余文件开成标签 ───────────────────
             //
@@ -3448,6 +3452,7 @@ fn run_with_title(
                 }
                 // **P4**：恢复上次会话（`restore_session` 关着时什么都不做）。
                 app::restore_last_session(run.hwnd, &mut run);
+                trace.mark("session_restore");
             }
 
             // ── P6：未保存确认的开关 ───────────────────────────────────
@@ -3470,6 +3475,7 @@ fn run_with_title(
             // 这条纪律的落点。
             if active_error(&run).is_none() && !parsed.quit_after_first_frame {
                 app::offer_backup(run.hwnd, &mut run);
+                trace.mark("backup_offer");
             }
 
             // ── 批次 2.1：`--open-sidebar`（隐藏）────────────────────────
@@ -3514,6 +3520,7 @@ fn run_with_title(
                     }
                     projectdocs_platform::repaint_now(run.hwnd);
                 }
+                trace.mark("locate_active");
             }
 
             if parsed.quit_after_first_frame {
@@ -3565,6 +3572,7 @@ fn run_with_title(
             // **E04**：T3 打点之后再补写「启动文件进最近列表」—— 文件 IO 不能
             // 算进「main → 可输入」。
             app::record_startup_recent(&mut run);
+            trace.mark("record_recent");
 
             // ── ⑧ 消息循环（SPEC §4「窗口与事件循环」）──────────────────
             //

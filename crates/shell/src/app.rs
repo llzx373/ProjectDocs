@@ -3337,7 +3337,7 @@ fn apply_setting_live(
         ("reader.default_read_only", Value::Bool(on)) => run.edit_allowed = !on,
         ("match_brackets", Value::Bool(on)) => {
             crate::brackets::set_enabled(*on);
-            refresh_brackets(hwnd, run);
+            refresh_brackets(hwnd, run, None);
         }
         // **P2**：两项运行时偏好。滚轮行数只改字段（下一次滚动就读到新值）；
         // 光标闪烁要重装定时器 —— 旧的 `Drop` 会 `KillTimer`，所以必须先清空。
@@ -7886,6 +7886,7 @@ pub fn run_window(
     // 状态栏里的 T1 占位值 → 真值。这次重绘发生在提交**之后**，不影响 T1。
     let t1_us = trace.us_at(TRACE_FIRST_FRAME_COMMITTED).unwrap_or(0);
     finalize_t1(hwnd, &opened, t1_us);
+    trace.mark("finalize_t1");
 
     // ── 阶段六批次 1c（问题 1 的后半）：去掉「来自 Internet」标记 ──────────
     //
@@ -7904,6 +7905,7 @@ pub fn run_window(
     // 失败一律静默（只读介质、非 NTFS、权限不足）：这一条只影响「下次还问不问」，
     // 不该让任何一次启动失败。
     let _ = crate::motw::strip_self();
+    trace.mark("motw_strip");
 
     // ── P4b：建编辑器 ────────────────────────────────────────────────
     //
@@ -7912,6 +7914,7 @@ pub fn run_window(
     // 而不是「能按键但什么都不会发生」）。
     let mut opened = opened;
     let editing = build_editing(&mut opened, readonly);
+    trace.mark("build_editing");
 
     // **P8**：高亮的两个输入在缓冲被移进容器**之前**取出来 —— 其实现在已经不需要
     // 「提前取」了（`Buffer::new` 自己从 `opened` 里取 `lang` / `tier`），
@@ -7925,6 +7928,7 @@ pub fn run_window(
     // 走）。计划允许「首帧前只读一个小文件」：这里读一次 `settings.txt`（≤ 64 KiB，
     // 见 `settings::load` 的上限），不扫目录、不碰最近文件。
     let prefs = startup_prefs();
+    trace.mark("startup_prefs_read");
     let _ = RUNTIME_PREFS.set(prefs.clone());
     // **P2**：状态栏显隐是重启项（`Apply::Restart`）—— 在首帧前装一次，
     // 之后所有 `scaled_status_bar_height` 的调用点自然一致。
@@ -7967,6 +7971,7 @@ pub fn run_window(
     crate::filetree::set_show_hidden(prefs.show_hidden);
     crate::keymap::set_custom(&prefs.keymap_custom);
     crate::keymap::set_preset(crate::keymap::Preset::from_key(prefs.keymap_preset));
+    trace.mark("runtime_prefs_applied");
     let mut run = WindowRun {
         hwnd,
         documents: crate::documents::Documents::single(buffer),
@@ -8046,7 +8051,8 @@ pub fn run_window(
         .and_then(|b| b.doc().map(|d| d.len()))
         .unwrap_or(0);
     crate::crash::breadcrumb("open.startup", startup_len, 0);
-    prime_caret(hwnd, &mut run);
+    prime_caret(hwnd, &mut run, Some(trace));
+    trace.mark("prime_caret");
     invalidate_later(hwnd, DirtyRegion::body_only());
     Ok(run)
 }
@@ -8657,7 +8663,7 @@ fn rebuild_after_switch(hwnd: HWND, run: &mut WindowRun) {
     // ③.5 **空文档/切标签修复**：光标必须换成新缓冲自己的那一个。
     // `rebuild_after_switch` 不重排（这是「切换不丢滚动位置」的前提），所以不能
     // 走 `refollow`；这里只按已装好的视口重算光标矩形。
-    prime_caret(hwnd, run);
+    prime_caret(hwnd, run, None);
     // ④ 标题栏的 `*`。
     refresh_title(hwnd, run);
     // ⑤ 颜色（每个文档一个引擎；`active` 已指向新文档）。
@@ -9247,11 +9253,15 @@ fn refresh_highlight(hwnd: HWND, run: &mut WindowRun) {
             s.colours = out.spans;
         }
     });
-    refresh_brackets(hwnd, run);
+    refresh_brackets(hwnd, run, None);
 }
 
 /// 在当前可见行内配对，并用光标的同一坐标链生成两个下划线。
-fn refresh_brackets(hwnd: HWND, run: &mut WindowRun) {
+fn refresh_brackets(
+    hwnd: HWND,
+    run: &mut WindowRun,
+    mut trace: Option<&mut StartupTrace>,
+) {
     let (caret, viewport, colours, x_offset) = with_cell(|cell| {
         let Some(state) = cell.state.as_mut() else {
             return (0, crate::scroll::Viewport::default(), Vec::new(), 0);
@@ -9315,6 +9325,7 @@ fn refresh_brackets(hwnd: HWND, run: &mut WindowRun) {
         }
         row = group_end;
     }
+    prime_mark(&mut trace, "brackets_collect");
     let lines: Vec<crate::brackets::TokenLine<'_>> = owned
         .iter()
         .map(|(start, bytes, units, spans)| crate::brackets::TokenLine {
@@ -9325,6 +9336,7 @@ fn refresh_brackets(hwnd: HWND, run: &mut WindowRun) {
         })
         .collect();
     let pair = crate::brackets::pair_at(&lines, caret);
+    prime_mark(&mut trace, "brackets_pair");
     let (char_w, row_h, gutter) = metrics(hwnd);
     let mut rectangles = Vec::new();
     if let Some(pair) = pair {
@@ -9339,11 +9351,13 @@ fn refresh_brackets(hwnd: HWND, run: &mut WindowRun) {
                 row_h,
                 gutter,
                 x_offset,
+                trace.as_deref_mut(),
             ) {
                 rectangles.push((x, y + (height - 2).max(0), char_w.max(1), 2));
             }
         }
     }
+    prime_mark(&mut trace, "brackets_rectangles");
     with_cell(|cell| {
         if let Some(state) = cell.state.as_mut() {
             state.bracket_px = rectangles;
@@ -10520,7 +10534,11 @@ unsafe extern "system" fn wnd_proc(
                     right: ps.rcPaint.right,
                     bottom: ps.rcPaint.bottom,
                 };
-                paint_buffered(hwnd, hdc, paint_rect);
+                if paint_buffered_enabled() {
+                    paint_buffered(hwnd, hdc, paint_rect);
+                } else {
+                    paint(hwnd, hdc, paint_rect);
+                }
                 // 必须 EndPaint：否则失效区域永不消失，窗口会无限收到 WM_PAINT（忙刷）。
                 let _ = EndPaint(hwnd, &ps);
             }
@@ -16110,6 +16128,7 @@ fn refollow_with(hwnd: HWND, run: &mut WindowRun, edit_us: u64, sync: bool) {
             row_h,
             gutter_w,
             s.x_offset,
+            None,
         );
         // **FR-2.3**：所有光标的选区矩形 + 额外光标矩形。
         let mut selection_rows = Vec::new();
@@ -16138,6 +16157,7 @@ fn refollow_with(hwnd: HWND, run: &mut WindowRun, edit_us: u64, sync: bool) {
                 row_h,
                 gutter_w,
                 s.x_offset,
+                None,
             ) {
                 s.extra_caret_px.push(px);
             }
@@ -18357,6 +18377,20 @@ fn tree_scroll(hwnd: HWND, run: &mut WindowRun, lines: i32) {
         }
     });
     invalidate(hwnd, DirtyRegion::body_only());
+}
+
+/// `PDC_DOUBLE_BUFFER=0` 只用于启动 A/B：缺省仍走离屏位图。
+fn paint_buffered_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        paint_buffered_enabled_from(std::env::var("PDC_DOUBLE_BUFFER").ok().as_deref())
+    })
+}
+
+fn paint_buffered_enabled_from(value: Option<&str>) -> bool {
+    !value.is_some_and(|value| {
+        value == "0" || value.eq_ignore_ascii_case("off") || value.eq_ignore_ascii_case("false")
+    })
 }
 
 /// 把一帧画进失效区等大的离屏位图，再一次性拷贝到窗口 DC。
@@ -28376,10 +28410,40 @@ mod tests {
         let mut run = run_with_one_document(&file);
         // `run_with_one_document` 只调 `set_content`（打开路径的前半）——
         // 那时 `caret_px` 还是 `None`，正是「打开空文档看不到光标」的状态。
-        prime_caret(hwnd_null(), &mut run);
+        let mut trace = StartupTrace::new(std::time::Instant::now());
+        prime_caret(hwnd_null(), &mut run, Some(&mut trace));
         let caret = with_cell(|c| c.state.as_ref().unwrap().caret_px);
         assert!(caret.is_some(), "空文档打开之后必须算得出第一个光标");
+        let names: Vec<&str> = trace.marks().skip(1).map(|(name, _)| name).collect();
+        assert_eq!(
+            names,
+            [
+                "prime_metrics",
+                "prime_all_carets",
+                "prime_tail_line",
+                "caret_line_of",
+                "caret_line_start",
+                "caret_read",
+                "prime_primary_rect",
+                "prime_extra_rects",
+                "prime_crash_state",
+                "brackets_collect",
+                "brackets_pair",
+                "brackets_rectangles",
+                "refresh_brackets",
+            ]
+        );
         drop(gate);
+    }
+
+    #[test]
+    fn double_buffer_diagnostic_switch_defaults_on_and_accepts_explicit_off() {
+        assert!(paint_buffered_enabled_from(None));
+        assert!(paint_buffered_enabled_from(Some("1")));
+        assert!(paint_buffered_enabled_from(Some("invalid")));
+        for off in ["0", "off", "OFF", "false", "FALSE"] {
+            assert!(!paint_buffered_enabled_from(Some(off)));
+        }
     }
 
     #[test]
@@ -30643,11 +30707,45 @@ fn current_grid(hwnd: HWND) -> crate::caret::Grid {
     }
 }
 
+/// 只在启动追踪路径上包装文本来源；普通按键不付这些计时成本。
+struct StartupTextSource<'a, 'b> {
+    source: &'a mut dyn crate::caret::TextSource,
+    trace: &'b mut StartupTrace,
+}
+
+impl crate::caret::TextSource for StartupTextSource<'_, '_> {
+    fn len(&self) -> u64 {
+        self.source.len()
+    }
+
+    fn line_of(&mut self, offset: u64) -> Option<u64> {
+        let line = self.source.line_of(offset);
+        self.trace.mark("caret_line_of");
+        line
+    }
+
+    fn line_start(&mut self, line: u64) -> Option<u64> {
+        let start = self.source.line_start(line);
+        self.trace.mark("caret_line_start");
+        start
+    }
+
+    fn read(&mut self, offset: u64, want: u32) -> Vec<u8> {
+        let bytes = self.source.read(offset, want);
+        self.trace.mark("caret_read");
+        bytes
+    }
+
+    fn total_lines(&mut self) -> u64 {
+        self.source.total_lines()
+    }
+}
+
 /// 光标在视口里的像素矩形（相对**正文区**左上角）。
 ///
-/// `gutter` 由调用方给（与 `char_w` / `row_h` 同源，来自 [`metrics_for`]）——
-/// **本函数绝不自己取 `CELL`**：它唯一的调用点在 `with_cell` 的闭包内部
-/// （见 [`metrics_for`] 的文档里那条自我死锁的教训）。
+/// `gutter` 由调用方给（与 `char_w` / `row_h` 同源，来自 [`metrics_for`]）。
+/// **本函数绝不自己取 `CELL`**：调用方可以在锁内直接调用，避免 [`metrics_for`]
+/// 文档里那条自我死锁。
 fn caret_pixel(
     hwnd: HWND,
     doc: &mut Document,
@@ -30658,21 +30756,40 @@ fn caret_pixel(
     row_h: i32,
     gutter: i32,
     x_offset: u32,
+    trace: Option<&mut StartupTrace>,
 ) -> Option<(i32, i32, i32, i32)> {
     let scale = projectdocs_platform::dpi_scale(hwnd);
     // **阶段四 1.1c**：光标位置走视觉行映射（`caret_rect` 的 Grid 版假设
     // 「一缓冲行 = 一屏幕行」，软换行之后不再成立）。不换行时两者逐值相同
     // （`unwrapped_visual_functions_match_the_buffer_line_versions` 钉住）。
     let mut src = crate::editor::DocSource::with_tail(doc, tail_line);
-    let (x, y, w, h) = crate::caret::caret_rect_in(
-        &mut src,
-        &vp.rows,
-        offset,
-        char_w,
-        row_h,
-        vp.page_rows,
-        vp.columns,
-    )?;
+    let rectangle = match trace {
+        Some(trace) => {
+            let mut traced = StartupTextSource {
+                source: &mut src,
+                trace,
+            };
+            crate::caret::caret_rect_in(
+                &mut traced,
+                &vp.rows,
+                offset,
+                char_w,
+                row_h,
+                vp.page_rows,
+                vp.columns,
+            )
+        }
+        None => crate::caret::caret_rect_in(
+            &mut src,
+            &vp.rows,
+            offset,
+            char_w,
+            row_h,
+            vp.page_rows,
+            vp.columns,
+        ),
+    };
+    let (x, y, w, h) = rectangle?;
     Some((
         gutter + view::scaled_text_left_pad(scale) + x - x_offset as i32 * char_w,
         view::scaled_text_top_pad(scale) + y,
@@ -30691,13 +30808,24 @@ fn caret_pixel(
 /// 用户看到的是一个没有任何落点的空白编辑面。
 ///
 /// 本函数补的就是这一格：按**当前**视口算一次光标矩形，然后由调用方标脏。
-/// 它不重排、不滚动、不读新的一屏字节（`caret_pixel` 只读光标所在那一行，
-/// ≤ `ROW_READ`），所以放在打开路径的尾部不会改变 T1/T3 的量级。
+/// 它不重排、不滚动；像素换算只读光标所在那一行（≤ `ROW_READ`）。行首定位
+/// 在缓存冷时仍可能扫描文件，C20 的 `caret_*` 标记单独记录这笔成本，留给 C22 修复。
 ///
 /// 切换标签也走它：`rebuild_after_switch` 不重排（每个缓冲保留自己的视口），
 /// 但光标必须换成新缓冲自己那个 —— 否则切过去之后屏幕上留着上一个文档的光标。
-fn prime_caret(hwnd: HWND, run: &mut WindowRun) {
+fn prime_mark(trace: &mut Option<&mut StartupTrace>, name: &'static str) {
+    if let Some(trace) = trace.as_deref_mut() {
+        trace.mark(name);
+    }
+}
+
+fn prime_caret(
+    hwnd: HWND,
+    run: &mut WindowRun,
+    mut trace: Option<&mut StartupTrace>,
+) {
     let (char_w, row_h, gutter_w) = metrics(hwnd);
+    prime_mark(&mut trace, "prime_metrics");
     let Some(buf) = run.documents.active_mut() else {
         return;
     };
@@ -30718,6 +30846,7 @@ fn prime_caret(hwnd: HWND, run: &mut WindowRun) {
         .copied()
         .unwrap_or_else(|| crate::caret::Caret::at(0));
     let extra_offsets: Vec<crate::caret::Caret> = all_carets.iter().skip(1).copied().collect();
+    prime_mark(&mut trace, "prime_all_carets");
     // 文件尾虚拟空行：光标就在文件尾且文档以 EOL 结尾时，补一条可绘制行。
     // 行号来自光标（`caret_line`），不扫全文。
     let tail_line = if primary.head == doc.len() && crate::editor::document_ends_with_eol(doc) {
@@ -30725,6 +30854,7 @@ fn prime_caret(hwnd: HWND, run: &mut WindowRun) {
     } else {
         None
     };
+    prime_mark(&mut trace, "prime_tail_line");
     with_cell(|c| {
         let Some(s) = c.state.as_mut() else {
             return;
@@ -30742,7 +30872,9 @@ fn prime_caret(hwnd: HWND, run: &mut WindowRun) {
             row_h,
             gutter_w,
             s.x_offset,
+            trace.as_deref_mut(),
         );
+        prime_mark(&mut trace, "prime_primary_rect");
         s.extra_caret_px.clear();
         for c in &extra_offsets {
             if let Some(px) = caret_pixel(
@@ -30755,10 +30887,12 @@ fn prime_caret(hwnd: HWND, run: &mut WindowRun) {
                 row_h,
                 gutter_w,
                 s.x_offset,
+                trace.as_deref_mut(),
             ) {
                 s.extra_caret_px.push(px);
             }
         }
+        prime_mark(&mut trace, "prime_extra_rects");
         s.pending = DirtyRegion::body_only();
     });
     // 首帧之后的第一份状态快照（崩溃报告里能看到「刚打开、还没按键」时的状态）。
@@ -30777,7 +30911,9 @@ fn prime_caret(hwnd: HWND, run: &mut WindowRun) {
     });
     crate::crash::set_state(doc_len, primary.head, rows_len, top_line, caret_visible);
     crate::crash::breadcrumb3("prime_caret", primary.head, doc_len, rows_len);
-    refresh_brackets(hwnd, run);
+    prime_mark(&mut trace, "prime_crash_state");
+    refresh_brackets(hwnd, run, trace.as_deref_mut());
+    prime_mark(&mut trace, "refresh_brackets");
 }
 
 /// 上次运行异常退出时，在状态栏提醒一次（详情在崩溃目录的 `latest-crash.log`）。

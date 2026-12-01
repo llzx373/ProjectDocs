@@ -52,11 +52,10 @@
 
     合计 **10 项**硬断言（③ 里 8 项基准 + ④ 大纲 + ⑤ T3）。
 
-    > **第 ⑤ 项曾经是已知会红的**（阶段三实测 1055 ms，超预算 9 倍）；阶段四批次 0
-    > 已定位并修复根因（`app.rs` 建 `Editing` 时的 `offset_of_line(top_line)` 扫完
-    > 整个文件，见 `research/phase-4/T3-INVESTIGATION.md`），现在实测 47–68 ms。
-    > 阈值一个字没动（120 ms 从头到尾没变过）：**这项今天红了就是回归**，
-    > 先查启动路径，不要去改阈值。
+    > 阶段四曾修复过一次 T3 全文扫描（见 `research/phase-4/T3-INVESTIGATION.md`）；
+    > C15 改为有界位置读取后，光标与括号路径再次出现冷行首定位回退。
+    > C20 的原始标记见 `research/AI-WORKSPACE-READER-C20.json`，由 C22 修复。
+    > 阈值一个字没动（120 ms 从头到尾没变过）：先查启动路径，不要去改阈值。
 
     **不跑** `tb2`（1 TiB 稀疏文件要 20–30 秒，且它测的是偏移运算，不是回归判据）
     与 `bw`（吞吐受页缓存影响，不适合当红/绿判据）。
@@ -235,6 +234,7 @@ if ($Verify) {
         Write-Host '  零警告 ✅' -ForegroundColor Green
     }
     if ($buildCode -ne 0) {
+        $buildOut | ForEach-Object { Write-Host "  $_" -ForegroundColor Red }
         Write-Error "cargo build --release 失败（退出码 $buildCode）"
         exit $buildCode
     }
@@ -352,10 +352,9 @@ if ($Verify) {
 
     # ⑤ **批次 0.7 + T3 调查**：T3（`main` →「可输入」）的硬断言 —— NFR-1.2 的 120 ms。
     #
-    # 这一项曾经是**故意红的**（阶段三实测 1055 ms，超预算 9 倍）；阶段四批次 0
-    # 定位到 `app.rs` 建 `Editing` 时的 `offset_of_line(top_line)` 扫完整个文件并修好，
-    # 现在实测 47–68 ms。阈值一个字没动（120 ms 从头到尾没变过）——
-    # **今天这项红了就是回归**，先查启动路径（见 T3-INVESTIGATION.md），不要改阈值。
+    # C20 已把当前回退定位到 `prime_caret` 的重复冷行首定位，原始标记见
+    # `research/AI-WORKSPACE-READER-C20.json`。阈值仍是 120 ms，由 C22 修复；
+    # 不要为了通过验收调整阈值或挪动测量终点。
     #
     # 与 ③④ 不同，这一项**必须解析 JSON**：`editor.exe --json --startuptime` 退出码
     # 永远 0（启动成功），判据只能看数字。三条缺一不可：
@@ -374,7 +373,7 @@ if ($Verify) {
         $verifyFailures.Add("找不到 $editorExe")
         Write-Host "  ✗ T3 —— 找不到 $editorExe" -ForegroundColor Red
     } else {
-        # 真启动一次窗口并加载 1 GiB：本机约 1–2 秒。`2>&1` 因为有 stderr 混入，
+        # 真启动一次窗口并加载 1 GiB。`2>&1` 因为有 stderr 混入，
         # 照 ③ 节的形状只挑以 `{` 开头的那一行（这里会输出两行：启动一行 + 退出时
         # 补上 `quit_after_first_message` 打点的一行；两行的 `t3_us` 相同，取第一行）。
         #
@@ -425,8 +424,8 @@ if ($Verify) {
                 $bad.Add("$t3Us µs > $t3BudgetUs µs（超 $ratio 倍）")
                 $verifyFailures.Add("T3 超预算：实测 $t3Us µs（$([math]::Round($t3Us / 1000.0, 0)) ms），预算 $t3BudgetUs µs（120 ms），超 $ratio 倍")
                 Write-Host "  ✗ T3 —— 实测 $t3Us µs（$([math]::Round($t3Us / 1000.0, 0)) ms），超预算 $ratio 倍" -ForegroundColor Red
-                Write-Host '    阶段四已把 T3 修到达标（47–68 ms）；这里再红就是回归。' -ForegroundColor Yellow
-                Write-Host '    先查启动路径（`offset_of_line(top_line)` 那条），不要改阈值。' -ForegroundColor Yellow
+                Write-Host '    C20 已定位到 prime_caret 的重复冷行首定位，由 C22 修复。' -ForegroundColor Yellow
+                Write-Host '    先查启动路径与 C20 基线标记，不要改阈值。' -ForegroundColor Yellow
             }
 
             if ($bad.Count -eq 0) {
