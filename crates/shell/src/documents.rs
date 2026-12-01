@@ -106,6 +106,7 @@ pub struct Buffer {
     /// （切回去不该「忘了自己上次是什么样」）。所以它与 `Viewport` / `Engine` 同寿，
     /// 是 `Buffer` 的字段而不是一个进程级表 —— 与 1.4 拒绝全局编码表的同一条理由。
     pub(crate) watch: crate::reload::Watch,
+    pub(crate) external: crate::reload::ExternalState,
     /// **D04**：临时无标题文档（文件名显示「无标题」，保存走另存为）。
     pub(crate) untitled: bool,
     /// **E16**：下次保存的目标格式（`None` = 按源编码 / 源 EOL 原样写）。
@@ -151,6 +152,7 @@ impl Buffer {
             // **批次 1.2**：基线是**此刻**的文件事实。打开失败的缓冲（文件不存在）
             // 也会得到一个 `exists: false` 的基线 —— 于是它不会反复报「文件不见了」。
             watch: crate::reload::Watch::new(&path),
+            external: crate::reload::ExternalState::Clean,
             path,
             untitled: false,
             save_format: crate::save_format::defaults(),
@@ -474,7 +476,11 @@ impl Documents {
     /// 删掉它，那两个批次就要各自重新发明一次「替换之后 `active` 指向谁」。
     #[allow(dead_code)]
     pub fn replace_active(&mut self, buffer: Buffer) {
-        if let Some(slot) = self.buffers.get_mut(self.active) {
+        self.replace_at(self.active, buffer);
+    }
+
+    pub fn replace_at(&mut self, index: usize, buffer: Buffer) {
+        if let Some(slot) = self.buffers.get_mut(index) {
             *slot = buffer;
         }
     }

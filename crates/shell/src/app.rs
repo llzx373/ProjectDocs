@@ -1654,6 +1654,7 @@ pub struct WindowRun {
     ///
     /// 容器本身在 `crate::documents`，见那里关于不变量 I1–I6 的说明。
     pub documents: crate::documents::Documents,
+    reload_cursor: usize,
     /// 窗口级工作区根。切换文档不改变它；目录入口由 C04 接入。
     pub workspace: crate::workspace::Workspace,
     /// 本次采用的分层顺序。
@@ -7925,6 +7926,7 @@ pub fn run_window(
     let mut run = WindowRun {
         hwnd,
         documents: crate::documents::Documents::single(buffer),
+        reload_cursor: 0,
         workspace,
         layer,
         // **阶段六批次 1**：模式在进程生命周期里不变，这里存一份权威值。
@@ -8622,6 +8624,7 @@ fn rebuild_after_switch(hwnd: HWND, run: &mut WindowRun) {
     // **批次 4.3**：预览也要跟着换文件（同一份「切换之后要重建什么」的清单）。
     // 与 `sync_outline` 并列：两个窗格可以同时开着，谁都不该在切标签后显示上一个文件。
     sync_preview(hwnd, run);
+    report_pending_external_change(hwnd, run);
     // ⑦ 整窗重画。
     invalidate(hwnd, DirtyRegion::whole());
     // ⑧ **批次 1.3**：索引定时器跟着标签走 —— 它必须排在 ⑦ 之后（`set_content`
@@ -9802,7 +9805,7 @@ fn build_editing(opened: &mut OpenResult, readonly: bool) -> Option<Editing> {
     })
 }
 
-/// **批次 1.2（FR-1.8）**：每轮消息间隙查一次「当前文件被外部改了吗」。
+/// **C13**：每轮优先检查当前文件，再按游标分批检查其它标签（最多四个）。。
 ///
 /// # 为什么挂在消息间隙上（而不是一条监听线程 / 一个定时器）
 ///
@@ -9821,38 +9824,95 @@ fn build_editing(opened: &mut OpenResult, readonly: bool) -> Option<Editing> {
 /// 「只提示一次」由 `AppState::notice` 的既有语义承担（同一句话不重复刷屏），
 /// 而真正的重载动作在 [`reload_active`]（`Ctrl+R` 与自动重载共用）。
 pub fn poll_reload(hwnd: HWND, run: &mut WindowRun) {
-    // 打开失败 / 二进制档没有可重载的文档；正在保存时不动（保存的是快照，
-    // 重载会把文档换成新内容而保存线程还在写 —— 那是两个写者）。
-    let (path, dirty, may) = {
-        let Some(buf) = run.documents.active() else {
-            return;
-        };
-        if buf.doc().is_none() || buf.save_job.is_some() {
-            return;
-        }
-        (buf.path().to_path_buf(), buf.is_dirty(), true)
-    };
-    if !may {
+    let total = run.documents.len();
+    if total == 0 {
         return;
     }
-    // 取一次检查结果（被节流时是 `None`）。
-    let Some(change) = run.documents.active_mut().and_then(|b| b.watch.poll(&path)) else {
-        return;
-    };
-    match crate::reload::decide(change, dirty) {
-        crate::reload::Decision::Ignore => {}
-        crate::reload::Decision::AutoReload => {
-            reload_active(hwnd, run);
-            set_notice("外部改动：已自动重载（文档没有未保存改动）");
+    let active = run.documents.active_index();
+    let mut indexes = Vec::with_capacity(4);
+    indexes.push(active);
+    while indexes.len() < total.min(4) {
+        let index = run.reload_cursor % total;
+        run.reload_cursor = (index + 1) % total;
+        if !indexes.contains(&index) {
+            indexes.push(index);
         }
-        crate::reload::Decision::Prompt => {
-            set_notice("文件已被外部修改（Ctrl+R 重新载入）");
-            repaint_status_bar(hwnd);
+    }
+    for index in indexes {
+        let Some((dirty, previous, change)) = run
+            .documents
+            .buffers_mut()
+            .get_mut(index)
+            .and_then(|buf| {
+                if buf.doc().is_none() || buf.save_job.is_some() || buf.is_untitled() {
+                    return None;
+                }
+                let path = buf.path().to_path_buf();
+                let dirty = buf.is_dirty();
+                let previous = buf.external;
+                buf.watch
+                    .poll(&path)
+                    .map(|change| (dirty, previous, change))
+            })
+        else {
+            continue;
+        };
+        match crate::reload::decide(change, dirty) {
+            crate::reload::Decision::Ignore => {}
+            crate::reload::Decision::AutoReload => {
+                if reload_document_at(hwnd, run, index) {
+                    if let Some(buf) = run.documents.buffers_mut().get_mut(index) {
+                        buf.external = if index == active {
+                            crate::reload::ExternalState::Clean
+                        } else {
+                            crate::reload::ExternalState::Reloaded
+                        };
+                    }
+                    if index == active {
+                        set_notice("外部改动：已自动重载（文档没有未保存改动）");
+                        repaint_status_bar(hwnd);
+                    }
+                }
+            }
+            crate::reload::Decision::Prompt => {
+                if let Some(buf) = run.documents.buffers_mut().get_mut(index) {
+                    buf.external = crate::reload::ExternalState::Modified;
+                }
+                if index == active && previous != crate::reload::ExternalState::Modified {
+                    set_notice("文件已被外部修改（Ctrl+R 重新载入）");
+                    repaint_status_bar(hwnd);
+                }
+            }
+            crate::reload::Decision::PromptGone => {
+                if let Some(buf) = run.documents.buffers_mut().get_mut(index) {
+                    buf.external = crate::reload::ExternalState::Gone;
+                }
+                if index == active && previous != crate::reload::ExternalState::Gone {
+                    set_notice("文件已被删除或移走");
+                    repaint_status_bar(hwnd);
+                }
+            }
         }
-        crate::reload::Decision::PromptGone => {
-            set_notice("文件已被删除或移走");
-            repaint_status_bar(hwnd);
-        }
+    }
+}
+
+fn report_pending_external_change(hwnd: HWND, run: &mut WindowRun) {
+    let notice = run
+        .documents
+        .active()
+        .and_then(|buffer| match buffer.external {
+            crate::reload::ExternalState::Clean => None,
+            crate::reload::ExternalState::Reloaded => {
+                Some("后台外部改动：已自动重载（工作区文档已更新）")
+            }
+            crate::reload::ExternalState::Modified => {
+                Some("后台文件已修改（Ctrl+R 重新载入；当前改动未覆盖）")
+            }
+            crate::reload::ExternalState::Gone => Some("后台文件已被删除或移走"),
+        });
+    if let Some(notice) = notice {
+        set_notice(notice);
+        repaint_status_bar(hwnd);
     }
 }
 
@@ -9861,23 +9921,32 @@ pub fn poll_reload(hwnd: HWND, run: &mut WindowRun) {
 /// # 它做什么、不做什么
 ///
 /// - **做**：重新 `open_file_indexed` 一遍同一个路径（与打开一个新文件**完全同一条路径**），
-///   然后用 [`Documents::replace_active`] 换掉当前槽位。于是编码识别、首屏排版、
+///   然后用 [`Documents::replace_at`] 换掉指定槽位。于是编码识别、首屏排版、
 ///   索引、高亮引擎、档位**全部按新文件的真实内容重新判定** —— 没有「半新半旧」。
-/// - **不做**：不保留光标 / 撤销栈（重载的语义就是「磁盘上的那份才是真的」，
-///   保留旧的撤销栈会让「撤销」跳回一个已经不存在的旧内容）。
+/// - **保留**：各标签自己的光标、选区与滚动附近位置；撤销栈不保留，
+///   因为「撤销」不能跳回已经被外部替换的旧文件代际。
 ///
 /// # 为什么走「重新打开」而不是「就地换 Document」
 ///
 /// 就地换内容要处理片段树、`AddBuffer`、索引、撤销栈四处的失效 —— 那是四条各自
 /// 可能出错的路。重新打开只有一个前提（文件可读），错了就是「打不开」，界面如实报。
 pub fn reload_active(hwnd: HWND, run: &mut WindowRun) {
-    let Some(buf) = run.documents.active() else {
-        return;
+    let index = run.documents.active_index();
+    let _ = reload_document_at(hwnd, run, index);
+}
+
+fn reload_document_at(hwnd: HWND, run: &mut WindowRun, index: usize) -> bool {
+    let Some(buf) = run.documents.buffers().get(index) else {
+        return false;
     };
+    if buf.save_job.is_some() {
+        return false;
+    }
     let path = buf.path().to_path_buf();
     let visible = buf.opened.initial_rows.max(1);
     let index_enabled = !matches!(buf.opened.index, IndexState::Disabled);
-    let readonly = buf.doc().is_some_and(|d| d.is_read_only());
+    let readonly = buf.doc().is_some_and(|d| d.is_read_only())
+        || buf.editing.as_ref().is_some_and(|editing| editing.editor.readonly);
     // **E03**：重载保留光标与选区（偏移不变时逐字节相同；变短则 clamp）。
     let old_caret = buf
         .editing
@@ -9888,9 +9957,20 @@ pub fn reload_active(hwnd: HWND, run: &mut WindowRun) {
         .as_ref()
         .map(|e| e.editor.all_carets())
         .unwrap_or_default();
+    let old_save_format = buf.save_format;
+    let old_untitled = buf.is_untitled();
     // 记住滚动到的行，重载后回到原处附近（用户「看着第 500 行」时文件被改，
     // 跳回第 1 行比留在附近更意外）。
-    let top = with_cell(|c| c.state.as_ref().map(|s| s.viewport.top_line).unwrap_or(0));
+    let (top, top_segment) = if index == run.documents.active_index() {
+        with_cell(|c| {
+            c.state
+                .as_ref()
+                .map(|s| (s.viewport.top_line, s.viewport.top_seg))
+                .unwrap_or((0, 0))
+        })
+    } else {
+        (buf.view().top_line(), buf.view().top_segment())
+    };
     let mut trace = projectdocs_core::StartupTrace::new(std::time::Instant::now());
     let mut opened = open_file_indexed(
         &path.to_string_lossy(),
@@ -9902,21 +9982,25 @@ pub fn reload_active(hwnd: HWND, run: &mut WindowRun) {
     );
     // 新缓冲的基线就是「重载之后」的文件事实 —— 否则下一次检查会立刻再报一次改动。
     let editing = build_editing(&mut opened, readonly);
-    let new_buffer = crate::documents::Buffer::new(opened, editing, path.clone());
-    run.documents.replace_active(new_buffer);
-    if run.outline.is_some() {
+    let mut new_buffer = crate::documents::Buffer::new(opened, editing, path.clone());
+    new_buffer.save_format = old_save_format;
+    new_buffer.set_untitled(old_untitled);
+    run.documents.replace_at(index, new_buffer);
+    if index == run.documents.active_index() && run.outline.is_some() {
         run.outline_dirty = true;
         refresh_outline(run);
     }
     if let Some(old) = old_caret {
         let doc_len = run
             .documents
-            .active()
+            .buffers()
+            .get(index)
             .map(|b| b.len())
             .unwrap_or(0);
         if let Some(editing) = run
             .documents
-            .active_mut()
+            .buffers_mut()
+            .get_mut(index)
             .and_then(|b| b.editing.as_mut())
         {
             let mut carets = old_extras;
@@ -9931,9 +10015,19 @@ pub fn reload_active(hwnd: HWND, run: &mut WindowRun) {
             editing.editor.set_carets(primary, extras);
         }
     }
+    if index != run.documents.active_index() {
+        return true;
+    }
     // 把滚动位置尽量恢复到原处。
-    if top > 0 {
-        apply_scroll(hwnd, run, crate::scroll::ScrollRequest::ToLine(top));
+    if top > 0 || top_segment > 0 {
+        apply_scroll(
+            hwnd,
+            run,
+            crate::scroll::ScrollRequest::ToPosition {
+                line: top,
+                seg: top_segment,
+            },
+        );
     } else {
         set_content_from_active(run);
         refresh_highlight(hwnd, run);
@@ -9942,6 +10036,7 @@ pub fn reload_active(hwnd: HWND, run: &mut WindowRun) {
     // 标题 / 标签上的脏标记跟着新缓冲走（重载之后是干净的）。
     refresh_title(hwnd, run);
     refresh_tabs(run);
+    true
 }
 
 /// 把当前缓冲的内容重新装进绘制镜像（重载 / 切标签之后调用）。
@@ -20230,6 +20325,7 @@ mod tests {
             // 窗口句柄在测试里用不到：下面只调不碰 GDI 的那几个函数。
             hwnd: HWND(std::ptr::null_mut()),
             documents: crate::documents::Documents::single(buffer),
+        reload_cursor: 0,
             workspace: crate::workspace::Workspace::from_file(
                 file.path(),
                 &std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
@@ -22286,6 +22382,166 @@ mod tests {
         doc.insert(0, b"X").unwrap();
         doc.end_edit();
         assert!(run.documents.buffers()[index].is_dirty());
+    }
+
+    fn external_replace(path: &std::path::Path, bytes: &[u8]) -> std::path::PathBuf {
+        static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let id = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let shadow = path.with_extension(format!("before-c13-{}-{id}", std::process::id()));
+        let replacement = path.with_extension(format!("new-c13-{}-{id}", std::process::id()));
+        std::fs::write(&replacement, bytes).unwrap();
+        std::fs::rename(path, &shadow).unwrap();
+        std::fs::rename(&replacement, path).unwrap();
+        shadow
+    }
+
+    #[test]
+    fn background_reload_updates_clean_files_but_never_overwrites_dirty_files() {
+        let gate = with_cell_test();
+        let files = run_with_documents(&[
+            ("external-clean", b"old clean\n"),
+            ("external-dirty", b"old dirty\n"),
+        ]);
+        let mut run = run_with_one_document(&files[0]);
+        push_file(&mut run, &files[1]);
+        let clean_shadow = external_replace(files[0].path(), b"new clean!\n");
+        run.documents.buffers_mut()[0].watch.force_poll();
+        poll_reload(hwnd_null(), &mut run);
+        assert_eq!(
+            run.documents.buffers()[0].external,
+            crate::reload::ExternalState::Reloaded
+        );
+        assert_eq!(
+            run.documents.buffers()[0].doc().unwrap().len(),
+            11,
+            "后台干净文件必须真的换成新内容"
+        );
+
+        make_dirty(&mut run, 1);
+        activate_document(hwnd_null(), &mut run, 0);
+        assert!(with_cell(|c| c
+            .state
+            .as_ref()
+            .and_then(|state| state.notice.as_ref())
+            .is_some_and(|notice| notice.contains("后台外部改动"))));
+        let dirty_shadow = external_replace(files[1].path(), b"new external\n");
+        run.documents.buffers_mut()[1].watch.force_poll();
+        poll_reload(hwnd_null(), &mut run);
+        assert_eq!(
+            run.documents.buffers()[1].external,
+            crate::reload::ExternalState::Modified
+        );
+        assert!(run.documents.buffers()[1].is_dirty());
+        assert_eq!(run.documents.buffers()[1].doc().unwrap().len(), 11);
+        activate_document(hwnd_null(), &mut run, 1);
+        assert!(with_cell(|c| c
+            .state
+            .as_ref()
+            .and_then(|state| state.notice.as_ref())
+            .is_some_and(|notice| notice.contains("未覆盖"))));
+
+        let gone = files[1].path().with_extension("gone-c13");
+        std::fs::rename(files[1].path(), &gone).unwrap();
+        run.documents.buffers_mut()[1]
+            .watch
+            .force_poll();
+        poll_reload(hwnd_null(), &mut run);
+        assert_eq!(
+            run.documents.buffers()[1].external,
+            crate::reload::ExternalState::Gone
+        );
+        assert!(run.documents.buffers()[1].is_dirty(), "删除也不能覆盖脏内容");
+        drop(run);
+        let _ = std::fs::remove_file(clean_shadow);
+        let _ = std::fs::remove_file(dirty_shadow);
+        let _ = std::fs::remove_file(gone);
+        drop(gate);
+    }
+
+    #[test]
+    fn active_reload_preserves_caret_selection_and_scroll_across_change_kinds() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "external-active",
+            ".txt",
+            b"zero\none\ntwo\n",
+        );
+        let mut run = run_with_one_document(&file);
+        {
+            let editing = run.documents.active_mut().unwrap().editing.as_mut().unwrap();
+            editing.editor.caret = crate::caret::Caret {
+                anchor: 1,
+                head: 4,
+                goal: None,
+            };
+        }
+        apply_scroll(hwnd_null(), &mut run, crate::scroll::ScrollRequest::ToLine(1));
+        let shadow = external_replace(file.path(), b"zero\nONE\ntwo\n");
+        run.documents.active_mut().unwrap().watch.force_poll();
+        poll_reload(hwnd_null(), &mut run);
+        let editing = run.documents.active().unwrap().editing.as_ref().unwrap();
+        assert_eq!((editing.editor.caret.anchor, editing.editor.caret.head), (1, 4));
+        assert_eq!(with_cell(|c| c.state.as_ref().unwrap().viewport.top_line), 1);
+        assert!(with_cell(|c| c
+            .state
+            .as_ref()
+            .unwrap()
+            .viewport
+            .rows
+            .iter()
+            .any(|row| String::from_utf16_lossy(&row.line.units) == "ONE")));
+
+        let appended = external_replace(file.path(), b"zero\nONE\ntwo\nextra\n");
+        run.documents.active_mut().unwrap().watch.force_poll();
+        poll_reload(hwnd_null(), &mut run);
+        assert_eq!(with_cell(|c| c.state.as_ref().unwrap().viewport.top_line), 1);
+        assert_eq!(run.documents.active().unwrap().doc().unwrap().len(), 19);
+
+        let gone = file.path().with_extension("gone-active-c13");
+        std::fs::rename(file.path(), &gone).unwrap();
+        run.documents.active_mut().unwrap().watch.force_poll();
+        poll_reload(hwnd_null(), &mut run);
+        assert_eq!(run.documents.active().unwrap().external, crate::reload::ExternalState::Gone);
+        let notice = with_cell(|c| c.state.as_ref().unwrap().notice.clone());
+        run.documents.active_mut().unwrap().watch.force_poll();
+        poll_reload(hwnd_null(), &mut run);
+        assert_eq!(with_cell(|c| c.state.as_ref().unwrap().notice.clone()), notice);
+        drop(run);
+        let _ = std::fs::remove_file(shadow);
+        let _ = std::fs::remove_file(appended);
+        let _ = std::fs::remove_file(gone);
+        drop(gate);
+    }
+
+    #[test]
+    fn saving_a_buffer_blocks_its_external_reload() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "external-saving",
+            ".txt",
+            b"original\n",
+        );
+        let mut run = run_with_one_document(&file);
+        let job = crate::save_worker::SaveJob::spawn(
+            run.documents.active_mut().unwrap().doc_mut().unwrap(),
+            projectdocs_core::SaveOptions::new(),
+        )
+        .unwrap();
+        run.documents.active_mut().unwrap().save_job = Some(job);
+        let shadow = external_replace(file.path(), b"external\n");
+        run.documents.active_mut().unwrap().watch.force_poll();
+        poll_reload(hwnd_null(), &mut run);
+        assert_eq!(run.documents.active().unwrap().external, crate::reload::ExternalState::Clean);
+        assert!(!reload_document_at(hwnd_null(), &mut run, 0));
+        assert_eq!(run.documents.active().unwrap().doc().unwrap().len(), 9);
+        if let Some(job) = run.documents.active_mut().unwrap().save_job.take() {
+            job.cancel();
+        }
+        drop(run);
+        let _ = std::fs::remove_file(shadow);
+        drop(gate);
     }
 
     // ── 批次 1.3：索引定时器跟着标签走 ──────────────────────────────────

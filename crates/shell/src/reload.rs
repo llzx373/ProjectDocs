@@ -164,6 +164,15 @@ pub fn decide(change: Change, dirty: bool) -> Decision {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExternalState {
+    #[default]
+    Clean,
+    Reloaded,
+    Modified,
+    Gone,
+}
+
 /// 一个缓冲对「外部改动」的记忆：基线指纹 + 上次检查的时刻。
 ///
 /// # 为什么它跟着缓冲走（而不是一个进程级表）
@@ -213,6 +222,11 @@ impl Watch {
         }
         self.last_check = std::time::Instant::now();
         Some(self.compare(&Fingerprint::of(path)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force_poll(&mut self) {
+        self.last_check = std::time::Instant::now() - CHECK_INTERVAL - Duration::from_millis(1);
     }
 
     /// 不节流地比一次（测试与「显式查一下」用）。

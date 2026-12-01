@@ -645,3 +645,19 @@ fn local_images_keep_their_bounded_pure_rust_decoder() {
     assert!(pixels.contains("preview_image_draws_real_rgba_pixels_with_alpha_compositing"));
     assert!(pixels.contains("failed_preview_image_has_visible_error_text"));
 }
+
+/// C13 不得退回只检查活动标签，或覆盖后台脏文档。
+#[test]
+fn external_updates_cover_background_buffers_and_save_exclusion() {
+    let app = read("crates/shell/src/app.rs");
+    assert!(app.contains("reload_cursor") && app.contains("reload_document_at"));
+    for test in [
+        "background_reload_updates_clean_files_but_never_overwrites_dirty_files",
+        "active_reload_preserves_caret_selection_and_scroll_across_change_kinds",
+        "saving_a_buffer_blocks_its_external_reload",
+    ] {
+        assert!(app.contains(test), "缺少外部更新行为测试：{test}");
+    }
+    let documents = read("crates/shell/src/documents.rs");
+    assert!(documents.contains("pub(crate) external: crate::reload::ExternalState"));
+}
