@@ -7291,11 +7291,8 @@ pub fn open_into_window(
     let target = std::path::PathBuf::from(path);
     // ① 已经开着：切过去。判据用**全路径相等**（`Documents::position_of` 的语义）。
     //
-    // 为什么不做「路径规范化之后比较」（`\\?\` 前缀、`..`、大小写）：那要一次
-    // 文件系统调用（`GetFinalPathNameByHandle`），而这条路径在启动时对每个
-    // 多余文件跑一次。命令行给的两个路径字面相同是常态，字面不同而指向同一文件
-    // 是少数 —— 少数的那种会得到两个标签（各自的 `Document` 映射同一个文件，
-    // 保存时以最后写的为准，与「同一文件在别的编辑器里开两次」同一个行为）。
+    // `Documents::position_of` 先比较字面路径；只有不匹配时才做规范化和
+    // Windows 大小写回退，避免常见打开路径付出额外文件系统调用。
     if let Some(i) = run.documents.position_of(&target) {
         // **批次 2.4**：已经开着也算「最近用过它」—— 切过去之后把它提到第一位。
         //
@@ -11360,9 +11357,8 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
     //
     // # 为什么不是 `Ctrl+Shift+P`
     //
-    // `Ctrl+P` 是快速打开，`Ctrl+Shift+P` 在 VS Code 里是「命令面板」—— 而本项目没有
-    // 命令面板，占着那个键位会让人以为它要做别的事。`Ctrl+Shift+V` 是 VS Code 的
-    // 「打开预览」，语义最直接。
+    // `Ctrl+P` 是快速打开，`Ctrl+Shift+P` 已由 D06 的命令面板占用；
+    // `Ctrl+Shift+V` 与 VS Code 的「打开预览」一致。
     if ctrl && shift && vk == K::VK_V.0 {
         return vec![ScrollOp::OpenPreview];
     }

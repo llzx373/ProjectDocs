@@ -579,3 +579,45 @@ fn diff_is_documented_as_implemented_and_exit_three_is_reserved() {
     );
 }
 
+/// 当前只读工作区需求必须能追溯到独立提交与真实行为验收。
+#[test]
+fn reader_requirements_have_commit_and_behaviour_acceptance() {
+    let plan = read("research/AI-WORKSPACE-READER-PLAN.md");
+    let spec = read("SPEC.md");
+    let readme = read("README.md");
+    assert!(spec.contains("AI-WORKSPACE-READER-PLAN.md"));
+    assert!(spec.contains("RD-01") && spec.contains("RD-11"));
+    assert!(readme.contains("AI-WORKSPACE-READER-PLAN.md"));
+
+    for n in 1..=11 {
+        let id = format!("RD-{n:02}");
+        let rows = plan
+            .lines()
+            .filter(|line| line.starts_with(&format!("| {id} |")))
+            .collect::<Vec<_>>();
+        assert_eq!(rows.len(), 1, "{id} 必须在需求追踪表中恰好出现一次");
+        let row = rows[0];
+        assert!(row.contains("| C"), "{id} 缺少交付提交：{row}");
+        let acceptance = row.split('|').nth(4).map(str::trim).unwrap_or_default();
+        assert!(acceptance.chars().count() >= 12, "{id} 缺少行为验收：{row}");
+    }
+}
+
+/// C10 之前，折叠只有坐标/交互映射，不能把最终正文隐藏写成已完成。
+#[test]
+fn folding_is_marked_partial_until_its_final_rows_are_verified() {
+    let readme = read("README.md");
+    let row = readme
+        .lines()
+        .find(|line| line.starts_with('|') && line.contains("Markdown 按标题折叠"))
+        .expect("README 必须有 Markdown 折叠能力行");
+    assert!(row.contains("部分实现"), "C10 前折叠必须标为部分实现：{row}");
+    assert!(row.contains("正文绘制") && row.contains("C10"));
+
+    let spec = read("SPEC.md");
+    let row = spec
+        .lines()
+        .find(|line| line.starts_with("| FR-5.3"))
+        .expect("SPEC 必须有 FR-5.3");
+    assert!(row.contains("部分实现") && row.contains("C10"));
+}
