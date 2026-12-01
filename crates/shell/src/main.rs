@@ -125,6 +125,7 @@ mod open;
 // 都能在 `cargo test` 里被钉住。它的标题判据与 `highlight::scan` 的 Markdown 定义
 // **逐字对齐**（有一条拿语料同时问两边的对拍测试）。见模块文档「铁律 2 的落点」。
 mod outline;
+mod image_preview;
 mod markdown_link;
 mod path_filters;
 // **批次 4.3（PLAN §6 / 4.3）**：Markdown **自绘预览**的纯逻辑 —— 块级解析（标题 /
@@ -3602,6 +3603,9 @@ fn run_with_title(
                 // （8 ms 量级），绝不能放进每轮都跑的路径。
                 if app::take_quick_ready() {
                     app::note_quick_ready(run.hwnd, &mut run);
+                }
+                if app::take_image_ready() {
+                    app::poll_images(run.hwnd, &mut run);
                 }
                 // **批次 2.3**：`@符号` / `#文本` 的后台扫描结果。
                 //

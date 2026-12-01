@@ -62,7 +62,8 @@ use windows::Win32::Graphics::Gdi::{
     DrawTextW, ExtTextOutW, FillRect, GetStockObject, GetTextExtentPoint32W, GetTextMetricsW,
     LineTo, MoveToEx, SelectObject, SetBkMode, SetTextColor, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
     DT_NOPREFIX, DT_PATH_ELLIPSIS, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HDC, HGDIOBJ, LOGFONTW,
-    NULL_BRUSH, PS_SOLID, TEXTMETRICW, TRANSPARENT,
+    NULL_BRUSH, PS_SOLID, TEXTMETRICW, TRANSPARENT, StretchDIBits, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
 };
 
 use crate::theme::Theme;
@@ -1866,6 +1867,7 @@ pub struct PreviewSegment {
     pub style: projectdocs_highlight::Style,
     /// 链接目标；绘制与命中共用同一份值。
     pub target: Option<String>,
+    pub image: Option<String>,
 }
 
 impl Default for PreviewSegment {
@@ -1877,6 +1879,7 @@ impl Default for PreviewSegment {
             colour: 0,
             style: projectdocs_highlight::Style::Default,
             target: None,
+            image: None,
         }
     }
 }
@@ -1916,6 +1919,7 @@ pub struct PreviewRow {
     pub rule: bool,
     /// 引用块左侧那条竖线的 x（`None` = 不画）。
     pub quote_bar: Option<i32>,
+    pub image: Option<crate::image_preview::ImageSlot>,
 }
 
 /// 预览里一行的种类（只影响**行高与底色**，文字已经全部在 `segments` 里）。
@@ -2057,6 +2061,12 @@ pub fn build_preview_rows(
             table_rule,
             rule: block.kind == Kind::Rule,
             quote_bar: (block.quote > 0).then_some(pad.max(1) * block.quote as i32 / 2),
+            image: block.inlines.spans.iter().find_map(|span| {
+                span.image.as_ref().map(|path| crate::image_preview::ImageSlot {
+                    path: std::path::PathBuf::from(path),
+                    state: crate::image_preview::ImageState::Loading,
+                })
+            }),
         });
     }
     out
@@ -2130,6 +2140,7 @@ fn preview_segments(
             colour: theme.syntax.get(style),
             style,
             target: span.target.clone(),
+            image: span.image.clone(),
         });
     }
     // 代码块（`inlines` 是空表）与任何「段表没覆盖到」的残段：默认色。
@@ -2139,6 +2150,7 @@ fn preview_segments(
             colour: theme.syntax.get(projectdocs_highlight::Style::Default),
             style: projectdocs_highlight::Style::Default,
             target: None,
+            image: None,
         });
     }
     out
@@ -5167,7 +5179,114 @@ fn draw_preview_panel(
                     }
                 };
             }
+            if let Some(slot) = &row.image {
+                draw_preview_image(hdc, ui, res, &area, row, slot, y, scale);
+            }
             y = bottom;
+        }
+    }
+}
+
+fn draw_preview_image(
+    hdc: HDC,
+    ui: &crate::theme::UiColours,
+    res: &Resources,
+    area: &crate::preview::Rect,
+    row: &PreviewRow,
+    slot: &crate::image_preview::ImageSlot,
+    y: i32,
+    scale: f32,
+) {
+    let base = scaled_line_height(scale).max(1);
+    let x = area.left.saturating_add(row.indent);
+    let top = y.saturating_add(base);
+    match &slot.state {
+        crate::image_preview::ImageState::Ready(image) => {
+            let (width, height) = crate::image_preview::fit_size(
+                image.width,
+                image.height,
+                (area.right - x - scaled_preview_text_pad(scale)).max(0),
+                scale_px(480, scale),
+            );
+            if width <= 0 || height <= 0 {
+                return;
+            }
+            let background = ui.tree_bg;
+            let bg = [
+                background as u8,
+                (background >> 8) as u8,
+                (background >> 16) as u8,
+            ];
+            let mut bgra = Vec::with_capacity(image.rgba.len());
+            for pixel in image.rgba.chunks_exact(4) {
+                let alpha = u32::from(pixel[3]);
+                for (channel, source_channel) in [2usize, 1, 0].into_iter().enumerate() {
+                    let source = u32::from(pixel[source_channel]);
+                    let target = u32::from(bg[channel]);
+                    bgra.push(((source * alpha + target * (255 - alpha) + 127) / 255) as u8);
+                }
+                bgra.push(255);
+            }
+            let bitmap = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: image.width as i32,
+                    biHeight: -(image.height as i32),
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            // SAFETY: 像素缓冲在调用期间存活，负高度给出自上而下的 RGBA→BGRA 位图。
+            unsafe {
+                let _ = StretchDIBits(
+                    hdc,
+                    x,
+                    top,
+                    width,
+                    height,
+                    0,
+                    0,
+                    image.width as i32,
+                    image.height as i32,
+                    Some(bgra.as_ptr().cast()),
+                    &bitmap,
+                    DIB_RGB_COLORS,
+                    SRCCOPY,
+                );
+            }
+        }
+        crate::image_preview::ImageState::Loading | crate::image_preview::ImageState::Failed(_) => {
+            let (text, colour) = match &slot.state {
+                crate::image_preview::ImageState::Loading => (
+                    format!("正在加载图片：{}", slot.path.display()),
+                    ui.gutter_fg,
+                ),
+                crate::image_preview::ImageState::Failed(error) => {
+                    (format!("图片不可用：{error}"), ui.tree_error_fg)
+                }
+                _ => return,
+            };
+            let old = unsafe { SelectObject(hdc, res.status_font.0) };
+            let mut text = to_wide(&text);
+            let mut rect = RECT {
+                left: x,
+                top,
+                right: (area.right - scaled_preview_text_pad(scale)).max(x),
+                bottom: top + base,
+            };
+            unsafe {
+                let _ = SetTextColor(hdc, COLORREF(colour));
+                let _ = DrawTextW(
+                    hdc,
+                    &mut text,
+                    &mut rect,
+                    DT_SINGLELINE | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS,
+                );
+                SelectObject(hdc, old);
+            }
         }
     }
 }

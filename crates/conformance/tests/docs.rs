@@ -627,3 +627,21 @@ fn folding_is_marked_complete_with_final_rows_and_pixel_evidence() {
     let pixels = read("crates/shell/src/view/pixel_tests.rs");
     assert!(pixels.contains("folded_markdown_pixels_match_a_frame_without_the_hidden_body"));
 }
+
+/// C12 的本地图片只能使用明确选定的纯 Rust PNG/JPEG 解码器。
+#[test]
+fn local_images_keep_their_bounded_pure_rust_decoder() {
+    let manifest = read("Cargo.toml");
+    let dependency = manifest
+        .lines()
+        .find(|line| line.contains("image ="))
+        .expect("workspace 必须固定 image 依赖");
+    assert!(dependency.contains("=0.25.6"), "{dependency}");
+    assert!(dependency.contains("default-features = false"), "{dependency}");
+    assert!(dependency.contains("png") && dependency.contains("jpeg"), "{dependency}");
+    let worker = read("crates/shell/src/image_preview.rs");
+    assert!(worker.contains("MAX_CACHE_BYTES") && worker.contains("MAX_PIXELS"));
+    let pixels = read("crates/shell/src/view/pixel_tests.rs");
+    assert!(pixels.contains("preview_image_draws_real_rgba_pixels_with_alpha_compositing"));
+    assert!(pixels.contains("failed_preview_image_has_visible_error_text"));
+}

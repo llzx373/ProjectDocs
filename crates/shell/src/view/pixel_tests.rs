@@ -845,12 +845,14 @@ fn preview_link_has_a_real_hit_rect_selection_and_underline() {
                 colour: theme.ui.fg,
                 style: projectdocs_highlight::Style::Default,
                 target: None,
+                image: None,
             },
             PreviewSegment {
                 units: to_wide("文档"),
                 colour: theme.syntax.get(projectdocs_highlight::Style::Keyword),
                 style: projectdocs_highlight::Style::Keyword,
                 target: Some("docs/说明.md#第二节".into()),
+                image: None,
             },
         ],
         ..PreviewRow::default()
@@ -885,6 +887,90 @@ fn preview_link_has_a_real_hit_rect_selection_and_underline() {
 }
 
 #[test]
+fn preview_image_draws_real_rgba_pixels_with_alpha_compositing() {
+    let theme = Theme::ALL[0];
+    let status = to_wide("ok");
+    let document_rows = vec![];
+    let layout = crate::preview::layout(800, 400, 34, 0, 24, 1.0);
+    let image = std::sync::Arc::new(crate::image_preview::DecodedImage {
+        width: 2,
+        height: 1,
+        rgba: vec![255, 0, 0, 255, 0, 255, 0, 128],
+    });
+    let rows = vec![PreviewRow {
+        height: 40,
+        baseline: 15,
+        indent: 10,
+        image: Some(crate::image_preview::ImageSlot {
+            path: "像素.png".into(),
+            state: crate::image_preview::ImageState::Ready(image),
+        }),
+        ..PreviewRow::default()
+    }];
+    let panel = super::PreviewPanel {
+        panel: layout.panel,
+        title: to_wide("预览：image.md"),
+        header_height: layout.header_height,
+        rows,
+        ..super::PreviewPanel::default()
+    };
+    let mut frame = blank(&theme, &status, &document_rows);
+    frame.preview = Some(&panel);
+    frame.caret_on = false;
+    let (canvas, _) = render(&frame, 800, 400);
+    let area = layout.panel.unwrap();
+    let x = area.left + 10;
+    let y = area.top + layout.header_height + 20;
+    assert_eq!(canvas.at(x, y), 0x00FF0000, "真实红色像素必须画出");
+    let blended = canvas.at(x + 1, y);
+    let (r, g, b) = ((blended >> 16) & 0xFF, (blended >> 8) & 0xFF, blended & 0xFF);
+    assert!(g > r && g > b, "半透明绿色必须与背景合成，得到 {blended:#x}");
+}
+
+#[test]
+fn failed_preview_image_has_visible_error_text() {
+    let theme = Theme::ALL[0];
+    let status = to_wide("ok");
+    let document_rows = vec![];
+    let layout = crate::preview::layout(800, 400, 34, 0, 24, 1.0);
+    let rows = vec![PreviewRow {
+        height: 40,
+        baseline: 15,
+        indent: 10,
+        image: Some(crate::image_preview::ImageSlot {
+            path: "损坏.png".into(),
+            state: crate::image_preview::ImageState::Failed("文件损坏".into()),
+        }),
+        ..PreviewRow::default()
+    }];
+    let panel = super::PreviewPanel {
+        panel: layout.panel,
+        title: to_wide("预览：broken.md"),
+        header_height: layout.header_height,
+        rows,
+        ..super::PreviewPanel::default()
+    };
+    let mut frame = blank(&theme, &status, &document_rows);
+    frame.preview = Some(&panel);
+    frame.caret_on = false;
+    let (canvas, _) = render(&frame, 800, 400);
+    let area = layout.panel.unwrap();
+    assert!(
+        ink(
+            &canvas,
+            (
+                area.left + 10,
+                area.top + layout.header_height + 20,
+                area.right - 10,
+                area.top + layout.header_height + 40,
+            ),
+            rgb(theme.ui.tree_bg),
+        ) > 10,
+        "失败图片必须画出可见错误，而不是只留下空白"
+    );
+}
+
+#[test]
 fn preview_panel_pixels_show_header_code_background_and_content_ink() {
     let theme = Theme::ALL[0];
     let status = to_wide("ok");
@@ -900,6 +986,7 @@ fn preview_panel_pixels_show_header_code_background_and_content_ink() {
             colour: theme.ui.fg,
             style: projectdocs_highlight::Style::Default,
             target: None,
+            image: None,
         }],
         ..PreviewRow::default()
     };
@@ -912,6 +999,7 @@ fn preview_panel_pixels_show_header_code_background_and_content_ink() {
             colour: theme.ui.fg,
             style: projectdocs_highlight::Style::Default,
             target: None,
+            image: None,
         }],
         ..PreviewRow::default()
     };
@@ -1006,6 +1094,7 @@ fn preview_rows_paint_their_glyphs_inside_their_own_bands() {
                 colour: theme.ui.fg,
                 style: projectdocs_highlight::Style::Default,
                 target: None,
+                image: None,
             }],
             ..PreviewRow::default()
         };

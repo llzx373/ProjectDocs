@@ -1955,6 +1955,13 @@ pub struct PreviewState {
     /// 「一个块折出来的一段」，与缓冲行的对应由 `fold`-式的换算给出。
     scroll: u64,
     selected_link: Option<usize>,
+    images: std::collections::HashMap<std::path::PathBuf, crate::image_preview::ImageState>,
+    image_tasks: std::collections::HashMap<std::path::PathBuf, crate::image_preview::ImageTask>,
+    image_tx: std::sync::mpsc::Sender<crate::image_preview::ImageMessage>,
+    image_rx: std::sync::mpsc::Receiver<crate::image_preview::ImageMessage>,
+    image_generation: u64,
+    image_bytes: usize,
+    visible_images: std::collections::HashSet<std::path::PathBuf>,
     /// 最近一次摊平出来的流（`refresh_preview` 唯一的写入点）。
     flow: crate::preview::Flow,
     /// 最近一次读了多少字节（诊断：`PDC_DEBUG_PREVIEW=1` 与 `--preview-probe`）。
@@ -1992,10 +1999,18 @@ pub struct PreviewState {
 impl PreviewState {
     /// 起一个会话（**零 IO** —— 读发生在第一次 `refresh_preview`）。
     fn new(path: std::path::PathBuf) -> Self {
+        let (image_tx, image_rx) = std::sync::mpsc::channel();
         Self {
             path,
             scroll: 0,
             selected_link: None,
+            images: std::collections::HashMap::new(),
+            image_tasks: std::collections::HashMap::new(),
+            image_tx,
+            image_rx,
+            image_generation: 0,
+            image_bytes: 0,
+            visible_images: std::collections::HashSet::new(),
             flow: crate::preview::Flow::empty(),
             last_read_bytes: 0,
             last_blocks: 0,
@@ -4867,7 +4882,8 @@ fn refresh_preview(run: &mut WindowRun) {
     // ── 摊成绘制层要的行 ──────────────────────────────────────────────
     let theme_name = with_cell(|c| c.state.as_ref().map(|s| s.theme).unwrap_or_default());
     let theme = theme_name.theme();
-    let rows = view::build_preview_rows(&flow, &theme, scale, cols as usize);
+    let mut rows = view::build_preview_rows(&flow, &theme, scale, cols as usize);
+    prepare_image_rows(run, &mut rows, &layout, scale);
     let links = view::preview_links(&rows, &layout, scale);
     let title = format!(
         "预览：{}{}",
@@ -5413,6 +5429,212 @@ fn preview_scroll(hwnd: HWND, run: &mut WindowRun, lines: i32) {
         }
     });
     invalidate(hwnd, DirtyRegion::body_only());
+}
+
+fn ensure_image_task(run: &mut WindowRun, path: &std::path::Path) {
+    if run.preview.as_ref().is_none_or(|state| {
+        matches!(
+            state.images.get(path),
+            Some(crate::image_preview::ImageState::Ready(_) | crate::image_preview::ImageState::Failed(_))
+        ) || state.image_tasks.contains_key(path)
+    }) {
+        return;
+    }
+    let raw_hwnd = run.hwnd.0 as isize;
+    let (generation, sender) = {
+        let state = run.preview.as_mut().unwrap();
+        state.image_generation = state.image_generation.wrapping_add(1);
+        state
+            .images
+            .insert(path.to_path_buf(), crate::image_preview::ImageState::Loading);
+        (state.image_generation, state.image_tx.clone())
+    };
+    let task = crate::image_preview::spawn(
+        path.to_path_buf(),
+        generation,
+        sender,
+        move || {
+            // SAFETY: 只向本进程仍存在的窗口排队；窗口销毁后 PostMessage 失败无害。
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    Some(HWND(raw_hwnd as *mut std::ffi::c_void)),
+                    WM_PDC_IMAGE_READY,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        },
+    );
+    if let Some(state) = run.preview.as_mut() {
+        match task {
+            Ok(task) => {
+                state.image_tasks.insert(path.to_path_buf(), task);
+            }
+            Err(error) => {
+                state.images.insert(
+                    path.to_path_buf(),
+                    crate::image_preview::ImageState::Failed(error),
+                );
+            }
+        }
+    }
+}
+
+fn prepare_image_rows(
+    run: &mut WindowRun,
+    rows: &mut [view::PreviewRow],
+    layout: &crate::preview::Layout,
+    scale: f32,
+) {
+    let Some(source) = run.preview.as_ref().map(|state| state.path.clone()) else {
+        return;
+    };
+    let base = view::scaled_line_height(scale).max(1);
+    let mut visible = std::collections::HashSet::new();
+    for row in rows {
+        let Some(slot) = row.image.as_mut() else {
+            continue;
+        };
+        match crate::markdown_link::resolve(&source, &slot.path.to_string_lossy()) {
+            Ok(crate::markdown_link::Destination::File { path, .. }) => {
+                slot.path = path;
+                visible.insert(slot.path.clone());
+                ensure_image_task(run, &slot.path);
+                slot.state = run
+                    .preview
+                    .as_ref()
+                    .and_then(|state| state.images.get(&slot.path))
+                    .cloned()
+                    .unwrap_or(crate::image_preview::ImageState::Loading);
+            }
+            Ok(crate::markdown_link::Destination::Current { .. }) => {
+                slot.state = crate::image_preview::ImageState::Failed(
+                    "图片目标必须是一个本地文件".into(),
+                );
+            }
+            Err(error) => {
+                slot.state = crate::image_preview::ImageState::Failed(error);
+            }
+        }
+        match &slot.state {
+            crate::image_preview::ImageState::Ready(image) => {
+                let width = layout
+                    .content
+                    .map(|content| content.width())
+                    .unwrap_or(0)
+                    .saturating_sub(row.indent + view::scaled_preview_text_pad(scale));
+                let (_, height) = crate::image_preview::fit_size(
+                    image.width,
+                    image.height,
+                    width,
+                    view::scale_px(480, scale),
+                );
+                row.height = row.height.saturating_add(height);
+            }
+            _ => row.height = row.height.saturating_add(base),
+        }
+    }
+    let stale = run.preview.as_ref().map(|state| {
+        state
+            .image_tasks
+            .keys()
+            .filter(|path| !visible.contains(*path))
+            .cloned()
+            .collect::<Vec<_>>()
+    });
+    if let Some(state) = run.preview.as_mut() {
+        state.visible_images = visible;
+        for path in stale.unwrap_or_default() {
+            if let Some(task) = state.image_tasks.remove(&path) {
+                task.cancel();
+            }
+        }
+    }
+}
+
+fn evict_image_cache(state: &mut PreviewState) {
+    while state.image_bytes > crate::image_preview::MAX_CACHE_BYTES {
+        let candidate = state
+            .images
+            .iter()
+            .filter(|(path, image)| {
+                !state.visible_images.contains(*path)
+                    && matches!(image, crate::image_preview::ImageState::Ready(_))
+            })
+            .map(|(path, _)| path.clone())
+            .min();
+        let Some(path) = candidate else {
+            break;
+        };
+        if let Some(crate::image_preview::ImageState::Ready(image)) = state.images.remove(&path) {
+            state.image_bytes = state.image_bytes.saturating_sub(image.memory_bytes());
+        }
+    }
+}
+
+pub fn poll_images(hwnd: HWND, run: &mut WindowRun) -> bool {
+    if run.preview.is_none() {
+        return false;
+    }
+    let mut changed = false;
+    loop {
+        let message = run
+            .preview
+            .as_ref()
+            .and_then(|state| state.image_rx.try_recv().ok());
+        let Some(message) = message else {
+            break;
+        };
+        let Some(state) = run.preview.as_mut() else {
+            return changed;
+        };
+        if state
+            .image_tasks
+            .get(&message.path)
+            .is_none_or(|task| task.generation != message.generation)
+        {
+            continue;
+        }
+        state.image_tasks.remove(&message.path);
+        match message.result {
+            Ok(image) => {
+                let bytes = image.memory_bytes();
+                state.image_bytes = state.image_bytes.saturating_add(bytes);
+                state.images.insert(
+                    message.path.clone(),
+                    crate::image_preview::ImageState::Ready(std::sync::Arc::new(image)),
+                );
+                evict_image_cache(state);
+                if state.image_bytes > crate::image_preview::MAX_CACHE_BYTES {
+                    if let Some(crate::image_preview::ImageState::Ready(image)) =
+                        state.images.remove(&message.path)
+                    {
+                        state.image_bytes = state
+                            .image_bytes
+                            .saturating_sub(image.memory_bytes());
+                    }
+                    state.images.insert(
+                        message.path,
+                        crate::image_preview::ImageState::Failed(
+                            "图片超过 64 MiB 缓存预算".into(),
+                        ),
+                    );
+                }
+            }
+            Err(error) => {
+                state.images.insert(
+                    message.path,
+                    crate::image_preview::ImageState::Failed(error),
+                );
+            }
+        }
+        changed = true;
+    }
+    if changed {
+        refresh_preview(run);
+        invalidate(hwnd, DirtyRegion::body_only());
+    }
+    changed
 }
 
 fn preview_status(hwnd: HWND, run: &mut WindowRun, text: String) {
@@ -6580,6 +6802,7 @@ pub fn note_quick_ready(hwnd: HWND, run: &mut WindowRun) {
 /// `PostMessageW` 它 —— 用 `pub` 是为了让「这条消息是本模块的契约」在类型上
 /// 可见，而不是靠一条 `0x8001` 的字面量。
 pub const WM_PDC_QUICK_READY: u32 = 0x8000 + 1;
+pub const WM_PDC_IMAGE_READY: u32 = 0x8000 + 2;
 
 /// 窗口过程置、主线程取：「清单建好了」这件事发生了。
 ///
@@ -6589,6 +6812,7 @@ pub const WM_PDC_QUICK_READY: u32 = 0x8000 + 1;
 /// 要调 `rank`。所以协议是两段的：窗口过程只置标志（一行原子写），主线程在
 /// 消息间隙里看它、做实事。与 `note_index_timer` 完全同一个形状。
 static QUICK_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static IMAGE_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// 取走「清单建好了」这个事件（`true` 表示发生过，且已被清掉）。
 ///
@@ -6597,6 +6821,10 @@ static QUICK_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 /// 本身就是原子的。
 pub fn take_quick_ready() -> bool {
     QUICK_READY.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn take_image_ready() -> bool {
+    IMAGE_READY.swap(false, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// `PDC_DEBUG_QUICK=1` 是否启用（结果缓存一次）。
@@ -10060,6 +10288,10 @@ unsafe extern "system" fn wnd_proc(
         // `WindowRun`（候选是「清单里的第几条」，而清单在那里）。
         crate::app::WM_PDC_QUICK_READY => {
             QUICK_READY.store(true, std::sync::atomic::Ordering::Relaxed);
+            LRESULT(0)
+        }
+        crate::app::WM_PDC_IMAGE_READY => {
+            IMAGE_READY.store(true, std::sync::atomic::Ordering::Relaxed);
             LRESULT(0)
         }
         // ── R5：三个滚动入口，全部只投邮箱 ────────────────────────────────
@@ -23033,6 +23265,106 @@ mod tests {
         run_op(hwnd_null(), &mut run, ScrollOp::PreviewActivateLink);
         assert_eq!(run.documents.active().unwrap().path(), target.path());
         assert_eq!(run.navigation_focus, NavigationFocus::Document);
+        drop(gate);
+    }
+
+    #[test]
+    fn visible_images_cancel_restart_and_cache_without_stale_results() {
+        let gate = with_cell_test();
+        let source = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "image-source",
+            ".md",
+            b"# Images\n",
+        );
+        let path = source.path().parent().unwrap().join("图片 文件.png");
+        let mut rgba = image::RgbaImage::new(1, 1);
+        rgba.put_pixel(0, 0, image::Rgba([255, 0, 0, 255]));
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(rgba)
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        std::fs::write(&path, bytes.into_inner()).unwrap();
+        let mut run = run_with_preview(&source);
+        let layout = crate::preview::Layout {
+            content: Some(crate::preview::Rect {
+                left: 0,
+                top: 0,
+                right: 400,
+                bottom: 400,
+            }),
+            ..crate::preview::Layout::default()
+        };
+        let make_rows = || {
+            vec![view::PreviewRow {
+                height: 20,
+                image: Some(crate::image_preview::ImageSlot {
+                    path: std::path::PathBuf::from("图片 文件.png"),
+                    state: crate::image_preview::ImageState::Loading,
+                }),
+                ..view::PreviewRow::default()
+            }]
+        };
+        prepare_image_rows(&mut run, &mut make_rows(), &layout, 1.0);
+        assert_eq!(run.preview.as_ref().unwrap().image_tasks.len(), 1);
+        prepare_image_rows(&mut run, &mut [], &layout, 1.0);
+        assert!(run.preview.as_ref().unwrap().image_tasks.is_empty());
+        assert!(!matches!(
+            run.preview.as_ref().unwrap().images.get(&path),
+            Some(crate::image_preview::ImageState::Ready(_))
+        ));
+        prepare_image_rows(&mut run, &mut make_rows(), &layout, 1.0);
+        for _ in 0..2000 {
+            poll_images(hwnd_null(), &mut run);
+            if run.preview.as_ref().unwrap().image_tasks.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(matches!(
+            run.preview.as_ref().unwrap().images.get(&path),
+            Some(crate::image_preview::ImageState::Ready(_))
+        ));
+        prepare_image_rows(&mut run, &mut make_rows(), &layout, 1.0);
+        assert!(run.preview.as_ref().unwrap().image_tasks.is_empty());
+        close_preview(hwnd_null(), &mut run);
+        assert!(run.preview.is_none());
+        drop(run);
+        let _ = std::fs::remove_file(path);
+        drop(gate);
+    }
+
+    #[test]
+    fn image_cache_evicts_invisible_entries_first() {
+        let gate = with_cell_test();
+        let source = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "image-cache",
+            ".md",
+            b"# Images\n",
+        );
+        let mut state = PreviewState::new(source.path().to_path_buf());
+        let image = std::sync::Arc::new(crate::image_preview::DecodedImage {
+            width: 1,
+            height: 1,
+            rgba: vec![0; 4],
+        });
+        let visible = source.path().join("visible.png");
+        let invisible = source.path().join("invisible.png");
+        state.visible_images.insert(visible.clone());
+        state.images.insert(
+            visible.clone(),
+            crate::image_preview::ImageState::Ready(image.clone()),
+        );
+        state.images.insert(
+            invisible.clone(),
+            crate::image_preview::ImageState::Ready(image),
+        );
+        state.image_bytes = crate::image_preview::MAX_CACHE_BYTES + 1;
+        evict_image_cache(&mut state);
+        assert!(state.images.contains_key(&visible));
+        assert!(!state.images.contains_key(&invisible));
+        assert!(state.image_bytes <= crate::image_preview::MAX_CACHE_BYTES);
         drop(gate);
     }
 

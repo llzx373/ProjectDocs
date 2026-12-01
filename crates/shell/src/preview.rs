@@ -55,7 +55,7 @@
 //! | 行内强调 `**粗**` / `*斜*` / `***粗斜***` | **做** | `Style::Bold/Italic/BoldItalic`（复用 0.3）+ **真字体**（见下）|
 //! | 行内代码 `` `x` `` | **做** | 等宽 + `Style::Markup` 色 |
 //! | 链接 `[文字](地址)` | 画链接文字，保留地址用于导航 | 鼠标与 Tab/Enter 共用目标；不访问网络 |
-//! | 图片 `![alt](src)` | **只画 alt** | 同「不嵌 WebView」的理由：加载图片是新的一条 IO + 解码路径 |
+//! | 图片 `![alt](src)` | 保留 alt，显示本地 PNG/JPEG | 有界后台解码；其它格式与失败显示可见降级 |
 //! | HTML 块 / 脚注 / Setext 标题 / 引用里的列表 | **不做** | PLAN §9 待拍板项；Setext 与大纲的取舍一致（`---` 是分隔线）|
 //! | 表格的列宽自适应 | **不做** | 首批用「等分 + 最小宽度」；真实表格的列宽要靠 GDI 度量，那是第二步 |
 //!
@@ -521,6 +521,8 @@ pub struct Inline {
     pub style: InlineStyle,
     /// 本地或外部链接的原始目标；图片替代文字与正文为 `None`。
     pub target: Option<String>,
+    /// 图片地址；链接与图片在类型上分开，点击图片不会走文档导航。
+    pub image: Option<String>,
 }
 
 /// 行内样式（比 `highlight::Style` 窄 —— 预览只会产出这几种）。
@@ -745,15 +747,21 @@ pub fn render_inline(text: &str) -> (String, Inlines) {
             continue;
         }
         if b == b'!' && bytes.get(i + 1) == Some(&b'[') {
-            // 图片：`![alt](src)` → 只画 alt（见模块文档「不画什么」）。
-            if let Some((inner, _, next)) = link_text(text, i + 1) {
+            // 图片：保留 alt，并把地址交给有界后台图片任务。
+            if let Some((inner, target, next)) = link_text(text, i + 1) {
                 flush!(@keep);
                 let (sub_text, sub) = render_inline(inner);
                 let base = out.len();
                 out.push_str(&sub_text);
                 cur_start = out.len();
                 for s in sub.spans {
-                    push_span(&mut spans, base + s.start, base + s.end, s.style);
+                    push_image_span(
+                        &mut spans,
+                        base + s.start,
+                        base + s.end,
+                        s.style,
+                        target.map(str::to_string),
+                    );
                 }
                 i = next;
                 continue;
@@ -929,6 +937,7 @@ fn push_span(out: &mut Vec<Inline>, from: usize, to: usize, style: InlineStyle) 
         end: to,
         style,
         target: None,
+        image: None,
     });
 }
 
@@ -947,6 +956,26 @@ fn push_link_span(
         end: to,
         style,
         target,
+        image: None,
+    });
+}
+
+fn push_image_span(
+    out: &mut Vec<Inline>,
+    from: usize,
+    to: usize,
+    style: InlineStyle,
+    image: Option<String>,
+) {
+    if to <= from {
+        return;
+    }
+    out.push(Inline {
+        start: from,
+        end: to,
+        style,
+        target: None,
+        image,
     });
 }
 
