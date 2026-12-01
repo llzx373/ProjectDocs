@@ -331,6 +331,10 @@ impl Row {
 }
 
 /// 从行首偏移 + 一窗字节构造 [`Row`]（只取这一窗里的**第一行**）。
+pub fn row_from_bytes(start: u64, bytes: &[u8], doc_len: u64) -> Row {
+    row_from(start, bytes, doc_len)
+}
+
 fn row_from(start: u64, bytes: &[u8], doc_len: u64) -> Row {
     let mut end = bytes.len();
     let mut eol_len = 0u32;

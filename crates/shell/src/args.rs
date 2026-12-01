@@ -51,8 +51,7 @@ pub enum Action {
         line: Option<u64>,
         /// 起始列（1 基）。
         ///
-        /// 本阶段解析并**确认可解析**，但只读阶段没有光标，所以列不参与定位
-        /// （见 [`crate::app`] 与 `--help` 的说明）。
+        /// C05 起由 `locate_active` 按显示列定位真实光标，并报告实际落点。
         col: Option<u64>,
     },
     /// 没有任何文件参数（双击运行的用户）：只报用法，退出 0。
@@ -1276,6 +1275,16 @@ pub fn start_line(p: &ParsedArgs) -> Option<u64> {
     }
 }
 
+pub fn start_column(p: &ParsedArgs) -> Option<u64> {
+    if p.goto_line.is_some() {
+        return None;
+    }
+    match &p.action {
+        Action::Open { col, .. } => *col,
+        _ => None,
+    }
+}
+
 /// 打开路径的诊断输出目的地。
 ///
 /// R8：`--json` 打开时报告改走 stdout（一行 JSON），否则仍走 stderr（人读）。
@@ -1802,9 +1811,13 @@ mod tests {
         // 显式开关赢过路径尾巴（`--goto-line` 是截图验收用的强指定）。
         let got = p(&["--goto-line", "500", "a.txt:12:3"]).unwrap();
         assert_eq!(start_line(&got), Some(500));
+        assert_eq!(start_column(&got), None, "显式 --goto-line 不沿用路径列");
         let got = p(&["a.txt:12:3"]).unwrap();
         assert_eq!(start_line(&got), Some(12));
-        assert_eq!(start_line(&p(&["a.txt"]).unwrap()), None);
+        assert_eq!(start_column(&got), Some(3));
+        let plain = p(&["a.txt"]).unwrap();
+        assert_eq!(start_line(&plain), None);
+        assert_eq!(start_column(&plain), None);
     }
 
     #[test]

@@ -18305,6 +18305,98 @@ pub fn apply_scroll(hwnd: HWND, run: &mut WindowRun, request: crate::scroll::Scr
     let _ = (page_rows, columns);
 }
 
+fn visual_position(line: u64, wanted_col: u32) -> Option<projectdocs_text::RenderedRow> {
+    with_cell(|c| {
+        let state = c.state.as_ref()?;
+        let mut rows = state
+            .viewport
+            .rows
+            .iter()
+            .filter(|row| row.line_no == line);
+        let mut selected = rows.next()?.clone();
+        for row in rows {
+            if wanted_col < row.start_col {
+                break;
+            }
+            selected = row.clone();
+            if wanted_col < row.start_col.saturating_add(row.line.columns) {
+                break;
+            }
+        }
+        Some(selected)
+    })
+}
+
+/// 将当前文档定位到 1 基行列，并返回实际落点。
+///
+/// 行首来自已经排入视口的 `RenderedRow.offset`，不会额外调用可能扫描全文的
+/// `Document::offset_of_line`。列使用与光标/鼠标相同的 CJK、Tab 和软换行规则。
+pub fn locate_active(
+    hwnd: HWND,
+    run: &mut WindowRun,
+    line: u64,
+    column: Option<u64>,
+) -> Option<(u64, u64)> {
+    let mut line = line.max(1);
+    if let Some(total) = run.documents.active().and_then(|b| match &b.opened.index {
+        IndexState::Ready(index) => index.total_lines(),
+        _ => None,
+    }) {
+        line = line.min(total.max(1));
+    } else if let Some(total) = run.documents.active_mut().and_then(|buffer| {
+        let doc = buffer.opened.doc.as_mut()?;
+        if doc.len() > 1024 * 1024 {
+            return None;
+        }
+        let (total, exact) = doc.total_lines();
+        exact.then_some(total)
+    }) {
+        line = line.min(total.max(1));
+    }
+    apply_scroll(
+        hwnd,
+        run,
+        crate::scroll::ScrollRequest::ToLine(line.saturating_sub(1)),
+    );
+    let wanted_col = column.unwrap_or(1).saturating_sub(1).min(u64::from(u32::MAX)) as u32;
+    let mut visual = visual_position(line - 1, wanted_col);
+    if visual.is_none() {
+        apply_scroll(hwnd, run, crate::scroll::ScrollRequest::ToEnd);
+        line = with_cell(|c| {
+            c.state
+                .as_ref()
+                .and_then(|s| s.viewport.rows.last().map(|row| row.line_no + 1))
+        })?;
+        visual = visual_position(line - 1, wanted_col);
+    }
+    let visual = visual?;
+
+    let buffer = run.documents.active_mut()?;
+    let doc = buffer.opened.doc.as_mut()?;
+    let start = visual.offset.saturating_sub(u64::from(visual.seg.start));
+    let want = doc
+        .len()
+        .saturating_sub(start)
+        .min(u64::from(crate::caret::ROW_READ)) as u32;
+    let bytes = doc.read_range(start, want).ok()?;
+    let row = crate::caret::row_from_bytes(start, &bytes, doc.len());
+    let segment_col = wanted_col.saturating_sub(visual.start_col);
+    let relative = row.rel_at_column_in(visual.seg.start, visual.seg.end, segment_col);
+    let actual_col = visual
+        .start_col
+        .saturating_add(row.column_in(visual.seg.start, relative));
+    let offset = start.saturating_add(u64::from(relative)).min(doc.len());
+    drop(row);
+    if let Some(editing) = buffer.editing.as_mut() {
+        editing
+            .editor
+            .set_carets(crate::caret::Caret::at(offset), Vec::new());
+    }
+    doc.break_undo_batch();
+    refollow(hwnd, run, 0);
+    Some((visual.line_no + 1, u64::from(actual_col) + 1))
+}
+
 /// **阶段六批次 1（FR-8.1）**：`WM_NCCALCSIZE` —— 决定客户区覆盖多大。
 ///
 /// # 配方（阶段六批次 0 探针实测，三条缺一不可）
@@ -26826,6 +26918,39 @@ mod tests {
         assert!(run.results.is_none());
         assert!(run.quick.is_none());
         assert_eq!(run.documents.active().unwrap().path(), original_document);
+        drop(gate);
+    }
+    #[test]
+    fn locate_active_moves_the_real_caret_by_display_column() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "locate-line-column",
+            ".txt",
+            "abc\n\t中x\nlast\n".as_bytes(),
+        );
+        let mut run = run_with_one_document(&file);
+        assert_eq!(locate_active(hwnd_null(), &mut run, 2, Some(5)), Some((2, 5)));
+        assert_eq!(run.documents.active().unwrap().editing.as_ref().unwrap().editor.offset(), 5);
+        assert_eq!(locate_active(hwnd_null(), &mut run, 2, Some(7)), Some((2, 7)));
+        assert_eq!(run.documents.active().unwrap().editing.as_ref().unwrap().editor.offset(), 8);
+        assert_eq!(locate_active(hwnd_null(), &mut run, 1, Some(2)), Some((1, 2)));
+        assert_eq!(run.documents.active().unwrap().editing.as_ref().unwrap().editor.offset(), 1);
+
+        run.documents
+            .active_mut()
+            .unwrap()
+            .opened
+            .view
+            .set_wrap(Some(4));
+        set_content(&run.documents.active().unwrap().opened, 0);
+        assert_eq!(locate_active(hwnd_null(), &mut run, 2, Some(5)), Some((2, 5)));
+        assert_eq!(run.documents.active().unwrap().editing.as_ref().unwrap().editor.offset(), 5);
+
+        assert_eq!(locate_active(hwnd_null(), &mut run, 99, None), Some((3, 1)));
+        let last = run.documents.active().unwrap().len();
+        assert_eq!(run.documents.active().unwrap().editing.as_ref().unwrap().editor.offset(), 10);
+        assert_eq!(last, 15);
         drop(gate);
     }
 }

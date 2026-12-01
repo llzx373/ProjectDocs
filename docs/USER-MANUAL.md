@@ -118,7 +118,7 @@ editor.exe F:\work\myapp README.md src\main.rs
 # 打开一个文件
 editor.exe F:\work\myapp\README.md
 
-# 打开并跳到第 12 行（1 基；列号被解析并记录）
+# 打开并定位到第 12 行（1 基）；还可追加显示列，例如 :12:3
 editor.exe F:\work\myapp\src\main.rs:12
 
 # 一次打开多个文件：每个文件一个标签，最后一个是活动标签
@@ -958,7 +958,7 @@ editor.exe --import-settings F:\backup\pdc-settings.txt
 
 | 选项 | 说明 |
 |---|---|
-| `editor <文件>[:行[:列]]` | 当前只滚动到目标行；真实光标行列定位将在 C05 交付 |
+| `editor <文件>[:行[:列]]` | 同时定位视口与真实光标；列按显示列处理 CJK/Tab/软换行 |
 | `editor a.txt b.txt` | 多文件：每个一个标签，最后一个是活动标签 |
 | `-h`, `--help` | 帮助，退出 0 |
 | `-V`, `--version` | 版本与平台，退出 0 |

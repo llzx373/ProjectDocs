@@ -110,6 +110,8 @@ pub struct RunMetrics {
     pub index_us: u64,
     /// 定位结果（`--goto-line` / `文件:行:列` 真的跳到了哪一行，1 基）。
     pub located_line: Option<u64>,
+    /// 实际定位到的显示列（1 基；未定位时为 None）。
+    pub located_column: Option<u64>,
     /// 失败原因（`None` = 成功）。
     pub error: Option<String>,
 }
@@ -200,6 +202,14 @@ pub fn json_line(m: &RunMetrics) -> String {
             let _ = s.write_str(",\"located_line\":0");
         }
     }
+    match m.located_column {
+        Some(n) => {
+            let _ = write!(s, ",\"located_column\":{n}");
+        }
+        None => {
+            let _ = s.write_str(",\"located_column\":0");
+        }
+    }
     s.push('}');
     s
 }
@@ -234,7 +244,16 @@ pub fn human_open(m: &RunMetrics) -> String {
         },
     );
     if let Some(n) = m.located_line {
-        let _ = writeln!(s, "  → 定位到第 {} 行", crate::index_worker::grouped(n));
+        if let Some(col) = m.located_column {
+            let _ = writeln!(
+                s,
+                "  → 定位到第 {} 行，第 {} 列",
+                crate::index_worker::grouped(n),
+                crate::index_worker::grouped(col)
+            );
+        } else {
+            let _ = writeln!(s, "  → 定位到第 {} 行", crate::index_worker::grouped(n));
+        }
     }
     s
 }
@@ -340,6 +359,7 @@ mod tests {
             index: "ready",
             index_us: 1000,
             located_line: Some(12),
+            located_column: Some(3),
             error: None,
         }
     }
@@ -366,6 +386,7 @@ mod tests {
             "\"t3_us\":57000",
             "\"t3_measured\":true",
             "\"located_line\":12",
+            "\"located_column\":3",
         ] {
             assert!(j.contains(needle), "缺少 {needle}：{j}");
         }

@@ -546,6 +546,17 @@ fn position_of_line(
 
     let pos = match ctx.index.as_deref_mut() {
         Some(idx) => idx.locate_line_cached(line, ctx.doc, estimate),
+        // C05：小文件可以花至多 1 MiB 的真实读取换精确定位；大文件仍不得
+        // 为了一次跳转回退到全文数行。
+        None if ctx.file_len <= 1024 * 1024 => {
+            ctx.doc.offset_of_line(line).map(|byte_offset| {
+                projectdocs_core::LinePosition {
+                    byte_offset,
+                    line,
+                    exact: true,
+                }
+            })
+        }
         None => None,
     };
     pos.or_else(|| {

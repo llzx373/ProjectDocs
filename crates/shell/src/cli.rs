@@ -96,8 +96,7 @@ ProjectDocs editor {VERSION} — 启动极快、打开时间与文件大小无�
 文件定位（SPEC §9.2 / FR-7.1）：
   editor a.txt            打开 a.txt，从第 1 行开始看
   editor a.txt:12         打开并跳到第 12 行
-  editor a.txt:12:3       打开并跳到第 12 行（第 3 列被解析并记录；
-                          只读阶段没有光标，所以列不参与定位）
+  editor a.txt:12:3       打开并把真实光标定位到第 12 行、第 3 个显示列
   editor C:\\tmp\\a.txt:12   Windows 盘符里的冒号不会被误当成行号分隔符
   （1 基行号。无索引时行号是估算值，状态栏会显示 ≈。）
 
@@ -192,7 +191,8 @@ ProjectDocs editor {VERSION} — 启动极快、打开时间与文件大小无�
      \"scanned_lines\":N,\"tier\":\"structural\",\"encoding\":\"UTF-8\",\"eol\":\"LF\",
      \"language\":\"纯文本\",\"has_long_line\":false,\"window\":true,\"layer\":\"eager\",
      \"window_shown_us\":N,\"first_paint_us\":N,\"t1_us\":N,\"committed\":true,
-     \"painted\":true,\"index\":\"ready\",\"index_us\":N,\"located_line\":N}}
+     \"painted\":true,\"index\":\"ready\",\"index_us\":N,\"located_line\":N,
+     \"located_column\":N}}
     （不带窗口的短路径没有 window/t1_us 等字段，而有 \"window\":false。）
 
 退出码：

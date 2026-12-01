@@ -3470,17 +3470,19 @@ fn run_with_title(
                     projectdocs_platform::repaint_now(run.hwnd);
                 }
                 if let Some(line) = start_line {
-                    app::apply_scroll(
+                    if let Some((actual_line, actual_column)) = app::locate_active(
                         run.hwnd,
                         &mut run,
-                        scroll::ScrollRequest::ToLine(line.saturating_sub(1)),
-                    );
-                    // 同步走一遍 `WM_PAINT`：截图脚本/外部工具等的是「窗口已画出目标行」，
-                    // 而不是「消息队列里排着一个 WM_PAINT」。
+                        line,
+                        args::start_column(parsed),
+                    ) {
+                        metrics.located_line = Some(actual_line);
+                        metrics.located_column = Some(actual_column);
+                    } else {
+                        metrics.located_line =
+                            Some(app::viewport_top_line(&run).saturating_add(1));
+                    }
                     projectdocs_platform::repaint_now(run.hwnd);
-                    // 报「真的落到了哪一行」（1 基）。索引不可用时它是估算值，
-                    // 但那也正是用户看到的那一行 —— 报视口的事实，不报请求值。
-                    metrics.located_line = Some(app::viewport_top_line(&run).saturating_add(1));
                 }
             }
 
