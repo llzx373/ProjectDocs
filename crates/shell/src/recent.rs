@@ -250,6 +250,7 @@ pub(crate) fn reads_lock() -> std::sync::MutexGuard<'static, ()> {
 /// 「双击启动、没有文件」时返回 `cwd` 看似武断，但它比「没有工作区」好：
 /// 后者会让「最近文件」在用户保存一个新文件之前完全不可用（一个**看起来**
 /// 坏掉的功能）。而 `cwd` 在那种情形下正是用户下次会打开的地方。
+#[cfg(test)]
 pub fn workspace_of(file: Option<&Path>, tree_root: Option<&Path>, cwd: &Path) -> PathBuf {
     if let Some(root) = tree_root.filter(|p| !p.as_os_str().is_empty()) {
         return root.to_path_buf();

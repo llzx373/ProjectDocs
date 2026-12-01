@@ -3263,7 +3263,12 @@ fn run_with_title(
     // 不影响任何测量 —— 两种模式下 trace 打点的位置完全相同。
     let json = parsed.report_stream() == args::ReportStream::StdoutJson;
 
-    let title = format!("ProjectDocs — {title_path}");
+    let title = if std::path::Path::new(path).is_dir() {
+        let workspace = crate::workspace::Workspace::new(std::path::Path::new(path));
+        format!("ProjectDocs — {}", workspace.root().display())
+    } else {
+        format!("ProjectDocs — {title_path}")
+    };
     let layer = app::Layer::from_env();
 
     // `editor a.txt b.txt`：**批次 1.2 起真的多开**（标签栏是这个入口最自然的
@@ -3291,6 +3296,14 @@ fn run_with_title(
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
     let extras = args::extra_files(parsed, &all);
+    let directory_count = std::iter::once(path)
+        .chain(extras.iter().map(String::as_str))
+        .filter(|path| std::path::Path::new(path).is_dir())
+        .count();
+    if directory_count > 1 {
+        eprintln!("editor {VERSION}：一次只能打开一个工作区目录；文件可以有多个");
+        return ExitCode::from(cli::EXIT_USAGE);
+    }
 
     // **阶段六批次 1（FR-8.10）**：chrome 模式的三条来源，按优先级取第一个。
     //
@@ -3332,6 +3345,15 @@ fn run_with_title(
             metrics.timeline = Some(timeline_before_t3(trace, &run));
             metrics.index = index_state_name(&run);
             metrics.error = active_error(&run);
+            if std::path::Path::new(path).is_dir() {
+                if let Err(error) = app::open_workspace(
+                    run.hwnd,
+                    &mut run,
+                    std::path::Path::new(path),
+                ) {
+                    metrics.error = Some(error);
+                }
+            }
 
             // **崩溃报告的第一时间发现**：上一次运行留下了未确认的
             // `latest-crash.log` → 状态栏提醒 + stderr 打出完整路径。
@@ -3353,6 +3375,16 @@ fn run_with_title(
             let mut failed_extra: Vec<String> = Vec::new();
             if !parsed.quit_after_first_frame && !parsed.quit_after_first_message {
                 for extra in &extras {
+                    if std::path::Path::new(extra).is_dir() {
+                        if let Err(error) = app::open_workspace(
+                            run.hwnd,
+                            &mut run,
+                            std::path::Path::new(extra),
+                        ) {
+                            failed_extra.push(error);
+                        }
+                        continue;
+                    }
                     // 行的估算与档位/只读都沿用命令行给的那一套：用户说
                     // `--readonly editor a b`，b 当然也是只读的。
                     app::open_into_window(
@@ -3486,7 +3518,7 @@ fn run_with_title(
             // 走到这里时：窗口已显示、首帧已提交、`editing` 建好了。接下来就只剩
             // `GetMessageW` 等键盘（等待是空闲，不是启动成本）。所以这一行就是
             // 「可输入」的时刻 —— 判据见 `TRACE_INPUT_READY`。
-            if t3_ready(trace, run.painted, run.documents.active().is_some_and(|b| b.editing.is_some())) {
+            if t3_ready(trace, run.painted, app::input_ready(&run)) {
                 trace.mark(TRACE_INPUT_READY);
                 backfill_t3(&mut metrics, trace);
                 // 测试注入点（生产构建里这个块整个被编掉，见 `T3_PROBE`）。

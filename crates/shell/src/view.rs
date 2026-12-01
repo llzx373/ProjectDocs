@@ -184,6 +184,8 @@ const PREVIEW_CHAR_W: i32 = 9;
 pub struct FrameStats {
     /// 画出来的正文行数。
     pub text_rows: usize,
+    /// 欢迎/错误消息实际提交给 GDI 的码元数。
+    pub message_units: usize,
     /// 状态栏文字在 GDI 里被接受的码元数（R2 的「中文不是豆腐块」断言，保留）。
     pub status_units: u32,
     /// 状态栏文字的像素宽度。
@@ -3535,7 +3537,8 @@ pub fn draw_frame(
             }
 
             if let Some(msg) = frame.message {
-                // 打开失败：正文区只画一行提示，不画行号、不画光标。
+                // 打开失败或工作区欢迎页：正文区只画一行提示，不画行号、不画光标。
+                stats.message_units = msg.len();
                 let _ = SetTextColor(hdc, COLORREF(ui.fg));
                 let _ = ExtTextOutW(
                     hdc,

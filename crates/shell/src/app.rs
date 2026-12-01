@@ -285,8 +285,10 @@ pub struct OpenResult {
     pub initial_rows: usize,
     /// **R6**：这个文件是什么（编码 / 换行 / 语言 / 二进制 / 只读 / 落盘）。
     ///
-    /// `None` 只在打开失败时出现 —— 失败时没有字节可判。
+    /// `None` 只在打开失败或工作区欢迎页出现 —— 两者都没有文件字节可判。
     pub conformance: Option<projectdocs_text::FileConformance>,
+    /// 无后备文件的欢迎说明；只有目录工作区使用。
+    pub notice: Option<String>,
 }
 
 impl OpenResult {
@@ -310,6 +312,37 @@ impl OpenResult {
             index: IndexState::Disabled,
             initial_rows: 1,
             conformance: None,
+            notice: None,
+        }
+    }
+
+    fn workspace(root: &std::path::Path, visible_rows: usize) -> Self {
+        let name = root
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| root.display().to_string());
+        Self {
+            report: open::OpenReport {
+                file_bytes: 0,
+                first_screen_bytes: 0,
+                piece_count: 0,
+                map_us: 0,
+                first_screen_us: 0,
+                total_us: 0,
+            },
+            tier: projectdocs_text::Tier::Plain,
+            file_name: name,
+            error: None,
+            view: TextView::new(),
+            layout_us: 0,
+            doc: None,
+            index: IndexState::Disabled,
+            initial_rows: visible_rows.max(1),
+            conformance: None,
+            notice: Some(format!(
+                "工作区：{} · 从左侧文件树或 Ctrl+P 选择要阅读的文件",
+                root.display()
+            )),
         }
     }
 }
@@ -426,6 +459,23 @@ pub fn open_file_indexed(
         index,
         initial_rows: visible_rows,
         conformance,
+        notice: None,
+    }
+}
+
+fn open_initial_target(
+    path: &str,
+    workspace: &crate::workspace::Workspace,
+    readonly: bool,
+    visible_rows: usize,
+    index_enabled: bool,
+    manual_tier: Option<projectdocs_text::Tier>,
+    trace: &mut StartupTrace,
+) -> OpenResult {
+    if std::path::Path::new(path).is_dir() {
+        OpenResult::workspace(workspace.root(), visible_rows)
+    } else {
+        open_file_indexed(path, readonly, visible_rows, index_enabled, manual_tier, trace)
     }
 }
 
@@ -6884,15 +6934,32 @@ pub fn run_window(
         view::scaled_line_height(scale),
     ) + 2;
 
+    let workspace = crate::workspace::Workspace::from_target(
+        std::path::Path::new(path),
+        &std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+    );
     let opened = match layer {
         Layer::Eager => {
             // SPEC §6.1 步骤 1–6：映射 + 片段树 + 首屏 64 KiB + R3 的行切分与布局，
             // 全部在窗口可见之前完成 —— 所以窗口出现时第一帧就已经有内容。
-            let mut r = open_file_indexed(path, readonly, rows, index_enabled, manual_tier, trace);
+            let mut r = open_initial_target(
+                path,
+                &workspace,
+                readonly,
+                rows,
+                index_enabled,
+                manual_tier,
+                trace,
+            );
             // **1.1d**：`Auto` 换行要等窗口度量出来才能定列宽 —— 在首帧之前补上。
             apply_wrap_preference(hwnd, &mut r);
             set_content(&r, t1_hint_ms());
-            note_toolbar_path(hwnd, path);
+            let toolbar_path = if std::path::Path::new(path).is_dir() {
+                workspace.root()
+            } else {
+                std::path::Path::new(path)
+            };
+            note_toolbar_path(hwnd, toolbar_path);
             // **P8**：首屏颜色。必须在**首帧之前**算好 —— 否则第一帧是灰的，
             // 而用户看到的第一个画面就是「没有高亮」（然后第二帧才变色，闪一下）。
             //
@@ -6928,13 +6995,26 @@ pub fn run_window(
             }
 
             // ── ④ 映射 + 建 Document（在可见之后）──────────────────────
-            let mut r = open_file_indexed(path, readonly, rows, index_enabled, manual_tier, trace);
+            let mut r = open_initial_target(
+                path,
+                &workspace,
+                readonly,
+                rows,
+                index_enabled,
+                manual_tier,
+                trace,
+            );
             // **1.1d**：首帧之前套上换行（同 Eager 分支）。
             apply_wrap_preference(hwnd, &mut r);
             // 首帧在下面才发生（repaint_now），所以这里换真实内容仍然公平：
             // 两种顺序的「首帧」画的都是真实内容。
             set_content(&r, t1_hint_ms());
-            note_toolbar_path(hwnd, path);
+            let toolbar_path = if std::path::Path::new(path).is_dir() {
+                workspace.root()
+            } else {
+                std::path::Path::new(path)
+            };
+            note_toolbar_path(hwnd, toolbar_path);
             highlight_first_screen(&mut r);
             r
         }
@@ -6974,7 +7054,10 @@ pub fn run_window(
             // 只判状态栏不足以证明正文渲染成功（R2 时正文只有一行自检文字）。
             c.first_stats
                 .as_ref()
-                .is_some_and(|s| s.status_units > 0 && (s.text_rows > 0 || !s.filled)),
+                .is_some_and(|s| {
+                    s.status_units > 0
+                        && (s.text_rows > 0 || s.message_units > 0 || !s.filled)
+                }),
         )
     });
 
@@ -7077,10 +7160,7 @@ pub fn run_window(
     let mut run = WindowRun {
         hwnd,
         documents: crate::documents::Documents::single(buffer),
-        workspace: crate::workspace::Workspace::from_file(
-            std::path::Path::new(path),
-            &std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
-        ),
+        workspace,
         layer,
         // **阶段六批次 1**：模式在进程生命周期里不变，这里存一份权威值。
         chrome,
@@ -7269,6 +7349,47 @@ fn open_file_dialog(hwnd: HWND, run: &mut WindowRun) {
     );
 }
 
+fn open_workspace_dialog(hwnd: HWND, run: &mut WindowRun) {
+    if run.asking_close || run.close_session.is_some() {
+        return;
+    }
+    let _pause = crate::crash::pause_watchdog();
+    let Some(root) = projectdocs_platform::open_folder_dialog(hwnd) else {
+        return;
+    };
+    if let Err(error) = open_workspace(hwnd, run, &root) {
+        set_save_status(Some(error));
+        invalidate(hwnd, DirtyRegion::status_only());
+    }
+}
+
+pub fn open_workspace(
+    hwnd: HWND,
+    run: &mut WindowRun,
+    root: &std::path::Path,
+) -> Result<(), String> {
+    if !root.is_dir() {
+        return Err(format!("工作区目录不存在或不可读：{}", root.display()));
+    }
+    if run.quick.is_some() {
+        close_quick_open(hwnd, run);
+    }
+    if run.results.is_some() {
+        close_results(hwnd, run);
+    }
+    run.workspace = crate::workspace::Workspace::new(root);
+    run.recent = None;
+    let mut tree = crate::filetree::Tree::new(run.workspace.root().to_path_buf());
+    tree.open(&crate::filetree::RealFs);
+    run.tree = Some(tree);
+    run.tree_scroll = 0;
+    run.sidebar_open = true;
+    refresh_tree(run);
+    set_save_status(Some(format!("已打开工作区：{}", run.workspace.root().display())));
+    invalidate(hwnd, DirtyRegion::whole());
+    Ok(())
+}
+
 pub fn open_into_window(
     hwnd: HWND,
     run: &mut WindowRun,
@@ -7357,11 +7478,17 @@ pub fn open_into_window(
     // **批次 2.4**：`target` 在 `push` 里被**移走**了（`Buffer::new` 收所有权），
     // 所以那条「最近文件」的记录在 `push` **之前**就取好 —— 它就是同一个值。
     let recorded = target.clone();
-    run.documents.push(crate::documents::Buffer::new(
-        opened,
-        editing,
-        target,
-    ));
+    let buffer = crate::documents::Buffer::new(opened, editing, target);
+    if run.documents.len() == 1
+        && run
+            .documents
+            .active()
+            .is_some_and(|b| b.opened.notice.is_some())
+    {
+        run.documents.replace_active(buffer);
+    } else {
+        run.documents.push(buffer);
+    }
     // **批次 2.4（FR-6.3）**：记一次「最近打开过这个文件」。
     //
     // # 为什么在这里、而不是在每个调用点
@@ -7508,7 +7635,11 @@ pub fn record_startup_recent(run: &mut WindowRun) {
         return;
     }
     run.startup_recent_recorded = true;
-    let path = run.documents.active().map(|b| b.path().to_path_buf());
+    let path = run
+        .documents
+        .active()
+        .filter(|b| b.doc().is_some())
+        .map(|b| b.path().to_path_buf());
     record_recent_file(run, path.as_deref());
 }
 
@@ -7565,6 +7696,12 @@ fn record_recent_in(run: &mut WindowRun, dir: &std::path::Path, path: &std::path
 /// 单独一个函数而不是让调用方直接读全局状态：`CELL` 是本模块的私有静态，
 /// `main` 只能通过这里问「现在停在那一行」。返回值就是用户**看到**的那一行 ——
 /// 索引不可用时它是估算值，但那正是屏幕上显示的东西。
+pub fn input_ready(run: &WindowRun) -> bool {
+    run.documents
+        .active()
+        .is_some_and(|b| b.editing.is_some() || b.opened.notice.is_some())
+}
+
 pub fn viewport_top_line(run: &WindowRun) -> u64 {
     let _ = run;
     with_cell(|c| {
@@ -8070,7 +8207,8 @@ fn set_content(r: &OpenResult, _t1_ms: u64) {
     let message = r
         .error
         .as_ref()
-        .map(|err| view::to_wide(&format!("打不开这个文件：{err}")));
+        .map(|err| view::to_wide(&format!("打不开这个文件：{err}")))
+        .or_else(|| r.notice.as_ref().map(|text| view::to_wide(text)));
     let mut vp_rows = r.view.rows().to_vec();
     // **空文档修复**：与 `rebuild_viewport` 同一条口径 —— 打开一个 0 字节文件时，
     // 视口也要有一条空行，否则首帧连行号与光标都没有落点（用户看到的正是
@@ -10365,6 +10503,8 @@ pub enum ScrollOp {
     RefreshTreeFromDisk,
     /// **D03**：弹系统「打开文件」对话框。
     OpenFile,
+    /// **C04**：选择并打开一个工作区目录。
+    OpenWorkspace,
     /// **E10**：拖放进来的一批路径。
     OpenPaths(Vec<std::path::PathBuf>),
     /// **D04**：新建临时无标题文档。
@@ -11934,7 +12074,7 @@ fn command_context(run: &WindowRun) -> crate::commands::CommandContext {
         regex: options.regex,
         case_sensitive: options.case_sensitive,
         whole_word: options.whole_word,
-        has_workspace: active.is_some_and(|b| b.path().parent().is_some()),
+        has_workspace: true,
         sidebar_open: run.sidebar_open,
         outline_open: run.outline.is_some(),
         preview_open: run.preview.is_some(),
@@ -12228,8 +12368,13 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
         // ── P5：保存 ───────────────────────────────────────────────────
         ScrollOp::RefreshTreeFromDisk => refresh_tree_from_disk(hwnd, run),
         ScrollOp::OpenFile => open_file_dialog(hwnd, run),
+        ScrollOp::OpenWorkspace => open_workspace_dialog(hwnd, run),
         ScrollOp::OpenPaths(paths) => {
             for path in paths {
+                if path.is_dir() {
+                    let _ = open_workspace(hwnd, run, &path);
+                    continue;
+                }
                 let _ = open_into_window(
                     hwnd,
                     run,
@@ -26616,6 +26761,71 @@ mod tests {
                 .root(),
             root
         );
+        drop(gate);
+    }
+    #[test]
+    fn a_workspace_home_has_no_backing_file_and_replaces_itself_on_open() {
+        let gate = with_cell_test();
+        let workspace = projectdocs_testutil::TempDir::new("shell/app", "workspace-home");
+        let file = workspace.write("README.md", b"# home\n");
+        let first = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "workspace-home-seed",
+            ".txt",
+            b"seed\n",
+        );
+        let mut run = run_with_one_document(&first);
+        run.workspace = crate::workspace::Workspace::new(workspace.path());
+        {
+            let buffer = run.documents.active_mut().unwrap();
+            buffer.opened = OpenResult::workspace(run.workspace.root(), 10);
+            buffer.editing = None;
+            buffer.path = run.workspace.root().to_path_buf();
+        }
+        assert!(input_ready(&run));
+        assert!(run.documents.active().unwrap().doc().is_none());
+        assert!(run.documents.active().unwrap().error().is_none());
+
+        let text = file.to_string_lossy().into_owned();
+        assert!(open_into_window(
+            hwnd_null(),
+            &mut run,
+            &text,
+            false,
+            false,
+            None,
+            false,
+        ));
+        assert_eq!(run.documents.len(), 1, "欢迎页不应留下一个伪文件标签");
+        assert!(run.documents.active().unwrap().doc().is_some());
+        assert!(run.documents.active().unwrap().opened.notice.is_none());
+        drop(gate);
+    }
+
+    #[test]
+    fn changing_workspace_replaces_the_tree_and_closes_old_root_tasks() {
+        let gate = with_cell_test();
+        let first = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "workspace-change-seed",
+            ".txt",
+            b"seed\n",
+        );
+        let old_root = projectdocs_testutil::TempDir::new("shell/app", "workspace-old");
+        let new_root = projectdocs_testutil::TempDir::new("shell/app", "workspace-new");
+        new_root.write("README.md", b"# new\n");
+        let mut run = run_with_one_document(&first);
+        run.workspace = crate::workspace::Workspace::new(old_root.path());
+        run.results = Some(ResultsState::new(old_root.path().to_path_buf(), "old"));
+        run.quick = Some(QuickState::new(old_root.path().to_path_buf()));
+        let original_document = run.documents.active().unwrap().path().to_path_buf();
+
+        open_workspace(hwnd_null(), &mut run, new_root.path()).unwrap();
+        assert_eq!(run.workspace.root(), new_root.path());
+        assert_eq!(run.tree.as_ref().unwrap().root(), new_root.path());
+        assert!(run.results.is_none());
+        assert!(run.quick.is_none());
+        assert_eq!(run.documents.active().unwrap().path(), original_document);
         drop(gate);
     }
 }

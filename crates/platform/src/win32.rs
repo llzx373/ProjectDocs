@@ -705,6 +705,33 @@ pub fn open_file_dialog(owner: HWND) -> Option<std::path::PathBuf> {
     }
 }
 
+/// C04：系统目录选择器。取消、COM 不可用或目标不可读都返回 `None`。
+pub fn open_folder_dialog(owner: HWND) -> Option<std::path::PathBuf> {
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+        CoTaskMemFree,
+    };
+    use windows::Win32::UI::Shell::{
+        FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH,
+    };
+
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let options = dialog.GetOptions().ok()?;
+        dialog
+            .SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)
+            .ok()?;
+        dialog.Show(Some(owner)).ok()?;
+        let item = dialog.GetResult().ok()?;
+        let raw = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let text = raw.to_string().ok();
+        CoTaskMemFree(Some(raw.0.cast()));
+        text.map(std::path::PathBuf::from)
+    }
+}
+
 pub fn set_window_text(hwnd: HWND, text: &str) -> Result<(), Win32Error> {
     use windows::core::HSTRING;
     use windows::Win32::UI::WindowsAndMessaging::SetWindowTextW;

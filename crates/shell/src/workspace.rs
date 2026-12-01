@@ -26,6 +26,14 @@ impl Workspace {
         Self::new(parent.unwrap_or(cwd))
     }
 
+    pub fn from_target(path: &Path, cwd: &Path) -> Self {
+        if path.is_dir() {
+            Self::new(path)
+        } else {
+            Self::from_file(path, cwd)
+        }
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -78,5 +86,12 @@ mod tests {
         let file = cwd.join("src").join("main.rs");
         let workspace = Workspace::from_file(&file, &cwd);
         assert_eq!(workspace.root(), cwd.join("src"));
+    }
+
+    #[test]
+    fn a_directory_target_uses_itself_not_its_parent() {
+        let dir = projectdocs_testutil::TempDir::new("shell/workspace", "directory-target");
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(Workspace::from_target(dir.path(), &cwd).root(), dir.path());
     }
 }
