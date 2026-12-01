@@ -9956,6 +9956,7 @@ fn reload_document_at(hwnd: HWND, run: &mut WindowRun, index: usize) -> bool {
     let path = buf.path().to_path_buf();
     let visible = buf.opened.initial_rows.max(1);
     let index_enabled = !matches!(buf.opened.index, IndexState::Disabled);
+    let tier = buf.tier;
     let readonly = buf.doc().is_some_and(|d| d.is_read_only())
         || buf.editing.as_ref().is_some_and(|editing| editing.editor.readonly);
     // **E03**：重载保留光标与选区（偏移不变时逐字节相同；变短则 clamp）。
@@ -9982,13 +9983,17 @@ fn reload_document_at(hwnd: HWND, run: &mut WindowRun, index: usize) -> bool {
     } else {
         (buf.view().top_line(), buf.view().top_segment())
     };
+    // 先停掉旧代际的后台读取并等它退出，再打开新代际。
+    if let Some(buffer) = run.documents.buffers_mut().get_mut(index) {
+        buffer.release();
+    }
     let mut trace = projectdocs_core::StartupTrace::new(std::time::Instant::now());
     let mut opened = open_file_indexed(
         &path.to_string_lossy(),
         readonly,
         visible,
         index_enabled,
-        Some(buf.tier),
+        Some(tier),
         &mut trace,
     );
     // 新缓冲的基线就是「重载之后」的文件事实 —— 否则下一次检查会立刻再报一次改动。
@@ -22617,6 +22622,36 @@ mod tests {
         let _ = std::fs::remove_file(clean_shadow);
         let _ = std::fs::remove_file(dirty_shadow);
         let _ = std::fs::remove_file(gone);
+        drop(gate);
+    }
+
+    #[test]
+    fn same_metadata_atomic_replacement_still_reloads_active_document() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app", "external-identity", ".txt", b"old\n",
+        );
+        let mut run = run_with_one_document(&file);
+        let before = run.documents.active().unwrap().watch.baseline();
+        let replacement = file.path().with_extension("new-c15");
+        std::fs::write(&replacement, b"new\n").unwrap();
+        let modified = std::time::UNIX_EPOCH
+            + std::time::Duration::from_nanos(before.mtime_nanos.unwrap().try_into().unwrap());
+        std::fs::File::options()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        let shadow = file.path().with_extension("old-c15");
+        std::fs::rename(file.path(), &shadow).unwrap();
+        std::fs::rename(&replacement, file.path()).unwrap();
+        run.documents.active_mut().unwrap().watch.force_poll();
+        poll_reload(hwnd_null(), &mut run);
+        assert!(with_cell(|cell| cell.state.as_ref().unwrap().viewport.rows.iter().any(|row| {
+            String::from_utf16_lossy(&row.line.units) == "new"
+        })));
+        let _ = std::fs::remove_file(shadow);
         drop(gate);
     }
 

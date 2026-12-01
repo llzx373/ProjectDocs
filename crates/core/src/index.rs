@@ -1481,6 +1481,7 @@ impl IndexBuild {
         let mtime = map.mtime_nanos();
         self.reset_progress(file_len);
         if file_len == 0 {
+            map.verify_unchanged()?;
             return Ok(empty_index(0, mtime));
         }
         let outcomes = self.scan_all(map, file_len, pool);
@@ -1504,19 +1505,21 @@ impl IndexBuild {
         pool: Option<&rayon::ThreadPool>,
     ) -> Result<LineIndex, CoreError> {
         let file_len = reader.len();
-        // 后台路径拿不到 `Document`，因此也拿不到它的 `mtime`；侧车写入时会重新
-        // `stat` 一次（`indexfile::save` 用的是索引里记的值，这里留空由 shell 补）。
+        let mtime = reader.mtime_nanos();
         self.reset_progress(file_len);
         if file_len == 0 {
-            return Ok(empty_index(0, None));
+            reader.verify_unchanged()?;
+            return Ok(empty_index(0, mtime));
         }
         let outcomes = self.scan_all_owned(reader, file_len, pool);
         let mut one = [0u8; 1];
-        let last = match reader.read_at(file_len - 1, &mut one) {
-            Ok(1) => Some(one[0]),
-            _ => None,
-        };
-        self.finish(outcomes, file_len, None, last)
+        if reader.read_at(file_len - 1, &mut one)? != 1 {
+            return Err(CoreError::OffsetOutOfRange {
+                offset: file_len - 1,
+                len: file_len,
+            });
+        }
+        self.finish(outcomes, file_len, mtime, Some(one[0]))
     }
 
     /// 清空进度与总字节数。

@@ -1,36 +1,18 @@
-//! 只读原文件的**分段映射**（滑动窗口）。
+//! 只读原文件的**有界位置读取**（逻辑滑动窗口）。
 //!
-//! # 为什么不是「一次性把整个文件映射进来」
+//! 窗口表仍记录 1 GiB 对齐区间，保留查询、游标与并行索引的既有接口；但文件字节
+//! 不再通过 `mmap` 访问。每次读取只写进调用方提供的缓冲区，首屏借用则只缓存请求的
+//! 那一小段。打开仍然只做元信息检查与逻辑窗口登记，不读文件内容。
 //!
-//! 一次性映射确实也是 O(1)（`memmap2` 只做一次系统调用），但它的代价全部记在地址空间上：
-//! 32 位进程直接做不到。SPEC §5.4 因此选了**固定大小窗口滑动 + 预取相邻一个窗口**：
+//! # C15：为什么不能继续用内存映射
 //!
-//! | 参数 | 取值 | 理由（SPEC §5.4）|
-//! |---|---|---|
-//! | 窗口大小 | 1 GiB | 1–4 GiB：太小则频繁重映射导致滚动卡顿；太大则地址空间碎片化风险 |
-//! | 对齐粒度 | 64 KiB | 系统分配粒度要求 |
-//! | 预取 | 相邻窗口 1 个 | 平滑滚动 |
-//! | 空闲释放 | 超时未用则解除映射 | 避免持有文件句柄（R2 起）|
+//! `(len, mtime)` 预检与实际内存访问之间无法消除竞态：外部程序可以在预检后截断文件，
+//! 随后对旧映射页的访问在 Windows 上是访问违例，而不是可恢复的 I/O 错误。现在改为
+//! 文件句柄上的位置读取，操作系统把截断表达为短读或错误；读取后再次核对文件身份、
+//! 长度与 mtime，任何代际变化都返回 [`CoreError::FileChanged`]，不交付这次缓冲区。
 //!
-//! 取 1 GiB 而非 4 GiB 的理由：本模块常态同时持有 **2 个**窗口（活动 + 预取），
-//! 1 GiB 让两者合计只要 2 GiB 虚拟地址，在所有目标环境下都留有余量；而 1 GiB
-//! 已远大于任何一屏可见字节，重映射永远不落在滚动路径上。
-//!
-//! # 打开路径上的真实成本
-//!
-//! [`SegmentedMap::open`] 只做三件事：`stat` → 映射窗口 0 → 返回。
-//! **不读文件内容**（建映射不产生读 I/O），因此耗时与文件大小无关 —— 这正是核心主张。
-//!
-//! # 可靠性：映射前校验元信息（NFR-2.3）
-//!
-//! 打开时记录 `(len, mtime)`；**每次换窗口之前**重新 `metadata()` 比对，不一致就返回
-//! [`CoreError::FileChanged`]。刻意选择「宁可报错也不越界映射」：Windows 上对已截断
-//! 文件访问旧映射区间，触发的是访问违例（进程直接死），不是可以 `?` 掉的 I/O 错误。
-//!
-//! 校验为什么放在**换窗口前**而不是每次读前：读活动窗口内已有页是纯用户态内存访问，
-//! 不可能越界（窗口大小来自已校验的 stat）；唯一可能越界的是「按旧元信息建新窗口」，
-//! 所以校验正好卡在那一处。文件被**等长覆写**不造成越界，只造成显示过时，由 R2 的
-//! watcher 处理。
+//! 位置读取不依赖文件路径，因此原子替换期间，旧任务仍只能看到旧文件对象；重载会在
+//! 打开新代际之前取消并等待旧索引。性能影响由 C20–C24 测量，不用降低安全标准换指标。
 
 use std::fs::File;
 use std::io;
@@ -38,13 +20,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
-use memmap2::Mmap;
-
 use crate::error::CoreError;
 use crate::ids::ByteOffset;
 use crate::trace::StartupTrace;
 
-/// 启动追踪标记：映射已建立（`Document::open` 的映射阶段完成）。
+/// 启动追踪标记：逻辑读取窗口已建立（名称保留给既有报告解析器）。
 pub const TRACE_MAP_OPEN: &str = "map_open";
 
 /// 默认窗口大小：1 GiB（理由见模块文档，SPEC §5.4）。
@@ -52,25 +32,6 @@ pub const WINDOW_SIZE: u64 = 1 << 30;
 
 /// 窗口起点对齐粒度：64 KiB（SPEC §5.4，系统分配粒度）。
 pub const ALIGN: u64 = 64 * 1024;
-
-/// \erify_unchanged\ 的 \stat\ 缓存窗口。
-///
-/// 同一次查询里的连续块读（64 KiB 一块）只需 \stat\ 一次：一次 348 KB 的行首查询
-/// 从 5 次 \stat\ 降到 1 次。2 ms 足够覆盖一帧的全部读取，又远短于「用户感知到
-/// 文件变化」的时间尺度（R6 的文件监听是秒级）。
-///
-/// 安全性见 [\SegmentedMap::verify_unchanged\] 的注释：真正的越界保护来自操作系统的
-/// 映射页错误，这个 stat 缓存只是「尽早给出友好错误」的优化。
-const VERIFY_CACHE: std::time::Duration = std::time::Duration::from_millis(2);
-
-/// 进程启动以来的毫秒数（单调递增，用于 `verify_unchanged` 的缓存判定）。
-fn process_millis() -> u64 {
-    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    START
-        .get_or_init(std::time::Instant::now)
-        .elapsed()
-        .as_millis() as u64
-}
 
 /// 把 `offset` 向下对齐到 [`ALIGN`]。
 #[inline]
@@ -87,7 +48,7 @@ pub const fn align_up(offset: u64) -> u64 {
     }
 }
 
-/// 一个已建立的映射窗口。
+/// 一个已登记的逻辑读取窗口。
 #[derive(Debug)]
 struct Window {
     /// 窗口在文件中的起始偏移（总是 [`ALIGN`] 对齐）。
@@ -97,9 +58,10 @@ struct Window {
     /// 窗口是否一直通到文件末尾。
     ///
     /// 这一位解决一个问题：文件恰好是窗口大小整数倍时，最后一个窗口已经完整表示了
-    /// 文件尾，再多映射一个空窗口毫无意义（长度 0 的 `mmap` 在 Windows 上直接无效）。
+    /// 文件尾，再登记一个空窗口没有意义。
     at_end: bool,
-    map: Mmap,
+    /// 仅给 `slice` 的借用返回值使用；普通读取直接写调用方缓冲区，不留全文副本。
+    bytes: Vec<u8>,
 }
 
 impl Window {
@@ -111,8 +73,7 @@ impl Window {
 
     /// 从 `offset` 起本窗口能连续给出多少字节。
     ///
-    /// 通到文件尾的窗口不限长：让「文件大小恰为窗口整数倍」这个边界由一次映射给全，
-    /// 调用方不必为末端 1 字节再换一次窗口。
+    /// 通到文件尾的窗口不限长：调用方不必为末端 1 字节再切换一次逻辑窗口。
     #[inline]
     fn room(&self, offset: u64) -> u64 {
         if self.at_end {
@@ -123,34 +84,49 @@ impl Window {
     }
 }
 
-/// 只读原文件的分段映射。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileIdentity(Option<(u64, u64)>);
+
+pub fn file_identity(file: &File) -> Option<(u64, u64)> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        let ok = unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) };
+        return ok.is_ok().then(|| {
+            (
+                u64::from(info.dwVolumeSerialNumber),
+                (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+            )
+        });
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        return file.metadata().ok().map(|meta| (meta.dev(), meta.ino()));
+    }
+    #[cfg(not(any(windows, unix)))]
+    None
+}
+
+/// 只读原文件的位置读取器。
 ///
-/// 同时最多保留 **2 个**映射：活动窗口 + 一个预取窗口（SPEC §5.4）。
-/// 预取在读取越过「活动窗口最后 1/8」时触发 —— 一次 `mmap` 只花几微秒，
-/// 却把「滚到窗口边界卡一下」从常态变成例外。
+/// 逻辑窗口至多保留活动与预取两项；它们只描述偏移，不持有可因截断而失效的内存页。
 pub struct SegmentedMap {
-    /// 文件句柄。`Arc` 而不是裸 `File`：R4 的并行索引需要把只读映射借给多个线程，
-    /// 而 `File` 在 Windows 上复用同一个内核文件对象才能让 `memmap2` 的
-    /// 「偏移 → 映射」语义保持一致（见 [`SegmentedMap::share`]）。
+    /// 同一文件对象由并行读取器共享，保证它们不会跨路径替换混入新代际。
     file: Arc<File>,
     path: PathBuf,
-    /// 建立映射时记录的大小（NFR-2.3）。
     len: u64,
-    /// 建立映射时记录的修改时间：自 UNIX epoch 的纳秒。`None` 表示文件系统不提供。
     mtime: Option<i128>,
-    /// 窗口大小。生产值恒为 [`WINDOW_SIZE`]；单测用小窗口在同一份代码上验证滑窗，
-    /// 否则「换窗口」这条分支在 1 GiB 粒度下无法在测试里被触达。
+    identity: FileIdentity,
+    /// 窗口大小。生产值恒为 [`WINDOW_SIZE`]；单测用小窗口覆盖区间切换。
     window_size: u64,
     active: Option<Window>,
     prefetch: Option<Window>,
-    /// 上一次 `verify_unchanged` 的时刻（见那个函数的注释：`stat` 缓存窗口）。
-    ///
-    /// 存「上次校验时刻」的相对毫秒数（`0` = 从未校验）。用 `AtomicU64` 而不是
-    /// `Cell`/`Mutex` 有两个理由：`verify_unchanged` 收 `&self`，而 R4 的并行索引
-    /// 要求 `SegmentedMap: Sync`（rayon 的 `map_init` 闭包会捕获 `&SegmentedMap`）
-    /// —— `Cell` 会让整个类型失去 `Sync`，编译期就被挡住。`AtomicU64` 既满足
-    /// `Sync`，又是一次无锁读，符合「热路径上不能有锁」的要求。
-    last_verify: std::sync::atomic::AtomicU64,
 }
 
 impl std::fmt::Debug for SegmentedMap {
@@ -170,7 +146,7 @@ impl std::fmt::Debug for SegmentedMap {
 }
 
 impl SegmentedMap {
-    /// 打开文件并映射第一个窗口。**不读取文件内容**。
+    /// 打开文件并登记第一个逻辑窗口。**不读取文件内容**。
     pub fn open(
         path: impl AsRef<Path>,
         trace: Option<&mut StartupTrace>,
@@ -189,28 +165,38 @@ impl SegmentedMap {
         //
         // 先 stat 再 open：目录在 Windows 上 `File::open` 会成功但后续读取乱码式失败，
         // 先 stat 能给出「把目录当文件」这个准确诊断，而不是一条令人困惑的 I/O 错误。
-        let meta = std::fs::metadata(path).map_err(|e| io_err(path, e))?;
-        if meta.is_dir() {
+        if std::fs::metadata(path)
+            .map_err(|e| io_err(path, e))?
+            .is_dir()
+        {
             return Err(CoreError::io_with_path(
                 path.display().to_string(),
                 io::Error::other("目标是目录，不是文件"),
             ));
         }
         let file = File::open(path).map_err(|e| io_err(path, e))?;
+        let meta = file.metadata().map_err(|e| io_err(path, e))?;
+        if meta.is_dir() {
+            return Err(CoreError::io_with_path(
+                path.display().to_string(),
+                io::Error::other("目标是目录，不是文件"),
+            ));
+        }
         let len = meta.len();
         let mtime = mtime_nanos(&meta);
+        let identity = FileIdentity(file_identity(&file));
 
         let mut map = Self {
             file: Arc::new(file),
             path: path.to_path_buf(),
             len,
             mtime,
+            identity,
             window_size: window_size.max(ALIGN),
             active: None,
             prefetch: None,
-            last_verify: std::sync::atomic::AtomicU64::new(0),
         };
-        // 2. 映射窗口 0。映射本身不读内容，所以窗口大小不影响打开耗时。
+        // 2. 登记窗口 0。它不读内容，所以窗口大小不影响打开耗时。
         if len > 0 {
             map.active = Some(map.make_window(0)?);
         }
@@ -220,7 +206,7 @@ impl SegmentedMap {
         Ok(map)
     }
 
-    /// 文件大小（建立映射时的值）。
+    /// 文件大小（打开文件句柄时的值）。
     #[inline]
     pub fn len(&self) -> u64 {
         self.len
@@ -232,7 +218,7 @@ impl SegmentedMap {
         self.len == 0
     }
 
-    /// 文件路径（建立映射时的原样）。
+    /// 文件路径（打开时的原样）。
     #[inline]
     pub fn path(&self) -> &Path {
         &self.path
@@ -243,14 +229,10 @@ impl SegmentedMap {
         self.active.as_ref().map(|w| (w.start, w.len))
     }
 
-    /// 这个映射器背后的文件句柄还有几个持有者（`Arc::strong_count`）。
+    /// 这个读取器背后的文件句柄还有几个持有者（`Arc::strong_count`）。
     ///
-    /// # 为什么它是一个只读访问器而不是测试专用
-    ///
-    /// 它是「每个线程一个独立映射器」这条设计的**可观测形式**：索引扫描期间
-    /// 这个数字等于「1（UI 线程）+ 1（后台线程的基准 reader）+ rayon 工作线程数」，
-    /// 扫描结束后必须回落到 1。「关闭标签之后仍然持有映射」就是这条数字没有
-    /// 回落 —— 用 RSS 看不出来（映射不等于驻留），用它一眼就能看出来。
+    /// 索引扫描期间它包含 UI、后台基准 reader 与 rayon 工作线程；扫描结束必须回落。
+    /// 「关闭标签之后仍持有文件句柄」因此是一条可执行断言，而不是靠 RSS 猜测。
     ///
     /// 调用方是 `Document::file_ref_count`，再往上是 shell 的关闭/隔离测试。
     #[inline]
@@ -258,34 +240,32 @@ impl SegmentedMap {
         Arc::strong_count(&self.file)
     }
 
-    /// 建立映射时记录的修改时间（纳秒，自 UNIX epoch）；`None` 表示文件系统不提供。
+    /// 打开文件句柄时记录的修改时间（纳秒，自 UNIX epoch）。
     ///
-    /// R4 的侧车索引要拿它做信任条件（SPEC §5.2：`(大小, 修改时间, 首 1 MiB 哈希)`
-    /// 三者全匹配）。**必须与映射用的是同一次 `stat`** —— 重新 `stat` 一次再比对，
-    /// 等于在「打开」和「写侧车」之间开了一个文件可能被改动的窗口。
+    /// 与长度、文件身份共同标记代际；侧车仍按 `(大小, 修改时间, 首 1 MiB 哈希)` 校验。
     #[inline]
     pub fn mtime_nanos(&self) -> Option<i128> {
         self.mtime
     }
 
-    /// 建一个**与 `self` 共享同一个文件句柄与文件代际**的只读映射器。
+    /// 建一个**与 `self` 共享同一个文件句柄与文件代际**的只读位置读取器。
     ///
     /// # 为什么并行索引需要它
     ///
     /// 一个 `SegmentedMap` 是「一个活动窗口 + 一个预取窗口 + 内部可变状态」，
     /// 天生不是给多线程同时读的。但索引扫描的并行单位是「一个 64 MiB 的 L1 区间」——
-    /// 每个线程会从**完全不同的偏移**开始读，如果共用同一个映射器，
+    /// 每个线程会从**完全不同的偏移**开始读，如果共用同一个读取器，
     /// 换窗口的 `&mut` 会互相把对方的窗口换掉（既错又慢）。
     ///
-    /// 所以每个线程拿一个**自己的**映射器，但：
+    /// 所以每个线程拿一个**自己的**读取器，但：
     ///
     /// - 共享同一个 `File`（`Arc`）：Windows 上重复 `CreateFile` 会拿到不同的文件对象，
     ///   文件在两次打开之间被替换时会出现「同一份文档的两个版本」；共享句柄杜绝这一点。
     /// - 共享 `len` / `mtime`：即共享**文件代际**。任一线程察觉到变化，
     ///   返回的都是同一个 [`CoreError::FileChanged`]，不会有一半区块读到新内容。
     ///
-    /// 返回的映射器**还没有建立任何窗口**（`active == None`），第一次
-    /// [`SegmentReader::read_at`] 才映射 —— 因此这个调用本身的成本是几次 `Arc::clone`。
+    /// 返回的读取器**还没有登记窗口**（`active == None`），第一次
+    /// [`SegmentReader::read_at`] 才登记 —— 因此这个调用本身的成本是几次 `Arc::clone`。
     pub fn share(&self) -> SegmentReader {
         SegmentReader {
             map: Self {
@@ -293,10 +273,10 @@ impl SegmentedMap {
                 path: self.path.clone(),
                 len: self.len,
                 mtime: self.mtime,
+                identity: self.identity,
                 window_size: self.window_size,
                 active: None,
                 prefetch: None,
-                last_verify: std::sync::atomic::AtomicU64::new(0),
             },
         }
     }
@@ -308,9 +288,8 @@ impl SegmentedMap {
 
     /// 把 `[offset, offset + dst.len())` 读进 `dst`，返回实际读到的字节数。
     ///
-    /// 返回 0 表示 `offset` 已在文件尾之后；否则返回值等于
-    /// `min(dst.len(), len - offset)`。这里刻意**不做**「读不满就报错」：
-    /// 首屏扫描与行索引本来就要处理文件尾。
+    /// 返回 0 表示 `offset` 已在文件尾之后；正常读取返回 `min(dst.len(), len-offset)`。
+    /// 若外部截断造成短读，或读取后的身份/长度/mtime 已变，返回错误而不是交付半份数据。
     pub fn read_at(&mut self, offset: ByteOffset, dst: &mut [u8]) -> Result<usize, CoreError> {
         let mut done = 0usize;
         while done < dst.len() {
@@ -320,12 +299,16 @@ impl SegmentedMap {
                 break;
             }
             let take = take as usize;
-            let window = self
-                .active
-                .as_ref()
-                .expect("ensure() 返回 take>0 必有活动窗口");
-            let start = (pos - window.start) as usize;
-            dst[done..done + take].copy_from_slice(&window.map[start..start + take]);
+            let target = &mut dst[done..done + take];
+            let read =
+                positional_read(&self.file, pos, target).map_err(|e| io_err(&self.path, e))?;
+            self.verify_unchanged()?;
+            if read != take {
+                return Err(io_err(
+                    &self.path,
+                    io::Error::new(io::ErrorKind::UnexpectedEof, "文件在读取期间变短"),
+                ));
+            }
             done += take;
         }
         Ok(done)
@@ -353,15 +336,15 @@ impl SegmentedMap {
         Ok(pos)
     }
 
-    /// 借用 `[offset, offset + len)`，**不复制字节**。
+    /// 把 `[offset, offset + len)` 有界读入当前窗口的小缓存，再借给调用方。
     ///
-    /// 返回值 [`WindowSlice`] 持有 `&self`，因此只要它还活着就没有人能换出窗口 ——
+    /// 返回值 [`WindowSlice`] 持有本读取器的借用，因此只要它还活着就没有人能换出窗口 ——
     /// 「借用期间窗口不被换出」由借用检查器保证，而不是写在文档里的一句嘱咐。
     ///
     /// 请求跨出**当前**窗口时返回 [`CoreError::unsupported`]：跨窗口要么复制，
     /// 要么等于重做一遍分段——两者都不属于借用语义。跨窗口请用 [`SegmentedMap::read_at`]，
     /// 各窗口的每一段分别 `slice` 也行（`Read::read` 的 `Hint` 就是这么用的）。
-    pub fn slice(&self, offset: ByteOffset, len: u32) -> Result<WindowSlice<'_>, CoreError> {
+    pub fn slice(&mut self, offset: ByteOffset, len: u32) -> Result<WindowSlice<'_>, CoreError> {
         if len == 0 {
             return Ok(WindowSlice {
                 bytes: &[],
@@ -376,14 +359,30 @@ impl SegmentedMap {
                 len: self.len,
             });
         }
-        let Some(w) = self.active.as_ref().filter(|w| w.covers(offset, end)) else {
+        if !self
+            .active
+            .as_ref()
+            .is_some_and(|window| window.covers(offset, end))
+        {
             return Err(CoreError::unsupported(
-                "slice 跨出当前映射窗口；请改用 SegmentedMap::read_at",
+                "slice 跨出当前读取窗口；请改用 SegmentedMap::read_at",
             ));
-        };
-        let start = (offset - w.start) as usize;
+        }
+        self.verify_unchanged()?;
+        let window = self.active.as_mut().expect("上面已经检查活动窗口");
+        window.bytes.resize(len as usize, 0);
+        let read = positional_read(&self.file, offset, &mut window.bytes)
+            .map_err(|e| io_err(&self.path, e))?;
+        self.verify_unchanged()?;
+        if read != len as usize {
+            return Err(io_err(
+                &self.path,
+                io::Error::new(io::ErrorKind::UnexpectedEof, "文件在读取期间变短"),
+            ));
+        }
+        let window = self.active.as_ref().expect("活动窗口仍在");
         Ok(WindowSlice {
-            bytes: &w.map[start..start + len as usize],
+            bytes: &window.bytes,
             offset,
             len,
         })
@@ -467,7 +466,7 @@ impl SegmentedMap {
         }
     }
 
-    /// 读取落在活动窗口最后 1/8 时，提前把向前的相邻窗口映射好。
+    /// 读取落在活动窗口最后 1/8 时，提前登记相邻逻辑窗口；不预读内容。
     ///
     /// 只向前预取：滚动与索引都是向前推进的。向后方向由「换窗口时旧活动窗口
     /// 降级成预取」自然得到。
@@ -493,50 +492,23 @@ impl SegmentedMap {
         {
             return;
         }
-        // 预取失败不是错误：下一次真需要时 `ensure` 会重试并报出真实原因。
+        // 这里只核对代际；失败留给下一次实际读取报告，不提前交付错误。
         if let Ok(next) = self.make_window(next_start) {
             self.prefetch = Some(next);
         }
     }
 
-    /// 校验 `(len, mtime)` 未变。变了返回 [`CoreError::FileChanged`]。
-    fn verify_unchanged(&self) -> Result<(), CoreError> {
-        // ── 缓存窗口：`stat` 不是免费的 ───────────────────────────────────
-        //
-        // 每次 `read_at` 都会走到这里，而 `scan_eols` / `TextView` 以 64 KiB 为块读 ——
-        // 一次 348 KB 的查询就是 5 次 `stat`，实测约 1 ms/次（Windows 上
-        // `GetFileInformationByHandleEx` + 时间戳比对）。R5 的滚动帧每帧都要查一次
-        // 行首偏移，这 5 ms 直接吃掉整个 8 ms 预算（`benches/probe_scroll`）。
-        //
-        // 因此这里加一个**很短**的缓存窗口（2 ms）：同一次查询里的 5 次读取只
-        // `stat` 一次。为什么「2 ms 的陈旧」是可以接受的：
-        //
-        // 1. 这条检查的目的是**防止映射后文件被截断导致访问违例**（NFR-2.3）。
-        //    映射本身仍由操作系统保护 —— 文件真的被截断时，触碰那几页会得到
-        //    `EXCEPTION_IN_PAGE_ERROR`，而不是静默读到别人的数据。
-        // 2. 2 ms 远短于「用户感知到文件变化」的时间尺度（R6 的文件监听是秒级）。
-        // 3. 换窗口（`make_window`）**不**走这个缓存：那一步有真正的地址空间操作，
-        //    必须在最新的 stat 之下进行。
-        // 时刻取「进程启动以来的毫秒数」（单调，不受 NTP 回拨影响）；
-        // `0` 保留给「从未校验过」。不新增字段去存 epoch：一个 `OnceLock<Instant>`
-        // 就够，且它只初始化一次。
-        let millis = process_millis();
-        let last = self.last_verify.load(std::sync::atomic::Ordering::Relaxed);
-        let cache_ms = VERIFY_CACHE.as_millis() as u64;
-        if last != 0 && millis.saturating_sub(last) < cache_ms {
-            return Ok(());
-        }
+    /// 每次实际 I/O 前后都直接问文件句柄，不缓存一个可能跨过截断时刻的旧结论。
+    pub(crate) fn verify_unchanged(&self) -> Result<(), CoreError> {
         let meta = self.file.metadata().map_err(|e| io_err(&self.path, e))?;
         let len = meta.len();
         let mtime = mtime_nanos(&meta);
-        if len == self.len && mtime == self.mtime {
-            self.last_verify
-                .store(millis.max(1), std::sync::atomic::Ordering::Relaxed);
+        if len == self.len
+            && mtime == self.mtime
+            && FileIdentity(file_identity(&self.file)) == self.identity
+        {
             return Ok(());
         }
-        // 变了：作废缓存，并且**不要**在失败路径上继续用旧值。
-        self.last_verify
-            .store(0, std::sync::atomic::Ordering::Relaxed);
         Err(CoreError::FileChanged {
             path: Some(self.path.display().to_string()),
             mapped_len: self.len,
@@ -552,27 +524,17 @@ impl SegmentedMap {
         debug_assert!(start < self.len, "空区间不该建窗口");
         let len = self.window_size.min(self.len - start);
         let at_end = start + len == self.len;
-        // SAFETY: 只读映射。越界风险由三件事挡住：
-        //  1) `len` 来自建立映射时的 stat，且 `start + len <= self.len`；
-        //  2) 每次换窗口前 `verify_unchanged()` 已确认大小/时间未变（NFR-2.3）；
-        //  3) 对外只经 `read_at`/`slice`，两者的访问区间都被裁到 `self.len` 内。
-        let map = unsafe {
-            memmap2::MmapOptions::new()
-                .offset(start)
-                .len(len as usize)
-                .map(&*self.file)
-                .map_err(|e| io_err(&self.path, e))?
-        };
+        self.verify_unchanged()?;
         Ok(Window {
             start,
             len,
             at_end,
-            map,
+            bytes: Vec::new(),
         })
     }
 }
 
-/// 一个**独立**的只读映射器，与创建它的 [`SegmentedMap`] 共享文件句柄与文件代际。
+/// 一个**独立**的只读读取器，与创建它的 [`SegmentedMap`] 共享文件句柄与文件代际。
 ///
 /// 存在的唯一理由是 R4 的并行索引：N 个线程各持一个，各自从不同偏移滑动窗口，
 /// 互不干扰（见 [`SegmentedMap::share`]）。
@@ -589,7 +551,7 @@ pub struct SegmentReader {
 }
 
 impl SegmentReader {
-    /// 文件大小（与父映射器一致）。
+    /// 文件大小（与父读取器一致）。
     #[inline]
     pub fn len(&self) -> u64 {
         self.map.len()
@@ -601,6 +563,10 @@ impl SegmentReader {
         self.map.is_empty()
     }
 
+    pub(crate) fn mtime_nanos(&self) -> Option<i128> {
+        self.map.mtime_nanos()
+    }
+
     /// 把 `[offset, offset + dst.len())` 读进 `dst`，返回实际读到的字节数。
     ///
     /// 语义与 [`SegmentedMap::read_at`] 完全一致（按文件尾裁剪、读不满不报错），
@@ -610,7 +576,11 @@ impl SegmentReader {
         self.map.read_at(offset, dst)
     }
 
-    /// 再建一个独立的映射器（与 `self` 共享文件句柄与文件代际）。
+    pub(crate) fn verify_unchanged(&self) -> Result<(), CoreError> {
+        self.map.verify_unchanged()
+    }
+
+    /// 再建一个独立的读取器（与 `self` 共享文件句柄与文件代际）。
     ///
     /// 后台索引线程已经持有 *一个* [`SegmentReader`]（它不能拿 `Document`），
     /// 而 rayon 的每个工作线程还要各要一个 —— 这个方法就是那一步：
@@ -686,6 +656,30 @@ impl std::ops::Deref for WindowSlice<'_> {
     }
 }
 
+fn positional_read(file: &File, offset: u64, dst: &mut [u8]) -> io::Result<usize> {
+    let mut done = 0usize;
+    while done < dst.len() {
+        let at = offset + done as u64;
+        #[cfg(windows)]
+        let result = std::os::windows::fs::FileExt::seek_read(file, &mut dst[done..], at);
+        #[cfg(unix)]
+        let result = std::os::unix::fs::FileExt::read_at(file, &mut dst[done..], at);
+        #[cfg(not(any(windows, unix)))]
+        let result = {
+            use std::io::{Read, Seek, SeekFrom};
+            file.try_clone()
+                .and_then(|mut cloned| cloned.seek(SeekFrom::Start(at)).map(|_| cloned))
+                .and_then(|mut cloned| cloned.read(&mut dst[done..]))
+        };
+        let read = result?;
+        if read == 0 {
+            break;
+        }
+        done += read;
+    }
+    Ok(done)
+}
+
 /// 文件修改时间：自 UNIX epoch 的纳秒。
 ///
 /// 用 `i128` 而不是 `SystemTime`：这里只需要相等性，而整数能让
@@ -713,7 +707,7 @@ mod tests {
     /// 测试用窗口大小：16 KiB（对齐粒度 64 KiB 的下限之上）。
     const TEST_WINDOW: u64 = 64 * 1024;
 
-    /// 临时文件。测试刻意不引 `tempfile`：R1 只加一个依赖（`memmap2`）。
+    /// 临时文件。测试刻意不引 `tempfile`，沿用仓库内的测试目录。
     struct TempFile {
         path: PathBuf,
     }
@@ -791,7 +785,7 @@ mod tests {
         let data = vec![7u8; (TEST_WINDOW * 2) as usize];
         let f = TempFile::new("slice-cross", &data);
         drop(data);
-        let map = open_small(&f);
+        let mut map = open_small(&f);
         // 跨窗口 → 明确拒绝，而不是悄悄复制或给出错误字节
         let err = map.slice(TEST_WINDOW - 8, 16).unwrap_err();
         assert!(matches!(err, CoreError::Unsupported { .. }), "{err:?}");
@@ -827,18 +821,8 @@ mod tests {
 
     #[test]
     fn truncation_after_open_returns_error_instead_of_crashing() {
-        // NFR-2.3 的核心回归：映射之后文件变了，再读必须**返回错误而不是崩溃/读垃圾**。
-        //
-        // 这里要小心区分两件事：
-        //  * 我们用 `File` **句柄**的 `metadata()` 做校验。句柄绑定的是「打开时那个文件对象」。
-        //  * Windows 上「改名替换」会让路径指向新文件，但句柄仍指向旧对象 ——
-        //    旧对象完好、页仍有效，所以此时读到旧数据是**正确**的（不是越界）。
-        //    真正危险的是旧对象本身被改短。
-        //  * 而 Windows 又明确禁止对已映射文件 `SetEndOfFile`（ERROR_USER_MAPPED_FILE）。
-        //
-        // 因此本测试断言「无论如何都不崩、不产生越界读取或垃圾」，并在平台允许改短时
-        // 断言检出 FileChanged。检出逻辑本身由 `mtime_change_is_detected` 与
-        // `truncation_via_set_len_is_detected_when_supported` 直接覆盖。
+        // NFR-2.3：位置读取不持有失效页；改名替换仍绑定旧文件对象，原地改短则返回错误。
+        // 句柄元信息、文件身份与读取后复核共同阻止把不同代际当成一份完整内容。
         let f = TempFile::new("changed", &vec![b'x'; TEST_WINDOW as usize * 2]);
         let mut map = open_small(&f);
         assert_eq!(map.len(), TEST_WINDOW * 2);
@@ -850,47 +834,108 @@ mod tests {
         if std::fs::rename(f.path(), &shadow).is_ok() {
             std::fs::rename(&replacement, f.path()).unwrap();
             let mut buf = [0u8; 32];
-            match map.read_at(TEST_WINDOW, &mut buf) {
-                // 读旧对象：内容就是原来的 'x'，安全
-                Ok(n) => {
-                    assert_eq!(n, 32);
-                    assert!(buf.iter().all(|&b| b == b'x'), "不该读到新文件的字节");
-                }
-                // 若实现改为按路径校验，则会报 FileChanged —— 同样可接受
-                Err(CoreError::FileChanged { .. }) => {}
-                Err(e) => panic!("意外错误：{e:?}"),
-            }
+            let n = map.read_at(TEST_WINDOW, &mut buf).unwrap();
+            assert_eq!(n, 32);
+            assert!(buf.iter().all(|&b| b == b'x'), "不该读到新文件的字节");
             let _ = std::fs::remove_file(&shadow);
             let _ = std::fs::remove_file(f.path());
         } else {
             let _ = std::fs::remove_file(&replacement);
         }
 
-        // 场景 B：同句柄改短。允许的平台（Unix）必须检出；Windows 会拒绝改短，
-        // 那本身就是最强的越界保护 —— 两种情况都不得崩溃。
+        // 场景 B：没有 mmap 后，Windows 也允许外部截断；读取必须给出代际错误。
         let f2 = TempFile::new("shrunk", &vec![b'z'; TEST_WINDOW as usize * 2]);
         let mut map2 = open_small(&f2);
-        let shortened = std::fs::OpenOptions::new()
+        std::fs::OpenOptions::new()
             .write(true)
             .open(f2.path())
-            .and_then(|fh| fh.set_len(64))
-            .is_ok();
+            .unwrap()
+            .set_len(64)
+            .unwrap();
         let mut buf = [0u8; 32];
-        if shortened {
-            let err = map2.read_at(TEST_WINDOW, &mut buf).unwrap_err();
-            assert!(
-                matches!(
-                    err,
-                    CoreError::FileChanged {
-                        current_len: 64,
-                        ..
-                    }
-                ),
-                "期望 FileChanged{{current_len:64}}，实得 {err:?}"
-            );
-        } else {
-            assert_eq!(map2.read_at(TEST_WINDOW, &mut buf).unwrap(), 32);
+        let err = map2.read_at(TEST_WINDOW, &mut buf).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                CoreError::FileChanged {
+                    current_len: 64,
+                    ..
+                }
+            ),
+            "期望 FileChanged{{current_len:64}}，实得 {err:?}"
+        );
+    }
+
+    #[test]
+    fn concurrent_truncate_and_rewrite_never_exposes_an_invalid_read() {
+        let original = vec![b'a'; TEST_WINDOW as usize * 2];
+        let file = TempFile::new("concurrent-rewrite", &original);
+        let mut map = open_small(&file);
+        let path = file.path().to_path_buf();
+        let writer = std::thread::spawn(move || {
+            let mut output = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+            for round in 0..200usize {
+                output.set_len(0).unwrap();
+                output.seek(SeekFrom::Start(0)).unwrap();
+                let len = 1 + (round * 7919) % (TEST_WINDOW as usize * 2);
+                output.write_all(&vec![b'b'; len]).unwrap();
+                output.flush().unwrap();
+            }
+        });
+        let mut buffer = vec![0u8; 8192];
+        let mut changed = 0usize;
+        for round in 0..1000u64 {
+            let offset = (round * 7919) % original.len() as u64;
+            match map.read_at(offset, &mut buffer) {
+                Ok(n) => assert!(n <= buffer.len()),
+                Err(CoreError::FileChanged { .. }) => changed += 1,
+                Err(error) => panic!("并发截断只能给代际错误，实得 {error:?}"),
+            }
         }
+        writer.join().unwrap();
+        assert!(changed > 0, "故障注入必须实际碰到至少一次代际变化");
+    }
+
+    #[test]
+    fn repeated_replace_delete_and_recreate_keep_the_old_reader_bounded() {
+        let file = TempFile::new("replace-delete-recreate", &vec![b'a'; TEST_WINDOW as usize]);
+        let mut map = open_small(&file);
+        let replacement = file.path().with_extension("replacement");
+        let old = file.path().with_extension("old");
+        let mut byte = [0u8; 1];
+        for round in 0..50u8 {
+            std::fs::write(&replacement, vec![round; 512]).unwrap();
+            std::fs::rename(file.path(), &old).unwrap();
+            std::fs::rename(&replacement, file.path()).unwrap();
+            assert_eq!(map.read_at(100, &mut byte).unwrap(), 1);
+            assert_eq!(byte[0], b'a', "路径替换不能把新字节混入旧任务");
+            std::fs::remove_file(file.path()).unwrap();
+            assert_eq!(map.read_at(100, &mut byte).unwrap(), 1);
+            std::fs::write(file.path(), vec![round; 512]).unwrap();
+            std::fs::remove_file(&old).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_changed_file_cannot_produce_a_complete_index() {
+        let file = TempFile::new("index-generation", b"a\nb\nc\nd\n");
+        let mut map = open_small(&file);
+        let mut reader = map.share();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(file.path())
+            .unwrap()
+            .set_len(2)
+            .unwrap();
+        let error = crate::index::IndexBuild::new()
+            .build_from_reader(&mut reader, None)
+            .unwrap_err();
+        assert!(matches!(error, CoreError::FileChanged { .. }), "{error:?}");
+        let mut one = [0u8; 1];
+        assert!(matches!(
+            map.read_at(0, &mut one),
+            Err(CoreError::FileChanged { .. })
+        ));
     }
 
     #[test]
@@ -908,33 +953,27 @@ mod tests {
 
     #[test]
     fn truncation_via_set_len_is_detected_when_supported() {
-        // 直接 `set_len` 在 Windows 上对被映射文件会失败（ERROR_USER_MAPPED_FILE），
-        // 在 Unix 上则成功。两种结果都必须「不崩」：成功则该被检出，失败则跳过断言。
+        // 真实 `set_len` 截断，不使用模拟元信息；Windows 与 Unix 都必须检出。
         let f = TempFile::new("setlen", &vec![b'x'; TEST_WINDOW as usize * 2]);
         let mut map = open_small(&f);
-        let shrunk = std::fs::OpenOptions::new()
+        std::fs::OpenOptions::new()
             .write(true)
             .open(f.path())
-            .and_then(|fh| fh.set_len(64))
-            .is_ok();
+            .unwrap()
+            .set_len(64)
+            .unwrap();
         let mut buf = [0u8; 32];
-        if shrunk {
-            let err = map.read_at(TEST_WINDOW, &mut buf).unwrap_err();
-            assert!(
-                matches!(
-                    err,
-                    CoreError::FileChanged {
-                        current_len: 64,
-                        ..
-                    }
-                ),
-                "{err:?}"
-            );
-        } else {
-            // 平台不允许原地截断已映射文件 —— 那本身就是最强的越界保护，
-            // 只要求读取仍然正确。
-            assert_eq!(map.read_at(TEST_WINDOW, &mut buf).unwrap(), 32);
-        }
+        let err = map.read_at(TEST_WINDOW, &mut buf).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                CoreError::FileChanged {
+                    current_len: 64,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
     }
 
     #[test]

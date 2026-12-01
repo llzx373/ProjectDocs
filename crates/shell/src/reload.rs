@@ -24,12 +24,13 @@
 //! `metadata()` 一次。空闲的一帧里那次成本是**一次 `stat`**（微秒级），比一条
 //! 常驻线程便宜几个数量级，且**没有后台线程要 join**。
 //!
-//! # 指纹是三样东西，缺一不可
+//! # 指纹是四样东西，缺一不可
 //!
 //! | 字段 | 抓什么改动 | 为什么不能省 |
 //! |---|---|---|
 //! | `len` | 追加 / 截断 | 最便宜、最可靠 |
 //! | `mtime`（纳秒）| 等长覆写 | **等长覆写不改 `len`** —— 这是本模块存在的核心理由 |
+//! | `identity` | 原子替换 | 同长度、同时间戳的新文件仍是另一个代际 |
 //! | `exists` | 被删除 / 被重命名 | 文件没了与文件变了是两种提示 |
 //!
 //! 为什么**不比对内容哈希**：那要读全文（1 GiB = 几百毫秒），而本模块的检查点
@@ -77,6 +78,8 @@ pub struct Fingerprint {
     /// 用纳秒而不是秒：等长覆写若发生在同一秒内，秒级精度会漏掉它 ——
     /// 而这正是本模块唯一要抓的那类改动。
     pub mtime_nanos: Option<i128>,
+    /// 卷与文件索引；原子替换即使保留长度和时间戳，也会改变这个身份。
+    pub identity: Option<(u64, u64)>,
     /// 文件此刻存在吗。
     pub exists: bool,
 }
@@ -85,15 +88,20 @@ impl Fingerprint {
     /// 读一个路径的指纹。**不存在 / 读不到元信息**都记成 `exists: false`
     /// （读不到与不存在对「要不要提示」是同一件事：文件不在了）。
     pub fn of(path: &Path) -> Self {
+        let identity = std::fs::File::open(path)
+            .ok()
+            .and_then(|file| projectdocs_core::map::file_identity(&file));
         match std::fs::metadata(path) {
             Ok(meta) => Self {
                 len: meta.len(),
                 mtime_nanos: mtime_nanos(&meta),
+                identity,
                 exists: true,
             },
             Err(_) => Self {
                 len: 0,
                 mtime_nanos: None,
+                identity: None,
                 exists: false,
             },
         }
@@ -243,7 +251,10 @@ impl Watch {
             // 基线不存在、现在存在了（文件是刚被创建出来的）—— 那是变化。
             return Change::Modified;
         }
-        if now.len != self.baseline.len || now.mtime_nanos != self.baseline.mtime_nanos {
+        if now.len != self.baseline.len
+            || now.mtime_nanos != self.baseline.mtime_nanos
+            || now.identity != self.baseline.identity
+        {
             Change::Modified
         } else {
             Change::Unchanged

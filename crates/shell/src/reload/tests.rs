@@ -4,6 +4,7 @@ fn fp(len: u64, mtime: Option<i128>, exists: bool) -> Fingerprint {
     Fingerprint {
         len,
         mtime_nanos: mtime,
+        identity: None,
         exists,
     }
 }
@@ -25,6 +26,32 @@ fn an_equal_length_overwrite_is_detected_by_mtime() {
     // **本模块存在的核心理由**：等长覆写不改 len。只比 len 会漏掉它。
     let w = Watch::with_baseline(fp(100, Some(5), true));
     assert_eq!(w.compare(&fp(100, Some(6), true)), Change::Modified);
+}
+
+#[test]
+fn atomic_replacement_is_detected_even_with_the_same_len_and_mtime() {
+    let dir = projectdocs_testutil::TempDir::new("shell/reload", "identity");
+    let path = dir.write("document.txt", b"same-old");
+    let before = Fingerprint::of(&path);
+    let replacement = dir.write("replacement.txt", b"same-new");
+    let modified = std::time::UNIX_EPOCH
+        + std::time::Duration::from_nanos(before.mtime_nanos.unwrap().try_into().unwrap());
+    std::fs::File::options()
+        .write(true)
+        .open(&replacement)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    let old = dir.path().join("old.txt");
+    std::fs::rename(&path, &old).unwrap();
+    std::fs::rename(&replacement, &path).unwrap();
+    let after = Fingerprint::of(&path);
+    assert_eq!(before.len, after.len);
+    assert_eq!(before.mtime_nanos, after.mtime_nanos);
+    assert!(before.identity.is_some());
+    assert_ne!(before.identity, after.identity);
+    let watch = Watch::with_baseline(before);
+    assert_eq!(watch.compare(&after), Change::Modified);
 }
 
 #[test]

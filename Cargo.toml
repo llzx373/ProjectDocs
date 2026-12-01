@@ -31,10 +31,6 @@ projectdocs-platform = { path = "crates/platform" }
 # 而 dev-dependency 只对 test/bench target 可见）。
 projectdocs-testutil = { path = "crates/testutil" }
 
-# 文件映射（SPEC 附录 B）：分段映射窗口的基础。纯 Rust、零 C 依赖（NFR-4.1），
-# 且跨平台 —— 非 Windows 构建同样能编译，只是窗口策略在 Windows 上更需要它。
-memmap2 = "0.9"
-
 # 行切分的 SIMD 扫描（R3）。只在 `crates/text` 使用；纯 Rust 参考实现留在测试里对拍。
 memchr = "2.8"
 
