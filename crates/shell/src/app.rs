@@ -3810,6 +3810,7 @@ fn hide_other_sidebars(run: &mut WindowRun, hwnd: HWND, keep: Sidebar) {
         });
     }
     if keep != Sidebar::Outline && run.outline.is_some() {
+        remember_active_folds(run);
         run.outline = None;
         with_cell(|c| {
             if let Some(s) = c.state.as_mut() {
@@ -3863,6 +3864,47 @@ enum Sidebar {
 /// # 它不重绘
 ///
 /// 与 `refresh_outline` 同一条纪律：改完状态由调用方决定脏区域（侧栏一屏 vs 整窗）。
+fn remember_active_folds(run: &mut WindowRun) {
+    let Some(active_path) = run.documents.active().map(|buffer| buffer.path().to_path_buf()) else {
+        return;
+    };
+    let Some(outline) = run.outline.as_ref().filter(|state| state.path == active_path) else {
+        return;
+    };
+    let lines: Vec<u64> = outline
+        .folds
+        .units()
+        .iter()
+        .enumerate()
+        .filter(|(unit, _)| outline.set.is_folded(*unit))
+        .map(|(_, unit)| unit.head)
+        .collect();
+    if let Some(buffer) = run.documents.active_mut() {
+        buffer.folded_lines = lines;
+    }
+}
+
+fn restore_active_folds(run: &mut WindowRun) {
+    let Some(lines) = run
+        .documents
+        .active()
+        .map(|buffer| buffer.folded_lines.clone())
+        .filter(|lines| !lines.is_empty())
+    else {
+        return;
+    };
+    let Some(outline) = run.outline.as_mut() else {
+        return;
+    };
+    for (unit, definition) in outline.folds.units().iter().enumerate() {
+        if lines.contains(&definition.head) {
+            outline.folds.set_folded(&mut outline.set, unit, true);
+        }
+    }
+    sync_folds(run);
+    refresh_outline(run);
+}
+
 fn sync_folds(run: &mut WindowRun) {
     let Some(state) = run.outline.as_ref() else {
         return;
@@ -4501,8 +4543,9 @@ fn open_outline(hwnd: HWND, run: &mut WindowRun) {
     }
     // 先收起另外两个侧栏（同一条垂直通道）。
     hide_other_sidebars(run, hwnd, Sidebar::Outline);
-    // 已经开着：关掉（零 IO）。
+    // 已经开着：关掉（零 IO），但记住该文件的折叠行供下次恢复。
     if run.outline.is_some() {
+        remember_active_folds(run);
         run.outline = None;
         set_navigation_focus(run, NavigationFocus::Document);
         refresh_outline(run);
@@ -4535,6 +4578,7 @@ fn open_outline(hwnd: HWND, run: &mut WindowRun) {
     run.outline_dirty = false;
     set_navigation_focus(run, NavigationFocus::Outline);
     sync_folds(run);
+    restore_active_folds(run);
     refresh_outline(run);
     // 侧栏宽度从 0 变成 240 ⇒ 整窗脏（与 `toggle_sidebar` 同一条理由：旧内容的
     // 每一处都可能已经错位）。
@@ -4552,6 +4596,7 @@ fn open_outline(hwnd: HWND, run: &mut WindowRun) {
 /// 大纲没有后台任务（解析是一次同步的纯计算）。所以「关掉」就是一次赋值 + 一次整窗
 /// 重绘（侧栏宽度从 240 变回 0，旧内容的每一处都可能已经错位）。
 fn close_outline(hwnd: HWND, run: &mut WindowRun) {
+    remember_active_folds(run);
     if run.outline.is_none() {
         // 没开：什么都不做（**不**重绘 —— 一个空动作不该产生一帧，与 `close_results`
         // 同一条纪律）。
@@ -5330,7 +5375,7 @@ fn sync_outline(hwnd: HWND, run: &mut WindowRun) {
 /// - **不要求文件是 `.md`**：任何文本都能「按 Markdown 预览」（一个 `.txt` 里写
 ///   `# 标题` 也会被画成标题）。判据放在「怎么画」而不是「能不能开」——
 ///   一个拒绝打开预览的键会让用户以为功能坏了。
-/// - **不落盘**（没有「记住预览开关」）：那是跨会话偏好，与大纲不落盘同一条取舍。
+/// - **会话恢复**：C17 起退出时按工作区保存预览开关，下次恢复阅读布局。
 fn open_preview(hwnd: HWND, run: &mut WindowRun) {
     set_navigation_focus(run, NavigationFocus::Document);
     // **E19**：非 Markdown 与菜单禁用态一致。
@@ -8513,6 +8558,7 @@ pub fn viewport_top_line(run: &WindowRun) -> u64 {
 ///
 /// `true` = 真的切换并重建了；`false` = 下标非法或与当前相同（什么都没做）。
 pub fn activate_document(hwnd: HWND, run: &mut WindowRun, index: usize) -> bool {
+    remember_active_folds(run);
     if !run.documents.switch_to(index) {
         return false;
     }
@@ -8547,6 +8593,7 @@ pub fn activate_document(hwnd: HWND, run: &mut WindowRun, index: usize) -> bool 
 /// 最后一个的「下一个」是第一个，反之亦然 —— 由 `Documents::cycle` 的取模
 /// 保证，`cycle_wraps_and_needs_more_than_one_buffer` 钉住它。
 fn cycle_tab(hwnd: HWND, run: &mut WindowRun, forward: bool) -> bool {
+    remember_active_folds(run);
     // 先取「切到哪儿」：`cycle` / `cycle_back` 内部会改 `active`，而
     // `activate_document` 要的是**目标下标**。两者不能混用 —— 直接调
     // `activate_document(next)` 会走两条不同的取模实现（这里一条、容器里一条），
@@ -9933,6 +9980,7 @@ pub fn reload_active(hwnd: HWND, run: &mut WindowRun) {
 }
 
 fn reload_document_at(hwnd: HWND, run: &mut WindowRun, index: usize) -> bool {
+    remember_active_folds(run);
     let Some(buf) = run.documents.buffers().get(index) else {
         return false;
     };
@@ -9956,6 +10004,7 @@ fn reload_document_at(hwnd: HWND, run: &mut WindowRun, index: usize) -> bool {
         .map(|e| e.editor.all_carets())
         .unwrap_or_default();
     let old_save_format = buf.save_format;
+    let old_folded = buf.folded_lines.clone();
     let old_untitled = buf.is_untitled();
     // 记住滚动到的行，重载后回到原处附近（用户「看着第 500 行」时文件被改，
     // 跳回第 1 行比留在附近更意外）。
@@ -9986,11 +10035,13 @@ fn reload_document_at(hwnd: HWND, run: &mut WindowRun, index: usize) -> bool {
     let editing = build_editing(&mut opened, readonly);
     let mut new_buffer = crate::documents::Buffer::new(opened, editing, path.clone());
     new_buffer.save_format = old_save_format;
+    new_buffer.folded_lines = old_folded;
     new_buffer.set_untitled(old_untitled);
     run.documents.replace_at(index, new_buffer);
     if index == run.documents.active_index() && run.outline.is_some() {
         run.outline_dirty = true;
         refresh_outline(run);
+        restore_active_folds(run);
     }
     if let Some(old) = old_caret {
         let doc_len = run
@@ -17152,23 +17203,83 @@ fn set_restore_session(on: bool) {
     RESTORE_SESSION.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// **P4**：把当前打开的标签收集成一份会话（只收**有路径**的缓冲）。
+/// **C17**：按工作区收集有路径的标签、真实光标/滚动、可见侧栏与折叠行。
 fn session_of(run: &WindowRun) -> Option<crate::session::Session> {
-    let paths: Vec<std::path::PathBuf> = run
+    let active_path = run.documents.active().map(|buffer| buffer.path());
+    let active_folds: Vec<u64> = run
+        .outline
+        .as_ref()
+        .map(|outline| {
+            outline
+                .folds
+                .units()
+                .iter()
+                .enumerate()
+                .filter(|(unit, _)| outline.set.is_folded(*unit))
+                .map(|(_, unit)| unit.head)
+                .collect()
+        })
+        .unwrap_or_default();
+    let buffers: Vec<&crate::documents::Buffer> = run
         .documents
         .buffers()
         .iter()
-        .filter(|b| !b.is_untitled())
-        .map(|b| b.path().to_path_buf())
-        .filter(|p| !p.as_os_str().is_empty())
+        .filter(|buffer| !buffer.is_untitled() && !buffer.path().as_os_str().is_empty())
         .take(crate::session::MAX_TABS)
         .collect();
-    if paths.is_empty() {
+    if buffers.is_empty() {
         return None;
     }
+    let active = active_path
+        .and_then(|path| buffers.iter().position(|buffer| buffer.path() == path))
+        .unwrap_or(run.documents.active_index().min(buffers.len() - 1));
+    let positions = buffers
+        .iter()
+        .enumerate()
+        .map(|(index, buffer)| {
+            let caret = buffer
+                .editing
+                .as_ref()
+                .map(|editing| editing.editor.caret)
+                .unwrap_or_default();
+            let (top_line, top_segment) = if index == active {
+                with_cell(|cell| {
+                    cell.state
+                        .as_ref()
+                        .map(|state| (state.viewport.top_line, state.viewport.top_seg))
+                        .unwrap_or((buffer.opened.view.top_line(), buffer.opened.view.top_segment()))
+                })
+            } else {
+                (buffer.opened.view.top_line(), buffer.opened.view.top_segment())
+            };
+            crate::session::Position {
+                anchor: caret.anchor,
+                head: caret.head,
+                top_line,
+                top_segment,
+            }
+        })
+        .collect();
+    let folds = buffers
+        .iter()
+        .enumerate()
+        .map(|(index, buffer)| {
+            if index == active {
+                active_folds.clone()
+            } else {
+                buffer.folded_lines.clone()
+            }
+        })
+        .collect();
     Some(crate::session::Session {
-        active: run.documents.active_index().min(paths.len() - 1),
-        paths,
+        workspace: run.workspace.root().to_path_buf(),
+        paths: buffers.iter().map(|buffer| buffer.path().to_path_buf()).collect(),
+        active,
+        positions,
+        folds,
+        tree_open: run.sidebar_open,
+        outline_open: run.outline.is_some(),
+        preview_open: run.preview.is_some(),
     })
 }
 
@@ -17182,31 +17293,81 @@ fn save_last_session(run: &WindowRun) {
     }
 }
 
-/// **P4**：启动时恢复上次的标签（`restore_session` 关着就什么都不做）。
+/// **C17**：启动时恢复当前工作区的完整阅读会话（`restore_session` 关着就不读）。
 ///
-/// 不存在的文件被跳过（用户可能把项目搬走了）；活动标签按**路径**找回，
-/// 找不到就停在最后打开的那个。
+/// 不存在或越出旧版工作区的文件会跳过并报告数量；活动标签按路径找回。光标按新长度
+/// 夹紧，滚动按可见位置恢复，折叠按标题行号恢复；显式改根不会读进另一工作区的标签。
 pub fn restore_last_session(hwnd: HWND, run: &mut WindowRun) {
     if !restore_session_enabled() {
         return;
     }
-    let Some(session) = crate::session::load() else {
+    let root = run.workspace.root().to_path_buf();
+    let same_workspace = |session: &crate::session::Session| {
+        session.workspace.as_os_str().is_empty()
+            || crate::workspace::Workspace::new(&session.workspace).root() == root.as_path()
+    };
+    let Some(session) = crate::session::load_for(&root)
+        .or_else(|| crate::session::load().filter(same_workspace))
+        .or_else(|| crate::session::load_legacy().filter(same_workspace))
+    else {
         return;
     };
-    for path in &session.paths {
-        if !path.exists() {
+    let legacy = session.workspace.as_os_str().is_empty();
+    let mut skipped = 0usize;
+    for (session_index, path) in session.paths.iter().enumerate() {
+        if !path.is_file() || (legacy && !path.starts_with(&root)) {
+            skipped += 1;
             continue;
         }
-        let s = path.to_string_lossy().into_owned();
-        let _ = open_into_window(hwnd, run, &s, false, true, None, false);
+        let text = path.to_string_lossy().into_owned();
+        let _ = open_into_window(hwnd, run, &text, false, true, None, false);
+        let Some(index) = run.documents.position_of(path) else {
+            skipped += 1;
+            continue;
+        };
+        let position = session.position(session_index);
+        let folded = session.folded_lines(session_index).to_vec();
+        if let Some(buffer) = run.documents.buffers_mut().get_mut(index) {
+            buffer.folded_lines = folded;
+            let len = buffer.len();
+            if let Some(editing) = buffer.editing.as_mut() {
+                let mut caret = crate::caret::Caret {
+                    anchor: position.anchor,
+                    head: position.head,
+                    goal: None,
+                };
+                caret.clamp(len);
+                editing.editor.set_carets(caret, Vec::new());
+            }
+        }
+        if position.top_line > 0 || position.top_segment > 0 {
+            apply_scroll(
+                hwnd,
+                run,
+                crate::scroll::ScrollRequest::ToPosition {
+                    line: position.top_line,
+                    seg: position.top_segment,
+                },
+            );
+        }
     }
     if let Some(path) = session.paths.get(session.active) {
         if let Some(index) = run.documents.position_of(path) {
-            if run.documents.active_index() != index {
-                run.documents.switch_to(index);
-                rebuild_after_switch(hwnd, run);
-            }
+            activate_document(hwnd, run, index);
         }
+    }
+    if session.tree_open && !run.sidebar_open {
+        toggle_sidebar(hwnd, run);
+    }
+    if session.outline_open && run.outline.is_none() && active_is_markdown(run) {
+        open_outline(hwnd, run);
+    }
+    if session.preview_open && run.preview.is_none() && active_is_markdown(run) {
+        open_preview(hwnd, run);
+    }
+    if skipped > 0 {
+        set_save_status(Some(format!("会话恢复：跳过 {skipped} 个不存在或不属于当前工作区的文件")));
+        invalidate(hwnd, DirtyRegion::status_only());
     }
 }
 
@@ -25356,6 +25517,82 @@ mod tests {
         assert_eq!(session.active, 1);
         assert_eq!(session.paths[0], files[0].path());
         // 关着时退出不写会话；开着时才写（这里只验证快照本身）。
+        drop(gate);
+    }
+
+    #[test]
+    fn workspace_session_restores_positions_folds_and_reports_missing_files() {
+        let gate = with_cell_test();
+        let old_restore = restore_session_enabled();
+        struct RestoreGuard(bool);
+        impl Drop for RestoreGuard {
+            fn drop(&mut self) {
+                set_restore_session(self.0);
+            }
+        }
+        let _restore = RestoreGuard(old_restore);
+        set_restore_session(true);
+        let store = projectdocs_testutil::TempDir::new("shell/app", "session-store");
+        let _store_override = crate::test_support::override_directory("session", store.path());
+        let root = projectdocs_testutil::TempDir::new("shell/app", "session-workspace");
+        let markdown = root.write("guide.md", b"# A\nbody\n## B\nbody\n");
+        let missing = root.write("missing.txt", b"gone\n");
+        let source = projectdocs_testutil::TempPath::with_ext(
+            "shell/app", "session-source", ".txt", b"source\n",
+        );
+        let mut run = run_with_one_document(&source);
+        open_workspace(run.hwnd, &mut run, root.path()).unwrap();
+        run.documents.active_mut().unwrap().set_untitled(true);
+        assert!(open_into_window(run.hwnd, &mut run, &markdown.to_string_lossy(), false, false, None, false));
+        assert!(open_into_window(run.hwnd, &mut run, &missing.to_string_lossy(), false, false, None, false));
+        let markdown_tab = run.documents.position_of(&markdown).unwrap();
+        activate_document(run.hwnd, &mut run, markdown_tab);
+        run.documents.active_mut().unwrap().editing.as_mut().unwrap().editor.caret = crate::caret::Caret {
+            anchor: 2,
+            head: 5,
+            goal: None,
+        };
+        apply_scroll(run.hwnd, &mut run, crate::scroll::ScrollRequest::ToLine(1));
+        open_outline(run.hwnd, &mut run);
+        outline_fold_at(run.hwnd, &mut run, 1, Some(true));
+        assert_eq!(run.outline.as_ref().unwrap().set.count(), 1, "{:?}", run.outline.as_ref().unwrap().folds.units());
+        open_preview(run.hwnd, &mut run);
+        let saved = session_of(&run).unwrap();
+        assert!(saved.folded_lines(saved.active).contains(&2), "{saved:?}");
+        assert!(crate::session::save(&saved));
+
+        let other = projectdocs_testutil::TempDir::new("shell/app", "session-other");
+        let other_file = other.write("other.txt", b"other\n");
+        assert!(crate::session::save(&crate::session::Session {
+            workspace: other.path().to_path_buf(),
+            paths: vec![other_file.clone()],
+            ..crate::session::Session::default()
+        }));
+        std::fs::remove_file(&missing).unwrap();
+        let mut restored = run_with_one_document(&source);
+        open_workspace(restored.hwnd, &mut restored, root.path()).unwrap();
+        restore_last_session(restored.hwnd, &mut restored);
+        assert_eq!(restored.documents.active().unwrap().path(), markdown);
+        assert!(restored.documents.position_of(&other_file).is_none());
+        let editor = restored.documents.active().unwrap().editing.as_ref().unwrap();
+        assert_eq!((editor.editor.caret.anchor, editor.editor.caret.head), (2, 5));
+        assert!(restored.preview.is_some());
+        assert!(restored.outline.as_ref().unwrap().set.is_folded(1));
+        assert!(with_cell(|cell| cell
+            .state
+            .as_ref()
+            .unwrap()
+            .save_status
+            .as_ref()
+            .is_some_and(|status| status.contains("跳过 1"))));
+
+        std::fs::write(&markdown, b"# A\n").unwrap();
+        let mut shortened = run_with_one_document(&source);
+        open_workspace(shortened.hwnd, &mut shortened, root.path()).unwrap();
+        restore_last_session(shortened.hwnd, &mut shortened);
+        let editor = shortened.documents.active().unwrap().editing.as_ref().unwrap();
+        assert!(editor.editor.caret.head <= 4);
+        assert!(!shortened.outline.as_ref().unwrap().set.is_folded(1));
         drop(gate);
     }
 

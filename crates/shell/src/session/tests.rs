@@ -4,54 +4,126 @@ fn p(s: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
-#[test]
-fn the_session_round_trips_through_text() {
-    let session = Session {
-        paths: vec![p(r"C:\a\main.rs"), p(r"C:\b with space\lib.rs")],
+fn complete_session(root: &Path) -> Session {
+    Session {
+        workspace: root.to_path_buf(),
+        paths: vec![root.join("main.rs"), root.join("文档 with space.md")],
         active: 1,
-    };
-    let text = text(&session);
-    assert_eq!(text, "active 1\nC:\\a\\main.rs\nC:\\b with space\\lib.rs\n");
-    assert_eq!(parse(&text), Some(session));
-}
-
-#[test]
-fn a_bad_session_is_none_rather_than_partial() {
-    assert_eq!(parse(""), None);
-    assert_eq!(parse("active 0\n"), None, "没有路径");
-    assert_eq!(parse("C:\\a\n"), None, "缺 active 头");
-    assert_eq!(parse("active x\nC:\\a\n"), None);
-    // active 越界 → 夹到最后一个（不是丢弃整份会话）。
-    let s = parse("active 9\nC:\\a\nC:\\b\n").unwrap();
-    assert_eq!(s.active, 1);
-    // 空行被跳过。
-    let s = parse("active 0\n\nC:\\a\n\n").unwrap();
-    assert_eq!(s.paths, vec![p(r"C:\a")]);
-}
-
-#[test]
-fn the_session_has_a_tab_cap() {
-    let mut s = String::from("active 0\n");
-    for i in 0..(MAX_TABS + 5) {
-        s.push_str(&format!("C:\\f{i}\n"));
+        positions: vec![
+            Position {
+                anchor: 2,
+                head: 8,
+                top_line: 40,
+                top_segment: 2,
+            },
+            Position {
+                anchor: 99,
+                head: 90,
+                top_line: 12,
+                top_segment: 0,
+            },
+        ],
+        folds: vec![vec![], vec![3, 7, 20]],
+        tree_open: true,
+        outline_open: true,
+        preview_open: true,
     }
-    let got = parse(&s).unwrap();
-    assert_eq!(got.paths.len(), MAX_TABS);
 }
 
 #[test]
-fn saving_and_loading_uses_the_given_path() {
+fn version_two_round_trips_the_complete_reading_session() {
+    let session = complete_session(Path::new(r"C:\work"));
+    let encoded = text(&session);
+    assert!(encoded.starts_with("version 2\nworkspace C:\\work\n"));
+    assert!(encoded.contains("position 99 90 12 0\n"));
+    assert!(encoded.contains("folds 3,7,20\n"));
+    assert_eq!(parse(&encoded), Some(session));
+}
+
+#[test]
+fn the_legacy_session_is_still_readable() {
+    let legacy = "active 9\nC:\\a\\main.rs\n\nC:\\b with space\\lib.rs\n";
+    let parsed = parse(legacy).unwrap();
+    assert_eq!(
+        parsed.paths,
+        vec![p(r"C:\a\main.rs"), p(r"C:\b with space\lib.rs")]
+    );
+    assert_eq!(parsed.active, 1, "旧格式越界下标夹到最后一个");
+    assert_eq!(parsed.position(0), Position::default());
+    assert!(parsed.workspace.as_os_str().is_empty());
+}
+
+#[test]
+fn a_bad_or_oversized_session_is_rejected_without_partial_state() {
+    for bad in [
+        "",
+        "active 0\n",
+        "C:\\a\n",
+        "version 1\n",
+        "version 2\nworkspace C:\\a\nactive x\n",
+        "version 2\nworkspace C:\\a\nactive 0\nposition 0 0 0 0\n",
+        "version 2\nworkspace C:\\a\nactive 0\ntab C:\\a\nfolds nope\n",
+    ] {
+        assert_eq!(parse(bad), None, "应拒绝损坏会话：{bad:?}");
+    }
+}
+
+#[test]
+fn tabs_and_folds_are_bounded() {
+    let root = Path::new(r"C:\cap");
+    let mut session = Session {
+        workspace: root.to_path_buf(),
+        ..Session::default()
+    };
+    for index in 0..(MAX_TABS + 5) {
+        session.paths.push(root.join(format!("f{index}")));
+    }
+    session.folds = vec![(0..2000).collect(); MAX_TABS];
+    let parsed = parse(&text(&session)).unwrap();
+    assert_eq!(parsed.paths.len(), MAX_TABS);
+    assert_eq!(
+        parsed.folds.iter().map(Vec::len).sum::<usize>(),
+        MAX_FOLDS_TOTAL
+    );
+    assert!(
+        parsed
+            .folds
+            .iter()
+            .all(|folds| folds.len() <= MAX_FOLDS_PER_TAB)
+    );
+}
+
+#[test]
+fn saving_replaces_an_existing_file_and_loads_the_same_workspace() {
     let dir = projectdocs_testutil::TempDir::new("shell/session", "roundtrip");
     let path = dir.path().join("session.txt");
-    let session = Session {
-        paths: vec![p(r"C:\x\a.txt")],
-        active: 0,
-    };
-    assert!(save_at(&path, &session).is_ok());
-    assert_eq!(load_at(&path), Some(session));
-    // 空会话不写盘（返回错误而不是留下一个空文件）。
+    let session = complete_session(dir.path());
+    save_at(&path, &session).unwrap();
+    assert_eq!(load_at(&path), Some(session.clone()));
+
+    let mut changed = session;
+    changed.active = 0;
+    save_at(&path, &changed).unwrap();
+    assert_eq!(load_at(&path), Some(changed), "Windows 覆盖旧会话不能失败");
     assert!(save_at(&path, &Session::default()).is_err());
-    // 坏文件 → None。
     std::fs::write(&path, "garbage").unwrap();
     assert_eq!(load_at(&path), None);
+    std::fs::write(&path, vec![b'x'; MAX_BYTES as usize + 1]).unwrap();
+    assert_eq!(load_at(&path), None);
+}
+
+#[test]
+fn different_workspaces_have_different_files() {
+    let store = projectdocs_testutil::TempDir::new("shell/session", "isolated-store");
+    let _override = crate::test_support::override_directory("session", store.path());
+    let dir = projectdocs_testutil::TempDir::new("shell/session", "workspace-keys");
+    let first = dir.subdir("one");
+    let second = dir.subdir("two");
+    let a = file_for(&first).unwrap();
+    let b = file_for(&second).unwrap();
+    assert_ne!(a, b);
+    save_at(&a, &complete_session(&first)).unwrap();
+    save_at(&b, &complete_session(&second)).unwrap();
+    assert_eq!(load_for(&first).unwrap().workspace, first);
+    assert_eq!(load_for(&second).unwrap().workspace, second);
 }

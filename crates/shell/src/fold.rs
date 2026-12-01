@@ -667,7 +667,8 @@ impl Folds {
     ///
     /// `None` = 那个单元当前不可见（被祖先折着）。
     pub fn unit_of_node(&self, node: usize) -> Option<usize> {
-        self.units.iter().position(|u| u.head == node as u64)
+        // `units()` 与大纲节点同序且一一对应；标题行号不是节点下标。
+        self.units.get(node).map(|_| node)
     }
 
     // ── 状态变更 ────────────────────────────────────────────────────

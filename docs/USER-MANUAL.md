@@ -294,7 +294,7 @@ editor.exe --wait F:\work\myapp\README.md
 | 文件树 | `Ctrl+B` 后单击文件 |
 | 项目搜索 | `Ctrl+Shift+F` 后在结果里按 `Enter` / 单击 |
 | 最近文件 | `Ctrl+P`（空查询时默认列出最近文件） |
-| 恢复会话 | 设置 `restore_session=true` 后，下次启动恢复上次的标签 |
+| 恢复会话 | 设置 `restore_session=true` 后，按工作区恢复标签、活动项、光标/选区、滚动、侧栏与折叠 |
 
 打开失败的文件**也会**有一个标签：标题后缀 `（打不开）`，正文区写明原因，状态栏整行变成
 `<文件名> — 打开失败：<原因>`。
@@ -844,7 +844,7 @@ Markdown 文件按语法着色：标题、列表符号、引用、行内代码�
 | `tabs.close_button` | 枚举：`active` `always` `hover` | `active` | 立即 | ✅ | 关闭格显示时机 |
 | `recent.max` | 整数 1–50 | `30` | 立即 | ✅ | 最近文件条数 |
 | `window.remember_geometry` | 开关 | `true` | 立即 | ✅ | 退出时记住窗口位置/尺寸 |
-| `restore_session` | 开关 | `false` | 需重启 | ✅ | 启动恢复上次的标签（光标位置暂不恢复） |
+| `restore_session` | 开关 | `false` | 需重启 | ✅ | 按工作区恢复完整阅读会话（含光标、滚动、侧栏与折叠） |
 
 #### 文件树 / 大纲 / 预览（7）
 
@@ -1076,9 +1076,12 @@ $p.CloseMainWindow(); $p.WaitForExit(); $p.HasExited   # → True
 
 ### 11.2 会话恢复（`restore_session`）
 
-- 开启后，退出时把「打开的文件路径 + 活动标签」写进 `session.txt`；下次启动自动恢复这些标签。
-- 只恢复文件路径，**不恢复光标位置 / 选区 / 滚动位置**。
-- 最多 20 个路径；不存在的路径会被跳过。
+- 开启后，退出时按工作区保存标签顺序、活动路径、光标/选区、滚动位置、树/大纲/预览开关与折叠标题行；下次打开同一工作区自动恢复。
+- C17 起使用 `%LOCALAPPDATA%\ProjectDocs\sessions\` 下的版本 2 文件与 `last.txt` 指针；不同工作区互不覆盖，显式打开另一个目录不会被最近会话抢回。
+- 旧版 `session.txt` 的「active N + 每行路径」仍可读取，旧路径若不属于当前根会跳过。
+- 最多 20 个标签、每个最多 512 条折叠且总共最多 4096 条；文件最大 1 MiB。损坏或超限输入按没有会话处理，不使用半截状态。
+- 不存在的文件会跳过，状态栏报告数量；外部变短后光标安全夹紧，已删除标题的折叠不会错套到别的节点。
+- 会话使用同目录临时文件 + 原子替换，覆盖旧会话在 Windows 上同样有效。
 - 该项是「需重启」设置：在设置页改完要重启才生效。
 
 ### 11.3 记住窗口位置（`window.remember_geometry`）
@@ -1365,8 +1368,7 @@ A：打开设置页（`Ctrl+,`），`Ctrl+Backspace` 全部恢复默认；单项
 也可以直接删掉 `%LOCALAPPDATA%\ProjectDocs\settings.txt`（下一次启动回到全默认）。
 
 **Q：怎么把主题固定成 light？**
-A：目前启动主题只认 `PDC_THEME`：`setx PDC_THEME light`（新开终端生效），或在快捷方式里设置环境变量。
-无阅读面板时的 `F6` 与设置页的 `theme` 只影响当前会话（见 [8.4](#84-写了但没读回的键主题--软换行--缩进)）。
+A：在设置页把 `theme` 改为 `light` 即可，立即生效并跨重启保持；也可用 `setx PDC_THEME light`（新开终端生效），环境变量优先级更高。详见 [8.4](#84-启动读回与优先级)。
 
 **Q：Markdown 预览是不是完整浏览器？**
 A：不是。它是本地自绘预览，不执行 HTML/JavaScript、不访问网络；本地链接可在当前窗口导航，
@@ -1387,7 +1389,7 @@ A：用 `--select a:b`、`--lines a:b`、`--json`，或 `--diff`。完整配方�
 | 设置 | `%LOCALAPPDATA%\ProjectDocs\settings.txt` | `key=value` 文本，≤ 64 KiB |
 | 崩溃备份 | `%LOCALAPPDATA%\ProjectDocs\backup\*.pdcbak` | 未保存内容的全文快照 |
 | 最近文件 | `%LOCALAPPDATA%\ProjectDocs\recent\w-<hash>.txt` | 每个工作区一份，一行一个绝对路径 |
-| 会话 | `%LOCALAPPDATA%\ProjectDocs\session.txt` | `active N` + 一行一个路径 |
+| 会话 | `%LOCALAPPDATA%\ProjectDocs\sessions\<工作区哈希>.txt` + `last.txt` | 版本 2：根、标签、位置、侧栏与折叠；旧 `session.txt` 可读 |
 | 窗口位置 | `%LOCALAPPDATA%\ProjectDocs\window.txt` | 单行 `x y w h` |
 | 行索引侧车 | 与文档同目录的 `<文件名>.pdindex` | 固定头 + 锚点数组；可安全删除（会自动重建） |
 | 行锚点侧车 | 与文档同目录的 `<文件名>.pdlines` | 细粒度行锚点（`--lines` / `--replace` 用） |
@@ -1399,7 +1401,8 @@ A：用 `--select a:b`、`--lines a:b`、`--json`，或 `--diff`。完整配方�
 
 | 名称 | 作用 | 优先级 |
 |---|---|---|
-| `PDC_THEME` | 启动主题：`dark` / `light` / `solarized-dark` / `high-contrast` / `monokai` | 高于设置文件（设置文件里的 `theme` 启动时不读） |
+| `PDC_THEME` | 启动主题：`dark` / `light` / `solarized-dark` / `high-contrast` / `monokai` | 高于设置文件 `theme` |
+| `PDC_WRAP` | 启动软换行：`1/true/yes` 开，`0/false/no` 关 | 低于 CLI，高于设置文件 `wrap` |
 | `PDC_CHROME` | 窗口外观：`modern` / `classic` | `--chrome` 高于它 |
 | `PDC_USE_SPACES` | 缩进用空格还是 Tab：`1/true/yes/spaces` → 空格；`0/false/no/tabs` → Tab；其他值 = 按语言 | 高于设置文件 |
 | `PDC_TAB_WIDTH` | Tab 宽度（1–16，非法值当作没设） | 高于设置文件 |

@@ -111,6 +111,8 @@ pub struct Buffer {
     pub(crate) untitled: bool,
     /// **E16**：下次保存的目标格式（`None` = 按源编码 / 源 EOL 原样写）。
     pub(crate) save_format: crate::save_format::SaveFormat,
+    /// 本标签折叠标题的 0 基行号；切换标签与会话恢复共用。
+    pub(crate) folded_lines: Vec<u64>,
 }
 
 /// **E05**：两个路径是否指向同一文件（字面 → 规范化 → Windows 大小写）。
@@ -156,6 +158,7 @@ impl Buffer {
             path,
             untitled: false,
             save_format: crate::save_format::defaults(),
+            folded_lines: Vec::new(),
         }
     }
 

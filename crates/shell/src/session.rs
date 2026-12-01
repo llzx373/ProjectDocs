@@ -1,111 +1,327 @@
-//! **P4**：上次会话的标签列表（`restore_session`）。
+//! 按工作区保存的阅读会话：标签、活动项、光标、滚动、侧栏与折叠。
 //!
-//! # 存什么、不存什么
-//!
-//! 只存**文件路径 + 活动标签下标**：这两样决定了「下次启动看到哪些标签、停在哪一个」。
-//! 光标位置暂不恢复（它要按字节偏移存、还要在文件被外部改短时夹回来）—— 页面与
-//! README 都如实这么写。
-//!
-//! # 格式
-//!
-//! ```text
-//! active 1
-//! C:\a\main.rs
-//! C:\b\lib.rs
-//! ```
-//!
-//! 第一行说活动标签，其余一行一个路径。路径里不会有 `\n`（Windows 文件名非法），
-//! 所以「一行一个」不是猜想。解析失败的整份会话按「没有会话」处理 —— 启动时宁可
-//! 少恢复几个标签，也不要因为一行坏数据把它后面的都不恢复。
+//! 版本 2 使用带标签的 UTF-8 文本；旧的 `active N + 每行路径` 仍可读取。
+//! 每个工作区有独立文件，最近工作区另有原子写入的指针。输入文件、标签数和折叠数
+//! 都有硬上限；损坏输入按没有会话处理，不用半截状态启动。
 
 use std::path::{Path, PathBuf};
 
-/// 一次会话最多记多少个标签（防止手扩的会话文件把启动拖成 N 次 IO）。
+pub const VERSION: u64 = 2;
 pub const MAX_TABS: usize = 20;
+pub const MAX_FOLDS_PER_TAB: usize = 512;
+pub const MAX_FOLDS_TOTAL: usize = 4096;
+pub const MAX_BYTES: u64 = 1024 * 1024;
 
-/// 一次会话。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Position {
+    pub anchor: u64,
+    pub head: u64,
+    pub top_line: u64,
+    pub top_segment: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Session {
-    /// 打开过的文件（按标签顺序）。
+    pub workspace: PathBuf,
     pub paths: Vec<PathBuf>,
-    /// 活动标签下标（越界时解析阶段夹回来）。
     pub active: usize,
+    pub positions: Vec<Position>,
+    /// 每个标签里折叠标题的 0 基行号；比节点下标更能承受外部内容变化。
+    pub folds: Vec<Vec<u64>>,
+    pub tree_open: bool,
+    pub outline_open: bool,
+    pub preview_open: bool,
 }
 
-/// 会话文件路径：`%LOCALAPPDATA%\ProjectDocs\session.txt`。
+impl Session {
+    pub fn position(&self, index: usize) -> Position {
+        self.positions.get(index).copied().unwrap_or_default()
+    }
+
+    pub fn folded_lines(&self, index: usize) -> &[u64] {
+        self.folds.get(index).map(Vec::as_slice).unwrap_or(&[])
+    }
+}
+
+/// 旧版默认文件；只用于兼容没有工作区键的历史会话。
 pub fn file() -> Option<PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA")?;
-    Some(
-        PathBuf::from(base)
-            .join("ProjectDocs")
-            .join("session.txt"),
-    )
+    Some(base()?.join("session.txt"))
 }
 
-/// 会话 → 文件文本。
+fn base() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(directory) = crate::test_support::directory("session") {
+        return Some(directory);
+    }
+    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("ProjectDocs"))
+}
+
+fn directory() -> Option<PathBuf> {
+    Some(base()?.join("sessions"))
+}
+
+fn last_file() -> Option<PathBuf> {
+    Some(directory()?.join("last.txt"))
+}
+
+fn workspace_key(root: &Path) -> String {
+    let text = root.to_string_lossy().replace('/', "\\");
+    #[cfg(windows)]
+    let text = text.to_lowercase();
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}.txt")
+}
+
+pub fn file_for(root: &Path) -> Option<PathBuf> {
+    Some(directory()?.join(workspace_key(root)))
+}
+
 pub fn text(session: &Session) -> String {
-    let mut out = format!("active {}\n", session.active);
-    for p in session.paths.iter().take(MAX_TABS) {
-        out.push_str(&p.to_string_lossy());
+    let mut out = format!(
+        "version {VERSION}\nworkspace {}\nactive {}\ntree {}\noutline {}\npreview {}\n",
+        session.workspace.to_string_lossy(),
+        session.active,
+        u8::from(session.tree_open),
+        u8::from(session.outline_open),
+        u8::from(session.preview_open),
+    );
+    let mut fold_budget = MAX_FOLDS_TOTAL;
+    for (index, path) in session.paths.iter().take(MAX_TABS).enumerate() {
+        out.push_str("tab ");
+        out.push_str(&path.to_string_lossy());
+        out.push('\n');
+        let position = session.position(index);
+        out.push_str(&format!(
+            "position {} {} {} {}\n",
+            position.anchor, position.head, position.top_line, position.top_segment
+        ));
+        out.push_str("folds ");
+        let mut written = 0usize;
+        for line in session
+            .folded_lines(index)
+            .iter()
+            .take(MAX_FOLDS_PER_TAB.min(fold_budget))
+        {
+            if written > 0 {
+                out.push(',');
+            }
+            out.push_str(&line.to_string());
+            written += 1;
+        }
+        fold_budget -= written;
         out.push('\n');
     }
     out
 }
 
-/// 文件文本 → 会话；不合法（没有路径 / 第一行不是 `active N`）→ `None`。
 pub fn parse(text: &str) -> Option<Session> {
+    if text.starts_with("active ") {
+        return parse_legacy(text);
+    }
+    let mut lines = text
+        .lines()
+        .map(|line| line.strip_suffix('\r').unwrap_or(line));
+    if lines.next()?.trim() != format!("version {VERSION}") {
+        return None;
+    }
+    let workspace = lines.next()?.strip_prefix("workspace ")?.trim_end();
+    let active = lines
+        .next()?
+        .strip_prefix("active ")?
+        .trim()
+        .parse::<usize>()
+        .ok()?;
+    let mut session = Session {
+        workspace: PathBuf::from(workspace),
+        active,
+        ..Session::default()
+    };
+    let mut current: Option<usize> = None;
+    let mut total_folds = 0usize;
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(value) = line.strip_prefix("tree ") {
+            session.tree_open = parse_flag(value)?;
+            continue;
+        }
+        if let Some(value) = line.strip_prefix("outline ") {
+            session.outline_open = parse_flag(value)?;
+            continue;
+        }
+        if let Some(value) = line.strip_prefix("preview ") {
+            session.preview_open = parse_flag(value)?;
+            continue;
+        }
+        if let Some(path) = line.strip_prefix("tab ") {
+            if !path.is_empty() && session.paths.len() < MAX_TABS {
+                session.paths.push(PathBuf::from(path));
+                session.positions.push(Position::default());
+                session.folds.push(Vec::new());
+                current = Some(session.paths.len() - 1);
+            } else {
+                current = None;
+            }
+            continue;
+        }
+        if let Some(value) = line.strip_prefix("position ") {
+            let Some(index) = current else { continue };
+            let fields: Vec<&str> = value.split_whitespace().collect();
+            if fields.len() != 4 {
+                return None;
+            }
+            session.positions[index] = Position {
+                anchor: fields[0].parse().ok()?,
+                head: fields[1].parse().ok()?,
+                top_line: fields[2].parse().ok()?,
+                top_segment: fields[3].parse().ok()?,
+            };
+            continue;
+        }
+        if let Some(value) = line.strip_prefix("folds ") {
+            let Some(index) = current else { continue };
+            let folds = &mut session.folds[index];
+            for field in value.split(',').filter(|field| !field.is_empty()) {
+                let line = field.parse::<u64>().ok()?;
+                if folds.len() < MAX_FOLDS_PER_TAB && total_folds < MAX_FOLDS_TOTAL {
+                    folds.push(line);
+                    total_folds += 1;
+                }
+            }
+            folds.sort_unstable();
+            folds.dedup();
+            continue;
+        }
+        return None;
+    }
+    if session.paths.is_empty() {
+        return None;
+    }
+    session.active = session.active.min(session.paths.len() - 1);
+    Some(session)
+}
+
+fn parse_flag(value: &str) -> Option<bool> {
+    match value.trim() {
+        "0" => Some(false),
+        "1" => Some(true),
+        _ => None,
+    }
+}
+
+fn parse_legacy(text: &str) -> Option<Session> {
     let mut lines = text.lines();
-    let head = lines.next()?.trim();
-    let active = head.strip_prefix("active ")?.trim().parse::<usize>().ok()?;
-    let mut paths: Vec<PathBuf> = lines
-        .map(str::trim_end)
-        .filter(|l| !l.is_empty())
+    let active = lines
+        .next()?
+        .trim()
+        .strip_prefix("active ")?
+        .trim()
+        .parse::<usize>()
+        .ok()?;
+    let paths: Vec<PathBuf> = lines
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .filter(|line| !line.is_empty())
         .map(PathBuf::from)
         .take(MAX_TABS)
         .collect();
     if paths.is_empty() {
         return None;
     }
-    paths.truncate(MAX_TABS);
+    let active = active.min(paths.len() - 1);
     Some(Session {
-        active: active.min(paths.len() - 1),
         paths,
+        active,
+        ..Session::default()
     })
 }
 
-/// 写会话（先写临时文件再改名，失败保持旧文件）。
 pub fn save(session: &Session) -> bool {
-    match file() {
-        Some(path) => save_at(&path, session).is_ok(),
-        None => false,
+    let target = if session.workspace.as_os_str().is_empty() {
+        file()
+    } else {
+        file_for(&session.workspace)
+    };
+    let Some(target) = target else {
+        return false;
+    };
+    if save_at(&target, session).is_err() {
+        return false;
     }
+    if session.workspace.as_os_str().is_empty() {
+        return true;
+    }
+    last_file().is_some_and(|path| {
+        write_atomic(&path, session.workspace.to_string_lossy().as_bytes()).is_ok()
+    })
 }
 
-/// 从默认位置读会话。
 pub fn load() -> Option<Session> {
-    let path = file()?;
-    load_at(&path)
+    if let Some(root) = last_file()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .map(|text| PathBuf::from(text.trim_end()))
+    {
+        if let Some(session) = load_for(&root) {
+            return Some(session);
+        }
+    }
+    load_legacy()
 }
 
-/// [`save`] 的可注入版本（测试用临时目录）。
+pub fn load_for(root: &Path) -> Option<Session> {
+    load_at(&file_for(root)?)
+}
+
+pub fn load_legacy() -> Option<Session> {
+    load_at(&file()?)
+}
+
 pub fn save_at(path: &Path, session: &Session) -> Result<(), String> {
     if session.paths.is_empty() {
         return Err("空会话不写盘".into());
     }
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, text(session)).map_err(|e| e.to_string())?;
-    // 同一目录内的改名在 Windows 上也是原子的（`MoveFileEx` 语义），
-    // 且不会出现「读到一半的文件」。
-    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+    write_atomic(path, text(session).as_bytes())
 }
 
-/// [`load`] 的可注入版本。
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .ok_or_else(|| "会话路径没有父目录".to_string())?;
+    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let mut name = path
+        .file_name()
+        .map(std::ffi::OsString::from)
+        .unwrap_or_else(|| "session.txt".into());
+    name.push(format!(".pdcsession.{}", std::process::id()));
+    let temp = path.with_file_name(name);
+    let written = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&temp)?;
+        file.write_all(bytes)?;
+        file.sync_all()
+    })();
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error.to_string());
+    }
+    projectdocs_core::save::sys::replace_file(path, &temp)
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+        .map_err(|error| {
+            let _ = std::fs::remove_file(&temp);
+            error
+        })
+}
+
 pub fn load_at(path: &Path) -> Option<Session> {
-    let text = std::fs::read_to_string(path).ok()?;
-    parse(&text)
+    if std::fs::metadata(path).ok()?.len() > MAX_BYTES {
+        return None;
+    }
+    parse(&std::fs::read_to_string(path).ok()?)
 }
 
 #[cfg(test)]
