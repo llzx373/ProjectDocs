@@ -1037,6 +1037,22 @@ fn l2_makes_repeated_lookups_much_cheaper_than_the_first_one() {
     let _ = f;
 }
 
+#[test]
+fn nearby_l1_lines_do_not_build_an_entire_l2_region() {
+    let data = random_text(&mut Rng::new(0x0005_0000_0000_000D), 2 << 20);
+    let f = TempFile::new("l2-nearby", &data);
+    let mut doc = Document::open(f.path()).unwrap();
+    let mut idx = build(&mut doc);
+
+    let got = idx.offset_of_line_l2(8, &mut doc).unwrap();
+    assert_eq!(got, reference_offset_of_line(&data, 8));
+    assert!(!idx.has_l2(0), "第 8 行不需要为整个 L1 区间预建 L2");
+
+    let far = idx.total_lines().unwrap().saturating_sub(2);
+    let _ = idx.offset_of_line_l2(far, &mut doc).unwrap();
+    assert!(idx.has_l2(0), "远距离查询仍按需建立 L2");
+}
+
 /// 小的 `ensure_l2` × `offset_of_line` 与「一次性全扫」的答案必须逐行一致。
 #[test]
 fn l2_and_l1_agree_on_every_line() {

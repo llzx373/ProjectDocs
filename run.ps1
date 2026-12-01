@@ -54,7 +54,7 @@
 
     > 阶段四曾修复过一次 T3 全文扫描（见 `research/phase-4/T3-INVESTIGATION.md`）；
     > C15 改为有界位置读取后，光标与括号路径再次出现冷行首定位回退。
-    > C20 的原始标记见 `research/AI-WORKSPACE-READER-C20.json`，由 C22 修复。
+    > C20 的原始标记见 `research/AI-WORKSPACE-READER-C20.json`；C22 已修复并验收。
     > 阈值一个字没动（120 ms 从头到尾没变过）：先查启动路径，不要去改阈值。
 
     **不跑** `tb2`（1 TiB 稀疏文件要 20–30 秒，且它测的是偏移运算，不是回归判据）
@@ -353,8 +353,8 @@ if ($Verify) {
     # ⑤ **批次 0.7 + T3 调查**：T3（`main` →「可输入」）的硬断言 —— NFR-1.2 的 120 ms。
     #
     # C20 已把当前回退定位到 `prime_caret` 的重复冷行首定位，原始标记见
-    # `research/AI-WORKSPACE-READER-C20.json`。阈值仍是 120 ms，由 C22 修复；
-    # 不要为了通过验收调整阈值或挪动测量终点。
+    # `research/AI-WORKSPACE-READER-C20.json`。C22 已修复并通过三轮场景矩阵；
+    # 阈值仍是 120 ms，不要调整阈值或挪动测量终点。
     #
     # 与 ③④ 不同，这一项**必须解析 JSON**：`editor.exe --json --startuptime` 退出码
     # 永远 0（启动成功），判据只能看数字。三条缺一不可：
@@ -424,7 +424,7 @@ if ($Verify) {
                 $bad.Add("$t3Us µs > $t3BudgetUs µs（超 $ratio 倍）")
                 $verifyFailures.Add("T3 超预算：实测 $t3Us µs（$([math]::Round($t3Us / 1000.0, 0)) ms），预算 $t3BudgetUs µs（120 ms），超 $ratio 倍")
                 Write-Host "  ✗ T3 —— 实测 $t3Us µs（$([math]::Round($t3Us / 1000.0, 0)) ms），超预算 $ratio 倍" -ForegroundColor Red
-                Write-Host '    C20 已定位到 prime_caret 的重复冷行首定位，由 C22 修复。' -ForegroundColor Yellow
+                Write-Host '    对照 C20/C22 报告，检查冷行首定位与后台索引竞争是否回归。' -ForegroundColor Yellow
                 Write-Host '    先查启动路径与 C20 基线标记，不要改阈值。' -ForegroundColor Yellow
             }
 

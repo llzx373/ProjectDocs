@@ -1084,6 +1084,17 @@ fn backfilling_line_counts_keeps_the_tree_consistent() {
 }
 
 #[test]
+fn the_first_line_start_does_not_resolve_or_read_any_piece() {
+    let mut tree = PieceTree::open_whole(100);
+    let mut src = FnSource {
+        count: |_p: &Piece| panic!("第 0 行不需要数片段行尾"),
+        bytes: |_p: &Piece| panic!("第 0 行不需要读片段"),
+    };
+    assert_eq!(tree.offset_of_line(0, &mut src), Some(0));
+    assert!(!tree.lines_known(), "常量答案不能触发全文行数回填");
+}
+
+#[test]
 fn a_resolver_failure_makes_the_query_return_none() {
     let mut tree = PieceTree::open_whole(100);
     let mut src = FnSource {
@@ -1091,7 +1102,8 @@ fn a_resolver_failure_makes_the_query_return_none() {
         bytes: |_p: &Piece| None,
     };
     assert_eq!(tree.line_of_offset(50, &mut src), None);
-    assert_eq!(tree.offset_of_line(0, &mut src), None);
+    assert_eq!(tree.offset_of_line(0, &mut src), Some(0));
+    assert_eq!(tree.offset_of_line(1, &mut src), None);
 }
 
 // ── 5. P4a：锚点的读量断言与编辑之后的重新变未知 ────────────────────────

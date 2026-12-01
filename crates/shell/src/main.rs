@@ -3450,8 +3450,11 @@ fn run_with_title(
                 for f in &failed_extra {
                     eprintln!("editor {VERSION}：{f} 打不开（该标签里会显示原因）");
                 }
-                // **P4**：恢复上次会话（`restore_session` 关着时什么都不做）。
-                app::restore_last_session(run.hwnd, &mut run);
+            }
+
+            // T1 探针不恢复；T3 探针必须走真实恢复路径，只跳过额外命令行标签。
+            if !parsed.quit_after_first_frame {
+                app::restore_last_session_traced(run.hwnd, &mut run, Some(trace));
                 trace.mark("session_restore");
             }
 
@@ -3568,6 +3571,11 @@ fn run_with_title(
                     probe(&metrics, trace);
                 }
             }
+
+            // 全量索引是后台工作，但不能在首帧/可输入之前与可见行读取抢 IO。
+            // 这里只放行闸门，不等待；第一次真实按键仍不会 join 索引。
+            app::resume_startup_indexes(&mut run);
+            trace.mark("index_resume");
 
             // **E04**：T3 打点之后再补写「启动文件进最近列表」—— 文件 IO 不能
             // 算进「main → 可输入」。

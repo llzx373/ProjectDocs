@@ -34,6 +34,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::sync::mpsc;
 use std::thread::JoinHandle;
 
 use projectdocs_core::indexfile;
@@ -90,6 +91,8 @@ pub struct BackgroundIndex {
     /// 「关闭标签释放索引」与「结构体被 drop 了」之间的区别。测试通过
     /// `app::release_probe` 读它。
     released: Arc<AtomicBool>,
+    /// 首个启动目标的扫描闸门；`input_ready` 之后发送一次即释放。
+    start: Option<mpsc::Sender<()>>,
 }
 
 impl BackgroundIndex {
@@ -97,6 +100,15 @@ impl BackgroundIndex {
     ///
     /// `reader` 来自 [`Document::map_share`]：后台独占一个映射器，与 UI 线程互不干扰。
     pub fn spawn(doc: &Document) -> Self {
+        Self::spawn_inner(doc, false)
+    }
+
+    /// 首个启动目标使用：保留任务与进度，但把扫描留到 `input_ready` 之后。
+    pub fn spawn_paused(doc: &Document) -> Self {
+        Self::spawn_inner(doc, true)
+    }
+
+    fn spawn_inner(doc: &Document, paused: bool) -> Self {
         let build_inner = IndexBuild::new();
         build_inner.set_total(doc.len());
         let build = Arc::new(build_inner);
@@ -104,6 +116,12 @@ impl BackgroundIndex {
         let slot: Arc<Mutex<Option<Result<LineIndex, String>>>> = Arc::new(Mutex::new(None));
         let elapsed_us = Arc::new(AtomicU64::new(0));
         let released = Arc::new(AtomicBool::new(false));
+        let (start, start_rx) = if paused {
+            let (tx, rx) = mpsc::channel();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
 
         let mut reader = doc.map_share();
         let b = Arc::clone(&build);
@@ -115,6 +133,10 @@ impl BackgroundIndex {
         let handle = std::thread::Builder::new()
             .name("pdc-index".into())
             .spawn(move || {
+                // 只有启动目标会等待；释放端关闭通道也能让线程退出等待。
+                if let Some(start) = start_rx {
+                    let _ = start.recv();
+                }
                 // 后台线程没有 `Document`，所以走 `build_from_reader` ——
                 // 与 `IndexBuild::build` 是同一段扫描实现（共用 scan_all / finish）。
                 // `IndexBuild::build_from_reader` 只收 `&self`（进度/取消都是原子的），
@@ -145,6 +167,14 @@ impl BackgroundIndex {
             elapsed_us,
             handle: Some(handle),
             released,
+            start,
+        }
+    }
+
+    /// 放行等待中的首次扫描；重复调用无副作用。
+    pub fn resume(&mut self) {
+        if let Some(start) = self.start.take() {
+            let _ = start.send(());
         }
     }
 
@@ -201,6 +231,7 @@ impl BackgroundIndex {
     pub fn release(&mut self) {
         // 先置取消标志，再 join：反过来的话线程会在 join 期间继续扫完当前区间。
         self.build.cancel();
+        self.resume();
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -219,6 +250,7 @@ impl BackgroundIndex {
     /// 删掉 `Documents::close` 的 `release()` 那一行，测试**照样绿**。
     fn release_on_drop(&mut self) {
         self.build.cancel();
+        self.resume();
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -281,7 +313,12 @@ impl std::fmt::Debug for BackgroundIndex {
 /// 3. 未命中（含侧车不存在/损坏/不可信）→ 后台建索引。
 ///
 /// `enabled == false`（`--no-index`）时两步都不做。
-pub fn init(doc: &mut Document, enabled: bool, trace: &mut StartupTrace) -> InitialIndex {
+pub fn init(
+    doc: &mut Document,
+    enabled: bool,
+    defer_to_input_ready: bool,
+    trace: &mut StartupTrace,
+) -> InitialIndex {
     if !enabled {
         return InitialIndex::Disabled;
     }
@@ -301,7 +338,11 @@ pub fn init(doc: &mut Document, enabled: bool, trace: &mut StartupTrace) -> Init
         None => {
             // 侧车不存在 / 损坏 / 某一项不匹配 —— **静默重建**，不打扰用户。
             trace.mark(TRACE_INDEX_BACKGROUND_START);
-            InitialIndex::Background(BackgroundIndex::spawn(doc))
+            InitialIndex::Background(if defer_to_input_ready {
+                BackgroundIndex::spawn_paused(doc)
+            } else {
+                BackgroundIndex::spawn(doc)
+            })
         }
     }
 }
@@ -366,5 +407,44 @@ pub fn human_ms(us: u64) -> String {
         format!("{} ms", us / 1000)
     } else {
         format!("{:.1} ms", us as f64 / 1000.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn paused_document() -> (projectdocs_testutil::TempPath, Document) {
+        let file = projectdocs_testutil::TempPath::with_name(
+            "shell/index-worker",
+            "paused-index",
+            b"a\nb\nc\n",
+        );
+        let doc = Document::open(file.path()).unwrap();
+        (file, doc)
+    }
+
+    #[test]
+    fn a_paused_startup_index_only_scans_after_resume() {
+        let (_file, doc) = paused_document();
+        let mut background = BackgroundIndex::spawn_paused(&doc);
+        assert!(!background.is_done());
+        background.resume();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !background.is_done() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(background.is_done(), "放行之后索引必须完成");
+        assert!(background.take().unwrap().is_ok());
+    }
+
+    #[test]
+    fn releasing_a_paused_index_cancels_and_unblocks_the_thread() {
+        let (_file, doc) = paused_document();
+        let mut background = BackgroundIndex::spawn_paused(&doc);
+        background.release();
+        assert!(background.is_cancelled());
+        assert!(background.is_released());
+        assert!(background.is_done());
     }
 }

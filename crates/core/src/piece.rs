@@ -1043,6 +1043,10 @@ impl PieceTree {
         if total == 0 {
             return None;
         }
+        // 第 0 行是常量答案，不能为了回答它先扫完整份文件。
+        if line == 0 {
+            return Some(0);
+        }
         // 与 `line_of_offset` 同一条纪律：先把未知行数的片段补齐，之后全程只读下降。
         //
         // # 为什么这里仍然走 P3 的「补齐全部」
@@ -1082,9 +1086,6 @@ impl PieceTree {
         // 成本：`ensure_all_lines` 已经让每片的 `countable_lines()` 可信，所以只有
         // **最后那一片**要真的读字节（前面的片用行数直接跳过）。这正是旧实现想做的
         // 那件事，只是它把「片起点是行首」当成了前提。
-        if line == 0 {
-            return Some(0);
-        }
         let mut remaining = line;
         let mut at = 0u64;
         // 游标驱动（不是 `for chunk in chunks(0, total)`）：跨片 CRLF 的补偿会让

@@ -33,7 +33,7 @@
 [phase-5/RESULTS-multicursor.md](research/phase-5/RESULTS-multicursor.md)（**数字以那几份为准**）。
 下一阶段的候选见 [phase-4/PLAN.md §9](research/phase-4/PLAN.md)。
 
-> **当前产品收敛（2026-12-02）**：目标是“快速打开 AI 工作区、阅读文档和代码”，不是继续扩张编辑功能。完整需求编号、提交顺序与行为验收见 [AI-WORKSPACE-READER-PLAN.md](research/AI-WORKSPACE-READER-PLAN.md)。目录入口与稳定工作区根已由 C03/C04 交付；真实行列定位已由 C05 交付；项目搜索与过滤已由 C07/C08 交付；树/大纲/命令面板键盘导航已由 C09 交付；真实折叠正文与本地链接/锚点已由 C10/C11 交付；有界本地 PNG/JPEG 图片已由 C12 交付；全标签外部更新、文件树事件刷新和外部截断读取安全已由 C13–C15 交付；默认阅读模式与设置读回已由 C16 交付；按工作区恢复完整阅读会话已由 C17 交付；per-user 安装/卸载与终端/文件夹入口已由 C18 交付；有界括号配对已由 C19 交付；C20 已用[细分追踪与固定条件基线](research/AI-WORKSPACE-READER-C20.json)定位到重复冷行首定位；C21 已将 TSF、拖放登记移出首帧并合并 modern 窗口调用，[最终 T1/T2 p50 为 55.8/77.7 ms](research/AI-WORKSPACE-READER-C21.json)。T3 与冷索引回退由 C22–C24 修复并验收，历史“达标”数字不代表当前工作树。
+> **当前产品收敛（2026-12-02）**：目标是“快速打开 AI 工作区、阅读文档和代码”，不是继续扩张编辑功能。完整需求编号、提交顺序与行为验收见 [AI-WORKSPACE-READER-PLAN.md](research/AI-WORKSPACE-READER-PLAN.md)。目录入口与稳定工作区根已由 C03/C04 交付；真实行列定位已由 C05 交付；项目搜索与过滤已由 C07/C08 交付；树/大纲/命令面板键盘导航已由 C09 交付；真实折叠正文与本地链接/锚点已由 C10/C11 交付；有界本地 PNG/JPEG 图片已由 C12 交付；全标签外部更新、文件树事件刷新和外部截断读取安全已由 C13–C15 交付；默认阅读模式与设置读回已由 C16 交付；按工作区恢复完整阅读会话已由 C17 交付；per-user 安装/卸载与终端/文件夹入口已由 C18 交付；有界括号配对已由 C19 交付；C20 已用[细分追踪与固定条件基线](research/AI-WORKSPACE-READER-C20.json)定位到重复冷行首定位；C21 已将 TSF、拖放登记移出首帧并合并 modern 窗口调用，[最终 T1/T2 p50 为 55.8/77.7 ms](research/AI-WORKSPACE-READER-C21.json)。C22 已修复重复行解析与启动期索引竞争，[三轮 T3 矩阵最大 117.4 ms](research/AI-WORKSPACE-READER-C22.json)；冷索引回退由 C23/C24 修复并验收，历史“达标”数字不代表当前工作树。
 
 ### 现在能干什么
 

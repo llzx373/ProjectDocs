@@ -597,7 +597,7 @@ impl LineIndex {
         self.fine.contains_key(&region_start(region))
     }
 
-    /// **R5 的滚动路径入口**：保证 `line` 所在区域的 L2 已建立，然后返回它的行首偏移。
+    /// **R5 的滚动路径入口**：返回精确行首；近距离直接扫，远距离先建立该区域 L2。
     ///
     /// # 为什么滚动要用它而不是直接 `offset_of_line`
     ///
@@ -633,7 +633,13 @@ impl LineIndex {
             return Ok(None);
         };
         if !self.has_l2(anchor.byte_offset) {
-            // 建立这一区间的细锚点。失败（I/O）不算致命：退回只有 L1 的查询。
+            // 恢复会话常落在文件开头附近。这类查询直接扫几百行即可，
+            // 不能为了回答第 8 行先扫完整个 64 MiB L1 区间。
+            const DIRECT_LINE_SPAN: u64 = 256;
+            if line.saturating_sub(anchor.line_no) <= DIRECT_LINE_SPAN {
+                return Ok(self.offset_of_line(line, doc));
+            }
+            // 远距离或持续向前滚动仍按需建立细锚点。失败时退回只有 L1 的查询。
             self.ensure_l2(anchor.byte_offset, doc)?;
         }
         Ok(self.offset_of_line(line, doc))

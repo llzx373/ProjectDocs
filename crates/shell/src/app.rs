@@ -381,6 +381,26 @@ pub fn open_file_indexed(
     manual_tier: Option<projectdocs_text::Tier>,
     trace: &mut StartupTrace,
 ) -> OpenResult {
+    open_file_indexed_deferred(
+        path,
+        readonly,
+        visible_rows,
+        index_enabled,
+        manual_tier,
+        false,
+        trace,
+    )
+}
+
+fn open_file_indexed_deferred(
+    path: &str,
+    readonly: bool,
+    visible_rows: usize,
+    index_enabled: bool,
+    manual_tier: Option<projectdocs_text::Tier>,
+    defer_index: bool,
+    trace: &mut StartupTrace,
+) -> OpenResult {
     let file_name = std::path::Path::new(path)
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
@@ -434,7 +454,7 @@ pub fn open_file_indexed(
     // ── R4：行索引（侧车命中 / 后台在建 / 不建）──────────────────────
     // **这一步不等待任何后台工作**：`init` 要么命中侧车（微秒级读），
     // 要么起一个线程就走。它必须在首帧之前完成，但它的成本与首帧无关。
-    let index = match index_worker::init(&mut doc, index_enabled, trace) {
+    let index = match index_worker::init(&mut doc, index_enabled, defer_index, trace) {
         InitialIndex::Ready(idx) => IndexState::Ready(idx),
         InitialIndex::Background(b) => IndexState::Building(b),
         InitialIndex::Disabled => IndexState::Disabled,
@@ -476,7 +496,15 @@ fn open_initial_target(
     if std::path::Path::new(path).is_dir() {
         OpenResult::workspace(workspace.root(), visible_rows)
     } else {
-        open_file_indexed(path, readonly, visible_rows, index_enabled, manual_tier, trace)
+        open_file_indexed_deferred(
+            path,
+            readonly,
+            visible_rows,
+            index_enabled,
+            manual_tier,
+            true,
+            trace,
+        )
     }
 }
 
@@ -9314,6 +9342,12 @@ fn refresh_brackets(
     let Some(buffer) = run.documents.active_mut() else {
         return;
     };
+    let raw_offsets = buffer.opened.conformance.as_ref().is_some_and(|conformance| {
+        matches!(
+            conformance.encoding,
+            projectdocs_text::Encoding::Utf8 | projectdocs_text::Encoding::Utf8Bom
+        )
+    });
     let Some(doc) = buffer.opened.doc.as_mut() else {
         return;
     };
@@ -9326,11 +9360,25 @@ fn refresh_brackets(
         while group_end < rows.len() && rows[group_end].line_no == line {
             group_end += 1;
         }
-        let Some(start) = source.line_start(line) else {
-            row = group_end;
-            continue;
+        let visible_range = if raw_offsets {
+            visible_line_start(rows, line).map(|start| {
+                let end = start.saturating_add(u64::from(rows[group_end - 1].seg.end));
+                (start, end)
+            })
+        } else {
+            None
         };
-        let end = source.line_start(line + 1).unwrap_or_else(|| source.len());
+        let (start, end) = match visible_range {
+            Some(range) => range,
+            None => {
+                let Some(start) = source.line_start(line) else {
+                    row = group_end;
+                    continue;
+                };
+                let end = source.line_start(line + 1).unwrap_or_else(|| source.len());
+                (start, end)
+            }
+        };
         if end.saturating_sub(start) <= crate::brackets::MAX_LINE_BYTES as u64 {
             let bytes = crate::editor::read_span(&mut source, start, end);
             let mut spans = projectdocs_highlight::Spans::new();
@@ -9861,6 +9909,15 @@ pub fn blink_caret(hwnd: HWND, _run: &mut WindowRun) {
 /// 状态栏的矩形是 `[0, h - STATUS_BAR_HEIGHT) .. (w, h)`，只有那一条需要重画。
 ///
 /// 返回 `true` 表示后台已完成（调用方据此 `KillTimer`）。
+/// 放行首个启动目标的后台扫描；只发送非阻塞通知，不等待索引完成。
+pub fn resume_startup_indexes(run: &mut WindowRun) {
+    for buffer in run.documents.buffers_mut() {
+        if let IndexState::Building(background) = &mut buffer.opened.index {
+            background.resume();
+        }
+    }
+}
+
 pub fn poll_index(hwnd: HWND, run: &mut WindowRun, trace: &mut StartupTrace) -> bool {
     // **批次 1.1**：索引属于**当前文档**。单文档时这就是唯一那一个缓冲的索引。
     //
@@ -17453,7 +17510,16 @@ fn save_last_session(run: &WindowRun) {
 ///
 /// 不存在或越出旧版工作区的文件会跳过并报告数量；活动标签按路径找回。光标按新长度
 /// 夹紧，滚动按可见位置恢复，折叠按标题行号恢复；显式改根不会读进另一工作区的标签。
+#[cfg(test)]
 pub fn restore_last_session(hwnd: HWND, run: &mut WindowRun) {
+    restore_last_session_traced(hwnd, run, None);
+}
+
+pub fn restore_last_session_traced(
+    hwnd: HWND,
+    run: &mut WindowRun,
+    mut trace: Option<&mut StartupTrace>,
+) {
     if !restore_session_enabled() {
         return;
     }
@@ -17468,6 +17534,7 @@ pub fn restore_last_session(hwnd: HWND, run: &mut WindowRun) {
     else {
         return;
     };
+    prime_mark(&mut trace, "session_loaded");
     let legacy = session.workspace.as_os_str().is_empty();
     let mut skipped = 0usize;
     for (session_index, path) in session.paths.iter().enumerate() {
@@ -17477,6 +17544,7 @@ pub fn restore_last_session(hwnd: HWND, run: &mut WindowRun) {
         }
         let text = path.to_string_lossy().into_owned();
         let _ = open_into_window(hwnd, run, &text, false, true, None, false);
+        prime_mark(&mut trace, "session_tab_opened");
         let Some(index) = run.documents.position_of(path) else {
             skipped += 1;
             continue;
@@ -17497,14 +17565,16 @@ pub fn restore_last_session(hwnd: HWND, run: &mut WindowRun) {
             }
         }
         if position.top_line > 0 || position.top_segment > 0 {
-            apply_scroll(
+            apply_scroll_traced(
                 hwnd,
                 run,
                 crate::scroll::ScrollRequest::ToPosition {
                     line: position.top_line,
                     seg: position.top_segment,
                 },
+                trace.as_deref_mut(),
             );
+            prime_mark(&mut trace, "session_scrolled");
         }
     }
     if let Some(path) = session.paths.get(session.active) {
@@ -17512,6 +17582,7 @@ pub fn restore_last_session(hwnd: HWND, run: &mut WindowRun) {
             activate_document(hwnd, run, index);
         }
     }
+    prime_mark(&mut trace, "session_activated");
     if session.tree_open && !run.sidebar_open {
         toggle_sidebar(hwnd, run);
     }
@@ -19778,6 +19849,15 @@ fn startup_prefs() -> RuntimePrefs {
 /// 这样做的额外好处是**滚动天然被合并**：连按五次 PageDown 只会产生一次重排与一次重绘
 /// （邮箱里只留最后一个请求），而不会画五次中间帧。
 pub fn apply_scroll(hwnd: HWND, run: &mut WindowRun, request: crate::scroll::ScrollRequest) {
+    apply_scroll_traced(hwnd, run, request, None);
+}
+
+fn apply_scroll_traced(
+    hwnd: HWND,
+    run: &mut WindowRun,
+    request: crate::scroll::ScrollRequest,
+    mut trace: Option<&mut StartupTrace>,
+) {
     // **批次 4.2**：先把折叠映射与位图同步一次（**只在状态变了时才重建**，
     // 见 `sync_folds`）。之后这一帧里的所有换算都读同一张表。
     sync_folds(run);
@@ -19831,6 +19911,7 @@ pub fn apply_scroll(hwnd: HWND, run: &mut WindowRun, request: crate::scroll::Scr
         file_len,
     };
     let mut out = crate::scroll::scroll(&current, &mut ctx, request, wheel_lines);
+    prime_mark(&mut trace, "scroll_calculated");
     if render_folds.is_some_and(|folds| !folds.is_identity()) {
         let top_offset = out
             .viewport
@@ -19910,6 +19991,7 @@ pub fn apply_scroll(hwnd: HWND, run: &mut WindowRun, request: crate::scroll::Scr
     // （`UpdateWindow`），而 `paint` 读的就是 `AppState::colours` ——
     // 顺序反了会画出一帧「上一屏的颜色配这一屏的文本」。
     refresh_highlight(hwnd, run);
+    prime_mark(&mut trace, "scroll_highlight");
     // **批次 4.4**：预览跟着正文走（单向同步的接线点）。
     //
     // # 为什么挂在这里、而不是挂在滚轮消息上
@@ -19940,7 +20022,9 @@ pub fn apply_scroll(hwnd: HWND, run: &mut WindowRun, request: crate::scroll::Scr
     if preview_follows(&run) {
         refresh_preview(run);
     }
+    prime_mark(&mut trace, "scroll_preview");
     invalidate(hwnd, dirty);
+    prime_mark(&mut trace, "scroll_painted");
     if scroll_debug() {
         eprintln!("scroll move: top_line={new_top} bytes={bytes} status_changed={status_changed}");
     }
@@ -23066,6 +23150,31 @@ mod tests {
             &crate::settings_schema::Value::Bool(false),
         );
         assert!(with_cell(|cell| cell.state.as_ref().unwrap().bracket_px.is_empty()));
+        drop(gate);
+    }
+
+    #[test]
+    fn visible_brackets_reuse_rendered_offsets_instead_of_resolving_lines_again() {
+        let gate = with_cell_test();
+        let text = b"fn main() {\n    call([1, 2]);\n}\n";
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "bracket-visible-offsets",
+            ".rs",
+            text,
+        );
+        let mut run = run_with_one_document(&file);
+        let open = text.iter().position(|byte| *byte == b'[').unwrap() as u64;
+        run.documents.active_mut().unwrap().editing.as_mut().unwrap().editor.caret =
+            crate::caret::Caret::at(open);
+        refollow(run.hwnd, &mut run, 0);
+        assert_eq!(with_cell(|cell| cell.state.as_ref().unwrap().bracket_px.len()), 2);
+
+        let before = run.documents.active().unwrap().doc().unwrap().line_query_reads();
+        refresh_brackets(run.hwnd, &mut run, None);
+        let after = run.documents.active().unwrap().doc().unwrap().line_query_reads();
+        assert_eq!(after, before, "可见行已有偏移，刷新括号不能再解析行首");
+        assert_eq!(with_cell(|cell| cell.state.as_ref().unwrap().bracket_px.len()), 2);
         drop(gate);
     }
 
@@ -30740,6 +30849,42 @@ fn current_grid(hwnd: HWND) -> crate::caret::Grid {
     }
 }
 
+/// 从已排版视觉行还原缓冲行行首；解码后的 0 偏移在除第 0 行外不代表真实位置。
+fn visible_line_start(rows: &[projectdocs_text::RenderedRow], line: u64) -> Option<u64> {
+    let row = rows.iter().find(|row| row.line_no == line)?;
+    if row.offset == 0 && (row.line_no != 0 || row.seg.start != 0) {
+        return None;
+    }
+    row.offset.checked_sub(u64::from(row.seg.start))
+}
+
+struct VisibleTextSource<'a> {
+    source: &'a mut dyn crate::caret::TextSource,
+    rows: &'a [projectdocs_text::RenderedRow],
+}
+
+impl crate::caret::TextSource for VisibleTextSource<'_> {
+    fn len(&self) -> u64 {
+        self.source.len()
+    }
+
+    fn line_of(&mut self, offset: u64) -> Option<u64> {
+        self.source.line_of(offset)
+    }
+
+    fn line_start(&mut self, line: u64) -> Option<u64> {
+        visible_line_start(self.rows, line).or_else(|| self.source.line_start(line))
+    }
+
+    fn read(&mut self, offset: u64, want: u32) -> Vec<u8> {
+        self.source.read(offset, want)
+    }
+
+    fn total_lines(&mut self) -> u64 {
+        self.source.total_lines()
+    }
+}
+
 /// 只在启动追踪路径上包装文本来源；普通按键不付这些计时成本。
 struct StartupTextSource<'a, 'b> {
     source: &'a mut dyn crate::caret::TextSource,
@@ -30796,10 +30941,14 @@ fn caret_pixel(
     // 「一缓冲行 = 一屏幕行」，软换行之后不再成立）。不换行时两者逐值相同
     // （`unwrapped_visual_functions_match_the_buffer_line_versions` 钉住）。
     let mut src = crate::editor::DocSource::with_tail(doc, tail_line);
+    let mut visible = VisibleTextSource {
+        source: &mut src,
+        rows: &vp.rows,
+    };
     let rectangle = match trace {
         Some(trace) => {
             let mut traced = StartupTextSource {
-                source: &mut src,
+                source: &mut visible,
                 trace,
             };
             crate::caret::caret_rect_in(
@@ -30813,7 +30962,7 @@ fn caret_pixel(
             )
         }
         None => crate::caret::caret_rect_in(
-            &mut src,
+            &mut visible,
             &vp.rows,
             offset,
             char_w,
@@ -30842,7 +30991,8 @@ fn caret_pixel(
 ///
 /// 本函数补的就是这一格：按**当前**视口算一次光标矩形，然后由调用方标脏。
 /// 它不重排、不滚动；像素换算只读光标所在那一行（≤ `ROW_READ`）。行首定位
-/// 在缓存冷时仍可能扫描文件，C20 的 `caret_*` 标记单独记录这笔成本，留给 C22 修复。
+/// 在缓存冷时仍可能扫描文件；C22 已复用可见行偏移消除启动期的重复扫描，
+/// `caret_*` 标记继续保留作回归诊断。
 ///
 /// 切换标签也走它：`rebuild_after_switch` 不重排（每个缓冲保留自己的视口），
 /// 但光标必须换成新缓冲自己那个 —— 否则切过去之后屏幕上留着上一个文档的光标。
