@@ -39,6 +39,9 @@ pwsh -NoProfile -File installer\build-installer.ps1 -SkipBuild
 
 安装后创建：
 
+- 当前用户 `PATH` 中的安装目录；新终端可直接运行 `editor .`；重复安装不会重复添加；
+- 文件夹与目录背景的「使用 ProjectDocs 查看」右键入口，命令通过 `%V` 传递目录；
+- 常见文本/代码扩展名的 `OpenWithProgids` 选项，不更改已有默认关联；
 - 桌面 `ProjectDocs` 快捷方式；
 - 开始菜单 `ProjectDocs` 快捷方式；
 - Windows“已安装的应用”中的 ProjectDocs 卸载入口。
@@ -52,4 +55,16 @@ powershell -NoProfile -ExecutionPolicy Bypass `
   -File "$env:LOCALAPPDATA\Programs\ProjectDocs\uninstall.ps1"
 ```
 
-卸载只删除安装目录、快捷方式和卸载注册项，不删除用户文档、设置和日志。
+卸载只删除本安装器添加的 PATH/注册值、程序文件、快捷方式和卸载注册项，不删除其它值、用户文档、设置和日志。安装目录中若存在额外用户文件，会保留目录而不是递归删除。
+
+签名与 MOTW 边界不变：当前发行包没有 Authenticode 签名；首次运行网上下载文件的 Windows 安全提示与安装器无关，详见用户手册。
+
+## 无真实系统写入的验收
+
+先构建 release，然后运行：
+
+```powershell
+pwsh -NoProfile -File installer\test-install.ps1
+```
+
+测试在 `.pdc-tmp` 中模拟用户 PATH 和注册表，执行安装 → 新进程 `editor .` → 覆盖升级 → 卸载；同时覆盖预先存在的 PATH/ProgID、非递归目录清理。子进程的 `LOCALAPPDATA` 也指向测试目录，不写真实用户配置。

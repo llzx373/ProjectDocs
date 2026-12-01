@@ -1,10 +1,13 @@
 [CmdletBinding()]
 param(
     [switch]$Quiet,
-    [string]$Target = ''
+    [string]$Target = '',
+    [string]$SandboxDir = ''
 )
 
 if ([string]::IsNullOrWhiteSpace($Target)) { $Target = $PSScriptRoot }
+. (Join-Path $PSScriptRoot 'system.ps1')
+Set-PdcSandbox $SandboxDir
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -34,13 +37,40 @@ if ($running.Count -gt 0) {
     if ((@(Get-InstalledEditorProcess)).Count -gt 0) { throw '编辑器尚未关闭，卸载已取消。' }
 }
 
-$startMenu = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\ProjectDocs'
+$startMenu = if ($null -ne $PdcSandbox) {
+    Join-Path $PdcSandbox 'Start Menu\Programs\ProjectDocs'
+} else {
+    Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\ProjectDocs'
+}
+$desktop = if ($null -ne $PdcSandbox) {
+    Join-Path $PdcSandbox 'Desktop'
+} else {
+    [Environment]::GetFolderPath('Desktop')
+}
 Remove-Item (Join-Path $startMenu 'ProjectDocs.lnk') -Force -ErrorAction SilentlyContinue
-Remove-Item (Join-Path ([Environment]::GetFolderPath('Desktop')) 'ProjectDocs.lnk') -Force -ErrorAction SilentlyContinue
+Remove-Item (Join-Path $desktop 'ProjectDocs.lnk') -Force -ErrorAction SilentlyContinue
 Remove-Item $startMenu -Force -ErrorAction SilentlyContinue
-Remove-Item 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\ProjectDocs' -Recurse -Force -ErrorAction SilentlyContinue
+$state = Get-PdcState $Target
+if ($state.path_added) { Remove-PdcInstallPath $Target }
+Unregister-PdcShell $state
+Remove-PdcRegistryKey 'Software\Microsoft\Windows\CurrentVersion\Uninstall\ProjectDocs'
 
-$arguments = "/c ping 127.0.0.1 -n 2 >nul & rmdir /s /q `"$Target`""
+$payloadFiles = 'editor.exe', 'uninstall.ps1', 'system.ps1', 'install-state.json'
+if ($null -ne $PdcSandbox) {
+    foreach ($name in $payloadFiles) {
+        Remove-Item (Join-Path $Target $name) -Force -ErrorAction SilentlyContinue
+    }
+    # 不递归：目录里若还有用户文件就保留目录。
+    if (@(Get-ChildItem $Target -Force -ErrorAction SilentlyContinue).Count -eq 0) {
+        Remove-Item $Target -Force -ErrorAction SilentlyContinue
+    }
+    return
+}
+$removePayload = ($payloadFiles | ForEach-Object {
+    $path = Join-Path $Target $_
+    "if exist `"$path`" del /q `"$path`""
+}) -join ' & '
+$arguments = "/c ping 127.0.0.1 -n 2 >nul & $removePayload & rmdir `"$Target`""
 if (-not $Quiet) {
     Add-Type -AssemblyName System.Windows.Forms
     [void][System.Windows.Forms.MessageBox]::Show(

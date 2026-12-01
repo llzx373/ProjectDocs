@@ -1,12 +1,15 @@
 [CmdletBinding()]
 param(
     [switch]$Quiet,
-    [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'Programs\ProjectDocs')
+    [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'Programs\ProjectDocs'),
+    [string]$SandboxDir = ''
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $payload = $PSScriptRoot
+. (Join-Path $payload 'system.ps1')
+Set-PdcSandbox $SandboxDir
 $sourceEditor = Join-Path $payload 'editor.exe'
 $targetEditor = Join-Path $InstallDir 'editor.exe'
 $uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\ProjectDocs'
@@ -42,6 +45,11 @@ if ($running.Count -gt 0) {
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 Copy-Item $sourceEditor $targetEditor -Force
 Copy-Item (Join-Path $payload 'uninstall.ps1') (Join-Path $InstallDir 'uninstall.ps1') -Force
+Copy-Item (Join-Path $payload 'system.ps1') (Join-Path $InstallDir 'system.ps1') -Force
+$state = Get-PdcState $InstallDir
+$state.path_added = Add-PdcInstallPath $InstallDir $state.path_added
+$state = Register-PdcShell $targetEditor $state
+Save-PdcState $InstallDir $state
 
 $version = '0.1.0'
 $versionFile = Join-Path $payload 'version.txt'
@@ -56,10 +64,19 @@ function New-Shortcut([string]$Path) {
     $shortcut.Save()
 }
 
-$startMenu = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\ProjectDocs'
-New-Item -ItemType Directory -Force -Path $startMenu | Out-Null
+$startMenu = if ($null -ne $PdcSandbox) {
+    Join-Path $PdcSandbox 'Start Menu\Programs\ProjectDocs'
+} else {
+    Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\ProjectDocs'
+}
+$desktop = if ($null -ne $PdcSandbox) {
+    Join-Path $PdcSandbox 'Desktop'
+} else {
+    [Environment]::GetFolderPath('Desktop')
+}
+New-Item -ItemType Directory -Force -Path $startMenu, $desktop | Out-Null
 New-Shortcut (Join-Path $startMenu 'ProjectDocs.lnk')
-New-Shortcut (Join-Path ([Environment]::GetFolderPath('Desktop')) 'ProjectDocs.lnk')
+New-Shortcut (Join-Path $desktop 'ProjectDocs.lnk')
 
 $powerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $uninstallScript = Join-Path $InstallDir 'uninstall.ps1'

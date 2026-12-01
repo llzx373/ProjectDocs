@@ -30,7 +30,8 @@ Copy-Item $editor (Join-Path $packageDir 'editor.exe')
 Copy-Item (Join-Path $PSScriptRoot 'install.ps1') $packageDir
 Copy-Item (Join-Path $PSScriptRoot 'uninstall.ps1') $packageDir
 Copy-Item (Join-Path $PSScriptRoot 'install.cmd') $packageDir
-foreach ($name in 'install.ps1', 'uninstall.ps1') {
+Copy-Item (Join-Path $PSScriptRoot 'system.ps1') $packageDir
+foreach ($name in 'install.ps1', 'uninstall.ps1', 'system.ps1') {
     $path = Join-Path $packageDir $name
     $text = [IO.File]::ReadAllText($path, [Text.Encoding]::UTF8)
     [IO.File]::WriteAllText($path, $text, (New-Object Text.UTF8Encoding($true)))

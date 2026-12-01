@@ -101,6 +101,15 @@ ProjectDocs-0.1.0-win64-<commit>\
 
 解压到任意目录（不要放在需要管理员权限的目录，否则设置文件写不进去）。
 
+也可使用 `ProjectDocs-<版本>-win64-Setup.zip`：解压后运行 `install.cmd`，或执行 `install.cmd /Q` 静默安装。安装只写当前用户，无需管理员：
+
+- 安装到 `%LOCALAPPDATA%\Programs\ProjectDocs`，把该目录加入用户 `PATH`；新终端可直接执行 `editor .`。
+- 文件夹及目录背景的右键菜单添加「使用 ProjectDocs 查看」，通过 `%V` 把目录交给 C04 的工作区入口。
+- 为常见文本/代码扩展名添加 `OpenWithProgids` 的 ProjectDocs 选项，**不抢夺现有默认关联**。
+- 创建桌面/开始菜单快捷方式和“已安装的应用”卸载入口。覆盖升级幂等，不重复添加 PATH。
+
+卸载只移除本安装器添加的 PATH 项、shell 值和程序文件；已有 PATH、其它程序的关联、用户文档、设置和日志均保留。安装目录若有额外用户文件，不递归删除该目录。
+
 ### 2.3 从命令行启动
 
 ```powershell
