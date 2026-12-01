@@ -122,6 +122,7 @@ editor.exe F:\work\myapp\README.md
 editor.exe F:\work\myapp\src\main.rs:12
 
 # 一次打开多个文件：每个文件一个标签，最后一个是活动标签
+# 带值选项可放在文件前后；`--` 后的参数一律按字面路径处理
 editor.exe a.txt b.txt c.txt
 
 # 让进程等窗口关闭才退出（脚本 / AI 调用方用）

@@ -63,6 +63,8 @@ pub enum Action {
 pub struct ParsedArgs {
     /// 要执行的动作。
     pub action: Action,
+    /// 首个目标之后的有序位置参数；不包含任何选项或选项值。
+    pub additional_paths: Vec<String>,
     /// `--startuptime`：输出各阶段耗时。
     pub startuptime: bool,
     /// `--readonly`：以只读方式打开。
@@ -479,6 +481,7 @@ impl ParsedArgs {
     fn no_file() -> Self {
         Self {
             action: Action::NoFile,
+            additional_paths: Vec::new(),
             startuptime: false,
             readonly: false,
             no_index: false,
@@ -1054,6 +1057,7 @@ where
         let b = it.next().unwrap_or_default();
         return Ok(ParsedArgs {
             action: Action::Diff { a, b },
+            additional_paths: Vec::new(),
             startuptime,
             readonly,
             no_index,
@@ -1157,6 +1161,7 @@ where
         line: t.line,
         col: t.col,
     };
+    parsed.additional_paths = positionals.iter().skip(1).cloned().collect();
     parsed.startuptime = startuptime;
     parsed.readonly = readonly;
     parsed.no_index = no_index;
@@ -1312,54 +1317,14 @@ impl ParsedArgs {
     }
 }
 
-/// 位置参数之外的「多余文件」（`editor a b c` 的第 2..N 个）。
-///
-/// 必须在**解析之后**从原始 argv 里挑：`--quit-after-first-frame` 这类开关
-/// 不是位置参数，但它们也出现在 argv 里 —— 所以判据不能是「不等于 path」，
-/// 而是「不是以 `-` 开头的路径」。`--tier full` 的取值 `full` 会被误收进来，
-/// 这是可接受的（提示里多一个词，远好过把真开关当文件报出来）。
-///
-/// # 批次 1.2 起它们**真的会被打开**（标签栏）
-///
-/// R8 起这里的文档写着「多文件/分屏属于后续阶段，`main` 会提示只打开第一个」。
-/// 那句技术债在 1.2 结清了：`main` 把返回值逐个交给 `app::open_into_window`，
-/// 每个文件变成一个标签。
-///
-/// 两个**基准开关**下仍然不追加（`--quit-after-first-frame` /
-/// `--quit-after-first-message`）：它们量的是「到首帧/到可输入为止」，
-/// 多开几个只会把测量拖长而不提供任何信息。判据在 `main`，不在本函数 ——
-/// 本函数只回答「argv 里还有哪几个位置参数」，不回答「要不要开」。
-///
-/// # 一个仍然存在的已知粗糙处
-///
-/// `--tier full` 的 `full` 会出现在返回值里（见上）。所以在**基准开关之外**的
-/// 组合 `editor --tier full a.txt` 里，`extras` 会包含 `"full"`，而
-/// `open_into_window("full")` 会造一个「打不开」的标签。
-///
-/// 为什么不在这里修：真正的修法是「解析时区分『开关的取值』与『位置参数』」，
-/// 那要重写 `parse` 的扫描方式（现在是一趟线性扫描，取值由 `take_value`
-/// 直接吃掉，位置参数由 `positionals` 收集 —— 两者已经分开了，但**顺序**
-/// 没有留下）。`--tier` 是隐藏的、只在开发期用的开关，而本批次的任务是标签栏。
-/// 记在这里，免得下一个人以为它已经被处理过。
-pub fn extra_files(p: &ParsedArgs, all: &[String]) -> Vec<String> {
-    let Action::Open { path, .. } = &p.action else {
-        return Vec::new();
-    };
-    let mut seen_first = false;
-    let mut out = Vec::new();
-    for v in all {
-        if v.starts_with('-') && v.len() > 1 {
-            continue;
-        }
-        if !seen_first {
-            seen_first = true;
-            continue;
-        }
-        if v != path {
-            out.push(v.clone());
-        }
+/// `editor a b c` 的第 2..N 个目标，直接来自解析器保存的位置参数。
+/// 不再扫描原始 argv，因此带值选项的值不会变成伪文件。
+pub fn extra_files(p: &ParsedArgs) -> Vec<String> {
+    if matches!(p.action, Action::Open { .. }) {
+        p.additional_paths.clone()
+    } else {
+        Vec::new()
     }
-    out
 }
 
 #[cfg(test)]
@@ -1888,10 +1853,25 @@ mod tests {
 
     #[test]
     fn extra_files_are_reported_not_silently_dropped() {
-        let args = ["a.txt", "b.txt"];
-        let got = p(&args).unwrap();
-        let all: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-        assert_eq!(extra_files(&got, &all), vec!["b.txt".to_string()]);
+        let got = p(&["a.txt", "b.txt"]).unwrap();
+        assert_eq!(extra_files(&got), vec!["b.txt".to_string()]);
+    }
+
+    #[test]
+    fn option_values_never_become_extra_files() {
+        for (args, want) in [
+            (&["--tier", "full", "a.txt", "b.txt"][..], &["b.txt"][..]),
+            (&["a.txt", "--tier", "full", "b.txt"][..], &["b.txt"][..]),
+            (&["--chrome", "modern", "a.txt"][..], &[][..]),
+            (&["--wrap-columns", "80", "a.txt", "b.txt"][..], &["b.txt"][..]),
+            (&["--goto-line", "12", "a.txt", "b.txt"][..], &["b.txt"][..]),
+            (&["--save-as", "out.txt", "a.txt", "b.txt"][..], &["b.txt"][..]),
+            (&["a.txt", "--", "--literal", "b.txt"][..], &["--literal", "b.txt"][..]),
+            (&["--", "-dash"][..], &[][..]),
+        ] {
+            let parsed = p(args).unwrap();
+            assert_eq!(extra_files(&parsed), want, "args={args:?}");
+        }
     }
 
     // ── P6：另存为与关窗 ──────────────────────────────────────────────────

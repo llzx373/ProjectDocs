@@ -3291,11 +3291,7 @@ fn run_with_title(
     //
     // 与 R8 起一致：stdout 只能有那一行 JSON。这里的提示现在是「多开了几个」，
     // 一条 INFO 级的话，走 stderr。
-    let all: Vec<String> = std::env::args_os()
-        .skip(1)
-        .map(|a| a.to_string_lossy().into_owned())
-        .collect();
-    let extras = args::extra_files(parsed, &all);
+    let extras = args::extra_files(parsed);
     let directory_count = std::iter::once(path)
         .chain(extras.iter().map(String::as_str))
         .filter(|path| std::path::Path::new(path).is_dir())
