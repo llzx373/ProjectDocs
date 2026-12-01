@@ -1,0 +1,86 @@
+[CmdletBinding()]
+param(
+    [switch]$Quiet,
+    [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'Programs\ProjectDocs')
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$payload = $PSScriptRoot
+$sourceEditor = Join-Path $payload 'editor.exe'
+$targetEditor = Join-Path $InstallDir 'editor.exe'
+$uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\ProjectDocs'
+
+if (-not (Test-Path $sourceEditor)) { throw "安装包不完整：找不到 $sourceEditor" }
+
+function Get-InstalledEditorProcess {
+    Get-Process editor -ErrorAction SilentlyContinue | Where-Object {
+        try { $_.Path -eq $targetEditor } catch { $false }
+    }
+}
+
+$running = @(Get-InstalledEditorProcess)
+if ($running.Count -gt 0) {
+    if ($Quiet) { throw 'ProjectDocs 正在运行。请先保存并关闭编辑器，再执行覆盖安装。' }
+    Add-Type -AssemblyName System.Windows.Forms
+    $answer = [System.Windows.Forms.MessageBox]::Show(
+        "安装前需要关闭正在运行的 ProjectDocs。`n`n请先保存未保存的文档，点击「确定」后程序会尝试正常关闭窗口。",
+        'ProjectDocs 安装程序',
+        [System.Windows.Forms.MessageBoxButtons]::OKCancel,
+        [System.Windows.Forms.MessageBoxIcon]::Information)
+    if ($answer -ne [System.Windows.Forms.DialogResult]::OK) { exit 1 }
+    foreach ($process in $running) { [void]$process.CloseMainWindow() }
+    $deadline = [DateTime]::UtcNow.AddSeconds(15)
+    while ((@(Get-InstalledEditorProcess)).Count -gt 0 -and [DateTime]::UtcNow -lt $deadline) {
+        Start-Sleep -Milliseconds 250
+    }
+    if ((@(Get-InstalledEditorProcess)).Count -gt 0) {
+        throw '编辑器尚未关闭。请处理未保存文档提示并关闭窗口后重新安装。'
+    }
+}
+
+New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+Copy-Item $sourceEditor $targetEditor -Force
+Copy-Item (Join-Path $payload 'uninstall.ps1') (Join-Path $InstallDir 'uninstall.ps1') -Force
+
+$version = '0.1.0'
+$versionFile = Join-Path $payload 'version.txt'
+if (Test-Path $versionFile) { $version = (Get-Content $versionFile -Raw).Trim() }
+
+$shell = New-Object -ComObject WScript.Shell
+function New-Shortcut([string]$Path) {
+    $shortcut = $shell.CreateShortcut($Path)
+    $shortcut.TargetPath = $targetEditor
+    $shortcut.WorkingDirectory = $InstallDir
+    $shortcut.IconLocation = "$targetEditor,0"
+    $shortcut.Save()
+}
+
+$startMenu = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\ProjectDocs'
+New-Item -ItemType Directory -Force -Path $startMenu | Out-Null
+New-Shortcut (Join-Path $startMenu 'ProjectDocs.lnk')
+New-Shortcut (Join-Path ([Environment]::GetFolderPath('Desktop')) 'ProjectDocs.lnk')
+
+$powerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+$uninstallScript = Join-Path $InstallDir 'uninstall.ps1'
+New-Item -ItemType Directory -Force -Path $uninstallKey | Out-Null
+Set-ItemProperty $uninstallKey DisplayName 'ProjectDocs'
+Set-ItemProperty $uninstallKey DisplayVersion $version
+Set-ItemProperty $uninstallKey Publisher 'ProjectDocs'
+Set-ItemProperty $uninstallKey DisplayIcon $targetEditor
+Set-ItemProperty $uninstallKey InstallLocation $InstallDir
+Set-ItemProperty $uninstallKey UninstallString "`"$powerShell`" -NoProfile -ExecutionPolicy Bypass -File `"$uninstallScript`""
+Set-ItemProperty $uninstallKey QuietUninstallString "`"$powerShell`" -NoProfile -ExecutionPolicy Bypass -File `"$uninstallScript`" -Quiet"
+Set-ItemProperty $uninstallKey NoModify 1 -Type DWord
+Set-ItemProperty $uninstallKey NoRepair 1 -Type DWord
+Set-ItemProperty $uninstallKey EstimatedSize ([math]::Ceiling((Get-Item $targetEditor).Length / 1KB)) -Type DWord
+
+Write-Output "ProjectDocs $version 已安装到：$InstallDir"
+if (-not $Quiet) {
+    Add-Type -AssemblyName System.Windows.Forms
+    [void][System.Windows.Forms.MessageBox]::Show(
+        "安装完成。`n`n已从开始菜单和桌面创建 ProjectDocs 快捷方式。以后重复运行安装程序即可覆盖升级。",
+        'ProjectDocs 安装程序',
+        [System.Windows.Forms.MessageBoxButtons]::OK,
+        [System.Windows.Forms.MessageBoxIcon]::Information)
+}
