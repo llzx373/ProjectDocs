@@ -3692,6 +3692,22 @@ pub fn draw_frame(
                             cursor_x += seg.len as i32 * geo.char_w;
                         }
                     }
+                    if let Some(hidden) = row.folded_rows {
+                        let marker = format!(" [+{hidden}]");
+                        let units: Vec<u16> = marker.encode_utf16().collect();
+                        let _ = SetTextColor(hdc, COLORREF(ui.gutter_fg));
+                        let _ = ExtTextOutW(
+                            hdc,
+                            cursor_x,
+                            y,
+                            Default::default(),
+                            None,
+                            windows::core::PCWSTR(units.as_ptr()),
+                            units.len() as u32,
+                            None,
+                        );
+                        let _ = SetTextColor(hdc, COLORREF(ui.fg));
+                    }
                 }
                 // 画完正文把颜色复原：下面的行号/光标/状态栏用的是别的字段，
                 // 但它们都各自 `SetTextColor` —— 复原只是让「帧结束时 HDC 的状态」

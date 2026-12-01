@@ -76,6 +76,7 @@ fn row(
         seg_index,
         start_col,
         offset: u64::from(seg_start),
+        folded_rows: None,
     }
 }
 

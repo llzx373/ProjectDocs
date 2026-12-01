@@ -112,10 +112,12 @@ pub fn highlight_rows(
         groups.push((start, i));
     }
 
+    let first_line = rows[0].line_no;
     let mut inputs: Vec<LineIn<'_>> = Vec::with_capacity(groups.len());
-    for (g, &(start, end)) in groups.iter().enumerate() {
+    for &(start, end) in &groups {
+        let source_line = rows[start].line_no.saturating_sub(first_line) as usize;
         let (off, len) = line_ranges
-            .get(g)
+            .get(source_line)
             .copied()
             .unwrap_or((bytes.len() as u32, 0));
         let a = (off as usize).min(bytes.len());
@@ -146,7 +148,6 @@ pub fn highlight_rows(
     // ── ② 回扫缓冲（只有真的需要时才读）───────────────────────────────
     //
     // `plan_for` 是**纯查询**（查 resume / 检查点），所以这里问它一次不花钱。
-    let first_line = rows[0].line_no;
     let plan = engine.plan_for(first_line);
     let back = if !plan.is_giving_up() && plan.start < first_line {
         read_back(doc, block_start, first_line, plan.start)
@@ -155,10 +156,15 @@ pub fn highlight_rows(
     };
 
     let read = |line: u64| -> Option<&[u8]> {
-        // 视口内的行不经过 `read`（`Engine` 只把它用于「视口之前的行」）——
-        // 但为了防守，仍然给一份正确的切片：窗口内就取窗口，否则取回扫缓冲。
-        let b = back.as_ref()?;
-        b.get(line)
+        if line >= first_line {
+            let index = line.saturating_sub(first_line) as usize;
+            if let Some((off, len)) = line_ranges.get(index).copied() {
+                let a = (off as usize).min(bytes.len());
+                let b = (a + len as usize).min(bytes.len());
+                return Some(&bytes[a..b]);
+            }
+        }
+        back.as_ref()?.get(line)
     };
 
     // ── ③ 跑引擎，并把整行的区间切回各段 ─────────────────────────────
@@ -519,6 +525,23 @@ mod tests {
             out.spans[0].as_slice()[0].style,
             projectdocs_highlight::Style::Keyword,
             "`let` 必须被认成关键字（说明窗口切到了正确的那一行）"
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn sparse_rows_keep_hidden_fence_state_and_real_line_bytes() {
+        let text = "# A\n```rust\nlet hidden = true;\n```\n# B\n";
+        let (path, mut doc, all) = screen(text, 5);
+        let rows = vec![all[0].clone(), all[4].clone()];
+        let mut engine = Engine::new(Lang::Markdown, Tier::Full);
+        let out = highlight_rows(&mut doc, &mut engine, &rows, 0);
+        assert_eq!(out.spans.len(), 2);
+        assert_eq!(out.spans[0].style_at(0), projectdocs_highlight::Style::Markup);
+        assert_eq!(
+            out.spans[1].style_at(0),
+            projectdocs_highlight::Style::Markup,
+            "隐藏围栏必须推进状态，且第二个标题必须读真实第 4 行"
         );
         let _ = std::fs::remove_file(path);
     }

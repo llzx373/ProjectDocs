@@ -9482,6 +9482,10 @@ pub fn reload_active(hwnd: HWND, run: &mut WindowRun) {
     let editing = build_editing(&mut opened, readonly);
     let new_buffer = crate::documents::Buffer::new(opened, editing, path.clone());
     run.documents.replace_active(new_buffer);
+    if run.outline.is_some() {
+        run.outline_dirty = true;
+        refresh_outline(run);
+    }
     if let Some(old) = old_caret {
         let doc_len = run
             .documents
@@ -9526,6 +9530,13 @@ pub fn set_content_from_active(run: &mut WindowRun) {
         // **阶段六批次 4**：切标签 / 重载之后，工具栏要读**这个缓冲**的撤销深度、
         // 换行与语言，而不是 `set_content` 里那份最小态。
         publish_toolbar_ctx(run.hwnd, run);
+    }
+    if run
+        .outline
+        .as_ref()
+        .is_some_and(|state| !state.folds.is_identity())
+    {
+        refollow(run.hwnd, run, 0);
     }
 }
 
@@ -15187,6 +15198,7 @@ fn refollow_with(hwnd: HWND, run: &mut WindowRun, edit_us: u64, sync: bool) {
         .documents
         .active()
         .and_then(|b| b.opened.view.wrap_columns());
+    let render_folds = run.outline.as_ref().map(|state| &state.folds);
     let Some(buf) = run.documents.active_mut() else {
         return;
     };
@@ -15302,6 +15314,7 @@ fn refollow_with(hwnd: HWND, run: &mut WindowRun, edit_us: u64, sync: bool) {
         new_top_seg,
         page_rows,
         columns,
+        render_folds,
         tail_line,
     );
     ed.last_reflow_us = t0.elapsed().as_micros() as u64;
@@ -18794,6 +18807,7 @@ pub fn apply_scroll(hwnd: HWND, run: &mut WindowRun, request: crate::scroll::Scr
     // **P2**：滚轮行数先取出来（`run` 马上要按 `&mut` 借给 `documents`，
     // 借出之后不能再读 `run.wheel_lines`）。
     let wheel_lines = wheel_lines_of(run);
+    let render_folds = run.outline.as_ref().map(|state| &state.folds);
     let Some(buf) = run.documents.active_mut() else {
         return;
     };
@@ -18815,6 +18829,27 @@ pub fn apply_scroll(hwnd: HWND, run: &mut WindowRun, request: crate::scroll::Scr
         file_len,
     };
     let mut out = crate::scroll::scroll(&current, &mut ctx, request, wheel_lines);
+    if render_folds.is_some_and(|folds| !folds.is_identity()) {
+        let top_offset = out
+            .viewport
+            .rows
+            .first()
+            .map(|row| row.offset.saturating_sub(u64::from(row.seg.start)))
+            .unwrap_or_else(|| ctx.doc.offset_of_line(out.viewport.top_line).unwrap_or(0));
+        if let Some(rows) = rebuild_viewport(
+            ctx.doc,
+            &mut buf.opened.view,
+            out.viewport.top_line,
+            top_offset,
+            out.viewport.top_seg,
+            out.viewport.page_rows,
+            out.viewport.columns,
+            render_folds,
+            None,
+        ) {
+            out.viewport.rows = rows;
+        }
+    }
     // **空文档修复**：滚动层对空内容排 0 行（它只负责字节 → 行）。视口是
     // 编辑面，必须留下一条空行 —— 否则在空文档上按 Ctrl+End / 滚轮之后，光标
     // 与当前行带都会消失（`refollow` 与打开路径已经补过同一条，这里补第三处）。
@@ -26408,6 +26443,60 @@ mod tests {
         );
         // 折叠状态**没变**（跳转不展开）。
         assert_eq!(run.outline.as_ref().unwrap().set.count(), 1, "跳转不许展开");
+        let (lines, texts) = with_cell(|c| {
+            let rows = &c.state.as_ref().unwrap().viewport.rows;
+            (
+                rows.iter().map(|row| row.line_no).collect::<Vec<_>>(),
+                rows.iter()
+                    .map(|row| String::from_utf16_lossy(&row.line.units))
+                    .collect::<Vec<_>>(),
+            )
+        });
+        assert!(lines.contains(&0) && lines.contains(&5), "两个折叠头都要保留：{lines:?}");
+        assert!((1..=4).all(|line| !lines.contains(&line)), "折叠正文仍在最终行表：{lines:?}");
+        assert!(texts.iter().any(|text| text == "# B"), "必须回填折叠区之后的正文：{texts:?}");
+        drop(gate);
+    }
+
+    #[test]
+    fn reload_keeps_folded_body_out_of_final_rows() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "fold-reload",
+            ".md",
+            b"# A\nold hidden\n# B\nvisible\n",
+        );
+        let mut run = run_for_sidebar_tests(&file);
+        run.outline = Some(OutlineState::new(
+            file.path().to_path_buf(),
+            crate::outline::Tree::from_bytes(b"# A\nold hidden\n# B\nvisible\n", false),
+        ));
+        sync_folds(&mut run);
+        {
+            let state = run.outline.as_mut().unwrap();
+            state.folds.set_folded(&mut state.set, 0, true);
+        }
+        sync_folds(&mut run);
+        let shadow = file.path().with_extension("before-reload");
+        let replacement = file.path().with_extension("replacement");
+        std::fs::write(&replacement, b"# A\nnew hidden\n# C\nafter\n").unwrap();
+        std::fs::rename(file.path(), &shadow).unwrap();
+        std::fs::rename(&replacement, file.path()).unwrap();
+        reload_active(hwnd_null(), &mut run);
+        std::fs::remove_file(shadow).unwrap();
+        let texts = with_cell(|c| {
+            c.state
+                .as_ref()
+                .unwrap()
+                .viewport
+                .rows
+                .iter()
+                .map(|row| String::from_utf16_lossy(&row.line.units))
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(texts, vec!["# ", "# ", "af"], "无窗口测试的正文宽为两列");
+        assert_eq!(run.outline.as_ref().unwrap().tree.nodes()[1].text, "C");
         drop(gate);
     }
 
@@ -26468,6 +26557,45 @@ mod tests {
             ],
             "合成表必须跳过折叠行、并按 3 列展开"
         );
+        let folds = run.outline.as_ref().map(|state| &state.folds);
+        let rendered = {
+            let buf = run.documents.active_mut().unwrap();
+            rebuild_viewport(
+                buf.opened.doc.as_mut().unwrap(),
+                &mut buf.opened.view,
+                0,
+                0,
+                0,
+                4,
+                3,
+                folds,
+                None,
+            )
+            .unwrap()
+        };
+        let final_rows: Vec<_> = rendered
+            .iter()
+            .map(|row| {
+                (
+                    row.line_no,
+                    row.seg_index,
+                    String::from_utf16_lossy(&row.line.units),
+                    row.offset,
+                )
+            })
+            .collect();
+        assert_eq!(
+            final_rows,
+            vec![
+                (0, 0, "# A".to_string(), 0),
+                (2, 0, "# B".to_string(), 11),
+                (3, 0, "ijk".to_string(), 15),
+                (3, 1, "l".to_string(), 18),
+            ],
+            "最终绘制行也必须跳过折叠正文，并保留软换行坐标"
+        );
+        assert_eq!(rendered[0].folded_rows, Some(1));
+        assert_eq!(String::from_utf16_lossy(&rendered[0].line.units), "# A");
 
         // **阶段五批次 4**：滚动合成。当前顶 0/0，滚一格 = 3 个可见段；
         // 表 [0/0, 2/0, 3/0, 3/1] → 目标 3/1。
@@ -26765,7 +26893,7 @@ mod tests {
         let offset = doc.offset_of_line(1).expect("第 1 行存在");
         let mut view = TextView::new();
         view.set_wrap(Some(5));
-        let rows = rebuild_viewport(&mut doc, &mut view, 1, offset, 1, 2, 400, None)
+        let rows = rebuild_viewport(&mut doc, &mut view, 1, offset, 1, 2, 400, None, None)
             .expect("重排成功");
         assert_eq!(rows[0].line_no, 1, "不是第 0 行（旧实现会标成 0）");
         assert_eq!(rows[0].seg_index, 1, "从第 1 段开始");
@@ -26775,6 +26903,20 @@ mod tests {
             "读的是第 1 行的后半段，不是字节 1 开始的乱码"
         );
         assert_eq!(rows[0].offset, offset + 5, "视觉行携带绝对字节偏移");
+        let identity = crate::fold::Folds::new();
+        let equivalent = rebuild_viewport(
+            &mut doc,
+            &mut view,
+            1,
+            offset,
+            1,
+            2,
+            400,
+            Some(&identity),
+            None,
+        )
+        .unwrap();
+        assert_eq!(equivalent, rows, "零折叠必须走原连续窗口并逐项等价");
     }
 
     // ══════════════════════════════════════════════════════════════════
@@ -29075,12 +29217,30 @@ fn rebuild_viewport(
     top_seg: u32,
     page_rows: usize,
     columns: u32,
+    folds: Option<&crate::fold::Folds>,
     tail_line: Option<u64>,
 ) -> Option<Vec<projectdocs_text::RenderedRow>> {
     view.set_top_segment(top_seg);
-    view.load_window(doc, top_offset, top_line, page_rows, columns, 0)
-        .ok()?;
-    let mut rows = view.rows().to_vec();
+    let mut rows = if let Some(folds) = folds.filter(|folds| !folds.is_identity()) {
+        let targets = folds.page_targets(top_line, page_rows + projectdocs_text::SCROLL_MARGIN)?;
+        let mut rows = view
+            .load_visible_window(doc, &targets, top_offset, top_seg, page_rows, columns)
+            .ok()?;
+        for row in &mut rows {
+            if row.seg_index == 0 {
+                row.folded_rows = folds
+                    .spans()
+                    .iter()
+                    .find(|span| span.head == row.line_no)
+                    .map(crate::fold::Span::rows);
+            }
+        }
+        rows
+    } else {
+        view.load_window(doc, top_offset, top_line, page_rows, columns, 0)
+            .ok()?;
+        view.rows().to_vec()
+    };
     // **空文档修复**：`TextView` 对空内容排 0 行是「读文件」的正确口径，但编辑面
     // 必须有一条空行，否则光标矩形算不出来、`draw_frame` 也会因 `caret_row <
     // rows.len()` 不成立而不画光标 —— 用户看到的就是「删完东西光标消失了」。

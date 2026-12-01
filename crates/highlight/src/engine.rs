@@ -215,9 +215,9 @@ impl Engine {
     /// # 参数
     ///
     /// - `first_line`：视口第一行的行号（= `rows[0].line_no`）。
-    /// - `rows`：视口里那些行（按行号升序）。
-    /// - `read`：按行号取**回扫行**的字节（视口内的行已经在 `rows` 里，
-    ///   不会经过 `read`）。返回 `None` = 读不到（回扫提前放弃）。
+    /// - `rows`：视口里那些行（按行号升序；折叠后可以稀疏）。
+    /// - `read`：按行号取回扫行或折叠间隙里的字节。返回 `None` = 读不到，
+    ///   剩余行降级为空颜色，不用不确定的上下文猜颜色。
     ///
     /// 返回的 `Vec<LineOut>` **长度一定等于 `rows.len()`**，行号一一对应 ——
     /// 降级的行也有一条（`spans` 为空），否则调用方无法把颜色对回行号。
@@ -284,9 +284,23 @@ impl Engine {
             return out;
         };
         let mut state = enter;
-        for row in rows {
+        let mut next_line = first_line;
+        for (index, row) in rows.iter().enumerate() {
+            while next_line < row.line_no {
+                let Some(bytes) = read(next_line) else {
+                    self.degrades.over_backtrack += (rows.len() - index) as u64;
+                    self.resume = None;
+                    for row in &rows[index..] {
+                        out.push(LineOut::blank(row.line_no, state, Decision::Degraded));
+                    }
+                    return out;
+                };
+                state = scan_line(self.def, bytes, state, MAX_SCAN_BYTES).end;
+                next_line += 1;
+            }
             let lo = self.scan_one(row, state);
             state = lo.leave;
+            next_line = row.line_no.saturating_add(1);
             out.push(lo);
         }
         // 记「续扫」信息：下一帧若从这一屏的中间开始，可以直接从这里接上。

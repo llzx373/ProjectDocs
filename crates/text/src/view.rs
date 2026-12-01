@@ -59,7 +59,7 @@ pub const SCROLL_READ_BYTES: u32 = 128 * 1024;
 /// 会产出多个 `RenderedRow`，它们 `line_no` 相同、`seg_index` 递增、`seg` 首尾相接。
 /// 这三个字段是「视觉行 ↔ 缓冲行」映射的**唯一数据来源** —— 光标、选区、点击、
 /// 高亮分片、滚动都必须读它们，不能靠 `row_index == line - top_line` 那条旧假设。
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RenderedRow {
     /// 行号（0 基，文档坐标；同一缓冲行的所有视觉行共用它）。
     pub line_no: u64,
@@ -83,6 +83,8 @@ pub struct RenderedRow {
     /// 不必再查一次 `offset_of_line`（无索引时那一步是估算，会让落点漂）。
     /// 非 UTF-8 解码路径的字节偏移与原文件不对应，那里填 0（滚动退回按行查偏移）。
     pub offset: u64,
+    /// 折叠头藏起的行数；只用于绘制标记，不参与文本或光标坐标。
+    pub folded_rows: Option<u64>,
 }
 
 /// 首屏视图。
@@ -360,6 +362,43 @@ impl TextView {
         Ok(self.bytes_read)
     }
 
+    pub fn load_visible_window(
+        &mut self,
+        doc: &mut Document,
+        targets: &[u64],
+        top_offset: ByteOffset,
+        top_segment: u32,
+        rows: usize,
+        max_columns: u32,
+    ) -> Result<Vec<RenderedRow>, String> {
+        let want = rows.saturating_add(SCROLL_MARGIN);
+        let mut visible = Vec::with_capacity(want);
+        for (index, line) in targets.iter().copied().enumerate() {
+            if visible.len() >= want {
+                break;
+            }
+            let offset = if index == 0 {
+                top_offset
+            } else {
+                let Some(offset) = doc.offset_of_line(line) else {
+                    continue;
+                };
+                offset
+            };
+            self.set_top_segment(if index == 0 { top_segment } else { 0 });
+            self.load_window(doc, offset, line, want, max_columns, 0)?;
+            visible.extend(
+                self.rows
+                    .iter()
+                    .filter(|row| row.line_no == line)
+                    .take(want.saturating_sub(visible.len()))
+                    .cloned(),
+            );
+        }
+        self.set_top_segment(top_segment);
+        Ok(visible)
+    }
+
     /// 从「字节偏移 + 该偏移对应的行号」开始排版 `rows + SCROLL_MARGIN` 行。
     ///
     /// 现在只有 [`load_first_screen`](Self::load_first_screen) 调它（`base = 0`）；
@@ -568,6 +607,7 @@ impl TextView {
                     seg_index,
                     start_col,
                     offset: line_offset.saturating_add(u64::from(seg.start)),
+                    folded_rows: None,
                 });
             }
             start_col = start_col.saturating_add(row_buf.columns);
@@ -686,6 +726,37 @@ mod tests {
         assert_eq!(v.rows()[0].line_no, 0);
         assert_eq!(v.rows()[2].line_no, 2);
         assert!(!v.more_follows(), "小文件首屏读完即为全部");
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn visible_window_keeps_sparse_line_and_segment_coordinates() {
+        let (p, mut doc) = open(b"# A\nabcdef\n# B\nijkl\n");
+        let mut v = TextView::new();
+        v.set_wrap(Some(3));
+        let rows = v
+            .load_visible_window(&mut doc, &[0, 2, 3], 0, 0, 4, 3)
+            .unwrap();
+        let actual: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                (
+                    row.line_no,
+                    row.seg_index,
+                    String::from_utf16_lossy(&row.line.units),
+                    row.offset,
+                )
+            })
+            .collect();
+        assert_eq!(
+            actual,
+            vec![
+                (0, 0, "# A".to_string(), 0),
+                (2, 0, "# B".to_string(), 11),
+                (3, 0, "ijk".to_string(), 15),
+                (3, 1, "l".to_string(), 18),
+            ]
+        );
         let _ = std::fs::remove_file(p);
     }
 

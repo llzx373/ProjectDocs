@@ -198,8 +198,7 @@ fn readme_does_not_claim_delivered_features_are_missing() {
         ("多主题", "5 套主题", "0.4"),
         ("Markdown 强调", "Markdown 粗体/斜体", "0.3"),
         ("Markdown 大纲", "大纲侧栏", "4.1"),
-        // 4.2 只交付了坐标与交互映射；最终正文隐藏仍是 RD-06/C10，
-        // 当前状态由 docs.rs 的 folding_is_marked_partial_until… 单独守护。
+        // C10 已交付最终正文隐藏；完成态由 docs.rs 的最终行表与像素守卫检查。
         ("Markdown 预览", "自绘预览", "4.3"),
         ("文件树", "文件树懒加载", "2.1"),
         ("快速打开", "快速打开", "2.2"),

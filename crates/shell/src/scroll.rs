@@ -101,6 +101,7 @@ pub fn ensure_editing_tail(
         seg_index: 0,
         start_col: 0,
         offset: doc_len,
+        folded_rows: None,
     });
     true
 }
@@ -148,6 +149,7 @@ pub fn ensure_editing_line(
         seg_index: 0,
         start_col: 0,
         offset,
+        folded_rows: None,
     });
     true
 }

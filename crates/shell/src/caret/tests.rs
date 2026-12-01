@@ -742,6 +742,7 @@ fn visual_rows(line: &[u8], line_no: u64, limit: Option<u32>) -> Vec<RenderedRow
             start_col,
             // 这些测试只验证屏幕坐标，不依赖绝对偏移。
             offset: u64::from(seg.start),
+            folded_rows: None,
         });
         start_col += rendered.columns;
     }

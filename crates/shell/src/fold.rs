@@ -4,8 +4,8 @@
 //!
 //! 折叠让某些缓冲行**看不见**，于是全项目「显示行 = 缓冲行」那条隐含假设失效。
 //! 本模块是那张**双向映射**（[`Folds`]）、全部换算、以及折叠状态的唯一实现；
-//! `scroll` / `caret` / `view` 三个模块**一个字符都没改** —— 它们继续相信
-//! 「第 N 行就是第 N 行」，只是喂给它们的数字先经过本模块换算。
+//! `scroll` / `caret` 的缓冲行坐标保持不变；`app` 把可见行交给 `TextView`，
+//! 最终稀疏 `RenderedRow` 同时供绘制、高亮、光标与命中使用。
 //!
 //! ```text
 //!   ┌───────── 既有坐标层（本批次**不改**）──────────┐
@@ -105,9 +105,8 @@
 //! | `an_unfolded_document_keeps_the_old_behaviour` | 空映射时 `window()` 恰好是 `(top, top+n-1)`、`page_targets()` 是 `None`（于是 `caret` 走 4.1 那条分支）|
 //! | `app::tests::folding_nothing_changes_every_coordinate` | 端到端：空位图时 `scroll_to_line` / `refollow` / `plane` 给出的 `top_line`、屏表与「没有本模块」时**逐个相等** |
 //!
-//! 另外还有结构上的一条：`Viewport::rows` 仍然是**连续的缓冲行**窗口（见
-//! [`crate::frame`] 的文档）。折叠不参与它的构造，于是「不折叠时的绘制输入」
-//! 逐字节就是 4.1 的那一份。
+//! 另外还有结构上的一条：有折叠时 `Viewport::rows` 是最终可见的稀疏行表；
+//! 零折叠在 `rebuild_viewport` 中直接走原连续窗口，绘制输入与旧路径逐项等价。
 
 use crate::caret;
 use crate::outline;

@@ -603,21 +603,27 @@ fn reader_requirements_have_commit_and_behaviour_acceptance() {
     }
 }
 
-/// C10 之前，折叠只有坐标/交互映射，不能把最终正文隐藏写成已完成。
+/// C10 的完成态必须有需求、实现与真实像素三层证据。
 #[test]
-fn folding_is_marked_partial_until_its_final_rows_are_verified() {
+fn folding_is_marked_complete_with_final_rows_and_pixel_evidence() {
     let readme = read("README.md");
     let row = readme
         .lines()
         .find(|line| line.starts_with('|') && line.contains("Markdown 按标题折叠"))
         .expect("README 必须有 Markdown 折叠能力行");
-    assert!(row.contains("部分实现"), "C10 前折叠必须标为部分实现：{row}");
-    assert!(row.contains("正文绘制") && row.contains("C10"));
+    assert!(row.contains("已实现") && row.contains("C10"), "{row}");
+    assert!(row.contains("RenderedRow") && row.contains("像素"), "{row}");
 
     let spec = read("SPEC.md");
     let row = spec
         .lines()
         .find(|line| line.starts_with("| FR-5.3"))
         .expect("SPEC 必须有 FR-5.3");
-    assert!(row.contains("部分实现") && row.contains("C10"));
+    assert!(row.contains("已实现") && row.contains("C10"), "{row}");
+    assert!(row.contains("RenderedRow") && row.contains("像素"), "{row}");
+
+    let view = read("crates/text/src/view.rs");
+    assert!(view.contains("pub fn load_visible_window"));
+    let pixels = read("crates/shell/src/view/pixel_tests.rs");
+    assert!(pixels.contains("folded_markdown_pixels_match_a_frame_without_the_hidden_body"));
 }

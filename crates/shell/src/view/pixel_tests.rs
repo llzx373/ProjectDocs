@@ -211,6 +211,7 @@ pub(super) fn row(text: &str) -> RenderedRow {
         seg_index: 0,
         start_col: 0,
         offset: 0,
+        folded_rows: None,
     }
 }
 
@@ -745,6 +746,85 @@ fn outline_panel_pixels_show_header_rows_and_text_ink() {
         rgb(theme.ui.current_line_edge),
         "大纲右缘必须有分隔线"
     );
+}
+
+#[test]
+fn folded_markdown_pixels_match_a_frame_without_the_hidden_body() {
+    let file = projectdocs_testutil::TempPath::with_ext(
+        "shell/view",
+        "folded-pixels",
+        ".md",
+        b"# A\nabcdef\n# B\nijkl\n",
+    );
+    let mut doc = projectdocs_core::Document::open(file.path()).unwrap();
+    let outline = crate::outline::Tree::from_bytes(b"# A\nabcdef\n# B\nijkl\n", false);
+    let mut folds = crate::fold::Folds::new();
+    let empty = crate::fold::FoldSet::new();
+    folds.rebuild(outline.nodes(), 4, &empty, |_, want| (want, false));
+    let mut set = crate::fold::FoldSet::new();
+    assert!(folds.set_folded(&mut set, 0, true));
+    folds.rebuild(outline.nodes(), 4, &set, |_, want| (want, false));
+    let targets = folds.page_targets(0, 6).unwrap();
+    let mut view = projectdocs_text::TextView::new();
+    view.set_wrap(Some(3));
+    let mut folded = view
+        .load_visible_window(&mut doc, &targets, 0, 0, 4, 3)
+        .unwrap();
+    folded[0].folded_rows = Some(1);
+    let theme = Theme::ALL[0];
+    let status = to_wide("ok");
+    let actual = {
+        let mut frame = blank(&theme, &status, &folded);
+        frame.caret_rect = None;
+        frame.caret_on = false;
+        render(&frame, 640, 240).0
+    };
+    let unmarked = {
+        let mut rows = folded.clone();
+        rows[0].folded_rows = None;
+        let mut frame = blank(&theme, &status, &rows);
+        frame.caret_rect = None;
+        frame.caret_on = false;
+        render(&frame, 640, 240).0
+    };
+    let expected_rows: Vec<_> = folded
+        .iter()
+        .zip(["# A", "# B", "ijk", "l"])
+        .map(|(source, text)| {
+            let mut row = row(text);
+            row.line_no = source.line_no;
+            row.seg = source.seg;
+            row.seg_index = source.seg_index;
+            row.start_col = source.start_col;
+            row.offset = source.offset;
+            row
+        })
+        .collect();
+    let expected = {
+        let mut frame = blank(&theme, &status, &expected_rows);
+        frame.caret_rect = None;
+        frame.caret_on = false;
+        render(&frame, 640, 240).0
+    };
+    let mut marker_pixels = 0;
+    for y in 0..20 {
+        for x in 100..300 {
+            marker_pixels += usize::from(actual.at(x, y) != expected.at(x, y));
+        }
+    }
+    assert!(marker_pixels > 5, "折叠头必须实际画出 [+N] 标记");
+    for y in 0..80 {
+        for x in 100..400 {
+            assert_eq!(
+                unmarked.at(x, y),
+                expected.at(x, y),
+                "无标记折叠帧与独立参考帧在 ({x}, {y}) 不同"
+            );
+        }
+    }
+    for (i, expected_text) in ["# A", "# B", "ijk", "l"].into_iter().enumerate() {
+        assert_eq!(String::from_utf16_lossy(&folded[i].line.units), expected_text);
+    }
 }
 
 // ── 6. Markdown 预览 ─────────────────────────────────────────────────────
