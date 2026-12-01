@@ -24,8 +24,10 @@ pub mod win32;
 #[cfg(windows)]
 pub use win32::{
     create_main_window, create_window_with_style, destroy, dpi_scale, enable_per_monitor_v2,
-    flush_to_compositor, hi_dpi_awareness_available, is_visible, post_quit, recalc_frame,
-    repaint_now, set_window_proc, set_window_text, show, size_from_lparam, MessageLoop, Timer,
+    flush_to_compositor, hi_dpi_awareness_available, is_visible, post_quit,
+    process_creation_and_current_filetime, recalc_frame,
+    repaint_now, set_window_proc, set_window_text, show, show_with_frame_recalc,
+    size_from_lparam, MessageLoop, Timer,
     Win32Error, WindowClass, WindowStyle, WndProc, open_file_dialog, open_folder_dialog,
     accept_dropped_files, dropped_files,
 };

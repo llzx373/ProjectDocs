@@ -20,6 +20,8 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Dwm",
     "Win32_System_LibraryLoader",
     "Win32_System_SystemInformation",
+    # C21：GetProcessTimes 提供进程创建 FILETIME，用于不含父进程调度延迟的 T2。
+    "Win32_System_Threading",
     # C04：IFileOpenDialog 选择工作区目录。
     "Win32_System_Com",
     "Win32_UI_HiDpi",

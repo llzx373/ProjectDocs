@@ -410,7 +410,7 @@ impl WindowStyle {
         }
     }
 
-    /// 显示之后要不要补一次 `SetWindowPos(SWP_FRAMECHANGED)`。
+    /// 显示时是否需要 `SWP_FRAMECHANGED`；默认与显示合并，诊断路径可分开执行。
     ///
     /// # 这是阶段六批次 0 抓到的最重要一条
     ///
@@ -488,10 +488,11 @@ pub fn create_window_with_style(
     }
 }
 
-/// **阶段六批次 1**：`ShowWindow` 之后补一次 `SWP_FRAMECHANGED`（`modern` 专用）。
+/// `ShowWindow` 之后单独补一次 `SWP_FRAMECHANGED`（诊断与失败回退路径）。
 ///
 /// 见 [`WindowStyle::needs_frame_recalc`] 的文档 —— 少了这一步，自绘标题栏的客户区
-/// 会被系统按 `WS_THICKFRAME` 重算回「整窗 − 边框」。
+/// 会被系统按 `WS_THICKFRAME` 重算回「整窗 − 边框」。默认路径使用
+/// [`show_with_frame_recalc`] 合并这两步。
 ///
 /// 必须在 `ShowWindow` **之后**调用：显示之前 `SWP_FRAMECHANGED` 的请求会被
 /// `ShowWindow` 自己那次重算覆盖掉。
@@ -509,6 +510,57 @@ pub fn recalc_frame(hwnd: HWND) -> bool {
         )
     }
     .is_ok()
+}
+
+/// modern 首帧把「显示」与 frame 重算合并为一次 SetWindowPos，保留全部几何语义。
+pub fn show_with_frame_recalc(hwnd: HWND) -> bool {
+    // SAFETY: 仅改变可见性并重算 frame；位置、尺寸、z 序与激活状态均不变。
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_SHOWWINDOW
+                | SWP_FRAMECHANGED
+                | SWP_NOMOVE
+                | SWP_NOSIZE
+                | SWP_NOZORDER
+                | SWP_NOACTIVATE,
+        )
+    }
+    .is_ok()
+}
+
+/// 当前进程的创建时刻与当前时刻（Windows FILETIME，100 ns 单位）。
+/// 用于跨进程 T2：不使用父进程被管道唤醒的时刻充当首帧时刻。
+pub fn process_creation_and_current_filetime() -> Option<(u64, u64)> {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let mut created = FILETIME::default();
+    let mut exited = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    // SAFETY: 当前进程伪句柄不需释放；四个出参均为有效的栈上 FILETIME。
+    unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+        .ok()?;
+    }
+    let created = ((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    let now = u64::try_from(116_444_736_000_000_000u128 + now / 100).ok()?;
+    Some((created, now))
 }
 
 /// 默认窗口宽（**物理像素**）。
@@ -825,6 +877,13 @@ mod tests {
         // SAFETY: 传入不存在的窗口句柄 + 无害消息号，DefWindowProcW 对此是安全的。
         let r = unsafe { default_wnd_proc(HWND::default(), 0x8000, WPARAM(0), LPARAM(0)) };
         assert_eq!(r.0, 0);
+    }
+
+    #[test]
+    fn process_creation_filetime_precedes_the_current_filetime() {
+        let (created, now) = process_creation_and_current_filetime().expect("进程时间必须可读");
+        assert!(created > 0);
+        assert!(created <= now, "created={created} now={now}");
     }
 
     #[test]

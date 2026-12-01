@@ -59,7 +59,8 @@ use windows::Win32::Graphics::Gdi::{
     PAINTSTRUCT, SRCCOPY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, GetClientRect, IsZoomed, PostQuitMessage, NCCALCSIZE_PARAMS, WM_ACTIVATE,
+    DefWindowProcW, GetClientRect, GetForegroundWindow, IsZoomed, PostQuitMessage,
+    NCCALCSIZE_PARAMS, WM_ACTIVATE,
     WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO,
     WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCALCSIZE,
     WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WM_SIZE, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN,
@@ -7639,6 +7640,21 @@ fn select_result_hit(hwnd: HWND, run: &mut WindowRun, nav: &crate::results::Nav)
     invalidate(hwnd, DirtyRegion::body_only());
 }
 
+/// 显示窗口；modern 默认把显示与必需的 frame 重算合并，诊断路径仍可单独复跑。
+fn show_window(hwnd: HWND, style: projectdocs_platform::WindowStyle) {
+    let needs_frame = style.needs_frame_recalc();
+    if needs_frame
+        && std::env::var_os("PDC_SHOW").is_none()
+        && projectdocs_platform::show_with_frame_recalc(hwnd)
+    {
+        return;
+    }
+    projectdocs_platform::show(hwnd);
+    if needs_frame {
+        projectdocs_platform::recalc_frame(hwnd);
+    }
+}
+
 /// 跑一次完整的窗口启动：建窗 →（映射）→ 显示 → 首帧 → 提交。
 ///
 /// `chrome` 是这一层解析好的模式（命令行已优先于环境变量，见 `chrome_mode`）。
@@ -7697,9 +7713,7 @@ pub fn run_window(
     if remember_geometry() {
         restore_window_geometry(hwnd);
     }
-    // **E10**：接受拖文件进窗口。
-    projectdocs_platform::accept_dropped_files(hwnd);
-
+    trace.mark("geometry_restored");
     // 断言「不可见」这件事本身：这是启动顺序能被验证的前提，
     // 也是「CreateWindowExW 不带 WS_VISIBLE」这条纪律的唯一可执行检查。
     debug_assert!(
@@ -7713,17 +7727,6 @@ pub fn run_window(
     unsafe {
         projectdocs_platform::set_window_proc(hwnd, wnd_proc);
     }
-
-    // ── **输入法（TSF）**：把这个线程变成 TSF 线程 ──────────────────────
-    //
-    // 位置在 `set_window_proc` **之后**、`ShowWindow` **之前**：焦点消息（以及输入法
-    // 的上下文激活）都是显示之后才来的，所以这里建会话正好赶在它们前面。
-    //
-    // 失败不回滚任何东西：`init` 返回 `false` 时整个 `tsf` 模块保持「没启用」，
-    // 按键照旧走 `WM_KEYDOWN`/`WM_CHAR`（CUAS 那条老路，微软拼音可用）。
-    // 所以这是一个**纯增益**的接线点：成功了多支持一类输入法，失败了与今天一模一样。
-    crate::tsf::set_caret_provider(current_caret_screen_rect);
-    let _ = crate::tsf::init(hwnd.0 as isize);
 
     // ── ④ / ⑤：顺序在这里分叉 ─────────────────────────────────────────
     //
@@ -7747,6 +7750,7 @@ pub fn run_window(
         std::path::Path::new(path),
         &std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
     );
+    trace.mark("workspace_ready");
     let opened = match layer {
         Layer::Eager => {
             // SPEC §6.1 步骤 1–6：映射 + 片段树 + 首屏 64 KiB + R3 的行切分与布局，
@@ -7762,7 +7766,9 @@ pub fn run_window(
             );
             // **1.1d**：`Auto` 换行要等窗口度量出来才能定列宽 —— 在首帧之前补上。
             apply_wrap_preference(hwnd, &mut r);
+            trace.mark("wrap_preference");
             set_content(&r, t1_hint_ms());
+            trace.mark("content_ready");
             let toolbar_path = if std::path::Path::new(path).is_dir() {
                 workspace.root()
             } else {
@@ -7776,15 +7782,10 @@ pub fn run_window(
             // `set_content` 刚存进 `viewport` 的那些行）加几十微秒的状态机。
             // `benches/open` 的 `total_us` 在守「打开仍是 ~200 µs」。
             highlight_first_screen(&mut r);
-            // ── ⑤ ShowWindow ──────────────────────────────────────────
-            projectdocs_platform::show(hwnd);
+            trace.mark("first_screen_highlight");
+            // ── ⑤ 显示窗口；modern 同时完成必需的 frame 重算 ─────────────
+            show_window(hwnd, chrome.window_style());
             trace.mark(TRACE_WINDOW_SHOWN);
-            // **阶段六批次 1**：`modern` 必须在 `ShowWindow` **之后**补一次
-            // `SWP_FRAMECHANGED` —— 否则系统会按 `WS_THICKFRAME` 把客户区重算成
-            // 「整窗 − 边框」，自绘标题栏就白做了。见 `WindowStyle::needs_frame_recalc`。
-            if chrome.window_style().needs_frame_recalc() {
-                projectdocs_platform::recalc_frame(hwnd);
-            }
             r
         }
         Layer::Lazy => {
@@ -7796,12 +7797,8 @@ pub fn run_window(
                 view::status_text("正在读取…", 0, None, None),
                 view::to_wide("正在打开…"),
             );
-            projectdocs_platform::show(hwnd);
+            show_window(hwnd, chrome.window_style());
             trace.mark(TRACE_WINDOW_SHOWN);
-            // **阶段六批次 1**：同 Eager 分支 —— `modern` 在显示之后补一次 frame 重算。
-            if chrome.window_style().needs_frame_recalc() {
-                projectdocs_platform::recalc_frame(hwnd);
-            }
 
             // ── ④ 映射 + 建 Document（在可见之后）──────────────────────
             let mut r = open_initial_target(
@@ -7828,6 +7825,7 @@ pub fn run_window(
             r
         }
     };
+    trace.mark("window_arranged");
 
     // ── ⑥ 首帧绘制 ─────────────────────────────────────────────────────
     // 同步走一遍 WM_PAINT（= UpdateWindow）：不等消息循环轮转，否则「到首帧」
@@ -7843,6 +7841,35 @@ pub fn run_window(
     // ── ⑦ DwmFlush：首帧提交 ──────────────────────────────────────────
     let committed = projectdocs_platform::flush_to_compositor();
     trace.mark(TRACE_FIRST_FRAME_COMMITTED);
+    // 跨进程 T2 基准的通知出口。只有 startup 基准显式设置；打点后再输出，
+    // 因而 T1 不含管道成本，T2 由通知里的进程创建与首帧 FILETIME 相减。
+    if std::env::var("PDC_T1_NOTIFY").is_ok_and(|value| value == "1") {
+        use std::io::Write as _;
+        let mut stdout = std::io::stdout().lock();
+        let t1_us = trace.us_at(TRACE_FIRST_FRAME_COMMITTED).unwrap_or(0);
+        if let Some((created, now)) = projectdocs_platform::process_creation_and_current_filetime()
+        {
+            let _ = writeln!(stdout, "PDC_T1 {t1_us} {created} {now}");
+        } else {
+            let _ = writeln!(stdout, "PDC_T1 {t1_us}");
+        }
+        let _ = stdout.flush();
+    }
+
+    // 拖放登记与绘制无关，但它会初始化 Shell 组件。在首帧之后、消息循环之前完成。
+    projectdocs_platform::accept_dropped_files(hwnd);
+    trace.mark("drop_accepted");
+
+    // TSF 不属于绘制依赖，移到首帧提交之后、消息循环之前。若 ShowWindow 的诊断
+    // 激活路径已经让本窗口取得焦点，初始化后补一次 focus；否则等正常 WM_ACTIVATE。
+    // 初始化失败仍由 tsf::init 回退到 CUAS/IMM32，不影响绘制或键盘路径。
+    crate::tsf::set_caret_provider(current_caret_screen_rect);
+    let _ = crate::tsf::init(hwnd.0 as isize);
+    trace.mark("tsf_initialized");
+    if unsafe { GetForegroundWindow() } == hwnd {
+        crate::tsf::on_focus(true);
+        trace.mark("tsf_focused");
+    }
 
     // ── ⑦.5 索引进度定时器（R4）───────────────────────────────────────
     //
@@ -18453,6 +18480,7 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
     if hdc.0.is_null() {
         return;
     }
+    mark_paint_event("paint_begin");
     // **修复（窗口一直在闪烁）**：`PDC_DEBUG_PAINT=1` 时记一行「这一帧真的画了多大」。
     //
     // # 为什么需要它
@@ -19345,6 +19373,7 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
         }
         first
     });
+    mark_paint_event("paint_end");
     if is_first {
         // 首帧绘制完成 → `first_paint`（与 `first_frame_committed` 配对的中间点）。
         mark_paint();
@@ -19465,12 +19494,16 @@ fn bytes_read_now() -> u32 {
 /// 窗口过程拿不到 `&mut StartupTrace`，所以 `run_window` 在同步重绘期间把 trace
 /// 指针放进 `WindowCell`（见 [`TraceGuard`]）。
 fn mark_paint() {
+    mark_paint_event(TRACE_FIRST_PAINT);
+}
+
+fn mark_paint_event(name: &'static str) {
     let ptr = with_cell(|c| c.trace);
     if let Some(addr) = ptr {
         // SAFETY: 这个地址只在 `TraceGuard` 存活期间非空，而 `TraceGuard` 由
         // `run_window` 在同一个线程、同一个同步重绘窗口内持有。
         let trace = unsafe { &mut *(addr as *mut StartupTrace) };
-        trace.mark(TRACE_FIRST_PAINT);
+        trace.mark(name);
     }
 }
 

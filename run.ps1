@@ -66,7 +66,7 @@
 .PARAMETER Probe
     构建并运行 benches 的探针；取值决定跑哪一个：
       `floor`   （默认）`probe`——进程内启动地板，输出一行 JSON
-      `startup` `startup`——T1（main → 首帧提交）与 **T3（main → 可输入）** 的跨进程测量，
+      `startup` `startup`——T1（main → 首帧提交）、T2（进程创建 → 首帧提交）与 **T3（main → 可输入）** 的跨进程测量，
                 两种启动顺序各跑一遍
 
 .PARAMETER Open
@@ -85,7 +85,7 @@
       tb2       超大文件（1 TiB 稀疏）的偏移运算与窗口滑动
       scroll    连续滚动每帧多久？读多少字节？（「滚动不读全文」的唯一直接证据）
       edit      编辑成本随片段数还是随文件大小增长？（txn = 生产路径 / raw = 旧路径）
-      startup   真的启动一次 editor，T1（main → 首帧提交）是多少？T3（→ 可输入）又是多少？
+      startup   真的启动一次 editor，T1（main → 首帧提交）、T2（进程创建 → 首帧提交）与 T3（→ 可输入）各是多少？
       tier      这个文件被判到哪一档？超长行会不会卡死？
       keystroke 一次按键多久、读多少字节？8 MiB 与 1 GiB 必须同一量级（NFR-1.5）
       save      保存要多久、峰值额外内存多少、等长档是否真的只写改动字节？（NFR-2.2）
@@ -560,7 +560,7 @@ if ($PSBoundParameters.ContainsKey('Bench') -or $BenchOnly) {
         keystroke = '一次按键（插入→提交→跟随→重排一屏）多久、读多少字节？与文件大小无关吗？'
         save    = '保存要多久、峰值额外内存多少、等长档是否真的只写改动字节？（P5 / SPEC §6.3）'
         search  = '1 GB 里搜一个词组：多久出首结果（NFR-1.7 的 1 s）、多久扫完、扫了多少字节、取消延迟？'
-        startup = '真的启动一次 editor，T1（main → 首帧提交）是多少？T3（→ 可输入）又是多少？'
+        startup = '真的启动一次 editor，T1（main → 首帧提交）、T2（进程创建 → 首帧提交）与 T3（→ 可输入）各是多少？'
         tier    = '这个文件被判到哪一档？超长行会不会卡死？'
         highlight = '一屏 26 行着色多久（≤ 8 ms？）、回扫 256 行代价、四档各是多少？（P8 / SPEC §8）'
         diff    = '比较两个文件要多久、峰值额外内存多少？（2.1：「1 GiB vs 1 GiB 的内存上界要实测」）'

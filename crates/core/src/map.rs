@@ -161,20 +161,18 @@ impl SegmentedMap {
         trace: Option<&mut StartupTrace>,
     ) -> Result<Self, CoreError> {
         let path = path.as_ref();
-        // 1. stat：大小 + 修改时间。O(1)，与文件大小无关。
-        //
-        // 先 stat 再 open：目录在 Windows 上 `File::open` 会成功但后续读取乱码式失败，
-        // 先 stat 能给出「把目录当文件」这个准确诊断，而不是一条令人困惑的 I/O 错误。
-        if std::fs::metadata(path)
-            .map_err(|e| io_err(path, e))?
-            .is_dir()
-        {
-            return Err(CoreError::io_with_path(
-                path.display().to_string(),
-                io::Error::other("目标是目录，不是文件"),
-            ));
-        }
-        let file = File::open(path).map_err(|e| io_err(path, e))?;
+        // 1. 打开一次，并从同一个句柄取大小、修改时间与身份。O(1)，与文件大小无关。
+        // 不再先按路径 stat 一次：那既重复 IO，也留下 stat 与 open 之间替换文件的窗口。
+        let file = match File::open(path) {
+            Ok(file) => file,
+            Err(_) if path.is_dir() => {
+                return Err(CoreError::io_with_path(
+                    path.display().to_string(),
+                    io::Error::other("目标是目录，不是文件"),
+                ));
+            }
+            Err(error) => return Err(io_err(path, error)),
+        };
         let meta = file.metadata().map_err(|e| io_err(path, e))?;
         if meta.is_dir() {
             return Err(CoreError::io_with_path(

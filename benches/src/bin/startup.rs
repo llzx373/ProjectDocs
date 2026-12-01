@@ -1,5 +1,5 @@
-//! `startup` — T1（`main` → 首帧提交）与 T3（→ 可输入）的跨进程测量
-//! （SPEC §13 / NFR-1.1 / **NFR-1.2** / 调研报告 T1）。
+//! `startup` — T1（`main` → 首帧提交）、T2（进程创建 → 首帧提交）与 T3（→ 可输入）的跨进程测量
+//! （SPEC §13 / NFR-1.1 / **NFR-1.1b** / **NFR-1.2**）。
 //!
 //! **回答的问题**：真的启动一次 `editor <文件>`，从进程内部 `main` 起到**首帧被合成器
 //! 接受**要多久？到**能打字**又要多久？两种启动顺序（`PDC_LAYER=eager|lazy`）差多少？
@@ -29,26 +29,17 @@
 //!   而四条判据在约 40 ms 就成立了。那个终点测的是「系统通知消息处理多慢」，
 //!   与「用户多久能打字」无关，虚高约 25 倍。
 //!
-//! # 这两个数字**不含**什么（必须如实说明）
+//! # T2 与墙上时间（必须分开）
 //!
-//! 「进程创建 → `main` 第一行」这一段（PE 加载、CRT 初始化、入口跳转，本机约
-//! **10–15 ms**）发生在 `Instant::now()` 之前，子进程测不到，本工具也不假装测到。
-//! 所以：
+//! T1 不含 PE 加载、CRT 初始化等 `main` 之前的成本。T1 探针会让子进程在
+//! `first_frame_committed` 之后立即向管道写 `PDC_T1 <us> <创建 FILETIME> <首帧 FILETIME>`
+//! 并 flush。**T2 = 两个 FILETIME 之差**，不包含父进程被管道唤醒的调度延迟。
+//! `t2_pipe_us_p50` 另报父进程从 spawn 到收到通知的上界。通知中的 T1 还必须与子进程
+//! 最终报告完全一致，防止两个出口各说各话。
 //!
-//! ```text
-//! T1 真值 ≈ t1_us（本工具报的） + 进程创建开销
-//! T3 真值 ≈ t3_us（本工具报的） + 进程创建开销
-//! ```
-//!
-//! **T3 另外不含**：人的反应时间（它测「机器到能收键盘」，不是「用户看到窗口后多久按键」）；
-//! 第一次按键的处理与派发耗时（那是 NFR-1.5，另有 `keystroke` 基准守着）；
-//! 启动路径上第一条系统消息的派发耗时（见上）；以及「像素真被看到」
-//! （最后一道合成以 T1 的 `DwmFlush` 为准）。
-//!
-//! 交叉验证的办法是同一条命令的**墙上时间**（父进程 `Instant` 包住 `Command::output()`，
-//! 减去子进程退出开销）—— 后者含进程创建、但不含 `DwmFlush` 之外的合成延迟。
-//! `run.ps1 -Probe startup` 之外用 `Measure-Command`/`Stopwatch` 再测一次，两个数一起看
-//! 才能把「进程创建」这一段估出来。
+//! `wall_ms_*` 仍是进程创建到退出的墙上时间，包含首帧后的工作、报告与退出；
+//! 它不能冒充 T2。T3 不含进程创建、人的反应时间和第一次按键处理；第一次按键由
+//! `keystroke` 基准验收，第一条系统消息的派发成本见上。
 //!
 //! # 两把尺子别混用
 //!
@@ -70,8 +61,9 @@
 //!
 //! 一行 JSON 到 stdout，其余诊断走 stderr。
 
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Output, Stdio};
 use std::time::Instant;
 
 fn main() -> ExitCode {
@@ -189,7 +181,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
 fn print_help() {
     println!(
         "\
-startup — T1（main → 首帧提交）与 T3（main → 可输入）的跨进程测量
+startup — T1（main → 首帧提交）、T2（进程创建 → 首帧提交）与 T3（→ 可输入）的跨进程测量
 
 用法：
   startup --path <文件> [--runs <N>] [--layer eager|lazy] [--probe t1|t3] [--editor <exe>]
@@ -204,6 +196,8 @@ startup — T1（main → 首帧提交）与 T3（main → 可输入）的跨进
 输出：一行 JSON 到 stdout。--probe t1：
   {{\"probe\":\"startup\",\"runs\":N,\"layer\":\"eager\",\"measured\":\"t1\",
     \"t1_us_p50\":..,\"t1_us_min\":..,\"t1_us_p90\":..,
+    \"t2_us_min\":..,\"t2_us_p50\":..,\"t2_us_p90\":..,
+    \"t2_pipe_us_p50\":..,
     \"window_shown_us_p50\":..,\"first_paint_us_p50\":..,
     \"wall_ms_p50\":..,\"painted\":N,\"failed\":N}}
 --probe t3（字段风格与 t1 一致）：
@@ -233,6 +227,10 @@ fn default_editor() -> PathBuf {
 struct Sample {
     /// `main` → `DwmFlush` 返回（µs）。
     t1_us: u64,
+    /// Windows 进程创建 FILETIME → 首帧 FILETIME（µs）；不含父进程管道唤醒。
+    t2_us: Option<u64>,
+    /// 父进程启动子进程 → 收到首帧通知（µs）；作为 T2 的上界。
+    t2_pipe_us: Option<u64>,
     /// `main` → 消息循环取到第一条消息（µs）。`None` = 这个样本没走到那一刻
     /// （`--probe t1` 的样本在首帧提交后就退了，从不进消息循环）。
     ///
@@ -288,6 +286,11 @@ fn run(args: &[String]) -> Result<(), String> {
     }
 
     let t1: Vec<u64> = samples.iter().map(|s| s.t1_us).collect();
+    let t2: Vec<u64> = samples.iter().filter_map(|s| s.t2_us).collect();
+    let t2_pipe: Vec<u64> = samples.iter().filter_map(|s| s.t2_pipe_us).collect();
+    if a.probe == Probe::T1 && t2.len() != samples.len() {
+        return Err("T1 样本缺少首帧管道通知，不能计算 T2".into());
+    }
     let shown: Vec<u64> = samples.iter().map(|s| s.shown_us).collect();
     let paint: Vec<u64> = samples.iter().map(|s| s.first_paint_us).collect();
     let layout: Vec<u64> = samples.iter().map(|s| s.layout_us).collect();
@@ -344,6 +347,8 @@ fn run(args: &[String]) -> Result<(), String> {
             "{{\"probe\":\"startup\",\"runs\":{},\"layer\":\"{}\",\"measured\":\"t1\",",
             "\"file_bytes\":{},",
             "\"t1_us_p50\":{},\"t1_us_min\":{},\"t1_us_p90\":{},",
+            "\"t2_us_min\":{},\"t2_us_p50\":{},\"t2_us_p90\":{},",
+            "\"t2_pipe_us_p50\":{},",
             "\"window_shown_us_p50\":{},\"first_paint_us_p50\":{},",
             "\"first_screen_layout_us_p50\":{},\"first_screen_layout_us_min\":{},",
             "\"text_rows_p50\":{},",
@@ -356,6 +361,10 @@ fn run(args: &[String]) -> Result<(), String> {
         percentile(&t1, 50),
         min(&t1),
         percentile(&t1, 90),
+        min(&t2),
+        percentile(&t2, 50),
+        percentile(&t2, 90),
+        percentile(&t2_pipe, 50),
         percentile(&shown, 50),
         percentile(&paint, 50),
         percentile(&layout, 50),
@@ -372,14 +381,26 @@ fn run(args: &[String]) -> Result<(), String> {
 /// 启动一个子进程，解析它的 `--startuptime` 报告。
 fn spawn_once(a: &Args) -> Result<Sample, String> {
     let started = Instant::now();
-    let out = Command::new(&a.editor)
+    let mut command = Command::new(&a.editor);
+    command
         .arg("--startuptime")
         // 这一行是 T1 与 T3 的唯一区别：首帧之后就退 vs 取到第一条消息才退。
         .arg(a.probe.quit_flag())
         .arg(&a.path)
-        .env("PDC_LAYER", &a.layer)
-        .output()
-        .map_err(|e| format!("无法启动 {}：{e}", a.editor.display()))?;
+        .env("PDC_LAYER", &a.layer);
+    let (out, t2_us, t2_pipe_us) = match a.probe {
+        Probe::T1 => {
+            let (out, t2_us, t2_pipe_us) = spawn_t1(&mut command, started)?;
+            (out, Some(t2_us), Some(t2_pipe_us))
+        }
+        Probe::T3 => (
+            command
+                .output()
+                .map_err(|e| format!("无法启动 {}：{e}", a.editor.display()))?,
+            None,
+            None,
+        ),
+    };
     let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
 
     if !out.status.success() {
@@ -422,6 +443,8 @@ fn spawn_once(a: &Args) -> Result<Sample, String> {
 
     Ok(Sample {
         t1_us,
+        t2_us,
+        t2_pipe_us,
         t3_us,
         shown_us,
         first_paint_us,
@@ -430,6 +453,93 @@ fn spawn_once(a: &Args) -> Result<Sample, String> {
         wall_ms,
         painted,
     })
+}
+
+/// 从子进程的首帧通知测量 T2，然后照常收完报告与退出状态。
+fn spawn_t1(command: &mut Command, started: Instant) -> Result<(Output, u64, u64), String> {
+    let mut child = command
+        .env("PDC_T1_NOTIFY", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("无法启动编辑器：{e}"))?;
+    let stdout = child.stdout.take().ok_or("无法接管子进程 stdout")?;
+    let mut reader = BufReader::new(stdout);
+    let mut stdout_bytes = Vec::new();
+    let notification = loop {
+        let mut line = String::new();
+        let read = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("读取首帧通知失败：{e}"))?;
+        if read == 0 {
+            let mut stderr = String::new();
+            if let Some(mut pipe) = child.stderr.take() {
+                let _ = pipe.read_to_string(&mut stderr);
+            }
+            let status = child.wait().ok();
+            return Err(format!(
+                "子进程退出前没有发送 PDC_T1 首帧通知：status={status:?} stderr={}",
+                stderr.trim()
+            ));
+        }
+        stdout_bytes.extend_from_slice(line.as_bytes());
+        if let Some(notification) = parse_t1_notification(line.trim()) {
+            break (notification, started.elapsed().as_micros() as u64);
+        }
+    };
+    let (notification, t2_pipe_us) = notification;
+    let reported_t1 = notification.t1_us;
+    let t2_us = notification
+        .filetimes
+        .map(|(created, now)| now.saturating_sub(created) / 10)
+        .unwrap_or(t2_pipe_us);
+    reader
+        .read_to_end(&mut stdout_bytes)
+        .map_err(|e| format!("读取子进程 stdout 失败：{e}"))?;
+    let mut stderr = Vec::new();
+    child
+        .stderr
+        .take()
+        .ok_or("无法接管子进程 stderr")?
+        .read_to_end(&mut stderr)
+        .map_err(|e| format!("读取子进程 stderr 失败：{e}"))?;
+    let status = child.wait().map_err(|e| format!("等待子进程失败：{e}"))?;
+    let stderr_text = String::from_utf8_lossy(&stderr);
+    let actual_t1 = mark_us(&stderr_text, "first_frame_committed")
+        .ok_or("首帧通知存在，但报告缺少 first_frame_committed")?;
+    if reported_t1 != actual_t1 {
+        return Err(format!(
+            "首帧通知与报告不一致：PDC_T1={reported_t1}，报告={actual_t1}"
+        ));
+    }
+    Ok((
+        Output {
+            status,
+            stdout: stdout_bytes,
+            stderr,
+        },
+        t2_us,
+        t2_pipe_us,
+    ))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct T1Notification {
+    t1_us: u64,
+    filetimes: Option<(u64, u64)>,
+}
+
+fn parse_t1_notification(line: &str) -> Option<T1Notification> {
+    let mut fields = line.strip_prefix("PDC_T1 ")?.split_whitespace();
+    let t1_us = fields.next()?.parse().ok()?;
+    let filetimes = match (fields.next(), fields.next(), fields.next()) {
+        (None, None, None) => None,
+        (Some(created), Some(now), None) => {
+            Some((created.parse().ok()?, now.parse().ok()?))
+        }
+        _ => return None,
+    };
+    Some(T1Notification { t1_us, filetimes })
 }
 
 /// 从 `text text_rows=N ...` 那一行取正文行数。
@@ -489,6 +599,28 @@ fn min(values: &[u64]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn t1_notification_is_strict_and_machine_readable() {
+        assert_eq!(
+            parse_t1_notification("PDC_T1 51000"),
+            Some(T1Notification {
+                t1_us: 51000,
+                filetimes: None,
+            })
+        );
+        assert_eq!(
+            parse_t1_notification("PDC_T1 51000 1000000 2000000"),
+            Some(T1Notification {
+                t1_us: 51000,
+                filetimes: Some((1000000, 2000000)),
+            })
+        );
+        assert_eq!(parse_t1_notification("PDC_T1=51000"), None);
+        assert_eq!(parse_t1_notification("PDC_T1 fast"), None);
+        assert_eq!(parse_t1_notification("PDC_T1 51000 1000000"), None);
+        assert_eq!(parse_t1_notification("PDC_T10 51000"), None);
+    }
 
     #[test]
     fn mark_us_parses_padded_report_lines() {
