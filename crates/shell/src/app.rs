@@ -2198,6 +2198,25 @@ struct ConvertUi {
 ///
 /// 另一条路（后台线程持有一份、主线程每次克隆整份）会在 2 万条结果时每帧克隆
 /// 一次 —— 那正是任务书「绘制路径不许 clone 大 Vec」要挡的事。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProjectField {
+    Query,
+    Include,
+    Exclude,
+}
+
+impl ProjectField {
+    fn moved(self, delta: i32) -> Self {
+        const ALL: [ProjectField; 3] = [
+            ProjectField::Query,
+            ProjectField::Include,
+            ProjectField::Exclude,
+        ];
+        let current = ALL.iter().position(|field| *field == self).unwrap_or(0);
+        ALL[(current as i32 + delta).rem_euclid(ALL.len() as i32) as usize]
+    }
+}
+
 pub struct ResultsState {
     /// 用户敲的查询词（原样）。
     ///
@@ -2214,6 +2233,9 @@ pub struct ResultsState {
     query_active: bool,
     /// 当前任务代际；每次启动新查询递增。
     generation: u64,
+    include: String,
+    exclude: String,
+    field: ProjectField,
     /// 结果集与状态（后台线程在写）。
     list: std::sync::Arc<std::sync::Mutex<crate::results::List>>,
     /// 后台扫描任务（`None` = 没在扫了）。
@@ -2232,11 +2254,16 @@ impl ResultsState {
             // **B07**：没有查询词就不该出现「正在搜索…」；这是一个空态。
             list.idle();
         }
+        let mut input = crate::search_panel::Panel::new(false);
+        input.set_defaults(crate::search_panel::defaults());
         Self {
             query: needle.to_string(),
-            input: crate::search_panel::Panel::new(false),
+            input,
             query_active: true,
             generation: 0,
+            include: String::new(),
+            exclude: String::new(),
+            field: ProjectField::Query,
             list: std::sync::Arc::new(std::sync::Mutex::new(list)),
             job: None,
             scroll: 0,
@@ -2285,6 +2312,8 @@ impl ResultsJob {
         query: String,
         root: std::path::PathBuf,
         generation: u64,
+        options: projectdocs_core::SearchOptions,
+        filters: crate::path_filters::PathFilters,
     ) -> Option<Self> {
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let c = cancel.clone();
@@ -2313,13 +2342,15 @@ impl ResultsJob {
                         );
                     }
                 };
-                let _ = crate::results::run(
+                let _ = crate::results::run_with_options(
                     &mut guard,
                     &crate::quickopen::RealScanner,
                     &crate::chain::RealTextSource,
                     &c,
                     &progress,
                     &mut notify,
+                    options,
+                    &filters,
                 );
             })
             .is_ok();
@@ -6288,6 +6319,17 @@ fn start_project_search(hwnd: HWND, run: &mut WindowRun) {
     state.query = query.clone();
     state.scroll = 0;
     state.selected = None;
+    let filters = match crate::path_filters::PathFilters::parse(&state.include, &state.exclude) {
+        Ok(filters) => filters,
+        Err(error) => {
+            set_save_status(Some(error));
+            state.query_active = true;
+            run.results = Some(state);
+            refresh_results(hwnd, run);
+            invalidate(hwnd, DirtyRegion::body_and_status());
+            return;
+        }
+    };
     let root = quick_root_for(run);
     state.list = std::sync::Arc::new(std::sync::Mutex::new(crate::results::List::start(
         root.clone(),
@@ -6299,7 +6341,7 @@ fn start_project_search(hwnd: HWND, run: &mut WindowRun) {
         state.query_active = true;
     } else if let Err(error) = projectdocs_core::Pattern::new(
         query.as_bytes(),
-        projectdocs_core::SearchOptions::default(),
+        state.input.options(),
     ) {
         set_save_status(Some(error.message()));
         state.list.lock().unwrap().idle();
@@ -6312,6 +6354,8 @@ fn start_project_search(hwnd: HWND, run: &mut WindowRun) {
             query.clone(),
             root,
             state.generation,
+            state.input.options(),
+            filters,
         );
         if results_debug() {
             eprintln!("results: start generation={} needle={query:?}", state.generation);
@@ -6323,10 +6367,29 @@ fn start_project_search(hwnd: HWND, run: &mut WindowRun) {
 }
 
 fn project_char(hwnd: HWND, run: &mut WindowRun, ch: char) {
-    let changed = run
-        .results
-        .as_mut()
-        .is_some_and(|state| state.query_active && state.input.push(ch));
+    let changed = run.results.as_mut().is_some_and(|state| {
+        if !state.query_active || ch.is_control() {
+            return false;
+        }
+        match state.field {
+            ProjectField::Query => state.input.push(ch),
+            ProjectField::Include | ProjectField::Exclude => {
+                let target = if state.field == ProjectField::Include {
+                    &mut state.include
+                } else {
+                    &mut state.exclude
+                };
+                let mut encoded = [0; 4];
+                let encoded = ch.encode_utf8(&mut encoded);
+                if target.len() + encoded.len() > crate::search_panel::MAX_PATTERN_BYTES {
+                    false
+                } else {
+                    target.push_str(encoded);
+                    true
+                }
+            }
+        }
+    });
     if changed {
         refresh_results(hwnd, run);
         invalidate(hwnd, DirtyRegion::body_only());
@@ -6334,14 +6397,71 @@ fn project_char(hwnd: HWND, run: &mut WindowRun, ch: char) {
 }
 
 fn project_backspace(hwnd: HWND, run: &mut WindowRun) {
-    let changed = run
-        .results
-        .as_mut()
-        .is_some_and(|state| state.query_active && state.input.backspace());
+    let changed = run.results.as_mut().is_some_and(|state| {
+        if !state.query_active {
+            return false;
+        }
+        match state.field {
+            ProjectField::Query => state.input.backspace(),
+            ProjectField::Include => state.include.pop().is_some(),
+            ProjectField::Exclude => state.exclude.pop().is_some(),
+        }
+    });
     if changed {
         refresh_results(hwnd, run);
         invalidate(hwnd, DirtyRegion::body_only());
     }
+}
+
+fn project_field(hwnd: HWND, run: &mut WindowRun, delta: i32) {
+    if let Some(state) = run.results.as_mut() {
+        state.field = state.field.moved(delta);
+        state.query_active = true;
+        refresh_results(hwnd, run);
+        invalidate(hwnd, DirtyRegion::body_only());
+    }
+}
+
+fn project_option(
+    hwnd: HWND,
+    run: &mut WindowRun,
+    action: crate::search_panel::Action,
+) {
+    if let Some(state) = run.results.as_mut() {
+        match action {
+            crate::search_panel::Action::ToggleCase => {
+                state.input.toggle_case();
+            }
+            crate::search_panel::Action::ToggleWord => {
+                state.input.toggle_word();
+            }
+            crate::search_panel::Action::ToggleRegex => {
+                state.input.toggle_regex();
+            }
+            _ => return,
+        }
+        refresh_results(hwnd, run);
+        invalidate(hwnd, DirtyRegion::body_only());
+    }
+}
+
+fn project_prompt(state: &ResultsState) -> String {
+    let options = state.input.options();
+    let field = match state.field {
+        ProjectField::Query => "查询",
+        ProjectField::Include => "包含",
+        ProjectField::Exclude => "排除",
+    };
+    format!(
+        "项目搜索：{} · 包含：{} · 排除：{} · 当前：{}{}{}{}",
+        String::from_utf8_lossy(state.input.find_bytes()),
+        state.include,
+        state.exclude,
+        field,
+        if options.case_sensitive { " · Aa" } else { "" },
+        if options.whole_word { " · 全词" } else { "" },
+        if options.regex { " · 正则" } else { "" },
+    )
 }
 
 /// 当前文档选中的文本（**只取一行之内**的；没有选区 / 跨行 / 太长时返回 `None`）。
@@ -6503,8 +6623,7 @@ fn refresh_results(hwnd: HWND, run: &mut WindowRun) {
     with_cell(|c| {
         if let Some(s) = c.state.as_mut() {
             s.project_query = if state.query_active {
-                let query = String::from_utf8_lossy(state.input.find_bytes());
-                Some(view::to_wide(&format!("项目搜索：{query}")))
+                Some(view::to_wide(&project_prompt(state)))
             } else {
                 None
             };
@@ -10822,6 +10941,8 @@ pub enum ScrollOp {
     /// 项目查询框输入/退格，以及 Enter 启动新一代搜索。
     ProjectChar(char),
     ProjectBackspace,
+    ProjectField(i32),
+    ProjectOption(crate::search_panel::Action),
     StartProjectSearch,
     /// **批次 3.2**：关掉结果列表（`Esc`）。
     CloseResults,
@@ -11649,6 +11770,20 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
     if project_query_open() {
         if ctrl && shift && vk == K::VK_F.0 {
             return vec![ScrollOp::OpenResults];
+        }
+        if alt {
+            let action = match vk {
+                v if v == K::VK_C.0 => Some(crate::search_panel::Action::ToggleCase),
+                v if v == K::VK_W.0 => Some(crate::search_panel::Action::ToggleWord),
+                v if v == K::VK_E.0 => Some(crate::search_panel::Action::ToggleRegex),
+                _ => None,
+            };
+            if let Some(action) = action {
+                return vec![ScrollOp::ProjectOption(action)];
+            }
+        }
+        if vk == K::VK_TAB.0 {
+            return vec![ScrollOp::ProjectField(if shift { -1 } else { 1 })];
         }
         return match vk {
             v if v == K::VK_RETURN.0 => vec![ScrollOp::StartProjectSearch],
@@ -12664,6 +12799,8 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
         ScrollOp::OpenResults => open_results(hwnd, run),
         ScrollOp::ProjectChar(c) => project_char(hwnd, run, c),
         ScrollOp::ProjectBackspace => project_backspace(hwnd, run),
+        ScrollOp::ProjectField(delta) => project_field(hwnd, run, delta),
+        ScrollOp::ProjectOption(action) => project_option(hwnd, run, action),
         ScrollOp::StartProjectSearch => start_project_search(hwnd, run),
         ScrollOp::CloseResults => close_results(hwnd, run),
         ScrollOp::ResultsSelect(delta) => results_select(hwnd, run, delta),
@@ -24304,6 +24441,77 @@ mod tests {
         project_backspace(hwnd_null(), &mut run);
         assert_eq!(run.results.as_ref().unwrap().input.find_bytes(), "目录".as_bytes());
         assert_eq!(run.documents.active().unwrap().len(), original);
+        drop(run);
+        drop(gate);
+    }
+
+    #[test]
+    fn project_search_fields_and_options_survive_until_enter() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "results-options",
+            ".txt",
+            b"TODO\n",
+        );
+        let mut run = run_with_one_document(&file);
+        open_results(hwnd_null(), &mut run);
+        project_option(
+            hwnd_null(),
+            &mut run,
+            crate::search_panel::Action::ToggleCase,
+        );
+        project_option(
+            hwnd_null(),
+            &mut run,
+            crate::search_panel::Action::ToggleWord,
+        );
+        project_option(
+            hwnd_null(),
+            &mut run,
+            crate::search_panel::Action::ToggleRegex,
+        );
+        assert_eq!(run.results.as_ref().unwrap().input.options(), projectdocs_core::SearchOptions {
+            case_sensitive: true,
+            whole_word: true,
+            regex: true,
+        });
+        project_field(hwnd_null(), &mut run, 1);
+        project_char(hwnd_null(), &mut run, '*');
+        project_field(hwnd_null(), &mut run, 1);
+        for ch in "generated/**".chars() {
+            project_char(hwnd_null(), &mut run, ch);
+        }
+        project_field(hwnd_null(), &mut run, 1);
+        for ch in "T.DO".chars() {
+            project_char(hwnd_null(), &mut run, ch);
+        }
+        let state = run.results.as_ref().unwrap();
+        assert_eq!(state.include, "*");
+        assert_eq!(state.exclude, "generated/**");
+        assert!(project_prompt(state).contains("正则"));
+        start_project_search(hwnd_null(), &mut run);
+        assert!(run.results.as_ref().unwrap().job.is_some());
+        drop(run);
+        drop(gate);
+    }
+
+    #[test]
+    fn invalid_project_filters_do_not_start_a_task() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "results-invalid-filter",
+            ".txt",
+            b"TODO\n",
+        );
+        let mut run = run_with_one_document(&file);
+        open_results(hwnd_null(), &mut run);
+        project_char(hwnd_null(), &mut run, 'x');
+        run.results.as_mut().unwrap().include = "bad\npattern".into();
+        start_project_search(hwnd_null(), &mut run);
+        assert!(run.results.as_ref().unwrap().job.is_none());
+        assert!(run.results.as_ref().unwrap().query_active);
         drop(run);
         drop(gate);
     }

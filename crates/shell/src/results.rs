@@ -1371,6 +1371,28 @@ pub fn run(
     progress: &crate::traverse::Progress,
     on_publish: &mut impl FnMut(),
 ) -> ScanStats {
+    run_with_options(
+        list,
+        fs,
+        source,
+        cancel,
+        progress,
+        on_publish,
+        projectdocs_core::SearchOptions::default(),
+        &crate::path_filters::PathFilters::default(),
+    )
+}
+
+pub fn run_with_options(
+    list: &mut List,
+    fs: &impl crate::filetree::DirReader,
+    source: &impl crate::chain::TextSource,
+    cancel: &AtomicBool,
+    progress: &crate::traverse::Progress,
+    on_publish: &mut impl FnMut(),
+    options: projectdocs_core::SearchOptions,
+    filters: &crate::path_filters::PathFilters,
+) -> ScanStats {
     let root = list.root().to_path_buf();
     let opts = crate::traverse::Options {
         // **`want_dirs = false`**：见本函数文档。
@@ -1385,10 +1407,8 @@ pub fn run(
             files.push(rel.to_string());
         }
     });
-    let pattern = match Pattern::new(
-        list.needle().as_bytes(),
-        projectdocs_core::SearchOptions::default(),
-    ) {
+    files.retain(|rel| filters.allows(Path::new(rel)));
+    let pattern = match Pattern::new(list.needle().as_bytes(), options) {
         Ok(p) => p,
         // 模式非法（空 / 含正则元字符）：不起扫描。状态由调用方在此之前就拦下
         // （与 `maybe_start_chain` 的 `Err(e)` 分支同一个处理）。这里给一个
@@ -1516,16 +1536,16 @@ mod tests {
     /// 它**不碰**任何计数器：这正是「绘制路径只碰可见行」那条断言能有一个干净基线的
     /// 前提（与 `quickopen::tests::FakeScanner` 同一条纪律）。
     #[derive(Default)]
-    struct FakeFs {
+    pub(super) struct FakeFs {
         dirs: BTreeMap<String, Vec<(String, bool)>>,
     }
 
     impl FakeFs {
-        fn dir(mut self, rel: &str) -> Self {
+        pub(super) fn dir(mut self, rel: &str) -> Self {
             self.dirs.entry(rel.to_string()).or_default();
             self
         }
-        fn file(mut self, parent: &str, name: &str) -> Self {
+        pub(super) fn file(mut self, parent: &str, name: &str) -> Self {
             let v = self.dirs.entry(parent.to_string()).or_default();
             v.push((name.to_string(), false));
             v.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1546,12 +1566,12 @@ mod tests {
 
     /// 一个可控的「文件内容」源（与 `chain::tests` 的替身同形状）。
     #[derive(Default)]
-    struct FakeText {
+    pub(super) struct FakeText {
         files: BTreeMap<String, Vec<u8>>,
     }
 
     impl FakeText {
-        fn with(mut self, rel: &str, body: &str) -> Self {
+        pub(super) fn with(mut self, rel: &str, body: &str) -> Self {
             self.files.insert(rel.to_string(), body.as_bytes().to_vec());
             self
         }
@@ -1568,7 +1588,7 @@ mod tests {
         }
     }
 
-    fn root() -> std::path::PathBuf {
+    pub(super) fn root() -> std::path::PathBuf {
         std::path::PathBuf::from("root")
     }
 
@@ -2226,5 +2246,59 @@ mod tests {
         run(&mut list, &fs, &text, &cancel, &progress, &mut || {});
         assert_eq!(list.line_of(0), Some(4));
         assert_eq!(crate::chain::line_index(list.line_of(0).unwrap()), 3);
+    }
+}
+
+
+#[cfg(test)]
+mod option_tests {
+    use super::*;
+    use super::tests::{root, FakeFs, FakeText};
+
+    #[test]
+    fn path_filters_and_match_options_reach_the_real_scan() {
+        let fs = FakeFs::default()
+            .dir("")
+            .file("", "a.rs")
+            .file("", "b.js")
+            .dir("sub")
+            .file("sub", "c.rs");
+        let text = FakeText::default()
+            .with("a.rs", "TODO\nTODOO\ntodo\n")
+            .with("b.js", "TODO\n")
+            .with("sub/c.rs", "TODO\n");
+        let filters = crate::path_filters::PathFilters::parse("*.rs", "sub/**").unwrap();
+        let mut list = List::start(root(), "TODO", Instant::now());
+        let stats = run_with_options(
+            &mut list,
+            &fs,
+            &text,
+            &AtomicBool::new(false),
+            &crate::traverse::Progress::new(),
+            &mut || {},
+            projectdocs_core::SearchOptions::exact(),
+            &filters,
+        );
+        assert_eq!(list.len(), 1, "只接受 a.rs 里的精确全词大写命中");
+        assert_eq!(stats.files_read, 1, "被排除的文件不应读取内容");
+        assert_eq!(list.first_hit_file(), Some("a.rs"));
+    }
+
+    #[test]
+    fn regex_option_reaches_the_real_scan() {
+        let fs = FakeFs::default().dir("").file("", "a.rs");
+        let text = FakeText::default().with("a.rs", "TDO\nTODO\n");
+        let mut list = List::start(root(), "T.DO", Instant::now());
+        run_with_options(
+            &mut list,
+            &fs,
+            &text,
+            &AtomicBool::new(false),
+            &crate::traverse::Progress::new(),
+            &mut || {},
+            projectdocs_core::SearchOptions::regex(),
+            &crate::path_filters::PathFilters::default(),
+        );
+        assert_eq!(list.len(), 1);
     }
 }

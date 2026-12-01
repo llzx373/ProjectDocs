@@ -125,6 +125,7 @@ mod open;
 // 都能在 `cargo test` 里被钉住。它的标题判据与 `highlight::scan` 的 Markdown 定义
 // **逐字对齐**（有一条拿语料同时问两边的对拍测试）。见模块文档「铁律 2 的落点」。
 mod outline;
+mod path_filters;
 // **批次 4.3（PLAN §6 / 4.3）**：Markdown **自绘预览**的纯逻辑 —— 块级解析（标题 /
 // 段落 / 列表 / 代码块 / 表格）、行内强调、折行、分块视口。零 Win32、零 GDI、零
 // `Document`：它的字节来源是一个 `BlockSource` trait，于是「滚一屏读了多少字节」
