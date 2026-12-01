@@ -135,6 +135,7 @@ mod path_filters;
 // 与 `outline::is_fence`（不造第三套），并有两条对拍测试（大纲 / highlight）。
 // 它是**第六个**独立计数器（`preview::PREVIEW_READS`）的持有者。
 mod preview;
+mod tree_watch;
 // **阶段六批次 1c（问题 1）**：标准流怎么接上「谁启动了本进程」那条控制台。
 // 它同时回答两件事：双击启动时**没有**黑色命令行窗口（靠文件级 `windows_subsystem`），
 // 命令行启动时输出照常（`AttachConsole` + `CONOUT$`）。四种启动方式的实测表见模块文档。
@@ -3606,6 +3607,9 @@ fn run_with_title(
                 }
                 if app::take_image_ready() {
                     app::poll_images(run.hwnd, &mut run);
+                }
+                if app::take_tree_ready() {
+                    app::poll_tree_events(run.hwnd, &mut run);
                 }
                 // **批次 2.3**：`@符号` / `#文本` 的后台扫描结果。
                 //

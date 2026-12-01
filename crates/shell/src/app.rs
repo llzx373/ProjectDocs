@@ -1822,6 +1822,7 @@ pub struct WindowRun {
     /// 可执行的断言见 `filetree` 模块的 `opening_a_tree_reads_no_directory`
     /// 与 `main` 里的 `the_startup_path_never_touches_the_file_tree`。
     pub tree: Option<crate::filetree::Tree>,
+    tree_watch: Option<crate::tree_watch::TreeWatch>,
     tree_selected: Option<usize>,
     navigation_focus: NavigationFocus,
     /// **批次 2.1**：侧边栏自己的滚动（从第几行开始画）。
@@ -3797,6 +3798,7 @@ fn hide_other_sidebars(run: &mut WindowRun, hwnd: HWND, keep: Sidebar) {
         set_navigation_focus(run, NavigationFocus::Document);
     }
     if keep != Sidebar::Tree && run.sidebar_open {
+        stop_tree_watch(run);
         run.sidebar_open = false;
         with_cell(|c| {
             if let Some(s) = c.state.as_mut() {
@@ -6804,6 +6806,7 @@ pub fn note_quick_ready(hwnd: HWND, run: &mut WindowRun) {
 /// 可见，而不是靠一条 `0x8001` 的字面量。
 pub const WM_PDC_QUICK_READY: u32 = 0x8000 + 1;
 pub const WM_PDC_IMAGE_READY: u32 = 0x8000 + 2;
+pub const WM_PDC_TREE_READY: u32 = 0x8000 + 3;
 
 /// 窗口过程置、主线程取：「清单建好了」这件事发生了。
 ///
@@ -6814,6 +6817,7 @@ pub const WM_PDC_IMAGE_READY: u32 = 0x8000 + 2;
 /// 消息间隙里看它、做实事。与 `note_index_timer` 完全同一个形状。
 static QUICK_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static IMAGE_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static TREE_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// 取走「清单建好了」这个事件（`true` 表示发生过，且已被清掉）。
 ///
@@ -6826,6 +6830,10 @@ pub fn take_quick_ready() -> bool {
 
 pub fn take_image_ready() -> bool {
     IMAGE_READY.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn take_tree_ready() -> bool {
+    TREE_READY.swap(false, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// `PDC_DEBUG_QUICK=1` 是否启用（结果缓存一次）。
@@ -7979,6 +7987,7 @@ pub fn run_window(
         // **批次 2.1**：启动时**没有**文件树（连 `Tree::new` 都没调）——
         // 这是铁律 2 在代码上的形状：一个 `None` 值，零次 IO。
         tree: None,
+        tree_watch: None,
         tree_selected: None,
         navigation_focus: NavigationFocus::Document,
         tree_scroll: 0,
@@ -8146,6 +8155,7 @@ pub fn open_workspace(
     if run.results.is_some() {
         close_results(hwnd, run);
     }
+    stop_tree_watch(run);
     run.workspace = crate::workspace::Workspace::new(root);
     run.recent = None;
     let mut tree = crate::filetree::Tree::new(run.workspace.root().to_path_buf());
@@ -8155,6 +8165,7 @@ pub fn open_workspace(
     run.tree_scroll = 0;
     run.sidebar_open = true;
     set_navigation_focus(run, NavigationFocus::Tree);
+    sync_tree_watch(run);
     refresh_tree(run);
     set_save_status(Some(format!(
         "已打开工作区：{}",
@@ -10387,6 +10398,10 @@ unsafe extern "system" fn wnd_proc(
         }
         crate::app::WM_PDC_IMAGE_READY => {
             IMAGE_READY.store(true, std::sync::atomic::Ordering::Relaxed);
+            LRESULT(0)
+        }
+        crate::app::WM_PDC_TREE_READY => {
+            TREE_READY.store(true, std::sync::atomic::Ordering::Relaxed);
             LRESULT(0)
         }
         // ── R5：三个滚动入口，全部只投邮箱 ────────────────────────────────
@@ -17682,6 +17697,7 @@ fn toggle_sidebar(hwnd: HWND, run: &mut WindowRun) {
     }
     if run.sidebar_open {
         // 关：树留着（见函数文档的第三次那一步）。
+        stop_tree_watch(run);
         run.sidebar_open = false;
         set_navigation_focus(run, NavigationFocus::Document);
         // 重绘镜像同步下线：`paint` 读不到 `WindowRun`，它只看 `AppState::tree`。
@@ -17707,6 +17723,7 @@ fn toggle_sidebar(hwnd: HWND, run: &mut WindowRun) {
     }
     run.sidebar_open = true;
     set_navigation_focus(run, NavigationFocus::Tree);
+    sync_tree_watch(run);
     refresh_tree(run);
     with_cell(|c| {
         if let Some(s) = c.state.as_mut() {
@@ -17728,6 +17745,61 @@ fn toggle_sidebar(hwnd: HWND, run: &mut WindowRun) {
 /// 的错误行，那是可见的降级，不是 panic）。
 fn workspace_root_for_tree(run: &WindowRun) -> std::path::PathBuf {
     run.workspace.root().to_path_buf()
+}
+
+fn stop_tree_watch(run: &mut WindowRun) {
+    if let Some(mut watch) = run.tree_watch.take() {
+        watch.stop();
+    }
+}
+
+fn sync_tree_watch(run: &mut WindowRun) {
+    if !run.sidebar_open || run.tree.is_none() {
+        stop_tree_watch(run);
+        return;
+    }
+    let root = run.workspace.root().to_path_buf();
+    if run
+        .tree_watch
+        .as_ref()
+        .is_some_and(|watch| watch.root() == root)
+    {
+        return;
+    }
+    stop_tree_watch(run);
+    match crate::tree_watch::TreeWatch::start(&root, run.hwnd) {
+        Ok(watch) => run.tree_watch = Some(watch),
+        Err(error) => set_save_status(Some(error)),
+    }
+}
+
+pub fn poll_tree_events(hwnd: HWND, run: &mut WindowRun) {
+    let stale = run
+        .tree_watch
+        .as_ref()
+        .is_some_and(|watch| watch.root() != run.workspace.root());
+    if stale {
+        stop_tree_watch(run);
+        sync_tree_watch(run);
+        return;
+    }
+    let Some(watch) = run.tree_watch.as_ref() else {
+        return;
+    };
+    let failure = watch.take_failure();
+    let overflow = watch.take_overflow();
+    let changed = watch.changed();
+    if let Some(error) = failure {
+        set_save_status(Some(error));
+        invalidate(hwnd, DirtyRegion::status_only());
+    }
+    if changed || overflow {
+        refresh_tree_from_disk(hwnd, run);
+        if overflow {
+            set_save_status(Some("目录事件溢出：已全量刷新文件树".into()));
+            invalidate(hwnd, DirtyRegion::status_only());
+        }
+    }
 }
 
 /// **批次 2.1**：重算侧边栏**要画的内容**，写进 `AppState::tree`。
@@ -17815,19 +17887,29 @@ fn refresh_tree(run: &mut WindowRun) {
 /// `Tree::toggle` 只读那一层（见它的文档与 `filetree` 的
 /// `opening_the_root_reads_exactly_one_directory`）。这里不再做任何额外 IO ——
 /// 尤其**不**递归：用户点一层，就只读一层。
-/// **E18**：回到窗口时重读根目录；展开状态不保留（明确的一次刷新）。
+/// **C14**：重读已知目录，按路径保留展开、选中与滚动状态。
 fn refresh_tree_from_disk(hwnd: HWND, run: &mut WindowRun) {
     if !run.sidebar_open {
         return;
     }
-    let Some(root) = run.tree.as_ref().map(|t| t.root().to_path_buf()) else {
+    let selected_path = run.tree_selected.and_then(|row| {
+        run.tree
+            .as_ref()
+            .and_then(|tree| tree.row(row))
+            .map(|row| row.path)
+    });
+    let Some(tree) = run.tree.as_mut() else {
         return;
     };
-    let mut tree = crate::filetree::Tree::new(root);
-    tree.open(&crate::filetree::RealFs);
-    run.tree = Some(tree);
-    run.tree_selected = Some(0);
-    run.tree_scroll = 0;
+    tree.reload(&crate::filetree::RealFs);
+    if let Some(row) = run.tree_selected {
+        let restored = selected_path.as_ref().and_then(|path| {
+            tree.rows(usize::MAX)
+                .iter()
+                .position(|candidate| candidate.path == *path)
+        });
+        run.tree_selected = Some(restored.unwrap_or(row.min(tree.row_count().saturating_sub(1))));
+    }
     refresh_tree(run);
     with_cell(|c| {
         if let Some(s) = c.state.as_mut() {
@@ -20374,6 +20456,7 @@ mod tests {
         asking_ctx: None,
             // **批次 2.1**：测试里也不建树 —— 与启动路径同一个初值。
             tree: None,
+        tree_watch: None,
             tree_selected: None,
             navigation_focus: NavigationFocus::Document,
             tree_scroll: 0,
@@ -21028,26 +21111,105 @@ mod tests {
             ".txt",
             b"x\n",
         );
-        let root = file.path().parent().unwrap().to_path_buf();
+        let root_dir = projectdocs_testutil::TempDir::new("shell/app", "tree-refresh-state");
+        let root = root_dir.path().to_path_buf();
+        std::fs::create_dir(root.join("src")).unwrap();
+        let selected_path = root.join("src/main.rs");
+        std::fs::write(&selected_path, b"fn main() {}\n").unwrap();
         let mut run = run_with_one_document(&file);
         let mut tree = crate::filetree::Tree::new(root.clone());
         tree.open(&crate::filetree::RealFs);
+        let src = tree.intern(root.join("src"), "src".into(), 1);
+        tree.toggle(src, &crate::filetree::RealFs);
         run.tree = Some(tree);
         run.sidebar_open = true;
         refresh_tree(&mut run);
+        run.tree_selected = Some(2);
+        run.tree_scroll = 1;
         let new_name = format!("b-refresh-{}.txt", std::process::id());
         std::fs::write(root.join(&new_name), b"b\n").unwrap();
         refresh_tree_from_disk(HWND(std::ptr::null_mut()), &mut run);
-        let names: Vec<String> = run
+        let tree = run.tree.as_ref().unwrap();
+        let rows = tree.rows(5000);
+        let names: Vec<String> = rows.iter().map(|row| row.name.clone()).collect();
+        assert!(names.iter().any(|n| n == &new_name), "{names:?}");
+        assert!(tree.is_expanded(1), "外部刷新不能把 src 折起来");
+        assert_eq!(tree.row(run.tree_selected.unwrap()).unwrap().path, selected_path);
+        assert_eq!(run.tree_scroll, 1);
+        std::fs::remove_file(&selected_path).unwrap();
+        refresh_tree_from_disk(HWND(std::ptr::null_mut()), &mut run);
+        assert!(run
             .tree
             .as_ref()
             .unwrap()
-            .rows(5000)
-            .into_iter()
-            .map(|r| r.name)
-            .collect();
-        assert!(names.iter().any(|n| n == &new_name), "{names:?}");
+            .row(run.tree_selected.unwrap())
+            .is_some());
         let _ = std::fs::remove_file(root.join(&new_name));
+        let _ = std::fs::remove_dir_all(root.join("src"));
+        drop(gate);
+    }
+
+    #[test]
+    fn tree_watch_overflow_forces_a_refresh_with_a_visible_status() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app", "tree-overflow-source", ".txt", b"x\n",
+        );
+        let root = projectdocs_testutil::TempDir::new("shell/app", "tree-overflow");
+        let added = root.write("added-after-overflow.txt", b"new\n");
+        let mut run = run_with_one_document(&file);
+        run.workspace = crate::workspace::Workspace::new(root.path());
+        run.tree = Some(crate::filetree::Tree::new(root.path().to_path_buf()));
+        run.tree.as_mut().unwrap().open(&crate::filetree::RealFs);
+        run.sidebar_open = true;
+        run.tree_watch = Some(crate::tree_watch::TreeWatch::start(root.path(), run.hwnd).unwrap());
+        run.tree_watch.as_ref().unwrap().inject_overflow();
+        poll_tree_events(run.hwnd, &mut run);
+        assert!(run.tree.as_ref().unwrap().rows(100).iter().any(|row| row.path == added));
+        assert_eq!(
+            with_cell(|cell| cell.state.as_ref().unwrap().save_status.clone()),
+            Some("目录事件溢出：已全量刷新文件树".to_string())
+        );
+        stop_tree_watch(&mut run);
+        drop(gate);
+    }
+
+    #[test]
+    fn changing_roots_and_closing_the_tree_stop_the_old_watch() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app", "tree-watch-root-source", ".txt", b"x\n",
+        );
+        let first = projectdocs_testutil::TempDir::new("shell/app", "tree-watch-first");
+        let second = projectdocs_testutil::TempDir::new("shell/app", "tree-watch-second");
+        let mut run = run_with_one_document(&file);
+        open_workspace(run.hwnd, &mut run, first.path()).unwrap();
+        assert_eq!(run.tree_watch.as_ref().unwrap().root(), first.path());
+        open_workspace(run.hwnd, &mut run, second.path()).unwrap();
+        assert_eq!(run.tree_watch.as_ref().unwrap().root(), second.path());
+
+        first.write("old-root-must-not-leak.txt", b"old");
+        let added = second.write("new-root.txt", b"new");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !run.tree.as_ref().unwrap().rows(100).iter().any(|row| row.path == added)
+            && std::time::Instant::now() < deadline
+        {
+            poll_tree_events(run.hwnd, &mut run);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(run.tree.as_ref().unwrap().rows(100).iter().any(|row| row.path == added));
+        assert!(run
+            .tree
+            .as_ref()
+            .unwrap()
+            .rows(100)
+            .iter()
+            .all(|row| row.name != "old-root-must-not-leak.txt"));
+        toggle_sidebar(run.hwnd, &mut run);
+        assert!(run.tree_watch.is_none());
+        toggle_sidebar(run.hwnd, &mut run);
+        assert_eq!(run.tree_watch.as_ref().unwrap().root(), second.path());
+        stop_tree_watch(&mut run);
         drop(gate);
     }
 

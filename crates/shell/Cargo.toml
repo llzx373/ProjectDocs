@@ -88,6 +88,8 @@ windows = { version = "0.62", features = [
     "Win32_System_Diagnostics_Debug",
     "Win32_System_Kernel",
     "Win32_System_Threading",
+    # C14：可取消的 overlapped 目录监听。
+    "Win32_System_IO",
 ] }
 
 

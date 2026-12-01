@@ -411,6 +411,37 @@ impl Tree {
         self.recount();
     }
 
+    pub fn reload(&mut self, fs: &impl DirReader) {
+        match read_layer(fs, &self.root) {
+            Ok(entries) => {
+                self.root_node.children = entries;
+                self.root_node.error = None;
+            }
+            Err(error) => {
+                self.root_node.children.clear();
+                self.root_node.error = Some(error);
+            }
+        }
+        for index in 0..self.nodes.len() {
+            if !self.nodes[index].expanded {
+                continue;
+            }
+            let path = self.nodes[index].path.clone();
+            match read_layer(fs, &path) {
+                Ok(entries) => {
+                    self.nodes[index].children = entries;
+                    self.nodes[index].error = None;
+                }
+                Err(error) => {
+                    self.nodes[index].children.clear();
+                    self.nodes[index].error = Some(error);
+                }
+            }
+        }
+        self.relink();
+        self.recount();
+    }
+
     /// 折叠根（不丢孩子）—— 侧边栏那个「全部收起」的形状。
     ///
     /// `toggle_root` 与「全部收起」使用：只改 `expanded`，孩子留着，零次 IO。
@@ -1389,6 +1420,33 @@ mod tests {
         assert!(t.is_expanded(locked));
         // 顺便把「失败的文件系统」用掉，免得编译器说它没被读。
         failing.fail = true;
+    }
+
+    #[test]
+    fn reload_preserves_expansion_and_relinks_changed_entries() {
+        let (mut tree, _) = opened_tree();
+        let fs = FakeFs::default()
+            .with("root", &[("src", true), ("new.md", false)])
+            .with("root/src", &[("new.rs", false)]);
+        tree.reload(&fs);
+        let rows = tree.rows(50);
+        let names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
+        assert_eq!(names, ["root", "src", "new.rs", "new.md"]);
+        assert!(tree.is_expanded(1));
+        assert_eq!(rows[1].node, Some(1));
+        assert!(rows.iter().all(|row| row.error.is_none()));
+    }
+
+    #[test]
+    fn reload_keeps_deleted_directories_out_of_visible_rows() {
+        let (mut tree, _) = opened_tree();
+        let fs = FakeFs::default().with("root", &[("a.txt", false)]);
+        tree.reload(&fs);
+        let rows = tree.rows(usize::MAX);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].name, "a.txt");
+        assert!(tree.row(2).is_none());
+        assert_eq!(tree.row_count(), 2);
     }
 
     // ══════════════════════════════════════════════════════════════════
