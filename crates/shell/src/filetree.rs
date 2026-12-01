@@ -290,11 +290,7 @@ pub fn sort_entries(entries: &mut [Entry]) {
         b.is_dir
             .cmp(&a.is_dir)
             // ② 名字不区分大小写。
-            .then_with(|| {
-                a.name
-                    .to_lowercase()
-                    .cmp(&b.name.to_lowercase())
-            })
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
             // ③ 原名逐字节（确定性；见上）。
             .then_with(|| a.name.cmp(&b.name))
     });
@@ -417,13 +413,22 @@ impl Tree {
 
     /// 折叠根（不丢孩子）—— 侧边栏那个「全部收起」的形状。
     ///
-    /// 本批次没有生产调用点（`Ctrl+B` 只切 `sidebar_open`，不折叠树；那比折叠
-    /// 更「无损」）。留着它是给下一个批次的「全部收起」按钮 / 快捷键用的，
-    /// 语义已经定好：只改 `expanded`，孩子留着，零次 IO。
+    /// `toggle_root` 与「全部收起」使用：只改 `expanded`，孩子留着，零次 IO。
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn close(&mut self) {
         self.root_node.expanded = false;
         self.recount();
+    }
+
+    pub fn toggle_root(&mut self, fs: &impl DirReader) {
+        if self.root_node.expanded {
+            self.close();
+        } else if self.root_node.children.is_empty() && self.root_node.error.is_none() {
+            self.open(fs);
+        } else {
+            self.root_node.expanded = true;
+            self.recount();
+        }
     }
 
     /// 在节点号 `node` 上切换展开/折叠。返回 `true` 表示屏幕行数可能变了。
@@ -578,12 +583,20 @@ impl Tree {
         out
     }
 
+    pub fn row(&self, row: usize) -> Option<TreeRow> {
+        let count = row.checked_add(1)?;
+        self.rows(count).get(row).cloned()
+    }
+
     /// 某条路径的节点号（0 = 根，N = `nodes[N-1]`）。
     fn node_of(&self, path: &Path) -> Option<usize> {
         if path == self.root_node.path {
             return Some(0);
         }
-        self.nodes.iter().position(|n| n.path == path).map(|i| i + 1)
+        self.nodes
+            .iter()
+            .position(|n| n.path == path)
+            .map(|i| i + 1)
     }
 
     /// 把节点号 `node`（0 = 根，N = `nodes[N-1]`）的路径取出来。
@@ -1004,9 +1017,8 @@ pub fn layout_in(
     let mut y = top;
     // `rows` 是**这一帧要画的行**（可能只是一屏的子集），所以矩形数不得超过它 ——
     // 否则「点在第 7 行」会命中一个不存在的行（屏幕上没有那一行）。
-    // 生产路径上 `app` 先按 `capacity` 截断 `Tree::rows`，两个数相等；这里的
-    // `min` 是让本函数对任何输入都不越界。
-    let n = capacity.min(rows.len().saturating_sub(scroll_rows));
+    // `rows` 已经是从 `scroll_rows` 起的一页；这里只限制这一页的真实长度。
+    let n = capacity.min(rows.len());
     for _ in 0..n {
         if y + row_h > bottom {
             break;
@@ -1547,6 +1559,19 @@ mod tests {
         assert!(!t.is_open());
         assert_eq!(t.rows(50).len(), 1);
         assert_eq!(t.expanded_count(), 1, "src 还展开着（只是看不见了）");
+    }
+
+    #[test]
+    fn root_toggle_reuses_cached_children() {
+        let (mut tree, fs) = opened_tree();
+        assert!(tree.is_open());
+        tree.toggle_root(&fs);
+        assert!(!tree.is_open());
+        assert_eq!(tree.rows(10).len(), 1);
+        tree.toggle_root(&fs);
+        assert!(tree.is_open());
+        assert_eq!(tree.rows(10).len(), 6);
+        assert!(tree.is_expanded(1), "根再展开不得丢掉子目录的展开状态");
     }
 
     #[test]

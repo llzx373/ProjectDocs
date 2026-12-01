@@ -1636,6 +1636,7 @@ pub struct TreePanel {
     pub expanded: Vec<bool>,
     /// **E18**：当前选中的树行（`None` = 没选中）。
     pub selected: Option<usize>,
+    pub focused: bool,
     /// 每一行的错误文案（`Some` = 这一行画成错误色，并把原因拼在名字后面）。
     pub errors: Vec<Option<String>>,
 }
@@ -1795,6 +1796,8 @@ pub struct OutlinePanel {
     /// 折上时后面再跟一个 `[+N]`。判据在 `app::refresh_outline`（那一层才知道
     /// 映射与位图），绘制层只照着画 —— 与 `depths` 同一条分工。
     pub heads: Vec<Option<crate::app::FoldMark>>,
+    pub selected: Option<usize>,
+    pub focused: bool,
     /// 这一屏是不是「空大纲占位」（画成灰字，点击它什么都不做）。
     pub empty: bool,
 }
@@ -4514,6 +4517,18 @@ fn draw_tree_panel(
                         bottom: rect.bottom,
                     },
                 );
+                if panel.focused {
+                    let _ = fill(
+                        hdc,
+                        &res.prompt_edge,
+                        RECT {
+                            left: rect.left,
+                            top: rect.top,
+                            right: (rect.left + scale_px(2, scale).max(1)).min(rect.right),
+                            bottom: rect.bottom,
+                        },
+                    );
+                }
             }
 
             // 缩进：`depth × INDENT_STEP × scale`。箭头格子恒占 `arrow_w`，
@@ -4667,6 +4682,30 @@ fn draw_outline_panel(
                 continue;
             };
             let depth = panel.depths.get(i).copied().unwrap_or(0);
+            if panel.selected == Some(i) {
+                let _ = fill(
+                    hdc,
+                    &res.current_bg,
+                    RECT {
+                        left: rect.left,
+                        top: rect.top,
+                        right: rect.right,
+                        bottom: rect.bottom,
+                    },
+                );
+                if panel.focused {
+                    let _ = fill(
+                        hdc,
+                        &res.prompt_edge,
+                        RECT {
+                            left: rect.left,
+                            top: rect.top,
+                            right: (rect.left + scale_px(2, scale).max(1)).min(rect.right),
+                            bottom: rect.bottom,
+                        },
+                    );
+                }
+            }
             // **批次 4.2**：折叠头前面画一个三角（`▾` 展开 / `▸` 折叠），
             // 折上时行尾再接一个 `[+N]`。**只画字形，不做布局推演** ——
             // 「折了几行」「折没折」都是 `app::refresh_outline` 算好的（`panel.heads`）。

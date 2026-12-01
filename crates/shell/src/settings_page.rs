@@ -383,7 +383,7 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
         live.theme.ascii(),
         theme_source,
         "dark",
-        "启动主题；F6 循环切换 5 套，但不写盘",
+        "启动主题；无侧栏时 F6 循环切换 5 套，但不写盘",
         true,
     );
     b.add_raw(
@@ -1735,9 +1735,7 @@ pub fn display_value(key: &str, value: &crate::settings_schema::Value) -> String
         ("sidebar.show_hidden", Value::Bool(true)) => "开".to_string(),
         ("sidebar.show_hidden", Value::Bool(false)) => "关".to_string(),
         ("keymap.preset", Value::Enum(name)) => name.to_string(),
-        ("keymap.custom", Value::Text(text)) => {
-            crate::keymap::Report::from_text(text).summary()
-        }
+        ("keymap.custom", Value::Text(text)) => crate::keymap::Report::from_text(text).summary(),
         ("tree.refresh_on_activate", Value::Bool(true)) => "开".to_string(),
         ("tree.refresh_on_activate", Value::Bool(false)) => "关".to_string(),
         ("search.default_case_sensitive", Value::Bool(true)) => "开".to_string(),

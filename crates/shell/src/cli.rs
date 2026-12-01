@@ -252,8 +252,8 @@ ProjectDocs editor {VERSION} — 启动极快、打开时间与文件大小无�
                                     Alt+C/W/E = 大小写/全词/正则；Tab = 查询/包含/排除
   Ctrl+Shift+O                      Markdown 大纲侧栏
   Ctrl+Shift+V                      Markdown 自绘预览开 / 关（跟随正文滚动，单向）
-  F6                                循环切换主题（dark / light / solarized-dark /
-                                    high-contrast / monokai；PDC_THEME 设启动默认）
+  F6                                侧栏焦点；无侧栏时循环主题（dark / light /
+                                    solarized-dark / high-contrast / monokai）
 
 关窗：
   有未保存改动时会弹出确认面板（正文区顶部）：

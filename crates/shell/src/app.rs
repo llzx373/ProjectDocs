@@ -59,11 +59,11 @@ use windows::Win32::Graphics::Gdi::{
     PAINTSTRUCT, SRCCOPY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, GetClientRect, IsZoomed, PostQuitMessage, WM_ACTIVATE, WM_CHAR, WM_CLOSE,
-    WM_DESTROY, WM_DPICHANGED, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_MOVE, WM_SETCURSOR, WM_DROPFILES,
-    WM_ERASEBKGND, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WM_SYSCOMMAND, WM_TIMER, WM_VSCROLL, NCCALCSIZE_PARAMS,
+    DefWindowProcW, GetClientRect, IsZoomed, PostQuitMessage, NCCALCSIZE_PARAMS, WM_ACTIVATE,
+    WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCALCSIZE,
+    WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WM_SIZE, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WM_TIMER, WM_VSCROLL,
 };
 
 /// `WM_MOUSELEAVE`（0x02A3）。`windows` 0.62 没有导出这个常量，而它只是一个
@@ -861,6 +861,14 @@ pub(crate) fn file_refs(buf: &crate::documents::Buffer) -> Option<usize> {
 /// `Clone` 只为测试隔离服务：`with_cell_test` 在进门前留一份、出门时还一份，
 /// 「一条测试装进去的东西不会活到下一个测试」（见 `tests::CellGuard` 的文档）。
 /// 生产路径不 clone 它 —— 那是每帧一次的成本，且没有任何地方需要。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum NavigationFocus {
+    #[default]
+    Document,
+    Tree,
+    Outline,
+}
+
 #[derive(Clone)]
 struct AppState {
     /// 状态栏文字（UTF-16，已格式化）。
@@ -1150,8 +1158,7 @@ struct AppState {
     /// 拉高、还没有任何一帧画出来时，「将要排的」与「屏幕上显示的」不同，
     /// 而点击恰恰可能发生在那一刻。
     tree_last_layout: crate::filetree::TreeLayout,
-    /// **E18**：文件树选中的行。
-    tree_selected: Option<usize>,
+    navigation_focus: NavigationFocus,
     /// **批次 2.2**：快速打开的输入条文字 + 候选行的文字（`None` = 不画）。
     ///
     /// # 它是 `WindowRun::quick` 的**绘制镜像**
@@ -1501,7 +1508,7 @@ impl AppState {
             // **批次 2.1**：启动时没有侧边栏（与 `WindowRun::tree: None` 同一件事）。
             tree: None,
             tree_last_layout: crate::filetree::TreeLayout::default(),
-            tree_selected: None,
+            navigation_focus: NavigationFocus::Document,
             // **批次 2.2**：启动时没有浮层（与 `WindowRun::quick: None` 同一件事）。
             quick: None,
             palette_open: false,
@@ -1813,6 +1820,8 @@ pub struct WindowRun {
     /// 可执行的断言见 `filetree` 模块的 `opening_a_tree_reads_no_directory`
     /// 与 `main` 里的 `the_startup_path_never_touches_the_file_tree`。
     pub tree: Option<crate::filetree::Tree>,
+    tree_selected: Option<usize>,
+    navigation_focus: NavigationFocus,
     /// **批次 2.1**：侧边栏自己的滚动（从第几行开始画）。
     ///
     /// 它是**窗口**的状态而不是树的状态：树描述「哪些目录展开了」，
@@ -2022,6 +2031,7 @@ pub struct OutlineState {
     path: std::path::PathBuf,
     /// 解析结果（标题树 + 上界标记）。
     tree: crate::outline::Tree,
+    selected: Option<usize>,
     /// 侧栏顶端显示第几个标题（虚拟化的 `first`）。
     ///
     /// **批次 4.2 起**它是**显示行**（不是节点下标）：折叠之后「第 k 个可见标题」
@@ -2044,9 +2054,11 @@ pub struct OutlineState {
 impl OutlineState {
     /// 从字节建一份大纲（**调用方负责读字节** —— 于是本方法零 IO）。
     fn new(path: std::path::PathBuf, tree: crate::outline::Tree) -> Self {
+        let selected = (!tree.is_empty()).then_some(0);
         Self {
             path,
             tree,
+            selected,
             scroll: 0,
             // 新大纲 = 全部展开。理由见上面「折叠状态为什么住在这里」。
             folds: crate::fold::Folds::new(),
@@ -2087,6 +2099,7 @@ pub(crate) struct PaletteState {
     languages: bool,
     lang_rows: Vec<projectdocs_text::Lang>,
     selected: usize,
+    scroll: usize,
 }
 
 impl PaletteState {
@@ -2097,6 +2110,7 @@ impl PaletteState {
             languages: false,
             lang_rows: Vec::new(),
             selected: 0,
+            scroll: 0,
         };
         s.refilter();
         s
@@ -2109,6 +2123,7 @@ impl PaletteState {
             languages: true,
             lang_rows: Vec::new(),
             selected: 0,
+            scroll: 0,
         };
         s.refilter();
         s
@@ -2118,15 +2133,14 @@ impl PaletteState {
         let needle = self.query.to_lowercase();
         if self.languages {
             self.lang_rows = projectdocs_text::Lang::all()
-                .filter(|l| {
-                    needle.is_empty() || l.name().to_lowercase().contains(&needle)
-                })
+                .filter(|l| needle.is_empty() || l.name().to_lowercase().contains(&needle))
                 .collect();
             if self.lang_rows.is_empty() {
                 self.selected = 0;
             } else {
                 self.selected = self.selected.min(self.lang_rows.len() - 1);
             }
+            self.follow();
             return;
         }
         self.rows = crate::commands::table()
@@ -2143,6 +2157,26 @@ impl PaletteState {
         } else {
             self.selected = self.selected.min(self.rows.len() - 1);
         }
+        self.follow();
+    }
+
+    fn move_by(&mut self, delta: i32) {
+        let n = self.len() as i32;
+        if n == 0 {
+            return;
+        }
+        self.selected = ((self.selected as i32 + delta).rem_euclid(n)) as usize;
+        self.follow();
+    }
+
+    fn follow(&mut self) {
+        let visible = crate::quickopen::VISIBLE_ROWS;
+        if self.selected < self.scroll {
+            self.scroll = self.selected;
+        } else if self.selected >= self.scroll + visible {
+            self.scroll = self.selected + 1 - visible;
+        }
+        self.scroll = self.scroll.min(self.len().saturating_sub(visible));
     }
 
     fn selected_command(&self) -> Option<crate::commands::Command> {
@@ -2848,6 +2882,7 @@ fn open_palette_query(hwnd: HWND, run: &mut WindowRun, query: &str) {
         p.query.clear();
         p.query.push_str(query);
         p.selected = 0;
+        p.scroll = 0;
         p.refilter();
     }
     refresh_palette(hwnd, run);
@@ -2869,7 +2904,7 @@ fn refresh_palette(hwnd: HWND, run: &mut WindowRun) {
     let (w, h) = client_size(hwnd);
     let scale = projectdocs_platform::dpi_scale(hwnd);
     let scale = if scale > 0.0 { scale } else { 1.0 };
-    let count = p.len().min(crate::quickopen::VISIBLE_ROWS);
+    let count = p.len();
     let layout = crate::quickopen::layout_in(
         0,
         w,
@@ -2878,13 +2913,14 @@ fn refresh_palette(hwnd: HWND, run: &mut WindowRun) {
         view::scaled_prompt_height(scale),
         view::scaled_line_height(scale).max(1),
         count,
-        0,
+        p.scroll,
         chrome_top(),
     );
-    let rows: Vec<Vec<u16>> = (0..p.len())
+    let rows: Vec<Vec<u16>> = (p.scroll..p.len())
         .take(crate::quickopen::VISIBLE_ROWS)
         .filter_map(|i| p.label(i).map(view::to_wide))
         .collect();
+    let selected = p.selected.checked_sub(p.scroll).filter(|i| *i < rows.len());
     let panel = view::QuickPanel {
         layout,
         prompt: view::to_wide(&format!(
@@ -2893,7 +2929,7 @@ fn refresh_palette(hwnd: HWND, run: &mut WindowRun) {
             p.query
         )),
         rows,
-        selected: (p.len() > 0).then_some(p.selected),
+        selected,
         is_dir: Vec::new(),
         is_recent: false,
     };
@@ -2924,6 +2960,7 @@ fn palette_char(hwnd: HWND, run: &mut WindowRun, ch: char) {
     if let Some(p) = run.palette.as_mut() {
         p.query.push(ch);
         p.selected = 0;
+        p.scroll = 0;
         p.refilter();
     }
     refresh_palette(hwnd, run);
@@ -2934,6 +2971,7 @@ fn palette_backspace(hwnd: HWND, run: &mut WindowRun) {
     if let Some(p) = run.palette.as_mut() {
         p.query.pop();
         p.selected = 0;
+        p.scroll = 0;
         p.refilter();
     }
     refresh_palette(hwnd, run);
@@ -2942,11 +2980,7 @@ fn palette_backspace(hwnd: HWND, run: &mut WindowRun) {
 
 fn palette_move(hwnd: HWND, run: &mut WindowRun, delta: i32) {
     if let Some(p) = run.palette.as_mut() {
-        if p.len() == 0 {
-            return;
-        }
-        let n = p.len() as i32;
-        p.selected = ((p.selected as i32 + delta).rem_euclid(n)) as usize;
+        p.move_by(delta);
     }
     refresh_palette(hwnd, run);
     invalidate(hwnd, DirtyRegion::body_only());
@@ -3738,6 +3772,11 @@ fn quick_root_for(run: &WindowRun) -> std::path::PathBuf {
 /// 重绘由每个开关键自己发（它们的脏区域不同：树是 `whole`，大纲也是 `whole` ——
 /// 侧栏宽度变了就要整窗）。本函数只改状态。
 fn hide_other_sidebars(run: &mut WindowRun, hwnd: HWND, keep: Sidebar) {
+    if (keep != Sidebar::Tree && run.navigation_focus == NavigationFocus::Tree)
+        || (keep != Sidebar::Outline && run.navigation_focus == NavigationFocus::Outline)
+    {
+        set_navigation_focus(run, NavigationFocus::Document);
+    }
     if keep != Sidebar::Tree && run.sidebar_open {
         run.sidebar_open = false;
         with_cell(|c| {
@@ -4243,13 +4282,36 @@ fn refresh_outline(run: &mut WindowRun) {
         Some(v) => v.len().max(1),
         None => state.tree.row_count(),
     };
-    let max_scroll = total.saturating_sub(capacity);
+    let selected_row = if state.tree.is_empty() {
+        None
+    } else {
+        match &visible {
+            Some(v) => state.selected.and_then(|node| {
+                let row = v
+                    .iter()
+                    .position(|n| *n == node)
+                    .unwrap_or_else(|| v.partition_point(|n| *n < node).saturating_sub(1));
+                v.get(row).copied().map(|_| row)
+            }),
+            None => state.selected.map(|node| node.min(total - 1)),
+        }
+    };
     let state = run.outline.as_mut().expect("上面刚取过");
-    state.scroll = state.scroll.min(max_scroll);
+    state.selected = match (&visible, selected_row) {
+        (Some(v), Some(row)) => v.get(row).copied(),
+        (None, Some(row)) => Some(row),
+        _ => None,
+    };
+    state.scroll = state.scroll.min(total.saturating_sub(capacity));
+    if let Some(selected) = selected_row {
+        if selected < state.scroll {
+            state.scroll = selected;
+        } else if selected >= state.scroll + capacity.max(1) {
+            state.scroll = selected + 1 - capacity.max(1);
+        }
+    }
     let first = state.scroll;
-    // **批次 4.2**：`visible_rows` 在 `visible == None`（没有折叠）时**就是**
-    // `rows(first, cap)` —— 逐行同值，于是「不折叠时逐字节等价」在这里也成立。
-    let visible = state.folds.visible_nodes(state.tree.nodes());
+    let selected = selected_row.and_then(|row| row.checked_sub(first));
     let rows = state
         .tree
         .visible_rows(first, capacity.max(1), visible.as_deref());
@@ -4318,6 +4380,8 @@ fn refresh_outline(run: &mut WindowRun) {
                 rows: texts,
                 depths,
                 heads,
+                selected,
+                focused: s.navigation_focus == NavigationFocus::Outline,
                 empty: state_is_empty(&rows),
             });
         }
@@ -4417,6 +4481,7 @@ fn open_outline(hwnd: HWND, run: &mut WindowRun) {
     // 已经开着：关掉（零 IO）。
     if run.outline.is_some() {
         run.outline = None;
+        set_navigation_focus(run, NavigationFocus::Document);
         refresh_outline(run);
         with_cell(|c| {
             if let Some(s) = c.state.as_mut() {
@@ -4445,6 +4510,8 @@ fn open_outline(hwnd: HWND, run: &mut WindowRun) {
     }
     run.outline = Some(OutlineState::new(path, tree));
     run.outline_dirty = false;
+    set_navigation_focus(run, NavigationFocus::Outline);
+    sync_folds(run);
     refresh_outline(run);
     // 侧栏宽度从 0 变成 240 ⇒ 整窗脏（与 `toggle_sidebar` 同一条理由：旧内容的
     // 每一处都可能已经错位）。
@@ -4468,6 +4535,7 @@ fn close_outline(hwnd: HWND, run: &mut WindowRun) {
         return;
     }
     run.outline = None;
+    set_navigation_focus(run, NavigationFocus::Document);
     refresh_outline(run);
     with_cell(|c| {
         if let Some(s) = c.state.as_mut() {
@@ -4895,13 +4963,14 @@ fn outline_toggle(hwnd: HWND, run: &mut WindowRun, row: usize, x: i32) {
     let Some(node) = node else {
         return;
     };
-    let Some(unit) = state.folds.unit_of_node(node) else {
-        return;
-    };
+    let depth = nodes.get(node).map(|n| n.depth).unwrap_or(0);
+    set_navigation_focus(run, NavigationFocus::Outline);
+    if let Some(state) = run.outline.as_mut() {
+        state.selected = Some(node);
+    }
     // 点的是三角吗？不是就当作普通点击（跳到那一行）—— 这样「点歪了一点」
     // 的行为是**跳转**，而不是静默无效。
     let hit_triangle = {
-        let depth = nodes.get(node).map(|n| n.depth).unwrap_or(0);
         let scale = projectdocs_platform::dpi_scale(run.hwnd);
         let rect = with_cell(|c| {
             c.state.as_ref().and_then(|s| {
@@ -4920,14 +4989,33 @@ fn outline_toggle(hwnd: HWND, run: &mut WindowRun, row: usize, x: i32) {
         outline_click(hwnd, run, row);
         return;
     }
-    // 折/展 + 重建（`sync_folds` 是唯一的重建入口）。
+    outline_fold_at(hwnd, run, row, None);
+}
+
+fn outline_fold_at(hwnd: HWND, run: &mut WindowRun, row: usize, collapse: Option<bool>) {
+    let Some(state) = run.outline.as_ref() else {
+        return;
+    };
+    let visible = state.folds.visible_nodes(state.tree.nodes());
+    let node = match &visible {
+        Some(v) => v.get(row).copied(),
+        None => (row < state.tree.nodes().len()).then_some(row),
+    };
+    let Some(unit) = node.and_then(|node| state.folds.unit_of_node(node)) else {
+        return;
+    };
     let now_folded = {
         let state = run.outline.as_mut().expect("上面刚取过");
-        if state.folds.is_collapsed(unit).is_some() {
+        let collapsed = state.folds.is_collapsed(unit).is_some();
+        let collapse = collapse.unwrap_or(!collapsed);
+        if collapse == collapsed {
+            return;
+        }
+        if collapse {
+            state.folds.fold_unit(&mut state.set, unit) > 0
+        } else {
             state.folds.unfold_unit(&mut state.set, unit);
             false
-        } else {
-            state.folds.fold_unit(&mut state.set, unit) > 0
         }
     };
     sync_folds(run);
@@ -5015,13 +5103,9 @@ fn outline_fold_key(vk: u16, shift: bool, alt: bool, ctrl: bool) -> Option<bool>
 /// 换算只有一处：`outline::Node::line` 是 **1 基**，`ToLine` 要 **0 基**，
 /// 那个 `saturating_sub(1)` 就写在下面这一行（与 `chain::line_index` 同一个取舍）。
 ///
-/// # 光标
-///
-/// 与 `results_confirm` 不同，这里**不动光标**：搜索结果要「选中那段文字」（用户
-/// 接下来多半要改它），而大纲点击的语义是「跳到这一节的开头看看」。只调 `ToLine`
-/// 得到的「视口跳了、光标还在原地」在这里是**可以接受的**——用户按方向键时会
-/// 从旧光标继续。这是取舍，写在提交正文里。
+/// 点击与 Enter 共用这条跳转：同时移动视口和主光标，并让已打开的预览跟随。
 fn outline_click(hwnd: HWND, run: &mut WindowRun, row: usize) {
+    set_navigation_focus(run, NavigationFocus::Outline);
     let Some(state) = run.outline.as_ref() else {
         return;
     };
@@ -5032,14 +5116,19 @@ fn outline_click(hwnd: HWND, run: &mut WindowRun, row: usize) {
         Some(v) => v.get(row).copied(),
         None => (row < state.tree.nodes().len()).then_some(row),
     };
-    let Some(line) = node
-        .and_then(|n| state.tree.nodes().get(n))
-        .map(|n| n.line)
-    else {
+    let Some(line) = node.and_then(|n| state.tree.nodes().get(n)).map(|n| n.line) else {
         return;
     };
+    if let (Some(node), Some(state)) = (node, run.outline.as_mut()) {
+        state.selected = Some(node);
+    }
+    refresh_outline(run);
     // 1 基 → 0 基：**唯一的**换算点。
-    apply_scroll(hwnd, run, crate::scroll::ScrollRequest::ToLine(line.saturating_sub(1)));
+    apply_scroll(
+        hwnd,
+        run,
+        crate::scroll::ScrollRequest::ToLine(line.saturating_sub(1)),
+    );
     // **B06**：点击标题不仅滚动，还要把光标放到那一行（主流编辑器的行为）。
     let offset = run
         .documents
@@ -5047,19 +5136,70 @@ fn outline_click(hwnd: HWND, run: &mut WindowRun, row: usize) {
         .and_then(|b| b.doc_mut())
         .and_then(|doc| doc.offset_of_line(line.saturating_sub(1)));
     if let Some(offset) = offset {
-        if let Some(ed) = run
-            .documents
-            .active_mut()
-            .and_then(|b| b.editing.as_mut())
-        {
+        if let Some(ed) = run.documents.active_mut().and_then(|b| b.editing.as_mut()) {
             ed.editor
                 .set_carets(crate::caret::Caret::at(offset), Vec::new());
         }
         refollow(hwnd, run, 0);
     }
     if outline_debug() {
-        eprintln!("outline: goto line {line}（0 基 {}）", line.saturating_sub(1));
+        eprintln!(
+            "outline: goto line {line}（0 基 {}）",
+            line.saturating_sub(1)
+        );
     }
+}
+
+fn outline_selected_row(state: &OutlineState) -> Option<usize> {
+    let selected = state.selected?;
+    let visible = state.folds.visible_nodes(state.tree.nodes());
+    match visible {
+        Some(v) => v.iter().position(|node| *node == selected),
+        None => (selected < state.tree.nodes().len()).then_some(selected),
+    }
+}
+
+fn outline_move(hwnd: HWND, run: &mut WindowRun, delta: i32) {
+    if run.navigation_focus != NavigationFocus::Outline {
+        return;
+    }
+    let Some(node) = run.outline.as_mut().and_then(|state| {
+        let visible = state.folds.visible_nodes(state.tree.nodes());
+        let total = visible.as_ref().map_or(state.tree.nodes().len(), Vec::len);
+        if total == 0 {
+            return None;
+    }
+        let current = outline_selected_row(state).unwrap_or(0).min(total - 1);
+        let next = (current as i64 + i64::from(delta)).clamp(0, total as i64 - 1) as usize;
+        match visible {
+            Some(v) => v.get(next).copied(),
+            None => Some(next),
+        }
+    }) else {
+        return;
+    };
+    if let Some(state) = run.outline.as_mut() {
+        state.selected = Some(node);
+    }
+    refresh_outline(run);
+    invalidate(hwnd, DirtyRegion::body_only());
+}
+
+fn outline_expand(hwnd: HWND, run: &mut WindowRun, expand: bool) {
+    let Some(row) = run.outline.as_ref().and_then(outline_selected_row) else {
+        return;
+    };
+    outline_fold_at(hwnd, run, row, Some(!expand));
+}
+
+fn outline_activate(hwnd: HWND, run: &mut WindowRun) {
+    let Some(row) = run.outline.as_ref().and_then(outline_selected_row) else {
+        return;
+    };
+    outline_click(hwnd, run, row);
+    set_navigation_focus(run, NavigationFocus::Document);
+    refresh_outline(run);
+    invalidate(hwnd, DirtyRegion::body_only());
 }
 
 /// **批次 4.1**：大纲侧栏滚轮（`lines` 正 = 向下）。
@@ -5079,7 +5219,11 @@ fn outline_scroll(hwnd: HWND, run: &mut WindowRun, lines: i32) {
     let header_h = view::scaled_line_height(scale);
     let row_h = view::scaled_line_height(scale).max(1);
     let capacity = panel_rows(h, status_h, chrome_top(), header_h, 0, row_h);
-    let max_scroll = state.tree.row_count().saturating_sub(capacity);
+    let visible = state.folds.visible_nodes(state.tree.nodes());
+    let total = visible
+        .as_ref()
+        .map_or(state.tree.row_count(), |v| v.len().max(1));
+    let max_scroll = total.saturating_sub(capacity);
     let next = (state.scroll as i64 + lines as i64 * 3).max(0) as usize;
     let next = next.min(max_scroll);
     if next == state.scroll {
@@ -5120,6 +5264,7 @@ fn sync_outline(hwnd: HWND, run: &mut WindowRun) {
     // 路径变了：重开一次（`open_outline` 会先收起别的侧栏 —— 这一步在它那里是
     // 幂等的，因为另外两个此时都没开）。
     run.outline = None;
+    set_navigation_focus(run, NavigationFocus::Document);
     open_outline(hwnd, run);
 }
 
@@ -6088,9 +6233,7 @@ fn open_selected_quick_file(hwnd: HWND, run: &mut WindowRun) {
                 .into_owned();
             // **`文件:行`**：行号来自查询串本身（解析时的 1 基 → 0 基）。
             let line = match &query {
-                crate::chain::Query::FileLine { line, .. } => {
-                    Some(crate::chain::line_index(*line))
-                }
+                crate::chain::Query::FileLine { line, .. } => Some(crate::chain::line_index(*line)),
                 _ => None,
             };
             (abs, line)
@@ -7412,6 +7555,8 @@ pub fn run_window(
         // **批次 2.1**：启动时**没有**文件树（连 `Tree::new` 都没调）——
         // 这是铁律 2 在代码上的形状：一个 `None` 值，零次 IO。
         tree: None,
+        tree_selected: None,
+        navigation_focus: NavigationFocus::Document,
         tree_scroll: 0,
         sidebar_open: false,
         // **批次 2.4**：启动时**没有**最近文件（连 `recent::load` 都没调）——
@@ -7582,10 +7727,15 @@ pub fn open_workspace(
     let mut tree = crate::filetree::Tree::new(run.workspace.root().to_path_buf());
     tree.open(&crate::filetree::RealFs);
     run.tree = Some(tree);
+    run.tree_selected = Some(0);
     run.tree_scroll = 0;
     run.sidebar_open = true;
+    set_navigation_focus(run, NavigationFocus::Tree);
     refresh_tree(run);
-    set_save_status(Some(format!("已打开工作区：{}", run.workspace.root().display())));
+    set_save_status(Some(format!(
+        "已打开工作区：{}",
+        run.workspace.root().display()
+    )));
     invalidate(hwnd, DirtyRegion::whole());
     Ok(())
 }
@@ -9318,12 +9468,7 @@ pub fn reload_active(hwnd: HWND, run: &mut WindowRun) {
         .unwrap_or_default();
     // 记住滚动到的行，重载后回到原处附近（用户「看着第 500 行」时文件被改，
     // 跳回第 1 行比留在附近更意外）。
-    let top = with_cell(|c| {
-        c.state
-            .as_ref()
-            .map(|s| s.viewport.top_line)
-            .unwrap_or(0)
-    });
+    let top = with_cell(|c| c.state.as_ref().map(|s| s.viewport.top_line).unwrap_or(0));
     let mut trace = projectdocs_core::StartupTrace::new(std::time::Instant::now());
     let mut opened = open_file_indexed(
         &path.to_string_lossy(),
@@ -9787,9 +9932,11 @@ unsafe extern "system" fn wnd_proc(
             // `ScrollRequest`）——「在侧边栏上滚滚轮、正文跟着动一屏」是最典型的
             // 一类「这程序不听使唤」。判据用**上一帧真的画出去**的几何。
             let over_results = with_cell(|c| {
-                c.state
-                    .as_ref()
-                    .is_some_and(|s| s.results_last_layout.panel.is_some_and(|p| p.contains(x, y)))
+                c.state.as_ref().is_some_and(|s| {
+                    s.results_last_layout
+                        .panel
+                        .is_some_and(|p| p.contains(x, y))
+                })
             });
             if over_results {
                 if let Some(lines) = wheel_lines(wparam) {
@@ -9967,7 +10114,7 @@ unsafe extern "system" fn wnd_proc(
                     let project = project_query_open();
                     let route = with_cell(|cell| {
                         let s = cell.state.as_ref();
-                        char_route_with_project(
+                        let route = char_route_with_project(
                             s.is_some_and(|s| s.menu.focus != crate::menu::Focus::Document),
                             s.is_some_and(|s| s.close_dialog.is_some()),
                             s.is_some_and(|s| s.settings.is_some()),
@@ -9977,7 +10124,14 @@ unsafe extern "system" fn wnd_proc(
                             results_idle,
                             palette,
                             project,
-                        )
+                        );
+                        if route == CharRoute::Type
+                            && s.is_some_and(|s| s.navigation_focus != NavigationFocus::Document)
+                        {
+                            CharRoute::Swallow
+                        } else {
+                            route
+                        }
                     });
                     match route {
                         CharRoute::Swallow => {}
@@ -10085,9 +10239,7 @@ unsafe extern "system" fn wnd_proc(
                 });
                 if pending {
                     // **A06**：确认面板开着时，单独 Alt 不能把菜单层拉起来。
-                    if with_cell(|c| {
-                        c.state.as_ref().is_some_and(|s| s.close_dialog.is_some())
-                    }) {
+                    if with_cell(|c| c.state.as_ref().is_some_and(|s| s.close_dialog.is_some())) {
                         return LRESULT(0);
                     }
                     let menu_open = with_cell(|c| {
@@ -10791,7 +10943,7 @@ pub enum ScrollOp {
     SearchBackspace,
     /// **P7**：搜索条的一个动作（下一处 / 上一处 / 替换 / 切选项 / 关闭）。
     Search(crate::search_panel::Action),
-    /// **批次 0.4（FR-4.4）**：`F6` —— 循环到下一套内置主题。
+    /// **批次 0.4（FR-4.4）**：无侧栏时 `F6` 循环到下一套内置主题。
     ///
     /// # 为什么它是一个 `ScrollOp` 而不是直接在窗口过程里换
     ///
@@ -10872,6 +11024,10 @@ pub enum ScrollOp {
     /// 而侧边栏的"视口"是「从第几行开始画」这个整数。混在一起会让两个滚动
     /// 撞车（用户在侧边栏上滚轮，正文跟着动一屏 —— 那是最烦人的一类 bug）。
     TreeScroll(i32),
+    TreeSelect(i32),
+    TreeExpand(bool),
+    TreeActivate,
+    FocusSidebar,
     /// **批次 2.2（PLAN §4 / FR-6.2）**：`Ctrl+P` —— 打开快速打开浮层。
     ///
     /// # 为什么是 `Ctrl+P`
@@ -10984,6 +11140,9 @@ pub enum ScrollOp {
     /// `ScrollRequest`（那个枚举描述的是正文视口）。混在一起会让「在大纲上滚滚轮、
     /// 正文跟着动一屏」。
     OutlineScroll(i32),
+    OutlineSelect(i32),
+    OutlineExpand(bool),
+    OutlineActivate,
     /// **批次 4.2**：`Shift+Alt+1` / `Shift+Alt+0` —— 折到一级 / 全展。
     ///
     /// `true` = 全展。一个变体带布尔而不是两个变体：与 `NextTab(bool)` 同一条理由
@@ -11440,6 +11599,61 @@ fn search_open() -> bool {
     with_cell(|c| c.state.as_ref().is_some_and(|s| s.search_bar.is_some()))
 }
 
+fn set_navigation_focus(run: &mut WindowRun, focus: NavigationFocus) {
+    run.navigation_focus = focus;
+    match focus {
+        NavigationFocus::Tree => {
+            run.tree_selected.get_or_insert(0);
+        }
+        NavigationFocus::Outline => {
+            if let Some(outline) = run.outline.as_mut() {
+                if outline.selected.is_none() && !outline.tree.is_empty() {
+                    outline.selected = Some(0);
+                }
+            }
+        }
+        NavigationFocus::Document => {}
+    }
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.navigation_focus = focus;
+        }
+    });
+}
+
+fn navigation_focus() -> NavigationFocus {
+    with_cell(|c| {
+        c.state
+            .as_ref()
+            .map(|s| s.navigation_focus)
+            .unwrap_or_default()
+    })
+}
+
+fn sidebar_navigation_available() -> bool {
+    with_cell(|c| {
+        c.state
+            .as_ref()
+            .is_some_and(|s| s.tree.is_some() || s.outline.is_some())
+    })
+}
+
+fn focus_sidebar(hwnd: HWND, run: &mut WindowRun) {
+    let next = match (
+        run.navigation_focus,
+        run.sidebar_open,
+        run.outline.is_some(),
+    ) {
+        (NavigationFocus::Document, true, _) => NavigationFocus::Tree,
+        (NavigationFocus::Document, _, true) => NavigationFocus::Outline,
+        _ => NavigationFocus::Document,
+    };
+    set_navigation_focus(run, next);
+    refresh_tree(run);
+    refresh_outline(run);
+    invalidate(hwnd, DirtyRegion::body_only());
+}
+
 /// **E18**：文件树侧栏开着吗（`Esc` 的唯一查询点）。
 fn tree_sidebar_open() -> bool {
     with_cell(|c| c.state.as_ref().is_some_and(|s| s.tree.is_some()))
@@ -11517,11 +11731,7 @@ fn results_has_selection() -> bool {
 
 /// **B07**：结果列表是不是「没有查询词」的空态。
 fn project_query_open() -> bool {
-    with_cell(|c| {
-        c.state
-            .as_ref()
-            .is_some_and(|s| s.project_query.is_some())
-    })
+    with_cell(|c| c.state.as_ref().is_some_and(|s| s.project_query.is_some()))
 }
 
 fn results_is_idle() -> bool {
@@ -11573,11 +11783,7 @@ fn note_close_prompt(run: &mut WindowRun, open: bool) {
 /// 「有没有开着」住在 `AppState` 的绘制镜像里（`s.outline.is_some()` 与
 /// `run.outline.is_some()` 恒同生共死 —— `refresh_outline` 是唯一的同步点）。
 fn outline_open() -> bool {
-    with_cell(|c| {
-        c.state
-            .as_ref()
-            .is_some_and(|s| s.outline.is_some())
-    })
+    with_cell(|c| c.state.as_ref().is_some_and(|s| s.outline.is_some()))
 }
 
 /// **批次 4.3**：预览开着吗（`key_ops` 的唯一查询点）。
@@ -11590,8 +11796,8 @@ fn preview_open() -> bool {
 }
 
 fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Vec<ScrollOp> {
-    use windows::Win32::UI::Input::KeyboardAndMouse as K;
     use crate::caret::{Motion, Select};
+    use windows::Win32::UI::Input::KeyboardAndMouse as K;
 
     // **P5**：自定义键位优先于硬编码分派（只认带 Ctrl / Alt 的组合键）。
     if let Some(action) = crate::keymap::resolve(vk, ctrl, shift, alt) {
@@ -11739,7 +11945,9 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
         return vec![ScrollOp::ClosePreview];
     }
     // **E18**：文件树开着时 `Esc` 关树（在其他「取消」语义之前）。
-    if escape_closes_tree(vk, ctrl, alt, tree_sidebar_open()) {
+    if navigation_focus() != NavigationFocus::Tree
+        && escape_closes_tree(vk, ctrl, alt, tree_sidebar_open())
+    {
         return vec![ScrollOp::ToggleSidebar];
     }
     // **批次 4.2**：`Shift+Alt+1` / `Shift+Alt+0` —— 折到一级 / 全展。
@@ -11759,12 +11967,11 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
             return vec![ScrollOp::FoldOutline(all_open)];
         }
     }
-    // 大纲开着时：滚轮那一侧由窗口过程处理（`WM_MOUSEWHEEL`），键盘只认 `Esc`。
-    //
-    // 本批次**不给**大纲做方向键导航：文件树也没有（L21 一条遗留），而「点一行
-    // 就跳过去」已经覆盖了真实用法。`Esc` 必须能关掉它 —— 那是与结果列表同一条
-    // 交互约定（一个占着左边一列的侧栏，`Esc` 是用户最先会按的键）。
-    if outline_open() && !ctrl && vk == K::VK_ESCAPE.0 {
+    if outline_open()
+        && navigation_focus() != NavigationFocus::Outline
+        && !ctrl
+        && vk == K::VK_ESCAPE.0
+    {
         return vec![ScrollOp::CloseOutline];
     }
     if project_query_open() {
@@ -11913,12 +12120,46 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
         };
     }
 
+    if !ctrl && !alt && !shift {
+        match navigation_focus() {
+            NavigationFocus::Tree if tree_sidebar_open() => {
+                let ops = match vk {
+                    v if v == K::VK_UP.0 => vec![ScrollOp::TreeSelect(-1)],
+                    v if v == K::VK_DOWN.0 => vec![ScrollOp::TreeSelect(1)],
+                    v if v == K::VK_LEFT.0 => vec![ScrollOp::TreeExpand(false)],
+                    v if v == K::VK_RIGHT.0 => vec![ScrollOp::TreeExpand(true)],
+                    v if v == K::VK_RETURN.0 => vec![ScrollOp::TreeActivate],
+                    v if v == K::VK_ESCAPE.0 => vec![ScrollOp::ToggleSidebar],
+                    _ => Vec::new(),
+                };
+                if !ops.is_empty() {
+                    return ops;
+                }
+            }
+            NavigationFocus::Outline if outline_open() => {
+                let ops = match vk {
+                    v if v == K::VK_UP.0 => vec![ScrollOp::OutlineSelect(-1)],
+                    v if v == K::VK_DOWN.0 => vec![ScrollOp::OutlineSelect(1)],
+                    v if v == K::VK_LEFT.0 => vec![ScrollOp::OutlineExpand(false)],
+                    v if v == K::VK_RIGHT.0 => vec![ScrollOp::OutlineExpand(true)],
+                    v if v == K::VK_RETURN.0 => vec![ScrollOp::OutlineActivate],
+                    v if v == K::VK_ESCAPE.0 => vec![ScrollOp::CloseOutline],
+                    _ => Vec::new(),
+                };
+                if !ops.is_empty() {
+                    return ops;
+                }
+            }
+            _ => {}
+        }
+    }
+
     // **D09**：`F3` —— 搜索条开着时由上面的 search 分支转成「下一处」；
     // 关着时重开上一次查询。
     if vk == K::VK_F3.0 && !ctrl && !shift && !alt {
         return vec![ScrollOp::RepeatSearch];
     }
-    // **批次 0.4（FR-4.4）**：`F6` 循环下一套主题。
+    // `F6` 优先切换可见侧栏的焦点；没有侧栏时保留循环主题。
     // # 为什么排在 `Ctrl` 组**之前**
     //
     // 它是一级快捷键（不带修饰键），而下面的 `Ctrl` 组是按 `ctrl` 分支进去的；
@@ -11932,7 +12173,11 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
     // 而本项目后续还要开分屏 —— 那时候 `Ctrl+T` 会是它的。`F6` 在 VS Code 里
     // 就是「循环切换编辑器组焦点」，语义相近且不冲突。
     if vk == K::VK_F6.0 {
-        return vec![ScrollOp::NextTheme];
+        return vec![if sidebar_navigation_available() {
+            ScrollOp::FocusSidebar
+        } else {
+            ScrollOp::NextTheme
+        }];
     }
 
     let sel = if shift { Select::Extend } else { Select::Move };
@@ -11982,7 +12227,9 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
     if ctrl {
         // `Ctrl+Shift+Home/End` 之类按「扩选」处理：先看 `Ctrl` 组，再用 `sel`。
         match vk {
-            v if v == K::VK_HOME.0 => out.push(ScrollOp::Edit(EditKey::Move(Motion::DocStart, sel))),
+            v if v == K::VK_HOME.0 => {
+                out.push(ScrollOp::Edit(EditKey::Move(Motion::DocStart, sel)))
+            }
             v if v == K::VK_END.0 => out.push(ScrollOp::Edit(EditKey::Move(Motion::DocEnd, sel))),
             v if v == K::VK_G.0 => out.push(ScrollOp::OpenPrompt),
             // **P1**：`Ctrl+,` 打开/关闭设置页 —— 所有编辑器通用的「首选项」键位。
@@ -12049,13 +12296,9 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
             v if v == K::VK_A.0 => out.push(ScrollOp::Edit(EditKey::SelectAll)),
             // **FR-2.3**：`Ctrl+D` 加下一处、`Ctrl+Shift+D` 跳过一处、
             // `Ctrl+Shift+L` 选中所有匹配。
-            v if v == K::VK_D.0 && shift => {
-                out.push(ScrollOp::Edit(EditKey::SkipNextOccurrence))
-            }
+            v if v == K::VK_D.0 && shift => out.push(ScrollOp::Edit(EditKey::SkipNextOccurrence)),
             v if v == K::VK_D.0 => out.push(ScrollOp::Edit(EditKey::AddNextOccurrence)),
-            v if v == K::VK_L.0 && shift => {
-                out.push(ScrollOp::Edit(EditKey::SelectAllOccurrences))
-            }
+            v if v == K::VK_L.0 && shift => out.push(ScrollOp::Edit(EditKey::SelectAllOccurrences)),
             v if v == K::VK_C.0 => out.push(ScrollOp::Edit(EditKey::Copy)),
             v if v == K::VK_X.0 => out.push(ScrollOp::Edit(EditKey::Cut)),
             v if v == K::VK_V.0 => out.push(ScrollOp::Edit(EditKey::Paste)),
@@ -12077,10 +12320,12 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
             v if v == K::VK_UP.0 => out.push(ScrollOp::Scroll(crate::scroll::ScrollRequest::Page(
                 -crate::scroll::MAX_PAGE_STEP,
             ))),
-            v if v == K::VK_DOWN.0 => out.push(ScrollOp::Scroll(crate::scroll::ScrollRequest::Page(
-                crate::scroll::MAX_PAGE_STEP,
-            ))),
-            v if v == K::VK_LEFT.0 => out.push(ScrollOp::Edit(EditKey::Move(Motion::WordLeft, sel))),
+            v if v == K::VK_DOWN.0 => out.push(ScrollOp::Scroll(
+                crate::scroll::ScrollRequest::Page(crate::scroll::MAX_PAGE_STEP),
+            )),
+            v if v == K::VK_LEFT.0 => {
+                out.push(ScrollOp::Edit(EditKey::Move(Motion::WordLeft, sel)))
+            }
             v if v == K::VK_RIGHT.0 => {
                 out.push(ScrollOp::Edit(EditKey::Move(Motion::WordRight, sel)))
             }
@@ -12098,7 +12343,9 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
         v if v == K::VK_RIGHT.0 => out.push(ScrollOp::Edit(EditKey::Move(Motion::CharRight, sel))),
         v if v == K::VK_PRIOR.0 => out.push(ScrollOp::Edit(EditKey::Move(Motion::PageUp, sel))),
         v if v == K::VK_NEXT.0 => out.push(ScrollOp::Edit(EditKey::Move(Motion::PageDown, sel))),
-        v if v == K::VK_HOME.0 => out.push(ScrollOp::Edit(EditKey::Move(Motion::LineStartSmart, sel))),
+        v if v == K::VK_HOME.0 => {
+            out.push(ScrollOp::Edit(EditKey::Move(Motion::LineStartSmart, sel)))
+        }
         v if v == K::VK_END.0 => out.push(ScrollOp::Edit(EditKey::Move(Motion::LineEnd, sel))),
         v if v == K::VK_RETURN.0 => out.push(ScrollOp::Edit(EditKey::Enter)),
         v if v == K::VK_BACK.0 => out.push(ScrollOp::Edit(EditKey::Backspace)),
@@ -12779,6 +13026,10 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
         // 批次 2.1：文件树侧边栏。
         ScrollOp::ToggleSidebar => toggle_sidebar(hwnd, run),
         ScrollOp::TreeScroll(lines) => tree_scroll(hwnd, run, lines),
+        ScrollOp::TreeSelect(delta) => tree_move(hwnd, run, delta),
+        ScrollOp::TreeExpand(expand) => tree_expand(hwnd, run, expand),
+        ScrollOp::TreeActivate => tree_activate(hwnd, run),
+        ScrollOp::FocusSidebar => focus_sidebar(hwnd, run),
         // 批次 2.2：快速打开。
         ScrollOp::OpenQuick => open_quick_open(hwnd, run),
         ScrollOp::QuickChar(c) => quick_char(hwnd, run, c),
@@ -12810,6 +13061,9 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
         ScrollOp::OpenOutline => open_outline(hwnd, run),
         ScrollOp::CloseOutline => close_outline(hwnd, run),
         ScrollOp::OutlineScroll(lines) => outline_scroll(hwnd, run, lines),
+        ScrollOp::OutlineSelect(delta) => outline_move(hwnd, run, delta),
+        ScrollOp::OutlineExpand(expand) => outline_expand(hwnd, run, expand),
+        ScrollOp::OutlineActivate => outline_activate(hwnd, run),
         ScrollOp::FoldOutline(all_open) => {
             fold_key(hwnd, run, all_open);
         }
@@ -13501,7 +13755,14 @@ fn menu_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, drag: bool, relea
     let (mode, state, bar_layout, popup_layout) = with_cell(|c| {
         c.state
             .as_ref()
-            .map(|s| (s.chrome_mode, s.menu, s.menu_bar_last_layout.clone(), s.popup_last_layout.clone()))
+            .map(|s| {
+                (
+                    s.chrome_mode,
+                    s.menu,
+                    s.menu_bar_last_layout.clone(),
+                    s.popup_last_layout.clone(),
+                )
+            })
             .unwrap_or((
                 crate::chrome_mode::ChromeMode::Classic,
                 crate::menu::MenuState::default(),
@@ -13547,9 +13808,7 @@ fn menu_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, drag: bool, relea
             match crate::menu::hit_popup(&popup_layout, x, y) {
                 crate::menu::PopupHit::Item(row) => {
                     // **E15**：按下只记「按在哪」，抬起仍在同一行才执行。
-                    let pressed = with_cell(|c| {
-                        c.state.as_ref().and_then(|s| s.menu.pressed)
-                    });
+                    let pressed = with_cell(|c| c.state.as_ref().and_then(|s| s.menu.pressed));
                     if !release {
                         if !drag {
                             with_cell(|c| {
@@ -13680,9 +13939,9 @@ fn toolbar_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, drag: bool) ->
             if !drag {
                 let enabled = with_cell(|c| {
                     c.state.as_ref().is_some_and(|s| {
-                        crate::toolbar::BUTTONS.get(i).is_some_and(|b| {
-                            crate::commands::enabled(b.command, &s.toolbar_ctx)
-                        })
+                        crate::toolbar::BUTTONS
+                            .get(i)
+                            .is_some_and(|b| crate::commands::enabled(b.command, &s.toolbar_ctx))
                     })
                 });
                 // 禁用按钮既不亮按下态，也不派发命令（与菜单里灰掉的项一致）。
@@ -13880,10 +14139,23 @@ fn chrome_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, drag: bool) -> 
                 let (layout, active, hover) = with_cell(|c| {
                     c.state
                         .as_ref()
-                        .map(|s| (s.tabs_last_layout.clone(), s.tabs.as_ref().and_then(|t| t.active), s.tab_hover))
+                        .map(|s| {
+                            (
+                                s.tabs_last_layout.clone(),
+                                s.tabs.as_ref().and_then(|t| t.active),
+                                s.tab_hover,
+                            )
+                        })
                         .unwrap_or_default()
                 });
-                match crate::tabbar::hit_test_with_mode(&layout, x, y, active, hover, crate::tabbar::close_buttons()) {
+                match crate::tabbar::hit_test_with_mode(
+                    &layout,
+                    x,
+                    y,
+                    active,
+                    hover,
+                    crate::tabbar::close_buttons(),
+                ) {
                     crate::tabbar::Hit::Tab(i) => {
                         activate_document(hwnd, run, i);
                         start_tab_drag(hwnd, i, x, y);
@@ -14044,9 +14316,12 @@ fn search_button_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32) -> bool 
         return false;
     }
     let id = with_cell(|c| {
-        c.state
-            .as_ref()
-            .and_then(|s| s.search_buttons.iter().find(|b| b.rect.contains(x, y)).map(|b| b.id))
+        c.state.as_ref().and_then(|s| {
+            s.search_buttons
+                .iter()
+                .find(|b| b.rect.contains(x, y))
+                .map(|b| b.id)
+        })
     });
     let Some(id) = id else {
         return false;
@@ -14099,18 +14374,13 @@ fn scrollbar_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, drag: bool) 
     // **D02**：先判水平条（在正文底部）。
     let hbar = with_cell(|c| {
         c.state.as_ref().and_then(|s| {
-            s.hscrollbar_last.map(|l| {
-                (l, s.scroll_columns, s.viewport.columns)
-            })
+            s.hscrollbar_last
+                .map(|l| (l, s.scroll_columns, s.viewport.columns))
         })
     });
     if let Some((layout, total_cols, visible_cols)) = hbar {
         if layout.track.contains(x, y) {
-            let was = with_cell(|c| {
-                c.state
-                    .as_ref()
-                    .is_some_and(|s| s.hscrollbar_drag)
-            });
+            let was = with_cell(|c| c.state.as_ref().is_some_and(|s| s.hscrollbar_drag));
             if !drag {
                 with_cell(|c| {
                     if let Some(s) = c.state.as_mut() {
@@ -14133,13 +14403,8 @@ fn scrollbar_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, drag: bool) 
     }
     let Some((layout, total, visible)) = with_cell(|c| {
         c.state.as_ref().and_then(|s| {
-            s.scrollbar_last.map(|l| {
-                (
-                    l,
-                    s.total_lines,
-                    s.viewport.page_rows as u64,
-                )
-            })
+            s.scrollbar_last
+                .map(|l| (l, s.total_lines, s.viewport.page_rows as u64))
         })
     }) else {
         return false;
@@ -14147,11 +14412,7 @@ fn scrollbar_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, drag: bool) 
     if total == 0 || !layout.track.contains(x, y) {
         return false;
     }
-    let was_dragging = with_cell(|c| {
-        c.state
-            .as_ref()
-            .is_some_and(|s| s.scrollbar_drag)
-    });
+    let was_dragging = with_cell(|c| c.state.as_ref().is_some_and(|s| s.scrollbar_drag));
     if !drag {
         with_cell(|c| {
             if let Some(s) = c.state.as_mut() {
@@ -14334,6 +14595,10 @@ fn apply_click(
                 .map(|s| s.outline_last_layout.clone())
                 .unwrap_or_default()
         });
+        if layout.panel.is_some_and(|panel| panel.contains(x, y)) {
+            set_navigation_focus(run, NavigationFocus::Outline);
+            refresh_outline(run);
+        }
         match crate::outline::hit_test(&layout, x, y) {
             crate::outline::Hit::Row(i) => {
                 if !drag {
@@ -14365,6 +14630,10 @@ fn apply_click(
             .map(|s| s.tree_last_layout.clone())
             .unwrap_or_default()
     });
+    if tree_layout.panel.is_some_and(|panel| panel.contains(x, y)) {
+        set_navigation_focus(run, NavigationFocus::Tree);
+        refresh_tree(run);
+    }
     match crate::filetree::hit_test(&tree_layout, x, y) {
         crate::filetree::TreeHit::Row(i) => {
             // **E18**：双击只算一次。`WM_LBUTTONDOWN` 会对第一击和第二击各发一次；
@@ -14406,6 +14675,9 @@ fn apply_click(
         crate::tabbar::Hit::Gap => return,
         crate::tabbar::Hit::None => {}
     }
+    set_navigation_focus(run, NavigationFocus::Document);
+    refresh_tree(run);
+    refresh_outline(run);
     // **批次 1.1**：鼠标定位同样只认当前文档。
     //
     // **批次 4.2**：平面要在借出 `doc` / `ed` **之前**取好（它读 `run.outline`，
@@ -14461,14 +14733,8 @@ fn apply_click(
     // **批次 2.1**：正文整体右移了侧边栏的宽度（`view::Frame::left_edge`）。
     // 侧边栏关着时它是 0，与 2.1 之前逐字节相同。
     let tree_w = tree_layout.right_edge().max(0);
-    let x_offset = with_cell(|c| {
-        c.state
-            .as_ref()
-            .map(|s| s.x_offset)
-            .unwrap_or(0)
-    });
-    let lx = x - tree_w - gutter_w - view::scaled_text_left_pad(scale)
-        + x_offset as i32 * char_w;
+    let x_offset = with_cell(|c| c.state.as_ref().map(|s| s.x_offset).unwrap_or(0));
+    let lx = x - tree_w - gutter_w - view::scaled_text_left_pad(scale) + x_offset as i32 * char_w;
     // **批次 1.2**：正文整体下移了标签栏的高度（见 `view::draw_frame` 的
     // `text_top`）。所以从 y 里减掉的不只是内边距，还要减标签栏。
     //
@@ -14878,12 +15144,11 @@ fn refollow_with(hwnd: HWND, run: &mut WindowRun, edit_us: u64, sync: bool) {
     // **批次 4.2**：先算出「光标在第几行」，再做「展开藏它的块」——
     // 两步都必须在借出 `doc` / `ed` **之前**完成（`reveal` 要 `&mut run`，
     // 而借出之后 `run` 不再可用）。真实语义见下面 `reveal_for_caret` 的文档。
-    let caret_line = run
-        .documents
-        .active_mut()
-        .and_then(|b| match (b.opened.doc.as_mut(), b.editing.as_mut()) {
+    let caret_line = run.documents.active_mut().and_then(|b| {
+        match (b.opened.doc.as_mut(), b.editing.as_mut()) {
             (Some(doc), Some(ed)) => ed.editor.caret_line(doc),
             _ => None,
+        }
         });
     // **批次 4.2（坐标系表第 6 条）**：光标落在被折叠的块里 → **先展开**。
     //
@@ -15110,16 +15375,24 @@ fn refollow_with(hwnd: HWND, run: &mut WindowRun, edit_us: u64, sync: bool) {
         }
         s.pending = dirty;
         // 状态栏的位置段：`行 N, 列 M`（1 基），有选区时加 `· 选中 K 字`。
-        s.status = s
-            .status_parts
-            .render_with_position(s.total_segment.as_deref(), s.position_text.as_deref(), s.theme);
+        s.status = s.status_parts.render_with_position(
+            s.total_segment.as_deref(),
+            s.position_text.as_deref(),
+            s.theme,
+        );
     });
     // **崩溃报告的状态快照 + 最后动作**：一次编辑/一次重排之后的事实。
     // `caret_visible` 正是这次修复的两个症状的判据（空文档 / 删空之后它必须是 true）。
     let (rows_len, top_line, caret_visible) = with_cell(|c| {
         c.state
             .as_ref()
-            .map(|s| (s.viewport.rows.len() as u64, s.viewport.top_line, s.caret_px.is_some()))
+            .map(|s| {
+                (
+                    s.viewport.rows.len() as u64,
+                    s.viewport.top_line,
+                    s.caret_px.is_some(),
+                )
+            })
             .unwrap_or_default()
     });
     crate::crash::set_state(doc_len, caret.head, rows_len, top_line, caret_visible);
@@ -15734,9 +16007,9 @@ fn set_save_status(text: Option<String>) {
     with_cell(|c| {
         if let Some(s) = c.state.as_mut() {
             // **E08**：任何新提示都重新计时；持续进度会不断刷新它。
-            s.status_deadline = text.as_ref().map(|_| {
-                std::time::Instant::now() + std::time::Duration::from_secs(5)
-            });
+            s.status_deadline = text
+                .as_ref()
+                .map(|_| std::time::Instant::now() + std::time::Duration::from_secs(5));
             s.save_status = text;
         }
     });
@@ -16837,6 +17110,7 @@ fn toggle_sidebar(hwnd: HWND, run: &mut WindowRun) {
     if run.sidebar_open {
         // 关：树留着（见函数文档的第三次那一步）。
         run.sidebar_open = false;
+        set_navigation_focus(run, NavigationFocus::Document);
         // 重绘镜像同步下线：`paint` 读不到 `WindowRun`，它只看 `AppState::tree`。
         with_cell(|c| {
             if let Some(s) = c.state.as_mut() {
@@ -16859,6 +17133,7 @@ fn toggle_sidebar(hwnd: HWND, run: &mut WindowRun) {
         run.tree_scroll = 0;
     }
     run.sidebar_open = true;
+    set_navigation_focus(run, NavigationFocus::Tree);
     refresh_tree(run);
     with_cell(|c| {
         if let Some(s) = c.state.as_mut() {
@@ -16914,15 +17189,17 @@ fn refresh_tree(run: &mut WindowRun) {
     let status_h = view::scaled_status_bar_height(scale);
     let header_h = view::scaled_line_height(scale);
     let row_h = view::scaled_line_height(scale).max(1);
-    let capacity = (((h - status_h).max(0)
-        - chrome_body_top(run.hwnd).max(0)
-        - header_h)
-        .max(0)
-        / row_h) as usize;
+    let capacity = panel_rows(h, status_h, chrome_top(), header_h, 0, row_h);
     // 滚动夹紧：折叠之后可见行可能变少，此时旧的 `tree_scroll` 会指到末尾之外。
     let total = tree.row_count();
     let max_scroll = total.saturating_sub(capacity);
     run.tree_scroll = run.tree_scroll.min(max_scroll);
+    run.tree_selected = run
+        .tree_selected
+        .map(|row| row.min(total.saturating_sub(1)));
+    let selected = run
+        .tree_selected
+        .and_then(|row| row.checked_sub(run.tree_scroll));
     let rows = tree.rows(run.tree_scroll + capacity.max(1));
     let rows = rows.into_iter().skip(run.tree_scroll).collect::<Vec<_>>();
     let layout = crate::filetree::layout_in(
@@ -16948,7 +17225,8 @@ fn refresh_tree(run: &mut WindowRun) {
                 depths,
                 is_dir,
                 expanded,
-                selected: s.tree_selected,
+                selected,
+                focused: s.navigation_focus == NavigationFocus::Tree,
                 errors,
             });
         }
@@ -16975,11 +17253,11 @@ fn refresh_tree_from_disk(hwnd: HWND, run: &mut WindowRun) {
     let mut tree = crate::filetree::Tree::new(root);
     tree.open(&crate::filetree::RealFs);
     run.tree = Some(tree);
+    run.tree_selected = Some(0);
     run.tree_scroll = 0;
     refresh_tree(run);
     with_cell(|c| {
         if let Some(s) = c.state.as_mut() {
-            s.tree_selected = None;
             s.pending = DirtyRegion::whole();
         }
     });
@@ -16990,20 +17268,14 @@ fn tree_click(hwnd: HWND, run: &mut WindowRun, row: usize) {
     if !run.sidebar_open {
         return;
     }
-    // **E18**：单击留下选中态（即使下面打开文件/切换目录）。
-    with_cell(|c| {
-        if let Some(s) = c.state.as_mut() {
-            s.tree_selected = Some(row);
-        }
-    });
+    set_navigation_focus(run, NavigationFocus::Tree);
+    run.tree_selected = Some(row);
     // 用**同一个** `Tree::rows` 的结果去取那一行 —— 与绘制用的是同一份数据，
     // 于是「点到的行」与「看到的行」不可能差一行。
     let Some(tree) = run.tree.as_ref() else {
         return;
     };
-    let total = tree.row_count();
-    let rows = tree.rows((row + 1).min(total));
-    let Some(hit) = rows.get(row) else {
+    let Some(hit) = tree.row(row) else {
         return;
     };
     let path = hit.path.clone();
@@ -17023,7 +17295,17 @@ fn tree_click(hwnd: HWND, run: &mut WindowRun, row: usize) {
             .active()
             .and_then(|b| b.editing.as_ref())
             .is_some_and(|e| e.editor.readonly);
-        open_into_window(hwnd, run, &path.to_string_lossy(), readonly, true, None, true);
+        open_into_window(
+            hwnd,
+            run,
+            &path.to_string_lossy(),
+            readonly,
+            true,
+            None,
+            true,
+        );
+        set_navigation_focus(run, NavigationFocus::Document);
+        refresh_tree(run);
         return;
     }
     // 目录：先登记（节点号才存在），再切换展开状态。
@@ -17031,7 +17313,9 @@ fn tree_click(hwnd: HWND, run: &mut WindowRun, row: usize) {
         return;
     };
     let id = node.unwrap_or_else(|| tree.intern(path, name, depth));
-    if node.is_none() {
+    if id == 0 {
+        tree.toggle_root(&crate::filetree::RealFs);
+    } else if node.is_none() {
         // 登记之后 `Entry::node` 已被回写，但节点本身还没展开 —— 这一次 toggle
         // 就是它的**第一次**读（一次 `read_dir`）。
         tree.toggle(id, &crate::filetree::RealFs);
@@ -17047,6 +17331,57 @@ fn tree_click(hwnd: HWND, run: &mut WindowRun, row: usize) {
         }
     });
     invalidate(hwnd, DirtyRegion::body_only());
+}
+
+fn tree_move(hwnd: HWND, run: &mut WindowRun, delta: i32) {
+    if !run.sidebar_open || run.navigation_focus != NavigationFocus::Tree {
+        return;
+    }
+    let Some(total) = run.tree.as_ref().map(crate::filetree::Tree::row_count) else {
+        return;
+    };
+    if total == 0 {
+        return;
+    }
+    let current = run.tree_selected.unwrap_or(0).min(total - 1);
+    let next = (current as i64 + i64::from(delta)).clamp(0, total as i64 - 1) as usize;
+    run.tree_selected = Some(next);
+    let (_, h) = client_size(run.hwnd);
+    let scale = projectdocs_platform::dpi_scale(run.hwnd);
+    let capacity = panel_rows(
+        h,
+        view::scaled_status_bar_height(scale),
+        chrome_top(),
+        view::scaled_line_height(scale),
+        0,
+        view::scaled_line_height(scale).max(1),
+    )
+    .max(1);
+    if next < run.tree_scroll {
+        run.tree_scroll = next;
+    } else if next >= run.tree_scroll + capacity {
+        run.tree_scroll = next + 1 - capacity;
+    }
+    refresh_tree(run);
+    invalidate(hwnd, DirtyRegion::body_only());
+}
+
+fn tree_expand(hwnd: HWND, run: &mut WindowRun, expand: bool) {
+    let Some(row) = run.tree_selected else {
+        return;
+    };
+    let Some(item) = run.tree.as_ref().and_then(|tree| tree.row(row)) else {
+        return;
+    };
+    if item.is_dir && item.expanded != expand {
+        tree_click(hwnd, run, row);
+    }
+}
+
+fn tree_activate(hwnd: HWND, run: &mut WindowRun) {
+    if let Some(row) = run.tree_selected {
+        tree_click(hwnd, run, row);
+    }
 }
 
 /// **批次 2.1**：侧边栏滚轮（`lines` 正 = 向下）。
@@ -17322,11 +17657,8 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
         }
     });
     // **D02**：本屏可见行的最大列数（水平滚动条比例与拖动映射用）。
-    let scroll_columns = if with_cell(|c| {
-        c.state
-            .as_ref()
-            .is_some_and(|s| s.viewport.wrap.is_some())
-    }) {
+    let scroll_columns =
+        if with_cell(|c| c.state.as_ref().is_some_and(|s| s.viewport.wrap.is_some())) {
         0
     } else {
         rows.iter()
@@ -17390,11 +17722,7 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
         // **P6 重做**：关窗对话框**不在**这张表里 —— 它画在正文区正中，不与标签栏
         // 争同一块像素（见 `crate::close` 的模块文档）。
         let top = crate::tabbar::TopChannel::winner(
-            with_cell(|c| {
-                c.state
-                    .as_ref()
-                    .is_some_and(|s| s.backup_notice.is_some())
-            }),
+            with_cell(|c| c.state.as_ref().is_some_and(|s| s.backup_notice.is_some())),
             // **批次 2.2**：快速打开**借用** `Prompt` 那一档（见 `quickopen` 模块
             // 文档「浮层的层级」）：它的输入条与 `Ctrl+G` 的输入条是同一个矩形、
             // 同一个绘制函数，所以「谁占着顶部那一行」的答案也应当相同。
@@ -19038,12 +19366,7 @@ fn invalidate_with(hwnd: HWND, dirty: DirtyRegion, sync: bool) {
     //
     // classic 下 `ChromeRects` 是全零（`paint` 不写回），此时 `rects()` 把正文
     // 退化成「整窗减状态栏」—— 与阶段六之前逐字节相同。
-    let chrome = with_cell(|c| {
-        c.state
-            .as_ref()
-            .map(|s| s.chrome)
-            .unwrap_or_default()
-    });
+    let chrome = with_cell(|c| c.state.as_ref().map(|s| s.chrome).unwrap_or_default());
     let (rects, n) = dirty.rects(&chrome, w, h, status_h);
     // SAFETY: hwnd 有效；每个 rect 都是栈上结构的值的引用，只在本次调用期间有效。
     unsafe {
@@ -19455,6 +19778,8 @@ mod tests {
         asking_ctx: None,
             // **批次 2.1**：测试里也不建树 —— 与启动路径同一个初值。
             tree: None,
+            tree_selected: None,
+            navigation_focus: NavigationFocus::Document,
             tree_scroll: 0,
             sidebar_open: false,
             // **批次 2.4**：测试里也不读最近文件 —— 与启动路径同一个初值。
@@ -20137,6 +20462,154 @@ mod tests {
         assert!(!escape_closes_tree(0x1B, true, false, true));
         assert!(!escape_closes_tree(0x1B, false, true, true));
         assert!(!escape_closes_tree(0x1B, false, false, false));
+    }
+
+    #[test]
+    fn palette_selection_stays_visible_after_the_twelfth_row() {
+        let gate = with_cell_test();
+        let file =
+            projectdocs_testutil::TempPath::with_ext("shell/app", "palette-scroll", ".txt", b"x\n");
+        let mut run = run_with_one_document(&file);
+        let mut palette = PaletteState::new();
+        assert!(palette.len() > crate::quickopen::VISIBLE_ROWS);
+        palette.move_by(palette.len() as i32 - 1);
+        assert_eq!(palette.selected, palette.len() - 1);
+        assert_eq!(
+            palette.scroll,
+            palette.len() - crate::quickopen::VISIBLE_ROWS
+        );
+        let first = palette.label(palette.scroll).unwrap().to_string();
+        let layout =
+            crate::quickopen::layout(0, 800, 400, 1.0, 28, 20, palette.len(), palette.scroll);
+        assert_eq!(layout.first_row, palette.scroll);
+        run.palette = Some(palette);
+        refresh_palette(hwnd_null(), &mut run);
+        with_cell(|c| {
+            let panel = c.state.as_ref().unwrap().quick.as_ref().unwrap();
+            assert_eq!(panel.selected, Some(crate::quickopen::VISIBLE_ROWS - 1));
+            assert_eq!(panel.rows.first().unwrap(), &view::to_wide(&first));
+        });
+        palette_move(hwnd_null(), &mut run, 1);
+        assert_eq!(run.palette.as_ref().unwrap().selected, 0);
+        assert_eq!(
+            run.palette.as_ref().unwrap().scroll,
+            0,
+            "末尾再向下环绕到首项"
+        );
+        drop(gate);
+    }
+
+    #[test]
+    fn tree_keyboard_can_expand_select_open_and_return_to_the_document() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "tree-keyboard-source",
+            ".txt",
+            b"source\n",
+        );
+        let root = projectdocs_testutil::TempDir::new("shell/app", "tree-keyboard");
+        let main = root.write("src/main.rs", b"fn main() {}\n");
+        root.write("src/lib.rs", b"pub fn lib() {}\n");
+        root.write("README.md", b"# Read me\n");
+        let mut run = run_with_one_document(&file);
+        run.workspace = crate::workspace::Workspace::new(root.path());
+        run.tree = Some(crate::filetree::Tree::new(root.path().to_path_buf()));
+        run.tree.as_mut().unwrap().open(&crate::filetree::RealFs);
+        run.sidebar_open = true;
+        set_navigation_focus(&mut run, NavigationFocus::Tree);
+        refresh_tree(&mut run);
+
+        tree_move(hwnd_null(), &mut run, 1);
+        assert_eq!(run.tree_selected, Some(1));
+        assert_eq!(run.tree.as_ref().unwrap().row(1).unwrap().name, "src");
+        tree_expand(hwnd_null(), &mut run, true);
+        assert!(run.tree.as_ref().unwrap().is_expanded(1));
+        tree_move(hwnd_null(), &mut run, 1);
+        assert_eq!(run.tree.as_ref().unwrap().row(2).unwrap().name, "lib.rs");
+        tree_expand(hwnd_null(), &mut run, true);
+        assert_eq!(run.tree_selected, Some(2), "文件的右键不得改动选中项");
+        tree_move(hwnd_null(), &mut run, 1);
+        tree_activate(hwnd_null(), &mut run);
+        assert_eq!(run.documents.active().unwrap().path(), main.as_path());
+        assert_eq!(run.navigation_focus, NavigationFocus::Document);
+        assert!(run.sidebar_open, "打开文件不应顺手关掉文件树");
+        drop(gate);
+    }
+
+    #[test]
+    fn outline_keyboard_selects_folds_jumps_and_follows_preview() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "outline-keyboard",
+            ".md",
+            b"# A\nbody A\n## B\nbody B\n# C\nbody C\n",
+        );
+        let mut run = run_for_sidebar_tests(&file);
+        run.preview = Some(PreviewState::new(file.path().to_path_buf()));
+        open_outline(hwnd_null(), &mut run);
+        assert_eq!(run.navigation_focus, NavigationFocus::Outline);
+        assert_eq!(run.outline.as_ref().unwrap().selected, Some(0));
+        outline_expand(hwnd_null(), &mut run, false);
+        assert_eq!(run.outline.as_ref().unwrap().set.count(), 1);
+        outline_move(hwnd_null(), &mut run, 1);
+        assert_eq!(run.outline.as_ref().unwrap().selected, Some(2));
+        outline_activate(hwnd_null(), &mut run);
+        let caret = run
+            .documents
+            .active()
+            .and_then(|b| b.editing.as_ref())
+            .map(|e| e.editor.caret.head)
+            .unwrap();
+        let expected = run
+            .documents
+            .active_mut()
+            .and_then(|b| b.doc_mut())
+            .and_then(|doc| doc.offset_of_line(4))
+            .unwrap();
+        assert_eq!(caret, expected);
+        assert_eq!(run.navigation_focus, NavigationFocus::Document);
+        assert_eq!(run.preview.as_ref().unwrap().anchor_line, Some(4));
+        drop(gate);
+    }
+
+    #[test]
+    fn focused_sidebars_own_navigation_without_stealing_overlay_keys() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "sidebar-key-route",
+            ".md",
+            b"# A\n## B\n",
+        );
+        let mut run = run_for_sidebar_tests(&file);
+        open_outline(hwnd_null(), &mut run);
+        use windows::Win32::UI::Input::KeyboardAndMouse as K;
+        assert_eq!(
+            key_ops(K::VK_DOWN.0, false, false, false, false),
+            vec![ScrollOp::OutlineSelect(1)]
+        );
+        assert_eq!(
+            key_ops(K::VK_RIGHT.0, false, false, false, false),
+            vec![ScrollOp::OutlineExpand(true)]
+        );
+        assert_eq!(
+            key_ops(K::VK_F6.0, false, false, false, false),
+            vec![ScrollOp::FocusSidebar]
+        );
+        open_palette(hwnd_null(), &mut run);
+        assert_eq!(
+            key_ops(K::VK_DOWN.0, false, false, false, false),
+            vec![ScrollOp::PaletteMove(1)],
+            "上层面板的方向键不能落到大纲"
+        );
+        close_palette(hwnd_null(), &mut run);
+        focus_sidebar(hwnd_null(), &mut run);
+        assert_eq!(run.navigation_focus, NavigationFocus::Document);
+        focus_sidebar(hwnd_null(), &mut run);
+        assert_eq!(run.navigation_focus, NavigationFocus::Outline);
+        drop(gate);
     }
 
     #[test]
@@ -27428,9 +27901,10 @@ fn open_search(hwnd: HWND, run: &mut WindowRun, replace: bool) {
         // 两者都是 O(1)，不在打开路径上（`Ctrl+F` 是用户按的）。
         let snapshot = match run.documents.active_mut() {
             Some(buf) => match (buf.editing.as_ref(), buf.opened.doc.as_mut()) {
-                (Some(ed), Some(doc)) => {
-                    crate::search_panel::range::Snapshot::new(ed.editor.caret.selection(), doc.len())
-                }
+                (Some(ed), Some(doc)) => crate::search_panel::range::Snapshot::new(
+                    ed.editor.caret.selection(),
+                    doc.len(),
+                ),
                 // 没有编辑器（打开失败 / 二进制档）：空快照 —— `resolve` 会给出
                 // `Degraded(NoSelection)`，状态栏照实说。
                 _ => crate::search_panel::range::Snapshot::new(None, 0),
@@ -27631,7 +28105,9 @@ fn restart_search(hwnd: HWND, run: &mut WindowRun) {
         }
         // 全文档与降级都是「扫全文」：降级只是界面上多一句话，扫描行为与没开开关相同。
         crate::search_panel::range::Choice::WholeDocument
-        | crate::search_panel::range::Choice::Degraded(_) => projectdocs_core::SearchSource::capture(doc),
+        | crate::search_panel::range::Choice::Degraded(_) => {
+            projectdocs_core::SearchSource::capture(doc)
+        }
     };
     st.job = Some(projectdocs_core::SearchJob::spawn_with_max_hits(
         source,
@@ -28257,7 +28733,12 @@ fn update_search_visible(run: &mut WindowRun) {
     let (top, bottom) = with_cell(|c| {
         c.state
             .as_ref()
-            .map(|s| (s.viewport.top_line, s.viewport.top_line + s.viewport.page_rows as u64))
+            .map(|s| {
+                (
+                    s.viewport.top_line,
+                    s.viewport.top_line + s.viewport.page_rows as u64,
+                )
+            })
             .unwrap_or((0, 0))
     });
     let (Some(start), Some(end)) = (doc.offset_of_line(top), doc.offset_of_line(bottom)) else {
@@ -28386,7 +28867,13 @@ fn metrics_global(hwnd: HWND) -> (i32, i32, i32) {
     let (top_line, rows_drawn, show_line_numbers) = with_cell(|c| {
         c.state
             .as_ref()
-            .map(|s| (s.viewport.top_line, s.viewport.rows.len(), s.show_line_numbers))
+            .map(|s| {
+                (
+                    s.viewport.top_line,
+                    s.viewport.rows.len(),
+                    s.show_line_numbers,
+                )
+            })
             .unwrap_or((0, 0, true))
     });
     metrics_for(scale, top_line, rows_drawn, show_line_numbers)
@@ -28404,12 +28891,7 @@ fn current_grid(hwnd: HWND) -> crate::caret::Grid {
     let (_, row_h, _) = metrics(hwnd);
     // **阶段六批次 1**：与 `WM_SIZE` / `refollow` 同一个正文高度来源。
     let body_h = body_height_for(w, h, scale);
-    let top = with_cell(|c| {
-        c.state
-            .as_ref()
-            .map(|s| s.viewport.top_line)
-            .unwrap_or(0)
-    });
+    let top = with_cell(|c| c.state.as_ref().map(|s| s.viewport.top_line).unwrap_or(0));
     crate::caret::Grid {
         top_line: top,
         page_rows: crate::scroll::rows_for_height(body_h, row_h),
@@ -28539,7 +29021,13 @@ fn prime_caret(hwnd: HWND, run: &mut WindowRun) {
     let (rows_len, top_line, caret_visible) = with_cell(|c| {
         c.state
             .as_ref()
-            .map(|s| (s.viewport.rows.len() as u64, s.viewport.top_line, s.caret_px.is_some()))
+            .map(|s| {
+                (
+                    s.viewport.rows.len() as u64,
+                    s.viewport.top_line,
+                    s.caret_px.is_some(),
+                )
+            })
             .unwrap_or_default()
     });
     crate::crash::set_state(doc_len, primary.head, rows_len, top_line, caret_visible);

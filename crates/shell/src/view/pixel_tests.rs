@@ -166,8 +166,17 @@ pub(super) fn blank<'a>(theme: &'a Theme, status: &'a [u16], rows: &'a [Rendered
 }
 
 pub(super) fn render(frame: &Frame<'_>, width: i32, height: i32) -> (Canvas, FrameStats) {
+    render_scaled(frame, width, height, 1.0)
+}
+
+pub(super) fn render_scaled(
+    frame: &Frame<'_>,
+    width: i32,
+    height: i32,
+    scale: f32,
+) -> (Canvas, FrameStats) {
     let canvas = Canvas::new(width, height);
-    let stats = draw_frame(canvas.hdc, width, height, 1.0, frame).expect("draw_frame 失败");
+    let stats = draw_frame(canvas.hdc, width, height, scale, frame).expect("draw_frame 失败");
     // GDI 会批处理绘制；读像素前必须 flush。
     unsafe {
         let _ = GdiFlush();
@@ -377,6 +386,7 @@ fn tree_panel_pixels_show_background_edge_and_row_ink() {
     let tree_layout = crate::filetree::layout(&tree_rows, 300, 34, 24, 220, 0, 20);
     let panel = TreePanel {
         selected: Some(0),
+        focused: true,
         layout: tree_layout.clone(),
         names: vec![to_wide("src"), to_wide("main.rs")],
         depths: vec![0, 1],
@@ -416,6 +426,54 @@ fn tree_panel_pixels_show_background_edge_and_row_ink() {
         canvas.at(400, 100),
         rgb(theme.ui.bg),
         "树右侧必须回到正文背景，不能把树底色画出去"
+    );
+}
+
+#[test]
+fn tree_scrolled_selection_pixels_and_hit_test_agree_at_200_percent() {
+    let theme = Theme::ALL[0];
+    let status = to_wide("ok");
+    let document_rows = vec![];
+    let all: Vec<crate::filetree::TreeRow> = (0..30)
+        .map(|i| crate::filetree::TreeRow {
+            name: format!("file-{i:02}.rs"),
+            depth: 1,
+            is_dir: false,
+            expanded: false,
+            node: None,
+            path: format!("src/file-{i:02}.rs").into(),
+            error: None,
+        })
+        .collect();
+    let first = 12;
+    let visible = all[first..].to_vec();
+    let layout = crate::filetree::layout(&visible, 1200, 68, 48, 480, first, 40);
+    let panel = TreePanel {
+        layout: layout.clone(),
+        names: visible.iter().map(|row| to_wide(&row.name)).collect(),
+        depths: visible.iter().map(|row| row.depth).collect(),
+        is_dir: visible.iter().map(|row| row.is_dir).collect(),
+        expanded: visible.iter().map(|row| row.expanded).collect(),
+        selected: Some(0),
+        focused: true,
+        errors: vec![None; visible.len()],
+    };
+    let mut frame = blank(&theme, &status, &document_rows);
+    frame.tree = Some(&panel);
+    frame.left_edge = layout.right_edge();
+    let (canvas, stats) = render_scaled(&frame, 1600, 1200, 2.0);
+    assert_eq!(stats.tree_rows_drawn, layout.rows.len());
+    assert_eq!(
+        crate::filetree::hit_test(&layout, 20, layout.rows[0].top + 5),
+        crate::filetree::TreeHit::Row(first)
+    );
+    assert_eq!(
+        canvas.at(layout.rows[0].right - 10, layout.rows[0].top + 5),
+        rgb(theme.ui.current_line_bg)
+    );
+    assert_eq!(
+        canvas.at(layout.rows[0].left, layout.rows[0].top + 5),
+        rgb(theme.ui.prompt_edge)
     );
 }
 
@@ -646,6 +704,8 @@ fn outline_panel_pixels_show_header_rows_and_text_ink() {
         rows: vec![to_wide("阶段五"), to_wide("像素验收")],
         depths: vec![0, 1],
         heads: vec![None, None],
+        selected: Some(0),
+        focused: true,
         empty: false,
     };
     let mut frame = blank(&theme, &status, &rows);
@@ -664,11 +724,20 @@ fn outline_panel_pixels_show_header_rows_and_text_ink() {
     let tree_bg = rgb(theme.ui.tree_bg);
     assert_eq!(
         canvas.at(first.right - 10, first.top + 3),
-        tree_bg,
-        "大纲行空白处必须是 tree_bg"
+        rgb(theme.ui.current_line_bg),
+        "大纲选中行的空白处必须是 current_bg"
+    );
+    assert_eq!(
+        canvas.at(first.left, first.top + 3),
+        rgb(theme.ui.prompt_edge),
+        "有焦点的选中行左侧必须有焦点标记"
     );
     assert!(
-        ink(&canvas, (first.left, first.top, first.right - 2, first.bottom), tree_bg) > 5,
+        ink(
+            &canvas,
+            (first.left, first.top, first.right - 2, first.bottom),
+            tree_bg
+        ) > 5,
         "大纲行必须真的画出文字"
     );
     assert_eq!(
