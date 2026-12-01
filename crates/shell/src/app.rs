@@ -13691,7 +13691,7 @@ fn open_tab_list(hwnd: HWND, run: &mut WindowRun) {
 /// **阶段六批次 3**：收起菜单层（`Esc` / 失焦 / 点击外部）。
 ///
 /// 有没有弹出层决定脏区：只有菜单栏有焦点时只需重画那 24 px；弹出层开着时
-/// 它盖住的正文也必须重画。
+/// 它盖住的工具栏与正文也必须重画。
 fn close_menu(hwnd: HWND) {
     let (changed, had_popup) = with_cell(|c| {
         let Some(s) = c.state.as_mut() else {
@@ -14444,7 +14444,7 @@ fn insert_committed_text(hwnd: HWND, run: &mut WindowRun, text: &str) {
 /// |---|---|
 /// | 窗口控件 hover | `title_only()`（**不再重画整个正文**） |
 /// | 菜单栏 hover | `menu_only()` |
-/// | 弹出层 hover / 换菜单 | `menu_and_body()`（弹出层盖在正文上，旧位置要盖回去） |
+/// | 弹出层 hover / 换菜单 | `menu_and_body()`（弹出层跨过工具栏盖在正文上，三块都要重画） |
 ///
 /// # 弹出层在 hover 时**不关闭**
 ///
@@ -14531,7 +14531,7 @@ fn note_chrome_hover(hwnd: HWND, x: i32, y: i32) {
                     }),
                     _ => None,
                 };
-                // 弹出层那一片像素属于正文矩形（见 `DirtyRegion::menu_and_body`）。
+                // 弹出层从菜单栏下缘跨过工具栏进入正文；三块都必须在失效区里。
                 dirty.merge(DirtyRegion::menu_and_body());
                 dirty.merge(DirtyRegion::status_only());
             }
@@ -15675,9 +15675,9 @@ fn apply_click(
     let (char_w, row_h, gutter_w) = metrics(hwnd);
     // **批次 2.1**：正文整体右移了侧边栏的宽度（`view::Frame::left_edge`）。
     // 侧边栏关着时它是 0，与 2.1 之前逐字节相同。
-    let tree_w = tree_layout.right_edge().max(0);
+    let body_left = left_edge_from_mirror().max(0);
     let x_offset = with_cell(|c| c.state.as_ref().map(|s| s.x_offset).unwrap_or(0));
-    let lx = x - tree_w - gutter_w - view::scaled_text_left_pad(scale) + x_offset as i32 * char_w;
+    let lx = x - body_left - gutter_w - view::scaled_text_left_pad(scale) + x_offset as i32 * char_w;
     // **批次 1.2**：正文整体下移了标签栏的高度（见 `view::draw_frame` 的
     // `text_top`）。所以从 y 里减掉的不只是内边距，还要减标签栏。
     //
@@ -19389,10 +19389,9 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
     //
     // # 坐标原点的两件事
     //
-    // `caret_px` 是**客户区**坐标（`caret_pixel` 已经加了行号槽 / 内边距 / 顶边距），
-    // 但它**不含标签栏高度**（那是 `draw_frame` 内部才减的 `tab_h`）。标签栏开着时
-    // 正文整体下移了 `stats.tab_bar_height`，所以这里把 y 补上它 —— 否则候选框会
-    // 比光标高出一条标签栏。
+    // `caret_px` 是**正文区相对**坐标（已加行号槽 / 内边距 / 顶边距），
+    // 不含侧栏左缘、标签栏或 chrome。这里补上 `tab_left` 与正文上方高度，
+    // 与 `draw_frame` 的光标矩形使用同一个客户区原点。
     if let Some(caret) = caret_px {
         // **阶段六批次 1**：chrome 开着时正文从 `body.top` 起（三行 chrome 的高度），
         // classic 时还是 `tab_bar_height`（标签栏那一条）。两者都是「光标上方被占掉
@@ -19402,7 +19401,7 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
         } else {
             stats.tab_bar_height
         };
-        let shifted = (caret.0, caret.1 + above, caret.2, caret.3);
+        let shifted = (caret.0 + tab_left, caret.1 + above, caret.2, caret.3);
         // **TSF**：这一帧的光标矩形（客户区坐标）写回 `AppState` —— TSF 的
         // `GetTextExt` 在任意回调里读它（它不允许重排一屏去算光标，见字段文档）。
         with_cell(|c| {
@@ -27076,6 +27075,53 @@ mod tests {
             .and_then(|b| b.doc_mut())
             .and_then(|doc| doc.line_of_offset(offset));
         assert_eq!(line, Some(1), "点第二行必须落在第二行（offset={offset}）");
+        drop(gate);
+    }
+
+    #[test]
+    fn sidebar_body_click_uses_the_shifted_text_origin() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "sidebar-body-click",
+            ".txt",
+            b"aa\nabcd\n",
+        );
+        let mut run = run_with_one_document(&file);
+        with_cell(|c| {
+            c.state.as_mut().unwrap().results = Some(view::ResultsPanel {
+                layout: crate::results::Layout {
+                    panel: Some(crate::results::Rect {
+                        left: 0,
+                        top: 0,
+                        right: 240,
+                        bottom: 600,
+                    }),
+                    ..Default::default()
+                },
+                title: vec![],
+                rows: vec![],
+                hits: vec![],
+                selected: None,
+                footer: None,
+                state: crate::results::State::Empty,
+            });
+        });
+        let body_left = left_edge_from_mirror();
+        assert_eq!(body_left, 240, "测试必须真的模拟一块已绘制侧栏");
+
+        let hwnd = HWND(std::ptr::null_mut());
+        let (char_w, row_h, gutter_w) = metrics(hwnd);
+        let x = body_left + gutter_w + view::scaled_text_left_pad(1.0) + char_w + 2;
+        let y = chrome_top() + view::scaled_text_top_pad(1.0) + row_h + 2;
+        apply_click(hwnd, &mut run, x, y, 1, false, false, false, false);
+        let offset = run
+            .documents
+            .active()
+            .and_then(|b| b.editing.as_ref())
+            .map(|e| e.editor.offset())
+            .unwrap();
+        assert_eq!(offset, 5, "点击第二行第二列必须落在 b 之前，而不是被侧栏宽度推到行尾");
         drop(gate);
     }
 

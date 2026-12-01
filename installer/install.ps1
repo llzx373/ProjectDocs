@@ -96,7 +96,7 @@ Write-Output "ProjectDocs $version 已安装到：$InstallDir"
 if (-not $Quiet) {
     Add-Type -AssemblyName System.Windows.Forms
     [void][System.Windows.Forms.MessageBox]::Show(
-        "安装完成。`n`n已从开始菜单和桌面创建 ProjectDocs 快捷方式。以后重复运行安装程序即可覆盖升级。",
+        "安装完成。`n`n已关联常见文本和代码文件，并创建开始菜单和桌面 ProjectDocs 快捷方式。以后重复运行安装程序即可覆盖升级。",
         'ProjectDocs 安装程序',
         [System.Windows.Forms.MessageBoxButtons]::OK,
         [System.Windows.Forms.MessageBoxIcon]::Information)

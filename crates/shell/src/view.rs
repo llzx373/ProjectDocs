@@ -1140,7 +1140,7 @@ fn draw_menu_bar(
 ///
 /// # 为什么它必须最后画
 ///
-/// 它盖在正文 / 状态栏 / 快速打开浮层之上。GDI 没有真正的 z 序，所以「盖住」
+/// 它盖在工具栏 / 正文 / 状态栏 / 快速打开浮层之上。GDI 没有真正的 z 序，所以「盖住」
 /// 就是「最后画」—— 一条像素测试专门断言「弹出层下面那一块被换成了
 /// `menu_popup_bg`」（`popup_paints_background_check_separator_and_disabled_row` 的第 ② 条）。
 fn draw_popup(
@@ -3855,12 +3855,11 @@ pub fn draw_frame(
                     // `caret_rect` 是唯一的换算点；这一层只做填充。
                     //
                     // **阶段六批次 3**：它的坐标是**相对正文区左上角**的
-                    // （`caret_pixel` 只加行号槽 / 内边距 / 顶边距，不加 chrome）。
-                    // 绘制层必须补上 `body_top` —— 否则 modern 下光标会画到菜单栏
-                    // 里，classic 下会画到标签栏里。`caret_row` 也由同一个 y 导出，
-                    // 但它是**相对行号**，所以不能把 `body_top` 加进 `caret_px`。
+                    // （`caret_pixel` 只加行号槽 / 内边距 / 顶边距，不加侧栏或 chrome）。
+                    // 绘制层必须补上 `left` 与 `body_top` —— 否则侧栏会把正文和点击右移，
+                    // 光标却留在旧原点；modern 下还可能画进菜单栏。
                     let (cx, cy_caret, cw, ch) = match frame.caret_rect {
-                        Some((x, y, w, h)) => (x, y + body_top.max(0), w, h),
+                        Some((x, y, w, h)) => (left + x, y + body_top.max(0), w, h),
                         // 没有矩形（还没来得及算）：按旧口径画在行首。
                         None => (
                             text_x - frame.x_offset as i32 * geo.char_w
@@ -3885,6 +3884,7 @@ pub fn draw_frame(
                 // 算好（含行号槽与内边距），这一层只填充。当前行竖线仍只画主光标
                 // 那一行 —— 多光标的主要视觉信号是「多条光标」，不是「多条行号边」。
                 for &(ex, ey, ew, eh) in frame.extra_caret_rects {
+                    let ex = left + ex;
                     let ey = ey + body_top.max(0);
                     let _ = fill(
                         hdc,
@@ -3911,8 +3911,9 @@ pub fn draw_frame(
         //
         // 长度上限：合成串最多几十个字符，超出的部分被 `w` 裁掉（不换行）——
         // 那是「输入法疯了也不会画出屏幕」的护栏，不是排版。
-        if let (Some(composing), Some((cx, cy0, _, ch0))) = (frame.composing, frame.caret_rect) {
+        if let (Some(composing), Some((caret_x, cy0, _, ch0))) = (frame.composing, frame.caret_rect) {
             if !composing.is_empty() {
+                let cx = left + caret_x;
                 let cy = cy0 + body_top.max(0);
                 let cell_h = ch0.max(2);
                 // 宽度：等宽字体按列数算（CJK 两列），与正文同一套宽度定义。
@@ -3965,6 +3966,7 @@ pub fn draw_frame(
                 }
                 // C19：配对下划线不随光标闪烁熄灭；折叠区或屏外没有矩形。
                 for &(x, y, width, height) in frame.bracket_rects {
+                    let x = left + x;
                     let y = y + body_top.max(0);
                     let _ = fill(
                         hdc,
@@ -4270,7 +4272,7 @@ pub fn draw_frame(
 
         // ── 阶段六批次 3：弹出菜单是**最后一件事** ────────────────────
         //
-        // 它盖住正文 / 状态栏 / 快速打开浮层。GDI 没有 z 序，所以必须最后画；
+        // 它盖住工具栏 / 正文 / 状态栏 / 快速打开浮层。GDI 没有 z 序，所以必须最后画；
         // 这条次序由像素测试 `popup_paints_background_check_separator_and_disabled_row`
         // 的第 ② 条钉住。
         //

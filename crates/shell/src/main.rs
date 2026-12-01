@@ -547,7 +547,7 @@ fn main() -> ExitCode {
             // 没有文件参数 —— 两条完全不同的路径，取决于「谁在启动我们」：
             //
             // ┌─ 交互式（双击 exe）：开一个空的无标题文档 ────────────────
-            // │ 用户双击 editor.exe 时期望看到**能打字的窗口**，
+            // │ 用户双击 editor.exe 时期望看到窗口，
             // │ 而不是一行「没有指定文件」然后窗口一闪而过。
             // │ 之前这里是「打印用法 + 退出 0」，对双击的用户来说就是「闪退」。
             // └───────────────────────────────────────────────────────
@@ -566,11 +566,7 @@ fn main() -> ExitCode {
             // **阶段六批次 1c**：判据的**取值**在 `main` 第一行就算好了
             // （`console::stdout_kind`），因为那一步同时会改句柄 —— 改完再问就
             // 分辨不出「双击」与「重定向」了（两者都成了 NUL / 文件）。
-            let interactive = !stdio.is_redirected()
-                && !parsed.json
-                && !parsed.startuptime
-                // 默认阅读模式不创建可编辑空白文档；显式 --edit 才走这条路径。
-                && !effective_readonly(&parsed);
+            let interactive = !stdio.is_redirected() && !parsed.json && !parsed.startuptime;
 
             if interactive {
                 // 空的无标题文档。
@@ -586,9 +582,11 @@ fn main() -> ExitCode {
                 match make_untitled_file() {
                     Ok(file) => {
                         trace.mark("no_file_untitled");
-                        // 标题显示「无标题」，打开的却是真实的临时文件：
-                        // 用户立刻能打字，第一次 Ctrl+S 会弹「另存为」。
-                        return run_with_title(UNTITLED_TITLE, &file, &parsed, &mut trace);
+                        // 无标题文档是新建编辑入口，不继承既有文件的默认只读偏好；
+                        // 显式 `--readonly` 仍由 `readonly_from_settings` 保持最高优先级。
+                        let untitled = args_for_untitled(&parsed);
+                        // 标题显示「无标题」，打开的却是真实的临时文件。
+                        return run_with_title(UNTITLED_TITLE, &file, &untitled, &mut trace);
                     }
                     Err(e) => {
                         // 连临时文件都造不出来（磁盘满/权限）：退回打印用法，
@@ -3235,6 +3233,12 @@ fn timeline_prologue(
     }
 }
 
+fn args_for_untitled(parsed: &ParsedArgs) -> ParsedArgs {
+    let mut untitled = parsed.clone();
+    untitled.edit = true;
+    untitled
+}
+
 fn readonly_from_settings(parsed: &ParsedArgs, settings: &settings::Settings) -> bool {
     parsed.readonly
         || (!parsed.edit && settings_schema::bool_or(settings, "reader.default_read_only", true))
@@ -4130,6 +4134,23 @@ mod tests {
     use projectdocs_core::{
         FIRST_SCREEN_BYTES, TRACE_DOC_READY, TRACE_FIRST_SCREEN_SCAN, TRACE_MAP_OPEN,
     };
+
+    #[test]
+    fn untitled_documents_are_editable_without_overriding_explicit_readonly() {
+        let settings = settings::Settings::default();
+        let parsed = args::parse([std::ffi::OsString::from("editor")]).unwrap();
+        assert!(readonly_from_settings(&parsed, &settings));
+        let untitled = args_for_untitled(&parsed);
+        assert!(!readonly_from_settings(&untitled, &settings));
+
+        let forced = args::parse([
+            std::ffi::OsString::from("editor"),
+            std::ffi::OsString::from("--readonly"),
+        ])
+        .unwrap();
+        let untitled = args_for_untitled(&forced);
+        assert!(readonly_from_settings(&untitled, &settings));
+    }
 
     /// **P6 收尾**：README 与 SETTINGS-PLAN 必须覆盖 **每一个** schema 键。
     ///

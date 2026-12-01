@@ -1188,6 +1188,29 @@ fn carets_paint_exact_theme_colour_for_main_and_extra_cursors() {
 }
 
 #[test]
+fn carets_and_brackets_follow_the_sidebar_origin() {
+    let theme = Theme::ALL[0];
+    let status = to_wide("ok");
+    let rows = vec![row("hello")];
+    let extra = [(100, 10, 2, 18)];
+    let underlines = [(50, 30, 8, 2), (90, 30, 8, 2)];
+    let mut frame = blank(&theme, &status, &rows);
+    frame.left_edge = 120;
+    frame.caret_rect = Some((50, 10, 2, 18));
+    frame.extra_caret_rects = &extra;
+    frame.bracket_rects = &underlines;
+    let (canvas, _) = render(&frame, 600, 200);
+
+    let caret = rgb(theme.ui.caret_fg);
+    let accent = rgb(theme.ui.current_line_edge);
+    assert_eq!(canvas.at(170, 15), caret, "主光标必须随正文右移 120 px");
+    assert_eq!(canvas.at(220, 15), caret, "额外光标必须随正文右移 120 px");
+    assert_eq!(canvas.at(172, 31), accent, "左括号必须随正文右移 120 px");
+    assert_eq!(canvas.at(212, 31), accent, "右括号必须随正文右移 120 px");
+    assert_ne!(canvas.at(50, 15), caret, "光标不能留在侧栏的旧原点");
+}
+
+#[test]
 fn bracket_pair_paints_two_underlines_in_the_current_line_accent() {
     let theme = Theme::ALL[0];
     let status = to_wide("ok");

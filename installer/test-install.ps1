@@ -33,6 +33,7 @@ try {
     # 已存在的同名 ProgID 不属于这次安装，卸载不能删除。
     Set-PdcRegistryValue 'Software\Classes\.txt\OpenWithProgids' 'ProjectDocs.Document' ''
     Set-PdcRegistryValue 'Software\Classes\.txt\OpenWithProgids' 'Other.Document' ''
+    Set-PdcRegistryValue 'Software\Classes\.txt' '(Default)' 'Other.Document'
 
     & (Join-Path $payload 'install.ps1') -Quiet -InstallDir $install -SandboxDir $sandbox | Out-Null
     Assert-True (Test-Path (Join-Path $install 'editor.exe')) '安装后缺少 editor.exe'
@@ -43,6 +44,10 @@ try {
     $command = $registry['Software\Classes\Directory\shell\ProjectDocs\command::(Default)']
     Assert-True ($command.Contains('%V') -and $command.Contains('editor.exe')) '文件夹右键必须传递 %V 给 editor'
     Assert-True ($registry.Contains('Software\Classes\Directory\Background\shell\ProjectDocs\command::(Default)')) '缺少目录背景入口'
+    Assert-True ($registry['Software\Classes\.txt::(Default)'] -eq 'ProjectDocs.Document') 'TXT 默认关联必须指向 ProjectDocs'
+    Assert-True ($registry['Software\Classes\.rs::(Default)'] -eq 'ProjectDocs.Document') 'Rust 默认关联必须指向 ProjectDocs'
+    Assert-True ($registry['Software\Classes\ProjectDocs.Document\shell\open\command::(Default)'].Contains('%1')) '默认关联命令必须传递文件路径'
+    Assert-True ($registry['Software\Classes\ProjectDocs.Document\Capabilities\FileAssociations::.rs'] -eq 'ProjectDocs.Document') '默认应用能力表缺少 Rust 类型'
     Assert-True ((Get-PdcState $install).path_added) '必须记录 PATH 是本安装器添加的'
 
     # 子进程只拿沙箱 PATH 和测试用户目录；真实执行 editor .，不触碰真实系统配置。
@@ -69,7 +74,10 @@ try {
 
     & (Join-Path $payload 'install.ps1') -Quiet -InstallDir $install -SandboxDir $sandbox | Out-Null
     Assert-True (@((Get-PdcUserPath) -split ';' | Where-Object { $_ -ieq $install }).Count -eq 1) '覆盖安装不能重复添加 PATH'
+    $txtAssociation = @((Get-PdcState $install).association_values | Where-Object { $_.path -eq 'Software\Classes\.txt' })[0]
+    Assert-True ($txtAssociation.existed -and $txtAssociation.previous_value -eq 'Other.Document') '覆盖安装不能覆盖关联的原始备份'
 
+    Set-PdcRegistryValue 'Software\Classes\.rs' '(Default)' 'UserChanged.Document'
     Set-Content (Join-Path $install 'keep.txt') '用户放在安装目录的文件' -Encoding utf8
     & (Join-Path $install 'uninstall.ps1') -Quiet -Target $install -SandboxDir $sandbox | Out-Null
     Assert-True ((Get-PdcUserPath) -eq $originalPath) '卸载后 PATH 必须恢复原值'
@@ -81,6 +89,9 @@ try {
     Assert-True (-not ($registry.Contains('Software\Classes\.rs\OpenWithProgids::ProjectDocs.Document'))) '本次创建的 ProgID 未删除'
     Assert-True ($registry.Contains('Software\Classes\.txt\OpenWithProgids::ProjectDocs.Document')) '预先存在的 ProgID 被误删'
     Assert-True ($registry.Contains('Software\Classes\.txt\OpenWithProgids::Other.Document')) '其它程序的 ProgID 被误删'
+    Assert-True ($registry['Software\Classes\.txt::(Default)'] -eq 'Other.Document') '卸载没有恢复 TXT 原默认关联'
+    Assert-True (-not $registry.Contains('Software\Classes\.md::(Default)')) '卸载没有移除本次创建的 Markdown 默认关联'
+    Assert-True ($registry['Software\Classes\.rs::(Default)'] -eq 'UserChanged.Document') '卸载覆盖了用户后来修改的默认关联'
 
     $preexisting = Join-Path $work 'path-preexisting'
     Save-PdcUserPath "$originalPath;$preexisting"

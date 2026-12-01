@@ -15,12 +15,17 @@ function Get-PdcState([string]$InstallDir) {
     $path = Join-Path $InstallDir 'install-state.json'
     if (Test-Path $path) {
         $saved = Get-Content $path -Raw | ConvertFrom-Json
+        $associations = @()
+        if ($null -ne $saved.PSObject.Properties['association_values']) {
+            $associations = @($saved.association_values)
+        }
         return [ordered]@{
             path_added = [bool]$saved.path_added
             progid_values = @($saved.progid_values)
+            association_values = $associations
         }
     }
-    [ordered]@{ path_added = $false; progid_values = @() }
+    [ordered]@{ path_added = $false; progid_values = @(); association_values = @() }
 }
 
 function Save-PdcState([string]$InstallDir, $State) {
@@ -109,7 +114,9 @@ function Test-PdcRegistryValue([string]$Path, [string]$Name) {
         return $values.Contains("$Path::$Name")
     }
     $item = Get-Item -Path (Convert-PdcRegistryPath $Path) -ErrorAction SilentlyContinue
-    $null -ne $item -and $null -ne $item.PSObject.Properties[$Name]
+    if ($null -eq $item) { return $false }
+    if ($Name -eq '(Default)') { return @($item.GetValueNames()) -contains '' }
+    $null -ne $item.PSObject.Properties[$Name]
 }
 
 function Set-PdcRegistryValue([string]$Path, [string]$Name, [string]$Value) {
@@ -128,11 +135,29 @@ function Set-PdcRegistryValue([string]$Path, [string]$Name, [string]$Value) {
     }
 }
 
+function Get-PdcRegistryValue([string]$Path, [string]$Name) {
+    if ($null -ne $script:PdcSandbox) {
+        $values = Get-PdcSandboxRegistry
+        $key = "$Path::$Name"
+        if ($values.Contains($key)) { return [string]$values[$key] }
+        return $null
+    }
+    $item = Get-Item -Path (Convert-PdcRegistryPath $Path) -ErrorAction SilentlyContinue
+    if ($null -eq $item) { return $null }
+    if ($Name -eq '(Default)') { return [string]$item.GetValue('') }
+    return [string]$item.GetValue($Name)
+}
+
 function Remove-PdcRegistryValue([string]$Path, [string]$Name) {
     if ($null -ne $script:PdcSandbox) {
         $values = Get-PdcSandboxRegistry
         $values.Remove("$Path::$Name")
         Save-PdcSandboxRegistry $values
+        return
+    }
+    if ($Name -eq '(Default)') {
+        $item = Get-Item -Path (Convert-PdcRegistryPath $Path) -ErrorAction SilentlyContinue
+        if ($null -ne $item) { $item.DeleteValue('', $false) }
         return
     }
     Remove-ItemProperty -Path (Convert-PdcRegistryPath $Path) -Name $Name -Force -ErrorAction SilentlyContinue
@@ -153,6 +178,31 @@ function Remove-PdcRegistryKey([string]$Path) {
     Remove-Item -Path (Convert-PdcRegistryPath $Path) -Recurse -Force -ErrorAction SilentlyContinue
 }
 
+function Get-PdcFileExtensions {
+    @(
+        '.txt', '.md', '.markdown', '.mdx', '.rst', '.log', '.lock',
+        '.rs', '.toml', '.json', '.jsonc', '.json5', '.yaml', '.yml',
+        '.py', '.pyi', '.pyw', '.js', '.mjs', '.jsx', '.ts', '.tsx',
+        '.c', '.h', '.cc', '.cpp', '.cxx', '.hpp', '.cs', '.go', '.java',
+        '.kt', '.kts', '.scala', '.swift', '.rb', '.php', '.lua', '.dart', '.zig',
+        '.html', '.htm', '.css', '.scss', '.vue', '.xml', '.sql',
+        '.ini', '.cfg', '.conf', '.csv', '.tsv', '.diff', '.patch',
+        '.sh', '.bash', '.zsh', '.ps1', '.bat', '.cmd',
+        '.proto', '.graphql', '.gql', '.tex'
+    )
+}
+
+function Publish-PdcAssociationChange {
+    if ($null -ne $script:PdcSandbox) { return }
+    if (-not ('ProjectDocs.ShellNative' -as [type])) {
+        Add-Type -Namespace ProjectDocs -Name ShellNative -MemberDefinition @'
+[DllImport("shell32.dll")]
+public static extern void SHChangeNotify(uint eventId, uint flags, System.IntPtr item1, System.IntPtr item2);
+'@
+    }
+    [ProjectDocs.ShellNative]::SHChangeNotify(0x08000000, 0, [IntPtr]::Zero, [IntPtr]::Zero)
+}
+
 function Register-PdcShell([string]$Editor, $State) {
     $label = '使用 ProjectDocs 查看'
     foreach ($kind in 'Directory\shell\ProjectDocs', 'Directory\Background\shell\ProjectDocs') {
@@ -161,17 +211,40 @@ function Register-PdcShell([string]$Editor, $State) {
         Set-PdcRegistryValue "Software\Classes\$kind\command" '(Default)' "`"$Editor`" `"%V`""
     }
     Set-PdcRegistryValue 'Software\Classes\ProjectDocs.Document' '(Default)' 'ProjectDocs 文本与代码'
+    Set-PdcRegistryValue 'Software\Classes\ProjectDocs.Document\DefaultIcon' '(Default)' "$Editor,0"
     Set-PdcRegistryValue 'Software\Classes\ProjectDocs.Document\shell\open\command' '(Default)' "`"$Editor`" `"%1`""
+
+    $capabilities = 'Software\Classes\ProjectDocs.Document\Capabilities'
+    Set-PdcRegistryValue $capabilities 'ApplicationName' 'ProjectDocs'
+    Set-PdcRegistryValue $capabilities 'ApplicationDescription' '快速查看文本、代码与 Markdown 文档'
+    Set-PdcRegistryValue 'Software\RegisteredApplications' 'ProjectDocs' $capabilities
+
     $created = @($State.progid_values)
-    foreach ($extension in '.txt', '.md', '.markdown', '.rs', '.toml', '.json', '.py', '.js', '.ts', '.c', '.h', '.cpp', '.cs', '.go', '.java', '.yaml', '.yml') {
-        $path = "Software\Classes\$extension\OpenWithProgids"
+    $associations = @($State.association_values)
+    foreach ($extension in Get-PdcFileExtensions) {
+        $openWithPath = "Software\Classes\$extension\OpenWithProgids"
         $name = 'ProjectDocs.Document'
-        if (-not (Test-PdcRegistryValue $path $name)) {
-            Set-PdcRegistryValue $path $name ''
-            if ($created -notcontains "$path::$name") { $created += "$path::$name" }
+        if (-not (Test-PdcRegistryValue $openWithPath $name)) {
+            Set-PdcRegistryValue $openWithPath $name ''
+            if ($created -notcontains "$openWithPath::$name") { $created += "$openWithPath::$name" }
         }
+
+        $extensionPath = "Software\Classes\$extension"
+        Set-PdcRegistryValue "$capabilities\FileAssociations" $extension $name
+        if (-not @($associations | Where-Object { $_.path -ieq $extensionPath }).Count) {
+            $existed = Test-PdcRegistryValue $extensionPath '(Default)'
+            $previous = Get-PdcRegistryValue $extensionPath '(Default)'
+            $associations += [ordered]@{
+                path = $extensionPath
+                existed = [bool]$existed
+                previous_value = $previous
+            }
+        }
+        Set-PdcRegistryValue $extensionPath '(Default)' $name
     }
     $State.progid_values = $created
+    $State.association_values = $associations
+    Publish-PdcAssociationChange
     $State
 }
 
@@ -179,10 +252,23 @@ function Unregister-PdcShell($State) {
     Remove-PdcRegistryKey 'Software\Classes\Directory\shell\ProjectDocs'
     Remove-PdcRegistryKey 'Software\Classes\Directory\Background\shell\ProjectDocs'
     Remove-PdcRegistryKey 'Software\Classes\ProjectDocs.Document'
+    Remove-PdcRegistryValue 'Software\RegisteredApplications' 'ProjectDocs'
     foreach ($entry in @($State.progid_values)) {
         $split = $entry.LastIndexOf('::')
         if ($split -gt 0) {
             Remove-PdcRegistryValue $entry.Substring(0, $split) $entry.Substring($split + 2)
         }
     }
+    foreach ($association in @($State.association_values)) {
+        if ($null -eq $association) { continue }
+        $path = [string]$association.path
+        $current = Get-PdcRegistryValue $path '(Default)'
+        if ($current -ine 'ProjectDocs.Document') { continue }
+        if ([bool]$association.existed) {
+            Set-PdcRegistryValue $path '(Default)' ([string]$association.previous_value)
+        } else {
+            Remove-PdcRegistryValue $path '(Default)'
+        }
+    }
+    Publish-PdcAssociationChange
 }

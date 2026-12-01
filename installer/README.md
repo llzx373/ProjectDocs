@@ -41,7 +41,7 @@ pwsh -NoProfile -File installer\build-installer.ps1 -SkipBuild
 
 - 当前用户 `PATH` 中的安装目录；新终端可直接运行 `editor .`；重复安装不会重复添加；
 - 文件夹与目录背景的「使用 ProjectDocs 查看」右键入口，命令通过 `%V` 传递目录；
-- 常见文本/代码扩展名的 `OpenWithProgids` 选项，不更改已有默认关联；
+- 常见文本/代码扩展名的 ProjectDocs 默认关联与 `OpenWithProgids` 选项，双击即可打开；
 - 桌面 `ProjectDocs` 快捷方式；
 - 开始菜单 `ProjectDocs` 快捷方式；
 - Windows“已安装的应用”中的 ProjectDocs 卸载入口。
@@ -55,7 +55,9 @@ powershell -NoProfile -ExecutionPolicy Bypass `
   -File "$env:LOCALAPPDATA\Programs\ProjectDocs\uninstall.ps1"
 ```
 
-卸载只删除本安装器添加的 PATH/注册值、程序文件、快捷方式和卸载注册项，不删除其它值、用户文档、设置和日志。安装目录中若存在额外用户文件，会保留目录而不是递归删除。
+卸载只删除本安装器添加的 PATH/注册值、程序文件、快捷方式和卸载注册项，并恢复安装前的默认关联；用户后来自行改掉的关联不会被卸载器覆盖。其它值、用户文档、设置和日志均保留。安装目录中若存在额外用户文件，会保留目录而不是递归删除。
+
+Windows 8 及以上版本可能已有受系统保护的 `UserChoice` 默认应用记录，安装器不会伪造或破坏该记录。若双击仍由旧应用打开，请在 Windows“默认应用”设置中选择 ProjectDocs；安装器已注册各扩展名的打开能力。
 
 签名与 MOTW 边界不变：当前发行包没有 Authenticode 签名；首次运行网上下载文件的 Windows 安全提示与安装器无关，详见用户手册。
 

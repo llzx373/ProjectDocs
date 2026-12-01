@@ -145,11 +145,14 @@ impl DirtyRegion {
         }
     }
 
-    /// 菜单栏 + 正文（弹出层打开/关闭/换菜单/高亮移动：弹出层盖在正文上，
-    /// 旧位置必须被正文重画盖回去）。
+    /// 菜单栏 + 工具栏 + 正文（弹出层打开/关闭/换菜单/高亮移动）。
+    ///
+    /// 弹出层从菜单栏下缘起画，会先跨过工具栏再进入正文。三块都必须失效：
+    /// 打开时让弹出层能画过工具栏，关闭/移动时把旧弹出层覆盖的像素全部恢复。
     pub const fn menu_and_body() -> Self {
         Self {
             chrome_menu: true,
+            chrome_toolbar: true,
             body: true,
             ..Self::none()
         }
@@ -494,12 +497,16 @@ mod tests {
     }
 
     #[test]
-    fn a_popup_marks_menu_and_body() {
-        // 弹出层盖在正文上：只重画菜单栏会把旧弹出层留在屏幕上。
+    fn a_popup_marks_menu_toolbar_and_body() {
+        // 弹出层从菜单栏下缘起画，会盖住工具栏与正文。少失效工具栏时，
+        // 系统裁剪区会把弹出层最上面的项目切掉，看起来就像工具栏压住菜单。
         let d = DirtyRegion::menu_and_body();
-        assert!(d.chrome_menu && d.body);
-        let (_, n) = d.rects(&rects(), 1024, 640, 34);
-        assert_eq!(n, 2, "菜单栏 + 正文两条矩形");
+        assert!(d.chrome_menu && d.chrome_toolbar && d.body);
+        let (rs, n) = d.rects(&rects(), 1024, 640, 34);
+        assert_eq!(n, 3, "菜单栏 + 工具栏 + 正文三条矩形");
+        assert_eq!(rs[0], rects().menu);
+        assert_eq!(rs[1], rects().toolbar);
+        assert_eq!(rs[2], rects().body);
     }
 
     #[test]
