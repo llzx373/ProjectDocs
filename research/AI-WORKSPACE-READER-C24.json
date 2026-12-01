@@ -1,0 +1,118 @@
+{
+  "schema": 1,
+  "phase": "C24",
+  "base_commit": "15b2c5e",
+  "date": "2026-12-02",
+  "conditions": "Windows x64 real Win32 processes and windows; isolated installation, LOCALAPPDATA, PATH and registry sandbox; no real user system configuration was modified.",
+  "acceptance": {
+    "default_cargo_test_workspace": true,
+    "release_build": true,
+    "run_ps1_verify": true,
+    "tests_passed": 2206,
+    "tests_failed": 0,
+    "benchmark_assertions": 10,
+    "verify_t3_us": 78805,
+    "verify_t3_limit_us": 120000,
+    "all_plan_1_1_workflows_exercised": true,
+    "passed": true
+  },
+  "workflows": {
+    "install_upgrade_uninstall": {
+      "installer_test": true,
+      "editor_dot_from_new_process": true,
+      "repeat_upgrade": true,
+      "selective_uninstall": true,
+      "user_data_preserved": true,
+      "real_path_or_registry_modified": false
+    },
+    "workspace": {
+      "editor_directory": true,
+      "window": true,
+      "welcome_page": true
+    },
+    "quickopen": {
+      "ok": true,
+      "text_chain_hits": 1,
+      "symbol_chain_hits": 1,
+      "file_line_hit": "README.md"
+    },
+    "project_search": {
+      "ok": true,
+      "needle": "workspace_search_marker",
+      "first_file": "src/lib.rs",
+      "hits": 1,
+      "truncated": false
+    },
+    "code_location_and_brackets": {
+      "requested": "src/main.rs:2:17",
+      "located_line": 2,
+      "located_column": 17,
+      "real_caret_and_brackets_visible": true
+    },
+    "markdown": {
+      "outline_headings": 2,
+      "outline_truncated": false,
+      "mouse_menu_opened_outline": true,
+      "keyboard_collapsed_root": true,
+      "keyboard_expanded_root": true,
+      "keyboard_navigation_line": 9,
+      "local_link_opened": "src/main.rs",
+      "anchor_target_zero_based_line": 8,
+      "local_png_decoded": "64x64",
+      "remote_resources_accessed": false
+    },
+    "external_update": {
+      "equal_length_probe": true,
+      "real_window_before": "before",
+      "real_window_after": "after"
+    },
+    "session": {
+      "saved_and_reopened": true,
+      "restored_line": 2,
+      "restored_column": 17,
+      "caret_and_brackets_synchronized": true
+    },
+    "diagnostics": {
+      "quit_after_first_message_json_documents": 1,
+      "normal_open_close_json_documents": 1,
+      "strict_json_parse": true
+    }
+  },
+  "regressions_fixed": [
+    "Preview focus selects the first asynchronously discovered link so the first Enter works.",
+    "Session restoration runs refollow so caret, selection and bracket pixels match logical state.",
+    "Initial menu mouse release no longer closes a popup; the second complete click closes without reopening.",
+    "TSF command and navigation filtering handles direct virtual keys and scan-code-backed VK_PROCESSKEY without taking text composition.",
+    "JSON/startuptime diagnostics are emitted once rather than both before the loop and at exit."
+  ],
+  "performance": {
+    "c21_1g_samples": 21,
+    "c21_t1_min_p50_p90_us": [47265, 55827, 63681],
+    "c21_t2_min_p50_p90_us": [66898, 77676, 85811],
+    "c22_t3_samples": 18,
+    "c22_max_t3_us": 117364,
+    "c22_max_keystroke_8m_1g_us": [161, 221],
+    "c23_cold_1g_index_us": 297297,
+    "c23_index_limit_us": 400000,
+    "c24_verify_t3_us": 78805
+  },
+  "package": {
+    "version": "0.1.0",
+    "directory": "dist/ProjectDocs-0.1.0-win64-Setup",
+    "zip": "dist/ProjectDocs-0.1.0-win64-Setup.zip",
+    "zip_sha256": "24129471E36257DC929CDDDFE771D696D9ED6C51F417FC0F1F919958854CD869",
+    "editor_sha256": "0C0DAFA2C2590A0FD00E90C71F75F957B738C2A103D01104F0B289AF45362331",
+    "packed_editor_matches_release": true,
+    "entries": [
+      "editor.exe",
+      "install.cmd",
+      "install.ps1",
+      "system.ps1",
+      "uninstall.ps1",
+      "version.txt"
+    ],
+    "authenticode_signature": "NotSigned",
+    "signing_performed": false
+  },
+  "ime_boundary": "The installed third-party TSF input method intercepted synthetic SendInput accelerator injection before the application filter. Real outline keyboard fold/expand/navigation acceptance therefore used the documented PDC_IME=imm fallback. Direct-window mouse messages verified the menu path; TSF routing has focused regression tests. This is recorded as an automation/input-method boundary, not as proof that every third-party IME was physically keyboard-tested."
+}

@@ -4765,6 +4765,14 @@ fn preview_capacity(hwnd: HWND, scale: f32, header_h: i32) -> usize {
 ///
 /// 面板可用宽除以 `view::scaled_preview_char_w(scale)`（**同一个函数**，绘制时
 /// 累加的字宽也用它）—— 于是「折行的断点」与「画出来的位置」不可能差半个字。
+fn preview_link_selection(current: Option<usize>, has_focus: bool, link_count: usize) -> Option<usize> {
+    if link_count == 0 {
+        return None;
+    }
+    let selected = if current.is_none() && has_focus { Some(0) } else { current };
+    selected.map(|selected| selected.min(link_count - 1))
+}
+
 fn refresh_preview(run: &mut WindowRun) {
     let Some(state) = run.preview.as_ref() else {
         // 没有预览：把镜像清掉（**不重绘** —— 调用方负责）。
@@ -4990,11 +4998,12 @@ fn refresh_preview(run: &mut WindowRun) {
     } else {
         None
     };
+    let preview_has_focus = run.navigation_focus == NavigationFocus::Preview;
     let selected_link = run.preview.as_mut().and_then(|state| {
-        state
-            .selected_link
-            .map(|selected| selected.min(links.len().saturating_sub(1)))
-            .filter(|_| !links.is_empty())
+        // 打开预览的当刻链接尚未产生；首次刷新时若用户已在预览里，补选第一个。
+        let selected = preview_link_selection(state.selected_link, preview_has_focus, links.len());
+        state.selected_link = selected;
+        selected
     });
     if let Some(state) = run.preview.as_mut() {
         state.selected_link = selected_link;
@@ -5138,6 +5147,9 @@ fn outline_fold_at(hwnd: HWND, run: &mut WindowRun, row: usize, collapse: Option
         }
     };
     sync_folds(run);
+    if outline_debug() {
+        eprintln!("outline_fold: unit={unit} collapsed={now_folded}");
+    }
     // 折起来之后顶行可能落进那个块里 —— 夹回折叠头。
     if now_folded {
         let clamped = run.outline.as_ref().and_then(|s| {
@@ -5684,6 +5696,12 @@ pub fn poll_images(hwnd: HWND, run: &mut WindowRun) -> bool {
         state.image_tasks.remove(&message.path);
         match message.result {
             Ok(image) => {
+                if preview_debug() {
+                    eprintln!(
+                        "image: {} decoded={}x{}",
+                        message.path.display(), image.width, image.height
+                    );
+                }
                 let bytes = image.memory_bytes();
                 state.image_bytes = state.image_bytes.saturating_add(bytes);
                 state.images.insert(
@@ -5708,6 +5726,9 @@ pub fn poll_images(hwnd: HWND, run: &mut WindowRun) -> bool {
                 }
             }
             Err(error) => {
+                if preview_debug() {
+                    eprintln!("image: {} failed={}", message.path.display(), error);
+                }
                 state.images.insert(
                     message.path,
                     crate::image_preview::ImageState::Failed(error),
@@ -13222,10 +13243,35 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
 
 
 
+pub(crate) fn editor_navigation_vk(vk: u16) -> bool {
+    matches!(vk, 0x08 | 0x09 | 0x0D | 0x1B | 0x21..=0x28 | 0x2E | 0x70..=0x87)
+}
+
+/// 输入法发来的 PROCESSKEY 若是明确快捷键，用扫描码还原虚拟键；文本输入不还原。
+pub(crate) fn ime_shortcut_vk(vk: u16, scan: u16, ctrl: bool, alt: bool) -> Option<u16> {
+    if vk != 0xE5 || scan == 0 {
+        return None;
+    }
+    // MAPVK_VSC_TO_VK = 1：只把键盘扫描码映射回虚拟键，不读字符状态。
+    let mapped = unsafe {
+        windows::Win32::UI::Input::KeyboardAndMouse::MapVirtualKeyW(
+            u32::from(scan),
+            windows::Win32::UI::Input::KeyboardAndMouse::MAP_VIRTUAL_KEY_TYPE(1),
+        )
+    } as u16;
+    (mapped != 0 && mapped != 0xE5 && (ctrl || alt || editor_navigation_vk(mapped)))
+        .then_some(mapped)
+}
+
 /// `WM_KEYDOWN` 的处理：查表 → 投邮箱。**不做任何读文件的事**。
-fn handle_key(hwnd: HWND, wparam: WPARAM, _lparam: LPARAM) {
+fn handle_key(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
     use windows::Win32::UI::Input::KeyboardAndMouse as K;
     let vk = (wparam.0 & 0xFFFF) as u16;
+    let pressed = |vk: i32| -> bool {
+        (unsafe { K::GetKeyState(vk) } as u16 & 0x8000) != 0
+    };
+    let ctrl = pressed(0x11);
+    let alt = pressed(0x12);
     // **`VK_PROCESSKEY`(0xE5)**：这个键被输入法吃掉了（它自己会去处理）。
     //
     // # 为什么要数它
@@ -13235,21 +13281,27 @@ fn handle_key(hwnd: HWND, wparam: WPARAM, _lparam: LPARAM) {
     // 「键盘坏了」。计数在这里做，提示由消息间隙里的 `poll_ime_warning` 统一给
     // （状态栏只能在主线程改）。
     if vk == 0xE5 {
-        crate::ime::note_swallowed_key();
+        let scan = ((lparam.0 >> 16) & 0xFF) as u16;
+        let composing = with_cell(|c| {
+            c.state.as_ref().is_some_and(|state| state.composing.is_some())
+        });
+        let shortcut = if ctrl || alt || !composing {
+            ime_shortcut_vk(vk, scan, ctrl, alt)
+        } else {
+            None
+        };
+        if let Some(shortcut) = shortcut {
+            handle_key(hwnd, WPARAM(shortcut as usize), lparam);
+        } else {
+            crate::ime::note_swallowed_key();
+        }
         return;
     }
     // `GetKeyState(VK_CONTROL)` 的**最高位**才是「当前按下」；低位的「toggle」位
     // 对 Ctrl 没有意义（那是 CapsLock 之类）。用 `GetKeyState` 而不是 `GetAsyncKeyState`：
     // 前者对「正在处理这条按键消息」的上下文给出的答案与我们在处理的那次按键一致。
     // SAFETY: GetKeyState 无前置条件，任何线程可调。
-    let pressed = |vk: i32| -> bool {
-        (unsafe { K::GetKeyState(vk) } as u16 & 0x8000) != 0
-    };
-    let ctrl = pressed(0x11);
     let shift = pressed(0x10);
-    // **批次 4.2**：`Alt` 只有 `Shift+Alt+1/0` 用（折到一级 / 全展），但要在这里读 ——
-    // `key_ops` 是纯函数（可单测），而 `GetKeyState` 不是。
-    let alt = pressed(0x12);
     let prompt_open = with_cell(|c| c.state.as_ref().is_some_and(|s| s.prompt.is_some()));
     // **P6**：关窗对话框开着时，`Ctrl` / `Shift` 不参与解释（面板只认 S / N / Esc）——
     // 否则 `Ctrl+N` 在面板上会是「不保存退出」，而用户的意图可能是「新建」。
@@ -13706,6 +13758,9 @@ fn allow_edit(hwnd: HWND, run: &mut WindowRun) {
 }
 
 fn dispatch_command(hwnd: HWND, run: &mut WindowRun, command: crate::commands::Command) {
+    if std::env::var_os("PDC_DEBUG_MENU").is_some() {
+        eprintln!("menu_dispatch: {command:?}");
+    }
     // 菜单执行完就结束（菜单不是常驻模式，见 PLAN §4.6）。
     close_menu(hwnd);
     for op in command.ops() {
@@ -14640,10 +14695,19 @@ fn menu_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, drag: bool, relea
         return false;
     }
     let bar_hit = crate::menu::hit_bar(&bar_layout, x, y);
+    let popup_hit = crate::menu::hit_popup(&popup_layout, x, y);
+    if std::env::var_os("PDC_DEBUG_MENU").is_some() {
+        let view = bar_layout.items.get(4).map(|item| item.rect);
+        let second = popup_layout.rows.get(1).map(|row| row.rect);
+        eprintln!(
+            "menu_click: x={x} y={y} release={release} focus={:?} bar_hit={bar_hit:?} view={view:?} second={second:?} popup_hit={popup_hit:?}",
+            state.focus
+        );
+    }
     match state.focus {
         crate::menu::Focus::Document => {
             if let Some(menu) = bar_hit {
-                if !drag {
+                if !drag && !release {
                     open_menu_popup(hwnd, run, menu);
                 }
                 return true;
@@ -14652,7 +14716,7 @@ fn menu_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, drag: bool, relea
         }
         crate::menu::Focus::MenuBar => {
             if let Some(menu) = bar_hit {
-                if !drag {
+                if !drag && !release {
                     open_menu_popup(hwnd, run, menu);
                 }
             } else if !drag {
@@ -14664,14 +14728,17 @@ fn menu_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, drag: bool, relea
             if let Some(other) = bar_hit {
                 if !drag {
                     if other == menu {
-                        close_menu(hwnd);
+                        // 打开弹层后的同一次松开不是第二次点击，不能把刚开的菜单关掉。
+                        if !release {
+                            close_menu(hwnd);
+                        }
                     } else {
                         open_menu_popup(hwnd, run, other);
                     }
                 }
                 return true;
             }
-            match crate::menu::hit_popup(&popup_layout, x, y) {
+            match popup_hit {
                 crate::menu::PopupHit::Item(row) => {
                     // **E15**：按下只记「按在哪」，抬起仍在同一行才执行。
                     let pressed = with_cell(|c| c.state.as_ref().and_then(|s| s.menu.pressed));
@@ -14705,6 +14772,13 @@ fn menu_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, drag: bool, relea
                     };
                     if !drag {
                         if let Some(r) = rows.get(row) {
+                            if std::env::var_os("PDC_DEBUG_MENU").is_some() {
+                                eprintln!(
+                                    "menu_item: row={row} enabled={} command={:?} pressed={pressed:?}",
+                                    r.is_enabled_item(),
+                                    r.command
+                                );
+                            }
                             if r.is_enabled_item() {
                                 let command = r.command;
                                 let tab = r.tab;
@@ -17592,6 +17666,8 @@ pub fn restore_last_session_traced(
     if session.preview_open && run.preview.is_none() && active_is_markdown(run) {
         open_preview(hwnd, run);
     }
+    // 逻辑光标/选区已恢复，还需要同步真实像素与括号；不能保留启动时的 caret_px。
+    refollow(hwnd, run, 0);
     if skipped > 0 {
         set_save_status(Some(format!("会话恢复：跳过 {skipped} 个不存在或不属于当前工作区的文件")));
         invalidate(hwnd, DirtyRegion::status_only());
@@ -21547,6 +21623,42 @@ mod tests {
     }
 
     #[test]
+    fn opening_a_menu_survives_its_initial_mouse_release() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_name(
+            "shell/app",
+            "menu-initial-release",
+            b"x\n",
+        );
+        let mut run = run_with_one_document(&file);
+        run.chrome = crate::chrome_mode::ChromeMode::Modern;
+        with_cell(|c| {
+            let state = c.state.as_mut().unwrap();
+            state.chrome_mode = crate::chrome_mode::ChromeMode::Modern;
+            state.menu_bar_last_layout = crate::menu::BarLayout {
+                items: vec![crate::menu::BarItem {
+                    rect: crate::chrome::Rect {
+                        left: 100,
+                        top: 100,
+                        right: 200,
+                        bottom: 140,
+                    },
+                    menu: 0,
+                }],
+            };
+        });
+        menu_click(run.hwnd, &mut run, 110, 110, false, false);
+        assert_eq!(with_cell(|c| c.state.as_ref().unwrap().menu.focus), crate::menu::Focus::Popup(0));
+        menu_click(run.hwnd, &mut run, 110, 110, false, true);
+        assert_eq!(with_cell(|c| c.state.as_ref().unwrap().menu.focus), crate::menu::Focus::Popup(0));
+        menu_click(run.hwnd, &mut run, 110, 110, false, false);
+        assert_eq!(with_cell(|c| c.state.as_ref().unwrap().menu.focus), crate::menu::Focus::Document);
+        menu_click(run.hwnd, &mut run, 110, 110, false, true);
+        assert_eq!(with_cell(|c| c.state.as_ref().unwrap().menu.focus), crate::menu::Focus::Document);
+        drop(gate);
+    }
+
+    #[test]
     fn refresh_tree_from_disk_sees_new_files() {
         // **E18**：重新读根目录后，新文件出现在树里。
         let gate = with_cell_test();
@@ -23179,6 +23291,19 @@ mod tests {
     }
 
     #[test]
+    fn ime_process_keys_restore_shortcuts_and_navigation() {
+        assert_eq!(ime_shortcut_vk(0xE5, 0x2F, true, false), Some(0x56));
+        assert_eq!(ime_shortcut_vk(0xE5, 0x2F, false, true), Some(0x56));
+        assert_eq!(ime_shortcut_vk(0xE5, 0x1F, false, false), None);
+        assert_eq!(ime_shortcut_vk(0xE5, 0x1C, false, false), Some(0x0D));
+        assert_eq!(ime_shortcut_vk(0xE5, 0, true, false), None);
+        assert_eq!(ime_shortcut_vk(0x56, 0x1F, true, false), None);
+        assert!(editor_navigation_vk(0x25));
+        assert!(editor_navigation_vk(0x77));
+        assert!(!editor_navigation_vk(0x41));
+    }
+
+    #[test]
     fn same_metadata_atomic_replacement_still_reloads_active_document() {
         let gate = with_cell_test();
         let file = projectdocs_testutil::TempPath::with_ext(
@@ -24229,6 +24354,14 @@ mod tests {
                 .is_some_and(|status| !status.is_empty())));
         }
         drop(gate);
+    }
+
+    #[test]
+    fn preview_focus_selects_the_first_link_once_refresh_creates_it() {
+        assert_eq!(preview_link_selection(None, true, 2), Some(0));
+        assert_eq!(preview_link_selection(None, false, 2), None);
+        assert_eq!(preview_link_selection(Some(5), true, 2), Some(1));
+        assert_eq!(preview_link_selection(Some(0), true, 0), None);
     }
 
     #[test]
@@ -25860,6 +25993,8 @@ mod tests {
     #[test]
     fn workspace_session_restores_positions_folds_and_reports_missing_files() {
         let gate = with_cell_test();
+        let _wrap = WrapPrefGuard::new();
+        set_wrap_pref(WrapPref::Off);
         let old_restore = restore_session_enabled();
         struct RestoreGuard(bool);
         impl Drop for RestoreGuard {
@@ -25885,7 +26020,7 @@ mod tests {
         let markdown_tab = run.documents.position_of(&markdown).unwrap();
         activate_document(run.hwnd, &mut run, markdown_tab);
         run.documents.active_mut().unwrap().editing.as_mut().unwrap().editor.caret = crate::caret::Caret {
-            anchor: 2,
+            anchor: 4,
             head: 5,
             goal: None,
         };
@@ -25912,7 +26047,17 @@ mod tests {
         assert_eq!(restored.documents.active().unwrap().path(), markdown);
         assert!(restored.documents.position_of(&other_file).is_none());
         let editor = restored.documents.active().unwrap().editing.as_ref().unwrap();
-        assert_eq!((editor.editor.caret.anchor, editor.editor.caret.head), (2, 5));
+        assert_eq!((editor.editor.caret.anchor, editor.editor.caret.head), (4, 5));
+        let selection_debug = with_cell(|cell| {
+            let state = cell.state.as_ref().unwrap();
+            (
+                state.viewport.top_line,
+                state.viewport.rows.iter().map(|row| row.line_no).collect::<Vec<_>>(),
+                state.selection_rows.clone(),
+            )
+        });
+        assert!(with_cell(|cell| !cell.state.as_ref().unwrap().selection_rows.is_empty()),
+            "恢复选区后必须重算像素选区，不能保留启动时的空选区：{selection_debug:?}");
         assert!(restored.preview.is_some());
         assert!(restored.outline.as_ref().unwrap().set.is_folded(1));
         assert!(with_cell(|cell| cell

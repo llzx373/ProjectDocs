@@ -33,7 +33,7 @@
 [phase-5/RESULTS-multicursor.md](research/phase-5/RESULTS-multicursor.md)（**数字以那几份为准**）。
 下一阶段的候选见 [phase-4/PLAN.md §9](research/phase-4/PLAN.md)。
 
-> **当前产品收敛（2026-12-02）**：目标是“快速打开 AI 工作区、阅读文档和代码”，不是继续扩张编辑功能。完整需求编号、提交顺序与行为验收见 [AI-WORKSPACE-READER-PLAN.md](research/AI-WORKSPACE-READER-PLAN.md)。目录入口与稳定工作区根已由 C03/C04 交付；真实行列定位已由 C05 交付；项目搜索与过滤已由 C07/C08 交付；树/大纲/命令面板键盘导航已由 C09 交付；真实折叠正文与本地链接/锚点已由 C10/C11 交付；有界本地 PNG/JPEG 图片已由 C12 交付；全标签外部更新、文件树事件刷新和外部截断读取安全已由 C13–C15 交付；默认阅读模式与设置读回已由 C16 交付；按工作区恢复完整阅读会话已由 C17 交付；per-user 安装/卸载与终端/文件夹入口已由 C18 交付；有界括号配对已由 C19 交付；C20 已用[细分追踪与固定条件基线](research/AI-WORKSPACE-READER-C20.json)定位到重复冷行首定位；C21 已将 TSF、拖放登记移出首帧并合并 modern 窗口调用，[最终 T1/T2 p50 为 55.8/77.7 ms](research/AI-WORKSPACE-READER-C21.json)。C22 已修复重复行解析与启动期索引竞争，[三轮 T3 矩阵最大 117.4 ms](research/AI-WORKSPACE-READER-C22.json)；C23 已实测 [1 GiB 冷索引 297.3 ms](research/AI-WORKSPACE-READER-C23.json)，完整 `run.ps1 -Verify` 通过；最终端到端发行验收由 C24 完成。
+> **当前产品收敛（2026-12-02）**：目标是“快速打开 AI 工作区、阅读文档和代码”，不是继续扩张编辑功能。完整需求编号、提交顺序与行为验收见 [AI-WORKSPACE-READER-PLAN.md](research/AI-WORKSPACE-READER-PLAN.md)。目录入口与稳定工作区根已由 C03/C04 交付；真实行列定位已由 C05 交付；项目搜索与过滤已由 C07/C08 交付；树/大纲/命令面板键盘导航已由 C09 交付；真实折叠正文与本地链接/锚点已由 C10/C11 交付；有界本地 PNG/JPEG 图片已由 C12 交付；全标签外部更新、文件树事件刷新和外部截断读取安全已由 C13–C15 交付；默认阅读模式与设置读回已由 C16 交付；按工作区恢复完整阅读会话已由 C17 交付；per-user 安装/卸载与终端/文件夹入口已由 C18 交付；有界括号配对已由 C19 交付；C20 已用[细分追踪与固定条件基线](research/AI-WORKSPACE-READER-C20.json)定位到重复冷行首定位；C21 已将 TSF、拖放登记移出首帧并合并 modern 窗口调用，[最终 T1/T2 p50 为 55.8/77.7 ms](research/AI-WORKSPACE-READER-C21.json)。C22 已修复重复行解析与启动期索引竞争，[三轮 T3 矩阵最大 117.4 ms](research/AI-WORKSPACE-READER-C22.json)；C23 已实测 [1 GiB 冷索引 297.3 ms](research/AI-WORKSPACE-READER-C23.json)，完整 `run.ps1 -Verify` 通过；[C24 已完成端到端发行验收](research/AI-WORKSPACE-READER-C24.json)，覆盖安装/升级/卸载、真实工作区导航、Markdown 阅读、外部更新和会话恢复。
 
 ### 现在能干什么
 
@@ -164,7 +164,6 @@
   `keymap.custom`（设置文件里写）与 `keymap.preset` 已接线；自动缩进、minimap 仍未
   实现（页面上如实标「未接线」）；页面内编辑键位、JSON 导入导出等缺口见
   SETTINGS-PLAN §9；
-- **括号配对**：当前不高亮匹配括号；由 RD-09 / C19 交付视口内有界配对；
 - **HTML / XML 标签名着色**：`<div>` 的 `div` 是默认色，只着色属性字符串与注释；
 - **2 个变体回落纯文本**（**Assembly**（助记符不是关键字，见「语法高亮」行的说明）/ **PlainText**）；
 - **正则的进阶语法**：反向引用 / 环视 / Unicode 属性类 / 非 ASCII 字符类，以及可匹配
@@ -615,7 +614,7 @@ R3 的实测（保留作对照）：8 MiB 首屏布局 128 µs、1 GiB 150 µs �
 | [research/phase-6/RESULTS-interaction.md](research/phase-6/RESULTS-interaction.md) | **交互缺陷修复实测** — 拖选闪烁 / 选区偏移两条真 bug 的造红数字（字宽 11 vs 8、行号槽 88 vs 100）、滚轮两种探针的正常取证、以及修复过程中自己引入又修掉的自我死锁 |
 | [research/SETTINGS-PLAN.md](research/SETTINGS-PLAN.md) | **设置页面规划** — 可发现 / 可解释 / 可撤销 / 可持久化、9 个分类、原子写与测试计划。P1–P6 已交付；当前剩余读写一致性问题由 C16 收口 |
 | [research/NTFS-SAVE-FEATURES.md](research/NTFS-SAVE-FEATURES.md) | **现代文件系统能不能救「保存」** — 实测否掉 `FSCTL_INSERT_FILE_REGION`（不存在）与块克隆（NTFS 未实现，两条独立证据）；量出 `NO_BUFFERING` 写侧 **1.22 → 0.68 s**、VDL 空洞陷阱 **0.44 → 0.002 s**、落尾部的原位写 **0.7 ms**；结论是真正的杠杆在「按编辑形状分档」（新增 `TailInPlace`）。含复跑脚本 |
-| [AI-WORKSPACE-READER-PLAN.md](research/AI-WORKSPACE-READER-PLAN.md) | **当前执行基线** —— RD-01～RD-11、C01–C24 的逐提交范围与真实行为验收；先补工作区阅读功能，最后处理性能 |
+| [AI-WORKSPACE-READER-PLAN.md](research/AI-WORKSPACE-READER-PLAN.md) | **已完成执行计划** —— RD-01～RD-11、C01–C24 的逐提交范围与真实行为验收；功能完成后集中处理性能 |
 | [SPEC.md](SPEC.md) | **需求与设计说明书** — 需求、架构、数据模型、性能设计、实施计划（§11 / §13 已按阶段二–五实测修订，修订处标了「修订」） |
 | [CHANGELOG.md](CHANGELOG.md) | **变更记录** — R0–R9 / P0–P9 与阶段四、阶段五各批的完整变更，含「现在能干什么 / 不能干什么」一览 |
 | [GUI-DEV-MODE.md](research/gui-mode/GUI-DEV-MODE.md) | **GUI 开发模式调查报告** — 选型结论、本机启动实测、待验项、开工建议 |

@@ -3593,6 +3593,9 @@ fn run_with_title(
             // 而 `--json` 一定是 stdout（脚本消费），`--startuptime` 的 `marks` 一并带上。
             //
             // 注意顺序：**在 T3 打点之后**。原因见上面第 ② 条。
+            if parsed.quit_after_first_message {
+                trace.mark("quit_after_first_message");
+            }
             if parsed.json {
                 report::emit_before_loop(&metrics, parsed.startuptime, &marks_json(trace));
             } else if parsed.startuptime {
@@ -3602,10 +3605,11 @@ fn run_with_title(
 
             // 基准用：可输入即退。**在进循环之前就退**意味着连一条消息都不处理 ——
             // 这正是「到可输入为止」的严格含义：之后的每一毫秒都属于「处理消息」，
-            // 不属于「能不能输入」。
+            // 不属于「能不能输入」。诊断已在上面输出过，不能再发第二份。
             if parsed.quit_after_first_message {
-                trace.mark("quit_after_first_message");
-                emit(&metrics, parsed, trace, &run);
+                if emit_at_exit(parsed.json, parsed.startuptime) {
+                    emit(&metrics, parsed, trace, &run);
+                }
                 return ExitCode::from(metrics.exit_code());
             }
 
@@ -3729,7 +3733,9 @@ fn run_with_title(
             metrics.located_line = metrics
                 .located_line
                 .or_else(|| Some(app::viewport_top_line(&run).saturating_add(1)));
-            emit(&metrics, parsed, trace, &run);
+            if emit_at_exit(parsed.json, parsed.startuptime) {
+                emit(&metrics, parsed, trace, &run);
+            }
 
             // 打开失败时窗口仍然显示（把原因写在正文区），但**退出码必须如实反映失败** ——
             // 否则脚本里 `editor 不存在的文件 && echo ok` 会骗人（SPEC §9.2 的退出码契约）。
@@ -3877,6 +3883,10 @@ fn chrome_probe(parsed: &args::ParsedArgs) -> ExitCode {
         );
         ExitCode::FAILURE
     }
+}
+
+fn emit_at_exit(json: bool, startuptime: bool) -> bool {
+    !json && !startuptime
 }
 
 /// 最终输出一次诊断（短路径与退出前共用）。
@@ -4550,6 +4560,14 @@ mod tests {
         assert_eq!(TRACE_INPUT_READY, "input_ready");
         // 这条标记必须进 JSON 的 marks 对象，否则外部读不到。
         assert!(trace_json(&t).contains("\"input_ready\":"));
+    }
+
+    #[test]
+    fn diagnostics_are_not_emitted_again_at_exit() {
+        assert!(emit_at_exit(false, false));
+        assert!(!emit_at_exit(true, false));
+        assert!(!emit_at_exit(false, true));
+        assert!(!emit_at_exit(true, true));
     }
 
     #[test]

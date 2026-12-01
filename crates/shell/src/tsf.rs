@@ -1508,6 +1508,28 @@ mod win32 {
             0x0101 | 0x0105 => false, // WM_KEYUP / WM_SYSKEYUP
             _ => return false,
         };
+        let pressed = |vk: i32| {
+            // SAFETY: GetKeyState 只读当前消息上下文里的修饰键状态。
+            (unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(vk) } as u16
+                & 0x8000) != 0
+        };
+        let scan = ((lparam >> 16) & 0xFF) as u16;
+        let ctrl = pressed(0x11);
+        let alt = pressed(0x12);
+        let modified = ctrl || alt;
+        let vk = (wparam & 0xFFFF) as u16;
+        let is_command = modified
+            || crate::app::editor_navigation_vk(vk)
+            || crate::app::ime_shortcut_vk(vk, scan, ctrl, alt).is_some();
+        if crate::ime::log_enabled() {
+            crate::ime::log_line(
+                "tsf-route",
+                &format!("vk=0x{vk:x} scan=0x{scan:x} ctrl={ctrl} alt={alt} command={is_command}"),
+            );
+        }
+        if is_command && (modified || composition().is_none()) {
+            return false;
+        }
         let wparam = windows::Win32::Foundation::WPARAM(wparam);
         let lparam = windows::Win32::Foundation::LPARAM(lparam);
         SESSION.with(|s| {
