@@ -101,6 +101,10 @@ const MAX_STEM_CHARS: usize = 60;
 /// 回退链与理由见模块文档。**不在启动路径上**：只有「关窗要写备份」与「打开文件后
 /// 要查备份」两处调它，而后者在 `run_window` 的末尾（首帧提交之后）。
 pub fn backup_dir() -> PathBuf {
+    #[cfg(test)]
+    if let Some(dir) = crate::test_support::directory("recovery.backup") {
+        return dir;
+    }
     for key in ["LOCALAPPDATA", "APPDATA", "TEMP"] {
         if let Ok(base) = std::env::var(key) {
             if !base.is_empty() {

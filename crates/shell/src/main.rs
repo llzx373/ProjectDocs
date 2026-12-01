@@ -187,6 +187,8 @@ mod search_panel;
 // 而不是靠在窗口里点一下。见模块文档的「两者不共存」一节。
 mod tabbar;
 mod target;
+#[cfg(test)]
+mod test_support;
 // **批次 3.1（PLAN §5 / FR-3.7）**：目录遍历 —— 遵守 `.gitignore`、跳过二进制、
 // 可取消有进度。它是 2.2 的 `quickopen::Scanner` 扫描逻辑的**升级版**，
 // `quickopen` 与 `chain` 共用它；本模块自己零 IO（读目录只走 `filetree::DirReader`），

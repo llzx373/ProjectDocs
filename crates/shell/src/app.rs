@@ -21441,6 +21441,9 @@ mod tests {
         push_file(&mut run, &files[1]);
         run.documents.switch_to(0);
         make_dirty(&mut run, 0);
+        let dir = projectdocs_testutil::TempDir::new("shell/app", "close-backup");
+        let _dir_override =
+            crate::test_support::override_directory("recovery.backup", dir.path());
         let backup = crate::recovery::write(files[0].path(), b"unsaved").expect("写备份");
         assert!(crate::recovery::find_for(files[0].path()).is_some());
         close_tab_now(HWND(std::ptr::null_mut()), &mut run, 0);
@@ -21462,6 +21465,9 @@ mod tests {
             ("open-backup-b", b"bb\n"),
         ]);
         let mut run = run_with_one_document(&files[0]);
+        let dir = projectdocs_testutil::TempDir::new("shell/app", "open-backup");
+        let _dir_override =
+            crate::test_support::override_directory("recovery.backup", dir.path());
         let backup = crate::recovery::write(files[1].path(), b"unsaved").expect("写备份");
         let path = files[1].path().to_string_lossy().into_owned();
         assert!(open_into_window(
@@ -24897,35 +24903,18 @@ mod tests {
     // | ① | `open_into_window` 之后**真的**记了一次（且记在文件所在的工作区） | `opening_a_file_records_it_in_its_own_workspace` |
     // | ② | 「最近文件」的候选**不是**清单的下标（`QuickPanel::is_recent`） | `the_recent_panel_is_marked_as_recent` |
     //
-    // # 为什么这些测试**不写**真实的 `%LOCALAPPDATA%`
-    //
-    // `record_recent_file` 内部的 `recent_dir()` 会读环境变量，所以**测试不调它**：
-    // 它们一律调 [`record_recent_in`]（目录是参数）并传一个 `.pdc-tmp/` 下的
-    // 沙箱目录。于是本进程的 `%LOCALAPPDATA%\ProjectDocs\recent\` 里**不会**多出
-    // 测试垃圾 —— 这是任务书「不要在用户的真实目录里留垃圾」的落点，
-    // 与 `recovery::tests` 用 `write_in` 同一条纪律。
+    // 目录注入让走 `open_into_window` 的测试也不读写真实的 `%LOCALAPPDATA%`；
+    // 纯存储测试继续用 [`record_recent_in`] 的显式目录参数。
 
     #[test]
     fn opening_a_file_records_it_in_its_own_workspace() {
         let gate = with_cell_test();
-        // # 这条测试走**生产**那条路径（`open_into_window` → `record_recent_file`），
-        // 因此它用的是 `recent_dir()` —— 一个**进程级共享**的目录。两条纪律因此必须：
-        //
-        // ① 与所有碰 `RECENT_READS` 的测试共用 `reads_lock`（`record_recent_in`
-        //    内部会调 `recent::load`，让计数器加一，而 `main::tests` 的启动断言
-        //    要求它恰好 0）；
-        // ② **先把那个工作区的 store 清干净**。不清会发生什么（实测过）：
-        //    上一次运行留下的 `rec-second-*.bin` / `rec-third-*.bin` 仍在磁盘上，
-        //    于是 `load` 读回它们、`prune_missing` 认为它们都还在（它们确实还在）、
-        //    `merged` 把它们并进列表 —— `len()` 变成 3，而下面断言的是 1。
-        //    那是**读了别人的状态**，与 `9c4cbda` 修的那批同一条病根，
-        //    只是这里漏在「文件系统」而不是 `static` 上。
-        //
-        // 这条注释写这么长，是因为这个红**曾经被误判成语法表改动引入的回归**
-        // （在 `039c5c4` 上必现、单独跑也红）。真相是：它是环境残留，
-        // 而残留最容易被当成回归。判据是「父提交 + 同一份残留也红」——
-        // 做过这个对照才敢说它无关。
+        // 走完整的 `open_into_window` → `record_recent_file` 生产路径；目录覆盖是
+        // 线程局部的，不会与本测试进程里的其它测试共享磁盘状态。
         let _reads = crate::recent::reads_lock();
+        let store = projectdocs_testutil::TempDir::new("shell/app", "recent-open-store");
+        let _dir_override =
+            crate::test_support::override_directory("recent.store", store.path());
         // 让 `key_ops` 的「搜索条开着吗」回到基线：`rebuild_after_switch` 会写 `AppState`，
         // 而 `key_ops` 读的是 `CELL` 里的全局状态。别的测试（`open_search`）可能已经
         // 留下一个开着的搜索条 —— 那会让后续测试「搜条关着」那几条断言变红。
@@ -24940,9 +24929,6 @@ mod tests {
         // （`open_file_indexed` + `push`）。不能拿 `files[0]` 来试：它已经在
         // 容器里，`open_into_window` 会走「已经开着就切过去」那一条。
         let second = projectdocs_testutil::TempPath::with_name("shell/app", "rec-second", b"b\n");
-        // 清掉这个工作区在 store 里的历史（见上面 ②）。传**文件**路径，
-        // 让 `workspace_of` 与生产路径算出同一个键。
-        clear_recent_store_for(second.path());
         assert!(open_into_window(hwnd, &mut run, second.str(), false, false, None, true));
         // ① 这次打开**记下了**：列表里第一条是刚打开的那个。
         let recent = run.recent.as_ref().expect("打开之后要有一份最近文件");
@@ -25027,62 +25013,6 @@ mod tests {
         with_cell(|c| {
             c.state = None;
         });
-    }
-
-    /// 删掉某个工作区在**进程级共享 store** 里的记录。只给「走生产路径」的测试用。
-    ///
-    /// # 为什么需要它
-    ///
-    /// 走 `open_into_window` 的测试没法选目录（那正是「走生产路径」的全部意义）：
-    /// `record_recent_file` 自己取 `recent_dir()`，而它在开发和 CI 上是同一个
-    /// 目录。于是**上一次运行留下的条目**会被 `load` 读回来、被 `merged` 并进去 ——
-    /// 一次断言「只有 1 条」的测试就变成了「这次跑的时候磁盘上还有几条」的函数。
-    ///
-    /// 这不是「测试写得脆」，是**测了别人的状态**：与 `9c4cbda` 修的 `CELL` /
-    /// 六个 IO 计数器同一类缺陷，只是介质从 `static` 换成了文件系统。
-    ///
-    /// # 参数是**文件路径**，与生产同源
-    ///
-    /// `record_recent_file` 拿到的也是文件路径，交给 `workspace_of` 取 `parent()`。
-    /// 若这里先自己推一个目录再算键，两边的规范化一旦不同（`TempPath::path()` 与
-    /// `str()` 就未必逐字相同），键就会算错、删掉一个不存在的文件，而缺陷照旧。
-    /// 抄生产的算法，就不会算出第二个键。
-    ///
-    /// 调用方必须已经持有 `recent::reads_lock()`。
-    fn clear_recent_store_for(file: &std::path::Path) {
-        use crate::recent::{file_name, workspace_of};
-        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-        let workspace = workspace_of(Some(file), None, &cwd);
-        let dir = crate::recent::recent_dir();
-        let _ = std::fs::remove_file(dir.join(file_name(&workspace)));
-        // 上一行删的是「按这个工作区算出来的那个键」。但**残留可能躺在别的键里**：
-        // 上一次运行用的是同名但带不同 pid 的临时目录，`workspace_of` 取 parent
-        // 之后仍可能落到同一个目录 —— 也可能不。实测：只删一个键时，植入残留
-        // 后仍红（`left: 3`），因为脏数据在另一个键的文件里。
-        //
-        // 所以再扫一遍：把**含本工作区下文件**的行从每个 store 里摘掉。
-        // 只摘行、不删整个文件，也不碰不含本工作区的文件 —— 并行跑的其它测试
-        // 自己那一份因此不受影响。
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            let prefix = workspace.to_string_lossy().replace('\\', "/");
-            for e in entries.flatten() {
-                let p = e.path();
-                if !p.is_file() {
-                    continue;
-                }
-                let Ok(text) = std::fs::read_to_string(&p) else {
-                    continue;
-                };
-                let total = text.lines().count();
-                let kept: Vec<&str> = text
-                    .lines()
-                    .filter(|l| !l.replace('\\', "/").starts_with(&prefix))
-                    .collect();
-                if kept.len() != total {
-                    let _ = std::fs::write(&p, kept.join("\n"));
-                }
-            }
-        }
     }
 
     #[test]

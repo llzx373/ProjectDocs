@@ -279,7 +279,7 @@ pub fn file_name(workspace: &Path) -> String {
 }
 
 // ══════════════════════════════════════════════════════════════════════
-// 2. 目录与读写（目录是**参数**，所以测试从不碰真实 `%LOCALAPPDATA%`）
+// 2. 目录与读写（纯存储测试传目录；app 级测试用线程局部目录覆盖）
 // ══════════════════════════════════════════════════════════════════════
 
 /// 最近文件目录：`%LOCALAPPDATA%\ProjectDocs\recent\`（取不到时逐级回退）。
@@ -295,6 +295,10 @@ pub fn file_name(workspace: &Path) -> String {
 /// `the_startup_path_never_touches_the_recent_list` 断言启动路径上 [`reads`] 的
 /// 增量是 **0** —— 也就是说这个函数在启动时一次都没被调过。
 pub fn recent_dir() -> PathBuf {
+    #[cfg(test)]
+    if let Some(dir) = crate::test_support::directory("recent.store") {
+        return dir;
+    }
     for key in ["LOCALAPPDATA", "APPDATA", "TEMP"] {
         if let Ok(base) = std::env::var(key) {
             if !base.is_empty() {
