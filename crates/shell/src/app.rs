@@ -1202,6 +1202,8 @@ struct AppState {
     /// `paint` 里 `s.results.clone()` 复制的是几十行，不是几万行 ——
     /// 任务书「绘制路径不许 clone 大 Vec」的落点。
     results: Option<view::ResultsPanel>,
+    /// 项目查询输入条的绘制文字；`Some` 时它占顶部通道并获得字符输入。
+    project_query: Option<Vec<u16>>,
     /// **批次 3.2**：上一帧**真的画出去**的结果列表几何（点击命中读它）。
     ///
     /// 与 `quick_last_layout` / `tree_last_layout` 同一条理由：用户点的是他眼睛
@@ -1507,6 +1509,7 @@ impl AppState {
             client_w_for_quick: 0,
             client_h_for_quick: 0,
             results: None,
+            project_query: None,
             results_last_layout: crate::results::Layout::default(),
             // **批次 4.1**：启动时没有大纲面板（与 `WindowRun::outline: None` 同一件事）。
             outline: None,
@@ -2205,6 +2208,12 @@ pub struct ResultsState {
     /// 会不同 —— 与 `QuickState::chain_done_for` 同一个坑：界面必须知道
     /// 「这份结果对应的是哪个词」，否则用户会看到上一个词的命中。
     query: String,
+    /// 当前查询输入框（与结果集已启动的 query 分开）。
+    input: crate::search_panel::Panel,
+    /// 字符输入是否属于项目查询框；Enter 后焦点交给结果列表。
+    query_active: bool,
+    /// 当前任务代际；每次启动新查询递增。
+    generation: u64,
     /// 结果集与状态（后台线程在写）。
     list: std::sync::Arc<std::sync::Mutex<crate::results::List>>,
     /// 后台扫描任务（`None` = 没在扫了）。
@@ -2225,6 +2234,9 @@ impl ResultsState {
         }
         Self {
             query: needle.to_string(),
+            input: crate::search_panel::Panel::new(false),
+            query_active: true,
+            generation: 0,
             list: std::sync::Arc::new(std::sync::Mutex::new(list)),
             job: None,
             scroll: 0,
@@ -2256,6 +2268,9 @@ impl ResultsState {
 struct ResultsJob {
     /// 取消标志（`Esc` / 关窗 / 查询变了就置位）。
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    root: std::path::PathBuf,
+    query: String,
+    generation: u64,
 }
 
 impl ResultsJob {
@@ -2268,6 +2283,8 @@ impl ResultsJob {
         hwnd: HWND,
         list: std::sync::Arc<std::sync::Mutex<crate::results::List>>,
         query: String,
+        root: std::path::PathBuf,
+        generation: u64,
     ) -> Option<Self> {
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let c = cancel.clone();
@@ -2320,8 +2337,12 @@ impl ResultsJob {
                 .cancel();
             return None;
         }
-        let _ = query;
-        Some(Self { cancel })
+        Some(Self {
+            cancel,
+            root,
+            query,
+            generation,
+        })
     }
 }
 
@@ -6228,62 +6249,99 @@ fn quick_debug() -> bool {
 
 // ── 批次 3.2：项目搜索结果列表（Ctrl+Shift+F）─────────────────────────────
 
-/// **批次 3.2（PLAN §5 / FR-3.7）**：`Ctrl+Shift+F` —— 打开项目搜索（或在已开时重扫）。
-///
-/// # 四件事，顺序不能反
-///
-/// 1. **收起文件树**：两者占同一条垂直通道（`x = 0` 起的那一列），互斥由这里保证。
-/// 2. **让列表立刻出现**（零 IO）：建 `ResultsState`（一份空的 `List`，状态
-///    `Searching`），写绘制镜像，请求重绘。用户在这一帧看到的是
-///    「项目搜索：正在搜索…」。
-/// 3. **起后台线程**扫（`ResultsJob::spawn` → `results::run`）。它**流式**发布：
-///    第一处命中一到就 `PostMessageW`，主线程在下一帧画出来。
-/// 4. 查询词为空时**不起线程**（空模式是 `Pattern::new` 会拒绝的非法模式），
-///    列表直接停在「正在搜索…」等用户敲字 —— 与 `Ctrl+P` 空查询时给最近文件
-///    那一条取舍不同：项目搜索的空查询没有「有意义的默认列表」可言。
-///
-/// # 为什么查询词来自**当前选中的文本**（次选），而不是又一个输入条
-///
-/// 顶部通道一次只装得下一个占据者（`tabbar::TopChannel::ORDER`）。项目搜索再要
-/// 一个输入条，就与 `Ctrl+P` / `Ctrl+F` 三选一地互相挤 —— 而用户此刻的输入
-/// 往往是「我刚在正文里选中的那个词」。所以：
-///
-/// - 有选区（且不超过一行、不含换行）→ 用它当查询词，**直接开始扫**；
-/// - 没有选区 → 用一个空查询词开一个空列表，用户按 `Ctrl+Shift+F` 的第二次
-///   （或再次打开）会重新取一次选区。
-///
-/// 这条取舍写在提交正文里：本批次**没有**给项目搜索加输入条，因为加它就要动
-/// `TopChannel::ORDER`（那张表的价值在于每一档都在争同一块像素），而那是
-/// 批次 3.3 与「搜索面板」一起做的事。
+/// `Ctrl+Shift+F`：打开项目搜索；已开着时把焦点还给查询框。
+/// 有单行选区时预填并启动；无选区时直接接受键盘输入。Enter 启动新任务，
+/// Esc 取消并关闭；结果列表与查询输入分别占左侧和顶部通道。
 fn open_results(hwnd: HWND, run: &mut WindowRun) {
-    // ① 收起文件树与大纲（同一条垂直通道，三选一）。
-    //
-    // **批次 4.1**：这里原来是手写的一段「收起文件树」；现在换成
-    // `hide_other_sidebars` —— 加了大纲之后，手写两份一定会漏。
     hide_other_sidebars(run, hwnd, Sidebar::Results);
-    // 已经开着：先停掉上一轮（`Drop` 置取消标志），再重开一次。
-    if let Some(mut old) = run.results.take() {
-        old.shut();
+    if let Some(state) = run.results.as_mut() {
+        state.query_active = true;
+        refresh_results(hwnd, run);
+        invalidate(hwnd, DirtyRegion::body_only());
+        return;
     }
     let root = quick_root_for(run);
-    // 查询词：当前选中的文本（一行之内的）。
-    let needle = selected_text_one_line(run).unwrap_or_default();
-    let mut state = ResultsState::new(root, &needle);
-    if !needle.is_empty() {
-        state.job = ResultsJob::spawn(hwnd, state.list.clone(), needle.clone());
+    let seed = selected_text_one_line(run).unwrap_or_default();
+    let mut state = ResultsState::new(root, "");
+    for ch in seed.chars() {
+        state.input.push(ch);
+    }
+    run.results = Some(state);
+    if seed.is_empty() {
+        refresh_results(hwnd, run);
+    } else {
+        start_project_search(hwnd, run);
+    }
+    invalidate(hwnd, DirtyRegion::whole());
+}
+
+/// Enter：用当前输入启动新一代项目搜索；空查询只回到输入态。
+fn start_project_search(hwnd: HWND, run: &mut WindowRun) {
+    let Some(mut state) = run.results.take() else {
+        return;
+    };
+    state.shut();
+    let query = String::from_utf8_lossy(state.input.find_bytes())
+        .trim()
+        .to_string();
+    state.generation = state.generation.wrapping_add(1);
+    state.query = query.clone();
+    state.scroll = 0;
+    state.selected = None;
+    let root = quick_root_for(run);
+    state.list = std::sync::Arc::new(std::sync::Mutex::new(crate::results::List::start(
+        root.clone(),
+        &query,
+        std::time::Instant::now(),
+    )));
+    if query.is_empty() {
+        state.list.lock().unwrap().idle();
+        state.query_active = true;
+    } else if let Err(error) = projectdocs_core::Pattern::new(
+        query.as_bytes(),
+        projectdocs_core::SearchOptions::default(),
+    ) {
+        set_save_status(Some(error.message()));
+        state.list.lock().unwrap().idle();
+        state.query_active = true;
+    } else {
+        state.query_active = false;
+        state.job = ResultsJob::spawn(
+            hwnd,
+            state.list.clone(),
+            query.clone(),
+            root,
+            state.generation,
+        );
         if results_debug() {
-            eprintln!(
-                "results: start root={} needle={:?} job={}",
-                state.list.lock().unwrap_or_else(|e| e.into_inner()).root().display(),
-                needle,
-                state.job.is_some()
-            );
+            eprintln!("results: start generation={} needle={query:?}", state.generation);
         }
     }
     run.results = Some(state);
     refresh_results(hwnd, run);
-    // 侧边栏的宽度变了（树 → 结果列表）⇒ 整窗脏，与 `toggle_sidebar` 同一条理由。
     invalidate(hwnd, DirtyRegion::whole());
+}
+
+fn project_char(hwnd: HWND, run: &mut WindowRun, ch: char) {
+    let changed = run
+        .results
+        .as_mut()
+        .is_some_and(|state| state.query_active && state.input.push(ch));
+    if changed {
+        refresh_results(hwnd, run);
+        invalidate(hwnd, DirtyRegion::body_only());
+    }
+}
+
+fn project_backspace(hwnd: HWND, run: &mut WindowRun) {
+    let changed = run
+        .results
+        .as_mut()
+        .is_some_and(|state| state.query_active && state.input.backspace());
+    if changed {
+        refresh_results(hwnd, run);
+        invalidate(hwnd, DirtyRegion::body_only());
+    }
 }
 
 /// 当前文档选中的文本（**只取一行之内**的；没有选区 / 跨行 / 太长时返回 `None`）。
@@ -6332,6 +6390,7 @@ fn close_results(hwnd: HWND, run: &mut WindowRun) {
     with_cell(|c| {
         if let Some(s) = c.state.as_mut() {
             s.results = None;
+            s.project_query = None;
             s.results_last_layout = crate::results::Layout::default();
             s.pending = DirtyRegion::whole();
         }
@@ -6443,6 +6502,12 @@ fn refresh_results(hwnd: HWND, run: &mut WindowRun) {
     };
     with_cell(|c| {
         if let Some(s) = c.state.as_mut() {
+            s.project_query = if state.query_active {
+                let query = String::from_utf8_lossy(state.input.find_bytes());
+                Some(view::to_wide(&format!("项目搜索：{query}")))
+            } else {
+                None
+            };
             s.results = Some(panel);
             // 只脏正文区（结果列表在脏区域上属于它，与 `refresh_tree` 同一条）。
             s.pending = DirtyRegion::body_only();
@@ -6537,7 +6602,7 @@ fn results_title(list: &crate::results::List, query: &str) -> String {
         State::Empty => s.push_str("（没有找到）"),
         State::CancelledEmpty => s.push_str("（已取消，无命中）"),
         State::Cancelled => s.push_str(&format!("（{n} 处 · 已取消）")),
-        State::Idle => s.push_str("（先选中要搜索的文本）"),
+        State::Idle => s.push_str("（输入查询后按 Enter）"),
     }
     if list.is_truncated() && n > 0 {
         s.push_str("· 结果可能不全");
@@ -6558,6 +6623,7 @@ fn results_title(list: &crate::results::List, query: &str) -> String {
 fn results_click(hwnd: HWND, run: &mut WindowRun, index: usize) {
     if let Some(state) = run.results.as_mut() {
         state.selected = Some(index);
+        state.query_active = false;
     }
     results_confirm(hwnd, run);
 }
@@ -6596,6 +6662,20 @@ pub fn poll_results(hwnd: HWND, run: &mut WindowRun) -> bool {
     let Some(state) = run.results.as_ref() else {
         return false;
     };
+    let job_matches = match state.job.as_ref() {
+        None => true,
+        Some(job) => {
+            let list = state.list.lock().unwrap_or_else(|e| e.into_inner());
+            job.generation == state.generation
+                && job.root == list.root()
+                && job.query == list.needle()
+        }
+    };
+    if !job_matches {
+        run.results.as_mut().unwrap().shut();
+        refresh_results(hwnd, run);
+        return true;
+    }
     let (len, list_state) = {
         let guard = state.list.lock().unwrap_or_else(|e| e.into_inner());
         (crate::results::rows_to_count(&guard), guard.state())
@@ -6649,6 +6729,7 @@ fn results_select(hwnd: HWND, run: &mut WindowRun, delta: i32) {
         Some(i) => i.saturating_sub(1),
     };
     state.selected = Some(next);
+    state.query_active = false;
     // `follow`：让顶行跟上去，使 `next` 落在可见窗口里。窗口高度由 `refresh_results`
     // 算（它才知道客户区），所以这里只做一个**保守**的推法：选中的跑到顶行上方
     // 或底行之外时把 `scroll` 挪到它。`refresh_results` 随后会再夹一次。
@@ -9764,9 +9845,10 @@ unsafe extern "system" fn wnd_proc(
                     // 两个真实函数，不是宏；只有在进入闭包之前先取好值才安全。
                     let results_idle = results_is_idle();
                     let palette = palette_open();
+                    let project = project_query_open();
                     let route = with_cell(|cell| {
                         let s = cell.state.as_ref();
-                        char_route(
+                        char_route_with_project(
                             s.is_some_and(|s| s.menu.focus != crate::menu::Focus::Document),
                             s.is_some_and(|s| s.close_dialog.is_some()),
                             s.is_some_and(|s| s.settings.is_some()),
@@ -9775,6 +9857,7 @@ unsafe extern "system" fn wnd_proc(
                             s.is_some_and(|s| s.quick.is_some()),
                             results_idle,
                             palette,
+                            project,
                         )
                     });
                     match route {
@@ -9783,6 +9866,7 @@ unsafe extern "system" fn wnd_proc(
                         CharRoute::Prompt => post_request(ScrollOp::Char(c)),
                         CharRoute::Search => post_request(ScrollOp::SearchChar(c)),
                         CharRoute::Quick => post_request(ScrollOp::QuickChar(c)),
+                        CharRoute::Project => post_request(ScrollOp::ProjectChar(c)),
                         CharRoute::Palette => post_request(ScrollOp::PaletteChar(c)),
                         CharRoute::Type => post_request(ScrollOp::TypeChar(c)),
                     }
@@ -10720,7 +10804,7 @@ pub enum ScrollOp {
     Settings(crate::settings_page::Action),
     /// **P1**：设置页列表滚动（滚轮）。
     SettingsScroll(i32),
-    /// **批次 3.2（PLAN §5 / FR-3.7）**：`Ctrl+Shift+F` —— 打开（或重扫）项目搜索结果列表。
+    /// `Ctrl+Shift+F`：打开项目搜索或聚焦查询框；Enter 启动/重扫。
     ///
     /// # 为什么是 `Ctrl+Shift+F`
     ///
@@ -10735,6 +10819,10 @@ pub enum ScrollOp {
     /// 左边一列、一个在顶部一行），所以 `Ctrl+Shift+F` 在浮层开着时也能用 ——
     /// 它放在那一段**之前**判断。
     OpenResults,
+    /// 项目查询框输入/退格，以及 Enter 启动新一代搜索。
+    ProjectChar(char),
+    ProjectBackspace,
+    StartProjectSearch,
     /// **批次 3.2**：关掉结果列表（`Esc`）。
     CloseResults,
     /// **批次 3.2**：结果列表上下挪一格（正 = 向下）。
@@ -10902,6 +10990,8 @@ enum CharRoute {
     Search,
     /// 快速打开。
     Quick,
+    /// 项目查询输入条。
+    Project,
     /// **D06**：命令面板。
     Palette,
     /// 正文。
@@ -10927,7 +11017,7 @@ fn feed_char_unit(pending: &mut Option<u16>, unit: u16) -> Option<char> {
     char::from_u32(u32::from(unit))
 }
 
-fn char_route(
+fn char_route_with_project(
     menu_open: bool,
     close_prompt: bool,
     settings: bool,
@@ -10936,6 +11026,7 @@ fn char_route(
     quick: bool,
     results_idle: bool,
     palette: bool,
+    project: bool,
 ) -> CharRoute {
     if menu_open || close_prompt {
         CharRoute::Swallow
@@ -10950,12 +11041,38 @@ fn char_route(
         CharRoute::Search
     } else if quick {
         CharRoute::Quick
+    } else if project {
+        CharRoute::Project
     } else if results_idle {
-        // **B07**：空的项目搜索列表没有输入框；字符既不能进正文，也没有接收者。
+        // 项目输入框不在焦点时，空结果列表仍不把字符漏进正文。
         CharRoute::Swallow
     } else {
         CharRoute::Type
     }
+}
+
+#[cfg(test)]
+fn char_route(
+    menu_open: bool,
+    close_prompt: bool,
+    settings: bool,
+    prompt: bool,
+    search: bool,
+    quick: bool,
+    results_idle: bool,
+    palette: bool,
+) -> CharRoute {
+    char_route_with_project(
+        menu_open,
+        close_prompt,
+        settings,
+        prompt,
+        search,
+        quick,
+        results_idle,
+        palette,
+        false,
+    )
 }
 
 /// **阶段六批次 3**：菜单层对一条按键的处理结果。
@@ -11278,6 +11395,14 @@ fn results_has_selection() -> bool {
 }
 
 /// **B07**：结果列表是不是「没有查询词」的空态。
+fn project_query_open() -> bool {
+    with_cell(|c| {
+        c.state
+            .as_ref()
+            .is_some_and(|s| s.project_query.is_some())
+    })
+}
+
 fn results_is_idle() -> bool {
     with_cell(|c| {
         c.state
@@ -11453,9 +11578,8 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
     // 项目搜索的「N 处」属于**仓库**，两者的状态机不能共用一个面板 —— 共用会让
     // 「我按 `Ctrl+F` 想找下一个，结果它在扫整个仓库」变成一次几秒的等待。
     if ctrl && shift && vk == K::VK_F.0 {
-        // 已经开着时再按一次 = 重新取一次选中的文本、从头重扫（与 `Ctrl+P` 那一条
-        // 「再按一次是重置」的语义一致）。两种情况是**同一个**动作，
-        // `open_results` 自己先停掉上一轮再重开。
+        // 已开着时再按一次 = 把焦点还给查询框；Enter 才启动新一轮，
+        // 不会在每次聚焦时丢掉正在显示的结果。
         return vec![ScrollOp::OpenResults];
     }
     // **批次 4.1**：`Ctrl+Shift+O` —— Markdown 大纲侧栏。
@@ -11522,9 +11646,21 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
     if outline_open() && !ctrl && vk == K::VK_ESCAPE.0 {
         return vec![ScrollOp::CloseOutline];
     }
+    if project_query_open() {
+        if ctrl && shift && vk == K::VK_F.0 {
+            return vec![ScrollOp::OpenResults];
+        }
+        return match vk {
+            v if v == K::VK_RETURN.0 => vec![ScrollOp::StartProjectSearch],
+            v if v == K::VK_ESCAPE.0 => vec![ScrollOp::CloseResults],
+            v if v == K::VK_BACK.0 && !ctrl => vec![ScrollOp::ProjectBackspace],
+            _ => Vec::new(),
+        };
+    }
+
     // 结果列表开着时：`↑` / `↓` / `PageUp` / `PageDown` / `Enter` / `Esc` / 滚轮
     // 都归它。**其余按键照常进正文** —— 与浮层不同：结果列表不是输入模式
-    // （它没有输入条），用户完全应该在看着结果的同时继续编辑正文。
+    // Enter 启动后焦点离开查询框，用户可以在看着结果的同时继续阅读正文。
     // **B03**：结果列表只在下层没有输入浮层时收键。快速打开/搜索条画在它上面，
     // Enter/Esc 必须先归上面那一层；否则用户正在挑文件时按 Enter，结果会打开
     // 一个**仓库搜索结果**而不是选中的文件。
@@ -12526,6 +12662,9 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
         ScrollOp::SettingsScroll(lines) => settings_scroll(hwnd, run, lines),
         // 批次 3.2：项目搜索结果列表。
         ScrollOp::OpenResults => open_results(hwnd, run),
+        ScrollOp::ProjectChar(c) => project_char(hwnd, run, c),
+        ScrollOp::ProjectBackspace => project_backspace(hwnd, run),
+        ScrollOp::StartProjectSearch => start_project_search(hwnd, run),
         ScrollOp::CloseResults => close_results(hwnd, run),
         ScrollOp::ResultsSelect(delta) => results_select(hwnd, run, delta),
         ScrollOp::ResultsScroll(lines) => results_scroll(hwnd, run, lines),
@@ -16962,6 +17101,7 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
                 s.backup_notice
                     .clone()
                     .or_else(|| s.prompt.as_ref().map(|p| p.display.clone()))
+                    .or_else(|| s.project_query.clone())
                     // **P7**：搜索条排在最后（备份提示 > 输入条 > 搜索条）。
                     //
                     // **批次 1.2**：这个顺序现在是 `tabbar::TopChannel::ORDER` 的
@@ -17127,7 +17267,7 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
                     .as_ref()
                     .is_some_and(|s| s.prompt.is_some() || s.quick.is_some())
             }),
-            search_open(),
+            search_open() || project_query_open(),
         );
         // 标题转成 `&str` 只为算宽度 —— `layout` 只数个数，不看内容。
         // 所以喂 N 个空串就够（它用 `n = titles.len()`）。
@@ -24084,17 +24224,18 @@ mod tests {
         assert!(state.job.is_none(), "空查询不应起后台扫描");
         let list = state.list.lock().unwrap();
         assert_eq!(list.state(), crate::results::State::Idle);
-        assert_eq!(list.state().placeholder(), Some("先选中要搜索的文本"));
+        assert_eq!(list.state().placeholder(), Some("输入要搜索的文本，Enter 开始"));
         drop(list);
         drop(gate);
     }
 
     #[test]
     fn typing_while_results_are_idle_does_not_edit_the_document() {
-        // **B07**：空态列表没有输入框；字符要被吞掉，不能进正文。
         assert_eq!(
-            char_route(false, false, false, false, false, false, true, false),
-            CharRoute::Swallow
+            char_route_with_project(
+                false, false, false, false, false, false, true, false, true,
+            ),
+            CharRoute::Project
         );
         let gate = with_cell_test();
         let file = projectdocs_testutil::TempPath::with_ext(
@@ -24109,8 +24250,60 @@ mod tests {
         assert_eq!(
             key_ops(K::VK_X.0, false, false, false, false),
             Vec::<ScrollOp>::new(),
-            "空态列表吞掉字母键"
+            "字母的 WM_KEYDOWN 不直接改文档"
         );
+        for ch in "TODO".chars() {
+            project_char(HWND(std::ptr::null_mut()), &mut run, ch);
+        }
+        assert_eq!(run.documents.active().unwrap().len(), 5, "正文不变");
+        start_project_search(HWND(std::ptr::null_mut()), &mut run);
+        let state = run.results.as_ref().unwrap();
+        assert_eq!(state.query, "TODO");
+        assert!(!state.query_active, "Enter 后焦点交给结果列表");
+        assert!(state.job.is_some());
+        assert_eq!(state.list.lock().unwrap().root(), run.workspace.root());
+        drop(run);
+        drop(gate);
+    }
+
+    #[test]
+    fn a_stale_project_search_generation_is_cancelled() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "results-generation",
+            ".txt",
+            b"TODO\n",
+        );
+        let mut run = run_with_one_document(&file);
+        open_results(HWND(std::ptr::null_mut()), &mut run);
+        project_char(HWND(std::ptr::null_mut()), &mut run, 'x');
+        start_project_search(HWND(std::ptr::null_mut()), &mut run);
+        run.results.as_mut().unwrap().generation += 1;
+        assert!(poll_results(HWND(std::ptr::null_mut()), &mut run));
+        assert!(run.results.as_ref().unwrap().job.is_none());
+        drop(run);
+        drop(gate);
+    }
+
+    #[test]
+    fn project_query_accepts_unicode_and_backspaces_whole_characters() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "results-unicode",
+            ".txt",
+            b"nothing changes\n",
+        );
+        let mut run = run_with_one_document(&file);
+        let original = run.documents.active().unwrap().len();
+        open_results(hwnd_null(), &mut run);
+        for ch in "目录😀".chars() {
+            project_char(hwnd_null(), &mut run, ch);
+        }
+        project_backspace(hwnd_null(), &mut run);
+        assert_eq!(run.results.as_ref().unwrap().input.find_bytes(), "目录".as_bytes());
+        assert_eq!(run.documents.active().unwrap().len(), original);
         drop(run);
         drop(gate);
     }

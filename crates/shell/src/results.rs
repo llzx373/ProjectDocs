@@ -394,7 +394,7 @@ pub enum State {
     Done,
     /// 扫完了，一条都没有。
     Empty,
-    /// **B07**：还没开始搜（没有选区/查询词为空），显示「先选中要搜索的文本」。
+    /// 还没开始搜（查询为空），输入条接受文本，Enter 启动。
     Idle,
 }
 
@@ -421,7 +421,7 @@ impl State {
             Self::Searching => Some("正在搜索…"),
             Self::CancelledEmpty => Some("已取消，没有找到"),
             Self::Empty => Some("没有找到"),
-            Self::Idle => Some("先选中要搜索的文本"),
+            Self::Idle => Some("输入要搜索的文本，Enter 开始"),
             Self::Streaming | Self::Cancelled | Self::Done => None,
         }
     }

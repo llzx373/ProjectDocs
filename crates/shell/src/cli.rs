@@ -247,7 +247,8 @@ ProjectDocs editor {VERSION} — 启动极快、打开时间与文件大小无�
 键位（项目与 Markdown，批次 1.2 – 4.4）：
   Ctrl+B                            文件树侧栏开 / 关（懒加载，启动不读目录）
   Ctrl+P                            快速打开：模糊匹配 + 文件:行 / @符号 / #文本
-  Ctrl+Shift+F                      项目搜索（遵守 .gitignore；与树、大纲三选一）
+  Ctrl+Shift+F                      项目搜索：直接输入，Enter 启动；再按一次聚焦查询
+                                    （遵守 .gitignore；与树、大纲三选一）
   Ctrl+Shift+O                      Markdown 大纲侧栏
   Ctrl+Shift+V                      Markdown 自绘预览开 / 关（跟随正文滚动，单向）
   F6                                循环切换主题（dark / light / solarized-dark /

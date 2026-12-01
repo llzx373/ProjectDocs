@@ -1906,3 +1906,17 @@ fn close_dialog_pixels_show_a_centred_card_and_three_buttons() {
         "没有对话框时那块就是正文底"
     );
 }
+
+#[test]
+fn project_query_prompt_paints_its_background_and_text() {
+    let theme = Theme::ALL[0];
+    let status = to_wide("ok");
+    let prompt = to_wide("项目搜索：TODO");
+    let rows = vec![];
+    let mut frame = blank(&theme, &status, &rows);
+    frame.prompt = Some(&prompt);
+    let (canvas, stats) = render(&frame, 640, 400);
+    assert!(stats.status_units > 0);
+    assert_eq!(canvas.at(4, 4), rgb(theme.ui.prompt_bg));
+    assert!(ink(&canvas, (4, 4, 300, 20), rgb(theme.ui.prompt_bg)) > 5);
+}
