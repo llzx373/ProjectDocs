@@ -54,13 +54,15 @@ use projectdocs_core::{Document, LineIndex, OpenOptions, StartupTrace};
 use projectdocs_platform::Timer;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, InvalidateRect, UpdateWindow, HDC, PAINTSTRUCT,
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
+    EndPaint, InvalidateRect, SelectObject, SetViewportOrgEx, UpdateWindow, HDC, HGDIOBJ,
+    PAINTSTRUCT, SRCCOPY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, GetClientRect, IsZoomed, PostQuitMessage, WM_ACTIVATE, WM_CHAR, WM_CLOSE,
     WM_DESTROY, WM_DPICHANGED, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_MOVE, WM_SETCURSOR, WM_DROPFILES,
-    WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_ERASEBKGND, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP,
     WM_SYSCOMMAND, WM_TIMER, WM_VSCROLL, NCCALCSIZE_PARAMS,
 };
 
@@ -9237,7 +9239,7 @@ unsafe extern "system" fn wnd_proc(
         // 两条都是**系统在绘制之前**问我们的：`WM_NCCALCSIZE` 决定「客户区在哪」，
         // `WM_NCHITTEST` 决定「这一点算什么部件」。它们与 `WM_PAINT` 没有先后依赖，
         // 但把窗口层放在最前面让「绘制相关」的整段留在后面，读起来是一层一层往下。
-        // **E13**：最小窗口尺寸（SPEC 的 360×200 逻辑像素）。
+        // **E13**：最小窗口尺寸；modern 的最大化窗口也必须留在当前显示器工作区内。
         WM_GETMINMAXINFO => {
             let scale = projectdocs_platform::dpi_scale(hwnd);
             let scale = if scale > 0.0 { scale } else { 1.0 };
@@ -9249,6 +9251,16 @@ unsafe extern "system" fn wnd_proc(
                 };
                 info.ptMinTrackSize.x = w;
                 info.ptMinTrackSize.y = h;
+                if chrome_mode_from_u8(CHROME_MODE.load(std::sync::atomic::Ordering::Relaxed))
+                    == crate::chrome_mode::ChromeMode::Modern
+                {
+                    if let Some((work_w, work_h, work_l, work_t)) = work_area_rect(hwnd) {
+                        info.ptMaxSize.x = work_w;
+                        info.ptMaxSize.y = work_h;
+                        info.ptMaxPosition.x = work_l;
+                        info.ptMaxPosition.y = work_t;
+                    }
+                }
             }
             LRESULT(0)
         }
@@ -9337,6 +9349,7 @@ unsafe extern "system" fn wnd_proc(
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
         }
+        WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             // SAFETY: 由系统在本线程派发 WM_PAINT，hwnd 有效；
@@ -9355,7 +9368,7 @@ unsafe extern "system" fn wnd_proc(
                     right: ps.rcPaint.right,
                     bottom: ps.rcPaint.bottom,
                 };
-                paint(hwnd, hdc, paint_rect);
+                paint_buffered(hwnd, hdc, paint_rect);
                 // 必须 EndPaint：否则失效区域永不消失，窗口会无限收到 WM_PAINT（忙刷）。
                 let _ = EndPaint(hwnd, &ps);
             }
@@ -16678,6 +16691,53 @@ fn tree_scroll(hwnd: HWND, run: &mut WindowRun, lines: i32) {
     invalidate(hwnd, DirtyRegion::body_only());
 }
 
+/// 把一帧画进失效区等大的离屏位图，再一次性拷贝到窗口 DC。
+fn paint_buffered(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
+    let width = paint_rect.width();
+    let height = paint_rect.height();
+    if width <= 0 || height <= 0 {
+        return;
+    }
+    // SAFETY: 所有 GDI 句柄都在本函数内配对释放；位图选回旧对象后才删除。
+    unsafe {
+        let memory = CreateCompatibleDC(Some(hdc));
+        if memory.0.is_null() {
+            paint(hwnd, hdc, paint_rect);
+            return;
+        }
+        let bitmap = CreateCompatibleBitmap(hdc, width, height);
+        if bitmap.0.is_null() {
+            let _ = DeleteDC(memory);
+            paint(hwnd, hdc, paint_rect);
+            return;
+        }
+        let old = SelectObject(memory, HGDIOBJ(bitmap.0));
+        if !SetViewportOrgEx(memory, -paint_rect.left, -paint_rect.top, None).as_bool() {
+            SelectObject(memory, old);
+            let _ = DeleteObject(HGDIOBJ(bitmap.0));
+            let _ = DeleteDC(memory);
+            paint(hwnd, hdc, paint_rect);
+            return;
+        }
+        paint(hwnd, memory, paint_rect);
+        // 源坐标同样受 memory 的 viewport 原点影响，不能用 (0, 0)。
+        let _ = BitBlt(
+            hdc,
+            paint_rect.left,
+            paint_rect.top,
+            width,
+            height,
+            Some(memory),
+            paint_rect.left,
+            paint_rect.top,
+            SRCCOPY,
+        );
+        SelectObject(memory, old);
+        let _ = DeleteObject(HGDIOBJ(bitmap.0));
+        let _ = DeleteDC(memory);
+    }
+}
+
 /// 一次 `WM_PAINT` 的绘制：取客户区尺寸 → `draw_frame` → 记录首帧事实与标记。
 ///
 /// **不碰 `Document`**：首屏的字节在 `open_file` 里就已经切分并排版好了，
@@ -18186,7 +18246,7 @@ fn nccalc(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
         if IsZoomed(hwnd).as_bool() {
             let p = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
-            if let Some(work) = work_area_rect() {
+            if let Some(work) = work_area_rect(hwnd) {
                 // `work_area_rect` 给的是 `(宽, 高, 左, 上)`；本函数与判据统一用
                 // `(左, 上, 右, 下)` —— 一处换算，换在紧邻调用的地方。
                 let (work_w, work_h, work_l, work_t) = work;
@@ -18243,27 +18303,24 @@ fn maximized_client_rect(
     }
 }
 
-/// 显示器工作区：`(宽, 高, 左, 上)`。取不到时 `None`（那时不内缩，交回系统的默认 NC）。
-///
-/// 用 `SPI_GETWORKAREA` 而不是 `MonitorFromWindow` + `GetMonitorInfoW`：
-/// 后者要多两个 API 与一个结构体，而本项目的窗口从不跨屏摆放（坐标是常量）。
-/// 代价是**多显示器时它总是报主屏的工作区** —— 那条限制写在附录里，不在本函数里藏。
-fn work_area_rect() -> Option<(i32, i32, i32, i32)> {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        SystemParametersInfoW, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+/// 窗口所在显示器的工作区：`(宽, 高, 左, 上)`。
+fn work_area_rect(hwnd: HWND) -> Option<(i32, i32, i32, i32)> {
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     };
-    let mut r = RECT::default();
-    // SAFETY: r 是栈上结构；SPI_GETWORKAREA 只写它。
-    let ok = unsafe {
-        SystemParametersInfoW(
-            SPI_GETWORKAREA,
-            0,
-            Some(&mut r as *mut RECT as *mut core::ffi::c_void),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        )
+    // SAFETY: hwnd 是本线程窗口；MONITORINFO 的 cbSize 已按 Win32 要求初始化。
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return None;
+        }
+        let r = info.rcWork;
+        Some((r.right - r.left, r.bottom - r.top, r.left, r.top))
     }
-    .is_ok();
-    ok.then(|| (r.right - r.left, r.bottom - r.top, r.left, r.top))
 }
 
 /// **修复（最大化 / 还原状态落后一帧）**：以系统为准刷新 `window_maximized`。
@@ -18459,16 +18516,13 @@ fn invalidate(hwnd: HWND, dirty: DirtyRegion) {
 ///
 /// # 为什么拖动必须走这一条
 ///
-/// [`invalidate`] 末尾的 `UpdateWindow` 会**同步**走一遍 `WM_PAINT`；而 `WM_PAINT`
-/// 的第一件事是把脏矩形 `FillRect` 成背景色，再逐行画字。
-///
-/// 拖动时鼠标每秒可以投一千条 `WM_MOUSEMOVE`，于是「刷背景 → 画字 → 刷背景 → 画字」
-/// 在一秒内重复上千次。用户看到的就是**整片正文在闪**（GDI 没有双缓冲，
-/// 两次绘制之间窗口上就是背景色）。
+/// [`invalidate`] 末尾的 `UpdateWindow` 会**同步**走一遍 `WM_PAINT`。
+/// 拖动时鼠标每秒可以投一千条 `WM_MOUSEMOVE`，每条都强制画一帧会让输入与鼠标事件积压。
 ///
 /// 异步标脏之后，`WM_PAINT` 由系统按它自己的节奏（一次 `GetMessage` 轮转内合并）
 /// 处理 —— 一帧只画一次，中间那些被覆盖的脏矩形直接消失。这也是 Win32 里
 /// **拖动 / 滚动 / 调整尺寸**的标准做法：标脏即可，别自己逼一次重绘。
+/// 单帧内的清底与文字绘制则由 [`paint_buffered`] 在离屏位图里完成。
 ///
 /// # 它不改变「滚动帧 ≤ 8 ms」那条验收
 ///
