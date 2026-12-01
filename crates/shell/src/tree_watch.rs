@@ -49,6 +49,7 @@ mod imp {
                     .map_err(|error| format!("创建目录取消事件失败：{error}"))?
             });
             let (sender, receiver) = mpsc::sync_channel(1);
+            let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
             #[cfg(test)]
             let notification_sender = sender.clone();
             let overflow = Arc::new(AtomicBool::new(false));
@@ -69,9 +70,27 @@ mod imp {
                         worker_failure,
                         raw_cancel,
                         raw_hwnd,
+                        ready_sender,
                     );
                 })
                 .map_err(|error| format!("无法启动目录监听：{error}"))?;
+            match ready_receiver.recv() {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    unsafe {
+                        let _ = SetEvent(cancel.0);
+                    }
+                    let _ = join.join();
+                    return Err(error);
+                }
+                Err(_) => {
+                    unsafe {
+                        let _ = SetEvent(cancel.0);
+                    }
+                    let _ = join.join();
+                    return Err("目录监听线程退出但没有报告结果".into());
+                }
+            }
             Ok(Self {
                 root,
                 receiver,
@@ -141,10 +160,12 @@ mod imp {
         failure: Arc<Mutex<Option<String>>>,
         raw_cancel: usize,
         raw_hwnd: usize,
+        ready: mpsc::SyncSender<Result<(), String>>,
     ) {
         let cancel = HANDLE(raw_cancel as *mut _);
-        let result = watch_loop(&root, &sender, &overflow, cancel, raw_hwnd);
+        let result = watch_loop(&root, &sender, &overflow, cancel, raw_hwnd, &ready);
         if let Err(error) = result {
+            let _ = ready.send(Err(error.clone()));
             *failure.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
         }
         notify(raw_hwnd);
@@ -156,6 +177,7 @@ mod imp {
         overflow: &AtomicBool,
         cancel: HANDLE,
         raw_hwnd: usize,
+        ready: &mpsc::SyncSender<Result<(), String>>,
     ) -> Result<(), String> {
         let wide: Vec<u16> = root.as_os_str().encode_wide().chain(Some(0)).collect();
         let directory = OwnedHandle(
@@ -178,6 +200,7 @@ mod imp {
                 .map_err(|error| format!("创建目录事件失败：{error}"))?,
         );
         let mut buffer = vec![0u64; 8192];
+        let mut ready_pending = true;
         loop {
             ResetEvent(event.0).map_err(|error| format!("重置目录事件失败：{error}"))?;
             let mut overlapped = OVERLAPPED {
@@ -203,6 +226,12 @@ mod imp {
                 if error.code() != windows::core::HRESULT::from_win32(ERROR_IO_PENDING.0) {
                     return Err(format!("目录监听读取失败：{error}"));
                 }
+            }
+            if ready_pending {
+                ready
+                    .send(Ok(()))
+                    .map_err(|_| "目录监听启动结果无法交付".to_string())?;
+                ready_pending = false;
             }
             let wait = WaitForMultipleObjects(&[cancel, event.0], false, INFINITE);
             match wait.0 {
@@ -282,19 +311,19 @@ mod imp {
         }
 
         #[test]
-        fn an_invalid_root_reports_an_asynchronous_error_and_stops() {
+        fn invalid_roots_fail_before_the_watcher_is_visible() {
             let root = projectdocs_testutil::TempDir::new("shell/tree-watch", "bad-root");
             let missing = root.path().join("missing");
-            let mut watch = TreeWatch::start(&missing, HWND(std::ptr::null_mut())).unwrap();
-            assert!(wait_until(|| watch.is_finished()));
-            assert!(watch.take_failure().unwrap().contains("无法监听工作区"));
-            watch.stop();
+            let Err(error) = TreeWatch::start(&missing, HWND(std::ptr::null_mut())) else {
+                panic!("不存在的根必须拒绝启动");
+            };
+            assert!(error.contains("无法监听工作区"));
 
             let file = root.write("not-a-directory.txt", b"x");
-            let mut watch = TreeWatch::start(&file, HWND(std::ptr::null_mut())).unwrap();
-            assert!(wait_until(|| watch.is_finished()));
-            assert!(watch.take_failure().is_some());
-            watch.stop();
+            let Err(error) = TreeWatch::start(&file, HWND(std::ptr::null_mut())) else {
+                panic!("普通文件不是可监听目录");
+            };
+            assert!(!error.is_empty());
         }
     }
 }
