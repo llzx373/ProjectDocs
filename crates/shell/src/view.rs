@@ -1817,6 +1817,12 @@ pub struct OutlinePanel {
 /// 与 `OutlinePanel::rows` 逐字同一条纪律：**它不是文档的行数**，而是
 /// `app::refresh_preview` 按 `preview::flow` 摊出来的那一屏（≤ 窗口高度）。于是绘制层
 /// 的成本只与窗口高度有关，与文档大小无关。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewLink {
+    pub target: String,
+    pub rect: crate::preview::Rect,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PreviewPanel {
     /// 整块面板的矩形（物理像素；`None` = 这一帧不画）。
@@ -1835,6 +1841,8 @@ pub struct PreviewPanel {
     pub total_rows: Option<u64>,
     /// 是不是「这份文档不是 Markdown」/ 空文档（画一行灰字说明）。
     pub empty_reason: Option<&'static str>,
+    pub links: Vec<PreviewLink>,
+    pub selected_link: Option<usize>,
 }
 
 /// 预览里的一行的**一段带样式的文字**（`ExtTextOutW` 一次调用）。
@@ -1856,6 +1864,8 @@ pub struct PreviewSegment {
     /// 没有 `Default`：`Style` 的第一个变体不是「默认」，而一个 `PreviewSegment`
     /// 少了样式就没有意义 —— 于是**不该**能凭空默认构造。
     pub style: projectdocs_highlight::Style,
+    /// 链接目标；绘制与命中共用同一份值。
+    pub target: Option<String>,
 }
 
 impl Default for PreviewSegment {
@@ -1866,6 +1876,7 @@ impl Default for PreviewSegment {
             units: Vec::new(),
             colour: 0,
             style: projectdocs_highlight::Style::Default,
+            target: None,
         }
     }
 }
@@ -2051,6 +2062,48 @@ pub fn build_preview_rows(
     out
 }
 
+pub fn preview_links(
+    rows: &[PreviewRow],
+    layout: &crate::preview::Layout,
+    scale: f32,
+) -> Vec<PreviewLink> {
+    let Some(content) = layout.content else {
+        return Vec::new();
+    };
+    let char_w = scaled_preview_char_w(scale).max(1);
+    let mut out = Vec::new();
+    let mut y = content.top;
+    for row in rows {
+        let bottom = y.saturating_add(row.height).min(content.bottom);
+        if y >= content.bottom {
+            break;
+        }
+        let mut x = content.left.saturating_add(row.indent);
+        for segment in &row.segments {
+            let text = String::from_utf16_lossy(&segment.units);
+            let columns = projectdocs_text::layout::measure_columns(text.as_bytes(), u32::MAX);
+            let width = (columns as i32).saturating_mul(char_w).max(1);
+            let right = x.saturating_add(width).min(content.right);
+            if let Some(target) = &segment.target {
+                if right > x && bottom > y {
+                    out.push(PreviewLink {
+                        target: target.clone(),
+                        rect: crate::preview::Rect {
+                            left: x,
+                            top: y,
+                            right,
+                            bottom,
+                        },
+                    });
+                }
+            }
+            x = x.saturating_add(width);
+        }
+        y = bottom;
+    }
+    out
+}
+
 /// 一行里的颜色段（按 `Block::inlines` 切 `[start, end)`，每段取主题色）。
 fn preview_segments(
     block: &crate::preview::Block,
@@ -2076,6 +2129,7 @@ fn preview_segments(
             units: to_wide(&content[from..to]),
             colour: theme.syntax.get(style),
             style,
+            target: span.target.clone(),
         });
     }
     // 代码块（`inlines` 是空表）与任何「段表没覆盖到」的残段：默认色。
@@ -2084,6 +2138,7 @@ fn preview_segments(
             units: to_wide(&content[start..end]),
             colour: theme.syntax.get(projectdocs_highlight::Style::Default),
             style: projectdocs_highlight::Style::Default,
+            target: None,
         });
     }
     out
@@ -4941,6 +4996,7 @@ fn draw_preview_panel(
         // ── ④ 逐行 ────────────────────────────────────────────────────
         let mut y = area.top + panel.header_height;
         let rule_h = scale_px(1, scale).max(1);
+        let mut link_index = 0usize;
         for row in &panel.rows {
             let bottom = (y + row.height).min(area.bottom);
             if y >= area.bottom {
@@ -5043,6 +5099,26 @@ fn draw_preview_panel(
             let text_y = y + row.baseline - fonts.ascent_for(row.kind);
             let mut cursor_x = area.left + row.indent;
             for seg in &row.segments {
+                let current_link = seg.target.as_ref().map(|_| {
+                    let index = link_index;
+                    link_index += 1;
+                    index
+                });
+                let link = current_link.and_then(|index| panel.links.get(index));
+                if panel.selected_link == current_link {
+                    if let Some(link) = link {
+                        let _ = fill(
+                            hdc,
+                            &res.selection,
+                            RECT {
+                                left: link.rect.left,
+                                top: link.rect.top,
+                                right: link.rect.right,
+                                bottom: link.rect.bottom,
+                            },
+                        );
+                    }
+                }
                 if seg.units.is_empty() {
                     continue;
                 }
@@ -5060,6 +5136,19 @@ fn draw_preview_panel(
                     None,
                 );
                 SelectObject(hdc, old);
+                if let Some(link) = link {
+                    let underline_y = link.rect.bottom.saturating_sub(scale_px(1, scale).max(1));
+                    let _ = fill(
+                        hdc,
+                        &res.prompt_edge,
+                        RECT {
+                            left: link.rect.left,
+                            top: underline_y,
+                            right: link.rect.right,
+                            bottom: link.rect.bottom,
+                        },
+                    );
+                }
                 // 段宽：代码与等宽的内容按字宽 × 码元数，其余按实测。
                 //
                 // # 为什么不一律实测

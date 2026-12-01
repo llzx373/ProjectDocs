@@ -54,7 +54,7 @@
 //! | 分隔线 `---` | **做** | 一条 1 px 横线 |
 //! | 行内强调 `**粗**` / `*斜*` / `***粗斜***` | **做** | `Style::Bold/Italic/BoldItalic`（复用 0.3）+ **真字体**（见下）|
 //! | 行内代码 `` `x` `` | **做** | 等宽 + `Style::Markup` 色 |
-//! | 链接 `[文字](地址)` | **只画文字** | 与大纲的 `strip_inline` 同一取舍 |
+//! | 链接 `[文字](地址)` | 画链接文字，保留地址用于导航 | 鼠标与 Tab/Enter 共用目标；不访问网络 |
 //! | 图片 `![alt](src)` | **只画 alt** | 同「不嵌 WebView」的理由：加载图片是新的一条 IO + 解码路径 |
 //! | HTML 块 / 脚注 / Setext 标题 / 引用里的列表 | **不做** | PLAN §9 待拍板项；Setext 与大纲的取舍一致（`---` 是分隔线）|
 //! | 表格的列宽自适应 | **不做** | 首批用「等分 + 最小宽度」；真实表格的列宽要靠 GDI 度量，那是第二步 |
@@ -519,6 +519,8 @@ pub struct Inline {
     pub end: usize,
     /// 颜色样式。
     pub style: InlineStyle,
+    /// 本地或外部链接的原始目标；图片替代文字与正文为 `None`。
+    pub target: Option<String>,
 }
 
 /// 行内样式（比 `highlight::Style` 窄 —— 预览只会产出这几种）。
@@ -541,6 +543,8 @@ pub enum InlineStyle {
     BoldItalic,
     /// 行内代码（`` `x` ``）—— 等宽 + `Markup` 色。
     Code,
+    /// 链接文字（关键字色 + 下划线）。
+    Link,
 }
 
 impl InlineStyle {
@@ -553,6 +557,7 @@ impl InlineStyle {
             InlineStyle::Italic => Style::Italic,
             InlineStyle::BoldItalic => Style::BoldItalic,
             InlineStyle::Code => Style::Markup,
+            InlineStyle::Link => Style::Keyword,
         }
     }
 
@@ -601,8 +606,8 @@ impl Inlines {
 ///
 /// # 为什么返回一个**新的字符串**（而不是原文 + 段表）
 ///
-/// 因为渲染要**丢掉**标记本身（`**` / `` ` `` / `\`）与链接的地址。若段表建在原文上，
-/// 段与段之间就会有「标记占着的那几个字节」的空隙 —— 而绘制层与折行都要按段取文字，
+/// 显示文字会去掉标记本身（`**` / `` ` `` / `\`）与链接地址，地址另存于 `Inline::target`。
+/// 若段表建在原文上，段与段之间就会有「标记占着的那几个字节」的空隙 —— 绘制与折行都要按段取文字，
 /// 空隙意味着「要不要画它」这个判断在每个调用点各写一次（第一版就是这样，被
 /// `inlines_cover_the_whole_string_without_gaps` 抓到：`**a**b` 的段表从下标 2 开始，
 /// 前两个字节是 `**`）。
@@ -619,7 +624,7 @@ impl Inlines {
 /// | `***x***` | `BoldItalic` | 3 个 `*` |
 /// | `` `x` `` | `Code`（内容**原样保留**，不画反引号）| 与 `outline::strip_inline` 同一取舍 |
 /// | `\*` | 字面的 `*` | **还原转义**（与大纲相反，见下）|
-/// | `[文字](地址)` | `文字` | 与大纲同一取舍（只画文字）|
+/// | `[文字](地址)` | `文字` + 链接样式 | 地址保留在 `Inline::target`，供命中与打开使用 |
 /// | 未闭合的 `**x` | 标记当**正文**画出来 | 见下 |
 ///
 /// # 与 `highlight::scan_emphasis` 的关系：**同一套开/闭判据，但一个不同的选择**
@@ -658,6 +663,11 @@ pub fn render_inline(text: &str) -> (String, Inlines) {
                 push_span(&mut spans, cur_start, out.len(), cur_style);
             }
             cur_start = out.len();
+        };
+        (@keep) => {
+            if out.len() > cur_start {
+                push_span(&mut spans, cur_start, out.len(), cur_style);
+            }
         };
     }
     while i < bytes.len() {
@@ -706,16 +716,26 @@ pub fn render_inline(text: &str) -> (String, Inlines) {
             continue;
         }
         if b == b'[' {
-            // 链接 / 图片：`[文字](地址)` → 只画文字（与 `outline::strip_inline` 同一条）。
-            if let Some((inner, next)) = link_text(text, i) {
-                flush!();
-                // 文字里可能还有强调 —— 递归渲染，再把段表并进来。
+            // 链接：显示文字并保留目标；图片另走下面的替代文字分支。
+            if let Some((inner, target, next)) = link_text(text, i) {
+                flush!(@keep);
                 let (sub_text, sub) = render_inline(inner);
                 let base = out.len();
                 out.push_str(&sub_text);
-                flush!();
+                cur_start = out.len();
                 for s in sub.spans {
-                    push_span(&mut spans, base + s.start, base + s.end, s.style);
+                    let style = if target.is_some() && s.style == InlineStyle::Plain {
+                        InlineStyle::Link
+                    } else {
+                        s.style
+                    };
+                    push_link_span(
+                        &mut spans,
+                        base + s.start,
+                        base + s.end,
+                        style,
+                        target.map(str::to_string),
+                    );
                 }
                 i = next;
                 continue;
@@ -726,12 +746,12 @@ pub fn render_inline(text: &str) -> (String, Inlines) {
         }
         if b == b'!' && bytes.get(i + 1) == Some(&b'[') {
             // 图片：`![alt](src)` → 只画 alt（见模块文档「不画什么」）。
-            if let Some((inner, next)) = link_text(text, i + 1) {
-                flush!();
+            if let Some((inner, _, next)) = link_text(text, i + 1) {
+                flush!(@keep);
                 let (sub_text, sub) = render_inline(inner);
                 let base = out.len();
                 out.push_str(&sub_text);
-                flush!();
+                cur_start = out.len();
                 for s in sub.spans {
                     push_span(&mut spans, base + s.start, base + s.end, s.style);
                 }
@@ -760,9 +780,9 @@ pub fn render_inline(text: &str) -> (String, Inlines) {
 
 /// 从 `at`（一个 `[` 的下标）解析出链接/图片的**显示文字**与「整段之后」的下标。
 ///
-/// `[文字](地址)` → `("文字", 整段之后)`；`[文字]` （没有 `(`）→ 只吃方括号；
+/// `[文字](地址)` → `("文字", Some(地址), 整段之后)`；没有 `(` 时目标为 `None`；
 /// 不是链接（没有闭合 `]`）→ `None`（那个 `[` 是正文）。
-fn link_text(text: &str, at: usize) -> Option<(&str, usize)> {
+fn link_text(text: &str, at: usize) -> Option<(&str, Option<&str>, usize)> {
     let bytes = text.as_bytes();
     debug_assert_eq!(bytes.get(at), Some(&b'['));
     let mut depth = 0usize;
@@ -789,6 +809,7 @@ fn link_text(text: &str, at: usize) -> Option<(&str, usize)> {
     let close = close?;
     let inner = &text[at + 1..close];
     let mut next = close + 1;
+    let mut target = None;
     // 紧接着若是 `(`，把地址（含嵌套括号）吃掉。
     if bytes.get(next) == Some(&b'(') {
         let mut paren = 0usize;
@@ -804,6 +825,7 @@ fn link_text(text: &str, at: usize) -> Option<(&str, usize)> {
                     paren -= 1;
                     j += 1;
                     if paren == 0 {
+                        target = Some(&text[next + 1..j - 1]);
                         next = j;
                         break;
                     }
@@ -812,7 +834,7 @@ fn link_text(text: &str, at: usize) -> Option<(&str, usize)> {
             }
         }
     }
-    Some((inner, next))
+    Some((inner, target, next))
 }
 
 /// 从 `at` 起的一段 `*` 能不能构成强调；能则给出 `(内容起, 内容止, 样式, 标记之后的下标)`。
@@ -906,6 +928,25 @@ fn push_span(out: &mut Vec<Inline>, from: usize, to: usize, style: InlineStyle) 
         start: from,
         end: to,
         style,
+        target: None,
+    });
+}
+
+fn push_link_span(
+    out: &mut Vec<Inline>,
+    from: usize,
+    to: usize,
+    style: InlineStyle,
+    target: Option<String>,
+) {
+    if to <= from {
+        return;
+    }
+    out.push(Inline {
+        start: from,
+        end: to,
+        style,
+        target,
     });
 }
 

@@ -830,6 +830,61 @@ fn folded_markdown_pixels_match_a_frame_without_the_hidden_body() {
 // ── 6. Markdown 预览 ─────────────────────────────────────────────────────
 
 #[test]
+fn preview_link_has_a_real_hit_rect_selection_and_underline() {
+    let theme = Theme::ALL[0];
+    let status = to_wide("ok");
+    let document_rows = vec![];
+    let layout = crate::preview::layout(800, 400, 34, 0, 24, 1.0);
+    let rows = vec![PreviewRow {
+        height: 20,
+        baseline: 15,
+        indent: 10,
+        segments: vec![
+            PreviewSegment {
+                units: to_wide("见 "),
+                colour: theme.ui.fg,
+                style: projectdocs_highlight::Style::Default,
+                target: None,
+            },
+            PreviewSegment {
+                units: to_wide("文档"),
+                colour: theme.syntax.get(projectdocs_highlight::Style::Keyword),
+                style: projectdocs_highlight::Style::Keyword,
+                target: Some("docs/说明.md#第二节".into()),
+            },
+        ],
+        ..PreviewRow::default()
+    }];
+    let links = super::preview_links(&rows, &layout, 1.0);
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].target, "docs/说明.md#第二节");
+    assert!(links[0].rect.contains(links[0].rect.left + 1, links[0].rect.top + 1));
+    let panel = super::PreviewPanel {
+        panel: layout.panel,
+        title: to_wide("预览：README.md"),
+        header_height: layout.header_height,
+        rows,
+        links,
+        selected_link: Some(0),
+        ..super::PreviewPanel::default()
+    };
+    let mut frame = blank(&theme, &status, &document_rows);
+    frame.preview = Some(&panel);
+    let (canvas, _) = render(&frame, 800, 400);
+    let rect = panel.links[0].rect;
+    assert_eq!(
+        canvas.at(rect.left + 1, rect.bottom - 1),
+        rgb(theme.ui.prompt_edge),
+        "链接命中区的下边缘必须真的画出下划线"
+    );
+    let selected = (rect.top..rect.bottom).any(|y| {
+        (rect.left..rect.right)
+            .any(|x| canvas.at(x, y) == rgb(theme.ui.selection_bg))
+    });
+    assert!(selected, "选中的链接必须有选中底色");
+}
+
+#[test]
 fn preview_panel_pixels_show_header_code_background_and_content_ink() {
     let theme = Theme::ALL[0];
     let status = to_wide("ok");
@@ -844,6 +899,7 @@ fn preview_panel_pixels_show_header_code_background_and_content_ink() {
             units: to_wide("fn main()"),
             colour: theme.ui.fg,
             style: projectdocs_highlight::Style::Default,
+            target: None,
         }],
         ..PreviewRow::default()
     };
@@ -855,6 +911,7 @@ fn preview_panel_pixels_show_header_code_background_and_content_ink() {
             units: to_wide("hello preview"),
             colour: theme.ui.fg,
             style: projectdocs_highlight::Style::Default,
+            target: None,
         }],
         ..PreviewRow::default()
     };
@@ -867,6 +924,8 @@ fn preview_panel_pixels_show_header_code_background_and_content_ink() {
         scroll: 0,
         total_rows: Some(2),
         empty_reason: None,
+        links: Vec::new(),
+        selected_link: None,
     };
     let mut frame = blank(&theme, &status, &rows);
     frame.preview = Some(&panel);
@@ -946,6 +1005,7 @@ fn preview_rows_paint_their_glyphs_inside_their_own_bands() {
                 units: to_wide("Hxg"),
                 colour: theme.ui.fg,
                 style: projectdocs_highlight::Style::Default,
+                target: None,
             }],
             ..PreviewRow::default()
         };
@@ -963,6 +1023,8 @@ fn preview_rows_paint_their_glyphs_inside_their_own_bands() {
             scroll: 0,
             total_rows: Some(rows.len() as u64),
             empty_reason: None,
+            links: Vec::new(),
+            selected_link: None,
         };
         let mut frame = blank(&theme, &status, &body_rows);
         frame.preview = Some(&panel);

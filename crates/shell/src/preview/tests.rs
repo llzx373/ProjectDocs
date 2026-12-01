@@ -815,6 +815,34 @@ fn inlines_cover_the_whole_string_without_gaps() {
 }
 
 #[test]
+fn links_keep_their_target_without_touching_image_alt_text() {
+    let (text, inlines) = render_inline("读 [指南](docs/说明.md#安装) 与 ![图](a.png)");
+    assert_eq!(text, "读 指南 与 图");
+    let links: Vec<_> = inlines
+        .spans
+        .iter()
+        .filter_map(|span| span.target.as_deref())
+        .collect();
+    assert_eq!(links, vec!["docs/说明.md#安装"]);
+    let guide = inlines
+        .spans
+        .iter()
+        .find(|span| span.target.is_some())
+        .unwrap();
+    assert_eq!(guide.style, InlineStyle::Link);
+    assert_eq!(&text[guide.start..guide.end], "指南");
+
+    let (text, inlines) = render_inline("[**加粗链接**](a.md)");
+    assert_eq!(text, "加粗链接");
+    assert_eq!(inlines.spans.len(), 1);
+    assert_eq!(inlines.spans[0].target.as_deref(), Some("a.md"));
+
+    let (_, plain) = render_inline("[没有目标]");
+    assert!(plain.spans.iter().all(|span| span.target.is_none()));
+    assert!(plain.spans.iter().all(|span| span.style == InlineStyle::Plain));
+}
+
+#[test]
 fn every_inline_style_maps_to_its_highlight_colour() {
     // 0.3 的成果：三个强调样式在 5 套主题里各有一个颜色。这里断言**映射**对得上，
     // 于是「预览用的是什么颜色」由 `theme.syntax.get()` 一处决定。
@@ -824,6 +852,7 @@ fn every_inline_style_maps_to_its_highlight_colour() {
     assert_eq!(InlineStyle::Italic.highlight(), Style::Italic);
     assert_eq!(InlineStyle::BoldItalic.highlight(), Style::BoldItalic);
     assert_eq!(InlineStyle::Code.highlight(), Style::Markup);
+    assert_eq!(InlineStyle::Link.highlight(), Style::Keyword);
     // 字形请求与 `Style::has_bold/has_italic` 同源（一处判据）。
     assert!(InlineStyle::Bold.wants_bold_glyph());
     assert!(!InlineStyle::Bold.wants_italic_glyph());

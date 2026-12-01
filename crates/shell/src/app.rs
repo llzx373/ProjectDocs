@@ -867,6 +867,7 @@ enum NavigationFocus {
     Document,
     Tree,
     Outline,
+    Preview,
 }
 
 #[derive(Clone)]
@@ -1953,6 +1954,7 @@ pub struct PreviewState {
     /// 与 `OutlineState::scroll` 同一个语义（它是显示行，不是缓冲行）：预览的一行是
     /// 「一个块折出来的一段」，与缓冲行的对应由 `fold`-式的换算给出。
     scroll: u64,
+    selected_link: Option<usize>,
     /// 最近一次摊平出来的流（`refresh_preview` 唯一的写入点）。
     flow: crate::preview::Flow,
     /// 最近一次读了多少字节（诊断：`PDC_DEBUG_PREVIEW=1` 与 `--preview-probe`）。
@@ -1993,6 +1995,7 @@ impl PreviewState {
         Self {
             path,
             scroll: 0,
+            selected_link: None,
             flow: crate::preview::Flow::empty(),
             last_read_bytes: 0,
             last_blocks: 0,
@@ -4760,6 +4763,8 @@ fn refresh_preview(run: &mut WindowRun) {
                     scroll,
                     empty_reason: Some("（没有打开的文档）"),
                     total_rows: None,
+                    links: Vec::new(),
+                    selected_link: None,
                 });
                 s.preview_last_layout = layout;
             }
@@ -4863,6 +4868,7 @@ fn refresh_preview(run: &mut WindowRun) {
     let theme_name = with_cell(|c| c.state.as_ref().map(|s| s.theme).unwrap_or_default());
     let theme = theme_name.theme();
     let rows = view::build_preview_rows(&flow, &theme, scale, cols as usize);
+    let links = view::preview_links(&rows, &layout, scale);
     let title = format!(
         "预览：{}{}",
         path.file_name()
@@ -4882,6 +4888,15 @@ fn refresh_preview(run: &mut WindowRun) {
     } else {
         None
     };
+    let selected_link = run.preview.as_mut().and_then(|state| {
+        state
+            .selected_link
+            .map(|selected| selected.min(links.len().saturating_sub(1)))
+            .filter(|_| !links.is_empty())
+    });
+    if let Some(state) = run.preview.as_mut() {
+        state.selected_link = selected_link;
+    }
     with_cell(|c| {
         if let Some(s) = c.state.as_mut() {
             s.preview = Some(view::PreviewPanel {
@@ -4893,6 +4908,8 @@ fn refresh_preview(run: &mut WindowRun) {
                 scroll,
                 empty_reason,
                 total_rows: None,
+                links,
+                selected_link,
             });
             s.preview_last_layout = layout;
         }
@@ -5294,6 +5311,7 @@ fn sync_outline(hwnd: HWND, run: &mut WindowRun) {
 ///   一个拒绝打开预览的键会让用户以为功能坏了。
 /// - **不落盘**（没有「记住预览开关」）：那是跨会话偏好，与大纲不落盘同一条取舍。
 fn open_preview(hwnd: HWND, run: &mut WindowRun) {
+    set_navigation_focus(run, NavigationFocus::Document);
     // **E19**：非 Markdown 与菜单禁用态一致。
     if !active_is_markdown(run) {
         set_save_status(Some("预览只对 Markdown 文档可用".into()));
@@ -5318,6 +5336,7 @@ fn open_preview(hwnd: HWND, run: &mut WindowRun) {
     };
     // **零 IO**：只建一个会话（读发生在 `refresh_preview`，而它只读一小段）。
     run.preview = Some(PreviewState::new(path));
+    set_navigation_focus(run, NavigationFocus::Preview);
     refresh_preview(run);
     // 预览宽度从 0 变成几百像素 ⇒ 整窗脏（与 `open_outline` 同一条理由：正文区
     // 变窄之后，旧内容的每一处都可能已经错位）。
@@ -5334,6 +5353,7 @@ fn open_preview(hwnd: HWND, run: &mut WindowRun) {
 /// 与 `close_outline` 逐字同一条形状：没有后台任务、没有要取消的线程，所以「关掉」
 /// 就是一次赋值 + 一次整窗重绘（正文区变宽，旧内容可能错位）。
 fn close_preview(hwnd: HWND, run: &mut WindowRun) {
+    set_navigation_focus(run, NavigationFocus::Document);
     if run.preview.is_none() {
         // 没开：什么都不做（**不**重绘 —— 一个空动作不该产生一帧）。
         return;
@@ -5393,6 +5413,180 @@ fn preview_scroll(hwnd: HWND, run: &mut WindowRun, lines: i32) {
         }
     });
     invalidate(hwnd, DirtyRegion::body_only());
+}
+
+fn preview_status(hwnd: HWND, run: &mut WindowRun, text: String) {
+    set_save_status(Some(text));
+    update_status_position(hwnd, run);
+    invalidate(hwnd, DirtyRegion::status_only());
+}
+
+fn anchor_in_active(run: &mut WindowRun, anchor: &str) -> Option<u64> {
+    let doc = run.documents.active_mut()?.opened.doc.as_mut()?;
+    let want = doc.len().min(crate::outline::max_bytes() as u64);
+    let bytes = doc
+        .read_range(0, u32::try_from(want).unwrap_or(u32::MAX))
+        .ok()?;
+    crate::markdown_link::anchor_line(&bytes, anchor)
+}
+
+fn open_markdown_target(hwnd: HWND, run: &mut WindowRun, raw: &str) {
+    let Some(source) = run.documents.active().map(|buffer| buffer.path().to_path_buf()) else {
+        return;
+    };
+    let destination = match crate::markdown_link::resolve(&source, raw) {
+        Ok(destination) => destination,
+        Err(error) => {
+            preview_status(hwnd, run, error);
+            return;
+        }
+    };
+    let (path, anchor, outside) = match destination {
+        crate::markdown_link::Destination::Current { anchor } => {
+            (source.clone(), Some(anchor), false)
+        }
+        crate::markdown_link::Destination::File { path, anchor } => {
+            match std::fs::metadata(&path) {
+                Ok(metadata) if metadata.is_file() => {}
+                Ok(_) => {
+                    preview_status(
+                        hwnd,
+                        run,
+                        format!("链接目标不是普通文件：{}", path.display()),
+                    );
+                    return;
+                }
+                Err(error) => {
+                    preview_status(
+                        hwnd,
+                        run,
+                        format!("打不开链接目标 {}：{error}", path.display()),
+                    );
+                    return;
+                }
+            }
+            let outside = !path.starts_with(run.workspace.root());
+            (path, anchor, outside)
+        }
+    };
+    if path != source {
+        let readonly = outside
+            || run.documents.active().is_some_and(|buffer| {
+                buffer
+                    .editing
+                    .as_ref()
+                    .is_some_and(|editing| editing.editor.readonly)
+                    || buffer.doc().is_some_and(|doc| doc.is_read_only())
+            });
+        open_into_window(
+            hwnd,
+            run,
+            &path.to_string_lossy(),
+            readonly,
+            true,
+            None,
+            true,
+        );
+        if run
+            .documents
+            .active()
+            .is_some_and(|buffer| buffer.path() == path && buffer.opened.error.is_some())
+        {
+            preview_status(hwnd, run, format!("打不开链接目标：{}", path.display()));
+            return;
+        }
+    }
+    if outside {
+        if let Some(editing) = run
+            .documents
+            .active_mut()
+            .and_then(|buffer| buffer.editing.as_mut())
+        {
+            editing.editor.readonly = true;
+        }
+    }
+    if let Some(anchor) = anchor {
+        let Some(line) = anchor_in_active(run, &anchor) else {
+            preview_status(hwnd, run, format!("找不到链接锚点：#{anchor}"));
+            return;
+        };
+        locate_active(hwnd, run, line, Some(1));
+        preview_status(hwnd, run, format!("已跳到锚点：#{anchor}"));
+    } else if outside {
+        preview_status(
+            hwnd,
+            run,
+            "已只读打开工作区外文件；工作区根不变".to_string(),
+        );
+    } else {
+        preview_status(hwnd, run, format!("已打开链接：{}", path.display()));
+    }
+    set_navigation_focus(run, NavigationFocus::Document);
+}
+
+fn preview_selected_target(run: &WindowRun) -> Option<String> {
+    let selected = run.preview.as_ref()?.selected_link?;
+    with_cell(|c| {
+        c.state
+            .as_ref()?
+            .preview
+            .as_ref()?
+            .links
+            .get(selected)
+            .map(|link| link.target.clone())
+    })
+}
+
+fn preview_activate_link(hwnd: HWND, run: &mut WindowRun) {
+    if let Some(target) = preview_selected_target(run) {
+        open_markdown_target(hwnd, run, &target);
+    }
+}
+
+fn preview_select_link(hwnd: HWND, run: &mut WindowRun, delta: i32) {
+    let count = with_cell(|c| {
+        c.state
+            .as_ref()
+            .and_then(|s| s.preview.as_ref())
+            .map(|panel| panel.links.len())
+            .unwrap_or(0)
+    });
+    if count == 0 {
+        preview_status(hwnd, run, "当前可见预览里没有链接".into());
+        return;
+    }
+    set_navigation_focus(run, NavigationFocus::Preview);
+    if let Some(state) = run.preview.as_mut() {
+        let current = state.selected_link.unwrap_or(0) as i32;
+        state.selected_link = Some((current + delta).rem_euclid(count as i32) as usize);
+    }
+    with_cell(|c| {
+        if let Some(panel) = c.state.as_mut().and_then(|s| s.preview.as_mut()) {
+            panel.selected_link = run.preview.as_ref().unwrap().selected_link;
+        }
+    });
+    invalidate(hwnd, DirtyRegion::body_only());
+}
+
+fn preview_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32) {
+    set_navigation_focus(run, NavigationFocus::Preview);
+    let hit = with_cell(|c| {
+        let panel = c.state.as_ref()?.preview.as_ref()?;
+        panel
+            .links
+            .iter()
+            .enumerate()
+            .find(|(_, link)| link.rect.contains(x, y))
+            .map(|(index, link)| (index, link.target.clone()))
+    });
+    if let Some((index, target)) = hit {
+        if let Some(state) = run.preview.as_mut() {
+            state.selected_link = Some(index);
+        }
+        open_markdown_target(hwnd, run, &target);
+    } else {
+        invalidate(hwnd, DirtyRegion::body_only());
+    }
 }
 
 /// **批次 4.4**：预览现在跟不跟正文（`false` = 用户在预览上自己滚过）。
@@ -11184,6 +11378,8 @@ pub enum ScrollOp {
     /// **不进** `ScrollRequest`（那个枚举描述的是正文视口）。混在一起会让「在预览上
     /// 滚滚轮、正文跟着动一屏」。
     PreviewScroll(i32),
+    PreviewSelectLink(i32),
+    PreviewActivateLink,
     /// **E15**：鼠标抬起时执行按下的菜单项。
     MenuRelease { x: i32, y: i32 },
     /// **阶段六批次 3（FR-8.4）**：`Alt` / `F10` —— 菜单栏获得焦点。
@@ -11623,11 +11819,27 @@ fn set_navigation_focus(run: &mut WindowRun, focus: NavigationFocus) {
                 }
             }
         }
+        NavigationFocus::Preview => {
+            let has_links = with_cell(|c| {
+                c.state
+                    .as_ref()
+                    .and_then(|s| s.preview.as_ref())
+                    .is_some_and(|panel| !panel.links.is_empty())
+            });
+            if let Some(preview) = run.preview.as_mut() {
+                if preview.selected_link.is_none() && has_links {
+                    preview.selected_link = Some(0);
+                }
+            }
+        }
         NavigationFocus::Document => {}
     }
     with_cell(|c| {
         if let Some(s) = c.state.as_mut() {
             s.navigation_focus = focus;
+            if let Some(panel) = s.preview.as_mut() {
+                panel.selected_link = run.preview.as_ref().and_then(|p| p.selected_link);
+            }
         }
     });
 }
@@ -11645,7 +11857,7 @@ fn sidebar_navigation_available() -> bool {
     with_cell(|c| {
         c.state
             .as_ref()
-            .is_some_and(|s| s.tree.is_some() || s.outline.is_some())
+            .is_some_and(|s| s.tree.is_some() || s.outline.is_some() || s.preview.is_some())
     })
 }
 
@@ -11654,9 +11866,12 @@ fn focus_sidebar(hwnd: HWND, run: &mut WindowRun) {
         run.navigation_focus,
         run.sidebar_open,
         run.outline.is_some(),
+        run.preview.is_some(),
     ) {
-        (NavigationFocus::Document, true, _) => NavigationFocus::Tree,
-        (NavigationFocus::Document, _, true) => NavigationFocus::Outline,
+        (NavigationFocus::Document, true, _, _) => NavigationFocus::Tree,
+        (NavigationFocus::Document, _, true, _) => NavigationFocus::Outline,
+        (NavigationFocus::Document, _, _, true) => NavigationFocus::Preview,
+        (NavigationFocus::Tree | NavigationFocus::Outline, _, _, true) => NavigationFocus::Preview,
         _ => NavigationFocus::Document,
     };
     set_navigation_focus(run, next);
@@ -12162,6 +12377,19 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
                 }
             }
             _ => {}
+        }
+    }
+
+    if !ctrl && !alt && navigation_focus() == NavigationFocus::Preview && preview_open() {
+        let ops = match vk {
+            v if v == K::VK_TAB.0 => {
+                vec![ScrollOp::PreviewSelectLink(if shift { -1 } else { 1 })]
+            }
+            v if v == K::VK_RETURN.0 => vec![ScrollOp::PreviewActivateLink],
+            _ => Vec::new(),
+        };
+        if !ops.is_empty() {
+            return ops;
         }
     }
 
@@ -13082,6 +13310,8 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
         ScrollOp::OpenPreview => open_preview(hwnd, run),
         ScrollOp::ClosePreview => close_preview(hwnd, run),
         ScrollOp::PreviewScroll(lines) => preview_scroll(hwnd, run, lines),
+        ScrollOp::PreviewSelectLink(delta) => preview_select_link(hwnd, run, delta),
+        ScrollOp::PreviewActivateLink => preview_activate_link(hwnd, run),
         // 阶段六批次 3：菜单层。
         ScrollOp::MenuRelease { x, y } => {
             let _ = menu_click(hwnd, run, x, y, false, true);
@@ -14530,6 +14760,9 @@ fn apply_click(
     }
     // **B08**：预览、搜索条、状态栏都是覆盖层；点击不能穿透到正文。
     if preview_contains(run, x, y) {
+        if !drag {
+            preview_click(hwnd, run, x, y);
+        }
         return;
     }
     // **E17**：搜索条右侧按钮先于「整条吞掉」判定。
@@ -22675,6 +22908,135 @@ mod tests {
     }
 
     #[test]
+    fn markdown_link_opens_a_relative_file_at_its_anchor_and_keeps_the_root() {
+        let gate = with_cell_test();
+        let source = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "link-source",
+            ".md",
+            b"# Home\n[open](target.md)\n",
+        );
+        let root = source.path().parent().unwrap().to_path_buf();
+        let directory_owner = projectdocs_testutil::TempDir::new("shell/app", "link-target");
+        let directory = directory_owner.path().to_path_buf();
+        let target = directory.join("目标 文档.md");
+        std::fs::write(&target, "# 一\n# 第二 节\n正文\n").unwrap();
+        let mut run = run_with_one_document(&source);
+        let relative = format!(
+            "<{}/目标 文档.md>#第二 节",
+            directory.file_name().unwrap().to_string_lossy()
+        );
+        open_markdown_target(hwnd_null(), &mut run, &relative);
+        assert_eq!(run.documents.active().unwrap().path(), target.as_path());
+        assert_eq!(run.workspace.root(), root.as_path());
+        assert_eq!(
+            run.documents
+                .active()
+                .and_then(|buffer| buffer.editing.as_ref())
+                .map(|editing| editing.editor.offset()),
+            Some(6)
+        );
+
+        let outside = projectdocs_testutil::TempDir::new("shell-outside", "link");
+        let outside_file = outside.write("outside.txt", b"read only\n");
+        open_markdown_target(hwnd_null(), &mut run, &outside_file.to_string_lossy());
+        assert_eq!(run.documents.active().unwrap().path(), outside_file.as_path());
+        assert_eq!(run.workspace.root(), root.as_path());
+        assert!(run
+            .documents
+            .active()
+            .and_then(|buffer| buffer.editing.as_ref())
+            .is_some_and(|editing| editing.editor.readonly));
+        run.documents
+            .active_mut()
+            .and_then(|buffer| buffer.editing.as_mut())
+            .unwrap()
+            .editor
+            .readonly = false;
+        open_markdown_target(hwnd_null(), &mut run, &outside_file.to_string_lossy());
+        assert!(run
+            .documents
+            .active()
+            .and_then(|buffer| buffer.editing.as_ref())
+            .is_some_and(|editing| editing.editor.readonly));
+        drop(run);
+        drop(gate);
+    }
+
+    #[test]
+    fn markdown_link_rejects_protocols_missing_files_and_directories_visibly() {
+        let gate = with_cell_test();
+        let source = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "link-errors",
+            ".md",
+            b"# Home\n",
+        );
+        let mut run = run_with_one_document(&source);
+        let original = source.path().to_path_buf();
+        let count = run.documents.len();
+        for target in [
+            "https://example.com".to_string(),
+            "definitely-missing.md".to_string(),
+            ".".to_string(),
+            "bad\0.md".to_string(),
+        ] {
+            open_markdown_target(hwnd_null(), &mut run, &target);
+            assert_eq!(run.documents.active().unwrap().path(), original.as_path());
+            assert_eq!(run.documents.len(), count);
+            assert!(with_cell(|c| c
+                .state
+                .as_ref()
+                .and_then(|state| state.save_status.as_ref())
+                .is_some_and(|status| !status.is_empty())));
+        }
+        drop(gate);
+    }
+
+    #[test]
+    fn preview_link_can_be_selected_and_opened_with_the_keyboard() {
+        let gate = with_cell_test();
+        let source = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "link-keyboard",
+            ".md",
+            b"# Home\n",
+        );
+        let target = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "link-keyboard-target",
+            ".txt",
+            b"target\n",
+        );
+        let mut run = run_with_preview(&source);
+        with_cell(|c| {
+            c.state.as_mut().unwrap().preview = Some(view::PreviewPanel {
+                links: vec![view::PreviewLink {
+                    target: target.str().to_string(),
+                    rect: crate::preview::Rect {
+                        left: 10,
+                        top: 10,
+                        right: 100,
+                        bottom: 30,
+                    },
+                }],
+                ..view::PreviewPanel::default()
+            });
+        });
+        focus_sidebar(hwnd_null(), &mut run);
+        assert_eq!(run.navigation_focus, NavigationFocus::Preview);
+        use windows::Win32::UI::Input::KeyboardAndMouse as K;
+        assert_eq!(
+            key_ops(K::VK_TAB.0, false, false, false, false),
+            vec![ScrollOp::PreviewSelectLink(1)]
+        );
+        run_op(hwnd_null(), &mut run, ScrollOp::PreviewActivateLink);
+        assert_eq!(run.documents.active().unwrap().path(), target.path());
+        assert_eq!(run.navigation_focus, NavigationFocus::Document);
+        drop(gate);
+    }
+
+    #[test]
     fn search_bar_click_is_swallowed() {
         // **B08**：点搜索条那一条不能漏进正文。
         let gate = with_cell_test();
@@ -25190,6 +25552,8 @@ mod tests {
                 scroll: 0,
                 total_rows: None,
                 empty_reason: None,
+                links: Vec::new(),
+                selected_link: None,
             });
         });
         use windows::Win32::UI::Input::KeyboardAndMouse as K;
