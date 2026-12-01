@@ -1593,6 +1593,8 @@ pub struct WindowRun {
     ///
     /// 容器本身在 `crate::documents`，见那里关于不变量 I1–I6 的说明。
     pub documents: crate::documents::Documents,
+    /// 窗口级工作区根。切换文档不改变它；目录入口由 C04 接入。
+    pub workspace: crate::workspace::Workspace,
     /// 本次采用的分层顺序。
     pub layer: Layer,
     /// **阶段六批次 1（FR-8.10）**：窗口 chrome 模式（`classic` / `modern`）。
@@ -3515,7 +3517,7 @@ fn open_quick_open(hwnd: HWND, run: &mut WindowRun) {
     // 一个 ≤ 30 行的文件 + ≤ 30 次 `symlink_metadata`，实测几十微秒。为它起线程
     // 要多一次消息往返（与清单扫描那种 0.36 s 的事完全不同量级）。所以它与
     // 「先让浮层出现」在同一次调用里，而浮层的候选在下一帧就有了。
-    let workspace = recent_workspace_for(run, &root);
+    let workspace = recent_workspace_for(run);
     let dir = crate::recent::recent_dir();
     let list = crate::recent::load(&dir, &workspace).unwrap_or_else(crate::recent::List::empty);
     run.recent = Some(RecentState { workspace, list });
@@ -3600,7 +3602,7 @@ where
         })
 }
 
-/// 快速打开的根目录：**当前文档所在目录**（不读目录就能算出来）。
+/// 快速打开直接读取窗口级 Workspace 根，不因当前文档变化而漂移。
 ///
 /// 与 `workspace_root_for_tree` 同一条判断，**直接复用那个函数**而不是复制一份：
 /// 「这个项目的根在哪儿」如果两处各算一次，用户就会看到「文件树在 A、快速打开
@@ -5240,25 +5242,9 @@ fn sync_preview(hwnd: HWND, run: &mut WindowRun) {
     invalidate(hwnd, DirtyRegion::whole());
 }
 
-/// **批次 2.4（FR-6.3）**：最近文件用的工作区（与快速打开的根**同源**）。
-///
-/// # 为什么它要多收一个 `root`
-///
-/// `root` 是 `quick_root_for` 已经算好的那一个（= `workspace_root_for_tree`）。
-/// 传进来而不是再算一遍：「同一个项目」这件事不该有两份推导 —— 两份一旦分叉，
-/// 用户就会看到「文件树在 A、最近文件在 B」，而那是最难解释的一类不一致。
-///
-/// # 与 `recent::workspace_of` 的分工
-///
-/// 那个函数回答的是纯逻辑问题（给定文件/树根/cwd，工作区是谁）；这里的职责是
-/// **把运行期的事实取出来喂给它**：当前文档的路径、文件树的根。
-/// 树没建过时 `root` 就是「当前文档的父目录」；建过时它是树的根 —— 两者都比
-/// `recent::workspace_of(None, …)` 的回退（`cwd`）更具体，所以直接拿它兜底。
-fn recent_workspace_for(run: &WindowRun, root: &std::path::Path) -> std::path::PathBuf {
-    let file = run.documents.active().map(|b| b.path().to_path_buf());
-    let tree_root = run.tree.as_ref().map(|t| t.root().to_path_buf());
-    let fallback = tree_root.unwrap_or_else(|| root.to_path_buf());
-    crate::recent::workspace_of(file.as_deref(), Some(&fallback), &fallback)
+/// 最近文件与文件树、快速打开、项目搜索都直接读 `WindowRun.workspace`。
+fn recent_workspace_for(run: &WindowRun) -> std::path::PathBuf {
+    run.workspace.root().to_path_buf()
 }
 
 /// 关掉快速打开（`Esc` / 成功打开 / 窗口关闭）。
@@ -7091,6 +7077,10 @@ pub fn run_window(
     let mut run = WindowRun {
         hwnd,
         documents: crate::documents::Documents::single(buffer),
+        workspace: crate::workspace::Workspace::from_file(
+            std::path::Path::new(path),
+            &std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+        ),
         layer,
         // **阶段六批次 1**：模式在进程生命周期里不变，这里存一份权威值。
         chrome,
@@ -7482,18 +7472,14 @@ fn start_of_view_top(opened: &mut OpenResult) -> u64 {
 ///
 /// # 它做的四件事（顺序不能反）
 ///
-/// 1. **算工作区**（[`crate::recent::workspace_of`]）—— 纯字符串，零 IO；
+/// 1. **读工作区**（[`crate::workspace::Workspace`]）—— 窗口级根，零 IO；
 /// 2. 若手上没有列表、或手上的列表属于**别的工作区**，读一次
 ///    （[`crate::recent::load`]：一个文件 + ≤30 次 `symlink_metadata`）；
 /// 3. `touch` 一次（已在第一位就不算变）；
 /// 4. 变了才写（[`crate::recent::write`]：一次 `tmp` + 一次 `rename`）。
 ///
-/// # 为什么用「打开过的那个工作区」而不是「现在的工作区」
-///
-/// 用户在 `Ctrl+P` 浮层里从 A 目录打开了一个 B 目录的文件：那一次触碰该记在
-/// **A**（因为那次快速打开的候选是从 A 读来的），而工作区在 `open_into_window`
-/// 之后才变成 B。工作区在这里从**文件**重新算一次 —— 于是「记在哪」只由
-/// 「打开了什么」决定，与「之前手上是谁」无关。
+/// 最近文件记在当前窗口的 Workspace 根下。打开其它目录里的文件不会改变根；
+/// 需要切换最近列表时，必须使用 C04 的显式工作区入口。
 ///
 /// # 失败是静默的（NFR-3.1）
 ///
@@ -7506,10 +7492,8 @@ fn record_recent_file(run: &mut WindowRun, path: Option<&std::path::Path>) {
     };
     // **存储目录在这里取一次**，然后交给 `record_recent_in`。
     //
-    // 生产路径上唯一的调用点就是这里。测试**不调**它（它要读 `%LOCALAPPDATA%`），
-    // 而是调 `record_recent_in` 并传 `.pdc-tmp/` 下的沙箱目录 —— 与
-    // `recovery` 的 `write` / `write_in` 同一条纪律。
-    // **E04**：测试可注入目录；生产走 `%LOCALAPPDATA%`。
+    // 纯存储测试调 `record_recent_in`；走完整打开链路的 app 测试用线程局部
+    // `recent.store` 覆盖。生产仍读 `%LOCALAPPDATA%`。
     let dir = run
         .recent_store
         .clone()
@@ -7537,9 +7521,7 @@ pub fn record_startup_recent(run: &mut WindowRun) {
 /// `.pdc-tmp/recent-<名字>-<pid>/`，生产传真实目录 —— 于是那几条接线测试
 /// 既走的是**同一份**逻辑，又不在用户的真实目录里留任何东西。
 fn record_recent_in(run: &mut WindowRun, dir: &std::path::Path, path: &std::path::Path) {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let tree_root = run.tree.as_ref().map(|t| t.root().to_path_buf());
-    let workspace = crate::recent::workspace_of(Some(path), tree_root.as_deref(), &cwd);
+    let workspace = run.workspace.root().to_path_buf();
     let stale = run.recent.as_ref().is_some_and(|r| {
         crate::recent::workspace_key(&r.workspace) != crate::recent::workspace_key(&workspace)
     });
@@ -16465,26 +16447,18 @@ fn toggle_sidebar(hwnd: HWND, run: &mut WindowRun) {
     invalidate(hwnd, DirtyRegion::whole());
 }
 
-/// 文件树的根目录：当前文档所在目录（**不读目录**就能算出来）。
+/// 文件树、快速打开和项目搜索共用的窗口级根；切换标签不改变它。
 ///
-/// # 为什么是「当前文档的父目录」而不是「进程的工作目录」
+/// 初始根来自第一个文件的父目录；显式改根由 C04 接入。
 ///
 /// 用户双击 `editor run.ps1` 时，工作目录可能是 `C:\Windows\System32`（资源管理器
-/// 的默认），而他要看的是 `F:\srcs\ProjectDocs`。当前文档的路径是**确定的**、
+/// 的默认），而他要看的是 `F:\srcs\ProjectDocs`。首个文档的路径是**确定的**、
 /// 且用户刚刚才指出过它 —— 那才是「这里是我的项目」最可靠的信号。
 ///
 /// 取不到时退回工作目录；再取不到退回 `.`（`Tree::open` 会给出一个「打不开」
 /// 的错误行，那是可见的降级，不是 panic）。
 fn workspace_root_for_tree(run: &WindowRun) -> std::path::PathBuf {
-    if let Some(dir) = run
-        .documents
-        .active()
-        .and_then(|b| b.path().parent())
-        .filter(|p| !p.as_os_str().is_empty())
-    {
-        return dir.to_path_buf();
-    }
-    std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+    run.workspace.root().to_path_buf()
 }
 
 /// **批次 2.1**：重算侧边栏**要画的内容**，写进 `AppState::tree`。
@@ -18919,6 +18893,10 @@ mod tests {
             // 窗口句柄在测试里用不到：下面只调不碰 GDI 的那几个函数。
             hwnd: HWND(std::ptr::null_mut()),
             documents: crate::documents::Documents::single(buffer),
+            workspace: crate::workspace::Workspace::from_file(
+                file.path(),
+                &std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+            ),
             layer: Layer::Eager,
             // **阶段六批次 1**：测试走 classic —— 与生产缺省一致，
             // 于是这些测试测的仍是「今天那条路径」。
@@ -24978,7 +24956,9 @@ mod tests {
             "读回磁盘上的两份，再把刚触碰的 a 提到第一位"
         );
         // 文件真的在沙箱里（而不是别处）。
-        let stored = store.path().join(crate::recent::file_name(ws.path()));
+        let stored = store
+            .path()
+            .join(crate::recent::file_name(run.workspace.root()));
         assert!(stored.is_file(), "沙箱里应当有一个 {} 文件", stored.display());
         assert!(
             !stored.to_string_lossy().contains("LOCALAPPDATA"),
@@ -26571,6 +26551,70 @@ mod tests {
         assert!(
             run.outline.as_ref().unwrap().scroll < 10_000,
             "重算时必须夹紧越界的滚动位置 —— 这条同时证明 refresh_outline 真的跑了"
+        );
+        drop(gate);
+    }
+    #[test]
+    fn switching_to_a_nested_file_keeps_every_workspace_root_stable() {
+        let gate = with_cell_test();
+        let first = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "workspace-root",
+            ".md",
+            b"# root\n",
+        );
+        let nested = projectdocs_testutil::TempPath::with_ext(
+            "shell/app/workspace/nested",
+            "workspace-child",
+            ".rs",
+            b"fn main() {}\n",
+        );
+        let backup = projectdocs_testutil::TempDir::new("shell/app", "workspace-backup");
+        let _backup_override =
+            crate::test_support::override_directory("recovery.backup", backup.path());
+        let mut run = run_for_sidebar_tests(&first);
+        let root = run.workspace.root().to_path_buf();
+        assert_ne!(root, nested.path().parent().unwrap());
+
+        toggle_sidebar(hwnd_null(), &mut run);
+        let tree_root = run.tree.as_ref().unwrap().root().to_path_buf();
+        open_results(hwnd_null(), &mut run);
+        let results_root = run
+            .results
+            .as_ref()
+            .unwrap()
+            .list
+            .lock()
+            .unwrap()
+            .root()
+            .to_path_buf();
+        assert_eq!(tree_root, root);
+        assert_eq!(results_root, root);
+        assert_eq!(quick_root_for(&run), root);
+        assert_eq!(recent_workspace_for(&run), root);
+
+        assert!(open_into_window(
+            hwnd_null(),
+            &mut run,
+            nested.str(),
+            false,
+            false,
+            None,
+            false,
+        ));
+        assert_eq!(run.workspace.root(), root);
+        assert_eq!(run.tree.as_ref().unwrap().root(), root);
+        assert_eq!(quick_root_for(&run), root);
+        assert_eq!(recent_workspace_for(&run), root);
+        assert_eq!(
+            run.results
+                .as_ref()
+                .unwrap()
+                .list
+                .lock()
+                .unwrap()
+                .root(),
+            root
         );
         drop(gate);
     }

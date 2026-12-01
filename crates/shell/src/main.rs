@@ -200,6 +200,7 @@ mod traverse;
 mod theme;
 mod tsf;
 mod view;
+mod workspace;
 
 use args::{Action, ParsedArgs};
 
