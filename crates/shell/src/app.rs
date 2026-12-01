@@ -1525,8 +1525,7 @@ impl AppState {
             // **批次 4.3**：启动时没有预览面板（与 `WindowRun::preview: None` 同一件事）。
             preview: None,
             preview_last_layout: crate::preview::Layout::default(),
-            // **P1**：启动时没有设置页 —— 连 `settings.txt` 都没读过（那一读发生在
-            // `open_settings`）。与 `preview: None` 同一个形状：一个 `None` 值，零次 IO。
+            // 启动时没有设置页；首帧偏好已由启动路径读入，打开页面时才建编辑器快照。
             settings: None,
             settings_last_layout: crate::settings_page::Layout::default(),
             settings_focus: crate::settings_page::Focus::Search,
@@ -1657,6 +1656,8 @@ pub struct WindowRun {
     reload_cursor: usize,
     /// 窗口级工作区根。切换文档不改变它；目录入口由 C04 接入。
     pub workspace: crate::workspace::Workspace,
+    /// 工作区是否已由 --edit、设置或“允许编辑”命令显式解锁。
+    edit_allowed: bool,
     /// 本次采用的分层顺序。
     pub layer: Layer,
     /// **阶段六批次 1（FR-8.10）**：窗口 chrome 模式（`classic` / `modern`）。
@@ -3330,6 +3331,7 @@ fn apply_setting_live(
             }
         }
         ("wrap", Value::Bool(on)) => set_wrap_live(hwnd, run, *on),
+        ("reader.default_read_only", Value::Bool(on)) => run.edit_allowed = !on,
         // **P2**：两项运行时偏好。滚轮行数只改字段（下一次滚动就读到新值）；
         // 光标闪烁要重装定时器 —— 旧的 `Drop` 会 `KillTimer`，所以必须先清空。
         ("mouse_wheel_lines", Value::Int(n)) => run.wheel_lines = *n as i32,
@@ -5695,14 +5697,7 @@ fn open_markdown_target(hwnd: HWND, run: &mut WindowRun, raw: &str) {
         }
     };
     if path != source {
-        let readonly = outside
-            || run.documents.active().is_some_and(|buffer| {
-                buffer
-                    .editing
-                    .as_ref()
-                    .is_some_and(|editing| editing.editor.readonly)
-                    || buffer.doc().is_some_and(|doc| doc.is_read_only())
-            });
+        let readonly = outside;
         open_into_window(
             hwnd,
             run,
@@ -6659,11 +6654,7 @@ fn open_selected_quick_file(hwnd: HWND, run: &mut WindowRun) {
         }
     };
     // 只读口径与侧边栏点文件**完全相同**（用户在只读会话里不给第二个文件写入能力）。
-    let readonly = run
-        .documents
-        .active()
-        .and_then(|b| b.editing.as_ref())
-        .is_some_and(|e| e.editor.readonly);
+    let readonly = !run.edit_allowed;
     close_quick_open(hwnd, run);
     open_into_window(hwnd, run, &path, readonly, true, None, true);
     // **跳转走的是与 `Ctrl+G` / `editor a.txt:12` 完全相同的那一条**：
@@ -6713,11 +6704,7 @@ fn open_selected_recent_file(hwnd: HWND, run: &mut WindowRun, row: usize) {
         return;
     };
     // 只读口径与侧边栏点文件**完全相同**（用户在只读会话里不给第二个文件写入能力）。
-    let readonly = run
-        .documents
-        .active()
-        .and_then(|b| b.editing.as_ref())
-        .is_some_and(|e| e.editor.readonly);
+    let readonly = !run.edit_allowed;
     close_quick_open(hwnd, run);
     open_into_window(
         hwnd,
@@ -7533,11 +7520,7 @@ fn results_confirm(hwnd: HWND, run: &mut WindowRun) {
     let path = nav.path.to_string_lossy().into_owned();
     // 只读口径与侧边栏 / 快速打开**完全相同**（用户在只读会话里不给第二个文件
     // 写入能力）。
-    let readonly = run
-        .documents
-        .active()
-        .and_then(|b| b.editing.as_ref())
-        .is_some_and(|e| e.editor.readonly);
+    let readonly = !run.edit_allowed;
     // ② 打开（已开着就切过去）+ 滚到那一行 —— **与 `Ctrl+G` 同一条路径**。
     open_into_window(hwnd, run, &path, readonly, true, None, true);
     apply_scroll(hwnd, run, crate::scroll::ScrollRequest::ToLine(nav.line));
@@ -7936,6 +7919,7 @@ pub fn run_window(
         documents: crate::documents::Documents::single(buffer),
         reload_cursor: 0,
         workspace,
+        edit_allowed: !readonly,
         layer,
         // **阶段六批次 1**：模式在进程生命周期里不变，这里存一份权威值。
         chrome,
@@ -7975,8 +7959,7 @@ pub fn run_window(
         // **批次 4.3**：启动时**没有**预览 —— 一次 `read_range` 都没发过。
         // `main::tests::the_startup_path_never_reads_anything_for_the_preview` 钉住它。
         preview: None,
-        // **P1**：启动时**没有**设置页 —— `settings.txt` 一次都没读过
-        // （那一读发生在 `open_settings`，即用户按 `Ctrl+,` 之后）。
+        // 启动时没有设置页对象；首帧偏好已经装配，打开页面时才创建可编辑快照。
         settings: None,
         // **P2**：写通道同样只在页面打开时存在。
         settings_store: None,
@@ -8184,6 +8167,7 @@ pub fn open_into_window(
     manual_tier: Option<projectdocs_text::Tier>,
     record_recent: bool,
 ) -> bool {
+    let readonly = readonly || !run.edit_allowed;
     let target = std::path::PathBuf::from(path);
     // ① 已经开着：切过去。判据用**全路径相等**（`Documents::position_of` 的语义）。
     //
@@ -9806,9 +9790,11 @@ fn build_editing(opened: &mut OpenResult, readonly: bool) -> Option<Editing> {
         .conformance
         .as_ref()
         .map_or(projectdocs_text::Lang::PlainText, |c| c.lang);
-    // `Prefs::from_env` 读两次环境变量；它在这里**只发生一次**（打开路径上），
-    // 不在按键路径上。
-    let indent = crate::indent::Prefs::from_env().style(indent_lang);
+    // 环境变量 > settings.txt > 语言默认；只在打开时读取，不进入按键热路径。
+    let settings = crate::settings::load().unwrap_or_default();
+    let indent = crate::indent::Prefs::from_env()
+        .with_file(&settings)
+        .style(indent_lang);
     Some(Editing {
         editor: crate::editor::Editor::new(start, eol, readonly),
         last_reflow_us: 0,
@@ -11412,6 +11398,8 @@ pub enum ScrollOp {
     OpenFile,
     /// **C04**：选择并打开一个工作区目录。
     OpenWorkspace,
+    /// **C16**：显式允许当前工作区与当前文档编辑。
+    AllowEdit,
     /// **E10**：拖放进来的一批路径。
     OpenPaths(Vec<std::path::PathBuf>),
     /// **D04**：新建临时无标题文档。
@@ -13186,6 +13174,7 @@ fn command_context(run: &WindowRun) -> crate::commands::CommandContext {
         wrap: active
             .and_then(|b| b.opened.view.wrap_columns())
             .is_some(),
+        edit_allowed: run.edit_allowed,
     }
 }
 
@@ -13428,6 +13417,32 @@ fn close_menu(hwnd: HWND) {
 /// 菜单项与快捷键必须走**同一条**动作路径：`Command::ops()` 产出的就是
 /// `key_ops` 会产出的那些 `ScrollOp`。任何「菜单直接改文档」的捷径都会让
 /// 「点击与快捷键行为一致」这条验收失败。
+fn allow_edit(hwnd: HWND, run: &mut WindowRun) {
+    run.edit_allowed = true;
+    let mut external = false;
+    if let Some(buffer) = run.documents.active_mut() {
+        if buffer.path().starts_with(run.workspace.root()) {
+            if let Some(doc) = buffer.doc_mut() {
+                doc.set_read_only(false);
+            }
+            if let Some(editing) = buffer.editing.as_mut() {
+                editing.editor.readonly = false;
+            }
+        } else {
+            external = true;
+        }
+    }
+    set_save_status(Some(if external {
+        "已允许编辑工作区；工作区外文档仍保持只读".to_string()
+    } else {
+        "已允许编辑：正文输入、IME 与粘贴已解锁".to_string()
+    }));
+    refresh_title(hwnd, run);
+    refresh_tabs(run);
+    publish_toolbar_ctx(hwnd, run);
+    invalidate(hwnd, DirtyRegion::whole());
+}
+
 fn dispatch_command(hwnd: HWND, run: &mut WindowRun, command: crate::commands::Command) {
     // 菜单执行完就结束（菜单不是常驻模式，见 PLAN §4.6）。
     close_menu(hwnd);
@@ -13473,6 +13488,7 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
         ScrollOp::RefreshTreeFromDisk => refresh_tree_from_disk(hwnd, run),
         ScrollOp::OpenFile => open_file_dialog(hwnd, run),
         ScrollOp::OpenWorkspace => open_workspace_dialog(hwnd, run),
+        ScrollOp::AllowEdit => allow_edit(hwnd, run),
         ScrollOp::OpenPaths(paths) => {
             for path in paths {
                 if path.is_dir() {
@@ -17950,11 +17966,7 @@ fn tree_click(hwnd: HWND, run: &mut WindowRun, row: usize) {
         // 所以连续点几个文件会得到一排标签 —— 那正是用户想要的。
         // 只读开关沿用「当前文档」的口径：用户在只读会话里不给第二个文件写入能力
         // （与 `main` 里追加额外文件时的判据相同）。
-        let readonly = run
-            .documents
-            .active()
-            .and_then(|b| b.editing.as_ref())
-            .is_some_and(|e| e.editor.readonly);
+        let readonly = !run.edit_allowed;
         open_into_window(
             hwnd,
             run,
@@ -20417,6 +20429,7 @@ mod tests {
                 file.path(),
                 &std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
             ),
+            edit_allowed: true,
             layer: Layer::Eager,
             // **阶段六批次 1**：测试走 classic —— 与生产缺省一致，
             // 于是这些测试测的仍是「今天那条路径」。
@@ -22622,6 +22635,48 @@ mod tests {
         let _ = std::fs::remove_file(clean_shadow);
         let _ = std::fs::remove_file(dirty_shadow);
         let _ = std::fs::remove_file(gone);
+        drop(gate);
+    }
+
+    #[test]
+    fn reading_mode_blocks_input_and_allow_edit_unlocks_current_and_future_files() {
+        let gate = with_cell_test();
+        let first = projectdocs_testutil::TempPath::with_ext(
+            "shell/app", "reader-lock-first", ".txt", b"first\n",
+        );
+        let second = projectdocs_testutil::TempPath::with_ext(
+            "shell/app", "reader-lock-second", ".txt", b"second\n",
+        );
+        let third = projectdocs_testutil::TempPath::with_ext(
+            "shell/app", "reader-lock-third", ".txt", b"third\n",
+        );
+        let mut run = run_with_one_document(&first);
+        run.edit_allowed = false;
+        run.documents.active_mut().unwrap().doc_mut().unwrap().set_read_only(true);
+        run.documents.active_mut().unwrap().editing.as_mut().unwrap().editor.readonly = true;
+
+        apply_edit(run.hwnd, &mut run, EditKey::TypeChar('x'));
+        run_op(run.hwnd, &mut run, ScrollOp::CommitText("中文".into()));
+        apply_edit(run.hwnd, &mut run, EditKey::Paste);
+        assert_eq!(run.documents.active().unwrap().doc().unwrap().len(), 6);
+        assert!(!run.documents.active().unwrap().is_dirty());
+
+        assert!(open_into_window(
+            run.hwnd, &mut run, second.str(), false, false, None, false,
+        ));
+        assert!(run.documents.active().unwrap().doc().unwrap().is_read_only());
+        run_op(run.hwnd, &mut run, ScrollOp::AllowEdit);
+        assert!(run.edit_allowed);
+        assert!(!run.documents.active().unwrap().doc().unwrap().is_read_only());
+        assert!(!run.documents.active().unwrap().editing.as_ref().unwrap().editor.readonly);
+
+        apply_edit(run.hwnd, &mut run, EditKey::TypeChar('x'));
+        run_op(run.hwnd, &mut run, ScrollOp::CommitText("中文".into()));
+        assert!(run.documents.active().unwrap().is_dirty());
+        assert!(open_into_window(
+            run.hwnd, &mut run, third.str(), false, false, None, false,
+        ));
+        assert!(!run.documents.active().unwrap().doc().unwrap().is_read_only());
         drop(gate);
     }
 

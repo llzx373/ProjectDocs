@@ -113,7 +113,9 @@ ProjectDocs editor {VERSION} — 启动极快、打开时间与文件大小无�
       --startuptime      输出启动各阶段耗时（见下方「输出」）    [退出 0]
       --json             所有诊断输出改成一行 JSON 写到 stdout  [退出 0/1]
       --wait             阻塞到窗口关闭才退出（供外部工具调用）  [退出 0/1]
-      --readonly         以只读方式打开
+      --readonly         强制以只读方式打开（优先级高于 --edit）
+      --edit             显式允许正文编辑；默认工作区为安全只读模式
+                         也可在「文件 > 允许编辑」中解锁；reader.default_read_only 可保存偏好
       --no-index         不建行索引（状态栏不显示行数；给「只想看文字」用）
       --tier <档位>      手动指定降级档位：full | viewport | structural | plain
                          （SPEC §8.2：用户可手动切换，状态栏显示当前档位）
@@ -122,6 +124,7 @@ ProjectDocs editor {VERSION} — 启动极快、打开时间与文件大小无�
                          classic = 系统标题栏 + 正文区顶部的标签栏（旧外观）。
                          也可用 PDC_CHROME 环境变量给同一个值。
       --wrap             启用自动换行（列宽 = 窗口正文列数；Alt+Z 运行时开关）
+                         优先级：CLI > PDC_WRAP > settings.txt 的 wrap > 默认关闭
       --wrap-columns <N> 指定换行列宽（隐含 --wrap；与 --wrap-probe 共用）
       --diff <a> <b>     输出 a → b 的行级统一 diff，不开窗口
                          成功即退出 0（文件相同也是 0；差异由输出表达）。

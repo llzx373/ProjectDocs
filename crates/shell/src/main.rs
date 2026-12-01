@@ -463,14 +463,8 @@ fn main() -> ExitCode {
     };
     trace.mark("args_parsed");
 
-    // **阶段四 1.1d**：`--wrap` / `--wrap-columns` 把偏好交给打开路径。
-    // `--wrap-columns` 隐含启用（探针与编辑器共用同一个取值）。
-    if parsed.wrap || parsed.wrap_columns.is_some() {
-        app::set_wrap_pref(match parsed.wrap_columns {
-            Some(n) => app::WrapPref::Fixed(n),
-            None => app::WrapPref::Auto,
-        });
-    }
+    // CLI > PDC_WRAP > settings.txt > 默认；`--wrap-columns` 隐含启用。
+    configure_wrap(&parsed);
 
     // **阶段六批次 1（FR-8.10）**：`--chrome-probe` —— chrome 几何的无屏幕实测。
     //
@@ -574,8 +568,8 @@ fn main() -> ExitCode {
             let interactive = !stdio.is_redirected()
                 && !parsed.json
                 && !parsed.startuptime
-                // `--readonly` 的空文档没有意义（没法保存），那就仍然报用法。
-                && !parsed.readonly;
+                // 默认阅读模式不创建可编辑空白文档；显式 --edit 才走这条路径。
+                && !effective_readonly(&parsed);
 
             if interactive {
                 // 空的无标题文档。
@@ -3240,6 +3234,40 @@ fn timeline_prologue(
     }
 }
 
+fn readonly_from_settings(parsed: &ParsedArgs, settings: &settings::Settings) -> bool {
+    parsed.readonly
+        || (!parsed.edit && settings_schema::bool_or(settings, "reader.default_read_only", true))
+}
+
+fn effective_readonly(parsed: &ParsedArgs) -> bool {
+    readonly_from_settings(parsed, &settings::load().unwrap_or_default())
+}
+
+fn wrap_from_sources(
+    parsed: &ParsedArgs,
+    env: Option<&str>,
+    settings: &settings::Settings,
+) -> app::WrapPref {
+    if parsed.wrap || parsed.wrap_columns.is_some() {
+        return match parsed.wrap_columns {
+            Some(n) => app::WrapPref::Fixed(n),
+            None => app::WrapPref::Auto,
+        };
+    }
+    match env.and_then(indent::parse_bool) {
+        Some(true) => app::WrapPref::Auto,
+        Some(false) => app::WrapPref::Off,
+        None if settings_schema::bool_or(settings, "wrap", false) => app::WrapPref::Auto,
+        None => app::WrapPref::Off,
+    }
+}
+
+fn configure_wrap(parsed: &ParsedArgs) {
+    let settings = settings::load().unwrap_or_default();
+    let env = std::env::var("PDC_WRAP").ok();
+    app::set_wrap_pref(wrap_from_sources(parsed, env.as_deref(), &settings));
+}
+
 /// 打开文件并显示窗口。返回进程退出码。
 fn run(path: &str, parsed: &ParsedArgs, trace: &mut StartupTrace) -> ExitCode {
     run_with_title(path, path, parsed, trace)
@@ -3258,6 +3286,7 @@ fn run_with_title(
     // `文件:行` 与隐藏的 `--goto-line` 都收敛到 1 基行号，再由下面统一走
     // `ScrollRequest::ToLine`（= `Ctrl+G` 的同一条路径）。
     let start_line = args::start_line(parsed);
+    let readonly = effective_readonly(parsed);
 
     let mut metrics = report::RunMetrics {
         path: path.to_string(),
@@ -3321,7 +3350,7 @@ fn run_with_title(
     match app::run_window(
         &title,
         layer,
-        parsed.readonly,
+        readonly,
         !parsed.no_index,
         parsed.tier,
         path,
@@ -3391,7 +3420,7 @@ fn run_with_title(
                         run.hwnd,
                         &mut run,
                         extra,
-                        parsed.readonly,
+                        readonly,
                         !parsed.no_index,
                         parsed.tier,
                         true,

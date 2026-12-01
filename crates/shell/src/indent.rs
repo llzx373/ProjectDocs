@@ -28,27 +28,12 @@
 //! 不该被「随便按了个键」解雇。把 `Tab` 加进去只会让这两层的语义无谓地变宽，
 //! 且没有任何需求要求它 —— 本批次只补「正文模式下 `Tab` 无行为」这一个缺口。
 //!
-//! # 为什么配置走环境变量，而不是命令行参数
+//! # 配置优先级
 //!
-//! 仓库里已经有两套「可配置」的做法，而且分工很清楚：
-//!
-//! - **改行为的开关**（`--readonly` / `--tier` / `--json`）走 `crate::args`，因为它们
-//!   是**一次调用**的性质（脚本给这个文件加 `--tier plain`，不该影响下一次打开）；
-//! - **用户偏好**（`PDC_LAYER` / `PDC_T1_HINT_MS` / `PDC_DEBUG_*`）走环境变量，
-//!   因为它们属于**这个人这台机器**，不是这一次调用。
-//!
-//! 缩进宽度与「Tab 还是空格」是后者：它跨文件、跨调用保持不变，而且
-//! **`key_ops` 拿不到 `ParsedArgs`**（它是 `wnd_proc` 那条路上的裸函数，只收
-//! `(vk, ctrl, shift, prompt_open)`）。为此去把 `ParsedArgs` 一路传进窗口过程，
-//! 或者为此发明一层「配置框架」，代价都远大于收益 —— 见模块末尾「刻意不做的事」。
-//!
-//! 所以本批次只加**两个**环境变量，与 `PDC_T1_HINT_MS` 同一种写法（带非法值回退、
-//! 带单测）：
-//!
-//! | 变量 | 取值 | 缺省 |
-//! |---|---|---|
-//! | `PDC_TAB_WIDTH` | `1..=16` 的整数 | `4`（与 `projectdocs_text::width::TAB_WIDTH` 同一个数） |
-//! | `PDC_USE_SPACES` | `1` / `true` / `spaces` / `0` / `false` / `tabs` | 按语言判定 |
+//! 缩进在打开文件时定一次：环境变量 > `settings.txt` > 语言默认。对应文件键为
+//! `indent.style=language|spaces|tabs` 与 `indent.width=1..=16`；旧环境变量
+//! `PDC_USE_SPACES` / `PDC_TAB_WIDTH` 仍是最高优先级，便于临时覆盖。
+//! 设置页标为「下次打开」，按键路径不读环境或文件。
 //!
 //! **刻意不做**的是「`.editorconfig` / 项目配置文件」：那要一套新的文件发现与解析，
 //! 是本批次工时（0.5 天）的数十倍，而且没有任何需求点名要它。它出现的位置应当是
@@ -286,6 +271,20 @@ impl Prefs {
                 .ok()
                 .and_then(|v| v.trim().parse::<u32>().ok())
                 .filter(|w| (1..=MAX_WIDTH).contains(w)),
+        }
+    }
+
+    /// 合并 `settings.txt`；已经显式给出的环境变量优先于文件。
+    pub fn with_file(self, settings: &crate::settings::Settings) -> Self {
+        let file_spaces = match crate::settings_schema::enum_or(settings, "indent.style", "language") {
+            "spaces" => Some(true),
+            "tabs" => Some(false),
+            _ => None,
+        };
+        let file_width = crate::settings_schema::int_or(settings, "indent.width", 0);
+        Self {
+            use_spaces: self.use_spaces.or(file_spaces),
+            width: self.width.or((file_width > 0).then_some(file_width as u32)),
         }
     }
 

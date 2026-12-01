@@ -121,6 +121,10 @@ fn theme_source_tracks_env_default_and_f6() {
     assert_eq!(theme.value, "light");
     assert_eq!(theme.source, Source::Runtime);
     assert!(theme.restart, "PDC_THEME 是启动期读的，改完要重启");
+
+    let file = crate::settings::Settings::parse("theme=light\n");
+    let items = collect(&Env::default(), Some(&file), &live);
+    assert_eq!(find(&items, "theme").source, Source::File);
 }
 
 #[test]
@@ -154,10 +158,10 @@ fn indent_values_track_the_environment() {
 
 #[test]
 fn wrap_value_reflects_the_session_preference() {
-    for (pref, want) in [
-        (WrapPref::Off, "关"),
-        (WrapPref::Auto, "开（跟随窗口）"),
-        (WrapPref::Fixed(90), "开（固定 90 列）"),
+    for (pref, want, source) in [
+        (WrapPref::Off, "关", Source::Default),
+        (WrapPref::Auto, "开（跟随窗口）", Source::Runtime),
+        (WrapPref::Fixed(90), "开（固定 90 列）", Source::Runtime),
     ] {
         let live = Live {
             wrap: pref,
@@ -166,8 +170,15 @@ fn wrap_value_reflects_the_session_preference() {
         let items = collect(&Env::default(), None, &live);
         let wrap = find(&items, "wrap");
         assert_eq!(wrap.value, want);
-        assert_eq!(wrap.source, Source::Runtime, "软换行只在会话里有效");
+        assert_eq!(wrap.source, source);
     }
+    let file = crate::settings::Settings::parse("wrap=true\n");
+    let live = Live {
+        wrap: WrapPref::Auto,
+        ..default_live()
+    };
+    let items = collect(&Env::default(), Some(&file), &live);
+    assert_eq!(find(&items, "wrap").source, Source::File);
 }
 
 #[test]

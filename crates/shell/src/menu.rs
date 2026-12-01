@@ -186,10 +186,11 @@ pub enum MenuEntry {
     Separator,
 }
 
-static FILE_ITEMS: [MenuEntry; 11] = [
+static FILE_ITEMS: [MenuEntry; 12] = [
     MenuEntry::Command(Command::New),
     MenuEntry::Command(Command::Open),
     MenuEntry::Command(Command::OpenWorkspace),
+    MenuEntry::Command(Command::AllowEdit),
     MenuEntry::Separator,
     MenuEntry::Command(Command::Save),
     MenuEntry::Command(Command::SaveAs),

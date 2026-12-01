@@ -245,3 +245,24 @@ fn max_width_is_a_sane_upper_bound() {
     assert_eq!(MAX_WIDTH, 16);
     assert!(MAX_WIDTH > DEFAULT_WIDTH);
 }
+
+
+#[test]
+fn settings_file_is_used_and_explicit_environment_wins() {
+    let file = crate::settings::Settings::parse("indent.style=tabs\nindent.width=8\n");
+    let from_file = Prefs {
+        use_spaces: None,
+        width: None,
+    }
+    .with_file(&file);
+    assert_eq!(from_file.use_spaces, Some(false));
+    assert_eq!(from_file.width, Some(8));
+
+    let from_env = Prefs {
+        use_spaces: Some(true),
+        width: Some(2),
+    }
+    .with_file(&file);
+    assert_eq!(from_env.use_spaces, Some(true));
+    assert_eq!(from_env.width, Some(2));
+}

@@ -30,16 +30,13 @@
 //! 两个字段都 `Copy`、都无堆分配。`view::draw_frame` 只认 `&Theme`，
 //! 它既不知道「第几套」，也不需要知道 —— 换主题在绘制路径上**一次分支都没有**。
 //!
-//! # 配置入口：`PDC_THEME`（启动默认值）+ `F6`（运行时切换）
+//! # 配置入口：`PDC_THEME` > `settings.txt` > 默认值；`F6` / 设置页可即时切换
 //!
-//! | 入口 | 语义 | 为什么这样 |
-//! |---|---|---|
-//! | 环境变量 `PDC_THEME=dark\|light\|solarized-dark\|high-contrast\|monokai` | **启动默认值** | 与 `PDC_LAYER` / `PDC_DEBUG_*` 同一条纪律：内部开关走环境变量，不进 `--help` 的面 |
-//! | `F6` | 运行时循环下一套 | 立即重绘、不重启；光标/选区/滚动位置一个都不动（只换颜色表）|
-//!
-//! **没有配置文件**。需求只要求「5 套内置 + 可导入」，而记住选择的最小形式就是
-//! 「启动时读一个环境变量」—— 造一套 `.pdconfig` 要引入解析、路径、写盘、
-//! 失败策略四件事，而它们与「主题」没有因果关系。
+//! | 入口 | 语义 |
+//! |---|---|
+//! | 环境变量 `PDC_THEME=dark\|light\|solarized-dark\|high-contrast\|monokai` | 启动主题的最高优先级来源 |
+//! | `settings.txt` 的 `theme` | 跨重启保存的偏好 |
+//! | `F6` / 设置页 | 立即重绘；设置页同时原子写回，重启后仍保持 |
 //!
 //! # 状态栏显示在哪一段
 //!
@@ -574,7 +571,7 @@ impl ThemeName {
 /// 启动默认值的环境变量名。
 pub const THEME_ENV: &str = "PDC_THEME";
 
-/// 从 `PDC_THEME` 读启动默认主题（缺省或无法识别 → `dark`）。
+/// 读启动主题：`PDC_THEME` > `settings.txt` > `dark`；非法环境值会警告并落到下一来源。
 ///
 /// # 未识别的值为什么要写一行 stderr
 ///
@@ -583,26 +580,61 @@ pub const THEME_ENV: &str = "PDC_THEME";
 /// 静默回落会让用户以为主题没实现 —— 而这恰好是「不静默失败」这条纪律
 /// 在配置入口上的形式。写 stderr 而不是窗口里：这条消息在首帧之前就可能发生，
 /// 而窗口那时还不存在。
-pub fn from_env() -> ThemeName {
-    let Ok(raw) = std::env::var(THEME_ENV) else {
-        return ThemeName::DEFAULT;
-    };
-    match ThemeName::parse(&raw) {
-        Some(t) => t,
-        None => {
-            let names: Vec<&str> = ThemeName::all_ascii().collect();
-            eprintln!(
-                "{THEME_ENV}={raw} 不是已知主题，按 dark 处理（可选：{}）",
-                names.join(" | ")
-            );
-            ThemeName::DEFAULT
-        }
+pub fn resolve(
+    env: Option<&str>,
+    file: Option<&crate::settings::Settings>,
+) -> crate::settings::Resolved<ThemeName> {
+    use crate::settings::Origin;
+    if let Some(theme) = env.and_then(ThemeName::parse) {
+        return crate::settings::Resolved {
+            value: theme,
+            origin: Origin::Env,
+        };
     }
+    if let Some(theme) = file
+        .and_then(|settings| settings.get("theme"))
+        .and_then(ThemeName::parse)
+    {
+        return crate::settings::Resolved {
+            value: theme,
+            origin: Origin::File,
+        };
+    }
+    crate::settings::Resolved {
+        value: ThemeName::DEFAULT,
+        origin: Origin::Default,
+    }
+}
+
+pub fn from_env() -> ThemeName {
+    let raw = std::env::var(THEME_ENV).ok();
+    let settings = crate::settings::load();
+    let resolved = resolve(raw.as_deref(), settings.as_ref());
+    if raw.as_deref().is_some_and(|value| ThemeName::parse(value).is_none()) {
+        let names: Vec<&str> = ThemeName::all_ascii().collect();
+        eprintln!(
+            "{THEME_ENV}={} 不是已知主题，按 {} 处理（可选：{}）",
+            raw.as_deref().unwrap_or_default(),
+            resolved.value.ascii(),
+            names.join(" | ")
+        );
+    }
+    resolved.value
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn theme_reads_file_and_environment_overrides_it() {
+        let file = crate::settings::Settings::parse("theme=light\n");
+        assert_eq!(resolve(None, Some(&file)).value.ascii(), "light");
+        assert_eq!(resolve(None, Some(&file)).origin, crate::settings::Origin::File);
+        assert_eq!(resolve(Some("monokai"), Some(&file)).value.ascii(), "monokai");
+        assert_eq!(resolve(Some("monokai"), Some(&file)).origin, crate::settings::Origin::Env);
+        assert_eq!(resolve(None, None).value, ThemeName::DEFAULT);
+    }
 
     /// 5 套都过一遍（失败信息里带名字）。
     fn each() -> impl Iterator<Item = (&'static str, Theme)> {

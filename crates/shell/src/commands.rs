@@ -57,6 +57,8 @@ pub enum Command {
     Open,
     /// **C04**：打开工作区目录。
     OpenWorkspace,
+    /// **C16**：显式允许当前工作区进行正文编辑。
+    AllowEdit,
     /// 保存。
     Save,
     /// 另存为。
@@ -315,7 +317,7 @@ pub fn meta(command: Command) -> &'static CommandMeta {
 /// `Home`=0x24，`End`=0x23，`↑`=0x26，`↓`=0x28，`F3`=0x72，`F4`=0x73，
 /// `F6`=0x75。`Alt+F4` 的真实路径是 `WM_SYSKEYDOWN` → `DefWindowProcW`，
 /// 这里保留它只是为了菜单显示（`key` 是 `None`，见 [`Command::Quit`] 的条目）。
-static TABLE: [CommandMeta; 50] = [
+static TABLE: [CommandMeta; 51] = [
     CommandMeta {
         command: Command::SaveEncodingUtf8,
         label: "保存格式：编码 UTF-8",
@@ -389,6 +391,13 @@ static TABLE: [CommandMeta; 50] = [
     CommandMeta {
         command: Command::OpenWorkspace,
         label: "打开工作区…",
+        accel: "",
+        key: None,
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::AllowEdit,
+        label: "允许编辑",
         accel: "",
         key: None,
         in_search_only: false,
@@ -722,12 +731,15 @@ pub struct CommandContext {
     pub markdown: bool,
     /// 软换行开着。
     pub wrap: bool,
+    /// 当前工作区已显式允许编辑。
+    pub edit_allowed: bool,
 }
 
 /// 这条命令现在可用吗。
 pub fn enabled(command: Command, ctx: &CommandContext) -> bool {
     match command {
         Command::New | Command::Open | Command::OpenWorkspace => true,
+        Command::AllowEdit => !ctx.edit_allowed,
         Command::SaveEncodingUtf8
         | Command::SaveEncodingUtf8Bom
         | Command::SaveEncodingUtf16Le
@@ -789,6 +801,7 @@ pub fn disabled_reason(command: Command, ctx: &CommandContext) -> Option<&'stati
         | Command::Save
         | Command::SaveAs
         | Command::Reload => "没有可保存的文档",
+        Command::AllowEdit => "已经允许编辑",
         Command::CloseTab | Command::NextTab | Command::PrevTab => "只有一个标签",
         Command::Undo => "没有可撤销的改动",
         Command::Redo => "没有可重做的改动",
@@ -817,6 +830,7 @@ pub fn checked(command: Command, ctx: &CommandContext) -> bool {
         Command::ToggleOutline => ctx.outline_open,
         Command::TogglePreview => ctx.preview_open,
         Command::ToggleWrap => ctx.wrap,
+        Command::AllowEdit => ctx.edit_allowed,
         _ => false,
     }
 }
@@ -880,6 +894,7 @@ impl Command {
             Command::New => vec![ScrollOp::NewFile],
             Command::Open => vec![ScrollOp::OpenFile],
             Command::OpenWorkspace => vec![ScrollOp::OpenWorkspace],
+            Command::AllowEdit => vec![ScrollOp::AllowEdit],
             Command::Save => vec![ScrollOp::Save],
             Command::SaveAs => vec![ScrollOp::SaveAs],
             Command::Reload => vec![ScrollOp::Reload],
@@ -965,7 +980,7 @@ mod tests {
     #[test]
     fn every_command_has_exactly_one_row_and_at_least_one_op() {
         // 加一个命令而忘了给表 / `ops()` 时，这里会红。
-        assert_eq!(TABLE.len(), 50);
+        assert_eq!(TABLE.len(), 51);
         let mut seen = Vec::new();
         for m in table() {
             assert!(
@@ -1000,7 +1015,10 @@ mod tests {
                 // （只在标签右键菜单里出现，没有键盘加速键）。
                 match m.command {
                     Command::Quit => assert_eq!(m.accel, "Alt+F4"),
-                    Command::CopyFileName | Command::CopyFullPath | Command::OpenWorkspace => {
+                    Command::CopyFileName
+                    | Command::CopyFullPath
+                    | Command::OpenWorkspace
+                    | Command::AllowEdit => {
                         assert!(m.accel.is_empty(), "{:?} 不该有显示加速键", m.command)
                     }
                     Command::SaveEncodingUtf8
@@ -1068,6 +1086,7 @@ mod tests {
             Command::New,
             Command::Open,
             Command::OpenWorkspace,
+            Command::AllowEdit,
             Command::Save, Command::SaveAs, Command::Reload, Command::CloseTab,
             Command::Quit, Command::Undo, Command::Redo, Command::Cut, Command::Copy,
             Command::CopyFileName, Command::CopyFullPath,
@@ -1125,6 +1144,7 @@ mod tests {
         c.sidebar_open = true;
         c.outline_open = true;
         c.preview_open = true;
+        c.edit_allowed = true;
         for (cmd, want) in [
             (Command::ToggleWrap, true),
             (Command::ToggleRegex, true),
@@ -1134,6 +1154,7 @@ mod tests {
             (Command::ToggleSidebar, true),
             (Command::ToggleOutline, true),
             (Command::TogglePreview, true),
+            (Command::AllowEdit, true),
             (Command::Save, false),
         ] {
             assert_eq!(checked(cmd, &c), want, "{cmd:?}");

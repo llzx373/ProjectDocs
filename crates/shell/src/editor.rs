@@ -350,7 +350,7 @@ impl Editor {
     pub fn indent(&mut self, doc: &mut Document, style: crate::indent::IndentStyle) -> EditOutcome {
         if self.readonly {
             return EditOutcome::Rejected {
-                reason: "只读文档：不能缩进（去掉 --readonly 重新打开）",
+                reason: "只读文档：不能缩进（用 --edit 或 文件 > 允许编辑 解锁）",
             };
         }
         // **A07**：有选区时按**被选区覆盖的每一行**缩进，而不是把整个选区替换成
@@ -456,7 +456,7 @@ impl Editor {
     ) -> EditOutcome {
         if self.readonly {
             return EditOutcome::Rejected {
-                reason: "只读文档：不能减少缩进（去掉 --readonly 重新打开）",
+                reason: "只读文档：不能减少缩进（用 --edit 或 文件 > 允许编辑 解锁）",
             };
         }
         // **A07**：多行选区逐行反缩进；单行/无选区仍走下面的原路径。
@@ -622,7 +622,7 @@ impl Editor {
     pub fn move_line(&mut self, doc: &mut Document, up: bool) -> EditOutcome {
         if self.readonly {
             return EditOutcome::Rejected {
-                reason: "只读文档：不能移动行（去掉 --readonly 重新打开）",
+                reason: "只读文档：不能移动行（用 --edit 或 文件 > 允许编辑 解锁）",
             };
         }
         if !self.extras.is_empty() {
@@ -730,7 +730,7 @@ impl Editor {
         }
         if self.readonly {
             return EditOutcome::Rejected {
-                reason: "只读文档：不能编辑（去掉 --readonly 重新打开）",
+                reason: "只读文档：不能编辑（用 --edit 或 文件 > 允许编辑 解锁）",
             };
         }
         self.normalize_cursors();
@@ -836,7 +836,7 @@ impl Editor {
     ) -> EditOutcome {
         if self.readonly {
             return EditOutcome::Rejected {
-                reason: "只读文档：不能删除（去掉 --readonly 重新打开）",
+                reason: "只读文档：不能删除（用 --edit 或 文件 > 允许编辑 解锁）",
             };
         }
         self.normalize_cursors();
@@ -1249,7 +1249,7 @@ impl Editor {
     pub fn undo(&mut self, doc: &mut Document) -> EditOutcome {
         if self.readonly {
             return EditOutcome::Rejected {
-                reason: "只读文档：不能撤销（去掉 --readonly 重新打开）",
+                reason: "只读文档：不能撤销（用 --edit 或 文件 > 允许编辑 解锁）",
             };
         }
         match doc.undo() {
@@ -1274,7 +1274,7 @@ impl Editor {
     pub fn redo(&mut self, doc: &mut Document) -> EditOutcome {
         if self.readonly {
             return EditOutcome::Rejected {
-                reason: "只读文档：不能重做（去掉 --readonly 重新打开）",
+                reason: "只读文档：不能重做（用 --edit 或 文件 > 允许编辑 解锁）",
             };
         }
         match doc.redo() {

@@ -278,7 +278,8 @@ impl Live {
         Self {
             theme,
             chrome,
-            indent: crate::indent::Prefs::from_env(),
+            indent: crate::indent::Prefs::from_env()
+                .with_file(&crate::settings::load().unwrap_or_default()),
             wrap: crate::app::wrap_pref(),
         }
     }
@@ -311,6 +312,8 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
         crate::view::FontMetrics::DEFAULT.line_height_px,
     );
     let (font_family, font_family_source) = pref_enum(file, "font.family", "consolas");
+    let (default_read_only, default_read_only_source) =
+        pref_bool(file, "reader.default_read_only", true);
     let (save_encoding, save_encoding_source) =
         pref_enum(file, "save_encoding_target", "auto");
     let (save_eol, save_eol_source) = pref_enum(file, "save_eol_target", "auto");
@@ -369,8 +372,13 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
     //   ② 屏幕就是内置默认（dark） → 默认值；
     //   ③ 其余（`F6` 改过） → 当前会话（不写盘）。
     let env_theme = env.get("PDC_THEME").and_then(crate::theme::ThemeName::parse);
+    let file_theme = file
+        .and_then(|settings| settings.get("theme"))
+        .and_then(crate::theme::ThemeName::parse);
     let theme_source = if env_theme == Some(live.theme) {
         Source::Env
+    } else if file_theme == Some(live.theme) {
+        Source::File
     } else if live.theme == crate::theme::ThemeName::DEFAULT {
         Source::Default
     } else {
@@ -383,7 +391,7 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
         live.theme.ascii(),
         theme_source,
         "dark",
-        "启动主题；无侧栏时 F6 循环切换 5 套，但不写盘",
+        "启动主题：PDC_THEME > settings.txt；无侧栏时 F6 循环，也可在这里写回",
         true,
     );
     b.add_raw(
@@ -476,6 +484,10 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
         .is_some()
     {
         Source::Env
+    } else if file.is_some_and(|settings| {
+        matches!(settings.get("indent.style"), Some("spaces" | "tabs"))
+    }) {
+        Source::File
     } else {
         Source::Default
     };
@@ -497,8 +509,19 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
         false,
     );
     let indent_width = live.indent.width.unwrap_or(crate::indent::DEFAULT_WIDTH);
-    let indent_width_source = if live.indent.width.is_some() {
+    let indent_width_source = if env
+        .get("PDC_TAB_WIDTH")
+        .and_then(|value| value.parse::<u32>().ok())
+        .is_some_and(|width| (1..=crate::indent::MAX_WIDTH).contains(&width))
+    {
         Source::Env
+    } else if file.is_some_and(|settings| {
+        settings
+            .get("indent.width")
+            .and_then(|value| value.parse::<u32>().ok())
+            .is_some_and(|width| (1..=crate::indent::MAX_WIDTH).contains(&width))
+    }) {
+        Source::File
     } else {
         Source::Default
     };
@@ -524,6 +547,14 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
         crate::app::WrapPref::Auto => "开（跟随窗口）".to_string(),
         crate::app::WrapPref::Fixed(n) => format!("开（固定 {n} 列）"),
     };
+    let (wrap_file, wrap_file_source) = pref_bool(file, "wrap", false);
+    let wrap_source = if !matches!(live.wrap, crate::app::WrapPref::Fixed(_))
+        && wrap_file == !matches!(live.wrap, crate::app::WrapPref::Off)
+    {
+        wrap_file_source
+    } else {
+        Source::Runtime
+    };
     b.add_raw(
         "wrap",
         Category::Editor,
@@ -533,9 +564,9 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
         } else {
             "true"
         },
-        Source::Runtime,
+        wrap_source,
         "false",
-        "软换行；Alt+Z 切换当前文档，偏好只在本会话有效",
+        "软换行；启动读 PDC_WRAP / settings.txt，Alt+Z 切换当前文档",
         false,
     );
     b.add_raw(
@@ -571,6 +602,16 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
     );
 
     // ── 3. 文件与编码 ────────────────────────────────────────────────────
+    b.add_raw(
+        "reader.default_read_only",
+        Category::Files,
+        if default_read_only { "只读" } else { "允许编辑" },
+        if default_read_only { "true" } else { "false" },
+        default_read_only_source,
+        "true",
+        "工作区默认只读；--edit 或 文件 > 允许编辑 显式解锁；改动对下次打开生效",
+        false,
+    );
     b.add_raw(
         "save_encoding_target",
         Category::Files,

@@ -211,6 +211,11 @@ impl Document {
         self.options
     }
 
+    /// 显式切换阅读/编辑权限；只改权限，不碰文档内容、光标来源或撤销历史。
+    pub fn set_read_only(&mut self, read_only: bool) {
+        self.options.read_only = read_only;
+    }
+
     /// 片段数。只读文档恒为 1（> 4 GiB 的文档会因单片上限而多于 1）。
     #[inline]
     pub fn piece_count(&self) -> usize {
@@ -1971,6 +1976,12 @@ mod tests {
         // 拒绝之后文档不变
         assert_eq!(doc.len(), 3);
         assert!(!doc.is_dirty());
+        doc.set_read_only(false);
+        doc.insert(0, b"x").unwrap();
+        doc.end_edit();
+        assert_eq!(doc.read_range(0, 4).unwrap(), b"xabc");
+        doc.set_read_only(true);
+        assert!(doc.delete(0, 1).is_err());
     }
 
     #[test]

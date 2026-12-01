@@ -67,8 +67,10 @@ pub struct ParsedArgs {
     pub additional_paths: Vec<String>,
     /// `--startuptime`：输出各阶段耗时。
     pub startuptime: bool,
-    /// `--readonly`：以只读方式打开。
+    /// `--readonly`：强制以只读方式打开。
     pub readonly: bool,
+    /// `--edit`：显式允许正文编辑；覆盖默认安全阅读模式。
+    pub edit: bool,
     /// `--no-index`：不建行索引（给基准与「只想看文字」的场景）。
     pub no_index: bool,
     /// `--quit-after-first-frame`（隐藏）：首帧提交后立即退出，供基准重复测 T1。
@@ -484,6 +486,7 @@ impl ParsedArgs {
             additional_paths: Vec::new(),
             startuptime: false,
             readonly: false,
+            edit: false,
             no_index: false,
             quit_after_first_frame: false,
             quit_after_first_message: false,
@@ -563,6 +566,7 @@ where
 {
     let mut startuptime = false;
     let mut readonly = false;
+    let mut edit = false;
     let mut no_index = false;
     let mut quit_after_first_frame = false;
     let mut quit_after_first_message = false;
@@ -622,6 +626,7 @@ where
             "-V" | "--version" | "version" => want_version = true,
             "--startuptime" => startuptime = true,
             "--readonly" => readonly = true,
+            "--edit" => edit = true,
             // R4：不建行索引。打开路径因此不做侧车读取、不起后台线程。
             "--no-index" => no_index = true,
             // 隐藏选项（刻意不进 --help，见 main.rs 的说明）：给基准重复测 T1 用。
@@ -891,6 +896,7 @@ where
         parsed.startuptime = startuptime;
         parsed.json = json;
         parsed.readonly = readonly;
+        parsed.edit = edit;
         parsed.no_index = no_index;
         parsed.quit_after_first_frame = quit_after_first_frame;
         parsed.quit_after_first_message = quit_after_first_message;
@@ -1060,6 +1066,7 @@ where
             additional_paths: Vec::new(),
             startuptime,
             readonly,
+            edit,
             no_index,
             quit_after_first_frame,
             quit_after_first_message,
@@ -1101,6 +1108,7 @@ where
         parsed.startuptime = startuptime;
         parsed.json = json;
         parsed.readonly = readonly;
+        parsed.edit = edit;
         parsed.no_index = no_index;
         parsed.quit_after_first_frame = quit_after_first_frame;
         parsed.quit_after_first_message = quit_after_first_message;
@@ -1164,6 +1172,7 @@ where
     parsed.additional_paths = positionals.iter().skip(1).cloned().collect();
     parsed.startuptime = startuptime;
     parsed.readonly = readonly;
+    parsed.edit = edit;
     parsed.no_index = no_index;
     parsed.quit_after_first_frame = quit_after_first_frame;
     parsed.quit_after_first_message = quit_after_first_message;
@@ -1432,9 +1441,32 @@ mod tests {
     fn spec_options_are_recognized() {
         // R6/R7 的修饰符仍然都在。
         let got = p(&["--readonly", "--no-index", "a.txt"]).unwrap();
-        assert!(got.readonly && got.no_index);
+        assert!(got.readonly && got.no_index && !got.edit);
+        let got = p(&["--edit", "a.txt"]).unwrap();
+        assert!(got.edit && !got.readonly);
         let got = p(&["--tier", "plain", "a.txt"]).unwrap();
         assert_eq!(got.tier, Some(projectdocs_text::Tier::Plain));
+    }
+
+    #[test]
+    fn reading_mode_and_wrap_honour_saved_preferences_and_explicit_overrides() {
+        let settings = crate::settings::Settings::parse(
+            "reader.default_read_only=true\nwrap=true\n",
+        );
+        let open = p(&["a.txt"]).unwrap();
+        assert!(crate::readonly_from_settings(&open, &settings));
+        assert_eq!(crate::wrap_from_sources(&open, None, &settings), crate::app::WrapPref::Auto);
+        assert_eq!(crate::wrap_from_sources(&open, Some("false"), &settings), crate::app::WrapPref::Off);
+
+        let edit = p(&["--edit", "a.txt"]).unwrap();
+        assert!(!crate::readonly_from_settings(&edit, &settings));
+        let forced = p(&["--edit", "--readonly", "a.txt"]).unwrap();
+        assert!(crate::readonly_from_settings(&forced, &settings));
+
+        let no_wrap = p(&["--wrap", "a.txt"]).unwrap();
+        let no_wrap_settings = crate::settings::Settings::default();
+        assert_eq!(crate::wrap_from_sources(&no_wrap, Some("false"), &no_wrap_settings), crate::app::WrapPref::Auto);
+        assert_eq!(crate::wrap_from_sources(&no_wrap, None, &no_wrap_settings), crate::app::WrapPref::Auto);
     }
 
     /// **阶段六批次 1（FR-8.10）**：`--chrome` 的两种写法都必须被接受，且

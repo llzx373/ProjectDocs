@@ -10,8 +10,8 @@
 //!
 //! # 为什么只有「已接线」的键在这里
 //!
-//! 一个键进了 schema、页面就能改它，用户会期待「改了有用」。所以本表只收 P2
-//! **真的会生效**的四十一个键（另有 `keymap.custom` 只读显示、在设置文件里改）（主题 / 软换行 / 转码上限 / 缩进风格 / 缩进宽度 / 滚轮行数 /`n//! 光标闪烁 / 行号开关 / 状态栏开关 / 滚动条宽度 / 字号 / 行高 / 字体族 / 保存目标）。
+//! 一个键进了 schema、页面就能改它，用户会期待「改了有用」。所以本表只收已经接线的键，
+//! 包括主题、软换行、默认只读、缩进、转码、外观、保存与导航偏好。
 //! 计划里其余几十项留在 `settings_page` 的展示表里标「未接线」，等对应的 P3/P4
 //! 批次接上读写路径后再搬进来 —— 那比提前声明一堆「能改但没用」的键诚实。
 //!
@@ -137,6 +137,12 @@ pub static SPECS: &[Spec] = &[
         key: "indent.width",
         kind: Kind::Int { min: 1, max: 16 },
         default: "4",
+        apply: Apply::NextOpen,
+    },
+    Spec {
+        key: "reader.default_read_only",
+        kind: Kind::Bool,
+        default: "true",
         apply: Apply::NextOpen,
     },
     Spec {

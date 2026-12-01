@@ -215,7 +215,7 @@ fn apply_labels_are_stable() {
     for spec in SPECS {
         match spec.key {
             "theme" | "wrap" => assert_eq!(spec.apply, Apply::Live, "{}", spec.key),
-            "indent.style" | "indent.width" => {
+            "indent.style" | "indent.width" | "reader.default_read_only" => {
                 assert_eq!(spec.apply, Apply::NextOpen, "{}", spec.key)
             }
             "convert_limit_mb" => assert_eq!(spec.apply, Apply::NextSave),
