@@ -166,7 +166,7 @@ $ErrorActionPreference = 'Stop'
 # CARGO_HOME 存放代理配置（<CARGO_HOME>/config.toml 里的 [http] proxy）。
 # 允许用环境变量覆盖，方便其他机器/CI 不必改脚本。
 if (-not $env:PDC_CARGO_HOME) {
-    $env:PDC_CARGO_HOME = 'C:\Users\llzx3\AppData\Local\Temp\pdc'
+    $env:PDC_CARGO_HOME = Join-Path $HOME '.cargo'
 }
 $env:CARGO_HOME = $env:PDC_CARGO_HOME
 
@@ -381,7 +381,13 @@ if ($Verify) {
         # GUI 子系统，PowerShell 的 `&` 对它不等（会拿到空数组，T3 变成「没测到」）。
         # 管道消费者让 PowerShell 等（实测：一个 1.5 s 的 GUI 探针，`&` 0.03 s 就返回，
         # `| Out-String` 则等满 1.6 s 并收到输出）。
-        $out = & $editorExe --json --startuptime --quit-after-first-message $s1g 2>&1 | Out-String -Stream
+        $previousOutputEncoding = [Console]::OutputEncoding
+        try {
+            [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+            $out = & $editorExe --json --startuptime --quit-after-first-message $s1g 2>&1 | Out-String -Stream
+        } finally {
+            [Console]::OutputEncoding = $previousOutputEncoding
+        }
         $t3JsonLine = @($out | Where-Object { "$_".TrimStart().StartsWith('{') }) | Select-Object -First 1
         $t3 = $null
         if (-not $t3JsonLine) {
