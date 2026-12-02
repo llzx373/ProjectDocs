@@ -63,6 +63,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     NCCALCSIZE_PARAMS, WM_ACTIVATE,
     WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO,
     WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCALCSIZE,
+    WM_RBUTTONUP,
     WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WM_SIZE, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN,
     WM_SYSKEYUP, WM_TIMER, WM_VSCROLL,
 };
@@ -401,6 +402,56 @@ fn open_file_indexed_deferred(
     defer_index: bool,
     trace: &mut StartupTrace,
 ) -> OpenResult {
+    open_file_indexed_impl(
+        path,
+        readonly,
+        visible_rows,
+        index_enabled,
+        manual_tier,
+        defer_index,
+        None,
+        trace,
+    )
+}
+
+
+/// **切片 D4**：与 [`open_file_indexed`] 相同，但**强制指定解码器**。
+///
+/// 「重新解释为…」只改解码方式、不改文件字节，所以它 = 用同一个文件 + 另一个
+/// `Encoding` 重开一次。`None` 时与普通打开逐字节相同（同一个实现，只是多一个参数）。
+#[allow(clippy::too_many_arguments)]
+pub fn open_file_indexed_as(
+    path: &str,
+    readonly: bool,
+    visible_rows: usize,
+    index_enabled: bool,
+    manual_tier: Option<projectdocs_text::Tier>,
+    forced: Option<projectdocs_text::Encoding>,
+    trace: &mut StartupTrace,
+) -> OpenResult {
+    open_file_indexed_impl(
+        path,
+        readonly,
+        visible_rows,
+        index_enabled,
+        manual_tier,
+        false,
+        forced,
+        trace,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_file_indexed_impl(
+    path: &str,
+    readonly: bool,
+    visible_rows: usize,
+    index_enabled: bool,
+    manual_tier: Option<projectdocs_text::Tier>,
+    defer_index: bool,
+    forced_encoding: Option<projectdocs_text::Encoding>,
+    trace: &mut StartupTrace,
+) -> OpenResult {
     let file_name = std::path::Path::new(path)
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
@@ -421,7 +472,17 @@ fn open_file_indexed_deferred(
     // ── R6：这个文件是什么（编码 / 换行 / 语言 / 二进制）───────────────
     // 放在**排版之前**：排版要按识别出的编码解码，二进制判定也要先于「排一屏乱码」。
     // `load` 只读一次 `min(文件大小, 1 MiB)`。
-    let conformance = projectdocs_text::load_conformance(&mut doc).ok();
+    let mut conformance = projectdocs_text::load_conformance(&mut doc).ok();
+    // **切片 D4**：`forced_encoding` 非空时，用**指定的**解码器覆写那一份判定。
+    // 读量与 `load_conformance` 同一上界（≤ 1 MiB），所以「重新解释」的代价与
+    // 「打开」同一个量级；文件字节一个都不动。
+    if let Some(forced) = forced_encoding {
+        if let Some(c) = conformance.as_mut() {
+            let want = doc.len().min(1024 * 1024) as u32;
+            let head = doc.read_range(0, want).unwrap_or_default();
+            *c = crate::encoding_ops::reinterpret_conformance(c, forced, path, &head);
+        }
+    }
     trace.mark(TRACE_CONFORMANCE);
 
     // R6：把编码交给视图 —— 首屏 / 滚动 / 跳转三条路径都会按它解码。
@@ -1811,6 +1872,11 @@ pub struct WindowRun {
     /// 任何其它动作都该把它清掉 —— 本字段在 `run_op` 的 `Reload` 之外的路径上
     /// **不被读取**，所以它只会影响紧接着的那一次 `Ctrl+R`（比「用时间窗」简单）。
     pub reload_confirm: bool,
+    /// **切片 D4**：上一次给出的编码动作预览（同一个 `Op` 再来一次 = 确认）。
+    ///
+    /// 与 `reload_confirm` 同一条纪律：`run_op` 开头会把「不是同一个动作」的
+    /// 这一类确认清掉，于是「预览 → 确认」不可能跨动作配对。
+    pub encoding_pending: Option<crate::encoding_ops::Plan>,
     /// **FR-2.3**：`Alt+拖动` 列选择的锚点 `(缓冲行, 屏幕列)`。
     ///
     /// 只描述**这一次鼠标拖动**，不属于任何文档；下一次非 Alt 单击时清空。
@@ -9369,6 +9435,7 @@ pub fn run_window(
         quit_after_save: false,
         force_quit: false,
         reload_confirm: false,
+        encoding_pending: None,
         block_anchor: None,
         backup_found: None,
         search: None,
@@ -11510,7 +11577,7 @@ pub fn poll_reload(hwnd: HWND, run: &mut WindowRun) {
         match crate::reload::decide(change, dirty) {
             crate::reload::Decision::Ignore => {}
             crate::reload::Decision::AutoReload => {
-                if reload_document_at(hwnd, run, index) {
+                if reload_document_at(hwnd, run, index, None) {
                     if let Some(buf) = run.documents.buffers_mut().get_mut(index) {
                         buf.external = if index == active {
                             crate::reload::ExternalState::Clean
@@ -11582,10 +11649,25 @@ fn report_pending_external_change(hwnd: HWND, run: &mut WindowRun) {
 /// 可能出错的路。重新打开只有一个前提（文件可读），错了就是「打不开」，界面如实报。
 pub fn reload_active(hwnd: HWND, run: &mut WindowRun) {
     let index = run.documents.active_index();
-    let _ = reload_document_at(hwnd, run, index);
+    let _ = reload_document_at(hwnd, run, index, None);
 }
 
-fn reload_document_at(hwnd: HWND, run: &mut WindowRun, index: usize) -> bool {
+/// **切片 D4**：按**指定解码器**重载当前文档（只换解码方式，不改文件字节）。
+fn reload_active_with_encoding(
+    hwnd: HWND,
+    run: &mut WindowRun,
+    forced: Option<projectdocs_text::Encoding>,
+) {
+    let index = run.documents.active_index();
+    let _ = reload_document_at(hwnd, run, index, forced);
+}
+
+fn reload_document_at(
+    hwnd: HWND,
+    run: &mut WindowRun,
+    index: usize,
+    forced: Option<projectdocs_text::Encoding>,
+) -> bool {
     remember_active_folds(run);
     let Some(buf) = run.documents.buffers().get(index) else {
         return false;
@@ -11629,12 +11711,13 @@ fn reload_document_at(hwnd: HWND, run: &mut WindowRun, index: usize) -> bool {
         buffer.release();
     }
     let mut trace = projectdocs_core::StartupTrace::new(std::time::Instant::now());
-    let mut opened = open_file_indexed(
+    let mut opened = open_file_indexed_as(
         &path.to_string_lossy(),
         readonly,
         visible,
         index_enabled,
         Some(tier),
+        forced,
         &mut trace,
     );
     // 新缓冲的基线就是「重载之后」的文件事实 —— 否则下一次检查会立刻再报一次改动。
@@ -12822,6 +12905,14 @@ unsafe extern "system" fn wnd_proc(
             post_request(ScrollOp::TabDragDrop);
             LRESULT(0)
         }
+        // **切片 D1**：正文右键 —— 只投邮箱，命中（是否在正文区）与冻结上下文都在
+        // 主线程做。`WM_RBUTTONUP` 而不是 `DOWN`：与「松开左键才执行」同一套手感，
+        // 也避免按下时弹出、抬起时又被同一次点击立刻关掉。
+        WM_RBUTTONUP => {
+            let (mx, my) = mouse_xy(lparam);
+            post_request(ScrollOp::BodyContext { x: mx, y: my });
+            LRESULT(0)
+        }
         WM_MOUSELEAVE => {
             // **阶段六批次 3**：指针离开窗口 → 清掉全部 hover（菜单层不因此关闭）。
             with_cell(|c| {
@@ -13451,6 +13542,24 @@ pub enum ScrollOp {
     /// `commands::Command::ops()` 给出它对应的 `ScrollOp` 序列，逐条投给
     /// [`run_op`] —— 于是「点菜单」与「按快捷键」走的是**同一条**动作路径。
     RunCommand(crate::commands::Command),
+    /// **切片 D1**：在正文上按右键 —— 打开正文右键菜单。
+    ///
+    /// 只带坐标：`wnd_proc` 不碰 `Document`，命中（是否在正文区）与冻结
+    /// `CommandContext` 都在主线程做。**在 chrome / 标签 / 侧栏上按右键不会
+    /// 打开它**（判据见 `open_body_context`）。
+    BodyContext {
+        /// 客户区 x。
+        x: i32,
+        /// 客户区 y。
+        y: i32,
+    },
+    /// **切片 D1**：在资源管理器里打开当前文件所在目录。
+    OpenContainingFolder,
+    /// **切片 D4**：一次编码动作（「转换为…」/「重新解释为…」）。
+    ///
+    /// 第一次只给预览，第二次（同一个 `Op`）才执行 —— 状态机在
+    /// `crate::encoding_ops`，本变体只是把「用户按了哪一条」搬过来。
+    EncodingOp(crate::encoding_ops::Op),
 }
 
 /// 正文区的一个编辑/导航动作（由 `WM_KEYDOWN` 的虚拟键翻译而来）。
@@ -13498,9 +13607,6 @@ pub enum EditKey {
     /// （按语言判定 + `PDC_USE_SPACES` 覆盖）。让按键路径带上「插几个空格」会把
     /// 「这个文件怎么缩进」这个判断第二次写进热路径，两处迟早不一致。
     Indent,
-    /// **D11**：`Alt+↑` / `Alt+↓` 移动当前行。
-    MoveLineUp,
-    MoveLineDown,
     /// **0.2**：`Shift+Tab` —— 剪掉光标所在行行首的一级缩进。
     ///
     /// 与 [`EditKey::Indent`] 分成两个变体而不是带一个 `reverse: bool`：
@@ -13517,6 +13623,13 @@ pub enum EditKey {
     AddNextOccurrence,
     /// **FR-2.3**：`Ctrl+Shift+D` —— 跳过一个匹配。
     SkipNextOccurrence,
+    /// **切片 D2**：一次行操作（复制 / 删除 / 上下移动 / 排序 / 去重 / trim /
+    /// 大小写 / 注释切换）。
+    ///
+    /// 它带的是 [`crate::lineops::LineOp`] 而不是九个变体：九个变体在 `apply_edit` 里
+    /// 会变成九条一模一样的 `ed.editor.line_op(...)`，而「一条写路径」这句话就没法
+    /// 靠形状看出来了。
+    LineOp(crate::lineops::LineOp),
 }
 
 /// **A06**：`WM_CHAR` 的字符去向。键盘（`key_ops`）与字符通道必须用同一张表，
@@ -14642,13 +14755,32 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
     // 与 VS Code 的 `Alt+Z` 一致（那是「切换自动换行」最通用的键位）。
     // 它排在 `Ctrl` 组之前，所以不会与 `Ctrl+Z`（撤销）撞车；`Shift` 不在
     // 这个组合里（带 Shift 的版本留给将来的「切换并记住偏好」之类）。
-    // **D11**：`Alt+↑/↓` 移动当前行。
+    // **D11 / 切片 D2**：`Alt+↑/↓` 移动当前行 —— 走 `LineOp`，与菜单里的
+    // 「上移行 / 下移行」**同一个**动作（交叉断言要求快捷键与菜单同源）。
     if alt && !ctrl && !shift {
         if vk == K::VK_UP.0 {
-            return vec![ScrollOp::Edit(EditKey::MoveLineUp)];
+            return vec![ScrollOp::Edit(EditKey::LineOp(
+                crate::lineops::LineOp::MoveUp,
+            ))];
         }
         if vk == K::VK_DOWN.0 {
-            return vec![ScrollOp::Edit(EditKey::MoveLineDown)];
+            return vec![ScrollOp::Edit(EditKey::LineOp(
+                crate::lineops::LineOp::MoveDown,
+            ))];
+        }
+    }
+    // **切片 D2**：`Shift+Alt+↑/↓` 复制当前行（VS Code 的惯例）。
+    //
+    // # 为什么排在 `alt && !shift` 那一支**之前**
+    //
+    // 不带 `Shift` 的 `Alt+↑/↓` 是「移动行」，带 `Shift` 的是「复制行」——两者只差
+    // 一个修饰键，必须是同一段相邻的代码。旧行为（`Shift+Alt+↑/↓` = 扩选）让位：
+    // 扩选仍然有 `Shift+↑/↓`，而「复制行」没有别的直观键位。
+    if alt && shift && !ctrl {
+        if matches!(vk, v if v == K::VK_UP.0 || v == K::VK_DOWN.0) {
+            return vec![ScrollOp::Edit(EditKey::LineOp(
+                crate::lineops::LineOp::Duplicate,
+            ))];
         }
     }
     if alt && !ctrl && !shift && vk == K::VK_Z.0 {
@@ -14730,6 +14862,17 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
             v if v == K::VK_D.0 && shift => out.push(ScrollOp::Edit(EditKey::SkipNextOccurrence)),
             v if v == K::VK_D.0 => out.push(ScrollOp::Edit(EditKey::AddNextOccurrence)),
             v if v == K::VK_L.0 && shift => out.push(ScrollOp::Edit(EditKey::SelectAllOccurrences)),
+            // **切片 D2**：`Ctrl+Shift+K` 删除行、`Ctrl+/` 切换行注释（VS Code 惯例）。
+            v if v == K::VK_K.0 && shift => {
+                out.push(ScrollOp::Edit(EditKey::LineOp(crate::lineops::LineOp::Delete)))
+            }
+            // **切片 D2**：`!alt` 不是多余的 —— AltGr 键盘上 `/` 会带上
+            // `Ctrl+Alt`（某些布局里 AltGr 就是一个「左手 Ctrl+Alt」），不加这一条
+            // 会让「AltGr+/」误触发注释切换。
+            v if v == K::VK_OEM_2.0 && !shift && !alt => {
+                out.push(ScrollOp::Edit(EditKey::LineOp(crate::lineops::LineOp::ToggleComment)))
+            }
+
             v if v == K::VK_C.0 => out.push(ScrollOp::Edit(EditKey::Copy)),
             v if v == K::VK_X.0 => out.push(ScrollOp::Edit(EditKey::Cut)),
             v if v == K::VK_V.0 => out.push(ScrollOp::Edit(EditKey::Paste)),
@@ -15066,6 +15209,15 @@ fn command_context(run: &WindowRun) -> crate::commands::CommandContext {
             .and_then(|b| b.opened.view.wrap_columns())
             .is_some(),
         edit_allowed: run.edit_allowed,
+        // **切片 D1 / D2 / D4**：只读、注释前缀、真实路径 —— 三条都从缓冲直接读，
+        // 于是「右键菜单里能不能剪切」「切换注释是否可用」与文档事实同源。
+        readonly: editing.is_some_and(|e| e.editor.readonly)
+            || doc.is_some_and(|d| d.is_read_only()),
+        comment: crate::lineops::comment_prefix(
+            active.map(|b| b.lang).unwrap_or(projectdocs_text::Lang::PlainText),
+        )
+        .is_some(),
+        has_path: active.is_some_and(|b| !b.is_untitled()),
     }
 }
 
@@ -15265,6 +15417,287 @@ fn open_tab_list(hwnd: HWND, run: &mut WindowRun) {
     invalidate(hwnd, DirtyRegion::menu_and_body());
 }
 
+/// **切片 D1**：这个点算不算「在正文上」（纯判据，右键菜单唯一的命中口径）。
+///
+/// 抽成纯函数是为了能单测：窗口里点一下右键只能证明「那一次」，而这条判据要被
+/// 「标题行 / 菜单栏 / 工具栏 / 状态栏 / 侧栏开着」四种情形共用。
+///
+/// # 它**不**排除侧栏与覆盖层
+///
+/// `chrome.body` 是「chrome 之下、状态栏之上」的**整条带**（侧栏与预览在这条带
+/// **内部**再切）。所以「不在侧栏上」「不在覆盖层下面」由调用方另问
+/// [`context_menu_blocker`] 与 [`body_panel_contains`] —— 三个判据各管一件事，
+/// 而不是让这一个函数知道全部 UI。
+pub fn body_context_hit(rects: &crate::chrome::ChromeRects, x: i32, y: i32) -> bool {
+    !rects.body.is_empty() && rects.body.contains(x, y)
+}
+
+/// **切片 D1**：当前有没有「盖住正文」的模态层 —— 有的话右键**一律不弹菜单**。
+///
+/// # 为什么必须有这一条（真 bug 的回归断言）
+///
+/// `open_body_context` 曾经直接调 `apply_click`，而那是**左键**的分派链：
+///
+/// | 覆盖层 | 右键时曾经发生的事 |
+/// |---|---|
+/// | 设置页 | `settings_click` —— 右键会**改设置**（选中/切换一行） |
+/// | 快速打开 | `quick_click` —— 右键会**打开一个文件** |
+/// | 命令面板 | 左键只吞掉，右键同样不该做事 |
+/// | 搜索历史下拉 / Find All | 点在任何地方都会被它截走 |
+/// | 关窗确认 | 真模态：任何点击都不许产生副作用 |
+///
+/// 返回 `Some(原因)` 只为可诊断；调用方只看 `is_some()`。
+fn context_menu_blocker(run: &WindowRun) -> Option<&'static str> {
+    if run.asking_close {
+        return Some("关窗确认开着");
+    }
+    if settings_open() {
+        return Some("设置页开着");
+    }
+    if run.palette.is_some() {
+        return Some("命令面板开着");
+    }
+    if run.quick.is_some() {
+        return Some("快速打开开着");
+    }
+    if findall_open() {
+        return Some("Find All 面板开着");
+    }
+    let history = with_cell(|c| {
+        c.state
+            .as_ref()
+            .and_then(|s| s.search_bar.as_ref())
+            .is_some_and(|b| b.history_visible)
+    });
+    if history {
+        return Some("搜索历史下拉开着");
+    }
+    None
+}
+
+/// **切片 D1**：`(x, y)` 是否落在某个**侧栏 / 预览面板**上（它们都嵌在 `body` 里）。
+///
+/// 几何全部取自 `AppState::*_last_layout` —— 那是上一帧真的画出去的那份，
+/// 与左键命中的来源相同。
+fn body_panel_contains(x: i32, y: i32) -> bool {
+    with_cell(|c| {
+        let Some(s) = c.state.as_ref() else {
+            return false;
+        };
+        // 四种面板的矩形类型各不相同（树是 `filetree::Rect`、大纲是
+        // `outline::Rect`、结果列表与 Find All 共用 `results::Layout::panel`），
+        // 所以逐个问，而不是塞进一个数组。
+        let hit = |r: Option<(i32, i32, i32, i32)>| {
+            r.is_some_and(|(left, top, right, bottom)| {
+                x >= left && x < right && y >= top && y < bottom
+            })
+        };
+        if hit(s.tree_last_layout.panel.map(|p| (p.left, p.top, p.right, p.bottom))) {
+            return true;
+        }
+        if hit(
+            s.outline_last_layout
+                .panel
+                .map(|p| (p.left, p.top, p.right, p.bottom)),
+        ) {
+            return true;
+        }
+        if hit(
+            s.results_last_layout
+                .panel
+                .map(|p| (p.left, p.top, p.right, p.bottom)),
+        ) {
+            return true;
+        }
+        hit(
+            s.findall_last_layout
+                .panel
+                .map(|p| (p.left, p.top, p.right, p.bottom)),
+        )
+    })
+}
+
+/// **切片 D1**：正文右键菜单 —— 只能在正文上打开。
+///
+/// # 判据（为什么不是「客户区任意位置」）
+///
+/// | 位置 | 会打开吗 | 为什么 |
+/// |---|---|---|
+/// | 正文区（`chrome.body` 去掉侧栏/预览之后） | **会** | 那就是「正文」 |
+/// | 标题行 / 菜单栏 / 工具栏 / 状态栏 | 不会 | 那些地方有自己的点击语义（标签、菜单、按钮） |
+/// | 左侧树 / 大纲 / 结果列表 / Find All / 预览 | 不会 | 见 [`body_panel_contains`] |
+/// | 设置页 / 命令面板 / 快速打开 / 搜索历史 / 关窗确认（开着时） | 不会 | 见 [`context_menu_blocker`] |
+/// | `--chrome=classic` | **不会** | 那条路上没有自绘弹出层（与标签右键菜单同一条边界） |
+///
+/// 正文区的矩形来自 `AppState::chrome`（`chrome::layout` 的唯一产物），所以这里与
+/// 绘制读到的是同一份几何 —— 「看起来在正文上」与「判据认为是正文」不会分叉。
+fn open_body_context(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32) {
+    if run.chrome != crate::chrome_mode::ChromeMode::Modern {
+        return;
+    }
+    // **先生效的两道门**：覆盖层（否则右键会触发它们的左键动作）与面板。
+    if context_menu_blocker(run).is_some() {
+        return;
+    }
+    if body_panel_contains(x, y) {
+        return;
+    }
+    let rects = with_cell(|c| {
+        c.state
+            .as_ref()
+            .map(|s| s.chrome)
+            .unwrap_or_default()
+    });
+    if !body_context_hit(&rects, x, y) {
+        // 不在正文上：什么都不做（不吞掉这次右键）。
+        return;
+    }
+    // 把光标放到右键处 —— **走右键语义**（不折展、不收拢已有选区）。
+    apply_click_button(hwnd, run, x, y, 1, false, false, false, false, ClickButton::Right);
+    let anchor = crate::chrome::Rect {
+        left: x,
+        top: y,
+        right: x + 1,
+        bottom: y + 1,
+    };
+    let ctx = command_context(run);
+    let rows = crate::menu::body_context_rows(&ctx);
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.menu.open_tab_popup(
+                crate::menu::BODY_CONTEXT_MENU,
+                &rows,
+                anchor,
+                None,
+                ctx,
+                0,
+            );
+            s.pending = DirtyRegion::menu_and_body();
+        }
+    });
+    invalidate(hwnd, DirtyRegion::menu_and_body());
+}
+
+/// **切片 D1**：在资源管理器里打开当前文件所在目录。
+///
+/// # 为什么用 `explorer /select,<路径>`
+///
+/// 它同时做两件事：打开目录**并**选中那个文件 —— 用户按这一项时想找的就是「这个
+/// 文件在哪」。不用 `ShellExecuteW` 是因为那要再引入一个 Win32 入口；`Command::new`
+/// 不经过 shell，参数原样传递（与 `--pipe` 同一条纪律）。
+fn open_containing_folder(hwnd: HWND, run: &mut WindowRun) {
+    let Some(buf) = run.documents.active() else {
+        return;
+    };
+    if buf.is_untitled() {
+        set_save_status(Some("无标题文档还没有保存，没有所在文件夹".to_string()));
+        repaint_status_bar(hwnd);
+        return;
+    }
+    let path = buf.path().to_path_buf();
+    let Some(dir) = path.parent() else {
+        set_save_status(Some("这个路径没有所在文件夹".to_string()));
+        repaint_status_bar(hwnd);
+        return;
+    };
+    let arg = format!("/select,{}", path.display());
+    match std::process::Command::new("explorer.exe").arg(arg).spawn() {
+        Ok(_) => {
+            set_save_status(Some(format!("已在资源管理器中打开 {}", dir.display())));
+            repaint_status_bar(hwnd);
+        }
+        Err(e) => {
+            set_save_status(Some(format!("打开资源管理器失败：{e}")));
+            repaint_status_bar(hwnd);
+        }
+    }
+}
+
+/// **切片 D4**：一次编码动作 —— 第一次预览，第二次确认后执行。
+///
+/// # 状态住在哪
+///
+/// `WindowRun::encoding_pending` 里存**上一次给出的预览计划**。判据是
+/// 「同一个 `Op` 再来一次」= 确认；换一个 `Op` / 任何别的动作都会把它清掉
+/// （`run_op` 开头那一行，与 `reload_confirm` 同一条纪律）。所以「预览 → 确认」
+/// 不可能跨动作配对。
+fn encoding_action(hwnd: HWND, run: &mut WindowRun, op: crate::encoding_ops::Op) {
+    let Some(buf) = run.documents.active() else {
+        set_notice("没有当前文档");
+        repaint_status_bar(hwnd);
+        return;
+    };
+    let facts = crate::encoding_ops::Facts {
+        has_doc: true,
+        untitled: buf.is_untitled(),
+        dirty: buf.is_dirty(),
+        readonly: buf.doc().is_some_and(|d| d.is_read_only())
+            || buf.editing.as_ref().is_some_and(|e| e.editor.readonly),
+        binary: buf
+            .opened
+            .conformance
+            .as_ref()
+            .is_some_and(|c| c.is_binary()),
+        len: buf.len(),
+        current: buf
+            .opened
+            .conformance
+            .as_ref()
+            .map(|c| c.encoding)
+            .unwrap_or(projectdocs_text::Encoding::Utf8),
+        limit_mb: crate::save_format::limit_mb(),
+    };
+    let path = buf.path().display().to_string();
+    // 同一个动作再来一次 = 确认。
+    let step = match run.encoding_pending.take() {
+        Some(plan) if plan.op == op => crate::encoding_ops::confirm(plan, &facts),
+        _ => crate::encoding_ops::begin(op, &facts, &path),
+    };
+    match step {
+        crate::encoding_ops::Step::Blocked(reason) => {
+            set_save_status(Some(reason.to_string()));
+            repaint_status_bar(hwnd);
+        }
+        crate::encoding_ops::Step::NoOp(reason) => {
+            set_save_status(Some(reason.to_string()));
+            repaint_status_bar(hwnd);
+        }
+        crate::encoding_ops::Step::Preview { text, plan } => {
+            // 预览期间按 `Esc` 取消（`Esc` 会走到 `run_op` 并清 `encoding_pending`）。
+            run.encoding_pending = Some(plan);
+            set_save_status(Some(text.clone()));
+            repaint_status_bar(hwnd);
+        }
+        crate::encoding_ops::Step::Apply(plan) => {
+            match plan.op {
+                crate::encoding_ops::Op::Convert(to) => {
+                    // 写盘走**已有的** E16 路径：分块转码 + 全量重写 + 原子替换，
+                    // 成功后 `conformance.encoding` 跟着变（见 `save_converted`）。
+                    if let Some(buf) = run.documents.active_mut() {
+                        buf.save_format = crate::save_format::SaveFormat {
+                            encoding: Some(to),
+                            eol: None,
+                        };
+                    }
+                    set_save_status(Some(format!(
+                        "正在转换为 {}：整体重写 {}",
+                        to.name(),
+                        plan.path
+                    )));
+                    let _ = start_save(hwnd, run);
+                }
+                crate::encoding_ops::Op::Reinterpret(to) => {
+                    // **不写盘**：重读文件、换解码器（`reload_document_at` 的
+                    // `forced` 参数）。成功之后状态栏的编码/换行/语言一起重算。
+                    reload_active_with_encoding(hwnd, run, Some(to));
+                    set_save_status(Some(format!("已按 {} 重新解释（文件未被改写）", to.name())));
+                    repaint_status_bar(hwnd);
+                }
+            }
+        }
+    }
+}
+
 /// **阶段六批次 3**：收起菜单层（`Esc` / 失焦 / 点击外部）。
 ///
 /// 有没有弹出层决定脏区：只有菜单栏有焦点时只需重画那 24 px；弹出层开着时
@@ -15358,6 +15791,10 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
     // Ctrl+R 后做了别的事，很久以后再按一次会直接丢掉未保存内容。
     if !matches!(op, ScrollOp::Reload) {
         run.reload_confirm = false;
+    }
+    // **切片 D4**：编码动作的预览同理 —— 只有「同一个 `Op` 再来一次」才算确认。
+    if !matches!(op, ScrollOp::EncodingOp(_)) {
+        run.encoding_pending = None;
     }
     match op {
         ScrollOp::Scroll(req) => apply_scroll(hwnd, run, req),
@@ -15604,6 +16041,10 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
         ScrollOp::BookmarkToggle => bookmark_toggle(hwnd, run),
         ScrollOp::BookmarkJump(delta) => bookmark_jump(hwnd, run, delta),
         ScrollOp::BookmarkClear => bookmark_clear(hwnd, run),
+        // ── 切片 D1 / D4：正文右键菜单、打开所在文件夹、编码动作 ──────────
+        ScrollOp::BodyContext { x, y } => open_body_context(hwnd, run, x, y),
+        ScrollOp::OpenContainingFolder => open_containing_folder(hwnd, run),
+        ScrollOp::EncodingOp(op) => encoding_action(hwnd, run, op),
     }
     // **阶段六批次 4**：任何动作执行完都把最新可用态交给工具栏。
     // 它自己比较「工具栏看得见的状态」，没变就不重画。
@@ -15756,6 +16197,9 @@ fn apply_edit(hwnd: HWND, run: &mut WindowRun, key: EditKey) {
     let Some(buf) = run.documents.active_mut() else {
         return;
     };
+    // **切片 D2**：注释前缀按**语言**判定；`buf.lang` 要在借出 `editing` / `doc`
+    // 之前取好（之后整个 `buf` 都被借走了）。
+    let lang = buf.lang;
     let Some(ed) = buf.editing.as_mut() else {
         return;
     };
@@ -15773,7 +16217,7 @@ fn apply_edit(hwnd: HWND, run: &mut WindowRun, key: EditKey) {
             let mut buf = [0u8; 4];
             ed.editor.insert(doc, ch.encode_utf8(&mut buf).as_bytes())
         }
-        EditKey::Enter => ed.editor.insert(doc, ed.editor.eol),
+        EditKey::Enter => ed.editor.newline(doc, ed.indent),
         EditKey::Backspace => ed.editor.backspace(doc),
         EditKey::Delete => ed.editor.delete_forward(doc),
         EditKey::DeleteWordLeft => ed.editor.delete_word_left(doc),
@@ -15830,8 +16274,16 @@ fn apply_edit(hwnd: HWND, run: &mut WindowRun, key: EditKey) {
         // 行号查不出来（索引缺失）时**什么都不做**而不是猜：猜错就是把缩进删进了正文。
         EditKey::Indent => ed.editor.indent(doc, ed.indent),
         EditKey::Outdent => ed.editor.outdent(doc, ed.indent),
-        EditKey::MoveLineUp => ed.editor.move_line(doc, true),
-        EditKey::MoveLineDown => ed.editor.move_line(doc, false),
+        // **切片 D2**：一次行操作 —— 一条写路径、一个撤销单元。
+        EditKey::LineOp(op) => {
+            // 注释前缀只对「切换注释」有意义；其余操作传 `None`。
+            let comment = if op == crate::lineops::LineOp::ToggleComment {
+                crate::lineops::comment_prefix(lang)
+            } else {
+                None
+            };
+            ed.editor.line_op(doc, op, comment)
+        }
         EditKey::AddCursorUp => {
             ed.editor.add_cursor_vertical(doc, false, &page);
             crate::editor::EditOutcome::Unchanged
@@ -16384,6 +16836,8 @@ fn menu_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, drag: bool, relea
                         crate::menu::TAB_LIST_MENU => {
                             tab_list_rows_from_state(state.tab_list_start)
                         }
+                        // **切片 D1**：正文右键菜单的行由同一个构造函数给出。
+                        crate::menu::BODY_CONTEXT_MENU => crate::menu::body_context_rows(&ctx),
                         _ => crate::menu::rows(menu, &ctx),
                     };
                     if !drag {
@@ -17021,6 +17475,27 @@ fn search_button_layout(
     out
 }
 
+/// **切片 D1**：这次点击是哪个键按下的。
+///
+/// 左键与右键共用同一套「点在哪里」的算术（坐标系、折叠合成、软换行、命中粒度），
+/// 但**语义不同**：
+///
+/// | 动作 | 左键 | 右键 |
+/// |---|---|---|
+/// | fold margin | 折 / 展 | **不动**（右键只弹菜单） |
+/// | 已有选区里的小区 | 收拢成零宽光标 | **保留选区**（否则「右键 → Cut/Copy」永远是灰的） |
+/// | 撤销批次 | 断开（这是一次离开输入位置的动作） | 保留选区内右键**不**断开 |
+///
+/// 把这件事写成枚举而不是一个 `bool`：调用点读起来是 `ClickButton::Right`，
+/// 而不是「第九个参数传 true 是什么意思」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClickButton {
+    /// 左键（单击 / 双击 / 三击 / 拖动）。
+    Left,
+    /// 右键（只用来把光标放到菜单该作用的位置）。
+    Right,
+}
+
 fn apply_click(
     hwnd: HWND,
     run: &mut WindowRun,
@@ -17031,6 +17506,33 @@ fn apply_click(
     alt: bool,
     ctrl: bool,
     shift: bool,
+) {
+    apply_click_button(
+        hwnd,
+        run,
+        x,
+        y,
+        clicks,
+        drag,
+        alt,
+        ctrl,
+        shift,
+        ClickButton::Left,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_click_button(
+    hwnd: HWND,
+    run: &mut WindowRun,
+    x: i32,
+    y: i32,
+    clicks: u8,
+    drag: bool,
+    alt: bool,
+    ctrl: bool,
+    shift: bool,
+    button: ClickButton,
 ) {
     // **A06**：关窗对话框是真模态 —— 点标签/树/工具栏/正文一律吞掉。
     // 否则面板问 A、用户点 B 之后按 N，回答会作用到 B（或关掉 A 的标签）。
@@ -17305,7 +17807,9 @@ fn apply_click(
         tab_h
     };
     let ly = y - view::scaled_text_top_pad(scale) - body_top;
-    if !drag && !alt && !ctrl && !shift {
+    // **切片 D1**：fold margin 只认**左键** —— 右键在任何地方都只弹菜单，
+    // 不该顺手把一段代码折叠起来（那会改变用户正看着的内容）。
+    if button == ClickButton::Left && !drag && !alt && !ctrl && !shift {
         let row = (ly.max(0) / row_h.max(1)) as usize;
         let mark = with_cell(|c| {
             c.state
@@ -17376,7 +17880,30 @@ fn apply_click(
     let Some(hit) = hit else {
         return;
     };
-    if alt {
+    // **切片 D1**：右键**不**复用左键的选区收拢。
+    //
+    // 用户「选中一段 → 右键 → 剪切/复制」是最常见的用法；若右键先按普通单击把
+    // 选区收拢成零宽光标，菜单里的 Cut/Copy 就永远灰着（`has_selection=false`），
+    // 而这个菜单存在的意义正是那两项。
+    //
+    // 判据是**任一光标的选区包含点击点**（含两端）：点在选区里 → 什么都不动
+    // （连撤销批次都不动，因为这次点击不是「离开输入位置」）；点在选区外 →
+    // 按普通单击定位。
+    let mut clicked_inside_selection = false;
+    if button == ClickButton::Right {
+        let inside = ed
+            .editor
+            .all_carets()
+            .iter()
+            .any(|c| c.selection().is_some_and(|(a, b)| hit.head >= a && hit.head <= b));
+        if inside {
+            clicked_inside_selection = true;
+        } else {
+            ed.editor.clear_extra_cursors();
+            new_block_anchor = None;
+            ed.editor.caret = hit;
+        }
+    } else if alt {
         // **FR-2.3**：`Alt+拖动` = 列选择。锚点是**按下那一刻**的（缓冲行, 屏幕列），
         // 拖动只改另一头；`Alt+单击` 得到一个零宽块（每行一个光标的那一列）。
         let Some(pure) = hit_current(
@@ -17457,7 +17984,10 @@ fn apply_click(
     }
     // **B11**：鼠标点击是一次「离开当前输入位置」的动作，必须断开撤销批次。
     // 否则「打字 → 点击 → 打字 → Ctrl+Z」会把两段字一起撤掉。
-    if !drag {
+    //
+    // 唯一的例外是「右键点在已有选区里」：那一次点击**什么都没改**（光标、选区、
+    // 输入位置全部原地），断开批次只会让接下来那段输入莫名其妙地多出一个撤销单元。
+    if !drag && !clicked_inside_selection {
         doc.break_undo_batch();
     }
     run.block_anchor = new_block_anchor;
@@ -20675,6 +21205,8 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
                     crate::menu::TAB_LIST_MENU => {
                         tab_list_rows_from_state(menu_state.tab_list_start)
                     }
+                    // **切片 D1**：正文右键菜单。
+                    crate::menu::BODY_CONTEXT_MENU => crate::menu::body_context_rows(&ctx),
                     _ => crate::menu::rows(i, &ctx),
                 };
                 let anchor = menu_state.tab_anchor.unwrap_or_else(|| {
@@ -22645,6 +23177,7 @@ mod tests {
             quit_after_save: false,
             force_quit: false,
             reload_confirm: false,
+        encoding_pending: None,
             block_anchor: None,
             backup_found: None,
             search: None,
@@ -25120,7 +25653,7 @@ mod tests {
         run.documents.active_mut().unwrap().watch.force_poll();
         poll_reload(hwnd_null(), &mut run);
         assert_eq!(run.documents.active().unwrap().external, crate::reload::ExternalState::Clean);
-        assert!(!reload_document_at(hwnd_null(), &mut run, 0));
+        assert!(!reload_document_at(hwnd_null(), &mut run, 0, None));
         assert_eq!(run.documents.active().unwrap().doc().unwrap().len(), 9);
         if let Some(job) = run.documents.active_mut().unwrap().save_job.take() {
             job.cancel();
@@ -33311,6 +33844,391 @@ mod tests {
             footer.contains("扫描期间被编辑"),
             "页脚必须说明会少结果：{footer}"
         );
+        drop(gate);
+    }
+/// **切片 D1**：正文右键菜单只在**正文矩形**里打开。
+///
+/// 判据表（与 `open_body_context` 的文档逐条对应）：
+///
+/// | 点 | 期望 |
+/// |---|---|
+/// | 正文区中间 | 打开 |
+/// | 标题行 / 菜单栏 / 工具栏 / 状态栏 | 不打开 |
+/// | 左侧栏（正文左侧）/ 右侧预览（正文右侧） | 不打开 |
+/// | 空矩形（还没 layout 过） | 不打开 |
+#[test]
+fn the_body_context_menu_only_opens_inside_the_body_rect() {
+    let rects = crate::chrome::ChromeRects {
+        title: crate::chrome::Rect { left: 0, top: 0, right: 640, bottom: 30 },
+        menu: crate::chrome::Rect { left: 0, top: 30, right: 640, bottom: 54 },
+        toolbar: crate::chrome::Rect { left: 0, top: 54, right: 640, bottom: 84 },
+        body: crate::chrome::Rect { left: 200, top: 84, right: 440, bottom: 380 },
+        status: crate::chrome::Rect { left: 0, top: 380, right: 640, bottom: 400 },
+        ..Default::default()
+    };
+    assert!(body_context_hit(&rects, 320, 200), "正文中间");
+    assert!(body_context_hit(&rects, 200, 84), "左上角（含行号槽）");
+    assert!(!body_context_hit(&rects, 320, 20), "标题行");
+    assert!(!body_context_hit(&rects, 320, 40), "菜单栏");
+    assert!(!body_context_hit(&rects, 320, 70), "工具栏");
+    assert!(!body_context_hit(&rects, 320, 390), "状态栏");
+    assert!(!body_context_hit(&rects, 100, 200), "左侧栏那一块不是正文");
+    assert!(!body_context_hit(&rects, 500, 200), "右侧预览那一块不是正文");
+    // 还没 layout 过（空矩形）：什么都不打开。
+    assert!(!body_context_hit(&crate::chrome::ChromeRects::default(), 10, 10));
+}
+
+/// **切片 D1**：classic 模式下没有自绘弹出层，右键不动任何状态。
+#[test]
+fn classic_chrome_never_opens_the_body_context_menu() {
+    let gate = with_cell_test();
+    let file = projectdocs_testutil::TempPath::with_ext("app/edit-tests", "classic", ".txt", b"abc\n");
+    let mut run = run_with_one_document(&file);
+    assert_eq!(run.chrome, crate::chrome_mode::ChromeMode::Classic);
+    open_body_context(hwnd_null(), &mut run, 10, 10);
+    let focus = with_cell(|c| {
+        c.state
+            .as_ref()
+            .map(|s| s.menu.focus)
+            .unwrap_or(crate::menu::Focus::Document)
+    });
+    assert_eq!(focus, crate::menu::Focus::Document, "classic 下不弹菜单");
+    drop(gate);
+}
+
+/// **切片 D4**：第一次只给预览（`encoding_pending`），**不写盘**；
+/// 换一个动作就把预览作废（确认不能跨动作配对）。
+#[test]
+fn an_encoding_action_previews_first_and_other_actions_cancel_it() {
+    let gate = with_cell_test();
+    let file = projectdocs_testutil::TempPath::with_ext("app/edit-tests", "enc", ".txt", b"hello\n");
+    let mut run = run_with_one_document(&file);
+    run_op(
+        hwnd_null(),
+        &mut run,
+        ScrollOp::EncodingOp(crate::encoding_ops::Op::Convert(
+            projectdocs_text::Encoding::Utf16Le,
+        )),
+    );
+    assert!(run.encoding_pending.is_some(), "第一次必须只给预览");
+    let notice = with_cell(|c| c.state.as_ref().and_then(|s| s.save_status.clone()));
+    let notice = notice.unwrap_or_default();
+    assert!(notice.contains("UTF-16 LE"), "状态栏要写清目标编码：{notice}");
+    assert!(notice.contains("再执行一次确认"), "要告诉用户怎么确认：{notice}");
+    // 文件一个字节都没动。
+    assert_eq!(std::fs::read(file.path()).unwrap(), b"hello\n");
+
+    // 别的动作 → 预览作废。
+    run_op(hwnd_null(), &mut run, ScrollOp::NextTheme);
+    assert!(run.encoding_pending.is_none(), "别的动作必须清掉待确认");
+    drop(gate);
+}
+
+/// **切片 D4**：只读文档的转换被**明确拒绝**（状态栏给出原因），且不产生待确认。
+#[test]
+fn converting_a_readonly_document_is_blocked_with_a_reason() {
+    let gate = with_cell_test();
+    let file = projectdocs_testutil::TempPath::with_ext("app/edit-tests", "ro", ".txt", b"hello\n");
+    let mut run = run_with_one_document(&file);
+    run.documents.active_mut().unwrap().editing.as_mut().unwrap().editor.readonly = true;
+    run_op(
+        hwnd_null(),
+        &mut run,
+        ScrollOp::EncodingOp(crate::encoding_ops::Op::Convert(
+            projectdocs_text::Encoding::Utf16Le,
+        )),
+    );
+    assert!(run.encoding_pending.is_none(), "被拒绝时不该有待确认");
+    let notice = with_cell(|c| c.state.as_ref().and_then(|s| s.save_status.clone()));
+    let notice = notice.unwrap_or_default();
+    assert!(notice.contains("只读"), "原因要说清是只读：{notice}");
+    assert_eq!(std::fs::read(file.path()).unwrap(), b"hello\n");
+    drop(gate);
+}
+
+/// **切片 D4**：目标与当前相同时是 `NoOp`（不做无意义的整体重写）。
+#[test]
+fn converting_to_the_current_encoding_is_a_noop() {
+    let gate = with_cell_test();
+    let file = projectdocs_testutil::TempPath::with_ext("app/edit-tests", "same", ".txt", b"hello\n");
+    let mut run = run_with_one_document(&file);
+    run_op(
+        hwnd_null(),
+        &mut run,
+        ScrollOp::EncodingOp(crate::encoding_ops::Op::Convert(
+            projectdocs_text::Encoding::Utf8,
+        )),
+    );
+    assert!(run.encoding_pending.is_none());
+    let notice = with_cell(|c| c.state.as_ref().and_then(|s| s.save_status.clone()));
+    assert!(notice.unwrap_or_default().contains("已经是这个编码"));
+    drop(gate);
+}
+
+/// **切片 D4**：重新解释**不写盘**，而且真的换了状态栏上的编码。
+#[test]
+fn reinterpreting_changes_the_decoder_and_leaves_the_file_alone() {
+    let gate = with_cell_test();
+    // 一份 UTF-8 文件（`café`）：按 UTF-8 打开，然后**重新解释**成 Latin-1。
+    // 判据是状态栏的编码变了、而文件字节一个都没变。
+    let file = projectdocs_testutil::TempPath::with_ext("app/edit-tests", "latin1", ".txt", "café\n".as_bytes());
+    let mut run = run_with_one_document(&file);
+    let before = std::fs::read(file.path()).unwrap();
+    run_op(
+        hwnd_null(),
+        &mut run,
+        ScrollOp::EncodingOp(crate::encoding_ops::Op::Reinterpret(
+            projectdocs_text::Encoding::Latin1,
+        )),
+    );
+    assert!(run.encoding_pending.is_some(), "第一次只预览");
+    run_op(
+        hwnd_null(),
+        &mut run,
+        ScrollOp::EncodingOp(crate::encoding_ops::Op::Reinterpret(
+            projectdocs_text::Encoding::Latin1,
+        )),
+    );
+    assert!(run.encoding_pending.is_none(), "确认之后清掉");
+    let encoding = run
+        .documents
+        .active()
+        .and_then(|b| b.opened.conformance.as_ref())
+        .map(|c| c.encoding);
+    assert_eq!(encoding, Some(projectdocs_text::Encoding::Latin1), "解码器换了");
+    assert_eq!(std::fs::read(file.path()).unwrap(), before, "文件字节一个都没变");
+    drop(gate);
+}
+
+/// **切片 D1 / D2**：`command_context` 把只读、注释前缀与真实路径三条事实带出去。
+#[test]
+fn the_command_context_carries_readonly_comment_and_path_facts() {
+    let gate = with_cell_test();
+    let file = projectdocs_testutil::TempPath::with_ext("app/edit-tests", "ctx", ".rs", b"fn a() {}\n");
+    let mut run = run_with_one_document(&file);
+    let ctx = command_context(&run);
+    assert!(!ctx.readonly, "默认可编辑");
+    assert!(ctx.comment, "Rust 有行注释前缀");
+    assert!(ctx.has_path, "有真实路径");
+
+    run.documents.active_mut().unwrap().editing.as_mut().unwrap().editor.readonly = true;
+    let ctx = command_context(&run);
+    assert!(ctx.readonly, "只读要带出去");
+    // 只读时所有编辑命令都禁用，且原因里写着「只读」。
+    for command in [
+        crate::commands::Command::Cut,
+        crate::commands::Command::Paste,
+        crate::commands::Command::LineDelete,
+        crate::commands::Command::ToggleComment,
+    ] {
+        assert!(!crate::commands::enabled(command, &ctx), "{command:?} 必须禁用");
+        let reason = crate::commands::disabled_reason(command, &ctx).unwrap_or_default();
+        assert!(reason.contains("只读"), "{command:?} 的原因：{reason}");
+    }
+    drop(gate);
+}
+
+
+    // ══════════════════════════════════════════════════════════════════
+    // 切片 D1（review 回归）：右键的**真实**交互路径
+    // ══════════════════════════════════════════════════════════════════
+
+    /// 一份「modern chrome + 已装内容」的 run，`chrome.body` 覆盖整个客户区。
+    ///
+    /// `set_content` 会装上绘制镜像（`AppState`），之后手动写一份 body 几何 ——
+    /// 真窗口里那份由 `draw_frame` 写回（`s.chrome = band.rects`），形状相同。
+    fn modern_run_for_context_tests(file: &projectdocs_testutil::TempPath) -> WindowRun {
+        let mut run = run_with_one_document(file);
+        run.chrome = crate::chrome_mode::ChromeMode::Modern;
+        set_content(&run.documents.active().unwrap().opened, 0);
+        with_cell(|c| {
+            let s = c.state.as_mut().unwrap();
+            s.chrome = crate::chrome::ChromeRects {
+                body: crate::chrome::Rect {
+                    left: 0,
+                    top: 0,
+                    right: 400,
+                    bottom: 300,
+                },
+                ..crate::chrome::ChromeRects::default()
+            };
+        });
+        run
+    }
+
+    /// 正文里 `(列, 行)` 对应的客户区坐标（与 `apply_click` 的换算互逆）。
+    fn body_point(col: i32, row: i32) -> (i32, i32) {
+        let scale = projectdocs_platform::dpi_scale(hwnd_null());
+        let (char_w, row_h, gutter_w) = metrics(hwnd_null());
+        let x = gutter_w + view::scaled_text_left_pad(scale) + col * char_w + 1;
+        let y = view::scaled_text_top_pad(scale) + row * row_h + 1;
+        (x, y)
+    }
+
+    /// 当前文档的光标（`(anchor, head)`）。
+    fn caret_offsets(run: &mut WindowRun) -> (u64, u64) {
+        let buf = run.documents.active_mut().unwrap();
+        let ed = buf.editing.as_ref().unwrap();
+        (ed.editor.caret.anchor, ed.editor.caret.head)
+    }
+
+    /// **review 阻断 1**：modern + 选中文本 + 右键点在**选区里** → Cut/Copy 必须可用。
+    ///
+    /// 旧代码在构建菜单之前调了普通单击语义的 `apply_click`，把选区收拢成零宽光标，
+    /// 于是 `has_selection` 永远是 false、Cut/Copy 永远灰着。这里走的是**真实路径**：
+    /// 先真选一段，再按坐标右键，最后从 `command_context` 读事实。
+    #[test]
+    fn a_right_click_inside_a_selection_keeps_cut_and_copy_enabled() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "ctx-selection",
+            ".txt",
+            b"aa bb\n",
+        );
+        let mut run = modern_run_for_context_tests(&file);
+        {
+            let buf = run.documents.active_mut().unwrap();
+            let ed = buf.editing.as_mut().unwrap();
+            ed.editor.caret = crate::caret::Caret {
+                anchor: 0,
+                head: 3,
+                goal: None,
+            };
+        }
+        assert!(command_context(&run).has_selection, "前提：确实选中了一段");
+        // 右键点在第 1 列（偏移 1，落在选区 [0,3) 里）。
+        let (x, y) = body_point(1, 0);
+        open_body_context(hwnd_null(), &mut run, x, y);
+        assert_eq!(
+            caret_offsets(&mut run),
+            (0, 3),
+            "右键点在选区里不能把选区收拢"
+        );
+        let ctx = command_context(&run);
+        assert!(ctx.has_selection, "右键之后 has_selection 必须仍然为真");
+        let rows = crate::menu::body_context_rows(&ctx);
+        for command in [crate::commands::Command::Cut, crate::commands::Command::Copy] {
+            let row = rows
+                .iter()
+                .find(|r| r.command == Some(command))
+                .unwrap_or_else(|| panic!("右键菜单缺 {command:?}"));
+            assert!(row.enabled, "{command:?} 在选中文本之后必须可用");
+            assert!(row.reason.is_none());
+        }
+        let focus = with_cell(|c| c.state.as_ref().unwrap().menu.focus);
+        assert_eq!(
+            focus,
+            crate::menu::Focus::Popup(crate::menu::BODY_CONTEXT_MENU),
+            "菜单必须真的开着"
+        );
+        drop(gate);
+    }
+
+    /// **review 阻断 1（反向）**：右键点在选区**外面** → 按单击定位。
+    #[test]
+    fn a_right_click_outside_the_selection_moves_the_caret() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "ctx-outside",
+            ".txt",
+            b"aa bb\n",
+        );
+        let mut run = modern_run_for_context_tests(&file);
+        {
+            let buf = run.documents.active_mut().unwrap();
+            let ed = buf.editing.as_mut().unwrap();
+            ed.editor.caret = crate::caret::Caret {
+                anchor: 0,
+                head: 3,
+                goal: None,
+            };
+        }
+        // 第 5 列 = 偏移 5，在选区 [0,3) 之外。
+        let (x, y) = body_point(5, 0);
+        open_body_context(hwnd_null(), &mut run, x, y);
+        let (anchor, head) = caret_offsets(&mut run);
+        assert_eq!(anchor, head, "点在选区外 → 收拢成零宽光标");
+        assert_eq!(head, 5, "光标落到右键处（第 5 列）");
+        assert!(!command_context(&run).has_selection);
+        drop(gate);
+    }
+
+    /// **review 阻断 2**：右键落在 fold margin 上**不折展**（那是左键的动作）。
+    #[test]
+    fn a_right_click_on_the_fold_margin_never_toggles_the_fold() {
+        let _serial = crate::outline::outline_reads_lock();
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "ctx-fold",
+            ".rs",
+            b"fn main() {\n    body();\n}\n",
+        );
+        let mut run = modern_run_for_context_tests(&file);
+        open_outline(hwnd_null(), &mut run);
+        assert_eq!(run.outline.as_ref().unwrap().set.count(), 0);
+        let (_, _, gutter_w) = metrics(hwnd_null());
+        let x = gutter_w - view::fold_margin_width(1.0) + 2;
+        let y = view::scaled_text_top_pad(projectdocs_platform::dpi_scale(hwnd_null())) + 1;
+        open_body_context(hwnd_null(), &mut run, x, y);
+        assert_eq!(
+            run.outline.as_ref().unwrap().set.count(),
+            0,
+            "右键不能折上（fold margin 只认左键）"
+        );
+        // 同一位置用左键仍然折得上 —— 证明「没折」不是因为它本来就折不了。
+        apply_click(hwnd_null(), &mut run, x, y, 1, false, false, false, false);
+        assert_eq!(run.outline.as_ref().unwrap().set.count(), 1);
+        drop(gate);
+    }
+
+    /// **review 阻断 2**：设置页开着时右键**什么都不做**。
+    #[test]
+    fn a_right_click_is_ignored_while_the_settings_page_is_open() {
+        let gate = with_cell_test();
+        let file =
+            projectdocs_testutil::TempPath::with_ext("shell/app", "ctx-settings", ".txt", b"aa\n");
+        let mut run = modern_run_for_context_tests(&file);
+        open_settings(hwnd_null(), &mut run);
+        let selected_before = run.settings.as_ref().unwrap().selected();
+        let caret_before = caret_offsets(&mut run);
+        // 点在设置页正文区里的一个位置：旧实现会走 `settings_click` 改选中行。
+        let (x, y) = body_point(2, 1);
+        open_body_context(hwnd_null(), &mut run, x, y);
+        assert_eq!(
+            run.settings.as_ref().unwrap().selected(),
+            selected_before,
+            "右键不能改设置页的选中行"
+        );
+        assert_eq!(caret_offsets(&mut run), caret_before, "右键不能动正文光标");
+        let focus = with_cell(|c| c.state.as_ref().unwrap().menu.focus);
+        assert_eq!(focus, crate::menu::Focus::Document, "设置页开着时不弹菜单");
+        drop(gate);
+    }
+
+    /// **review 阻断 2**：快速打开开着时右键**什么都不做**（尤其不能打开文件）。
+    #[test]
+    fn a_right_click_is_ignored_while_quick_open_is_showing() {
+        // 快速打开会扫一遍工作区目录：与其它读目录的测试共用一把锁（不做锁序反转）。
+        let _fs = crate::filetree::real_fs_lock();
+        let gate = with_cell_test();
+        let file =
+            projectdocs_testutil::TempPath::with_ext("shell/app", "ctx-quick", ".txt", b"aa\n");
+        let mut run = modern_run_for_context_tests(&file);
+        open_quick_open(hwnd_null(), &mut run);
+        assert!(run.quick.is_some(), "前提：快速打开真的开着");
+        let tabs_before = run.documents.len();
+        let caret_before = caret_offsets(&mut run);
+        let (x, y) = body_point(1, 1);
+        open_body_context(hwnd_null(), &mut run, x, y);
+        assert_eq!(run.documents.len(), tabs_before, "右键不能打开/关闭文档");
+        assert_eq!(caret_offsets(&mut run), caret_before, "右键不能动正文光标");
+        let focus = with_cell(|c| c.state.as_ref().unwrap().menu.focus);
+        assert_eq!(focus, crate::menu::Focus::Document, "快速打开开着时不弹菜单");
+        // 收尾：让后台扫描线程 join 掉，别把目录读带进别的测试。
+        close_quick_open(hwnd_null(), &mut run);
         drop(gate);
     }
 }

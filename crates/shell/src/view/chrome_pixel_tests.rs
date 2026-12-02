@@ -774,3 +774,117 @@ fn popup_paints_background_check_separator_and_disabled_row() {
         "禁用项的文字也要画出来（只是颜色不同）"
     );
 }
+
+// ══════════════════════════════════════════════════════════════════════════
+// 切片 D1：正文右键菜单
+// ══════════════════════════════════════════════════════════════════════════
+
+/// 带**正文右键菜单**的 chrome 帧（锚点 = 正文里的一个点）。
+fn body_popup_band(w: i32, h: i32, ctx: &crate::commands::CommandContext) -> crate::view::ChromeBand {
+    let mut b = menu_band(w, h);
+    let rows = crate::menu::body_context_rows(ctx);
+    let anchor = Rect {
+        left: 120,
+        top: 200,
+        right: 121,
+        bottom: 201,
+    };
+    let layout = crate::menu::popup_layout(
+        anchor,
+        &rows,
+        Rect {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        },
+        1.0,
+    );
+    b.menu.as_mut().unwrap().open = Some(crate::menu::BODY_CONTEXT_MENU);
+    b.popup = Some(PopupStrip {
+        layout,
+        rows,
+        highlighted: usize::MAX,
+        hover_row: None,
+    });
+    b
+}
+
+/// **切片 D1**：右键菜单画得出底色，禁用项的**原因**画在行的右端，且勾选列是空的
+/// （正文右键菜单没有开关项）。
+#[test]
+fn body_context_popup_paints_background_reasons_and_an_empty_check_column() {
+    let theme = Theme::ALL[0];
+    let status = to_wide("ok");
+    let rows = vec![row("hello")];
+    // 只读 + 没有选区：剪贴板那几项与行操作全部禁用，原因各不同。
+    let ctx = crate::commands::CommandContext {
+        has_doc: true,
+        has_selection: false,
+        has_path: true,
+        readonly: true,
+        comment: true,
+        tab_count: 1,
+        ..crate::commands::CommandContext::default()
+    };
+    let b = body_popup_band(640, 400, &ctx);
+    let frame = blank_with_chrome(&theme, &status, &rows, &b);
+    let (canvas, stats) = render(&frame, 640, 400);
+    let popup = b.popup.as_ref().unwrap();
+    assert_eq!(stats.popup_rows_drawn, popup.rows.len(), "整张菜单都被画了");
+    let popup_bg = rgb(theme.ui.menu_popup_bg);
+    assert_ne!(popup_bg, rgb(theme.ui.bg), "前提：弹出层底色与正文底不同");
+
+    // ① 底色：矩形内部是弹出层底色，矩形外仍是正文底。
+    let r = popup.layout.rect;
+    assert_eq!(canvas.at(r.left + 2, r.top + 2), popup_bg);
+    // 弹出层矩形之外仍是正文底（取一个既不在滚动条上、也不在文字行上的点）。
+    let probe_y = if r.bottom + 20 < 375 { r.bottom + 20 } else { (r.top - 20).max(120) };
+    assert_eq!(
+        canvas.at(r.left + 10, probe_y),
+        rgb(theme.ui.bg),
+        "弹出层之外必须还是正文底（probe_y={probe_y}）"
+    );
+
+    // ② 禁用项的原因画在行的右端（不是加速键列，因为禁用项没有加速键）。
+    let (cut_row, cut_rect) = popup
+        .rows
+        .iter()
+        .zip(&popup.layout.rows)
+        .find(|(row, _)| row.command == Some(crate::commands::Command::Cut))
+        .map(|(row, rect)| (row, rect.rect))
+        .expect("右键菜单里必须有剪切");
+    assert!(!cut_row.enabled, "没有选区时剪切必须禁用");
+    assert_eq!(
+        crate::menu::right_text(cut_row),
+        cut_row.reason.expect("禁用项必须带原因"),
+        "右端画的就是原因"
+    );
+    assert!(
+        ink(
+            &canvas,
+            (cut_rect.right - 90, cut_rect.top, cut_rect.right, cut_rect.bottom),
+            popup_bg,
+        ) > 8,
+        "禁用项右端必须有原因文字墨迹"
+    );
+
+    // ③ 勾选列：正文右键菜单没有开关项，所以每一行的勾选列都是空的。
+    assert!(popup.rows.iter().all(|row| !row.checked), "右键菜单没有勾选项");
+    let copy_rect = popup
+        .rows
+        .iter()
+        .zip(&popup.layout.rows)
+        .find(|(row, _)| row.command == Some(crate::commands::Command::Copy))
+        .map(|(_, rect)| rect.rect)
+        .expect("右键菜单里必须有复制");
+    assert_eq!(
+        ink(
+            &canvas,
+            (copy_rect.left + 8, copy_rect.top, copy_rect.left + 28, copy_rect.bottom),
+            popup_bg,
+        ),
+        0,
+        "勾选列不该有 ✓ / ●"
+    );
+}

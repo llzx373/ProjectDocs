@@ -126,7 +126,7 @@ impl MenuState {
     pub fn open_popup(&mut self, menu: usize, ctx: CommandContext) {
         self.focus = Focus::Popup(menu.min(MENUS.len().saturating_sub(1)));
         self.bar_selected = menu.min(MENUS.len().saturating_sub(1));
-        let rows = rows(menu, &ctx);
+        let rows = rows_for(menu, &ctx);
         self.highlighted = first_enabled(&rows, 0, 1).unwrap_or(0);
         self.freeze = Some(ctx);
         self.hover_row = None;
@@ -201,7 +201,7 @@ static FILE_ITEMS: [MenuEntry; 12] = [
     MenuEntry::Command(Command::Quit),
 ];
 
-static EDIT_ITEMS: [MenuEntry; 11] = [
+static EDIT_ITEMS: [MenuEntry; 14] = [
     MenuEntry::Command(Command::Undo),
     MenuEntry::Command(Command::Redo),
     MenuEntry::Separator,
@@ -210,6 +210,12 @@ static EDIT_ITEMS: [MenuEntry; 11] = [
     MenuEntry::Command(Command::Paste),
     MenuEntry::Separator,
     MenuEntry::Command(Command::SelectAll),
+    // **切片 D2**：行操作里最常用的三条。排序 / 去重 / trim / 大小写只在命令面板
+    // （`Ctrl+Shift+P`）里 —— `menu::tests::the_longest_menu_is_short_enough_to_fit`
+    // 守着「最长一张能装进最小窗口」，把它们也塞进来会让弹出层高过 400 px。
+    MenuEntry::Command(Command::LineDuplicate),
+    MenuEntry::Command(Command::LineDelete),
+    MenuEntry::Command(Command::ToggleComment),
     MenuEntry::Separator,
     MenuEntry::Command(Command::Find),
     MenuEntry::Command(Command::Replace),
@@ -361,6 +367,15 @@ pub struct PopupRow {
     pub enabled: bool,
     /// 勾着吗。
     pub checked: bool,
+    /// **切片 D1**：禁用的**可见原因**（可用时 `None`）。
+    ///
+    /// # 为什么它必须画在行上
+    ///
+    /// 菜单里灰掉的项只说明「不能点」，不说明「为什么」。E15 起状态栏会显示悬停项
+    /// 的原因，但右键菜单（切片 D1）与正文操作里，用户往往先看到的是**菜单本身**。
+    /// 所以这一句同时进两处：绘制层把它画在该行的加速键列上（用禁用色），
+    /// 状态栏照旧显示。
+    pub reason: Option<&'static str>,
 }
 
 /// 弹出层行的类型。
@@ -401,21 +416,32 @@ pub fn rows(menu: usize, ctx: &CommandContext) -> Vec<PopupRow> {
                 accel: String::new(),
                 enabled: false,
                 checked: false,
+                reason: None,
             },
             MenuEntry::Command(command) => {
-                let meta = commands::meta(*command);
-                PopupRow {
-                    kind: PopupRowKind::Item,
-                    command: Some(*command),
-                    tab: None,
-                    label: meta.label.to_string(),
-                    accel: meta.accel.to_string(),
-                    enabled: commands::enabled(*command, ctx),
-                    checked: commands::checked(*command, ctx),
-                }
+                command_row(*command, ctx, commands::checked(*command, ctx))
             }
         })
         .collect()
+}
+
+/// 一条命令 → 一行弹出层（菜单、右键菜单、面板共用这一条构造函数）。
+///
+/// 禁用的行**一定**带上原因：`commands::disabled_reason` 与 `enabled` 同源，
+/// 交叉断言 `every_disabled_command_has_a_reason` 守着两处不分叉。
+fn command_row(command: Command, ctx: &CommandContext, checked: bool) -> PopupRow {
+    let meta = commands::meta(command);
+    let enabled = commands::enabled(command, ctx);
+    PopupRow {
+        kind: PopupRowKind::Item,
+        command: Some(command),
+        tab: None,
+        label: meta.label.to_string(),
+        accel: meta.accel.to_string(),
+        enabled,
+        checked,
+        reason: commands::disabled_reason(command, ctx),
+    }
 }
 
 /// **阶段六批次 2（FR-8.3.9 / 8.3.11）**：标签右键菜单与溢出列表的哨兵菜单号。
@@ -433,19 +459,70 @@ pub fn tab_context_rows(ctx: &CommandContext) -> Vec<PopupRow> {
         Command::CopyFullPath,
     ]
     .iter()
-    .map(|command| {
-        let meta = commands::meta(*command);
-        PopupRow {
-            kind: PopupRowKind::Item,
-            command: Some(*command),
-            tab: None,
-            label: meta.label.to_string(),
-            accel: meta.accel.to_string(),
-            enabled: commands::enabled(*command, ctx),
-            checked: false,
-        }
-    })
+    .map(|command| command_row(*command, ctx, false))
     .collect()
+}
+
+/// **切片 D1**：正文右键菜单的哨兵菜单号（行是静态的，但没有顶级菜单项）。
+pub const BODY_CONTEXT_MENU: usize = MENUS.len() + 2;
+
+/// **切片 D1**：正文右键菜单的九项（ROADMAP §4.4 原文列的那九条）。
+///
+/// | 组 | 项 | 只在什么条件下可用 |
+/// |---|---|---|
+/// | 剪贴板 | 剪切 / 复制 | 有选区；且文档可编辑（剪切） |
+/// | 剪贴板 | 粘贴 | 有文档且可编辑 |
+/// | 选择 | 全选 | 有文档 |
+/// | 定位 | 转到行 / 查找 / 替换 | 有文档 |
+/// | 文件 | 复制完整路径 / 打开所在文件夹 | 有真实路径（无标题缓冲没有） |
+///
+/// 每一条禁用时都带 `reason`（由 [`command_row`] 从 `commands::disabled_reason` 取），
+/// 绘制层把它画在行的右端 —— 所以「只读时不出现可编辑项且原因可见」里的原因
+/// 是**画在菜单上**的，不只写在状态栏。
+pub fn body_context_rows(ctx: &CommandContext) -> Vec<PopupRow> {
+    let mut out = Vec::with_capacity(11);
+    let groups: [&[Command]; 4] = [
+        &[Command::Cut, Command::Copy, Command::Paste, Command::SelectAll],
+        &[Command::GotoLine, Command::Find, Command::Replace],
+        &[Command::CopyFullPath, Command::OpenContainingFolder],
+        // 行操作（切片 D2）也放进正文右键菜单：那是「编辑顺手」最常用的入口。
+        &[
+            Command::LineDuplicate,
+            Command::LineDelete,
+            Command::ToggleComment,
+        ],
+    ];
+    for (i, group) in groups.iter().enumerate() {
+        if i > 0 {
+            out.push(PopupRow {
+                kind: PopupRowKind::Separator,
+                command: None,
+                tab: None,
+                label: String::new(),
+                accel: String::new(),
+                enabled: false,
+                checked: false,
+                reason: None,
+            });
+        }
+        for command in group.iter() {
+            out.push(command_row(*command, ctx, false));
+        }
+    }
+    out
+}
+
+/// **一条**「这个菜单号现在有哪些行」的判据 —— 绘制、键盘、点击三处共用。
+///
+/// `TAB_LIST_MENU` 的行是动态的（来自标签列表，不在 `CommandContext` 里），所以它
+/// 在这里返回空表，由调用方自己用 [`tab_list_rows`] 构造。
+pub fn rows_for(menu: usize, ctx: &CommandContext) -> Vec<PopupRow> {
+    match menu {
+        BODY_CONTEXT_MENU => body_context_rows(ctx),
+        TAB_CONTEXT_MENU => tab_context_rows(ctx),
+        TAB_LIST_MENU => Vec::new(),
+        _ => rows(menu, ctx),
+    }
 }
 
 /// 溢出钮的标签列表：每项 = 文件名 + 活动标记（用 `checked` 画 `●`）。
@@ -469,6 +546,7 @@ pub fn tab_list_rows(
             accel: String::new(),
             enabled: true,
             checked: active == Some(i),
+            reason: None,
         })
         .collect()
 }
@@ -526,6 +604,19 @@ pub fn text_w(s: &str) -> i32 {
     s.chars().map(char_w).sum()
 }
 
+/// 行右端那一列要画什么：可用项画加速键，禁用项画**原因**（切片 D1）。
+///
+/// 两件事共用同一列是刻意的：一个不能点的项本来就**没有**加速键可显示，而
+/// 「为什么不能点」正是那个位置最该出现的信息。
+pub fn right_text(row: &PopupRow) -> &str {
+    if !row.enabled {
+        if let Some(reason) = row.reason {
+            return reason;
+        }
+    }
+    &row.accel
+}
+
 /// 算弹出层布局。
 ///
 /// - `anchor`：顶级菜单项的矩形（弹出层贴在它下面）。
@@ -549,7 +640,7 @@ pub fn popup_layout(anchor: Rect, rows: &[PopupRow], client: Rect, scale: f32) -
             check_w
                 + scale_px(text_w(&r.label), scale)
                 + gap
-                + scale_px(text_w(&r.accel), scale)
+                + scale_px(text_w(right_text(r)), scale)
         })
         .max()
         .unwrap_or(0);
@@ -699,7 +790,7 @@ pub fn key(state: &MenuState, vk: u16, ctrl: bool, shift: bool, alt: bool) -> Me
                 let Focus::Popup(menu) = state.focus else {
                     return MenuKey::Swallow;
                 };
-                let rows = rows(menu, &ctx);
+                let rows = rows_for(menu, &ctx);
                 match rows.get(state.highlighted).and_then(|r| r.command) {
                     Some(command) if commands::enabled(command, &ctx) => MenuKey::Command(command),
                     _ => MenuKey::Swallow,
@@ -773,9 +864,12 @@ mod tests {
 
     #[test]
     fn tab_context_and_tab_list_are_dynamic_popups() {
+        // `has_path` 必须为真：标签右键菜单用的是**当前上下文**的事实，而
+        // 「复制完整路径」在无标题缓冲上没有对象（切片 D1 review 修正）。
         let ctx = CommandContext {
             has_doc: true,
             tab_count: 3,
+            has_path: true,
             ..CommandContext::default()
         };
         let context = tab_context_rows(&ctx);
@@ -784,6 +878,17 @@ mod tests {
         assert_eq!(context[1].command, Some(Command::CopyFileName));
         assert_eq!(context[2].command, Some(Command::CopyFullPath));
         assert!(context.iter().all(|r| r.is_enabled_item()));
+        // 无路径时只有「复制完整路径」灰掉，并带原因。
+        let untitled = CommandContext {
+            has_doc: true,
+            tab_count: 3,
+            has_path: false,
+            ..CommandContext::default()
+        };
+        let context = tab_context_rows(&untitled);
+        assert!(!context[2].enabled, "无标题缓冲没有完整路径");
+        assert!(context[2].reason.unwrap_or_default().contains("路径"));
+        assert!(context[0].enabled && context[1].enabled, "另外两项不受影响");
 
         let list = tab_list_rows(
             &["a.md".into(), "b.md".into()],
@@ -822,15 +927,109 @@ mod tests {
 
     #[test]
     fn the_longest_menu_is_short_enough_to_fit_without_scrolling() {
-        // FR-8.4.8：最长一张 ≤ 12 项，理论上界远小于客户区高度。
+        // FR-8.4.8：最长一张 ≤ 14 项，理论上界远小于客户区高度。
+        //
+        // 14 是切片 D2 之后的上界（编辑菜单加了三条行操作）。再加项之前先看这条：
+        // 弹出层没有滚动，高过客户区就只能靠 `popup_layout` 夹紧 —— 那会让最后
+        // 几行既点不到也看不见（就是「静默丢失」）。
         let longest = MENUS
             .iter()
             .map(|m| m.items.len())
             .max()
             .unwrap_or(0);
-        assert!(longest <= 12, "最长菜单有 {longest} 行（要 ≤ 12）");
+        assert!(longest <= 14, "最长菜单有 {longest} 行（要 ≤ 14）");
         let height = longest as i32 * POPUP_ROW_H + 3 * POPUP_SEP_H;
         assert!(height < 400, "最长的弹出层估算 {height} px（要 < 400）");
+    }
+
+    /// **切片 D1**：正文右键菜单必须恰好是路线图列的那九条（+ 三条行操作）。
+    #[test]
+    fn the_body_context_menu_has_the_nine_items_the_roadmap_lists() {
+        let ctx = CommandContext {
+            has_doc: true,
+            has_selection: true,
+            has_path: true,
+            comment: true,
+            ..CommandContext::default()
+        };
+        let rows = body_context_rows(&ctx);
+        let commands: Vec<Command> = rows.iter().filter_map(|r| r.command).collect();
+        for want in [
+            Command::Cut,
+            Command::Copy,
+            Command::Paste,
+            Command::SelectAll,
+            Command::GotoLine,
+            Command::Find,
+            Command::Replace,
+            Command::CopyFullPath,
+            Command::OpenContainingFolder,
+        ] {
+            assert!(commands.contains(&want), "右键菜单缺 {want:?}");
+        }
+        assert!(rows.iter().all(|r| r.is_enabled_item() || r.kind == PopupRowKind::Separator));
+        // 菜单条高度：12 条命令（九项 + 三条行操作）+ 3 分隔线仍能装进 400 px
+        // 的最小窗口。
+        assert_eq!(commands.len(), 12, "正文右键菜单的命令行数");
+        let height = 12 * POPUP_ROW_H + 3 * POPUP_SEP_H;
+        assert!(height < 400, "右键菜单估算 {height} px（要 < 400）");
+    }
+
+    /// **切片 D1**：只读文档下，右键菜单里的可编辑项**全部禁用**且原因可见。
+    #[test]
+    fn a_readonly_document_disables_every_editing_row_with_a_visible_reason() {
+        let ctx = CommandContext {
+            has_doc: true,
+            has_selection: true,
+            has_path: true,
+            readonly: true,
+            ..CommandContext::default()
+        };
+        let rows = body_context_rows(&ctx);
+        for command in [
+            Command::Cut,
+            Command::Paste,
+            Command::LineDuplicate,
+            Command::LineDelete,
+        ] {
+            let row = rows
+                .iter()
+                .find(|r| r.command == Some(command))
+                .unwrap_or_else(|| panic!("右键菜单缺 {command:?}"));
+            assert!(!row.enabled, "{command:?} 在只读文档上必须禁用");
+            let reason = row.reason.expect("禁用项必须带原因");
+            assert!(reason.contains("只读"), "原因要说清是只读：{reason}");
+            // 原因会画在该行的右端（`right_text`），所以它是**可见**的。
+            assert_eq!(right_text(row), reason);
+        }
+        // 只读**不**影响「复制 / 全选 / 查找 / 复制路径」。
+        for command in [Command::Copy, Command::SelectAll, Command::Find, Command::CopyFullPath] {
+            let row = rows.iter().find(|r| r.command == Some(command)).unwrap();
+            assert!(row.enabled, "{command:?} 不该被只读禁用");
+            assert!(row.reason.is_none(), "可用项不该有原因");
+        }
+    }
+
+    /// **切片 D1**：没有路径 / 没有选区 / 没有注释前缀时，原因各不相同。
+    #[test]
+    fn each_disabled_row_carries_its_own_reason() {
+        let ctx = CommandContext {
+            has_doc: true,
+            has_selection: false,
+            has_path: false,
+            comment: false,
+            ..CommandContext::default()
+        };
+        let rows = body_context_rows(&ctx);
+        let reason = |c: Command| {
+            rows.iter()
+                .find(|r| r.command == Some(c))
+                .and_then(|r| r.reason)
+                .unwrap_or_else(|| panic!("{c:?} 必须禁用并给原因"))
+        };
+        assert!(reason(Command::Copy).contains("选中"));
+        assert!(reason(Command::OpenContainingFolder).contains("路径"));
+        assert!(reason(Command::ToggleComment).contains("注释"));
     }
 
     #[test]

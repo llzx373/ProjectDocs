@@ -6,6 +6,60 @@
 
 ## [未发布]
 
+### 新增：编辑顺手（ROADMAP 切片 D：右键菜单 / 行操作 / 自动缩进 / 编码转换）
+
+- **D1 正文右键菜单**：在正文上按右键弹出九项（剪切 / 复制 / 粘贴 / 全选 / 转到行 /
+  查找 / 替换 / 复制完整路径 / 打开所在文件夹）+ 三条行操作。判据抽成纯函数
+  `app::body_context_hit`（正文矩形内才弹；标题行 / 菜单栏 / 工具栏 / 状态栏 / 侧栏上不弹），
+  行由 `menu::body_context_rows` 从**命令表**生成，所以「菜单里有什么」与「快捷键做什么」
+  同源。**禁用项把原因画在行的右端**（`menu::right_text` → `view::draw_popup`），
+  同时照旧进状态栏；点菜单外面或 `Esc` 关闭；`--chrome=classic` 下没有自绘弹出层，
+  右键不动任何状态（与标签右键菜单同一条边界）。
+- **D2 行操作最小集**：新增纯逻辑模块 `crates/shell/src/lineops.rs`（零 Win32 / 零
+  `Document`）：复制 / 删除 / 上下移动 / 排序 / 去重 / trim / 大小写 / 注释切换。几何
+  （块 + 两侧邻居 + 光标）由 `Editor::line_op` 一次读出，`lineops::plan` 算成**一个**
+  `(start, end, bytes)`，`Editor` 只做一次 `doc.replace` + 一次 `end_edit` ——
+  「每命令一个撤销单元」是靠**形状**保证的。键位：复制 `Shift+Alt+↑/↓`、删除
+  `Ctrl+Shift+K`、上移/下移 `Alt+↑/↓`（原 `Alt+↑/↓` 的实现合并进同一条路径）、
+  切换注释 `Ctrl+/`（带 `Alt` 时不触发 —— AltGr 键盘上 `/` 会带 `Ctrl+Alt`）；排序 / 去重 / trim / 大小写只在命令面板（九条全塞进「编辑」菜单会
+  让弹出层高过最小窗口，`menu::tests::the_longest_menu_is_short_enough_to_fit` 守着）。
+  注释前缀按语言（`lineops::comment_prefix`），没有行注释的语言**禁用并说明原因**。
+- **D3 `Enter` 自动缩进**：新增纯逻辑模块 `crates/shell/src/autoindent.rs`。复制光标
+  所在行的行首空白；光标前最后一个非空白字节是 `{` / `(` / `[` 时加一级；光标后紧跟**配对**
+  闭括号时再补一个换行 + 基缩进（闭括号回退）。级别按 `indent.style` / `indent.width`
+  决定 Tab 还是空格；行首空白最多复制 256 字节。插入仍走 `Editor::newline`（一个事务，
+  多光标各按自己的行算）。**粘贴 / 输入法上屏 / 软换行 / 折叠都不经过它**。
+- **D4 编码转换与重新解释**：新增纯逻辑模块 `crates/shell/src/encoding_ops.rs`
+  （状态机 + 预览文案 + `reinterpret_conformance`）。命令面板八条：`转换为 UTF-8 /
+  UTF-8 BOM / UTF-16 LE / UTF-16 BE`、`重新解释为 UTF-8 / GB18030 / Latin-1 / UTF-16 LE`。
+  **第一次只给预览、再执行一次才确认**（`WindowRun::encoding_pending`，任何别的动作都会
+  清掉它 —— 与 `reload_confirm` 同一条纪律）。转换复用 E16 的写路径（分块转码 + 全量重写 +
+  原子替换），重新解释走 `open_file_indexed_as`（只换解码器、不写盘，状态栏编码/换行/语言
+  一起重算）。保护：只读不能转换、脏文档不能重新解释、无标题 / 非 Unicode 目标 / 超
+  `convert_limit_mb` 一律拒绝并给原因。
+- **只读保护**：`CommandContext` 新增 `readonly` / `comment` / `has_path` 三个事实；
+  只读文档下剪切、粘贴与全部行操作**禁用**，`disabled_reason` 给出同一句可操作的原因
+  （「只读文档：先解锁编辑（--edit 或 文件 > 允许编辑）」）。
+- **UI 验收**：新增内存 DIB 像素断言 `body_context_popup_paints_background_reasons_and_an_empty_check_column`
+  （弹出层底色 / 禁用项原因墨迹 / 勾选列为空）。
+- **测试**：`lineops` 13 条、`autoindent` 9 条、`encoding_ops` 11 条、`menu` 3 条、`editor`
+  11 条、`app` 6 条、`commands` 交叉断言 + 像素 1 条。**红法**：删掉 `facts.readonly`
+  一条会让 `readonly_documents_can_never_be_converted` 变红；`begin` 直接返回 `Apply`
+  会让 `convert_always_asks_first` 变红；去掉 `lineops::finish` 的「逐字节相同 →
+  `Unchanged`」会让「已经排好序再排一次」压出一个撤销单元；把 `Editor::line_op` 改成
+  两次 `replace` 会让 `every_line_op_is_exactly_one_undo_unit` 变红。
+- **键位让位（请留意）**：`Shift+Alt+↑/↓` 从「扩选」改为「复制行」（扩选仍然有
+  `Shift+↑/↓`）；`Ctrl+/` 新增为「切换行注释」。两者都是**有意**的占用，若要保留旧的
+  扩选语义，删掉 `key_ops` 里那一个分支并把 `LineDuplicate` 的 `key` 置空即可。
+- **审查修正（切片 D，lead 2026-12-02）**：右键不再复用左键语义（**保留选区** —— 否则右键菜单
+  的 Cut/Copy 永远灰着；且不折展、不在覆盖层上触发左键动作）；`Enter` 恢复「替换选区」；
+  `Dedupe` 改 `HashSet`（O(n)）并给行操作加 **20 万行**上界；`ToggleComment` 的字母数字
+  前缀要求词边界（`REMOVE` 不再被当成 `REM` 注释）且纯空白行不注释；
+  「复制完整路径」与「转换为…」在无路径 / 只读时正确禁用并给原因。
+- **如实边界**：多光标的行操作合并成一个块；行操作后选区收拢；一次行操作最多 8 MiB；
+  自动缩进不做词法分析、不按 `:` 缩进；转换只支持 Unicode 目标；D5（自动闭合括号 /
+  Column Editor / 虚拟空间）**未实现**。
+
 ### 新增：代码阅读（ROADMAP 切片 C：语言折叠 / 符号大纲 / 坐标合成）
 
 - **C1 语言折叠**：新增纯逻辑模块 `crates/shell/src/codefold.rs`（零 Win32 / 零 HWND /

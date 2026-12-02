@@ -1293,7 +1293,11 @@ fn draw_popup(
             }
             let label_left = item.rect.left + pad + check_w;
             let accel_right = item.rect.right - pad;
-            let accel_w = scale_px(crate::menu::text_w(&row.accel), scale).max(0);
+            // **切片 D1**：禁用项的右端画的是**原因**（而不是一条不存在的加速键）。
+            // 判据与布局同源（`menu::right_text`），所以「量出来多宽」与「画什么」
+            // 不会分叉。
+            let right = crate::menu::right_text(row);
+            let accel_w = scale_px(crate::menu::text_w(right), scale).max(0);
             let label_right = (accel_right - accel_w - pad).max(label_left);
             if label_right > label_left {
                 let mut text = to_wide(&row.label);
@@ -1310,8 +1314,8 @@ fn draw_popup(
                     DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS,
                 );
             }
-            if !row.accel.is_empty() && accel_right > label_left {
-                let mut text = to_wide(&row.accel);
+            if !right.is_empty() && accel_right > label_left {
+                let mut text = to_wide(right);
                 let mut rc = RECT {
                     left: label_right.max(label_left),
                     top: item.rect.top,

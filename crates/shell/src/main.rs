@@ -125,6 +125,19 @@ mod highlight_bridge;
 mod ime;
 // **0.2**：`Tab` / `Shift+Tab` 的缩进策略（纯函数，可单测 —— 不碰 Win32）。
 mod indent;
+// **ROADMAP 切片 D2**：行操作最小集（复制 / 删除 / 上下移动 / 排序 / 去重 / trim /
+// 大小写 / 注释切换）的**纯逻辑** —— 输入是一块字节 + 它的几何，输出是**一个**替换
+// 计划。零 Win32、零 `Document`，于是「跨行选区 / 最后一行无换行 / 混合 EOL」三条
+// 行为都能在 `cargo test` 里逐字节钉住（见模块文档的「红法」表）。
+mod lineops;
+// **ROADMAP 切片 D3**：`Enter` 的**自动缩进**规则（纯逻辑）—— 复制上一行前导
+// 空白、括号后额外一级、按语言 `indent.style` 决定 Tab/空格。它只返回「要插哪些
+// 字节」，插入仍然走 `Editor::insert` 那**一条**写路径。
+mod autoindent;
+// **ROADMAP 切片 D4**：「转换为…」与「重新解释为…」的**纯逻辑状态机** —— 只读 /
+// 脏文档 / 无路径 / 超限 / 非 Unicode 目标各自的拒绝理由，预览文案，以及
+// 「重新解释只换解码器、不写盘」的重算函数。零 Win32、零 IO，于是保护条件能逐条断言。
+mod encoding_ops;
 mod index_worker;
 mod open;
 // **批次 4.1（PLAN §6）**：Markdown 大纲的**纯逻辑** —— 标题解析、层级树、侧栏几何、

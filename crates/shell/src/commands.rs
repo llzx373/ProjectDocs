@@ -146,6 +146,44 @@ pub enum Command {
     DocStart,
     /// 文档末尾。
     DocEnd,
+    /// **切片 D2**：复制当前行（块）到下一行。
+    LineDuplicate,
+    /// **切片 D2**：删除当前行（块）。
+    LineDelete,
+    /// **切片 D2**：把当前块上移一行。
+    LineMoveUp,
+    /// **切片 D2**：把当前块下移一行。
+    LineMoveDown,
+    /// **切片 D2**：按字节升序排序选中的行。
+    LineSort,
+    /// **切片 D2**：去掉重复行（保留首现、保持顺序）。
+    LineDedupe,
+    /// **切片 D2**：去掉每行行尾空白。
+    LineTrim,
+    /// **切片 D2**：转大写。
+    LineUpper,
+    /// **切片 D2**：转小写。
+    LineLower,
+    /// **切片 D2**：切换行注释（前缀按语言）。
+    ToggleComment,
+    /// **切片 D1**：在资源管理器里打开当前文件所在目录。
+    OpenContainingFolder,
+    /// **切片 D4**：把文件整体重写为 UTF-8。
+    ConvertToUtf8,
+    /// **切片 D4**：把文件整体重写为 UTF-8 BOM。
+    ConvertToUtf8Bom,
+    /// **切片 D4**：把文件整体重写为 UTF-16 LE。
+    ConvertToUtf16Le,
+    /// **切片 D4**：把文件整体重写为 UTF-16 BE。
+    ConvertToUtf16Be,
+    /// **切片 D4**：只换解码器，按 UTF-8 读（不写盘）。
+    ReinterpretAsUtf8,
+    /// **切片 D4**：只换解码器，按 GB18030 读（不写盘）。
+    ReinterpretAsGb18030,
+    /// **切片 D4**：只换解码器，按 Latin-1 读（不写盘）。
+    ReinterpretAsLatin1,
+    /// **切片 D4**：只换解码器，按 UTF-16 LE 读（不写盘）。
+    ReinterpretAsUtf16Le,
 }
 
 /// 一个键位组合（虚拟键码 + 三个修饰键）。
@@ -216,6 +254,16 @@ impl KeyChord {
         }
     }
 
+    /// `Shift+Alt+<vk>`。
+    const fn alt_shift(vk: u16) -> Self {
+        Self {
+            vk,
+            ctrl: false,
+            shift: true,
+            alt: true,
+        }
+    }
+
     /// 显示的加速键字符串（规范的 `Ctrl+Alt+↑` 形式）。
     ///
     /// 菜单表里的 `accel` 必须与它逐字相同 —— 由
@@ -256,6 +304,9 @@ fn vk_name(vk: u16) -> &'static str {
         0x72 => "F3",
         0x73 => "F4",
         0x75 => "F6",
+        // **切片 D2**：`Ctrl+/` 的虚拟键码（`VK_OEM_2`）。不写这一条的话显示文字
+        // 会变成 `Ctrl+?`，而交叉断言要求它与真实键位逐字相同。
+        0xBF => "/",
         _ => "?",
     }
 }
@@ -317,7 +368,7 @@ pub fn meta(command: Command) -> &'static CommandMeta {
 /// `Home`=0x24，`End`=0x23，`↑`=0x26，`↓`=0x28，`F3`=0x72，`F4`=0x73，
 /// `F6`=0x75。`Alt+F4` 的真实路径是 `WM_SYSKEYDOWN` → `DefWindowProcW`，
 /// 这里保留它只是为了菜单显示（`key` 是 `None`，见 [`Command::Quit`] 的条目）。
-static TABLE: [CommandMeta; 51] = [
+static TABLE: [CommandMeta; 70] = [
     CommandMeta {
         command: Command::SaveEncodingUtf8,
         label: "保存格式：编码 UTF-8",
@@ -682,6 +733,139 @@ static TABLE: [CommandMeta; 51] = [
         key: None,
         in_search_only: false,
     },
+    CommandMeta {
+        command: Command::LineDuplicate,
+        label: "复制行",
+        accel: "Shift+Alt+↓",
+        key: Some(KeyChord::alt_shift(0x28)),
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::LineDelete,
+        label: "删除行",
+        accel: "Ctrl+Shift+K",
+        key: Some(KeyChord::ctrl_shift(0x4B)),
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::LineMoveUp,
+        label: "上移行",
+        accel: "Alt+↑",
+        key: Some(KeyChord::alt(0x26)),
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::LineMoveDown,
+        label: "下移行",
+        accel: "Alt+↓",
+        key: Some(KeyChord::alt(0x28)),
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::LineSort,
+        label: "排序行",
+        accel: "",
+        key: None,
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::LineDedupe,
+        label: "去重行",
+        accel: "",
+        key: None,
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::LineTrim,
+        label: "去行尾空白",
+        accel: "",
+        key: None,
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::LineUpper,
+        label: "转为大写",
+        accel: "",
+        key: None,
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::LineLower,
+        label: "转为小写",
+        accel: "",
+        key: None,
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::ToggleComment,
+        label: "切换行注释",
+        accel: "Ctrl+/",
+        key: Some(KeyChord::ctrl(0xBF)),
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::OpenContainingFolder,
+        label: "打开所在文件夹",
+        accel: "",
+        key: None,
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::ConvertToUtf8,
+        label: "转换为 UTF-8",
+        accel: "",
+        key: None,
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::ConvertToUtf8Bom,
+        label: "转换为 UTF-8 BOM",
+        accel: "",
+        key: None,
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::ConvertToUtf16Le,
+        label: "转换为 UTF-16 LE",
+        accel: "",
+        key: None,
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::ConvertToUtf16Be,
+        label: "转换为 UTF-16 BE",
+        accel: "",
+        key: None,
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::ReinterpretAsUtf8,
+        label: "重新解释为 UTF-8",
+        accel: "",
+        key: None,
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::ReinterpretAsGb18030,
+        label: "重新解释为 GB18030",
+        accel: "",
+        key: None,
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::ReinterpretAsLatin1,
+        label: "重新解释为 Latin-1",
+        accel: "",
+        key: None,
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::ReinterpretAsUtf16Le,
+        label: "重新解释为 UTF-16 LE",
+        accel: "",
+        key: None,
+        in_search_only: false,
+    },
 ];
 
 /// 一张命令现在能不能用的**纯数据**快照。
@@ -735,6 +919,18 @@ pub struct CommandContext {
     pub wrap: bool,
     /// 当前工作区已显式允许编辑。
     pub edit_allowed: bool,
+    /// **切片 D2**：当前文档**只读**（`--readonly` 或工作区未解锁）。
+    ///
+    /// 所有会改字节的命令都读它：只读时它们**全部禁用**，并在 [`disabled_reason`]
+    /// 里给出同一句可操作的原因。这是「不改变只读默认」在命令层唯一的判据。
+    pub readonly: bool,
+    /// **切片 D2**：当前语言有**行注释前缀**（`lineops::comment_prefix` 给得出）。
+    ///
+    /// HTML / CSS / Markdown / 纯文本没有行注释，于是「切换注释」禁用并说明原因 ——
+    /// 不拿 `<!-- -->` 冒充。
+    pub comment: bool,
+    /// **切片 D1**：当前文档有真实路径（无标题缓冲没有）。
+    pub has_path: bool,
 }
 
 /// 这条命令现在可用吗。
@@ -755,9 +951,18 @@ pub fn enabled(command: Command, ctx: &CommandContext) -> bool {
         Command::Quit => true,
         Command::Undo => ctx.can_undo,
         Command::Redo => ctx.can_redo,
-        Command::Cut | Command::Copy => ctx.has_selection,
-        Command::CopyFileName | Command::CopyFullPath => ctx.has_doc,
-        Command::Paste | Command::SelectAll => ctx.has_doc,
+        Command::Cut => ctx.has_selection && !ctx.readonly,
+        Command::Copy => ctx.has_selection,
+        // **切片 D1**：「复制完整路径」与「打开所在文件夹」要**真实路径**；无标题
+        // 缓冲没有路径，这两条都禁用并说明（两处判据必须相同，否则会出现
+        // 「复制路径可点、打开文件夹不可点」这种自相矛盾的菜单）。
+        Command::CopyFileName => ctx.has_doc,
+        Command::CopyFullPath => ctx.has_path,
+        // **切片 D1**：右键菜单的「打开所在文件夹」要一个真实路径。
+        Command::OpenContainingFolder => ctx.has_path,
+        // **切片 D2**：只读文档下「剪切 / 粘贴」也禁用（它们会改字节）。
+        Command::Paste => ctx.has_doc && !ctx.readonly,
+        Command::SelectAll => ctx.has_doc,
         Command::Find | Command::Replace => ctx.has_doc,
         Command::AddNextOccurrence => ctx.has_doc,
         // 「跳过一处」只在真的选了点什么之后才有对象可跳。
@@ -780,6 +985,28 @@ pub fn enabled(command: Command, ctx: &CommandContext) -> bool {
         Command::QuickOpen => ctx.has_workspace,
         Command::NextTab | Command::PrevTab => ctx.tab_count > 1,
         Command::DocStart | Command::DocEnd => ctx.has_doc,
+        // ── 切片 D2：行操作。只读文档下一律禁用（原因见 `disabled_reason`）──
+        Command::LineDuplicate
+        | Command::LineDelete
+        | Command::LineMoveUp
+        | Command::LineMoveDown
+        | Command::LineSort
+        | Command::LineDedupe
+        | Command::LineTrim
+        | Command::LineUpper
+        | Command::LineLower => ctx.has_doc && !ctx.readonly,
+        Command::ToggleComment => ctx.has_doc && !ctx.readonly && ctx.comment,
+        // ── 切片 D4：编码。具体保护（脏 / 只读 / 超限 / 目标非法）在执行时给原因 ──
+        // **切片 D4**：「转换为…」要写盘 —— 只读文档下禁用（与其它编辑命令同一条
+        // 规矩）；「重新解释为…」不写盘，只读文档上仍然可用。
+        Command::ConvertToUtf8
+        | Command::ConvertToUtf8Bom
+        | Command::ConvertToUtf16Le
+        | Command::ConvertToUtf16Be => ctx.has_doc && !ctx.readonly,
+        Command::ReinterpretAsUtf8
+        | Command::ReinterpretAsGb18030
+        | Command::ReinterpretAsLatin1
+        | Command::ReinterpretAsUtf16Le => ctx.has_doc,
     }
 }
 
@@ -808,7 +1035,22 @@ pub fn disabled_reason(command: Command, ctx: &CommandContext) -> Option<&'stati
         Command::CloseTab | Command::NextTab | Command::PrevTab => "只有一个标签",
         Command::Undo => "没有可撤销的改动",
         Command::Redo => "没有可重做的改动",
-        Command::Cut | Command::Copy | Command::SkipOccurrence => "需要先选中文本",
+        // **切片 D2**：只读文档下「剪切」也禁用（它会改字节）。
+        Command::Cut => {
+            if ctx.readonly {
+                "只读文档：先解锁编辑（--edit 或 文件 > 允许编辑）"
+            } else {
+                "需要先选中文本"
+            }
+        }
+        Command::Copy | Command::SkipOccurrence => "需要先选中文本",
+        Command::Paste => {
+            if ctx.readonly {
+                "只读文档：先解锁编辑（--edit 或 文件 > 允许编辑）"
+            } else {
+                "当前没有可用的文档"
+            }
+        }
         Command::CollapseCursors => "只有一处光标",
         Command::FindNext | Command::FindPrev => "搜索条没开或查询为空",
         Command::ToggleRange
@@ -818,7 +1060,40 @@ pub fn disabled_reason(command: Command, ctx: &CommandContext) -> Option<&'stati
         Command::ProjectSearch | Command::QuickOpen => "没有可搜索的工作区",
         Command::ToggleOutline => "需要一份文本或代码文档",
         Command::TogglePreview => "只对 Markdown 文档可用",
-        Command::CopyFileName | Command::CopyFullPath => "没有当前文档",
+        Command::CopyFileName => "没有当前文档",
+        Command::CopyFullPath => "没有真实文件路径（无标题文档）",
+        Command::OpenContainingFolder => "没有真实文件路径（无标题文档）",
+        // **切片 D2**：只读文档下**所有**编辑命令都走这一句（含剪切 / 粘贴）。
+        Command::LineDuplicate
+        | Command::LineDelete
+        | Command::LineMoveUp
+        | Command::LineMoveDown
+        | Command::LineSort
+        | Command::LineDedupe
+        | Command::LineTrim
+        | Command::LineUpper
+        | Command::LineLower => "只读文档：先解锁编辑（--edit 或 文件 > 允许编辑）",
+        Command::ToggleComment => {
+            if !ctx.comment {
+                "这个语言没有行注释前缀（HTML / CSS / Markdown / 纯文本）"
+            } else {
+                "只读文档：先解锁编辑（--edit 或 文件 > 允许编辑）"
+            }
+        }
+        Command::ConvertToUtf8
+        | Command::ConvertToUtf8Bom
+        | Command::ConvertToUtf16Le
+        | Command::ConvertToUtf16Be => {
+            if ctx.readonly {
+                "只读文档：转换要写盘，先解锁编辑（--edit 或 文件 > 允许编辑）"
+            } else {
+                "没有当前文档"
+            }
+        }
+        Command::ReinterpretAsUtf8
+        | Command::ReinterpretAsGb18030
+        | Command::ReinterpretAsLatin1
+        | Command::ReinterpretAsUtf16Le => "没有当前文档",
         _ => "当前没有可用的文档",
     })
 }
@@ -941,6 +1216,75 @@ impl Command {
             Command::PrevTab => vec![ScrollOp::CycleTab { forward: false }],
             Command::DocStart => vec![ScrollOp::Edit(EditKey::Move(Motion::DocStart, Select::Move))],
             Command::DocEnd => vec![ScrollOp::Edit(EditKey::Move(Motion::DocEnd, Select::Move))],
+            // ── 切片 D2：行操作（全部走唯一写路径 `EditKey::LineOp`）──
+            Command::LineDuplicate => vec![ScrollOp::Edit(EditKey::LineOp(
+                crate::lineops::LineOp::Duplicate,
+            ))],
+            Command::LineDelete => vec![ScrollOp::Edit(EditKey::LineOp(
+                crate::lineops::LineOp::Delete,
+            ))],
+            Command::LineMoveUp => vec![ScrollOp::Edit(EditKey::LineOp(
+                crate::lineops::LineOp::MoveUp,
+            ))],
+            Command::LineMoveDown => vec![ScrollOp::Edit(EditKey::LineOp(
+                crate::lineops::LineOp::MoveDown,
+            ))],
+            Command::LineSort => vec![ScrollOp::Edit(EditKey::LineOp(crate::lineops::LineOp::Sort))],
+            Command::LineDedupe => {
+                vec![ScrollOp::Edit(EditKey::LineOp(crate::lineops::LineOp::Dedupe))]
+            }
+            Command::LineTrim => vec![ScrollOp::Edit(EditKey::LineOp(crate::lineops::LineOp::Trim))],
+            Command::LineUpper => {
+                vec![ScrollOp::Edit(EditKey::LineOp(crate::lineops::LineOp::Upper))]
+            }
+            Command::LineLower => {
+                vec![ScrollOp::Edit(EditKey::LineOp(crate::lineops::LineOp::Lower))]
+            }
+            Command::ToggleComment => vec![ScrollOp::Edit(EditKey::LineOp(
+                crate::lineops::LineOp::ToggleComment,
+            ))],
+            Command::OpenContainingFolder => vec![ScrollOp::OpenContainingFolder],
+            // ── 切片 D4：编码（预览 → 确认 → 执行同一个 `EncodingOp`）──
+            Command::ConvertToUtf8 => {
+                vec![ScrollOp::EncodingOp(crate::encoding_ops::Op::Convert(
+                    projectdocs_text::Encoding::Utf8,
+                ))]
+            }
+            Command::ConvertToUtf8Bom => {
+                vec![ScrollOp::EncodingOp(crate::encoding_ops::Op::Convert(
+                    projectdocs_text::Encoding::Utf8Bom,
+                ))]
+            }
+            Command::ConvertToUtf16Le => {
+                vec![ScrollOp::EncodingOp(crate::encoding_ops::Op::Convert(
+                    projectdocs_text::Encoding::Utf16Le,
+                ))]
+            }
+            Command::ConvertToUtf16Be => {
+                vec![ScrollOp::EncodingOp(crate::encoding_ops::Op::Convert(
+                    projectdocs_text::Encoding::Utf16Be,
+                ))]
+            }
+            Command::ReinterpretAsUtf8 => {
+                vec![ScrollOp::EncodingOp(crate::encoding_ops::Op::Reinterpret(
+                    projectdocs_text::Encoding::Utf8,
+                ))]
+            }
+            Command::ReinterpretAsGb18030 => {
+                vec![ScrollOp::EncodingOp(crate::encoding_ops::Op::Reinterpret(
+                    projectdocs_text::Encoding::Gb18030,
+                ))]
+            }
+            Command::ReinterpretAsLatin1 => {
+                vec![ScrollOp::EncodingOp(crate::encoding_ops::Op::Reinterpret(
+                    projectdocs_text::Encoding::Latin1,
+                ))]
+            }
+            Command::ReinterpretAsUtf16Le => {
+                vec![ScrollOp::EncodingOp(crate::encoding_ops::Op::Reinterpret(
+                    projectdocs_text::Encoding::Utf16Le,
+                ))]
+            }
         }
     }
 }
@@ -982,10 +1326,77 @@ mod tests {
         }
     }
 
+    /// **切片 D1 / D2（review 修正）**：无路径时「复制完整路径」与「打开所在文件夹」
+    /// 用**同一条**判据（`has_path`），并给同一句原因 —— 否则菜单里会出现
+    /// 「复制路径可点、打开文件夹不可点」这种自相矛盾。
+    #[test]
+    fn copy_full_path_and_open_folder_share_the_same_path_requirement() {
+        let mut c = ctx();
+        c.has_doc = true;
+        c.has_path = true;
+        assert!(enabled(Command::CopyFullPath, &c));
+        assert!(enabled(Command::OpenContainingFolder, &c));
+        assert!(disabled_reason(Command::CopyFullPath, &c).is_none());
+
+        let mut c = ctx();
+        c.has_doc = true;
+        c.has_path = false; // 无标题缓冲
+        assert!(!enabled(Command::CopyFullPath, &c), "没有路径就不能复制完整路径");
+        assert!(!enabled(Command::OpenContainingFolder, &c));
+        assert_eq!(
+            disabled_reason(Command::CopyFullPath, &c),
+            disabled_reason(Command::OpenContainingFolder, &c),
+            "两条命令禁用时必须给同一句原因"
+        );
+        assert!(disabled_reason(Command::CopyFullPath, &c)
+            .unwrap_or_default()
+            .contains("路径"));
+        // 「复制文件名」只要有一份文档就成立（它从来不需要路径）。
+        assert!(enabled(Command::CopyFileName, &c));
+    }
+
+    /// **切片 D4（review 修正）**：「转换为…」要写盘 —— 只读文档下禁用并说明；
+    /// 「重新解释为…」不写盘，只读文档上仍然可用。
+    #[test]
+    fn converting_needs_a_writable_document_but_reinterpreting_does_not() {
+        let mut c = ctx();
+        c.readonly = true;
+        for command in [
+            Command::ConvertToUtf8,
+            Command::ConvertToUtf8Bom,
+            Command::ConvertToUtf16Le,
+            Command::ConvertToUtf16Be,
+        ] {
+            assert!(!enabled(command, &c), "{command:?} 在只读文档上必须禁用");
+            let reason = disabled_reason(command, &c).unwrap_or_default();
+            assert!(reason.contains("只读"), "{command:?} 的原因：{reason}");
+            assert!(reason.contains("写盘"), "{command:?} 要说明为什么：{reason}");
+        }
+        for command in [
+            Command::ReinterpretAsUtf8,
+            Command::ReinterpretAsGb18030,
+            Command::ReinterpretAsLatin1,
+            Command::ReinterpretAsUtf16Le,
+        ] {
+            assert!(enabled(command, &c), "{command:?} 只换解码器，只读文档上也可用");
+        }
+        // 可写文档上八条全可用。
+        let c = ctx();
+        for command in [Command::ConvertToUtf8, Command::ReinterpretAsLatin1] {
+            assert!(enabled(command, &c));
+            assert!(disabled_reason(command, &c).is_none());
+        }
+        // 没有文档时全都禁用。
+        let mut c = ctx();
+        c.has_doc = false;
+        assert!(!enabled(Command::ConvertToUtf8, &c));
+        assert!(!enabled(Command::ReinterpretAsLatin1, &c));
+    }
+
     #[test]
     fn every_command_has_exactly_one_row_and_at_least_one_op() {
         // 加一个命令而忘了给表 / `ops()` 时，这里会红。
-        assert_eq!(TABLE.len(), 51);
+        assert_eq!(TABLE.len(), 70);
         let mut seen = Vec::new();
         for m in table() {
             assert!(
@@ -1016,14 +1427,27 @@ mod tests {
                     m.command
                 );
             } else {
-                // 没有 `key` 的只剩两类：退出（系统 Alt+F4）与两条剪贴板命令
-                // （只在标签右键菜单里出现，没有键盘加速键）。
+                // 没有 `key` 的只剩两类：退出（系统 Alt+F4）与……
                 match m.command {
                     Command::Quit => assert_eq!(m.accel, "Alt+F4"),
                     Command::CopyFileName
                     | Command::CopyFullPath
                     | Command::OpenWorkspace
-                    | Command::AllowEdit => {
+                    | Command::AllowEdit
+                    | Command::OpenContainingFolder
+                    | Command::LineSort
+                    | Command::LineDedupe
+                    | Command::LineTrim
+                    | Command::LineUpper
+                    | Command::LineLower
+                    | Command::ConvertToUtf8
+                    | Command::ConvertToUtf8Bom
+                    | Command::ConvertToUtf16Le
+                    | Command::ConvertToUtf16Be
+                    | Command::ReinterpretAsUtf8
+                    | Command::ReinterpretAsGb18030
+                    | Command::ReinterpretAsLatin1
+                    | Command::ReinterpretAsUtf16Le => {
                         assert!(m.accel.is_empty(), "{:?} 不该有显示加速键", m.command)
                     }
                     Command::SaveEncodingUtf8
@@ -1103,6 +1527,13 @@ mod tests {
             Command::ToggleSidebar, Command::ToggleOutline, Command::TogglePreview,
             Command::ToggleWrap, Command::NextTheme, Command::GotoLine, Command::QuickOpen,
             Command::NextTab, Command::PrevTab, Command::DocStart, Command::DocEnd,
+            Command::LineDuplicate, Command::LineDelete, Command::LineMoveUp,
+            Command::LineMoveDown, Command::LineSort, Command::LineDedupe, Command::LineTrim,
+            Command::LineUpper, Command::LineLower, Command::ToggleComment,
+            Command::OpenContainingFolder,
+            Command::ConvertToUtf8, Command::ConvertToUtf8Bom, Command::ConvertToUtf16Le,
+            Command::ConvertToUtf16Be, Command::ReinterpretAsUtf8, Command::ReinterpretAsGb18030,
+            Command::ReinterpretAsLatin1, Command::ReinterpretAsUtf16Le,
         ];
         assert_eq!(all.len(), TABLE.len());
         for c in all {

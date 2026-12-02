@@ -54,6 +54,12 @@ const MAX_OCCURRENCE_BYTES: u64 = 4096;
 pub(crate) const MAX_CURSORS: usize = 10_000;
 /// 列选择最多跨多少行（Alt+拖动一般只在一屏内；这个上界防的是脚本化滥用）。
 const MAX_BLOCK_LINES: u64 = 10_000;
+/// **切片 D2**：一次行操作最多读写多少字节（块 + 每个邻居行）。
+///
+/// 行操作要把整块读进内存（排序 / 去重天生如此），所以必须有一个上界：8 MiB 是
+/// 「一次能改完、用户也看得完」的量级；超了就拒绝并给原因，而不是把 1 GiB 读进来
+/// 再排一遍（那会卡死窗口，且没有撤销的余量）。
+pub(crate) const MAX_LINEOP_BYTES: u64 = 8 * 1024 * 1024;
 
 /// 一次编辑的结果（`app.rs` 据此决定重绘哪些区域）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,19 +120,6 @@ pub fn normalize_paste(bytes: &[u8], eol: &[u8]) -> Vec<u8> {
         }
     }
     out
-}
-
-/// **D11**：拆掉行尾（本文档 EOL 优先，其次兼容 CRLF/LF/CR）。
-fn split_line_eol<'a>(b: &'a [u8], eol: &[u8]) -> (&'a [u8], bool) {
-    if b.len() >= eol.len() && &b[b.len() - eol.len()..] == eol {
-        (&b[..b.len() - eol.len()], true)
-    } else if b.ends_with(b"\r\n") {
-        (&b[..b.len() - 2], true)
-    } else if b.ends_with(b"\n") || b.ends_with(b"\r") {
-        (&b[..b.len() - 1], true)
-    } else {
-        (b, false)
-    }
 }
 
 /// 编辑器：光标 + 数据源的组合。
@@ -619,79 +612,287 @@ impl Editor {
     ///
     /// 只处理单光标。最后一行可能没有 EOL：交换时按「哪一行在文件尾」决定
     /// 结果末尾是否带行尾，不能把 EOF 变成多一个空行。
+    ///
+    /// **切片 D2** 起它只是 [`Editor::line_op`] 的薄包装：交换行的实现（跨行选区、
+    /// 混合 EOL、撤销单元）与其它七种行操作**同一份代码**，不再有第二份「交换两行」
+    /// 的算术。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn move_line(&mut self, doc: &mut Document, up: bool) -> EditOutcome {
+        self.line_op(
+            doc,
+            if up {
+                crate::lineops::LineOp::MoveUp
+            } else {
+                crate::lineops::LineOp::MoveDown
+            },
+            None,
+        )
+    }
+
+    /// **切片 D2**：一次行操作 —— 复制 / 删除 / 上下移动 / 排序 / 去重 / trim /
+    /// 大小写 / 注释切换。
+    ///
+    /// # 一条写路径，一个撤销单元
+    ///
+    /// 全部八种操作都由 [`crate::lineops::plan`] 算成**一个** `(start, end, bytes)`，
+    /// 这里只做三件事：读几何（一块 + 两个邻居）、一次 `doc.replace`、一次
+    /// `end_edit`。所以「每个命令一个撤销单元」不是靠调用方记性，而是靠形状：
+    /// 本函数里 `replace` 只出现一次。
+    ///
+    /// # 几何怎么取（读量）
+    ///
+    /// 读的是**光标覆盖的行块** + 至多两行邻居：块的上界是
+    /// [`MAX_LINEOP_BYTES`]。超过就拒绝（而不是把 1 GiB 读进内存再排序）——
+    /// 上界写着、撞界有可见原因，才叫「有界」。
+    ///
+    /// # 光标
+    ///
+    /// 每个光标按 [`crate::lineops::Plan::carets`] 平移；选区在行操作之后**收拢成
+    /// 光标**（块内容变了，保留原来的选区长度没有意义）。这一点写在 README
+    /// 「不能干什么」里。
+    pub fn line_op(
+        &mut self,
+        doc: &mut Document,
+        op: crate::lineops::LineOp,
+        comment: Option<&str>,
+    ) -> EditOutcome {
         if self.readonly {
             return EditOutcome::Rejected {
-                reason: "只读文档：不能移动行（用 --edit 或 文件 > 允许编辑 解锁）",
+                reason: "只读文档：不能改行（用 --edit 或 文件 > 允许编辑 解锁）",
             };
         }
-        if !self.extras.is_empty() {
-            return EditOutcome::Unchanged;
+        if op == crate::lineops::LineOp::ToggleComment && comment.is_none() {
+            return EditOutcome::Rejected {
+                reason: "这个语言没有行注释前缀",
+            };
         }
         self.normalize_cursors();
+        let carets = self.all_carets();
         let mut src = DocSource::new(doc);
-        let Some(line) = src.line_of(self.caret.head) else {
-            return EditOutcome::Unchanged;
-        };
-        let Some(cur_start) = src.line_start(line) else {
-            return EditOutcome::Unchanged;
-        };
-        let cur_end = src.line_start(line + 1).unwrap_or_else(|| src.len());
-        let target_line = if up {
-            line.checked_sub(1)
-        } else {
-            Some(line + 1)
-        };
-        let Some(target_line) = target_line else {
-            return EditOutcome::Unchanged;
-        };
-        let Some(target_start) = src.line_start(target_line) else {
-            return EditOutcome::Unchanged;
-        };
-        let target_end = src
-            .line_start(target_line + 1)
-            .unwrap_or_else(|| src.len());
-        let (range_start, range_end) = if up {
-            (target_start, cur_end)
-        } else {
-            (cur_start, target_end)
-        };
-        let cur = read_span(&mut src, cur_start, cur_end);
-        let other = read_span(&mut src, target_start, target_end);
-        let eol = self.eol;
-        let (cur_text, cur_had_eol) = split_line_eol(&cur, eol);
-        let (other_text, other_had_eol) = split_line_eol(&other, eol);
-        let mut new = Vec::with_capacity(range_end.saturating_sub(range_start) as usize + eol.len());
-        let rel = (self.caret.head - cur_start).min(cur_text.len() as u64);
-        let new_caret;
-        if up {
-            new.extend_from_slice(cur_text);
-            new.extend_from_slice(eol);
-            new.extend_from_slice(other_text);
-            if cur_had_eol {
-                new.extend_from_slice(eol);
-            }
-            new_caret = range_start + rel;
-        } else {
-            new.extend_from_slice(other_text);
-            new.extend_from_slice(eol);
-            new.extend_from_slice(cur_text);
-            if other_had_eol {
-                new.extend_from_slice(eol);
-            }
-            new_caret = range_start + other_text.len() as u64 + eol.len() as u64 + rel;
+        let len = src.len();
+        // ① 每个光标覆盖哪些行（选区跨行时含每一行；`head` 落在下一行行首时
+        //    **不含**那一行 —— 与 `selected_line_starts` 的既有口径一致）。
+        let mut first_line = u64::MAX;
+        let mut last_line = 0u64;
+        for c in &carets {
+            let (a, b) = match c.selection() {
+                Some((a, b)) => (a, b),
+                None => (c.head, c.head),
+            };
+            let last_probe = if b > a { b - 1 } else { a };
+            let (Some(l0), Some(l1)) = (src.line_of(a), src.line_of(last_probe)) else {
+                return EditOutcome::Unchanged;
+            };
+            first_line = first_line.min(l0);
+            last_line = last_line.max(l1);
         }
+        if first_line == u64::MAX {
+            return EditOutcome::Unchanged;
+        }
+        let Some(start) = src.line_start(first_line) else {
+            return EditOutcome::Unchanged;
+        };
+        let end = src.line_start(last_line + 1).unwrap_or(len);
+        if end <= start {
+            return EditOutcome::Unchanged;
+        }
+        if end - start > MAX_LINEOP_BYTES {
+            return EditOutcome::Rejected {
+                reason: "选中的行超过 8 MiB，行操作有上界（先用搜索缩小范围）",
+            };
+        }
+        let bytes = read_span(&mut src, start, end);
+        // ② 两个邻居各读一行（同样有上界）。
+        let read_line = |src: &mut DocSource<'_>, line: u64| -> Option<crate::lineops::Neighbour> {
+            let s = src.line_start(line)?;
+            // 最后一行没有「下一行的行首」—— 它的行尾就是文件长度（与 `line_op`
+            // 主块同一条口径）。漏了这条会让「把倒数第二行往下移」静默无效。
+            let e = src.line_start(line + 1).unwrap_or(len).min(len);
+            if e <= s || e - s > MAX_LINEOP_BYTES {
+                return None;
+            }
+            Some(crate::lineops::Neighbour {
+                start: s,
+                bytes: read_span(src, s, e),
+            })
+        };
+        let prev = if first_line > 0 {
+            read_line(&mut src, first_line - 1)
+        } else {
+            None
+        };
+        let next = if src.line_start(last_line + 1).is_some() {
+            read_line(&mut src, last_line + 1)
+        } else {
+            None
+        };
+        let geometry = crate::lineops::Geometry {
+            start,
+            end,
+            bytes,
+            eol: self.eol.to_vec(),
+            prev,
+            next,
+            carets: carets.iter().map(|c| c.head).collect(),
+        };
         let doc = src.document_mut();
+        let plan = match crate::lineops::plan(op, &geometry, comment) {
+            crate::lineops::Outcome::Unchanged => return EditOutcome::Unchanged,
+            crate::lineops::Outcome::Refused(reason) => return EditOutcome::Rejected { reason },
+            crate::lineops::Outcome::Plan(plan) => plan,
+        };
         doc.break_undo_batch();
-        if let Err(err) = doc.replace(range_start, range_end, &new) {
+        if let Err(err) = doc.replace(plan.start, plan.end, &plan.bytes) {
             return reject(&err);
         }
         doc.end_edit();
-        self.caret = Caret::at(new_caret);
+        let len_now = doc.len();
+        let new_carets: Vec<Caret> = plan
+            .carets
+            .iter()
+            .map(|p| Caret::at((*p).min(len_now)))
+            .collect();
+        self.caret = new_carets.first().copied().unwrap_or(Caret::at(plan.start));
+        self.extras = new_carets.iter().skip(1).copied().collect();
+        self.normalize_cursors();
         EditOutcome::Replaced {
-            start: range_start,
-            inserted: new.len() as u64,
-            deleted: range_end - range_start,
+            start: plan.start,
+            inserted: plan.bytes.len() as u64,
+            deleted: plan.end - plan.start,
+        }
+    }
+
+    /// **切片 D3**：`Enter` —— 换行 + 自动缩进（每个光标按自己那一行算）。
+    ///
+    /// # 与 `insert(doc, eol)` 的唯一差别
+    ///
+    /// 插入的字节由 [`crate::autoindent::plan`] 给出（`EOL` + 缩进，括号后再加一级，
+    /// 括号对之间还会多插一段让闭括号落回基缩进）。插入本身仍然是一个事务：
+    /// `break_undo_batch` → 从后往前逐光标 `replace` → 一次 `end_edit`。
+    /// 所以**一次 `Enter` = 一个撤销单元**，多光标下也是。
+    ///
+    /// # 它不碰的四件事（验收原文）
+    ///
+    /// | 东西 | 为什么不会被碰 |
+    /// |---|---|
+    /// | IME | 上屏走 `insert_committed_text` → `Editor::insert`，不经过这里 |
+    /// | 粘贴 | `Ctrl+V` 是 `EditKey::Paste` → `insert`，不经过这里 |
+    /// | 软换行 / 折叠 | 它们改的是「可见行映射」，本函数只产出字节 |
+    /// | 多光标语义 | 每个光标各算各的缩进，但写进同一个事务 |
+    pub fn newline(&mut self, doc: &mut Document, style: crate::indent::IndentStyle) -> EditOutcome {
+        if self.readonly {
+            return EditOutcome::Rejected {
+                reason: "只读文档：不能换行（用 --edit 或 文件 > 允许编辑 解锁）",
+            };
+        }
+        self.normalize_cursors();
+        let carets = self.all_carets();
+        let eol = self.eol;
+        let mut src = DocSource::new(doc);
+        // ① 每个光标算一份编辑（**在原始文档上**算：从后往前改不会影响更早
+        //    那些光标所在行的行首空白）。
+        //
+        // **选区先删再插**（与 `insert` 同一条语义：选中一段再按 `Enter` = 换行
+        // 覆盖它，而不是在选区末尾补一个换行）。删除与插入在**同一个**事务里，
+        // 所以「一次 `Enter` = 一个撤销单元」不受影响。
+        //
+        // 插入点取**选区起点**：删掉选区之后那里就是光标该在的位置，缩进也按
+        // 那一行的行首空白算（跨行选区时按起点所在行 —— 那一行是用户开始选的地方）。
+        let mut edits: Vec<(u64, u64, Vec<u8>, u64)> = Vec::with_capacity(carets.len());
+        for c in &carets {
+            let (at, selection_end) = match c.selection() {
+                Some((a, b)) => (a, b),
+                None => (c.head, c.head),
+            };
+            let Some(line) = src.line_of(at) else {
+                continue;
+            };
+            let Some(line_start) = src.line_start(line) else {
+                continue;
+            };
+            let row = src.row_at(line);
+            let rel = (at.saturating_sub(line_start) as usize).min(row.text.len());
+            let indent_len = row
+                .text
+                .iter()
+                .take_while(|&&b| b == b' ' || b == b'\t')
+                .count();
+            // 行首到插入点那一段（`rel` 已夹到行内）。
+            let before = &row.text[..rel];
+            // 「光标之后第一个非空白字节」——有选区时看的是**选区之后**（选区会被删掉）。
+            let next_non_space = if selection_end > at {
+                let after = (selection_end.saturating_sub(line_start) as usize).min(row.text.len());
+                if src.line_of(selection_end) == Some(line) && after >= rel {
+                    row.text[after..]
+                        .iter()
+                        .copied()
+                        .find(|b| *b != b' ' && *b != b'\t')
+                } else {
+                    // 选区跨行：删除后会与下一行拼在一起，「闭括号回退」不再适用。
+                    None
+                }
+            } else {
+                row.text[rel..]
+                    .iter()
+                    .copied()
+                    .find(|b| *b != b' ' && *b != b'\t')
+            };
+            let plan = crate::autoindent::plan(&crate::autoindent::Context {
+                line_indent: &row.text[..indent_len],
+                before_caret: before,
+                next_non_space,
+                style,
+                eol,
+            });
+            edits.push((at, selection_end, plan.bytes, plan.caret));
+        }
+        if edits.is_empty() {
+            return EditOutcome::Unchanged;
+        }
+        let doc = src.document_mut();
+        // ② 一个事务：从后往前改（高位编辑不影响低位光标），一次 `end_edit`。
+        edits.sort_by_key(|(at, _, _, _)| *at);
+        doc.break_undo_batch();
+        for (at, end, bytes, _) in edits.iter().rev() {
+            if let Err(err) = doc.replace(*at, *end, bytes) {
+                return reject(&err);
+            }
+        }
+        doc.end_edit();
+        let len_now = doc.len();
+        // ③ 每个光标的新位置 = 自己的插入点 + 自己的光标落点 + 所有**更低**编辑的
+        //    净位移（与 `Editor::insert` 的多光标公式同一条）。
+        let mut positions = Vec::with_capacity(edits.len());
+        let mut shift = 0i64;
+        for (at, end, bytes, caret) in &edits {
+            positions.push((*at as i64 + shift + *caret as i64).max(0) as u64);
+            shift += bytes.len() as i64 - (*end as i64 - *at as i64);
+        }
+        let mut primary_index = 0usize;
+        // 主光标在 `carets[0]`；`edits` 是按位置排序的，所以要把下标找回来。
+        if let Some(p) = edits
+            .iter()
+            .position(|(at, _, _, _)| *at == carets[0].selection().map(|(a, _)| a).unwrap_or(carets[0].head))
+        {
+            primary_index = p;
+        }
+        let primary = Caret::at(positions[primary_index].min(len_now));
+        let extras = positions
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != primary_index)
+            .map(|(_, p)| Caret::at((*p).min(len_now)))
+            .collect();
+        self.caret = primary;
+        self.extras = extras;
+        self.normalize_cursors();
+        let first = edits.first().map(|(at, _, _, _)| *at).unwrap_or(0);
+        let inserted: u64 = edits.iter().map(|(_, _, b, _)| b.len() as u64).sum();
+        let deleted: u64 = edits.iter().map(|(at, end, _, _)| end - at).sum();
+        EditOutcome::Replaced {
+            start: first,
+            inserted,
+            deleted,
         }
     }
 

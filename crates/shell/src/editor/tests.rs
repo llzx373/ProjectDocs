@@ -1083,3 +1083,275 @@ fn outdent_applies_to_every_cursor_line_in_one_undo_unit() {
 
 
 
+
+// ══════════════════════════════════════════════════════════════════════════
+// 切片 D2 / D3：行操作与自动缩进
+// ══════════════════════════════════════════════════════════════════════════
+
+/// **切片 D2**：每种行操作都只压**一个**撤销单元（一次 `Ctrl+Z` 回到原样）。
+#[test]
+fn every_line_op_is_exactly_one_undo_unit() {
+    use crate::lineops::LineOp;
+    for op in [
+        LineOp::Duplicate,
+        LineOp::Delete,
+        LineOp::MoveUp,
+        LineOp::MoveDown,
+        LineOp::Sort,
+        LineOp::Dedupe,
+        LineOp::Trim,
+        LineOp::Upper,
+        LineOp::Lower,
+        LineOp::ToggleComment,
+    ] {
+        let mut f = Fixture::new("lineop-undo", b"b  \na\nb\n");
+        let mut ed = editor_at(false, 0);
+        // 全选整个文档（块 = 三行）。
+        ed.caret = Caret {
+            anchor: 0,
+            head: f.doc.len(),
+            goal: None,
+        };
+        let outcome = ed.line_op(&mut f.doc, op, Some("//"));
+        let before = f.text();
+        let changed = matches!(outcome, EditOutcome::Replaced { .. });
+        ed.undo(&mut f.doc);
+        assert_eq!(
+            f.text(),
+            "b  \na\nb\n",
+            "{} 必须一个撤销单元就回到原样（改动过={changed}，现在={:?}）",
+            op.label(),
+            before
+        );
+    }
+}
+
+/// **切片 D2**：多光标下「一次按键 = 一个撤销单元」对行操作同样成立。
+#[test]
+fn a_line_op_with_two_cursors_is_still_one_undo_unit() {
+    let mut f = Fixture::new("lineop-multi", b"a\nb\nc\nd\n");
+    let mut ed = editor_at(false, 0);
+    ed.set_carets(Caret::at(2), vec![Caret::at(6)]);
+    ed.line_op(&mut f.doc, crate::lineops::LineOp::Duplicate, None);
+    // **已写明的边界**：多个光标覆盖的行**合并成一个块**（第 1..3 行），
+    // 不是「每个光标各复制一次」—— 见 `lineops` 模块文档「多光标：合并成一个块」。
+    assert_eq!(f.text(), "a\nb\nc\nd\nb\nc\nd\n", "块 = 第 1..3 行，整块复制到后面");
+    ed.undo(&mut f.doc);
+    assert_eq!(f.text(), "a\nb\nc\nd\n", "一次 Ctrl+Z 全部回到原样");
+}
+
+/// **切片 D2**：只读文档上行操作全部被拒绝，且文档一个字节都没变。
+#[test]
+fn every_line_op_is_refused_on_a_readonly_document() {
+    use crate::lineops::LineOp;
+    for op in [
+        LineOp::Duplicate,
+        LineOp::Delete,
+        LineOp::MoveUp,
+        LineOp::MoveDown,
+        LineOp::Sort,
+        LineOp::Dedupe,
+        LineOp::Trim,
+        LineOp::Upper,
+        LineOp::Lower,
+        LineOp::ToggleComment,
+    ] {
+        let mut f = Fixture::readonly("lineop-ro", b"b\na\n");
+        let mut ed = editor_at(true, 0);
+        match ed.line_op(&mut f.doc, op, Some("//")) {
+            EditOutcome::Rejected { reason } => {
+                assert!(reason.contains("只读"), "{} 的原因要说明只读：{reason}", op.label())
+            }
+            other => panic!("{} 在只读文档上必须被拒绝：{other:?}", op.label()),
+        }
+        assert_eq!(f.text(), "b\na\n", "{} 不能改字节", op.label());
+    }
+}
+
+/// **切片 D2**：没有行注释前缀的语言——拒绝并给原因（而不是插一段假注释）。
+#[test]
+fn toggle_comment_without_a_prefix_is_refused() {
+    let mut f = Fixture::new("lineop-noprefix", b"<p>x</p>\n");
+    let mut ed = editor_at(false, 0);
+    match ed.line_op(&mut f.doc, crate::lineops::LineOp::ToggleComment, None) {
+        EditOutcome::Rejected { reason } => assert!(reason.contains("注释"), "{reason}"),
+        other => panic!("必须拒绝：{other:?}"),
+    }
+    assert_eq!(f.text(), "<p>x</p>\n");
+}
+
+/// **切片 D2**：跨行选区 —— 选中的每一行都算进块里（不含 `head` 落在行首的那一行）。
+#[test]
+fn a_selection_spanning_lines_selects_exactly_the_covered_lines() {
+    let mut f = Fixture::new("lineop-span", b"aa\nbb\ncc\ndd\n");
+    let mut ed = editor_at(false, 0);
+    // 从第 1 行行首选到第 3 行行首 → 覆盖第 1、2 行，不含第 3 行。
+    ed.caret = Caret {
+        anchor: 0,
+        head: 6,
+        goal: None,
+    };
+    ed.line_op(&mut f.doc, crate::lineops::LineOp::Upper, None);
+    assert_eq!(f.text(), "AA\nBB\ncc\ndd\n", "只改被覆盖的两行");
+    ed.undo(&mut f.doc);
+    assert_eq!(f.text(), "aa\nbb\ncc\ndd\n");
+}
+
+/// **切片 D2**：最后一行没有换行 —— 复制 / 删除 / 移动都不会在文件尾多出空行。
+#[test]
+fn line_ops_keep_the_missing_final_newline() {
+    let mut f = Fixture::new("lineop-eof", b"aa\nbb");
+    let mut ed = editor_at(false, 3);
+    ed.line_op(&mut f.doc, crate::lineops::LineOp::Duplicate, None);
+    assert_eq!(f.text(), "aa\nbb\nbb", "复制末行：文件尾仍然没有换行");
+
+    let mut f = Fixture::new("lineop-eof-del", b"aa\nbb");
+    let mut ed = editor_at(false, 3);
+    ed.line_op(&mut f.doc, crate::lineops::LineOp::Delete, None);
+    assert_eq!(f.text(), "aa", "删末行要连上一行的 EOL 一起删");
+
+    let mut f = Fixture::new("lineop-eof-move", b"aa\nbb");
+    let mut ed = editor_at(false, 3);
+    ed.line_op(&mut f.doc, crate::lineops::LineOp::MoveUp, None);
+    assert_eq!(f.text(), "bb\naa", "上移之后文件尾仍然没有换行");
+}
+
+/// **切片 D2**：混合 EOL 的文档里，每行原样保留自己的行尾。
+#[test]
+fn mixed_eol_lines_keep_their_own_breaks() {
+    let mut f = Fixture::new("lineop-eol", b"bb\r\naa\ncc\r\n");
+    let mut ed = editor_at(false, 0);
+    ed.caret = Caret {
+        anchor: 0,
+        head: f.doc.len(),
+        goal: None,
+    };
+    ed.line_op(&mut f.doc, crate::lineops::LineOp::Sort, None);
+    assert_eq!(f.text(), "aa\nbb\r\ncc\r\n", "排序只换顺序，不改行尾");
+}
+
+/// **切片 D2**：行操作之后选区收拢成光标（README 写明的边界）。
+#[test]
+fn a_line_op_collapses_the_selection_to_one_caret() {
+    let mut f = Fixture::new("lineop-collapse", b"aa\nbb\n");
+    let mut ed = editor_at(false, 0);
+    ed.caret = Caret {
+        anchor: 0,
+        head: 6,
+        goal: None,
+    };
+    ed.line_op(&mut f.doc, crate::lineops::LineOp::Duplicate, None);
+    assert!(!ed.has_selection(), "行操作之后没有选区");
+    assert_eq!(ed.cursor_count(), 1);
+}
+
+/// **切片 D3**：`Enter` 复制上一行缩进，并且是**一个**撤销单元。
+#[test]
+fn enter_auto_indents_and_is_one_undo_unit() {
+    let mut f = Fixture::new("autoindent", b"    foo\n");
+    let mut ed = editor_at(false, 7); // 行尾
+    ed.newline(&mut f.doc, crate::indent::IndentStyle { tabs: false, width: 4 });
+    assert_eq!(f.text(), "    foo\n    \n", "新行复制了 4 个空格（原来的文件尾换行还在）");
+    assert_eq!(ed.offset(), 12, "光标停在缩进之后");
+    ed.undo(&mut f.doc);
+    assert_eq!(f.text(), "    foo\n", "一次 Ctrl+Z 回到原样");
+}
+
+/// **切片 D3**：开括号后多一级；括号对之间闭括号落回基缩进。
+#[test]
+fn enter_after_an_open_bracket_indents_and_splits_the_pair() {
+    let mut f = Fixture::new("autoindent-pair", b"    if x {}\n");
+    let mut ed = editor_at(false, 10); // `{` 之后、`}` 之前
+    ed.newline(&mut f.doc, crate::indent::IndentStyle { tabs: false, width: 4 });
+    assert_eq!(f.text(), "    if x {\n        \n    }\n");
+    assert_eq!(ed.offset(), 19, "光标停在中间那一行的末尾");
+}
+
+/// **切片 D3**：多光标下每个光标按**自己那一行**的缩进，仍然一个撤销单元。
+#[test]
+fn enter_indents_each_cursor_from_its_own_line_in_one_undo_unit() {
+    let mut f = Fixture::new("autoindent-multi", b"  a\n    b\n");
+    let mut ed = editor_at(false, 0);
+    ed.set_carets(Caret::at(3), vec![Caret::at(9)]);
+    ed.newline(&mut f.doc, crate::indent::IndentStyle { tabs: false, width: 4 });
+    assert_eq!(f.text(), "  a\n  \n    b\n    \n", "两个光标各按自己的行缩进");
+    assert_eq!(ed.cursor_count(), 2, "多光标不因为换行而合并");
+    ed.undo(&mut f.doc);
+    assert_eq!(f.text(), "  a\n    b\n", "一次 Ctrl+Z 全部回到原样");
+}
+
+/// **切片 D3**：只读文档上 `Enter` 被拒绝 —— 与其它编辑动作同一条口径。
+#[test]
+fn enter_is_refused_on_a_readonly_document() {
+    let mut f = Fixture::readonly("autoindent-ro", b"a\n");
+    let mut ed = editor_at(true, 1);
+    match ed.newline(&mut f.doc, crate::indent::IndentStyle { tabs: false, width: 4 }) {
+        EditOutcome::Rejected { reason } => assert!(reason.contains("只读"), "{reason}"),
+        other => panic!("必须拒绝：{other:?}"),
+    }
+    assert_eq!(f.text(), "a\n");
+}
+
+/// **切片 D3**：粘贴 / IME 上屏走的是 `insert`，**不**经过自动缩进 ——
+/// 所以「粘贴一个换行」只得到一个换行，不会莫名其妙多出缩进。
+#[test]
+fn paste_and_ime_never_gain_automatic_indentation() {
+    let mut f = Fixture::new("autoindent-paste", b"    foo");
+    let mut ed = editor_at(false, 7);
+    // 粘贴路径 = `normalize_paste` + `insert`（`apply_edit` 的 `EditKey::Paste`）。
+    let pasted = super::normalize_paste(b"a\nb", ed.eol);
+    ed.insert(&mut f.doc, &pasted);
+    assert_eq!(f.text(), "    fooa\nb", "粘贴的行尾不被缩进改写");
+}
+/// **切片 D3（审查回归修正）**：`Enter` 必须**替换选区**（与 HEAD 的多光标语义一致）。
+#[test]
+fn enter_replaces_the_selection() {
+    // 单光标：选中 `abc` 再按 Enter → 换行**覆盖**它，而不是在后面补一个换行。
+    let mut f = Fixture::new("enter-replace", b"abc\n");
+    let mut ed = editor_at(false, 0);
+    ed.caret = Caret {
+        anchor: 0,
+        head: 3,
+        goal: None,
+    };
+    ed.newline(&mut f.doc, crate::indent::IndentStyle { tabs: false, width: 4 });
+    assert_eq!(f.text(), "\n\n", "选区被换行替换（原文件尾的换行还在）");
+    assert_eq!(ed.offset(), 1, "光标在新行行首");
+    ed.undo(&mut f.doc);
+    assert_eq!(f.text(), "abc\n", "一次 Ctrl+Z 回到原样");
+
+    // 多光标：两处各有选区，一起替换，仍然一个撤销单元。
+    let mut f = Fixture::new("enter-replace-multi", b"aaa\nbbb\n");
+    let mut ed = editor_at(false, 0);
+    ed.set_carets(
+        Caret {
+            anchor: 0,
+            head: 3,
+            goal: None,
+        },
+        vec![Caret {
+            anchor: 4,
+            head: 7,
+            goal: None,
+        }],
+    );
+    ed.newline(&mut f.doc, crate::indent::IndentStyle { tabs: false, width: 4 });
+    assert_eq!(f.text(), "\n\n\n\n", "两处选区各换成一个换行（两行之间与文件尾的原换行还在）");
+    assert_eq!(ed.cursor_count(), 2, "多光标保持");
+    ed.undo(&mut f.doc);
+    assert_eq!(f.text(), "aaa\nbbb\n", "一次 Ctrl+Z 两处一起回来");
+}
+
+/// **切片 D3（审查回归修正）**：选区跨行时按**起点那一行**的缩进算。
+#[test]
+fn enter_over_a_multi_line_selection_uses_the_first_line_indent() {
+    let mut f = Fixture::new("enter-replace-lines", b"    a\nb\n");
+    let mut ed = editor_at(false, 0);
+    ed.caret = Caret {
+        anchor: 0,
+        head: f.doc.len(),
+        goal: None,
+    };
+    ed.newline(&mut f.doc, crate::indent::IndentStyle { tabs: false, width: 4 });
+    assert_eq!(f.text(), "\n    ", "整段被替换成 `EOL + 第一行的缩进`");
+}
