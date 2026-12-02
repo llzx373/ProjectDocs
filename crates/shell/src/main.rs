@@ -168,6 +168,15 @@ mod report;
 // 有几行可画」收窄成 `List::rows(first, max, …)`，于是「只画可见的几十行」是一条
 // 能红的断言（`results::ROWS_BUILT` 计数器，与那四个 IO 计数器各算各的）。
 mod results;
+// **切片 A（ROADMAP §4.1）**：Find All 的结果模型 —— 按文件分组、有上界、虚拟化，
+// 以及「所有打开文档 / 工作区」两种范围的取数。纯逻辑、零 Win32。
+mod findall;
+// **切片 A2**：Mark All 的命中区间（临时高亮，不写文档、不进撤销栈）。
+mod marks;
+// **切片 A3**：行级书签 —— 存行首字节偏移，编辑后平移，按会话持久化。
+mod bookmark;
+// **切片 A4**：查找 / 替换历史 —— 有界内存 + 有界、原子写回的历史文件。
+mod history;
 mod save_convert;
 mod save_format;
 mod settings;
@@ -3682,6 +3691,8 @@ fn run_with_title(
                 // 「首结果 < 1 s」这条验收量的是**从按键到画出来**，而不是
                 // 「后台什么时候扫完」。
                 app::poll_results(run.hwnd, &mut run);
+                // **切片 A1**：Find All 的流式结果（与 `poll_results` 同一条形状）。
+                app::poll_findall(run.hwnd, &mut run);
                 // **批次 1.2（FR-1.8）**：外部文件改动的检测（每 1 秒真 `stat` 一次，
                 // 节流在 `reload::Watch::poll` 里；干净文档自动重载，脏文档只提示）。
                 app::poll_reload(run.hwnd, &mut run);

@@ -113,6 +113,19 @@ pub struct Buffer {
     pub(crate) save_format: crate::save_format::SaveFormat,
     /// 本标签折叠标题的 0 基行号；切换标签与会话恢复共用。
     pub(crate) folded_lines: Vec<u64>,
+    /// **切片 A3**：行级书签（行首字节偏移）。
+    pub(crate) bookmarks: crate::bookmark::Set,
+    /// **切片 A2**：Mark All 的临时高亮区间（不持久化，编辑/重载时清空）。
+    pub(crate) marks: crate::marks::Marks,
+    /// **切片 A3**：从会话读回的**行号**书签，等行索引就绪后再换成偏移。
+    ///
+    /// # 为什么不在恢复时直接 `doc.offset_of_line`
+    ///
+    /// 1 GiB 文件的第 100 万行要按 I/O 数过去（与打开路径上那条已修掉的回归同一
+    /// 个坑）。索引就绪后 `LineIndex::offset_of_line` 只走 L1/L2 锚点，是微秒级。
+    /// 索引永远不就绪（后台失败 / 无索引）时这些书签**不恢复** —— 比在启动路径上
+    /// 扫全文诚实，也写在 USER-MANUAL 的已知限制里。
+    pub(crate) pending_bookmarks: Vec<u64>,
 }
 
 /// **E05**：两个路径是否指向同一文件（字面 → 规范化 → Windows 大小写）。
@@ -159,6 +172,45 @@ impl Buffer {
             untitled: false,
             save_format: crate::save_format::defaults(),
             folded_lines: Vec::new(),
+            bookmarks: crate::bookmark::Set::new(),
+            marks: crate::marks::Marks::new(),
+            pending_bookmarks: Vec::new(),
+        }
+    }
+
+    /// **切片 A3**：把会话读回的行号书签换成行首偏移（索引就绪时）。
+    ///
+    /// 没就绪就原样留着，等 `poll_index` 把索引装好后由同一函数再调一次。
+    pub(crate) fn resolve_pending_bookmarks(&mut self) {
+        if self.pending_bookmarks.is_empty() {
+            return;
+        }
+        let crate::documents::Buffer {
+            opened,
+            bookmarks,
+            pending_bookmarks,
+            ..
+        } = self;
+        let crate::app::OpenResult { doc, index, .. } = opened;
+        let Some(doc) = doc.as_mut() else {
+            pending_bookmarks.clear();
+            return;
+        };
+        let crate::app::IndexState::Ready(index) = index else {
+            return;
+        };
+        let Some(total) = index.total_lines() else {
+            return;
+        };
+        let lines: Vec<u64> = pending_bookmarks.drain(..).collect();
+        let resolved = crate::bookmark::Set::from_lines(&lines, total, |line| {
+            index.offset_of_line(line, doc)
+        });
+        // **合并**而不是覆盖：等索引的这段时间里用户可能已经手动加了书签。
+        for offset in resolved.offsets() {
+            if !bookmarks.contains(*offset) {
+                let _ = bookmarks.toggle(*offset);
+            }
         }
     }
 

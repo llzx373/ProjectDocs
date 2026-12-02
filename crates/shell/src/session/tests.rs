@@ -24,6 +24,7 @@ fn complete_session(root: &Path) -> Session {
             },
         ],
         folds: vec![vec![], vec![3, 7, 20]],
+        bookmarks: vec![vec![], vec![5, 9]],
         tree_open: true,
         outline_open: true,
         preview_open: true,
@@ -37,7 +38,20 @@ fn version_two_round_trips_the_complete_reading_session() {
     assert!(encoded.starts_with("version 2\nworkspace C:\\work\n"));
     assert!(encoded.contains("position 99 90 12 0\n"));
     assert!(encoded.contains("folds 3,7,20\n"));
+    assert!(encoded.contains("bookmarks 5,9\n"));
     assert_eq!(parse(&encoded), Some(session));
+}
+
+#[test]
+fn an_empty_bookmark_table_writes_no_bookmarks_line() {
+    let mut session = complete_session(Path::new(r"C:\work"));
+    session.bookmarks = vec![vec![], vec![]];
+    let encoded = text(&session);
+    assert!(
+        !encoded.contains("bookmarks"),
+        "没有书签的会话必须与旧版本逐字节兼容：{encoded}"
+    );
+    assert_eq!(parse(&encoded).unwrap().bookmarks, vec![vec![], vec![]]);
 }
 
 #[test]

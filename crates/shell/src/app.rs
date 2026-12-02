@@ -1249,6 +1249,23 @@ struct AppState {
     /// 看到的那个矩形。窗口刚被拉高、还没有任何一帧画出来时，「将要排的」与
     /// 「屏幕上显示的」不同 —— 而点击恰恰可能发生在那一刻。
     results_last_layout: crate::results::Layout,
+    /// **切片 A1**：Find All 结果列表的绘制镜像（`None` = 不画）。
+    ///
+    /// 与 `results` 同一条纪律与同一份几何（`results::Layout`）：两者占同一条
+    /// 垂直通道、互斥。行里多了 `headers`（组头）与「按文件分组」的语义。
+    findall: Option<view::ResultsPanel>,
+    /// **切片 A1**：上一帧真的画出去的 Find All 几何（点击命中读它）。
+    findall_last_layout: crate::results::Layout,
+    /// **A1**：上一帧 Find All 的扁平行总数（`poll_findall` 用它判结果有没有变）。
+    findall_count: usize,
+    /// **切片 A4**：查找 / 替换历史的下拉（`None` = 不画）。
+    ///
+    /// 它画在搜索条正下方、正文之上；`rects` 是命中测试的唯一来源。
+    history: Option<view::HistoryFrame>,
+    /// **切片 A2**：Mark All 的下划线落点（`refresh_highlight` 写入）。
+    mark_rows: Vec<(u32, u32, u32)>,
+    /// **切片 A3**：有书签的可见行（`refresh_highlight` 写入）。
+    bookmark_rows: Vec<u32>,
     /// **批次 4.1（PLAN §6）**：Markdown 大纲侧栏的绘制镜像（`None` = 不画）。
     ///
     /// 与 `tree` / `results` 完全同一条纪律：`WM_PAINT` 读不到 `WindowRun`（标题树
@@ -1315,6 +1332,8 @@ struct SearchBar {
     panel: crate::search_panel::Panel,
     /// 要画在正文区顶部那一条的字（每次按键重算）。
     display: Vec<u16>,
+    /// **切片 A4**：历史下拉是否展开（`key_ops` 的 `↑↓/Enter/Esc` 要看它）。
+    history_visible: bool,
 }
 
 impl SearchBar {
@@ -1551,6 +1570,12 @@ impl AppState {
             results: None,
             project_query: None,
             results_last_layout: crate::results::Layout::default(),
+            findall: None,
+            findall_last_layout: crate::results::Layout::default(),
+            findall_count: 0,
+            history: None,
+            mark_rows: Vec::new(),
+            bookmark_rows: Vec::new(),
             // **批次 4.1**：启动时没有大纲面板（与 `WindowRun::outline: None` 同一件事）。
             outline: None,
             outline_last_layout: crate::outline::Layout::default(),
@@ -1908,6 +1933,16 @@ pub struct WindowRun {
     /// 它是 `None`，而 `None` 意味着**一个目录都没读**。项目搜索的扫描线程是
     /// 用户按下那个键之后才起来的（`OpenResults` → `open_results`）。
     pub results: Option<ResultsState>,
+    /// **切片 A1**：Find All 会话（`None` = 侧栏没开）。
+    ///
+    /// 与 `results` 占**同一条**垂直通道、互斥（`hide_other_sidebars` 的第四个成员）。
+    /// 三种范围（当前文档 / 所有打开文档 / 当前工作区）与后台任务都在这里。
+    pub findall: Option<FindAllState>,
+    /// **切片 A4**：查找 / 替换历史（第一次打开搜索条时读一次文件；之后常驻）。
+    ///
+    /// 放在窗口这一侧而不是 `SearchState`：搜索条关掉再打开时历史要还在；
+    /// 而它也不属于任何文档（与 `recent` 同一条判据）。
+    pub history: Option<crate::history::History>,
     /// **批次 4.1（PLAN §6 / 4.1）**：Markdown 大纲侧栏（`None` = 侧栏没开 / 不是 Markdown）。
     ///
     /// # 它与 `tree` / `results` **三选一** —— 同一条垂直通道
@@ -2472,6 +2507,126 @@ impl Drop for ResultsJob {
     }
 }
 
+// ── 切片 A1：Find All（三种范围 + 分组结果 + F4 导航）────────────────────
+
+/// 一个 Find All 来源（当前文档 / 一个打开缓冲 / 工作区）。
+struct FindAllSource {
+    /// 组头与跳转信息。
+    meta: crate::findall::SourceMeta,
+    /// 后台任务要扫的快照（`None` = 已经扫过 / 工作区没有单文档快照）。
+    source: Option<projectdocs_core::SearchSource>,
+    /// 快照那一刻的文档长度（用来判「扫描期间文档被改了」）。
+    len: u64,
+    /// **A1**：这个来源的组头是不是已经建了（第一批命中到达时才建，避免 0 命中空组头）。
+    group_started: bool,
+}
+
+/// **切片 A1**：一次 Find All 会话的全部状态。
+pub struct FindAllState {
+    /// 范围（`Tab` 循环）。
+    scope: crate::findall::Scope,
+    /// 查询 + 选项（复用搜索条的状态机）。
+    input: crate::search_panel::Panel,
+    /// 已接受并正在跑的查询词（与输入框里的字分开 —— 输入框可以继续改）。
+    query: String,
+    /// 编译后的模式长度（预览与 Mark All 的命中长度都用它）。
+    pattern_len: usize,
+    /// 字符输入是否属于 Find All 查询框；`Enter` 后焦点交给结果列表。
+    query_active: bool,
+    /// 结果集（后台线程在写）。**最后一个**来源就是当前正在扫的。
+    results: std::sync::Arc<std::sync::Mutex<crate::findall::Results>>,
+    /// 当前后台任务（`None` = 没在跑 / 已扫完）。
+    job: Option<FindAllJob>,
+    /// 来源表（打开那一刻冻结；扫描期间开/关标签不影响这一次）。
+    sources: Vec<FindAllSource>,
+    /// 下一个要扫的来源下标。
+    source_index: usize,
+    /// 当前来源里已经被主线程收下的命中数（`SearchJob` 的分批发布）。
+    streamed: usize,
+    /// **A1**：偏移 → 行号的增量游标（换来源时重置）。
+    cursor: crate::findall::LineCursor,
+    /// 列表顶端显示第几行（虚拟化的 `first`）。
+    scroll: usize,
+    /// 选中的扁平行（`None` = 没有选中）。
+    selected: Option<usize>,
+    /// **A1**：结果不完整的原因（源文档被编辑 / 读取失败），页脚照实显示。
+    warning: Option<&'static str>,
+}
+
+impl FindAllState {
+    fn new(
+        scope: crate::findall::Scope,
+        limit: usize,
+        pattern: crate::search_panel::Panel,
+        query: String,
+    ) -> Self {
+        let results = crate::findall::Results::start(scope, limit, std::time::Instant::now());
+        Self {
+            scope,
+            input: pattern,
+            query,
+            pattern_len: 0,
+            query_active: true,
+            results: std::sync::Arc::new(std::sync::Mutex::new(results)),
+            job: None,
+            sources: Vec::new(),
+            source_index: 0,
+            streamed: 0,
+            cursor: crate::findall::LineCursor::default(),
+            scroll: 0,
+            selected: None,
+            warning: None,
+        }
+    }
+
+    /// 取消（`Esc` / 关面板 / 换词）：先让界面变成「已取消」，再让线程停下。
+    fn shut(&mut self) {
+        if let Some(job) = self.job.take() {
+            job.cancel();
+        }
+        self.results
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cancel();
+    }
+}
+
+/// **切片 A1**：Find All 的后台任务。
+enum FindAllJob {
+    /// 当前文档 / 所有打开文档：一次 `SearchJob` 扫一个快照（流式分批发布）。
+    Single(projectdocs_core::SearchJob),
+    /// 工作区：一个线程跑 `findall::scan_workspace`（逐文件发布到共享结果集）。
+    Workspace {
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    },
+}
+
+impl FindAllJob {
+    fn cancel(&self) {
+        match self {
+            Self::Single(job) => job.cancel(),
+            Self::Workspace { cancel, .. } => {
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed)
+            }
+        }
+    }
+
+    fn is_done(&self) -> bool {
+        match self {
+            Self::Single(job) => job.is_done(),
+            Self::Workspace { done, .. } => done.load(std::sync::atomic::Ordering::Acquire),
+        }
+    }
+}
+
+impl Drop for FindAllJob {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+
 /// **批次 2.4（PLAN §4 / FR-6.3）**：一次快速打开会话里的最近文件。
 ///
 /// 它比 `SearchState` / `QuickState` 都轻：没有后台任务、没有进度、没有取消 ——
@@ -2533,6 +2688,15 @@ pub struct SearchState {
     current: Option<usize>,
     /// **第 1 层**的命中数（视口内）—— 每帧重算，只用于状态栏那一个数字。
     visible_hits: u64,
+    /// **切片 A4**：下拉历史是否展开。
+    ///
+    /// 与 `panel` 同寿；`Alt+↓` 展开、`Esc` / `Enter` 收起。展开时 `↑`/`↓` 在
+    /// 历史上移动，**不**跳到下一处 —— 这是搜索条里唯一一处「方向键不进正文」。
+    history_visible: bool,
+    /// 展开的是哪一类历史（查找 / 替换）。
+    history_kind: crate::history::Kind,
+    /// 下拉里选中的第几条（`0` = 最新）。
+    history_selected: usize,
     /// **0.5**：打开搜索条那一刻的选区快照（`Alt+R`「仅在选区」的范围来源）。
     ///
     /// # 为什么是**快照**，不是「每次都读当前选区」
@@ -2559,6 +2723,9 @@ impl SearchState {
             hit_count: 0,
             current: None,
             visible_hits: 0,
+            history_visible: false,
+            history_kind: crate::history::Kind::Find,
+            history_selected: 0,
             snapshot,
         }
     }
@@ -3860,6 +4027,9 @@ fn hide_other_sidebars(run: &mut WindowRun, hwnd: HWND, keep: Sidebar) {
         // 扫描线程必须立刻停（`Esc` 都没按，用户已经去开别的东西了）。
         close_results(hwnd, run);
     }
+    if keep != Sidebar::FindAll && run.findall.is_some() {
+        close_findall(hwnd, run);
+    }
 }
 
 /// 那条垂直通道上住着谁（[`hide_other_sidebars`] 的参数）。
@@ -3874,6 +4044,8 @@ enum Sidebar {
     Results,
     /// Markdown 大纲（`Ctrl+Shift+O`）。
     Outline,
+    /// **切片 A1**：Find All（`Ctrl+Alt+F`）。
+    FindAll,
 }
 
 /// **批次 4.2**：把大纲的折叠状态同步进映射表（**唯一的重建入口**）。
@@ -5048,6 +5220,14 @@ fn left_edge_from_mirror() -> i32 {
                     )
                     .max(
                         s.results
+                            .as_ref()
+                            .and_then(|p| p.layout.panel)
+                            .map(|p| p.right)
+                            .unwrap_or(0),
+                    )
+                    .max(
+                        // **切片 A1**：Find All 与结果列表占同一条通道。
+                        s.findall
                             .as_ref()
                             .and_then(|p| p.layout.panel)
                             .map(|p| p.right)
@@ -7277,6 +7457,7 @@ fn refresh_results(hwnd: HWND, run: &mut WindowRun) {
     let panel = view::ResultsPanel {
         layout,
         title: view::to_wide(&title),
+        headers: vec![false; texts.len()],
         rows: texts,
         hits,
         selected,
@@ -8085,6 +8266,10 @@ pub fn run_window(
         // **批次 3.2**：启动时**没有**项目搜索结果（连一份空结果集都没建）——
         // 一个 None 值，零次 IO（open_results 是唯一给它赋值的入口）。
         results: None,
+        // **切片 A1/A4**：启动时没有 Find All、也没有读搜索历史 —— 两个 `None`，
+        // 零次 IO。历史在第一次 `Ctrl+F` 时读（`ensure_history`）。
+        findall: None,
+        history: None,
         // **批次 4.1**：启动时**没有**大纲（连 `outline::read_file` 都没调）——
         // 与 `tree` / `results` 同一条形状：一个 `None` 值，零次 IO。
         // `main::tests::the_startup_path_never_reads_anything_for_the_outline` 钉住它。
@@ -9282,6 +9467,8 @@ fn refresh_highlight(hwnd: HWND, run: &mut WindowRun) {
     let crate::documents::Buffer {
         opened,
         engine,
+        bookmarks,
+        marks,
         ..
     } = buf;
     let Some(doc) = opened.doc.as_mut() else {
@@ -9327,6 +9514,81 @@ fn refresh_highlight(hwnd: HWND, run: &mut WindowRun) {
     with_cell(|c| {
         if let Some(s) = c.state.as_mut() {
             s.colours = out.spans;
+        }
+    });
+    // **切片 A2/A3**：把 Mark All 与书签换算成可见行坐标。
+    //
+    // 两者都只在**可见行**上花力气：标记区间先按视口的字节范围二分过滤（最多
+    // 256 段），书签每条做一次 `line_of_offset`（≤512 条），再在 `rows` 里找
+    // 第一段视觉行。于是「文档有多大」不影响这一步。
+    let (mark_ranges, bookmark_offsets, page_rows, columns) = {
+        let (page_rows, columns) = with_cell(|c| {
+            c.state
+                .as_ref()
+                .map(|s| (s.page_rows, s.columns))
+                .unwrap_or((1, LAYOUT_MAX_COLUMNS))
+        });
+        (
+            marks.ranges().to_vec(),
+            bookmarks.offsets().to_vec(),
+            page_rows,
+            columns,
+        )
+    };
+    let mut mark_rows = Vec::new();
+    if !mark_ranges.is_empty() && !rows.is_empty() {
+        let visible_start = rows.first().map(|r| r.offset).unwrap_or(0);
+        let visible_end = rows
+            .last()
+            .map(|r| r.offset.saturating_add(u64::from(r.seg.end)))
+            .unwrap_or(0);
+        let i = mark_ranges.partition_point(|(_, end)| *end <= visible_start);
+        for (start, end) in mark_ranges.iter().skip(i).take(256) {
+            if *start >= visible_end || mark_rows.len() >= 2048 {
+                break;
+            }
+            mark_rows.extend(crate::caret::selection_rows_in(
+                &mut crate::editor::DocSource::new(doc),
+                &rows,
+                *start,
+                *end,
+                page_rows,
+                columns,
+            ));
+        }
+    }
+    let mut bookmark_rows = Vec::new();
+    let mut index_ready = match &mut opened.index {
+        crate::app::IndexState::Ready(index) => Some(index),
+        _ => None,
+    };
+    for offset in bookmark_offsets {
+        let line = match index_ready.as_deref_mut() {
+            Some(index) => {
+                let lookup = index.line_of_offset(offset, doc);
+                if lookup.exact {
+                    Some(lookup.line)
+                } else {
+                    doc.line_of_offset(offset)
+                }
+            }
+            None => doc.line_of_offset(offset),
+        };
+        let Some(line) = line else {
+            continue;
+        };
+        if let Some((index, _)) = rows
+            .iter()
+            .enumerate()
+            .find(|(_, row)| row.line_no == line && row.seg_index == 0)
+        {
+            bookmark_rows.push(index as u32);
+        }
+    }
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.mark_rows = mark_rows;
+            s.bookmark_rows = bookmark_rows;
         }
     });
     refresh_brackets(hwnd, run, None);
@@ -9980,6 +10242,8 @@ pub fn poll_index(hwnd: HWND, run: &mut WindowRun, trace: &mut StartupTrace) -> 
                 );
             }
             buf.opened.index = IndexState::Ready(idx);
+            // **切片 A3**：会话里的行号书签等这一刻才换成偏移（见 `Buffer::pending_bookmarks`）。
+            buf.resolve_pending_bookmarks();
         }
         Some(Err(e)) => {
             // 后台失败不影响编辑正确性（NFR-2.5）：退回「不显示行数」。
@@ -10747,6 +11011,21 @@ unsafe extern "system" fn wnd_proc(
                 }
                 return LRESULT(0);
             }
+            // **切片 A1**：指针在 Find All 面板上时，滚轮滚的是它（与结果列表同一条
+            // 纪律：独立的 `FindAllScroll`，不碰正文视口）。
+            let over_findall = with_cell(|c| {
+                c.state.as_ref().is_some_and(|s| {
+                    s.findall_last_layout
+                        .panel
+                        .is_some_and(|p| p.contains(x, y))
+                })
+            });
+            if over_findall {
+                if let Some(lines) = wheel_lines(wparam) {
+                    post_request(ScrollOp::FindAllScroll(lines));
+                }
+                return LRESULT(0);
+            }
             // **批次 3.2**：指针在结果列表上时，滚轮滚的是**结果列表**。
             //
             // 与侧边栏那一段同一条纪律（`ResultsScroll` 是独立变体，不走
@@ -10944,6 +11223,7 @@ unsafe extern "system" fn wnd_proc(
                             s.is_some_and(|s| s.quick.is_some()),
                             results_idle,
                             palette,
+                            findall_open(),
                             project,
                         );
                         if route == CharRoute::Type
@@ -10959,6 +11239,7 @@ unsafe extern "system" fn wnd_proc(
                         CharRoute::Settings => post_request(ScrollOp::SettingsChar(c)),
                         CharRoute::Prompt => post_request(ScrollOp::Char(c)),
                         CharRoute::Search => post_request(ScrollOp::SearchChar(c)),
+                        CharRoute::FindAll => post_request(ScrollOp::FindAllChar(c)),
                         CharRoute::Quick => post_request(ScrollOp::QuickChar(c)),
                         CharRoute::Project => post_request(ScrollOp::ProjectChar(c)),
                         CharRoute::Palette => post_request(ScrollOp::PaletteChar(c)),
@@ -11766,6 +12047,30 @@ pub enum ScrollOp {
     SearchBackspace,
     /// **P7**：搜索条的一个动作（下一处 / 上一处 / 替换 / 切选项 / 关闭）。
     Search(crate::search_panel::Action),
+    /// **切片 A1**：`Ctrl+Alt+F` —— 打开 Find All（有搜索条时带上它的模式）。
+    OpenFindAll,
+    /// **切片 A1**：Find All 查询框收一个字符（**绝不**进文档）。
+    FindAllChar(char),
+    /// **切片 A1**：Find All 查询框退格。
+    FindAllBackspace,
+    /// **切片 A1**：Find All 的一个动作（下一处 / 范围 / 标记 / 关闭）。
+    FindAll(crate::findall::Action),
+    /// **切片 A1**：Find All 结果列表上移/下移一格。
+    FindAllSelect(i32),
+    /// **切片 A1**：Find All 列表滚动（`PageUp` / `PageDown` / 滚轮）。
+    FindAllScroll(i32),
+    /// **切片 A1**：打开第 N 条扁平行（点击 / `Enter`）。
+    FindAllConfirm(Option<usize>),
+    /// **切片 A4**：打开 / 关闭查找历史下拉，或在历史里移动。
+    SearchHistory(i32),
+    /// **切片 A4**：采纳当前选中的历史条目。
+    SearchHistoryConfirm,
+    /// **切片 A3**：切换当前行书签。
+    BookmarkToggle,
+    /// **切片 A3**：下一处 / 上一处书签。
+    BookmarkJump(i32),
+    /// **切片 A3**：清除当前文档的全部书签。
+    BookmarkClear,
     /// **批次 0.4（FR-4.4）**：无侧栏时 `F6` 循环到下一套内置主题。
     ///
     /// # 为什么它是一个 `ScrollOp` 而不是直接在窗口过程里换
@@ -12093,6 +12398,8 @@ enum CharRoute {
     Prompt,
     /// 搜索条。
     Search,
+    /// **切片 A1**：Find All 查询框。
+    FindAll,
     /// 快速打开。
     Quick,
     /// 项目查询输入条。
@@ -12131,6 +12438,7 @@ fn char_route_with_project(
     quick: bool,
     results_idle: bool,
     palette: bool,
+    findall: bool,
     project: bool,
 ) -> CharRoute {
     if menu_open || close_prompt {
@@ -12144,6 +12452,8 @@ fn char_route_with_project(
         CharRoute::Palette
     } else if search {
         CharRoute::Search
+    } else if findall {
+        CharRoute::FindAll
     } else if quick {
         CharRoute::Quick
     } else if project {
@@ -12176,6 +12486,7 @@ fn char_route(
         quick,
         results_idle,
         palette,
+        false,
         false,
     )
 }
@@ -12561,6 +12872,12 @@ fn results_open() -> bool {
     with_cell(|c| c.state.as_ref().is_some_and(|s| s.results.is_some()))
 }
 
+/// **切片 A1**：Find All 面板开着吗（`key_ops` / `char_route` 的唯一查询点）。
+fn findall_open() -> bool {
+    with_cell(|c| c.state.as_ref().is_some_and(|s| s.findall.is_some()))
+}
+
+
 /// **B03**：结果列表当前有没有选中行。没有选中时 `Enter` 必须留给正文换行，
 /// 不能静默变成一次「打开结果」。
 fn results_has_selection() -> bool {
@@ -12779,6 +13096,11 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
     if ctrl && shift && vk == K::VK_V.0 {
         return vec![ScrollOp::OpenPreview];
     }
+    // **切片 A1**：Find All 的 `Esc` 在阶梯里紧跟设置页（它是当前左侧面板，
+    // 同时开着预览时先退回面板、再关预览）。查询框在它上面时归搜索条处理。
+    if findall_open() && !search_open() && !ctrl && vk == K::VK_ESCAPE.0 {
+        return vec![ScrollOp::FindAll(crate::findall::Action::Close)];
+    }
     // **批次 4.3**：预览开着时 `Esc` 关掉它。
     //
     // 与大纲那一条并列、但**排在它之后**：两个窗格可以同时开着，于是 `Esc` 需要一个
@@ -12818,7 +13140,9 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
     {
         return vec![ScrollOp::CloseOutline];
     }
-    if project_query_open() {
+    // **B1**：Find All 的查询框也写 `project_query`，但它有自己的键表（在上面）。
+    // 这里必须让位，否则 `Enter` / `Esc` / `Tab` 会被项目搜索分支整段吞掉。
+    if project_query_open() && !findall_open() {
         if ctrl && shift && vk == K::VK_F.0 {
             return vec![ScrollOp::OpenResults];
         }
@@ -12868,6 +13192,59 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
         }
     }
 
+    // **切片 A1**：`Ctrl+Alt+F` —— Find All。排在搜索条拦截之前，因为它要
+    // **带走**搜索条的模式（见 `open_findall`）。
+    if ctrl && alt && vk == K::VK_F.0 {
+        return vec![ScrollOp::OpenFindAll];
+    }
+    // **切片 A1**：Find All 面板是独立输入层（与项目搜索同一条纪律：字符只进
+    // 查询框，其余键只认下表）。
+    if findall_open() && !search_open() {
+        if vk == K::VK_F4.0 {
+            return vec![ScrollOp::FindAll(if shift {
+                crate::findall::Action::Previous
+            } else {
+                crate::findall::Action::Next
+            })];
+        }
+        if vk == K::VK_TAB.0 {
+            return vec![ScrollOp::FindAll(if shift {
+                crate::findall::Action::ScopePrev
+            } else {
+                crate::findall::Action::ScopeNext
+            })];
+        }
+        if alt && vk == K::VK_M.0 {
+            return vec![ScrollOp::FindAll(crate::findall::Action::ToggleMark)];
+        }
+        if vk == K::VK_RETURN.0 {
+            return vec![ScrollOp::FindAllConfirm(None)];
+        }
+        if vk == K::VK_BACK.0 && !ctrl {
+            return vec![ScrollOp::FindAllBackspace];
+        }
+        match vk {
+            v if v == K::VK_UP.0 => return vec![ScrollOp::FindAllSelect(-1)],
+            v if v == K::VK_DOWN.0 => return vec![ScrollOp::FindAllSelect(1)],
+            v if v == K::VK_PRIOR.0 => return vec![ScrollOp::FindAllScroll(-1)],
+            v if v == K::VK_NEXT.0 => return vec![ScrollOp::FindAllScroll(1)],
+            _ => {}
+        }
+        return Vec::new();
+    }
+    // **切片 A3**：书签（`F2` / `Shift+F2` / `Ctrl+F2` / `Ctrl+Shift+F2`）。
+    // 输入层（搜索条 / Find All 查询框）优先，书签只在正文焦点时生效。
+    if !search_open() && !findall_open() && vk == K::VK_F2.0 {
+        if ctrl && shift {
+            return vec![ScrollOp::BookmarkClear];
+        }
+        if ctrl {
+            return vec![ScrollOp::BookmarkToggle];
+        }
+        if !alt {
+            return vec![ScrollOp::BookmarkJump(if shift { -1 } else { 1 })];
+        }
+    }
     // **P7**：搜索条是**第三级**模式拦截（关窗对话框 > 输入条 > 搜索条）。
     //
     // 判据与理由见 `crate::search_panel` 的模块文档「三层模式拦截」一节；这里只
@@ -12895,6 +13272,28 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
         // 读者去追两层实现。
         if vk == K::VK_P.0 && ctrl && !shift {
             return Vec::new();
+        }
+        // **切片 A4**：历史下拉展开时，`↑↓/Enter/Esc` 先归它。
+        let history_visible = with_cell(|c| {
+            c.state
+                .as_ref()
+                .and_then(|s| s.search_bar.as_ref())
+                .is_some_and(|b| b.history_visible)
+        });
+        if history_visible {
+            match vk {
+                v if v == K::VK_ESCAPE.0 => return vec![ScrollOp::SearchHistory(0)],
+                v if v == K::VK_RETURN.0 => return vec![ScrollOp::SearchHistoryConfirm],
+                v if v == K::VK_UP.0 => return vec![ScrollOp::SearchHistory(-1)],
+                v if v == K::VK_DOWN.0 => return vec![ScrollOp::SearchHistory(1)],
+                _ => {}
+            }
+        }
+        if alt && vk == K::VK_DOWN.0 {
+            return vec![ScrollOp::SearchHistory(1)];
+        }
+        if alt && vk == K::VK_UP.0 {
+            return vec![ScrollOp::SearchHistory(-1)];
         }
         if vk == K::VK_BACK.0 && !ctrl {
             return vec![ScrollOp::SearchBackspace];
@@ -13999,6 +14398,29 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
         ScrollOp::MenuBar => toggle_menu_bar(hwnd, run),
         ScrollOp::MenuOpen(menu) => open_menu_popup(hwnd, run, menu),
         ScrollOp::RunCommand(command) => dispatch_command(hwnd, run, command),
+        // ── 切片 A：Find All / Mark All / Bookmark / 历史 ───────────────
+        ScrollOp::OpenFindAll => open_findall(hwnd, run),
+        ScrollOp::FindAllChar(ch) => findall_char(hwnd, run, ch),
+        ScrollOp::FindAllBackspace => findall_backspace(hwnd, run),
+        ScrollOp::FindAll(action) => findall_action(hwnd, run, action),
+        ScrollOp::FindAllSelect(delta) => findall_select(hwnd, run, delta),
+        ScrollOp::FindAllScroll(lines) => findall_scroll(hwnd, run, lines),
+        ScrollOp::FindAllConfirm(row) => {
+            let query_active = run
+                .findall
+                .as_ref()
+                .is_some_and(|state| state.query_active);
+            if row.is_none() && query_active {
+                start_findall(hwnd, run);
+            } else {
+                findall_confirm(row, hwnd, run);
+            }
+        }
+        ScrollOp::SearchHistory(delta) => search_history_key(hwnd, run, delta),
+        ScrollOp::SearchHistoryConfirm => search_history_confirm(hwnd, run),
+        ScrollOp::BookmarkToggle => bookmark_toggle(hwnd, run),
+        ScrollOp::BookmarkJump(delta) => bookmark_jump(hwnd, run, delta),
+        ScrollOp::BookmarkClear => bookmark_clear(hwnd, run),
     }
     // **阶段六批次 4**：任何动作执行完都把最新可用态交给工具栏。
     // 它自己比较「工具栏看得见的状态」，没变就不重画。
@@ -14276,10 +14698,21 @@ fn apply_edit(hwnd: HWND, run: &mut WindowRun, key: EditKey) {
         crate::editor::EditOutcome::Unchanged => {
             // 光标可能动了（方向键）→ 仍要重绘正文与状态栏。
         }
-        crate::editor::EditOutcome::Replaced { .. } => {
+        crate::editor::EditOutcome::Replaced {
+            start,
+            inserted,
+            deleted,
+        } => {
             clear_notice();
             // **B05**：内容变了，大纲缓存作废；下次刷新从内存重解析。
             run.outline_dirty = true;
+            // **切片 A2**：临时高亮的区间属于**旧字节**，编辑之后一律清空
+            // （「视图状态不改变文档字节」的另一面：它也不假装自己还指着同一段字）。
+            // **切片 A3**：书签按编辑平移（规则见 `bookmark::Set::after_edit`）。
+            if let Some(buffer) = run.documents.active_mut() {
+                buffer.marks.clear();
+                buffer.bookmarks.after_edit(start, inserted, deleted);
+            }
         }
     }
 
@@ -15435,6 +15868,13 @@ fn apply_click(
     }
     // **D06**：命令面板是模态浮层；点击只吞掉（键盘 Enter 才是执行）。
     if run.palette.is_some() {
+        return;
+    }
+    // **切片 A4/A1**：历史下拉与 Find All 侧栏（都在正文之上/之左，先于滚动条）。
+    if !drag && history_click(hwnd, run, x, y) {
+        return;
+    }
+    if findall_click(hwnd, run, x, y) {
         return;
     }
     // **D01**：滚动条先于正文命中；拖动 thumb 时按 y 映射到行。
@@ -17490,9 +17930,14 @@ fn set_restore_session(on: bool) {
     RESTORE_SESSION.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// **C17**：按工作区收集有路径的标签、真实光标/滚动、可见侧栏与折叠行。
-fn session_of(run: &WindowRun) -> Option<crate::session::Session> {
-    let active_path = run.documents.active().map(|buffer| buffer.path());
+/// **C17**：按工作区收集有路径的标签、真实光标/滚动、可见侧栏、折叠行与书签。
+///
+/// **切片 A3**：书签在这里从「行首字节偏移」（缓冲内坐标）换成**行号**（会话
+/// 坐标）。换算是 `Document::line_of_offset`，只对 ≤512 条书签各调一次；文件
+/// 没打开（`doc` 为 `None`）就没有可写的行号，这一篇书签在会话里为空。
+fn session_of(run: &mut WindowRun) -> Option<crate::session::Session> {
+    let active_path = run.documents.active().map(|buffer| buffer.path().to_path_buf());
+    let active_index = run.documents.active_index();
     let active_folds: Vec<u64> = run
         .outline
         .as_ref()
@@ -17507,63 +17952,76 @@ fn session_of(run: &WindowRun) -> Option<crate::session::Session> {
                 .collect()
         })
         .unwrap_or_default();
-    let buffers: Vec<&crate::documents::Buffer> = run
-        .documents
-        .buffers()
-        .iter()
-        .filter(|buffer| !buffer.is_untitled() && !buffer.path().as_os_str().is_empty())
-        .take(crate::session::MAX_TABS)
-        .collect();
-    if buffers.is_empty() {
+    let mut paths = Vec::new();
+    let mut positions = Vec::new();
+    let mut folds = Vec::new();
+    let mut bookmarks = Vec::new();
+    for (index, buffer) in run.documents.buffers_mut().iter_mut().enumerate() {
+        if buffer.is_untitled() || buffer.path().as_os_str().is_empty() {
+            continue;
+        }
+        if paths.len() >= crate::session::MAX_TABS {
+            break;
+        }
+        paths.push(buffer.path().to_path_buf());
+        let caret = buffer
+            .editing
+            .as_ref()
+            .map(|editing| editing.editor.caret)
+            .unwrap_or_default();
+        let (top_line, top_segment) = if index == active_index {
+            with_cell(|cell| {
+                cell.state
+                    .as_ref()
+                    .map(|state| (state.viewport.top_line, state.viewport.top_seg))
+                    .unwrap_or((buffer.opened.view.top_line(), buffer.opened.view.top_segment()))
+            })
+        } else {
+            (buffer.opened.view.top_line(), buffer.opened.view.top_segment())
+        };
+        positions.push(crate::session::Position {
+            anchor: caret.anchor,
+            head: caret.head,
+            top_line,
+            top_segment,
+        });
+        folds.push(if index == active_index {
+            active_folds.clone()
+        } else {
+            buffer.folded_lines.clone()
+        });
+        let mut lines = Vec::new();
+        if let Some(doc) = buffer.opened.doc.as_mut() {
+            lines = buffer
+                .bookmarks
+                .to_lines(|offset| doc.line_of_offset(offset));
+        }
+        lines.sort_unstable();
+        lines.dedup();
+        lines.truncate(crate::session::MAX_BOOKMARKS_PER_TAB);
+        bookmarks.push(lines);
+    }
+    if paths.is_empty() {
         return None;
     }
     let active = active_path
-        .and_then(|path| buffers.iter().position(|buffer| buffer.path() == path))
-        .unwrap_or(run.documents.active_index().min(buffers.len() - 1));
-    let positions = buffers
-        .iter()
-        .enumerate()
-        .map(|(index, buffer)| {
-            let caret = buffer
-                .editing
-                .as_ref()
-                .map(|editing| editing.editor.caret)
-                .unwrap_or_default();
-            let (top_line, top_segment) = if index == active {
-                with_cell(|cell| {
-                    cell.state
-                        .as_ref()
-                        .map(|state| (state.viewport.top_line, state.viewport.top_seg))
-                        .unwrap_or((buffer.opened.view.top_line(), buffer.opened.view.top_segment()))
-                })
+        .as_ref()
+        .and_then(|path| paths.iter().position(|candidate| candidate == path))
+        .unwrap_or_else(|| {
+            if active_path.is_some() {
+                // 活动标签是无标题 / 空路径（不写进会话）：恢复时落到第一个。
+                0
             } else {
-                (buffer.opened.view.top_line(), buffer.opened.view.top_segment())
-            };
-            crate::session::Position {
-                anchor: caret.anchor,
-                head: caret.head,
-                top_line,
-                top_segment,
+                active_index.min(paths.len() - 1)
             }
-        })
-        .collect();
-    let folds = buffers
-        .iter()
-        .enumerate()
-        .map(|(index, buffer)| {
-            if index == active {
-                active_folds.clone()
-            } else {
-                buffer.folded_lines.clone()
-            }
-        })
-        .collect();
+        });
     Some(crate::session::Session {
         workspace: run.workspace.root().to_path_buf(),
-        paths: buffers.iter().map(|buffer| buffer.path().to_path_buf()).collect(),
+        paths,
         active,
         positions,
         folds,
+        bookmarks,
         tree_open: run.sidebar_open,
         outline_open: run.outline.is_some(),
         preview_open: run.preview.is_some(),
@@ -17571,7 +18029,7 @@ fn session_of(run: &WindowRun) -> Option<crate::session::Session> {
 }
 
 /// **P4**：退出时写会话（`restore_session` 关着就什么都不做）。
-fn save_last_session(run: &WindowRun) {
+fn save_last_session(run: &mut WindowRun) {
     if !restore_session_enabled() {
         return;
     }
@@ -17627,6 +18085,13 @@ pub fn restore_last_session_traced(
         let folded = session.folded_lines(session_index).to_vec();
         if let Some(buffer) = run.documents.buffers_mut().get_mut(index) {
             buffer.folded_lines = folded;
+            // **切片 A3**：书签按行号恢复；索引没就绪时先记着（`poll_index` 再换）。
+            buffer.pending_bookmarks = session
+                .bookmarks
+                .get(session_index)
+                .cloned()
+                .unwrap_or_default();
+            buffer.resolve_pending_bookmarks();
             let len = buffer.len();
             if let Some(editing) = buffer.editing.as_mut() {
                 let mut caret = crate::caret::Caret {
@@ -18697,6 +19162,10 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
         tab_hover,
         tab_drag,
         show_line_numbers,
+        findall_panel,
+        history_frame,
+        mark_rows,
+        bookmark_rows,
     )) = with_cell(|c| {
         c.state.as_ref().map(|s| {
             // **注意**：这只是「主线程**请求过**重画哪几块」。
@@ -18780,6 +19249,12 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
                 s.tab_hover,
                 s.tab_drag,
                 s.show_line_numbers,
+                // **切片 A1/A4/A2/A3**：Find All、历史下拉、标记与书签的绘制镜像。
+                // 与别的字段**同一次加锁**取，否则一帧里可能画出两个时刻的组合。
+                s.findall.clone(),
+                s.history.clone(),
+                s.mark_rows.clone(),
+                s.bookmark_rows.clone(),
             )
         })
     }) else {
@@ -19325,6 +19800,13 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
         // （同一个垂直通道），由 `open_results` / `toggle_sidebar` 保证 ——
         // 所以这一帧最多只有一个非 `None`，`left_edge` 仍然只有一个来源。
         results: results_panel.as_ref(),
+        // **切片 A1**：Find All 与 `results` 互斥，绘制层用同一个函数。
+        findall: findall_panel.as_ref(),
+        // **切片 A2/A3**：Mark All 的下划线与书签标记（`refresh_highlight` 算好）。
+        mark_rows: &mark_rows,
+        bookmark_rows: &bookmark_rows,
+        // **切片 A4**：历史下拉（画在搜索条正下方）。
+        history: history_frame.as_ref(),
         // **批次 4.1**：Markdown 大纲侧栏（`None` = 不画）。它与 `tree` / `results`
         // **同一条垂直通道、三选一**，由 `hide_other_sidebars` 一个函数保证 ——
         // 所以这一帧最多只有一个非 `None`，`left_edge` 仍然只有一个来源。
@@ -20957,6 +21439,8 @@ mod tests {
             backup_found: None,
             search: None,
             last_search: None,
+            findall: None,
+            history: None,
             // **批次 2.2**：测试里也不建快速打开 —— 与启动路径同一个初值。
             quick: None,
             palette: None,
@@ -21853,6 +22337,8 @@ mod tests {
 
     #[test]
     fn outline_keyboard_selects_folds_jumps_and_follows_preview() {
+        // `OUTLINE_READS` 是进程级计数器：本测试真读一次，必须与启动路径的零读取断言串行。
+        let _serial = crate::outline::outline_reads_lock();
         let gate = with_cell_test();
         let file = projectdocs_testutil::TempPath::with_ext(
             "shell/app",
@@ -21890,6 +22376,8 @@ mod tests {
 
     #[test]
     fn focused_sidebars_own_navigation_without_stealing_overlay_keys() {
+        // `OUTLINE_READS` 是进程级计数器：本测试真读一次，必须与启动路径的零读取断言串行。
+        let _serial = crate::outline::outline_reads_lock();
         let gate = with_cell_test();
         let file = projectdocs_testutil::TempPath::with_ext(
             "shell/app",
@@ -22195,6 +22683,8 @@ mod tests {
 
     #[test]
     fn non_markdown_commands_match_keys() {
+        // `OUTLINE_READS` 是进程级计数器：本测试真读一次，必须与启动路径的零读取断言串行。
+        let _serial = crate::outline::outline_reads_lock();
         // **E19**：菜单禁用「大纲/预览」；键盘按同一判据不打开空侧栏。
         let gate = with_cell_test();
         let file = projectdocs_testutil::TempPath::with_ext(
@@ -22492,6 +22982,7 @@ mod tests {
                 s.search_bar = Some(SearchBar {
                     panel: crate::search_panel::Panel::new(false),
                     display: view::to_wide("查找："),
+                    history_visible: false,
                 });
             }
         });
@@ -22667,6 +23158,7 @@ mod tests {
                 s.search_bar = Some(SearchBar {
                     panel: crate::search_panel::Panel::new(true),
                     display: view::to_wide("查找："),
+                    history_visible: false,
                 });
             }
         });
@@ -22685,6 +23177,7 @@ mod tests {
                 s.search_bar = Some(SearchBar {
                     panel: crate::search_panel::Panel::new(false),
                     display: view::to_wide("查找："),
+                    history_visible: false,
                 });
             }
         });
@@ -22788,6 +23281,7 @@ mod tests {
                 s.search_bar = Some(SearchBar {
                     panel: crate::search_panel::Panel::new(false),
                     display: view::to_wide("查找："),
+                    history_visible: false,
                 });
             }
         });
@@ -25981,7 +26475,7 @@ mod tests {
         push_file(&mut run, &files[1]);
         push_file(&mut run, &files[2]);
         run.documents.switch_to(1);
-        let session = session_of(&run).expect("三个有路径的文档");
+        let session = session_of(&mut run).expect("三个有路径的文档");
         assert_eq!(session.paths.len(), 3);
         assert_eq!(session.active, 1);
         assert_eq!(session.paths[0], files[0].path());
@@ -25991,6 +26485,8 @@ mod tests {
 
     #[test]
     fn workspace_session_restores_positions_folds_and_reports_missing_files() {
+        // `OUTLINE_READS` 是进程级计数器：本测试真读一次，必须与启动路径的零读取断言串行。
+        let _serial = crate::outline::outline_reads_lock();
         let gate = with_cell_test();
         let _wrap = WrapPrefGuard::new();
         set_wrap_pref(WrapPref::Off);
@@ -26028,7 +26524,7 @@ mod tests {
         outline_fold_at(run.hwnd, &mut run, 1, Some(true));
         assert_eq!(run.outline.as_ref().unwrap().set.count(), 1, "{:?}", run.outline.as_ref().unwrap().folds.units());
         open_preview(run.hwnd, &mut run);
-        let saved = session_of(&run).unwrap();
+        let saved = session_of(&mut run).unwrap();
         assert!(saved.folded_lines(saved.active).contains(&2), "{saved:?}");
         assert!(crate::session::save(&saved));
 
@@ -26798,7 +27294,7 @@ mod tests {
     fn typing_while_results_are_idle_does_not_edit_the_document() {
         assert_eq!(
             char_route_with_project(
-                false, false, false, false, false, false, true, false, true,
+                false, false, false, false, false, false, true, false, false, true,
             ),
             CharRoute::Project
         );
@@ -26968,6 +27464,7 @@ mod tests {
             s.results = Some(view::ResultsPanel {
                 layout: crate::results::Layout::default(),
                 title: vec![],
+                headers: vec![],
                 rows: vec![],
                 hits: vec![],
                 selected: None,
@@ -27006,6 +27503,7 @@ mod tests {
             s.results = Some(view::ResultsPanel {
                 layout: crate::results::Layout::default(),
                 title: vec![],
+                headers: vec![],
                 rows: vec![],
                 hits: vec![],
                 selected: None,
@@ -27100,6 +27598,7 @@ mod tests {
                     ..Default::default()
                 },
                 title: vec![],
+                headers: vec![],
                 rows: vec![],
                 hits: vec![],
                 selected: None,
@@ -27142,6 +27641,7 @@ mod tests {
             s.results = Some(view::ResultsPanel {
                 layout: crate::results::Layout::default(),
                 title: vec![],
+                headers: vec![],
                 rows: vec![],
                 hits: vec![],
                 selected: None,
@@ -28186,6 +28686,8 @@ mod tests {
 
     #[test]
     fn folding_nothing_changes_every_coordinate() {
+        // `OUTLINE_READS` 是进程级计数器：本测试真读一次，必须与启动路径的零读取断言串行。
+        let _serial = crate::outline::outline_reads_lock();
         let gate = with_cell_test();
         // **批次 4.2 最重要的一条**：没有折叠时，坐标系与 4.1 逐字相同。
         //
@@ -28269,6 +28771,8 @@ mod tests {
 
     #[test]
     fn outline_click_after_fold_jumps_to_the_displayed_heading() {
+        // `OUTLINE_READS` 是进程级计数器：本测试真读一次，必须与启动路径的零读取断言串行。
+        let _serial = crate::outline::outline_reads_lock();
         // **B06**：折叠后显示行 1 是节点 2（# B），不是节点 1（被折掉的 ## A1）。
         let gate = with_cell_test();
         let file = projectdocs_testutil::TempPath::with_ext(
@@ -28310,6 +28814,8 @@ mod tests {
 
     #[test]
     fn outline_reads_buffer_not_disk() {
+        // `OUTLINE_READS` 是进程级计数器：本测试真读一次，必须与启动路径的零读取断言串行。
+        let _serial = crate::outline::outline_reads_lock();
         // **B05**：打开大纲读的是内存文档；磁盘上还是旧标题。
         let gate = with_cell_test();
         let file = projectdocs_testutil::TempPath::with_ext(
@@ -28342,6 +28848,8 @@ mod tests {
 
     #[test]
     fn outline_refreshes_after_heading_edit() {
+        // `OUTLINE_READS` 是进程级计数器：本测试真读一次，必须与启动路径的零读取断言串行。
+        let _serial = crate::outline::outline_reads_lock();
         // **B05**：编辑后标脏，下一次 refresh_outline 从内存重解析。
         let gate = with_cell_test();
         let file = projectdocs_testutil::TempPath::with_ext(
@@ -28371,6 +28879,8 @@ mod tests {
 
     #[test]
     fn a_folded_section_hides_its_body_from_the_viewport() {
+        // `OUTLINE_READS` 是进程级计数器：本测试真读一次，必须与启动路径的零读取断言串行。
+        let _serial = crate::outline::outline_reads_lock();
         let gate = with_cell_test();
         // 折叠之后：`ToLine` 落到被折的那一段里 → 视口顶停在**折叠头**，
         // 且状态栏给出解释（坐标系表第 4 条）。
@@ -28471,9 +28981,9 @@ mod tests {
 
     #[test]
     fn fold_plus_wrap_composes_one_visible_segment_table() {
-        let gate = with_cell_test();
-        // `OUTLINE_READS` 是进程级计数器：与启动路径那条断言抢跑会把它弄红。
+        // `OUTLINE_READS` 是进程级计数器：本测试真读一次，必须与启动路径的零读取断言串行。
         let _serial = crate::outline::outline_reads_lock();
+        let gate = with_cell_test();
         // **阶段五批次 3**：折叠给出「哪些缓冲行」，软换行给出「几段」。
         // `caret_page_now` 必须合成一张**可见段**表：被折的正文不出现，
         // 可见的行按 3 列展开。它怎么才会红：让 `caret_page_now` 继续优先
@@ -28612,8 +29122,9 @@ mod tests {
 
     #[test]
     fn fold_plus_wrap_hit_test_maps_screen_rows_to_visible_segments() {
-        let gate = with_cell_test();
+        // `OUTLINE_READS` 是进程级计数器：本测试真读一次，必须与启动路径的零读取断言串行。
         let _serial = crate::outline::outline_reads_lock();
+        let gate = with_cell_test();
         let file = projectdocs_testutil::TempPath::with_ext(
             "shell/app",
             "fold-wrap-hit",
@@ -28668,6 +29179,8 @@ mod tests {
 
     #[test]
     fn refollow_unfolds_a_block_that_hides_the_caret() {
+        // `OUTLINE_READS` 是进程级计数器：本测试真读一次，必须与启动路径的零读取断言串行。
+        let _serial = crate::outline::outline_reads_lock();
         let gate = with_cell_test();
         // 坐标系表第 6 条：光标落在被折叠的行上 → `refollow` **展开**。
         //
@@ -29186,6 +29699,8 @@ mod tests {
 
     #[test]
     fn folding_does_not_hide_anything_from_the_preview() {
+        // `OUTLINE_READS` 是进程级计数器：本测试真读一次，必须与启动路径的零读取断言串行。
+        let _serial = crate::outline::outline_reads_lock();
         // **4.4 关于折叠的决定（写在提交正文里）**：预览**不**跟随折叠。
         //
         // # 为什么这是对的
@@ -29281,6 +29796,8 @@ mod tests {
 
     #[test]
     fn the_three_sidebars_are_mutually_exclusive() {
+        // `OUTLINE_READS` 是进程级计数器：本测试真读一次，必须与启动路径的零读取断言串行。
+        let _serial = crate::outline::outline_reads_lock();
         let gate = with_cell_test();
         // 批次 4.1 的验收：「侧栏与文件树 / 结果列表**共用同一条垂直通道**（互斥）」。
         //
@@ -29762,6 +30279,8 @@ mod tests {
     /// 先把镜像清掉、把滚动位置推到末尾之外，再调一次；镜像必须回来。
     #[test]
     fn a_resize_rebuilds_the_visible_panel_mirrors() {
+        // `OUTLINE_READS` 是进程级计数器：本测试真读一次，必须与启动路径的零读取断言串行。
+        let _serial = crate::outline::outline_reads_lock();
         let gate = with_cell_test();
         let file = projectdocs_testutil::TempPath::with_ext(
             "shell/app",
@@ -29968,6 +30487,742 @@ mod tests {
         assert_eq!(last, 15);
         drop(gate);
     }
+
+    // ── 切片 A：Find All / Mark All / Bookmark / 历史 ─────────────────────
+
+    #[test]
+    fn slice_a_keys_are_mapped() {
+        use windows::Win32::UI::Input::KeyboardAndMouse as K;
+        let gate = with_cell_test();
+        // Find All：Ctrl+Alt+F。
+        assert_eq!(
+            key_ops(K::VK_F.0, true, false, true, false),
+            vec![ScrollOp::OpenFindAll]
+        );
+        // 书签：F2 / Shift+F2 / Ctrl+F2 / Ctrl+Shift+F2。
+        assert_eq!(key_ops(K::VK_F2.0, false, false, false, false), vec![ScrollOp::BookmarkJump(1)]);
+        assert_eq!(key_ops(K::VK_F2.0, false, true, false, false), vec![ScrollOp::BookmarkJump(-1)]);
+        assert_eq!(key_ops(K::VK_F2.0, true, false, false, false), vec![ScrollOp::BookmarkToggle]);
+        assert_eq!(key_ops(K::VK_F2.0, true, true, false, false), vec![ScrollOp::BookmarkClear]);
+        // Find All 面板开着时 F4 / Esc / Tab / Alt+M 归它。
+        with_cell(|c| {
+            if let Some(s) = c.state.as_mut() {
+                s.findall = Some(view::ResultsPanel {
+                    layout: crate::results::Layout::default(),
+                    title: Vec::new(),
+                    rows: Vec::new(),
+                    headers: Vec::new(),
+                    hits: Vec::new(),
+                    selected: None,
+                    footer: None,
+                    state: crate::results::State::Empty,
+                });
+            }
+        });
+        assert_eq!(
+            key_ops(K::VK_F4.0, false, false, false, false),
+            vec![ScrollOp::FindAll(crate::findall::Action::Next)]
+        );
+        assert_eq!(
+            key_ops(K::VK_F4.0, false, true, false, false),
+            vec![ScrollOp::FindAll(crate::findall::Action::Previous)]
+        );
+        assert_eq!(
+            key_ops(K::VK_ESCAPE.0, false, false, false, false),
+            vec![ScrollOp::FindAll(crate::findall::Action::Close)]
+        );
+        assert_eq!(
+            key_ops(K::VK_TAB.0, false, false, false, false),
+            vec![ScrollOp::FindAll(crate::findall::Action::ScopeNext)]
+        );
+        assert_eq!(
+            key_ops(K::VK_M.0, false, false, true, false),
+            vec![ScrollOp::FindAll(crate::findall::Action::ToggleMark)]
+        );
+        drop(gate);
+    }
+
+    #[test]
+    fn bookmarks_survive_edits_and_read_only_does_not_dirty() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "slice-a-bookmarks",
+            ".txt",
+            b"one\ntwo\nthree\n",
+        );
+        let mut run = run_with_one_document(&file);
+        set_content_from_active(&mut run);
+        refollow(hwnd_null(), &mut run, 0);
+        {
+            let buffer = run.documents.active_mut().unwrap();
+            let doc = buffer.opened.doc.as_mut().unwrap();
+            let start = doc.offset_of_line(1).unwrap();
+            buffer
+                .editing
+                .as_mut()
+                .unwrap()
+                .editor
+                .set_carets(crate::caret::Caret::at(start), Vec::new());
+        }
+        bookmark_toggle(hwnd_null(), &mut run);
+        assert_eq!(
+            run.documents.active().unwrap().bookmarks.offsets(),
+            &[4],
+            "第 1 行行首是 4"
+        );
+        assert!(!run.documents.active().unwrap().is_dirty(), "书签不是文档改动");
+        // 只读文档：加/删书签都不产生脏状态。
+        run.documents
+            .active_mut()
+            .unwrap()
+            .editing
+            .as_mut()
+            .unwrap()
+            .editor
+            .readonly = true;
+        bookmark_toggle(hwnd_null(), &mut run);
+        assert!(run.documents.active().unwrap().bookmarks.is_empty());
+        assert!(!run.documents.active().unwrap().is_dirty());
+        bookmark_toggle(hwnd_null(), &mut run);
+        assert!(!run.documents.active().unwrap().is_dirty());
+        // 回到可编辑，在上面插一行：书签跟着原来那一行后移。
+        run.documents
+            .active_mut()
+            .unwrap()
+            .editing
+            .as_mut()
+            .unwrap()
+            .editor
+            .readonly = false;
+        {
+            let buffer = run.documents.active_mut().unwrap();
+            buffer
+                .editing
+                .as_mut()
+                .unwrap()
+                .editor
+                .set_carets(crate::caret::Caret::at(0), Vec::new());
+        }
+        apply_edit(hwnd_null(), &mut run, EditKey::TypeChar('x'));
+        assert_eq!(
+            run.documents.active().unwrap().bookmarks.offsets(),
+            &[5],
+            "在书签上面插入一个字节，书签后移 1"
+        );
+        // F2：跳到第 1 行行首。
+        bookmark_jump(hwnd_null(), &mut run, 1);
+        assert_eq!(
+            run.documents
+                .active()
+                .unwrap()
+                .editing
+                .as_ref()
+                .unwrap()
+                .editor
+                .caret
+                .head,
+            5
+        );
+        drop(gate);
+    }
+
+    #[test]
+    fn findall_streams_a_document_and_cancels_quickly() {
+        let gate = with_cell_test();
+        let mut body = Vec::new();
+        for _ in 0..200_000 {
+            body.extend_from_slice(b"needle\n");
+        }
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "slice-a-findall",
+            ".txt",
+            &body,
+        );
+        let mut run = run_with_one_document(&file);
+        set_content_from_active(&mut run);
+        refollow(hwnd_null(), &mut run, 0);
+        let mut panel = crate::search_panel::Panel::new(false);
+        for ch in "needle".chars() {
+            panel.push(ch);
+        }
+        run.findall = Some(FindAllState::new(
+            crate::findall::Scope::Document,
+            100_000,
+            panel,
+            "needle".into(),
+        ));
+        start_findall(hwnd_null(), &mut run);
+        let mut got = 0usize;
+        for _ in 0..3000 {
+            poll_findall(hwnd_null(), &mut run);
+            got = run
+                .findall
+                .as_ref()
+                .map(|s| {
+                    s.results
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .len()
+                })
+                .unwrap_or(0);
+            if got > 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(got > 0, "Find All 必须在扫完之前就给出首结果");
+        let started = std::time::Instant::now();
+        close_findall(hwnd_null(), &mut run);
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(200),
+            "取消延迟应不高于现有搜索同一量级，实测 {:?}",
+            started.elapsed()
+        );
+        assert!(run.findall.is_none());
+        drop(gate);
+    }
+
+    #[test]
+    fn mark_all_on_a_read_only_document_does_not_dirty_it() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "slice-a-marks",
+            ".txt",
+            b"needle one\nneedle two\n",
+        );
+        let mut run = run_with_one_document(&file);
+        set_content_from_active(&mut run);
+        refollow(hwnd_null(), &mut run, 0);
+        run.documents
+            .active_mut()
+            .unwrap()
+            .editing
+            .as_mut()
+            .unwrap()
+            .editor
+            .readonly = true;
+        let path = run.documents.active().unwrap().path().to_path_buf();
+        let mut results =
+            crate::findall::Results::start(crate::findall::Scope::Document, 100, std::time::Instant::now());
+        results.push_group(
+            crate::findall::SourceMeta::new(
+                "slice-a-marks",
+                crate::findall::SourceKind::Saved,
+                Some(path),
+            )
+            .with_buffer(0),
+            &[
+                crate::findall::Hit::new(0, 0, 0, 6, "needle"),
+                crate::findall::Hit::new(1, 11, 0, 6, "needle"),
+            ],
+        );
+        let mut state = FindAllState::new(
+            crate::findall::Scope::Document,
+            100,
+            crate::search_panel::Panel::new(false),
+            "needle".into(),
+        );
+        state.results = std::sync::Arc::new(std::sync::Mutex::new(results));
+        run.findall = Some(state);
+        mark_findall_hits(hwnd_null(), &mut run);
+        let buffer = run.documents.active().unwrap();
+        assert_eq!(buffer.marks.len(), 2, "两处命中都要标上");
+        assert!(!buffer.is_dirty(), "标记是视图状态，不能改脏文档");
+        // 再按一次清除。
+        mark_findall_hits(hwnd_null(), &mut run);
+        assert!(run.documents.active().unwrap().marks.is_empty());
+        drop(gate);
+    }
+
+    #[test]
+    fn history_dropdown_applies_an_entry_without_touching_the_document() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "slice-a-history",
+            ".txt",
+            b"alpha\n",
+        );
+        let mut run = run_with_one_document(&file);
+        set_content_from_active(&mut run);
+        let mut history = crate::history::History::new();
+        history.record(crate::history::Kind::Find, "ProjectDocs");
+        run.history = Some(history);
+        open_search(hwnd_null(), &mut run, false);
+        if let Some(st) = run.search.as_mut() {
+            st.history_visible = true;
+            st.history_selected = 0;
+            st.history_kind = crate::history::Kind::Find;
+        }
+        assert!(
+            search_history_frame(hwnd_null(), &mut run).is_some(),
+            "展开时必须有下拉几何"
+        );
+        search_history_confirm(hwnd_null(), &mut run);
+        assert_eq!(
+            run.search.as_ref().unwrap().panel.find_bytes(),
+            b"ProjectDocs"
+        );
+        assert!(!run.documents.active().unwrap().is_dirty());
+        drop(gate);
+    }
+
+    #[test]
+    fn findall_title_states_the_scope_and_the_truncation() {
+        let mut results = crate::findall::Results::start(
+            crate::findall::Scope::Workspace,
+            1,
+            std::time::Instant::now(),
+        );
+        results.push_group(
+            crate::findall::SourceMeta::new("a", crate::findall::SourceKind::Saved, None),
+            &[
+                crate::findall::Hit::new(0, 0, 0, 1, "x"),
+                crate::findall::Hit::new(1, 2, 0, 1, "y"),
+            ],
+        );
+        results.finish(false);
+        let title = findall_title(&results, "TODO");
+        assert!(title.contains("当前工作区"), "{title}");
+        assert!(title.contains("已截断"), "撞上界必须写「已截断」：{title}");
+    }
+
+    #[test]
+    fn findall_confirm_lands_on_the_hit_under_wrap_and_horizontal_scroll() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "slice-a-confirm",
+            ".txt",
+            b"one\nneedle two\nthree\n",
+        );
+        let mut run = run_with_one_document(&file);
+        // 软换行 + 水平滚动同时开着：落点仍按**缓冲行 / 缓冲区偏移**算。
+        run.documents
+            .active_mut()
+            .unwrap()
+            .opened
+            .view
+            .set_wrap(Some(6));
+        set_content_from_active(&mut run);
+        refollow(hwnd_null(), &mut run, 0);
+        with_cell(|c| {
+            if let Some(s) = c.state.as_mut() {
+                s.x_offset = 5;
+            }
+        });
+        let path = run.documents.active().unwrap().path().to_path_buf();
+        let mut results = crate::findall::Results::start(
+            crate::findall::Scope::Document,
+            10,
+            std::time::Instant::now(),
+        );
+        results.push_group(
+            crate::findall::SourceMeta::new(
+                "slice-a-confirm",
+                crate::findall::SourceKind::Saved,
+                Some(path),
+            )
+            .with_buffer(0),
+            &[crate::findall::Hit::new(1, 4, 0, 6, "needle")],
+        );
+        let mut state = FindAllState::new(
+            crate::findall::Scope::Document,
+            10,
+            crate::search_panel::Panel::new(false),
+            "needle".into(),
+        );
+        state.results = std::sync::Arc::new(std::sync::Mutex::new(results));
+        run.findall = Some(state);
+        // 行 0 = 组头、行 1 = 命中。
+        findall_confirm(Some(1), hwnd_null(), &mut run);
+        let caret = run
+            .documents
+            .active()
+            .unwrap()
+            .editing
+            .as_ref()
+            .unwrap()
+            .editor
+            .caret;
+        assert_eq!((caret.anchor, caret.head), (4, 10), "命中必须落在缓冲区的 [4,10)");
+        drop(gate);
+    }
+
+    // ── lead 审查回归（B1 / 历史浮层 / 空组头 / 来源编辑）──────────────
+
+    #[test]
+    fn findall_query_keys_are_not_stolen_by_the_project_query_branch() {
+        use windows::Win32::UI::Input::KeyboardAndMouse as K;
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "slice-a-b1",
+            ".txt",
+            b"needle here\nneedle two\n",
+        );
+        let mut run = run_with_one_document(&file);
+        set_content_from_active(&mut run);
+        refollow(hwnd_null(), &mut run, 0);
+        open_findall(hwnd_null(), &mut run);
+        assert!(project_query_open(), "Find All 查询框写 project_query（这是 bug 的入口）");
+        assert!(findall_open());
+        for ch in "needle".chars() {
+            run_op(hwnd_null(), &mut run, ScrollOp::FindAllChar(ch));
+        }
+        assert_eq!(
+            run.findall.as_ref().unwrap().input.find_bytes(),
+            b"needle",
+            "字符必须进 Find All 查询框"
+        );
+        // 若被 project_query 分支截走：Tab 会变成 ProjectField、Enter 变成 StartProjectSearch。
+        assert_eq!(
+            key_ops(K::VK_TAB.0, false, false, false, false),
+            vec![ScrollOp::FindAll(crate::findall::Action::ScopeNext)]
+        );
+        assert_eq!(
+            key_ops(K::VK_RETURN.0, false, false, false, false),
+            vec![ScrollOp::FindAllConfirm(None)]
+        );
+        run_op(hwnd_null(), &mut run, ScrollOp::FindAllConfirm(None));
+        let state = run.findall.as_ref().expect("面板还在");
+        assert!(!state.query_active, "Enter 后焦点交给结果");
+        assert!(state.job.is_some(), "Enter 必须真的启动 SearchJob");
+        // 字符路由也必须归 Find All。
+        assert_eq!(
+            char_route_with_project(
+                false, false, false, false, false, false, false, false, true, false
+            ),
+            CharRoute::FindAll
+        );
+        drop(gate);
+    }
+
+    #[test]
+    fn esc_closes_the_findall_query_box() {
+        use windows::Win32::UI::Input::KeyboardAndMouse as K;
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "slice-a-b1-esc",
+            ".txt",
+            b"alpha\n",
+        );
+        let mut run = run_with_one_document(&file);
+        set_content_from_active(&mut run);
+        refollow(hwnd_null(), &mut run, 0);
+        open_findall(hwnd_null(), &mut run);
+        assert_eq!(
+            key_ops(K::VK_ESCAPE.0, false, false, false, false),
+            vec![ScrollOp::FindAll(crate::findall::Action::Close)]
+        );
+        run_op(
+            hwnd_null(),
+            &mut run,
+            ScrollOp::FindAll(crate::findall::Action::Close),
+        );
+        assert!(run.findall.is_none(), "Esc 必须关掉面板");
+        assert!(!findall_open(), "绘制镜像也必须清掉");
+        drop(gate);
+    }
+
+    #[test]
+    fn closing_search_drops_the_history_overlay() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "slice-a-history-close",
+            ".txt",
+            b"alpha\n",
+        );
+        let mut run = run_with_one_document(&file);
+        set_content_from_active(&mut run);
+        open_search(hwnd_null(), &mut run, false);
+        let mut history = crate::history::History::new();
+        history.record(crate::history::Kind::Find, "ProjectDocs");
+        run.history = Some(history);
+        if let Some(st) = run.search.as_mut() {
+            st.history_visible = true;
+            st.history_selected = 0;
+        }
+        refresh_search_history(hwnd_null(), &mut run);
+        assert!(with_cell(|c| c
+            .state
+            .as_ref()
+            .is_some_and(|s| s.history.is_some())));
+        close_search(hwnd_null(), &mut run);
+        assert!(
+            with_cell(|c| c
+                .state
+                .as_ref()
+                .is_some_and(|s| s.history.is_none())),
+            "搜索条关掉后历史浮层不能残留"
+        );
+        drop(gate);
+    }
+
+    #[test]
+    fn history_window_shows_six_of_twenty_and_keeps_the_selection_visible() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "slice-a-history-window",
+            ".txt",
+            b"alpha\n",
+        );
+        let mut run = run_with_one_document(&file);
+        set_content_from_active(&mut run);
+        open_search(hwnd_null(), &mut run, false);
+        let mut history = crate::history::History::new();
+        for i in 0..20 {
+            history.record(crate::history::Kind::Find, &format!("query-{i:02}"));
+        }
+        run.history = Some(history);
+        if let Some(st) = run.search.as_mut() {
+            st.history_visible = true;
+            st.history_kind = crate::history::Kind::Find;
+            st.history_selected = 19;
+        }
+        let frame = search_history_frame(hwnd_null(), &mut run).expect("下拉");
+        assert_eq!(frame.panel.rows.len(), 6, "一次显示 6 行");
+        assert_eq!(frame.panel.first, 14, "选中最后一条时窗口滚到 14..20");
+        assert_eq!(frame.panel.selected, Some(5));
+        assert_eq!(frame.panel.rows[5], view::to_wide("query-00"));
+        let scale = projectdocs_platform::dpi_scale(hwnd_null());
+        let prompt_bottom =
+            chrome_top() + view::scaled_prompt_height(scale);
+        assert!(
+            frame.panel.rects[0].top >= prompt_bottom + view::scaled_line_height(scale),
+            "下拉（含标题带）必须整体在搜索条下方"
+        );
+        drop(gate);
+    }
+
+    #[test]
+    fn findall_does_not_leave_a_zero_hit_group_header() {
+        let gate = with_cell_test();
+        let a = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "slice-a-zero-a",
+            ".txt",
+            b"nothing here\n",
+        );
+        let b = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "slice-a-zero-b",
+            ".txt",
+            b"needle here\n",
+        );
+        let mut run = run_with_one_document(&a);
+        assert!(open_into_window(
+            hwnd_null(),
+            &mut run,
+            &b.path().to_string_lossy(),
+            false,
+            true,
+            None,
+            false,
+        ));
+        assert!(activate_document(hwnd_null(), &mut run, 0));
+        let mut state = FindAllState::new(
+            crate::findall::Scope::OpenDocuments,
+            10,
+            crate::search_panel::Panel::new(false),
+            "needle".into(),
+        );
+        for ch in "needle".chars() {
+            state.input.push(ch);
+        }
+        state.sources = findall_sources(&mut run, crate::findall::Scope::OpenDocuments);
+        state.pattern_len = 6;
+        run.findall = Some(state);
+        spawn_next_findall_source(hwnd_null(), &mut run);
+        for _ in 0..2000 {
+            poll_findall(hwnd_null(), &mut run);
+            let done = run
+                .findall
+                .as_ref()
+                .is_some_and(|s| s.results.lock().unwrap().state() == crate::results::State::Done);
+            if done {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let state = run.findall.as_ref().unwrap();
+        let guard = state.results.lock().unwrap();
+        assert_eq!(guard.group_count(), 1, "0 命中的来源不能留下空组头");
+        assert!(guard.len() >= 1);
+        drop(guard);
+        drop(gate);
+    }
+
+    #[test]
+    fn findall_confirm_activates_the_buffer_from_the_nav() {
+        let gate = with_cell_test();
+        let a = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "slice-a-buf-a",
+            ".txt",
+            b"alpha\n",
+        );
+        let b = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "slice-a-buf-b",
+            ".txt",
+            b"one\nneedle two\n",
+        );
+        let mut run = run_with_one_document(&a);
+        assert!(open_into_window(
+            hwnd_null(),
+            &mut run,
+            &b.path().to_string_lossy(),
+            false,
+            true,
+            None,
+            false,
+        ));
+        assert_eq!(run.documents.active_index(), 1);
+        assert!(activate_document(hwnd_null(), &mut run, 0));
+        let mut results = crate::findall::Results::start(
+            crate::findall::Scope::OpenDocuments,
+            10,
+            std::time::Instant::now(),
+        );
+        results.push_group(
+            crate::findall::SourceMeta::new(
+                "slice-a-buf-b",
+                crate::findall::SourceKind::Saved,
+                Some(b.path().to_path_buf()),
+            )
+            .with_buffer(1),
+            &[crate::findall::Hit::new(1, 4, 0, 6, "needle")],
+        );
+        let mut state = FindAllState::new(
+            crate::findall::Scope::OpenDocuments,
+            10,
+            crate::search_panel::Panel::new(false),
+            "needle".into(),
+        );
+        state.results = std::sync::Arc::new(std::sync::Mutex::new(results));
+        run.findall = Some(state);
+        findall_confirm(Some(1), hwnd_null(), &mut run);
+        assert_eq!(
+            run.documents.active_index(),
+            1,
+            "必须按 buffer 下标切到第二个缓冲，而不是留在 active 的第一个"
+        );
+        let caret = run
+            .documents
+            .active()
+            .unwrap()
+            .editing
+            .as_ref()
+            .unwrap()
+            .editor
+            .caret;
+        assert_eq!((caret.anchor, caret.head), (4, 10));
+        drop(gate);
+    }
+
+    #[test]
+    fn findall_stops_at_the_cap_without_starting_more_sources() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "slice-a-cap",
+            ".txt",
+            b"needle\n",
+        );
+        let mut run = run_with_one_document(&file);
+        set_content_from_active(&mut run);
+        let path = run.documents.active().unwrap().path().to_path_buf();
+        let (first, second) = {
+            let doc = run.documents.active_mut().unwrap().opened.doc.as_mut().unwrap();
+            (
+                projectdocs_core::SearchSource::capture(doc),
+                projectdocs_core::SearchSource::capture(doc),
+            )
+        };
+        let meta = crate::findall::SourceMeta::new(
+            "slice-a-cap",
+            crate::findall::SourceKind::Saved,
+            Some(path),
+        )
+        .with_buffer(0);
+        let mut results = crate::findall::Results::start(
+            crate::findall::Scope::Document,
+            1,
+            std::time::Instant::now(),
+        );
+        results.push_group(meta.clone(), &[crate::findall::Hit::new(0, 0, 0, 6, "needle")]);
+        let mut state = FindAllState::new(
+            crate::findall::Scope::Document,
+            1,
+            crate::search_panel::Panel::new(false),
+            "needle".into(),
+        );
+        for ch in "needle".chars() {
+            state.input.push(ch);
+        }
+        state.results = std::sync::Arc::new(std::sync::Mutex::new(results));
+        state.sources = vec![
+            FindAllSource {
+                meta: meta.clone(),
+                source: Some(first),
+                len: 7,
+                group_started: true,
+            },
+            FindAllSource {
+                meta,
+                source: Some(second),
+                len: 7,
+                group_started: false,
+            },
+        ];
+        run.findall = Some(state);
+        spawn_next_findall_source(hwnd_null(), &mut run);
+        let state = run.findall.as_ref().unwrap();
+        assert!(state.job.is_none(), "撞上界后不能再起任务");
+        assert_eq!(state.source_index, state.sources.len());
+        assert!(
+            state.sources[0].source.is_some(),
+            "被上界拦下的来源连快照都不该消费"
+        );
+        assert!(state.results.lock().unwrap().is_truncated());
+        drop(gate);
+    }
+
+    #[test]
+    fn findall_footer_reports_a_document_edited_during_the_scan() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "slice-a-warning",
+            ".txt",
+            b"alpha\n",
+        );
+        let mut run = run_with_one_document(&file);
+        set_content_from_active(&mut run);
+        let mut state = FindAllState::new(
+            crate::findall::Scope::Document,
+            10,
+            crate::search_panel::Panel::new(false),
+            "alpha".into(),
+        );
+        state.warning = Some("源文档在扫描期间被编辑，部分结果未换算");
+        run.findall = Some(state);
+        let (panel, _, _) = findall_panel_of(hwnd_null(), &mut run, 80, 10);
+        let footer = panel.footer.expect("页脚");
+        let footer = String::from_utf16_lossy(&footer);
+        assert!(
+            footer.contains("扫描期间被编辑"),
+            "页脚必须说明会少结果：{footer}"
+        );
+        drop(gate);
+    }
 }
 
 
@@ -30098,6 +31353,7 @@ fn note_search(run: &mut WindowRun, open: bool) {
             .map(|st| SearchBar {
                 panel: st.panel.clone(),
                 display: view::to_wide(&st.panel.title()),
+                history_visible: st.history_visible,
             })
     } else {
         None
@@ -30105,6 +31361,10 @@ fn note_search(run: &mut WindowRun, open: bool) {
     with_cell(|c| {
         if let Some(s) = c.state.as_mut() {
             s.search_bar = bar;
+            if s.search_bar.is_none() {
+                // 搜索条关掉后历史浮层不能留在屏幕上。
+                s.history = None;
+            }
             s.pending = DirtyRegion::body_and_status();
         }
     });
@@ -30160,6 +31420,10 @@ fn search_backspace(hwnd: HWND, run: &mut WindowRun) {
 /// 立刻返回。用户打字时第 3 层永远在「追」最新那个模式，而第 1 层（可见区）
 /// 是同步的，所以屏幕上永远有即时反馈。
 fn after_panel_edit(hwnd: HWND, run: &mut WindowRun) {
+    // **切片 A4**：任何输入/选项变化都收起历史下拉（它对应的是旧查询）。
+    if let Some(st) = run.search.as_mut() {
+        st.history_visible = false;
+    }
     if let Some(bar) = with_cell(|c| {
         c.state
             .as_mut()
@@ -30167,12 +31431,14 @@ fn after_panel_edit(hwnd: HWND, run: &mut WindowRun) {
             .map(|b| {
                 if let Some(st) = run.search.as_ref() {
                     b.panel = st.panel.clone();
+                    b.history_visible = st.history_visible;
                 }
                 b.refresh();
             })
     }) {
         let _ = bar;
     }
+    refresh_search_history(hwnd, run);
     restart_search(hwnd, run);
     invalidate(hwnd, DirtyRegion::body_and_status());
 }
@@ -30318,6 +31584,1268 @@ fn cancel_search(hwnd: HWND, run: &mut WindowRun) -> bool {
 }
 
 /// 搜索条的键盘动作。
+// ── 切片 A：Find All / Mark All / Bookmark / 搜索历史 ─────────────────────
+//
+// 这一节的函数只做**接线**：状态机与结果模型在 `crate::findall` / `bookmark` /
+// `marks` / `history`（全部纯逻辑、有单测）。这里是它们唯一见到 `WindowRun`
+// 与 `HWND` 的地方。
+
+/// **A4**：第一次打开搜索条时读一次历史文件（≤64 KiB，坏文件按空历史）。
+fn ensure_history(run: &mut WindowRun) {
+    if run.history.is_none() {
+        run.history = Some(crate::history::History::load());
+    }
+}
+
+/// **A4**：一条历史记录（只在「真的接受了一次搜索」时调）。
+fn record_search_history(run: &mut WindowRun, kind: crate::history::Kind, text: &str) {
+    ensure_history(run);
+    let Some(history) = run.history.as_mut() else {
+        return;
+    };
+    if history.entries(kind).first().map(String::as_str) == Some(text) {
+        return;
+    }
+    if history.record(kind, text) {
+        // 一次原子写；历史不是文档，写失败**不打断**用户（`save` 静默）。
+        history.save();
+    }
+}
+
+/// **A4**：搜索条当前字段对应的历史类别。
+fn history_kind_of(panel: &crate::search_panel::Panel) -> crate::history::Kind {
+    if panel.field() == crate::search_panel::Field::Replace {
+        crate::history::Kind::Replace
+    } else {
+        crate::history::Kind::Find
+    }
+}
+
+/// **A4**：历史下拉这一帧的几何与文字（`None` = 不画）。
+fn search_history_frame(hwnd: HWND, run: &mut WindowRun) -> Option<view::HistoryFrame> {
+    let st = run.search.as_ref()?;
+    if !st.history_visible {
+        return None;
+    }
+    let history = run.history.as_ref()?;
+    let entries = history.entries(st.history_kind);
+    if entries.is_empty() {
+        return None;
+    }
+    let (w, _) = client_size(hwnd);
+    let scale = projectdocs_platform::dpi_scale(hwnd);
+    let row_h = view::scaled_line_height(scale).max(1);
+    // 标题带 + 条目都在搜索条下方；`draw_history_panel` 的标题占一条行高，
+    // 所以这里先把标题那条让出来，否则它会盖住搜索条本身。
+    let top = chrome_top() + view::scaled_prompt_height(scale) + row_h;
+    let left = view::scaled_text_left_pad(scale).max(4);
+    let width = (w - left * 2).clamp(180, 520);
+    // 20 条历史用一个 6 行的滚动窗口：选中项始终在窗口里。
+    const VISIBLE: usize = 6;
+    let count = entries.len();
+    let window = count.min(VISIBLE);
+    let selected_abs = st.history_selected.min(count.saturating_sub(1));
+    let first = selected_abs
+        .saturating_sub(window.saturating_sub(1))
+        .min(count.saturating_sub(window));
+    let mut rects = Vec::with_capacity(window);
+    let mut rows = Vec::with_capacity(window);
+    for i in 0..window {
+        rects.push(crate::results::Rect {
+            left,
+            top: top + i as i32 * row_h,
+            right: left + width,
+            bottom: top + (i as i32 + 1) * row_h,
+        });
+        rows.push(view::to_wide(&entries[first + i]));
+    }
+    Some(view::HistoryFrame {
+        panel: view::HistoryPanel {
+            rects,
+            rows,
+            first,
+            selected: Some(selected_abs - first),
+        },
+        title: view::to_wide(match st.history_kind {
+            crate::history::Kind::Find => "查找历史（↑↓ 选择，Enter 采纳，Esc 收起）",
+            crate::history::Kind::Replace => "替换历史（↑↓ 选择，Enter 采纳，Esc 收起）",
+        }),
+    })
+}
+
+/// **A4**：重画历史下拉（只在搜索条开着时）。
+fn refresh_search_history(hwnd: HWND, run: &mut WindowRun) {
+    let frame = search_history_frame(hwnd, run);
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.history = frame;
+            s.pending = DirtyRegion::body_only();
+        }
+    });
+    invalidate(hwnd, DirtyRegion::body_only());
+}
+
+/// **A4**：`Alt+↓` 展开、`↑`/`↓` 移动、`Enter` 采纳、`Esc` 收起。
+fn search_history_key(hwnd: HWND, run: &mut WindowRun, delta: i32) {
+    ensure_history(run);
+    let Some(st) = run.search.as_mut() else {
+        return;
+    };
+    let count = run
+        .history
+        .as_ref()
+        .map(|h| h.entries(st.history_kind).len())
+        .unwrap_or(0);
+    if count == 0 {
+        set_save_status(Some("还没有搜索历史".into()));
+        invalidate(hwnd, DirtyRegion::status_only());
+        return;
+    }
+    if delta == 0 {
+        st.history_visible = false;
+    } else if !st.history_visible {
+        st.history_visible = true;
+        st.history_kind = history_kind_of(&st.panel);
+        st.history_selected = 0;
+    } else {
+        let n = count as i32;
+        st.history_selected = ((st.history_selected as i32 + delta).rem_euclid(n)) as usize;
+    }
+    let visible = st.history_visible;
+    let kind = st.history_kind;
+    with_cell(|c| {
+        if let Some(bar) = c
+            .state
+            .as_mut()
+            .and_then(|s| s.search_bar.as_mut())
+        {
+            bar.history_visible = visible;
+        }
+    });
+    let _ = kind;
+    refresh_search_history(hwnd, run);
+}
+
+/// **A4**：把选中的历史条目填进当前字段。
+fn search_history_confirm(hwnd: HWND, run: &mut WindowRun) {
+    let kind = run.search.as_ref().map(|st| st.history_kind);
+    let selected = run.search.as_ref().map(|st| st.history_selected).unwrap_or(0);
+    let Some(kind) = kind else {
+        return;
+    };
+    let text = run
+        .history
+        .as_ref()
+        .and_then(|h| h.entries(kind).get(selected).cloned());
+    if let Some(st) = run.search.as_mut() {
+        st.history_visible = false;
+        if let Some(text) = text.as_deref() {
+            st.panel.set_text(text);
+        }
+    }
+    with_cell(|c| {
+        if let Some(bar) = c.state.as_mut().and_then(|s| s.search_bar.as_mut()) {
+            bar.history_visible = false;
+        }
+    });
+    after_panel_edit(hwnd, run);
+    refresh_search_history(hwnd, run);
+}
+
+/// **A1**：`Ctrl+Alt+F` —— 打开 Find All。
+///
+/// # 查询从哪儿来
+///
+/// 搜索条开着时**带走它的模式与选项**，然后关掉搜索条（两者占不同的通道，
+/// 但输入只能有一个目的地）。没有搜索条时用当前单行选区预填；都没有就空着等输入。
+fn open_findall(hwnd: HWND, run: &mut WindowRun) {
+    // 已经开着：再次按 `Ctrl+Alt+F` 只是回到查询框，不丢掉已有结果。
+    if run.findall.is_some() {
+        if run.search.take().is_some() {
+            note_search(run, false);
+        }
+        let state = run.findall.as_mut().expect("上面刚判断过");
+        state.query_active = true;
+        refresh_findall(hwnd, run);
+        invalidate(hwnd, DirtyRegion::body_and_status());
+        return;
+    }
+    hide_other_sidebars(run, hwnd, Sidebar::FindAll);
+    let (mut panel, query) = if let Some(mut st) = run.search.take() {
+        st.history_visible = false;
+        let query = String::from_utf8_lossy(st.panel.find_bytes()).trim().to_string();
+        note_search(run, false);
+        (st.panel, query)
+    } else {
+        let seed = selected_text_one_line(run).unwrap_or_default();
+        let mut panel = crate::search_panel::Panel::new(false);
+        panel.set_defaults(crate::search_panel::defaults());
+        for ch in seed.chars() {
+            panel.push(ch);
+        }
+        (panel, seed)
+    };
+    // 有新查询时从第一处开始找；范围从「当前文档」起步（用户最常问的是本文）。
+    if panel.is_replace_mode() {
+        let mut find_only = crate::search_panel::Panel::new(false);
+        find_only.set_defaults(panel.options());
+        for ch in String::from_utf8_lossy(panel.find_bytes()).chars() {
+            find_only.push(ch);
+        }
+        panel = find_only;
+    }
+    let limit = crate::search_panel::max_hits().min(crate::findall::HARD_MAX_HITS);
+    let mut state = FindAllState::new(crate::findall::Scope::Document, limit, panel, query.clone());
+    if query.is_empty() {
+        state.results.lock().unwrap().idle();
+    } else {
+        state.query_active = false;
+        run.findall = Some(state);
+        start_findall(hwnd, run);
+        return;
+    }
+    run.findall = Some(state);
+    refresh_findall(hwnd, run);
+    invalidate(hwnd, DirtyRegion::whole());
+}
+
+/// 一个缓冲的 Find All 来源描述（组头 + 标不标记来源）。
+fn findall_meta(
+    buffer: &crate::documents::Buffer,
+    full_path: bool,
+    index: usize,
+) -> crate::findall::SourceMeta {
+    if buffer.is_untitled() {
+        return crate::findall::SourceMeta::new(
+            "无标题",
+            crate::findall::SourceKind::Untitled,
+            None,
+        )
+        .with_buffer(index);
+    }
+    let kind = if buffer.is_dirty() {
+        crate::findall::SourceKind::Dirty
+    } else if buffer.external != crate::reload::ExternalState::Clean {
+        crate::findall::SourceKind::External
+    } else {
+        crate::findall::SourceKind::Saved
+    };
+    let label = if full_path {
+        buffer.path().to_string_lossy().into_owned()
+    } else {
+        buffer.file_name().to_string()
+    };
+    crate::findall::SourceMeta::new(label, kind, Some(buffer.path().to_path_buf()))
+        .with_buffer(index)
+}
+
+/// 按范围拍下来源快照（当前文档 / 所有打开文档 / 工作区 = 空表）。
+fn findall_sources(run: &mut WindowRun, scope: crate::findall::Scope) -> Vec<FindAllSource> {
+    let active = run.documents.active_index();
+    let mut out = Vec::new();
+    for (index, buffer) in run.documents.buffers_mut().iter_mut().enumerate() {
+        if scope == crate::findall::Scope::Document && index != active {
+            continue;
+        }
+        // **lead 收窄**：「所有打开文档」只包含**活动**的无标题缓冲。多个无标题
+        // 没有稳定的跨快照标识，静默串行会把命中落到错文档；这里直接不参与，
+        // README / USER-MANUAL 如实写明。
+        if scope == crate::findall::Scope::OpenDocuments
+            && buffer.is_untitled()
+            && index != active
+        {
+            continue;
+        }
+        let full_path = scope == crate::findall::Scope::OpenDocuments;
+        let meta = findall_meta(buffer, full_path, index);
+        let crate::documents::Buffer { opened, .. } = buffer;
+        let Some(doc) = opened.doc.as_mut() else {
+            continue;
+        };
+        let len = doc.len();
+        let source = projectdocs_core::SearchSource::capture(doc);
+        out.push(FindAllSource {
+            meta,
+            source: Some(source),
+            len,
+            group_started: false,
+        });
+    }
+    out
+}
+
+/// **A1**：开始一轮 Find All（查询取了输入框当前内容）。
+fn start_findall(hwnd: HWND, run: &mut WindowRun) {
+    let Some(mut state) = run.findall.take() else {
+        return;
+    };
+    state.shut();
+    let query = String::from_utf8_lossy(state.input.find_bytes())
+        .trim()
+        .to_string();
+    state.query = query.clone();
+    state.streamed = 0;
+    state.cursor = crate::findall::LineCursor::default();
+    state.source_index = 0;
+    state.scroll = 0;
+    state.selected = None;
+    state.warning = None;
+    let limit = crate::search_panel::max_hits().min(crate::findall::HARD_MAX_HITS);
+    state.results = std::sync::Arc::new(std::sync::Mutex::new(crate::findall::Results::start(
+        state.scope,
+        limit,
+        std::time::Instant::now(),
+    )));
+    if query.is_empty() {
+        state.results.lock().unwrap().idle();
+        state.query_active = true;
+        run.findall = Some(state);
+        refresh_findall(hwnd, run);
+        invalidate(hwnd, DirtyRegion::body_only());
+        return;
+    }
+    let pattern = match state.input.pattern() {
+        Ok(pattern) => pattern,
+        Err(error) => {
+            set_save_status(Some(error.message()));
+            state.results.lock().unwrap().idle();
+            state.query_active = true;
+            run.findall = Some(state);
+            refresh_findall(hwnd, run);
+            invalidate(hwnd, DirtyRegion::body_and_status());
+            return;
+        }
+    };
+    state.pattern_len = pattern.len();
+    state.query_active = false;
+    // **A2**：「每次搜索前清空」是固定策略（不是设置项）：临时高亮的坐标属于
+    // 上一次查询，留着会让用户把旧命中当成新结果。
+    clear_active_marks(run);
+    refresh_highlight(hwnd, run);
+    if state.scope == crate::findall::Scope::Workspace {
+        let root = quick_root_for(run);
+        let results = state.results.clone();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let c = cancel.clone();
+        let d = done.clone();
+        let hwnd_val = hwnd.0 as usize;
+        let spawned = std::thread::Builder::new()
+            .name("pdc-findall-workspace".into())
+            .spawn(move || {
+                let mut notify = || {
+                    // SAFETY: 与 `ResultsJob` 同一条：只排一条消息，不碰窗口对象。
+                    unsafe {
+                        let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                            Some(HWND(hwnd_val as *mut core::ffi::c_void)),
+                            WM_PDC_QUICK_READY,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                };
+                let _ = crate::findall::scan_workspace(
+                    &results,
+                    &root,
+                    &crate::quickopen::RealScanner,
+                    &crate::chain::RealTextSource,
+                    &pattern,
+                    &c,
+                    &crate::traverse::Progress::new(),
+                    &mut notify,
+                );
+                d.store(true, std::sync::atomic::Ordering::Release);
+            })
+            .is_ok();
+        state.job = spawned.then_some(FindAllJob::Workspace { cancel, done });
+        if !spawned {
+            state.results.lock().unwrap().cancel();
+        }
+        state.sources.clear();
+        run.findall = Some(state);
+        refresh_findall(hwnd, run);
+        invalidate(hwnd, DirtyRegion::whole());
+        return;
+    }
+    state.sources = findall_sources(run, state.scope);
+    run.findall = Some(state);
+    spawn_next_findall_source(hwnd, run);
+    refresh_findall(hwnd, run);
+    invalidate(hwnd, DirtyRegion::whole());
+}
+
+/// 起下一个来源的 `SearchJob`（当前文档 / 所有打开文档）。
+fn spawn_next_findall_source(hwnd: HWND, run: &mut WindowRun) {
+    let Some(state) = run.findall.as_mut() else {
+        return;
+    };
+    if state.job.is_some() {
+        return;
+    }
+    if state.source_index >= state.sources.len() {
+        let mut guard = state.results.lock().unwrap_or_else(|e| e.into_inner());
+        guard.finish(false);
+        drop(guard);
+        refresh_findall(hwnd, run);
+        invalidate(hwnd, DirtyRegion::body_only());
+        return;
+    }
+    let index = state.source_index;
+    if state.sources[index].source.is_none() {
+        state.source_index += 1;
+        spawn_next_findall_source(hwnd, run);
+        return;
+    }
+    let pattern = match state.input.pattern() {
+        Ok(pattern) => pattern,
+        Err(_) => return,
+    };
+    // **A1（lead 修复）**：撞上界后不再起新来源；剩余来源一个字节都不读。
+    let remaining = state
+        .results
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remaining();
+    if remaining == 0 {
+        let mut guard = state.results.lock().unwrap_or_else(|e| e.into_inner());
+        guard.mark_truncated();
+        guard.finish(false);
+        drop(guard);
+        state.source_index = state.sources.len();
+        refresh_findall(hwnd, run);
+        invalidate(hwnd, DirtyRegion::body_only());
+        return;
+    }
+    // **A1（lead 修复）**：不在起任务前建组头 —— 0 命中的标签不该出现
+    // `path (0 处)`。第一批命中到达时由 `poll_findall` 调 `begin_group`。
+    let Some(source) = state.sources[index].source.take() else {
+        state.source_index += 1;
+        spawn_next_findall_source(hwnd, run);
+        return;
+    };
+    state.streamed = 0;
+    state.cursor = crate::findall::LineCursor::default();
+    state.source_index += 1;
+    state.job = Some(FindAllJob::Single(
+        projectdocs_core::SearchJob::spawn_with_max_hits(source, pattern, remaining),
+    ));
+}
+
+/// **A1**：每轮消息间隙收一次 Find All 的进度（拉模型，与 `poll_results` 同形）。
+pub fn poll_findall(hwnd: HWND, run: &mut WindowRun) -> bool {
+    let Some(state) = run.findall.as_ref() else {
+        return false;
+    };
+    let Some(job) = state.job.as_ref() else {
+        return false;
+    };
+    let done = job.is_done();
+    let mut partial = false;
+    let mut force_repaint = false;
+    let mut abort = false;
+    if let FindAllJob::Single(job) = job {
+        let stored = job.stored_hits();
+        if stored > state.streamed {
+            let new_hits = job.hits_since(state.streamed);
+            let source_index = state.source_index.saturating_sub(1);
+            let (path, buffer_id, source_len, pattern_len, mut cursor, started) = {
+                let source = state.sources.get(source_index);
+                (
+                    source.and_then(|source| source.meta.path.clone()),
+                    source.and_then(|source| source.meta.buffer),
+                    source.map(|source| source.len),
+                    state.pattern_len,
+                    state.cursor,
+                    source.is_some_and(|source| source.group_started),
+                )
+            };
+            // **A1**：有稳定缓冲下标就按它找；工作区磁盘文件才按路径。
+            let converted = {
+                let buffers = run.documents.buffers_mut();
+                let buffer = match buffer_id {
+                    Some(index) => {
+                        let same = buffers.get(index).is_some_and(|b| match &path {
+                            Some(path) => b.path() == path,
+                            None => b.is_untitled(),
+                        });
+                        if same {
+                            buffers.get_mut(index)
+                        } else {
+                            // 快照之后关/挪过标签：按路径重找，绝不落到错缓冲。
+                            path.as_ref().and_then(|path| {
+                                buffers.iter_mut().find(|b| b.path() == path)
+                            })
+                        }
+                    }
+                    None => path.as_ref().and_then(|path| {
+                        buffers.iter_mut().find(|b| b.path() == path)
+                    }),
+                };
+                match buffer {
+                    Some(buffer) => {
+                        let crate::documents::Buffer { opened, .. } = buffer;
+                        let crate::app::OpenResult { doc, index, .. } = opened;
+                        match doc {
+                            Some(doc) if source_len.is_none_or(|len| doc.len() == len) => {
+                                let index = match index {
+                                    crate::app::IndexState::Ready(index) => Some(index),
+                                    _ => None,
+                                };
+                                Some(crate::findall::hits_from_document_stream(
+                                    doc,
+                                    index,
+                                    &new_hits,
+                                    pattern_len,
+                                    &mut cursor,
+                                ))
+                            }
+                            _ => None,
+                        }
+                    }
+                    None => None,
+                }
+            };
+            let (hits, used, warning) = match converted {
+                Some(Ok((hits, used))) => (hits, used, None),
+                Some(Err(())) => {
+                    abort = true;
+                    (Vec::new(), 0, Some("读取源文档失败，部分结果未换算"))
+                }
+                None => (
+                    Vec::new(),
+                    0,
+                    Some("源文档在扫描期间被编辑或关闭，部分结果未换算"),
+                ),
+            };
+            let Some(state) = run.findall.as_mut() else {
+                return false;
+            };
+            state.cursor = cursor;
+            if let Some(warning) = warning {
+                state.warning = Some(warning);
+                state
+                    .results
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .mark_truncated();
+                // 编辑/关闭是「这一批不可用」，跳过它继续后面的来源。
+                // 读失败则整个任务停下（见 `abort`），不把 streamed 当成已收下。
+                if !abort {
+                    state.streamed = stored;
+                }
+                partial = false;
+                force_repaint = true;
+            } else {
+                if !hits.is_empty() {
+                    let mut guard = state
+                        .results
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if !started {
+                        // **A1**：第一批命中到达时才建组头。
+                        guard.push_group(state.sources[source_index].meta.clone(), &hits);
+                        state.sources[source_index].group_started = true;
+                    } else {
+                        guard.push_batch(&hits);
+                    }
+                }
+                state.streamed = state.streamed.saturating_add(used);
+                if state.streamed < stored {
+                    partial = true;
+                }
+            }
+        }
+    }
+    if abort {
+        if let Some(state) = run.findall.as_mut() {
+            if let Some(job) = state.job.take() {
+                job.cancel();
+            }
+            state
+                .results
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .cancel();
+        }
+        partial = false;
+        force_repaint = true;
+    }
+    if done && !partial && !abort {
+        let cancelled = run
+            .findall
+            .as_ref()
+            .and_then(|s| s.job.as_ref())
+            .is_some_and(|job| match job {
+                FindAllJob::Single(job) => job.is_cancelled(),
+                FindAllJob::Workspace { cancel, .. } => {
+                    cancel.load(std::sync::atomic::Ordering::Relaxed)
+                }
+            });
+        if let Some(state) = run.findall.as_mut() {
+            state.job = None;
+        }
+        if cancelled {
+            if let Some(state) = run.findall.as_ref() {
+                state
+                    .results
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .cancel();
+            }
+        } else {
+            spawn_next_findall_source(hwnd, run);
+        }
+    }
+    let (total, list_state) = run
+        .findall
+        .as_ref()
+        .map(|state| {
+            let guard = state.results.lock().unwrap_or_else(|e| e.into_inner());
+            (guard.row_count(), guard.state())
+        })
+        .unwrap_or((0, crate::results::State::Idle));
+    let changed = with_cell(|c| {
+        c.state
+            .as_ref()
+            .and_then(|s| s.findall.as_ref().map(|panel| (panel.state, s.findall_count)))
+            .map(|(state, count)| count != total || state != list_state)
+            .unwrap_or(true)
+    });
+    if changed || partial || force_repaint {
+        refresh_findall(hwnd, run);
+        invalidate(hwnd, DirtyRegion::body_only());
+    }
+    true
+}
+
+/// **A1**：Find All 的顶栏文字。
+fn findall_title(results: &crate::findall::Results, query: &str) -> String {
+    use crate::results::State;
+    let mut s = format!("查找全部：{query} · 范围：{}", results.scope().label());
+    match results.state() {
+        State::Searching => s.push_str("（正在搜索…）"),
+        State::Streaming => s.push_str(&format!("（{} 处，搜索中）", results.len())),
+        State::Done | State::Empty => s.push_str(&format!("（{} 处）", results.len())),
+        State::Cancelled => s.push_str(&format!("（{} 处 · 已取消）", results.len())),
+        State::CancelledEmpty => s.push_str("（已取消，无命中）"),
+        State::Idle => s.push_str("（输入查询后按 Enter）"),
+    }
+    if results.is_truncated() {
+        s.push_str(" · 已截断");
+    }
+    s
+}
+
+/// **A1**：把结果集摊成这一帧要画的那一屏（虚拟化在 `findall::Results::rows`）。
+fn findall_panel_of(
+    hwnd: HWND,
+    run: &mut WindowRun,
+    cols: usize,
+    capacity: usize,
+) -> (view::ResultsPanel, crate::results::Layout, usize) {
+    let (_, h) = client_size(hwnd);
+    let scale = projectdocs_platform::dpi_scale(hwnd);
+    let width = crate::results::panel_width(client_size(hwnd).0, scale);
+    let status_h = view::scaled_status_bar_height(scale);
+    let header_h = view::scaled_line_height(scale);
+    let row_h = view::scaled_line_height(scale).max(1);
+    let Some(state) = run.findall.as_mut() else {
+        return (view::ResultsPanel {
+            layout: crate::results::Layout::default(),
+            title: Vec::new(),
+            rows: Vec::new(),
+            headers: Vec::new(),
+            hits: Vec::new(),
+            selected: None,
+            footer: None,
+            state: crate::results::State::Idle,
+        }, crate::results::Layout::default(), 0);
+    };
+    let mut texts = Vec::new();
+    let mut headers = Vec::new();
+    let mut hits = Vec::new();
+    let title;
+    let selected;
+    let footer;
+    let list_state;
+    let count;
+    {
+        let guard = state.results.lock().unwrap_or_else(|e| e.into_inner());
+        count = guard.row_count();
+        state.scroll = state.scroll.min(count.saturating_sub(capacity));
+        if let Some(sel) = state.selected {
+            state.selected = Some(sel.min(count.saturating_sub(1)));
+        }
+        let rows = guard.rows(state.scroll, capacity, cols);
+        for row in &rows {
+            texts.push(view::to_wide(row.text()));
+            headers.push(row.kind() == crate::findall::RowKind::Header);
+            hits.push(row.hit_cols());
+        }
+        selected = state
+            .selected
+            .and_then(|s| s.checked_sub(state.scroll))
+            .filter(|i| *i < rows.len());
+        list_state = guard.state();
+        title = findall_title(&guard, &state.query);
+        footer = if let Some(warning) = state.warning {
+            Some(view::to_wide(warning))
+        } else if guard.is_truncated() {
+            Some(view::to_wide(&format!(
+                "已截断：只保留前 {} 处（共 {} 处）",
+                guard.len(),
+                guard.total()
+            )))
+        } else if matches!(list_state, crate::results::State::Cancelled) {
+            Some(view::to_wide("已取消 —— 结果可能不全"))
+        } else if matches!(list_state, crate::results::State::Streaming) {
+            Some(view::to_wide("…仍在搜索"))
+        } else {
+            None
+        };
+    }
+    let layout = crate::results::layout_in(
+        h,
+        status_h,
+        header_h,
+        width,
+        count,
+        state.scroll,
+        row_h,
+        if footer.is_some() { header_h } else { 0 },
+        chrome_body_top(hwnd),
+    );
+    let panel = view::ResultsPanel {
+        layout: layout.clone(),
+        title: view::to_wide(&title),
+        rows: texts,
+        headers,
+        hits,
+        selected,
+        footer,
+        state: list_state,
+    };
+    let prompt = state.query_active.then(|| {
+        view::to_wide(&format!(
+            "查找全部：{} · 范围：{}（Tab 切换） · Enter 搜索 · Alt+M 标记 · Esc 关闭",
+            String::from_utf8_lossy(state.input.find_bytes()),
+            state.scope.label()
+        ))
+    });
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.project_query = prompt;
+        }
+    });
+    (panel, layout, count)
+}
+
+/// **A1**：刷新 Find All 面板的绘制镜像（几何用 `results::layout_in`，同一条侧栏）。
+fn refresh_findall(hwnd: HWND, run: &mut WindowRun) {
+    if run.findall.is_none() {
+        return;
+    }
+    let (w, _) = client_size(hwnd);
+    let scale = projectdocs_platform::dpi_scale(hwnd);
+    let width = crate::results::panel_width(w, scale);
+    let pad = view::scaled_text_left_pad(scale).max(4);
+    let cols = (((width - 2 * pad).max(0)) / 8) as usize;
+    let capacity = findall_capacity(hwnd).max(1);
+    let (panel, layout, count) = findall_panel_of(hwnd, run, cols.max(8), capacity);
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.findall = Some(panel);
+            s.findall_last_layout = layout;
+            s.findall_count = count;
+            s.pending = DirtyRegion::body_only();
+        }
+    });
+}
+
+/// **A1**：Find All 这一帧能放几行。
+fn findall_capacity(hwnd: HWND) -> usize {
+    let (_, h) = client_size(hwnd);
+    let scale = projectdocs_platform::dpi_scale(hwnd);
+    let status_h = view::scaled_status_bar_height(scale);
+    let header_h = view::scaled_line_height(scale);
+    let row_h = view::scaled_line_height(scale).max(1);
+    panel_rows(h, status_h, chrome_top(), header_h, header_h, row_h).max(1)
+}
+
+/// **A1**：关闭 Find All（取消扫描、清临时标记、整窗重绘）。
+fn close_findall(hwnd: HWND, run: &mut WindowRun) {
+    let Some(mut state) = run.findall.take() else {
+        return;
+    };
+    state.shut();
+    drop(state);
+    clear_active_marks(run);
+    refresh_highlight(hwnd, run);
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.findall = None;
+            s.findall_last_layout = crate::results::Layout::default();
+            s.findall_count = 0;
+            s.project_query = None;
+            s.pending = DirtyRegion::whole();
+        }
+    });
+    invalidate(hwnd, DirtyRegion::whole());
+}
+
+/// **A1**：驱动面板（`Esc` / `Enter` / `F4` / `Tab` / `Alt+M`）。
+fn findall_action(hwnd: HWND, run: &mut WindowRun, action: crate::findall::Action) {
+    use crate::findall::Action;
+    match action {
+        Action::Close => close_findall(hwnd, run),
+        Action::ScopeNext | Action::ScopePrev => {
+            let Some(state) = run.findall.as_mut() else {
+                return;
+            };
+            state.scope = if action == Action::ScopeNext {
+                state.scope.next()
+            } else {
+                state.scope.prev()
+            };
+            state.query_active = false;
+            start_findall(hwnd, run);
+        }
+        Action::ToggleMark => mark_findall_hits(hwnd, run),
+        Action::Next => findall_jump(hwnd, run, 1),
+        Action::Previous => findall_jump(hwnd, run, -1),
+        Action::Swallow => {}
+    }
+}
+
+/// **A1**：从当前选中处向后/前找一条**可跳转**的行（跳过组头），并确认。
+fn findall_jump(hwnd: HWND, run: &mut WindowRun, delta: i32) {
+    let Some(state) = run.findall.as_ref() else {
+        return;
+    };
+    let count = state.results.lock().unwrap_or_else(|e| e.into_inner()).row_count();
+    if count == 0 {
+        return;
+    }
+    let start = state.selected.unwrap_or(if delta > 0 { 0 } else { count - 1 });
+    let mut row = start as i64;
+    for _ in 0..count {
+        row += delta as i64;
+        if row < 0 {
+            row = count as i64 - 1;
+        }
+        if row >= count as i64 {
+            row = 0;
+        }
+        let nav = state
+            .results
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .navigation(row as usize);
+        if nav.is_some() {
+            findall_confirm(Some(row as usize), hwnd, run);
+            return;
+        }
+    }
+}
+
+/// **A1/A3**：行号 → 行首，优先用已就绪的行索引（`LineIndex` 是 O(log n)）。
+fn line_start_indexed(buffer: &mut crate::documents::Buffer, line: u64) -> Option<u64> {
+    let crate::documents::Buffer { opened, .. } = buffer;
+    let crate::app::OpenResult { doc, index, .. } = opened;
+    let doc = doc.as_mut()?;
+    match index {
+        crate::app::IndexState::Ready(index) => index.offset_of_line(line, doc),
+        _ => doc.offset_of_line(line),
+    }
+}
+
+/// **A1/A3**：偏移 → 行号，优先用已就绪且精确的行索引。
+fn line_of_offset_indexed(buffer: &mut crate::documents::Buffer, offset: u64) -> Option<u64> {
+    let crate::documents::Buffer { opened, .. } = buffer;
+    let crate::app::OpenResult { doc, index, .. } = opened;
+    let doc = doc.as_mut()?;
+    match index {
+        crate::app::IndexState::Ready(index) => {
+            let lookup = index.line_of_offset(offset, doc);
+            lookup.exact.then_some(lookup.line)
+        }
+        _ => doc.line_of_offset(offset),
+    }
+}
+
+/// **A1**：打开一条 Find All 结果（`Enter` / 双击 / `F4`）。
+fn findall_confirm(row: Option<usize>, hwnd: HWND, run: &mut WindowRun) {
+    let Some(state) = run.findall.as_mut() else {
+        return;
+    };
+    let row = row.or(state.selected);
+    let Some(row) = row else {
+        return;
+    };
+    let nav = state
+        .results
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .navigation(row);
+    let Some(nav) = nav else {
+        return;
+    };
+    state.selected = Some(row);
+    state.query_active = false;
+    // ① 先切到命中的**那个缓冲**（有稳定下标就不要猜 active）。
+    let mut activated = false;
+    if let Some(index) = nav.buffer {
+        let same = run.documents.buffers().get(index).is_some_and(|b| match &nav.path {
+            Some(path) => b.path() == path,
+            None => b.is_untitled(),
+        });
+        if same {
+            activated = index == run.documents.active_index()
+                || activate_document(hwnd, run, index);
+        } else if let Some(path) = nav.path.as_ref() {
+            let path = path.to_string_lossy().into_owned();
+            let readonly = !run.edit_allowed;
+            activated = open_into_window(hwnd, run, &path, readonly, true, None, true);
+        }
+    } else if let Some(path) = nav.path.as_ref() {
+        let path = path.to_string_lossy().into_owned();
+        if let Some(index) = run.documents.buffers().iter().position(|b| b.path() == path.as_str()) {
+            activated = index == run.documents.active_index()
+                || activate_document(hwnd, run, index);
+        } else {
+            let readonly = !run.edit_allowed;
+            activated = open_into_window(hwnd, run, &path, readonly, true, None, true);
+        }
+    }
+    if !activated {
+        set_save_status(Some("找不到命中的来源（标签已关闭或文件打不开）".into()));
+        refresh_findall(hwnd, run);
+        invalidate(hwnd, DirtyRegion::body_and_status());
+        return;
+    }
+    // ② 只有真的切到同一来源，才动滚动与光标。
+    let Some(buffer) = run.documents.active_mut() else {
+        return;
+    };
+    let Some(line_start) = line_start_indexed(buffer, nav.line) else {
+        set_save_status(Some("行索引不可用：不能定位命中".into()));
+        invalidate(hwnd, DirtyRegion::status_only());
+        return;
+    };
+    let Some(doc) = buffer.opened.doc.as_mut() else {
+        return;
+    };
+    let want = doc
+        .len()
+        .saturating_sub(line_start)
+        .min(u64::from(crate::caret::ROW_READ)) as u32;
+    let Ok(bytes) = doc.read_range(line_start, want) else {
+        set_save_status(Some("读取命中行失败".into()));
+        invalidate(hwnd, DirtyRegion::status_only());
+        return;
+    };
+    let line_len = bytes
+        .iter()
+        .position(|b| *b == b'\n')
+        .unwrap_or(bytes.len()) as u64;
+    // **A1（lead 修复）**：用**刚查出来**的行首，而不是快照里的旧偏移。
+    let (anchor, head) = nav.selection_at(line_start, line_len);
+    if let Some(editing) = buffer.editing.as_mut() {
+        editing.editor.caret.anchor = anchor;
+        editing.editor.caret.head = head;
+        editing.editor.caret.goal = None;
+    }
+    apply_scroll(hwnd, run, crate::scroll::ScrollRequest::ToLine(nav.line));
+    refollow(hwnd, run, 0);
+    refresh_findall(hwnd, run);
+    invalidate(hwnd, DirtyRegion::body_only());
+}
+
+/// **A1**：列表上移/下移一格（跳过组头由 `findall_jump` 负责；这里只移动选中）。
+fn findall_select(hwnd: HWND, run: &mut WindowRun, delta: i32) {
+    let Some(state) = run.findall.as_mut() else {
+        return;
+    };
+    let count = state
+        .results
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .row_count();
+    if count == 0 {
+        return;
+    }
+    let next = match state.selected {
+        None if delta > 0 => 0,
+        None => count - 1,
+        Some(i) if delta > 0 => (i + 1).min(count - 1),
+        Some(i) => i.saturating_sub(1),
+    };
+    state.selected = Some(next);
+    state.query_active = false;
+    let capacity = findall_capacity(hwnd).max(1);
+    if next < state.scroll {
+        state.scroll = next;
+    } else if next >= state.scroll + capacity {
+        state.scroll = next + 1 - capacity;
+    }
+    refresh_findall(hwnd, run);
+    invalidate(hwnd, DirtyRegion::body_only());
+}
+
+/// **A1**：列表滚动（`PageUp` / `PageDown`）。
+fn findall_scroll(hwnd: HWND, run: &mut WindowRun, lines: i32) {
+    let Some(state) = run.findall.as_mut() else {
+        return;
+    };
+    let capacity = findall_capacity(hwnd).max(1);
+    let count = state
+        .results
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .row_count();
+    let step = (capacity * 3 / 4).max(1) * lines.unsigned_abs() as usize;
+    state.scroll = if lines > 0 {
+        (state.scroll + step).min(count.saturating_sub(capacity))
+    } else {
+        state.scroll.saturating_sub(step)
+    };
+    refresh_findall(hwnd, run);
+    invalidate(hwnd, DirtyRegion::body_only());
+}
+
+/// **A2**：把 Find All 结果里**当前文档**的命中做临时高亮（再按一次清除）。
+fn mark_findall_hits(hwnd: HWND, run: &mut WindowRun) {
+    let Some(state) = run.findall.as_ref() else {
+        return;
+    };
+    let path = run
+        .documents
+        .active()
+        .filter(|b| !b.is_untitled())
+        .map(|b| b.path().to_path_buf());
+    let buffer_id = run.documents.active_index();
+    let ranges = {
+        let guard = state
+            .results
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut ranges = guard.ranges_for_source(path.as_deref(), Some(buffer_id));
+        if ranges.is_empty() && path.is_some() {
+            // 工作区范围的组没有缓冲下标；按路径再找一次。
+            ranges = guard.ranges_for(path.as_deref());
+        }
+        ranges
+    };
+    let Some(buffer) = run.documents.active_mut() else {
+        return;
+    };
+    if !buffer.marks.is_empty() {
+        buffer.marks.clear();
+        set_save_status(Some("已清除标记".into()));
+    } else if ranges.is_empty() {
+        set_save_status(Some("没有可标记的命中".into()));
+    } else {
+        let truncated = buffer.marks.set(&ranges);
+        let truncated = truncated || buffer.marks.is_truncated();
+        let count = buffer.marks.len();
+        set_save_status(Some(if truncated {
+            format!("已标记前 {count} 段（命中断了上限）")
+        } else {
+            format!("已标记 {count} 段命中（临时高亮）")
+        }));
+    }
+    refresh_highlight(hwnd, run);
+    invalidate(hwnd, DirtyRegion::body_and_status());
+}
+
+/// **A2**：清空当前文档的临时标记（换查询 / 关面板 / 编辑时调）。
+fn clear_active_marks(run: &mut WindowRun) {
+    if let Some(buffer) = run.documents.active_mut() {
+        buffer.marks.clear();
+    }
+}
+
+// ── 切片 A3：书签 ──────────────────────────────────────────────────────
+
+/// **A3**：切换当前行书签（`Ctrl+F2`）。
+fn bookmark_toggle(hwnd: HWND, run: &mut WindowRun) {
+    let Some(buffer) = run.documents.active_mut() else {
+        return;
+    };
+    let Some(editing) = buffer.editing.as_mut() else {
+        set_save_status(Some("当前文档没有可编辑/可标记的正文".into()));
+        invalidate(hwnd, DirtyRegion::status_only());
+        return;
+    };
+    let caret = editing.editor.caret.head;
+    let Some(line) = line_of_offset_indexed(buffer, caret) else {
+        set_save_status(Some("行索引不可用：不能定位当前行".into()));
+        invalidate(hwnd, DirtyRegion::status_only());
+        return;
+    };
+    let Some(start) = line_start_indexed(buffer, line) else {
+        set_save_status(Some("行索引不可用：不能定位当前行".into()));
+        invalidate(hwnd, DirtyRegion::status_only());
+        return;
+    };
+    match buffer.bookmarks.toggle(start) {
+        Some(true) => set_save_status(Some(format!("已加书签：第 {} 行", line + 1))),
+        Some(false) => set_save_status(Some(format!("已移除书签：第 {} 行", line + 1))),
+        None => set_save_status(Some(format!(
+            "书签已满（每个文档最多 {} 条）",
+            crate::bookmark::MAX_BOOKMARKS
+        ))),
+    }
+    refresh_highlight(hwnd, run);
+    invalidate(hwnd, DirtyRegion::body_and_status());
+}
+
+/// **A3**：跳到下一处 / 上一处书签（`F2` / `Shift+F2`）。
+fn bookmark_jump(hwnd: HWND, run: &mut WindowRun, delta: i32) {
+    let Some(buffer) = run.documents.active_mut() else {
+        return;
+    };
+    let caret = buffer
+        .editing
+        .as_ref()
+        .map(|editing| editing.editor.caret.head)
+        .unwrap_or(0);
+    let target = if delta > 0 {
+        buffer.bookmarks.next_after(caret)
+    } else {
+        buffer.bookmarks.prev_before(caret)
+    };
+    let Some(offset) = target else {
+        set_save_status(Some(if delta > 0 {
+            "没有下一处书签".into()
+        } else {
+            "没有上一处书签".into()
+        }));
+        invalidate(hwnd, DirtyRegion::status_only());
+        return;
+    };
+    let Some(line) = line_of_offset_indexed(buffer, offset) else {
+        set_save_status(Some("行索引不可用：不能跳到书签".into()));
+        invalidate(hwnd, DirtyRegion::status_only());
+        return;
+    };
+    let Some(line_start) = line_start_indexed(buffer, line) else {
+        set_save_status(Some("行索引不可用：不能跳到书签".into()));
+        invalidate(hwnd, DirtyRegion::status_only());
+        return;
+    };
+    if let Some(editing) = buffer.editing.as_mut() {
+        editing.editor.caret.anchor = line_start;
+        editing.editor.caret.head = line_start;
+        editing.editor.caret.goal = None;
+    }
+    apply_scroll(hwnd, run, crate::scroll::ScrollRequest::ToLine(line));
+    refollow(hwnd, run, 0);
+    set_save_status(Some(format!("书签：第 {} 行", line + 1)));
+    invalidate(hwnd, DirtyRegion::body_and_status());
+}
+
+/// **A3**：清除当前文档全部书签（`Ctrl+Shift+F2`）。
+fn bookmark_clear(hwnd: HWND, run: &mut WindowRun) {
+    let Some(buffer) = run.documents.active_mut() else {
+        return;
+    };
+    if buffer.bookmarks.is_empty() {
+        set_save_status(Some("当前文档没有书签".into()));
+    } else {
+        let count = buffer.bookmarks.len();
+        buffer.bookmarks.clear();
+        set_save_status(Some(format!("已清除 {count} 条书签")));
+    }
+    refresh_highlight(hwnd, run);
+    invalidate(hwnd, DirtyRegion::body_and_status());
+}
+
+// ── 切片 A1/A4：点击 ─────────────────────────────────────────────────
+
+/// **A4**：点击历史下拉的一条（返回 `true` = 已消费）。
+fn history_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32) -> bool {
+    let hit = with_cell(|c| {
+        c.state.as_ref().and_then(|s| {
+            s.history.as_ref().and_then(|frame| {
+                frame
+                    .panel
+                    .rects
+                    .iter()
+                    .position(|rect| rect.contains(x, y))
+                    .map(|index| frame.panel.first + index)
+            })
+        })
+    });
+    let Some(index) = hit else {
+        return false;
+    };
+    if let Some(st) = run.search.as_mut() {
+        st.history_selected = index;
+    }
+    search_history_confirm(hwnd, run);
+    true
+}
+
+/// **A1**：点击 Find All 的一行（组头吞掉、命中行确认）。
+fn findall_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32) -> bool {
+    if run.findall.is_none() {
+        return false;
+    }
+    let layout = with_cell(|c| {
+        c.state
+            .as_ref()
+            .map(|s| s.findall_last_layout.clone())
+            .unwrap_or_default()
+    });
+    if let Some(row) = layout.row_at(x, y) {
+        let nav = run
+            .findall
+            .as_ref()
+            .map(|state| {
+                state
+                    .results
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .navigation(row)
+            })
+            .unwrap_or(None);
+        if nav.is_some() {
+            findall_confirm(Some(row), hwnd, run);
+        } else if let Some(state) = run.findall.as_mut() {
+            state.selected = Some(row);
+            refresh_findall(hwnd, run);
+            invalidate(hwnd, DirtyRegion::body_only());
+        }
+        return true;
+    }
+    layout.panel.is_some_and(|panel| panel.contains(x, y))
+}
+
+/// **A1**：Find All 查询框收一个字符。
+fn findall_char(hwnd: HWND, run: &mut WindowRun, ch: char) {
+    let changed = match run.findall.as_mut() {
+        Some(state) if state.query_active && !ch.is_control() => state.input.push(ch),
+        _ => false,
+    };
+    if changed {
+        refresh_findall(hwnd, run);
+        invalidate(hwnd, DirtyRegion::body_only());
+    }
+}
+
+/// **A1**：Find All 查询框退格。
+fn findall_backspace(hwnd: HWND, run: &mut WindowRun) {
+    let changed = match run.findall.as_mut() {
+        Some(state) if state.query_active => state.input.backspace(),
+        _ => false,
+    };
+    if changed {
+        refresh_findall(hwnd, run);
+        invalidate(hwnd, DirtyRegion::body_only());
+    }
+}
+
 fn search_action(hwnd: HWND, run: &mut WindowRun, action: crate::search_panel::Action) {
     use crate::search_panel::Action;
     match action {
@@ -30327,10 +32855,37 @@ fn search_action(hwnd: HWND, run: &mut WindowRun, action: crate::search_panel::A
                 close_search(hwnd, run);
             }
         }
-        Action::Next => goto_hit(hwnd, run, true),
+        Action::Next => {
+            // **切片 A4**：只有「用户真的接受了这次查询」（按 Enter/F3）才记历史。
+            let find = run
+                .search
+                .as_ref()
+                .map(|st| String::from_utf8_lossy(st.panel.find_bytes()).into_owned())
+                .unwrap_or_default();
+            if !find.trim().is_empty() {
+                record_search_history(run, crate::history::Kind::Find, &find);
+            }
+            goto_hit(hwnd, run, true)
+        }
         Action::Previous => goto_hit(hwnd, run, false),
-        Action::ReplaceOne => replace_current(hwnd, run),
-        Action::ReplaceAll => replace_all(hwnd, run),
+        Action::ReplaceOne => {
+            let replace = run
+                .search
+                .as_ref()
+                .map(|st| String::from_utf8_lossy(st.panel.replace_bytes()).into_owned())
+                .unwrap_or_default();
+            record_search_history(run, crate::history::Kind::Replace, &replace);
+            replace_current(hwnd, run)
+        }
+        Action::ReplaceAll => {
+            let replace = run
+                .search
+                .as_ref()
+                .map(|st| String::from_utf8_lossy(st.panel.replace_bytes()).into_owned())
+                .unwrap_or_default();
+            record_search_history(run, crate::history::Kind::Replace, &replace);
+            replace_all(hwnd, run)
+        }
         // **阶段四 2.2**：全量替换预览（`Alt+P`）。
         Action::PreviewDiff => open_replace_preview(hwnd, run),
         Action::ToggleCase | Action::ToggleWord | Action::ToggleRegex => {

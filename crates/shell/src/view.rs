@@ -575,6 +575,17 @@ pub struct Frame<'a> {
     /// （那是 `caret` 的事），它只负责把列区间变成矩形 —— 与它画字的坐标系完全一致
     /// （同一套 `char_w` / `row_h`），所以选区不可能与文字错位。
     pub selection_rows: &'a [(u32, u32, u32)],
+    /// **切片 A2**：Mark All 的命中区间在可见区里的落点 `(相对行号, 起列, 止列)`。
+    ///
+    /// 与 `selection_rows` 同一套坐标（`caret::selection_rows_in` 的产物），但画成
+    /// **行底 2 px 下划线**而不是整行底色：这样与「当前命中」的选区底色可以同时
+    /// 看见（选区整块、标记是下划线）。空切片 = 没有标记。
+    pub mark_rows: &'a [(u32, u32, u32)],
+    /// **切片 A3**：本帧有书签的可见行（`rows` 的下标，已跳过软换行续段）。
+    ///
+    /// 行号槽右缘画一条短竖条。与 `selection_rows` 同一条纪律：`app` 算好、`view`
+    /// 只填矩形。
+    pub bookmark_rows: &'a [u32],
     /// **P4b**：光标矩形的像素位置（相对正文区左上角）：`(x, y, 宽, 高)`。
     ///
     /// `None` = 不画光标（没有打开文件 / 光标不在视口里）。它由
@@ -703,6 +714,9 @@ pub struct Frame<'a> {
     /// 那张表管的是 `y = 0` 那一条水平通道的**独占**。结果列表不在那条通道上，
     /// 所以它既不该进那张表，也不该让标签栏让位 —— 与侧边栏同一条判断。
     pub results: Option<&'a ResultsPanel>,
+    /// **切片 A1**：Find All 结果列表（`None` = 不画）。与 `results` 同一条垂直
+    /// 通道、互斥；用同一个绘制函数（多一个 `headers` 组头底色）。
+    pub findall: Option<&'a ResultsPanel>,
     /// **批次 4.1（PLAN §6 / 4.1）**：这一帧的 Markdown 大纲侧栏（`None` = 不画）。
     ///
     /// # 它与 `tree` / `results` 的关系：**同一个垂直通道，三选一**
@@ -751,6 +765,9 @@ pub struct Frame<'a> {
     ///
     /// `None` 时本文件里没有任何一个设置页分支会被走到 —— 与 P1 之前完全相同。
     pub settings: Option<&'a SettingsPanel>,
+    /// **切片 A4**：查找 / 替换历史的下拉（`None` = 不画）。画在搜索条正下方、
+    /// 正文之上（它是浮层，不是顶部通道的一部分）。
+    pub history: Option<&'a HistoryFrame>,
     /// **阶段六批次 1（FR-8.1 / 8.11）**：这一帧的窗口 chrome。
     ///
     /// `None` = `--chrome=classic`，即**今天那条路径**（系统标题栏、标签栏在正文区顶部）。
@@ -1749,6 +1766,12 @@ pub struct ResultsPanel {
     pub title: Vec<u16>,
     /// 每一行的显示文字（UTF-16，已按列截断 —— 见 `results::Row::text`）。
     pub rows: Vec<Vec<u16>>,
+    /// **切片 A1**：每一行是不是**组头**（与 `rows` 等长）。
+    ///
+    /// Find All 的组头（`src/main.rs (3 处)`）要一眼与命中行分开：绘制层给组头
+    /// 铺一条 `current_line_bg` 底，命中行不铺。项目搜索不分组，所以这个向量全是
+    /// `false`（`refresh_results` 填 `rows.len()` 个 `false`）。
+    pub headers: Vec<bool>,
     /// 每一行里命中的**列区间**（`None` = 不是命中行 / 已被截断）。
     ///
     /// 与 `rows` 等长。绘制层用它把命中那一段画成另一种颜色 —— 这是「命中位置要能
@@ -1762,6 +1785,31 @@ pub struct ResultsPanel {
     pub footer: Option<Vec<u16>>,
     /// 这一帧的状态（决定页脚/占位之外的那一层灰与「正在搜索」标记）。
     pub state: crate::results::State,
+}
+
+/// **切片 A4**：查找 / 替换历史的下拉列表（画在搜索条正下方）。
+///
+/// 与 [`ResultsPanel`] 同一个形状：几何（`rects`）由 `app::refresh_search_ui` 按
+/// 搜索条高度算好，`view` 只填矩形 + 画字。`rows.len() == rects.len()`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryPanel {
+    /// 每一条的矩形（客户区坐标）。
+    pub rects: Vec<crate::results::Rect>,
+    /// 每一条的显示文字。
+    pub rows: Vec<Vec<u16>>,
+    /// 第一条可见项在完整历史里的下标（滚动窗口；点击换算用）。
+    pub first: usize,
+    /// 选中第几条（相对可见窗口；`None` = 还没用方向键）。
+    pub selected: Option<usize>,
+}
+
+/// **切片 A4**：历史下拉这一帧要画的东西（`None` = 不画）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryFrame {
+    /// 面板几何与内容。
+    pub panel: HistoryPanel,
+    /// 标题（`查找历史` / `替换历史`）。
+    pub title: Vec<u16>,
 }
 
 /// **批次 4.1（PLAN §6 / 4.1）**：Markdown 大纲侧栏这一帧要画的东西。
@@ -3493,6 +3541,11 @@ pub fn draw_frame(
             draw_results_panel(hdc, ui, &res, results, scale);
             stats.results_rows_drawn = results.rows.len();
         }
+        // **切片 A1**：Find All 与结果列表互斥，用同一个绘制函数（组头多一层底色）。
+        if let Some(findall) = frame.findall {
+            draw_results_panel(hdc, ui, &res, findall, scale);
+            stats.results_rows_drawn = findall.rows.len();
+        }
         // ── 批次 4.1：Markdown 大纲侧栏（同一条垂直通道，三选一）──────────────
         //
         // 与文件树 / 结果列表互斥（`app::hide_other_sidebars` 保证），所以同一帧
@@ -3693,6 +3746,28 @@ pub fn draw_frame(
                     );
                 }
 
+                // ── 切片 A2：Mark All 的下划线（在字之前、选区之后）──────────
+                for &(row, x0, x1) in frame.mark_rows {
+                    if row as usize >= draw_n - cover || x1 <= x0 {
+                        continue;
+                    }
+                    let y = text_top + row as i32 * geo.row_h + geo.row_h - scale_px(2, scale).max(1);
+                    let mark_l =
+                        text_x - frame.x_offset as i32 * geo.char_w + x0 as i32 * geo.char_w;
+                    let mark_r =
+                        text_x - frame.x_offset as i32 * geo.char_w + x1 as i32 * geo.char_w;
+                    let _ = fill(
+                        hdc,
+                        &res.selection,
+                        RECT {
+                            left: mark_l,
+                            top: y,
+                            right: mark_r.max(mark_l + 1).min(w),
+                            bottom: (text_top + row as i32 * geo.row_h + geo.row_h).min(body_h),
+                        },
+                    );
+                }
+
                 // ── 正文：逐行 ExtTextOutW（GDI 评估 §3.2 的结论）──────────
                 //
                 // **P8**：一行的颜色区间由 `frame.colours` 给出。有颜色的行按区间
@@ -3820,6 +3895,28 @@ pub fn draw_frame(
                         );
                     }
                     SelectObject(hdc, old_gutter);
+                }
+
+                // ── 切片 A3：书签标记（行号槽右缘一条短竖条）──────────────
+                if geo.gutter_w > 0 {
+                    let bar_w = scale_px(3, scale).max(2);
+                    for &row in frame.bookmark_rows {
+                        if row as usize >= draw_n - cover {
+                            continue;
+                        }
+                        let y = text_top + row as i32 * geo.row_h;
+                        let _ = fill(
+                            hdc,
+                            &res.selection,
+                            RECT {
+                                left: (gutter_x - scale_px(GUTTER_PADDING, scale) - bar_w)
+                                    .max(left),
+                                top: y + scale_px(2, scale),
+                                right: gutter_x - scale_px(GUTTER_PADDING, scale),
+                                bottom: (y + geo.row_h - scale_px(2, scale)).min(body_h),
+                            },
+                        );
+                    }
                 }
 
                 // ── 静态光标：2 px 竖条，位于 (caret_row, caret_col) ───────
@@ -4268,6 +4365,11 @@ pub fn draw_frame(
                 }
             }
             SelectObject(hdc, old);
+        }
+
+        // ── 切片 A4：历史下拉（在正文之上、弹出菜单之下）───────────────
+        if let Some(history) = frame.history {
+            draw_history_panel(hdc, ui, &res, history, scale);
         }
 
         // ── 阶段六批次 3：弹出菜单是**最后一件事** ────────────────────
@@ -5447,6 +5549,10 @@ fn draw_results_panel(
             if text.is_empty() {
                 continue;
             }
+            // **切片 A1**：Find All 的组头铺一条底（与命中行分开）。
+            if panel.headers.get(i).copied().unwrap_or(false) {
+                let _ = fill(hdc, &res.current_bg, rect(*r));
+            }
             // 选中项用正文前景色（与浮层同一条口径：`selection_bg` 的对比度
             // 在有些主题里不足以单独表达「这一条是选中的」）。
             let colour = if panel.selected == Some(i) {
@@ -5550,6 +5656,105 @@ fn draw_results_panel(
                 SelectObject(hdc, old);
             }
         }
+    }
+}
+
+/// **切片 A4**：画查找 / 替换历史的下拉。
+///
+/// 几何全部来自 `app::refresh_search_ui`（`HistoryPanel::rects`），本函数只填充
+/// 与画字 —— 与所有自绘浮层同一条纪律：点到的矩形就是画出的矩形。
+fn draw_history_panel(
+    hdc: HDC,
+    ui: &crate::theme::UiColours,
+    res: &Resources,
+    frame: &HistoryFrame,
+    scale: f32,
+) {
+    let Some(first) = frame.panel.rects.first().copied() else {
+        return;
+    };
+    if frame.panel.rects.len() != frame.panel.rows.len() {
+        return;
+    }
+    let title_h = (first.bottom - first.top).max(1);
+    // 底色 + 边框（与快速打开浮层同一套颜色）。
+    let outer = RECT {
+        left: first.left,
+        top: first.top - title_h,
+        right: frame.panel.rects.last().map(|r| r.right).unwrap_or(first.right),
+        bottom: frame.panel.rects.last().map(|r| r.bottom).unwrap_or(first.bottom),
+    };
+    let _ = fill(hdc, &res.quick_bg, outer);
+    let _ = fill(
+        hdc,
+        &res.quick_edge,
+        RECT {
+            left: outer.left,
+            top: outer.bottom - scale_px(1, scale).max(1),
+            right: outer.right,
+            bottom: outer.bottom,
+        },
+    );
+    // SAFETY: 与其它浮层同一个 `unsafe` 形状；字体选入后选回。
+    unsafe {
+        let old_title = SelectObject(hdc, res.tab_font.0);
+        let _ = SetTextColor(hdc, COLORREF(ui.gutter_fg));
+        let mut title = frame.title.clone();
+        let mut rc = RECT {
+            left: outer.left + scale_px(6, scale),
+            top: outer.top,
+            right: outer.right,
+            bottom: outer.top + title_h,
+        };
+        let _ = DrawTextW(
+            hdc,
+            &mut title[..],
+            &mut rc,
+            DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS,
+        );
+        if let Some(sel) = frame.panel.selected {
+            if let Some(r) = frame.panel.rects.get(sel) {
+                let _ = fill(
+                    hdc,
+                    &res.quick_sel,
+                    RECT {
+                        left: r.left,
+                        top: r.top,
+                        right: r.right,
+                        bottom: r.bottom,
+                    },
+                );
+            }
+        }
+        let old_body = SelectObject(hdc, res.body_font.0);
+        for (i, r) in frame.panel.rects.iter().enumerate() {
+            let Some(text) = frame.panel.rows.get(i) else {
+                continue;
+            };
+            let _ = SetTextColor(
+                hdc,
+                COLORREF(if frame.panel.selected == Some(i) {
+                    ui.fg
+                } else {
+                    ui.tab_fg
+                }),
+            );
+            let mut buf = text.clone();
+            let mut rc = RECT {
+                left: r.left + scale_px(6, scale),
+                top: r.top,
+                right: (r.right - scale_px(6, scale)).max(r.left),
+                bottom: r.bottom,
+            };
+            let _ = DrawTextW(
+                hdc,
+                &mut buf[..],
+                &mut rc,
+                DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS,
+            );
+        }
+        SelectObject(hdc, old_body);
+        SelectObject(hdc, old_title);
     }
 }
 

@@ -144,6 +144,8 @@ pub(super) fn blank<'a>(theme: &'a Theme, status: &'a [u16], rows: &'a [Rendered
         // **P6（重做）**：缺省不画对话框（既有那批像素断言测的仍是「没有对话框」的路径）。
         dialog: None,
         selection_rows: &[],
+        mark_rows: &[],
+        bookmark_rows: &[],
         caret_rect: None,
         extra_caret_rects: &[],
         bracket_rects: &[],
@@ -155,11 +157,11 @@ pub(super) fn blank<'a>(theme: &'a Theme, status: &'a [u16], rows: &'a [Rendered
         left_edge: 0,
         quick: None,
         results: None,
+        findall: None,
         outline: None,
         preview: None,
-        // **P1**：缺省不画设置页（与 `chrome: None` 同一条纪律：既有那批像素断言
-        // 测的仍是「没有新页面」的那条路径）。
         settings: None,
+        history: None,
         // **阶段六批次 1**：缺省不画 chrome（= `--chrome=classic`），
         // 于是既有那 10 组像素断言测的仍是「今天那条路径」。
         chrome: None,
@@ -578,6 +580,7 @@ fn results_panel_pixels_show_background_selection_and_result_ink() {
     let panel = super::ResultsPanel {
         layout: layout.clone(),
         title: to_wide("项目搜索：fn（5 处）"),
+        headers: vec![false; 5],
         rows: vec![
             to_wide("src/a.rs:1: fn main"),
             to_wide("src/b.rs:2: fn helper"),
@@ -653,6 +656,7 @@ fn the_search_hit_redraw_stays_inside_its_result_row() {
     let panel = super::ResultsPanel {
         layout: layout.clone(),
         title: to_wide("项目搜索：TODO（3 处）"),
+        headers: vec![false; 3],
         rows: vec![
             to_wide("src/a.rs:1: fn main"),
             to_wide("src/b.rs:2: fn helper"),
@@ -2258,4 +2262,177 @@ fn project_query_prompt_paints_its_background_and_text() {
     assert!(stats.status_units > 0);
     assert_eq!(canvas.at(4, 4), rgb(theme.ui.prompt_bg));
     assert!(ink(&canvas, (4, 4, 300, 20), rgb(theme.ui.prompt_bg)) > 5);
+}
+
+// ── 切片 A：Find All 组头 / Mark All 下划线 / 书签槽 / 历史下拉 ─────────────
+
+/// 一块矩形里等于 `colour` 的像素数。
+fn count_colour(canvas: &Canvas, rect: (i32, i32, i32, i32), colour: u32) -> usize {
+    let (left, top, right, bottom) = rect;
+    let mut n = 0;
+    for y in top..bottom {
+        for x in left..right {
+            if canvas.at(x, y) == colour {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+#[test]
+fn findall_group_header_gets_a_background_band_and_hit_rows_do_not() {
+    let theme = Theme::ALL[0];
+    let status = to_wide("ok");
+    let rows = vec![];
+    let layout = crate::results::layout(400, 34, 24, 300, 2, 0, 20, 0);
+    let panel = super::ResultsPanel {
+        layout: layout.clone(),
+        title: to_wide("查找全部：fn · 范围：当前文档（2 处）"),
+        headers: vec![true, false],
+        rows: vec![to_wide("src/a.rs  (1 处)"), to_wide("  行 2: fn b()")],
+        hits: vec![None, Some((7, 9))],
+        selected: None,
+        footer: None,
+        state: crate::results::State::Done,
+    };
+    let mut frame = blank(&theme, &status, &rows);
+    frame.results = None;
+    frame.findall = Some(&panel);
+    frame.left_edge = 300;
+    let (canvas, _) = render(&frame, 640, 400);
+    let header = panel.layout.rows[0];
+    let hit = panel.layout.rows[1];
+    let header_band = count_colour(
+        &canvas,
+        (header.left, header.top, header.right, header.bottom),
+        rgb(theme.ui.current_line_bg),
+    );
+    let hit_band = count_colour(
+        &canvas,
+        (hit.left, hit.top, hit.right, hit.bottom),
+        rgb(theme.ui.current_line_bg),
+    );
+    assert!(
+        header_band > hit_band,
+        "组头要铺 current_line_bg、命中行不铺：{header_band} vs {hit_band}"
+    );
+}
+
+#[test]
+fn mark_all_and_bookmarks_paint_selection_coloured_marks() {
+    let theme = Theme::ALL[0];
+    let status = to_wide("ok");
+    let rows = vec![row("abcdef")];
+    let marks = [(0u32, 2u32, 5u32)];
+    let bookmarks = [0u32];
+    let mut frame = blank(&theme, &status, &rows);
+    frame.mark_rows = &marks;
+    frame.bookmark_rows = &bookmarks;
+    let (canvas, stats) = render(&frame, 640, 400);
+    let colour = rgb(theme.ui.selection_bg);
+    let body = (0, stats.text_top, 640, stats.text_top + 40);
+    let gutter = (0, stats.text_top, stats.gutter_width.max(1), stats.text_top + 40);
+    assert!(
+        count_colour(&canvas, body, colour) >= 3,
+        "Mark All 的下划线至少要有 3 个像素"
+    );
+    assert!(
+        count_colour(&canvas, gutter, colour) > 0,
+        "书签槽要有一条 selection_bg 的短竖条"
+    );
+}
+
+#[test]
+fn search_history_dropdown_paints_background_rows_and_ink() {
+    let theme = Theme::ALL[0];
+    let status = to_wide("ok");
+    let rows = vec![];
+    let rects = vec![
+        crate::results::Rect {
+            left: 10,
+            top: 40,
+            right: 300,
+            bottom: 60,
+        },
+        crate::results::Rect {
+            left: 10,
+            top: 60,
+            right: 300,
+            bottom: 80,
+        },
+    ];
+    let panel = super::HistoryPanel {
+        rects: rects.clone(),
+        rows: vec![to_wide("ProjectDocs"), to_wide("TODO")],
+        first: 0,
+        selected: Some(1),
+    };
+    let history = super::HistoryFrame {
+        panel,
+        title: to_wide("查找历史"),
+    };
+    let mut frame = blank(&theme, &status, &rows);
+    frame.history = Some(&history);
+    let (canvas, _) = render(&frame, 640, 400);
+    let first = rects[0];
+    assert!(
+        count_colour(
+            &canvas,
+            (first.left, first.top, first.right, first.bottom),
+            rgb(theme.ui.tab_active_bg)
+        ) > 0,
+        "下拉要有 quick_bg 的底色"
+    );
+    assert!(
+        ink(
+            &canvas,
+            (first.left, first.top, first.right, first.bottom),
+            rgb(theme.ui.tab_active_bg)
+        ) > 5,
+        "第一行要有字（选中行的 quick_sel 或文字墨迹）"
+    );
+}
+
+#[test]
+fn history_dropdown_title_starts_below_the_search_prompt() {
+    let theme = Theme::ALL[0];
+    let status = to_wide("ok");
+    let rows = vec![];
+    let prompt = to_wide("查找：ProjectDocs");
+    let row_h = super::scaled_line_height(1.0).max(1);
+    let prompt_h = super::scaled_prompt_height(1.0);
+    let top = prompt_h + row_h;
+    let rects = vec![crate::results::Rect {
+        left: 10,
+        top,
+        right: 300,
+        bottom: top + row_h,
+    }];
+    let history = super::HistoryFrame {
+        panel: super::HistoryPanel {
+            rects,
+            rows: vec![to_wide("ProjectDocs")],
+            first: 0,
+            selected: None,
+        },
+        title: to_wide("查找历史"),
+    };
+    let mut frame = blank(&theme, &status, &rows);
+    frame.prompt = Some(&prompt);
+    frame.history = Some(&history);
+    let (canvas, _) = render(&frame, 640, 400);
+    assert_eq!(
+        canvas.at(4, 4),
+        rgb(theme.ui.prompt_bg),
+        "历史下拉的标题带不能盖住搜索条"
+    );
+    assert!(
+        count_colour(
+            &canvas,
+            (10, top, 300, top + row_h),
+            rgb(theme.ui.tab_active_bg)
+        ) > 0,
+        "条目仍在搜索条下方正常绘制"
+    );
 }

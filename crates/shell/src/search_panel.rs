@@ -398,6 +398,25 @@ impl Panel {
         true
     }
 
+    /// **切片 A4**：把当前字段整体替换成 `text`（历史下拉采纳一条）。
+    ///
+    /// 与 `push` 同一条上界（[`MAX_PATTERN_BYTES`]）与同一次 `revalidate`；空的
+    /// `text` 表示「清空这个字段」。返回 `true` 表示内容变了。
+    pub fn set_text(&mut self, text: &str) -> bool {
+        if text.len() > MAX_PATTERN_BYTES {
+            return false;
+        }
+        let changed = {
+            let target = self.target_mut();
+            let before = target.clone();
+            target.clear();
+            target.extend_from_slice(text.as_bytes());
+            *target != before
+        };
+        self.revalidate();
+        changed
+    }
+
     /// 在「查找」/「替换为」之间切换（`Tab`）。返回 `true` 表示焦点变了。
     ///
     /// 替换条里 `Tab` 循环 `Find → Replace → Find`；`Ctrl+F` 打开时只有一个字段，

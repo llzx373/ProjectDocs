@@ -10,6 +10,8 @@ pub const VERSION: u64 = 2;
 pub const MAX_TABS: usize = 20;
 pub const MAX_FOLDS_PER_TAB: usize = 512;
 pub const MAX_FOLDS_TOTAL: usize = 4096;
+/// **切片 A3**：每个标签最多恢复多少条书签（与 `bookmark::MAX_BOOKMARKS` 同值）。
+pub const MAX_BOOKMARKS_PER_TAB: usize = 512;
 pub const MAX_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -28,6 +30,13 @@ pub struct Session {
     pub positions: Vec<Position>,
     /// 每个标签里折叠标题的 0 基行号；比节点下标更能承受外部内容变化。
     pub folds: Vec<Vec<u64>>,
+    /// **切片 A3**：每个标签里书签的 0 基行号（可选行，旧会话读成空）。
+    ///
+    /// # 为什么存行号而不是字节偏移
+    ///
+    /// 跨进程的字节偏移只在「文件一个字节都没变」时才有意义；行号更能承受
+    /// 外部改动。读回时夹到实际行数，越界的丢掉（`bookmark::Set::from_lines`）。
+    pub bookmarks: Vec<Vec<u64>>,
     pub tree_open: bool,
     pub outline_open: bool,
     pub preview_open: bool,
@@ -114,6 +123,29 @@ pub fn text(session: &Session) -> String {
         }
         fold_budget -= written;
         out.push('\n');
+        // **切片 A3**：书签（可选行）。**空表不写**，这样没有书签的会话与旧版本
+        // 逐字节相同；只有真的用了书签，旧版本才会因未知行拒绝整份会话。
+        let lines: Vec<u64> = session
+            .bookmarks
+            .get(index)
+            .map(|lines| {
+                lines
+                    .iter()
+                    .take(MAX_BOOKMARKS_PER_TAB)
+                    .copied()
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !lines.is_empty() {
+            out.push_str("bookmarks ");
+            for (written, line) in lines.iter().enumerate() {
+                if written > 0 {
+                    out.push(',');
+                }
+                out.push_str(&line.to_string());
+            }
+            out.push('\n');
+        }
     }
     out
 }
@@ -163,6 +195,7 @@ pub fn parse(text: &str) -> Option<Session> {
                 session.paths.push(PathBuf::from(path));
                 session.positions.push(Position::default());
                 session.folds.push(Vec::new());
+                session.bookmarks.push(Vec::new());
                 current = Some(session.paths.len() - 1);
             } else {
                 current = None;
@@ -197,11 +230,26 @@ pub fn parse(text: &str) -> Option<Session> {
             folds.dedup();
             continue;
         }
+        if let Some(value) = line.strip_prefix("bookmarks ") {
+            let Some(index) = current else { continue };
+            let marks = &mut session.bookmarks[index];
+            for field in value.split(',').filter(|field| !field.is_empty()) {
+                let line = field.parse::<u64>().ok()?;
+                if marks.len() < MAX_BOOKMARKS_PER_TAB {
+                    marks.push(line);
+                }
+            }
+            marks.sort_unstable();
+            marks.dedup();
+            continue;
+        }
         return None;
     }
     if session.paths.is_empty() {
         return None;
     }
+    // 旧会话没有 `bookmarks` 行：补空表，长度与 `paths` 对齐（读取方不再判长度）。
+    session.bookmarks.resize(session.paths.len(), Vec::new());
     session.active = session.active.min(session.paths.len() - 1);
     Some(session)
 }

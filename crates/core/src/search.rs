@@ -3284,6 +3284,16 @@ impl SearchJob {
             .clone()
     }
 
+    /// **切片 A1**：从第 `from` 条起取新增的命中（轮询流式结果用）。
+    ///
+    /// 与 [`SearchJob::hits`] 的差别只在**不复制已经收过的部分**：Find All 每帧
+    /// 只想知道「上一次之后又找到了什么」，而一个 100 万处的任务每次 `hits()`
+    /// 会复制 12 MB。`from` 越界时返回空 Vec（结果被截断/取消之后的正常情形）。
+    pub fn hits_since(&self, from: usize) -> Vec<Hit> {
+        let hits = self.shared.hits.lock().unwrap_or_else(|e| e.into_inner());
+        hits.get(from..).map(<[Hit]>::to_vec).unwrap_or_default()
+    }
+
     /// 命中数（已存下来的）。
     pub fn stored_hits(&self) -> usize {
         self.shared
