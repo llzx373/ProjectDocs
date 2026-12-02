@@ -616,6 +616,7 @@ R3 的实测（保留作对照）：8 MiB 首屏布局 128 µs、1 GiB 150 µs �
 | [research/NTFS-SAVE-FEATURES.md](research/NTFS-SAVE-FEATURES.md) | **现代文件系统能不能救「保存」** — 实测否掉 `FSCTL_INSERT_FILE_REGION`（不存在）与块克隆（NTFS 未实现，两条独立证据）；量出 `NO_BUFFERING` 写侧 **1.22 → 0.68 s**、VDL 空洞陷阱 **0.44 → 0.002 s**、落尾部的原位写 **0.7 ms**；结论是真正的杠杆在「按编辑形状分档」（新增 `TailInPlace`）。含复跑脚本 |
 | [AI-WORKSPACE-READER-PLAN.md](research/AI-WORKSPACE-READER-PLAN.md) | **已完成执行计划** —— RD-01～RD-11、C01–C24 的逐提交范围与真实行为验收；功能完成后集中处理性能 |
 | [SPEC.md](SPEC.md) | **需求与设计说明书** — 需求、架构、数据模型、性能设计、实施计划（§11 / §13 已按阶段二–五实测修订，修订处标了「修订」） |
+| [ROADMAP.md](ROADMAP.md) | **下一步路线图** — 由当前能力缺口整理的 A–G 切片、逐片验收、依赖/风险、里程碑与「不做」清单；含 `wry` / WebView2 预览、左右同步双页与纯预览页；候选路线图，不是排期承诺 |
 | [CHANGELOG.md](CHANGELOG.md) | **变更记录** — R0–R9 / P0–P9 与阶段四、阶段五各批的完整变更，含「现在能干什么 / 不能干什么」一览 |
 | [GUI-DEV-MODE.md](research/gui-mode/GUI-DEV-MODE.md) | **GUI 开发模式调查报告** — 选型结论、本机启动实测、待验项、开工建议 |
 | [Q-INVESTIGATION.md](research/gui-mode/Q-INVESTIGATION.md) | **自建 UI 未决问题实测** — 推翻 2 条第一阶段结论，新增 WARP 路径 |
@@ -787,7 +788,7 @@ NTFS 不会自动把 `SetEndOfFile` 的结果标成稀疏，必须先打 `FSCTL_
 阶段四的计划见 [research/phase-4/PLAN.md](research/phase-4/PLAN.md)，
 成果与偏差归因见
 [research/phase-4/RESULTS-phase-4.md](research/phase-4/RESULTS-phase-4.md)；
-下一阶段的候选在 [PLAN.md §9](research/phase-4/PLAN.md)。
+下一阶段的候选在 [PLAN.md §9](research/phase-4/PLAN.md) 与 [ROADMAP.md](ROADMAP.md)。
 
 ## 环境要求
 
