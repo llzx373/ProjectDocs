@@ -372,15 +372,40 @@ impl Folds {
     ///
     /// 展开一个块、又折回去，或改了另一个单元 —— 端点（`head` / `last`）没变的块
     /// **一次计数都不做**，直接复用上次的结果。这是「展开再折叠是零成本」的落点。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn rebuild(
         &mut self,
         nodes: &[outline::Node],
         total_lines: u64,
         set: &FoldSet,
+        count_from: impl FnMut(u64, u64) -> (u64, bool),
+    ) {
+        // **切片 C1**：Markdown 标题折叠与语言折叠共用同一条重建路径。标题
+        // 先摊成 `Unit`，再走 `rebuild_units` —— 于是「分段 / 计数 / 上界」
+        // 只有一份实现。
+        let units = units(nodes, total_lines);
+        self.rebuild_units(&units, total_lines, set, count_from);
+    }
+
+    /// **切片 C1**：按一张**现成的**单元表重建映射（语言折叠的入口）。
+    ///
+    /// `units` 必须按 `head` 升序、互不重叠（嵌套可以，`[first, last]` 相交的
+    /// 兄弟不行）。Markdown 与 `codefold` 都满足这条；`rebuild` 就是它的
+    /// 「先算标题单元」包装。
+    ///
+    /// # 与 [`Folds::rebuild`] 的唯一差别
+    ///
+    /// 单元表由调用方给，而不是从大纲节点推出来。除此之外的计数、前缀和、
+    /// 祖先覆盖判断**逐行相同** —— 于是语言折叠不会出现第二套坐标语义。
+    pub fn rebuild_units(
+        &mut self,
+        units: &[Unit],
+        total_lines: u64,
+        set: &FoldSet,
         mut count_from: impl FnMut(u64, u64) -> (u64, bool),
     ) {
         let t0 = std::time::Instant::now();
-        self.units = units(nodes, total_lines);
+        self.units = units.to_vec();
         self.total_lines = total_lines;
         let old = std::mem::take(&mut self.spans);
         let mut spans: Vec<Span> = Vec::with_capacity(old.len().min(self.units.len()) + 1);
@@ -456,6 +481,21 @@ impl Folds {
             .iter()
             .zip(self.units.iter())
             .all(|(n, u)| u.head == n.line.saturating_sub(1) && u.level == n.level)
+    }
+
+    /// **切片 C1**：单元表与总行数都没变吗（语言折叠的廉价重建判据）。
+    ///
+    /// 与 [`Folds::same_outline_as`] 同一条纪律：比的是**端点**而不是文本；
+    /// 四个字段一起比，因为语言折叠的终点不是「下一个同级标题」推出来的，
+    /// 它本身就是解析结果。
+    pub fn same_units_as(&self, units: &[Unit], total_lines: u64) -> bool {
+        self.total_lines == total_lines
+            && self.units.len() == units.len()
+            && self
+                .units
+                .iter()
+                .zip(units.iter())
+                .all(|(a, b)| a.head == b.head && a.last == b.last && a.level == b.level)
     }
 
     // ── 查询：显示行 ⇄ 缓冲行 ────────────────────────────────────────
@@ -666,9 +706,23 @@ impl Folds {
     /// 一个单元在「可见节点表」里的位置（侧栏点击把行号换成单元时用）。
     ///
     /// `None` = 那个单元当前不可见（被祖先折着）。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn unit_of_node(&self, node: usize) -> Option<usize> {
         // `units()` 与大纲节点同序且一一对应；标题行号不是节点下标。
         self.units.get(node).map(|_| node)
+    }
+
+    /// **切片 C1/C2**：缓冲行 `line` 是哪个单元的折叠头（`None` = 不是折叠头）。
+    ///
+    /// # 为什么侧栏与正文折 margin 都改用它
+    ///
+    /// Markdown 的「节点下标 = 单元下标」只是**巧合**：代码符号树里一个符号
+    /// 不一定对应一个折叠区间（一个 `fn` 可能没有可折的体，一个 `if` 可能不是
+    /// 符号）。判据必须是**行**，而 `head` 在单元表里升序且唯一。
+    pub fn unit_at_head(&self, line: u64) -> Option<usize> {
+        let i = self.units.partition_point(|u| u.head <= line);
+        let i = i.checked_sub(1)?;
+        (self.units.get(i)?.head == line).then_some(i)
     }
 
     // ── 状态变更 ────────────────────────────────────────────────────
@@ -761,7 +815,6 @@ impl Folds {
     }
 
     /// 折叠全部可折的单元。返回变了几个。
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn fold_all(&self, set: &mut FoldSet) -> usize {
         let mut changed = 0;
         for (unit, u) in self.units.iter().enumerate() {
@@ -770,6 +823,49 @@ impl Folds {
             }
         }
         changed
+    }
+
+    /// **切片 C1**：折叠光标所在的**当前层**（最内层可折块）。返回变了几个。
+    ///
+    /// # 「当前层」怎么选
+    ///
+    /// 在 `head <= line <= last` 的可折单元里取**最内层**（`head` 最大）。
+    /// 光标在 `fn` 体内、体内还有 `if`，按一次折的是 `if`；把光标放到 `if`
+    /// 之外再按，折的才是 `fn`。若光标落在某单元自己的折叠头上（`line == head`），
+    /// 折的就是它 —— 那正是「光标在 function 行，折这个 function」。
+    ///
+    /// 光标不在任何可折块里时什么都不做（返回 0），而不是「找最近的上一块」：
+    /// 后者会让一次误触把屏幕上方十几行折掉。
+    pub fn fold_current(&self, set: &mut FoldSet, line: u64) -> usize {
+        let Some(unit) = self.innermost_foldable_at(line) else {
+            return 0;
+        };
+        self.fold_unit(set, unit)
+    }
+
+    /// **切片 C1**：展开光标所在的当前层。返回是否真的变了。
+    ///
+    /// 光标被祖先折着时先展开**所有**藏住它的块（与 `refollow` 同一个
+    /// [`Folds::reveal`]），否则「展开当前层」会把一个看不见的内层块解开而屏幕
+    /// 毫无变化。
+    pub fn unfold_current(&self, set: &mut FoldSet, line: u64) -> bool {
+        if self.hiding(line).is_some() {
+            return self.reveal(set, line) > 0;
+        }
+        let Some(unit) = self.innermost_foldable_at(line) else {
+            return false;
+        };
+        self.unfold_unit(set, unit)
+    }
+
+    fn innermost_foldable_at(&self, line: u64) -> Option<usize> {
+        let mut best = None;
+        for (i, u) in self.units.iter().enumerate() {
+            if u.foldable && u.head <= line && line <= u.last {
+                best = Some(i);
+            }
+        }
+        best
     }
 }
 
@@ -813,6 +909,11 @@ pub struct Plane {
     pub lines: Vec<u64>,
     /// 每一显示行是不是折叠头（`Some(单元)` 时可点三角 / 可展开）。
     pub heads: Vec<Option<usize>>,
+    /// **切片 C1**：每一显示行是不是**可折**的折叠头（`Some` = 画 fold margin
+    /// 标记、点击可折/展）。与 `heads` 的差别：`heads` 只标**已经折上**的块，
+    /// 这一列标的是「这一行能不能折」—— 没有它，用户第一次折东西时屏幕上
+    /// 根本没有可点的标记。
+    pub foldable: Vec<Option<usize>>,
 }
 
 impl Plane {
@@ -848,12 +949,19 @@ pub fn plane(folds: &Folds, top: u64, n: usize) -> Plane {
     let n = n.max(1);
     let mut lines = Vec::with_capacity(n);
     let mut heads = Vec::with_capacity(n);
+    let mut foldable = Vec::with_capacity(n);
     let mut b = folds.disp(top);
     for _ in 0..n {
         // 这一行是一个折叠块的头吗（`span.first == b + 1`）?
         let head = folds.spans.iter().position(|s| s.head == b && s.first == b + 1);
         lines.push(b);
         heads.push(head);
+        foldable.push(folds.unit_at_head(b).filter(|i| {
+            folds
+                .units
+                .get(*i)
+                .is_some_and(|u| u.foldable)
+        }));
         b = match head {
             // 折叠头之后整块都被藏了 → 下一个显示行在块之后。
             Some(h) => folds.spans[h].last.saturating_add(1),
@@ -864,6 +972,7 @@ pub fn plane(folds: &Folds, top: u64, n: usize) -> Plane {
         top,
         lines,
         heads,
+        foldable,
     }
 }
 

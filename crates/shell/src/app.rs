@@ -1274,6 +1274,11 @@ struct AppState {
     mark_rows: Vec<(u32, u32, u32)>,
     /// **切片 A3**：有书签的可见行（`refresh_highlight` 写入）。
     bookmark_rows: Vec<u32>,
+    /// **切片 C1**：正文行号槽右缘的 fold margin 标记（`refresh_fold_marks` 写入）。
+    ///
+    /// 与 `bookmark_rows` 同一条纪律：`WM_PAINT` 读不到 `WindowRun` 的折叠表，
+    /// 所以屏幕行、单元下标、折/展状态在这里装一份。最多一屏几十项。
+    fold_marks: Vec<view::GutterMark>,
     /// **批次 4.1（PLAN §6）**：Markdown 大纲侧栏的绘制镜像（`None` = 不画）。
     ///
     /// 与 `tree` / `results` 完全同一条纪律：`WM_PAINT` 读不到 `WindowRun`（标题树
@@ -1586,6 +1591,7 @@ impl AppState {
             history: None,
             mark_rows: Vec::new(),
             bookmark_rows: Vec::new(),
+            fold_marks: Vec::new(),
             // **批次 4.1**：启动时没有大纲面板（与 `WindowRun::outline: None` 同一件事）。
             outline: None,
             outline_last_layout: crate::outline::Layout::default(),
@@ -2127,15 +2133,25 @@ impl PreviewState {
 pub struct OutlineState {
     /// 这份大纲属于哪个文件（全路径）。
     path: std::path::PathBuf,
-    /// 解析结果（标题树 + 上界标记）。
+    /// **切片 C2**：这是 Markdown 标题树还是代码符号树（决定标题前缀与解析路径）。
+    kind: OutlineKind,
+    /// 解析结果（标题树 / 符号树 + 上界标记）。
     tree: crate::outline::Tree,
+    /// **切片 C1**：语言折叠的单元表（空 = Markdown，单元由标题节点现推）。
+    ///
+    /// 它与 `tree` 分开是因为两者的粒度不同：代码符号树里的一个 `fn` 可能没有
+    /// 可折的体，而一个 `if` 可能不是符号。Markdown 的单元仍由
+    /// `fold::units(nodes, total)` 现推（`tree` 就是唯一的节点表）。
+    units: Vec<crate::fold::Unit>,
     selected: Option<usize>,
     /// 侧栏顶端显示第几个标题（虚拟化的 `first`）。
     ///
     /// **批次 4.2 起**它是**显示行**（不是节点下标）：折叠之后「第 k 个可见标题」
     /// 不再是第 k 个节点。
     scroll: usize,
-    /// **批次 4.2**：显示行 ↔ 缓冲行的映射（由 `tree` + `set` 算出来，只读）。
+    /// 未覆盖语言的近似方式（`None` = Top 10；`Some` = 侧栏标题要带的标注）。
+    fallback: Option<&'static str>,
+    /// **批次 4.2**：显示行 ↔ 缓冲行的映射（由 `tree` / `units` + `set` 算出来，只读）。
     folds: crate::fold::Folds,
     /// **批次 4.2**：折叠位图（属于文档的结构状态）。
     set: crate::fold::FoldSet,
@@ -2149,15 +2165,39 @@ pub struct OutlineState {
     folded_seen: usize,
 }
 
+/// **切片 C2**：这个大纲会话解析的是哪一类结构。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutlineKind {
+    /// Markdown 标题树（`Ctrl+Shift+O` 的原有行为）。
+    Markdown,
+    /// 代码符号树（函数 / 方法 / 类 / …）；折叠单元来自 `codefold`。
+    Code,
+}
+
 impl OutlineState {
-    /// 从字节建一份大纲（**调用方负责读字节** —— 于是本方法零 IO）。
+    /// 从字节建一份 **Markdown** 大纲（测试与 `open_outline` 的原有入口）。
+    #[cfg_attr(not(test), allow(dead_code))]
     fn new(path: std::path::PathBuf, tree: crate::outline::Tree) -> Self {
+        Self::new_with(path, OutlineKind::Markdown, tree, Vec::new(), None)
+    }
+
+    /// **切片 C1/C2**：从一份解析快照建会话。
+    fn new_with(
+        path: std::path::PathBuf,
+        kind: OutlineKind,
+        tree: crate::outline::Tree,
+        units: Vec<crate::fold::Unit>,
+        fallback: Option<&'static str>,
+    ) -> Self {
         let selected = (!tree.is_empty()).then_some(0);
         Self {
             path,
+            kind,
             tree,
+            units,
             selected,
             scroll: 0,
+            fallback,
             // 新大纲 = 全部展开。理由见上面「折叠状态为什么住在这里」。
             folds: crate::fold::Folds::new(),
             set: crate::fold::FoldSet::new(),
@@ -4344,6 +4384,7 @@ fn hide_other_sidebars(run: &mut WindowRun, hwnd: HWND, keep: Sidebar) {
             if let Some(s) = c.state.as_mut() {
                 s.outline = None;
                 s.outline_last_layout = crate::outline::Layout::default();
+                s.fold_marks.clear();
             }
         });
     }
@@ -4445,7 +4486,8 @@ fn sync_folds(run: &mut WindowRun) {
     // 总行数（索引优先；没有索引时用 `Document::total_lines` —— 它对「片段行数
     // 已知」的文档是**一次读一字节**的快路，与文件大小无关）。
     //
-    // 它只影响**最后一节**的终点：前面所有节的终点都由「下一个同级标题」决定。
+    // 它只影响**最后一个**单元的终点：Markdown 前面所有节的终点都由「下一个同级
+    // 标题」决定；代码单元在解析时就带有终点。
     let total = run
         .documents
         .active_mut()
@@ -4460,8 +4502,11 @@ fn sync_folds(run: &mut WindowRun) {
                 .map(|d| d.total_lines().0)
         })
         .unwrap_or(0);
-    // 需要重建吗？（廉价判据：节点端点 + 总行数）
-    let same = state.folds.same_outline_as(state.tree.nodes(), total);
+    // 需要重建吗？（廉价判据：单元端点 + 总行数）
+    let same = match state.kind {
+        OutlineKind::Markdown => state.folds.same_outline_as(state.tree.nodes(), total),
+        OutlineKind::Code => state.folds.same_units_as(&state.units, total),
+    };
     let folded = state.set.count();
     let last_folded = state.last_folded_count();
     if same && folded == last_folded {
@@ -4476,11 +4521,19 @@ fn sync_folds(run: &mut WindowRun) {
         return;
     };
     let nodes: Vec<crate::outline::Node> = state.tree.nodes().to_vec();
+    let units = if same {
+        state.folds.units().to_vec()
+    } else if state.kind == OutlineKind::Markdown {
+        crate::fold::units(&nodes, total)
+    } else {
+        state.units.clone()
+    };
     let set = state.set.clone();
     let state = run.outline.as_mut().expect("上面刚取过");
-    state.folds.rebuild(&nodes, total, &set, |first, want| {
+    state.folds.rebuild_units(&units, total, &set, |first, want| {
         count_lines_from(doc, first, want)
     });
+    state.units = state.folds.units().to_vec();
     state.last_hidden = state.folds.hidden();
     state.remember_folded_count(folded);
 }
@@ -4725,6 +4778,45 @@ fn outline_plane(run: &WindowRun) -> Option<crate::fold::Plane> {
     Some(crate::fold::plane(&state.folds, top, rows))
 }
 
+/// **切片 C1**：把这一屏的 fold margin 标记写进绘制镜像。
+///
+/// # 为什么它独立于 `outline_plane`
+///
+/// `outline_plane` 只在**已经有折叠**时返回（点击换算不需要恒等平面）；而
+/// fold margin 必须在「一个都没折」时就显示 `-` —— 否则用户第一次想折东西时
+/// 屏幕上没有任何可点的标记。这里只读 `Plane::foldable`，与是否折着无关。
+fn refresh_fold_marks(run: &WindowRun) {
+    let marks: Vec<view::GutterMark> = match run.outline.as_ref() {
+        Some(state) if !state.folds.units().is_empty() => {
+            let (top, rows) = with_cell(|c| {
+                c.state
+                    .as_ref()
+                    .map(|s| (s.viewport.top_line, s.viewport.page_rows.max(1)))
+                    .unwrap_or((0, 1))
+            });
+            let plane = crate::fold::plane(&state.folds, top, rows);
+            plane
+                .foldable
+                .iter()
+                .enumerate()
+                .filter_map(|(row, unit)| {
+                    unit.map(|unit| view::GutterMark {
+                        row: row as u32,
+                        unit,
+                        collapsed: state.folds.is_collapsed(unit).is_some(),
+                    })
+                })
+                .collect()
+        }
+        _ => Vec::new(),
+    };
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.fold_marks = marks;
+        }
+    });
+}
+
 /// **批次 4.2**：光标所在行若被折叠，解开藏它的块。
 ///
 /// 返回是否真的改了位图（`false` = 不用重建映射，**一次 memchr3 都不发**）。
@@ -4838,17 +4930,50 @@ fn screen_plus(from: u64, delta: i64) -> u64 {    if delta >= 0 {
 /// `rows` —— 于是这条纪律与那条断言一字未改。
 
 fn refresh_outline(run: &mut WindowRun) {
+    // **切片 C1/C2**：面板没开时不要重解析。`F6` / 编辑等路径会把
+    // `outline_dirty` 置真，但此时既没有侧栏可画，也没有折叠表要重建；下一次
+    // `open_outline` 本来就会从内存重新解析。先把 dirty 清掉，避免白付一次
+    // 符号 + 折叠的 1 MiB 解析。
+    if run.outline.is_none() {
+        run.outline_dirty = false;
+        with_cell(|c| {
+            if let Some(s) = c.state.as_mut() {
+                s.outline = None;
+                s.outline_last_layout = crate::outline::Layout::default();
+                s.fold_marks.clear();
+            }
+        });
+        return;
+    }
     // **B05**：编辑后第一次刷新时从内存重解析。只在这里做，不在每个按键上做。
     if run.outline_dirty {
-        let tree = outline_tree_from_active(run);
+        let snapshot = outline_snapshot_from_active(run);
         if let Some(state) = run.outline.as_mut() {
-            // 标题数量变了就丢掉旧的折叠位图：位图按节点下标存，沿用会折错行。
-            if state.tree.nodes().len() != tree.nodes().len() {
+            // **切片 C1/C2**：结构变了就丢掉旧的折叠位图（位图按单元下标存，
+            // 沿用会折错行）。判据是**折叠单元表**，不是符号数：一个 `if` 的增加
+            // 可能不改变符号树，却会让第 3 个单元不再是同一段。
+            let old_units: Vec<(u64, u64, u8)> = state
+                .units
+                .iter()
+                .map(|u| (u.head, u.last, u.level))
+                .collect();
+            let new_units: Vec<(u64, u64, u8)> = snapshot
+                .units
+                .iter()
+                .map(|u| (u.head, u.last, u.level))
+                .collect();
+            let structure_changed = state.kind != snapshot.kind
+                || old_units != new_units
+                || state.tree.nodes().len() != snapshot.tree.len();
+            state.kind = snapshot.kind;
+            state.tree = snapshot.tree;
+            state.units = snapshot.units;
+            state.fallback = snapshot.fallback;
+            if structure_changed {
                 state.set = crate::fold::FoldSet::new();
                 state.folds = crate::fold::Folds::new();
                 state.scroll = 0;
             }
-            state.tree = tree;
         }
         run.outline_dirty = false;
         sync_folds(run);
@@ -4859,6 +4984,7 @@ fn refresh_outline(run: &mut WindowRun) {
             if let Some(s) = c.state.as_mut() {
                 s.outline = None;
                 s.outline_last_layout = crate::outline::Layout::default();
+                s.fold_marks.clear();
             }
         });
         return;
@@ -4915,8 +5041,16 @@ fn refresh_outline(run: &mut WindowRun) {
         .visible_rows(first, capacity.max(1), visible.as_deref());
     let count = total;
     let truncated = state.tree.is_truncated();
+    let prefix = match state.kind {
+        OutlineKind::Markdown => "大纲",
+        OutlineKind::Code => "符号",
+    };
+    let suffix = state
+        .fallback
+        .map(|label| format!("（{label}）"))
+        .unwrap_or_default();
     let title = format!(
-        "大纲：{}{}",
+        "{prefix}：{}{}{}",
         // 文件名（不是全路径）：侧栏那 240 px 装不下路径，而文件名正是用户
         // 用来确认「这是哪份文档」的那一段（与标签栏同一条口径）。
         state
@@ -4926,6 +5060,7 @@ fn refresh_outline(run: &mut WindowRun) {
             .unwrap_or_else(|| state.path.display().to_string()),
         // 截断要**如实**标在顶栏上（与 2.3 的 `#文本` 同一条纪律：不静默截断）。
         if truncated { "（已截断）" } else { "" },
+        suffix,
     );
     let layout = crate::outline::layout_in(
         h,
@@ -4951,8 +5086,9 @@ fn refresh_outline(run: &mut WindowRun) {
             if r.index == usize::MAX {
                 return None;
             }
-            let node = r.index;
-            let unit = state.folds.unit_of_node(node)?;
+            // **切片 C1/C2**：折叠头由**行号**反查，而不是「第 i 个节点 = 第 i 个
+            // 单元」。代码符号树与可折区间的粒度不同，行号是两者唯一稳定的桥。
+            let unit = state.folds.unit_at_head(r.line.saturating_sub(1))?;
             match state.folds.is_collapsed(unit) {
                 Some(span) => Some(FoldMark {
                     collapsed: true,
@@ -4984,6 +5120,8 @@ fn refresh_outline(run: &mut WindowRun) {
             });
         }
     });
+    // **切片 C1**：侧栏刷新后，正文折 margin 的单元表也可能刚变（打开/重解析）。
+    refresh_fold_marks(run);
 }
 
 /// **批次 4.2**：侧栏一行上的折叠标记（`None` = 这一行不是可折标题）。
@@ -5013,7 +5151,121 @@ fn state_is_empty(rows: &[crate::outline::OutlineRow]) -> bool {
     rows.first().is_some_and(|r| r.index == usize::MAX)
 }
 
-/// **批次 4.1（PLAN §6 / 4.1）**：`Ctrl+Shift+O` —— 开/关 Markdown 大纲侧栏。
+/// **切片 C1/C2**：一次「从当前内存文档解析结构」的结果。
+///
+/// Markdown 只填 `tree`；代码文件同时填 `tree`（符号树）与 `units`（语言折叠）。
+/// 两者来自**同一次有界读取**，所以 `Ctrl+Shift+O` 只付一次 1 MiB 的代价，
+/// 不会「大纲读一遍、折叠再读一遍」。
+struct OutlineSnapshot {
+    kind: OutlineKind,
+    tree: crate::outline::Tree,
+    units: Vec<crate::fold::Unit>,
+    fallback: Option<&'static str>,
+    parse_us: u64,
+}
+
+/// **B05 / 切片 C1/C2**：从**内存里的当前文档**读一份结构（不再读磁盘）。
+///
+/// 最多读 `outline::max_bytes()`；`truncated` 由真实长度决定。调用方负责只在
+/// 需要时调它 —— 每个按键都解析 1 MiB 是不可接受的。
+///
+/// # 代码文件的两份输出来自同一次读取
+///
+/// `symbols::parse` 与 `codefold::parse` 都拿这同一段字节：一个认符号、一个认
+/// 可折区间。它们都只扫 1 MiB / 4 KiB 行，所以「打开大纲」不是「读全文」。
+fn outline_snapshot_from_active(run: &mut WindowRun) -> OutlineSnapshot {
+    let Some(buf) = run.documents.active_mut() else {
+        return OutlineSnapshot {
+            kind: OutlineKind::Markdown,
+            tree: crate::outline::Tree::default(),
+            units: Vec::new(),
+            fallback: None,
+            parse_us: 0,
+        };
+    };
+    let lang = buf.lang;
+    let Some(doc) = buf.opened.doc.as_mut() else {
+        return OutlineSnapshot {
+            kind: OutlineKind::Markdown,
+            tree: crate::outline::Tree::default(),
+            units: Vec::new(),
+            fallback: None,
+            parse_us: 0,
+        };
+    };
+    // 未提交事务里的字节还没进树；与退出备份同一条前提。
+    doc.end_edit();
+    let len = doc.committed_len();
+    // **切片 C1/C2**：Markdown 沿用设置里的 `outline.max_bytes`；代码结构解析
+    // 自身封顶 1 MiB（`codefold::MAX_SCAN_BYTES`），所以**不多读** 64 MiB 只为
+    // 让两个解析器丢掉后 63 MiB。
+    let cap = if lang == projectdocs_text::Lang::Markdown {
+        crate::outline::max_bytes()
+    } else {
+        crate::outline::max_bytes().min(crate::codefold::MAX_SCAN_BYTES)
+    };
+    let want = len.min(cap as u64);
+    let bytes = match doc.read_range(0, u32::try_from(want).unwrap_or(u32::MAX)) {
+        Ok(b) => b,
+        Err(_) => {
+            return OutlineSnapshot {
+                kind: OutlineKind::Markdown,
+                tree: crate::outline::Tree::default(),
+                units: Vec::new(),
+                fallback: None,
+                parse_us: 0,
+            }
+        }
+    };
+    let complete = len <= want;
+    if lang == projectdocs_text::Lang::Markdown {
+        return OutlineSnapshot {
+            kind: OutlineKind::Markdown,
+            tree: crate::outline::Tree::from_bytes(&bytes, !complete),
+            units: Vec::new(),
+            fallback: None,
+            parse_us: 0,
+        };
+    }
+    // **切片 C2**：代码符号树。节点层级来自 symbols 的括号 / 缩进，不调
+    // `outline::build_tree`（那是 Markdown 的标题级数规则）。
+    let t0 = std::time::Instant::now();
+    let symbols = crate::symbols::parse(&bytes, lang, complete);
+    let folds = crate::codefold::parse(&bytes, lang, complete);
+    let nodes: Vec<crate::outline::Node> = symbols
+        .symbols
+        .iter()
+        .map(|s| crate::outline::Node {
+            level: (s.depth.saturating_add(1)).min(6) as u8,
+            line: s.line,
+            text: s.name.clone(),
+            parent: s.parent,
+            depth: s.depth,
+        })
+        .collect();
+    let fallback = crate::codefold::fallback_label(lang);
+    OutlineSnapshot {
+        kind: OutlineKind::Code,
+        tree: crate::outline::Tree::from_nodes(
+            nodes,
+            symbols.truncated || folds.truncated,
+            "（这个文件里没有符号）",
+            symbols.parse_us,
+        ),
+        units: folds.units(),
+        fallback,
+        parse_us: t0.elapsed().as_micros() as u64,
+    }
+}
+
+/// **E19**：当前文档是不是 Markdown（预览的可用性判据）。
+fn active_is_markdown(run: &WindowRun) -> bool {
+    run.documents
+        .active()
+        .is_some_and(|b| matches!(b.lang, projectdocs_text::Lang::Markdown))
+}
+
+/// **批次 4.1（PLAN §6 / 4.1）**：`Ctrl+Shift+O` —— 开/关结构化侧栏（Markdown 标题树 / 代码符号树）。
 ///
 /// # 为什么是 `Ctrl+Shift+O`
 ///
@@ -5037,39 +5289,10 @@ fn state_is_empty(rows: &[crate::outline::OutlineRow]) -> bool {
 ///
 /// 第三次刻意重解析：用户按它通常是「我刚改了标题，让我看看新的」—— 复用旧的一份
 /// 会让他以为编辑没生效。本批次没有文件监视器，所以「重新读一次」是唯一诚实的做法。
-/// **B05**：从**内存里的当前文档**读一份大纲（不再读磁盘）。
-///
-/// 最多读 `outline::MAX_BYTES`；`truncated` 由真实长度决定（不是文件名/磁盘状态）。
-/// 调用方负责只在需要时调它 —— 每个按键都解析 1 MiB 是不可接受的。
-fn outline_tree_from_active(run: &mut WindowRun) -> crate::outline::Tree {
-    let Some(buf) = run.documents.active_mut() else {
-        return crate::outline::Tree::default();
-    };
-    let Some(doc) = buf.opened.doc.as_mut() else {
-        return crate::outline::Tree::default();
-    };
-    // 未提交事务里的字节还没进树；与退出备份同一条前提。
-    doc.end_edit();
-    let len = doc.committed_len();
-    let want = len.min(crate::outline::MAX_BYTES as u64);
-    let bytes = match doc.read_range(0, u32::try_from(want).unwrap_or(u32::MAX)) {
-        Ok(b) => b,
-        Err(_) => return crate::outline::Tree::default(),
-    };
-    crate::outline::Tree::from_bytes(&bytes, len > want)
-}
-
-/// **E19**：当前文档是不是 Markdown（大纲/预览的可用性判据）。
-fn active_is_markdown(run: &WindowRun) -> bool {
-    run.documents
-        .active()
-        .is_some_and(|b| matches!(b.lang, projectdocs_text::Lang::Markdown))
-}
-
 fn open_outline(hwnd: HWND, run: &mut WindowRun) {
-    // **E19**：非 Markdown 与菜单禁用态保持一致 —— 不打开空侧栏，给一句提示。
-    if !active_is_markdown(run) {
-        set_save_status(Some("大纲只对 Markdown 文档可用".into()));
+    // **切片 C2**：代码文件也走同一块左侧栏。只有「没有可显示的文档」时才拒绝。
+    if run.documents.active().and_then(|b| b.doc()).is_none() {
+        set_save_status(Some("大纲需要一份已打开的文本或代码文档".into()));
         update_status_position(hwnd, run);
         invalidate(hwnd, DirtyRegion::status_only());
         return;
@@ -5094,20 +5317,28 @@ fn open_outline(hwnd: HWND, run: &mut WindowRun) {
         // 没有当前文档（不该发生，I1 保证至少一个缓冲）：什么都不做。
         return;
     };
-    // **B05**：解析的是**内存文档**，不是磁盘。否则编辑标题后大纲仍是旧标题，
-    // 甚至显示一个与屏幕内容无关的树。
-    let tree = outline_tree_from_active(run);
+    // **B05 / C1 / C2**：解析的是**内存文档**，不是磁盘。Markdown 得到标题树，
+    // 代码得到符号树 + 语言折叠单元；两者都只读有界前缀。
+    let snapshot = outline_snapshot_from_active(run);
     if outline_debug() {
         eprintln!(
-            "outline: {} 标题={} 截断={} 解析={}µs 读计数={}",
+            "outline: {} kind={:?} 符号/标题={} 折叠单元={} 截断={} 解析={}µs 读计数={}",
             path.display(),
-            tree.len(),
-            tree.is_truncated(),
-            tree.parse_us,
+            snapshot.kind,
+            snapshot.tree.len(),
+            snapshot.units.len(),
+            snapshot.tree.is_truncated(),
+            snapshot.parse_us,
             crate::outline::reads(),
         );
     }
-    run.outline = Some(OutlineState::new(path, tree));
+    run.outline = Some(OutlineState::new_with(
+        path,
+        snapshot.kind,
+        snapshot.tree,
+        snapshot.units,
+        snapshot.fallback,
+    ));
     run.outline_dirty = false;
     set_navigation_focus(run, NavigationFocus::Outline);
     sync_folds(run);
@@ -5625,6 +5856,46 @@ fn outline_toggle(hwnd: HWND, run: &mut WindowRun, row: usize, x: i32) {
     outline_fold_at(hwnd, run, row, None);
 }
 
+/// **切片 C1**：正文 fold margin 点一下 → 折/展那个单元。
+///
+/// 与 `outline_fold_at` 共用「改位图 → 重建映射 → 夹顶行 → 重绘」这条路径，
+/// 但单元直接来自 `AppState::fold_marks`（屏幕行 → 单元），不需要再经过节点表。
+fn toggle_gutter_fold(hwnd: HWND, run: &mut WindowRun, unit: usize) {
+    let (changed, now_folded) = {
+        let Some(state) = run.outline.as_mut() else {
+            return;
+        };
+        let collapsed = state.folds.is_collapsed(unit).is_some();
+        let changed = if collapsed {
+            state.folds.unfold_unit(&mut state.set, unit)
+        } else {
+            state.folds.fold_unit(&mut state.set, unit) > 0
+        };
+        (changed, !collapsed)
+    };
+    if !changed {
+        return;
+    }
+    sync_folds(run);
+    if now_folded {
+        let clamped = run.outline.as_ref().and_then(|state| {
+            let top = with_cell(|c| c.state.as_ref().map(|st| st.viewport.top_line).unwrap_or(0));
+            state.folds.clamp_top(top)
+        });
+        if let Some(top) = clamped {
+            apply_scroll(hwnd, run, crate::scroll::ScrollRequest::ToLine(top));
+        }
+    }
+    refresh_outline(run);
+    refresh_fold_marks(run);
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.pending = DirtyRegion::body_and_status();
+        }
+    });
+    invalidate(hwnd, DirtyRegion::body_and_status());
+}
+
 fn outline_fold_at(hwnd: HWND, run: &mut WindowRun, row: usize, collapse: Option<bool>) {
     let Some(state) = run.outline.as_ref() else {
         return;
@@ -5634,7 +5905,13 @@ fn outline_fold_at(hwnd: HWND, run: &mut WindowRun, row: usize, collapse: Option
         Some(v) => v.get(row).copied(),
         None => (row < state.tree.nodes().len()).then_some(row),
     };
-    let Some(unit) = node.and_then(|node| state.folds.unit_of_node(node)) else {
+    let Some(unit) = node.and_then(|node| {
+        state
+            .tree
+            .nodes()
+            .get(node)
+            .and_then(|n| state.folds.unit_at_head(n.line.saturating_sub(1)))
+    }) else {
         return;
     };
     let now_folded = {
@@ -5674,59 +5951,89 @@ fn outline_fold_at(hwnd: HWND, run: &mut WindowRun, row: usize, collapse: Option
     invalidate(hwnd, DirtyRegion::whole());
 }
 
-/// **批次 4.2**：键盘的整折 / 整展（`Shift+Alt+1` / `Shift+Alt+0`）。
+/// **批次 4.2 / 切片 C1**：键盘的整折 / 整展 / 当前层。
 ///
-/// # 为什么这两个键
+/// # 键位
 ///
-/// VS Code 的 `Ctrl+K Ctrl+0..9` 是「折到第 N 级」，但它是一个**双键序列** ——
-/// 本项目的按键分发是单键表，加一条前缀状态机是另一件事。`Shift+Alt+1`（折到
-/// 一级）/ `Shift+Alt+0`（全展）是 VS Code **也有**的一对，且都是单键组合。
+/// | 键 | 动作 |
+/// |---|---|
+/// | `Shift+Alt+1` | 折到一级（只留顶层块） |
+/// | `Shift+Alt+9` | 折全部可折单元 |
+/// | `Shift+Alt+0` | 全部展开 |
+/// | `Ctrl+Shift+[` | 折光标所在的当前层 |
+/// | `Ctrl+Shift+]` | 展开光标所在的当前层 |
 ///
-/// # 它要求大纲面板开着
-///
-/// 折叠状态住在大纲会话里（见 `OutlineState` 的文档）。面板没开时按键**被忽略**，
-/// 而不是「顺手打开面板」—— 后者会让一次误触把侧栏推出来。
-fn fold_key(hwnd: HWND, run: &mut WindowRun, all_open: bool) -> bool {
+/// 前三个是 VS Code 也有的单键组合（`Ctrl+K Ctrl+0..9` 在本项目里没有双键
+/// 前缀状态机）；后两个借用 VS Code 的「fold / unfold region」。
+fn fold_key(hwnd: HWND, run: &mut WindowRun, action: FoldAction) -> bool {
     if run.outline.is_none() {
         return false;
     }
+    // 当前层要看光标在哪一行；必须在借出 `state` 之前取。
+    let caret_line = run.documents.active_mut().and_then(|b| {
+        match (b.opened.doc.as_mut(), b.editing.as_mut()) {
+            (Some(doc), Some(ed)) => ed.editor.caret_line(doc),
+            _ => None,
+        }
+    });
     let changed = {
         let state = run.outline.as_mut().expect("上面刚取过");
-        if all_open {
-            state.folds.unfold_all(&mut state.set)
-        } else {
-            state.folds.fold_to_level(&mut state.set, 1)
+        match action {
+            FoldAction::Current => caret_line
+                .map(|line| state.folds.fold_current(&mut state.set, line))
+                .unwrap_or(0),
+            FoldAction::UnfoldCurrent => caret_line
+                .map(|line| usize::from(state.folds.unfold_current(&mut state.set, line)))
+                .unwrap_or(0),
+            FoldAction::Level(level) => state.folds.fold_to_level(&mut state.set, level),
+            FoldAction::All => state.folds.fold_all(&mut state.set),
+            FoldAction::UnfoldAll => state.folds.unfold_all(&mut state.set),
         }
     };
     if changed == 0 {
         return true;
     }
     sync_folds(run);
+    // 折起来之后顶行可能落进那个块里 —— 夹回折叠头（与点三角同一条规则）。
+    let clamped = run.outline.as_ref().and_then(|state| {
+        let top = with_cell(|c| c.state.as_ref().map(|st| st.viewport.top_line).unwrap_or(0));
+        state.folds.clamp_top(top)
+    });
+    if let Some(top) = clamped {
+        apply_scroll(hwnd, run, crate::scroll::ScrollRequest::ToLine(top));
+    }
     refresh_outline(run);
+    refresh_fold_marks(run);
     with_cell(|c| {
         if let Some(s) = c.state.as_mut() {
-            s.pending = DirtyRegion::whole();
+            s.pending = DirtyRegion::body_and_status();
         }
     });
-    invalidate(hwnd, DirtyRegion::whole());
+    invalidate(hwnd, DirtyRegion::body_and_status());
     true
 }
 
-/// **批次 4.2**：`Shift+Alt+1` / `Shift+Alt+0` 的拦截判据。
+/// **批次 4.2 / 切片 C1**：折叠快捷键的拦截判据。
 ///
-/// # 为什么它必须排在大纲自己的按键之前
-///
-/// `Ctrl+Shift+O` 开着大纲时 `Esc` 是「关掉大纲」。而 `Shift+Alt+1/0` 是**大纲开着
-/// 才有意义**的键 —— 没开时它们该落到正文（或者什么都不做）。所以判据是
-/// 「大纲开着 + 两个修饰键」，一处。
-fn outline_fold_key(vk: u16, shift: bool, alt: bool, ctrl: bool) -> Option<bool> {
+/// 一处判据同时管五个键：`Shift+Alt+1/9/0` 与 `Ctrl+Shift+[` / `]`。
+/// 它必须排在大纲自己的按键之前 —— 否则 `Esc` 之外的组合键会先被别的分支吞掉。
+fn outline_fold_key(vk: u16, shift: bool, alt: bool, ctrl: bool) -> Option<FoldAction> {
+    if ctrl && shift && !alt {
+        return match vk as i32 {
+            // `VK_OEM_4` = `[`，`VK_OEM_6` = `]`（US 布局；中文输入法下也发这两个码）。
+            0xDB => Some(FoldAction::Current),
+            0xDD => Some(FoldAction::UnfoldCurrent),
+            _ => None,
+        };
+    }
     if !shift || !alt || ctrl {
         return None;
     }
     match vk as i32 {
-        // `1` 与 `0` 的主键盘与数字小键盘都认（用户按哪个都对）。
-        0x31 | 0x61 => Some(false),
-        0x30 | 0x60 => Some(true),
+        // `1` / `9` / `0` 的主键盘与数字小键盘都认（用户按哪个都对）。
+        0x31 | 0x61 => Some(FoldAction::Level(1)),
+        0x39 | 0x69 => Some(FoldAction::All),
+        0x30 | 0x60 => Some(FoldAction::UnfoldAll),
         _ => None,
     }
 }
@@ -12711,6 +13018,21 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
+/// **切片 C1**：`ScrollOp::FoldOutline` 的五种折叠动作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FoldAction {
+    /// 折光标所在的当前层（最内层可折块）。
+    Current,
+    /// 展开光标所在的当前层。
+    UnfoldCurrent,
+    /// 折到第 N 级（`Shift+Alt+1` = 只留顶层）。
+    Level(u8),
+    /// 折全部可折单元（`Shift+Alt+9`）。
+    All,
+    /// 全部展开（`Shift+Alt+0`）。
+    UnfoldAll,
+}
+
 /// 窗口过程投给主线程的一次「动作」。
 ///
 /// # 为什么**所有**输入都走这个邮箱（P4b 的纪律）
@@ -13054,7 +13376,7 @@ pub enum ScrollOp {
     ResultsScroll(i32),
     /// **批次 3.2**：打开选中的那一条结果（`Enter`）。
     ResultsConfirm,
-    /// **批次 4.1（PLAN §6 / 4.1）**：`Ctrl+Shift+O` —— 开/关 Markdown 大纲侧栏。
+    /// **批次 4.1（PLAN §6 / 4.1）**：`Ctrl+Shift+O` —— 开/关结构化侧栏（Markdown 标题树 / 代码符号树）。
     ///
     /// # 为什么是 `Ctrl+Shift+O`
     ///
@@ -13086,15 +13408,11 @@ pub enum ScrollOp {
     OutlineSelect(i32),
     OutlineExpand(bool),
     OutlineActivate,
-    /// **批次 4.2**：`Shift+Alt+1` / `Shift+Alt+0` —— 折到一级 / 全展。
+    /// **批次 4.2 / 切片 C1**：整折 / 整展 / 当前层。
     ///
-    /// `true` = 全展。一个变体带布尔而不是两个变体：与 `NextTab(bool)` 同一条理由
-    /// —— 两个方向的拦截条件完全一样，分开写就会让「大纲开着才生效」这条判据
-    /// 出现两份。
-    ///
-    /// 它要求**大纲面板开着**（折叠状态住在大纲会话里，见 `OutlineState` 的文档）。
+    /// 要求**大纲面板开着**（折叠状态住在大纲会话里，见 `OutlineState` 的文档）。
     /// 面板没开时按键被忽略，而不是顺手把面板推出来。
-    FoldOutline(bool),
+    FoldOutline(FoldAction),
     /// **批次 4.3（PLAN §6 / 4.3）**：`Ctrl+Shift+V` —— 开/关 Markdown 自绘预览。
     ///
     /// # 它与三个侧栏**不互斥**
@@ -13960,21 +14278,21 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
     {
         return vec![ScrollOp::ToggleSidebar];
     }
-    // **批次 4.2**：`Shift+Alt+1` / `Shift+Alt+0` —— 折到一级 / 全展。
+    // **批次 4.2 / 切片 C1**：整折 / 整展 / 当前层。
     //
     // # 为什么排在这里（`Ctrl+Shift+O` 之后、`Esc` 之前）
     //
-    // 它**只在**大纲开着时有意义（折叠状态住在大纲会话里），而它占的是**组合键**、
-    // 不占任何输入模式的字符通道 —— 所以它既不必等三层拦截，也不该被它们吞掉。
-    // 判据写在 `outline_fold_key` 一处。
+    // 它**只在**大纲/符号面板开着时有意义（折叠状态住在那个会话里），而它占的是
+    // **组合键**、不占任何输入模式的字符通道 —— 所以它既不必等三层拦截，也不该
+    // 被它们吞掉。判据写在 `outline_fold_key` 一处。
     //
     // # 为什么不用点三角就够
     //
-    // 三角一格一格点，在 2000 个标题的文档上不可能「先收成骨架再看」。这两个键
-    // 就是那件事：一次按键把整份文档收成一级标题。
+    // 三角一格一格点，在 2000 个标题 / 4000 个代码块上不可能「先收成骨架再看」。
+    // 这几个键就是那件事。
     if outline_open() {
-        if let Some(all_open) = outline_fold_key(vk, shift, alt, ctrl) {
-            return vec![ScrollOp::FoldOutline(all_open)];
+        if let Some(action) = outline_fold_key(vk, shift, alt, ctrl) {
+            return vec![ScrollOp::FoldOutline(action)];
         }
     }
     if outline_open()
@@ -14741,6 +15059,9 @@ fn command_context(run: &WindowRun) -> crate::commands::CommandContext {
         outline_open: run.outline.is_some(),
         preview_open: run.preview.is_some(),
         markdown: active.is_some_and(|b| b.lang == projectdocs_text::Lang::Markdown),
+        // **切片 C2**：大纲/符号侧栏对任何已打开的文本文档都可用；Markdown 是
+        // 标题树，其余语言是符号树（未覆盖语言按实际规则近似并在标题上标注）。
+        structure: doc.is_some(),
         wrap: active
             .and_then(|b| b.opened.view.wrap_columns())
             .is_some(),
@@ -15244,8 +15565,8 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
         ScrollOp::OutlineSelect(delta) => outline_move(hwnd, run, delta),
         ScrollOp::OutlineExpand(expand) => outline_expand(hwnd, run, expand),
         ScrollOp::OutlineActivate => outline_activate(hwnd, run),
-        ScrollOp::FoldOutline(all_open) => {
-            fold_key(hwnd, run, all_open);
+        ScrollOp::FoldOutline(action) => {
+            fold_key(hwnd, run, action);
         }
         // 批次 4.3：Markdown 自绘预览。
         ScrollOp::OpenPreview => open_preview(hwnd, run),
@@ -16960,39 +17281,18 @@ fn apply_click(
         .documents
         .active()
         .and_then(|b| b.opened.view.wrap_columns());
-    let Some(buf) = run.documents.active_mut() else {
-        return;
-    };
-    let Some(ed) = buf.editing.as_mut() else {
-        return;
-    };
-    let Some(doc) = buf.opened.doc.as_mut() else {
-        return;
-    };
+    // **切片 C1**：fold margin 命中要在借出 `doc` / `ed` **之前**判 ——
+    // 折/展要改 `run.outline`，而借出之后 `run` 不再可用。
     let grid = current_grid(hwnd);
-    // 正文的内边距：`view::draw_frame` 把字画在 `(gutter_w + TEXT_LEFT_PAD,
-    // TEXT_TOP_PAD + 行号×行高)` 上。这里用**同一组常量**算，不另估 ——
-    // 否则点到的位置会比看到的偏几个像素（而像素偏差在中文上会差一整个字）。
     let scale = projectdocs_platform::dpi_scale(hwnd);
     let (char_w, row_h, gutter_w) = metrics(hwnd);
-    // **批次 2.1**：正文整体右移了侧边栏的宽度（`view::Frame::left_edge`）。
-    // 侧边栏关着时它是 0，与 2.1 之前逐字节相同。
     let body_left = left_edge_from_mirror().max(0);
     let x_offset = with_cell(|c| c.state.as_ref().map(|s| s.x_offset).unwrap_or(0));
     let lx = x - body_left - gutter_w - view::scaled_text_left_pad(scale) + x_offset as i32 * char_w;
-    // **批次 1.2**：正文整体下移了标签栏的高度（见 `view::draw_frame` 的
-    // `text_top`）。所以从 y 里减掉的不只是内边距，还要减标签栏。
-    //
-    // 走到这一行时标签栏一定**没有**命中（上面三条 `Hit` 已经分流），但
-    // 标签栏可能**画着**（点在标签栏右侧空带之外、或者点在下方的正文里）。
-    // 于是这里取的是「这一帧画了多高的标签栏」，而不是「有没有标签栏」。
     let tab_h = tabs_layout
         .bar
         .map(|b| (b.bottom - b.top).max(0))
         .unwrap_or(0);
-    // **B01**：modern 的正文起点是 `body.top`（标题行 + 菜单栏 + 工具栏），
-    // 而 `tab_h` 只是标题行；只减 tab_h 会让点击整体上移 54 逻辑像素（2–3 行）。
-    // classic 没有 chrome，仍按标签栏算 —— 与 `draw_frame` 的 `text_top` 同源。
     let chrome_top = with_cell(|c| {
         c.state
             .as_ref()
@@ -17005,6 +17305,33 @@ fn apply_click(
         tab_h
     };
     let ly = y - view::scaled_text_top_pad(scale) - body_top;
+    if !drag && !alt && !ctrl && !shift {
+        let row = (ly.max(0) / row_h.max(1)) as usize;
+        let mark = with_cell(|c| {
+            c.state
+                .as_ref()
+                .and_then(|s| s.fold_marks.iter().find(|m| m.row as usize == row).copied())
+        });
+        let x_in_body = x - body_left;
+        if let Some(mark) = mark {
+            let margin_left = gutter_w - view::fold_margin_width(scale);
+            // 与行号槽其它双击语义一致：第二次点击不再 toggle（否则双击 =
+            // 折 + 立即展开，用户看到「没反应」）。
+            if clicks == 1 && x_in_body >= margin_left && x_in_body < gutter_w {
+                toggle_gutter_fold(hwnd, run, mark.unit);
+                return;
+            }
+        }
+    }
+    let Some(buf) = run.documents.active_mut() else {
+        return;
+    };
+    let Some(ed) = buf.editing.as_mut() else {
+        return;
+    };
+    let Some(doc) = buf.opened.doc.as_mut() else {
+        return;
+    };
 
     let granularity = granularity_for_clicks(clicks);
     // **批次 4.2（坐标系表第 3 条）**：屏幕像素 → **显示行** → 缓冲行。
@@ -17664,6 +17991,8 @@ fn refollow_with(hwnd: HWND, run: &mut WindowRun, edit_us: u64, sync: bool) {
     // 用一个「脏标记变了没有」的缓存来省它，换来的是一个必须与 `Document`
     // 保持同步的额外状态 —— 那种状态正是最难查的 bug 的温床。
     refresh_tabs(run);
+    // **切片 C1**：视口顶/屏高变了 → fold margin 的行号跟着变。
+    refresh_fold_marks(run);
     let _ = edit_us;
     if sync {
         invalidate(hwnd, dirty);
@@ -18991,7 +19320,10 @@ pub fn restore_last_session_traced(
     if session.tree_open && !run.sidebar_open {
         toggle_sidebar(hwnd, run);
     }
-    if session.outline_open && run.outline.is_none() && active_is_markdown(run) {
+    if session.outline_open
+        && run.outline.is_none()
+        && run.documents.active().and_then(|b| b.doc()).is_some()
+    {
         open_outline(hwnd, run);
     }
     if session.preview_open && run.preview.is_none() && active_is_markdown(run) {
@@ -20032,6 +20364,7 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
         history_frame,
         mark_rows,
         bookmark_rows,
+        fold_marks,
     )) = with_cell(|c| {
         c.state.as_ref().map(|s| {
             // **注意**：这只是「主线程**请求过**重画哪几块」。
@@ -20121,6 +20454,7 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
                 s.history.clone(),
                 s.mark_rows.clone(),
                 s.bookmark_rows.clone(),
+                s.fold_marks.clone(),
             )
         })
     }) else {
@@ -20671,6 +21005,7 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
         // **切片 A2/A3**：Mark All 的下划线与书签标记（`refresh_highlight` 算好）。
         mark_rows: &mark_rows,
         bookmark_rows: &bookmark_rows,
+        fold_marks: &fold_marks,
         // **切片 A4**：历史下拉（画在搜索条正下方）。
         history: history_frame.as_ref(),
         // **批次 4.1**：Markdown 大纲侧栏（`None` = 不画）。它与 `tree` / `results`
@@ -21446,6 +21781,8 @@ fn apply_scroll_traced(
         refresh_preview(run);
     }
     prime_mark(&mut trace, "scroll_preview");
+    // **切片 C1**：滚动后 fold margin 的屏幕行跟着视口走。
+    refresh_fold_marks(run);
     invalidate(hwnd, dirty);
     prime_mark(&mut trace, "scroll_painted");
     if scroll_debug() {
@@ -23568,8 +23905,16 @@ mod tests {
         );
         let mut run = run_with_one_document(&file);
         let hwnd = HWND(std::ptr::null_mut());
+        // **切片 C2**：符号大纲对任何已打开的文本文档可用；`.txt` 走缩进回退，
+        // 侧栏标题要如实标出来。
         open_outline(hwnd, &mut run);
-        assert!(run.outline.is_none(), "非 Markdown 不开大纲");
+        let state = run.outline.as_ref().expect("代码/文本也有符号大纲");
+        assert_eq!(state.kind, OutlineKind::Code);
+        assert_eq!(
+            state.fallback,
+            Some("非 Top 10：缩进回退"),
+            "PlainText 必须标「缩进回退」"
+        );
         open_preview(hwnd, &mut run);
         assert!(run.preview.is_none(), "非 Markdown 不开预览");
         with_cell(|c| {
@@ -30540,6 +30885,389 @@ mod tests {
     }
 
     #[test]
+    fn outline_fold_keys_cover_current_all_and_unfold() {
+        // 五个键的映射只此一处；写错任何一个都会让「折叠全部」变成「折到一级」。
+        assert_eq!(
+            outline_fold_key(0x31, true, true, false),
+            Some(FoldAction::Level(1))
+        );
+        assert_eq!(
+            outline_fold_key(0x39, true, true, false),
+            Some(FoldAction::All)
+        );
+        assert_eq!(
+            outline_fold_key(0x30, true, true, false),
+            Some(FoldAction::UnfoldAll)
+        );
+        assert_eq!(
+            outline_fold_key(0xDB, true, false, true),
+            Some(FoldAction::Current)
+        );
+        assert_eq!(
+            outline_fold_key(0xDD, true, false, true),
+            Some(FoldAction::UnfoldCurrent)
+        );
+        assert_eq!(outline_fold_key(0xDB, false, false, true), None, "Ctrl+[ 不是折叠");
+        assert_eq!(outline_fold_key(0x39, false, false, false), None, "裸 9 不是折叠");
+    }
+
+    // ══════════════════════════════════════════════════════════════════
+    // 切片 C：代码阅读
+    // ══════════════════════════════════════════════════════════════════
+
+    #[test]
+    fn code_folding_hides_the_body_without_touching_bytes_undo_or_search() {
+        // **验收**：折叠不改变复制全文、搜索范围、保存字节、撤销栈。
+        // 它怎么才会红：让 `Folds::rebuild_units` 顺手截断文档，或让绘制层把
+        // 折叠区从 `Document` 里删掉（本项目没有那种路径，但这条断言是护栏）。
+        let _serial = crate::outline::outline_reads_lock();
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "code-fold",
+            ".rs",
+            b"fn main() {\n    let a = 1;\n    let b = 2;\n}\n\nfn other() {\n}\n",
+        );
+        let mut run = run_for_sidebar_tests(&file);
+        open_outline(hwnd_null(), &mut run);
+        {
+            let state = run.outline.as_ref().expect("符号面板开着");
+            assert_eq!(state.kind, OutlineKind::Code);
+            assert!(state.units.len() >= 2, "两个函数体都该可折：{:?}", state.units);
+        }
+        let (before, undo_before, len_before) = {
+            let doc = run.documents.active_mut().unwrap().doc_mut().unwrap();
+            let bytes = doc.read_range(0, doc.committed_len() as u32).unwrap();
+            (bytes, doc.undo_depth(), doc.len())
+        };
+        // **验收 C1「搜索范围」**：折叠前后在**字节**上跑同一条搜索，命中偏移
+        // 必须一模一样。折叠只改显示行表，不能改 `Document` 或搜索入口。
+        let pattern = projectdocs_core::search::Pattern::new(
+            b"let",
+            projectdocs_core::search::SearchOptions::default(),
+        )
+        .unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let hits_before: Vec<_> =
+            projectdocs_core::search::find_hits_in_bytes(&pattern, &before, &cancel, 100)
+                .hits
+                .iter()
+                .map(|h| (h.offset, h.len))
+                .collect();
+        {
+            let state = run.outline.as_mut().unwrap();
+            assert!(state.folds.fold_unit(&mut state.set, 0) > 0, "main 可折");
+        }
+        sync_folds(&mut run);
+        {
+            let state = run.outline.as_ref().unwrap();
+            assert!(!state.folds.is_identity());
+            assert!(state.folds.hidden() >= 3, "main 的 3 行应该被藏起来");
+        }
+        // 跳到被折的第 2 行 → 落到折叠头，并给状态栏提示（不静默丢失）。
+        apply_scroll(hwnd_null(), &mut run, crate::scroll::ScrollRequest::ToLine(2));
+        assert_eq!(viewport_top_line(&run), 0, "被折叠目标必须落到折叠头");
+        let notice = with_cell(|c| c.state.as_ref().and_then(|s| s.notice.clone()));
+        assert!(
+            notice
+                .as_deref()
+                .is_some_and(|n| n.contains("目标被折叠")),
+            "被折叠目标的跳转必须有明确提示：{notice:?}"
+        );
+        // 文档字节 / 撤销栈 / 全文读取都不受折叠影响。
+        let doc = run.documents.active_mut().unwrap().doc_mut().unwrap();
+        assert_eq!(doc.len(), len_before);
+        assert_eq!(doc.undo_depth(), undo_before);
+        let after = doc.read_range(0, doc.committed_len() as u32).unwrap();
+        assert_eq!(
+            after, before,
+            "折叠不得改变任何字节（复制全文 / 保存 / 搜索看到的是完整文档）"
+        );
+        let hits_after: Vec<_> =
+            projectdocs_core::search::find_hits_in_bytes(&pattern, &after, &cancel, 100)
+                .hits
+                .iter()
+                .map(|h| (h.offset, h.len))
+                .collect();
+        assert_eq!(
+            hits_after, hits_before,
+            "折叠不得改变搜索范围：字节命中偏移集合必须完全相同"
+        );
+        // fold margin 的绘制镜像里，第一行有可点的标记。
+        let marks = with_cell(|c| {
+            c.state
+                .as_ref()
+                .map(|s| s.fold_marks.clone())
+                .unwrap_or_default()
+        });
+        assert!(
+            marks.iter().any(|m| m.row == 0 && m.unit == 0 && m.collapsed),
+            "折叠头必须出现在 fold margin 镜像里：{marks:?}"
+        );
+        drop(gate);
+    }
+
+    #[test]
+    fn code_fold_margin_click_toggles_the_fold() {
+        // **验收**：鼠标点 fold margin。这里走的是 `apply_click` 的真实坐标
+        // 分支（x 落在行号槽右缘的 fold margin 里），不是直接调折叠函数。
+        let _serial = crate::outline::outline_reads_lock();
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "code-fold-click",
+            ".rs",
+            b"fn main() {\n    body();\n}\n",
+        );
+        let mut run = run_for_sidebar_tests(&file);
+        open_outline(hwnd_null(), &mut run);
+        assert_eq!(run.outline.as_ref().unwrap().set.count(), 0);
+        // 第 0 屏行、x 落在行号槽右缘的 fold margin 里、y = TEXT_TOP_PAD。
+        let (_, _, gutter_w) = metrics(hwnd_null());
+        let x = gutter_w - view::fold_margin_width(1.0) + 2;
+        apply_click(hwnd_null(), &mut run, x, 4, 1, false, false, false, false);
+        assert_eq!(
+            run.outline.as_ref().unwrap().set.count(),
+            1,
+            "点 fold margin 必须折上"
+        );
+        // 双击的第二次点击不再 toggle（否则双击 = 折 + 立即展开）。
+        apply_click(hwnd_null(), &mut run, x, 4, 2, false, false, false, false);
+        assert_eq!(
+            run.outline.as_ref().unwrap().set.count(),
+            1,
+            "双击第二次不能把刚折上的又展开"
+        );
+        apply_click(hwnd_null(), &mut run, x, 4, 1, false, false, false, false);
+        assert_eq!(
+            run.outline.as_ref().unwrap().set.count(),
+            0,
+            "再点一次必须展开"
+        );
+        drop(gate);
+    }
+
+    #[test]
+    fn code_symbol_outline_click_lands_on_the_definition_line() {
+        // **验收**：符号大纲点击跳转落在真实定义行。
+        let _serial = crate::outline::outline_reads_lock();
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "code-symbols",
+            ".rs",
+            b"use x;\n\npub struct Foo {\n}\n\nimpl Foo {\n    pub fn bar(&self) {\n    }\n}\n",
+        );
+        let mut run = run_for_sidebar_tests(&file);
+        open_outline(hwnd_null(), &mut run);
+        {
+            let nodes = run.outline.as_ref().unwrap().tree.nodes();
+            let names: Vec<_> = nodes.iter().map(|n| n.text.as_str()).collect();
+            assert_eq!(names, vec!["Foo", "Foo", "bar"], "{names:?}");
+            assert_eq!(nodes[2].line, 7, "bar 在文件第 7 行（1 基）");
+        }
+        outline_click(hwnd_null(), &mut run, 2);
+        let caret_line = run
+            .documents
+            .active_mut()
+            .and_then(|b| match (b.opened.doc.as_mut(), b.editing.as_mut()) {
+                (Some(doc), Some(ed)) => ed.editor.caret_line(doc),
+                _ => None,
+            });
+        assert_eq!(caret_line, Some(6), "点击必须落到 bar 的真实定义行（0 基 6）");
+        drop(gate);
+    }
+
+    #[test]
+    fn code_symbol_outline_marks_truncation_at_the_cap() {
+        let _serial = crate::outline::outline_reads_lock();
+        let gate = with_cell_test();
+        let mut src = String::new();
+        for i in 0..(crate::symbols::MAX_SYMBOLS + 100) {
+            src.push_str(&format!("fn f{i}() {{}}\n"));
+        }
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "code-symbols-cap",
+            ".rs",
+            src.as_bytes(),
+        );
+        let mut run = run_for_sidebar_tests(&file);
+        open_outline(hwnd_null(), &mut run);
+        let (len, truncated, title) = {
+            let state = run.outline.as_ref().unwrap();
+            let title = with_cell(|c| {
+                c.state
+                    .as_ref()
+                    .and_then(|s| s.outline.as_ref())
+                    .map(|p| String::from_utf16_lossy(&p.title))
+                    .unwrap_or_default()
+            });
+            (state.tree.len(), state.tree.is_truncated(), title)
+        };
+        assert_eq!(len, crate::symbols::MAX_SYMBOLS);
+        assert!(truncated, "撞符号数上界必须标截断");
+        assert!(title.contains("已截断"), "侧栏标题必须如实标截断：{title}");
+        drop(gate);
+    }
+
+    #[test]
+    fn code_folds_are_remembered_and_safely_reset_after_structure_change() {
+        // **验收**：折叠状态可按文档保存到会话，但重载/外部修改后安全重建。
+        let _serial = crate::outline::outline_reads_lock();
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "code-fold-session",
+            ".rs",
+            b"fn main() {\n    body();\n}\n\nfn other() {\n}\n",
+        );
+        let mut run = run_for_sidebar_tests(&file);
+        open_outline(hwnd_null(), &mut run);
+        {
+            let state = run.outline.as_mut().unwrap();
+            assert!(state.folds.fold_unit(&mut state.set, 0) > 0);
+        }
+        sync_folds(&mut run);
+        remember_active_folds(&mut run);
+        assert_eq!(
+            run.documents.active().unwrap().folded_lines,
+            vec![0],
+            "按文档记住的是折叠头的行号"
+        );
+        // 关掉再开：新会话从折叠行恢复。
+        run.outline = None;
+        open_outline(hwnd_null(), &mut run);
+        assert_eq!(
+            run.outline.as_ref().unwrap().set.count(),
+            1,
+            "重开面板后按行号恢复折叠"
+        );
+        // 结构变化（前面插入一个新函数）→ 单元头变了 → 折叠位图安全清空，
+        // 而不是把旧的第 0 位套到新函数上。
+        {
+            let doc = run.documents.active_mut().unwrap().doc_mut().unwrap();
+            let len = doc.len();
+            doc.replace(0, len, b"fn inserted() {\n}\n\nfn main() {\n    body();\n}\n\nfn other() {\n}\n")
+                .unwrap();
+            doc.end_edit();
+        }
+        run.outline_dirty = true;
+        refresh_outline(&mut run);
+        assert_eq!(
+            run.outline.as_ref().unwrap().set.count(),
+            0,
+            "结构变化后不得沿用旧位图"
+        );
+        assert!(run.outline.as_ref().unwrap().folds.is_identity(), "默认全展开");
+        drop(gate);
+    }
+
+    #[test]
+    fn code_fold_plus_wrap_uses_the_same_visible_segment_table() {
+        // **C3**：折叠与软换行同时开，光标 / 命中 / 滚动读同一张可见段表。
+        let _serial = crate::outline::outline_reads_lock();
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "code-fold-wrap",
+            ".rs",
+            b"fn main() {\n    abcdefghij\n}\nfn other() {\n}\n",
+        );
+        let mut run = run_for_sidebar_tests(&file);
+        run.documents
+            .active_mut()
+            .unwrap()
+            .opened
+            .view
+            .set_wrap(Some(4));
+        open_outline(hwnd_null(), &mut run);
+        {
+            let state = run.outline.as_mut().unwrap();
+            assert!(state.folds.fold_unit(&mut state.set, 0) > 0);
+        }
+        sync_folds(&mut run);
+        let grid = crate::caret::Grid {
+            top_line: 0,
+            page_rows: 4,
+            columns: 80,
+        };
+        let page = caret_page_now(&mut run, &grid);
+        let crate::caret::Page::Visual(rows) = page else {
+            panic!("代码折叠 + 软换行必须给出 Page::Visual，得到 {page:?}");
+        };
+        assert!(rows.iter().all(|r| r.line != 1), "被折的 body 不得出现在可见段表：{rows:?}");
+        let targets = run
+            .outline
+            .as_ref()
+            .unwrap()
+            .folds
+            .page_targets(0, 6)
+            .expect("折叠生效");
+        assert!(!targets.contains(&1), "可见缓冲行表也必须跳过 body：{targets:?}");
+        let composed = {
+            let buf = run.documents.active_mut().unwrap();
+            let mut src = crate::editor::DocSource::new(buf.opened.doc.as_mut().unwrap());
+            crate::visual::compose_visible_rows(&targets, 4, &mut src)
+        };
+        assert_eq!(
+            composed.iter().map(|r| (r.line, r.seg_index)).collect::<Vec<_>>(),
+            rows.iter().map(|r| (r.line, r.seg_index)).collect::<Vec<_>>(),
+            "caret 与滚动合成必须读同一张表"
+        );
+        // 最终绘制行（选区 / 命中 / 高亮都读它）也不能含有被折的 body。
+        let folds = run.outline.as_ref().map(|s| &s.folds);
+        let rendered = {
+            let buf = run.documents.active_mut().unwrap();
+            rebuild_viewport(
+                buf.opened.doc.as_mut().unwrap(),
+                &mut buf.opened.view,
+                0,
+                0,
+                0,
+                4,
+                4,
+                folds,
+                None,
+            )
+            .unwrap()
+        };
+        assert!(rendered.iter().all(|r| r.line_no != 1), "{rendered:?}");
+        assert!(rendered.iter().any(|r| r.line_no == 0));
+        drop(gate);
+    }
+
+    #[test]
+    fn fold_current_targets_the_innermost_code_block() {
+        let _serial = crate::outline::outline_reads_lock();
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "code-fold-current",
+            ".rs",
+            b"fn main() {\n    if x {\n        body();\n    }\n}\n",
+        );
+        let mut run = run_for_sidebar_tests(&file);
+        open_outline(hwnd_null(), &mut run);
+        assert_eq!(run.outline.as_ref().unwrap().units.len(), 2);
+        // 光标放到 `body();` 那一行（第 2 行，0 基）。
+        let offset = run
+            .documents
+            .active_mut()
+            .and_then(|b| b.opened.doc.as_mut())
+            .and_then(|d| d.offset_of_line(2))
+            .unwrap();
+        run.documents.active_mut().unwrap().editing.as_mut().unwrap().editor =
+            crate::editor::Editor::new(offset, b"\n", false);
+        assert!(fold_key(hwnd_null(), &mut run, FoldAction::Current));
+        let state = run.outline.as_ref().unwrap();
+        assert_eq!(state.set.count(), 1, "只折最内层，不折外层");
+        assert!(state.folds.is_collapsed(1).is_some(), "折的是 if 那一层");
+        assert!(state.folds.is_collapsed(0).is_none(), "外层 fn 仍然展开");
+        drop(gate);
+    }
+
+    #[test]
     fn refollow_unfolds_a_block_that_hides_the_caret() {
         // `OUTLINE_READS` 是进程级计数器：本测试真读一次，必须与启动路径的零读取断言串行。
         let _serial = crate::outline::outline_reads_lock();
@@ -35664,11 +36392,3 @@ pub fn dbg_log(msg: &str) {
         let _ = writeln!(f, "{msg}");
     }
 }
-
-
-
-
-
-
-
-

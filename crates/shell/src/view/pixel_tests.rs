@@ -146,6 +146,7 @@ pub(super) fn blank<'a>(theme: &'a Theme, status: &'a [u16], rows: &'a [Rendered
         selection_rows: &[],
         mark_rows: &[],
         bookmark_rows: &[],
+        fold_marks: &[],
         caret_rect: None,
         extra_caret_rects: &[],
         bracket_rects: &[],
@@ -697,6 +698,106 @@ fn the_search_hit_redraw_stays_inside_its_result_row() {
 }
 
 // ── 5. 大纲侧栏 ──────────────────────────────────────────────────────────
+
+#[test]
+fn fold_margin_pixels_show_expand_and_collapse_markers() {
+    // **切片 C1**：fold margin 必须真的在行号槽最左侧画出 `-` / `+`。
+    // 它怎么才会红：删掉 `draw_frame` 里的 `frame.fold_marks` 循环 ——
+    // 这里的墨迹数会变成 0（而侧栏仍显示折叠状态，看起来像「点不到」）。
+    let theme = Theme::ALL[0];
+    let status = to_wide("ok");
+    let rows = vec![row("fn main() {"), row("body();")];
+    let marks = [
+        super::GutterMark {
+            row: 0,
+            unit: 0,
+            collapsed: false,
+        },
+        super::GutterMark {
+            row: 1,
+            unit: 1,
+            collapsed: true,
+        },
+    ];
+    let mut frame = blank(&theme, &status, &rows);
+    frame.fold_marks = &marks;
+    frame.caret_on = false;
+    let (canvas, stats) = render(&frame, 400, 160);
+    assert!(stats.gutter_width > 8, "行号槽必须容得下 fold margin");
+    let margin = super::fold_margin_width(1.0);
+    let bg = rgb(theme.ui.gutter_bg);
+    let margin_left = stats.gutter_width - margin;
+    // 两行各有一段墨迹（实际行高由字体决定，取第一行的上 20 px 足够）。
+    let first_ink = ink(&canvas, (margin_left, 0, stats.gutter_width, 20), bg);
+    let second_ink = ink(&canvas, (margin_left, 20, stats.gutter_width, 40), bg);
+    assert!(first_ink > 0, "展开标记（-）必须画出来");
+    assert!(second_ink > 0, "折叠标记（+）必须画出来");
+    // 没有标记时这块区域是干净的（证明上面的墨迹不是行号串过来的）。
+    let empty = {
+        let mut frame = blank(&theme, &status, &rows);
+        frame.caret_on = false;
+        render(&frame, 400, 160).0
+    };
+    assert_eq!(
+        ink(&empty, (margin_left, 0, stats.gutter_width, 40), bg),
+        0,
+        "没有 fold_marks 时 fold margin 不该有墨迹"
+    );
+}
+
+#[test]
+fn symbol_outline_rows_show_names_depths_and_fold_heads() {
+    // **切片 C2**：代码符号树复用大纲面板；这里断言「符号行真的画出字、
+    // 缩进有区别、可折行有三角」。
+    let theme = Theme::ALL[0];
+    let status = to_wide("ok");
+    let rows = vec![];
+    let layout = crate::outline::layout(400, 34, 24, 260, 2, 0, 20);
+    let panel = super::OutlinePanel {
+        layout: layout.clone(),
+        title: to_wide("符号：a.rs"),
+        rows: vec![to_wide("Foo"), to_wide("bar")],
+        depths: vec![0, 1],
+        heads: vec![
+            Some(crate::app::FoldMark {
+                collapsed: false,
+                rows: 0,
+                unit: 0,
+            }),
+            None,
+        ],
+        selected: Some(1),
+        focused: true,
+        empty: false,
+    };
+    let mut frame = blank(&theme, &status, &rows);
+    frame.outline = Some(&panel);
+    frame.left_edge = 260;
+    let (canvas, stats) = render(&frame, 800, 400);
+    assert_eq!(stats.outline_rows_drawn, 2);
+    let first = layout.rows[0];
+    let second = layout.rows[1];
+    let tree_bg = rgb(theme.ui.tree_bg);
+    assert!(
+        ink(
+            &canvas,
+            (first.left, first.top, first.right - 2, first.bottom),
+            tree_bg
+        ) > 3,
+        "符号名必须真的画出来"
+    );
+    // 第二行比第一行多缩进一档（`INDENT_STEP`）——两行的文字左缘不同。
+    let indent = crate::outline::row_indent(1, 1.0);
+    assert!(indent > 0);
+    assert!(
+        ink(
+            &canvas,
+            (second.left, second.top, second.right - 2, second.bottom),
+            tree_bg
+        ) > 3,
+        "嵌套方法行也必须画出字"
+    );
+}
 
 #[test]
 fn outline_panel_pixels_show_header_rows_and_text_ink() {

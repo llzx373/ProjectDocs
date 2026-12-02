@@ -727,8 +727,10 @@ pub struct CommandContext {
     pub outline_open: bool,
     /// 预览开着。
     pub preview_open: bool,
-    /// 当前文档是 Markdown（大纲 / 预览可用）。
+    /// 当前文档是 Markdown（预览可用）。
     pub markdown: bool,
+    /// **切片 C2**：当前文档可以显示结构化侧栏（Markdown 标题树或代码符号树）。
+    pub structure: bool,
     /// 软换行开着。
     pub wrap: bool,
     /// 当前工作区已显式允许编辑。
@@ -770,7 +772,8 @@ pub fn enabled(command: Command, ctx: &CommandContext) -> bool {
         }
         Command::ProjectSearch => ctx.has_workspace,
         Command::ToggleSidebar => true,
-        Command::ToggleOutline | Command::TogglePreview => ctx.markdown,
+        Command::ToggleOutline => ctx.structure,
+        Command::TogglePreview => ctx.markdown,
         Command::ToggleWrap => ctx.has_doc,
         Command::NextTheme => true,
         Command::GotoLine => ctx.has_doc,
@@ -813,7 +816,8 @@ pub fn disabled_reason(command: Command, ctx: &CommandContext) -> Option<&'stati
         | Command::ToggleCase
         | Command::ToggleWord => "搜索条没开或没有文档",
         Command::ProjectSearch | Command::QuickOpen => "没有可搜索的工作区",
-        Command::ToggleOutline | Command::TogglePreview => "只对 Markdown 文档可用",
+        Command::ToggleOutline => "需要一份文本或代码文档",
+        Command::TogglePreview => "只对 Markdown 文档可用",
         Command::CopyFileName | Command::CopyFullPath => "没有当前文档",
         _ => "当前没有可用的文档",
     })
@@ -954,8 +958,8 @@ pub const MENU_LESS_KEYS: &[(&str, &str)] = &[
          而标签列表本来就在标题行的溢出钮里",
     ),
     (
-        "Shift+Alt+1 / Shift+Alt+0",
-        "大纲整折 / 整展；属于大纲侧栏的上下文菜单，六张主菜单里没有这一族",
+        "Shift+Alt+1/9/0、Ctrl+Shift+[/]",
+        "大纲 / 符号面板的整折、整展与当前层；属于侧栏上下文，六张主菜单里没有这一族",
     ),
     (
         "Ctrl+↑ / Ctrl+↓",
@@ -973,6 +977,7 @@ mod tests {
             tab_count: 3,
             has_workspace: true,
             markdown: true,
+            structure: true,
             ..CommandContext::default()
         }
     }
@@ -1113,6 +1118,7 @@ mod tests {
         assert!(enabled(Command::Quit, &c), "退出永远可用");
         assert!(!enabled(Command::Undo, &c));
         c.has_doc = true;
+        c.structure = true;
         c.tab_count = 2;
         c.can_undo = true;
         c.has_selection = true;
@@ -1126,10 +1132,12 @@ mod tests {
         assert!(enabled(Command::CollapseCursors, &c));
         assert!(enabled(Command::FindNext, &c));
         assert!(enabled(Command::ToggleRegex, &c));
-        // Markdown 关掉 → 大纲 / 预览不可用；文件树仍然可用（它不依赖语言）。
+        // Markdown 关掉 → 预览不可用；符号大纲对代码文档仍然可用。
         c.markdown = false;
-        assert!(!enabled(Command::ToggleOutline, &c));
+        assert!(enabled(Command::ToggleOutline, &c), "代码文档也有符号大纲");
         assert!(!enabled(Command::TogglePreview, &c));
+        c.structure = false;
+        assert!(!enabled(Command::ToggleOutline, &c));
         assert!(enabled(Command::ToggleSidebar, &c));
     }
 

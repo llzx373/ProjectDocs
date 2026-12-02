@@ -52,6 +52,12 @@ use projectdocs_core::StartupTrace;
 mod app;
 mod args;
 mod caret;
+// **ROADMAP 切片 C1**：语言折叠的纯逻辑 —— `{}` / `begin-end` / 缩进三种规则，
+// 有界样本 + 有界区间数。它不认识 Win32 / Document，输出直接交给 `fold::Folds`。
+mod codefold;
+// **ROADMAP 切片 C2**：代码符号大纲的轻量解析（函数 / 方法 / 类 / 模块 / 标题），
+// 与 `@符号` 的跨文件模糊入口是两件事：这里只解析**当前文档**，输出到左侧栏。
+mod symbols;
 // **阶段四 1.1c**：视觉行映射 —— 「缓冲行里的字节/列」⇄「屏幕第几行」。软换行
 // 接进实时编辑器之后，光标 / 选区 / 点击 / 滚动都只能走这张表（单一换算点）。
 // 不换行时它退化成 `line - top_line`，于是 1.1 之前的逐字节等价仍然成立。

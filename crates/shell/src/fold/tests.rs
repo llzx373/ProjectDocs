@@ -818,6 +818,102 @@ fn same_outline_as_detects_a_changed_node_table() {
 }
 
 // ══════════════════════════════════════════════════════════════════════
+// 切片 C1：通用单元表（语言折叠）
+// ══════════════════════════════════════════════════════════════════════
+
+fn code_units() -> Vec<Unit> {
+    vec![
+        Unit { head: 0, last: 5, level: 1, foldable: true },
+        Unit { head: 1, last: 3, level: 2, foldable: true },
+        Unit { head: 7, last: 8, level: 1, foldable: true },
+    ]
+}
+
+fn code_folds() -> Folds {
+    let mut folds = Folds::new();
+    let set = FoldSet::new();
+    folds.rebuild_units(&code_units(), 9, &set, |_, want| (want, false));
+    folds
+}
+
+#[test]
+fn generic_units_fold_exactly_like_markdown_units() {
+    let mut folds = code_folds();
+    let mut set = FoldSet::new();
+    assert!(folds.fold_unit(&mut set, 0) > 0);
+    folds.rebuild_units(&code_units(), 9, &set, |_, want| (want, false));
+    // 外层 0..5 藏住 1..=5 五行；第二个单元 7..8 仍然可折。
+    assert_eq!(folds.hidden(), 5);
+    assert_eq!(folds.disp(0), 0, "折叠头可见");
+    assert_eq!(folds.disp(1), 6, "折叠头之后直接到第 6 行");
+    assert_eq!(folds.screen_of(6), 1);
+    assert!(folds.hiding(3).is_some());
+    assert_eq!(folds.resolve(3).map(|(head, _)| head), Some(0));
+}
+
+#[test]
+fn unit_at_head_is_line_based_not_node_index() {
+    let folds = code_folds();
+    assert_eq!(folds.unit_at_head(0), Some(0));
+    assert_eq!(folds.unit_at_head(1), Some(1));
+    assert_eq!(folds.unit_at_head(2), None, "body 行不是折叠头");
+    assert_eq!(folds.unit_at_head(7), Some(2));
+    assert_eq!(folds.unit_at_head(99), None);
+}
+
+#[test]
+fn fold_current_picks_the_innermost_block() {
+    let mut folds = code_folds();
+    let mut set = FoldSet::new();
+    assert_eq!(folds.fold_current(&mut set, 2), 1, "第 2 行在 if 体里");
+    assert!(set.is_folded(1), "折的是内层 if");
+    assert!(!set.is_folded(0), "外层 fn 不动");
+    // 先展开内层（此时外层没折，光标可见）。
+    assert!(folds.unfold_current(&mut set, 2), "展开当前内层");
+    assert!(!set.is_folded(1));
+    // 第 0 行的当前层是外层 fn 本身；折上之后再展开光标处会先揭示外层。
+    assert_eq!(folds.fold_current(&mut set, 0), 1);
+    assert!(set.is_folded(0));
+    folds.rebuild_units(&code_units(), 9, &set, |_, want| (want, false));
+    assert!(folds.unfold_current(&mut set, 2), "展开藏住光标的祖先");
+    assert!(!set.is_folded(0));
+    assert!(!set.is_folded(1));
+}
+
+#[test]
+fn unfold_current_reveals_the_ancestors_that_hide_the_caret() {
+    // 光标在 body 里、外层 fn 折着：按「展开当前层」必须先把外层解开，
+    // 否则解开一个看不见的内层块，屏幕毫无变化。
+    let mut folds = code_folds();
+    let mut set = FoldSet::new();
+    assert!(folds.fold_unit(&mut set, 0) > 0);
+    folds.rebuild_units(&code_units(), 9, &set, |_, want| (want, false));
+    assert!(folds.hiding(2).is_some());
+    assert!(folds.unfold_current(&mut set, 2));
+    assert_eq!(set.count(), 0, "外层祖先与内层块都该被展开");
+}
+
+#[test]
+fn fold_all_and_unfold_all_cover_generic_units() {
+    let folds = code_folds();
+    let mut set = FoldSet::new();
+    assert_eq!(folds.fold_all(&mut set), 3);
+    assert_eq!(set.count(), 3);
+    assert_eq!(folds.unfold_all(&mut set), 3);
+    assert_eq!(set.count(), 0);
+}
+
+#[test]
+fn same_units_as_notices_endpoint_changes() {
+    let folds = code_folds();
+    assert!(folds.same_units_as(&code_units(), 9));
+    let mut changed = code_units();
+    changed[1].last = 4;
+    assert!(!folds.same_units_as(&changed, 9), "终点变了必须重算");
+    assert!(!folds.same_units_as(&code_units(), 10), "总行数变了必须重算");
+}
+
+// ══════════════════════════════════════════════════════════════════════
 // 工具：一个最小的 `TextSource`（把字符串当文档）
 // ══════════════════════════════════════════════════════════════════════
 

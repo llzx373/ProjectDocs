@@ -6,6 +6,44 @@
 
 ## [未发布]
 
+### 新增：代码阅读（ROADMAP 切片 C：语言折叠 / 符号大纲 / 坐标合成）
+
+- **C1 语言折叠**：新增纯逻辑模块 `crates/shell/src/codefold.rs`（零 Win32 / 零 HWND /
+  零 `Document`）。三种规则：`{}`（Rust / C / C++ / Go / Java / JS / TS / C# / PHP 及其它
+  C 系）、`begin-end`（Ruby / Lua / Ada）、缩进（Python 与没有专用规则的语言按缩进
+  近似；Python 要求上一行以 `:` 结尾，续行参数不折）。可折区间交给 `fold::Folds::rebuild_units`
+  —— 与 Markdown 标题折叠共用同一张「显示行 ⇄ 缓冲行」映射，所以软换行、光标、选区、
+  命中、滚动、refollow 仍走同一张可见段表（C3）。
+- **键位与 fold margin**：`Shift+Alt+1` 折到一级、`Shift+Alt+9` 折全部、`Shift+Alt+0`
+  全展、`Ctrl+Shift+[` / `]` 折 / 展光标所在当前层。正文行号槽右缘（行号与正文之间）的 10 px 画 `+` / `-`，
+  单击折/展（命中与绘制共用 `view::FOLD_MARGIN_WIDTH` 与 `view::fold_margin_width`）。
+  侧栏标题在非 Top 10 语言上标实际近似方式。
+- **C2 符号大纲**：新增纯逻辑模块 `crates/shell/src/symbols.rs`。`Ctrl+Shift+O` 对代码
+  文件显示函数 / 方法 / 类 / 结构 / 接口 / trait / 模块 / 常量；复用现有左侧栏、键盘导航、
+  三角折叠与点击跳转（`Symbol::line` 是真实定义行，1 基）。判据是行首声明 + 注释/字符串
+  排除；调用 / 控制流 / 原型不算，一行最多一个。Markdown 仍是标题树；`@符号` 仍是快速
+  打开里的跨文件模糊入口。未覆盖语言用通用声明表，标题标实际近似方式。
+- **有界**：语言折叠 1 MiB 样本 / 4096 区间 / 单行 4 KiB；符号 2000 个 / 1 MiB / 4 KiB。
+  撞界 `truncated`，侧栏标题标「已截断」；不完整样本里未闭合的折叠区间直接丢弃。
+- **会话与安全重建**：折叠头按**行号**进既有 v2 会话；重新打开面板按行号恢复。编辑 /
+  重载后从内存重解析，折叠单元表变化时清空位图（不把旧的第 N 位套到新块上）。
+- **验收**：新增 27 条 `codefold` 单测、17 条 `symbols` 单测、6 条 `fold` 通用单元测试、
+  8 条 app 断言（折叠不改字节/撤销/全文读取、被折叠目标提示、fold margin 点击、符号
+  跳真实行、符号截断、会话恢复与结构变化重建、代码折叠 × 软换行同一张表、当前层折叠）
+  与 2 条内存 DIB 像素断言（fold margin、符号大纲行）。**红法**：非 Markdown 打开面板在
+  旧代码上直接返回、fold margin 循环在旧绘制路径不存在、注释/字符串排除删除会让
+  `braces_in_comments_and_strings_do_not_fold` / `comments_and_strings_do_not_produce_symbols`
+  变红。
+- **如实边界**：折叠数据与符号面板同一次有界读取（按 `Ctrl+Shift+O` 才有，关面板即全展）；
+  fold margin 依赖行号槽；缩进回退可能把多行参数折成块；符号解析不是 LSP / tree-sitter，
+  不区分作用域、不展开宏。**折叠只影响视图：任何「折叠后保存少了内容」都是 bug。**
+- **审查修正（lead 2026-12-02）**：`begin-end` 开块词只认行首（`do` / `function` 允许
+  行中），Ruby 修饰 `if/unless/while/for/case` 不再开假块，Ada 的 `begin` 不再开块；
+  JS/TS 反引号模板串、Java `"""`、C# `@"…"`、Go 反引号支持跨行；未覆盖语言标题按实际
+  规则标「花括号近似 / begin-end 近似 / 缩进回退」；恰好 4096 区间 / 2000 符号不再误标
+  「已截断」；fold margin 双击只 toggle 一次；面板关闭时 `outline_dirty` 不触发解析。
+  **明确不覆盖** PHP heredoc / Rust 原始字符串 / JS 正则字面量里的括号。
+
 ### 新增：跨文件替换（ROADMAP 切片 B：清单 / 预览 / 应用 / 失败清单）
 
 - **B1 清单**：项目搜索条里 `Ctrl+H` 打开「替换为」。`Alt+Enter` 扫描工作区并给出
@@ -4756,12 +4794,3 @@
 - 首帧指标口径需重新定义（80 ms 是总预算，非业务预算），见 [GUI-DEV-MODE.md §6.1](research/gui-mode/GUI-DEV-MODE.md)
 - ~~设备创建原因未定位~~ → 已定位为硬件驱动实例初始化；待**异机复测**排除「本机驱动特有」
 - ~~winit `set_visible` 贵 70 ms 原因未定位~~ → 已归因，见 [Q-INVESTIGATION.md §2](research/gui-mode/Q-INVESTIGATION.md)
-
-
-
-
-
-
-
-
-

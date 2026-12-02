@@ -728,7 +728,7 @@ fn build_tree(nodes: &mut [Node]) {
 /// [`parse`] 一次算完的 —— 因为「读全文」这件事只有一个入口（[`read_file`]），
 /// 而它只在用户按 `Ctrl+Shift+O` 之后发生。于是「启动时它不存在」是一个
 /// `Option` 的 `None`，而不是一段「提前返回」的逻辑。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tree {
     /// 标题节点（行号升序）。
     nodes: Vec<Node>,
@@ -736,8 +736,26 @@ pub struct Tree {
     truncated: bool,
     /// 文件比 [`MAX_BYTES`] 大吗（只用于把「截断」说得更准确）。
     bytes_truncated: bool,
+    /// 空树时侧栏画的那一行占位文字。
+    ///
+    /// Markdown 是「（这个文件里没有标题）」，代码符号树是
+    /// 「（这个文件里没有符号）」—— 两者共用同一套行布局与虚拟化，只有这一句
+    /// 不同。
+    placeholder: &'static str,
     /// 解析花了多久（诊断：`PDC_DEBUG_OUTLINE=1` 与 `--outline-probe` 印它）。
     pub parse_us: u64,
+}
+
+impl Default for Tree {
+    fn default() -> Self {
+        Self {
+            nodes: Vec::new(),
+            truncated: false,
+            bytes_truncated: false,
+            placeholder: PLACEHOLDER,
+            parse_us: 0,
+        }
+    }
 }
 
 impl Tree {
@@ -749,7 +767,27 @@ impl Tree {
             nodes,
             truncated: nodes_truncated || bytes_truncated,
             bytes_truncated,
+            placeholder: PLACEHOLDER,
             parse_us: t0.elapsed().as_micros() as u64,
+        }
+    }
+
+    /// **切片 C2**：用现成的节点表建一棵树（代码符号树的入口）。
+    ///
+    /// 节点表的 `parent` / `depth` 由调用方（`symbols`）算好，本函数**不**再调
+    /// [`build_tree`]：符号层级来自花括号 / 缩进，不是 Markdown 的标题级数。
+    pub fn from_nodes(
+        nodes: Vec<Node>,
+        truncated: bool,
+        placeholder: &'static str,
+        parse_us: u64,
+    ) -> Self {
+        Self {
+            nodes,
+            truncated,
+            bytes_truncated: truncated,
+            placeholder,
+            parse_us,
         }
     }
 
@@ -810,7 +848,7 @@ impl Tree {
             return vec![OutlineRow {
                 index: usize::MAX,
                 depth: 0,
-                text: PLACEHOLDER.to_string(),
+                text: self.placeholder.to_string(),
                 line: 0,
             }];
         }

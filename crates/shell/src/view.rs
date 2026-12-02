@@ -121,6 +121,16 @@ const GUTTER_MIN_WIDTH: i32 = 5 * 8;
 const GUTTER_PADDING: i32 = 10;
 /// 正文区左侧内边距（行号槽之后）。
 const TEXT_LEFT_PAD: i32 = 6;
+/// **切片 C1**：fold margin 的**逻辑宽度**（96 DPI），取行号槽右侧内边距那一格。
+///
+/// 放在右缘而不是最左侧：行号是右对齐的，五位数在 200% 缩放下会从左缘铺满
+/// 整条槽；右侧那一段是 `GUTTER_PADDING`，在所有 DPI 下都空着。
+pub const FOLD_MARGIN_WIDTH: i32 = GUTTER_PADDING;
+
+/// **切片 C1**：fold margin 的物理宽度（绘制与命中共用）。
+pub fn fold_margin_width(scale: f32) -> i32 {
+    scale_px(FOLD_MARGIN_WIDTH, scale)
+}
 /// 正文区顶部内边距。
 const TEXT_TOP_PAD: i32 = 4;
 /// 光标宽度（像素）。
@@ -496,6 +506,24 @@ pub struct SearchButton {
 }
 
 /// 一帧要画什么。
+/// **ROADMAP 切片 C1**：正文行号槽右缘的 fold margin 标记。
+///
+/// # 为什么是「行 + 单元 + 折没折」而不是一个三角形列表
+///
+/// 绘制要知道画在第几行、画 `+` 还是 `-`；点击命中要知道点的是哪个单元。
+/// 三者都由 `app::refresh_fold_marks` 从 `fold::Plane::foldable` 算好 ——
+/// `WM_PAINT` 读不到 `WindowRun`，所以它只读这个镜像。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GutterMark {
+    /// 这一屏的第几行（0 基）。
+    pub row: u32,
+    /// 折叠单元下标。
+    pub unit: usize,
+    /// 折上了吗（`+` = 折上，`-` = 展开）。
+    pub collapsed: bool,
+}
+
+/// 一帧的绘制输入。字段文档见各自的类型。
 pub struct Frame<'a> {
     /// 状态栏那一行（已格式化好的 UTF-16）。
     pub status: &'a [u16],
@@ -586,6 +614,11 @@ pub struct Frame<'a> {
     /// 行号槽右缘画一条短竖条。与 `selection_rows` 同一条纪律：`app` 算好、`view`
     /// 只填矩形。
     pub bookmark_rows: &'a [u32],
+    /// **ROADMAP 切片 C1**：行号槽右缘的 fold margin 标记。
+    ///
+    /// 与 `bookmark_rows` 同一条纪律：`app` 算好屏幕行与折/展状态，`view` 只画。
+    /// 空切片 = 没有可折单元（或面板没开）—— 那时绘制路径与 C1 之前逐字节相同。
+    pub fold_marks: &'a [GutterMark],
     /// **P4b**：光标矩形的像素位置（相对正文区左上角）：`(x, y, 宽, 高)`。
     ///
     /// `None` = 不画光标（没有打开文件 / 光标不在视口里）。它由
@@ -3894,6 +3927,32 @@ pub fn draw_frame(
                             None,
                         );
                     }
+                    // **ROADMAP 切片 C1**：fold margin。行号槽右缘 10 px
+                    // （`app::fold_margin_width` 用同一个逻辑宽度做命中）画
+                    // `+` / `-`：`+` = 这一行下面折着，`-` = 可折但展开。
+                    //
+                    // 用字形而不是三角形：GDI 的多边形要走画笔/画刷两条资源，
+                    // 而像素验收只需要「这里有墨迹、颜色是 gutter_fg」。行号字体
+                    // 已经选进 HDC，复用它可以少一次 `SelectObject`。
+                    for mark in frame.fold_marks {
+                        let row = mark.row as usize;
+                        if row >= draw_n || row < cover {
+                            continue;
+                        }
+                        let y = text_top + mark.row as i32 * geo.row_h + geo.cell_off;
+                        let glyph: [u16; 1] = [if mark.collapsed { b'+' as u16 } else { b'-' as u16 }];
+                        let _ = SetTextColor(hdc, COLORREF(ui.gutter_fg));
+                        let _ = ExtTextOutW(
+                            hdc,
+                            gutter_x - scale_px(GUTTER_PADDING, scale) + scale_px(2, scale),
+                            y,
+                            Default::default(),
+                            None,
+                            windows::core::PCWSTR(glyph.as_ptr()),
+                            1,
+                            None,
+                        );
+                    }
                     SelectObject(hdc, old_gutter);
                 }
 
@@ -7057,7 +7116,3 @@ mod tests {
         }
     }
 }
-
-
-
-
