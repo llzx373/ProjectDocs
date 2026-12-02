@@ -725,6 +725,192 @@ fn search_last_finds_the_tail_hit() {
     assert_eq!(last.offset, last_at as u64, "反向扫描必须给出最后一处");
 }
 
+// ── 跨文件替换（ROADMAP 切片 B）：内存字节上的搜索与替换 ──────────────────
+
+#[test]
+fn find_hits_in_bytes_finds_every_hit_and_caps_honestly() {
+    let bytes = b"alpha beta alpha";
+    let p = Pattern::from_str("alpha", SearchOptions::case_only()).unwrap();
+    let cancel = AtomicBool::new(false);
+    let set = find_hits_in_bytes(&p, bytes, &cancel, 100);
+    assert_eq!(
+        set.hits,
+        vec![
+            Hit { offset: 0, len: 5 },
+            Hit { offset: 11, len: 5 },
+        ],
+        "偏移必须是字节偏移、按升序、互不重叠"
+    );
+    assert!(!set.truncated, "没有撞上界就不能说截断");
+    assert!(!set.cancelled);
+
+    let capped = find_hits_in_bytes(&p, bytes, &cancel, 1);
+    assert_eq!(capped.hits.len(), 1, "max_hits 是收下处数的上界");
+    assert!(capped.truncated, "还有命中没交出来时必须标截断");
+}
+
+#[test]
+fn find_hits_in_bytes_honours_whole_word_and_case_folding() {
+    let bytes = b"file myfile FILE";
+    let word = Pattern::from_str("file", SearchOptions { case_sensitive: false, whole_word: true, regex: false }).unwrap();
+    let cancel = AtomicBool::new(false);
+    let set = find_hits_in_bytes(&word, bytes, &cancel, 100);
+    assert_eq!(
+        set.hits.iter().map(|h| h.offset).collect::<Vec<_>>(),
+        vec![0, 12],
+        "`myfile` 里的 file 不是全词命中；大小写不敏感要同时命中 FILE"
+    );
+}
+
+#[test]
+fn find_hits_in_bytes_stops_when_cancelled() {
+    let bytes = b"TODO TODO TODO";
+    let p = Pattern::from_str("TODO", SearchOptions::case_only()).unwrap();
+    let cancel = AtomicBool::new(true);
+    let set = find_hits_in_bytes(&p, bytes, &cancel, 100);
+    assert!(set.cancelled, "置位的取消标志必须先于第一处命中被看到");
+    assert!(set.hits.is_empty());
+    assert!(!set.truncated, "取消与截断是两种不同的结果");
+}
+
+/// 读取通道在**第一次窗口读完之后**置取消 —— 模拟 `Searcher::next()` 内部看到取消：
+/// 它清 `pending` 并返回 `None`，不会经过调用方循环顶部的检查。
+struct CancelAfterRead<'a> {
+    bytes: &'a [u8],
+    cancel: &'a AtomicBool,
+    fired: bool,
+}
+
+impl WindowReader for CancelAfterRead<'_> {
+    fn read_window(&mut self, from: ByteOffset, to: ByteOffset, out: &mut Window) -> usize {
+        out.bytes.clear();
+        out.from = from;
+        let from = from.min(self.bytes.len() as ByteOffset) as usize;
+        let to = to.min(self.bytes.len() as ByteOffset) as usize;
+        if from >= to {
+            return 0;
+        }
+        out.bytes.extend_from_slice(&self.bytes[from..to]);
+        if !self.fired {
+            self.fired = true;
+            self.cancel.store(true, Ordering::Relaxed);
+        }
+        out.bytes.len()
+    }
+
+    fn total(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+}
+
+#[test]
+fn find_hits_in_bytes_reports_a_cancel_raised_inside_the_engine_and_drops_partial_hits() {
+    let bytes = b"TODO TODO TODO";
+    let p = Pattern::from_str("TODO", SearchOptions::case_only()).unwrap();
+    let cancel = AtomicBool::new(false);
+    let reader = CancelAfterRead {
+        bytes,
+        cancel: &cancel,
+        fired: false,
+    };
+    let set = find_hits_with_reader(reader, &p, &cancel, 100);
+    assert!(
+        set.cancelled,
+        "取消发生在 next() 内部时也必须如实报 cancelled"
+    );
+    assert!(set.hits.is_empty(), "取消时部分命中必须作废（不能拿半份清单重写）");
+    assert!(!set.truncated, "取消与截断是两种不同的结果");
+}
+
+#[test]
+fn find_hits_in_bytes_crosses_the_one_mib_window_boundary() {
+    // `Scan::step` 固定按 1 MiB 滑窗；把 6 字节的匹配串放在边界前 2 字节，
+    // 它有一半在第一个窗口、一半在回退区。字面量与正则各走一遍。
+    let boundary = WINDOW as usize;
+    let at = boundary - 2;
+    for regex in [false, true] {
+        let mut bytes = vec![b'x'; boundary * 2];
+        bytes[at..at + 6].copy_from_slice(b"needle");
+        let p = Pattern::from_str(
+            "needle",
+            if regex {
+                SearchOptions::regex()
+            } else {
+                SearchOptions::case_only()
+            },
+        )
+        .unwrap();
+        let cancel = AtomicBool::new(false);
+        let set = find_hits_in_bytes(&p, &bytes, &cancel, 10);
+        assert_eq!(
+            set.hits,
+            vec![Hit {
+                offset: at as u64,
+                len: 6
+            }],
+            "regex={regex}：跨 1 MiB 窗口边界的命中不能漏"
+        );
+        assert!(!set.truncated);
+        assert!(!set.cancelled);
+    }
+}
+
+#[test]
+fn find_hits_in_bytes_truncates_across_window_boundaries() {
+    let boundary = WINDOW as usize;
+    let mut bytes = vec![b'x'; boundary * 2];
+    bytes[0..6].copy_from_slice(b"needle");
+    let at = boundary - 2;
+    bytes[at..at + 6].copy_from_slice(b"needle");
+    let last = boundary + 100;
+    bytes[last..last + 6].copy_from_slice(b"needle");
+    let p = Pattern::from_str("needle", SearchOptions::case_only()).unwrap();
+    let cancel = AtomicBool::new(false);
+    let set = find_hits_in_bytes(&p, &bytes, &cancel, 2);
+    assert_eq!(set.hits.len(), 2, "只收前两处");
+    assert_eq!(set.hits[1].offset, at as u64, "第二处在窗口边界上");
+    assert!(set.truncated, "第三处还在后面的窗口里，必须标截断");
+    assert!(!set.cancelled);
+}
+
+#[test]
+fn replace_in_bytes_expands_captures_exactly_like_the_document_path() {
+    let bytes = b"mail a@b and c@d end";
+    let p = Pattern::from_str("(\\w+)@(\\w+)", SearchOptions::regex()).unwrap();
+    let cancel = AtomicBool::new(false);
+    let set = find_hits_in_bytes(&p, bytes, &cancel, 100);
+    assert_eq!(set.hits.len(), 2);
+    let (out, n) = replace_in_bytes(&p, bytes, &set.hits, b"$2.$1");
+    assert_eq!(n, 2);
+    assert_eq!(
+        out,
+        b"mail b.a and d.c end".to_vec(),
+        "捕获组展开必须与编辑器替换同一条规则"
+    );
+
+    // 大小写不敏感时捕获文本要取自**原字节**（不能把 Alice 变成 alice）。
+    let ci = Pattern::from_str(
+        "alice",
+        SearchOptions { case_sensitive: false, whole_word: false, regex: true },
+    )
+    .unwrap();
+    let set = find_hits_in_bytes(&ci, b"Alice", &cancel, 100);
+    let (out, _) = replace_in_bytes(&ci, b"Alice", &set.hits, b"[$0]");
+    assert_eq!(out, b"[Alice]".to_vec());
+}
+
+#[test]
+fn replace_in_bytes_skips_out_of_range_hits_instead_of_panicking() {
+    let p = Pattern::from_str("x", SearchOptions::case_only()).unwrap();
+    let hits = vec![
+        Hit { offset: 0, len: 1 },
+        Hit { offset: 99, len: 1 },
+    ];
+    let (out, n) = replace_in_bytes(&p, b"x y", &hits, b"Z");
+    assert_eq!(n, 1, "越界的命中跳过，不 panic");
+    assert_eq!(out, b"Z y".to_vec());
+}
+
 // ── 替换 ──────────────────────────────────────────────────────────────────
 
 #[test]

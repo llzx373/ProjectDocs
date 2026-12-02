@@ -100,13 +100,13 @@ pub use lines::{
     LINES_EXT, READ_CAP,
 };
 pub use search::{
-    count_hits, expand_replacement, is_word_byte, join_rel, looks_binary, pick, preview_replace,
-    preview_replace_diff, replace_all, replace_hits, replace_hits_pattern, scan_files, search_all,
-    search_around, search_last, search_visible, FileHits, FileReader, FileScanOptions, FileScanStats,
-    Hit, HitSink, Pattern, PatternError, Predicate, PreviewItem, ReplacePreview, ReplaceReport,
-    Search, SearchJob, SearchOptions, SearchOutcome, SearchSource, Searcher, Window, WindowReader,
-    PREVIEW_MAX_HUNKS, PREVIEW_SNIPPET_BYTES, PREVIEW_WINDOW_BYTES, PREDICATE_REACH, RING_RADIUS,
-    VISIBLE_CAP, WINDOW,
+    count_hits, expand_replacement, find_hits_in_bytes, is_word_byte, join_rel, looks_binary, pick,
+    preview_replace, preview_replace_diff, replace_all, replace_hits, replace_hits_pattern,
+    replace_in_bytes, scan_files, search_all, search_around, search_last, search_visible, ByteHitSet,
+    FileHits, FileReader, FileScanOptions, FileScanStats, Hit, HitSink, Pattern, PatternError,
+    Predicate, PreviewItem, ReplacePreview, ReplaceReport, Search, SearchJob, SearchOptions,
+    SearchOutcome, SearchSource, Searcher, Window, WindowReader, PREVIEW_MAX_HUNKS,
+    PREVIEW_SNIPPET_BYTES, PREVIEW_WINDOW_BYTES, PREDICATE_REACH, RING_RADIUS, VISIBLE_CAP, WINDOW,
 };
 pub use map::{SegmentReader, SegmentedMap, WindowSlice, ALIGN, TRACE_MAP_OPEN, WINDOW_SIZE};
 pub use piece::{

@@ -162,6 +162,9 @@ mod reload;
 mod recovery;
 // **阶段四 2.2**：替换预览的只读标签页 —— 把真 hunk 写成一份 `*.diff` 快照。
 mod replace_preview;
+/// **ROADMAP 切片 B**：跨文件替换（清单 / 预览 / 逐文件应用 / 失败清单）。
+/// 纯逻辑模块：零 Win32、零 `HWND`、零 `Document`；`app.rs` 只接线。
+mod ws_replace;
 mod report;
 // **批次 3.2（PLAN §5 / FR-3.7）**：项目搜索的**结果列表**（自绘、虚拟化）+ 点击导航。
 // 与 `quickopen` / `chain` / `filetree` 同一个形状：纯逻辑、零 Win32。它把「列表里
@@ -3693,6 +3696,8 @@ fn run_with_title(
                 app::poll_results(run.hwnd, &mut run);
                 // **切片 A1**：Find All 的流式结果（与 `poll_results` 同一条形状）。
                 app::poll_findall(run.hwnd, &mut run);
+                // **ROADMAP 切片 B**：跨文件替换的扫描 / 写入进度与结果。
+                app::poll_ws_replace(run.hwnd, &mut run);
                 // **批次 1.2（FR-1.8）**：外部文件改动的检测（每 1 秒真 `stat` 一次，
                 // 节流在 `reload::Watch::poll` 里；干净文档自动重载，脏文档只提示）。
                 app::poll_reload(run.hwnd, &mut run);

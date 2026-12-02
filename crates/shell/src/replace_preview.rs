@@ -41,7 +41,21 @@ const PREVIEW_KEEP_FILES: usize = 8;
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// 预览目录：`%LOCALAPPDATA%\ProjectDocs\preview\`（逐级回退）。
+///
+/// # `PDC_PREVIEW_DIR`
+///
+/// 设置这个环境变量时优先用它。它存在的理由是**测试隔离**：app 级测试要走
+/// 「生成预览 → 打开只读标签」的完整路径，不能把快照写进用户的预览目录。
+/// 生产路径不设它，行为与之前逐字节相同。
 pub fn preview_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("PDC_PREVIEW_DIR") {
+        if !dir.is_empty() {
+            let p = Path::new(&dir).to_path_buf();
+            if std::fs::create_dir_all(&p).is_ok() {
+                return p;
+            }
+        }
+    }
     for key in ["LOCALAPPDATA", "APPDATA", "TEMP"] {
         if let Ok(base) = std::env::var(key) {
             if !base.is_empty() {
@@ -115,6 +129,46 @@ pub fn write_preview(
     write_preview_in(&preview_dir(), diff, old_label, new_label, active)
 }
 
+/// **ROADMAP 切片 B**：把一段**已经渲染好的**预览 / 报告正文写到默认目录。
+///
+/// # 为什么跨文件替换走这个入口
+///
+/// 切片 B 的预览是「清单 + 多个文件的 hunk」，不是单个 `FileDiff` 能表达的；
+/// 而「写成只读标签页」这件事与内容来源无关。所以这里只接管**文件名与清理**
+/// （与 `Alt+P` 同一套：同目录、`replace-preview` 标记、每天最多留 8 份），
+/// 字节由调用方给（`ws_replace::preview_bytes` / `report_bytes` 是纯函数）。
+///
+/// # 它写的是**预览目录**，不是工作区
+///
+/// 这条边界是切片 B 验收「预览阶段写盘字节为 0」的落点：`scan` / `preview_bytes`
+/// 一次都不碰工作区；这里写的是 `%LOCALAPPDATA%\ProjectDocs\preview\` 下的快照
+/// （与既有 `Alt+P` 同一条语义：只读标签页需要一份文件才能复用标签栏）。
+pub fn write_bytes_preview(bytes: &[u8], stem: &str, ext: &str) -> Result<PathBuf, String> {
+    write_bytes_preview_in(&preview_dir(), bytes, stem, ext)
+}
+
+fn write_bytes_preview_in(
+    dir: &Path,
+    bytes: &[u8],
+    stem: &str,
+    ext: &str,
+) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("建不出预览目录 {}：{e}", dir.display()))?;
+    cleanup(dir);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let name = format!(
+        "{}-{}-{}-{}.{}",
+        safe_stem(Path::new(stem)),
+        PREVIEW_TAG,
+        std::process::id(),
+        seq,
+        ext
+    );
+    let path = dir.join(name);
+    std::fs::write(&path, bytes).map_err(|e| format!("写不出预览 {}：{e}", path.display()))?;
+    Ok(path)
+}
+
 /// 把预览写到指定目录（测试用；生产走 [`write_preview`]）。
 fn write_preview_in(
     dir: &Path,
@@ -134,7 +188,20 @@ fn write_preview_in(
 
 /// 删掉 1 天前的预览；再按修改时间只留最新 [`PREVIEW_KEEP_FILES`] 份。
 ///
+/// 这个路径是不是本模块写出的预览 / 报告（文件名含 `replace-preview`）。
+///
+/// 会话恢复与「上次打开了哪些文件」都不该带上这些**一次性的只读快照**：
+/// 它们住在 `%LOCALAPPDATA%` 下，下次启动时可能已经被清理掉。
+pub(crate) fn is_preview_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.contains(PREVIEW_TAG))
+}
+
 /// 删除失败一律忽略：预览是可再生的，**绝不能**因为清不掉旧文件而挡住新预览。
+///
+/// 按**文件名里的标记**认自己写的文件，不按扩展名：切片 B 的替换报告是 `.txt`，
+/// 它同样要参与清理（否则预览目录会攒一堆报告）。
 fn cleanup(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -143,9 +210,6 @@ fn cleanup(dir: &Path) {
     let mut files: Vec<(SystemTime, PathBuf)> = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.extension().and_then(|s| s.to_str()) != Some(PREVIEW_EXT) {
-            continue;
-        }
         let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
@@ -230,6 +294,48 @@ mod tests {
         assert!(text.contains("@@ -1,3 +1,3 @@"), "{text}");
         assert!(text.contains("-beta\n"), "{text}");
         assert!(text.contains("+BETA\n"), "{text}");
+    }
+
+    #[test]
+    fn write_bytes_preview_keeps_the_read_only_tab_contract() {
+        let dir = TempDir::new("shell", "preview-bytes");
+        let path = write_bytes_preview_in(dir.path(), b"# list\n--- a/x\n", "workspace", "diff")
+            .expect("写预览");
+        let name = path.file_name().unwrap().to_str().unwrap();
+        assert!(name.contains("replace-preview"), "{name}");
+        assert!(name.ends_with(".diff"), "{name}");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"# list\n--- a/x\n",
+            "字节必须原样"
+        );
+        let report = write_bytes_preview_in(dir.path(), b"# report\n", "workspace-report", "txt")
+            .expect("写报告");
+        assert!(report.extension().and_then(|s| s.to_str()) == Some("txt"));
+        assert!(
+            std::fs::read(&report).unwrap() == b"# report\n",
+            "报告内容必须原样"
+        );
+    }
+
+    #[test]
+    fn cleanup_also_removes_old_reports_and_ignores_foreign_files() {
+        let dir = TempDir::new("shell", "preview-cleanup-report");
+        let old = dir.write(
+            "workspace-report-replace-preview-1-1.txt",
+            b"old report\n",
+        );
+        let foreign = dir.write("notes.txt", b"not ours\n");
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&old)
+            .expect("打开旧报告");
+        let when = SystemTime::now() - Duration::from_secs(PREVIEW_KEEP_SECONDS + 60);
+        f.set_times(std::fs::FileTimes::new().set_modified(when))
+            .expect("设修改时间");
+        cleanup(dir.path());
+        assert!(!old.exists(), "过期的替换报告也要清掉");
+        assert!(foreign.exists(), "没有标记的文件不是我们写的，不能删");
     }
 
     #[test]

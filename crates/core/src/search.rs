@@ -1531,6 +1531,118 @@ pub fn count_hits(
 
 // ── 替换 ──────────────────────────────────────────────────────────────────
 
+/// 一份**内存字节**上的命中结果（[`find_hits_in_bytes`] 的返回值）。
+///
+/// # 为什么它不是 `Vec<Hit>`
+///
+/// 跨文件替换既要知道「找到几处」，也要如实说明「为什么少了」：撞了单文件命中
+/// 上界（`truncated`）与被用户取消（`cancelled`）是两种完全不同的结果，而一个
+/// 裸 `Vec` 会让调用方把两者混成「就这些」。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ByteHitSet {
+    /// 命中（按偏移升序，互不重叠）。
+    pub hits: Vec<Hit>,
+    /// 撞了 `max_hits`：后面可能还有命中。
+    pub truncated: bool,
+    /// 被取消了：**`hits` 不是一份可用清单**（本函数会清空它）。
+    ///
+    /// 取消可能发生在 `Searcher::next()` 内部（窗口边界 / 每 [`FILE_CHUNK`] 处），
+    /// 那种情况下部分命中已经在 `hits` 里了；调用方拿它去预览或重写就是半份结果，
+    /// 所以这里统一清空，契约是「取消时整份结果作废」。
+    pub cancelled: bool,
+}
+
+/// 在**一段内存字节**里找全部命中（ROADMAP 切片 B / 跨文件替换）。
+///
+/// # 为什么它存在而不是让调用方走 `scan_files`
+///
+/// 跨文件替换的匹配必须跑在**解码后的 UTF-8 文本**上（见 `shell::ws_replace`）：
+/// 一个 GB18030 / UTF-16 文件里的中文在原始字节里不是 UTF-8，拿原始字节去匹配
+/// 会让「打开编辑器能搜到、替换却搜不到」。而 [`scan_files`] 匹配的是**原始
+/// 文件字节**，且它的 `max_bytes_per_file` 语义是「后面可能还有」—— 对一次
+/// 要**改写整份文件**的替换来说，那等于静默截断文件。所以这一条给的是
+/// 「已经整份在内存里的一段字节」，判据与 [`Searcher`] 完全同一条。
+///
+/// 匹配不重叠、按偏移升序；`max_hits` 是**收下**的上界，不是「匹配几次」。
+/// 取消检查沿用 [`Searcher`] 的粒度（每 [`FILE_CHUNK`] 处 + 每窗口一次）。
+pub fn find_hits_in_bytes(
+    pattern: &Pattern,
+    bytes: &[u8],
+    cancel: &AtomicBool,
+    max_hits: usize,
+) -> ByteHitSet {
+    find_hits_with_reader(Slice { bytes }, pattern, cancel, max_hits)
+}
+
+/// [`find_hits_in_bytes`] 的实现：读取通道可注入（单测用它在窗口读完后置取消）。
+fn find_hits_with_reader<R: WindowReader>(
+    reader: R,
+    pattern: &Pattern,
+    cancel: &AtomicBool,
+    max_hits: usize,
+) -> ByteHitSet {
+    let total = reader.total();
+    let mut searcher = Searcher::with_capacity(
+        reader,
+        pattern.clone(),
+        Arc::new(AtomicBool::new(false)),
+        total,
+        FILE_CHUNK,
+    );
+    // `with_capacity` 的第 4 个参数只是窗口的**预分配容量**（`Scan::step` 固定按
+    // [`WINDOW`] = 1 MiB 滑窗）；传整份长度是为了少几次扩容，**不是**窗口大小，
+    // 也不会因此「一窗扫完」。`restart` 也不必调（`with_capacity` 已经从 0 开始），
+    // 这里只是把「扫这个文件的全区间」写出来。
+    searcher.scan.restart(total);
+    searcher.adopt_cancel(cancel);
+    let mut out = ByteHitSet::default();
+    while out.hits.len() < max_hits {
+        if cancel.load(Ordering::Relaxed) {
+            out.cancelled = true;
+            break;
+        }
+        let Some(hit) = searcher.next() else { break };
+        out.hits.push(hit);
+    }
+    // `Searcher::next()` 自己看到取消时会清空 `pending` 并返回 `None`；那种取消不会
+    // 经过循环顶部。所以循环结束后必须再读一次标志 —— 并把**部分命中清空**：
+    // 「取消时 hits 无效」是本函数的公开约定（调用方不该拿半份清单去预览/重写）。
+    if cancel.load(Ordering::Relaxed) {
+        out.cancelled = true;
+        out.hits.clear();
+    }
+    if !out.cancelled && out.hits.len() >= max_hits && searcher.next().is_some() {
+        // 「扫到过末尾」不等于「命中都交出来了」：最后一窗扫完时 `pending` 里
+        // 还可能排着命中。所以截断的判据只能是「再取一处还拿得到」——
+        // 取到的这一处丢掉即可（上界就是上界）。
+        out.truncated = true;
+    }
+    out
+}
+
+/// [`find_hits_in_bytes`] 的读取通道：借一段切片，不拷贝整份字节。
+struct Slice<'a> {
+    bytes: &'a [u8],
+}
+
+impl WindowReader for Slice<'_> {
+    fn read_window(&mut self, from: ByteOffset, to: ByteOffset, out: &mut Window) -> usize {
+        out.bytes.clear();
+        out.from = from;
+        let from = from.min(self.bytes.len() as ByteOffset) as usize;
+        let to = to.min(self.bytes.len() as ByteOffset) as usize;
+        if from >= to {
+            return 0;
+        }
+        out.bytes.extend_from_slice(&self.bytes[from..to]);
+        out.bytes.len()
+    }
+
+    fn total(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+}
+
 /// 一次替换操作（从后往前应用）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Replacement {
@@ -1918,6 +2030,69 @@ pub fn replace_hits_pattern(
         bytes_read,
         undo_units: units_after.saturating_sub(units_before),
     })
+}
+
+/// 在**内存字节**上应用全部命中，返回 `(新字节, 真正替换的处数)`。
+///
+/// # 与 [`replace_hits_pattern`] 的关系（**同一条展开规则**）
+///
+/// 两者用的都是 [`expand_in_hay`]：正则的 `$1` / `${n}` / `\u \l \U \L`、大小写
+/// 不敏感时的「捕获文本取自原字节」、全词与边界，全部一致。区别只有「字节从哪来」：
+/// 前者从 `Document` 的读取窗口来，后者从一段已经在内存里的字节来。跨文件替换
+/// 的**预览与执行都调本函数**，于是「预览说会变成这样、执行后却是那样」不可能发生
+/// （与 `core::search::preview_replace_diff` 共享 `expand_in_hay` 同一条纪律）。
+///
+/// # 从后往前
+///
+/// 与 [`replace_hits`] 相同：在 `o` 处把 `n` 字节换成 `m` 字节，`o` 之后的一切
+/// 偏移都平移 `m - n`；逆序处理时还没处理的命中都在前面，偏移不受影响。
+///
+/// # 越界/不重叠的防御
+///
+/// 调用方给的命中可能来自更早的文件状态（预览之后文件被外部改了）。越界或
+/// 与 `[0, len)` 不相交的命中**跳过而不是 panic** —— 批量替换里一处失效不该让
+/// 整批放弃；真正的「内容变没变」由调用方的指纹核对回答。
+pub fn replace_in_bytes(
+    pattern: &Pattern,
+    bytes: &[u8],
+    hits: &[Hit],
+    template: &[u8],
+) -> (Vec<u8>, u64) {
+    let mut out = bytes.to_vec();
+    if hits.is_empty() {
+        return (out, 0);
+    }
+    let opts = pattern.options();
+    // 正则的捕获组要跑在「参与匹配」的字节上；大小写不敏感时是折叠副本。
+    // 字面量模式不需要这些（模板逐字节原样），所以不必付一次整份折叠的拷贝。
+    let hay: Vec<u8> = if pattern.is_regex() {
+        if opts.case_sensitive {
+            bytes.to_vec()
+        } else {
+            bytes.iter().map(|b| b.to_ascii_lowercase()).collect()
+        }
+    } else {
+        Vec::new()
+    };
+    let regex_ctx = pattern.is_regex().then(|| {
+        RegexContext::new(&hay, 0, bytes.len() as ByteOffset, None, None, None)
+    });
+    let mut replaced = 0u64;
+    for hit in hits.iter().rev() {
+        let start = hit.offset;
+        let end = hit.end();
+        if start >= bytes.len() as ByteOffset || end > bytes.len() as ByteOffset || end < start {
+            continue;
+        }
+        let (s, e) = (start as usize, end as usize);
+        let expanded = match &regex_ctx {
+            Some(ctx) => expand_in_hay(pattern, &hay, &out, s, e, ctx, template),
+            None => template.to_vec(),
+        };
+        out.splice(s..e, expanded);
+        replaced += 1;
+    }
+    (out, replaced)
 }
 
 /// 在全文范围内替换全部命中（**一步到位**：搜索 + 替换）。

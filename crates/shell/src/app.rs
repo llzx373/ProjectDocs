@@ -888,7 +888,7 @@ pub(crate) fn file_refs(buf: &crate::documents::Buffer) -> Option<usize> {
 /// 窗口过程能看到的全部状态。
 ///
 /// `Clone` 只为测试隔离服务：`with_cell_test` 在进门前留一份、出门时还一份，
-/// 「一条测试装进去的东西不会活到下一个测试」（见 `tests::CellGuard` 的文档）。
+/// 「一条测试装进去的东西不会活到下一个测试」（见 `test_gate::CellGuard` 的文档）。
 /// 生产路径不 clone 它 —— 那是每帧一次的成本，且没有任何地方需要。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum NavigationFocus {
@@ -1249,6 +1249,14 @@ struct AppState {
     /// 看到的那个矩形。窗口刚被拉高、还没有任何一帧画出来时，「将要排的」与
     /// 「屏幕上显示的」不同 —— 而点击恰恰可能发生在那一刻。
     results_last_layout: crate::results::Layout,
+    /// **ROADMAP 切片 B**：跨文件替换的键盘状态镜像（窗口过程只拿得到 `AppState`）。
+    ///
+    /// 权威状态在 `WindowRun::results.ws`；这里只在 `refresh_results` 与
+    /// `close_results` 两个落点同步，与 `search_bar` / `results` 同一条纪律。
+    ws_replace: Option<WsHint>,
+    /// **切片 B**：项目条里的替换字段开着吗（`key_ops` 用它决定
+    /// `Ctrl+Enter` / `Alt+Enter` 是「应用/预览」还是回退到「启动搜索」）。
+    project_replace_mode: bool,
     /// **切片 A1**：Find All 结果列表的绘制镜像（`None` = 不画）。
     ///
     /// 与 `results` 同一条纪律与同一份几何（`results::Layout`）：两者占同一条
@@ -1570,6 +1578,8 @@ impl AppState {
             results: None,
             project_query: None,
             results_last_layout: crate::results::Layout::default(),
+            ws_replace: None,
+            project_replace_mode: false,
             findall: None,
             findall_last_layout: crate::results::Layout::default(),
             findall_count: 0,
@@ -2325,17 +2335,24 @@ enum ProjectField {
     Query,
     Include,
     Exclude,
+    /// **ROADMAP 切片 B**：替换串（只在替换模式里参与 `Tab` 循环）。
+    Replace,
 }
 
 impl ProjectField {
-    fn moved(self, delta: i32) -> Self {
-        const ALL: [ProjectField; 3] = [
-            ProjectField::Query,
-            ProjectField::Include,
-            ProjectField::Exclude,
-        ];
-        let current = ALL.iter().position(|field| *field == self).unwrap_or(0);
-        ALL[(current as i32 + delta).rem_euclid(ALL.len() as i32) as usize]
+    fn moved(self, delta: i32, replace_mode: bool) -> Self {
+        let all: &[ProjectField] = if replace_mode {
+            &[
+                ProjectField::Query,
+                ProjectField::Include,
+                ProjectField::Exclude,
+                ProjectField::Replace,
+            ]
+        } else {
+            &[ProjectField::Query, ProjectField::Include, ProjectField::Exclude]
+        };
+        let current = all.iter().position(|field| *field == self).unwrap_or(0);
+        all[(current as i32 + delta).rem_euclid(all.len() as i32) as usize]
     }
 }
 
@@ -2358,6 +2375,15 @@ pub struct ResultsState {
     include: String,
     exclude: String,
     field: ProjectField,
+    /// **ROADMAP 切片 B**：替换串（空 = 删除；只有替换模式会读它）。
+    replace: String,
+    /// **ROADMAP 切片 B**：替换模式（`Ctrl+H` 在项目条里切换）。
+    ///
+    /// 关掉时不参与 `Tab` 循环、也不影响 `Enter` 的搜索语义 —— 与没有这个功能时
+    /// 逐字节相同（既有 `project_field` 测试守着的就是这条）。
+    replace_mode: bool,
+    /// **ROADMAP 切片 B**：跨文件替换的会话（`None` = 没有计划 / 没有在跑）。
+    ws: Option<WsState>,
     /// 结果集与状态（后台线程在写）。
     list: std::sync::Arc<std::sync::Mutex<crate::results::List>>,
     /// 后台扫描任务（`None` = 没在扫了）。
@@ -2386,6 +2412,9 @@ impl ResultsState {
             include: String::new(),
             exclude: String::new(),
             field: ProjectField::Query,
+            replace: String::new(),
+            replace_mode: false,
+            ws: None,
             list: std::sync::Arc::new(std::sync::Mutex::new(list)),
             job: None,
             scroll: 0,
@@ -2401,6 +2430,12 @@ impl ResultsState {
         if let Some(job) = self.job.take() {
             job.cancel
                 .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        // **ROADMAP 切片 B**：跨文件替换的后台任务也要立刻看到「别干了」。
+        // 扫描阶段取消 = 一个字节都没写；应用阶段取消 = 已写的文件保持完整、
+        // 没轮到的文件保持原样（见 `ws_replace::apply`）。
+        if let Some(ws) = &self.ws {
+            ws.cancel();
         }
         self.list
             .lock()
@@ -2505,6 +2540,296 @@ impl Drop for ResultsJob {
         self.cancel
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
+}
+
+// ── ROADMAP 切片 B：跨文件替换（清单 / 预览 / 应用）─────────────────────
+
+/// `key_ops` 能看到的替换状态镜像（窗口过程拿不到 `&WindowRun`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WsHint {
+    /// 正在扫描或正在应用（`Esc` 先取消，不关条）。
+    busy: bool,
+    /// 预览已生成、等一次确认（`Ctrl+Enter` 应用 / `Esc` 取消）。
+    ready: bool,
+}
+
+/// 跨文件替换的会话（住在 [`ResultsState`] 里：关掉项目条就一起丢掉）。
+struct WsState {
+    phase: WsPhase,
+    /// 结果列表页脚那一句（清单 / 进度 / 结果摘要）。
+    footer: String,
+}
+
+enum WsPhase {
+    /// 没有在跑、也没有待确认的计划（收尾之后停在这里）。
+    Idle,
+    /// 后台扫描（B1 清单）。
+    Planning(WsPlanJob),
+    /// 计划已生成、预览已打开，等用户确认。**此阶段一个字节都没写。**
+    Preview(std::sync::Arc<crate::ws_replace::Plan>, std::path::PathBuf),
+    /// 后台逐文件写入（B3）。
+    Applying(WsApplyJob),
+}
+
+impl WsState {
+    fn cancel(&self) {
+        match &self.phase {
+            WsPhase::Planning(job) => job.cancel(),
+            WsPhase::Applying(job) => job.cancel(),
+            WsPhase::Preview(..) | WsPhase::Idle => {}
+        }
+    }
+
+    fn hint(&self) -> WsHint {
+        match self.phase {
+            WsPhase::Planning(_) | WsPhase::Applying(_) => WsHint {
+                busy: true,
+                ready: false,
+            },
+            WsPhase::Preview(..) => WsHint {
+                busy: false,
+                ready: true,
+            },
+            WsPhase::Idle => WsHint {
+                busy: false,
+                ready: false,
+            },
+        }
+    }
+}
+
+/// 后台扫描任务（与 `ResultsJob` 同一个形状：共享取消标志 + 结果槽 + 进度）。
+struct WsPlanJob {
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    slot: std::sync::Arc<
+        std::sync::Mutex<Option<Result<crate::ws_replace::Plan, String>>>,
+    >,
+    progress: std::sync::Arc<
+        std::sync::Mutex<crate::ws_replace::ScanProgress>,
+    >,
+}
+
+impl WsPlanJob {
+    fn spawn(
+        hwnd: HWND,
+        request: crate::ws_replace::Request,
+        blocked: Vec<std::path::PathBuf>,
+    ) -> Self {
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let progress = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::ws_replace::ScanProgress::default(),
+        ));
+        let c = std::sync::Arc::clone(&cancel);
+        let d = std::sync::Arc::clone(&done);
+        let s = std::sync::Arc::clone(&slot);
+        let p = std::sync::Arc::clone(&progress);
+        let hwnd_val = hwnd.0 as usize;
+        let spawned = std::thread::Builder::new()
+            .name("pdc-ws-plan".into())
+            .spawn(move || {
+                let result = crate::ws_replace::scan(
+                    &request,
+                    &crate::ws_replace::RealReplaceFs,
+                    &|path| blocked.iter().any(|dirty| same_file_path(path, dirty)),
+                    &c,
+                    &crate::ws_replace::Limits::default(),
+                    &mut |state| {
+                        *p.lock().unwrap_or_else(|e| e.into_inner()) = state;
+                    },
+                );
+                *s.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+                d.store(true, std::sync::atomic::Ordering::Release);
+                notify_quick_ready(hwnd_val);
+            });
+        if spawned.is_err() {
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(Err("起不了跨文件扫描线程".into()));
+            done.store(true, std::sync::atomic::Ordering::Release);
+        }
+        Self {
+            cancel,
+            done,
+            slot,
+            progress,
+        }
+    }
+
+    fn cancel(&self) {
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn is_done(&self) -> bool {
+        self.done.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// 取消标志（`poll_ws_replace` 用它处理「取消与完成同时发生」的竞态）。
+    fn is_cancelled(&self) -> bool {
+        self.cancel.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn take_finished(&self) -> Option<Result<crate::ws_replace::Plan, String>> {
+        if !self.is_done() {
+            return None;
+        }
+        self.slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
+    fn progress(&self) -> crate::ws_replace::ScanProgress {
+        *self
+            .progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// 后台应用任务（逐文件原子替换；取消只影响还没轮到的文件）。
+struct WsApplyJob {
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    slot: std::sync::Arc<
+        std::sync::Mutex<Option<crate::ws_replace::ApplyReport>>,
+    >,
+    progress: std::sync::Arc<
+        std::sync::Mutex<crate::ws_replace::ApplyProgress>,
+    >,
+    /// 计划本身（报告要它的 headline / 查询 / 文件清单）。
+    plan: std::sync::Arc<crate::ws_replace::Plan>,
+}
+
+impl WsApplyJob {
+    fn spawn(
+        hwnd: HWND,
+        plan: std::sync::Arc<crate::ws_replace::Plan>,
+        blocked: Vec<std::path::PathBuf>,
+    ) -> Self {
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let progress = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::ws_replace::ApplyProgress::default(),
+        ));
+        let c = std::sync::Arc::clone(&cancel);
+        let d = std::sync::Arc::clone(&done);
+        let s = std::sync::Arc::clone(&slot);
+        let p = std::sync::Arc::clone(&progress);
+        let hwnd_val = hwnd.0 as usize;
+        let thread_plan = std::sync::Arc::clone(&plan);
+        let spawned = std::thread::Builder::new()
+            .name("pdc-ws-apply".into())
+            .spawn(move || {
+                let report = crate::ws_replace::apply(
+                    &thread_plan,
+                    &crate::ws_replace::RealReplaceFs,
+                    &|path| blocked.iter().any(|dirty| same_file_path(path, dirty)),
+                    &c,
+                    &mut |state| {
+                        *p.lock().unwrap_or_else(|e| e.into_inner()) = state;
+                    },
+                );
+                *s.lock().unwrap_or_else(|e| e.into_inner()) = Some(report);
+                d.store(true, std::sync::atomic::Ordering::Release);
+                notify_quick_ready(hwnd_val);
+            });
+        if spawned.is_err() {
+            // 起不了线程：一份都不写；**报「失败」而不是「未尝试」** ——
+            // 「未尝试」是取消后的语义，会把「线程都起不来」说成用户取消。
+            let report = apply_spawn_failure_report(&plan);
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(report);
+            done.store(true, std::sync::atomic::Ordering::Release);
+        }
+        Self {
+            cancel,
+            done,
+            slot,
+            progress,
+            plan,
+        }
+    }
+
+    fn plan(&self) -> std::sync::Arc<crate::ws_replace::Plan> {
+        std::sync::Arc::clone(&self.plan)
+    }
+
+    fn cancel(&self) {
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn is_done(&self) -> bool {
+        self.done.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn take_finished(&self) -> Option<crate::ws_replace::ApplyReport> {
+        if !self.is_done() {
+            return None;
+        }
+        self.slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
+    fn progress(&self) -> crate::ws_replace::ApplyProgress {
+        *self
+            .progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// 后台应用线程起不来时的报告：每个计划文件都进 `failed`（`Write`），不是
+/// 「取消后未尝试」。自己抽出来是为了能在 app 测试里直接钉住这份报告的形状。
+fn apply_spawn_failure_report(
+    plan: &crate::ws_replace::Plan,
+) -> crate::ws_replace::ApplyReport {
+    let mut report = crate::ws_replace::ApplyReport::default();
+    for file in &plan.files {
+        report.failed.push(crate::ws_replace::Failed {
+            rel: file.rel.clone(),
+            reason: crate::ws_replace::SkipReason::Write(
+                "起不了跨文件写入线程".into(),
+            ),
+            halfway: false,
+        });
+    }
+    report
+}
+
+/// 后台线程收尾时唤醒主线程（与 `ResultsJob` 共用 `WM_PDC_QUICK_READY` 事件位）。
+fn notify_quick_ready(hwnd_val: usize) {
+    // SAFETY: 与本文件其它 `PostMessageW` 调用同一条：只排队一条消息，不碰窗口对象。
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+            Some(HWND(hwnd_val as *mut core::ffi::c_void)),
+            WM_PDC_QUICK_READY,
+            WPARAM(0),
+            LPARAM(0),
+        );
+    }
+}
+
+/// 两个路径是否指向同一个文件（直接相等 → 规范化 → Windows 大小写）。
+///
+/// 「脏缓冲保护」只需要一个**保守**的判据：宁可把一个其实没打开的文件当成
+/// 打开着而跳过，也不要反过来把用户手里未保存的版本盖掉。
+fn same_file_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        return ca == cb;
+    }
+    cfg!(windows)
+        && a.to_string_lossy()
+            .as_ref()
+            .eq_ignore_ascii_case(b.to_string_lossy().as_ref())
 }
 
 // ── 切片 A1：Find All（三种范围 + 分组结果 + F4 导航）────────────────────
@@ -7154,7 +7479,16 @@ fn start_project_search(hwnd: HWND, run: &mut WindowRun) {
     let Some(mut state) = run.results.take() else {
         return;
     };
+    if state.ws.as_ref().is_some_and(|ws| ws.hint().busy) {
+        set_save_status(Some("跨文件替换正在跑：等它结束或按 Esc 取消".into()));
+        run.results = Some(state);
+        invalidate(hwnd, DirtyRegion::status_only());
+        return;
+    }
     state.shut();
+    // **切片 B**：新的一次搜索意味着查询换了，未确认的替换计划不再对应
+    // 「用户看过的那件事」。丢掉它（没有写过任何文件）。
+    state.ws = None;
     let query = String::from_utf8_lossy(state.input.find_bytes())
         .trim()
         .to_string();
@@ -7216,6 +7550,16 @@ fn project_char(hwnd: HWND, run: &mut WindowRun, ch: char) {
         }
         match state.field {
             ProjectField::Query => state.input.push(ch),
+            ProjectField::Replace => {
+                let mut encoded = [0; 4];
+                let encoded = ch.encode_utf8(&mut encoded);
+                if state.replace.len() + encoded.len() > crate::search_panel::MAX_PATTERN_BYTES {
+                    false
+                } else {
+                    state.replace.push_str(encoded);
+                    true
+                }
+            }
             ProjectField::Include | ProjectField::Exclude => {
                 let target = if state.field == ProjectField::Include {
                     &mut state.include
@@ -7246,6 +7590,7 @@ fn project_backspace(hwnd: HWND, run: &mut WindowRun) {
         }
         match state.field {
             ProjectField::Query => state.input.backspace(),
+            ProjectField::Replace => state.replace.pop().is_some(),
             ProjectField::Include => state.include.pop().is_some(),
             ProjectField::Exclude => state.exclude.pop().is_some(),
         }
@@ -7258,8 +7603,11 @@ fn project_backspace(hwnd: HWND, run: &mut WindowRun) {
 
 fn project_field(hwnd: HWND, run: &mut WindowRun, delta: i32) {
     if let Some(state) = run.results.as_mut() {
-        state.field = state.field.moved(delta);
+        state.field = state.field.moved(delta, state.replace_mode);
         state.query_active = true;
+        // 换字段时，之前生成的预览计划**没有失效**（查询 / 替换串 / 选项可能没变）。
+        // 用户仍然可以用 `Ctrl+Enter` 确认；但如果他改了内容，`start_ws_apply`
+        // 会核对「计划还是不是同一件事」并拒绝旧的计划。
         refresh_results(hwnd, run);
         invalidate(hwnd, DirtyRegion::body_only());
     }
@@ -7294,9 +7642,18 @@ fn project_prompt(state: &ResultsState) -> String {
         ProjectField::Query => "查询",
         ProjectField::Include => "包含",
         ProjectField::Exclude => "排除",
+        ProjectField::Replace => "替换",
+    };
+    let replace = if state.replace_mode {
+        format!(
+            " · 替换为：{}",
+            crate::ws_replace::display_one_line(&state.replace)
+        )
+    } else {
+        String::new()
     };
     format!(
-        "项目搜索：{} · 包含：{} · 排除：{} · 当前：{}{}{}{}",
+        "项目搜索：{} · 包含：{} · 排除：{}{replace} · 当前：{}{}{}{}",
         String::from_utf8_lossy(state.input.find_bytes()),
         state.include,
         state.exclude,
@@ -7305,6 +7662,437 @@ fn project_prompt(state: &ResultsState) -> String {
         if options.whole_word { " · 全词" } else { "" },
         if options.regex { " · 正则" } else { "" },
     )
+}
+
+// ── ROADMAP 切片 B：跨文件替换的接线（纯逻辑在 crate::ws_replace）────────
+
+/// `Ctrl+H`（项目条里）：打开 / 收起「替换为」字段。
+fn project_toggle_replace(hwnd: HWND, run: &mut WindowRun) {
+    let Some(state) = run.results.as_mut() else {
+        return;
+    };
+    if state.ws.as_ref().is_some_and(|ws| ws.hint().busy) {
+        set_save_status(Some("跨文件替换正在跑，等它结束或按 Esc 取消".into()));
+        invalidate(hwnd, DirtyRegion::status_only());
+        return;
+    }
+    state.replace_mode = !state.replace_mode;
+    state.query_active = true;
+    state.field = if state.replace_mode {
+        ProjectField::Replace
+    } else {
+        ProjectField::Query
+    };
+    // 收起替换字段时**丢掉**未确认的预览计划：它引用的是旧的替换串。
+    // （一个字节都没写 —— 预览阶段从不写工作区。）
+    if !state.replace_mode {
+        state.ws = None;
+    }
+    let text = if state.replace_mode {
+        "跨文件替换：Alt+Enter 生成预览（不写工作区）· Esc 取消"
+    } else {
+        "已收起替换字段（未确认的替换计划已丢弃，没有写任何工作区文件）"
+    };
+    set_save_status(Some(text.into()));
+    refresh_results(hwnd, run);
+    invalidate(hwnd, DirtyRegion::body_and_status());
+}
+
+/// 本次替换请求所依据的「查询 / 替换 / 选项 / 根」。
+fn ws_request_for(run: &WindowRun, state: &ResultsState) -> Result<crate::ws_replace::Request, String> {
+    let query = String::from_utf8_lossy(state.input.find_bytes())
+        .trim()
+        .to_string();
+    if query.is_empty() {
+        return Err("查询为空：先输入要查找的内容".into());
+    }
+    let filters = crate::path_filters::PathFilters::parse(&state.include, &state.exclude)?;
+    Ok(crate::ws_replace::Request {
+        root: quick_root_for(run),
+        query,
+        replacement: state.replace.clone(),
+        options: state.input.options(),
+        filters,
+    })
+}
+
+/// 在编辑器里打开着、且有**未保存改动**的文件路径。
+///
+/// 写盘会与用户手里的版本打架（他下一次 `Ctrl+S` 会把替换结果盖掉，或者相反），
+/// 所以这些文件在清单阶段就被跳过，并在跳过清单里写明原因。
+fn dirty_open_paths(run: &WindowRun) -> Vec<std::path::PathBuf> {
+    run.documents
+        .buffers()
+        .iter()
+        .filter(|buffer| buffer.doc().is_some() && buffer.is_dirty())
+        .map(|buffer| buffer.path().to_path_buf())
+        .collect()
+}
+
+/// `Alt+Enter`（项目替换条里）：扫描 + 生成预览（B1 + B2）。**不写任何工作区文件。**
+fn start_ws_preview(hwnd: HWND, run: &mut WindowRun) {
+    // 先做**只读**检查与请求构造（借 `run` 的不可变侧），再拿 `&mut` 起任务。
+    let request = {
+        let Some(state) = run.results.as_ref() else {
+            return;
+        };
+        if !state.replace_mode {
+            set_save_status(Some("先按 Ctrl+H 打开「替换为」字段".into()));
+            invalidate(hwnd, DirtyRegion::status_only());
+            return;
+        }
+        if state.ws.as_ref().is_some_and(|ws| ws.hint().busy) {
+            set_save_status(Some("上一次替换还在跑，等它结束或按 Esc 取消".into()));
+            invalidate(hwnd, DirtyRegion::status_only());
+            return;
+        }
+        let request = match ws_request_for(run, state) {
+            Ok(r) => r,
+            Err(e) => {
+                set_save_status(Some(e));
+                invalidate(hwnd, DirtyRegion::status_only());
+                return;
+            }
+        };
+        if let Err(e) = projectdocs_core::Pattern::new(request.query.as_bytes(), request.options) {
+            set_save_status(Some(e.message()));
+            invalidate(hwnd, DirtyRegion::status_only());
+            return;
+        }
+        request
+    };
+    let blocked = dirty_open_paths(run);
+    // 旧的一份未确认预览在这里被**丢掉**（一个字节都没写）。重新扫描是用户
+    // 改了查询/替换串之后的正确动作 —— 沿用旧计划会写错内容。
+    let job = WsPlanJob::spawn(hwnd, request, blocked);
+    if let Some(state) = run.results.as_mut() {
+        state.ws = Some(WsState {
+            footer: "跨文件替换：正在扫描…（Esc 取消，不会写工作区）".into(),
+            phase: WsPhase::Planning(job),
+        });
+        state.query_active = true;
+    }
+    set_save_status(Some("跨文件替换：正在扫描（Esc 取消；预览阶段不会写工作区）".into()));
+    refresh_results(hwnd, run);
+    invalidate(hwnd, DirtyRegion::body_and_status());
+}
+
+/// `Ctrl+Enter`（项目替换条里）：应用**已经预览过**的计划。
+///
+/// # 为什么必须先有预览
+///
+/// B2 的验收是「没有确认前不写任何工作区文件」。这里把「确认」定义成：看到过预览标签、
+/// 再按一次 `Ctrl+Enter`。没有 `Preview` 状态时**只提示、不扫描也不写** —— 这样
+/// 「误按」永远不会变成一次批量写盘。
+fn start_ws_apply(hwnd: HWND, run: &mut WindowRun) {
+    // 只读阶段：取出计划、核对「还是不是同一件事」、收集脏缓冲路径。
+    let prepared = {
+        let Some(state) = run.results.as_ref() else {
+            return;
+        };
+        let Some(ws) = state.ws.as_ref() else {
+            set_save_status(Some(
+                "还没有预览：先按 Alt+Enter 生成预览（不会写工作区），确认后再按 Ctrl+Enter".into(),
+            ));
+            invalidate(hwnd, DirtyRegion::status_only());
+            return;
+        };
+        if ws.hint().busy {
+            set_save_status(Some("还在扫描/写入，等它结束或按 Esc 取消".into()));
+            invalidate(hwnd, DirtyRegion::status_only());
+            return;
+        }
+        let plan = match &ws.phase {
+            WsPhase::Preview(plan, _) => std::sync::Arc::clone(plan),
+            _ => {
+                set_save_status(Some(
+                    "还没有预览：先按 Alt+Enter 生成预览（不会写工作区），确认后再按 Ctrl+Enter"
+                        .into(),
+                ));
+                invalidate(hwnd, DirtyRegion::status_only());
+                return;
+            }
+        };
+        let current = match ws_request_for(run, state) {
+            Ok(r) => r,
+            Err(e) => {
+                set_save_status(Some(e));
+                invalidate(hwnd, DirtyRegion::status_only());
+                return;
+            }
+        };
+        if plan.root != current.root
+            || plan.query != current.query
+            || plan.replacement != current.replacement
+            || plan.options != current.options
+            || plan.filters != current.filters
+        {
+            set_save_status(Some(
+                "查询/替换串/选项/包含排除已改变：请重新按 Alt+Enter 生成预览（没有写任何工作区文件）"
+                    .into(),
+            ));
+            invalidate(hwnd, DirtyRegion::status_only());
+            return;
+        }
+        plan
+    };
+    let blocked = dirty_open_paths(run);
+    let job = WsApplyJob::spawn(hwnd, prepared, blocked);
+    if let Some(ws) = run.results.as_mut().and_then(|state| state.ws.as_mut()) {
+        ws.footer = "跨文件替换：正在逐文件写入…（Esc 取消；已写文件保持完整）".into();
+        ws.phase = WsPhase::Applying(job);
+    }
+    set_save_status(Some("跨文件替换：正在写入（Esc 取消）".into()));
+    refresh_results(hwnd, run);
+    invalidate(hwnd, DirtyRegion::body_and_status());
+}
+
+/// `Esc`：先取消正在跑的任务；预览待确认时丢掉计划（**不写工作区**）。
+fn cancel_ws_replace(hwnd: HWND, run: &mut WindowRun) {
+    let Some(state) = run.results.as_mut() else {
+        return;
+    };
+    let Some(ws) = state.ws.as_mut() else {
+        return;
+    };
+    match &ws.phase {
+        WsPhase::Planning(_) | WsPhase::Applying(_) => {
+            ws.cancel();
+            ws.footer = "跨文件替换：正在取消…（已写文件保持完整，其余不改）".into();
+            set_save_status(Some("跨文件替换：正在取消…".into()));
+        }
+        WsPhase::Preview(_, path) => {
+            let name = path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            state.ws = None;
+            set_save_status(Some(format!(
+                "已取消：没有写任何工作区文件（预览快照 {name} 只是只读标签）"
+            )));
+        }
+        WsPhase::Idle => {}
+    }
+    refresh_results(hwnd, run);
+    invalidate(hwnd, DirtyRegion::body_and_status());
+}
+
+/// 每轮消息间隙：收跨文件替换的进度 / 完成（与 `poll_results` 同一条形状）。
+pub fn poll_ws_replace(hwnd: HWND, run: &mut WindowRun) -> bool {
+    enum Outcome {
+        None,
+        Progress,
+        Plan(Result<crate::ws_replace::Plan, String>),
+        Apply(
+            std::sync::Arc<crate::ws_replace::Plan>,
+            crate::ws_replace::ApplyReport,
+        ),
+        ApplyLost,
+    }
+    let outcome = {
+        let Some(state) = run.results.as_mut() else {
+            return false;
+        };
+        let Some(ws) = state.ws.as_mut() else {
+            return false;
+        };
+        match &mut ws.phase {
+            WsPhase::Planning(job) => {
+                if job.is_done() {
+                    let cancelled = job.is_cancelled();
+                    let mut result = job
+                        .take_finished()
+                        .unwrap_or_else(|| Err("扫描线程没有给出结果".into()));
+                    // 取消与「刚好扫完」撞在一起时，用户按的是取消：清单不完整，
+                    // 不能拿它去生成一份看起来完整的预览。
+                    if cancelled {
+                        if let Ok(plan) = &mut result {
+                            plan.cancelled = true;
+                        }
+                    }
+                    ws.phase = WsPhase::Idle;
+                    Outcome::Plan(result)
+                } else {
+                    let p = job.progress();
+                    let footer = format!(
+                        "跨文件替换：正在扫描（已扫 {} 个文件；确认 {} 个文件 / {} 处）",
+                        p.scanned, p.planned_files, p.planned_hits
+                    );
+                    if ws.footer == footer {
+                        Outcome::None
+                    } else {
+                        ws.footer = footer;
+                        Outcome::Progress
+                    }
+                }
+            }
+            WsPhase::Applying(job) => {
+                if job.is_done() {
+                    // **不要把「没拿到报告」当成空报告**：空报告会说「已改 0 个文件」，
+                    // 而线程可能已经写了一些文件。保留上一帧页脚，并明确说结果丢了。
+                    if let Some(report) = job.take_finished() {
+                        let plan = job.plan();
+                        ws.phase = WsPhase::Idle;
+                        ws.footer = report.headline();
+                        Outcome::Apply(plan, report)
+                    } else {
+                        ws.phase = WsPhase::Idle;
+                        Outcome::ApplyLost
+                    }
+                } else {
+                    let p = job.progress();
+                    let footer = format!(
+                        "跨文件替换：正在写入 {}/{} 个文件（Esc 取消）",
+                        p.done, p.total
+                    );
+                    if ws.footer == footer {
+                        Outcome::None
+                    } else {
+                        ws.footer = footer;
+                        Outcome::Progress
+                    }
+                }
+            }
+            WsPhase::Preview(..) | WsPhase::Idle => Outcome::None,
+        }
+    };
+    match outcome {
+        Outcome::None => false,
+        Outcome::Progress => {
+            refresh_results(hwnd, run);
+            invalidate(hwnd, DirtyRegion::body_only());
+            true
+        }
+        Outcome::Plan(Err(e)) => {
+            set_save_status(Some(format!("跨文件替换：{e}")));
+            refresh_results(hwnd, run);
+            invalidate(hwnd, DirtyRegion::body_and_status());
+            true
+        }
+        Outcome::Plan(Ok(plan)) => {
+            handle_ws_plan_done(hwnd, run, plan);
+            true
+        }
+        Outcome::Apply(plan, report) => {
+            handle_ws_apply_done(hwnd, run, &plan, report);
+            true
+        }
+        Outcome::ApplyLost => {
+            set_save_status(Some(
+                "跨文件替换：没有拿到应用结果（已写出的文件保持完整；请检查文件内容）".into(),
+            ));
+            refresh_results(hwnd, run);
+            invalidate(hwnd, DirtyRegion::body_and_status());
+            true
+        }
+    }
+}
+
+/// 扫描完成：写**预览快照**（预览目录，不是工作区）并打开只读标签页。
+fn handle_ws_plan_done(hwnd: HWND, run: &mut WindowRun, plan: crate::ws_replace::Plan) {
+    if plan.cancelled {
+        let text = "跨文件替换：已取消（没有写任何工作区文件）".to_string();
+        set_ws_footer(run, text.clone());
+        set_save_status(Some(text));
+        refresh_results(hwnd, run);
+        invalidate(hwnd, DirtyRegion::body_and_status());
+        return;
+    }
+    if plan.files.is_empty() {
+        let text = format!(
+            "跨文件替换：{}（没有写任何工作区文件）",
+            plan.headline()
+        );
+        set_ws_footer(run, plan.headline());
+        set_save_status(Some(text));
+        refresh_results(hwnd, run);
+        invalidate(hwnd, DirtyRegion::body_and_status());
+        return;
+    }
+    // ① 预览正文是**纯函数**（`ws_replace::preview_bytes`）；这里只把它落到
+    //    预览目录，再用既有标签栏打开（与 `Alt+P` 同一条机制）。
+    let bytes = crate::ws_replace::preview_bytes(&plan);
+    let path = match crate::replace_preview::write_bytes_preview(&bytes, "workspace", "diff") {
+        Ok(path) => path,
+        Err(e) => {
+            let text = format!("跨文件替换：预览写不出：{e}（没有写任何工作区文件）");
+            set_ws_footer(run, plan.headline());
+            set_save_status(Some(text));
+            refresh_results(hwnd, run);
+            invalidate(hwnd, DirtyRegion::body_and_status());
+            return;
+        }
+    };
+    let opened = open_into_window(hwnd, run, &path.to_string_lossy(), true, false, None, false);
+    if !opened {
+        let text = format!(
+            "跨文件替换：预览标签打不开（{}）；没有写任何工作区文件",
+            path.display()
+        );
+        set_ws_footer(run, plan.headline());
+        set_save_status(Some(text));
+        refresh_results(hwnd, run);
+        invalidate(hwnd, DirtyRegion::body_and_status());
+        return;
+    }
+    let headline = plan.headline();
+    if let Some(state) = run.results.as_mut() {
+        if let Some(ws) = state.ws.as_mut() {
+            ws.footer = format!(
+                "跨文件替换：{headline} · 预览已打开（未写工作区）· Ctrl+Enter 应用 · Esc 取消"
+            );
+            ws.phase = WsPhase::Preview(std::sync::Arc::new(plan), path);
+        }
+    }
+    set_save_status(Some(format!(
+        "跨文件替换：{headline} · 预览已打开，尚未写工作区（Ctrl+Enter 应用，Esc 取消）"
+    )));
+    refresh_results(hwnd, run);
+    invalidate(hwnd, DirtyRegion::whole());
+}
+
+/// 应用完成：B4 的三张清单；有失败/取消时开一份只读报告标签页。
+fn handle_ws_apply_done(
+    hwnd: HWND,
+    run: &mut WindowRun,
+    plan: &crate::ws_replace::Plan,
+    report: crate::ws_replace::ApplyReport,
+) {
+    let headline = report.headline();
+    // **先**处理活动文档的重载：报告标签页一打开，活动文档就变成报告了。
+    // 已打开且干净的活动文档当场按新内容重载（否则最多要等 1 秒的外部改动轮询，
+    // 而用户刚刚亲手触发了这次更改）。后台标签由既有的 `poll_reload` 分批处理
+    // （干净自动重载 / 脏只提示）。
+    let active = run
+        .documents
+        .active()
+        .map(|b| (b.path().to_path_buf(), b.is_dirty()));
+    if let Some((path, dirty)) = active {
+        if !dirty && plan.files.iter().any(|f| same_file_path(&path, &f.abs)) {
+            reload_active(hwnd, run);
+        }
+    }
+    // 只在「有失败 / 取消」时开报告标签页：全部成功时状态栏那一句就够了，
+    // 自动多开一个标签反而是噪声。
+    if !report.failed.is_empty() || report.cancelled {
+        let text = crate::ws_replace::report_bytes(plan, &report);
+        if let Ok(path) =
+            crate::replace_preview::write_bytes_preview(&text, "workspace-report", "txt")
+        {
+            let _ = open_into_window(hwnd, run, &path.to_string_lossy(), true, false, None, false);
+        }
+    }
+    set_ws_footer(run, headline.clone());
+    set_save_status(Some(headline));
+    refresh_results(hwnd, run);
+    invalidate(hwnd, DirtyRegion::whole());
+}
+
+/// 改替换会话的页脚（没有会话就什么都不做）。
+fn set_ws_footer(run: &mut WindowRun, text: String) {
+    if let Some(ws) = run.results.as_mut().and_then(|state| state.ws.as_mut()) {
+        ws.footer = text;
+    }
 }
 
 /// 当前文档选中的文本（**只取一行之内**的；没有选区 / 跨行 / 太长时返回 `None`）。
@@ -7347,6 +8135,13 @@ fn close_results(hwnd: HWND, run: &mut WindowRun) {
         // 没开：什么都不做（**不**重绘 —— 一个空动作不该产生一帧）。
         return;
     };
+    // **切片 B**：正在跑跨文件替换时关掉面板 = 取消。已写出的文件保持完整、
+    // 其余文件原样；报告不再有地方显示，所以**在关之前**把这件事写进状态栏。
+    if state.ws.as_ref().is_some_and(|ws| ws.hint().busy) {
+        set_save_status(Some(
+            "跨文件替换已取消（面板关闭）：已写文件保持完整，其余文件原样".into(),
+        ));
+    }
     // 显式取消（而不是只靠 `Drop`）：用户按了 `Esc`，后台线程应当立刻看到「别扫了」。
     state.shut();
     drop(state);
@@ -7354,6 +8149,8 @@ fn close_results(hwnd: HWND, run: &mut WindowRun) {
         if let Some(s) = c.state.as_mut() {
             s.results = None;
             s.project_query = None;
+            s.ws_replace = None;
+            s.project_replace_mode = false;
             s.results_last_layout = crate::results::Layout::default();
             s.pending = DirtyRegion::whole();
         }
@@ -7407,6 +8204,11 @@ fn refresh_results(hwnd: HWND, run: &mut WindowRun) {
     //    「同一帧的字段必须来自同一次加锁」同一条纪律）。
     let mut texts: Vec<Vec<u16>> = Vec::new();
     let mut hits: Vec<Option<(usize, usize)>> = Vec::new();
+    // **切片 B**：替换会话的页脚与键盘镜像（页脚优先于结果集自己的页脚：
+    // 用户此刻在等的是替换的进度/结果）。
+    let ws_footer = state.ws.as_ref().map(|ws| ws.footer.clone());
+    let ws_hint = state.ws.as_ref().map(WsState::hint);
+    let replace_mode = state.replace_mode;
     let capacity;
     let title;
     let selected;
@@ -7436,7 +8238,10 @@ fn refresh_results(hwnd: HWND, run: &mut WindowRun) {
         selected = state.selected.and_then(|s| s.checked_sub(first)).filter(|i| *i < rows.len());
         list_state = guard.state();
         title = results_title(&guard, &state.query);
-        footer = list_state.footer().map(view::to_wide);
+        footer = ws_footer
+            .as_deref()
+            .map(view::to_wide)
+            .or_else(|| list_state.footer().map(view::to_wide));
     }
     let count_total = state
         .list
@@ -7472,6 +8277,8 @@ fn refresh_results(hwnd: HWND, run: &mut WindowRun) {
                 None
             };
             s.results = Some(panel);
+            s.ws_replace = ws_hint;
+            s.project_replace_mode = replace_mode;
             // 只脏正文区（结果列表在脏区域上属于它，与 `refresh_tree` 同一条）。
             s.pending = DirtyRegion::body_only();
         }
@@ -12227,6 +13034,14 @@ pub enum ScrollOp {
     ProjectBackspace,
     ProjectField(i32),
     ProjectOption(crate::search_panel::Action),
+    /// **ROADMAP 切片 B**：`Ctrl+H` 在项目条里打开 / 收起「替换为」字段。
+    ProjectToggleReplace,
+    /// **ROADMAP 切片 B**：`Alt+Enter` 扫描 + 预览（不写工作区）。
+    ProjectPreviewReplace,
+    /// **ROADMAP 切片 B**：`Ctrl+Enter` 应用已预览的计划（逐文件原子替换）。
+    ProjectApplyReplace,
+    /// **ROADMAP 切片 B**：`Esc` 先取消替换任务 / 丢掉待确认的计划。
+    ProjectCancelReplace,
     StartProjectSearch,
     /// **批次 3.2**：关掉结果列表（`Esc`）。
     CloseResults,
@@ -12895,6 +13710,35 @@ fn project_query_open() -> bool {
     with_cell(|c| c.state.as_ref().is_some_and(|s| s.project_query.is_some()))
 }
 
+/// **切片 B**：项目条里替换字段开着吗（`Ctrl+Enter` / `Alt+Enter` 只在开着时拦截）。
+fn project_replace_mode() -> bool {
+    with_cell(|c| {
+        c.state
+            .as_ref()
+            .is_some_and(|s| s.project_replace_mode)
+    })
+}
+
+/// **切片 B**：跨文件替换正在扫描 / 写入吗（`Esc` 先取消，不关条）。
+fn ws_replace_busy() -> bool {
+    with_cell(|c| {
+        c.state
+            .as_ref()
+            .and_then(|s| s.ws_replace)
+            .is_some_and(|hint| hint.busy)
+    })
+}
+
+/// **切片 B**：预览已生成、等一次确认吗（`Esc` 丢掉计划，不写工作区）。
+fn ws_replace_ready() -> bool {
+    with_cell(|c| {
+        c.state
+            .as_ref()
+            .and_then(|s| s.ws_replace)
+            .is_some_and(|hint| hint.ready)
+    })
+}
+
 fn results_is_idle() -> bool {
     with_cell(|c| {
         c.state
@@ -13145,6 +13989,19 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
     if project_query_open() && !findall_open() {
         if ctrl && shift && vk == K::VK_F.0 {
             return vec![ScrollOp::OpenResults];
+        }
+        // **切片 B**：项目条里的替换（与文档替换条同一组键位含义）。
+        if ctrl && !shift && vk == K::VK_H.0 {
+            return vec![ScrollOp::ProjectToggleReplace];
+        }
+        if alt && !ctrl && vk == K::VK_RETURN.0 && project_replace_mode() {
+            return vec![ScrollOp::ProjectPreviewReplace];
+        }
+        if ctrl && !alt && vk == K::VK_RETURN.0 && project_replace_mode() {
+            return vec![ScrollOp::ProjectApplyReplace];
+        }
+        if vk == K::VK_ESCAPE.0 && (ws_replace_busy() || ws_replace_ready()) {
+            return vec![ScrollOp::ProjectCancelReplace];
         }
         if alt {
             let action = match vk {
@@ -14370,6 +15227,11 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
         ScrollOp::ProjectBackspace => project_backspace(hwnd, run),
         ScrollOp::ProjectField(delta) => project_field(hwnd, run, delta),
         ScrollOp::ProjectOption(action) => project_option(hwnd, run, action),
+        // **ROADMAP 切片 B**：项目条里的跨文件替换。
+        ScrollOp::ProjectToggleReplace => project_toggle_replace(hwnd, run),
+        ScrollOp::ProjectPreviewReplace => start_ws_preview(hwnd, run),
+        ScrollOp::ProjectApplyReplace => start_ws_apply(hwnd, run),
+        ScrollOp::ProjectCancelReplace => cancel_ws_replace(hwnd, run),
         ScrollOp::StartProjectSearch => start_project_search(hwnd, run),
         ScrollOp::CloseResults => close_results(hwnd, run),
         ScrollOp::ResultsSelect(delta) => results_select(hwnd, run, delta),
@@ -17960,6 +18822,10 @@ fn session_of(run: &mut WindowRun) -> Option<crate::session::Session> {
         if buffer.is_untitled() || buffer.path().as_os_str().is_empty() {
             continue;
         }
+        // 跨文件替换的预览 / 报告是一次性只读快照，不进会话（下次启动可能已被清理）。
+        if crate::replace_preview::is_preview_path(buffer.path()) {
+            continue;
+        }
         if paths.len() >= crate::session::MAX_TABS {
             break;
         }
@@ -21147,8 +22013,9 @@ fn client_size(hwnd: HWND) -> (i32, i32) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+pub(crate) mod test_gate {
+    use super::{with_cell, AppState, StatusParts, WindowCell};
+    use std::sync::Mutex;
 
     /// 进程里**同一时刻只允许一个**测试持有 `CELL`。
     ///
@@ -21193,7 +22060,7 @@ mod tests {
     /// （`CELL_TEST_GATE` 与 `CELL` 是两把不同的锁，不冲突）。先把门还回去可以让下一个
     /// 测试在复原跑完之前就开始等 `CELL` —— 它读到的仍然是复原后的状态，因为复原的那次
     /// `with_cell` 与它的读在同一把 `Mutex` 上排队。
-    struct CellGuard {
+    pub(crate) struct CellGuard {
         /// 进门前那一份（`Drop` 里还回去）。
         ///
         /// `Option` 只为让 `Drop` 能把它**移出来**：那时手上有的是 `&mut Self`，而赋值给
@@ -21286,7 +22153,7 @@ mod tests {
     ///
     /// 区域内**不许**再调一次本函数（门是不可重入的 `Mutex`，会自我死锁）。已有的复合
     /// 辅助函数（`run_for_sidebar_tests` 之类）因此改成「假定调用方已经拿了门」。
-    fn with_cell_test() -> CellGuard {
+    pub(crate) fn with_cell_test() -> CellGuard {
         let gate = CELL_TEST_GATE.lock().unwrap_or_else(|e| e.into_inner());
         // 快照 = 进门前那一刻的 `CELL`（含 `state` / `first_stats` / `trace` 三项）。
         let saved = with_cell(|c| WindowCell {
@@ -21317,6 +22184,12 @@ mod tests {
             gate: Some(gate),
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::test_gate::with_cell_test;
 
     #[test]
     fn tier_thresholds_follow_spec_8_2() {
@@ -27417,6 +28290,495 @@ mod tests {
         start_project_search(hwnd_null(), &mut run);
         assert!(run.results.as_ref().unwrap().job.is_some());
         drop(run);
+        drop(gate);
+    }
+
+    // ── ROADMAP 切片 B：跨文件替换的接线 ─────────────────────────────────
+
+    /// 去掉拼写细节：这次替换会话的页脚（`None` = 没有会话）。
+    fn ws_footer(run: &WindowRun) -> Option<String> {
+        run.results
+            .as_ref()
+            .and_then(|state| state.ws.as_ref())
+            .map(|ws| ws.footer.clone())
+    }
+
+    fn ws_preview_ready(run: &WindowRun) -> bool {
+        run.results
+            .as_ref()
+            .and_then(|state| state.ws.as_ref())
+            .is_some_and(|ws| matches!(ws.phase, WsPhase::Preview(..)))
+    }
+
+    fn pump_ws_until(run: &mut WindowRun, what: &str, ready: impl Fn(&WindowRun) -> bool) {
+        for _ in 0..5000 {
+            poll_ws_replace(hwnd_null(), run);
+            if ready(run) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        panic!(
+            "等不到「{what}」：footer={:?}",
+            ws_footer(run)
+        );
+    }
+
+    fn type_project_query(run: &mut WindowRun, text: &str) {
+        for ch in text.chars() {
+            project_char(hwnd_null(), run, ch);
+        }
+    }
+
+    #[test]
+    fn project_replace_mode_is_opt_in_and_tab_reaches_the_fourth_field() {
+        use windows::Win32::UI::Input::KeyboardAndMouse as K;
+        let gate = with_cell_test();
+        let _fs = crate::filetree::real_fs_lock();
+        let _reads = crate::chain::file_reads_lock();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "slice-b-fields",
+            ".txt",
+            b"needle\n",
+        );
+        let mut run = run_with_one_document(&file);
+        open_results(hwnd_null(), &mut run);
+        // 关着时 `Tab` 仍只走三个字段（与没有这个功能时逐字节一致）。
+        project_field(hwnd_null(), &mut run, 1);
+        assert_eq!(
+            run.results.as_ref().unwrap().field,
+            ProjectField::Include
+        );
+        project_field(hwnd_null(), &mut run, 1);
+        assert_eq!(
+            run.results.as_ref().unwrap().field,
+            ProjectField::Exclude
+        );
+        project_field(hwnd_null(), &mut run, 1);
+        assert_eq!(run.results.as_ref().unwrap().field, ProjectField::Query);
+        // `Ctrl+H` 打开替换字段并聚焦它。
+        assert_eq!(
+            key_ops(K::VK_H.0, true, false, false, false),
+            vec![ScrollOp::ProjectToggleReplace]
+        );
+        run_op(hwnd_null(), &mut run, ScrollOp::ProjectToggleReplace);
+        assert!(run.results.as_ref().unwrap().replace_mode);
+        assert_eq!(run.results.as_ref().unwrap().field, ProjectField::Replace);
+        type_project_query(&mut run, "bar");
+        let state = run.results.as_ref().unwrap();
+        assert_eq!(state.replace, "bar", "字符必须进替换字段");
+        assert!(
+            project_prompt(state).contains("替换为：bar"),
+            "{}",
+            project_prompt(state)
+        );
+        // 打开后 `Tab` 覆盖第四个字段。
+        project_field(hwnd_null(), &mut run, 1);
+        assert_eq!(run.results.as_ref().unwrap().field, ProjectField::Query);
+        project_field(hwnd_null(), &mut run, -1);
+        assert_eq!(run.results.as_ref().unwrap().field, ProjectField::Replace);
+        // 收起替换字段：字段回到查询，未确认计划被丢掉（没有写任何工作区文件）。
+        run_op(hwnd_null(), &mut run, ScrollOp::ProjectToggleReplace);
+        assert!(!run.results.as_ref().unwrap().replace_mode);
+        assert_eq!(run.results.as_ref().unwrap().field, ProjectField::Query);
+        drop(run);
+        drop(gate);
+    }
+
+    #[test]
+    fn workspace_replace_preview_writes_nothing_until_ctrl_enter_applies() {
+        use windows::Win32::UI::Input::KeyboardAndMouse as K;
+        let gate = with_cell_test();
+        let _fs = crate::filetree::real_fs_lock();
+        let _reads = crate::chain::file_reads_lock();
+        let dir = projectdocs_testutil::TempDir::new("shell/app", "slice-b-e2e");
+        let a = dir.write("a.txt", b"foo one\nfoo two\n");
+        let b = dir.write("b.txt", b"foo\n");
+        let preview_dir = projectdocs_testutil::TempDir::new("shell/app", "slice-b-preview");
+        std::env::set_var("PDC_PREVIEW_DIR", preview_dir.path());
+        let anchor = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "slice-b-anchor",
+            ".txt",
+            b"anchor\n",
+        );
+        let mut run = run_with_one_document(&anchor);
+        run.workspace = crate::workspace::Workspace::new(dir.path());
+        open_results(hwnd_null(), &mut run);
+        type_project_query(&mut run, "foo");
+        run_op(hwnd_null(), &mut run, ScrollOp::ProjectToggleReplace);
+        type_project_query(&mut run, "bar");
+        // `Alt+Enter`：扫描 + 预览。**工作区一个字节都不能变。**
+        assert_eq!(
+            key_ops(K::VK_RETURN.0, false, false, true, false),
+            vec![ScrollOp::ProjectPreviewReplace]
+        );
+        run_op(hwnd_null(), &mut run, ScrollOp::ProjectPreviewReplace);
+        pump_ws_until(&mut run, "预览就绪", ws_preview_ready);
+        assert_eq!(std::fs::read(&a).unwrap(), b"foo one\nfoo two\n");
+        assert_eq!(std::fs::read(&b).unwrap(), b"foo\n");
+        let footer = ws_footer(&run).expect("要有替换会话页脚");
+        assert!(
+            footer.contains("将修改 2 个文件 / 3 处"),
+            "footer={footer}"
+        );
+        assert!(footer.contains("预览已打开"), "footer={footer}");
+        assert!(
+            preview_dir
+                .path()
+                .read_dir()
+                .unwrap()
+                .flatten()
+                .any(|e| e.path().extension().is_some_and(|x| x == "diff")),
+            "预览快照必须落在 PDC_PREVIEW_DIR（而不是工作区）"
+        );
+        // `Ctrl+Enter`：确认之后才写。
+        assert_eq!(
+            key_ops(K::VK_RETURN.0, true, false, false, false),
+            vec![ScrollOp::ProjectApplyReplace]
+        );
+        run_op(hwnd_null(), &mut run, ScrollOp::ProjectApplyReplace);
+        let applied = |run: &WindowRun| {
+            ws_footer(run).is_some_and(|f| f.starts_with("已改"))
+        };
+        pump_ws_until(&mut run, "应用完成", applied);
+        assert_eq!(std::fs::read(&a).unwrap(), b"bar one\nbar two\n");
+        assert_eq!(std::fs::read(&b).unwrap(), b"bar\n");
+        let footer = ws_footer(&run).unwrap();
+        assert!(footer.contains("跨文件不可整体撤销"), "footer={footer}");
+        std::env::remove_var("PDC_PREVIEW_DIR");
+        drop(run);
+        drop(gate);
+    }
+
+    #[test]
+    fn workspace_replace_escape_before_confirmation_cancels_without_writing() {
+        let gate = with_cell_test();
+        let _fs = crate::filetree::real_fs_lock();
+        let _reads = crate::chain::file_reads_lock();
+        let dir = projectdocs_testutil::TempDir::new("shell/app", "slice-b-escape");
+        let a = dir.write("a.txt", b"foo\n");
+        let preview_dir = projectdocs_testutil::TempDir::new("shell/app", "slice-b-escape-preview");
+        std::env::set_var("PDC_PREVIEW_DIR", preview_dir.path());
+        let anchor = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "slice-b-escape-anchor",
+            ".txt",
+            b"anchor\n",
+        );
+        let mut run = run_with_one_document(&anchor);
+        run.workspace = crate::workspace::Workspace::new(dir.path());
+        open_results(hwnd_null(), &mut run);
+        type_project_query(&mut run, "foo");
+        run_op(hwnd_null(), &mut run, ScrollOp::ProjectToggleReplace);
+        type_project_query(&mut run, "bar");
+        run_op(hwnd_null(), &mut run, ScrollOp::ProjectPreviewReplace);
+        pump_ws_until(&mut run, "预览就绪", ws_preview_ready);
+        assert_eq!(std::fs::read(&a).unwrap(), b"foo\n");
+        run_op(hwnd_null(), &mut run, ScrollOp::ProjectCancelReplace);
+        assert!(
+            run.results.as_ref().unwrap().ws.is_none(),
+            "Esc 必须丢掉待确认计划"
+        );
+        assert_eq!(std::fs::read(&a).unwrap(), b"foo\n", "取消后文件必须原样");
+        std::env::remove_var("PDC_PREVIEW_DIR");
+        drop(run);
+        drop(gate);
+    }
+
+    #[test]
+    fn workspace_replace_never_overwrites_a_dirty_open_buffer() {
+        let gate = with_cell_test();
+        let _fs = crate::filetree::real_fs_lock();
+        let _reads = crate::chain::file_reads_lock();
+        // 两个文件放在**同一个**专用目录里：一个打开且脏，一个是普通目标。
+        let anchor = projectdocs_testutil::TempPath::with_ext(
+            "shell/app-ws-dirty",
+            "anchor",
+            ".txt",
+            b"foo dirty\n",
+        );
+        let target = projectdocs_testutil::TempPath::with_ext(
+            "shell/app-ws-dirty",
+            "target",
+            ".txt",
+            b"foo target\n",
+        );
+        let dir = anchor.path().parent().unwrap().to_path_buf();
+        let preview_dir = projectdocs_testutil::TempDir::new("shell/app", "slice-b-dirty-preview");
+        std::env::set_var("PDC_PREVIEW_DIR", preview_dir.path());
+        let mut run = run_with_one_document(&anchor);
+        run.workspace = crate::workspace::Workspace::new(&dir);
+        // 把活动文档改成 dirty（模拟用户有未保存改动）。
+        {
+            let buffer = run.documents.active_mut().unwrap();
+            let doc = buffer.doc_mut().unwrap();
+            doc.insert(0, b"X").unwrap();
+            doc.end_edit();
+            assert!(buffer.is_dirty());
+        }
+        open_results(hwnd_null(), &mut run);
+        type_project_query(&mut run, "foo");
+        run_op(hwnd_null(), &mut run, ScrollOp::ProjectToggleReplace);
+        type_project_query(&mut run, "bar");
+        run_op(hwnd_null(), &mut run, ScrollOp::ProjectPreviewReplace);
+        pump_ws_until(&mut run, "预览就绪", ws_preview_ready);
+        let plan = run
+            .results
+            .as_ref()
+            .and_then(|s| s.ws.as_ref())
+            .and_then(|ws| match &ws.phase {
+                WsPhase::Preview(plan, _) => Some(plan.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let anchor_name = anchor
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            plan.files.iter().all(|f| f.rel != anchor_name),
+            "脏缓冲必须被跳过：{:?}",
+            plan.files.iter().map(|f| f.rel.clone()).collect::<Vec<_>>()
+        );
+        assert!(plan.skipped.iter().any(|s| {
+            s.rel == anchor_name && s.reason == crate::ws_replace::SkipReason::OpenDirty
+        }));
+        run_op(hwnd_null(), &mut run, ScrollOp::ProjectApplyReplace);
+        let applied = |run: &WindowRun| ws_footer(run).is_some_and(|f| f.starts_with("已改"));
+        pump_ws_until(&mut run, "应用完成", applied);
+        assert_eq!(
+            std::fs::read(anchor.path()).unwrap(),
+            b"foo dirty\n",
+            "有未保存改动的文件绝不能被跨文件替换覆盖"
+        );
+        assert_eq!(std::fs::read(target.path()).unwrap(), b"bar target\n");
+        std::env::remove_var("PDC_PREVIEW_DIR");
+        drop(run);
+        drop(gate);
+    }
+
+    #[test]
+    fn workspace_replace_requires_a_preview_before_writing() {
+        let gate = with_cell_test();
+        let _fs = crate::filetree::real_fs_lock();
+        let _reads = crate::chain::file_reads_lock();
+        let dir = projectdocs_testutil::TempDir::new("shell/app", "slice-b-no-preview");
+        let a = dir.write("a.txt", b"foo\n");
+        let anchor = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "slice-b-no-preview-anchor",
+            ".txt",
+            b"anchor\n",
+        );
+        let mut run = run_with_one_document(&anchor);
+        run.workspace = crate::workspace::Workspace::new(dir.path());
+        open_results(hwnd_null(), &mut run);
+        type_project_query(&mut run, "foo");
+        run_op(hwnd_null(), &mut run, ScrollOp::ProjectToggleReplace);
+        type_project_query(&mut run, "bar");
+        // 没有预览就按 `Ctrl+Enter`：只提示，不扫描也不写。
+        run_op(hwnd_null(), &mut run, ScrollOp::ProjectApplyReplace);
+        assert!(run.results.as_ref().unwrap().ws.is_none());
+        assert_eq!(std::fs::read(&a).unwrap(), b"foo\n", "没有预览绝不能写工作区");
+        drop(run);
+        drop(gate);
+    }
+
+    #[test]
+    fn workspace_replace_refuses_a_stale_preview_after_the_query_changes() {
+        let gate = with_cell_test();
+        let _fs = crate::filetree::real_fs_lock();
+        let _reads = crate::chain::file_reads_lock();
+        let dir = projectdocs_testutil::TempDir::new("shell/app", "slice-b-stale");
+        let a = dir.write("a.txt", b"foo\n");
+        let preview_dir = projectdocs_testutil::TempDir::new("shell/app", "slice-b-stale-preview");
+        std::env::set_var("PDC_PREVIEW_DIR", preview_dir.path());
+        let anchor = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "slice-b-stale-anchor",
+            ".txt",
+            b"anchor\n",
+        );
+        let mut run = run_with_one_document(&anchor);
+        run.workspace = crate::workspace::Workspace::new(dir.path());
+        open_results(hwnd_null(), &mut run);
+        type_project_query(&mut run, "foo");
+        run_op(hwnd_null(), &mut run, ScrollOp::ProjectToggleReplace);
+        type_project_query(&mut run, "bar");
+        run_op(hwnd_null(), &mut run, ScrollOp::ProjectPreviewReplace);
+        pump_ws_until(&mut run, "预览就绪", ws_preview_ready);
+        // 改查询（计划就不再是「用户看过的那件事」）。
+        project_field(hwnd_null(), &mut run, 1); // Replace -> Query
+        type_project_query(&mut run, "x");
+        run_op(hwnd_null(), &mut run, ScrollOp::ProjectApplyReplace);
+        assert_eq!(
+            std::fs::read(&a).unwrap(),
+            b"foo\n",
+            "查询变了之后旧预览必须被拒绝，不能写工作区"
+        );
+        assert!(ws_preview_ready(&run), "旧计划仍在，等用户重新预览");
+        std::env::remove_var("PDC_PREVIEW_DIR");
+        drop(run);
+        drop(gate);
+    }
+
+    #[test]
+    fn project_enter_keeps_searching_when_replace_mode_is_off() {
+        use windows::Win32::UI::Input::KeyboardAndMouse as K;
+        let gate = with_cell_test();
+        let _fs = crate::filetree::real_fs_lock();
+        let _reads = crate::chain::file_reads_lock();
+        let dir = projectdocs_testutil::TempDir::new("shell/app", "slice-b-keys");
+        dir.write("a.txt", b"needle\n");
+        let anchor = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "slice-b-keys-anchor",
+            ".txt",
+            b"anchor\n",
+        );
+        let mut run = run_with_one_document(&anchor);
+        run.workspace = crate::workspace::Workspace::new(dir.path());
+        open_results(hwnd_null(), &mut run);
+        type_project_query(&mut run, "needle");
+        // 非替换模式：两个组合键都必须回退到 HEAD 的语义（启动项目搜索）。
+        assert_eq!(
+            key_ops(K::VK_RETURN.0, true, false, false, false),
+            vec![ScrollOp::StartProjectSearch]
+        );
+        assert_eq!(
+            key_ops(K::VK_RETURN.0, false, false, true, false),
+            vec![ScrollOp::StartProjectSearch]
+        );
+        // 端到端：真的走一遍 key_ops -> run_op，确认起的是搜索不是替换。
+        for op in key_ops(K::VK_RETURN.0, true, false, false, false) {
+            run_op(hwnd_null(), &mut run, op);
+        }
+        assert!(run.results.as_ref().unwrap().job.is_some(), "Ctrl+Enter 必须启动项目搜索");
+        assert!(run.results.as_ref().unwrap().ws.is_none());
+        // 替换模式：同一组键才变成预览 / 应用。
+        run_op(hwnd_null(), &mut run, ScrollOp::ProjectToggleReplace);
+        assert_eq!(
+            key_ops(K::VK_RETURN.0, true, false, false, false),
+            vec![ScrollOp::ProjectApplyReplace]
+        );
+        assert_eq!(
+            key_ops(K::VK_RETURN.0, false, false, true, false),
+            vec![ScrollOp::ProjectPreviewReplace]
+        );
+        drop(run);
+        drop(gate);
+    }
+
+    #[test]
+    fn workspace_replace_refuses_a_stale_preview_after_filters_change() {
+        let gate = with_cell_test();
+        let _fs = crate::filetree::real_fs_lock();
+        let _reads = crate::chain::file_reads_lock();
+        let dir = projectdocs_testutil::TempDir::new("shell/app", "slice-b-stale-filters");
+        let a = dir.write("a.txt", b"foo\n");
+        let preview_dir =
+            projectdocs_testutil::TempDir::new("shell/app", "slice-b-stale-filters-preview");
+        std::env::set_var("PDC_PREVIEW_DIR", preview_dir.path());
+        let anchor = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "slice-b-stale-filters-anchor",
+            ".txt",
+            b"anchor\n",
+        );
+        let mut run = run_with_one_document(&anchor);
+        run.workspace = crate::workspace::Workspace::new(dir.path());
+        open_results(hwnd_null(), &mut run);
+        type_project_query(&mut run, "foo");
+        run_op(hwnd_null(), &mut run, ScrollOp::ProjectToggleReplace);
+        type_project_query(&mut run, "bar");
+        run_op(hwnd_null(), &mut run, ScrollOp::ProjectPreviewReplace);
+        pump_ws_until(&mut run, "预览就绪", ws_preview_ready);
+        // 改 include（计划里的 filters 与当前请求不再一致）。
+        project_field(hwnd_null(), &mut run, 1); // Replace -> Query
+        project_field(hwnd_null(), &mut run, 1); // Query -> Include
+        type_project_query(&mut run, "*.nomatch");
+        run_op(hwnd_null(), &mut run, ScrollOp::ProjectApplyReplace);
+        assert_eq!(
+            std::fs::read(&a).unwrap(),
+            b"foo\n",
+            "include 变了之后旧预览必须被拒绝，不能写工作区"
+        );
+        assert!(ws_preview_ready(&run), "旧计划仍在，等用户重新预览");
+        std::env::remove_var("PDC_PREVIEW_DIR");
+        drop(run);
+        drop(gate);
+    }
+
+    #[test]
+    fn session_snapshot_omits_replace_preview_tabs() {
+        let gate = with_cell_test();
+        let _fs = crate::filetree::real_fs_lock();
+        let _reads = crate::chain::file_reads_lock();
+        let real = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "session-real",
+            ".txt",
+            b"real\n",
+        );
+        let preview = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "report-replace-preview",
+            ".txt",
+            b"snapshot\n",
+        );
+        let mut run = run_with_one_document(&real);
+        push_file(&mut run, &preview);
+        let session = session_of(&mut run).expect("至少有一个真实文档");
+        assert_eq!(
+            session.paths,
+            vec![real.path().to_path_buf()],
+            "预览 / 报告标签不能进会话"
+        );
+        drop(run);
+        drop(gate);
+    }
+
+    #[test]
+    fn spawn_failure_is_reported_as_failed_not_cancelled() {
+        let gate = with_cell_test();
+        let _fs = crate::filetree::real_fs_lock();
+        let _reads = crate::chain::file_reads_lock();
+        let dir = projectdocs_testutil::TempDir::new("shell/app", "slice-b-spawn-fail");
+        dir.write("a.txt", b"foo\n");
+        let req = crate::ws_replace::Request {
+            root: dir.path().to_path_buf(),
+            query: "foo".into(),
+            replacement: "bar".into(),
+            options: projectdocs_core::SearchOptions::case_only(),
+            filters: crate::path_filters::PathFilters::default(),
+        };
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let plan = crate::ws_replace::scan(
+            &req,
+            &crate::ws_replace::RealReplaceFs,
+            &|_| false,
+            &cancel,
+            &crate::ws_replace::Limits::default(),
+            &mut |_| {},
+        )
+        .unwrap();
+        let report = apply_spawn_failure_report(&plan);
+        assert_eq!(report.failed.len(), plan.file_count());
+        assert!(
+            report
+                .failed
+                .iter()
+                .all(|f| matches!(f.reason, crate::ws_replace::SkipReason::Write(_))),
+            "{:?}",
+            report.failed
+        );
+        assert!(report.not_attempted.is_empty(), "线程起不来不是「取消后未尝试」");
+        assert!(!report.cancelled);
+        assert!(report.headline().contains("失败 1 个"), "{}", report.headline());
         drop(gate);
     }
 

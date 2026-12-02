@@ -6,6 +6,35 @@
 
 ## [未发布]
 
+### 新增：跨文件替换（ROADMAP 切片 B：清单 / 预览 / 应用 / 失败清单）
+
+- **B1 清单**：项目搜索条里 `Ctrl+H` 打开「替换为」。`Alt+Enter` 扫描工作区并给出
+  「将修改 N 个文件 / M 处」；复用项目搜索的 `.gitignore`、包含 / 排除、大小写 / 全词 /
+  正则。扫描与预览**只读**：`ws_replace::scan` 不调用写盘路径（单测用可计数写入探针 +
+  真实临时目录的 mtime/内容断言钉住）。
+- **B2 预览**：清单 + 每个文件的真统一 diff（复用 `Hunk` / `DiffLine`）写成只读 `*.diff`
+  标签页；快照落在 `%LOCALAPPDATA%\ProjectDocs\preview\`（`PDC_PREVIEW_DIR` 可覆盖，测试用），
+  工作区不变。确认前不写任何工作区文件：没有 `Preview` 状态时 `Ctrl+Enter` 只提示。
+- **B3 应用**：`Ctrl+Enter` 逐文件写入；每个文件写前重新核对长度 / mtime / 文件身份，
+  重算命中数与输出哈希并与预览比对；写盘走「临时文件 + `FlushFileBuffers` +
+  `ReplaceFileW`」（新增 `save_convert::write_bytes_atomic`，复用分层保存的全量重写档）。
+  只读、二进制、编辑器里**有未保存改动**、单文件超 4 MiB、编码往返不一致都跳过并写明原因。
+  后台线程可 `Esc` 取消；取消后已写文件保持完整、未写文件原样。
+- **B4 失败清单**：状态栏「已改 N 个文件 / M 处（逐文件原子替换；跨文件不可整体撤销）」；
+  有失败或取消时另开只读报告标签，列成功 / 失败（原因）/ 未尝试，并明说
+  「目标保持原样：不存在写了一半的文件」。**不宣称跨文件事务**。
+- **编码 / EOL**：按文件各自解码（UTF-8 / UTF-8 BOM / 带 BOM UTF-16 LE/BE / GB18030 /
+  Latin-1）再编码回同一种编码，写前做「原样往返」校验；EOL 不归一化。无 BOM 短 UTF-16
+  按既有判据视为二进制并跳过（不猜）。
+- **上界**：单文件 4 MiB、扫描 2000 文件 / 64 MiB、清单 100 文件 / 10000 处 / 16 MiB、
+  跳过清单逐条 50 条；撞界只保留已确认部分并标「已截断」，不拿半份文件重写。
+- **代码**：新增纯逻辑模块 `crates/shell/src/ws_replace.rs`（零 Win32 / 零 HWND /
+  零 `Document`）+ 23 条单测；`crates/core/src/search.rs` 新增
+  `find_hits_in_bytes` / `replace_in_bytes`（与编辑器替换共用 `expand_in_hay`）。
+  `app.rs` 只接线（`WsPlanJob` / `WsApplyJob` / 状态机 / 项目条字段）；新增 10 条 app 断言
+  （预览不写工作区、确认后写、Esc 取消、脏缓冲不覆盖、旧预览被拒绝、键位回退、
+  过滤变化拒绝、线程起不来报失败、会话过滤等）与 1 条内存 DIB 像素断言（替换字段 + 结果页脚）。
+
 ### 新增：搜索闭环（ROADMAP 切片 A：Find All / Mark All / 书签 / 搜索历史）
 
 - **Find All**（`Ctrl+Alt+F`）：当前文档 / 所有打开文档 / 当前工作区三种范围（面板里 `Tab` 循环）；

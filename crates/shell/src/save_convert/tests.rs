@@ -258,6 +258,44 @@ fn no_conversion_requested_is_a_byte_identical_copy() {
 }
 
 #[test]
+fn write_bytes_atomic_replaces_the_target_and_leaves_no_temp_file() {
+    let dir = projectdocs_testutil::process_dir("shell/save_convert");
+    let dest = dir.join(format!("bytes-atomic-{}.txt", std::process::id()));
+    std::fs::write(&dest, b"OLD").unwrap();
+    let mode = write_bytes_atomic(&dest, b"NEW BYTES", &no_cancel()).unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), b"NEW BYTES");
+    let _ = mode;
+    assert!(
+        !tmp_path_for(&dest).exists(),
+        "成功替换之后不得留下临时文件"
+    );
+    let _ = std::fs::remove_file(&dest);
+}
+
+#[test]
+fn write_bytes_atomic_cancel_leaves_the_target_untouched() {
+    let dir = projectdocs_testutil::process_dir("shell/save_convert");
+    let dest = dir.join(format!("bytes-cancel-{}.txt", std::process::id()));
+    std::fs::write(&dest, b"ORIGINAL").unwrap();
+    let cancel = AtomicBool::new(true);
+    let err = write_bytes_atomic(&dest, b"NEW", &cancel).unwrap_err();
+    assert!(err.is_cancelled(), "置位的取消标志必须先于任何写入被看到");
+    assert_eq!(std::fs::read(&dest).unwrap(), b"ORIGINAL", "取消后目标必须原样");
+    assert!(!tmp_path_for(&dest).exists(), "取消后不得留下临时文件");
+    let _ = std::fs::remove_file(&dest);
+}
+
+#[test]
+fn write_bytes_atomic_creates_a_new_file_too() {
+    let dir = projectdocs_testutil::process_dir("shell/save_convert");
+    let dest = dir.join(format!("bytes-new-{}.txt", std::process::id()));
+    let _ = std::fs::remove_file(&dest);
+    write_bytes_atomic(&dest, b"fresh\n", &no_cancel()).unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), b"fresh\n");
+    let _ = std::fs::remove_file(&dest);
+}
+
+#[test]
 fn multi_chunk_input_is_converted_identically_to_a_single_shot() {
     // 3 MiB、含中文与 CRLF 的文档：分块转码的结果必须与一次性转码逐字节相同。
     let mut text = String::new();

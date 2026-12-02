@@ -31,6 +31,24 @@ impl PathFilters {
                 .iter()
                 .any(|pattern| matches_pattern(pattern, &path, basename))
     }
+
+    /// 预览 / 报告里显示的包含模式（空 = `（无）`）。
+    pub fn include_text(&self) -> String {
+        if self.include.is_empty() {
+            "（无）".into()
+        } else {
+            self.include.join("; ")
+        }
+    }
+
+    /// 预览 / 报告里显示的排除模式（空 = `（无）`）。
+    pub fn exclude_text(&self) -> String {
+        if self.exclude.is_empty() {
+            "（无）".into()
+        } else {
+            self.exclude.join("; ")
+        }
+    }
 }
 
 fn parse_list(text: &str) -> Result<Vec<String>, String> {

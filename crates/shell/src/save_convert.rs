@@ -296,6 +296,78 @@ fn export_inner(
     })
 }
 
+/// 把**一份已在内存里的字节**原子写回 `dest`（ROADMAP 切片 B：跨文件替换用）。
+///
+/// # 为什么它属于本模块（而不是 `ws_replace` 自己写一份）
+///
+/// 「临时文件 + `FlushFileBuffers` + `ReplaceFileW`」是分层保存的**全量重写档**，
+/// 它已经在这里（[`export_inner`]）与 `core::save` 里各有一份同形状的实现。跨文件
+/// 替换的内容长度必然变化（等长替换也可能被更长的替换串打破），所以它只能走全量
+/// 重写档；把这一段再抄一遍会给「取消后目标不变」「失败不留临时文件」两条纪律
+/// 制造第二处可能与主路径分叉的实现。
+///
+/// 因此这里复用**同一批**底层调用（[`free_space`] / [`flush_to_disk`] /
+/// [`replace_file`] / [`tmp_path_for`]），只是字节来源从 `Document` 换成一段切片。
+/// 它**不接管任何文档**（这里根本没有文档），语义上等价于「导出」：目标被替换，
+/// 内存里的东西不变。
+///
+/// # 取消与失败
+///
+/// 与 [`export_inner`] 同一条：取消只会在**替换之前**发生，命中就删临时文件并返回
+/// [`SaveError::Cancelled`]；任何失败路径上 `dest` 一个字节都没变 —— 于是
+/// 「失败会不会写了一半」这个问题只有一个答案：不会。
+pub fn write_bytes_atomic(
+    dest: &Path,
+    bytes: &[u8],
+    cancel: &CancelFlag,
+) -> Result<ReplaceMode, SaveError> {
+    use std::sync::atomic::Ordering;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(SaveError::Cancelled);
+    }
+    // 空间预检：内容整份在内存里，要的字节数就是 `bytes.len()`（不是 ×4 ——
+    // 这里不做编码转换，写出去多少就是多少）。
+    let need = bytes.len() as u64;
+    if let Ok(Some(space)) = free_space(dest) {
+        if need > space.free {
+            return Err(SaveError::NoSpace {
+                need,
+                free: space.free,
+                path: dest.display().to_string(),
+            });
+        }
+    }
+    let tmp = tmp_path_for(dest);
+    let _ = std::fs::remove_file(&tmp);
+    let mut file = std::fs::File::create(&tmp).map_err(|e| SaveError::Io {
+        step: "创建临时文件",
+        path: tmp.display().to_string(),
+        source: std::io::Error::other(e.to_string()),
+    })?;
+    write_all(&mut file, bytes, &tmp, dest)?;
+    flush_to_disk(&file, &tmp).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        SaveError::Io {
+            step: "落盘（FlushFileBuffers）",
+            path: tmp.display().to_string(),
+            source: std::io::Error::other(e.to_string()),
+        }
+    })?;
+    drop(file);
+    if cancel.load(Ordering::Relaxed) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(SaveError::Cancelled);
+    }
+    replace_file(dest, &tmp).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        SaveError::Io {
+            step: "原子替换",
+            path: dest.display().to_string(),
+            source: std::io::Error::other(e.to_string()),
+        }
+    })
+}
+
 /// 写一块，失败时清理临时文件。
 fn write_all(file: &mut std::fs::File, bytes: &[u8], tmp: &Path, dest: &Path) -> Result<(), SaveError> {
     use std::io::Write;

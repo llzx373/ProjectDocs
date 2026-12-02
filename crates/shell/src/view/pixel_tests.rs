@@ -2264,6 +2264,50 @@ fn project_query_prompt_paints_its_background_and_text() {
     assert!(ink(&canvas, (4, 4, 300, 20), rgb(theme.ui.prompt_bg)) > 5);
 }
 
+#[test]
+fn workspace_replace_prompt_and_footer_paint_their_text() {
+    // **ROADMAP 切片 B**：项目条里的「替换为」字段与结果列表的替换进度/清单
+    // 都是**新画出来的字**。这条像素断言钉住两件事：
+    // ① 查询行在 prompt 底色上真的有墨迹（不是只改了字符串没人画）；
+    // ② 结果列表页脚（清单 / 进度）在状态栏底色上真的有墨迹。
+    let theme = Theme::ALL[0];
+    let status = to_wide("ok");
+    let prompt = to_wide("项目搜索：foo · 替换为：bar · 当前：替换");
+    let rows = vec![];
+    let mut frame = blank(&theme, &status, &rows);
+    frame.prompt = Some(&prompt);
+    let layout = crate::results::layout(400, 34, 24, 300, 2, 0, 20, 20);
+    let panel = super::ResultsPanel {
+        layout: layout.clone(),
+        title: to_wide("项目搜索：foo"),
+        headers: vec![false, false],
+        rows: vec![to_wide("a.txt:1: foo"), to_wide("b.txt:1: foo")],
+        hits: vec![Some((7, 10)), Some((7, 10))],
+        selected: None,
+        footer: Some(to_wide(
+            "跨文件替换：将修改 2 个文件 / 3 处 · 预览已打开（未写盘）",
+        )),
+        state: crate::results::State::Done,
+    };
+    frame.results = Some(&panel);
+    frame.left_edge = 300;
+    let (canvas, stats) = render(&frame, 640, 400);
+    assert!(stats.results_rows_drawn >= 2, "两条结果行必须画出来");
+    assert!(
+        ink(&canvas, (4, 4, 300, 20), rgb(theme.ui.prompt_bg)) > 5,
+        "查询行必须画出替换字段的字"
+    );
+    let footer = layout.footer.expect("有页脚就必须有页脚矩形");
+    assert!(
+        ink(
+            &canvas,
+            (footer.left, footer.top, footer.right, footer.bottom),
+            rgb(theme.ui.status_bg)
+        ) > 5,
+        "替换进度/清单必须画在结果列表页脚上"
+    );
+}
+
 // ── 切片 A：Find All 组头 / Mark All 下划线 / 书签槽 / 历史下拉 ─────────────
 
 /// 一块矩形里等于 `colour` 的像素数。
