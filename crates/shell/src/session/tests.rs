@@ -7,6 +7,7 @@ fn p(s: &str) -> PathBuf {
 fn complete_session(root: &Path) -> Session {
     Session {
         workspace: root.to_path_buf(),
+        roots: Vec::new(),
         paths: vec![root.join("main.rs"), root.join("文档 with space.md")],
         active: 1,
         positions: vec![
@@ -37,10 +38,70 @@ fn version_two_round_trips_the_complete_reading_session() {
     let session = complete_session(Path::new(r"C:\work"));
     let encoded = text(&session);
     assert!(encoded.starts_with("version 2\nworkspace C:\\work\n"));
+    assert!(
+        !encoded.contains("\nroot "),
+        "单根会话不写 root 行（与旧版本逐字节相同）：{encoded}"
+    );
     assert!(encoded.contains("position 99 90 12 0\n"));
     assert!(encoded.contains("folds 3,7,20\n"));
     assert!(encoded.contains("bookmarks 5,9\n"));
     assert_eq!(parse(&encoded), Some(session));
+}
+
+// ══════════════════════════════════════════════════════════════════════
+// **切片 E1**：多根会话（保存 / 恢复 / 旧版本兼容）
+// ══════════════════════════════════════════════════════════════════════
+
+#[test]
+fn a_multi_root_session_round_trips_the_root_list() {
+    let mut session = complete_session(Path::new(r"C:\work"));
+    session.roots = vec![p(r"C:\work"), p(r"C:\shared"), p(r"D:\docs")];
+    let encoded = text(&session);
+    assert!(
+        encoded.contains("\nroot C:\\work\nroot C:\\shared\nroot D:\\docs\nactive 1\n"),
+        "根列表写在 workspace 与 active 之间：{encoded}"
+    );
+    let parsed = parse(&encoded).expect("多根会话必须能读回");
+    assert_eq!(parsed.roots, session.roots);
+    assert_eq!(parsed.workspace, session.workspace);
+    assert_eq!(parsed, session);
+    assert_eq!(
+        parsed.root_list(),
+        vec![
+            Path::new(r"C:\work"),
+            Path::new(r"C:\shared"),
+            Path::new(r"D:\docs")
+        ]
+    );
+}
+
+#[test]
+fn an_old_single_root_session_has_no_root_lines_and_reads_as_one_root() {
+    // 旧 v2 文本（E1 之前写出来的）必须原样解析，`root_list` 退回 `workspace`。
+    let old = "version 2\nworkspace C:\\work\nactive 0\ntree 1\noutline 0\npreview 0\n\
+               tab C:\\work\\main.rs\nposition 0 0 0 0\nfolds \n";
+    let parsed = parse(old).expect("旧 v2 会话必须可读");
+    assert!(parsed.roots.is_empty(), "旧会话没有被写入假 root 行");
+    assert_eq!(parsed.root_list(), vec![Path::new(r"C:\work")]);
+}
+
+#[test]
+fn a_broken_root_header_is_rejected_instead_of_guessed() {
+    for bad in [
+        // 第一条 root 与 workspace 不一致（文件被改坏 / 半截写入）。
+        "version 2\nworkspace C:\\a\nroot C:\\b\nactive 0\ntab C:\\a\\x.rs\n",
+        // 空 root 行。
+        "version 2\nworkspace C:\\a\nroot \nactive 0\ntab C:\\a\\x.rs\n",
+    ] {
+        assert_eq!(parse(bad), None, "应拒绝损坏的多根会话：{bad:?}");
+    }
+    // 根列表超限：第一条与 workspace 相同，再补 MAX_ROOTS 条 → 第 17 条被拒绝。
+    let mut over = String::from("version 2\nworkspace C:\\a\nroot C:\\a\n");
+    for index in 0..MAX_ROOTS {
+        over.push_str(&format!("root C:\\extra{index}\n"));
+    }
+    over.push_str("active 0\ntab C:\\a\\x.rs\n");
+    assert_eq!(parse(&over), None, "超过 MAX_ROOTS 的会话整份拒绝");
 }
 
 #[test]

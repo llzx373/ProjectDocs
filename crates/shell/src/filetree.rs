@@ -83,6 +83,41 @@
 //! 因为「一个目录有没有孩子」在 Windows 上不读目录是**不知道**的（`FILE_ATTRIBUTE_DIRECTORY`
 //! 只说它是目录）。于是画面上所有未展开目录都是同一个箭头（`▸`），不做「空目录」的
 //! 假承诺 —— 那需要一次 `read_dir` 才知道，而那正是本批次不许做的事。
+//!
+//! # **切片 E1**：多个顶层根（一个窗口挂多个根）
+//!
+//! 从 E1 起，`Tree` 有 **N 个根节点**（`roots: Vec<Node>`）而不是一个。设计上只有
+//! 三条变化，其余全部沿用单根规则：
+//!
+//! | 问题 | 单根（旧版逐字节相同） | 多根（E1） |
+//! |---|---|---|
+//! | 根行 | 第 0 行是整条路径 | 每个根一行，按工作区根列表的顺序排在最前 |
+//! | 节点号 | 根 = `0`，子目录 = `nodes` 下标 + 1 | 根 = `0..roots.len()`，子目录 = `roots.len()` + `nodes` 下标 |
+//! | 展开/读一层 | [`Tree::open`] 读 1 次 | 每个根各读 1 次（`open` 一次读全部根） |
+//! | 监听 | 一个 `TreeWatch` | 每个根一个 `TreeWatch`（在 `app` 里） |
+//!
+//! 关键不变量：**单根时节点号空间与旧版完全一致**（`0` = 根，`1..` = 子目录），
+//! 于是 `rows()` 的行序、`TreeRow::node`、`toggle(1)` 的语义、绘制与命中的全部
+//! 既有断言都不用改一行。多根时每个根**各自**持有 `expanded` / `children` /
+//! `error` —— 一个根读失败（被删、被改名、没权限）只让它自己那一行变红，其余根
+//! 与其它已展开目录不受影响。
+//!
+//! ## 根被删除 / 改名 / 不可读时的行内提示
+//!
+//! [`Tree::reload`] 读每个根；读失败时该根行保留，`error` 置位，并在**行文字**后面
+//! 追加 `（不可读）`（见 [`Tree::rows`]）。只把名字变红是不够的：用户看不到红色
+//! 之外的原因，也分不清「空目录」与「根没了」。子目录读失败仍只染红名字
+//! （旧版行为），因为用户只需要知道「这一层打不开」。
+//!
+//! ## 红法（这些断言在旧单根代码上会红）
+//!
+//! - `two_roots_are_independent_rows_and_expansions`：两个根各自展开，行序与节点号
+//!   互不影响 —— 旧版 `Tree` 只有一个 `root_node`，第二个根根本不存在；
+//! - `reloading_one_root_leaves_the_other_root_and_its_error_state_alone`：删掉
+//!   第一个根之后只有它的行带 `（不可读）`，第二个根的文件仍在 —— 旧版做不到；
+//! - `opening_two_roots_reads_exactly_two_directories`：`open` 每个根读一次，
+//!   既不是 1（漏读第二个根）也不是 3（递归）。
+
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
@@ -305,16 +340,21 @@ pub fn sort_entries(entries: &mut [Entry]) {
 /// 由 `opening_a_tree_reads_no_directory` 钉住。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tree {
-    /// 根目录（绝对或相对于工作目录；**不做**规范化，见 [`Node::path`]）。
-    root: PathBuf,
-    /// 根节点。`children` 空且 `expanded == false` 时表示「还没读过」。
-    root_node: Node,
+    /// **切片 E1**：全部顶层根节点（至少一个；`roots[0]` 是主根）。
+    ///
+    /// 单根时它就是旧版的 `root_node` —— 节点号 `0`、行序第 0 行、`open` 读一次，
+    /// 全部与旧版逐字节相同。多根时每个根各持有自己的 `expanded` / `children` /
+    /// `error`，互不牵连。
+    roots: Vec<Node>,
     /// 已经展开的目录节点，按**打开顺序**（下标是 [`TreeLayout`] 里的节点号的来源）。
     ///
-    /// 顺序 = 父节点在 `children` 里的位置 + 展开的先后，由 [`Tree::visible`] 算出
+    /// 顺序 = 父节点在 `children` 里的位置 + 展开的先后，由 [`Tree::rows`] 算出
     /// 屏幕行序。这里刻意不维护一棵「真正的树」：屏幕上的行序是一个**线性化**的
     /// 结果，而线性化只需要 DFS 一次 —— 在 [`Tree::rows`] 里做，做到一半就停
     /// （用户看不完 2 万行）。维护父子指针只会让折叠变成一次多处引用计数。
+    ///
+    /// **节点号**：根占 `0..roots.len()`，子目录是 `roots.len() + nodes 下标`
+    /// （单根时回到旧版的 `0` / `1..`）。
     nodes: Vec<Node>,
     /// 缓存：上一次 [`Tree::rows`] 的输出是否还等于当前状态。
     ///
@@ -329,48 +369,87 @@ impl Tree {
     /// 根节点此刻是 `expanded == false`、`children` 空 —— 屏幕上它是一个
     /// 带 `▸` 的一行，看起来与别的未展开目录一样。区别在于它下面没有缩进的行，
     /// 而那正是懒加载在视觉上的全部表现。
+    ///
+    /// **切片 E1** 之后生产路径改走 [`Tree::with_roots`]（工作区可能多根）；
+    /// 单根便利入口留着给测试与诊断。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(root: PathBuf) -> Self {
         let name = root.display().to_string();
-        Self {
-            root: root.clone(),
-            root_node: Node {
-                path: root,
+        Self::with_roots(vec![(root, name)])
+    }
+
+    /// **切片 E1**：建一棵有多个顶层根的树（`(路径, 显示名)`，顺序 = 行序）。
+    ///
+    /// 显示名由调用方给（工作区模型里的 `Root::name`）：单根时是整条路径，
+    /// 多根时是目录名。空列表退回一个空路径根（防御；生产路径不会传空 ——
+    /// `Workspace` 至少有一个根）。
+    pub fn with_roots(roots: Vec<(PathBuf, String)>) -> Self {
+        let mut nodes = Vec::with_capacity(roots.len());
+        for (path, name) in roots {
+            nodes.push(Node {
+                path,
                 name,
                 depth: 0,
                 expanded: false,
                 children: Vec::new(),
                 error: None,
-            },
+            });
+        }
+        if nodes.is_empty() {
+            nodes.push(Node {
+                path: PathBuf::new(),
+                name: String::new(),
+                depth: 0,
+                expanded: false,
+                children: Vec::new(),
+                error: None,
+            });
+        }
+        Self {
+            roots: nodes,
             nodes: Vec::new(),
             expanded_count: 0,
         }
     }
 
-    /// 根路径。
+    /// 根的个数（≥ 1）。
+    ///
+    /// 生产路径用它区分「单根 ⇒ 旧版行为」与「多根 ⇒ 按根分组」；也是
+    /// `app::tree_click` 判断一个节点号是不是根的唯一依据。
+    pub fn root_count(&self) -> usize {
+        self.roots.len()
+    }
+
+    /// 主根路径（旧版的「那个根」）。
     ///
     /// 与 [`Tree::root_node`] 一起构成「树根在哪」的两个视角（路径 / 节点）：
     /// 生产路径用后者（绘制要名字、要展开状态），前者给诊断与测试。
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn root(&self) -> &Path {
-        &self.root
+        &self.roots[0].path
     }
 
-    /// 根节点（屏幕上第一行的那个）。
+    /// 第 `index` 个根节点的路径。
+    pub fn root_path(&self, index: usize) -> Option<&Path> {
+        self.roots.get(index).map(|node| node.path.as_path())
+    }
+
+    /// 主根节点（屏幕上第一行的那个）。
     ///
-    /// 生产路径读的是 [`Tree::rows`]（它把根也线性化成第 0 行）；这个访问器是
+    /// 生产路径读的是 [`Tree::rows`]（它把根也线性化成前面的行）；这个访问器是
     /// 诊断与测试的入口（「根读成功了吗」「根的孩子有几个」）。
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn root_node(&self) -> &Node {
-        &self.root_node
+        &self.roots[0]
     }
 
-    /// 根展开了吗。
+    /// 主根展开了吗。
     ///
-    /// 生产路径不调它（`rows` 自己看 `root_node.expanded`）；它给诊断用 ——
+    /// 生产路径不调它（`rows` 自己看根节点的 `expanded`）；它给诊断用 ——
     /// `--startuptime` 要回答「树到底读了没有」，而这个布尔就是那个问题的答案。
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn is_open(&self) -> bool {
-        self.root_node.expanded
+        self.roots[0].expanded
     }
 
     /// 展开过的目录数（**不是**仓库里的目录数 —— 那要读才知道）。
@@ -384,46 +463,129 @@ impl Tree {
         self.expanded_count
     }
 
-    /// 把根目录展开一层（每棵树的**唯一**一次「用户还没点任何东西就读取」的入口）。
+    /// 把**每一个**根目录各展开一层（每棵树的**唯一**一次「用户还没点任何东西
+    /// 就读取」的入口）。
     ///
-    /// # 为什么根要单独一个方法（而不是 `expand(0)`）
+    /// # 读量
     ///
-    /// 根节点的身份在 `Tree` 里是**一个字段**（`root_node`），不是 `nodes[0]` ——
-    /// 因为根永远存在，而 `nodes` 只装「展开过的子目录」。把根也塞进 `nodes`
-    /// 会让「节点号 0 一定是根」成为一个必须维护的暗约定。分开之后：
-    /// 节点号只对子目录有意义，而「根展开」是一个不需要节点号的动作。
+    /// 每个还没展开的根读一次 `read_dir`。单根 = 旧版的**1 次**；多根 = N 次
+    /// （每个根独立，互不递归）。已经展开的根不重读 —— 这与旧版「`open` 总是读一次
+    /// 根」的差别只出现在「同一个 Tree 上第二次 open」，而生产路径不会那样调用
+    /// （`open` 只在新树建好之后调一次）。为了单根时仍与旧版**逐字节等价**，
+    /// 单根的 `open` 仍然无条件读一次。
     ///
     /// 调用方**只在用户真的要看树时**调它（`Ctrl+B` 打开侧边栏之后那次重绘之前），
     /// 绝不在启动路径上调 —— 见 `app::toggle_sidebar` 的文档。
     pub fn open(&mut self, fs: &impl DirReader) {
-        let children = read_layer(fs, &self.root);
-        self.root_node.expanded = true;
-        match children {
-            Ok(entries) => {
-                self.root_node.children = entries;
-                self.root_node.error = None;
+        let single = self.roots.len() == 1;
+        for index in 0..self.roots.len() {
+            if !single && self.roots[index].expanded {
+                continue;
             }
-            Err(e) => {
-                self.root_node.children.clear();
-                self.root_node.error = Some(e);
-            }
+            self.read_root(index, fs, true);
         }
         self.recount();
     }
 
-    pub fn reload(&mut self, fs: &impl DirReader) {
-        match read_layer(fs, &self.root) {
+    /// 把一个根本身读一层，写进它的 `children` / `error`。
+    ///
+    /// `mark_open` 决定读完之后是否把根标成展开：`open` / 第一次展开 / 新增根要
+    /// （用户请求的就是「看见这一层」），`reload` 不要（刷新不能把折叠的根拉开）。
+    fn read_root(&mut self, index: usize, fs: &impl DirReader, mark_open: bool) {
+        let path = self.roots[index].path.clone();
+        let children = read_layer(fs, &path);
+        if mark_open {
+            self.roots[index].expanded = true;
+        }
+        match children {
             Ok(entries) => {
-                self.root_node.children = entries;
-                self.root_node.error = None;
+                self.roots[index].children = entries;
+                self.roots[index].error = None;
             }
             Err(error) => {
-                self.root_node.children.clear();
-                self.root_node.error = Some(error);
+                self.roots[index].children.clear();
+                self.roots[index].error = Some(error);
             }
         }
+    }
+
+    /// **切片 E1**：加一个顶层根（追加到行序末尾），读它一层。
+    ///
+    /// 返回新根的节点号（= 下标）。零次 IO 的版本见 [`Tree::add_root_unopened`]：
+    /// 会话恢复用它 —— 启动路径不该为一个「用户没点过」的根读目录。
+    pub fn add_root(&mut self, path: PathBuf, name: String, fs: &impl DirReader) -> usize {
+        self.push_root(path, name);
+        let index = self.roots.len() - 1;
+        self.read_root(index, fs, true);
+        self.recount();
+        index
+    }
+
+    /// 加一个**还没展开**的顶层根（零次 IO）。
+    ///
+    /// 会话恢复把上次的根列表装回来时用它：根行立刻可见，展开那一层要等用户点
+    /// （与树里其它未展开目录同一条规则），于是恢复多根会话不新增任何目录读取。
+    pub fn add_root_unopened(&mut self, path: PathBuf, name: String) -> usize {
+        self.push_root(path, name);
+        self.roots.len() - 1
+    }
+
+    fn push_root(&mut self, path: PathBuf, name: String) {
+        self.roots.push(Node {
+            path,
+            name,
+            depth: 0,
+            expanded: false,
+            children: Vec::new(),
+            error: None,
+        });
+    }
+
+    /// 重读**所有**根与已展开的目录（C14 的全量刷新）。
+    pub fn reload(&mut self, fs: &impl DirReader) {
+        for index in 0..self.roots.len() {
+            self.read_root(index, fs, false);
+        }
+        self.reload_nodes(fs);
+        self.relink();
+        self.recount();
+    }
+
+    /// **切片 E1**：只重读**一个**根（以及它下面已展开的目录）。
+    ///
+    /// # 为什么需要它
+    ///
+    /// 每个根有一个独立的 `TreeWatch`。某个根里新建了一个文件时，重读**另一个**
+    /// 根是白费的 IO，也会让另一个根上的「打不开」状态被无关事件清掉。
+    /// 返回值是「这个根存在吗」—— `false` 表示根行现在带着错误（被删/改名/没权限），
+    /// 调用方据此给状态栏一句人话。
+    pub fn reload_root(&mut self, index: usize, fs: &impl DirReader) -> bool {
+        if index >= self.roots.len() {
+            return false;
+        }
+        let path = self.roots[index].path.clone();
+        let old_expanded = self.roots[index].expanded;
+        self.read_root(index, fs, false);
+        self.roots[index].expanded = old_expanded;
+        // 只重读**这个根下面**的已展开目录：另一个根的树状态不受影响
+        // （「每根独立监听」的落点 —— 一次根事件不该重读整片森林）。
+        self.reload_nodes_under(Some(&path), fs);
+        self.relink();
+        self.recount();
+        self.roots[index].error.is_none()
+    }
+
+    fn reload_nodes(&mut self, fs: &impl DirReader) {
+        self.reload_nodes_under(None, fs);
+    }
+
+    /// 重读已展开的目录节点；`only_under` 给出时只重读落在那个根之下的节点。
+    fn reload_nodes_under(&mut self, only_under: Option<&Path>, fs: &impl DirReader) {
         for index in 0..self.nodes.len() {
             if !self.nodes[index].expanded {
+                continue;
+            }
+            if only_under.is_some_and(|root| !self.nodes[index].path.starts_with(root)) {
                 continue;
             }
             let path = self.nodes[index].path.clone();
@@ -438,28 +600,48 @@ impl Tree {
                 }
             }
         }
-        self.relink();
-        self.recount();
     }
 
-    /// 折叠根（不丢孩子）—— 侧边栏那个「全部收起」的形状。
+    /// 折叠**全部**根（不丢孩子）—— 侧边栏那个「全部收起」的形状。
     ///
     /// `toggle_root` 与「全部收起」使用：只改 `expanded`，孩子留着，零次 IO。
+    /// 单根时与旧版 `close` 逐字节相同。
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn close(&mut self) {
-        self.root_node.expanded = false;
+        for root in self.roots.iter_mut() {
+            root.expanded = false;
+        }
         self.recount();
     }
 
+    /// 切换**主根**的展开状态（旧入口）。
+    ///
+    /// **切片 E1** 之后 `app::tree_click` 统一走 [`Tree::toggle_root_at`]（根号
+    /// 可能是 0..N 中任意一个）；这个方法留给测试与诊断。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn toggle_root(&mut self, fs: &impl DirReader) {
-        if self.root_node.expanded {
-            self.close();
-        } else if self.root_node.children.is_empty() && self.root_node.error.is_none() {
-            self.open(fs);
-        } else {
-            self.root_node.expanded = true;
-            self.recount();
+        self.toggle_root_at(0, fs);
+    }
+
+    /// **切片 E1**：切换第 `index` 个根的展开状态。返回 `false` = 下标越界。
+    ///
+    /// 折叠方向与「已读过的再展开」零次 IO；只有第一次展开才读一层。
+    pub fn toggle_root_at(&mut self, index: usize, fs: &impl DirReader) -> bool {
+        if index >= self.roots.len() {
+            return false;
         }
+        if self.roots[index].expanded {
+            self.roots[index].expanded = false;
+            self.recount();
+            return true;
+        }
+        if self.roots[index].children.is_empty() && self.roots[index].error.is_none() {
+            self.read_root(index, fs, true);
+        } else {
+            self.roots[index].expanded = true;
+        }
+        self.recount();
+        true
     }
 
     /// 在节点号 `node` 上切换展开/折叠。返回 `true` 表示屏幕行数可能变了。
@@ -480,7 +662,9 @@ impl Tree {
     /// 与 [`Tree::path_of`] / [`Tree::is_expanded`] 同一个约定；`node == 0` 时
     /// 本函数返回 `false`（根由 [`Tree::open`] / [`Tree::close`] 负责）。
     pub fn toggle(&mut self, node: usize, fs: &impl DirReader) -> bool {
-        let Some(idx) = node.checked_sub(1) else {
+        // 根号（`0..roots.len()`）由 `toggle_root_at` 负责；这里只处理子目录。
+        // 单根时 `roots.len() == 1`，于是与旧版的 `node - 1` 逐字节相同。
+        let Some(idx) = node.checked_sub(self.roots.len()) else {
             return false;
         };
         let Some(n) = self.nodes.get(idx) else {
@@ -522,8 +706,8 @@ impl Tree {
 
     /// 重新数一遍展开过的目录（只在该层面变动时调用，不在每帧）。
     fn recount(&mut self) {
-        self.expanded_count =
-            usize::from(self.root_node.expanded) + self.nodes.iter().filter(|n| n.expanded).count();
+        self.expanded_count = self.roots.iter().filter(|n| n.expanded).count()
+            + self.nodes.iter().filter(|n| n.expanded).count();
     }
 
     /// 屏幕上的行数（**全部**行，含屏幕外的）。
@@ -542,8 +726,15 @@ impl Tree {
     /// `max` 让「画一屏」的成本只与**屏幕高度**有关，与仓库大小无关。
     /// 这与 `scroll` 的「一次只排一屏」是同一条纪律。
     ///
-    /// 根节点永远是第 0 行（不管它展不展开）—— 否则侧边栏在打开的那一刻是空白的，
-    /// 而用户看不到「根在哪」。
+    /// 根节点永远是最前面的行（不管它展不展开）—— 否则侧边栏在打开的那一刻是空白的，
+    /// 而用户看不到「根在哪」。单根时第 0 行就是根（与旧版逐字节相同）；多根时
+    /// 每个根占一行，然后是该根自己的 DFS 子树。
+    ///
+    /// # 根被删 / 改名 / 不可读时的行内提示
+    ///
+    /// 根行有 `error` 时，显示名后面追加 `（不可读）`。只把名字染红不够：
+    /// 用户分不清「空目录」与「根没了」，也看不到原因。子目录读失败仍只染红名字
+    /// （旧版行为）—— 用户点它时展开状态会立刻变成「读过但打不开」。
     ///
     /// # 为什么返回**拥有**的名字而不是 `&str`
     ///
@@ -560,58 +751,71 @@ impl Tree {
         if max == 0 {
             return out;
         }
-        out.push(TreeRow {
-            name: self.root_node.name.clone(),
-            depth: 0,
-            is_dir: true,
-            expanded: self.root_node.expanded,
-            node: Some(0),
-            path: self.root_node.path.clone(),
-            // 读失败时根自己那一行要标成错误（否则用户看不到「为什么它是空的」）。
-            error: self.root_node.error.clone(),
-        });
-        if !self.root_node.expanded || max == 1 {
-            return out;
-        }
-        // DFS：`stack` 里放「还没走完的孩子切片 + 下一个走哪个 + 那一层的深度」。
-        //
-        // 用显式栈而不是递归：一棵展开 500 层的深目录树在递归里会爆栈，
-        // 而爆栈的进程退出没有任何可显示的提示。显式栈的代价是几行代码。
-        let mut stack: Vec<(&[Entry], usize, u32)> =
-            vec![(self.root_node.children.as_slice(), 0, 0)];
-        'dfs: while let Some((slice, next, depth)) = stack.pop() {
-            let Some(entry) = slice.get(next) else {
-                continue;
-            };
-            // 再问一次「是不是该停了」：`max` 是**硬**上限（一屏 37 行就是 37 行），
-            // 而下面那次压栈会让「上一轮已经填满」的情况多走一圈。
-            if out.len() >= max {
-                break 'dfs;
-            }
-            // 先把自己放回去（下一个孩子），再压孩子 —— 这样顺序仍是 DFS 前序。
-            stack.push((slice, next + 1, depth));
-            let child = entry.node.and_then(|n| self.nodes.get(n.checked_sub(1)?));
-            out.push(TreeRow {
-                name: entry.name.clone(),
-                depth: depth + 1,
-                is_dir: entry.is_dir,
-                expanded: child.is_some_and(|c| c.expanded),
-                node: entry.node,
-                path: entry.path.clone(),
-                // 子目录自己读失败时，它那一行带上原因（画成错误色）。
-                error: child.and_then(|c| c.error.clone()),
-            });
+        for (index, root) in self.roots.iter().enumerate() {
             if out.len() >= max {
                 break;
             }
-            // 若这个子目录**展开着**，把它的孩子压进栈（这才是「可见的行」的定义）。
-            if let Some(c) = child {
-                if c.expanded && !c.children.is_empty() {
-                    stack.push((c.children.as_slice(), 0, depth + 1));
+            out.push(TreeRow {
+                name: root_row_name(root),
+                depth: 0,
+                is_dir: true,
+                expanded: root.expanded,
+                // 根节点的节点号 = 它在 `roots` 里的下标（单根时就是 0）。
+                node: Some(index),
+                path: root.path.clone(),
+                // 读失败时根自己那一行要标成错误（否则用户看不到「为什么它是空的」）。
+                error: root.error.clone(),
+            });
+            if !root.expanded {
+                continue;
+            }
+            // DFS：`stack` 里放「还没走完的孩子切片 + 下一个走哪个 + 那一层的深度」。
+            //
+            // 用显式栈而不是递归：一棵展开 500 层的深目录树在递归里会爆栈，
+            // 而爆栈的进程退出没有任何可显示的提示。显式栈的代价是几行代码。
+            let mut stack: Vec<(&[Entry], usize, u32)> = vec![(root.children.as_slice(), 0, 0)];
+            'dfs: while let Some((slice, next, depth)) = stack.pop() {
+                let Some(entry) = slice.get(next) else {
+                    continue;
+                };
+                // 再问一次「是不是该停了」：`max` 是**硬**上限（一屏 37 行就是 37 行），
+                // 而下面那次压栈会让「上一轮已经填满」的情况多走一圈。
+                if out.len() >= max {
+                    break 'dfs;
+                }
+                // 先把自己放回去（下一个孩子），再压孩子 —— 这样顺序仍是 DFS 前序。
+                stack.push((slice, next + 1, depth));
+                let child = entry.node.and_then(|n| self.node_at(n));
+                out.push(TreeRow {
+                    name: entry.name.clone(),
+                    depth: depth + 1,
+                    is_dir: entry.is_dir,
+                    expanded: child.is_some_and(|c| c.expanded),
+                    node: entry.node,
+                    path: entry.path.clone(),
+                    // 子目录自己读失败时，它那一行带上原因（画成错误色）。
+                    error: child.and_then(|c| c.error.clone()),
+                });
+                if out.len() >= max {
+                    break;
+                }
+                // 若这个子目录**展开着**，把它的孩子压进栈（这才是「可见的行」的定义）。
+                if let Some(c) = child {
+                    if c.expanded && !c.children.is_empty() {
+                        stack.push((c.children.as_slice(), 0, depth + 1));
+                    }
                 }
             }
         }
         out
+    }
+
+    /// 节点号 `node` 对应的节点（根占 `0..roots.len()`，子目录是 `roots.len() + i`）。
+    fn node_at(&self, node: usize) -> Option<&Node> {
+        match node.checked_sub(self.roots.len()) {
+            Some(index) => self.nodes.get(index),
+            None => self.roots.get(node),
+        }
     }
 
     pub fn row(&self, row: usize) -> Option<TreeRow> {
@@ -619,18 +823,18 @@ impl Tree {
         self.rows(count).get(row).cloned()
     }
 
-    /// 某条路径的节点号（0 = 根，N = `nodes[N-1]`）。
+    /// 某条路径的节点号（根 = `0..roots.len()`；子目录 = `roots.len()` + `nodes` 下标）。
     fn node_of(&self, path: &Path) -> Option<usize> {
-        if path == self.root_node.path {
-            return Some(0);
+        if let Some(index) = self.roots.iter().position(|n| n.path == path) {
+            return Some(index);
         }
         self.nodes
             .iter()
             .position(|n| n.path == path)
-            .map(|i| i + 1)
+            .map(|i| self.roots.len() + i)
     }
 
-    /// 把节点号 `node`（0 = 根，N = `nodes[N-1]`）的路径取出来。
+    /// 把节点号 `node`（根 = `0..roots.len()`；子目录 = `roots.len() + i`）的路径取出来。
     ///
     /// 命中测试之后、真正打开文件/展开目录时要用它。
     ///
@@ -638,53 +842,58 @@ impl Tree {
     /// 测试与将来「恢复上次展开状态」那条路径的入口。
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn path_of(&self, node: usize) -> Option<&Path> {
-        if node == 0 {
-            return Some(&self.root_node.path);
+        match node.checked_sub(self.roots.len()) {
+            Some(index) => self.nodes.get(index).map(|n| n.path.as_path()),
+            None => self.roots.get(node).map(|n| n.path.as_path()),
         }
-        self.nodes.get(node - 1).map(|n| n.path.as_path())
     }
 
     /// 把「某一层里那个路径的项」的节点号回写进 `Entry::node`。
     ///
     /// # 为什么每次 `read_layer` 之后都要做一遍
     ///
-    /// 一个目录可能被**重读**（目前只有 [`Tree::reload`] 一条路径，它是给将来的
-    /// 文件监视器 / 手动刷新留的入口）。重读会造出一批 `node: None` 的新
-    /// `Entry`，而屏幕上的节点号必须还指得回原来的节点 —— 否则「刷新之后点目录
-    /// 没反应」。这一步是 `O(孩子数 × 已登记子目录数)`，只在刷新那一刻发生。
+    /// 一个目录可能被**重读**（[`Tree::reload`] / [`Tree::reload_root`] 与将来的
+    /// 文件监视器）。重读会造出一批 `node: None` 的新 `Entry`，而屏幕上的节点号
+    /// 必须还指得回原来的节点 —— 否则「刷新之后点目录没反应」。这一步是
+    /// `O(孩子数 × 已登记子目录数)`，只在刷新那一刻发生。
     fn relink(&mut self) {
         // 先把「路径 → 节点号」收集成一张表（避免边遍历边可变借用的麻烦）。
+        // 根先入表：一个根的路径也可能出现在另一个已展开目录的孩子里（防御
+        // 嵌套根；`Workspace::add_root` 已经在源头拒绝，但树是独立类型）。
         let ids: Vec<(PathBuf, usize)> = self
-            .nodes
+            .roots
             .iter()
             .enumerate()
-            .map(|(i, n)| (n.path.clone(), i + 1))
+            .map(|(i, n)| (n.path.clone(), i))
+            .chain(
+                self.nodes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, n)| (n.path.clone(), self.roots.len() + i)),
+            )
             .collect();
-        let root = self.root_node.path.clone();
+        let root_paths: Vec<PathBuf> = self.roots.iter().map(|n| n.path.clone()).collect();
         for slot in self
-            .root_node
-            .children
+            .roots
             .iter_mut()
+            .flat_map(|n| n.children.iter_mut())
             .chain(self.nodes.iter_mut().flat_map(|n| n.children.iter_mut()))
         {
-            if slot.path == root {
-                slot.node = Some(0);
+            if let Some(index) = root_paths.iter().position(|path| *path == slot.path) {
+                slot.node = Some(index);
                 continue;
             }
             slot.node = ids.iter().find(|(p, _)| *p == slot.path).map(|(_, i)| *i);
         }
     }
 
-    /// 节点号 `node` 展开着吗（根恒按 `is_open` 判）。
+    /// 节点号 `node` 展开着吗（根按自己的 `expanded` 判）。
     ///
     /// 与 [`Tree::path_of`] 同一类：生产路径从 `TreeRow::expanded` 直接读，
     /// 这个访问器供测试与诊断使用。
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn is_expanded(&self, node: usize) -> bool {
-        if node == 0 {
-            return self.root_node.expanded;
-        }
-        self.nodes.get(node - 1).is_some_and(|n| n.expanded)
+        self.node_at(node).is_some_and(|n| n.expanded)
     }
 
     /// 把一个**还没进树的**子目录登记成节点，返回它的节点号。**零次 IO。**
@@ -717,20 +926,21 @@ impl Tree {
             children: Vec::new(),
             error: None,
         });
-        let id = self.nodes.len();
+        // 节点号 = 根数 + 这个节点在 `nodes` 里的下标（单根时第一个子目录是 1）。
+        let id = self.roots.len() + self.nodes.len() - 1;
         self.link_child(&path, id);
         id
     }
 
     /// 把节点号 `id` 回写到「某一层的孩子里那个路径等于 `path` 的项」。
     ///
-    /// 先看根这一层，再看每个已展开节点 —— 两种可能，`O(孩子数)` 一次。
+    /// 先看每个根这一层，再看每个已展开节点 —— 两种可能，`O(孩子数)` 一次。
     fn link_child(&mut self, path: &Path, id: usize) {
-        // 常见的两种情形：父是根、或父是某个展开着的节点。
+        // 常见的两种情形：父是某个根、或父是某个展开着的节点。
         for slot in self
-            .root_node
-            .children
+            .roots
             .iter_mut()
+            .flat_map(|n| n.children.iter_mut())
             .chain(self.nodes.iter_mut().flat_map(|n| n.children.iter_mut()))
         {
             if slot.path == path {
@@ -738,6 +948,18 @@ impl Tree {
                 return;
             }
         }
+    }
+}
+
+/// 根行显示的**文字**（`error` 时追加 `（不可读）`，见 [`Tree::rows`]）。
+///
+/// 单根正常时它与 `Node::name` 逐字节相同 —— 「单根逐字节等价」不允许这里多出
+/// 一个字符。
+fn root_row_name(root: &Node) -> String {
+    if root.error.is_some() {
+        format!("{}（不可读）", root.name)
+    } else {
+        root.name.clone()
     }
 }
 
@@ -764,7 +986,7 @@ pub struct TreeRow {
     pub is_dir: bool,
     /// 目录且展开着吗（箭头 `▾` 而不是 `▸`）。
     pub expanded: bool,
-    /// 节点号（根 = 0；目录 = `nodes` 下标 + 1；文件 = `None`）。
+    /// 节点号（根 = `0..roots.len()`；子目录 = `roots.len()` + `nodes` 下标；文件 = `None`）。
     pub node: Option<usize>,
     /// 完整路径（点它时用它打开 / 展开）。
     pub path: PathBuf,
@@ -1368,6 +1590,173 @@ mod tests {
         );
     }
 
+    // ══════════════════════════════════════════════════════════════════
+    // **切片 E1**：多个顶层根（每根独立展开 / 独立错误 / 独立读一层）
+    // ══════════════════════════════════════════════════════════════════
+
+    /// 一棵「两个根」的树（`a` / `b`，显示名 = 路径）。
+    fn forest() -> Tree {
+        Tree::with_roots(vec![
+            (PathBuf::from("a"), "a".into()),
+            (PathBuf::from("b"), "b".into()),
+        ])
+    }
+
+    fn two_root_fs() -> FakeFs {
+        FakeFs::default()
+            .with("a", &[("sub", true), ("a.txt", false)])
+            .with("a/sub", &[("inner.txt", false)])
+            .with("b", &[("b.txt", false)])
+    }
+
+    #[test]
+    fn two_roots_are_independent_rows_and_expansions() {
+        // 红法（旧单根 `Tree`）：第二个根根本不存在 —— `with_roots` 与 `root_count`
+        // 都编译不过；这一条同时钉住行序、节点号与「只展开其中一个根」。
+        //
+        // 这里断言的是 `fs_reads()` 的**恰好 0**，所以即使全用 `FakeFs` 也要拿
+        // `real_fs_lock`（并行测试的真实读会让增量变成 1 —— 模块文档记过这个坑）。
+        let _serial = real_fs_lock();
+        let fs = two_root_fs();
+        let mut t = forest();
+        assert_eq!(t.root_count(), 2);
+        t.open(&fs);
+        assert!(t.is_expanded(0) && t.is_expanded(1), "open 之后两个根都展开着");
+        let rows = t.rows(50);
+        let got: Vec<(&str, u32, Option<usize>)> = rows
+            .iter()
+            .map(|r| (r.name.as_str(), r.depth, r.node))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("a", 0, Some(0)),
+                ("sub", 1, None),
+                ("a.txt", 1, None),
+                ("b", 0, Some(1)),
+                ("b.txt", 1, None),
+            ],
+            "两个根各占一行；每个根的孩子紧随其后"
+        );
+        assert_eq!(t.path_of(0), Some(Path::new("a")));
+        assert_eq!(t.path_of(1), Some(Path::new("b")));
+
+        // 只展开 a 的子目录：节点号从 `roots.len()` 起（单根时仍是 1）。
+        let sub = t.intern(PathBuf::from("a/sub"), "sub".into(), 1);
+        assert_eq!(sub, 2, "多根时子目录节点号从根数之后开始");
+        t.toggle(sub, &fs);
+        let names: Vec<String> = t.rows(50).into_iter().map(|r| r.name).collect();
+        assert_eq!(names, vec!["a", "sub", "inner.txt", "a.txt", "b", "b.txt"]);
+        assert_eq!(t.path_of(2), Some(Path::new("a/sub")));
+
+        // 折叠 b 的根：a 的子树完全不受影响，且再展开零次 IO。
+        let before = fs_reads();
+        assert!(t.toggle_root_at(1, &fs));
+        assert!(!t.is_expanded(1));
+        assert_eq!(
+            t.rows(50).into_iter().map(|r| r.name).collect::<Vec<_>>(),
+            vec!["a", "sub", "inner.txt", "a.txt", "b"],
+            "折叠 b 不能把 a 的孩子藏掉"
+        );
+        assert!(t.toggle_root_at(1, &fs));
+        assert!(t.is_expanded(1));
+        assert_eq!(fs_reads() - before, 0, "折叠与再展开根都不读目录（孩子还在）");
+        assert!(!t.toggle_root_at(9, &fs), "越界的根号返回 false，不 panic");
+    }
+
+    #[test]
+    fn opening_two_roots_reads_exactly_two_directories() {
+        // 「每根独立读一层」：两个根 = 2 次 read_dir。读成 1 是漏了第二个根，
+        // 读成 3 是递归（孙目录也被读了）。
+        let _serial = real_fs_lock();
+        let a = projectdocs_testutil::TempDir::new("shell/filetree", "forest-a");
+        let b = projectdocs_testutil::TempDir::new("shell/filetree", "forest-b");
+        a.write("a.txt", b"a");
+        b.write("b.txt", b"b");
+        let mut t = Tree::with_roots(vec![
+            (a.path().to_path_buf(), "a".into()),
+            (b.path().to_path_buf(), "b".into()),
+        ]);
+        let before = fs_reads();
+        t.open(&RealFs);
+        let delta = fs_reads() - before;
+        assert_eq!(delta, 2, "两个根各读一层（实测 {delta} 次）");
+        let names: Vec<String> = t.rows(50).into_iter().map(|r| r.name).collect();
+        assert!(names.contains(&"a.txt".to_string()), "{names:?}");
+        assert!(names.contains(&"b.txt".to_string()), "{names:?}");
+    }
+
+    #[test]
+    fn adding_an_unopened_root_reads_no_directory() {
+        // 会话恢复把上次的根装回来时不能读目录：根行可见、展开要等用户点。
+        let _serial = real_fs_lock();
+        let mut t = tree();
+        let before = fs_reads();
+        let index = t.add_root_unopened(PathBuf::from("b"), "b".into());
+        assert_eq!(index, 1);
+        assert_eq!(fs_reads() - before, 0, "加一个未展开的根不许读目录");
+        let rows = t.rows(10);
+        assert_eq!(rows.len(), 2, "两个根都有一行");
+        assert!(rows.iter().all(|r| !r.expanded), "两个根都还没展开");
+    }
+
+    #[test]
+    fn adding_a_root_reads_exactly_that_root() {
+        let _serial = real_fs_lock();
+        let a = projectdocs_testutil::TempDir::new("shell/filetree", "add-a");
+        let b = projectdocs_testutil::TempDir::new("shell/filetree", "add-b");
+        a.write("a.txt", b"a");
+        b.write("b.txt", b"b");
+        let mut t = Tree::new(a.path().to_path_buf());
+        t.open(&RealFs);
+        let before = fs_reads();
+        let index = t.add_root(b.path().to_path_buf(), "b".into(), &RealFs);
+        assert_eq!(index, 1);
+        assert_eq!(fs_reads() - before, 1, "新增根只读它自己那一层");
+        assert!(t.is_expanded(1));
+        let names: Vec<String> = t.rows(50).into_iter().map(|r| r.name).collect();
+        assert!(names.contains(&"b.txt".to_string()), "{names:?}");
+    }
+
+    #[test]
+    fn reloading_one_root_leaves_the_other_root_and_its_error_state_alone() {
+        // 「每根独立监听」：a 被删之后只有 a 那一行带「不可读」，b 的文件仍在。
+        let fs = two_root_fs();
+        let mut t = forest();
+        t.open(&fs);
+        let before = t.rows(50);
+        assert_eq!(before.len(), 5);
+
+        // 只重读 a，而这次读失败（模拟根被删 / 改名 / 没权限）。
+        assert!(!t.reload_root(0, &FakeFs::failing()));
+        let rows = t.rows(50);
+        assert!(rows[0].error.is_some(), "a 的根行要带错误");
+        assert!(rows[0].name.contains("不可读"), "{:?}", rows[0].name);
+        let names: Vec<String> = rows.iter().map(|r| r.name.clone()).collect();
+        assert!(
+            names.contains(&"b.txt".to_string()),
+            "b 根不受 a 的读失败影响：{names:?}"
+        );
+        assert_eq!(t.row_count(), 3, "a（不可读）+ b + b.txt");
+
+        // 恢复之后（根又出现了）错误消失、a 的孩子回来。
+        assert!(t.reload_root(0, &fs));
+        let names: Vec<String> = t.rows(50).into_iter().map(|r| r.name).collect();
+        assert_eq!(names, vec!["a", "sub", "a.txt", "b", "b.txt"]);
+        assert!(t.rows(50)[0].error.is_none());
+    }
+
+    #[test]
+    fn rows_stop_at_the_limit_across_roots() {
+        // `max` 是**全局**上限：只要一屏的行，就一个根一行（不线性化后面的根）。
+        let t = forest();
+        let rows = t.rows(1);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "a");
+        assert_eq!(t.rows(2).len(), 2);
+        assert_eq!(t.rows(0).len(), 0);
+    }
+
     #[test]
     fn a_collapsed_directory_keeps_its_children_so_re_expanding_is_free() {
         // 「折叠再展开」是最高频的操作；它必须零次 IO，且孩子顺序不变。
@@ -1577,6 +1966,13 @@ mod tests {
         let rows = t.rows(10);
         assert_eq!(rows.len(), 1);
         assert!(rows[0].error.is_some(), "读失败之后根那一行要带原因");
+        // **切片 E1**：只有红色名字不够 —— 行文字必须说清「不可读」，
+        // 否则用户分不清「空目录」与「根被删了」。
+        assert!(
+            rows[0].name.contains("不可读"),
+            "根读失败时行内要写「不可读」：{:?}",
+            rows[0].name
+        );
         assert!(t.is_open(), "读失败不等于「没展开」—— 用户按过一次了");
         assert_eq!(t.expanded_count(), 1);
     }

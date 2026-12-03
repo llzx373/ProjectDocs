@@ -2125,7 +2125,11 @@ pub struct WindowRun {
     /// 可执行的断言见 `filetree` 模块的 `opening_a_tree_reads_no_directory`
     /// 与 `main` 里的 `the_startup_path_never_touches_the_file_tree`。
     pub tree: Option<crate::filetree::Tree>,
-    tree_watch: Option<crate::tree_watch::TreeWatch>,
+    /// **切片 E1**：每个顶层根一个监听（顺序 = 工作区根的顺序）。
+    ///
+    /// 单根时长度 ≤ 1，行为与旧版一个 `Option<TreeWatch>` 完全相同；多根时
+    /// 一个根里的新建/删除/改名只重读那个根（`Tree::reload_root`），不碰其它根。
+    tree_watch: Vec<crate::tree_watch::TreeWatch>,
     tree_selected: Option<usize>,
     navigation_focus: NavigationFocus,
     /// **批次 2.1**：侧边栏自己的滚动（从第几行开始画）。
@@ -2726,12 +2730,38 @@ pub struct ResultsState {
     scroll: usize,
     /// 选中的是第几条（`None` = 没有选中 —— 用户还没按方向键/点）。
     selected: Option<usize>,
+    /// **切片 E1**：这次搜索的根集合（按 `scope` 选出来的；顺序 = 扫描/分组顺序）。
+    roots: Vec<std::path::PathBuf>,
+    /// **切片 E1**：范围在界面上怎么说（`全部根` / 某个根的名字）。
+    ///
+    /// 单根时为空串：单根的项目搜索与旧版**逐字节相同**（提示行、标题、状态栏
+    /// 都不多一个字）。
+    scope_label: String,
+    /// **切片 E1**：`None` = 全部根；`Some(i)` = 只搜工作区的第 `i` 个根。
+    scope: Option<usize>,
 }
 
 impl ResultsState {
     /// 起一个会话：建一份空的 `List`，**零 IO**（扫描是 `ResultsJob::spawn` 的事）。
+    ///
+    /// 单根便利入口（既有测试与旧调用点）：范围就是这一个根，不显示范围标签。
+    ///
+    /// 生产路径（`open_results`）都走 [`ResultsState::scoped`]；这个方法留着是因为
+    /// 大量既有测试描述的正是「单根项目搜索」。
+    #[cfg_attr(not(test), allow(dead_code))]
     fn new(root: std::path::PathBuf, needle: &str) -> Self {
-        let mut list = crate::results::List::start(root, needle, std::time::Instant::now());
+        Self::scoped(vec![root], None, String::new(), needle)
+    }
+
+    /// **切片 E1**：起一个带范围的会话（`roots` 已经按 `scope` 选好）。
+    fn scoped(
+        roots: Vec<std::path::PathBuf>,
+        scope: Option<usize>,
+        scope_label: String,
+        needle: &str,
+    ) -> Self {
+        let mut list =
+            crate::results::List::start_roots(roots.clone(), needle, std::time::Instant::now());
         if needle.is_empty() {
             // **B07**：没有查询词就不该出现「正在搜索…」；这是一个空态。
             list.idle();
@@ -2753,6 +2783,9 @@ impl ResultsState {
             job: None,
             scroll: 0,
             selected: None,
+            roots,
+            scope_label,
+            scope,
         }
     }
 
@@ -2786,7 +2819,8 @@ impl ResultsState {
 struct ResultsJob {
     /// 取消标志（`Esc` / 关窗 / 查询变了就置位）。
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    root: std::path::PathBuf,
+    /// **切片 E1**：这一次任务扫的根集合（换了根就要取消重来）。
+    roots: Vec<std::path::PathBuf>,
     query: String,
     generation: u64,
 }
@@ -2801,7 +2835,7 @@ impl ResultsJob {
         hwnd: HWND,
         list: std::sync::Arc<std::sync::Mutex<crate::results::List>>,
         query: String,
-        root: std::path::PathBuf,
+        roots: Vec<std::path::PathBuf>,
         generation: u64,
         options: projectdocs_core::SearchOptions,
         filters: crate::path_filters::PathFilters,
@@ -2861,7 +2895,7 @@ impl ResultsJob {
         }
         Some(Self {
             cancel,
-            root,
+            roots,
             query,
             generation,
         })
@@ -3500,9 +3534,9 @@ pub struct QuickState {
 impl QuickState {
     /// 起一个新会话：浮层立刻可显示，清单**还没开始扫**（零 IO）。
     ///
-    /// `root` 是扫描的根（由 `open_quick_open` 算出，见 `workspace_root_for_tree`）。
-    fn new(root: std::path::PathBuf) -> Self {
-        let catalog = crate::quickopen::Catalog::new(root);
+    /// `roots` 是扫描的根（由 `open_quick_open` 从工作区取；单根时就是主根）。
+    fn new(roots: Vec<std::path::PathBuf>) -> Self {
+        let catalog = crate::quickopen::Catalog::with_roots(roots);
         // 进度句柄与清单**指向同一份** `Progress`（见 `QuickState::progress` 的文档）。
         let progress = catalog.progress();
         Self {
@@ -4547,7 +4581,6 @@ fn open_quick_open(hwnd: HWND, run: &mut WindowRun) {
     if run.quick.is_some() {
         return;
     }
-    let root = quick_root_for(run);
     // **批次 2.4（FR-6.3）**：顺带读一次这个工作区的最近文件。
     //
     // # 为什么在这里，而不是启动时
@@ -4573,7 +4606,14 @@ fn open_quick_open(hwnd: HWND, run: &mut WindowRun) {
     let dir = crate::recent::recent_dir();
     let list = crate::recent::load(&dir, &workspace).unwrap_or_else(crate::recent::List::empty);
     run.recent = Some(RecentState { workspace, list });
-    let state = QuickState::new(root.clone());
+    // **切片 E1**：清单覆盖全部工作区根（单根时就是一个根，扫描顺序/内存与旧版一致）。
+    let roots: Vec<std::path::PathBuf> = run
+        .workspace
+        .roots()
+        .iter()
+        .map(|root| root.path().to_path_buf())
+        .collect();
+    let state = QuickState::new(roots.clone());
     // 扫描线程拿的是**清单容器**与**取消标志**的克隆 —— 不拿 `run`，
     // 也不拿 `HWND`。理由：`WindowRun` 里有 `Document`（主线程独占），
     // 而窗口过程是裸函数指针，任何跨线程的 `HWND` 用法都要自己保证同步。
@@ -4586,7 +4626,7 @@ fn open_quick_open(hwnd: HWND, run: &mut WindowRun) {
         let ok = spawn_catalog_build(
             hwnd,
             job,
-            root.clone(),
+            roots,
             progress,
             cancel,
             crate::quickopen::RealScanner,
@@ -4620,7 +4660,7 @@ fn open_quick_open(hwnd: HWND, run: &mut WindowRun) {
 fn spawn_catalog_build<F>(
     hwnd: HWND,
     job: std::sync::Arc<std::sync::Mutex<crate::quickopen::Catalog>>,
-    root: std::path::PathBuf,
+    roots: Vec<std::path::PathBuf>,
     progress: std::sync::Arc<crate::traverse::Progress>,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     scanner: F,
@@ -4632,7 +4672,8 @@ where
     std::thread::Builder::new()
         .name("pdc-quickopen".into())
         .spawn(move || {
-            let mut fresh = crate::quickopen::Catalog::new(root);
+            // **切片 E1**：后台线程扫**全部工作区根**（单根时就是一个根）。
+            let mut fresh = crate::quickopen::Catalog::with_roots(roots);
             fresh.share_progress(progress);
             fresh.build(&scanner, &cancel);
             let mut guard = job.lock().unwrap_or_else(|e| e.into_inner());
@@ -4661,6 +4702,64 @@ where
 /// 在 B」—— 而那是最难解释的一类不一致（两边看起来都对）。
 fn quick_root_for(run: &WindowRun) -> std::path::PathBuf {
     workspace_root_for_tree(run)
+}
+
+/// **切片 E1**：项目搜索的根集合 + 显示标签。
+///
+/// - `scope == None`：全部根（单根时就是主根，标签为空 —— 单根界面不加字）；
+/// - `scope == Some(i)`：工作区第 `i` 个根（标签 = 根的显示名）。
+///
+/// 越界的 `Some(i)` 退回「全部根」而不是空搜索：那只会发生在根列表刚变短、
+/// 而面板还开着的那一帧。
+fn search_roots_for(
+    run: &WindowRun,
+    scope: Option<usize>,
+) -> (Vec<std::path::PathBuf>, String) {
+    if let Some(index) = scope {
+        if let Some(root) = run.workspace.roots().get(index) {
+            return (vec![root.path().to_path_buf()], root.name().to_string());
+        }
+    }
+    let roots = run
+        .workspace
+        .roots()
+        .iter()
+        .map(|root| root.path().to_path_buf())
+        .collect();
+    let label = if run.workspace.is_multi() {
+        "全部根".to_string()
+    } else {
+        String::new()
+    };
+    (roots, label)
+}
+
+/// **切片 E1**：状态栏 / 提示条里的范围说明（`全部根（2 个根）` / 根名）。
+fn search_scope_summary(run: &WindowRun, scope: Option<usize>) -> String {
+    match scope {
+        Some(index) => run
+            .workspace
+            .roots()
+            .get(index)
+            .map(|root| root.name().to_string())
+            .unwrap_or_else(|| "全部根".to_string()),
+        None => {
+            if run.workspace.is_multi() {
+                format!("全部根（{} 个根）", run.workspace.len())
+            } else {
+                "当前根".to_string()
+            }
+        }
+    }
+}
+
+/// **切片 E1**：项目搜索面板在状态栏上的范围标记（单根 = `None`，不改变旧状态栏）。
+fn results_scope_flag(run: &WindowRun) -> Option<String> {
+    let state = run.results.as_ref()?;
+    if state.scope_label.is_empty() {
+        return None;
+    }
+    Some(format!("[范围：{}]", state.scope_label))
 }
 
 /// **批次 4.1（PLAN §6）**：`x = 0` 那一列**三选一**的**唯一**执行点。
@@ -6980,7 +7079,9 @@ fn open_markdown_target(hwnd: HWND, run: &mut WindowRun, raw: &str) {
                     return;
                 }
             }
-            let outside = !path.starts_with(run.workspace.root());
+            // **切片 E1**：边界 = **任一根**的前缀（`..` 未规范化路径一律算界外）。
+            // 多根只是把「一个前缀」变成「几个前缀」，不会放宽只读策略。
+            let outside = !run.workspace.contains(&path);
             (path, anchor, outside)
         }
     };
@@ -7475,6 +7576,13 @@ fn refresh_quick(hwnd: HWND, run: &mut WindowRun) {
         } else {
             q.overlay.title()
         };
+        // **切片 E1**：多根清单在输入条上标明「合并自 N 个根」—— 用户敲同一个
+        // 文件名看到两条不同路径时，这一句解释了为什么。
+        let title = if catalog.is_multi_root() {
+            format!("{title} · 合并 {} 个根", catalog.roots().len())
+        } else {
+            title
+        };
         drop(catalog);
         let layout = quick_layout_for(hwnd, q);
         let panel = view::QuickPanel {
@@ -7717,10 +7825,21 @@ fn maybe_start_chain(hwnd: HWND, run: &mut WindowRun, query: &crate::chain::Quer
         // - `@符号`：按**文件名相似度**挑（符号的定义几乎总在名字相关的文件里）；
         // - `#文本`：取**全部**文件（按浅层优先）。因为「文件名里有 TODO 的字母」
         //   与「文件内容里有 TODO」没有因果关系 —— 用文件名过滤会漏掉几乎全部命中。
-        let files = match query {
+        let mut files = match query {
             crate::chain::Query::Text { .. } => crate::chain::text_candidates(&catalog),
             _ => crate::chain::rank_candidates(&catalog, query.text()),
         };
+        // **切片 E1**：多根时把候选的 `rel` 换成**绝对路径**。后台任务用
+        // `chain::Root(主根).join_file(rel)` 拼路径，而 `Path::join` 遇到绝对
+        // 路径会原样返回 —— 于是同一个扫描内核不必为多根再长一个「按条找根」的
+        // 参数，也不会把第二个根的文件读到第一个根的同名路径上。
+        if catalog.is_multi_root() {
+            for file in files.iter_mut() {
+                if let Some(abs) = catalog.absolute(file.index) {
+                    file.rel = abs.to_string_lossy().replace('\\', "/");
+                }
+            }
+        }
         (catalog.root().to_path_buf(), files)
     };
     if files.is_empty() {
@@ -7908,14 +8027,11 @@ fn open_selected_quick_file(hwnd: HWND, run: &mut WindowRun) {
                 // 没有候选（还在扫 / 没命中）：`Enter` 什么都不做。`Esc` 才是出口。
                 return;
             };
-            let abs = catalog.path(hit.index).map(|rel| {
-                catalog
-                    .root()
-                    .join(rel.replace('/', std::path::MAIN_SEPARATOR_STR))
-                    .to_string_lossy()
-                    .into_owned()
-            });
-            let Some(abs) = abs else { return };
+            // **切片 E1**：绝对路径按命中**自己的根**拼（多根时主根 `root()` 会拼错）。
+            let Some(abs) = catalog.absolute(hit.index) else {
+                return;
+            };
+            let abs = abs.to_string_lossy().into_owned();
             // 行号 1 基 → 0 基，换算只有 `chain::line_index` 一处实现。
             (abs, Some(crate::chain::line_index(hit.line)))
         } else {
@@ -7924,15 +8040,12 @@ fn open_selected_quick_file(hwnd: HWND, run: &mut WindowRun) {
                 // 候选还没出现，或者误触）。`Esc` 才是出口。
                 return;
             };
-            let Some(rel) = catalog.path(idx) else {
+            // 补出绝对路径：`open_into_window` 要的是能直接 `CreateFileW` 的路径。
+            // **切片 E1**：同样按这条候选自己的根拼。
+            let Some(abs) = catalog.absolute(idx) else {
                 return;
             };
-            // 补出绝对路径：`open_into_window` 要的是能直接 `CreateFileW` 的路径。
-            let abs = catalog
-                .root()
-                .join(rel.replace('/', std::path::MAIN_SEPARATOR_STR))
-                .to_string_lossy()
-                .into_owned();
+            let abs = abs.to_string_lossy().into_owned();
             // **`文件:行`**：行号来自查询串本身（解析时的 1 基 → 0 基）。
             let line = match &query {
                 crate::chain::Query::FileLine { line, .. } => Some(crate::chain::line_index(*line)),
@@ -8140,9 +8253,10 @@ fn open_results(hwnd: HWND, run: &mut WindowRun) {
         invalidate(hwnd, DirtyRegion::body_only());
         return;
     }
-    let root = quick_root_for(run);
+    // **切片 E1**：默认范围 = 全部根（单根时标签为空，界面与旧版逐字节相同）。
+    let (roots, scope_label) = search_roots_for(run, None);
     let seed = selected_text_one_line(run).unwrap_or_default();
-    let mut state = ResultsState::new(root, "");
+    let mut state = ResultsState::scoped(roots, None, scope_label, "");
     for ch in seed.chars() {
         state.input.push(ch);
     }
@@ -8188,12 +8302,10 @@ fn start_project_search(hwnd: HWND, run: &mut WindowRun) {
             return;
         }
     };
-    let root = quick_root_for(run);
-    state.list = std::sync::Arc::new(std::sync::Mutex::new(crate::results::List::start(
-        root.clone(),
-        &query,
-        std::time::Instant::now(),
-    )));
+    let roots = state.roots.clone();
+    state.list = std::sync::Arc::new(std::sync::Mutex::new(
+        crate::results::List::start_roots(roots.clone(), &query, std::time::Instant::now()),
+    ));
     if query.is_empty() {
         state.list.lock().unwrap().idle();
         state.query_active = true;
@@ -8210,7 +8322,7 @@ fn start_project_search(hwnd: HWND, run: &mut WindowRun) {
             hwnd,
             state.list.clone(),
             query.clone(),
-            root,
+            roots,
             state.generation,
             state.input.options(),
             filters,
@@ -8224,8 +8336,51 @@ fn start_project_search(hwnd: HWND, run: &mut WindowRun) {
     invalidate(hwnd, DirtyRegion::whole());
 }
 
-fn project_char(hwnd: HWND, run: &mut WindowRun, ch: char) {
-    let changed = run.results.as_mut().is_some_and(|state| {
+/// **切片 E1**：项目搜索范围循环 —— 全部根 → 根 1 → … → 根 N → 全部根。
+///
+/// # 三件事，顺序不能反
+///
+/// 1. 改范围（`scope` / `roots` / `scope_label`）；
+/// 2. 用**当前查询**重跑（`start_project_search` 会取消旧任务、换新 `List`）；
+/// 3. 状态栏写一句范围说明（同时通过 `results_scope_flag` 常驻为 `[范围：…]`）。
+///
+/// 单根时只说明「只有一个根」，不重跑 —— 那会让状态栏出现一条与旧版不同的提示，
+/// 而单根的范围本来就没有第二种选择。
+fn cycle_results_scope(hwnd: HWND, run: &mut WindowRun) {
+    let count = run.workspace.len();
+    if count <= 1 {
+        set_save_status(Some("只有一个工作区根：项目搜索范围就是它".into()));
+        invalidate(hwnd, DirtyRegion::status_only());
+        return;
+    }
+    let Some(state) = run.results.as_mut() else {
+        set_save_status(Some("项目搜索没开：先按 Ctrl+Shift+F".into()));
+        invalidate(hwnd, DirtyRegion::status_only());
+        return;
+    };
+    let next = match state.scope {
+        None => Some(0),
+        Some(index) if index + 1 < count => Some(index + 1),
+        _ => None,
+    };
+    state.scope = next;
+    // `scope` 已经写回；根集合与标签在借用结束之后按它重算。
+    let next = state.scope;
+    let (roots, label) = search_roots_for(run, next);
+    if let Some(state) = run.results.as_mut() {
+        state.roots = roots;
+        state.scope_label = label;
+    }
+    // 重跑当前查询（空查询只会回到输入态，不扫盘）。
+    start_project_search(hwnd, run);
+    let summary = search_scope_summary(run, next);
+    set_save_status(Some(format!("项目搜索范围：{summary}")));
+    // 状态栏的 `[范围：…]` 常驻标记由 `update_status_position` 重新拼。
+    update_status_position(hwnd, run);
+    invalidate(hwnd, DirtyRegion::body_and_status());
+}
+
+fn project_char(hwnd: HWND, run: &mut WindowRun, ch: char) {    let changed = run.results.as_mut().is_some_and(|state| {
         if !state.query_active || ch.is_control() {
             return false;
         }
@@ -8333,7 +8488,7 @@ fn project_prompt(state: &ResultsState) -> String {
     } else {
         String::new()
     };
-    format!(
+    let mut prompt = format!(
         "项目搜索：{} · 包含：{} · 排除：{}{replace} · 当前：{}{}{}{}",
         String::from_utf8_lossy(state.input.find_bytes()),
         state.include,
@@ -8342,7 +8497,12 @@ fn project_prompt(state: &ResultsState) -> String {
         if options.case_sensitive { " · Aa" } else { "" },
         if options.whole_word { " · 全词" } else { "" },
         if options.regex { " · 正则" } else { "" },
-    )
+    );
+    // **切片 E1**：多根时输入条上写明范围（单根不加字，保持旧提示逐字节相同）。
+    if !state.scope_label.is_empty() {
+        prompt.push_str(&format!(" · 范围：{}", state.scope_label));
+    }
+    prompt
 }
 
 // ── ROADMAP 切片 B：跨文件替换的接线（纯逻辑在 crate::ws_replace）────────
@@ -8388,8 +8548,17 @@ fn ws_request_for(run: &WindowRun, state: &ResultsState) -> Result<crate::ws_rep
         return Err("查询为空：先输入要查找的内容".into());
     }
     let filters = crate::path_filters::PathFilters::parse(&state.include, &state.exclude)?;
+    // **切片 E1**：跨文件替换一次只作用于**一个根**（切片 B 的 Plan / Apply 身份
+    // 与预览 diff 都是单根口径）。多根 + 「全部根」范围时**明说**要先选根，
+    // 而不是悄悄只改主根。
+    if state.scope.is_none() && state.roots.len() > 1 {
+        return Err(
+            "多根工作区：跨文件替换一次只作用于一个根 —— 先按 Ctrl+Shift+E 选择搜索范围".into(),
+        );
+    }
+    let root = state.roots.first().cloned().unwrap_or_else(|| quick_root_for(run));
     Ok(crate::ws_replace::Request {
-        root: quick_root_for(run),
+        root,
         query,
         replacement: state.replace.clone(),
         options: state.input.options(),
@@ -8858,10 +9027,6 @@ fn refresh_results(hwnd: HWND, run: &mut WindowRun) {
     if run.results.is_none() {
         return;
     }
-    // 预览要用扫描根，而下面 `run.results` 会一直被 `&mut` 借走（`state.scroll` /
-    // `state.selected` 都要写）。根在**借用之前**取好：它与 `open_results` 用的是
-    // 同一个函数（`quick_root_for`），所以两者不可能分叉。
-    let root = quick_root_for(run);
     let Some(state) = run.results.as_mut() else {
         return;
     };
@@ -8907,8 +9072,10 @@ fn refresh_results(hwnd: HWND, run: &mut WindowRun) {
         }
         let first = state.scroll;
         // **虚拟化**：只摊这一屏。`rows` 内部用 `skip`/`take` 挡着全量格式化。
-        let rows = guard.rows(first, capacity, cols, &mut |rel, line| {
-            preview_for_results(&root, rel, line)
+        // **切片 E1**：回调收到的是**绝对路径**（按命中自己的根拼）——
+        // 多根时拿主根拼会读到另一个根的同名文件。
+        let rows = guard.rows(first, capacity, cols, &mut |abs, line| {
+            preview_for_results(abs, line)
         });
         for r in &rows {
             texts.push(view::to_wide(r.text()));
@@ -8918,7 +9085,7 @@ fn refresh_results(hwnd: HWND, run: &mut WindowRun) {
         }
         selected = state.selected.and_then(|s| s.checked_sub(first)).filter(|i| *i < rows.len());
         list_state = guard.state();
-        title = results_title(&guard, &state.query);
+        title = results_title(&guard, &state.query, &state.scope_label);
         footer = ws_footer
             .as_deref()
             .map(view::to_wide)
@@ -8981,11 +9148,7 @@ fn refresh_results(hwnd: HWND, run: &mut WindowRun) {
 ///
 /// 为什么每次都重新读而不是缓存：预览会随**窗口宽度**变化（截断列数变了），
 /// 而缓存一份按旧宽度截好的串会让窗口拉宽之后那几行永远是旧的。
-fn preview_for_results(root: &std::path::Path, rel: &str, line: u64) -> String {
-    let abs = crate::chain::Root(root).join_file(&crate::chain::FileRef {
-        index: 0,
-        rel: rel.to_string(),
-    });
+fn preview_for_results(abs: &std::path::Path, line: u64) -> String {
     // # 为什么**每一条**都从磁盘读，包括当前已经打开的那个文件
     //
     // `Document::offset_of_line` / `read_range` 都要 `&mut`（索引缓存），而
@@ -8997,7 +9160,7 @@ fn preview_for_results(root: &std::path::Path, rel: &str, line: u64) -> String {
     //
     // 本函数**不在** `paint` 里跑（`paint` 只画已经算好的那一屏），所以它不违反
     // 「绘制路径不许做全量布局」那条纪律。
-    read_line_from_disk(&abs, line)
+    read_line_from_disk(abs, line)
 }
 
 /// 从磁盘读第 `line`（1 基）行 —— 只读到那一行为止（不读整个文件）。
@@ -9039,7 +9202,7 @@ fn read_line_from_disk(abs: &std::path::Path, line: u64) -> String {
 /// 「结果可能不全」单独一句（不塞进括号里的那半句）：截断与取消是两个不同的原因，
 /// 用户要能分清「我打断了它」与「它撞了上限」——这与 `chain_title` 对 `truncated`
 /// 的处理是同一条纪律（**如实说「不全」，不假装扫完了**）。
-fn results_title(list: &crate::results::List, query: &str) -> String {
+fn results_title(list: &crate::results::List, query: &str, scope: &str) -> String {
     use crate::results::State;
     let mut s = String::with_capacity(64);
     s.push_str("项目搜索：");
@@ -9057,6 +9220,11 @@ fn results_title(list: &crate::results::List, query: &str) -> String {
     }
     if list.is_truncated() && n > 0 {
         s.push_str("· 结果可能不全");
+    }
+    // **切片 E1**：多根时标题写明范围（单根不加字）。
+    if !scope.is_empty() {
+        s.push_str(" · 范围：");
+        s.push_str(scope);
     }
     s
 }
@@ -9118,7 +9286,7 @@ pub fn poll_results(hwnd: HWND, run: &mut WindowRun) -> bool {
         Some(job) => {
             let list = state.list.lock().unwrap_or_else(|e| e.into_inner());
             job.generation == state.generation
-                && job.root == list.root()
+                && job.roots == list.roots()
                 && job.query == list.needle()
         }
     };
@@ -9786,7 +9954,7 @@ pub fn run_window(
         // **批次 2.1**：启动时**没有**文件树（连 `Tree::new` 都没调）——
         // 这是铁律 2 在代码上的形状：一个 `None` 值，零次 IO。
         tree: None,
-        tree_watch: None,
+        tree_watch: Vec::new(),
         tree_selected: None,
         navigation_focus: NavigationFocus::Document,
         tree_scroll: 0,
@@ -9960,9 +10128,12 @@ pub fn open_workspace(
         close_results(hwnd, run);
     }
     stop_tree_watch(run);
+    // **切片 E1**：显式「打开工作区」= 换成一个**单根**工作区。多根只在
+    // 会话恢复 / 命令面板「添加工作区根」时出现；这保住了「显式改根不混入
+    // 旧工作区（及其根列表）」的语义。
     run.workspace = crate::workspace::Workspace::new(root);
     run.recent = None;
-    let mut tree = crate::filetree::Tree::new(run.workspace.root().to_path_buf());
+    let mut tree = tree_for_workspace(run);
     tree.open(&crate::filetree::RealFs);
     run.tree = Some(tree);
     run.tree_selected = Some(0);
@@ -9977,6 +10148,85 @@ pub fn open_workspace(
     )));
     invalidate(hwnd, DirtyRegion::whole());
     Ok(())
+}
+
+/// **切片 E1**：把一个目录**添加**为第二个（或第 N 个）工作区根。
+///
+/// # 与 `open_workspace` 的区别
+///
+/// | | `open_workspace` | `add_workspace_root` |
+/// |---|---|---|
+/// | 根列表 | 换成**一个**根 | 追加一个根 |
+/// | 主根 / 最近文件键 / 会话键 | 变 | **不变** |
+/// | 文件树 | 重建 | 追加一行；侧栏开着时展开（一次 `read_dir`），关着时零读 |
+/// | 快速打开 / 项目搜索 | 关闭并失效 | 关闭并失效（下一次按需建新清单） |
+/// | 只读策略 | 不变 | 不变（`--readonly` / `--edit` 仍然说了算） |
+///
+/// 展开新根是**用户请求的**（他刚选了这个目录），与 `Ctrl+B` 同一条纪律；
+/// 会话恢复走 `Tree::add_root_unopened`（零 `read_dir`），两者不共用这一条。
+fn add_workspace_root(
+    hwnd: HWND,
+    run: &mut WindowRun,
+    root: &std::path::Path,
+) -> Result<(), String> {
+    if run.quick.is_some() {
+        close_quick_open(hwnd, run);
+    }
+    if run.results.is_some() {
+        close_results(hwnd, run);
+    }
+    let mut workspace = run.workspace.clone();
+    let id = workspace.add_root(root)?;
+    let index = workspace
+        .roots()
+        .iter()
+        .position(|candidate| candidate.id() == id)
+        .unwrap_or(workspace.len().saturating_sub(1));
+    let (path, name) = workspace
+        .roots()
+        .get(index)
+        .map(|candidate| (candidate.path().to_path_buf(), candidate.name().to_string()))
+        .ok_or_else(|| "内部错误：新根没有进入根列表".to_string())?;
+    run.workspace = workspace;
+    // 工作区根列表变了：监听列表随之对齐（新根一个监听；旧的保留）。
+    // 侧边栏开着时展开新根（用户刚请求看它）；关着时零读，下一次 `Ctrl+B` 打开
+    // 侧边栏会按工作区重建整棵树。
+    let sidebar_open = run.sidebar_open;
+    if let Some(tree) = run.tree.as_mut() {
+        if sidebar_open {
+            tree.add_root(path.clone(), name, &crate::filetree::RealFs);
+        } else {
+            tree.add_root_unopened(path.clone(), name);
+        }
+    }
+    sync_tree_watch(run);
+    refresh_tree(run);
+    let multi = run.workspace.is_multi();
+    set_save_status(Some(if multi {
+        format!(
+            "已添加工作区根：{}（共 {} 个根；快速打开与项目搜索会合并全部根）",
+            path.display(),
+            run.workspace.len()
+        )
+    } else {
+        format!("已添加工作区根：{}", path.display())
+    }));
+    invalidate(hwnd, DirtyRegion::whole());
+    Ok(())
+}
+
+fn add_workspace_root_dialog(hwnd: HWND, run: &mut WindowRun) {
+    if run.asking_close || run.close_session.is_some() {
+        return;
+    }
+    let _pause = crate::crash::pause_watchdog();
+    let Some(root) = projectdocs_platform::open_folder_dialog(hwnd) else {
+        return;
+    };
+    if let Err(error) = add_workspace_root(hwnd, run, &root) {
+        set_save_status(Some(error));
+        invalidate(hwnd, DirtyRegion::status_only());
+    }
 }
 
 pub fn open_into_window(
@@ -13669,6 +13919,10 @@ pub enum ScrollOp {
     OpenFile,
     /// **C04**：选择并打开一个工作区目录。
     OpenWorkspace,
+    /// **切片 E1**：把一个目录追加为工作区根（不替换主根）。
+    AddWorkspaceRoot,
+    /// **切片 E1**：项目搜索范围在「全部根 / 单个根」之间循环。
+    ProjectCycleScope,
     /// **C16**：显式允许当前工作区与当前文档编辑。
     AllowEdit,
     /// **E10**：拖放进来的一批路径。
@@ -14922,6 +15176,11 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
         if ctrl && shift && vk == K::VK_F.0 {
             return vec![ScrollOp::OpenResults];
         }
+        // **切片 E1**：项目搜索范围循环（全部根 → 单个根 → …）。放在替换键之前，
+        // 与 `Ctrl+Shift+F` 同一条「项目条自己的组合键」通道。
+        if ctrl && shift && vk == K::VK_E.0 {
+            return vec![ScrollOp::ProjectCycleScope];
+        }
         // **切片 B**：项目条里的替换（与文档替换条同一组键位含义）。
         if ctrl && !shift && vk == K::VK_H.0 {
             return vec![ScrollOp::ProjectToggleReplace];
@@ -14979,6 +15238,10 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
         if results_is_idle() {
             return Vec::new();
         }
+    }
+    // **切片 E1**：结果列表有焦点（查询框已交出焦点）时，`Ctrl+Shift+E` 仍然切范围。
+    if results_open() && ctrl && shift && vk == K::VK_E.0 {
+        return vec![ScrollOp::ProjectCycleScope];
     }
 
     // **切片 H3**：`Ctrl+Alt+M` —— minimap 开关。
@@ -15732,6 +15995,8 @@ fn command_context(run: &WindowRun) -> crate::commands::CommandContext {
         has_path: active.is_some_and(|b| !b.is_untitled()),
         // **切片 E2**：命名会话只收有路径、非替换预览的标签；与 `session_of` 同源。
         session_tabs: session_tab_count(run),
+        // **切片 E1**：范围切换只在项目搜索面板开着时有意义。
+        results_open: run.results.is_some(),
     }
 }
 
@@ -16259,7 +16524,8 @@ fn allow_edit(hwnd: HWND, run: &mut WindowRun) {
     run.edit_allowed = true;
     let mut external = false;
     if let Some(buffer) = run.documents.active_mut() {
-        if buffer.path().starts_with(run.workspace.root()) {
+        // **切片 E1**：工作区内 = 落在**任一根**之内；多根不放宽「界外仍只读」。
+        if run.workspace.contains(buffer.path()) {
             if let Some(doc) = buffer.doc_mut() {
                 doc.set_read_only(false);
             }
@@ -16337,6 +16603,9 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
         ScrollOp::RefreshTreeFromDisk => refresh_tree_from_disk(hwnd, run),
         ScrollOp::OpenFile => open_file_dialog(hwnd, run),
         ScrollOp::OpenWorkspace => open_workspace_dialog(hwnd, run),
+        // **切片 E1**：追加工作区根；项目搜索范围循环。
+        ScrollOp::AddWorkspaceRoot => add_workspace_root_dialog(hwnd, run),
+        ScrollOp::ProjectCycleScope => cycle_results_scope(hwnd, run),
         ScrollOp::AllowEdit => allow_edit(hwnd, run),
         ScrollOp::OpenPaths(paths) => {
             for path in paths {
@@ -20353,6 +20622,16 @@ fn session_of(run: &mut WindowRun) -> Option<crate::session::Session> {
         });
     Some(crate::session::Session {
         workspace: run.workspace.root().to_path_buf(),
+        // **切片 E1**：多根时才写根列表（单根会话与旧版本逐字节相同）。
+        roots: if run.workspace.is_multi() {
+            run.workspace
+                .roots()
+                .iter()
+                .map(|root| root.path().to_path_buf())
+                .collect()
+        } else {
+            Vec::new()
+        },
         paths,
         active,
         positions,
@@ -20405,6 +20684,9 @@ pub fn restore_last_session_traced(
         return;
     };
     prime_mark(&mut trace, "session_loaded");
+    // **切片 E1**：先把会话里的根列表装回来（缺目录的根跳过并报告）。
+    // 这一步不读目录：额外根以未展开状态追加。
+    let missing_roots = apply_session_roots(hwnd, run, &session);
     let legacy = session.workspace.as_os_str().is_empty();
     let report = apply_session_to_window(
         hwnd,
@@ -20414,11 +20696,19 @@ pub fn restore_last_session_traced(
         false,
         trace,
     );
-    if report.skipped > 0 {
-        set_save_status(Some(format!(
+    if report.skipped > 0 || !missing_roots.is_empty() {
+        let mut message = format!(
             "会话恢复：跳过 {} 个不存在或不属于当前工作区的文件",
             report.skipped
-        )));
+        );
+        if !missing_roots.is_empty() {
+            message.push_str(&format!(
+                "；{} 个工作区根不存在（已跳过：{}）",
+                missing_roots.len(),
+                missing_roots.join("、")
+            ));
+        }
+        set_save_status(Some(message));
         invalidate(hwnd, DirtyRegion::status_only());
     }
 }
@@ -20504,6 +20794,94 @@ fn apply_session_to_window(
     // 逻辑光标/选区已恢复，还需要同步真实像素与括号；不能保留启动时的 caret_px。
     refollow(hwnd, run, 0);
     report
+}
+
+/// **切片 E1**：把会话里保存的**根列表**应用到窗口（不读目录）。
+///
+/// # 它做什么
+///
+/// - 缺目录的根**跳过**并返回路径（状态栏如实说明；不静默少一个根）；
+/// - 主根不变时，只把新增的根**以未展开状态**追加进已有的树（零 `read_dir`）；
+/// - 主根变了 / 根列表变短 / 树与根列表对不上时，整棵树按新列表重建（同样零
+///   `read_dir`：根行立刻可见，展开那一层等用户点）；
+/// - 更新 `run.workspace`，并让监听列表与新根列表对齐（每根一个监听）。
+///
+/// # 为什么额外根不展开
+///
+/// 会话不保存「树的展开状态」（只保存 `tree_open`）。启动时 `open_workspace`
+/// 已经把主根展开了一层（旧行为），而**额外根**如果也展开就要为每个根各读一次
+/// 目录 —— 那是「恢复一个多根会话」时新增的启动 IO。根行照样可见，用户点一下
+/// 才读那一层，与大深目录的懒加载同一条规则。
+fn apply_session_roots(
+    hwnd: HWND,
+    run: &mut WindowRun,
+    session: &crate::session::Session,
+) -> Vec<String> {
+    let saved: Vec<std::path::PathBuf> = session
+        .root_list()
+        .iter()
+        .map(|path| path.to_path_buf())
+        .collect();
+    if saved.is_empty() {
+        // 旧格式没有根：由调用方用 `legacy_root` 过滤标签，这里不动工作区。
+        return Vec::new();
+    }
+    let mut kept = Vec::with_capacity(saved.len());
+    let mut missing = Vec::new();
+    for path in saved {
+        if path.is_dir() {
+            kept.push(path);
+        } else {
+            missing.push(path.display().to_string());
+        }
+    }
+    if kept.is_empty() {
+        return missing;
+    }
+    // 主根必须还在：不在就**不动工作区**（否则会把主根悄悄换成第二个根，
+    // 会话键 / 最近文件 / 命名会话判据全跟着漂移）。调用方通常已先检查过主根。
+    if kept.first() != Some(&session.workspace) {
+        return missing;
+    }
+    let Some(workspace) = crate::workspace::Workspace::from_saved_roots(&kept) else {
+        return missing;
+    };
+    let same_roots = workspace.same_roots(
+        &run
+            .workspace
+            .roots()
+            .iter()
+            .map(|root| root.path().to_path_buf())
+            .collect::<Vec<_>>(),
+    );
+    run.workspace = workspace;
+    if !same_roots {
+        let mut needs_rebuild = false;
+        if let Some(tree) = run.tree.as_mut() {
+            // 只比较树已有的那几个根：新工作区**多**出来的根是「追加」，不是重建。
+            let mismatch = run
+                .workspace
+                .roots()
+                .iter()
+                .take(tree.root_count())
+                .enumerate()
+                .any(|(index, root)| tree.root_path(index) != Some(root.path()));
+            needs_rebuild = tree.root_count() > run.workspace.len() || mismatch;
+            if !needs_rebuild {
+                let start = tree.root_count();
+                for root in run.workspace.roots().iter().skip(start) {
+                    tree.add_root_unopened(root.path().to_path_buf(), root.name().to_string());
+                }
+            }
+        }
+        if needs_rebuild {
+            run.tree = Some(tree_for_workspace(run));
+        }
+        sync_tree_watch(run);
+        refresh_tree(run);
+        invalidate(hwnd, DirtyRegion::whole());
+    }
+    missing
 }
 
 /// **切片 E2**：会话里的三个侧栏开关 + minimap。
@@ -20643,6 +21021,8 @@ fn load_named_session(
             )
         })?;
     }
+    // **切片 E1**：会话携带完整根列表；主根相同时也把额外根装回来。
+    let missing_roots = apply_session_roots(hwnd, run, &session);
     let report = apply_session_to_window(hwnd, run, &session, None, true, None);
     reorder_to_session_order(run, &report.opened);
     // 活动项按**会话里的路径**找回；它被跳过时落到最后一个真正打开的标签。
@@ -20666,6 +21046,12 @@ fn load_named_session(
         message.push_str(&format!(
             "；跳过 {} 个不存在的文件（会话文件没有改动）",
             report.skipped
+        ));
+    }
+    if !missing_roots.is_empty() {
+        message.push_str(&format!(
+            "；{} 个工作区根不存在（已跳过）",
+            missing_roots.len()
         ));
     }
     set_save_status(Some(message.clone()));
@@ -21369,10 +21755,10 @@ fn toggle_sidebar(hwnd: HWND, run: &mut WindowRun) {
     }
     // 开：第一次要建树 + 读根那一层，之后是零 IO。
     if run.tree.is_none() {
-        let root = workspace_root_for_tree(run);
-        let mut tree = crate::filetree::Tree::new(root);
+        let mut tree = tree_for_workspace(run);
         // 这一次 `read_dir` 是**用户请求的**（他按了 Ctrl+B 要看得见文件），
         // 而不是启动路径上的顺手扫描 —— 铁律 2 挡的是后者。
+        // **切片 E1**：多根时每个根各读一层（每根独立）。
         tree.open(&crate::filetree::RealFs);
         run.tree = Some(tree);
         run.tree_scroll = 0;
@@ -21403,58 +21789,124 @@ fn workspace_root_for_tree(run: &WindowRun) -> std::path::PathBuf {
     run.workspace.root().to_path_buf()
 }
 
-fn stop_tree_watch(run: &mut WindowRun) {
-    if let Some(mut watch) = run.tree_watch.take() {
-        watch.stop();
-    }
+/// **切片 E1**：把工作区的根列表摊成文件树要的 `(路径, 显示名)`。
+///
+/// 单根时显示名是整条路径（旧版文件树根行）；多根时是工作区给的短名。
+fn workspace_root_specs(run: &WindowRun) -> Vec<(std::path::PathBuf, String)> {
+    run.workspace
+        .roots()
+        .iter()
+        .map(|root| (root.path().to_path_buf(), root.name().to_string()))
+        .collect()
 }
 
+/// **切片 E1**：按当前工作区建一棵（零 IO 的）多根树。
+fn tree_for_workspace(run: &WindowRun) -> crate::filetree::Tree {
+    crate::filetree::Tree::with_roots(workspace_root_specs(run))
+}
+
+fn stop_tree_watch(run: &mut WindowRun) {
+    for watch in run.tree_watch.iter_mut() {
+        watch.stop();
+    }
+    run.tree_watch.clear();
+}
+
+/// **切片 E1**：让监听列表与工作区根列表一一对应（每根一个 `TreeWatch`）。
+///
+/// # 顺序
+///
+/// 监听列表的顺序 = 工作区根的顺序，于是 `poll_tree_events` 可以用下标直接
+/// `Tree::reload_root(index, …)`。已有的监听按根路径保留（不重启），新的根才
+/// `TreeWatch::start`。
 fn sync_tree_watch(run: &mut WindowRun) {
     if !run.sidebar_open || run.tree.is_none() {
         stop_tree_watch(run);
         return;
     }
-    let root = run.workspace.root().to_path_buf();
-    if run
-        .tree_watch
-        .as_ref()
-        .is_some_and(|watch| watch.root() == root)
-    {
-        return;
+    let roots: Vec<std::path::PathBuf> = run
+        .workspace
+        .roots()
+        .iter()
+        .map(|root| root.path().to_path_buf())
+        .collect();
+    let mut ordered: Vec<crate::tree_watch::TreeWatch> = Vec::with_capacity(roots.len());
+    let mut failures: Vec<String> = Vec::new();
+    for root in roots {
+        let existing = run
+            .tree_watch
+            .iter()
+            .position(|watch| watch.root() == root.as_path());
+        if let Some(index) = existing {
+            ordered.push(run.tree_watch.remove(index));
+            continue;
+        }
+        match crate::tree_watch::TreeWatch::start(&root, run.hwnd) {
+            Ok(watch) => ordered.push(watch),
+            Err(error) => failures.push(format!("{}：{error}", root.display())),
+        }
     }
-    stop_tree_watch(run);
-    match crate::tree_watch::TreeWatch::start(&root, run.hwnd) {
-        Ok(watch) => run.tree_watch = Some(watch),
-        Err(error) => set_save_status(Some(error)),
+    // 不再属于工作区的监听停掉（显式改根 / 移除根之后）。
+    for mut watch in run.tree_watch.drain(..) {
+        watch.stop();
+    }
+    run.tree_watch = ordered;
+    if !failures.is_empty() {
+        set_save_status(Some(format!("文件树监听启动失败：{}", failures.join("；"))));
     }
 }
 
 pub fn poll_tree_events(hwnd: HWND, run: &mut WindowRun) {
-    let stale = run
-        .tree_watch
-        .as_ref()
-        .is_some_and(|watch| watch.root() != run.workspace.root());
+    if !run.sidebar_open || run.tree.is_none() {
+        stop_tree_watch(run);
+        return;
+    }
+    let roots: Vec<std::path::PathBuf> = run
+        .workspace
+        .roots()
+        .iter()
+        .map(|root| root.path().to_path_buf())
+        .collect();
+    // 根列表变了（显式改根 / 新增根）：重建监听，这一轮不刷新。
+    let stale = run.tree_watch.len() != roots.len()
+        || run
+            .tree_watch
+            .iter()
+            .any(|watch| !roots.iter().any(|root| root.as_path() == watch.root()));
     if stale {
         stop_tree_watch(run);
         sync_tree_watch(run);
         return;
     }
-    let Some(watch) = run.tree_watch.as_ref() else {
-        return;
-    };
-    let failure = watch.take_failure();
-    let overflow = watch.take_overflow();
-    let changed = watch.changed();
-    if let Some(error) = failure {
-        set_save_status(Some(error));
-        invalidate(hwnd, DirtyRegion::status_only());
-    }
-    if changed || overflow {
-        refresh_tree_from_disk(hwnd, run);
-        if overflow {
-            set_save_status(Some("目录事件溢出：已全量刷新文件树".into()));
+    let mut changed_roots: Vec<usize> = Vec::new();
+    let mut overflow = false;
+    for (index, watch) in run.tree_watch.iter().enumerate() {
+        if let Some(error) = watch.take_failure() {
+            set_save_status(Some(error));
             invalidate(hwnd, DirtyRegion::status_only());
         }
+        if watch.take_overflow() {
+            overflow = true;
+        }
+        if watch.changed() {
+            changed_roots.push(index);
+        }
+    }
+    if changed_roots.is_empty() && !overflow {
+        return;
+    }
+    // 溢出意味着这个根的队列丢过事件：重读它的全部已展开目录（仍只重读这个根）。
+    let indices: Vec<usize> = if overflow {
+        (0..run.tree_watch.len()).collect()
+    } else {
+        changed_roots.sort_unstable();
+        changed_roots.dedup();
+        changed_roots
+    };
+    refresh_tree_roots(hwnd, run, Some(&indices));
+    if overflow {
+        set_save_status(Some("目录事件溢出：已全量刷新文件树".into()));
+        invalidate(hwnd, DirtyRegion::status_only());
     }
 }
 
@@ -21544,7 +21996,10 @@ fn refresh_tree(run: &mut WindowRun) {
 /// `opening_the_root_reads_exactly_one_directory`）。这里不再做任何额外 IO ——
 /// 尤其**不**递归：用户点一层，就只读一层。
 /// **C14**：重读已知目录，按路径保留展开、选中与滚动状态。
-fn refresh_tree_from_disk(hwnd: HWND, run: &mut WindowRun) {
+///
+/// **切片 E1**：`roots == None` 重读全部根；`Some(indices)` 只重读那几个根
+/// （每个根一个监听时，一次事件只刷新受影响的那个根）。
+fn refresh_tree_roots(hwnd: HWND, run: &mut WindowRun, roots: Option<&[usize]>) {
     if !run.sidebar_open {
         return;
     }
@@ -21557,7 +22012,19 @@ fn refresh_tree_from_disk(hwnd: HWND, run: &mut WindowRun) {
     let Some(tree) = run.tree.as_mut() else {
         return;
     };
-    tree.reload(&crate::filetree::RealFs);
+    let mut missing_root: Option<String> = None;
+    match roots {
+        Some(indices) => {
+            for &index in indices {
+                if !tree.reload_root(index, &crate::filetree::RealFs) {
+                    if let Some(path) = tree.root_path(index) {
+                        missing_root = Some(path.display().to_string());
+                    }
+                }
+            }
+        }
+        None => tree.reload(&crate::filetree::RealFs),
+    }
     if let Some(row) = run.tree_selected {
         let restored = selected_path.as_ref().and_then(|path| {
             tree.rows(usize::MAX)
@@ -21567,12 +22034,23 @@ fn refresh_tree_from_disk(hwnd: HWND, run: &mut WindowRun) {
         run.tree_selected = Some(restored.unwrap_or(row.min(tree.row_count().saturating_sub(1))));
     }
     refresh_tree(run);
+    if let Some(path) = missing_root {
+        // 根的删除 / 改名 / 不可读：行内已经有「（不可读）」，状态栏再给一次
+        // 可操作的说明（「行内已经标出来了」比只红一行更容易被发现）。
+        set_save_status(Some(format!(
+            "工作区根不可读：{path}（树里已标「不可读」）"
+        )));
+    }
     with_cell(|c| {
         if let Some(s) = c.state.as_mut() {
             s.pending = DirtyRegion::whole();
         }
     });
     invalidate(hwnd, DirtyRegion::whole());
+}
+
+fn refresh_tree_from_disk(hwnd: HWND, run: &mut WindowRun) {
+    refresh_tree_roots(hwnd, run, None);
 }
 
 fn tree_click(hwnd: HWND, run: &mut WindowRun, row: usize) {
@@ -21620,8 +22098,10 @@ fn tree_click(hwnd: HWND, run: &mut WindowRun, row: usize) {
         return;
     };
     let id = node.unwrap_or_else(|| tree.intern(path, name, depth));
-    if id == 0 {
-        tree.toggle_root(&crate::filetree::RealFs);
+    if id < tree.root_count() {
+        // **切片 E1**：根号是 `0..root_count()`（单根时就是 0 —— 与旧版
+        // `id == 0` 那条分支逐字节相同）；根由 `toggle_root_at` 负责。
+        tree.toggle_root_at(id, &crate::filetree::RealFs);
     } else if node.is_none() {
         // 登记之后 `Entry::node` 已被回写，但节点本身还没展开 —— 这一次 toggle
         // 就是它的**第一次**读（一次 `read_dir`）。
@@ -24213,7 +24693,7 @@ mod tests {
         asking_ctx: None,
             // **批次 2.1**：测试里也不建树 —— 与启动路径同一个初值。
             tree: None,
-        tree_watch: None,
+        tree_watch: Vec::new(),
             tree_selected: None,
             navigation_focus: NavigationFocus::Document,
             tree_scroll: 0,
@@ -24960,8 +25440,8 @@ mod tests {
         run.tree = Some(crate::filetree::Tree::new(root.path().to_path_buf()));
         run.tree.as_mut().unwrap().open(&crate::filetree::RealFs);
         run.sidebar_open = true;
-        run.tree_watch = Some(crate::tree_watch::TreeWatch::start(root.path(), run.hwnd).unwrap());
-        run.tree_watch.as_ref().unwrap().inject_overflow();
+        run.tree_watch = vec![crate::tree_watch::TreeWatch::start(root.path(), run.hwnd).unwrap()];
+        run.tree_watch.first().unwrap().inject_overflow();
         poll_tree_events(run.hwnd, &mut run);
         assert!(run.tree.as_ref().unwrap().rows(100).iter().any(|row| row.path == added));
         assert_eq!(
@@ -24982,9 +25462,9 @@ mod tests {
         let second = projectdocs_testutil::TempDir::new("shell/app", "tree-watch-second");
         let mut run = run_with_one_document(&file);
         open_workspace(run.hwnd, &mut run, first.path()).unwrap();
-        assert_eq!(run.tree_watch.as_ref().unwrap().root(), first.path());
+        assert_eq!(run.tree_watch.first().unwrap().root(), first.path());
         open_workspace(run.hwnd, &mut run, second.path()).unwrap();
-        assert_eq!(run.tree_watch.as_ref().unwrap().root(), second.path());
+        assert_eq!(run.tree_watch.first().unwrap().root(), second.path());
 
         first.write("old-root-must-not-leak.txt", b"old");
         let added = second.write("new-root.txt", b"new");
@@ -25004,9 +25484,9 @@ mod tests {
             .iter()
             .all(|row| row.name != "old-root-must-not-leak.txt"));
         toggle_sidebar(run.hwnd, &mut run);
-        assert!(run.tree_watch.is_none());
+        assert!(run.tree_watch.is_empty());
         toggle_sidebar(run.hwnd, &mut run);
-        assert_eq!(run.tree_watch.as_ref().unwrap().root(), second.path());
+        assert_eq!(run.tree_watch.first().unwrap().root(), second.path());
         stop_tree_watch(&mut run);
         drop(gate);
     }
@@ -27482,7 +27962,7 @@ mod tests {
         let handle = spawn_catalog_build(
             HWND(std::ptr::null_mut()),
             job.clone(),
-            root,
+            vec![root],
             progress,
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
             scanner,
@@ -27713,6 +28193,8 @@ mod tests {
     fn preview_edges_and_minimap_drags_do_not_touch_the_document_state() {
         // **切片 H2/H5**：预览右缘那 14 px 与底部 10 px 归预览；拖动 minimap 只滚动，
         // 不改光标 / 选区 / 折叠 / 书签。
+        // 预览读字节会加 `PREVIEW_READS`；与启动零读断言共用同一把锁（先于 CELL 门）。
+        let _preview_reads = crate::preview::reads_lock();
         let gate = with_cell_test();
         let file = projectdocs_testutil::TempPath::with_ext(
             "shell/app",
@@ -27820,6 +28302,8 @@ mod tests {
     #[test]
     fn preview_click_is_swallowed() {
         // **B08**：点预览那一列不能把光标移到正文对应行。
+        // 预览读字节会加 `PREVIEW_READS`；与启动零读断言共用同一把锁（先于 CELL 门）。
+        let _preview_reads = crate::preview::reads_lock();
         let gate = with_cell_test();
         let file = projectdocs_testutil::TempPath::with_ext(
             "shell/app",
@@ -27940,6 +28424,8 @@ mod tests {
 
     #[test]
     fn preview_link_can_be_selected_and_opened_with_the_keyboard() {
+        // 预览读字节会加 `PREVIEW_READS`；与启动零读断言共用同一把锁（先于 CELL 门）。
+        let _preview_reads = crate::preview::reads_lock();
         let gate = with_cell_test();
         let source = projectdocs_testutil::TempPath::with_ext(
             "shell/app",
@@ -27983,6 +28469,8 @@ mod tests {
 
     #[test]
     fn visible_images_cancel_restart_and_cache_without_stale_results() {
+        // 预览读字节会加 `PREVIEW_READS`；与启动零读断言共用同一把锁（先于 CELL 门）。
+        let _preview_reads = crate::preview::reads_lock();
         let gate = with_cell_test();
         let source = projectdocs_testutil::TempPath::with_ext(
             "shell/app",
@@ -32671,7 +33159,9 @@ mod tests {
         set_content(&run.documents.active().unwrap().opened, 0);
         let hwnd = HWND(std::ptr::null_mut());
         // ① 清单分支：`run.recent` 是 `None`（= 没有最近文件）→ 走清单。
-        run.quick = Some(QuickState::new(files[0].path().parent().unwrap().to_path_buf()));
+        run.quick = Some(QuickState::new(vec![
+            files[0].path().parent().unwrap().to_path_buf(),
+        ]));
         refresh_quick(hwnd, &mut run);
         let is_recent = with_cell(|c| {
             c.state
@@ -33913,6 +34403,8 @@ mod tests {
         //
         // ① `apply_scroll` 里的 `refresh_preview` 那一行被删掉 → 预览永远停在 0；
         // ② `sync_delta` / `sync_target` 算错 → 位置变了但方向或量不对。
+        // 预览读字节会加 `PREVIEW_READS`；与启动零读断言共用同一把锁（先于 CELL 门）。
+        let _preview_reads = crate::preview::reads_lock();
         let gate = with_cell_test();
         let mut body = String::new();
         for i in 0..200 {
@@ -33965,6 +34457,8 @@ mod tests {
     fn scrolling_back_up_moves_the_preview_back_up() {
         // 反向：正文回到文档头，预览也要回到头。**这条防的是「同步只增不减」**
         // —— 那看起来像「预览卡在下面了」，而用户在正文里明明已经回到开头。
+        // 预览读字节会加 `PREVIEW_READS`；与启动零读断言共用同一把锁（先于 CELL 门）。
+        let _preview_reads = crate::preview::reads_lock();
         let gate = with_cell_test();
         let mut body = String::new();
         for i in 0..200 {
@@ -34019,6 +34513,8 @@ mod tests {
         //
         // `preview_scroll` 忘了把 `follow` 翻成 `false` → 下面的 `ToLine(80)` 会把
         // 预览直接拉回正文所在的位置，用户「在预览上滚动」看起来**没有反应**。
+        // 预览读字节会加 `PREVIEW_READS`；与启动零读断言共用同一把锁（先于 CELL 门）。
+        let _preview_reads = crate::preview::reads_lock();
         let gate = with_cell_test();
         let mut body = String::new();
         for i in 0..200 {
@@ -34135,6 +34631,8 @@ mod tests {
     #[test]
     fn folding_does_not_hide_anything_from_the_preview() {
         // `OUTLINE_READS` 是进程级计数器：本测试真读一次，必须与启动路径的零读取断言串行。
+        // 预览读字节会加 `PREVIEW_READS`；与启动零读断言共用同一把锁（先于 CELL 门）。
+        let _preview_reads = crate::preview::reads_lock();
         let _serial = crate::outline::outline_reads_lock();
         // **4.4 关于折叠的决定（写在提交正文里）**：预览**不**跟随折叠。
         //
@@ -34198,6 +34696,8 @@ mod tests {
         //
         // 它怎么才会红：有人做了「预览 → 正文」那一条边（那正是本批次**刻意没做**的
         // 双向同步；PLAN §6 / 4.4 说「只做单向也不影响交付」）。
+        // 预览读字节会加 `PREVIEW_READS`；与启动零读断言共用同一把锁（先于 CELL 门）。
+        let _preview_reads = crate::preview::reads_lock();
         let gate = with_cell_test();
         let mut body = String::new();
         for i in 0..200 {
@@ -34883,7 +35383,7 @@ mod tests {
         let mut run = run_with_one_document(&first);
         run.workspace = crate::workspace::Workspace::new(old_root.path());
         run.results = Some(ResultsState::new(old_root.path().to_path_buf(), "old"));
-        run.quick = Some(QuickState::new(old_root.path().to_path_buf()));
+        run.quick = Some(QuickState::new(vec![old_root.path().to_path_buf()]));
         let original_document = run.documents.active().unwrap().path().to_path_buf();
 
         open_workspace(hwnd_null(), &mut run, new_root.path()).unwrap();
@@ -34894,6 +35394,255 @@ mod tests {
         assert_eq!(run.documents.active().unwrap().path(), original_document);
         drop(gate);
     }
+    // ── 切片 E1：多根工作区（树 / 快速打开 / 项目搜索范围 / 会话 / 监听）──
+
+    /// 等到结果集进入某个**结束态**（Done / Empty / Cancelled*），或超时。
+    fn wait_for_results(run: &mut WindowRun, deadline_ms: u64) -> bool {
+        let hwnd = run.hwnd;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(deadline_ms);
+        loop {
+            let _ = poll_results(hwnd, run);
+            let done = run.results.as_ref().is_some_and(|state| {
+                let list = state.list.lock().unwrap_or_else(|e| e.into_inner());
+                matches!(
+                    list.state(),
+                    crate::results::State::Done
+                        | crate::results::State::Empty
+                        | crate::results::State::Cancelled
+                        | crate::results::State::CancelledEmpty
+                )
+            });
+            if done || std::time::Instant::now() >= deadline {
+                return done;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn adding_a_second_root_keeps_the_primary_and_merges_the_navigation_indexes() {
+        let gate = with_cell_test();
+        let _fs = crate::filetree::real_fs_lock();
+        let seed = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "multi-root-seed",
+            ".txt",
+            b"seed\n",
+        );
+        let first = projectdocs_testutil::TempDir::new("shell/app", "multi-root-first");
+        let second = projectdocs_testutil::TempDir::new("shell/app", "multi-root-second");
+        first.write("a.txt", b"a\n");
+        second.write("b.txt", b"b\n");
+        let mut run = run_with_one_document(&seed);
+        open_workspace(run.hwnd, &mut run, first.path()).unwrap();
+        add_workspace_root(run.hwnd, &mut run, second.path()).unwrap();
+
+        // ① 主根不变（最近文件键 / 会话键 / 只读策略都以它为准）。
+        assert_eq!(run.workspace.len(), 2);
+        assert_eq!(run.workspace.root(), first.path());
+        assert!(run.workspace.is_multi());
+        assert!(run.workspace.contains(&second.path().join("b.txt")));
+        assert!(
+            !run.workspace.contains(&first.path().join("..").join("outside.txt")),
+            "多根不能让 `..` 变成界内（只读边界不放宽）"
+        );
+
+        // ② 树有两个根行，两个根各有自己的孩子；每根一个监听。
+        let tree = run.tree.as_ref().unwrap();
+        assert_eq!(tree.root_count(), 2);
+        let rows = tree.rows(100);
+        assert!(rows.iter().any(|row| row.path == second.path().join("b.txt")));
+        assert!(rows.iter().any(|row| row.path == first.path().join("a.txt")));
+        assert_eq!(run.tree_watch.len(), 2, "每个根一个 TreeWatch");
+        assert_eq!(run.tree_watch[1].root(), second.path());
+
+        // ③ 快速打开清单覆盖**全部根**（还没扫，但根列表已经是两根）。
+        open_quick_open(run.hwnd, &mut run);
+        let catalog_roots = run
+            .quick
+            .as_ref()
+            .and_then(|q| q.job.as_ref())
+            .map(|job| {
+                job.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .roots()
+                    .to_vec()
+            })
+            .unwrap_or_default();
+        assert_eq!(
+            catalog_roots,
+            vec![first.path().to_path_buf(), second.path().to_path_buf()],
+            "快速打开必须合并全部根"
+        );
+        let quick_job = run.quick.as_ref().and_then(|q| q.job.clone());
+        if run.quick.is_some() {
+            close_quick_open(run.hwnd, &mut run);
+        }
+        // 等后台扫描线程真的退出（它计数 `quickopen::FS_READS`；别的测试断言精确
+        // 增量时不能还有一个扫描线程在跑）。最多等 2 s，超时也不影响本测试的断言。
+        if let Some(job) = quick_job {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                let done = {
+                    let catalog = job.lock().unwrap_or_else(|e| e.into_inner());
+                    catalog.is_complete() || catalog.is_cancelled()
+                };
+                if done || std::time::Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        stop_tree_watch(&mut run);
+        drop(gate);
+    }
+
+    #[test]
+    fn project_search_scope_can_be_one_root_or_all_roots() {
+        let gate = with_cell_test();
+        let _fs = crate::filetree::real_fs_lock();
+        let seed = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "multi-search-seed",
+            ".txt",
+            b"seed\n",
+        );
+        let first = projectdocs_testutil::TempDir::new("shell/app", "multi-search-first");
+        let second = projectdocs_testutil::TempDir::new("shell/app", "multi-search-second");
+        first.write("a.txt", b"TODO a\n");
+        second.write("b.txt", b"TODO b\n");
+        let mut run = run_with_one_document(&seed);
+        open_workspace(run.hwnd, &mut run, first.path()).unwrap();
+        add_workspace_root(run.hwnd, &mut run, second.path()).unwrap();
+        open_results(run.hwnd, &mut run);
+        for ch in "TODO".chars() {
+            project_char(run.hwnd, &mut run, ch);
+        }
+        start_project_search(run.hwnd, &mut run);
+        assert!(wait_for_results(&mut run, 5000), "默认范围必须扫完");
+
+        // 范围 = 全部根：两个根各一处。
+        {
+            let state = run.results.as_ref().unwrap();
+            let list = state.list.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(state.scope, None);
+            assert_eq!(
+                list.roots().to_vec(),
+                vec![first.path().to_path_buf(), second.path().to_path_buf()]
+            );
+            assert_eq!(list.len(), 2, "全部根应有两处命中");
+            let paths: Vec<String> = (0..list.len())
+                .filter_map(|i| list.path_of(i))
+                .map(|p| p.display().to_string())
+                .collect();
+            assert!(paths.iter().any(|p| p.starts_with(&first.path().display().to_string())));
+            assert!(paths.iter().any(|p| p.starts_with(&second.path().display().to_string())));
+        }
+        // 状态栏 / 结果标题都要能看出「全部根」。
+        assert_eq!(results_scope_flag(&run).as_deref(), Some("[范围：全部根]"));
+        let title_has_scope = with_cell(|c| {
+            c.state
+                .as_ref()
+                .and_then(|s| s.results.as_ref())
+                .map(|panel| String::from_utf16_lossy(&panel.title).contains("范围：全部根"))
+                .unwrap_or(false)
+        });
+        let prompt_has_scope = with_cell(|c| {
+            c.state
+                .as_ref()
+                .and_then(|s| s.project_query.as_ref())
+                .map(|q| String::from_utf16_lossy(q).contains("范围：全部根"))
+                .unwrap_or(false)
+        });
+        assert!(title_has_scope || prompt_has_scope, "范围必须显示在结果标题或输入条上");
+
+        // 切到第 1 个根（first）：只搜 first。
+        cycle_results_scope(run.hwnd, &mut run);
+        assert!(wait_for_results(&mut run, 5000));
+        {
+            let state = run.results.as_ref().unwrap();
+            let list = state.list.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(state.scope, Some(0));
+            assert_eq!(list.roots().to_vec(), vec![first.path().to_path_buf()]);
+            assert_eq!(list.len(), 1, "只搜第一个根：结果只来自它");
+            let path = list.path_of(0).unwrap().display().to_string();
+            assert!(path.starts_with(&first.path().display().to_string()), "{path}");
+        }
+        // 再切到第 2 个根（second）。
+        cycle_results_scope(run.hwnd, &mut run);
+        assert!(wait_for_results(&mut run, 5000));
+        {
+            let state = run.results.as_ref().unwrap();
+            let list = state.list.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(state.scope, Some(1));
+            assert_eq!(list.roots().to_vec(), vec![second.path().to_path_buf()]);
+            assert_eq!(list.len(), 1);
+            let path = list.path_of(0).unwrap().display().to_string();
+            assert!(path.starts_with(&second.path().display().to_string()), "{path}");
+        }
+        assert_eq!(results_scope_flag(&run).as_deref(), Some(&*format!(
+            "[范围：{}]",
+            run.workspace.roots()[1].name()
+        )));
+        // 再切回全部根。
+        cycle_results_scope(run.hwnd, &mut run);
+        assert!(wait_for_results(&mut run, 5000));
+        {
+            let state = run.results.as_ref().unwrap();
+            let list = state.list.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(state.scope, None);
+            assert_eq!(list.len(), 2);
+        }
+        close_results(run.hwnd, &mut run);
+        stop_tree_watch(&mut run);
+        drop(gate);
+    }
+
+    #[test]
+    fn a_multi_root_workspace_saves_and_restores_its_root_list() {
+        let gate = with_cell_test();
+        let _fs = crate::filetree::real_fs_lock();
+        let seed = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "multi-session-seed",
+            ".txt",
+            b"seed\n",
+        );
+        let first = projectdocs_testutil::TempDir::new("shell/app", "multi-session-first");
+        let second = projectdocs_testutil::TempDir::new("shell/app", "multi-session-second");
+        first.write("a.txt", b"a\n");
+        second.write("b.txt", b"b\n");
+        let mut run = run_with_one_document(&seed);
+        open_workspace(run.hwnd, &mut run, first.path()).unwrap();
+        add_workspace_root(run.hwnd, &mut run, second.path()).unwrap();
+        let session = session_of(&mut run).expect("有标签就应有会话");
+        assert_eq!(
+            session.roots,
+            vec![first.path().to_path_buf(), second.path().to_path_buf()],
+            "多根会话必须保存完整根列表"
+        );
+        // 旧 v2 会话（没有 root 行）照旧：单根恢复不改变根列表。
+        let mut single_run = run_with_one_document(&seed);
+        let single = session_of(&mut single_run).unwrap();
+        assert!(single.roots.is_empty(), "单根会话不写 root 行");
+
+        // 「重启」：一个新的单根窗口 + 恢复那份多根会话。
+        let mut restored = run_with_one_document(&seed);
+        open_workspace(restored.hwnd, &mut restored, first.path()).unwrap();
+        let missing = apply_session_roots(restored.hwnd, &mut restored, &session);
+        assert!(missing.is_empty(), "两个根都在：{missing:?}");
+        assert_eq!(restored.workspace.len(), 2);
+        assert_eq!(restored.workspace.root(), first.path());
+        let tree = restored.tree.as_ref().unwrap();
+        assert_eq!(tree.root_count(), 2);
+        assert!(tree.is_expanded(0), "主根保持 open_workspace 的展开状态");
+        assert!(!tree.is_expanded(1), "恢复的额外根不展开（零目录读取）");
+        assert_eq!(restored.tree_watch.len(), 2);
+        stop_tree_watch(&mut restored);
+        stop_tree_watch(&mut run);
+        drop(gate);
+    }
+
     #[test]
     fn locate_active_moves_the_real_caret_by_display_column() {
         let gate = with_cell_test();
@@ -36028,9 +36777,11 @@ fn the_command_context_carries_readonly_comment_and_path_facts() {
     /// **review 阻断 2**：快速打开开着时右键**什么都不做**（尤其不能打开文件）。
     #[test]
     fn a_right_click_is_ignored_while_quick_open_is_showing() {
-        // 快速打开会扫一遍工作区目录：与其它读目录的测试共用一把锁（不做锁序反转）。
-        let _fs = crate::filetree::real_fs_lock();
+        // **锁序**：`with_cell_test` → `real_fs_lock`（与其它读目录的测试同一顺序；
+        // 反过来会和「拿着 CELL 门等 fs 锁」的测试互等）。
         let gate = with_cell_test();
+        // 快速打开会扫一遍工作区目录：与其它读目录的测试共用一把锁。
+        let _fs = crate::filetree::real_fs_lock();
         let file =
             projectdocs_testutil::TempPath::with_ext("shell/app", "ctx-quick", ".txt", b"aa\n");
         let mut run = modern_run_for_context_tests(&file);
@@ -36748,7 +37499,14 @@ fn start_findall(hwnd: HWND, run: &mut WindowRun) {
     clear_active_marks(run);
     refresh_highlight(hwnd, run);
     if state.scope == crate::findall::Scope::Workspace {
-        let root = quick_root_for(run);
+        // **切片 E1**：「当前工作区」= **全部根**（逐个根扫；`.gitignore` / 上界 /
+        // 取消与单根同一条口径）。结果按发现顺序追加，组头仍是相对路径。
+        let roots: Vec<std::path::PathBuf> = run
+            .workspace
+            .roots()
+            .iter()
+            .map(|root| root.path().to_path_buf())
+            .collect();
         let results = state.results.clone();
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -36769,16 +37527,22 @@ fn start_findall(hwnd: HWND, run: &mut WindowRun) {
                         );
                     }
                 };
-                let _ = crate::findall::scan_workspace(
-                    &results,
-                    &root,
-                    &crate::quickopen::RealScanner,
-                    &crate::chain::RealTextSource,
-                    &pattern,
-                    &c,
-                    &crate::traverse::Progress::new(),
-                    &mut notify,
-                );
+                let progress = crate::traverse::Progress::new();
+                for root in roots {
+                    if c.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    let _ = crate::findall::scan_workspace(
+                        &results,
+                        &root,
+                        &crate::quickopen::RealScanner,
+                        &crate::chain::RealTextSource,
+                        &pattern,
+                        &c,
+                        &progress,
+                        &mut notify,
+                    );
+                }
                 d.store(true, std::sync::atomic::Ordering::Release);
             })
             .is_ok();
@@ -38753,6 +39517,9 @@ fn rebuild_viewport(
 /// 两者是不同的量：按一下 `↓` 光标走一行、视口不动，状态栏必须变。
 /// 列号用光标所在行的**屏幕列 + 1**（CJK 占 2，与屏幕上看到的列一致）。
 fn update_status_position(hwnd: HWND, run: &mut WindowRun) {
+    // **切片 E1**：项目搜索开着且是多根时，范围以 `[范围：…]` 常驻在状态栏标记段。
+    // 单根时是 `None` —— 状态栏与旧版逐字节相同。
+    let scope_flag = results_scope_flag(run);
     // **批次 1.1**：状态栏的「行 N, 列 M」报的是**当前文档**的光标位置。
     let Some(buf) = run.documents.active_mut() else {
         return;
@@ -38869,6 +39636,11 @@ fn update_status_position(hwnd: HWND, run: &mut WindowRun) {
         // 那把锁不可重入，重入会当场自死锁）。
         if let Some(h) = s.menu_hint.clone() {
             parts.describe = Some(h);
+        }
+        // **切片 E1**：范围标记（多根项目搜索时才有）；它排在描述段之后、
+        // 档位之前，属于「可独立出现的标记」那一族，放不下时由现有降级链处理。
+        if let Some(flag) = scope_flag.clone() {
+            parts.flags.push(flag);
         }
         s.status = parts.render_with_position(s.total_segment.as_deref(), pos.as_deref(), s.theme);
     });

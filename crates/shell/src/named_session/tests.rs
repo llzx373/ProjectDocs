@@ -25,6 +25,7 @@ fn write_raw(store: &Store, name: &str, bytes: &[u8]) -> PathBuf {
 fn complete_session(root: &Path) -> Session {
     Session {
         workspace: root.to_path_buf(),
+        roots: Vec::new(),
         paths: vec![root.join("main.rs"), root.join("文档 with space.md")],
         active: 1,
         positions: vec![

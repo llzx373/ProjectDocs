@@ -6,6 +6,66 @@
 
 ## [未发布]
 
+### 新增：多根文件树（ROADMAP 切片 E1）
+
+- **E1 工作区模型**：`crates/shell/src/workspace.rs` 从「一个根」扩成 `Workspace { roots: Vec<Root> }`
+  （`Root` 有稳定 `id` / 路径 / 显示名）。`roots[0]` 是**主根**：最近文件键、会话文件名、
+  命名会话切换判据、`workspace.root()` 都仍以它为准，于是单根窗口的行为逐字节不变。
+  新增 `add_root` / `from_saved_roots` / `same_roots` / `contains` / `root_for`；上限
+  `MAX_ROOTS = 16`，重复目录与「新根在已有根内 / 包含已有根」都**拒绝并给出原因**。
+  根 id 是路径小写后的 FNV-1a 64（与会话哈希同源），重建列表不会漂移；显示名单根 =
+  完整路径，多根 = 目录名（重名退回完整路径）。边界是「任一根前缀」而不是「任一祖先」，
+  且任何带 `..` 的未规范化路径一律算界外（只读策略不因多根放宽）。
+- **树**：`filetree::Tree` 改成一列顶层根 + 一池子节点（单根节点号仍是 `0` / `idx + 1`，
+  多根是 `0..N` / `N + idx`）。`with_roots` / `add_root` / `add_root_unopened` /
+  `reload_root` / `toggle_root_at` / `root_count` / `root_path` 各自可单测；打开 N 个根
+  只读 N 次目录，`add_root_unopened` **零读**（会话恢复专用）。每个根独立展开 / 错误：
+  根读失败时那一行显示 `（不可读）` 并在状态栏给出路径，别的根不受影响。`rows()` 的
+  全局 `max` 跨根生效。
+- **监听**：`WindowRun.tree_watch` 从 `Option<TreeWatch>` 变成 `Vec<TreeWatch>`，顺序 =
+  根顺序。`sync_tree_watch` 按根**保留已有监听**、只为新根启动；`poll_tree_events` 识别
+  「根列表变了」并按根下标只 `reload_root(i)`，溢出才全量重读；单根仍是 1 个监听，
+  关闭侧栏会停掉全部。
+- **快速打开**：`quickopen::Catalog` 支持 `with_roots(Vec<PathBuf>)`，每条目只多一个
+  `u16` 根下标；多根时按 `(根序, 路径)` 稳定排序、**重叠根按绝对路径去重**、所有根共用
+  一个 `MAX_ENTRIES` 预算；单根不分配 `root_of` 表（内存与顺序与旧版相同）。候选显示
+  自己根下的绝对路径，输入条标 `· 合并 N 个根`；后台扫描线程拿的是根列表，不碰启动路径。
+- **项目搜索**：`results::List` 支持 `start_roots` / `roots()` / `root_of` /
+  `display_file()`（多根行 `根名/相对路径`）；`run_with_options` 逐根扫描，共用文件预算与
+  `MAX_MATCHES`，每批按 `(根, 相对路径)` 去重，命中按发现顺序保留根归属。应用层
+  `ResultsState` 记录 `roots` / `scope` / `scope_label`：默认**全部根**，`Ctrl+Shift+E`
+  （项目条或结果列表里）或命令面板「项目搜索：切换范围」按
+  「全部根 → 根 1 → … → 根 N → 全部根」循环并用当前查询重跑；状态栏常驻
+  `[范围：…]`，结果标题与输入条同步标注。单根不显示任何范围字样。
+- **会话**：`Session.roots: Vec<PathBuf>`（空 = 旧版单根），`text()` 只在多根时于
+  `workspace` 行后写 `root <路径>`，`parse` 校验数量 / 首根 = 工作区。恢复时
+  `apply_session_roots` 跳过缺失根并在状态栏报数量，额外根以**未展开**状态加入（零目录
+  读取）；主根不变时不重建树。单根会话文本与旧版逐字节相同；**旧版本读到多根会话会整份
+  拒绝**（回默认，不损坏文档），策略写进 `session` 模块文档。
+- **只读边界与入口**：`app` 里两处 `starts_with(workspace.root())` 改为
+  `workspace.contains()`（`pdc://` / Markdown 外链 / 图片 / 拖放的拒绝逻辑不变）。
+  命令面板新增「添加工作区根…」（`Command::AddWorkspaceRoot`，不进菜单；菜单 14 项上限
+  未动）；`打开工作区…` 仍换回单根。多根 + 「全部根」范围下按 `Alt+Enter` 做跨文件替换
+  会**明确提示先选根**，不会悄悄只改主根。
+- **验收**：新增模型测试 14、树测试 6、快速打开测试 4、结果列表测试 3、会话测试 3、
+  应用层测试 3（`adding_a_second_root_keeps_the_primary_and_merges_the_navigation_indexes`、
+  `project_search_scope_can_be_one_root_or_all_roots`、
+  `a_multi_root_workspace_saves_and_restores_its_root_list`）+ 文档一致性测试 1。
+  单根回归由既有测试守住：首帧零目录读取 / 零清单构建、树行与节点号、结果行格式
+  （`a_single_root_list_keeps_the_old_row_format`）、单根清单无归属表
+  （`a_single_root_catalog_still_has_no_attribution_table`）、单根会话不写 `root` 行。
+  **红法**：旧代码上 `Workspace::add_root` 与 `Tree::with_roots` 不存在（编译红）；把
+  `poll_tree_events` 改回「一个根变了就重读全部根」会让
+  `reloading_one_root_leaves_the_other_root_and_its_error_state_alone` 红；把多根排序
+  去掉会让 `merging_two_roots_keeps_every_file_with_its_own_root` 红；把
+  `results::publish_at` 的根放进去重键会让两个根的同名相对路径丢一条；把会话 `root`
+  行去掉会让 `a_multi_root_session_round_trips_the_root_list` 红；把 `contains` 换回
+  主根 `starts_with` 会让 `the_boundary_is_any_root_prefix_not_any_ancestor` 红。
+- **边界（明确未做）**：跨文件替换（切片 B）一次只作用于一个根；Find All 的组头仍显示
+  相对路径（多根下可能出现同名组头，导航各自正确）；最近文件、自动会话文件名、命名会话
+  的跨根判据都以主根为准；没有「移除根 / 调整根顺序」的命令（重开工作区或下次会话恢复
+  时按保存的列表来）。
+
 ### 新增：命名会话（ROADMAP 切片 E2）
 
 - **E2 命名会话**：新增纯逻辑模块 `crates/shell/src/named_session.rs`（零 Win32、零

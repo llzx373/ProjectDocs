@@ -449,6 +449,43 @@ pub struct Match {
     pub offset: u32,
 }
 
+/// 多根结果行的**根短名**（单根不用；多根时 `label/rel:line:`）。
+///
+/// 规则与 `workspace::Workspace` 的根显示名同一口径：目录名，重名时退回整条路径。
+/// 结果列表单独算一份而不是读 `Workspace`：本模块必须保持「零工作区依赖」，
+/// 而 `List::start_roots` 只收路径（测试与探针可以传任意根）。
+fn root_labels(roots: &[std::path::PathBuf]) -> Vec<String> {
+    if roots.len() <= 1 {
+        return vec![String::new()];
+    }
+    let names: Vec<String> = roots
+        .iter()
+        .map(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| path.display().to_string())
+        })
+        .collect();
+    let duplicated = |index: usize| {
+        names
+            .iter()
+            .enumerate()
+            .any(|(other, name)| other != index && name.eq_ignore_ascii_case(&names[index]))
+    };
+    roots
+        .iter()
+        .enumerate()
+        .map(|(index, path)| {
+            if duplicated(index) {
+                path.display().to_string()
+            } else {
+                names[index].clone()
+            }
+        })
+        .collect()
+}
+
 /// 一次项目搜索的**结果集 + 状态**。
 ///
 /// # 为什么文件名字与命中分开存
@@ -459,8 +496,15 @@ pub struct Match {
 /// 只存**一次**路径，命中记它的下标。
 #[derive(Debug)]
 pub struct List {
-    /// 扫的根（点击打开时用它拼绝对路径）。
-    root: std::path::PathBuf,
+    /// 扫的根（`roots[0]` 是主根；点击打开时按每条记录自己的根拼绝对路径）。
+    ///
+    /// **切片 E1**：从「一个根」扩展成「多个顶层根」；单根时 `roots.len() == 1`，
+    /// 全部行为与旧版逐字节相同。
+    roots: Vec<std::path::PathBuf>,
+    /// 每个根在结果行里显示用的短名（单根不用；多根时 `label/rel:line:`）。
+    labels: Vec<String>,
+    /// **E1**：`files` 里每个文件属于第几个根（空 = 单根，全部属于 `roots[0]`）。
+    file_roots: Vec<u16>,
     /// 查询词（顶栏与状态栏显示，以及「结果还是不是这一次查询的」）。
     needle: String,
     /// 去重后的文件相对路径（池子，`/` 分隔）。
@@ -498,8 +542,26 @@ impl List {
     /// 在「用户按下回车」那一刻取），而本函数不自己取 —— 那样探针就无法把
     /// 「调用之前的准备时间」排除或包含进去。
     pub fn start(root: impl Into<std::path::PathBuf>, needle: &str, started: Instant) -> Self {
+        Self::start_roots(vec![root.into()], needle, started)
+    }
+
+    /// **切片 E1**：在**多个根**上起一次搜索。
+    ///
+    /// 根的顺序 = 结果的分组顺序（先扫第一个根）。空列表退回一个空根（防御）。
+    pub fn start_roots(
+        roots: Vec<std::path::PathBuf>,
+        needle: &str,
+        started: Instant,
+    ) -> Self {
+        let mut roots = roots;
+        if roots.is_empty() {
+            roots.push(std::path::PathBuf::new());
+        }
+        let labels = root_labels(&roots);
         Self {
-            root: root.into(),
+            roots,
+            labels,
+            file_roots: Vec::new(),
             needle: needle.to_string(),
             files: Vec::new(),
             matches: Vec::new(),
@@ -518,9 +580,56 @@ impl List {
         self.state = State::Idle;
     }
 
-    /// 扫的根。
+    /// 扫的主根（旧访问器；单根时就是「那个根」）。
+    ///
+    /// **切片 E1** 之后生产路径用 [`List::roots`]（多根）；这一个留给测试与诊断。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn root(&self) -> &Path {
-        &self.root
+        &self.roots[0]
+    }
+
+    /// **E1**：全部扫描根。
+    pub fn roots(&self) -> &[std::path::PathBuf] {
+        &self.roots
+    }
+
+    /// **E1**：这次搜索覆盖多个根吗。
+    pub fn is_multi_root(&self) -> bool {
+        self.roots.len() > 1
+    }
+
+    /// **E1**：第 `file` 个文件（[`List::files`] 的下标）属于第几个根。
+    pub fn root_of_file(&self, file: usize) -> usize {
+        if self.file_roots.is_empty() {
+            0
+        } else {
+            self.file_roots.get(file).copied().unwrap_or(0) as usize
+        }
+    }
+
+    /// **E1**：第 `index` 处命中属于第几个根。
+    ///
+    /// 生产路径从 [`List::rows`] 的显示前缀里已经知道归属；这个访问器给测试与
+    /// 诊断用（`--search-probe` 的「每个根各几处」）。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn root_of(&self, index: usize) -> Option<usize> {
+        let m = self.matches.get(index)?;
+        Some(self.root_of_file(m.file as usize))
+    }
+
+    /// **E1**：第 `file` 个文件在结果行里的显示路径。
+    ///
+    /// 单根：相对路径（与旧版逐字节相同）。多根：`根短名/相对路径` —— 两处
+    /// `src/main.rs` 必须能一眼看出分别属于哪个根。
+    fn display_file(&self, file: usize) -> String {
+        let rel = self.files.get(file).map(String::as_str).unwrap_or("");
+        if !self.is_multi_root() {
+            return rel.to_string();
+        }
+        match self.labels.get(self.root_of_file(file)) {
+            Some(label) => format!("{label}/{rel}"),
+            None => rel.to_string(),
+        }
     }
 
     /// 查询词。
@@ -568,7 +677,17 @@ impl List {
     /// `PostMessageW` 就是「首结果 1 s 内出现在界面上」的执行点。返回值而不是让
     /// 调用方自己看 `len() == 0`：两次 `publish` 之间列表可能被 `cancel` 过，
     /// 而「第一处」这件事只该由本类型回答一次。
+    /// **切片 E1** 之后生产路径用 [`List::publish_at`]；单根入口留给测试与诊断。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn publish(&mut self, batch: Batch) -> bool {
+        self.publish_at(0, batch)
+    }
+
+    /// **切片 E1**：把一批命中记在**第 `root` 个根**名下。
+    ///
+    /// 单根路径（`publish`）仍然走 `root == 0` —— 于是既有测试与调用点的语义不变。
+    /// 多根时文件名去重必须带上根：两个根下的 `src/main.rs` 是**两个**文件。
+    pub fn publish_at(&mut self, root: usize, batch: Batch) -> bool {
         let first = self.matches.is_empty() && !batch.matches.is_empty();
         self.files_scanned = self.files_scanned.saturating_add(batch.matches_scanned);
         self.bytes_scanned = self.bytes_scanned.saturating_add(batch.bytes);
@@ -579,12 +698,23 @@ impl List {
         // （扫描按文件推进，一个文件只被 publish 一次）。仍然做一次线性查重是因为
         // `publish` 是公开的，而「同一文件两段命中」会让 `file` 下标指向两处
         // （第二处指向一个新的重复条目 —— 显示上只是路径出现两次，不会错位）。
+        //
+        // **E1**：多根时判据是 `(根, 相对路径)`；单根时 `file_roots` 为空，判据
+        // 退回逐字相同的 `rel` 比较（不新增任何一次比较）。
         let mut index_of = Vec::with_capacity(batch.matches.len());
         for (rel, ms) in batch.files.iter().zip(batch.matches.iter()) {
-            let file = match self.files.iter().position(|f| f == rel) {
+            let file = match self
+                .files
+                .iter()
+                .enumerate()
+                .position(|(i, f)| f == rel && self.root_of_file(i) == root)
+            {
                 Some(i) => i as u32,
                 None => {
                     self.files.push(rel.clone());
+                    if self.is_multi_root() {
+                        self.file_roots.push(root as u16);
+                    }
                     (self.files.len() - 1) as u32
                 }
             };
@@ -647,10 +777,14 @@ impl List {
     /// （漏了 `replace` 会在 Windows 上得到 `root/src/main.rs` 这种混合分隔符路径 ——
     /// `File::open` 能接受，但一条要断言的测试不能）。`chain::Root::join_file` 已经
     /// 是那个形状，这里直接调它，于是「相对路径 → 绝对路径」全项目只有一份实现。
+    ///
+    /// **E1**：拼的是**这条命中自己的根**（`file_roots[file]`）—— 多根时拿
+    /// `roots[0]` 拼会把第二个根的点击导航指向第一个根下的同名路径。
     pub fn path_of(&self, index: usize) -> Option<std::path::PathBuf> {
         let m = self.matches.get(index)?;
         let rel = self.files.get(m.file as usize)?;
-        Some(crate::chain::Root(&self.root).join_file(&crate::chain::FileRef {
+        let root = self.roots.get(self.root_of_file(m.file as usize))?;
+        Some(crate::chain::Root(root).join_file(&crate::chain::FileRef {
             index: m.file as usize,
             rel: rel.clone(),
         }))
@@ -783,6 +917,13 @@ impl List {
     /// `preview` 是「读某一行的原文」的回调：本模块零 IO，所以由调用方给。
     /// 它只会被调用 ≤ `max` 次（见 `rows_touches_only_the_visible_slice`）。
     ///
+    /// # 回调的第一个参数是**绝对路径**（切片 E1）
+    ///
+    /// 单根时它等于 `root + 相对路径`，与旧版的行为一致；多根时它按每条命中
+    /// **自己的根**拼 —— 拿主根拼会把第二个根的预览读到第一个根的同名文件上。
+    /// 显示路径仍由本模块补根短名（[`List::display_file`]），所以「读哪个文件」
+    /// 与「这一行属于哪个根」是同一个答案。
+    ///
     /// # 空列表时返回一行占位
     ///
     /// 三种「空」各有自己的一句话（[`State::placeholder`]）—— 一个空白的列表区
@@ -793,7 +934,7 @@ impl List {
         first: usize,
         max: usize,
         cols: usize,
-        preview: &mut impl FnMut(&str, u64) -> String,
+        preview: &mut impl FnMut(&Path, u64) -> String,
     ) -> Vec<Row> {
         if max == 0 {
             return Vec::new();
@@ -830,7 +971,8 @@ impl List {
             let Some(m) = self.matches.get(i) else {
                 break;
             };
-            let rel = self.files.get(m.file as usize).map(|s| s.as_str()).unwrap_or("");
+            let file = m.file as usize;
+            let shown = self.display_file(file);
             let offset = k as isize - context as isize;
             let line = m.line as isize + offset;
             if line < 1 {
@@ -843,8 +985,11 @@ impl List {
                 });
                 continue;
             }
-            let raw = preview(rel, line as u64);
-            out.push(Row::new(i, rel, line as u64, &raw, cols));
+            let Some(abs) = self.path_of(i) else {
+                break;
+            };
+            let raw = preview(&abs, line as u64);
+            out.push(Row::new(i, &shown, line as u64, &raw, cols));
         }
         out
     }
@@ -1393,7 +1538,6 @@ pub fn run_with_options(
     options: projectdocs_core::SearchOptions,
     filters: &crate::path_filters::PathFilters,
 ) -> ScanStats {
-    let root = list.root().to_path_buf();
     let opts = crate::traverse::Options {
         // **`want_dirs = false`**：见本函数文档。
         want_dirs: false,
@@ -1401,13 +1545,6 @@ pub fn run_with_options(
         respect_gitignore: crate::traverse::respect_gitignore(),
         ..crate::traverse::Options::quick_open()
     };
-    let mut files: Vec<String> = Vec::new();
-    let walk_stats = crate::traverse::walk(&root, fs, &opts, cancel, progress, &mut |rel, is_dir| {
-        if !is_dir {
-            files.push(rel.to_string());
-        }
-    });
-    files.retain(|rel| filters.allows(Path::new(rel)));
     let pattern = match Pattern::new(list.needle().as_bytes(), options) {
         Ok(p) => p,
         // 模式非法（空 / 含正则元字符）：不起扫描。状态由调用方在此之前就拦下
@@ -1420,101 +1557,133 @@ pub fn run_with_options(
             return ScanStats::default();
         }
     };
-    let mut stats = ScanStats {
-        files_seen: files.len() as u64,
-        cancelled: walk_stats.cancelled,
-        ..Default::default()
-    };
-    // **批次 3.3 的收敛点**：从这里往下不再有本模块自己的扫描循环。
-    //
-    // 管线（`projectdocs_core::scan_files`）做完了以前这个 `for` 循环做的**每一件
-    // 事**：跳过谓词、`read_file`（唯一的 IO 出口，`chain::FILE_READS` 仍在它里面
-    // 加一）、二进制判据、字节上限、命中封顶、取消、以及「按文件一批」地回调。
-    // 本模块剩下的只有**翻译**：`FileHits` → [`Batch`] → [`List::publish`]。
-    //
-    // 3.2 时这里有一份 `find_in_bytes` + `find_in_line`，它与 `chain` 的
-    // `scan_lines` + `contains_needle` 是两份独立的「什么算命中」。3.3 把它们
-    // 一起删了 —— 现在全项目只有 `core::search` 里那一份（见该模块的模块文档）。
-    let opts = projectdocs_core::FileScanOptions {
-        max_bytes_per_file: MAX_BYTES_PER_FILE,
-        max_hits: MAX_MATCHES,
-        stream: true,
-        ..projectdocs_core::FileScanOptions::project()
-    };
-    let reader = crate::chain::Rooted::new(crate::chain::Root(&root), source);
-    // 每一批**有命中**的文件经过 `hits` 那条通道多少字节 —— 页脚的「已扫 N 个
-    // 文件」要它。用 `Cell` 而不是把 `list` 拆开：`publish` 要 `&mut self`，
-    // 而「这一批读了多少字节」是收件人自己知道的事。
-    let hit_files = std::cell::Cell::new((0u64, 0u64));
-    let scan = projectdocs_core::scan_files(
-        &reader,
-        &files,
-        &pattern,
-        &opts,
-        // 黑名单 / 二进制扩展名的**第二道**判据（遍历器已经剪过一遍，这里让本函数
-        // 对任何调用方都成立 —— 与 `chain::scan_text_cancellable` 同一个理由）。
-        &|rel| {
-            crate::chain::is_skipped(rel)
-                || crate::traverse::binary_ext(rel.rsplit('/').next().unwrap_or(rel))
-        },
-        cancel,
-        &mut |batch| {
-            // 一个文件一批（`stream = true`）。这一批就是 [`List::publish`] 要的
-            // 形状：文件名一次、命中按行号排好。
-            let hits: Vec<Hit> = batch
-                .lines
-                .iter()
-                .enumerate()
-                .map(|(i, line)| Hit {
-                    line: *line,
-                    offset: batch.offset_in_line(i).unwrap_or(0),
-                })
-                .collect();
-            let (f, b) = hit_files.get();
-            hit_files.set((f + 1, b + batch.bytes.len() as u64));
-            let first = list.publish(Batch {
-                files: vec![batch.rel.to_string()],
-                matches: vec![hits],
-                matches_scanned: 1,
-                bytes: batch.bytes.len() as u64,
-                truncated: batch.capped,
+    let mut stats = ScanStats::default();
+    let mut files_seen_budget = opts.max_entries;
+    // **切片 E1**：逐个根扫（根的顺序 = 结果的分组顺序）。单根时循环只跑一次，
+    // 与旧版逐字节相同；多根时 `.gitignore` / 黑名单 / 二进制 / 包含排除的口径
+    // 全部沿用同一份 `opts` 与同一个 `Pattern`（每个根各读自己的 `.gitignore`，
+    // 这正是「每根一套口径」的正确含义）。
+    for (root_index, root) in list.roots().to_vec().into_iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            stats.cancelled = true;
+            break;
+        }
+        if files_seen_budget == 0 {
+            list.truncated = true;
+            stats.truncated = true;
+            break;
+        }
+        let mut root_opts = opts;
+        root_opts.max_entries = files_seen_budget;
+        let mut files: Vec<String> = Vec::new();
+        let walk_stats =
+            crate::traverse::walk(&root, fs, &root_opts, cancel, progress, &mut |rel, is_dir| {
+                if !is_dir {
+                    files.push(rel.to_string());
+                }
             });
-            if first {
-                // **首结果**：立刻通知主线程。这一行是「首结果 1 s 内出现在界面上」
-                // 的执行点 —— 它发生在第一个命中的文件被扫完的那一刻，而不是全仓库
-                // 扫完之后。
-                on_publish();
-            }
-        },
-        &mut |_| {},
-    );
-    // **没有命中的文件**也要让进度往前走（否则页脚上的「已扫 N 个文件」会一直停在
-    // 最后一个有命中的文件上）。它们不走 `hits` 那条通道，所以差额在这里补 ——
-    // 这是本函数唯一一处「为了让进度准确而多发一批」，而它不产生任何命中。
-    let (hit_f, hit_b) = hit_files.get();
-    let miss_f = scan.files_read.saturating_sub(hit_f);
-    let miss_b = scan.bytes.saturating_sub(hit_b);
-    if miss_f > 0 || miss_b > 0 {
-        list.publish(Batch {
-            matches_scanned: miss_f,
-            bytes: miss_b,
-            ..Default::default()
-        });
+        files_seen_budget = files_seen_budget.saturating_sub(files.len());
+        stats.files_seen += files.len() as u64;
+        stats.cancelled |= walk_stats.cancelled;
+        stats.truncated |= walk_stats.truncated;
+        files.retain(|rel| filters.allows(Path::new(rel)));
+        // **批次 3.3 的收敛点**：从这里往下不再有本模块自己的扫描循环。
+        //
+        // 管线（`projectdocs_core::scan_files`）做完了以前这个 `for` 循环做的**每一件
+        // 事**：跳过谓词、`read_file`（唯一的 IO 出口，`chain::FILE_READS` 仍在它里面
+        // 加一）、二进制判据、字节上限、命中封顶、取消、以及「按文件一批」地回调。
+        // 本模块剩下的只有**翻译**：`FileHits` → [`Batch`] → [`List::publish_at`]。
+        let scan_opts = projectdocs_core::FileScanOptions {
+            max_bytes_per_file: MAX_BYTES_PER_FILE,
+            // 上界是**整个结果集**共用的：第二个根不能把命中数翻倍。
+            max_hits: MAX_MATCHES.saturating_sub(list.len()).max(1),
+            stream: true,
+            ..projectdocs_core::FileScanOptions::project()
+        };
+        let reader = crate::chain::Rooted::new(crate::chain::Root(&root), source);
+        // 每一批**有命中**的文件经过 `hits` 那条通道多少字节 —— 页脚的「已扫 N 个
+        // 文件」要它。用 `Cell` 而不是把 `list` 拆开：`publish` 要 `&mut self`，
+        // 而「这一批读了多少字节」是收件人自己知道的事。
+        let hit_files = std::cell::Cell::new((0u64, 0u64));
+        let scan = projectdocs_core::scan_files(
+            &reader,
+            &files,
+            &pattern,
+            &scan_opts,
+            // 黑名单 / 二进制扩展名的**第二道**判据（遍历器已经剪过一遍，这里让本函数
+            // 对任何调用方都成立 —— 与 `chain::scan_text_cancellable` 同一个理由）。
+            &|rel| {
+                crate::chain::is_skipped(rel)
+                    || crate::traverse::binary_ext(rel.rsplit('/').next().unwrap_or(rel))
+            },
+            cancel,
+            &mut |batch| {
+                // 一个文件一批（`stream = true`）。这一批就是 [`List::publish_at`] 要的
+                // 形状：文件名一次、命中按行号排好。
+                let hits: Vec<Hit> = batch
+                    .lines
+                    .iter()
+                    .enumerate()
+                    .map(|(i, line)| Hit {
+                        line: *line,
+                        offset: batch.offset_in_line(i).unwrap_or(0),
+                    })
+                    .collect();
+                let (f, b) = hit_files.get();
+                hit_files.set((f + 1, b + batch.bytes.len() as u64));
+                let first = list.publish_at(
+                    root_index,
+                    Batch {
+                        files: vec![batch.rel.to_string()],
+                        matches: vec![hits],
+                        matches_scanned: 1,
+                        bytes: batch.bytes.len() as u64,
+                        truncated: batch.capped,
+                    },
+                );
+                if first {
+                    // **首结果**：立刻通知主线程。这一行是「首结果 1 s 内出现在界面上」
+                    // 的执行点 —— 它发生在第一个命中的文件被扫完的那一刻，而不是全仓库
+                    // 扫完之后。
+                    on_publish();
+                }
+            },
+            &mut |_| {},
+        );
+        // **没有命中的文件**也要让进度往前走（否则页脚上的「已扫 N 个文件」会一直停在
+        // 最后一个有命中的文件上）。它们不走 `hits` 那条通道，所以差额在这里补 ——
+        // 这是本函数唯一一处「为了让进度准确而多发一批」，而它不产生任何命中。
+        let (hit_f, hit_b) = hit_files.get();
+        let miss_f = scan.files_read.saturating_sub(hit_f);
+        let miss_b = scan.bytes.saturating_sub(hit_b);
+        if miss_f > 0 || miss_b > 0 {
+            list.publish_at(
+                root_index,
+                Batch {
+                    matches_scanned: miss_f,
+                    bytes: miss_b,
+                    ..Default::default()
+                },
+            );
+        }
+        if scan.truncated {
+            list.truncated = true;
+        }
+        stats.files_read += scan.files_read;
+        stats.bytes += scan.bytes;
+        stats.truncated |= scan.truncated;
+        stats.cancelled |= scan.cancelled;
+        if scan.cancel_us.is_some() {
+            stats.cancel_us = scan.cancel_us;
+        }
+        if list.len() >= MAX_MATCHES {
+            list.truncated = true;
+            stats.truncated = true;
+            break;
+        }
     }
-    if scan.truncated {
-        list.truncated = true;
-    }
-    stats.files_read = scan.files_read;
-    stats.bytes = scan.bytes;
-    stats.truncated |= scan.truncated;
-    stats.cancelled |= scan.cancelled;
-    stats.cancel_us = scan.cancel_us;
     stats.hits = list.len() as u64;
     stats.first_hit = list.first_hit();
-    if list.len() >= MAX_MATCHES {
-        list.truncated = true;
-        stats.truncated = true;
-    }
     list.finish(stats.cancelled);
     stats.took = list.took().unwrap_or_default();
     on_publish();
@@ -1590,6 +1759,128 @@ mod tests {
 
     pub(super) fn root() -> std::path::PathBuf {
         std::path::PathBuf::from("root")
+    }
+
+    // ══════════════════════════════════════════════════════════════════
+    // **切片 E1**：多根结果（归属 / 绝对路径 / 行前缀 / 每个根都扫到）
+    // ══════════════════════════════════════════════════════════════════
+
+    /// 两处同名文件、两个根：结果集必须把它们当成两条独立的命中。
+    #[test]
+    fn hits_from_two_roots_keep_their_own_paths_and_row_prefixes() {
+        let mut list = List::start_roots(
+            vec![
+                std::path::PathBuf::from("a"),
+                std::path::PathBuf::from("b"),
+            ],
+            "TODO",
+            Instant::now(),
+        );
+        assert!(list.is_multi_root());
+        // 第二个根先发布：它必须落在 `root_of == 1` 上。
+        list.publish_at(1, Batch {
+            files: vec!["src/main.rs".into()],
+            matches: vec![vec![Hit { line: 7, offset: 0 }]],
+            matches_scanned: 1,
+            bytes: 10,
+            truncated: false,
+        });
+        list.publish_at(0, Batch {
+            files: vec!["src/main.rs".into()],
+            matches: vec![vec![Hit { line: 3, offset: 0 }]],
+            matches_scanned: 1,
+            bytes: 12,
+            truncated: false,
+        });
+        assert_eq!(list.len(), 2, "两个根的同名文件是两处命中");
+        assert_eq!(list.root_of(0), Some(1));
+        assert_eq!(list.root_of(1), Some(0));
+        assert_eq!(
+            list.path_of(0),
+            Some(std::path::PathBuf::from("b").join("src").join("main.rs")),
+            "命中 0 的绝对路径必须拼第二个根"
+        );
+        assert_eq!(
+            list.path_of(1),
+            Some(std::path::PathBuf::from("a").join("src").join("main.rs"))
+        );
+        let rows = list.rows(0, 10, 60, &mut |abs, _| {
+            // 预览回调拿到的也必须是**自己那个根**的绝对路径。
+            assert!(abs.starts_with("a") || abs.starts_with("b"));
+            String::from("preview")
+        });
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].text().starts_with("b/src/main.rs:7:"), "{}", rows[0].text());
+        assert!(rows[1].text().starts_with("a/src/main.rs:3:"), "{}", rows[1].text());
+    }
+
+    /// 项目搜索真的**扫每一个根**：两个根的文件都进结果，归属各自正确。
+    #[test]
+    fn a_scan_covers_every_root_and_attributes_each_hit() {
+        let fs = FakeFs::default()
+            .dir("a")
+            .file("a", "same.txt")
+            .file("a", "only-a.txt")
+            .dir("b")
+            .file("b", "same.txt")
+            .file("b", "only-b.txt");
+        let text = FakeText::default()
+            .with("a/same.txt", "one TODO\n")
+            .with("a/only-a.txt", "TODO a\n")
+            .with("b/same.txt", "two TODO\n")
+            .with("b/only-b.txt", "TODO b\n");
+        let roots = vec![
+            std::path::PathBuf::from("root").join("a"),
+            std::path::PathBuf::from("root").join("b"),
+        ];
+        let mut list = List::start_roots(roots, "TODO", Instant::now());
+        let never = AtomicBool::new(false);
+        let stats = run_with_options(
+            &mut list,
+            &fs,
+            &text,
+            &never,
+            &crate::traverse::Progress::new(),
+            &mut || {},
+            projectdocs_core::SearchOptions::default(),
+            &crate::path_filters::PathFilters::default(),
+        );
+        assert_eq!(stats.hits, 4, "两个根共四处命中");
+        assert_eq!(list.len(), 4);
+        assert_eq!(list.state(), State::Done);
+        let roots_of: Vec<usize> = (0..list.len())
+            .map(|i| list.root_of(i).unwrap_or(usize::MAX))
+            .collect();
+        assert!(
+            roots_of.contains(&0) && roots_of.contains(&1),
+            "{roots_of:?}"
+        );
+        // 点击导航：两个 `same.txt` 各自指向自己根下的绝对路径。
+        let paths: Vec<String> = (0..list.len())
+            .map(|i| list.path_of(i).unwrap().display().to_string())
+            .collect();
+        assert!(paths.iter().any(|p| p.ends_with("a\\same.txt") || p.ends_with("a/same.txt")));
+        assert!(paths.iter().any(|p| p.ends_with("b\\same.txt") || p.ends_with("b/same.txt")));
+        let rows = list.rows(0, 10, 80, &mut |_, _| String::from("TODO"));
+        assert!(rows.iter().any(|r| r.text().starts_with("a/same.txt:")));
+        assert!(rows.iter().any(|r| r.text().starts_with("b/same.txt:")));
+    }
+
+    /// 单根仍是旧口径：`root_of` 恒 0、行前缀不带根名。
+    #[test]
+    fn a_single_root_list_keeps_the_old_row_format() {
+        let mut list = List::start(root(), "TODO", Instant::now());
+        list.publish(Batch {
+            files: vec!["a.rs".into()],
+            matches: vec![vec![Hit { line: 1, offset: 0 }]],
+            matches_scanned: 1,
+            bytes: 1,
+            truncated: false,
+        });
+        assert!(!list.is_multi_root());
+        assert_eq!(list.root_of(0), Some(0));
+        let rows = list.rows(0, 10, 40, &mut |_, _| String::from("TODO"));
+        assert!(rows[0].text().starts_with("a.rs:1:"), "{}", rows[0].text());
     }
 
     // ── 截断与列宽 ────────────────────────────────────────────────────

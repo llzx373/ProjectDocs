@@ -57,6 +57,10 @@ pub enum Command {
     Open,
     /// **C04**：打开工作区目录。
     OpenWorkspace,
+    /// **切片 E1**：把另一个目录添加为工作区根（窗口保持多根）。
+    AddWorkspaceRoot,
+    /// **切片 E1**：项目搜索范围在「全部根 / 单个根」之间循环。
+    CycleProjectScope,
     /// **C16**：显式允许当前工作区进行正文编辑。
     AllowEdit,
     /// 保存。
@@ -378,7 +382,7 @@ pub fn meta(command: Command) -> &'static CommandMeta {
 /// `Home`=0x24，`End`=0x23，`↑`=0x26，`↓`=0x28，`F3`=0x72，`F4`=0x73，
 /// `F6`=0x75。`Alt+F4` 的真实路径是 `WM_SYSKEYDOWN` → `DefWindowProcW`，
 /// 这里保留它只是为了菜单显示（`key` 是 `None`，见 [`Command::Quit`] 的条目）。
-static TABLE: [CommandMeta; 75] = [
+static TABLE: [CommandMeta; 77] = [
     CommandMeta {
         command: Command::SaveEncodingUtf8,
         label: "保存格式：编码 UTF-8",
@@ -452,6 +456,20 @@ static TABLE: [CommandMeta; 75] = [
     CommandMeta {
         command: Command::OpenWorkspace,
         label: "打开工作区…",
+        accel: "",
+        key: None,
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::AddWorkspaceRoot,
+        label: "添加工作区根…",
+        accel: "",
+        key: None,
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::CycleProjectScope,
+        label: "项目搜索：切换范围（全部根 / 单个根）",
         accel: "",
         key: None,
         in_search_only: false,
@@ -991,12 +1009,17 @@ pub struct CommandContext {
     /// 无标题缓冲与跨文件替换的一次性预览不进会话（`session_of` 的判据），所以
     /// 「保存 / 导出命名会话」只看这个数，而不是 `tab_count`。
     pub session_tabs: usize,
+    /// **切片 E1**：项目搜索面板开着吗（范围切换命令的可用判据）。
+    pub results_open: bool,
 }
 
 /// 这条命令现在可用吗。
 pub fn enabled(command: Command, ctx: &CommandContext) -> bool {
     match command {
         Command::New | Command::Open | Command::OpenWorkspace => true,
+        // **切片 E1**：随时可以再加一个根；范围切换要有开着的项目搜索面板。
+        Command::AddWorkspaceRoot => true,
+        Command::CycleProjectScope => ctx.has_workspace && ctx.results_open,
         Command::AllowEdit => !ctx.edit_allowed,
         Command::SaveEncodingUtf8
         | Command::SaveEncodingUtf8Bom
@@ -1125,6 +1148,7 @@ pub fn disabled_reason(command: Command, ctx: &CommandContext) -> Option<&'stati
         | Command::ToggleCase
         | Command::ToggleWord => "搜索条没开或没有文档",
         Command::ProjectSearch | Command::QuickOpen => "没有可搜索的工作区",
+        Command::CycleProjectScope => "项目搜索没开（Ctrl+Shift+F 打开）",
         Command::ToggleOutline => "需要一份文本或代码文档",
         Command::TogglePreview => "只对 Markdown 文档可用",
         Command::CopyFileName => "没有当前文档",
@@ -1245,6 +1269,9 @@ impl Command {
             Command::New => vec![ScrollOp::NewFile],
             Command::Open => vec![ScrollOp::OpenFile],
             Command::OpenWorkspace => vec![ScrollOp::OpenWorkspace],
+            // **切片 E1**：多根入口与项目搜索范围切换。
+            Command::AddWorkspaceRoot => vec![ScrollOp::AddWorkspaceRoot],
+            Command::CycleProjectScope => vec![ScrollOp::ProjectCycleScope],
             Command::AllowEdit => vec![ScrollOp::AllowEdit],
             Command::Save => vec![ScrollOp::Save],
             Command::SaveAs => vec![ScrollOp::SaveAs],
@@ -1474,7 +1501,7 @@ mod tests {
     #[test]
     fn every_command_has_exactly_one_row_and_at_least_one_op() {
         // 加一个命令而忘了给表 / `ops()` 时，这里会红。
-        assert_eq!(TABLE.len(), 75);
+        assert_eq!(TABLE.len(), 77);
         let mut seen = Vec::new();
         for m in table() {
             assert!(
@@ -1511,6 +1538,8 @@ mod tests {
                     Command::CopyFileName
                     | Command::CopyFullPath
                     | Command::OpenWorkspace
+                    | Command::AddWorkspaceRoot
+                    | Command::CycleProjectScope
                     | Command::AllowEdit
                     | Command::OpenContainingFolder
                     | Command::LineSort
@@ -1597,6 +1626,8 @@ mod tests {
             Command::New,
             Command::Open,
             Command::OpenWorkspace,
+            Command::AddWorkspaceRoot,
+            Command::CycleProjectScope,
             Command::AllowEdit,
             Command::Save, Command::SaveAs, Command::Reload, Command::CloseTab,
             Command::Quit, Command::Undo, Command::Redo, Command::Cut, Command::Copy,

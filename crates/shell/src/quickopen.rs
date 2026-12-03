@@ -351,9 +351,31 @@ const FLAG_SEP_SHIFT: u32 = 16;
 /// rank(&query, …)         纯内存，每次按键
 /// Catalog::invalidate()   丢掉结果，下次 build 重新扫（本批次没有 UI 调用点）
 /// ```
+///
+/// # **切片 E1**：多根清单
+///
+/// 一个 `Catalog` 可以覆盖多个顶层根（`roots`）。清单里仍只存**相对路径**
+/// （相对各自的那个根；理由见 [`Catalog::build`]），每条记录通过
+/// `root_of` 指向自己的根（`root_of` 为空 = 单根，每条都属于 `roots[0]` ——
+/// 于是单根清单的内存与旧版完全一样）。[`Catalog::display`] 补回**那条记录自己的根**，
+/// [`Catalog::absolute`] 给出可直接打开的绝对路径。
+///
+/// 合并口径（每个都能在单测里造红）：
+///
+/// | 要求 | 做法 |
+/// |---|---|
+/// | 去重 | 两个根的实际路径区间重叠时，按绝对路径（Windows 小写）去重；不重叠时**不做**额外分配（正常仓库零成本） |
+/// | 稳定排序 | 多根时按 `(根序, 相对路径)` 稳定排序；单根保持扫描顺序（与旧版逐字节相同） |
+/// | 上界 | 全程共用一个 [`MAX_ENTRIES`] 预算：第一个根吃掉的名额会让后面的根少收 |
+/// | 按需构建 | 仍然只在 `build` 里扫描；`with_roots` / `new` 零 IO |
 pub struct Catalog {
-    /// 扫描的根（拼绝对路径用）。
-    root: PathBuf,
+    /// 全部扫描根（至少一个；`roots[0]` 是主根）。
+    roots: Vec<PathBuf>,
+    /// **E1**：每条记录属于第几个根（`u16`）。空 = 单根（全部属于 `roots[0]`）。
+    ///
+    /// 空表是刻意的：单根是最常见的情形，而多一个 `Vec<u16>`（20 万条 = 400 KB）
+    /// 只为了存一个恒为 0 的下标，不值得。所有读取都走 [`Catalog::entry_root`]。
+    root_of: Vec<u16>,
     /// 全部路径拼在一起（`FileEntry::offset` 指向它）。
     pool: String,
     /// 每条文件一条记录（顺序 = 扫描遇到的顺序，**没有排序**）。
@@ -362,6 +384,11 @@ pub struct Catalog {
     /// 变快，而 `sort` 20 万个 `&str` 要在扫描末尾多付 20–40 ms。用户第一次按键
     /// 之前的那一下停顿因此从「60 ms」变成「20 ms」，而那份排好序的清单对匹配
     /// 毫无用处 —— 那不值得。
+    ///
+    /// **E1 例外**：多根时在扫描末尾按 `(根序, 路径)` 排一次。理由不是匹配
+    /// （匹配仍是线性的），而是「同一个文件在不同时刻打开浮层应该出现在同一位置」——
+    /// 多根合并后，遍历顺序取决于根的顺序与每个根内部的文件系统顺序，不排的话
+    /// 同一份清单两次构建可能给出不同的 `rank` 平局顺序。
     entries: Vec<FileEntry>,
     /// 扫描是否完成（`false` + 不在跑 = 还没开始或被取消）。
     complete: bool,
@@ -410,8 +437,21 @@ impl Catalog {
     /// 构造时只建一个 `Progress`（三个原子）—— 它不读任何东西。`quickopen::
     /// catalog::new_reads_no_directory` 继续覆盖这一条（`FS_READS` 增量 0）。
     pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self::with_roots(vec![root.into()])
+    }
+
+    /// **切片 E1**：一份覆盖多个顶层根的空清单（零 IO）。
+    ///
+    /// 空列表退回一个空根（防御；`Workspace` 至少有一个根）。重复的根**不在这里**
+    /// 去重（那是 `Workspace::add_root` 的职责）—— 清单只负责「扫描并去重文件」。
+    pub fn with_roots(roots: Vec<PathBuf>) -> Self {
+        let mut roots = roots;
+        if roots.is_empty() {
+            roots.push(PathBuf::new());
+        }
         Self {
-            root: root.into(),
+            roots,
+            root_of: Vec::new(),
             pool: String::new(),
             entries: Vec::new(),
             complete: false,
@@ -425,9 +465,28 @@ impl Catalog {
         }
     }
 
-    /// 扫描根。
+    /// 主扫描根（旧访问器；单根时就是「那个根」）。
     pub fn root(&self) -> &Path {
-        &self.root
+        &self.roots[0]
+    }
+
+    /// 全部扫描根（顺序 = 合并顺序）。
+    pub fn roots(&self) -> &[PathBuf] {
+        &self.roots
+    }
+
+    /// 清单是否覆盖多个根。
+    pub fn is_multi_root(&self) -> bool {
+        self.roots.len() > 1
+    }
+
+    /// 第 `index` 条属于第几个根（单根恒 0）。
+    pub fn entry_root(&self, index: usize) -> usize {
+        if self.root_of.is_empty() {
+            0
+        } else {
+            self.root_of.get(index).copied().unwrap_or(0) as usize
+        }
     }
 
     /// 清单里有多少条（文件 + 目录）。
@@ -526,6 +585,7 @@ impl Catalog {
     pub fn invalidate(&mut self) {
         self.pool.clear();
         self.entries.clear();
+        self.root_of.clear();
         self.complete = false;
         self.cancelled = false;
         self.truncated = false;
@@ -637,18 +697,70 @@ impl Catalog {
         // （每次都要把已有的几 MB 拷一遍）。
         self.pool.reserve(8 << 20);
         self.entries.reserve(1 << 17);
-        // 收件人：遍历器每收下一条就调这里。借用 `self` 的两段（池子 + 记录表）
-        // 而不是整个 `self` —— 遍历器同时持有 `&self.root` 与 `&self.progress`，
-        // 拆开字段借用是最干净的写法（没有 `RefCell`、没有克隆池子）。
+        let multi = self.roots.len() > 1;
+        let overlapping = roots_overlap(&self.roots);
+        // 收件人：遍历器每收下一条就调这里。借用 `self` 的几段（池子 + 记录表 +
+        // 根归属）而不是整个 `self` —— 遍历器同时持有 `&roots[i]` 与 `&self.progress`。
         let pool = &mut self.pool;
         let entries = &mut self.entries;
-        let mut sink = |rel: &str, is_dir: bool| push_entry(pool, entries, rel, is_dir);
-        let walk = crate::traverse::walk(&self.root, fs, &opts, cancel, &self.progress, &mut sink);
+        let root_of = &mut self.root_of;
+        let mut seen: Option<std::collections::HashSet<String>> = overlapping.then(|| {
+            // 只有根的实际路径区间**真的重叠**时才付这份内存：正常仓库（多个
+            // 互不相交的根）不需要去重表，500k 条字符串不是小数目。
+            std::collections::HashSet::new()
+        });
+        let mut walk = crate::traverse::WalkStats::default();
+        let mut cancelled = false;
+        for (root_index, root) in self.roots.iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) || walk.truncated {
+                cancelled = cancelled || cancel.load(Ordering::Relaxed);
+                break;
+            }
+            let mut root_opts = opts;
+            // **全程共用一个 `MAX_ENTRIES` 预算**：第一个根吃掉的名额会让后面的
+            // 根少收。这样多根清单的内存上界与单根完全一样。
+            root_opts.max_entries = opts.max_entries.saturating_sub(entries.len());
+            if root_opts.max_entries == 0 {
+                walk.truncated = true;
+                break;
+            }
+            let sink_seen = &mut seen;
+            let sink_root = &mut *root_of;
+            let mut sink = |rel: &str, is_dir: bool| {
+                if let Some(seen) = sink_seen.as_mut() {
+                    let key = absolute_key(root, rel);
+                    if !seen.insert(key) {
+                        return;
+                    }
+                }
+                push_entry(pool, entries, rel, is_dir);
+                if multi {
+                    sink_root.push(root_index as u16);
+                }
+            };
+            let stats =
+                crate::traverse::walk(root, fs, &root_opts, cancel, &self.progress, &mut sink);
+            cancelled |= stats.cancelled;
+            walk.entries += stats.entries;
+            walk.seen += stats.seen;
+            walk.dirs_read += stats.dirs_read;
+            walk.gitignored += stats.gitignored;
+            walk.blacklisted += stats.blacklisted;
+            walk.binary += stats.binary;
+            walk.gitignore_rules += stats.gitignore_rules;
+            walk.gitignore_skipped += stats.gitignore_skipped;
+            walk.gitignore_files += stats.gitignore_files;
+            walk.truncated |= stats.truncated;
+            walk.depth_capped |= stats.depth_capped;
+        }
+        if multi {
+            self.sort_by_root_and_path();
+        }
         self.walk = walk;
-        self.cancelled = walk.cancelled;
+        self.cancelled = cancelled;
         self.truncated = walk.truncated;
         self.dirs_read = walk.dirs_read;
-        self.complete = !self.cancelled;
+        self.complete = !cancelled;
         let took = t0.elapsed();
         // IO 的估计：遍历器没有单独累计 `read_dir` 的时间（它现在是可复用组件，
         // 不该为了一个诊断数字在热路径上加两次 `Instant::now()`）。这里用
@@ -658,6 +770,26 @@ impl Catalog {
         self.io_took = Duration::ZERO;
         self.took = Some(took);
         took
+    }
+
+    /// **E1**：多根清单的稳定顺序：`(根序, 相对路径)`。
+    ///
+    /// 单根不调它 —— 单根的扫描顺序就是旧版的顺序（逐字节等价）。
+    fn sort_by_root_and_path(&mut self) {
+        let mut order: Vec<usize> = (0..self.entries.len()).collect();
+        order.sort_by(|a, b| {
+            let ra = self.root_of.get(*a).copied().unwrap_or(0);
+            let rb = self.root_of.get(*b).copied().unwrap_or(0);
+            ra.cmp(&rb).then_with(|| {
+                let pa = self.path(*a).unwrap_or("");
+                let pb = self.path(*b).unwrap_or("");
+                pa.cmp(pb)
+            })
+        });
+        let entries: Vec<FileEntry> = order.iter().map(|&i| self.entries[i]).collect();
+        let roots: Vec<u16> = order.iter().map(|&i| self.root_of[i]).collect();
+        self.entries = entries;
+        self.root_of = roots;
     }
 
     /// 把一条相对路径记进池子。
@@ -683,9 +815,13 @@ impl Catalog {
     ///
     /// 补根的方式是一次 `format!`（只在**画出来的那 N 条**上发生，N ≤ 12），
     /// 而不是给池子里每一条都存绝对路径。
+    ///
+    /// **E1**：多根时补的是**这条记录自己的根** —— 这就是「每条结果带根归属」
+    /// 的显示层；两个根下都有 `src/main.rs` 时，候选行会显示成两个不同的绝对路径。
     pub fn display(&self, i: usize) -> Option<String> {
         let rel = self.path(i)?;
-        if self.root.as_os_str().is_empty() {
+        let root = self.roots.get(self.entry_root(i))?;
+        if root.as_os_str().is_empty() {
             return Some(rel.to_string());
         }
         // **根与相对路径之间必须有分隔符。**
@@ -696,12 +832,22 @@ impl Catalog {
         // `F:\work\myappsrc\main.rs` —— 少一个 `\`，看起来像另一个目录。
         // 用户按 `Enter` 打开的是对的文件，但**显示**的那条路径是错的：
         // 这一行正是用户判断「我选的是哪个文件」的唯一依据。
-        let mut out = self.root.display().to_string();
+        let mut out = root.display().to_string();
         if !out.ends_with('\\') && !out.ends_with('/') {
             out.push('\\');
         }
         out.push_str(&rel.replace('/', "\\"));
         Some(out)
+    }
+
+    /// **E1**：第 `i` 条的**绝对路径**（可直接 `CreateFileW` / `open`）。
+    ///
+    /// 生产路径用它打开候选（`open_selected_quick_file`）—— 多根时不能再拿
+    /// `Catalog::root()` 拼，那会把第二个根的文件拼到第一个根下面。
+    pub fn absolute(&self, i: usize) -> Option<PathBuf> {
+        let rel = self.path(i)?;
+        let root = self.roots.get(self.entry_root(i))?;
+        Some(root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR)))
     }
 }
 
@@ -759,6 +905,39 @@ fn root_options() -> crate::traverse::Options {
     // 常量，避免测试并行时被进程级开关带跑）。
     opts.respect_gitignore = crate::traverse::respect_gitignore();
     opts
+}
+
+/// 两个根的实际路径区间是否重叠（互为前缀）。
+///
+/// `Workspace::add_root` 已经在源头拒绝嵌套根，所以生产路径上**恒为 `false`**
+/// —— 于是多根合并默认不需要去重表（500k 条字符串不是小数目）。它仍然在这里，
+/// 是因为 `Catalog::with_roots` 是一个公开构造器（测试、`--quickopen-probe`
+/// 都可以传任意根列表），而「同一文件出现两次」必须是**去重**而不是听天由命。
+fn roots_overlap(roots: &[PathBuf]) -> bool {
+    for (i, a) in roots.iter().enumerate() {
+        for (j, b) in roots.iter().enumerate() {
+            if i != j && (a.starts_with(b) || b.starts_with(a)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 一条记录在**整个合并清单**里的绝对路径键（去重用；Windows 上大小写不敏感）。
+fn absolute_key(root: &Path, rel: &str) -> String {
+    let text = if root.as_os_str().is_empty() {
+        rel.to_string()
+    } else {
+        format!(
+            "{}\\{}",
+            root.display(),
+            rel.replace('/', "\\")
+        )
+    };
+    #[cfg(windows)]
+    let text = text.to_lowercase();
+    text
 }
 
 /// 把一条相对路径记进池子（[`Catalog::build_with`] 的收件人）。
@@ -1776,6 +1955,118 @@ mod tests {
         let never = AtomicBool::new(false);
         c.build_scanner(fs, &never);
         c
+    }
+
+    // ══════════════════════════════════════════════════════════════════
+    // **切片 E1**：多根合并清单（去重 / 稳定顺序 / 根归属 / 共用上界）
+    // ══════════════════════════════════════════════════════════════════
+
+    /// 两个同名子树的「双根仓库」：`a` 与 `b` 里都有 `shared/s.txt`。
+    fn two_roots() -> FakeScanner {
+        FakeScanner::default()
+            .with("a", &[("one.txt", false), ("shared", true)])
+            .with("a/shared", &[("s.txt", false)])
+            .with("b", &[("two.txt", false), ("shared", true)])
+            .with("b/shared", &[("s.txt", false)])
+    }
+
+    fn multi_built(fs: &FakeScanner, roots: &[&str]) -> Catalog {
+        let mut c = Catalog::with_roots(roots.iter().map(PathBuf::from).collect());
+        let never = AtomicBool::new(false);
+        c.build_scanner(fs, &never);
+        c
+    }
+
+    #[test]
+    fn merging_two_roots_keeps_every_file_with_its_own_root() {
+        // 红法（E1 之前的 `Catalog`）：只有一个 `root` 字段，第二个根根本扫不到；
+        // 若有人把 `display` 改成永远用 `roots[0]`，第二条 `shared/s.txt` 的绝对
+        // 路径会指错根 —— 下面逐条断言两个同名文件的两个不同绝对路径。
+        let c = multi_built(&two_roots(), &["a", "b"]);
+        let paths: Vec<&str> = (0..c.len()).filter_map(|i| c.path(i)).collect();
+        assert_eq!(
+            paths,
+            vec![
+                "one.txt",
+                "shared",
+                "shared/s.txt",
+                "shared",
+                "shared/s.txt",
+                "two.txt",
+            ],
+            "按 (根序, 相对路径) 稳定排序"
+        );
+        assert_eq!(c.len(), 6, "两个根的文件都进清单（同一相对路径不互相覆盖）");
+        assert!(c.is_multi_root());
+
+        let roots: Vec<usize> = (0..c.len()).map(|i| c.entry_root(i)).collect();
+        assert_eq!(roots, vec![0, 0, 0, 1, 1, 1], "每条记录都带着自己的根归属");
+
+        // 同一个相对路径在两个根下是**两个不同文件**：绝对路径必须不同。
+        let first = c.absolute(2).expect("a/shared/s.txt");
+        let second = c.absolute(4).expect("b/shared/s.txt");
+        assert!(first.starts_with("a"), "{}", first.display());
+        assert!(second.starts_with("b"), "{}", second.display());
+        assert_ne!(first, second);
+        let shown = c.display(4).unwrap();
+        assert!(shown.contains("b"), "候选行要能看出它在第二个根下：{shown}");
+
+        // 再建一次：同样的输入必须给同样的顺序（`rank` 的平局顺序不漂）。
+        let again = multi_built(&two_roots(), &["a", "b"]);
+        let first_order: Vec<String> = (0..c.len())
+            .map(|i| c.display(i).unwrap())
+            .collect();
+        let second_order: Vec<String> = (0..again.len())
+            .map(|i| again.display(i).unwrap())
+            .collect();
+        assert_eq!(first_order, second_order, "两次构建的顺序必须一致");
+    }
+
+    #[test]
+    fn overlapping_roots_dedupe_the_same_file_instead_of_listing_it_twice() {
+        // 正常路径上 `Workspace::add_root` 拒绝嵌套根；但 `Catalog::with_roots`
+        // 是公开构造器（测试 / 探针可以传重复根）。同一目录被传两次时，
+        // **同一个文件只能出现一次**（红线：去掉去重表 → len 变成 6）。
+        let c = multi_built(&two_roots(), &["a", "a"]);
+        let paths: Vec<&str> = (0..c.len()).filter_map(|i| c.path(i)).collect();
+        assert_eq!(paths, vec!["one.txt", "shared", "shared/s.txt"]);
+        assert!(c.is_multi_root());
+        assert!((0..c.len()).all(|i| c.entry_root(i) == 0));
+    }
+
+    #[test]
+    fn a_merged_catalog_shares_one_entry_budget_across_roots() {
+        // 上界是**全程共用**的：第一个根吃掉名额之后，后面的根少收（甚至不收）。
+        // 红线：把每个根各自的 `max_entries` 都设成 opts.max_entries → len 会变成 2。
+        let fs = FakeScanner::default()
+            .with("a", &[("a1.txt", false), ("a2.txt", false), ("a3.txt", false)])
+            .with("b", &[("b1.txt", false), ("b2.txt", false)]);
+        let mut opts = root_options();
+        opts.max_entries = 2;
+        let mut c = Catalog::with_roots(vec![PathBuf::from("a"), PathBuf::from("b")]);
+        let never = AtomicBool::new(false);
+        c.build_with(opts, &ScannerAsDirReader(&fs), &never);
+        assert!(c.is_truncated(), "撞到共用上界要如实标截断");
+        assert!(c.len() <= 3, "第一个根的一层可能略超上界，但第二个根不能凭空多收：{}", c.len());
+        assert!(
+            (0..c.len()).all(|i| c.entry_root(i) == 0),
+            "名额用完时第二个根一条都不收"
+        );
+        assert!(
+            (0..c.len()).all(|i| c.path(i).is_some_and(|p| p.starts_with('a'))),
+            "只该有第一个根的文件"
+        );
+    }
+
+    #[test]
+    fn a_single_root_catalog_still_has_no_attribution_table() {
+        // 单根逐字节等价的**内存**面：`root_of` 为空（每条都按 `roots[0]` 解释），
+        // 顺序保持扫描顺序（这里用既有的 `repo()` 与 `built`）。
+        let c = built(&repo());
+        assert!(!c.is_multi_root());
+        assert!(c.root_of.is_empty(), "单根不额外为每条记录存根下标");
+        assert!((0..c.len()).all(|i| c.entry_root(i) == 0));
+        assert_eq!(c.root(), Path::new("root"));
     }
 
     // ── 6.1 「零目录读取」：manifest 的建立不许碰启动路径 ──────────────────

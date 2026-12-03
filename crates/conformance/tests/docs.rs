@@ -768,3 +768,163 @@ fn named_sessions_are_documented_with_save_load_import_export_and_limits() {
         "CHANGELOG 必须记录 E2 命名会话"
     );
 }
+
+/// **ROADMAP 切片 E1（§4.5）**：多根工作区必须同时有模型、树 / 清单 / 搜索 / 会话
+/// 的根集合、应用层入口与文档证据。
+///
+/// # 这条测试怎么红（它先于实现写出来）
+///
+/// 在 HEAD（`bcb84e4`）上运行时 `workspace.rs` 里没有 `pub struct Root` /
+/// `add_root`，ROADMAP 写的是「E1 未实现」，README 没有「多根文件树」行 ——
+/// 三处任一都会让这条测试红（前两处是 `assert!`，文档处是找不到行）。
+/// 实现之后它核对：
+///
+/// | 事实 | 代码 / 文档 |
+/// |---|---|
+/// | 多根模型与硬上界 | `Workspace::add_root` / `from_saved_roots` / `same_roots` / `contains`、`MAX_ROOTS` |
+/// | 树持有多个根且可零读恢复 | `Tree::with_roots` / `add_root_unopened` / `reload_root` / `toggle_root_at` |
+/// | 快速打开合并清单 | `Catalog::with_roots` / `is_multi_root` / `entry_root` / `roots_overlap` |
+/// | 结果按根归属 | `List::start_roots` / `root_of_file` / `display_file` / `publish_at` |
+/// | 会话保存根列表 | `Session.roots` / `root_list` / `session::MAX_ROOTS` |
+/// | 应用层入口 | `Command::AddWorkspaceRoot` / `CycleProjectScope`、`add_workspace_root` / `apply_session_roots` / `cycle_results_scope` |
+/// | 验收测试名 | 模型 / 树 / 快速打开 / 结果 / 会话 / 应用各一组 |
+#[test]
+fn multi_root_workspaces_are_documented_with_roots_merge_and_scope() {
+    let workspace = read("crates/shell/src/workspace.rs");
+    for needle in [
+        "pub const MAX_ROOTS",
+        "pub struct Root",
+        "pub fn add_root",
+        "pub fn from_saved_roots",
+        "pub fn same_roots",
+        "pub fn contains",
+        "pub fn root_for",
+    ] {
+        assert!(workspace.contains(needle), "workspace.rs 缺少 `{needle}`");
+    }
+    assert!(
+        workspace.contains("fn same_roots") || workspace.contains("pub fn same_roots"),
+        "workspace 必须能比较两份根列表"
+    );
+
+    let filetree = read("crates/shell/src/filetree.rs");
+    for needle in [
+        "pub fn with_roots",
+        "pub fn add_root_unopened",
+        "pub fn reload_root",
+        "pub fn toggle_root_at",
+        "pub fn root_count",
+        "pub fn root_path",
+    ] {
+        assert!(filetree.contains(needle), "filetree.rs 缺少 `{needle}`");
+    }
+
+    let quickopen = read("crates/shell/src/quickopen.rs");
+    for needle in [
+        "pub fn with_roots",
+        "pub fn is_multi_root",
+        "pub fn entry_root",
+        "fn roots_overlap",
+        "fn absolute_key",
+    ] {
+        assert!(quickopen.contains(needle), "quickopen.rs 缺少 `{needle}`");
+    }
+
+    let results = read("crates/shell/src/results.rs");
+    for needle in [
+        "pub fn start_roots",
+        "pub fn is_multi_root",
+        "pub fn root_of_file",
+        "fn display_file",
+        "pub fn publish_at",
+        "fn root_labels",
+    ] {
+        assert!(results.contains(needle), "results.rs 缺少 `{needle}`");
+    }
+
+    let session = read("crates/shell/src/session.rs");
+    for needle in ["pub roots:", "pub fn root_list", "pub const MAX_ROOTS"] {
+        assert!(session.contains(needle), "session.rs 缺少 `{needle}`");
+    }
+
+    let commands = read("crates/shell/src/commands.rs");
+    for needle in ["AddWorkspaceRoot", "CycleProjectScope"] {
+        assert!(commands.contains(needle), "命令表缺少 `{needle}`");
+    }
+
+    let app = read("crates/shell/src/app.rs");
+    for needle in [
+        "fn add_workspace_root",
+        "fn apply_session_roots",
+        "fn cycle_results_scope",
+        "fn search_roots_for",
+        "ScrollOp::ProjectCycleScope",
+        "tree_watch: Vec<crate::tree_watch::TreeWatch>",
+    ] {
+        assert!(app.contains(needle), "app.rs 缺少 `{needle}`");
+    }
+    for test in [
+        "adding_a_second_root_keeps_the_primary_and_merges_the_navigation_indexes",
+        "project_search_scope_can_be_one_root_or_all_roots",
+        "a_multi_root_workspace_saves_and_restores_its_root_list",
+    ] {
+        assert!(app.contains(test), "缺少多根应用层测试：{test}");
+    }
+    for test in [
+        "two_roots_are_independent_rows_and_expansions",
+        "reloading_one_root_leaves_the_other_root_and_its_error_state_alone",
+    ] {
+        assert!(filetree.contains(test), "缺少多根树测试：{test}");
+    }
+    for test in [
+        "merging_two_roots_keeps_every_file_with_its_own_root",
+        "a_merged_catalog_shares_one_entry_budget_across_roots",
+    ] {
+        assert!(quickopen.contains(test), "缺少多根快速打开测试：{test}");
+    }
+    for test in [
+        "hits_from_two_roots_keep_their_own_paths_and_row_prefixes",
+        "a_scan_covers_every_root_and_attributes_each_hit",
+    ] {
+        assert!(results.contains(test), "缺少多根搜索结果测试：{test}");
+    }
+    let session_tests = read("crates/shell/src/session/tests.rs");
+    for test in [
+        "a_multi_root_session_round_trips_the_root_list",
+        "an_old_single_root_session_has_no_root_lines_and_reads_as_one_root",
+    ] {
+        assert!(
+            session_tests.contains(test),
+            "缺少多根会话测试：{test}"
+        );
+    }
+
+    // 文档：README 能力表 + USER-MANUAL 导航章节 + ROADMAP E1 状态 + CHANGELOG。
+    let readme = read("README.md");
+    let row = readme
+        .lines()
+        .find(|line| line.starts_with('|') && line.contains("多根文件树"))
+        .expect("README 能力表必须有一行多根文件树（E1）");
+    for needle in ["已实现", "E1", "独立", "范围"] {
+        assert!(row.contains(needle), "README 多根行缺少 `{needle}`：{row}");
+    }
+    let manual = read("docs/USER-MANUAL.md");
+    assert!(
+        manual.contains("多根") && manual.contains("Ctrl+Shift+E"),
+        "USER-MANUAL 必须写清多根与项目搜索范围切换"
+    );
+    assert!(
+        manual.contains("一次只作用于一个根"),
+        "USER-MANUAL 必须写清跨文件替换的单根边界"
+    );
+    let roadmap = read("ROADMAP.md");
+    assert!(
+        roadmap.contains("E1 多根文件树与 E2 命名会话已交付"),
+        "ROADMAP §4.5 必须记录 E1 的状态"
+    );
+    let changelog = read("CHANGELOG.md");
+    assert!(
+        changelog.contains("多根文件树") && changelog.contains("切片 E1"),
+        "CHANGELOG 必须记录 E1 多根文件树"
+    );
+}
