@@ -133,6 +133,9 @@ pub enum Source {
     Builtin,
     /// 计划里有这一项，代码里没有接线（显示默认值并如实标注）。
     NotImplemented,
+    /// **切片 H3**：设置文件里写了这一项，但值越界 / 不是数字 —— 运行期按默认值，
+    /// 页面把来源标成这一档，用户能看到「我写的那行被忽略了」。
+    Invalid,
 }
 
 impl Source {
@@ -145,6 +148,7 @@ impl Source {
             Source::Runtime => "当前会话",
             Source::Builtin => "内置常量",
             Source::NotImplemented => "未接线",
+            Source::Invalid => "非法值（按默认）",
         }
     }
 
@@ -195,7 +199,17 @@ impl Item {
     pub fn editable(&self) -> bool {
         self.raw.is_some()
             && crate::settings_schema::spec(self.key).is_some()
-            && matches!(self.source, Source::Default | Source::File | Source::Runtime)
+            && matches!(
+                self.source,
+                Source::Default | Source::File | Source::Runtime | Source::Invalid
+            )
+    }
+
+    /// **切片 H3**：设置文件里的值非法时那句可见原因（不影响编辑）。
+    pub fn invalid_reason(&self) -> Option<&'static str> {
+        (self.source == Source::Invalid).then_some(
+            "设置文件里的值越界或不是数字：运行期按默认值处理（←→ 可写回合法值）",
+        )
     }
 
     /// 不可改的原因（可改时 `None`）。页面把这句话放进说明行 —— 一个「看着能点
@@ -208,6 +222,7 @@ impl Item {
             Source::Env => "环境变量优先，改设置文件不会生效",
             Source::Builtin => "内置常量，当前不可改",
             Source::NotImplemented => "未接线（计划里有，代码里还没有读写路径）",
+            Source::Invalid => "设置文件里的值越界或不是数字，运行期按默认值处理（改一下即可写回合法值）",
             _ => "这一项暂时不可改",
         })
     }
@@ -342,6 +357,11 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
     let (preview_width, preview_width_source) = pref_int(file, "preview.width", crate::preview::PANEL_WIDTH);
     let (preview_sync_scroll, preview_sync_scroll_source) =
         pref_bool(file, "preview.sync_scroll", true);
+    // **切片 H3**：minimap 的两项。原来它在「高级」里是 `planned`（未实现）；
+    // 接线之后搬到这里（与预览同一条「右栏/阅读面板」分类），页面可改并立即生效。
+    let (minimap, minimap_source) = pref_bool(file, "minimap", true);
+    let (minimap_width, minimap_width_source) =
+        pref_int(file, "minimap.width", crate::minimap::WIDTH);
     let (search_max_hits, search_max_hits_source) = pref_int(file, "search.max_hits", 1_000_000);
     let (context_lines, context_lines_source) = pref_int(file, "search.context_lines", 0);
     let (project_max_files, project_max_files_source) = pref_int(
@@ -592,7 +612,7 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
         Category::Editor,
         "未实现",
         "false",
-        "Enter 自动缩进；当前 Enter 只插入换行",
+        "Enter 自动缩进已实现（ROADMAP 切片 D3，默认开启）；这个开关尚未接线",
     );
     b.add_raw(
         "match_brackets",
@@ -969,6 +989,27 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
         "正文滚动带动预览（单向同步）；关掉之后预览停在你滚到的地方；立即生效",
         false,
     );
+    // **ROADMAP 切片 H3**：编辑器右栏的 minimap（原来在「高级」里标「未实现」）。
+    b.add_raw(
+        "minimap",
+        Category::Panels,
+        if minimap { "开" } else { "关" },
+        if minimap { "true" } else { "false" },
+        minimap_source,
+        "true",
+        "编辑器右栏的缩略图（滚动条左侧）；关掉后右栏宽度为 0、正文列数恢复；立即生效",
+        false,
+    );
+    b.add_raw(
+        "minimap.width",
+        Category::Panels,
+        format!("{minimap_width} px"),
+        minimap_width.to_string(),
+        minimap_width_source,
+        "90",
+        "minimap 宽度（60–160）；正文区窄于它的 3 倍时不画并在状态栏说明；立即生效",
+        false,
+    );
 
     // ── 8. 键位 ──────────────────────────────────────────────────────────
     let (keymap_preset, keymap_preset_source) =
@@ -1016,13 +1057,6 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
         "关（--startuptime）",
         "false",
         "启动各阶段耗时；命令行开关打开，不进常驻设置",
-    );
-    b.planned(
-        "minimap",
-        Category::Advanced,
-        "未实现",
-        "false",
-        "代码缩略图；预留项",
     );
 
     b.items
@@ -1658,6 +1692,7 @@ fn pref_int(
     match file {
         Some(settings) => match crate::settings_schema::read(settings, spec) {
             Ok(crate::settings_schema::Value::Int(n)) => (n as i32, Source::File),
+            Err(_) => (default, Source::Invalid),
             _ => (default, Source::Default),
         },
         None => (default, Source::Default),
@@ -1676,6 +1711,7 @@ fn pref_bool(
     match file {
         Some(settings) => match crate::settings_schema::read(settings, spec) {
             Ok(crate::settings_schema::Value::Bool(on)) => (on, Source::File),
+            Err(_) => (default, Source::Invalid),
             _ => (default, Source::Default),
         },
         None => (default, Source::Default),

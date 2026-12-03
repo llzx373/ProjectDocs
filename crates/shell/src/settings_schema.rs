@@ -200,6 +200,25 @@ pub static SPECS: &[Spec] = &[
         default: "14",
         apply: Apply::Live,
     },
+    // **ROADMAP 切片 H3**：右栏 minimap 的开关与宽度。
+    //
+    // 两项都是 `Live`：绘制与命中都读进程级开关（`minimap::enabled` / `width_setting`），
+    // 改完下一个事件就重排 + 重绘；宽度只影响方块的水平比例，**不触发密度层重建**。
+    Spec {
+        key: "minimap",
+        kind: Kind::Bool,
+        default: "true",
+        apply: Apply::Live,
+    },
+    Spec {
+        key: "minimap.width",
+        kind: Kind::Int {
+            min: 60,
+            max: 160,
+        },
+        default: "90",
+        apply: Apply::Live,
+    },
     // **P2 第五轮**：正文字体度量为**重启项** —— 字体对象、行高、列宽、光标换算与
     // 各侧栏容量都按它建；运行期换字号要重算的缓存比状态栏还多，先做成诚实的
     // 重启项（页面显示「需重启」），首帧即按用户设置建字体。

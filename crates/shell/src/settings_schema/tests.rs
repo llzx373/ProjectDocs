@@ -251,6 +251,8 @@ fn apply_labels_are_stable() {
             "sidebar.width" => assert_eq!(spec.apply, Apply::Live, "{}", spec.key),
             "preview.width" => assert_eq!(spec.apply, Apply::Live, "{}", spec.key),
             "preview.sync_scroll" => assert_eq!(spec.apply, Apply::Live, "{}", spec.key),
+            // **切片 H3**：minimap 开关与宽度都立即生效。
+            "minimap" | "minimap.width" => assert_eq!(spec.apply, Apply::Live, "{}", spec.key),
             "search.max_hits" => assert_eq!(spec.apply, Apply::Live, "{}", spec.key),
             "tabs.show_single" => assert_eq!(spec.apply, Apply::Live, "{}", spec.key),
             "tabs.max_visible" => assert_eq!(spec.apply, Apply::Live, "{}", spec.key),

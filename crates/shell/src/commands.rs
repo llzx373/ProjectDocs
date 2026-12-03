@@ -130,6 +130,8 @@ pub enum Command {
     ToggleOutline,
     /// 开/关 Markdown 预览。
     TogglePreview,
+    /// **切片 H3**：开/关 minimap（编辑器右栏）。
+    ToggleMinimap,
     /// 开/关自动换行。
     ToggleWrap,
     /// 循环下一套主题。
@@ -368,7 +370,7 @@ pub fn meta(command: Command) -> &'static CommandMeta {
 /// `Home`=0x24，`End`=0x23，`↑`=0x26，`↓`=0x28，`F3`=0x72，`F4`=0x73，
 /// `F6`=0x75。`Alt+F4` 的真实路径是 `WM_SYSKEYDOWN` → `DefWindowProcW`，
 /// 这里保留它只是为了菜单显示（`key` 是 `None`，见 [`Command::Quit`] 的条目）。
-static TABLE: [CommandMeta; 70] = [
+static TABLE: [CommandMeta; 71] = [
     CommandMeta {
         command: Command::SaveEncodingUtf8,
         label: "保存格式：编码 UTF-8",
@@ -664,6 +666,19 @@ static TABLE: [CommandMeta; 70] = [
         in_search_only: false,
     },
     CommandMeta {
+        // **切片 H3**：`Ctrl+Alt+M` —— 菜单栏「查看」、命令面板、设置页三处同源。
+        command: Command::ToggleMinimap,
+        label: "minimap",
+        accel: "Ctrl+Alt+M",
+        key: Some(KeyChord {
+            vk: 0x4D,
+            ctrl: true,
+            shift: false,
+            alt: true,
+        }),
+        in_search_only: false,
+    },
+    CommandMeta {
         command: Command::ToggleWrap,
         label: "自动换行",
         accel: "Alt+Z",
@@ -911,6 +926,8 @@ pub struct CommandContext {
     pub outline_open: bool,
     /// 预览开着。
     pub preview_open: bool,
+    /// **切片 H3**：minimap 开着。
+    pub minimap: bool,
     /// 当前文档是 Markdown（预览可用）。
     pub markdown: bool,
     /// **切片 C2**：当前文档可以显示结构化侧栏（Markdown 标题树或代码符号树）。
@@ -979,6 +996,8 @@ pub fn enabled(command: Command, ctx: &CommandContext) -> bool {
         Command::ToggleSidebar => true,
         Command::ToggleOutline => ctx.structure,
         Command::TogglePreview => ctx.markdown,
+        // **切片 H3**：minimap 对任何有文档的视图都可用（只读文档同样可看可拖）。
+        Command::ToggleMinimap => ctx.has_doc,
         Command::ToggleWrap => ctx.has_doc,
         Command::NextTheme => true,
         Command::GotoLine => ctx.has_doc,
@@ -1108,6 +1127,7 @@ pub fn checked(command: Command, ctx: &CommandContext) -> bool {
         Command::ToggleSidebar => ctx.sidebar_open,
         Command::ToggleOutline => ctx.outline_open,
         Command::TogglePreview => ctx.preview_open,
+        Command::ToggleMinimap => ctx.minimap,
         Command::ToggleWrap => ctx.wrap,
         Command::AllowEdit => ctx.edit_allowed,
         _ => false,
@@ -1208,6 +1228,7 @@ impl Command {
             // 两个 `Open*` 本身就是**开关**（开着再按一次 = 关），与 `Ctrl+Shift+O/V` 同源。
             Command::ToggleOutline => vec![ScrollOp::OpenOutline],
             Command::TogglePreview => vec![ScrollOp::OpenPreview],
+            Command::ToggleMinimap => vec![ScrollOp::ToggleMinimap],
             Command::ToggleWrap => vec![ScrollOp::ToggleWrap],
             Command::NextTheme => vec![ScrollOp::NextTheme],
             Command::GotoLine => vec![ScrollOp::OpenPrompt],
@@ -1396,7 +1417,7 @@ mod tests {
     #[test]
     fn every_command_has_exactly_one_row_and_at_least_one_op() {
         // 加一个命令而忘了给表 / `ops()` 时，这里会红。
-        assert_eq!(TABLE.len(), 70);
+        assert_eq!(TABLE.len(), 71);
         let mut seen = Vec::new();
         for m in table() {
             assert!(
@@ -1525,6 +1546,7 @@ mod tests {
             Command::FindNext, Command::FindPrev, Command::ToggleRange, Command::ToggleRegex,
             Command::ToggleCase, Command::ToggleWord, Command::ProjectSearch,
             Command::ToggleSidebar, Command::ToggleOutline, Command::TogglePreview,
+            Command::ToggleMinimap,
             Command::ToggleWrap, Command::NextTheme, Command::GotoLine, Command::QuickOpen,
             Command::NextTab, Command::PrevTab, Command::DocStart, Command::DocEnd,
             Command::LineDuplicate, Command::LineDelete, Command::LineMoveUp,

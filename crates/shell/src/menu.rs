@@ -246,10 +246,12 @@ static SEARCH_ITEMS: [MenuEntry; 12] = [
     MenuEntry::Command(Command::ProjectSearch),
 ];
 
-static VIEW_ITEMS: [MenuEntry; 7] = [
+static VIEW_ITEMS: [MenuEntry; 8] = [
     MenuEntry::Command(Command::ToggleSidebar),
     MenuEntry::Command(Command::ToggleOutline),
     MenuEntry::Command(Command::TogglePreview),
+    // **切片 H3**：minimap 与设置页 / 命令面板同源（同一条 `Command::ToggleMinimap`）。
+    MenuEntry::Command(Command::ToggleMinimap),
     MenuEntry::Separator,
     MenuEntry::Command(Command::ToggleWrap),
     MenuEntry::Separator,

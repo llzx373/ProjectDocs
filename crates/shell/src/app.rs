@@ -178,11 +178,80 @@ fn columns_for_window(hwnd: HWND) -> u32 {
 /// 现在三处都调它，参数 `client_w` 由调用方给（`WM_SIZE` 拿到的是新宽度，
 /// 还没生效到 `AppState` 里，所以不能由本函数自己去查）。
 fn body_columns(hwnd: HWND, client_w: i32) -> u32 {
+    body_columns_in(hwnd, client_w)
+}
+
+/// **切片 H1**：给定正文区右缘，算出**正文排版可用列数**。
+///
+/// 它是 `body_columns` 的收口版本：`editor_right` 由 [`editor_right_now`] 给
+/// （预览左缘 / 客户区右缘），右栏宽度由 `minimap::gutter` 这一个函数扣 ——
+/// 绘制侧的 `Geometry::measure(text_w, …)` 读的是同一个 `text_right`。
+/// minimap 关着时它逐字节等于切片 H 之前的 `(client_w - text_x) / char_w`。
+fn body_columns_in(hwnd: HWND, editor_right: i32) -> u32 {
     let scale = projectdocs_platform::dpi_scale(hwnd);
+    let scale = if scale > 0.0 { scale } else { 1.0 };
+    let left = left_edge_from_mirror();
+    let gutter = crate::minimap::gutter(
+        editor_right,
+        left,
+        None,
+        crate::minimap::enabled(),
+        view::scale_px(crate::minimap::width_setting(), scale),
+        view::scrollbar_width(),
+    );
     let (char_w, _, gutter_w) = metrics(hwnd);
-    // 与 `Geometry::measure` 的第二行**逐字相同**：正文文字从 `text_x` 起画。
     let text_x = gutter_w + view::scaled_text_left_pad(scale);
-    ((client_w - text_x).max(0) / char_w.max(1)) as u32
+    ((gutter.text_right - text_x).max(0) / char_w.max(1)) as u32
+}
+
+/// **切片 H1**：这一帧的正文区右缘（预览关着 = 客户区右缘，开着 = 预览左缘）。
+///
+/// 与 `view::draw_frame` 里那次 `minimap::gutter` 的输入**同一份**：预览面板
+/// 的几何来自 `preview::layout_in`（绘制与命中也是它），不是另算一个常量。
+fn editor_right_now(hwnd: HWND) -> i32 {
+    let (w, h) = client_size(hwnd);
+    let scale = projectdocs_platform::dpi_scale(hwnd);
+    let scale = if scale > 0.0 { scale } else { 1.0 };
+    let left = left_edge_from_mirror();
+    preview_panel_left(hwnd, w, h, scale, left)
+        .unwrap_or(w)
+        .max(left)
+        .min(w)
+}
+
+/// **D02 / 切片 H2**：一屏的「总列数」（水平滚动条的比例分母）。
+///
+/// `wrap` 开着时恒为 0：水平条不画，底部那条像素归正文命中 —— 与切片 H 之前
+/// 的语义逐字相同。把它抽成纯函数是为了让「wrap 开时点底部不命中水平条」
+/// 有一条不依赖窗口的断言。
+fn scroll_columns_for(rows: &[projectdocs_text::RenderedRow], wrap: bool) -> u32 {
+    if wrap {
+        return 0;
+    }
+    rows.iter()
+        .map(|r| r.line.unit_count() as u32)
+        .max()
+        .unwrap_or(0)
+}
+
+/// 预览面板左缘（`None` = 预览关着）。与 `refresh_preview` 同一条几何。
+fn preview_panel_left(hwnd: HWND, w: i32, h: i32, scale: f32, left: i32) -> Option<i32> {
+    if !preview_open() {
+        return None;
+    }
+    let status_h = view::scaled_status_bar_height(scale);
+    let header_h = view::scaled_line_height(scale);
+    crate::preview::layout_in(
+        w,
+        h,
+        status_h,
+        left,
+        header_h,
+        scale,
+        chrome_body_top(hwnd),
+    )
+    .panel
+    .map(|p| p.left)
 }
 
 // ── trace 标记名 ───────────────────────────────────────────────────────────
@@ -1368,6 +1437,17 @@ struct AppState {
     /// 看到的那个矩形。窗口刚被拖宽、还没有任何一帧画出来时，「将要排的」与
     /// 「屏幕上显示的」不同 —— 而滚轮恰恰可能发生在那一刻。
     preview_last_layout: crate::preview::Layout,
+    /// **切片 H4**：minimap 的绘制镜像（`None` = 这一帧不画）。
+    ///
+    /// 写入点只有 `refresh_minimap`：它按「文档实例 + 内容版本 + 桶数」缓存密度层，
+    /// 所以**滚动不重建**（`top_line` / `visible_rows` 在 `paint` 时按当前视口填）。
+    minimap: Option<view::MinimapPanel>,
+    /// **切片 H1**：上一帧**真的画出去**的 minimap 本体（点击命中读它）。
+    minimap_rect: Option<crate::minimap::Rect>,
+    /// **切片 H5**：上一帧的 minimap 视口框（拖动的反向映射读它）。
+    minimap_viewport: Option<crate::scrollbar::Layout>,
+    /// **切片 H5**：正在拖动 minimap（与 `scrollbar_drag` 互斥）。
+    minimap_drag: bool,
     /// **P1**：设置页的绘制镜像（`None` = 这一帧不画）。
     ///
     /// 与 `preview` / `outline` 同一个形状：`refresh_settings` 是**唯一**写入点，
@@ -1659,6 +1739,12 @@ impl AppState {
             // **批次 4.3**：启动时没有预览面板（与 `WindowRun::preview: None` 同一件事）。
             preview: None,
             preview_last_layout: crate::preview::Layout::default(),
+            // **切片 H4**：启动时没有密度层镜像（与 `WindowRun::minimap_cache` 的空缓存
+            // 同一件事；第一次 `refresh_minimap` 才构建）。
+            minimap: None,
+            minimap_rect: None,
+            minimap_viewport: None,
+            minimap_drag: false,
             // 启动时没有设置页；首帧偏好已由启动路径读入，打开页面时才建编辑器快照。
             settings: None,
             settings_last_layout: crate::settings_page::Layout::default(),
@@ -2059,6 +2145,20 @@ pub struct WindowRun {
     /// 意味着 [`crate::preview::window_from`] 与 `Document::read_range` 都**没被调用过**。
     /// 可执行的断言见 `main::tests::the_startup_path_never_reads_anything_for_the_preview`。
     pub preview: Option<PreviewState>,
+    /// **切片 H4**：minimap 密度层缓存（按文档实例 + 内容版本 + 桶数失效）。
+    ///
+    /// # 为什么它在 `WindowRun` 而不是 `AppState`
+    ///
+    /// 构建要 `&mut Document`（`offset_of_line` + `read_range`），而 `AppState` 只是
+    /// 绘制镜像、`WM_PAINT` 里不能读文件。缓存放在这里，`refresh_minimap` 在
+    /// 「打开 / 编辑 / 重载 / 改设置 / 改尺寸」时更新它；滚动只改绘制镜像里的
+    /// `top_line`，版本号不变 → **0 次重建**。
+    pub minimap_cache: crate::minimap::Cache,
+    /// **切片 H6**：上一次报告给状态栏的 minimap 降级原因。
+    ///
+    /// 只在**变化**时写状态栏：否则每一帧编辑都会把「正文区过窄」重刷一遍，
+    /// 把别的提示（保存结果 / 搜索进度）顶掉。
+    pub minimap_reason: Option<crate::minimap::Reason>,
     /// **P1（SETTINGS-PLAN §7）**：设置页的交互状态（`None` = 页面关着）。
     ///
     /// # 快照在这里，不在 `AppState`
@@ -3845,7 +3945,10 @@ fn refresh_settings(hwnd: HWND, run: &mut WindowRun) {
     let footer = match page.selected_item() {
         Some(item) => {
             let mut text = format!("说明：{} · 默认 {}", item.note, item.default);
-            if let Some(reason) = item.blocked_reason() {
+            if let Some(reason) = item.invalid_reason() {
+                // **切片 H3**：非法值必须**可见**（而不是悄悄显示默认值）。
+                text.push_str(&format!(" · {reason}"));
+            } else if let Some(reason) = item.blocked_reason() {
                 text.push_str(&format!(" · {reason}"));
             } else if let Some(spec) = page.selected_spec() {
                 text.push_str(&format!(
@@ -3988,6 +4091,20 @@ fn apply_setting_live(
         // 命中用的是绘制时缓存的矩形 —— 改完重画一帧即可。
         ("scrollbar.width", Value::Int(n)) => {
             crate::view::set_scrollbar_width(*n as i32);
+            invalidate(hwnd, DirtyRegion::whole());
+        }
+        // **切片 H3**：minimap 开关 / 宽度 —— 立即重排 + 重绘。
+        // 设置页已经原子写回了设置文件（`settings_commit`），这里只落实运行期。
+        ("minimap", Value::Bool(on)) => {
+            crate::minimap::set_enabled(*on);
+            refollow(hwnd, run, 0);
+            refresh_minimap(hwnd, run);
+            invalidate(hwnd, DirtyRegion::whole());
+        }
+        ("minimap.width", Value::Int(n)) => {
+            crate::minimap::set_width(*n as i32);
+            // 宽度只改方块的横向比例，桶表不变（不必重建密度层）。
+            refollow(hwnd, run, 0);
             invalidate(hwnd, DirtyRegion::whole());
         }
         // **P3**：备份两项 —— 下一次退出 / 下一次查备份就用新值。
@@ -6315,6 +6432,8 @@ fn open_preview(hwnd: HWND, run: &mut WindowRun) {
     if run.preview.is_some() {
         run.preview = None;
         refresh_preview(run);
+        // **切片 H1**：正文区右缘回到客户区右缘 → 列数要跟着变。
+        refollow(hwnd, run, 0);
         with_cell(|c| {
             if let Some(s) = c.state.as_mut() {
                 s.pending = DirtyRegion::whole();
@@ -6330,6 +6449,10 @@ fn open_preview(hwnd: HWND, run: &mut WindowRun) {
     run.preview = Some(PreviewState::new(path));
     set_navigation_focus(run, NavigationFocus::Preview);
     refresh_preview(run);
+    // **切片 H1**：预览占掉右边一列 → 正文区右缘 = 预览左缘，列数变少。
+    // 走 `refollow`（重排一屏）而不是只重画：否则 `visible_columns` 还按整窗算，
+    // 水平条与「能滚到哪」会与画出来的列数分叉。
+    refollow(hwnd, run, 0);
     // 预览宽度从 0 变成几百像素 ⇒ 整窗脏（与 `open_outline` 同一条理由：正文区
     // 变窄之后，旧内容的每一处都可能已经错位）。
     with_cell(|c| {
@@ -6352,6 +6475,48 @@ fn close_preview(hwnd: HWND, run: &mut WindowRun) {
     }
     run.preview = None;
     refresh_preview(run);
+    // **切片 H1**：预览左缘消失 → `editor_right` 回到客户区右缘，重排列数。
+    refollow(hwnd, run, 0);
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.pending = DirtyRegion::whole();
+        }
+    });
+    invalidate(hwnd, DirtyRegion::whole());
+}
+
+/// **切片 H3**：开/关 minimap —— 菜单栏「查看」、命令面板、`Ctrl+Alt+M` 的同一个落点。
+///
+/// # 顺序（与设置页同一条「先写盘、成功才生效」）
+///
+/// ```text
+/// ① 按 schema 校验新值 → 原子写回 settings.txt（失败：运行期不变，状态栏说明）
+/// ② 更新进程级开关（`minimap::set_enabled`）
+/// ③ 重排一屏（正文可用列数变了）+ 重建密度层（若刚打开）
+/// ④ 整窗重绘（右栏从 0 变宽 / 从宽变 0）
+/// ```
+fn toggle_minimap(hwnd: HWND, run: &mut WindowRun) {
+    let on = !crate::minimap::enabled();
+    let Some(spec) = crate::settings_schema::spec("minimap") else {
+        return;
+    };
+    let mut store = crate::settings_store::Store::load();
+    if let Err(message) = store.set(spec, &crate::settings_schema::Value::Bool(on)) {
+        // **不静默失败**：写盘失败时运行期保持原样（与设置页的回滚同一条）。
+        set_save_status(Some(format!("minimap 没有切换：{message}")));
+        repaint_status_bar(hwnd);
+        return;
+    }
+    crate::minimap::set_enabled(on);
+    // 关掉时缓存不必丢：再打开若文档没变可以直接复用（版本号判据）。
+    refollow(hwnd, run, 0);
+    refresh_minimap(hwnd, run);
+    set_save_status(Some(if on {
+        "minimap：开".to_string()
+    } else {
+        "minimap：关（正文列数已恢复）".to_string()
+    }));
+    repaint_status_bar(hwnd);
     with_cell(|c| {
         if let Some(s) = c.state.as_mut() {
             s.pending = DirtyRegion::whole();
@@ -9395,6 +9560,9 @@ pub fn run_window(
     crate::filetree::set_panel_width(prefs.sidebar_width);
     crate::preview::set_panel_width(prefs.preview_width);
     crate::preview::set_sync_scroll(prefs.preview_sync_scroll);
+    // **切片 H3**：minimap 的两项在首帧之前就位（与预览宽度同一条纪律）。
+    crate::minimap::set_enabled(prefs.minimap_enabled);
+    crate::minimap::set_width(prefs.minimap_width);
     crate::search_panel::set_max_hits(prefs.search_max_hits);
     crate::tabbar::set_show_single(prefs.show_single);
     crate::tabbar::set_max_visible(prefs.max_visible_tabs);
@@ -9459,6 +9627,10 @@ pub fn run_window(
         // **批次 4.3**：启动时**没有**预览 —— 一次 `read_range` 都没发过。
         // `main::tests::the_startup_path_never_reads_anything_for_the_preview` 钉住它。
         preview: None,
+        // **切片 H4**：minimap 密度层也是空的 —— 第一次 `refresh_minimap` 才构建
+        // （若开关是关的，一次都不构建）。
+        minimap_cache: crate::minimap::Cache::default(),
+        minimap_reason: None,
         // 启动时没有设置页对象；首帧偏好已经装配，打开页面时才创建可编辑快照。
         settings: None,
         // **P2**：写通道同样只在页面打开时存在。
@@ -9482,6 +9654,10 @@ pub fn run_window(
         recent_store: None,
         startup_recent_recorded: false,
     };
+    // **切片 H4**：启动时构建一次密度层（≤ 64 KiB / ≤ 512 次定位读；若开关关着
+    // 则一次都不建）。首帧已经画过，这里补的一次 `invalidate_later` 会让它上屏。
+    refresh_minimap(hwnd, &mut run);
+    trace.mark("minimap_ready");
     // **空文档/首帧修复**：编辑器是在首帧之后才建的（T1 预算），所以首帧里
     // `caret_px` 还是 `None`。这里补算一次，并**异步**标脏 —— 用 `invalidate_later`
     // 而不是同步 `invalidate`，是为了不让这次补画进入 T3 的计时窗口。
@@ -10122,6 +10298,8 @@ fn rebuild_after_switch(hwnd: HWND, run: &mut WindowRun) {
     // **批次 4.3**：预览也要跟着换文件（同一份「切换之后要重建什么」的清单）。
     // 与 `sync_outline` 并列：两个窗格可以同时开着，谁都不该在切标签后显示上一个文件。
     sync_preview(hwnd, run);
+    // **切片 H4**：minimap 的密度层跟着活动文档走（版本号不同 → 重建一次）。
+    refresh_minimap(hwnd, run);
     report_pending_external_change(hwnd, run);
     // ⑦ 整窗重画。
     invalidate(hwnd, DirtyRegion::whole());
@@ -11439,6 +11617,18 @@ pub fn poll_index(hwnd: HWND, run: &mut WindowRun, trace: &mut StartupTrace) -> 
     }
 
     // ── 状态栏回填 ────────────────────────────────────────────────────
+    // **切片 H4**：索引就绪 = `total_lines` 第一次可用 —— minimap 的桶映射
+    // 只有这一刻才能构建。写回 `AppState::total_lines`，并补一次密度层刷新；
+    // 没有这一步，1 GiB 文件会一直显示「行数尚未就绪」。
+    let total_lines = match &buf.opened.index {
+        IndexState::Ready(idx) => idx.total_lines().unwrap_or(0),
+        IndexState::Building(_) | IndexState::Disabled => 0,
+    };
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.total_lines = total_lines;
+        }
+    });
     let segment = status_segment(&buf.opened.index);
     let ok = with_cell(|c| {
         let Some(s) = c.state.as_mut() else {
@@ -11464,6 +11654,11 @@ pub fn poll_index(hwnd: HWND, run: &mut WindowRun, trace: &mut StartupTrace) -> 
     run.index_timer = None;
     if ok {
         repaint_status_bar(hwnd);
+    }
+    // **切片 H4**：索引就绪之后补建密度层（`buf` 的借用已经结束）。
+    refresh_minimap(hwnd, run);
+    if crate::minimap::enabled() {
+        invalidate(hwnd, DirtyRegion::body_only());
     }
     true
 }
@@ -11779,6 +11974,153 @@ fn reload_document_at(
     refresh_title(hwnd, run);
     refresh_tabs(run);
     true
+}
+
+/// **切片 H4**：密度层的「检查 → 必要时重建」。
+///
+/// 返回 `true` = 这次真的构建了。滚动帧上 `Document::revision()` 没变，于是它
+/// 只做一次 O(1) 比较并返回 `false` —— 这就是「滚动 N 次重建 0 次」的实现点，
+/// 也是测试可以直接计数的入口。
+fn ensure_minimap_density(
+    run: &mut WindowRun,
+    visible: bool,
+    total_lines: u64,
+    buckets: usize,
+) -> bool {
+    if !visible || total_lines == 0 {
+        return false;
+    }
+    let mut cache = std::mem::take(&mut run.minimap_cache);
+    let mut built = false;
+    if let Some(doc) = run.documents.active_mut().and_then(|b| b.opened.doc.as_mut()) {
+        if !cache.fresh_for(doc, total_lines, buckets) {
+            // **采样按字节比例**：每桶读 256 B，不做行定位 —— 1 GiB 上实测
+            // `offset_of_line` 200 次要 148 s，索引定位 200 次也要 1.2 s；而
+            // 按字节比例采样是毫秒级且与文件大小无关（见 `minimap::build`）。
+            let density = crate::minimap::build(doc, total_lines, buckets);
+            cache = crate::minimap::Cache {
+                instance: doc.instance(),
+                revision: doc.revision(),
+                total_lines,
+                bucket_count: buckets,
+                density,
+                builds: cache.builds.saturating_add(1),
+            };
+            built = true;
+        }
+    }
+    run.minimap_cache = cache;
+    built
+}
+
+/// **切片 H4**：按文档版本构建/复用 minimap 密度层，并更新绘制镜像。
+///
+/// # 什么时候调
+///
+/// | 时机 | 效果 |
+/// |---|---|
+/// | 打开 / 切标签 / 重载（`set_content*` / `rebuild_after_switch`） | 版本变了 → 重建一次 |
+/// | 编辑（`refollow`） | `Document::revision()` 变了 → 重建一次 |
+/// | 滚动 | **不调**（视口框在 `paint` 里按当前 `top_line` 填） |
+/// | 改设置 / 改尺寸 | 桶数或开关变了 → 重建 / 清镜像 |
+///
+/// # 为什么是「版本号」而不是「每次重排都重建」
+///
+/// `refollow` 在滚动、主题切换、拖选等路径上也会被调用；若刷新密度层挂在那里，
+/// 「滚动 N 次重建 N 次」就必然发生。`Document::revision()` 只在内容变化时 +1，
+/// 于是检查它是一次 O(1) 比较，滚动帧一次读都不发。
+fn refresh_minimap(hwnd: HWND, run: &mut WindowRun) {
+    let (w, h) = client_size(hwnd);
+    let scale = projectdocs_platform::dpi_scale(hwnd);
+    let scale = if scale > 0.0 { scale } else { 1.0 };
+    let left = left_edge_from_mirror();
+    let gutter = crate::minimap::gutter(
+        w,
+        left,
+        preview_panel_left(hwnd, w, h, scale, left),
+        crate::minimap::enabled(),
+        view::scale_px(crate::minimap::width_setting(), scale),
+        view::scrollbar_width(),
+    );
+    let buckets = crate::minimap::bucket_count(body_height_for(w, h, scale));
+    let (total_lines, top_line, visible_rows) = with_cell(|c| {
+        c.state
+            .as_ref()
+            .map(|s| {
+                (
+                    s.total_lines,
+                    s.viewport.top_line,
+                    s.viewport.rows.len().max(1) as u64,
+                )
+            })
+            .unwrap_or((0, 0, 1))
+    });
+    // ── 密度层：版本没变就一次读都不发（H4 的「滚动 0 次重建」）───────────
+    let visible = gutter.minimap.is_some();
+    ensure_minimap_density(run, visible, total_lines, buckets);
+    // ── 降级原因（H6）：窄窗 > 无行数 > 密度层降级 ─────────────────────────
+    let mut reason = gutter.reason;
+    if !crate::minimap::enabled() {
+        reason = None;
+    } else if total_lines == 0 {
+        reason = Some(crate::minimap::Reason::NoLines);
+    } else if let Some(degraded) = run.minimap_cache.density.degraded {
+        reason = Some(degraded);
+    }
+    // ── 折叠区（H6）：当前折叠掉的缓冲行区间 ──────────────────────────────
+    let folds: std::sync::Arc<[(u64, u64)]> = run
+        .outline
+        .as_ref()
+        .map(|state| {
+            let mut ranges: Vec<(u64, u64)> = state
+                .folds
+                .spans()
+                .iter()
+                .map(|span| (span.first, span.last.saturating_add(1)))
+                .collect();
+            ranges.sort_unstable();
+            std::sync::Arc::from(ranges)
+        })
+        .unwrap_or_default();
+    let panel = if visible {
+        Some(view::MinimapPanel {
+            width: gutter.minimap.map(|rect| rect.width()).unwrap_or(0),
+            buckets: std::sync::Arc::from(run.minimap_cache.density.buckets.clone()),
+            total_lines,
+            top_line,
+            visible_rows,
+            proportional: run.minimap_cache.density.proportional(),
+            folds,
+        })
+    } else {
+        None
+    };
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.minimap = panel;
+        }
+    });
+    // ── 状态栏：只在原因**变化**时写 ─────────────────────────────────────
+    if run.minimap_reason != reason {
+        run.minimap_reason = reason;
+        if let Some(reason) = reason {
+            if crate::minimap::enabled() {
+                set_save_status(Some(reason.status().to_string()));
+                update_status_position(hwnd, run);
+                invalidate(hwnd, DirtyRegion::status_only());
+            }
+        }
+    }
+}
+
+/// 把一屏的视口框写进绘制镜像（`paint` 每帧调；不读文件）。
+fn sync_minimap_viewport(
+    panel: &mut view::MinimapPanel,
+    top_line: u64,
+    visible_rows: u64,
+) {
+    panel.top_line = top_line;
+    panel.visible_rows = visible_rows.max(1);
 }
 
 /// 把当前缓冲的内容重新装进绘制镜像（重载 / 切标签之后调用）。
@@ -12881,6 +13223,7 @@ unsafe extern "system" fn wnd_proc(
                 if let Some(s) = c.state.as_mut() {
                     s.scrollbar_drag = false;
                     s.hscrollbar_drag = false;
+                    s.minimap_drag = false;
                 }
             });
             // SAFETY: 与上面的 `SetCapture` 配对。没抓过时调用也无害。
@@ -13519,6 +13862,12 @@ pub enum ScrollOp {
     OpenPreview,
     /// **批次 4.3**：关掉预览（`Esc`）。
     ClosePreview,
+    /// **切片 H3**：`Ctrl+Alt+M` —— 开/关 minimap。
+    ///
+    /// 三处入口（菜单栏「查看」/ 命令面板 / 设置页）落到同一个开关：
+    /// 前两者经 `Command::ToggleMinimap` 投这个动作，设置页直接改同一对设置键。
+    /// 动作本身还负责**原子写回** `settings.txt`（菜单与快捷键不经过设置页的写通道）。
+    ToggleMinimap,
     /// **批次 4.3**：预览滚轮（`WHEEL_DELTA` 的格数，正 = 向下）。
     ///
     /// 与 `TreeScroll` / `ResultsScroll` / `OutlineScroll` 逐字同一条纪律：窗格的滚动
@@ -14480,6 +14829,15 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
         }
     }
 
+    // **切片 H3**：`Ctrl+Alt+M` —— minimap 开关。
+    //
+    // 与 `Ctrl+Alt+F`（Find All）并列，排在输入层拦截之前：它不占字符通道，
+    // 也不该被搜索条 / 面板吞掉（`guard` 那一侧已把面板敲键归零的既有行为除外）。
+    // `Alt+M` 在 Find All 面板里是「Mark All」；这里必须**先**判 `Ctrl+Alt+M`，
+    // 否则开着 Find All 时按 `Ctrl+Alt+M` 会命中那一条。
+    if ctrl && alt && vk == K::VK_M.0 {
+        return vec![ScrollOp::ToggleMinimap];
+    }
     // **切片 A1**：`Ctrl+Alt+F` —— Find All。排在搜索条拦截之前，因为它要
     // **带走**搜索条的模式（见 `open_findall`）。
     if ctrl && alt && vk == K::VK_F.0 {
@@ -15201,6 +15559,8 @@ fn command_context(run: &WindowRun) -> crate::commands::CommandContext {
         sidebar_open: run.sidebar_open,
         outline_open: run.outline.is_some(),
         preview_open: run.preview.is_some(),
+        // **切片 H3**：菜单 / 命令面板的勾选态读同一个进程级开关。
+        minimap: crate::minimap::enabled(),
         markdown: active.is_some_and(|b| b.lang == projectdocs_text::Lang::Markdown),
         // **切片 C2**：大纲/符号侧栏对任何已打开的文本文档都可用；Markdown 是
         // 标题树，其余语言是符号树（未覆盖语言按实际规则近似并在标题上标注）。
@@ -16008,6 +16368,8 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
         // 批次 4.3：Markdown 自绘预览。
         ScrollOp::OpenPreview => open_preview(hwnd, run),
         ScrollOp::ClosePreview => close_preview(hwnd, run),
+        // **切片 H3**：minimap 开关（菜单 / 命令面板 / 快捷键）。
+        ScrollOp::ToggleMinimap => toggle_minimap(hwnd, run),
         ScrollOp::PreviewScroll(lines) => preview_scroll(hwnd, run, lines),
         ScrollOp::PreviewSelectLink(delta) => preview_select_link(hwnd, run, delta),
         ScrollOp::PreviewActivateLink => preview_activate_link(hwnd, run),
@@ -17379,6 +17741,59 @@ fn status_bar_at(client_h: i32, status_h: i32, y: i32) -> bool {
     y >= (client_h - status_h).max(0) && y < client_h
 }
 
+/// **切片 H5**：minimap 的点击 / 拖动跳转。返回 `true` = 这次点击归 minimap。
+///
+/// # 反向映射复用滚动条那一套
+///
+/// 命中矩形与视口框都来自**上一帧** `FrameStats`（`minimap_rect` /
+/// `minimap_viewport`），`y → 行` 直接走 `scrollbar::line_at_y` —— 与拖动
+/// 滚动条是**同一个**函数。于是「点 minimap 的中间」与「拖滚动条到中间」
+/// 落到同一行，不可能有两套比例。
+///
+/// # 拖动状态机
+///
+/// `minimap_drag` 与 `scrollbar_drag` / `hscrollbar_drag` 互斥：开始任何一个都
+/// 把另外两个置 `false`；`WM_LBUTTONUP` / 失焦时统一清掉（见 `wnd_proc`）。
+/// 拖动过程中鼠标越界**不改变归属**：`drag == true` 且 `minimap_drag` 为真时
+/// 仍然按越界的 `y` 夹紧到轨道两端（`line_at_y` 自己夹），而不是把点击交给正文。
+fn minimap_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, drag: bool) -> bool {
+    let Some(rect) = with_cell(|c| c.state.as_ref().and_then(|s| s.minimap_rect)) else {
+        return false;
+    };
+    let was_dragging = with_cell(|c| c.state.as_ref().is_some_and(|s| s.minimap_drag));
+    if drag {
+        if !was_dragging {
+            return false;
+        }
+    } else if !rect.contains(x, y) {
+        return false;
+    }
+    if !drag {
+        with_cell(|c| {
+            if let Some(s) = c.state.as_mut() {
+                s.minimap_drag = true;
+                s.scrollbar_drag = false;
+                s.hscrollbar_drag = false;
+            }
+        });
+    }
+    let Some(viewport) = with_cell(|c| c.state.as_ref().and_then(|s| s.minimap_viewport)) else {
+        return true;
+    };
+    let (visible, total) = with_cell(|c| {
+        c.state
+            .as_ref()
+            .map(|s| (s.viewport.rows.len().max(1) as u64, s.total_lines))
+            .unwrap_or((1, 0))
+    });
+    if total == 0 {
+        return true;
+    }
+    let line = crate::minimap::line_at_y(&viewport, y, visible, total);
+    apply_scroll(hwnd, run, crate::scroll::ScrollRequest::ToLine(line));
+    true
+}
+
 /// **D01**：滚动条命中/拖动。返回 `true` = 这次点击归滚动条。
 fn scrollbar_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, drag: bool) -> bool {
     // **D02**：先判水平条（在正文底部）。
@@ -17396,6 +17811,7 @@ fn scrollbar_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, drag: bool) 
                     if let Some(s) = c.state.as_mut() {
                         s.hscrollbar_drag = true;
                         s.scrollbar_drag = false;
+                        s.minimap_drag = false;
                     }
                 });
             } else if !was {
@@ -17427,6 +17843,8 @@ fn scrollbar_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, drag: bool) 
         with_cell(|c| {
             if let Some(s) = c.state.as_mut() {
                 s.scrollbar_drag = true;
+                s.minimap_drag = false;
+                s.hscrollbar_drag = false;
             }
         });
     } else if !was_dragging {
@@ -17562,10 +17980,10 @@ fn apply_click_button(
     if findall_click(hwnd, run, x, y) {
         return;
     }
-    // **D01**：滚动条先于正文命中；拖动 thumb 时按 y 映射到行。
-    if scrollbar_click(hwnd, run, x, y, drag) {
-        return;
-    }
+    // **切片 H2**：滚动条不再先于预览/侧栏：它现在只覆盖正文区
+    // `[editor_right - width, editor_right)`，而预览的命中在它**右边**。
+    // 顺序改成「chrome → 预览 → minimap → 滚动条」，于是预览右缘/底部那一片
+    // 像素永远归预览，侧栏底部永远归侧栏。
     // ── 阶段六批次 1：窗口 chrome **最先问** ────────────────────────────
     //
     // # 为什么它在浮层之前
@@ -17587,6 +18005,14 @@ fn apply_click_button(
         if !drag {
             preview_click(hwnd, run, x, y);
         }
+        return;
+    }
+    // **切片 H5**：minimap 的命中（在预览左侧、滚动条左侧）。
+    if minimap_click(hwnd, run, x, y, drag) {
+        return;
+    }
+    // **D01**：滚动条（收口后只覆盖正文区右缘）。
+    if scrollbar_click(hwnd, run, x, y, drag) {
         return;
     }
     // **E17**：搜索条右侧按钮先于「整条吞掉」判定。
@@ -18237,7 +18663,9 @@ fn refollow_with(hwnd: HWND, run: &mut WindowRun, edit_us: u64, sync: bool) {
     let body_h = body_height_for(w, h, scale);
     let page_rows = crate::scroll::rows_for_height(body_h, row_h);
     // **修复（选区偏移）**：列数的唯一来源，与绘制侧同一个 `text_x`。
-    let columns = body_columns(hwnd, w);
+    // **切片 H1**：正文区右缘不再是整窗 —— 预览左缘 / minimap 右栏都从
+    // `editor_right_now` + `body_columns_in` 这一条公式来（绘制侧同源）。
+    let columns = body_columns_in(hwnd, editor_right_now(hwnd));
 
     // **批次 1.1**：`(doc, editing, view)` 三样都从**同一个缓冲**借出来。
     // 这一点在单文档时与旧代码等价，在多文档时是「互不干扰」的关键：
@@ -18509,6 +18937,9 @@ fn refollow_with(hwnd: HWND, run: &mut WindowRun, edit_us: u64, sync: bool) {
     update_search_visible(run);
     // **P8**：视口换了 → 颜色必须跟着换（见 `refresh_highlight` 的文档）。
     refresh_highlight(hwnd, run);
+    // **切片 H4**：内容版本变了才重建密度层；滚动/拖选等「只是视口变了」的
+    // `refollow` 在这里只是一次 O(1) 比较（不读字节、不重画）。
+    refresh_minimap(hwnd, run);
     // **批次 1.2**：脏标记可能刚变（打字让它脏、撤销回到保存点让它干净）。
     //
     // 为什么放在 `invalidate` 之前：与 `refresh_highlight` 同一个理由 ——
@@ -19750,6 +20181,8 @@ fn session_of(run: &mut WindowRun) -> Option<crate::session::Session> {
         tree_open: run.sidebar_open,
         outline_open: run.outline.is_some(),
         preview_open: run.preview.is_some(),
+        // **切片 H3**：minimap 开关随会话保存（缺省开；关过才写一行）。
+        minimap_open: crate::minimap::enabled(),
     })
 }
 
@@ -19859,6 +20292,9 @@ pub fn restore_last_session_traced(
     if session.preview_open && run.preview.is_none() && active_is_markdown(run) {
         open_preview(hwnd, run);
     }
+    // **切片 H3**：minimap 开关随会话恢复。它要在 `refollow` **之前**装好 ——
+    // 后面那次重排就会按恢复后的右栏宽度算正文列数。
+    crate::minimap::set_enabled(session.minimap_open);
     // 逻辑光标/选区已恢复，还需要同步真实像素与括号；不能保留启动时的 caret_px。
     refollow(hwnd, run, 0);
     if skipped > 0 {
@@ -20300,7 +20736,9 @@ fn refresh_tabs(run: &mut WindowRun) {
 /// （≤ 75,776 B，与文件大小无关，见 `preview::window_from`）。它只在尺寸
 /// 真的变过之后跑一次，不在滚动 / 键入的热路径上。
 pub fn refresh_after_resize(hwnd: HWND, run: &mut WindowRun) {
-    let mut touched = false;
+    let mut touched = true;
+    // **切片 H1/H4**：右栏几何与桶数都按**新的**客户区算；桶数变了就重建密度层。
+    refresh_minimap(hwnd, run);
     if run.sidebar_open {
         refresh_tree(run);
         touched = true;
@@ -20879,6 +21317,7 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
         results_panel,
         outline_panel,
         preview_panel,
+        minimap_panel,
         settings_panel,
         close_dialog,
         composing,
@@ -20961,6 +21400,16 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
                 s.outline.clone(),
                 // **批次 4.3**：预览的绘制镜像（同一条纪律，也只装一屏）。
                 s.preview.clone(),
+                // **切片 H4/H5**：minimap 的桶表是共享的（`Arc`），这里只把
+                // 视口框按**当前**视口更新一次 —— 滚动帧因此不重建密度层。
+                s.minimap.clone().map(|mut panel| {
+                    sync_minimap_viewport(
+                        &mut panel,
+                        s.viewport.top_line,
+                        s.viewport.rows.len() as u64,
+                    );
+                    panel
+                }),
                 // **P1**：设置页的绘制镜像（同一条纪律，也只装一屏）。
                 s.settings.clone(),
                 // **P6（重做）**：关窗对话框的绘制镜像 —— 与别的字段**同一次加锁**取，
@@ -21015,15 +21464,13 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
         }
     });
     // **D02**：本屏可见行的最大列数（水平滚动条比例与拖动映射用）。
-    let scroll_columns =
-        if with_cell(|c| c.state.as_ref().is_some_and(|s| s.viewport.wrap.is_some())) {
-        0
-    } else {
-        rows.iter()
-            .map(|r| r.line.unit_count() as u32)
-            .max()
-            .unwrap_or(0)
-    };
+    // **切片 H2**：`wrap` 开着时它是 0 —— 水平条不画（语义与 H 之前相同）。
+    let wrap_now = with_cell(|c| {
+        c.state
+            .as_ref()
+            .is_some_and(|s| s.viewport.wrap.is_some())
+    });
+    let scroll_columns = scroll_columns_for(&rows, wrap_now);
     with_cell(|c| {
         if let Some(s) = c.state.as_mut() {
             s.scroll_columns = scroll_columns;
@@ -21548,6 +21995,9 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
         // 与左边那条侧栏通道**结构上不相交**（见 `view::Frame::preview` 的文档）——
         // 于是它可以与大纲 / 文件树 / 结果列表同时开着，`left_edge` 仍然只有一个来源。
         preview: preview_panel.as_ref(),
+        // **切片 H**：minimap（`None` = 不画；关掉时与切片 H 之前逐字节等价）。
+        // 桶与几何由 `refresh_minimap` 按文档版本缓存好，绘制层只读这份镜像。
+        minimap: minimap_panel.as_ref(),
         // **P1**：设置页（`None` = 不画）。
         settings: settings_panel.as_ref(),
         // **阶段六批次 1**：窗口 chrome（`None` = `--chrome=classic`，今天那条路径）。
@@ -21570,6 +22020,10 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
         if let Some(s) = c.state.as_mut() {
             s.scrollbar_last = stats.scrollbar;
             s.hscrollbar_last = stats.hscrollbar;
+            // **切片 H1/H5**：minimap 的命中矩形与视口框只取上一帧画出去的那一份
+            // （与滚动条同一条纪律：画在哪 = 点在哪）。
+            s.minimap_rect = stats.minimap_rect;
+            s.minimap_viewport = stats.minimap_viewport;
             s.status_segments = stats
                 .status_segments
                 .iter()
@@ -21907,6 +22361,9 @@ struct RuntimePrefs {
     show_line_numbers: bool,
     show_status_bar: bool,
     scrollbar_width: i32,
+    /// **切片 H3**：右栏 minimap 的开关与宽度（启动读一次，设置页可改）。
+    minimap_enabled: bool,
+    minimap_width: i32,
     font_size: i32,
     font_line_height: i32,
     font_family: &'static str,
@@ -21953,6 +22410,8 @@ impl Default for RuntimePrefs {
             show_line_numbers: true,
             show_status_bar: true,
             scrollbar_width: crate::scrollbar::WIDTH,
+            minimap_enabled: true,
+            minimap_width: crate::minimap::WIDTH,
             font_size: view::FontMetrics::DEFAULT.size_px,
             font_line_height: view::FontMetrics::DEFAULT.line_height_px,
             font_family: view::FontMetrics::DEFAULT.family,
@@ -22030,6 +22489,14 @@ fn startup_prefs() -> RuntimePrefs {
             &settings,
             "scrollbar.width",
             crate::scrollbar::WIDTH,
+        ),
+        // **切片 H3**：两项都按「缺省 / 非法 → 默认值」读（`int_or` / `bool_or`），
+        // 非法值的可见提示在设置页（`pref_int` / `pref_bool` 会标红）。
+        minimap_enabled: crate::settings_schema::bool_or(&settings, "minimap", true),
+        minimap_width: crate::settings_schema::int_or(
+            &settings,
+            "minimap.width",
+            crate::minimap::WIDTH,
         ),
         font_size: crate::settings_schema::int_or(
             &settings,
@@ -23194,6 +23661,8 @@ mod tests {
             outline_dirty: false,
             // **批次 4.3**：测试里也不建预览 —— 与启动路径同一个初值。
             preview: None,
+            minimap_cache: crate::minimap::Cache::default(),
+            minimap_reason: None,
             // **P1**：测试里也不建设置页 —— 与启动路径同一个初值。
             settings: None,
             settings_store: None,
@@ -26484,6 +26953,319 @@ mod tests {
             job.lock().unwrap().is_complete(),
             "构建完成后清单必须换进共享槽"
         );
+        drop(gate);
+    }
+
+    #[test]
+    fn wrap_zeroes_the_horizontal_scroll_range_so_the_bottom_belongs_to_the_body() {
+        // **切片 H2**：wrap 开时 `scroll_columns == 0` → 水平条不画 → 底部点击
+        // 不会命中 `hscrollbar_last`（`scrollbar_click` 只在布局存在时才判它）。
+        let mut rendered = projectdocs_text::RenderedLine::default();
+        let text = "x".repeat(200);
+        projectdocs_text::layout_line(text.as_bytes(), 0, 400, &mut rendered);
+        let rows = vec![projectdocs_text::RenderedRow {
+            line_no: 0,
+            line: rendered,
+            seg: projectdocs_text::WrapSegment {
+                start: 0,
+                end: text.len() as u32,
+            },
+            seg_index: 0,
+            start_col: 0,
+            offset: 0,
+            folded_rows: None,
+        }];
+        assert_eq!(scroll_columns_for(&rows, false), 200);
+        assert_eq!(scroll_columns_for(&rows, true), 0, "wrap 开时没有水平滚动范围");
+    }
+
+    #[test]
+    fn minimap_density_is_rebuilt_only_when_the_document_version_changes() {
+        // **切片 H4**：滚动（只是视口变了）不得重建密度层；编辑才重建一次。
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "minimap-density",
+            ".txt",
+            b"line0\nline1\nline2\nline3\nline4\n",
+        );
+        let mut run = run_with_one_document(&file);
+        assert!(
+            ensure_minimap_density(&mut run, true, 5, 4),
+            "第一次必须构建"
+        );
+        assert_eq!(run.minimap_cache.builds, 1);
+        // 滚动 20 次 = 视口框移动 20 次；版本号不变 → 0 次重建。
+        for _ in 0..20 {
+            assert!(!ensure_minimap_density(&mut run, true, 5, 4));
+        }
+        assert_eq!(run.minimap_cache.builds, 1, "滚动 20 次重建 0 次");
+        // 采样上界：读次数 ≤ 512、字节 ≤ 64 KiB，桶数 = 请求值。
+        assert!(run.minimap_cache.density.reads <= crate::minimap::MAX_READS);
+        assert!(run.minimap_cache.density.bytes_read <= crate::minimap::MAX_BYTES);
+        assert_eq!(run.minimap_cache.density.buckets.len(), 4);
+        // 编辑一次 → `Document::revision()` 变了 → 恰好重建一次。
+        {
+            let doc = run
+                .documents
+                .active_mut()
+                .and_then(|b| b.opened.doc.as_mut())
+                .unwrap();
+            doc.insert(0, b"new\n").unwrap();
+            doc.end_edit();
+        }
+        assert!(
+            ensure_minimap_density(&mut run, true, 6, 4),
+            "编辑之后必须重建"
+        );
+        assert_eq!(run.minimap_cache.builds, 2);
+        // 关掉 minimap 之后连检查都不该构建。
+        assert!(!ensure_minimap_density(&mut run, false, 6, 4));
+        assert_eq!(run.minimap_cache.builds, 2);
+        drop(gate);
+    }
+
+    /// minimap 的进程级开关 / 宽度在测试间还原，避免并行测试互相污染。
+    struct MinimapGuard {
+        on: bool,
+        width: i32,
+    }
+    impl MinimapGuard {
+        fn new() -> Self {
+            Self {
+                on: crate::minimap::enabled(),
+                width: crate::minimap::width_setting(),
+            }
+        }
+    }
+    impl Drop for MinimapGuard {
+        fn drop(&mut self) {
+            crate::minimap::set_enabled(self.on);
+            crate::minimap::set_width(self.width);
+        }
+    }
+
+    #[test]
+    fn settings_edit_minimap_applies_immediately_persists_and_survives_restart() {
+        // **切片 H3**：设置页 → 全局立即生效 → 原子写回 → 重启恢复（同一套 schema 读）。
+        let gate = with_cell_test();
+        let _guard = MinimapGuard::new();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "settings-edit-minimap",
+            ".txt",
+            b"aa\n",
+        );
+        let mut run = run_with_one_document(&file);
+        let dir = projectdocs_testutil::TempDir::new("shell/app", "settings-edit-minimap");
+        let path = dir.path().join("settings.txt");
+        std::fs::write(&path, "minimap=true\nminimap.width=90\n").unwrap();
+        let hwnd = open_settings_at(&mut run, path.clone());
+
+        settings_query(&mut run, hwnd, "minimap");
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Activate));
+        assert_eq!(
+            run.settings.as_ref().unwrap().selected_item().unwrap().key,
+            "minimap"
+        );
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Adjust(1)));
+        assert!(!crate::minimap::enabled(), "立即生效");
+        assert!(std::fs::read_to_string(&path).unwrap().contains("minimap=false"));
+
+        // 重新打开页面 = 清空查询（之前的焦点在列表上，字符不会进搜索框）。
+        let hwnd = open_settings_at(&mut run, path.clone());
+        settings_query(&mut run, hwnd, "minimap.width");
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Activate));
+        // 查询是子串匹配（`minimap` 也是命中），移到精确的那一项。
+        for _ in 0..4 {
+            if run
+                .settings
+                .as_ref()
+                .and_then(|p| p.selected_item())
+                .is_some_and(|item| item.key == "minimap.width")
+            {
+                break;
+            }
+            run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Move(1)));
+        }
+        assert_eq!(
+            run.settings.as_ref().unwrap().selected_item().unwrap().key,
+            "minimap.width"
+        );
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Adjust(1)));
+        assert_eq!(crate::minimap::width_setting(), 91, "立即生效");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("minimap.width=91"), "{text}");
+        // 「重启」= 同一份设置文件被启动路径重新读一次（`startup_prefs` 用的就是
+        // 这两个函数）：关和 91 都要读回来。
+        let settings = crate::settings::Settings::parse(&text);
+        assert!(
+            !crate::settings_schema::bool_or(&settings, "minimap", true),
+            "重启后必须读回关：{text}"
+        );
+        assert_eq!(
+            crate::settings_schema::int_or(&settings, "minimap.width", 90),
+            91
+        );
+        drop(gate);
+    }
+
+    #[test]
+    fn an_out_of_range_minimap_width_falls_back_to_default_with_a_visible_reason() {
+        // **切片 H3 / 非法值**：越界 / 非数字都按默认值，页面来源标「非法值」。
+        let gate = with_cell_test();
+        let _guard = MinimapGuard::new();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "settings-minimap-invalid",
+            ".txt",
+            b"aa\n",
+        );
+        let mut run = run_with_one_document(&file);
+        let dir = projectdocs_testutil::TempDir::new("shell/app", "settings-minimap-invalid");
+        let path = dir.path().join("settings.txt");
+        std::fs::write(&path, "minimap.width=999\nminimap=maybe\n").unwrap();
+        let hwnd = open_settings_at(&mut run, path.clone());
+        settings_query(&mut run, hwnd, "minimap.width");
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Activate));
+        for _ in 0..4 {
+            if run
+                .settings
+                .as_ref()
+                .and_then(|p| p.selected_item())
+                .is_some_and(|item| item.key == "minimap.width")
+            {
+                break;
+            }
+            run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Move(1)));
+        }
+        let item = run.settings.as_ref().unwrap().selected_item().unwrap();
+        assert_eq!(item.key, "minimap.width");
+        assert_eq!(item.value, "90 px", "越界值按默认 90");
+        assert_eq!(item.source, crate::settings_page::Source::Invalid);
+        assert!(item.invalid_reason().unwrap().contains("默认值"));
+        // 启动路径（`int_or`）与页面同一条判据。
+        let settings = crate::settings::Settings::parse("minimap.width=999\nminimap=maybe\n");
+        assert_eq!(
+            crate::settings_schema::int_or(&settings, "minimap.width", 90),
+            90
+        );
+        assert!(crate::settings_schema::bool_or(&settings, "minimap", true));
+        // 重新打开页面再查 `minimap`（清空上一个查询），第一项就是开关本身。
+        let hwnd = open_settings_at(&mut run, path.clone());
+        settings_query(&mut run, hwnd, "minimap");
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Home));
+        let item = run.settings.as_ref().unwrap().selected_item().unwrap();
+        assert_eq!(item.key, "minimap");
+        assert_eq!(item.source, crate::settings_page::Source::Invalid);
+        drop(gate);
+    }
+
+    #[test]
+    fn preview_edges_and_minimap_drags_do_not_touch_the_document_state() {
+        // **切片 H2/H5**：预览右缘那 14 px 与底部 10 px 归预览；拖动 minimap 只滚动，
+        // 不改光标 / 选区 / 折叠 / 书签。
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "minimap-hit",
+            ".md",
+            b"# A\n\nbody\nmore\n",
+        );
+        let mut run = run_with_preview(&file);
+        let hwnd = HWND(std::ptr::null_mut());
+        with_cell(|c| {
+            let s = c.state.as_mut().unwrap();
+            // 旧的「按整窗算」几何：滚动条盖在预览右缘、水平条压在预览底部。
+            s.preview_last_layout.panel = Some(crate::preview::Rect {
+                left: 300,
+                top: 100,
+                right: 700,
+                bottom: 500,
+            });
+            s.scrollbar_last = Some(crate::scrollbar::Layout {
+                track: crate::scrollbar::Rect {
+                    left: 686,
+                    top: 0,
+                    right: 700,
+                    bottom: 500,
+                },
+                thumb: crate::scrollbar::Rect {
+                    left: 688,
+                    top: 0,
+                    right: 698,
+                    bottom: 50,
+                },
+            });
+            s.hscrollbar_last = Some(crate::scrollbar::Layout {
+                track: crate::scrollbar::Rect {
+                    left: 0,
+                    top: 490,
+                    right: 800,
+                    bottom: 500,
+                },
+                thumb: crate::scrollbar::Rect {
+                    left: 0,
+                    top: 492,
+                    right: 100,
+                    bottom: 498,
+                },
+            });
+        });
+        let offset = |run: &WindowRun| {
+            run.documents
+                .active()
+                .and_then(|b| b.editing.as_ref())
+                .map(|e| e.editor.offset())
+                .unwrap()
+        };
+        let before = offset(&run);
+        // 预览右缘那一列：旧几何里滚动条也在，但预览必须赢。
+        apply_click(hwnd, &mut run, 695, 200, 1, false, false, false, false);
+        assert_eq!(offset(&run), before, "预览右缘的点击不能落到正文");
+        // 预览底部 10 px：旧几何里水平条也在，但预览必须赢。
+        apply_click(hwnd, &mut run, 400, 495, 1, false, false, false, false);
+        assert_eq!(offset(&run), before, "预览底部的点击不能落到正文");
+
+        // 拖动 minimap：只滚动，不改光标 / 折叠 / 书签。
+        with_cell(|c| {
+            let s = c.state.as_mut().unwrap();
+            s.total_lines = 100;
+            s.viewport.page_rows = 20;
+            s.viewport.columns = 80;
+            s.minimap_rect = Some(crate::minimap::Rect {
+                left: 200,
+                top: 100,
+                right: 290,
+                bottom: 500,
+            });
+            s.minimap_viewport = Some(crate::scrollbar::Layout {
+                track: crate::scrollbar::Rect {
+                    left: 200,
+                    top: 100,
+                    right: 290,
+                    bottom: 500,
+                },
+                thumb: crate::scrollbar::Rect {
+                    left: 202,
+                    top: 100,
+                    right: 288,
+                    bottom: 180,
+                },
+            });
+        });
+        assert!(minimap_click(hwnd, &mut run, 240, 300, false), "按下归 minimap");
+        // 越界拖动仍然归 minimap（不把点击交回正文）。
+        assert!(
+            minimap_click(hwnd, &mut run, 9999, -50, true),
+            "拖动越界不改归属"
+        );
+        assert_eq!(offset(&run), before, "拖动 minimap 不改光标");
+        let state = with_cell(|c| {
+            let s = c.state.as_ref().unwrap();
+            (s.minimap_drag, s.scrollbar_drag, s.hscrollbar_drag)
+        });
+        assert_eq!(state, (true, false, false), "三种拖动互斥");
         drop(gate);
     }
 

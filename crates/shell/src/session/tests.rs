@@ -28,6 +28,7 @@ fn complete_session(root: &Path) -> Session {
         tree_open: true,
         outline_open: true,
         preview_open: true,
+        minimap_open: true,
     }
 }
 
@@ -52,6 +53,28 @@ fn an_empty_bookmark_table_writes_no_bookmarks_line() {
         "没有书签的会话必须与旧版本逐字节兼容：{encoded}"
     );
     assert_eq!(parse(&encoded).unwrap().bookmarks, vec![vec![], vec![]]);
+}
+
+#[test]
+fn the_minimap_switch_is_written_only_when_off_and_reads_back() {
+    // **切片 H3**：缺省开 = 不写行（旧版本逐字节兼容）；关过才写 `minimap 0`。
+    let session = complete_session(Path::new(r"C:\work"));
+    let encoded = text(&session);
+    assert!(
+        !encoded.contains("minimap "),
+        "默认开着的会话不该多出一行：{encoded}"
+    );
+    assert!(parse(&encoded).unwrap().minimap_open);
+
+    let mut off = complete_session(Path::new(r"C:\work"));
+    off.minimap_open = false;
+    let encoded = text(&off);
+    assert!(encoded.contains("minimap 0\n"), "{encoded}");
+    assert_eq!(parse(&encoded).unwrap().minimap_open, false);
+
+    // 旧格式（没有这一行）也读成开。
+    let legacy = "active 0\nC:\\a\\main.rs\n";
+    assert!(parse(legacy).unwrap().minimap_open);
 }
 
 #[test]

@@ -161,6 +161,9 @@ pub(super) fn blank<'a>(theme: &'a Theme, status: &'a [u16], rows: &'a [Rendered
         findall: None,
         outline: None,
         preview: None,
+        // **切片 H**：缺省不画 minimap —— 既有那批像素断言测的仍是
+        // 「右栏宽度为 0、正文列数不变」的路径。
+        minimap: None,
         settings: None,
         history: None,
         // **阶段六批次 1**：缺省不画 chrome（= `--chrome=classic`），
@@ -1445,7 +1448,235 @@ fn vertical_scrollbar_paints_track_and_thumb() {
     );
 }
 
-// ── 10. 正文 y 原点（阶段六坐标收口的回归断言）────────────────────────────
+/// **切片 H1/H2**：右栏几何只有一个来源 —— 预览关 / 预览开 / 侧栏开三种组合。
+///
+/// # 红法
+///
+/// 把 `draw_frame` 里的滚动条起点从 `editor_right` 改回 `w`：预览开着时
+/// `stats.scrollbar.track.right` 变成 1200（预览右缘），第一条断言红；把
+/// `minimap::gutter` 的 `text_right` 改成 `editor_right`，第三条（minimap 像素）
+/// 会被正文行盖住而红。
+#[test]
+fn the_right_gutter_keeps_preview_pixels_and_ends_at_editor_right() {
+    let theme = Theme::ALL[0];
+    let status = to_wide("ok");
+    let rows = vec![row("hello")];
+
+    // ① 预览关 + minimap 关：与切片 H 之前逐字节相同。
+    let mut frame = blank(&theme, &status, &rows);
+    frame.scroll_total = 100;
+    let (_canvas, stats) = render(&frame, 800, 400);
+    assert_eq!(stats.editor_right, 800);
+    assert_eq!(stats.text_right, 800);
+    assert_eq!(stats.minimap_rect, None);
+    assert_eq!(
+        stats.scrollbar.map(|bar| bar.track.right),
+        Some(800),
+        "预览关、minimap 关时滚动条仍在客户区右缘"
+    );
+
+    // ② 预览开（1200 宽才分得出 560 px 的预览面板）+ minimap 开。
+    let layout = crate::preview::layout(1200, 400, 34, 0, 24, 1.0);
+    let panel_rect = layout.panel.expect("1200 宽必须分屏");
+    assert_eq!(panel_rect.left, 640);
+    let panel = super::PreviewPanel {
+        panel: Some(panel_rect),
+        title: to_wide("预览：README.md"),
+        header_height: layout.header_height,
+        rows: Vec::new(),
+        first_row: 0,
+        scroll: 0,
+        total_rows: None,
+        empty_reason: Some("（空）"),
+        links: Vec::new(),
+        selected_link: None,
+    };
+    let buckets: std::sync::Arc<[crate::minimap::Bucket]> = std::sync::Arc::from(vec![
+        crate::minimap::Bucket {
+            indent: 4,
+            width: 20,
+            blank: false,
+            folded: false,
+        };
+        20
+    ]);
+    let minimap = super::MinimapPanel {
+        width: 90,
+        buckets,
+        total_lines: 1000,
+        top_line: 500,
+        visible_rows: 20,
+        proportional: false,
+        folds: std::sync::Arc::from(Vec::<(u64, u64)>::new()),
+    };
+    let mut frame = blank(&theme, &status, &rows);
+    frame.preview = Some(&panel);
+    frame.minimap = Some(&minimap);
+    frame.scroll_total = 1000;
+    let (canvas, stats) = render(&frame, 1200, 400);
+
+    assert_eq!(stats.editor_right, 640, "正文区右缘 = 预览左缘");
+    let bar = stats.scrollbar.expect("总行数 > 一屏时必须画滚动条");
+    assert_eq!(bar.track.right, stats.editor_right, "轨道右缘 == editor_right");
+    assert_eq!(bar.track.left, 640 - crate::scrollbar::WIDTH);
+    let mm = stats.minimap_rect.expect("minimap 必须画出来");
+    assert_eq!(mm.right, bar.track.left, "minimap 右侧正好让出垂直条");
+    assert_eq!(mm.left, bar.track.left - 90);
+    assert_eq!(stats.text_right, mm.left, "正文排版不得进入 minimap");
+    // **不覆盖预览的任何像素**：两个右栏矩形都在预览左边。
+    assert!(bar.track.right <= panel_rect.left);
+    assert!(mm.right <= panel_rect.left);
+    // 预览自己的底色仍在（取预览中部一个像素）。
+    assert_eq!(
+        canvas.at(panel_rect.left + 100, panel_rect.top + 200),
+        rgb(theme.ui.tree_bg),
+        "预览的面板底必须完整，不被右栏盖住"
+    );
+
+    // ③ 侧栏开：水平条从侧栏右缘起，垂直条仍在 editor_right。
+    let mut frame = blank(&theme, &status, &rows);
+    frame.left_edge = 240;
+    frame.scroll_total = 100;
+    frame.scroll_columns = 200;
+    frame.visible_columns = 80;
+    let (_canvas, stats) = render(&frame, 800, 400);
+    let bar = stats.hscrollbar.expect("超宽时必须有水平条");
+    assert_eq!(bar.track.left, 240, "水平条从侧栏右缘起（不再压侧栏底部）");
+    assert_eq!(bar.track.right, stats.editor_right);
+    assert_eq!(
+        stats.scrollbar.map(|s| s.track.right),
+        Some(800),
+        "侧栏不改变正文区右缘"
+    );
+}
+
+/// **切片 H1**：minimap 关着时正文可用列数与「没有这个功能」**完全相同**。
+///
+/// # 红法
+///
+/// 在 `minimap::gutter` 的 `show == false` 分支里把 `text_right` 改成
+/// `editor_right - minimap_width`：这里的 `columns_per_row` 会少 11 列。
+#[test]
+fn turning_the_minimap_off_restores_the_full_grid() {
+    let theme = Theme::ALL[0];
+    let rows = vec![row("hello")];
+    let before = {
+        let frame = blank(&theme, &[], &rows);
+        let (_c, stats) = render(&frame, 800, 400);
+        stats.columns_per_row
+    };
+    let buckets: std::sync::Arc<[crate::minimap::Bucket]> =
+        std::sync::Arc::from(vec![crate::minimap::Bucket::default(); 10]);
+    let minimap = super::MinimapPanel {
+        width: 90,
+        buckets,
+        total_lines: 100,
+        top_line: 0,
+        visible_rows: 20,
+        proportional: false,
+        folds: std::sync::Arc::from(Vec::<(u64, u64)>::new()),
+    };
+    let mut on = blank(&theme, &[], &rows);
+    on.minimap = Some(&minimap);
+    let (_c, on_stats) = render(&on, 800, 400);
+    assert!(
+        on_stats.columns_per_row < before,
+        "minimap 开着时正文列数必须变少（{} vs {}）",
+        on_stats.columns_per_row,
+        before
+    );
+    assert_eq!(on_stats.text_right, 800 - 90 - crate::scrollbar::WIDTH);
+    // 关掉（blank 的默认）时逐字节回到原值。
+    let frame = blank(&theme, &[], &rows);
+    let (_c, off_stats) = render(&frame, 800, 400);
+    assert_eq!(off_stats.columns_per_row, before);
+    assert_eq!(off_stats.text_right, off_stats.editor_right);
+}
+
+/// **切片 H4/H5**：minimap 画出桶与视口框，且视口框的位置与 `top_line` 成比例。
+#[test]
+fn minimap_pixels_show_buckets_and_a_proportional_viewport_frame() {
+    let theme = Theme::ALL[0];
+    let rows = vec![row("hello")];
+    let buckets: std::sync::Arc<[crate::minimap::Bucket]> = std::sync::Arc::from(
+        (0..40)
+            .map(|i| crate::minimap::Bucket {
+                indent: (i % 8) as u16,
+                width: 60,
+                blank: false,
+                folded: false,
+            })
+            .collect::<Vec<_>>(),
+    );
+    let minimap = super::MinimapPanel {
+        width: 90,
+        buckets,
+        total_lines: 4000,
+        top_line: 2000,
+        visible_rows: 40,
+        proportional: false,
+        folds: std::sync::Arc::from(Vec::<(u64, u64)>::new()),
+    };
+    let mut frame = blank(&theme, &[], &rows);
+    frame.minimap = Some(&minimap);
+    frame.scroll_total = 4000;
+    let (canvas, stats) = render(&frame, 800, 400);
+    let star = stats.minimap_rect.expect("minimap 必须画出来");
+    let viewport = stats.minimap_viewport.expect("视口框必须画出来");
+    assert_eq!(viewport.track.left, star.left);
+    assert_eq!(viewport.track.right, star.right);
+    assert!(
+        viewport.thumb.top > star.top && viewport.thumb.bottom < star.bottom,
+        "滚到中间时视口框不贴顶也不贴底"
+    );
+    // 视口框是 current_line_edge；桶是 gutter_fg；底是 gutter_bg。
+    assert_eq!(
+        canvas.at(viewport.thumb.left + 1, viewport.thumb.top + 2),
+        rgb(theme.ui.current_line_edge)
+    );
+    let bucket_y = star.top + 1;
+    assert_eq!(
+        canvas.at(star.left + 1, bucket_y),
+        rgb(theme.ui.gutter_fg),
+        "第 0 个桶必须画出方块"
+    );
+    assert_eq!(stats.minimap_rows_drawn, 40);
+    // 关掉时不画、也不产生命中矩形。
+    let frame = blank(&theme, &[], &rows);
+    let (_c, off) = render(&frame, 800, 400);
+    assert_eq!(off.minimap_rect, None);
+    assert_eq!(off.minimap_viewport, None);
+}
+
+/// **切片 H1**：200% DPI 下右栏宽度按缩放走 —— 轨道仍贴 `editor_right`。
+#[test]
+fn the_right_gutter_scales_with_dpi() {
+    let theme = Theme::ALL[0];
+    let rows = vec![row("hello")];
+    let buckets: std::sync::Arc<[crate::minimap::Bucket]> =
+        std::sync::Arc::from(vec![crate::minimap::Bucket::default(); 10]);
+    let minimap = super::MinimapPanel {
+        width: 180, // 90 逻辑像素 × 2
+        buckets,
+        total_lines: 100,
+        top_line: 0,
+        visible_rows: 20,
+        proportional: false,
+        folds: std::sync::Arc::from(Vec::<(u64, u64)>::new()),
+    };
+    let mut frame = blank(&theme, &[], &rows);
+    frame.minimap = Some(&minimap);
+    frame.scroll_total = 100;
+    let (_c, stats) = render_scaled(&frame, 1600, 800, 2.0);
+    assert_eq!(stats.editor_right, 1600);
+    let bar = stats.scrollbar.expect("有总行数时必须画");
+    assert_eq!(bar.track.right, 1600);
+    let mm = stats.minimap_rect.expect("minimap 必须画出来");
+    assert_eq!(mm.right, bar.track.left);
+    assert_eq!(mm.width(), 180);
+}
+
+
 
 /// **修复回归**：`FrameStats::text_top` 必须等于正文真正的绘制原点。
 ///

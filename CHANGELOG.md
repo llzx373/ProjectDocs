@@ -6,6 +6,43 @@
 
 ## [未发布]
 
+### 新增：编辑器右栏（ROADMAP 切片 H：滚动条收口 + minimap）
+
+- **H1 右栏几何只有一个来源**：新增纯逻辑模块 `crates/shell/src/minimap.rs`。`minimap::gutter`
+  从「预览左缘（预览关着 = 客户区右缘）」扣出 `[minimap][垂直滚动条]`，给出
+  `editor_right` / `text_right` / 两个矩形；`view::draw_frame` 的正文列数、滚动条轨道、
+  水平条范围与像素断言全部读它。`FrameStats` 新增 `editor_right` / `text_right` /
+  `minimap_rect` / `minimap_viewport`。minimap 关着时 `text_right == editor_right` ——
+  与切片 H 之前**逐字节等价**。
+- **H2 滚动条收口**：垂直条落在 `[editor_right - scrollbar.width, editor_right)`，
+  水平条落在 `[left_edge, editor_right)`；预览开着时两条都在预览左侧，**不覆盖预览任何
+  像素**；侧栏底部不再被水平条压住。命中顺序改为「chrome → 预览 → minimap → 滚动条」，
+  命中矩形仍只取上一帧 `FrameStats`。`wrap` 开时水平条不画（`scroll_columns_for` 纯函数）。
+- **H3 可开关的 minimap**：设置项 `minimap`（开关，缺省 `true`）与 `minimap.width`
+  （60–160，缺省 90）进 `settings_schema` 与设置页（「文件树 / 大纲 / 预览」分类），
+  从 `planned` 改为可改。菜单栏「查看」、命令面板、设置页、`Ctrl+Alt+M` 四处同源；
+  改完立即重排 + 原子写回；会话恢复按工作区记住开关（默认开不写行，旧版本逐字节兼容）。
+- **H4 有界渲染**：桶数 = 右栏高度 / 3（≤ 512）；行 → 桶只用 `total_lines`；每桶只读一行
+  开头 256 B，重建上界 **≤ 64 KiB / ≤ 512 次采样**。`Document` 新增 `revision()` /
+  `instance()`（提交编辑 / 撤销 / 重做 / 放弃事务时 +1），密度层按它缓存：**滚动 N 次
+  重建 0 次**，只有打开 / 编辑 / 重载 / 改尺寸才重建。超界按已有桶保守外推并标注。
+- **H5 交互**：视口框表示当前一屏；点击 / 拖动走 `scrollbar::line_at_y` 同一反向映射；
+  minimap 上滚滚轮滚动正文；`minimap_drag` 与 `scrollbar_drag` / `hscrollbar_drag`
+  互斥，鼠标抬起统一清空；拖动越界不改变归属。拖动不改变光标 / 选区 / 折叠 / 书签。
+- **H6 降级与边界**：正文区窄于 `minimap.width × 3` 时不画并在状态栏说明；超长行占比
+  超过 1/4 退化为比例条；采样预算不足按已有桶外推；折叠区画淡带；软换行不改变桶映射；
+  纯预览页（G3）没有右栏；首版不接语法高亮、不做全文密度图。
+- **UI 验收**：新增内存 DIB 像素断言 4 条（预览关 / 预览开 / 侧栏开三组几何 + 轨道右缘、
+  minimap 关掉时列数恢复、桶与视口框像素、200% DPI 右栏宽度），以及应用层命中 / 设置 /
+  会话 / 密度层重建计数断言。**红法**：把滚动条起点改回整窗 → 预览右缘断言红；去掉
+  `Cache::fresh_for` 的版本判断 → 「滚动 20 次重建 0 次」红；把 `text_right` 改成
+  `editor_right` → minimap 像素被正文盖住、列数断言红。
+- **基准**：`minimap_1gib_scroll_bench`（默认 `#[ignore]`）在 1 GiB 上量密度层构建
+  耗时 / 读量 / 采样次数与 100 帧的 p50 / p99；断言密度层只构建 1 次、每帧读量与
+  文件大小无关。**本机实测（release）**：密度层构建 **4,661 µs**、读 **51,200 B**、
+  采样 **200** 次；滚动 100 帧 **minimap 关 p50 133 µs / p99 227 µs，开 p50 133 µs /
+  p99 227 µs**，每帧读 **131,072 B**（与关着时相同）。复跑命令见模块文档。
+
 ### 新增：编辑顺手（ROADMAP 切片 D：右键菜单 / 行操作 / 自动缩进 / 编码转换）
 
 - **D1 正文右键菜单**：在正文上按右键弹出九项（剪切 / 复制 / 粘贴 / 全选 / 转到行 /

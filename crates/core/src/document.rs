@@ -118,8 +118,31 @@ pub struct Document {
     /// 它只数**真的进了调用方缓冲**的字节，不数映射窗口的地址空间，也不数
     /// `line_reads` / `undo_reads` 那两笔账（那两笔各有各的判据）。
     read_bytes: u64,
+    /// **ROADMAP 切片 H4**：内容版本。
+    ///
+    /// 每次**用户可见的内容**变化（提交编辑、撤销、重做、放弃事务）都 +1。
+    /// 切片 H 的 minimap 密度层按它缓存：滚动时它不变，于是「滚动只移动视口框，
+    /// 不重建密度层」是一条**可断言**的性质（`minimap::Cache::fresh_for`）。
+    ///
+    /// 为什么不复用 `undo_cursor` / `undo_depth`：`(深度, 游标)` 在
+    /// 「编辑 → 撤销 → 再编辑」之后可以回到同一个值，而内容不同。
+    revision: u64,
+    /// **ROADMAP 切片 H4**：文档实例号（每个 `Document::open` 一个）。
+    ///
+    /// 外部重载会**新建**一个 `Document`（新实例 = 新 id），于是「重载后内容变了
+    /// 但版本仍是 0」不会让 minimap 继续用旧密度层。
+    instance: u64,
     path: PathBuf,
     options: OpenOptions,
+}
+
+/// **ROADMAP 切片 H4**：下一个文档实例号。
+///
+/// 进程内单调；回绕只可能发生在 2^64 次打开之后，而缓存键还带 `revision`，
+/// 所以回绕不构成正确性问题（宁可重建）。
+fn next_instance() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 impl Document {
@@ -164,9 +187,26 @@ impl Document {
             line_reads: 0,
             undo_reads: 0,
             read_bytes: 0,
+            revision: 0,
+            instance: next_instance(),
             path: path.to_path_buf(),
             options,
         })
+    }
+
+    /// **ROADMAP 切片 H4**：内容版本（每次内容变化 +1）。
+    ///
+    /// 见字段文档：切片 H 的 minimap 密度层按它缓存。它是 `&self` 的 O(1) 查询，
+    /// 所以「滚动帧检查一次缓存是否还有效」不会读任何字节。
+    #[inline]
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// **ROADMAP 切片 H4**：文档实例号（每个 `Document::open` 一个）。
+    #[inline]
+    pub fn instance(&self) -> u64 {
+        self.instance
     }
 
     /// 文档**当前可见**的字节数 —— 包含未提交事务里的改动。
@@ -406,6 +446,7 @@ impl Document {
             self.undo.push_unit(entry);
             self.refresh_dirty();
         }
+        self.revision = self.revision.wrapping_add(1);
         Some(report)
     }
 
@@ -436,6 +477,7 @@ impl Document {
         );
         // 没有撤销单元可比较，脏标记只能直接置真。
         self.dirty = true;
+        self.revision = self.revision.wrapping_add(1);
         Some(report)
     }
 
@@ -663,7 +705,12 @@ impl Document {
     /// 修改缓冲里的字节**不回收**：可能有更早提交的片段仍然引用其中一段
     /// （`AddBuffer` 是只追加的，见那个模块的说明）。
     pub fn rollback_edit(&mut self) {
+        let had_edits = self.txn.as_ref().is_some_and(|txn| !txn.is_empty());
         self.txn = None;
+        if had_edits {
+            // 用户看到的内容回到了事务之前 —— 对 minimap 的密度层也是一次变化。
+            self.revision = self.revision.wrapping_add(1);
+        }
     }
 
     // ── P3：撤销 / 重做 ────────────────────────────────────────────────
@@ -702,6 +749,7 @@ impl Document {
         // 撤销之后光标位置变了，「当前输入批次」自然结束：下一次输入是新批次。
         self.bump_batch();
         self.refresh_dirty();
+        self.revision = self.revision.wrapping_add(1);
         Ok(Some(range))
     }
 
@@ -721,6 +769,7 @@ impl Document {
         apply_ops(&mut self.pieces, &self.add, entry.redo_ops(), base);
         self.bump_batch();
         self.refresh_dirty();
+        self.revision = self.revision.wrapping_add(1);
         Ok(Some(range))
     }
 

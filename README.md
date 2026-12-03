@@ -127,6 +127,14 @@
   预览链接可点击或用 Tab/Enter 打开；外部协议不联网；工作区外目标只读且根不变，
   大文档滚动读量**恒定 75,776 B**）+ **预览跟随正文滚动**（单向）+ **本地 PNG/JPEG 图片**
   （后台可取消读取/解码，16 MiB 文件、16M 像素与 64 MiB 缓存上限；失败有可见降级）；
+- **编辑器右栏（ROADMAP 切片 H）**：正文右缘统一为 `[minimap][垂直滚动条]`，预览开着时
+  右栏在**预览左侧**、不覆盖预览任何像素；水平条只覆盖正文区（侧栏底部归侧栏）。
+  minimap 可开关（`Ctrl+Alt+M` / 查看菜单 / 命令面板 / 设置页四处同源，`minimap` +
+  `minimap.width` 立即生效并原子写回），按**桶采样**绘制（**不读全文**：≤ 64 KiB /
+  ≤ 512 次采样，每桶 256 B；1 GiB 实测密度层构建 **4.7 ms / 51,200 B / 200 次**），
+  密度层按文档版本缓存（**滚动只移动视口框**，1 GiB 滚动 p50 **133 µs**、p99 **227 µs**，
+  开 / 关同阶），点击 / 拖动跳转复用 `scrollbar::line_at_y`；超长行占比过高退化为比例条、
+  正文过窄时隐藏，两种降级都在状态栏说明；折叠区画成淡带、软换行不改变桶映射；
 - **`--diff <a> <b>`**（阶段四 2.1）：行级统一 diff 到 stdout，不开窗口，成功即退出 0；
   **1 GiB vs 1 GiB 峰值额外内存 2 MiB**（相同文件与只改一字节都是）——先做字节级
   前后缀裁剪，中间段才建行表。`--json` 给同一份 diff + 统计；中间段超过 12M 行时
@@ -149,9 +157,9 @@
   `--pipe-cmd` 可重复、参数原样传递；
 - **设置页面**（`Ctrl+,`，SETTINGS-PLAN P1/P2）：自绘模态页按 **9 个分类**列出全部设置项的
   **当前值 + 来源**（环境变量 / 设置文件 / 默认值 / 当前会话 / 内置常量 / 未接线），顶部搜索
-  按「键名 / 值 / 说明 / 分类名」过滤、分类列带匹配数；**设置页有 44 项可以直接改**（另有 `keymap.custom` 在设置文件里写、页面只读显示摘要，需重启）：
+  按「键名 / 值 / 说明 / 分类名」过滤、分类列带匹配数；**设置页有 46 项可以直接改**（另有 `keymap.custom` 在设置文件里写、页面只读显示摘要，需重启）：
   `theme` / `wrap` / `match_brackets` / `mouse_wheel_lines` / `caret_blink_ms` / `show_line_numbers` /
-  `scrollbar.width`（立即生效）、`show_status_bar` / `font.size` / `font.line_height` / `font.family`（重启生效）、
+  `scrollbar.width` / `minimap` / `minimap.width`（立即生效）、`show_status_bar` / `font.size` / `font.line_height` / `font.family`（重启生效）、
   `indent.style` / `indent.width` / `reader.default_read_only` / `save_encoding_target` / `save_eol_target`（下次打开生效）、`convert_limit_mb`（下次保存生效）、`backup_on_exit` / `backup_keep_days` / `trim_trailing_whitespace_on_save` / `ensure_final_newline` / `auto_save` / `auto_save_ms` / `recent.max` / `tree.refresh_on_activate` / `search.default_case_sensitive` / `search.default_whole_word` / `search.default_regex` / `tabs.close_button` / `sidebar.width` / `preview.width` / `preview.sync_scroll` / `search.max_hits` / `tabs.show_single` / `tabs.max_visible` / `tree.respect_gitignore` / `outline.max_bytes` / `sidebar.show_hidden` / `window.remember_geometry`（立即生效）、`restore_session`（重启生效）——
   `←→` 改值、`Backspace` 恢复默认，**即时原子写回** `settings.txt`（失败不生效、状态栏
   说明原因）；其余项如实标「未接线」或「环境变量优先」。
@@ -172,8 +180,10 @@
 - **主题导入标准格式**（FR-4.4 后半句）：5 套内置已有，但要解析 `.json` tokenColors /
   `.tmTheme` 还没做；
 - **设置页的其余项**：P2 的 13 项、P3 的 8 项与 P4 的 20 项已全部交付；P5 的
-  `keymap.custom`（设置文件里写）与 `keymap.preset` 已接线；自动缩进、minimap 仍未
-  实现（页面上如实标「未接线」）；页面内编辑键位、JSON 导入导出等缺口见
+  `keymap.custom`（设置文件里写）与 `keymap.preset` 已接线；`Enter` 自动缩进已由
+  切片 D3 交付（**默认开启**），但设置项 **`auto_indent` 的开关仍未接线**（页面上
+  如实标「未接线」）；**minimap 已由 ROADMAP 切片 H 交付**（`minimap` /
+  `minimap.width` 可改并即时写回）；页面内编辑键位、JSON 导入导出等缺口见
   SETTINGS-PLAN §9；
 - **HTML / XML 标签名着色**：`<div>` 的 `div` 是默认色，只着色属性字符串与注释；
 - **2 个变体回落纯文本**（**Assembly**（助记符不是关键字，见「语法高亮」行的说明）/ **PlainText**）；
@@ -239,6 +249,12 @@
   （按各文件自己的编码写回、EOL 不动）；**无 BOM 的短 UTF-16** 会被既有编码识别判成
   二进制而跳过；未知编码、原样往返不一致、替换文本目标编码表示不了的都跳过。
 
+- **编辑器右栏的边界（切片 H）**：minimap 是**桶采样**缩略图（每桶读 256 B 窗口、
+  取窗口里第一条完整行；按字节比例取样，不做行定位），
+  首版**不接语法高亮**、**不做全文密度图**；单次重建硬上界 **≤ 64 KiB / ≤ 512 次采样**，
+  超界按已有桶保守外推并在状态栏标「已降级」；超长行（样本内超过 1/4 读不到换行）退化为
+  **比例条**；正文区窄于 `minimap.width × 3` 时不画；**hover 行号未实现**；纯预览页（G3）
+  还没有右栏；桶映射按缓冲行（软换行不改变它）；
 - **切片 D 的边界（编辑顺手）**：**多光标的行操作把全部光标覆盖的行合并成一个块**
   （不是每个光标各做一次）；行操作之后**选区收拢成光标**；一次行操作最多读写 **8 MiB** 的块，
   两侧邻居行各另有 **8 MiB** 上限；块还另有 **20 万行**的行数上限（块撞界会拒绝并说明；**邻居行超限时 `MoveUp`/`MoveDown` 不做任何改动**，这是已知边界）；**排序 / 去重 / trim / 大小写没有键位也没有
@@ -326,7 +342,7 @@
 | 多光标 / 列选择 | 19 条新测试（18 条 shell + 1 条 conformance）：插入 / 删除 / 缩进 / 撤销单元 / 合并 / 全选 / 列选择 | ✅ |
 | 软换行 × 折叠（光标/命中） | 5 条新测试（2 visual + 2 app + 1 conformance）：可见段表 / 上下移动 / 点击命中 | ✅ |
 | 软换行 × 折叠（滚动/refollow） | 1 条新 scroll 测试 + 扩展 app / conformance：`ToPosition` / 滚轮步长 / 跟随落点 | ✅ |
-| 自绘 UI 像素验收 | **17 条新测试**：`CreateDIBSection` + `draw_frame`，覆盖标签栏 / 树 / 浮层 / 结果 / 大纲 / 预览 / 光标 / 状态栏 / **菜单栏与弹出层** / **工具栏三态与收缩** / **单文档标题单元不跳** / **拖动落点线** / 五主题；抓到并修复「行号槽 / 正文覆盖 chrome」的真 bug | ✅ |
+| 自绘 UI 像素验收 | **21 条新测试**：`CreateDIBSection` + `draw_frame`，覆盖标签栏 / 树 / 浮层 / 结果 / 大纲 / 预览 / 光标 / 状态栏 / **菜单栏与弹出层** / **工具栏三态与收缩** / **单文档标题单元不跳** / **拖动落点线** / **右栏几何（预览关 / 开 / 侧栏开 / 200% DPI）与 minimap 像素** / 五主题；抓到并修复「行号槽 / 正文覆盖 chrome」的真 bug | ✅ |
 | 测试 | **1740 passed / 0 failed** | ✅ |
 
 ### 已实现 vs 未实现
@@ -343,7 +359,7 @@
 | 首屏渲染（GDI `ExtTextOutW`，CJK / Tab / emoji） | ✅ **已实现** | 25 行正文 + 行号 + 状态栏 |
 | 滚动（滚轮 / 键盘 / 自绘垂直与水平滚动条） | ✅ **已实现** | 帧 p50 123 µs；每帧读 128 KiB 且与文件大小无关；水平条与 `wrap` 互斥，`Shift+滚轮` 可水平滚 |
 | **命令面板**（NFR-3.2） | ✅ **已实现（D06）** | `Ctrl+Shift+P`，按中文标签/加速键过滤，`Enter` 走 `dispatch_command` 与菜单同一条路径 |
-| **设置页面**（SETTINGS-PLAN P1–P4 全部交付） | ✅ **已实现（P1 + P2 13 项 + P3 8 项 + P4 20 项）** | `Ctrl+,` 打开自绘**模态**页（占正文区、不盖状态栏）：左侧「全部 + 9 个分类」，右侧每项三列（键 / 当前值 / 来源），顶部搜索（键名 / 值 / 说明 / 分类名都能匹配，分类列带匹配数），底部说明行给出选中项的「它影响什么」+ 默认值 + **应用时机**（立即 / 下次打开 / 下次保存）。`↑↓` / `PgUp` `PgDn` / `Home` `End` 选行、`Tab` 在搜索 / 分类 / 列表之间循环、`←→` 在分类列切分类 / 在列表改值、`Backspace` 在列表恢复默认、`Ctrl+Backspace` 全部恢复默认、`Esc` 关闭；页面开着时字符与快捷键**一律不进正文**。**可改 44 项**（另有 `keymap.custom` 在设置文件里写、页面只读显示，需重启）：`theme` / `wrap` / `match_brackets` / `mouse_wheel_lines` / `caret_blink_ms` / `show_line_numbers` / `scrollbar.width`（立即生效）、`show_status_bar` / `font.size` / `font.line_height` / `font.family`（重启生效）、`indent.style` / `indent.width` / `reader.default_read_only` / `save_encoding_target` / `save_eol_target`（下次打开）、`convert_limit_mb`（下次保存）、`backup_on_exit` / `backup_keep_days` / `trim_trailing_whitespace_on_save` / `ensure_final_newline` / `auto_save` / `auto_save_ms` / `recent.max` / `tree.refresh_on_activate` / `search.default_case_sensitive` / `search.default_whole_word` / `search.default_regex` / `tabs.close_button` / `sidebar.width` / `preview.width` / `preview.sync_scroll` / `search.max_hits` / `tabs.show_single` / `tabs.max_visible` / `tree.respect_gitignore` / `outline.max_bytes` / `sidebar.show_hidden` / `window.remember_geometry`（立即生效）、`restore_session`（重启生效）；`keymap.preset`（需重启）。改完**即时原子写回** `settings.txt`（临时文件 + `ReplaceFileW`，保留注释与未知键），失败时页面保持原值与磁盘一致并在状态栏说明。环境变量优先 / 内置常量 / 未接线的项**如实标注原因**。首帧前读取有界小文件（主题 / 换行 / 滚轮行数 / 光标闪烁 / 行号槽 / 状态栏要立刻生效；≤ 64 KiB，超限按没有设置处理），打开页面时读完整设置。`--export-settings <路径>` 导出（带 `version`）、`--import-settings <路径>` 合并导入（未知键保留、非法值跳过），两者都不开窗口。像素验收 13 条（设置页 4 + 行号槽 2 + 状态栏 2 + 滚动条 1 + 字号 1 + 字体族 1 + 关闭格 1 + 单标签 1） |
+| **设置页面**（SETTINGS-PLAN P1–P4 全部交付） | ✅ **已实现（P1 + P2 13 项 + P3 8 项 + P4 20 项）** | `Ctrl+,` 打开自绘**模态**页（占正文区、不盖状态栏）：左侧「全部 + 9 个分类」，右侧每项三列（键 / 当前值 / 来源），顶部搜索（键名 / 值 / 说明 / 分类名都能匹配，分类列带匹配数），底部说明行给出选中项的「它影响什么」+ 默认值 + **应用时机**（立即 / 下次打开 / 下次保存）。`↑↓` / `PgUp` `PgDn` / `Home` `End` 选行、`Tab` 在搜索 / 分类 / 列表之间循环、`←→` 在分类列切分类 / 在列表改值、`Backspace` 在列表恢复默认、`Ctrl+Backspace` 全部恢复默认、`Esc` 关闭；页面开着时字符与快捷键**一律不进正文**。**可改 46 项**（另有 `keymap.custom` 在设置文件里写、页面只读显示，需重启）：`theme` / `wrap` / `match_brackets` / `mouse_wheel_lines` / `caret_blink_ms` / `show_line_numbers` / `scrollbar.width` / `minimap` / `minimap.width`（立即生效）、`show_status_bar` / `font.size` / `font.line_height` / `font.family`（重启生效）、`indent.style` / `indent.width` / `reader.default_read_only` / `save_encoding_target` / `save_eol_target`（下次打开）、`convert_limit_mb`（下次保存）、`backup_on_exit` / `backup_keep_days` / `trim_trailing_whitespace_on_save` / `ensure_final_newline` / `auto_save` / `auto_save_ms` / `recent.max` / `tree.refresh_on_activate` / `search.default_case_sensitive` / `search.default_whole_word` / `search.default_regex` / `tabs.close_button` / `sidebar.width` / `preview.width` / `preview.sync_scroll` / `search.max_hits` / `tabs.show_single` / `tabs.max_visible` / `tree.respect_gitignore` / `outline.max_bytes` / `sidebar.show_hidden` / `window.remember_geometry`（立即生效）、`restore_session`（重启生效）；`keymap.preset`（需重启）。改完**即时原子写回** `settings.txt`（临时文件 + `ReplaceFileW`，保留注释与未知键），失败时页面保持原值与磁盘一致并在状态栏说明。环境变量优先 / 内置常量 / 未接线的项**如实标注原因**。首帧前读取有界小文件（主题 / 换行 / 滚轮行数 / 光标闪烁 / 行号槽 / 状态栏要立刻生效；≤ 64 KiB，超限按没有设置处理），打开页面时读完整设置。`--export-settings <路径>` 导出（带 `version`）、`--import-settings <路径>` 合并导入（未知键保留、非法值跳过），两者都不开窗口。像素验收 13 条（设置页 4 + 行号槽 2 + 状态栏 2 + 滚动条 1 + 字号 1 + 字体族 1 + 关闭格 1 + 单标签 1） |
 | **保存格式 / 状态栏菜单**（E16） | ✅ **已实现** | `行 N` 段 → `Ctrl+G`；编码 / EOL 段 → 命令面板「保存格式」；语言段 → 完整语言列表手动覆盖。保存时按所选格式转码（目标只支持 UTF-8 / UTF-8 BOM / UTF-16 LE / UTF-16 BE；EOL 支持 LF/CRLF/CR；上限默认 1 GiB，可在 `%LOCALAPPDATA%\ProjectDocs\settings.txt` 写 `convert_limit_mb=…` 或用 `PDC_CONVERT_LIMIT_MB` 调整）。转码时前台显示进度条，**空格暂停 / Esc 取消**，也可点击进度框左半暂停/继续、右半取消 |
 | 跳转到行（`Ctrl+G`、`文件:行:列`） | ✅ **已实现** | 两者走同一条路径；无索引时显示 `≈` |
 | 跳到末尾（`Ctrl+End`） | ✅ **已实现** | 反向切行，**36 µs**，读 64 KiB |
@@ -626,9 +642,10 @@ R3 的实测（保留作对照）：8 MiB 首屏布局 128 µs、1 GiB 150 µs �
 | **`Ctrl+Shift+K`** | **删除当前行（块）** | 切片 D2；删到文件末行时连上一行的行尾一起删 |
 | **`Ctrl+/`** | **切换行注释** | 切片 D2；前缀按语言（`//` `#` `--` `%` `;` `!` `REM`），没有行注释的语言禁用并说明 |
 | **右键**（正文上） | **正文右键菜单** | 切片 D1；九项 + 三条行操作，禁用项在行右端写明原因；点外面 / `Esc` 关闭 |
-| **`Ctrl+,`** | **设置页开 / 关** | 分类 + 搜索 + 来源标注；`←→` 改值、`Backspace` 恢复默认、`Ctrl+Backspace` 全部恢复默认、`Esc` 关闭；可改 44 项并即时写盘；`--export-settings <路径>` 导出（带 `version`）、`--import-settings <路径>` 合并导入（未知键保留、非法值跳过），两者都不开窗口（SETTINGS-PLAN） |
+| **`Ctrl+,`** | **设置页开 / 关** | 分类 + 搜索 + 来源标注；`←→` 改值、`Backspace` 恢复默认、`Ctrl+Backspace` 全部恢复默认、`Esc` 关闭；可改 46 项并即时写盘；`--export-settings <路径>` 导出（带 `version`）、`--import-settings <路径>` 合并导入（未知键保留、非法值跳过），两者都不开窗口（SETTINGS-PLAN） |
 | **`Ctrl+Shift+O`** | **结构化侧栏开 / 关** | Markdown 显示标题树，代码文件显示符号树；点击跳转（4.1 / 切片 C2） |
 | **`Ctrl+Shift+V`** | **Markdown 自绘预览开 / 关** | 与正文滚动**单向**同步（4.3 / 4.4） |
+| **`Ctrl+Alt+M`** | **minimap 开 / 关**（ROADMAP 切片 H） | 与查看菜单 / 命令面板 / 设置页 `minimap` 同源；立即生效并原子写回 |
 | **`Shift+Alt+1` / `Shift+Alt+9` / `Shift+Alt+0`** | **折到一级 / 折全部 / 全展** | 面板开着时生效；与 C1 的代码折叠共用同一映射 |
 | **`Ctrl+Shift+[` / `Ctrl+Shift+]`** | **折 / 展光标所在当前层** | 代码是 `{}` / `begin-end` / 缩进的最内层块（切片 C1） |
 | **`F6`** | **阅读面板焦点 / 循环主题** | 在正文、树/大纲与预览间循环（C09/C11）；无阅读面板时循环 5 套主题（0.4） |

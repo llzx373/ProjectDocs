@@ -102,6 +102,9 @@ mod editor;
 // `opening_the_root_reads_exactly_one_directory`），而不是靠人读代码。
 // 见模块文档的「与标签栏的位置关系：垂直通道 ≠ 那条水平通道」。
 mod filetree;
+// **ROADMAP 切片 H（H1–H6）**：编辑器右栏（滚动条 + minimap）的纯几何与桶采样。
+// 零 Win32：`editor_right` 一条公式、桶采样双上界、降级规则都在 `cargo test` 里。
+mod minimap;
 // **批次 4.2（PLAN §6 / 4.2）**：按标题层级折叠 —— 「显示行 ↔ 缓冲行」的坐标层。
 // 折叠让某些缓冲行看不见，而全项目的坐标系都建立在「显示行 = 缓冲行」上。
 // 本模块是那张双向映射（`Folds`，前缀和 + 二次查，规模只与标题数有关）、折叠状态

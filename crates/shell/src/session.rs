@@ -40,6 +40,16 @@ pub struct Session {
     pub tree_open: bool,
     pub outline_open: bool,
     pub preview_open: bool,
+    /// **切片 H3**：minimap 开关。
+    ///
+    /// # 为什么缺省是 `true`（而 `Default` 派生的是 `false`）
+    ///
+    /// 设置项 `minimap` 缺省为开。旧会话没有这一行时按**开**处理（与设置缺省一致）；
+    /// 只有用户真的关过，才写一行 `minimap 0`。于是：
+    /// - 默认会话与旧版本**逐字节相同**（不会因为多一行让旧版本拒绝整份会话）；
+    /// - 关过 minimap 的会话被旧版本读到 `minimap` 行会整份拒绝（回默认），
+    ///   与 `bookmarks` 的兼容策略同一条。
+    pub minimap_open: bool,
 }
 
 impl Session {
@@ -98,6 +108,10 @@ pub fn text(session: &Session) -> String {
         u8::from(session.outline_open),
         u8::from(session.preview_open),
     );
+    // **切片 H3**：minimap 关着时才写（缺省开 —— 不写 = 开，旧版本也能读）。
+    if !session.minimap_open {
+        out.push_str("minimap 0\n");
+    }
     let mut fold_budget = MAX_FOLDS_TOTAL;
     for (index, path) in session.paths.iter().take(MAX_TABS).enumerate() {
         out.push_str("tab ");
@@ -170,6 +184,8 @@ pub fn parse(text: &str) -> Option<Session> {
     let mut session = Session {
         workspace: PathBuf::from(workspace),
         active,
+        // **切片 H3**：旧会话没有 `minimap` 行 → 缺省开（与设置项缺省一致）。
+        minimap_open: true,
         ..Session::default()
     };
     let mut current: Option<usize> = None;
@@ -188,6 +204,11 @@ pub fn parse(text: &str) -> Option<Session> {
         }
         if let Some(value) = line.strip_prefix("preview ") {
             session.preview_open = parse_flag(value)?;
+            continue;
+        }
+        // **切片 H3**：minimap 开关（可选行；缺省开）。
+        if let Some(value) = line.strip_prefix("minimap ") {
+            session.minimap_open = parse_flag(value)?;
             continue;
         }
         if let Some(path) = line.strip_prefix("tab ") {
@@ -284,6 +305,8 @@ fn parse_legacy(text: &str) -> Option<Session> {
     Some(Session {
         paths,
         active,
+        // 旧格式没有 minimap 行：按缺省开。
+        minimap_open: true,
         ..Session::default()
     })
 }

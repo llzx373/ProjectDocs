@@ -303,6 +303,24 @@ pub struct FrameStats {
     pub scrollbar: Option<crate::scrollbar::Layout>,
     /// **D02**：这一帧画出来的水平滚动条几何。
     pub hscrollbar: Option<crate::scrollbar::Layout>,
+    /// **切片 H1**：正文区右缘（预览关着 = 客户区右缘；预览开着 = 预览左缘）。
+    ///
+    /// 它是右栏几何的**唯一来源**：正文列数、滚动条轨道与像素断言都读它。
+    pub editor_right: i32,
+    /// **切片 H1**：正文排版可用到的右缘（minimap 关着时 = `editor_right`）。
+    pub text_right: i32,
+    /// **切片 H1**：这一帧画出来的 minimap 本体（**不含**右侧的垂直滚动条）。
+    ///
+    /// 与 `scrollbar` / `hscrollbar` 同一个用法：画在哪 = 点在哪。命中只读它，
+    /// 不允许按设置再算一遍。
+    pub minimap_rect: Option<crate::minimap::Rect>,
+    /// **切片 H5**：minimap 上的视口框（轨道 = minimap 本体）。
+    ///
+    /// 点击 / 拖动直接用这份 `Layout` 走 `minimap::line_at_y` —— 与滚动条共用
+    /// 同一个反向映射，不可能出现两套比例。
+    pub minimap_viewport: Option<crate::scrollbar::Layout>,
+    /// **切片 H4**：这一帧画出来的 minimap 桶数（0 = 没画）。
+    pub minimap_rows_drawn: usize,
     /// **E16**：状态栏各段的客户区 x 范围与文字（左→右）。
     pub status_segments: Vec<(i32, i32, String)>,
     /// **P1**：这一帧画出来的设置项行数（0 = 没画设置页）。
@@ -785,6 +803,12 @@ pub struct Frame<'a> {
     /// 调用、`body_right` 不被查询）—— 于是那一帧的绘制路径与 4.2 完全相同，
     /// `scroll` / `keystroke` 基准因此不可能受影响。
     pub preview: Option<&'a PreviewPanel>,
+    /// **切片 H1–H6**：编辑器右栏里的 minimap（`None` = 不画）。
+    ///
+    /// 与 [`Frame::preview`] 同一条纪律：`None` 时本文件里没有任何 minimap 分支
+    /// 会被走到，`editor_right` 也不扣它的宽度 —— 于是「关闭 minimap」的那一帧
+    /// 与切片 H 之前**逐字节等价**（正文列数、滚动条位置、水平条范围都不变）。
+    pub minimap: Option<&'a MinimapPanel>,
     /// **P1（SETTINGS-PLAN §6）**：设置页（`None` = 不画）。
     ///
     /// # 它是最上层的**页面**，但**不盖顶部通道**
@@ -1911,6 +1935,39 @@ pub struct PreviewLink {
     pub rect: crate::preview::Rect,
 }
 
+/// **切片 H4/H5**：minimap 这一帧要画的东西。
+///
+/// # 为什么它带**已经采好的桶**，而不是 `Document`
+///
+/// 与 `PreviewPanel::rows` 同一条纪律：绘制层只读主线程已经算好的那一屏事实。
+/// 密度层由 `app::refresh_minimap` 按文档版本缓存，滚动时**只移动视口框**；
+/// 绘制层拿到的是同一条 `&[Bucket]`，所以它不可能在 `WM_PAINT` 里读文件。
+///
+/// # `folds` 是折叠区间的**行号**
+///
+/// H6 要求「折叠区画成一条带」。折叠在 `total_lines` 的坐标系里是若干
+/// `[start, end)` 区间；绘制层按桶的首行判断它落在哪一段里，画一条整宽淡带。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MinimapPanel {
+    /// 本体宽度（物理像素；不含右侧垂直条）。
+    pub width: i32,
+    /// 每个桶一个样本（长度 = 这次构建的桶数）。
+    ///
+    /// `Arc<[…]>`：绘制镜像是每帧从 `AppState` clone 出来的，共享同一份
+    /// 只读桶表（滚动时 0 分配、0 拷贝 —— H4 的「滚动只移动视口框」）。
+    pub buckets: std::sync::Arc<[crate::minimap::Bucket]>,
+    /// 文档总行数（桶是谁的桶 —— 与 `Frame::scroll_total` 同一个数）。
+    pub total_lines: u64,
+    /// 当前视口顶行（画视口框用）。
+    pub top_line: u64,
+    /// 当前一屏可见行数。
+    pub visible_rows: u64,
+    /// 超长行占比过高 → 只画比例条。
+    pub proportional: bool,
+    /// 折叠区间（缓冲行号，`[start, end)`）。
+    pub folds: std::sync::Arc<[(u64, u64)]>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PreviewPanel {
     /// 整块面板的矩形（物理像素；`None` = 这一帧不画）。
@@ -2423,6 +2480,16 @@ struct Resources {
     /// 字段都要在 5 套主题里各调一次，而「预览的代码底」这件事没有任何一个主题会
     /// 想让它与其他 chrome 不同。
     preview_code_bg: Brush,
+    /// **切片 H4**：minimap 里的一个桶（`ui.gutter_fg`）。
+    ///
+    /// 与 `preview_code_bg` 同一条「不新开主题字段」的判断：缩略图的方块是
+    /// **次级信息**，`gutter_fg` 在 5 套主题里都是「比正文淡一档」的那一格。
+    minimap_fg: Brush,
+    /// **切片 H6**：折叠区的淡带（`ui.current_line_bg`）。
+    ///
+    /// 折叠区在 minimap 上不该与正文一样醒目：它是「这里被收起来了」的提示，
+    /// 而 `current_line_bg` 正是主题里「比底亮/深一档」的那一格。
+    minimap_fold: Brush,
     /// **阶段六批次 3**：菜单栏 / 工具栏的底（`ui.chrome_bg`）。
     chrome_bg: Brush,
     /// **阶段六批次 3**：菜单项 / 工具按钮 hover 的底。
@@ -2581,6 +2648,11 @@ impl Resources {
             // **批次 4.3**：预览代码块的底框（理由见字段文档）。
             preview_code_bg: Brush::solid(ui.gutter_bg)
                 .ok_or(DrawFault::NoResource("CreateSolidBrush(preview_code_bg)"))?,
+            // **切片 H4/H6**：minimap 的两把画刷（与上面同一条常驻理由）。
+            minimap_fg: Brush::solid(ui.gutter_fg)
+                .ok_or(DrawFault::NoResource("CreateSolidBrush(minimap_fg)"))?,
+            minimap_fold: Brush::solid(ui.current_line_bg)
+                .ok_or(DrawFault::NoResource("CreateSolidBrush(minimap_fold)"))?,
             // **阶段六批次 3**：菜单栏 / 弹出层的五把画刷。与其余资源同一条纪律 ——
             // 常驻建出来，`Resources::new` 的形状不随「这一帧画什么」变化。
             chrome_bg: Brush::solid(ui.chrome_bg)
@@ -3294,6 +3366,131 @@ fn body_segments(
     out
 }
 
+/// **切片 H4/H5/H6**：把 minimap 的桶画成缩略图。
+///
+/// # 画什么（顺序 = 层级）
+///
+/// ```text
+/// ① 本体底色：gutter_bg（与行号槽同色 —— 它是「次级信息」）
+/// ② 折叠区：整宽一条 current_line_bg 淡带（H6）
+/// ③ 每个桶：从「首个非空白列」起、按行宽画一个 gutter_fg 方块
+/// ④ 视口框：当前一屏（current_line_edge）—— 拖动/点击用的就是它
+/// ```
+///
+/// # 比例条降级
+///
+/// `panel.proportional`（超长行占比过高）时**不画缩进**，只在中线画一条
+/// 2 px 竖条 + 视口框 —— 用户仍能看见「还有多少、现在在哪」，但那不是
+/// 「假装完整」的缩略图（与状态栏那句原因配对）。
+///
+/// # 成本
+///
+/// 桶数 ≤ 512（`minimap::MAX_READS`），每个桶一次 `FillRect`；没有读文件、
+/// 没有查表、没有逐字符绘制。滚动帧的成本与文档大小无关。
+fn draw_minimap(
+    hdc: HDC,
+    res: &Resources,
+    panel: &MinimapPanel,
+    star: crate::minimap::Rect,
+    viewport: Option<&crate::scrollbar::Layout>,
+) {
+    if star.width() <= 0 || star.height() <= 0 {
+        return;
+    }
+    // ① 底色。铺满本体（含视口框之外的区域）。
+    let _ = fill(
+        hdc,
+        &res.gutter_bg,
+        RECT {
+            left: star.left,
+            top: star.top,
+            right: star.right,
+            bottom: star.bottom,
+        },
+    );
+    let row_h = crate::minimap::BUCKET_H.max(1);
+    let cell_h = (row_h - 1).max(1);
+    let buckets = &panel.buckets;
+    if panel.proportional || buckets.is_empty() {
+        // 比例条：一条 2 px 中线，表示「文档有多长」；视口框随后画。
+        let mid = star.left + star.width() / 2;
+        let _ = fill(
+            hdc,
+            &res.minimap_fg,
+            RECT {
+                left: (mid - 1).max(star.left),
+                top: star.top,
+                right: (mid + 1).min(star.right),
+                bottom: star.bottom,
+            },
+        );
+    } else {
+        // 列宽换算：90 px 上按 120 列铺满（缩进与行宽的相对比例才有意义）。
+        let span = (star.width() - 2).max(1) as f32;
+        let col_px = (span / 120.0).max(1.0);
+        let folds = &panel.folds;
+        let buckets_n = buckets.len();
+        for (index, bucket) in buckets.iter().enumerate() {
+            let y = star.top + index as i32 * row_h;
+            if y >= star.bottom {
+                break;
+            }
+            let line = crate::minimap::line_for_bucket(index, buckets_n, panel.total_lines);
+            if !folds.is_empty() {
+                // 折叠区间按起点有序（`app::refresh_minimap` 保证）；二分找
+                // 「最后一个 start ≤ line」的区间，再判它是否真的覆盖 line。
+                let at = folds.partition_point(|(start, _)| *start <= line);
+                let folded = at > 0 && line < folds[at - 1].1.max(folds[at - 1].0);
+                if folded {
+                    let _ = fill(
+                        hdc,
+                        &res.minimap_fold,
+                        RECT {
+                            left: star.left,
+                            top: y,
+                            right: star.right,
+                            bottom: (y + cell_h).min(star.bottom),
+                        },
+                    );
+                }
+            }
+            if bucket.blank || bucket.width == 0 {
+                continue;
+            }
+            let x = star.left + (f32::from(bucket.indent) * col_px) as i32;
+            let w = (f32::from(bucket.width) * col_px) as i32;
+            let right = (x + w.max(1)).min(star.right);
+            if right <= x {
+                continue;
+            }
+            let _ = fill(
+                hdc,
+                &res.minimap_fg,
+                RECT {
+                    left: x,
+                    top: y,
+                    right,
+                    bottom: (y + cell_h).min(star.bottom),
+                },
+            );
+        }
+    }
+    // ④ 视口框（当前一屏）。thumb 由 `scrollbar` 的同一套比例公式给出。
+    if let Some(layout) = viewport {
+        let thumb = layout.thumb;
+        let _ = fill(
+            hdc,
+            &res.current_edge,
+            RECT {
+                left: thumb.left,
+                top: thumb.top,
+                right: thumb.right,
+                bottom: thumb.bottom,
+            },
+        );
+    }
+}
+
 /// 画一帧。
 ///
 /// `width`/`height` 是**客户区**尺寸（不是窗口尺寸 —— 两者差一圈边框，用错状态栏会跑到
@@ -3342,21 +3539,31 @@ pub fn draw_frame(
     // 右缘为止。`left == 0` 时（侧边栏关着）下面的每一处都与 2.1 之前
     // **逐字节相同**：`left + 0` 就是原来那个 `0`，没有一个分支被走到。
     let left = frame.left_edge.max(0).min(w);
-    // **批次 4.3**：正文可用宽 = 「侧栏右缘」到「预览左缘」之间。
+    // **切片 H1**：右栏几何的**唯一来源**。
     //
-    // 预览关着时 `content_right == w`，于是这就是 `w - left` —— 与 4.1/4.2 逐字节
-    // 相同。它同时喂给 `Geometry::measure`（算一屏多少列）与标签栏布局：两处都
-    // 必须用**同一个**宽度，否则「点到的标签」与「看到的标签」会错位。
-    let content_right = frame
-        .preview
-        .and_then(|p| p.panel)
-        .map(|p| p.left.max(left))
-        .unwrap_or(w);
-    let content_w = (content_right - left).max(1);
+    // `preview::Layout::body_right()` 是预览那一层对「正文区右缘」的定义；
+    // 预览关着时它是 `None`，于是这里退化为客户区右缘 —— 与 4.1/4.2 逐字节相同。
+    // `minimap::gutter` 只做一件事：从这段正文区里扣出 `[minimap][垂直条]`，
+    // 并给出正文排版真正可用的右缘 `text_right`。
+    let preview_left = frame.preview.and_then(|p| p.panel).map(|p| p.left);
+    let right = crate::minimap::gutter(
+        w,
+        left,
+        preview_left,
+        frame.minimap.is_some(),
+        frame.minimap.map(|m| m.width).unwrap_or(0).max(0),
+        frame.scrollbar_width,
+    );
+    let editor_right = right.editor_right;
+    let text_right = right.text_right;
+    // 标签栏占的是**整条正文区**（minimap 在 body_top 之下，不与它重叠）。
+    let content_w = (editor_right - left).max(1);
+    // 正文排版只能用 `text_right`：minimap 开着时正文不得画到它底下。
+    let text_w = (text_right - left).max(1);
     // **阶段五批次 5**：预览整窗模式（`panel.left == left`）时没有正文可画。
     // 不挡住这一步，正文的行号槽会在预览之后把左缘那一列刷掉 —— 像素测试
     // `preview_panel_pixels_show_header_code_background_and_content_ink` 抓到的。
-    let body_visible = content_right > left;
+    let body_visible = editor_right > left;
 
     // **批次 1.2**：标签栏占正文区**顶部**那一条，正文整体下移它的高度。
     //
@@ -3447,7 +3654,9 @@ pub fn draw_frame(
                 // 前提。classic 下 `body_top == tab_h`（标签栏自己会铺满那一条），
                 // 没有标签栏时 `body_top == 0`，与旧路径逐字节等价。
                 top: body_top.max(0),
-                right: content_right,
+                // **切片 H1**：底色铺到 `editor_right`（右栏本身也要有底），
+                // 但正文行由 `Geometry::measure(text_w, …)` 裁在 `text_right` 之前。
+                right: editor_right,
                 bottom: body_h,
             },
         ) {
@@ -3459,15 +3668,19 @@ pub fn draw_frame(
         body_height: body_h,
         status_bar_height: status_h,
         text_top,
+        editor_right,
+        text_right,
         filled: true,
         ..Default::default()
     };
-    // **D01**：滚动条覆盖正文右缘；比例按「总行数 / 当前屏行数」。
+    // **D01 / 切片 H2**：滚动条覆盖正文区右缘（预览开着时是预览**左缘**）。
+    // 比例按「总行数 / 当前屏行数」。轨道右缘必须等于 `editor_right` —— 那一条
+    // 由像素断言钉住，也是「预览的像素一个都不许被盖住」的执行点。
     let scrollbar = if frame.scroll_total > 0 {
         crate::scrollbar::layout_with_width(
-            0,
+            left,
             body_top,
-            w,
+            editor_right,
             body_h,
             frame.top_line,
             frame.rows.len() as u64,
@@ -3478,10 +3691,12 @@ pub fn draw_frame(
         None
     };
     stats.scrollbar = scrollbar;
+    // **D02 / 切片 H2**：水平条只覆盖正文区 `[left_edge, editor_right)`，
+    // 右下角与垂直条重叠的那几像素由水平条后画覆盖（与切片 H 之前一致）。
     let hscrollbar = if frame.scroll_columns > frame.visible_columns {
         crate::scrollbar::horizontal_layout(
-            0,
-            w,
+            left,
+            editor_right,
             body_h,
             frame.x_offset,
             frame.visible_columns,
@@ -3651,7 +3866,7 @@ pub fn draw_frame(
             // 否则侧边栏开着时会多算出几列，`columns` 与屏幕上真正能写的列数分叉。
             let geo = Geometry::measure(
                 hdc,
-                content_w,
+                text_w,
                 frame.rows.len(),
                 frame.top_line,
                 scale,
@@ -4188,6 +4403,34 @@ pub fn draw_frame(
                 DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
             );
             SelectObject(hdc, old);
+        }
+
+        // ── 切片 H4/H5：minimap（编辑器右栏的左半边）─────────────────────
+        //
+        // # 画在这里的理由
+        //
+        // 它覆盖的是正文区最右边的一列：正文行由 `Geometry::measure(text_w, …)`
+        // 裁在 `text_right` 之前，所以两者在像素上不重叠；而它必须在**滚动条之前**
+        // 画 —— 水平条压在底部 10 px 时要把 minimap 的右下角盖住（H2 的既有规则）。
+        if draw_body && body_visible {
+            if let (Some(panel), Some(mm)) = (frame.minimap, right.minimap) {
+                let star = crate::minimap::Rect {
+                    left: mm.left,
+                    top: body_top.max(0),
+                    right: mm.right,
+                    bottom: body_h,
+                };
+                let viewport = crate::minimap::viewport_layout(
+                    star,
+                    panel.top_line,
+                    panel.visible_rows,
+                    panel.total_lines,
+                );
+                draw_minimap(hdc, &res, panel, star, viewport.as_ref());
+                stats.minimap_rect = Some(star);
+                stats.minimap_viewport = viewport;
+                stats.minimap_rows_drawn = panel.buckets.len();
+            }
         }
 
         // ── D01：垂直滚动条（覆盖在正文右缘）────────────────────────────
