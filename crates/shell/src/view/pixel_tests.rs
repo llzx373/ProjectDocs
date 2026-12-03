@@ -154,6 +154,8 @@ pub(super) fn blank<'a>(theme: &'a Theme, status: &'a [u16], rows: &'a [Rendered
         colours: &[],
         theme,
         tabs: None,
+        // **切片 F1**：缺省不画标签提示（既有断言测的仍是「没有提示」那条路径）。
+        tip: None,
         tree: None,
         left_edge: 0,
         quick: None,
@@ -229,6 +231,136 @@ pub(super) fn row(text: &str) -> RenderedRow {
 
 // ── 1. 标签栏 ────────────────────────────────────────────────────────────
 
+/// **切片 F1（ROADMAP §4.6）**：tooltip 是一块**真的画出来的浮层**。
+///
+/// # 断言三件事
+///
+/// | # | 断言 | 守的是 |
+/// |---|---|---|
+/// | ① | 提示框内部是 `menu_popup_bg` | `draw_tab_tip` 真的被调用了（而不是 `Frame::tip` 被丢掉） |
+/// | ② | 框内有一圈 `menu_popup_edge` | 1 px 描边画了（否则深色主题下它和正文糊成一片） |
+/// | ③ | 框内有墨迹、框外没有提示底色 | 文字画在框里；提示不越界（不盖住标签 / 不跑到别处） |
+#[test]
+fn tab_tip_paints_a_popup_coloured_box_with_ink() {
+    let theme = Theme::ALL[0];
+    let status = to_wide("ok");
+    let rows = vec![];
+    let rect = crate::tabbar::TabRect {
+        left: 20,
+        top: 30,
+        right: 260,
+        bottom: 52,
+    };
+    let tip = super::TipStrip {
+        rect,
+        text: r"F:\srcs\ProjectDocs\README.md — 未保存".to_string(),
+    };
+    let mut frame = blank(&theme, &status, &rows);
+    frame.tip = Some(&tip);
+    let (canvas, _) = render(&frame, 640, 240);
+    let popup_bg = rgb(theme.ui.menu_popup_bg);
+    let edge = rgb(theme.ui.menu_popup_edge);
+    // ① 框内是浮层底色（挑一个不会被字盖住的角）。
+    assert_eq!(
+        canvas.at(rect.right - 3, rect.bottom - 3),
+        popup_bg,
+        "提示框内部必须是 menu_popup_bg"
+    );
+    // ② 描边：四边各至少有一个像素是 edge 色。
+    assert!(
+        count_colour(
+            &canvas,
+            (rect.left, rect.top, rect.right, rect.top + 1),
+            edge
+        ) > 0,
+        "上边要有描边"
+    );
+    assert!(
+        count_colour(
+            &canvas,
+            (rect.left, rect.bottom - 1, rect.right, rect.bottom),
+            edge
+        ) > 0,
+        "下边要有描边"
+    );
+    // ③ 文字真的画在框里。
+    assert!(
+        ink(
+            &canvas,
+            (rect.left + 2, rect.top + 2, rect.right - 2, rect.bottom - 2),
+            popup_bg
+        ) > 10,
+        "提示里必须有一行字"
+    );
+    // 框外（标签栏那一带）仍是标签栏底色 —— 提示没有越界。
+    assert_ne!(
+        canvas.at(rect.left, rect.top - 2),
+        popup_bg,
+        "提示不能画到自己的矩形之外"
+    );
+}
+
+/// **切片 F1**：置顶标签画一条 `selection_bg` 竖条，并且槽位更窄。
+#[test]
+fn pinned_tabs_paint_a_marker_bar_and_compress_their_slot() {
+    let theme = Theme::ALL[0];
+    let status = to_wide("ok");
+    let rows = vec![];
+    let titles = vec!["a.txt".to_string(), "b.txt".to_string(), "c.txt".to_string()];
+    let plain = crate::tabbar::layout(&titles, 640, 1.0, None);
+    let pinned = crate::tabbar::layout_with_pins(&titles, 640, 1.0, None, &[true, false, false]);
+    // 压缩：置顶那一个严格窄于等宽槽位，其余保持等宽。
+    assert!(
+        pinned.slots[0].width() < plain.slots[0].width(),
+        "置顶标签要被压缩：{} vs {}",
+        pinned.slots[0].width(),
+        plain.slots[0].width()
+    );
+    assert_eq!(
+        pinned.slots[1].width(),
+        plain.slots[1].width(),
+        "未置顶的槽位宽度不变"
+    );
+    let strip = TabStrip {
+        layout: pinned.clone(),
+        titles: titles.iter().map(|t| to_wide(t)).collect(),
+        active: Some(0),
+        dirty: vec![false, false, false],
+        pins: vec![true, false, false],
+        hover: None,
+        drag: None,
+    };
+    let mut frame = blank(&theme, &status, &rows);
+    frame.tabs = Some(&strip);
+    let (canvas, stats) = render(&frame, 640, 240);
+    assert_eq!(stats.tabs_drawn, 3);
+    let slot = pinned.slots[0];
+    let mark = crate::tabmanage::pin_mark_rect(slot, 1.0);
+    assert!(mark.width() >= 1, "标记必须有一条真的竖条");
+    // 竖条用 selection_bg（5 套主题里都醒目），且整条都在槽位内。
+    let band = (
+        mark.left,
+        mark.top,
+        mark.right,
+        mark.bottom,
+    );
+    assert!(
+        count_colour(&canvas, band, rgb(theme.ui.selection_bg)) >= 3,
+        "置顶竖条必须是 selection_bg"
+    );
+    // 未置顶的标签没有这条竖条。
+    let other = crate::tabmanage::pin_mark_rect(pinned.slots[1], 1.0);
+    assert_eq!(
+        count_colour(
+            &canvas,
+            (other.left, other.top, other.right, other.bottom),
+            rgb(theme.ui.selection_bg)
+        ),
+        0,
+        "未置顶的标签不该有竖条"
+    );
+}
+
 #[test]
 fn tab_bar_pixels_show_the_bar_active_tab_dirty_mark_and_title_ink() {
     let theme = Theme::ALL[0];
@@ -245,6 +377,7 @@ fn tab_bar_pixels_show_the_bar_active_tab_dirty_mark_and_title_ink() {
         titles: vec![to_wide("a.txt"), to_wide("b.txt")],
         active: Some(0),
         dirty: vec![true, false],
+        pins: vec![false, false],
         hover: None,
         drag: None,
     };
@@ -306,6 +439,7 @@ fn a_single_tab_strip_paints_an_active_slot_instead_of_the_title_unit() {
         titles: vec![to_wide("a.txt")],
         active: Some(0),
         dirty: vec![false],
+        pins: vec![false],
         hover: None,
         drag: None,
     };
@@ -344,6 +478,7 @@ fn close_cells_are_painted_on_every_tab_in_always_mode() {
         titles: vec![to_wide("a.txt"), to_wide("b.txt")],
         active: Some(0),
         dirty: vec![false, false],
+        pins: vec![false, false],
         hover: None,
         drag: None,
     };
@@ -1552,6 +1687,7 @@ fn split_panes_paint_two_bodies_two_tab_strips_and_one_divider() {
             titles: vec![to_wide("a.txt"), to_wide("b.txt")],
             active: Some(0),
             dirty: vec![false, false],
+            pins: vec![false, false],
             hover: None,
             drag: None,
         }

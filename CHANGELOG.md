@@ -6,6 +6,48 @@
 
 ## [未发布]
 
+### 新增：标签管理（ROADMAP 切片 F1 / §4.6）
+
+- **纯逻辑层** `crates/shell/src/tabmanage.rs`（零 Win32 / 零窗口状态）：tooltip 的
+  延迟状态机（`Tooltip`：600 ms、同一个标签上的重复移动**不重置**计时、离开/点击/
+  开菜单立刻收起）、提示文本与截断（`tip_text` / `sane_line`：控制字符换空格、
+  超过 180 字符保留 `…尾部`、无标题显示「未命名 N」）、提示框几何（`tip_rect`：
+  贴在标签下缘、左右夹进客户区）、批量关闭的计划（`close_plan` / `dirty_targets` /
+  `batch_order` 降序 / `landing_after_close`）、重开栈（`Reopen`：LIFO、上界 20、
+  空路径不收）、置顶的宽度与顺序（`slot_width` / `pinned_first` / `pin_destination` /
+  `pin_mark_rect` / `title_left`）。16 条单测 + 模块文档的「红法」表。
+- **tooltip**：悬停标签 600 ms 后显示完整路径（或「未命名 N」）与 `已置顶 · 只读 ·
+  未保存`；画在标签下方、**不参与命中测试**、在菜单之下；`AppState` 里存每个标签的
+  提示文本（`refresh_tabs` 重填），窗口过程只按 600 ms 一次性定时器置标志，主线程
+  `poll_tab_tip` 标成显示并重画。`WM_MOUSELEAVE` / 单击 / 拖动 / 打开菜单都收起。
+- **置顶**：`Buffer::pinned` + `Documents::set_pinned`（把缓冲搬到置顶区之后，活动
+  标签跟着**文件**走）/ `normalize_pins`（稳定分区；拖动跨边界会被收拢回来）。槽位
+  宽度压到 `min(每格, 88 逻辑像素)`，左侧画一条 3 px 自绘竖条（`selection_bg`），
+  标题与脏标记都由 `title_left` 一处让位。随会话保存可选 `pin 1` 行（只写置顶的，
+  旧会话 = 未置顶）。
+- **关闭其他 / 左侧 / 右侧**：`Command::CloseOtherTabs` / `CloseTabsToLeft` /
+  `CloseTabsToRight`，标签右键菜单三项 + 命令面板；只作用于**活动视图**的标签表
+  （`live_strip`）。有脏标签时逐个走既有的保存/放弃/取消确认（`ScopedClose`：
+  **问完才关**，任何一步取消 → 一个都不关）；没有对象时禁用并在行右端画出原因。
+- **重新打开**：`Ctrl+Shift+T` / 命令面板，按栈恢复路径 + 光标 + 滚动，恢复为未置顶；
+  栈上界 20、**不写盘**；无标题/空路径/替换预览快照不进栈；文件不存在时消费掉并
+  给出原因。
+- **接线与验收**：`view::Frame` 新增 `tip: Option<&TipStrip>`、`TabStrip::pins`，
+  `draw_tab_tip` 画 `menu_popup_bg` 底 + 1 px 描边 + 一行字；`tabbar::layout_with_pins`
+  在没有置顶标签时与 `layout` **逐字段相同**（单视图既有行为逐字节等价，有单测）。
+  新增 3 条像素断言（tooltip 浮层、置顶竖条与压缩、标签右键菜单禁用行的原因）、
+  7 条 app 级接线测试（脏标签确认与取消、干净标签直接关、分屏只关本视图、置顶顺序、
+  重开为未置顶、提示文本同源、活视图标签表归属）、`session` 的 pin 往返与旧会话兼容。
+- **顺带修复（E3 的接线缺陷）**：`refresh_tabs` 原来**无条件**把 A 视图的标签表写进
+  `AppState::tabs`，而绘制按 `sp.live` 排版、命中按 `sp.live` 翻下标 —— 焦点在 B 时，
+  活视图那一块画的是 A 的标签，点它却按 B 的下标翻文档。现在两份内容跟着 `sp.live`
+  交换（`the_live_tab_strip_belongs_to_the_focused_view` 钉住；F1 的提示文本表与置顶
+  标记同源，于是「画出来的 / 提示的 / 点到的」指向同一个视图）。
+- **边界（如实列出）**：标签右键菜单只在 `--chrome=modern`（classic 走命令面板）；
+  置顶的宽度压缩只在 classic 正文区那条标签栏上生效（标题行槽位仍等宽，但标记照画）；
+  单文档在标题行画「活动标题单元」时没有 tooltip；重开栈不跨会话；批量关闭没有
+  「保存全部」按钮。
+
 ### 新增：双视图 + 同步滚动（ROADMAP 切片 E3）
 
 - **纯逻辑层** `crates/shell/src/split.rs`（零 Win32 / 零 IO）：分栏几何

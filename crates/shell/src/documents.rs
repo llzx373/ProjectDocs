@@ -126,6 +126,18 @@ pub struct Buffer {
     /// 索引永远不就绪（后台失败 / 无索引）时这些书签**不恢复** —— 比在启动路径上
     /// 扫全文诚实，也写在 USER-MANUAL 的已知限制里。
     pub(crate) pending_bookmarks: Vec<u64>,
+    /// **切片 F1（ROADMAP §4.6）**：置顶（固定在标签栏最左）。
+    ///
+    /// # 为什么是**缓冲的字段**而不是会话/视图的字段
+    ///
+    /// 「置顶」回答的是「这个文件在我当前的工作集里排第几」—— 它跟着文件走，
+    /// 而不是跟着某个下标走：关掉别的标签、拖动标签、切视图之后，被置顶的那一个
+    /// 还是它。存下标会在每一次 `remove` 之后失效（那是 `session.rs` 里
+    /// 「用行号而不是偏移」同一条理由）。
+    ///
+    /// 顺序由 [`Documents::set_pinned`] / [`Documents::normalize_pins`] 维护成
+    /// 「置顶的在前」的稳定分区；绘制层面再画一条自绘竖条（`tabmanage::pin_mark_rect`）。
+    pub(crate) pinned: bool,
 }
 
 /// **E05**：两个路径是否指向同一文件（字面 → 规范化 → Windows 大小写）。
@@ -175,6 +187,8 @@ impl Buffer {
             bookmarks: crate::bookmark::Set::new(),
             marks: crate::marks::Marks::new(),
             pending_bookmarks: Vec::new(),
+            // **切片 F1**：新开的标签一律未置顶。
+            pinned: false,
         }
     }
 
@@ -269,6 +283,11 @@ impl Buffer {
     /// **D04**：临时无标题文档吗（保存时要走另存为）。
     pub(crate) fn is_untitled(&self) -> bool {
         self.untitled
+    }
+
+    /// **切片 F1**：置顶了吗（标签栏最左 + 自绘竖条）。
+    pub(crate) fn is_pinned(&self) -> bool {
+        self.pinned
     }
 
     /// 完整路径（标题栏 `ProjectDocs — <路径>` 与 `recovery::find_for` 用它）。
@@ -451,7 +470,77 @@ impl Documents {
             .iter()
             .position(|b| b.path == active_path)
             .unwrap_or(self.active);
+        // **切片 F1**：拖完之后把置顶标签重新收拢到最左。
+        //
+        // 没有置顶标签时这一步是恒等变换（`normalize_pins` 的排列就是原序），
+        // 于是 F1 之前那种「拖动重排」的行为一个字节都没变。有了置顶标签之后，
+        // 「把它拖到未置顶区」的落点会被夹回置顶段 —— 而不是让「置顶在最左」
+        // 这条许诺被一次拖动悄悄打破。
+        self.normalize_pins();
         true
+    }
+
+    /// **切片 F1**：每个缓冲是否置顶（与 `buffers()` 同序）。
+    pub fn pinned_flags(&self) -> Vec<bool> {
+        self.buffers.iter().map(|b| b.pinned).collect()
+    }
+
+    /// **切片 F1**：置顶 / 取消置顶第 `index` 个标签。
+    ///
+    /// 返回 `true` 表示状态真的变了（越界或本来就是那个值 → `false`）。
+    ///
+    /// # 顺序：搬缓冲，而不是另排一份
+    ///
+    /// 「置顶的固定在标签栏最左」在本项目里就是**缓冲顺序**：`split::Panes::strip_a`
+    /// 是缓冲顺序的补集、`strip_b` 是显式表，绘制与命中都从这两个表推下标。于是
+    /// 置顶必须搬 `buffers`，否则「点到的第 3 个槽位」与「第 3 个缓冲」会在两条
+    /// 路径上各算一次（`tabbar` 模块文档反复强调的那个坑）。
+    ///
+    /// 落点由 `tabmanage::pin_destination` 算：置顶 → 已有置顶标签之后；
+    /// 取消置顶 → 全部置顶标签之后。活动标签跟着**文件**走（`move_buffer` 的语义）。
+    pub fn set_pinned(&mut self, index: usize, on: bool) -> bool {
+        let Some(buffer) = self.buffers.get(index) else {
+            return false;
+        };
+        if buffer.pinned == on {
+            return false;
+        }
+        let flags = self.pinned_flags();
+        let to = crate::tabmanage::pin_destination(&flags, index, on);
+        self.buffers[index].pinned = on;
+        if to != index && to < self.buffers.len() {
+            // `move_buffer` 会顺带 `normalize_pins`（此时分区已经是对的，恒等）。
+            let _ = self.move_buffer(index, to);
+        }
+        true
+    }
+
+    /// **切片 F1**：把置顶标签稳定地收拢到最左（其余的保持原顺序）。
+    ///
+    /// 用**下标排列**而不是按路径重排：无标题缓冲的路径可能是空串，按路径找回
+    /// 活动项会挑到另一个无标题缓冲（那是真正的串台）。排列同时把 `active`
+    /// 映射到新位置，于是「我正在看的那个文件」在重排前后恒等。
+    pub fn normalize_pins(&mut self) {
+        let order: Vec<usize> = (0..self.buffers.len()).collect();
+        let flags = self.pinned_flags();
+        // **判据只有一处**：置顶优先的稳定分区在 `tabmanage::pinned_first` 里定义，
+        // 这里只负责把那个排列应用到缓冲与活动下标上。
+        let order = crate::tabmanage::pinned_first(&order, &flags);
+        let identity = order.iter().copied().eq(0..order.len());
+        if identity {
+            // 没有置顶标签（或已经收拢好）：一个字节都不动。
+            return;
+        }
+        let new_active = order
+            .iter()
+            .position(|i| *i == self.active)
+            .unwrap_or(self.active);
+        let mut slots: Vec<Option<Buffer>> = self.buffers.drain(..).map(Some).collect();
+        self.buffers = order
+            .iter()
+            .map(|i| slots[*i].take().expect("排列必须恰好覆盖每一项"))
+            .collect();
+        self.active = new_active.min(self.buffers.len().saturating_sub(1));
     }
 
     /// 切换当前缓冲。

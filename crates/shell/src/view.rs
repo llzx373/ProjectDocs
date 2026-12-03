@@ -715,6 +715,14 @@ pub struct Frame<'a> {
     /// 只要有一处不同（比如点击那一刻正好 `top_channel` 变了），用户就会
     /// 「点到标签却跳了光标」。传进来一个值，就没有第二次计算的机会。
     pub tabs: Option<&'a TabStrip>,
+    /// **切片 F1（ROADMAP §4.6）**：这一帧的标签提示（`None` = 不画）。
+    ///
+    /// 判据在 `tabmanage::Tooltip`（延迟 600 ms、离开/点击即消失），几何在
+    /// `tabmanage::tip_rect`。绘制层只按矩形填色 + 一行字 —— 与 `tabs` 同一条
+    /// 「画哪儿由 `app` 定」的纪律。
+    ///
+    /// **它不参与命中测试**：命中的判据只有 `tabbar::hit_test`。
+    pub tip: Option<&'a TipStrip>,
     /// **批次 2.1（PLAN §4 / FR-6.1）**：这一帧的文件树侧边栏（`None` = 不画）。
     ///
     /// # 与 `tabs` 的关系：**垂直通道 vs 水平通道**
@@ -1727,6 +1735,12 @@ pub struct TabStrip {
     ///
     /// 拖动期间不画 hover、不画关闭格；`indicator_x` 给出 2 px 竖线的 x。
     pub drag: Option<crate::tabbar::Drag>,
+    /// **切片 F1（ROADMAP §4.6）**：哪些标签是**置顶**的（与 `titles` 同序）。
+    ///
+    /// 空切片 = 一个都没有（既有那些断言与绘制路径逐字节不变）。画法是一条自绘
+    /// 的 3 px 竖条（`tabmanage::pin_mark_rect`），不依赖任何字形 —— 字体里没有
+    /// `📌` 时不会画出豆腐块。宽度压缩在 `tabbar::layout_with_pins` 里做。
+    pub pins: Vec<bool>,
 }
 
 /// **批次 2.1**：文件树侧边栏这一帧要画的东西（与 `filetree::TreeLayout` 配对）。
@@ -1909,6 +1923,108 @@ pub struct HistoryFrame {
     pub panel: HistoryPanel,
     /// 标题（`查找历史` / `替换历史`）。
     pub title: Vec<u16>,
+}
+
+/// **切片 F1（ROADMAP §4.6）**：一帧的标签提示（tooltip）。
+///
+/// # 它与 [`TabStrip`] 的分工
+///
+/// `TabStrip` 说「有哪些标签、画在哪」；本结构说「鼠标停住的那一个要解释什么」。
+/// 两样分开是因为它们的生命周期不同：标签栏**每一帧**都在，提示只在**悬停
+/// 超过 600 ms** 的那几帧里存在（`tabmanage::Tooltip` 的判据）。
+///
+/// # 为什么几何在这里而不是绘制层现算
+///
+/// 与标签栏同一条纪律：`app` 用 `tabmanage::tip_rect` 算好一个矩形，绘制层只
+/// 填充。于是「提示盖住哪几个像素」只有一处定义。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TipStrip {
+    /// 提示框矩形（客户区坐标）。
+    pub rect: crate::tabbar::TabRect,
+    /// 提示文字（已夹到一行、已去掉控制字符）。
+    pub text: String,
+}
+
+/// **切片 F1**：画标签提示：一块 `menu_popup_bg` 底、1 px 描边、一行字。
+///
+/// 用弹出菜单那一档配色（`menu_popup_bg` / `menu_popup_edge` / `chrome_fg`）：
+/// 提示与菜单是**同一类东西**（一块浮在界面上的说明），复用这三个颜色意味着
+/// 「5 套主题都不必为提示新增一个色槽」。像素断言
+/// `tab_tip_paints_a_popup_coloured_box_with_ink` 钉住这三样都真的画出来了。
+fn draw_tab_tip(
+    hdc: HDC,
+    ui: &crate::theme::UiColours,
+    res: &Resources,
+    tip: &TipStrip,
+    scale: f32,
+) {
+    let r = tip.rect;
+    if r.right <= r.left || r.bottom <= r.top {
+        return;
+    }
+    let _ = fill(
+        hdc,
+        &res.menu_popup_bg,
+        RECT {
+            left: r.left,
+            top: r.top,
+            right: r.right,
+            bottom: r.bottom,
+        },
+    );
+    let edge = scale_px(1, scale).max(1);
+    for band in [
+        RECT {
+            left: r.left,
+            top: r.top,
+            right: r.right,
+            bottom: r.top + edge,
+        },
+        RECT {
+            left: r.left,
+            top: r.bottom - edge,
+            right: r.right,
+            bottom: r.bottom,
+        },
+        RECT {
+            left: r.left,
+            top: r.top,
+            right: r.left + edge,
+            bottom: r.bottom,
+        },
+        RECT {
+            left: r.right - edge,
+            top: r.top,
+            right: r.right,
+            bottom: r.bottom,
+        },
+    ] {
+        let _ = fill(hdc, &res.menu_popup_edge, band);
+    }
+    let pad = scale_px(crate::tabmanage::TIP_PAD, scale).max(0);
+    // SAFETY: 字体选入一次、返回前选回；`FillRect` 之后必须重设 `TRANSPARENT`
+    // （与 `draw_tab_strip` / `draw_popup` 同一条坑）。
+    unsafe {
+        let old = SelectObject(hdc, res.tab_font.0);
+        let _ = SetBkMode(hdc, TRANSPARENT);
+        let _ = SetTextColor(hdc, COLORREF(ui.chrome_fg));
+        let mut text = to_wide(&tip.text);
+        let mut rc = RECT {
+            left: r.left + pad,
+            top: r.top,
+            right: r.right - pad,
+            bottom: r.bottom,
+        };
+        if rc.right > rc.left {
+            let _ = DrawTextW(
+                hdc,
+                &mut text[..],
+                &mut rc,
+                DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS,
+            );
+        }
+        SelectObject(hdc, old);
+    }
 }
 
 /// **批次 4.1（PLAN §6 / 4.1）**：Markdown 大纲侧栏这一帧要画的东西。
@@ -4759,6 +4875,22 @@ pub fn draw_frame(
             draw_history_panel(hdc, ui, &res, history, scale);
         }
 
+        // ── 切片 F1：标签提示（tooltip）──────────────────────────────
+        //
+        // # 为什么画在这里
+        //
+        // 它在正文之上（要能被读到），在弹出菜单**之下**（菜单是用户正在回答的
+        // 一个问题）。`app` 在打开任何菜单层之前也会把提示状态清掉
+        // （`hide_tab_tip`）—— 两处一起构成「提示不遮挡菜单」。
+        //
+        // # 它**不**参与命中测试
+        //
+        // 命中的判据只有 `tabbar::hit_test`（只认标签槽位与关闭格）。提示框那
+        // 块像素上的点击 = 点正文，与没有提示时逐字节相同。
+        if let Some(tip) = frame.tip {
+            draw_tab_tip(hdc, ui, &res, tip, scale);
+        }
+
         // ── 阶段六批次 3：弹出菜单是**最后一件事** ────────────────────
         //
         // 它盖住工具栏 / 正文 / 状态栏 / 快速打开浮层。GDI 没有 z 序，所以必须最后画；
@@ -4953,13 +5085,48 @@ fn draw_tab_strip(
                 );
             // 脏标记：固定格宽，画在最左（与有没有它无关，文件名都从同一列起）。
             let dirty = tabs.dirty.get(i).copied().unwrap_or(false);
+            // **切片 F1**：置顶标记（自绘 3 px 竖条）+ 它让标题起点右移的那一段。
+            //
+            // 没有置顶标签时 `pin_shift == 0`，于是下面每一条坐标与 F1 之前
+            // **逐字节相同**（既有的那批标签栏像素断言继续测它）。
+            let pinned = tabs.pins.get(i).copied().unwrap_or(false);
+            let anchor = crate::tabbar::TabRect {
+                left: slot.left + origin_x,
+                top: slot.top,
+                right: slot.right + origin_x,
+                bottom: slot.bottom,
+            };
+            let pin_mark = if pinned {
+                crate::tabmanage::pin_mark_rect(anchor, scale)
+            } else {
+                crate::tabbar::TabRect::default()
+            };
+            // 「标记占多宽」只有一处定义（`tabmanage::title_left`）：脏标记 `●` 与
+            // 文件名都从它给出的位置起，于是竖条永远不会压住任何一个字。
+            let base_left = slot.left + origin_x + pad + dirty_w;
+            let left = crate::tabmanage::title_left(anchor, base_left, pinned, scale);
+            let pin_shift = left - base_left;
+            if pin_mark.width() > 0 && pin_mark.bottom > pin_mark.top {
+                let _ = fill(
+                    hdc,
+                    &res.selection,
+                    RECT {
+                        left: pin_mark.left,
+                        top: pin_mark.top,
+                        right: pin_mark.right,
+                        bottom: pin_mark.bottom,
+                    },
+                );
+                // `FillRect` 会把 `BkMode` 重置回 `OPAQUE`（见上面的同一句注释）。
+                let _ = SetBkMode(hdc, TRANSPARENT);
+            }
             if dirty {
                 let _ = SetTextColor(hdc, COLORREF(ui.tab_dirty_fg));
                 let mut mark: Vec<u16> = "●".encode_utf16().collect();
                 let mut rc = RECT {
-                    left: slot.left + origin_x + pad,
+                    left: slot.left + origin_x + pad + pin_shift,
                     top: slot.top,
-                    right: slot.left + origin_x + pad + dirty_w,
+                    right: slot.left + origin_x + pad + pin_shift + dirty_w,
                     bottom: slot.bottom,
                 };
                 let _ = DrawTextW(
@@ -4976,7 +5143,8 @@ fn draw_tab_strip(
             if title.is_empty() {
                 continue;
             }
-            let left = slot.left + origin_x + pad + dirty_w;
+            // **切片 F1**：标题起点已经在上面由 `tabmanage::title_left` 算好
+            // （`left`），这里只补右端。
             let right = if show_close {
                 tabs.layout
                     .close

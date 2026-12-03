@@ -198,6 +198,16 @@ pub enum Command {
     ExportNamedSession,
     /// **切片 E2**：从用户指定路径导入一份会话文本成命名会话。
     ImportNamedSession,
+    /// **切片 F1（ROADMAP §4.6）**：关闭除活动标签以外的全部标签（只作用于活动视图）。
+    CloseOtherTabs,
+    /// **切片 F1**：关闭活动标签左侧的全部标签。
+    CloseTabsToLeft,
+    /// **切片 F1**：关闭活动标签右侧的全部标签。
+    CloseTabsToRight,
+    /// **切片 F1**：置顶 / 取消置顶当前标签（固定在标签栏最左）。
+    TogglePinTab,
+    /// **切片 F1**：重新打开刚关闭的标签（`Ctrl+Shift+T`，栈有上界、不跨会话）。
+    ReopenClosedTab,
 }
 
 /// 一个键位组合（虚拟键码 + 三个修饰键）。
@@ -382,7 +392,7 @@ pub fn meta(command: Command) -> &'static CommandMeta {
 /// `Home`=0x24，`End`=0x23，`↑`=0x26，`↓`=0x28，`F3`=0x72，`F4`=0x73，
 /// `F6`=0x75。`Alt+F4` 的真实路径是 `WM_SYSKEYDOWN` → `DefWindowProcW`，
 /// 这里保留它只是为了菜单显示（`key` 是 `None`，见 [`Command::Quit`] 的条目）。
-static TABLE: [CommandMeta; 77] = [
+static TABLE: [CommandMeta; 82] = [
     CommandMeta {
         command: Command::SaveEncodingUtf8,
         label: "保存格式：编码 UTF-8",
@@ -937,6 +947,50 @@ static TABLE: [CommandMeta; 77] = [
         key: None,
         in_search_only: false,
     },
+    // ── 切片 F1（ROADMAP §4.6）：标签管理 ──────────────────────────────
+    //
+    // 三项批量关闭**没有**键位：它们需要「针对哪一个标签」的对象，而键盘路径
+    // 只有「当前标签」—— 那正是活动标签，也是最不需要确认的那一个。放进菜单与
+    // 命令面板，不占一个容易误按的组合键。
+    CommandMeta {
+        command: Command::CloseOtherTabs,
+        label: "关闭其他标签",
+        accel: "",
+        key: None,
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::CloseTabsToLeft,
+        label: "关闭左侧标签",
+        accel: "",
+        key: None,
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::CloseTabsToRight,
+        label: "关闭右侧标签",
+        accel: "",
+        key: None,
+        in_search_only: false,
+    },
+    // 置顶没有键位：它是一个**排序**决定，误按会把标签栏重排一次。
+    CommandMeta {
+        command: Command::TogglePinTab,
+        label: "置顶标签",
+        accel: "",
+        key: None,
+        in_search_only: false,
+    },
+    // `Ctrl+Shift+T` 与主流编辑器一致。`key_ops` 里没有任何既有组合键占用它
+    // （由 `every_menu_accelerator_reaches_the_same_first_action_as_the_menu_command`
+    // 交叉断言：这条命令的键位路径必须给出同一个第一个动作）。
+    CommandMeta {
+        command: Command::ReopenClosedTab,
+        label: "重新打开关闭的标签",
+        accel: "Ctrl+Shift+T",
+        key: Some(KeyChord::ctrl_shift(0x54)),
+        in_search_only: false,
+    },
 ];
 
 /// 一张命令现在能不能用的**纯数据**快照。
@@ -1011,6 +1065,21 @@ pub struct CommandContext {
     pub session_tabs: usize,
     /// **切片 E1**：项目搜索面板开着吗（范围切换命令的可用判据）。
     pub results_open: bool,
+    /// **切片 F1**：活动视图里活动标签**左边**还有几个标签。
+    ///
+    /// 与 `tab_count` 分开：那个是「整个窗口有几个文档」，这个是「这个视图、
+    /// 这一侧还有没有东西可关」。分屏时两者可以差很多（活动视图只显示一半）。
+    pub tabs_to_left: usize,
+    /// **切片 F1**：活动视图里活动标签**右边**还有几个标签。
+    pub tabs_to_right: usize,
+    /// **切片 F1**：活动视图里**除活动标签以外**的标签数（`关闭其他` 的对象数）。
+    pub tabs_other: usize,
+    /// **切片 F1**：当前标签置顶了吗（`TogglePinTab` 的勾选态）。
+    pub tab_pinned: bool,
+    /// **切片 F1**：重开栈里还有几条（0 = 「重新打开」禁用并给原因）。
+    ///
+    /// 不写盘的栈也进上下文：菜单的可用态必须与「按下去会发生什么」同源。
+    pub reopen_available: usize,
 }
 
 /// 这条命令现在可用吗。
@@ -1097,6 +1166,15 @@ pub fn enabled(command: Command, ctx: &CommandContext) -> bool {
         // （空窗口也能导入一份，但导入不会自动加载 —— 那要用户再点一次）。
         Command::SaveNamedSession | Command::ExportNamedSession => ctx.session_tabs > 0,
         Command::OpenNamedSession | Command::ImportNamedSession => true,
+        // ── 切片 F1：标签管理 ───────────────────────────────────────────
+        // 判据直接读「活动视图里这一侧的标签数」—— 与 `tabmanage::close_plan`
+        // 的空集合判据同源，于是「菜单项灰着」与「按下去什么都不会关」不会分叉。
+        Command::CloseOtherTabs => ctx.tabs_other > 0,
+        Command::CloseTabsToLeft => ctx.tabs_to_left > 0,
+        Command::CloseTabsToRight => ctx.tabs_to_right > 0,
+        // 置顶要有一个标签；重开要有栈。
+        Command::TogglePinTab => ctx.has_doc,
+        Command::ReopenClosedTab => ctx.reopen_available > 0,
     }
 }
 
@@ -1189,6 +1267,13 @@ pub fn disabled_reason(command: Command, ctx: &CommandContext) -> Option<&'stati
         Command::SaveNamedSession | Command::ExportNamedSession => {
             "没有可保存的文件标签（无标题标签不进会话）"
         }
+        // **切片 F1**：三条批量关闭各自给出**这一侧**没有东西可关的原因
+        // （与 `tabmanage::Scope::empty_reason` 同一句话，单测交叉断言）。
+        Command::CloseOtherTabs => crate::tabmanage::Scope::Others.empty_reason(),
+        Command::CloseTabsToLeft => crate::tabmanage::Scope::Left.empty_reason(),
+        Command::CloseTabsToRight => crate::tabmanage::Scope::Right.empty_reason(),
+        Command::TogglePinTab => "没有当前文档",
+        Command::ReopenClosedTab => "没有最近关闭的标签（重开栈不跨会话）",
         _ => "当前没有可用的文档",
     })
 }
@@ -1206,6 +1291,8 @@ pub fn checked(command: Command, ctx: &CommandContext) -> bool {
         Command::ToggleMinimap => ctx.minimap,
         Command::ToggleWrap => ctx.wrap,
         Command::AllowEdit => ctx.edit_allowed,
+        // **切片 F1**：置顶是一个开关（勾选态 = 已置顶）。
+        Command::TogglePinTab => ctx.tab_pinned,
         _ => false,
     }
 }
@@ -1390,6 +1477,16 @@ impl Command {
             Command::OpenNamedSession => vec![ScrollOp::NamedSessionOpenList],
             Command::ExportNamedSession => vec![ScrollOp::NamedSessionExport],
             Command::ImportNamedSession => vec![ScrollOp::NamedSessionImport],
+            // ── 切片 F1：标签管理 ───────────────────────────────────
+            //
+            // 三条批量关闭要带上**是哪一个 scope**：`ScrollOp` 只带一个枚举，
+            // 具体关哪些标签由 `app::start_scoped_close` 按活动视图现算 ——
+            // 「哪些标签属于这个视图」是窗口状态，不在本模块手里。
+            Command::CloseOtherTabs => vec![ScrollOp::CloseScoped(crate::tabmanage::Scope::Others)],
+            Command::CloseTabsToLeft => vec![ScrollOp::CloseScoped(crate::tabmanage::Scope::Left)],
+            Command::CloseTabsToRight => vec![ScrollOp::CloseScoped(crate::tabmanage::Scope::Right)],
+            Command::TogglePinTab => vec![ScrollOp::TogglePinTab],
+            Command::ReopenClosedTab => vec![ScrollOp::ReopenClosed],
         }
     }
 }
@@ -1501,7 +1598,7 @@ mod tests {
     #[test]
     fn every_command_has_exactly_one_row_and_at_least_one_op() {
         // 加一个命令而忘了给表 / `ops()` 时，这里会红。
-        assert_eq!(TABLE.len(), 77);
+        assert_eq!(TABLE.len(), 82);
         let mut seen = Vec::new();
         for m in table() {
             assert!(
@@ -1558,7 +1655,14 @@ mod tests {
                     | Command::SaveNamedSession
                     | Command::OpenNamedSession
                     | Command::ExportNamedSession
-                    | Command::ImportNamedSession => {
+                    | Command::ImportNamedSession
+                    // **切片 F1**：三向批量关闭与置顶刻意没有键位（见各自的
+                    // `CommandMeta` 注释：它们要么需要「针对哪一个标签」，
+                    // 要么是会把标签栏重排一次的决定）。
+                    | Command::CloseOtherTabs
+                    | Command::CloseTabsToLeft
+                    | Command::CloseTabsToRight
+                    | Command::TogglePinTab => {
                         assert!(m.accel.is_empty(), "{:?} 不该有显示加速键", m.command)
                     }
                     Command::SaveEncodingUtf8
@@ -1650,6 +1754,9 @@ mod tests {
             Command::ReinterpretAsLatin1, Command::ReinterpretAsUtf16Le,
             Command::SaveNamedSession, Command::OpenNamedSession,
             Command::ExportNamedSession, Command::ImportNamedSession,
+            // **切片 F1**：标签管理五条。
+            Command::CloseOtherTabs, Command::CloseTabsToLeft, Command::CloseTabsToRight,
+            Command::TogglePinTab, Command::ReopenClosedTab,
         ];
         assert_eq!(all.len(), TABLE.len());
         for c in all {

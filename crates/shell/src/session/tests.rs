@@ -26,6 +26,8 @@ fn complete_session(root: &Path) -> Session {
         ],
         folds: vec![vec![], vec![3, 7, 20]],
         bookmarks: vec![vec![], vec![5, 9]],
+        // **切片 F1**：第二个标签置顶（`pin` 行只在置顶时写）。
+        pins: vec![false, true],
         tree_open: true,
         outline_open: true,
         preview_open: true,
@@ -49,8 +51,41 @@ fn version_two_round_trips_the_complete_reading_session() {
 }
 
 // ══════════════════════════════════════════════════════════════════════
-// **切片 E1**：多根会话（保存 / 恢复 / 旧版本兼容）
+// **切片 F1**：pin 行（只写置顶的；旧会话没有这一行）
 // ══════════════════════════════════════════════════════════════════════
+
+#[test]
+fn pin_lines_are_written_only_for_pinned_tabs_and_read_back() {
+    let session = complete_session(Path::new(r"C:\work"));
+    let encoded = text(&session);
+    assert_eq!(
+        encoded.matches("pin 1\n").count(),
+        1,
+        "只有置顶的那个标签写一行 pin 1：{encoded}"
+    );
+    assert!(
+        encoded.contains("bookmarks 5,9\npin 1\n"),
+        "pin 行跟在它那个标签的 bookmarks 之后：{encoded}"
+    );
+    let parsed = parse(&encoded).expect("带 pin 行的会话必须能读回");
+    assert_eq!(parsed.pins, vec![false, true]);
+    // **v2 兼容**：没有 pin 行的旧会话 = 全部未置顶，且文本里一个 `pin` 都没有。
+    let mut plain = complete_session(Path::new(r"C:\work"));
+    plain.pins = vec![false, false];
+    let encoded = text(&plain);
+    assert!(
+        !encoded.contains("pin "),
+        "没有置顶标签时不能写出 pin 行（与旧版本逐字节相同）：{encoded}"
+    );
+    let parsed = parse(&encoded).expect("旧会话必须可读");
+    assert_eq!(parsed.pins, vec![false, false], "读回按未置顶处理");
+    assert!(!parsed.is_pinned(0) && !parsed.is_pinned(9), "越界也是未置顶");
+    // 旧 v2 文本（没有 pins 字段的那种）同样读成未置顶。
+    let old = "version 2\nworkspace C:\\work\nactive 0\ntree 1\noutline 0\npreview 0\n\
+               tab C:\\work\\main.rs\nposition 0 0 0 0\nfolds \n";
+    let parsed = parse(old).expect("旧 v2 会话必须可读");
+    assert!(!parsed.is_pinned(0));
+}
 
 #[test]
 fn a_multi_root_session_round_trips_the_root_list() {

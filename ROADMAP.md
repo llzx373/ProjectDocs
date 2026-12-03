@@ -302,11 +302,28 @@ D3 `Enter` 自动缩进（`autoindent.rs`）、D4 编码「转换为…/重新�
 
 ### 4.6 切片 F：产品化
 
+**状态**：⚙️ **F1 已交付（2026-12-03）**，F2–F5 未开始。F1 的实现与边界见
+CHANGELOG「未发布」、README「标签管理」行与 USER-MANUAL §3.1.1–3.1.4。
+
 **目标**：补齐长尾体验，让日常使用更顺手，但不引入插件/IDE 级复杂度。
 
 **交付**
 
-- **F1 标签管理**：tooltip、pin、关闭其它/左侧/右侧、重新打开刚关闭的标签。
+- **F1 标签管理**：✅ tooltip、pin、关闭其它/左侧/右侧、重新打开刚关闭的标签。
+  - 纯逻辑在 `crates/shell/src/tabmanage.rs`（16 条单测，零 Win32）：
+    `Tooltip`（600 ms 延迟、同一标签上重复移动不重置、离开/点击/开菜单立刻收起）、
+    `tip_text` / `sane_line` / `tip_rect`、`close_plan` / `dirty_targets` /
+    `batch_order`（降序）/ `landing_after_close`、`Reopen`（LIFO、上界 20、不写盘）、
+    `slot_width` / `pinned_first` / `pin_destination` / `pin_mark_rect` / `title_left`。
+  - 接线：`tabbar::layout_with_pins`（没有置顶标签时与 `layout` 逐字段相同）、
+    `view::Frame::tip` + `TabStrip::pins` + `draw_tab_tip`、`ScopedClose`（问完才关，
+    取消一个都不关）、`Ctrl+Shift+T`、`Documents::set_pinned` / `normalize_pins`、
+    `session` 的可选 `pin 1` 行。
+  - 像素验收：tooltip 浮层（底色 / 描边 / 墨迹 / 不越界）、置顶竖条与槽位压缩、
+    标签右键菜单禁用行的原因。
+  - **边界**：标签右键菜单只在 `--chrome=modern`（classic 走命令面板）；置顶的宽度
+    压缩只在 classic 正文区标签栏上生效；单文档标题单元没有 tooltip；重开栈不跨会话；
+    批量关闭没有「保存全部」按钮。
 - **F2 视图舒适度**：Ctrl+滚轮缩放、F11 全屏、专注模式、置顶。
 - **F3 主题导入**：支持一种通用主题格式的常用子集，映射到现有样式槽；
   不支持的颜色给出降级说明；提供「导出当前主题」。

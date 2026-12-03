@@ -268,13 +268,23 @@ static VIEW_ITEMS: [MenuEntry; 8] = [
     MenuEntry::Command(Command::NextTheme),
 ];
 
-static GO_ITEMS: [MenuEntry; 8] = [
+static GO_ITEMS: [MenuEntry; 10] = [
     MenuEntry::Command(Command::GotoLine),
     MenuEntry::Command(Command::QuickOpen),
     MenuEntry::Separator,
     MenuEntry::Command(Command::NextTab),
     MenuEntry::Command(Command::PrevTab),
+    // **切片 F1（ROADMAP §4.6）**：标签管理的两条入口。
+    //
+    // # 为什么在「转到」而不是「文件」
+    //
+    // 「文件」已经到 14 项（`the_longest_menu_is_short_enough_to_fit_without_scrolling`
+    // 守的上界），而这两条回答的正是「转到哪个标签 / 回到刚才那个」—— 与
+    // `NextTab` / `PrevTab` 同一组问题。三项批量关闭只放在**标签右键菜单**里：
+    // 它们需要一个「针对哪一个标签」的对象，而顶级菜单没有那个对象。
+    MenuEntry::Command(Command::ReopenClosedTab),
     MenuEntry::Separator,
+    MenuEntry::Command(Command::TogglePinTab),
     MenuEntry::Command(Command::DocStart),
     MenuEntry::Command(Command::DocEnd),
 ];
@@ -463,16 +473,60 @@ fn command_row(command: Command, ctx: &CommandContext, checked: bool) -> PopupRo
 pub const TAB_CONTEXT_MENU: usize = MENUS.len();
 pub const TAB_LIST_MENU: usize = MENUS.len() + 1;
 
-/// 标签右键菜单三项（FR-8.7.6）。
+/// 标签右键菜单（FR-8.7.6 + **切片 F1**）。
+///
+/// # 分三组（每一组有一条分隔线）
+///
+/// | 组 | 项 | 是为谁准备的 |
+/// |---|---|---|
+/// | 关 | 关闭标签 | 一个标签 |
+/// | 批量关 | 关闭其他 / 左侧 / 右侧 | 一个标签**与它的邻居**（切片 F1） |
+/// | 标签本身 | 置顶 / 重新打开刚关闭的 / 复制文件名 / 复制完整路径 | 标签或栈 |
+///
+/// # 为什么批量关闭三项在这里而不是顶级菜单
+///
+/// 它们需要一个「针对哪一个标签」的对象 —— 那个对象只有右键菜单有。于是「活动
+/// 视图」「哪一侧」这两件事在打开菜单的那一刻就定死了（`CommandContext` 冻结），
+/// 用户中途切标签也不会让一个已经算好的计划指向别的文件。
+///
+/// # 禁用项**必须**带原因
+///
+/// 没有可关的标签时三项灰着，并把原因画在行右端（`PopupRow::reason` 来自
+/// `commands::disabled_reason`）—— 与切片 D1 的正文右键菜单同一条纪律。
 pub fn tab_context_rows(ctx: &CommandContext) -> Vec<PopupRow> {
-    [
-        Command::CloseTab,
-        Command::CopyFileName,
-        Command::CopyFullPath,
-    ]
-    .iter()
-    .map(|command| command_row(*command, ctx, false))
-    .collect()
+    let mut out = Vec::with_capacity(12);
+    let groups: [&[Command]; 3] = [
+        &[Command::CloseTab],
+        &[
+            Command::CloseOtherTabs,
+            Command::CloseTabsToLeft,
+            Command::CloseTabsToRight,
+        ],
+        &[
+            Command::TogglePinTab,
+            Command::ReopenClosedTab,
+            Command::CopyFileName,
+            Command::CopyFullPath,
+        ],
+    ];
+    for (i, group) in groups.iter().enumerate() {
+        if i > 0 {
+            out.push(PopupRow {
+                kind: PopupRowKind::Separator,
+                command: None,
+                tab: None,
+                label: String::new(),
+                accel: String::new(),
+                enabled: false,
+                checked: false,
+                reason: None,
+            });
+        }
+        for command in group.iter() {
+            out.push(command_row(*command, ctx, commands::checked(*command, ctx)));
+        }
+    }
+    out
 }
 
 /// **切片 D1**：正文右键菜单的哨兵菜单号（行是静态的，但没有顶级菜单项）。
@@ -878,29 +932,92 @@ mod tests {
     fn tab_context_and_tab_list_are_dynamic_popups() {
         // `has_path` 必须为真：标签右键菜单用的是**当前上下文**的事实，而
         // 「复制完整路径」在无标题缓冲上没有对象（切片 D1 review 修正）。
+        //
+        // **切片 F1**：菜单分三组（关一个 / 三向批量关 / 标签本身），组间有
+        // 分隔线；批量关闭与「重新打开」的可用态读 `CommandContext` 的计数与栈长。
         let ctx = CommandContext {
             has_doc: true,
             tab_count: 3,
             has_path: true,
+            tabs_to_left: 1,
+            tabs_to_right: 1,
+            tabs_other: 2,
+            reopen_available: 1,
             ..CommandContext::default()
         };
         let context = tab_context_rows(&ctx);
-        assert_eq!(context.len(), 3);
-        assert_eq!(context[0].command, Some(Command::CloseTab));
-        assert_eq!(context[1].command, Some(Command::CopyFileName));
-        assert_eq!(context[2].command, Some(Command::CopyFullPath));
-        assert!(context.iter().all(|r| r.is_enabled_item()));
+        let items: Vec<Option<Command>> = context.iter().map(|r| r.command).collect();
+        assert_eq!(
+            items,
+            vec![
+                Some(Command::CloseTab),
+                None,
+                Some(Command::CloseOtherTabs),
+                Some(Command::CloseTabsToLeft),
+                Some(Command::CloseTabsToRight),
+                None,
+                Some(Command::TogglePinTab),
+                Some(Command::ReopenClosedTab),
+                Some(Command::CopyFileName),
+                Some(Command::CopyFullPath),
+            ],
+            "标签右键菜单的行序（切片 F1）"
+        );
+        assert!(
+            context.iter().filter(|r| r.command.is_some()).all(|r| r.is_enabled_item()),
+            "有对象时每一项都可用"
+        );
         // 无路径时只有「复制完整路径」灰掉，并带原因。
         let untitled = CommandContext {
             has_doc: true,
             tab_count: 3,
             has_path: false,
+            tabs_other: 2,
             ..CommandContext::default()
         };
         let context = tab_context_rows(&untitled);
-        assert!(!context[2].enabled, "无标题缓冲没有完整路径");
-        assert!(context[2].reason.unwrap_or_default().contains("路径"));
-        assert!(context[0].enabled && context[1].enabled, "另外两项不受影响");
+        let copy_path = context
+            .iter()
+            .position(|r| r.command == Some(Command::CopyFullPath))
+            .expect("复制完整路径必须在菜单里");
+        assert!(!context[copy_path].enabled, "无标题缓冲没有完整路径");
+        assert!(context[copy_path].reason.unwrap_or_default().contains("路径"));
+        assert!(
+            context
+                .iter()
+                .filter(|r| r.command == Some(Command::CloseTab))
+                .all(|r| r.enabled),
+            "另外几项不受影响"
+        );
+        // **切片 F1**：没有可关的标签 / 重开栈为空时，菜单项灰着且**带原因**
+        // （绘制层把原因画在行的右端 —— 像素断言在 `view/pixel_tests.rs`）。
+        let alone = CommandContext {
+            has_doc: true,
+            tab_count: 1,
+            has_path: true,
+            tabs_to_left: 0,
+            tabs_to_right: 0,
+            tabs_other: 0,
+            reopen_available: 0,
+            ..CommandContext::default()
+        };
+        let rows = tab_context_rows(&alone);
+        for command in [
+            Command::CloseOtherTabs,
+            Command::CloseTabsToLeft,
+            Command::CloseTabsToRight,
+            Command::ReopenClosedTab,
+        ] {
+            let row = rows
+                .iter()
+                .find(|r| r.command == Some(command))
+                .expect("这一项必须在菜单里");
+            assert!(!row.enabled, "{command:?} 没有对象时必须禁用");
+            assert!(
+                row.reason.is_some_and(|why| !why.is_empty()),
+                "{command:?} 禁用时必须给出原因"
+            );
+        }
 
         let list = tab_list_rows(
             &["a.md".into(), "b.md".into()],

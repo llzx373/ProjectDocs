@@ -1215,6 +1215,17 @@ struct AppState {
     tabs_last_layout: crate::tabbar::TabLayout,
     /// **阶段六批次 2（FR-8.3.5）**：鼠标 hover 的标签（关闭格只在它或活动标签上画）。
     tab_hover: Option<usize>,
+    /// **切片 F1（ROADMAP §4.6）**：标签 tooltip 的状态机（延迟 / 显示 / 收起）。
+    ///
+    /// 它住在 `AppState`（而不是 `WindowRun`）是因为窗口过程要更新它：`WM_MOUSEMOVE`
+    /// 只拿得到 `HWND` 与这份镜像。状态机本身是纯的（`tabmanage::Tooltip`），
+    /// 于是「600 ms 之后才出现、离开即消失」在单测里钉住，不必开窗口。
+    tab_tip: crate::tabmanage::Tooltip,
+    /// **切片 F1**：每个标签的提示文本（与 `tabs` 的标题同序）。
+    ///
+    /// `refresh_tabs` 每次重填（N ≤ 20 条短字符串，只在标签集合/状态变化时发生，
+    /// 不在滚动 / 键入的热路径上）。窗口过程只按下标取一条，绝不碰 `Buffer`。
+    tab_tips: Vec<String>,
     /// **阶段六批次 5（FR-8.12）**：正在拖动的标签（`None` = 没在拖）。
     tab_drag: Option<crate::tabbar::Drag>,
     /// **阶段六批次 1（FR-8.11）**：这一帧的 chrome 几何（标题行 / 菜单栏 / 工具栏 /
@@ -1825,6 +1836,9 @@ impl AppState {
             tabs: None,
             tabs_last_layout: crate::tabbar::TabLayout::default(),
             tab_hover: None,
+            // **切片 F1**：提示状态机从「没有悬停」开始，文本表为空。
+            tab_tip: crate::tabmanage::Tooltip::new(),
+            tab_tips: Vec::new(),
             tab_drag: None,
             // **批次 2.1**：启动时没有侧边栏（与 `WindowRun::tree: None` 同一件事）。
             tree: None,
@@ -2015,6 +2029,32 @@ pub(crate) struct CloseSession {
     current: Option<std::path::PathBuf>,
     /// 是否在等一次「保存并继续」的保存完成。
     awaiting_save: bool,
+}
+
+/// **切片 F1（ROADMAP §4.6）**：「关闭其他 / 左侧 / 右侧」的待确认会话。
+///
+/// # 为什么是「先问完，再关」
+///
+/// 三条批量关闭都要回答同一个问题：**用户已经明确要求一次关掉 N 个标签，其中
+/// 有没保存的内容怎么办？** 项目里既有的答案只有一条（`crate::close::decide`
+/// → 保存 / 放弃 / 取消），于是批量关闭也走它 —— 逐个脏标签问。
+///
+/// 关键在于**问的时候一个都不关**：`targets` 一直完整保留，直到所有脏标签都被
+/// 回答过才真的关（`finish_scoped_close`）。中途任何一个 `Esc` 都能让整批归零。
+/// 这比「关一个问一个」多一份状态，换来的是验收原文那条许诺：取消后一个都不关。
+pub(crate) struct ScopedClose {
+    /// 这次要关的全部文档下标（升序；真的关闭时按降序走）。
+    targets: Vec<usize>,
+    /// 还要问的脏标签（路径；用路径而不是下标 —— 问的过程里下标可能因为
+    /// 用户切标签而保持不动，但 `Documents::close` **还没发生**，所以两者等价；
+    /// 用路径是为了与 `CloseSession` 同一条口径，也为将来允许中途关标签留余地）。
+    remaining: Vec<std::path::PathBuf>,
+    /// 当前正在问的那一个（`None` = 刚建好）。
+    current: Option<std::path::PathBuf>,
+    /// 是否在等一次「保存并继续」的保存完成。
+    awaiting_save: bool,
+    /// **方向**（只用于状态栏那句话：`正在关闭其他标签…`）。
+    scope: crate::tabmanage::Scope,
 }
 
 /// 一次窗口启动的结果。
@@ -2208,6 +2248,27 @@ pub struct WindowRun {
     pub close_session: Option<CloseSession>,
     /// **E02**：关标签时选了「保存」，保存完成后要关的是哪个路径。
     pub close_tab_after_save: Option<std::path::PathBuf>,
+    /// **切片 F1（ROADMAP §4.6）**：一次「关闭其他 / 左侧 / 右侧」还在等用户回答
+    /// 那些脏标签的确认（`None` = 没有批量关闭在进行）。
+    ///
+    /// # 与 `close_session` 的区别：**先问完，再关**
+    ///
+    /// 关窗会话（A01）在每一步之后**不**关标签（它只是逐个处理未保存的标签，
+    /// 最后 `quit_now`）。批量关闭要真的关掉一批，于是它必须先把**所有**脏标签
+    /// 问完，再统一关 —— 用户在任何一步按 `Esc`，整批一个都不关（验收原文：
+    /// 「取消后一个都不关」）。已问过的标签可能已经被**保存**（那是用户的选择，
+    /// 不可逆），但**没有一个被关掉**。
+    pub scoped_close: Option<ScopedClose>,
+    /// **切片 F1**：最近关闭的标签栈（`Ctrl+Shift+T`）。
+    ///
+    /// 住在 `WindowRun` 而不是磁盘：见 `tabmanage` 模块文档「有上界、不跨会话」。
+    /// 关掉窗口 = 进程结束 = 栈消失（USER-MANUAL 的「不能干什么」写着这一条）。
+    pub reopen: crate::tabmanage::Reopen,
+    /// **切片 F1**：标签 tooltip 的延迟定时器（装 → 到点 → `Drop` 即 `KillTimer`）。
+    ///
+    /// 只靠 `Drop` 调 `KillTimer`（与 `caret_timer` 同一个形状）；「持有即生效」。
+    #[allow(dead_code)]
+    pub tip_timer: Option<Timer>,
     /// **A06**：面板打开那一刻的关窗上下文。回答时用它，而不是用「回答这一刻的
     /// active」重算 —— 否则面板问 A、期间切到 B，S/N 会作用到 B。
     pub asking_ctx: Option<crate::close::CloseContext>,
@@ -10173,6 +10234,10 @@ pub fn run_window(
         closing_tab: None,
         close_session: None,
         close_tab_after_save: None,
+        // **切片 F1**：启动时没有批量关闭在进行、重开栈是空的、没有提示定时器。
+        scoped_close: None,
+        reopen: crate::tabmanage::Reopen::new(),
+        tip_timer: None,
         asking_ctx: None,
         // **批次 2.1**：启动时**没有**文件树（连 `Tree::new` 都没调）——
         // 这是铁律 2 在代码上的形状：一个 `None` 值，零次 IO。
@@ -11244,6 +11309,43 @@ pub fn close_tab_now(hwnd: HWND, run: &mut WindowRun, index: usize) {
         .buffers()
         .get(index)
         .is_some_and(|b| b.is_dirty());
+    // **切片 F1**：把「刚刚关掉的那一个」记进重开栈（`Ctrl+Shift+T`）。
+    //
+    // 先**取好**条目，只有 `Documents::close` 真的成功之后才压栈 —— 否则
+    // 「最后一个标签关不掉」那种失败会留下一条指向仍然开着的文件的记录。
+    //
+    // 不进栈的三种（与 `session_of` 同一条判据）：无标题缓冲、空路径、
+    // 跨文件替换的一次性预览快照。它们重开没有意义（内容随进程消失）。
+    let reopen_entry = run.documents.buffers().get(index).and_then(|buffer| {
+        if buffer.is_untitled()
+            || buffer.path().as_os_str().is_empty()
+            || crate::replace_preview::is_preview_path(buffer.path())
+        {
+            return None;
+        }
+        let caret = buffer
+            .editing
+            .as_ref()
+            .map(|editing| editing.editor.caret)
+            .unwrap_or_default();
+        let (top_line, top_segment) = if index == run.documents.active_index() {
+            with_cell(|c| {
+                c.state
+                    .as_ref()
+                    .map(|state| (state.viewport.top_line, state.viewport.top_seg))
+                    .unwrap_or((buffer.opened.view.top_line(), buffer.opened.view.top_segment()))
+            })
+        } else {
+            (buffer.opened.view.top_line(), buffer.opened.view.top_segment())
+        };
+        Some(crate::tabmanage::ClosedTab {
+            path: buffer.path().to_string_lossy().into_owned(),
+            anchor: caret.anchor,
+            head: caret.head,
+            top_line,
+            top_segment,
+        })
+    });
     if !run.documents.close(index) {
         // I1：最后一个关不掉。`request_close_tab` 已经判过，这里是第二道
         // —— `close_tab_now` 是 `pub` 的，将来的调用方可能忘了判。
@@ -11253,6 +11355,10 @@ pub fn close_tab_now(hwnd: HWND, run: &mut WindowRun, index: usize) {
         update_status_position(hwnd, run);
         invalidate(hwnd, DirtyRegion::status_only());
         return;
+    }
+    // **切片 F1**：关成功了才压栈（见 `reopen_entry` 的取法）。
+    if let Some(entry) = reopen_entry {
+        run.reopen.push(entry);
     }
     // 关掉的那个文件若还留着一份崩溃备份，随它一起去（`recovery` 以路径为键）。
     //
@@ -11316,6 +11422,338 @@ pub fn close_tab_now(hwnd: HWND, run: &mut WindowRun, index: usize) {
         // 直到用户切一次标签才被拆掉。对齐一次就够，代价是一次比较。
         retarget_index_timer(hwnd, run);
     }
+}
+
+// ── 切片 F1（ROADMAP §4.6）：标签管理 ─────────────────────────────────────
+//
+// 四条入口（`Ctrl+W` 之外的标签操作）在这里汇合：
+//
+// | 入口 | 判据（纯逻辑） | 真的做事 |
+// |---|---|---|
+// | 关闭其他 / 左侧 / 右侧 | `tabmanage::close_plan` | 逐个脏标签走**既有**未保存确认，问完才关 |
+// | 置顶 / 取消置顶 | `tabmanage::pin_destination` | 搬 `Documents` 的缓冲顺序 |
+// | 重新打开刚关闭的 | `tabmanage::Reopen` | `open_into_window` + 恢复光标/滚动 |
+//
+// 三条纪律：
+// 1. **只作用于活动视图**：所有下标都从 `live_strip` 来（单视图时是恒等）；
+// 2. **不静默丢弃**：批量关闭里只要有脏标签，就走 `crate::close::decide`；
+// 3. **失败要说话**：没有可关的标签、重开栈空、文件已不存在，都进状态栏。
+
+/// **切片 F1**：关闭其他 / 左侧 / 右侧的入口（计划 + 确认 + 真的关）。
+fn start_scoped_close(hwnd: HWND, run: &mut WindowRun, scope: crate::tabmanage::Scope) {
+    // 已经有一个问题挂着：不排队（与 `request_close_tab_at` 同一条理由）。
+    if run.asking_close || run.scoped_close.is_some() || run.close_session.is_some() {
+        return;
+    }
+    let strip = live_strip(run);
+    let plan = crate::tabmanage::close_plan(&strip, run.documents.active_index(), scope);
+    if !plan.enabled {
+        let why = plan.reason.unwrap_or("没有可关闭的标签");
+        set_save_status(Some(why.into()));
+        update_status_position(hwnd, run);
+        invalidate(hwnd, DirtyRegion::status_only());
+        return;
+    }
+    let dirty: Vec<bool> = run
+        .documents
+        .buffers()
+        .iter()
+        .map(|b| b.is_dirty() || b.save_job.is_some())
+        .collect();
+    let dirty_targets = crate::tabmanage::dirty_targets(&plan.targets, &dirty);
+    if dirty_targets.is_empty() {
+        // 全是干净的：直接关，不打扰（与 `Ctrl+W` 的「干净标签直接关」一致）。
+        close_targets_now(hwnd, run, &strip, &plan.targets);
+        return;
+    }
+    // 有脏标签：先把它们逐个问完，再统一关。见 `ScopedClose` 的文档。
+    let remaining: Vec<std::path::PathBuf> = dirty_targets
+        .iter()
+        .filter_map(|doc| run.documents.buffers().get(*doc))
+        .map(|b| b.path().to_path_buf())
+        .collect();
+    run.scoped_close = Some(ScopedClose {
+        targets: plan.targets,
+        remaining,
+        current: None,
+        awaiting_save: false,
+        scope,
+    });
+    advance_scoped_close(hwnd, run);
+}
+
+/// **切片 F1**：批量关闭的「问下一个脏标签」。
+///
+/// 与 `advance_close_session` 同一条形状，但**不关标签**：全部问完之后由
+/// [`finish_scoped_close`] 一次关掉。于是用户中途按 `Esc` 时整批归零。
+fn advance_scoped_close(hwnd: HWND, run: &mut WindowRun) {
+    loop {
+        let next = {
+            let Some(sc) = run.scoped_close.as_mut() else {
+                return;
+            };
+            if let Some(current) = sc.current.take() {
+                sc.remaining.retain(|p| p != &current);
+            }
+            sc.remaining.first().cloned()
+        };
+        let Some(path) = next else {
+            finish_scoped_close(hwnd, run);
+            return;
+        };
+        let Some(index) = run.documents.position_of(&path) else {
+            // 路径已经不在了（被外部关掉）：从队列里删掉，继续下一个。
+            if let Some(sc) = run.scoped_close.as_mut() {
+                sc.remaining.retain(|p| p != &path);
+            }
+            continue;
+        };
+        // 可能已经是 active（第一个）；`activate_document` 返回 false 不是失败。
+        let _ = activate_document(hwnd, run, index);
+        if let Some(sc) = run.scoped_close.as_mut() {
+            sc.current = Some(path);
+            sc.awaiting_save = false;
+        }
+        note_close_prompt(run, true);
+        set_save_status(None);
+        update_status_position(hwnd, run);
+        refresh_tabs(run);
+        invalidate(hwnd, DirtyRegion::whole());
+        return;
+    }
+}
+
+/// **切片 F1**：所有脏标签都回答完了 —— 现在才真的关。
+fn finish_scoped_close(hwnd: HWND, run: &mut WindowRun) {
+    let (targets, scope) = match run.scoped_close.as_ref() {
+        Some(sc) => (sc.targets.clone(), sc.scope),
+        None => return,
+    };
+    run.scoped_close = None;
+    note_close_prompt(run, false);
+    set_save_status(None);
+    let strip = live_strip(run);
+    let closed = close_targets_now(hwnd, run, &strip, &targets);
+    if closed > 0 {
+        let text = format!("{}：已关闭 {closed} 个标签", scope.label());
+        set_save_status(Some(text));
+        update_status_position(hwnd, run);
+        invalidate(hwnd, DirtyRegion::status_only());
+    }
+}
+
+/// **切片 F1**：批量关闭的一个回答（`S` / `N` / `Esc`）。
+///
+/// 与 `apply_close_session_choice` 的关键差别：`Ignore`（取消）**整批归零**，
+/// 一个标签都不关 —— 这正是验收里「取消后一个都不关」那条。
+fn apply_scoped_close_choice(hwnd: HWND, run: &mut WindowRun, action: crate::close::Action) {
+    match action {
+        crate::close::Action::Ignore => {
+            run.scoped_close = None;
+            set_save_status(Some("已取消：没有关闭任何标签".into()));
+            update_status_position(hwnd, run);
+            refresh_tabs(run);
+            invalidate(hwnd, DirtyRegion::whole());
+        }
+        crate::close::Action::SaveThenQuit => {
+            if run.scoped_close.as_ref().is_some_and(|s| s.awaiting_save) {
+                return;
+            }
+            let already_saving = run
+                .documents
+                .active()
+                .is_some_and(|b| b.save_job.is_some());
+            if let Some(sc) = run.scoped_close.as_mut() {
+                sc.awaiting_save = true;
+            }
+            if already_saving {
+                // 已经有一次保存在跑：等它，不另起一次（与关窗会话同一条）。
+                set_save_status(Some("正在保存…（保存完继续关闭标签）".into()));
+                update_status_position(hwnd, run);
+                invalidate(hwnd, DirtyRegion::status_only());
+                return;
+            }
+            if start_save(hwnd, run) {
+                set_save_status(Some("保存中…（保存完继续关闭标签）".into()));
+                update_status_position(hwnd, run);
+                invalidate(hwnd, DirtyRegion::status_only());
+            } else {
+                // 起不来（只读 / 线程失败）：留在当前标签，把问题重新摆出来。
+                if let Some(sc) = run.scoped_close.as_mut() {
+                    sc.awaiting_save = false;
+                }
+                note_close_prompt(run, true);
+                refresh_tabs(run);
+                invalidate(hwnd, DirtyRegion::body_only());
+            }
+        }
+        crate::close::Action::Quit { backup } => {
+            if backup {
+                // 写的是 active（= current，见 `advance_scoped_close` 的激活顺序）。
+                let _ = write_exit_backup(run);
+            }
+            advance_scoped_close(hwnd, run);
+        }
+        crate::close::Action::Ask => {
+            // `resolve` 不会返回 `Ask`；保留穷尽性。
+            note_close_prompt(run, true);
+            invalidate(hwnd, DirtyRegion::body_only());
+        }
+    }
+}
+
+/// **切片 F1**：真的关掉一批标签，返回关掉了几个。
+///
+/// # 顺序：降序
+///
+/// `tabmanage::batch_order` 给出从右往左的顺序 —— 关掉右边那个不会让左边那些
+/// 下标漂移。升序关会在第二个目标上关错文件（`tabmanage` 的
+/// `closing_right_to_left_keeps_indices_valid` 钉住这一点）。
+///
+/// # 落点
+///
+/// 活动标签总在 `targets` 之外（三条 scope 都不会关活动标签），于是关完之后
+/// 用户还在看同一个文件。万一它不在了（理论上不会），按
+/// `tabmanage::landing_after_close` 的规则落一个活着的。
+fn close_targets_now(
+    hwnd: HWND,
+    run: &mut WindowRun,
+    strip: &[usize],
+    targets: &[usize],
+) -> usize {
+    let active = run.documents.active_index();
+    let landing = crate::tabmanage::landing_after_close(strip, active, targets);
+    // 落点下标在「关掉 targets 里比它小的那些」之后会左移 —— 先算好新下标。
+    let landing_after = landing.map(|doc| {
+        let removed_before = targets.iter().filter(|t| **t < doc).count();
+        doc.saturating_sub(removed_before)
+    });
+    let mut closed = 0usize;
+    for index in crate::tabmanage::batch_order(targets) {
+        if index >= run.documents.len() || run.documents.len() <= 1 {
+            continue;
+        }
+        close_tab_now(hwnd, run, index);
+        closed += 1;
+    }
+    if let (Some(doc), true) = (landing_after, closed > 0) {
+        if doc < run.documents.len() && run.documents.active_index() != doc {
+            activate_document(hwnd, run, doc);
+        }
+    }
+    if closed > 0 {
+        // **切片 F1**：关掉几个要说得出来（干净路径与「问完再关」路径共用这一句）。
+        set_save_status(Some(format!("已关闭 {closed} 个标签")));
+        update_status_position(hwnd, run);
+    }
+    refresh_tabs(run);
+    refresh_split_mirror(hwnd, run);
+    invalidate(hwnd, DirtyRegion::whole());
+    closed
+}
+
+/// **切片 F1**：置顶 / 取消置顶当前标签。
+///
+/// 顺序由 `Documents::set_pinned` 维护（置顶的排在标签栏最左，稳定分区）；
+/// 活动标签跟着**文件**走，于是用户按完之后正文还是同一个文件 —— 只是它在
+/// 标签栏里换了位置。
+fn toggle_pin_tab(hwnd: HWND, run: &mut WindowRun) {
+    let index = run.documents.active_index();
+    let Some(pinned) = run.documents.buffers().get(index).map(|b| b.is_pinned()) else {
+        set_save_status(Some("没有当前文档".into()));
+        update_status_position(hwnd, run);
+        invalidate(hwnd, DirtyRegion::status_only());
+        return;
+    };
+    let on = !pinned;
+    if !run.documents.set_pinned(index, on) {
+        // 状态没变（理论上不会走到）：什么都不做，也不假装成功。
+        return;
+    }
+    // `set_pinned` 内部的 `move_buffer` 已让 `active` 跟着文件走；这里只重排标签栏。
+    refresh_tabs(run);
+    refresh_split_mirror(hwnd, run);
+    publish_toolbar_ctx(hwnd, run);
+    set_save_status(Some(if on {
+        "已置顶：固定在标签栏最左".into()
+    } else {
+        "已取消置顶".into()
+    }));
+    update_status_position(hwnd, run);
+    invalidate(hwnd, DirtyRegion::whole());
+}
+
+/// **切片 F1**：重新打开刚关闭的标签（`Ctrl+Shift+T`）。
+///
+/// # 恢复什么
+///
+/// | 项 | 恢复 | 为什么 |
+/// |---|---|---|
+/// | 路径 | 是（原样字符串） | 用户关掉的是那个入口 |
+/// | 光标 / 滚动 | 是（关之前记下的） | 与 `session` 恢复同一条口径，省一次重找 |
+/// | 置顶 | **否**（恢复为未置顶） | 置顶是对**当前工作集**的排序决定，不该由一次重开继承 |
+///
+/// # 失败可见
+///
+/// 栈空、文件已不存在、打开失败 —— 三种情形都写状态栏，并**消费**掉那一条
+/// （用户按一次键只该消费一条请求，与 `close::Action::Ignore` 同一条理由）。
+fn reopen_closed_tab(hwnd: HWND, run: &mut WindowRun) {
+    if run.asking_close || run.scoped_close.is_some() {
+        return;
+    }
+    let Some(tab) = run.reopen.pop() else {
+        set_save_status(Some("没有最近关闭的标签（重开栈不跨会话）".into()));
+        update_status_position(hwnd, run);
+        invalidate(hwnd, DirtyRegion::status_only());
+        return;
+    };
+    if !std::path::Path::new(&tab.path).is_file() {
+        set_save_status(Some(format!("无法重新打开：{} 已不存在", tab.path)));
+        update_status_position(hwnd, run);
+        invalidate(hwnd, DirtyRegion::status_only());
+        return;
+    }
+    if !open_into_window(hwnd, run, &tab.path, false, true, None, false) {
+        set_save_status(Some(format!("无法重新打开：{}", tab.path)));
+        update_status_position(hwnd, run);
+        invalidate(hwnd, DirtyRegion::status_only());
+        return;
+    }
+    // 恢复到关之前的光标与滚动；置顶显式复位（`Buffer::new` 的初值已经是
+    // `false`，这里再写一次是为了让「重开为未置顶」在代码里**看得见**）。
+    if let Some(index) = run.documents.position_of(std::path::Path::new(&tab.path)) {
+        if let Some(buffer) = run.documents.buffers_mut().get_mut(index) {
+            buffer.pinned = false;
+            let len = buffer.len();
+            if let Some(editing) = buffer.editing.as_mut() {
+                let mut caret = crate::caret::Caret {
+                    anchor: tab.anchor,
+                    head: tab.head,
+                    goal: None,
+                };
+                caret.clamp(len);
+                editing.editor.set_carets(caret, Vec::new());
+            }
+        }
+        if tab.top_line > 0 || tab.top_segment > 0 {
+            apply_scroll_traced(
+                hwnd,
+                run,
+                crate::scroll::ScrollRequest::ToPosition {
+                    line: tab.top_line,
+                    seg: tab.top_segment,
+                },
+                None,
+            );
+        }
+    }
+    run.documents.normalize_pins();
+    refresh_tabs(run);
+    refresh_split_mirror(hwnd, run);
+    publish_toolbar_ctx(hwnd, run);
+    set_save_status(Some(format!("已重新打开：{}", tab.path)));
+    update_status_position(hwnd, run);
+    invalidate(hwnd, DirtyRegion::whole());
 }
 
 /// 由主线程持有；状态栏只收它算出来的那一段文字。
@@ -11430,6 +11868,8 @@ fn set_content(r: &OpenResult, _t1_ms: u64) {
                 // 刚打开的文件必然是干净的 —— 与 `refresh_tabs` 读
                 // `Buffer::is_dirty()` 得到的结果一致（那时还没有任何编辑）。
                 dirty: vec![false],
+                // **切片 F1**：刚打开的文件必然是未置顶的（`Buffer::new` 的初值）。
+                pins: vec![false],
                 hover: None,
                 drag: None,
             });
@@ -11892,6 +12332,12 @@ const INDEX_TIMER_ID: usize = 1;
 const CARET_TIMER_ID: usize = 2;
 /// **P3**：自动保存去抖定时器 id。
 const AUTOSAVE_TIMER_ID: usize = 3;
+/// **切片 F1（ROADMAP §4.6）**：标签 tooltip 的延迟定时器 id。
+///
+/// 一次性：进入标签时装 [`crate::tabmanage::TIP_DELAY_MS`]，到点后由
+/// [`poll_tab_tip`] 把提示标成「显示」并**立刻杀**（提示显示之后没有任何周期行为
+/// —— 它只在鼠标离开或点击时消失）。
+const TAB_TIP_TIMER_ID: usize = 4;
 /// **E12**：光标闪烁的半周期（毫秒）。设置页把它作为 `caret_blink_ms` 的当前值。
 pub(crate) const CARET_BLINK_MS: u32 = 530;
 
@@ -11952,6 +12398,83 @@ fn note_index_timer(id: usize) {
         CARET_TICK.store(true, std::sync::atomic::Ordering::Relaxed);
     } else if id == AUTOSAVE_TIMER_ID {
         AUTOSAVE_TICK.store(true, std::sync::atomic::Ordering::Relaxed);
+    } else if id == TAB_TIP_TIMER_ID {
+        // **切片 F1**：tooltip 的延迟到点了。与上面三个同一条形状 —— 窗口过程
+        // 只置位，真正的「标成显示 + 重画」在主线程的消息间隙里做。
+        TAB_TIP_TICK.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// **切片 F1**：tooltip 的延迟定时器到点标志。
+static TAB_TIP_TICK: AtomicBool = AtomicBool::new(false);
+
+/// **切片 F1**：取一次 tooltip 定时器标志。
+pub fn take_tab_tip_tick() -> bool {
+    TAB_TIP_TICK.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// **切片 F1**：单调毫秒（进程启动起算）—— `tabmanage::Tooltip` 的时间轴。
+///
+/// 用 `Instant` 而不是 `SystemTime`：系统时钟被校准时（NTP / 用户手动改），
+/// `SystemTime` 会**倒退**，而倒退的毫秒差会让「已等 600 ms」永远不成立。
+fn tip_now_ms() -> u64 {
+    use std::sync::OnceLock;
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    let start = START.get_or_init(std::time::Instant::now);
+    start.elapsed().as_millis() as u64
+}
+
+/// **切片 F1**：装 / 拆那个一次性的提示定时器（窗口过程侧）。
+///
+/// 直接 `SetTimer` / `KillTimer` 而不是 `platform::Timer`：那个 RAII 类型要一个
+/// 活到作用域结束的句柄，而这里的「句柄」就是窗口本身（`WM_DESTROY` 时系统会
+/// 收掉所有窗口定时器）。
+fn arm_tab_tip_timer(hwnd: HWND, on: bool) {
+    use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
+    // SAFETY: hwnd 是本线程的窗口；`SetTimer(Some(hwnd), id, ms, None)` 是
+    // 「用 WM_TIMER 消息、不用回调」的标准用法。
+    unsafe {
+        if on {
+            let _ = SetTimer(
+                Some(hwnd),
+                TAB_TIP_TIMER_ID,
+                crate::tabmanage::TIP_DELAY_MS.min(u32::MAX as u64) as u32,
+                None,
+            );
+        } else {
+            let _ = KillTimer(Some(hwnd), TAB_TIP_TIMER_ID);
+        }
+    }
+}
+
+/// **切片 F1**：立刻收起标签提示（点击 / 拖动 / 开菜单 / 失焦共用）。返回 `true` = 之前显示着。
+///
+/// 三件事一起做：清状态机、拆定时器、把正文那一条带标脏。**不**重绘 ——
+/// 调用方本来就要重绘（点击会改光标、开菜单会重画），少一次无效重绘。
+fn hide_tab_tip(hwnd: HWND) -> bool {
+    let was = with_cell(|c| c.state.as_mut().is_some_and(|s| s.tab_tip.hide()));
+    arm_tab_tip_timer(hwnd, false);
+    was
+}
+
+/// **切片 F1**：主线程侧处理「提示的延迟到了」。
+///
+/// 只在 `tick` 真的让它变成「显示」时重画 —— 那一刻之前它每 600 ms 也不会被
+/// 唤醒第二次（定时器是一次性的）。
+pub fn poll_tab_tip(hwnd: HWND) {
+    let became = with_cell(|c| {
+        let Some(s) = c.state.as_mut() else {
+            return false;
+        };
+        if !s.tab_tip.tick(tip_now_ms()) {
+            return false;
+        };
+        s.pending.merge(DirtyRegion::body_only());
+        true
+    });
+    arm_tab_tip_timer(hwnd, false);
+    if became {
+        invalidate(hwnd, DirtyRegion::body_only());
     }
 }
 
@@ -14281,6 +14804,15 @@ pub enum ScrollOp {
         /// 客户区 y。
         y: i32,
     },
+    /// **切片 F1（ROADMAP §4.6）**：关闭其他 / 左侧 / 右侧（只作用于活动视图）。
+    ///
+    /// 只带**是哪一个方向**：要关哪些标签由 `start_scoped_close` 按活动视图的
+    /// 标签表现算（`tabmanage::close_plan`）—— 那是窗口状态，命令表不该知道。
+    CloseScoped(crate::tabmanage::Scope),
+    /// **切片 F1**：置顶 / 取消置顶当前标签。
+    TogglePinTab,
+    /// **切片 F1**：重新打开刚关闭的标签（栈有上界、不跨会话）。
+    ReopenClosed,
     /// **FR-2.3**：`Esc` —— 有额外光标时先收起它们；否则取消保存。
     ///
     /// 分成一个独立动作而不是让 `key_ops` 去读 `WindowRun`：`key_ops` 是裸函数，
@@ -15981,6 +16513,12 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
             // `C-x C-w` 之外都是它），而 `Alt+F4` 是**关窗口**（本项目的
             // `WM_CLOSE` 走未保存确认），两者必须在用户心里分得开。
             v if v == K::VK_W.0 => out.push(ScrollOp::CloseTab),
+            // **切片 F1**：`Ctrl+Shift+T` 重新打开刚关闭的标签。
+            //
+            // 与 `Ctrl+W` 成对：一个是「关掉这个」，一个是「把刚才那个拿回来」。
+            // 只绑 `Ctrl+Shift+T`（README / USER-MANUAL 只登记这个组合）；`Ctrl+T`
+            // 不占用，避免与浏览器 / 其它编辑器的「新标签」习惯冲突。
+            v if v == K::VK_T.0 && shift => out.push(ScrollOp::ReopenClosed),
             // **切片 E3**：`Ctrl+\` 左右分屏、`Ctrl+Shift+\` 上下分屏。
             // 位置与 `Ctrl+B` / `Ctrl+W` 相邻 —— 都是「窗口布局」那一类。
             v if v == K::VK_OEM_5.0 => out.push(ScrollOp::ToggleSplit(if shift {
@@ -16331,6 +16869,9 @@ fn command_context(run: &WindowRun) -> crate::commands::CommandContext {
         .as_ref()
         .map(|s| s.panel.options())
         .unwrap_or_default();
+    // **切片 F1**：活动视图的标签表（三条批量关闭的可用态与 `start_scoped_close`
+    // 共用这一个函数 —— 「哪些标签属于这个视图」只有一个答案）。
+    let strip = live_strip(run);
     crate::commands::CommandContext {
         has_doc: doc.is_some(),
         can_undo: doc.is_some_and(|d| d.undo_depth() > 0),
@@ -16381,6 +16922,22 @@ fn command_context(run: &WindowRun) -> crate::commands::CommandContext {
         session_tabs: session_tab_count(run),
         // **切片 E1**：范围切换只在项目搜索面板开着时有意义。
         results_open: run.results.is_some(),
+        // **切片 F1**：三条批量关闭的可用态读**活动视图**的标签表（`live_strip`）
+        // —— 与 `start_scoped_close` 现算计划时用的是同一个函数，于是「菜单项
+        // 能不能点」与「按下去会不会关掉东西」不会分叉。
+        tabs_to_left: strip
+            .iter()
+            .position(|d| *d == run.documents.active_index())
+            .unwrap_or(0),
+        tabs_to_right: strip
+            .iter()
+            .position(|d| *d == run.documents.active_index())
+            .map(|pos| strip.len().saturating_sub(pos + 1))
+            .unwrap_or(0),
+        tabs_other: strip.len().saturating_sub(1),
+        tab_pinned: active.is_some_and(|b| b.is_pinned()),
+        // **切片 F1**：重开栈里有几条（`Ctrl+Shift+T` 的可用判据）。
+        reopen_available: run.reopen.len(),
     }
 }
 
@@ -16502,6 +17059,8 @@ fn open_menu_popup(hwnd: HWND, run: &mut WindowRun, menu: usize) {
 
 /// **阶段六批次 2（FR-8.3.9）**：标签右键菜单。
 fn open_tab_context(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32) {
+    // **切片 F1**：标签提示不能盖住右键菜单（菜单出现之前先收起提示）。
+    hide_tab_tip(hwnd);
     if run.chrome != crate::chrome_mode::ChromeMode::Modern {
         return;
     }
@@ -17092,6 +17651,8 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
             // `closing_tab`/`close_session`，下一次关窗的 S/N 会配对上一次的标签。
             run.closing_tab = None;
             run.close_session = None;
+            // **切片 F1**：批量关闭的 Esc = 整批归零（一个标签都不关）。
+            run.scoped_close = None;
             run.asking_ctx = None;
             note_close_prompt(run, false);
             refresh_tabs(run);
@@ -17139,6 +17700,10 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
         ScrollOp::CloseTab => {
             let _ = request_close_tab(hwnd, run);
         }
+        // ── 切片 F1（ROADMAP §4.6）：标签管理 ──────────────────────────
+        ScrollOp::CloseScoped(scope) => start_scoped_close(hwnd, run, scope),
+        ScrollOp::TogglePinTab => toggle_pin_tab(hwnd, run),
+        ScrollOp::ReopenClosed => reopen_closed_tab(hwnd, run),
         // 批次 2.1：文件树侧边栏。
         ScrollOp::ToggleSidebar => toggle_sidebar(hwnd, run),
         ScrollOp::TreeScroll(lines) => tree_scroll(hwnd, run, lines),
@@ -17709,12 +18274,35 @@ fn insert_committed_text(hwnd: HWND, run: &mut WindowRun, text: &str) {
 /// 鼠标移出菜单栏 / 弹出层只清 hover；只有 `Esc` / `Alt` / 失焦 / 点击外部才关
 /// （PLAN §4.6 的转移表：移出只清 hover，避免误关）。
 fn note_chrome_hover(hwnd: HWND, x: i32, y: i32) {
+    // **切片 F1**：这一条 `WM_MOUSEMOVE` 要不要装 / 拆提示定时器（`None` = 不动）。
+    let mut tip_timer: Option<bool> = None;
     let (mode, dirty) = with_cell(|c| {
         let Some(s) = c.state.as_mut() else {
             return (crate::chrome_mode::ChromeMode::Classic, DirtyRegion::none());
         };
         if s.chrome_mode == crate::chrome_mode::ChromeMode::Classic {
-            return (s.chrome_mode, DirtyRegion::none());
+            // **切片 F1**：classic 下没有标题行 / 菜单栏，但**标签栏在正文区顶部**，
+            // 于是 tooltip 仍然要工作（`--chrome=classic` 是默认视觉的一部分）。
+            // 这里只跟标签 hover，别的 chrome hover 与这条路径无关 —— 与改动前
+            // 「classic 什么都不做」相比，多的只有这一件事。
+            let next_tab = match crate::tabbar::hit_test(&s.tabs_last_layout, x, y) {
+                crate::tabbar::Hit::Tab(i) => Some(i),
+                _ => None,
+            };
+            let mut dirty = DirtyRegion::none();
+            if s.tab_hover != next_tab {
+                s.tab_hover = next_tab;
+                dirty.merge(DirtyRegion::title_only());
+            }
+            let now = tip_now_ms();
+            if s.tab_tip.hover(next_tab, now) {
+                dirty.merge(DirtyRegion::body_only());
+                tip_timer = Some(s.tab_tip.delay_left(now).is_some());
+            }
+            if !dirty.is_empty() {
+                s.pending = dirty;
+            }
+            return (s.chrome_mode, dirty);
         }
         let bar_hit = crate::menu::hit_bar(&s.menu_bar_last_layout, x, y);
         // ── 菜单层开着：菜单优先，窗口控件不参与 ────────────────────
@@ -17730,6 +18318,13 @@ fn note_chrome_hover(hwnd: HWND, x: i32, y: i32) {
             if s.tab_hover.take().is_some() {
                 dirty.merge(DirtyRegion::title_only());
             }
+            // **切片 F1**：菜单层一出现，标签提示就该收起（提示是补充信息，
+            // 菜单是用户正在回答的一个问题 —— 后者必须盖住前者）。
+            if s.tab_tip.visible().is_some() || s.tab_tip.target().is_some() {
+                s.tab_tip.hide();
+                dirty.merge(DirtyRegion::body_only());
+            }
+            tip_timer = Some(false);
             // ① 菜单栏 hover（展开中**首次进入**另一个顶级项 = 切过去，FR-8.4.3）。
             //
             // 判据必须是「hover **变化**」，不能是「hover 与当前菜单不同」：
@@ -17829,6 +18424,16 @@ fn note_chrome_hover(hwnd: HWND, x: i32, y: i32) {
             s.tab_hover = next_tab;
             dirty.merge(DirtyRegion::title_only());
         }
+        // **切片 F1**：标签 tooltip 的状态机（延迟 / 显示 / 收起）。
+        //
+        // 只有「指针换了一个标签 / 离开标签栏」才动状态机：同一个标签上的重复
+        // `WM_MOUSEMOVE` 不会把计时清零（那会让提示永远差一点出现）。状态真的
+        // 变了才重画正文那一条带，并且同步装 / 拆那个一次性定时器。
+        let now = tip_now_ms();
+        if s.tab_tip.hover(next_tab, now) {
+            dirty.merge(DirtyRegion::body_only());
+            tip_timer = Some(s.tab_tip.delay_left(now).is_some());
+        }
         let hit = crate::chrome::hit(&s.chrome, x, y);
         let next_button = match hit {
             crate::chrome::Hit::WindowButton(i)
@@ -17848,6 +18453,9 @@ fn note_chrome_hover(hwnd: HWND, x: i32, y: i32) {
         }
         (s.chrome_mode, dirty)
     });
+    if let Some(on) = tip_timer {
+        arm_tab_tip_timer(hwnd, on);
+    }
     if mode == crate::chrome_mode::ChromeMode::Classic || dirty.is_empty() {
         return;
     }
@@ -17864,10 +18472,22 @@ fn clear_chrome_hover(hwnd: HWND) {
         let Some(s) = c.state.as_mut() else {
             return DirtyRegion::none();
         };
-        if s.chrome_mode == crate::chrome_mode::ChromeMode::Classic {
-            return DirtyRegion::none();
-        }
+        // **切片 F1**：classic 下也要清标签 hover 与提示（这一条在 classic
+        // 早返回之前 —— 否则「鼠标移出窗口后提示留在屏幕上」）。
         let mut dirty = DirtyRegion::none();
+        if s.chrome_mode == crate::chrome_mode::ChromeMode::Classic {
+            if s.tab_hover.take().is_some() {
+                dirty.merge(DirtyRegion::title_only());
+            }
+            if s.tab_tip.visible().is_some() || s.tab_tip.target().is_some() {
+                s.tab_tip.hide();
+                dirty.merge(DirtyRegion::body_only());
+            }
+            if !dirty.is_empty() {
+                s.pending = dirty;
+            }
+            return dirty;
+        }
         if s.hover_chrome_button.take().is_some() {
             dirty.merge(DirtyRegion::title_only());
         }
@@ -17885,6 +18505,11 @@ fn clear_chrome_hover(hwnd: HWND) {
         }
         if s.tab_hover.take().is_some() {
             dirty.merge(DirtyRegion::title_only());
+        }
+        // **切片 F1**：鼠标移出窗口时提示立刻消失（`WM_MOUSELEAVE` 走这里）。
+        if s.tab_tip.visible().is_some() || s.tab_tip.target().is_some() {
+            s.tab_tip.hide();
+            dirty.merge(DirtyRegion::body_only());
         }
         if !dirty.is_empty() {
             s.pending = dirty;
@@ -18851,6 +19476,12 @@ fn apply_click_button(
     // 否则面板问 A、用户点 B 之后按 N，回答会作用到 B（或关掉 A 的标签）。
     if run.asking_close {
         return;
+    }
+    // **切片 F1**：任何一次点击都让标签提示**立刻**消失（用户已经在动作了，
+    // 提示只会挡路）。`hide` 只在真的显示着时才返回真，于是「没有提示」的
+    // 那些点击一次重绘都不多付。
+    if hide_tab_tip(hwnd) {
+        // 已经把正文那一条带标脏，接着走正常分派。
     }
     // **P1**：设置页也是真模态 —— 页面里的点击只改页面自己（搜索焦点 / 分类 /
     // 选中项），页面外（标签栏 / 正文 / 工具栏）一律吞掉。
@@ -20446,6 +21077,27 @@ pub fn poll_save(hwnd: HWND, run: &mut WindowRun) -> bool {
 /// 成功且期间没有新编辑 → 退出；否则**留在文档里**并把关窗对话框重新弹出来 ——
 /// 需求原文：「保存失败时**不能**退出，回到文档并报错」。
 fn then_maybe_quit(run: &mut WindowRun, ok: bool, cancelled: bool, edited_during: bool) {
+    // **切片 F1**：批量关闭正等这一次「保存并继续」。
+    //
+    // 与关窗会话同一条判据（成功且期间没有新输入才推进）；失败/取消/期间编辑
+    // 都留在当前标签，把同一个问题重新摆出来。
+    let awaiting_scoped = run
+        .scoped_close
+        .as_ref()
+        .is_some_and(|s| s.awaiting_save);
+    if awaiting_scoped {
+        if let Some(sc) = run.scoped_close.as_mut() {
+            sc.awaiting_save = false;
+        }
+        if ok && !cancelled && !edited_during {
+            advance_scoped_close(run.hwnd, run);
+        } else {
+            note_close_prompt(run, true);
+            refresh_tabs(run);
+            invalidate(run.hwnd, DirtyRegion::body_only());
+        }
+        return;
+    }
     // **A01**：关窗会话正等这一次「保存并继续」。
     //
     // 只有成功且期间没有新输入才推进到下一个脏标签；失败/取消/期间编辑都留在
@@ -20941,7 +21593,14 @@ fn apply_close_choice(hwnd: HWND, run: &mut WindowRun, choice: crate::close::Clo
     // 下一次「关窗」的那一面板在用户按 S 之后**关掉一个标签**。
     let tab = run.closing_tab.take();
     let in_close_session = run.close_session.is_some() && tab.is_none();
+    // **切片 F1**：批量关闭的待确认会话（先问完所有脏标签，再统一关）。
+    // 与关窗会话互斥（`start_scoped_close` 保证两者不会同时存在）。
+    let in_scoped_close = run.scoped_close.is_some() && tab.is_none();
     note_close_prompt(run, false);
+    if in_scoped_close {
+        apply_scoped_close_choice(hwnd, run, action);
+        return;
+    }
     if in_close_session {
         apply_close_session_choice(hwnd, run, action);
         return;
@@ -21096,6 +21755,8 @@ fn session_of(run: &mut WindowRun) -> Option<crate::session::Session> {
     let mut positions = Vec::new();
     let mut folds = Vec::new();
     let mut bookmarks = Vec::new();
+    // **切片 F1**：每个标签的置顶标记（与 `paths` 同序；只写置顶的那些）。
+    let mut pins = Vec::new();
     for (index, buffer) in run.documents.buffers_mut().iter_mut().enumerate() {
         if buffer.is_untitled() || buffer.path().as_os_str().is_empty() {
             continue;
@@ -21144,6 +21805,8 @@ fn session_of(run: &mut WindowRun) -> Option<crate::session::Session> {
         lines.dedup();
         lines.truncate(crate::session::MAX_BOOKMARKS_PER_TAB);
         bookmarks.push(lines);
+        // **切片 F1**：置顶随会话保存（旧会话没有这一行 = 全部未置顶）。
+        pins.push(buffer.is_pinned());
     }
     if paths.is_empty() {
         return None;
@@ -21176,6 +21839,9 @@ fn session_of(run: &mut WindowRun) -> Option<crate::session::Session> {
         positions,
         folds,
         bookmarks,
+        // **切片 F1**：置顶标记进会话（没有置顶标签时全为 `false`，
+        // `session::text` 因此一行 `pin` 都不写 —— 与旧版本逐字节相同）。
+        pins,
         tree_open: run.sidebar_open,
         outline_open: run.outline.is_some(),
         preview_open: run.preview.is_some(),
@@ -21292,6 +21958,8 @@ fn apply_session_to_window(
         let folded = session.folded_lines(session_index).to_vec();
         if let Some(buffer) = run.documents.buffers_mut().get_mut(index) {
             buffer.folded_lines = folded;
+            // **切片 F1**：置顶随会话恢复（旧会话 / 越界 = 未置顶）。
+            buffer.pinned = session.is_pinned(session_index);
             // **切片 A3**：书签按行号恢复；索引没就绪时先记着（`poll_index` 再换）。
             buffer.pending_bookmarks = session
                 .bookmarks
@@ -22163,26 +22831,50 @@ fn refresh_tabs(run: &mut WindowRun) {
         let active_b = sp.panes.active_doc_b();
         let (titles_a, dirty_a) = tab_titles_for(run, &strip_a);
         let (titles_b, dirty_b) = tab_titles_for(run, &strip_b);
+        // **切片 F1**：两块标签栏各自的提示文本与置顶标记（与标题同序）。
+        let tips_a = tab_tip_texts(run, &strip_a);
+        let tips_b = tab_tip_texts(run, &strip_b);
+        let pins_a = tab_pins_for(run, &strip_a);
+        let pins_b = tab_pins_for(run, &strip_b);
         let active_a = active_a.and_then(|doc| strip_a.iter().position(|d| *d == doc));
         let active_b = active_b.and_then(|doc| strip_b.iter().position(|d| *d == doc));
+        // **切片 F1 修复（E3 的接线缺陷）**：`AppState::tabs` 是**活视图**的标签栏。
+        //
+        // 绘制层（`paint` 的 `tabs_frame`）拿 `s.tabs` 按 `sp.live` 的矩形排版，
+        // 拿 `s.tabs_other` 画**另一块**；命中（`live_strip_doc`）也按 `sp.live`
+        // 翻下标。所以这两份内容必须**跟着 `sp.live` 走** —— 否则焦点在 B 时，
+        // 活视图那一块画的是 A 的标签，而点它却按 B 的下标翻文档。
+        // F1 的 tooltip 文本表与置顶标记同样按这个顺序填，于是「画出来的标签 /
+        // 提示的内容 / 点击落到的文档」三者在任何时刻都指向同一个视图。
+        let strip_a_view = view::TabStrip {
+            layout: crate::tabbar::TabLayout::default(),
+            titles: titles_a,
+            active: active_a,
+            dirty: dirty_a,
+            pins: pins_a,
+            hover: None,
+            drag: None,
+        };
+        let strip_b_view = view::TabStrip {
+            layout: crate::tabbar::TabLayout::default(),
+            titles: titles_b,
+            active: active_b,
+            dirty: dirty_b,
+            pins: pins_b,
+            hover: None,
+            drag: None,
+        };
+        let (live_strip, other_strip, live_tips) = match sp.live {
+            crate::split::Pane::A => (strip_a_view, strip_b_view, tips_a),
+            crate::split::Pane::B => (strip_b_view, strip_a_view, tips_b),
+        };
         with_cell(|c| {
             if let Some(s) = c.state.as_mut() {
-                s.tabs = Some(view::TabStrip {
-                    layout: crate::tabbar::TabLayout::default(),
-                    titles: titles_a,
-                    active: active_a,
-                    dirty: dirty_a,
-                    hover: None,
-                    drag: None,
-                });
-                s.tabs_other = Some(view::TabStrip {
-                    layout: crate::tabbar::TabLayout::default(),
-                    titles: titles_b,
-                    active: active_b,
-                    dirty: dirty_b,
-                    hover: None,
-                    drag: None,
-                });
+                // **切片 F1**：标签集合变了 → 提示状态机归零（旧下标没有意义）。
+                s.tab_tip.hide();
+                s.tab_tips = live_tips;
+                s.tabs = Some(live_strip);
+                s.tabs_other = Some(other_strip);
             }
         });
         return;
@@ -22210,8 +22902,15 @@ fn refresh_tabs(run: &mut WindowRun) {
         titles.push(view::to_wide(&title));
         dirty.push(b.is_dirty());
     }
+    // **切片 F1**：单视图的提示文本与置顶标记（与标题同序）。
+    let all: Vec<usize> = (0..run.documents.len()).collect();
+    let tips = tab_tip_texts(run, &all);
+    let pins = tab_pins_for(run, &all);
     with_cell(|c| {
         if let Some(s) = c.state.as_mut() {
+            // **切片 F1**：标签集合 / 状态变了 → 提示归零（旧下标没有意义）。
+            s.tab_tip.hide();
+            s.tab_tips = tips;
             s.tabs = Some(view::TabStrip {
                 // 几何在 `paint` 里填（它才有客户区宽度）。这里给一个空布局，
                 // 它的唯一作用是「让 `TabStrip` 这个值在 `paint` 之前就存在」——
@@ -22220,12 +22919,72 @@ fn refresh_tabs(run: &mut WindowRun) {
                 titles,
                 active: Some(active),
                 dirty,
+                pins,
                 hover: None,
                 drag: None,
             });
             s.tabs_other = None;
         }
     });
+}
+
+/// **切片 F1**：一组文档下标对应的置顶标记（与 `tab_titles_for` 同序）。
+fn tab_pins_for(run: &WindowRun, docs: &[usize]) -> Vec<bool> {
+    docs.iter()
+        .map(|doc| {
+            run.documents
+                .buffers()
+                .get(*doc)
+                .is_some_and(|b| b.is_pinned())
+        })
+        .collect()
+}
+
+/// **切片 F1**：一组文档下标对应的 tooltip 文本（与标题同序）。
+///
+/// # 这里拼的是**完整路径**（不是标签上的短名）
+///
+/// 标签栏受宽度限制必须截断文件名；提示是唯一能看到「这个标签到底打开了哪个
+/// 文件」的地方 —— 同名文件在不同目录里太常见了。
+///
+/// 无标题缓冲用「未命名 N」：序号是**按它在窗口里的位置**（第几个无标题缓冲，
+/// 1 基），而不是某个全局计数器 —— 后者会在关掉一个之后跳号，用户无从对照。
+///
+/// 只读与脏标记来自缓冲自己的事实（`editor.readonly` / `Document::is_read_only`
+/// 与 `Buffer::is_dirty`），与状态栏、标题栏**同源**：提示里写着「未保存」而
+/// 标签上没有 `●` 这种事不该发生。
+fn tab_tip_texts(run: &WindowRun, docs: &[usize]) -> Vec<String> {
+    let mut untitled_seen = 0usize;
+    let mut ordinals: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    for (index, buffer) in run.documents.buffers().iter().enumerate() {
+        if buffer.is_untitled() || buffer.path().as_os_str().is_empty() {
+            untitled_seen += 1;
+            ordinals.insert(index, untitled_seen);
+        }
+    }
+    docs.iter()
+        .map(|doc| {
+            let Some(buffer) = run.documents.buffers().get(*doc) else {
+                return String::new();
+            };
+            let untitled = buffer.is_untitled() || buffer.path().as_os_str().is_empty();
+            let path = (!untitled).then(|| buffer.path().to_string_lossy().into_owned());
+            let readonly = buffer
+                .editing
+                .as_ref()
+                .is_some_and(|e| e.editor.readonly)
+                || buffer.doc().is_some_and(|d| d.is_read_only());
+            let facts = crate::tabmanage::TabFacts {
+                title: buffer.file_name(),
+                path: path.as_deref(),
+                untitled_ordinal: ordinals.get(doc).copied().unwrap_or(1),
+                dirty: buffer.is_dirty(),
+                readonly,
+                pinned: buffer.is_pinned(),
+            };
+            crate::tabmanage::tip_text(&facts)
+        })
+        .collect()
 }
 
 /// **切片 E3**：按一组文档下标造标签栏的标题与脏标记。
@@ -22380,6 +23139,22 @@ fn split_pane_at(x: i32, y: i32) -> Option<crate::split::Pane> {
     match layout.hit(x, y) {
         crate::split::Hit::Pane(pane) => Some(pane),
         _ => None,
+    }
+}
+
+/// **切片 E3 / F1**：**活视图**的标签表（文档下标的一个排列）。
+///
+/// 单视图时就是 `0..len`（恒等）—— 所以所有经过它的路径在单视图下与 F1 之前
+/// 逐字节相同。分屏时是 `strip_a`（A 视图 = 缓冲顺序的补集）或 `strip_b`（B 视图
+/// 的显式表）。**切片 F1** 的三条批量关闭与 pin 的可用态都从这一处取：
+/// 「哪些标签属于这个视图」只有这一个答案。
+fn live_strip(run: &WindowRun) -> Vec<usize> {
+    match run.split.as_ref() {
+        None => (0..run.documents.len()).collect(),
+        Some(sp) => match sp.live {
+            crate::split::Pane::A => sp.panes.strip_a(run.documents.len()),
+            crate::split::Pane::B => sp.panes.strip_b(),
+        },
     }
 }
 
@@ -23309,6 +24084,8 @@ fn pane_tab_strip(
         titles: strip.titles.clone(),
         active: strip.active,
         dirty: strip.dirty.clone(),
+        // **切片 F1**：分屏两块标签栏各自带自己的置顶标记。
+        pins: strip.pins.clone(),
         hover: None,
         drag: None,
     }
@@ -24268,17 +25045,21 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
             .unwrap_or(w)
             .max(tab_left)
             .min(w);
-        let layout = crate::tabbar::layout(
+        // **切片 F1**：置顶标签在 classic 标签栏里被压缩（`layout_with_pins`），
+        // 没有置顶标签时与 `layout` 逐字节相同。
+        let layout = crate::tabbar::layout_with_pins(
             &stub,
             (tab_right - tab_left).max(0),
             scale,
             top,
+            &strip.pins,
         );
         view::TabStrip {
             layout,
             titles: strip.titles.clone(),
             active: strip.active,
             dirty: strip.dirty.clone(),
+            pins: strip.pins.clone(),
             hover: tab_hover,
             drag: None,
         }
@@ -24432,6 +25213,10 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
                         titles: strip.titles.clone(),
                         active: strip.active,
                         dirty: strip.dirty.clone(),
+                        // **切片 F1**：标题行里的标签也带置顶标记（宽度不压缩 ——
+                        // 标题行的槽位由 `layout_in_active_with_single` 排，
+                        // 压缩只发生在正文区那条 classic 标签栏上；见 USER-MANUAL）。
+                        pins: strip.pins.clone(),
                         hover: tab_hover,
                         drag: tab_drag,
                     }),
@@ -24660,6 +25445,71 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
         }
         _ => None,
     };
+    // ── 切片 F1：这一帧的标签提示（tooltip）─────────────────────────────
+    //
+    // # 锚点是**这一帧真的画出去的那条标签栏**
+    //
+    // 单视图 classic → `tabs_frame`（槽位相对 0，要加 `tab_left`）；
+    // 分屏 → `tabs_frame` 已经是活视图里的绝对坐标；modern → 标题行里的那份
+    // （`chrome_frame.tabs`，绝对坐标）。三种情形共用一个「槽位矩形」的判据，
+    // 于是「提示贴在哪」与「标签画在哪」不可能差一条带。
+    //
+    // # 单文档在 modern 下没有槽位
+    //
+    // 那时标题行画的是「活动标题单元」而不是标签槽位（PLAN §2.3.1），没有可悬停
+    // 的矩形 —— 提示不出现。这一条写进 USER-MANUAL 的边界表。
+    let tip_frame = {
+        let drawn: Option<&view::TabStrip> = if split_paint.is_some() {
+            tabs_frame.as_ref()
+        } else if chrome_frame.as_ref().is_some() {
+            chrome_frame.as_ref().and_then(|band| band.tabs.as_ref())
+        } else {
+            tabs_frame.as_ref()
+        };
+        drawn.and_then(|strip| {
+            let (visible, text) = with_cell(|c| {
+                let Some(s) = c.state.as_ref() else {
+                    return (None, String::new());
+                };
+                match s.tab_tip.visible() {
+                    Some(i) => (Some(i), s.tab_tips.get(i).cloned().unwrap_or_default()),
+                    None => (None, String::new()),
+                }
+            });
+            let index = visible?;
+            if text.is_empty() {
+                return None;
+            }
+            let slot = strip
+                .layout
+                .slots
+                .get(index.saturating_sub(strip.layout.first))
+                .copied()?;
+            let origin = if split_paint.is_some() || chrome_frame.is_some() {
+                0
+            } else {
+                tab_left
+            };
+            let anchor = crate::tabbar::TabRect {
+                left: slot.left + origin,
+                top: slot.top,
+                right: slot.right + origin,
+                bottom: slot.bottom,
+            };
+            let client = crate::chrome::Rect {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: h,
+            };
+            let text_w = (crate::menu::text_w(&text) as f32 * scale).round() as i32;
+            let rect = crate::tabmanage::tip_rect(anchor, text_w, client, scale);
+            if rect.width() <= 0 {
+                return None;
+            }
+            Some(view::TipStrip { rect, text })
+        })
+    };
     let frame = Frame {
         status: &status,
         rows: &rows,
@@ -24715,6 +25565,8 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
         } else {
             tabs_frame.as_ref()
         },
+        // **切片 F1**：标签提示（`None` = 这一帧不画）。
+        tip: tip_frame.as_ref(),
         // **批次 2.1**：文件树侧边栏（`None` = 不画）与「其余内容的左缘」。
         // 侧边栏关着时 `tree` 是 `None`、`left_edge` 是 0 —— 绘制路径
         // 与 2.1 之前逐字节相同（见 `view::Frame::tree` 的文档）。
@@ -24826,6 +25678,9 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
                 colours: &other.colours,
                 theme: frame.theme,
                 tabs: tabs_other_frame.as_ref(),
+                // **切片 F1**：非活视图不画标签提示（提示只属于活视图 —— 与
+                // 「批量关闭 / pin 只作用于活动视图」同一条归属）。
+                tip: None,
                 tree: None,
                 left_edge: 0,
                 quick: None,
@@ -26519,6 +27374,10 @@ mod tests {
             closing_tab: None,
         close_session: None,
         close_tab_after_save: None,
+            // **切片 F1**：测试里同样从「没有批量关闭 / 空重开栈」开始。
+            scoped_close: None,
+            reopen: crate::tabmanage::Reopen::new(),
+            tip_timer: None,
         asking_ctx: None,
             // **批次 2.1**：测试里也不建树 —— 与启动路径同一个初值。
             tree: None,
@@ -28772,6 +29631,63 @@ mod tests {
         // 再换回 B：文档跟着回来。
         focus_pane(hwnd_null(), &mut run, crate::split::Pane::B);
         assert_eq!(run.documents.active_index(), 1);
+        drop(run);
+        drop(gate);
+    }
+
+    #[test]
+    fn the_live_tab_strip_belongs_to_the_focused_view() {
+        // **切片 F1 修复的回归断言**（E3 的接线缺陷）：`AppState::tabs` 必须跟着
+        // `sp.live` 走。否则焦点在 B 时，活视图那一块画的是 A 的标签，而点它却
+        // 按 B 的下标翻文档 —— 画出来的、提示的、点到的三样各说各话。
+        let gate = with_cell_test();
+        let files = run_with_documents(&[
+            ("f1-live-a", b"a\n"),
+            ("f1-live-b", b"b\n"),
+            ("f1-live-c", b"c\n"),
+        ]);
+        let mut run = run_with_one_document(&files[0]);
+        push_file(&mut run, &files[1]);
+        push_file(&mut run, &files[2]);
+        // 活动是 2 → 开分屏后它进 B；A 剩 0 / 1。
+        split_toggle(hwnd_null(), &mut run, crate::split::Axis::Columns);
+        let names = |titles: &[Vec<u16>]| -> Vec<String> {
+            titles
+                .iter()
+                .map(|t| String::from_utf16_lossy(t))
+                .collect()
+        };
+        focus_pane(hwnd_null(), &mut run, crate::split::Pane::A);
+        let (a_live, a_other) = with_cell(|c| {
+            let s = c.state.as_ref().unwrap();
+            (
+                names(&s.tabs.as_ref().unwrap().titles),
+                names(&s.tabs_other.as_ref().unwrap().titles),
+            )
+        });
+        assert_eq!(a_live.len(), 2, "活视图 A 有两个标签：{a_live:?}");
+        assert_eq!(a_other.len(), 1, "另一块 B 有一个标签：{a_other:?}");
+        assert!(a_live.iter().all(|t| t.contains("f1-live-a") || t.contains("f1-live-b")));
+        assert!(a_other[0].contains("f1-live-c"));
+        // 焦点换到 B：两份内容必须跟着换过来，提示文本也跟着活视图走。
+        focus_pane(hwnd_null(), &mut run, crate::split::Pane::B);
+        let (b_live, b_other, b_tips) = with_cell(|c| {
+            let s = c.state.as_ref().unwrap();
+            (
+                names(&s.tabs.as_ref().unwrap().titles),
+                names(&s.tabs_other.as_ref().unwrap().titles),
+                s.tab_tips.clone(),
+            )
+        });
+        assert_eq!(b_live.len(), 1, "活视图是 B，它只有一个标签：{b_live:?}");
+        assert!(b_live[0].contains("f1-live-c"), "活视图画 B 的标签：{b_live:?}");
+        assert_eq!(b_other.len(), 2, "另一块是 A 的两个：{b_other:?}");
+        assert_eq!(b_tips.len(), 1, "提示表与活视图同序");
+        assert!(
+            b_tips[0].contains("f1-live-c"),
+            "提示内容必须属于活视图那个标签：{}",
+            b_tips[0]
+        );
         drop(run);
         drop(gate);
     }
@@ -34766,8 +35682,257 @@ mod tests {
         drop(gate);
     }
 
-    // ── 阶段四 §3：T3 的根因（`Editing` 的起点不该是一次全文件行扫描）──────────
+    // ══════════════════════════════════════════════════════════════════
+    // 切片 F1（ROADMAP §4.6）：标签管理 —— tooltip / pin / 批量关闭 / 重开
     //
+    // 纯逻辑在 `crate::tabmanage`（15 条单测）；这里测的是**接线**：
+    // 批量关闭走既有的未保存确认、取消后一个都不关、pin 之后活动文件不变、
+    // 重开恢复最近关闭的那一个。
+    // ══════════════════════════════════════════════════════════════════
+
+    /// 让第 `index` 个缓冲变脏（与 `switching_back_keeps_the_edits` 同一条形状）。
+    fn dirty_buffer(run: &mut WindowRun, index: usize) {
+        let doc = run
+            .documents
+            .buffers_mut()
+            .get_mut(index)
+            .and_then(|b| b.doc_mut())
+            .expect("要有一个可编辑文档");
+        doc.insert(0, b"Z").unwrap();
+        doc.end_edit();
+        assert!(run.documents.buffers()[index].is_dirty());
+    }
+
+    #[test]
+    fn scoped_close_asks_before_closing_dirty_tabs_and_cancel_keeps_every_tab() {
+        // **验收原文**：「有脏文档时走既有保存/放弃/取消确认」「取消后一个都不关」。
+        let gate = with_cell_test();
+        let files = run_with_documents(&[
+            ("f1-sc-dirty-a", b"aa\n"),
+            ("f1-sc-dirty-b", b"bb\n"),
+            ("f1-sc-dirty-c", b"cc\n"),
+        ]);
+        let mut run = run_with_one_document(&files[0]);
+        push_file(&mut run, &files[1]);
+        push_file(&mut run, &files[2]);
+        // 活动是 2（最后打开的），把 0 弄脏 —— 「关闭其他」的目标里有它。
+        dirty_buffer(&mut run, 0);
+        start_scoped_close(hwnd_null(), &mut run, crate::tabmanage::Scope::Others);
+        assert!(run.scoped_close.is_some(), "有脏标签时必须先问");
+        assert!(run.asking_close, "用的是既有的未保存确认面板");
+        assert_eq!(run.documents.len(), 3, "问题回答之前一个都不能关");
+        // 用户按 Esc / 点「取消」。
+        apply_close_choice(hwnd_null(), &mut run, crate::close::CloseChoice::Cancel);
+        assert!(run.scoped_close.is_none(), "取消要清掉整批");
+        assert_eq!(run.documents.len(), 3, "取消之后一个都不关");
+        with_cell(|c| {
+            let status = c.state.as_ref().and_then(|s| s.save_status.clone());
+            assert!(
+                status.unwrap_or_default().contains("已取消"),
+                "取消必须说出来（不静默）"
+            );
+        });
+        drop(run);
+        drop(gate);
+    }
+
+    #[test]
+    fn scoped_close_closes_clean_tabs_without_a_dialog_and_keeps_the_active_tab() {
+        let gate = with_cell_test();
+        let files = run_with_documents(&[
+            ("f1-sc-clean-a", b"aa\n"),
+            ("f1-sc-clean-b", b"bb\n"),
+            ("f1-sc-clean-c", b"cc\n"),
+        ]);
+        let mut run = run_with_one_document(&files[0]);
+        push_file(&mut run, &files[1]);
+        push_file(&mut run, &files[2]);
+        // 活动是 2；「关闭左侧」要关 0 与 1，全是干净的。
+        start_scoped_close(hwnd_null(), &mut run, crate::tabmanage::Scope::Left);
+        assert!(run.scoped_close.is_none(), "全干净 ⇒ 不该问");
+        assert!(!run.asking_close);
+        assert_eq!(run.documents.len(), 1, "左边两个都关了");
+        assert_eq!(
+            run.documents.active().map(|b| b.path().to_path_buf()),
+            Some(files[2].path().to_path_buf()),
+            "活动标签活着，而且还是同一个文件"
+        );
+        with_cell(|c| {
+            let status = c.state.as_ref().and_then(|s| s.save_status.clone());
+            assert!(
+                status.unwrap_or_default().contains("已关闭 2 个标签"),
+                "关掉几个要说得出来"
+            );
+        });
+        drop(run);
+        drop(gate);
+    }
+
+    #[test]
+    fn scoped_close_only_touches_the_live_view_in_a_split() {
+        // **验收原文**：「分屏下只作用于活动视图」。
+        let gate = with_cell_test();
+        let files = run_with_documents(&[
+            ("f1-sc-split-a", b"aa\n"),
+            ("f1-sc-split-b", b"bb\n"),
+            ("f1-sc-split-c", b"cc\n"),
+        ]);
+        let mut run = run_with_one_document(&files[0]);
+        push_file(&mut run, &files[1]);
+        push_file(&mut run, &files[2]);
+        // 活动文档 2 → 开分屏后它进 B，A 剩 0 / 1。
+        split_toggle(hwnd_null(), &mut run, crate::split::Axis::Columns);
+        assert_eq!(
+            run.split.as_ref().map(|sp| sp.panes.strip_b()),
+            Some(vec![2])
+        );
+        // 焦点回到 A 并激活文档 0：活动视图是 A，它的表是 [0, 1]。
+        focus_pane(hwnd_null(), &mut run, crate::split::Pane::A);
+        activate_document(hwnd_null(), &mut run, 0);
+        start_scoped_close(hwnd_null(), &mut run, crate::tabmanage::Scope::Others);
+        let sp = run.split.as_ref().expect("B 还有标签，分屏不该收起来");
+        // 下标会因为 A 里关掉了左边那个而左移 —— 判据用**路径**（文件没动）。
+        let b_paths: Vec<std::path::PathBuf> = sp
+            .panes
+            .strip_b()
+            .into_iter()
+            .filter_map(|doc| run.documents.buffers().get(doc))
+            .map(|b| b.path().to_path_buf())
+            .collect();
+        assert_eq!(
+            b_paths,
+            vec![files[2].path().to_path_buf()],
+            "B 的标签一个都不许动"
+        );
+        let a_docs = sp.panes.strip_a(run.documents.len());
+        assert_eq!(a_docs.len(), 1, "A 里除了活动标签都被关了");
+        assert_eq!(
+            run.documents.buffers()[a_docs[0]].path(),
+            files[0].path(),
+            "A 剩下的必须是活动标签那一个文件"
+        );
+        drop(run);
+        drop(gate);
+    }
+
+    #[test]
+    fn pinning_a_tab_moves_it_to_the_front_and_keeps_the_same_active_file() {
+        let gate = with_cell_test();
+        let files = run_with_documents(&[
+            ("f1-pin-a", b"aa\n"),
+            ("f1-pin-b", b"bb\n"),
+            ("f1-pin-c", b"cc\n"),
+        ]);
+        let mut run = run_with_one_document(&files[0]);
+        push_file(&mut run, &files[1]);
+        push_file(&mut run, &files[2]);
+        let active_before = run.documents.active().map(|b| b.path().to_path_buf());
+        // 活动是 2：置顶它 → 它搬到最左，但仍是活动文件。
+        toggle_pin_tab(hwnd_null(), &mut run);
+        assert_eq!(run.documents.pinned_flags(), vec![true, false, false]);
+        assert_eq!(
+            run.documents.active_index(),
+            0,
+            "置顶之后活动标签在最左（同一个文件）"
+        );
+        assert_eq!(
+            run.documents.active().map(|b| b.path().to_path_buf()),
+            active_before,
+            "活动的是**文件**，不是下标"
+        );
+        with_cell(|c| {
+            let strip = c.state.as_ref().unwrap().tabs.as_ref().unwrap();
+            assert_eq!(strip.pins, vec![true, false, false], "标签栏要看到置顶标记");
+        });
+        // 再按一次：取消置顶。它是唯一置顶的，所以顺序不变，标记清掉。
+        toggle_pin_tab(hwnd_null(), &mut run);
+        assert_eq!(run.documents.pinned_flags(), vec![false, false, false]);
+        drop(run);
+        drop(gate);
+    }
+
+    #[test]
+    fn reopen_restores_the_most_recently_closed_tab_as_unpinned() {
+        // **验收原文**：「重新打开恢复顺序与上界」「恢复为未 pin」。
+        let gate = with_cell_test();
+        let files = run_with_documents(&[
+            ("f1-reopen-a", b"aa\n"),
+            ("f1-reopen-b", b"bb\n"),
+        ]);
+        let mut run = run_with_one_document(&files[0]);
+        push_file(&mut run, &files[1]);
+        // 把 b 置顶再关掉：重开之后必须是**未置顶**的。
+        run.documents.set_pinned(1, true);
+        assert_eq!(run.documents.pinned_flags(), vec![true, false]);
+        close_tab_now(hwnd_null(), &mut run, 0);
+        assert_eq!(run.documents.len(), 1);
+        assert_eq!(run.reopen.len(), 1, "关掉的标签进了重开栈");
+        reopen_closed_tab(hwnd_null(), &mut run);
+        assert_eq!(run.documents.len(), 2, "重开把标签拿回来了");
+        assert_eq!(run.reopen.len(), 0, "一条请求只消费一次");
+        let reopened = run.documents.position_of(files[1].path());
+        assert!(reopened.is_some(), "重开的必须是刚关掉的那个文件");
+        assert!(
+            !run.documents.buffers()[reopened.unwrap()].is_pinned(),
+            "重开恢复为未置顶"
+        );
+        assert_eq!(
+            run.documents.active_index(),
+            reopened.unwrap(),
+            "重开之后它是活动标签"
+        );
+        // 栈空：再按一次要**说出来**，而不是静默无效。
+        reopen_closed_tab(hwnd_null(), &mut run);
+        with_cell(|c| {
+            let status = c.state.as_ref().and_then(|s| s.save_status.clone());
+            assert!(
+                status.unwrap_or_default().contains("没有最近关闭的标签"),
+                "栈空要有可见原因"
+            );
+        });
+        drop(run);
+        drop(gate);
+    }
+
+    #[test]
+    fn the_tab_tip_texts_follow_the_tabs_and_clear_on_switch() {
+        // **验收原文**：「tooltip 文本/延迟/消失」「只读/无标题/符号链接路径显示安全」。
+        // 延迟与消失由 `tabmanage::Tooltip` 的单测钉住；这里测**文本是从哪来的**。
+        let gate = with_cell_test();
+        let files = run_with_documents(&[
+            ("f1-tip-a", b"aa\n"),
+            ("f1-tip-b", b"bb\n"),
+        ]);
+        let mut run = run_with_one_document(&files[0]);
+        push_file(&mut run, &files[1]);
+        dirty_buffer(&mut run, 1);
+        // `push_file` 只装内容、不刷新标签栏（生产路径由 `open_into_window` 的
+        // `rebuild_after_switch` 负责）；提示表由 `refresh_tabs` 填。
+        refresh_tabs(&mut run);
+        let tips = with_cell(|c| c.state.as_ref().unwrap().tab_tips.clone());
+        assert_eq!(tips.len(), 2, "每个标签都有一条提示");
+        assert!(
+            tips[0].contains("f1-tip-a") && tips[0].ends_with(".txt"),
+            "提示是完整路径，实际：{}",
+            tips[0]
+        );
+        assert!(
+            tips[1].contains("未保存"),
+            "脏标签的提示要标未保存，实际：{}",
+            tips[1]
+        );
+        // 换标签 / 关标签会重填提示表，并把状态机归零（旧下标没有意义）。
+        activate_document(hwnd_null(), &mut run, 0);
+        refresh_tabs(&mut run);
+        with_cell(|c| {
+            let s = c.state.as_ref().unwrap();
+            assert_eq!(s.tab_tips.len(), 2);
+            assert!(s.tab_tip.target().is_none(), "刷新之后提示状态机必须归零");
+        });
+        drop(run);
+        drop(gate);
+    }
+
     // 三条测试，各自钉住这件事的一面：
     //
     // | 测试 | 钉什么 | 它怎么才会红 |

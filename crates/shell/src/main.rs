@@ -232,6 +232,10 @@ mod search_panel;
 // 那条通道的层级判据。零 Win32 类型，所以三件事都能在 `cargo test` 里钉住，
 // 而不是靠在窗口里点一下。见模块文档的「两者不共存」一节。
 mod tabbar;
+// **切片 F1（ROADMAP §4.6）**：标签管理（tooltip / pin / 批量关闭 / 重新打开）的
+// **纯逻辑** —— 延迟状态机、关闭集合、重开栈都是几条数字与布尔，零 Win32。
+// 窗口侧只负责装定时器、走既有的未保存确认、真的关。
+mod tabmanage;
 mod target;
 #[cfg(test)]
 mod test_support;
@@ -3678,6 +3682,12 @@ fn run_with_title(
                 // 代价是每轮一次无争用的 `Mutex::lock` + 一个原子读。
                 app::poll_save(run.hwnd, &mut run);
                 app::poll_status(run.hwnd, &mut run);
+                // **切片 F1**：标签 tooltip 的延迟到点了（600 ms 一次性定时器）。
+                // 与 `take_caret_tick` 同一条形状：窗口过程只置原子，真正的
+                // 「标成显示 + 重画」在这里做（那时 `run` 可以安全可变借用）。
+                if app::take_tab_tip_tick() {
+                    app::poll_tab_tip(run.hwnd);
+                }
                 if app::take_caret_tick() {
                     app::blink_caret(run.hwnd, &mut run);
                 }

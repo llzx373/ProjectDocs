@@ -138,6 +138,7 @@ fn band(w: i32, h: i32, titles: usize) -> crate::view::ChromeBand {
                 titles: (0..titles).map(|i| to_wide(&format!("{i}.md"))).collect(),
                 active: Some(0),
                 dirty: vec![false; titles],
+                pins: vec![false; titles],
                 hover: None,
                 drag: None,
             }),
@@ -331,6 +332,7 @@ fn chrome_multiple_tabs_paint_slots_with_active_and_inactive_backgrounds() {
         titles: vec![to_wide("a.md"), to_wide("b.md"), to_wide("c.md")],
         active: Some(1),
         dirty: vec![false, true, false],
+        pins: vec![false, false, false],
         hover: None,
         drag: None,
     });
@@ -778,6 +780,128 @@ fn popup_paints_background_check_separator_and_disabled_row() {
 // ══════════════════════════════════════════════════════════════════════════
 // 切片 D1：正文右键菜单
 // ══════════════════════════════════════════════════════════════════════════
+
+/// **切片 F1**：带**标签右键菜单**的 chrome 帧（锚点 = 标签槽位）。
+fn tab_popup_band(w: i32, h: i32, ctx: &crate::commands::CommandContext) -> crate::view::ChromeBand {
+    let mut b = menu_band(w, h);
+    let rows = crate::menu::tab_context_rows(ctx);
+    let anchor = b
+        .tabs
+        .as_ref()
+        .map(|t| t.layout.slots.first().copied().unwrap_or_default())
+        .map(|slot| Rect {
+            left: slot.left,
+            top: slot.top,
+            right: slot.right,
+            bottom: slot.bottom,
+        })
+        .unwrap_or(Rect {
+            left: 40,
+            top: 20,
+            right: 140,
+            bottom: 46,
+        });
+    let layout = crate::menu::popup_layout(
+        anchor,
+        &rows,
+        Rect {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        },
+        1.0,
+    );
+    b.popup = Some(PopupStrip {
+        layout,
+        rows,
+        highlighted: usize::MAX,
+        hover_row: None,
+    });
+    b
+}
+
+/// **切片 F1（ROADMAP §4.6）**：没有可关的标签时，三项批量关闭在标签右键菜单里
+/// **灰着，并把原因画在行右端**。
+///
+/// 这是验收里「没有可关的标签时菜单项禁用并给原因」的**像素**那一半；文字那一半
+/// 在 `menu::tests::tab_context_and_tab_list_are_dynamic_popups`。
+#[test]
+fn tab_context_menu_paints_disabled_batch_rows_with_their_reasons() {
+    let theme = Theme::ALL[0];
+    let status = to_wide("ok");
+    let rows = vec![row("hello")];
+    let ctx = crate::commands::CommandContext {
+        has_doc: true,
+        tab_count: 1,
+        has_path: true,
+        // 一个标签、没有可关的、重开栈也是空的。
+        tabs_other: 0,
+        tabs_to_left: 0,
+        tabs_to_right: 0,
+        reopen_available: 0,
+        ..crate::commands::CommandContext::default()
+    };
+    let b = tab_popup_band(640, 400, &ctx);
+    let frame = blank_with_chrome(&theme, &status, &rows, &b);
+    let (canvas, stats) = render(&frame, 640, 400);
+    let popup = b.popup.as_ref().unwrap();
+    assert!(stats.popup_rows_drawn > 4, "标签右键菜单要有若干行");
+    let popup_bg = rgb(theme.ui.menu_popup_bg);
+    let disabled = rgb(theme.ui.chrome_fg_disabled);
+    for command in [
+        crate::commands::Command::CloseOtherTabs,
+        crate::commands::Command::ReopenClosedTab,
+    ] {
+        let (row, rect) = popup
+            .rows
+            .iter()
+            .zip(&popup.layout.rows)
+            .find(|(r, _)| r.command == Some(command))
+            .map(|(r, item)| (r, item.rect))
+            .expect("这一项必须在标签右键菜单里");
+        assert!(!row.enabled, "{command:?} 没有对象时必须禁用");
+        let reason = row.reason.expect("禁用项必须给原因");
+        assert!(!reason.is_empty());
+        // ① 整行有墨迹（标签 + 原因）。
+        assert!(
+            ink(&canvas, (rect.left, rect.top, rect.right, rect.bottom), popup_bg) > 10,
+            "{command:?} 的行没有画出来"
+        );
+        // ② 行右端那一段是**原因**：`right_text` 取的就是它（与布局同源）。
+        let right_text = crate::menu::right_text(row);
+        assert_eq!(right_text, reason, "禁用项的右端文字必须是原因");
+        let pad = 8;
+        let right_band = (
+            (rect.right - 120).max(rect.left + pad),
+            rect.top,
+            rect.right - pad,
+            rect.bottom,
+        );
+        assert!(
+            ink(
+                &canvas,
+                (right_band.0, right_band.1, right_band.2, right_band.3),
+                popup_bg
+            ) > 0,
+            "{command:?} 的原因没有画在行的右端"
+        );
+        // ③ 禁用色真的用上了（核心笔画是精确的 `chrome_fg_disabled`）。
+        assert!(
+            has_colour(
+                &canvas,
+                Rect {
+                    left: rect.left,
+                    top: rect.top,
+                    right: rect.right,
+                    bottom: rect.bottom,
+                },
+                disabled
+            ),
+            "{command:?} 禁用行必须用 chrome_fg_disabled"
+        );
+    }
+}
 
 /// 带**正文右键菜单**的 chrome 帧（锚点 = 正文里的一个点）。
 fn body_popup_band(w: i32, h: i32, ctx: &crate::commands::CommandContext) -> crate::view::ChromeBand {

@@ -580,6 +580,41 @@ pub fn layout(
     scale: f32,
     top_channel: Option<TopChannel>,
 ) -> TabLayout {
+    layout_with_pins(titles, client_width, scale, top_channel, &[])
+}
+
+/// **切片 F1（ROADMAP §4.6）**：带**置顶**的 classic 布局。
+///
+/// # 与 [`layout`] 的关系：同一个算法的两个入口
+///
+/// `pins` 为空（或全 `false`）时与 [`layout`] **逐字节相同** —— 单视图、
+/// 没有置顶标签的那条路径一个分支都不多走（既有那批标签栏断言继续测它）。
+///
+/// # 置顶标签「宽度压缩」
+///
+/// | 标签 | 宽度 |
+/// |---|---|
+/// | 未置顶 | `each`（`layout` 里那条等宽公式的结果，夹在 `[MIN, MAX]`） |
+/// | 置顶 | `min(each, tabmanage::PIN_TAB_WIDTH)` |
+///
+/// 压缩**只减不增**：置顶标签永远不会比同一条标签栏里的普通标签更宽，于是
+/// 「pin 之后总占用 ≤ pin 之前」恒成立。置顶标签仍然带关闭格（`close` 表照旧
+/// 一一对应）—— 关闭一个置顶标签与关闭普通标签是**同一件事**（见 USER-MANUAL）。
+///
+/// # 为什么压缩不改等宽公式本身
+///
+/// 等宽那条公式（`usable / n`）是标签栏「位置不随标题变化而移动」的全部来源。
+/// 置顶是用户显式的排序动作，只有它有权改变一个槽位的宽度 —— 于是压缩发生在
+/// **算出 `each` 之后**的一步 `min`，而不是重写分配算法。代价是右边可能多出
+/// 一小截空带（压缩省下的宽度不回收给别的标签）：那一截露的是标签栏底色，
+/// 比「每次 pin 之后所有标签都跳一次位置」更容易理解。
+pub fn layout_with_pins(
+    titles: &[String],
+    client_width: i32,
+    scale: f32,
+    top_channel: Option<TopChannel>,
+    pins: &[bool],
+) -> TabLayout {
     if titles.is_empty() || !tabbar_visible(top_channel) || client_width <= 0 {
         return TabLayout::default();
     }
@@ -611,18 +646,20 @@ pub fn layout(
 
     let mut slots = Vec::with_capacity(titles.len());
     let mut x = margin;
-    for _ in 0..n {
+    for i in 0..titles.len() {
+        let pinned = pins.get(i).copied().unwrap_or(false);
+        let width = crate::tabmanage::slot_width(each, pinned);
         // 剩下的宽度放不下一个完整标签就停 —— 宁可少画，也不画半个。
-        if x + each > client_width - margin {
+        if x + width > client_width - margin {
             break;
         }
         slots.push(TabRect {
             left: x,
             top: 0,
-            right: x + each,
+            right: x + width,
             bottom: bar_h,
         });
-        x += each + gap;
+        x += width + gap;
     }
     TabLayout {
         slots,
@@ -932,9 +969,39 @@ mod tests {
     // 布局：宽度分配
     // ══════════════════════════════════════════════════════════════════
 
+    // ══════════════════════════════════════════════════════════════════
+    // 切片 F1：置顶标签的宽度压缩
+    // ══════════════════════════════════════════════════════════════════
+
     #[test]
-    fn drag_needs_four_logical_pixels_before_it_reorders() {
-        let region = crate::chrome::Rect {
+    fn layout_with_pins_matches_layout_when_nothing_is_pinned() {
+        // **验收原文**：「单视图时既有行为逐字节等价」。没有置顶标签时
+        // `layout_with_pins` 必须与 `layout` 给出**完全相同**的布局。
+        let titles = titles(4);
+        let plain = layout(&titles, 640, 1.0, None);
+        for pins in [vec![false; 4], Vec::new()] {
+            let with_pins = layout_with_pins(&titles, 640, 1.0, None, &pins);
+            assert_eq!(with_pins, plain, "没有置顶标签时布局必须逐字段相同");
+        }
+        // 置顶压缩只影响那一个槽位，其余槽位的**左缘**保持不动（不整体重排）。
+        let pinned = layout_with_pins(&titles, 640, 1.0, None, &[true, false, false, false]);
+        assert_eq!(
+            pinned.slots[1].left,
+            pinned.slots[0].right + crate::tabbar::TAB_GAP,
+            "第二个槽位紧接在压缩后的置顶槽位之后"
+        );
+        assert!(pinned.slots[0].width() < plain.slots[0].width());
+        // 压缩之后每个槽位仍然互不重叠、顺序不变。
+        let mut x = i32::MIN;
+        for slot in &pinned.slots {
+            assert!(slot.left > x, "槽位必须从左到右严格递增");
+            assert!(slot.right > slot.left);
+            x = slot.right;
+        }
+    }
+
+    #[test]
+    fn drag_needs_four_logical_pixels_before_it_reorders() {        let region = crate::chrome::Rect {
             left: 8,
             top: 0,
             right: 808,

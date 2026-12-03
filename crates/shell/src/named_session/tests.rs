@@ -44,6 +44,8 @@ fn complete_session(root: &Path) -> Session {
         ],
         folds: vec![Vec::new(), vec![3, 7, 20]],
         bookmarks: vec![Vec::new(), vec![5, 9]],
+        // **切片 F1**：命名会话与自动会话共用 v2 文本，置顶标记也要往返。
+        pins: vec![false, true],
         tree_open: true,
         outline_open: true,
         preview_open: true,

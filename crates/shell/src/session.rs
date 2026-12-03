@@ -73,6 +73,17 @@ pub struct Session {
     pub tree_open: bool,
     pub outline_open: bool,
     pub preview_open: bool,
+    /// **切片 F1（ROADMAP §4.6）**：每个标签是否置顶（与 `paths` 同序）。
+    ///
+    /// # 为什么缺省是「空」（而不是 `vec![false; n]`）
+    ///
+    /// 空 = 旧会话 / 没有置顶标签，两者语义相同（都按未置顶处理）。序列化时
+    /// **只写置顶的**（`pin 1`），于是「没有置顶标签的会话」与旧版本**逐字节
+    /// 相同**，旧版本读到带 `pin` 行的新会话会按既有策略整份拒绝（回默认）——
+    /// 与 `bookmarks` / `minimap` 同一条兼容纪律。
+    ///
+    /// 读取方统一用 [`Session::is_pinned`]（越界 = 未置顶）。
+    pub pins: Vec<bool>,
     /// **切片 H3**：minimap 开关。
     ///
     /// # 为什么缺省是 `true`（而 `Default` 派生的是 `false`）
@@ -92,6 +103,11 @@ impl Session {
 
     pub fn folded_lines(&self, index: usize) -> &[u64] {
         self.folds.get(index).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// **切片 F1**：第 `index` 个标签是否置顶（越界 / 旧会话 = 未置顶）。
+    pub fn is_pinned(&self, index: usize) -> bool {
+        self.pins.get(index).copied().unwrap_or(false)
     }
 
     /// **切片 E1**：这次会话要恢复的根列表（单根会话 = `[workspace]`）。
@@ -230,6 +246,11 @@ pub fn text(session: &Session) -> String {
             }
             out.push('\n');
         }
+        // **切片 F1**：置顶（可选行）。**只写置顶的**，于是没有置顶标签的会话
+        // 与旧版本逐字节相同（旧版本读到 `pin` 行会整份拒绝 —— 既有策略）。
+        if session.is_pinned(index) {
+            out.push_str("pin 1\n");
+        }
     }
     out
 }
@@ -355,6 +376,15 @@ pub fn parse(text: &str) -> Option<Session> {
             marks.dedup();
             continue;
         }
+        // **切片 F1**：置顶（可选行，只对当前这个标签生效）。
+        if let Some(value) = line.strip_prefix("pin ") {
+            let Some(index) = current else { continue };
+            if index >= session.pins.len() {
+                session.pins.resize(session.paths.len(), false);
+            }
+            session.pins[index] = parse_flag(value)?;
+            continue;
+        }
         return None;
     }
     if session.paths.is_empty() {
@@ -362,6 +392,8 @@ pub fn parse(text: &str) -> Option<Session> {
     }
     // 旧会话没有 `bookmarks` 行：补空表，长度与 `paths` 对齐（读取方不再判长度）。
     session.bookmarks.resize(session.paths.len(), Vec::new());
+    // **切片 F1**：没有 `pin` 行的会话（旧版本 / 没有置顶标签）补成「全未置顶」。
+    session.pins.resize(session.paths.len(), false);
     session.active = session.active.min(session.paths.len() - 1);
     Some(session)
 }
