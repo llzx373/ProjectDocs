@@ -6,6 +6,64 @@
 
 ## [未发布]
 
+### 新增：缩放 / 全屏 / 专注模式（ROADMAP 切片 F2 / §4.6）
+
+- **纯逻辑层** `crates/shell/src/zoom.rs`（零 Win32）：档位表 `LEVELS`（80%–200%、
+  步进 10%、13 档）、`Level`（`step` / `at_limit` / `level_for_percent` 吸附）、
+  `zoom_metrics`（`round(base × pct / 100)`，字号夹 8–32、行高夹 12–48 ——
+  `view::FontMetrics::clamped` 也读同一组常量）、`limit_reason`（撞界的可见原因）、
+  `status_text`（`缩放 120%（字号 18 px · 行高 24 px）`）与进程级基准 / 档位。
+  7 条单测 + 模块文档的「红法」表。
+- **纯逻辑层** `crates/shell/src/viewmode.rs`（零 Win32）：`State`（全屏 / 专注可组合）、
+  `chrome_rows`（`modern` 全屏 / 专注只留标题行；`classic` 恒为 `NONE`）、
+  `status_bar_visible`（专注藏、全屏留）、`tab_strip_visible` / `left_sidebars_visible`、
+  `menu_available`、`escape_target`（**先专注、后全屏**）、`Placement` /
+  `enter_fullscreen` / `exit_fullscreen`（记住并**逐项**还原普通矩形 / 最大化 / 样式位）、
+  `borderless_style`（去 caption / 边框 / 系统按钮，留 `WS_POPUP | WS_VISIBLE`）。
+  8 条单测 + 「红法」表。
+- **Ctrl+滚轮缩放**：`WM_MOUSEWHEEL` 在设置页拦截之后接 `Ctrl`，一格一档（触控板
+  分数格用独立的 `zoom_wheel_accum` 累积）；`Ctrl+=` / `Ctrl+-` / `Ctrl+0` 同源。
+  每次缩放：算生效度量 → **一次** `Store::set_many` 原子写回 `font.size` +
+  `font.line_height`（失败则运行期不变、状态栏说明）→ 装 `view::set_font_metrics`
+  → `refollow` 重排一屏 → 状态栏短暂显示百分比 → 整窗重绘。光标 / 选区 / 命中 /
+  软换行 / 折叠 / 滚动条 / minimap 全部读同一份度量。**行号槽字体**按 13/15 比例
+  跟随正文字号（默认 15 → 13，100% 上逐字节不变）。
+- **字号立即生效**：`settings_schema` 里 `font.size` / `font.line_height` 的
+  `Apply` 从 `Restart` 改为 `Live`；设置页 `←→` 改完由 `apply_font_live` 重排一屏
+  （同时把缩放基准重置为刚填的值、档位回 100%）。`font.family` 仍是重启项。
+- **F11 全屏**：`projectdocs_platform` 新增 `window_placement`（普通矩形 + 最大化 +
+  样式位，来自 `GetWindowPlacement`）、`monitor_bounds`（**整块**显示器矩形）、
+  `apply_borderless_fullscreen`（先 `SW_RESTORE`、改样式、`HWND_TOPMOST` 铺满）、
+  `restore_window_placement`（解除置顶、写回样式、放回普通矩形、原来最大化再
+  `SW_MAXIMIZE`）。全屏收起菜单 / 工具栏、保留标题行与状态栏；标题行不再是拖动区、
+  四周无可缩放边缘；最大化按钮在全屏下 = 退出全屏；`quit_now` 先退全屏再记窗口几何
+  （避免把显示器矩形写进 `window.txt`）；`WM_DPICHANGED` 在全屏下按当前显示器重铺。
+- **Ctrl+Shift+F11 专注模式**：隐藏菜单 / 工具栏 / 状态栏 / 左侧栏 / 标签栏，只留
+  正文（标题行与预览保留）；绘制侧把左侧栏从这一帧的输入里摘掉、清空命中几何，
+  左侧栏的读键判据（`tree_sidebar_open` / `results_open` / `outline_open` /
+  `findall_open` / `sidebar_navigation_available`）一并让位；不改写任何用户设置。
+  `Esc` 在**所有面板之后**退出专注，再退全屏。
+- **入口同源**：`Command::ToggleFullscreen` / `ToggleFocus` / `ZoomIn` / `ZoomOut` /
+  `ZoomReset` 进命令表（可见性恒真、勾选态读 `viewmode`），菜单「查看」加 5 项，
+  命令面板与快捷键走同一个 `ScrollOp`；`CommandContext` 新增 `fullscreen` /
+  `focus_mode`。
+- **验收**：新增 15 条单测（zoom 7 / viewmode 8）、5 条 app 级测试（缩放写回与度量、
+  两端撞界可见、写失败可见、命令面板与设置页同源、专注藏状态栏不改设置、无窗口全屏
+  失败干净）、2 条设置层测试（`font.size` / `line_height` 立即生效）、2 条
+  `settings_store` 测试（`set_many` 单次原子写、全有或全无）、4 条像素断言
+  （80%/200% 的字形墨迹 / 行高 / 行号槽 / 列数、缩放下的预览 + minimap 几何同源、
+  专注模式 chrome 只剩标题行且无状态栏、全屏保留状态栏）。
+- **边界（如实列出）**：缩放档位固定 80%–200%（不连续缩放到任意百分比）；重启后
+  视觉字号保持但百分比回到 100%；专注模式藏起状态栏时缩放百分比提示不可见；
+  全屏 / 专注不进会话；不跨显示器记忆全屏（按当前窗口所在显示器铺满）；
+  预览的**字号**不跟随缩放（它有自己的排版常量；跟随的是行距与面板几何，
+  缩放后随 `refresh_after_resize` 重排）；`font.family` 仍需重启。
+- **顺带修复（并发测试隔离）**：`font.size` 变成运行期可改之后，进程级
+  `FONT_METRICS` / 缩放档位 / 全屏 / 专注开关在 `cargo test` 并行下会串到像素测试里
+  （预览图片那条按默认行高断言像素）。测试构建改成 **thread-local**，生产构建仍是
+  `Mutex` / 原子；`view::body_metrics_for` 让命中侧显式接收 `Frame::font`（像素测试
+  不再读全局）。另给两条原本没拿 `real_fs_lock` 的 `RealFs` 测试补上锁。
+
 ### 新增：标签管理（ROADMAP 切片 F1 / §4.6）
 
 - **纯逻辑层** `crates/shell/src/tabmanage.rs`（零 Win32 / 零窗口状态）：tooltip 的

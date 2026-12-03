@@ -1161,6 +1161,12 @@ struct AppState {
     high_surrogate: Option<u16>,
     /// **C10**：触控板滚轮的分数格累积（`WHEEL_DELTA` = 120 才算一格）。
     wheel_accum: i32,
+    /// **切片 F2**：`Ctrl+滚轮` 缩放自己的分数格累积。
+    ///
+    /// 与 [`AppState::wheel_accum`] **分开**：两者共用一份累积的话，一次普通滚动
+    /// 攒下的 40 会让下一次 Ctrl+滚轮提前跨过一格（反之亦然）—— 用户看到的是
+    /// 「缩放偶尔跳两档」。两份累积各自只服务一种手势。
+    zoom_wheel_accum: i32,
     /// **P8**：当前视口每一行的颜色区间（与 `viewport.rows` **一一对应**）。
     ///
     /// # 为什么放在 `AppState`（窗口过程能看到的地方）而不是 `WindowRun`
@@ -1828,6 +1834,7 @@ impl AppState {
             status_segments: Vec::new(),
             high_surrogate: None,
             wheel_accum: 0,
+            zoom_wheel_accum: 0,
             colours: Vec::new(),
             // 启动默认值由 `PDC_THEME` 决定（见 `crate::theme::from_env` 的文档）。
             // 在这里读一次而不是每次绘制：环境变量只在启动时可信，而且
@@ -2099,6 +2106,12 @@ pub struct WindowRun {
     /// 所以 `AppState::chrome_mode` 是它的镜像。两者只在 `set_content` 附近同步一次
     /// —— 模式在进程生命周期里不会变，不需要「每帧同步」。
     pub chrome: crate::chrome_mode::ChromeMode,
+    /// **切片 F2（ROADMAP §4.6）**：进入全屏前窗口的样子（`None` = 当前不是全屏）。
+    ///
+    /// 权威值在这里；`viewmode` 里的两个原子只是「窗口过程 / `paint` 能看到」的
+    /// 镜像（与 `chrome_mode` / `minimap` 同一条纪律）。退出全屏时用它逐项还原
+    /// **普通矩形**、最大化状态与样式位 —— 见 `viewmode::Placement` 的文档。
+    pub fullscreen_saved: Option<crate::viewmode::Placement>,
     /// DPI 感知是否设置成功。
     pub dpi_ok: bool,
     /// **P2**：滚轮一格滚几行。启动时从 `settings.txt` 的 `mouse_wheel_lines`
@@ -4545,11 +4558,17 @@ fn apply_setting_live(
             });
             refollow(hwnd, run, 0);
         }
-        // **P2**：滚动条宽度。绘制侧每帧从 `view::scrollbar_width()` 取，
+        // **P2 / 切片 F2**：滚动条宽度。绘制侧每帧从 `view::scrollbar_width()` 取，
         // 命中用的是绘制时缓存的矩形 —— 改完重画一帧即可。
         ("scrollbar.width", Value::Int(n)) => {
             crate::view::set_scrollbar_width(*n as i32);
             invalidate(hwnd, DirtyRegion::whole());
+        }
+        // **切片 F2**：正文字号 / 行高从「需重启」改为**立即生效**。
+        // 两项共用同一个落点（`apply_font_live`）：字体每帧按进程级度量建，
+        // 改完重排一屏 + 整窗重绘就够；缩放基准也随之变成用户刚填的值。
+        ("font.size", Value::Int(_)) | ("font.line_height", Value::Int(_)) => {
+            apply_font_live(hwnd, run);
         }
         // **切片 H3**：minimap 开关 / 宽度 —— 立即重排 + 重绘。
         // 设置页已经原子写回了设置文件（`settings_commit`），这里只落实运行期。
@@ -6466,6 +6485,11 @@ fn refresh_preview(run: &mut WindowRun) {
 /// 与 `paint` 里那段 `.max()` 链同一条判据（那里是**画**的时候算、这里是**排版**的时候
 /// 算，两者必须同值）—— 抽成一个函数是为了让「谁是正文左缘」只有一处实现。
 fn left_edge_from_mirror() -> i32 {
+    // **切片 F2**：专注模式下左侧栏不画 —— 正文左缘回到 0（与 `paint` 里把
+    // 面板从这一帧的输入里摘掉是同一条判据）。
+    if !crate::viewmode::left_sidebars_visible(crate::viewmode::state()) {
+        return 0;
+    }
     with_cell(|c| {
         c.state
             .as_ref()
@@ -7046,6 +7070,353 @@ fn toggle_minimap(hwnd: HWND, run: &mut WindowRun) {
         }
     });
     invalidate(hwnd, DirtyRegion::whole());
+}
+
+// ── 切片 F2（ROADMAP §4.6）：缩放 / 全屏 / 专注模式 ────────────────────────
+//
+// 这一段的纪律与切片 H3 的 `toggle_minimap` 相同：**先写盘、成功才改运行期**。
+// 纯逻辑（档位、换算、显隐规则、全屏进出计划）在 `zoom` / `viewmode` 两个
+// 零 Win32 模块里；这里只做「读窗口 → 调平台 → 装度量 → 重排 → 写状态栏」。
+
+/// 把缩放结果装进 `view::FontMetrics`（字体族保持不变 —— `font.family` 仍是
+/// 「需重启」的重启项，缩放不该顺手改它）。
+///
+/// 读的是 `zoom::current_metrics()`：档位已经在调用方装好，这里是**唯一**把
+/// 「缩放档位」翻译成进程级度量的地方。绘制、命中、行号槽、软换行、折叠与
+/// minimap 全部读那一份 —— 所以「一份字宽」不是承诺，是结构。
+fn install_zoom_metrics() {
+    let metrics = crate::zoom::current_metrics();
+    let family = view::font_metrics().family;
+    view::set_font_metrics(view::FontMetrics {
+        family,
+        size_px: metrics.size_px,
+        line_height_px: metrics.line_height_px,
+    });
+}
+
+/// 把 `font.size` / `font.line_height` 两个键**一次**原子写回。
+///
+/// # 为什么不是两次 `Store::set`
+///
+/// 两次写之间失败一次，磁盘上就留下「新字号 + 旧行高」—— 一份用户从没选过的
+/// 组合，下一次启动会把它当成他的选择。`Store::set_many` 在副本上改完两个键，
+/// 只落一次盘（临时文件 + `ReplaceFileW`）。
+///
+/// 设置页开着时用它的**同一份底稿**（`run.settings_store`）：页面、写通道与缩放
+/// 永远是同一个值，不会出现「页面显示 16、屏幕按 17 画」。
+fn persist_zoom_metrics(
+    run: &mut WindowRun,
+    metrics: crate::zoom::Metrics,
+) -> Result<(), String> {
+    let page_open = run.settings_store.is_some();
+    let mut store = run
+        .settings_store
+        .clone()
+        .unwrap_or_else(crate::settings_store::Store::load);
+    let Some(size) = crate::settings_schema::spec("font.size") else {
+        return Err("设置 schema 缺少 font.size".to_string());
+    };
+    let Some(line) = crate::settings_schema::spec("font.line_height") else {
+        return Err("设置 schema 缺少 font.line_height".to_string());
+    };
+    store.set_many(&[
+        (
+            size,
+            crate::settings_schema::Value::Int(metrics.size_px.max(0) as u32),
+        ),
+        (
+            line,
+            crate::settings_schema::Value::Int(metrics.line_height_px.max(0) as u32),
+        ),
+    ])?;
+    if page_open {
+        // 页面看到的行必须与磁盘一致（与 `settings_commit` 的 `commit_edit` 同一条）。
+        if let Some(page) = run.settings.as_mut() {
+            page.commit_edit(&crate::settings_page::Edit {
+                key: "font.size",
+                value: crate::settings_schema::Value::Int(metrics.size_px.max(0) as u32),
+                apply: crate::settings_schema::Apply::Live,
+                reset: false,
+            });
+            page.commit_edit(&crate::settings_page::Edit {
+                key: "font.line_height",
+                value: crate::settings_schema::Value::Int(metrics.line_height_px.max(0) as u32),
+                apply: crate::settings_schema::Apply::Live,
+                reset: false,
+            });
+        }
+        run.settings_store = Some(store);
+    }
+    Ok(())
+}
+
+/// 落实一个缩放档位：写回 → 装度量 → 重排一屏 → 状态栏百分比 → 整窗重绘。
+///
+/// # 顺序（响应「写失败可见」）
+///
+/// ```text
+/// ① 算出生效度量（zoom::zoom_metrics：夹紧 + 四舍五入）
+/// ② 一次原子写回 font.size / font.line_height
+///    失败 → 运行期**不变**（字还是原来的）、状态栏说明原因
+/// ③ 装 view::set_font_metrics（绘制 / 命中 / 行号槽 / 软换行 / 折叠 / minimap
+///    全部读这一份）
+/// ④ refollow：按新行高重排一屏（光标 / 选区 / 跟随 / minimap 视口框）
+/// ⑤ 整窗重绘（行号槽、minimap、滚动条都可能换了几何）
+/// ```
+fn apply_zoom_level(hwnd: HWND, run: &mut WindowRun, level: crate::zoom::Level) {
+    let base = crate::zoom::base();
+    let metrics = crate::zoom::zoom_metrics(base, level);
+    if let Err(message) = persist_zoom_metrics(run, metrics) {
+        // **不静默失败**：字没变，状态栏说清为什么。
+        set_save_status(Some(format!("缩放没有保存：{message}")));
+        update_status_position(hwnd, run);
+        invalidate(hwnd, DirtyRegion::status_only());
+        return;
+    }
+    crate::zoom::set_level(level);
+    install_zoom_metrics();
+    // **同一套几何**：refollow 重排一屏（行高 / 字宽 / 行号槽 / 光标 / 选区 /
+    // 软换行 / 折叠 / minimap 视口框都在它里面，见函数文档）。它末尾的
+    // `refresh_minimap` 可能写自己的提示 —— 所以缩放那句话放在它**之后**，
+    // 否则「minimap 暂无密度」会把百分比顶掉。
+    refollow(hwnd, run, 0);
+    // 侧栏 / 大纲 / 结果 / 预览 / minimap 的「一屏几行」与行距也按 `scaled_line_height`
+    // 算 —— 缩放后必须跟着重排，否则它们还停在旧行高上（少显示或多显示几行）。
+    // 预览的**字号**不跟随缩放（它有自己的一套排版常量），跟随的是行距与面板几何。
+    refresh_after_resize(hwnd, run);
+    if run.settings.is_some() {
+        refresh_settings(hwnd, run);
+    }
+    set_save_status(Some(crate::zoom::status_text(base, level)));
+    update_status_position(hwnd, run);
+    repaint_status_bar(hwnd);
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.pending = DirtyRegion::whole();
+        }
+    });
+    invalidate(hwnd, DirtyRegion::whole());
+}
+
+/// `Ctrl+滚轮` / 命令面板 / 快捷键的一次缩放（`steps` 正 = 放大）。
+fn zoom_step(hwnd: HWND, run: &mut WindowRun, steps: i32) {
+    let current = crate::zoom::level();
+    let next = current.step(steps);
+    if next == current {
+        // 到端点了仍然给一句可见的话（含「已是上限 / 最小」）—— 不是静默的 no-op。
+        set_save_status(Some(crate::zoom::status_text(
+            crate::zoom::base(),
+            current,
+        )));
+        update_status_position(hwnd, run);
+        invalidate(hwnd, DirtyRegion::status_only());
+        return;
+    }
+    apply_zoom_level(hwnd, run, next);
+}
+
+/// `Ctrl+0`：回到 100%（= 基准字号），并写回。
+fn zoom_reset(hwnd: HWND, run: &mut WindowRun) {
+    apply_zoom_level(hwnd, run, crate::zoom::Level::default());
+}
+
+/// **切片 F2**：设置页改 `font.size` / `font.line_height` 之后**立即**生效。
+///
+/// 两项的 `Apply` 已从「需重启」改为「立即」：字号只影响 `view::FontMetrics`
+/// 这份进程级度量（字体每帧按它建），不像状态栏那样参与一堆缓存 —— 所以
+/// 「改完重排一屏」就够了。改字号同时把缩放基准重置为 100%：用户手填的
+/// `font.size` 就是新的 100%，否则屏幕上会显示「120%」而字号是刚填的那个。
+fn apply_font_live(hwnd: HWND, run: &mut WindowRun) {
+    let (size, line) = match run.settings_store.as_ref() {
+        Some(store) => (
+            crate::settings_schema::int_or(
+                store.settings(),
+                "font.size",
+                view::FontMetrics::DEFAULT.size_px,
+            ),
+            crate::settings_schema::int_or(
+                store.settings(),
+                "font.line_height",
+                view::FontMetrics::DEFAULT.line_height_px,
+            ),
+        ),
+        None => {
+            let metrics = view::font_metrics();
+            (metrics.size_px, metrics.line_height_px)
+        }
+    };
+    let base = crate::zoom::Metrics {
+        size_px: size.max(1),
+        line_height_px: line.max(1),
+    };
+    crate::zoom::reset(base);
+    install_zoom_metrics();
+    refollow(hwnd, run, 0);
+    // 行高变了：侧栏 / 大纲 / 结果 / 预览 / minimap 的一屏行数也必须重算。
+    refresh_after_resize(hwnd, run);
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.pending = DirtyRegion::whole();
+        }
+    });
+    invalidate(hwnd, DirtyRegion::whole());
+}
+
+/// **切片 F2**：全屏 / 专注切换之后，把「一屏几行 / 侧栏 / 预览 / 标签栏」
+/// 全部按新几何重排。
+///
+/// # 为什么要先同步画一帧
+///
+/// `chrome_top()` / `chrome_body_top()` 读的是**上一帧真的画出去**的 chrome 几何
+/// （`AppState::chrome`）。菜单栏 / 工具栏刚被收起时那一份还是旧的；不先画一帧，
+/// 侧栏与预览会按旧正文顶重排一次，然后又停在那个位置。
+fn refresh_view_mode(hwnd: HWND, run: &mut WindowRun) {
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.pending = DirtyRegion::whole();
+        }
+    });
+    // ① 同步画一帧：`s.chrome` 换成新的 chrome 带几何。
+    invalidate(hwnd, DirtyRegion::whole());
+    // ② 正文高度 / 列数 / 一屏行数跟着变（与分屏同一条重建路径）。
+    rebuild_live_for_split(hwnd, run);
+    refresh_tabs(run);
+    // ③ 侧栏 / 预览 / minimap / 设置页 / 浮层的「一屏几行」按新正文区重算。
+    refresh_after_resize(hwnd, run);
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.pending = DirtyRegion::whole();
+        }
+    });
+    invalidate(hwnd, DirtyRegion::whole());
+}
+
+/// **切片 F2**：把窗口切成 / 退出全屏（`F11`、菜单、命令面板、`Esc` 的共同落点）。
+///
+/// # 进出各一段
+///
+/// | 方向 | 动作 |
+/// |---|---|
+/// | 进 | `window_placement`（普通矩形 + 最大化 + 样式位）→ `monitor_bounds`（整块显示器）→ 无边框置顶 |
+/// | 出 | 按记住的 `Placement` 还原样式位 / 普通矩形 / 最大化 / 非置顶 |
+///
+/// 任何一步取不到都**不进入**（宁可什么都不做，也不要进去之后回不来），并把
+/// 原因写进状态栏。窗口几何 / 焦点不在退出时重算 —— 焦点从来没离开过这个窗口。
+fn set_fullscreen(hwnd: HWND, run: &mut WindowRun, on: bool) {
+    if crate::viewmode::state().fullscreen == on {
+        return;
+    }
+    let message: String;
+    if on {
+        let Some(current) = projectdocs_platform::window_placement(hwnd) else {
+            set_save_status(Some("全屏失败：取不到窗口当前的位置/样式".into()));
+            update_status_position(hwnd, run);
+            repaint_status_bar(hwnd);
+            return;
+        };
+        let Some(monitor) = projectdocs_platform::monitor_bounds(hwnd) else {
+            set_save_status(Some("全屏失败：取不到显示器范围".into()));
+            update_status_position(hwnd, run);
+            repaint_status_bar(hwnd);
+            return;
+        };
+        let remember = crate::viewmode::Placement {
+            style: current.style,
+            rect: crate::chrome::Rect {
+                left: current.left,
+                top: current.top,
+                right: current.right,
+                bottom: current.bottom,
+            },
+            maximized: current.maximized,
+        };
+        let monitor = crate::chrome::Rect {
+            left: monitor.0,
+            top: monitor.1,
+            right: monitor.2,
+            bottom: monitor.3,
+        };
+        let (saved, full) = crate::viewmode::enter_fullscreen(remember, monitor);
+        if !projectdocs_platform::apply_borderless_fullscreen(
+            hwnd,
+            full.style,
+            (full.rect.left, full.rect.top, full.rect.right, full.rect.bottom),
+        ) {
+            set_save_status(Some("全屏失败：系统拒绝改窗口样式".into()));
+            update_status_position(hwnd, run);
+            repaint_status_bar(hwnd);
+            return;
+        }
+        run.fullscreen_saved = Some(saved);
+        crate::viewmode::set_fullscreen(true);
+        message = "全屏：F11 或 Esc 退出".to_string();
+    } else {
+        let saved = run.fullscreen_saved.take();
+        crate::viewmode::set_fullscreen(false);
+        let Some(saved) = saved else {
+            // 状态位与快照不同步（理论上不该出现）：至少把开关拨回来。
+            refresh_view_mode(hwnd, run);
+            return;
+        };
+        // **纯逻辑那一半再走一次**：`exit_fullscreen` 只做「把记住的样子交回」，
+        // 单测断言它逐项等于原件（见 `viewmode::tests`）。
+        let restored = crate::viewmode::exit_fullscreen(saved);
+        let placement = projectdocs_platform::WindowPlacement {
+            style: restored.style,
+            left: restored.rect.left,
+            top: restored.rect.top,
+            right: restored.rect.right,
+            bottom: restored.rect.bottom,
+            maximized: restored.maximized,
+        };
+        message = if projectdocs_platform::restore_window_placement(hwnd, &placement) {
+            "已退出全屏".to_string()
+        } else {
+            "退出全屏：窗口位置恢复失败".to_string()
+        };
+    }
+    refresh_view_mode(hwnd, run);
+    // 那句话放在重排**之后**：`refresh_after_resize` 里的 minimap 可能写它自己的提示。
+    set_save_status(Some(message));
+    update_status_position(hwnd, run);
+    repaint_status_bar(hwnd);
+}
+
+/// `F11` / 菜单 / 命令面板：翻转全屏。
+fn toggle_fullscreen(hwnd: HWND, run: &mut WindowRun) {
+    let on = !crate::viewmode::state().fullscreen;
+    set_fullscreen(hwnd, run, on);
+}
+
+/// **切片 F2**：专注模式（`Ctrl+Shift+F11`）—— 只留正文。
+///
+/// 隐藏：菜单栏、工具栏、状态栏、左侧栏（树 / 大纲 / 结果 / Find All）、标签栏。
+/// 保留：标题行（`modern` 的窗口控件还在）、预览（它是阅读面，不是 chrome）。
+/// 退出后**不改**任何用户设置（`show_status_bar` / 侧栏开关都是「暂时让位」）。
+fn set_focus_mode(hwnd: HWND, run: &mut WindowRun, on: bool) {
+    if crate::viewmode::state().focus == on {
+        return;
+    }
+    crate::viewmode::set_focus(on);
+    if on {
+        close_menu(hwnd);
+        set_navigation_focus(run, NavigationFocus::Document);
+    }
+    refresh_view_mode(hwnd, run);
+    // 那句话放在重排**之后**（`refresh_after_resize` 里的 minimap 可能写自己的提示）。
+    set_save_status(Some(if on {
+        "专注模式：Esc 或 Ctrl+Shift+F11 退出".to_string()
+    } else {
+        "已退出专注模式".to_string()
+    }));
+    update_status_position(hwnd, run);
+    repaint_status_bar(hwnd);
+}
+
+/// `Ctrl+Shift+F11` / 菜单 / 命令面板：翻转专注模式。
+fn toggle_focus_mode(hwnd: HWND, run: &mut WindowRun) {
+    let on = !crate::viewmode::state().focus;
+    set_focus_mode(hwnd, run, on);
 }
 
 /// **批次 4.3**：预览的滚轮（`lines` 正 = 向下）。
@@ -9841,6 +10212,14 @@ pub fn run_window(
     let dpi_ok = projectdocs_platform::enable_per_monitor_v2();
     trace.mark(TRACE_DPI_AWARE);
 
+    // **切片 F2**：每次启动都从「普通窗口 + 100% 缩放」开始。
+    //
+    // 这不改变启动路径的 IO：全屏 / 专注 / 缩放档位都是**用户动作**，不跨会话；
+    // 字号随 `settings.txt` 的 `font.size`（本来就在启动读取范围内）。`reset`
+    // 只写两个原子与一个两整数的 `Mutex`，零系统调用。
+    crate::viewmode::reset();
+    crate::zoom::reset(crate::zoom::Metrics::DEFAULT);
+
     // ── ①.5 阶段六批次 1：把 chrome 模式写进进程级 atomic ────────────────
     //
     // # 为什么必须在建窗**之前**
@@ -10124,8 +10503,8 @@ pub fn run_window(
     let prefs = startup_prefs();
     trace.mark("startup_prefs_read");
     let _ = RUNTIME_PREFS.set(prefs.clone());
-    // **P2**：状态栏显隐是重启项（`Apply::Restart`）—— 在首帧前装一次，
-    // 之后所有 `scaled_status_bar_height` 的调用点自然一致。
+    // **P2**：状态栏显隐在首帧前装一次（设置项本身仍是「需重启」；**切片 F2**
+    // 的专注模式只做运行期隐藏，不改写这个值 —— 见 `view::status_bar_shown`）。
     view::set_show_status_bar(prefs.show_status_bar);
     // **P2**：滚动条宽度同样首帧即生效（绘制侧每帧读它）。
     view::set_scrollbar_width(prefs.scrollbar_width);
@@ -10135,6 +10514,16 @@ pub fn run_window(
         size_px: prefs.font_size,
         line_height_px: prefs.font_line_height,
     });
+    // **切片 F2**：缩放基准 = 启动时读到的字号 / 行高，档位从 100% 起算。
+    // 上次缩放写回的正是这两个键，所以「视觉字号重启后保持」；百分比回到 100%
+    // 是相对新基准的自然结果（见 `zoom` 模块文档）。
+    {
+        let metrics = view::font_metrics();
+        crate::zoom::reset(crate::zoom::Metrics {
+            size_px: metrics.size_px,
+            line_height_px: metrics.line_height_px,
+        });
+    }
     // **P3**：新开 / 新建缓冲的默认保存格式。
     crate::save_format::set_defaults(prefs.save);
     // **P3**：备份两项在首帧之前就位（之后的退出与提示都用它们）。
@@ -10178,6 +10567,8 @@ pub fn run_window(
         layer,
         // **阶段六批次 1**：模式在进程生命周期里不变，这里存一份权威值。
         chrome,
+        // **切片 F2**：启动永远是普通窗口（全屏 / 专注是用户动作）。
+        fullscreen_saved: None,
         dpi_ok,
         wheel_lines: prefs.wheel_lines,
         caret_blink_ms: prefs.caret_blink_ms,
@@ -13758,13 +14149,41 @@ unsafe extern "system" fn wnd_proc(
                 }
                 return LRESULT(0);
             }
+            // **切片 F2**：`Ctrl+滚轮` = 缩放。位置在设置页拦截**之后**：
+            // 页面是模态的，它的滚轮只滚列表；页面外（正文 / 侧栏 / 预览）都算
+            // 「用户想放大看」。档位与换算全在 `zoom` 模块，这里只做「一格 = 一档」
+            // 的分数格累积（触控板给 40/80，攒够 120 才走一档）。
+            let ctrl = (unsafe {
+                windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(
+                    windows::Win32::UI::Input::KeyboardAndMouse::VK_CONTROL.0 as i32,
+                )
+            } as u16
+                & 0x8000)
+                != 0;
+            if ctrl {
+                let raw = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+                let steps = with_cell(|c| {
+                    c.state
+                        .as_mut()
+                        .map(|s| wheel_steps(raw, &mut s.zoom_wheel_accum))
+                        .unwrap_or(0)
+                });
+                if steps != 0 {
+                    post_request(ScrollOp::ZoomStep(steps));
+                }
+                return LRESULT(0);
+            }
             let over_tree = with_cell(|c| {
                 c.state
                     .as_ref()
                     .map(|s| crate::filetree::hit_test(&s.tree_last_layout, x, y))
                     .is_some_and(|h| h != crate::filetree::TreeHit::None)
             });
-            if over_tree {
+            // **切片 F2**：专注模式把左侧栏收起来了 —— 它们的「上一帧几何」即使
+            // 还在也不能接滚轮（那会让用户对着正文滚、文件树却动了）。
+            let sidebars_visible =
+                crate::viewmode::left_sidebars_visible(crate::viewmode::state());
+            if sidebars_visible && over_tree {
                 if let Some(lines) = wheel_lines(wparam) {
                     post_request(ScrollOp::TreeScroll(lines));
                 }
@@ -13779,7 +14198,7 @@ unsafe extern "system" fn wnd_proc(
                         .is_some_and(|p| p.contains(x, y))
                 })
             });
-            if over_findall {
+            if sidebars_visible && over_findall {
                 if let Some(lines) = wheel_lines(wparam) {
                     post_request(ScrollOp::FindAllScroll(lines));
                 }
@@ -13797,7 +14216,7 @@ unsafe extern "system" fn wnd_proc(
                         .is_some_and(|p| p.contains(x, y))
                 })
             });
-            if over_results {
+            if sidebars_visible && over_results {
                 if let Some(lines) = wheel_lines(wparam) {
                     post_request(ScrollOp::ResultsScroll(lines));
                 }
@@ -13815,7 +14234,7 @@ unsafe extern "system" fn wnd_proc(
                         .is_some_and(|p| p.contains(x, y))
                 })
             });
-            if over_outline {
+            if sidebars_visible && over_outline {
                 if let Some(lines) = wheel_lines(wparam) {
                     post_request(ScrollOp::OutlineScroll(lines));
                 }
@@ -14517,6 +14936,19 @@ unsafe extern "system" fn wnd_proc(
             // 与预览，`SIZE_PENDING` 是那条路径的既有入口。不处理这条消息时，
             // 字体按旧 DPI 画在新像素密度上，窗口客户区也不会跟着缩放。
             let suggested = lparam.0 as *const RECT;
+            // **切片 F2**：全屏时**不**采用系统建议矩形 —— 那会把窗口缩回工作区
+            // 大小，「全屏」当场失效。改为按当前显示器重新铺满。
+            if crate::viewmode::state().fullscreen {
+                if let Some(bounds) = projectdocs_platform::monitor_bounds(hwnd) {
+                    let style = projectdocs_platform::window_placement(hwnd)
+                        .map(|p| crate::viewmode::borderless_style(p.style))
+                        .unwrap_or(crate::viewmode::WS_POPUP | crate::viewmode::WS_VISIBLE);
+                    let _ = projectdocs_platform::apply_borderless_fullscreen(hwnd, style, bounds);
+                }
+                SIZE_PENDING.store(true, std::sync::atomic::Ordering::Relaxed);
+                invalidate(hwnd, DirtyRegion::whole());
+                return LRESULT(0);
+            }
             if !suggested.is_null() {
                 let r = unsafe { *suggested };
                 let (x, y, w, h) = dpi_suggested_window_rect(r);
@@ -15166,6 +15598,15 @@ pub enum ScrollOp {
     /// 前两者经 `Command::ToggleMinimap` 投这个动作，设置页直接改同一对设置键。
     /// 动作本身还负责**原子写回** `settings.txt`（菜单与快捷键不经过设置页的写通道）。
     ToggleMinimap,
+    /// **切片 F2**：`Ctrl+滚轮` / `Ctrl+=` / `Ctrl+-` —— 缩放 `steps` 档
+    /// （正 = 放大；档位与换算见 `crate::zoom`）。
+    ZoomStep(i32),
+    /// **切片 F2**：`Ctrl+0` —— 回到 100% 并原子写回。
+    ZoomReset,
+    /// **切片 F2**：`F11` —— 无边框全屏 / 还原。
+    ToggleFullscreen,
+    /// **切片 F2**：`Ctrl+Shift+F11` —— 专注模式（只留正文）。
+    ToggleFocus,
     /// **批次 4.3**：预览滚轮（`WHEEL_DELTA` 的格数，正 = 向下）。
     ///
     /// 与 `TreeScroll` / `ResultsScroll` / `OutlineScroll` 逐字同一条纪律：窗格的滚动
@@ -15684,14 +16125,28 @@ fn navigation_focus() -> NavigationFocus {
 }
 
 fn sidebar_navigation_available() -> bool {
+    // **切片 F2**：专注模式下树 / 大纲不画 —— 它们不算「可切的焦点」；
+    // 预览是阅读面，仍然保留。
+    let sidebars = crate::viewmode::left_sidebars_visible(crate::viewmode::state());
     with_cell(|c| {
-        c.state
-            .as_ref()
-            .is_some_and(|s| s.tree.is_some() || s.outline.is_some() || s.preview.is_some())
+        c.state.as_ref().is_some_and(|s| {
+            (sidebars && (s.tree.is_some() || s.outline.is_some())) || s.preview.is_some()
+        })
     })
 }
 
 fn focus_sidebar(hwnd: HWND, run: &mut WindowRun) {
+    // **切片 F2**：专注模式里只有正文与预览两个焦点。
+    if crate::viewmode::state().focus {
+        let next = match (run.navigation_focus, run.preview.is_some()) {
+            (NavigationFocus::Document, true) => NavigationFocus::Preview,
+            _ => NavigationFocus::Document,
+        };
+        set_navigation_focus(run, next);
+        refresh_outline(run);
+        invalidate(hwnd, DirtyRegion::body_only());
+        return;
+    }
     let next = match (
         run.navigation_focus,
         run.sidebar_open,
@@ -15711,8 +16166,12 @@ fn focus_sidebar(hwnd: HWND, run: &mut WindowRun) {
 }
 
 /// **E18**：文件树侧栏开着吗（`Esc` 的唯一查询点）。
+///
+/// **切片 F2**：专注模式下左侧栏是**收起来**的（镜像还在，但不画、不接键），
+/// 所以这里也返回 `false` —— 否则 `Esc` 会先去关一棵看不见的树，而不是退出专注。
 fn tree_sidebar_open() -> bool {
-    with_cell(|c| c.state.as_ref().is_some_and(|s| s.tree.is_some()))
+    crate::viewmode::left_sidebars_visible(crate::viewmode::state())
+        && with_cell(|c| c.state.as_ref().is_some_and(|s| s.tree.is_some()))
 }
 
 /// **E18**：`Esc` 是否应该先关文件树（无 Ctrl/Alt、树开着）。
@@ -15769,13 +16228,19 @@ fn settings_focus() -> crate::settings_page::Focus {
 ///
 /// 与 [`quick_open`] 同一条纪律：`key_ops` 是裸函数拿不到 `&WindowRun`，而
 /// `AppState::results` 是「窗口过程能看到的状态」的唯一位置。
+///
+/// **切片 F2**：专注模式下左侧栏不画、不接键 —— 所以它也算「没开」。
 fn results_open() -> bool {
-    with_cell(|c| c.state.as_ref().is_some_and(|s| s.results.is_some()))
+    crate::viewmode::left_sidebars_visible(crate::viewmode::state())
+        && with_cell(|c| c.state.as_ref().is_some_and(|s| s.results.is_some()))
 }
 
 /// **切片 A1**：Find All 面板开着吗（`key_ops` / `char_route` 的唯一查询点）。
+///
+/// **切片 F2**：与 [`results_open`] 同一条 —— 专注模式下左侧栏让位。
 fn findall_open() -> bool {
-    with_cell(|c| c.state.as_ref().is_some_and(|s| s.findall.is_some()))
+    crate::viewmode::left_sidebars_visible(crate::viewmode::state())
+        && with_cell(|c| c.state.as_ref().is_some_and(|s| s.findall.is_some()))
 }
 
 
@@ -15873,8 +16338,11 @@ fn note_close_prompt(run: &mut WindowRun, open: bool) {
 /// 与 [`results_open`] 同一条纪律：`key_ops` 是裸函数拿不到 `&WindowRun`，而
 /// 「有没有开着」住在 `AppState` 的绘制镜像里（`s.outline.is_some()` 与
 /// `run.outline.is_some()` 恒同生共死 —— `refresh_outline` 是唯一的同步点）。
+///
+/// **切片 F2**：专注模式下左侧栏让位（与 [`results_open`] 同一条）。
 fn outline_open() -> bool {
-    with_cell(|c| c.state.as_ref().is_some_and(|s| s.outline.is_some()))
+    crate::viewmode::left_sidebars_visible(crate::viewmode::state())
+        && with_cell(|c| c.state.as_ref().is_some_and(|s| s.outline.is_some()))
 }
 
 /// **批次 4.3**：预览开着吗（`key_ops` 的唯一查询点）。
@@ -16404,6 +16872,13 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
         ];
     }
 
+    // **切片 F2**：`F11` —— 全屏（无边框覆盖当前显示器）。`Ctrl+Shift+F11` 在
+    // 下面的 `Ctrl` 组里；这里只接**不带修饰键**的那一个，于是它和
+    // `Alt+F4` / 其它系统键不会互相误伤。
+    if vk == K::VK_F11.0 && !ctrl && !alt {
+        return vec![ScrollOp::ToggleFullscreen];
+    }
+
     let sel = if shift { Select::Extend } else { Select::Move };
     let mut out = Vec::with_capacity(1);
 
@@ -16470,6 +16945,16 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
     if ctrl {
         // `Ctrl+Shift+Home/End` 之类按「扩选」处理：先看 `Ctrl` 组，再用 `sel`。
         match vk {
+            // **切片 F2**：`Ctrl+Shift+F11` —— 专注模式（只留正文）。
+            v if v == K::VK_F11.0 && shift => out.push(ScrollOp::ToggleFocus),
+            // **切片 F2**：`Ctrl+=` / `Ctrl+-` / `Ctrl+0` —— 缩放。
+            //
+            // `Ctrl++` 在多数键盘上是 `Ctrl+Shift+=`，所以这里**不看 `Shift`**：
+            // 两个物理键（`=` 与 `+`）都该放大。`Ctrl+0` 不占用 `Ctrl+1..9`
+            // （那是切标签），也不与任何既有组合冲突。
+            v if v == K::VK_OEM_PLUS.0 && !alt => out.push(ScrollOp::ZoomStep(1)),
+            v if v == K::VK_OEM_MINUS.0 && !alt => out.push(ScrollOp::ZoomStep(-1)),
+            v if v == 0x30 && !shift && !alt => out.push(ScrollOp::ZoomReset),
             v if v == K::VK_HOME.0 => {
                 out.push(ScrollOp::Edit(EditKey::Move(Motion::DocStart, sel)))
             }
@@ -16938,6 +17423,9 @@ fn command_context(run: &WindowRun) -> crate::commands::CommandContext {
         tab_pinned: active.is_some_and(|b| b.is_pinned()),
         // **切片 F1**：重开栈里有几条（`Ctrl+Shift+T` 的可用判据）。
         reopen_available: run.reopen.len(),
+        // **切片 F2**：全屏 / 专注的勾选态读进程级开关（与 `viewmode` 同源）。
+        fullscreen: crate::viewmode::state().fullscreen,
+        focus_mode: crate::viewmode::state().focus,
     }
 }
 
@@ -16946,11 +17434,14 @@ fn command_context(run: &WindowRun) -> crate::commands::CommandContext {
 /// classic 下菜单栏不在屏幕上，所以 `F10` / `Alt+<助记>` 不能抢键，也不能
 /// 设置 `suppress_syschar`（否则下一条无关的 `WM_SYSCHAR` 会被白白吞掉）。
 fn menu_is_available() -> bool {
-    with_cell(|c| {
+    let mode = with_cell(|c| {
         c.state
             .as_ref()
-            .is_some_and(|s| s.chrome_mode == crate::chrome_mode::ChromeMode::Modern)
-    })
+            .map(|s| s.chrome_mode)
+            .unwrap_or(crate::chrome_mode::ChromeMode::DEFAULT)
+    });
+    // **切片 F2**：全屏 / 专注下菜单栏不画 —— 那时 `Alt` / `F10` 不能抢键。
+    crate::viewmode::menu_available(mode, crate::viewmode::state())
 }
 
 /// **阶段六批次 4**：把最新可用态写进 `AppState`，工具栏下一帧读它。
@@ -17523,6 +18014,20 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
     if !matches!(op, ScrollOp::Confirm) {
         run.named_confirm = None;
     }
+    // **切片 F2**：专注模式下**打开**左侧栏（树 / 大纲 / 结果 / Find All）先退出
+    // 专注 —— 否则用户按了 `Ctrl+B` 却什么都看不见（侧栏确实开了，只是被藏起来）。
+    // 只对「打开」类动作生效；关闭 / 滚动 / 选择不会把用户踢出专注。
+    if crate::viewmode::state().focus
+        && matches!(
+            &op,
+            ScrollOp::ToggleSidebar
+                | ScrollOp::OpenOutline
+                | ScrollOp::OpenResults
+                | ScrollOp::OpenFindAll
+        )
+    {
+        set_focus_mode(hwnd, run, false);
+    }
     match op {
         ScrollOp::Scroll(req) => apply_scroll(hwnd, run, req),
         ScrollOp::OpenPrompt => open_prompt(hwnd),
@@ -17758,6 +18263,11 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
         ScrollOp::ClosePreview => close_preview(hwnd, run),
         // **切片 H3**：minimap 开关（菜单 / 命令面板 / 快捷键）。
         ScrollOp::ToggleMinimap => toggle_minimap(hwnd, run),
+        // **切片 F2**：缩放 / 全屏 / 专注（四个入口全部汇到这四个函数）。
+        ScrollOp::ZoomStep(steps) => zoom_step(hwnd, run, steps),
+        ScrollOp::ZoomReset => zoom_reset(hwnd, run),
+        ScrollOp::ToggleFullscreen => toggle_fullscreen(hwnd, run),
+        ScrollOp::ToggleFocus => toggle_focus_mode(hwnd, run),
         ScrollOp::PreviewScroll(lines) => preview_scroll(hwnd, run, lines),
         ScrollOp::PreviewSelectLink(delta) => preview_select_link(hwnd, run, delta),
         ScrollOp::PreviewActivateLink => preview_activate_link(hwnd, run),
@@ -19094,6 +19604,13 @@ fn window_button_click(hwnd: HWND, index: usize) {
             }
         }
         1 => {
+            // **切片 F2**：全屏下「最大化 / 还原」按钮的语义是「退出全屏」——
+            // 对全屏窗口再调 `SW_MAXIMIZE` 只会把窗口收进工作区，与用户看到的
+            // 「已经占满整块屏」自相矛盾。走邮箱，与 `F11` 同一条动作路径。
+            if crate::viewmode::state().fullscreen {
+                post_request(ScrollOp::ToggleFullscreen);
+                return;
+            }
             // **修复（最大化按钮点击无效 / 乱跳）**：以系统为准取当前状态。
             //
             // 旧实现读缓存 `AppState::window_maximized`。它在 `WM_SIZE` 与
@@ -20834,7 +21351,7 @@ fn start_save(hwnd: HWND, run: &mut WindowRun) -> bool {
     }
 }
 
-/// `Esc`：有额外光标时先收起它们；否则走原来的「取消保存」。
+/// `Esc`：有额外光标时先收起它们；有保存在跑时取消保存；都没有才退专注 / 全屏。
 fn escape_action(hwnd: HWND, run: &mut WindowRun) {
     let cleared = run
         .documents
@@ -20844,9 +21361,36 @@ fn escape_action(hwnd: HWND, run: &mut WindowRun) {
         .unwrap_or(false);
     if cleared {
         refollow(hwnd, run, 0);
-    } else {
-        cancel_save(hwnd, run);
+        return;
     }
+    // 保存中：`Esc` 仍是「取消保存」（与 §12.1 的阶梯一致，不让模式退出抢走它）。
+    let saving = run
+        .documents
+        .active()
+        .and_then(|b| b.save_job.as_ref())
+        .is_some();
+    if saving {
+        cancel_save(hwnd, run);
+        return;
+    }
+    // **切片 F2**：`Esc` 的最后一档 —— 退出专注（后全屏）。它排在所有面板
+    // （搜索条 / 输入条 / Find All / 大纲 / 预览 / 文件树 / 菜单）之后：那些
+    // `key_ops` 的早返回已经把「最近打开的东西」先关掉了。顺序见
+    // `viewmode::escape_target`。
+    match crate::viewmode::escape_target(crate::viewmode::state()) {
+        Some(crate::viewmode::Escape::Focus) => {
+            set_focus_mode(hwnd, run, false);
+            return;
+        }
+        Some(crate::viewmode::Escape::Fullscreen) => {
+            set_fullscreen(hwnd, run, false);
+            return;
+        }
+        None => {}
+    }
+    // 没有保存、没有额外光标、没有模式：`Esc` 是输入条的取消键，那条路径已经由
+    // `key_ops` 拦下了。这里**不能**顺手关掉别的东西（用户按 Esc 不该意外丢掉
+    // 选区之外的状态）。
 }
 
 fn cancel_save(hwnd: HWND, run: &mut WindowRun) {
@@ -21684,6 +22228,12 @@ fn apply_close_choice(hwnd: HWND, run: &mut WindowRun, choice: crate::close::Clo
 /// 时刻：他要走了，而屏幕上还有他没保存的字。写一份备份是最后一次挽留，且
 /// **不改变他的决定**（不弹任何东西、不阻止退出）。
 fn quit_now(run: &mut WindowRun, backup: bool) {
+    // **切片 F2**：全屏退出前先把窗口还原成普通样子 —— 否则 `save_window_geometry`
+    // 会把「显示器矩形」当成用户的窗口尺寸写进 `window.txt`，下次启动就成了一个
+    // 铺满屏幕、边框在屏幕外的窗口。
+    if crate::viewmode::state().fullscreen {
+        set_fullscreen(run.hwnd, run, false);
+    }
     if backup {
         // **A01**：关窗时每一个未保存标签都要留一份备份，不能只备份 active。
         let dir = crate::recovery::backup_dir();
@@ -24916,6 +25466,24 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
     }) else {
         return;
     };
+    // **切片 F2**：专注模式只留正文 —— 左侧栏从**这一帧的绘制输入**里摘掉，并把
+    // 它们的命中几何清空（否则点击 / 滚轮会命中一个看不见的面板）。会话本身
+    // （`WindowRun::tree` / `results` / `outline` / `findall`）**不动**：退出专注
+    // 后用户原来展开的树、跑着的结果集都还在。
+    let (tree_panel, results_panel, outline_panel, findall_panel) =
+        if !crate::viewmode::left_sidebars_visible(crate::viewmode::state()) {
+            with_cell(|c| {
+                if let Some(s) = c.state.as_mut() {
+                    s.tree_last_layout = crate::filetree::TreeLayout::default();
+                    s.results_last_layout = crate::results::Layout::default();
+                    s.outline_last_layout = crate::outline::Layout::default();
+                    s.findall_last_layout = crate::results::Layout::default();
+                }
+            });
+            (None, None, None, None)
+        } else {
+            (tree_panel, results_panel, outline_panel, findall_panel)
+        };
     // 主题的**颜色表**在这里展开一次（`ThemeName → Theme` 是一次数组下标 +
     // 一次 48 字节 memcpy）。`Frame::theme` 拿的是它的引用，整帧不再查表。
     let theme = theme.theme();
@@ -25003,7 +25571,19 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
         )
         .max(0)
         .min(w);
-    let tabs_frame = tabs.as_ref().map(|strip| {
+    // **切片 F2**：专注模式下标签栏让位（正文占满），命中几何一起清空。
+    let tabs_visible = crate::viewmode::tab_strip_visible(crate::viewmode::state());
+    if !tabs_visible {
+        with_cell(|c| {
+            if let Some(s) = c.state.as_mut() {
+                s.tabs_last_layout = crate::tabbar::TabLayout::default();
+            }
+        });
+    }
+    let tabs_frame = if !tabs_visible {
+        None
+    } else {
+        tabs.as_ref().map(|strip| {
         // **切片 E3**：分屏时标签栏在**视图**里（每个视图一条），几何按视图宽算。
         if let Some(sp) = split_paint.as_ref() {
             let rect = sp.layout.pane(sp.live);
@@ -25063,7 +25643,8 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
             hover: tab_hover,
             drag: None,
         }
-    });
+        })
+    };
     // 把这一帧的几何写回去 —— 点击命中测试读它（`tabs_last_layout`），
     // 于是「点到的位置」与「看到的位置」用的是**同一个**值。
     if let Some(strip) = &tabs_frame {
@@ -25114,7 +25695,8 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
             w,
             h,
             scale,
-            chrome_mode.rows(),
+            // **切片 F2**：全屏 / 专注只留标题行（窗口控件仍在），菜单与工具栏让位。
+            crate::viewmode::chrome_rows(chrome_mode, crate::viewmode::state()),
             has_overflow,
             view::scaled_status_bar_height(scale),
         );
@@ -25195,36 +25777,55 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
             path: toolbar_path.filter(|_| toolbar_ctx.has_doc),
         });
         // 标题行里的内容：多文档 → 标签槽位；单文档 → 活动标题单元。
-        let (tab_strip, single) = match tabs.as_ref() {
-            Some(strip) if crate::tabbar::shows_tab_strip(strip.titles.len()) => {
-                let stub: Vec<String> = vec![String::new(); strip.titles.len()];
-                // **FR-8.3.10**：把活动标签传进去，于是「切到被挤掉的标签」时
-                // 标签区会滚动到让它可见（classic 那条路径不滚动）。
-                let layout = crate::tabbar::layout_in_active_with_single(
-                    &rects.tabs,
-                    &stub,
-                    scale,
-                    strip.active,
-                    strip.titles.len() == 1 && crate::tabbar::show_single(),
-                );
-                (
-                    Some(view::TabStrip {
-                        layout,
-                        titles: strip.titles.clone(),
-                        active: strip.active,
-                        dirty: strip.dirty.clone(),
-                        // **切片 F1**：标题行里的标签也带置顶标记（宽度不压缩 ——
-                        // 标题行的槽位由 `layout_in_active_with_single` 排，
-                        // 压缩只发生在正文区那条 classic 标签栏上；见 USER-MANUAL）。
-                        pins: strip.pins.clone(),
-                        hover: tab_hover,
-                        drag: tab_drag,
-                    }),
-                    None,
-                )
+        //
+        // **切片 F2**：专注模式下标签栏让位（标题单元显示活动文档名），窗口控件
+        // 仍在标题行右端 —— 用户还能最小化 / 关闭，只是看不到标签条。
+        let (tab_strip, single) = if !crate::viewmode::tab_strip_visible(
+            crate::viewmode::state(),
+        ) {
+            (
+                None,
+                tabs.as_ref()
+                    .map(|strip| {
+                        strip
+                            .active
+                            .and_then(|i| strip.titles.get(i).cloned())
+                            .or_else(|| strip.titles.first().cloned())
+                    })
+                    .unwrap_or(None),
+            )
+        } else {
+            match tabs.as_ref() {
+                Some(strip) if crate::tabbar::shows_tab_strip(strip.titles.len()) => {
+                    let stub: Vec<String> = vec![String::new(); strip.titles.len()];
+                    // **FR-8.3.10**：把活动标签传进去，于是「切到被挤掉的标签」时
+                    // 标签区会滚动到让它可见（classic 那条路径不滚动）。
+                    let layout = crate::tabbar::layout_in_active_with_single(
+                        &rects.tabs,
+                        &stub,
+                        scale,
+                        strip.active,
+                        strip.titles.len() == 1 && crate::tabbar::show_single(),
+                    );
+                    (
+                        Some(view::TabStrip {
+                            layout,
+                            titles: strip.titles.clone(),
+                            active: strip.active,
+                            dirty: strip.dirty.clone(),
+                            // **切片 F1**：标题行里的标签也带置顶标记（宽度不压缩 ——
+                            // 标题行的槽位由 `layout_in_active_with_single` 排，
+                            // 压缩只发生在正文区那条 classic 标签栏上；见 USER-MANUAL）。
+                            pins: strip.pins.clone(),
+                            hover: tab_hover,
+                            drag: tab_drag,
+                        }),
+                        None,
+                    )
+                }
+                Some(strip) => (None, strip.titles.first().cloned()),
+                None => (None, None),
             }
-            Some(strip) => (None, strip.titles.first().cloned()),
-            None => (None, None),
         };
         let dirty = tabs
             .as_ref()
@@ -25515,7 +26116,7 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
         rows: &rows,
         top_line,
         show_line_numbers,
-        show_status_bar: view::show_status_bar(),
+        show_status_bar: view::status_bar_shown(),
         scrollbar_width: view::scrollbar_width(),
         font: view::font_metrics(),
         scroll_total: total_lines,
@@ -26794,6 +27395,8 @@ fn nchittest(hwnd: HWND, lparam: LPARAM) -> LRESULT {
         // classic：系统标题栏的拖动/缩放/双击全交给系统。
         return unsafe { DefWindowProcW(hwnd, WM_NCHITTEST, WPARAM(0), lparam) };
     }
+    // **切片 F2**：全屏窗口没有可缩放边缘、也不能靠拖标题行把窗口拖离显示器。
+    let fullscreen = crate::viewmode::state().fullscreen;
     // `lParam` 是**屏幕**坐标（`WM_NCHITTEST` 的约定）。
     let sx = (lparam.0 & 0xFFFF) as i16 as i32;
     let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
@@ -26809,7 +27412,8 @@ fn nchittest(hwnd: HWND, lparam: LPARAM) -> LRESULT {
         (max, (crate::chrome::RESIZE_BAND as f32 * scale).round() as i32)
     });
     // 最大化时**没有可缩放边缘**（否则会在屏幕上拖出一个比工作区大的窗口）。
-    if !maximized {
+    // **切片 F2**：全屏同理 —— 它的四条边就是显示器的边。
+    if !maximized && !fullscreen {
         let left = sx < wr.left + band;
         let right = sx >= wr.right - band;
         let top = sy < wr.top + band;
@@ -26865,6 +27469,12 @@ fn nchittest(hwnd: HWND, lparam: LPARAM) -> LRESULT {
         });
     if crate::chrome::drags_window(hit, on_tab) {
         // **标题行空白 → 拖动窗口**（这一条是 Aero Snap 与双击最大化的来源）。
+        //
+        // **切片 F2**：全屏下标题行不再是拖动区 —— 否则用户能把一个「全屏」窗口
+        // 拖离显示器，退出时又跳回原位。那一下没有语义，只有困惑。
+        if fullscreen {
+            return LRESULT(HTCLIENT as isize);
+        }
         return LRESULT(HTCAPTION as isize);
     }
     // **E11**：最大化按钮返回 `HTMAXBUTTON`，Win11 才会在悬停时弹出贴靠布局。
@@ -27329,6 +27939,7 @@ mod tests {
             // **阶段六批次 1**：测试走 classic —— 与生产缺省一致，
             // 于是这些测试测的仍是「今天那条路径」。
             chrome: crate::chrome_mode::ChromeMode::Classic,
+            fullscreen_saved: None,
             dpi_ok: true,
             wheel_lines: DEFAULT_WHEEL_LINES,
             caret_blink_ms: CARET_BLINK_MS,
@@ -31151,6 +31762,62 @@ mod tests {
         }
     }
 
+    /// **切片 F2**：字体度量 / 缩放档位 / 视图模式都是进程级状态 —— 测试间还原，
+    /// 避免并行测试互相污染（与 `MinimapGuard` 同一条纪律）。
+    struct ViewGuard {
+        metrics: view::FontMetrics,
+        base: crate::zoom::Metrics,
+        level: crate::zoom::Level,
+        status_bar: bool,
+        mode: crate::viewmode::State,
+    }
+    impl ViewGuard {
+        fn new() -> Self {
+            Self {
+                metrics: view::font_metrics(),
+                base: crate::zoom::base(),
+                level: crate::zoom::level(),
+                status_bar: view::show_status_bar(),
+                mode: crate::viewmode::state(),
+            }
+        }
+    }
+    impl Drop for ViewGuard {
+        fn drop(&mut self) {
+            view::set_font_metrics(self.metrics);
+            crate::zoom::set_base(self.base);
+            crate::zoom::set_level(self.level);
+            view::set_show_status_bar(self.status_bar);
+            crate::viewmode::set_fullscreen(self.mode.fullscreen);
+            crate::viewmode::set_focus(self.mode.focus);
+        }
+    }
+
+    /// 状态栏上那条**短暂提示**（`AppState::save_status`）。
+    ///
+    /// 测试里的窗口是空句柄（客户区宽 0），`render_status_fitted` 的容量是 0，
+    /// 拼出来的**整条**状态栏会被截空 —— 所以断言用这条真正被写进去、5 秒后
+    /// 过期的字段（生产路径上它由 `update_status_position` 并进状态栏）。
+    fn transient_status() -> String {
+        with_cell(|c| {
+            c.state
+                .as_ref()
+                .and_then(|s| s.save_status.clone())
+                .unwrap_or_default()
+        })
+    }
+
+    /// 把一份设置写进临时文件，并让 `run.settings_store` 指向它 —— 缩放的写回
+    /// 走**生产路径**（`Store::set_many`），只是目标文件在 `.pdc-tmp` 下。
+    fn zoom_settings_at(run: &mut WindowRun, path: &std::path::Path) {
+        std::fs::write(
+            path,
+            "theme=dark\nunknown_key=keep-me\nfont.size=15\nfont.line_height=20\n",
+        )
+        .unwrap();
+        run.settings_store = Some(crate::settings_store::Store::at(path.to_path_buf()));
+    }
+
     #[test]
     fn settings_edit_minimap_applies_immediately_persists_and_survives_restart() {
         // **切片 H3**：设置页 → 全局立即生效 → 原子写回 → 重启恢复（同一套 schema 读）。
@@ -32389,9 +33056,12 @@ mod tests {
         drop(gate);
     }
 
+    /// **切片 F2**：设置页改 `font.size` —— **立即生效**（不再是「需重启」）、
+    /// 原子写回、重启读同一份值。
     #[test]
-    fn settings_edit_font_size_persists_and_is_marked_restart() {
+    fn settings_edit_font_size_applies_immediately_and_survives_restart() {
         let gate = with_cell_test();
+        let _view = ViewGuard::new();
         let file = projectdocs_testutil::TempPath::with_ext(
             "shell/app",
             "settings-edit-font",
@@ -32401,6 +33071,7 @@ mod tests {
         let mut run = run_with_one_document(&file);
         let dir = projectdocs_testutil::TempDir::new("shell/app", "settings-edit-font");
         let path = dir.path().join("settings.txt");
+        std::fs::write(&path, "font.size=15\nfont.line_height=20\n").unwrap();
         let hwnd = open_settings_at(&mut run, path.clone());
         settings_query(&mut run, hwnd, "font.size");
         assert_eq!(
@@ -32409,20 +33080,299 @@ mod tests {
         );
         run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Activate));
         run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Adjust(1)));
-        assert!(std::fs::read_to_string(&path)
-            .unwrap()
-            .contains("font.size=16"));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("font.size=16"), "{text}");
         let page = run.settings.as_ref().unwrap();
         let item = page.selected_item().unwrap();
         assert_eq!(item.value, "16 px");
         assert_eq!(
             page.selected_spec().unwrap().apply,
-            crate::settings_schema::Apply::Restart
+            crate::settings_schema::Apply::Live,
+            "font.size 必须标「立即」"
         );
         assert_eq!(
             crate::view::font_metrics().size_px,
+            16,
+            "立即生效：本次运行的字号就是 16"
+        );
+        assert_eq!(crate::zoom::level().percent(), 100, "手改字号把缩放档位重置为 100%");
+        // 「重启」= 同一份设置文件被启动路径重新读一次（`startup_prefs` 用的就是它）。
+        let settings = crate::settings::Settings::parse(&text);
+        assert_eq!(
+            crate::settings_schema::int_or(&settings, "font.size", 15),
+            16,
+            "重启后必须是 16"
+        );
+        drop(gate);
+    }
+
+    /// **切片 F2**：`font.line_height` 同样立即生效。
+    #[test]
+    fn settings_edit_font_line_height_applies_immediately() {
+        let gate = with_cell_test();
+        let _view = ViewGuard::new();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "settings-edit-line-height",
+            ".txt",
+            b"aa\n",
+        );
+        let mut run = run_with_one_document(&file);
+        let dir = projectdocs_testutil::TempDir::new("shell/app", "settings-edit-line-height");
+        let path = dir.path().join("settings.txt");
+        std::fs::write(&path, "font.size=15\nfont.line_height=20\n").unwrap();
+        let hwnd = open_settings_at(&mut run, path.clone());
+        settings_query(&mut run, hwnd, "font.line_height");
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Activate));
+        for _ in 0..4 {
+            if run
+                .settings
+                .as_ref()
+                .and_then(|p| p.selected_item())
+                .is_some_and(|item| item.key == "font.line_height")
+            {
+                break;
+            }
+            run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Move(1)));
+        }
+        assert_eq!(
+            run.settings.as_ref().unwrap().selected_item().unwrap().key,
+            "font.line_height"
+        );
+        // 从 20 开始：↓ 一格 = 21。
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Adjust(1)));
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("font.line_height=21"));
+        assert_eq!(crate::view::font_metrics().line_height_px, 21, "立即生效");
+        drop(gate);
+    }
+
+    /// **切片 F2**：`Ctrl+滚轮` 的一档 = 缩放一档；写回**一次**（两个键一起）、
+    /// 度量立即换、状态栏短暂显示百分比。
+    #[test]
+    fn zoom_step_persists_once_and_updates_the_font_metrics() {
+        let gate = with_cell_test();
+        let _view = ViewGuard::new();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "zoom-step",
+            ".txt",
+            b"aa\nbb\n",
+        );
+        let mut run = run_with_one_document(&file);
+        let dir = projectdocs_testutil::TempDir::new("shell/app", "zoom-step");
+        let path = dir.path().join("settings.txt");
+        zoom_settings_at(&mut run, &path);
+        let hwnd = HWND(std::ptr::null_mut());
+        run_op(hwnd, &mut run, ScrollOp::ZoomStep(1));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("font.size=17"), "{text}");
+        assert!(text.contains("font.line_height=22"), "{text}");
+        assert!(text.contains("unknown_key=keep-me"), "未知键必须原样保留：{text}");
+        assert_eq!(crate::view::font_metrics().size_px, 17);
+        assert_eq!(crate::view::font_metrics().line_height_px, 22);
+        assert_eq!(crate::zoom::level().percent(), 110);
+        let status = transient_status();
+        assert!(status.contains("110%"), "状态栏要显示百分比：{status}");
+        // 再放大一档 → 120%（18 / 24）。
+        run_op(hwnd, &mut run, ScrollOp::ZoomStep(1));
+        assert_eq!(crate::view::font_metrics().size_px, 18);
+        assert_eq!(crate::zoom::level().percent(), 120);
+        // `Ctrl+0`：回到 100%，并写回基准值。
+        run_op(hwnd, &mut run, ScrollOp::ZoomReset);
+        assert_eq!(crate::view::font_metrics().size_px, 15);
+        assert_eq!(crate::view::font_metrics().line_height_px, 20);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("font.size=15"), "{text}");
+        drop(gate);
+    }
+
+    /// **切片 F2**：缩放撞到两端时不静默 —— 档位停住、状态栏说明原因、文件不变。
+    #[test]
+    fn out_of_range_zoom_levels_stop_with_a_visible_reason() {
+        let gate = with_cell_test();
+        let _view = ViewGuard::new();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "zoom-limits",
+            ".txt",
+            b"aa\n",
+        );
+        let mut run = run_with_one_document(&file);
+        let dir = projectdocs_testutil::TempDir::new("shell/app", "zoom-limits");
+        let path = dir.path().join("settings.txt");
+        zoom_settings_at(&mut run, &path);
+        let hwnd = HWND(std::ptr::null_mut());
+        for _ in 0..20 {
+            run_op(hwnd, &mut run, ScrollOp::ZoomStep(1));
+        }
+        assert_eq!(crate::zoom::level().percent(), crate::zoom::MAX_PERCENT);
+        assert_eq!(crate::view::font_metrics().size_px, 30, "200% → 30 px");
+        let before = std::fs::read_to_string(&path).unwrap();
+        run_op(hwnd, &mut run, ScrollOp::ZoomStep(1));
+        assert_eq!(crate::zoom::level().percent(), crate::zoom::MAX_PERCENT);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before, "撞界不再写盘");
+        let status = transient_status();
+        assert!(status.contains("已是上限"), "撞界必须可见：{status}");
+        for _ in 0..20 {
+            run_op(hwnd, &mut run, ScrollOp::ZoomStep(-1));
+        }
+        assert_eq!(crate::zoom::level().percent(), crate::zoom::MIN_PERCENT);
+        run_op(hwnd, &mut run, ScrollOp::ZoomStep(-1));
+        assert!(
+            transient_status().contains("已是最小"),
+            "{}",
+            transient_status()
+        );
+        drop(gate);
+    }
+
+    /// **切片 F2**：写盘失败时**字不变**，状态栏说清原因。
+    #[test]
+    fn a_failed_zoom_write_keeps_the_font_and_says_so() {
+        let gate = with_cell_test();
+        let _view = ViewGuard::new();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "zoom-write-fail",
+            ".txt",
+            b"aa\n",
+        );
+        let mut run = run_with_one_document(&file);
+        // 目标路径的「父目录」是一个**文件** → `create_dir_all` 必然失败。
+        let blocker = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "zoom-blocker",
+            ".txt",
+            b"not a directory",
+        );
+        let path = blocker.path().join("settings.txt");
+        run.settings_store = Some(crate::settings_store::Store::at(path));
+        let hwnd = HWND(std::ptr::null_mut());
+        run_op(hwnd, &mut run, ScrollOp::ZoomStep(1));
+        assert_eq!(
+            crate::view::font_metrics().size_px,
             15,
-            "重启项：本次运行的字号不变"
+            "写失败时运行期不能改字号"
+        );
+        assert_eq!(crate::zoom::level().percent(), 100);
+        assert!(
+            transient_status().contains("缩放没有保存"),
+            "失败必须可见：{}",
+            transient_status()
+        );
+        drop(gate);
+    }
+
+    /// **切片 F2**：命令面板与设置页**同源** —— 两条路改的是同一个
+    /// `view::FontMetrics` 与同一个 `font.size` 键。
+    #[test]
+    fn zoom_and_settings_share_the_same_font_source() {
+        let gate = with_cell_test();
+        let _view = ViewGuard::new();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "zoom-same-source",
+            ".txt",
+            b"aa\n",
+        );
+        let mut run = run_with_one_document(&file);
+        let dir = projectdocs_testutil::TempDir::new("shell/app", "zoom-same-source");
+        let path = dir.path().join("settings.txt");
+        let hwnd = HWND(std::ptr::null_mut());
+        zoom_settings_at(&mut run, &path);
+        run_op(hwnd, &mut run, ScrollOp::ZoomStep(1));
+        assert_eq!(crate::view::font_metrics().size_px, 17);
+        // 页面在缩放之后打开：它读到的就是 17（同一份 Store 文件）。
+        let hwnd = open_settings_at(&mut run, path.clone());
+        settings_query(&mut run, hwnd, "font.size");
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Activate));
+        run_op(hwnd, &mut run, ScrollOp::Settings(crate::settings_page::Action::Adjust(-1)));
+        assert_eq!(
+            crate::view::font_metrics().size_px, 16,
+            "设置页改的是同一份进程级度量"
+        );
+        assert_eq!(crate::zoom::level().percent(), 100, "手改后档位回到 100%");
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("font.size=16"));
+        drop(gate);
+    }
+
+    /// **切片 F2**：专注模式隐藏状态栏，但**不改写**设置项；退出后原设置回来。
+    #[test]
+    fn focus_mode_hides_the_status_bar_without_touching_the_setting() {
+        let gate = with_cell_test();
+        let _view = ViewGuard::new();
+        view::set_show_status_bar(true);
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "focus-mode",
+            ".txt",
+            b"aa\n",
+        );
+        let mut run = run_with_one_document(&file);
+        let hwnd = HWND(std::ptr::null_mut());
+        let visible = view::scaled_status_bar_height(1.0);
+        run_op(hwnd, &mut run, ScrollOp::ToggleFocus);
+        assert!(crate::viewmode::state().focus);
+        assert_eq!(
+            view::scaled_status_bar_height(1.0),
+            0,
+            "专注模式状态栏让出高度"
+        );
+        assert!(!view::status_bar_shown());
+        assert!(view::show_status_bar(), "设置项本身不能被改写");
+        run_op(hwnd, &mut run, ScrollOp::ToggleFocus);
+        assert!(!crate::viewmode::state().focus);
+        assert_eq!(view::scaled_status_bar_height(1.0), visible, "退出后原样回来");
+        drop(gate);
+    }
+
+    /// **切片 F2**：专注模式下打开左侧栏（`Ctrl+B`）先退出专注 —— 不然树开了却看不见。
+    #[test]
+    fn opening_a_sidebar_in_focus_mode_leaves_focus_first() {
+        let gate = with_cell_test();
+        let _view = ViewGuard::new();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "focus-sidebar",
+            ".txt",
+            b"aa\n",
+        );
+        let mut run = run_with_one_document(&file);
+        assert!(!run.sidebar_open);
+        let hwnd = HWND(std::ptr::null_mut());
+        run_op(hwnd, &mut run, ScrollOp::ToggleFocus);
+        assert!(crate::viewmode::state().focus);
+        run_op(hwnd, &mut run, ScrollOp::ToggleSidebar);
+        assert!(!crate::viewmode::state().focus, "打开侧栏必须先退出专注");
+        assert!(run.sidebar_open, "侧栏要真的打开");
+        assert!(run.tree.is_some(), "树要真的建出来");
+        drop(gate);
+    }
+
+    /// **切片 F2**：没有窗口时全屏必须**失败得干净**（不进状态、不崩）。
+    #[test]
+    fn fullscreen_without_a_window_fails_cleanly_and_says_so() {
+        let gate = with_cell_test();
+        let _view = ViewGuard::new();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "fullscreen-fail",
+            ".txt",
+            b"aa\n",
+        );
+        let mut run = run_with_one_document(&file);
+        let hwnd = HWND(std::ptr::null_mut());
+        run_op(hwnd, &mut run, ScrollOp::ToggleFullscreen);
+        assert!(!crate::viewmode::state().fullscreen, "不能假装进了全屏");
+        assert!(run.fullscreen_saved.is_none());
+        assert!(
+            transient_status().contains("全屏失败"),
+            "失败必须可见：{}",
+            transient_status()
         );
         drop(gate);
     }
@@ -42418,12 +43368,14 @@ fn chrome_body_top(hwnd: HWND) -> i32 {
 /// 它只依赖「客户区宽高 + DPI + chrome 模式 + 状态栏高」四个数，而 `HWND` 在这里
 /// 唯一的用途是取 DPI —— 那是调用方每次都已经握着的值（`scale`）。
 fn body_height_for(w: i32, h: i32, scale: f32) -> i32 {
-    let rows = with_cell(|c| {
+    let mode = with_cell(|c| {
         c.state
             .as_ref()
-            .map(|s| s.chrome_mode.rows())
-            .unwrap_or(crate::chrome::ChromeRows::NONE)
+            .map(|s| s.chrome_mode)
+            .unwrap_or(crate::chrome_mode::ChromeMode::Classic)
     });
+    // **切片 F2**：全屏 / 专注的 chrome 带由 `viewmode` 一处决定（与 `paint` 同源）。
+    let rows = crate::viewmode::chrome_rows(mode, crate::viewmode::state());
     let rects = crate::chrome::layout(
         w,
         h,
@@ -42468,7 +43420,14 @@ fn metrics_for(
     rows_drawn: usize,
     show_line_numbers: bool,
 ) -> (i32, i32, i32) {
-    view::body_metrics(scale, top_line, rows_drawn, show_line_numbers)
+    // **切片 F2**：命中侧与绘制侧用**同一份**字体度量（`Frame::font` 的来源）。
+    view::body_metrics_for(
+        view::font_metrics(),
+        scale,
+        top_line,
+        rows_drawn,
+        show_line_numbers,
+    )
 }
 
 /// 在**锁外**取一次视口信息，再算度量。

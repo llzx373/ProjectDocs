@@ -302,8 +302,9 @@ D3 `Enter` 自动缩进（`autoindent.rs`）、D4 编码「转换为…/重新�
 
 ### 4.6 切片 F：产品化
 
-**状态**：⚙️ **F1 已交付（2026-12-03）**，F2–F5 未开始。F1 的实现与边界见
-CHANGELOG「未发布」、README「标签管理」行与 USER-MANUAL §3.1.1–3.1.4。
+**状态**：⚙️ **F1、F2 已交付（2026-12-03）**，F3–F5 未开始。实现与边界见
+CHANGELOG「未发布」、README「标签管理 / 缩放 / 全屏 / 专注模式」两行与
+USER-MANUAL §3.1.1–3.1.4、§4.10。
 
 **目标**：补齐长尾体验，让日常使用更顺手，但不引入插件/IDE 级复杂度。
 
@@ -324,7 +325,25 @@ CHANGELOG「未发布」、README「标签管理」行与 USER-MANUAL §3.1.1–
   - **边界**：标签右键菜单只在 `--chrome=modern`（classic 走命令面板）；置顶的宽度
     压缩只在 classic 正文区标签栏上生效；单文档标题单元没有 tooltip；重开栈不跨会话；
     批量关闭没有「保存全部」按钮。
-- **F2 视图舒适度**：Ctrl+滚轮缩放、F11 全屏、专注模式、置顶。
+- **F2 视图舒适度**：✅ Ctrl+滚轮缩放、F11 全屏、专注模式。（「置顶」已随 F1 交付。）
+  - 纯逻辑在 `crates/shell/src/zoom.rs`（7 条单测）：档位表 80%–200%（步进 10%）、
+    `zoom_metrics` 取整与字号 / 行高夹紧、`limit_reason`、`status_text`；以及
+    `crates/shell/src/viewmode.rs`（8 条单测）：`chrome_rows` / `status_bar_visible` /
+    `tab_strip_visible` / `left_sidebars_visible` / `escape_target`（先专注、后全屏）、
+    `enter_fullscreen` / `exit_fullscreen` 的逐项还原、`borderless_style`。
+  - 接线：`WM_MOUSEWHEEL` 的 Ctrl 分支 + `Ctrl+=` / `Ctrl+-` / `Ctrl+0`；一次
+    `Store::set_many` 原子写回 `font.size` + `font.line_height` 后 `refollow` 重排；
+    `settings_schema` 的 `font.size` / `font.line_height` 从 `Restart` 改为 `Live`；
+    `projectdocs_platform` 的 `window_placement` / `monitor_bounds` /
+    `apply_borderless_fullscreen` / `restore_window_placement`；`view::status_bar_shown`
+    = 设置 × 模式；`viewmode` 在绘制、命中、快捷键、菜单、标题行按钮里同一份。
+  - 像素验收：80% vs 200% 的字形墨迹高度 / 行高 / 行号槽宽 / 每行列数；缩放下的
+    预览 + minimap 右栏几何同源；专注模式 chrome 只剩标题行且底部无状态栏；
+    全屏保留状态栏。另有 app 级测试：写回一次两个键、写失败字不变且可见、两端撞界
+    可见、命令面板与设置页同源、专注藏状态栏不改设置、无窗口全屏失败干净。
+  - **边界**：档位固定 80%–200%；重启后视觉字号保持、百分比回 100%；专注藏起状态栏
+    时看不到缩放提示；全屏 / 专注不进会话；预览字号不跟随缩放（跟随行距与面板几何）；
+    `font.family` 仍需重启。
 - **F3 主题导入**：支持一种通用主题格式的常用子集，映射到现有样式槽；
   不支持的颜色给出降级说明；提供「导出当前主题」。
 - **F4 打印/PDF/文件摘要**：文件摘要优先；打印/PDF 用现有 GDI 绘制 + 分页，

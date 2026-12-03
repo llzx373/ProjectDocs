@@ -592,13 +592,14 @@ fn scrollbar_width_is_an_editable_live_int_in_pixels() {
 }
 
 #[test]
-fn font_metrics_are_restart_ints_in_pixels() {
+fn font_metrics_are_live_ints_in_pixels() {
+    // **切片 F2**：字号 / 行高从「需重启」改为「立即」；值仍是「N px」。
     let mut page = fresh_page();
     focus_item(&mut page, "font.size");
     assert_eq!(page.selected_item().unwrap().value, "15 px");
     let edit = edit_of(page.apply(Action::Adjust(1), 10));
     assert_eq!(edit.value, Value::Int(16));
-    assert_eq!(edit.apply, Apply::Restart);
+    assert_eq!(edit.apply, Apply::Live);
     assert!(page.commit_edit(&edit));
     assert_eq!(page.selected_item().unwrap().value, "16 px");
 
@@ -607,7 +608,7 @@ fn font_metrics_are_restart_ints_in_pixels() {
     assert_eq!(page.selected_item().unwrap().value, "20 px");
     let edit = edit_of(page.apply(Action::Adjust(1), 10));
     assert_eq!(edit.value, Value::Int(21));
-    assert_eq!(edit.apply, Apply::Restart);
+    assert_eq!(edit.apply, Apply::Live);
     assert!(page.commit_edit(&edit));
     assert_eq!(page.selected_item().unwrap().value, "21 px");
 }

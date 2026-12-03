@@ -256,7 +256,7 @@ static SEARCH_ITEMS: [MenuEntry; 12] = [
     MenuEntry::Command(Command::ProjectSearch),
 ];
 
-static VIEW_ITEMS: [MenuEntry; 8] = [
+static VIEW_ITEMS: [MenuEntry; 14] = [
     MenuEntry::Command(Command::ToggleSidebar),
     MenuEntry::Command(Command::ToggleOutline),
     MenuEntry::Command(Command::TogglePreview),
@@ -266,6 +266,15 @@ static VIEW_ITEMS: [MenuEntry; 8] = [
     MenuEntry::Command(Command::ToggleWrap),
     MenuEntry::Separator,
     MenuEntry::Command(Command::NextTheme),
+    // **切片 F2（ROADMAP §4.6）**：缩放 / 全屏 / 专注。四者与命令面板 / 快捷键
+    // 同源（同一个 `Command`）；`查看` 是它们最自然的位置（与 VS Code 的
+    // View 菜单同一组）。14 项（含 2 条分隔线）正好在上界（14）以内。
+    MenuEntry::Separator,
+    MenuEntry::Command(Command::ZoomIn),
+    MenuEntry::Command(Command::ZoomOut),
+    MenuEntry::Command(Command::ZoomReset),
+    MenuEntry::Command(Command::ToggleFullscreen),
+    MenuEntry::Command(Command::ToggleFocus),
 ];
 
 static GO_ITEMS: [MenuEntry; 10] = [

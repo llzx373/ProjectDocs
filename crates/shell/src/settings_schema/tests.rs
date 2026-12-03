@@ -226,9 +226,11 @@ fn apply_labels_are_stable() {
             }
             "show_status_bar" => assert_eq!(spec.apply, Apply::Restart),
             "scrollbar.width" => assert_eq!(spec.apply, Apply::Live),
-            "font.size" | "font.line_height" | "font.family" => {
-                assert_eq!(spec.apply, Apply::Restart)
+            // **切片 F2**：字号 / 行高改成立即生效（改完重排一屏）；字体族仍是重启项。
+            "font.size" | "font.line_height" => {
+                assert_eq!(spec.apply, Apply::Live, "{}", spec.key)
             }
+            "font.family" => assert_eq!(spec.apply, Apply::Restart),
             "save_encoding_target" | "save_eol_target" => {
                 assert_eq!(spec.apply, Apply::NextOpen, "{}", spec.key)
             }

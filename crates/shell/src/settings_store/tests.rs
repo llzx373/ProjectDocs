@@ -95,3 +95,54 @@ fn no_path_is_a_readable_error_instead_of_a_silent_success() {
     assert!(err.contains("LOCALAPPDATA"), "{err}");
     assert_eq!(store.settings().get("theme"), None);
 }
+
+/// **切片 F2**：`set_many` 把两个键**一次**写回 —— 中间不存在「新字号 + 旧行高」
+/// 的半截文件，且未知键 / 注释照旧保留。
+///
+/// # 红法
+///
+/// 用两次 `set` 代替 `set_many` 时，第一次写盘已经把 `font.size` 改成 17；
+/// 若在第二次写盘前制造失败（见 `set_many_is_all_or_nothing`），磁盘上就会留下
+/// 17 + 20 的组合 —— 那正是这里要排除的状态。
+#[test]
+fn set_many_writes_both_keys_in_one_atomic_file() {
+    let dir = projectdocs_testutil::TempDir::new("shell/settings_store", "many");
+    let path = dir.path().join("settings.txt");
+    std::fs::write(&path, "# 用户注释\nfuture_key=keep-me\nfont.size=15\n").unwrap();
+    let mut store = store(&dir);
+    let size = spec_of("font.size");
+    let line = spec_of("font.line_height");
+    store
+        .set_many(&[
+            (size, Value::Int(17)),
+            (line, Value::Int(22)),
+        ])
+        .expect("两个键一起写必须成功");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("font.size=17"), "{text}");
+    assert!(text.contains("font.line_height=22"), "{text}");
+    assert!(text.contains("# 用户注释"), "注释必须保留：{text}");
+    assert!(text.contains("future_key=keep-me"), "未知键必须保留：{text}");
+    assert_eq!(store.settings().get("font.size"), Some("17"));
+    assert_eq!(store.settings().get("font.line_height"), Some("22"));
+}
+
+/// **切片 F2**：`set_many` 里任何一项非法或写盘失败 → **两个键都不变**。
+#[test]
+fn set_many_is_all_or_nothing() {
+    let dir = projectdocs_testutil::TempDir::new("shell/settings_store", "many-fail");
+    let path = dir.path().join("settings.txt");
+    std::fs::write(&path, "font.size=15\nfont.line_height=20\n").unwrap();
+    let mut store = store(&dir);
+    let size = spec_of("font.size");
+    let line = spec_of("font.line_height");
+    // 第二项越界（行高上限 48）→ 第一项也不能落盘。
+    let err = store
+        .set_many(&[(size, Value::Int(17)), (line, Value::Int(99))])
+        .expect_err("越界值必须被 schema 拒绝");
+    assert!(err.contains("font.line_height"), "{err}");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("font.size=15"), "第一项不能被写进去：{text}");
+    assert!(!text.contains("font.size=17"), "{text}");
+    assert_eq!(store.settings().get("font.size"), Some("15"), "内存也不变");
+}

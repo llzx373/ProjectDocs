@@ -127,6 +127,109 @@ fn single_title_unit_does_not_jump_when_a_second_tab_opens() {
     assert_eq!(close1.right, two_layout.close[0].right);
 }
 
+/// **切片 F2**：专注模式的 chrome —— 只剩标题行，状态栏让位，正文从标题行下面开始。
+///
+/// # 红法
+///
+/// 把 `viewmode::chrome_rows(Modern, focus)` 改回 `ChromeRows::ALL`：`menu_h` /
+/// `toolbar_h` 立刻非 0，第一条断言红；把 `status_bar_shown` 改回只看设置：
+/// `status_bar_height` 仍是 34 且窗口底部有一整条状态栏底色，后两条红。
+#[test]
+fn focus_mode_chrome_is_only_the_title_row_and_no_status_bar() {
+    let theme = Theme::ALL[0];
+    let status = to_wide("ok");
+    let rows = vec![row("hello")];
+    let state = crate::viewmode::State {
+        fullscreen: false,
+        focus: true,
+    };
+    let chrome_rows =
+        crate::viewmode::chrome_rows(crate::chrome_mode::ChromeMode::Modern, state);
+    assert_eq!(chrome_rows, ChromeRows::TITLE_ONLY);
+    let rects = crate::chrome::layout(800, 400, 1.0, chrome_rows, false, 0);
+    let b = crate::view::ChromeBand {
+        rects,
+        tabs: None,
+        single_title: Some(to_wide("a.md")),
+        dirty: false,
+        hover_button: None,
+        maximized: false,
+        menu: None,
+        popup: None,
+        toolbar: None,
+    };
+    let mut frame = blank_with_chrome(&theme, &status, &rows, &b);
+    frame.show_status_bar = false;
+    let (canvas, stats) = render(&frame, 800, 400);
+
+    assert_eq!(stats.menu_h, 0, "专注模式不能画菜单栏");
+    assert_eq!(stats.toolbar_h, 0, "专注模式不能画工具栏");
+    assert_eq!(stats.chrome_h, stats.title_h, "chrome 只有标题行");
+    assert!(stats.title_h > 0, "标题行要保留（窗口控件还在）");
+    assert_eq!(stats.status_bar_height, 0, "专注模式状态栏高度为 0");
+    assert_eq!(stats.body_height, 400, "状态栏让出的高度归正文");
+    // 菜单栏 / 工具栏原本那两段现在是正文底（不是 chrome 底色）。
+    let body_bg = rgb(theme.ui.bg);
+    assert_eq!(
+        canvas.at(400, stats.title_h + 2),
+        body_bg,
+        "标题行下面直接是正文（没有菜单栏）"
+    );
+    // 底部那一条也是正文底（没有状态栏）。
+    assert_eq!(canvas.at(700, 398), body_bg, "底部不再有状态栏");
+}
+
+/// **切片 F2**：全屏的 chrome —— 菜单 / 工具栏收起，**状态栏保留**，标题行还在。
+///
+/// # 红法
+///
+/// 全屏也把状态栏藏掉（`status_bar_visible` 返回 `!focus && !fullscreen`）：
+/// `status_bar_height` 变 0，第二条断言红。
+#[test]
+fn fullscreen_chrome_drops_the_menu_and_toolbar_but_keeps_the_status_bar() {
+    let theme = Theme::ALL[0];
+    let status = to_wide("ok");
+    let rows = vec![row("hello")];
+    let state = crate::viewmode::State {
+        fullscreen: true,
+        focus: false,
+    };
+    let chrome_rows =
+        crate::viewmode::chrome_rows(crate::chrome_mode::ChromeMode::Modern, state);
+    let rects = crate::chrome::layout(800, 400, 1.0, chrome_rows, false, 34);
+    let b = crate::view::ChromeBand {
+        rects,
+        tabs: None,
+        single_title: Some(to_wide("a.md")),
+        dirty: false,
+        hover_button: None,
+        maximized: false,
+        menu: None,
+        popup: None,
+        toolbar: None,
+    };
+    let frame = blank_with_chrome(&theme, &status, &rows, &b);
+    let (_canvas, stats) = render(&frame, 800, 400);
+    assert_eq!(stats.menu_h, 0);
+    assert_eq!(stats.toolbar_h, 0);
+    assert_eq!(stats.chrome_h, stats.title_h);
+    assert_eq!(stats.status_bar_height, 34, "全屏仍显示状态栏");
+    assert_eq!(stats.body_height, 400 - 34);
+    // 普通窗口（三条带全开）作为对照：菜单 / 工具栏确实有高度。
+    let normal = crate::chrome::layout(
+        800,
+        400,
+        1.0,
+        crate::viewmode::chrome_rows(
+            crate::chrome_mode::ChromeMode::Modern,
+            crate::viewmode::State::NORMAL,
+        ),
+        false,
+        34,
+    );
+    assert!(normal.menu.height() > 0 && normal.toolbar.height() > 0);
+}
+
 /// 造一个 `modern` 的 `ChromeBand`（单文档：活动标题单元）。
 fn band(w: i32, h: i32, titles: usize) -> crate::view::ChromeBand {
     let rects = crate::chrome::layout(w, h, 1.0, ChromeRows::TITLE_ONLY, false, 34);

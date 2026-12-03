@@ -22,19 +22,22 @@ use projectdocs_core::CoreError;
 use windows::core::HSTRING;
 use windows::Win32::Foundation::{GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Dwm::DwmFlush;
-use windows::Win32::Graphics::Gdi::UpdateWindow;
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromWindow, UpdateWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::SystemInformation::{GetVersionExW, OSVERSIONINFOW};
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer,
-    LoadCursorW, PostQuitMessage, RegisterClassW, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, TranslateMessage, GWLP_WNDPROC, IDC_ARROW, MSG, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_SHOW, SW_SHOWNOACTIVATE,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_QUIT, WNDCLASSW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
-    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+    GetWindowLongPtrW, GetWindowPlacement, IsZoomed, KillTimer, LoadCursorW, PostQuitMessage,
+    RegisterClassW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
+    GWLP_WNDPROC, GWL_STYLE, IDC_ARROW, MSG, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE,
+    SW_RESTORE, WINDOWPLACEMENT, WINDOW_EX_STYLE, WINDOW_STYLE, WM_QUIT, WNDCLASSW, WS_MAXIMIZEBOX,
+    WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 
 /// Win32 调用失败。
@@ -532,6 +535,139 @@ pub fn show_with_frame_recalc(hwnd: HWND) -> bool {
         )
     }
     .is_ok()
+}
+
+/// **ROADMAP 切片 F2**：一个窗口「可还原的样子」。
+///
+/// # 为什么矩形是**普通**矩形而不是 `GetWindowRect`
+///
+/// 最大化时 `GetWindowRect` 返回屏幕矩形（工作区那一块）；拿它去还原等于把
+/// 窗口永久变成「最大化但状态标记是假的」。`GetWindowPlacement` 的
+/// `rcNormalPosition` 才是「还原之后应该在哪」，全屏进出必须用它。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowPlacement {
+    /// `GWL_STYLE` 的完整样式位。
+    pub style: u32,
+    /// 普通（还原）矩形：左。
+    pub left: i32,
+    /// 普通（还原）矩形：上。
+    pub top: i32,
+    /// 普通（还原）矩形：右。
+    pub right: i32,
+    /// 普通（还原）矩形：下。
+    pub bottom: i32,
+    /// 当前是否最大化（`showCmd == SW_SHOWMAXIMIZED`）。
+    pub maximized: bool,
+}
+
+/// 读窗口的可还原样子（样式位 + 普通矩形 + 最大化状态）。
+///
+/// 用作 `F11` 进入全屏之前的那一次快照。取不到时返回 `None` —— 调用方应当
+/// 拒绝进入全屏（宁可什么都不做，也不要进去之后回不来）。
+pub fn window_placement(hwnd: HWND) -> Option<WindowPlacement> {
+    // SAFETY: hwnd 由调用方保证有效；GWL_STYLE 只读取样式位。
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+    let mut placement = WINDOWPLACEMENT {
+        length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: placement 是栈上结构且 length 已按 Win32 要求初始化。
+    if unsafe { GetWindowPlacement(hwnd, &mut placement) }.is_err() {
+        return None;
+    }
+    let r = placement.rcNormalPosition;
+    Some(WindowPlacement {
+        style,
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
+        maximized: placement.showCmd == SW_SHOWMAXIMIZED.0 as u32,
+    })
+}
+
+/// 窗口所在显示器的**整块**矩形：`(left, top, right, bottom)`（物理像素）。
+///
+/// 与 `work_area_rect`（shell 里那个）的区别：那个给的是**工作区**（扣掉任务栏），
+/// 用于最大化与贴靠；全屏要盖住任务栏，所以这里取 `rcMonitor`。
+pub fn monitor_bounds(hwnd: HWND) -> Option<(i32, i32, i32, i32)> {
+    // SAFETY: hwnd 是本线程窗口；MONITORINFO 的 cbSize 已按 Win32 要求初始化。
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return None;
+        }
+        let r = info.rcMonitor;
+        Some((r.left, r.top, r.right, r.bottom))
+    }
+}
+
+/// **ROADMAP 切片 F2**：把窗口套成无边框全屏（样式位 + 显示器矩形 + 置顶）。
+///
+/// # 顺序
+///
+/// ```text
+/// ① 若已最大化：ShowWindow(SW_RESTORE) —— 先清掉 Windows 的「最大化」状态，
+///    否则后面的 SetWindowPos 会被系统按最大化语义再收一次
+/// ② SetWindowLongPtrW(GWL_STYLE, 新样式) —— 去掉 caption / 可缩放边框
+/// ③ SetWindowPos(HWND_TOPMOST, 显示器矩形, SWP_FRAMECHANGED | SWP_SHOWWINDOW)
+/// ```
+///
+/// 置顶是必须的：任务栏是 topmost 窗口，一个普通的 `WS_POPUP` 窗口就算盖住
+/// 整块屏幕，任务栏仍会压在它上面 —— 那不是全屏。
+pub fn apply_borderless_fullscreen(hwnd: HWND, style: u32, bounds: (i32, i32, i32, i32)) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::HWND_TOPMOST;
+    // SAFETY: hwnd 有效；SW_RESTORE 只改窗口显示状态。
+    unsafe {
+        if IsZoomed(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, style as isize);
+        SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            bounds.0,
+            bounds.1,
+            (bounds.2 - bounds.0).max(1),
+            (bounds.3 - bounds.1).max(1),
+            SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOACTIVATE,
+        )
+    }
+    .is_ok()
+}
+
+/// **ROADMAP 切片 F2**：按 [`WindowPlacement`] 还原窗口（样式位 + 矩形 + 最大化）。
+///
+/// 这是 [`apply_borderless_fullscreen`] 的逆操作，也是「退出全屏后窗口几何恢复」
+/// 那条验收的实现：先解除置顶与还原，写回样式位，再放到**普通矩形**上；
+/// 原来最大化的窗口最后再 `SW_MAXIMIZE` 一次。
+pub fn restore_window_placement(hwnd: HWND, placement: &WindowPlacement) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::HWND_NOTOPMOST;
+    // SAFETY: hwnd 有效；WINDOWPLACEMENT 的字段都是本函数自己算出来的具体值。
+    unsafe {
+        if IsZoomed(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, placement.style as isize);
+        let moved = SetWindowPos(
+            hwnd,
+            Some(HWND_NOTOPMOST),
+            placement.left,
+            placement.top,
+            (placement.right - placement.left).max(1),
+            (placement.bottom - placement.top).max(1),
+            SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOACTIVATE,
+        )
+        .is_ok();
+        if placement.maximized {
+            let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+        }
+        moved
+    }
 }
 
 /// 当前进程的创建时刻与当前时刻（Windows FILETIME，100 ns 单位）。

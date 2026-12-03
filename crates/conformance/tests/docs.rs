@@ -1017,3 +1017,131 @@ fn dual_view_and_sync_scroll_are_documented_with_geometry_ownership_and_sync() {
         "CHANGELOG 必须记录 E3 双视图"
     );
 }
+
+/// **ROADMAP 切片 F2（§4.6）**：缩放 / 全屏 / 专注模式必须同时有纯逻辑、接线、
+/// 像素断言与四份文档证据。
+///
+/// # 这条测试怎么红
+///
+/// 在 F2 之前运行时 `zoom.rs` / `viewmode.rs` 不存在，`read()` 直接 fail。
+/// 实现之后它核对：
+///
+/// | 事实 | 代码 / 文档 |
+/// |---|---|
+/// | 档位 / 取整 / 夹紧 / 提示是纯逻辑 | `zoom.rs` 的 `LEVELS` / `zoom_metrics` / `status_text` |
+/// | 模式 / 可见性 / Esc / 几何是纯逻辑 | `viewmode.rs` 的 `chrome_rows` / `escape_target` / `enter_fullscreen` |
+/// | 全屏要的四个平台调用 | `window_placement` / `monitor_bounds` / `apply_borderless_fullscreen` / `restore_window_placement` |
+/// | 应用层接线 | `zoom_step` / `apply_zoom_level` / `persist_zoom_metrics` / `set_fullscreen` / `set_focus_mode` / `apply_font_live` |
+/// | 字号立即生效 | 设置页测试 `font_metrics_are_live_ints_in_pixels` |
+/// | 像素验收 | 80%/200% 三条 + 两种模式两条 |
+/// | README / USER-MANUAL / ROADMAP / CHANGELOG | 四份文档 |
+#[test]
+fn zoom_fullscreen_and_focus_are_documented_with_geometry_and_persistence() {
+    let zoom = read("crates/shell/src/zoom.rs");
+    for needle in [
+        "pub const LEVELS",
+        "pub const MIN_PERCENT",
+        "pub const MAX_PERCENT",
+        "pub fn level_for_percent",
+        "pub fn zoom_metrics",
+        "pub fn limit_reason",
+        "pub fn status_text",
+        "pub fn set_level",
+        "pub fn current_metrics",
+    ] {
+        assert!(zoom.contains(needle), "zoom.rs 缺少 `{needle}`");
+    }
+    let viewmode = read("crates/shell/src/viewmode.rs");
+    for needle in [
+        "pub fn chrome_rows",
+        "pub fn status_bar_visible",
+        "pub fn tab_strip_visible",
+        "pub fn left_sidebars_visible",
+        "pub fn escape_target",
+        "pub fn enter_fullscreen",
+        "pub fn exit_fullscreen",
+        "pub fn borderless_style",
+        "pub fn menu_available",
+    ] {
+        assert!(viewmode.contains(needle), "viewmode.rs 缺少 `{needle}`");
+    }
+    let platform = read("crates/platform/src/win32.rs");
+    for needle in [
+        "pub fn window_placement",
+        "pub fn monitor_bounds",
+        "pub fn apply_borderless_fullscreen",
+        "pub fn restore_window_placement",
+    ] {
+        assert!(platform.contains(needle), "win32.rs 缺少 `{needle}`");
+    }
+    let app = read("crates/shell/src/app.rs");
+    for f in [
+        "fn zoom_step",
+        "fn zoom_reset",
+        "fn apply_zoom_level",
+        "fn persist_zoom_metrics",
+        "fn apply_font_live",
+        "fn set_fullscreen",
+        "fn set_focus_mode",
+        "fn refresh_view_mode",
+    ] {
+        assert!(app.contains(f), "app.rs 缺少 `{f}`");
+    }
+    for test in [
+        "zoom_step_persists_once_and_updates_the_font_metrics",
+        "a_failed_zoom_write_keeps_the_font_and_says_so",
+        "out_of_range_zoom_levels_stop_with_a_visible_reason",
+        "zoom_and_settings_share_the_same_font_source",
+        "focus_mode_hides_the_status_bar_without_touching_the_setting",
+        "fullscreen_without_a_window_fails_cleanly_and_says_so",
+    ] {
+        assert!(app.contains(test), "缺少缩放 / 全屏 / 专注应用层测试：{test}");
+    }
+    let settings = read("crates/shell/src/settings_page/tests.rs");
+    assert!(
+        settings.contains("font_metrics_are_live_ints_in_pixels"),
+        "设置页必须断言 font.size / font.line_height 立即生效"
+    );
+    let pixels = read("crates/shell/src/view/pixel_tests.rs");
+    for test in [
+        "zoomed_frames_scale_glyphs_row_height_and_the_gutter",
+        "zoomed_frames_keep_preview_and_minimap_geometry_consistent",
+    ] {
+        assert!(pixels.contains(test), "缺少缩放像素断言：{test}");
+    }
+    let chrome_pixels = read("crates/shell/src/view/chrome_pixel_tests.rs");
+    for test in [
+        "focus_mode_chrome_is_only_the_title_row_and_no_status_bar",
+        "fullscreen_chrome_drops_the_menu_and_toolbar_but_keeps_the_status_bar",
+    ] {
+        assert!(chrome_pixels.contains(test), "缺少模式像素断言：{test}");
+    }
+    let readme = read("README.md");
+    let row = readme
+        .lines()
+        .find(|line| line.starts_with('|') && line.contains("缩放 / 全屏 / 专注模式"))
+        .expect("README 能力表必须有一行缩放 / 全屏 / 专注模式（F2）");
+    for needle in ["F2", "Ctrl+滚轮", "F11", "Ctrl+Shift+F11", "80%", "立即生效"] {
+        assert!(row.contains(needle), "README 缩放行缺少 `{needle}`：{row}");
+    }
+    let manual = read("docs/USER-MANUAL.md");
+    for needle in [
+        "缩放、全屏与专注模式",
+        "先专注、后全屏",
+        "Ctrl+0",
+        "已是上限",
+        "font.size` | 整数 8–32 | `15` | 立即",
+    ] {
+        assert!(manual.contains(needle), "USER-MANUAL 缺少 `{needle}`");
+    }
+    let roadmap = read("ROADMAP.md");
+    assert!(
+        roadmap.contains("F2 视图舒适度**：✅"),
+        "ROADMAP §4.6 必须记录 F2 的状态"
+    );
+    let changelog = read("CHANGELOG.md");
+    assert!(
+        changelog.contains("缩放 / 全屏 / 专注模式") && changelog.contains("切片 F2"),
+        "CHANGELOG 必须记录 F2 缩放 / 全屏 / 专注模式"
+    );
+}

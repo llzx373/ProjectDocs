@@ -30,6 +30,11 @@ pub use win32::{
     size_from_lparam, MessageLoop, Timer,
     Win32Error, WindowClass, WindowStyle, WndProc, open_file_dialog, open_folder_dialog,
     accept_dropped_files, dropped_files,
+    // **ROADMAP 切片 F2**：全屏进出要的四个窗口查询 / 施加函数（普通矩形、显示器
+    // 整块、无边框置顶、逐项还原）。与 `work_area_rect`（shell 里的工作区）分开：
+    // 那个给最大化 / 贴靠用，这四个给「覆盖任务栏」的全屏用。
+    apply_borderless_fullscreen, monitor_bounds, restore_window_placement, window_placement,
+    WindowPlacement,
 };
 
 /// 非 Windows 平台上的统一存根。

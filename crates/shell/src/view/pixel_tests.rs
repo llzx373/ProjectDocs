@@ -2099,7 +2099,8 @@ fn hit_testing_metrics_match_what_is_actually_painted() {
         unsafe {
             let _ = GdiFlush();
         }
-        let (char_w, row_h, gutter_w) = super::body_metrics(scale, 0, rows.len(), true);
+        let (char_w, row_h, gutter_w) =
+            super::body_metrics_for(frame.font, scale, 0, rows.len(), true);
         assert_eq!(
             char_w, stats.char_width_px,
             "命中侧字宽 {char_w} 与绘制侧 {} 分叉（scale={scale}）",
@@ -2148,7 +2149,8 @@ fn the_hit_testing_gutter_matches_the_painted_one() {
             unsafe {
                 let _ = GdiFlush();
             }
-            let (_, _, gutter_hit) = super::body_metrics(scale, top_line, rows.len(), true);
+            let (_, _, gutter_hit) =
+                super::body_metrics_for(frame.font, scale, top_line, rows.len(), true);
             assert_eq!(
                 gutter_hit, stats.gutter_width,
                 "行号槽分叉：命中 {gutter_hit} vs 绘制 {}（scale={scale} top={top_line}）",
@@ -2207,9 +2209,10 @@ fn hiding_line_numbers_removes_the_gutter_band_and_widens_the_grid() {
 /// 命中侧与绘制侧在「行号关掉」时仍然同一条分支。
 #[test]
 fn hidden_line_numbers_zero_the_hit_testing_gutter_too() {
-    let (char_w, row_h, gutter) = super::body_metrics(1.0, 0, 10, true);
+    let font = super::font_metrics();
+    let (char_w, row_h, gutter) = super::body_metrics_for(font, 1.0, 0, 10, true);
     assert!(char_w > 0 && row_h > 0 && gutter > 0);
-    let (_, _, hidden) = super::body_metrics(1.0, 0, 10, false);
+    let (_, _, hidden) = super::body_metrics_for(font, 1.0, 0, 10, false);
     assert_eq!(hidden, 0, "命中侧的槽宽也必须是 0，否则点击会偏一整段槽");
 }
 
@@ -2283,6 +2286,145 @@ fn the_painted_scrollbar_width_follows_the_frame_field() {
 }
 
 // ── P2：正文字号 / 行高 ──────────────────────────────────────────────────
+
+/// **切片 F2**：80% 与 200% 的**像素**证据 —— 行高、字形墨迹高度、行号槽宽
+/// 都跟着缩放走；一屏的列数与行数反向变化。
+///
+/// # 红法
+///
+/// - 只改 `Resources::new` 的字体、`Geometry::measure` 仍按常量算行高/字宽：
+///   `row_height_px` 不变、`columns_per_row` 不变（第一条断言红）；
+/// - 行号槽字体不跟字号：200% 下 `gutter_width` 不涨（第三条红）；
+/// - `gutter_font_size` 返回常量：行号槽里的行号墨迹还是 13 px 高（第四条红）。
+#[test]
+fn zoomed_frames_scale_glyphs_row_height_and_the_gutter() {
+    let theme = Theme::ALL[0];
+    let rows: Vec<_> = (0..12).map(|_| row("abcdefghij")).collect();
+    let mut small = blank(&theme, &[], &rows);
+    small.font = super::FontMetrics {
+        size_px: 12,
+        line_height_px: 16,
+        ..super::FontMetrics::DEFAULT
+    };
+    let mut big = blank(&theme, &[], &rows);
+    big.font = super::FontMetrics {
+        size_px: 30,
+        line_height_px: 40,
+        ..super::FontMetrics::DEFAULT
+    };
+    let (small_canvas, small_stats) = render(&small, 800, 400);
+    let (big_canvas, big_stats) = render(&big, 800, 400);
+
+    assert!(
+        big_stats.row_height_px > small_stats.row_height_px,
+        "200% 的行高必须更高（{} vs {}）",
+        big_stats.row_height_px,
+        small_stats.row_height_px
+    );
+    assert!(
+        big_stats.char_width_px > small_stats.char_width_px,
+        "200% 的字宽必须更宽（{} vs {}）",
+        big_stats.char_width_px,
+        small_stats.char_width_px
+    );
+    assert!(
+        big_stats.gutter_width > small_stats.gutter_width,
+        "行号槽必须跟着字号变宽（{} vs {}）",
+        big_stats.gutter_width,
+        small_stats.gutter_width
+    );
+    assert!(
+        big_stats.columns_per_row < small_stats.columns_per_row,
+        "大字号一屏列数必须更少（{} vs {}）",
+        big_stats.columns_per_row,
+        small_stats.columns_per_row
+    );
+    assert!(
+        big_stats.text_rows < small_stats.text_rows,
+        "大字号一屏行数必须更少（{} vs {}）",
+        big_stats.text_rows,
+        small_stats.text_rows
+    );
+
+    // 字形墨迹：正文区第一行的竖直墨迹跨度（大字号必须更高）。
+    let ink_height = |canvas: &Canvas, stats: &super::FrameStats| -> i32 {
+        let x0 = stats.gutter_width + 1;
+        let x1 = (stats.gutter_width + 80).min(799);
+        let y0 = stats.text_top;
+        let y1 = (stats.text_top + stats.row_height_px).min(399);
+        let bg = rgb(theme.ui.bg);
+        (y0..y1)
+            .filter(|y| (x0..x1).any(|x| canvas.at(x, *y) != bg))
+            .count() as i32
+    };
+    let small_ink = ink_height(&small_canvas, &small_stats);
+    let big_ink = ink_height(&big_canvas, &big_stats);
+    assert!(small_ink > 0, "80% 也必须画出字（不是空白帧）");
+    assert!(
+        big_ink > small_ink,
+        "200% 的字形墨迹必须更高（{big_ink} vs {small_ink}）"
+    );
+}
+
+/// **切片 F2**：缩放时右栏几何（预览 / minimap）与列数仍然同源 ——
+/// 200% 下 `text_right` 依旧等于 minimap 左缘，列数按新字宽重算。
+#[test]
+fn zoomed_frames_keep_preview_and_minimap_geometry_consistent() {
+    let theme = Theme::ALL[0];
+    let status = to_wide("ok");
+    let rows = vec![row("hello")];
+    let layout = crate::preview::layout(1200, 400, 34, 0, 24, 1.0);
+    let panel_rect = layout.panel.expect("1200 宽必须分屏");
+    let panel = super::PreviewPanel {
+        panel: Some(panel_rect),
+        title: to_wide("预览：README.md"),
+        header_height: layout.header_height,
+        rows: Vec::new(),
+        first_row: 0,
+        scroll: 0,
+        total_rows: None,
+        empty_reason: Some("（空）"),
+        links: Vec::new(),
+        selected_link: None,
+    };
+    let buckets: std::sync::Arc<[crate::minimap::Bucket]> =
+        std::sync::Arc::from(vec![crate::minimap::Bucket::default(); 20]);
+    let minimap = super::MinimapPanel {
+        width: 90,
+        buckets,
+        total_lines: 1000,
+        top_line: 500,
+        visible_rows: 20,
+        proportional: false,
+        folds: std::sync::Arc::from(Vec::<(u64, u64)>::new()),
+    };
+    let mut frame = blank(&theme, &status, &rows);
+    frame.preview = Some(&panel);
+    frame.minimap = Some(&minimap);
+    frame.scroll_total = 1000;
+    frame.font = super::FontMetrics {
+        size_px: 30,
+        line_height_px: 40,
+        ..super::FontMetrics::DEFAULT
+    };
+    let (canvas, stats) = render(&frame, 1200, 400);
+    let mm = stats.minimap_rect.expect("minimap 必须画出来");
+    assert_eq!(stats.text_right, mm.left, "正文排版不得进入 minimap");
+    assert!(
+        mm.right <= panel_rect.left,
+        "右栏不能盖住预览（缩放不改变这条）"
+    );
+    // 列数按**新字宽**算：text_x = gutter + TEXT_LEFT_PAD。
+    let text_x = stats.gutter_width + super::scaled_text_left_pad(1.0);
+    let expected = ((stats.text_right - text_x).max(0) / stats.char_width_px.max(1)) as u32;
+    assert_eq!(stats.columns_per_row, expected, "列数必须与绘制同源");
+    assert_eq!(
+        canvas.at(panel_rect.left + 100, panel_rect.top + 200),
+        rgb(theme.ui.tree_bg),
+        "预览面板底必须完整"
+    );
+}
+
 
 /// 字号变大 → 字更宽、一屏列数变少、同样高度画得下的行数变少。
 ///

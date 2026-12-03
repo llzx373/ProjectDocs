@@ -208,6 +208,16 @@ pub enum Command {
     TogglePinTab,
     /// **切片 F1**：重新打开刚关闭的标签（`Ctrl+Shift+T`，栈有上界、不跨会话）。
     ReopenClosedTab,
+    /// **切片 F2（ROADMAP §4.6）**：无边框全屏 / 还原（`F11`）。
+    ToggleFullscreen,
+    /// **切片 F2**：专注模式（`Ctrl+Shift+F11`）—— 只留正文。
+    ToggleFocus,
+    /// **切片 F2**：放大一档（`Ctrl+=` / `Ctrl+滚轮向上`）。
+    ZoomIn,
+    /// **切片 F2**：缩小一档（`Ctrl+-` / `Ctrl+滚轮向下`）。
+    ZoomOut,
+    /// **切片 F2**：回到 100%（`Ctrl+0`）。
+    ZoomReset,
 }
 
 /// 一个键位组合（虚拟键码 + 三个修饰键）。
@@ -328,6 +338,10 @@ fn vk_name(vk: u16) -> &'static str {
         0x72 => "F3",
         0x73 => "F4",
         0x75 => "F6",
+        // **切片 F2**：全屏 / 专注 / 缩放的键位显示。
+        0x7A => "F11",
+        0xBB => "=",
+        0xBD => "-",
         // **切片 D2**：`Ctrl+/` 的虚拟键码（`VK_OEM_2`）。不写这一条的话显示文字
         // 会变成 `Ctrl+?`，而交叉断言要求它与真实键位逐字相同。
         0xBF => "/",
@@ -392,7 +406,7 @@ pub fn meta(command: Command) -> &'static CommandMeta {
 /// `Home`=0x24，`End`=0x23，`↑`=0x26，`↓`=0x28，`F3`=0x72，`F4`=0x73，
 /// `F6`=0x75。`Alt+F4` 的真实路径是 `WM_SYSKEYDOWN` → `DefWindowProcW`，
 /// 这里保留它只是为了菜单显示（`key` 是 `None`，见 [`Command::Quit`] 的条目）。
-static TABLE: [CommandMeta; 82] = [
+static TABLE: [CommandMeta; 87] = [
     CommandMeta {
         command: Command::SaveEncodingUtf8,
         label: "保存格式：编码 UTF-8",
@@ -991,6 +1005,46 @@ static TABLE: [CommandMeta; 82] = [
         key: Some(KeyChord::ctrl_shift(0x54)),
         in_search_only: false,
     },
+    // ── 切片 F2（ROADMAP §4.6）：缩放 / 全屏 / 专注 ────────────────────
+    //
+    // 五个命令都**没有可用性门槛**：全屏与专注在空窗口上也有意义（窗口级别），
+    // 缩放只改字号（对没有文档的窗口同样无害）。`key_ops` 的交叉断言要求
+    // `key` 与 `accel` 与真实键位逐字一致 —— `Ctrl+=` 的 `vk` 是 `0xBB`。
+    CommandMeta {
+        command: Command::ToggleFullscreen,
+        label: "全屏",
+        accel: "F11",
+        key: Some(KeyChord::plain(0x7A)),
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::ToggleFocus,
+        label: "专注模式",
+        accel: "Ctrl+Shift+F11",
+        key: Some(KeyChord::ctrl_shift(0x7A)),
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::ZoomIn,
+        label: "放大字号",
+        accel: "Ctrl+=",
+        key: Some(KeyChord::ctrl(0xBB)),
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::ZoomOut,
+        label: "缩小字号",
+        accel: "Ctrl+-",
+        key: Some(KeyChord::ctrl(0xBD)),
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::ZoomReset,
+        label: "重置为 100%",
+        accel: "Ctrl+0",
+        key: Some(KeyChord::ctrl(0x30)),
+        in_search_only: false,
+    },
 ];
 
 /// 一张命令现在能不能用的**纯数据**快照。
@@ -1080,6 +1134,10 @@ pub struct CommandContext {
     ///
     /// 不写盘的栈也进上下文：菜单的可用态必须与「按下去会发生什么」同源。
     pub reopen_available: usize,
+    /// **切片 F2**：当前是不是全屏（`全屏` 菜单项的勾选态）。
+    pub fullscreen: bool,
+    /// **切片 F2**：当前是不是专注模式（`专注模式` 菜单项的勾选态）。
+    pub focus_mode: bool,
 }
 
 /// 这条命令现在可用吗。
@@ -1175,6 +1233,13 @@ pub fn enabled(command: Command, ctx: &CommandContext) -> bool {
         // 置顶要有一个标签；重开要有栈。
         Command::TogglePinTab => ctx.has_doc,
         Command::ReopenClosedTab => ctx.reopen_available > 0,
+        // **切片 F2**：全屏 / 专注 / 缩放没有前置条件 —— 空窗口上全屏与缩放
+        // 同样有意义（窗口级别 / 字号级别），禁用它们只会让菜单多三个「为什么灰」。
+        Command::ToggleFullscreen
+        | Command::ToggleFocus
+        | Command::ZoomIn
+        | Command::ZoomOut
+        | Command::ZoomReset => true,
     }
 }
 
@@ -1293,6 +1358,9 @@ pub fn checked(command: Command, ctx: &CommandContext) -> bool {
         Command::AllowEdit => ctx.edit_allowed,
         // **切片 F1**：置顶是一个开关（勾选态 = 已置顶）。
         Command::TogglePinTab => ctx.tab_pinned,
+        // **切片 F2**：全屏 / 专注是窗口级开关。
+        Command::ToggleFullscreen => ctx.fullscreen,
+        Command::ToggleFocus => ctx.focus_mode,
         _ => false,
     }
 }
@@ -1487,6 +1555,12 @@ impl Command {
             Command::CloseTabsToRight => vec![ScrollOp::CloseScoped(crate::tabmanage::Scope::Right)],
             Command::TogglePinTab => vec![ScrollOp::TogglePinTab],
             Command::ReopenClosedTab => vec![ScrollOp::ReopenClosed],
+            // ── 切片 F2：缩放 / 全屏 / 专注 ─────────────────────────────
+            Command::ToggleFullscreen => vec![ScrollOp::ToggleFullscreen],
+            Command::ToggleFocus => vec![ScrollOp::ToggleFocus],
+            Command::ZoomIn => vec![ScrollOp::ZoomStep(1)],
+            Command::ZoomOut => vec![ScrollOp::ZoomStep(-1)],
+            Command::ZoomReset => vec![ScrollOp::ZoomReset],
         }
     }
 }
@@ -1598,7 +1672,8 @@ mod tests {
     #[test]
     fn every_command_has_exactly_one_row_and_at_least_one_op() {
         // 加一个命令而忘了给表 / `ops()` 时，这里会红。
-        assert_eq!(TABLE.len(), 82);
+        // **切片 F2**：82 → 87（全屏 / 专注 / 放大 / 缩小 / 重置）。
+        assert_eq!(TABLE.len(), 87);
         let mut seen = Vec::new();
         for m in table() {
             assert!(
@@ -1757,6 +1832,9 @@ mod tests {
             // **切片 F1**：标签管理五条。
             Command::CloseOtherTabs, Command::CloseTabsToLeft, Command::CloseTabsToRight,
             Command::TogglePinTab, Command::ReopenClosedTab,
+            // **切片 F2**：缩放 / 全屏 / 专注五条。
+            Command::ToggleFullscreen, Command::ToggleFocus, Command::ZoomIn,
+            Command::ZoomOut, Command::ZoomReset,
         ];
         assert_eq!(all.len(), TABLE.len());
         for c in all {

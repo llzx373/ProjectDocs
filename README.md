@@ -160,7 +160,7 @@
   **当前值 + 来源**（环境变量 / 设置文件 / 默认值 / 当前会话 / 内置常量 / 未接线），顶部搜索
   按「键名 / 值 / 说明 / 分类名」过滤、分类列带匹配数；**设置页有 46 项可以直接改**（另有 `keymap.custom` 在设置文件里写、页面只读显示摘要，需重启）：
   `theme` / `wrap` / `match_brackets` / `mouse_wheel_lines` / `caret_blink_ms` / `show_line_numbers` /
-  `scrollbar.width` / `minimap` / `minimap.width`（立即生效）、`show_status_bar` / `font.size` / `font.line_height` / `font.family`（重启生效）、
+  `scrollbar.width` / `minimap` / `minimap.width` / `font.size` / `font.line_height`（立即生效）、`show_status_bar` / `font.family`（重启生效）、
   `indent.style` / `indent.width` / `reader.default_read_only` / `save_encoding_target` / `save_eol_target`（下次打开生效）、`convert_limit_mb`（下次保存生效）、`backup_on_exit` / `backup_keep_days` / `trim_trailing_whitespace_on_save` / `ensure_final_newline` / `auto_save` / `auto_save_ms` / `recent.max` / `tree.refresh_on_activate` / `search.default_case_sensitive` / `search.default_whole_word` / `search.default_regex` / `tabs.close_button` / `sidebar.width` / `preview.width` / `preview.sync_scroll` / `search.max_hits` / `tabs.show_single` / `tabs.max_visible` / `tree.respect_gitignore` / `outline.max_bytes` / `sidebar.show_hidden` / `window.remember_geometry`（立即生效）、`restore_session`（重启生效）——
   `←→` 改值、`Backspace` 恢复默认，**即时原子写回** `settings.txt`（失败不生效、状态栏
   说明原因）；其余项如实标「未接线」或「环境变量优先」。
@@ -211,6 +211,15 @@
   那一条并给出原因。标签右键菜单（含三项批量关闭）只在 `--chrome=modern` 下可用，
   classic 走命令面板（`Ctrl+Shift+P`）；置顶的**宽度压缩**只在 classic 正文区那条
   标签栏上生效（标题行里的槽位仍等宽，但**标记**照样画）；
+- **缩放 / 全屏 / 专注模式的边界（ROADMAP 切片 F2）**：缩放档位只有 **80%–200%、
+  步进 10%**（13 档），写回的是生效的 `font.size` / `font.line_height`（一次原子
+  写两个键），因此**重启后视觉字号保持、百分比回到 100%**；字号撞到 32 px / 行高
+  撞到 48 px 时档位仍可走但度量被夹紧，状态栏明说原因。**专注模式**隐藏菜单栏 /
+  工具栏 / 状态栏 / 左侧栏 / 标签栏，但**保留标题行与预览面板**；状态栏藏起来时
+  缩放的百分比提示**看不见**（字号仍变）。**全屏 / 专注都不进会话**；全屏覆盖
+  **当前显示器的整块矩形**（含任务栏区域）并置顶，退出时还原原矩形 / 最大化 /
+  样式位。`Esc` 退模式排在所有面板之后（搜索条 / 输入条 / Find All / 大纲 / 预览 /
+  文件树 / 菜单先关），顺序是**先专注、后全屏**。缩放写盘失败时字号**不变**；
 - **落盘模式**真正落盘（FR-1.7）：只做检测（> 2 GiB 显示 `[落盘模式]`）；
 - **预览 ↔ 正文双向同步**：只做单向，反向映射要读全文；
 - **像素验收的边界**：`view/pixel_tests.rs` 是**合成帧 + 内存 DIB** 的自动断言
@@ -461,7 +470,8 @@
 | **搜索历史**（ROADMAP 切片 A4） | ✅ **已实现** | 查找 / 替换各 20 条；`Alt+↓` 展开 6 行滚动窗口（`↑↓` 选择、`Enter` 采纳、`Esc` 收起），Enter/F3 接受搜索时记录。文件 `%LOCALAPPDATA%\ProjectDocs\search-history.txt`（≤ 64 KiB，临时文件 + 原子替换）；缺失 / 版本不认识按空历史，坏行跳过 |
 | **多文档 + 标签栏**（批次 1 + ROADMAP 切片 F1） | ✅ **已实现（批次 1.1 / 1.2 / 阶段六批次 2 / 5 / 切片 F1）** | `editor a.txt b.txt` 各占一个标签；`Ctrl+Tab` / `Ctrl+Shift+Tab` 切换、`Ctrl+W` 关闭、单击切标签、`Ctrl+1…9` 直达（`9` = 最后一个）。**关闭格**只在活动 / hover 的标签出现，中键可关；标签右键菜单有「关闭标签 / 关闭其他 / 关闭左侧 / 关闭右侧 / 置顶标签 / 重新打开关闭的标签 / 复制文件名 / 复制完整路径」，溢出时 `▾` 打开标签列表。**拖动标签超过 4 px** 进入排序，落点画 2 px 竖线，松手后活动文件跟着走；`Esc` / 拖出标题行 / 失焦取消。单文档不画槽位，标题行只显示一个活动标题单元（关闭格 x 与「两个标签时第一个标签」相同，开第二个文件不跳）。**切标签不丢光标/选区/滚动位置**；每文件独立索引/撤销/侧车 |
 | **标签管理：tooltip / 置顶 / 批量关闭 / 重开**（ROADMAP 切片 F1 / §4.6） | ✅ **已实现** | **tooltip**：悬停标签 600 ms 后显示完整路径（无标题显示「未命名 N」）与 `已置顶 · 只读 · 未保存` 标记；离开 / 点击 / 拖动 / 打开菜单立刻消失；画在标签下方、不参与命中、不遮挡菜单（`tabmanage::Tooltip` + 像素断言）。**置顶**：`Documents::set_pinned` 把缓冲搬到「置顶区之后」，标签栏最左、槽位压到 `min(每格, 88 逻辑像素)`、左侧一条 3 px 自绘竖条；`Ctrl+W` 对置顶标签**与普通标签完全一样**（照样走保存确认）；置顶随会话保存（可选 `pin 1` 行，旧会话 = 未置顶）。**关闭其他 / 左侧 / 右侧**：标签右键菜单三项，只作用于**活动视图**的标签表；有脏标签时逐个走既有「保存/放弃/取消」确认，**问完才关**、任何一步取消都一个不关；没有可关的标签时灰着并在行右端画出原因。**重新打开**：`Ctrl+Shift+T` 按栈恢复最近关闭的一个（路径 + 光标 + 滚动），恢复为**未置顶**；栈上界 20 条、**不写盘**（关掉窗口即消失）。**边界**：标签右键菜单只在 `--chrome=modern`；classic 下三条批量关闭 / 置顶 / 重开走命令面板（`Ctrl+Shift+P`）；置顶的宽度压缩只在 classic 正文区那条标签栏上生效（标题行里的槽位仍等宽） |
-| **自绘菜单栏**（FR-8.4） | ✅ **已实现（阶段六批次 3）** | **缺省 `--chrome=modern`**（`--chrome=classic` 回退旧外观）下六张顶级菜单（文件 / 编辑 / 选择 / 搜索 / 查看 / 转到）。鼠标点击、`Alt` / `F10`、`Alt+<助记>` 都能打开；`Esc` 两级退出（弹出层 → 菜单栏 → 正文）。**打开时冻结可用态**（FR-8.4.6），弹出层最后画在正文之上；`WM_KEYDOWN` / `WM_CHAR` 在菜单开着时全部吞掉。菜单项与快捷键走**同一条** `ScrollOp` 路径，28 个登记键位由交叉断言守着。classic 模式的**绘制**与阶段六之前逐字节相同（菜单层不画；`Alt` 键位修复对它也生效） |
+| **缩放 / 全屏 / 专注模式**（ROADMAP 切片 F2 / §4.6） | ✅ **已实现** | **缩放**：`Ctrl+滚轮`（一格一档）/ `Ctrl+=` / `Ctrl+-` / `Ctrl+0`，档位 **80%–200%、步进 10%**。纯逻辑在 `crates/shell/src/zoom.rs`（档位表、`zoom_metrics` 取整与夹紧、`limit_reason`、`status_text`）。改了字号 / 行高 / **行号槽字体**之后走 `refollow` 重排一屏 —— 光标 / 选区 / 命中 / 软换行 / 折叠 / 滚动条 / minimap 全部读同一份 `view::FontMetrics`。状态栏短暂显示 `缩放 N%（字号 X px · 行高 Y px）`；两端与字号 32 px 上限都有可见原因。**持久化**：一次 `Store::set_many` 把 `font.size` + `font.line_height` 原子写回（不留「新字号 + 旧行高」的半截文件）；失败时字号不变、状态栏说明。**设置页**的 `font.size` / `font.line_height` 从「需重启」改为**立即生效**（`Apply::Live`），命令面板 / 菜单「查看」/ 快捷键同源。**全屏**：`F11` 无边框覆盖当前显示器整块矩形（含任务栏区域，`WS_POPUP` + 置顶），记下普通矩形 / 最大化 / 样式位，退出逐项还原；全屏收起菜单与工具栏、保留标题行与状态栏，标题行不是拖动区、四周无缩放边；全屏下点最大化按钮 = 退出全屏。**专注模式**：`Ctrl+Shift+F11` 隐藏菜单 / 工具栏 / 状态栏 / 左侧栏 / 标签栏，只留正文（标题行与预览保留），不改任何设置；专注下打开左侧栏会先退出专注。**`Esc`** 排在所有面板之后退出，顺序**先专注、后全屏**。纯逻辑在 `crates/shell/src/viewmode.rs`（`chrome_rows` / `status_bar_visible` / `escape_target` / `enter_fullscreen` / `exit_fullscreen` / `borderless_style`）。**像素验收**：80% 与 200% 的字形墨迹 / 行高 / 行号槽宽、focus 的 chrome 只剩标题行且无状态栏、fullscreen 保留状态栏。**预览字号不跟随缩放**（它有自己的排版常量），跟随的是预览行距与面板几何；侧栏行距同一口径。**边界**：专注模式藏起状态栏时缩放百分比提示不可见；全屏 / 专注不进会话；缩放百分比重启后回到 100%（字号保持） |
+| **自绘菜单栏**（FR-8.4） | ✅ **已实现（阶段六批次 3）** | **缺省 `--chrome=modern`**（`--chrome=classic` 回退旧外观）下六张顶级菜单（文件 / 编辑 / 选择 / 搜索 / 查看 / 转到）。鼠标点击、`Alt` / `F10`、`Alt+<助记>` 都能打开；`Esc` 两级退出（弹出层 → 菜单栏 → 正文）。**打开时冻结可用态**（FR-8.4.6），弹出层最后画在正文之上；`WM_KEYDOWN` / `WM_CHAR` 在菜单开着时全部吞掉。菜单项与快捷键走**同一条** `ScrollOp` 路径，33 个登记键位由交叉断言守着。classic 模式的**绘制**与阶段六之前逐字节相同（菜单层不画；`Alt` 键位修复对它也生效） |
 | **自绘工具栏**（FR-8.6） | ✅ **已实现（阶段六批次 4）** | **缺省 `--chrome=modern`**（`--chrome=classic` 回退旧外观）下八个按钮：`保存 │ 撤销 重做 │ 文件树 换行 预览 │ 查找 项目搜索`。16×16 几何自绘图标 + **始终显示**的中文标签（宽度是常量表，hover 不位移）；普通 / hover / 按下 / 禁用 / 已开五态；开关项与菜单读**同一份** `CommandContext`。右端路径条用 `DT_PATH_ELLIPSIS` 保留文件名。窄窗口先挤掉路径条，再从右端整按钮让出，永不出现「只剩图标」的按钮。点击与菜单项走**同一个** `dispatch_command` |
 | **选区管道**（`--select` / `--pipe`） | ✅ **已实现（批次 2.4，FR-7.2 / FR-7.3）** | `--select a:b` 输出选区；`--pipe-range a:b --pipe "<命令>"` 把选区喂给命令、输出到 stdout（**默认不写文件**）；`--in-place` 才写回（走 2.3 的同一条保存路径）。命令走 `Command::new(程序).args(参数)`，**不经过 shell**；`--pipe-cmd` 可重复、参数原样传递。`--json` 一行给 in/out 字节数、定位读量、`strategy` / `bytes_written` |
 | **行区间读写**（`--lines` / `--replace`） | ✅ **已实现（批次 2.3）** | `--lines a:b <文件>` 写到 stdout；`--replace a:b <文件> --with-file|--with-text` 改完保存。定位走 `crates/core/src/lines.rs` 的 `.pdlines` 细粒度行锚点（**步长 48 KiB**、1 GiB 21,847 条），**只读一个步长**；改写走 `Document::end_edit_without_undo`（**不压撤销单元、不读全文**）+ 分层保存。**1 GiB 第 100 万行实测：定位读 98,424 B ≤ 128 KiB、等长写 120 B == 改动字节、文档读 0 B**；变长改写如实报 `rewrite`（1 GiB 全量）。侧车三项信任（len + mtime + 首 1 MiB 哈希），改完即失效 |
@@ -700,6 +710,9 @@ R3 的实测（保留作对照）：8 MiB 首屏布局 128 µs、1 GiB 150 µs �
 | **`Ctrl+Shift+O`** | **结构化侧栏开 / 关** | Markdown 显示标题树，代码文件显示符号树；点击跳转（4.1 / 切片 C2） |
 | **`Ctrl+Shift+V`** | **Markdown 自绘预览开 / 关** | 与正文滚动**单向**同步（4.3 / 4.4） |
 | **`Ctrl+Alt+M`** | **minimap 开 / 关**（ROADMAP 切片 H） | 与查看菜单 / 命令面板 / 设置页 `minimap` 同源；立即生效并原子写回 |
+| **`Ctrl+滚轮` / `Ctrl+=` / `Ctrl+-` / `Ctrl+0`** | **缩放（80%–200%，一格一档）/ 回到 100%**（切片 F2） | 与查看菜单 / 命令面板同源；写回 `font.size` + `font.line_height`（原子、一次两个键） |
+| **`F11`** | **全屏 / 还原**（切片 F2） | 无边框覆盖当前显示器整块矩形；退出还原原矩形 / 最大化 / 样式位 |
+| **`Ctrl+Shift+F11`** | **专注模式 / 退出**（切片 F2） | 隐藏菜单 / 工具栏 / 状态栏 / 左侧栏 / 标签栏，只留正文；不改设置。`Esc` 可退（先专注、后全屏） |
 | **`Shift+Alt+1` / `Shift+Alt+9` / `Shift+Alt+0`** | **折到一级 / 折全部 / 全展** | 面板开着时生效；与 C1 的代码折叠共用同一映射 |
 | **`Ctrl+Shift+[` / `Ctrl+Shift+]`** | **折 / 展光标所在当前层** | 代码是 `{}` / `begin-end` / 缩进的最内层块（切片 C1） |
 | **`F6`** | **阅读面板焦点 / 循环主题** | 在正文、树/大纲与预览间循环（C09/C11）；无阅读面板时循环 5 套主题（0.4） |

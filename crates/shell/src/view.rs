@@ -219,6 +219,11 @@ pub struct FrameStats {
     pub gutter_width: i32,
     /// 单列的像素宽度（等宽字体的 `tmAveCharWidth`）。
     pub char_width_px: i32,
+    /// **切片 F2**：正文一行的像素高度（绘制侧 `Geometry::row_h`）。
+    ///
+    /// 缩放验收直接读它：80% 与 200% 的「行高 / 行号槽 / 字形墨迹」三条像素
+    /// 断言都要先知道绘制真的按多高排了行。
+    pub row_height_px: i32,
     /// 每行能显示多少列。
     pub columns_per_row: u32,
     /// 是否真的画到了窗口上。
@@ -2762,7 +2767,8 @@ impl Resources {
     fn new(scale: f32, ui: &crate::theme::UiColours, font: FontMetrics) -> Result<Self, DrawFault> {
         // **P2**：正文字号来自设置（`font.size`）；负值 = 字面高度。
         let body_h = -scale_px(font.size_px.max(1), scale);
-        let gutter_h = scale_px(GUTTER_FONT_HEIGHT, scale);
+        // **切片 F2**：行号槽字体跟正文字号走（默认仍是 -13，与缩放前逐字相同）。
+        let gutter_h = -scale_px(gutter_font_size(font.size_px), scale);
         let status_h = scale_px(STATUS_FONT_HEIGHT, scale);
         Ok(Self {
             bg: Brush::solid(ui.bg).ok_or(DrawFault::NoResource("CreateSolidBrush(bg)"))?,
@@ -3000,13 +3006,25 @@ pub(crate) fn scale_px(v96: i32, scale: f32) -> i32 {
 /// 本函数存在的意义就是**把第三个副本消掉**：过去 `app::metrics()` 用的是
 /// `(5 × char_w + row_h / 2).max(56)` —— 与绘制那条公式毫无关系，200% DPI 下
 /// 差了 30 px。
-pub fn body_metrics(
+/// 命中侧的正文字宽 / 行高 / 行号槽宽：**与绘制侧用同一份字体度量**。
+///
+/// 生产路径由 `app::metrics_for` 传 `view::font_metrics()`（与 `Frame::font` 同源）。
+///
+/// # 为什么显式接收字体（切片 F2 的并发测试逼出来的）
+///
+/// `Geometry::measure` 量的是**这一帧选进 HDC 的字体**（`Frame::font`），而本函数
+/// 原先读进程级 `font_metrics()`。生产路径两者恒等，但单测里可以给 `Frame` 传一个
+/// 非默认字号 —— 那时命中侧仍读全局，于是「字宽 9 vs 8」这种假分叉会在并行测试里
+/// 出现（缩放测试把全局改成 17，像素测试还在按 15 画）。参数化之后，
+/// 像素测试可以直接把 `Frame::font` 交给它，两条路用同一份输入。
+pub fn body_metrics_for(
+    font: FontMetrics,
     scale: f32,
     top_line: u64,
     rows_drawn: usize,
     show_line_numbers: bool,
 ) -> (i32, i32, i32) {
-    let metrics = font_metrics();
+    let metrics = font;
     // **P2**：字号 / 行高来自设置；行高下限 = `max(行距, 字号)`（与绘制侧同一条）。
     let fallback_row = scale_px(metrics.effective_line_height(), scale).max(1);
     // 兜底字宽：只在拿不到 GDI 度量时才用（Consolas 的 `tmAveCharWidth / tmHeight`
@@ -3199,27 +3217,79 @@ impl FontMetrics {
     }
 
     /// 夹到界面允许的范围（字号 8–32、行高 12–48；字体族只接受白名单）。
+    ///
+    /// **切片 F2**：四个边界数字的唯一来源是 [`crate::zoom`] —— 缩放撞界
+    /// （`zoom::limit_reason`）与设置页写越界值（schema 的 `Kind::Int`）用的是
+    /// 同一组数。两处各写一份就会变成「缩放到 200% 说没到顶、设置页说到了」。
     pub fn clamped(self) -> Self {
         Self {
             family: font_face(font_name(self.family)).unwrap_or(BODY_FACE),
-            size_px: self.size_px.clamp(8, 32),
-            line_height_px: self.line_height_px.clamp(12, 48),
+            size_px: crate::zoom::clamp_size(self.size_px),
+            line_height_px: crate::zoom::clamp_line_height(self.line_height_px),
         }
     }
 }
 
-/// 当前正文字体度量（设置页改它需要重启：字体对象与布局缓存都按它建）。
+/// **切片 F2**：行号槽字体跟着正文字号走（默认 `15 → 13`，与缩放前逐字相同）。
+///
+/// # 为什么行号字体也要缩放
+///
+/// 行号槽的宽度是 `位数 × 正文字宽 + padding`（`Geometry::measure` 与
+/// `body_metrics` 同一条公式），而槽里画的**行号**用另一支字体。不缩放它的话，
+/// 80% 时正文变窄、槽也变窄，13 px 的行号却还按老尺寸画 —— 5 位行号会从
+/// 左缘被裁掉；200% 时正文变宽、行号却仍很小，看起来像「缩放的残留」。
+///
+/// 比例取默认值之比（13/15）：默认字号下行号与正文的比例逐字节不变，
+/// 于是这条改动在 100% 上的像素与 F2 之前完全一致。
+pub fn gutter_font_size(body_px: i32) -> i32 {
+    let ratio = GUTTER_FONT_HEIGHT.unsigned_abs() as i32;
+    let base = BODY_FONT_HEIGHT.unsigned_abs() as i32;
+    ((body_px.max(1) * ratio + base / 2) / base.max(1)).max(8)
+}
+
+
+/// 当前正文字体度量（设置页改它**立即生效**：字体对象与布局缓存每帧重建）。
+///
+/// # 为什么测试构建是线程局部（切片 F2 的并发测试逼出来的）
+///
+/// `cargo test` 并行跑同一个二进制里的测试，而「字宽 / 行高」是进程级状态。
+/// 缩放测试会把全局字号改成 17，同时像素测试还在按默认 15 画并断言某个像素 ——
+/// 那是**测试隔离**问题，不是产品行为（生产只有主线程用这份度量）。
+/// 于是 `cfg(test)` 下换成 thread-local：每条测试线程看到自己的那一份，
+/// 生产构建仍是一个 `Mutex`。
+#[cfg(not(test))]
 static FONT_METRICS: std::sync::Mutex<FontMetrics> =
     std::sync::Mutex::new(FontMetrics::DEFAULT);
 
-/// 装当前字体度量（启动时读设置一次）。
+#[cfg(test)]
+thread_local! {
+    static FONT_METRICS: std::cell::Cell<FontMetrics> =
+        const { std::cell::Cell::new(FontMetrics::DEFAULT) };
+}
+
+/// 装当前字体度量（启动时读设置一次；设置页改字号 / 缩放时也会装）。
 pub fn set_font_metrics(metrics: FontMetrics) {
-    *FONT_METRICS.lock().unwrap_or_else(|e| e.into_inner()) = metrics.clamped();
+    let metrics = metrics.clamped();
+    #[cfg(not(test))]
+    {
+        *FONT_METRICS.lock().unwrap_or_else(|e| e.into_inner()) = metrics;
+    }
+    #[cfg(test)]
+    {
+        FONT_METRICS.with(|slot| slot.set(metrics));
+    }
 }
 
 /// 当前正文字体度量。
 pub fn font_metrics() -> FontMetrics {
-    *FONT_METRICS.lock().unwrap_or_else(|e| e.into_inner())
+    #[cfg(not(test))]
+    {
+        *FONT_METRICS.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    #[cfg(test)]
+    {
+        FONT_METRICS.with(|slot| slot.get())
+    }
 }
 
 /// 当前竖直滚动条宽度（物理像素；设置 `scrollbar.width`，8–24）。
@@ -3257,9 +3327,20 @@ pub fn set_show_status_bar(on: bool) {
     SHOW_STATUS_BAR.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// 当前是否显示状态栏。
+/// 当前是否显示状态栏（设置项 `show_status_bar`）。
 pub fn show_status_bar() -> bool {
     SHOW_STATUS_BAR.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// **切片 F2**：状态栏这一帧到底画不画（设置 **且** 不在专注模式）。
+///
+/// 专注模式隐藏状态栏是**运行时**状态，不能改写设置项 —— 退出专注后用户原来
+/// 的选择必须回来。所以这里是「设置 × 模式」的合成，绘制与所有高度计算都读它：
+/// `draw_frame` 的 `Frame::show_status_bar` 与 `scaled_status_bar_height`
+/// 因此不可能一帧画了、一帧没算。
+#[inline]
+pub fn status_bar_shown() -> bool {
+    show_status_bar() && crate::viewmode::status_bar_visible(crate::viewmode::state())
 }
 
 /// 状态栏高度：`show == false` 时为 0。
@@ -3275,10 +3356,10 @@ pub fn status_bar_height(scale: f32, show: bool) -> i32 {
     }
 }
 
-/// 当前 DPI 下的状态栏高度（物理像素；设置里关掉时为 0）。
+/// 当前 DPI 下的状态栏高度（物理像素；设置里关掉 / 专注模式下为 0）。
 #[inline]
 pub fn scaled_status_bar_height(scale: f32) -> i32 {
-    status_bar_height(scale, show_status_bar())
+    status_bar_height(scale, status_bar_shown())
 }
 
 /// **批次 2.2**：当前 DPI 下顶部通道（输入条 / 快速打开浮层的输入行）的高度。
@@ -4072,6 +4153,9 @@ pub fn draw_frame(
             );
             stats.gutter_width = geo.gutter_w;
             stats.char_width_px = geo.char_w;
+            // **切片 F2**：行高是缩放验收的直接读数（`80%` / `200%` 的像素断言
+            // 要对的是**绘制真的用了**的那个行高，而不是 `frame.font` 里的期望值）。
+            stats.row_height_px = geo.row_h;
             stats.columns_per_row = geo.columns_per_row;
             // 行内坐标（相对正文区左缘）→ 客户区坐标。**只有这一处加 `left`**：
             // 下面所有 `geo.text_x` / `geo.gutter_w` 的用法都过这两个值，

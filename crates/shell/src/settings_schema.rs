@@ -219,14 +219,17 @@ pub static SPECS: &[Spec] = &[
         default: "90",
         apply: Apply::Live,
     },
-    // **P2 第五轮**：正文字体度量为**重启项** —— 字体对象、行高、列宽、光标换算与
-    // 各侧栏容量都按它建；运行期换字号要重算的缓存比状态栏还多，先做成诚实的
-    // 重启项（页面显示「需重启」），首帧即按用户设置建字体。
+    // **P2 第五轮 / 切片 F2**：正文字体度量为**立即生效**。
+    //
+    // 字号 / 行高只影响 `view::FontMetrics` 这一份进程级度量（字体每帧按它重建，
+    // 命中与排版读的是同一份），所以改完重排一屏就够 —— 由 `apply_font_live` 做。
+    // `font.family` 仍是重启项：换字族会牵动列宽缓存与 `GetTextMetricsW` 的测量表，
+    // 而 F2 没有要求它。
     Spec {
         key: "font.size",
         kind: Kind::Int { min: 8, max: 32 },
         default: "15",
-        apply: Apply::Restart,
+        apply: Apply::Live,
     },
     Spec {
         key: "font.line_height",
@@ -235,7 +238,7 @@ pub static SPECS: &[Spec] = &[
             max: 48,
         },
         default: "20",
-        apply: Apply::Restart,
+        apply: Apply::Live,
     },
     // **P2 第六轮**：字体族 —— 白名单（等宽字体），重启生效。
     Spec {

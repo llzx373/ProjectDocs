@@ -2254,6 +2254,8 @@ mod tests {
 
     #[test]
     fn a_missing_directory_is_an_error_not_a_panic() {
+        // 与其它碰 `RealFs` 的测试串行（`RealFs` 失败前也会给 `FS_READS` 加一）。
+        let _serial = real_fs_lock();
         let got = RealFs.read_dir(Path::new("Z:\\definitely-not-here-pdc-2-1"));
         assert!(got.is_err(), "不存在的目录必须返回 Err");
     }

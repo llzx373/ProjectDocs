@@ -82,6 +82,25 @@ impl Store {
         self.commit(next)
     }
 
+    /// **切片 F2**：一次改**多个**键，仍然只落一次盘。
+    ///
+    /// # 为什么需要它
+    ///
+    /// 缩放一次要同时写 `font.size` 与 `font.line_height`。若调两次 [`Store::set`]，
+    /// 第一次写成、第二次失败时磁盘上就留下「新字号 + 旧行高」—— 那是一份
+    /// 用户从没选过的组合，而且下一次启动会把它当成他的选择。这里在**副本**上
+    /// 改完所有键，再走同一个 `commit`（临时文件 + 原子替换）：要么全成、要么全不成。
+    ///
+    /// 返回的错误与 [`Store::set`] 同形（带键名的 schema 消息 / 写盘原因），
+    /// 调用方直接显示即可。
+    pub fn set_many(&mut self, items: &[(&'static Spec, Value)]) -> Result<(), String> {
+        let mut next = self.settings.clone();
+        for (spec, value) in items {
+            schema::write(&mut next, spec, value).map_err(|e| e.message(spec))?;
+        }
+        self.commit(next)
+    }
+
     /// 写盘并换内存；失败时 `self.settings` **不动**。
     fn commit(&mut self, next: Settings) -> Result<(), String> {
         let Some(path) = self.path.clone() else {

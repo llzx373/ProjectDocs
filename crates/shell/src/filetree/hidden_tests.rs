@@ -10,6 +10,9 @@ fn the_sidebar_hides_dot_names_unless_asked() {
         }
     }
     let _g = Guard(show_hidden());
+    // **切片 F2 顺带修**：这条测试经 `RealFs` 读目录，必须与「启动零读目录」那条
+    // 断言共用一把锁（与 `filetree` 里其它碰 `RealFs` 的测试同一条纪律）。
+    let _fs = real_fs_lock();
     let dir = projectdocs_testutil::TempDir::new("shell/filetree", "hidden-names");
     dir.write(".env", b"x");
     dir.write("visible.txt", b"y");
