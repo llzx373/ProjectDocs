@@ -472,6 +472,50 @@ pub static SPECS: &[Spec] = &[
         default: "",
         apply: Apply::Restart,
     },
+    // **ROADMAP 切片 F4（§4.6）**：打印的六项 —— 全部「立即生效」（下一次
+    // `Ctrl+Alt+P` 就按新值分页；打印本身不缓存任何设置）。
+    //
+    // `print.paper` 是**兜底**：纸张由系统打印对话框里的打印机（DEVMODE）决定，
+    // 驱动报告了页面大小时以驱动为准；驱动不报时（少数驱动）才用这里的 A4 / Letter。
+    Spec {
+        key: "print.paper",
+        kind: Kind::Enum(&crate::print::Paper::KEYS),
+        default: "a4",
+        apply: Apply::Live,
+    },
+    Spec {
+        key: "print.margins",
+        kind: Kind::Enum(&crate::print::MarginPreset::KEYS),
+        default: "normal",
+        apply: Apply::Live,
+    },
+    Spec {
+        key: "print.font_size",
+        kind: Kind::Int {
+            min: crate::print::MIN_FONT_PT as u32,
+            max: crate::print::MAX_FONT_PT as u32,
+        },
+        default: "10",
+        apply: Apply::Live,
+    },
+    Spec {
+        key: "print.header",
+        kind: Kind::Bool,
+        default: "true",
+        apply: Apply::Live,
+    },
+    Spec {
+        key: "print.footer",
+        kind: Kind::Bool,
+        default: "true",
+        apply: Apply::Live,
+    },
+    Spec {
+        key: "print.line_numbers",
+        kind: Kind::Bool,
+        default: "false",
+        apply: Apply::Live,
+    },
 ];
 
 /// 按键名找定义。

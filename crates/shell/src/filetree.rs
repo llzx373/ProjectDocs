@@ -1516,6 +1516,9 @@ mod tests {
 
     #[test]
     fn opening_a_tree_reads_no_directory() {
+        // 断言的是**恰好 0**：必须与所有真实 `read_dir` 的测试共用 `real_fs_lock`，
+        // 否则并行跑时别的测试加一就会让这条偶发红。
+        let _fs = real_fs_lock();
         // 这条测试守的是 SPEC §4.1 的铁律 2 与 PLAN §4 的「本批唯一真正的风险点」。
         //
         // 它怎么才会红（三种「顺手读一下」的改法，都会让下面是 delta 从 0 变成 ≥ 1）：

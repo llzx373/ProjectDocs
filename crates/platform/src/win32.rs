@@ -983,6 +983,280 @@ fn hinstance() -> HINSTANCE {
     unsafe { GetModuleHandleW(None).unwrap_or_default().into() }
 }
 
+// ── ROADMAP 切片 F4（§4.6）：系统打印对话框 + 打印任务生命周期 ─────────────
+//
+// 这一层只做 Win32 的三件事，页面画什么一概不管：
+//
+// | 动作 | Win32 | 失败时 |
+// |---|---|---|
+// | 选打印机 | `PrintDlgW`（`PD_RETURNDC`） | `PrintChoice::Unavailable(原因)` |
+// | 开一个文档 | `StartDocW` + `DOCINFOW` | `Err(一句人话)` |
+// | 一页 | `StartPage` / `EndPage` | 同上 |
+// | 收尾 | `EndDoc`；出错 / 提前返回 | `Drop` 里 `AbortDoc` |
+//
+// 「Microsoft Print to PDF」就是系统里的一台打印机 —— PDF 走的是**同一条**路径，
+// 本层不引入任何 PDF 库，也不写 PDF 字节。
+
+/// 打印对话框里选的范围（与 `PRINTDLG.Flags` 的三个单选钮一一对应）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PrintRange {
+    /// 全部。
+    #[default]
+    All,
+    /// 当前选区（对话框里已有「选区」单选钮时用户选了它）。
+    Selection,
+    /// 页码范围（**1 基**，闭区间）。
+    Pages {
+        /// 第一页。
+        from: u16,
+        /// 最后一页。
+        to: u16,
+    },
+}
+
+/// 一次打印任务：持有打印 DC 与 `StartDoc` 的状态。
+///
+/// # 为什么 `Drop` 里 `AbortDoc`
+///
+/// 分页到一半出错（读文件失败、画不出来、用户等不及关窗）时，一个没有 `EndDoc`
+/// 的打印任务会**卡在打印队列里**，把后面的任务全部堵住。`Drop` 是唯一能保证
+/// 「无论从哪条路径离开都会收尾」的位置 —— 与 `save_worker` 的临时文件同一条纪律。
+pub struct PrintJob {
+    hdc: windows::Win32::Graphics::Gdi::HDC,
+    device: String,
+    range: PrintRange,
+    started: bool,
+    finished: bool,
+}
+
+impl PrintJob {
+    /// 打印机名字（读不到时是「打印机」）。
+    pub fn device(&self) -> &str {
+        &self.device
+    }
+
+    /// 用户在对话框里选的范围。
+    pub fn range(&self) -> PrintRange {
+        self.range
+    }
+
+    /// 打印 DC（交给 `view::draw_print_page`）。
+    pub fn hdc(&self) -> windows::Win32::Graphics::Gdi::HDC {
+        self.hdc
+    }
+
+    /// 开始一个打印文档（`StartDocW`）。之后才能 `begin_page`。
+    pub fn begin_document(&mut self, name: &str) -> Result<(), String> {
+        use windows::Win32::Storage::Xps::{DOCINFOW, StartDocW};
+        let doc_name: Vec<u16> = name.encode_utf16().take(255).collect();
+        let info = DOCINFOW {
+            cbSize: std::mem::size_of::<DOCINFOW>() as i32,
+            lpszDocName: windows::core::PCWSTR(doc_name.as_ptr()),
+            ..Default::default()
+        };
+        // SAFETY: info 与 doc_name 在调用期间存活；hdc 来自 PrintDlgW。
+        let ret = unsafe { StartDocW(self.hdc, &info) };
+        if ret <= 0 {
+            return Err(format!("StartDocW 失败（{}）", last_error_code()));
+        }
+        self.started = true;
+        Ok(())
+    }
+
+    /// 开始一页（`StartPage`）。
+    pub fn begin_page(&mut self) -> Result<(), String> {
+        use windows::Win32::Storage::Xps::StartPage;
+        // SAFETY: hdc 有效；StartPage 返回 <= 0 表示失败。
+        if unsafe { StartPage(self.hdc) } <= 0 {
+            return Err(format!("StartPage 失败（{}）", last_error_code()));
+        }
+        Ok(())
+    }
+
+    /// 结束一页（`EndPage`）。
+    pub fn end_page(&mut self) -> Result<(), String> {
+        use windows::Win32::Storage::Xps::EndPage;
+        // SAFETY: 同上。
+        if unsafe { EndPage(self.hdc) } <= 0 {
+            return Err(format!("EndPage 失败（{}）", last_error_code()));
+        }
+        Ok(())
+    }
+
+    /// 结束整个文档（`EndDoc`）。
+    pub fn end_document(&mut self) -> Result<(), String> {
+        use windows::Win32::Storage::Xps::EndDoc;
+        self.finished = true;
+        // SAFETY: 同上；StartDoc 成功之后才走到这里。
+        if unsafe { EndDoc(self.hdc) } <= 0 {
+            return Err(format!("EndDoc 失败（{}）", last_error_code()));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PrintJob {
+    fn drop(&mut self) {
+        use windows::Win32::Storage::Xps::AbortDoc;
+        if self.started && !self.finished {
+            // SAFETY: hdc 有效；AbortDoc 对已结束的文档是 no-op。
+            unsafe {
+                let _ = AbortDoc(self.hdc);
+            }
+        }
+        // SAFETY: HDC 由 PrintDlgW（PD_RETURNDC）创建，只在这里删除一次。
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::DeleteDC(self.hdc);
+        }
+    }
+}
+
+/// 打印对话框的结果。
+pub enum PrintChoice {
+    /// 用户选了打印机，任务已就绪（DC 已创建）。
+    Job(PrintJob),
+    /// 用户取消 —— 不是错误，不要弹「打印失败」。
+    Cancelled,
+    /// 没有打印机 / 对话框打不开；`String` 是给状态栏的一句话。
+    Unavailable(String),
+}
+
+/// 弹系统打印对话框（`PrintDlgW`），返回一台已就绪的打印 DC。
+///
+/// `selection_available` 为假时隐藏「选区」单选钮（没有选区可打）。
+///
+/// # 取消与失败的区分
+///
+/// `PrintDlgW` 返回 `FALSE` 时**两种可能**：用户按了取消，或对话框打不开。
+/// `CommDlgExtendedError()` 为 0 才是「取消」；否则是错误码（例如
+/// `PDERR_NODEVICES` = 没有打印机）。这里把它们翻译成不同的 [`PrintChoice`]，
+/// 因为「取消」不该在状态栏显示成「打印失败」。
+pub fn print_dialog(owner: HWND, selection_available: bool) -> PrintChoice {
+    use windows::Win32::UI::Controls::Dialogs::{
+        CommDlgExtendedError, PDERR_NODEFAULTPRN, PDERR_NODEVICES, PDERR_PRINTERNOTFOUND,
+        PD_NOSELECTION, PD_PAGENUMS, PD_RETURNDC, PD_SELECTION, PD_USEDEVMODECOPIESANDCOLLATE,
+        PRINTDLGW, PrintDlgW,
+    };
+    let mut flags = PD_RETURNDC | PD_USEDEVMODECOPIESANDCOLLATE;
+    if !selection_available {
+        flags |= PD_NOSELECTION;
+    }
+    let mut pd = PRINTDLGW {
+        lStructSize: std::mem::size_of::<PRINTDLGW>() as u32,
+        hwndOwner: owner,
+        Flags: flags,
+        nMinPage: 1,
+        nMaxPage: u16::MAX,
+        nCopies: 1,
+        ..Default::default()
+    };
+    // SAFETY: pd 是有效的栈上结构，lStructSize 已按本平台的结构体大小填好；
+    // 对话框自己跑消息循环，返回后 hDC / hDevMode / hDevNames 归调用方释放。
+    let ok = unsafe { PrintDlgW(&mut pd) }.as_bool();
+    let error = if ok {
+        0
+    } else {
+        // SAFETY: 无参数；返回最近一次通用对话框错误码（0 = 用户取消）。
+        unsafe { CommDlgExtendedError() }.0
+    };
+    // hDevMode / hDevNames 是系统分配的全局内存：无论成功与否都要还回去
+    // （DC 由 PrintJob 的 Drop 管，这里不管 hDC）。
+    free_global(pd.hDevMode);
+    let device = if ok {
+        read_device_name(pd.hDevNames)
+    } else {
+        String::new()
+    };
+    free_global(pd.hDevNames);
+    if !ok {
+        if error == 0 {
+            return PrintChoice::Cancelled;
+        }
+        let reason = if error == PDERR_NODEVICES.0
+            || error == PDERR_NODEFAULTPRN.0
+            || error == PDERR_PRINTERNOTFOUND.0
+        {
+            "没有可用的打印机（先在系统里安装一台，或选择 Microsoft Print to PDF）".to_string()
+        } else {
+            format!("打印对话框打不开（错误码 {error}）")
+        };
+        return PrintChoice::Unavailable(reason);
+    }
+    if pd.hDC.0.is_null() {
+        return PrintChoice::Unavailable("打印对话框没有给出打印 DC".to_string());
+    }
+    let range = if pd.Flags.contains(PD_SELECTION) {
+        PrintRange::Selection
+    } else if pd.Flags.contains(PD_PAGENUMS) {
+        PrintRange::Pages {
+            from: pd.nFromPage.max(1),
+            to: pd.nToPage.max(pd.nFromPage.max(1)),
+        }
+    } else {
+        PrintRange::All
+    };
+    PrintChoice::Job(PrintJob {
+        hdc: pd.hDC,
+        device: if device.is_empty() {
+            "打印机".to_string()
+        } else {
+            device
+        },
+        range,
+        started: false,
+        finished: false,
+    })
+}
+
+/// 释放 `PrintDlgW` 交回来的 `HGLOBAL`（空句柄是 no-op）。
+fn free_global(handle: windows::Win32::Foundation::HGLOBAL) {
+    if handle.0.is_null() {
+        return;
+    }
+    // SAFETY: 句柄由 PrintDlgW 分配，只在这里释放一次。
+    unsafe {
+        let _ = windows::Win32::Foundation::GlobalFree(Some(handle));
+    }
+}
+
+/// 从 `DEVNAMES` 里读出打印机名字（读不到返回空串）。
+fn read_device_name(handle: windows::Win32::Foundation::HGLOBAL) -> String {
+    use windows::Win32::System::Memory::GlobalLock;
+    use windows::Win32::UI::Controls::Dialogs::DEVNAMES;
+    if handle.0.is_null() {
+        return String::new();
+    }
+    // SAFETY: 句柄由 PrintDlgW 分配；GlobalLock 给出的指针在 GlobalUnlock 前有效。
+    unsafe {
+        let base = GlobalLock(handle).cast::<u16>();
+        if base.is_null() {
+            return String::new();
+        }
+        let header = std::ptr::read_unaligned(base.cast::<DEVNAMES>());
+        let mut out = String::new();
+        let start = base.add(header.wDeviceOffset as usize);
+        let mut len = 0usize;
+        while len < 512 {
+            let unit = std::ptr::read(start.add(len));
+            if unit == 0 {
+                break;
+            }
+            len += 1;
+        }
+        if len > 0 {
+            out = String::from_utf16_lossy(std::slice::from_raw_parts(start, len));
+        }
+        let _ = windows::Win32::System::Memory::GlobalUnlock(handle);
+        out
+    }
+}
+
+/// `GetLastError` 的原始码（只用于 `StartDoc` / `StartPage` 这类返回值的错误文案）。
+fn last_error_code() -> u32 {
+    // SAFETY: GetLastError 无参数，任何线程都可调用。
+    unsafe { GetLastError().0 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

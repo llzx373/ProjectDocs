@@ -302,9 +302,9 @@ D3 `Enter` 自动缩进（`autoindent.rs`）、D4 编码「转换为…/重新�
 
 ### 4.6 切片 F：产品化
 
-**状态**：⚙️ **F1、F2、F3 已交付（2026-12-03）**，F4–F5 未开始。实现与边界见
-CHANGELOG「未发布」、README「标签管理 / 缩放 / 全屏 / 专注模式 / 主题导入」三行与
-USER-MANUAL §3.1.1–3.1.4、§4.10、§8.1。
+**状态**：⚙️ **F1、F2、F3、F4 已交付（2026-12-03）**，F5 未开始。实现与边界见
+CHANGELOG「未发布」、README「标签管理 / 缩放 / 全屏 / 专注模式 / 主题导入 / 打印 / 文件摘要」
+各能力行与 USER-MANUAL §3.1.1–3.1.4、§4.10、§4.11、§8.1。
 
 **目标**：补齐长尾体验，让日常使用更顺手，但不引入插件/IDE 级复杂度。
 
@@ -374,8 +374,36 @@ USER-MANUAL §3.1.1–3.1.4、§4.10、§8.1。
   - 验收：纯逻辑 12 条、app 级 5 条（导入立即生效 + 忽略计数、失败不改、切换丢弃、
     重启丢弃、导出再导入 + 写失败可见）、菜单 / 命令面板同源 1 条、内存 DIB 像素 1 条
     （注释 / 关键字 / 字符串 / 正文色真的落像素）、conformance 1 条。
-- **F4 打印/PDF/文件摘要**：文件摘要优先；打印/PDF 用现有 GDI 绘制 + 分页，
-  或调用系统打印对话框。
+- **F4 打印/PDF/文件摘要**：✅ 打印走**系统打印对话框**（`PrintDlgW`）+ 自绘 GDI 分页。
+  - 纯逻辑在 `crates/shell/src/print.rs`（16 条单测、零 Win32）：`Paper`（A4 / Letter
+    兜底）、`MarginPreset`（20 / 10 / 宽）、`Settings`（字号 6–18 pt、页眉 / 页脚 /
+    行号）、`geometry`（内容 / 页眉 / 页脚 / 两条 1 px 分页线 / 行号槽 / 每页行数）、
+    `plan`（页数 = `max(1, ceil(行数 / 每页行数))`）、`page_rows` / `footer_text`
+    （`第 N / 共 M 页`）/ `header_text`、`Requested`（全部 / 选区 / 1 基页码范围）与
+    `resolve_range`、`page_content`（**只读这一页的行**）、`fit_line`（Tab、CJK 2 列、
+    截断 `…`、**不折行**）、`Outcome` / `status_text`；三条上界 `MAX_PAGES = 500` /
+    `LINE_BYTE_CAP = 8 KiB` / `UNINDEXED_MAX_LINES = 200_000`。
+  - 文件摘要在 `crates/shell/src/summary.rs`（9 条单测、零 Win32）：行数来自行索引
+    （与状态栏同源）、字符（不含 CR / LF）/ 词（Unicode 空白，CJK 按字计）/ 字节
+    （含 / 不含 BOM）/ 只读 / 脏；**只读前 1 MiB** 并标「已截断」；按文档编码解码
+    （UTF-16 / GB18030 正确）。
+  - 接线：`view::draw_print_page`（同一页画进打印机 DC 或内存 DIB）、
+    `view::print_metrics`（`GetDeviceCaps` + `GetTextMetricsW`）、
+    `projectdocs_platform::print_dialog` / `PrintJob`（`StartDoc` / `StartPage` /
+    `EndPage` / `EndDoc`，`Drop` 里 `AbortDoc`）、`app::print_document` /
+    `document_summary` / `print_settings_from`；六个 `print.*` 设置键（`Apply::Live`）。
+  - 入口：`Command::Print`（文件菜单「打印…」/ 命令面板 / `Ctrl+Alt+P`；**不抢**
+    `Ctrl+P` 快速打开）与 `Command::DocumentSummary`（命令面板 / `Ctrl+Alt+I` /
+    点状态栏字节段；不进主菜单，文件菜单保持 15 项上界）。
+  - 验收：纯逻辑 25 条、app 级 6 条（摘要与文档同源且不脏、8 MiB 只读 1 MiB +
+    一个光标行窗口、打印一页不改文档、六个设置键映射、键位不抢快速打开、状态栏
+    字节段入口）、菜单 / 命令表同源 2 条、内存 DIB 像素 5 条（页眉 / 正文 / 页脚 /
+    两条分页线、边距留白、第 2 页行范围、行号槽、空文档）、conformance 1 条。
+  - **边界**：纸张与打印机由系统驱动决定（`print.paper` 只是兜底）；固定黑白、
+    不印语法高亮；长行截断不折行；单次 ≤ 500 页、每行 ≤ 8 KiB、无行索引且 > 20 万行
+    拒绝；PDF 走系统「Microsoft Print to PDF」，**不是内置导出器**；摘要只统计前
+    1 MiB（字符 / 词数是下界）、显示在状态栏（约 20 秒），**没有独立面板**；没有
+    「打印当前页」菜单项（用系统对话框的页码范围）。
 - **F5 可选**：本地化、便携模式、自动更新、托盘；按发行需要决定。
 
 **验收**
@@ -647,7 +675,7 @@ D/E/F 涉及 UI/布局/保存，尽量串行，避免自绘 UI 的几何与焦�
 | minimap 与折叠/软换行 | 未实现 | 桶映射按缓冲行、折叠区画一条带是否够用；视口框与 `top_line` 的口径 |
 | minimap 视觉密度 | 未实现 | 只画缩进/行宽是否够用；小文件上的噪声与阈值 |
 | 主题映射 | **F3 已交付**：VS Code `tokenColors` JSON/JSONC 导入 + 导出 | 覆盖度按常用 scope 子集；`tmTheme`、alpha、token 背景色与普通 token 字形明确不做；导入临时生效 |
-| 打印分页 | 无打印 | GDI 分页/字体/行号/页眉页脚的边界 |
+| 打印分页 | **F4 已交付**：系统打印对话框 + 纯逻辑分页（A4/Letter、三档边距、页眉页脚、行号、全部/选区/页码范围），GDI 薄层画任意 DC；固定黑白、长行截断、≤ 500 页，PDF 走「Microsoft Print to PDF」 | 真机打印的字体/驱动差异仍需人眼验收；当前用系统驱动纸张 |
 | 无障碍 | 自绘 UI + WebView | 读屏软件对菜单/标签/正文/搜索/预览内容的实际兼容性 |
 | 多根会话 | 单根自动恢复 | 多根下会话格式、缺根/改名/删除的兼容 |
 | WebView2 运行时 | 未引入 | 目标机器的安装率、企业策略、离线安装/降级路径 |

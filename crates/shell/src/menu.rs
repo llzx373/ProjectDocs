@@ -186,7 +186,7 @@ pub enum MenuEntry {
     Separator,
 }
 
-static FILE_ITEMS: [MenuEntry; 14] = [
+static FILE_ITEMS: [MenuEntry; 15] = [
     MenuEntry::Command(Command::New),
     MenuEntry::Command(Command::Open),
     MenuEntry::Command(Command::OpenWorkspace),
@@ -200,14 +200,18 @@ static FILE_ITEMS: [MenuEntry; 14] = [
     //
     // # 为什么不加分隔线
     //
-    // 「文件」菜单已经到 12 项；再加一条分隔线就 15 项，越过
-    // `the_longest_menu_is_short_enough_to_fit_without_scrolling` 守的 14 项上界。
+    // 「文件」菜单已经到 12 项；再加一条分隔线就 16 项，越过
+    // `the_longest_menu_is_short_enough_to_fit_without_scrolling` 守的 15 项上界。
     // 两条会话命令贴着「重新载入」放，语义上同属「把文件集合读/写一遍」。
     MenuEntry::Command(Command::SaveNamedSession),
     MenuEntry::Command(Command::OpenNamedSession),
     // **切片 F3**：导出当前主题与命名会话同属「把当前窗口的状态写到用户指定路径」，
-    // 放在这里不新增分隔线（文件菜单保持 14 项上界）。
+    // 放在这里不新增分隔线。
     MenuEntry::Command(Command::ExportTheme),
+    // **切片 F4（ROADMAP §4.6）**：打印与命令面板 / `Ctrl+Alt+P` 同源。
+    // 文件菜单由 14 项变成 15 项（`menu::tests` 的上界就是 15）；摘要**不进菜单**
+    // —— 它的同源入口是命令面板与状态栏（点字节段），见 README 键位表。
+    MenuEntry::Command(Command::Print),
     MenuEntry::Command(Command::CloseTab),
     MenuEntry::Separator,
     MenuEntry::Command(Command::Quit),
@@ -1123,6 +1127,37 @@ mod tests {
             assert!(meta.key.is_none(), "{command:?} 不该有键位");
             assert_eq!(meta.accel, "", "{command:?} 不该显示加速键");
         }
+    }
+
+    /// **切片 F4**：打印在文件菜单与命令面板**同源**；摘要的两个入口是命令面板
+    /// 与状态栏（文件菜单已到 15 项上界，摘要刻意不进菜单）。
+    #[test]
+    fn print_and_summary_keep_their_documented_entry_points() {
+        assert!(
+            FILE_ITEMS
+                .iter()
+                .any(|entry| matches!(entry, MenuEntry::Command(Command::Print))),
+            "打印必须在文件菜单里"
+        );
+        for command in [Command::Print, Command::DocumentSummary] {
+            assert!(
+                commands::table().iter().any(|meta| meta.command == command),
+                "{command:?} 必须在命令面板的表里"
+            );
+        }
+        // 摘要不在任何主菜单里 —— 它由命令面板 / `Ctrl+Alt+I` / 状态栏字节段进入。
+        for def in MENUS.iter() {
+            assert!(
+                !def.items
+                    .iter()
+                    .any(|entry| matches!(entry, MenuEntry::Command(Command::DocumentSummary))),
+                "摘要不该出现在「{}」里（文件菜单已到 15 项上界）",
+                def.label
+            );
+        }
+        // 两条都有键位，且与真实分派一致由 `app` 的交叉断言守。
+        assert_eq!(commands::meta(Command::Print).accel, "Ctrl+Alt+P");
+        assert_eq!(commands::meta(Command::DocumentSummary).accel, "Ctrl+Alt+I");
     }
 
     #[test]

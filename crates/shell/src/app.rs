@@ -102,6 +102,7 @@ static NC_LEAVE_TRACKED: AtomicBool = AtomicBool::new(false);
 
 use crate::caret::TextSource;
 use crate::dirty::DirtyRegion;
+use crate::documents::Buffer;
 use crate::index_worker::{self, InitialIndex};
 use crate::open;
 use crate::view::{self, Frame, FrameStats};
@@ -4869,6 +4870,403 @@ fn export_theme_to(hwnd: HWND, path: &std::path::Path) {
     };
     set_save_status(Some(status));
     invalidate(hwnd, DirtyRegion::status_only());
+}
+
+// ── 切片 F4（ROADMAP §4.6）：打印 / 文件摘要 ─────────────────────────────
+//
+// # 一条路径，三层（与 F3 的主题导入同一个形状）
+//
+// ```text
+// ① 纯逻辑   crate::print（分页 / 页眉页脚 / 范围）   crate::summary（有界统计）
+// ② GDI 薄层 view::draw_print_page（任意 DC）         平台 print_dialog（系统对话框）
+// ③ 接线     print_document / document_summary（本文件）
+// ```
+//
+// 打印**不改文档**：只读 `Document::read_range` / 行索引 / 选区，不调用任何编辑
+// 方法，也不碰 `save_status` 之外的窗口状态。文档的脏标记、撤销栈、光标在打印
+// 前后逐位相同 —— 这条由 `printing_a_page_does_not_touch_the_document` 断言。
+
+/// 打印需要的文档信息（在主线程取一次，打印循环里不再碰 `Buffer` 的其它字段）。
+struct PrintInfo {
+    /// 状态栏 / 标题用的短文件名。
+    name: String,
+    /// 完整路径（无标题缓冲是 `None`）。
+    path: Option<String>,
+    /// 总行数（行索引就绪时来自索引，否则来自 `Document::total_lines`）。
+    total_lines: u64,
+    /// 行索引是否就绪（决定大文件能不能打印，见 `print::index_required_reason`）。
+    indexed: bool,
+    /// 选区覆盖的行（没有选区 = `None`；系统对话框据此决定要不要显示「选区」）。
+    selection: Option<crate::print::Range>,
+}
+
+/// 按行取字节的适配器：走行索引（有的话），每行最多 `print::LINE_BYTE_CAP` 字节。
+struct DocLineSource<'a> {
+    doc: &'a mut Document,
+    index: Option<&'a LineIndex>,
+    total_lines: u64,
+}
+
+impl DocLineSource<'_> {
+    /// 第 `line` 行的行首字节偏移。
+    fn offset_of(&mut self, line: u64) -> Option<u64> {
+        match self.index {
+            Some(index) => index.offset_of_line(line, self.doc),
+            None => self.doc.offset_of_line(line),
+        }
+    }
+}
+
+impl crate::print::LineSource for DocLineSource<'_> {
+    fn line(&mut self, line: u64) -> Option<Vec<u8>> {
+        let start = self.offset_of(line)?;
+        let end = if line.saturating_add(1) >= self.total_lines {
+            self.doc.len()
+        } else {
+            // 下一行读不出来时按文件尾处理：宁可多给几个字节（`fit_line` 会截断），
+            // 也不把这一行报成「读不出来」。
+            self.offset_of(line.saturating_add(1)).unwrap_or(self.doc.len())
+        };
+        let want = end
+            .saturating_sub(start)
+            .min(u64::from(crate::print::LINE_BYTE_CAP)) as u32;
+        let mut bytes = self.doc.read_range(start, want).ok()?;
+        while matches!(bytes.last(), Some(b'\n') | Some(b'\r')) {
+            bytes.pop();
+        }
+        Some(bytes)
+    }
+}
+
+/// 文件摘要的数据源：`Document` + 行索引。
+///
+/// 行数走索引（与状态栏「共 N 行」同一个数）；字符 / 词只读 `summary::SCAN_LIMIT`
+/// 字节。`read_range` 的那一次读取是**唯一**的字节读取 —— 摘要不会第二次扫文件。
+struct SummarySource<'a> {
+    doc: &'a mut Document,
+    index: Option<&'a LineIndex>,
+}
+
+impl crate::summary::Source for SummarySource<'_> {
+    fn byte_len(&self) -> u64 {
+        self.doc.len()
+    }
+
+    fn line_count(&mut self) -> (u64, bool) {
+        if let Some(index) = self.index {
+            if let Some(total) = index.total_lines() {
+                return (total, true);
+            }
+        }
+        self.doc.total_lines()
+    }
+
+    fn read_prefix(&mut self, max: u32) -> Vec<u8> {
+        self.doc.read_range(0, max).unwrap_or_default()
+    }
+}
+
+/// 从当前缓冲取打印信息（没有可读文档 = `None`）。
+fn print_info(run: &mut WindowRun) -> Option<PrintInfo> {
+    let buf = run.documents.active_mut()?;
+    let Buffer {
+        opened,
+        editing,
+        path,
+        untitled,
+        ..
+    } = buf;
+    let OpenResult {
+        doc,
+        index,
+        file_name,
+        ..
+    } = opened;
+    let doc = doc.as_mut()?;
+    let index = match index {
+        IndexState::Ready(index) => Some(&*index),
+        _ => None,
+    };
+    let total_lines = index
+        .and_then(|index| index.total_lines())
+        .unwrap_or_else(|| doc.total_lines().0);
+    let selection = editing.as_ref().and_then(|editing| {
+        let (start, end) = editing.editor.caret.selection()?;
+        if start >= end {
+            return None;
+        }
+        let first = line_at(doc, index, start)?;
+        // 选区末端是**排他**的：落在行首时不该多算一整行，所以看 `end - 1`。
+        let last = line_at(doc, index, end - 1)?;
+        Some(crate::print::Range::new(first, last.saturating_add(1)))
+    });
+    Some(PrintInfo {
+        name: file_name.clone(),
+        // 无标题缓冲的「路径」是一个临时文件，印在页眉上没有意义。
+        path: (!*untitled).then(|| path.display().to_string()),
+        total_lines,
+        indexed: index.is_some(),
+        selection,
+    })
+}
+
+/// 字节偏移 → 行号（有行索引时走索引；否则走 `Document` 的兜底实现）。
+fn line_at(doc: &mut Document, index: Option<&LineIndex>, offset: u64) -> Option<u64> {
+    match index {
+        Some(index) => {
+            let lookup = index.line_of_offset(offset, doc);
+            Some(lookup.line)
+        }
+        None => doc.line_of_offset(offset),
+    }
+}
+
+/// 打印设置（`settings.txt` 的 `print.*`；非法值回落默认）。
+fn print_settings() -> crate::print::Settings {
+    print_settings_from(crate::settings::load().as_ref())
+}
+
+/// [`print_settings`] 的纯映射（文件模型 → 打印设置），单测直接喂一份 `Settings`。
+fn print_settings_from(file: Option<&crate::settings::Settings>) -> crate::print::Settings {
+    use crate::settings_schema::{read, spec, Value};
+    let mut settings = crate::print::Settings::default();
+    if let Some(file) = file {
+        if let Some(entry) = spec("print.paper") {
+            if let Ok(Value::Enum(value)) = read(file, entry) {
+                settings.paper = crate::print::Paper::parse(value).unwrap_or(settings.paper);
+            }
+        }
+        if let Some(entry) = spec("print.margins") {
+            if let Ok(Value::Enum(value)) = read(file, entry) {
+                settings.margins =
+                    crate::print::MarginPreset::parse(value).unwrap_or(settings.margins);
+            }
+        }
+        if let Some(entry) = spec("print.font_size") {
+            if let Ok(Value::Int(value)) = read(file, entry) {
+                settings.font_pt = value as i32;
+            }
+        }
+        if let Some(entry) = spec("print.header") {
+            if let Ok(Value::Bool(value)) = read(file, entry) {
+                settings.header = value;
+            }
+        }
+        if let Some(entry) = spec("print.footer") {
+            if let Ok(Value::Bool(value)) = read(file, entry) {
+                settings.footer = value;
+            }
+        }
+        if let Some(entry) = spec("print.line_numbers") {
+            if let Ok(Value::Bool(value)) = read(file, entry) {
+                settings.line_numbers = value;
+            }
+        }
+    }
+    settings.clamped()
+}
+
+/// **切片 F4**：`Ctrl+Alt+P` / `文件 > 打印…` —— 系统打印对话框 + 自绘分页。
+///
+/// # 顺序（每一步失败都可见，且**不**开始打印）
+///
+/// ```text
+/// ① 取文档信息（无文档 → 状态栏一句原因）
+/// ② 行索引检查（大文件 + 没有索引 → 拒绝，避免全文扫描）
+/// ③ PrintDlgW（取消 / 没有打印机 / 打不开 → 各自一句原因）
+/// ④ 量打印机 DC → 分页 → 页数上界检查（超过 500 页 → 拒绝，不静默截断）
+/// ⑤ StartDoc → 逐页（只读本页行）→ EndDoc
+/// ```
+fn print_document(hwnd: HWND, run: &mut WindowRun) {
+    if run.asking_close || run.close_session.is_some() {
+        return;
+    }
+    let Some(info) = print_info(run) else {
+        finish_print(hwnd, run, "没有可打印的文档".to_string());
+        return;
+    };
+    if let Some(reason) =
+        crate::print::index_required_reason(info.total_lines, info.indexed)
+    {
+        finish_print(
+            hwnd,
+            run,
+            crate::print::status_text(&crate::print::Outcome::Refused(reason)),
+        );
+        return;
+    }
+    let settings = print_settings();
+    // 系统对话框自己跑消息循环：与打开文件 / 另存为同一条看门狗豁免。
+    let _pause = crate::crash::pause_watchdog();
+    let choice = projectdocs_platform::print_dialog(hwnd, info.selection.is_some());
+    let mut job = match choice {
+        projectdocs_platform::PrintChoice::Cancelled => {
+            finish_print(
+                hwnd,
+                run,
+                crate::print::status_text(&crate::print::Outcome::Cancelled),
+            );
+            return;
+        }
+        projectdocs_platform::PrintChoice::Unavailable(reason) => {
+            finish_print(
+                hwnd,
+                run,
+                crate::print::status_text(&crate::print::Outcome::Unavailable(reason)),
+            );
+            return;
+        }
+        projectdocs_platform::PrintChoice::Job(job) => job,
+    };
+    let metrics = view::print_metrics(job.hdc(), &settings);
+    let rows = crate::print::geometry(&settings, &metrics, info.total_lines).rows;
+    let requested = match job.range() {
+        projectdocs_platform::PrintRange::All => crate::print::Requested::All,
+        projectdocs_platform::PrintRange::Selection => crate::print::Requested::Selection,
+        projectdocs_platform::PrintRange::Pages { from, to } => crate::print::Requested::Pages {
+            from: u32::from(from),
+            to: u32::from(to),
+        },
+    };
+    let range = crate::print::resolve_range(requested, info.total_lines, info.selection, rows);
+    let plan = crate::print::plan(&settings, &metrics, info.total_lines, range);
+    if let Some(reason) = plan.page_cap_reason() {
+        finish_print(
+            hwnd,
+            run,
+            crate::print::status_text(&crate::print::Outcome::Refused(reason)),
+        );
+        return;
+    }
+    match print_to_printer(&mut job, run, &plan, &info) {
+        Ok(pages) => finish_print(
+            hwnd,
+            run,
+            crate::print::status_text(&crate::print::Outcome::Sent {
+                pages,
+                device: job.device().to_string(),
+            }),
+        ),
+        Err(reason) => {
+            // `job` 在这里被丢弃 → `Drop` 里 `AbortDoc`，不会把任务留在打印队列里。
+            finish_print(
+                hwnd,
+                run,
+                crate::print::status_text(&crate::print::Outcome::Unavailable(reason)),
+            )
+        }
+    }
+}
+
+/// 逐页打印（`StartDoc` → `StartPage` / 绘制 / `EndPage` → `EndDoc`）。
+///
+/// 每页**现读现画**：`render_page_content` 只读这一页覆盖的行，于是 1 GiB 文件的
+/// 第 500 页不会让前面 499 页的字节再读一遍。
+fn print_to_printer(
+    job: &mut projectdocs_platform::PrintJob,
+    run: &mut WindowRun,
+    plan: &crate::print::Plan,
+    info: &PrintInfo,
+) -> Result<u32, String> {
+    job.begin_document(&format!("ProjectDocs — {}", info.name))?;
+    for page in 0..plan.pages {
+        let content = render_page_content(run, plan, page, info)
+            .ok_or_else(|| "打印过程中当前文档消失了".to_string())?;
+        job.begin_page()?;
+        view::draw_print_page(job.hdc(), plan, &content);
+        job.end_page()?;
+    }
+    job.end_document()?;
+    Ok(plan.pages)
+}
+
+/// 生成第 `page` 页的内容（只读这一页的行）。
+fn render_page_content(
+    run: &mut WindowRun,
+    plan: &crate::print::Plan,
+    page: u32,
+    info: &PrintInfo,
+) -> Option<crate::print::PageContent> {
+    let buf = run.documents.active_mut()?;
+    let OpenResult {
+        doc,
+        index,
+        conformance,
+        ..
+    } = &mut buf.opened;
+    let doc = doc.as_mut()?;
+    let index = match index {
+        IndexState::Ready(index) => Some(&*index),
+        _ => None,
+    };
+    let encoding = conformance
+        .as_ref()
+        .map(|c| c.encoding)
+        .unwrap_or(projectdocs_text::Encoding::Utf8);
+    let mut source = DocLineSource {
+        doc,
+        index,
+        total_lines: plan.total_lines,
+    };
+    Some(crate::print::page_content(
+        plan,
+        page,
+        &mut source,
+        &info.name,
+        info.path.as_deref(),
+        encoding,
+    ))
+}
+
+/// 打印的结局统一走这里：状态栏一句话 + 只重画状态栏。
+fn finish_print(hwnd: HWND, run: &mut WindowRun, text: String) {
+    set_save_status_long(text);
+    update_status_position(hwnd, run);
+    invalidate(hwnd, DirtyRegion::status_only());
+}
+
+/// **切片 F4**：`Ctrl+Alt+I` / 命令面板 / 点状态栏字节段 —— 文件摘要。
+///
+/// 摘要写进状态栏的描述槽（与缩放档位的提示同一个槽位），停留 20 秒；数字与
+/// 状态栏的「共 N 行 / N 字节」同源（行数来自同一个行索引，字节数来自
+/// `Document::len`）。
+fn document_summary(hwnd: HWND, run: &mut WindowRun) {
+    let summary = {
+        let Some(buf) = run.documents.active_mut() else {
+            finish_print(hwnd, run, "没有可统计的文档".to_string());
+            return;
+        };
+        let Buffer {
+            opened, editing, ..
+        } = buf;
+        let OpenResult {
+            doc,
+            index,
+            conformance,
+            ..
+        } = opened;
+        let Some(doc) = doc.as_mut() else {
+            finish_print(hwnd, run, "没有可统计的文档".to_string());
+            return;
+        };
+        let index = match index {
+            IndexState::Ready(index) => Some(&*index),
+            _ => None,
+        };
+        let (encoding, bom_bytes) = conformance
+            .as_ref()
+            .map(|c| (c.encoding, c.bom_len))
+            .unwrap_or((projectdocs_text::Encoding::Utf8, 0));
+        // 与命令表 / 状态栏同一条只读判据（`editing.readonly || doc.is_read_only()`）。
+        let readonly = editing
+            .as_ref()
+            .is_some_and(|editing| editing.editor.readonly)
+            || doc.is_read_only();
+        let dirty = doc.is_dirty();
+        let mut source = SummarySource { doc, index };
+        crate::summary::collect(&mut source, encoding, bom_bytes, readonly, dirty)
+    };
+    finish_print(hwnd, run, summary.status_text());
 }
 
 /// 把软换行切到**指定状态**（`Alt+Z` 是「翻转」，这里是「就是开 / 就是关」）。
@@ -15496,6 +15894,16 @@ pub enum ScrollOp {
     ImportTheme,
     /// **切片 F3**：把当前主题导出成可再次导入的 VS Code JSON。
     ExportTheme,
+    /// **切片 F4（ROADMAP §4.6）**：`Ctrl+Alt+P` / `文件 > 打印…` —— 打印当前文档。
+    ///
+    /// 带的是**没有参数**：文档、选区、路径都在主线程的 `WindowRun` 里，
+    /// 而 `wnd_proc` 拿不到它（与 `Save` / `CopyFullPath` 同一条纪律）。
+    /// 真正的对话框与分页在 [`print_document`]。
+    Print,
+    /// **切片 F4**：`Ctrl+Alt+I` / 命令面板 / 点状态栏字节段 —— 文件摘要。
+    ///
+    /// 只读前 1 MiB（`summary::SCAN_LIMIT`），结果写进状态栏；不弹独立窗口。
+    DocumentSummary,
     /// **切片 E3**：`Ctrl+\` / `Ctrl+Shift+\` —— 开/关双视图（左右 / 上下）。
     ///
     /// # 为什么是 `Ctrl+\`
@@ -16782,6 +17190,22 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
     // 否则开着 Find All 时按 `Ctrl+Alt+M` 会命中那一条。
     if ctrl && alt && vk == K::VK_M.0 {
         return vec![ScrollOp::ToggleMinimap];
+    }
+    // **切片 F4**：`Ctrl+Alt+P` —— 打印；`Ctrl+Alt+I` —— 文件摘要。
+    //
+    // # 为什么不抢 `Ctrl+P`
+    //
+    // `Ctrl+P` 在本项目里是**快速打开**（批次 2.2 起），而 Windows 惯例是打印。
+    // 这里按「不抢既有键位」的原则让路，把打印放到 `Ctrl+Alt+P` 并在 README
+    // 的键位表里写明。摘要用 `Ctrl+Alt+I`（I = information），两者都不与
+    // 既有的 `Ctrl+Alt` 族冲突（M / F / S / ↑ / ↓ 已占用）。
+    //
+    // 位置与 `Ctrl+Alt+M` 并列：它们不占字符通道，也不该被搜索条 / 面板吞掉。
+    if ctrl && alt && vk == K::VK_P.0 {
+        return vec![ScrollOp::Print];
+    }
+    if ctrl && alt && vk == K::VK_I.0 {
+        return vec![ScrollOp::DocumentSummary];
     }
     // **切片 A1**：`Ctrl+Alt+F` —— Find All。排在搜索条拦截之前，因为它要
     // **带走**搜索条的模式（见 `open_findall`）。
@@ -18335,6 +18759,9 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
         ScrollOp::NextTheme => cycle_theme(hwnd),
         ScrollOp::ImportTheme => import_theme_dialog(hwnd, run),
         ScrollOp::ExportTheme => export_theme_dialog(hwnd, run),
+        // ── 切片 F4：打印 / 文件摘要 ───────────────────────────────────
+        ScrollOp::Print => print_document(hwnd, run),
+        ScrollOp::DocumentSummary => document_summary(hwnd, run),
         // ── 批次 1.2：标签 ─────────────────────────────────────────────
         ScrollOp::CycleTab { forward } => {
             let _ = cycle_tab(hwnd, run, forward);
@@ -19875,6 +20302,12 @@ fn status_segment_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32) -> bool
     let t = text.trim();
     if t.starts_with("行 ") {
         open_prompt(hwnd);
+    } else if t.ends_with(" 字节") {
+        // **切片 F4**：状态栏的字节段是「文件摘要」的第二个同源入口
+        // （与命令面板 / `Ctrl+Alt+I` 同一条 `Command::DocumentSummary`）。
+        // 判据是**结尾**的「 字节」：状态栏只在这一段用这个词形，而摘要自己
+        // 写的是「字节（无 BOM）」/「字节（含 BOM…）」，不会反过来命中。
+        run_op(hwnd, run, ScrollOp::DocumentSummary);
     } else if matches!(
         t,
         "UTF-8"
@@ -21886,12 +22319,25 @@ fn clear_backup_notice() {
 
 /// 记住一条保存状态（`None` = 清掉）。
 fn set_save_status(text: Option<String>) {
+    set_save_status_for(text, 5);
+}
+
+/// **切片 F4**：停留更久的一条状态（摘要 / 打印结果）——20 秒。
+///
+/// 与 [`set_save_status`] 共用同一个槽位与同一套到期清理（`poll_status`），
+/// 区别只是时限：摘要里有一串数字，5 秒不够读完。
+fn set_save_status_long(text: String) {
+    set_save_status_for(Some(text), 20);
+}
+
+/// [`set_save_status`] / [`set_save_status_long`] 的公共落点。
+fn set_save_status_for(text: Option<String>, seconds: u64) {
     with_cell(|c| {
         if let Some(s) = c.state.as_mut() {
             // **E08**：任何新提示都重新计时；持续进度会不断刷新它。
-            s.status_deadline = text
-                .as_ref()
-                .map(|_| std::time::Instant::now() + std::time::Duration::from_secs(5));
+            s.status_deadline = text.as_ref().map(|_| {
+                std::time::Instant::now() + std::time::Duration::from_secs(seconds)
+            });
             s.save_status = text;
         }
     });
@@ -28931,6 +29377,8 @@ mod tests {
     #[test]
     fn changing_roots_and_closing_the_tree_stop_the_old_watch() {
         let gate = with_cell_test();
+        // 换根 / 关树都会经 `RealFs` 读目录；与「启动零读目录」共用锁。
+        let _fs = crate::filetree::real_fs_lock();
         let file = projectdocs_testutil::TempPath::with_ext(
             "shell/app", "tree-watch-root-source", ".txt", b"x\n",
         );
@@ -33511,6 +33959,8 @@ mod tests {
     #[test]
     fn opening_a_sidebar_in_focus_mode_leaves_focus_first() {
         let gate = with_cell_test();
+        // 专注模式下打开左侧栏会经 `RealFs` 读目录；与「启动零读目录」共用锁。
+        let _fs = crate::filetree::real_fs_lock();
         let _view = ViewGuard::new();
         let file = projectdocs_testutil::TempPath::with_ext(
             "shell/app",
@@ -34259,9 +34709,14 @@ mod tests {
 
     #[test]
     fn workspace_session_restores_positions_folds_and_reports_missing_files() {
+        // 恢复的会话里 preview 是开的 → 恢复过程会读预览字节（`PREVIEW_READS`）；
+        // 先拿预览锁（早于 outline / CELL，与其它预览测试同一条顺序）。
+        let _reads = crate::preview::reads_lock();
         // `OUTLINE_READS` 是进程级计数器：本测试真读一次，必须与启动路径的零读取断言串行。
         let _serial = crate::outline::outline_reads_lock();
         let gate = with_cell_test();
+        // 会话恢复会经 `open_workspace` 读目录（`RealFs`）；与「启动零读目录」共用锁。
+        let _fs = crate::filetree::real_fs_lock();
         let _wrap = WrapPrefGuard::new();
         set_wrap_pref(WrapPref::Off);
         let old_restore = restore_session_enabled();
@@ -44628,6 +45083,214 @@ mod f3_app_tests {
         let status = save_status();
         assert!(status.contains("主题没有导出"), "{status}");
         assert!(!missing_parent.exists());
+        drop(gate);
+    }
+
+    // ── 切片 F4（ROADMAP §4.6）：打印 / 文件摘要 ─────────────────────────
+
+    /// 文档的四个事实：脏 / 版本 / 字节数 / 撤销深度。
+    fn doc_facts(run: &mut WindowRun) -> (bool, u64, u64, usize) {
+        let buf = run.documents.active_mut().expect("测试必须有一个文档");
+        let doc = buf.opened.doc.as_mut().expect("文档必须打开成功");
+        (doc.is_dirty(), doc.revision(), doc.len(), doc.undo_depth())
+    }
+
+    /// 摘要与文档 / 状态栏同源：行数 = `Document::total_lines`，字节 = `len`，
+    /// 并且**不把文档弄脏**。
+    #[test]
+    fn summary_matches_the_document_counts_and_leaves_it_clean() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/f4-summary",
+            "doc",
+            ".txt",
+            "hello world\n你好\n".as_bytes(),
+        );
+        let mut run = run_with_one_document(&file);
+        install_state(&run);
+        let (lines, bytes) = {
+            let buf = run.documents.active_mut().unwrap();
+            let doc = buf.opened.doc.as_mut().unwrap();
+            (doc.total_lines().0, doc.len())
+        };
+        let before = doc_facts(&mut run);
+
+        document_summary(hwnd_null(), &mut run);
+
+        let text = save_status();
+        assert!(text.starts_with("摘要："), "{text}");
+        assert!(text.contains(&format!("{lines} 行")), "{text}");
+        assert!(text.contains("13 字符"), "{text}");
+        assert!(text.contains("4 词"), "{text}");
+        assert!(text.contains(&format!("{bytes} 字节（无 BOM）")), "{text}");
+        assert!(text.contains("干净"), "{text}");
+        assert_eq!(doc_facts(&mut run), before, "摘要不许改文档（脏 / 版本 / 字节 / 撤销）");
+        drop(gate);
+    }
+
+    /// 大文件只读前 1 MiB，并明确标「已截断」。
+    #[test]
+    fn summary_is_bounded_to_one_mebibyte_and_says_truncated() {
+        let gate = with_cell_test();
+        // 8 MiB：如果摘要读全文，这里的 `delta` 会是 8 MiB，断言必红。
+        let content = vec![b'a'; 8 * 1024 * 1024];
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/f4-summary-big",
+            "big",
+            ".txt",
+            &content,
+        );
+        let mut run = run_with_one_document(&file);
+        install_state(&run);
+        let read_before = {
+            let buf = run.documents.active_mut().unwrap();
+            buf.opened.doc.as_mut().unwrap().read_bytes()
+        };
+
+        document_summary(hwnd_null(), &mut run);
+
+        let read_after = {
+            let buf = run.documents.active_mut().unwrap();
+            buf.opened.doc.as_mut().unwrap().read_bytes()
+        };
+        let delta = read_after - read_before;
+        // 摘要本身只读 1 MiB；`finish_print` 之后的状态栏刷新又会为坏光标所在行
+        // 读**一个** 64 KiB 窗口（`DocSource::read` 的既有上界，与文件大小无关）。
+        let budget = crate::summary::SCAN_LIMIT + u64::from(crate::caret::ROW_READ);
+        assert!(
+            delta <= budget,
+            "摘要路径读了 {delta} 字节，超过 {budget}（= 1 MiB + 一个光标行窗口）"
+        );
+        assert!(delta >= crate::summary::SCAN_LIMIT, "至少要真的读一次 1 MiB 前缀");
+        let text = save_status();
+        assert!(text.contains("已截断"), "{text}");
+        assert!(text.contains("只统计前 1 MiB"), "{text}");
+        drop(gate);
+    }
+
+    /// 打印一页**不修改文档**：脏 / 版本 / 字节 / 撤销深度都不变；只读这一页的行。
+    #[test]
+    fn printing_a_page_does_not_touch_the_document() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/f4-print",
+            "doc",
+            ".txt",
+            b"one\ntwo\nthree\n",
+        );
+        let mut run = run_with_one_document(&file);
+        install_state(&run);
+        let info = print_info(&mut run).expect("打印信息");
+        assert_eq!(info.total_lines, 3);
+        assert!(!info.indexed);
+        assert_eq!(info.selection, None);
+        let metrics = crate::print::Metrics::a4_at_96dpi(13, 16, 8);
+        let settings = crate::print::Settings::default();
+        let plan = crate::print::plan(&settings, &metrics, info.total_lines, crate::print::Range::new(0, info.total_lines));
+        let before = doc_facts(&mut run);
+        let read_before = run
+            .documents
+            .active_mut()
+            .unwrap()
+            .opened
+            .doc
+            .as_mut()
+            .unwrap()
+            .read_bytes();
+
+        let content = render_page_content(&mut run, &plan, 0, &info).expect("页内容");
+
+        assert_eq!(content.lines.len(), 3);
+        assert!(content.lines.iter().all(|l| !l.missing));
+        assert!(
+            content.header.contains("doc-") && content.header.contains(" — "),
+            "页眉必须是「文件名 — 完整路径」：{}",
+            content.header
+        );
+        assert_eq!(content.footer, "第 1 / 共 1 页");
+        assert_eq!(doc_facts(&mut run), before, "打印不许改文档");
+        let read_after = run
+            .documents
+            .active_mut()
+            .unwrap()
+            .opened
+            .doc
+            .as_mut()
+            .unwrap()
+            .read_bytes();
+        assert!(
+            read_after - read_before <= 3 * u64::from(crate::print::LINE_BYTE_CAP),
+            "一页只该读这几行、每行有 8 KiB 上界"
+        );
+        drop(gate);
+    }
+
+    /// 六个 `print.*` 键真的进了打印设置（页眉页脚 / 纸型 / 边距 / 字号 / 行号）。
+    #[test]
+    fn print_settings_map_every_key_from_the_settings_file() {
+        let file = crate::settings::Settings::parse(
+            "print.paper=letter\nprint.margins=wide\nprint.font_size=14\n\
+             print.header=false\nprint.footer=false\nprint.line_numbers=true\n",
+        );
+        let settings = print_settings_from(Some(&file));
+        assert_eq!(settings.paper, crate::print::Paper::Letter);
+        assert_eq!(settings.margins, crate::print::MarginPreset::Wide);
+        assert_eq!(settings.font_pt, 14);
+        assert!(!settings.header);
+        assert!(!settings.footer);
+        assert!(settings.line_numbers);
+        // 没有设置文件时就是文档里写的默认值。
+        let defaults = print_settings_from(None);
+        assert_eq!(defaults, crate::print::Settings::default());
+    }
+
+    /// 键位：`Ctrl+Alt+P` 打印、`Ctrl+Alt+I` 摘要；`Ctrl+P` **仍然是快速打开**。
+    #[test]
+    fn print_and_summary_keys_do_not_steal_quick_open() {
+        let _gate = with_cell_test();
+        use windows::Win32::UI::Input::KeyboardAndMouse as K;
+        assert_eq!(
+            key_ops(K::VK_P.0, true, false, true, false),
+            vec![ScrollOp::Print],
+            "Ctrl+Alt+P 是打印"
+        );
+        assert_eq!(
+            key_ops(K::VK_I.0, true, false, true, false),
+            vec![ScrollOp::DocumentSummary],
+            "Ctrl+Alt+I 是文件摘要"
+        );
+        assert_eq!(
+            key_ops(K::VK_P.0, true, false, false, false),
+            vec![ScrollOp::OpenQuick],
+            "Ctrl+P 必须仍是快速打开"
+        );
+    }
+
+    /// 状态栏的字节段是摘要的第二个同源入口（与菜单 / 面板同一个 `Command`）。
+    #[test]
+    fn the_status_bar_byte_segment_opens_the_summary() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/f4-status",
+            "doc",
+            ".txt",
+            b"abc\n",
+        );
+        let mut run = run_with_one_document(&file);
+        install_state(&run);
+        let rect = crate::chrome::Rect {
+            left: 0,
+            top: 500,
+            right: 120,
+            bottom: 600,
+        };
+        with_cell(|c| {
+            c.state.as_mut().unwrap().status_segments = vec![(rect, "4 字节".to_string())];
+        });
+        assert!(status_segment_click(hwnd_null(), &mut run, 10, 520));
+        let text = save_status();
+        assert!(text.starts_with("摘要："), "{text}");
+        assert!(text.contains("1 行"), "{text}");
         drop(gate);
     }
 }

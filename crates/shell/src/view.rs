@@ -59,11 +59,12 @@
 use windows::Win32::Foundation::{COLORREF, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateFontIndirectW, CreatePen, CreateSolidBrush, DeleteDC, DeleteObject,
-    DrawTextW, ExtTextOutW, FillRect, GetStockObject, GetTextExtentPoint32W, GetTextMetricsW,
-    LineTo, MoveToEx, SelectObject, SetBkMode, SetTextColor, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
-    DT_NOPREFIX, DT_PATH_ELLIPSIS, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HDC, HGDIOBJ, LOGFONTW,
-    NULL_BRUSH, PS_SOLID, TEXTMETRICW, TRANSPARENT, StretchDIBits, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
+    DrawTextW, ExtTextOutW, FillRect, GetDeviceCaps, GetStockObject, GetTextExtentPoint32W,
+    GetTextMetricsW, LineTo, MoveToEx, SelectObject, SetBkMode, SetTextColor, DT_CENTER,
+    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_PATH_ELLIPSIS, DT_RIGHT, DT_SINGLELINE, DT_VCENTER,
+    HDC, HGDIOBJ, HORZRES, LOGFONTW, LOGPIXELSX, LOGPIXELSY, NULL_BRUSH, PS_SOLID, TEXTMETRICW,
+    TRANSPARENT, VERTRES, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+    SRCCOPY,
 };
 
 use crate::theme::Theme;
@@ -7183,6 +7184,155 @@ fn push_grouped(out: &mut String, value: u64) {
     }
 }
 
+// ── 切片 F4（ROADMAP §4.6）：打印页面的 GDI 薄层 ───────────────────────────
+//
+// 分页、页眉页脚、长行截断全部在 `crate::print`（零 Win32）。这里只做一件事：
+// 把 `print::PageContent` 画进**任意** DC。于是同一条绘制路径既服务打印机
+// （`app::print_to_printer` 的打印 DC），也服务像素测试（内存 DIB）——
+// 像素断言因此证明的是**真的那一页**，而不是另一个「测试专用」的绘制函数。
+
+/// 纸面底色（白）。
+const PRINT_PAPER: u32 = 0x00FF_FFFF;
+/// 纸面墨色（黑）。打印固定黑白：主题转灰度是另一件事，F4 不做。
+const PRINT_INK: u32 = 0x0000_0000;
+/// 页眉 / 页脚分隔线（中灰，1 px）。
+const PRINT_RULE: u32 = 0x0080_8080;
+
+/// 打印页的字体度量：纸张尺寸 / DPI / 行高 / 字宽。
+///
+/// 输入是**打印机 DC**（`PrintDlgW` 返回的那个）与打印设置。字体高度按
+/// `pt × DPI / 72` 换算，行高 / 字宽用 `GetTextMetricsW` 真量 —— 与正文
+/// （`measure_body_font`）同一个口径，只是字号来自 `print.font_size`。
+pub fn print_metrics(hdc: HDC, settings: &crate::print::Settings) -> crate::print::Metrics {
+    let settings = settings.clamped();
+    // SAFETY: hdc 来自 PrintDlgW（带 PD_RETURNDC）或内存 DC，调用期间有效。
+    let dpi_x = unsafe { GetDeviceCaps(Some(hdc), LOGPIXELSX) }.max(1);
+    let dpi_y = unsafe { GetDeviceCaps(Some(hdc), LOGPIXELSY) }.max(1);
+    let page_w = unsafe { GetDeviceCaps(Some(hdc), HORZRES) }.max(0);
+    let page_h = unsafe { GetDeviceCaps(Some(hdc), VERTRES) }.max(0);
+    let font_h = ((settings.font_pt * dpi_y + 36) / 72).max(1);
+    // 字体在**内存 DC** 上量：量字体不该往打印任务里塞 GDI 对象（也不该要求
+    // 已经 `StartDoc`）。与 `measure_body_font_uncached` 同一形状。
+    let family = font_metrics().family;
+    let measured = Font::new(family, -font_h, true).and_then(|font| {
+        // SAFETY: 内存 DC 与字体都在本函数内成对释放。
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            if dc.0.is_null() {
+                return None;
+            }
+            let old = SelectObject(dc, font.0);
+            let mut tm = TEXTMETRICW::default();
+            let ok = GetTextMetricsW(dc, &mut tm).as_bool();
+            SelectObject(dc, old);
+            let _ = DeleteDC(dc);
+            (ok && tm.tmHeight > 0 && tm.tmAveCharWidth > 0)
+                .then_some((tm.tmHeight, tm.tmAveCharWidth))
+        }
+    });
+    let (line_h, char_w) = measured.unwrap_or((font_h + font_h / 2, (font_h * 7 / 16).max(1)));
+    crate::print::Metrics {
+        page_w,
+        page_h,
+        dpi_x,
+        dpi_y,
+        font_h,
+        line_h,
+        char_w,
+    }
+}
+
+/// 把**一页**画到 DC 上（打印机或内存 DIB 都可以）。返回画出来的正文行数。
+///
+/// # 画什么，按顺序
+///
+/// ```text
+/// ① 整张纸铺白（PRINT_PAPER）
+/// ② 页眉文字（左对齐，单行）
+/// ③ 页眉分隔线（1 px 中灰）── 这条就是「分页线」：正文永远在它下面
+/// ④ 正文：每行一个矩形，行号（可选）右对齐 + 文字左对齐
+/// ⑤ 页脚分隔线（1 px 中灰）
+/// ⑥ 页脚文字「第 N / 共 M 页」（右对齐）
+/// ```
+///
+/// 坐标全部来自 [`crate::print::Geometry`]，本函数**一个坐标都不算** —— 与
+/// `draw_close_dialog` 同一条纪律：算错一处就会「预览一页、打出来两页」。
+pub fn draw_print_page(
+    hdc: HDC,
+    plan: &crate::print::Plan,
+    content: &crate::print::PageContent,
+) -> usize {
+    let g = &plan.geometry;
+    let Some(paper) = Brush::solid(PRINT_PAPER) else {
+        return 0;
+    };
+    let Some(rule) = Brush::solid(PRINT_RULE) else {
+        return 0;
+    };
+    let Some(font) = Font::new(font_metrics().family, -g.font_h.max(1), true) else {
+        return 0;
+    };
+    let rect = |r: crate::chrome::Rect| RECT {
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
+    };
+    let _ = fill(hdc, &paper, rect(g.page));
+    // SAFETY: hdc 由调用方保证有效（BeginPaint / 打印 DC / 内存 DIB 的 DC）；
+    // 字体与画刷都在本函数内成对 Select/还原。
+    unsafe {
+        let old = SelectObject(hdc, font.0);
+        let _ = SetBkMode(hdc, TRANSPARENT);
+        let _ = SetTextColor(hdc, COLORREF(PRINT_INK));
+        let single = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
+        if let (Some(r), header) = (g.header, content.header.as_str()) {
+            let mut text = to_wide(header);
+            let mut rc = rect(r);
+            let _ = DrawTextW(hdc, &mut text, &mut rc, single | DT_LEFT);
+        }
+        if let Some(r) = g.header_rule {
+            let _ = fill(hdc, &rule, rect(r));
+        }
+        let gutter = if g.line_numbers { g.gutter } else { 0 };
+        for (i, line) in content.lines.iter().enumerate() {
+            let top = g.body.top + i as i32 * g.line_h;
+            if top + g.line_h > g.body.bottom {
+                // 几何算出的行数应当正好放下；真的放不下也不画到页脚上。
+                break;
+            }
+            if g.line_numbers {
+                let mut number = to_wide(&format!("{}", line.number + 1));
+                let mut rc = RECT {
+                    left: g.body.left,
+                    top,
+                    right: g.body.left + gutter - g.char_w / 2,
+                    bottom: top + g.line_h,
+                };
+                let _ = DrawTextW(hdc, &mut number, &mut rc, single | DT_RIGHT);
+            }
+            let mut text = to_wide(&line.text);
+            let mut rc = RECT {
+                left: g.body.left + gutter,
+                top,
+                right: g.body.right,
+                bottom: top + g.line_h,
+            };
+            let _ = DrawTextW(hdc, &mut text, &mut rc, single | DT_LEFT);
+        }
+        if let Some(r) = g.footer_rule {
+            let _ = fill(hdc, &rule, rect(r));
+        }
+        if let (Some(r), footer) = (g.footer, content.footer.as_str()) {
+            let mut text = to_wide(footer);
+            let mut rc = rect(r);
+            let _ = DrawTextW(hdc, &mut text, &mut rc, single | DT_RIGHT);
+        }
+        SelectObject(hdc, old);
+    }
+    content.lines.len()
+}
+
 #[cfg(test)]
 mod pixel_tests;
 
@@ -7192,6 +7342,11 @@ mod pixel_tests;
 /// 画得对不对」，本文件测「**自绘标题行有没有真的画出来**」。
 #[cfg(test)]
 mod chrome_pixel_tests;
+
+/// **切片 F4**：打印页的像素验收（一页真的画进内存 DIB，再断言页眉 / 正文 /
+/// 页脚 / 分页线的墨迹与边距的留白）。
+#[cfg(test)]
+mod print_pixel_tests;
 
 #[cfg(test)]
 mod tests {

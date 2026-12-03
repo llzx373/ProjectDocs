@@ -289,7 +289,7 @@
 
 ## 10. 一致性验收（代码 ⇄ 文档）
 
-当前 **47 个 schema 键**，其中 **46 个可以在页面上直接改**（`keymap.custom` 是文本，
+当前 **53 个 schema 键**，其中 **52 个可以在页面上直接改**（`keymap.custom` 是文本，
 页面只读显示摘要、在设置文件里改）。下面两条守卫测试把「文档 / 页面 / schema」钉在
 一起，任何一边多一个或少一个都会红。
 
@@ -306,7 +306,7 @@ P1–P4 与 P5/P6 的主要步骤落地后，**每一个 schema 键**都被下�
 
 | 时机 | 键 | 验证 |
 |---|---|---|
-| 立即生效 | `theme` / `wrap` / `mouse_wheel_lines` / `caret_blink_ms` / `show_line_numbers` / `scrollbar.width` / `backup_on_exit` / `backup_keep_days` / `trim_trailing_whitespace_on_save` / `ensure_final_newline` / `auto_save` / `auto_save_ms` / `recent.max` / `tree.refresh_on_activate` / `search.default_*` / `tabs.close_button` / `sidebar.width` / `preview.width` / `preview.sync_scroll` / `search.max_hits` / `tabs.show_single` / `tabs.max_visible` / `tree.respect_gitignore` / `outline.max_bytes` / `sidebar.show_hidden` / `window.remember_geometry` / `search.context_lines` / `search.project_max_files` / `search.project_max_bytes` | 每个键一条「页面改值 → 全局立即变 → 落盘」的 app 级测试（`settings_edit_*_applies_immediately`） |
+| 立即生效 | `theme` / `wrap` / `mouse_wheel_lines` / `caret_blink_ms` / `show_line_numbers` / `scrollbar.width` / `backup_on_exit` / `backup_keep_days` / `trim_trailing_whitespace_on_save` / `ensure_final_newline` / `auto_save` / `auto_save_ms` / `recent.max` / `tree.refresh_on_activate` / `search.default_*` / `tabs.close_button` / `sidebar.width` / `preview.width` / `preview.sync_scroll` / `search.max_hits` / `tabs.show_single` / `tabs.max_visible` / `tree.respect_gitignore` / `outline.max_bytes` / `sidebar.show_hidden` / `window.remember_geometry` / `search.context_lines` / `search.project_max_files` / `search.project_max_bytes` / `print.paper` / `print.margins` / `print.font_size` / `print.header` / `print.footer` / `print.line_numbers` | 每个键一条「页面改值 → 全局立即变 → 落盘」的 app 级测试（`settings_edit_*_applies_immediately`；打印六项由 `print_settings_map_every_key_from_the_settings_file` 与 `apply_labels_are_stable` 覆盖） |
 | 重启生效 | `show_status_bar` / `font.size` / `font.line_height` / `font.family` / `restore_session` / `keymap.custom` | 页面标「需重启」+ `startup_prefs` 测试 |
 | 下次打开 | `indent.style` / `indent.width` / `save_encoding_target` / `save_eol_target` | `save_format::defaults_from_settings` 测试 |
 | 下次保存 | `convert_limit_mb` | `resolve_convert_limit*` 测试 |

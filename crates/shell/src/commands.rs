@@ -222,6 +222,12 @@ pub enum Command {
     ImportTheme,
     /// **切片 F3**：把当前主题导出成可再次导入的 VS Code JSON。
     ExportTheme,
+    /// **切片 F4（ROADMAP §4.6）**：打印当前文档（系统打印对话框 + 自绘分页）。
+    ///
+    /// PDF 走同一台「Microsoft Print to PDF」打印机 —— 不引入 PDF 库。
+    Print,
+    /// **切片 F4**：文件摘要（行 / 字符 / 词 / 字节），显示在状态栏。
+    DocumentSummary,
 }
 
 /// 一个键位组合（虚拟键码 + 三个修饰键）。
@@ -410,7 +416,7 @@ pub fn meta(command: Command) -> &'static CommandMeta {
 /// `Home`=0x24，`End`=0x23，`↑`=0x26，`↓`=0x28，`F3`=0x72，`F4`=0x73，
 /// `F6`=0x75。`Alt+F4` 的真实路径是 `WM_SYSKEYDOWN` → `DefWindowProcW`，
 /// 这里保留它只是为了菜单显示（`key` 是 `None`，见 [`Command::Quit`] 的条目）。
-static TABLE: [CommandMeta; 89] = [
+static TABLE: [CommandMeta; 91] = [
     CommandMeta {
         command: Command::SaveEncodingUtf8,
         label: "保存格式：编码 UTF-8",
@@ -1067,6 +1073,30 @@ static TABLE: [CommandMeta; 89] = [
         key: None,
         in_search_only: false,
     },
+    // ── 切片 F4（ROADMAP §4.6）：打印 / 文件摘要 ────────────────────────
+    //
+    // `Ctrl+P` 在本项目里是**快速打开**（Windows 惯例让步于既有键位，README 的
+    // 键位表写明这一点）—— 打印因此用 `Ctrl+Alt+P`。摘要用 `Ctrl+Alt+I`
+    // （I = information / info），两者都避开了既有的 `Ctrl+Alt` 族：
+    // `Ctrl+Alt+M`（minimap）、`Ctrl+Alt+F`（Find All）、`Ctrl+Alt+S`（同步滚动）、
+    // `Ctrl+Alt+↑/↓`（加光标）。
+    //
+    // 摘要**不进任何主菜单**：文件菜单已有 15 项（`menu::tests` 的 15 项上界），
+    // 而它的两个同源入口是命令面板与状态栏（点字节段）—— 见 README 键位表。
+    CommandMeta {
+        command: Command::Print,
+        label: "打印…",
+        accel: "Ctrl+Alt+P",
+        key: Some(KeyChord::ctrl_alt(0x50)),
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::DocumentSummary,
+        label: "文件摘要（行 / 字符 / 词 / 字节）",
+        accel: "Ctrl+Alt+I",
+        key: Some(KeyChord::ctrl_alt(0x49)),
+        in_search_only: false,
+    },
 ];
 
 /// 一张命令现在能不能用的**纯数据**快照。
@@ -1265,6 +1295,9 @@ pub fn enabled(command: Command, ctx: &CommandContext) -> bool {
         // **切片 F3**：主题导入 / 导出不依赖文档 —— 空窗口同样可以导入一套配色
         // 再导出；文件对话框自己会处理取消与读失败。
         Command::ImportTheme | Command::ExportTheme => true,
+        // **切片 F4**：打印与摘要都要一份**能读的文档**（打开失败 / 二进制档不算）。
+        // 只读文档照常可打、可统计 —— 它们不写字节。
+        Command::Print | Command::DocumentSummary => ctx.has_doc,
     }
 }
 
@@ -1362,6 +1395,8 @@ pub fn disabled_reason(command: Command, ctx: &CommandContext) -> Option<&'stati
         Command::CloseOtherTabs => crate::tabmanage::Scope::Others.empty_reason(),
         Command::CloseTabsToLeft => crate::tabmanage::Scope::Left.empty_reason(),
         Command::CloseTabsToRight => crate::tabmanage::Scope::Right.empty_reason(),
+        // **切片 F4**：打印 / 摘要没有文档时给同一句原因。
+        Command::Print | Command::DocumentSummary => "没有可打印 / 可统计的文档",
         Command::TogglePinTab => "没有当前文档",
         Command::ReopenClosedTab => "没有最近关闭的标签（重开栈不跨会话）",
         _ => "当前没有可用的文档",
@@ -1589,6 +1624,9 @@ impl Command {
             // ── 切片 F3：主题导入 / 导出 ───────────────────────────────
             Command::ImportTheme => vec![ScrollOp::ImportTheme],
             Command::ExportTheme => vec![ScrollOp::ExportTheme],
+            // ── 切片 F4：打印 / 文件摘要 ───────────────────────────────
+            Command::Print => vec![ScrollOp::Print],
+            Command::DocumentSummary => vec![ScrollOp::DocumentSummary],
         }
     }
 }
@@ -1702,7 +1740,8 @@ mod tests {
         // 加一个命令而忘了给表 / `ops()` 时，这里会红。
         // **切片 F2**：82 → 87（全屏 / 专注 / 放大 / 缩小 / 重置）。
         // **切片 F3**：87 → 89（导入主题 / 导出当前主题）。
-        assert_eq!(TABLE.len(), 89);
+        // **切片 F4**：89 → 91（打印 / 文件摘要）。
+        assert_eq!(TABLE.len(), 91);
         let mut seen = Vec::new();
         for m in table() {
             assert!(
@@ -1869,6 +1908,8 @@ mod tests {
             Command::ZoomOut, Command::ZoomReset,
             // **切片 F3**：主题导入 / 导出两条。
             Command::ImportTheme, Command::ExportTheme,
+            // **切片 F4**：打印 / 文件摘要两条。
+            Command::Print, Command::DocumentSummary,
         ];
         assert_eq!(all.len(), TABLE.len());
         for c in all {
@@ -1960,6 +2001,36 @@ mod tests {
         for (keys, why) in MENU_LESS_KEYS {
             assert!(!keys.is_empty() && !why.is_empty());
         }
+    }
+
+    /// **切片 F4**：打印 / 摘要要有文档、只读文档同样可用、键位与文案固定。
+    #[test]
+    fn print_and_summary_are_available_whenever_a_document_is() {
+        let mut c = ctx();
+        c.has_doc = true;
+        c.readonly = true;
+        assert!(enabled(Command::Print, &c), "只读文档也能打印");
+        assert!(enabled(Command::DocumentSummary, &c), "只读文档也能统计");
+        assert_eq!(meta(Command::Print).label, "打印…");
+        assert_eq!(meta(Command::Print).accel, "Ctrl+Alt+P");
+        assert_eq!(meta(Command::DocumentSummary).accel, "Ctrl+Alt+I");
+        assert_eq!(
+            Command::Print.ops(),
+            vec![crate::app::ScrollOp::Print]
+        );
+        assert_eq!(
+            Command::DocumentSummary.ops(),
+            vec![crate::app::ScrollOp::DocumentSummary]
+        );
+        // 没有文档 → 两条都禁用，并给同一句原因。
+        c.has_doc = false;
+        assert!(!enabled(Command::Print, &c));
+        assert!(!enabled(Command::DocumentSummary, &c));
+        assert_eq!(
+            disabled_reason(Command::Print, &c),
+            disabled_reason(Command::DocumentSummary, &c)
+        );
+        assert!(disabled_reason(Command::Print, &c).is_some());
     }
 
     #[test]

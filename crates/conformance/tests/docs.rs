@@ -1270,3 +1270,148 @@ fn theme_import_supports_vscode_token_colors_with_export_and_limits() {
         "SPEC 的 FR-4.4 必须写明 F3 的 VS Code tokenColors 支持"
     );
 }
+
+/// **ROADMAP 切片 F4（§4.6）**：打印 / PDF / 文件摘要。
+///
+/// # 这条测试怎么红
+///
+/// 在 F4 之前运行时 `crates/shell/src/print.rs` / `summary.rs` 不存在，`read()`
+/// 直接 fail —— 这是「打印与摘要还没实现」的可执行形式。实现之后它核对：
+///
+/// | 事实 | 代码 / 文档 |
+/// |---|---|
+/// | 分页是纯逻辑、三条上界 | `print.rs` 的 `plan` / `geometry` / `MAX_PAGES` / `LINE_BYTE_CAP` / `UNINDEXED_MAX_LINES` |
+/// | 摘要只读前 1 MiB、CJK 按字计词 | `summary.rs` 的 `SCAN_LIMIT` / `collect` / `count_text` |
+/// | GDI 薄层与平台层 | `view::draw_print_page` / `print_metrics` 与 `print_dialog` / `PrintJob` |
+/// | 打印不改文档、入口同源 | app 测试 + `Command::Print` / `DocumentSummary` |
+/// | 真像素（页眉 / 正文 / 页脚 / 分页线） | `view/print_pixel_tests.rs` |
+/// | 五份文档 + SPEC | README / USER-MANUAL / ROADMAP / CHANGELOG / SPEC |
+#[test]
+fn print_and_summary_are_documented_with_pagination_and_limits() {
+    let print = read("crates/shell/src/print.rs");
+    for needle in [
+        "pub const MAX_PAGES",
+        "pub const LINE_BYTE_CAP",
+        "pub const UNINDEXED_MAX_LINES",
+        "pub fn geometry",
+        "pub fn plan",
+        "pub fn resolve_range",
+        "pub fn page_content",
+        "pub fn fit_line",
+        "pub fn status_text",
+        "pub enum Outcome",
+    ] {
+        assert!(print.contains(needle), "print.rs 缺少 `{needle}`");
+    }
+    let summary = read("crates/shell/src/summary.rs");
+    for needle in [
+        "pub const SCAN_LIMIT",
+        "pub fn collect",
+        "pub fn count_text",
+        "is_cjk_word_char",
+    ] {
+        assert!(summary.contains(needle), "summary.rs 缺少 `{needle}`");
+    }
+    let view = read("crates/shell/src/view.rs");
+    for needle in ["pub fn draw_print_page", "pub fn print_metrics"] {
+        assert!(view.contains(needle), "view.rs 缺少 `{needle}`");
+    }
+    let platform = read("crates/platform/src/win32.rs");
+    for needle in [
+        "pub fn print_dialog",
+        "pub struct PrintJob",
+        "pub enum PrintChoice",
+        "StartDocW",
+        "AbortDoc",
+    ] {
+        assert!(platform.contains(needle), "platform win32.rs 缺少 `{needle}`");
+    }
+    let app = read("crates/shell/src/app.rs");
+    for needle in [
+        "fn print_document",
+        "fn document_summary",
+        "fn print_settings_from",
+        "fn render_page_content",
+        "ScrollOp::Print",
+        "ScrollOp::DocumentSummary",
+    ] {
+        assert!(app.contains(needle), "app.rs 缺少 `{needle}`");
+    }
+    for test in [
+        "summary_matches_the_document_counts_and_leaves_it_clean",
+        "summary_is_bounded_to_one_mebibyte_and_says_truncated",
+        "printing_a_page_does_not_touch_the_document",
+        "print_settings_map_every_key_from_the_settings_file",
+        "print_and_summary_keys_do_not_steal_quick_open",
+        "the_status_bar_byte_segment_opens_the_summary",
+    ] {
+        assert!(app.contains(test), "缺少打印 / 摘要 app 层测试：{test}");
+    }
+    let commands = read("crates/shell/src/commands.rs");
+    for needle in ["Command::Print", "Command::DocumentSummary", "Ctrl+Alt+P", "Ctrl+Alt+I"] {
+        assert!(commands.contains(needle), "命令表缺少 `{needle}`");
+    }
+    let menu = read("crates/shell/src/menu.rs");
+    assert!(
+        menu.contains("Command::Print"),
+        "文件菜单必须有打印项（切片 F4）"
+    );
+    let pixels = read("crates/shell/src/view/print_pixel_tests.rs");
+    for test in [
+        "a_page_has_header_body_footer_and_two_rules",
+        "margins_stay_blank_even_with_a_very_long_line",
+        "page_two_prints_the_lines_page_one_left_out",
+        "line_numbers_only_touch_the_gutter",
+        "an_empty_document_prints_rules_but_no_body_ink",
+    ] {
+        assert!(pixels.contains(test), "缺少打印像素断言：{test}");
+    }
+
+    let readme = read("README.md");
+    let row = readme
+        .lines()
+        .find(|line| line.starts_with('|') && line.contains("打印 / PDF / 文件摘要"))
+        .expect("README 能力表必须有一行打印 / PDF / 文件摘要（F4）");
+    for needle in [
+        "已实现",
+        "F4",
+        "Ctrl+Alt+P",
+        "Ctrl+Alt+I",
+        "Microsoft Print to PDF",
+        "500",
+        "1 MiB",
+    ] {
+        assert!(row.contains(needle), "README 打印 / 摘要行缺少 `{needle}`：{row}");
+    }
+    let keys = readme
+        .lines()
+        .find(|line| line.contains("`Ctrl+Alt+P`") && line.starts_with('|'))
+        .expect("README 键位表必须有 Ctrl+Alt+P");
+    assert!(keys.contains("打印"), "README 键位表的 Ctrl+Alt+P 必须写明是打印：{keys}");
+    let manual = read("docs/USER-MANUAL.md");
+    for needle in [
+        "打印、PDF 与文件摘要",
+        "Microsoft Print to PDF",
+        "Ctrl+Alt+P",
+        "Ctrl+Alt+I",
+        "已截断",
+        "没有独立摘要面板",
+    ] {
+        assert!(manual.contains(needle), "USER-MANUAL 缺少 `{needle}`");
+    }
+    let roadmap = read("ROADMAP.md");
+    assert!(
+        roadmap.contains("F4 打印/PDF/文件摘要**：✅"),
+        "ROADMAP §4.6 必须记录 F4 的已交付状态"
+    );
+    let changelog = read("CHANGELOG.md");
+    assert!(
+        changelog.contains("打印 / PDF / 文件摘要") && changelog.contains("切片 F4"),
+        "CHANGELOG 必须记录切片 F4 打印 / 文件摘要"
+    );
+    let spec = read("SPEC.md");
+    assert!(
+        spec.contains("FR-4.7") && spec.contains("Microsoft Print to PDF"),
+        "SPEC 必须有一条 F4 的打印 / 摘要需求（FR-4.7）"
+    );
+}

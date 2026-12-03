@@ -22,8 +22,15 @@ windows = { version = "0.62", features = [
     "Win32_System_SystemInformation",
     # C21：GetProcessTimes 提供进程创建 FILETIME，用于不含父进程调度延迟的 T2。
     "Win32_System_Threading",
-    # C04：IFileOpenDialog 选择工作区目录。
+    # **C04**：IFileOpenDialog 选择工作区目录。
     "Win32_System_Com",
+    # **切片 F4**：`StartDocW` / `StartPage` / `EndPage` / `EndDoc` / `AbortDoc`
+    # 与 `DOCINFOW` 在 `Win32::Storage::Xps` 里（Windows SDK 的归属如此，
+    # 不是引入了 XPS 功能）；打印 DC 本身仍在 `Win32_Graphics_Gdi`。
+    "Win32_Storage_Xps",
+    # **切片 F4**：`GlobalLock` / `GlobalUnlock` 读 `DEVNAMES` 里的打印机名字
+    # （`GlobalFree` 在 Foundation 里，已随 Foundation 打开）。
+    "Win32_System_Memory",
     "Win32_UI_HiDpi",
     "Win32_UI_WindowsAndMessaging",
     # **D03**：File > Open 的系统文件对话框（GetOpenFileNameW）。

@@ -6,6 +6,61 @@
 
 ## [未发布]
 
+### 新增：打印 / PDF / 文件摘要（ROADMAP 切片 F4 / §4.6）
+
+- **纯逻辑层** `crates/shell/src/print.rs`（零 Win32）：`Paper`（A4 210×297 mm /
+  Letter 215.9×279.4 mm，驱动不报页面时兜底）、`MarginPreset`（20 mm / 10 mm /
+  宽 30+25 mm）、`Settings`（字号 6–18 pt、页眉 / 页脚 / 行号开关）、`Metrics`、
+  `geometry`（内容矩形、页眉页脚矩形、两条 1 px 分页线、行号槽、每页行数 / 列数）、
+  `Range` / `Requested`（全部 / 选区 / 1 基页码范围）、`plan`（页数 =
+  `max(1, ceil(行数 / 每页行数))`）、`Plan::page_rows` / `footer_text` /
+  `header_text`、`PageContent` / `LineSource` / `page_content`（**只读这一页的行**）、
+  `fit_line`（Tab 展开、CJK 2 列、截断加 `…`、**不折行**）、`Outcome` /
+  `status_text`（取消 / 失败 / 无打印机 / 已发送），以及三条上界
+  `MAX_PAGES = 500` / `LINE_BYTE_CAP = 8 KiB` / `UNINDEXED_MAX_LINES = 200_000`。
+  17 条单测 + 模块文档的「红法」表。
+- **文件摘要** `crates/shell/src/summary.rs`（零 Win32、零 `Document`）：`Source`
+  trait（字节数 / 行数 / 有界前缀）、`collect`（**只读前 1 MiB**，截断标
+  `truncated`）、`count_text`（字符不含 CR / LF；词按 Unicode 空白切分，CJK 表意
+  文字 / 假名 / 谚文**按字计词**，CJK 标点当分隔符）、`Summary::status_text`
+  （行 → 字符 → 词 → 字节（含 / 不含 BOM）→ 只读 / 脏 → 截断说明）。按文档编码
+  解码（UTF-16 / GB18030 也正确），截断落在多字节字符中间时不产生多余替换字符。
+  8 条单测 + 「红法」表。
+- **GDI 薄层** `view::draw_print_page`：把一页画进**任意** DC（打印机或内存 DIB）：
+  铺白纸 → 页眉文字 → 页眉线 → 正文（可选行号槽，右对齐数字）→ 页脚线 → 页脚
+  `第 N / 共 M 页`（右对齐）。坐标全部来自 `print::Geometry`，绘制层不自己算；
+  `view::print_metrics` 用 `GetDeviceCaps`（页面 / DPI）+ `GetTextMetricsW`（行高 /
+  字宽）填 `print::Metrics`。打印固定黑白。
+- **平台层** `projectdocs_platform::print_dialog`：`PrintDlgW`（`PD_RETURNDC`，没有
+  选区时 `PD_NOSELECTION`），把 `Flags` 翻译成 `PrintRange::{All,Selection,Pages}`，
+  从 `DEVNAMES` 读打印机名字；`PrintJob` 封装 `StartDocW` / `StartPage` / `EndPage` /
+  `EndDoc`，**`Drop` 里 `AbortDoc`**（提前返回 / 失败不会堵住打印队列），最后
+  `DeleteDC`。取消（`CommDlgExtendedError == 0`）与没有打印机（`PDERR_*`）分开。
+  新增 `Win32_Storage_Xps` / `Win32_System_Memory` 两个 feature（前者只是 Windows
+  SDK 把 `StartDocW` / `DOCINFOW` 归在 XPS 模块下，不引入 XPS 功能）。
+- **入口**：`Command::Print`（`Ctrl+Alt+P`、**文件 > 打印…**、命令面板）与
+  `Command::DocumentSummary`（`Ctrl+Alt+I`、命令面板、**点状态栏的字节段**）。
+  **不抢 `Ctrl+P`**（快速打开）；文件菜单 14 → 15 项（菜单上界 15 同步）；
+  摘要**不进主菜单**（`menu::tests` 断言这一点），两个入口同源。
+- **打印不改文档**：只读 `Document::read_range` / 行索引 / 选区，不调用任何编辑
+  方法；`printing_a_page_does_not_touch_the_document` 断言脏 / 版本 / 字节数 /
+  撤销深度 / 读量。
+- **设置**：新增 `print.paper` / `print.margins` / `print.font_size` /
+  `print.header` / `print.footer` / `print.line_numbers` 六项（`Apply::Live`，
+  设置页「文件与编码」分类可改，下一次打印生效）。
+- **验收**：纯逻辑 **25 条**（`print` 16 / `summary` 9）、app 级 **6 条**
+  （摘要与文档同源且不脏、8 MiB 文件只读 1 MiB + 一个光标行窗口、打印一页不改
+  文档、六个 `print.*` 键映射、键位不抢 `Ctrl+P`、状态栏字节段打开摘要）、
+  菜单 / 命令表同源 **2 条**、内存 DIB 像素 **5 条**（页眉 / 正文 / 页脚 / 两条
+  分页线、边距留白、第 2 页行范围、行号槽、空文档），设置页 / schema 既有遍历
+  测试覆盖六个新键。
+- **边界（如实列出）**：打印走系统对话框与系统驱动（纸张由驱动决定，`print.paper`
+  只是兜底）；固定黑白、不印语法高亮；**长行截断不折行**；单次 ≤ 500 页、每行
+  ≤ 8 KiB、无行索引且 > 20 万行拒绝；PDF 不是内置导出器（走
+  「Microsoft Print to PDF」）；摘要只统计前 1 MiB（字符 / 词数是下界），显示在
+  状态栏描述槽（约 20 秒），**没有独立摘要面板**；没有「打印当前页」菜单项
+  （用系统对话框的页码范围）。
+
 ### 新增：主题导入 / 导出（ROADMAP 切片 F3 / §4.6）
 
 - **纯逻辑层** `crates/shell/src/theme_import.rs`（零 Win32、零第三方依赖）：自带极简

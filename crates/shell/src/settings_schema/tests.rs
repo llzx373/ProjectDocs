@@ -268,6 +268,13 @@ fn apply_labels_are_stable() {
                 assert_eq!(spec.apply, Apply::Live, "{}", spec.key)
             }
             "sidebar.show_hidden" => assert_eq!(spec.apply, Apply::Live, "{}", spec.key),
+            // **切片 F4**：打印六项都是「下一次打印就按新值」——立即生效。
+            "print.paper"
+            | "print.margins"
+            | "print.font_size"
+            | "print.header"
+            | "print.footer"
+            | "print.line_numbers" => assert_eq!(spec.apply, Apply::Live, "{}", spec.key),
             "keymap.custom" | "keymap.preset" => {
                 assert_eq!(spec.apply, Apply::Restart, "{}", spec.key)
             }

@@ -385,6 +385,14 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
     let (search_case, search_case_source) = pref_bool(file, "search.default_case_sensitive", false);
     let (search_whole, search_whole_source) = pref_bool(file, "search.default_whole_word", false);
     let (search_regex, search_regex_source) = pref_bool(file, "search.default_regex", false);
+    // **ROADMAP 切片 F4**：打印六项（下一次打印生效）。
+    let (print_paper, print_paper_source) = pref_enum(file, "print.paper", "a4");
+    let (print_margins, print_margins_source) = pref_enum(file, "print.margins", "normal");
+    let (print_font_size, print_font_size_source) = pref_int(file, "print.font_size", 10);
+    let (print_header, print_header_source) = pref_bool(file, "print.header", true);
+    let (print_footer, print_footer_source) = pref_bool(file, "print.footer", true);
+    let (print_line_numbers, print_line_numbers_source) =
+        pref_bool(file, "print.line_numbers", false);
 
     // ── 1. 外观 ──────────────────────────────────────────────────────────
     // 主题：环境变量给的**启动值**与屏幕上的**当前值**可能是两个（`F6` 改过）。
@@ -700,6 +708,74 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
         format!("{} 字符", projectdocs_text::longline::LONG_LINE_CHARS),
         "20000 字符",
         "单行超过它就按纯文本处理（不着色）",
+    );
+    // **ROADMAP 切片 F4（§4.6）**：打印六项。它们只影响**下一次**打印的分页 /
+    // 页眉页脚 / 行号；打印不缓存设置，改完不用重开文档。
+    b.add_raw(
+        "print.paper",
+        Category::Files,
+        display_value("print.paper", &crate::settings_schema::Value::Enum(print_paper)),
+        print_paper,
+        print_paper_source,
+        "a4",
+        "打印纸型的兜底值（A4 / Letter）；打印机驱动报告了页面大小时以驱动为准",
+        false,
+    );
+    b.add_raw(
+        "print.margins",
+        Category::Files,
+        display_value("print.margins", &crate::settings_schema::Value::Enum(print_margins)),
+        print_margins,
+        print_margins_source,
+        "normal",
+        "打印边距：标准 20 mm / 窄 10 mm / 宽（左右 30 mm、上下 25 mm）",
+        false,
+    );
+    b.add_raw(
+        "print.font_size",
+        Category::Files,
+        display_value(
+            "print.font_size",
+            &crate::settings_schema::Value::Int(print_font_size as u32),
+        ),
+        print_font_size.to_string(),
+        print_font_size_source,
+        "10",
+        "打印字号（6–18 pt）；行高按字体的真实度量算，不用屏幕上的像素行高",
+        false,
+    );
+    b.add_raw(
+        "print.header",
+        Category::Files,
+        display_value("print.header", &crate::settings_schema::Value::Bool(print_header)),
+        if print_header { "true" } else { "false" },
+        print_header_source,
+        "true",
+        "页眉：`文件名 — 完整路径`（无路径时只有文件名）",
+        false,
+    );
+    b.add_raw(
+        "print.footer",
+        Category::Files,
+        display_value("print.footer", &crate::settings_schema::Value::Bool(print_footer)),
+        if print_footer { "true" } else { "false" },
+        print_footer_source,
+        "true",
+        "页脚：`第 N / 共 M 页`（选区打印也从 1 起）",
+        false,
+    );
+    b.add_raw(
+        "print.line_numbers",
+        Category::Files,
+        display_value(
+            "print.line_numbers",
+            &crate::settings_schema::Value::Bool(print_line_numbers),
+        ),
+        if print_line_numbers { "true" } else { "false" },
+        print_line_numbers_source,
+        "false",
+        "打印时在正文左侧印行号（按总行数位数留槽）",
+        false,
     );
 
     // ── 4. 保存与备份 ────────────────────────────────────────────────────
@@ -1825,6 +1901,20 @@ pub fn display_value(key: &str, value: &crate::settings_schema::Value) -> String
         ("search.default_whole_word", Value::Bool(false)) => "关".to_string(),
         ("search.default_regex", Value::Bool(true)) => "开".to_string(),
         ("search.default_regex", Value::Bool(false)) => "关".to_string(),
+        // **ROADMAP 切片 F4**：打印六项。
+        ("print.paper", Value::Enum(name)) => crate::print::Paper::parse(name)
+            .map(|paper| paper.label().to_string())
+            .unwrap_or_else(|| name.to_string()),
+        ("print.margins", Value::Enum(name)) => crate::print::MarginPreset::parse(name)
+            .map(|preset| preset.label().to_string())
+            .unwrap_or_else(|| name.to_string()),
+        ("print.font_size", Value::Int(n)) => format!("{n} pt"),
+        ("print.header", Value::Bool(true)) => "开".to_string(),
+        ("print.header", Value::Bool(false)) => "关".to_string(),
+        ("print.footer", Value::Bool(true)) => "开".to_string(),
+        ("print.footer", Value::Bool(false)) => "关".to_string(),
+        ("print.line_numbers", Value::Bool(true)) => "开".to_string(),
+        ("print.line_numbers", Value::Bool(false)) => "关".to_string(),
         (_, other) => other.render(),
     }
 }

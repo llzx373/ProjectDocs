@@ -116,6 +116,7 @@
   正文区顶部标签栏的旧外观（逐字节保留）；`PDC_CHROME` 可代替命令行开关；
 - **默认安全阅读（C16 / RD-09）**：工作区默认只读，正文、IME、粘贴和替换均不能改文档；`--edit` 或「文件 > 允许编辑」显式解锁，`--readonly` 始终优先。`reader.default_read_only` 可保存默认偏好；主题、换行和缩进设置会跨重启读回；
 - **工作区阅读会话（C17 / RD-10）**：`restore_session=true` 时按工作区原子保存并恢复标签顺序、活动路径、光标/选区、滚动、侧栏与折叠行；最多 20 个标签、4096 条折叠，兼容旧格式，缺失文件计数提示，显式改根不会混入旧工作区；
+- **打印 / 文件摘要（ROADMAP 切片 F4 / §4.6）**：`Ctrl+Alt+P` 或 `文件 > 打印…` 走**系统打印对话框**（`PrintDlgW`），用已有的 GDI 字体度量自绘分页：页眉 `文件名 — 完整路径`、页脚 `第 N / 共 M 页`、两条 1 px 分页线；A4 / Letter 兜底、三档边距、打印字号、页眉页脚与行号都可在设置页改；范围支持全部 / 当前选区 / 页码范围（来自系统对话框）。PDF 走系统里的 **「Microsoft Print to PDF」** 打印机，不引入 PDF 库。`Ctrl+Alt+I` / 命令面板 / **点状态栏的字节段**打开**文件摘要**（行 / 字符 / 词 / 字节，含不含 BOM、只读 / 脏），只读前 1 MiB 并标「已截断」；
 - **命名会话（ROADMAP 切片 E2）**：`文件 > 保存命名会话…` / `打开命名会话…`（命令面板同源）把**当前标签集合**存成命名的 v2 文本；文件在 `%LOCALAPPDATA%\ProjectDocs\sessions\named\`，最多 50 个、单个 1 MiB、标签沿用 20 个上界；重名默认拒绝、再按一次 `Enter` 覆盖；命令面板可「导出当前会话…」到任意路径、「导入命名会话…」把副本读回来（导出 / 导入逐字搬运同一份文本）；加载失败（缺文件 / 损坏 / 根不存在 / 非法名字 / 超限）在输入条与状态栏给出原因，加载不关闭已有标签、只读工作区不产生脏状态，自动会话的按工作区恢复不受影响；
 - **安装闭环（C18 / RD-10）**：per-user 安装无需管理员；新终端可执行 `editor .`，文件夹/目录背景右键传递 `%V`，常见文本/代码类型关联到 ProjectDocs，双击即可打开。覆盖升级幂等；卸载恢复安装前的默认关联，只移除本安装器创建的 PATH/注册值和程序文件，保留用户文件、设置与日志。`installer/test-install.ps1` 在沙箱中跑完整闭环并启动真实子进程；
 - **工作区入口（C04 / RD-01；切片 E1 多根）**：`editor .` 或 `editor <目录>` 打开目录并显示欢迎页与文件树；`文件 > 打开工作区…` 使用系统目录选择器，并把工作区**换成一个根**；命令面板「添加工作区根…」把另一个目录**追加**为第 N 个顶层根（最多 16 个，重复/互相嵌套的目录被拒绝并说明原因）。多根时文件树每根一行、各自展开/监听，快速打开合并索引，项目搜索默认扫全部根并可用 `Ctrl+Shift+E` 切到某个根；目录与文件混合传入、拖放目录也可使用；首个真实文件会替换无后备的欢迎页；
@@ -159,10 +160,10 @@
   `--pipe-cmd` 可重复、参数原样传递；
 - **设置页面**（`Ctrl+,`，SETTINGS-PLAN P1/P2）：自绘模态页按 **9 个分类**列出全部设置项的
   **当前值 + 来源**（环境变量 / 设置文件 / 默认值 / 当前会话 / 内置常量 / 未接线），顶部搜索
-  按「键名 / 值 / 说明 / 分类名」过滤、分类列带匹配数；**设置页有 46 项可以直接改**（另有 `keymap.custom` 在设置文件里写、页面只读显示摘要，需重启）：
+  按「键名 / 值 / 说明 / 分类名」过滤、分类列带匹配数；**设置页有 52 项可以直接改**（另有 `keymap.custom` 在设置文件里写、页面只读显示摘要，需重启）：
   `theme` / `wrap` / `match_brackets` / `mouse_wheel_lines` / `caret_blink_ms` / `show_line_numbers` /
   `scrollbar.width` / `minimap` / `minimap.width` / `font.size` / `font.line_height`（立即生效）、`show_status_bar` / `font.family`（重启生效）、
-  `indent.style` / `indent.width` / `reader.default_read_only` / `save_encoding_target` / `save_eol_target`（下次打开生效）、`convert_limit_mb`（下次保存生效）、`backup_on_exit` / `backup_keep_days` / `trim_trailing_whitespace_on_save` / `ensure_final_newline` / `auto_save` / `auto_save_ms` / `recent.max` / `tree.refresh_on_activate` / `search.default_case_sensitive` / `search.default_whole_word` / `search.default_regex` / `tabs.close_button` / `sidebar.width` / `preview.width` / `preview.sync_scroll` / `search.max_hits` / `tabs.show_single` / `tabs.max_visible` / `tree.respect_gitignore` / `outline.max_bytes` / `sidebar.show_hidden` / `window.remember_geometry`（立即生效）、`restore_session`（重启生效）——
+  `indent.style` / `indent.width` / `reader.default_read_only` / `save_encoding_target` / `save_eol_target`（下次打开生效）、`convert_limit_mb`（下次保存生效）、`backup_on_exit` / `backup_keep_days` / `trim_trailing_whitespace_on_save` / `ensure_final_newline` / `auto_save` / `auto_save_ms` / `recent.max` / `tree.refresh_on_activate` / `search.default_case_sensitive` / `search.default_whole_word` / `search.default_regex` / `tabs.close_button` / `sidebar.width` / `preview.width` / `preview.sync_scroll` / `search.max_hits` / `tabs.show_single` / `tabs.max_visible` / `tree.respect_gitignore` / `outline.max_bytes` / `sidebar.show_hidden` / `window.remember_geometry` / `print.paper` / `print.margins` / `print.font_size` / `print.header` / `print.footer` / `print.line_numbers`（立即生效）、`restore_session`（重启生效）——
   `←→` 改值、`Backspace` 恢复默认，**即时原子写回** `settings.txt`（失败不生效、状态栏
   说明原因）；其余项如实标「未接线」或「环境变量优先」。
   完整规划见 [research/SETTINGS-PLAN.md](research/SETTINGS-PLAN.md)；
@@ -225,6 +226,18 @@
   **当前显示器的整块矩形**（含任务栏区域）并置顶，退出时还原原矩形 / 最大化 /
   样式位。`Esc` 退模式排在所有面板之后（搜索条 / 输入条 / Find All / 大纲 / 预览 /
   文件树 / 菜单先关），顺序是**先专注、后全屏**。缩放写盘失败时字号**不变**；
+- **打印 / 文件摘要的边界（ROADMAP 切片 F4）**：打印用**系统打印对话框**
+  （`PrintDlgW`），打印机与纸张由系统里的驱动决定（`print.paper` 的 A4 / Letter
+  只在驱动不报页面大小时兜底）；**黑白**输出，不做主题转灰度；**不印语法高亮**，
+  行号是可开关的纯数字槽；**长行截断**（不折行；软换行是屏幕排版，打印按缓冲行）；
+  单次 **≤ 500 页**、每行 **≤ 8 KiB**、没有行索引且 **> 20 万行**时拒绝（否则会
+  变成全文扫描）；打印**不改文档**、不触发保存、不产生脏状态，失败 / 取消都在
+  状态栏说明（`Drop` 里 `AbortDoc`，不把任务留在打印队列）。PDF 不是内置导出器：
+  选系统「Microsoft Print to PDF」打印机走同一条路径。**文件摘要**只统计前
+  **1 MiB** 并标「已截断」——字符 / 词数是**下界**，字节数与行数是全文的精确值
+  （行数来自行索引，与状态栏「共 N 行」同源）；字符数不含 CR / LF；CJK 按字计词。
+  摘要显示在状态栏描述槽（约 20 秒后消失，可用 `Ctrl+Alt+I` 再看），**没有**
+  独立摘要面板；
 - **落盘模式**真正落盘（FR-1.7）：只做检测（> 2 GiB 显示 `[落盘模式]`）；
 - **预览 ↔ 正文双向同步**：只做单向，反向映射要读全文；
 - **像素验收的边界**：`view/pixel_tests.rs` 是**合成帧 + 内存 DIB** 的自动断言
@@ -419,7 +432,7 @@
 | 首屏渲染（GDI `ExtTextOutW`，CJK / Tab / emoji） | ✅ **已实现** | 25 行正文 + 行号 + 状态栏 |
 | 滚动（滚轮 / 键盘 / 自绘垂直与水平滚动条） | ✅ **已实现** | 帧 p50 123 µs；每帧读 128 KiB 且与文件大小无关；水平条与 `wrap` 互斥，`Shift+滚轮` 可水平滚 |
 | **命令面板**（NFR-3.2） | ✅ **已实现（D06）** | `Ctrl+Shift+P`，按中文标签/加速键过滤，`Enter` 走 `dispatch_command` 与菜单同一条路径 |
-| **设置页面**（SETTINGS-PLAN P1–P4 全部交付） | ✅ **已实现（P1 + P2 13 项 + P3 8 项 + P4 20 项）** | `Ctrl+,` 打开自绘**模态**页（占正文区、不盖状态栏）：左侧「全部 + 9 个分类」，右侧每项三列（键 / 当前值 / 来源），顶部搜索（键名 / 值 / 说明 / 分类名都能匹配，分类列带匹配数），底部说明行给出选中项的「它影响什么」+ 默认值 + **应用时机**（立即 / 下次打开 / 下次保存）。`↑↓` / `PgUp` `PgDn` / `Home` `End` 选行、`Tab` 在搜索 / 分类 / 列表之间循环、`←→` 在分类列切分类 / 在列表改值、`Backspace` 在列表恢复默认、`Ctrl+Backspace` 全部恢复默认、`Esc` 关闭；页面开着时字符与快捷键**一律不进正文**。**可改 46 项**（另有 `keymap.custom` 在设置文件里写、页面只读显示，需重启）：`theme` / `wrap` / `match_brackets` / `mouse_wheel_lines` / `caret_blink_ms` / `show_line_numbers` / `scrollbar.width` / `minimap` / `minimap.width`（立即生效）、`show_status_bar` / `font.size` / `font.line_height` / `font.family`（重启生效）、`indent.style` / `indent.width` / `reader.default_read_only` / `save_encoding_target` / `save_eol_target`（下次打开）、`convert_limit_mb`（下次保存）、`backup_on_exit` / `backup_keep_days` / `trim_trailing_whitespace_on_save` / `ensure_final_newline` / `auto_save` / `auto_save_ms` / `recent.max` / `tree.refresh_on_activate` / `search.default_case_sensitive` / `search.default_whole_word` / `search.default_regex` / `tabs.close_button` / `sidebar.width` / `preview.width` / `preview.sync_scroll` / `search.max_hits` / `tabs.show_single` / `tabs.max_visible` / `tree.respect_gitignore` / `outline.max_bytes` / `sidebar.show_hidden` / `window.remember_geometry`（立即生效）、`restore_session`（重启生效）；`keymap.preset`（需重启）。改完**即时原子写回** `settings.txt`（临时文件 + `ReplaceFileW`，保留注释与未知键），失败时页面保持原值与磁盘一致并在状态栏说明。环境变量优先 / 内置常量 / 未接线的项**如实标注原因**。首帧前读取有界小文件（主题 / 换行 / 滚轮行数 / 光标闪烁 / 行号槽 / 状态栏要立刻生效；≤ 64 KiB，超限按没有设置处理），打开页面时读完整设置。`--export-settings <路径>` 导出（带 `version`）、`--import-settings <路径>` 合并导入（未知键保留、非法值跳过），两者都不开窗口。像素验收 13 条（设置页 4 + 行号槽 2 + 状态栏 2 + 滚动条 1 + 字号 1 + 字体族 1 + 关闭格 1 + 单标签 1） |
+| **设置页面**（SETTINGS-PLAN P1–P4 全部交付） | ✅ **已实现（P1 + P2 13 项 + P3 8 项 + P4 20 项）** | `Ctrl+,` 打开自绘**模态**页（占正文区、不盖状态栏）：左侧「全部 + 9 个分类」，右侧每项三列（键 / 当前值 / 来源），顶部搜索（键名 / 值 / 说明 / 分类名都能匹配，分类列带匹配数），底部说明行给出选中项的「它影响什么」+ 默认值 + **应用时机**（立即 / 下次打开 / 下次保存）。`↑↓` / `PgUp` `PgDn` / `Home` `End` 选行、`Tab` 在搜索 / 分类 / 列表之间循环、`←→` 在分类列切分类 / 在列表改值、`Backspace` 在列表恢复默认、`Ctrl+Backspace` 全部恢复默认、`Esc` 关闭；页面开着时字符与快捷键**一律不进正文**。**可改 52 项**（另有 `keymap.custom` 在设置文件里写、页面只读显示，需重启）：`theme` / `wrap` / `match_brackets` / `mouse_wheel_lines` / `caret_blink_ms` / `show_line_numbers` / `scrollbar.width` / `minimap` / `minimap.width`（立即生效）、`show_status_bar` / `font.size` / `font.line_height` / `font.family`（重启生效）、`indent.style` / `indent.width` / `reader.default_read_only` / `save_encoding_target` / `save_eol_target`（下次打开）、`convert_limit_mb`（下次保存）、`backup_on_exit` / `backup_keep_days` / `trim_trailing_whitespace_on_save` / `ensure_final_newline` / `auto_save` / `auto_save_ms` / `recent.max` / `tree.refresh_on_activate` / `search.default_case_sensitive` / `search.default_whole_word` / `search.default_regex` / `tabs.close_button` / `sidebar.width` / `preview.width` / `preview.sync_scroll` / `search.max_hits` / `tabs.show_single` / `tabs.max_visible` / `tree.respect_gitignore` / `outline.max_bytes` / `sidebar.show_hidden` / `window.remember_geometry` / `print.paper` / `print.margins` / `print.font_size` / `print.header` / `print.footer` / `print.line_numbers`（立即生效）、`restore_session`（重启生效）；`keymap.preset`（需重启）。改完**即时原子写回** `settings.txt`（临时文件 + `ReplaceFileW`，保留注释与未知键），失败时页面保持原值与磁盘一致并在状态栏说明。环境变量优先 / 内置常量 / 未接线的项**如实标注原因**。首帧前读取有界小文件（主题 / 换行 / 滚轮行数 / 光标闪烁 / 行号槽 / 状态栏要立刻生效；≤ 64 KiB，超限按没有设置处理），打开页面时读完整设置。`--export-settings <路径>` 导出（带 `version`）、`--import-settings <路径>` 合并导入（未知键保留、非法值跳过），两者都不开窗口。像素验收 13 条（设置页 4 + 行号槽 2 + 状态栏 2 + 滚动条 1 + 字号 1 + 字体族 1 + 关闭格 1 + 单标签 1） |
 | **保存格式 / 状态栏菜单**（E16） | ✅ **已实现** | `行 N` 段 → `Ctrl+G`；编码 / EOL 段 → 命令面板「保存格式」；语言段 → 完整语言列表手动覆盖。保存时按所选格式转码（目标只支持 UTF-8 / UTF-8 BOM / UTF-16 LE / UTF-16 BE；EOL 支持 LF/CRLF/CR；上限默认 1 GiB，可在 `%LOCALAPPDATA%\ProjectDocs\settings.txt` 写 `convert_limit_mb=…` 或用 `PDC_CONVERT_LIMIT_MB` 调整）。转码时前台显示进度条，**空格暂停 / Esc 取消**，也可点击进度框左半暂停/继续、右半取消 |
 | 跳转到行（`Ctrl+G`、`文件:行:列`） | ✅ **已实现** | 两者走同一条路径；无索引时显示 `≈` |
 | 跳到末尾（`Ctrl+End`） | ✅ **已实现** | 反向切行，**36 µs**，读 64 KiB |
@@ -499,6 +512,7 @@
 | **实时重载**（文件被外部修改） | ✅ **已实现（批次 1.2）** | FR-1.8。正文用**指纹比对**（`len` + `mtime` 纳秒 + 是否存在）发现内容变化；C14 的文件树另用 `ReadDirectoryChangesW` 监听可见工作区，两条路径互不替代。检查挂在**消息间隙**上，`Watch::poll` 每 1 秒才真 `stat` 一次（空闲成本 = 一次 `Instant::elapsed`）。**干净文档自动重载**（「AI 写完、人看」的关键），**脏文档只提示**（`Ctrl+R` 按两次确认，自动重载会丢改动）；文件消失也提示。C13 起当前标签优先、所有后台标签分批检查：干净后台文件自动重载，脏后台文件只标记，切过去时明确提示；活动标签保留光标/选区/滚动附近位置，保存期间不重载。C15 起正文与后台任务使用有界位置读取，读前/读后核对身份、长度和 mtime；短读或代际变化返回错误，旧索引在新代际打开前取消并等待退出，不完整索引绝不标成完成。自己 `Ctrl+S` / 另存为之后 **rebless** 基线（否则每次保存都报「被外部改动」的假警报）。`--reload-probe --mutate none\|equal\|append\|delete` 可在无屏幕下造红（`equal` 等长覆写是靠 mtime 抓的唯一证据）|
 | **落盘模式**（超内存阈值写临时文件） | ❌ **未实现** | FR-1.7：**只做了检测**（> 2 GiB 显示 `[落盘模式]`），没有真正落盘 |
 | **主题导入 / 导出**（FR-4.4 后半句；ROADMAP 切片 F3 / §4.6） | ✅ **已实现（切片 F3）** | 解析 **VS Code `tokenColors` JSON/JSONC**（`name` / `colors` / `tokenColors[].scope` / `settings.foreground` / `fontStyle`），映射到现有 13 个语义色 + 27 个界面色；`comment` / `keyword` / `string` / `number` / `function` / `type` / `constant` / `variable` / `operator` / `punctuation` / `tag` / `attribute` / `heading` / `link` / `emphasis` 等常见 scope；不确定的 scope **计数 + 最多 8 个示例**（状态栏「忽略了 N 个 scope」）。缺色沿用当前主题；前景/背景三通道和差 < 200 时回退，不产生不可读配色。上界：文件 **≤ 256 KiB**、`tokenColors` **≤ 2000 条**、scope **≤ 200 字符**；超限 / 非 JSON / 没有 tokenColors / 颜色非法 / scope 全不认识都拒绝整个文件并说明。**导出**写 `name` / `colors` / `tokenColors` 的严格 JSON，可再次导入（逐字段对拍）。入口：查看菜单「导入主题…」、文件菜单「导出主题…」与命令面板同源；设置页 `theme` 行的说明指向它们。**持久化：导入即临时生效**，不写 `settings.txt`，重启 / `F6` 换内置主题后消失。**不支持**：`tmTheme`（plist）、`#RRGGBBAA` alpha、逐 token 背景色、普通 token 的粗/斜/下划线/删除线字形（只计数并报告）；`window_close_hover_bg` 固定 Windows 关闭红，不导入也不导出 |
+| **打印 / PDF / 文件摘要**（ROADMAP 切片 F4 / §4.6） | ✅ **已实现（切片 F4）** | 纯分页在 `crates/shell/src/print.rs`（零 Win32）：A4 / Letter（兜底）、三档边距（20 mm / 10 mm / 宽）、页眉 `文件名 — 完整路径`、页脚 `第 N / 共 M 页`、每页行数 = `floor((内容高 − 页眉高 − 页脚高) / 行高)`、页数 = `max(1, ceil(行数 / 每页行数))`；长行**按缓冲行截断**（`…`，不按软换行折页），Tab 按 4 列展开，CJK 占 2 列。**打印范围**：全部 / 当前选区 / 页码范围（系统对话框的 `All / Pages / Selection`）。**上界**：单次 ≤ 500 页（超限拒绝并说明）、每行 ≤ 8 KiB、无行索引且 > 20 万行时拒绝（避免全文扫描）。渲染：`view::draw_print_page` 把同一页画进任意 DC（打印机或内存 DIB）；`projectdocs_platform::print_dialog` 封装 `PrintDlgW` + `StartDoc / StartPage / EndPage / EndDoc`（失败 / 提前返回在 `Drop` 里 `AbortDoc`）。**打印不改文档**、不触发保存、不产生脏状态。PDF = 选系统「Microsoft Print to PDF」打印机。**文件摘要**：`crates/shell/src/summary.rs` 行 / 字符（不含 CRLF）/ 词（Unicode 空白切分，CJK 按字计）/ 字节（含 / 不含 BOM）/ 只读 / 脏；**只读前 1 MiB**，撞界标「已截断」；行数来自行索引（与状态栏「共 N 行」同源）。入口：文件菜单「打印…」、命令面板、`Ctrl+Alt+P`；摘要 = 命令面板、`Ctrl+Alt+I`、点状态栏字节段（三处同源，同一个 `Command`）。**像素验收**：内存 DIB 上的页眉 / 正文 / 页脚墨迹、两条分页线、边距留白、第 2 页行范围、行号槽、空文档 |
 | **自绘 UI 的像素验收** | ✅ **已实现（阶段五批次 5 + 阶段六批次 2 / 3 / 4 / 5）** | `crates/shell/src/view/pixel_tests.rs` 用 `CreateDIBSection` 把合成 `Frame` 画进内存 DIB，再读 BGRA：标签栏底色 / 活动标签 / 脏标记 / 文字墨迹、**关闭格只在活动或 hover 出现**、**单文档标题单元与多文档第一个标签同左缘**、文件树底色 / 分隔线 / 行墨迹、快速打开输入条 / 浮层 / 选中条（含空候选）、结果列表、大纲、预览代码块、主 / 额外光标、状态栏、**菜单栏六项 / 活动与 hover 底色 / 弹出层底色 / 分隔线 / 勾选列 / 禁用项**、**工具栏 hover / 按下 / 禁用 / 已开 / 路径条 / 窄窗收缩**、五套主题。**边界**：合成帧 + `draw_frame`，不是窗口合成或人眼验收；不做 golden glyph 逐像素比对 |
 
 ### 阶段一三条硬指标的实测
@@ -698,7 +712,7 @@ R3 的实测（保留作对照）：8 MiB 首屏布局 128 µs、1 GiB 150 µs �
 | **`Ctrl+\` / `Ctrl+Shift+\`** | **双视图：左右 / 上下分屏（开 / 关）** | 同一方向再按一次 = 关分屏；另一个方向 = 换方向（ROADMAP 切片 E3） |
 | **`F6`** | **两个视图之间换焦点** | 只在分屏时；单视图时仍是「焦点给侧栏 → 否则循环主题」 |
 | **`Ctrl+Alt+S`** | **同步滚动开 / 关**（垂直 + 水平） | 打开瞬间先对齐一次；只在分屏时有效（E3） |
-| **`Ctrl+P`** | **快速打开浮层** | 模糊匹配 + `文件:行` / `@符号` / `#文本` 链式查询（2.2 / 2.3） |
+| **`Ctrl+P`** | **快速打开浮层** | 模糊匹配 + `文件:行` / `@符号` / `#文本` 链式查询（2.2 / 2.3）。**打印没有抢这个键**：打印是 `Ctrl+Alt+P`（切片 F4） |
 | **`Ctrl+Shift+F`** | **项目级搜索** | 遵守 `.gitignore`；与文件树、大纲**互斥**（同一条垂直通道，3.2） |
 | **`Ctrl+Shift+E`**（项目搜索条 / 结果列表里） | **切换项目搜索范围**（全部根 / 单个根，切片 E1） | 单根时不改变任何行为；多根时状态栏常驻 `[范围：…]` |
 | **`Ctrl+Alt+F`** | **Find All**（切片 A1） | 当前文档 / 所有打开文档 / 当前工作区；`Tab` 切范围、`F4`/`Shift+F4` 跳转、`Alt+M` 标记、`Esc` 取消并关闭；与树/结果/大纲互斥 |
@@ -711,10 +725,12 @@ R3 的实测（保留作对照）：8 MiB 首屏布局 128 µs、1 GiB 150 µs �
 | **`Ctrl+Shift+K`** | **删除当前行（块）** | 切片 D2；删到文件末行时连上一行的行尾一起删 |
 | **`Ctrl+/`** | **切换行注释** | 切片 D2；前缀按语言（`//` `#` `--` `%` `;` `!` `REM`），没有行注释的语言禁用并说明 |
 | **右键**（正文上） | **正文右键菜单** | 切片 D1；九项 + 三条行操作，禁用项在行右端写明原因；点外面 / `Esc` 关闭 |
-| **`Ctrl+,`** | **设置页开 / 关** | 分类 + 搜索 + 来源标注；`←→` 改值、`Backspace` 恢复默认、`Ctrl+Backspace` 全部恢复默认、`Esc` 关闭；可改 46 项并即时写盘；`--export-settings <路径>` 导出（带 `version`）、`--import-settings <路径>` 合并导入（未知键保留、非法值跳过），两者都不开窗口（SETTINGS-PLAN） |
+| **`Ctrl+,`** | **设置页开 / 关** | 分类 + 搜索 + 来源标注；`←→` 改值、`Backspace` 恢复默认、`Ctrl+Backspace` 全部恢复默认、`Esc` 关闭；可改 52 项并即时写盘；`--export-settings <路径>` 导出（带 `version`）、`--import-settings <路径>` 合并导入（未知键保留、非法值跳过），两者都不开窗口（SETTINGS-PLAN） |
 | **`Ctrl+Shift+O`** | **结构化侧栏开 / 关** | Markdown 显示标题树，代码文件显示符号树；点击跳转（4.1 / 切片 C2） |
 | **`Ctrl+Shift+V`** | **Markdown 自绘预览开 / 关** | 与正文滚动**单向**同步（4.3 / 4.4） |
 | **`Ctrl+Alt+M`** | **minimap 开 / 关**（ROADMAP 切片 H） | 与查看菜单 / 命令面板 / 设置页 `minimap` 同源；立即生效并原子写回 |
+| **`Ctrl+Alt+P`** | **打印…**（ROADMAP 切片 F4） | 与文件菜单 / 命令面板同源；系统打印对话框 + 自绘分页；PDF 选「Microsoft Print to PDF」 |
+| **`Ctrl+Alt+I`** | **文件摘要**（ROADMAP 切片 F4） | 与命令面板 / 状态栏字节段同源；只读前 1 MiB，撞界标「已截断」 |
 | **`Ctrl+滚轮` / `Ctrl+=` / `Ctrl+-` / `Ctrl+0`** | **缩放（80%–200%，一格一档）/ 回到 100%**（切片 F2） | 与查看菜单 / 命令面板同源；写回 `font.size` + `font.line_height`（原子、一次两个键） |
 | **`F11`** | **全屏 / 还原**（切片 F2） | 无边框覆盖当前显示器整块矩形；退出还原原矩形 / 最大化 / 样式位 |
 | **`Ctrl+Shift+F11`** | **专注模式 / 退出**（切片 F2） | 隐藏菜单 / 工具栏 / 状态栏 / 左侧栏 / 标签栏，只留正文；不改设置。`Esc` 可退（先专注、后全屏） |

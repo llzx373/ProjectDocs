@@ -260,6 +260,8 @@ mod theme;
 // 装进 `AppState` 与状态栏。
 mod theme_import;
 mod tsf;
+mod print;
+mod summary;
 mod view;
 mod workspace;
 

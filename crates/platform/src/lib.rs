@@ -35,6 +35,10 @@ pub use win32::{
     // 那个给最大化 / 贴靠用，这四个给「覆盖任务栏」的全屏用。
     apply_borderless_fullscreen, monitor_bounds, restore_window_placement, window_placement,
     WindowPlacement,
+    // **ROADMAP 切片 F4**：系统打印对话框与打印任务生命周期（`StartDoc` /
+    // `StartPage` / `EndPage` / `EndDoc`）。PDF 走同一台「Microsoft Print to PDF」
+    // 打印机，不引入 PDF 库。
+    print_dialog, PrintChoice, PrintJob, PrintRange,
 };
 
 /// 非 Windows 平台上的统一存根。
