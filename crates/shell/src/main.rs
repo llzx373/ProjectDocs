@@ -165,6 +165,15 @@ mod path_filters;
 // 与 `outline::is_fence`（不造第三套），并有两条对拍测试（大纲 / highlight）。
 // 它是**第六个**独立计数器（`preview::PREVIEW_READS`）的持有者。
 mod preview;
+// **ROADMAP 切片 G（§4.7）**：Web 预览的**纯逻辑** —— Markdown → HTML（带
+// `data-source-line`）、`pdc://` 协议与链接解析、大文档阈值、CSP / 导航白名单、
+// WebView2 运行时判据、IPC 白名单。零 Win32（唯一例外是 `runtime::probe` 的注册表
+// 读取，且只在首次打开预览时调用）；窗口与 `wry` 在 `webview_host`。
+mod webpreview;
+// **ROADMAP 切片 G1/G4**：`wry` + WebView2 的宿主（只在 Windows 编译）。
+// **只在首次打开预览时创建**，不进启动 / 首帧 / 索引 / 搜索路径。
+#[cfg(windows)]
+mod webview_host;
 mod tree_watch;
 // **阶段六批次 1c（问题 1）**：标准流怎么接上「谁启动了本进程」那条控制台。
 // 它同时回答两件事：双击启动时**没有**黑色命令行窗口（靠文件级 `windows_subsystem`），
@@ -3729,6 +3738,12 @@ fn run_with_title(
                 if app::take_tree_ready() {
                     app::poll_tree_events(run.hwnd, &mut run);
                 }
+                // **ROADMAP 切片 G**：预览 WebView 的页面事件（Esc / 同步滚动 /
+                // 外部链接 / 下载拦截）。窗口过程只置了 `WM_PDC_WEB_READY` 的标志，
+                // 真正的处理在这里（回调手里没有 `&mut WindowRun`）。
+                if app::take_web_ready() {
+                    app::poll_webview(run.hwnd, &mut run);
+                }
                 // **批次 2.3**：`@符号` / `#文本` 的后台扫描结果。
                 //
                 // 与 `poll_search` 同一条形状（每轮都查一次 —— 后台线程不
@@ -4564,6 +4579,54 @@ mod tests {
         assert!(w.reads > 0, "摊一屏必须读字节");
         assert!(after - before < app::preview_reads_for_test() - before);
         assert!(String::from_utf8_lossy(&w.bytes).contains("# Title"));
+    }
+
+    /// **ROADMAP 切片 G4**：启动路径**一次都不创建 WebView**。
+    ///
+    /// # 为什么它与「零读取」那条并排
+    ///
+    /// 两者守的是同一条铁律：打开只建结构。WebView2 的创建要起浏览器进程、读
+    /// 用户数据目录、跑 `CreateCoreWebView2Environment`（几十到几百毫秒）——
+    /// 它若进了启动路径，T1/T3 会**成倍**增长，而用户可能整场会话都不看预览。
+    ///
+    /// # 它怎么才会红
+    ///
+    /// | 改法 | 结果 |
+    /// |---|---|
+    /// | 在 `run_window` / `open_owned` 里创建一次 WebView | `creates` 增量 > 0 |
+    /// | 在 `refresh_preview` 之外的地方建页面 | 同一条 |
+    ///
+    /// 与 `the_startup_path_never_reads_anything_for_the_preview` 共用那把串行锁
+    /// （它同时数 `PREVIEW_READS`），于是两条断言不会互相污染。
+    #[test]
+    fn the_startup_path_never_creates_a_webview() {
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/main",
+            "startup-no-webview",
+            ".md",
+            b"# Title\n\nbody\n",
+        );
+        let _serial = crate::preview::reads_lock();
+        let before_creates = crate::webpreview::events::creates();
+        let before_live = crate::webpreview::events::live();
+        let mut trace = StartupTrace::new(Instant::now());
+        let opened = open::open_owned(file.str(), Default::default(), &mut trace)
+            .map(|(r, _doc)| r);
+        let opened = opened.expect("打开测试文件失败");
+        // ① 打开**真的**发生了（否则下面的 0 是假的）。
+        assert!(trace.us_at(TRACE_DOC_READY).is_some(), "打开没有走到 doc_ready");
+        assert_eq!(opened.file_bytes, 14, "打开真的读到了这份文件");
+        // ② 启动路径一次都没创建 WebView，也没有留下活页面。
+        assert_eq!(
+            crate::webpreview::events::creates(),
+            before_creates,
+            "启动路径创建了预览 WebView —— 违反「打开只建结构」（G4）"
+        );
+        assert_eq!(
+            crate::webpreview::events::live(),
+            before_live,
+            "启动路径留下了活着的预览 WebView"
+        );
     }
 
     #[test]

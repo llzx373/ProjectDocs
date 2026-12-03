@@ -2389,17 +2389,80 @@ pub fn layout_in(
     scale: f32,
     top_offset: i32,
 ) -> Layout {
+    layout_core(
+        client_width,
+        client_height,
+        status_height,
+        left_edge,
+        header_height,
+        scale,
+        top_offset,
+        false,
+    )
+}
+
+/// **切片 G3（ROADMAP §4.7）**：纯预览页的几何 —— 预览**占满正文区**（整窗模式）。
+///
+/// # 与 [`layout_in`] 的关系：同一条比较链，**没有第二套常量**
+///
+/// 「整窗」不是另算一份矩形，而是把 [`layout_in`] 里那个 `want <= 0 → 全窗` 的
+/// 分支**强制成立**：面板从 `left_edge` 铺到客户区右缘（`status_height` 由调用方
+/// 给 —— 纯预览页的状态栏高度是 0），顶栏高度照旧来自 `header_height`。
+/// 于是「预览整窗时正文区右缘 = 0」这条既有判据（`minimap::gutter` 的
+/// `editor_right <= left`）在纯预览页上自动成立，绘制层不需要新分支。
+///
+/// # 参数
+///
+/// 与 [`layout_in`] 完全相同。`top_offset` 是 chrome（标题行 / 菜单 / 工具栏）
+/// 的下缘 —— 纯预览页保留这三条带，预览从它们下面开始。
+pub fn layout_full(
+    client_width: i32,
+    client_height: i32,
+    status_height: i32,
+    left_edge: i32,
+    header_height: i32,
+    scale: f32,
+    top_offset: i32,
+) -> Layout {
+    layout_core(
+        client_width,
+        client_height,
+        status_height,
+        left_edge,
+        header_height,
+        scale,
+        top_offset,
+        true,
+    )
+}
+
+/// [`layout`] / [`layout_in`] / [`layout_full`] 的**唯一**内核。
+fn layout_core(
+    client_width: i32,
+    client_height: i32,
+    status_height: i32,
+    left_edge: i32,
+    header_height: i32,
+    scale: f32,
+    top_offset: i32,
+    full_window: bool,
+) -> Layout {
     if client_width <= 0 || client_height <= 0 {
         return Layout::default();
     }
     let bottom = (client_height - status_height).max(0);
     let base = top_offset.max(0).min(bottom);
     let left = left_edge.max(0).min(client_width);
-    let want = panel_width((client_width - left).max(0), scale);
-    let (panel_left, full_window) = if want <= 0 {
+    let (panel_left, full_window) = if full_window {
+        // **切片 G3**：纯预览页 —— 编辑器面让位，面板从正文区左缘铺到客户区右缘。
         (left, true)
     } else {
-        ((client_width - want).max(left), false)
+        let want = panel_width((client_width - left).max(0), scale);
+        if want <= 0 {
+            (left, true)
+        } else {
+            ((client_width - want).max(left), false)
+        }
     };
     if client_width - panel_left <= 1 || bottom <= base {
         return Layout::default();

@@ -140,8 +140,8 @@ fn focus_mode_chrome_is_only_the_title_row_and_no_status_bar() {
     let status = to_wide("ok");
     let rows = vec![row("hello")];
     let state = crate::viewmode::State {
-        fullscreen: false,
         focus: true,
+        ..crate::viewmode::State::NORMAL
     };
     let chrome_rows =
         crate::viewmode::chrome_rows(crate::chrome_mode::ChromeMode::Modern, state);
@@ -192,7 +192,7 @@ fn fullscreen_chrome_drops_the_menu_and_toolbar_but_keeps_the_status_bar() {
     let rows = vec![row("hello")];
     let state = crate::viewmode::State {
         fullscreen: true,
-        focus: false,
+        ..crate::viewmode::State::NORMAL
     };
     let chrome_rows =
         crate::viewmode::chrome_rows(crate::chrome_mode::ChromeMode::Modern, state);

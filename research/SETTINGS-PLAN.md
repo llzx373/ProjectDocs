@@ -143,8 +143,11 @@
 | `tree.respect_gitignore` | bool | true | |
 | `tree.refresh_on_activate` | bool | true | 切回窗口刷新 |
 | `outline.max_bytes` | MiB | 1 | 大纲解析上限 |
-| `preview.sync_scroll` | bool | true | 正文 → 预览单向同步 |
+| `preview.sync_scroll` | bool | true | 正文 ↔ 预览同步（4.4 单向；切片 G2 起 WebView 引擎双向） |
 | `preview.width` | 整数 240–1200 | 480 | |
+| `preview.engine` | 枚举 `auto` / `webview` / `native` | `auto` | **切片 G**：预览引擎；`auto` = 运行时可用且文档未超阈值时用 WebView2 |
+| `preview.web_max_mb` | 整数 1–64 | 8 | **切片 G**：WebView 的字节阈值；超过回退自绘预览 |
+| `preview.web_max_lines` | 整数 10000–2000000 | 200000 | **切片 G**：WebView 的行数阈值；与字节阈值任一超出即回退 |
 
 ### 3.8 键位
 
@@ -227,7 +230,7 @@
    `trim_trailing_whitespace_on_save` / `ensure_final_newline`、
    `auto_save`（off / after_delay / on_focus_lost）/ `auto_save_ms`（立即生效）。
 4. **P4 搜索/侧栏/标签**。
-   **✅ 已实现（20 项）**：`recent.max`（最近文件条数）、`tree.refresh_on_activate`
+   **✅ 已实现（20 项；切片 G 后又加 3 项预览键，页面现在共 55 项可改）**：`recent.max`（最近文件条数）、`tree.refresh_on_activate`
    （切回窗口刷新文件树）、`search.default_case_sensitive` / `default_whole_word` /
    `default_regex`（新搜索默认值）、`tabs.close_button`（关闭格时机）、
    `sidebar.width`（侧栏宽度）、`preview.width`（预览宽度，范围由规划的 240–1200
@@ -306,7 +309,7 @@ P1–P4 与 P5/P6 的主要步骤落地后，**每一个 schema 键**都被下�
 
 | 时机 | 键 | 验证 |
 |---|---|---|
-| 立即生效 | `theme` / `wrap` / `mouse_wheel_lines` / `caret_blink_ms` / `show_line_numbers` / `scrollbar.width` / `backup_on_exit` / `backup_keep_days` / `trim_trailing_whitespace_on_save` / `ensure_final_newline` / `auto_save` / `auto_save_ms` / `recent.max` / `tree.refresh_on_activate` / `search.default_*` / `tabs.close_button` / `sidebar.width` / `preview.width` / `preview.sync_scroll` / `search.max_hits` / `tabs.show_single` / `tabs.max_visible` / `tree.respect_gitignore` / `outline.max_bytes` / `sidebar.show_hidden` / `window.remember_geometry` / `search.context_lines` / `search.project_max_files` / `search.project_max_bytes` / `print.paper` / `print.margins` / `print.font_size` / `print.header` / `print.footer` / `print.line_numbers` | 每个键一条「页面改值 → 全局立即变 → 落盘」的 app 级测试（`settings_edit_*_applies_immediately`；打印六项由 `print_settings_map_every_key_from_the_settings_file` 与 `apply_labels_are_stable` 覆盖） |
+| 立即生效 | `theme` / `wrap` / `mouse_wheel_lines` / `caret_blink_ms` / `show_line_numbers` / `scrollbar.width` / `backup_on_exit` / `backup_keep_days` / `trim_trailing_whitespace_on_save` / `ensure_final_newline` / `auto_save` / `auto_save_ms` / `recent.max` / `tree.refresh_on_activate` / `search.default_*` / `tabs.close_button` / `sidebar.width` / `preview.width` / `preview.sync_scroll` / `preview.engine` / `preview.web_max_mb` / `preview.web_max_lines` / `search.max_hits` / `tabs.show_single` / `tabs.max_visible` / `tree.respect_gitignore` / `outline.max_bytes` / `sidebar.show_hidden` / `window.remember_geometry` / `search.context_lines` / `search.project_max_files` / `search.project_max_bytes` / `print.paper` / `print.margins` / `print.font_size` / `print.header` / `print.footer` / `print.line_numbers` | 每个键一条「页面改值 → 全局立即变 → 落盘」的 app 级测试（`settings_edit_*_applies_immediately`；打印六项由 `print_settings_map_every_key_from_the_settings_file` 与 `apply_labels_are_stable` 覆盖；预览三项由 `apply_labels_are_stable` 与应用层 `reopen_preview_if_open` 覆盖） |
 | 重启生效 | `show_status_bar` / `font.size` / `font.line_height` / `font.family` / `restore_session` / `keymap.custom` | 页面标「需重启」+ `startup_prefs` 测试 |
 | 下次打开 | `indent.style` / `indent.width` / `save_encoding_target` / `save_eol_target` | `save_format::defaults_from_settings` 测试 |
 | 下次保存 | `convert_limit_mb` | `resolve_convert_limit*` 测试 |

@@ -21,6 +21,21 @@ image.workspace = true
 # **仅测试用**（同 core：单测在 lib/bin target 里，dev-dependency 够不着）。
 projectdocs-testutil.workspace = true
 
+# ══════════════════════════════════════════════════════════════════════════
+# **ROADMAP 切片 G（Web 预览）**：两个新依赖，只在**预览面**使用。
+# ══════════════════════════════════════════════════════════════════════════
+#
+# | 依赖 | 用途 | 为什么是它 |
+# |---|---|---|
+# | `wry` | 在预览面板里嵌 WebView2（Windows 上的系统运行时） | 官方维护，不自己写 COM 宿主；**只在首次打开预览时创建** |
+# | `pulldown-cmark` | Markdown → HTML（CommonMark + GFM 表格 / 删除线 / 任务列表） | 纯 Rust、无 C 依赖；关掉 `html` 特性，序列化由 `webpreview::html` 自己做（要写 `data-source-line`） |
+#
+# **固定次版本**（`=`）：升级要重跑 G4 的启动 / 内存 / 安全验收（ADR §2.1）。
+# `wry` 关掉默认特性：`os-webview` / `x11` 只在 Linux/macOS 有意义，Windows 上
+# 只会把无用的依赖树拖进来。
+wry = { version = "=0.56.1", default-features = false }
+pulldown-cmark = { version = "=0.13.6", default-features = false }
+
 # 窗口层的 Win32 调用刻意**不经过 platform 包装**的一部分放在 shell 里：
 # 窗口过程 + 绘制（view.rs）属于「外壳」而不是「平台」，平台层只负责
 # 可复用的裸调用。非 Windows 构建下整个窗口路径编译为存根，因此这个依赖
@@ -90,6 +105,12 @@ windows = { version = "0.62", features = [
     "Win32_System_Threading",
     # C14：可取消的 overlapped 目录监听。
     "Win32_System_IO",
+    # **ROADMAP 切片 G4**：WebView2 运行时检测（`RegGetValueW` 读 EdgeUpdate 的
+    # `pv`）。只在**首次打开预览**时调用一次，启动路径一次都不会碰。
+    "Win32_System_Registry",
+    # **ROADMAP 切片 G5**：外部链接交给系统浏览器（`ShellExecuteW`）。只在用户
+    # **两次确认**之后调用；不用 `cmd /c start`（shell 会把 `&` / 引号当语法解释）。
+    "Win32_UI_Shell",
 ] }
 
 

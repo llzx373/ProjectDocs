@@ -134,6 +134,8 @@ pub enum Command {
     ToggleOutline,
     /// 开/关 Markdown 预览。
     TogglePreview,
+    /// **切片 G3（ROADMAP §4.7）**：开/关**纯预览页**（全窗只显示渲染结果）。
+    TogglePurePreview,
     /// **切片 H3**：开/关 minimap（编辑器右栏）。
     ToggleMinimap,
     /// 开/关自动换行。
@@ -416,7 +418,9 @@ pub fn meta(command: Command) -> &'static CommandMeta {
 /// `Home`=0x24，`End`=0x23，`↑`=0x26，`↓`=0x28，`F3`=0x72，`F4`=0x73，
 /// `F6`=0x75。`Alt+F4` 的真实路径是 `WM_SYSKEYDOWN` → `DefWindowProcW`，
 /// 这里保留它只是为了菜单显示（`key` 是 `None`，见 [`Command::Quit`] 的条目）。
-static TABLE: [CommandMeta; 91] = [
+// 表长与 `every_command_is_in_the_table_exactly_once` 的清单必须同数 ——
+// 增加命令时两处一起改（编译期就能发现漏了表项）。
+static TABLE: [CommandMeta; 92] = [
     CommandMeta {
         command: Command::SaveEncodingUtf8,
         label: "保存格式：编码 UTF-8",
@@ -723,6 +727,19 @@ static TABLE: [CommandMeta; 91] = [
         label: "预览",
         accel: "Ctrl+Shift+V",
         key: Some(KeyChord::ctrl_shift(0x56)),
+        in_search_only: false,
+    },
+    CommandMeta {
+        // **切片 G3**：纯预览页 —— 菜单栏「查看」、命令面板、快捷键三处同源。
+        command: Command::TogglePurePreview,
+        label: "纯预览页",
+        accel: "Ctrl+Shift+Alt+V",
+        key: Some(KeyChord {
+            vk: 0x56,
+            ctrl: true,
+            shift: true,
+            alt: true,
+        }),
         in_search_only: false,
     },
     CommandMeta {
@@ -1190,6 +1207,8 @@ pub struct CommandContext {
     pub fullscreen: bool,
     /// **切片 F2**：当前是不是专注模式（`专注模式` 菜单项的勾选态）。
     pub focus_mode: bool,
+    /// **切片 G3**：当前是不是纯预览页（`纯预览页` 菜单项的勾选态）。
+    pub pure_preview: bool,
 }
 
 /// 这条命令现在可用吗。
@@ -1241,6 +1260,9 @@ pub fn enabled(command: Command, ctx: &CommandContext) -> bool {
         Command::ToggleSidebar => true,
         Command::ToggleOutline => ctx.structure,
         Command::TogglePreview => ctx.markdown,
+        // **切片 G3**：纯预览页与预览同一个可用性判据（`ctx.markdown` 在 app 侧
+        // 的实际取值是「Markdown 或 HTML」）。已经在纯预览页里时永远可用（要能退出）。
+        Command::TogglePurePreview => ctx.markdown || ctx.pure_preview,
         // **切片 H3**：minimap 对任何有文档的视图都可用（只读文档同样可看可拖）。
         Command::ToggleMinimap => ctx.has_doc,
         Command::ToggleWrap => ctx.has_doc,
@@ -1352,6 +1374,7 @@ pub fn disabled_reason(command: Command, ctx: &CommandContext) -> Option<&'stati
         Command::CycleProjectScope => "项目搜索没开（Ctrl+Shift+F 打开）",
         Command::ToggleOutline => "需要一份文本或代码文档",
         Command::TogglePreview => "只对 Markdown 文档可用",
+        Command::TogglePurePreview => "只对 Markdown / HTML 文档可用",
         Command::CopyFileName => "没有当前文档",
         Command::CopyFullPath => "没有真实文件路径（无标题文档）",
         Command::OpenContainingFolder => "没有真实文件路径（无标题文档）",
@@ -1413,8 +1436,9 @@ pub fn checked(command: Command, ctx: &CommandContext) -> bool {
         Command::ToggleSidebar => ctx.sidebar_open,
         Command::ToggleOutline => ctx.outline_open,
         Command::TogglePreview => ctx.preview_open,
-        Command::ToggleMinimap => ctx.minimap,
-        Command::ToggleWrap => ctx.wrap,
+        // **切片 G3**：纯预览页的勾选态读 `viewmode` 的镜像。
+        Command::TogglePurePreview => ctx.pure_preview,
+        Command::ToggleMinimap => ctx.minimap,        Command::ToggleWrap => ctx.wrap,
         Command::AllowEdit => ctx.edit_allowed,
         // **切片 F1**：置顶是一个开关（勾选态 = 已置顶）。
         Command::TogglePinTab => ctx.tab_pinned,
@@ -1522,6 +1546,8 @@ impl Command {
             // 两个 `Open*` 本身就是**开关**（开着再按一次 = 关），与 `Ctrl+Shift+O/V` 同源。
             Command::ToggleOutline => vec![ScrollOp::OpenOutline],
             Command::TogglePreview => vec![ScrollOp::OpenPreview],
+            // **切片 G3**：纯预览页（进入 / 退出是同一个动作）。
+            Command::TogglePurePreview => vec![ScrollOp::TogglePurePreview],
             Command::ToggleMinimap => vec![ScrollOp::ToggleMinimap],
             Command::ToggleWrap => vec![ScrollOp::ToggleWrap],
             Command::NextTheme => vec![ScrollOp::NextTheme],
@@ -1741,7 +1767,8 @@ mod tests {
         // **切片 F2**：82 → 87（全屏 / 专注 / 放大 / 缩小 / 重置）。
         // **切片 F3**：87 → 89（导入主题 / 导出当前主题）。
         // **切片 F4**：89 → 91（打印 / 文件摘要）。
-        assert_eq!(TABLE.len(), 91);
+        // **切片 G3**：91 → 92（纯预览页）。
+        assert_eq!(TABLE.len(), 92);
         let mut seen = Vec::new();
         for m in table() {
             assert!(
@@ -1888,6 +1915,7 @@ mod tests {
             Command::FindNext, Command::FindPrev, Command::ToggleRange, Command::ToggleRegex,
             Command::ToggleCase, Command::ToggleWord, Command::ProjectSearch,
             Command::ToggleSidebar, Command::ToggleOutline, Command::TogglePreview,
+            Command::TogglePurePreview,
             Command::ToggleMinimap,
             Command::ToggleWrap, Command::NextTheme, Command::GotoLine, Command::QuickOpen,
             Command::NextTab, Command::PrevTab, Command::DocStart, Command::DocEnd,

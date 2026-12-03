@@ -266,9 +266,13 @@ static VIEW_ITEMS: [MenuEntry; 15] = [
     MenuEntry::Command(Command::ToggleSidebar),
     MenuEntry::Command(Command::ToggleOutline),
     MenuEntry::Command(Command::TogglePreview),
+    // **切片 G3（ROADMAP §4.7）**：纯预览页与预览同族、与快捷键 / 命令面板同源。
+    // 本菜单从 15 项起**不新增分隔线**（`the_longest_menu_is_short_enough_to_fit`
+    // 守的上界就是 15）：minimap 与前面三条同属「视图开关」，去掉它们之间那条
+    // 分隔线，正好给纯预览页腾出一项。
+    MenuEntry::Command(Command::TogglePurePreview),
     // **切片 H3**：minimap 与设置页 / 命令面板同源（同一条 `Command::ToggleMinimap`）。
     MenuEntry::Command(Command::ToggleMinimap),
-    MenuEntry::Separator,
     MenuEntry::Command(Command::ToggleWrap),
     MenuEntry::Separator,
     MenuEntry::Command(Command::NextTheme),
@@ -1158,6 +1162,41 @@ mod tests {
         // 两条都有键位，且与真实分派一致由 `app` 的交叉断言守。
         assert_eq!(commands::meta(Command::Print).accel, "Ctrl+Alt+P");
         assert_eq!(commands::meta(Command::DocumentSummary).accel, "Ctrl+Alt+I");
+    }
+
+    /// **切片 G3（ROADMAP §4.7）**：纯预览页在「查看」菜单与命令面板**同源**。
+    ///
+    /// 快捷键 `Ctrl+Shift+Alt+V` 的真实分派由 `app` 的交叉断言守；这里只钉
+    /// 「菜单里有一项、命令面板里有一行，且是同一个 `Command`」。
+    #[test]
+    fn the_pure_page_is_shared_by_the_view_menu_and_the_palette() {
+        assert!(
+            VIEW_ITEMS
+                .iter()
+                .any(|entry| matches!(entry, MenuEntry::Command(Command::TogglePurePreview))),
+            "纯预览页必须在查看菜单里"
+        );
+        assert!(
+            commands::table()
+                .iter()
+                .any(|meta| meta.command == Command::TogglePurePreview),
+            "纯预览页必须在命令面板的表里"
+        );
+        let meta = commands::meta(Command::TogglePurePreview);
+        assert_eq!(meta.label, "纯预览页");
+        assert_eq!(meta.accel, "Ctrl+Shift+Alt+V");
+        assert_eq!(
+            meta.key,
+            Some(crate::commands::KeyChord {
+                vk: 0x56,
+                ctrl: true,
+                shift: true,
+                alt: true,
+            }),
+            "快捷键必须与 accel 一致"
+        );
+        // 查看菜单仍然是 15 项上界（`the_longest_menu_is_short_enough_to_fit`）。
+        assert_eq!(VIEW_ITEMS.len(), 15);
     }
 
     #[test]

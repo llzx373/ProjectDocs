@@ -1440,6 +1440,56 @@ fn the_preview_width_setting_is_clamped_and_the_window_wins() {
     assert_eq!(super::panel_width_for(560, 700, 1.0), 0, "放不下正文 = 整窗预览");
     assert_eq!(super::panel_width_setting(), super::PANEL_WIDTH, "缺省仍是 560");
 }
+
+/// **切片 G3**：纯预览页的几何 —— 预览铺满正文区（`full_window == true`）。
+///
+/// # 它守什么
+///
+/// | 事实 | 断言 |
+/// |---|---|
+/// | 面板从正文区左缘铺到客户区右缘 | `left == left_edge`、`right == client_width` |
+/// | 顶栏保留（退出提示与回退原因写在里面） | `header_height > 0`、`content.top == panel.top + header` |
+/// | 状态栏让出的高度归预览 | `bottom == client_height - status_height`（纯预览页传 0）|
+/// | 「整窗」不新增常量 | 与 `layout_in` 在窄窗口下（它自己已经整窗）**逐字段相同** |
+///
+/// # 红法
+///
+/// 把 `layout_full` 的 `full_window: true` 传成 `false`：第 1、2 条断言立刻红；
+/// 把 `header_height` 强制成 0：第 2 条红。
+#[test]
+fn the_pure_page_layout_covers_the_body_and_reuses_the_panel_geometry() {
+    // 96 DPI，modern chrome 下缘 168 px。
+    let full = super::layout_full(1280, 800, 0, 0, 24, 1.0, 168);
+    let panel = full.panel.expect("纯预览页必须有面板");
+    assert!(full.full_window, "纯预览页必须是整窗模式");
+    assert_eq!(panel.left, 0, "面板从正文区左缘（无侧栏时 = 0）起");
+    assert_eq!(panel.right, 1280, "面板铺到客户区右缘");
+    assert_eq!(panel.top, 168, "面板从 chrome 下缘起");
+    assert_eq!(panel.bottom, 800, "纯预览页没有状态栏 → 铺到客户区下缘");
+    assert_eq!(full.header_height, 24);
+    let content = full.content.expect("必须有内容区");
+    assert_eq!(content.top, 168 + 24, "WebView / 自绘内容在顶栏之下");
+    assert_eq!(content.bottom, 800);
+
+    // 200% DPI：全部按 scale 放大，仍然同一条几何。
+    let scaled = super::layout_full(2560, 1600, 0, 0, 48, 2.0, 336);
+    let sp = scaled.panel.expect("必须有面板");
+    assert_eq!(sp.edges(), (0, 336, 2560, 1600));
+    assert_eq!(scaled.header_height, 48);
+
+    // 与窄窗口下的 `layout_in` 逐字段相同（后者自己也会退化为整窗）。
+    let narrow = super::layout_in(400, 800, 0, 0, 24, 1.0, 168);
+    assert!(narrow.full_window);
+    assert_eq!(super::layout_full(400, 800, 0, 0, 24, 1.0, 168), narrow);
+
+    // 有侧栏时（理论上纯预览页会隐藏侧栏，`left_edge` 仍是参数）：面板从侧栏右缘起。
+    let with_edge = super::layout_full(1280, 800, 0, 240, 24, 1.0, 168);
+    assert_eq!(with_edge.panel.expect("面板").left, 240);
+
+    // 零尺寸：不画（与 `layout_in` 同一条早退）。
+    assert_eq!(super::layout_full(0, 800, 0, 0, 24, 1.0, 0), super::Layout::default());
+}
+
 #[test]
 fn scroll_sync_is_on_by_default() {
     assert!(super::sync_scroll(), "缺省跟随正文（批次 4.4 的形状）");

@@ -1280,6 +1280,13 @@ pub enum Action {
     Escape,
     /// 打开选中的那一条（`Enter`）。
     Confirm,
+    /// **切片 G3**：打开选中的那一条，并进入**纯预览页**（`Alt+Enter`）。
+    ///
+    /// 与 [`Action::Confirm`] 的区别只在「打开之后去哪」：候选路径完全相同
+    /// （`app::open_selected_quick_file`），纯预览页再按当前的 Markdown / HTML
+    /// 判断进入。它不是 `key_action` 的产物（那个函数不看 `Alt`）——
+    /// `app::key_ops` 在查表之前先接住 `Alt+Enter`。
+    ConfirmPure,
     /// 上移选中项（`↑` / `Ctrl+P`）。
     Up,
     /// 下移选中项（`↓` / `Ctrl+N`）。

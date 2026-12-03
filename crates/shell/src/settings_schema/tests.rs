@@ -253,6 +253,10 @@ fn apply_labels_are_stable() {
             "sidebar.width" => assert_eq!(spec.apply, Apply::Live, "{}", spec.key),
             "preview.width" => assert_eq!(spec.apply, Apply::Live, "{}", spec.key),
             "preview.sync_scroll" => assert_eq!(spec.apply, Apply::Live, "{}", spec.key),
+            // **切片 G**：预览引擎与 WebView 阈值都立即生效（预览开着就重建一次）。
+            "preview.engine" | "preview.web_max_mb" | "preview.web_max_lines" => {
+                assert_eq!(spec.apply, Apply::Live, "{}", spec.key)
+            }
             // **切片 H3**：minimap 开关与宽度都立即生效。
             "minimap" | "minimap.width" => assert_eq!(spec.apply, Apply::Live, "{}", spec.key),
             "search.max_hits" => assert_eq!(spec.apply, Apply::Live, "{}", spec.key),

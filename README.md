@@ -126,10 +126,29 @@
   **最近文件**（按工作区**主根**隔离、零配置）、**项目级搜索**（`Ctrl+Shift+F`，可直接输入，
   Enter 启动，遵守 `.gitignore`，20 万文件**首结果 120 ms**、取消 **267 µs**；默认全部根，`Ctrl+Shift+E` 切根，结果行带根归属）；
 - **Markdown**：结构色 + 围栏内嵌高亮 + **粗体/斜体**（`Context` 仍是 1 字节）+
-  **大纲侧栏**（`Ctrl+Shift+O`）+ **按标题折叠** + **自绘预览与本地链接**（`Ctrl+Shift+V`，
-  预览链接可点击或用 Tab/Enter 打开；外部协议不联网；工作区外目标只读且根不变，
-  大文档滚动读量**恒定 75,776 B**）+ **预览跟随正文滚动**（单向）+ **本地 PNG/JPEG 图片**
-  （后台可取消读取/解码，16 MiB 文件、16M 像素与 64 MiB 缓存上限；失败有可见降级）；
+  **大纲侧栏**（`Ctrl+Shift+O`）+ **按标题折叠**；
+- **Markdown / HTML 预览（ROADMAP 切片 G）**：`Ctrl+Shift+V`。预览面用 **`wry` + WebView2**
+  渲染（`pulldown-cmark` 的 CommonMark + GFM 表格 / 删除线 / 任务列表），每个块级元素带
+  `data-source-line`，所以**正文滚动 ↔ 预览滚动双向同步**（`preview.sync_scroll` 可关）；
+  本地图片 / 相对链接走 `pdc://` 自定义协议，**只服务工作区任一根内**的文件；HTML 文件直接
+  预览。**自绘预览保留为降级路径**：WebView2 运行时缺失 / 初始化失败 / 文档超过阈值
+  （`preview.web_max_mb`、`preview.web_max_lines`）时回退自绘（HTML 无自绘路径 → 明示原因），
+  状态栏给出原因与「怎么装运行时」。设置 `preview.engine = auto / webview / native`（缺省
+  `auto`，立即生效并写回）。**WebView 只在首次打开预览时创建**，不进首帧 / 索引 / 搜索路径
+  （`the_startup_path_*` 五条 + `the_startup_path_never_creates_a_webview` 钉住）；安全默认：
+  CSP 禁脚本 / 禁网 / 图片只允许 `pdc:`、禁下载 / 弹窗 / 开发者工具、外链**两次确认**后才交给
+  系统浏览器。自绘降级路径下仍是原来的「大文档滚动读量**恒定 75,776 B**」与本地的
+  **PNG/JPEG 图片**（后台可取消读取 / 解码，16 MiB 文件、16M 像素与 64 MiB 缓存上限）；
+- **纯预览页（ROADMAP 切片 G3）**：`Ctrl+Shift+Alt+V` 把当前 Markdown / HTML 文档切到
+  **全窗纯预览** —— 只显示渲染结果，正文 / 侧栏 / 标签栏 / 状态栏让位（标题栏写着
+  文件名、`2/5` 栈位置、引擎与 `Esc 退出`）；`Esc` 退出并**回到原来的标签 / 光标 / 滚动**
+  （纯预览页不改文档、不进会话、不产生脏状态）。预览页里点本地链接（`pdc://`）进入目标
+  文档的纯预览页并**压栈**，`Alt+←` / `Alt+→`（或页面里的同一组合键）前进后退，
+  `#锚点` 只跳转**不压栈**，外部链接仍是「先确认」，`file://` / 远程 / 越界仍拒绝；
+  栈有上界（32）且位置始终可见。入口：命令面板、查看菜单、文件树 `Shift+单击`、
+  快速打开 `Alt+Enter`。运行时不可用 / 大文档时回退**自绘全窗**预览并在标题栏给原因
+  （不空白）；HTML 目标在自绘回退下会被拒绝并说明。**边界**：不与分屏并用；
+  链接目标受 `preview.web_max_mb` 上界约束；纯预览页没有右栏（minimap / 滚动条）；
 - **编辑器右栏（ROADMAP 切片 H）**：正文右缘统一为 `[minimap][垂直滚动条]`，预览开着时
   右栏在**预览左侧**、不覆盖预览任何像素；水平条只覆盖正文区（侧栏底部归侧栏）。
   minimap 可开关（`Ctrl+Alt+M` / 查看菜单 / 命令面板 / 设置页四处同源，`minimap` +
@@ -160,10 +179,10 @@
   `--pipe-cmd` 可重复、参数原样传递；
 - **设置页面**（`Ctrl+,`，SETTINGS-PLAN P1/P2）：自绘模态页按 **9 个分类**列出全部设置项的
   **当前值 + 来源**（环境变量 / 设置文件 / 默认值 / 当前会话 / 内置常量 / 未接线），顶部搜索
-  按「键名 / 值 / 说明 / 分类名」过滤、分类列带匹配数；**设置页有 52 项可以直接改**（另有 `keymap.custom` 在设置文件里写、页面只读显示摘要，需重启）：
+  按「键名 / 值 / 说明 / 分类名」过滤、分类列带匹配数；**设置页有 55 项可以直接改**（另有 `keymap.custom` 在设置文件里写、页面只读显示摘要，需重启）：
   `theme` / `wrap` / `match_brackets` / `mouse_wheel_lines` / `caret_blink_ms` / `show_line_numbers` /
   `scrollbar.width` / `minimap` / `minimap.width` / `font.size` / `font.line_height`（立即生效）、`show_status_bar` / `font.family`（重启生效）、
-  `indent.style` / `indent.width` / `reader.default_read_only` / `save_encoding_target` / `save_eol_target`（下次打开生效）、`convert_limit_mb`（下次保存生效）、`backup_on_exit` / `backup_keep_days` / `trim_trailing_whitespace_on_save` / `ensure_final_newline` / `auto_save` / `auto_save_ms` / `recent.max` / `tree.refresh_on_activate` / `search.default_case_sensitive` / `search.default_whole_word` / `search.default_regex` / `tabs.close_button` / `sidebar.width` / `preview.width` / `preview.sync_scroll` / `search.max_hits` / `tabs.show_single` / `tabs.max_visible` / `tree.respect_gitignore` / `outline.max_bytes` / `sidebar.show_hidden` / `window.remember_geometry` / `print.paper` / `print.margins` / `print.font_size` / `print.header` / `print.footer` / `print.line_numbers`（立即生效）、`restore_session`（重启生效）——
+  `indent.style` / `indent.width` / `reader.default_read_only` / `save_encoding_target` / `save_eol_target`（下次打开生效）、`convert_limit_mb`（下次保存生效）、`backup_on_exit` / `backup_keep_days` / `trim_trailing_whitespace_on_save` / `ensure_final_newline` / `auto_save` / `auto_save_ms` / `recent.max` / `tree.refresh_on_activate` / `search.default_case_sensitive` / `search.default_whole_word` / `search.default_regex` / `tabs.close_button` / `sidebar.width` / `preview.width` / `preview.sync_scroll` / `preview.engine` / `preview.web_max_mb` / `preview.web_max_lines` / `search.max_hits` / `tabs.show_single` / `tabs.max_visible` / `tree.respect_gitignore` / `outline.max_bytes` / `sidebar.show_hidden` / `window.remember_geometry` / `print.paper` / `print.margins` / `print.font_size` / `print.header` / `print.footer` / `print.line_numbers`（立即生效）、`restore_session`（重启生效）——
   `←→` 改值、`Backspace` 恢复默认，**即时原子写回** `settings.txt`（失败不生效、状态栏
   说明原因）；其余项如实标「未接线」或「环境变量优先」。
   完整规划见 [research/SETTINGS-PLAN.md](research/SETTINGS-PLAN.md)；
@@ -238,8 +257,22 @@
   （行数来自行索引，与状态栏「共 N 行」同源）；字符数不含 CR / LF；CJK 按字计词。
   摘要显示在状态栏描述槽（约 20 秒后消失，可用 `Ctrl+Alt+I` 再看），**没有**
   独立摘要面板；
+- **WebView2 运行时与降级（切片 G）**：预览主路径依赖系统 **WebView2 运行时**（本机实测
+  `158.0.4370.45`，检测读 EdgeUpdate 注册表 `pv` 与安装目录）；缺失 / 企业策略禁用 /
+  初始化失败 / 文档超阈值时回退自绘预览并在状态栏说明。用户数据目录默认
+  `%LOCALAPPDATA%\ProjectDocs\webview`；**创建失败会再试一次 WebView2 默认目录**（开发目录 /
+  便携版可写时能救回来；实测「exe 在 F:、数据目录在 C:」的组合只有第二次能成功），两次都
+  失败才回退。**首次创建 WebView 发生在第一次 `Ctrl+Shift+V`**，不在启动 / 首帧 / 索引 /
+  搜索路径上；关闭预览会销毁页面并断开文档引用，但 WebView2 运行时可能保留共享的
+  `msedgewebview2.exe` 进程（这是运行时行为，不计入本进程内存，也不由本程序回收）。
+  WebView 内容**不做像素断言**（无法在无桌面环境稳定复现），渲染 / 协议 / 阈值 / 安全策略
+  全部由纯逻辑测试覆盖，真实创建 / 销毁由 `#[ignore]` 的手动测试
+  （`real_webview_creation_then_destruction_returns_to_zero`）证明；**纯预览页（G3）**
+  走同一个 WebView 实例（`set_pure` + 导航拦截），WebView 内容同样不做像素断言；
 - **落盘模式**真正落盘（FR-1.7）：只做检测（> 2 GiB 显示 `[落盘模式]`）；
-- **预览 ↔ 正文双向同步**：只做单向，反向映射要读全文；
+- **预览 ↔ 正文双向同步**：WebView 引擎双向（`data-source-line` + 350 ms 防打架时间窗），
+  自绘降级仍是正文 → 预览单向（相对位移，不读全文）；纯预览页（G3）**不跟正文**滚动
+  （正文不在屏幕上，预览滚动也不会挪动编辑器的视口）；
 - **像素验收的边界**：`view/pixel_tests.rs` 是**合成帧 + 内存 DIB** 的自动断言
   （标签栏 / 树 / 浮层 / 结果列表 / 大纲 / 预览 / 光标 / 状态栏）；它不是窗口合成
   （无 DWM / 遮挡 / 多显示器），也不是 golden image（字形随字体版本变，不做逐像素
@@ -432,7 +465,7 @@
 | 首屏渲染（GDI `ExtTextOutW`，CJK / Tab / emoji） | ✅ **已实现** | 25 行正文 + 行号 + 状态栏 |
 | 滚动（滚轮 / 键盘 / 自绘垂直与水平滚动条） | ✅ **已实现** | 帧 p50 123 µs；每帧读 128 KiB 且与文件大小无关；水平条与 `wrap` 互斥，`Shift+滚轮` 可水平滚 |
 | **命令面板**（NFR-3.2） | ✅ **已实现（D06）** | `Ctrl+Shift+P`，按中文标签/加速键过滤，`Enter` 走 `dispatch_command` 与菜单同一条路径 |
-| **设置页面**（SETTINGS-PLAN P1–P4 全部交付） | ✅ **已实现（P1 + P2 13 项 + P3 8 项 + P4 20 项）** | `Ctrl+,` 打开自绘**模态**页（占正文区、不盖状态栏）：左侧「全部 + 9 个分类」，右侧每项三列（键 / 当前值 / 来源），顶部搜索（键名 / 值 / 说明 / 分类名都能匹配，分类列带匹配数），底部说明行给出选中项的「它影响什么」+ 默认值 + **应用时机**（立即 / 下次打开 / 下次保存）。`↑↓` / `PgUp` `PgDn` / `Home` `End` 选行、`Tab` 在搜索 / 分类 / 列表之间循环、`←→` 在分类列切分类 / 在列表改值、`Backspace` 在列表恢复默认、`Ctrl+Backspace` 全部恢复默认、`Esc` 关闭；页面开着时字符与快捷键**一律不进正文**。**可改 52 项**（另有 `keymap.custom` 在设置文件里写、页面只读显示，需重启）：`theme` / `wrap` / `match_brackets` / `mouse_wheel_lines` / `caret_blink_ms` / `show_line_numbers` / `scrollbar.width` / `minimap` / `minimap.width`（立即生效）、`show_status_bar` / `font.size` / `font.line_height` / `font.family`（重启生效）、`indent.style` / `indent.width` / `reader.default_read_only` / `save_encoding_target` / `save_eol_target`（下次打开）、`convert_limit_mb`（下次保存）、`backup_on_exit` / `backup_keep_days` / `trim_trailing_whitespace_on_save` / `ensure_final_newline` / `auto_save` / `auto_save_ms` / `recent.max` / `tree.refresh_on_activate` / `search.default_case_sensitive` / `search.default_whole_word` / `search.default_regex` / `tabs.close_button` / `sidebar.width` / `preview.width` / `preview.sync_scroll` / `search.max_hits` / `tabs.show_single` / `tabs.max_visible` / `tree.respect_gitignore` / `outline.max_bytes` / `sidebar.show_hidden` / `window.remember_geometry` / `print.paper` / `print.margins` / `print.font_size` / `print.header` / `print.footer` / `print.line_numbers`（立即生效）、`restore_session`（重启生效）；`keymap.preset`（需重启）。改完**即时原子写回** `settings.txt`（临时文件 + `ReplaceFileW`，保留注释与未知键），失败时页面保持原值与磁盘一致并在状态栏说明。环境变量优先 / 内置常量 / 未接线的项**如实标注原因**。首帧前读取有界小文件（主题 / 换行 / 滚轮行数 / 光标闪烁 / 行号槽 / 状态栏要立刻生效；≤ 64 KiB，超限按没有设置处理），打开页面时读完整设置。`--export-settings <路径>` 导出（带 `version`）、`--import-settings <路径>` 合并导入（未知键保留、非法值跳过），两者都不开窗口。像素验收 13 条（设置页 4 + 行号槽 2 + 状态栏 2 + 滚动条 1 + 字号 1 + 字体族 1 + 关闭格 1 + 单标签 1） |
+| **设置页面**（SETTINGS-PLAN P1–P4 全部交付） | ✅ **已实现（P1 + P2 13 项 + P3 8 项 + P4 20 项）** | `Ctrl+,` 打开自绘**模态**页（占正文区、不盖状态栏）：左侧「全部 + 9 个分类」，右侧每项三列（键 / 当前值 / 来源），顶部搜索（键名 / 值 / 说明 / 分类名都能匹配，分类列带匹配数），底部说明行给出选中项的「它影响什么」+ 默认值 + **应用时机**（立即 / 下次打开 / 下次保存）。`↑↓` / `PgUp` `PgDn` / `Home` `End` 选行、`Tab` 在搜索 / 分类 / 列表之间循环、`←→` 在分类列切分类 / 在列表改值、`Backspace` 在列表恢复默认、`Ctrl+Backspace` 全部恢复默认、`Esc` 关闭；页面开着时字符与快捷键**一律不进正文**。**可改 55 项**（另有 `keymap.custom` 在设置文件里写、页面只读显示，需重启）：`theme` / `wrap` / `match_brackets` / `mouse_wheel_lines` / `caret_blink_ms` / `show_line_numbers` / `scrollbar.width` / `minimap` / `minimap.width`（立即生效）、`show_status_bar` / `font.size` / `font.line_height` / `font.family`（重启生效）、`indent.style` / `indent.width` / `reader.default_read_only` / `save_encoding_target` / `save_eol_target`（下次打开）、`convert_limit_mb`（下次保存）、`backup_on_exit` / `backup_keep_days` / `trim_trailing_whitespace_on_save` / `ensure_final_newline` / `auto_save` / `auto_save_ms` / `recent.max` / `tree.refresh_on_activate` / `search.default_case_sensitive` / `search.default_whole_word` / `search.default_regex` / `tabs.close_button` / `sidebar.width` / `preview.width` / `preview.sync_scroll` / `preview.engine` / `preview.web_max_mb` / `preview.web_max_lines` / `search.max_hits` / `tabs.show_single` / `tabs.max_visible` / `tree.respect_gitignore` / `outline.max_bytes` / `sidebar.show_hidden` / `window.remember_geometry` / `print.paper` / `print.margins` / `print.font_size` / `print.header` / `print.footer` / `print.line_numbers`（立即生效）、`restore_session`（重启生效）；`keymap.preset`（需重启）。改完**即时原子写回** `settings.txt`（临时文件 + `ReplaceFileW`，保留注释与未知键），失败时页面保持原值与磁盘一致并在状态栏说明。环境变量优先 / 内置常量 / 未接线的项**如实标注原因**。首帧前读取有界小文件（主题 / 换行 / 滚轮行数 / 光标闪烁 / 行号槽 / 状态栏要立刻生效；≤ 64 KiB，超限按没有设置处理），打开页面时读完整设置。`--export-settings <路径>` 导出（带 `version`）、`--import-settings <路径>` 合并导入（未知键保留、非法值跳过），两者都不开窗口。像素验收 13 条（设置页 4 + 行号槽 2 + 状态栏 2 + 滚动条 1 + 字号 1 + 字体族 1 + 关闭格 1 + 单标签 1） |
 | **保存格式 / 状态栏菜单**（E16） | ✅ **已实现** | `行 N` 段 → `Ctrl+G`；编码 / EOL 段 → 命令面板「保存格式」；语言段 → 完整语言列表手动覆盖。保存时按所选格式转码（目标只支持 UTF-8 / UTF-8 BOM / UTF-16 LE / UTF-16 BE；EOL 支持 LF/CRLF/CR；上限默认 1 GiB，可在 `%LOCALAPPDATA%\ProjectDocs\settings.txt` 写 `convert_limit_mb=…` 或用 `PDC_CONVERT_LIMIT_MB` 调整）。转码时前台显示进度条，**空格暂停 / Esc 取消**，也可点击进度框左半暂停/继续、右半取消 |
 | 跳转到行（`Ctrl+G`、`文件:行:列`） | ✅ **已实现** | 两者走同一条路径；无索引时显示 `≈` |
 | 跳到末尾（`Ctrl+End`） | ✅ **已实现** | 反向切行，**36 µs**，读 64 KiB |
@@ -472,8 +505,8 @@
 | **Markdown 按标题折叠**（FR-5.3） | ✅ **已实现（批次 4.2 / C10）** | 最终 `RenderedRow` 与内存像素都隐藏折叠正文；折叠+软换行保留坐标，折叠头有 `[+N]` 标记；滚动、光标、命中、高亮与重载共用可见行模型。关闭折叠时逐项等价；复制全文与文档字节不受影响 |
 | **语言折叠**（ROADMAP 切片 C1） | ✅ **已实现** | `crates/shell/src/codefold.rs` 的三种规则：`{}`（Rust / C / C++ / Go / Java / JS / TS / C# / PHP 及其它 C 系）、`begin-end`（Ruby / Lua / Ada）、**缩进**（Python 与没有专用规则的语言按缩进近似；Python 要求上一行以 `:` 结尾，续行参数不折）。折叠区间与 Markdown 标题折叠**共用 `fold::Folds` 的同一张显示行 ⇄ 缓冲行映射**，所以软换行、光标、选区、命中、滚动、refollow 仍走同一张可见段表。键盘：`Shift+Alt+1` 折到一级、`Shift+Alt+9` 折全部、`Shift+Alt+0` 全展、`Ctrl+Shift+[` / `]` 折 / 展当前层；行号槽右缘（行号与正文之间）的 10 px 是 fold margin（`+` / `-`，点击折/展）。上界：1 MiB 样本、4096 个区间、单行 4 KiB；撞界在侧栏标题标「已截断」。折叠只改视图：文档字节 / 复制全文 / 搜索范围 / 保存 / 撤销栈都不变；折叠头按行号进会话，重载或结构变化后按新单元表安全重建 |
 | **代码符号大纲**（ROADMAP 切片 C2） | ✅ **已实现** | `Ctrl+Shift+O` 对**代码文件**显示符号树（函数 / 方法 / 类 / 结构 / 接口 / trait / 模块 / 常量；Rust/C/C++/Go/Java/Python/JS/TS/C#/PHP 与通用回退表）。解析是轻量行首判据：**注释与字符串里的声明不算**、调用 / 控制流 / 原型不算、一行最多一个；上界 2000 个符号 / 1 MiB 样本 / 4 KiB 单行，撞界标「已截断」；点击 / `Enter` 落到 `Symbol::line` 的真实定义行。Markdown 文件仍显示标题树；`@符号` 仍是快速打开里的**跨文件模糊入口**，两者不互相替代。未覆盖语言回退到通用声明表，标题标实际近似方式（不假装支持） |
-| **Markdown 自绘预览**（FR-5.5） | ✅ **已实现（批次 4.3）** | `Ctrl+Shift+V`。5 种块（标题/段落/列表/代码块/表格）分块渲染，**GDI 自绘、不嵌 WebView**（守住零 C 依赖与启动预算）。**不进首帧路径**；大文档滚动读量**恒定 75,776 B**（2.5 MB 与 39.9 MB 同值） |
-| **预览 ↔ 正文滚动同步**（批次 4.4） | ✅ **已实现（单向）** | 正文滚动 → 预览跟随视口顶行的块。**只算相对位移、不读全文**，所以读量与文档大小无关。反向同步未做（见下方） |
+| **Markdown / HTML 预览**（FR-5.5；ROADMAP 切片 G） | ✅ **已实现（切片 G1–G6）** | `Ctrl+Shift+V`。**主路径 = `wry` + WebView2**：`pulldown-cmark`（CommonMark + GFM 表格 / 删除线 / 任务列表）渲染成 HTML，每个块级元素带 `data-source-line`；HTML 文件直接交给 WebView。本地图片 / 相对链接走 `pdc://` 自定义协议（只服务工作区**任一根**内的文件，`..` / UNC / `file://` / 越界一律拒绝）。**自绘预览保留为降级路径**：WebView2 缺失 / 初始化失败 / 文档超阈值（`preview.web_max_mb` 8 MiB、`preview.web_max_lines` 20 万）时回退，状态栏给原因与「怎么装运行时」；自绘路径的大文档滚动读量仍**恒定 75,776 B**。`preview.engine = auto / webview / native`（缺省 `auto`，立即生效并写回）。**安全**：CSP `script-src 'none'` / `default-src 'none'` / 图片只允许 `pdc:`；不注册页面可用 IPC；禁下载 / 弹窗 / 开发者工具；外链**两次确认**后才交给系统浏览器；Markdown 原始 HTML 转义。**WebView 只在首次打开预览时创建**，不进首帧 / 索引 / 搜索路径。**纯预览页（G3）**：`Ctrl+Shift+Alt+V` 全窗只显示渲染结果（正文 / 侧栏 / 标签栏 / 状态栏让位），本地链接压栈、`Alt+←/→` 前进后退、锚点不压栈；入口 = 命令面板 / 查看菜单 / 文件树 `Shift+单击` / 快速打开 `Alt+Enter` |
+| **预览 ↔ 正文滚动同步**（批次 4.4 / 切片 G2） | ✅ **已实现（双向，WebView 引擎）** | **正文 → 预览**：自绘按块相对位移（4.4），WebView 按视口顶行 `scroll_to_line`（`data-source-line` 反查）。**预览 → 正文**：注入脚本按块行号回报，`SyncGuard` 用 350 ms 时间窗区分「用户滚动」与「同步回声」，两侧不会互相拉扯。`preview.sync_scroll` 关闭时两侧都停 |
 | **文件树**（FR-6.1 / FR-6.4；ROADMAP 切片 E1） | ✅ **已实现（批次 2.1 / C14 / E1）** | `Ctrl+B`，懒加载。**启动读目录 0 次**；树可见时**每个顶层根各一个**递归监听，外部新建/删除/重命名**只重读受影响的根**，按路径保留节点身份、选中与滚动，消失项安全夹紧。关闭树或改根会取消并停止旧监听；通知队列有界，溢出后全量刷新已加载树并在状态栏明示。**多根**：每根一行、独立展开/错误；根被删除/改名/不可读时行内标「不可读」，状态栏给完整路径。**单根时根行、行序、节点号、读量与 H 之后逐字节相同** |
 | **快速打开**（FR-6.2；ROADMAP 切片 E1） | ✅ **已实现（批次 2.2 / E1）** | `Ctrl+P` 模糊匹配。20 万文件里输 3 字符 **max 11.5 ms**（预算 100 ms）；清单按需构建、**不碰启动路径**。**多根**：合并全部根的清单（相对路径仍按各自根存，`root_of` 只多 2 字节/条），按 `(根序, 路径)` 稳定排序、重叠根按绝对路径去重、全程共用一个 50 万条上界；候选行显示**自己根下**的绝对路径，输入条标「合并 N 个根」；单根不分配归属表（内存与顺序与旧版相同） |
 | **链式查询**（`文件:行` / `@符号` / `#文本`） | ⚠️ **部分实现（批次 2.3）** | `文件:行` **完整**；`#文本` 有上界（2000 文件 × 1 MiB，撞界标截断）；`@符号` 是**轻量模式索引**，不是真符号索引（不区分作用域、会被注释/字符串骗到）。三种写法各有单测 |
@@ -508,7 +541,7 @@
 | **替换的全量 diff 预览**（FR-3.6） | ✅ **已实现（批次 2.2）** | 替换条里 `Alt+P`：按命中窗口生成真 hunk（与 `--diff` 共用 `Hunk` / `DiffLine`），写成**只读 `*.diff` 标签页**（滚动 / 搜索 / Diff 高亮 / 只读标记全部复用标签栏）。命令行 `--preview-replace --find … --replace-with … <文件>` 走同一条核心路径，**不写文件**、成功退出 0。没有可见差异时不生成空文件 |
 | **替换的捕获组与 `\u \l \U \L`**（FR-3.6 后半） | ✅ **已实现（阶段五批次 1）** | 正则模式下 `$0` / `$1`–`$99` / `${n}`、`$$` 字面量 `$`；`\u \l` 修饰下一个字符、`\U \L` 到 `\E`。合法 UTF-8 用 Unicode 大小写（`ä`→`Ä`），非法字节退化为 ASCII。替换与预览（`Alt+P` / `--preview-replace`）用**同一条**展开规则；全部替换仍是一个撤销单元 |
 | **跨文件替换**（ROADMAP 切片 B） | ✅ **已实现** | 项目搜索条里 `Ctrl+H` 打开「替换为」，`Alt+Enter` 扫描并给出「将修改 N 个文件 / M 处」清单 + 每个文件的真 hunk（只读 `*.diff` 标签，**预览阶段不写工作区**）；再按 `Ctrl+Enter` 才逐文件「临时文件 + 落盘 + 原子替换」，`Esc` 取消。复用项目搜索的 `.gitignore` / 包含排除 / 大小写 / 全词 / 正则，替换展开与 `Alt+P` 同一条规则。写前逐文件重核对长度 / mtime / 身份 + 输出哈希；只读、二进制、编辑器里未保存的缓冲、单文件超 4 MiB、编码往返不一致都跳过并写明原因。**逐文件原子 + 失败清单，不是跨文件事务；跨文件不可整体撤销**。上界：扫描 2000 文件 / 64 MiB、清单 100 文件 / 10000 处 / 16 MiB，撞界标「已截断」；编码保持 UTF-8 / UTF-8 BOM / 带 BOM UTF-16 / GB18030 / Latin-1，EOL 原样不动 |
-| **预览 ↔ 正文双向同步** | ❌ **未实现（刻意）** | 只做正文 → 预览单向。反向映射要「预览的块 → 正文的绝对行」，那要读全文，会让「读量与文档大小无关」失守。阶段三 PLAN 原文：「只做单向也不影响交付」 |
+| **预览 ↔ 正文双向同步** | ✅ **已实现（切片 G2；WebView 引擎）** | 预览 → 正文按 `data-source-line` 回报块行号；`SyncGuard` 用 350 ms 回声时间窗避免两侧互相拉扯。自绘降级路径仍只有正文 → 预览（4.4 的相对位移，不读全文） |
 | **实时重载**（文件被外部修改） | ✅ **已实现（批次 1.2）** | FR-1.8。正文用**指纹比对**（`len` + `mtime` 纳秒 + 是否存在）发现内容变化；C14 的文件树另用 `ReadDirectoryChangesW` 监听可见工作区，两条路径互不替代。检查挂在**消息间隙**上，`Watch::poll` 每 1 秒才真 `stat` 一次（空闲成本 = 一次 `Instant::elapsed`）。**干净文档自动重载**（「AI 写完、人看」的关键），**脏文档只提示**（`Ctrl+R` 按两次确认，自动重载会丢改动）；文件消失也提示。C13 起当前标签优先、所有后台标签分批检查：干净后台文件自动重载，脏后台文件只标记，切过去时明确提示；活动标签保留光标/选区/滚动附近位置，保存期间不重载。C15 起正文与后台任务使用有界位置读取，读前/读后核对身份、长度和 mtime；短读或代际变化返回错误，旧索引在新代际打开前取消并等待退出，不完整索引绝不标成完成。自己 `Ctrl+S` / 另存为之后 **rebless** 基线（否则每次保存都报「被外部改动」的假警报）。`--reload-probe --mutate none\|equal\|append\|delete` 可在无屏幕下造红（`equal` 等长覆写是靠 mtime 抓的唯一证据）|
 | **落盘模式**（超内存阈值写临时文件） | ❌ **未实现** | FR-1.7：**只做了检测**（> 2 GiB 显示 `[落盘模式]`），没有真正落盘 |
 | **主题导入 / 导出**（FR-4.4 后半句；ROADMAP 切片 F3 / §4.6） | ✅ **已实现（切片 F3）** | 解析 **VS Code `tokenColors` JSON/JSONC**（`name` / `colors` / `tokenColors[].scope` / `settings.foreground` / `fontStyle`），映射到现有 13 个语义色 + 27 个界面色；`comment` / `keyword` / `string` / `number` / `function` / `type` / `constant` / `variable` / `operator` / `punctuation` / `tag` / `attribute` / `heading` / `link` / `emphasis` 等常见 scope；不确定的 scope **计数 + 最多 8 个示例**（状态栏「忽略了 N 个 scope」）。缺色沿用当前主题；前景/背景三通道和差 < 200 时回退，不产生不可读配色。上界：文件 **≤ 256 KiB**、`tokenColors` **≤ 2000 条**、scope **≤ 200 字符**；超限 / 非 JSON / 没有 tokenColors / 颜色非法 / scope 全不认识都拒绝整个文件并说明。**导出**写 `name` / `colors` / `tokenColors` 的严格 JSON，可再次导入（逐字段对拍）。入口：查看菜单「导入主题…」、文件菜单「导出主题…」与命令面板同源；设置页 `theme` 行的说明指向它们。**持久化：导入即临时生效**，不写 `settings.txt`，重启 / `F6` 换内置主题后消失。**不支持**：`tmTheme`（plist）、`#RRGGBBAA` alpha、逐 token 背景色、普通 token 的粗/斜/下划线/删除线字形（只计数并报告）；`window_close_hover_bg` 固定 Windows 关闭红，不导入也不导出 |
@@ -725,9 +758,11 @@ R3 的实测（保留作对照）：8 MiB 首屏布局 128 µs、1 GiB 150 µs �
 | **`Ctrl+Shift+K`** | **删除当前行（块）** | 切片 D2；删到文件末行时连上一行的行尾一起删 |
 | **`Ctrl+/`** | **切换行注释** | 切片 D2；前缀按语言（`//` `#` `--` `%` `;` `!` `REM`），没有行注释的语言禁用并说明 |
 | **右键**（正文上） | **正文右键菜单** | 切片 D1；九项 + 三条行操作，禁用项在行右端写明原因；点外面 / `Esc` 关闭 |
-| **`Ctrl+,`** | **设置页开 / 关** | 分类 + 搜索 + 来源标注；`←→` 改值、`Backspace` 恢复默认、`Ctrl+Backspace` 全部恢复默认、`Esc` 关闭；可改 52 项并即时写盘；`--export-settings <路径>` 导出（带 `version`）、`--import-settings <路径>` 合并导入（未知键保留、非法值跳过），两者都不开窗口（SETTINGS-PLAN） |
+| **`Ctrl+,`** | **设置页开 / 关** | 分类 + 搜索 + 来源标注；`←→` 改值、`Backspace` 恢复默认、`Ctrl+Backspace` 全部恢复默认、`Esc` 关闭；可改 55 项并即时写盘；`--export-settings <路径>` 导出（带 `version`）、`--import-settings <路径>` 合并导入（未知键保留、非法值跳过），两者都不开窗口（SETTINGS-PLAN） |
 | **`Ctrl+Shift+O`** | **结构化侧栏开 / 关** | Markdown 显示标题树，代码文件显示符号树；点击跳转（4.1 / 切片 C2） |
-| **`Ctrl+Shift+V`** | **Markdown 自绘预览开 / 关** | 与正文滚动**单向**同步（4.3 / 4.4） |
+| **`Ctrl+Shift+V`** | **Markdown / HTML 预览开 / 关** | WebView2 渲染（自绘降级）；与正文滚动**双向**同步（4.3 / 4.4 / 切片 G2） |
+| **`Ctrl+Shift+Alt+V`** | **纯预览页开 / 关**（ROADMAP 切片 G3） | 全窗只显示渲染结果；正文 / 侧栏 / 标签栏 / 状态栏让位；`Esc` 退出并回到原滚动位置 |
+| **`Alt+←` / `Alt+→`**（纯预览页里） | **后退 / 前进一页** | 只走本地导航栈（32 页上界）；`#锚点` 不压栈；外部链接仍先确认 |
 | **`Ctrl+Alt+M`** | **minimap 开 / 关**（ROADMAP 切片 H） | 与查看菜单 / 命令面板 / 设置页 `minimap` 同源；立即生效并原子写回 |
 | **`Ctrl+Alt+P`** | **打印…**（ROADMAP 切片 F4） | 与文件菜单 / 命令面板同源；系统打印对话框 + 自绘分页；PDF 选「Microsoft Print to PDF」 |
 | **`Ctrl+Alt+I`** | **文件摘要**（ROADMAP 切片 F4） | 与命令面板 / 状态栏字节段同源；只读前 1 MiB，撞界标「已截断」 |
@@ -744,7 +779,9 @@ R3 的实测（保留作对照）：8 MiB 首屏布局 128 µs、1 GiB 150 µs �
 | **`Alt+F` / `Alt+E` / `Alt+S` / `Alt+N` / `Alt+V` / `Alt+G`** | **直接展开对应菜单** | 文件 / 编辑 / 选择 / 搜索 / 查看 / 转到（3） |
 | 菜单里 `←/→`、`↑/↓`、`Enter`、`Esc` | 切菜单 / 移高亮 / 执行 / 退一级 | 跳过分隔线与禁用项；`Esc` 两级退出（3） |
 
-**鼠标**：单击定位光标、双击选词、三击选行、按住拖动扩选、滚轮滚动。
+**鼠标**：单击定位光标、双击选词、三击选行、按住拖动扩选、滚轮滚动。**文件树**：
+单击打开、展开 / 折叠目录；`Shift+单击` 打开并直接进入**纯预览页**（Markdown / HTML）。
+**快速打开**：`Enter` 打开、`Alt+Enter` 打开并进入纯预览页。
 
 **关窗时的三选一面板**（有未保存改动时出现）：
 
@@ -935,7 +972,9 @@ NTFS 不会自动把 `SetEndOfFile` 的结果标成稀疏，必须先打 `FSCTL_
 
 - **语言**：Rust（stable，MSVC 工具链）
 - **平台**：Windows 10/11 x64 优先，架构预留跨平台
-- **依赖原则**：纯 Rust，零 C 依赖
+- **依赖原则**：核心编辑器纯 Rust、**零 C 依赖**；**Web 预览（切片 G）可选依赖
+  `wry` 0.56 + WebView2**（Windows 上的系统运行时，缺失时回退自绘预览）。除此之外不
+  新增第三方 crate，也不引入 C 构建步骤
 - **GUI 开发模式**：**自建 UI Shell**（结论见[调查报告](research/gui-mode/GUI-DEV-MODE.md)）
 
 ## 关键设计决策
@@ -999,6 +1038,7 @@ NTFS 不会自动把 `SetEndOfFile` 的结果标成稀疏，必须先打 `FSCTL_
 | Rust | stable（1.80+）|
 | 目标三元组 | `x86_64-pc-windows-msvc` |
 | 操作系统 | Windows 10 1809+ / Windows 11 |
+| WebView2 运行时（**可选**，切片 G） | Evergreen 任意版本（本机实测 `158.0.4370.45`）；缺失时预览自动回退自绘预览 |
 
 `rust-toolchain.toml` 只钉 `channel = "stable"`，不钉小版本——避免本机没装那个具体版本时
 `cargo` 直接拒绝工作。`rust-version = "1.80"` 写在 `[workspace.package]` 里，才是真正的下限约束。

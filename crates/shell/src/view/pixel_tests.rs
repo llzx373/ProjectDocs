@@ -1200,6 +1200,106 @@ fn preview_link_has_a_real_hit_rect_selection_and_underline() {
     assert!(selected, "选中的链接必须有选中底色");
 }
 
+/// **切片 G3（ROADMAP §4.7）**：纯预览页 —— 整块正文区由预览盖住，编辑器面
+/// （正文 / 标签栏 / 侧栏 / 状态栏）**一个像素都不画**。
+///
+/// # 这一条为什么是像素而不是几何
+///
+/// `preview::tests` 已经钉住「全窗面板的矩形」。这里要回答的是另一件事：
+/// 把那块矩形交给 `draw_frame` 之后，**编辑器真的让位了吗**？四条 `FrameStats`
+/// 断言（正文行数 / 标签数 / 树行数 / 状态栏高）+ 三块像素（顶栏底色、内容区
+/// 底色、状态栏位置是预览底色）一起回答它。
+///
+/// **红法**：把 `frame.show_status_bar` 改回 `true`（状态栏会盖住预览底部），
+/// 或把 `frame.tabs` / `frame.tree` 填回去（标签栏 / 侧栏会画在预览右／左侧），
+/// 或把 `preview.panel` 换成不铺满的矩形（正文行数 > 0）。
+#[test]
+fn pure_preview_covers_the_editor_and_hides_tabs_sidebars_and_status_bar() {
+    let theme = Theme::ALL[0];
+    let status = to_wide("纯预览页里这一行不该出现");
+    let rows: Vec<RenderedRow> = (0..20)
+        .map(|i| row(&format!("editor line {i}")))
+        .collect();
+    // 纯预览页的几何：铺满正文区（classic 下 chrome 下缘 = 0）。
+    let layout = crate::preview::layout_full(800, 400, 0, 0, 24, 1.0, 0);
+    let body = PreviewRow {
+        kind: super::PreviewRowKind::Body,
+        height: 20,
+        baseline: 15,
+        segments: vec![PreviewSegment {
+            units: to_wide("rendered markdown only"),
+            colour: theme.ui.fg,
+            style: projectdocs_highlight::Style::Default,
+            target: None,
+            image: None,
+        }],
+        ..PreviewRow::default()
+    };
+    let panel = super::PreviewPanel {
+        panel: layout.panel,
+        title: to_wide("纯预览：README.md · 1/1 · Esc 退出"),
+        header_height: layout.header_height,
+        rows: vec![body],
+        first_row: 0,
+        scroll: 0,
+        total_rows: None,
+        empty_reason: None,
+        links: Vec::new(),
+        selected_link: None,
+    };
+    let mut frame = blank(&theme, &status, &rows);
+    frame.preview = Some(&panel);
+    // 纯预览页的 Frame 输入：状态栏不画、没有标签栏 / 侧栏（`app::paint` 在
+    // `viewmode::pure` 下把这几样从帧里摘掉）。
+    frame.show_status_bar = false;
+    frame.tabs = None;
+    frame.tree = None;
+    frame.left_edge = 0;
+    let (canvas, stats) = render(&frame, 800, 400);
+
+    assert_eq!(stats.text_rows, 0, "纯预览页不能画编辑器正文");
+    assert_eq!(stats.tabs_drawn, 0, "纯预览页不画标签栏");
+    assert_eq!(stats.tree_rows_drawn, 0, "纯预览页不画左侧栏");
+    assert_eq!(stats.status_bar_height, 0, "纯预览页不画状态栏");
+    assert_eq!(stats.preview_rows_drawn, 1);
+    assert_eq!(stats.preview_panel_width, 800, "预览必须铺满正文区");
+
+    let area = layout.panel.expect("纯预览页必须有面板");
+    assert_eq!(area.edges(), (0, 0, 800, 400), "面板 = 整个客户区（无状态栏）");
+    // 顶栏底色（gutter_bg）与内容区底色（tree_bg）各就各位。
+    assert_eq!(
+        canvas.at(area.right - 50, area.top + 5),
+        rgb(theme.ui.gutter_bg),
+        "顶栏必须画在正文最上面"
+    );
+    let content_bg = rgb(theme.ui.tree_bg);
+    assert_eq!(
+        canvas.at(area.left + 20, area.top + layout.header_height + 5),
+        content_bg,
+        "内容区底色必须是预览的底色（不是编辑器背景）"
+    );
+    // 状态栏那一条像素属于预览（G3 的要求：状态栏隐藏）。
+    assert_eq!(
+        canvas.at(400, 399),
+        content_bg,
+        "状态栏那一条必须被预览盖住"
+    );
+    // 内容区里真的有预览的墨迹。
+    assert!(
+        ink(
+            &canvas,
+            (
+                area.left + 10,
+                area.top + layout.header_height,
+                area.right - 10,
+                area.top + layout.header_height + 20
+            ),
+            content_bg
+        ) > 5,
+        "内容区必须有预览文字"
+    );
+}
+
 #[test]
 fn preview_image_draws_real_rgba_pixels_with_alpha_compositing() {
     let theme = Theme::ALL[0];

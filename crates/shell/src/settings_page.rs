@@ -357,6 +357,11 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
     let (preview_width, preview_width_source) = pref_int(file, "preview.width", crate::preview::PANEL_WIDTH);
     let (preview_sync_scroll, preview_sync_scroll_source) =
         pref_bool(file, "preview.sync_scroll", true);
+    // **切片 G**：预览引擎与 WebView 阈值（`auto` 缺省：能用 WebView2 就用）。
+    let (preview_engine, preview_engine_source) = pref_enum(file, "preview.engine", "auto");
+    let (web_max_mb, web_max_mb_source) = pref_int(file, "preview.web_max_mb", 8);
+    let (web_max_lines, web_max_lines_source) =
+        pref_int(file, "preview.web_max_lines", 200_000);
     // **切片 H3**：minimap 的两项。原来它在「高级」里是 `planned`（未实现）；
     // 接线之后搬到这里（与预览同一条「右栏/阅读面板」分类），页面可改并立即生效。
     let (minimap, minimap_source) = pref_bool(file, "minimap", true);
@@ -1063,6 +1068,43 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
         preview_sync_scroll_source,
         "true",
         "正文滚动带动预览（单向同步）；关掉之后预览停在你滚到的地方；立即生效",
+        false,
+    );
+    // **切片 G**：预览引擎。缺省 `auto`：WebView2 可用且文档未超阈值时用浏览器排版，
+    // 否则回退自绘预览（状态栏给原因）。
+    b.add_raw(
+        "preview.engine",
+        Category::Panels,
+        match preview_engine {
+            "webview" => "强制 WebView2",
+            "native" => "强制自绘",
+            _ => "自动（可用就用 WebView2）",
+        },
+        preview_engine.to_string(),
+        preview_engine_source,
+        "auto",
+        "预览引擎：auto = 运行时可用且文档未超阈值时用 WebView2，否则自绘；\
+         webview = 强制 WebView2（运行时缺失仍回退）；native = 总是自绘；立即生效",
+        false,
+    );
+    b.add_raw(
+        "preview.web_max_mb",
+        Category::Panels,
+        format!("{web_max_mb} MiB"),
+        web_max_mb.to_string(),
+        web_max_mb_source,
+        "8",
+        "WebView 的字节阈值（1–64 MiB）；超过就回退自绘预览并在状态栏说明；立即生效",
+        false,
+    );
+    b.add_raw(
+        "preview.web_max_lines",
+        Category::Panels,
+        format!("{web_max_lines} 行"),
+        web_max_lines.to_string(),
+        web_max_lines_source,
+        "200000",
+        "WebView 的行数阈值（10000–2000000）；与字节阈值任一超出即回退；立即生效",
         false,
     );
     // **ROADMAP 切片 H3**：编辑器右栏的 minimap（原来在「高级」里标「未实现」）。
@@ -1880,6 +1922,12 @@ pub fn display_value(key: &str, value: &crate::settings_schema::Value) -> String
         ("restore_session", Value::Bool(false)) => "关".to_string(),
         ("sidebar.width", Value::Int(n)) => format!("{n} px（文件树）"),
         ("preview.width", Value::Int(n)) => format!("{n} px"),
+        // **切片 G**：预览引擎与 WebView 阈值。
+        ("preview.engine", Value::Enum("webview")) => "强制 WebView2".to_string(),
+        ("preview.engine", Value::Enum("native")) => "强制自绘".to_string(),
+        ("preview.engine", Value::Enum(_)) => "自动（可用就用 WebView2）".to_string(),
+        ("preview.web_max_mb", Value::Int(n)) => format!("{n} MiB"),
+        ("preview.web_max_lines", Value::Int(n)) => format!("{n} 行"),
         ("preview.sync_scroll", Value::Bool(true)) => "开".to_string(),
         ("preview.sync_scroll", Value::Bool(false)) => "关".to_string(),
         ("search.max_hits", Value::Int(n)) => format!("{n} 处"),

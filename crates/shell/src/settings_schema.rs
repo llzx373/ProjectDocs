@@ -371,6 +371,35 @@ pub static SPECS: &[Spec] = &[
         default: "true",
         apply: Apply::Live,
     },
+    // **切片 G**：预览引擎。`auto` = 运行时可用且文档未超阈值时用 WebView2，
+    // 否则自绘预览（`native`）。改完立即生效（预览开着就重建一次）。
+    Spec {
+        key: "preview.engine",
+        kind: Kind::Enum(&["auto", "webview", "native"]),
+        default: "auto",
+        apply: Apply::Live,
+    },
+    // **切片 G**：WebView 的字节阈值（MiB）。超过它**不读全文、不塞原文**，
+    // 回退自绘预览并在状态栏说明（SPEC FR-5.5d）。
+    Spec {
+        key: "preview.web_max_mb",
+        kind: Kind::Int {
+            min: 1,
+            max: 64,
+        },
+        default: "8",
+        apply: Apply::Live,
+    },
+    // **切片 G**：WebView 的行数阈值。与字节阈值同时生效（任一超出即回退）。
+    Spec {
+        key: "preview.web_max_lines",
+        kind: Kind::Int {
+            min: 10_000,
+            max: 2_000_000,
+        },
+        default: "200000",
+        apply: Apply::Live,
+    },
     // **P4**：命中保留上限 —— 立即生效（下一次搜索就用新上限）。
     Spec {
         key: "search.max_hits",

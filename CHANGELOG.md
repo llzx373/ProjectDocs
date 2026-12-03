@@ -6,6 +6,61 @@
 
 ## [未发布]
 
+### 新增：Web 预览（ROADMAP 切片 G / §4.7）
+
+- **纯预览页（切片 G3）**：`Ctrl+Shift+Alt+V` / 查看菜单「纯预览页」/ 命令面板把当前
+  Markdown / HTML 切到**全窗只读预览** —— 正文、侧栏、标签栏、状态栏让位，标题栏写
+  「纯预览：文件名 · 2/5 · 引擎 · Esc 退出」。`Esc` 退出并回到原标签 / 光标 / 滚动；
+  不改文档、不进会话、不产生脏状态。本地链接进入目标文档的纯预览并**压栈**，
+  `Alt+←` / `Alt+→`（焦点在页面里时由注入脚本转成 `pdc:nav:back/forward`）前进后退，
+  `#锚点` 只跳不压栈，外链仍两次确认，`file://` / 远程 / 越界仍拒绝且**理由写标题栏**；
+  栈 ≤ 32 页、位置常显。入口还包括文件树 `Shift+单击` 与快速打开 `Alt+Enter`。
+  运行时不可用 / 超阈值时回退**自绘全窗**（`preview::layout_full`，复用 E3 面板几何与
+  `preview.width`，不新增布局常量）并在标题栏给原因；自绘回退下 HTML 链接目标会被拒绝。
+  纯逻辑 `webpreview/pure.rs`（导航栈 / 链接分类 / 锚点 / 上界 / 标题栏）**9 条**单测；
+  app 级 `g3_app_tests` 7 条 + 像素验收
+  `pure_preview_covers_the_editor_and_hides_tabs_sidebars_and_status_bar`。
+- **纯逻辑层** `crates/shell/src/webpreview/`（零 Win32）：
+  - `html.rs`：`pulldown-cmark 0.13` 的**事件流** + 自己的序列化器 —— 块级元素写
+    `data-source-line`（1 基缓冲行号）、标题写 GFM 式 slug `id`、GFM 任务列表 / 删除线 /
+    表格；**Markdown 原始 HTML 一律转义**；链接 / 图片经 `url::resolve` 定性之后才写
+    `href` / `src`，`javascript:` / `data:` / `file://` / 远程图片 / 越界目标降级为文字。
+  - `url.rs`：`pdc://file/<路径>` 与页面形 `http://pdc.file/<路径>` 的**唯一**换算点；
+    工作区**任一根**内才服务，`..`（含 `%2e%2e`）/ UNC / `file:` / 未知协议一律拒绝；
+    大小写不敏感的根前缀判定（`C:\work2` 不在 `C:\work` 内）。
+  - `policy.rs`：引擎 `auto / webview / native`、**唯一**的回退判据 `decide`
+    （native 优先 → 运行时缺失 → 字节阈值 8 MiB → 行数阈值 20 万）、CSP 常量、导航白名单；
+    阈值可配（`preview.web_max_mb` / `preview.web_max_lines`）。
+  - `runtime.rs`：WebView2 运行时检测 —— 注册表 `pv`（HKLM WOW6432Node / HKCU）+ 安装目录；
+    **纯判据** `classify`（空串 / `0.0.0.0` 视为卸载残留，数字版本取最高），`probe` 才碰 Win32。
+  - `ipc.rs`：页面 → 宿主的**白名单**消息（`pdc:ready` / `pdc:esc` / `pdc:scroll:行:百分比`）、
+    宿主注入脚本、正文 → 预览的滚动脚本、`SyncGuard`（350 ms 回声时间窗）。
+  - `events.rs`：页面事件的邮箱（`WM_APP+4`）+ 活页面 / 创建计数（G4-b 的断言读它）。
+  - 共 **69 条**单测，模块文档带「红法」表。
+- **`wry` 宿主** `crates/shell/src/webview_host.rs`：`WebPreviewBuilder` 的封装 ——
+  `with_devtools(false)` / `with_permission_handler(Deny)` / `with_new_window_req_handler(Deny)` /
+  下载拒绝 / 导航白名单 / 自定义协议处理器（`pdc://file/…` 只服务根内文件，响应带 CSP 头）/
+  注入脚本 + IPC；用户数据目录在 `%LOCALAPPDATA%\ProjectDocs\webview`。**只在首次打开预览时创建**。
+- **接线**：`Ctrl+Shift+V` 支持 Markdown 与 HTML；① 引擎决策 → 建 WebView → 失败回退自绘并
+  在状态栏给原因；关闭预览 `Drop` 销毁页面、清共享 HTML、活页面计数归零；`WM_SIZE` 后由
+  `refresh_after_resize → refresh_preview → set_bounds` 跟随；正文 → 预览按视口顶行、
+  预览 → 正文按 `data-source-line` 双向同步（`preview.sync_scroll` 可关）；外部链接
+  **两次确认**后才 `ShellExecuteW` 交给系统浏览器。
+- **设置**：`preview.engine`（枚举，缺省 `auto`）、`preview.web_max_mb`（1–64，缺省 8）、
+  `preview.web_max_lines`（10000–2000000，缺省 200000）进 schema + 设置页 + README/USER-MANUAL；
+  改完立即生效（预览开着就重建一次）并原子写回。可改项 52 → **55**。
+- **依赖**：`wry =0.56.1`（Windows 上仅 WebView2，`default-features = false`）+
+  `pulldown-cmark =0.13.6`（`default-features = false`，不启用它的 `html` 特性）；
+  `Cargo.lock` 已固定。新增 `Win32_System_Registry` / `Win32_UI_Shell` 两个 windows feature。
+- **启动预算**：WebView 不进首帧 / 索引 / 搜索路径；新增启动断言
+  `the_startup_path_never_creates_a_webview`，`the_startup_path_*` 五条继续绿。
+- **实测（WebView2 158.0.4370.45）**：用户数据目录默认
+  `%LOCALAPPDATA%\ProjectDocs\webview`；**第一次创建失败会自动再试一次 WebView2 默认目录**
+  （实测「exe 在 F:、数据目录在 C:」时只有默认目录能成功 —— 两次尝试都失败才回退自绘并
+  把两条原因写进状态栏）。真实创建 / `navigate_html` / `scroll_to_line` / `Drop` 后活页面归零
+  由 `#[ignore]` 的手动测试 `real_webview_creation_then_destruction_returns_to_zero` 证明
+  （`cargo test -- --ignored real_webview`）。
+
 ### 新增：打印 / PDF / 文件摘要（ROADMAP 切片 F4 / §4.6）
 
 - **纯逻辑层** `crates/shell/src/print.rs`（零 Win32）：`Paper`（A4 210×297 mm /

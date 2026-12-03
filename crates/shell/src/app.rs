@@ -250,19 +250,38 @@ fn preview_panel_left(hwnd: HWND, w: i32, h: i32, scale: f32, left: i32) -> Opti
     if !preview_open() {
         return None;
     }
-    let status_h = view::scaled_status_bar_height(scale);
+    let pure = pure_preview_open();
+    // **切片 G3**：纯预览页没有状态栏、也不让侧栏占位 —— 两个量都按 0 算，
+    // 否则面板会停在那条看不见的状态栏上方、左侧留一条空白。
+    let status_h = if pure {
+        0
+    } else {
+        view::scaled_status_bar_height(scale)
+    };
     let header_h = view::scaled_line_height(scale);
-    crate::preview::layout_in(
-        w,
-        h,
-        status_h,
-        left,
-        header_h,
-        scale,
-        chrome_body_top(hwnd),
-    )
-    .panel
-    .map(|p| p.left)
+    // **切片 G3**：纯预览页占满正文区（与 `preview_geometry` 同一个函数、同一条判据）。
+    let layout = if pure {
+        crate::preview::layout_full(
+            w,
+            h,
+            status_h,
+            0,
+            header_h,
+            scale,
+            chrome_body_top(hwnd),
+        )
+    } else {
+        crate::preview::layout_in(
+            w,
+            h,
+            status_h,
+            left,
+            header_h,
+            scale,
+            chrome_body_top(hwnd),
+        )
+    };
+    layout.panel.map(|p| p.left)
 }
 
 // ── trace 标记名 ───────────────────────────────────────────────────────────
@@ -2431,6 +2450,32 @@ pub struct WindowRun {
     /// 意味着 [`crate::preview::window_from`] 与 `Document::read_range` 都**没被调用过**。
     /// 可执行的断言见 `main::tests::the_startup_path_never_reads_anything_for_the_preview`。
     pub preview: Option<PreviewState>,
+    /// **ROADMAP 切片 G1/G4**：预览面板里的 WebView2（`None` = 预览关着、或降级到自绘）。
+    ///
+    /// # 为什么它与 `preview` 是两个字段
+    /// | 字段 | 回答什么 |
+    /// |---|---|
+    /// | `preview` | 「预览会话开着吗」——自绘与 WebView **都要**有它（几何、标题、滚轮） |
+    /// | `webview` | 「这一帧的像素是 WebView 画的吗」——只有 WebView 引擎才有 |
+    ///
+    /// 于是降级只发生在 `open_preview` **一次**：`webview = None` 而 `preview = Some`
+    /// 就是自绘路径（4.3/4.4 一行都没改）。
+    ///
+    /// # 它**只在首次打开预览时**被赋值 —— G4 的执行点
+    ///
+    /// 启动路径（`run_window`）里它是 `None`，而 `None` 意味着
+    /// `webview_host::WebPreview::create` 一次都没被调用（计数见
+    /// `webpreview::events::creates()`）。可执行的断言见
+    /// `main::tests::the_startup_path_never_creates_a_webview`。
+    pub webview: Option<crate::webview_host::WebPreview>,
+    /// **切片 G2**：双页同步的防打架状态（正文 → 预览与预览 → 正文各记一侧）。
+    pub web_guard: crate::webpreview::ipc::SyncGuard,
+    /// **切片 G5**：待确认的外部链接（第一次点击只提示，再点一次才交给系统浏览器）。
+    ///
+    /// 与编码转换的「预览 → 确认」同一个形状（`encoding_pending`）：两次同样的动作
+    /// 才算确认。**不用 `MessageBoxW`** —— 那会开第二个消息循环（见 `close.rs` 的
+    /// 模块文档）。
+    pub external_pending: Option<String>,
     /// **切片 H4**：minimap 密度层缓存（按文档实例 + 内容版本 + 桶数失效）。
     ///
     /// # 为什么它在 `WindowRun` 而不是 `AppState`
@@ -2480,6 +2525,21 @@ pub struct WindowRun {
     /// 视图归属 + 分栏几何的开关。切视图 = 两份状态的一次**交换**
     /// （见 [`focus_pane`]），不是第二套绘制管线。
     pub split: Option<SplitState>,
+    /// **ROADMAP 切片 G3**：纯预览页（`None` = 不在纯预览页里）。
+    ///
+    /// # 为什么权威值在这里，而 `viewmode` 里还有一个开关
+    ///
+    /// 与 `fullscreen_saved` / `minimap` 同一条纪律：导航栈（当前第几页、前进后退）
+    /// 属于**主线程**的 `WindowRun`；`viewmode::set_pure` 只是「窗口过程与 `paint`
+    /// 能看到」的镜像（绘制时隐藏正文 / 侧栏 / 标签栏 / 状态栏）。
+    ///
+    /// # 它不改文档
+    ///
+    /// 纯预览页**不**切标签、**不**写 `Buffer`、**不**改光标与视口 —— 它只是让
+    /// 预览面板占满正文区（`preview::layout_full`）。`Session::SavedView` 记下进入
+    /// 前的三个滚动量，退出时核对；`the_pure_page_hides_the_editor_and_restores_the_view_on_exit`
+    /// 与 `leaving_the_pure_page_closes_a_preview_it_created` 钉住这条。
+    pub pure: Option<crate::webpreview::pure::Session>,
 }
 
 /// **切片 E3**：双视图的窗口级状态（`WindowRun::split` 的内容）。
@@ -2652,6 +2712,31 @@ pub struct PreviewState {
     /// 换算成预览的折行行数就是预览该位移的量（见 `preview::sync_delta`）。
     /// `None` = 还没有过一帧（或用户自己滚着预览、没有同步）。
     anchor_line: Option<u64>,
+    /// **切片 G**：这一帧用哪个引擎（`open_preview` 决策一次，之后不变）。
+    ///
+    /// `Mode::Webview` 时 `run.webview` 必须是 `Some`；降级时两者同时翻回自绘。
+    engine: crate::webpreview::policy::Mode,
+    /// **切片 G1**：已经渲染进 WebView 的那份内容对应文档的哪个 `revision`。
+    ///
+    /// 与 `minimap::Cache` 同一个思路：**滚动不重渲**，只有 `Document::revision()` 变了
+    /// 才重新生成 HTML（8 MiB 的 Markdown 渲染一次几十毫秒，不能进滚动路径）。
+    web_revision: Option<u64>,
+    /// **切片 G**：这次打开预览为什么没用 WebView（状态栏说一次）。
+    fallback: Option<crate::webpreview::policy::Reason>,
+    /// **切片 G2**：WebView 的 IPC 通道就绪过（`pdc:ready` 到了）。
+    ///
+    /// 它只影响诊断（`PDC_DEBUG_PREVIEW=1`）与「预览滚动 → 正文」那一半：
+    /// 通道没就绪时页面不会发滚动消息，正文 → 预览仍然工作。
+    web_ready: bool,
+    /// **切片 G2**：上一帧送到预览的源码行（避免同一行重复 `evaluate_script`）。
+    web_anchor_line: Option<u64>,
+    /// **切片 G3**：纯预览页里「这一帧要跳到第几行」（锚点跳转的待办）。
+    ///
+    /// 与 `scroll` 的区别：`scroll` 是**折行行号**（预览自己的坐标），这个数是
+    /// **缓冲行号**（`markdown_link::anchor_line` 的产物）。自绘路径在下一帧用
+    /// `preview::sync_target` 把它换算成折行行号；WebView 路径不用它（锚点写进
+    /// URL fragment，由浏览器自己跳）。
+    pure_jump: Option<u64>,
 }
 
 impl PreviewState {
@@ -2676,6 +2761,13 @@ impl PreviewState {
             follow: true,
             anchor_exact: true,
             anchor_line: None,
+            // **切片 G**：初值一律自绘；`open_preview` 决策之后才可能翻成 WebView。
+            engine: crate::webpreview::policy::Mode::Native,
+            web_revision: None,
+            fallback: None,
+            web_ready: false,
+            web_anchor_line: None,
+            pure_jump: None,
         }
     }
 }
@@ -4707,6 +4799,21 @@ fn apply_setting_live(
         ("search.max_hits", Value::Int(n)) => crate::search_panel::set_max_hits(*n as usize),
         // **P4**：预览跟随正文（单向同步）。
         ("preview.sync_scroll", Value::Bool(on)) => crate::preview::set_sync_scroll(*on),
+        // **切片 G**：预览引擎与 WebView 阈值 —— 立即生效（预览开着就重建一次）。
+        ("preview.engine", Value::Enum(name)) => {
+            if let Some(engine) = crate::webpreview::policy::Engine::parse(name) {
+                crate::webpreview::policy::set_engine(engine);
+                reopen_preview_if_open(hwnd, run);
+            }
+        }
+        ("preview.web_max_mb", Value::Int(n)) => {
+            crate::webpreview::policy::set_max_web_mb((*n).clamp(1, 64) as u32);
+            reopen_preview_if_open(hwnd, run);
+        }
+        ("preview.web_max_lines", Value::Int(n)) => {
+            crate::webpreview::policy::set_max_web_lines((*n).clamp(10_000, 2_000_000) as u32);
+            reopen_preview_if_open(hwnd, run);
+        }
         // **P4**：关闭格模式 —— 下一次画帧与下一次点击就用新模式。
         ("tabs.close_button", Value::Enum(name)) => {
             crate::tabbar::set_close_buttons(crate::tabbar::close_buttons_from_name(name));
@@ -6534,6 +6641,19 @@ fn active_is_markdown(run: &WindowRun) -> bool {
         .is_some_and(|b| matches!(b.lang, projectdocs_text::Lang::Markdown))
 }
 
+/// **切片 G1**：当前文档能不能预览（Markdown 走渲染，HTML 直接交给 WebView）。
+///
+/// HTML 只有在 WebView2 可用时才真的能显示 —— 那一步由 [`open_preview`] 判，
+/// 这里只回答「用户按 `Ctrl+Shift+V` 时该不该拦」。会话恢复与命令启用态读同一份。
+fn active_is_previewable(run: &WindowRun) -> bool {
+    run.documents.active().is_some_and(|b| {
+        matches!(
+            b.lang,
+            projectdocs_text::Lang::Markdown | projectdocs_text::Lang::Html
+        )
+    })
+}
+
 /// **批次 4.1（PLAN §6 / 4.1）**：`Ctrl+Shift+O` —— 开/关结构化侧栏（Markdown 标题树 / 代码符号树）。
 ///
 /// # 为什么是 `Ctrl+Shift+O`
@@ -6708,6 +6828,139 @@ impl crate::preview::BlockSource for DocSource<'_> {
     }
 }
 
+/// **切片 G3**：纯预览页里「链接目标不是当前编辑器文档」时的字节来源。
+///
+/// # 为什么是「整份读进内存」也能接受
+///
+/// 只有两种情况会走到这里：① WebView 引擎（它本来就要整份 HTML）；② 自绘引擎
+/// 的纯预览页导航到**别的**文档。两条路都先按 [`crate::webpreview::policy::max_web_bytes`]
+/// 判过字节数，超过就拒绝（原因进标题栏）—— 于是「大文档不读全文」那条纪律
+/// 仍然成立：**当前**文档（可能 > 8 MiB）走 `DocSource` 的窗口读，只有
+/// ≤ 阈值的目标才会被整份读，且只在用户点链接那一下。
+///
+/// `offset_of_line` 用构造时扫出来的行首表（一次线性扫描，内存 8 B/行 × 行数；
+/// 阈值同时约束了字节与行数，所以它是有界的）。
+pub(crate) struct PureMemSource {
+    bytes: Vec<u8>,
+    line_offsets: Vec<u64>,
+}
+
+impl PureMemSource {
+    /// 从一份已读进来的字节构造（顺带建行首表）。
+    pub(crate) fn new(bytes: Vec<u8>) -> Self {
+        let mut line_offsets = vec![0u64];
+        for (i, byte) in bytes.iter().enumerate() {
+            if *byte == b'\n' {
+                line_offsets.push(i as u64 + 1);
+            }
+        }
+        Self {
+            bytes,
+            line_offsets,
+        }
+    }
+}
+
+impl crate::preview::BlockSource for PureMemSource {
+    fn len(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+
+    fn read(&mut self, offset: u64, len: u32) -> Vec<u8> {
+        // 与 `DocSource::read` 同一条纪律：计数写在**唯一的读出口**里。
+        crate::preview::PREVIEW_READS
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let start = usize::try_from(offset).unwrap_or(usize::MAX).min(self.bytes.len());
+        let end = start
+            .saturating_add(usize::try_from(len).unwrap_or(usize::MAX))
+            .min(self.bytes.len());
+        self.bytes[start..end].to_vec()
+    }
+
+    fn offset_of_line(&mut self, line: u64) -> Option<u64> {
+        self.line_offsets
+            .get(usize::try_from(line).ok()?)
+            .copied()
+    }
+
+    fn total_lines(&mut self) -> Option<u64> {
+        Some(self.line_offsets.len() as u64)
+    }
+}
+
+/// **切片 G3**：读一份「不是当前编辑器文档」的纯预览目标（有字节上界）。
+///
+/// 上界用 `preview.web_max_mb`（与 WebView 阈值**同一个设置**）—— 纯预览页的
+/// 链接目标超过它时拒绝并说明，而不是把内存吃光。
+fn read_pure_target(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    let metadata = std::fs::metadata(path)
+        .map_err(|error| format!("打不开链接目标 {}：{error}", path.display()))?;
+    if !metadata.is_file() {
+        return Err(format!("链接目标不是普通文件：{}", path.display()));
+    }
+    let max = crate::webpreview::policy::max_web_bytes();
+    if metadata.len() > max {
+        return Err(format!(
+            "目标 {:.1} MiB 超过纯预览页读取上界 {} MiB（preview.web_max_mb 可调）",
+            metadata.len() as f64 / (1024.0 * 1024.0),
+            max / (1024 * 1024)
+        ));
+    }
+    std::fs::read(path).map_err(|error| format!("读取链接目标失败：{error}"))
+}
+
+/// **切片 G3**：读**当前**预览页对应的源码（当前编辑器文档优先，否则读文件）。
+///
+/// 与 [`read_document_source`] 的分工：那个只认 `documents.active()`（编辑器里的
+/// 那一份，可能还没存盘）；纯预览页可能正在显示另一个文档（链接进来的），那时
+/// 只能读盘 —— 而「读盘」这件事本身也说明**预览的变更不会回写文档**。
+fn read_preview_source_for(
+    run: &mut WindowRun,
+    path: &std::path::Path,
+) -> Result<String, String> {
+    let is_active = run
+        .documents
+        .active()
+        .is_some_and(|buffer| buffer.path() == path);
+    if is_active {
+        return read_document_source(run);
+    }
+    let bytes = read_pure_target(path)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// **切片 G3**：读一份文档的**前缀**（≤ `max` 字节），用于「锚点在源文件第几行」。
+///
+/// 当前文档走 `Document::read_range`（不额外建映射）；别的文档读盘的前缀。
+fn read_document_prefix(
+    run: &mut WindowRun,
+    path: &std::path::Path,
+    max: u64,
+) -> Option<Vec<u8>> {
+    let is_active = run
+        .documents
+        .active()
+        .is_some_and(|buffer| buffer.path() == path);
+    if is_active {
+        let doc = run.documents.active_mut()?.opened.doc.as_mut()?;
+        let want = doc.len().min(max);
+        return doc
+            .read_range(0, u32::try_from(want).ok()?)
+            .ok();
+    }
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.by_ref().take(max).read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+/// **切片 G3**：一个标题锚点在目标文档里的行号（`markdown_link::anchor_line` 的口径）。
+fn pure_anchor_line(run: &mut WindowRun, path: &std::path::Path, anchor: &str) -> Option<u64> {
+    let bytes = read_document_prefix(run, path, crate::outline::max_bytes() as u64)?;
+    crate::markdown_link::anchor_line(&bytes, anchor)
+}
+
 /// **B02**：侧栏/结果/大纲/预览共用的一屏行数。
 ///
 /// 四处的旧公式都只减状态栏与自己的顶栏，漏了 modern 的 chrome（标题+菜单+
@@ -6770,37 +7023,795 @@ fn preview_link_selection(current: Option<usize>, has_focus: bool, link_count: u
     selected.map(|selected| selected.min(link_count - 1))
 }
 
-fn refresh_preview(run: &mut WindowRun) {
+// ══════════════════════════════════════════════════════════════════════
+// 切片 G：Web 预览（wry / WebView2）的接线
+// ══════════════════════════════════════════════════════════════════════
+
+/// **切片 G**：工作区根列表（`pdc://file/…` 只服务它们之内的文件）。
+fn webview_roots(run: &WindowRun) -> Vec<std::path::PathBuf> {
+    run.workspace
+        .roots()
+        .iter()
+        .map(|root| root.path().to_path_buf())
+        .collect()
+}
+
+/// **切片 G**：当前主题的 CSS 颜色（与正文同一套主题，预览不另立一套）。
+fn webview_palette() -> crate::webpreview::html::Palette {
+    let theme = with_cell(|c| {
+        c.state
+            .as_ref()
+            .map(|s| s.theme_now())
+            .unwrap_or_else(|| crate::theme::ThemeName::DEFAULT.theme())
+    });
+    crate::webpreview::html::palette_from(&theme)
+}
+
+/// **切片 G**：把当前文档整份读成 UTF-8 文本。
+///
+/// # 为什么允许读整份（而自绘预览只读一屏）
+///
+/// WebView 要的是一份完整 HTML，没有「只渲染前 64 KiB」这种选项。所以这条路
+/// **必须**有上界：调用方先按 [`crate::webpreview::policy::max_web_bytes`] 判过
+/// 字节数，这里再夹一次（防御性），超了返回中文原因、由调用方回退。
+fn read_document_source(run: &mut WindowRun) -> Result<String, String> {
+    let Some(doc) = run
+        .documents
+        .active_mut()
+        .and_then(|b| b.opened.doc.as_mut())
+    else {
+        return Err("没有打开的文档".to_string());
+    };
+    let len = doc.len();
+    let max = crate::webpreview::policy::max_web_bytes();
+    if len > max {
+        return Err(format!(
+            "文档 {len} 字节超过 WebView 阈值 {max} 字节（preview.web_max_mb 可调）"
+        ));
+    }
+    let bytes = doc
+        .read_range(0, u32::try_from(len).unwrap_or(u32::MAX))
+        .unwrap_or_default();
+    if bytes.is_empty() && len > 0 {
+        return Err("读取文档失败（预览回退到自绘）".to_string());
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// 一份文本有几行（与 `Document` 的 0 基行号无关：这是**源文件**的行数）。
+fn count_source_lines(text: &str) -> u64 {
+    text.bytes().filter(|byte| *byte == b'\n').count() as u64 + 1
+}
+
+/// **切片 G1**：把一份 Markdown 渲染成可以直接塞进 WebView 的完整 HTML。
+fn render_web_html_for(
+    run: &WindowRun,
+    source: &str,
+    path: &std::path::Path,
+) -> String {
+    let palette = webview_palette();
+    let roots = webview_roots(run);
+    let title = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+    crate::webpreview::html::render_markdown(source, path.parent(), &roots, &palette, &title)
+}
+
+/// **切片 G1/G4**：创建预览 WebView（失败原因直接进状态栏，由调用方回退自绘）。
+fn create_web_preview(
+    run: &mut WindowRun,
+    path: &std::path::Path,
+    kind: crate::webpreview::policy::DocKind,
+    source: &str,
+) -> Result<crate::webview_host::WebPreview, String> {
+    let (layout, _capacity, _cols, _scale) = preview_geometry(run);
+    let rect = layout.content.unwrap_or(crate::preview::Rect {
+        left: 0,
+        top: 0,
+        right: 1,
+        bottom: 1,
+    });
+    let html = match kind {
+        crate::webpreview::policy::DocKind::Markdown => {
+            render_web_html_for(run, source, path).into_bytes()
+        }
+        crate::webpreview::policy::DocKind::Html => source.as_bytes().to_vec(),
+    };
+    let palette = webview_palette();
+    let roots = webview_roots(run);
+    let web = crate::webview_host::WebPreview::create(crate::webview_host::CreateParams {
+        parent: run.hwnd.0 as isize,
+        rect,
+        html,
+        roots,
+        palette,
+    })?;
+    // HTML 文件直接交给 WebView（`pdc://file/…` 由协议处理器加 CSP 头）；
+    // 文件不在工作区根内时退回共享缓冲（相对链接会失效，README 里如实写着）。
+    if kind == crate::webpreview::policy::DocKind::Html {
+        if crate::webpreview::url::is_within_roots(path, &webview_roots(run)) {
+            web.open_local_file(path);
+        }
+    }
+    Ok(web)
+}
+
+/// **切片 G1/G2**：WebView 引擎的「刷新」——**不解析块、不重渲 HTML**。
+///
+/// 它只做四件事：
+///
+/// | 顺序 | 做什么 | 什么时候 |
+/// |---|---|---|
+/// | ① | `set_bounds(content)` | 每帧（几何变了才真的调 `SetWindowPos`） |
+/// | ② | 内容变了才重渲 + `navigate_html` | `Document::revision()` 变了 |
+/// | ③ | 正文 → 预览：`scroll_to_line(视口顶行)` | 跟随时且顶行变了 |
+/// | ④ | 写绘制镜像（面板 + 顶栏，内容区留空） | 每帧 |
+///
+/// **滚动不重渲**是这一层的核心：8 MiB 的 Markdown 重新生成 HTML 要几十毫秒，
+/// 而滚动要 60 FPS。
+fn refresh_webview(
+    run: &mut WindowRun,
+    layout: &crate::preview::Layout,
+    path: &std::path::Path,
+    follow: bool,
+) {
     let Some(state) = run.preview.as_ref() else {
-        // 没有预览：把镜像清掉（**不重绘** —— 调用方负责）。
+        return;
+    };
+    let rendered_revision = state.web_revision;
+    let previous_anchor = state.web_anchor_line;
+    // **切片 G3**：纯预览页的标题来自 `Session`（位置 / 回退原因 / 退出提示），
+    // 而且**不跟正文**滚动、**不**看编辑器 revision（它可能在显示别的文档）。
+    let pure = run.pure.is_some();
+    let title = if let Some(session) = run.pure.as_ref() {
+        session.header()
+    } else {
+        format!(
+            "预览：{}{}",
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string()),
+            "（WebView）"
+        )
+    };
+    let current_revision = run
+        .documents
+        .active()
+        .and_then(|buffer| buffer.doc())
+        .map(|doc| doc.revision());
+    // ① 几何 + 纯预览标志（**每帧同步**：切进 / 切出纯预览页都不会漏掉这一位）。
+    if let Some(content) = layout.content {
+        if let Some(web) = run.webview.as_mut() {
+            web.set_pure(pure);
+            web.set_bounds(content);
+        }
+    } else if let Some(web) = run.webview.as_mut() {
+        web.set_pure(pure);
+    }
+    // ② 内容变了才重渲。纯预览页的页面由 `apply_pure_current` 在导航那一刻渲染，
+    //    这里不再按 revision 重渲（显示的可能是另一个文档）。
+    if !pure && current_revision != rendered_revision {
+        if let Ok(source) = read_document_source(run) {
+            let html = render_web_html_for(run, &source, path);
+            if let Some(web) = run.webview.as_ref() {
+                web.navigate_html(html.into_bytes());
+            }
+        }
+        if let Some(state) = run.preview.as_mut() {
+            state.web_revision = current_revision;
+            state.web_anchor_line = None;
+        }
+    }
+    // ③ 正文 → 预览（纯预览页没有正文在屏幕上）。
+    if follow && !pure {
+        let top = with_cell(|c| {
+            c.state
+                .as_ref()
+                .map(|state| state.viewport.top_line)
+                .unwrap_or(0)
+        });
+        let now = std::time::Instant::now();
+        if run.web_guard.accept_source_scroll(now) && previous_anchor != Some(top) {
+            if let Some(web) = run.webview.as_ref() {
+                web.scroll_to_line(top.saturating_add(1));
+                run.web_guard.note_source_scroll(now);
+            }
+            if let Some(state) = run.preview.as_mut() {
+                state.web_anchor_line = Some(top);
+            }
+        }
+    }
+    // ④ 绘制镜像（内容区由 WebView 的子窗口盖住，原生行留空）。
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.preview = Some(view::PreviewPanel {
+                panel: layout.panel,
+                title: view::to_wide(&title),
+                header_height: layout.header_height,
+                rows: Vec::new(),
+                first_row: 0,
+                scroll: 0,
+                empty_reason: None,
+                total_rows: None,
+                links: Vec::new(),
+                selected_link: None,
+            });
+            s.preview_last_layout = layout.clone();
+        }
+    });
+}
+
+/// **切片 G**：主线程消息间隙里处理页面事件（IPC / 导航 / 下载拦截）。
+///
+/// # 为什么事件不在回调里处理
+///
+/// `wry` 的回调运行在窗口过程期间，手里没有 `&mut WindowRun`（见
+/// `webpreview::events` 的模块文档）。本函数是**唯一**的消费者，`main` 的消息泵
+/// 每轮取一次。
+pub fn poll_webview(hwnd: HWND, run: &mut WindowRun) {
+    use crate::webpreview::events::WebEvent;
+    let events = crate::webpreview::events::take_all();
+    for event in events {
+        match event {
+            WebEvent::Ready => {
+                if let Some(state) = run.preview.as_mut() {
+                    state.web_ready = true;
+                }
+                if preview_debug() {
+                    eprintln!("webpreview: IPC ready");
+                }
+            }
+            // 焦点在 WebView 里时父窗口收不到 `Esc`，由注入脚本转成这条消息。
+            WebEvent::Escape => {
+                if run.pure.is_some() {
+                    exit_pure_preview(hwnd, run);
+                } else {
+                    close_preview(hwnd, run);
+                }
+            }
+            // **切片 G3**：纯预览页里点的本地链接（导航处理器拦下来的那条）。
+            WebEvent::Local(uri) => handle_pure_local_uri(hwnd, run, uri),
+            WebEvent::Back => pure_back(hwnd, run),
+            WebEvent::Forward => pure_forward(hwnd, run),
+            WebEvent::Scroll { line, .. } => webview_to_source(hwnd, run, line),
+            WebEvent::External(url) => confirm_external_link(hwnd, run, url),
+            WebEvent::Blocked(reason) => {
+                preview_notice(hwnd, run, reason.to_string());
+            }
+        }
+    }
+}
+
+/// **切片 G2**：预览滚动 → 源码滚动（可开关，且受 [`SyncGuard`] 的防打架时间窗约束）。
+///
+/// 与自绘预览的 4.4 同步不同，这一侧**不**把 `follow` 关掉：双向同步靠时间窗
+/// 区分「谁发起」，而不是靠一个会永久翻过去的状态。
+fn webview_to_source(hwnd: HWND, run: &mut WindowRun, line: u64) {
+    // **切片 G3**：纯预览页没有正文在屏幕上 —— 预览滚动**不能**悄悄挪动编辑器的
+    // 滚动位置（那会在退出时让用户「回到的不是原来的地方」）。
+    if run.pure.is_some() {
+        return;
+    }
+    if line == 0 || !crate::preview::sync_scroll() {
+        return;
+    }
+    let is_webview = run
+        .preview
+        .as_ref()
+        .is_some_and(|state| state.engine == crate::webpreview::policy::Mode::Webview);
+    if !is_webview {
+        return;
+    }
+    let now = std::time::Instant::now();
+    if !run.web_guard.accept_preview_scroll(now) {
+        return;
+    }
+    run.web_guard.note_preview_applied(now);
+    // `data-source-line` 是 1 基，`ScrollRequest::ToLine` 是 0 基。
+    apply_scroll(
+        hwnd,
+        run,
+        crate::scroll::ScrollRequest::ToLine(line.saturating_sub(1)),
+    );
+}
+
+/// **切片 G5**：外部链接**两次确认**（第一次只提示）。
+///
+/// 与编码转换的「预览 → 确认」同一个形状：第一次点击说明要去哪，第二次才真的
+/// 调用系统浏览器。不用 `MessageBoxW`（那会开第二个消息循环，见 `close.rs`）。
+fn confirm_external_link(hwnd: HWND, run: &mut WindowRun, url: String) {
+    if run.external_pending.as_deref() == Some(url.as_str()) {
+        run.external_pending = None;
+        match open_in_system_browser(&url) {
+            Ok(()) => preview_notice(hwnd, run, format!("已在系统浏览器打开：{url}")),
+            Err(error) => preview_notice(hwnd, run, format!("打开外部链接失败：{error}")),
+        }
+        return;
+    }
+    run.external_pending = Some(url.clone());
+    preview_notice(
+        hwnd,
+        run,
+        format!("外部链接：{url} —— 再点一次才交给系统浏览器（预览页不加载远程内容）"),
+    );
+}
+
+/// **切片 G5**：把 URL 交给系统默认浏览器。
+///
+/// 用 `ShellExecuteW` 而不是 `cmd /c start`：后者会把 `&`、`^`、引号当 shell 语法
+/// 解释（一个恶意链接可以借它执行命令）。`ShellExecuteW` 不做字符串解析。
+fn open_in_system_browser(url: &str) -> Result<(), String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let target: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+    let operation: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: 两个字符串都以 NUL 结尾且活到调用结束；系统只读它们。
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(operation.as_ptr()),
+            PCWSTR(target.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    let code = result.0 as isize;
+    if code > 32 {
+        Ok(())
+    } else {
+        Err(format!("ShellExecuteW 返回 {code}"))
+    }
+}
+
+/// **切片 G3**：纯预览页开着吗 —— `key_ops` / 绘制几何的唯一查询点。
+///
+/// 判据是 `viewmode` 那个镜像（窗口过程与 `paint` 只能看到它）；权威的导航栈在
+/// `WindowRun::pure`。两者只在 [`enter_pure_preview`] / [`exit_pure_preview`] 里
+/// 一起改 —— 与 `focus` / `fullscreen` 同一条纪律。
+fn pure_preview_open() -> bool {
+    crate::viewmode::state().pure
+}
+
+/// **切片 G3**：把进入前的正文视口三个数记下来（退出时核对）。
+fn saved_view_now() -> crate::webpreview::pure::SavedView {
+    with_cell(|c| {
+        c.state
+            .as_ref()
+            .map(|s| crate::webpreview::pure::SavedView {
+                top_line: s.viewport.top_line,
+                top_seg: s.viewport.top_seg,
+                x_offset: s.x_offset,
+            })
+            .unwrap_or_default()
+    })
+}
+
+/// **切片 G3**：退出纯预览页后把正文视口放回进入前的样子。
+///
+/// 只在**真的变了**的时候滚一次（`ToPosition` 会重排一屏）：正常路径上
+/// [`enter_pure_preview`] 刻意不 `refollow`，所以这里通常是一次空操作。
+fn restore_saved_view(
+    hwnd: HWND,
+    run: &mut WindowRun,
+    saved: crate::webpreview::pure::SavedView,
+) {
+    let (top_line, top_seg, x_offset) = with_cell(|c| {
+        c.state
+            .as_ref()
+            .map(|s| (s.viewport.top_line, s.viewport.top_seg, s.x_offset))
+            .unwrap_or_default()
+    });
+    if x_offset != saved.x_offset {
         with_cell(|c| {
             if let Some(s) = c.state.as_mut() {
-                s.preview = None;
-                s.preview_last_layout = crate::preview::Layout::default();
+                s.x_offset = saved.x_offset;
             }
         });
+    }
+    if (top_line, top_seg) != (saved.top_line, saved.top_seg) {
+        apply_scroll(
+            hwnd,
+            run,
+            crate::scroll::ScrollRequest::ToPosition {
+                line: saved.top_line,
+                seg: saved.top_seg,
+            },
+        );
+    }
+}
+
+/// **切片 G3**：一条可见提示 —— 纯预览页写**标题栏**（状态栏按需求隐藏），
+/// 普通预览与普通窗口写状态栏。
+///
+/// 这是纯预览页里唯一能显示「链接被拒 / 外链待确认 / 打不开目标」的地方，
+/// 所以它不能在纯预览页里退化成一次看不见的 `set_save_status`。
+fn preview_notice(hwnd: HWND, run: &mut WindowRun, text: String) {
+    if let Some(session) = run.pure.as_mut() {
+        session.set_notice(text);
+        refresh_preview(run);
+        with_cell(|c| {
+            if let Some(s) = c.state.as_mut() {
+                s.pending = DirtyRegion::body_only();
+            }
+        });
+        invalidate(hwnd, DirtyRegion::body_only());
+        return;
+    }
+    set_save_status(Some(text));
+    update_status_position(hwnd, run);
+    invalidate(hwnd, DirtyRegion::status_only());
+}
+
+/// **切片 G3**：`Ctrl+Shift+Alt+V` / 查看菜单 / 命令面板 —— 进入或退出纯预览页。
+fn toggle_pure_preview(hwnd: HWND, run: &mut WindowRun) {
+    if run.pure.is_some() {
+        exit_pure_preview(hwnd, run);
+    } else {
+        enter_pure_preview(hwnd, run);
+    }
+}
+
+/// **切片 G3**：把当前文档切到**全窗纯预览**。
+///
+/// # 顺序（每一步都有理由）
+///
+/// ```text
+/// ① 拒绝：分屏 / 非 Markdown-HTML —— 原因写状态栏（此时还看得见）
+/// ② 预览没开就先开（走**同一条** open_preview 决策：引擎 / 阈值 / 回退）
+/// ③ 建导航栈（Session）+ 打开 viewmode 的 pure 开关
+/// ④ 按全窗几何渲染一次（apply_pure_current）+ 整窗重绘
+/// ```
+///
+/// **不** `refollow`：正文视口保持进入前的样子（退出时不需要「恢复」什么）。
+/// WebView 引擎会**抢键盘焦点**（页面要能滚），此时 `Esc` / `Alt+←/→` 由注入
+/// 脚本转成 IPC 送回主线程。
+fn enter_pure_preview(hwnd: HWND, run: &mut WindowRun) {
+    if run.pure.is_some() {
+        exit_pure_preview(hwnd, run);
+        return;
+    }
+    if run.split.is_some() {
+        preview_notice(
+            hwnd,
+            run,
+            "纯预览页不与分屏并用：先按 Ctrl+\\ 关掉分屏".to_string(),
+        );
+        return;
+    }
+    // 浮层先关：纯预览页把键盘收成只读模式（见 `key_ops`），留一个看不见的
+    // 输入框在屏幕上只会让人以为按键坏了。
+    let prompt_open = with_cell(|c| {
+        c.state
+            .as_ref()
+            .is_some_and(|s| s.prompt.is_some() || s.quick.is_some())
+    });
+    if prompt_open
+        || settings_open()
+        || palette_open()
+        || search_open()
+        || run.asking_close
+    {
+        preview_notice(
+            hwnd,
+            run,
+            "先关掉当前的输入条 / 快速打开 / 搜索 / 设置页，再进入纯预览页".to_string(),
+        );
+        return;
+    }
+    if !active_is_previewable(run) {
+        preview_notice(
+            hwnd,
+            run,
+            "纯预览页只对 Markdown / HTML 文档可用".to_string(),
+        );
+        return;
+    }
+    // 进入前的正文视口 —— 在 `open_preview` **之前**取（它可能会 refollow）。
+    let saved = saved_view_now();
+    let was_open = run.preview.is_some();
+    if !was_open {
+        // 同一个引擎决策（运行时 / 阈值 / 回退）；失败时 `open_preview` 已经写明原因。
+        // `reflow = false`：编辑器面马上要让位，不必为它重排一屏。
+        open_preview_inner(hwnd, run, false);
+        if run.preview.is_none() {
+            return;
+        }
+    }
+    let Some(state) = run.preview.as_ref() else {
         return;
     };
     let path = state.path.clone();
-    let scroll = state.scroll;
-    let follow = state.follow && crate::preview::sync_scroll();
+    let mode = state.engine;
+    let reason = state.fallback.clone();
+    let kind = crate::webpreview::pure::doc_kind(&path)
+        .unwrap_or(crate::webpreview::policy::DocKind::Markdown);
+    let entry = crate::webpreview::pure::Entry::new(path, kind, None);
+    run.pure = Some(crate::webpreview::pure::Session::new(
+        entry,
+        mode,
+        reason,
+        was_open,
+        saved,
+    ));
+    crate::viewmode::set_pure(true);
+    if let Some(state) = run.preview.as_mut() {
+        // 纯预览页**不**跟正文；滚动位置从页顶开始（导航栈的第 1 页）。
+        state.follow = false;
+        state.scroll = 0;
+        state.flow = crate::preview::Flow::empty();
+        state.anchor_line = None;
+        state.selected_link = None;
+        state.web_revision = None;
+        state.pure_jump = None;
+    }
+    set_navigation_focus(run, NavigationFocus::Preview);
+    if let Some(web) = run.webview.as_ref() {
+        web.set_pure(true);
+        // 页面拿键盘：方向键 / PageDown 滚页面；`Esc` / `Alt+←/→` 走注入脚本。
+        web.focus();
+    }
+    apply_pure_current(hwnd, run);
+}
+
+/// **切片 G3**：退出纯预览页，回到进入前的样子。
+///
+/// | 进入前 | 退出后 |
+/// |---|---|
+/// | 侧预览开着（分栏阅读） | 恢复分栏预览（`restore_preview`） |
+/// | 侧预览关着 | 关掉预览，正文占满 |
+///
+/// 两条路都会把正文视口还原到 [`saved_view_now`] 记下的三个数（正常路径上是空操作）。
+fn exit_pure_preview(hwnd: HWND, run: &mut WindowRun) {
+    let Some(session) = run.pure.take() else {
+        return;
+    };
+    crate::viewmode::set_pure(false);
+    if let Some(web) = run.webview.as_ref() {
+        web.set_pure(false);
+        web.focus_parent();
+    }
+    let saved = session.saved();
+    if session.restore_preview() {
+        // 分栏预览还在：恢复跟随 + 强制下一帧按当前文档重渲（刚才可能显示的是别的页）。
+        if let Some(state) = run.preview.as_mut() {
+            state.follow = true;
+            state.web_revision = None;
+            state.pure_jump = None;
+            state.selected_link = None;
+        }
+        set_navigation_focus(run, NavigationFocus::Preview);
+        refresh_preview(run);
+        restore_saved_view(hwnd, run, saved);
+        with_cell(|c| {
+            if let Some(s) = c.state.as_mut() {
+                s.pending = DirtyRegion::whole();
+            }
+        });
+        invalidate(hwnd, DirtyRegion::whole());
+        set_save_status(Some("已退出纯预览页（侧预览仍在）".to_string()));
+        update_status_position(hwnd, run);
+        repaint_status_bar(hwnd);
+        return;
+    }
+    // 进入前没有预览：关掉它（`close_preview` 会 refollow，恢复正文宽度）。
+    close_preview(hwnd, run);
+    restore_saved_view(hwnd, run, saved);
+    set_save_status(Some("已退出纯预览页".to_string()));
+    update_status_position(hwnd, run);
+    repaint_status_bar(hwnd);
+}
+
+/// **切片 G3**：按导航栈的当前页重设预览状态并渲染一次。
+///
+/// 两条引擎的路：
+///
+/// | 引擎 | 做什么 |
+/// |---|---|
+/// | WebView | Markdown → `navigate_html_at(锚点)`；HTML → `open_local_file_at(锚点)` |
+/// | 自绘 | 记 `pure_jump`（锚点行号）→ `refresh_preview` 用 `sync_target` 换算成折行行号 |
+fn apply_pure_current(hwnd: HWND, run: &mut WindowRun) {
+    let Some(entry) = run.pure.as_ref().map(|session| session.current().clone()) else {
+        return;
+    };
+    let jump = entry
+        .anchor
+        .as_deref()
+        .and_then(|anchor| pure_anchor_line(run, &entry.path, anchor));
+    if let Some(state) = run.preview.as_mut() {
+        state.path = entry.path.clone();
+        state.scroll = 0;
+        state.flow = crate::preview::Flow::empty();
+        state.anchor_line = None;
+        state.selected_link = None;
+        state.web_revision = None;
+        state.pure_jump = jump;
+    }
+    let native_html = entry.kind == crate::webpreview::policy::DocKind::Html
+        && run
+            .preview
+            .as_ref()
+            .is_some_and(|state| state.engine == crate::webpreview::policy::Mode::Native);
+    if native_html {
+        // 自绘预览没有 HTML 渲染器：不可达（`pure_activate` 会先拒绝 HTML）。
+        // 留一条可见原因，而不是让一页空白出现。
+        if let Some(session) = run.pure.as_mut() {
+            session.set_notice("自绘回退不能渲染 HTML：这个目标需要 WebView2".to_string());
+        }
+    } else if run.webview.is_some() {
+        if let Err(message) = render_pure_web(run, &entry) {
+            if let Some(session) = run.pure.as_mut() {
+                session.set_notice(message);
+            }
+        }
+    }
+    refresh_preview(run);
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.pending = DirtyRegion::whole();
+        }
+    });
+    invalidate(hwnd, DirtyRegion::whole());
+}
+
+/// **切片 G3**：把「当前页」塞进 WebView（Markdown 走 HTML 生成，HTML 直接加载）。
+fn render_pure_web(
+    run: &mut WindowRun,
+    entry: &crate::webpreview::pure::Entry,
+) -> Result<(), String> {
+    match entry.kind {
+        crate::webpreview::policy::DocKind::Markdown => {
+            let source = read_preview_source_for(run, &entry.path)?;
+            let html = render_web_html_for(run, &source, &entry.path);
+            if let Some(web) = run.webview.as_ref() {
+                web.navigate_html_at(html.into_bytes(), entry.anchor.as_deref());
+            }
+        }
+        crate::webpreview::policy::DocKind::Html => {
+            if let Some(web) = run.webview.as_ref() {
+                web.open_local_file_at(&entry.path, entry.anchor.as_deref());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// **切片 G3**：一个链接在纯预览页里的**唯一**落点（WebView 点击 / 自绘点击 /
+/// 键盘激活三条路都走它）。
+fn pure_activate(
+    hwnd: HWND,
+    run: &mut WindowRun,
+    action: crate::webpreview::pure::LinkAction,
+) {
+    use crate::webpreview::pure::{LinkAction, NavOutcome};
+    if run.pure.is_none() {
+        return;
+    }
+    // 自绘降级没有 HTML 渲染器 —— 在压栈之前拒绝，别让用户退到一个空白页。
+    if let LinkAction::Document {
+        kind: crate::webpreview::policy::DocKind::Html,
+        ..
+    } = &action
+    {
+        let native = run
+            .pure
+            .as_ref()
+            .is_some_and(|session| session.mode() == crate::webpreview::policy::Mode::Native);
+        if native {
+            preview_notice(
+                hwnd,
+                run,
+                "纯预览页：这个链接目标是 HTML，需要 WebView2 运行时".to_string(),
+            );
+            return;
+        }
+    }
+    let outcome = run
+        .pure
+        .as_mut()
+        .map(|session| session.navigate(action))
+        .unwrap_or(NavOutcome::Refused(String::new()));
+    match outcome {
+        NavOutcome::Pushed | NavOutcome::Jump => {
+            run.external_pending = None;
+            apply_pure_current(hwnd, run);
+        }
+        NavOutcome::External(url) => confirm_external_link(hwnd, run, url),
+        NavOutcome::Refused(_) => {
+            // `Session` 已经把理由写进 notice；这里只重画标题栏那一行。
+            refresh_preview(run);
+            with_cell(|c| {
+                if let Some(s) = c.state.as_mut() {
+                    s.pending = DirtyRegion::body_only();
+                }
+            });
+            invalidate(hwnd, DirtyRegion::body_only());
+        }
+    }
+}
+
+/// **切片 G3**：WebView 导航处理器拦下的本地链接（`pdc://file/…`）。
+fn handle_pure_local_uri(hwnd: HWND, run: &mut WindowRun, uri: String) {
+    if run.pure.is_none() {
+        return;
+    }
+    let roots = webview_roots(run);
+    let action = crate::webpreview::pure::action_from_uri(&uri, &roots);
+    pure_activate(hwnd, run, action);
+}
+
+/// **切片 G3**：后退一页（`Alt+←` / 页面注入脚本 / 命令都走它）。
+fn pure_back(hwnd: HWND, run: &mut WindowRun) {
+    let moved = run.pure.as_mut().is_some_and(|session| session.back().is_some());
+    if !moved {
+        if run.pure.is_some() {
+            preview_notice(hwnd, run, "纯预览页：已经在第一页".to_string());
+        }
+        return;
+    }
+    apply_pure_current(hwnd, run);
+}
+
+/// **切片 G3**：前进一页（`Alt+→` / 页面注入脚本）。
+fn pure_forward(hwnd: HWND, run: &mut WindowRun) {
+    let moved = run
+        .pure
+        .as_mut()
+        .is_some_and(|session| session.forward().is_some());
+    if !moved {
+        if run.pure.is_some() {
+            preview_notice(hwnd, run, "纯预览页：已经是最后一页".to_string());
+        }
+        return;
+    }
+    apply_pure_current(hwnd, run);
+}
+
+/// **切片 G**：预览面板这一帧的几何、一屏行数、折行列数与 DPI 缩放。
+///
+/// 自绘预览（`refresh_preview` 的 ③ 段）与 WebView（`set_bounds`）**共用**这一份 ——
+/// 否则「WebView 盖住哪块像素」与「GDI 以为预览在哪」会各算一次，迟早分叉。
+fn preview_geometry(run: &WindowRun) -> (crate::preview::Layout, usize, u32, f32) {
     let (w, h) = client_size(run.hwnd);
     let scale = projectdocs_platform::dpi_scale(run.hwnd);
-    let status_h = view::scaled_status_bar_height(scale);
+    let pure = run.pure.is_some();
+    // **切片 G3**：纯预览页没有状态栏，也不给侧栏留位置（与 `preview_panel_left`
+    // 同一组数）；普通预览保持原样。
+    let status_h = if pure {
+        0
+    } else {
+        view::scaled_status_bar_height(scale)
+    };
     let header_h = view::scaled_line_height(scale);
     let row_h = view::scaled_line_height(scale).max(1);
     // 正文区左缘：左边那条垂直通道被侧栏占着时的宽度。预览的几何以它为下限 ——
     // 否则「整窗模式」（窄窗口）会把面板铺到侧栏底下。
-    let left_edge = left_edge_from_mirror();
-    let layout = crate::preview::layout_in(
-        w,
-        h,
-        status_h,
-        left_edge,
-        header_h,
-        scale,
-        chrome_body_top(run.hwnd),
-    );
+    let left_edge = if pure { 0 } else { left_edge_from_mirror() };
+    // **切片 G3**：纯预览页用同一个内核的「强制整窗」分支（`preview::layout_full`），
+    // 不另算一份矩形 —— E3 双视图 / 预览面板的几何仍然只有一个来源。
+    let layout = if pure {
+        crate::preview::layout_full(
+            w,
+            h,
+            status_h,
+            left_edge,
+            header_h,
+            scale,
+            chrome_body_top(run.hwnd),
+        )
+    } else {
+        crate::preview::layout_in(
+            w,
+            h,
+            status_h,
+            left_edge,
+            header_h,
+            scale,
+            chrome_body_top(run.hwnd),
+        )
+    };
     let capacity = (layout
         .content
         .map(|c| c.height())
@@ -6817,6 +7828,34 @@ fn refresh_preview(run: &mut WindowRun) {
             .saturating_sub(2 * view::scaled_preview_text_pad(scale));
         (avail / char_w).max(8) as u32
     };
+    (layout, capacity, cols, scale)
+}
+
+fn refresh_preview(run: &mut WindowRun) {
+    let Some(state) = run.preview.as_ref() else {
+        // 没有预览：把镜像清掉（**不重绘** —— 调用方负责）。
+        with_cell(|c| {
+            if let Some(s) = c.state.as_mut() {
+                s.preview = None;
+                s.preview_last_layout = crate::preview::Layout::default();
+            }
+        });
+        return;
+    };
+    let path = state.path.clone();
+    let scroll = state.scroll;
+    // **切片 G3**：纯预览页不跟正文（正文不在屏幕上，跟随没有任何意义）。
+    let pure = run.pure.is_some();
+    let follow = state.follow && crate::preview::sync_scroll() && !pure;
+    let web = state.engine == crate::webpreview::policy::Mode::Webview;
+    // 锚点跳转是**一次性的**：这一帧取走，下一帧不再重复。
+    let pure_jump = run.preview.as_mut().and_then(|state| state.pure_jump.take());
+    let (layout, capacity, cols, scale) = preview_geometry(run);
+    if web {
+        // **切片 G1/G2**：WebView 引擎的刷新（不解析块、只同步与套几何）。
+        refresh_webview(run, &layout, &path, follow);
+        return;
+    }
     // ── ① / ② / ③：读一小段 → 切块 → 摊一屏 ──────────────────────────────
     //
     // # 「从哪个缓冲行开始读」
@@ -6840,34 +7879,54 @@ fn refresh_preview(run: &mut WindowRun) {
     } else {
         None
     };
-    let anchor_line = follow_anchor.unwrap_or_else(|| {
-        run.preview
-            .as_ref()
-            .map(|s| {
-                s.flow
-                    .rows
-                    .first()
-                    .and_then(|r| s.flow.blocks.get(r.block))
-                    .map(|b| b.first_line)
-                    .unwrap_or(0)
-            })
-            .unwrap_or(0)
+    let anchor_line = pure_jump.unwrap_or_else(|| {
+        follow_anchor.unwrap_or_else(|| {
+            run.preview
+                .as_ref()
+                .map(|s| {
+                    s.flow
+                        .rows
+                        .first()
+                        .and_then(|r| s.flow.blocks.get(r.block))
+                        .map(|b| b.first_line)
+                        .unwrap_or(0)
+                })
+                .unwrap_or(0)
+        })
     });
-    let Some(doc) = run
-        .documents
-        .active_mut()
-        .and_then(|b| b.opened.doc.as_mut())
-    else {
+    // ── **切片 G3**：纯预览页的两条读路径 ────────────────────────────────
+    //
+    // | 纯预览页显示的是 | 来源 | 为什么 |
+    // |---|---|---|
+    // | 当前编辑器文档 | `DocSource`（窗口读） | 与普通预览同一份内容 / 同一套读量 |
+    // | 链接进来的别的文档 | [`PureMemSource`]（整份，≤ 阈值） | 编辑器里的 `active` 不是它 |
+    //
+    // 自绘引擎的 HTML 页没有渲染器：给一条可见原因（标题栏）而不是空白。
+    let pure_entry = run.pure.as_ref().map(|session| session.current().clone());
+    if pure_entry
+        .as_ref()
+        .is_some_and(|entry| entry.kind == crate::webpreview::policy::DocKind::Html)
+    {
+        let title = run
+            .pure
+            .as_ref()
+            .map(|session| session.header())
+            .unwrap_or_else(|| "纯预览".to_string());
+        if let Some(state) = run.preview.as_mut() {
+            state.flow = crate::preview::Flow::empty();
+            state.last_read_bytes = 0;
+            state.last_blocks = 0;
+        }
         with_cell(|c| {
             if let Some(s) = c.state.as_mut() {
                 s.preview = Some(view::PreviewPanel {
                     panel: layout.panel,
-                    title: view::to_wide("预览"),
+                    title: view::to_wide(&title),
                     header_height: layout.header_height,
                     rows: Vec::new(),
-                    first_row: scroll,
-                    scroll,
-                    empty_reason: Some("（没有打开的文档）"),
+                    first_row: 0,
+                    scroll: 0,
+                    empty_reason: Some("（HTML 需要 WebView2 运行时；自绘预览不能渲染 HTML）"),
                     total_rows: None,
                     links: Vec::new(),
                     selected_link: None,
@@ -6876,10 +7935,87 @@ fn refresh_preview(run: &mut WindowRun) {
             }
         });
         return;
+    }
+    let use_editor_doc = pure_entry
+        .as_ref()
+        .is_none_or(|entry| {
+            run.documents
+                .active()
+                .is_some_and(|buffer| buffer.path() == entry.path)
+        });
+    let read = if use_editor_doc {
+        let Some(doc) = run
+            .documents
+            .active_mut()
+            .and_then(|b| b.opened.doc.as_mut())
+        else {
+            with_cell(|c| {
+                if let Some(s) = c.state.as_mut() {
+                    s.preview = Some(view::PreviewPanel {
+                        panel: layout.panel,
+                        title: view::to_wide("预览"),
+                        header_height: layout.header_height,
+                        rows: Vec::new(),
+                        first_row: scroll,
+                        scroll,
+                        empty_reason: Some("（没有打开的文档）"),
+                        total_rows: None,
+                        links: Vec::new(),
+                        selected_link: None,
+                    });
+                    s.preview_last_layout = layout;
+                }
+            });
+            return;
+        };
+        let mut source = DocSource::new(doc);
+        let win = crate::preview::window_from(&mut source, anchor_line, capacity);
+        let (blocks, truncated) = crate::preview::blocks(&win.bytes, win.first_line);
+        (win, blocks, truncated)
+    } else {
+        let entry = pure_entry.clone().expect("非活跃的纯预览页一定有目标");
+        let bytes = match read_pure_target(&entry.path) {
+            Ok(bytes) => bytes,
+            Err(message) => {
+                if let Some(session) = run.pure.as_mut() {
+                    session.set_notice(message);
+                }
+                let title = run
+                    .pure
+                    .as_ref()
+                    .map(|session| session.header())
+                    .unwrap_or_else(|| "纯预览".to_string());
+                if let Some(state) = run.preview.as_mut() {
+                    state.flow = crate::preview::Flow::empty();
+                    state.last_read_bytes = 0;
+                    state.last_blocks = 0;
+                }
+                with_cell(|c| {
+                    if let Some(s) = c.state.as_mut() {
+                        s.preview = Some(view::PreviewPanel {
+                            panel: layout.panel,
+                            title: view::to_wide(&title),
+                            header_height: layout.header_height,
+                            rows: Vec::new(),
+                            first_row: 0,
+                            scroll: 0,
+                            empty_reason: Some("（这个链接目标打不开）"),
+                            total_rows: None,
+                            links: Vec::new(),
+                            selected_link: None,
+                        });
+                        s.preview_last_layout = layout;
+                    }
+                });
+                return;
+            }
+        };
+        let mut source = PureMemSource::new(bytes);
+        let win = crate::preview::window_from(&mut source, anchor_line, capacity);
+        let (blocks, truncated) = crate::preview::blocks(&win.bytes, win.first_line);
+        (win, blocks, truncated)
     };
-    let mut source = DocSource::new(doc);
-    let win = crate::preview::window_from(&mut source, anchor_line, capacity);
-    let (blocks, truncated) = crate::preview::blocks(&win.bytes, win.first_line);
+    let (win, blocks, truncated) = read;
     // ── **批次 4.4**：把「预览该滚到哪」算出来 ────────────────────────────
     //
     // # 为什么是**相对位移**，而不是「正文第 N 行 → 预览第 M 行」
@@ -6935,10 +8071,14 @@ fn refresh_preview(run: &mut WindowRun) {
         }
         None => None,
     };
-    let scroll = follow_target.unwrap_or(scroll);
+    // **切片 G3**：锚点跳转优先于「跟随」—— 它是一次显式请求（点链接 / 后退到带
+    // 锚点的一页），而跟随只在普通预览里有意义（这里 `follow` 恒为 false）。
+    let scroll = match pure_jump {
+        Some(jump) => crate::preview::sync_target(&blocks, cols, win.rows_before_window, jump),
+        None => follow_target.unwrap_or(scroll),
+    };
     // 总行数：`total_rows` 要走完全部块 —— 本批次**不算它**（预览不画滚动条）。
     let flow = crate::preview::flow(&blocks, cols, scroll, capacity, None);
-    drop(source);
     let block_count = blocks.len();
     if let Some(state) = run.preview.as_mut() {
         state.flow = flow.clone();
@@ -6947,8 +8087,10 @@ fn refresh_preview(run: &mut WindowRun) {
         state.anchor_exact = win.anchor_exact;
         // 同步会改变位置 —— 写回去，下一帧的「上一帧位置」才是真的。
         state.scroll = scroll;
-        // 这一帧的正文锚点留给下一帧算位移。
-        state.anchor_line = follow_anchor;
+        // 这一帧的正文锚点留给下一帧算位移。纯预览页没有「正文锚点」这回事
+        // （正文不在屏幕上），所以这里恒清空 —— 退出纯预览页之后的第一帧会
+        // 走 `sync_target` 的绝对下界那一档，而不是拿一个陈旧的行号去算位移。
+        state.anchor_line = if pure { None } else { follow_anchor };
     }
     if preview_debug() {
         eprintln!(
@@ -6980,20 +8122,31 @@ fn refresh_preview(run: &mut WindowRun) {
     let mut rows = view::build_preview_rows(&flow, &theme, scale, cols as usize);
     prepare_image_rows(run, &mut rows, &layout, scale);
     let links = view::preview_links(&rows, &layout, scale);
-    let title = format!(
-        "预览：{}{}",
-        path.file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| path.display().to_string()),
-        // 「只看可见部分」是**如实**的：预览不解析全文（那正是验收第二条），
-        // 于是「有没有更多内容」只能由 `truncated` / 回看是否用满来判。
-        // 与 2.3 的「读满标截断」同一条纪律 —— 不假装自己看完了。
-        if truncated || win.lookback_full {
+    let title = if let Some(session) = run.pure.as_ref() {
+        // **切片 G3**：纯预览页的标题栏同时是**退出提示 / 位置 / 回退原因**的唯一
+        // 可见位置（状态栏按需求隐藏）—— 内容由 `webpreview::pure::Session` 给。
+        let suffix = if truncated || win.lookback_full {
             "（只看可见部分）"
         } else {
             ""
-        },
-    );
+        };
+        format!("{}{suffix}", session.header())
+    } else {
+        format!(
+            "预览：{}{}",
+            path.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string()),
+            // 「只看可见部分」是**如实**的：预览不解析全文（那正是验收第二条），
+            // 于是「有没有更多内容」只能由 `truncated` / 回看是否用满来判。
+            // 与 2.3 的「读满标截断」同一条纪律 —— 不假装自己看完了。
+            if truncated || win.lookback_full {
+                "（只看可见部分）"
+            } else {
+                ""
+            },
+        )
+    };
     let empty_reason = if rows.is_empty() {
         Some("（这个文件里没有可预览的内容）")
     } else {
@@ -7515,39 +8668,149 @@ fn sync_outline(hwnd: HWND, run: &mut WindowRun) {
 ///   一个拒绝打开预览的键会让用户以为功能坏了。
 /// - **会话恢复**：C17 起退出时按工作区保存预览开关，下次恢复阅读布局。
 fn open_preview(hwnd: HWND, run: &mut WindowRun) {
+    open_preview_inner(hwnd, run, true);
+}
+
+/// **切片 G3**：`open_preview` 的完整版；`reflow == false` 时**不**重排正文。
+///
+/// 纯预览页进入时用 `false`：编辑器面马上要让位给渲染结果，为它重排一屏既浪费
+/// 一次读，也会把「进入前的正文视口」改掉（退出时要逐项回去）。
+fn open_preview_inner(hwnd: HWND, run: &mut WindowRun, reflow: bool) {
     set_navigation_focus(run, NavigationFocus::Document);
-    // **E19**：非 Markdown 与菜单禁用态一致。
-    if !active_is_markdown(run) {
-        set_save_status(Some("预览只对 Markdown 文档可用".into()));
+    // **E19 / 切片 G1**：Markdown 与 HTML 都能预览（HTML 需要 WebView2 运行时）。
+    if !active_is_previewable(run) {
+        set_save_status(Some("预览只对 Markdown / HTML 文档可用".into()));
         update_status_position(hwnd, run);
         invalidate(hwnd, DirtyRegion::status_only());
         return;
     }
     // 已经开着：关掉（零 IO）。
     if run.preview.is_some() {
-        run.preview = None;
-        refresh_preview(run);
-        // **切片 H1**：正文区右缘回到客户区右缘 → 列数要跟着变。
-        refollow(hwnd, run, 0);
-        with_cell(|c| {
-            if let Some(s) = c.state.as_mut() {
-                s.pending = DirtyRegion::whole();
-            }
-        });
-        invalidate(hwnd, DirtyRegion::whole());
+        close_preview(hwnd, run);
         return;
     }
     let Some(path) = run.documents.active().map(|b| b.path().to_path_buf()) else {
         return;
     };
-    // **零 IO**：只建一个会话（读发生在 `refresh_preview`，而它只读一小段）。
-    run.preview = Some(PreviewState::new(path));
+    // ── ① 引擎决策：**唯一**的入口是 `webpreview::policy::decide` ──────────
+    let kind = if active_is_markdown(run) {
+        crate::webpreview::policy::DocKind::Markdown
+    } else {
+        crate::webpreview::policy::DocKind::Html
+    };
+    let engine = crate::webpreview::policy::engine();
+    let bytes = run
+        .documents
+        .active()
+        .and_then(|b| b.doc())
+        .map(|d| d.len())
+        .unwrap_or(0);
+    let stats = crate::webpreview::policy::DocStats {
+        bytes,
+        lines: None,
+        kind,
+    };
+    // **G4**：运行时探测只在**这一次**（不在启动路径、不在首帧）。
+    let runtime = if engine == crate::webpreview::policy::Engine::Native {
+        crate::webpreview::runtime::Availability::Missing
+    } else {
+        crate::webview_host::probe_runtime()
+    };
+    let available = runtime.is_available();
+    let mut decision = crate::webpreview::policy::decide(engine, available, &stats);
+    // ── ② 行数阈值：要读一份全文才能数（字节阈值已经在 decide 里判过）──────
+    let mut source: Option<String> = None;
+    if decision.is_webview() {
+        match read_document_source(run) {
+            Ok(text) => {
+                let lines = count_source_lines(&text);
+                if lines > crate::webpreview::policy::max_web_lines() {
+                    decision = crate::webpreview::policy::decide(
+                        engine,
+                        true,
+                        &crate::webpreview::policy::DocStats {
+                            bytes,
+                            lines: Some(lines),
+                            kind,
+                        },
+                    );
+                } else {
+                    source = Some(text);
+                }
+            }
+            Err(error) => {
+                decision = crate::webpreview::policy::Decision {
+                    mode: crate::webpreview::policy::Mode::Native,
+                    reason: Some(crate::webpreview::policy::Reason::InitFailed(error)),
+                };
+            }
+        }
+    }
+    // HTML 没有自绘渲染器：回退等于「打不开」，原因必须写清楚（G4：不留空白面板）。
+    if kind == crate::webpreview::policy::DocKind::Html && !decision.is_webview() {
+        let reason = decision
+            .reason
+            .as_ref()
+            .map(|reason| reason.status())
+            .unwrap_or_else(|| "WebView2 不可用".to_string());
+        set_save_status(Some(format!("HTML 预览需要 WebView2 运行时；{reason}")));
+        update_status_position(hwnd, run);
+        invalidate(hwnd, DirtyRegion::status_only());
+        return;
+    }
+    let revision = run
+        .documents
+        .active()
+        .and_then(|b| b.doc())
+        .map(|d| d.revision());
+    let mut state = PreviewState::new(path.clone());
+    state.engine = decision.mode;
+    state.fallback = decision.reason.clone();
+    state.web_revision = decision.is_webview().then_some(revision).flatten();
+    run.preview = Some(state);
+    // ── ③ 建 WebView（失败 → 回退自绘，状态栏给原因）──────────────────────
+    if decision.is_webview() {
+        if let Some(text) = source.as_deref() {
+            match create_web_preview(run, &path, kind, text) {
+                Ok(web) => {
+                    // **不抢键盘焦点**：焦点留在父窗口，`Ctrl+Shift+V` / `Esc` / `F6`
+                    // 这些全局键仍然走既有路径；用户点进页面之后焦点才交给 WebView
+                    // （那时 `Esc` 由注入脚本转成 IPC，见 `ipc::INIT_SCRIPT`）。
+                    run.webview = Some(web);
+                }
+                Err(error) => {
+                    if let Some(state) = run.preview.as_mut() {
+                        state.engine = crate::webpreview::policy::Mode::Native;
+                        state.fallback = Some(crate::webpreview::policy::Reason::InitFailed(error));
+                        state.web_revision = None;
+                    }
+                }
+            }
+        }
+    }
+    if preview_debug() {
+        if let Some(state) = run.preview.as_ref() {
+            eprintln!(
+                "webpreview: engine={:?} fallback={:?} bytes={} kind={:?} live={} creates={}",
+                state.engine,
+                state.fallback,
+                bytes,
+                kind,
+                crate::webpreview::events::live(),
+                crate::webpreview::events::creates()
+            );
+        }
+    }
     set_navigation_focus(run, NavigationFocus::Preview);
     refresh_preview(run);
     // **切片 H1**：预览占掉右边一列 → 正文区右缘 = 预览左缘，列数变少。
     // 走 `refollow`（重排一屏）而不是只重画：否则 `visible_columns` 还按整窗算，
     // 水平条与「能滚到哪」会与画出来的列数分叉。
-    refollow(hwnd, run, 0);
+    //
+    // **切片 G3**：纯预览页进入时跳过它（编辑器不显示，且要保住进入前的视口）。
+    if reflow {
+        refollow(hwnd, run, 0);
+    }
     // 预览宽度从 0 变成几百像素 ⇒ 整窗脏（与 `open_outline` 同一条理由：正文区
     // 变窄之后，旧内容的每一处都可能已经错位）。
     with_cell(|c| {
@@ -7556,6 +8819,17 @@ fn open_preview(hwnd: HWND, run: &mut WindowRun) {
         }
     });
     invalidate(hwnd, DirtyRegion::whole());
+    // **G4**：降级原因写在状态栏（打开预览的这一帧之后，用户第一眼就能看到）。
+    if let Some(reason) = run.preview.as_ref().and_then(|s| s.fallback.clone()) {
+        set_save_status(Some(reason.status()));
+        repaint_status_bar(hwnd);
+    } else {
+        let version = runtime.version().unwrap_or("未知版本");
+        set_save_status(Some(format!(
+            "预览：WebView2 {version}（本地、无网络、禁脚本）"
+        )));
+        repaint_status_bar(hwnd);
+    }
 }
 
 /// **批次 4.3**：关掉预览（`Esc`）。
@@ -7563,11 +8837,21 @@ fn open_preview(hwnd: HWND, run: &mut WindowRun) {
 /// 与 `close_outline` 逐字同一条形状：没有后台任务、没有要取消的线程，所以「关掉」
 /// 就是一次赋值 + 一次整窗重绘（正文区变宽，旧内容可能错位）。
 fn close_preview(hwnd: HWND, run: &mut WindowRun) {
+    // **切片 G3**：纯预览页开着时，`Esc` / `Ctrl+Shift+V` 的「关预览」先退出
+    // 纯预览页 —— 否则会出现「模式还开着、预览面板已经没了」的半截状态。
+    if run.pure.is_some() {
+        exit_pure_preview(hwnd, run);
+        return;
+    }
     set_navigation_focus(run, NavigationFocus::Document);
     if run.preview.is_none() {
         // 没开：什么都不做（**不**重绘 —— 一个空动作不该产生一帧）。
         return;
     }
+    // **切片 G4**：销毁页面、断开文档引用（`Drop` 里清共享 HTML 并计数）。
+    // 非 WebView 预览时它本来就是 `None`，这一行是空操作。
+    run.webview = None;
+    run.external_pending = None;
     run.preview = None;
     refresh_preview(run);
     // **切片 H1**：预览左缘消失 → `editor_right` 回到客户区右缘，重排列数。
@@ -7578,6 +8862,18 @@ fn close_preview(hwnd: HWND, run: &mut WindowRun) {
         }
     });
     invalidate(hwnd, DirtyRegion::whole());
+}
+
+/// **切片 G**：引擎 / 阈值改了 —— 预览开着就按新设置**重建一次**。
+///
+/// 关掉再开走的是同一条路径（`close_preview` + `open_preview`），所以「立即生效」
+/// 不需要第二套重建逻辑，也不会出现「设置页说换了引擎、屏幕上还是旧的」。
+fn reopen_preview_if_open(hwnd: HWND, run: &mut WindowRun) {
+    if run.preview.is_none() {
+        return;
+    }
+    close_preview(hwnd, run);
+    open_preview(hwnd, run);
 }
 
 /// **切片 H3**：开/关 minimap —— 菜单栏「查看」、命令面板、`Ctrl+Alt+M` 的同一个落点。
@@ -8348,8 +9644,25 @@ fn preview_selected_target(run: &WindowRun) -> Option<String> {
 
 fn preview_activate_link(hwnd: HWND, run: &mut WindowRun) {
     if let Some(target) = preview_selected_target(run) {
-        open_markdown_target(hwnd, run, &target);
+        activate_preview_target(hwnd, run, &target);
     }
+}
+
+/// **切片 G3**：预览里的一个链接目标走哪条路 —— 纯预览页压栈，普通预览开进编辑器。
+fn activate_preview_target(hwnd: HWND, run: &mut WindowRun, target: &str) {
+    if run.pure.is_some() {
+        let doc_dir = run
+            .preview
+            .as_ref()
+            .map(|state| state.path.clone())
+            .and_then(|path| path.parent().map(|parent| parent.to_path_buf()));
+        let roots = webview_roots(run);
+        let action =
+            crate::webpreview::pure::link_action(doc_dir.as_deref(), target, &roots);
+        pure_activate(hwnd, run, action);
+        return;
+    }
+    open_markdown_target(hwnd, run, target);
 }
 
 fn preview_select_link(hwnd: HWND, run: &mut WindowRun, delta: i32) {
@@ -8392,7 +9705,7 @@ fn preview_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32) {
         if let Some(state) = run.preview.as_mut() {
             state.selected_link = Some(index);
         }
-        open_markdown_target(hwnd, run, &target);
+        activate_preview_target(hwnd, run, &target);
     } else {
         invalidate(hwnd, DirtyRegion::body_only());
     }
@@ -9151,6 +10464,14 @@ fn quick_action(hwnd: HWND, run: &mut WindowRun, action: crate::quickopen::Actio
             open_selected_quick_file(hwnd, run);
             return;
         }
+        // **切片 G3**：`Alt+Enter` —— 打开并进入纯预览页（编辑器面让位给渲染结果）。
+        Action::ConfirmPure => {
+            open_selected_quick_file(hwnd, run);
+            if active_is_previewable(run) {
+                enter_pure_preview(hwnd, run);
+            }
+            return;
+        }
         Action::Up => {
             if let Some(q) = run.quick.as_mut() {
                 q.overlay.select_up();
@@ -9395,6 +10716,9 @@ pub fn note_quick_ready(hwnd: HWND, run: &mut WindowRun) {
 pub const WM_PDC_QUICK_READY: u32 = 0x8000 + 1;
 pub const WM_PDC_IMAGE_READY: u32 = 0x8000 + 2;
 pub const WM_PDC_TREE_READY: u32 = 0x8000 + 3;
+// **切片 G**：页面事件（`WM_PDC_WEB_READY`）的常量与队列住在
+// `webpreview::events` —— 那边的监听方（`wry` 回调）不该依赖 `app`。
+pub use crate::webpreview::events::WM_PDC_WEB_READY;
 
 /// 窗口过程置、主线程取：「清单建好了」这件事发生了。
 ///
@@ -9406,6 +10730,8 @@ pub const WM_PDC_TREE_READY: u32 = 0x8000 + 3;
 static QUICK_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static IMAGE_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static TREE_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// **切片 G**：WebView 页面投过事件（由 `WM_PDC_WEB_READY` 置位）。
+static WEB_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// 取走「清单建好了」这个事件（`true` 表示发生过，且已被清掉）。
 ///
@@ -9422,6 +10748,11 @@ pub fn take_image_ready() -> bool {
 
 pub fn take_tree_ready() -> bool {
     TREE_READY.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// **切片 G**：取走「页面投过事件」这个标志（主线程在消息间隙里读）。
+pub fn take_web_ready() -> bool {
+    WEB_READY.swap(false, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// `PDC_DEBUG_QUICK=1` 是否启用（结果缓存一次）。
@@ -11089,6 +12420,14 @@ pub fn run_window(
     crate::filetree::set_panel_width(prefs.sidebar_width);
     crate::preview::set_panel_width(prefs.preview_width);
     crate::preview::set_sync_scroll(prefs.preview_sync_scroll);
+    // **切片 G**：引擎与阈值只进原子（没有 IO、没有 WebView）——启动路径上它们的
+    // 代价是三次 `store`。真正的运行时探测发生在首次打开预览时。
+    crate::webpreview::policy::set_engine(
+        crate::webpreview::policy::Engine::parse(prefs.web_engine)
+            .unwrap_or(crate::webpreview::policy::Engine::Auto),
+    );
+    crate::webpreview::policy::set_max_web_mb(prefs.web_max_mb);
+    crate::webpreview::policy::set_max_web_lines(prefs.web_max_lines);
     // **切片 H3**：minimap 的两项在首帧之前就位（与预览宽度同一条纪律）。
     crate::minimap::set_enabled(prefs.minimap_enabled);
     crate::minimap::set_width(prefs.minimap_width);
@@ -11159,6 +12498,11 @@ pub fn run_window(
         // **批次 4.3**：启动时**没有**预览 —— 一次 `read_range` 都没发过。
         // `main::tests::the_startup_path_never_reads_anything_for_the_preview` 钉住它。
         preview: None,
+        // **切片 G4**：启动时没有 WebView —— `WebPreview::create` 一次都没调过。
+        // `main::tests::the_startup_path_never_creates_a_webview` 钉住它。
+        webview: None,
+        web_guard: crate::webpreview::ipc::SyncGuard::new(),
+        external_pending: None,
         // **切片 H4**：minimap 密度层也是空的 —— 第一次 `refresh_minimap` 才构建
         // （若开关是关的，一次都不构建）。
         minimap_cache: crate::minimap::Cache::default(),
@@ -11170,6 +12514,8 @@ pub fn run_window(
         // **切片 E3**：启动时是单视图（分屏是用户动作，不进启动路径 —— 于是
         // 「首帧读取量与分屏无关」在类型上就成立）。
         split: None,
+        // **切片 G3**：启动时不在纯预览页里（导航栈还没建）。
+        pure: None,
         closing_tab: None,
         close_session: None,
         close_tab_after_save: None,
@@ -12826,7 +14172,7 @@ fn set_content(r: &OpenResult, _t1_ms: u64) {
         ctx.has_workspace = r.error.is_none();
         ctx.markdown = matches!(
             projectdocs_text::lang::detect_by_path(&r.file_name).lang,
-            projectdocs_text::Lang::Markdown
+            projectdocs_text::Lang::Markdown | projectdocs_text::Lang::Html
         );
         ctx.wrap = r.view.wrap_columns().is_some();
         ctx.sidebar_open = s.tree.is_some() || s.results.is_some() || s.outline.is_some();
@@ -14645,6 +15991,13 @@ unsafe extern "system" fn wnd_proc(
             TREE_READY.store(true, std::sync::atomic::Ordering::Relaxed);
             LRESULT(0)
         }
+        // **切片 G**：WebView 的页面事件（IPC / Esc / 滚动 / 外链）—— 与上面三条
+        // 同一条协议：窗口过程只置一个原子，真正的处理在主线程的消息间隙里
+        // （`app::poll_webview`）。
+        crate::app::WM_PDC_WEB_READY => {
+            WEB_READY.store(true, std::sync::atomic::Ordering::Relaxed);
+            LRESULT(0)
+        }
         // ── R5：三个滚动入口，全部只投邮箱 ────────────────────────────────
         WM_MOUSEWHEEL => {
             // **阶段六批次 3**：菜单层开着时滚轮被吞掉（弹出层下面不能滚正文）。
@@ -16162,6 +17515,16 @@ pub enum ScrollOp {
     OpenPreview,
     /// **批次 4.3**：关掉预览（`Esc`）。
     ClosePreview,
+    /// **切片 G3（ROADMAP §4.7）**：`Ctrl+Shift+Alt+V` / 查看菜单 / 命令面板 ——
+    /// 进入或退出**纯预览页**（全窗只显示渲染结果，不带编辑器）。
+    ///
+    /// 三条入口（菜单 / 命令面板 / 快捷键）落到这一个动作；`Esc` 与页面注入脚本
+    /// 的 `pdc:esc` 也收敛到它（见 `key_ops` 与 `poll_webview`）。
+    TogglePurePreview,
+    /// **切片 G3**：`Alt+←` —— 纯预览页后退一页（不压栈、不关页面）。
+    PureBack,
+    /// **切片 G3**：`Alt+→` —— 纯预览页前进一页。
+    PureForward,
     /// **切片 H3**：`Ctrl+Alt+M` —— 开/关 minimap。
     ///
     /// 三处入口（菜单栏「查看」/ 命令面板 / 设置页）落到同一个开关：
@@ -17061,8 +18424,53 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
     //
     // `Ctrl+P` 是快速打开，`Ctrl+Shift+P` 已由 D06 的命令面板占用；
     // `Ctrl+Shift+V` 与 VS Code 的「打开预览」一致。
-    if ctrl && shift && vk == K::VK_V.0 {
+    // **切片 G3**：`!alt` 是必须的 —— `Ctrl+Shift+Alt+V` 是纯预览页（下一条），
+    // 这条老分支不排除 `Alt` 的话会先把同一个键吃掉。
+    if ctrl && shift && !alt && vk == K::VK_V.0 {
         return vec![ScrollOp::OpenPreview];
+    }
+    // **切片 G3**：`Ctrl+Shift+Alt+V` —— 纯预览页。
+    //
+    // 选它的理由：与 `Ctrl+Shift+V`（预览）同族，多按一个 `Alt` = 「更强的那个
+    // 预览」（全窗、不带编辑器）；本项目的 `Ctrl+Shift+Alt+*` 没有其它占用。
+    // 上一条老分支已经排除了 `alt`，所以这两个键不会互相抢。
+    if ctrl && shift && alt && vk == K::VK_V.0 {
+        return vec![ScrollOp::TogglePurePreview];
+    }
+    // **切片 G3**：纯预览页里的 `Esc` / `Alt+←` / `Alt+→`。
+    //
+    // 位置在 Find All / 预览的 `Esc` **之前**：纯预览页是「最近进入的一层」，
+    // 它必须最先退（否则 `Esc` 会先关掉预览面板、把模式留在半截）。
+    // WebView 有焦点时这三个键到不了父窗口 —— 那时由注入脚本转成 IPC
+    // （`poll_webview` 落到同一组函数）。
+    if pure_preview_open() && !ctrl && !shift {
+        if vk == K::VK_ESCAPE.0 && !alt {
+            return vec![ScrollOp::TogglePurePreview];
+        }
+        if alt && vk == K::VK_LEFT.0 {
+            return vec![ScrollOp::PureBack];
+        }
+        if alt && vk == K::VK_RIGHT.0 {
+            return vec![ScrollOp::PureForward];
+        }
+    }
+    // **切片 G3**：纯预览页是**只读模式** —— 正文不在屏幕上，任何编辑键（字母 /
+    // 退格 / 方向键 / `Ctrl+S`）都只会让文档在看不见的地方变脏。所以除了下面这
+    // 三个「离开 / 换模式」的键，其余一律吞掉：
+    //
+    // | 键 | 为什么放行 |
+    // |---|---|
+    // | `Ctrl+Shift+Alt+V` | 退出纯预览页（等同 `Esc`） |
+    // | `F11` | 全屏 / 还原（它不改文档，且是纯预览页最自然的阅读姿势） |
+    //
+    // 命令面板 / 菜单里的其它命令仍可用（它们走后一条路，不经过这里）；只是
+    // 键盘不再能悄悄编辑。鼠标滚轮滚动预览、点击链接都不受影响。
+    if pure_preview_open() {
+        let toggle = ctrl && shift && alt && vk == K::VK_V.0;
+        let fullscreen = !ctrl && !alt && !shift && vk == K::VK_F11.0;
+        if !toggle && !fullscreen {
+            return Vec::new();
+        }
     }
     // **切片 A1**：Find All 的 `Esc` 在阶梯里紧跟设置页（它是当前左侧面板，
     // 同时开着预览时先退回面板、再关预览）。查询框在它上面时归搜索条处理。
@@ -17370,6 +18778,11 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
     if quick_open() {
         if vk == K::VK_BACK.0 && !ctrl {
             return vec![ScrollOp::QuickBackspace];
+        }
+        // **切片 G3**：`Alt+Enter` —— 打开选中的文件并**直接进入纯预览页**。
+        // 与 `Enter` 的区别只在「打开之后去哪」；查表用的仍是同一条候选路径。
+        if vk == K::VK_RETURN.0 && alt && !ctrl && !shift {
+            return vec![ScrollOp::Quick(crate::quickopen::Action::ConfirmPure)];
         }
         let action = crate::quickopen::key_action(vk, ctrl, shift);
         return match action {
@@ -17972,7 +19385,12 @@ fn command_context(run: &WindowRun) -> crate::commands::CommandContext {
         preview_open: run.preview.is_some(),
         // **切片 H3**：菜单 / 命令面板的勾选态读同一个进程级开关。
         minimap: crate::minimap::enabled(),
-        markdown: active.is_some_and(|b| b.lang == projectdocs_text::Lang::Markdown),
+        markdown: active.is_some_and(|b| {
+            matches!(
+                b.lang,
+                projectdocs_text::Lang::Markdown | projectdocs_text::Lang::Html
+            )
+        }),
         // **切片 C2**：大纲/符号侧栏对任何已打开的文本文档都可用；Markdown 是
         // 标题树，其余语言是符号树（未覆盖语言按实际规则近似并在标题上标注）。
         structure: doc.is_some(),
@@ -18012,6 +19430,8 @@ fn command_context(run: &WindowRun) -> crate::commands::CommandContext {
         // **切片 F2**：全屏 / 专注的勾选态读进程级开关（与 `viewmode` 同源）。
         fullscreen: crate::viewmode::state().fullscreen,
         focus_mode: crate::viewmode::state().focus,
+        // **切片 G3**：纯预览页的勾选态与「能不能进」的判据同源。
+        pure_preview: crate::viewmode::state().pure,
     }
 }
 
@@ -18603,7 +20023,8 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
     // **切片 F2**：专注模式下**打开**左侧栏（树 / 大纲 / 结果 / Find All）先退出
     // 专注 —— 否则用户按了 `Ctrl+B` 却什么都看不见（侧栏确实开了，只是被藏起来）。
     // 只对「打开」类动作生效；关闭 / 滚动 / 选择不会把用户踢出专注。
-    if crate::viewmode::state().focus
+    // **切片 G3**：纯预览页同理 —— 侧栏在纯预览页里不画，打开它们要先回到编辑器面。
+    if (crate::viewmode::state().focus || run.pure.is_some())
         && matches!(
             &op,
             ScrollOp::ToggleSidebar
@@ -18612,7 +20033,12 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
                 | ScrollOp::OpenFindAll
         )
     {
-        set_focus_mode(hwnd, run, false);
+        if crate::viewmode::state().focus {
+            set_focus_mode(hwnd, run, false);
+        }
+        if run.pure.is_some() {
+            exit_pure_preview(hwnd, run);
+        }
     }
     match op {
         ScrollOp::Scroll(req) => apply_scroll(hwnd, run, req),
@@ -18852,6 +20278,10 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
         // 批次 4.3：Markdown 自绘预览。
         ScrollOp::OpenPreview => open_preview(hwnd, run),
         ScrollOp::ClosePreview => close_preview(hwnd, run),
+        // **切片 G3**：纯预览页（菜单 / 命令面板 / 快捷键 / Esc / IPC 的同一个落点）。
+        ScrollOp::TogglePurePreview => toggle_pure_preview(hwnd, run),
+        ScrollOp::PureBack => pure_back(hwnd, run),
+        ScrollOp::PureForward => pure_forward(hwnd, run),
         // **切片 H3**：minimap 开关（菜单 / 命令面板 / 快捷键）。
         ScrollOp::ToggleMinimap => toggle_minimap(hwnd, run),
         // **切片 F2**：缩放 / 全屏 / 专注（四个入口全部汇到这四个函数）。
@@ -20849,7 +22279,8 @@ fn apply_click_button(
             // **E18**：双击只算一次。`WM_LBUTTONDOWN` 会对第一击和第二击各发一次；
             // 两次都 toggle 会让目录「展开又立刻收起」，净效果等于没反应。
             if !drag && tree_click_should_toggle(clicks) {
-                tree_click(hwnd, run, i);
+                // **切片 G3**：`Shift+单击` = 打开并进入纯预览页。
+                tree_click_with(hwnd, run, i, shift);
             }
             return;
         }
@@ -21987,6 +23418,12 @@ fn escape_action(hwnd: HWND, run: &mut WindowRun) {
     // `key_ops` 的早返回已经把「最近打开的东西」先关掉了。顺序见
     // `viewmode::escape_target`。
     match crate::viewmode::escape_target(crate::viewmode::state()) {
+        // **切片 G3**：纯预览页是最先退的一层（`key_ops` 在预览那一条之前已经接住
+        // 了它；这里是设置页 / 搜索条等拦截层都没开时的那条路）。
+        Some(crate::viewmode::Escape::Pure) => {
+            exit_pure_preview(hwnd, run);
+            return;
+        }
         Some(crate::viewmode::Escape::Focus) => {
             set_focus_mode(hwnd, run, false);
             return;
@@ -25683,6 +27120,15 @@ fn refresh_tree_from_disk(hwnd: HWND, run: &mut WindowRun) {
 }
 
 fn tree_click(hwnd: HWND, run: &mut WindowRun, row: usize) {
+    tree_click_with(hwnd, run, row, false);
+}
+
+/// **切片 G3**：文件树的点击（`pure == true` 时打开文件后直接进纯预览页）。
+///
+/// 入口是 **`Shift+单击`**：它与普通单击共用同一条打开路径（`open_into_window`），
+/// 只是打开之后多一步「进纯预览页」。这样「从文件树进入」不需要第二套文件解析 /
+/// 只读判据。目录上的 `Shift+单击` 仍按普通单击处理（展开 / 折叠）。
+fn tree_click_with(hwnd: HWND, run: &mut WindowRun, row: usize, pure: bool) {
     if !run.sidebar_open {
         return;
     }
@@ -25720,6 +27166,10 @@ fn tree_click(hwnd: HWND, run: &mut WindowRun, row: usize) {
         );
         set_navigation_focus(run, NavigationFocus::Document);
         refresh_tree(run);
+        // **切片 G3**：`Shift+单击` = 打开后直接进纯预览页（Markdown / HTML）。
+        if pure {
+            enter_pure_preview(hwnd, run);
+        }
         return;
     }
     // 目录：先登记（节点号才存在），再切换展开状态。
@@ -26105,6 +27555,13 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
         } else {
             (tree_panel, results_panel, outline_panel, findall_panel)
         };
+    // **切片 G3**：纯预览页没有右栏 —— minimap 从这一帧的绘制输入里摘掉
+    // （`left_sidebars_visible` 管左边，这条管右边；两者都读同一个 `viewmode` 镜像）。
+    let minimap_panel = if crate::viewmode::state().pure {
+        None
+    } else {
+        minimap_panel
+    };
     // 主题的**颜色表**已经在锁内展开（`theme_now()` 是内置表下标 + 可选导入覆盖）。
     // `Frame::theme` 拿的是它的引用，整帧不再查表。
     // **E17**：搜索条按钮几何（只在搜索条开着时画/命中）。
@@ -27302,6 +28759,10 @@ struct RuntimePrefs {
     sidebar_width: i32,
     preview_width: i32,
     preview_sync_scroll: bool,
+    /// **切片 G**：预览引擎（`auto` / `webview` / `native`）与 WebView 阈值。
+    web_engine: &'static str,
+    web_max_mb: u32,
+    web_max_lines: u32,
     search_max_hits: usize,
     show_single: bool,
     max_visible_tabs: usize,
@@ -27350,6 +28811,9 @@ impl Default for RuntimePrefs {
             sidebar_width: crate::filetree::PANEL_WIDTH,
             preview_width: crate::preview::PANEL_WIDTH,
             preview_sync_scroll: true,
+            web_engine: "auto",
+            web_max_mb: (crate::webpreview::policy::MAX_WEB_BYTES / (1024 * 1024)) as u32,
+            web_max_lines: crate::webpreview::policy::MAX_WEB_LINES as u32,
             search_max_hits: 1_000_000,
             show_single: false,
             max_visible_tabs: 20,
@@ -27481,6 +28945,11 @@ fn startup_prefs() -> RuntimePrefs {
             crate::preview::MAX_PANEL_WIDTH,
         ),
         preview_sync_scroll: crate::settings_schema::bool_or(&settings, "preview.sync_scroll", true),
+        web_engine: crate::settings_schema::enum_or(&settings, "preview.engine", "auto"),
+        web_max_mb: crate::settings_schema::int_or(&settings, "preview.web_max_mb", 8)
+            .clamp(1, 64) as u32,
+        web_max_lines: crate::settings_schema::int_or(&settings, "preview.web_max_lines", 200_000)
+            .clamp(10_000, 2_000_000) as u32,
         search_max_hits: crate::settings_schema::int_or(&settings, "search.max_hits", 1_000_000)
             .clamp(100, 1_000_000) as usize,
         show_single: crate::settings_schema::bool_or(&settings, "tabs.show_single", false),
@@ -28598,6 +30067,9 @@ mod tests {
             outline_dirty: false,
             // **批次 4.3**：测试里也不建预览 —— 与启动路径同一个初值。
             preview: None,
+            webview: None,
+            web_guard: crate::webpreview::ipc::SyncGuard::new(),
+            external_pending: None,
             minimap_cache: crate::minimap::Cache::default(),
             minimap_reason: None,
             // **P1**：测试里也不建设置页 —— 与启动路径同一个初值。
@@ -28605,6 +30077,8 @@ mod tests {
             settings_store: None,
             // **切片 E3**：测试里同样是单视图（与启动路径同一个初值）。
             split: None,
+            // **切片 G3**：测试里同样不在纯预览页里。
+            pure: None,
             closing_tab: None,
         close_session: None,
         close_tab_after_save: None,
@@ -45291,6 +46765,325 @@ mod f3_app_tests {
         let text = save_status();
         assert!(text.starts_with("摘要："), "{text}");
         assert!(text.contains("1 行"), "{text}");
+        drop(gate);
+    }
+
+}
+
+
+/// **切片 G3**：纯预览页的 app 级测试。
+///
+/// 单独一个模块（而不是塞进 `mod tests`）：这一组要的辅助函数（`run_with_preview`
+/// 的本地副本 / `hwnd_null` / 状态栏文字）与别的测试模块各有一份，独立之后互不干扰；
+/// 被测的东西全是 `app` 自己的接线（`enter_pure_preview` / `pure_*`），子模块能直接读。
+#[cfg(test)]
+mod g3_app_tests {
+    use super::test_gate::with_cell_test;
+    use super::*;
+
+    fn hwnd_null() -> HWND {
+        HWND(std::ptr::null_mut())
+    }
+
+    fn save_status_text() -> String {
+        with_cell(|c| {
+            c.state
+                .as_ref()
+                .and_then(|s| s.save_status.clone())
+                .unwrap_or_default()
+        })
+    }
+
+    fn run_with_preview(file: &projectdocs_testutil::TempPath) -> WindowRun {
+        let mut run = super::tests::run_with_one_document(file);
+        set_content(&run.documents.active().unwrap().opened, 0);
+        run.preview = Some(PreviewState::new(file.path().to_path_buf()));
+        refresh_preview(&mut run);
+        run
+    }
+    // ── 切片 G3（ROADMAP §4.7）：纯预览页 ──────────────────────────────
+    //
+    // 这一组测的是 **app 的接线**：模式开关、导航栈落到预览状态、退出后的视口、
+    // 以及「不改文档 / 不 dirty」。纯逻辑（链接分类 / 压栈 / 锚点不压栈 / 上界）
+    // 在 `webpreview::pure` 的 9 条测试里；几何在 `preview::tests` 与像素测试里。
+    //
+    // `run_with_preview` 会把引擎钉在**自绘**（`PreviewState::new` 的初值）：
+    // 测试环境没有桌面，WebView2 创建必然失败，而这里要测的正好是「运行时不可用
+    // 时回退自绘全窗」那条路（G3 验收的一条）。
+
+    /// 当前 AppState 里的预览标题（纯预览页那一行）。
+    fn preview_title_text() -> String {
+        with_cell(|c| {
+            c.state
+                .as_ref()
+                .and_then(|s| s.preview.as_ref())
+                .map(|panel| String::from_utf16_lossy(&panel.title))
+                .unwrap_or_default()
+        })
+    }
+
+    #[test]
+    fn the_pure_page_hides_the_editor_and_restores_the_view_on_exit() {
+        // 预览读字节会加 `PREVIEW_READS`；与启动零读断言共用同一把锁（先于 CELL 门）。
+        let _preview_reads = crate::preview::reads_lock();
+        let gate = with_cell_test();
+        crate::viewmode::reset();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/g3",
+            "pure-enter",
+            ".md",
+            b"# Home\n\nbody\n",
+        );
+        let mut run = run_with_preview(&file);
+        // 进入前的滚动位置：纯预览页**不碰**它，退出后必须逐项回来。
+        with_cell(|c| {
+            let s = c.state.as_mut().unwrap();
+            s.viewport.top_line = 12;
+            s.viewport.top_seg = 1;
+            s.x_offset = 3;
+        });
+        let revision = run.documents.active().unwrap().doc().unwrap().revision();
+        let active = run.documents.active_index();
+        enter_pure_preview(hwnd_null(), &mut run);
+        assert!(run.pure.is_some(), "必须进入纯预览页");
+        assert!(pure_preview_open(), "viewmode 的镜像必须一起翻");
+        let saved = run.pure.as_ref().unwrap().saved();
+        assert_eq!(
+            (saved.top_line, saved.top_seg, saved.x_offset),
+            (12, 1, 3),
+            "进入前必须记下正文视口"
+        );
+        let title = preview_title_text();
+        assert!(title.contains("纯预览"), "{title}");
+        assert!(title.contains("1/1"), "栈位置必须可见：{title}");
+        assert!(title.contains("Esc 退出"), "退出提示必须可见：{title}");
+        // **不改文档 / 不进会话 / 不 dirty**。
+        assert_eq!(run.documents.active_index(), active);
+        assert_eq!(run.documents.len(), 1);
+        assert_eq!(
+            run.documents.active().unwrap().doc().unwrap().revision(),
+            revision,
+            "纯预览页绝不能改文档"
+        );
+        assert!(!run.preview.as_ref().unwrap().follow, "纯预览页不跟正文");
+        // 退出：回到进入前的视口；进入前预览开着 → 退出后仍开着。
+        exit_pure_preview(hwnd_null(), &mut run);
+        assert!(run.pure.is_none());
+        assert!(!pure_preview_open());
+        let (top, seg, x) = with_cell(|c| {
+            let s = c.state.as_ref().unwrap();
+            (s.viewport.top_line, s.viewport.top_seg, s.x_offset)
+        });
+        assert_eq!((top, seg, x), (12, 1, 3), "退出后必须回到原来的滚动位置");
+        assert!(run.preview.is_some(), "进入前预览开着 → 退出后仍开着");
+        assert!(run.preview.as_ref().unwrap().follow, "退出后恢复跟随");
+        crate::viewmode::reset();
+        drop(gate);
+    }
+
+    #[test]
+    fn leaving_the_pure_page_closes_a_preview_it_created() {
+        let _preview_reads = crate::preview::reads_lock();
+        let gate = with_cell_test();
+        crate::viewmode::reset();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/g3",
+            "pure-close",
+            ".md",
+            b"# Home\n",
+        );
+        let mut run = run_with_preview(&file);
+        // 手工造一个「进入前预览关着」的会话（`enter_pure_preview` 的开预览那条路
+        // 会探测 WebView2 运行时，测试环境里不该走）。
+        run.pure = Some(crate::webpreview::pure::Session::new(
+            crate::webpreview::pure::Entry::new(
+                file.path().to_path_buf(),
+                crate::webpreview::policy::DocKind::Markdown,
+                None,
+            ),
+            crate::webpreview::policy::Mode::Native,
+            None,
+            false,
+            saved_view_now(),
+        ));
+        crate::viewmode::set_pure(true);
+        exit_pure_preview(hwnd_null(), &mut run);
+        assert!(run.pure.is_none());
+        assert!(!pure_preview_open());
+        assert!(run.preview.is_none(), "进入前没预览 → 退出后关掉它");
+        crate::viewmode::reset();
+        drop(gate);
+    }
+
+    #[test]
+    fn a_pure_page_link_pushes_and_back_forward_walk_the_targets() {
+        use crate::webpreview::policy::DocKind;
+        use crate::webpreview::pure::{LinkAction, NavOutcome};
+        let _preview_reads = crate::preview::reads_lock();
+        let gate = with_cell_test();
+        crate::viewmode::reset();
+        let source = projectdocs_testutil::TempPath::with_ext(
+            "shell/g3",
+            "pure-link-source",
+            ".md",
+            b"# Home\n\n[target](target.md)\n",
+        );
+        let target = projectdocs_testutil::TempPath::with_ext(
+            "shell/g3",
+            "pure-link-target",
+            ".md",
+            "# Target\n\n## 安装\n\ntext\n".as_bytes(),
+        );
+        let mut run = run_with_preview(&source);
+        enter_pure_preview(hwnd_null(), &mut run);
+        let source_path = source.path().to_path_buf();
+        let target_path = target.path().to_path_buf();
+        // 链接目标在工作区根内（`run.workspace` = 起点文件的父目录）。
+        let action = LinkAction::Document {
+            path: target_path.clone(),
+            kind: DocKind::Markdown,
+            anchor: None,
+        };
+        let outcome = run.pure.as_mut().unwrap().navigate(action);
+        assert_eq!(outcome, NavOutcome::Pushed);
+        apply_pure_current(hwnd_null(), &mut run);
+        assert_eq!(run.pure.as_ref().unwrap().position_text(), "2/2");
+        assert_eq!(run.preview.as_ref().unwrap().path, target_path);
+        // 编辑器**不动**：活动标签仍是起点文件，也没有多开一个标签。
+        assert_eq!(run.documents.active().unwrap().path(), source_path);
+        assert_eq!(run.documents.len(), 1);
+        // 后退 → 前进。
+        pure_back(hwnd_null(), &mut run);
+        assert_eq!(run.pure.as_ref().unwrap().position_text(), "1/2");
+        assert_eq!(run.preview.as_ref().unwrap().path, source_path);
+        pure_forward(hwnd_null(), &mut run);
+        assert_eq!(run.pure.as_ref().unwrap().position_text(), "2/2");
+        assert_eq!(run.preview.as_ref().unwrap().path, target_path);
+        // 第一页再后退：留在原地并给可见提示（标题栏）。
+        pure_back(hwnd_null(), &mut run);
+        pure_back(hwnd_null(), &mut run);
+        assert_eq!(run.pure.as_ref().unwrap().position_text(), "1/2");
+        assert!(preview_title_text().contains("已经在第一页"), "{}", preview_title_text());
+        // 锚点不压栈：同一页 + 锚点 = Jump。
+        let outcome = run.pure.as_mut().unwrap().navigate(LinkAction::Anchor("安装".into()));
+        assert_eq!(outcome, NavOutcome::Jump);
+        assert_eq!(run.pure.as_ref().unwrap().position_text(), "1/2");
+        drop(run);
+        crate::viewmode::reset();
+        drop(gate);
+    }
+
+    #[test]
+    fn a_refused_link_is_reported_in_the_pure_title_bar() {
+        use crate::webpreview::pure::LinkAction;
+        let _preview_reads = crate::preview::reads_lock();
+        let gate = with_cell_test();
+        crate::viewmode::reset();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/g3",
+            "pure-refused",
+            ".md",
+            b"# Home\n",
+        );
+        let mut run = run_with_preview(&file);
+        enter_pure_preview(hwnd_null(), &mut run);
+        pure_activate(hwnd_null(), &mut run, LinkAction::Refused("链接里不允许 `..`"));
+        let title = preview_title_text();
+        assert!(title.contains("链接被拒绝：链接里不允许 `..`"), "{title}");
+        // 栈没有动。
+        assert_eq!(run.pure.as_ref().unwrap().position_text(), "1/1");
+        // 外链走「先确认」：第一次点击只提示，第二次才交给系统浏览器（不在测试里真开）。
+        let url = "https://example.com/x".to_string();
+        pure_activate(hwnd_null(), &mut run, LinkAction::External(url.clone()));
+        assert_eq!(run.external_pending.as_deref(), Some(url.as_str()));
+        assert!(preview_title_text().contains("再点一次"), "{}", preview_title_text());
+        drop(run);
+        crate::viewmode::reset();
+        drop(gate);
+    }
+
+    #[test]
+    fn the_pure_page_cannot_be_entered_from_a_split_view() {
+        let _preview_reads = crate::preview::reads_lock();
+        let gate = with_cell_test();
+        crate::viewmode::reset();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/g3",
+            "pure-split",
+            ".md",
+            b"# Home\n",
+        );
+        let mut run = run_with_preview(&file);
+        run.split = Some(SplitState::new(crate::split::Axis::Columns, 0, false));
+        enter_pure_preview(hwnd_null(), &mut run);
+        assert!(run.pure.is_none(), "分屏时不进纯预览页");
+        assert!(
+            save_status_text().contains("分屏"),
+            "必须说明原因：{}",
+            save_status_text()
+        );
+        drop(run);
+        crate::viewmode::reset();
+        drop(gate);
+    }
+
+    #[test]
+    fn the_pure_page_commands_are_wired_to_their_shortcuts() {
+        let gate = with_cell_test();
+        crate::viewmode::reset();
+        // `Ctrl+Shift+Alt+V` = 纯预览页；`Ctrl+Shift+V` 仍是普通预览（不被抢）。
+        assert_eq!(
+            key_ops(0x56, true, true, true, false),
+            vec![ScrollOp::TogglePurePreview]
+        );
+        assert_eq!(
+            key_ops(0x56, true, true, false, false),
+            vec![ScrollOp::OpenPreview]
+        );
+        // 纯预览页里：`Esc` 退出、`Alt+←/→` 翻页。
+        crate::viewmode::set_pure(true);
+        assert_eq!(
+            key_ops(0x1B, false, false, false, false),
+            vec![ScrollOp::TogglePurePreview]
+        );
+        assert_eq!(key_ops(0x25, false, false, true, false), vec![ScrollOp::PureBack]);
+        assert_eq!(
+            key_ops(0x27, false, false, true, false),
+            vec![ScrollOp::PureForward]
+        );
+        // 不是纯预览页时，`Alt+←/→` 不产生导航栈动作（编辑器原有的含义不变）。
+        crate::viewmode::set_pure(false);
+        assert!(!key_ops(0x25, false, false, true, false).contains(&ScrollOp::PureBack));
+        assert!(!key_ops(0x27, false, false, true, false).contains(&ScrollOp::PureForward));
+        crate::viewmode::reset();
+        drop(gate);
+    }
+
+    #[test]
+    fn the_pure_page_quick_open_entry_is_alt_enter() {
+        let gate = with_cell_test();
+        // 快速打开开着 → `Alt+Enter` = 打开并进纯预览页（与 `Enter` 区分）。
+        with_cell(|c| {
+            c.state.as_mut().unwrap().quick = Some(crate::view::QuickPanel {
+                layout: crate::quickopen::QuickLayout::default(),
+                prompt: Vec::new(),
+                rows: Vec::new(),
+                selected: None,
+                is_dir: Vec::new(),
+                is_recent: false,
+            });
+        });
+        assert_eq!(
+            key_ops(0x0D, false, false, true, false),
+            vec![ScrollOp::Quick(crate::quickopen::Action::ConfirmPure)]
+        );
+        assert_eq!(
+            key_ops(0x0D, false, false, false, false),
+            vec![ScrollOp::Quick(crate::quickopen::Action::Confirm)]
+        );
+        with_cell(|c| {
+            c.state.as_mut().unwrap().quick = None;
+        });
         drop(gate);
     }
 }

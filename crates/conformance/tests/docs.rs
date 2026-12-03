@@ -1415,3 +1415,244 @@ fn print_and_summary_are_documented_with_pagination_and_limits() {
         "SPEC 必须有一条 F4 的打印 / 摘要需求（FR-4.7）"
     );
 }
+
+// ───────────────────────────────────────────────────────────────────────────
+// 11. 切片 G：Web 预览（wry / WebView2）
+// ───────────────────────────────────────────────────────────────────────────
+
+/// **ROADMAP 切片 G**：Web 预览的代码、测试、文档三处必须同时存在。
+///
+/// 这一条挡的是「代码做了、文档没写」与「文档说支持、代码没有」两种漂移。
+/// 它不测 WebView 本身（那要真实桌面），只核对**可静态验证**的事实：
+///
+/// | 层 | 核对的点 |
+/// |---|---|
+/// | 纯逻辑 | `webpreview` 六个子模块的关键入口（HTML / 协议 / 策略 / 运行时 / IPC / 事件） |
+/// | 宿主 | `webview_host` 的创建 / 协议 / 导航 / IPC / 销毁 |
+/// | 接线 | `app.rs` 的引擎决策、双向同步、外链确认、启动断言 |
+/// | 文档 | README / USER-MANUAL / SPEC / ROADMAP / CHANGELOG / SETTINGS-PLAN |
+#[test]
+fn web_preview_is_documented_with_security_and_fallback() {
+    // ── 纯逻辑层 ────────────────────────────────────────────────────────
+    let html = read("crates/shell/src/webpreview/html.rs");
+    for needle in [
+        "pub fn render_markdown",
+        "pub fn render_body",
+        "pub fn document",
+        "data-source-line",
+        "Event::Html(html) => out.push_str(&escape(&html))",
+    ] {
+        assert!(html.contains(needle), "webpreview/html.rs 缺少 `{needle}`");
+    }
+    let url = read("crates/shell/src/webpreview/url.rs");
+    for needle in [
+        "pub fn resolve",
+        "pub fn request_path",
+        "pub fn page_url",
+        "pub fn is_within_roots",
+        "has_parent_component",
+    ] {
+        assert!(url.contains(needle), "webpreview/url.rs 缺少 `{needle}`");
+    }
+    let policy = read("crates/shell/src/webpreview/policy.rs");
+    for needle in [
+        "pub fn decide",
+        "pub enum Engine",
+        "pub const CSP",
+        "script-src 'none'",
+        "img-src http://pdc.file",
+        "pub fn nav_decision",
+        "MAX_WEB_BYTES",
+        "MAX_WEB_LINES",
+    ] {
+        assert!(policy.contains(needle), "webpreview/policy.rs 缺少 `{needle}`");
+    }
+    let runtime = read("crates/shell/src/webpreview/runtime.rs");
+    for needle in ["pub fn classify", "pub fn probe", "EdgeUpdate", "is_placeholder"] {
+        assert!(runtime.contains(needle), "webpreview/runtime.rs 缺少 `{needle}`");
+    }
+    let ipc = read("crates/shell/src/webpreview/ipc.rs");
+    for needle in [
+        "pub const INIT_SCRIPT",
+        "pub fn parse",
+        "pub struct SyncGuard",
+        "pdc:scroll:",
+    ] {
+        assert!(ipc.contains(needle), "webpreview/ipc.rs 缺少 `{needle}`");
+    }
+    let events = read("crates/shell/src/webpreview/events.rs");
+    for needle in ["pub fn post", "pub fn take_all", "pub fn note_created", "pub fn note_destroyed"] {
+        assert!(events.contains(needle), "webpreview/events.rs 缺少 `{needle}`");
+    }
+
+    // ── 宿主层 ──────────────────────────────────────────────────────────
+    let host = read("crates/shell/src/webview_host.rs");
+    for needle in [
+        "with_custom_protocol",
+        "with_ipc_handler",
+        "with_navigation_handler",
+        "with_new_window_req_handler",
+        "with_permission_handler",
+        "with_download_started_handler",
+        "Content-Security-Policy",
+        "impl Drop for WebPreview",
+    ] {
+        assert!(host.contains(needle), "webview_host.rs 缺少 `{needle}`");
+    }
+
+    // ── 接线与测试 ──────────────────────────────────────────────────────
+    let app = read("crates/shell/src/app.rs");
+    for needle in [
+        "fn open_preview",
+        "fn poll_webview",
+        "fn refresh_webview",
+        "fn webview_to_source",
+        "fn confirm_external_link",
+        "fn reopen_preview_if_open",
+        "crate::webview_host::WebPreview::create",
+        "crate::webpreview::policy::decide",
+    ] {
+        assert!(app.contains(needle), "app.rs 缺少 `{needle}`");
+    }
+    let main = read("crates/shell/src/main.rs");
+    assert!(
+        main.contains("the_startup_path_never_creates_a_webview"),
+        "缺少启动零 WebView 的断言"
+    );
+    let schema = read("crates/shell/src/settings_schema.rs");
+    for key in ["preview.engine", "preview.web_max_mb", "preview.web_max_lines"] {
+        assert!(schema.contains(key), "settings_schema 缺少 `{key}`");
+    }
+
+    // ── 文档 ────────────────────────────────────────────────────────────
+    let readme = read("README.md");
+    let row = readme
+        .lines()
+        .find(|line| line.starts_with('|') && line.contains("Markdown / HTML 预览"))
+        .expect("README 能力表必须有一行 Markdown / HTML 预览（切片 G）");
+    for needle in ["WebView2", "pdc://", "preview.engine", "8 MiB", "降级", "CSP"] {
+        assert!(row.contains(needle), "README 预览行缺少 `{needle}`：{row}");
+    }
+    let manual = read("docs/USER-MANUAL.md");
+    for needle in ["WebView2", "preview.engine", "两次", "禁脚本"] {
+        assert!(manual.contains(needle), "USER-MANUAL 缺少 `{needle}`");
+    }
+    let spec = read("SPEC.md");
+    for needle in ["FR-5.5a", "FR-5.5b", "FR-5.5c", "FR-5.5d", "pdc://"] {
+        assert!(spec.contains(needle), "SPEC 缺少 `{needle}`");
+    }
+    let roadmap = read("ROADMAP.md");
+    assert!(
+        roadmap.contains("切片 G") && roadmap.contains("已交付（2026-12-03"),
+        "ROADMAP §4.7 必须记录切片 G 的已交付状态"
+    );
+    let changelog = read("CHANGELOG.md");
+    assert!(
+        changelog.contains("Web 预览") && changelog.contains("切片 G"),
+        "CHANGELOG 必须记录切片 G 的 Web 预览"
+    );
+}
+
+/// **ROADMAP 切片 G3（§4.7）**：纯预览页的代码、测试、文档三处必须同时存在。
+///
+/// 与上一条同一个目的：挡「代码做了、文档没写」与「文档说支持、代码没有」。
+///
+/// | 层 | 核对的点 |
+/// |---|---|
+/// | 纯逻辑 | `webpreview/pure.rs` 的导航栈 / 链接分类 / 标题栏 |
+/// | 几何 | `preview::layout_full`（复用面板几何，不新增常量） |
+/// | 接线 | `app.rs` 的进入 / 退出 / 导航 / IPC / 快捷键 |
+/// | 文档 | README / USER-MANUAL / SPEC / ROADMAP / CHANGELOG |
+///
+/// # 红法
+///
+/// 在旧代码（没有 G3）上跑这条测试：`pure.rs` 不存在 → 第一条 `read` 失败；
+/// 把 README 的「纯预览页」段删掉 → 文档断言失败。
+#[test]
+fn pure_preview_is_documented_with_entries_navigation_and_esc() {
+    // ── 纯逻辑层 ────────────────────────────────────────────────────────
+    let pure = read("crates/shell/src/webpreview/pure.rs");
+    for needle in [
+        "pub enum LinkAction",
+        "pub fn link_action",
+        "pub fn action_from_uri",
+        "pub const MAX_DEPTH",
+        "pub struct Stack",
+        "pub struct Session",
+        "pub fn navigate",
+        "pub fn back",
+        "pub fn forward",
+        "Esc 退出",
+    ] {
+        assert!(pure.contains(needle), "webpreview/pure.rs 缺少 `{needle}`");
+    }
+    // ── 几何：复用预览面板的单一来源 ───────────────────────────────────
+    let preview = read("crates/shell/src/preview.rs");
+    for needle in ["pub fn layout_full", "full_window"] {
+        assert!(preview.contains(needle), "preview.rs 缺少 `{needle}`");
+    }
+    // ── 接线层 ──────────────────────────────────────────────────────────
+    let app = read("crates/shell/src/app.rs");
+    for needle in [
+        "fn enter_pure_preview",
+        "fn exit_pure_preview",
+        "fn apply_pure_current",
+        "fn pure_activate",
+        "fn pure_back",
+        "fn pure_forward",
+        "fn handle_pure_local_uri",
+        "fn toggle_pure_preview",
+        "ScrollOp::TogglePurePreview",
+    ] {
+        assert!(app.contains(needle), "app.rs 缺少 `{needle}`");
+    }
+    // 命令表 / 菜单（两条入口）与快捷键。
+    let commands = read("crates/shell/src/commands.rs");
+    for needle in ["TogglePurePreview", "纯预览页", "Ctrl+Shift+Alt+V"] {
+        assert!(commands.contains(needle), "commands.rs 缺少 `{needle}`");
+    }
+    let menu = read("crates/shell/src/menu.rs");
+    assert!(
+        menu.contains("Command::TogglePurePreview"),
+        "查看菜单必须登记纯预览页"
+    );
+    // WebView 宿主：纯预览页里拦下本地链接、转发 Alt+←/→。
+    let host = read("crates/shell/src/webview_host.rs");
+    for needle in ["fn set_pure", "WebEvent::Local", "fn open_local_file_at"] {
+        assert!(host.contains(needle), "webview_host.rs 缺少 `{needle}`");
+    }
+    let ipc = read("crates/shell/src/webpreview/ipc.rs");
+    for needle in ["pdc:nav:back", "pdc:nav:forward"] {
+        assert!(ipc.contains(needle), "ipc.rs 缺少 `{needle}`");
+    }
+    // ── 测试名（本仓库的验收证据是测试名）──────────────────────────────
+    let pixel = read("crates/shell/src/view/pixel_tests.rs");
+    assert!(
+        pixel.contains("pure_preview_covers_the_editor_and_hides_tabs_sidebars_and_status_bar"),
+        "缺少纯预览页的像素验收"
+    );
+    // ── 文档 ────────────────────────────────────────────────────────────
+    let readme = read("README.md");
+    for needle in ["纯预览页", "Ctrl+Shift+Alt+V", "Alt+←"] {
+        assert!(readme.contains(needle), "README 缺少 `{needle}`");
+    }
+    let manual = read("docs/USER-MANUAL.md");
+    for needle in ["纯预览页", "Alt+Enter", "Shift+单击"] {
+        assert!(manual.contains(needle), "USER-MANUAL 缺少 `{needle}`");
+    }
+    let spec = read("SPEC.md");
+    assert!(
+        spec.contains("FR-5.5b") && spec.contains("纯预览页"),
+        "SPEC 必须记录 FR-5.5b 的纯预览页"
+    );
+    let roadmap = read("ROADMAP.md");
+    assert!(
+        roadmap.contains("G3 纯预览页") && roadmap.contains("✅"),
+        "ROADMAP §4.7 必须记录 G3 的交付状态"
+    );
+    let changelog = read("CHANGELOG.md");
+    assert!(
+        changelog.contains("纯预览页"),
+        "CHANGELOG 必须记录纯预览页（G3）"
+    );
+}
