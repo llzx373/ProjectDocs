@@ -6,6 +6,38 @@
 
 ## [未发布]
 
+### 新增：命名会话（ROADMAP 切片 E2）
+
+- **E2 命名会话**：新增纯逻辑模块 `crates/shell/src/named_session.rs`（零 Win32、零
+  `WindowRun`）：`save` / `load` / `list` / `import` / `export` / `write_export`，文件落在
+  `%LOCALAPPDATA%\ProjectDocs\sessions\named\<名字>.txt`，与自动会话（`sessions\<工作区
+  哈希>.txt` + `last.txt`）**物理隔离**。格式就是 `session::text` 的 v2 文本（不是 JSON）；
+  导出 / 导入搬运原始字节，复制或另存为的副本可以再导入，逐字兼容。
+- **名字安全**：最多 64 字符；拒绝 `< > : " / \ | ? *`、控制字符、`.` / `..`、以点结尾
+  与 `CON` / `NUL` / `COM1` / `LPT9` 等保留名；首尾空白去掉。**重名默认拒绝**（输入条
+  显示原因），保存时**再按一次 `Enter`** 才覆盖；导入不自动覆盖。
+- **列表与入口**：菜单「文件」与命令面板共用 `Command::SaveNamedSession` /
+  `OpenNamedSession` 两条命令（同一条 `ScrollOp` 路径）；列表复用命令面板浮层（可输入
+  过滤，`↑↓` 选择、`Enter` 加载、`Esc` 关闭）。`ScrollOp::NamedSessionExport` /
+  `NamedSessionImport` 走系统文件对话框（命令面板提供；不进菜单 —— 菜单项上限 14 由
+  `menu::tests::the_longest_menu_is_short_enough_to_fit_without_scrolling` 守着）。
+- **加载语义**：`load_named_session` 复用 `apply_session_to_window`（自动恢复与命名会话
+  同一套「打开标签 + 光标/滚动/折叠/书签 + 活动项 + 侧栏」代码），命名会话额外要求
+  **精确对齐**三个侧栏开关与 minimap；会话标签按保存顺序前移到最前面，**不关闭**窗口里
+  已有标签；跨根加载按一次显式「打开工作区」切换。缺文件 / 损坏 / 根不存在 / 旧格式
+  无根 / 超限都在输入条与状态栏给出原因，失败不改窗口、不产生脏状态。
+- **上界**：命名会话最多 **50** 个；单个文件 **1 MiB**；标签数沿用 `session::MAX_TABS` =
+  20（窗口侧截断时状态栏写明「共 N / 前 20」；读取 / 导入超过 20 个标签直接拒绝）。
+  撞界拒绝而不是静默截断。
+- **验收**：新增纯逻辑测试 9 条（`named_session/tests.rs`）+ 应用层测试 5 条
+  （`app.rs`：保存→列表→加载的顺序/活动项/光标/滚动/折叠/flags、失败可见且窗口不变、
+  只读工作区不脏、自动会话与命名会话互不覆盖、输入条二次 Enter 覆盖）+ 像素断言 2 条
+  （命名列表浮层、文件菜单两条会话命令及其禁用原因）+ 文档一致性测试 1 条
+  （`conformance::docs`）。**红法**：旧代码上 `named_session.rs` 不存在，文档测试直接
+  读不到文件；实现后把 `apply_session_to_window` 的 `positions` / `folds` 应用删掉会红；
+  去掉 `validate_name` 的 `/` `\` 检查会红；导入先写后校验会红；命名会话写进
+  `sessions\last.txt` 会红。
+
 ### 新增：编辑器右栏（ROADMAP 切片 H：滚动条收口 + minimap）
 
 - **H1 右栏几何只有一个来源**：新增纯逻辑模块 `crates/shell/src/minimap.rs`。`minimap::gutter`

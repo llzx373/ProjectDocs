@@ -661,3 +661,110 @@ fn external_updates_cover_background_buffers_and_save_exclusion() {
     let documents = read("crates/shell/src/documents.rs");
     assert!(documents.contains("pub(crate) external: crate::reload::ExternalState"));
 }
+
+/// **ROADMAP 切片 E2（§4.5）**：命名会话必须同时有纯逻辑模块、应用层接线、
+/// 导入/导出与文档证据。
+///
+/// # 这条测试怎么红（它先于实现写出来）
+///
+/// 在 HEAD（b4b1a4f）上运行时 `named_session.rs` 不存在，`read()` 直接 fail ——
+/// 这是「命名会话还没实现」的可执行形式。实现之后它核对：
+///
+/// | 事实 | 代码 / 文档 |
+/// |---|---|
+/// | 命名会话是独立的纯逻辑模块 | `crates/shell/src/named_session.rs` |
+/// | 上界（数量 / 名字长度 / 文件大小 / 标签数） | `MAX_SESSIONS`、`MAX_NAME_CHARS`、`session::MAX_BYTES`、`session::MAX_TABS` |
+/// | 重名必须显式覆盖 | `overwrite` |
+/// | 导入 / 导出共用同一份文本格式 | `import` / `export` / `write_export` |
+/// | 两处同源入口 | `Command::SaveNamedSession` / `Command::OpenNamedSession` 同时在菜单与命令面板 |
+/// | 文件落在 sessions 下 | `sessions` + `named` |
+/// | 验收测试名 | 纯逻辑与 app 层各一组 |
+#[test]
+fn named_sessions_are_documented_with_save_load_import_export_and_limits() {
+    let module = read("crates/shell/src/named_session.rs");
+    for needle in [
+        "pub const MAX_SESSIONS",
+        "pub const MAX_NAME_CHARS",
+        "pub fn validate_name",
+        "pub fn list",
+        "pub fn save",
+        "pub fn load",
+        "pub fn import",
+        "pub fn write_export",
+        "pub fn message",
+        "overwrite",
+    ] {
+        assert!(module.contains(needle), "named_session.rs 缺少 `{needle}`");
+    }
+    assert!(
+        module.contains("sessions") && module.contains("named"),
+        "命名会话必须落在 %LOCALAPPDATA%\\ProjectDocs\\sessions\\named\\"
+    );
+
+    let commands = read("crates/shell/src/commands.rs");
+    for needle in [
+        "SaveNamedSession",
+        "OpenNamedSession",
+        "ExportNamedSession",
+        "ImportNamedSession",
+    ] {
+        assert!(commands.contains(needle), "命令表缺少 `{needle}`");
+    }
+
+    let menu = read("crates/shell/src/menu.rs");
+    assert!(menu.contains("Command::SaveNamedSession") && menu.contains("Command::OpenNamedSession"));
+
+    let app = read("crates/shell/src/app.rs");
+    for test in [
+        "named_sessions_save_then_load_restore_order_positions_folds_and_flags",
+        "named_session_failures_are_visible_and_leave_the_window_unchanged",
+        "loading_a_named_session_in_a_read_only_window_leaves_every_tab_clean",
+        "named_sessions_and_automatic_sessions_do_not_overwrite_each_other",
+    ] {
+        assert!(app.contains(test), "缺少命名会话应用层测试：{test}");
+    }
+    assert!(
+        app.contains("fn save_named_session")
+            && app.contains("fn load_named_session")
+            && app.contains("fn apply_session_to_window"),
+        "app.rs 必须把保存 / 加载 / 会话应用三件事分开接线"
+    );
+
+    let tests = read("crates/shell/src/named_session/tests.rs");
+    for test in [
+        "save_then_list_then_load_round_trips_the_whole_session",
+        "unsafe_names_are_rejected_with_visible_reasons",
+        "duplicate_names_need_an_explicit_overwrite",
+        "missing_corrupt_oversized_and_rootless_sessions_have_distinct_reasons",
+        "export_is_byte_identical_and_imports_back",
+        "a_corrupt_import_never_touches_an_existing_session_or_the_workspace_store",
+        "the_file_count_and_tab_count_caps_are_visible",
+    ] {
+        assert!(tests.contains(test), "缺少命名会话纯逻辑测试：{test}");
+    }
+
+    // 文档：README 能力表 + USER-MANUAL 会话章节 + ROADMAP E2 状态 + CHANGELOG。
+    let readme = read("README.md");
+    let row = readme
+        .lines()
+        .find(|line| line.starts_with('|') && line.contains("命名会话"))
+        .expect("README 能力表必须有一行命名会话（E2）");
+    for needle in ["已实现", "E2", "导入", "导出", "50"] {
+        assert!(row.contains(needle), "README 命名会话行缺少 `{needle}`：{row}");
+    }
+    let manual = read("docs/USER-MANUAL.md");
+    assert!(
+        manual.contains("命名会话") && manual.contains("导入") && manual.contains("导出"),
+        "USER-MANUAL 必须写清命名会话的保存 / 加载 / 导入 / 导出"
+    );
+    let roadmap = read("ROADMAP.md");
+    assert!(
+        roadmap.contains("E2 已交付") || roadmap.contains("E2 命名会话已交付"),
+        "ROADMAP §4.5 必须记录 E2 的状态"
+    );
+    let changelog = read("CHANGELOG.md");
+    assert!(
+        changelog.contains("命名会话") && changelog.contains("E2"),
+        "CHANGELOG 必须记录 E2 命名会话"
+    );
+}

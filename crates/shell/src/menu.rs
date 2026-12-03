@@ -186,7 +186,7 @@ pub enum MenuEntry {
     Separator,
 }
 
-static FILE_ITEMS: [MenuEntry; 12] = [
+static FILE_ITEMS: [MenuEntry; 14] = [
     MenuEntry::Command(Command::New),
     MenuEntry::Command(Command::Open),
     MenuEntry::Command(Command::OpenWorkspace),
@@ -195,6 +195,16 @@ static FILE_ITEMS: [MenuEntry; 12] = [
     MenuEntry::Command(Command::Save),
     MenuEntry::Command(Command::SaveAs),
     MenuEntry::Command(Command::Reload),
+    // **切片 E2**：命名会话的两条入口。它们与命令面板同源（同一条 `Command`），
+    // 列表本身由 [`crate::app`] 的画布浮层给出。
+    //
+    // # 为什么不加分隔线
+    //
+    // 「文件」菜单已经到 12 项；再加一条分隔线就 15 项，越过
+    // `the_longest_menu_is_short_enough_to_fit_without_scrolling` 守的 14 项上界。
+    // 两条会话命令贴着「重新载入」放，语义上同属「把文件集合读/写一遍」。
+    MenuEntry::Command(Command::SaveNamedSession),
+    MenuEntry::Command(Command::OpenNamedSession),
     MenuEntry::Separator,
     MenuEntry::Command(Command::CloseTab),
     MenuEntry::Separator,
@@ -912,6 +922,40 @@ mod tests {
         assert_eq!(mnemonic_for_vk(0x73), None, "VK_F4 不是 Alt+S");
         assert_eq!(mnemonic_for_vk(0x70), None, "VK_F1 不是 Alt+P");
         assert_eq!(mnemonic_for_vk(0x1B), None, "Esc 不是助记键");
+    }
+
+    /// **切片 E2**：命名会话的列表入口在「文件」菜单与命令面板**同源**。
+    ///
+    /// 命令面板的行来自 `commands::table()`（`PaletteState::refilter`），菜单项来自
+    /// 静态 `FILE_ITEMS`。两者都写同一个 `Command` 变体，动作路径是 `Command::ops()`
+    /// —— 这条测试把它们钉在一起，防止「菜单有、面板没有」（或反过来）。
+    #[test]
+    fn named_session_entries_are_shared_by_the_file_menu_and_the_palette() {
+        for command in [
+            Command::SaveNamedSession,
+            Command::OpenNamedSession,
+        ] {
+            assert!(
+                FILE_ITEMS
+                    .iter()
+                    .any(|entry| matches!(entry, MenuEntry::Command(c) if *c == command)),
+                "{command:?} 必须在文件菜单里"
+            );
+            assert!(
+                commands::table().iter().any(|meta| meta.command == command),
+                "{command:?} 必须在命令面板的表里"
+            );
+        }
+        // 导出 / 导入只在命令面板（文件菜单保持 14 项上界）。
+        for command in [
+            Command::ExportNamedSession,
+            Command::ImportNamedSession,
+        ] {
+            assert!(
+                commands::table().iter().any(|meta| meta.command == command),
+                "{command:?} 必须在命令面板的表里"
+            );
+        }
     }
 
     #[test]

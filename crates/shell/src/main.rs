@@ -180,6 +180,9 @@ mod quickopen;
 // 是一条能红的断言（`recent::RECENT_READS` 计数器，与前三者各算各的）。
 mod recent;
 mod session;
+/// **ROADMAP 切片 E2**：命名会话（保存 / 加载 / 列表 / 导入 / 导出）。
+/// 纯逻辑模块：零 Win32、零 `HWND`、零 `WindowRun`；`app.rs` 只接线。
+mod named_session;
 mod reload;
 mod recovery;
 // **阶段四 2.2**：替换预览的只读标签页 —— 把真 hunk 写成一份 `*.diff` 快照。

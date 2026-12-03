@@ -164,3 +164,15 @@ fn different_workspaces_have_different_files() {
     assert_eq!(load_for(&first).unwrap().workspace, first);
     assert_eq!(load_for(&second).unwrap().workspace, second);
 }
+
+/// **ROADMAP 切片 E2**：命名会话在 `sessions\named\`，与自动会话的文件**不重叠**。
+#[test]
+fn named_sessions_live_below_sessions_but_apart_from_the_automatic_ones() {
+    let store = projectdocs_testutil::TempDir::new("shell/session", "named-layout");
+    let _override = crate::test_support::override_directory("session", store.path());
+    let named = named_directory().unwrap();
+    assert_eq!(named, store.path().join("sessions").join("named"));
+    assert_eq!(file_for(Path::new(r"C:\work")).unwrap().parent().unwrap(), store.path().join("sessions"));
+    assert_eq!(named.parent().unwrap(), store.path().join("sessions"));
+    assert_ne!(named, store.path().join("sessions"), "命名会话不能与自动会话同层");
+}

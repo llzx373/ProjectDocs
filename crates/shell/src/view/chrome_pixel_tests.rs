@@ -888,3 +888,74 @@ fn body_context_popup_paints_background_reasons_and_an_empty_check_column() {
         "勾选列不该有 ✓ / ●"
     );
 }
+
+// ══════════════════════════════════════════════════════════════════════════
+// 切片 E2：命名会话的菜单入口
+// ══════════════════════════════════════════════════════════════════════════
+
+/// **切片 E2**：「文件」菜单里的两条命名会话命令真的画出来了；没有文件标签时
+/// 「保存命名会话…」禁用，并把原因画在行右端。
+#[test]
+fn file_popup_paints_named_session_rows_and_their_disabled_reason() {
+    let theme = Theme::ALL[0];
+    let status = to_wide("ok");
+    let rows = vec![row("body")];
+    let ctx = crate::commands::CommandContext {
+        has_doc: true,
+        tab_count: 1,
+        session_tabs: 2,
+        ..crate::commands::CommandContext::default()
+    };
+    let band = popup_band(640, 400, 0, &ctx);
+    let popup = band.popup.as_ref().unwrap();
+    let popup_bg = rgb(theme.ui.menu_popup_bg);
+    let find = |command| {
+        popup
+            .rows
+            .iter()
+            .zip(&popup.layout.rows)
+            .find(|(row, _)| row.command == Some(command))
+            .map(|(row, rect)| (row, rect.rect))
+            .expect("文件菜单里必须有这条命令")
+    };
+    let (save_row, save_rect) = find(crate::commands::Command::SaveNamedSession);
+    let (open_row, open_rect) = find(crate::commands::Command::OpenNamedSession);
+    assert!(save_row.enabled && open_row.enabled);
+    let frame = blank_with_chrome(&theme, &status, &rows, &band);
+    let (canvas, _) = render(&frame, 640, 400);
+    for (label, rect) in [("保存命名会话", save_rect), ("打开命名会话", open_rect)] {
+        assert!(
+            ink(&canvas, (rect.left, rect.top, rect.right, rect.bottom), popup_bg) > 10,
+            "{label} 的文字没有画出来"
+        );
+    }
+
+    // 没有文件标签：保存项禁用，行右端是原因（与状态栏同源）。
+    let empty = crate::commands::CommandContext {
+        has_doc: true,
+        tab_count: 1,
+        session_tabs: 0,
+        ..crate::commands::CommandContext::default()
+    };
+    let band = popup_band(640, 400, 0, &empty);
+    let popup = band.popup.as_ref().unwrap();
+    let (save_row, save_rect) = popup
+        .rows
+        .iter()
+        .zip(&popup.layout.rows)
+        .find(|(row, _)| row.command == Some(crate::commands::Command::SaveNamedSession))
+        .map(|(row, rect)| (row, rect.rect))
+        .expect("文件菜单里必须有保存命名会话");
+    assert!(!save_row.enabled);
+    assert!(
+        crate::menu::right_text(save_row).contains("没有可保存的文件标签"),
+        "禁用原因：{}",
+        crate::menu::right_text(save_row)
+    );
+    let frame = blank_with_chrome(&theme, &status, &rows, &band);
+    let (canvas, _) = render(&frame, 640, 400);
+    assert!(
+        ink(&canvas, (save_rect.left, save_rect.top, save_rect.right, save_rect.bottom), popup_bg) > 10,
+        "禁用项的文字与原因也要画出来"
+    );
+}

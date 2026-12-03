@@ -186,6 +186,14 @@ pub enum Command {
     ReinterpretAsLatin1,
     /// **切片 D4**：只换解码器，按 UTF-16 LE 读（不写盘）。
     ReinterpretAsUtf16Le,
+    /// **ROADMAP 切片 E2**：把当前标签集合保存成一个命名会话。
+    SaveNamedSession,
+    /// **切片 E2**：打开命名会话列表并加载选中项。
+    OpenNamedSession,
+    /// **切片 E2**：把当前标签集合导出到用户指定路径（同一 v2 会话文本格式）。
+    ExportNamedSession,
+    /// **切片 E2**：从用户指定路径导入一份会话文本成命名会话。
+    ImportNamedSession,
 }
 
 /// 一个键位组合（虚拟键码 + 三个修饰键）。
@@ -370,7 +378,7 @@ pub fn meta(command: Command) -> &'static CommandMeta {
 /// `Home`=0x24，`End`=0x23，`↑`=0x26，`↓`=0x28，`F3`=0x72，`F4`=0x73，
 /// `F6`=0x75。`Alt+F4` 的真实路径是 `WM_SYSKEYDOWN` → `DefWindowProcW`，
 /// 这里保留它只是为了菜单显示（`key` 是 `None`，见 [`Command::Quit`] 的条目）。
-static TABLE: [CommandMeta; 71] = [
+static TABLE: [CommandMeta; 75] = [
     CommandMeta {
         command: Command::SaveEncodingUtf8,
         label: "保存格式：编码 UTF-8",
@@ -881,6 +889,36 @@ static TABLE: [CommandMeta; 71] = [
         key: None,
         in_search_only: false,
     },
+    // **ROADMAP 切片 E2**：命名会话。四条都没有快捷键：它们是会话管理动作。
+    // 两条进「文件」菜单、四条都在命令面板（同一张表 → 菜单与面板同源）。
+    CommandMeta {
+        command: Command::SaveNamedSession,
+        label: "保存命名会话…",
+        accel: "",
+        key: None,
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::OpenNamedSession,
+        label: "打开命名会话…",
+        accel: "",
+        key: None,
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::ExportNamedSession,
+        label: "导出当前会话…",
+        accel: "",
+        key: None,
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::ImportNamedSession,
+        label: "导入命名会话…",
+        accel: "",
+        key: None,
+        in_search_only: false,
+    },
 ];
 
 /// 一张命令现在能不能用的**纯数据**快照。
@@ -948,6 +986,11 @@ pub struct CommandContext {
     pub comment: bool,
     /// **切片 D1**：当前文档有真实路径（无标题缓冲没有）。
     pub has_path: bool,
+    /// **切片 E2**：当前窗口里**会进会话**的文件标签数。
+    ///
+    /// 无标题缓冲与跨文件替换的一次性预览不进会话（`session_of` 的判据），所以
+    /// 「保存 / 导出命名会话」只看这个数，而不是 `tab_count`。
+    pub session_tabs: usize,
 }
 
 /// 这条命令现在可用吗。
@@ -1026,6 +1069,11 @@ pub fn enabled(command: Command, ctx: &CommandContext) -> bool {
         | Command::ReinterpretAsGb18030
         | Command::ReinterpretAsLatin1
         | Command::ReinterpretAsUtf16Le => ctx.has_doc,
+        // ── 切片 E2：命名会话 ───────────────────────────────────────────
+        // 保存 / 导出要有**能进会话的文件标签**；打开列表 / 导入不依赖当前窗口
+        // （空窗口也能导入一份，但导入不会自动加载 —— 那要用户再点一次）。
+        Command::SaveNamedSession | Command::ExportNamedSession => ctx.session_tabs > 0,
+        Command::OpenNamedSession | Command::ImportNamedSession => true,
     }
 }
 
@@ -1113,6 +1161,10 @@ pub fn disabled_reason(command: Command, ctx: &CommandContext) -> Option<&'stati
         | Command::ReinterpretAsGb18030
         | Command::ReinterpretAsLatin1
         | Command::ReinterpretAsUtf16Le => "没有当前文档",
+        // **切片 E2**：会话只收有路径的文件标签。
+        Command::SaveNamedSession | Command::ExportNamedSession => {
+            "没有可保存的文件标签（无标题标签不进会话）"
+        }
         _ => "当前没有可用的文档",
     })
 }
@@ -1306,6 +1358,11 @@ impl Command {
                     projectdocs_text::Encoding::Utf16Le,
                 ))]
             }
+            // ── 切片 E2：命名会话（菜单 / 命令面板同一条动作路径）──
+            Command::SaveNamedSession => vec![ScrollOp::NamedSessionSavePrompt],
+            Command::OpenNamedSession => vec![ScrollOp::NamedSessionOpenList],
+            Command::ExportNamedSession => vec![ScrollOp::NamedSessionExport],
+            Command::ImportNamedSession => vec![ScrollOp::NamedSessionImport],
         }
     }
 }
@@ -1417,7 +1474,7 @@ mod tests {
     #[test]
     fn every_command_has_exactly_one_row_and_at_least_one_op() {
         // 加一个命令而忘了给表 / `ops()` 时，这里会红。
-        assert_eq!(TABLE.len(), 71);
+        assert_eq!(TABLE.len(), 75);
         let mut seen = Vec::new();
         for m in table() {
             assert!(
@@ -1468,7 +1525,11 @@ mod tests {
                     | Command::ReinterpretAsUtf8
                     | Command::ReinterpretAsGb18030
                     | Command::ReinterpretAsLatin1
-                    | Command::ReinterpretAsUtf16Le => {
+                    | Command::ReinterpretAsUtf16Le
+                    | Command::SaveNamedSession
+                    | Command::OpenNamedSession
+                    | Command::ExportNamedSession
+                    | Command::ImportNamedSession => {
                         assert!(m.accel.is_empty(), "{:?} 不该有显示加速键", m.command)
                     }
                     Command::SaveEncodingUtf8
@@ -1556,6 +1617,8 @@ mod tests {
             Command::ConvertToUtf8, Command::ConvertToUtf8Bom, Command::ConvertToUtf16Le,
             Command::ConvertToUtf16Be, Command::ReinterpretAsUtf8, Command::ReinterpretAsGb18030,
             Command::ReinterpretAsLatin1, Command::ReinterpretAsUtf16Le,
+            Command::SaveNamedSession, Command::OpenNamedSession,
+            Command::ExportNamedSession, Command::ImportNamedSession,
         ];
         assert_eq!(all.len(), TABLE.len());
         for c in all {
@@ -1578,7 +1641,10 @@ mod tests {
         c.multi_cursor = true;
         c.search_open = true;
         c.search_has_query = true;
+        c.session_tabs = 2;
         assert!(enabled(Command::Save, &c));
+        assert!(enabled(Command::SaveNamedSession, &c), "有两个文件标签就能命名保存");
+        assert!(enabled(Command::OpenNamedSession, &c), "列表永远可打开");
         assert!(enabled(Command::CloseTab, &c));
         assert!(enabled(Command::Undo, &c));
         assert!(enabled(Command::Cut, &c));

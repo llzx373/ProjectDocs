@@ -75,8 +75,18 @@ fn base() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("ProjectDocs"))
 }
 
-fn directory() -> Option<PathBuf> {
+pub(crate) fn directory() -> Option<PathBuf> {
     Some(base()?.join("sessions"))
+}
+
+/// **ROADMAP 切片 E2**：命名会话的目录（`sessions\named\`）。
+///
+/// 命名会话与按工作区自动保存的会话**物理隔离**：自动会话是
+/// `sessions\<工作区哈希>.txt` 与 `sessions\last.txt`，命名会话全部在
+/// `sessions\named\` 下。这样「命名会话数量上限 / 列表」永远不会把自动会话文件
+/// 算进去，命名会话也不会覆盖某个工作区的自动快照。
+pub fn named_directory() -> Option<PathBuf> {
+    Some(directory()?.join("named"))
 }
 
 fn last_file() -> Option<PathBuf> {
@@ -358,7 +368,12 @@ pub fn save_at(path: &Path, session: &Session) -> Result<(), String> {
     write_atomic(path, text(session).as_bytes())
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+/// **ROADMAP 切片 E2**：把一段会话文本原子写到任意路径（命名会话的导入 / 导出
+/// 与自动会话共用同一条临时文件 + 原子替换路径）。
+///
+/// 与 [`save_at`] 的区别只有「写什么」：这里不重新序列化，用来保证导入 / 导出的
+/// 文本与内部格式**逐字相同**（复制一份会话文件再去导入，字节不变）。
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write;
     let parent = path
         .parent()

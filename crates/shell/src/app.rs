@@ -1498,80 +1498,150 @@ impl SearchBar {
 }
 
 /// `Ctrl+G` 输入条的状态（极简：只收数字，Enter 确认、Esc 取消）。
+///
+/// # 切片 E2：同一个输入条也用来给命名会话起名字
+///
+/// 两种模式的差别全部集中在 [`PromptKind`] 里：收哪些字符、显示哪句提示、`Enter`
+/// 之后做什么。窗口过程只认「输入条开着」（`AppState::prompt.is_some()`），所以
+/// 键盘拦截、字符路由与绘制**一行都没改**。
 #[derive(Debug, Clone, Default)]
 struct PromptState {
-    /// 已输入的数字（十进制字符串；空 = 还没输入）。
-    digits: String,
+    /// **切片 E2**：这个输入条在问什么。
+    kind: PromptKind,
+    /// 已输入的文本（跳转行只收十进制数字）。
+    text: String,
+    /// **切片 E2**：上一次尝试失败的原因（重名 / 非法名字 / 空会话）。
+    ///
+    /// 它画在输入条里，输入条因此**不会被一次失败关掉** —— 用户看得见原因，
+    /// 可以直接改名字或再按一次 `Enter` 覆盖。
+    notice: Option<String>,
     /// 输入条上要显示的文字（含提示语），每次按键重算。
     display: Vec<u16>,
+}
+
+/// **切片 E2**：输入条的两种用途。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum PromptKind {
+    /// `Ctrl+G`：跳转到行（只收数字）。
+    #[default]
+    GotoLine,
+    /// 保存命名会话：给会话起名字（收可打印字符）。
+    SessionName,
 }
 
 impl PromptState {
     /// 提示语：`跳转到行：[___]`。
     const HINT: &'static str = "跳转到行：";
+    /// **切片 E2**：命名会话的提示语。
+    const NAME_HINT: &'static str = "保存命名会话（名字）：";
 
     /// 新建一个空的输入条。
     fn new() -> Self {
-        Self {
-            digits: String::new(),
-            display: view::to_wide(Self::HINT),
-        }
+        Self::with_kind(PromptKind::GotoLine, String::new())
     }
 
-    /// 追加一个字符（非数字一律忽略）。
-    ///
-    /// 返回 `true` 表示内容变了（需要重画输入条）。
+    /// **切片 E2**：新建设置了默认名字的命名会话输入条。
+    fn new_session_name(default: &str) -> Self {
+        Self::with_kind(PromptKind::SessionName, default.to_string())
+    }
+
+    fn with_kind(kind: PromptKind, text: String) -> Self {
+        let mut state = Self {
+            kind,
+            text,
+            notice: None,
+            display: Vec::new(),
+        };
+        state.refresh();
+        state
+    }
+
+    /// 追加一个字符。返回 `true` 表示内容变了（需要重画输入条）。
     fn push(&mut self, ch: char) -> bool {
-        if !ch.is_ascii_digit() {
-            return false;
+        match self.kind {
+            PromptKind::GotoLine => {
+                if !ch.is_ascii_digit() {
+                    return false;
+                }
+                // 上界：u64 的十进制是 20 位。超了就忽略，而不是让数字饱和成一个假行号。
+                if self.text.len() >= 20 {
+                    return false;
+                }
+                // 前导 0 没有意义（除了单独一个 "0"）。
+                if self.text.is_empty() && ch == '0' {
+                    self.text.push('0');
+                } else if self.text == "0" {
+                    self.text.clear();
+                    self.text.push(ch);
+                } else {
+                    self.text.push(ch);
+                }
+            }
+            PromptKind::SessionName => {
+                // 控制字符不进名字；128 是「一定超过校验上界（64）」的输入上界 ——
+                // 超长的名字要在按 Enter 时给出可见原因，而不是让键盘悄悄吞字符。
+                if ch.is_control() || self.text.chars().count() >= 128 {
+                    return false;
+                }
+                self.text.push(ch);
+            }
         }
-        // 上界：u64 的十进制是 20 位。超了就忽略，而不是让数字饱和成一个假行号。
-        if self.digits.len() >= 20 {
-            return false;
-        }
-        // 前导 0 没有意义（除了单独一个 "0"）。
-        if self.digits.is_empty() && ch == '0' {
-            self.digits.push('0');
-        } else if self.digits == "0" {
-            self.digits.clear();
-            self.digits.push(ch);
-        } else {
-            self.digits.push(ch);
-        }
+        self.notice = None;
         self.refresh();
         true
     }
 
     /// 退格。返回 `true` 表示内容变了。
     fn backspace(&mut self) -> bool {
-        if self.digits.pop().is_some() {
+        if self.text.pop().is_some() {
+            self.notice = None;
             self.refresh();
             return true;
         }
         false
     }
 
-    /// 重算显示文字：`跳转到行：123▏`。
+    /// 重算显示文字：`跳转到行：123▏` / `保存命名会话（名字）：工作区 A▏`。
     ///
     /// 末尾那个 `▏` 是**静态光标**：没有真正的插入符闪烁（那要 `SetTimer` + 两次重绘），
     /// 一个竖线字符已经足够告诉用户「这里在等你打字」。
     fn refresh(&mut self) {
-        let mut s = String::with_capacity(Self::HINT.len() + self.digits.len() + 2);
-        s.push_str(Self::HINT);
-        if self.digits.is_empty() {
-            s.push_str("（输入行号，Enter 确认，Esc 取消）");
+        let hint = match self.kind {
+            PromptKind::GotoLine => Self::HINT,
+            PromptKind::SessionName => Self::NAME_HINT,
+        };
+        let mut s = String::with_capacity(hint.len() + self.text.len() + 32);
+        s.push_str(hint);
+        if self.text.is_empty() {
+            s.push_str(match self.kind {
+                PromptKind::GotoLine => "（输入行号，Enter 确认，Esc 取消）",
+                PromptKind::SessionName => "（输入名字，Enter 保存，Esc 取消）",
+            });
         } else {
-            s.push_str(&self.digits);
+            s.push_str(&self.text);
         }
         s.push('▏');
+        if let Some(notice) = self.notice.as_deref() {
+            s.push_str("  ⚠ ");
+            s.push_str(notice);
+        }
         self.display = view::to_wide(&s);
+    }
+
+    /// 设置一条可见原因（输入条保持打开）。
+    fn set_notice(&mut self, notice: String) {
+        self.notice = Some(notice);
+        self.refresh();
     }
 
     /// 解析成 0 基行号（None = 还没输入）。
     ///
     /// 用户输入的是 **1 基**行号（`1000000` = 第 100 万行），转成 0 基减 1。
     fn target_line(&self) -> Option<u64> {
-        self.digits.parse::<u64>().ok().map(|n| n.saturating_sub(1))
+        if self.kind != PromptKind::GotoLine {
+            return None;
+        }
+        self.text.parse::<u64>().ok().map(|n| n.saturating_sub(1))
     }
 }
 
@@ -1963,6 +2033,13 @@ pub struct WindowRun {
     /// 与 `reload_confirm` 同一条纪律：`run_op` 开头会把「不是同一个动作」的
     /// 这一类确认清掉，于是「预览 → 确认」不可能跨动作配对。
     pub encoding_pending: Option<crate::encoding_ops::Plan>,
+    /// **切片 E2**：命名会话的「同名覆盖」二次确认。
+    ///
+    /// 输入条第一次 `Enter` 用 `overwrite = false` 调 `named_session::save`；
+    /// 撞到 `Error::Exists` 就把名字记在这里，**同一个名字**再按 `Enter` 才以
+    /// `overwrite = true` 重试。任何别的动作都会在 `run_op` 开头清掉它 ——
+    /// 与 `reload_confirm` / `encoding_pending` 同一条纪律。
+    pub named_confirm: Option<String>,
     /// **FR-2.3**：`Alt+拖动` 列选择的锚点 `(缓冲行, 屏幕列)`。
     ///
     /// 只描述**这一次鼠标拖动**，不属于任何文档；下一次非 Alt 单击时清空。
@@ -2395,13 +2472,17 @@ impl OutlineState {
     }
 }
 
-/// **D06**：最小命令面板的状态（查询 + 过滤后的命令 + 选中项）。
+/// **D06**：最小命令面板的状态（查询 + 过滤后的行 + 选中项）。
 pub(crate) struct PaletteState {
     query: String,
     rows: Vec<crate::commands::Command>,
     /// **E16**：语言选择模式（行来自 `lang_rows` 而不是命令表）。
     languages: bool,
     lang_rows: Vec<projectdocs_text::Lang>,
+    /// **切片 E2**：命名会话列表模式（行是磁盘上的名字，不是静态命令）。
+    named: bool,
+    named_all: Vec<String>,
+    named_rows: Vec<String>,
     selected: usize,
     scroll: usize,
 }
@@ -2413,6 +2494,9 @@ impl PaletteState {
             rows: Vec::new(),
             languages: false,
             lang_rows: Vec::new(),
+            named: false,
+            named_all: Vec::new(),
+            named_rows: Vec::new(),
             selected: 0,
             scroll: 0,
         };
@@ -2426,6 +2510,26 @@ impl PaletteState {
             rows: Vec::new(),
             languages: true,
             lang_rows: Vec::new(),
+            named: false,
+            named_all: Vec::new(),
+            named_rows: Vec::new(),
+            selected: 0,
+            scroll: 0,
+        };
+        s.refilter();
+        s
+    }
+
+    /// **切片 E2**：命名会话列表模式。
+    fn new_named(names: Vec<String>) -> Self {
+        let mut s = Self {
+            query: String::new(),
+            rows: Vec::new(),
+            languages: false,
+            lang_rows: Vec::new(),
+            named: true,
+            named_all: names,
+            named_rows: Vec::new(),
             selected: 0,
             scroll: 0,
         };
@@ -2435,6 +2539,21 @@ impl PaletteState {
 
     fn refilter(&mut self) {
         let needle = self.query.to_lowercase();
+        if self.named {
+            self.named_rows = self
+                .named_all
+                .iter()
+                .filter(|name| needle.is_empty() || name.to_lowercase().contains(&needle))
+                .cloned()
+                .collect();
+            if self.named_rows.is_empty() {
+                self.selected = 0;
+            } else {
+                self.selected = self.selected.min(self.named_rows.len() - 1);
+            }
+            self.follow();
+            return;
+        }
         if self.languages {
             self.lang_rows = projectdocs_text::Lang::all()
                 .filter(|l| needle.is_empty() || l.name().to_lowercase().contains(&needle))
@@ -2491,16 +2610,25 @@ impl PaletteState {
         self.lang_rows.get(self.selected).copied()
     }
 
+    /// **切片 E2**：列表里选中的命名会话。
+    fn selected_named(&self) -> Option<String> {
+        self.named_rows.get(self.selected).cloned()
+    }
+
     fn len(&self) -> usize {
-        if self.languages {
+        if self.named {
+            self.named_rows.len()
+        } else if self.languages {
             self.lang_rows.len()
         } else {
             self.rows.len()
         }
     }
 
-    fn label(&self, i: usize) -> Option<&'static str> {
-        if self.languages {
+    fn label(&self, i: usize) -> Option<&str> {
+        if self.named {
+            self.named_rows.get(i).map(String::as_str)
+        } else if self.languages {
             self.lang_rows.get(i).map(|l| l.name())
         } else {
             self.rows
@@ -3672,13 +3800,16 @@ fn refresh_palette(hwnd: HWND, run: &mut WindowRun) {
         .filter_map(|i| p.label(i).map(view::to_wide))
         .collect();
     let selected = p.selected.checked_sub(p.scroll).filter(|i| *i < rows.len());
+    let prompt = if p.named {
+        "命名会话"
+    } else if p.languages {
+        "语言"
+    } else {
+        "命令"
+    };
     let panel = view::QuickPanel {
         layout,
-        prompt: view::to_wide(&format!(
-            "{}：{}",
-            if p.languages { "语言" } else { "命令" },
-            p.query
-        )),
+        prompt: view::to_wide(&format!("{prompt}：{}", p.query)),
         rows,
         selected,
         is_dir: Vec::new(),
@@ -3739,6 +3870,18 @@ fn palette_move(hwnd: HWND, run: &mut WindowRun, delta: i32) {
 
 /// 执行选中的命令。
 fn palette_confirm(hwnd: HWND, run: &mut WindowRun) {
+    if run.palette.as_ref().is_some_and(|p| p.named) {
+        let name = run.palette.as_ref().and_then(|p| p.selected_named());
+        close_palette(hwnd, run);
+        if let Some(name) = name {
+            if let Err(message) = load_named_session(hwnd, run, &name) {
+                // **切片 E2**：加载失败必须**看得见**（状态栏与输入条共用同一句原因）。
+                set_save_status(Some(message));
+                invalidate(hwnd, DirtyRegion::status_only());
+            }
+        }
+        return;
+    }
     if run.palette.as_ref().is_some_and(|p| p.languages) {
         let lang = run.palette.as_ref().and_then(|p| p.selected_language());
         close_palette(hwnd, run);
@@ -9603,6 +9746,7 @@ pub fn run_window(
         quit_after_save: false,
         force_quit: false,
         reload_confirm: false,
+            named_confirm: None,
         encoding_pending: None,
         block_anchor: None,
         backup_found: None,
@@ -13909,6 +14053,14 @@ pub enum ScrollOp {
     /// 第一次只给预览，第二次（同一个 `Op`）才执行 —— 状态机在
     /// `crate::encoding_ops`，本变体只是把「用户按了哪一条」搬过来。
     EncodingOp(crate::encoding_ops::Op),
+    /// **切片 E2**：打开「保存命名会话」的输入条。
+    NamedSessionSavePrompt,
+    /// **切片 E2**：打开命名会话列表（浮层）。
+    NamedSessionOpenList,
+    /// **切片 E2**：把当前标签集合导出到用户指定路径。
+    NamedSessionExport,
+    /// **切片 E2**：从用户指定路径导入一份会话文本。
+    NamedSessionImport,
 }
 
 /// 正文区的一个编辑/导航动作（由 `WM_KEYDOWN` 的虚拟键翻译而来）。
@@ -15578,6 +15730,8 @@ fn command_context(run: &WindowRun) -> crate::commands::CommandContext {
         )
         .is_some(),
         has_path: active.is_some_and(|b| !b.is_untitled()),
+        // **切片 E2**：命名会话只收有路径、非替换预览的标签；与 `session_of` 同源。
+        session_tabs: session_tab_count(run),
     }
 }
 
@@ -16156,6 +16310,10 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
     if !matches!(op, ScrollOp::EncodingOp(_)) {
         run.encoding_pending = None;
     }
+    // **切片 E2**：命名会话的「重名覆盖」只对紧接的那一次 `Confirm` 有效。
+    if !matches!(op, ScrollOp::Confirm) {
+        run.named_confirm = None;
+    }
     match op {
         ScrollOp::Scroll(req) => apply_scroll(hwnd, run, req),
         ScrollOp::OpenPrompt => open_prompt(hwnd),
@@ -16407,6 +16565,11 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
         ScrollOp::BodyContext { x, y } => open_body_context(hwnd, run, x, y),
         ScrollOp::OpenContainingFolder => open_containing_folder(hwnd, run),
         ScrollOp::EncodingOp(op) => encoding_action(hwnd, run, op),
+        // ── 切片 E2：命名会话 ───────────────────────────────────────────
+        ScrollOp::NamedSessionSavePrompt => open_named_save_prompt(hwnd, run),
+        ScrollOp::NamedSessionOpenList => open_named_sessions(hwnd, run),
+        ScrollOp::NamedSessionExport => export_named_session(hwnd, run),
+        ScrollOp::NamedSessionImport => import_named_session(hwnd, run),
     }
     // **阶段六批次 4**：任何动作执行完都把最新可用态交给工具栏。
     // 它自己比较「工具栏看得见的状态」，没变就不重画。
@@ -20082,6 +20245,23 @@ fn set_restore_session(on: bool) {
     RESTORE_SESSION.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// **切片 E2**：当前窗口里**会进会话**的文件标签数。
+///
+/// 判据与 [`session_of`] 的开头逐条相同：无标题、空路径与跨文件替换的一次性
+/// 预览都不进会话。`CommandContext::session_tabs` 读它，于是「保存 / 导出命名
+/// 会话」在只剩一个无标题标签时禁用并说明原因。
+fn session_tab_count(run: &WindowRun) -> usize {
+    run.documents
+        .buffers()
+        .iter()
+        .filter(|buffer| {
+            !buffer.is_untitled()
+                && !buffer.path().as_os_str().is_empty()
+                && !crate::replace_preview::is_preview_path(buffer.path())
+        })
+        .count()
+}
+
 /// **C17**：按工作区收集有路径的标签、真实光标/滚动、可见侧栏、折叠行与书签。
 ///
 /// **切片 A3**：书签在这里从「行首字节偏移」（缓冲内坐标）换成**行号**（会话
@@ -20226,19 +20406,59 @@ pub fn restore_last_session_traced(
     };
     prime_mark(&mut trace, "session_loaded");
     let legacy = session.workspace.as_os_str().is_empty();
-    let mut skipped = 0usize;
+    let report = apply_session_to_window(
+        hwnd,
+        run,
+        &session,
+        legacy.then_some(root.as_path()),
+        false,
+        trace,
+    );
+    if report.skipped > 0 {
+        set_save_status(Some(format!(
+            "会话恢复：跳过 {} 个不存在或不属于当前工作区的文件",
+            report.skipped
+        )));
+        invalidate(hwnd, DirtyRegion::status_only());
+    }
+}
+
+/// **C17 / 切片 E2**：把一份会话应用到窗口，返回真正打开了哪些标签、跳过了几个。
+///
+/// # 为什么自动会话与命名会话共用这一条
+///
+/// | 行为 | 自动会话（`restore_last_session_traced`） | 命名会话（`load_named_session`） |
+/// |---|---|---|
+/// | 打开标签 | 有 | 有 |
+/// | 光标 / 滚动 / 折叠 / 书签 | 有 | 有 |
+/// | 活动标签 | 有 | 有 |
+/// | 侧栏 / 预览 / 大纲 | 只开、不关（启动时的默认状态） | **精确对齐**（`exact_flags`） |
+/// | 旧格式根过滤 | 有（`legacy_root`） | 不需要（命名会话总带根） |
+///
+/// 两份实现会立刻分叉出「自动恢复记住了折叠、命名会话忘了」这类 bug；参数不同
+/// 的地方只有上表两行，其余逐字相同。
+fn apply_session_to_window(
+    hwnd: HWND,
+    run: &mut WindowRun,
+    session: &crate::session::Session,
+    legacy_root: Option<&std::path::Path>,
+    exact_flags: bool,
+    mut trace: Option<&mut StartupTrace>,
+) -> SessionApply {
+    let mut report = SessionApply::default();
     for (session_index, path) in session.paths.iter().enumerate() {
-        if !path.is_file() || (legacy && !path.starts_with(&root)) {
-            skipped += 1;
+        if !path.is_file() || legacy_root.is_some_and(|root| !path.starts_with(root)) {
+            report.skipped += 1;
             continue;
         }
         let text = path.to_string_lossy().into_owned();
         let _ = open_into_window(hwnd, run, &text, false, true, None, false);
         prime_mark(&mut trace, "session_tab_opened");
         let Some(index) = run.documents.position_of(path) else {
-            skipped += 1;
+            report.skipped += 1;
             continue;
         };
+        report.opened.push(path.clone());
         let position = session.position(session_index);
         let folded = session.folded_lines(session_index).to_vec();
         if let Some(buffer) = run.documents.buffers_mut().get_mut(index) {
@@ -20280,7 +20500,24 @@ pub fn restore_last_session_traced(
         }
     }
     prime_mark(&mut trace, "session_activated");
-    if session.tree_open && !run.sidebar_open {
+    apply_session_flags(hwnd, run, session, exact_flags);
+    // 逻辑光标/选区已恢复，还需要同步真实像素与括号；不能保留启动时的 caret_px。
+    refollow(hwnd, run, 0);
+    report
+}
+
+/// **切片 E2**：会话里的三个侧栏开关 + minimap。
+///
+/// `exact == false` 只「开」不「关」：启动时侧栏的默认状态由窗口创建那一侧决定，
+/// 旧行为不能因为恢复一个没打开侧栏的会话而被改掉。命名会话是用户**明确点开**的，
+/// 要求与保存时一致，所以走 `exact == true`，两个方向都对齐。
+fn apply_session_flags(
+    hwnd: HWND,
+    run: &mut WindowRun,
+    session: &crate::session::Session,
+    exact: bool,
+) {
+    if session.tree_open != run.sidebar_open && (exact || session.tree_open) {
         toggle_sidebar(hwnd, run);
     }
     if session.outline_open
@@ -20288,17 +20525,240 @@ pub fn restore_last_session_traced(
         && run.documents.active().and_then(|b| b.doc()).is_some()
     {
         open_outline(hwnd, run);
+    } else if exact && !session.outline_open && run.outline.is_some() {
+        close_outline(hwnd, run);
     }
     if session.preview_open && run.preview.is_none() && active_is_markdown(run) {
         open_preview(hwnd, run);
+    } else if exact && !session.preview_open && run.preview.is_some() {
+        close_preview(hwnd, run);
     }
     // **切片 H3**：minimap 开关随会话恢复。它要在 `refollow` **之前**装好 ——
     // 后面那次重排就会按恢复后的右栏宽度算正文列数。
     crate::minimap::set_enabled(session.minimap_open);
-    // 逻辑光标/选区已恢复，还需要同步真实像素与括号；不能保留启动时的 caret_px。
-    refollow(hwnd, run, 0);
-    if skipped > 0 {
-        set_save_status(Some(format!("会话恢复：跳过 {skipped} 个不存在或不属于当前工作区的文件")));
+}
+
+/// **切片 E2**：一次应用会话的可见结果。
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct SessionApply {
+    /// 真正打开（或原本就开着）的标签，**按会话顺序**。
+    opened: Vec<std::path::PathBuf>,
+    /// 不存在 / 不属于工作区而跳过的标签数。
+    skipped: usize,
+}
+
+/// **切片 E2**：保存当前窗口为命名会话。
+///
+/// 返回一句给状态栏的人话（名字、标签数、文件路径）；撞到 20 个标签上界时把
+/// 「实际保存了几个 / 一共几个」写进同一句 —— 截断必须可见。
+fn save_named_session(
+    run: &mut WindowRun,
+    name: &str,
+    overwrite: bool,
+) -> Result<String, crate::named_session::Error> {
+    let total = session_tab_count(run);
+    if total == 0 {
+        return Err(crate::named_session::Error::EmptySession);
+    }
+    let Some(session) = session_of(run) else {
+        return Err(crate::named_session::Error::EmptySession);
+    };
+    let saved = session.paths.len();
+    let path = crate::named_session::save(name, &session, overwrite)?;
+    let mut message = format!(
+        "已保存命名会话「{}」：{saved} 个标签 → {}",
+        name.trim(),
+        path.display()
+    );
+    if total > saved {
+        message.push_str(&format!(
+            "（窗口里共 {total} 个文件标签，会话只保存前 {saved} 个）"
+        ));
+    }
+    Ok(message)
+}
+
+/// **切片 E2**：打开命名会话列表（浮层，与命令面板共用绘制）。
+///
+/// 列表来源只有 [`crate::named_session::list`] 一处；菜单项与命令面板都通过
+/// `Command::OpenNamedSession` 走到这里，于是「菜单里看到的」与「面板里看到的」
+/// 不可能不同。
+fn open_named_sessions(hwnd: HWND, run: &mut WindowRun) {
+    let listing = match crate::named_session::list() {
+        Ok(listing) => listing,
+        Err(error) => {
+            set_save_status(Some(error.message()));
+            invalidate(hwnd, DirtyRegion::status_only());
+            return;
+        }
+    };
+    run.palette = Some(PaletteState::new_named(listing.names.clone()));
+    refresh_palette(hwnd, run);
+    invalidate(hwnd, DirtyRegion::whole());
+    let status = if listing.names.is_empty() {
+        Some("还没有命名会话：用「保存命名会话…」把当前标签集合存成一个".to_string())
+    } else if listing.total > listing.names.len() {
+        Some(format!(
+            "命名会话只列出前 {} 个（共 {} 个）",
+            listing.names.len(),
+            listing.total
+        ))
+    } else {
+        Some(format!(
+            "命名会话：{} 个（↑↓ 选择，Enter 加载，Esc 关闭）",
+            listing.names.len()
+        ))
+    };
+    if let Some(status) = status {
+        set_save_status(Some(status));
+        invalidate(hwnd, DirtyRegion::status_only());
+    }
+}
+
+/// **切片 E2**：加载命名会话。
+///
+/// # 与自动会话的关系
+///
+/// 这里**不读也不写** `session::load_for` / `last.txt`；自动会话的「显式改根不混入
+/// 旧工作区」语义不受影响。命名会话携带自己的根：根与当前工作区不同时，按一次
+/// **显式**的「打开工作区」切换过去（与 `文件 > 打开工作区…` 同一条路径）。
+///
+/// # 不关闭已有标签
+///
+/// 加载只**打开并前移**会话里的标签，绝不静默关掉用户窗口里别的标签（那可能带着
+/// 未保存内容）。无标题 / 额外标签留在后面，状态栏的报告里不出现它们。
+fn load_named_session(
+    hwnd: HWND,
+    run: &mut WindowRun,
+    name: &str,
+) -> Result<String, String> {
+    let session = crate::named_session::load(name).map_err(|error| error.message())?;
+    let same_root = crate::workspace::Workspace::new(&session.workspace).root()
+        == run.workspace.root();
+    if !same_root {
+        open_workspace(hwnd, run, &session.workspace).map_err(|message| {
+            format!(
+                "加载命名会话「{}」时无法切换到工作区：{message}",
+                name.trim()
+            )
+        })?;
+    }
+    let report = apply_session_to_window(hwnd, run, &session, None, true, None);
+    reorder_to_session_order(run, &report.opened);
+    // 活动项按**会话里的路径**找回；它被跳过时落到最后一个真正打开的标签。
+    let active_path = session
+        .paths
+        .get(session.active)
+        .filter(|path| report.opened.iter().any(|opened| opened == *path))
+        .or_else(|| report.opened.last());
+    if let Some(path) = active_path {
+        if let Some(index) = run.documents.position_of(path) {
+            activate_document(hwnd, run, index);
+        }
+    }
+    refresh_tabs(run);
+    let mut message = format!(
+        "已加载命名会话「{}」：{} 个标签",
+        name.trim(),
+        report.opened.len()
+    );
+    if report.skipped > 0 {
+        message.push_str(&format!(
+            "；跳过 {} 个不存在的文件（会话文件没有改动）",
+            report.skipped
+        ));
+    }
+    set_save_status(Some(message.clone()));
+    invalidate(hwnd, DirtyRegion::status_only());
+    Ok(message)
+}
+
+/// **切片 E2**：把会话里的标签按会话顺序移到最前面。
+///
+/// 用 `Documents::move_buffer`（活动标签按**文件**跟随），于是「保存时 A B C、
+/// 加载后前三个也是 A B C」不再依赖窗口里原本的标签顺序。不在会话里的标签
+/// （无标题 / 其它文件）原样留在后面。
+fn reorder_to_session_order(run: &mut WindowRun, opened: &[std::path::PathBuf]) -> usize {
+    let mut moved = 0usize;
+    for (target, path) in opened.iter().enumerate() {
+        let Some(index) = run.documents.position_of(path) else {
+            continue;
+        };
+        if index != target && run.documents.move_buffer(index, target) {
+            moved += 1;
+        }
+    }
+    moved
+}
+
+/// **切片 E2**：导出**当前标签集合**到用户指定路径（系统「另存为」对话框）。
+///
+/// 导出的就是 `named_session::write_export` 写出的 v2 文本；把它复制到任何地方、
+/// 或再导入回来，都按同一份格式解析。
+fn export_named_session(hwnd: HWND, run: &mut WindowRun) {
+    if run.asking_close || run.close_session.is_some() {
+        return;
+    }
+    let total = session_tab_count(run);
+    let Some(session) = session_of(run) else {
+        set_save_status(Some(
+            crate::named_session::Error::EmptySession.message(),
+        ));
+        invalidate(hwnd, DirtyRegion::status_only());
+        return;
+    };
+    let saved = session.paths.len();
+    // 系统对话框跑自己的消息循环：与另存为同一条看门狗豁免。
+    let _pause = crate::crash::pause_watchdog();
+    let Some(target) = crate::savedialog::pick_session(hwnd, run.workspace.root()) else {
+        return;
+    };
+    let status = match crate::named_session::write_export(&target, &session) {
+        Ok(()) => {
+            let mut status = format!("已导出当前会话 → {}", target.display());
+            if total > saved {
+                status.push_str(&format!(
+                    "（窗口里共 {total} 个文件标签，只导出前 {saved} 个）"
+                ));
+            }
+            status
+        }
+        Err(error) => error.message(),
+    };
+    set_save_status(Some(status));
+    invalidate(hwnd, DirtyRegion::status_only());
+}
+
+/// **切片 E2**：从用户指定路径导入一份会话文本成命名会话。
+///
+/// 名字取文件名（不含扩展名），同名校验与保存共用 `named_session::import`。
+/// 导入**不会**自动加载；加载仍要用户从列表里点一次（避免「导入一个陌生文件
+/// 就替换屏幕」）。
+fn import_named_session(hwnd: HWND, run: &mut WindowRun) {
+    if run.asking_close || run.close_session.is_some() {
+        return;
+    }
+    let _pause = crate::crash::pause_watchdog();
+    let Some(source) = projectdocs_platform::open_file_dialog(hwnd) else {
+        return;
+    };
+    let name = source
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let status = match crate::named_session::import(&source, &name, false) {
+        Ok(path) => format!(
+            "已导入命名会话「{}」→ {}（在「打开命名会话…」里加载）",
+            name,
+            path.display()
+        ),
+        Err(error) => error.message(),
+    };
+    set_save_status(Some(status));
+    // 列表开着时刷新它，让刚导入的名字立刻出现。
+    if run.palette.as_ref().is_some_and(|palette| palette.named) {
+        open_named_sessions(hwnd, run);
+    } else {
         invalidate(hwnd, DirtyRegion::status_only());
     }
 }
@@ -20615,21 +21075,101 @@ fn prompt_backspace(hwnd: HWND) {
     }
 }
 
-/// 输入条按 Enter：解析行号并跳转。
+/// 输入条按 `Enter`：跳转行模式解析行号；**切片 E2** 的命名会话模式保存会话。
 ///
 /// **没输入任何数字时按 Enter = 直接关掉**（等同于 Esc）：用户可能是误触 `Ctrl+G`。
 fn confirm_prompt(hwnd: HWND, run: &mut WindowRun) {
-    let target = with_cell(|c| {
+    let Some((kind, text)) = with_cell(|c| {
         c.state
             .as_ref()
             .and_then(|s| s.prompt.as_ref())
-            .and_then(|p| p.target_line())
-    });
-    close_prompt(hwnd);
-    // 没输入任何数字时按 Enter = 直接关掉（用户可能是误触 Ctrl+G）。
-    if let Some(line) = target {
-        apply_scroll(hwnd, run, crate::scroll::ScrollRequest::ToLine(line));
+            .map(|p| (p.kind, p.text.clone()))
+    }) else {
+        return;
+    };
+    match kind {
+        PromptKind::GotoLine => {
+            let target = with_cell(|c| {
+                c.state
+                    .as_ref()
+                    .and_then(|s| s.prompt.as_ref())
+                    .and_then(|p| p.target_line())
+            });
+            close_prompt(hwnd);
+            // 没输入任何数字时按 Enter = 直接关掉（用户可能是误触 Ctrl+G）。
+            if let Some(line) = target {
+                apply_scroll(hwnd, run, crate::scroll::ScrollRequest::ToLine(line));
+            }
+        }
+        PromptKind::SessionName => confirm_named_save(hwnd, run, &text),
     }
+}
+
+/// **切片 E2**：输入条里的名字 → 保存命名会话（失败时输入条**不关**，原因可见）。
+///
+/// # 重名的两步确认
+///
+/// 第一次 `Enter` 用 `overwrite = false`；`named_session::save` 返回
+/// [`crate::named_session::Error::Exists`] 时把名字记进 `WindowRun::named_confirm`，
+/// 再按一次 `Enter` 才以 `overwrite = true` 重试。任何别的动作都会在 `run_op`
+/// 开头清掉这个字段（与 `reload_confirm` / `encoding_pending` 同一条纪律）。
+fn confirm_named_save(hwnd: HWND, run: &mut WindowRun, raw_name: &str) {
+    let name = raw_name.trim().to_string();
+    let overwrite = run.named_confirm.as_deref() == Some(name.as_str());
+    match save_named_session(run, &name, overwrite) {
+        Ok(message) => {
+            run.named_confirm = None;
+            close_prompt(hwnd);
+            set_save_status(Some(message));
+            invalidate(hwnd, DirtyRegion::status_only());
+        }
+        Err(error) => {
+            let message = error.message();
+            run.named_confirm = if matches!(error, crate::named_session::Error::Exists(_)) {
+                Some(name)
+            } else {
+                None
+            };
+            with_cell(|c| {
+                if let Some(s) = c.state.as_mut() {
+                    if let Some(p) = s.prompt.as_mut() {
+                        p.set_notice(message.clone());
+                    }
+                    s.pending = DirtyRegion::body_only();
+                }
+            });
+            set_save_status(Some(message));
+            invalidate(hwnd, DirtyRegion::body_only());
+        }
+    }
+}
+
+/// **切片 E2**：打开「保存命名会话」输入条（默认名字 = 工作区目录名）。
+fn open_named_save_prompt(hwnd: HWND, run: &mut WindowRun) {
+    let tabs = session_tab_count(run);
+    if tabs == 0 {
+        let message = crate::named_session::Error::EmptySession.message();
+        set_save_status(Some(message));
+        invalidate(hwnd, DirtyRegion::status_only());
+        return;
+    }
+    let default = run
+        .workspace
+        .root()
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "会话".to_string());
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.prompt = Some(PromptState::new_session_name(&default));
+            s.pending = DirtyRegion::body_only();
+        }
+    });
+    set_save_status(Some(format!(
+        "保存命名会话：{tabs} 个文件标签（Enter 保存，Esc 取消）"
+    )));
+    invalidate(hwnd, DirtyRegion::body_only());
 }
 
 /// **批次 1.2**：重算标签栏**要画的内容**（标题、活动下标、脏标记），写进
@@ -23644,6 +24184,7 @@ mod tests {
             quit_after_save: false,
             force_quit: false,
             reload_confirm: false,
+            named_confirm: None,
         encoding_pending: None,
             block_anchor: None,
             backup_found: None,
@@ -24357,6 +24898,9 @@ mod tests {
     fn refresh_tree_from_disk_sees_new_files() {
         // **E18**：重新读根目录后，新文件出现在树里。
         let gate = with_cell_test();
+        // 这条测试真的经 `RealFs` 读目录（`tree.open` / `tree.toggle`）；不拿
+        // `real_fs_lock` 时，并行跑的「启动零读目录」会偶发红。
+        let _fs = crate::filetree::real_fs_lock();
         let file = projectdocs_testutil::TempPath::with_ext(
             "shell/app",
             "tree-refresh-open",
@@ -24404,6 +24948,8 @@ mod tests {
     #[test]
     fn tree_watch_overflow_forces_a_refresh_with_a_visible_status() {
         let gate = with_cell_test();
+        // 同上：`tree.open` / `tree.reload` 经 `RealFs` 读目录，必须与「启动零读目录」互斥。
+        let _fs = crate::filetree::real_fs_lock();
         let file = projectdocs_testutil::TempPath::with_ext(
             "shell/app", "tree-overflow-source", ".txt", b"x\n",
         );
@@ -24512,6 +25058,8 @@ mod tests {
     #[test]
     fn tree_keyboard_can_expand_select_open_and_return_to_the_document() {
         let gate = with_cell_test();
+        // 同上：键盘展开 `tree` 会经 `RealFs` 读目录。
+        let _fs = crate::filetree::real_fs_lock();
         let file = projectdocs_testutil::TempPath::with_ext(
             "shell/app",
             "tree-keyboard-source",
@@ -29103,6 +29651,488 @@ mod tests {
         let editor = shortened.documents.active().unwrap().editing.as_ref().unwrap();
         assert!(editor.editor.caret.head <= 4);
         assert!(!shortened.outline.as_ref().unwrap().set.is_folded(1));
+        drop(gate);
+    }
+
+    /// **切片 E2**：命令面板的行来自 `commands::table()`，两条命名会话入口必须在里面。
+    ///
+    /// 与 `menu::tests::named_session_entries_are_shared_by_the_file_menu_and_the_palette`
+    /// 合起来就是「菜单 / 命令面板两处同源」的直接证据：菜单那一侧查 `FILE_ITEMS`，
+    /// 这一侧查面板实际用于过滤的 `rows`。
+    #[test]
+    fn the_command_palette_lists_the_named_session_commands() {
+        let palette = PaletteState::new();
+        for command in [
+            crate::commands::Command::SaveNamedSession,
+            crate::commands::Command::OpenNamedSession,
+            crate::commands::Command::ExportNamedSession,
+            crate::commands::Command::ImportNamedSession,
+        ] {
+            assert!(
+                palette.rows.contains(&command),
+                "{command:?} 必须出现在命令面板里"
+            );
+        }
+    }
+
+    #[test]
+    fn named_sessions_save_then_load_restore_order_positions_folds_and_flags() {
+        // `OUTLINE_READS` 是进程级计数器：这里真读一次，必须与启动路径的零读取断言串行。
+        let _serial = crate::outline::outline_reads_lock();
+        let gate = with_cell_test();
+        // 加载命名会话可能经 `open_workspace` 读目录（`RealFs`）；与「启动零读目录」互斥。
+        let _fs = crate::filetree::real_fs_lock();
+        let _wrap = WrapPrefGuard::new();
+        set_wrap_pref(WrapPref::Off);
+        let _minimap = MinimapGuard::new();
+        let store = projectdocs_testutil::TempDir::new("shell/app", "named-save-store");
+        let _named = crate::test_support::override_directory("named_session", store.path());
+        let root = projectdocs_testutil::TempDir::new("shell/app", "named-save-root");
+        let a = root.write("a.txt", b"alpha\nbeta\ngamma\ndelta\n");
+        let b = root.write("guide.md", b"# A\nbody\n## B\nbody\n");
+        let c = root.write("c.txt", b"one\ntwo\n");
+        let source = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "named-save-source",
+            ".txt",
+            b"source\n",
+        );
+        let mut run = run_with_one_document(&source);
+        open_workspace(run.hwnd, &mut run, root.path()).unwrap();
+        run.documents.active_mut().unwrap().set_untitled(true);
+        for path in [&a, &b, &c] {
+            assert!(open_into_window(
+                run.hwnd,
+                &mut run,
+                &path.to_string_lossy(),
+                false,
+                false,
+                None,
+                false
+            ));
+        }
+        let b_tab = run.documents.position_of(&b).unwrap();
+        activate_document(run.hwnd, &mut run, b_tab);
+        run.documents.active_mut().unwrap().editing.as_mut().unwrap().editor.caret =
+            crate::caret::Caret {
+                anchor: 4,
+                head: 5,
+                goal: None,
+            };
+        apply_scroll(run.hwnd, &mut run, crate::scroll::ScrollRequest::ToLine(1));
+        open_outline(run.hwnd, &mut run);
+        outline_fold_at(run.hwnd, &mut run, 1, Some(true));
+        open_preview(run.hwnd, &mut run);
+        // 打开大纲会按「左侧通道三选一」关掉文件树（`hide_other_sidebars`），
+        // 于是这份会话保存的是 `tree_open = false`。加载时也要把「关着」恢复 ——
+        // 这正是精确对齐的另一半（只开不关是不够的）。
+        crate::minimap::set_enabled(false);
+        assert!(!run.sidebar_open);
+
+        let saved = session_of(&mut run).expect("三个有路径的标签");
+        assert_eq!(saved.paths, vec![a.clone(), b.clone(), c.clone()]);
+        assert_eq!(saved.active, 1);
+        let saved_position = saved.position(saved.active);
+        assert!(saved_position.top_line >= 1, "前提：活动标签已经滚过第一行");
+        assert!(
+            !saved.folded_lines(saved.active).is_empty(),
+            "前提：活动标签里有一个折叠标题"
+        );
+
+        let message = save_named_session(&mut run, "daily", false).unwrap();
+        assert!(message.contains("3 个标签"), "{message}");
+        assert_eq!(
+            crate::named_session::list().unwrap().names,
+            vec!["daily".to_string()],
+            "保存之后列表里必须出现"
+        );
+
+        // 新窗口、同一工作区：加载后顺序 / 活动项 / 光标 / 滚动 / 折叠 / 侧栏 / minimap
+        // 都必须与保存时一致。
+        let mut loaded = run_with_one_document(&source);
+        open_workspace(loaded.hwnd, &mut loaded, root.path()).unwrap();
+        loaded.documents.active_mut().unwrap().set_untitled(true);
+        let message = load_named_session(loaded.hwnd, &mut loaded, "daily").unwrap();
+        assert!(message.contains("3 个标签"), "{message}");
+
+        let order: Vec<std::path::PathBuf> = loaded
+            .documents
+            .buffers()
+            .iter()
+            .take(3)
+            .map(|buffer| buffer.path().to_path_buf())
+            .collect();
+        assert_eq!(order, vec![a, b.clone(), c], "会话里的标签按保存顺序排在最前面");
+        assert_eq!(loaded.documents.active().unwrap().path(), b, "活动项按路径找回");
+        let editor = loaded
+            .documents
+            .active()
+            .unwrap()
+            .editing
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            (editor.editor.caret.anchor, editor.editor.caret.head),
+            (4, 5),
+            "光标 / 选区随会话恢复"
+        );
+        let (top_line, top_seg) = with_cell(|cell| {
+            let state = cell.state.as_ref().unwrap();
+            (state.viewport.top_line, state.viewport.top_seg)
+        });
+        assert_eq!(
+            (top_line, top_seg),
+            (saved_position.top_line, saved_position.top_segment),
+            "滚动位置随会话恢复"
+        );
+        assert!(loaded.preview.is_some(), "预览开关随命名会话恢复");
+        assert!(
+            loaded.outline.as_ref().unwrap().set.is_folded(1),
+            "折叠标题随命名会话恢复"
+        );
+        assert!(!loaded.sidebar_open, "保存时关着的文件树在加载后也得关着");
+        assert!(!crate::minimap::enabled(), "minimap 开关随命名会话恢复");
+        drop(gate);
+    }
+
+    #[test]
+    fn named_session_failures_are_visible_and_leave_the_window_unchanged() {
+        let gate = with_cell_test();
+        // 同上：命名会话加载可能 `open_workspace` → `RealFs` 读目录。
+        let _fs = crate::filetree::real_fs_lock();
+        let _minimap = MinimapGuard::new();
+        let store = projectdocs_testutil::TempDir::new("shell/app", "named-fail-store");
+        let _named = crate::test_support::override_directory("named_session", store.path());
+        let root = projectdocs_testutil::TempDir::new("shell/app", "named-fail-root");
+        let a = root.write("a.txt", b"alpha\nbeta\n");
+        let source = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "named-fail-source",
+            ".txt",
+            b"source\n",
+        );
+        let mut run = run_with_one_document(&source);
+        open_workspace(run.hwnd, &mut run, root.path()).unwrap();
+        run.documents.active_mut().unwrap().set_untitled(true);
+        assert!(open_into_window(
+            run.hwnd,
+            &mut run,
+            &a.to_string_lossy(),
+            false,
+            false,
+            None,
+            false
+        ));
+        save_named_session(&mut run, "ok", false).unwrap();
+        let before_len = run.documents.len();
+        let before_active = run.documents.active().unwrap().path().to_path_buf();
+        let assert_unchanged = |run: &WindowRun| {
+            assert_eq!(run.documents.len(), before_len);
+            assert_eq!(run.documents.active().unwrap().path(), before_active);
+            assert!(
+                run.documents.buffers().iter().all(|buffer| !buffer.is_dirty()),
+                "失败的会话操作不能产生脏状态"
+            );
+        };
+
+        // ① 重名：默认拒绝，原因里写清怎么覆盖；再按一次 Enter（overwrite=true）才成功。
+        let error = save_named_session(&mut run, "ok", false).expect_err("重名必须拒绝");
+        assert!(matches!(error, crate::named_session::Error::Exists(_)), "{error:?}");
+        assert!(error.message().contains("再按一次 Enter 覆盖"), "{}", error.message());
+        assert_unchanged(&run);
+        save_named_session(&mut run, "ok", true).expect("显式覆盖");
+
+        // ② 非法名字：路径分隔符 / 空名字都有可见原因。
+        for bad in ["a/b", "", &"x".repeat(crate::named_session::MAX_NAME_CHARS + 1)] {
+            let error = save_named_session(&mut run, bad, false).expect_err("非法名字必须拒绝");
+            assert!(!error.message().is_empty());
+            assert_unchanged(&run);
+        }
+
+        // ③ 缺文件。
+        std::fs::remove_file(crate::named_session::file_for("ok").unwrap()).unwrap();
+        let message = load_named_session(run.hwnd, &mut run, "ok").expect_err("缺文件必须报错");
+        assert!(message.contains("不存在"), "{message}");
+        assert_unchanged(&run);
+
+        // ④ 损坏：列表里选中它按 Enter，状态栏真的显示原因（不是静默失败）。
+        let broken = crate::named_session::file_for("bad").unwrap();
+        std::fs::create_dir_all(broken.parent().unwrap()).unwrap();
+        std::fs::write(&broken, b"version 2\nworkspace C:\\x\nactive nope\n").unwrap();
+        let message = load_named_session(run.hwnd, &mut run, "bad").expect_err("损坏必须报错");
+        assert!(message.contains("格式损坏"), "{message}");
+        assert_unchanged(&run);
+        open_named_sessions(run.hwnd, &mut run);
+        with_cell(|cell| {
+            let panel = cell.state.as_ref().unwrap().quick.as_ref().expect("列表浮层");
+            assert_eq!(String::from_utf16(&panel.prompt).unwrap(), "命名会话：");
+            let names: Vec<String> = panel
+                .rows
+                .iter()
+                .map(|row| String::from_utf16(row).unwrap())
+                .collect();
+            assert!(names.contains(&"bad".to_string()), "{names:?}");
+        });
+        {
+            let palette = run.palette.as_mut().expect("列表必须打开");
+            palette.selected = palette
+                .named_rows
+                .iter()
+                .position(|name| name == "bad")
+                .expect("列表里必须有 bad");
+        }
+        refresh_palette(run.hwnd, &mut run);
+        palette_confirm(run.hwnd, &mut run);
+        assert!(
+            with_cell(|cell| cell
+                .state
+                .as_ref()
+                .unwrap()
+                .save_status
+                .as_ref()
+                .is_some_and(|status| status.contains("格式损坏"))),
+            "加载失败必须出现在状态栏"
+        );
+
+        // ⑤ 根不存在。
+        let gone = crate::session::Session {
+            workspace: root.path().join("gone-root"),
+            paths: vec![a.clone()],
+            ..crate::session::Session::default()
+        };
+        crate::named_session::save("gone", &gone, false).unwrap();
+        let message = load_named_session(run.hwnd, &mut run, "gone").expect_err("根不存在必须报错");
+        assert!(message.contains("工作区根不存在"), "{message}");
+        assert_unchanged(&run);
+        drop(gate);
+    }
+
+    #[test]
+    fn loading_a_named_session_in_a_read_only_window_leaves_every_tab_clean() {
+        let gate = with_cell_test();
+        // 同上：命名会话加载可能 `open_workspace` → `RealFs` 读目录。
+        let _fs = crate::filetree::real_fs_lock();
+        let _minimap = MinimapGuard::new();
+        let store = projectdocs_testutil::TempDir::new("shell/app", "named-readonly-store");
+        let _named = crate::test_support::override_directory("named_session", store.path());
+        let root = projectdocs_testutil::TempDir::new("shell/app", "named-readonly-root");
+        let a = root.write("a.txt", b"alpha\nbeta\ngamma\n");
+        let b = root.write("b.md", b"# A\nbody\n");
+        let session = crate::session::Session {
+            workspace: root.path().to_path_buf(),
+            paths: vec![a.clone(), b.clone()],
+            active: 1,
+            positions: vec![
+                crate::session::Position {
+                    anchor: 2,
+                    head: 2,
+                    top_line: 1,
+                    top_segment: 0,
+                },
+                crate::session::Position {
+                    anchor: 1,
+                    head: 1,
+                    top_line: 0,
+                    top_segment: 0,
+                },
+            ],
+            folds: vec![Vec::new(), vec![1]],
+            ..crate::session::Session::default()
+        };
+        crate::named_session::save("ro", &session, false).unwrap();
+
+        let source = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "named-readonly-source",
+            ".txt",
+            b"source\n",
+        );
+        let mut run = run_with_one_document(&source);
+        // 只读工作区：与启动时 `reader.default_read_only` / 未解锁编辑同一条路径。
+        run.edit_allowed = false;
+        open_workspace(run.hwnd, &mut run, root.path()).unwrap();
+        run.documents.active_mut().unwrap().set_untitled(true);
+        let message = load_named_session(run.hwnd, &mut run, "ro").unwrap();
+        assert!(message.contains("2 个标签"), "{message}");
+        for path in [&a, &b] {
+            let index = run.documents.position_of(path).expect("标签必须打开");
+            let buffer = &run.documents.buffers()[index];
+            assert!(!buffer.is_dirty(), "{}: 加载会话不能产生脏状态", path.display());
+            let editing = buffer.editing.as_ref().expect("文本文件应当有编辑面");
+            assert!(editing.editor.readonly, "{}: 只读工作区里新标签必须只读", path.display());
+            assert!(
+                buffer.opened.doc.as_ref().is_some_and(|doc| doc.is_read_only()),
+                "{}: 核心层也必须是只读",
+                path.display()
+            );
+        }
+        assert!(!run.edit_allowed, "加载命名会话不能顺手解锁编辑");
+        drop(gate);
+    }
+
+    #[test]
+    fn named_sessions_and_automatic_sessions_do_not_overwrite_each_other() {
+        let gate = with_cell_test();
+        // 同上：命名会话加载可能 `open_workspace` → `RealFs` 读目录。
+        let _fs = crate::filetree::real_fs_lock();
+        let _minimap = MinimapGuard::new();
+        let store = projectdocs_testutil::TempDir::new("shell/app", "named-isolation-store");
+        let _named = crate::test_support::override_directory("named_session", store.path());
+        let auto_store = projectdocs_testutil::TempDir::new("shell/app", "named-isolation-auto");
+        let _auto = crate::test_support::override_directory("session", auto_store.path());
+        let old_restore = restore_session_enabled();
+        struct RestoreGuard(bool);
+        impl Drop for RestoreGuard {
+            fn drop(&mut self) {
+                set_restore_session(self.0);
+            }
+        }
+        let _restore = RestoreGuard(old_restore);
+        set_restore_session(true);
+
+        let root = projectdocs_testutil::TempDir::new("shell/app", "named-isolation-root");
+        let a = root.write("a.txt", b"alpha\nbeta\ngamma\n");
+        let b = root.write("b.txt", b"one\ntwo\n");
+        let source = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "named-isolation-source",
+            ".txt",
+            b"source\n",
+        );
+        let mut run = run_with_one_document(&source);
+        open_workspace(run.hwnd, &mut run, root.path()).unwrap();
+        run.documents.active_mut().unwrap().set_untitled(true);
+        for path in [&a, &b] {
+            assert!(open_into_window(
+                run.hwnd,
+                &mut run,
+                &path.to_string_lossy(),
+                false,
+                false,
+                None,
+                false
+            ));
+        }
+        let a_tab = run.documents.position_of(&a).unwrap();
+        activate_document(run.hwnd, &mut run, a_tab);
+        run.documents.active_mut().unwrap().editing.as_mut().unwrap().editor.caret =
+            crate::caret::Caret {
+                anchor: 3,
+                head: 3,
+                goal: None,
+            };
+        // ① 自动会话先落盘（`restore_session=true` 时退出走的就是它）。
+        save_last_session(&mut run);
+        let auto_path = crate::session::file_for(root.path()).unwrap();
+        let auto_before = std::fs::read(&auto_path).expect("自动会话必须已写盘");
+        assert_eq!(crate::session::load_for(root.path()).unwrap().paths, vec![a.clone(), b.clone()]);
+
+        // ② 命名会话保存 / 加载都不能改自动会话的字节。
+        let message = save_named_session(&mut run, "named", false).unwrap();
+        assert!(message.contains("2 个标签"), "{message}");
+        load_named_session(run.hwnd, &mut run, "named").unwrap();
+        assert_eq!(std::fs::read(&auto_path).unwrap(), auto_before, "命名会话不能改自动会话");
+        assert_eq!(
+            crate::session::load_for(root.path()).unwrap().paths,
+            vec![a.clone(), b.clone()]
+        );
+
+        // ③ 自动恢复本身仍然工作（命名会话的存在不会把它挤掉）。
+        let mut restored = run_with_one_document(&source);
+        open_workspace(restored.hwnd, &mut restored, root.path()).unwrap();
+        restore_last_session(restored.hwnd, &mut restored);
+        assert_eq!(restored.documents.active().unwrap().path(), a);
+        let editor = restored.documents.active().unwrap().editing.as_ref().unwrap();
+        assert_eq!((editor.editor.caret.anchor, editor.editor.caret.head), (3, 3));
+        assert_eq!(
+            crate::named_session::list().unwrap().names,
+            vec!["named".to_string()],
+            "自动会话文件不能出现在命名会话列表里"
+        );
+        drop(gate);
+    }
+
+    #[test]
+    fn named_session_prompt_needs_a_second_enter_to_overwrite() {
+        let gate = with_cell_test();
+        // 同上：命名会话加载可能 `open_workspace` → `RealFs` 读目录。
+        let _fs = crate::filetree::real_fs_lock();
+        let _minimap = MinimapGuard::new();
+        let store = projectdocs_testutil::TempDir::new("shell/app", "named-prompt-store");
+        let _named = crate::test_support::override_directory("named_session", store.path());
+        let root = projectdocs_testutil::TempDir::new("shell/app", "named-prompt-root");
+        let a = root.write("a.txt", b"alpha\nbeta\n");
+        let source = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "named-prompt-source",
+            ".txt",
+            b"source\n",
+        );
+        let mut run = run_with_one_document(&source);
+        open_workspace(run.hwnd, &mut run, root.path()).unwrap();
+        run.documents.active_mut().unwrap().set_untitled(true);
+        assert!(open_into_window(
+            run.hwnd,
+            &mut run,
+            &a.to_string_lossy(),
+            false,
+            false,
+            None,
+            false
+        ));
+
+        // 第一次：输入条预填工作区目录名；改成 daily 后 Enter 保存成功并关闭。
+        open_named_save_prompt(run.hwnd, &mut run);
+        with_cell(|cell| {
+            let prompt = cell.state.as_ref().unwrap().prompt.as_ref().expect("输入条");
+            assert_eq!(prompt.kind, PromptKind::SessionName);
+            let display = String::from_utf16(&prompt.display).unwrap();
+            assert!(display.contains("保存命名会话"), "{display}");
+        });
+        let set_name = |run: &mut WindowRun, name: &str| {
+            with_cell(|cell| {
+                let prompt = cell.state.as_mut().unwrap().prompt.as_mut().unwrap();
+                prompt.text = name.to_string();
+                prompt.refresh();
+            });
+        };
+        set_name(&mut run, "daily");
+        run_op(run.hwnd, &mut run, ScrollOp::Confirm);
+        assert!(
+            with_cell(|cell| cell.state.as_ref().unwrap().prompt.is_none()),
+            "第一次保存成功后输入条关闭"
+        );
+        assert_eq!(
+            crate::named_session::list().unwrap().names,
+            vec!["daily".to_string()]
+        );
+
+        // 第二次：同名。第一次 Enter 只报原因（输入条不关），第二次 Enter 才覆盖。
+        open_named_save_prompt(run.hwnd, &mut run);
+        set_name(&mut run, "daily");
+        run_op(run.hwnd, &mut run, ScrollOp::Confirm);
+        assert_eq!(run.named_confirm.as_deref(), Some("daily"), "重名进入二次确认");
+        with_cell(|cell| {
+            let state = cell.state.as_ref().unwrap();
+            let prompt = state.prompt.as_ref().expect("失败时输入条必须留着");
+            let display = String::from_utf16(&prompt.display).unwrap();
+            assert!(display.contains("同名命名会话已存在"), "{display}");
+            assert!(
+                state
+                    .save_status
+                    .as_ref()
+                    .is_some_and(|status| status.contains("同名命名会话已存在")),
+                "原因也必须进状态栏"
+            );
+        });
+        run_op(run.hwnd, &mut run, ScrollOp::Confirm);
+        assert!(
+            with_cell(|cell| cell.state.as_ref().unwrap().prompt.is_none()),
+            "第二次 Enter 覆盖之后输入条关闭"
+        );
+        assert_eq!(run.named_confirm, None);
+        let message = load_named_session(run.hwnd, &mut run, "daily").unwrap();
+        assert!(message.contains("1 个标签"), "{message}");
         drop(gate);
     }
 
@@ -33733,6 +34763,9 @@ mod tests {
     #[test]
     fn switching_to_a_nested_file_keeps_every_workspace_root_stable() {
         let gate = with_cell_test();
+        // `toggle_sidebar` 会经 `RealFs` 读目录（树根那一层），必须与「启动零读目录」
+        // 共用 `real_fs_lock`；否则并行跑时后者会偶发红。
+        let _fs = crate::filetree::real_fs_lock();
         let first = projectdocs_testutil::TempPath::with_ext(
             "shell/app",
             "workspace-root",
@@ -33836,6 +34869,8 @@ mod tests {
     #[test]
     fn changing_workspace_replaces_the_tree_and_closes_old_root_tasks() {
         let gate = with_cell_test();
+        // `open_workspace` 会 `tree.open(&RealFs)` 读目录；与「启动零读目录」互斥。
+        let _fs = crate::filetree::real_fs_lock();
         let first = projectdocs_testutil::TempPath::with_ext(
             "shell/app",
             "workspace-change-seed",

@@ -544,9 +544,74 @@ fn quick_panel_pixels_show_input_popup_selection_and_candidate_ink() {
     );
 }
 
+/// **切片 E2**：命名会话列表与命令面板共用同一个浮层，必须真的画出「名字」与选中行。
+///
+/// 这条断言的是**绘制路径**：应用层 `open_named_sessions` 把列表写进
+/// `AppState::quick`（见 `app::tests::named_session_failures_...` 对 prompt / rows 的
+/// 断言），这里证明那一帧在内存 DIB 里不只是一块底色。
 #[test]
-fn quick_input_stays_visible_when_there_are_no_candidates() {
+fn named_session_panel_paints_prompt_names_and_selection() {
     let theme = Theme::ALL[0];
+    let status = to_wide("命名会话：2 个（↑↓ 选择，Enter 加载，Esc 关闭）");
+    let rows = vec![row("body")];
+    let layout = crate::quickopen::layout(0, 640, 400, 1.0, 28, 20, 2, 0);
+    let panel = super::QuickPanel {
+        layout: layout.clone(),
+        prompt: to_wide("命名会话："),
+        rows: vec![to_wide("工作区 A"), to_wide("daily")],
+        selected: Some(0),
+        is_dir: vec![false, false],
+        is_recent: false,
+    };
+    let mut frame = blank(&theme, &status, &rows);
+    frame.quick = Some(&panel);
+    let (canvas, stats) = render(&frame, 640, 400);
+
+    assert_eq!(stats.quick_rows_drawn, 2, "两个名字都要画");
+    assert_eq!(
+        canvas.at(layout.input.left + 3, layout.input.top + 3),
+        rgb(theme.ui.prompt_bg),
+        "输入条底必须是 prompt_bg"
+    );
+    let prompt_ink = ink(
+        &canvas,
+        (layout.input.left + 6, layout.input.top + 4, layout.input.right - 6, layout.input.bottom - 6),
+        rgb(theme.ui.prompt_bg),
+    );
+    assert!(prompt_ink > 5, "「命名会话：」这几个字必须真的画出来");
+
+    let selected = layout.rows[0];
+    assert_eq!(
+        canvas.at(selected.right - 5, selected.top + 2),
+        rgb(theme.ui.selection_bg),
+        "选中名字的底必须是 selection_bg"
+    );
+    assert!(
+        ink(
+            &canvas,
+            (selected.left + 6, selected.top + 2, selected.right - 6, selected.bottom - 2),
+            rgb(theme.ui.selection_bg)
+        ) > 5,
+        "选中名字必须真的画出文字"
+    );
+    let idle = layout.rows[1];
+    assert_eq!(
+        canvas.at(idle.right - 5, idle.top + 2),
+        rgb(theme.ui.tab_active_bg),
+        "非选中名字的底回到浮层底色"
+    );
+    assert!(
+        ink(
+            &canvas,
+            (idle.left + 6, idle.top + 2, idle.right - 6, idle.bottom - 2),
+            rgb(theme.ui.tab_active_bg)
+        ) > 5,
+        "非选中名字也必须画出文字"
+    );
+}
+
+#[test]
+fn quick_input_stays_visible_when_there_are_no_candidates() {    let theme = Theme::ALL[0];
     let status = to_wide("ok");
     let rows = vec![row("body")];
     let layout = crate::quickopen::layout(0, 640, 400, 1.0, 28, 20, 0, 0);
@@ -2579,6 +2644,31 @@ fn close_dialog_pixels_show_a_centred_card_and_three_buttons() {
         plain.at(l.title.left + 2, l.title.top + 2),
         bg,
         "没有对话框时那块就是正文底"
+    );
+}
+
+#[test]
+fn named_session_prompt_paints_the_name_and_a_visible_failure_reason() {
+    // **切片 E2**：保存命名会话的输入条复用 `Frame::prompt`。重名 / 非法名字时
+    // 输入条**不关**，原因画在同一行里 —— 这条断言钉住「原因真的被画出来」。
+    let theme = Theme::ALL[0];
+    let status = to_wide("同名命名会话已存在：「工作区 A」");
+    let prompt = to_wide(
+        "保存命名会话（名字）：工作区 A▏  ⚠ 同名命名会话已存在：「工作区 A」（保存时再按一次 Enter 覆盖；导入请改文件名后重试）",
+    );
+    let rows = vec![];
+    let mut frame = blank(&theme, &status, &rows);
+    frame.prompt = Some(&prompt);
+    let (canvas, stats) = render(&frame, 640, 400);
+    assert!(stats.status_units > 0);
+    assert_eq!(canvas.at(4, 4), rgb(theme.ui.prompt_bg), "输入条底必须是 prompt_bg");
+    assert!(
+        ink(
+            &canvas,
+            (4, 4, 620, super::scaled_prompt_height(1.0) - 2),
+            rgb(theme.ui.prompt_bg)
+        ) > 20,
+        "名字与失败原因都必须真的画出墨迹"
     );
 }
 

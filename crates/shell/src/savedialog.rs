@@ -102,6 +102,21 @@ pub fn filter_spec() -> Vec<u16> {
     v
 }
 
+/// **切片 E2**：导出会话用同一个「另存为」对话框，标题与初始文件名不同。
+///
+/// 返回 `None` = 用户取消（与 [`Outcome::Cancelled`] 同义）。
+#[cfg(windows)]
+pub fn pick_session(
+    owner: windows::Win32::Foundation::HWND,
+    root: &std::path::Path,
+) -> Option<PathBuf> {
+    let initial = root.join("ProjectDocs 会话.txt");
+    match pick_with(owner, "导出会话 — ProjectDocs 会话文本", &initial) {
+        Outcome::Picked(path) => Some(path),
+        Outcome::Cancelled => None,
+    }
+}
+
 /// 打开系统「另存为」对话框，返回用户选的路径。
 ///
 /// **只有**这一条路径会真的弹窗口，所以它也是本模块唯一带 `unsafe` 的地方。
@@ -119,13 +134,23 @@ pub fn filter_spec() -> Vec<u16> {
 /// 比让用户看到一个「保存失败」好。
 #[cfg(windows)]
 pub fn pick(owner: windows::Win32::Foundation::HWND, current: &std::path::Path) -> Outcome {
+    pick_with(owner, &title_for(current), current)
+}
+
+/// **切片 E2**：把「标题」抽出来之后，[`pick`] 与 [`pick_session`] 共用的一段。
+#[cfg(windows)]
+fn pick_with(
+    owner: windows::Win32::Foundation::HWND,
+    title: &str,
+    current: &std::path::Path,
+) -> Outcome {
     use windows::core::{HSTRING, PCWSTR, PWSTR};
     use windows::Win32::UI::Controls::Dialogs::{
         GetSaveFileNameW, OFN_EXPLORER, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_NOREADONLYRETURN,
         OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
     };
 
-    let title = HSTRING::from(title_for(current));
+    let title = HSTRING::from(title);
     let filter = filter_spec();
     // **E06**：初始目录与默认扩展名（字符串必须在 OPENFILENAMEW 存活期间有效）。
     let dir_h = initial_dir(current).map(|p| HSTRING::from(p.to_string_lossy().as_ref()));
@@ -183,6 +208,12 @@ pub fn pick(owner: windows::Win32::Foundation::HWND, current: &std::path::Path) 
 #[cfg(not(windows))]
 pub fn pick(_owner: usize, _current: &std::path::Path) -> Outcome {
     Outcome::Cancelled
+}
+
+/// **切片 E2**：非 Windows 的会话导出同样没有系统对话框。
+#[cfg(not(windows))]
+pub fn pick_session(_owner: usize, _root: &std::path::Path) -> Option<PathBuf> {
+    None
 }
 
 #[cfg(test)]
