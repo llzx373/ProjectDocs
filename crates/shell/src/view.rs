@@ -342,6 +342,19 @@ pub struct FrameStats {
     /// 用它证明「卡片真的上屏了、三个按钮一个不少」，`PDC_DEBUG_CLOSE=1` 也用它
     /// 在无屏幕环境里回答同一个问题。
     pub dialog_buttons_drawn: usize,
+    /// **切片 E3**：这一帧画出来的分栏线（`None` = 单视图 / 这一帧没画）。
+    ///
+    /// 命中与像素断言都读它：`app` 的拖动分栏线走 `split::ratio_for_pointer`，
+    /// 而「拖动中的那条线到底画在哪儿」只有这个值说得清（与 `scrollbar` 同一条
+    /// 纪律：画在哪 = 拖在哪）。
+    pub divider: Option<crate::split::Rect>,
+    /// **切片 E3**：这一帧是**哪个视图**的绘制（`None` = 整窗 / 单视图）。
+    ///
+    /// 分屏时 `paint` 为每个视图各调一次 `draw_frame`，两次调用的区别全在
+    /// `Frame::body_window` / `Frame::tabs` / `frame.rows` 上。把「这一次画的是
+    /// 哪个视图」记进统计值，于是 `PDC_DEBUG_SPLIT=1` 与像素测试都能断言
+    /// 「那一块像素确实属于视图 A/B」。
+    pub pane: Option<crate::split::Pane>,
 }
 
 /// 绘制失败的原因（**不 panic**：画不出来应当是「窗口空着但进程活着」）。
@@ -845,6 +858,31 @@ pub struct Frame<'a> {
     /// 两者互斥由 `app::paint` 保证（它在一帧里只会填其中一个）。这条互斥必须是
     /// 类型上可见的：两个都填就会把同一批标签画两遍，而屏幕上只有一个位置是对的。
     pub chrome: Option<&'a ChromeBand>,
+    /// **切片 E3**：这一帧的编辑区（客户区坐标）—— `Some` 时整条绘制（标签栏 +
+    /// 正文 + 右栏 + 两条滚动条）都被限制在这个矩形里。
+    ///
+    /// # 为什么分屏靠「一个窗口矩形」而不是「两个 `draw_frame`」
+    ///
+    /// 分屏在几何上就是「同一个绘制函数画两次，各给一个窗口」。抽出这个字段之后，
+    /// 标签栏、行号槽、滚动条、minimap、正文行的所有坐标都从它派生 ——
+    /// 于是**没有第二套布局常量**（ROADMAP §4.5 风险表的最后一条）。
+    ///
+    /// # `None` 时逐字节等价
+    ///
+    /// `None` 时 `left` 回落到 `left_edge`、右缘回落到客户区宽、下缘回落到
+    /// `h - status_h`、正文顶回落到 chrome / 标签栏 —— 与切片 E3 之前**每一个
+    /// 数值都相同**（`single_view_pixels_are_unchanged` 钉住它）。
+    pub body_window: Option<crate::chrome::Rect>,
+    /// **切片 E3**：这一帧要画的分栏线（客户区坐标；`None` = 单视图）。
+    ///
+    /// 它由 `app::paint` 按 `split::allocate` 的 `divider` 填进来，绘制层只填充。
+    /// 与其它 chrome 一样：**几何只有一个来源**，命中（拖动分栏线）读的是
+    /// `FrameStats::divider` —— 画在哪 = 拖在哪。
+    pub divider: Option<crate::chrome::Rect>,
+    /// **切片 E3**：这一次画的是哪个视图（`None` = 整窗 / 单视图）。
+    ///
+    /// 它只进 `FrameStats`（诊断与像素断言用），不影响任何像素。
+    pub pane: Option<crate::split::Pane>,
 }
 
 /// **阶段六批次 1**：这一帧的窗口 chrome（标题行 + 将来的菜单栏/工具栏）。
@@ -2500,6 +2538,12 @@ struct Resources {
     menu_popup_bg: Brush,
     /// **阶段六批次 3**：弹出菜单的 1 px 描边。
     menu_popup_edge: Brush,
+    /// **切片 E3**：分栏线的画刷（`ui.current_line_edge`）。
+    ///
+    /// 与 `tree_edge` 同一条判断：那个颜色在正文里是「行首竖线」，语义上正是
+    /// 「一条竖直的分隔」；分栏线是同一个语义的另一种用法，所以复用同一个字段
+    /// 而不是在 5 套主题里各新开一格。上下分屏时它是一条**横**线，颜色不变。
+    divider: Brush,
     body_font: Font,
     gutter_font: Font,
     status_font: Font,
@@ -2665,6 +2709,10 @@ impl Resources {
                 .ok_or(DrawFault::NoResource("CreateSolidBrush(menu_popup_bg)"))?,
             menu_popup_edge: Brush::solid(ui.menu_popup_edge)
                 .ok_or(DrawFault::NoResource("CreateSolidBrush(menu_popup_edge)"))?,
+            // **切片 E3**：分栏线。与其余资源同一条常驻纪律（单视图时它建出来
+            // 又 `Drop` 掉 —— 一次 GDI 调用，与 2.1 那两把同一量级）。
+            divider: Brush::solid(ui.current_line_edge)
+                .ok_or(DrawFault::NoResource("CreateSolidBrush(divider)"))?,
             body_font: Font::new(font.family, body_h, true)
                 .ok_or(DrawFault::NoResource("CreateFontIndirectW(body)"))?,
             gutter_font: Font::new(font.family, gutter_h, true)
@@ -3522,7 +3570,13 @@ pub fn draw_frame(
     let w = width.max(1);
     let h = height.max(1);
     let status_h = status_bar_height(scale, frame.show_status_bar).min(h);
-    let body_h = h - status_h;
+    // **切片 E3**：`body_h` 是正文区的**下缘坐标**（滚动条、行预算、垂直居中都用
+    // 它）。分屏时它收到视图下缘；`None` 时是 `h - status_h` —— 与切片 E3 之前
+    // 逐字节相同的那个数。
+    let body_h = match frame.body_window {
+        Some(win) => win.bottom.clamp(0, h - status_h),
+        None => h - status_h,
+    };
     let top_pad = scale_px(TEXT_TOP_PAD, scale);
     // **帧开始时取一次**（见本函数文档的「主题在帧开始时取一次」）。
     let ui = &frame.theme.ui;
@@ -3538,16 +3592,34 @@ pub fn draw_frame(
     // 但它确实压缩了那条通道与标签栏的**宽度**：两者都从 `left` 起画、到客户区
     // 右缘为止。`left == 0` 时（侧边栏关着）下面的每一处都与 2.1 之前
     // **逐字节相同**：`left + 0` 就是原来那个 `0`，没有一个分支被走到。
-    let left = frame.left_edge.max(0).min(w);
+    //
+    // **切片 E3**：分屏时左缘是**这个视图**的左缘（见 `Frame::body_window`）。
+    // 视图的左缘已经包含了侧边栏（`app` 按 `TreeLayout::right_edge()` 算的），
+    // 所以这里直接用它，不再叠加 `left_edge`。
+    let left = match frame.body_window {
+        Some(win) => win.left.clamp(0, w),
+        None => frame.left_edge.max(0).min(w),
+    };
     // **切片 H1**：右栏几何的**唯一来源**。
     //
     // `preview::Layout::body_right()` 是预览那一层对「正文区右缘」的定义；
     // 预览关着时它是 `None`，于是这里退化为客户区右缘 —— 与 4.1/4.2 逐字节相同。
     // `minimap::gutter` 只做一件事：从这段正文区里扣出 `[minimap][垂直条]`，
     // 并给出正文排版真正可用的右缘 `text_right`。
-    let preview_left = frame.preview.and_then(|p| p.panel).map(|p| p.left);
+    //
+    // **切片 E3**：分屏时这一帧的右缘是**视图**右缘；预览只属于活动视图，
+    // 它在视图之外（`app` 已经把视图右缘收在预览左缘上），所以这里不再传
+    // `preview_left` —— 两者不会同时生效，也不可能出现「预览被两个视图各扣一次」。
+    let area_right = match frame.body_window {
+        Some(win) => win.right.clamp(0, w),
+        None => w,
+    };
+    let preview_left = match frame.body_window {
+        Some(_) => None,
+        None => frame.preview.and_then(|p| p.panel).map(|p| p.left),
+    };
     let right = crate::minimap::gutter(
-        w,
+        area_right,
         left,
         preview_left,
         frame.minimap.is_some(),
@@ -3592,9 +3664,16 @@ pub fn draw_frame(
     // **阶段六批次 1（FR-8.11）**：chrome 开着时正文从 `body.top` 起 ——
     // 那是**唯一几何**给的（见 `crate::chrome`）。`chrome.is_none()` 时这一段
     // 与上面那行**完全等价**（`tab_h` 来自 `Frame::tabs`，与今天一致）。
-    let text_top = match frame.chrome {
-        Some(band) => band.rects.body.top + top_pad,
-        None => top_pad + tab_h,
+    //
+    // **切片 E3**：分屏时正文从**视图**的上缘起，标签栏在视图内部（同一套
+    // 「标签栏占顶部一条、正文下移」的规则）—— 于是两个视图各有各的标签栏，
+    // 且每个视图的行预算都只按自己的高度算。
+    let text_top = match frame.body_window {
+        Some(win) => win.top.clamp(0, body_h) + top_pad + tab_h,
+        None => match frame.chrome {
+            Some(band) => band.rects.body.top + top_pad,
+            None => top_pad + tab_h,
+        },
     };
     // **阶段六批次 1**：正文区**之上**那一段的高度（chrome 三行 / 标签栏一条 / 0）。
     //
@@ -3671,6 +3750,8 @@ pub fn draw_frame(
         editor_right,
         text_right,
         filled: true,
+        // **切片 E3**：这一帧画的是哪个视图（`None` = 整窗 / 单视图）。
+        pane: frame.pane,
         ..Default::default()
     };
     // **D01 / 切片 H2**：滚动条覆盖正文区右缘（预览开着时是预览**左缘**）。
@@ -4692,6 +4773,33 @@ pub fn draw_frame(
                     draw_popup(hdc, ui, &res, popup, scale);
                     stats.popup_rows_drawn = popup.rows.len();
                 }
+            }
+        }
+
+        // ── 切片 E3：分栏线 ────────────────────────────────────────────
+        //
+        // 它是两个视图之间那条带。放在**最后**画：那一块像素不属于任何视图
+        // （`split::Layout` 保证 `a` / `b` 与它不相交），但「视图 A 的右栏底色」
+        // 在 `FillRect` 时可能擦到它 1 px —— 后画就不必依赖任何边界的取整巧合。
+        //
+        // 只在有分栏线时画：单视图那一帧**一个 GDI 调用都不多**。
+        if let Some(divider) = frame.divider {
+            let band = RECT {
+                left: divider.left,
+                top: divider.top,
+                right: divider.right,
+                bottom: divider.bottom,
+            };
+            if band.right > band.left && band.bottom > band.top {
+                if !fill(hdc, &res.divider, band) {
+                    return Err(DrawFault::FillFailed);
+                }
+                stats.divider = Some(crate::split::Rect::new(
+                    band.left,
+                    band.top,
+                    band.right,
+                    band.bottom,
+                ));
             }
         }
     }

@@ -222,6 +222,10 @@ mod save_worker;
 mod savedialog;
 mod scroll;
 mod scrollbar;
+// **切片 E3**：双视图的纯逻辑 —— 分栏几何 / 标签归属 / 跨视图拖动 / 同步滚动。
+// 零 Win32、零 IO，所以 E3 的绝大部分验收都在 `cargo test` 里钉住（见模块文档
+// 的不变量表与「红法」表）。`app.rs` 只负责把 px、文档下标与滚动位置递进来。
+mod split;
 // **P7**：搜索/替换条的状态机（纯逻辑，与 Win32 无关 —— 见模块文档）。
 mod search_panel;
 // **批次 1.2（PLAN §3）**：标签栏的**纯逻辑** —— 布局、命中测试、与正文顶部

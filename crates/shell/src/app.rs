@@ -178,7 +178,13 @@ fn columns_for_window(hwnd: HWND) -> u32 {
 /// 现在三处都调它，参数 `client_w` 由调用方给（`WM_SIZE` 拿到的是新宽度，
 /// 还没生效到 `AppState` 里，所以不能由本函数自己去查）。
 fn body_columns(hwnd: HWND, client_w: i32) -> u32 {
-    body_columns_in(hwnd, client_w)
+    // **切片 E3**：分屏时正文列数按**活视图**的宽度算（视图的右缘，不是客户区）。
+    // 单视图时 `live_pane_rect` 是 `None`，于是这一行逐字节等于分屏之前的
+    // `body_columns(hwnd, client_w)`。
+    match live_pane_rect(hwnd) {
+        Some(rect) => body_columns_in(hwnd, rect.right),
+        None => body_columns_in(hwnd, client_w),
+    }
 }
 
 /// **切片 H1**：给定正文区右缘，算出**正文排版可用列数**。
@@ -187,6 +193,10 @@ fn body_columns(hwnd: HWND, client_w: i32) -> u32 {
 /// （预览左缘 / 客户区右缘），右栏宽度由 `minimap::gutter` 这一个函数扣 ——
 /// 绘制侧的 `Geometry::measure(text_w, …)` 读的是同一个 `text_right`。
 /// minimap 关着时它逐字节等于切片 H 之前的 `(client_w - text_x) / char_w`。
+///
+/// **切片 E3**：分屏时 `editor_right` 传的是**活视图**的右缘（见 [`body_columns`]），
+/// 而左缘仍然是侧栏右缘 —— 两者相减就是视图宽度，与绘制侧 `body_window` 的
+/// 左缘是同一个值（`split_area` 的左缘也取 `left_edge_from_mirror()`）。
 fn body_columns_in(hwnd: HWND, editor_right: i32) -> u32 {
     let scale = projectdocs_platform::dpi_scale(hwnd);
     let scale = if scale > 0.0 { scale } else { 1.0 };
@@ -1471,6 +1481,41 @@ struct AppState {
     /// 绘制（`Frame::show_line_numbers`）与命中（`view::body_metrics` 的槽宽）都读
     /// 这一份 —— 两处读同一个字段，就不可能「数字藏了但点击还按有槽算」。
     show_line_numbers: bool,
+    /// **切片 E3**：分屏的绘制镜像（`None` = 单视图）。
+    ///
+    /// # 为什么它包含「另一个视图的行」
+    ///
+    /// `WM_PAINT` 只读 `AppState`（`WindowRun` 那边是 `Document` 的独占借用）。
+    /// 分屏那一帧要**画两块正文**：活视图的那一块就是 `viewport.rows` / `colours`
+    /// （分屏之前那一套，一行没改），另一块必须由主线程在每次重建时同步进来 ——
+    /// 与 `tabs` / `preview` / `minimap` 完全同一条纪律。
+    ///
+    /// 它只装**一屏**（另一个视图的 `rows`），所以「文档多大」与这一帧的内存无关。
+    split: Option<SplitPaint>,
+    /// **切片 E3**：另一个视图的标签栏内容（`None` = 不画）。
+    ///
+    /// 与 `tabs`（活视图的）分开：两块标签栏各有各的标题表与活动项，而绘制层
+    /// 每帧按自己的几何排一次（见 `SplitPaint::tabs_other`）。
+    tabs_other: Option<view::TabStrip>,
+    /// **切片 E3**：另一个视图标签栏**上一帧真的画出去**的几何（点击命中读它）。
+    ///
+    /// 与 `tabs_last_layout` 同一条理由：用户点的是他眼睛看到的那个标签。
+    tabs_other_last_layout: crate::tabbar::TabLayout,
+    /// **切片 E3**：正在拖滚动条 / 分栏线的那一次手势属于哪个视图。
+    ///
+    /// `None` = 没在拖。拖动分栏线时它是 `Some(split::Pane::A)` 那种「无关视图」
+    /// 的占位（见 `app::divider_drag`）—— 这里只用来让 `WM_MOUSEMOVE` 知道
+    /// 「这一次移动该改分栏位置，而不是扩选」。
+    divider_drag: bool,
+    /// **切片 E3**：正在跨视图拖动的标签（`None` = 没在拖）。
+    ///
+    /// # 为什么它在 `AppState` 而不是 `WindowRun`
+    ///
+    /// 拖动是**鼠标消息驱动**的：`WM_MOUSEMOVE` 只拿得到 `AppState`（窗口过程
+    /// 没有 `WindowRun` 的独占借用）。同视图内的重排走 `tabbar::Drag`，跨视图的
+    /// 落点判断走这一份 —— 两者先都记下来，松手时由主线程（`tab_drag_drop`）
+    /// 决定用哪一个、并一次性地改归属。
+    split_drag: Option<crate::split::TabDrag>,
 }
 
 /// **P7**：搜索条在窗口过程那一侧的形态（只有绘制需要的东西）。
@@ -1822,6 +1867,12 @@ impl AppState {
             // **P2**：首帧前读到的外观偏好（`RUNTIME_PREFS` 由 `run_window` 装一次；
             // 测试里没装过 → 默认显示行号）。
             show_line_numbers: runtime_prefs().show_line_numbers,
+            // **切片 E3**：启动时是单视图（与 `WindowRun::split: None` 同一件事）。
+            split: None,
+            tabs_other: None,
+            tabs_other_last_layout: crate::tabbar::TabLayout::default(),
+            divider_drag: false,
+            split_drag: None,
         }
     }
     /// 把视口的行搬进来（首屏与每次滚动都走这里）。
@@ -1830,6 +1881,55 @@ impl AppState {
         self.columns = vp.columns;
         self.viewport = vp;
     }
+}
+
+/// **切片 E3**：分屏的绘制镜像（`AppState::split`）。
+///
+/// # 它回答这一帧的两个问题
+///
+/// | 问题 | 字段 |
+/// |---|---|
+/// | 两块正文各画在哪 | `layout`（来自 `split::allocate`，与命中/拖动同源） |
+/// | 非活视图画什么 | `other`（一屏的 rows / colours / 滚动位置 / 标签栏） |
+///
+/// 活视图画什么**不**在这里：它就是 `AppState::viewport` / `colours` /
+/// `tabs`（分屏之前那一套）。于是「分屏」没有把绘制状态翻倍，只是多了一个
+/// 「另一块的镜像」。
+#[derive(Clone)]
+struct SplitPaint {
+    /// 分栏方向。
+    axis: crate::split::Axis,
+    /// 分栏位置（千分比，拖动分栏线时改它）。
+    ratio: u16,
+    /// 活视图（焦点所在）。
+    live: crate::split::Pane,
+    /// 分栏的输入区域（客户区坐标：chrome 之下、状态栏之上、侧栏之右、预览之左）。
+    area: crate::chrome::Rect,
+    /// 两个面板 + 分栏线。
+    layout: crate::split::Layout,
+    /// 非活视图的镜像（`None` = 那个视图没有文档，画一块空底 + 提示）。
+    other: Option<OtherPanePaint>,
+}
+
+/// **切片 E3**：非活视图这一帧要画的东西（一屏）。
+#[derive(Clone)]
+struct OtherPanePaint {
+    /// 它是哪个视图（像素断言与诊断用）。
+    pane: crate::split::Pane,
+    /// 已排版的行（≤ 一屏）。
+    rows: Vec<projectdocs_text::RenderedRow>,
+    /// 与 `rows` 平行的颜色区间。
+    colours: Vec<projectdocs_highlight::Spans>,
+    /// 视口顶（缓冲行号）。
+    top_line: u64,
+    /// 水平滚动偏移（列）。
+    x_offset: u32,
+    /// 一屏能显示多少列（水平条比例用）。
+    visible_columns: u32,
+    /// 本屏可见行的最大列数。
+    scroll_columns: u32,
+    /// 文档总行数（垂直条比例用；`0` = 不画滚动条）。
+    total_lines: u64,
 }
 
 /// 状态 + 窗口句柄 + trace 指针，一把锁护住。
@@ -2259,6 +2359,126 @@ pub struct WindowRun {
     /// 与 `settings` 同生共死：打开页面时 `Store::load` 读一次文件，之后每一次
     /// 改值都写这一份底稿（保留未知键与注释），关页面时一起丢掉。
     pub settings_store: Option<crate::settings_store::Store>,
+    /// **ROADMAP 切片 E3**：双视图（`None` = 单视图）。
+    ///
+    /// # 单视图时这里是 `None` —— 那是「逐字节等价」的执行点
+    ///
+    /// 分屏的一切（几何、标签归属、缓存视图、同步滚动）都挂在这一个 `Option` 上。
+    /// `None` 时 `paint` 走**一次** `draw_frame`、`apply_scroll` 不查同步、
+    /// 点击路由不看视图 —— 与切片 E3 之前完全相同，既有那 1600 条测试因此
+    /// 仍然在测「今天那条路径」。
+    ///
+    /// # 为什么活视图的状态不在这里
+    ///
+    /// 活视图的滚动位置 / 排版行 / 颜色就是 `AppState::viewport` / `colours`
+    /// （分屏之前那一套，一行都没改）。本结构只装**非活视图**的那一份缓存 +
+    /// 视图归属 + 分栏几何的开关。切视图 = 两份状态的一次**交换**
+    /// （见 [`focus_pane`]），不是第二套绘制管线。
+    pub split: Option<SplitState>,
+}
+
+/// **切片 E3**：双视图的窗口级状态（`WindowRun::split` 的内容）。
+///
+/// # 组成
+///
+/// | 字段 | 是什么 | 谁写 |
+/// |---|---|---|
+/// | `axis` / `ratio` | 分栏方向与位置（千分比） | `Ctrl+\` / `Ctrl+Shift+\` / 拖动分栏线 |
+/// | `live` | 现在哪个视图拿着焦点（= `Documents::active` 属于谁） | 点击 / `F6` |
+/// | `cache` | **两个**视图离开焦点时的那一份状态（含活视图的上一份） | 切视图 / 重建 |
+/// | `panes` | 标签归属（B 的显式表；A 是补集，见 `split::Panes`） | 拖动标签 / 关标签 |
+/// | `sync` | 同步滚动的开关与方向 | `Ctrl+Alt+S` |
+/// | `drag` | 正在跨视图拖动的标签（`None` = 没在拖） | `WM_LBUTTONDOWN` → 松开 / `Esc` |
+pub struct SplitState {
+    /// 分栏方向（左右 / 上下）。
+    pub axis: crate::split::Axis,
+    /// 分栏位置（千分比，`split::DEFAULT_RATIO` = 正中）。
+    pub ratio: u16,
+    /// 哪个视图是活的（焦点所在）。
+    pub live: crate::split::Pane,
+    /// 每个视图**离开焦点时**的缓存。活视图那一份是它上一次失焦时的样子
+    /// （下一次切回来时用），非活视图那一份就是屏幕上那一块的内容。
+    pub cache: [Option<PaneCache>; 2],
+    /// 标签归属（B 显式、A 是补集）。
+    pub panes: crate::split::Panes,
+    /// 同步滚动。
+    pub sync: crate::split::SyncScroll,
+
+}
+
+impl SplitState {
+    /// 造一个「刚开分屏」的状态：B 拿走当前活标签（`clone == false` 时是搬，
+    /// `true` 时是克隆视图），焦点留在 A。
+    pub fn new(axis: crate::split::Axis, doc: usize, clone: bool) -> Self {
+        let mut panes = crate::split::Panes::new();
+        panes.open_in_b(doc, clone);
+        Self {
+            axis,
+            ratio: crate::split::DEFAULT_RATIO,
+            live: crate::split::Pane::A,
+            cache: [None, None],
+            panes,
+            sync: crate::split::SyncScroll::default(),
+        }
+    }
+
+    /// 非活视图的缓存（屏幕上那一块的内容）。
+    pub fn other_cache(&self) -> Option<&PaneCache> {
+        self.cache[self.live.other().index()].as_ref()
+    }
+
+    /// 非活视图的缓存（可变）。
+    pub fn other_cache_mut(&mut self) -> Option<&mut PaneCache> {
+        self.cache[self.live.other().index()].as_mut()
+    }
+
+
+    /// 某个视图的活标签（文档下标）。
+    pub fn active_doc_of(&self, pane: crate::split::Pane) -> Option<usize> {
+        match pane {
+            crate::split::Pane::A => self.cache[crate::split::Pane::A.index()]
+                .as_ref()
+                .map(|c| c.doc),
+            crate::split::Pane::B => self.panes.active_doc_b(),
+        }
+    }
+}
+
+/// **切片 E3**：一个视图**离开焦点时**的状态快照（`SplitState::cache` 的条目）。
+///
+/// # 它装的是「那一块屏幕上现在是什么」
+///
+/// | 字段 | 为什么必须留 |
+/// |---|---|
+/// | `doc` | 切回来时要重新激活这个文档 |
+/// | `top_line` / `top_seg` / `x_offset` | 每个视图各有各的滚动位置（验收第 2 条） |
+/// | `page_rows` / `columns` | 视图高度/宽度变了之后要按新的算，但恢复时先按旧的重排 |
+/// | `rows` / `colours` | 非活视图**这一帧要画的东西**（`paint` 拿不到 `Document`）|
+/// | `view` | 这个视图自己的软换行 / 折行段状态（验收第 2 条）|
+/// | `total_lines` / `scroll_columns` | 滚动条与 minimap 的比例分母 |
+pub struct PaneCache {
+    /// 这个视图看的是哪个文档（`Documents` 的全局下标）。
+    pub doc: usize,
+    /// 视口顶（缓冲行号）。
+    pub top_line: u64,
+    /// 视口顶的折行段序号。
+    pub top_seg: u32,
+    /// 水平滚动偏移（列）。
+    pub x_offset: u32,
+    /// 这个视图一屏能放多少行。
+    pub page_rows: usize,
+    /// 这个视图一屏能放多少列。
+    pub columns: u32,
+    /// 本屏可见行的最大列数（水平条的比例分母）。
+    pub scroll_columns: u32,
+    /// 文档总行数（垂直条 / minimap 的比例分母）。
+    pub total_lines: u64,
+    /// 已排版的行（≤ 一屏）。
+    pub rows: Vec<projectdocs_text::RenderedRow>,
+    /// 与 `rows` 平行的颜色区间。
+    pub colours: Vec<projectdocs_highlight::Spans>,
+    /// 这个视图自己的排版状态（软换行 / 折行段）。
+    pub view: projectdocs_text::TextView,
 }
 
 /// **批次 4.3（PLAN §6 / 4.3）**：一次预览会话的状态。
@@ -9947,6 +10167,9 @@ pub fn run_window(
         settings: None,
         // **P2**：写通道同样只在页面打开时存在。
         settings_store: None,
+        // **切片 E3**：启动时是单视图（分屏是用户动作，不进启动路径 —— 于是
+        // 「首帧读取量与分屏无关」在类型上就成立）。
+        split: None,
         closing_tab: None,
         close_session: None,
         close_tab_after_save: None,
@@ -10245,6 +10468,9 @@ pub fn open_into_window(
     // `Documents::position_of` 先比较字面路径；只有不匹配时才做规范化和
     // Windows 大小写回退，避免常见打开路径付出额外文件系统调用。
     if let Some(i) = run.documents.position_of(&target) {
+        // **切片 E3**：那个文件若躺在另一个视图里，先把焦点换过去（见
+        // `split_focus_for_doc` 的文档：否则活动视图的标签表里没有当前文档）。
+        split_focus_for_doc(hwnd, run, i);
         // **批次 2.4**：已经开着也算「最近用过它」—— 切过去之后把它提到第一位。
         //
         // 判据不是「开了一个新标签」而是「用户现在在用它」：从文件树点一个
@@ -10329,6 +10555,8 @@ pub fn open_into_window(
     } else {
         run.documents.push(buffer);
     }
+    // **切片 E3**：分屏时把新标签记到活视图的标签表（B 是显式表）。
+    split_note_new_document(run);
     // **批次 2.4（FR-6.3）**：记一次「最近打开过这个文件」。
     //
     // # 为什么在这里、而不是在每个调用点
@@ -10620,6 +10848,46 @@ pub fn activate_document(hwnd: HWND, run: &mut WindowRun, index: usize) -> bool 
 /// 保证，`cycle_wraps_and_needs_more_than_one_buffer` 钉住它。
 fn cycle_tab(hwnd: HWND, run: &mut WindowRun, forward: bool) -> bool {
     remember_active_folds(run);
+    // **切片 E3**：分屏时 `Ctrl+Tab` 只在**活视图**的标签表里走一格。
+    //
+    // 单视图时这条分支不成立，下面那段（容器自己的 `cycle` / `cycle_back`）
+    // 逐字节不变 —— 既有那些「环绕 / 单缓冲不切」的断言继续测它。
+    if run.split.is_some() {
+        // 先在**只读**借用里算出「切到哪个文档」，再借出可变引用去切 ——
+        // 否则 `run` 会被同时按 `&` 与 `&mut` 借出（`.as_ref()` 的守卫活到 match 末尾）。
+        let target = {
+            let Some(sp) = run.split.as_ref() else {
+                return false;
+            };
+            let strip = match sp.live {
+                crate::split::Pane::A => sp.panes.strip_a(run.documents.len()),
+                crate::split::Pane::B => sp.panes.strip_b(),
+            };
+            if strip.len() <= 1 {
+                return false;
+            }
+            let Some(pos) = strip.iter().position(|d| *d == run.documents.active_index()) else {
+                return false;
+            };
+            let next = if forward {
+                (pos + 1) % strip.len()
+            } else {
+                (pos + strip.len() - 1) % strip.len()
+            };
+            strip[next]
+        };
+        if let Some(sp) = run.split.as_mut() {
+            if sp.live == crate::split::Pane::B {
+                sp.panes.set_active_b(target);
+            }
+        }
+        let moved = activate_document(hwnd, run, target);
+        if moved {
+            refresh_tabs(run);
+            refresh_split_mirror(hwnd, run);
+        }
+        return moved;
+    }
     // 先取「切到哪儿」：`cycle` / `cycle_back` 内部会改 `active`，而
     // `activate_document` 要的是**目标下标**。两者不能混用 —— 直接调
     // `activate_document(next)` 会走两条不同的取模实现（这里一条、容器里一条），
@@ -10998,6 +11266,39 @@ pub fn close_tab_now(hwnd: HWND, run: &mut WindowRun, index: usize) {
     // 关掉之后一定重画：标签少了一个（无论 active 变没变）。
     //
     // 但**重建窗口**只在 active 真的换了时才做 —— 见本函数文档。
+    //
+    // **切片 E3**：分屏时还要重排标签归属；某个视图被关空时**收起分屏**
+    // （「最后一个标签关闭时视图如何退出」= 退回单视图，而不是留一块空面板）。
+    if run.split.is_some() {
+        let len = run.documents.len();
+        let collapse = {
+            let Some(sp) = run.split.as_mut() else {
+                return;
+            };
+            sp.panes.after_close(index);
+            sp.panes.is_empty_b() || sp.panes.strip_a(len).is_empty()
+        };
+        if collapse {
+            split_disable(hwnd, run);
+        } else {
+            // 活视图若是 B：它的活标签被 `after_close` 重排过，切到那一个。
+            let live_b = run
+                .split
+                .as_ref()
+                .is_some_and(|sp| sp.live == crate::split::Pane::B);
+            if live_b {
+                if let Some(doc) = run.split.as_ref().and_then(|sp| sp.panes.active_doc_b()) {
+                    if run.documents.active_index() != doc {
+                        activate_document(hwnd, run, doc);
+                    }
+                }
+            }
+            refresh_tabs(run);
+            rebuild_other_pane(hwnd, run);
+            refresh_split_mirror(hwnd, run);
+            invalidate(hwnd, DirtyRegion::whole());
+        }
+    }
     let now = run.documents.active().map(|b| b.path().to_path_buf());
     if now != before {
         rebuild_after_switch(hwnd, run);
@@ -12436,7 +12737,9 @@ fn refresh_minimap(hwnd: HWND, run: &mut WindowRun) {
         view::scale_px(crate::minimap::width_setting(), scale),
         view::scrollbar_width(),
     );
-    let buckets = crate::minimap::bucket_count(body_height_for(w, h, scale));
+    // **切片 E3**：分屏时 minimap 的桶数按**活视图**的高度算（它是右栏的密度层，
+    // 跟着右栏所在的那一块走）。
+    let buckets = crate::minimap::bucket_count(live_body_height_for(hwnd, w, h, scale));
     let (total_lines, top_line, visible_rows) = with_cell(|c| {
         c.state
             .as_ref()
@@ -13015,6 +13318,22 @@ unsafe extern "system" fn wnd_proc(
                 }
                 return LRESULT(0);
             }
+            // **切片 E3**：滚轮落在**另一个视图**上 → 先把焦点换过去，再滚。
+            //
+            // # 为什么不是「滚非活视图」
+            //
+            // 非活视图没有光标、没有选区、也没有激活的文档 —— 它在结构上就是
+            // 「一屏缓存」。让滚轮改它等于给这个缓存第二个写入者（第三个是
+            // 同步滚动），那是反馈环的温床。所以滚轮先换焦点：换完之后它就是
+            // 活视图，滚轮的自然语义（滚当前视图）与用户的直觉一致。
+            //
+            // 判据用几何（`split::Layout`），不读上一帧的滚动条矩形：那个矩形
+            // 属于**活**视图，非活视图的滚动条只能按视图矩形判。
+            if let Some(pane) = split_pane_at(x, y) {
+                if split_live_pane().is_some_and(|live| live != pane) {
+                    post_request(ScrollOp::FocusOtherPane);
+                }
+            }
             if let Some(req) = wheel_request(wparam) {
                 post_request(ScrollOp::Scroll(req));
             }
@@ -13541,6 +13860,14 @@ unsafe extern "system" fn wnd_proc(
             // 只在左键按着时算拖动：否则每次移动都会投一个请求、白白重排一屏。
             if (wparam.0 & 0x0001) != 0 {
                 let (x, y) = mouse_xy(lparam);
+                // **切片 E3**：正在拖分栏线 —— 这一次移动只改分栏位置，不改选区。
+                //
+                // 它在所有其它拖动路径**之前**：分栏线是窗口级 chrome，拖动它
+                // 既不该扩选、也不该让正文自动滚（用户的手在线上，不在文字里）。
+                if with_cell(|c| c.state.as_ref().is_some_and(|s| s.divider_drag)) {
+                    post_request(ScrollOp::DividerDrag { x, y });
+                    return LRESULT(0);
+                }
                 let alt = (unsafe {
                     windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(
                         windows::Win32::UI::Input::KeyboardAndMouse::VK_MENU.0 as i32,
@@ -13618,6 +13945,7 @@ unsafe extern "system" fn wnd_proc(
                     s.scrollbar_drag = false;
                     s.hscrollbar_drag = false;
                     s.minimap_drag = false;
+                    s.divider_drag = false;
                 }
             });
             // SAFETY: 与上面的 `SetCapture` 配对。没抓过时调用也无害。
@@ -13713,7 +14041,9 @@ unsafe extern "system" fn wnd_proc(
             let (w, h) = projectdocs_platform::size_from_lparam(lparam);
             let scale = projectdocs_platform::dpi_scale(hwnd);
             let rows = crate::scroll::rows_for_height(
-                body_height_for(w, h, scale),
+                // **切片 E3**：分屏时按**活视图**的高度算一屏几行（否则 PageDown
+                // 会按整窗翻一屏，另一个视图一跳就到底）。
+                live_body_height_for(hwnd, w, h, scale),
                 view::scaled_line_height(scale),
             );
             // **阶段六批次 1**：最大化状态变了（`WM_SIZE` 是它必然发生的两个点之一，
@@ -14034,13 +14364,51 @@ pub enum ScrollOp {
     BookmarkClear,
     /// **批次 0.4（FR-4.4）**：无侧栏时 `F6` 循环到下一套内置主题。
     ///
-    /// # 为什么它是一个 `ScrollOp` 而不是直接在窗口过程里换
-    ///
+    /// # 为什么它是一个 `ScrollOp` 而不是直接在窗口过程里换    ///
     /// 因为 `WM_PAINT` 只读 `AppState`，而换主题要写 `AppState::theme` + 重画
     /// 整窗。`wnd_proc` 能拿到 `AppState`（`with_cell`），但「一次按键改状态 +
     /// 触发重绘」这条路径在本项目里**只有一条**（`post_request` → 主线程
     /// `run_op`），主题切换不该成为第二条（见 `ScrollOp` 的文档：所有输入都走邮箱）。
     NextTheme,
+    /// **切片 E3**：`Ctrl+\` / `Ctrl+Shift+\` —— 开/关双视图（左右 / 上下）。
+    ///
+    /// # 为什么是 `Ctrl+\`
+    ///
+    /// VS Code 的「Split Editor」就是它（`Ctrl+\` 左右、`Ctrl+K Ctrl+\` 同组）；
+    /// 本项目没有 `Ctrl+K` 前缀机制，所以把「上下分屏」挂在 `Ctrl+Shift+\` 上 ——
+    /// 两个键相邻，不需要记第二套前缀。
+    ///
+    /// 已经开着分屏时再按同一个方向 = **关闭**分屏（与 `Ctrl+B` 侧边栏同一条
+    /// 开关语义）；按另一个方向 = **换方向**（左右 ⇄ 上下，分栏位置保留）。
+    ToggleSplit(crate::split::Axis),
+    /// **切片 E3**：`F6` —— 焦点换到另一个视图。
+    ///
+    /// `F6` 的语义按「有没有分屏」分档（见 `key_ops` 里那一支）：
+    ///
+    /// | 分屏 | 侧栏焦点可切 | `F6` |
+    /// |---|---|---|
+    /// | 开 | — | 换视图（本变体） |
+    /// | 关 | 是 | 焦点给侧栏（既有行为） |
+    /// | 关 | 否 | 循环主题（既有行为） |
+    FocusOtherPane,
+    /// **切片 E3**：`Ctrl+Alt+S` —— 开关同步滚动（垂直 + 水平）。
+    ///
+    /// 为什么不是 `Ctrl+Shift+S`：那是「另存为」。`Ctrl+Alt+S` 在这个项目里
+    /// 没有占用（`Ctrl+Alt+F` 是 Find All、`Ctrl+Alt+↑/↓` 是加光标）。
+    ToggleSyncScroll,
+    /// **切片 E3**：正在拖动分栏线时的鼠标移动（客户区坐标）。
+    ///
+    /// # 为什么它走邮箱而不是在窗口过程里直接改 `ratio`
+    ///
+    /// 分栏位置住在 `WindowRun::split`（主线程的权威值），`AppState` 只有镜像。
+    /// 窗口过程改不了它，而「改镜像 + 重排两块视图的行预算」也必须一起做 ——
+    /// 那条路径（`refresh_split_mirror` / `rebuild_live_for_split`）需要 `&mut WindowRun`。
+    DividerDrag {
+        /// 客户区 x。
+        x: i32,
+        /// 客户区 y。
+        y: i32,
+    },
     /// **批次 1.2（PLAN §3）**：`Ctrl+Tab` / `Ctrl+Shift+Tab` —— 循环切换标签。
     ///
     /// # 为什么带一个方向而不是「下 / 上」两个变体
@@ -15490,11 +15858,18 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
     // 而本项目后续还要开分屏 —— 那时候 `Ctrl+T` 会是它的。`F6` 在 VS Code 里
     // 就是「循环切换编辑器组焦点」，语义相近且不冲突。
     if vk == K::VK_F6.0 {
-        return vec![if sidebar_navigation_available() {
-            ScrollOp::FocusSidebar
-        } else {
-            ScrollOp::NextTheme
-        }];
+        return vec![
+            // **切片 E3**：分屏时 `F6` 是「换视图」—— 与 VS Code 的「循环切换
+            // 编辑器组焦点」同一个意思。单视图时保持原来的两级行为（侧栏 / 主题），
+            // 那两条既有断言因此继续绿。
+            if split_is_on() {
+                ScrollOp::FocusOtherPane
+            } else if sidebar_navigation_available() {
+                ScrollOp::FocusSidebar
+            } else {
+                ScrollOp::NextTheme
+            },
+        ];
     }
 
     let sel = if shift { Select::Extend } else { Select::Move };
@@ -15606,6 +15981,15 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
             // `C-x C-w` 之外都是它），而 `Alt+F4` 是**关窗口**（本项目的
             // `WM_CLOSE` 走未保存确认），两者必须在用户心里分得开。
             v if v == K::VK_W.0 => out.push(ScrollOp::CloseTab),
+            // **切片 E3**：`Ctrl+\` 左右分屏、`Ctrl+Shift+\` 上下分屏。
+            // 位置与 `Ctrl+B` / `Ctrl+W` 相邻 —— 都是「窗口布局」那一类。
+            v if v == K::VK_OEM_5.0 => out.push(ScrollOp::ToggleSplit(if shift {
+                crate::split::Axis::Rows
+            } else {
+                crate::split::Axis::Columns
+            })),
+            // **切片 E3**：`Ctrl+Alt+S` 开关同步滚动（`Ctrl+S` 是保存）。
+            v if v == K::VK_S.0 && alt => out.push(ScrollOp::ToggleSyncScroll),
             // **批次 2.1（PLAN §4 / FR-6.1）**：`Ctrl+B` 开关文件树侧边栏。
             //
             // 位置：`Ctrl` 组里，与 `Ctrl+Tab` / `Ctrl+W` 相邻 —— 三个键都是
@@ -16725,11 +17109,23 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
         ScrollOp::CycleTab { forward } => {
             let _ = cycle_tab(hwnd, run, forward);
         }
+        // ── 切片 E3：双视图 ─────────────────────────────────────────────
+        ScrollOp::ToggleSplit(axis) => split_toggle(hwnd, run, axis),
+        ScrollOp::FocusOtherPane => {
+            if let Some(live) = split_live_pane() {
+                focus_pane(hwnd, run, live.other());
+            }
+        }
+        ScrollOp::ToggleSyncScroll => split_toggle_sync(hwnd, run),
+        ScrollOp::DividerDrag { x, y } => divider_drag_move(hwnd, run, x, y),
         // **阶段六批次 2（FR-8.3.12）**：位置性快捷键。
         ScrollOp::ActivateTab(i) => {
             let n = run.documents.len();
             let target = if i == usize::MAX { n.saturating_sub(1) } else { i };
             if target < n && run.documents.active_index() != target {
+                // **切片 E3**：`Ctrl+1…9` 按**全局**打开顺序取标签；若那个标签在
+                // 另一个视图里，焦点跟着过去（与「点它的标签」同一个效果）。
+                split_focus_for_doc(hwnd, run, target);
                 activate_document(hwnd, run, target);
             }
         }
@@ -17780,7 +18176,10 @@ fn middle_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32) {
             .unwrap_or_default()
     });
     if let crate::tabbar::Hit::Tab(i) = crate::tabbar::hit_test(&layout, x, y) {
-        request_close_tab_at(hwnd, run, i);
+        // **切片 E3**：视图内槽位 → 文档下标。
+        if let Some(doc) = live_strip_doc(run, i) {
+            request_close_tab_at(hwnd, run, doc);
+        }
     }
 }
 
@@ -17798,6 +18197,39 @@ fn start_tab_drag(hwnd: HWND, index: usize, x: i32, y: i32) {
 /// 离开标题行则取消。
 fn tab_drag_move(hwnd: HWND, x: i32, y: i32) {
     let scale = projectdocs_platform::dpi_scale(hwnd);
+    // **切片 E3**：跨视图拖动（并行记录）。落点用**整个编辑区**的分栏几何。
+    let split_changed = with_cell(|c| {
+        let Some(s) = c.state.as_mut() else {
+            return false;
+        };
+        let Some(mut drag) = s.split_drag else {
+            return false;
+        };
+        let Some(mirror) = s.split.as_ref() else {
+            return false;
+        };
+        let before = drag;
+        let outcome = drag.update(&mirror.layout, x, y, (4.0 * scale).round().max(1.0) as i32);
+        match outcome {
+            crate::split::DragUpdate::Cancel => {
+                s.split_drag = None;
+                true
+            }
+            _ => {
+                let changed = drag != before;
+                s.split_drag = Some(drag);
+                changed
+            }
+        }
+    });
+    if split_changed {
+        with_cell(|c| {
+            if let Some(s) = c.state.as_mut() {
+                s.pending = DirtyRegion::whole();
+            }
+        });
+        invalidate(hwnd, DirtyRegion::whole());
+    }
     let (outcome, changed) = with_cell(|c| {
         let Some(s) = c.state.as_mut() else {
             return (crate::tabbar::DragUpdate::Stay, false);
@@ -17831,19 +18263,42 @@ fn tab_drag_move(hwnd: HWND, x: i32, y: i32) {
 }
 
 /// **阶段六批次 5（FR-8.12.3）**：松开 —— 只有进入拖动才重排。
+///
+/// **切片 E3**：分屏时先问「这一次拖动的落点是不是**另一个视图**」。
+/// 是 → 改归属（搬标签），同视图内的重排**不做**；否 → 走原来的重排路径
+/// （单视图时逐字节相同）。`Esc` / 拖到编辑区外时 `split_drag` 已被清掉，
+/// 两个分支都不动归属。
 fn tab_drag_drop(hwnd: HWND, run: &mut WindowRun) {
+    let split_drag = with_cell(|c| c.state.as_mut().and_then(|s| s.split_drag.take()));
+    if let Some(drag) = split_drag {
+        match drag.drop() {
+            crate::split::DragOutcome::Moved { doc, to, .. } => {
+                // 跨视图：清掉同视图重排的状态（这一次手势只有一个含义）。
+                with_cell(|c| {
+                    if let Some(s) = c.state.as_mut() {
+                        s.tab_drag = None;
+                    }
+                });
+                transfer_tab_to_pane(hwnd, run, doc, to);
+                invalidate(hwnd, DirtyRegion::whole());
+                return;
+            }
+            _ => {}
+        }
+    }
     let drag = with_cell(|c| c.state.as_mut().and_then(|s| s.tab_drag.take()));
     let Some(drag) = drag else {
         return;
     };
     if drag.active {
-        let to = if drag.insert > drag.from {
-            drag.insert - 1
-        } else {
-            drag.insert
-        };
-        if to < run.documents.len() && to != drag.from && run.documents.move_buffer(drag.from, to) {
-            refresh_tabs(run);
+        // **切片 E3**：`from` / `insert` 是**视图内**的槽位下标，先翻成文档下标。
+        let from_doc = live_strip_doc(run, drag.from);
+        let insert_doc = live_strip_doc(run, drag.insert);
+        if let (Some(from), Some(insert)) = (from_doc, insert_doc) {
+            let to = if insert > from { insert - 1 } else { insert };
+            if to < run.documents.len() && to != from && run.documents.move_buffer(from, to) {
+                refresh_tabs(run);
+            }
         }
     }
     with_cell(|c| {
@@ -17855,12 +18310,16 @@ fn tab_drag_drop(hwnd: HWND, run: &mut WindowRun) {
 }
 
 /// **阶段六批次 5（FR-8.12.4）**：取消拖动（`Esc` / 失焦）。
+///
+/// **切片 E3**：跨视图拖动一并取消 —— 改归属只发生在 `tab_drag_drop`，
+/// 所以「`Esc` 之后什么都不变」是结构上的事实，不是靠回滚。
 fn cancel_tab_drag(hwnd: HWND) {
     let had = with_cell(|c| {
         let Some(s) = c.state.as_mut() else {
             return false;
         };
-        if s.tab_drag.take().is_some() {
+        let split = s.split_drag.take();
+        if s.tab_drag.take().is_some() || split.is_some() {
             s.pending.merge(DirtyRegion::title_only());
             true
         } else {
@@ -17874,7 +18333,11 @@ fn cancel_tab_drag(hwnd: HWND) {
 
 /// 拖标签期间键盘只认 `Esc`。
 fn tab_drag_active() -> bool {
-    with_cell(|c| c.state.as_ref().is_some_and(|s| s.tab_drag.is_some()))
+    with_cell(|c| {
+        c.state
+            .as_ref()
+            .is_some_and(|s| s.tab_drag.is_some() || s.split_drag.is_some())
+    })
 }
 
 /// **阶段六批次 2（FR-8.7.6）**：复制当前标签的文件名 / 完整路径。
@@ -18375,8 +18838,8 @@ fn apply_click(
 fn apply_click_button(
     hwnd: HWND,
     run: &mut WindowRun,
-    x: i32,
-    y: i32,
+    mut x: i32,
+    mut y: i32,
     clicks: u8,
     drag: bool,
     alt: bool,
@@ -18411,6 +18874,71 @@ fn apply_click_button(
     }
     if findall_click(hwnd, run, x, y) {
         return;
+    }
+    // ── 切片 E3：分屏时先判「点在哪一个视图」─────────────────────────────
+    //
+    // # 顺序：必须在标签栏 / 滚动条 / minimap 命中**之前**
+    //
+    // 那三样在分屏时各有两份（每个视图一套），而 `tabs_last_layout` /
+    // `scrollbar_last` / `minimap_rect` 这些镜像只装**活视图**的那一份。
+    // 所以点在非活视图里时先换焦点 —— 换完之后那些镜像就是这块视图的几何，
+    // 下面的命中测试自然落到它身上（「两视图不会互相偷点击」）。
+    //
+    // # 分栏线
+    //
+    // 它是窗口级 chrome（不属于任何视图），点击 = 开始拖动；`WM_MOUSEMOVE`
+    // 里那条 `divider_drag` 分支负责后续（见 `divider_drag_move`）。
+    if let Some((layout, live, _area)) = split_geometry_now() {
+        match layout.hit(x, y) {
+            crate::split::Hit::Divider => {
+                if !drag {
+                    with_cell(|c| {
+                        if let Some(s) = c.state.as_mut() {
+                            s.divider_drag = true;
+                        }
+                    });
+                    // 抓住鼠标：拖到窗外再松开时也能收到 `WM_LBUTTONUP`。
+                    // SAFETY: hwnd 是本线程的窗口。
+                    unsafe {
+                        let _ =
+                            windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(hwnd);
+                    }
+                }
+                return;
+            }
+            crate::split::Hit::Pane(pane) if pane != live => {
+                // ① 非活视图的**标签栏**：先换焦点，再按标签命中切文档。
+                let tab_doc = if drag {
+                    None
+                } else {
+                    other_pane_tab_doc(run, x, y)
+                };
+                focus_pane(hwnd, run, pane);
+                if let Some(doc) = tab_doc {
+                    activate_pane_tab(hwnd, run, pane, doc);
+                    return;
+                }
+                // ② 非活视图的**右栏**（滚动条 / minimap 那几列）与底部水平条：
+                // 这些几何只属于「上一帧的非活视图」，换上焦点之后那一刻的
+                // `scrollbar_last` 还是**旧**活视图的。所以按视图矩形判，
+                // 落在右栏或底部条上时只换焦点、不改滚动（用户点它的意思是
+                // 「我要操作这一块」，下一帧的几何就对了）。
+                let rect = layout.pane(pane);
+                let right_rail = rect.right - view::scrollbar_width().max(1);
+                let hbar_top = rect.bottom - crate::scrollbar::H_HEIGHT;
+                if x >= right_rail || y >= hbar_top {
+                    return;
+                }
+                // ③ 其余位置 = 正文：焦点已经换好，继续走正常路径（定位光标）。
+                //
+                // 坐标要**翻译到活视图的坐标系**：下面的正文命中假设「正文区从
+                // `(侧栏右缘, chrome 下缘)` 起」，而刚点的这块可能在右半边 /
+                // 下半边。平移到视图 A 的位置之后，「点到的行/列」才与屏幕一致。
+                x += layout.a.left - rect.left;
+                y += layout.a.top - rect.top;
+            }
+            _ => {}
+        }
     }
     // **切片 H2**：滚动条不再先于预览/侧栏：它现在只覆盖正文区
     // `[editor_right - width, editor_right)`，而预览的命中在它**右边**。
@@ -18588,13 +19116,21 @@ fn apply_click_button(
     match crate::tabbar::hit_test(&tabs_layout, x, y) {
         crate::tabbar::Hit::Tab(i) => {
             if !drag {
-                activate_document(hwnd, run, i);
+                // **切片 E3**：分屏时标签栏的下标是**视图内**的下标，先翻成文档下标。
+                if let Some(doc) = live_strip_doc(run, i) {
+                    activate_document(hwnd, run, doc);
+                    if let Some(pane) = split_live_pane() {
+                        start_pane_tab_drag(hwnd, run, pane, doc, x, y);
+                    }
+                }
             }
             return;
         }
         crate::tabbar::Hit::Close(i) => {
             if !drag {
-                request_close_tab_at(hwnd, run, i);
+                if let Some(doc) = live_strip_doc(run, i) {
+                    request_close_tab_at(hwnd, run, doc);
+                }
             }
             return;
         }
@@ -19092,7 +19628,10 @@ fn refollow_with(hwnd: HWND, run: &mut WindowRun, edit_us: u64, sync: bool) {
     let (char_w, row_h, gutter_w) = metrics(hwnd);
     // **阶段六批次 1**：正文可用高度由 `body_height_for` 给（扣 chrome 三行）——
     // 与 `draw_frame` 用的**同一份** `chrome::layout`。
-    let body_h = body_height_for(w, h, scale);
+    //
+    // **切片 E3**：分屏时它收到**活视图**的高度（`live_body_height_for`），
+    // 单视图时逐字节等于 `body_height_for`。
+    let body_h = live_body_height_for(hwnd, w, h, scale);
     let page_rows = crate::scroll::rows_for_height(body_h, row_h);
     // **修复（选区偏移）**：列数的唯一来源，与绘制侧同一个 `text_x`。
     // **切片 H1**：正文区右缘不再是整窗 —— 预览左缘 / minimap 右栏都从
@@ -21603,10 +22142,56 @@ fn refresh_tabs(run: &mut WindowRun) {
     // 在闭包里再取一次同一把 `Mutex` 会**自我死锁** —— `app.rs` 里已经有过
     // 一次完全相同的事故（见 `metrics_for` 的文档）。
     let modern = run.chrome == crate::chrome_mode::ChromeMode::Modern;
+    // **切片 E3**：分屏时**两块**标签栏都要填。
+    //
+    // # 为什么分屏时不套用「单文档不画标签栏」
+    //
+    // 单视图那一条的理由是「一个标签的标签栏不告诉用户任何事」。分屏时
+    // 每一块标签栏还告诉用户「这一块是哪个文件」—— 而两块可能长得一样
+    // （克隆视图），那正是要看见的事实。所以分屏时**两块都画**。
+    if let Some(sp) = run.split.as_ref() {
+        let strip_a = sp.panes.strip_a(run.documents.len());
+        let strip_b = sp.panes.strip_b();
+        let live_doc = run.documents.active_index();
+        // A 的活标签：焦点在 A 时就是当前文档；焦点在 B 时是 A 缓存里的那个。
+        let active_a = match sp.live {
+            crate::split::Pane::A => Some(live_doc),
+            crate::split::Pane::B => sp.cache[crate::split::Pane::A.index()]
+                .as_ref()
+                .map(|c| c.doc),
+        };
+        let active_b = sp.panes.active_doc_b();
+        let (titles_a, dirty_a) = tab_titles_for(run, &strip_a);
+        let (titles_b, dirty_b) = tab_titles_for(run, &strip_b);
+        let active_a = active_a.and_then(|doc| strip_a.iter().position(|d| *d == doc));
+        let active_b = active_b.and_then(|doc| strip_b.iter().position(|d| *d == doc));
+        with_cell(|c| {
+            if let Some(s) = c.state.as_mut() {
+                s.tabs = Some(view::TabStrip {
+                    layout: crate::tabbar::TabLayout::default(),
+                    titles: titles_a,
+                    active: active_a,
+                    dirty: dirty_a,
+                    hover: None,
+                    drag: None,
+                });
+                s.tabs_other = Some(view::TabStrip {
+                    layout: crate::tabbar::TabLayout::default(),
+                    titles: titles_b,
+                    active: active_b,
+                    dirty: dirty_b,
+                    hover: None,
+                    drag: None,
+                });
+            }
+        });
+        return;
+    }
     if run.documents.len() <= 1 && !modern {
         with_cell(|c| {
             if let Some(s) = c.state.as_mut() {
                 s.tabs = None;
+                s.tabs_other = None;
             }
         });
         return;
@@ -21638,8 +22223,1095 @@ fn refresh_tabs(run: &mut WindowRun) {
                 hover: None,
                 drag: None,
             });
+            s.tabs_other = None;
         }
     });
+}
+
+/// **切片 E3**：按一组文档下标造标签栏的标题与脏标记。
+///
+/// 与 `refresh_tabs` 里那段逐字节相同的字符串拼法（打开失败的标签带后缀）——
+/// 抽出来是为了让「A 的标签表」与「B 的标签表」用**同一段**文案，而不是两份
+/// 迟早会分叉的 `format!`。
+fn tab_titles_for(run: &WindowRun, docs: &[usize]) -> (Vec<Vec<u16>>, Vec<bool>) {
+    let mut titles = Vec::with_capacity(docs.len());
+    let mut dirty = Vec::with_capacity(docs.len());
+    for doc in docs {
+        match run.documents.buffers().get(*doc) {
+            Some(b) => {
+                let name = b.file_name();
+                let title = match b.error() {
+                    Some(_) => format!("{name}（打不开）"),
+                    None => name.to_string(),
+                };
+                titles.push(view::to_wide(&title));
+                dirty.push(b.is_dirty());
+            }
+            None => {
+                titles.push(view::to_wide("?"));
+                dirty.push(false);
+            }
+        }
+    }
+    (titles, dirty)
+}
+
+// ══════════════════════════════════════════════════════════════════════════
+// 切片 E3：双视图的接线
+// ══════════════════════════════════════════════════════════════════════════
+//
+// # 这一节回答的四个问题
+//
+// | 问题 | 函数 |
+// |---|---|
+// | 两块正文各画在哪 | [`split_area_for`] / [`split_layout_for`] / [`live_pane_rect`] |
+// | 怎么开、怎么关、焦点怎么换 | [`split_toggle`] / [`split_disable`] / [`focus_pane`] |
+// | 非活视图画什么（一屏） | [`rebuild_other_pane`] / [`refresh_split_mirror`] |
+// | 同步滚动写谁 | [`split_sync_scroll`] |
+//
+// 纯逻辑（分栏公式、标签归属、拖放、比例映射）全在 `crate::split`，这一节只
+// 做「取 HWND 的尺寸 / 文档下标 / 当前滚动位置」这三件事。
+
+/// 分栏线宽度（物理像素）。
+fn divider_px(scale: f32) -> i32 {
+    view::scale_px(crate::split::DIVIDER_PX, scale)
+}
+
+/// 一个面板的最小宽度（物理像素）。
+fn min_pane_px(scale: f32) -> i32 {
+    view::scale_px(crate::split::MIN_PANE_PX, scale)
+}
+
+/// 分栏的输入区域：侧栏之右、预览之左、chrome 之下、状态栏之上。
+///
+/// 它也是**两个视图共用的那条通道**：左侧的树 / 结果 / 大纲、右侧的预览都不属于
+/// 任何一个视图（它们是窗口级的），所以分屏只切剩下的那一块。
+fn split_area_for(hwnd: HWND, w: i32, h: i32, scale: f32) -> crate::chrome::Rect {
+    let left = left_edge_from_mirror().max(0).min(w.max(1));
+    let preview_left = preview_panel_left(hwnd, w, h, scale, left);
+    let right = preview_left.unwrap_or(w).max(left).min(w.max(1));
+    let top = chrome_body_top(hwnd).max(0).min(h.max(1));
+    let bottom = (h - view::scaled_status_bar_height(scale))
+        .max(top)
+        .min(h.max(1));
+    crate::chrome::Rect {
+        left,
+        top,
+        right,
+        bottom,
+    }
+}
+
+/// 当前分屏的几何与活视图（`None` = 单视图）。
+fn split_layout_for(
+    hwnd: HWND,
+    w: i32,
+    h: i32,
+    scale: f32,
+) -> Option<(crate::split::Layout, crate::split::Pane)> {
+    let (axis, ratio, live) = with_cell(|c| {
+        c.state.as_ref().and_then(|s| {
+            s.split
+                .as_ref()
+                .map(|p| (p.axis, p.ratio, p.live))
+        })
+    })?;
+    let area = split_area_for(hwnd, w, h, scale);
+    let layout = crate::split::allocate(
+        crate::split::Rect::new(area.left, area.top, area.right, area.bottom),
+        axis,
+        ratio,
+        divider_px(scale),
+        min_pane_px(scale),
+    );
+    Some((layout, live))
+}
+
+/// 活视图的矩形（`None` = 单视图）。
+fn live_pane_rect(hwnd: HWND) -> Option<crate::split::Rect> {
+    let (w, h) = client_size(hwnd);
+    let scale = projectdocs_platform::dpi_scale(hwnd);
+    split_layout_for(hwnd, w, h, scale).map(|(layout, live)| layout.pane(live))
+}
+
+
+/// **切片 E3**：活视图的正文高度（物理像素）。
+///
+/// 它是 `page_rows` 的来源。单视图时**逐字节**等于 [`body_height_for`]；
+/// 分屏时收到视图高度 —— 于是 `PageDown` / `Ctrl+End` 的步长跟着视图变，
+/// 而不是按整窗翻一屏（那会让另一个视图「一跳就跳到底」）。
+fn live_body_height_for(hwnd: HWND, w: i32, h: i32, scale: f32) -> i32 {
+    match split_layout_for(hwnd, w, h, scale) {
+        Some((layout, live)) => {
+            let pane = layout.pane(live).height();
+            // 视图不可能比整块正文区更高（分栏线把区域切成两半）。
+            pane.min(body_height_for(w, h, scale).max(0))
+        }
+        None => body_height_for(w, h, scale),
+    }
+}
+
+/// 分屏开着吗（`F6` 的判据；窗口过程只能读 `AppState`，所以看镜像）。
+fn split_is_on() -> bool {
+    with_cell(|c| c.state.as_ref().is_some_and(|s| s.split.is_some()))
+}
+
+/// 当前分屏的几何三元组：`(layout, live, area)`（`None` = 单视图）。
+///
+/// 它只复制**几何**（三个 `Copy` 的值），不复制那一屏的行 —— 点击 / 滚轮
+/// 这类高频路径要的正是这一点。
+fn split_geometry_now() -> Option<(
+    crate::split::Layout,
+    crate::split::Pane,
+    crate::chrome::Rect,
+)> {
+    with_cell(|c| {
+        c.state.as_ref().and_then(|s| {
+            s.split
+                .as_ref()
+                .map(|p| (p.layout, p.live, p.area))
+        })
+    })
+}
+
+/// 客户区坐标落在哪个视图里（`None` = 单视图 / 分栏线 / 编辑区外）。
+fn split_pane_at(x: i32, y: i32) -> Option<crate::split::Pane> {
+    let (layout, _, _) = split_geometry_now()?;
+    match layout.hit(x, y) {
+        crate::split::Hit::Pane(pane) => Some(pane),
+        _ => None,
+    }
+}
+
+/// **切片 E3**：把**活视图**标签栏上的第 `strip_index` 个槽位翻成文档下标。
+///
+/// 单视图时恒等（`Some(strip_index)`）—— 所以所有既有调用点改成经过它之后，
+/// 单视图的行为一个字节都没变。
+fn live_strip_doc(run: &WindowRun, strip_index: usize) -> Option<usize> {
+    match run.split.as_ref() {
+        None => Some(strip_index),
+        Some(sp) => match sp.live {
+            crate::split::Pane::A => sp
+                .panes
+                .strip_a(run.documents.len())
+                .get(strip_index)
+                .copied(),
+            crate::split::Pane::B => sp.panes.strip_b().get(strip_index).copied(),
+        },
+    }
+}
+
+/// **切片 E3**：非活视图标签栏上的命中 → 文档下标（点击跨视图切标签用）。
+fn other_pane_tab_doc(run: &WindowRun, x: i32, y: i32) -> Option<usize> {
+    let layout = with_cell(|c| {
+        c.state
+            .as_ref()
+            .map(|s| s.tabs_other_last_layout.clone())
+    })?;
+    let crate::tabbar::Hit::Tab(i) = crate::tabbar::hit_test(&layout, x, y) else {
+        return None;
+    };
+    let sp = run.split.as_ref()?;
+    match sp.live.other() {
+        // 非活视图是 A 时它没有显式表（补集）。
+        crate::split::Pane::A => sp.panes.strip_a(run.documents.len()).get(i).copied(),
+        crate::split::Pane::B => sp.panes.strip_b().get(i).copied(),
+    }
+}
+
+/// **切片 E3**：在某个视图里激活一个标签（点标签栏 / `Ctrl+Tab` / 拖放落点共用）。
+///
+/// 调用前该视图必须**已经是活视图**（`focus_pane` 已跑过）—— 否则这里会与
+/// 「活视图 == 当前文档」这条不变量打架。
+fn activate_pane_tab(hwnd: HWND, run: &mut WindowRun, pane: crate::split::Pane, doc: usize) {
+    if pane == crate::split::Pane::B {
+        if let Some(sp) = run.split.as_mut() {
+            sp.panes.set_active_b(doc);
+        }
+    }
+    if run.documents.active_index() != doc {
+        activate_document(hwnd, run, doc);
+    } else {
+        refresh_tabs(run);
+    }
+    refresh_split_mirror(hwnd, run);
+    invalidate(hwnd, DirtyRegion::whole());
+}
+
+/// **切片 E3**：在标签上按下时，记下「这一次可能拖到另一个视图」。
+///
+/// 与 `tabbar::Drag` 并行记录：那个管同视图内的重排，这一个管跨视图的落点。
+/// 松手时由 `tab_drag_drop` 按**指针落点**二选一。
+fn start_pane_tab_drag(
+    hwnd: HWND,
+    run: &WindowRun,
+    pane: crate::split::Pane,
+    doc: usize,
+    x: i32,
+    y: i32,
+) {
+    if run.split.is_none() {
+        return;
+    }
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.split_drag = Some(crate::split::TabDrag::begin(doc, pane, x, y));
+        }
+    });
+    let _ = hwnd;
+}
+
+/// **切片 E3**：松手时把标签从一个视图搬到另一个。
+///
+/// # 它做的四件事
+///
+/// | # | 做什么 |
+/// |---|---|
+/// | ① | 改归属（B 拿到它 / 交回 A），`clone = false` = **搬**，不是复制 |
+/// | ② | 焦点换到目标视图，并激活那个文档（用户看到的就是「它过去了」） |
+/// | ③ | 两块视图的标签栏、镜像、另一块的一屏全部重建 |
+/// | ④ | 若源视图被搬空 → 收起分屏（单视图） |
+fn transfer_tab_to_pane(
+    hwnd: HWND,
+    run: &mut WindowRun,
+    doc: usize,
+    to: crate::split::Pane,
+) {
+    let Some(sp) = run.split.as_mut() else {
+        return;
+    };
+    match to {
+        crate::split::Pane::B => {
+            sp.panes.open_in_b(doc, false);
+        }
+        crate::split::Pane::A => {
+            sp.panes.remove_from_b(doc);
+        }
+    }
+    // 归属模型的自检：只在 debug 构建里跑（一次 O(标签数) 的检查，用户看不到）。
+    debug_assert!(sp.panes.check().is_ok(), "标签归属不变量被破坏");
+    focus_pane(hwnd, run, to);
+    activate_pane_tab(hwnd, run, to, doc);
+    let len = run.documents.len();
+    let collapse = run
+        .split
+        .as_ref()
+        .is_some_and(|sp| sp.panes.is_empty_b() || sp.panes.strip_a(len).is_empty());
+    if collapse {
+        split_disable(hwnd, run);
+        return;
+    }
+    refresh_tabs(run);
+    rebuild_other_pane(hwnd, run);
+    refresh_split_mirror(hwnd, run);
+    set_save_status(Some(format!(
+        "标签已移到视图 {}",
+        to.name()
+    )));
+    update_status_position(hwnd, run);
+    invalidate(hwnd, DirtyRegion::whole());
+}
+
+/// **切片 E3**：拖动分栏线（`ScrollOp::DividerDrag` 的落点）。
+///
+/// # 它改什么、不改什么
+///
+/// | 改 | 不改 |
+/// |---|---|
+/// | `SplitState::ratio`（千分比） | 两个视图的文档 / 标签归属 / 滚动位置 |
+/// | 两个视图的一屏行预算（`page_rows` / `columns` 变了） | 文档内容（一个字节都不读改） |
+///
+/// 比值的夹紧在 `split::ratio_for_pointer` 里（两个面板都不小于最小值），
+/// 所以拖到窗口边缘时不会出现负宽视图。
+fn divider_drag_move(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32) {
+    let scale = projectdocs_platform::dpi_scale(hwnd);
+    let (w, h) = client_size(hwnd);
+    let Some((layout, _live, _area)) = split_geometry_now() else {
+        return;
+    };
+    let area = crate::split::Rect::new(
+        layout.a.left.min(layout.b.left),
+        layout.a.top.min(layout.b.top),
+        layout.a.right.max(layout.b.right),
+        layout.a.bottom.max(layout.b.bottom),
+    );
+    let Some(sp) = run.split.as_mut() else {
+        return;
+    };
+    let ratio = crate::split::ratio_for_pointer(
+        area,
+        sp.axis,
+        divider_px(scale),
+        min_pane_px(scale),
+        x,
+        y,
+    );
+    if ratio == sp.ratio {
+        return;
+    }
+    sp.ratio = ratio;
+    // 两块视图的宽度/高度都变了 → 行预算与列数都要重排；分栏线也要重画。
+    let _ = (w, h);
+    refresh_split_mirror(hwnd, run);
+    rebuild_other_pane(hwnd, run);
+    refresh_split_mirror(hwnd, run);
+    rebuild_live_for_split(hwnd, run);
+    invalidate(hwnd, DirtyRegion::whole());
+}
+
+/// 当前分屏的活视图（`None` = 单视图）。
+fn split_live_pane() -> Option<crate::split::Pane> {
+    with_cell(|c| c.state.as_ref().and_then(|s| s.split.as_ref().map(|p| p.live)))
+}
+
+/// **切片 E3**：把非活视图的一屏重排出来（不参与焦点、不读全文）。
+///
+/// # 它读多少
+///
+/// 与滚动一屏**同一个上界**：`scroll::scroll` + `rebuild_viewport` 只读
+/// `SCROLL_READ_BYTES`（128 KiB）以内的一段。所以「分屏不增加首帧读取量」
+/// 在结构上成立：本函数**不在启动路径上**（`run.split` 启动时是 `None`），
+/// 而用户在分屏后每滚动一屏才付一次这条成本。
+///
+/// # 为什么它自己拿 `doc` 而不是复用活视图的
+///
+/// 非活视图可能看**另一个**文档（从 A 拖过来的标签）。`Documents::buffers_mut()`
+/// 给的是「按文档下标取」，与 `active` 无关 —— 这正是「标签归属」与「活动文档」
+/// 分开之后需要的那一条访问。
+fn rebuild_other_pane(hwnd: HWND, run: &mut WindowRun) {
+    // 先把窗口几何与滚轮步长取出来（`run` 随后要按字段借出）。
+    let (w, h) = client_size(hwnd);
+    let scale = projectdocs_platform::dpi_scale(hwnd);
+    let wheel_lines = wheel_lines_of(run);
+    let render_folds = run
+        .outline
+        .as_ref()
+        .map(|state| state.folds.clone())
+        .unwrap_or_default();
+    let folds_on = !render_folds.is_identity();
+    // 目标视图的矩形（决定一屏几行几列）。
+    let Some((layout, live)) = split_layout_for(hwnd, w, h, scale) else {
+        return;
+    };
+    let other = live.other();
+    let pane_rect = layout.pane(other);
+    let (_, row_h, _) = metrics(hwnd);
+    let page_rows = crate::scroll::rows_for_height(pane_rect.height(), row_h).max(1);
+    // 右栏几何走 `minimap::gutter` —— 非活视图的 minimap 在 v1 不画（见模块文档的
+    // 边界表），但正文列数仍然从同一个函数扣，于是「正文不会画到滚动条底下」。
+    let columns = body_columns_in(hwnd, pane_rect.right);
+    let Some(sp) = run.split.as_mut() else {
+        return;
+    };
+    let Some(cache) = sp.other_cache_mut() else {
+        return;
+    };
+    let doc_index = cache.doc;
+    let Some(buf) = run.documents.buffers_mut().get_mut(doc_index) else {
+        return;
+    };
+    let Some(doc) = buf.opened.doc.as_mut() else {
+        return;
+    };
+    let file_len = doc.len();
+    let index = match &mut buf.opened.index {
+        IndexState::Ready(idx) => Some(idx),
+        IndexState::Building(_) | IndexState::Disabled => None,
+    };
+    // 当前缓存视口的一份替身（滚动层要它算 Page / 步长）。
+    let current = crate::scroll::Viewport {
+        top_line: cache.top_line,
+        top_seg: cache.top_seg,
+        rows: cache.rows.clone(),
+        exact: true,
+        bytes_read: 0,
+        page_rows,
+        columns,
+        wrap: cache.view.wrap_columns(),
+    };
+    let mut ctx = crate::scroll::ScrollContext {
+        doc,
+        index,
+        file_len,
+    };
+    let mut out = crate::scroll::scroll(
+        &current,
+        &mut ctx,
+        crate::scroll::ScrollRequest::ToPosition {
+            line: cache.top_line,
+            seg: cache.top_seg,
+        },
+        wheel_lines,
+    );
+    let top_offset = out
+        .viewport
+        .rows
+        .first()
+        .map(|row| row.offset.saturating_sub(u64::from(row.seg.start)))
+        .unwrap_or(0);
+    if folds_on {
+        if let Some(rows) = rebuild_viewport(
+            ctx.doc,
+            &mut cache.view,
+            out.viewport.top_line,
+            top_offset,
+            out.viewport.top_seg,
+            page_rows,
+            columns,
+            Some(&render_folds),
+            None,
+        ) {
+            out.viewport.rows = rows;
+        }
+    } else if let Some(rows) = rebuild_viewport(
+        ctx.doc,
+        &mut cache.view,
+        out.viewport.top_line,
+        top_offset,
+        out.viewport.top_seg,
+        page_rows,
+        columns,
+        None,
+        None,
+    ) {
+        out.viewport.rows = rows;
+    }
+    crate::scroll::ensure_editing_line(&mut out.viewport.rows, out.viewport.top_line, 0);
+    // 颜色：同一个引擎、同一个 bridge —— 与活视图**完全同一条**高亮路径。
+    //
+    // `block_start` 直接用「视口第一行的行首偏移」：它已经由滚动层算好
+    // （`top_offset`），不必再查一次索引 —— 也避免与 `ctx.index` 的借用重叠。
+    let (lang, tier) = (buf.lang, buf.tier);
+    let block_start = top_offset;
+    let engine = buf
+        .engine
+        .get_or_insert_with(|| projectdocs_highlight::Engine::new(lang, tier));
+    let spans = crate::highlight_bridge::highlight_rows(
+        ctx.doc,
+        engine,
+        &out.viewport.rows,
+        block_start,
+    )
+    .spans;
+    cache.top_line = out.viewport.top_line;
+    cache.top_seg = out.viewport.top_seg;
+    cache.page_rows = page_rows;
+    cache.columns = columns;
+    cache.scroll_columns = scroll_columns_for(&out.viewport.rows, out.viewport.wrap.is_some());
+    cache.total_lines = match &buf.opened.index {
+        IndexState::Ready(idx) => idx.total_lines().unwrap_or(0),
+        IndexState::Building(_) | IndexState::Disabled => 0,
+    };
+    cache.rows = out.viewport.rows;
+    cache.colours = spans;
+}
+
+/// **切片 E3**：把一个视图的滚动位置按比例同步到另一个视图。
+///
+/// # 它为什么不会打架
+///
+/// 只有**活视图**能收到用户手势（滚轮 / Page / `Ctrl+G` / refollow 全部作用在
+/// `Documents::active` 上），而本函数只写**非活视图**的缓存、不经过
+/// `apply_scroll`。于是「A 滚 → B 滚 → A 又滚」这个环在结构上不存在
+/// （`split::SyncScroll::plan` 的第一个参数就是活视图）。
+///
+/// # 什么时候调
+///
+/// `apply_scroll` 的末尾（所有「正文视口顶变了」的入口都汇到那里：滚轮、
+/// PageUp/PageDown、Home/End、`Ctrl+G`、大纲点击、搜索结果、refollow）。
+/// 开关关着时它是一次 `bool` 读 + 直接返回。
+fn split_sync_scroll(hwnd: HWND, run: &mut WindowRun) {
+    let Some(sp) = run.split.as_ref() else {
+        return;
+    };
+    if !sp.sync.enabled {
+        return;
+    }
+    let Some(cache) = sp.other_cache() else {
+        return;
+    };
+    let live = sp.live;
+    let (src_top, src_cols, src_total) = with_cell(|c| {
+        c.state
+            .as_ref()
+            .map(|s| (s.viewport.top_line, s.scroll_columns, s.total_lines))
+            .unwrap_or((0, 0, 0))
+    });
+    if src_total == 0 {
+        return;
+    }
+    let (dst_total, dst_cols) = (cache.total_lines, cache.scroll_columns);
+    let Some((_, target)) = sp.sync.plan(
+        live,
+        crate::split::ScrollPos {
+            top_line: src_top,
+            x_offset: with_cell(|c| c.state.as_ref().map(|s| s.x_offset).unwrap_or(0)),
+        },
+        src_total,
+        src_cols,
+        dst_total,
+        dst_cols,
+    ) else {
+        return;
+    };
+    // 写非活视图：行号 + 水平偏移，然后重排一屏（读量有上界，见 `rebuild_other_pane`）。
+    //
+    // 「水平也同步」在**借用之前**读出来（`run.split` 随后被按字段借走）。
+    let horizontal = run.split.as_ref().is_some_and(|s| s.sync.horizontal);
+    let Some(sp) = run.split.as_mut() else {
+        return;
+    };
+    let Some(cache) = sp.other_cache_mut() else {
+        return;
+    };
+    if cache.top_line == target.top_line && cache.x_offset == target.x_offset {
+        return;
+    }
+    cache.top_line = target.top_line;
+    cache.top_seg = 0;
+    if horizontal {
+        cache.x_offset = target.x_offset;
+    }
+    rebuild_other_pane(hwnd, run);
+    invalidate(hwnd, DirtyRegion::body_only());
+}
+
+/// **切片 E3**：把「活视图」当前状态存进它自己的缓存槽（切视图前的第一步）。
+///
+/// # 为什么 `TextView` 是**换**而不是**拷**
+///
+/// `projectdocs_text::TextView` 不实现 `Clone`（它是排版状态，逐字段复制没有
+/// 意义）。而「每个视图各有自己的软换行 / 折行段」要求两份独立的排版状态 ——
+/// 所以这里把它与缓冲那一份**交换**：活视图的那份进缓存，目标视图的那份
+/// （由 `focus_pane` 的第二步）进缓冲。交换是 O(1)，没有复制。
+fn snapshot_live_pane(run: &mut WindowRun) -> Option<PaneCache> {
+    let (top_line, top_seg, x_offset, page_rows, columns, scroll_columns, total_lines, rows, colours) =
+        with_cell(|c| {
+            c.state.as_ref().map(|s| {
+                (
+                    s.viewport.top_line,
+                    s.viewport.top_seg,
+                    s.x_offset,
+                    s.page_rows,
+                    s.columns,
+                    s.scroll_columns,
+                    s.total_lines,
+                    s.viewport.rows.clone(),
+                    s.colours.clone(),
+                )
+            })
+        })?;
+    let doc = run.documents.active_index();
+    let mut cache = PaneCache {
+        doc,
+        top_line,
+        top_seg,
+        x_offset,
+        page_rows,
+        columns,
+        scroll_columns,
+        total_lines,
+        rows,
+        colours,
+        view: projectdocs_text::TextView::new(),
+    };
+    if let Some(buf) = run.documents.active_mut() {
+        std::mem::swap(&mut cache.view, &mut buf.opened.view);
+    }
+    Some(cache)
+}
+
+/// **切片 E3**：把一个视图的缓存装回 `AppState`（切视图的第四步）。
+///
+/// 它只写绘制镜像，不重排 —— 缓存里的 `rows` 就是这个视图一屏的内容
+/// （失焦期间它的文档不可能被编辑：编辑永远发生在活视图上）。
+fn install_pane_cache(hwnd: HWND, run: &mut WindowRun, cache: PaneCache) {
+    let (page_rows, columns) = (cache.page_rows.max(1), cache.columns);
+    let wrap = cache.view.wrap_columns();
+    let vp = crate::scroll::Viewport {
+        top_line: cache.top_line,
+        top_seg: cache.top_seg,
+        rows: cache.rows,
+        exact: true,
+        bytes_read: 0,
+        page_rows,
+        columns,
+        wrap,
+    };
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.set_viewport(vp);
+            s.x_offset = cache.x_offset;
+            s.scroll_columns = cache.scroll_columns;
+            s.total_lines = cache.total_lines;
+            s.colours = cache.colours;
+            s.pending = DirtyRegion::whole();
+        }
+    });
+    // 状态栏 / 标题 / 光标都要跟着新文档重算一遍。
+    prime_caret(hwnd, run, None);
+    update_status_position(hwnd, run);
+}
+
+/// **切片 E3**：把焦点换到另一个视图。
+///
+/// # 它做的七件事（顺序不能换）
+///
+/// | # | 做什么 | 为什么在这一步 |
+/// |---|---|---|
+/// | ① | 存下活视图（行 / 颜色 / 滚动 / 它自己的 `TextView`） | 切走之后拿不到了 |
+/// | ② | 取出目标视图的缓存 | 它可能在另一篇文档上 |
+/// | ③ | 两份 `TextView` 交换（活 → 缓存，目标 → 缓冲） | 每个视图各有自己的软换行状态 |
+/// | ④ | `Documents.active` 指向目标视图的文档 | 「当前文档」跟着焦点走 |
+/// | ⑤ | 装回目标视图的绘制状态 | 屏幕上那一块换成它的滚动位置 |
+/// | ⑥ | 重建目标视图的视口（宽度/高度可能变过） | 视图矩形与切走时相同 → 这一步通常无操作 |
+/// | ⑦ | 重画整窗 | 两块都变了（活动标记 / 光标 / 状态栏） |
+fn focus_pane(hwnd: HWND, run: &mut WindowRun, target: crate::split::Pane) {
+    let Some(sp) = run.split.as_ref() else {
+        return;
+    };
+    if sp.live == target {
+        return;
+    }
+    let Some(target_doc) = sp.active_doc_of(target) else {
+        return;
+    };
+    // ① 活视图的状态
+    let Some(live_cache) = snapshot_live_pane(run) else {
+        return;
+    };
+    let live = run.split.as_ref().map(|s| s.live).unwrap_or(crate::split::Pane::A);
+    // ② 目标视图的缓存（没有就造一个空的：第一次切过去时它的视口由 ⑤/⑥ 现建）
+    let target_cache = run
+        .split
+        .as_mut()
+        .and_then(|s| s.cache[target.index()].take())
+        .unwrap_or_else(|| PaneCache {
+            doc: target_doc,
+            top_line: 0,
+            top_seg: 0,
+            x_offset: 0,
+            page_rows: 1,
+            columns: LAYOUT_MAX_COLUMNS,
+            scroll_columns: 0,
+            total_lines: 0,
+            rows: Vec::new(),
+            colours: Vec::new(),
+            view: projectdocs_text::TextView::new(),
+        });
+    // ③ `TextView` 交换：活视图那份进缓存槽，目标那份进缓冲。
+    let mut live_cache = live_cache;
+    let mut target_cache = target_cache;
+    if let Some(buf) = run.documents.active_mut() {
+        std::mem::swap(&mut live_cache.view, &mut buf.opened.view);
+    }
+    if let Some(buf) = run.documents.buffers_mut().get_mut(target_doc) {
+        std::mem::swap(&mut target_cache.view, &mut buf.opened.view);
+    }
+    // ④ 活动文档跟着焦点走
+    run.documents.switch_to(target_doc);
+    // ⑤ 装回绘制状态（空缓存 = 还没有排过一屏 → 装完立刻重排一次）
+    let needs_rebuild = target_cache.rows.is_empty();
+    install_pane_cache(hwnd, run, target_cache);
+    if needs_rebuild {
+        rebuild_live_for_split(hwnd, run);
+    }
+    // ⑥ 缓存槽与活视图标记
+    if let Some(sp) = run.split.as_mut() {
+        sp.cache[live.index()] = Some(live_cache);
+        sp.cache[target.index()] = None;
+        sp.live = target;
+    }
+    // ⑤.5 目标文档的标题 / 状态栏 / 标签栏活动标记 / 大纲 / 预览 / minimap
+    if let Some(buf) = run.documents.active() {
+        run.title_base = format!("ProjectDocs — {}", buf.path().display());
+    }
+    refresh_title(hwnd, run);
+    refresh_tabs(run);
+    refresh_minimap(hwnd, run);
+    refresh_fold_marks(run);
+    // ⑦ 整窗重画：两块视图的像素都变了
+    invalidate(hwnd, DirtyRegion::whole());
+}
+
+/// **切片 E3**：`Ctrl+\` / `Ctrl+Shift+\` 的开关语义。
+///
+/// | 现状 | 按同一个方向 | 按另一个方向 |
+/// |---|---|---|
+/// | 单视图 | 开分屏（那个方向） | 开分屏（那个方向） |
+/// | 已分屏（同方向） | 关分屏（B 的标签回 A） | 换方向，分栏位置保留 |
+fn split_toggle(hwnd: HWND, run: &mut WindowRun, axis: crate::split::Axis) {
+    match run.split.as_ref() {
+        None => split_enable(hwnd, run, axis),
+        Some(sp) if sp.axis == axis => split_disable(hwnd, run),
+        Some(_) => split_enable(hwnd, run, axis),
+    }
+}
+
+/// **切片 E3**：`Ctrl+Alt+S` —— 开关同步滚动。
+///
+/// **打开的那一瞬间就对齐一次**：否则用户按下开关之后要等下一次滚动才看得见
+/// 效果，会以为没生效（「开关即时生效」是验收第 5 条的一半）。
+fn split_toggle_sync(hwnd: HWND, run: &mut WindowRun) {
+    let Some(sp) = run.split.as_mut() else {
+        // 单视图：没有可同步的对象。说出来，不静默（与「没有标签可关」同一条纪律）。
+        set_save_status(Some("同步滚动只在分屏时有效（Ctrl+\\ 开分屏）".into()));
+        update_status_position(hwnd, run);
+        invalidate(hwnd, DirtyRegion::status_only());
+        return;
+    };
+    sp.sync.enabled = !sp.sync.enabled;
+    sp.sync.horizontal = true;
+    let on = sp.sync.enabled;
+    if on {
+        // 打开时立刻按比例对齐一次（垂直 + 水平）。
+        split_sync_scroll(hwnd, run);
+    }
+    refresh_split_mirror(hwnd, run);
+    set_save_status(Some(if on {
+        "同步滚动：开（垂直 + 水平；Ctrl+Alt+S 关闭）".into()
+    } else {
+        "同步滚动：关".into()
+    }));
+    update_status_position(hwnd, run);
+    invalidate(hwnd, DirtyRegion::body_only());
+}
+
+/// **切片 E3**：新打开一个文档之后，把它记到**活视图**的标签表里。
+///
+/// # 为什么需要它
+///
+/// `Documents` 是所有打开文档的全局表；A 的标签表是它的补集（去掉 B 独占的那些），
+/// 所以「活视图是 A」时新文档自动出现。而 B 是显式表 —— 活视图是 B 时若不登记，
+/// `Documents.active`（= 新文档）就不在 B 的标签表里，「活动标签」与「当前文档」
+/// 会分叉。调用点只有 `open_into_window`（所有打开入口都汇到那里）。
+fn split_note_new_document(run: &mut WindowRun) {
+    let Some(sp) = run.split.as_mut() else {
+        return;
+    };
+    if sp.live != crate::split::Pane::B {
+        return;
+    }
+    let doc = run.documents.active_index();
+    sp.panes.open_in_b(doc, false);
+}
+
+/// **切片 E3**：按文档下标找它的**归属视图**，必要时把焦点换过去。
+///
+/// # 为什么「打开已开着的文件」也要换焦点
+///
+/// 搜索结果 / 大纲 / 树 / 快速打开都汇到 `open_into_window`：文件已经开着时它只调
+/// `activate_document`。分屏之后「当前文档」跟着焦点走 —— 若那个文档躺在另一个
+/// 视图里，只改 `Documents.active` 会让**活动视图的标签表里没有当前文档**
+/// （标签栏活动标记丢失、`Ctrl+W` 关错东西）。所以先把焦点换到它所在的那个视图。
+fn split_focus_for_doc(hwnd: HWND, run: &mut WindowRun, doc: usize) {
+    let Some(sp) = run.split.as_ref() else {
+        return;
+    };
+    // 归属判据只有 `strip_b`（A 是补集）：在 B 的表里 = B，否则 = A。
+    let owner = if sp.panes.strip_b().contains(&doc) {
+        crate::split::Pane::B
+    } else {
+        crate::split::Pane::A
+    };
+    if owner != sp.live {
+        focus_pane(hwnd, run, owner);
+    }
+    // B 的活标签跟着「用户现在在用它」走（活动标记与当前文档不能分叉）。
+    if owner == crate::split::Pane::B {
+        if let Some(sp) = run.split.as_mut() {
+            sp.panes.set_active_b(doc);
+        }
+        refresh_tabs(run);
+    }
+}
+
+/// **切片 E3**：开分屏。
+///
+/// # 语义（「拖动标签到另一视图」之外唯一的入口）
+/// | 情形 | B 拿到什么 | 焦点 |
+/// |---|---|---|
+/// | 有 ≥2 个标签 | **搬**走当前标签（A 的标签表里不再有它） | B |
+/// | 只有 1 个标签 | **克隆**视图（A 与 B 看同一份文档，各有各的滚动） | B |
+///
+/// 「搬」与「克隆」的判据是 [`crate::split::Panes::open_in_b`] 的 `clone` 参数；
+/// 后者正是交付里那句「克隆同一文档可以后置」的实现 —— 克隆时 A 的标签表一个
+/// 都不少，B 里那条是同一个文档的第二个视图。
+fn split_enable(hwnd: HWND, run: &mut WindowRun, axis: crate::split::Axis) {
+    if run.split.is_some() {
+        // 已经开着：只换方向（左右 ⇄ 上下）。分栏位置保留。
+        if let Some(sp) = run.split.as_mut() {
+            sp.axis = axis;
+        }
+        refresh_split_mirror(hwnd, run);
+        rebuild_other_pane(hwnd, run);
+        refresh_split_mirror(hwnd, run);
+        set_save_status(Some(format!("分屏：{}", crate::split::axis_name(axis))));
+        update_status_position(hwnd, run);
+        invalidate(hwnd, DirtyRegion::whole());
+        return;
+    }
+    let doc = run.documents.active_index();
+    let clone = run.documents.len() <= 1;
+    let mut state = SplitState::new(axis, doc, clone);
+    // 焦点落在 B：界面上的效果是「当前标签出现在右/下面，并且可以直接滚它」。
+    state.live = crate::split::Pane::B;
+    // A 的缓存：让 A 显示剩下的第一个标签（搬走之后 A 的标签表可能非空）。
+    let strip_a = state.panes.strip_a(run.documents.len());
+    let a_doc = strip_a.first().copied();
+    run.split = Some(state);
+    if let Some(doc) = a_doc {
+        if let Some(cache) = fresh_pane_cache(run, doc) {
+            if let Some(sp) = run.split.as_mut() {
+                sp.cache[crate::split::Pane::A.index()] = Some(cache);
+            }
+        }
+    }
+    refresh_tabs(run);
+    // 先建几何（`rebuild_other_pane` 从镜像里读分栏矩形），再排另一块的一屏，
+    // 最后把排好的行写回镜像。
+    refresh_split_mirror(hwnd, run);
+    rebuild_other_pane(hwnd, run);
+    // 活视图（B）的一屏按新的宽度/高度重排一次：视图变窄了，列数必须跟着变。
+    rebuild_live_for_split(hwnd, run);
+    refresh_split_mirror(hwnd, run);
+    set_save_status(Some(format!(
+        "分屏：{}（F6 换焦点，Ctrl+\\ 关闭）",
+        crate::split::axis_name(axis)
+    )));
+    update_status_position(hwnd, run);
+    invalidate(hwnd, DirtyRegion::whole());
+}
+
+/// **切片 E3**：关分屏。B 的标签**回**到 A（打开顺序，不是回搬顺序）。
+fn split_disable(hwnd: HWND, run: &mut WindowRun) {
+    if run.split.take().is_none() {
+        return;
+    }
+    // 归属模型整份丢掉：A 的标签表是「不在 B 里的那些」的补集，所以 B 的标签
+    // 会自动回到 A（顺序 = 打开顺序，不是回搬顺序），`Documents.active` 不动 ——
+    // 用户看到的文档不该因为关分屏而换掉。
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.split = None;
+            s.tabs_other = None;
+            s.tabs_other_last_layout = crate::tabbar::TabLayout::default();
+            s.divider_drag = false;
+            s.pending = DirtyRegion::whole();
+        }
+    });
+    refresh_tabs(run);
+    // 活视图的视口按整窗宽度重排（分屏时它只有一半宽）。
+    rebuild_live_for_split(hwnd, run);
+    refresh_minimap(hwnd, run);
+    set_save_status(Some("已退出分屏".into()));
+    update_status_position(hwnd, run);
+    invalidate(hwnd, DirtyRegion::whole());
+}
+
+/// 造一份「刚打开时」的视图缓存（行号 0、没有颜色）。
+fn fresh_pane_cache(run: &mut WindowRun, doc: usize) -> Option<PaneCache> {
+    let buf = run.documents.buffers_mut().get_mut(doc)?;
+    let total_lines = match &buf.opened.index {
+        IndexState::Ready(idx) => idx.total_lines().unwrap_or(0),
+        IndexState::Building(_) | IndexState::Disabled => 0,
+    };
+    let mut view = projectdocs_text::TextView::new();
+    // 软换行与编码跟着这个文档自己的排版状态（分屏不改变「这个文件怎么排」）。
+    view.set_wrap(buf.opened.view.wrap_columns());
+    let first = buf.opened.view.rows().first().cloned();
+    Some(PaneCache {
+        doc,
+        top_line: 0,
+        top_seg: 0,
+        x_offset: 0,
+        page_rows: first.iter().count().max(1),
+        columns: LAYOUT_MAX_COLUMNS,
+        scroll_columns: 0,
+        total_lines,
+        rows: buf.opened.view.rows().to_vec(),
+        colours: Vec::new(),
+        view,
+    })
+}
+
+/// **切片 E3**：分屏打开/关闭之后，把**活视图**的一屏按新几何重排。
+///
+/// 视图宽度从「整窗」变成「半窗」时，列数与折行都变了；不重排就会出现
+/// 「正文按整窗宽度排版、却只画得下半窗」—— 用户看到的是每条长行都被截断。
+fn rebuild_live_for_split(hwnd: HWND, run: &mut WindowRun) {
+    let (w, h) = client_size(hwnd);
+    let scale = projectdocs_platform::dpi_scale(hwnd);
+    let body_h = live_body_height_for(hwnd, w, h, scale);
+    let (_, row_h, _) = metrics(hwnd);
+    let rows = crate::scroll::rows_for_height(body_h, row_h).max(1);
+    let columns = body_columns(hwnd, w);
+    let (top_line, top_seg, top_offset) = with_cell(|c| {
+        c.state
+            .as_ref()
+            .map(|s| {
+                (
+                    s.viewport.top_line,
+                    s.viewport.top_seg,
+                    s.viewport
+                        .rows
+                        .first()
+                        .map(|r| r.offset.saturating_sub(u64::from(r.seg.start)))
+                        .unwrap_or(0),
+                )
+            })
+            .unwrap_or((0, 0, 0))
+    });
+    let render_folds = run.outline.as_ref().map(|state| state.folds.clone());
+    let Some(buf) = run.documents.active_mut() else {
+        return;
+    };
+    let Some(doc) = buf.opened.doc.as_mut() else {
+        return;
+    };
+    let rebuilt = rebuild_viewport(
+        doc,
+        &mut buf.opened.view,
+        top_line,
+        top_offset,
+        top_seg,
+        rows,
+        columns,
+        render_folds.as_ref(),
+        None,
+    );
+    let folds = render_folds.as_ref().filter(|f| !f.is_identity());
+    let _ = folds;
+    let Some(rows_out) = rebuilt else {
+        return;
+    };
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.page_rows = rows;
+            s.viewport.page_rows = rows;
+            s.viewport.columns = columns;
+            s.viewport.rows = rows_out;
+            s.viewport.exact = true;
+            s.scroll_columns = scroll_columns_for(&s.viewport.rows, s.viewport.wrap.is_some());
+            s.pending = DirtyRegion::whole();
+        }
+    });
+    refresh_highlight(hwnd, run);
+    prime_caret(hwnd, run, None);
+    refresh_fold_marks(run);
+}
+
+/// **切片 E3**：把分屏的绘制镜像写进 `AppState`（`paint` 读它）。
+///
+/// 它每帧由 `paint` 之外的主线程调用一次（开关 / 切视图 / 重建/ 尺寸变化）。
+/// 镜像里的 `layout` 与命中、拖动用的是**同一次** `split::allocate` ——
+/// 于是「画在哪」与「点在哪」不可能分叉。
+fn refresh_split_mirror(hwnd: HWND, run: &mut WindowRun) {
+    let (w, h) = client_size(hwnd);
+    let scale = projectdocs_platform::dpi_scale(hwnd);
+    let Some(sp) = run.split.as_ref() else {
+        with_cell(|c| {
+            if let Some(s) = c.state.as_mut() {
+                s.split = None;
+                s.tabs_other = None;
+            }
+        });
+        return;
+    };
+    let (axis, ratio, live) = (sp.axis, sp.ratio, sp.live);
+    let area = split_area_for(hwnd, w, h, scale);
+    let layout = crate::split::allocate(
+        crate::split::Rect::new(area.left, area.top, area.right, area.bottom),
+        axis,
+        ratio,
+        divider_px(scale),
+        min_pane_px(scale),
+    );
+    let other = live.other();
+    let other_paint = sp.other_cache().map(|cache| OtherPanePaint {
+        pane: other,
+        rows: cache.rows.clone(),
+        colours: cache.colours.clone(),
+        top_line: cache.top_line,
+        x_offset: cache.x_offset,
+        visible_columns: cache.columns,
+        scroll_columns: cache.scroll_columns,
+        total_lines: cache.total_lines,
+    });
+    let paint_mirror = SplitPaint {
+        axis,
+        ratio,
+        live,
+        area,
+        layout,
+        other: other_paint,
+    };
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.split = Some(paint_mirror);
+        }
+    });
+}
+
+/// **切片 E3**：`split::Rect` → `chrome::Rect`（同构，只差类型）。
+fn pane_rect(r: crate::split::Rect) -> crate::chrome::Rect {
+    crate::chrome::Rect {
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
+    }
+}
+
+/// **切片 E3**：把一个标签栏布局平移到视图的左上角。
+///
+/// `tabbar::layout` 只按宽度排版（坐标从 0 起），而分屏时每个视图的标签栏
+/// 在视图自己的 `(left, top)` 上 —— 平移是唯一缺少的那一步。
+fn shift_tab_layout(
+    mut layout: crate::tabbar::TabLayout,
+    dx: i32,
+    dy: i32,
+) -> crate::tabbar::TabLayout {
+    let shift = |r: &mut crate::tabbar::TabRect| {
+        r.left += dx;
+        r.right += dx;
+        r.top += dy;
+        r.bottom += dy;
+    };
+    for slot in &mut layout.slots {
+        shift(slot);
+    }
+    for close in &mut layout.close {
+        shift(close);
+    }
+    if let Some(bar) = layout.bar.as_mut() {
+        shift(bar);
+    }
+    layout
+}
+
+/// **切片 E3**：造一个视图内的标签栏（几何按视图宽算、平移到视图左上角）。
+///
+/// 分屏时两块标签栏**都画**（每个视图各自有一条），所以这里不套用
+/// `tabs.show_single` 的「单标签不画槽位」—— 单标签的视图也要有它的标签条，
+/// 否则用户看不出这一块是哪个文件。
+fn pane_tab_strip(
+    strip: &view::TabStrip,
+    left: i32,
+    top: i32,
+    width: i32,
+    scale: f32,
+) -> view::TabStrip {
+    let stub: Vec<String> = vec![String::new(); strip.titles.len()];
+    let layout = crate::tabbar::layout(&stub, width.max(0), scale, None);
+    view::TabStrip {
+        layout: shift_tab_layout(layout, left, top),
+        titles: strip.titles.clone(),
+        active: strip.active,
+        dirty: strip.dirty.clone(),
+        hover: None,
+        drag: None,
+    }
 }
 
 /// **修复（尺寸变化后内容不跟着刷新）**：按新的客户区尺寸重算所有**可见**面板。
@@ -21665,6 +23337,14 @@ pub fn refresh_after_resize(hwnd: HWND, run: &mut WindowRun) {
     let mut touched = true;
     // **切片 H1/H4**：右栏几何与桶数都按**新的**客户区算；桶数变了就重建密度层。
     refresh_minimap(hwnd, run);
+    // **切片 E3**：分屏的几何按新客户区重排，两块视图的一屏都要跟着变
+    // （视口变矮 → 行预算变少；变窄 → 列数变少）。
+    if run.split.is_some() {
+        refresh_split_mirror(hwnd, run);
+        rebuild_other_pane(hwnd, run);
+        refresh_split_mirror(hwnd, run);
+        rebuild_live_for_split(hwnd, run);
+    }
     if run.sidebar_open {
         refresh_tree(run);
         touched = true;
@@ -22496,6 +24176,13 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
             s.scroll_columns = scroll_columns;
         }
     });
+    // **切片 E3**：分屏镜像（每帧读一次；`None` = 单视图）。
+    //
+    // 它同时给「这一帧画哪两块」与「标签栏排多宽」提供唯一的几何来源。
+    // 单视图时下面每一个 `if let Some(sp)` 都不成立 —— 于是单视图那一帧的
+    // 绘制代码路径与分屏之前**一行都不差**。
+    let split_paint = with_cell(|c| c.state.as_ref().and_then(|s| s.split.clone()));
+    let tabs_other = with_cell(|c| c.state.as_ref().and_then(|s| s.tabs_other.clone()));
     // ── ①.5 批次 1.2：标签栏的几何按**这一帧**的客户区宽度算 ──────────────
     //
     // # 为什么在这里算（而不是在 `refresh_tabs` 里）
@@ -22540,6 +24227,11 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
         .max(0)
         .min(w);
     let tabs_frame = tabs.as_ref().map(|strip| {
+        // **切片 E3**：分屏时标签栏在**视图**里（每个视图一条），几何按视图宽算。
+        if let Some(sp) = split_paint.as_ref() {
+            let rect = sp.layout.pane(sp.live);
+            return pane_tab_strip(strip, rect.left, rect.top, rect.width(), scale);
+        }
         // 顶部通道被占 ⇒ `layout` 返回空布局 ⇒ `is_visible()` 为假 ⇒ 不画。
         // 「谁赢」的判据只有 `tabbar::TopChannel::winner` 一处（它读的是
         // `AppState` 当前的那三个 `Option`，与 `prompt` 那条 `.or_else()` 链同源）。
@@ -22765,6 +24457,24 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
             toolbar: toolbar_strip,
         })
     };
+    // **切片 E3**：分屏时标题行**不再画标签槽位**。
+    //
+    // 理由：两块视图各自的标签栏已经画在视图里了（见 `Frame::tabs`），标题行
+    // 再画一遍就是同一批标签的两个副本 —— 而且它们的位置与点击目标都不同。
+    // 标题行退回「活动标题单元」：显示**活视图**的文档名，与单文档时的表现一致。
+    let mut chrome_frame = chrome_frame;
+    if split_paint.is_some() {
+        if let Some(band) = chrome_frame.as_mut() {
+            band.tabs = None;
+            band.single_title = tabs
+                .as_ref()
+                .and_then(|strip| {
+                    let active = strip.active?;
+                    strip.titles.get(active).cloned()
+                })
+                .or_else(|| band.single_title.clone());
+        }
+    }
     // ── ①.8 **修复（最大化后残留旧画面）**：本帧真正要画的区域 ─────────────
     //
     // `pending_dirty` 只是「主线程请求过哪几块」；`paint_rect` 是系统这一次
@@ -22936,6 +24646,20 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
             }
         });
     }
+    // **切片 E3**：另一个视图的标签栏（几何按它自己的宽度算，与活视图同一条公式）。
+    let tabs_other_frame = match (split_paint.as_ref(), tabs_other.as_ref()) {
+        (Some(sp), Some(strip)) => {
+            let rect = sp.layout.pane(sp.live.other());
+            let frame = pane_tab_strip(strip, rect.left, rect.top, rect.width(), scale);
+            with_cell(|c| {
+                if let Some(s) = c.state.as_mut() {
+                    s.tabs_other_last_layout = frame.layout.clone();
+                }
+            });
+            Some(frame)
+        }
+        _ => None,
+    };
     let frame = Frame {
         status: &status,
         rows: &rows,
@@ -22982,7 +24706,11 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
         // **阶段六批次 1**：chrome 开着时**恒 `None`** —— 那时标签在标题行里
         // （`chrome_frame.tabs`），把它同时填在这里会让同一批标签被画两遍。
         // 见 `view::Frame::chrome` 的文档「同一个标签列表，两种画法」。
-        tabs: if chrome_frame.is_some() {
+        tabs: if split_paint.is_some() {
+            // **切片 E3**：分屏时标签栏在视图里（与 chrome 是否存在无关）——
+            // 块与块之间的身份靠它区分，见 `pane_tab_strip` 的文档。
+            tabs_frame.as_ref()
+        } else if chrome_frame.is_some() {
             None
         } else {
             tabs_frame.as_ref()
@@ -23022,6 +24750,12 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
         settings: settings_panel.as_ref(),
         // **阶段六批次 1**：窗口 chrome（`None` = `--chrome=classic`，今天那条路径）。
         chrome: chrome_frame.as_ref(),
+        // **切片 E3**：单视图时三个字段都是 `None` —— 绘制路径与分屏之前逐字节相同。
+        // 分屏时活视图收到它的 `body_window`（标签栏 + 正文 + 右栏都限制在里面），
+        // 而分栏线由这一帧画（它不属于任何视图）。
+        body_window: split_paint.as_ref().map(|sp| pane_rect(sp.layout.pane(sp.live))),
+        divider: split_paint.as_ref().map(|sp| pane_rect(sp.layout.divider)),
+        pane: split_paint.as_ref().map(|sp| sp.live),
     };
     // ── R5：滚动帧计时（只在 `PDC_DEBUG_SCROLL=1` 时记）────────────────
     //
@@ -23035,6 +24769,84 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
     let Ok(stats) = drawn else {
         return;
     };
+    // ── 切片 E3：第二个视图（非活视图）的那一块 ─────────────────────────
+    //
+    // # 为什么是第二次 `draw_frame` 而不是第二套绘制代码
+    //
+    // 「视图」在几何上就是「一个 `body_window`」（见 `view::Frame::body_window`）。
+    // 于是两块正文、两条标签栏、两条滚动条都走**同一段**生产绘制代码 ——
+    // 这也是「像素断言与单视图同源」的前提。
+    //
+    // # 这一次调用画什么、不画什么
+    //
+    // | 画 | 不画 |
+    // |---|---|
+    // | 正文行 + 行号槽 + 选区底色（非活视图没有选区，所以为空） | 状态栏（整窗只有一条） |
+    // | 它自己的标签栏 | 窗口 chrome（标题行 / 菜单栏 / 工具栏） |
+    // | 它自己的两条滚动条 | 预览 / 侧栏 / 浮层 / 对话框（它们属于窗口或活动视图） |
+    // | 它自己的 minimap（v1 关闭，见 README 的边界表） | 光标 / IME 合成串（只在活动视图） |
+    //
+    // 脏区域固定成 `body_only`：那一块的内容变了才会走到这里（`invalidate`
+    // 会带上整块正文），而多画一块的代价是「一屏 GDI」——有界、且只在分屏时。
+    if let Some(sp) = split_paint.as_ref() {
+        if let Some(other) = sp.other.as_ref() {
+            // 只在「正文这一条带脏了」时重画另一块：状态栏 / 标题行单独的帧
+            // 与那一块的像素无关（它一个字节都没变）。
+            if dirty.body || dirty.whole_window {
+                let rect = pane_rect(sp.layout.pane(other.pane));
+            let frame_other = Frame {
+                status: &[],
+                rows: &other.rows,
+                scroll_total: other.total_lines,
+                x_offset: other.x_offset,
+                scroll_columns: other.scroll_columns,
+                visible_columns: other.visible_columns,
+                top_line: other.top_line,
+                show_line_numbers,
+                show_status_bar: false,
+                scrollbar_width: frame.scrollbar_width,
+                font: frame.font,
+                message: None,
+                convert: None,
+                search_buttons: &[],
+                caret_on: false,
+                caret_col: 0,
+                caret_row: 0,
+                dirty: DirtyRegion::body_only(),
+                prompt: None,
+                dialog: None,
+                selection_rows: &[],
+                mark_rows: &[],
+                bookmark_rows: &[],
+                fold_marks: &[],
+                caret_rect: None,
+                extra_caret_rects: &[],
+                bracket_rects: &[],
+                composing: None,
+                colours: &other.colours,
+                theme: frame.theme,
+                tabs: tabs_other_frame.as_ref(),
+                tree: None,
+                left_edge: 0,
+                quick: None,
+                results: None,
+                findall: None,
+                outline: None,
+                preview: None,
+                minimap: None,
+                settings: None,
+                history: None,
+                chrome: None,
+                body_window: Some(rect),
+                divider: None,
+                pane: Some(other.pane),
+            };
+            // 失败了也不影响已经画好的活视图（`draw_frame` 返回 `Err` 时
+            // 窗口上那一块只是保持旧像素，与「预览画不出来」同一条处置）。
+            let _ = view::draw_frame(hdc, w, h, scale, &frame_other);
+            }
+        }
+    }
     // **D01**：把这一帧画出去的滚动条几何留给命中/拖动。
     with_cell(|c| {
         if let Some(s) = c.state.as_mut() {
@@ -23085,12 +24897,19 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
         // **阶段六批次 1**：chrome 开着时正文从 `body.top` 起（三行 chrome 的高度），
         // classic 时还是 `tab_bar_height`（标签栏那一条）。两者都是「光标上方被占掉
         // 多少像素」，所以用同一个加法 —— 只是那个数的来源随模式变。
-        let above = if stats.chrome_h > 0 {
-            stats.chrome_h
-        } else {
-            stats.tab_bar_height
+        //
+        // **切片 E3**：分屏时还要加上**活视图**的左上角（把正文区坐标搬到客户区）。
+        // 视图 A 通常就是 `(tab_left, above)` 那一对，于是单视图与左视图逐像素相同；
+        // 视图 B 在右半边 / 下半边，不加这个偏移的话输入法候选框会贴到左视图上。
+        let live_rect = split_paint.as_ref().map(|sp| sp.layout.pane(sp.live));
+        let above = match live_rect {
+            // 分屏时正文顶 = 视图顶 + 标签栏那一条（`draw_frame` 的同一算式）。
+            Some(rect) => rect.top + stats.tab_bar_height,
+            None if stats.chrome_h > 0 => stats.chrome_h,
+            None => stats.tab_bar_height,
         };
-        let shifted = (caret.0 + tab_left, caret.1 + above, caret.2, caret.3);
+        let left_origin = live_rect.map(|rect| rect.left).unwrap_or(tab_left);
+        let shifted = (caret.0 + left_origin, caret.1 + above, caret.2, caret.3);
         // **TSF**：这一帧的光标矩形（客户区坐标）写回 `AppState` —— TSF 的
         // `GetTextExt` 在任意回调里读它（它不允许重排一屏去算光标，见字段文档）。
         with_cell(|c| {
@@ -23802,6 +25621,14 @@ fn apply_scroll_traced(
     prime_mark(&mut trace, "scroll_preview");
     // **切片 C1**：滚动后 fold margin 的屏幕行跟着视口走。
     refresh_fold_marks(run);
+    // **切片 E3**：同步滚动 —— 活视图滚完，按比例写另一个视图。
+    //
+    // 位置在 `refresh_fold_marks` 之后、`invalidate` 之前：两个视图的像素
+    // 在同一帧里一起更新，用户看不到「先动一半、再动另一半」。
+    //
+    // 它**不**读跟随方的滚动去反推（那会形成反馈环）：只有活视图的手势能走到
+    // 这里，跟随方的写入不经过 `apply_scroll`（见 `split_sync_scroll`）。
+    split_sync_scroll(hwnd, run);
     invalidate(hwnd, dirty);
     prime_mark(&mut trace, "scroll_painted");
     if scroll_debug() {
@@ -24687,6 +26514,8 @@ mod tests {
             // **P1**：测试里也不建设置页 —— 与启动路径同一个初值。
             settings: None,
             settings_store: None,
+            // **切片 E3**：测试里同样是单视图（与启动路径同一个初值）。
+            split: None,
             closing_tab: None,
         close_session: None,
         close_tab_after_save: None,
@@ -26842,6 +28671,339 @@ mod tests {
         doc.insert(0, b"X").unwrap();
         doc.end_edit();
         assert!(run.documents.buffers()[index].is_dirty());
+    }
+
+    // ══════════════════════════════════════════════════════════════════
+    // 切片 E3：双视图 + 同步滚动（接线层的验收）
+    // ══════════════════════════════════════════════════════════════════
+    //
+    // # 这一组测什么、不测什么
+    //
+    // | 测 | 不测 |
+    // |---|---|
+    // | 开关 / 焦点 / 标签归属 / 关标签收分屏 / 同步滚动的接线 | 像素（在 `view::pixel_tests` 里） |
+    // | 单视图时 `split == None`（**逐字节等价**的结构前提） | 真实窗口的拖动（没有屏幕） |
+    //
+    // # 它们怎么才会红
+    //
+    // | 若实现错成 | 哪条先红 |
+    // |---|---|
+    // | `split_enable` 不搬标签（B 空着） | `enabling_the_split_moves_the_active_tab_to_b` 的第一条 |
+    // | 只有 1 个标签时也「搬」（A 空） | `a_single_tab_is_cloned_instead_of_moved` |
+    // | 切视图时不换 `Documents::active` | `focus_moves_the_active_document_not_just_the_flag` |
+    // | 关掉 B 的最后一个标签后留着空分屏 | `closing_the_last_tab_of_a_pane_collapses_the_split` |
+    // | 同步把活视图也写一遍（反馈环） | `sync_writes_only_the_inactive_pane` 的「活视图不变」 |
+    // | 同步关着时仍写跟随方 | `sync_off_leaves_the_follower_alone` |
+    // | 跨视图拖放的落点不判归属 | `dropping_a_tab_on_the_other_pane_moves_it` |
+
+    #[test]
+    fn enabling_the_split_moves_the_active_tab_to_b() {
+        let gate = with_cell_test();
+        let files = run_with_documents(&[("split-enable-a", b"a\n"), ("split-enable-b", b"b\n")]);
+        let mut run = run_with_one_document(&files[0]);
+        push_file(&mut run, &files[1]);
+        assert_eq!(run.documents.active_index(), 1, "push 之后停在新的那个");
+
+        split_toggle(hwnd_null(), &mut run, crate::split::Axis::Columns);
+        let sp = run.split.as_ref().expect("分屏必须打开");
+        assert_eq!(sp.axis, crate::split::Axis::Columns);
+        assert_eq!(
+            sp.live,
+            crate::split::Pane::B,
+            "刚开分屏时焦点落在 B（用户接下来要滚的就是它）"
+        );
+        assert_eq!(sp.panes.strip_b(), vec![1], "B 拿到的是那个活动标签");
+        assert_eq!(sp.panes.strip_a(run.documents.len()), vec![0], "A 里少了它");
+        assert_eq!(
+            run.documents.active_index(),
+            1,
+            "活视图（B）的文档就是当前文档"
+        );
+        // 镜像也建出来了（`paint` 读它）。
+        let (mirror_live, mirror_has_other) = with_cell(|c| {
+            c.state
+                .as_ref()
+                .and_then(|s| s.split.as_ref())
+                .map(|p| (Some(p.live), p.other.is_some()))
+                .unwrap_or((None, false))
+        });
+        assert_eq!(mirror_live, Some(crate::split::Pane::B));
+        assert!(mirror_has_other, "另一块的一屏必须已经准备好");
+        drop(run);
+        drop(gate);
+    }
+
+    #[test]
+    fn a_single_tab_is_cloned_instead_of_moved() {
+        let gate = with_cell_test();
+        let files = run_with_documents(&[("split-clone", b"only\n")]);
+        let mut run = run_with_one_document(&files[0]);
+        split_toggle(hwnd_null(), &mut run, crate::split::Axis::Rows);
+        let sp = run.split.as_ref().unwrap();
+        assert_eq!(sp.axis, crate::split::Axis::Rows, "上下分屏");
+        assert_eq!(sp.panes.strip_b(), vec![0]);
+        assert_eq!(
+            sp.panes.strip_a(run.documents.len()),
+            vec![0],
+            "克隆视图：A 的标签表一个都不少（交付里的「克隆同一文档可以后置」）"
+        );
+        assert_eq!(run.documents.len(), 1, "克隆不新增 Buffer");
+        drop(run);
+        drop(gate);
+    }
+
+    #[test]
+    fn focus_moves_the_active_document_not_just_the_flag() {
+        let gate = with_cell_test();
+        let files = run_with_documents(&[("split-focus-a", b"a\n"), ("split-focus-b", b"b\n")]);
+        let mut run = run_with_one_document(&files[0]);
+        push_file(&mut run, &files[1]);
+        split_toggle(hwnd_null(), &mut run, crate::split::Axis::Columns);
+        // B 是活的、看的是文档 1；A 的缓存里是文档 0。
+        assert_eq!(run.documents.active_index(), 1);
+        focus_pane(hwnd_null(), &mut run, crate::split::Pane::A);
+        let sp = run.split.as_ref().unwrap();
+        assert_eq!(sp.live, crate::split::Pane::A);
+        assert_eq!(
+            run.documents.active_index(),
+            0,
+            "换焦点必须把「当前文档」也换过去（否则保存/搜索会作用到看不见的那一份）"
+        );
+        // 再换回 B：文档跟着回来。
+        focus_pane(hwnd_null(), &mut run, crate::split::Pane::B);
+        assert_eq!(run.documents.active_index(), 1);
+        drop(run);
+        drop(gate);
+    }
+
+    #[test]
+    fn closing_the_last_tab_of_a_pane_collapses_the_split() {
+        let gate = with_cell_test();
+        let files = run_with_documents(&[
+            ("split-close-a", b"a\n"),
+            ("split-close-b", b"b\n"),
+            ("split-close-c", b"c\n"),
+        ]);
+        let mut run = run_with_one_document(&files[0]);
+        push_file(&mut run, &files[1]);
+        push_file(&mut run, &files[2]);
+        // 当前是文档 2（B 拿到它），A 剩 0 / 1。
+        split_toggle(hwnd_null(), &mut run, crate::split::Axis::Columns);
+        assert_eq!(run.split.as_ref().unwrap().panes.strip_b(), vec![2]);
+        close_tab_now(hwnd_null(), &mut run, 2);
+        assert!(
+            run.split.is_none(),
+            "B 的最后一个标签被关掉 → 退回单视图（不留一块空面板）"
+        );
+        assert_eq!(run.documents.len(), 2);
+        drop(run);
+        drop(gate);
+    }
+
+    #[test]
+    fn sync_writes_only_the_inactive_pane() {
+        let gate = with_cell_test();
+        let files = run_with_documents(&[("split-sync-a", b"a\n"), ("split-sync-b", b"b\n")]);
+        let mut run = run_with_one_document(&files[0]);
+        push_file(&mut run, &files[1]);
+        split_toggle(hwnd_null(), &mut run, crate::split::Axis::Columns);
+        // 拉开比例：活视图 1000 行、跟随方 500 行。
+        with_cell(|c| {
+            let s = c.state.as_mut().unwrap();
+            s.total_lines = 1000;
+            s.viewport.top_line = 500;
+            s.x_offset = 30;
+            s.scroll_columns = 100;
+        });
+        {
+            let cache = run
+                .split
+                .as_mut()
+                .and_then(|sp| sp.other_cache_mut())
+                .expect("B 之外的视图必须有缓存");
+            cache.total_lines = 500;
+            cache.scroll_columns = 100;
+            cache.top_line = 0;
+            cache.x_offset = 0;
+        }
+        run.split.as_mut().unwrap().sync = crate::split::SyncScroll {
+            enabled: true,
+            horizontal: true,
+        };
+        split_sync_scroll(hwnd_null(), &mut run);
+        let cache = run.split.as_ref().and_then(|sp| sp.other_cache()).unwrap();
+        assert_eq!(cache.top_line, 250, "50% 的位置映射到 50% 的行");
+        assert_eq!(cache.x_offset, 30, "水平也同步（同列数 → 同偏移）");
+        // 活视图**没被**跟随方写回（反馈环在结构上不存在）。
+        let (live_top, live_x) = with_cell(|c| {
+            let s = c.state.as_ref().unwrap();
+            (s.viewport.top_line, s.x_offset)
+        });
+        assert_eq!((live_top, live_x), (500, 30));
+        drop(run);
+        drop(gate);
+    }
+
+    #[test]
+    fn sync_off_leaves_the_follower_alone() {
+        let gate = with_cell_test();
+        let files = run_with_documents(&[("split-sync-off-a", b"a\n"), ("split-sync-off-b", b"b\n")]);
+        let mut run = run_with_one_document(&files[0]);
+        push_file(&mut run, &files[1]);
+        split_toggle(hwnd_null(), &mut run, crate::split::Axis::Columns);
+        with_cell(|c| {
+            let s = c.state.as_mut().unwrap();
+            s.total_lines = 1000;
+            s.viewport.top_line = 900;
+        });
+        {
+            let cache = run
+                .split
+                .as_mut()
+                .and_then(|sp| sp.other_cache_mut())
+                .unwrap();
+            cache.total_lines = 500;
+            cache.top_line = 42;
+        }
+        // 开关默认关着。
+        assert!(!run.split.as_ref().unwrap().sync.enabled);
+        split_sync_scroll(hwnd_null(), &mut run);
+        assert_eq!(
+            run.split.as_ref().and_then(|sp| sp.other_cache()).unwrap().top_line,
+            42,
+            "同步关着时跟随方一个像素都不该动"
+        );
+        // 打开开关 = 立刻生效（验收第 5 条「开关即时生效」）。
+        split_toggle_sync(hwnd_null(), &mut run);
+        assert!(run.split.as_ref().unwrap().sync.enabled);
+        assert_eq!(
+            run.split.as_ref().and_then(|sp| sp.other_cache()).unwrap().top_line,
+            450,
+            "打开同步的那一瞬间就对齐一次，而不是等下一次滚动"
+        );
+        drop(run);
+        drop(gate);
+    }
+
+    #[test]
+    fn dropping_a_tab_on_the_other_pane_moves_it() {
+        let gate = with_cell_test();
+        let files = run_with_documents(&[
+            ("split-drop-a", b"a\n"),
+            ("split-drop-b", b"b\n"),
+            ("split-drop-c", b"c\n"),
+        ]);
+        let mut run = run_with_one_document(&files[0]);
+        push_file(&mut run, &files[1]);
+        push_file(&mut run, &files[2]);
+        // 当前是文档 2 → 开分屏后它进 B；A 剩 0 / 1。
+        split_toggle(hwnd_null(), &mut run, crate::split::Axis::Columns);
+        with_cell(|c| {
+            let s = c.state.as_mut().unwrap();
+            s.split_drag = Some(crate::split::TabDrag {
+                doc: 0,
+                from: crate::split::Pane::A,
+                start: (10, 10),
+                pointer: (500, 300),
+                active: true,
+                target: Some(crate::split::Pane::B),
+            });
+        });
+        tab_drag_drop(hwnd_null(), &mut run);
+        let sp = run.split.as_ref().expect("A 还有标签，分屏不该收起来");
+        assert_eq!(sp.panes.strip_b(), vec![2, 0], "B 先有自己的，再接住拖过来的");
+        assert_eq!(
+            sp.panes.strip_a(run.documents.len()),
+            vec![1],
+            "A 的交出那个标签之后只剩它自己那个"
+        );
+        assert_eq!(
+            run.documents.active_index(),
+            0,
+            "落点切到 B 并激活被拖的那个文档"
+        );
+        drop(run);
+        drop(gate);
+    }
+
+    #[test]
+    fn moving_the_last_tab_out_of_a_pane_collapses_the_split() {
+        let gate = with_cell_test();
+        let files = run_with_documents(&[("split-drain-a", b"a\n"), ("split-drain-b", b"b\n")]);
+        let mut run = run_with_one_document(&files[0]);
+        push_file(&mut run, &files[1]);
+        split_toggle(hwnd_null(), &mut run, crate::split::Axis::Columns);
+        // B 拿走了文档 1，A 只剩文档 0；把它也拖过去 → A 空 → 收起分屏。
+        with_cell(|c| {
+            let s = c.state.as_mut().unwrap();
+            s.split_drag = Some(crate::split::TabDrag {
+                doc: 0,
+                from: crate::split::Pane::A,
+                start: (10, 10),
+                pointer: (500, 300),
+                active: true,
+                target: Some(crate::split::Pane::B),
+            });
+        });
+        tab_drag_drop(hwnd_null(), &mut run);
+        assert!(
+            run.split.is_none(),
+            "源视图被搬空 → 收回单视图（这些标签都在剩下那一块里）"
+        );
+        assert_eq!(run.documents.len(), 2);
+        drop(run);
+        drop(gate);
+    }
+
+    #[test]
+    fn cancelling_a_drag_leaves_every_tab_where_it_was() {
+        let gate = with_cell_test();
+        let files = run_with_documents(&[("split-cancel-a", b"a\n"), ("split-cancel-b", b"b\n")]);
+        let mut run = run_with_one_document(&files[0]);
+        push_file(&mut run, &files[1]);
+        split_toggle(hwnd_null(), &mut run, crate::split::Axis::Columns);
+        let before = run.split.as_ref().unwrap().panes.clone();
+        with_cell(|c| {
+            let s = c.state.as_mut().unwrap();
+            s.split_drag = Some(crate::split::TabDrag {
+                doc: 0,
+                from: crate::split::Pane::A,
+                start: (10, 10),
+                pointer: (500, 300),
+                active: true,
+                // 拖到分栏线上松手 = 落点未定 → 取消。
+                target: None,
+            });
+        });
+        tab_drag_drop(hwnd_null(), &mut run);
+        assert_eq!(
+            run.split.as_ref().unwrap().panes,
+            before,
+            "取消拖动不改归属（Esc / 拖到分栏线上 / 拖回原处都一样）"
+        );
+        drop(run);
+        drop(gate);
+    }
+
+    #[test]
+    fn toggling_with_the_same_axis_closes_the_split_and_switching_axes_keeps_it() {
+        let gate = with_cell_test();
+        let files = run_with_documents(&[("split-toggle-a", b"a\n"), ("split-toggle-b", b"b\n")]);
+        let mut run = run_with_one_document(&files[0]);
+        push_file(&mut run, &files[1]);
+        split_toggle(hwnd_null(), &mut run, crate::split::Axis::Columns);
+        split_toggle(hwnd_null(), &mut run, crate::split::Axis::Rows);
+        assert_eq!(
+            run.split.as_ref().unwrap().axis,
+            crate::split::Axis::Rows,
+            "换方向不关分屏"
+        );
+        split_toggle(hwnd_null(), &mut run, crate::split::Axis::Rows);
+        assert!(run.split.is_none(), "同一个方向再按一次 = 关分屏");
+        // 关掉之后所有标签都回到 A（补集）。
+        assert_eq!(run.documents.len(), 2);
+        drop(run);
+        drop(gate);
     }
 
     fn external_replace(path: &std::path::Path, bytes: &[u8]) -> std::path::PathBuf {
@@ -39175,7 +41337,8 @@ fn current_grid(hwnd: HWND) -> crate::caret::Grid {
     let scale = projectdocs_platform::dpi_scale(hwnd);
     let (_, row_h, _) = metrics(hwnd);
     // **阶段六批次 1**：与 `WM_SIZE` / `refollow` 同一个正文高度来源。
-    let body_h = body_height_for(w, h, scale);
+    // **切片 E3**：分屏时是活视图的高度。
+    let body_h = live_body_height_for(hwnd, w, h, scale);
     let top = with_cell(|c| c.state.as_ref().map(|s| s.viewport.top_line).unwrap_or(0));
     crate::caret::Grid {
         top_line: top,

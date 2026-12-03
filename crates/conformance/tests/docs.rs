@@ -928,3 +928,92 @@ fn multi_root_workspaces_are_documented_with_roots_merge_and_scope() {
         "CHANGELOG 必须记录 E1 多根文件树"
     );
 }
+
+/// **ROADMAP 切片 E3（§4.5）**：双视图 + 同步滚动必须同时有纯逻辑模块、两块共用
+/// 一套绘制、应用层接线与文档证据。
+///
+/// # 这条测试怎么红（它先于实现写出来）
+///
+/// 在 HEAD（896d7b2）上运行时 `split.rs` 不存在，`read()` 直接 fail ——
+/// 这是「双视图还没实现」的可执行形式。实现之后它核对：
+///
+/// | 事实 | 代码 / 文档 |
+/// |---|---|
+/// | 几何 / 归属 / 拖动 / 同步是独立的纯逻辑模块 | `crates/shell/src/split.rs` |
+/// | 两块共用一套绘制（一个视图窗口） | `view::Frame::body_window` + `divider` |
+/// | 应用层接线（开 / 关 / 换焦点 / 同步） | `split_enable` / `split_disable` / `focus_pane` / `split_sync_scroll` |
+/// | 单视图逐字节等价的前提 | `split: None`（启动时） |
+/// | 验收测试名 | 纯逻辑 + app 层 + 像素各一组 |
+/// | README 能力行 / USER-MANUAL 章节 / ROADMAP E3 状态 / CHANGELOG | 四份文档 |
+#[test]
+fn dual_view_and_sync_scroll_are_documented_with_geometry_ownership_and_sync() {
+    let module = read("crates/shell/src/split.rs");
+    for needle in [
+        "pub fn allocate",
+        "pub fn clamp_ratio",
+        "pub fn ratio_for_pointer",
+        "pub struct Panes",
+        "pub struct TabDrag",
+        "pub fn sync_vertical",
+        "pub fn sync_horizontal",
+        "pub fn plan",
+    ] {
+        assert!(module.contains(needle), "split.rs 缺少 `{needle}`");
+    }
+    let view = read("crates/shell/src/view.rs");
+    for needle in ["pub body_window", "pub divider", "pub pane:", "fn draw_frame"] {
+        assert!(view.contains(needle), "view.rs 缺少 `{needle}`");
+    }
+    let app = read("crates/shell/src/app.rs");
+    for f in [
+        "fn split_enable",
+        "fn split_disable",
+        "fn focus_pane",
+        "fn split_sync_scroll",
+        "fn rebuild_other_pane",
+        "fn transfer_tab_to_pane",
+        "fn divider_drag_move",
+    ] {
+        assert!(app.contains(f), "app.rs 缺少 `{f}`");
+    }
+    for test in [
+        "enabling_the_split_moves_the_active_tab_to_b",
+        "a_single_tab_is_cloned_instead_of_moved",
+        "focus_moves_the_active_document_not_just_the_flag",
+        "closing_the_last_tab_of_a_pane_collapses_the_split",
+        "sync_writes_only_the_inactive_pane",
+        "sync_off_leaves_the_follower_alone",
+        "dropping_a_tab_on_the_other_pane_moves_it",
+        "cancelling_a_drag_leaves_every_tab_where_it_was",
+    ] {
+        assert!(app.contains(test), "缺少双视图应用层测试：{test}");
+    }
+    let pixels = read("crates/shell/src/view/pixel_tests.rs");
+    assert!(
+        pixels.contains("split_panes_paint_two_bodies_two_tab_strips_and_one_divider"),
+        "像素断言必须覆盖两块正文 / 两条标签栏 / 分界线"
+    );
+    let readme = read("README.md");
+    let row = readme
+        .lines()
+        .find(|line| line.starts_with('|') && line.contains("双视图 + 同步滚动"))
+        .expect("README 能力表必须有一行双视图（E3）");
+    for needle in ["E3", "同步滚动", "Ctrl+\\", "F6"] {
+        assert!(row.contains(needle), "README 双视图行缺少 `{needle}`：{row}");
+    }
+    let manual = read("docs/USER-MANUAL.md");
+    assert!(
+        manual.contains("双视图与同步滚动") && manual.contains("Ctrl+Alt+S"),
+        "USER-MANUAL 必须写清双视图与同步滚动的键位"
+    );
+    let roadmap = read("ROADMAP.md");
+    assert!(
+        roadmap.contains("E3 双视图 + 同步滚动也已交付"),
+        "ROADMAP §4.5 必须记录 E3 的状态"
+    );
+    let changelog = read("CHANGELOG.md");
+    assert!(
+        changelog.contains("双视图 + 同步滚动") && changelog.contains("切片 E3"),
+        "CHANGELOG 必须记录 E3 双视图"
+    );
+}

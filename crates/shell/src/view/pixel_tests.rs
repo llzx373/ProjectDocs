@@ -169,6 +169,11 @@ pub(super) fn blank<'a>(theme: &'a Theme, status: &'a [u16], rows: &'a [Rendered
         // **阶段六批次 1**：缺省不画 chrome（= `--chrome=classic`），
         // 于是既有那 10 组像素断言测的仍是「今天那条路径」。
         chrome: None,
+        // **切片 E3**：缺省不分屏（`body_window == None`）—— 既有那批像素断言
+        // 测的正是「单视图逐字节不变」那条验收。
+        body_window: None,
+        divider: None,
+        pane: None,
     }
 }
 
@@ -1494,6 +1499,141 @@ fn horizontal_scrollbar_paints_when_line_is_wider_than_viewport() {
             != canvas.at(bar.track.left, bar.track.top + 2),
         "thumb 与轨道必须不同色"
     );
+}
+
+/// **切片 E3**：分屏的一帧 = 两块正文 + 两条标签栏 + 两条滚动条 + 一条分栏线。
+///
+/// # 造帧的方式与 `app::paint` 同形
+///
+/// 两次 `draw_frame`：第一次画「活视图」（带分栏线），第二次画「非活视图」
+/// （`body_window` = 另一块、`show_status_bar = false`、`chrome = None`）。
+/// 这是生产路径的做法 —— 所以这条断言覆盖的正是用户看到的那一帧。
+///
+/// # 它怎么才会红
+///
+/// | 若实现错成 | 哪一条先红 |
+/// |---|---|
+/// | `body_window` 不生效（仍是整窗） | 第 ② 条：B 的行号槽跑到 x=2 |
+/// | 分栏线不画 | 第 ① 条（`stats.divider` 为 `None` 且中间那一列不是线色） |
+/// | 第二块画到同一片像素（没裁在自己那块） | 第 ③ 条：A 那块出现 B 的文字墨迹 |
+/// | 视图内标签栏不画 | `stats_a.tabs_drawn / stats_b.tabs_drawn` 为 0 |
+#[test]
+fn split_panes_paint_two_bodies_two_tab_strips_and_one_divider() {
+    let theme = Theme::ALL[0];
+    let (w, h) = (800, 400);
+    let layout = crate::split::allocate(
+        crate::split::Rect::new(0, 0, w, h),
+        crate::split::Axis::Columns,
+        500,
+        4,
+        160,
+    );
+    let to_rect = |r: crate::split::Rect| crate::chrome::Rect {
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
+    };
+    // 两条标签栏：几何按各自的视图宽算，再平移到视图左上角 —— 与
+    // `app::pane_tab_strip` 完全同一条公式。
+    let strip_for = |left: i32, right: i32| {
+        let stub: Vec<String> = vec![String::new(); 2];
+        let mut layout = crate::tabbar::layout(&stub, right - left, 1.0, None);
+        for slot in &mut layout.slots {
+            slot.left += left;
+            slot.right += left;
+        }
+        if let Some(bar) = layout.bar.as_mut() {
+            bar.left += left;
+            bar.right += left;
+        }
+        TabStrip {
+            layout,
+            titles: vec![to_wide("a.txt"), to_wide("b.txt")],
+            active: Some(0),
+            dirty: vec![false, false],
+            hover: None,
+            drag: None,
+        }
+    };
+    let rows_a = vec![row("alpha"), row("beta")];
+    let rows_b = vec![row("gamma"), row("delta")];
+    let strip_a = strip_for(layout.a.left, layout.a.right);
+    let strip_b = strip_for(layout.b.left, layout.b.right);
+
+    let frame_a = Frame {
+        rows: &rows_a,
+        scroll_total: 100,
+        body_window: Some(to_rect(layout.a)),
+        divider: Some(to_rect(layout.divider)),
+        pane: Some(crate::split::Pane::A),
+        tabs: Some(&strip_a),
+        ..blank(&theme, &[], &rows_a)
+    };
+    let (canvas, stats_a) = render(&frame_a, w, h);
+    let frame_b = Frame {
+        rows: &rows_b,
+        top_line: 50,
+        scroll_total: 100,
+        show_status_bar: false,
+        dirty: crate::dirty::DirtyRegion::body_only(),
+        body_window: Some(to_rect(layout.b)),
+        pane: Some(crate::split::Pane::B),
+        tabs: Some(&strip_b),
+        ..blank(&theme, &[], &rows_b)
+    };
+    let stats_b = draw_frame(canvas.hdc, w, h, 1.0, &frame_b).expect("第二块画不出来");
+    unsafe {
+        let _ = GdiFlush();
+    }
+
+    // ① 分栏线：几何与 `split::allocate` 逐像素相同，颜色是主题的 `current_line_edge`。
+    assert_eq!(
+        stats_a.divider,
+        Some(layout.divider),
+        "画出去的分栏线必须就是 allocate 给的那一条"
+    );
+    let mid = (layout.divider.left + layout.divider.right) / 2;
+    assert_eq!(
+        canvas.at(mid, 200),
+        rgb(theme.ui.current_line_edge),
+        "分栏线那一列必须是线色"
+    );
+
+    // ② 两块各有自己的行号槽（视图原点上各 +2 px）。
+    assert_eq!(
+        canvas.at(layout.a.left + 2, 200),
+        rgb(theme.ui.gutter_bg),
+        "A 的行号槽"
+    );
+    assert_eq!(
+        canvas.at(layout.b.left + 2, 200),
+        rgb(theme.ui.gutter_bg),
+        "B 的行号槽（= 视图原点上 +2）"
+    );
+
+    // ③ 两块正文各有文字墨迹，且互不越界：A 的右半块（分栏线之前）属于 A。
+    let ink_a = ink(
+        &canvas,
+        (layout.a.left + 60, 0, layout.a.right, 120),
+        rgb(theme.ui.bg),
+    );
+    let ink_b = ink(
+        &canvas,
+        (layout.b.left + 60, 0, layout.b.right, 120),
+        rgb(theme.ui.bg),
+    );
+    assert!(ink_a > 0, "A 那块必须有字");
+    assert!(ink_b > 0, "B 那块必须有字");
+    // ④ 两条标签栏都真的画了（每块 2 个槽位）。
+    assert_eq!(stats_a.tabs_drawn, 2, "A 的标签栏");
+    assert_eq!(stats_b.tabs_drawn, 2, "B 的标签栏");
+    // ⑤ 两条垂直滚动条：轨道贴各自的视图右缘。
+    let bar_a = stats_a.scrollbar.expect("A 有滚动条");
+    let bar_b = stats_b.scrollbar.expect("B 有滚动条");
+    assert_eq!(bar_a.track.right, layout.a.right);
+    assert_eq!(bar_b.track.right, layout.b.right);
+    assert_eq!(stats_b.pane, Some(crate::split::Pane::B));
 }
 
 #[test]

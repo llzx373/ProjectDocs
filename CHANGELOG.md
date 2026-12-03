@@ -6,6 +6,38 @@
 
 ## [未发布]
 
+### 新增：双视图 + 同步滚动（ROADMAP 切片 E3）
+
+- **纯逻辑层** `crates/shell/src/split.rs`（零 Win32 / 零 IO）：分栏几何
+  （`allocate` / `clamp_ratio` / `ratio_for_pointer` / `Layout::hit`）、标签归属
+  （`Panes`：B 显式表 + A 是补集，克隆条目不从 A 移除）、跨视图拖动状态机
+  （`TabDrag`：阈值 / 落点 / `Esc` 取消都只在「松开在对方视图」时改归属）、
+  同步滚动的比例映射（`sync_vertical` / `sync_horizontal` / `SyncScroll::plan`）。
+  27 条单测把不变量 S1–S7 与「红法」写成断言。
+- **两块视图共用一套绘制代码**：`view::Frame` 新增 `body_window`（把标签栏 + 正文 +
+  右栏整条限制在一个视图矩形里）、`divider`（分栏线）与 `pane`（诊断）；
+  `draw_frame` 的 `left` / `editor_right` / 正文下缘 / 正文顶全部从 `body_window`
+  派生，右栏宽度继续走 `minimap::gutter`。`None` 时每一个数值都与分屏之前相同
+  （既有 1600+ 条测试与 58 条像素断言继续测那条路径）。`app::paint` 分屏时调两次
+  `draw_frame`：活视图一次（带窗口 chrome / 状态栏 / 分栏线），非活视图一次
+  （只画它那一块的标签栏 + 正文 + 滚动条）。
+- **接线**：`WindowRun::split: Option<SplitState>`（方向 / 千分比 / 活视图 / 两块缓存 /
+  标签归属 / 同步开关 / 拖动状态）。切视图 = 两份状态的一次**交换**
+  （`TextView` 用 `mem::swap`，因为排版状态不实现 `Clone`）：活视图的滚动 / 行 / 颜色 /
+  排版状态进缓存，目标视图的那一份进 `AppState` 与 `Document`。`WM_SIZE` /
+  `refresh_after_resize` / 拖动分栏线都会重排两块的一屏（`page_rows` 与列数按视图算，
+  所以 `PageDown` 不再按整窗翻页）。
+- **键盘与鼠标**：`Ctrl+\`（左右）/ `Ctrl+Shift+\`（上下）开关分屏、`F6` 换焦点
+  （单视图时仍是「侧栏 → 主题」那两级）、`Ctrl+Alt+S` 开关同步滚动；点在非活视图的
+  标签栏 / 正文会把焦点先换过去（滚动条 / minimap 那几列只换焦点，避免用上一帧的几何
+  误判）；跨视图拖标签在松手时改归属并激活被拖的文档。
+- **同步滚动**只写**非活视图**的缓存，跟随方不回写 `apply_scroll`（反馈环在结构上
+  不存在）；打开开关的那一瞬间先对齐一次；滚轮 / Page / `Ctrl+G` / 大纲点击 / refollow
+  都汇到 `apply_scroll` 同一条路径。
+- **边界（如实列出）**：第二视图不画 minimap；折叠只对活动视图生效；预览与顶部通道
+  （输入条 / 搜索条 / 快速打开）/ 设置页 / 关窗对话框只出现在活动视图；`Ctrl+1…9` 仍按
+  全局打开顺序；**分屏不进会话**；克隆视图与原件共享同一个 `Document` 与光标。
+
 ### 新增：多根文件树（ROADMAP 切片 E1）
 
 - **E1 工作区模型**：`crates/shell/src/workspace.rs` 从「一个根」扩成 `Workspace { roots: Vec<Root> }`
