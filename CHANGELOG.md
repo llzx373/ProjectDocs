@@ -6,6 +6,46 @@
 
 ## [未发布]
 
+### 新增：主题导入 / 导出（ROADMAP 切片 F3 / §4.6）
+
+- **纯逻辑层** `crates/shell/src/theme_import.rs`（零 Win32、零第三方依赖）：自带极简
+  **JSONC** 解析器（注释、尾逗号、BOM、`\uXXXX` 代理对、嵌套深度 ≤ 64），把 VS Code
+  的 `name` / `colors` / `tokenColors[].scope` / `settings.foreground` / `fontStyle`
+  映射成 `Theme { syntax: Colours, ui: UiColours }`。`style_for_scope` 的规则表
+  **具体在前、通用在后**（`keyword.operator` 不被 `keyword` 抢走），常见 scope 覆盖
+  comment / keyword / string / number / function / type / constant / variable / operator /
+  punctuation / tag / attribute / heading / link / emphasis；同一语义色**后写覆盖先写**。
+  界面色用一张 `UiField` 表（27 个键）同时服务导入与导出，`window_close_hover_bg`
+  固定 Windows 关闭红、不导入也不导出。
+- **降级可见**：未知 scope **计数 + 最多 8 个示例**（状态栏「忽略了 N 个 scope」）；
+  没写的界面色 / 语法色沿用**当前主题**；前景与背景三通道和差 < 200 时回退到当前主题
+  的该色、再不行取黑/白，计入 `repaired_colours`。`settings.background`（没有逐 token
+  底色）、普通 token 的粗/斜/下划线/删除线字形只计数并报告。`tmTheme`（plist）**明确
+  不支持**，错误消息里直说。
+- **上界与失败**：文件 **≤ 256 KiB**、`tokenColors` **≤ 2000 条**、单个 scope
+  **≤ 200 字符**；超限 / 非 JSON / 没有 `tokenColors` / 颜色非法 / scope 全不认识都
+  **拒绝整个文件**，当前主题一个字段都不改，原因进状态栏（`import_theme_from` 只在
+  `Ok` 分支写 `AppState`）。
+- **导出**：`export` / `write` 写 `name` / `colors` / `tokenColors` 的严格 JSON，可再次
+  导入（`export_round_trips_to_the_same_theme` 逐字段对拍）；系统「另存为」对话框过滤器
+  优先 `.json/.jsonc`，写失败可见。
+- **入口**：`Command::ImportTheme` / `ExportTheme` 进命令表；菜单 **查看 > 导入主题…**
+  与 **文件 > 导出主题…**、命令面板「导入主题… / 导出当前主题…」同源；设置页 `theme`
+  行的说明指向它们。查看菜单从 14 项到 15 项（弹出层高度 381 px < 400，菜单上界测试
+  同步到 15）。
+- **持久化（二选一：导入即临时生效）**：不写 `settings.txt` 的 `theme`、不写主题缓存；
+  `AppState::custom_theme` 只是当前窗口的覆盖层，状态栏档位前缀显示 `[导·…]`；`F6` /
+  设置页换内置主题会清掉它；重启后按 `PDC_THEME` > `theme` > `dark` 重新解析，导入主题
+  消失。README / USER-MANUAL 的「不能干什么」写明这一条。
+- **验收**：纯逻辑 **12 条**（映射 / 忽略计数 / 缺色回退 / 不同失败原因 / 三条上界 /
+  导出往返 / 背景与字形报告 / 对比度修复 / 严格 JSON / JSONC / 文件 IO / scope 规则）、
+  app 级 **5 条**（导入立即生效 + 状态栏计数、失败不改、`F6` 丢弃、重启丢弃、导出再导入
+  + 写失败可见）、菜单 / 命令面板同源 **1 条**、内存 DIB 像素 **1 条**（注释 / 关键字 /
+  字符串 / 正文色真的落像素，旧主题色消失）、conformance **1 条**。
+- **边界（如实列出）**：只支持 VS Code `tokenColors` JSON/JSONC；`tmTheme`、alpha、
+  逐 token 背景色、普通 token 的字形样式不做；导入是临时覆盖层，不跨重启；主题里没写的
+  界面色沿用当前主题（可能与新正文底形成混搭，但对比度修复保证可读）。
+
 ### 新增：缩放 / 全屏 / 专注模式（ROADMAP 切片 F2 / §4.6）
 
 - **纯逻辑层** `crates/shell/src/zoom.rs`（零 Win32）：档位表 `LEVELS`（80%–200%、

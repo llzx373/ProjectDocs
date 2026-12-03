@@ -811,9 +811,13 @@ fn popup_paints_background_check_separator_and_disabled_row() {
         ..crate::commands::CommandContext::default()
     };
     // 「查看」菜单 = 4：里面有换行项且 `ctx.wrap = true`，勾选列必然有墨迹。
-    let b = popup_band(640, 400, 4, &ctx);
+    //
+    // 切片 F3 给「查看」加了「导入主题…」（15 项），弹出层比 400 px 客户区里
+    // 原来那版高；用 600 px 高的画布量「弹出层下面仍是正文底」，否则取样点会
+    // 落到状态栏 / 客户区之外。
+    let b = popup_band(640, 600, 4, &ctx);
     let frame = blank_with_chrome(&theme, &status, &rows, &b);
-    let (canvas, stats) = render(&frame, 640, 400);
+    let (canvas, stats) = render(&frame, 640, 600);
 
     let popup = &b.popup.as_ref().unwrap();
     assert_eq!(stats.popup_rows_drawn, popup.rows.len());
@@ -825,7 +829,7 @@ fn popup_paints_background_check_separator_and_disabled_row() {
     assert_eq!(canvas.at(r.left + 2, r.top + 2), popup_bg);
     // ② 弹出层下面仍然是正文底 —— 证明「盖住正文」只发生在弹出层矩形内。
     assert_eq!(
-        canvas.at((r.right + 100).min(639), (r.bottom + 20).min(399)),
+        canvas.at((r.right + 100).min(639), (r.bottom + 20).min(599)),
         body_bg
     );
     // ③ 分隔线：行内至少有一个像素不是弹出层底色。

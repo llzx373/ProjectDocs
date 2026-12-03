@@ -218,6 +218,10 @@ pub enum Command {
     ZoomOut,
     /// **切片 F2**：回到 100%（`Ctrl+0`）。
     ZoomReset,
+    /// **切片 F3（ROADMAP §4.6）**：导入 VS Code `tokenColors` 主题。
+    ImportTheme,
+    /// **切片 F3**：把当前主题导出成可再次导入的 VS Code JSON。
+    ExportTheme,
 }
 
 /// 一个键位组合（虚拟键码 + 三个修饰键）。
@@ -406,7 +410,7 @@ pub fn meta(command: Command) -> &'static CommandMeta {
 /// `Home`=0x24，`End`=0x23，`↑`=0x26，`↓`=0x28，`F3`=0x72，`F4`=0x73，
 /// `F6`=0x75。`Alt+F4` 的真实路径是 `WM_SYSKEYDOWN` → `DefWindowProcW`，
 /// 这里保留它只是为了菜单显示（`key` 是 `None`，见 [`Command::Quit`] 的条目）。
-static TABLE: [CommandMeta; 87] = [
+static TABLE: [CommandMeta; 89] = [
     CommandMeta {
         command: Command::SaveEncodingUtf8,
         label: "保存格式：编码 UTF-8",
@@ -1045,6 +1049,24 @@ static TABLE: [CommandMeta; 87] = [
         key: Some(KeyChord::ctrl(0x30)),
         in_search_only: false,
     },
+    // ── 切片 F3：主题导入 / 导出 ───────────────────────────────────────
+    //
+    // 两条都**没有快捷键**：它们会弹系统文件对话框，误按的代价是一个模态窗口。
+    // 入口是「查看 > 导入主题…」/「文件 > 导出主题…」与命令面板（同一张表）。
+    CommandMeta {
+        command: Command::ImportTheme,
+        label: "导入主题…",
+        accel: "",
+        key: None,
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::ExportTheme,
+        label: "导出当前主题…",
+        accel: "",
+        key: None,
+        in_search_only: false,
+    },
 ];
 
 /// 一张命令现在能不能用的**纯数据**快照。
@@ -1240,6 +1262,9 @@ pub fn enabled(command: Command, ctx: &CommandContext) -> bool {
         | Command::ZoomIn
         | Command::ZoomOut
         | Command::ZoomReset => true,
+        // **切片 F3**：主题导入 / 导出不依赖文档 —— 空窗口同样可以导入一套配色
+        // 再导出；文件对话框自己会处理取消与读失败。
+        Command::ImportTheme | Command::ExportTheme => true,
     }
 }
 
@@ -1561,6 +1586,9 @@ impl Command {
             Command::ZoomIn => vec![ScrollOp::ZoomStep(1)],
             Command::ZoomOut => vec![ScrollOp::ZoomStep(-1)],
             Command::ZoomReset => vec![ScrollOp::ZoomReset],
+            // ── 切片 F3：主题导入 / 导出 ───────────────────────────────
+            Command::ImportTheme => vec![ScrollOp::ImportTheme],
+            Command::ExportTheme => vec![ScrollOp::ExportTheme],
         }
     }
 }
@@ -1673,7 +1701,8 @@ mod tests {
     fn every_command_has_exactly_one_row_and_at_least_one_op() {
         // 加一个命令而忘了给表 / `ops()` 时，这里会红。
         // **切片 F2**：82 → 87（全屏 / 专注 / 放大 / 缩小 / 重置）。
-        assert_eq!(TABLE.len(), 87);
+        // **切片 F3**：87 → 89（导入主题 / 导出当前主题）。
+        assert_eq!(TABLE.len(), 89);
         let mut seen = Vec::new();
         for m in table() {
             assert!(
@@ -1737,7 +1766,10 @@ mod tests {
                     | Command::CloseOtherTabs
                     | Command::CloseTabsToLeft
                     | Command::CloseTabsToRight
-                    | Command::TogglePinTab => {
+                    | Command::TogglePinTab
+                    // **切片 F3**：两条主题文件命令都弹系统对话框，刻意不占键位。
+                    | Command::ImportTheme
+                    | Command::ExportTheme => {
                         assert!(m.accel.is_empty(), "{:?} 不该有显示加速键", m.command)
                     }
                     Command::SaveEncodingUtf8
@@ -1835,6 +1867,8 @@ mod tests {
             // **切片 F2**：缩放 / 全屏 / 专注五条。
             Command::ToggleFullscreen, Command::ToggleFocus, Command::ZoomIn,
             Command::ZoomOut, Command::ZoomReset,
+            // **切片 F3**：主题导入 / 导出两条。
+            Command::ImportTheme, Command::ExportTheme,
         ];
         assert_eq!(all.len(), TABLE.len());
         for c in all {

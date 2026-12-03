@@ -238,6 +238,21 @@ impl Colours {
         Colours::MONOKAI,
     ];
 
+    /// 从一张完整的表构造调色板（**切片 F3 主题导入**用）。
+    ///
+    /// # 为什么要有这个入口
+    ///
+    /// `Colours` 的字段是私有的，这样「13 项、顺序 = `Style as usize`」这条契约
+    /// 只有内置表与单测能碰。但主题导入必须把一份**外部**颜色表装进同一个类型
+    /// ——否则 `view::body_segments` 就要多认一种颜色来源，那正是 F3 要避免的
+    /// 「两套真相」。
+    ///
+    /// 调用方（`crate::theme_import`）已经逐项校验了颜色是 `#RRGGBB`，所以这里
+    /// 不再重复解析；它只保证长度在类型里（数组长度 = `Style::COUNT`）。
+    pub const fn from_table(table: [u32; Style::COUNT]) -> Self {
+        Self { table }
+    }
+
     /// 取一个样式的颜色。
     ///
     /// 下标就是 `Style as usize` —— 这条契约由单测

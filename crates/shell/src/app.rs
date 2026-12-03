@@ -1190,6 +1190,21 @@ struct AppState {
     /// 存下标就等于「谁是权威」只有一个答案（`theme::Theme::ALL`），
     /// 而万一将来要在运行期改某套主题，也只需要改那张表。
     theme: crate::theme::ThemeName,
+    /// **切片 F3（ROADMAP §4.6）**：导入主题在当前窗口的临时覆盖层。
+    ///
+    /// # 为什么是 `Option<Theme>` 而不是第六个 `ThemeName`
+    ///
+    /// 导入主题不在 `Theme::ALL` 里，也不该进：那张表是 `F6` 的循环序列与
+    /// `PDC_THEME` 的解析表，长度是编译期常量。导入是一层**运行期**覆盖
+    /// （`theme_now()` 优先取它），切换内置主题 / 重启都会丢掉它。
+    ///
+    /// # 为什么它必须在 `AppState`
+    ///
+    /// `WM_PAINT` 只读这里；主题是「画什么颜色」的一部分。与 `theme` 同一次加锁
+    /// 取出，于是不会出现「正文用导入色、状态栏用内置色」的中间帧。
+    custom_theme: Option<crate::theme::Theme>,
+    /// 导入主题在文件里的名字（状态栏报告与「导出当前主题」的默认 `name`）。
+    custom_theme_name: Option<String>,
     /// **批次 1.2（PLAN §3）**：标签栏要画的东西（`None` = 这一帧不画）。
     ///
     /// # 它是 `WindowRun::documents` 的**绘制镜像**
@@ -1752,11 +1767,15 @@ impl StatusParts {
         lines: Option<&str>,
         position: Option<&str>,
         theme: crate::theme::ThemeName,
+        imported: bool,
     ) -> Vec<u16> {
         let flags: Vec<&str> = self.flags.iter().map(String::as_str).collect();
         // 只有真的显示档位段时才拼主题名：打开失败时 `tier` 是 `None`
         // （显示 `[` 却没有档位会是错的），那里也就不该出现主题名。
-        let tier = self.tier.as_deref().map(|t| tier_with_theme(t, theme));
+        let tier = self
+            .tier
+            .as_deref()
+            .map(|t| tier_with_theme(t, if imported { "导" } else { theme.short() }));
         view::render_status_fitted(
             &self.file_name,
             self.bytes,
@@ -1770,6 +1789,14 @@ impl StatusParts {
 }
 
 impl AppState {
+    /// **切片 F3**：这一帧真正要用的主题 —— 导入覆盖层优先，否则是内置表里那一套。
+    ///
+    /// 绘制与预览都读它；`theme` 字段仍然保留，是因为状态栏的 `[暗·结构]` 要显示
+    /// **底稿**主题名，且 `F6` / 设置页改的是那个下标（改完会清掉覆盖层）。
+    fn theme_now(&self) -> crate::theme::Theme {
+        self.custom_theme.unwrap_or_else(|| self.theme.theme())
+    }
+
     fn new(status: Vec<u16>, parts: StatusParts) -> Self {
         Self {
             status,
@@ -1840,6 +1867,9 @@ impl AppState {
             // 在这里读一次而不是每次绘制：环境变量只在启动时可信，而且
             // `std::env::var` 会分配一个 `String` —— 绝不能进 `WM_PAINT`。
             theme: crate::theme::from_env(),
+            // **切片 F3**：启动时没有导入覆盖层 —— 重启后按 `theme` 重新解析。
+            custom_theme: None,
+            custom_theme_name: None,
             tabs: None,
             tabs_last_layout: crate::tabbar::TabLayout::default(),
             tab_hover: None,
@@ -4712,17 +4742,133 @@ fn set_theme_named(hwnd: HWND, name: crate::theme::ThemeName) {
             return false;
         }
         s.theme = name;
+        // **切片 F3**：设置页 / 命令入口换内置主题时丢掉导入覆盖层。
+        s.custom_theme = None;
+        s.custom_theme_name = None;
         // 与 `cycle_theme` 同一条：状态栏按新主题重拼（简称前缀跟着变）。
         let total = s.total_segment.clone();
         s.status = s
             .status_parts
-            .render_with_position(total.as_deref(), s.position_text.as_deref(), s.theme);
+            .render_with_position(
+                total.as_deref(),
+                s.position_text.as_deref(),
+                s.theme,
+                s.custom_theme.is_some(),
+            );
         s.pending = DirtyRegion::whole();
         true
     });
     if changed {
         invalidate(hwnd, DirtyRegion::whole());
     }
+}
+
+/// **切片 F3**：`查看 > 导入主题…` / 命令面板 —— 选文件后走 [`import_theme_from`]。
+fn import_theme_dialog(hwnd: HWND, run: &mut WindowRun) {
+    if run.asking_close || run.close_session.is_some() {
+        return;
+    }
+    // 系统对话框自己跑消息循环：与打开文件 / 另存为同一条看门狗豁免。
+    let _pause = crate::crash::pause_watchdog();
+    let Some(path) = projectdocs_platform::open_file_dialog(hwnd) else {
+        return;
+    };
+    import_theme_from(hwnd, run, &path);
+}
+
+/// **切片 F3**：从一个路径导入主题。**解析成功之前一个字段都不改**。
+///
+/// 这是 app 级测试与两个 UI 入口共用的唯一落点；文件对话框只负责选路径。
+/// 预览面板的行在构建时就带上了颜色（`view::build_preview_rows`），所以导入
+/// 成功后要显式 `refresh_preview` 一次 —— 否则预览会停在旧主题色上，直到用户
+/// 滚动或编辑才刷新。
+fn import_theme_from(hwnd: HWND, run: &mut WindowRun, path: &std::path::Path) {
+    let base = with_cell(|c| {
+        c.state
+            .as_ref()
+            .map(|s| s.theme_now())
+            .unwrap_or_else(|| crate::theme::ThemeName::DEFAULT.theme())
+    });
+    match crate::theme_import::load(path, &base) {
+        Ok(imported) => {
+            let report = imported.report.clone();
+            let name = imported.name.clone();
+            let message = report.summary(&name);
+            with_cell(|c| {
+                if let Some(s) = c.state.as_mut() {
+                    s.custom_theme = Some(imported.theme);
+                    s.custom_theme_name = Some(name.clone());
+                    // 状态栏的档位前缀从 `[暗·结构]` 变成 `[导·结构]`：用户能看出
+                    // 屏幕上的不是设置文件里那一套。
+                    let total = s.total_segment.clone();
+                    s.status = s.status_parts.render_with_position(
+                        total.as_deref(),
+                        s.position_text.as_deref(),
+                        s.theme,
+                        true,
+                    );
+                    s.pending = DirtyRegion::whole();
+                }
+            });
+            // 预览面板缓存了带颜色的行；导入主题后重建一屏，保证「立即生效」
+            // 不只发生在正文上。没有预览时 `refresh_preview` 只清镜像，零成本。
+            refresh_preview(run);
+            set_save_status(Some(message));
+            invalidate(hwnd, DirtyRegion::whole());
+        }
+        Err(error) => {
+            // 失败**不改**主题：上面 `Ok` 分支才是唯一写 `AppState` 的地方。
+            set_save_status(Some(format!("主题没有导入：{}", error.message())));
+            invalidate(hwnd, DirtyRegion::status_only());
+        }
+    }
+}
+
+/// **切片 F3**：`文件 > 导出主题…` / 命令面板 —— 选路径后走 [`export_theme_to`]。
+fn export_theme_dialog(hwnd: HWND, run: &mut WindowRun) {
+    if run.asking_close || run.close_session.is_some() {
+        return;
+    }
+    let (base, custom_name) = with_cell(|c| {
+        c.state.as_ref().map_or(
+            (crate::theme::ThemeName::DEFAULT, None),
+            |s| (s.theme, s.custom_theme_name.clone()),
+        )
+    });
+    let name = custom_name.unwrap_or_else(|| format!("ProjectDocs {}", base.ascii()));
+    let _pause = crate::crash::pause_watchdog();
+    let Some(target) = crate::savedialog::pick_theme(hwnd, run.workspace.root(), &name) else {
+        return;
+    };
+    export_theme_to(hwnd, &target);
+}
+
+/// **切片 F3**：把当前主题写到指定路径（导出失败可见）。
+fn export_theme_to(hwnd: HWND, path: &std::path::Path) {
+    let (theme, name) = with_cell(|c| {
+        c.state.as_ref().map_or_else(
+            || {
+                (
+                    crate::theme::ThemeName::DEFAULT.theme(),
+                    "ProjectDocs dark".to_string(),
+                )
+            },
+            |s| {
+                (
+                    s.theme_now(),
+                    s.custom_theme_name
+                        .clone()
+                        .unwrap_or_else(|| format!("ProjectDocs {}", s.theme.ascii())),
+                )
+            },
+        )
+    });
+    let status = match crate::theme_import::write(path, &theme, &name) {
+        Ok(()) => format!("已导出当前主题「{name}」→ {}", path.display()),
+        Err(error) => format!("主题没有导出：{}", error.message()),
+    };
+    set_save_status(Some(status));
+    invalidate(hwnd, DirtyRegion::status_only());
 }
 
 /// 把软换行切到**指定状态**（`Alt+Z` 是「翻转」，这里是「就是开 / 就是关」）。
@@ -6427,8 +6573,12 @@ fn refresh_preview(run: &mut WindowRun) {
         );
     }
     // ── 摊成绘制层要的行 ──────────────────────────────────────────────
-    let theme_name = with_cell(|c| c.state.as_ref().map(|s| s.theme).unwrap_or_default());
-    let theme = theme_name.theme();
+    let theme = with_cell(|c| {
+        c.state
+            .as_ref()
+            .map(|s| s.theme_now())
+            .unwrap_or_else(|| crate::theme::ThemeName::DEFAULT.theme())
+    });
     let mut rows = view::build_preview_rows(&flow, &theme, scale, cols as usize);
     prepare_image_rows(run, &mut rows, &layout, scale);
     let links = view::preview_links(&rows, &layout, scale);
@@ -13248,7 +13398,12 @@ pub fn poll_index(hwnd: HWND, run: &mut WindowRun, trace: &mut StartupTrace) -> 
         let position = position_segment(s.viewport.top_line, s.viewport.exact);
         s.status = s
             .status_parts
-            .render_with_position(segment.as_deref(), Some(&position), s.theme);
+            .render_with_position(
+                segment.as_deref(),
+                Some(&position),
+                s.theme,
+                s.custom_theme.is_some(),
+            );
         true
     });
     // 关掉定时器：`KillTimer` 在这里发生（`Timer` 的 `Drop`），
@@ -15019,9 +15174,12 @@ unsafe extern "system" fn wnd_proc(
                     // 宽度变了 → 状态栏文字要按新容量重拼一次。
                     let total = s.total_segment.clone();
                     let pos = position_segment(s.viewport.top_line, s.viewport.exact);
-                    s.status = s
-                        .status_parts
-                        .render_with_position(total.as_deref(), Some(&pos), s.theme);
+                    s.status = s.status_parts.render_with_position(
+                        total.as_deref(),
+                        Some(&pos),
+                        s.theme,
+                        s.custom_theme.is_some(),
+                    );
                     s.pending = DirtyRegion::whole();
                 }
             });
@@ -15334,6 +15492,10 @@ pub enum ScrollOp {
     /// 触发重绘」这条路径在本项目里**只有一条**（`post_request` → 主线程
     /// `run_op`），主题切换不该成为第二条（见 `ScrollOp` 的文档：所有输入都走邮箱）。
     NextTheme,
+    /// **切片 F3**：导入 VS Code `tokenColors` 主题（`查看 > 导入主题…` / 命令面板）。
+    ImportTheme,
+    /// **切片 F3**：把当前主题导出成可再次导入的 VS Code JSON。
+    ExportTheme,
     /// **切片 E3**：`Ctrl+\` / `Ctrl+Shift+\` —— 开/关双视图（左右 / 上下）。
     ///
     /// # 为什么是 `Ctrl+\`
@@ -18169,8 +18331,10 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
         ScrollOp::SearchChar(c) => search_char(hwnd, run, c),
         ScrollOp::SearchBackspace => search_backspace(hwnd, run),
         ScrollOp::Search(a) => search_action(hwnd, run, a),
-        // ── 批次 0.4：主题循环 ──────────────────────────────────────────
+        // ── 批次 0.4：主题循环 / 切片 F3：导入与导出 ────────────────────
         ScrollOp::NextTheme => cycle_theme(hwnd),
+        ScrollOp::ImportTheme => import_theme_dialog(hwnd, run),
+        ScrollOp::ExportTheme => export_theme_dialog(hwnd, run),
         // ── 批次 1.2：标签 ─────────────────────────────────────────────
         ScrollOp::CycleTab { forward } => {
             let _ = cycle_tab(hwnd, run, forward);
@@ -18357,13 +18521,21 @@ fn cycle_theme(hwnd: HWND) {
             return None;
         };
         s.theme = s.theme.next();
+        // **切片 F3**：切换内置主题 = 退出导入覆盖层（导入是临时的，不抢 F6）。
+        s.custom_theme = None;
+        s.custom_theme_name = None;
         // 状态栏按新主题重拼（`[结构]` 那段的前缀里带着主题简称）。
         // 与 `update_status_position` 拼的是同一套段，只是这里没有 `Document`
         // 可读 —— 位置段取自 `AppState` 自己记的那一份。
         let total = s.total_segment.clone();
         s.status = s
             .status_parts
-            .render_with_position(total.as_deref(), s.position_text.as_deref(), s.theme);
+            .render_with_position(
+                total.as_deref(),
+                s.position_text.as_deref(),
+                s.theme,
+                s.custom_theme.is_some(),
+            );
         s.pending = DirtyRegion::whole();
         Some(s.theme)
     });
@@ -18397,11 +18569,14 @@ fn theme_debug() -> bool {
 ///
 /// 顺序是「主题在前」：`[暗·结构]` 读起来像「暗色的结构档」，
 /// 而 `[结构·暗]` 像两个并列的东西。前者才是它们的关系。
-fn tier_with_theme(tier: &str, theme: crate::theme::ThemeName) -> String {
+fn tier_with_theme(tier: &str, short: &str) -> String {
     // `[结构]` → 去掉右括号、插 `·简称`、补回来。若形状不是预期的（空串或
     // 不以 `]` 结尾），原样返回 —— 宁可少一个信息，也不要拼出 `[结构·暗`。
+    //
+    // **切片 F3**：导入主题的简称是「导」—— 它回答「现在屏幕上的不是设置里
+    // 那一套」。底稿主题名仍可从 `PDC_THEME` / 设置页看到。
     match tier.strip_suffix(']') {
-        Some(head) => format!("{head}·{}]", theme.short()),
+        Some(head) => format!("{head}·{short}]"),
         None => tier.to_string(),
     }
 }
@@ -21032,6 +21207,7 @@ fn refollow_with(hwnd: HWND, run: &mut WindowRun, edit_us: u64, sync: bool) {
             s.total_segment.as_deref(),
             s.position_text.as_deref(),
             s.theme,
+            s.custom_theme.is_some(),
         );
     });
     // **崩溃报告的状态快照 + 最后动作**：一次编辑/一次重排之后的事实。
@@ -25408,10 +25584,9 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
                 // 总量是「几个 `SmallVec` 级」的大小（一屏几十个 `Run`），
                 // 实测 clone 成本 < 1 µs。
                 s.colours.clone(),
-                // **批次 0.4**：主题是 `Copy` 的 1 字节下标，clone 就是一次复制。
-                // 在这里取（锁内）而不是锁外读全局：与别的字段同一条纪律 ——
-                // `paint` 的输入必须来自**同一次**加锁，否则一帧里可能画两种主题。
-                s.theme,
+                // **批次 0.4 / 切片 F3**：主题在锁内展开成 `Theme`（48 字节 Copy）。
+                // 导入覆盖层优先；与别的字段**同一次加锁**取，否则一帧里可能画两种主题。
+                s.theme_now(),
                 // **批次 1.2**：标签栏的绘制镜像（见 `AppState::tabs`）。
                 // 与别的字段**同一次加锁**取 —— 否则一帧里可能画出「3 个标签 +
                 // 第 2 个是活动的」这种来自两个不同时刻的组合。
@@ -25484,9 +25659,8 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
         } else {
             (tree_panel, results_panel, outline_panel, findall_panel)
         };
-    // 主题的**颜色表**在这里展开一次（`ThemeName → Theme` 是一次数组下标 +
-    // 一次 48 字节 memcpy）。`Frame::theme` 拿的是它的引用，整帧不再查表。
-    let theme = theme.theme();
+    // 主题的**颜色表**已经在锁内展开（`theme_now()` 是内置表下标 + 可选导入覆盖）。
+    // `Frame::theme` 拿的是它的引用，整帧不再查表。
     // **E17**：搜索条按钮几何（只在搜索条开着时画/命中）。
     let search_buttons = if search_bar_open {
         let left = tree_panel
@@ -27025,9 +27199,12 @@ fn apply_scroll_traced(
             // 总行数被当前行号顶掉了。见 `view::render_status` 的注释。
             let position = position_segment(s.viewport.top_line, s.viewport.exact);
             let total = s.total_segment.clone();
-            s.status = s
-                .status_parts
-                .render_with_position(total.as_deref(), Some(&position), s.theme);
+            s.status = s.status_parts.render_with_position(
+                total.as_deref(),
+                Some(&position),
+                s.theme,
+                s.custom_theme.is_some(),
+            );
         }
         changed
     });
@@ -27915,7 +28092,7 @@ mod tests {
     // 同一套做法：只走「不碰 HWND 的那一半」，GDI 调用留给验收脚本。
 
     /// 造一个能进 `WindowRun` 的单文档容器（打开真文件，走生产打开路径）。
-    fn run_with_one_document(file: &projectdocs_testutil::TempPath) -> WindowRun {
+    pub(super) fn run_with_one_document(file: &projectdocs_testutil::TempPath) -> WindowRun {
         let mut trace = StartupTrace::new(std::time::Instant::now());
         let opened = open_file_indexed(file.str(), false, 10, false, None, &mut trace);
         assert!(opened.error.is_none(), "{:?}", opened.error);
@@ -43929,7 +44106,12 @@ fn update_status_position(hwnd: HWND, run: &mut WindowRun) {
         if let Some(flag) = scope_flag.clone() {
             parts.flags.push(flag);
         }
-        s.status = parts.render_with_position(s.total_segment.as_deref(), pos.as_deref(), s.theme);
+        s.status = parts.render_with_position(
+            s.total_segment.as_deref(),
+            pos.as_deref(),
+            s.theme,
+            s.custom_theme.is_some(),
+        );
     });
 }
 
@@ -44184,5 +44366,268 @@ pub fn dbg_log(msg: &str) {
         .open(path)
     {
         let _ = writeln!(f, "{msg}");
+    }
+}
+
+#[cfg(test)]
+mod f3_app_tests {
+    //! **ROADMAP 切片 F3** 的 app 层验收：导入立即生效、失败不改、切换 / 重启丢失、
+    //! 导出可再导入。纯逻辑在 `theme_import/tests.rs`，像素在
+    //! `view/pixel_tests.rs::imported_theme_changes_comment_keyword_string_and_body_pixels`。
+
+    use super::test_gate::with_cell_test;
+    use super::tests::run_with_one_document;
+    use super::*;
+
+    const THEME_JSON: &str = r##"{
+      "name": "Pixel Test",
+      "colors": {
+        "editor.background": "#101010",
+        "editor.foreground": "#F0F0F0"
+      },
+      "tokenColors": [
+        { "scope": "comment", "settings": { "foreground": "#FF0000" } },
+        { "scope": "keyword", "settings": { "foreground": "#00FF00" } },
+        { "scope": "string", "settings": { "foreground": "#0000FF" } },
+        { "scope": "weird.scope", "settings": { "foreground": "#123456" } }
+      ]
+    }"##;
+
+    fn hwnd_null() -> HWND {
+        HWND(std::ptr::null_mut())
+    }
+
+    fn install_state(run: &WindowRun) {
+        let opened = &run.documents.active().expect("测试必须有一个文档").opened;
+        set_content(opened, 0);
+        with_cell(|c| {
+            let s = c.state.as_mut().expect("set_content 必须装好 AppState");
+            s.theme = crate::theme::ThemeName::DEFAULT;
+            s.custom_theme = None;
+            s.custom_theme_name = None;
+            // 测试里没有真窗口，`WM_SIZE` 不会把档位段填进来；手动给一个，
+            // 这样 `[导·完整]` 的断言测的是真实拼装函数。
+            s.status_parts.tier = Some("[完整]".to_string());
+            s.status_parts.max_units = 200;
+            s.status = s
+                .status_parts
+                .render_with_position(None, None, s.theme, false);
+        });
+    }
+
+    fn current_theme() -> crate::theme::Theme {
+        with_cell(|c| c.state.as_ref().expect("AppState").theme_now())
+    }
+
+    fn current_name() -> Option<String> {
+        with_cell(|c| {
+            c.state
+                .as_ref()
+                .and_then(|s| s.custom_theme_name.clone())
+        })
+    }
+
+    fn save_status() -> String {
+        with_cell(|c| {
+            c.state
+                .as_ref()
+                .and_then(|s| s.save_status.clone())
+                .unwrap_or_default()
+        })
+    }
+
+    fn status_line() -> String {
+        with_cell(|c| {
+            let s = c.state.as_ref().expect("AppState");
+            String::from_utf16_lossy(&s.status)
+        })
+    }
+
+    #[test]
+    fn import_applies_immediately_and_reports_counts_in_the_status_bar() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/f3-import",
+            "doc",
+            ".txt",
+            b"abc\n",
+        );
+        let mut run = run_with_one_document(&file);
+        install_state(&run);
+        let theme_file = projectdocs_testutil::TempPath::with_ext(
+            "shell/f3-import",
+            "theme",
+            ".json",
+            THEME_JSON.as_bytes(),
+        );
+
+        import_theme_from(hwnd_null(), &mut run, theme_file.path());
+
+        let theme = current_theme();
+        assert_eq!(
+            theme.syntax.get(projectdocs_highlight::Style::Comment),
+            crate::theme_import::parse_colour("#FF0000").unwrap(),
+            "导入必须立即改变语法色"
+        );
+        assert_eq!(
+            theme.ui.bg,
+            crate::theme_import::parse_colour("#101010").unwrap()
+        );
+        assert_eq!(current_name().as_deref(), Some("Pixel Test"));
+        let status = save_status();
+        assert!(status.contains("忽略了 1 个 scope"), "{status}");
+        assert!(status.contains("临时生效"), "{status}");
+        assert!(
+            status_line().contains("导"),
+            "状态栏档位前缀要标出导入主题：{}",
+            status_line()
+        );
+        drop(gate);
+    }
+
+    #[test]
+    fn a_failed_import_keeps_the_current_theme_and_says_why() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/f3-fail",
+            "doc",
+            ".txt",
+            b"abc\n",
+        );
+        let mut run = run_with_one_document(&file);
+        install_state(&run);
+        let good = projectdocs_testutil::TempPath::with_ext(
+            "shell/f3-fail",
+            "good",
+            ".json",
+            THEME_JSON.as_bytes(),
+        );
+        import_theme_from(hwnd_null(), &mut run, good.path());
+        let before = current_theme();
+        let before_name = current_name();
+        assert!(before_name.is_some());
+
+        let bad = projectdocs_testutil::TempPath::with_ext(
+            "shell/f3-fail",
+            "bad",
+            ".json",
+            b"{ this is not json }",
+        );
+        import_theme_from(hwnd_null(), &mut run, bad.path());
+
+        assert_eq!(current_theme(), before, "导入失败不能改当前主题");
+        assert_eq!(current_name(), before_name, "导入失败不能改主题名");
+        let status = save_status();
+        assert!(status.contains("主题没有导入"), "{status}");
+        assert!(status.contains("不是合法 JSON"), "{status}");
+        drop(gate);
+    }
+
+    #[test]
+    fn switching_theme_drops_the_imported_overlay() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/f3-switch",
+            "doc",
+            ".txt",
+            b"abc\n",
+        );
+        let mut run = run_with_one_document(&file);
+        install_state(&run);
+        let theme_file = projectdocs_testutil::TempPath::with_ext(
+            "shell/f3-switch",
+            "theme",
+            ".json",
+            THEME_JSON.as_bytes(),
+        );
+        import_theme_from(hwnd_null(), &mut run, theme_file.path());
+        assert!(current_name().is_some());
+
+        run_op(hwnd_null(), &mut run, ScrollOp::NextTheme);
+
+        assert_eq!(current_name(), None, "切换内置主题必须丢掉导入覆盖层");
+        assert_eq!(
+            current_theme(),
+            crate::theme::ThemeName::DEFAULT.next().theme(),
+            "F6 之后屏幕上是下一套内置主题"
+        );
+        drop(gate);
+    }
+
+    #[test]
+    fn a_restart_drops_the_imported_theme_because_it_is_not_persisted() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/f3-restart",
+            "doc",
+            ".txt",
+            b"abc\n",
+        );
+        let mut run = run_with_one_document(&file);
+        install_state(&run);
+        let theme_file = projectdocs_testutil::TempPath::with_ext(
+            "shell/f3-restart",
+            "theme",
+            ".json",
+            THEME_JSON.as_bytes(),
+        );
+        import_theme_from(hwnd_null(), &mut run, theme_file.path());
+        assert!(current_name().is_some());
+
+        // 模拟重启：丢掉整个 AppState，再走一次 set_content（生产启动也是这一条）。
+        with_cell(|c| c.state = None);
+        install_state(&run);
+
+        assert_eq!(current_name(), None, "导入主题不写盘，重启后不存在");
+        assert_eq!(
+            current_theme(),
+            crate::theme::ThemeName::DEFAULT.theme(),
+            "重启后回到 settings.txt / PDC_THEME 的主题"
+        );
+        assert_ne!(
+            current_theme().syntax.get(projectdocs_highlight::Style::Comment),
+            crate::theme_import::parse_colour("#FF0000").unwrap(),
+            "导入的注释色不能跨重启"
+        );
+        drop(gate);
+    }
+
+    #[test]
+    fn export_writes_a_reimportable_theme_and_reports_failures() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/f3-export",
+            "doc",
+            ".txt",
+            b"abc\n",
+        );
+        let mut run = run_with_one_document(&file);
+        install_state(&run);
+        let theme_file = projectdocs_testutil::TempPath::with_ext(
+            "shell/f3-export",
+            "theme",
+            ".json",
+            THEME_JSON.as_bytes(),
+        );
+        import_theme_from(hwnd_null(), &mut run, theme_file.path());
+        let expected = current_theme();
+        let dir = projectdocs_testutil::TempDir::new("shell/f3-export", "out");
+        let target = dir.path().join("current.json");
+
+        export_theme_to(hwnd_null(), &target);
+
+        assert!(target.is_file(), "导出必须真的写出文件");
+        let reimported =
+            crate::theme_import::load(&target, &crate::theme::ThemeName::DEFAULT.theme())
+                .expect("导出的文件必须能再次导入");
+        assert_eq!(reimported.theme, expected, "导出 → 再导入必须逐字段一致");
+        assert!(save_status().contains("已导出当前主题"), "{}", save_status());
+
+        let missing_parent = dir.path().join("missing").join("cant-write.json");
+        export_theme_to(hwnd_null(), &missing_parent);
+        let status = save_status();
+        assert!(status.contains("主题没有导出"), "{status}");
+        assert!(!missing_parent.exists());
+        drop(gate);
     }
 }

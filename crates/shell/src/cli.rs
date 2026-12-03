@@ -34,7 +34,7 @@
 /// 两边必须同时改 —— 这正是阶段四 0.4 要修的缺陷的形状。
 pub const UNIMPLEMENTED_FEATURES: &[&str] = &[
     "落盘模式",
-    "主题导入标准格式",
+    "`tmTheme`（plist）主题导入",
     "预览 ↔ 正文双向同步",
     "HTML / XML 标签名着色",
     "2 个变体回落纯文本",

@@ -205,7 +205,9 @@ static FILE_ITEMS: [MenuEntry; 14] = [
     // 两条会话命令贴着「重新载入」放，语义上同属「把文件集合读/写一遍」。
     MenuEntry::Command(Command::SaveNamedSession),
     MenuEntry::Command(Command::OpenNamedSession),
-    MenuEntry::Separator,
+    // **切片 F3**：导出当前主题与命名会话同属「把当前窗口的状态写到用户指定路径」，
+    // 放在这里不新增分隔线（文件菜单保持 14 项上界）。
+    MenuEntry::Command(Command::ExportTheme),
     MenuEntry::Command(Command::CloseTab),
     MenuEntry::Separator,
     MenuEntry::Command(Command::Quit),
@@ -256,7 +258,7 @@ static SEARCH_ITEMS: [MenuEntry; 12] = [
     MenuEntry::Command(Command::ProjectSearch),
 ];
 
-static VIEW_ITEMS: [MenuEntry; 14] = [
+static VIEW_ITEMS: [MenuEntry; 15] = [
     MenuEntry::Command(Command::ToggleSidebar),
     MenuEntry::Command(Command::ToggleOutline),
     MenuEntry::Command(Command::TogglePreview),
@@ -266,9 +268,13 @@ static VIEW_ITEMS: [MenuEntry; 14] = [
     MenuEntry::Command(Command::ToggleWrap),
     MenuEntry::Separator,
     MenuEntry::Command(Command::NextTheme),
-    // **切片 F2（ROADMAP §4.6）**：缩放 / 全屏 / 专注。四者与命令面板 / 快捷键
+    // **切片 F3（ROADMAP §4.6）**：导入主题与命令面板同源（同一个 `Command`）。
+    // 导出在「文件」菜单（14 项不变：用导出项替掉一条分隔线），因此这里只多一项，
+    // 最长菜单 15 项。
+    MenuEntry::Command(Command::ImportTheme),
+    // **切片 F2（ROADMAP §4.6）**：缩放 / 全屏 / 专注。它们与命令面板 / 快捷键
     // 同源（同一个 `Command`）；`查看` 是它们最自然的位置（与 VS Code 的
-    // View 菜单同一组）。14 项（含 2 条分隔线）正好在上界（14）以内。
+    // View 菜单同一组）。F3 之后本菜单 15 项（含 3 条分隔线）。
     MenuEntry::Separator,
     MenuEntry::Command(Command::ZoomIn),
     MenuEntry::Command(Command::ZoomOut),
@@ -1084,6 +1090,41 @@ mod tests {
         }
     }
 
+    /// **切片 F3**：主题导入 / 导出在菜单与命令面板**同源**。
+    ///
+    /// 命令面板的行来自 `commands::table()`；菜单项来自静态 `FILE_ITEMS` /
+    /// `VIEW_ITEMS`。三者写同一个 `Command`，动作路径都是 `Command::ops()` ——
+    /// 这条测试防止「菜单里有、面板里没有」（或反过来）。
+    #[test]
+    fn theme_import_and_export_are_shared_by_the_menus_and_the_palette() {
+        assert!(
+            VIEW_ITEMS.iter().any(|entry| matches!(
+                entry,
+                MenuEntry::Command(Command::ImportTheme)
+            )),
+            "导入主题必须在查看菜单里"
+        );
+        assert!(
+            FILE_ITEMS.iter().any(|entry| matches!(
+                entry,
+                MenuEntry::Command(Command::ExportTheme)
+            )),
+            "导出主题必须在文件菜单里"
+        );
+        for command in [Command::ImportTheme, Command::ExportTheme] {
+            assert!(
+                commands::table().iter().any(|meta| meta.command == command),
+                "{command:?} 必须在命令面板的表里"
+            );
+        }
+        // 两条都弹系统对话框：不占键位。
+        for command in [Command::ImportTheme, Command::ExportTheme] {
+            let meta = commands::meta(command);
+            assert!(meta.key.is_none(), "{command:?} 不该有键位");
+            assert_eq!(meta.accel, "", "{command:?} 不该显示加速键");
+        }
+    }
+
     #[test]
     fn menu_items_only_name_commands_that_exist_in_the_table() {
         // 菜单里写一个 `Command` 变体但表里没有 → `commands::meta` panic；
@@ -1099,17 +1140,18 @@ mod tests {
 
     #[test]
     fn the_longest_menu_is_short_enough_to_fit_without_scrolling() {
-        // FR-8.4.8：最长一张 ≤ 14 项，理论上界远小于客户区高度。
+        // FR-8.4.8：最长一张 ≤ 15 项，理论上界远小于客户区高度。
         //
-        // 14 是切片 D2 之后的上界（编辑菜单加了三条行操作）。再加项之前先看这条：
-        // 弹出层没有滚动，高过客户区就只能靠 `popup_layout` 夹紧 —— 那会让最后
-        // 几行既点不到也看不见（就是「静默丢失」）。
+        // 14 是切片 D2 之后的上界（编辑菜单加了三条行操作）；切片 F3 给「查看」
+        // 加了「导入主题…」（15）。再加项之前先看这条：弹出层没有滚动，高过
+        // 客户区就只能靠 `popup_layout` 夹紧 —— 那会让最后几行既点不到也看不见
+        // （就是「静默丢失」）。
         let longest = MENUS
             .iter()
             .map(|m| m.items.len())
             .max()
             .unwrap_or(0);
-        assert!(longest <= 14, "最长菜单有 {longest} 行（要 ≤ 14）");
+        assert!(longest <= 15, "最长菜单有 {longest} 行（要 ≤ 15）");
         let height = longest as i32 * POPUP_ROW_H + 3 * POPUP_SEP_H;
         assert!(height < 400, "最长的弹出层估算 {height} px（要 < 400）");
     }

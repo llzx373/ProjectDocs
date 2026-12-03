@@ -302,9 +302,9 @@ D3 `Enter` 自动缩进（`autoindent.rs`）、D4 编码「转换为…/重新�
 
 ### 4.6 切片 F：产品化
 
-**状态**：⚙️ **F1、F2 已交付（2026-12-03）**，F3–F5 未开始。实现与边界见
-CHANGELOG「未发布」、README「标签管理 / 缩放 / 全屏 / 专注模式」两行与
-USER-MANUAL §3.1.1–3.1.4、§4.10。
+**状态**：⚙️ **F1、F2、F3 已交付（2026-12-03）**，F4–F5 未开始。实现与边界见
+CHANGELOG「未发布」、README「标签管理 / 缩放 / 全屏 / 专注模式 / 主题导入」三行与
+USER-MANUAL §3.1.1–3.1.4、§4.10、§8.1。
 
 **目标**：补齐长尾体验，让日常使用更顺手，但不引入插件/IDE 级复杂度。
 
@@ -344,8 +344,36 @@ USER-MANUAL §3.1.1–3.1.4、§4.10。
   - **边界**：档位固定 80%–200%；重启后视觉字号保持、百分比回 100%；专注藏起状态栏
     时看不到缩放提示；全屏 / 专注不进会话；预览字号不跟随缩放（跟随行距与面板几何）；
     `font.family` 仍需重启。
-- **F3 主题导入**：支持一种通用主题格式的常用子集，映射到现有样式槽；
+- **F3 主题导入**：✅ 支持一种通用主题格式的常用子集，映射到现有样式槽；
   不支持的颜色给出降级说明；提供「导出当前主题」。
+  - 格式：**VS Code `tokenColors` JSON/JSONC**（`name` + `colors` +
+    `tokenColors[].scope` / `settings.foreground` / `fontStyle`）。**`tmTheme`（plist）
+    明确不支持**，`NoTokenColors` 的消息里直说，README / USER-MANUAL 也写明边界。
+  - 纯逻辑在 `crates/shell/src/theme_import.rs`（零 Win32、自带极简 JSONC 解析器）：
+    `parse` / `load` / `export` / `write`、`style_for_scope`、`UiField`、`Report`。
+    常见 scope 映射到 13 个语义色：comment / keyword / string / number / function /
+    type / constant / variable / operator / punctuation / tag / attribute / heading /
+    link / emphasis；同色多条规则**后写覆盖先写**；不确定的 scope **计数 + 最多 8 个示例**。
+    界面色从 `editor.background` / `editor.foreground` / `tab.*` / `sideBar.*` /
+    `menu.*` 等 27 个键映射；`window_close_hover_bg` 固定 Windows 关闭红，不导入也不导出。
+  - 缺色回退：没写的界面色 / 语法色沿用当前主题；前景与背景三通道和差 < **200** 时
+    前景回退到当前主题的该色，仍不足则取黑/白；计数进 `repaired_colours`。
+    `tokenColors[].settings.background`（没有逐 token 底色）、普通 token 的粗/斜与
+    下划线/删除线（绘制层没有这些字形）只计数并报告。
+  - 上界：文件 **≤ 256 KiB**、`tokenColors` **≤ 2000 条**、单个 scope **≤ 200 字符**；
+    超限、非 JSON、没有 `tokenColors`、颜色非法、scope 全不认识都**拒绝整个文件**，
+    当前主题一个字段都不改，原因进状态栏。
+  - 导出：`export` / `write` 写 `name` / `colors` / `tokenColors` 的严格 JSON，
+    可再次导入（`export_round_trips_to_the_same_theme` 逐字段对拍）；系统「另存为」对话框
+    过滤器优先 `.json/.jsonc`，失败可见。
+  - 入口：**查看 > 导入主题…**、**文件 > 导出主题…** 与命令面板的「导入主题… /
+    导出当前主题…」同源（同一个 `Command`）；设置页 `theme` 行的说明里指向它们。
+  - **持久化二选一：导入即临时生效**。不写 `settings.txt` 的 `theme`，不写主题缓存；
+    状态栏档位前缀显示 `[导·…]`；重启 / `F6` 换内置主题后消失。要长期使用请导出保存，
+    每次启动后重新导入（或继续用 5 套内置主题）。
+  - 验收：纯逻辑 12 条、app 级 5 条（导入立即生效 + 忽略计数、失败不改、切换丢弃、
+    重启丢弃、导出再导入 + 写失败可见）、菜单 / 命令面板同源 1 条、内存 DIB 像素 1 条
+    （注释 / 关键字 / 字符串 / 正文色真的落像素）、conformance 1 条。
 - **F4 打印/PDF/文件摘要**：文件摘要优先；打印/PDF 用现有 GDI 绘制 + 分页，
   或调用系统打印对话框。
 - **F5 可选**：本地化、便携模式、自动更新、托盘；按发行需要决定。
@@ -618,7 +646,7 @@ D/E/F 涉及 UI/布局/保存，尽量串行，避免自绘 UI 的几何与焦�
 | minimap 读量 | 未实现（设置项标「未接线」） | 桶采样 + 密度层缓存在 1 GiB 上的首帧增量、帧耗时与重建次数上界 |
 | minimap 与折叠/软换行 | 未实现 | 桶映射按缓冲行、折叠区画一条带是否够用；视口框与 `top_line` 的口径 |
 | minimap 视觉密度 | 未实现 | 只画缩进/行宽是否够用；小文件上的噪声与阈值 |
-| 主题映射 | 5 套固定主题 | 通用主题格式的常用子集覆盖度；缺色降级策略 |
+| 主题映射 | **F3 已交付**：VS Code `tokenColors` JSON/JSONC 导入 + 导出 | 覆盖度按常用 scope 子集；`tmTheme`、alpha、token 背景色与普通 token 字形明确不做；导入临时生效 |
 | 打印分页 | 无打印 | GDI 分页/字体/行号/页眉页脚的边界 |
 | 无障碍 | 自绘 UI + WebView | 读屏软件对菜单/标签/正文/搜索/预览内容的实际兼容性 |
 | 多根会话 | 单根自动恢复 | 多根下会话格式、缺根/改名/删除的兼容 |

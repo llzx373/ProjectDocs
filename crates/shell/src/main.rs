@@ -255,6 +255,10 @@ mod traverse;
 // （本模块的 `UiColours`）。分层论证见该模块文档 —— 一句话：界面色描述的是
 // 编辑器 chrome（`FillRect` 的矩形），不是语法，所以它属于 shell。
 mod theme;
+// **ROADMAP 切片 F3（§4.6）**：VS Code `tokenColors` 主题导入 / 当前主题导出。
+// 零 Win32 的纯逻辑模块（自带极简 JSONC 解析器）；`app.rs` 只负责文件对话框、
+// 装进 `AppState` 与状态栏。
+mod theme_import;
 mod tsf;
 mod view;
 mod workspace;

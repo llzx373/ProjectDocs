@@ -1145,3 +1145,128 @@ fn zoom_fullscreen_and_focus_are_documented_with_geometry_and_persistence() {
         "CHANGELOG 必须记录 F2 缩放 / 全屏 / 专注模式"
     );
 }
+
+/// **ROADMAP 切片 F3（§4.6）**：VS Code `tokenColors` 主题导入 / 当前主题导出。
+///
+/// # 这条测试怎么红
+///
+/// 在 F3 之前运行时 `crates/shell/src/theme_import.rs` 不存在，`read()` 直接 fail
+/// —— 这是「主题导入还没实现」的可执行形式。实现之后它核对：
+///
+/// | 事实 | 代码 / 文档 |
+/// |---|---|
+/// | 格式是 VS Code `tokenColors`，`tmTheme` 明确不支持 | `theme_import.rs` 的模块文档 + `NoTokenColors` 消息 |
+/// | 三条硬上界 | `MAX_BYTES` / `MAX_TOKEN_COLORS` / `MAX_SCOPE_CHARS` |
+/// | 解析 / 映射 / 回退 / 导出是纯逻辑 | `parse` / `load` / `export` / `write` |
+/// | 忽略 scope 与对比度修复可报告 | `ignored_scopes` / `repaired_colours` |
+/// | 菜单与命令面板同源 | `Command::ImportTheme` / `Command::ExportTheme` |
+/// | 导入临时生效、失败不改、导出可再导入 | app 层五个测试 + 纯逻辑七个测试 |
+/// | 真像素 | `imported_theme_changes_comment_keyword_string_and_body_pixels` |
+/// | 四份文档 + SPEC | README / USER-MANUAL / ROADMAP / CHANGELOG / SPEC |
+#[test]
+fn theme_import_supports_vscode_token_colors_with_export_and_limits() {
+    let module = read("crates/shell/src/theme_import.rs");
+    for needle in [
+        "pub const MAX_BYTES: u64 = 256 * 1024",
+        "pub const MAX_TOKEN_COLORS: usize = 2000",
+        "pub const MAX_SCOPE_CHARS: usize = 200",
+        "pub fn parse",
+        "pub fn load",
+        "pub fn export",
+        "pub fn write",
+        "ignored_scopes",
+        "repaired_colours",
+        "tmTheme",
+    ] {
+        assert!(
+            module.contains(needle),
+            "theme_import.rs 缺少 `{needle}`"
+        );
+    }
+
+    let commands = read("crates/shell/src/commands.rs");
+    for needle in ["ImportTheme", "ExportTheme"] {
+        assert!(
+            commands.contains(needle),
+            "命令表缺少 `{needle}`（菜单 / 命令面板必须同源）"
+        );
+    }
+    let menu = read("crates/shell/src/menu.rs");
+    assert!(
+        menu.contains("Command::ImportTheme") && menu.contains("Command::ExportTheme"),
+        "菜单必须同时有导入 / 导出主题项"
+    );
+
+    let app = read("crates/shell/src/app.rs");
+    for needle in [
+        "fn import_theme_from",
+        "fn import_theme_dialog",
+        "fn export_theme_to",
+        "fn export_theme_dialog",
+        "custom_theme_name",
+        "a_restart_drops_the_imported_theme_because_it_is_not_persisted",
+    ] {
+        assert!(app.contains(needle), "app.rs 缺少 `{needle}`");
+    }
+    for test in [
+        "import_applies_immediately_and_reports_counts_in_the_status_bar",
+        "a_failed_import_keeps_the_current_theme_and_says_why",
+        "a_restart_drops_the_imported_theme_because_it_is_not_persisted",
+        "switching_theme_drops_the_imported_overlay",
+        "export_writes_a_reimportable_theme_and_reports_failures",
+    ] {
+        assert!(app.contains(test), "缺少主题导入 app 层测试：{test}");
+    }
+
+    let pure = read("crates/shell/src/theme_import/tests.rs");
+    for test in [
+        "importing_vscode_token_colors_maps_scopes_and_reports_ignored_ones",
+        "missing_colors_fall_back_to_the_current_theme",
+        "failed_imports_have_distinct_visible_reasons",
+        "the_three_limits_are_enforced_before_any_mapping",
+        "export_round_trips_to_the_same_theme",
+        "unsupported_token_backgrounds_and_font_styles_are_reported",
+        "unreadable_colors_are_repaired_to_the_current_theme",
+    ] {
+        assert!(pure.contains(test), "缺少主题导入纯逻辑测试：{test}");
+    }
+    let pixels = read("crates/shell/src/view/pixel_tests.rs");
+    assert!(
+        pixels.contains("imported_theme_changes_comment_keyword_string_and_body_pixels"),
+        "缺少导入主题的语义色像素断言"
+    );
+
+    let readme = read("README.md");
+    let row = readme
+        .lines()
+        .find(|line| line.starts_with('|') && line.contains("主题导入"))
+        .expect("README 能力表必须有一行主题导入（F3）");
+    for needle in ["已实现", "F3", "tokenColors", "导出", "256"] {
+        assert!(row.contains(needle), "README 主题导入行缺少 `{needle}`：{row}");
+    }
+    let manual = read("docs/USER-MANUAL.md");
+    for needle in [
+        "导入主题…",
+        "导出当前主题…",
+        "tmTheme",
+        "临时生效",
+        "256",
+    ] {
+        assert!(manual.contains(needle), "USER-MANUAL 缺少 `{needle}`");
+    }
+    let roadmap = read("ROADMAP.md");
+    assert!(
+        roadmap.contains("F3 主题导入**：✅"),
+        "ROADMAP §4.6 必须记录 F3 的已交付状态"
+    );
+    let changelog = read("CHANGELOG.md");
+    assert!(
+        changelog.contains("主题导入") && changelog.contains("切片 F3"),
+        "CHANGELOG 必须记录切片 F3 主题导入"
+    );
+    let spec = read("SPEC.md");
+    assert!(
+        spec.contains("tokenColors") && spec.contains("F3"),
+        "SPEC 的 FR-4.4 必须写明 F3 的 VS Code tokenColors 支持"
+    );
+}

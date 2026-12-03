@@ -111,10 +111,69 @@ pub fn pick_session(
     root: &std::path::Path,
 ) -> Option<PathBuf> {
     let initial = root.join("ProjectDocs 会话.txt");
-    match pick_with(owner, "导出会话 — ProjectDocs 会话文本", &initial) {
+    match pick_with(
+        owner,
+        "导出会话 — ProjectDocs 会话文本",
+        &initial,
+        &filter_spec(),
+    ) {
         Outcome::Picked(path) => Some(path),
         Outcome::Cancelled => None,
     }
+}
+
+/// **切片 F3**：「导出当前主题」用同一个系统对话框，过滤器优先 `.json/.jsonc`。
+///
+/// 文件名取导入时的 `name`（没有则是 `ProjectDocs <底稿主题>`），扩展名 `.json`；
+/// 用户仍可改成任何名字 —— 系统只会在**没有扩展名**时补 `.json`。
+#[cfg(windows)]
+pub fn pick_theme(
+    owner: windows::Win32::Foundation::HWND,
+    root: &std::path::Path,
+    name: &str,
+) -> Option<PathBuf> {
+    let initial = root.join(format!("{}.json", safe_file_name(name)));
+    match pick_with(
+        owner,
+        "导出当前主题 — VS Code tokenColors JSON",
+        &initial,
+        &filter_spec_theme(),
+    ) {
+        Outcome::Picked(path) => Some(path),
+        Outcome::Cancelled => None,
+    }
+}
+
+/// 把主题名变成可用的文件名：去掉 Windows 非法字符，空白折成 `-`。
+fn safe_file_name(name: &str) -> String {
+    let mut out = String::new();
+    for ch in name.chars() {
+        let ch = match ch {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '-',
+            ch if ch.is_control() => '-',
+            ch if ch.is_whitespace() => '-',
+            ch => ch,
+        };
+        out.push(ch);
+    }
+    let out = out.trim_matches('-').trim_matches('.');
+    if out.is_empty() {
+        "ProjectDocs-theme".to_string()
+    } else {
+        out.chars().take(80).collect()
+    }
+}
+
+/// **切片 F3**：主题导出的过滤器串（与 [`filter_spec`] 同一个双 NUL 格式）。
+#[cfg(windows)]
+pub fn filter_spec_theme() -> Vec<u16> {
+    let mut v: Vec<u16> = Vec::with_capacity(96);
+    for part in ["主题 JSON", "*.json;*.jsonc", "所有文件", "*.*"] {
+        v.extend(part.encode_utf16());
+        v.push(0);
+    }
+    v.push(0);
+    v
 }
 
 /// 打开系统「另存为」对话框，返回用户选的路径。
@@ -134,15 +193,17 @@ pub fn pick_session(
 /// 比让用户看到一个「保存失败」好。
 #[cfg(windows)]
 pub fn pick(owner: windows::Win32::Foundation::HWND, current: &std::path::Path) -> Outcome {
-    pick_with(owner, &title_for(current), current)
+    pick_with(owner, &title_for(current), current, &filter_spec())
 }
 
-/// **切片 E2**：把「标题」抽出来之后，[`pick`] 与 [`pick_session`] 共用的一段。
+/// **切片 E2 / F3**：把「标题」抽出来之后，[`pick`] / [`pick_session`] /
+/// [`pick_theme`] 共用的一段。`filter` 由调用方给（普通保存 / 会话 / 主题各一组）。
 #[cfg(windows)]
 fn pick_with(
     owner: windows::Win32::Foundation::HWND,
     title: &str,
     current: &std::path::Path,
+    filter_spec: &[u16],
 ) -> Outcome {
     use windows::core::{HSTRING, PCWSTR, PWSTR};
     use windows::Win32::UI::Controls::Dialogs::{
@@ -151,7 +212,7 @@ fn pick_with(
     };
 
     let title = HSTRING::from(title);
-    let filter = filter_spec();
+    let filter = filter_spec.to_vec();
     // **E06**：初始目录与默认扩展名（字符串必须在 OPENFILENAMEW 存活期间有效）。
     let dir_h = initial_dir(current).map(|p| HSTRING::from(p.to_string_lossy().as_ref()));
     let ext_h = default_ext(current).map(HSTRING::from);
@@ -216,6 +277,12 @@ pub fn pick_session(_owner: usize, _root: &std::path::Path) -> Option<PathBuf> {
     None
 }
 
+/// **切片 F3**：非 Windows 的主题导出同样没有系统对话框。
+#[cfg(not(windows))]
+pub fn pick_theme(_owner: usize, _root: &std::path::Path, _name: &str) -> Option<PathBuf> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -261,6 +328,23 @@ mod tests {
         let t = title_for(std::path::Path::new(r"F:\x\notes.md"));
         assert!(t.starts_with("另存为"), "{t}");
         assert!(t.contains("notes.md"), "标题里要有文件名：{t}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn theme_filter_and_file_name_are_safe() {
+        // **切片 F3**：主题导出复用同一个系统对话框，但过滤器与文件名不同。
+        let f = filter_spec_theme();
+        assert_eq!(&f[f.len() - 2..], &[0, 0], "必须以两个 NUL 结尾");
+        let parts: Vec<&[u16]> = f[..f.len() - 1].split(|c| *c == 0).collect();
+        assert_eq!(String::from_utf16(&parts[0]).unwrap(), "主题 JSON");
+        assert!(String::from_utf16(&parts[1])
+            .unwrap()
+            .contains("*.json"));
+        // 主题名里的 Windows 非法字符与空白都折成 `-`；空名字有兜底。
+        assert_eq!(safe_file_name("Pixel \"Test\"/A"), "Pixel--Test--A");
+        assert_eq!(safe_file_name("..."), "ProjectDocs-theme");
+        assert!(safe_file_name(&"x".repeat(200)).chars().count() <= 80);
     }
 
     #[test]

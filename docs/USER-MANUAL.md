@@ -63,11 +63,15 @@ ProjectDocs 是一个 Windows 原生文本编辑器，核心主张只有一句�
 | 大文件友好 | 四档降级（完整 / 视口 / 结构 / 纯文本），超长行自动回落纯文本 |
 | 多标签 | 每个文件一个标签，切换不丢光标 / 选区 / 滚动位置 |
 | 可编程 | `--diff`、行区间读写、选区管道、全量替换预览、`--json` |
-| 设置页 | `Ctrl+,`：9 个分类，可搜索、可改值、可恢复默认、即时写盘；主题/换行/缩进会跨重启读回 |
+| 设置页 | `Ctrl+,`：9 个分类，可搜索、可改值、可恢复默认、即时写盘；主题/换行/缩进会跨重启读回；主题也可从命令面板 / 菜单导入 VS Code `tokenColors` |
 
 ### 1.2 现在不能做什么（如实列出）
 
-- 主题**导入**标准格式（`.json` / `.tmTheme`）尚未实现；只有 5 套内置主题。
+- **主题导入只支持 VS Code `tokenColors` JSON/JSONC**（`.json` / `.jsonc`）；
+  **不解析 `.tmTheme`（plist）**。不支持 `#RRGGBBAA` alpha、逐 token 背景色、普通 token
+  的粗/斜/下划线/删除线字形（这些会计数并在状态栏说明）。导入**只临时生效**，不写
+  `settings.txt`，重启 / `F6` 换内置主题后回到设置里的主题；上限 256 KiB / 2000 条 /
+  单个 scope 200 字符。
 - HTML / XML 的**标签名**不着色（属性字符串与注释会着色）。
 - 正则只支持 RE2 的一个子集：**不支持**反向引用、环视、Unicode 属性类、可匹配空串的模式。
 - 预览与正文只有**单向**同步（正文滚动带动预览），反向映射尚未实现。
@@ -296,11 +300,11 @@ editor.exe --wait F:\work\myapp\README.md
 
 | 菜单 | 条目 |
 |---|---|
-| **文件(F)** | 新建 `Ctrl+N`、打开… `Ctrl+O`、保存 `Ctrl+S`、另存为… `Ctrl+Shift+S`、重新载入 `Ctrl+R`、关闭标签 `Ctrl+W`、退出 `Alt+F4` |
+| **文件(F)** | 新建 `Ctrl+N`、打开… `Ctrl+O`、保存 `Ctrl+S`、另存为… `Ctrl+Shift+S`、重新载入 `Ctrl+R`、保存 / 打开命名会话…、**导出主题…**（F3）、关闭标签 `Ctrl+W`、退出 `Alt+F4` |
 | **编辑(E)** | 撤销 `Ctrl+Z`、重做 `Ctrl+Y`、剪切 `Ctrl+X`、复制 `Ctrl+C`、粘贴 `Ctrl+V`、全选 `Ctrl+A`、查找 `Ctrl+F`、替换 `Ctrl+H` |
 | **选择(S)** | 加下一处匹配 `Ctrl+D`、跳过一处 `Ctrl+Shift+D`、选中所有出现 `Ctrl+Shift+L`、向上加光标 `Ctrl+Alt+↑`、向下加光标 `Ctrl+Alt+↓`、收起额外光标 `Esc` |
 | **搜索(N)** | 查找、替换、下一处 `F3`、上一处 `Shift+F3`、**仅在选区搜索** `Alt+R`、**正则表达式** `Alt+E`、**区分大小写** `Alt+C`、**全词匹配** `Alt+W`、在项目中搜索 `Ctrl+Shift+F` |
-| **查看(V)** | **文件树** `Ctrl+B`、**大纲** `Ctrl+Shift+O`、**预览** `Ctrl+Shift+V`、**minimap** `Ctrl+Alt+M`、**自动换行** `Alt+Z`、循环主题 `F6`（无阅读面板时） |
+| **查看(V)** | **文件树** `Ctrl+B`、**大纲** `Ctrl+Shift+O`、**预览** `Ctrl+Shift+V`、**minimap** `Ctrl+Alt+M`、**自动换行** `Alt+Z`、循环主题 `F6`（无阅读面板时）、**导入主题…**（F3）、放大 / 缩小 / 重置 / 全屏 / 专注 |
 | **转到(G)** | 转到行… `Ctrl+G`、快速打开… `Ctrl+P`、下一个标签 `Ctrl+Tab`、上一个标签 `Ctrl+Shift+Tab`、**重新打开关闭的标签** `Ctrl+Shift+T`、**置顶标签**（勾选态）、文档开头 `Ctrl+Home`、文档末尾 `Ctrl+End` |
 
 带 `✓` 的项是开关（文件树、大纲、预览、自动换行、搜索的四个选项），勾选态与工具栏、状态栏同源。
@@ -1095,6 +1099,26 @@ Markdown 文件按语法着色：标题、列表符号、引用、行内代码�
 - 启动主题按 `PDC_THEME` > `settings.txt` 的 `theme` > `dark` 解析；环境变量未知值会警告并落到下一来源。
 - 设置页改 `theme` 会立即生效并原子写进 `settings.txt`，重启后继续生效。
 
+**导入 / 导出主题（ROADMAP 切片 F3）**
+
+- **导入**：命令面板（`Ctrl+Shift+P`）搜「导入主题…」，或菜单 **查看(V) > 导入主题…**，
+  选一个 VS Code 的 `tokenColors` JSON/JSONC 文件。支持 `colors` 与
+  `tokenColors[].scope` / `settings.foreground` / `fontStyle`；常见 scope（注释、关键字、
+  字符串、数字、函数、类型、常量、变量、运算符、标点、标签、属性、标题、链接、强调）
+  会映射到内置语义色；不确定的 scope **计数并报告**（状态栏「忽略了 N 个 scope」）。
+- **导入成功后立即生效**：状态栏档位前缀变成 `[导·…]`，并在提示里给出映射 / 忽略 /
+  回退 / 修复的数量。缺色沿用当前主题；前景与背景对比度不足时回退，不会出现白字白底。
+- **导入是临时的**：它**不写** `settings.txt` 的 `theme`，也不写主题缓存。重启、或按 `F6`
+  换回内置主题后，导入的主题消失。要长期使用，请**导出**保存文件，下次启动后再导入一次。
+- **导出**：命令面板「导出当前主题…」或菜单 **文件(F) > 导出主题…**，选路径后写出一份
+  可再次导入的严格 JSON（`name` / `colors` / `tokenColors`）。写盘失败会在状态栏说明。
+- **失败不改主题**：超过 256 KiB、`tokenColors` 超过 2000 条、单个 scope 超过 200 字符、
+  不是 JSON、没有 `tokenColors`、颜色非法、scope 全不认识 —— 全部拒绝整个文件，当前主题
+  一个字段都不改，原因进状态栏。
+- **不支持**：`tmTheme`（plist）、`#RRGGBBAA` 的 alpha、逐 token 背景色、普通 token 的
+  粗/斜/下划线/删除线字形（这些只计数并报告）；窗口关闭按钮的 hover 红固定为
+  `#C42B1C`，不随导入/导出改变。
+
 ### 8.2 设置页（`Ctrl+,`）
 
 ![设置页](images/fig-21-settings.png)
@@ -1156,7 +1180,7 @@ Markdown 文件按语法着色：标题、列表符号、引用、行内代码�
 
 | 键 | 类型 / 范围 | 默认 | 生效 | 可改 | 说明 |
 |---|---|---|---|---|---|
-| `theme` | 枚举：`dark` `light` `solarized-dark` `high-contrast` `monokai` | `dark` | 立即 | ✅ | 主题；无阅读面板时 `F6` 循环切换但不写盘 |
+| `theme` | 枚举：`dark` `light` `solarized-dark` `high-contrast` `monokai` | `dark` | 立即 | ✅ | 启动 / 底稿主题；无阅读面板时 `F6` 循环切换但不写盘。导入主题是**临时覆盖层**（不写这一项），见 8.1 |
 | `font.family` | 枚举：`consolas` `cascadia` `courier` | `consolas` | 需重启 | ✅ | 正文字体族（等宽白名单） |
 | `font.size` | 整数 8–32 | `15` | 立即 | ✅ | 正文字号（随 DPI 缩放；`Ctrl+滚轮` 也改它） |
 | `font.line_height` | 整数 12–48 | `20` | 立即 | ✅ | 正文行高；小于字号时按字号算 |
@@ -1766,7 +1790,12 @@ keymap.custom=ctrl+shift+p=quick_open;alt+s=save
    开机就要主题 / 换行请用 `PDC_THEME` / `--wrap`。
 3. **没有标签 tooltip**：文件名过长时靠标题栏与工具栏右侧的完整路径判断。
 4. **HTML / XML 标签名不着色**：`<div>` 的 `div` 是默认色，只着色属性字符串与注释。
-5. **主题导入未实现**：不能导入 `.json` tokenColors / `.tmTheme`；只有 5 套内置主题。
+5. **主题导入的边界（切片 F3）**：只支持 VS Code `tokenColors` JSON/JSONC，**不解析
+   `.tmTheme`（plist）**；不支持 `#RRGGBBAA` alpha、逐 token 背景色、普通 token 的
+   粗/斜/下划线/删除线字形（这些会计数并在状态栏说明）。文件 ≤ 256 KiB、
+   `tokenColors` ≤ 2000 条、单个 scope ≤ 200 字符；超限 / 非 JSON / 没有 `tokenColors` /
+   颜色非法 / scope 全不认识都拒绝整个文件。导入**只临时生效**（不写 `settings.txt`），
+   重启 / `F6` 后回到设置里的主题；要长期使用请导出保存、下次启动再导入。
 6. **预览 ↔ 正文只有单向同步**：正文滚动带动预览；预览滚动不影响正文（反向映射要读全文）。
 7. **两个语言变体回落纯文本**：Assembly（助记符不是关键字）与 PlainText。
 8. **正则的边界**：不支持反向引用、环视、Unicode 属性类、非 ASCII 字符类，以及可匹配空串的模式；

@@ -3164,6 +3164,39 @@ fn count_colour(canvas: &Canvas, rect: (i32, i32, i32, i32), colour: u32) -> usi
     n
 }
 
+/// 一块矩形里「每个通道都离目标不超过 `tolerance`」的像素数。
+///
+/// 字形走 ClearType 亚像素渲染，纯红 / 品红这类颜色可能没有恰好等于目标值的
+/// 核心像素（红字的绿/蓝通道会被亚像素过滤混入几个单位）。语义色断言要的是
+/// 「这一行确实用这个色画了」，不是「GDI 某条流水线恰好输出 0xFF0000」，所以
+/// 对字形用容差；底色与 UI 矩形仍用 [`count_colour`] 的精确断言。
+fn count_near_colour(
+    canvas: &Canvas,
+    rect: (i32, i32, i32, i32),
+    colour: u32,
+    tolerance: u32,
+) -> usize {
+    let target = rgb(colour);
+    let (tr, tg, tb) = ((target >> 16) & 0xFF, (target >> 8) & 0xFF, target & 0xFF);
+    let (left, top, right, bottom) = rect;
+    let mut n = 0;
+    for y in top..bottom {
+        for x in left..right {
+            let pixel = canvas.at(x, y);
+            let r = (pixel >> 16) & 0xFF;
+            let g = (pixel >> 8) & 0xFF;
+            let b = pixel & 0xFF;
+            if r.abs_diff(tr) <= tolerance
+                && g.abs_diff(tg) <= tolerance
+                && b.abs_diff(tb) <= tolerance
+            {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
 #[test]
 fn findall_group_header_gets_a_background_band_and_hit_rows_do_not() {
     let theme = Theme::ALL[0];
@@ -3318,5 +3351,99 @@ fn history_dropdown_title_starts_below_the_search_prompt() {
             rgb(theme.ui.tab_active_bg)
         ) > 0,
         "条目仍在搜索条下方正常绘制"
+    );
+}
+
+// ── 切片 F3：导入主题的语义色真的落到了像素上 ──────────────────────────
+
+/// **切片 F3 验收**：导入一套 VS Code `tokenColors` 之后，注入的
+/// comment / keyword / string / 正文色必须出现在内存 DIB 里，而旧主题的
+/// 同位置像素必须消失。
+///
+/// 这里刻意不直接读 `Theme` 字段（那是纯逻辑测试的事），而是把导入结果交给
+/// **生产绘制路径** `draw_frame`，再数 BGRA 里等于目标颜色的像素 —— 绘制层
+/// 若还从别处取色（例如硬编码的 `FG`），这条会红。
+#[test]
+fn imported_theme_changes_comment_keyword_string_and_body_pixels() {
+    use projectdocs_highlight::{Run, Spans, Style};
+
+    let base = Theme::ALL[0];
+    let text = r##"{
+      "colors": {
+        "editor.background": "#101010",
+        "editor.foreground": "#FFFFFF"
+      },
+      "tokenColors": [
+        { "scope": "comment", "settings": { "foreground": "#FF0000" } },
+        { "scope": "keyword", "settings": { "foreground": "#00FF00" } },
+        { "scope": "string", "settings": { "foreground": "#0000FF" } }
+      ]
+    }"##;
+    let imported = crate::theme_import::parse(text, &base)
+        .expect("测试主题必须能导入")
+        .theme;
+    let rows = vec![
+        row("WWWWWWWW"),
+        row("MMMMMMMM"),
+        row("IIIIIIII"),
+        row("HHHHHHHH"),
+    ];
+    let mut spans = vec![Spans::new(); rows.len()];
+    for (index, style) in [Style::Comment, Style::Keyword, Style::String]
+        .into_iter()
+        .enumerate()
+    {
+        let units = rows[index].line.units.len() as u16;
+        spans[index].push(Run {
+            start: 0,
+            end: units,
+            style,
+        });
+    }
+    let status = to_wide("ok");
+
+    // 关掉光标与当前行带：这条断言要的是语义色本身，不是当前行带的混合结果
+    // （当前行带另有像素断言）；`caret_row = 4` 让第 0 行也回到正文底色上。
+    let mut old_frame = blank(&base, &status, &rows);
+    old_frame.show_line_numbers = false;
+    old_frame.show_status_bar = false;
+    old_frame.caret_on = false;
+    old_frame.caret_row = 4;
+    old_frame.colours = &spans;
+    let (old_canvas, _) = render(&old_frame, 400, 120);
+
+    let mut new_frame = blank(&imported, &status, &rows);
+    new_frame.show_line_numbers = false;
+    new_frame.show_status_bar = false;
+    new_frame.caret_on = false;
+    new_frame.caret_row = 4;
+    new_frame.colours = &spans;
+    let (new_canvas, _) = render(&new_frame, 400, 120);
+
+    let area = (0, 0, 400, 120);
+    for (what, colour) in [
+        ("注释", imported.syntax.get(Style::Comment)),
+        ("关键字", imported.syntax.get(Style::Keyword)),
+        ("字符串", imported.syntax.get(Style::String)),
+        ("正文", imported.ui.fg),
+    ] {
+        assert!(
+            count_near_colour(&new_canvas, area, colour, 16) > 0,
+            "导入主题后{what}色 {colour:#010x} 必须出现在像素里"
+        );
+        assert_eq!(
+            count_near_colour(&old_canvas, area, colour, 16),
+            0,
+            "旧主题不该画出导入主题的{what}色"
+        );
+    }
+    assert!(
+        count_colour(&new_canvas, area, rgb(imported.ui.bg)) > 0,
+        "导入的正文底色必须真的铺出来"
+    );
+    assert_eq!(
+        count_colour(&new_canvas, area, rgb(base.ui.bg)),
+        0,
+        "旧正文底色必须完全消失"
     );
 }

@@ -412,7 +412,7 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
         live.theme.ascii(),
         theme_source,
         "dark",
-        "启动主题：PDC_THEME > settings.txt；无侧栏时 F6 循环，也可在这里写回",
+        "启动主题：PDC_THEME > settings.txt；无侧栏时 F6 循环，也可在这里写回；导入主题走命令面板 / 查看菜单（临时生效）",
         true,
     );
     b.add_raw(
