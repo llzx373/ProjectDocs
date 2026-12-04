@@ -5,6 +5,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 # 后台并行建行索引（R4，SPEC §7.3）。**只有本 crate 用**：`text` 依赖 core，

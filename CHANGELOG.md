@@ -4,7 +4,15 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
-## [未发布]
+## [0.1.0] - 2026-12-04
+
+### 文档与发布
+
+- 首个 GitHub 公开版本；提供 Windows x64 便携版与当前用户安装版 ZIP、SHA-256 校验、版本发布说明及 Windows CI/Release 工作流。
+- GitHub 首页改为下载、真实截图和快速上手优先；用户手册补齐两种发行包、文件关联/UserChoice、WebView2 预览、工具菜单、设置页和命令面板说明。
+- 更新主窗口、文件菜单、工具菜单、设置与命令面板等真实截图，新增可重复执行的 `docs/capture-screenshots.ps1`。
+- 修正手册中「没有 WebView」、菜单/工具按钮数量、设置项计数、预览设置乱码、标签 tooltip 和侧栏键盘导航等过期描述。
+- 补齐 MIT OR Apache-2.0 双许可证、贡献指南、安全说明与发布指南；明确正式包暂无 Authenticode 签名。
 
 ### 修复：七条界面细节（用户报告的 2026-12-04 清单）
 

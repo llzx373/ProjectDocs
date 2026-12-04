@@ -1,0 +1,50 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  windows-release:
+    runs-on: windows-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Test workspace
+        run: cargo test --workspace --locked
+
+      - name: Build release packages
+        shell: pwsh
+        run: pwsh -NoProfile -File installer/build-installer.ps1
+
+      - name: Verify installer in sandbox
+        shell: pwsh
+        run: pwsh -NoProfile -File installer/test-install.ps1
+
+      - name: Select release notes
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME.TrimStart('v')
+          $notes = "docs/RELEASE-NOTES-v$version.md"
+          if (-not (Test-Path $notes)) { throw "缺少发布说明 $notes" }
+          "RELEASE_NOTES=$notes" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Create GitHub Release
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME.TrimStart('v')
+          gh release create $env:GITHUB_REF_NAME `
+            "dist/ProjectDocs-$version-win64.zip" `
+            "dist/ProjectDocs-$version-win64-Setup.zip" `
+            dist/SHA256SUMS.txt `
+            --title "ProjectDocs $env:GITHUB_REF_NAME" `
+            --notes-file $env:RELEASE_NOTES `
+            --verify-tag

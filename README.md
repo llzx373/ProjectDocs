@@ -1,6 +1,72 @@
 # ProjectDocs
 
-一个启动极快、**打开时间与文件大小无关**的 AI 工作区文本阅读器。面向"AI 生成代码与文档、人来阅读"的工作流；已有编辑能力保留并通过显式入口使用。
+面向 Windows 的原生大文件阅读器与文本编辑器。适合阅读 AI 生成的代码、Markdown 文档和日志；打开文件时只建立结构并按需读取，不把整份文件先装进内存。
+
+[![CI](https://github.com/llzx373/ProjectDocs/actions/workflows/ci.yml/badge.svg)](https://github.com/llzx373/ProjectDocs/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/llzx373/ProjectDocs?display_name=tag)](https://github.com/llzx373/ProjectDocs/releases/latest)
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D4)](docs/USER-MANUAL.md#21-系统要求)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-green)](#许可)
+
+**[下载最新版](https://github.com/llzx373/ProjectDocs/releases/latest) · [用户手册](docs/USER-MANUAL.md) · [功能与限制](#现在能干什么) · [从源码构建](#构建与运行)**
+
+![ProjectDocs：工作区文件树与 Markdown 预览](docs/images/fig-25-workspace-preview.png)
+
+## 下载与安装
+
+需要 **Windows 10 1809+ 或 Windows 11（x64）**。主程序是单个 `editor.exe`，不需要安装 .NET 或 VC++ 运行库；WebView2 仅用于 Markdown/HTML 预览，缺失时会回退到自绘预览。
+
+| 发行包 | 适合场景 | 使用方法 |
+|---|---|---|
+| `ProjectDocs-0.1.0-win64-Setup.zip` | 日常使用、文件关联、右键菜单、快捷方式 | 解压后运行 `install.cmd`；无需管理员权限 |
+| `ProjectDocs-0.1.0-win64.zip` | 便携使用、不写注册表 | 解压后运行 `editor.exe` |
+| `SHA256SUMS.txt` | 校验下载是否完整 | 在 PowerShell 中运行 `Get-FileHash .\<文件名> -Algorithm SHA256` |
+
+安装版固定安装到 `%LOCALAPPDATA%\Programs\ProjectDocs`，并提供：
+
+- 桌面与开始菜单快捷方式；
+- 当前用户 `PATH`，新终端可执行 `editor .`；
+- 文件夹和目录背景的「使用 ProjectDocs 查看」；
+- 常见文本与代码扩展名的打开方式及默认关联；
+- Windows「已安装的应用」中的卸载入口。
+
+> Windows 可能保留旧的 `UserChoice` 默认应用记录。如果双击仍由旧程序打开，请右键文件，选择 **打开方式 → 选择其他应用 → ProjectDocs → 始终**。安装器不会破坏系统保护的用户选择。
+
+发行包目前**没有 Authenticode 签名**。首次运行网上下载的程序时，Windows 可能显示「未知发布者」或 SmartScreen 提示；请只从本仓库 Releases 下载并核对 SHA-256。
+
+## 三分钟上手
+
+```powershell
+# 打开当前目录：欢迎页 + 文件树
+editor .
+
+# 打开文件，或一次打开多个标签
+editor README.md
+editor README.md Cargo.toml crates\shell\src\main.rs
+
+# 打开并定位到第 42 行、第 3 个显示列
+editor crates\shell\src\main.rs:42:3
+
+# 工作区默认只读；确需修改时显式解锁
+editor --edit README.md
+```
+
+也可以在程序里使用「文件 → 打开工作区…」，或把文件/目录拖进窗口。常用操作：
+
+| 操作 | 快捷键 |
+|---|---|
+| 快速打开文件 | `Ctrl+P` |
+| 命令面板 | `Ctrl+Shift+P` |
+| 文件树 / 项目搜索 | `Ctrl+B` / `Ctrl+Shift+F` |
+| 查找 / 替换 | `Ctrl+F` / `Ctrl+H` |
+| Markdown 大纲 / 预览 | `Ctrl+Shift+O` / `Ctrl+Shift+V` |
+| 全窗纯预览 | `Ctrl+Shift+Alt+V`，`Esc` 返回 |
+| 设置 | `Ctrl+,` 或「工具 → 设置…」 |
+| 允许编辑 | 「文件 → 允许编辑」或启动时加 `--edit` |
+| 保存 / 另存为 | `Ctrl+S` / `Ctrl+Shift+S` |
+| 放大、缩小、重置 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` |
+| 全屏 / 专注模式 | `F11` / `Ctrl+Shift+F11` |
+
+完整的鼠标操作、菜单、快捷键、编码、会话、打印和命令行说明见 **[《ProjectDocs 用户手册》](docs/USER-MANUAL.md)**。
 
 ## 核心主张
 
@@ -8,9 +74,11 @@
 
 这条约束推导出整个架构：
 
-- 打开只建**结构**，不读内容
-- 索引在**后台**建，可随时打断
-- 任何需要读完整文件的操作都**可取消、有进度**
+- 打开只建**结构**，不读内容；
+- 索引在**后台**建，可随时打断；
+- 任何需要读完整文件的操作都**可取消、有进度**。
+
+主要能力包括大文件有界读取、工作区与多标签、项目搜索、正则与多光标、Markdown/HTML 预览、语法高亮、五套主题、分屏、minimap、会话恢复、打印/PDF，以及供脚本和 AI 调用的命令行接口。下文保留完整功能清单、已知边界、实测与技术设计。
 
 ## 当前状态
 
@@ -111,7 +179,7 @@
 - **多文档 + 标签栏**：`editor a.txt b.txt` 各占一个标签，`Ctrl+Tab` 切换、`Ctrl+W` 关闭，
   切标签不丢光标 / 选区 / 滚动位置；
 - **自绘窗口 chrome**（**缺省**）：无系统标题栏 —— 标题行里放标签，下面是六项
-  菜单栏和八按钮工具栏；窗口控件 / 拖动 / 双击最大化 / 四边缩放都由自绘
+  菜单栏和九按钮工具栏；窗口控件 / 拖动 / 双击最大化 / 四边缩放都由自绘
   `WM_NCHITTEST` + `WM_NCCALCSIZE` 提供。`--chrome=classic` 回到系统标题栏 +
   正文区顶部标签栏的旧外观（逐字节保留）；`PDC_CHROME` 可代替命令行开关；
 - **默认安全阅读（C16 / RD-09）**：工作区默认只读，正文、IME、粘贴和替换均不能改文档；`--edit` 或「文件 > 允许编辑」显式解锁，`--readonly` 始终优先。`reader.default_read_only` 可保存默认偏好；主题、换行和缩进设置会跨重启读回；
@@ -776,7 +844,7 @@ R3 的实测（保留作对照）：8 MiB 首屏布局 128 µs、1 GiB 150 µs �
 | **`Ctrl+W`** | **关闭当前标签** | 有未保存改动时先问；最后一个标签关不掉 |
 | **`Ctrl+Shift+T`** | **重新打开关闭的标签**（ROADMAP 切片 F1） | 按栈恢复最近关闭的一个（路径 + 光标 + 滚动），恢复为未置顶；栈上界 20 条、不跨会话 |
 | **`F10` / 单独按 `Alt`** | **菜单栏获得焦点** | 缺省 modern 下即可用；再按一次收起（3） |
-| **`Alt+F` / `Alt+E` / `Alt+S` / `Alt+N` / `Alt+V` / `Alt+G`** | **直接展开对应菜单** | 文件 / 编辑 / 选择 / 搜索 / 查看 / 转到（3） |
+| **`Alt+F` / `Alt+E` / `Alt+S` / `Alt+N` / `Alt+V` / `Alt+G` / `Alt+T`** | **直接展开对应菜单** | 文件 / 编辑 / 选择 / 搜索 / 查看 / 转到 / 工具 |
 | 菜单里 `←/→`、`↑/↓`、`Enter`、`Esc` | 切菜单 / 移高亮 / 执行 / 退一级 | 跳过分隔线与禁用项；`Esc` 两级退出（3） |
 
 **鼠标**：单击定位光标、双击选词、三击选行、按住拖动扩选、滚轮滚动。**文件树**：
@@ -817,14 +885,17 @@ R3 的实测（保留作对照）：8 MiB 首屏布局 128 µs、1 GiB 150 µs �
 | `Enter` / 单击 | 打开选中的那一个（`文件:行` 会跳到那一行） |
 | `Esc` | 关闭浮层 |
 
-**文件树 / 大纲侧栏里**：单击行选中、单击箭头或双用途行展开/收起、滚轮滚动；
+**文件树 / 大纲侧栏里**：单击行选中、单击箭头或双用途行展开/收起、滚轮滚动；打开侧栏后可用 `↑↓` 选择、`←→` 收起/展开、`Enter` 打开或跳转，`F6` 在正文、侧栏与预览之间切换焦点。
 `Ctrl+B` / `Ctrl+Shift+O` 再按一次收起（与项目搜索结果、Find All 结果四选一，同一条垂直通道）。
-**键盘导航（方向键在树里上下走）未做** —— 记在阶段三 L21。
 
 ## 文档
 
 | 文档 | 内容 |
 |---|---|
+| [docs/USER-MANUAL.md](docs/USER-MANUAL.md) | **用户手册** — 安装、真实界面截图、完整功能与鼠标/键盘操作、设置、命令行、会话、故障排查 |
+| [docs/RELEASE.md](docs/RELEASE.md) | **发布指南** — 本地验收、版本标签、ZIP/SHA-256 产物与 GitHub Release 流程 |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | **贡献指南** — 构建、测试、文档一致性与提交要求 |
+| [SECURITY.md](SECURITY.md) | **安全说明** — 预览安全边界、发行包签名现状与漏洞报告方式 |
 | [research/phase-1/RESULTS.md](research/phase-1/RESULTS.md) | **阶段一成果汇编** — R1–R8 实测表、与 SPEC 的偏差归因、可复跑说明 |
 | [research/phase-2/RESULTS.md](research/phase-2/RESULTS.md) | **阶段二成果汇编** — P0–P9 实测表（验收总表 / 未实现清单 / 12 条定量断言的诚实性抽查 / 阶段二 bug 总表 / 可复跑命令）。**阶段二的数字以它为准** |
 | [research/phase-3/PLAN.md](research/phase-3/PLAN.md) | **阶段三（上）计划** — 已拍板决策、批次分解（开工包 / 多文档 / 文件树 / 项目搜索 / Markdown 自绘预览）、待定项与「明确不做」清单。**这是计划，不是成果** |
@@ -1152,16 +1223,16 @@ $p.CloseMainWindow(); $p.WaitForExit(); $p.HasExited   # → True
 > 是不让系统去建它 —— 代价是标准流没了，由 `AttachConsole` 补回来。
 > 四种启动方式的实测表与取舍见 [research/phase-6/RESULTS-batch-1c.md](research/phase-6/RESULTS-batch-1c.md)。
 
-### 「打开文件 - 安全警告 / 发布者：未知发布者」
+### 发行包的「未知发布者」提示
 
-那不是本程序的 UI，也不是 UAC，而是 Windows **附件管理器**对带 `Zone.Identifier`
-数据流（「来自 Internet」标记）的 exe 的提示 —— 它发生在进程被创建**之前**。
-「发布者」那一行取自 exe 的 **Authenticode 签名**：没签名就写「未知发布者」。
+正式 GitHub 发行包目前**没有 Authenticode 签名**。Windows 附件管理器会对带 `Zone.Identifier`
+数据流（「来自 Internet」标记）的 exe 显示安全提示，SmartScreen 也可能要求额外确认；这些对话框发生在
+进程被创建**之前**，不是 ProjectDocs 的 UI，也不是 UAC。请只从本仓库 Releases 下载，并用随附的
+`SHA256SUMS.txt` 校验文件。
 
-**已解决（阶段六批次 7）**：`sign.ps1` 生成一张**自签名代码签名证书**（EKU =
-Code Signing），装进 `CurrentUser` 的 `My` / `TrustedPublisher` / `Root` 三个存储，
-再给 exe 签名。于是**本机**的发布者显示为 `ProjectDocs Editor (self-signed)`，
-「未知发布者」不再出现。
+开发者本机可以选择运行 `sign.ps1` 生成并安装**自签名**代码签名证书，再给自己的构建签名。它只能让
+信任该证书的那台机器显示 `ProjectDocs Editor (self-signed)`，**不能让其他电脑默认信任正式发行包**；
+要消除所有用户机器上的「未知发布者」，需要由受信任 CA 签发 OV/EV 证书。
 
 | 手段 | 管什么 | 落点 |
 |---|---|---|
@@ -1295,4 +1366,7 @@ ProjectDocs/
 
 ## 许可
 
-待定。
+ProjectDocs 采用 **MIT OR Apache-2.0** 双许可证，与 `Cargo.toml` 中的声明一致。你可以按其中任意一种许可证使用本项目：
+
+- [MIT License](LICENSE-MIT)
+- [Apache License 2.0](LICENSE-APACHE)

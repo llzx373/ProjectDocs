@@ -1,9 +1,12 @@
 # ProjectDocs 用户手册
 
 **适用版本**：0.1.0（`editor.exe`，Windows x64）
-**手册依据**：仓库当前代码与该版本的可执行文件；文中每一张截图都由该版本真实运行后截取
-（1600×1000，Windows 11；除主题两图外均为深色主题、200% 缩放）。
-**手册日期**：2026-12-02
+
+**手册依据**：仓库当前代码与该版本的可执行文件；截图均来自真实运行窗口，不使用合成界面或概念图。
+
+**手册日期**：2026-12-04
+
+**在线发行**：[GitHub Releases](https://github.com/llzx373/ProjectDocs/releases/latest)
 
 > 这本手册只讲**怎么用**。想了解架构、性能实测与设计取舍，请看仓库根目录的
 > [README](../README.md)、[SPEC](../SPEC.md) 与 `research/` 下的阶段成果。
@@ -42,7 +45,7 @@ ProjectDocs 是一个 Windows 原生文本编辑器，核心主张只有一句�
 
 它不是「又一个 VS Code」：
 
-- **原生 Win32 + GDI 自绘**，没有 Electron、没有 WebView；T1/T2/T3 已由 C21/C22 修复并做真实新进程验收；1 GiB 冷索引已由 C23 实测至 400 ms 内；
+- **原生 Win32 + GDI 自绘编辑器**，没有 Electron；仅在首次打开 Markdown/HTML 预览时按需创建系统 WebView2，缺失时回退自绘预览。T1/T2/T3 已由 C21/C22 修复并做真实新进程验收；1 GiB 冷索引已由 C23 实测至 400 ms 内；
 - 打开 1 GiB 文件与打开 8 MiB 文件的首屏时间在同一个量级（微秒级）；
 - 保存、搜索、高亮、滚动都可以**随时取消**，并且有进度；
 - 面向「AI 生成代码与文档、人来阅读」的工作流：**只读浏览、快速跳转、精确查找**是一等公民；
@@ -111,29 +114,54 @@ ProjectDocs 是一个 Windows 原生文本编辑器，核心主张只有一句�
 
 ### 2.2 发行包
 
-发行包是一个 zip，解压即用（绿色版，不需要安装）：
+从 **[GitHub Releases](https://github.com/llzx373/ProjectDocs/releases/latest)** 下载。每个版本提供两种 Windows x64 ZIP 和 `SHA256SUMS.txt`：
 
-```
-ProjectDocs-0.1.0-win64-<commit>\
-├─ editor.exe          ← 主程序
-├─ README.md           ← 开发者向说明
+| 文件 | 是否写系统配置 | 适用场景 |
+|---|---|---|
+| `ProjectDocs-0.1.0-win64.zip` | 否 | 便携使用；解压后运行 `editor.exe` |
+| `ProjectDocs-0.1.0-win64-Setup.zip` | 是，仅当前用户 | 日常使用；解压后运行 `install.cmd` |
+| `SHA256SUMS.txt` | — | 核对两个 ZIP 的 SHA-256 |
+
+便携版目录包含：
+
+```text
+ProjectDocs-0.1.0-win64\
+├─ editor.exe                 ← 主程序
+├─ README.md                  ← 项目与快速上手说明
 ├─ CHANGELOG.md
-├─ RELEASE.txt         ← 打包与校验信息
-└─ assets\icons\app.ico
+├─ RELEASE-NOTES.md           ← 本版发布说明
+├─ RELEASE.txt                ← 版本、源码提交与校验说明
+├─ LICENSE-MIT / LICENSE-APACHE
+├─ docs\USER-MANUAL.md        ← 完整用户手册
+├─ docs\images\               ← 手册中的真实界面截图
+└─ assets\icons\app\app.ico
 ```
 
-解压到任意目录（不要放在需要管理员权限的目录，否则设置文件写不进去）。
+解压到你有写权限的目录。便携版不写注册表、不创建快捷方式；设置、会话与日志仍按附录 A 保存到当前用户目录。
 
-也可使用 `ProjectDocs-<版本>-win64-Setup.zip`：解压后运行 `install.cmd`，或执行 `install.cmd /Q` 静默安装。安装只写当前用户，无需管理员：
+安装版无需管理员权限。解压后运行 `install.cmd`，或在 PowerShell 中静默安装：
 
-- 安装到 `%LOCALAPPDATA%\Programs\ProjectDocs`，把该目录加入用户 `PATH`；新终端可直接执行 `editor .`。
-- 文件夹及目录背景的右键菜单添加「使用 ProjectDocs 查看」，通过 `%V` 把目录交给 C04 的工作区入口。
-- 为常见文本/代码扩展名注册 ProjectDocs 默认关联和 `OpenWithProgids` 选项，双击即可打开；卸载时恢复安装前的默认关联。
-- 创建桌面/开始菜单快捷方式和“已安装的应用”卸载入口。覆盖升级幂等，不重复添加 PATH。
+```powershell
+.\install.cmd /Q
+```
 
-卸载只移除本安装器添加的 PATH 项、shell 值和程序文件，并恢复安装前的默认关联；用户后来自行修改的关联保持不变。已有 PATH、用户文档、设置和日志均保留。安装目录若有额外用户文件，不递归删除该目录。
+安装器会：
 
-若 Windows 已存在受保护的 `UserChoice` 默认应用记录，系统可能继续优先使用旧应用。安装器不会伪造该记录；此时在 Windows“默认应用”设置中为相应扩展名选择 ProjectDocs 即可。
+- 安装到 `%LOCALAPPDATA%\Programs\ProjectDocs`，把该目录加入用户 `PATH`；**新开**终端可直接执行 `editor .`。
+- 在文件夹及目录背景的右键菜单添加「使用 ProjectDocs 查看」，通过 `%V` 传递目录。
+- 为常见文本/代码扩展名注册 ProjectDocs 默认关联和 `OpenWithProgids` 选项，并创建桌面/开始菜单快捷方式和「已安装的应用」卸载入口。
+- 支持覆盖升级，不重复添加 PATH，不删除 `%LOCALAPPDATA%\ProjectDocs` 下的用户设置与日志。
+
+从「已安装的应用」卸载，或运行 `%LOCALAPPDATA%\Programs\ProjectDocs\uninstall.ps1`。卸载只移除本安装器添加的 PATH 项、shell 值和程序文件，并恢复安装前的默认关联；用户后来自行修改的关联保持不变。已有 PATH、用户文档、设置和日志均保留。安装目录若有额外用户文件，不递归删除该目录。
+
+> **文件关联与打开入口是两件事。**安装器已注册打开命令、文件关联和「打开方式」能力；但 Windows 8+ 可能优先使用受保护的 `UserChoice` 默认应用记录。如果双击仍由旧应用打开，请右键文件，选择 **打开方式 → 选择其他应用 → ProjectDocs → 始终**，或在 Windows「默认应用」设置中按扩展名选择 ProjectDocs。安装器不会伪造或破坏 `UserChoice`。
+
+下载后可核对哈希（文件名按实际情况替换）：
+
+```powershell
+Get-FileHash .\ProjectDocs-0.1.0-win64.zip -Algorithm SHA256
+Get-Content .\SHA256SUMS.txt
+```
 
 ### 2.3 从命令行启动
 
@@ -182,7 +210,7 @@ editor.exe --wait F:\work\myapp\README.md
 
 | 模式 | 启动方式 | 外观 |
 |---|---|---|
-| `modern`（缺省） | 直接启动 | **无系统标题栏**：标题行里放标签与窗口按钮，下面是六项菜单栏与八按钮工具栏 |
+| `modern`（缺省） | 直接启动 | **无系统标题栏**：标题行里放标签与窗口按钮，下面是七项菜单栏与九按钮工具栏 |
 | `classic` | `--chrome=classic` 或 `PDC_CHROME=classic` | 系统标题栏 + 正文区顶部的标签栏（阶段六之前的外观） |
 
 ![classic 窗口外观](images/fig-01-classic.png)
@@ -205,8 +233,8 @@ editor.exe --wait F:\work\myapp\README.md
 | # | 区域 | 说明 |
 |---|---|---|
 | ① | **标题行**（30 px 逻辑高度） | 标签 / 活动文件名 + 关闭格；右端是最小化、最大化、关闭三个窗口按钮 |
-| ② | **菜单栏**（24 px） | 文件 / 编辑 / 选择 / 搜索 / 查看 / 转到 |
-| ③ | **工具栏**（30 px） | 8 个按钮：保存、撤销、重做、文件树、换行、预览、查找、项目搜索；右端显示当前文件完整路径 |
+| ② | **菜单栏**（24 px） | 文件 / 编辑 / 选择 / 搜索 / 查看 / 转到 / 工具 |
+| ③ | **工具栏**（30 px） | 9 个按钮：保存、撤销、重做、文件树、换行、预览、纯预览、查找、项目搜索；右端显示当前文件完整路径 |
 | ④ | **正文区** | 行号槽 + 文本；左侧可开文件树 / 搜索结果 / 大纲，右侧可开预览 |
 | ⑤ | **状态栏**（34 px） | 文件名、字节数、编码、换行、语言、行数、行列、选中字数、光标数、主题与档位 |
 
@@ -304,7 +332,7 @@ editor.exe --wait F:\work\myapp\README.md
 
 *图 4：`文件(F)` 菜单。灰掉的项是当前不可用的（这里「关闭标签」因为只有一个标签而禁用）。*
 
-六个菜单：
+七个菜单：
 
 | 菜单 | 条目 |
 |---|---|
@@ -314,6 +342,11 @@ editor.exe --wait F:\work\myapp\README.md
 | **搜索(N)** | 查找、替换、下一处 `F3`、上一处 `Shift+F3`、**仅在选区搜索** `Alt+R`、**正则表达式** `Alt+E`、**区分大小写** `Alt+C`、**全词匹配** `Alt+W`、在项目中搜索 `Ctrl+Shift+F` |
 | **查看(V)** | **文件树** `Ctrl+B`、**大纲** `Ctrl+Shift+O`、**预览** `Ctrl+Shift+V`、**纯预览页** `Ctrl+Shift+Alt+V`（G3）、**minimap** `Ctrl+Alt+M`、**自动换行** `Alt+Z`、循环主题 `F6`（无阅读面板时）、**导入主题…**（F3）、放大 / 缩小 / 重置 / 全屏 / 专注 |
 | **转到(G)** | 转到行… `Ctrl+G`、快速打开… `Ctrl+P`、下一个标签 `Ctrl+Tab`、上一个标签 `Ctrl+Shift+Tab`、**重新打开关闭的标签** `Ctrl+Shift+T`、**置顶标签**（勾选态）、文档开头 `Ctrl+Home`、文档末尾 `Ctrl+End` |
+| **工具(T)** | **设置…** `Ctrl+,`、**循环主题** `F6`（无阅读面板时）。设置与主题也可从命令面板操作 |
+
+![工具菜单与设置入口](images/fig-26-tools-menu.png)
+
+*图 5a：`工具(T)` 菜单提供可见的设置与主题入口；`Ctrl+,` 也可直接打开设置。*
 
 带 `✓` 的项是开关（文件树、大纲、预览、自动换行、搜索的四个选项），勾选态与工具栏、状态栏同源。
 菜单打开的那一刻会**冻结**可用性与勾选态；把鼠标停在灰掉的项上，状态栏会说明**为什么**不可用。
@@ -491,6 +524,14 @@ editor.exe --wait F:\work\myapp\README.md
   `@符号` 仍是快速打开里的**跨文件**模糊入口，与这里的当前文档符号树不是同一个索引。
 
 ### 4.6 Markdown / HTML 预览（`Ctrl+Shift+V`）
+
+![文件树与自绘 Markdown 预览](images/fig-25-workspace-preview.png)
+
+*图 25：文件树与 Markdown 预览同开。本图使用 `preview.engine=native` 的自绘路径；默认 `auto` 会优先使用 WebView2，不可用时自动回退。预览与正文之间的分隔条可拖动。*
+
+![纯预览页](images/fig-27-pure-preview.png)
+
+*图 27：`Ctrl+Shift+Alt+V` 进入全窗纯预览；`Esc` 返回原标签、光标和滚动位置。*
 
 - 预览开在**右侧**（可与左侧大纲/文件树同时开着）；`Esc` 或再按一次 `Ctrl+Shift+V` 关闭。
 - 对 **Markdown 与 HTML** 文档可用；其它文件按 `Ctrl+Shift+V` 会在状态栏提示
@@ -1237,7 +1278,7 @@ Markdown 文件按语法着色：标题、列表符号、引用、行内代码�
 **结构**
 
 - 顶部一行是搜索框：直接打字即过滤（子串匹配，不区分大小写，范围 = 键名 + 当前值 + 说明 + 分类名）。
-- 左列：`全部 (58)` + 9 个分类，括号里是**当前查询**下该分类的命中数。
+- 左列：`全部 (69)` + 9 个分类，括号里是**当前查询**下该分类的命中数。
 - 右列：每项三列 —— 键名、当前值、**来源**。
 - 底部说明行：`说明：… · 默认 …`，可改的项再附「立即 / 下次打开 / 下次保存 / 需重启（←→ 改值，Backspace 恢复默认）」。
 
@@ -1308,7 +1349,7 @@ Markdown 文件按语法着色：标题、列表符号、引用、行内代码�
 | `auto_indent` | — | 未实现 | — | 🚫 | Enter 自动缩进 |
 | `match_brackets` | 开关 | `true` | 立即 | ✅ | 视口内括号配对；排除字符串/注释，超限不配对 |
 
-#### 文件与编码（8）
+#### 文件与编码（14）
 
 | 键 | 类型 / 范围 | 默认 | 生效 | 可改 | 说明 |
 |---|---|---|---|---|---|
@@ -1320,6 +1361,12 @@ Markdown 文件按语法着色：标题、列表符号、引用、行内代码�
 | `convert_limit_mb` | 整数 1–4096 | `1024` | 下次保存 | ✅ | 保存时转码的大小上限 |
 | `large_file_tier` | — | 自动 | — | ⛔ | 大文件降级档位（`--tier` 可覆盖） |
 | `long_line_chars` | — | 20000 字符 | — | ⛔ | 首屏有行超过它就按纯文本档处理 |
+| `print.paper` | 枚举：`a4` `letter` | `a4` | 立即 | ✅ | 打印纸张兜底；驱动报告页面时以驱动为准 |
+| `print.margins` | 枚举：`normal` `narrow` `wide` | `normal` | 立即 | ✅ | 打印边距预设 |
+| `print.font_size` | 整数 6–18 | `10` | 立即 | ✅ | 打印字号（pt） |
+| `print.header` | 开关 | `true` | 立即 | ✅ | 打印页眉 |
+| `print.footer` | 开关 | `true` | 立即 | ✅ | 打印页脚与页码 |
+| `print.line_numbers` | 开关 | `false` | 立即 | ✅ | 打印行号 |
 
 #### 保存与备份（8）
 
@@ -1357,7 +1404,7 @@ Markdown 文件按语法着色：标题、列表符号、引用、行内代码�
 | `window.remember_geometry` | 开关 | `true` | 立即 | ✅ | 退出时记住窗口位置/尺寸 |
 | `restore_session` | 开关 | `false` | 需重启 | ✅ | 按工作区恢复完整阅读会话（含光标、滚动、侧栏与折叠） |
 
-#### 文件树 / 大纲 / 预览（9）
+#### 文件树 / 大纲 / 预览（12）
 
 | 键 | 类型 / 范围 | 默认 | 生效 | 可改 | 说明 |
 |---|---|---|---|---|---|
@@ -1367,10 +1414,10 @@ Markdown 文件按语法着色：标题、列表符号、引用、行内代码�
 | `tree.respect_gitignore` | 开关 | `true` | 立即 | ✅ | 文件树 / 项目搜索遵守 `.gitignore` |
 | `outline.max_bytes` | 整数 1–64 | `1` | 立即 | ✅ | 大纲解析上限（MiB） |
 | `preview.width` | 整数 240–900 | `560` | 立即 | ✅ | 预览面板宽度 |
-| preview.sync_scroll | 开关 | 	rue | 立即 | ✅ | 正文 ↔ 预览滚动同步（WebView 引擎双向；自绘降级单向） |
-| preview.engine | 枚举 auto/webview/native | uto | 立即 | ✅ | 预览引擎；auto = 运行时可用且文档未超阈值时用 WebView2 |
-| preview.web_max_mb | 整数 1–64 | 8 | 立即 | ✅ | WebView 的字节阈值；超过回退自绘并在状态栏说明 |
-| preview.web_max_lines | 整数 10000–2000000 | 200000 | 立即 | ✅ | WebView 的行数阈值；与字节阈值任一超出即回退 |
+| `preview.sync_scroll` | 开关 | `true` | 立即 | ✅ | 正文 ↔ 预览滚动同步（WebView 引擎双向；自绘降级单向） |
+| `preview.engine` | 枚举：`auto` `webview` `native` | `auto` | 立即 | ✅ | 预览引擎；auto = 运行时可用且文档未超阈值时用 WebView2 |
+| `preview.web_max_mb` | 整数 1–64 | `8` | 立即 | ✅ | WebView 的字节阈值；超过回退自绘并在状态栏说明 |
+| `preview.web_max_lines` | 整数 10000–2000000 | `200000` | 立即 | ✅ | WebView 的行数阈值；与字节阈值任一超出即回退 |
 | `minimap` | 开关 | `true` | 立即 | ✅ | 编辑器右栏的 minimap；关掉后右栏宽度为 0、正文列数恢复 |
 | `minimap.width` | 整数 60–160 | `90` | 立即 | ✅ | minimap 宽度；正文区窄于它的 3 倍时不画并在状态栏说明 |
 
@@ -1451,8 +1498,6 @@ editor.exe --import-settings F:\backup\pdc-settings.txt
 - `↑↓` 选择、`PageUp/PageDown` 翻 8 条、`Enter` 执行、`Esc` 关闭、`Backspace` 删字符。
 - 面板一次最多画 12 行；选中第 13 项及以后时列表自动滚动，保证选中项始终可见。
 - 命令面板列出的命令比菜单多：例如 8 条「保存格式：…」命令**只在命令面板里**（菜单没有）。
-- 当前版本的命令面板绘制不理想：列表没有左内边距、选中行与文字的对比度偏低。
-  这是已知的绘制缺陷；功能可用，本手册因此没有放它的截图。
 
 ### 9.2 命令表
 
@@ -1474,7 +1519,7 @@ editor.exe --import-settings F:\backup\pdc-settings.txt
 
 ### 9.4 标签右键菜单与溢出列表
 
-- **右键标签**（modern）：关闭标签 / 复制文件名 / 复制完整路径。
+- **右键标签**（modern）：关闭标签、关闭其他 / 左侧 / 右侧、置顶、重新打开关闭的标签、复制文件名、复制完整路径。
 - 标签多到放不下时，标题行右侧出现 `▾`；点开是标签列表（脏标签前缀 `●`，活动标签右侧有标记）。
   列表只显示末尾若干项（按窗口高度算行数）。
 
@@ -1893,12 +1938,12 @@ keymap.custom=ctrl+shift+p=quick_open;alt+s=save
 
 这一章只列**代码里确认**的限制与缺口，按影响从大到小：
 
-1. **图片格式有明确边界**：Markdown 预览支持本地 PNG/JPEG，其它格式仍只显示替代文字；
-   本地链接由 C11、图片由 C12 交付，任何远程资源都不会访问。
-2. **部分设置「写了但没读回」**：`theme`、`wrap`、`indent.style` / `indent.width` 会写进
-   `settings.txt`、设置页里也标了生效时机，但**启动时不读**（见 [8.4](#84-写了但没读回的键主题--软换行--缩进)）。
-   开机就要主题 / 换行请用 `PDC_THEME` / `--wrap`。
-3. **没有标签 tooltip**：文件名过长时靠标题栏与工具栏右侧的完整路径判断。
+1. **图片格式与预览引擎有关**：WebView2 可显示工作区内的 PNG/JPEG/GIF/WebP；自绘降级只支持 PNG/JPEG。
+   两种引擎都不会加载远程图片；自绘图片还有 16 MiB、16M 像素与 64 MiB 缓存上限。
+2. **WebView2 是可选运行时**：缺失、初始化失败或文档超阈值时会回退自绘预览，HTML 没有自绘路径。
+   WebView2 引擎支持正文 ↔ 预览双向同步，自绘降级只有正文 → 预览单向；纯预览页不与分屏并用，也没有 minimap。
+3. **标签 tooltip 有显示边界**：modern 的多标签槽位悬停 600 ms 后显示完整路径与状态；单文档的「活动标题单元」
+   没有 tooltip。提示不参与命中测试，也不遮挡菜单。
 4. **HTML / XML 标签名不着色**：`<div>` 的 `div` 是默认色，只着色属性字符串与注释。
 5. **主题导入的边界（切片 F3）**：只支持 VS Code `tokenColors` JSON/JSONC，**不解析
    `.tmTheme`（plist）**；不支持 `#RRGGBBAA` alpha、逐 token 背景色、普通 token 的
@@ -1993,6 +2038,11 @@ A：PowerShell 对 GUI 子系统程序不等待。用 `Start-Process -Wait`，�
 **Q：第一次运行出现「未知发布者」警告，正常吗？**
 A：正常。它是 Windows 附件管理器对「来自 Internet」标记的提示，不是本程序的对话框、也不是 UAC。
 本程序在首帧之后会删掉自己那份标记，所以第二次起不再提示；彻底消除需要代码签名证书。
+
+**Q：安装后双击 `.md` 仍由旧程序打开，是缺少文件关联吗？**
+A：通常不是。安装器已注册打开命令、扩展名关联和「打开方式」能力；Windows 可能继续优先使用旧的
+`UserChoice` 记录。右键文件，选择「打开方式 → 选择其他应用 → ProjectDocs → 始终」即可。
+直接运行便携版不会安装文件关联或快捷入口。
 
 **Q：打开大文件后行数显示 `≈ N 行` 是什么意思？**
 A：行索引还在后台建，或建索引被取消 / 被 `--no-index` 关掉了；`≈` 是估算值。

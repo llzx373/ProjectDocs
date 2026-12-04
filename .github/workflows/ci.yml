@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Test workspace
+        run: cargo test --workspace --locked
+
+      - name: Build release editor
+        run: cargo build --release --locked --bin editor
+
+      - name: Verify installer in sandbox
+        shell: pwsh
+        run: pwsh -NoProfile -File installer/test-install.ps1

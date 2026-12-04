@@ -5,6 +5,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 
 # 永不发布、不进入产品依赖。**它刻意不是 `[dev-dependencies]`**：dev-dependency
 # 只能被各 crate 自己的 test target 使用，而单测写在 `src/**/tests.rs` 里（属于 lib

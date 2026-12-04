@@ -16,10 +16,14 @@ pwsh -NoProfile -File installer\build-installer.ps1
 pwsh -NoProfile -File installer\build-installer.ps1 -SkipBuild
 ```
 
-产物：
+产物（同时包含 README、用户手册与截图、CHANGELOG 和双许可证）：
 
-- `dist\ProjectDocs-<版本>-win64-Setup\`：可直接运行的安装目录；
-- `dist\ProjectDocs-<版本>-win64-Setup.zip`：用于复制和分发。
+- `dist\ProjectDocs-<版本>-win64-Setup.zip`：当前用户安装版；
+- `dist\ProjectDocs-<版本>-win64.zip`：不写注册表的便携版；
+- `dist\SHA256SUMS.txt`：两个 ZIP 的 SHA-256；
+- 对应解压目录及 `RELEASE.txt`：版本、源码提交与签名边界。
+
+正式发布与 GitHub 上传步骤见 [../docs/RELEASE.md](../docs/RELEASE.md)。
 
 ## 安装与覆盖升级
 
