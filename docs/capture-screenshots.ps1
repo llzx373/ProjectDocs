@@ -10,6 +10,12 @@ $outDir = Join-Path $PSScriptRoot 'images'
 $work = Join-Path $repo '.pdc-tmp\docs-capture'
 $profile = Join-Path $work 'profile'
 New-Item -ItemType Directory -Force -Path $outDir, $profile | Out-Null
+$settingsDir = Join-Path $profile 'ProjectDocs'
+New-Item -ItemType Directory -Force -Path $settingsDir | Out-Null
+[IO.File]::WriteAllText(
+    (Join-Path $settingsDir 'settings.txt'),
+    "version=1`npreview.engine=native`nrestore_session=false`nwindow.remember_geometry=false`n",
+    [Text.UTF8Encoding]::new($false))
 if (-not (Test-Path $EditorExe)) { throw "找不到 $EditorExe；请先运行 cargo build --release --bin editor" }
 
 Add-Type -AssemblyName System.Drawing
