@@ -6,6 +6,51 @@
 
 ## [未发布]
 
+### 修复：七条界面细节（用户报告的 2026-12-04 清单）
+
+七条都是**用户实际看到的现象**，逐条给出根因与可执行断言：
+
+- **菜单的第一个菜单项总像被选中**：`MenuState::open_popup` 一打开就把 `highlighted`
+  设成第一个可用项，而绘制层把 `highlighted` 无条件画成 `chrome_active_bg`。于是
+  **鼠标点开菜单时**第一项也是「选中态」，且 hover 到别的行时两行同时亮着。
+  现在多了一格 `MenuState::highlight_shown`：键盘路径（`Alt` / `F10` / 助记键 / `↑↓` /
+  `Home` / `End`）置真，鼠标点菜单栏 / 右键菜单 / 溢出列表置假，鼠标一动就让位。
+  绘制侧 `PopupStrip::highlighted` 从 `usize` 变成 `Option<usize>`（`None` = 不画）。
+- **窗口四周有一圈白边、操作后有时消失**：客户区擦除、DWM 框架与激活重绘三处一起修。
+  `WM_ERASEBKGND` 现在**真的**用当前主题正文底色填充失效区；modern 模式接管
+  `WM_NCPAINT` 与主题 caption/frame 绘制，`WM_NCACTIVATE` 用 `lParam=-1` 更新激活状态而
+  不重画系统边框。DWM 侧设置主题边框色、直角与 `DWMNCRP_ENABLED`，并调用
+  `DwmExtendFrameIntoClientArea` 只保留顶部 1 px 框架用于阴影，消除 thick frame 留下的
+  浅色玻璃带。首帧显式 `RedrawWindow` 覆盖整窗；合成状态变化时重新应用。保留
+  `WS_THICKFRAME`，真实拖动四边仍走系统原生缩放。
+- **看不到设置面板、也不知道怎么切主题**：设置页此前只有 `Ctrl+,` 一个入口，菜单栏里
+  一项都没有。新增第 7 张顶级菜单 **`工具(T)`**（`设置…` = 新命令 `Command::OpenSettings`，
+  `循环主题` = 与「查看」同源的 `Command::NextTheme`），菜单 / 命令面板 / 快捷键三处同源；
+  设置页 `theme` 行的「（重启）」标记去掉（它从 P2 起就是 `Apply::Live`，改完立刻换色）。
+  菜单栏从 6 项变 7 项，`bar_layout` / `MENUS` / 像素断言按 `MENUS.len()` 计数。
+- **非编辑区域也是文本光标**：`cursor_is_ibeam` 旧判据只看 `y`（正文那一条带），
+  于是侧栏 / 结果列表 / 大纲 / 预览 / minimap / 滚动条 / 行号槽上全是 I-beam。
+  现在判据是「正文条带 ∩ 文字列」，并逐块排除盖在正文上的面板与右栏（几何取
+  **上一帧真的画出去**的那些镜像）。纯几何部分抽成 `CursorGeometry` + `ibeam_in_geometry`
+  以便单测（`ibeam_covers_the_text_columns_only`）。
+- **从右往左划字选中会「不跟手」**：三条一起修。① `WM_MOUSEMOVE` 每条都投
+  `ClickAt{drag}` **和** `TabDragMove`，而后者不可合并 —— 于是「连续拖动只留最后一条」
+  的合并优化被整个废掉，鼠标一快选区就追不上；现在只在**真的在拖标签**时才投
+  `TabDragMove`。② 落点没变（同一个字符）时直接返回，不再重排一屏。③ 拖动时侧栏
+  （树 / 结果 / 大纲 / Find All）与标签栏**不再吞掉**落点 —— 旧实现里指针一越过正文左缘
+  进入侧栏，选区就当场停住（左拖专有的症状）。
+- **滚轮方向和 Windows 直觉相反**：`GET_WHEEL_DELTA_WPARAM` 向前滚是**正数**，而
+  `ScrollRequest::Lines` / 侧栏 / 结果 / 大纲 / 预览 / 设置页 / `Shift+滚轮` 的约定是
+  「正 = 朝内容尾走」。`wheel_request` 与 `wheel_lines` 各补一次符号翻转（新增纯函数
+  `wheel_scroll_direction`，单测 `wheel_steps_are_flipped_back_to_scroll_convention`）；
+  `Ctrl+滚轮`（缩放）**不**翻 —— 向前滚仍然是放大。设置页的滚轮方向随之统一到同一条约定。
+- **编辑区与预览无法调整比例**：新增可拖动的分隔条。预览面板**左缘** ±4 dp 内按下即进入
+  `preview_drag`（抢鼠标捕获），移动时按「客户区宽 − 指针 x」换算宽度（夹在
+  240–900 v96），`refresh_preview` + `refresh_minimap` + `rebuild_live_for_split` 重排，
+  松开时把 `preview.width` 写回设置并在状态栏说明（写不进去就明说「只对本窗口生效」）。
+  光标在那条线上是 `IDC_SIZEWE`（双视图分栏线是 `IDC_SIZENS` / `IDC_SIZEWE`）。纯换算
+  `preview_width_for_pointer` 单测覆盖五个边界。
+
 ### 新增：Web 预览（ROADMAP 切片 G / §4.7）
 
 - **纯预览页（切片 G3）**：`Ctrl+Shift+Alt+V` / 查看菜单「纯预览页」/ 命令面板把当前

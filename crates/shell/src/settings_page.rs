@@ -425,8 +425,11 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
         live.theme.ascii(),
         theme_source,
         "dark",
-        "启动主题：PDC_THEME > settings.txt；无侧栏时 F6 循环，也可在这里写回；导入主题走命令面板 / 查看菜单（临时生效）",
-        true,
+        // **缺陷修复（「改主题要重启」的误导）**：这一项从 P2 起就是 `Apply::Live`
+        // （`set_theme_named` 立刻换色），但展示用的 `restart` 标记还留着 `true`，
+        // 页面于是显示「dark（重启）」—— 用户会以为必须重启，而实际上不是。
+        "启动主题：PDC_THEME > settings.txt；**改这里立即生效**；无侧栏时 F6 循环；导入主题走命令面板 / 查看菜单（临时生效）",
+        false,
     );
     b.add_raw(
         "font.family",

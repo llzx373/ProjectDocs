@@ -120,7 +120,10 @@ fn theme_source_tracks_env_default_and_f6() {
     let theme = find(&items, "theme");
     assert_eq!(theme.value, "light");
     assert_eq!(theme.source, Source::Runtime);
-    assert!(theme.restart, "PDC_THEME 是启动期读的，改完要重启");
+    assert!(
+        !theme.restart,
+        "theme 是 Apply::Live（set_theme_named 立刻换色）：页面不能再显示「（重启）」"
+    );
 
     let file = crate::settings::Settings::parse("theme=light\n");
     let items = collect(&Env::default(), Some(&file), &live);

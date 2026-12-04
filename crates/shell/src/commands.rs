@@ -230,6 +230,14 @@ pub enum Command {
     Print,
     /// **切片 F4**：文件摘要（行 / 字符 / 词 / 字节），显示在状态栏。
     DocumentSummary,
+    /// **缺陷修复（找不到设置页 / 主题切换）**：打开设置页。
+    ///
+    /// # 为什么它必须是一条 `Command`
+    ///
+    /// 在此之前设置页只有 `Ctrl+,` 一个入口 —— 菜单栏里**没有**任何一项能把用户
+    /// 带到那里，于是「怎么切主题」只存在于 README 的键位表里。加一条命令之后
+    /// 菜单（工具）、命令面板、快捷键三处同源，与 `Command::NextTheme` 同一条纪律。
+    OpenSettings,
 }
 
 /// 一个键位组合（虚拟键码 + 三个修饰键）。
@@ -357,6 +365,8 @@ fn vk_name(vk: u16) -> &'static str {
         // **切片 D2**：`Ctrl+/` 的虚拟键码（`VK_OEM_2`）。不写这一条的话显示文字
         // 会变成 `Ctrl+?`，而交叉断言要求它与真实键位逐字相同。
         0xBF => "/",
+        // **缺陷修复**：`Ctrl+,`（`VK_OEM_COMMA`）—— 设置页的可见入口。
+        0xBC => ",",
         _ => "?",
     }
 }
@@ -412,7 +422,7 @@ pub fn meta(command: Command) -> &'static CommandMeta {
         .expect("`Command` 的每个变体都必须在 TABLE 里有一行")
 }
 
-/// 37 条命令的元数据表。
+/// 命令的元数据表（`Command::` 的每个变体恰好一行）。
 ///
 /// 数字虚拟键码：字母就是 ASCII（`A`=0x41…），`Esc`=0x1B，`Tab`=0x09，
 /// `Home`=0x24，`End`=0x23，`↑`=0x26，`↓`=0x28，`F3`=0x72，`F4`=0x73，
@@ -420,7 +430,7 @@ pub fn meta(command: Command) -> &'static CommandMeta {
 /// 这里保留它只是为了菜单显示（`key` 是 `None`，见 [`Command::Quit`] 的条目）。
 // 表长与 `every_command_is_in_the_table_exactly_once` 的清单必须同数 ——
 // 增加命令时两处一起改（编译期就能发现漏了表项）。
-static TABLE: [CommandMeta; 92] = [
+static TABLE: [CommandMeta; 93] = [
     CommandMeta {
         command: Command::SaveEncodingUtf8,
         label: "保存格式：编码 UTF-8",
@@ -767,6 +777,15 @@ static TABLE: [CommandMeta; 92] = [
         label: "循环主题",
         accel: "F6",
         key: Some(KeyChord::plain(0x75)),
+        in_search_only: false,
+    },
+    CommandMeta {
+        // **缺陷修复**：「设置」终于有了菜单 / 命令面板入口（此前只有 `Ctrl+,`）。
+        // `VK_OEM_COMMA` = 0xBC（`,` 键；不按 Shift 时就是逗号）。
+        command: Command::OpenSettings,
+        label: "设置…",
+        accel: "Ctrl+,",
+        key: Some(KeyChord::ctrl(0xBC)),
         in_search_only: false,
     },
     CommandMeta {
@@ -1267,6 +1286,9 @@ pub fn enabled(command: Command, ctx: &CommandContext) -> bool {
         Command::ToggleMinimap => ctx.has_doc,
         Command::ToggleWrap => ctx.has_doc,
         Command::NextTheme => true,
+        // **缺陷修复**：设置页随时可以打开（它与当前文档无关 —— 页面里既没有
+        // 「撤销」也没有「选区」，所以「没有文档时能不能改外观」的答案是能）。
+        Command::OpenSettings => true,
         Command::GotoLine => ctx.has_doc,
         Command::QuickOpen => ctx.has_workspace,
         Command::NextTab | Command::PrevTab => ctx.tab_count > 1,
@@ -1551,6 +1573,8 @@ impl Command {
             Command::ToggleMinimap => vec![ScrollOp::ToggleMinimap],
             Command::ToggleWrap => vec![ScrollOp::ToggleWrap],
             Command::NextTheme => vec![ScrollOp::NextTheme],
+            // **缺陷修复**：设置页的唯一打开动作（`WM_KEYDOWN` 的 `Ctrl+,` 也走它）。
+            Command::OpenSettings => vec![ScrollOp::OpenSettings],
             Command::GotoLine => vec![ScrollOp::OpenPrompt],
             Command::QuickOpen => vec![ScrollOp::OpenQuick],
             Command::NextTab => vec![ScrollOp::CycleTab { forward: true }],
@@ -1768,7 +1792,7 @@ mod tests {
         // **切片 F3**：87 → 89（导入主题 / 导出当前主题）。
         // **切片 F4**：89 → 91（打印 / 文件摘要）。
         // **切片 G3**：91 → 92（纯预览页）。
-        assert_eq!(TABLE.len(), 92);
+        assert_eq!(TABLE.len(), 93);
         let mut seen = Vec::new();
         for m in table() {
             assert!(
@@ -1938,6 +1962,8 @@ mod tests {
             Command::ImportTheme, Command::ExportTheme,
             // **切片 F4**：打印 / 文件摘要两条。
             Command::Print, Command::DocumentSummary,
+            // **缺陷修复**：设置页的菜单 / 命令面板入口。
+            Command::OpenSettings,
         ];
         assert_eq!(all.len(), TABLE.len());
         for c in all {

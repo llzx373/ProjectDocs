@@ -379,8 +379,8 @@ impl MessageLoop {
 ///
 /// # 为什么这是一个枚举而不是三个布尔
 ///
-/// 两种形态的**样式位**是互斥的整组（`classic` 用 `WS_OVERLAPPEDWINDOW`；
-/// `modern` 去掉 `WS_CAPTION` 并换成 `WS_POPUP | WS_THICKFRAME | …`）。
+/// `classic` 用 `WS_OVERLAPPEDWINDOW`；`modern` 去掉 caption，保留 thick frame
+/// 以使用系统缩放与 DWM 阴影，由窗口过程自绘 chrome。
 /// 用一个枚举，编译器会逼着每个 `match` 回答「这个形态怎么办」——
 /// 与 `tabbar::TopChannel` 那张表同一条纪律。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -394,16 +394,10 @@ pub enum WindowStyle {
 impl WindowStyle {
     /// 这个形态下 `CreateWindowExW` 用的样式位。
     ///
-    /// # `modern` 为什么是这一组（阶段六批次 0 逐位实测）
+    /// # `modern` 为什么保留 `WS_THICKFRAME`
     ///
-    /// | 位 | 为什么要在 |
-    /// |---|---|
-    /// | `WS_POPUP` | 去掉系统 caption 的前提（`WS_CAPTION = WS_BORDER\|WS_DLGFRAME`） |
-    /// | `WS_THICKFRAME` | 保留**可缩放边框**与 DWM 阴影 —— 去掉它窗口会变成无边框硬直角且没有阴影 |
-    /// | `WS_SYSMENU` | `Alt+Space` 系统菜单、任务栏右键菜单需要它 |
-    /// | `WS_MINIMIZEBOX` / `WS_MAXIMIZEBOX` | 任务栏缩略图与 Aero Snap 的判据 |
-    ///
-    /// 刻意**不加** `WS_CAPTION`：加了系统就会画自己的标题栏。
+    /// 它提供系统原生缩放与 DWM 阴影。由它产生的玻璃边框不能靠删除样式解决，
+    /// 而由 shell 的 `DwmExtendFrameIntoClientArea` 与 `WM_NCPAINT` 分支处理。
     pub fn style_bits(self) -> u32 {
         match self {
             WindowStyle::Classic => WS_OVERLAPPEDWINDOW.0,
@@ -418,7 +412,7 @@ impl WindowStyle {
     /// # 这是阶段六批次 0 抓到的最重要一条
     ///
     /// `WM_NCCALCSIZE` 已经正确返回 0（客户区 = 整窗），但 `ShowWindow` 之后系统
-    /// **又**按 `WS_THICKFRAME` 重算了一次 NC 区，把客户区覆盖回「整窗 − 边框」。
+    /// 可能又按建窗样式重算一次 NC 区，把客户区覆盖回「整窗 − 边框」。
     /// 现象是 900×600 的窗口只有 876×576 的客户区 —— 而配方看起来完全正确。
     ///
     /// 补一次 `SWP_FRAMECHANGED` 强制系统再问一次 `WM_NCCALCSIZE`，这一次我们的
@@ -494,7 +488,7 @@ pub fn create_window_with_style(
 /// `ShowWindow` 之后单独补一次 `SWP_FRAMECHANGED`（诊断与失败回退路径）。
 ///
 /// 见 [`WindowStyle::needs_frame_recalc`] 的文档 —— 少了这一步，自绘标题栏的客户区
-/// 会被系统按 `WS_THICKFRAME` 重算回「整窗 − 边框」。默认路径使用
+/// 会被系统按建窗样式重算回「整窗 − 边框」。默认路径使用
 /// [`show_with_frame_recalc`] 合并这两步。
 ///
 /// 必须在 `ShowWindow` **之后**调用：显示之前 `SWP_FRAMECHANGED` 的请求会被
@@ -1260,6 +1254,16 @@ fn last_error_code() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn modern_style_keeps_native_resize_frame_without_a_caption() {
+        let style = WINDOW_STYLE(WindowStyle::Modern.style_bits());
+        assert_eq!(style.0 & WS_THICKFRAME.0, WS_THICKFRAME.0);
+        assert_eq!(
+            style.0 & windows::Win32::UI::WindowsAndMessaging::WS_CAPTION.0,
+            0
+        );
+    }
 
     #[test]
     fn last_error_is_readable() {

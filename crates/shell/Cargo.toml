@@ -48,6 +48,9 @@ windows-core = "0.62"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    # **缺陷修复（窗口四周的白边）**：对齐 DWM 边框色、关闭圆角，并用
+    # `DwmExtendFrameIntoClientArea` 消除 thick frame 留下的浅色玻璃带。
+    "Win32_Graphics_Dwm",
     # R5：GetKeyState（Ctrl 是否按着）与 VK_* 虚拟键常量 ——
     # 键盘滚动（↑↓/PgUp/PgDn/Home/End）与 Ctrl+G 都要它们。
     "Win32_UI_Input_KeyboardAndMouse",
@@ -58,6 +61,7 @@ windows = { version = "0.62", features = [
     "Win32_System_Ole",
     # P6：系统「另存为」对话框（`GetSaveFileNameW`，`comdlg32`）。
     # **只在 `Ctrl+Shift+S` 的按键路径上加载**，启动路径一次都不会碰到它。
+    "Win32_UI_Controls",
     "Win32_UI_Controls_Dialogs",
     # P6：崩溃备份文件名里的时间戳（`GetLocalTime`）。只在关窗路径上查一次。
     "Win32_System_SystemInformation",

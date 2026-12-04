@@ -974,8 +974,12 @@ pub struct PopupStrip {
     pub layout: crate::menu::PopupLayout,
     /// 每行的内容（与 `layout.rows` 等长、同序）。
     pub rows: Vec<crate::menu::PopupRow>,
-    /// 键盘高亮行（行下标）。
-    pub highlighted: usize,
+    /// 键盘高亮行（行下标）。`None` = 这一帧**不画**选中态行。
+    ///
+    /// 鼠标点开菜单时它是 `None`（系统菜单的约定：不预先选中第一项），
+    /// 键盘打开 / `↑↓` 之后才变成 `Some(行)`。见
+    /// [`crate::menu::MenuState::highlighted`] 的注释。
+    pub highlighted: Option<usize>,
     /// 鼠标 hover 行（行下标）。
     pub hover_row: Option<usize>,
 }
@@ -1326,7 +1330,7 @@ fn draw_popup(
                 continue;
             }
             let hovered = strip.hover_row == Some(i);
-            let highlighted = strip.highlighted == i;
+            let highlighted = strip.highlighted == Some(i);
             if hovered || highlighted {
                 let bg = if highlighted {
                     &res.chrome_active_bg

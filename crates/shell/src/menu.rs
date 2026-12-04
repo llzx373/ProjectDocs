@@ -91,7 +91,23 @@ pub struct MenuState {
     /// `MenuBar` 档下选中的顶级项。
     pub bar_selected: usize,
     /// 当前展开菜单里的高亮行（**行下标**，可能指向分隔线 —— 但正常路径不会）。
+    ///
+    /// # 它**不**等于「画成选中态」（一条真 bug）
+    ///
+    /// `highlighted` 是**键盘**的焦点行：`Enter` / `↑↓` 作用在它身上。它一打开菜单
+    /// 就被设成「第一个可用项」，于是鼠标点开菜单时也会有一行被画成 `chrome_active_bg`
+    /// —— 用户看到的是「每个菜单的第一个菜单项都是被选中的」。
+    ///
+    /// 系统菜单的约定是：**鼠标打开不预先选中任何一项**（只跟着 hover 走），
+    /// 键盘打开（`Alt` / `F10` / 助记键）才把第一项标成选中。
+    /// 判据因此单独一格：[`MenuState::highlight_shown`]。
     pub highlighted: usize,
+    /// **是否把 `highlighted` 画成选中态**（见上面那条注释）。
+    ///
+    /// - 键盘路径（`Alt` / `F10` / 助记键 / `↑↓` / `Home` / `End`）→ `true`
+    /// - 鼠标路径（点菜单栏、右键菜单、溢出列表）→ `false`，直到键盘动一下
+    /// - hover 与它互不影响：鼠标停在某行上永远画 hover 态
+    pub highlight_shown: bool,
     /// 打开那一刻冻结的可用 / 勾选态。
     pub freeze: Option<CommandContext>,
     /// 鼠标指着的顶级项（与 `bar_selected` 分开：hover 不影响键盘选择）。
@@ -115,6 +131,8 @@ impl MenuState {
         self.focus = Focus::MenuBar;
         self.bar_selected = 0;
         self.highlighted = 0;
+        // 菜单栏有焦点 = 键盘路径（`Alt` / `F10`）：第一项就是选中态。
+        self.highlight_shown = true;
         self.freeze = Some(ctx);
         self.hover_row = None;
         self.tab_anchor = None;
@@ -123,11 +141,15 @@ impl MenuState {
     }
 
     /// `Document → Popup(i)`：冻结上下文、高亮第一个可用项。
-    pub fn open_popup(&mut self, menu: usize, ctx: CommandContext) {
+    ///
+    /// `from_keyboard` 决定那一行**画不画**选中态：`Alt+F` 是键盘打开（画），
+    /// 鼠标点菜单栏是鼠标打开（不画 —— 见 [`MenuState::highlighted`] 的注释）。
+    pub fn open_popup(&mut self, menu: usize, ctx: CommandContext, from_keyboard: bool) {
         self.focus = Focus::Popup(menu.min(MENUS.len().saturating_sub(1)));
         self.bar_selected = menu.min(MENUS.len().saturating_sub(1));
         let rows = rows_for(menu, &ctx);
         self.highlighted = first_enabled(&rows, 0, 1).unwrap_or(0);
+        self.highlight_shown = from_keyboard;
         self.freeze = Some(ctx);
         self.hover_row = None;
         self.tab_anchor = None;
@@ -148,6 +170,8 @@ impl MenuState {
         self.focus = Focus::Popup(menu);
         self.bar_selected = 0;
         self.highlighted = first_enabled(rows, 0, 1).unwrap_or(0);
+        // 右键菜单 / 溢出列表都是鼠标动作：不预先选中任何一项。
+        self.highlight_shown = false;
         self.freeze = Some(ctx);
         self.hover_row = None;
         self.tab_anchor = Some(anchor);
@@ -163,6 +187,7 @@ impl MenuState {
         self.tab_anchor = None;
         self.tab_target = None;
         self.tab_list_start = 0;
+        self.highlight_shown = false;
     }
 }
 
@@ -312,8 +337,34 @@ static GO_ITEMS: [MenuEntry; 10] = [
     MenuEntry::Command(Command::DocEnd),
 ];
 
-/// 六个顶级菜单，**顺序 = 菜单栏从左到右的顺序**。
-pub static MENUS: [MenuDef; 6] = [
+/// **缺陷修复（找不到设置页 / 怎么切主题）**：`工具(T)`。
+///
+/// # 为什么要有这一张
+///
+/// 在此之前设置页只有 `Ctrl+,` 一个入口、主题切换只在「查看 → 循环主题」里 ——
+/// 用户的原话是「没有看到选项设置面板，也没法看到怎么切换主题」。菜单栏是
+/// **可见的**入口，所以把这两件事放进一张专门的菜单：
+///
+/// | 项 | 命令 | 为什么在这里 |
+/// |---|---|---|
+/// | 设置… | `OpenSettings`（新） | 整页 55 项设置的家；`Ctrl+,` 同源 |
+/// | 循环主题 | `NextTheme`（与「查看」同源） | 「怎么换主题」的直接答案（`F6` 同源） |
+/// | 导入主题… | `ImportTheme`（与「查看」同源） | 换主题的第二种方式（VS Code 主题） |
+///
+/// # 为什么允许与「查看」重复
+///
+/// 「查看」里的主题两条是**视图开关那一段**的一部分（minimap / 换行 / 主题同组）；
+/// 「工具」里的这两条回答的是「设置在哪」。两处都指向**同一个** `Command`，
+/// 所以不存在「两个入口行为不同」的可能 —— 与 `Command::ToggleMinimap` 四处同源
+/// 是同一条纪律。
+static TOOLS_ITEMS: [MenuEntry; 3] = [
+    MenuEntry::Command(Command::OpenSettings),
+    MenuEntry::Separator,
+    MenuEntry::Command(Command::NextTheme),
+];
+
+/// 七个顶级菜单，**顺序 = 菜单栏从左到右的顺序**。
+pub static MENUS: [MenuDef; 7] = [
     MenuDef {
         label: "文件(F)",
         mnemonic: 'F',
@@ -343,6 +394,12 @@ pub static MENUS: [MenuDef; 6] = [
         label: "转到(G)",
         mnemonic: 'G',
         items: &GO_ITEMS,
+    },
+    // **缺陷修复**：设置页与主题切换的可见入口。
+    MenuDef {
+        label: "工具(T)",
+        mnemonic: 'T',
+        items: &TOOLS_ITEMS,
     },
 ];
 
@@ -939,8 +996,8 @@ mod tests {
     }
 
     #[test]
-    fn six_top_level_menus_with_unique_mnemonics() {
-        assert_eq!(MENUS.len(), 6);
+    fn seven_top_level_menus_with_unique_mnemonics() {
+        assert_eq!(MENUS.len(), 7);
         for (i, a) in MENUS.iter().enumerate() {
             for b in MENUS.iter().skip(i + 1) {
                 assert_ne!(a.mnemonic, b.mnemonic, "助记字母重复：{}", a.mnemonic);
@@ -1321,7 +1378,7 @@ mod tests {
     }
 
     #[test]
-    fn bar_layout_is_six_equal_items_that_never_overlap() {
+    fn bar_layout_is_one_equal_item_per_menu_and_they_never_overlap() {
         let region = Rect {
             left: 0,
             top: 30,
@@ -1329,7 +1386,7 @@ mod tests {
             bottom: 54,
         };
         let layout = bar_layout(region, 1.0);
-        assert_eq!(layout.items.len(), 6);
+        assert_eq!(layout.items.len(), MENUS.len());
         for w in layout.items.windows(2) {
             assert_eq!(w[0].rect.right, w[1].rect.left, "相邻项必须紧贴");
         }
@@ -1488,7 +1545,7 @@ mod tests {
     #[test]
     fn esc_walks_from_popup_to_bar_to_document() {
         let mut s = MenuState::default();
-        s.open_popup(1, ctx());
+        s.open_popup(1, ctx(), true);
         assert_eq!(key(&s, 0x1B, false, false, false), MenuKey::ToBar);
         s.focus = Focus::MenuBar;
         assert_eq!(key(&s, 0x1B, false, false, false), MenuKey::CloseAll);
@@ -1500,7 +1557,7 @@ mod tests {
     #[test]
     fn arrows_moves_and_enter_runs_the_highlighted_command() {
         let mut s = MenuState::default();
-        s.open_popup(1, ctx());
+        s.open_popup(1, ctx(), true);
         assert_eq!(key(&s, 0x28, false, false, false), MenuKey::MoveRow(1));
         assert_eq!(key(&s, 0x26, false, false, false), MenuKey::MoveRow(-1));
         assert_eq!(key(&s, 0x27, false, false, false), MenuKey::SwitchMenu(1));
@@ -1529,7 +1586,7 @@ mod tests {
     }
 
     #[test]
-    fn bar_arrows_and_enter_do_not_escape_the_six_menus() {
+    fn bar_arrows_and_enter_do_not_escape_the_top_level_menus() {
         let mut s = MenuState::default();
         s.open_bar(ctx());
         assert_eq!(key(&s, 0x25, false, false, false), MenuKey::MoveBar(-1));
@@ -1542,7 +1599,7 @@ mod tests {
     fn freezing_means_later_context_changes_do_not_affect_rows() {
         let mut c = ctx();
         let mut s = MenuState::default();
-        s.open_popup(1, c);
+        s.open_popup(1, c, true);
         // 打开之后上下文变了（例如撤销栈空了）—— 冻结的那一份不该跟着变。
         c.can_undo = false;
         let frozen = s.freeze.unwrap();

@@ -55,16 +55,18 @@ use projectdocs_platform::Timer;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
-    EndPaint, InvalidateRect, SelectObject, SetViewportOrgEx, UpdateWindow, HDC, HGDIOBJ,
-    PAINTSTRUCT, SRCCOPY,
+    EndPaint, InvalidateRect, RedrawWindow, SelectObject, SetViewportOrgEx, UpdateWindow, HDC,
+    HGDIOBJ, PAINTSTRUCT, RDW_ALLCHILDREN, RDW_ERASE, RDW_ERASENOW, RDW_INVALIDATE, SRCCOPY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, GetClientRect, GetForegroundWindow, IsZoomed, PostQuitMessage,
     NCCALCSIZE_PARAMS, WM_ACTIVATE,
-    WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCALCSIZE,
+    WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_DWMCOMPOSITIONCHANGED,
+    WM_ERASEBKGND, WM_GETMINMAXINFO,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCACTIVATE,
+    WM_NCCALCSIZE,
     WM_RBUTTONUP,
-    WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WM_SIZE, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN,
+    WM_NCHITTEST, WM_NCPAINT, WM_PAINT, WM_SETCURSOR, WM_SIZE, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN,
     WM_SYSKEYUP, WM_TIMER, WM_VSCROLL,
 };
 
@@ -74,6 +76,10 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 
 /// `WM_NCMOUSELEAVE`（0x02A2）—— 非客户区的同一条消息。理由同上。
 const WM_NCMOUSELEAVE: u32 = 0x02A2;
+
+// Windows 主题用于绘制系统 caption / frame 的两条消息；modern 下都由自绘 chrome 取代。
+const WM_NCUAHDRAWCAPTION: u32 = 0x00AE;
+const WM_NCUAHDRAWFRAME: u32 = 0x00AF;
 
 /// **修复（最大化按钮点击无效）**：NC 区的三条鼠标消息号。
 ///
@@ -1559,6 +1565,13 @@ struct AppState {
     /// 的占位（见 `app::divider_drag`）—— 这里只用来让 `WM_MOUSEMOVE` 知道
     /// 「这一次移动该改分栏位置，而不是扩选」。
     divider_drag: bool,
+    /// **缺陷修复（预览与编辑区不可调比例）**：正在拖「编辑 / 预览」之间那条分隔条。
+    ///
+    /// 与 [`Self::divider_drag`]（双视图分栏线）分开一格，理由同上面那条：
+    /// `WM_MOUSEMOVE` 靠它决定「这一次移动改的是预览宽度，不是扩选」。
+    /// 权威宽度住在 `crate::preview::PANEL_WIDTH_SETTING`（绘制与命中同源），
+    /// 这里只有一个布尔。
+    preview_drag: bool,
     /// **切片 E3**：正在跨视图拖动的标签（`None` = 没在拖）。
     ///
     /// # 为什么它在 `AppState` 而不是 `WindowRun`
@@ -1943,6 +1956,7 @@ impl AppState {
             tabs_other: None,
             tabs_other_last_layout: crate::tabbar::TabLayout::default(),
             divider_drag: false,
+            preview_drag: false,
             split_drag: None,
         }
     }
@@ -4867,6 +4881,9 @@ fn set_theme_named(hwnd: HWND, name: crate::theme::ThemeName) {
         true
     });
     if changed {
+        // **修复（白边）**：DWM 的窗口边框色跟着主题走（否则浅色边框留在深色
+        // 主题的窗口四周）。
+        apply_dwm_frame(hwnd);
         invalidate(hwnd, DirtyRegion::whole());
     }
 }
@@ -4922,6 +4939,7 @@ fn import_theme_from(hwnd: HWND, run: &mut WindowRun, path: &std::path::Path) {
             // 不只发生在正文上。没有预览时 `refresh_preview` 只清镜像，零成本。
             refresh_preview(run);
             set_save_status(Some(message));
+            apply_dwm_frame(hwnd);
             invalidate(hwnd, DirtyRegion::whole());
         }
         Err(error) => {
@@ -5463,7 +5481,10 @@ fn settings_scroll(hwnd: HWND, run: &mut WindowRun, lines: i32) {
     let scale = projectdocs_platform::dpi_scale(hwnd);
     let scale = if scale > 0.0 { scale } else { 1.0 };
     let capacity = settings_capacity(hwnd, scale);
-    let delta = -lines.saturating_mul(wheel_lines_of(run));
+    // **符号**：`wheel_lines` 已经把 `GET_WHEEL_DELTA_WPARAM` 翻成「正 = 朝列表尾
+    // 走」（与正文同一条约定，见它的文档），所以这里直接乘 —— 再取一次负号就是
+    // 「滚轮方向反着走」。
+    let delta = lines.saturating_mul(wheel_lines_of(run));
     let changed = run
         .settings
         .as_mut()
@@ -12129,8 +12150,8 @@ pub fn run_window(
     // SPEC §7.1「先画一帧纯色」：窗口必须在**首帧准备好之后**才可见，
     // 否则用户会先看到一个空窗口再被内容覆盖 —— 那是两次合成。
     //
-    // **阶段六批次 1**：样式由 `chrome` 决定。`modern` 去掉 `WS_CAPTION` 换成
-    // `WS_POPUP | WS_THICKFRAME | …`（配方见 `WindowStyle` 的文档与批次 0 成果）。
+    // **阶段六批次 1**：样式由 `chrome` 决定。`modern` 去掉 caption、保留 thick frame；
+    // 自绘 chrome 与 DWM 框架处理见 `WindowStyle` 和 `apply_dwm_frame`。
     let hwnd = projectdocs_platform::create_window_with_style(&class, title, chrome.window_style())
         .map_err(|e| format!("创建窗口失败：{e}"))?;
     trace.mark(TRACE_WINDOW_CREATED);
@@ -12152,6 +12173,11 @@ pub fn run_window(
     unsafe {
         projectdocs_platform::set_window_proc(hwnd, wnd_proc);
     }
+
+    // **修复（窗口四周的白边）**：把 DWM 的窗口边框色对齐主题（首帧之前调，用户
+    // 看到的第一帧就是对的）。此时 `AppState` 还没建，`apply_dwm_frame` 会退到
+    // 缺省主题色；首帧之后 `set_content` 会按真正的主题再调一次。
+    apply_dwm_frame(hwnd);
 
     // ── ④ / ⑤：顺序在这里分叉 ─────────────────────────────────────────
     //
@@ -12252,6 +12278,11 @@ pub fn run_window(
     };
     trace.mark("window_arranged");
 
+    // **修复（白边）**：`AppState` 现在有了真主题 —— 让 DWM 的窗口边框色跟上。
+    // 放在这里（两条启动顺序汇合点）而不是 `set_content` 里：那个函数没有 `hwnd`。
+    // 幂等（同一个颜色再设一次没有代价），所以不判「变了没有」。
+    apply_dwm_frame(hwnd);
+
     // ── ⑥ 首帧绘制 ─────────────────────────────────────────────────────
     // 同步走一遍 WM_PAINT（= UpdateWindow）：不等消息循环轮转，否则「到首帧」
     // 就变成「到消息循环第一次空闲」。首帧标记由窗口过程在绘制完成时打。
@@ -12260,6 +12291,16 @@ pub fn run_window(
     // 那时它要能拿到 trace 才能打 `first_paint`。
     {
         let _trace_guard = install_trace(trace);
+        // FRAMECHANGED 会重算客户区，但不保证把旧非客户区对应的像素全部标脏。
+        // 首帧必须显式覆盖整窗，否则那圈像素会一直保留系统边框或桌面残影。
+        unsafe {
+            let _ = RedrawWindow(
+                Some(hwnd),
+                None,
+                None,
+                RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_ERASENOW,
+            );
+        }
         projectdocs_platform::repaint_now(hwnd);
     }
 
@@ -15684,9 +15725,197 @@ fn repaint_status_bar(hwnd: HWND) {
 ///
 /// 其余消息一律交回 `DefWindowProcW` —— 包括 `WM_NCHITTEST` 这类「不处理就没法拖窗口」
 /// 的系统消息，自己接管只会引入偏差。
-/// **E09**：y 是否在正文区（含行号槽，不含状态栏）。
-fn cursor_is_ibeam(y: i32, body_top: i32, body_bottom: i32) -> bool {
-    y >= body_top && y < body_bottom
+/// **E09**：`(x, y)` 是否落在**可编辑正文**里（I-beam 的判据）。
+///
+/// # 为什么必须带 `x`（一条真 bug）
+///
+/// 旧实现只看 `y`：只要是「正文那一条带」就画 I-beam。于是侧栏（文件树 / 结果
+/// 列表 / 大纲）、预览面板、minimap、滚动条、标签栏空白、状态栏这些**都不是
+/// 可编辑文本**的地方，鼠标也是文本光标 —— 用户会以为「这里能选字」。
+///
+/// 现在的判据是一条**白名单**：先排除掉所有「盖在正文上但不属于正文」的矩形，
+/// 再看落点是否在正文的文字列里：
+///
+/// | 区域 | 光标 |
+/// |---|---|
+/// | 正文文字列（行号槽右侧、右栏左侧） | I-beam |
+/// | 行号槽 / 折叠条 | 箭头（它是 chrome，不是文字） |
+/// | 侧栏三选一（树 / 结果 / 大纲） | 箭头 |
+/// | 预览面板（自绘或 WebView） | 箭头 |
+/// | minimap / 垂直条 / 水平条 / 状态栏 / chrome 三行 | 箭头 |
+/// | 设置页 / 关窗对话框 | 箭头（模态页面里没有可拖选的文本） |
+///
+/// 几何全部取 `AppState` 里**上一帧真的画出去**的那些镜像 —— 与命中测试同源
+/// （「画在哪 = 点在哪 = 光标长什么样」）。这条只在 `WM_SETCURSOR` 上跑（鼠标
+/// 移动时才来一条消息），不在任何热路径上。
+fn cursor_is_ibeam(hwnd: HWND, x: i32, y: i32) -> bool {
+    let scale = projectdocs_platform::dpi_scale(hwnd);
+    let scale = if scale > 0.0 { scale } else { 1.0 };
+    let (_, h) = client_size(hwnd);
+    let body_top = chrome_body_top(hwnd);
+    let body_bottom = (h - view::scaled_status_bar_height(scale)).max(body_top);
+    let (_, _, gutter_w) = metrics(hwnd);
+    let left = left_edge_from_mirror().max(0);
+    let g = CursorGeometry {
+        body_top,
+        body_bottom,
+        text_left: left + gutter_w + view::scaled_text_left_pad(scale),
+        text_right: editor_right_now(hwnd).max(left),
+    };
+    // ① 纵向条带 + ⑤ 文字列：纯几何，先问（不碰锁）。
+    if !ibeam_in_geometry(&g, x, y) {
+        return false;
+    }
+    with_cell(|c| {
+        let Some(s) = c.state.as_ref() else {
+            // 状态还没建（首帧之前）：按旧口径（整条带）回答，光标不闪。
+            return true;
+        };
+        // ② 模态页面：整块客户区都不是文本。
+        if s.settings.is_some() || s.close_dialog.is_some() {
+            return false;
+        }
+        // ③ 盖在正文之上的面板（左栏三选一 + 右栏预览）。四个 `Layout` 各有
+        // 自己的 `Rect` 类型（`filetree::Rect` / `results::Rect` /
+        // `outline::Rect` / `preview::Rect`），所以逐个问「里面有没有这个点」。
+        if s.tree_last_layout
+            .panel
+            .is_some_and(|p| x >= p.left && x < p.right && y >= p.top && y < p.bottom)
+        {
+            return false;
+        }
+        if s.results_last_layout
+            .panel
+            .is_some_and(|p| p.contains(x, y))
+        {
+            return false;
+        }
+        if s.findall_last_layout
+            .panel
+            .is_some_and(|p| p.contains(x, y))
+        {
+            return false;
+        }
+        if s.outline_last_layout
+            .panel
+            .is_some_and(|p| p.contains(x, y))
+        {
+            return false;
+        }
+        if s.preview_last_layout
+            .panel
+            .is_some_and(|p| p.contains(x, y))
+        {
+            return false;
+        }
+        // ④ 右栏：minimap 与两条滚动条。
+        if s.minimap_rect.is_some_and(|r| r.contains(x, y)) {
+            return false;
+        }
+        if s.scrollbar_last.as_ref().is_some_and(|l| l.track.contains(x, y)) {
+            return false;
+        }
+        if s
+            .hscrollbar_last
+            .as_ref()
+            .is_some_and(|l| l.track.contains(x, y))
+        {
+            return false;
+        }
+        true
+    })
+}
+
+/// I-beam 判据的**纯几何输入**（不碰 `HWND` / `AppState`，因此可以在单测里喂）。
+///
+/// 全部是**物理像素**的客户区坐标 —— 与绘制、命中用的是同一套坐标。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct CursorGeometry {
+    /// 正文那一条带的上缘（= chrome 三行的下缘）。
+    body_top: i32,
+    /// 正文那一条带的下缘（= 状态栏上缘）。
+    body_bottom: i32,
+    /// 可编辑文字的**左**缘（行号槽 + 折叠条 + 左边距之后）。
+    text_left: i32,
+    /// 正文排版的**右**缘（minimap / 滚动条 / 预览之前）。
+    text_right: i32,
+}
+
+/// 纯判据：落点是否在「正文条带 ∩ 文字列」里。
+///
+/// 这一条回答的是「这个点**看起来**像不像可编辑的文字」；「这个点上盖着面板吗」
+/// 由 [`cursor_is_ibeam`] 的另一半回答（那需要读 `AppState` 的镜像）。
+fn ibeam_in_geometry(g: &CursorGeometry, x: i32, y: i32) -> bool {
+    y >= g.body_top && y < g.body_bottom && x >= g.text_left && x < g.text_right
+}
+
+/// **可拖动分隔条的光标**：落点在某条分隔条上时返回它该用的系统光标 id。
+///
+/// 两条分隔条：
+///
+/// | 分隔条 | 判据 | 光标 |
+/// |---|---|---|
+/// | 双视图分栏线 | `split::Layout::hit` 给出 `Divider`（几何与拖动同源） | 上下分栏 `IDC_SIZENS`、左右分栏 `IDC_SIZEWE` |
+/// | 编辑 / 预览分隔条 | 预览面板**左缘** ±4 dp 的竖带（且不是整窗预览） | `IDC_SIZEWE` |
+///
+/// 返回 `None` 表示「不在任何分隔条上」。调用方（`WM_SETCURSOR`）随后再问
+/// [`cursor_is_ibeam`] —— 分隔条那一带的语义是「拖它」，优先于「选字」。
+fn divider_cursor_at(hwnd: HWND, x: i32, y: i32) -> Option<windows::core::PCWSTR> {
+    use windows::Win32::UI::WindowsAndMessaging::{IDC_SIZENS, IDC_SIZEWE};
+    // ① 双视图分栏线（几何来自 `split::allocate`，与命中/拖动是同一份）。
+    if let Some((layout, _, _)) = split_geometry_now() {
+        if layout.hit(x, y) == crate::split::Hit::Divider {
+            let axis = with_cell(|c| {
+                c.state
+                    .as_ref()
+                    .and_then(|s| s.split.as_ref().map(|sp| sp.axis))
+            });
+            return Some(match axis {
+                Some(crate::split::Axis::Rows) => IDC_SIZENS,
+                _ => IDC_SIZEWE,
+            });
+        }
+    }
+    // ② 编辑 / 预览之间的那条分隔条（预览面板左缘）。整窗预览没有分隔条。
+    if preview_divider_hit(hwnd, x, y) {
+        return Some(IDC_SIZEWE);
+    }
+    None
+}
+
+/// **缺陷修复（预览与编辑区不可调比例）**：`(x, y)` 是否落在编辑 / 预览的分隔条上。
+///
+/// 判据只用一个数：**上一帧真的画出去**的预览面板左缘（`preview_last_layout`），
+/// 上下各放宽 4 dp。整窗预览（`full_window`）没有分隔条 —— 那时左边没有正文可调。
+///
+/// 三个消费者共用它：`WM_SETCURSOR`（给 `IDC_SIZEWE`）、`apply_click_button`
+/// （按下 = 开始拖动）、以及测试。几何与绘制同源，所以「看起来能拖的地方」
+/// 就是「真的能拖的地方」。
+fn preview_divider_hit(hwnd: HWND, x: i32, y: i32) -> bool {
+    if !preview_open() || pure_preview_open() {
+        return false;
+    }
+    let scale = projectdocs_platform::dpi_scale(hwnd);
+    let band = view::scale_px(4, if scale > 0.0 { scale } else { 1.0 }).max(2);
+    let hit = with_cell(|c| {
+        c.state.as_ref().is_some_and(|s| {
+            if s.preview_last_layout.full_window {
+                return false;
+            }
+            s.preview_last_layout.panel.is_some_and(|p| {
+                y >= p.top && y < p.bottom && (x - p.left).abs() <= band
+            })
+        })
+    });
+    // **诊断（`PDC_DEBUG_DIVIDER=1`）**：分隔条命中真的很难靠眼睛查（面板几何来自
+    // 「上一帧真的画出去」的那一份），所以留一条只在调试时打一行的出口。
+    if std::env::var_os("PDC_DEBUG_DIVIDER").is_some() {
+        let panel = with_cell(|c| c.state.as_ref().and_then(|s| s.preview_last_layout.panel));
+        dbg_log(&format!(
+            "divider: x={x} y={y} band={band} hit={hit} panel={panel:?}"
+        ));
+    }
+    hit
 }
 
 /// **E14**：窗口几何的持久化文本（`x y w h`）。
@@ -15848,8 +16077,35 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        WM_DWMCOMPOSITIONCHANGED => {
+            apply_dwm_frame(hwnd);
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_NCCALCSIZE => nccalc(hwnd, wparam, lparam),
         WM_NCHITTEST => nchittest(hwnd, lparam),
+        WM_NCACTIVATE => {
+            if chrome_mode_from_u8(CHROME_MODE.load(std::sync::atomic::Ordering::Relaxed))
+                == crate::chrome_mode::ChromeMode::Modern
+            {
+                // lParam=-1 让默认过程更新激活状态，但跳过一次非客户区重绘。
+                let result = unsafe { DefWindowProcW(hwnd, msg, wparam, LPARAM(-1)) };
+                apply_dwm_frame(hwnd);
+                result
+            } else {
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+        }
+        // modern 的客户区已经覆盖整窗，不能再让默认过程画系统 caption / frame。
+        // classic 保留系统标题栏与边框。
+        WM_NCPAINT | WM_NCUAHDRAWCAPTION | WM_NCUAHDRAWFRAME => {
+            if chrome_mode_from_u8(CHROME_MODE.load(std::sync::atomic::Ordering::Relaxed))
+                == crate::chrome_mode::ChromeMode::Modern
+            {
+                LRESULT(0)
+            } else {
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+        }
         // ── 修复（最大化按钮点击无效）：NC 区的按下 / 松开 / 移动 ──────────
         //
         // # 为什么会有这一段
@@ -15933,7 +16189,26 @@ unsafe extern "system" fn wnd_proc(
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
         }
-        WM_ERASEBKGND => LRESULT(1),
+        // **修复（窗口四周的白边）**：这里**真的擦**背景，不再骗系统。
+        //
+        // # 旧实现与它造成的现象
+        //
+        // 旧实现是 `LRESULT(1)`（"我擦过了"），而窗口类**没有背景刷**
+        // （`hbrBackground = NULL`，见 `platform::WindowClass::register`）。于是
+        // 「这一帧的 `draw_frame` 没有覆盖到」的客户区像素保留系统给的默认底色 ——
+        // 浅色主题下就是**白的**。用户看到的是「窗口四周有一圈白边，操作一下
+        // 有时候又消失了」（某次整窗重画正好把它盖住）。
+        //
+        // # 现在的做法与成本
+        //
+        // 用当前主题的**正文底色**填满失效区：一次 `FillRect`，面积就是这一帧本来
+        // 要画的面积（`WM_ERASEBKGND` 的 DC 已经被裁到失效区），量级与随后那次
+        // `draw_frame` 相同。收益是一条**不变量**：客户区的每个像素要么是这一帧画
+        // 出来的主题色，要么是主题底色 —— **绝不**露出系统默认色。
+        WM_ERASEBKGND => {
+            erase_background(hwnd, HDC(wparam.0 as *mut core::ffi::c_void));
+            LRESULT(1)
+        }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             // SAFETY: 由系统在本线程派发 WM_PAINT，hwnd 有效；
@@ -16598,7 +16873,7 @@ unsafe extern "system" fn wnd_proc(
             });
             LRESULT(0)
         }
-        // **E09**：正文区显示 I-beam（文本光标），其余客户区保持箭头。
+        // **E09**：正文文字列显示 I-beam（文本光标），其余客户区保持箭头。
         WM_SETCURSOR => {
             // **P6（重做）**：对话框开着时没有"文本区"这回事 —— 整个客户区都是箭头
             // （三个按钮不是可拖选的文本，I-beam 会让人以为能在对话框里选字）。
@@ -16613,11 +16888,20 @@ unsafe extern "system" fn wnd_proc(
                         && windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt)
                             .as_bool()
                 } {
-                    let (_, h) = client_size(hwnd);
-                    let scale = projectdocs_platform::dpi_scale(hwnd);
-                    let body_top = chrome_body_top(hwnd);
-                    let body_bottom = h - view::scaled_status_bar_height(scale);
-                    if cursor_is_ibeam(pt.y, body_top, body_bottom) {
+                    // **可拖动分隔条**：分栏线（±4 px 命中带）与预览分隔条上给
+                    // 缩放光标。它排在 I-beam 之前 —— 分隔条压在正文边缘上，
+                    // 那几像素的语义是「拖它」而不是「选字」。
+                    if let Some(id) = divider_cursor_at(hwnd, pt.x, pt.y) {
+                        // SAFETY: 两个 IDC_* 都是系统预置资源；SetCursor 只改本线程光标。
+                        unsafe {
+                            let _ = windows::Win32::UI::WindowsAndMessaging::SetCursor(Some(
+                                windows::Win32::UI::WindowsAndMessaging::LoadCursorW(None, id)
+                                    .unwrap_or_default(),
+                            ));
+                        }
+                        return LRESULT(1);
+                    }
+                    if cursor_is_ibeam(hwnd, pt.x, pt.y) {
                         // SAFETY: IDC_IBEAM 是系统资源；SetCursor 只改本线程光标。
                         unsafe {
                             let _ = windows::Win32::UI::WindowsAndMessaging::SetCursor(Some(
@@ -16708,6 +16992,12 @@ unsafe extern "system" fn wnd_proc(
             // 只在左键按着时算拖动：否则每次移动都会投一个请求、白白重排一屏。
             if (wparam.0 & 0x0001) != 0 {
                 let (x, y) = mouse_xy(lparam);
+                // **缺陷修复（预览与编辑区不可调比例）**：正在拖编辑 / 预览的分隔条。
+                // 与分栏线同一条纪律：这一次移动只改预览宽度，不扩选、不自动滚。
+                if with_cell(|c| c.state.as_ref().is_some_and(|s| s.preview_drag)) {
+                    post_request(ScrollOp::PreviewDividerDrag { x });
+                    return LRESULT(0);
+                }
                 // **切片 E3**：正在拖分栏线 —— 这一次移动只改分栏位置，不改选区。
                 //
                 // 它在所有其它拖动路径**之前**：分栏线是窗口级 chrome，拖动它
@@ -16757,7 +17047,19 @@ unsafe extern "system" fn wnd_proc(
                     ctrl,
                     shift,
                 });
-                post_request(ScrollOp::TabDragMove { x, y });
+                // **修复（拖选「不跟手」）**：只在**真的在拖标签**时才投这一条。
+                //
+                // `TabDragMove` 不可合并（`coalescible` 只认 `Scroll` 与
+                // `ClickAt{drag}`），而它夹在两条 `ClickAt` 之间就把「连续拖动可以
+                // 只留最后一条」这件优化**整个废掉**了 —— 于是每一条 `WM_MOUSEMOVE`
+                // 都要走一次完整重排 + 重绘，鼠标一快选区就追不上手。
+                if with_cell(|c| {
+                    c.state
+                        .as_ref()
+                        .is_some_and(|s| s.split_drag.is_some())
+                }) {
+                    post_request(ScrollOp::TabDragMove { x, y });
+                }
             }
             LRESULT(0)
         }
@@ -16788,14 +17090,22 @@ unsafe extern "system" fn wnd_proc(
                 // **E15**：菜单命令在抬起时执行（按下只记下按在哪一行）。
                 post_request(ScrollOp::MenuRelease { x: mx, y: my });
             }
-            with_cell(|c| {
+            let was_preview_drag = with_cell(|c| {
                 if let Some(s) = c.state.as_mut() {
                     s.scrollbar_drag = false;
                     s.hscrollbar_drag = false;
                     s.minimap_drag = false;
                     s.divider_drag = false;
+                    // **缺陷修复**：预览分隔条那一次拖动到此结束。
+                    std::mem::replace(&mut s.preview_drag, false)
+                } else {
+                    false
                 }
             });
+            if was_preview_drag {
+                // 写回设置 + 状态栏提示（要 `&mut WindowRun`，所以走邮箱）。
+                post_request(ScrollOp::PreviewDividerEnd);
+            }
             // SAFETY: 与上面的 `SetCapture` 配对。没抓过时调用也无害。
             unsafe {
                 let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
@@ -17296,6 +17606,19 @@ pub enum ScrollOp {
         /// 客户区 y。
         y: i32,
     },
+    /// **缺陷修复（预览与编辑区不可调比例）**：拖动编辑 / 预览之间那条分隔条。
+    ///
+    /// 只有 `x`：预览面板锚在**客户区右缘**（见 `preview::layout_in` 的文档），
+    /// 所以「手在哪」就决定「面板有多宽」，`y` 不参与。
+    ///
+    /// 为什么走邮箱而不是在窗口过程里直接改：改宽度要连带重排正文一屏
+    /// （列数变了 → 软换行按新宽度折），那条路径要 `&mut WindowRun`。
+    PreviewDividerDrag {
+        /// 客户区 x。
+        x: i32,
+    },
+    /// **缺陷修复**：预览分隔条拖动结束 —— 把新宽度写回设置并给一条状态栏提示。
+    PreviewDividerEnd,
     /// **批次 1.2（PLAN §3）**：`Ctrl+Tab` / `Ctrl+Shift+Tab` —— 循环切换标签。
     ///
     /// # 为什么带一个方向而不是「下 / 上」两个变体
@@ -17813,6 +18136,8 @@ fn menu_key_event(hwnd: HWND, vk: u16, ctrl: bool, shift: bool, alt: bool) -> Me
                     s.menu.focus = crate::menu::Focus::Popup(menu);
                     s.menu.bar_selected = menu;
                     s.menu.highlighted = crate::menu::first_enabled(&rows, 0, 1).unwrap_or(0);
+                    // 键盘打开：第一项画成选中态（鼠标打开则不画）。
+                    s.menu.highlight_shown = true;
                     s.menu.hover_row = None;
                     s.pending = DirtyRegion::menu_and_body();
                 }
@@ -17831,6 +18156,7 @@ fn menu_key_event(hwnd: HWND, vk: u16, ctrl: bool, shift: bool, alt: bool) -> Me
                     s.menu.focus = crate::menu::Focus::Popup(menu);
                     s.menu.bar_selected = menu;
                     s.menu.highlighted = crate::menu::first_enabled(&rows, 0, 1).unwrap_or(0);
+                    s.menu.highlight_shown = true;
                     s.menu.hover_row = None;
                     s.pending = DirtyRegion::menu_and_body();
                 }
@@ -17860,6 +18186,7 @@ fn menu_key_event(hwnd: HWND, vk: u16, ctrl: bool, shift: bool, alt: bool) -> Me
                 if let Some(s) = c.state.as_mut() {
                     s.menu.focus = crate::menu::Focus::MenuBar;
                     s.menu.highlighted = 0;
+                    s.menu.highlight_shown = true;
                     s.menu.hover_row = None;
                     s.pending = DirtyRegion::menu_and_body();
                 }
@@ -17872,6 +18199,7 @@ fn menu_key_event(hwnd: HWND, vk: u16, ctrl: bool, shift: bool, alt: bool) -> Me
                 if let Some(s) = c.state.as_mut() {
                     let n = crate::menu::MENUS.len() as i32;
                     s.menu.bar_selected = (s.menu.bar_selected as i32 + dir).rem_euclid(n) as usize;
+                    s.menu.highlight_shown = true;
                     s.pending = DirtyRegion::menu_only();
                 }
             });
@@ -17883,7 +18211,7 @@ fn menu_key_event(hwnd: HWND, vk: u16, ctrl: bool, shift: bool, alt: bool) -> Me
                 if let Some(s) = c.state.as_mut() {
                     let ctx = s.menu.freeze.unwrap_or_default();
                     let selected = s.menu.bar_selected;
-                    s.menu.open_popup(selected, ctx);
+                    s.menu.open_popup(selected, ctx, true);
                     s.pending = DirtyRegion::menu_and_body();
                 }
             });
@@ -17908,6 +18236,8 @@ fn menu_key_event(hwnd: HWND, vk: u16, ctrl: bool, shift: bool, alt: bool) -> Me
                     if let Some(next) = crate::menu::first_enabled(&rows, start, dir) {
                         s.menu.highlighted = next;
                     }
+                    // 键盘一动，选中态就显现（鼠标打开时它是藏着的）。
+                    s.menu.highlight_shown = true;
                     s.menu.hover_row = None;
                     s.pending = DirtyRegion::menu_and_body();
                 }
@@ -17930,6 +18260,7 @@ fn menu_key_event(hwnd: HWND, vk: u16, ctrl: bool, shift: bool, alt: bool) -> Me
                     s.menu.focus = crate::menu::Focus::Popup(next);
                     s.menu.bar_selected = next;
                     s.menu.highlighted = crate::menu::first_enabled(&rows, 0, 1).unwrap_or(0);
+                    s.menu.highlight_shown = true;
                     s.menu.hover_row = None;
                     s.pending = DirtyRegion::menu_and_body();
                 }
@@ -19537,7 +19868,11 @@ fn toggle_menu_bar(hwnd: HWND, run: &mut WindowRun) {
 }
 
 /// **阶段六批次 3**：展开第 `i` 个顶级菜单（`Alt+<助记>` / 点击 / `↓`）。
-fn open_menu_popup(hwnd: HWND, run: &mut WindowRun, menu: usize) {
+///
+/// `from_keyboard` 只影响一件事：**第一项画不画成选中态**（见
+/// [`crate::menu::MenuState::highlighted`]）。键盘打开画，鼠标点开不画 ——
+/// 「鼠标点开菜单，第一个菜单项就是选中的」正是用户在报的那条缺陷。
+fn open_menu_popup(hwnd: HWND, run: &mut WindowRun, menu: usize, from_keyboard: bool) {
     if run.chrome != crate::chrome_mode::ChromeMode::Modern {
         return;
     }
@@ -19545,7 +19880,7 @@ fn open_menu_popup(hwnd: HWND, run: &mut WindowRun, menu: usize) {
         .unwrap_or_else(|| command_context(run));
     with_cell(|c| {
         if let Some(s) = c.state.as_mut() {
-            s.menu.open_popup(menu, ctx);
+            s.menu.open_popup(menu, ctx, from_keyboard);
             s.menu.pressed = None;
             // 弹出层盖在正文上：正文那一片必须重画（否则旧位置会留下残影）。
             s.pending = DirtyRegion::menu_and_body();
@@ -20201,6 +20536,9 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
         }
         ScrollOp::ToggleSyncScroll => split_toggle_sync(hwnd, run),
         ScrollOp::DividerDrag { x, y } => divider_drag_move(hwnd, run, x, y),
+        // **缺陷修复**：预览分隔条。
+        ScrollOp::PreviewDividerDrag { x } => preview_divider_drag(hwnd, run, x),
+        ScrollOp::PreviewDividerEnd => preview_divider_end(hwnd, run),
         // **阶段六批次 2（FR-8.3.12）**：位置性快捷键。
         ScrollOp::ActivateTab(i) => {
             let n = run.documents.len();
@@ -20297,7 +20635,7 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
             let _ = menu_click(hwnd, run, x, y, false, true);
         }
         ScrollOp::MenuBar => toggle_menu_bar(hwnd, run),
-        ScrollOp::MenuOpen(menu) => open_menu_popup(hwnd, run, menu),
+        ScrollOp::MenuOpen(menu) => open_menu_popup(hwnd, run, menu, true),
         ScrollOp::RunCommand(command) => dispatch_command(hwnd, run, command),
         // ── 切片 A：Find All / Mark All / Bookmark / 历史 ───────────────
         ScrollOp::OpenFindAll => open_findall(hwnd, run),
@@ -20401,6 +20739,8 @@ fn cycle_theme(hwnd: HWND) {
         if theme_debug() {
             eprintln!("theme: {} ({})", name.ascii(), name.short());
         }
+        // **修复（白边）**：DWM 的窗口边框色跟着主题走。
+        apply_dwm_frame(hwnd);
         invalidate(hwnd, DirtyRegion::whole());
     }
 }
@@ -20905,6 +21245,11 @@ fn note_chrome_hover(hwnd: HWND, x: i32, y: i32) {
             };
             if s.menu.hover_row != row_hit {
                 s.menu.hover_row = row_hit;
+                // **鼠标一动，键盘的选中态就让位**（与系统菜单一致）：否则键盘
+                // 高亮那一行与 hover 那一行会同时画成「选中」，用户看到两行都亮着。
+                if row_hit.is_some() {
+                    s.menu.highlight_shown = false;
+                }
                 // **E15**：悬停禁用项时把「为什么不可用」写进状态栏。
                 s.menu_hint = match (s.menu.focus, row_hit) {
                     (crate::menu::Focus::Popup(menu), Some(row)) => s.menu.freeze.and_then(|ctx| {
@@ -21133,7 +21478,7 @@ fn menu_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, drag: bool, relea
         crate::menu::Focus::Document => {
             if let Some(menu) = bar_hit {
                 if !drag && !release {
-                    open_menu_popup(hwnd, run, menu);
+                    open_menu_popup(hwnd, run, menu, false);
                 }
                 return true;
             }
@@ -21142,7 +21487,7 @@ fn menu_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, drag: bool, relea
         crate::menu::Focus::MenuBar => {
             if let Some(menu) = bar_hit {
                 if !drag && !release {
-                    open_menu_popup(hwnd, run, menu);
+                    open_menu_popup(hwnd, run, menu, false);
                 }
             } else if !drag {
                 close_menu(hwnd);
@@ -21158,7 +21503,7 @@ fn menu_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, drag: bool, relea
                             close_menu(hwnd);
                         }
                     } else {
-                        open_menu_popup(hwnd, run, other);
+                        open_menu_popup(hwnd, run, other, false);
                     }
                 }
                 return true;
@@ -22058,7 +22403,9 @@ fn apply_click_button(
     if !drag && history_click(hwnd, run, x, y) {
         return;
     }
-    if findall_click(hwnd, run, x, y) {
+    // **修复（拖选「不跟手」）**：拖动时 Find All 侧栏也不接管落点
+    // （`findall_click` 只知道「点了哪一行」，所以判据放在调用点上）。
+    if !drag && findall_click(hwnd, run, x, y) {
         return;
     }
     // ── 切片 E3：分屏时先判「点在哪一个视图」─────────────────────────────
@@ -22146,6 +22493,24 @@ fn apply_click_button(
     if chrome_click(hwnd, run, x, y, drag) {
         return;
     }
+    // **缺陷修复（预览与编辑区不可调比例）**：编辑 / 预览之间那条分隔条。
+    //
+    // 放在 `preview_contains` **之前**：那条线压在预览面板的左缘上，而
+    // `preview_contains` 会把整个面板判成「预览点击」（吞掉），于是这条线永远
+    // 拿不到按下事件 —— 用户看到的正是「中间那条间隔动不了」。
+    if !drag && preview_divider_hit(hwnd, x, y) {
+        with_cell(|c| {
+            if let Some(s) = c.state.as_mut() {
+                s.preview_drag = true;
+            }
+        });
+        // 抓住鼠标：拖到预览外面（甚至窗口外）再松开也能收到抬起。
+        // SAFETY: hwnd 是本线程的窗口。
+        unsafe {
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(hwnd);
+        }
+        return;
+    }
     // **B08**：预览、搜索条、状态栏都是覆盖层；点击不能穿透到正文。
     if preview_contains(run, x, y) {
         if !drag {
@@ -22199,7 +22564,8 @@ fn apply_click_button(
     //
     // 命中用的是**上一帧真的画出去**的几何（`AppState::results_last_layout`）——
     // 与标签栏 / 侧边栏 / 浮层同一条纪律：用户点的是他眼睛看到的那个矩形。
-    if run.results.is_some() {
+    // **修复（拖选「不跟手」）**：拖动时侧栏不接管落点（理由见上面 tree 那段）。
+    if run.results.is_some() && !drag {
         let layout = with_cell(|c| {
             c.state
                 .as_ref()
@@ -22228,7 +22594,8 @@ fn apply_click_button(
     //
     // 命中用的是**上一帧真的画出去**的几何（`AppState::outline_last_layout`）——
     // 与标签栏 / 侧边栏 / 结果列表 / 浮层同一条纪律：用户点的是他眼睛看到的那个矩形。
-    if run.outline.is_some() {
+    // **修复（拖选「不跟手」）**：拖动时大纲侧栏不接管落点（理由见下面 tree 那段）。
+    if run.outline.is_some() && !drag {
         let layout = with_cell(|c| {
             c.state
                 .as_ref()
@@ -22264,29 +22631,39 @@ fn apply_click_button(
     //
     // 拖动（`drag == true`）时**不**处理：与标签栏同一条理由（拖选正文时
     // 鼠标可能经过侧边栏，那时展开一个目录会让正在拖的选区凭空消失）。
+    // **修复（拖选「不跟手」：向左拖到侧栏就断）**：拖动时侧栏与标签栏**不接管**。
+    //
+    // 旧实现在 `drag == true` 时也对侧栏 / 标签栏做命中，命中面板就 `return`
+    // （「吞掉」）。于是从右往左拖、指针越过正文左缘进入侧栏那一刻，选区就
+    // **停住不动**了 —— 用户看到的是「往左拖不跟手」，而往右拖（只会在行尾停住）
+    // 完全正常。现在拖动时跳过这两个面板的命中，落点继续交给正文：`lx` 为负时
+    // 命中函数会夹到第 0 列（拖到行首之外 = 选到行首），与所有编辑器的行为一致。
+    let dragging = drag;
     let tree_layout = with_cell(|c| {
         c.state
             .as_ref()
             .map(|s| s.tree_last_layout.clone())
             .unwrap_or_default()
     });
-    if tree_layout.panel.is_some_and(|panel| panel.contains(x, y)) {
+    if !dragging && tree_layout.panel.is_some_and(|panel| panel.contains(x, y)) {
         set_navigation_focus(run, NavigationFocus::Tree);
         refresh_tree(run);
     }
-    match crate::filetree::hit_test(&tree_layout, x, y) {
-        crate::filetree::TreeHit::Row(i) => {
-            // **E18**：双击只算一次。`WM_LBUTTONDOWN` 会对第一击和第二击各发一次；
-            // 两次都 toggle 会让目录「展开又立刻收起」，净效果等于没反应。
-            if !drag && tree_click_should_toggle(clicks) {
-                // **切片 G3**：`Shift+单击` = 打开并进入纯预览页。
-                tree_click_with(hwnd, run, i, shift);
+    if !dragging {
+        match crate::filetree::hit_test(&tree_layout, x, y) {
+            crate::filetree::TreeHit::Row(i) => {
+                // **E18**：双击只算一次。`WM_LBUTTONDOWN` 会对第一击和第二击各发一次；
+                // 两次都 toggle 会让目录「展开又立刻收起」，净效果等于没反应。
+                if !drag && tree_click_should_toggle(clicks) {
+                    // **切片 G3**：`Shift+单击` = 打开并进入纯预览页。
+                    tree_click_with(hwnd, run, i, shift);
+                }
+                return;
             }
-            return;
+            // 面板里的空白 / 标题条：吞掉（与标签栏的 `Gap` 同一条理由）。
+            crate::filetree::TreeHit::Gap => return,
+            crate::filetree::TreeHit::None => {}
         }
-        // 面板里的空白 / 标题条：吞掉（与标签栏的 `Gap` 同一条理由）。
-        crate::filetree::TreeHit::Gap => return,
-        crate::filetree::TreeHit::None => {}
     }
     // **批次 1.2**：标签栏优先。几何取自 `AppState::tabs_last_layout` —— 那是
     // **上一帧真的画出去**的那份（见该字段的文档：用户点的是他眼睛看到的标签）。
@@ -22300,9 +22677,12 @@ fn apply_click_button(
             .map(|s| s.tabs_last_layout.clone())
             .unwrap_or_default()
     });
-    match crate::tabbar::hit_test(&tabs_layout, x, y) {
-        crate::tabbar::Hit::Tab(i) => {
-            if !drag {
+    // **修复（拖选「不跟手」）**：拖动时不接受标签栏命中 —— 落点继续交给正文，
+    // 于是「从下往上拖到标签栏那一条」时选区的头仍然跟着手走（旧实现直接
+    // `return` 吞掉，选区当场停住）。
+    if !drag {
+        match crate::tabbar::hit_test(&tabs_layout, x, y) {
+            crate::tabbar::Hit::Tab(i) => {
                 // **切片 E3**：分屏时标签栏的下标是**视图内**的下标，先翻成文档下标。
                 if let Some(doc) = live_strip_doc(run, i) {
                     activate_document(hwnd, run, doc);
@@ -22310,19 +22690,17 @@ fn apply_click_button(
                         start_pane_tab_drag(hwnd, run, pane, doc, x, y);
                     }
                 }
+                return;
             }
-            return;
-        }
-        crate::tabbar::Hit::Close(i) => {
-            if !drag {
+            crate::tabbar::Hit::Close(i) => {
                 if let Some(doc) = live_strip_doc(run, i) {
                     request_close_tab_at(hwnd, run, doc);
                 }
+                return;
             }
-            return;
+            crate::tabbar::Hit::Gap => return,
+            crate::tabbar::Hit::None => {}
         }
-        crate::tabbar::Hit::Gap => return,
-        crate::tabbar::Hit::None => {}
     }
     set_navigation_focus(run, NavigationFocus::Document);
     refresh_tree(run);
@@ -22544,6 +22922,14 @@ fn apply_click_button(
         ) else {
             return;
         };
+        // **修复（拖选「不跟手」）**：落点没变就什么都别做。
+        //
+        // 拖动时鼠标每秒能给上千条 `WM_MOUSEMOVE`，而绝大多数落在**同一个字符**
+        // 上。旧实现每一条都往下走（重排一屏 + 标脏 + 重绘），主线程被这些
+        // 「结果完全相同」的帧占满，鼠标一快选区就落后。
+        if pure.head == ed.editor.caret.head {
+            return;
+        }
         ed.editor.caret.head = pure.head;
         ed.editor.caret.goal = None;
     } else if shift {
@@ -25943,6 +26329,90 @@ fn divider_drag_move(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32) {
     invalidate(hwnd, DirtyRegion::whole());
 }
 
+/// **缺陷修复（预览与编辑区不可调比例）**：`WM_MOUSEMOVE` 里那一次拖动。
+///
+/// # 几何
+///
+/// 预览面板锚在**客户区右缘**（`preview::layout_in`），所以指针的 `x` 就是面板
+/// 左缘：`want_px = client_w − x`。逻辑宽度（96 DPI 的「v96」）再交给
+/// [`crate::preview::set_panel_width`] 夹紧（240–900），因此拖到极端也不会把
+/// 正文挤没 —— 与设置页 `preview.width` 是**同一个**夹紧点。
+///
+/// # 为什么还要重排正文
+///
+/// 预览变宽 = 正文变窄，而正文的可排版列数跟着变（软换行按列折行、水平条的比例
+/// 分母也变）。`rebuild_live_for_split` 是现成的「按当前客户区几何重排活视图一屏」，
+/// 分屏与单视图都走它（`live_body_height_for` / `body_columns` 内部已分叉）。
+fn preview_divider_drag(hwnd: HWND, run: &mut WindowRun, x: i32) {
+    if run.preview.is_none() {
+        return;
+    }
+    let scale = projectdocs_platform::dpi_scale(hwnd);
+    let scale = if scale > 0.0 { scale } else { 1.0 };
+    let (w, _) = client_size(hwnd);
+    let left = left_edge_from_mirror().max(0);
+    let clamped = preview_width_for_pointer(w, left, x, scale);
+    if crate::preview::panel_width_setting() == clamped {
+        return;
+    }
+    crate::preview::set_panel_width(clamped);
+    // 预览内容按新宽度重排（折行宽度变了），右栏几何（minimap / 滚动条）也跟着变。
+    refresh_preview(run);
+    refresh_minimap(hwnd, run);
+    // 正文列数变了 → 重排活视图一屏。
+    rebuild_live_for_split(hwnd, run);
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.pending = DirtyRegion::whole();
+        }
+    });
+    invalidate(hwnd, DirtyRegion::whole());
+}
+
+/// **缺陷修复**：指针的 `x` → 预览面板的**逻辑宽度**（96 DPI 的 v96）。
+///
+/// 面板锚在客户区右缘（`preview::layout_in`），所以「手在哪」就是「面板左缘在哪」：
+/// `want_px = client_w − x`（x 不小于正文左缘，否则预览会盖住侧栏），再除以缩放换回
+/// v96，最后夹进 `MIN_PANEL_WIDTH..=MAX_PANEL_WIDTH` —— **与设置页 `preview.width`
+/// 是同一个夹紧点**（`preview::set_panel_width` 内部还会再夹一次，两处同值）。
+///
+/// 抽成纯函数是为了能在单测里钉住三个边界（太窄 / 太宽 / 指针跑到窗口外），
+/// 不必开窗口，也不必碰进程级的 `PANEL_WIDTH_SETTING`。
+fn preview_width_for_pointer(client_w: i32, left: i32, x: i32, scale: f32) -> i32 {
+    let scale = if scale > 0.0 { scale } else { 1.0 };
+    let want_px = (client_w - x.max(left)).max(0);
+    ((want_px as f32 / scale).round() as i32)
+        .clamp(crate::preview::MIN_PANEL_WIDTH, crate::preview::MAX_PANEL_WIDTH)
+}
+
+/// **缺陷修复**：预览分隔条拖动结束 —— 把宽度写回设置，并在状态栏说一句。
+///
+/// 写盘走**与设置页同一条**通道（`settings_store::Store::set`），所以「拖出来的宽度」
+/// 与「页面上改的宽度」是同一个键、同一份夹紧、同一次原子写回；下次启动
+/// `set_panel_width(prefs.preview_width)` 读到的就是它。
+fn preview_divider_end(hwnd: HWND, run: &mut WindowRun) {
+    let width = crate::preview::panel_width_setting();
+    // 拖动已经改了运行时值 —— 这里只负责持久化与反馈。
+    let mut saved = false;
+    if let Some(spec) = crate::settings_schema::spec("preview.width") {
+        if let Some(store) = run.settings_store.as_mut() {
+            saved = store
+                .set(spec, &crate::settings_schema::Value::Int(width.max(0) as u32))
+                .is_ok();
+        }
+    }
+    set_save_status(Some(if saved {
+        format!("预览宽度已保存：{width}（设置项 preview.width）")
+    } else {
+        format!("预览宽度：{width}（只对本窗口生效）")
+    }));
+    repaint_status_bar(hwnd);
+    // 设置页开着时页面上的值也要跟着变（同一条「页面与真值不分叉」纪律）。
+    if run.settings.is_some() {
+        refresh_settings(hwnd, run);
+    }
+}
+
 /// 当前分屏的活视图（`None` = 单视图）。
 fn split_live_pane() -> Option<crate::split::Pane> {
     with_cell(|c| c.state.as_ref().and_then(|s| s.split.as_ref().map(|p| p.live)))
@@ -27825,7 +28295,11 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
                 Some(view::PopupStrip {
                     layout,
                     rows,
-                    highlighted: menu_state.highlighted,
+                    // **鼠标打开不预选第一项**：只有键盘（`Alt+F` / `↑↓`）才把
+                    // `highlighted` 画成选中态。见 `MenuState::highlighted` 的注释。
+                    highlighted: menu_state
+                        .highlight_shown
+                        .then_some(menu_state.highlighted),
                     hover_row: menu_state.hover_row,
                 })
             }
@@ -29683,7 +30157,125 @@ fn wheel_steps(delta: i32, accum: &mut i32) -> i32 {
     steps
 }
 
+/// **修复（窗口四周的白边）**：对齐 DWM 边框色、关掉圆角，并收缩玻璃框架。
+///
+/// # 为什么一定要这一笔
+///
+/// `modern` chrome 的窗口是 `WS_POPUP | WS_THICKFRAME`，客户区覆盖整窗
+/// （`WM_NCCALCSIZE` 返回 0）。Windows 11 的 DWM 仍然会在窗口四周画它自己的
+/// **1 px 边框 + 圆角**；边框色取自系统主题（浅色下接近纯白），于是深色主题的
+/// 编辑器四周就有一圈白边。把 `DWMWA_BORDER_COLOR` 设成**当前主题的 chrome 底色**
+/// 之后，那一圈在视觉上与自绘的标题行连成一片；`DWMWCP_DONOTROUND` 再去掉圆角
+/// （自绘 UI 的矩形都是直角，圆角会把四个角的像素啃掉一块）。thick frame 还会在
+/// GDI 客户区外圈留下玻璃带，所以显式启用 NC rendering，并只把顶部 1 px 框架扩进
+/// 客户区来保留阴影；左右与底部不保留玻璃带。
+///
+/// # 什么时候调
+///
+/// 建窗后、显示后、每次换主题，以及激活 / DWM 合成状态变化时。调用都不在逐帧热路径上。
+///
+/// 失败（老系统没有这个属性 / dwmapi 返回 `E_INVALIDARG`）时**静默跳过**：
+/// 白边是观感问题，不该让一次换主题失败。
+fn apply_dwm_frame(hwnd: HWND) {
+    use windows::Win32::Graphics::Dwm::{
+        DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMNCRP_ENABLED, DWMWA_BORDER_COLOR,
+        DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+    };
+    use windows::Win32::UI::Controls::MARGINS;
+    let colour = with_cell(|c| {
+        c.state
+            .as_ref()
+            .map(|s| s.theme_now().ui.chrome_bg)
+            .unwrap_or_else(|| crate::theme::ThemeName::DEFAULT.theme().ui.chrome_bg)
+    });
+    let corner = DWMWCP_DONOTROUND;
+    let rendering = DWMNCRP_ENABLED;
+    // 只把顶部 1 px 玻璃扩进客户区以保留 DWM 阴影；其余三边不保留玻璃带。
+    let margins = MARGINS {
+        cxLeftWidth: 0,
+        cxRightWidth: 0,
+        cyTopHeight: 1,
+        cyBottomHeight: 0,
+    };
+    // SAFETY: hwnd 是本线程窗口；属性指针与 margins 都指向本栈帧，长度按实际类型报。
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            &colour as *const u32 as *const core::ffi::c_void,
+            core::mem::size_of::<u32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner as *const _ as *const core::ffi::c_void,
+            core::mem::size_of::<i32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_NCRENDERING_POLICY,
+            &rendering as *const _ as *const core::ffi::c_void,
+            core::mem::size_of::<i32>() as u32,
+        );
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+    }
+}
+
+/// **修复（窗口四周的白边）**：把客户区（严格说是 `WM_ERASEBKGND` 那个 DC 的失效区）
+/// 填成当前主题的正文底色。
+///
+/// 见 `WM_ERASEBKGND` 分支的注释：这一笔的唯一职责是「绝不让系统默认色露出来」。
+/// 主题还没建（首帧之前）或 GDI 失败时**静默跳过** —— 之后那一帧 `draw_frame`
+/// 会把该画的都画上，这里失败不该让窗口过程返回任何错误。
+fn erase_background(hwnd: HWND, hdc: HDC) {
+    use windows::Win32::Foundation::COLORREF;
+    use windows::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject, FillRect, HGDIOBJ};
+    use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+    let colour = with_cell(|c| {
+        c.state
+            .as_ref()
+            .map(|s| s.theme_now().ui.bg)
+            .unwrap_or_else(|| crate::theme::ThemeName::DEFAULT.theme().ui.bg)
+    });
+    let mut r = RECT::default();
+    // SAFETY: hwnd 是本线程窗口；hdc 由系统在 WM_ERASEBKGND 里给出；刷子在返回前删除。
+    unsafe {
+        if GetClientRect(hwnd, &mut r).is_err() {
+            return;
+        }
+        let brush = CreateSolidBrush(COLORREF(colour));
+        if brush.0.is_null() {
+            return;
+        }
+        let _ = FillRect(hdc, &r, brush);
+        let _ = DeleteObject(HGDIOBJ(brush.0));
+    }
+}
+
+/// **缺陷修复（滚轮方向与系统直觉相反）**：把 `GET_WHEEL_DELTA_WPARAM` 的滚格数
+/// 翻成本项目的滚动语义（**正 = 朝内容尾走**）。
+///
+/// Win32 的约定是「向前滚（远离用户）为正」，而 `ScrollRequest::Lines` / 侧栏 /
+/// 预览 / 设置页的约定是「正 = 朝内容尾走」。两者**相反**，所以这里取一次负号 ——
+/// 抽成函数是为了让「符号只有一处」并且能在单测里钉住（见
+/// `wheel_steps_are_flipped_back_to_scroll_convention`）。
+///
+/// `Ctrl+滚轮`（缩放）**不**经过这里：放大缩小不是滚动，向前滚 = 放大。
+fn wheel_scroll_direction(steps: i32) -> i32 {
+    -steps
+}
+
 /// `WM_MOUSEWHEEL`：`GET_WHEEL_DELTA_WPARAM(wparam)` 的正负决定方向。
+///
+/// # 符号（Windows 约定，别再翻）
+///
+/// `GET_WHEEL_DELTA_WPARAM` 在**向前滚**（远离用户、屏幕上的内容应当往下走）时
+/// 是 **正数**；而 [`crate::scroll::ScrollRequest::Lines`] 的约定是「正 = 视图朝
+/// 文件尾走」。两者**相反**，所以这里取一次负号。
+///
+/// 漏掉这一步的症状正是「滚轮方向和系统直觉相反」：向前滚滚轮，正文却往文件头
+/// 走。`Alt+Z` 的软换行、`Shift+滚轮` 的横向、侧栏 / 预览的 [`wheel_lines`] 全部
+/// 走同一条约定，所以负号只出现在这两个函数里（一处一处翻会漏）。
 fn wheel_request(wparam: WPARAM) -> Option<crate::scroll::ScrollRequest> {
     let raw = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
     if raw == 0 {
@@ -29695,6 +30287,7 @@ fn wheel_request(wparam: WPARAM) -> Option<crate::scroll::ScrollRequest> {
             .map(|s| wheel_steps(raw, &mut s.wheel_accum))
             .unwrap_or(0)
     });
+    let lines = wheel_scroll_direction(lines);
     (lines != 0).then_some(crate::scroll::ScrollRequest::Lines(lines))
 }
 
@@ -32018,11 +32611,87 @@ mod tests {
     }
 
     #[test]
-    fn ibeam_cursor_covers_body_only() {
-        // **E09**：正文区（含行号槽）是 I-beam；标题行/状态栏不是。
-        assert!(cursor_is_ibeam(40, 28, 572));
-        assert!(!cursor_is_ibeam(20, 28, 572));
-        assert!(!cursor_is_ibeam(580, 28, 572));
+    fn wheel_steps_are_flipped_back_to_scroll_convention() {
+        // **缺陷修复（滚轮方向反了）**：`GET_WHEEL_DELTA_WPARAM` 向前滚是**正数**，
+        // 而 `ScrollRequest::Lines` 的正数是「朝内容尾走」。两者相反，所以
+        // `wheel_request` / `wheel_lines` 都要翻一次符号。
+        //
+        // 造红方式：把 `wheel_scroll_direction` 里的负号删掉 —— 向前滚滚轮，正文
+        // 就往文件头走（用户报的正是这条）。
+        assert_eq!(wheel_scroll_direction(3), -3, "向前滚三格 = 视图朝文件头走");
+        assert_eq!(wheel_scroll_direction(-3), 3, "向后滚三格 = 视图朝文件尾走");
+        assert_eq!(wheel_scroll_direction(0), 0);
+        // 与 `wheel_steps` 的组合：raw=120（一格向前）→ steps=1 → 方向 -1。
+        let mut acc = 0;
+        assert_eq!(
+            wheel_scroll_direction(wheel_steps(120, &mut acc)),
+            -1,
+            "一格向前 = 向上滚一行"
+        );
+        assert_eq!(acc, 0);
+    }
+
+    #[test]
+    fn preview_divider_band_is_four_dp_either_side_of_the_panel_edge() {
+        // **缺陷修复（预览与编辑区不可调比例）**：命中带 = 面板左缘 ±4 dp。
+        //
+        // 这条只测几何那一半（`with_cell` 的部分需要真状态）：`preview_width_for_pointer`
+        // 是纯函数，三个边界一起钉住。
+        //
+        // 1000 宽的客户区、正文左缘 0、缩放 1.0：
+        assert_eq!(preview_width_for_pointer(1000, 0, 500, 1.0), 500);
+        // 指针贴右缘 → 太窄 → 夹到 MIN（240）。
+        assert_eq!(
+            preview_width_for_pointer(1000, 0, 990, 1.0),
+            crate::preview::MIN_PANEL_WIDTH
+        );
+        // 指针贴左缘 → 太宽 → 夹到 MAX（900）。
+        assert_eq!(
+            preview_width_for_pointer(1000, 0, 0, 1.0),
+            crate::preview::MAX_PANEL_WIDTH
+        );
+        // 指针跑到窗口外（负数 / 远超右缘）：仍然落在夹紧区间里，不 panic。
+        assert_eq!(
+            preview_width_for_pointer(1000, 0, -50, 1.0),
+            crate::preview::MAX_PANEL_WIDTH
+        );
+        assert_eq!(
+            preview_width_for_pointer(1000, 0, 5000, 1.0),
+            crate::preview::MIN_PANEL_WIDTH
+        );
+        // 侧栏开着（正文左缘 200）时面板不能盖住侧栏：x < left 按 left 算。
+        assert_eq!(preview_width_for_pointer(1000, 200, 100, 1.0), 800);
+        // 200% DPI：同样的物理指针位置 → 逻辑宽度减半。
+        assert_eq!(preview_width_for_pointer(2000, 0, 1000, 2.0), 500);
+    }
+
+    #[test]
+    fn ibeam_covers_the_text_columns_only() {
+        // **E09 → 缺陷修复**：I-beam 现在有**两条**判据 —— 正文条带（y）与文字列（x）。
+        // 旧版只看 y，于是「侧栏 / 预览 / minimap / 滚动条 / 行号槽」上的鼠标也是
+        // 文本光标。这里钉住纯几何的那一半：
+        //
+        //   body = 28..572（chrome 之下、状态栏之上）
+        //   文字列 = 60..1000（行号槽 + 左边距之后）
+        let g = CursorGeometry {
+            body_top: 28,
+            body_bottom: 572,
+            text_left: 60,
+            text_right: 1000,
+        };
+        // 正文中间：是。
+        assert!(ibeam_in_geometry(&g, 500, 300));
+        // 行号槽（x < 60）：不是 —— 那是 chrome。
+        assert!(!ibeam_in_geometry(&g, 40, 300));
+        // chrome 三行（y < 28）与状态栏（y >= 572）：不是。
+        assert!(!ibeam_in_geometry(&g, 500, 20));
+        assert!(!ibeam_in_geometry(&g, 500, 572));
+        // 右栏（x >= 1000，minimap / 滚动条）：不是。
+        assert!(!ibeam_in_geometry(&g, 1010, 300));
+        // 边界是左闭右开的（与所有命中矩形同一条约定）。
+        assert!(ibeam_in_geometry(&g, 60, 28));
+        assert!(!ibeam_in_geometry(&g, 1000, 28));
+        assert!(!ibeam_in_geometry(&g, 60, 572));
     }
 
     #[test]
@@ -34628,8 +35297,11 @@ mod tests {
         use crate::settings_page::Action;
         run_op(hwnd, &mut run, ScrollOp::Settings(Action::Move(1)));
         assert_eq!(run.settings.as_ref().unwrap().selected(), 1);
-        // 滚轮向下（`SettingsScroll(-1)`）= 选中项向后 3 项。
-        run_op(hwnd, &mut run, ScrollOp::SettingsScroll(-1));
+        // 滚轮向下（`SettingsScroll(1)`）= 选中项向后 3 项。
+        //
+        // **符号**：与正文 / 侧栏 / 预览**同一条约定** —— 正数 = 朝列表尾走
+        // （`wheel_lines` 已经把 `GET_WHEEL_DELTA_WPARAM` 翻过来了）。
+        run_op(hwnd, &mut run, ScrollOp::SettingsScroll(1));
         assert_eq!(
             run.settings.as_ref().unwrap().selected(),
             1 + wheel_lines_of(&run) as usize
@@ -46173,6 +46845,10 @@ fn screen_to_client(hwnd: HWND, lparam: LPARAM) -> (i32, i32) {
 /// 与 [`wheel_request`] 的区别：那个把格数折成 `ScrollRequest`（正文的三种粒度），
 /// 这个只要一个整数（侧边栏只有「从第几行开始画」一种粒度）。
 /// 小于一格（触控板）按符号算 1 —— 与 `wheel_request` 同一条处理。
+///
+/// **符号与 [`wheel_request`] 同一条约定**：`GET_WHEEL_DELTA_WPARAM` 向前滚是正数，
+/// 而所有消费者（侧栏 / 结果列表 / 大纲 / 预览 / `Shift+滚轮` 的横向）都把正数当
+/// 「朝内容尾走」，所以这里同样取一次负号。
 fn wheel_lines(wparam: WPARAM) -> Option<i32> {
     let raw = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
     if raw == 0 {
@@ -46184,6 +46860,7 @@ fn wheel_lines(wparam: WPARAM) -> Option<i32> {
             .map(|s| wheel_steps(raw, &mut s.wheel_accum))
             .unwrap_or(0)
     });
+    let lines = wheel_scroll_direction(lines);
     (lines != 0).then_some(lines)
 }
 

@@ -300,7 +300,7 @@ fn popup_band(w: i32, h: i32, menu: usize, ctx: &crate::commands::CommandContext
     b.popup = Some(PopupStrip {
         layout,
         rows,
-        highlighted: usize::MAX,
+        highlighted: Some(usize::MAX),
         hover_row: None,
     });
     b
@@ -758,10 +758,10 @@ fn chrome_layout_rects_are_the_same_ones_the_band_carries() {
     assert!(!expected.is_empty());
 }
 
-/// **阶段六批次 3（FR-8.4.1 / 8.4.2）**：菜单栏六项真的被画出来，且
+/// **阶段六批次 3（FR-8.4.1 / 8.4.2）**：菜单栏每一项真的被画出来（数量 = `MENUS.len()`），且
 /// 活动项 / hover 项各自的底色与普通项不同。
 #[test]
-fn menu_bar_paints_six_labels_and_active_and_hover_backgrounds() {
+fn menu_bar_paints_one_label_per_menu_and_active_and_hover_backgrounds() {
     let theme = Theme::ALL[0];
     let status = to_wide("ok");
     let rows = vec![row("hello")];
@@ -770,7 +770,11 @@ fn menu_bar_paints_six_labels_and_active_and_hover_backgrounds() {
     let (canvas, stats) = render(&frame, 640, 400);
 
     assert_eq!(stats.menu_h, 24, "菜单栏 24 px（96 DPI）");
-    assert_eq!(stats.menu_items_drawn, 6, "六个顶级菜单项都要画");
+    assert_eq!(
+        stats.menu_items_drawn,
+        crate::menu::MENUS.len(),
+        "每个顶级菜单项都要画"
+    );
     let chrome_bg = rgb(theme.ui.chrome_bg);
     let active_bg = rgb(theme.ui.chrome_active_bg);
     let hover_bg = rgb(theme.ui.chrome_hover_bg);
@@ -922,7 +926,7 @@ fn tab_popup_band(w: i32, h: i32, ctx: &crate::commands::CommandContext) -> crat
     b.popup = Some(PopupStrip {
         layout,
         rows,
-        highlighted: usize::MAX,
+        highlighted: Some(usize::MAX),
         hover_row: None,
     });
     b
@@ -1035,7 +1039,7 @@ fn body_popup_band(w: i32, h: i32, ctx: &crate::commands::CommandContext) -> cra
     b.popup = Some(PopupStrip {
         layout,
         rows,
-        highlighted: usize::MAX,
+        highlighted: Some(usize::MAX),
         hover_row: None,
     });
     b
