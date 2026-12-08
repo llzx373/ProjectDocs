@@ -4781,15 +4781,24 @@ fn apply_setting_live(
         }
         // **P4**：退出时记住窗口位置 / 尺寸。
         ("window.remember_geometry", Value::Bool(on)) => set_remember_geometry(*on),
-        // **P4**：侧栏是否显示隐藏文件（丢掉已建的树，下一次展开就重读）。
+        // **P4**：侧栏是否显示隐藏文件（丢掉已建的树，下一次展开就重读；
+        // 侧边栏开着时立刻重建，见 `rebuild_tree_now`）。
         ("sidebar.show_hidden", Value::Bool(on)) => {
             crate::filetree::set_show_hidden(*on);
-            run.tree = None;
-            run.tree_scroll = 0;
-            invalidate(hwnd, DirtyRegion::whole());
+            rebuild_tree_now(hwnd, run);
         }
         // **P4**：文件树 / 大纲的数据项。
-        ("tree.respect_gitignore", Value::Bool(on)) => crate::traverse::set_respect_gitignore(*on),
+        //
+        // **F1-1**：`tree.respect_gitignore` 现在**真的**影响文件树，所以它与
+        // `sidebar.show_hidden` 走同一条路（`rebuild_tree_now`）：先把全局开关翻掉，
+        // 再把建好的树丢掉；侧边栏开着时**立刻重建**，于是「改完立刻看见」不需要
+        // 用户按两次 `Ctrl+B`。只翻开关不丢树的话，用户会看到「设置改了、树没变」——
+        // 那正是「假装接线」的样子。
+        ("tree.respect_gitignore", Value::Bool(on)) => {
+            crate::traverse::set_respect_gitignore(*on);
+            rebuild_tree_now(hwnd, run);
+        }
+
         ("outline.max_bytes", Value::Int(n)) => crate::outline::set_max_bytes_mb(*n as usize),
         // **P4**：链式查询的预算。
         ("search.project_max_files", Value::Int(n)) => {
@@ -27421,6 +27430,29 @@ fn toggle_sidebar(hwnd: HWND, run: &mut WindowRun) {
     invalidate(hwnd, DirtyRegion::whole());
 }
 
+/// 丢掉并（若侧边栏开着）**立刻重建**文件树。
+///
+/// # 为什么不是「只把 `run.tree` 置 `None`」
+///
+/// 置 `None` 是「下一次展开按新值读」的意思；但侧边栏**开着**时那样做会让面板
+/// 直接空掉 —— 用户改了设置、树没了、要按两次 `Ctrl+B` 才回来。凡是「改完立即生效」
+/// 的树设置（`sidebar.show_hidden` / F1-1 的 `tree.respect_gitignore`）都走这里：
+/// 侧边栏关着 = 只丢（零 IO），开着 = 丢掉再建一次（这一次读盘是**用户刚才的要求**
+/// 换来的，不是启动路径上的顺手扫描）。
+fn rebuild_tree_now(hwnd: HWND, run: &mut WindowRun) {
+    run.tree = None;
+    run.tree_scroll = 0;
+    run.tree_selected = None;
+    if run.sidebar_open {
+        let mut tree = tree_for_workspace(run);
+        tree.open(&crate::filetree::RealFs);
+        run.tree = Some(tree);
+        sync_tree_watch(run);
+        refresh_tree(run);
+    }
+    invalidate(hwnd, DirtyRegion::whole());
+}
+
 /// 文件树、快速打开和项目搜索共用的窗口级根；切换标签不改变它。
 ///
 /// 初始根来自第一个文件的父目录；显式改根由 C04 接入。
@@ -37881,6 +37913,55 @@ mod tests {
             .unwrap()
             .contains("outline.max_bytes=2"));
         assert_eq!(crate::outline::max_bytes(), 2 << 20);
+        drop(gate);
+    }
+
+    /// **F1-1**：侧边栏**开着**时改 `tree.respect_gitignore` —— 当场按新判据重建，
+    /// 而不是把面板空掉等用户按两次 `Ctrl+B`。
+    ///
+    /// 这条断言在 F1-1 之前会红两次：那时树根本不看 `.gitignore`（`respect` 字段
+    /// 不存在），而且 live arm 只翻全局开关、不碰已经建好的树。
+    #[test]
+    fn changing_respect_gitignore_rebuilds_the_open_sidebar() {
+        let gate = with_cell_test();
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                crate::traverse::set_respect_gitignore(true);
+            }
+        }
+        let _guard = Guard;
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "respect-gitignore-rebuild",
+            ".txt",
+            b"aa\n",
+        );
+        let mut run = run_with_one_document(&file);
+        let hwnd = run.hwnd;
+        // 手工摆一个「侧边栏开着」的状态：这一条只测 live arm 的接线，
+        // 「打开侧边栏会读几个目录」由 `filetree` 与 `toggle_sidebar` 的测试守。
+        run.tree = Some(tree_for_workspace(&run));
+        run.sidebar_open = true;
+
+        let spec = crate::settings_schema::spec("tree.respect_gitignore").expect("spec 必须在");
+        apply_setting_live(
+            hwnd,
+            &mut run,
+            spec,
+            &crate::settings_schema::Value::Bool(false),
+        );
+
+        assert!(!crate::traverse::respect_gitignore(), "全局开关立即生效");
+        assert!(run.sidebar_open, "重建不许把侧边栏关掉");
+        let tree = run
+            .tree
+            .as_ref()
+            .expect("侧边栏开着时，改完设置必须当场有树（不是空着等下一次 Ctrl+B）");
+        assert!(
+            !tree.respect_gitignore(),
+            "重建出来的树必须按新值（否则 `respect` 就不是建树时的快照）"
+        );
         drop(gate);
     }
 

@@ -6,6 +6,40 @@
 
 ## [未发布]
 
+### F1-1 文件树真的遵守 `.gitignore`（说过的终于做了）
+
+**症状**：设置页 `tree.respect_gitignore` 的说明写着「文件树 / 项目搜索遵守 `.gitignore`
+（逐级合并）；关掉后连被忽略的文件也能看到」，用户手册 §4.3 也这么写 —— 但
+`filetree::read_layer` 只过滤**点开头**的隐藏项，`.gitignore` 一个字节都没读。
+实测（`editor.exe --open-sidebar` + `PDC_DEBUG_TREE=1`，探针目录里 `.gitignore` 写着
+`ignored/`）`rows_drawn=3` —— 根 + `ignored` + `visible.txt`，被排除的目录照样列出来。
+
+**修法**：
+
+| 环节 | 落点 |
+|---|---|
+| 规则解析 | 复用 `crate::gitignore::Gitignore`（与项目搜索同一份） |
+| 规则来源 | `read_dir` 的结果里本来就含 `.gitignore`，**存在性判断零额外 stat**；有才读内容 |
+| 逐级合并 | 每个 `Node` 存一份 `Arc<Gitignore>`（父级继承 + 本层叠加），子目录从最长前缀的祖先继承 |
+| 开关 | `Tree` 建树时取一次 `traverse::respect_gitignore()` 的**快照**；改设置由 `app` 丢掉重建（侧边栏开着就当场重建，见 `rebuild_tree_now`） |
+| 计数 | `FS_READS`（`read_dir`）与新增的 `CFG_READS`（配置文件）**分开**，铁律 2 的断言没被改弱 |
+
+**断言**（`filetree::gitignore_tests`，六条，全部在旧代码上红）：
+
+- `ignored_entries_are_hidden_by_the_root_gitignore` —— 被排除的目录/文件不在 `rows` 里；
+- `gitignore_off_lists_everything_again` —— 关掉开关立刻回来，且**一个 `.gitignore` 都不读**；
+- `nested_gitignore_reincludes_without_rereading_ancestors` —— 子目录的 `!keep.log` 能把它
+  从父级的 `*.log` 里救回来，父级规则**不重读**（`cfg_reads` 增量恰好 1）；
+- `a_directory_without_a_gitignore_reads_no_config_file` —— 没有就一次都不读；
+- `the_gitignore_file_itself_stays_hidden_by_the_dot_rule` —— 隐藏项过滤没被新判据改坏；
+- `expanding_a_directory_with_a_gitignore_still_reads_one_directory` —— 真 `RealFs` 下
+  `FS_READS` 增量仍是 **1**、`CFG_READS` 增量 **1**（铁律 2 的回归）。
+
+外加一条 app 级接线断言 `changing_respect_gitignore_rebuilds_the_open_sidebar`：
+侧边栏开着时改设置，树当场按新判据重建，而不是空掉等用户按两次 `Ctrl+B`。
+
+文档同步：README 的文件树行、用户手册 §4.3（原先那句「共用同一份判据」改成准确说法）。
+
 ### 光标验收脚本改成**按需**执行
 
 `docs/verify-cursors.ps1` 会抢前台、把真实鼠标挪到指定坐标并点击客户区。它原来在任何

@@ -146,6 +146,26 @@ pub(crate) fn fs_reads() -> u64 {
     FS_READS.load(Ordering::Relaxed)
 }
 
+/// 进程内**真的**读过多少个 `.gitignore`（F1-1）。
+///
+/// # 为什么它与 [`FS_READS`] 是两个计数器
+///
+/// 「一次展开 = 一次 `read_dir`」那条断言（`expanding_a_directory_reads_exactly_one_directory`）
+/// 数的是 `read_dir`；而 F1-1 之后，展开一个**带 `.gitignore` 的**目录还会多读一个
+/// **文件**。把两者混在一个数里，那条老断言就只能被改弱（改成「1 或 2」）——
+/// 那等于把「不递归、不偷偷扫」的护栏拆了。分开数之后两条都能保持精确：
+///
+/// - `read_dir` 增量仍然**恰好 1**；
+/// - `.gitignore` 增量**恰好 0 或 1**（目录里没有 `.gitignore` 时是 0 ——
+///   它的存在性来自同一次 `read_dir` 的结果，**不额外 stat**）。
+pub(crate) static CFG_READS: AtomicU64 = AtomicU64::new(0);
+
+/// 本模块至今读了几个配置文件（`.gitignore`）。口径见 [`CFG_READS`]。
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn cfg_reads() -> u64 {
+    CFG_READS.load(Ordering::Relaxed)
+}
+
 /// 「读一层目录」这件事本身。
 ///
 /// # 为什么它是一层间接而不是直接 `std::fs::read_dir`
@@ -166,6 +186,21 @@ pub trait DirReader {
     /// 读失败（权限 / 目录刚被删）返回 `Err`：那是一个**可显示**的状态，
     /// 不是 panic 的理由（一个打不开的子目录不该让整棵树消失）。
     fn read_dir(&self, path: &Path) -> std::io::Result<Vec<(String, bool)>>;
+
+    /// 读一个**目录级配置**（目前只有 `.gitignore`）。`None` = 不存在或读不了。
+    ///
+    /// # 为什么它是 `DirReader` 的第二个方法，而不是在 `filetree` 里直接 `fs::read`
+    ///
+    /// 与 [`DirReader::read_dir`] 同一条纪律：**IO 的出口必须可替换、可计数**。
+    /// 于是「过滤规则进约定之后，展开一层仍然只读一个目录」这件事能在 `cargo test`
+    /// 里断言（测试替身给出可控的 `.gitignore` 内容，并把读次数记在
+    /// [`CFG_READS`] 上）。
+    ///
+    /// 缺省实现读真实文件并计数 —— 生产实现 [`RealFs`] 走的就是它。
+    fn read_config(&self, path: &Path) -> Option<Vec<u8>> {
+        CFG_READS.fetch_add(1, Ordering::Relaxed);
+        std::fs::read(path).ok()
+    }
 }
 
 /// 生产实现：真的 `read_dir`。
@@ -243,6 +278,20 @@ pub struct Node {
     pub children: Vec<Entry>,
     /// 读这一层时的错误（`None` = 读成功或还没读）。画成一个红色的 `（打不开）` 行。
     pub error: Option<String>,
+    /// **F1-1**：这个目录**相对它所属根**的路径（`/` 分隔；根自己 = 空串）。
+    ///
+    /// `.gitignore` 的作用域判据要的是「相对根」而不是绝对路径（规则写在
+    /// `.gitignore` 所在目录上，`gitignore::Gitignore::layer` 的 `dir` 参数就是它）。
+    pub rel: String,
+    /// **F1-1**：这一层**生效中**的 `.gitignore` 规则（父级继承 + 本目录那一份）。
+    ///
+    /// 用 `Arc` 是为了让「子目录继承父目录的规则」是一次引用计数加法而不是
+    /// 一次规则表复制：一棵展开 200 层的树也只有 200 个 `Arc`，规则本身只在
+    /// 真正出现 `.gitignore` 的那几层才新增。
+    ///
+    /// **它只在读这一层时更新**：没读过（或读失败）的目录保持父级那一份，
+    /// 于是「折叠着的目录」不会因为一次刷新而凭空多出规则。
+    pub rules: std::sync::Arc<crate::gitignore::Gitignore>,
 }
 
 impl Node {
@@ -361,6 +410,19 @@ pub struct Tree {
     /// 生产路径**不**用它（`layout` 每帧重算 —— 见 `layout` 文档的「为什么不缓存」）；
     /// 它是 [`Tree::row_count`] 的实现细节，那也是给状态栏/诊断用的。
     expanded_count: usize,
+    /// **F1-1**：这棵树**建的时候**是否遵守 `.gitignore`。
+    ///
+    /// # 为什么是每棵树的一份快照，而不是每次读都去问全局开关
+    ///
+    /// 全局开关（`traverse::respect_gitignore`）是**活的**：用户在设置页一改，
+    /// 下一次读就该按新值。但「每次 `read_layer` 都读一次全局 `AtomicBool`」会让
+    /// 单元测试互相干扰（并行跑的另一个测试可以把它翻掉），也会让「同一棵树里
+    /// 一半目录按新规则、一半按旧规则」成为可能。
+    ///
+    /// 所以取快照：建树时读一次全局值，设置页改完由 `app` **丢掉重建**整棵树
+    /// （与 `sidebar.show_hidden` 同一条路）。于是树的行为在整个生命周期里自洽，
+    /// 测试也能逐个 Tree 给出确定的值。
+    respect: bool,
 }
 
 impl Tree {
@@ -393,6 +455,8 @@ impl Tree {
                 expanded: false,
                 children: Vec::new(),
                 error: None,
+                rel: String::new(),
+                rules: std::sync::Arc::new(crate::gitignore::Gitignore::new()),
             });
         }
         if nodes.is_empty() {
@@ -403,13 +467,31 @@ impl Tree {
                 expanded: false,
                 children: Vec::new(),
                 error: None,
+                rel: String::new(),
+                rules: std::sync::Arc::new(crate::gitignore::Gitignore::new()),
             });
         }
         Self {
             roots: nodes,
             nodes: Vec::new(),
             expanded_count: 0,
+            respect: crate::traverse::respect_gitignore(),
         }
+    }
+
+    /// **F1-1**：这棵树遵守 `.gitignore` 吗（建树时的快照）。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn respect_gitignore(&self) -> bool {
+        self.respect
+    }
+
+    /// **F1-1**：显式指定这棵树是否遵守 `.gitignore`。
+    ///
+    /// 生产路径不用它（建树时自动取全局值）；测试用它把行为**钉死**，免得
+    /// 并行跑的另一个测试改了全局开关让这条变红。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn set_respect_gitignore(&mut self, on: bool) {
+        self.respect = on;
     }
 
     /// 根的个数（≥ 1）。
@@ -493,11 +575,21 @@ impl Tree {
     /// （用户请求的就是「看见这一层」），`reload` 不要（刷新不能把折叠的根拉开）。
     fn read_root(&mut self, index: usize, fs: &impl DirReader, mark_open: bool) {
         let path = self.roots[index].path.clone();
-        let children = read_layer(fs, &path);
+        // 根的 `rel` 恒为空串（规则文件的作用域就是根自己），父级规则也是空的 ——
+        // 根自己的 `.gitignore` 由 `read_layer` 在这一层叠上去。
+        let read = read_layer(
+            fs,
+            &path,
+            "",
+            &std::sync::Arc::new(crate::gitignore::Gitignore::new()),
+            self.respect,
+        );
         if mark_open {
             self.roots[index].expanded = true;
         }
-        match children {
+        self.roots[index].rel = String::new();
+        self.roots[index].rules = read.rules;
+        match read.entries {
             Ok(entries) => {
                 self.roots[index].children = entries;
                 self.roots[index].error = None;
@@ -538,6 +630,8 @@ impl Tree {
             expanded: false,
             children: Vec::new(),
             error: None,
+            rel: String::new(),
+            rules: std::sync::Arc::new(crate::gitignore::Gitignore::new()),
         });
     }
 
@@ -589,7 +683,12 @@ impl Tree {
                 continue;
             }
             let path = self.nodes[index].path.clone();
-            match read_layer(fs, &path) {
+            let rel = self.nodes[index].rel.clone();
+            let parent_rules = self.nodes[index].rules.clone();
+            let respect = self.respect;
+            let read = read_layer(fs, &path, &rel, &parent_rules, respect);
+            self.nodes[index].rules = read.rules;
+            match read.entries {
                 Ok(entries) => {
                     self.nodes[index].children = entries;
                     self.nodes[index].error = None;
@@ -682,10 +781,15 @@ impl Tree {
             return true;
         }
         let path = n.path.clone();
-        let children = read_layer(fs, &path);
-        // 走到这里时 `n` 的借用已经结束（`path` 是 clone 出来的）——
+        // **F1-1**：父级规则在 `intern` 时就按最长前缀存好了（见 `Tree::inherit_for`）。
+        let rel = n.rel.clone();
+        let parent_rules = n.rules.clone();
+        let respect = self.respect;
+        let read = read_layer(fs, &path, &rel, &parent_rules, respect);
+        // 走到这里时 `n` 的借用已经结束（`path` / `rel` / `rules` 都是 clone 出来的）——
         // 所以能直接改 `self.nodes[idx]`。
-        match children {
+        self.nodes[idx].rules = read.rules;
+        match read.entries {
             Ok(entries) => {
                 self.nodes[idx].children = entries;
                 self.nodes[idx].error = None;
@@ -918,6 +1022,11 @@ impl Tree {
         if let Some(existing) = self.node_of(&path) {
             return existing;
         }
+        // **F1-1**：`rel` 与 `rules` 在**第一次读这一层**时才用得上（见 `read_layer`）；
+        // 这里给的是「父级那一份」的保守初值：`rel` 由父节点的 `rel` + 名字拼出来，
+        // 找不到父节点（正常路径不可达）时退回空串 —— 空串 = 只看根级 `.gitignore`，
+        // 是**少排除**的方向，不会把一个用户能看到的文件藏起来。
+        let (rel, rules) = self.inherit_for(&path);
         self.nodes.push(Node {
             path: path.clone(),
             name,
@@ -925,11 +1034,57 @@ impl Tree {
             expanded: false,
             children: Vec::new(),
             error: None,
+            rel,
+            rules,
         });
         // 节点号 = 根数 + 这个节点在 `nodes` 里的下标（单根时第一个子目录是 1）。
         let id = self.roots.len() + self.nodes.len() - 1;
         self.link_child(&path, id);
         id
+    }
+
+    /// **F1-1**：一个目录**从它的祖先那里**继承到的 `(相对根的路径, 生效中的规则)`。
+    ///
+    /// # 为什么按「最长前缀」找父节点，而不是在 `Node` 里存父指针
+    ///
+    /// `Tree` 刻意不维护父子指针（见 `Tree::nodes` 的文档：屏幕行序是线性化出来的，
+    /// 维护一棵真树只会让折叠变成引用计数）。这里要找的信息只有「谁是我的父目录」，
+    /// 而它等价于「哪个已展开节点的路径是我最长的真前缀」—— 一次线性扫描，
+    /// 并且只在**第一次展开一个目录**（以及每次刷新重读它）时发生，不在每帧。
+    ///
+    /// 找不到父节点时返回空规则：那意味着这棵树里没有任何一层 `.gitignore` 提到它，
+    /// 而「不排除」永远比「误排除」安全。
+    fn inherit_for(&self, path: &Path) -> (String, std::sync::Arc<crate::gitignore::Gitignore>) {
+        let mut best: Option<(&Node, &Node)> = None; // (最短前缀的祖先, 所属根)
+        let mut best_len = 0usize;
+        for root in &self.roots {
+            if root.path == path || !path.starts_with(&root.path) {
+                continue;
+            }
+            if root.path.as_os_str().len() >= best_len {
+                best_len = root.path.as_os_str().len();
+                best = Some((root, root));
+            }
+        }
+        for node in &self.nodes {
+            if node.path == path || !path.starts_with(&node.path) {
+                continue;
+            }
+            if node.path.as_os_str().len() > best_len {
+                best_len = node.path.as_os_str().len();
+                match self.roots.iter().find(|r| path.starts_with(&r.path)) {
+                    Some(root) => best = Some((node, root)),
+                    None => return (String::new(), node.rules.clone()),
+                }
+            }
+        }
+        let Some((parent, root)) = best else {
+            return (
+                String::new(),
+                std::sync::Arc::new(crate::gitignore::Gitignore::new()),
+            );
+        };
+        (rel_between(&root.path, path), parent.rules.clone())
     }
 
     /// 把节点号 `id` 回写到「某一层的孩子里那个路径等于 `path` 的项」。
@@ -998,13 +1153,60 @@ pub struct TreeRow {
 ///
 /// 抽成自由函数（而不是 `Tree` 的方法）是为了让「一次读 = 一次调用」这件事
 /// 在源码上可见：`grep read_layer` 出来的两个调用点各对应一次展开。
-fn read_layer(fs: &impl DirReader, dir: &Path) -> Result<Vec<Entry>, String> {
-    let raw = fs.read_dir(dir).map_err(|e| e.to_string())?;
+///
+/// # F1-1：`.gitignore` 判据挂在这里
+///
+/// 读一层的成本现在是「**一次** `read_dir` + **零或一次** `.gitignore` 读取」：
+///
+/// - 「这一层有没有 `.gitignore`」**不额外 stat** —— 它就在 `read_dir` 的结果里
+///   （只是随后被隐藏项过滤掉，所以用户看不到它，但它确实出现了）；
+/// - 有才读，读完叠在**父级规则**上（[`DirReader::read_config`]，计数在
+///   [`CFG_READS`]）。于是 `FS_READS` 的增量仍然恰好是 1，铁律 2 的台阶没变。
+///
+/// 关掉设置 `tree.respect_gitignore` 时整段短路：规则对象原样继承、不做匹配
+/// （`app` 的 live arm 会把建好的树丢掉重建，所以「关掉后立刻能看见被忽略的项」
+/// 不需要在这里每帧看一次开关）。
+fn read_layer(
+    fs: &impl DirReader,
+    dir: &Path,
+    rel: &str,
+    parent_rules: &std::sync::Arc<crate::gitignore::Gitignore>,
+    respect: bool,
+) -> LayerRead {
+    let raw = match fs.read_dir(dir) {
+        Ok(raw) => raw,
+        Err(e) => {
+            return LayerRead {
+                entries: Err(e.to_string()),
+                rules: parent_rules.clone(),
+            };
+        }
+    };
+    // 这一层有 `.gitignore` 吗 —— 答案已经在这份 `read_dir` 的结果里。
+    let has_cfg = raw
+        .iter()
+        .any(|(name, is_dir)| !*is_dir && name == ".gitignore");
+    let rules = if respect && has_cfg {
+        match fs.read_config(&dir.join(".gitignore")) {
+            Some(bytes) => {
+                let mut layered = (**parent_rules).clone();
+                layered.layer(&bytes, rel);
+                std::sync::Arc::new(layered)
+            }
+            // 读不了（权限 / 竞态删除）：按「没有这一层规则」处理，不是错误 ——
+            // 一个读不到的 `.gitignore` 不该让整个目录变成「打不开」。
+            None => parent_rules.clone(),
+        }
+    } else {
+        parent_rules.clone()
+    };
     let mut out: Vec<Entry> = raw
         .into_iter()
         // **P4**：默认不显示隐藏项（点开头的名字）。开关是进程级的，改设置后
         // 下一次读目录就生效；`app` 的 live arm 会把已建好的树丢掉以便立即重读。
         .filter(|(name, _)| show_hidden() || !name.starts_with('.'))
+        // **F1-1**：被 `.gitignore` 排除的条目在树里也不出现（与项目搜索同一判据）。
+        .filter(|(name, is_dir)| !respect || rules.matched(&join_rel(rel, name), *is_dir) != Some(true))
         .map(|(name, is_dir)| {
             // 路径由父目录 + 名字拼出来 —— **不**用 `entry.path()`，
             // 因为 `DirReader` 的契约里只有名字（测试替身没有 `DirEntry`）。
@@ -1013,8 +1215,45 @@ fn read_layer(fs: &impl DirReader, dir: &Path) -> Result<Vec<Entry>, String> {
         })
         .collect();
     sort_entries(&mut out);
-    Ok(out)
+    LayerRead {
+        entries: Ok(out),
+        rules,
+    }
 }
+
+/// [`read_layer`] 的结果：这一层的条目（或错误）**以及**这一层生效中的规则。
+///
+/// 两者必须一起返回：规则是**读这一层时**顺带算出来的，调用方（`Tree`）要把它们
+/// 存进节点，供子目录继承 —— 分开返回会让「谁负责存规则」出现两个答案。
+struct LayerRead {
+    entries: Result<Vec<Entry>, String>,
+    rules: std::sync::Arc<crate::gitignore::Gitignore>,
+}
+
+/// 根相对路径的拼接：`("", "src") → "src"`、`("src", "main.rs") → "src/main.rs"`。
+fn join_rel(rel: &str, name: &str) -> String {
+    if rel.is_empty() {
+        name.to_string()
+    } else {
+        format!("{rel}/{name}")
+    }
+}
+
+/// `path` 相对 `root` 的 `/` 分隔路径（`path == root` 时是空串）。
+fn rel_between(root: &Path, path: &Path) -> String {
+    let Ok(rest) = path.strip_prefix(root) else {
+        return String::new();
+    };
+    let mut out = String::new();
+    for component in rest.components() {
+        if !out.is_empty() {
+            out.push('/');
+        }
+        out.push_str(&component.as_os_str().to_string_lossy());
+    }
+    out
+}
+
 
 // ══════════════════════════════════════════════════════════════════════
 // 3. 布局与命中（几何只有这一条链）
@@ -1380,7 +1619,16 @@ pub fn row_indent(depth: u32, scale: f32) -> i32 {
 /// 于是这个数字就是「展开一层」的下界与主项。
 pub fn time_expand(dir: &Path, fs: &impl DirReader) -> (usize, std::time::Duration) {
     let t0 = std::time::Instant::now();
-    let entries = read_layer(fs, dir).unwrap_or_default();
+    // 不遵守 `.gitignore`（`respect = false`）：这一条量的是「读一层目录」的成本，
+    // 而规则匹配的成本有它自己的基准，混进来会让两个数都不可比。
+    let read = read_layer(
+        fs,
+        dir,
+        "",
+        &std::sync::Arc::new(crate::gitignore::Gitignore::new()),
+        false,
+    );
+    let entries = read.entries.unwrap_or_default();
     (entries.len(), t0.elapsed())
 }
 
@@ -1428,14 +1676,33 @@ mod tests {
     /// 一次都不读），但 `expanding_a_directory_reads_exactly_one_directory`
     /// 会变成一声空响 —— 所以那条测试同时用 `RealFs` 读一次真目录来对拍。
     #[derive(Default)]
-    struct FakeFs {
+    pub(super) struct FakeFs {
         dirs: std::collections::HashMap<PathBuf, Vec<(String, bool)>>,
         /// 所有读都失败吗（测「打不开的子目录」那条路径）。
         fail: bool,
+        /// **F1-1**：`.gitignore` 的内容（路径 → 文本）。
+        cfg: std::collections::HashMap<PathBuf, String>,
+        /// **F1-1**：这个替身被问过几次 `.gitignore`（**按实例**计数）。
+        ///
+        /// 不用进程级的 [`CFG_READS`]：并行跑的另一个测试也会读配置，全局计数
+        /// 的增量因此不可能是确定值。实例计数让「展开一层读了几个配置文件」成为
+        /// 一条**精确**断言。
+        pub(super) cfg_reads: std::cell::Cell<u32>,
     }
 
     impl FakeFs {
-        fn with(mut self, path: &str, entries: &[(&str, bool)]) -> Self {
+        /// **F1-1**：给 `dir` 放一份 `.gitignore`（同时把它放进那一层的目录项里 ——
+        /// 真实文件系统就是这样，而 `read_layer` 的「零额外 stat」正依赖这一点）。
+        pub(super) fn with_gitignore(mut self, dir: &str, content: &str) -> Self {
+            let dir_path = PathBuf::from(dir);
+            let entries = self.dirs.entry(dir_path.clone()).or_default();
+            if !entries.iter().any(|(name, _)| name == ".gitignore") {
+                entries.push((".gitignore".to_string(), false));
+            }
+            self.cfg.insert(dir_path.join(".gitignore"), content.to_string());
+            self
+        }
+        pub(super) fn with(mut self, path: &str, entries: &[(&str, bool)]) -> Self {
             self.dirs.insert(
                 PathBuf::from(path),
                 entries
@@ -1457,6 +1724,8 @@ mod tests {
             Self {
                 dirs: Default::default(),
                 fail: true,
+                cfg: Default::default(),
+                cfg_reads: std::cell::Cell::new(0),
             }
         }
     }
@@ -1470,6 +1739,13 @@ mod tests {
                 ));
             }
             Ok(self.dirs.get(path).cloned().unwrap_or_default())
+        }
+
+        /// **F1-1**：替身给出可控的 `.gitignore` 内容，并**按实例**计数 ——
+        /// 于是「展开一层读了几个配置文件」这条断言在替身上是精确的。
+        fn read_config(&self, path: &Path) -> Option<Vec<u8>> {
+            self.cfg_reads.set(self.cfg_reads.get() + 1);
+            self.cfg.get(path).map(|text| text.as_bytes().to_vec())
         }
     }
 
@@ -2264,5 +2540,7 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod gitignore_tests;
 #[cfg(test)]
 mod hidden_tests;
