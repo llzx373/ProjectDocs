@@ -434,6 +434,42 @@ impl Documents {
         &mut self.buffers
     }
 
+    /// **F4-5**：磁盘上的改名已经完成 —— 让指向 `from` 的缓冲改认 `to`。
+    ///
+    /// # 三种结果（每一种都在 `documents` 的单测里钉住）
+    ///
+    /// | 情形 | 返回 |
+    /// |---|---|
+    /// | 没有缓冲指向 `from` | `Ok(false)`（树里改名一个没打开的文件就走这条） |
+    /// | 有一个缓冲指向 `from` | `Ok(true)`，路径 / 短名 / 监听基线一起换 |
+    /// | `to` 已被**另一个**缓冲占着 | `Err(那个下标)` —— 必须拒绝 |
+    ///
+    /// # 为什么「目标已被占」必须拒绝
+    ///
+    /// 那会让两个 `Document` 映射同一个文件：谁保存都覆盖谁，而且撤销历史分叉。
+    /// 与 `open_into_window` 里「同一个路径打开两次 → 切过去」是同一条纪律的两面。
+    pub fn adopt_renamed_path(
+        &mut self,
+        from: &std::path::Path,
+        to: &std::path::Path,
+    ) -> Result<bool, usize> {
+        let Some(index) = self.position_of(from) else {
+            return Ok(false);
+        };
+        if let Some(other) = self.position_of(to) {
+            if other != index {
+                return Err(other);
+            }
+            // 同一个缓冲（大小写改名）：只换拼写。
+        }
+        let buffer = &mut self.buffers[index];
+        buffer.set_path(to.to_path_buf());
+        // 监听基线也要换成新路径的指纹，否则下一次 `poll` 会报一次假的外部改动。
+        buffer.watch.rebless(to);
+        buffer.external = crate::reload::ExternalState::default();
+        Ok(true)
+    }
+
     /// 按路径找缓冲（批次 1.2 的「已经打开过就切过去」要用它）。
     #[allow(dead_code)]
     pub fn position_of(&self, path: &std::path::Path) -> Option<usize> {
@@ -1205,6 +1241,46 @@ mod tests {
         assert!(!docs.take_pending_focus());
         assert!(!docs.switch_to(0), "没有切换就没有标记");
         assert!(!docs.take_pending_focus());
+    }
+
+    /// **F4-5**：改名之后缓冲改认新路径 —— 三种情形各一条断言。
+    #[test]
+    fn adopting_a_renamed_path_moves_the_buffer_and_refuses_occupied_targets() {
+        let a = buf("rename-from", b"a\n");
+        let a_path = a.path().to_path_buf();
+        let mut docs = Documents::single(a);
+        let new_path = a_path.with_file_name("rename-to.txt");
+
+        // 目标空闲：缓冲改认新路径，短名跟着换。
+        assert_eq!(docs.adopt_renamed_path(&a_path, &new_path), Ok(true));
+        assert_eq!(docs.active().unwrap().path(), new_path.as_path());
+        assert_eq!(docs.active().unwrap().file_name(), "rename-to.txt");
+        assert!(docs.position_of(&a_path).is_none(), "旧路径不再属于任何缓冲");
+
+        // 目标被另一个缓冲占着：拒绝，并指出是哪一个。
+        let other = buf("rename-other", b"b\n");
+        let other_path = other.path().to_path_buf();
+        let occupied = docs.push(other);
+        let free = docs.active_index();
+        assert_eq!(
+            docs.adopt_renamed_path(&new_path, &other_path),
+            Err(occupied),
+            "目标已被第 {occupied} 个缓冲占着"
+        );
+        assert_eq!(
+            docs.active_index(),
+            free,
+            "拒绝时不该改动任何东西（连活动下标都不动）"
+        );
+
+        // 没有缓冲指向源：什么都不做（树里改名一个没打开的文件）。
+        assert_eq!(
+            docs.adopt_renamed_path(
+                std::path::Path::new("F:\\nowhere\\nobody.txt"),
+                std::path::Path::new("F:\\nowhere\\somebody.txt")
+            ),
+            Ok(false)
+        );
     }
 
     #[test]
