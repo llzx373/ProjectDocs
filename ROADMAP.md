@@ -95,6 +95,7 @@ ProjectDocs 的下一步不是「变成一个通用 IDE」，而是：
 | 工作区布局 | ~~单工作区根~~ **已由切片 E1 交付多顶层根**；~~缺双视图 + 同步滚动~~ **已由 E3 交付**（第二视图的 minimap / 折叠 / 会话持久化仍是边界） | 多仓库/多目录已可挂在一个窗口里；左右对照阅读与同步滚动可用 |
 | 预览架构 | ~~自绘预览只覆盖 Markdown 子集；没有 HTML 渲染、双向同步和纯预览页~~ **G1–G6 已交付**：WebView2 渲染 Markdown/HTML、双向同步、降级与阈值、**纯预览页**；**仍未做**：WebView2 打印统一 | 已有浏览器级排版、双向同步与全窗纯预览 |
 | 产品化 | 标签 tooltip/pin/批量关闭、缩放/全屏、主题导入、打印/摘要 | 长尾体验不完整 |
+| 文件浏览器 | 文件树是**只读导航器**：`.gitignore` 说了没做、顶栏预留但空着、键位不全、选中是行号而非路径；没有过滤 / 排序 / 定位 / 树滚动条 / 宽度拖动；没有右键菜单与任何文件操作 | 树只能看和点；改个名字或建个文件要离开应用（细节与切片见 [research/FILE-BROWSER-PLAN.md](research/FILE-BROWSER-PLAN.md)，**计划，未开工**） |
 
 ---
 
@@ -726,6 +727,9 @@ D/E/F 涉及 UI/布局/保存，尽量串行，避免自绘 UI 的几何与焦�
 - [docs/USER-MANUAL.md](docs/USER-MANUAL.md) — 用户可见行为与边界。
 - [research/AI-WORKSPACE-READER-PLAN.md](research/AI-WORKSPACE-READER-PLAN.md) — 已完成的阅读器收敛计划。
 - [research/SETTINGS-PLAN.md](research/SETTINGS-PLAN.md) — 设置页的可发现/可解释/可持久化原则。
+- [research/FILE-BROWSER-PLAN.md](research/FILE-BROWSER-PLAN.md) — 文件树侧栏的补全计划
+  （**计划，未开工**）：先修 `.gitignore`/顶栏/键盘三处「说了没做」，再补定位/过滤/排序与
+  只读右键动作族；新建 / 重命名 / 删除列为待拍板的 F4 / F5。
 - [research/phase-4/PLAN.md](research/phase-4/PLAN.md) — 编辑体验与可编程接口的历史计划。
 - `research/WEB-PREVIEW-ADR.md`（待写）— `wry` / WebView2 决策记录：依赖、许可证、安装体积、
   运行时检测、安全边界、降级策略。

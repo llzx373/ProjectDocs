@@ -925,6 +925,7 @@ R3 的实测（保留作对照）：8 MiB 首屏布局 128 µs、1 GiB 150 µs �
 | [research/SETTINGS-PLAN.md](research/SETTINGS-PLAN.md) | **设置页面规划** — 可发现 / 可解释 / 可撤销 / 可持久化、9 个分类、原子写与测试计划。P1–P6 已交付；当前剩余读写一致性问题由 C16 收口 |
 | [research/NTFS-SAVE-FEATURES.md](research/NTFS-SAVE-FEATURES.md) | **现代文件系统能不能救「保存」** — 实测否掉 `FSCTL_INSERT_FILE_REGION`（不存在）与块克隆（NTFS 未实现，两条独立证据）；量出 `NO_BUFFERING` 写侧 **1.22 → 0.68 s**、VDL 空洞陷阱 **0.44 → 0.002 s**、落尾部的原位写 **0.7 ms**；结论是真正的杠杆在「按编辑形状分档」（新增 `TailInPlace`）。含复跑脚本 |
 | [AI-WORKSPACE-READER-PLAN.md](research/AI-WORKSPACE-READER-PLAN.md) | **已完成执行计划** —— RD-01～RD-11、C01–C24 的逐提交范围与真实行为验收；功能完成后集中处理性能 |
+| [research/FILE-BROWSER-PLAN.md](research/FILE-BROWSER-PLAN.md) | **文件浏览器补全计划（未开工）** — 现状基线（代码事实）、四处「说了没做」（`.gitignore` / 顶栏 / 键盘 / 行号选中）、F1–F6 切片与逐条能造红的断言、设置与键位增量、风险与待拍板决策 |
 | [SPEC.md](SPEC.md) | **需求与设计说明书** — 需求、架构、数据模型、性能设计、实施计划（§11 / §13 已按阶段二–五实测修订，修订处标了「修订」） |
 | [ROADMAP.md](ROADMAP.md) | **下一步路线图** — 由当前能力缺口整理的 A–G 切片、逐片验收、依赖/风险、里程碑与「不做」清单；含 `wry` / WebView2 预览、左右同步双页与纯预览页；候选路线图，不是排期承诺 |
 | [CHANGELOG.md](CHANGELOG.md) | **变更记录** — R0–R9 / P0–P9 与阶段四、阶段五各批的完整变更，含「现在能干什么 / 不能干什么」一览 |
