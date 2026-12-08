@@ -6,6 +6,30 @@
 
 ## [未发布]
 
+### F1-5 `Ctrl+Alt+R`：在文件树里定位当前文件
+
+**症状**：从 `Ctrl+P` / 项目搜索打开一个深目录里的文件之后，想在树里看它一眼，只能自己
+从根一层层点开 —— 而且点错了还要收回来。树没有任何「展开到某条路径」的入口。
+
+**修法**：
+
+- `Tree::reveal(path, fs) -> Reveal { row, reads, error }`（纯逻辑）：
+  取**最长前缀根** → 逐段核对每个组件是否真的在那层目录里 → 中间层 `intern` + 按需
+  `toggle`（**只展开祖先链**，每层至多一次 `read_dir`）→ 线性化一次取行号；
+- 边界：路径不在任何根下 = 「不在工作区里」；某一层没有那个组件 = 「<那一层>里没有 X」
+  （这也覆盖「文件被 `.gitignore` 排除」—— 树里根本没有它）；深度超过
+  `REVEAL_MAX_DEPTH = 64` 时**先判界再动作**（连第一层都不读）；
+- `app::tree_reveal_active`：侧边栏没开就先 `toggle_sidebar`（否则按了键屏幕上什么都不变），
+  成功后选中 + 滚入可见区 + 焦点进树 + 状态栏写「展开了 N 层」；失败时状态栏写清原因；
+- 接线：`ScrollOp::TreeRevealActive`、`key_ops` 的 `Ctrl+Alt+R`、`Command::TreeRevealActive`
+  （命令面板同源，`every_menu_accelerator_…` 交叉断言会核对键盘与命令表一致）。
+
+**断言**：`filetree::reveal_tests` 七条（只展开祖先 / 第二遍零读 / 不在根下 / 缺组件停在
+那一层 / 被 `.gitignore` 排除 / 定位到根本身零读 / 超深度先判界）+ app 级
+`reveal_active_file_opens_the_sidebar_and_selects_the_row`。旧代码上全红（没有 `reveal`）。
+
+文档同步：README 快捷键表、用户手册 §4.3。
+
 ### F1-4 树里标出「当前文件」那一行
 
 **症状**：从 `Ctrl+P` / 项目搜索打开一个文件之后，树里看不出这个文件在哪一行 —— 用户

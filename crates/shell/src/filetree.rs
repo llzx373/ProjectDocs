@@ -485,6 +485,109 @@ impl Tree {
         self.respect
     }
 
+    /// **F1-5**：把树展开到 `path` 的祖先，并返回它在行列表里的位置。
+    ///
+    /// # 它读几个目录
+    ///
+    /// **只读祖先链上还没展开的那几层**，每层一次 `read_dir`（与用户手点同一条
+    /// 懒加载规则）；已经展开过的层零次读。深度超过 [`REVEAL_MAX_DEPTH`] 时**停**，
+    /// 并在 `error` 里说明 —— 一个 80 层的 `node_modules` 不该让「定位」变成一次深扫。
+    ///
+    /// # 找不到的两种情形，说法不同
+    ///
+    /// - 路径不在任何根下：`不在工作区里`（用户可能在看另一个窗口的文件）；
+    /// - 某一层的目录项里没有下一个组件：**在那一层停**，说明缺哪一段。
+    ///   这也覆盖了「文件被 `.gitignore` 排除」—— 树里根本没有它，而不是「展开了却看不见」。
+    ///
+    /// 目标本身**不展开**（它是文件时没有可展开的；是目录时用户要的是「看到它」）。
+    pub fn reveal(&mut self, path: &Path, fs: &impl DirReader) -> Reveal {
+        let Some(root_index) = self
+            .roots
+            .iter()
+            .enumerate()
+            .filter(|(_, root)| path.starts_with(&root.path))
+            .max_by_key(|(_, root)| root.path.as_os_str().len())
+            .map(|(index, _)| index)
+        else {
+            return Reveal {
+                row: None,
+                reads: 0,
+                error: Some("不在工作区里".to_string()),
+            };
+        };
+        let root_path = self.roots[root_index].path.clone();
+        let Ok(rel) = path.strip_prefix(&root_path) else {
+            return Reveal {
+                row: None,
+                reads: 0,
+                error: Some("不在工作区里".to_string()),
+            };
+        };
+        let components: Vec<String> = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        if components.is_empty() {
+            // 目标就是根自己。
+            return Reveal {
+                row: Some(root_index),
+                reads: 0,
+                error: None,
+            };
+        }
+        if components.len() > REVEAL_MAX_DEPTH {
+            return Reveal {
+                row: None,
+                reads: 0,
+                error: Some(format!("路径超过 {REVEAL_MAX_DEPTH} 层，定位已停止")),
+            };
+        }
+        let mut reads = 0usize;
+        // 根那一层：没展开就展开（一次 `read_dir`）。
+        if !self.roots[root_index].expanded {
+            self.toggle_root_at(root_index, fs);
+            reads += 1;
+        }
+        let mut node = root_index;
+        let mut current = root_path;
+        for (depth, name) in components.iter().enumerate() {
+            let is_target = depth + 1 == components.len();
+            let child_path = current.join(name);
+            let found = self
+                .node_at(node)
+                .is_some_and(|parent| parent.children.iter().any(|entry| entry.name == *name));
+            if !found {
+                let where_ = if depth == 0 {
+                    "根目录里".to_string()
+                } else {
+                    format!("「{}」里", current.display())
+                };
+                return Reveal {
+                    row: None,
+                    reads,
+                    error: Some(format!("{where_}没有「{name}」")),
+                };
+            }
+            if is_target {
+                break;
+            }
+            // 中间层：登记成节点，需要时展开。
+            let id = self.intern(child_path.clone(), name.clone(), depth as u32 + 1);
+            if !self.is_expanded(id) {
+                self.toggle(id, fs);
+                reads += 1;
+            }
+            node = id;
+            current = child_path;
+        }
+        let row = self.rows(usize::MAX).iter().position(|r| r.path == path);
+        Reveal {
+            row,
+            reads,
+            error: None,
+        }
+    }
+
     /// **F1-1**：显式指定这棵树是否遵守 `.gitignore`。
     ///
     /// 生产路径不用它（建树时自动取全局值）；测试用它把行为**钉死**，免得
@@ -1105,6 +1208,22 @@ impl Tree {
         }
     }
 }
+
+/// **F1-5**：一次「在树里定位」的结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reveal {
+    /// 目标在行列表里的下标（`None` = 没定位到，`error` 里有原因）。
+    pub row: Option<usize>,
+    /// 这次定位读了几层目录（给状态栏的「已展开 N 层」）。
+    pub reads: usize,
+    /// 没定位到时的人话原因。
+    pub error: Option<String>,
+}
+
+/// **F1-5**：定位最多往下展开几层。
+///
+/// 64 层远超人会手点的深度，而它挡的是「一个奇怪的深目录树把定位变成一次深扫」。
+pub const REVEAL_MAX_DEPTH: usize = 64;
 
 /// 根行显示的**文字**（`error` 时追加 `（不可读）`，见 [`Tree::rows`]）。
 ///
@@ -2634,5 +2753,7 @@ mod tests {
 
 #[cfg(test)]
 mod gitignore_tests;
+#[cfg(test)]
+mod reveal_tests;
 #[cfg(test)]
 mod hidden_tests;

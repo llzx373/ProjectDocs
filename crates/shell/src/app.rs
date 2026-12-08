@@ -17811,6 +17811,10 @@ pub enum ScrollOp {
     /// 撞车（用户在侧边栏上滚轮，正文跟着动一屏 —— 那是最烦人的一类 bug）。
     TreeScroll(i32),
     TreeSelect(i32),
+    /// **F1-5**：`Ctrl+Alt+R` —— 把树展开到活动文件并选中它。
+    ///
+    /// 侧边栏没开时会先打开（`toggle_sidebar`），因为「定位」的结果必须看得见。
+    TreeRevealActive,
     /// **F1-3**：`Home` / `End` —— 选中第一行 / 最后一行（`true` = 最后一行）。
     ///
     /// 与 `TreeSelect(±很大)` 的区别：后者在「行数比 i32 还大」的极端情况下会被
@@ -19074,6 +19078,14 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
     }
     if ctrl && alt && vk == K::VK_I.0 {
         return vec![ScrollOp::DocumentSummary];
+    }
+    // **F1-5**：`Ctrl+Alt+R` —— 在当前文件树里定位活动文件（R = reveal）。
+    //
+    // 与会话里其它 `Ctrl+Alt` 键并列（M / P / I / F / S / ↑ / ↓ 已占用）；
+    // 它不占字符通道，也不该被搜索条 / 面板吞掉 —— 用户在任何时候按它，
+    // 期望的都是「把树打开、展开到那个文件」。
+    if ctrl && alt && vk == K::VK_R.0 {
+        return vec![ScrollOp::TreeRevealActive];
     }
     // **切片 A1**：`Ctrl+Alt+F` —— Find All。排在搜索条拦截之前，因为它要
     // **带走**搜索条的模式（见 `open_findall`）。
@@ -20705,6 +20717,7 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
         ScrollOp::TreeSelect(delta) => tree_move(hwnd, run, delta),
         ScrollOp::TreeSelectEdge(last) => tree_select_edge(hwnd, run, last),
         ScrollOp::TreePage(direction) => tree_page(hwnd, run, direction),
+        ScrollOp::TreeRevealActive => tree_reveal_active(hwnd, run),
         ScrollOp::TreeExpand(expand) => tree_expand(hwnd, run, expand),
         ScrollOp::TreeActivate => tree_activate(hwnd, run),
         ScrollOp::FocusSidebar => focus_sidebar(hwnd, run),
@@ -27874,6 +27887,60 @@ fn tree_click_with(hwnd: HWND, run: &mut WindowRun, row: usize, pure: bool) {
     invalidate(hwnd, DirtyRegion::body_only());
 }
 
+/// **F1-5**：`Ctrl+Alt+R` —— 把树展开到活动文件并选中它。
+///
+/// # 三条行为
+///
+/// 1. **侧边栏没开就先打开**（`toggle_sidebar`，与 `Ctrl+B` 完全同一条路）——
+///    「定位」的结果必须看得见，否则用户按了键、屏幕上什么都没变；
+/// 2. **只展开祖先链**（`Tree::reveal`，每层至多一次 `read_dir`，深度有界）；
+/// 3. **失败说话**：文件不在工作区 / 某一层没有它（典型原因：被 `.gitignore` 排除）
+///    都在状态栏写清楚，而不是静默不动。
+fn tree_reveal_active(hwnd: HWND, run: &mut WindowRun) {
+    let Some(path) = run.documents.active().map(|doc| doc.path().to_path_buf()) else {
+        set_save_status(Some("没有可定位的文件（无标题文档）".into()));
+        return;
+    };
+    if !run.sidebar_open {
+        toggle_sidebar(hwnd, run);
+    }
+    let Some(tree) = run.tree.as_mut() else {
+        set_save_status(Some("文件树没有建起来，定位失败".into()));
+        return;
+    };
+    let report = tree.reveal(&path, &crate::filetree::RealFs);
+    match report.row {
+        Some(row) => {
+            set_navigation_focus(run, NavigationFocus::Tree);
+            tree_select_row(hwnd, run, row);
+            let message = if report.reads == 0 {
+                "已在树中定位（祖先都已展开）".to_string()
+            } else {
+                format!("已在树中定位（展开了 {} 层）", report.reads)
+            };
+            set_save_status(Some(message));
+        }
+        None => {
+            let reason = report.error.unwrap_or_else(|| "原因未知".to_string());
+            set_save_status(Some(format!("没在树里找到 {}：{reason}", file_label(&path))));
+            refresh_tree(run);
+        }
+    }
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.pending = DirtyRegion::body_only();
+        }
+    });
+    invalidate(hwnd, DirtyRegion::body_only());
+}
+
+/// 状态栏里用的短名字（拿不到文件名时退回整条路径）。
+fn file_label(path: &std::path::Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
 /// 侧边栏一屏能放几行（与绘制、命中同一个口径）。
 ///
 /// **F1-3**：`PgUp` / `PgDn` 与「选中项滚入可见区」共用它 —— 200% 缩放下如果
@@ -32033,6 +32100,49 @@ mod tests {
             "无标题文档没有路径：不猜（不拿「第 0 行」顶替）"
         );
     }
+    /// **F1-5**：`Ctrl+Alt+R` —— 侧边栏没开时先开，然后**只展开祖先链**并选中那一行。
+    ///
+    /// 旧代码上红：没有 `Tree::reveal`，也没有这个动作；用户只能自己一层层点。
+    #[test]
+    fn reveal_active_file_opens_the_sidebar_and_selects_the_row() {
+        let gate = with_cell_test();
+        let _fs = crate::filetree::real_fs_lock();
+        let root = projectdocs_testutil::TempDir::new("shell/app", "tree-reveal");
+        let target = root.write("a/b/file.txt", b"x\n");
+        root.write("a/sibling/inner.txt", b"i\n");
+        let mut run = run_with_one_document(&projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "tree-reveal-source",
+            ".txt",
+            b"y\n",
+        ));
+        run.workspace = crate::workspace::Workspace::new(root.path());
+        run.tree = None;
+        run.sidebar_open = false;
+        open_into_window(
+            hwnd_null(),
+            &mut run,
+            &target.to_string_lossy(),
+            false,
+            false,
+            None,
+            false,
+        );
+
+        tree_reveal_active(hwnd_null(), &mut run);
+
+        assert!(run.sidebar_open, "定位必须把侧边栏打开（否则屏幕上什么都不变）");
+        let rows = run.tree.as_ref().unwrap().rows(usize::MAX);
+        let selected = run.tree_selected.expect("定位之后必须有一行被选中");
+        assert_eq!(rows[selected].name, "file.txt");
+        assert!(
+            !rows.iter().any(|row| row.name == "inner.txt"),
+            "只展开祖先链：兄弟目录 a/sibling 不被展开（那一层读到了，但它的孩子没有）"
+        );
+        assert_eq!(run.navigation_focus, NavigationFocus::Tree, "定位之后焦点进树");
+        drop(gate);
+    }
+
     #[test]
     fn outline_keyboard_selects_folds_jumps_and_follows_preview() {
         // `OUTLINE_READS` 是进程级计数器：本测试真读一次，必须与启动路径的零读取断言串行。

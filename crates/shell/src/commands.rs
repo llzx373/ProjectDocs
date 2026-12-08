@@ -138,6 +138,8 @@ pub enum Command {
     TogglePurePreview,
     /// **切片 H3**：开/关 minimap（编辑器右栏）。
     ToggleMinimap,
+    /// **F1-5**：在文件树里定位当前文件（`Ctrl+Alt+R`）。
+    TreeRevealActive,
     /// 开/关自动换行。
     ToggleWrap,
     /// 循环下一套主题。
@@ -430,7 +432,7 @@ pub fn meta(command: Command) -> &'static CommandMeta {
 /// 这里保留它只是为了菜单显示（`key` 是 `None`，见 [`Command::Quit`] 的条目）。
 // 表长与 `every_command_is_in_the_table_exactly_once` 的清单必须同数 ——
 // 增加命令时两处一起改（编译期就能发现漏了表项）。
-static TABLE: [CommandMeta; 93] = [
+static TABLE: [CommandMeta; 94] = [
     CommandMeta {
         command: Command::SaveEncodingUtf8,
         label: "保存格式：编码 UTF-8",
@@ -748,6 +750,19 @@ static TABLE: [CommandMeta; 93] = [
             vk: 0x56,
             ctrl: true,
             shift: true,
+            alt: true,
+        }),
+        in_search_only: false,
+    },
+    CommandMeta {
+        // **F1-5**：`Ctrl+Alt+R` —— 命令面板与 `key_ops` 同源（那条交叉断言会核对）。
+        command: Command::TreeRevealActive,
+        label: "在文件树中定位当前文件",
+        accel: "Ctrl+Alt+R",
+        key: Some(KeyChord {
+            vk: 0x52,
+            ctrl: true,
+            shift: false,
             alt: true,
         }),
         in_search_only: false,
@@ -1284,6 +1299,8 @@ pub fn enabled(command: Command, ctx: &CommandContext) -> bool {
         Command::TogglePurePreview => ctx.markdown || ctx.pure_preview,
         // **切片 H3**：minimap 对任何有文档的视图都可用（只读文档同样可看可拖）。
         Command::ToggleMinimap => ctx.has_doc,
+        // **F1-5**：ctrl+alt+r 定位当前文件 —— 有文档就能用（树会自己打开）。
+        Command::TreeRevealActive => ctx.has_doc,
         Command::ToggleWrap => ctx.has_doc,
         Command::NextTheme => true,
         // **缺陷修复**：设置页随时可以打开（它与当前文档无关 —— 页面里既没有
@@ -1461,6 +1478,8 @@ pub fn checked(command: Command, ctx: &CommandContext) -> bool {
         // **切片 G3**：纯预览页的勾选态读 `viewmode` 的镜像。
         Command::TogglePurePreview => ctx.pure_preview,
         Command::ToggleMinimap => ctx.minimap,        Command::ToggleWrap => ctx.wrap,
+        // **F1-5**：定位不是开关 —— 勾选态恒 `false`（它不会「保持打开」）。
+        Command::TreeRevealActive => false,
         Command::AllowEdit => ctx.edit_allowed,
         // **切片 F1**：置顶是一个开关（勾选态 = 已置顶）。
         Command::TogglePinTab => ctx.tab_pinned,
@@ -1571,6 +1590,8 @@ impl Command {
             // **切片 G3**：纯预览页（进入 / 退出是同一个动作）。
             Command::TogglePurePreview => vec![ScrollOp::TogglePurePreview],
             Command::ToggleMinimap => vec![ScrollOp::ToggleMinimap],
+            // **F1-5**：定位不是开关，永远是同一个动作。
+            Command::TreeRevealActive => vec![ScrollOp::TreeRevealActive],
             Command::ToggleWrap => vec![ScrollOp::ToggleWrap],
             Command::NextTheme => vec![ScrollOp::NextTheme],
             // **缺陷修复**：设置页的唯一打开动作（`WM_KEYDOWN` 的 `Ctrl+,` 也走它）。
