@@ -1266,6 +1266,83 @@ pub struct Reveal {
 /// 64 层远超人会手点的深度，而它挡的是「一个奇怪的深目录树把定位变成一次深扫」。
 pub const REVEAL_MAX_DEPTH: usize = 64;
 
+/// **F2-2**：过滤最多命中多少行（超过就截断并如实说明）。
+///
+/// 500 是「一屏 30 行 × 16 屏」：再多的命中用户也不会翻，而它们会让过滤后的
+/// 行列表变成一个新的「大目录」——那正是本项不想制造的东西。
+pub const FILTER_MAX_HITS: usize = 500;
+
+/// **F2-2**：一次过滤的结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Filtered {
+    /// 保留的行：命中项 + 它们的祖先链（顺序与输入一致）。
+    pub rows: Vec<TreeRow>,
+    /// 命中的行数（不含为了保留结构而补上的祖先）。
+    pub hits: usize,
+    /// 命中超过上限而被截断了。
+    pub truncated: bool,
+}
+
+/// **F2-2**：按名字片段过滤**已加载的行**（不读盘）。
+///
+/// # 三条规则
+///
+/// 1. **只匹配已经读进树的行**：过滤不展开任何目录、不建索引 —— 想要"整个仓库"的人
+///    应该用 `Ctrl+P` / `Ctrl+Shift+F`。这条由调用方（`app`）保证「零次 `read_dir`」，
+///    本函数天然不碰 IO；
+/// 2. **命中项连同祖先链一起保留**：否则一屏里全是缩进乱的孤立文件名，用户看不出
+///    它在哪个目录里；
+/// 3. **大小写不敏感的子串**：与 `sidebar.show_hidden` 之外的所有"找东西"入口同一口径。
+///
+/// 截断只截「命中」，不截祖先：一条命中在截断点之后被丢弃时，它的祖先也不会留下
+/// —— 保留一棵只有目录没有内容的树没有意义。
+pub fn filter_rows(rows: &[TreeRow], needle: &str, max_hits: usize) -> Filtered {
+    let needle = needle.trim().to_lowercase();
+    if needle.is_empty() {
+        return Filtered {
+            rows: rows.to_vec(),
+            hits: 0,
+            truncated: false,
+        };
+    }
+    let mut keep = vec![false; rows.len()];
+    // 每一层最近一次出现的行下标（祖先链的来源）。
+    let mut last_at_depth: Vec<Option<usize>> = Vec::new();
+    let mut hits = 0usize;
+    let mut truncated = false;
+    for (index, row) in rows.iter().enumerate() {
+        let depth = row.depth as usize;
+        if last_at_depth.len() <= depth {
+            last_at_depth.resize(depth + 1, None);
+        }
+        let matched = row.name.to_lowercase().contains(&needle);
+        if matched {
+            if hits >= max_hits {
+                truncated = true;
+                break;
+            }
+            hits += 1;
+            keep[index] = true;
+            // 祖先链：0..depth 每一层最近的那一行。
+            for slot in last_at_depth.iter().take(depth).flatten() {
+                keep[*slot] = true;
+            }
+        }
+        last_at_depth[depth] = Some(index);
+    }
+    let rows = rows
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| keep[*index])
+        .map(|(_, row)| row.clone())
+        .collect();
+    Filtered {
+        rows,
+        hits,
+        truncated,
+    }
+}
+
 /// 根行显示的**文字**（`error` 时追加 `（不可读）`，见 [`Tree::rows`]）。
 ///
 /// 单根正常时它与 `Node::name` 逐字节相同 —— 「单根逐字节等价」不允许这里多出
@@ -2792,6 +2869,8 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod filter_tests;
 #[cfg(test)]
 mod gitignore_tests;
 #[cfg(test)]

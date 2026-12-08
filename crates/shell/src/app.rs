@@ -1635,6 +1635,8 @@ enum PromptKind {
     GotoLine,
     /// 保存命名会话：给会话起名字（收可打印字符）。
     SessionName,
+    /// **F2-2**：过滤文件树（收可打印字符；**输入时就生效**，不必按 Enter）。
+    TreeFilter,
 }
 
 impl PromptState {
@@ -1642,6 +1644,8 @@ impl PromptState {
     const HINT: &'static str = "跳转到行：";
     /// **切片 E2**：命名会话的提示语。
     const NAME_HINT: &'static str = "保存命名会话（名字）：";
+    /// **F2-2**：树内过滤的提示语。
+    const FILTER_HINT: &'static str = "过滤文件树（只搜已展开的行）：";
 
     /// 新建一个空的输入条。
     fn new() -> Self {
@@ -1685,6 +1689,13 @@ impl PromptState {
                     self.text.push(ch);
                 }
             }
+            PromptKind::TreeFilter => {
+                // 过滤词与命名会话同一条口径：控制字符不进，长度有上界（120）。
+                if ch.is_control() || self.text.chars().count() >= 120 {
+                    return false;
+                }
+                self.text.push(ch);
+            }
             PromptKind::SessionName => {
                 // 控制字符不进名字；128 是「一定超过校验上界（64）」的输入上界 ——
                 // 超长的名字要在按 Enter 时给出可见原因，而不是让键盘悄悄吞字符。
@@ -1717,6 +1728,7 @@ impl PromptState {
         let hint = match self.kind {
             PromptKind::GotoLine => Self::HINT,
             PromptKind::SessionName => Self::NAME_HINT,
+            PromptKind::TreeFilter => Self::FILTER_HINT,
         };
         let mut s = String::with_capacity(hint.len() + self.text.len() + 32);
         s.push_str(hint);
@@ -1724,6 +1736,7 @@ impl PromptState {
             s.push_str(match self.kind {
                 PromptKind::GotoLine => "（输入行号，Enter 确认，Esc 取消）",
                 PromptKind::SessionName => "（输入名字，Enter 保存，Esc 取消）",
+                PromptKind::TreeFilter => "（输入片段，边打边过滤；Enter 保留，Esc 清空）",
             });
         } else {
             s.push_str(&self.text);
@@ -2389,6 +2402,14 @@ pub struct WindowRun {
     /// 这个数描述「用户滚到哪儿了」。同一棵树在两个窗口里可以各有各的滚动位置
     /// （将来分屏时会需要），而一棵树只有一个展开状态。
     pub tree_scroll: usize,
+    /// **F2-2**：树内过滤的片段（空串 = 不过滤）。
+    ///
+    /// # 它过滤什么、不过滤什么
+    ///
+    /// 只过滤**已经读进树的行**（不展开目录、不建索引）—— 想要"整个仓库"的人该用
+    /// `Ctrl+P` / `Ctrl+Shift+F`。命中项连同祖先链一起留下（`filetree::filter_rows`），
+    /// 命中数有上界（`FILTER_MAX_HITS`），撞界如实标「已过滤 · 截断」。
+    pub tree_filter: String,
     /// **批次 2.1**：侧边栏开着吗（键盘/命中测试的唯一判据）。
     ///
     /// 与 `WindowRun::tree` 分开是为了让「关掉」不必销毁树：`Ctrl+B` 两次
@@ -12608,6 +12629,7 @@ pub fn run_window(
         tree_selected_path: None,
         navigation_focus: NavigationFocus::Document,
         tree_scroll: 0,
+        tree_filter: String::new(),
         sidebar_open: false,
         // **批次 2.4**：启动时**没有**最近文件（连 `recent::load` 都没调）——
         // 与 `tree` / `quick` 同一条形状：一个 `None` 值，零次 IO。
@@ -17865,6 +17887,13 @@ pub enum ScrollOp {
     /// 那三个面板都不住在侧边栏里」，那描述的是**设计意图**，不是实现。
     /// 现在按代码写，并由 `intercepting_modes_swallow_tab_and_sidebar_keys` 钉住。
     ToggleSidebar,
+    /// **F2-2**：`/`（树焦点下）—— 打开过滤输入条。
+    OpenTreeFilter,
+    /// **F2-2**：过滤输入条的内容变了 —— 把文本同步进 `run.tree_filter` 并重算可见行。
+    ///
+    /// 为什么不在 `prompt_char` 里直接改 `run.tree_filter`：那个函数只有 `AppState`
+    /// （窗口过程没有 `&mut WindowRun`）。走邮箱与其它「输入 → 主线程状态」同一条路。
+    TreeFilterChanged,
     /// **批次 2.1**：侧边栏滚了一格（`WHEEL_DELTA` 的格数，正 = 向下）。
     ///
     /// 侧边栏的滚动**不进** `ScrollRequest`：那个枚举描述的是正文视口，
@@ -19341,6 +19370,8 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
                     v if v == K::VK_LEFT.0 => vec![ScrollOp::TreeExpand(false)],
                     v if v == K::VK_RIGHT.0 => vec![ScrollOp::TreeExpand(true)],
                     v if v == K::VK_RETURN.0 => vec![ScrollOp::TreeActivate],
+                    // **F2-2**：`/` 打开过滤输入条（与 VS Code 的资源管理器一致）。
+                    v if v == K::VK_OEM_2.0 => vec![ScrollOp::OpenTreeFilter],
                     v if v == K::VK_ESCAPE.0 => vec![ScrollOp::ToggleSidebar],
                     _ => Vec::new(),
                 };
@@ -20588,10 +20619,14 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
     match op {
         ScrollOp::Scroll(req) => apply_scroll(hwnd, run, req),
         ScrollOp::OpenPrompt => open_prompt(hwnd),
+        // **F2-2**：`/` 在树焦点下打开过滤输入条。
+        ScrollOp::OpenTreeFilter => open_tree_filter(hwnd, run),
+        // **F2-2**：输入条里的字符变化 → 同步到 `run.tree_filter` 并重算可见行。
+        ScrollOp::TreeFilterChanged => tree_filter_changed(hwnd, run),
         ScrollOp::Char(c) => prompt_char(hwnd, c),
         ScrollOp::Backspace => prompt_backspace(hwnd),
         ScrollOp::Confirm => confirm_prompt(hwnd, run),
-        ScrollOp::Cancel => close_prompt(hwnd),
+        ScrollOp::Cancel => cancel_prompt(hwnd, run),
         // ── P4b：正文区的输入 ───────────────────────────────────────────
         ScrollOp::TypeChar(c) => apply_edit(hwnd, run, EditKey::TypeChar(c)),
         ScrollOp::Edit(k) => apply_edit(hwnd, run, k),
@@ -25861,6 +25896,73 @@ fn open_prompt(hwnd: HWND) {
     invalidate(hwnd, DirtyRegion::body_only());
 }
 
+/// **F2-2**：`/` —— 打开树过滤输入条（带着当前过滤词，便于修改）。
+fn open_tree_filter(hwnd: HWND, run: &mut WindowRun) {
+    if !run.sidebar_open || run.tree.is_none() {
+        set_save_status(Some("先按 Ctrl+B 打开文件树，再按 / 过滤".into()));
+        invalidate(hwnd, DirtyRegion::status_only());
+        return;
+    }
+    let text = run.tree_filter.clone();
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.prompt = Some(PromptState::with_kind(PromptKind::TreeFilter, text));
+            s.pending = DirtyRegion::body_only();
+        }
+    });
+    invalidate(hwnd, DirtyRegion::body_only());
+}
+
+/// **F2-2**：输入条内容变了 —— 同步 `run.tree_filter` 并重算可见行。
+///
+/// 只改**已加载行**的可见性：这里一次 `read_dir` 都不做（`fs_reads` 的增量是 0，
+/// 有断言守着）。
+fn tree_filter_changed(hwnd: HWND, run: &mut WindowRun) {
+    let text = with_cell(|c| {
+        c.state
+            .as_ref()
+            .and_then(|s| s.prompt.as_ref())
+            .filter(|p| p.kind == PromptKind::TreeFilter)
+            .map(|p| p.text.clone())
+    });
+    let Some(text) = text else {
+        return;
+    };
+    if run.tree_filter == text {
+        return;
+    }
+    run.tree_filter = text;
+    // 过滤之后行数变了：滚动与选中都要重新夹紧/落位（`refresh_tree` 里做）。
+    run.tree_scroll = 0;
+    refresh_tree(run);
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.pending = DirtyRegion::body_only();
+        }
+    });
+    invalidate(hwnd, DirtyRegion::body_only());
+}
+
+/// **F2-2**：输入条上的 `Esc`。
+///
+/// 普通输入条只是关掉；**过滤条**要把过滤清掉 —— 用户按 `Esc` 的意思是
+/// 「我不筛了」，而不是「把筛子留着但收起输入框」。
+fn cancel_prompt(hwnd: HWND, run: &mut WindowRun) {
+    let was_filter = with_cell(|c| {
+        c.state
+            .as_ref()
+            .and_then(|s| s.prompt.as_ref())
+            .is_some_and(|p| p.kind == PromptKind::TreeFilter)
+    });
+    close_prompt(hwnd);
+    if was_filter && !run.tree_filter.is_empty() {
+        run.tree_filter.clear();
+        run.tree_scroll = 0;
+        refresh_tree(run);
+        invalidate(hwnd, DirtyRegion::body_only());
+    }
+}
+
 /// 关掉输入条（Esc / 确认之后共用）。
 fn close_prompt(hwnd: HWND) {
     let changed = with_cell(|c| {
@@ -25876,32 +25978,46 @@ fn close_prompt(hwnd: HWND) {
 
 /// 输入条收一个字符。
 fn prompt_char(hwnd: HWND, ch: char) {
-    let changed = with_cell(|c| {
+    let (changed, is_filter) = with_cell(|c| {
         let Some(s) = c.state.as_mut() else {
-            return false;
+            return (false, false);
         };
         match s.prompt.as_mut() {
-            Some(p) => p.push(ch),
-            None => false,
+            Some(p) => {
+                let is_filter = p.kind == PromptKind::TreeFilter;
+                (p.push(ch), is_filter)
+            }
+            None => (false, false),
         }
     });
     if changed {
+        // **F2-2**：过滤是边打边生效的 —— 字符变化要立刻同步到 `run.tree_filter`
+        // （那需要 `&mut WindowRun`，窗口过程拿不到，所以走邮箱）。
+        if is_filter {
+            post_request(crate::app::ScrollOp::TreeFilterChanged);
+        }
         invalidate(hwnd, DirtyRegion::body_only());
     }
 }
 
 /// 输入条退格。
 fn prompt_backspace(hwnd: HWND) {
-    let changed = with_cell(|c| {
+    let (changed, is_filter) = with_cell(|c| {
         let Some(s) = c.state.as_mut() else {
-            return false;
+            return (false, false);
         };
         match s.prompt.as_mut() {
-            Some(p) => p.backspace(),
-            None => false,
+            Some(p) => {
+                let is_filter = p.kind == PromptKind::TreeFilter;
+                (p.backspace(), is_filter)
+            }
+            None => (false, false),
         }
     });
     if changed {
+        if is_filter {
+            post_request(crate::app::ScrollOp::TreeFilterChanged);
+        }
         invalidate(hwnd, DirtyRegion::body_only());
     }
 }
@@ -25933,6 +26049,14 @@ fn confirm_prompt(hwnd: HWND, run: &mut WindowRun) {
             }
         }
         PromptKind::SessionName => confirm_named_save(hwnd, run, &text),
+        // **F2-2**：过滤是**边打边生效**的（`prompt_char` 已经把它同步进了
+        // `run.tree_filter`）。Enter 只负责「保留过滤并回到树」，不重新计算。
+        PromptKind::TreeFilter => {
+            close_prompt(hwnd);
+            set_navigation_focus(run, NavigationFocus::Tree);
+            refresh_tree(run);
+            invalidate(hwnd, DirtyRegion::body_only());
+        }
     }
 }
 
@@ -27647,10 +27771,20 @@ fn tree_current_row(
 /// 「N 个根 · 主根名」，因为完整路径列表放不下，而根行本身已经各写一行。
 fn tree_title(run: &WindowRun) -> String {
     let roots = run.workspace.roots();
-    match roots.len() {
+    let base = match roots.len() {
         0 => String::new(),
         1 => roots[0].name().to_string(),
         n => format!("{n} 个根 · {}", roots[0].name()),
+    };
+    // **F2-2**：过滤生效时标题里要写清「过滤了什么、还剩几项、有没有截断」——
+    // 否则用户会把「被过滤掉」误当成「文件没了」。
+    match tree_filter_summary(run) {
+        Some((hits, truncated)) => format!(
+            "{base} · 过滤：{}（{hits} 项{}）",
+            run.tree_filter.trim(),
+            if truncated { "，已截断" } else { "" }
+        ),
+        None => base,
     }
 }
 
@@ -27845,22 +27979,17 @@ fn refresh_tree(run: &mut WindowRun) {
     let header_h = view::scaled_line_height(scale);
     let row_h = view::scaled_line_height(scale).max(1);
     let capacity = panel_rows(h, status_h, chrome_top(), header_h, 0, row_h);
-    // 滚动夹紧：折叠之后可见行可能变少，此时旧的 `tree_scroll` 会指到末尾之外。
-    let total = tree.row_count();
+    // **F2-2**：行列表的唯一来源 —— 没有过滤时它就是 `Tree::rows(max)`。
+    let total = tree_view_count(run);
     let max_scroll = total.saturating_sub(capacity);
     run.tree_scroll = run.tree_scroll.min(max_scroll);
     // **F2-1**：选中项的身份是**路径**；行号只是本帧的坐标。刷新之后按路径重新落一次
     // （外部新建/删除会让行号整体位移）。
-    //
-    // `tree` 是不可变借用，这里先用它的 `row_count` 算完再交给 `resolve_tree_selection`
-    // —— 后者要 `&mut WindowRun`（它改选中项），所以不能与 `tree` 的借用重叠。
-    let total = tree.row_count();
     resolve_tree_selection(run, total);
-    let tree = run.tree.as_ref().expect("上面刚判过 tree 存在");
     let selected = run
         .tree_selected
         .and_then(|row| row.checked_sub(run.tree_scroll));
-    let rows = tree.rows(run.tree_scroll + capacity.max(1));
+    let rows = tree_view_rows(run, run.tree_scroll + capacity.max(1));
     let rows = rows.into_iter().skip(run.tree_scroll).collect::<Vec<_>>();
     let layout = crate::filetree::layout_in(
         &rows,
@@ -27972,12 +28101,9 @@ fn tree_click_with(hwnd: HWND, run: &mut WindowRun, row: usize, pure: bool) {
     }
     set_navigation_focus(run, NavigationFocus::Tree);
     set_tree_selection(run, Some(row));
-    // 用**同一个** `Tree::rows` 的结果去取那一行 —— 与绘制用的是同一份数据，
-    // 于是「点到的行」与「看到的行」不可能差一行。
-    let Some(tree) = run.tree.as_ref() else {
-        return;
-    };
-    let Some(hit) = tree.row(row) else {
+    // 用**同一个**行列表的结果去取那一行 —— F2-2 之后树的行列表可能被过滤过，
+    // 所以这里也必须问 `tree_view_rows`（与绘制用的是同一份数据）。
+    let Some(hit) = tree_view_rows(run, usize::MAX).get(row).cloned() else {
         return;
     };
     let path = hit.path.clone();
@@ -28046,6 +28172,53 @@ fn tree_click_with(hwnd: HWND, run: &mut WindowRun, row: usize, pure: bool) {
 /// 2. **只展开祖先链**（`Tree::reveal`，每层至多一次 `read_dir`，深度有界）；
 /// 3. **失败说话**：文件不在工作区 / 某一层没有它（典型原因：被 `.gitignore` 排除）
 ///    都在状态栏写清楚，而不是静默不动。
+/// **F2-2**：这一帧树要画的**行列表**（唯一入口）。
+///
+/// # 为什么只留一个入口
+///
+/// 过滤之后，"第 3 行"不再是树里第 3 行 —— 绘制、点击、键盘、选中解析如果各算一遍，
+/// 就一定会出现「点到的行不是看到的行」。所以它们全部经过这里：
+///
+/// - 没有过滤：`Tree::rows(max)`（与 F2-2 之前逐字节相同）；
+/// - 有过滤：先把**已加载**的行线性化到 `TREE_FILTER_SCAN` 行，交给
+///   `filetree::filter_rows`（命中 + 祖先链），再按 `max` 取前 N 行。
+///
+/// `max` 是"要多少行"：绘制给 `scroll + capacity`，导航给 `usize::MAX`。
+fn tree_view_rows(run: &WindowRun, max: usize) -> Vec<crate::filetree::TreeRow> {
+    let Some(tree) = run.tree.as_ref() else {
+        return Vec::new();
+    };
+    let needle = run.tree_filter.trim();
+    if needle.is_empty() {
+        return tree.rows(max);
+    }
+    let all = tree.rows(TREE_FILTER_SCAN);
+    let filtered = crate::filetree::filter_rows(&all, needle, crate::filetree::FILTER_MAX_HITS);
+    filtered.rows.into_iter().take(max).collect()
+}
+
+/// **F2-2**：当前可见行数（= 过滤之后的行数）。
+fn tree_view_count(run: &WindowRun) -> usize {
+    tree_view_rows(run, usize::MAX).len()
+}
+
+/// **F2-2**：过滤之后的命中数与是否截断（给顶栏标题用）。
+fn tree_filter_summary(run: &WindowRun) -> Option<(usize, bool)> {
+    let needle = run.tree_filter.trim();
+    if needle.is_empty() {
+        return None;
+    }
+    let tree = run.tree.as_ref()?;
+    let all = tree.rows(TREE_FILTER_SCAN);
+    let filtered = crate::filetree::filter_rows(&all, needle, crate::filetree::FILTER_MAX_HITS);
+    Some((filtered.hits, filtered.truncated))
+}
+
+/// **F2-2**：过滤时最多线性化多少行。
+///
+/// 2 万行是「一个 2 万文件的目录展开之后」的量级；超过它就不再往深里找，
+/// 并在标题里说明「只在已展开的行里过滤」—— 过滤不是搜索，它不该有扫全库的野心。
+const TREE_FILTER_SCAN: usize = 20_000;
 /// **F2-1**：把树的选中设到第 `row` 行，并同时记下它的**路径**（唯一身份）。
 ///
 /// 所有改选中项的地方都必须走这里（`tree_click` / 键盘移动 / 定位 / 收起全部）——
@@ -28075,10 +28248,18 @@ fn resolve_tree_selection(run: &mut WindowRun, total: usize) {
         set_tree_selection(run, None);
         return;
     }
-    let resolved = run
-        .tree_selected_path
-        .as_deref()
-        .and_then(|path| run.tree.as_ref()?.row_index_of(path));
+    // **F2-2**：行号是**可见行**（过滤之后）的坐标，所以这里也要问可见行列表 ——
+    // 否则被过滤掉的选中项会拿到一个树里存在、屏幕上却看不见的行号。
+    let resolved = match run.tree_filter.trim().is_empty() {
+        true => run
+            .tree_selected_path
+            .as_deref()
+            .and_then(|path| run.tree.as_ref()?.row_index_of(path)),
+        false => run
+            .tree_selected_path
+            .as_deref()
+            .and_then(|path| tree_view_rows(run, usize::MAX).iter().position(|row| row.path == path)),
+    };
     match resolved {
         Some(row) => run.tree_selected = Some(row),
         None => {
@@ -28156,7 +28337,8 @@ fn tree_capacity(run: &WindowRun) -> usize {
 /// `←` 回到父目录。四处各写一遍「滚到可见区」必然有一处算错（这正是 tabbar 与
 /// 文件树都踩过的同一类坑）。
 fn tree_select_row(hwnd: HWND, run: &mut WindowRun, next: usize) {
-    let Some(total) = run.tree.as_ref().map(crate::filetree::Tree::row_count) else {
+    let total = tree_view_count(run);
+    if run.tree.is_none() {
         return;
     };
     if total == 0 {
@@ -28178,7 +28360,8 @@ fn tree_move(hwnd: HWND, run: &mut WindowRun, delta: i32) {
     if !run.sidebar_open || run.navigation_focus != NavigationFocus::Tree {
         return;
     }
-    let Some(total) = run.tree.as_ref().map(crate::filetree::Tree::row_count) else {
+    let total = tree_view_count(run);
+    if run.tree.is_none() {
         return;
     };
     if total == 0 {
@@ -28196,11 +28379,7 @@ fn tree_select_edge(hwnd: HWND, run: &mut WindowRun, last: bool) {
     }
     match last {
         true => {
-            let total = run
-                .tree
-                .as_ref()
-                .map(crate::filetree::Tree::row_count)
-                .unwrap_or(0);
+            let total = tree_view_count(run);
             if total > 0 {
                 tree_select_row(hwnd, run, total - 1);
             }
@@ -28214,7 +28393,8 @@ fn tree_page(hwnd: HWND, run: &mut WindowRun, direction: i32) {
     if !run.sidebar_open || run.navigation_focus != NavigationFocus::Tree || direction == 0 {
         return;
     }
-    let Some(total) = run.tree.as_ref().map(crate::filetree::Tree::row_count) else {
+    let total = tree_view_count(run);
+    if run.tree.is_none() {
         return;
     };
     if total == 0 {
@@ -28230,7 +28410,7 @@ fn tree_expand(hwnd: HWND, run: &mut WindowRun, expand: bool) {
     let Some(row) = run.tree_selected else {
         return;
     };
-    let Some(item) = run.tree.as_ref().and_then(|tree| tree.row(row)) else {
+    let Some(item) = tree_view_rows(run, usize::MAX).get(row).cloned() else {
         return;
     };
     if item.is_dir && item.expanded != expand {
@@ -28258,8 +28438,9 @@ fn tree_expand(hwnd: HWND, run: &mut WindowRun, expand: bool) {
 ///
 /// 只扫到 `row` 为止：DFS 前序保证祖先一定在前面出现，且更近的祖先在后面。
 fn tree_parent_row(run: &WindowRun, row: usize) -> Option<usize> {
-    let tree = run.tree.as_ref()?;
-    let rows = tree.rows(row + 1);
+    // **F2-2**：父目录也在**可见行**里找 —— 过滤之后，不可见的父目录不该被选中
+    // （那会让选中项跳到一个用户看不见的行上）。
+    let rows = tree_view_rows(run, row + 1);
     let depth = rows.get(row)?.depth;
     if depth == 0 {
         return None;
@@ -31281,6 +31462,7 @@ mod tests {
         tree_selected_path: None,
             navigation_focus: NavigationFocus::Document,
             tree_scroll: 0,
+        tree_filter: String::new(),
             sidebar_open: false,
             // **批次 2.4**：测试里也不读最近文件 —— 与启动路径同一个初值。
             recent: None,
@@ -32443,6 +32625,75 @@ mod tests {
         assert_eq!(run.tree_selected, Some(1), "行号跟着行序一起前移");
         let row = run.tree.as_ref().unwrap().row(1).expect("第 1 行");
         assert_eq!(row.name, "m.txt");
+        drop(gate);
+    }
+
+    /// **F2-2**：树内过滤只改**可见性** —— 一次 `read_dir` 都不做；`Esc` 清空。
+    ///
+    /// 旧代码上红：没有 `tree_filter`，树的行列表只有「全部」一种。
+    #[test]
+    fn the_tree_filter_hides_rows_without_reading_a_directory() {
+        let gate = with_cell_test();
+        let _fs = crate::filetree::real_fs_lock();
+        let root = projectdocs_testutil::TempDir::new("shell/app", "tree-filter");
+        root.write("alpha.txt", b"a\n");
+        root.write("guide.md", b"g\n");
+        root.write("notes.md", b"n\n");
+        let mut run = run_with_one_document(&projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "tree-filter-source",
+            ".txt",
+            b"s\n",
+        ));
+        run.workspace = crate::workspace::Workspace::new(root.path());
+        let mut tree = crate::filetree::Tree::new(root.path().to_path_buf());
+        tree.open(&crate::filetree::RealFs);
+        run.tree = Some(tree);
+        run.sidebar_open = true;
+
+        let before = crate::filetree::fs_reads();
+        open_tree_filter(hwnd_null(), &mut run);
+        assert!(with_cell(|c| c
+            .state
+            .as_ref()
+            .and_then(|s| s.prompt.as_ref())
+            .is_some_and(|p| p.kind == PromptKind::TreeFilter)));
+        // 模拟输入「.md」（真实路径是 `prompt_char` → 邮箱 → `TreeFilterChanged`）。
+        with_cell(|c| {
+            let p = c
+                .state
+                .as_mut()
+                .and_then(|s| s.prompt.as_mut())
+                .expect("过滤条开着");
+            p.push('.');
+            p.push('m');
+            p.push('d');
+        });
+        tree_filter_changed(hwnd_null(), &mut run);
+        assert_eq!(run.tree_filter, ".md");
+        assert_eq!(
+            crate::filetree::fs_reads(),
+            before,
+            "过滤只改可见性：一次目录都不许读"
+        );
+        let visible: Vec<String> = tree_view_rows(&run, usize::MAX)
+            .into_iter()
+            .map(|row| row.name)
+            .collect();
+        assert!(
+            visible.contains(&"guide.md".to_string()) && visible.contains(&"notes.md".to_string()),
+            "命中的文件要留下：{visible:?}"
+        );
+        assert!(
+            !visible.contains(&"alpha.txt".to_string()),
+            "不命中的文件要消失：{visible:?}"
+        );
+        assert_eq!(tree_view_count(&run), 3, "根 + 两个 .md");
+
+        // `Esc` = 不筛了：过滤清空、所有行回来。
+        cancel_prompt(hwnd_null(), &mut run);
+        assert!(run.tree_filter.is_empty());
+        assert_eq!(tree_view_count(&run), 4, "根 + 三个文件");
         drop(gate);
     }
 
