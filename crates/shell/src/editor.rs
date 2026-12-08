@@ -837,13 +837,16 @@ impl Editor {
                     .copied()
                     .find(|b| *b != b' ' && *b != b'\t')
             };
-            let plan = crate::autoindent::plan(&crate::autoindent::Context {
-                line_indent: &row.text[..indent_len],
-                before_caret: before,
-                next_non_space,
-                style,
-                eol,
-            });
+            let plan = crate::autoindent::plan_with(
+                crate::autoindent::enabled(),
+                &crate::autoindent::Context {
+                    line_indent: &row.text[..indent_len],
+                    before_caret: before,
+                    next_non_space,
+                    style,
+                    eol,
+                },
+            );
             edits.push((at, selection_end, plan.bytes, plan.caret));
         }
         if edits.is_empty() {

@@ -1266,6 +1266,40 @@ fn enter_after_an_open_bracket_indents_and_splits_the_pair() {
     assert_eq!(ed.offset(), 19, "光标停在中间那一行的末尾");
 }
 
+/// **P1（`auto_indent` 接线）**：开关关掉之后，`Enter` 只换行、不带缩进。
+///
+/// 走的是真实入口 `Editor::newline`（`plan_with` 是它唯一的分支点），所以这条同时
+/// 守住「开关关掉 = `Insert` 一条 EOL」与「开着时行为不变」两件事。
+#[test]
+fn enter_with_auto_indent_off_inserts_a_bare_newline() {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            crate::autoindent::set_enabled(self.0);
+        }
+    }
+    let _restore = Restore(crate::autoindent::enabled());
+    let style = crate::indent::IndentStyle {
+        tabs: false,
+        width: 4,
+    };
+
+    // 关掉：`    foo` 行尾按 Enter → 新行**没有**那 4 个空格。
+    crate::autoindent::set_enabled(false);
+    let mut f = Fixture::new("autoindent-off", b"    foo\n");
+    let mut ed = editor_at(false, 7);
+    ed.newline(&mut f.doc, style);
+    assert_eq!(f.text(), "    foo\n\n", "关掉后不复制行首空白");
+    assert_eq!(ed.offset(), 8, "光标落在新行行首");
+
+    // 开着的对照：同一份输入复制 4 个空格。
+    crate::autoindent::set_enabled(true);
+    let mut g = Fixture::new("autoindent-on", b"    foo\n");
+    let mut ed = editor_at(false, 7);
+    ed.newline(&mut g.doc, style);
+    assert_eq!(g.text(), "    foo\n    \n", "开着时行为不变");
+}
+
 /// **切片 D3**：多光标下每个光标按**自己那一行**的缩进，仍然一个撤销单元。
 #[test]
 fn enter_indents_each_cursor_from_its_own_line_in_one_undo_unit() {

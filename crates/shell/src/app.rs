@@ -1764,7 +1764,10 @@ struct StatusParts {
     tier: Option<String>,
     /// **R6**：编码 · 换行 · 语言 三段合一（`None` = 还没识别出来）。
     describe: Option<String>,
-    /// **R6**：`[只读]` / `[疑似二进制]` / `[落盘模式]` 这些可独立出现的标记。
+    /// **R6**：`[只读]` / `[疑似二进制]` / `[超大文件]` 这些可独立出现的标记。
+    ///
+    /// 第三段**不是** `[落盘模式]`：FR-1.7 的落盘没有实现，界面不写一个不存在的
+    /// 模式（判据在 `projectdocs_text::conformance`，README / 用户手册同口径）。
     flags: Vec<String>,
     /// **R6**：状态栏最多能放多少个 UTF-16 码元（由 `WM_SIZE` 算出来）。
     ///
@@ -4667,6 +4670,18 @@ fn apply_setting_live(
         ("match_brackets", Value::Bool(on)) => {
             crate::brackets::set_enabled(*on);
             refresh_brackets(hwnd, run, None);
+        }
+        // **P1**：`Enter` 自动缩进的总开关。它只影响**下一次** `Enter`（计划在按下
+        // 那一刻算），所以不需要重排或重绘一行 —— 状态栏给一句确认即可。
+        ("auto_indent", Value::Bool(on)) => {
+            crate::autoindent::set_enabled(*on);
+            let notice = if *on {
+                "自动缩进：开（Enter 复制行首空白、括号后加一级）"
+            } else {
+                "自动缩进：关（Enter 只换行，不带缩进）"
+            };
+            set_save_status(Some(notice.to_string()));
+            repaint_status_bar(hwnd);
         }
         // **P2**：两项运行时偏好。滚轮行数只改字段（下一次滚动就读到新值）；
         // 光标闪烁要重装定时器 —— 旧的 `Drop` 会 `KillTimer`，所以必须先清空。
@@ -12448,6 +12463,7 @@ pub fn run_window(
     // **P4**：新搜索默认值。
     crate::search_panel::set_defaults(prefs.search_defaults);
     crate::brackets::set_enabled(prefs.match_brackets);
+    crate::autoindent::set_enabled(prefs.auto_indent);
     crate::tabbar::set_close_buttons(prefs.close_buttons);
     crate::filetree::set_panel_width(prefs.sidebar_width);
     crate::preview::set_panel_width(prefs.preview_width);
@@ -29322,6 +29338,8 @@ struct RuntimePrefs {
     /// **P4**：新搜索默认值。
     search_defaults: projectdocs_core::search::SearchOptions,
     match_brackets: bool,
+    /// **P1**：Enter 自动缩进总开关（设置项 uto_indent，默认开）。
+    auto_indent: bool,
     /// **P4**：标签关闭格模式。
     close_buttons: crate::tabbar::CloseButtons,
     sidebar_width: i32,
@@ -29375,6 +29393,7 @@ impl Default for RuntimePrefs {
             tree_refresh_on_activate: true,
             search_defaults: projectdocs_core::search::SearchOptions::default(),
             match_brackets: true,
+            auto_indent: true,
             close_buttons: crate::tabbar::CloseButtons::Active,
             sidebar_width: crate::filetree::PANEL_WIDTH,
             preview_width: crate::preview::PANEL_WIDTH,
@@ -29489,6 +29508,7 @@ fn startup_prefs() -> RuntimePrefs {
         ),
         search_defaults: crate::search_panel::defaults_from_settings(&settings),
         match_brackets: crate::settings_schema::bool_or(&settings, "match_brackets", true),
+        auto_indent: crate::settings_schema::bool_or(&settings, "auto_indent", true),
         close_buttons: crate::tabbar::close_buttons_from_name(crate::settings_schema::enum_or(
             &settings,
             "tabs.close_button",
@@ -36039,6 +36059,75 @@ mod tests {
 
     /// **切片 F2**：设置页改 `font.size` —— **立即生效**（不再是「需重启」）、
     /// 原子写回、重启读同一份值。
+    #[test]
+    fn settings_edit_auto_indent_toggles_the_enter_behavior_and_persists() {
+        // **P1（0.1.1 之后的第一件事）**：`auto_indent` 从「未接线」变成真接线 ——
+        // 这条走完整链路：设置页搜到这一项 → 改值 → 进程级开关翻掉 → 写回
+        // `settings.txt` → 「重启」（同一份文件被启动路径重读）仍是新值。
+        let gate = with_cell_test();
+        struct Restore(bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                crate::autoindent::set_enabled(self.0);
+            }
+        }
+        let _restore = Restore(crate::autoindent::enabled());
+        assert!(crate::autoindent::enabled(), "默认是开");
+
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "settings-edit-autoindent",
+            ".txt",
+            b"    aa\n",
+        );
+        let mut run = run_with_one_document(&file);
+        let dir = projectdocs_testutil::TempDir::new("shell/app", "settings-edit-autoindent");
+        let path = dir.path().join("settings.txt");
+        std::fs::write(&path, "version=1\n").unwrap();
+        let hwnd = open_settings_at(&mut run, path.clone());
+        settings_query(&mut run, hwnd, "auto_indent");
+        assert_eq!(
+            run.settings.as_ref().unwrap().selected_item().unwrap().key,
+            "auto_indent"
+        );
+        let item = run.settings.as_ref().unwrap().selected_item().unwrap();
+        assert_eq!(item.value, "开", "默认开着");
+        run_op(
+            hwnd,
+            &mut run,
+            ScrollOp::Settings(crate::settings_page::Action::Activate),
+        );
+        run_op(
+            hwnd,
+            &mut run,
+            ScrollOp::Settings(crate::settings_page::Action::Adjust(1)),
+        );
+
+        // ① 立即生效：进程级开关翻成了「关」。
+        assert!(
+            !crate::autoindent::enabled(),
+            "改完立即生效：下一次 Enter 只换行"
+        );
+        // ② 写回设置文件。
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("auto_indent=false"), "{text}");
+        // ③ 页面上的值与来源跟着走。
+        let page = run.settings.as_ref().unwrap();
+        assert_eq!(page.selected_item().unwrap().value, "关");
+        assert_eq!(
+            page.selected_spec().unwrap().apply,
+            crate::settings_schema::Apply::Live,
+            "auto_indent 必须标「立即」"
+        );
+        // ④ 重启后仍是关（启动路径读的就是同一份文件）。
+        let settings = crate::settings::Settings::parse(&text);
+        assert!(
+            !crate::settings_schema::bool_or(&settings, "auto_indent", true),
+            "重启后必须是关"
+        );
+        drop(gate);
+    }
+
     #[test]
     fn settings_edit_font_size_applies_immediately_and_survives_restart() {
         let gate = with_cell_test();

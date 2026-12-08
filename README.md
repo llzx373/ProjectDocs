@@ -247,7 +247,7 @@ editor --edit README.md
   `--pipe-cmd` 可重复、参数原样传递；
 - **设置页面**（`Ctrl+,`，SETTINGS-PLAN P1/P2）：自绘模态页按 **9 个分类**列出全部设置项的
   **当前值 + 来源**（环境变量 / 设置文件 / 默认值 / 当前会话 / 内置常量 / 未接线），顶部搜索
-  按「键名 / 值 / 说明 / 分类名」过滤、分类列带匹配数；**设置页有 55 项可以直接改**（另有 `keymap.custom` 在设置文件里写、页面只读显示摘要，需重启）：
+  按「键名 / 值 / 说明 / 分类名」过滤、分类列带匹配数；**设置页有 56 项可以直接改**（另有 `keymap.custom` 在设置文件里写、页面只读显示摘要，需重启）：
   `theme` / `wrap` / `match_brackets` / `mouse_wheel_lines` / `caret_blink_ms` / `show_line_numbers` /
   `scrollbar.width` / `minimap` / `minimap.width` / `font.size` / `font.line_height`（立即生效）、`show_status_bar` / `font.family`（重启生效）、
   `indent.style` / `indent.width` / `reader.default_read_only` / `save_encoding_target` / `save_eol_target`（下次打开生效）、`convert_limit_mb`（下次保存生效）、`backup_on_exit` / `backup_keep_days` / `trim_trailing_whitespace_on_save` / `ensure_final_newline` / `auto_save` / `auto_save_ms` / `recent.max` / `tree.refresh_on_activate` / `search.default_case_sensitive` / `search.default_whole_word` / `search.default_regex` / `tabs.close_button` / `sidebar.width` / `preview.width` / `preview.sync_scroll` / `preview.engine` / `preview.web_max_mb` / `preview.web_max_lines` / `search.max_hits` / `tabs.show_single` / `tabs.max_visible` / `tree.respect_gitignore` / `outline.max_bytes` / `sidebar.show_hidden` / `window.remember_geometry` / `print.paper` / `print.margins` / `print.font_size` / `print.header` / `print.footer` / `print.line_numbers`（立即生效）、`restore_session`（重启生效）——
@@ -275,10 +275,10 @@ editor --edit README.md
   超限 / 非 JSON / 颜色非法 / scope 全不认识都拒绝整个文件并在状态栏说明；
 - **设置页的其余项**：P2 的 13 项、P3 的 8 项与 P4 的 20 项已全部交付；P5 的
   `keymap.custom`（设置文件里写）与 `keymap.preset` 已接线；`Enter` 自动缩进已由
-  切片 D3 交付（**默认开启**），但设置项 **`auto_indent` 的开关仍未接线**（页面上
-  如实标「未接线」）；**minimap 已由 ROADMAP 切片 H 交付**（`minimap` /
-  `minimap.width` 可改并即时写回）；页面内编辑键位、JSON 导入导出等缺口见
-  SETTINGS-PLAN §9；
+  切片 D3 交付，**`auto_indent` 开关也已接线**（默认开；关掉后 `Enter` 只换行、
+  不带缩进，改完下一次 `Enter` 就按新值算）；**minimap 已由 ROADMAP 切片 H 交付**
+  （`minimap` / `minimap.width` 可改并即时写回）；页面内编辑键位、JSON 导入导出等
+  缺口见 SETTINGS-PLAN §9；
 - **HTML / XML 标签名着色**：`<div>` 的 `div` 是默认色，只着色属性字符串与注释；
 - **2 个变体回落纯文本**（**Assembly**（助记符不是关键字，见「语法高亮」行的说明）/ **PlainText**）；
 - **正则的进阶语法**：反向引用 / 环视 / Unicode 属性类 / 非 ASCII 字符类，以及可匹配
@@ -337,7 +337,7 @@ editor --edit README.md
   全部由纯逻辑测试覆盖，真实创建 / 销毁由 `#[ignore]` 的手动测试
   （`real_webview_creation_then_destruction_returns_to_zero`）证明；**纯预览页（G3）**
   走同一个 WebView 实例（`set_pure` + 导航拦截），WebView 内容同样不做像素断言；
-- **落盘模式**真正落盘（FR-1.7）：只做检测（> 2 GiB 显示 `[落盘模式]`）；
+- **落盘模式**真正落盘（FR-1.7）：只做**分类**（> 2 GiB 状态栏显示 `[超大文件]`，不是 `[落盘模式]` —— 没有落盘就不许这么写），没有任何字节被写到临时文件；
 - **预览 ↔ 正文双向同步**：WebView 引擎双向（`data-source-line` + 350 ms 防打架时间窗），
   自绘降级仍是正文 → 预览单向（相对位移，不读全文）；纯预览页（G3）**不跟正文**滚动
   （正文不在屏幕上，预览滚动也不会挪动编辑器的视口）；
@@ -611,7 +611,7 @@ editor --edit README.md
 | **跨文件替换**（ROADMAP 切片 B） | ✅ **已实现** | 项目搜索条里 `Ctrl+H` 打开「替换为」，`Alt+Enter` 扫描并给出「将修改 N 个文件 / M 处」清单 + 每个文件的真 hunk（只读 `*.diff` 标签，**预览阶段不写工作区**）；再按 `Ctrl+Enter` 才逐文件「临时文件 + 落盘 + 原子替换」，`Esc` 取消。复用项目搜索的 `.gitignore` / 包含排除 / 大小写 / 全词 / 正则，替换展开与 `Alt+P` 同一条规则。写前逐文件重核对长度 / mtime / 身份 + 输出哈希；只读、二进制、编辑器里未保存的缓冲、单文件超 4 MiB、编码往返不一致都跳过并写明原因。**逐文件原子 + 失败清单，不是跨文件事务；跨文件不可整体撤销**。上界：扫描 2000 文件 / 64 MiB、清单 100 文件 / 10000 处 / 16 MiB，撞界标「已截断」；编码保持 UTF-8 / UTF-8 BOM / 带 BOM UTF-16 / GB18030 / Latin-1，EOL 原样不动 |
 | **预览 ↔ 正文双向同步** | ✅ **已实现（切片 G2；WebView 引擎）** | 预览 → 正文按 `data-source-line` 回报块行号；`SyncGuard` 用 350 ms 回声时间窗避免两侧互相拉扯。自绘降级路径仍只有正文 → 预览（4.4 的相对位移，不读全文） |
 | **实时重载**（文件被外部修改） | ✅ **已实现（批次 1.2）** | FR-1.8。正文用**指纹比对**（`len` + `mtime` 纳秒 + 是否存在）发现内容变化；C14 的文件树另用 `ReadDirectoryChangesW` 监听可见工作区，两条路径互不替代。检查挂在**消息间隙**上，`Watch::poll` 每 1 秒才真 `stat` 一次（空闲成本 = 一次 `Instant::elapsed`）。**干净文档自动重载**（「AI 写完、人看」的关键），**脏文档只提示**（`Ctrl+R` 按两次确认，自动重载会丢改动）；文件消失也提示。C13 起当前标签优先、所有后台标签分批检查：干净后台文件自动重载，脏后台文件只标记，切过去时明确提示；活动标签保留光标/选区/滚动附近位置，保存期间不重载。C15 起正文与后台任务使用有界位置读取，读前/读后核对身份、长度和 mtime；短读或代际变化返回错误，旧索引在新代际打开前取消并等待退出，不完整索引绝不标成完成。自己 `Ctrl+S` / 另存为之后 **rebless** 基线（否则每次保存都报「被外部改动」的假警报）。`--reload-probe --mutate none\|equal\|append\|delete` 可在无屏幕下造红（`equal` 等长覆写是靠 mtime 抓的唯一证据）|
-| **落盘模式**（超内存阈值写临时文件） | ❌ **未实现** | FR-1.7：**只做了检测**（> 2 GiB 显示 `[落盘模式]`），没有真正落盘 |
+| **落盘模式**（超内存阈值写临时文件） | ❌ **未实现** | FR-1.7：**只做了分类**（> 2 GiB 状态栏标 `[超大文件]`），没有真正落盘。**界面标记不叫 `[落盘模式]`**：那是需求原文的名字，而代码里没有任何落盘路径 —— `--help` 的「还没有的功能」里也列着它 |
 | **主题导入 / 导出**（FR-4.4 后半句；ROADMAP 切片 F3 / §4.6） | ✅ **已实现（切片 F3）** | 解析 **VS Code `tokenColors` JSON/JSONC**（`name` / `colors` / `tokenColors[].scope` / `settings.foreground` / `fontStyle`），映射到现有 13 个语义色 + 27 个界面色；`comment` / `keyword` / `string` / `number` / `function` / `type` / `constant` / `variable` / `operator` / `punctuation` / `tag` / `attribute` / `heading` / `link` / `emphasis` 等常见 scope；不确定的 scope **计数 + 最多 8 个示例**（状态栏「忽略了 N 个 scope」）。缺色沿用当前主题；前景/背景三通道和差 < 200 时回退，不产生不可读配色。上界：文件 **≤ 256 KiB**、`tokenColors` **≤ 2000 条**、scope **≤ 200 字符**；超限 / 非 JSON / 没有 tokenColors / 颜色非法 / scope 全不认识都拒绝整个文件并说明。**导出**写 `name` / `colors` / `tokenColors` 的严格 JSON，可再次导入（逐字段对拍）。入口：查看菜单「导入主题…」、文件菜单「导出主题…」与命令面板同源；设置页 `theme` 行的说明指向它们。**持久化：导入即临时生效**，不写 `settings.txt`，重启 / `F6` 换内置主题后消失。**不支持**：`tmTheme`（plist）、`#RRGGBBAA` alpha、逐 token 背景色、普通 token 的粗/斜/下划线/删除线字形（只计数并报告）；`window_close_hover_bg` 固定 Windows 关闭红，不导入也不导出 |
 | **打印 / PDF / 文件摘要**（ROADMAP 切片 F4 / §4.6） | ✅ **已实现（切片 F4）** | 纯分页在 `crates/shell/src/print.rs`（零 Win32）：A4 / Letter（兜底）、三档边距（20 mm / 10 mm / 宽）、页眉 `文件名 — 完整路径`、页脚 `第 N / 共 M 页`、每页行数 = `floor((内容高 − 页眉高 − 页脚高) / 行高)`、页数 = `max(1, ceil(行数 / 每页行数))`；长行**按缓冲行截断**（`…`，不按软换行折页），Tab 按 4 列展开，CJK 占 2 列。**打印范围**：全部 / 当前选区 / 页码范围（系统对话框的 `All / Pages / Selection`）。**上界**：单次 ≤ 500 页（超限拒绝并说明）、每行 ≤ 8 KiB、无行索引且 > 20 万行时拒绝（避免全文扫描）。渲染：`view::draw_print_page` 把同一页画进任意 DC（打印机或内存 DIB）；`projectdocs_platform::print_dialog` 封装 `PrintDlgW` + `StartDoc / StartPage / EndPage / EndDoc`（失败 / 提前返回在 `Drop` 里 `AbortDoc`）。**打印不改文档**、不触发保存、不产生脏状态。PDF = 选系统「Microsoft Print to PDF」打印机。**文件摘要**：`crates/shell/src/summary.rs` 行 / 字符（不含 CRLF）/ 词（Unicode 空白切分，CJK 按字计）/ 字节（含 / 不含 BOM）/ 只读 / 脏；**只读前 1 MiB**，撞界标「已截断」；行数来自行索引（与状态栏「共 N 行」同源）。入口：文件菜单「打印…」、命令面板、`Ctrl+Alt+P`；摘要 = 命令面板、`Ctrl+Alt+I`、点状态栏字节段（三处同源，同一个 `Command`）。**像素验收**：内存 DIB 上的页眉 / 正文 / 页脚墨迹、两条分页线、边距留白、第 2 页行范围、行号槽、空文档 |
 | **自绘 UI 的像素验收** | ✅ **已实现（阶段五批次 5 + 阶段六批次 2 / 3 / 4 / 5）** | `crates/shell/src/view/pixel_tests.rs` 用 `CreateDIBSection` 把合成 `Frame` 画进内存 DIB，再读 BGRA：标签栏底色 / 活动标签 / 脏标记 / 文字墨迹、**关闭格只在活动或 hover 出现**、**单文档标题单元与多文档第一个标签同左缘**、文件树底色 / 分隔线 / 行墨迹、快速打开输入条 / 浮层 / 选中条（含空候选）、结果列表、大纲、预览代码块、主 / 额外光标、状态栏、**菜单栏六项 / 活动与 hover 底色 / 弹出层底色 / 分隔线 / 勾选列 / 禁用项**、**工具栏 hover / 按下 / 禁用 / 已开 / 路径条 / 窄窗收缩**、五套主题。**边界**：合成帧 + `draw_frame`，不是窗口合成或人眼验收；不做 golden glyph 逐像素比对 |

@@ -59,6 +59,52 @@ use crate::indent::IndentStyle;
 /// 行首空白的复制上界（见模块文档「上界」）。
 pub const MAX_INDENT_BYTES: usize = 256;
 
+// 自动缩进**开不开**（设置项 `auto_indent`，默认开）。
+//
+// # 为什么是**线程局部**，而不是 `static AtomicBool`
+//
+// 与 `brackets::enabled()` 同一条思路（调用点在 `Editor::newline` 里，把它塞进
+// 签名会顺着一路改下去），但存储位置不同：编辑只发生在 UI 线程，而 `cargo test`
+// 每个测试各跑一个线程 —— 用进程级静态量的话，一条「关掉自动缩进」的测试会把
+// **并行**跑的别的 `Enter` 测试一起改掉（实测踩过：`enter_over_a_multi_line_…`
+// 偶发拿到空缩进）。线程局部让每个测试各有一份，`#[test]` 之间天然隔离。
+//
+// `plan()` 本身仍然是**纯函数**（`plan_with` 才是接开关的那一个），所以
+// 「缩进怎么算」这件事照样可以脱离开关单测。
+thread_local! {
+    static ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// 自动缩进开着吗（设置页「关闭」之后为假）。
+pub fn enabled() -> bool {
+    ENABLED.with(std::cell::Cell::get)
+}
+
+/// 打开 / 关闭自动缩进（设置项改值、启动读设置时各调一次）。
+pub fn set_enabled(on: bool) {
+    ENABLED.with(|e| e.set(on));
+}
+
+/// 按开关选一种计划：[`plan`]（自动缩进）或 [`plain`]（只插 EOL）。
+pub fn plan_with(enabled: bool, ctx: &Context<'_>) -> NewlinePlan {
+    if enabled {
+        plan(ctx)
+    } else {
+        plain(ctx)
+    }
+}
+
+/// **关掉自动缩进时**的计划：只插一个 EOL，光标落在新行行首。
+///
+/// 它与 [`plan`] 的差别就是「不复制行首空白、不按括号加一级、不做闭括号回退」——
+/// 也就是 `Enter` 退化成 `insert(doc, eol)` 的老行为。
+pub fn plain(ctx: &Context<'_>) -> NewlinePlan {
+    NewlinePlan {
+        bytes: ctx.eol.to_vec(),
+        caret: ctx.eol.len() as u64,
+    }
+}
+
 /// 一次 `Enter` 要插入的东西。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewlinePlan {
@@ -158,9 +204,30 @@ mod tests {
         width: 4,
     };
 
+    /// **P1（`auto_indent` 接线）**：开关关掉时，`Enter` 退化成「只插 EOL」。
+    ///
+    /// 这条钉的是 [`plan_with`] 的两条分支 —— 缩进、括号加一级、闭括号回退在关掉时
+    /// **一个字节都不该出现**，光标落在新行行首（`caret == eol.len()`）。
     #[test]
-    fn enter_copies_the_line_indent() {
-        let p = plan(&ctx(b"    ", b"    foo", None, SP4, b"\n"));
+    fn with_the_switch_off_enter_inserts_only_the_eol() {
+        // 开括号之后按 Enter：开着时是 `EOL + 一级缩进`，关掉时只有 `EOL`。
+        let c = ctx(b"    ", b"    fn f() {", Some(b'}'), SP4, b"\n");
+        let on = plan_with(true, &c);
+        assert_ne!(on.bytes, b"\n", "开着时要有缩进");
+        let off = plan_with(false, &c);
+        assert_eq!(off.bytes, b"\n", "关掉时只插 EOL");
+        assert_eq!(off.caret, 1, "光标落在新行行首");
+        // CRLF 文件里关掉时也只插它自己的 EOL。
+        let crlf = ctx(b"\t", b"\t\t", None, TAB, b"\r\n");
+        let off = plan_with(false, &crlf);
+        assert_eq!(off.bytes, b"\r\n", "EOL 跟着文档走，与开关无关");
+        assert_eq!(off.caret, 2);
+        // 与 [`plain`] 逐字节相同（两条入口不许分叉）。
+        assert_eq!(off, plain(&crlf));
+    }
+
+    #[test]
+    fn enter_copies_the_line_indent() {        let p = plan(&ctx(b"    ", b"    foo", None, SP4, b"\n"));
         assert_eq!(p.bytes, b"\n    ");
         assert_eq!(p.caret, 5, "光标在插入串末尾");
 

@@ -146,6 +146,12 @@ pub static SPECS: &[Spec] = &[
         apply: Apply::Live,
     },
     Spec {
+        key: "auto_indent",
+        kind: Kind::Bool,
+        default: "true",
+        apply: Apply::Live,
+    },
+    Spec {
         key: "reader.default_read_only",
         kind: Kind::Bool,
         default: "true",

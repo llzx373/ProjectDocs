@@ -4,6 +4,62 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [未发布]
+
+### `auto_indent` 设置项接线（P1）
+
+**症状**：`Ctrl+,` 设置页里 `auto_indent` 一直标着「未接线」，值一栏是「未实现」；
+但 `Enter` 自动缩进**其实一直是开着的**（切片 D3 交付），用户没法关掉。设置页上那句
+「Enter 自动缩进已实现；这个开关尚未接线」是诚实的，只是它指向一个**没有出口**的能力。
+
+**修法**（照 `match_brackets` 已走过的同一条路）：
+
+| 环节 | 落点 |
+|---|---|
+| schema | `settings_schema::SPECS` 新增 `auto_indent`（`Bool`，默认 `true`，`Apply::Live`） |
+| 启动 | `app::startup_prefs` 读 `auto_indent` → `autoindent::set_enabled` |
+| 运行时 | `apply_setting_live` 收到 `("auto_indent", Bool(on))` → 翻开关 + 状态栏回一句 |
+| 编辑路径 | `editor::newline` 改调 `autoindent::plan_with(autoindent::enabled(), …)` |
+| 设置页 | 从 `planned(...)` 改成 `add_raw(...)`：显示「开 / 关」与来源，可 `←→` 改、可恢复默认 |
+| 显示名 | `settings_page::display_value` 增加 `auto_indent` → 「开 / 关」（提交时状态栏也用这个） |
+
+纯逻辑侧新增 `plan_with(enabled, ctx)` 与 `plain(ctx)`：`plan()` 仍是纯函数，开关只在
+`plan_with` 这一处分叉，所以「缩进怎么算」照样能脱离开关单测。开关本身是
+**线程局部**的（不是 `static AtomicBool`）：编辑只在 UI 线程，而 `cargo test` 每个
+测试一个线程 —— 进程级静态量会让「关掉自动缩进」的测试污染并行跑的其它 `Enter`
+测试（实测踩过一次，见 `autoindent.rs` 的注释）。
+
+**断言（三条，分别钉在不同层）**：
+
+- `autoindent::with_the_switch_off_enter_inserts_only_the_eol` —— 关掉时只插 EOL、
+  光标落在行首，且 EOL 跟着文档走（含 CRLF）；
+- `editor::enter_with_auto_indent_off_inserts_a_bare_newline` —— 走真实入口
+  `Editor::newline`，关掉不缩进、开着的对照仍然缩进；
+- `app::settings_edit_auto_indent_toggles_the_enter_behavior_and_persists` —— 设置页
+  搜到这一项 → 改值 → 开关翻掉 → 写回 `settings.txt` → 「重启」（同一份文件重读）
+  仍是关。
+
+文档同步：README 的「设置页可改」计数 55 → **56**、`auto_indent` 不再列为未接线、
+用户手册 §8.3 的表格行与「已知边界」第 16 条改写、`research/SETTINGS-PLAN.md` 的
+默认值（`false` → `true`）与状态一并更新。
+
+### 「落盘模式」口径统一：界面不再声称一个不存在的模式（P1）
+
+**问题**：`> 2 GiB` 的文件状态栏显示 `[落盘模式]`，而代码里**没有任何落盘路径**
+（超大文件照样是 mmap + 有界读取）。同一个程序里 `--help` 的「还没有的功能」却明写着
+「落盘模式」未实现 —— 一句是谎话，一句是真话。
+
+**修法**：标记改成 **`[超大文件]`**，只陈述「这个文件很大」这一个能确定的事实。
+`OverSizeMode::Spill` 与 2 GiB 阈值**原样保留**（FR-1.7 的分类判据没变，将来真做落盘
+时只需把标记改回来）。为什么不在这一批把落盘做掉：落盘模式的接口（谁的写入走磁盘、
+要不要 fsync、崩溃后怎么恢复）必须与撤销栈一起设计，单独实现会返工。
+
+**断言**：`conformance::spill_flag_states_the_size_and_never_claims_a_spill` ——
+超大文件的标记必须恰好是 `[超大文件]`、且**不含「落盘」二字**；改回 `[落盘模式]`
+就会红。原有 `flags_are_independent_slots` 的两处字面量同步更新。
+
+文档同步：README 两处、用户手册三处、SPEC 的 FR-1.7 行与「未达成项」表。
+
 ## [0.1.1] - 2026-12-08
 
 ### 修复：菜单展开时鼠标仍是文本光标

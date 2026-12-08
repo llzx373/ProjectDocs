@@ -72,7 +72,7 @@
 |---|---|---|---|
 | `indent.style` | 枚举 tab/spaces | 按语言 | Tab 键插入什么 |
 | `indent.width` | 整数 1–16 | 4 | 空格缩进宽度 |
-| `auto_indent` | bool | false | Enter 自动缩进（当前未实现，置灰） |
+| `auto_indent` | bool | true | Enter 自动缩进（**2026-12-08 已接线**：设置页可改、立即生效、写回 `settings.txt`；关掉后 `Enter` 只换行） |
 | `wrap` | bool | false | 软换行 |
 | `wrap_column` | 整数 / 窗口 | 窗口 | 固定列宽时生效 |
 | `highlight_current_line` | bool | true | 当前行底色 |
@@ -230,7 +230,7 @@
    `trim_trailing_whitespace_on_save` / `ensure_final_newline`、
    `auto_save`（off / after_delay / on_focus_lost）/ `auto_save_ms`（立即生效）。
 4. **P4 搜索/侧栏/标签**。
-   **✅ 已实现（20 项；切片 G 后又加 3 项预览键，页面现在共 55 项可改）**：`recent.max`（最近文件条数）、`tree.refresh_on_activate`
+   **✅ 已实现（20 项；切片 G 后又加 3 项预览键，`auto_indent` 接线后页面现在共 56 项可改）**：`recent.max`（最近文件条数）、`tree.refresh_on_activate`
    （切回窗口刷新文件树）、`search.default_case_sensitive` / `default_whole_word` /
    `default_regex`（新搜索默认值）、`tabs.close_button`（关闭格时机）、
    `sidebar.width`（侧栏宽度）、`preview.width`（预览宽度，范围由规划的 240–1200

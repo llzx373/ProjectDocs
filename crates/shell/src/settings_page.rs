@@ -132,6 +132,10 @@ pub enum Source {
     /// 代码里写死的常量 —— 有真实值、但用户改不了。
     Builtin,
     /// 计划里有这一项，代码里没有接线（显示默认值并如实标注）。
+    ///
+    /// 现在没有项落到这一档（`auto_indent` 接线之后）；留着它是「如实标注」的载体，
+    /// 见 [`Builder::planned`] 的说明。
+    #[allow(dead_code)] // 目前没有未接线的项
     NotImplemented,
     /// **切片 H3**：设置文件里写了这一项，但值越界 / 不是数字 —— 运行期按默认值，
     /// 页面把来源标成这一档，用户能看到「我写的那行被忽略了」。
@@ -328,6 +332,7 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
     );
     let (font_family, font_family_source) = pref_enum(file, "font.family", "consolas");
     let (match_brackets, match_brackets_source) = pref_bool(file, "match_brackets", true);
+    let (auto_indent, auto_indent_source) = pref_bool(file, "auto_indent", true);
     let (default_read_only, default_read_only_source) =
         pref_bool(file, "reader.default_read_only", true);
     let (save_encoding, save_encoding_source) =
@@ -623,12 +628,15 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
         "10000",
         "多光标上限；撞上界时新加的光标被拒绝",
     );
-    b.planned(
+    b.add_raw(
         "auto_indent",
         Category::Editor,
-        "未实现",
-        "false",
-        "Enter 自动缩进已实现（ROADMAP 切片 D3，默认开启）；这个开关尚未接线",
+        if auto_indent { "开" } else { "关" },
+        if auto_indent { "true" } else { "false" },
+        auto_indent_source,
+        "true",
+        "Enter 自动缩进：复制行首空白、括号后加一级、闭括号落回基缩进；关掉后 Enter 只换行；立即生效",
+        false,
     );
     b.add_raw(
         "match_brackets",
@@ -1252,6 +1260,14 @@ impl Builder {
     }
 
     /// 计划里有、代码里没有：如实说「未接线」。
+    ///
+    /// # 现在没有调用者（`auto_indent` 接线之后）
+    ///
+    /// 它上一用户是 `auto_indent`：那个开关一直标着「未接线」，直到 2026-12-08 真正
+    /// 接上启动读设置、设置页改值、`editor::newline` 三条路径。**保留这个方法与
+    /// [`Source::NotImplemented`]**：它们是「如实标注」这条纪律的载体 —— 以后再有
+    /// 计划项没接线时，应当继续用它标出来，而不是让页面假装那里有东西。
+    #[allow(dead_code)] // 目前没有未接线的项（见上面的说明）
     fn planned(
         &mut self,
         key: &'static str,
@@ -1877,7 +1893,10 @@ pub fn display_value(key: &str, value: &crate::settings_schema::Value) -> String
         ("wrap", Value::Bool(false)) => "关".to_string(),
         ("show_line_numbers", Value::Bool(true)) => "开".to_string(),
         ("show_line_numbers", Value::Bool(false)) => "关".to_string(),
-        ("show_status_bar", Value::Bool(true)) => "开".to_string(),
+        // **P1**：`auto_indent` 接线之后，提交时状态栏与页面上的值都用这两个显示名。
+    ("auto_indent", Value::Bool(true)) => "开".to_string(),
+    ("auto_indent", Value::Bool(false)) => "关".to_string(),
+    ("show_status_bar", Value::Bool(true)) => "开".to_string(),
         ("show_status_bar", Value::Bool(false)) => "关".to_string(),
         ("indent.style", Value::Enum("language")) => "按语言".to_string(),
         ("indent.style", Value::Enum("spaces")) => "空格".to_string(),

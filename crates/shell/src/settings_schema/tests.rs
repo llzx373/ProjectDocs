@@ -282,6 +282,8 @@ fn apply_labels_are_stable() {
             "keymap.custom" | "keymap.preset" => {
                 assert_eq!(spec.apply, Apply::Restart, "{}", spec.key)
             }
+            // **P1**：`Enter` 自动缩进总开关 —— 改完下一次 `Enter` 就按新值算。
+            "auto_indent" => assert_eq!(spec.apply, Apply::Live, "{}", spec.key),
             other => panic!("schema 里多了一个没有应用时机的键：{other}"),
         }
     }

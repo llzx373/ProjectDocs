@@ -21,18 +21,20 @@
 //! 本模块**不再自己扫一遍 NUL** —— 那样就会绕过那条规则。它只读 `nul_at`
 //! 这个已经判好的结果。
 //!
-//! # 超大文件（FR-1.7）：只做检测，不做落盘
+//! # 超大文件（FR-1.7）：只做分类，不落盘
 //!
-//! > **TODO（阶段二）**：`> 2 GiB` 时进入「落盘模式」—— 编辑缓冲不再常驻内存，
-//! > 改为写临时文件 + 分页。本阶段**只检测并显示**，原因有两条：
+//! > **现状（2026-12-08 口径统一）**：`> 2 GiB` 时 `OverSizeMode::Spill` 只用来
+//! > **分类与标记**，没有任何字节被写到临时文件 —— 超大文件照样是 mmap + 有界读取，
+//! > 内存不随文件大小增长。
 //! >
-//! > 1. R6 是**只读浏览**阶段，没有任何编辑路径会持有大量内存，所以落盘模式
-//! >    此刻没有要保护的东西 —— 真正的内存压力出现在 R7/R8 的编辑缓冲上；
-//! > 2. 落盘模式的接口（谁的写入走磁盘、要不要 fsync、崩溃后怎么恢复）必须与
-//! >    撤销栈（R8）一起设计，单独实现一次会返工。
+//! > 因此界面上的标记是 **[`[超大文件]`](FileConformance::status_flags)**，而不是
+//! > 需求原文的 `[落盘模式]`：后者是一个不存在的行为，写出来就是撒谎；`--help`
+//! > 的「还没有的功能」里也明写着「落盘模式」未实现。等真正落盘落地时，再把标记
+//! > 改回 `[落盘模式]`，并把这条说明删掉。
 //! >
-//! > 现状：状态栏显示 `[落盘模式]`，并且 `OverSizeMode::Spill` 这个枚举值**已经存在**，
-//! > 未来的编辑路径只要 `match` 它就能接上。
+//! > 为什么不现在就把落盘做掉：落盘模式的接口（谁的写入走磁盘、要不要 fsync、
+//! > 崩溃后怎么恢复）必须与撤销栈一起设计，单独实现一次会返工 —— 这件事仍挂在
+//! > README 的「未实现」表里。
 
 use projectdocs_core::Document;
 
@@ -55,7 +57,7 @@ pub const SPILL_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub enum OverSizeMode {
     /// 常规：文件 ≤ 2 GiB，一切在映射里读。
     Normal,
-    /// **落盘模式**：文件 > 2 GiB。本阶段只显示标记，不实现真正的落盘（见模块文档）。
+    /// **超大文件**（FR-1.7 原文叫「落盘模式」）：文件 > 2 GiB。只做分类与标记，\n    /// **不落盘** —— 界面因此也只说 `[超大文件]`（见 [`FileConformance::status_flags`]）。
     Spill,
 }
 
@@ -131,8 +133,18 @@ impl FileConformance {
 
     /// **状态栏的标记段**：每一项都是独立的一段，互不覆盖。
     ///
-    /// 顺序与需求给的格式一致：`[只读] [二进制] [落盘模式]`——状态标记在前，
+    /// 顺序与需求给的格式一致：`[只读] [二进制] [超大文件]`——状态标记在前，
     /// 因为它们比编码更能改变用户对这个文件的态度。
+    ///
+    /// # 为什么第三段是 `[超大文件]` 而不是需求原文的 `[落盘模式]`
+    ///
+    /// FR-1.7 的原文是「> 2 GiB 进入落盘模式」。**我们没有落盘**：超大文件照样是
+    /// mmap + 有界读取，没有任何字节被写到临时文件。界面若写 `[落盘模式]`，就是
+    /// 声称一个不存在的模式 —— 而 `--help` 的「还没有的功能」清单里同时列着
+    /// 「落盘模式」（见 `shell::cli::UNIMPLEMENTED_FEATURES`），一个程序里两句话
+    /// 自相矛盾。所以这里只陈述**能确定的事实**：这个文件很大。
+    ///
+    /// 判据由 `spill_flag_states_the_size_and_never_claims_a_spill` 钉住。
     ///
     /// 「文件已变更」不在这个列表里：它的来源是**外部状态**（mtime），
     /// 不是文件内容，由 shell 在轮询时追加（见 `crate::conformance` 之外的
@@ -146,7 +158,7 @@ impl FileConformance {
             out.push("[二进制]".to_string());
         }
         if self.over_size.is_spill() {
-            out.push("[落盘模式]".to_string());
+            out.push("[超大文件]".to_string());
         }
         out
     }
@@ -391,7 +403,7 @@ mod tests {
         assert_eq!(flags.len(), 3, "{flags:?}");
         assert_eq!(flags[0], "[只读]");
         assert_eq!(flags[1], "[二进制]");
-        assert_eq!(flags[2], "[落盘模式]");
+        assert_eq!(flags[2], "[超大文件]");
         // 逐个单独出现时也只能有一段。
         let only_ro = FileConformance {
             read_only: true,
@@ -407,7 +419,34 @@ mod tests {
             over_size: OverSizeMode::Spill,
             ..FileConformance::empty()
         };
-        assert_eq!(only_spill.status_flags(), vec!["[落盘模式]".to_string()]);
+        assert_eq!(only_spill.status_flags(), vec!["[超大文件]".to_string()]);
+    }
+
+    /// **P1（口径统一，2026-12-08）**：状态栏**不许**声称一个不存在的行为。
+    ///
+    /// 这条测试是「能造红」的：把 `status_flags` 里那段改回 `[落盘模式]` 就会失败，
+    /// 并直接说出理由 —— 我们没有落盘。真做了落盘之后再改回来（连同模块文档里
+    /// 那一段说明一起删）。
+    #[test]
+    fn spill_flag_states_the_size_and_never_claims_a_spill() {
+        let c = FileConformance {
+            over_size: OverSizeMode::Spill,
+            ..FileConformance::empty()
+        };
+        assert_eq!(
+            c.status_flags(),
+            vec!["[超大文件]".to_string()],
+            "超大文件只陈述它很大这一个事实"
+        );
+        for flag in c.status_flags() {
+            assert!(
+                !flag.contains("落盘"),
+                "{flag} 声称了「落盘」，而代码里没有任何落盘路径"
+            );
+        }
+        // FR-1.7 的**分类**判据本身没变：阈值仍是 2 GiB，接口 `is_spill` 保留。
+        assert!(OverSizeMode::for_size(SPILL_THRESHOLD_BYTES + 1).is_spill());
+        assert!(!OverSizeMode::for_size(SPILL_THRESHOLD_BYTES).is_spill());
     }
 
     #[test]

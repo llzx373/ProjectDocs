@@ -205,22 +205,22 @@ fn every_planned_item_is_honestly_marked() {
             );
         }
     }
-    // 「未接线」清单不能悄悄变空（那会让这条测试变成永真）。
-    let planned = items
+    // 「未接线」清单**现在是空的**：最后一项 `auto_indent` 已于 2026-12-08 接线
+    // （启动读设置 / 设置页改值 / `editor::newline` 三条路径，见 CHANGELOG 0.1.1）。
+    //
+    // 这条断言刻意反过来钉住：**一旦有人把某个项标成 `NotImplemented`，就必须同时
+    // 给出「未接线」的字样**（上面那个循环已经逐项检查了），而这里保证「没有项
+    // 悄悄落进这一档」。机制本身保留 —— 见 `Builder::planned` 的说明。
+    let planned: Vec<&str> = items
         .iter()
         .filter(|i| i.source == Source::NotImplemented)
-        .count();
-    // 具体名字也钉住：少一条要么是真的接线了（那就该改这里），要么是误删。
-    // **切片 H3**：`minimap` 已接线（不再是 planned）。
-    for key in ["auto_indent"] {
-        assert!(
-            items
-                .iter()
-                .any(|i| i.key == key && i.source == Source::NotImplemented),
-            "{key} 必须仍如实标「未接线」"
-        );
-    }
-    assert!(planned >= 1, "未接线项只剩 {planned} 条，计划里的项被删了？");
+        .map(|i| i.key)
+        .collect();
+    assert!(
+        planned.is_empty(),
+        "现在没有计划项：{:?} 不该标「未接线」",
+        planned
+    );
 }
 
 #[test]
@@ -1047,8 +1047,12 @@ fn only_schema_backed_items_are_editable() {
         "字体 / 字号是 P2 后半段才接线的项（当前仍是内置常量）"
     );
     assert!(builtin.blocked_reason().unwrap().contains("内置"));
-    let planned = page.items().iter().find(|i| i.key == "auto_indent").unwrap();
-    assert!(planned.blocked_reason().unwrap().contains("未接线"));
+    // `auto_indent` 已于 2026-12-08 接线：现在它像别的已接线项一样可改。
+    let auto_indent = page.items().iter().find(|i| i.key == "auto_indent").unwrap();
+    assert!(
+        auto_indent.editable(),
+        "auto_indent 必须已接线（可改），不再标「未接线」"
+    );
     // **切片 H3**：minimap 已接线，页面可改。
     let minimap = page.items().iter().find(|i| i.key == "minimap").unwrap();
     assert!(minimap.editable(), "minimap 必须已接线（可改）");
