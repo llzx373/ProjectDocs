@@ -1813,7 +1813,8 @@ mod tests {
         // **切片 F3**：87 → 89（导入主题 / 导出当前主题）。
         // **切片 F4**：89 → 91（打印 / 文件摘要）。
         // **切片 G3**：91 → 92（纯预览页）。
-        assert_eq!(TABLE.len(), 93);
+        // **F1-5**：92 → 93（在文件树中定位）。
+        assert_eq!(TABLE.len(), 94);
         let mut seen = Vec::new();
         for m in table() {
             assert!(
@@ -1962,6 +1963,7 @@ mod tests {
             Command::ToggleSidebar, Command::ToggleOutline, Command::TogglePreview,
             Command::TogglePurePreview,
             Command::ToggleMinimap,
+            Command::TreeRevealActive,
             Command::ToggleWrap, Command::NextTheme, Command::GotoLine, Command::QuickOpen,
             Command::NextTab, Command::PrevTab, Command::DocStart, Command::DocEnd,
             Command::LineDuplicate, Command::LineDelete, Command::LineMoveUp,

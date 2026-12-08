@@ -1563,6 +1563,13 @@ struct AppState {
     /// 权威宽度住在 `crate::preview::PANEL_WIDTH_SETTING`（绘制与命中同源），
     /// 这里只有一个布尔。
     preview_drag: bool,
+    /// **F1-6**：正在拖文件树侧栏的**右缘**（改宽度）。
+    ///
+    /// 与 [`Self::preview_drag`] 同一条纪律：权威宽度住在
+    /// `crate::filetree::PANEL_WIDTH_SETTING`（绘制与命中同源），这里只有一个布尔。
+    /// 分开一格的理由也一样 —— `WM_MOUSEMOVE` 靠它决定「这一次移动改的是侧栏宽度，
+    /// 不是扩选」。
+    sidebar_drag: bool,
     /// **切片 E3**：正在跨视图拖动的标签（`None` = 没在拖）。
     ///
     /// # 为什么它在 `AppState` 而不是 `WindowRun`
@@ -1951,6 +1958,7 @@ impl AppState {
             tabs_other_last_layout: crate::tabbar::TabLayout::default(),
             divider_drag: false,
             preview_drag: false,
+            sidebar_drag: false,
             split_drag: None,
         }
     }
@@ -15943,6 +15951,7 @@ fn ibeam_in_geometry(g: &CursorGeometry, x: i32, y: i32) -> bool {
 /// |---|---|---|
 /// | 双视图分栏线 | `split::Layout::hit` 给出 `Divider`（几何与拖动同源） | 上下分栏 `IDC_SIZENS`、左右分栏 `IDC_SIZEWE` |
 /// | 编辑 / 预览分隔条 | 预览面板**左缘** ±4 dp 的竖带（且不是整窗预览） | `IDC_SIZEWE` |
+/// | **F1-6** 文件树侧栏右缘 | 树面板**右缘** ±4 dp 的竖带 | `IDC_SIZEWE` |
 ///
 /// 返回 `None` 表示「不在任何分隔条上」。调用方（`WM_SETCURSOR`）随后再问
 /// [`cursor_is_ibeam`] —— 分隔条那一带的语义是「拖它」，优先于「选字」。
@@ -15966,7 +15975,28 @@ fn divider_cursor_at(hwnd: HWND, x: i32, y: i32) -> Option<windows::core::PCWSTR
     if preview_divider_hit(hwnd, x, y) {
         return Some(IDC_SIZEWE);
     }
+    // **F1-6**：文件树侧栏的右缘 —— 同样是水平缩放箭头（拖动改宽度）。
+    if sidebar_divider_hit(hwnd, x, y) {
+        return Some(IDC_SIZEWE);
+    }
     None
+}
+
+/// **F1-6**：`(x, y)` 是否落在文件树侧栏的**右缘**（改宽度的那条窄带）。
+///
+/// 与 `preview_divider_hit` 同一个形状与同一条纪律：判据只用**上一帧真的画出去**的
+/// 面板几何（`tree_last_layout.panel.right`），左右各放宽 4 dp；`y` 必须落在面板里
+/// —— 否则状态栏那一段也会变成可拖区。
+fn sidebar_divider_hit(hwnd: HWND, x: i32, y: i32) -> bool {
+    let scale = projectdocs_platform::dpi_scale(hwnd);
+    let band = view::scale_px(4, if scale > 0.0 { scale } else { 1.0 }).max(2);
+    with_cell(|c| {
+        c.state.as_ref().is_some_and(|s| {
+            s.tree_last_layout.panel.is_some_and(|panel| {
+                y >= panel.top && y < panel.bottom && (x - panel.right).abs() <= band
+            })
+        })
+    })
 }
 
 /// **缺陷修复（预览与编辑区不可调比例）**：`(x, y)` 是否落在编辑 / 预览的分隔条上。
@@ -17111,6 +17141,11 @@ unsafe extern "system" fn wnd_proc(
             // 只在左键按着时算拖动：否则每次移动都会投一个请求、白白重排一屏。
             if (wparam.0 & 0x0001) != 0 {
                 let (x, y) = mouse_xy(lparam);
+                // **F1-6**：正在拖侧栏右缘 —— 只改宽度，不扩选、不自动滚。
+                if with_cell(|c| c.state.as_ref().is_some_and(|s| s.sidebar_drag)) {
+                    post_request(ScrollOp::SidebarDividerDrag { x });
+                    return LRESULT(0);
+                }
                 // **缺陷修复（预览与编辑区不可调比例）**：正在拖编辑 / 预览的分隔条。
                 // 与分栏线同一条纪律：这一次移动只改预览宽度，不扩选、不自动滚。
                 if with_cell(|c| c.state.as_ref().is_some_and(|s| s.preview_drag)) {
@@ -17209,18 +17244,25 @@ unsafe extern "system" fn wnd_proc(
                 // **E15**：菜单命令在抬起时执行（按下只记下按在哪一行）。
                 post_request(ScrollOp::MenuRelease { x: mx, y: my });
             }
-            let was_preview_drag = with_cell(|c| {
+            let (was_sidebar_drag, was_preview_drag) = with_cell(|c| {
                 if let Some(s) = c.state.as_mut() {
                     s.scrollbar_drag = false;
                     s.hscrollbar_drag = false;
                     s.minimap_drag = false;
                     s.divider_drag = false;
+                    // **F1-6**：侧栏宽度拖动到此结束（松手才写盘）。
+                    let sidebar = std::mem::replace(&mut s.sidebar_drag, false);
                     // **缺陷修复**：预览分隔条那一次拖动到此结束。
-                    std::mem::replace(&mut s.preview_drag, false)
+                    let preview = std::mem::replace(&mut s.preview_drag, false);
+                    (sidebar, preview)
                 } else {
-                    false
+                    (false, false)
                 }
             });
+            if was_sidebar_drag {
+                // 写回 `sidebar.width` + 状态栏提示（要 `&mut WindowRun`，所以走邮箱）。
+                post_request(ScrollOp::SidebarDividerEnd);
+            }
             if was_preview_drag {
                 // 写回设置 + 状态栏提示（要 `&mut WindowRun`，所以走邮箱）。
                 post_request(ScrollOp::PreviewDividerEnd);
@@ -17738,6 +17780,13 @@ pub enum ScrollOp {
     },
     /// **缺陷修复**：预览分隔条拖动结束 —— 把新宽度写回设置并给一条状态栏提示。
     PreviewDividerEnd,
+    /// **F1-6**：拖文件树侧栏的右缘（客户区 x）。
+    SidebarDividerDrag {
+        /// 客户区 x。
+        x: i32,
+    },
+    /// **F1-6**：侧栏宽度拖动结束 —— 把新宽度写回 `sidebar.width` 并给一条提示。
+    SidebarDividerEnd,
     /// **批次 1.2（PLAN §3）**：`Ctrl+Tab` / `Ctrl+Shift+Tab` —— 循环切换标签。
     ///
     /// # 为什么带一个方向而不是「下 / 上」两个变体
@@ -20686,6 +20735,8 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
         // **缺陷修复**：预览分隔条。
         ScrollOp::PreviewDividerDrag { x } => preview_divider_drag(hwnd, run, x),
         ScrollOp::PreviewDividerEnd => preview_divider_end(hwnd, run),
+        ScrollOp::SidebarDividerDrag { x } => sidebar_divider_drag(hwnd, run, x),
+        ScrollOp::SidebarDividerEnd => sidebar_divider_end(hwnd, run),
         // **阶段六批次 2（FR-8.3.12）**：位置性快捷键。
         ScrollOp::ActivateTab(i) => {
             let n = run.documents.len();
@@ -22641,6 +22692,23 @@ fn apply_click_button(
     // 任何控件上（标题行空白，但 `WM_NCHITTEST` 已经把它变成拖动窗口了 ——
     // 走到这里只可能是 classic 或极端情况）也 return，不让光标跳到正文第一行。
     if chrome_click(hwnd, run, x, y, drag) {
+        return;
+    }
+    // **F1-6**：侧栏右缘 —— 按下就开始拖宽度（与预览分隔条同一个形状）。
+    //
+    // 它排在侧栏 `TreeHit` 之前：`panel.contains` 是左闭右开，右缘那 1 px 本来
+    // 落在外面、会漏进正文（「拖到最后拐一下就去选字了」）。
+    if !drag && sidebar_divider_hit(hwnd, x, y) {
+        with_cell(|c| {
+            if let Some(s) = c.state.as_mut() {
+                s.sidebar_drag = true;
+            }
+        });
+        // 抓住鼠标：拖到面板外面（甚至窗口外）再松开也能收到抬起。
+        // SAFETY: hwnd 是本线程的窗口。
+        unsafe {
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(hwnd);
+        }
         return;
     }
     // **缺陷修复（预览与编辑区不可调比例）**：编辑 / 预览之间那条分隔条。
@@ -26528,6 +26596,80 @@ fn preview_divider_drag(hwnd: HWND, run: &mut WindowRun, x: i32) {
         }
     });
     invalidate(hwnd, DirtyRegion::whole());
+}
+
+/// **F1-6**：拖动侧栏右缘 —— 按指针位置改面板宽度。
+///
+/// # 三条与预览分隔条一致的纪律
+///
+/// 1. **拖动时不碰正文**：这一次移动只改宽度，不扩选、不自动滚（`WM_MOUSEMOVE`
+///    在投出本动作后就 `return`）；
+/// 2. **夹紧与设置页同源**：`crate::filetree::set_panel_width` 内部按
+///    `MIN_PANEL_WIDTH..=MAX_PANEL_WIDTH` 与「客户区一半」夹，这里只算「指针想
+///    要多少」；
+/// 3. **松手才写盘**：`WM_MOUSEMOVE` 一秒能来几百次，写设置是 `sidebar_divider_end`
+///    的事。
+fn sidebar_divider_drag(hwnd: HWND, run: &mut WindowRun, x: i32) {
+    if !run.sidebar_open {
+        return;
+    }
+    let scale = projectdocs_platform::dpi_scale(hwnd);
+    let (w, _) = client_size(hwnd);
+    let want = sidebar_width_for_pointer(w, x, scale);
+    if crate::filetree::panel_width_setting() == want {
+        return;
+    }
+    crate::filetree::set_panel_width(want);
+    // 面板宽了/窄了：树的行数预算跟着变（`refresh_tree` 用同一份几何重算），
+    // 而标签栏 / 顶部通道 / 正文的左缘全部右移 —— 整窗重画。
+    refresh_tree(run);
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.pending = DirtyRegion::whole();
+        }
+    });
+    invalidate(hwnd, DirtyRegion::whole());
+}
+
+/// **F1-6**：指针的 `x` → 侧栏的**逻辑宽度**（96 DPI 的 v96）。
+///
+/// 侧栏锚在客户区左缘，所以「手在哪」就是「面板右缘在哪」：`want_px = x`，
+/// 除以缩放换回 v96，再夹进 `MIN_PANEL_WIDTH..=MAX_PANEL_WIDTH` 与「客户区一半」
+/// —— **与设置页 `sidebar.width` 是同一个夹紧点**（`set_panel_width` 内部还会
+/// 再夹一次，两处同值）。
+///
+/// 抽成纯函数是为了能在单测里钉住边界（太窄 / 太宽 / 拖到窗口外），
+/// 不必开窗口，也不必碰进程级的宽度设置。
+fn sidebar_width_for_pointer(client_w: i32, x: i32, scale: f32) -> i32 {
+    let scale = if scale > 0.0 { scale } else { 1.0 };
+    let want_v96 = (x.max(0) as f32 / scale).round() as i32;
+    // 客户区一半（换算回 v96）是硬上界：侧栏不许吃掉正文。
+    let half_v96 = (client_w.max(0) as f32 / (2.0 * scale)).floor() as i32;
+    let upper = crate::filetree::MAX_PANEL_WIDTH
+        .min(half_v96.max(crate::filetree::MIN_PANEL_WIDTH));
+    want_v96.clamp(crate::filetree::MIN_PANEL_WIDTH, upper)
+}
+
+/// **F1-6**：拖动结束 —— 把宽度写回 `sidebar.width` 并在状态栏说一句。
+///
+/// 写盘走**与设置页同一条**通道（`settings_store::Store::set`），所以「拖出来的宽度」
+/// 与「页面上改的宽度」是同一个键、同一份夹紧、同一次原子写回。
+fn sidebar_divider_end(hwnd: HWND, run: &mut WindowRun) {
+    let width = crate::filetree::panel_width_setting();
+    let mut saved = false;
+    if let Some(spec) = crate::settings_schema::spec("sidebar.width") {
+        if let Some(store) = run.settings_store.as_mut() {
+            saved = store
+                .set(spec, &crate::settings_schema::Value::Int(width.max(0) as u32))
+                .is_ok();
+        }
+    }
+    set_save_status(Some(if saved {
+        format!("侧栏宽度已保存：{width}（设置项 sidebar.width）")
+    } else {
+        format!("侧栏宽度：{width}（只对本窗口生效）")
+    }));
+    invalidate(hwnd, DirtyRegion::body_only());
 }
 
 /// **缺陷修复**：指针的 `x` → 预览面板的**逻辑宽度**（96 DPI 的 v96）。
@@ -32140,6 +32282,67 @@ mod tests {
             "只展开祖先链：兄弟目录 a/sibling 不被展开（那一层读到了，但它的孩子没有）"
         );
         assert_eq!(run.navigation_focus, NavigationFocus::Tree, "定位之后焦点进树");
+        drop(gate);
+    }
+
+    /// **F1-6**：侧栏宽度的两个纯边界（拖动 ↔ 设置页同一个夹紧点）。
+    #[test]
+    fn sidebar_width_for_pointer_clamps_between_min_and_half_the_client() {
+        // 96 DPI：指针在 300 → 300；拖到窗口外（负数）→ 最小值 120。
+        assert_eq!(sidebar_width_for_pointer(1600, 300, 1.0), 300);
+        assert_eq!(sidebar_width_for_pointer(1600, -40, 1.0), 120);
+        assert_eq!(sidebar_width_for_pointer(1600, 5000, 1.0), 640, "最大 640");
+        // 窄窗口：只能到客户区一半（800/2 = 400）。
+        assert_eq!(sidebar_width_for_pointer(800, 5000, 1.0), 400);
+        // 200% 缩放：物理 300 px = 逻辑 150。
+        assert_eq!(sidebar_width_for_pointer(3200, 300, 2.0), 150);
+    }
+
+    /// **F1-6**：拖动侧栏右缘改宽度 → 松手写回 `sidebar.width`。
+    ///
+    /// 旧代码上红：`AppState` 没有 `sidebar_drag`，`ScrollOp` 没有这两个变体，
+    /// 侧栏宽度只能改设置。
+    #[test]
+    fn dragging_the_sidebar_edge_changes_the_width_and_writes_it_back() {
+        let gate = with_cell_test();
+        struct Guard(i32);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                crate::filetree::set_panel_width(self.0);
+            }
+        }
+        let _guard = Guard(crate::filetree::panel_width_setting());
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "sidebar-divider-drag",
+            ".txt",
+            b"aa\n",
+        );
+        let mut run = run_with_one_document(&file);
+        run.settings_store = Some(crate::settings_store::Store::at(
+            file.path().with_extension("settings.txt"),
+        ));
+        run.sidebar_open = true;
+
+        sidebar_divider_drag(run.hwnd, &mut run, 500);
+        // 测试进程里 `client_size(hwnd_null())` 是 0 宽，于是「客户区一半」把它夹到
+        // 最小宽度 —— 要紧的是拖动**真的改了运行时宽度**，边界由纯函数那条断言守。
+        assert_eq!(
+            crate::filetree::panel_width_setting(),
+            crate::filetree::MIN_PANEL_WIDTH,
+            "零宽客户区下夹到最小宽度（不许算出负数或 0）"
+        );
+
+        sidebar_divider_end(run.hwnd, &mut run);
+        let written = std::fs::read_to_string(file.path().with_extension("settings.txt"))
+            .unwrap_or_default();
+        assert!(
+            written.contains(&format!(
+                "sidebar.width={}",
+                crate::filetree::MIN_PANEL_WIDTH
+            )),
+            "松手必须把宽度写回设置文件，实际：{written:?}"
+        );
         drop(gate);
     }
 

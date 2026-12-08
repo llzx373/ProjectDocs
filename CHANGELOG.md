@@ -6,6 +6,31 @@
 
 ## [未发布]
 
+### F1-6 拖侧栏右缘改宽度（松手写回 `sidebar.width`）
+
+**症状**：侧栏宽度只能去设置页改。预览那边早就有「拖分隔条」，侧栏没有；而侧栏宽度是
+最常被临时调的一格（看长路径 / 让出正文）。
+
+**修法**（与预览分隔条同一套形状）：
+
+- `sidebar_divider_hit`：树面板**右缘** ±4 dp 的竖带（几何来自上一帧真的画出去的
+  `tree_last_layout`），`y` 必须落在面板里；
+- `divider_cursor_at` 的增加一条 → `IDC_SIZEWE`；`apply_click` 按下即 `SetCapture` 开始拖；
+- `WM_MOUSEMOVE` 里 `sidebar_drag` 分支**先于**扩选：这一次移动只改宽度、不碰正文；
+- `sidebar_width_for_pointer`（纯函数）把指针 x 换成逻辑宽度，夹进
+  `MIN_PANEL_WIDTH..=MAX_PANEL_WIDTH` 与「客户区一半」——**与设置页同一个夹紧点**；
+- 松手（`WM_LBUTTONUP`）才写盘：`sidebar_divider_end` 走 `settings_store` 的同一个键，
+  状态栏给「已保存 / 只对本窗口生效」。
+
+**断言**：
+
+- `sidebar_width_for_pointer_clamps_between_min_and_half_the_client` —— 五个边界
+  （正常 / 拖出窗口左 / 超上限 / 窄窗口一半 / 200% 缩放）；
+- `dragging_the_sidebar_edge_changes_the_width_and_writes_it_back` —— 拖 → 运行时宽度变
+  → 松手后 `settings.txt` 里真的有 `sidebar.width=…`。
+
+文档同步：用户手册 §4.3、README 的侧栏行。
+
 ### F1-5 `Ctrl+Alt+R`：在文件树里定位当前文件
 
 **症状**：从 `Ctrl+P` / 项目搜索打开一个深目录里的文件之后，想在树里看它一眼，只能自己
