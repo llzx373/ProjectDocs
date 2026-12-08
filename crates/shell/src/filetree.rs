@@ -1140,6 +1140,14 @@ impl Tree {
         None
     }
 
+    /// **F3-2**：某条路径的节点号（根 = `0..roots.len()`；子目录 = `roots.len()` + `nodes` 下标）。
+    ///
+    /// 菜单动作（折叠子树、按路径展开）需要它：路径是身份（F2-1），节点号是
+    /// `Tree` 内部那套存储的索引 —— 两者之间的换算只允许有这一个出口。
+    pub fn node_of_path(&self, path: &Path) -> Option<usize> {
+        self.node_of(path)
+    }
+
     /// 某条路径的节点号（根 = `0..roots.len()`；子目录 = `roots.len()` + `nodes` 下标）。
     fn node_of(&self, path: &Path) -> Option<usize> {
         if let Some(index) = self.roots.iter().position(|n| n.path == path) {

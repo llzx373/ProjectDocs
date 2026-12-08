@@ -17940,6 +17940,14 @@ pub enum ScrollOp {
     /// 为什么不在 `prompt_char` 里直接改 `run.tree_filter`：那个函数只有 `AppState`
     /// （窗口过程没有 `&mut WindowRun`）。走邮箱与其它「输入 → 主线程状态」同一条路。
     TreeFilterChanged,
+    /// **F3-2**：右键动作族 —— 对 `run.tree_target` 生效（没有目标时状态栏说明）。
+    ///
+    /// # 为什么一个变体带参数而不是八个变体
+    ///
+    /// 八个动作共用同一条前置（取目标 + 没有就说话），差别只在「取到之后做什么」。
+    /// 一个带枚举参数的变体让「取目标」只写一次，而 `TreeContextAction` 是纯数据，
+    /// 命令表（F3-3）与右键菜单（F3-1）都能直接构造它。
+    TreeContext(TreeContextAction),
     /// **批次 2.1**：侧边栏滚了一格（`WHEEL_DELTA` 的格数，正 = 向下）。
     ///
     /// 侧边栏的滚动**不进** `ScrollRequest`：那个枚举描述的是正文视口，
@@ -20872,6 +20880,8 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
         ScrollOp::TreeSelectEdge(last) => tree_select_edge(hwnd, run, last),
         ScrollOp::TreePage(direction) => tree_page(hwnd, run, direction),
         ScrollOp::TreeRevealActive => tree_reveal_active(hwnd, run),
+        // **F3-2**：右键动作族（对 `run.tree_target` 生效）。
+        ScrollOp::TreeContext(action) => tree_context_action(hwnd, run, action),
         ScrollOp::TreeExpand(expand) => tree_expand(hwnd, run, expand),
         ScrollOp::TreeActivate => tree_activate(hwnd, run),
         ScrollOp::FocusSidebar => focus_sidebar(hwnd, run),
@@ -28427,6 +28437,186 @@ fn tree_target_of(row: &crate::filetree::TreeRow) -> TreeTarget {
         root: row.path.clone(),
         expanded: row.expanded,
     }
+}
+
+/// **F3-2**：右键菜单里的只读动作（全部不写盘、不删、不改名）。
+///
+/// # 为什么只有这八项
+///
+/// 计划里的「在新标签打开」与「在此文件夹中搜索」**没有实现**，原因是它们会撒谎：
+///
+/// | 计划项 | 为什么不做 |
+/// |---|---|
+/// | 在新标签打开 | 本项目**不允许**同一个文件开两个标签（`open_into_window` 用 `position_of` 切过去；两个 `Document` 映射同一文件会互相覆盖）。做成菜单项就是在承诺一件做不到的事 |
+/// | 在此文件夹中搜索 | 项目搜索的范围粒度是**工作区根**（`CycleProjectScope`），没有「子目录」这一档。想搜子目录现在的正解是把那个目录加成根（本菜单就有） |
+///
+/// 两者都记进 CHANGELOG 与用户手册，而不是留一个点了没反应的项。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TreeContextAction {
+    /// 打开：文件 → 标签；目录 → 展开 / 折叠（与单击同一行为）。
+    Open,
+    /// 纯预览打开：打开成标签并切到纯预览页。
+    OpenPurePreview,
+    /// 复制完整路径。
+    CopyPath,
+    /// 复制相对路径（相对于**它所属的根**；多根下两个同名文件的答案不同）。
+    CopyRelativePath,
+    /// 在资源管理器中显示（`explorer /select,`，文件也会被选中）。
+    RevealInExplorer,
+    /// 把这一项（目录）加成工作区根。
+    AddAsRoot,
+    /// 折叠这一棵子树（只对展开着的目录可用）。
+    CollapseSubtree,
+    /// 重读整棵树（无目标也能用）。
+    Refresh,
+}
+
+/// **F3-2**：右键动作的入口 —— 取目标、分派、统一给反馈。
+///
+/// `Refresh` 不需要目标（它作用于整棵树）；其它七项没有目标时在状态栏说明，
+/// 而不是静默什么都不做。
+fn tree_context_action(hwnd: HWND, run: &mut WindowRun, action: TreeContextAction) {
+    if action == TreeContextAction::Refresh {
+        tree_refresh(hwnd, run);
+        return;
+    }
+    let Some(target) = run.tree_target.clone() else {
+        set_save_status(Some("先在文件树里右键选一项".to_string()));
+        repaint_status_bar(hwnd);
+        return;
+    };
+    match action {
+        TreeContextAction::Refresh => unreachable!("上面已经处理"),
+        TreeContextAction::Open => {
+            if target.is_dir {
+                // 目录：与单击一致（展开 / 折叠），不打开任何文档。
+                if let Some(row) = run
+                    .tree
+                    .as_ref()
+                    .and_then(|tree| tree.row_index_of(&target.path))
+                {
+                    tree_click(hwnd, run, row);
+                }
+            } else {
+                open_into_window(
+                    hwnd,
+                    run,
+                    &target.path.to_string_lossy(),
+                    false,
+                    false,
+                    None,
+                    true,
+                );
+            }
+        }
+        TreeContextAction::OpenPurePreview => {
+            if target.is_dir {
+                set_save_status(Some("目录不能纯预览打开".to_string()));
+                repaint_status_bar(hwnd);
+                return;
+            }
+            if open_into_window(
+                hwnd,
+                run,
+                &target.path.to_string_lossy(),
+                false,
+                false,
+                None,
+                true,
+            ) {
+                crate::viewmode::set_pure(true);
+                set_save_status(Some(format!("已按纯预览打开 {}", target.path.display())));
+                repaint_status_bar(hwnd);
+            }
+        }
+        TreeContextAction::CopyPath => {
+            tree_copy_path(hwnd, run, &target, false);
+        }
+        TreeContextAction::CopyRelativePath => {
+            tree_copy_path(hwnd, run, &target, true);
+        }
+        TreeContextAction::RevealInExplorer => {
+            tree_reveal_in_explorer(hwnd, run, &target);
+        }
+        TreeContextAction::AddAsRoot => {
+            if !target.is_dir {
+                set_save_status(Some("只有目录能加工作区根".to_string()));
+                repaint_status_bar(hwnd);
+                return;
+            }
+            match run.workspace.add_root(&target.path) {
+                Ok(_) => {
+                    set_save_status(Some(format!("已添加工作区根：{}", target.path.display())));
+                    run.tree_target = None;
+                    rebuild_tree_now(hwnd, run);
+                }
+                Err(reason) => {
+                    set_save_status(Some(format!("加根失败：{reason}")));
+                }
+            }
+            repaint_status_bar(hwnd);
+        }
+        TreeContextAction::CollapseSubtree => {
+            if !target.is_dir || !target.expanded {
+                set_save_status(Some("这一项没有展开的子树可折叠".to_string()));
+                repaint_status_bar(hwnd);
+                return;
+            }
+            let collapsed = run
+                .tree
+                .as_mut()
+                .and_then(|tree| tree.node_of_path(&target.path))
+                .map(|node| run.tree.as_mut().is_some_and(|tree| tree.toggle(node, &crate::filetree::RealFs)));
+            if collapsed == Some(true) {
+                refresh_tree(run);
+                set_save_status(Some(format!("已折叠 {}", target.path.display())));
+            }
+            repaint_status_bar(hwnd);
+        }
+    }
+}
+
+/// **F3-2**：复制目标的完整路径或相对路径。
+///
+/// 相对路径相对于**它所属的根** —— 多根下 `A/src/x.rs` 与 `B/src/x.rs` 的相对
+/// 路径都是 `src/x.rs`，而完整路径不同；这正是「相对路径」在这种布局里有用的原因
+/// （粘进代码 / issue 时通常想要仓库内路径）。
+fn tree_copy_path(hwnd: HWND, run: &mut WindowRun, target: &TreeTarget, relative: bool) {
+    let text = if relative {
+        target
+            .path
+            .strip_prefix(&target.root)
+            .map(|rest| rest.display().to_string())
+            .unwrap_or_else(|_| target.path.display().to_string())
+    } else {
+        target.path.display().to_string()
+    };
+    let ok = crate::clipboard::set_text(&text);
+    set_save_status(Some(if ok {
+        if relative {
+            format!("已复制相对路径：{text}")
+        } else {
+            format!("已复制完整路径：{text}")
+        }
+    } else {
+        "复制失败：剪贴板被别的程序占用".to_string()
+    }));
+    update_status_position(hwnd, run);
+    invalidate(hwnd, DirtyRegion::status_only());
+}
+
+/// **F3-2**：在资源管理器里显示目标（文件会被**选中**，目录会被打开）。
+fn tree_reveal_in_explorer(hwnd: HWND, run: &mut WindowRun, target: &TreeTarget) {
+    let arg = format!("/select,{}", target.path.display());
+    match std::process::Command::new("explorer.exe").arg(arg).spawn() {
+        Ok(_) => set_save_status(Some(format!(
+            "已在资源管理器中显示 {}",
+            target.path.display()
+        ))),
+        Err(e) => set_save_status(Some(format!("打开资源管理器失败：{e}"))),
+    }
+    update_status_position(hwnd, run);
+    invalidate(hwnd, DirtyRegion::status_only());
 }
 
 /// **F2-1**：把树的选中设到第 `row` 行，并同时记下它的**路径**（唯一身份）。
