@@ -115,6 +115,11 @@ windows = { version = "0.62", features = [
     "Win32_System_Registry",
     # **ROADMAP 切片 G5**：外部链接交给系统浏览器（`ShellExecuteW`）。只在用户
     # **两次确认**之后调用；不用 `cmd /c start`（shell 会把 `&` / 引号当语法解释）。
+    #
+    # **切片 F5-1**：同一个 feature 里的 `SHFileOperationW`（+ `FOF_ALLOWUNDO`）是
+    # 「删除到回收站」的实现。它被标记为 deprecated（不推荐新代码使用），但本项
+    # 只需要"删一个路径、能进回收站"：一个结构体一次调用，不需要 `CoInitialize`，
+    # 也不会在错误路径上留下未释放的 COM 对象 —— 理由写在 `tree_ops::RealDelete`。
     "Win32_UI_Shell",
 ] }
 

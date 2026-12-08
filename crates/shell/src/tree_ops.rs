@@ -178,6 +178,8 @@ pub enum OpError {
     TooLong,
     /// 源不存在（改名时）。
     Missing,
+    /// **F5**：删除被取消（系统策略强制确认，或用户在那一次删除里点了取消）。
+    Cancelled,
     /// 其它（带 OS 错误码）。
     Other(i32),
 }
@@ -191,6 +193,7 @@ impl OpError {
             Self::InUse => "文件被别的程序占用".to_string(),
             Self::TooLong => "路径太长（超过系统上限）".to_string(),
             Self::Missing => "源文件不存在（也许刚被别处删掉了）".to_string(),
+            Self::Cancelled => "删除被取消（没有改动任何文件）".to_string(),
             Self::Other(code) => format!("系统错误 {code}"),
         }
     }
@@ -266,6 +269,83 @@ impl FileOps for RealOps {
     fn exists(&self, path: &Path) -> bool {
         path.exists()
     }
+}
+
+/// **F5-1**：删除能力（回收站 / 永久）。
+///
+/// # 为什么它是**另一个** trait 而不是 [`FileOps`] 的一对方法
+///
+/// 测试替身的需求完全不同：`FileOps` 的替身要能"假装写成功"，而删除的替身
+/// **绝不能**真的碰文件系统 —— 跑一次测试就往用户的回收站里扔东西是不可接受的。
+/// 分开之后，删除的所有单测都走 [`CountingDelete`]，真实调用只在应用路径上。
+pub trait DeleteOps {
+    /// 删除一个文件或目录。`permanent == false` 时进回收站（可还原）。
+    fn delete(&self, path: &Path, permanent: bool) -> Result<(), OpError>;
+}
+
+/// 真实的删除（**Windows**：`SHFileOperationW` + `FOF_ALLOWUNDO`）。
+///
+/// # 为什么用 `SHFileOperationW` 而不是 `IFileOperation`
+///
+/// 计划里写的是 `IFileOperation`。选老 API 的理由：它**一个结构体、一次调用**，
+/// 不需要 `CoInitialize`、不需要实现 `IFileOperationProgressSink`，也不会在错误路径
+/// 上留下一个未释放的 COM 对象。而本项要的全部能力是"删一个路径、能进回收站" ——
+/// `IFileOperation` 多出来的能力（批量、进度、自定义确认）这里一个都不用。
+/// 代价是它被标记为 deprecated（不推荐新代码使用），这一点写在 `Cargo.toml` 的
+/// `Win32_UI_Shell` 注释与本条里，而不是隐瞒。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RealDelete;
+
+impl DeleteOps for RealDelete {
+    fn delete(&self, path: &Path, permanent: bool) -> Result<(), OpError> {
+        sh_delete(path, permanent)
+    }
+}
+
+#[cfg(windows)]
+fn sh_delete(path: &Path, permanent: bool) -> Result<(), OpError> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::{
+        SHFileOperationW, SHFILEOPSTRUCTW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI,
+        FOF_SILENT, FO_DELETE,
+    };
+    // `pFrom` 要求**双 NUL 结尾**的宽字符串列表。
+    let mut from: Vec<u16> = path.as_os_str().encode_wide().collect();
+    from.push(0);
+    from.push(0);
+    let mut flags = FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI;
+    if !permanent {
+        flags |= FOF_ALLOWUNDO;
+    }
+    let mut op = SHFILEOPSTRUCTW {
+        wFunc: FO_DELETE as u32,
+        pFrom: PCWSTR(from.as_ptr()),
+        fFlags: flags.0 as u16,
+        ..Default::default()
+    };
+    // SAFETY: `op` 与 `from` 都在本函数栈上活着，调用期间有效。
+    let rc = unsafe { SHFileOperationW(&mut op) };
+    if op.fAnyOperationsAborted.as_bool() {
+        // 用户在一次本该无确认的删除里取消了（策略强制 / 文件属性）——
+        // 这不是"成功"，也不是系统错误，单独说一句。
+        return Err(OpError::Cancelled);
+    }
+    if rc != 0 {
+        return Err(OpError::from_io(&std::io::Error::from_raw_os_error(rc as i32)));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn sh_delete(_path: &Path, _permanent: bool) -> Result<(), OpError> {
+    // 非 Windows 构建里窗口路径本来就是存根；删除也一样。
+    Err(OpError::Other(0))
+}
+
+/// **F5-1**：删除一个路径（按 `permanent` 决定进不进回收站）。
+pub fn delete_path(path: &Path, permanent: bool, ops: &impl DeleteOps) -> Result<(), OpError> {
+    ops.delete(path, permanent)
 }
 
 /// **F4**：一次操作的完整计划（纯数据；`app` 照着执行，测试照着断言）。
@@ -512,6 +592,71 @@ mod tests {
         assert_eq!(ops.calls.get(), 3, "失败之后还要走一次回滚");
     }
 
+    /// **F5-1**：删除走 `DeleteOps` —— 替身记下"删了什么、进不进回收站"。
+    #[test]
+    fn delete_path_asks_the_ops_layer_with_the_right_mode() {
+        use std::cell::RefCell;
+        #[derive(Default)]
+        struct Counting {
+            calls: RefCell<Vec<(PathBuf, bool)>>,
+            fail_with: Option<OpError>,
+        }
+        impl DeleteOps for Counting {
+            fn delete(&self, path: &Path, permanent: bool) -> Result<(), OpError> {
+                self.calls.borrow_mut().push((path.to_path_buf(), permanent));
+                match self.fail_with {
+                    Some(error) => Err(error),
+                    None => Ok(()),
+                }
+            }
+        }
+
+        let ops = Counting::default();
+        let path = PathBuf::from("C:\\p\\a.txt");
+        assert_eq!(delete_path(&path, false, &ops), Ok(()));
+        assert_eq!(delete_path(&path, true, &ops), Ok(()));
+        assert_eq!(
+            *ops.calls.borrow(),
+            vec![(path.clone(), false), (path.clone(), true)],
+            "两次调用分别对应「回收站」与「永久删除」"
+        );
+
+        let failing = Counting {
+            fail_with: Some(OpError::Denied),
+            ..Default::default()
+        };
+        assert_eq!(delete_path(&path, false, &failing), Err(OpError::Denied));
+        assert_eq!(
+            OpError::Cancelled.message(),
+            "删除被取消（没有改动任何文件）",
+            "取消不是错误码，也要有自己的一句话"
+        );
+    }
+
+    /// **F5-1**：真实的**永久**删除（`SHFileOperationW`）在临时文件上验证。
+    ///
+    /// # 为什么不测「进回收站」那条
+    ///
+    /// 跑一次测试就往用户的回收站里扔一个文件是不可接受的副作用 —— 而且它需要
+    /// 用户事后手动清空。回收站模式与永久模式共用**同一次**系统调用，只差一个
+    /// `FOF_ALLOWUNDO` 标志（`delete_path` 的替身断言已经钉住"模式传对了"），
+    /// 所以这里只验证"调用本身能真的删掉一个文件"。
+    #[cfg(windows)]
+    #[test]
+    fn a_real_permanent_delete_removes_the_file() {
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/tree_ops",
+            "delete-permanently",
+            ".txt",
+            b"bye\n",
+        );
+        assert!(file.path().exists(), "前提：文件先存在");
+        assert_eq!(
+            delete_path(&file.path().to_path_buf(), true, &RealDelete),
+            Ok(())
+        );
+        assert!(!file.path().exists(), "永久删除之后文件必须没了");
+    }
     #[test]
     fn io_errors_map_to_readable_reasons() {
         use std::io::{Error, ErrorKind};

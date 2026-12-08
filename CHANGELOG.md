@@ -6,6 +6,34 @@
 
 ## [未发布]
 
+### F5-1 删除到回收站（`SHFileOperationW`）+ 可替换的删除能力
+
+**症状**：树里没有任何删除入口。
+
+**修法**：
+
+- `tree_ops::DeleteOps` + `RealDelete`：`SHFileOperationW` + `FOF_ALLOWUNDO`
+  （进回收站）；不给该标志 = 永久删除（`Shift+Delete` 那条路）。`FOF_NOCONFIRMATION`
+  / `FOF_SILENT` / `FOF_NOERRORUI` 三个标志保证它不会自己弹窗 —— 确认由我们自己的面板做；
+- `OpError::Cancelled`：系统策略强制确认、用户在那一次删除里点了取消 —— 既不是成功
+  也不是系统错误，单独一句话（「删除被取消（没有改动任何文件）」）；
+- `delete_path(path, permanent, ops)` 是唯一入口，`app` 只调它。
+
+**为什么用老 API 而不是计划里的 `IFileOperation`**：本项只需要"删一个路径、能进回收站"。
+`SHFileOperationW` 一个结构体一次调用，不需要 `CoInitialize`、不需要实现进度 sink，
+也不会在错误路径上留下未释放的 COM 对象。它被标记为 deprecated —— 这一点写进了
+`tree_ops` 的注释与 `Cargo.toml` 的 feature 注释，而不是隐瞒。
+
+**断言**：
+
+- `delete_path_asks_the_ops_layer_with_the_right_mode` —— 替身记下两次调用
+  （`permanent=false` / `true`）与失败透传；
+- `a_real_permanent_delete_removes_the_file` —— **真实** `SHFileOperationW` 删一个临时文件
+  （不进回收站那条**刻意不测**：跑一次测试就往用户回收站扔文件不可接受；两种模式共用
+  同一次系统调用，只差一个标志，而"模式传对了"已由替身断言钉住）。
+
+文档同步：用户手册 §4.3、SPEC FR-6.1。
+
 ### F4-6 写盘失败：状态栏一行 + 输入条红字，原因逐条可读
 
 **症状**：新建 / 改名失败时若只回一个 `io::Error`，用户看到的是"系统错误 32"这种
