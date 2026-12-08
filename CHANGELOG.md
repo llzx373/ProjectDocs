@@ -295,6 +295,32 @@ research/FILE-BROWSER-F6-DECISION.md。
 
 文档同步：用户手册 §4.3（命名规则）。
 
+### F3-2 / F3-3 / F3-4 只读动作族 + 命令表同源 + 树目标上下文
+
+（这三项的提交在 `8df6726` / `28730d7` / `629ffa5`；本条目补上 CHANGELOG 侧的记录，
+下面的 F3-1 条目只写了弹出层。）
+
+**F3-2 动作实现**：`ScrollOp::TreeContext(TreeContextAction)` 一条前置（取目标 + 没有就
+在状态栏说话），八个动作：打开（目录 = 展开/折叠）、纯预览打开、复制路径、**复制相对路径
+（相对于所属根）**、在资源管理器中显示（`explorer /select,`）、作为工作区根添加、折叠子树
+（新增 `Tree::node_of_path`）、刷新。计划里两项**刻意不做**并写明理由：在新标签打开
+（本项目不允许同一文件开两个标签）、在此文件夹中搜索（搜索范围粒度是工作区根）。
+
+**F3-3 命令表同源**：八项进 `Command` 枚举 + `CommandMeta`（命令表 94 → 102），
+`enabled()` 全部由 F3-4 的树字段判定，`ops()` 投同一个 `ScrollOp`。八项进"刻意无加速键"
+豁免表 —— 它们作用于**右键目标**，给全局键就要回答"没有目标时按了会怎样"。
+
+**F3-4 上下文**：`CommandContext` 增加 `tree_has_target` / `tree_target_is_dir` /
+`tree_target_is_root` / `tree_target_is_open_doc` / `tree_target_expanded` 五个 bool
+（保持 `Copy`：菜单、工具栏、冻结快照都按值传；**路径不进上下文** —— 它住在
+`WindowRun::tree_target`，上下文只答"能不能点"）。
+
+**断言**：`menu::the_tree_context_menu_differs_for_file_directory_root_and_gap`（四种目标
+的可用态矩阵）、`app::right_click_on_the_tree_never_moves_the_document_caret`、
+`app::right_click_on_the_tree_gap_opens_a_menu_without_a_target`、
+`commands::tree_commands_follow_the_right_click_target`、
+`app::the_command_context_reports_the_tree_target`。
+
 ### F3-1 文件树右键菜单（第四个弹出层）
 
 **症状**：树里右键没有任何反应 —— 想要"复制这个文件的路径"只能先打开它再用别处的命令。
