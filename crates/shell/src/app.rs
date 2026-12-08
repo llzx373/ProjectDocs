@@ -24200,10 +24200,12 @@ fn save_converted(hwnd: HWND, run: &mut WindowRun, fmt: crate::save_format::Save
 /// `Ctrl+S`：开始一次保存。
 fn start_save(hwnd: HWND, run: &mut WindowRun) -> bool {
     // **D04**：临时文档没有真实目标路径，Ctrl+S 必须先问「另存为」。
+    // **F5-3**：文件已被删掉的缓冲同理 —— 它原来的路径已经不在了，直接写会**新建**
+    // 一个同名文件，那多半不是用户想要的。
     if run
         .documents
         .active()
-        .is_some_and(|b| b.is_untitled())
+        .is_some_and(|b| b.needs_target_before_save())
     {
         start_save_as(hwnd, run);
         return false;
@@ -26478,9 +26480,15 @@ fn refresh_tabs(run: &mut WindowRun) {
         // 打开失败的标签：文件名后面标一个 `（打不开）`，否则用户点过去只会
         // 看到正文区的一行错误，不知道是哪个标签坏着。
         let name = b.file_name();
-        let title = match b.error() {
-            Some(_) => format!("{name}（打不开）"),
-            None => name.to_string(),
+        // **F5-3**：文件在磁盘上被删掉了 —— 标签上必须写出来，否则用户下一次
+        // Ctrl+S 会莫名其妙地弹出"另存为"。
+        let title = if b.is_deleted_on_disk() {
+            format!("{name}（已删除）")
+        } else {
+            match b.error() {
+                Some(_) => format!("{name}（打不开）"),
+                None => name.to_string(),
+            }
         };
         titles.push(view::to_wide(&title));
         dirty.push(b.is_dirty());
@@ -28993,6 +29001,12 @@ fn perform_tree_delete(
             close_prompt(hwnd);
             run.tree_delete_pending = None;
             run.tree_target = None;
+            // **F5-3**：指向它的缓冲（以及目录里的）标「已删除」—— 缓冲**保留**，
+            // 下一次保存走另存为（`needs_target_before_save`）。静默丢掉没保存的
+            // 改动是数据丢失，不是删除。
+            if run.documents.mark_deleted(path) > 0 {
+                refresh_tabs(run);
+            }
             refresh_tree_roots(hwnd, run, None);
             set_save_status(Some(if permanent {
                 format!("已永久删除：{}", display_name(path))
@@ -34435,6 +34449,80 @@ mod tests {
         );
         assert!(run.tree_target.is_none(), "删完清掉右键目标");
         assert!(run.tree_delete_pending.is_none());
+        drop(gate);
+    }
+
+    /// **F5-3**：删掉一个**已打开**的文档 —— 缓冲保留、标签标「已删除」、
+    /// 下一次保存先问目标（另存为）。
+    ///
+    /// 旧代码上红：删除只动磁盘，标签还显示原来的名字，Ctrl+S 会悄悄把同名文件
+    /// 重新写出来。
+    #[test]
+    fn deleting_an_open_document_keeps_the_tab_and_marks_it_deleted() {
+        let gate = with_cell_test();
+        let _fs = crate::filetree::real_fs_lock();
+        use std::cell::RefCell;
+        #[derive(Default)]
+        struct Recording {
+            calls: RefCell<Vec<std::path::PathBuf>>,
+        }
+        impl crate::tree_ops::DeleteOps for Recording {
+            fn delete(
+                &self,
+                path: &std::path::Path,
+                _permanent: bool,
+            ) -> Result<(), crate::tree_ops::OpError> {
+                self.calls.borrow_mut().push(path.to_path_buf());
+                Ok(())
+            }
+        }
+
+        let root = projectdocs_testutil::TempDir::new("shell/app", "tree-delete-open");
+        let file = root.write("open.txt", b"hello\n");
+        let mut run = run_with_one_document(&projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "tree-delete-open-source",
+            ".txt",
+            b"s\n",
+        ));
+        run.workspace = crate::workspace::Workspace::new(root.path());
+        run.sidebar_open = true;
+        let mut tree = crate::filetree::Tree::new(root.path().to_path_buf());
+        tree.open(&crate::filetree::RealFs);
+        run.tree = Some(tree);
+        open_into_window(hwnd_null(), &mut run, &file.to_string_lossy(), false, false, None, true);
+        let tabs_before = run.documents.len();
+        assert!(!run.documents.active().unwrap().needs_target_before_save());
+
+        let ops = Recording::default();
+        let _ = perform_tree_delete(hwnd_null(), &mut run, &file, false, &ops);
+        assert_eq!(ops.calls.borrow().len(), 1);
+
+        assert_eq!(
+            run.documents.len(),
+            tabs_before,
+            "缓冲必须保留（静默丢掉没保存的改动是数据丢失）"
+        );
+        let buffer = run.documents.active().unwrap();
+        assert!(buffer.is_deleted_on_disk(), "缓冲要记住文件已被删掉");
+        assert!(
+            buffer.needs_target_before_save(),
+            "下一次保存必须先问目标（另存为），不能悄悄写回旧名字"
+        );
+        // 标签标题带「（已删除）」。
+        let active = run.documents.active_index();
+        let title = with_cell(|c| {
+            c.state
+                .as_ref()
+                .and_then(|s| s.tabs.as_ref())
+                .and_then(|tabs| tabs.titles.get(active).cloned())
+        })
+        .map(|units| String::from_utf16_lossy(&units))
+        .unwrap_or_default();
+        assert!(
+            title.contains("已删除"),
+            "标签标题要标出来（实际：{title:?}）"
+        );
         drop(gate);
     }
 

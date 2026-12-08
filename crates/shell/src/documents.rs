@@ -109,6 +109,12 @@ pub struct Buffer {
     pub(crate) external: crate::reload::ExternalState,
     /// **D04**：临时无标题文档（文件名显示「无标题」，保存走另存为）。
     pub(crate) untitled: bool,
+    /// **F5-3**：这个缓冲的文件**已经从磁盘上删掉**（在树里删的）。
+    ///
+    /// 缓冲**不因此销毁**：用户可能还有没保存的改动，静默丢掉内容是数据丢失。
+    /// 它只影响三件事：标签上标「（已删除）」、下一次保存**默认走另存为**、
+    /// 成功保存 / 另存为之后清空。
+    pub(crate) deleted_on_disk: bool,
     /// **E16**：下次保存的目标格式（`None` = 按源编码 / 源 EOL 原样写）。
     pub(crate) save_format: crate::save_format::SaveFormat,
     /// 本标签折叠标题的 0 基行号；切换标签与会话恢复共用。
@@ -182,6 +188,7 @@ impl Buffer {
             external: crate::reload::ExternalState::Clean,
             path,
             untitled: false,
+            deleted_on_disk: false,
             save_format: crate::save_format::defaults(),
             folded_lines: Vec::new(),
             bookmarks: crate::bookmark::Set::new(),
@@ -298,11 +305,23 @@ impl Buffer {
     /// 改这个缓冲归属的路径（`另存为` 之后）。
     pub(crate) fn set_path(&mut self, path: std::path::PathBuf) {
         self.untitled = false;
+        // **F5-3**：换了路径就意味着"这个文件现在在磁盘上有地方了" —— 已删除标记失效。
+        self.deleted_on_disk = false;
         self.opened.file_name = path
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
         self.path = path;
+    }
+
+    /// **F5-3**：这个缓冲的文件在磁盘上被删掉了吗。
+    pub(crate) fn is_deleted_on_disk(&self) -> bool {
+        self.deleted_on_disk
+    }
+
+    /// **F5-3**：保存**必须**先问目标路径吗（无标题，或文件已被删掉）。
+    pub(crate) fn needs_target_before_save(&self) -> bool {
+        self.untitled || self.deleted_on_disk
     }
 
     /// 这个缓冲有未保存改动吗（没有文档 = 不 dirty）。
@@ -434,6 +453,21 @@ impl Documents {
         &mut self.buffers
     }
 
+    /// **F5-3**：磁盘上删掉了一个路径 —— 指向它的缓冲（以及**目录里的**缓冲）打上标记。
+    ///
+    /// 返回被标记的缓冲数。**不销毁任何缓冲**：删除一个打开着的文件不该顺手丢掉
+    /// 用户没保存的改动（那正是 F5-3 要求"缓冲保留"的原因）。
+    pub fn mark_deleted(&mut self, path: &std::path::Path) -> usize {
+        let mut marked = 0;
+        for buffer in &mut self.buffers {
+            let hit = buffer.path == path || buffer.path.starts_with(path);
+            if hit {
+                buffer.deleted_on_disk = true;
+                marked += 1;
+            }
+        }
+        marked
+    }
     /// **F4-5**：磁盘上的改名已经完成 —— 让指向 `from` 的缓冲改认 `to`。
     ///
     /// # 三种结果（每一种都在 `documents` 的单测里钉住）
