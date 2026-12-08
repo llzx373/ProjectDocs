@@ -34114,6 +34114,70 @@ mod tests {
         drop(gate);
     }
 
+    /// **F4-6**：写盘失败的原因要**同时**出现在状态栏与输入条上（用户可能正盯着任一处）。
+    ///
+    /// 这里造一个真实失败：源文件在输入条开着的时候被别处删掉 → `OpError::Missing`
+    /// → 「源文件不存在（也许刚被别处删掉了）」。其余五种（占用 / 只读 / 路径过长 /
+    /// 已存在 / 其它）走的是同一段代码，各自的中文原因由
+    /// `tree_ops::io_errors_map_to_readable_reasons` 逐条钉住。
+    #[test]
+    fn a_failed_rename_explains_itself_in_the_status_bar_and_the_prompt() {
+        let gate = with_cell_test();
+        let _fs = crate::filetree::real_fs_lock();
+        let root = projectdocs_testutil::TempDir::new("shell/app", "tree-rename-fail");
+        let from = root.write("gone.txt", b"x\n");
+        let mut run = run_with_one_document(&projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "tree-rename-fail-source",
+            ".txt",
+            b"s\n",
+        ));
+        run.workspace = crate::workspace::Workspace::new(root.path());
+        run.sidebar_open = true;
+        let mut tree = crate::filetree::Tree::new(root.path().to_path_buf());
+        tree.open(&crate::filetree::RealFs);
+        run.tree = Some(tree);
+        run.tree_target = Some(TreeTarget {
+            path: from.clone(),
+            is_dir: false,
+            is_root: false,
+            root: root.path().to_path_buf(),
+            expanded: false,
+        });
+        tree_rename_entry(hwnd_null(), &mut run);
+        // 输入条开着的时候，文件被别处删掉了。
+        std::fs::remove_file(&from).expect("删得掉");
+
+        confirm_tree_rename(hwnd_null(), &mut run, "renamed.txt");
+
+        let notice = with_cell(|c| {
+            c.state
+                .as_ref()
+                .and_then(|s| s.prompt.as_ref())
+                .and_then(|p| p.notice.clone())
+        })
+        .expect("失败原因要留在输入条上");
+        assert!(
+            notice.contains("源文件不存在"),
+            "输入条上的原因：{notice}"
+        );
+        let status = with_cell(|c| {
+            c.state
+                .as_ref()
+                .and_then(|s| s.save_status.clone())
+                .unwrap_or_default()
+        });
+        assert!(
+            status.contains("重命名失败") && status.contains("源文件不存在"),
+            "状态栏也要说一句：{status}"
+        );
+        assert!(
+            with_cell(|c| c.state.as_ref().is_some_and(|s| s.prompt.is_some())),
+            "失败之后输入条不关（用户可就地改名重试）"
+        );
+        drop(gate);
+    }
+
     #[test]
     fn outline_keyboard_selects_folds_jumps_and_follows_preview() {
         // `OUTLINE_READS` 是进程级计数器：本测试真读一次，必须与启动路径的零读取断言串行。
