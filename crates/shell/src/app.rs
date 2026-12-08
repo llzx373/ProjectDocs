@@ -17811,6 +17811,16 @@ pub enum ScrollOp {
     /// 撞车（用户在侧边栏上滚轮，正文跟着动一屏 —— 那是最烦人的一类 bug）。
     TreeScroll(i32),
     TreeSelect(i32),
+    /// **F1-3**：`Home` / `End` —— 选中第一行 / 最后一行（`true` = 最后一行）。
+    ///
+    /// 与 `TreeSelect(±很大)` 的区别：后者在「行数比 i32 还大」的极端情况下会被
+    /// `clamp` 吃掉，而且它到不了「最后一行的行号」这个**确切**答案。
+    TreeSelectEdge(bool),
+    /// **F1-3**：`PgUp` / `PgDn` —— 按**一屏的行数**移动（正 = 向下）。
+    ///
+    /// 一屏行数来自 `panel_rows`（与绘制、命中同一个口径），不是写死的常数 ——
+    /// 否则 200% 缩放下按一次 `PgDn` 只会走半屏。
+    TreePage(i32),
     TreeExpand(bool),
     TreeActivate,
     FocusSidebar,
@@ -19247,6 +19257,12 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
                 let ops = match vk {
                     v if v == K::VK_UP.0 => vec![ScrollOp::TreeSelect(-1)],
                     v if v == K::VK_DOWN.0 => vec![ScrollOp::TreeSelect(1)],
+                    // **F1-3**：首尾与翻页。它们原来掉进正文分支（Home/End 会让**正文**
+                    // 光标跳到行首行尾），而树里的选中项一动不动 —— 焦点在树上时那是错的。
+                    v if v == K::VK_HOME.0 => vec![ScrollOp::TreeSelectEdge(false)],
+                    v if v == K::VK_END.0 => vec![ScrollOp::TreeSelectEdge(true)],
+                    v if v == K::VK_PRIOR.0 => vec![ScrollOp::TreePage(-1)],
+                    v if v == K::VK_NEXT.0 => vec![ScrollOp::TreePage(1)],
                     v if v == K::VK_LEFT.0 => vec![ScrollOp::TreeExpand(false)],
                     v if v == K::VK_RIGHT.0 => vec![ScrollOp::TreeExpand(true)],
                     v if v == K::VK_RETURN.0 => vec![ScrollOp::TreeActivate],
@@ -20687,6 +20703,8 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
         ScrollOp::ToggleSidebar => toggle_sidebar(hwnd, run),
         ScrollOp::TreeScroll(lines) => tree_scroll(hwnd, run, lines),
         ScrollOp::TreeSelect(delta) => tree_move(hwnd, run, delta),
+        ScrollOp::TreeSelectEdge(last) => tree_select_edge(hwnd, run, last),
+        ScrollOp::TreePage(direction) => tree_page(hwnd, run, direction),
         ScrollOp::TreeExpand(expand) => tree_expand(hwnd, run, expand),
         ScrollOp::TreeActivate => tree_activate(hwnd, run),
         ScrollOp::FocusSidebar => focus_sidebar(hwnd, run),
@@ -27838,6 +27856,48 @@ fn tree_click_with(hwnd: HWND, run: &mut WindowRun, row: usize, pure: bool) {
     invalidate(hwnd, DirtyRegion::body_only());
 }
 
+/// 侧边栏一屏能放几行（与绘制、命中同一个口径）。
+///
+/// **F1-3**：`PgUp` / `PgDn` 与「选中项滚入可见区」共用它 —— 200% 缩放下如果
+/// 写死常数，按一次翻页只会走半屏。
+fn tree_capacity(run: &WindowRun) -> usize {
+    let (_, h) = client_size(run.hwnd);
+    let scale = projectdocs_platform::dpi_scale(run.hwnd);
+    panel_rows(
+        h,
+        view::scaled_status_bar_height(scale),
+        chrome_top(),
+        view::scaled_line_height(scale),
+        0,
+        view::scaled_line_height(scale).max(1),
+    )
+    .max(1)
+}
+
+/// 选中第 `next` 行，并保证它在**滚动窗口**里看得见。
+///
+/// 抽出来是因为 F1-3 之后有四条入口要它：`↑↓`、`Home/End`、`PgUp/PgDn`、以及
+/// `←` 回到父目录。四处各写一遍「滚到可见区」必然有一处算错（这正是 tabbar 与
+/// 文件树都踩过的同一类坑）。
+fn tree_select_row(hwnd: HWND, run: &mut WindowRun, next: usize) {
+    let Some(total) = run.tree.as_ref().map(crate::filetree::Tree::row_count) else {
+        return;
+    };
+    if total == 0 {
+        return;
+    }
+    let next = next.min(total - 1);
+    run.tree_selected = Some(next);
+    let capacity = tree_capacity(run);
+    if next < run.tree_scroll {
+        run.tree_scroll = next;
+    } else if next >= run.tree_scroll + capacity {
+        run.tree_scroll = next + 1 - capacity;
+    }
+    refresh_tree(run);
+    invalidate(hwnd, DirtyRegion::body_only());
+}
+
 fn tree_move(hwnd: HWND, run: &mut WindowRun, delta: i32) {
     if !run.sidebar_open || run.navigation_focus != NavigationFocus::Tree {
         return;
@@ -27850,25 +27910,44 @@ fn tree_move(hwnd: HWND, run: &mut WindowRun, delta: i32) {
     }
     let current = run.tree_selected.unwrap_or(0).min(total - 1);
     let next = (current as i64 + i64::from(delta)).clamp(0, total as i64 - 1) as usize;
-    run.tree_selected = Some(next);
-    let (_, h) = client_size(run.hwnd);
-    let scale = projectdocs_platform::dpi_scale(run.hwnd);
-    let capacity = panel_rows(
-        h,
-        view::scaled_status_bar_height(scale),
-        chrome_top(),
-        view::scaled_line_height(scale),
-        0,
-        view::scaled_line_height(scale).max(1),
-    )
-    .max(1);
-    if next < run.tree_scroll {
-        run.tree_scroll = next;
-    } else if next >= run.tree_scroll + capacity {
-        run.tree_scroll = next + 1 - capacity;
+    tree_select_row(hwnd, run, next);
+}
+
+/// **F1-3**：`Home` / `End` —— 选中第一行 / 最后一行。焦点不在树上时不动任何东西。
+fn tree_select_edge(hwnd: HWND, run: &mut WindowRun, last: bool) {
+    if !run.sidebar_open || run.navigation_focus != NavigationFocus::Tree {
+        return;
     }
-    refresh_tree(run);
-    invalidate(hwnd, DirtyRegion::body_only());
+    match last {
+        true => {
+            let total = run
+                .tree
+                .as_ref()
+                .map(crate::filetree::Tree::row_count)
+                .unwrap_or(0);
+            if total > 0 {
+                tree_select_row(hwnd, run, total - 1);
+            }
+        }
+        false => tree_select_row(hwnd, run, 0),
+    }
+}
+
+/// **F1-3**：`PgUp` / `PgDn` —— 按一屏的行数移动。
+fn tree_page(hwnd: HWND, run: &mut WindowRun, direction: i32) {
+    if !run.sidebar_open || run.navigation_focus != NavigationFocus::Tree || direction == 0 {
+        return;
+    }
+    let Some(total) = run.tree.as_ref().map(crate::filetree::Tree::row_count) else {
+        return;
+    };
+    if total == 0 {
+        return;
+    }
+    let step = tree_capacity(run) as i64 * i64::from(direction.signum());
+    let current = run.tree_selected.unwrap_or(0).min(total - 1) as i64;
+    let next = (current + step).clamp(0, total as i64 - 1) as usize;
+    tree_select_row(hwnd, run, next);
 }
 
 fn tree_expand(hwnd: HWND, run: &mut WindowRun, expand: bool) {
@@ -27880,7 +27959,36 @@ fn tree_expand(hwnd: HWND, run: &mut WindowRun, expand: bool) {
     };
     if item.is_dir && item.expanded != expand {
         tree_click(hwnd, run, row);
+        return;
     }
+    // **F1-3**：`←` 走到「这一行已经没有什么可收」时，回到**父目录**：
+    //
+    // | 这一行是 | `←` 做什么 |
+    // |---|---|
+    // | 展开着的目录 | 收起（上面那条 `tree_click`） |
+    // | 已折叠的目录 | 选到父目录 |
+    // | 文件 | 选到父目录 |
+    //
+    // 这是资源管理器 / VS Code 的共同口径：用户按 `←` 的意思是「退一层」，
+    // 而「文件没有可展开的东西」时退一层就是回到它所在的目录。
+    if !expand && item.depth > 0 {
+        if let Some(parent) = tree_parent_row(run, row) {
+            tree_select_row(hwnd, run, parent);
+        }
+    }
+}
+
+/// 第 `row` 行的父目录是哪一行（`depth == row.depth - 1` 的**最近一个更早**的行）。
+///
+/// 只扫到 `row` 为止：DFS 前序保证祖先一定在前面出现，且更近的祖先在后面。
+fn tree_parent_row(run: &WindowRun, row: usize) -> Option<usize> {
+    let tree = run.tree.as_ref()?;
+    let rows = tree.rows(row + 1);
+    let depth = rows.get(row)?.depth;
+    if depth == 0 {
+        return None;
+    }
+    rows[..row].iter().rposition(|r| r.depth == depth - 1)
 }
 
 fn tree_activate(hwnd: HWND, run: &mut WindowRun) {
@@ -31773,6 +31881,89 @@ mod tests {
         assert_eq!(run.documents.active().unwrap().path(), main.as_path());
         assert_eq!(run.navigation_focus, NavigationFocus::Document);
         assert!(run.sidebar_open, "打开文件不应顺手关掉文件树");
+        drop(gate);
+    }
+
+    /// **F1-3**：`Home` / `End` / `PgUp` / `PgDn` 在树里移动选中项，**正文光标一动不动**；
+    /// `←` 在一个已经折叠的目录上回到父目录。
+    ///
+    /// 旧代码上红：那四个键掉进正文分支（`Home` 会把正文光标送到行首），树里选中项不变；
+    /// `←` 在折叠目录上是空操作。
+    #[test]
+    fn tree_home_end_page_and_left_to_parent_move_the_selection_only() {
+        let gate = with_cell_test();
+        let _fs = crate::filetree::real_fs_lock();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "tree-page-keys-source",
+            ".txt",
+            b"0123456789\n",
+        );
+        let root = projectdocs_testutil::TempDir::new("shell/app", "tree-page-keys");
+        root.write("src/main.rs", b"fn main() {}\n");
+        root.write("src/lib.rs", b"pub fn lib() {}\n");
+        root.write("aaa.txt", b"a\n");
+        root.write("zzz.txt", b"z\n");
+        let mut run = run_with_one_document(&file);
+        run.workspace = crate::workspace::Workspace::new(root.path());
+        run.tree = Some(crate::filetree::Tree::new(root.path().to_path_buf()));
+        run.tree.as_mut().unwrap().open(&crate::filetree::RealFs);
+        run.sidebar_open = true;
+        set_navigation_focus(&mut run, NavigationFocus::Tree);
+        refresh_tree(&mut run);
+        // 先把光标挪到行中，再证明后面的按键不会碰它。
+        for _ in 0..5 {
+            run_op(
+                hwnd_null(),
+                &mut run,
+                ScrollOp::Edit(EditKey::Move(
+                    crate::caret::Motion::CharRight,
+                    crate::caret::Select::Move,
+                )),
+            );
+        }
+        let caret_before = caret_offsets(&mut run);
+
+        tree_select_edge(hwnd_null(), &mut run, true);
+        let total = run.tree.as_ref().unwrap().row_count();
+        assert_eq!(run.tree_selected, Some(total - 1), "End 选到最后一个可见行");
+        tree_select_edge(hwnd_null(), &mut run, false);
+        assert_eq!(run.tree_selected, Some(0), "Home 选到第一行");
+        tree_page(hwnd_null(), &mut run, 1);
+        assert!(
+            run.tree_selected.unwrap() > 0,
+            "PgDn 至少走一行（容量内夹紧）"
+        );
+        tree_page(hwnd_null(), &mut run, -1);
+        assert_eq!(run.tree_selected, Some(0), "PgUp 回到顶部");
+
+        // 展开 src，选中里面的文件，`←` 一次收起目录、再按一次回到父目录。
+        let src = run
+            .tree
+            .as_ref()
+            .unwrap()
+            .rows(usize::MAX)
+            .iter()
+            .position(|row| row.name == "src")
+            .expect("根下必须有 src");
+        tree_select_row(hwnd_null(), &mut run, src);
+        tree_expand(hwnd_null(), &mut run, true);
+        tree_move(hwnd_null(), &mut run, 1);
+        tree_expand(hwnd_null(), &mut run, false); // 文件上按 ← = 回到父目录
+        assert_eq!(run.tree_selected, Some(src), "文件上的 ← 回到它所在的目录");
+        tree_expand(hwnd_null(), &mut run, false); // 展开着的目录 → 收起
+        assert!(
+            !run.tree.as_ref().unwrap().is_expanded(src + run.tree.as_ref().unwrap().root_count()),
+            "第二下 ← 收起这个目录"
+        );
+        tree_expand(hwnd_null(), &mut run, false); // 已折叠目录 → 再上一层
+        assert_eq!(run.tree_selected, Some(0), "折叠目录上的 ← 回到根那一行");
+
+        assert_eq!(
+            caret_offsets(&mut run),
+            caret_before,
+            "树里的首尾 / 翻页 / 回父目录一律不许动正文光标"
+        );
         drop(gate);
     }
 
