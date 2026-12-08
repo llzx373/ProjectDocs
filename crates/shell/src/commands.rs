@@ -1243,6 +1243,25 @@ pub struct CommandContext {
     pub focus_mode: bool,
     /// **切片 G3**：当前是不是纯预览页（`纯预览页` 菜单项的勾选态）。
     pub pure_preview: bool,
+    /// **F3-4**：树里有右键目标（右键点在某一行的文件 / 目录上）。
+    ///
+    /// 与 `has_doc` 分开：树的目标**不是**当前文档 —— 右键一个没打开的文件时，
+    /// 「打开」「复制路径」都该对它生效，而正文那边一个字都没变。
+    pub tree_has_target: bool,
+    /// **F3-4**：目标是不是目录。
+    pub tree_target_is_dir: bool,
+    /// **F3-4**：目标是不是某个工作区根的**根行**。
+    pub tree_target_is_root: bool,
+    /// **F3-4**：目标就是当前活动文档那份文件（「打开」可用但从菜单里看是同一份）。
+    pub tree_target_is_open_doc: bool,
+    /// **F3-4**：目标目录当前是展开的（「折叠该子树」的可用判据）。
+    ///
+    /// # 为什么上下文里没有路径
+    ///
+    /// `CommandContext` 是 `Copy`（菜单、工具栏、冻结快照三处都按值传），而
+    /// `PathBuf` 不是。动作本身要路径时直接读 `WindowRun::tree_target` ——
+    /// 上下文只回答「能不能点」，路径回答「点了对谁生效」，两者本来就不该混在一起。
+    pub tree_target_expanded: bool,
 }
 
 /// 这条命令现在可用吗。

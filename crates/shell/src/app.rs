@@ -2424,6 +2424,15 @@ pub struct WindowRun {
     /// `Ctrl+P` / `Ctrl+Shift+F`。命中项连同祖先链一起留下（`filetree::filter_rows`），
     /// 命中数有上界（`FILTER_MAX_HITS`），撞界如实标「已过滤 · 截断」。
     pub tree_filter: String,
+    /// **F3-1**：树里右键点中的那一项（菜单动作的作用对象）。
+    ///
+    /// # 为什么不直接用 `tree_selected`
+    ///
+    /// 「选中」是键盘 / 左键的游标，「右键目标」是这一次菜单的作用对象 —— 两者
+    /// 大多数时候相同，但右键**不改正文光标、也不打开文件**（与标签右键同一条
+    /// 纪律）。分成两个字段之后，「右键之后菜单里那一项」与「用户看到高亮的那一行」
+    /// 可以各自说清自己是谁。
+    tree_target: Option<TreeTarget>,
     /// **批次 2.1**：侧边栏开着吗（键盘/命中测试的唯一判据）。
     ///
     /// 与 `WindowRun::tree` 分开是为了让「关掉」不必销毁树：`Ctrl+B` 两次
@@ -12662,6 +12671,7 @@ pub fn run_window(
         navigation_focus: NavigationFocus::Document,
         tree_scroll: 0,
         tree_filter: String::new(),
+        tree_target: None,
         sidebar_open: false,
         // **批次 2.4**：启动时**没有**最近文件（连 `recent::load` 都没调）——
         // 与 `tree` / `quick` 同一条形状：一个 `None` 值，零次 IO。
@@ -20040,6 +20050,14 @@ fn command_context(run: &WindowRun) -> crate::commands::CommandContext {
         focus_mode: crate::viewmode::state().focus,
         // **切片 G3**：纯预览页的勾选态与「能不能进」的判据同源。
         pure_preview: crate::viewmode::state().pure,
+        // **F3-4**：树的右键目标（没有右键过就是「无目标」，全部树动作禁用）。
+        tree_has_target: run.tree_target.is_some(),
+        tree_target_is_dir: run.tree_target.as_ref().is_some_and(|t| t.is_dir),
+        tree_target_is_root: run.tree_target.as_ref().is_some_and(|t| t.is_root),
+        tree_target_is_open_doc: run.tree_target.as_ref().is_some_and(|t| {
+            active.is_some_and(|b| !b.is_untitled() && b.path() == t.path)
+        }),
+        tree_target_expanded: run.tree_target.as_ref().is_some_and(|t| t.expanded),
     }
 }
 
@@ -28377,6 +28395,40 @@ fn tree_filter_summary(run: &WindowRun) -> Option<(usize, bool)> {
 /// 2 万行是「一个 2 万文件的目录展开之后」的量级；超过它就不再往深里找，
 /// 并在标题里说明「只在已展开的行里过滤」—— 过滤不是搜索，它不该有扫全库的野心。
 const TREE_FILTER_SCAN: usize = 20_000;
+/// **F3-1**：树里右键点中的那一项（菜单的作用对象）。
+///
+/// # 为什么记路径而不是行号
+///
+/// 与 `tree_selected_path`（F2-1）同一条理由：菜单开着的时候外部可能删掉 / 新建
+/// 文件，而行号会整体位移。路径在动作执行的那一刻仍然是「用户右键的那一项」。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TreeTarget {
+    /// 那一项的绝对路径。
+    path: std::path::PathBuf,
+    /// 目录还是文件。
+    is_dir: bool,
+    /// 它是不是某个工作区根的**根行**（根不能「在资源管理器里显示」得那么随便 ——
+    /// 它没有父目录；也不能被「折叠该子树」以外的方式操作）。
+    is_root: bool,
+    /// 它属于哪个根（算相对路径用；多根时必需）。
+    root: std::path::PathBuf,
+    /// 目录当前展开着吗（「折叠该子树」的可用判据）。
+    expanded: bool,
+}
+
+/// **F3-1**：从当前右键点位置算出的目标 —— 纯函数，测试喂四种情形。
+fn tree_target_of(row: &crate::filetree::TreeRow) -> TreeTarget {
+    TreeTarget {
+        path: row.path.clone(),
+        is_dir: row.is_dir,
+        is_root: false,
+        // 根行由调用方填（见 `open_tree_context`）—— 这里给一个占位，
+        // 保证「非根的相对路径」一定有一个确定的根。
+        root: row.path.clone(),
+        expanded: row.expanded,
+    }
+}
+
 /// **F2-1**：把树的选中设到第 `row` 行，并同时记下它的**路径**（唯一身份）。
 ///
 /// 所有改选中项的地方都必须走这里（`tree_click` / 键盘移动 / 定位 / 收起全部）——
@@ -31645,6 +31697,7 @@ mod tests {
             navigation_focus: NavigationFocus::Document,
             tree_scroll: 0,
         tree_filter: String::new(),
+        tree_target: None,
             sidebar_open: false,
             // **批次 2.4**：测试里也不读最近文件 —— 与启动路径同一个初值。
             recent: None,
@@ -33021,6 +33074,56 @@ mod tests {
         // 指针移到没有行的地方：收起。
         update_tooltip_at(hwnd_null(), 20, 60, 1_000 + TOOLTIP_DELAY_MS * 2);
         assert!(with_cell(|c| c.state.as_ref().unwrap().tooltip.is_none()));
+        drop(gate);
+    }
+
+    /// **F3-4**：`CommandContext` 的七个树目标字段跟着 `run.tree_target` 走。
+    ///
+    /// 旧代码上红：上下文里没有任何树字段，右键菜单的可用态无从判断。
+    #[test]
+    fn the_command_context_reports_the_tree_target() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "tree-target-context",
+            ".txt",
+            b"x\n",
+        );
+        let mut run = run_with_one_document(&file);
+        let empty = command_context(&run);
+        assert!(!empty.tree_has_target, "没右键过就是无目标");
+        assert!(!empty.tree_target_is_dir);
+        assert!(!empty.tree_target_is_root);
+        assert!(!empty.tree_target_is_open_doc);
+        assert!(!empty.tree_target_expanded);
+
+        run.tree_target = Some(TreeTarget {
+            path: file.path().to_path_buf(),
+            is_dir: false,
+            is_root: false,
+            root: file.path().parent().unwrap_or(file.path()).to_path_buf(),
+            expanded: false,
+        });
+        let file_ctx = command_context(&run);
+        assert!(file_ctx.tree_has_target);
+        assert!(!file_ctx.tree_target_is_dir);
+        assert!(
+            file_ctx.tree_target_is_open_doc,
+            "目标就是活动文档那份文件"
+        );
+
+        run.tree_target = Some(TreeTarget {
+            path: std::path::PathBuf::from("C:\\work\\proj\\src"),
+            is_dir: true,
+            is_root: true,
+            root: std::path::PathBuf::from("C:\\work\\proj\\src"),
+            expanded: true,
+        });
+        let dir_ctx = command_context(&run);
+        assert!(dir_ctx.tree_target_is_dir);
+        assert!(dir_ctx.tree_target_is_root);
+        assert!(dir_ctx.tree_target_expanded, "展开着的目录才能「折叠该子树」");
+        assert!(!dir_ctx.tree_target_is_open_doc, "目录不是文档");
         drop(gate);
     }
 
