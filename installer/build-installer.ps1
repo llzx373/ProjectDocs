@@ -8,7 +8,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
-$version = '0.1.1'
+$version = '0.1.2'
 $manifest = Get-Content (Join-Path $repo 'Cargo.toml') -Raw
 if ($manifest -match '(?m)^version\s*=\s*"([^"]+)"') { $version = $Matches[1] }
 $dist = Join-Path $repo 'dist'

@@ -24,7 +24,7 @@ try {
     foreach ($name in 'install.ps1', 'uninstall.ps1', 'system.ps1') {
         Copy-Item (Join-Path $PSScriptRoot $name) (Join-Path $payload $name)
     }
-    Set-Content (Join-Path $payload 'version.txt') '0.1.1-test' -Encoding ascii
+    Set-Content (Join-Path $payload 'version.txt') '0.1.2-test' -Encoding ascii
 
     . (Join-Path $PSScriptRoot 'system.ps1')
     Set-PdcSandbox $sandbox
