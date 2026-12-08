@@ -1412,6 +1412,17 @@ mod tests {
             Some("先在文件树里右键选一项"),
             "禁用的原因要画在行右端"
         );
+        // 数据半边：每一个禁用项都必须带原因（绘制半边由正文右键菜单那条像素断言
+        // 覆盖 —— 两者共用同一段渲染代码 `right_text` / `PopupRow.reason`）。
+        for (label, rows) in [("空白", &gap), ("文件", &tree_context_rows(&CommandContext { tree_has_target: true, ..base }))] {
+            for row in rows.iter().filter(|r| r.command.is_some() && !r.enabled) {
+                assert!(
+                    row.reason.is_some(),
+                    "{label}目标的 {:?} 禁用了却没写原因",
+                    row.command
+                );
+            }
+        }
 
         // 文件：打开 / 纯预览 / 两种复制 / 资源管理器可用；加根与折叠不可用。
         let file = tree_context_rows(&CommandContext {
