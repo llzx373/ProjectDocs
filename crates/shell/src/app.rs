@@ -34058,6 +34058,62 @@ mod tests {
         drop(gate);
     }
 
+    /// **F4-4**：大小写改名 —— 走完整路径（`confirm_tree_rename`），最终名字正确、
+    /// **临时名不残留**。
+    ///
+    /// 为什么不能只断言"改名成功"：Windows 的文件系统大小写不敏感，`a.txt` 与
+    /// `A.txt` 指向同一个文件，`Path::exists` 对两种拼写都返回 true —— 只有**列目录
+    /// 看真实名字**才能证明改名真的发生了。
+    #[test]
+    fn case_only_rename_uses_two_steps_and_ends_with_the_new_name() {
+        let gate = with_cell_test();
+        let _fs = crate::filetree::real_fs_lock();
+        let root = projectdocs_testutil::TempDir::new("shell/app", "tree-rename-case");
+        let from = root.write("a.txt", b"x\n");
+        let mut run = run_with_one_document(&projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "tree-rename-case-source",
+            ".txt",
+            b"s\n",
+        ));
+        run.workspace = crate::workspace::Workspace::new(root.path());
+        run.sidebar_open = true;
+        let mut tree = crate::filetree::Tree::new(root.path().to_path_buf());
+        tree.open(&crate::filetree::RealFs);
+        run.tree = Some(tree);
+        run.tree_target = Some(TreeTarget {
+            path: from.clone(),
+            is_dir: false,
+            is_root: false,
+            root: root.path().to_path_buf(),
+            expanded: false,
+        });
+        tree_rename_entry(hwnd_null(), &mut run);
+        confirm_tree_rename(hwnd_null(), &mut run, "A.txt");
+
+        let names: Vec<String> = std::fs::read_dir(root.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["A.txt".to_string()], "目录里只剩新名字（大小写变了）");
+        assert!(
+            !names.iter().any(|name| name.contains("tmp-rename")),
+            "两步改名的临时文件不能残留：{names:?}"
+        );
+        assert!(
+            with_cell(|c| c.state.as_ref().is_some_and(|s| s.prompt.is_none())),
+            "成功之后输入条关掉"
+        );
+        assert_eq!(
+            run.tree_selected_path
+                .as_deref()
+                .map(|path| path.file_name().unwrap().to_string_lossy().into_owned()),
+            Some("A.txt".to_string()),
+            "树里选中的是新名字"
+        );
+        drop(gate);
+    }
+
     #[test]
     fn outline_keyboard_selects_folds_jumps_and_follows_preview() {
         // `OUTLINE_READS` 是进程级计数器：本测试真读一次，必须与启动路径的零读取断言串行。
