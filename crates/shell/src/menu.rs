@@ -678,7 +678,9 @@ pub const TREE_CONTEXT_MENU: usize = MENUS.len() + 3;
 /// 「刷新」在四种情形里都可用 —— 它是唯一一个**不需要目标**的动作（作用于整棵树），
 /// 所以空白处右键也有意义（用户想重读目录时不必先找一行）。
 pub fn tree_context_rows(ctx: &CommandContext) -> Vec<PopupRow> {
-    let groups: [&[Command]; 4] = [
+    let groups: [&[Command]; 5] = [
+        // **F4-1**：写盘的一组建在最上面（"新建"是这一片最常被点的两项）。
+        &[Command::TreeNewFile, Command::TreeNewFolder],
         &[Command::TreeOpen, Command::TreeOpenPurePreview],
         &[Command::TreeCopyPath, Command::TreeCopyRelativePath],
         &[Command::TreeRevealInExplorer, Command::TreeAddAsRoot],
@@ -1383,6 +1385,7 @@ mod tests {
         let base = CommandContext {
             sidebar_open: true,
             has_doc: true,
+            has_workspace: true,
             ..CommandContext::default()
         };
 
@@ -1390,8 +1393,12 @@ mod tests {
         let gap = tree_context_rows(&base);
         assert_eq!(
             gap.iter().filter(|r| r.command.is_some()).count(),
-            8,
-            "八项始终在菜单里（禁用比消失更容易理解）"
+            10,
+            "十项始终在菜单里（八项只读 + F4-1 的新建两项；禁用比消失更容易理解）"
+        );
+        assert!(
+            enabled_of(&gap, Command::TreeNewFile),
+            "没目标也能新建（建在第一个根里）"
         );
         assert!(enabled_of(&gap, Command::TreeRefresh), "空白处也能刷新");
         for command in [

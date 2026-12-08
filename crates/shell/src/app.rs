@@ -1648,6 +1648,10 @@ enum PromptKind {
     SessionName,
     /// **F2-2**：过滤文件树（收可打印字符；**输入时就生效**，不必按 Enter）。
     TreeFilter,
+    /// **F4-1**：新建文件（收一个合法文件名；Enter 建盘，Esc 取消）。
+    TreeNewFile,
+    /// **F4-1**：新建文件夹。
+    TreeNewFolder,
 }
 
 impl PromptState {
@@ -1657,6 +1661,10 @@ impl PromptState {
     const NAME_HINT: &'static str = "保存命名会话（名字）：";
     /// **F2-2**：树内过滤的提示语。
     const FILTER_HINT: &'static str = "过滤文件树（只搜已展开的行）：";
+    /// **F4-1**：新建文件的提示语。
+    const NEW_FILE_HINT: &'static str = "新建文件（在当前目录）：";
+    /// **F4-1**：新建文件夹的提示语。
+    const NEW_FOLDER_HINT: &'static str = "新建文件夹（在当前目录）：";
 
     /// 新建一个空的输入条。
     fn new() -> Self {
@@ -1700,6 +1708,14 @@ impl PromptState {
                     self.text.push(ch);
                 }
             }
+            PromptKind::TreeNewFile | PromptKind::TreeNewFolder => {
+                // 文件名：控制字符不进（非法字符留给 `tree_ops::validate_name` 在
+                // 提交时说清楚 —— 输入时就吞掉会让用户以为键盘坏了）。
+                if ch.is_control() || self.text.chars().count() >= 200 {
+                    return false;
+                }
+                self.text.push(ch);
+            }
             PromptKind::TreeFilter => {
                 // 过滤词与命名会话同一条口径：控制字符不进，长度有上界（120）。
                 if ch.is_control() || self.text.chars().count() >= 120 {
@@ -1740,6 +1756,8 @@ impl PromptState {
             PromptKind::GotoLine => Self::HINT,
             PromptKind::SessionName => Self::NAME_HINT,
             PromptKind::TreeFilter => Self::FILTER_HINT,
+            PromptKind::TreeNewFile => Self::NEW_FILE_HINT,
+            PromptKind::TreeNewFolder => Self::NEW_FOLDER_HINT,
         };
         let mut s = String::with_capacity(hint.len() + self.text.len() + 32);
         s.push_str(hint);
@@ -1748,6 +1766,8 @@ impl PromptState {
                 PromptKind::GotoLine => "（输入行号，Enter 确认，Esc 取消）",
                 PromptKind::SessionName => "（输入名字，Enter 保存，Esc 取消）",
                 PromptKind::TreeFilter => "（输入片段，边打边过滤；Enter 保留，Esc 清空）",
+                PromptKind::TreeNewFile => "（输入文件名，Enter 创建，Esc 取消）",
+                PromptKind::TreeNewFolder => "（输入文件夹名，Enter 创建，Esc 取消）",
             });
         } else {
             s.push_str(&self.text);
@@ -2424,6 +2444,11 @@ pub struct WindowRun {
     /// `Ctrl+P` / `Ctrl+Shift+F`。命中项连同祖先链一起留下（`filetree::filter_rows`），
     /// 命中数有上界（`FILTER_MAX_HITS`），撞界如实标「已过滤 · 截断」。
     pub tree_filter: String,
+    /// **F4-1**：新建文件 / 文件夹的目标目录（打开输入条时算好，提交时用）。
+    ///
+    /// 它必须在**打开输入条的那一刻**定下来：用户打字期间树可能被外部事件刷新，
+    /// 而「新建在哪里」不该跟着变。
+    tree_new_parent: Option<std::path::PathBuf>,
     /// **F3-1**：树里右键点中的那一项（菜单动作的作用对象）。
     ///
     /// # 为什么不直接用 `tree_selected`
@@ -12671,6 +12696,7 @@ pub fn run_window(
         navigation_focus: NavigationFocus::Document,
         tree_scroll: 0,
         tree_filter: String::new(),
+        tree_new_parent: None,
         tree_target: None,
         sidebar_open: false,
         // **批次 2.4**：启动时**没有**最近文件（连 `recent::load` 都没调）——
@@ -17940,6 +17966,11 @@ pub enum ScrollOp {
     /// 为什么不在 `prompt_char` 里直接改 `run.tree_filter`：那个函数只有 `AppState`
     /// （窗口过程没有 `&mut WindowRun`）。走邮箱与其它「输入 → 主线程状态」同一条路。
     TreeFilterChanged,
+    /// **F4-1**：新建文件 / 文件夹（`is_dir = false/true`）—— 在目标目录里开输入条。
+    TreeNewEntry {
+        /// 建目录（`true`）还是建空文件（`false`）。
+        is_dir: bool,
+    },
     /// **F3-2**：右键动作族 —— 对 `run.tree_target` 生效（没有目标时状态栏说明）。
     ///
     /// # 为什么一个变体带参数而不是八个变体
@@ -20959,6 +20990,8 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
         ScrollOp::TreeRevealActive => tree_reveal_active(hwnd, run),
         // **F3-2**：右键动作族（对 `run.tree_target` 生效）。
         ScrollOp::TreeContext(action) => tree_context_action(hwnd, run, action),
+        // **F4-1**：新建文件 / 文件夹（在目标目录里开输入条）。
+        ScrollOp::TreeNewEntry { is_dir } => tree_new_entry(hwnd, run, is_dir),
         ScrollOp::TreeExpand(expand) => tree_expand(hwnd, run, expand),
         ScrollOp::TreeActivate => tree_activate(hwnd, run),
         ScrollOp::FocusSidebar => focus_sidebar(hwnd, run),
@@ -26198,6 +26231,9 @@ fn confirm_prompt(hwnd: HWND, run: &mut WindowRun) {
             refresh_tree(run);
             invalidate(hwnd, DirtyRegion::body_only());
         }
+        // **F4-1**：新建文件 / 文件夹（校验 → 建盘 → 刷新 → 选中）。
+        PromptKind::TreeNewFile => confirm_tree_new(hwnd, run, false, &text),
+        PromptKind::TreeNewFolder => confirm_tree_new(hwnd, run, true, &text),
     }
 }
 
@@ -28683,6 +28719,141 @@ fn tree_reveal_in_explorer(hwnd: HWND, run: &mut WindowRun, target: &TreeTarget)
     invalidate(hwnd, DirtyRegion::status_only());
 }
 
+/// **F4-1**：新建文件 / 文件夹 —— 在目标目录里打开输入条（预填一个不冲突的默认名）。
+///
+/// # 目标目录怎么定
+///
+/// | 右键的是 | 建在哪 |
+/// |---|---|
+/// | 目录（含根行） | 那个目录里 |
+/// | 文件 | 它的**父目录**里（右键一个文件说「新建文件」= 建在它旁边） |
+/// | 空白 / 没右键过 | 第一个工作区根 |
+///
+/// 目录在**这一刻**定下来存进 `run.tree_new_parent`：用户打字期间树可能被外部事件
+/// 刷新，而"建在哪里"不该跟着变。
+fn tree_new_entry(hwnd: HWND, run: &mut WindowRun, is_dir: bool) {
+    let Some(dir) = tree_target_dir(run) else {
+        set_save_status(Some("没有工作区，无法新建".to_string()));
+        repaint_status_bar(hwnd);
+        return;
+    };
+    let base = if is_dir { "新建文件夹" } else { "新建文件.txt" };
+    let default = crate::tree_ops::default_names(&dir, base, &crate::tree_ops::RealOps);
+    if crate::tree_ops::validate_name(&default).is_err() {
+        set_save_status(Some("默认名不合法（目录名里可能有非法字符）".to_string()));
+        repaint_status_bar(hwnd);
+        return;
+    }
+    run.tree_new_parent = Some(dir);
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.prompt = Some(PromptState::with_kind(
+                if is_dir {
+                    PromptKind::TreeNewFolder
+                } else {
+                    PromptKind::TreeNewFile
+                },
+                default,
+            ));
+            s.pending = DirtyRegion::body_only();
+        }
+    });
+    invalidate(hwnd, DirtyRegion::body_only());
+}
+
+/// **F4-1**：新建目标目录 —— 右键目标是目录就用它，是文件就用它的父目录，
+/// 没有目标就退回第一个根。
+fn tree_target_dir(run: &WindowRun) -> Option<std::path::PathBuf> {
+    if let Some(target) = run.tree_target.as_ref() {
+        if target.is_dir {
+            return Some(target.path.clone());
+        }
+        if let Some(parent) = target.path.parent() {
+            return Some(parent.to_path_buf());
+        }
+    }
+    run.workspace
+        .roots()
+        .first()
+        .map(|root| root.path().to_path_buf())
+}
+
+/// **F4-1**：输入条按 Enter —— 校验名字、建盘、刷新树并选中新项。
+///
+/// # 顺序（每一条都有断言守着）
+///
+/// 1. **先校验**（`tree_ops::validate_name`）：不合法就**一次盘都不写**，原因写在
+///    输入条的 `⚠` 后面；
+/// 2. 再问磁盘「同级有没有同名」：有就说清是谁冲突了，同样不写盘；
+/// 3. 才 `tree_ops::execute`（`create_new` 不覆盖），失败原因走同一句人话；
+/// 4. 成功：刷新树 + 选中新项 + 状态栏一行。
+fn confirm_tree_new(hwnd: HWND, run: &mut WindowRun, is_dir: bool, raw_name: &str) {
+    let name = raw_name.trim().to_string();
+    let Some(dir) = run.tree_new_parent.clone() else {
+        set_save_status(Some("新建的目标目录丢了（请重新右键新建）".to_string()));
+        repaint_status_bar(hwnd);
+        close_prompt(hwnd);
+        return;
+    };
+    if let Err(error) = crate::tree_ops::validate_name(&name) {
+        set_prompt_notice(hwnd, error.message().to_string());
+        return;
+    }
+    let path = dir.join(&name);
+    if path.exists() {
+        set_prompt_notice(hwnd, format!("同名文件已存在：{name}"));
+        return;
+    }
+    let plan = if is_dir {
+        crate::tree_ops::Plan::NewDir { path: path.clone() }
+    } else {
+        crate::tree_ops::Plan::NewFile { path: path.clone() }
+    };
+    match crate::tree_ops::execute(&plan, &crate::tree_ops::RealOps) {
+        Ok(()) => {
+            close_prompt(hwnd);
+            run.tree_new_parent = None;
+            refresh_tree_roots(hwnd, run, None);
+            select_tree_path(hwnd, run, &path);
+            set_save_status(Some(format!(
+                "已创建{}：{}",
+                if is_dir { "文件夹" } else { "文件" },
+                path.display()
+            )));
+            repaint_status_bar(hwnd);
+        }
+        Err(error) => {
+            // **F4-6**：失败原因留在输入条上（用户可以直接改名重试），状态栏同时给一行。
+            set_prompt_notice(hwnd, error.message());
+            set_save_status(Some(format!("创建失败：{}", error.message())));
+            repaint_status_bar(hwnd);
+        }
+    }
+}
+
+/// 把一句话写进当前输入条的 `⚠`（输入条保持打开）。
+fn set_prompt_notice(hwnd: HWND, notice: String) {
+    with_cell(|c| {
+        if let Some(p) = c.state.as_mut().and_then(|s| s.prompt.as_mut()) {
+            p.set_notice(notice);
+        }
+    });
+    invalidate(hwnd, DirtyRegion::body_only());
+}
+
+/// **F4**：刷新之后把选中项落到 `path`（并在看不见时滚过去）。
+fn select_tree_path(hwnd: HWND, run: &mut WindowRun, path: &std::path::Path) {
+    run.tree_selected_path = Some(path.to_path_buf());
+    let Some(row) = run.tree.as_ref().and_then(|tree| tree.row_index_of(path)) else {
+        // 新项可能还没进树（例如父目录原本没展开）—— 下一次刷新里由
+        // `resolve_tree_selection` 按路径落位。
+        refresh_tree(run);
+        invalidate(hwnd, DirtyRegion::body_only());
+        return;
+    };
+    set_tree_selection(run, Some(row));
+    tree_select_row(hwnd, run, row);
+}
 /// **F2-1**：把树的选中设到第 `row` 行，并同时记下它的**路径**（唯一身份）。
 ///
 /// 所有改选中项的地方都必须走这里（`tree_click` / 键盘移动 / 定位 / 收起全部）——
@@ -31951,6 +32122,7 @@ mod tests {
             navigation_focus: NavigationFocus::Document,
             tree_scroll: 0,
         tree_filter: String::new(),
+        tree_new_parent: None,
         tree_target: None,
             sidebar_open: false,
             // **批次 2.4**：测试里也不读最近文件 —— 与启动路径同一个初值。
@@ -33496,6 +33668,135 @@ mod tests {
         let ctx = command_context(&run);
         assert!(!ctx.tree_has_target);
         assert!(ctx.sidebar_open);
+        drop(gate);
+    }
+
+    /// **F4-1**：新建文件 / 文件夹先开输入条（预填不冲突的默认名），Enter 才建盘。
+    ///
+    /// 旧代码上红：树里没有任何写盘入口。
+    #[test]
+    fn new_file_opens_the_prompt_with_a_default_name() {
+        let gate = with_cell_test();
+        let _fs = crate::filetree::real_fs_lock();
+        let root = projectdocs_testutil::TempDir::new("shell/app", "tree-new-default");
+        root.write("新建文件.txt", b"taken\n");
+        let mut run = run_with_one_document(&projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "tree-new-default-source",
+            ".txt",
+            b"s\n",
+        ));
+        run.workspace = crate::workspace::Workspace::new(root.path());
+        let mut tree = crate::filetree::Tree::new(root.path().to_path_buf());
+        tree.open(&crate::filetree::RealFs);
+        run.tree = Some(tree);
+        run.sidebar_open = true;
+
+        tree_new_entry(hwnd_null(), &mut run, false);
+        let (kind, text) = with_cell(|c| {
+            let p = c.state.as_ref().and_then(|s| s.prompt.as_ref()).expect("输入条开着");
+            (p.kind, p.text.clone())
+        });
+        assert_eq!(kind, PromptKind::TreeNewFile);
+        assert_eq!(text, "新建文件 (2).txt", "同名时自动追加 (2)");
+        assert_eq!(run.tree_new_parent.as_deref(), Some(root.path()));
+
+        // 文件夹走同一条路，默认名不带扩展名。
+        tree_new_entry(hwnd_null(), &mut run, true);
+        let (kind, text) = with_cell(|c| {
+            let p = c.state.as_ref().and_then(|s| s.prompt.as_ref()).expect("输入条开着");
+            (p.kind, p.text.clone())
+        });
+        assert_eq!(kind, PromptKind::TreeNewFolder);
+        assert_eq!(text, "新建文件夹");
+        drop(gate);
+    }
+
+    /// **F4-1 / F4-3**：非法名字**一次盘都不写**，原因留在输入条上。
+    #[test]
+    fn new_file_rejects_illegal_names_before_touching_disk() {
+        let gate = with_cell_test();
+        let _fs = crate::filetree::real_fs_lock();
+        let root = projectdocs_testutil::TempDir::new("shell/app", "tree-new-illegal");
+        let before = std::fs::read_dir(root.path()).unwrap().count();
+        let mut run = run_with_one_document(&projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "tree-new-illegal-source",
+            ".txt",
+            b"s\n",
+        ));
+        run.workspace = crate::workspace::Workspace::new(root.path());
+        run.sidebar_open = true;
+        let mut tree = crate::filetree::Tree::new(root.path().to_path_buf());
+        tree.open(&crate::filetree::RealFs);
+        run.tree = Some(tree);
+        tree_new_entry(hwnd_null(), &mut run, false);
+
+        confirm_tree_new(hwnd_null(), &mut run, false, "bad/name.txt");
+        assert_eq!(
+            std::fs::read_dir(root.path()).unwrap().count(),
+            before,
+            "非法名字不许落盘"
+        );
+        let notice = with_cell(|c| {
+            c.state
+                .as_ref()
+                .and_then(|s| s.prompt.as_ref())
+                .and_then(|p| p.notice.clone())
+        })
+        .expect("输入条要说明原因");
+        assert!(notice.contains("名字里不能有"), "原因：{notice}");
+        assert!(
+            with_cell(|c| c.state.as_ref().is_some_and(|s| s.prompt.is_some())),
+            "失败之后输入条不能关（用户要能改名重试）"
+        );
+
+        // 同名的另一种情形：磁盘上已有 → 说清是哪一项冲突，同样不写。
+        root.write("taken.txt", b"x\n");
+        confirm_tree_new(hwnd_null(), &mut run, false, "taken.txt");
+        let notice = with_cell(|c| {
+            c.state
+                .as_ref()
+                .and_then(|s| s.prompt.as_ref())
+                .and_then(|p| p.notice.clone())
+        })
+        .expect("重名也要说明");
+        assert!(notice.contains("同名文件已存在：taken.txt"), "原因：{notice}");
+        drop(gate);
+    }
+
+    /// **F4-1**：合法名字 → 建盘、刷新、选中新项。
+    #[test]
+    fn new_file_creates_it_on_disk_and_selects_it_in_the_tree() {
+        let gate = with_cell_test();
+        let _fs = crate::filetree::real_fs_lock();
+        let root = projectdocs_testutil::TempDir::new("shell/app", "tree-new-create");
+        let mut run = run_with_one_document(&projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "tree-new-create-source",
+            ".txt",
+            b"s\n",
+        ));
+        run.workspace = crate::workspace::Workspace::new(root.path());
+        run.sidebar_open = true;
+        let mut tree = crate::filetree::Tree::new(root.path().to_path_buf());
+        tree.open(&crate::filetree::RealFs);
+        run.tree = Some(tree);
+        tree_new_entry(hwnd_null(), &mut run, false);
+
+        confirm_tree_new(hwnd_null(), &mut run, false, "note.txt");
+        let created = root.path().join("note.txt");
+        assert!(created.exists(), "文件必须真的被创建");
+        assert!(
+            with_cell(|c| c.state.as_ref().is_some_and(|s| s.prompt.is_none())),
+            "成功之后输入条关掉"
+        );
+        assert_eq!(
+            run.tree_selected_path.as_deref(),
+            Some(created.as_path()),
+            "新项成为选中项"
+        );
+        assert_eq!(run.tree_new_parent, None, "目标目录用完就清掉");
         drop(gate);
     }
 
