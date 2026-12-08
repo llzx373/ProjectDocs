@@ -4,6 +4,102 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [0.1.1] - 2026-12-08
+
+### 修复：菜单展开时鼠标仍是文本光标
+
+**症状（用户报告，2026-12-08）**：点开「文件」菜单后，指针移到菜单项上仍然是 I-beam
+（文本光标）而不是箭头 —— 看起来像「我指着『保存』，鼠标却像在正文里选字」。
+
+**根因**：`cursor_is_ibeam` 的白名单（2026-12-04 那七条里的「非编辑区域也是文本光标」）
+排除了侧栏 / 预览 / minimap / 滚动条 / 行号槽 / 设置页 / 关窗对话框，**唯独没有排除菜单
+弹出层**。而弹出层画在**正文之上**（锚点是菜单栏下缘，落在 `chrome.body` 里），落点同时
+满足「正文条带 ∩ 文字列」这两条几何判据，于是答案是 I-beam。
+
+**修法**：`WM_SETCURSOR` 在判 I-beam / 分隔条**之前**先问 `menu_layer_open()`：菜单层开着时
+（菜单栏下拉 / 标签右键 / 正文右键 / 溢出列表 / `Alt`·`F10` 之后的菜单栏焦点），**整个
+客户区**都是箭头。
+
+判据用**焦点**而不是「点在弹出层矩形里」，两条理由：
+
+1. **点击语义**：`menu_click` 在菜单层开着时吞掉**所有**点击 —— 点在弹出层外只是收起菜单，
+   光标不会落到正文（`PopupHit::Outside`）。既然点不动正文，光标就不该暗示「这里能选字」；
+   分隔条同理（拖不动）。
+2. **刚打开的那一帧**：`popup_last_layout` 是**上一帧**画出去的镜像，菜单刚展开时它还是空的
+   （`PopupLayout::default()`）。按矩形判会在这一帧答「不是菜单」，按焦点判与绘制同源
+   （`focus != Document` ⟺ 这一帧有菜单层），不会晚一帧。
+
+**断言**：
+- 单测 `an_open_menu_layer_answers_the_arrow_cursor_everywhere`：`Document` / `MenuBar` /
+  `Popup`（含标签右键 / 溢出列表 / 正文右键三个哨兵菜单号）四种焦点态；
+- 单测 `overlays_hide_the_text_cursor`：白名单的**状态那一半**逐块喂（文件树 / 快速打开
+  候选列表 / 输入条）；
+- 真窗口取证：同一个指针位置，**修复前** `menu=true ibeam=true`（→ I-beam，截图与
+  `GetCursorInfo` 双证据），**修复后** `menu=true` 直接走箭头；收起菜单后正文回到 I-beam。
+  取证手段是临时脚本（`GetCursorInfo` + 光标位图指纹，判形状而不是判句柄）加一条新的
+  诊断通道 `PDC_DEBUG_CURSOR=1`（应用自己把菜单层 / 分隔条 / I-beam 三条判据打到 stderr，
+  已进用户手册的 `PDC_DEBUG_*` 表）；
+- 顺手修掉一处**悬空的文档注释**：`/// 窗口过程。` 那一段原本贴在 `cursor_is_ibeam` 头上，
+  现在回到 `wnd_proc` 上。
+
+### 顺带修掉同一类缺口：快速打开 / 命令面板的候选列表也是 I-beam
+
+排查时把 `cursor_is_ibeam` 的白名单逐条对了一遍：它排除了侧栏 / 预览 / 右栏 / 行号槽，
+**漏了候选列表**（`QuickLayout::popup`）—— 指针滑到「快速打开」的候选行上同样是文本光标，
+而那里点击是「选中这一条」不是「放光标」。现在白名单里加上了它，**输入条那一行仍然保留
+I-beam**（那里真的能选字改查询词）。
+
+同一处还做了一次小重构：白名单的**状态那一半**从 `cursor_is_ibeam` 里拆成不碰 `HWND` 的
+`overlay_hides_text(&AppState, x, y)`。几何那一半（`CursorGeometry` / `ibeam_in_geometry`）
+2026-12-04 就已经可单测了，状态那一半此前只能开真窗口人眼看 —— 现在两块都能断言。
+
+### 界面验收：光标语义有了可重复的真窗口脚本
+
+新增 `docs/verify-cursors.ps1`：起一个真窗口，按 `PDC_DEBUG_CURSOR=1` 读应用自己报出的
+每条 `WM_SETCURSOR` 判据（菜单层 / 分隔条 / I-beam），再逐点对照**手写期望**。18 项覆盖：
+
+| 场景 | 断言 |
+|---|---|
+| 正文 / 行号槽 / 菜单栏 / 工具栏 / 状态栏 / 标题行 | 只有正文文字列是 I-beam |
+| 文件树侧栏（`--open-sidebar`） | 面板里箭头、右边正文是 I-beam |
+| 菜单层（点开「文件」） | 弹出层里 `menu=true`、盖住的正文也是 `menu=true`，收起后回到 I-beam |
+| 快速打开（转到 → 快速打开） | 输入条保留 I-beam、候选行不是 |
+| 设置页（工具 → 设置…） | 模态页面整块都不是文字 |
+| 大纲（查看 → 大纲）/ 预览（查看 → 预览，native 引擎） | 面板里箭头、左侧正文是 I-beam |
+
+面板一律用**鼠标点菜单**打开（坐标由 `chrome.rs` / `menu.rs` 的常量算出），因为远程桌面上
+注入的 Ctrl/Shift 组合键并不可靠（实测 F6 / Ctrl+F / Ctrl+P 全部没反应，而鼠标与 `Alt+F` 正常）。
+README「一键脚本」后面新增一节说明它。
+
+### 清理：测试档零警告
+
+`cargo test --workspace` 之前有 **24 条警告**，全部在 `projectdocs-shell` 的测试构建里：
+
+- **8 条是测试代码自己的毛病**：`let mut run` 从未使用（真的白造了一个 `WindowRun`）、
+  `menu.rs` 的「冻结上下文」测试改了 `c` 之后再也没读过它（断言没真正对比活/冻两份）、
+  `editor\tests.rs` 造了一个从未使用的 `Fixture`。后者已删，前三处改成语义正确的写法 ——
+  `menu` 的那条现在**同时断言**「活上下文已经变了、冻结的那份没变」。
+- **16 条是「只用一条属性养着」的辅助**（`#[cfg_attr(not(test), allow(dead_code))]`，
+  即发布档被放行、测试档现行）：`Page::is_contiguous`、`close::Layout::button`、
+  `fold::Unit::hidden_rows`、`Folds::{prefix,is_head,reveal_ancestors}`、`Plane::{len,is_empty}`、
+  `preview::{Kind::is_multi_line, Inlines::is_empty, Flow::row, BlockSource::total_lines,
+  Layout::{is_visible,body_right}}`、`visual::Map::rows`、`webpreview::url::Target::url`、
+  `OutlineState::{folded,folds}`。它们统一改成无条件 `#[allow(dead_code)]` 并保留原有说明
+  （「留着当诊断 / 测试入口」），另外删掉两个**确实没有调用者**的测试专用函数
+  （`bold_fallbacks_for_test` / `t3_probe_load`）。
+
+于是 `cargo build --release`（`run.ps1 -Verify` 检查的那一档）与 `cargo test --workspace`
+**都是零警告**。
+
+### 验收与已知未达项
+
+`run.ps1 -Verify`：① 构建零警告 ✅、② **2749 passed / 0 failed** ✅、③ 9 项基准硬断言全部 ✅。
+
+**T3（`main` → 可输入，预算 120 ms）未通过**：本机实测 **146–201 ms**（5 次采样）。用
+v0.1.0 的同一份代码在同样条件下复测是 **149–175 ms**，两者区间重叠 —— 这是**既有状态**，
+不是本次修复引入的。**阈值一个字没动**；后续需要单独做启动路径排查与复基线（`README` 里
+的 T1/T2/T3 数字同样还是 C21/C22 的历史值）。
+
 ## [0.1.0] - 2026-12-04
 
 ### 文档与发布

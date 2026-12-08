@@ -1,6 +1,6 @@
 # ProjectDocs 用户手册
 
-**适用版本**：0.1.0（`editor.exe`，Windows x64）
+**适用版本**：0.1.1（`editor.exe`，Windows x64）
 
 **手册依据**：仓库当前代码与该版本的可执行文件；截图均来自真实运行窗口，不使用合成界面或概念图。
 
@@ -118,14 +118,14 @@ ProjectDocs 是一个 Windows 原生文本编辑器，核心主张只有一句�
 
 | 文件 | 是否写系统配置 | 适用场景 |
 |---|---|---|
-| `ProjectDocs-0.1.0-win64.zip` | 否 | 便携使用；解压后运行 `editor.exe` |
-| `ProjectDocs-0.1.0-win64-Setup.zip` | 是，仅当前用户 | 日常使用；解压后运行 `install.cmd` |
+| `ProjectDocs-0.1.1-win64.zip` | 否 | 便携使用；解压后运行 `editor.exe` |
+| `ProjectDocs-0.1.1-win64-Setup.zip` | 是，仅当前用户 | 日常使用；解压后运行 `install.cmd` |
 | `SHA256SUMS.txt` | — | 核对两个 ZIP 的 SHA-256 |
 
 便携版目录包含：
 
 ```text
-ProjectDocs-0.1.0-win64\
+ProjectDocs-0.1.1-win64\
 ├─ editor.exe                 ← 主程序
 ├─ README.md                  ← 项目与快速上手说明
 ├─ CHANGELOG.md
@@ -159,7 +159,7 @@ ProjectDocs-0.1.0-win64\
 下载后可核对哈希（文件名按实际情况替换）：
 
 ```powershell
-Get-FileHash .\ProjectDocs-0.1.0-win64.zip -Algorithm SHA256
+Get-FileHash .\ProjectDocs-0.1.1-win64.zip -Algorithm SHA256
 Get-Content .\SHA256SUMS.txt
 ```
 
@@ -2109,7 +2109,7 @@ A：用 `--select a:b`、`--lines a:b`、`--json`，或 `--diff`。完整配方�
 | `PDC_LAYER` | 启动分层顺序：`eager`（缺省）/ `lazy` | 内部开关，不在 `--help` 里 |
 | `PDC_IME` | `imm` / `0` / `off` → **不建 TSF 会话**，退回纯 CUAS/IMM32 输入法路径（默认走 TSF） | 仅诊断，不在 `--help` 里 |
 | `PDC_IME_LOG` | 输入法诊断日志**默认就开着**，写在 `%LOCALAPPDATA%\ProjectDocs\log\ime.log`（超过 1 MiB 自动重来）。设成路径可换文件；设成 `off` 关闭 | 仅诊断，不在 `--help` 里 |
-| `PDC_DEBUG_*` | 诊断输出到 stderr（`PDC_DEBUG_VIEW` / `TREE` / `TABS` / `SEARCH` / `SAVE` / `SETTINGS` / `RECENT` / …） | 仅诊断，不影响界面 |
+| `PDC_DEBUG_*` | 诊断输出到 stderr（`PDC_DEBUG_VIEW` / `TREE` / `TABS` / `SEARCH` / `SAVE` / `SETTINGS` / `RECENT` / `CURSOR` / …） | 仅诊断，不影响界面 |
 | `PDC_PREVIEW_DIR` | 替换预览 / 结果报告的临时目录（缺省 `%LOCALAPPDATA%\ProjectDocs\preview`） | 仅测试 / CI 用，不在 `--help` 里 |
 
 ## 附录 C：给脚本与 AI 调用方
