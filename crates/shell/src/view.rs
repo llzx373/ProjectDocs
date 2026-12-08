@@ -1769,6 +1769,8 @@ pub struct TabStrip {
 pub struct TreePanel {
     /// 这一帧的几何（`layout.rows[i]` 对应 `names[i]`）。
     pub layout: crate::filetree::TreeLayout,
+    /// **F1-2**：顶栏的标题（单根 = 完整路径，多根 = `N 个根 · 主根名`）。
+    pub title: Vec<u16>,
     /// 每一行的显示文字（UTF-16，`DT_END_ELLIPSIS` 会从**右**截断）。
     pub names: Vec<Vec<u16>>,
     /// 每一行的缩进层级（根 = 0）。
@@ -5371,6 +5373,50 @@ fn draw_tree_panel(
         let old = SelectObject(hdc, res.tab_font.0);
         let pad = scale_px(TAB_TEXT_PAD, scale);
         let arrow_w = scale_px(TREE_ARROW_SLOT, scale);
+        // **F1-2**：顶栏 —— 标题 + 右边两个按钮（`⟳` 刷新 / `⊟` 全部折叠）。
+        //
+        // 这一格在 F1-2 之前是**画了预留、没人画**的空白（见 `research/FILE-BROWSER-PLAN.md`
+        // 的 D2）。它同时是「点了被吞掉」的死区 —— 现在标题吞掉、按钮各做一件事，
+        // 命中由 `filetree::hit_test` 的 `TreeHit::Header` 给出（几何同源）。
+        if let Some(header) = panel.layout.header {
+            let button = panel.layout.header_button_width();
+            let text_right = (header.right - 2 * button - pad).max(header.left + pad);
+            if !panel.title.is_empty() && text_right > header.left + pad {
+                let mut buf = panel.title.clone();
+                let mut rc = RECT {
+                    left: header.left + pad,
+                    top: header.top,
+                    right: text_right,
+                    bottom: header.bottom,
+                };
+                let _ = SetTextColor(hdc, COLORREF(ui.status_fg));
+                let _ = DrawTextW(
+                    hdc,
+                    &mut buf[..],
+                    &mut rc,
+                    DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS,
+                );
+            }
+            if button > 0 {
+                let _ = SetTextColor(hdc, COLORREF(ui.gutter_fg));
+                for (glyph, slot) in [("⟳", 1), ("⊟", 0)] {
+                    let mut buf: Vec<u16> = glyph.encode_utf16().collect();
+                    let right = header.right - button * slot;
+                    let mut rc = RECT {
+                        left: right - button,
+                        top: header.top,
+                        right,
+                        bottom: header.bottom,
+                    };
+                    let _ = DrawTextW(
+                        hdc,
+                        &mut buf[..],
+                        &mut rc,
+                        DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX,
+                    );
+                }
+            }
+        }
         for (i, rect) in panel.layout.rows.iter().enumerate() {
             let Some(name) = panel.names.get(i) else {
                 continue;

@@ -1382,6 +1382,11 @@ pub struct TreeLayout {
     pub rows: Vec<TreeRect>,
     /// 这一帧从第几行开始画（滚动后的行号；0 = 从根开始）。
     pub first_row: usize,
+    /// **F1-2**：顶栏那一格（`None` = 这一帧没有顶栏）。
+    ///
+    /// 它在 `panel.top .. rows[0].top` 之间；[`layout_in`] 的 `header_height` 为 0
+    /// 时是 `None` —— 于是「不画顶栏」与「顶栏高 0」在命中上也是同一个值。
+    pub header: Option<TreeRect>,
 }
 
 impl TreeLayout {
@@ -1412,11 +1417,28 @@ impl TreeLayout {
             .position(|r| r.contains(x, y))
             .map(|i| i + self.first_row)
     }
+
+    /// **F1-2**：顶栏上一个按钮的宽度（物理像素）。
+    ///
+    /// 取「顶栏高」的方形：顶栏本来就占一行，方形按钮既不会让顶栏变高，也不会
+    /// 在窄窗口下把标题挤没（240 dp 的面板里两个 20 dp 的方块是 1/6 宽）。
+    /// 顶栏不存在时返回 0（调用方据此不画按钮）。
+    pub fn header_button_width(&self) -> i32 {
+        match self.header {
+            Some(header) => (header.bottom - header.top).max(0),
+            None => 0,
+        }
+    }
 }
 
 /// 一次点击命中侧边栏的什么。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TreeHit {
+    /// **F1-2**：点在顶栏上（标题 / 刷新 / 全部折叠）。
+    ///
+    /// 顶栏原来是一格**画了预留、没人画、点了被吞掉**的空白（见 D2）。现在它有三个
+    /// 可判定的区域：左半边是标题（吞掉），右边两个方块是按钮。
+    Header(HeaderHit),
     /// 点在第 `index` 行（**屏幕行序** = 含 `first_row` 偏移）。
     ///
     /// 是不是目录、展开还是折叠，由调用方拿这一行去问 `Tree::rows` 的结果 ——
@@ -1427,6 +1449,17 @@ pub enum TreeHit {
     Gap,
     /// 不在面板里（或者这一帧没画面板）—— 交给标签栏 / 正文的命中测试。
     None,
+}
+
+/// **F1-2**：顶栏里的三个区域。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeaderHit {
+    /// 标题（根名 / 根数）—— 点了什么也不做，但**不许漏进正文**。
+    Title,
+    /// `⟳`：重读已加载层（不是全树重扫）。
+    Refresh,
+    /// `⊟`：把全部根折起来（孩子留着，再展开零 IO）。
+    CollapseAll,
 }
 
 /// 算一帧的侧边栏布局。
@@ -1527,6 +1560,17 @@ pub fn layout_in(
         panel: Some(panel),
         rows: rects,
         first_row: scroll_rows,
+        // **F1-2**：顶栏 = 面板顶部到第一行之间的那一条（`header_height == 0` 时没有）。
+        header: if top > base {
+            Some(TreeRect {
+                left: panel.left,
+                top: base,
+                right: panel.right,
+                bottom: top,
+            })
+        } else {
+            None
+        },
     }
 }
 
@@ -1540,6 +1584,22 @@ pub fn hit_test(layout: &TreeLayout, x: i32, y: i32) -> TreeHit {
     };
     if !panel.contains(x, y) {
         return TreeHit::None;
+    }
+    // **F1-2**：顶栏先问（它压在行区之上，且行区从它下沿才开始 —— 只有一个答案）。
+    if let Some(header) = layout.header {
+        if header.contains(x, y) {
+            let button = layout.header_button_width();
+            if button > 0 {
+                // 从右往左数：最右是「全部折叠」，它左边是「刷新」，其余是标题。
+                if x >= header.right - button {
+                    return TreeHit::Header(HeaderHit::CollapseAll);
+                }
+                if x >= header.right - 2 * button {
+                    return TreeHit::Header(HeaderHit::Refresh);
+                }
+            }
+            return TreeHit::Header(HeaderHit::Title);
+        }
     }
     match layout.row_at(x, y) {
         Some(i) => TreeHit::Row(i),
@@ -2398,15 +2458,47 @@ mod tests {
 
     #[test]
     fn clicking_the_header_or_below_the_last_row_is_not_the_body() {
-        // 标题条那一条（`y < 26`）在面板里但不是行 —— 吞掉，不动光标。
+        // **F1-2**：顶栏那一条（`y < 26`）现在有三个可判定的区域，但**都不是行** ——
+        // 点击不许漏进正文。`x < right - 2*按钮宽` 是标题，往右依次是 `⟳` 与 `⊟`。
         let rows = six_rows();
         let l = layout(&rows, 200, 34, 26, 240, 0, 20);
-        assert_eq!(hit_test(&l, 100, 0), TreeHit::Gap, "点在标题条上");
-        assert_eq!(hit_test(&l, 100, 25), TreeHit::Gap);
+        assert_eq!(
+            hit_test(&l, 100, 0),
+            TreeHit::Header(HeaderHit::Title),
+            "标题条左半边是标题（吞掉）"
+        );
+        assert_eq!(hit_test(&l, 100, 25), TreeHit::Header(HeaderHit::Title));
+        // 两个方块按钮各占「顶栏高」那么宽：26 → [188,214) 是刷新、[214,240) 是折叠。
+        assert_eq!(
+            hit_test(&l, 200, 10),
+            TreeHit::Header(HeaderHit::Refresh),
+            "右数第二个方块是刷新"
+        );
+        assert_eq!(
+            hit_test(&l, 230, 10),
+            TreeHit::Header(HeaderHit::CollapseAll),
+            "最右的方块是全部折叠"
+        );
+        assert_eq!(
+            hit_test(&l, 187, 10),
+            TreeHit::Header(HeaderHit::Title),
+            "刷新左边一格仍然是标题（按钮是右对齐的方块，不是整条）"
+        );
         // 6 行画到 y=146 为止，146..166 是面板底部的空白。
         assert_eq!(hit_test(&l, 100, 150), TreeHit::Gap, "行用完之后的空白仍归面板");
         assert_eq!(hit_test(&l, 100, 165), TreeHit::Gap);
         assert_eq!(hit_test(&l, 100, 199), TreeHit::None, "状态栏不是面板的一部分");
+    }
+
+    #[test]
+    fn a_panel_without_a_header_has_no_header_hit_area() {
+        // `header_height == 0`（classic 那条路径可以这么要求）：整块面板都是行 / 空白，
+        // 「顶栏」在命中上不存在 —— 于是不会出现「点到一条看不见的按钮」。
+        let rows = six_rows();
+        let l = layout(&rows, 200, 34, 0, 240, 0, 20);
+        assert!(l.header.is_none());
+        assert_eq!(l.header_button_width(), 0);
+        assert_eq!(hit_test(&l, 100, 5), TreeHit::Row(0), "没有顶栏时第一行从 y=0 起");
     }
 
     #[test]

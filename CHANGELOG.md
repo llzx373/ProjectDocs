@@ -6,6 +6,36 @@
 
 ## [未发布]
 
+### F1-2 树顶栏：标题 + `⟳` 重读 + `⊟` 全部折叠
+
+**症状**：侧边栏顶部预留了一条顶栏（`refresh_tree` 把 `header_h` 传给 `panel_rows` /
+`layout_in`），但 `draw_tree_panel` 只画行、`TreePanel` 连 `title` 字段都没有 ——
+那一条在屏幕上是一块**空白**，点上去落到 `TreeHit::Gap` 被吞掉，什么也不发生。
+而 `filetree` 模块文档的 ASCII 草图里明明画着 `│ 文件树 · F:\srcs\... │`。
+
+**修法**：
+
+- `TreeLayout` 增加 `header: Option<TreeRect>`（= 面板顶部到第一行之间那一条），
+  `header_button_width()` 给出方形按钮宽（= 顶栏高）；
+- `TreeHit` 增加 `Header(HeaderHit)`：`Title` / `Refresh` / `CollapseAll`，从右往左数；
+- `TreePanel` 增加 `title`，`draw_tree_panel` 画标题（`DT_END_ELLIPSIS`）+ 两个方块按钮
+  `⟳` / `⊟`；
+- `app`：`tree_refresh`（= 监听器那条 `refresh_tree_from_disk`，保留展开/选中/滚动，
+  状态栏回「文件树已重读」）与 `tree_collapse_all`（`Tree::close`，零 IO，选中回根）。
+
+**断言**：
+
+- `filetree::tests::clicking_the_header_or_below_the_last_row_is_not_the_body`（改写）——
+  顶栏三个区域逐格命中，且**都不是行**；
+- `filetree::tests::a_panel_without_a_header_has_no_header_hit_area` —— `header_height = 0`
+  时第一行从 `y = 0` 起，不存在「点到看不见的按钮」；
+- `view::pixel_tests::tree_panel_pixels_show_background_edge_and_row_ink`（加一条）——
+  顶栏区域必须真的有墨迹（F1-2 之前这里是空白，断言必红）；
+- `app::tests::tree_header_buttons_collapse_all_and_refresh` —— 两个按钮走真实函数入口：
+  收起后只剩根行、选中回根、刷新不把折叠的根拉开。
+
+文档同步：README 的文件树行、用户手册 §4.3。
+
 ### F1-1 文件树真的遵守 `.gitignore`（说过的终于做了）
 
 **症状**：设置页 `tree.respect_gitignore` 的说明写着「文件树 / 项目搜索遵守 `.gitignore`

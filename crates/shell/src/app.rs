@@ -22779,6 +22779,17 @@ fn apply_click_button(
                 }
                 return;
             }
+            // **F1-2**：顶栏的三个区域。刷新 / 全部折叠各做一件事，标题吞掉。
+            crate::filetree::TreeHit::Header(hit) => {
+                match hit {
+                    crate::filetree::HeaderHit::Refresh => tree_refresh(hwnd, run),
+                    crate::filetree::HeaderHit::CollapseAll => tree_collapse_all(hwnd, run),
+                    // 标题那一格点了什么也不做 —— 但**吞掉**这次点击，
+                    // 不让它漏到正文里（与 `Gap` 同一条理由）。
+                    crate::filetree::HeaderHit::Title => {}
+                }
+                return;
+            }
             // 面板里的空白 / 标题条：吞掉（与标签栏的 `Gap` 同一条理由）。
             crate::filetree::TreeHit::Gap => return,
             crate::filetree::TreeHit::None => {}
@@ -27430,6 +27441,19 @@ fn toggle_sidebar(hwnd: HWND, run: &mut WindowRun) {
     invalidate(hwnd, DirtyRegion::whole());
 }
 
+/// **F1-2**：文件树顶栏的标题文字。
+///
+/// 单根写**完整路径**（与根行同一个口径：用户要知道这棵树在哪儿）；多根写
+/// 「N 个根 · 主根名」，因为完整路径列表放不下，而根行本身已经各写一行。
+fn tree_title(run: &WindowRun) -> String {
+    let roots = run.workspace.roots();
+    match roots.len() {
+        0 => String::new(),
+        1 => roots[0].name().to_string(),
+        n => format!("{n} 个根 · {}", roots[0].name()),
+    }
+}
+
 /// 丢掉并（若侧边栏开着）**立刻重建**文件树。
 ///
 /// # 为什么不是「只把 `run.tree` 置 `None`」
@@ -27648,10 +27672,13 @@ fn refresh_tree(run: &mut WindowRun) {
     let is_dir: Vec<bool> = rows.iter().map(|r| r.is_dir).collect();
     let expanded: Vec<bool> = rows.iter().map(|r| r.expanded).collect();
     let errors: Vec<Option<String>> = rows.iter().map(|r| r.error.clone()).collect();
+    // **F1-2**：顶栏的标题 —— 单根写完整路径，多根写「N 个根 · 主根名」。
+    let title = view::to_wide(&tree_title(run));
     with_cell(|c| {
         if let Some(s) = c.state.as_mut() {
             s.tree = Some(view::TreePanel {
                 layout,
+                title,
                 names,
                 depths,
                 is_dir,
@@ -27860,6 +27887,43 @@ fn tree_activate(hwnd: HWND, run: &mut WindowRun) {
     if let Some(row) = run.tree_selected {
         tree_click(hwnd, run, row);
     }
+}
+
+/// **F1-2**：顶栏 `⟳` —— 重读**已加载**的那几层。
+///
+/// 与监听器触发的那条刷新是同一条路（`refresh_tree_from_disk`）：保留展开状态、
+/// 按路径保留选中与滚动，被删掉的目录安全夹紧。状态栏回一句，否则用户看不出
+/// 「点了有没有反应」（目录没变化时画面**逐字节相同**）。
+fn tree_refresh(hwnd: HWND, run: &mut WindowRun) {
+    if !run.sidebar_open || run.tree.is_none() {
+        return;
+    }
+    refresh_tree_from_disk(hwnd, run);
+    set_save_status(Some("文件树已重读".into()));
+    invalidate(hwnd, DirtyRegion::body_only());
+}
+
+/// **F1-2**：顶栏 `⊟` —— 把全部根折起来（孩子留着，再展开零次 IO）。
+///
+/// 只折**根**：`Tree::close` 就是旧版的「全部收起」。子目录的展开状态在根重新
+/// 展开时仍然由各自的 `expanded` 决定 —— 但它们不再有可见行，这正是「收起」的意思。
+fn tree_collapse_all(hwnd: HWND, run: &mut WindowRun) {
+    let Some(tree) = run.tree.as_mut() else {
+        return;
+    };
+    if !run.sidebar_open {
+        return;
+    }
+    tree.close();
+    run.tree_scroll = 0;
+    run.tree_selected = Some(0);
+    refresh_tree(run);
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.pending = DirtyRegion::body_only();
+        }
+    });
+    invalidate(hwnd, DirtyRegion::body_only());
 }
 
 /// **批次 2.1**：侧边栏滚轮（`lines` 正 = 向下）。
@@ -37916,8 +37980,48 @@ mod tests {
         drop(gate);
     }
 
+    /// **F1-2**：顶栏的 `⊟` 把全部根折起来、`⟳` 重读已加载层 —— 两条都走真实的
+    /// 函数入口（不是只测 `Tree`）。
+    ///
+    /// 旧代码上会红：那时顶栏没有命中区域，这两个函数也不存在。
+    #[test]
+    fn tree_header_buttons_collapse_all_and_refresh() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "tree-header-buttons",
+            ".txt",
+            b"aa\n",
+        );
+        let dir = file.path().parent().unwrap().to_path_buf();
+        std::fs::write(dir.join("sibling.txt"), b"x").expect("造一个兄弟文件");
+        let mut run = run_with_one_document(&file);
+        let hwnd = run.hwnd;
+        run.tree = Some(tree_for_workspace(&run));
+        run.sidebar_open = true;
+        run.tree
+            .as_mut()
+            .unwrap()
+            .open(&crate::filetree::RealFs);
+        let opened_rows = run.tree.as_ref().unwrap().row_count();
+        assert!(opened_rows >= 2, "根 + 兄弟文件：{opened_rows}");
+
+        tree_collapse_all(hwnd, &mut run);
+        assert_eq!(
+            run.tree.as_ref().unwrap().row_count(),
+            1,
+            "全部折叠之后只剩根那一行"
+        );
+        assert_eq!(run.tree_selected, Some(0), "收起之后选中回到根");
+        assert_eq!(run.tree_scroll, 0);
+
+        // `⟳` 只重读已加载层：折叠状态下不展开、不报错。
+        tree_refresh(hwnd, &mut run);
+        assert_eq!(run.tree.as_ref().unwrap().row_count(), 1, "刷新不把折叠的根拉开");
+        drop(gate);
+    }
+
     /// **F1-1**：侧边栏**开着**时改 `tree.respect_gitignore` —— 当场按新判据重建，
-    /// 而不是把面板空掉等用户按两次 `Ctrl+B`。
     ///
     /// 这条断言在 F1-1 之前会红两次：那时树根本不看 `.gitignore`（`respect` 字段
     /// 不存在），而且 live arm 只翻全局开关、不碰已经建好的树。

@@ -535,6 +535,7 @@ fn tree_panel_pixels_show_background_edge_and_row_ink() {
     let panel = TreePanel {
         selected: Some(0),
         focused: true,
+        title: to_wide("F:\\proj"),
         layout: tree_layout.clone(),
         names: vec![to_wide("src"), to_wide("main.rs")],
         depths: vec![0, 1],
@@ -564,6 +565,12 @@ fn tree_panel_pixels_show_background_edge_and_row_ink() {
     assert!(
         ink(&canvas, (0, area.top + 30, 210, area.top + 44), tree_bg) > 5,
         "第一行必须真的留下字/箭头墨迹"
+    );
+    // **F1-2**：顶栏那一格（面板顶部到第一行之前）必须真的有字 —— F1-2 之前它是空的。
+    let header_bottom = tree_layout.rows[0].top;
+    assert!(
+        ink(&canvas, (0, area.top, 210, header_bottom), tree_bg) > 5,
+        "顶栏必须画出标题与两个按钮的墨迹（不是一格空白）"
     );
     assert_eq!(
         canvas.at(area.right - 10, tree_layout.rows[0].top + 5),
@@ -597,6 +604,7 @@ fn tree_scrolled_selection_pixels_and_hit_test_agree_at_200_percent() {
     let visible = all[first..].to_vec();
     let layout = crate::filetree::layout(&visible, 1200, 68, 48, 480, first, 40);
     let panel = TreePanel {
+        title: to_wide("F:\\proj"),
         layout: layout.clone(),
         names: visible.iter().map(|row| to_wide(&row.name)).collect(),
         depths: visible.iter().map(|row| row.depth).collect(),
