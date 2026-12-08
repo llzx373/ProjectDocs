@@ -6,6 +6,30 @@
 
 ## [未发布]
 
+### F1-4 树里标出「当前文件」那一行
+
+**症状**：从 `Ctrl+P` / 项目搜索打开一个文件之后，树里看不出这个文件在哪一行 —— 用户
+要在几十行里自己找。树只有一种底色（选中行），而「我指着的」与「我正看着的」本来就是两件事。
+
+**修法**：
+
+- `TreePanel` 增加 `current: Option<usize>`（活动标签那份文件在**这一帧行列表**里的下标）；
+- `refresh_tree` 用新的纯函数 `tree_current_row(rows, active_path)` 按路径算它 ——
+  找不到就是 `None`（无标题文档没有路径、祖先没展开、文件被忽略……都不猜）；
+- 绘制：`current` 行先铺一层 `current_file_bg`（= 主题的 `selection_bg`），选中行随后
+  覆盖 `current_bg`（= `current_line_bg`）—— 两者在五套主题里颜色都不同，且
+  「选中」赢（它带着聚焦竖条，是用户此刻的操作对象）。
+
+**断言**：
+
+- `app::tests::the_current_tree_row_is_found_by_path_and_absent_when_unknown` —— 按路径命中、
+  未知路径 / 无标题文档返回 `None`；顺带钉住「Windows 的 `Path` 比较把 `/` 与 `\`
+  当同一个分隔符」；
+- `view::pixel_tests::tree_panel_pixels_show_background_edge_and_row_ink`（加一条）——
+  当前文件那一行必须画成选区档底色，**不是**选中行那一档（旧代码上没有这一层，必红）。
+
+文档同步：用户手册 §4.3。
+
 ### F1-3 树里的 `Home` / `End` / `PgUp` / `PgDn` 与「`←` 退一层」
 
 **症状**：焦点在树里时，`Home` / `End` / `PgUp` / `PgDn` 掉进正文分支 —— `Home` 会把

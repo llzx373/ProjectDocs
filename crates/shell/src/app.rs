@@ -27459,6 +27459,19 @@ fn toggle_sidebar(hwnd: HWND, run: &mut WindowRun) {
     invalidate(hwnd, DirtyRegion::whole());
 }
 
+/// **F1-4**：活动标签那份文件在**这一帧的行列表**里是第几行。
+///
+/// 抽成纯函数（只吃行列表与一个路径）是为了能单测：「树里有没有当前文件、
+/// 在第几行」不该只能开一个窗口去数颜色。找不到就 `None` —— 无标题文档没有路径、
+/// 祖先没展开、路径大小写不同（Windows 上同一文件的两种写法）都不该猜。
+fn tree_current_row(
+    rows: &[crate::filetree::TreeRow],
+    active: Option<&std::path::Path>,
+) -> Option<usize> {
+    let active = active?;
+    rows.iter().position(|row| row.path == active)
+}
+
 /// **F1-2**：文件树顶栏的标题文字。
 ///
 /// 单根写**完整路径**（与根行同一个口径：用户要知道这棵树在哪儿）；多根写
@@ -27690,6 +27703,10 @@ fn refresh_tree(run: &mut WindowRun) {
     let is_dir: Vec<bool> = rows.iter().map(|r| r.is_dir).collect();
     let expanded: Vec<bool> = rows.iter().map(|r| r.expanded).collect();
     let errors: Vec<Option<String>> = rows.iter().map(|r| r.error.clone()).collect();
+    // **F1-4**：活动标签那份文件在树里的行。按**路径**找，找不到就是 `None`：
+    // 无标题文档没有路径、祖先没展开、文件在 `.gitignore` 之外…… 这些都不该猜。
+    let current = tree_current_row(&rows, run.documents.active().map(|doc| doc.path()))
+        .and_then(|row| row.checked_sub(run.tree_scroll));
     // **F1-2**：顶栏的标题 —— 单根写完整路径，多根写「N 个根 · 主根名」。
     let title = view::to_wide(&tree_title(run));
     with_cell(|c| {
@@ -27702,6 +27719,7 @@ fn refresh_tree(run: &mut WindowRun) {
                 is_dir,
                 expanded,
                 selected,
+                current,
                 focused: s.navigation_focus == NavigationFocus::Tree,
                 errors,
             });
@@ -31967,6 +31985,54 @@ mod tests {
         drop(gate);
     }
 
+    /// **F1-4**：活动标签那份文件在树里被标成「当前文件」（与「选中」是两件事）。
+    ///
+    /// 旧代码上红：`TreePanel` 没有 `current` 字段，树里根本看不出「我正看着的文件
+    /// **F1-4**：活动标签那份文件在树里的行 —— 按路径找到、找不到就是 `None`。
+    ///
+    /// 旧代码上红：`TreePanel` 没有 `current` 字段，「我正看着的文件在树里的哪儿」
+    /// 根本没有数据来源。
+    ///
+    /// 用纯函数测（而不是开窗口数颜色）：测试进程里没有真实客户区，
+    /// `refresh_tree` 的一屏容量是 1 行，窗口侧只能验到一个哨兵。
+    #[test]
+    fn the_current_tree_row_is_found_by_path_and_absent_when_unknown() {
+        let row = |name: &str, depth: u32, is_dir: bool, path: &str| crate::filetree::TreeRow {
+            name: name.to_string(),
+            depth,
+            is_dir,
+            expanded: is_dir,
+            node: is_dir.then_some(0),
+            path: std::path::PathBuf::from(path),
+            error: None,
+        };
+        let rows = vec![
+            row("root", 0, true, "root"),
+            row("docs", 1, true, "root/docs"),
+            row("guide.md", 2, false, "root/docs/guide.md"),
+            row("notes.md", 1, false, "root/notes.md"),
+        ];
+        assert_eq!(
+            tree_current_row(&rows, Some(std::path::Path::new("root/docs/guide.md"))),
+            Some(2),
+            "活动文件那一行必须按完整路径找到"
+        );
+        assert_eq!(
+            tree_current_row(&rows, Some(std::path::Path::new("root\\docs\\guide.md"))),
+            Some(2),
+            "Windows 的 Path 比较把 / 与 \\ 当同一个分隔符 —— 同一文件的两种写法都能命中"
+        );
+        assert_eq!(
+            tree_current_row(&rows, Some(std::path::Path::new("root/missing.md"))),
+            None,
+            "不在树里（祖先没展开 / 被忽略）就不标"
+        );
+        assert_eq!(
+            tree_current_row(&rows, None),
+            None,
+            "无标题文档没有路径：不猜（不拿「第 0 行」顶替）"
+        );
+    }
     #[test]
     fn outline_keyboard_selects_folds_jumps_and_follows_preview() {
         // `OUTLINE_READS` 是进程级计数器：本测试真读一次，必须与启动路径的零读取断言串行。

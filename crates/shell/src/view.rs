@@ -1781,6 +1781,12 @@ pub struct TreePanel {
     pub expanded: Vec<bool>,
     /// **E18**：当前选中的树行（`None` = 没选中）。
     pub selected: Option<usize>,
+    /// **F1-4**：活动标签那份文件在树里的行（`None` = 不在树里 / 祖先没展开 / 无标题文档）。
+    ///
+    /// 与 `selected` 是**两件事**：`selected` 是「用户用键盘/鼠标在树里指着的那一行」，
+    /// `current` 是「正文正在显示的那个文件」。两者经常不同（用户点开一个文件之后去看
+    /// 另一个标签），所以画成两种不同的底色，而不是合并成一个状态。
+    pub current: Option<usize>,
     pub focused: bool,
     /// 每一行的错误文案（`Some` = 这一行画成错误色，并把原因拼在名字后面）。
     pub errors: Vec<Option<String>>,
@@ -2582,6 +2588,11 @@ struct Resources {
     bg: Brush,
     gutter_bg: Brush,
     current_bg: Brush,
+    /// **F1-4**：文件树里「活动标签那份文件」那一行的底色。
+    ///
+    /// 取 `ui.selection_bg`：它与 `current_bg`（= `current_line_bg`，选中行用的那一档）
+    /// 在**五套主题里都不同**，于是「我指着的」与「我正看着的」在树上是两种颜色。
+    current_file_bg: Brush,
     current_edge: Brush,
     status_bg: Brush,
     selection: Brush,
@@ -2783,6 +2794,8 @@ impl Resources {
                 .ok_or(DrawFault::NoResource("CreateSolidBrush(gutter)"))?,
             current_bg: Brush::solid(ui.current_line_bg)
                 .ok_or(DrawFault::NoResource("CreateSolidBrush(current_line)"))?,
+            current_file_bg: Brush::solid(ui.selection_bg)
+                .ok_or(DrawFault::NoResource("CreateSolidBrush(current_file)"))?,
             current_edge: Brush::solid(ui.current_line_edge)
                 .ok_or(DrawFault::NoResource("CreateSolidBrush(current_edge)"))?,
             status_bg: Brush::solid(ui.status_bg)
@@ -5425,6 +5438,23 @@ fn draw_tree_panel(
             let is_dir = panel.is_dir.get(i).copied().unwrap_or(false);
             let expanded = panel.expanded.get(i).copied().unwrap_or(false);
             let error = panel.errors.get(i).and_then(|e| e.as_deref());
+            // **F1-4**：活动标签那份文件在树里的行 —— 用 `current_line_bg`（正文里
+            // 「当前行」的同一档底色），与下面「选中」的 `current_bg` 区分开。
+            //
+            // 先画 current 再画 selected：两者同时命中时（用户点开的就是当前文件），
+            // 选中态赢 —— 它带着聚焦竖条，是用户此刻的**操作对象**。
+            if panel.current == Some(i) {
+                let _ = fill(
+                    hdc,
+                    &res.current_file_bg,
+                    RECT {
+                        left: rect.left,
+                        top: rect.top,
+                        right: rect.right,
+                        bottom: rect.bottom,
+                    },
+                );
+            }
             // **E18**：选中行底色（与标签 hover 同一档）。
             if panel.selected == Some(i) {
                 let _ = fill(

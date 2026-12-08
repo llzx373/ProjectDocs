@@ -534,6 +534,9 @@ fn tree_panel_pixels_show_background_edge_and_row_ink() {
     let tree_layout = crate::filetree::layout(&tree_rows, 300, 34, 24, 220, 0, 20);
     let panel = TreePanel {
         selected: Some(0),
+        // **F1-4**：第 1 行（`main.rs`）是活动标签那份文件 —— 与选中行（第 0 行）
+        // 用两种底色，下面逐像素断言。
+        current: Some(1),
         focused: true,
         title: to_wide("F:\\proj"),
         layout: tree_layout.clone(),
@@ -577,6 +580,13 @@ fn tree_panel_pixels_show_background_edge_and_row_ink() {
         rgb(theme.ui.current_line_bg),
         "选中行的底色必须是 current_bg"
     );
+    // **F1-4**：活动标签那份文件那一行是**另一种**底色（取选区色），
+    // 于是「我指着的」与「我正看着的」在树上一眼可分。
+    assert_eq!(
+        canvas.at(area.right - 10, tree_layout.rows[1].top + 5),
+        rgb(theme.ui.selection_bg),
+        "当前文件那一行必须是 current_file_bg（选区档），不是选中行那一档"
+    );
     assert_eq!(
         canvas.at(400, 100),
         rgb(theme.ui.bg),
@@ -611,6 +621,7 @@ fn tree_scrolled_selection_pixels_and_hit_test_agree_at_200_percent() {
         is_dir: visible.iter().map(|row| row.is_dir).collect(),
         expanded: visible.iter().map(|row| row.expanded).collect(),
         selected: Some(0),
+        current: None,
         focused: true,
         errors: vec![None; visible.len()],
     };
