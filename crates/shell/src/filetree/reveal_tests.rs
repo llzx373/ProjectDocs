@@ -21,6 +21,30 @@ fn deep_fs() -> FakeFs {
 }
 
 #[test]
+fn row_index_of_agrees_with_rows_and_reports_missing_paths() {
+    // **F2-1**：`row_index_of` 必须与 `rows()` 的行序逐条一致 —— 它是「按路径找回
+    // 行号」的唯一实现，错一位就等于选中了隔壁那一项。
+    let fs = deep_fs();
+    let mut tree = Tree::new(PathBuf::from("root"));
+    let report = tree.reveal(Path::new("root/a/b/file.txt"), &fs);
+    assert_eq!(report.row, Some(4), "根 / a / b / file.txt 之外还有 a-only、b-only");
+    let rows = tree.rows(usize::MAX);
+    for (index, row) in rows.iter().enumerate() {
+        assert_eq!(
+            tree.row_index_of(&row.path),
+            Some(index),
+            "第 {index} 行（{}）按路径找回的位置不对",
+            row.name
+        );
+    }
+    assert_eq!(
+        tree.row_index_of(Path::new("root/nowhere.txt")),
+        None,
+        "不在树里的路径必须返回 None（不许退回 0）"
+    );
+}
+
+#[test]
 fn revealing_a_file_expands_only_its_ancestors() {
     let fs = deep_fs();
     let mut tree = Tree::new(PathBuf::from("root"));

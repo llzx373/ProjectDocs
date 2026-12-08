@@ -6,6 +6,32 @@
 
 ## [未发布]
 
+### F2-1 树里的选中项改成「跟着路径走」，不再存行号
+
+**症状**：`tree_selected` 只是一个**行号**。外部删掉排在前面的一个文件、或者折叠掉一个
+上层目录，行序整体位移 —— 于是"选中的那一项"悄悄换成了隔壁那个，而用户以为自己选的是
+同一个东西。刷新路径里原本有一段「先存路径、重读后再按路径找回」的补丁，但它只在
+`refresh_tree_roots` 里，其它刷新路径（重建、切根、收起）都没有。
+
+**修法**：
+
+- `WindowRun` 增加 `tree_selected_path`：**路径是身份，行号是缓存**；
+- 新增 `Tree::row_index_of(path)`：DFS 前序**只比路径、找到就停**，不给任何一行 clone
+  `TreeRow`（2 万文件的目录下，这比 `rows(MAX).position(...)` 便宜得多）；
+- 所有改选中项的地方（点击 / 键盘移动 / 定位 / 收起全部 / 打开侧边栏）统一走
+  `set_tree_selection`（同时写路径与行号）；
+- `refresh_tree` 里统一 `resolve_tree_selection`：路径还在 → 更新行号；路径没了 →
+  夹紧行号并把身份改到那一行（不留悬空路径）；本来没选中 → 什么都不做；
+- `refresh_tree_roots` 里那段"存档再找回"删掉 —— 它归 `resolve_tree_selection` 一处所有。
+
+**断言**：
+
+- `filetree::reveal_tests::row_index_of_agrees_with_rows_and_reports_missing_paths` ——
+  逐行对拍 `rows()` 的下标（错一位就会选中隔壁），缺失路径返回 `None`（不许退回 0）；
+- `app::tests::selection_follows_the_path_when_an_external_delete_shifts_rows` ——
+  选中 `m.txt`（第 2 行）→ 外部删掉 `a.txt` → 走真实刷新 → 身份仍是 `m.txt`、行号变 1。
+  旧代码上它红（行号 2 会指向 `z.txt`）。
+
 ### F1-6 拖侧栏右缘改宽度（松手写回 `sidebar.width`）
 
 **症状**：侧栏宽度只能去设置页改。预览那边早就有「拖分隔条」，侧栏没有；而侧栏宽度是

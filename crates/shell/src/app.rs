@@ -2370,7 +2370,18 @@ pub struct WindowRun {
     /// 单根时长度 ≤ 1，行为与旧版一个 `Option<TreeWatch>` 完全相同；多根时
     /// 一个根里的新建/删除/改名只重读那个根（`Tree::reload_root`），不碰其它根。
     tree_watch: Vec<crate::tree_watch::TreeWatch>,
+    /// **F2-1**：树里选中的**行号**（这一帧的坐标）。
+    ///
+    /// 它与 `tree_selected_path` 是同一件事的两个面：**身份是路径**，行号只是
+    /// 由路径在本帧线性化里解析出来的坐标。凡是"树变了"（刷新、折叠、以后还有
+    /// 过滤与排序），都由 `resolve_tree_selection` 按路径重新落一次 —— 写行号
+    /// 只允许发生在 `set_tree_selection` 里。
     tree_selected: Option<usize>,
+    /// **F2-1**：树里选中的**路径**（真正的身份；`tree_selected` 是它的缓存）。
+    ///
+    /// 为什么不留着「只有行号」：行序会变（外部新建/删除、折叠、将来的过滤），
+    /// 而"用户选的是哪一项"不该跟着变。
+    tree_selected_path: Option<std::path::PathBuf>,
     navigation_focus: NavigationFocus,
     /// **批次 2.1**：侧边栏自己的滚动（从第几行开始画）。
     ///
@@ -12594,6 +12605,7 @@ pub fn run_window(
         tree: None,
         tree_watch: Vec::new(),
         tree_selected: None,
+        tree_selected_path: None,
         navigation_focus: NavigationFocus::Document,
         tree_scroll: 0,
         sidebar_open: false,
@@ -12774,7 +12786,7 @@ pub fn open_workspace(
     let mut tree = tree_for_workspace(run);
     tree.open(&crate::filetree::RealFs);
     run.tree = Some(tree);
-    run.tree_selected = Some(0);
+    set_tree_selection(run, Some(0));
     run.tree_scroll = 0;
     run.sidebar_open = true;
     set_navigation_focus(run, NavigationFocus::Tree);
@@ -18527,7 +18539,9 @@ fn set_navigation_focus(run: &mut WindowRun, focus: NavigationFocus) {
     run.navigation_focus = focus;
     match focus {
         NavigationFocus::Tree => {
-            run.tree_selected.get_or_insert(0);
+            if run.tree_selected.is_none() {
+                set_tree_selection(run, Some(0));
+            }
         }
         NavigationFocus::Outline => {
             if let Some(outline) = run.outline.as_mut() {
@@ -27652,7 +27666,7 @@ fn tree_title(run: &WindowRun) -> String {
 fn rebuild_tree_now(hwnd: HWND, run: &mut WindowRun) {
     run.tree = None;
     run.tree_scroll = 0;
-    run.tree_selected = None;
+    set_tree_selection(run, None);
     if run.sidebar_open {
         let mut tree = tree_for_workspace(run);
         tree.open(&crate::filetree::RealFs);
@@ -27835,9 +27849,14 @@ fn refresh_tree(run: &mut WindowRun) {
     let total = tree.row_count();
     let max_scroll = total.saturating_sub(capacity);
     run.tree_scroll = run.tree_scroll.min(max_scroll);
-    run.tree_selected = run
-        .tree_selected
-        .map(|row| row.min(total.saturating_sub(1)));
+    // **F2-1**：选中项的身份是**路径**；行号只是本帧的坐标。刷新之后按路径重新落一次
+    // （外部新建/删除会让行号整体位移）。
+    //
+    // `tree` 是不可变借用，这里先用它的 `row_count` 算完再交给 `resolve_tree_selection`
+    // —— 后者要 `&mut WindowRun`（它改选中项），所以不能与 `tree` 的借用重叠。
+    let total = tree.row_count();
+    resolve_tree_selection(run, total);
+    let tree = run.tree.as_ref().expect("上面刚判过 tree 存在");
     let selected = run
         .tree_selected
         .and_then(|row| row.checked_sub(run.tree_scroll));
@@ -27899,12 +27918,6 @@ fn refresh_tree_roots(hwnd: HWND, run: &mut WindowRun, roots: Option<&[usize]>) 
     if !run.sidebar_open {
         return;
     }
-    let selected_path = run.tree_selected.and_then(|row| {
-        run.tree
-            .as_ref()
-            .and_then(|tree| tree.row(row))
-            .map(|row| row.path)
-    });
     let Some(tree) = run.tree.as_mut() else {
         return;
     };
@@ -27921,14 +27934,9 @@ fn refresh_tree_roots(hwnd: HWND, run: &mut WindowRun, roots: Option<&[usize]>) 
         }
         None => tree.reload(&crate::filetree::RealFs),
     }
-    if let Some(row) = run.tree_selected {
-        let restored = selected_path.as_ref().and_then(|path| {
-            tree.rows(usize::MAX)
-                .iter()
-                .position(|candidate| candidate.path == *path)
-        });
-        run.tree_selected = Some(restored.unwrap_or(row.min(tree.row_count().saturating_sub(1))));
-    }
+    // **F2-1**：选中项由 `refresh_tree` 里的 `resolve_tree_selection` 按**路径**
+    // 重新落位 —— 这里不再重复做一次「存档再找回」（那段代码曾经是唯一的兜底，
+    // 现在它归 `resolve_tree_selection` 一处所有）。
     refresh_tree(run);
     if let Some(path) = missing_root {
         // 根的删除 / 改名 / 不可读：行内已经有「（不可读）」，状态栏再给一次
@@ -27963,7 +27971,7 @@ fn tree_click_with(hwnd: HWND, run: &mut WindowRun, row: usize, pure: bool) {
         return;
     }
     set_navigation_focus(run, NavigationFocus::Tree);
-    run.tree_selected = Some(row);
+    set_tree_selection(run, Some(row));
     // 用**同一个** `Tree::rows` 的结果去取那一行 —— 与绘制用的是同一份数据，
     // 于是「点到的行」与「看到的行」不可能差一行。
     let Some(tree) = run.tree.as_ref() else {
@@ -28038,6 +28046,47 @@ fn tree_click_with(hwnd: HWND, run: &mut WindowRun, row: usize, pure: bool) {
 /// 2. **只展开祖先链**（`Tree::reveal`，每层至多一次 `read_dir`，深度有界）；
 /// 3. **失败说话**：文件不在工作区 / 某一层没有它（典型原因：被 `.gitignore` 排除）
 ///    都在状态栏写清楚，而不是静默不动。
+/// **F2-1**：把树的选中设到第 `row` 行，并同时记下它的**路径**（唯一身份）。
+///
+/// 所有改选中项的地方都必须走这里（`tree_click` / 键盘移动 / 定位 / 收起全部）——
+/// 直接写 `run.tree_selected` 会让路径与行号分叉，而下一次刷新就会按旧路径把选中
+/// 拽回原处（用户看到「点了没反应」）。
+fn set_tree_selection(run: &mut WindowRun, row: Option<usize>) {
+    run.tree_selected = row;
+    run.tree_selected_path = row
+        .and_then(|r| run.tree.as_ref().and_then(|tree| tree.row(r)))
+        .map(|row| row.path);
+}
+
+/// **F2-1**：按**路径**把选中项重新落到这一帧的行号上。
+///
+/// | 情形 | 结果 |
+/// |---|---|
+/// | 路径还在（行号可能变了） | `tree_selected` 更新到新行号 —— 「选中跟着项走」 |
+/// | 路径没了（被删 / 父目录折叠 / 被 `.gitignore` 排除） | 行号夹到有效范围，身份改指向那一行（不留悬空路径） |
+/// | 本来就没选中 | 什么都不做（不替用户选一个） |
+///
+/// `total` 由调用方给（它刚算过 `row_count`，不必再来一遍）。
+fn resolve_tree_selection(run: &mut WindowRun, total: usize) {
+    if run.tree_selected_path.is_none() {
+        return;
+    }
+    if total == 0 {
+        set_tree_selection(run, None);
+        return;
+    }
+    let resolved = run
+        .tree_selected_path
+        .as_deref()
+        .and_then(|path| run.tree.as_ref()?.row_index_of(path));
+    match resolved {
+        Some(row) => run.tree_selected = Some(row),
+        None => {
+            let row = run.tree_selected.unwrap_or(0).min(total - 1);
+            set_tree_selection(run, Some(row));
+        }
+    }
+}
 fn tree_reveal_active(hwnd: HWND, run: &mut WindowRun) {
     let Some(path) = run.documents.active().map(|doc| doc.path().to_path_buf()) else {
         set_save_status(Some("没有可定位的文件（无标题文档）".into()));
@@ -28114,7 +28163,7 @@ fn tree_select_row(hwnd: HWND, run: &mut WindowRun, next: usize) {
         return;
     }
     let next = next.min(total - 1);
-    run.tree_selected = Some(next);
+    set_tree_selection(run, Some(next));
     let capacity = tree_capacity(run);
     if next < run.tree_scroll {
         run.tree_scroll = next;
@@ -28251,7 +28300,7 @@ fn tree_collapse_all(hwnd: HWND, run: &mut WindowRun) {
     }
     tree.close();
     run.tree_scroll = 0;
-    run.tree_selected = Some(0);
+    set_tree_selection(run, Some(0));
     refresh_tree(run);
     with_cell(|c| {
         if let Some(s) = c.state.as_mut() {
@@ -31229,6 +31278,7 @@ mod tests {
             tree: None,
         tree_watch: Vec::new(),
             tree_selected: None,
+        tree_selected_path: None,
             navigation_focus: NavigationFocus::Document,
             tree_scroll: 0,
             sidebar_open: false,
@@ -32343,6 +32393,56 @@ mod tests {
             )),
             "松手必须把宽度写回设置文件，实际：{written:?}"
         );
+        drop(gate);
+    }
+
+    /// **F2-1**：外部删掉一个排在前面的文件之后，选中项仍然指向**同一个文件**
+    /// （行号从 2 变成 1），而不是「原行号那一项」。
+    ///
+    /// 旧代码上红：那时只有行号，`refresh_tree` 只会把它 `min(row_count-1)` 夹一下，
+    /// 于是外部删一个文件就会让选中项悄悄换成隔壁那一个。
+    #[test]
+    fn selection_follows_the_path_when_an_external_delete_shifts_rows() {
+        let gate = with_cell_test();
+        let _fs = crate::filetree::real_fs_lock();
+        let root = projectdocs_testutil::TempDir::new("shell/app", "tree-selection-path");
+        root.write("a.txt", b"a\n");
+        let middle = root.write("m.txt", b"m\n");
+        root.write("z.txt", b"z\n");
+        let mut run = run_with_one_document(&projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "tree-selection-path-source",
+            ".txt",
+            b"s\n",
+        ));
+        run.workspace = crate::workspace::Workspace::new(root.path());
+        let mut tree = crate::filetree::Tree::new(root.path().to_path_buf());
+        tree.open(&crate::filetree::RealFs);
+        run.tree = Some(tree);
+        run.sidebar_open = true;
+
+        let middle_row = run
+            .tree
+            .as_ref()
+            .unwrap()
+            .row_index_of(&middle)
+            .expect("m.txt 必须在树里");
+        assert_eq!(middle_row, 2, "根 + a.txt + m.txt");
+        set_tree_selection(&mut run, Some(middle_row));
+        assert_eq!(run.tree_selected_path.as_deref(), Some(middle.as_path()));
+
+        // 外部删掉排在前面的那个文件，然后走真实的刷新路径。
+        std::fs::remove_file(root.path().join("a.txt")).expect("删得掉");
+        refresh_tree_roots(hwnd_null(), &mut run, None);
+
+        assert_eq!(
+            run.tree_selected_path.as_deref(),
+            Some(middle.as_path()),
+            "选中的身份必须还是 m.txt"
+        );
+        assert_eq!(run.tree_selected, Some(1), "行号跟着行序一起前移");
+        let row = run.tree.as_ref().unwrap().row(1).expect("第 1 行");
+        assert_eq!(row.name, "m.txt");
         drop(gate);
     }
 

@@ -1030,6 +1030,47 @@ impl Tree {
         self.rows(count).get(row).cloned()
     }
 
+    /// **F2-1**：`path` 是第几行（屏幕行序；找不到 = `None`）。
+    ///
+    /// # 为什么它比「`rows(MAX)` 再 `position`」好
+    ///
+    /// 后者给每一行 clone 一个 `String`（2 万个文件的目录 = 2 万次分配），而且
+    /// 每次刷新都要重来一遍。这里只做**路径比较**并**找到就停**，不给任何一行
+    /// 造 `TreeRow` —— 选中项的「身份」是路径，行号只是这一帧的坐标。
+    ///
+    /// 行序与 [`Tree::rows`] 同一条 DFS 前序（根之间按 `roots` 的顺序，孩子按
+    /// `children` 的顺序），所以两者给出的下标一致。
+    pub fn row_index_of(&self, path: &Path) -> Option<usize> {
+        let mut row = 0usize;
+        for root in &self.roots {
+            if root.path == path {
+                return Some(row);
+            }
+            row += 1;
+            if !root.expanded {
+                continue;
+            }
+            let mut stack: Vec<(&[Entry], usize)> = vec![(root.children.as_slice(), 0)];
+            while let Some((slice, next)) = stack.pop() {
+                let Some(entry) = slice.get(next) else {
+                    continue;
+                };
+                // 先把自己（下一个兄弟）放回去，再压孩子 —— 顺序仍是前序。
+                stack.push((slice, next + 1));
+                if entry.path == path {
+                    return Some(row);
+                }
+                row += 1;
+                if let Some(child) = entry.node.and_then(|node| self.node_at(node)) {
+                    if child.expanded {
+                        stack.push((child.children.as_slice(), 0));
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// 某条路径的节点号（根 = `0..roots.len()`；子目录 = `roots.len()` + `nodes` 下标）。
     fn node_of(&self, path: &Path) -> Option<usize> {
         if let Some(index) = self.roots.iter().position(|n| n.path == path) {
