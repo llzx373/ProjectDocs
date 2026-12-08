@@ -2471,7 +2471,12 @@ pub struct WindowRun {
     /// **F4-2**：正在重命名的源路径（打开输入条时定下来；提交时用它算目标）。
     tree_rename_from: Option<std::path::PathBuf>,
     /// **F5-2**：等待确认的删除（路径 + 是否永久）。
-    tree_delete_pending: Option<(std::path::PathBuf, bool)>,
+    /// **F6-2**：待确认的删除（一组路径 + 是否永久）。单个目标就是长度 1 的这组。
+    tree_delete_pending: Option<(Vec<std::path::PathBuf>, bool)>,
+    /// **F6-1**：多选集合（额外的选中项；游标那一项住在 `tree_selected_path`）。
+    ///
+    /// 存**路径**而不是行号：行序会因为外部事件变，而"我选了哪几项"不该变。
+    tree_multi: std::collections::BTreeSet<std::path::PathBuf>,
     /// **F3-1**：树里右键点中的那一项（菜单动作的作用对象）。
     ///
     /// # 为什么不直接用 `tree_selected`
@@ -12722,6 +12727,7 @@ pub fn run_window(
         tree_new_parent: None,
         tree_rename_from: None,
         tree_delete_pending: None,
+        tree_multi: std::collections::BTreeSet::new(),
         tree_target: None,
         sidebar_open: false,
         // **批次 2.4**：启动时**没有**最近文件（连 `recent::load` 都没调）——
@@ -23137,7 +23143,7 @@ fn apply_click_button(
                 // 两次都 toggle 会让目录「展开又立刻收起」，净效果等于没反应。
                 if !drag && tree_click_should_toggle(clicks) {
                     // **切片 G3**：`Shift+单击` = 打开并进入纯预览页。
-                    tree_click_with(hwnd, run, i, shift);
+                    tree_click_with(hwnd, run, i, shift, ctrl);
                 }
                 return;
             }
@@ -28250,6 +28256,17 @@ fn refresh_tree(run: &mut WindowRun) {
         .zip(layout.rows.iter())
         .map(|(row, rect)| (*rect, tree_tip_text(row)))
         .collect();
+    // **F6-1**：多选的那些行（不含游标那一行 —— 它由 `selected` 画）。
+    //
+    // 按**路径**查行号：多选集合里存的是路径（F2-1 同一条理由），而这一帧的行序
+    // 可能因为外部事件变过。
+    let multi_extra: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| run.tree_multi.contains(&row.path))
+        .map(|(index, _)| index)
+        .filter(|index| Some(*index) != selected)
+        .collect();
     with_cell(|c| {
         if let Some(s) = c.state.as_mut() {
             s.tree = Some(view::TreePanel {
@@ -28260,6 +28277,7 @@ fn refresh_tree(run: &mut WindowRun) {
                 is_dir,
                 expanded,
                 selected,
+                selected_extra: multi_extra,
                 current,
                 focused: s.navigation_focus == NavigationFocus::Tree,
                 errors,
@@ -28438,7 +28456,7 @@ fn refresh_tree_from_disk(hwnd: HWND, run: &mut WindowRun) {
 }
 
 fn tree_click(hwnd: HWND, run: &mut WindowRun, row: usize) {
-    tree_click_with(hwnd, run, row, false);
+    tree_click_with(hwnd, run, row, false, false);
 }
 
 /// **切片 G3**：文件树的点击（`pure == true` 时打开文件后直接进纯预览页）。
@@ -28446,7 +28464,7 @@ fn tree_click(hwnd: HWND, run: &mut WindowRun, row: usize) {
 /// 入口是 **`Shift+单击`**：它与普通单击共用同一条打开路径（`open_into_window`），
 /// 只是打开之后多一步「进纯预览页」。这样「从文件树进入」不需要第二套文件解析 /
 /// 只读判据。目录上的 `Shift+单击` 仍按普通单击处理（展开 / 折叠）。
-fn tree_click_with(hwnd: HWND, run: &mut WindowRun, row: usize, pure: bool) {
+fn tree_click_with(hwnd: HWND, run: &mut WindowRun, row: usize, pure: bool, ctrl: bool) {
     if !run.sidebar_open {
         return;
     }
@@ -28458,6 +28476,23 @@ fn tree_click_with(hwnd: HWND, run: &mut WindowRun, row: usize, pure: bool) {
         return;
     };
     let path = hit.path.clone();
+    // **F6-1**：`Ctrl+单击` = **只改多选集合**，不打开文件、不展开目录。
+    //
+    // 理由：多选是在"挑一批东西"，而打开/展开是"看这个 / 进这一层"。同一个手势
+    // 同时干两件事会让"我选了 5 个"变成"我开了 5 个标签"。焦点仍然落到这一行
+    // （竖条跟着走），于是"游标 + 多选"两种状态可以同时被看见。
+    if ctrl {
+        if !run.tree_multi.remove(&path) {
+            run.tree_multi.insert(path);
+        }
+        refresh_tree(run);
+        invalidate(hwnd, DirtyRegion::body_only());
+        return;
+    }
+    // 普通单击清掉多选（与资源管理器一致：没有修饰键的点击 = 重新开始选）。
+    if !run.tree_multi.is_empty() {
+        run.tree_multi.clear();
+    }
     let is_dir = hit.is_dir;
     let node = hit.node;
     let depth = hit.depth;
@@ -28938,24 +28973,49 @@ fn tree_delete_entry(hwnd: HWND, run: &mut WindowRun, permanent: bool) {
         .map(|meta| meta.permissions().readonly())
         .unwrap_or(false);
     let what = if target.is_dir { "目录" } else { "文件" };
-    let mut question = if permanent {
-        format!("永久删除「{}」？（{what}", display_name(&target.path))
+    // **F6-2**：多选非空时删**一组** —— 集合里的每一项 + 游标那一项。
+    let mut targets: Vec<std::path::PathBuf> = Vec::new();
+    if !run.tree_multi.is_empty() {
+        targets.extend(run.tree_multi.iter().cloned());
+        if !targets.contains(&target.path) {
+            targets.push(target.path.clone());
+        }
     } else {
-        format!("删除「{}」？（{what}", display_name(&target.path))
+        targets.push(target.path.clone());
+    }
+    let question = if targets.len() == 1 {
+        let mut question = if permanent {
+            format!("永久删除「{}」？（{what}", display_name(&target.path))
+        } else {
+            format!("删除「{}」？（{what}", display_name(&target.path))
+        };
+        if read_only {
+            question.push_str("，只读");
+        }
+        question.push('）');
+        if target.is_dir {
+            question.push_str("，其中的内容也会一起删除");
+        }
+        question.push_str(if permanent {
+            "；不可从回收站还原 · Enter 确认 · Esc 取消"
+        } else {
+            "；可从回收站还原 · Enter 确认 · Esc 取消"
+        });
+        question
+    } else {
+        // 多选：只给数量（一行列不下 N 个名字，而且这 N 个正是用户刚选的）。
+        format!(
+            "{}删除 {} 项？{} · Enter 确认 · Esc 取消",
+            if permanent { "永久" } else { "" },
+            targets.len(),
+            if permanent {
+                "不可从回收站还原"
+            } else {
+                "可从回收站还原"
+            }
+        )
     };
-    if read_only {
-        question.push_str("，只读");
-    }
-    question.push('）');
-    if target.is_dir {
-        question.push_str("，其中的内容也会一起删除");
-    }
-    question.push_str(if permanent {
-        "；不可从回收站还原 · Enter 确认 · Esc 取消"
-    } else {
-        "；可从回收站还原 · Enter 确认 · Esc 取消"
-    });
-    run.tree_delete_pending = Some((target.path.clone(), permanent));
+    run.tree_delete_pending = Some((targets, permanent));
     with_cell(|c| {
         if let Some(s) = c.state.as_mut() {
             s.prompt = Some(PromptState::with_kind(
@@ -28975,27 +29035,27 @@ fn display_name(path: &std::path::Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
-/// **F5-2**：确认删除 —— 真的调 `tree_ops::delete_path`。
+/// **F5-2 / F6-2**：确认删除 —— 真的调 `tree_ops::delete_many`（一组或一个）。
 fn confirm_tree_delete(hwnd: HWND, run: &mut WindowRun) {
-    let Some((path, permanent)) = run.tree_delete_pending.clone() else {
+    let Some((targets, permanent)) = run.tree_delete_pending.clone() else {
         close_prompt(hwnd);
         return;
     };
-    let _ = perform_tree_delete(hwnd, run, &path, permanent, &crate::tree_ops::RealDelete);
+    let _ = perform_tree_delete(hwnd, run, &targets, permanent, &crate::tree_ops::RealDelete);
 }
 
 /// **F5-2**：删除的执行体（`DeleteOps` 当参数传 —— 测试用它换掉真实回收站调用）。
 ///
-/// **F5-4**：结果走 [`crate::tree_ops::DeleteReport`]，状态栏一句话写清
+/// **F5-4 / F6-2**：结果走 [`crate::tree_ops::DeleteReport`]，状态栏一句话写清
 /// 「成功 N / 失败 M + 每条原因」；进回收站的那条再补「可从回收站还原」。
 fn perform_tree_delete(
     hwnd: HWND,
     run: &mut WindowRun,
-    path: &std::path::Path,
+    targets: &[std::path::PathBuf],
     permanent: bool,
     ops: &impl crate::tree_ops::DeleteOps,
 ) -> Result<(), crate::tree_ops::OpError> {
-    let report = crate::tree_ops::delete_many(&[path.to_path_buf()], permanent, ops);
+    let report = crate::tree_ops::delete_many(targets, permanent, ops);
     let result = if report.all_ok() {
         Ok(())
     } else {
@@ -29006,10 +29066,15 @@ fn perform_tree_delete(
             close_prompt(hwnd);
             run.tree_delete_pending = None;
             run.tree_target = None;
-            // **F5-3**：指向它的缓冲（以及目录里的）标「已删除」—— 缓冲**保留**，
+            run.tree_multi.clear();
+            // **F5-3**：指向它们的缓冲（以及目录里的）标「已删除」—— 缓冲**保留**，
             // 下一次保存走另存为（`needs_target_before_save`）。静默丢掉没保存的
             // 改动是数据丢失，不是删除。
-            if run.documents.mark_deleted(path) > 0 {
+            let mut marked = 0;
+            for path in targets {
+                marked += run.documents.mark_deleted(path);
+            }
+            if marked > 0 {
                 refresh_tabs(run);
             }
             refresh_tree_roots(hwnd, run, None);
@@ -32431,6 +32496,7 @@ mod tests {
         tree_new_parent: None,
         tree_rename_from: None,
         tree_delete_pending: None,
+        tree_multi: std::collections::BTreeSet::new(),
         tree_target: None,
             sidebar_open: false,
             // **批次 2.4**：测试里也不读最近文件 —— 与启动路径同一个初值。
@@ -34373,7 +34439,7 @@ mod tests {
         assert!(file.exists(), "只有确认之后才真的删");
         assert_eq!(
             run.tree_delete_pending.as_ref().map(|(p, perm)| (p.clone(), *perm)),
-            Some((file.clone(), false))
+            Some((vec![file.clone()], false))
         );
 
         // 永久删除的问句说法不同（不可还原），Shift+Delete 走这条。
@@ -34434,7 +34500,7 @@ mod tests {
         tree_delete_entry(hwnd_null(), &mut run, false);
 
         let ops = Recording::default();
-        let result = perform_tree_delete(hwnd_null(), &mut run, &file, false, &ops);
+        let result = perform_tree_delete(hwnd_null(), &mut run, &[file.clone()], false, &ops);
         assert_eq!(result, Ok(()));
         assert_eq!(
             *ops.calls.borrow(),
@@ -34501,7 +34567,7 @@ mod tests {
         assert!(!run.documents.active().unwrap().needs_target_before_save());
 
         let ops = Recording::default();
-        let _ = perform_tree_delete(hwnd_null(), &mut run, &file, false, &ops);
+        let _ = perform_tree_delete(hwnd_null(), &mut run, &[file.clone()], false, &ops);
         assert_eq!(ops.calls.borrow().len(), 1);
 
         assert_eq!(
@@ -34529,6 +34595,115 @@ mod tests {
             title.contains("已删除"),
             "标签标题要标出来（实际：{title:?}）"
         );
+        drop(gate);
+    }
+
+    /// **F6-1**：`Ctrl+单击` 只改多选集合 —— **不打开文件、不展开目录**。
+    #[test]
+    fn ctrl_click_toggles_the_multi_selection_without_opening_anything() {
+        let gate = with_cell_test();
+        let _fs = crate::filetree::real_fs_lock();
+        let root = projectdocs_testutil::TempDir::new("shell/app", "tree-multi");
+        root.write("a.txt", b"a\n");
+        root.write("b.txt", b"b\n");
+        let mut run = run_with_one_document(&projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "tree-multi-source",
+            ".txt",
+            b"s\n",
+        ));
+        run.workspace = crate::workspace::Workspace::new(root.path());
+        run.sidebar_open = true;
+        let mut tree = crate::filetree::Tree::new(root.path().to_path_buf());
+        tree.open(&crate::filetree::RealFs);
+        run.tree = Some(tree);
+        let tabs_before = run.documents.len();
+
+        // 第 1、2 行是两个文件（第 0 行是根）。
+        tree_click_with(hwnd_null(), &mut run, 1, false, true);
+        assert_eq!(run.tree_multi.len(), 1, "Ctrl+单击选中一项");
+        assert_eq!(run.documents.len(), tabs_before, "多选不打开文件");
+        assert_eq!(run.tree_selected, Some(1), "焦点仍然落到这一行（竖条跟着走）");
+
+        tree_click_with(hwnd_null(), &mut run, 2, false, true);
+        assert_eq!(run.tree_multi.len(), 2, "第二项加入集合");
+
+        // 再点一次 = 取消这一项。
+        tree_click_with(hwnd_null(), &mut run, 2, false, true);
+        assert_eq!(run.tree_multi.len(), 1, "再 Ctrl+单击同一条 = 取消");
+
+        // 普通单击清空多选。
+        tree_click_with(hwnd_null(), &mut run, 1, false, false);
+        assert!(run.tree_multi.is_empty(), "普通单击重新开始选");
+        assert!(
+            run.documents.len() > tabs_before,
+            "普通单击文件**会**打开它（两条路必须分清）"
+        );
+        drop(gate);
+    }
+
+    /// **F6-1 / F6-2**：多选 + 批量删除 —— 确认框写数量，替身被调 N 次。
+    #[test]
+    fn batch_delete_asks_once_for_the_whole_selection() {
+        let gate = with_cell_test();
+        let _fs = crate::filetree::real_fs_lock();
+        use std::cell::RefCell;
+        #[derive(Default)]
+        struct Recording {
+            calls: RefCell<Vec<std::path::PathBuf>>,
+        }
+        impl crate::tree_ops::DeleteOps for Recording {
+            fn delete(
+                &self,
+                path: &std::path::Path,
+                _permanent: bool,
+            ) -> Result<(), crate::tree_ops::OpError> {
+                self.calls.borrow_mut().push(path.to_path_buf());
+                Ok(())
+            }
+        }
+
+        let root = projectdocs_testutil::TempDir::new("shell/app", "tree-batch-delete");
+        let first = root.write("a.txt", b"a\n");
+        let second = root.write("b.txt", b"b\n");
+        let third = root.write("c.txt", b"c\n");
+        let mut run = run_with_one_document(&projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "tree-batch-delete-source",
+            ".txt",
+            b"s\n",
+        ));
+        run.workspace = crate::workspace::Workspace::new(root.path());
+        run.sidebar_open = true;
+        let mut tree = crate::filetree::Tree::new(root.path().to_path_buf());
+        tree.open(&crate::filetree::RealFs);
+        run.tree = Some(tree);
+        run.tree_multi.insert(first.clone());
+        run.tree_multi.insert(second.clone());
+        run.tree_target = Some(TreeTarget {
+            path: third.clone(),
+            is_dir: false,
+            is_root: false,
+            root: root.path().to_path_buf(),
+            expanded: false,
+        });
+
+        tree_delete_entry(hwnd_null(), &mut run, false);
+        let text = with_cell(|c| {
+            c.state
+                .as_ref()
+                .and_then(|s| s.prompt.as_ref())
+                .map(|p| p.text.clone())
+                .unwrap_or_default()
+        });
+        assert!(text.contains("3 项"), "多选的问句写数量：{text}");
+        let pending = run.tree_delete_pending.clone().expect("待确认");
+        assert_eq!(pending.0.len(), 3, "集合两项 + 游标那一项");
+
+        let ops = Recording::default();
+        let _ = perform_tree_delete(hwnd_null(), &mut run, &pending.0, false, &ops);
+        assert_eq!(ops.calls.borrow().len(), 3, "三项各删一次");
+        assert!(run.tree_multi.is_empty(), "删完清空多选");
         drop(gate);
     }
 

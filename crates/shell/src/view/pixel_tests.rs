@@ -593,6 +593,7 @@ fn tree_panel_pixels_show_background_edge_and_row_ink() {
     let tree_layout = crate::filetree::layout(&tree_rows, 300, 34, 24, 220, 0, 20);
     let panel = TreePanel {
         selected: Some(0),
+        selected_extra: Vec::new(),
         // **F1-4**：第 1 行（`main.rs`）是活动标签那份文件 —— 与选中行（第 0 行）
         // 用两种底色，下面逐像素断言。
         current: Some(1),
@@ -674,6 +675,7 @@ fn tree_scrolled_selection_pixels_and_hit_test_agree_at_200_percent() {
     let layout = crate::filetree::layout(&visible, 1200, 68, 48, 480, first, 40);
     let panel = TreePanel {
         title: to_wide("F:\\proj"),
+        selected_extra: Vec::new(),
         layout: layout.clone(),
         names: visible.iter().map(|row| to_wide(&row.name)).collect(),
         depths: visible.iter().map(|row| row.depth).collect(),

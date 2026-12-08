@@ -1781,6 +1781,9 @@ pub struct TreePanel {
     pub expanded: Vec<bool>,
     /// **E18**：当前选中的树行（`None` = 没选中）。
     pub selected: Option<usize>,
+    /// **F6-1**：多选时额外选中的行（**不含** `selected` 那一行）—— 与它一起画成
+    /// 「已选中」底色。空 = 单选（行为与 F6 之前逐字节相同）。
+    pub selected_extra: Vec<usize>,
     /// **F1-4**：活动标签那份文件在树里的行（`None` = 不在树里 / 祖先没展开 / 无标题文档）。
     ///
     /// 与 `selected` 是**两件事**：`selected` 是「用户用键盘/鼠标在树里指着的那一行」，
@@ -5554,7 +5557,11 @@ fn draw_tree_panel(
                 );
             }
             // **E18**：选中行底色（与标签 hover 同一档）。
-            if panel.selected == Some(i) {
+            //
+            // **F6-1**：多选时**额外**选中的那些行也铺这一档，但**不画聚焦竖条**
+            // （竖条只有一行 —— 它是"键盘游标在这儿"，多选里那一条仍然唯一）。
+            let multi = panel.selected_extra.contains(&i);
+            if panel.selected == Some(i) || multi {
                 let _ = fill(
                     hdc,
                     &res.current_bg,
@@ -5565,7 +5572,7 @@ fn draw_tree_panel(
                         bottom: rect.bottom,
                     },
                 );
-                if panel.focused {
+                if panel.focused && panel.selected == Some(i) {
                     let _ = fill(
                         hdc,
                         &res.prompt_edge,
