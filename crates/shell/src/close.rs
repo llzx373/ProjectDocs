@@ -233,7 +233,7 @@ impl Layout {
     }
 
     /// 某个答案的按钮矩形（测试与像素断言用）。
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)] // 目前没有调用者：留着当诊断 / 测试的入口（见上面的说明）
     pub fn button(&self, choice: CloseChoice) -> Option<crate::chrome::Rect> {
         self.buttons
             .iter()

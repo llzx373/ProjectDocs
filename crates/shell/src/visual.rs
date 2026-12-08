@@ -79,7 +79,7 @@ pub struct Map<'a> {
 // 有些方法只在测试里用（双向映射的细粒度查询）；生产路径只调 `row_of` /
 // `row_at_y` / `line_rows` / `col_in_row` 的一部分。保留它们是为了让映射的
 // 全部方向都有可断言的形式，而不是只留「刚好被生产代码用到」的那几个。
-#[cfg_attr(not(test), allow(dead_code))]
+#[allow(dead_code)] // 目前没有调用者：留着当诊断 / 测试的入口（见下面的说明）
 impl<'a> Map<'a> {
     /// 包一张已排版的行表。
     pub fn new(rows: &'a [RenderedRow]) -> Self {

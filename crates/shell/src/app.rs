@@ -1011,15 +1011,6 @@ pub(crate) fn preview_reads_for_test() -> u64 {
     crate::preview::reads()
 }
 
-/// **批次 4.3**：真粗体字体降级了几次（`preview::BOLD_FALLBACKS`）。
-///
-/// 它是「这台机器上看不到真粗体」的**可读的数** —— 见 `view::PreviewFonts` 的三档
-/// 降级表。诊断走 `PDC_DEBUG_PREVIEW=1`。
-#[cfg(test)]
-pub(crate) fn bold_fallbacks_for_test() -> u64 {
-    crate::preview::bold_fallbacks()
-}
-
 /// **批次 2.1**：`--tree-probe` 用的「读一次目录并计时」。
 ///
 /// 它就是 [`crate::filetree::time_expand`] —— 那个函数调的是 `Tree::toggle`
@@ -2895,13 +2886,13 @@ impl OutlineState {
     }
 
     /// 折叠位图的只读视图（`sync_folds` / 绘制 / 测试）。
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)] // 目前没有调用者：留着当诊断 / 测试的入口（见上面的说明）
     fn folded(&self) -> &crate::fold::FoldSet {
         &self.set
     }
 
     /// 映射表的只读视图。
-    #[cfg_attr(not(test), allow(dead_code))]
+#[allow(dead_code)] // 目前没有调用者：留着当诊断 / 测试的入口（见上面的说明）
     fn folds(&self) -> &crate::fold::Folds {
         &self.folds
     }
@@ -15717,14 +15708,6 @@ fn repaint_status_bar(hwnd: HWND) {
     }
 }
 
-/// 窗口过程。
-///
-/// **不做任何阻塞操作**：没有 IO、没有格式化、没有跨线程等待。`WM_PAINT` 里的
-/// `draw_frame` 只做 GDI 调用；R5 的滚动/跳转请求**只进邮箱**，真正的读取与重排
-/// 由主线程在消息间隙执行（见 [`apply_scroll`]）。
-///
-/// 其余消息一律交回 `DefWindowProcW` —— 包括 `WM_NCHITTEST` 这类「不处理就没法拖窗口」
-/// 的系统消息，自己接管只会引入偏差。
 /// **E09**：`(x, y)` 是否落在**可编辑正文**里（I-beam 的判据）。
 ///
 /// # 为什么必须带 `x`（一条真 bug）
@@ -15744,6 +15727,7 @@ fn repaint_status_bar(hwnd: HWND) {
 /// | 预览面板（自绘或 WebView） | 箭头 |
 /// | minimap / 垂直条 / 水平条 / 状态栏 / chrome 三行 | 箭头 |
 /// | 设置页 / 关窗对话框 | 箭头（模态页面里没有可拖选的文本） |
+/// | 菜单层（菜单栏下拉 / 标签右键 / 正文右键 / 溢出列表） | 箭头（**整个客户区**，见 [`menu_layer_open`]） |
 ///
 /// 几何全部取 `AppState` 里**上一帧真的画出去**的那些镜像 —— 与命中测试同源
 /// （「画在哪 = 点在哪 = 光标长什么样」）。这条只在 `WM_SETCURSOR` 上跑（鼠标
@@ -15766,64 +15750,141 @@ fn cursor_is_ibeam(hwnd: HWND, x: i32, y: i32) -> bool {
     if !ibeam_in_geometry(&g, x, y) {
         return false;
     }
-    with_cell(|c| {
-        let Some(s) = c.state.as_ref() else {
-            // 状态还没建（首帧之前）：按旧口径（整条带）回答，光标不闪。
-            return true;
-        };
-        // ② 模态页面：整块客户区都不是文本。
-        if s.settings.is_some() || s.close_dialog.is_some() {
-            return false;
-        }
-        // ③ 盖在正文之上的面板（左栏三选一 + 右栏预览）。四个 `Layout` 各有
-        // 自己的 `Rect` 类型（`filetree::Rect` / `results::Rect` /
-        // `outline::Rect` / `preview::Rect`），所以逐个问「里面有没有这个点」。
-        if s.tree_last_layout
-            .panel
-            .is_some_and(|p| x >= p.left && x < p.right && y >= p.top && y < p.bottom)
-        {
-            return false;
-        }
-        if s.results_last_layout
-            .panel
-            .is_some_and(|p| p.contains(x, y))
-        {
-            return false;
-        }
-        if s.findall_last_layout
-            .panel
-            .is_some_and(|p| p.contains(x, y))
-        {
-            return false;
-        }
-        if s.outline_last_layout
-            .panel
-            .is_some_and(|p| p.contains(x, y))
-        {
-            return false;
-        }
-        if s.preview_last_layout
-            .panel
-            .is_some_and(|p| p.contains(x, y))
-        {
-            return false;
-        }
-        // ④ 右栏：minimap 与两条滚动条。
-        if s.minimap_rect.is_some_and(|r| r.contains(x, y)) {
-            return false;
-        }
-        if s.scrollbar_last.as_ref().is_some_and(|l| l.track.contains(x, y)) {
-            return false;
-        }
-        if s
-            .hscrollbar_last
-            .as_ref()
-            .is_some_and(|l| l.track.contains(x, y))
-        {
-            return false;
-        }
-        true
+    // ② 再问「盖在正文上的是不是别的东西」那半张白名单（见 [`overlay_hides_text`]）。
+    with_cell(|c| match c.state.as_ref() {
+        // 状态还没建（首帧之前）：按旧口径（整条带）回答，光标不闪。
+        None => true,
+        Some(s) => !overlay_hides_text(s, x, y),
     })
+}
+
+/// **白名单的状态那一半**：`(x, y)` 上盖着的东西是不是「不是可拖选文字」。
+///
+/// # 为什么从 [`cursor_is_ibeam`] 里拆出来
+///
+/// 它一个 `HWND` 都不需要（几何已经由 [`CursorGeometry`] 那一半回答了），只需要
+/// `AppState` 里**上一帧真的画出去**的那些矩形。拆出来之后这条白名单可以在单测里
+/// 逐块喂（`overlays_hide_the_text_cursor`）—— 之前它只能靠开真窗口人眼看。
+///
+/// # 它排除哪几种
+///
+/// | 覆盖物 | 为什么不是文字 |
+/// |---|---|
+/// | 设置页 / 关窗对话框 | 模态页面，整块客户区都不是文本 |
+/// | 左栏三选一（树 / 结果 / Find All / 大纲） | 列表与树，点击是选中行不是放光标 |
+/// | 预览面板（自绘或 WebView） | 渲染结果 |
+/// | minimap / 垂直条 / 水平条 | 拖它们，不选字 |
+/// | 快速打开 / 命令面板的**候选列表** | 候选行是可点的条目 |
+///
+/// # 为什么输入条**不**排除
+///
+/// 快速打开 / 命令面板 / 转到行 / 搜索条的**输入那一行**真的能选字改查询词，
+/// 所以那里保留 I-beam —— 只排候选列表的外框（`QuickLayout::popup`）。
+///
+/// # 菜单层不在这里
+///
+/// 菜单层开着时连**分隔条**都不能拖，所以它必须排在 `WM_SETCURSOR` 里更靠前的
+/// 位置（见 [`menu_layer_open`]），不能混进这张「盖在正文上的矩形」表。
+fn overlay_hides_text(s: &AppState, x: i32, y: i32) -> bool {
+    // ① 模态页面：整块客户区都不是文本。
+    if s.settings.is_some() || s.close_dialog.is_some() {
+        return true;
+    }
+    // ② 盖在正文之上的面板（左栏三选一 + 右栏预览）。四个 `Layout` 各有
+    // 自己的 `Rect` 类型（`filetree::Rect` / `results::Rect` /
+    // `outline::Rect` / `preview::Rect`），所以逐个问「里面有没有这个点」。
+    if s.tree_last_layout
+        .panel
+        .is_some_and(|p| x >= p.left && x < p.right && y >= p.top && y < p.bottom)
+    {
+        return true;
+    }
+    if s.results_last_layout
+        .panel
+        .is_some_and(|p| p.contains(x, y))
+    {
+        return true;
+    }
+    if s.findall_last_layout
+        .panel
+        .is_some_and(|p| p.contains(x, y))
+    {
+        return true;
+    }
+    if s.outline_last_layout
+        .panel
+        .is_some_and(|p| p.contains(x, y))
+    {
+        return true;
+    }
+    if s.preview_last_layout
+        .panel
+        .is_some_and(|p| p.contains(x, y))
+    {
+        return true;
+    }
+    // ③ 右栏：minimap 与两条滚动条。
+    if s.minimap_rect.is_some_and(|r| r.contains(x, y)) {
+        return true;
+    }
+    if s.scrollbar_last.as_ref().is_some_and(|l| l.track.contains(x, y)) {
+        return true;
+    }
+    if s
+        .hscrollbar_last
+        .as_ref()
+        .is_some_and(|l| l.track.contains(x, y))
+    {
+        return true;
+    }
+    // ④ 快速打开 / 命令面板的候选列表（输入条不排除，见上面的注释）。
+    if s.quick_last_layout.popup.contains(x, y) {
+        return true;
+    }
+    false
+}
+
+/// **缺陷修复（菜单上的鼠标还是 I-beam）**：菜单层开着吗。
+///
+/// # 它修的是哪条症状
+///
+/// 弹出层画在**正文之上**（锚点是菜单栏下缘，落在 `chrome.body` 里），而
+/// [`cursor_is_ibeam`] 的白名单里没有它 —— 于是「文件」菜单一展开，指针移到
+/// 菜单项上仍然是文本光标。用户看到的是「我明明指着『保存』，鼠标却像在正文里选字」。
+///
+/// # 为什么判据是「菜单层开着」而不是「点在弹出层矩形里」
+///
+/// 两层理由，第二条是决定性的：
+///
+/// 1. **点击语义**：[`menu_click`] 在菜单层开着时吞掉**所有**点击 —— 点在弹出层外面
+///    只是收起菜单，光标不会落到正文（`PopupHit::Outside` 那条分支）。既然点不动
+///    正文，光标就不该暗示「这里能选字」；分隔条同理（拖不动）。
+/// 2. **刚打开的那一帧**：`popup_last_layout` 是**上一帧**画出去的镜像，菜单刚展开时
+///    它还是空的（`PopupLayout::default()`）。按矩形判会在这一帧答「不是菜单」，而
+///    按焦点判与绘制同源（`focus != Document` ⟺ 这一帧有菜单层），不会晚一帧。
+///
+/// 菜单栏只有焦点、还没展开（`Focus::MenuBar`，`Alt` / `F10` 之后）也算菜单层：
+/// 那时点客户区任何地方同样只是收起菜单。
+fn menu_layer_open() -> bool {
+    with_cell(|c| {
+        c.state
+            .as_ref()
+            .is_some_and(|s| s.menu.focus != crate::menu::Focus::Document)
+    })
+}
+
+/// **诊断（`PDC_DEBUG_CURSOR=1`）**：把一条 `WM_SETCURSOR` 的三个判据打到 stderr。
+///
+/// 三个判据就是 [`WM_SETCURSOR`] 分支里**按顺序**问的那三个：菜单层 →
+/// 分隔条 → I-beam。有了它，「菜单开着时指针下面到底是箭头还是 I-beam」不必靠
+/// 猜光标句柄（同一个系统光标在不同 DPI 上下文下是不同的句柄与位图，实测见过
+/// `0x10003` / `0x10005` / `0x10019` 三种），直接看应用自己的答案。
+///
+/// 与 `PDC_DEBUG_MENU` / `PDC_DEBUG_TREE` 同一条纪律：只在诊断时打开，读到一次
+/// 就缓存进 `OnceLock` —— `WM_SETCURSOR` 每条鼠标移动都会来一次，不重复读环境。
+fn cursor_debug_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("PDC_DEBUG_CURSOR").is_some())
 }
 
 /// I-beam 判据的**纯几何输入**（不碰 `HWND` / `AppState`，因此可以在单测里喂）。
@@ -16028,6 +16089,14 @@ fn dpi_suggested_window_rect(r: RECT) -> (i32, i32, i32, i32) {
     )
 }
 
+/// 窗口过程。
+///
+/// **不做任何阻塞操作**：没有 IO、没有格式化、没有跨线程等待。`WM_PAINT` 里的
+/// `draw_frame` 只做 GDI 调用；R5 的滚动/跳转请求**只进邮箱**，真正的读取与重排
+/// 由主线程在消息间隙执行（见 [`apply_scroll`]）。
+///
+/// 其余消息一律交回 `DefWindowProcW` —— 包括 `WM_NCHITTEST` 这类「不处理就没法拖窗口」
+/// 的系统消息，自己接管只会引入偏差。
 unsafe extern "system" fn wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -16878,6 +16947,31 @@ unsafe extern "system" fn wnd_proc(
             // **P6（重做）**：对话框开着时没有"文本区"这回事 —— 整个客户区都是箭头
             // （三个按钮不是可拖选的文本，I-beam 会让人以为能在对话框里选字）。
             if close_prompt_open() {
+                return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            }
+            if cursor_debug_enabled() {
+                let mut dbg = windows::Win32::Foundation::POINT::default();
+                // SAFETY: 只读当前光标位置与客户区换算，纯诊断。
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut dbg);
+                    let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut dbg);
+                }
+                eprintln!(
+                    "setcursor client=({},{}) menu={} ibeam={} divider={}",
+                    dbg.x,
+                    dbg.y,
+                    menu_layer_open(),
+                    cursor_is_ibeam(hwnd, dbg.x, dbg.y),
+                    divider_cursor_at(hwnd, dbg.x, dbg.y).is_some()
+                );
+            }
+            // **缺陷修复（菜单上的鼠标还是 I-beam）**：菜单层开着时，**整个客户区**
+            // 都是箭头 —— 弹出层画在正文之上（它的行是命令，不是可拖选的文字），
+            // 而弹出层外面那些像素上的点击会被 `menu_click` 吞掉（只收起菜单，
+            // 不落光标），所以把正文画成 I-beam 是错的。判据见 [`menu_layer_open`]。
+            //
+            // 它排在分隔条之前：菜单层开着时那两个缩放光标同样拖不动。
+            if menu_layer_open() {
                 return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
             }
             if (lparam.0 & 0xFFFF) == 1 {
@@ -32694,6 +32788,122 @@ mod tests {
         assert!(!ibeam_in_geometry(&g, 60, 572));
     }
 
+    /// **缺陷修复（菜单上的鼠标还是 I-beam）**：菜单层一开，整个客户区都不该是
+    /// 文本光标。
+    ///
+    /// # 这条测试守的是「菜单层」这个判据本身
+    ///
+    /// `WM_SETCURSOR` 那一段要 `HWND`（`GetCursorPos` / `ScreenToClient`），单测里
+    /// 打不出来；但**「现在是不是菜单层」**只读 `AppState`，而它恰好是那条缺陷的
+    /// 根因（`cursor_is_ibeam` 的白名单里没有弹出层）。四种焦点态都在这里钉住：
+    ///
+    /// - `Document` → 不是菜单层（正文照旧 I-beam）；
+    /// - `MenuBar`（`Alt` / `F10` 之后、还没展开）→ 是（点客户区只会收起菜单）；
+    /// - `Popup`（菜单栏下拉 / 标签右键 / 正文右键 / 溢出列表）→ 是；
+    /// - `close()` 之后回到 `Document`。
+    #[test]
+    fn an_open_menu_layer_answers_the_arrow_cursor_everywhere() {
+        let gate = with_cell_test();
+        assert!(!menu_layer_open(), "文档焦点下不是菜单层");
+        with_cell(|c| {
+            c.state.as_mut().unwrap().menu.focus = crate::menu::Focus::MenuBar;
+        });
+        assert!(menu_layer_open(), "菜单栏有焦点（Alt / F10）就是菜单层");
+        with_cell(|c| {
+            c.state.as_mut().unwrap().menu.focus = crate::menu::Focus::Popup(0);
+        });
+        assert!(menu_layer_open(), "弹出层开着就是菜单层");
+        // 标签右键 / 正文右键 / 溢出列表是同一层（哨兵菜单号，不在 `MENUS` 里）。
+        for menu in [
+            crate::menu::TAB_CONTEXT_MENU,
+            crate::menu::TAB_LIST_MENU,
+            crate::menu::BODY_CONTEXT_MENU,
+        ] {
+            with_cell(|c| {
+                c.state.as_mut().unwrap().menu.focus = crate::menu::Focus::Popup(menu);
+            });
+            assert!(menu_layer_open(), "菜单号 {menu} 也是菜单层");
+        }
+        with_cell(|c| {
+            c.state.as_mut().unwrap().menu.close();
+        });
+        assert!(!menu_layer_open(), "收起之后回到正文语义");
+        drop(gate);
+    }
+
+    /// **缺陷修复（菜单上的鼠标还是 I-beam）的兄弟**：盖在正文上的其它浮层同样
+    /// 不该是文字光标 —— 这一条把白名单的**状态那一半**逐块喂一遍。
+    ///
+    /// 之前 `cursor_is_ibeam` 里那一串 `if … return false` 只能靠开真窗口人眼看；
+    /// 现在它是不碰 `HWND` 的 [`overlay_hides_text`]，可以在这里直接断言。
+    /// 附带补上一条**同类缺口**：快速打开 / 命令面板的**候选列表**原先不在白名单里
+    /// （指针滑到候选行上也是 I-beam），而它的**输入条**必须保留 I-beam。
+    #[test]
+    fn overlays_hide_the_text_cursor() {
+        let gate = with_cell_test();
+        let hidden = |x: i32, y: i32| {
+            with_cell(|c| overlay_hides_text(c.state.as_ref().unwrap(), x, y))
+        };
+        // 什么都不盖：正文里那个点是文字。
+        assert!(!hidden(600, 300), "没有覆盖物时正文是文字");
+
+        // 左栏（文件树）盖住左边一条：树里不是文字，右边仍是正文。
+        with_cell(|c| {
+            c.state.as_mut().unwrap().tree_last_layout.panel = Some(crate::filetree::TreeRect {
+                left: 0,
+                top: 80,
+                right: 240,
+                bottom: 600,
+            });
+        });
+        assert!(hidden(100, 300), "文件树上不是文字");
+        assert!(!hidden(600, 300), "文件树右边仍是正文");
+
+        // 快速打开 / 命令面板：候选列表外框不是文字，输入条那一行**是**。
+        with_cell(|c| {
+            c.state.as_mut().unwrap().quick_last_layout = crate::quickopen::QuickLayout {
+                input: crate::quickopen::Rect {
+                    left: 100,
+                    top: 40,
+                    right: 500,
+                    bottom: 68,
+                },
+                popup: crate::quickopen::Rect {
+                    left: 100,
+                    top: 68,
+                    right: 500,
+                    bottom: 300,
+                },
+                rows: Vec::new(),
+                first_row: 0,
+            };
+        });
+        assert!(hidden(200, 120), "候选行上不是文字（缺陷：那里曾是 I-beam）");
+        assert!(
+            !hidden(200, 54),
+            "输入条上保留 I-beam —— 那里真的能选字改查询词"
+        );
+
+        // 模态页面（设置页 / 关窗对话框）：整块客户区都不是文本。
+        with_cell(|c| {
+            c.state.as_mut().unwrap().settings = Some(view::SettingsPanel {
+                layout: Default::default(),
+                search: Vec::new(),
+                categories: Vec::new(),
+                rows: Vec::new(),
+                footer: Vec::new(),
+            });
+        });
+        assert!(hidden(600, 300), "设置页开着时整块客户区都不是文字");
+        with_cell(|c| {
+            let s = c.state.as_mut().unwrap();
+            s.settings = None;
+            s.close_dialog = Some(crate::close::Dialog::new("测试.txt"));
+        });
+        assert!(hidden(600, 300), "关窗对话框开着时同样不是文字");
+        drop(gate);
+    }
+
     #[test]
     fn window_geometry_round_trips_and_rejects_tiny() {
         // **E14**：几何文本可往返；小于最小窗口的旧值直接丢弃。
@@ -37383,7 +37593,7 @@ mod tests {
             let display = String::from_utf16(&prompt.display).unwrap();
             assert!(display.contains("保存命名会话"), "{display}");
         });
-        let set_name = |run: &mut WindowRun, name: &str| {
+        let set_name = |_run: &mut WindowRun, name: &str| {
             with_cell(|cell| {
                 let prompt = cell.state.as_mut().unwrap().prompt.as_mut().unwrap();
                 prompt.text = name.to_string();
@@ -38980,7 +39190,8 @@ mod tests {
             ".txt",
             b"aa\nbb\n",
         );
-        let mut run = run_with_one_document(&file);
+        // 只为副作用：它把 `AppState` 装进 `CELL`（下面只读状态，不用 `WindowRun`）。
+        let _run = run_with_one_document(&file);
         with_cell(|c| {
             let s = c.state.as_mut().unwrap();
             s.close_dialog = Some(crate::close::Dialog::new("测试.txt"));

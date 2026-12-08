@@ -73,7 +73,7 @@ pub enum Target {
 
 impl Target {
     /// 页面里可用的 URL（`Local` 之外是 `None`）。
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)] // 目前没有调用者：留着当诊断 / 测试的入口（见上面的说明）
     pub fn url(&self) -> Option<&str> {
         match self {
             Target::Local { url, .. } => Some(url),

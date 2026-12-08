@@ -4128,12 +4128,6 @@ fn t3_probe_take() -> Option<T3Probe> {
     T3_PROBE.lock().unwrap().take()
 }
 
-/// 试触一次注入点（测试用）。
-#[cfg(test)]
-fn t3_probe_load(f: T3Probe) {
-    *T3_PROBE.lock().unwrap() = Some(f);
-}
-
 /// `--startuptime` 在窗口路径上的人读报告：trace 明细 + 一行结论。
 ///
 /// 结论行刻意用与 `open` 基准相同的键名（`T1` 等），这样人眼和脚本读的都是同一套名词。

@@ -228,7 +228,7 @@ pub struct Unit {
 
 impl Unit {
     /// 折叠起来会藏掉几行（不可折时是 0）。
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)] // 目前没有调用者：留着当诊断 / 测试的入口（见上面的说明）
     pub fn hidden_rows(&self) -> u64 {
         if self.foldable {
             self.last.saturating_sub(self.head)
@@ -353,7 +353,7 @@ impl Folds {
 
     /// 前缀和的只读视图（**诊断与测试**用：提交正文里那张「重建成本」表就靠它验证
     /// 映射的形状，而不是只靠黑盒的 `disp`）。
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)] // 目前没有调用者：留着当诊断 / 测试的入口（见上面的说明）
     pub fn prefix(&self) -> &[u64] {
         &self.prefix
     }
@@ -579,7 +579,7 @@ impl Folds {
     }
 
     /// 缓冲行 `line` 是折叠头吗（它下面紧跟一个折叠块）。
-    #[cfg_attr(not(test), allow(dead_code))]
+#[allow(dead_code)] // 目前没有调用者：留着当诊断 / 测试的入口（见上面的说明）
     pub fn is_head(&self, line: u64) -> Option<usize> {
         self.spans
             .iter()
@@ -787,7 +787,7 @@ impl Folds {
     /// 单元折着」这个事实**已经在映射里**了：祖先折着 ⟺ 我的 `head` 被藏着。
     /// 于是不需要第二份父子关系，也就不会出现「位图说折了、映射说不折」的分叉。
     /// 代价是每层一次二分（`hiding`），而层数 ≤ 6。
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)] // 目前没有调用者：留着当诊断 / 测试的入口（见上面的说明）
     fn reveal_ancestors(&self, set: &mut FoldSet, unit: usize) -> usize {
         let Some(u) = self.units.get(unit) else {
             return 0;
@@ -932,13 +932,13 @@ impl Plane {
     }
 
     /// 屏幕上有几行。
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)] // 目前没有调用者：留着当诊断 / 测试的入口（见上面的说明）
     pub fn len(&self) -> usize {
         self.lines.len()
     }
 
     /// 空吗。
-    #[cfg_attr(not(test), allow(dead_code))]
+#[allow(dead_code)] // 目前没有调用者：留着当诊断 / 测试的入口（见上面的说明）
     pub fn is_empty(&self) -> bool {
         self.lines.is_empty()
     }

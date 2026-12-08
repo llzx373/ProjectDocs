@@ -998,7 +998,6 @@ fn multi_cursor_edit_on_a_readonly_document_is_rejected_and_unchanged() {
 
 #[test]
 fn normalize_keeps_the_primary_near_its_old_head_and_merges_overlaps() {
-    let mut f = Fixture::new("normalize", b"abcdef");
     let mut ed = editor_at(false, 4);
     ed.extras = vec![
         Caret {

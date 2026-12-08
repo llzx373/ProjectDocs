@@ -1603,6 +1603,7 @@ mod tests {
         // 打开之后上下文变了（例如撤销栈空了）—— 冻结的那一份不该跟着变。
         c.can_undo = false;
         let frozen = s.freeze.unwrap();
+        assert!(!c.can_undo, "活上下文已经变成「不能撤销」");
         let edit = rows(1, &frozen);
         assert!(edit[0].enabled, "冻结上下文里 Undo 仍然可用");
     }

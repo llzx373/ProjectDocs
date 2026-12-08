@@ -233,7 +233,7 @@ impl Kind {
     /// 且里面的 `#` / `|` 都不是结构）。其余块都是一行一块 —— 段落也一行一块，
     /// 因为「折行」会让多行段落的行数依赖视口宽度，而**一行一块**让「块的行数」只
     /// 依赖内容（一行 = 一个自然行 + 折行数），虚拟化的前缀和因此不必随宽度重算。
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)] // 目前没有调用者：留着当诊断 / 测试的入口（见上面的说明）
     pub fn is_multi_line(self) -> bool {
         matches!(self, Kind::Code)
     }
@@ -598,7 +598,7 @@ impl Inlines {
     /// 代码块的 `inlines` 恒空（围栏里没有 Markdown 标记）—— 绘制层用它判「要不要
     /// 退回默认色整行画」。当前绘制侧直接判 `spans.is_empty()`（同一件事的一个字段
     /// 访问），留着这个方法是为了让「代码块的段表是空的」这条契约有个名字。
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)] // 目前没有调用者：留着当诊断 / 测试的入口（见上面的说明）
     pub fn is_empty(&self) -> bool {
         self.spans.is_empty()
     }
@@ -1448,7 +1448,7 @@ impl Flow {
     }
 
     /// 屏幕第 `k` 行（相对本流）是哪个块的哪一段（越界给最后一行）。
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)] // 目前没有调用者：留着当诊断 / 测试的入口（见上面的说明）
     pub fn row(&self, k: usize) -> Option<&Row> {
         self.rows.get(k)
     }
@@ -1909,7 +1909,7 @@ pub trait BlockSource {
     /// 第 `line` 行（0 基）的行首字节偏移。
     fn offset_of_line(&mut self, line: u64) -> Option<u64>;
     /// 文档总行数（精确时 `Some`）。
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)] // 目前没有调用者：留着当诊断 / 测试的入口（见上面的说明）
     fn total_lines(&mut self) -> Option<u64>;
 }
 
@@ -2295,7 +2295,7 @@ pub struct Layout {
 
 impl Layout {
     /// 这一帧画不画预览。
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)] // 目前没有调用者：留着当诊断 / 测试的入口（见上面的说明）
     pub fn is_visible(&self) -> bool {
         self.panel.is_some()
     }
@@ -2305,7 +2305,7 @@ impl Layout {
     /// 与 `filetree::TreeLayout::right_edge` 同一条纪律，但它压的是**右边**：
     /// 正文可用宽度 = `right_edge() - left_edge`。关着时返回 `None`，于是
     /// 「没有预览」那一帧的正文宽度与 4.2 之前**逐字节相同**。
-    #[cfg_attr(not(test), allow(dead_code))]
+#[allow(dead_code)] // 目前没有调用者：留着当诊断 / 测试的入口（见上面的说明）
     pub fn body_right(&self) -> Option<i32> {
         self.panel.map(|p| p.left)
     }

@@ -652,7 +652,7 @@ impl Page {
     /// 生产路径用不到它（调用方构造时就知道是哪个变体）；留着它是为了让
     /// 「不折叠时走的是哪一支」在测试里可以**直接断言**，而不是靠两次输出相等
     /// 去猜（后者在被测代码两侧同时错的时候会假绿）。
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)] // 目前没有调用者：留着当诊断 / 测试的入口（见上面的说明）
     pub fn is_contiguous(&self) -> bool {
         matches!(self, Page::Contiguous)
     }

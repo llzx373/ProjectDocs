@@ -696,7 +696,7 @@ mod tests {
         let build_us = t0.elapsed().as_micros() as u64;
         assert!(density.reads <= MAX_READS);
         assert!(density.bytes_read <= MAX_BYTES);
-        let mut cache = Cache {
+        let cache = Cache {
             instance: doc.instance(),
             revision: doc.revision(),
             total_lines: total,
@@ -741,7 +741,7 @@ mod tests {
             }
         }
         assert_eq!(cache.builds, 1, "滚动 100 次 density 重建 0 次");
-        let mut pct = |values: &mut Vec<u64>, p: usize| {
+        let pct = |values: &mut Vec<u64>, p: usize| {
             values.sort_unstable();
             let rank = ((p * values.len()).div_ceil(100)).max(1).min(values.len());
             values[rank - 1]

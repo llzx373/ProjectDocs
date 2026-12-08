@@ -482,7 +482,7 @@ mod tests {
     fn export_and_import_round_trip_through_files() {
         let dir = projectdocs_testutil::TempDir::new("shell/settings", "p6-roundtrip");
         let out = dir.path().join("exported.txt");
-        let mut s = Settings::parse("theme=light\nwrap=true\n");
+        let s = Settings::parse("theme=light\nwrap=true\n");
         export_to(&out, &s).unwrap();
         let text = std::fs::read_to_string(&out).unwrap();
         assert!(text.contains("version=1"), "导出必须带版本号：{text}");
