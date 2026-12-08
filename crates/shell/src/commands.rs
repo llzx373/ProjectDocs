@@ -39,7 +39,7 @@
 //! （FR-8.4.6：打开期间不实时更新，否则项会在光标下跳动），工具栏则每帧读最新的
 //! 那一份。两者读的是**同一个结构**，所以「菜单里勾着、工具栏里没按下」不可能发生。
 
-use crate::app::{EditKey, ScrollOp};
+use crate::app::{EditKey, ScrollOp, TreeContextAction};
 use crate::caret::{Motion, Select};
 
 /// 一个可以出现在菜单 / 工具栏 / 右键菜单里的命令。
@@ -140,6 +140,18 @@ pub enum Command {
     ToggleMinimap,
     /// **F1-5**：在文件树里定位当前文件（`Ctrl+Alt+R`）。
     TreeRevealActive,
+    /// **F3-3**：文件树右键的只读动作族（八项）。
+    ///
+    /// 它们都在 `Command` 里而不是只活在菜单里：命令面板、菜单、右键、将来的
+    /// 快捷键因此是**同一份**可用态与同一个动作（`ScrollOp::TreeContext`）。
+    TreeOpen,
+    TreeOpenPurePreview,
+    TreeCopyPath,
+    TreeCopyRelativePath,
+    TreeRevealInExplorer,
+    TreeAddAsRoot,
+    TreeCollapseSubtree,
+    TreeRefresh,
     /// 开/关自动换行。
     ToggleWrap,
     /// 循环下一套主题。
@@ -432,7 +444,7 @@ pub fn meta(command: Command) -> &'static CommandMeta {
 /// 这里保留它只是为了菜单显示（`key` 是 `None`，见 [`Command::Quit`] 的条目）。
 // 表长与 `every_command_is_in_the_table_exactly_once` 的清单必须同数 ——
 // 增加命令时两处一起改（编译期就能发现漏了表项）。
-static TABLE: [CommandMeta; 94] = [
+static TABLE: [CommandMeta; 102] = [
     CommandMeta {
         command: Command::SaveEncodingUtf8,
         label: "保存格式：编码 UTF-8",
@@ -855,6 +867,64 @@ static TABLE: [CommandMeta; 94] = [
     CommandMeta {
         command: Command::CopyFullPath,
         label: "复制完整路径",
+        accel: "",
+        key: None,
+        in_search_only: false,
+    },
+    // **F3-3**：文件树右键的八项。全部没有加速键（它们作用于右键目标，而不是
+    // 「当前文档」—— 给它们一个全局键就要回答「没有目标时按了会怎样」）。
+    CommandMeta {
+        command: Command::TreeOpen,
+        label: "打开",
+        accel: "",
+        key: None,
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::TreeOpenPurePreview,
+        label: "纯预览打开",
+        accel: "",
+        key: None,
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::TreeCopyPath,
+        label: "复制路径",
+        accel: "",
+        key: None,
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::TreeCopyRelativePath,
+        label: "复制相对路径",
+        accel: "",
+        key: None,
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::TreeRevealInExplorer,
+        label: "在资源管理器中显示",
+        accel: "",
+        key: None,
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::TreeAddAsRoot,
+        label: "作为工作区根添加",
+        accel: "",
+        key: None,
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::TreeCollapseSubtree,
+        label: "折叠该子树",
+        accel: "",
+        key: None,
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::TreeRefresh,
+        label: "刷新文件树",
         accel: "",
         key: None,
         in_search_only: false,
@@ -1320,6 +1390,23 @@ pub fn enabled(command: Command, ctx: &CommandContext) -> bool {
         Command::ToggleMinimap => ctx.has_doc,
         // **F1-5**：ctrl+alt+r 定位当前文件 —— 有文档就能用（树会自己打开）。
         Command::TreeRevealActive => ctx.has_doc,
+        // **F3-3**：树右键的八项。
+        // 打开 / 纯预览 / 复制 / 资源管理器：要有目标、且目标**不是目录**（Open 例外：
+        // 目录也能「打开」，它的语义是展开/折叠）。
+        Command::TreeOpen => ctx.tree_has_target,
+        Command::TreeOpenPurePreview | Command::TreeCopyPath | Command::TreeCopyRelativePath => {
+            ctx.tree_has_target && !ctx.tree_target_is_dir
+        }
+        // 「在资源管理器里显示」对根也可用（根就是一个目录）。
+        Command::TreeRevealInExplorer => ctx.tree_has_target,
+        Command::TreeAddAsRoot => {
+            ctx.tree_has_target && ctx.tree_target_is_dir && !ctx.tree_target_is_root
+        }
+        Command::TreeCollapseSubtree => {
+            ctx.tree_has_target && ctx.tree_target_is_dir && ctx.tree_target_expanded
+        }
+        // 刷新作用于整棵树 —— 没有目标也能用。
+        Command::TreeRefresh => ctx.sidebar_open,
         Command::ToggleWrap => ctx.has_doc,
         Command::NextTheme => true,
         // **缺陷修复**：设置页随时可以打开（它与当前文档无关 —— 页面里既没有
@@ -1436,6 +1523,35 @@ pub fn disabled_reason(command: Command, ctx: &CommandContext) -> Option<&'stati
         Command::CopyFileName => "没有当前文档",
         Command::CopyFullPath => "没有真实文件路径（无标题文档）",
         Command::OpenContainingFolder => "没有真实文件路径（无标题文档）",
+        // **F3-3**：树右键八项的原因 —— 每一句都告诉用户「先做什么」。
+        Command::TreeOpen
+        | Command::TreeOpenPurePreview
+        | Command::TreeCopyPath
+        | Command::TreeCopyRelativePath
+        | Command::TreeRevealInExplorer
+        | Command::TreeAddAsRoot
+        | Command::TreeCollapseSubtree => {
+            if !ctx.tree_has_target {
+                "先在文件树里右键选一项"
+            } else if ctx.tree_target_is_dir
+                && matches!(
+                    command,
+                    Command::TreeOpenPurePreview
+                        | Command::TreeCopyPath
+                        | Command::TreeCopyRelativePath
+                )
+            {
+                "这一项是目录（要文件才能复制路径 / 纯预览）"
+            } else if matches!(command, Command::TreeAddAsRoot) && ctx.tree_target_is_root {
+                "它已经是工作区根"
+            } else if matches!(command, Command::TreeAddAsRoot) && !ctx.tree_target_is_dir {
+                "只有目录能加工作区根"
+            } else {
+                "它没有展开的子树可折叠"
+            }
+        }
+        // 刷新作用于整棵树：没有侧边栏就没什么可刷。
+        Command::TreeRefresh => "文件树没开（Ctrl+B 打开）",
         // **切片 D2**：只读文档下**所有**编辑命令都走这一句（含剪切 / 粘贴）。
         Command::LineDuplicate
         | Command::LineDelete
@@ -1584,6 +1700,23 @@ impl Command {
             Command::Copy => vec![ScrollOp::Edit(EditKey::Copy)],
             Command::CopyFileName => vec![ScrollOp::CopyFileName],
             Command::CopyFullPath => vec![ScrollOp::CopyFullPath],
+            // **F3-3**：八项都投同一个变体（参数是纯数据）。
+            Command::TreeOpen => vec![ScrollOp::TreeContext(TreeContextAction::Open)],
+            Command::TreeOpenPurePreview => {
+                vec![ScrollOp::TreeContext(TreeContextAction::OpenPurePreview)]
+            }
+            Command::TreeCopyPath => vec![ScrollOp::TreeContext(TreeContextAction::CopyPath)],
+            Command::TreeCopyRelativePath => {
+                vec![ScrollOp::TreeContext(TreeContextAction::CopyRelativePath)]
+            }
+            Command::TreeRevealInExplorer => {
+                vec![ScrollOp::TreeContext(TreeContextAction::RevealInExplorer)]
+            }
+            Command::TreeAddAsRoot => vec![ScrollOp::TreeContext(TreeContextAction::AddAsRoot)],
+            Command::TreeCollapseSubtree => {
+                vec![ScrollOp::TreeContext(TreeContextAction::CollapseSubtree)]
+            }
+            Command::TreeRefresh => vec![ScrollOp::TreeContext(TreeContextAction::Refresh)],
             Command::Paste => vec![ScrollOp::Edit(EditKey::Paste)],
             Command::SelectAll => vec![ScrollOp::Edit(EditKey::SelectAll)],
             Command::Find => vec![ScrollOp::OpenSearch { replace: false }],
@@ -1611,6 +1744,15 @@ impl Command {
             Command::ToggleMinimap => vec![ScrollOp::ToggleMinimap],
             // **F1-5**：定位不是开关，永远是同一个动作。
             Command::TreeRevealActive => vec![ScrollOp::TreeRevealActive],
+            // **F3-3**：八项都投同一个变体（参数是纯数据）。
+            Command::TreeOpen => vec![ScrollOp::TreeContext(TreeContextAction::Open)],
+            Command::TreeOpenPurePreview => vec![ScrollOp::TreeContext(TreeContextAction::OpenPurePreview)],
+            Command::TreeCopyPath => vec![ScrollOp::TreeContext(TreeContextAction::CopyPath)],
+            Command::TreeCopyRelativePath => vec![ScrollOp::TreeContext(TreeContextAction::CopyRelativePath)],
+            Command::TreeRevealInExplorer => vec![ScrollOp::TreeContext(TreeContextAction::RevealInExplorer)],
+            Command::TreeAddAsRoot => vec![ScrollOp::TreeContext(TreeContextAction::AddAsRoot)],
+            Command::TreeCollapseSubtree => vec![ScrollOp::TreeContext(TreeContextAction::CollapseSubtree)],
+            Command::TreeRefresh => vec![ScrollOp::TreeContext(TreeContextAction::Refresh)],
             Command::ToggleWrap => vec![ScrollOp::ToggleWrap],
             Command::NextTheme => vec![ScrollOp::NextTheme],
             // **缺陷修复**：设置页的唯一打开动作（`WM_KEYDOWN` 的 `Ctrl+,` 也走它）。
@@ -1833,7 +1975,8 @@ mod tests {
         // **切片 F4**：89 → 91（打印 / 文件摘要）。
         // **切片 G3**：91 → 92（纯预览页）。
         // **F1-5**：92 → 93（在文件树中定位）。
-        assert_eq!(TABLE.len(), 94);
+        // **F3-3**：94 → 102（树右键八项）。
+        assert_eq!(TABLE.len(), 102);
         let mut seen = Vec::new();
         for m in table() {
             assert!(
@@ -1900,7 +2043,18 @@ mod tests {
                     | Command::TogglePinTab
                     // **切片 F3**：两条主题文件命令都弹系统对话框，刻意不占键位。
                     | Command::ImportTheme
-                    | Command::ExportTheme => {
+                    | Command::ExportTheme
+                    // **F3-3**：树右键八项刻意不占全局键位 —— 它们作用于**右键目标**，
+                    // 给一个全局键就要回答「没有目标时按了会怎样」，而答案只能是一句
+                    // 状态栏抱怨。命令面板照样能用（那里总有一个目标）。
+                    | Command::TreeOpen
+                    | Command::TreeOpenPurePreview
+                    | Command::TreeCopyPath
+                    | Command::TreeCopyRelativePath
+                    | Command::TreeRevealInExplorer
+                    | Command::TreeAddAsRoot
+                    | Command::TreeCollapseSubtree
+                    | Command::TreeRefresh => {
                         assert!(m.accel.is_empty(), "{:?} 不该有显示加速键", m.command)
                     }
                     Command::SaveEncodingUtf8
@@ -1983,6 +2137,14 @@ mod tests {
             Command::TogglePurePreview,
             Command::ToggleMinimap,
             Command::TreeRevealActive,
+            Command::TreeOpen,
+            Command::TreeOpenPurePreview,
+            Command::TreeCopyPath,
+            Command::TreeCopyRelativePath,
+            Command::TreeRevealInExplorer,
+            Command::TreeAddAsRoot,
+            Command::TreeCollapseSubtree,
+            Command::TreeRefresh,
             Command::ToggleWrap, Command::NextTheme, Command::GotoLine, Command::QuickOpen,
             Command::NextTab, Command::PrevTab, Command::DocStart, Command::DocEnd,
             Command::LineDuplicate, Command::LineDelete, Command::LineMoveUp,
@@ -2100,6 +2262,57 @@ mod tests {
     }
 
     /// **切片 F4**：打印 / 摘要要有文档、只读文档同样可用、键位与文案固定。
+    /// **F3-3**：树右键八项的可用态 —— 文件 / 目录 / 根 / 无目标四种情形各不同。
+    #[test]
+    fn tree_commands_follow_the_right_click_target() {
+        let mut c = ctx();
+        c.sidebar_open = true;
+        // 无目标：只有「刷新」可用，其余都在状态栏说「先右键选一项」。
+        for command in [
+            Command::TreeOpen,
+            Command::TreeOpenPurePreview,
+            Command::TreeCopyPath,
+            Command::TreeCopyRelativePath,
+            Command::TreeRevealInExplorer,
+            Command::TreeAddAsRoot,
+            Command::TreeCollapseSubtree,
+        ] {
+            assert!(!enabled(command, &c), "{command:?} 没目标时该禁用");
+            assert_eq!(disabled_reason(command, &c), Some("先在文件树里右键选一项"));
+        }
+        assert!(enabled(Command::TreeRefresh, &c), "刷新作用于整棵树");
+        c.sidebar_open = false;
+        assert!(!enabled(Command::TreeRefresh, &c));
+
+        // 文件目标：打开 / 纯预览 / 两种复制 / 资源管理器都可用；加根与折叠不可用。
+        let mut file = ctx();
+        file.sidebar_open = true;
+        file.tree_has_target = true;
+        assert!(enabled(Command::TreeOpen, &file));
+        assert!(enabled(Command::TreeOpenPurePreview, &file));
+        assert!(enabled(Command::TreeCopyPath, &file));
+        assert!(enabled(Command::TreeCopyRelativePath, &file));
+        assert!(enabled(Command::TreeRevealInExplorer, &file));
+        assert!(!enabled(Command::TreeAddAsRoot, &file));
+        assert!(!enabled(Command::TreeCollapseSubtree, &file));
+
+        // 目录目标（不是根、已展开）：加根与折叠可用，复制路径 / 纯预览不可用。
+        let mut dir = file;
+        dir.tree_target_is_dir = true;
+        dir.tree_target_expanded = true;
+        assert!(enabled(Command::TreeOpen, &dir), "目录的「打开」= 展开/折叠");
+        assert!(!enabled(Command::TreeCopyPath, &dir));
+        assert!(!enabled(Command::TreeOpenPurePreview, &dir));
+        assert!(enabled(Command::TreeAddAsRoot, &dir));
+        assert!(enabled(Command::TreeCollapseSubtree, &dir));
+
+        // 根：不能再「加为根」。
+        let mut root = dir;
+        root.tree_target_is_root = true;
+        assert!(!enabled(Command::TreeAddAsRoot, &root));
+        assert_eq!(disabled_reason(Command::TreeAddAsRoot, &root), Some("它已经是工作区根"));
+    }
+
     #[test]
     fn print_and_summary_are_available_whenever_a_document_is() {
         let mut c = ctx();
