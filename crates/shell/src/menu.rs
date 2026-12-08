@@ -658,6 +658,53 @@ pub fn body_context_rows(ctx: &CommandContext) -> Vec<PopupRow> {
     out
 }
 
+/// **F3-1**：文件树右键菜单的哨兵菜单号（第四个弹出层，行是静态的）。
+///
+/// 与 `BODY_CONTEXT_MENU` / `TAB_CONTEXT_MENU` 同一条纪律：它不是一个顶级菜单，
+/// 只是「同一套弹出层机制」的第四个入口 —— 绘制、键盘、点击、关闭全都复用。
+pub const TREE_CONTEXT_MENU: usize = MENUS.len() + 3;
+
+/// **F3-1**：文件树右键菜单的八项（按目标分组的禁用态由 `CommandContext` 决定）。
+///
+/// # 四组
+///
+/// | 组 | 项 | 文件 | 目录 | 根 | 空白 |
+/// |---|---|---|---|---|---|
+/// | 打开 | 打开 / 纯预览打开 | ✅ | 打开 = 展开折叠 | ❌ | ❌ |
+/// | 剪贴板 | 复制路径 / 复制相对路径 | ✅ | ❌ | ❌ | ❌ |
+/// | 系统 | 在资源管理器中显示 / 作为工作区根添加 | ✅ / ❌ | ✅ / ✅ | ✅ / ❌ | ❌ |
+/// | 树 | 折叠该子树 / 刷新文件树 | ❌ / ✅ | 展开时✅ / ✅ | ❌ / ✅ | ❌ / ✅ |
+///
+/// 「刷新」在四种情形里都可用 —— 它是唯一一个**不需要目标**的动作（作用于整棵树），
+/// 所以空白处右键也有意义（用户想重读目录时不必先找一行）。
+pub fn tree_context_rows(ctx: &CommandContext) -> Vec<PopupRow> {
+    let groups: [&[Command]; 4] = [
+        &[Command::TreeOpen, Command::TreeOpenPurePreview],
+        &[Command::TreeCopyPath, Command::TreeCopyRelativePath],
+        &[Command::TreeRevealInExplorer, Command::TreeAddAsRoot],
+        &[Command::TreeCollapseSubtree, Command::TreeRefresh],
+    ];
+    let mut out = Vec::with_capacity(11);
+    for (i, group) in groups.iter().enumerate() {
+        if i > 0 {
+            out.push(PopupRow {
+                kind: PopupRowKind::Separator,
+                command: None,
+                tab: None,
+                label: String::new(),
+                accel: String::new(),
+                enabled: false,
+                checked: false,
+                reason: None,
+            });
+        }
+        for command in group.iter() {
+            out.push(command_row(*command, ctx, false));
+        }
+    }
+    out
+}
+
 /// **一条**「这个菜单号现在有哪些行」的判据 —— 绘制、键盘、点击三处共用。
 ///
 /// `TAB_LIST_MENU` 的行是动态的（来自标签列表，不在 `CommandContext` 里），所以它
@@ -666,6 +713,7 @@ pub fn rows_for(menu: usize, ctx: &CommandContext) -> Vec<PopupRow> {
     match menu {
         BODY_CONTEXT_MENU => body_context_rows(ctx),
         TAB_CONTEXT_MENU => tab_context_rows(ctx),
+        TREE_CONTEXT_MENU => tree_context_rows(ctx),
         TAB_LIST_MENU => Vec::new(),
         _ => rows(menu, ctx),
     }
@@ -1318,6 +1366,92 @@ mod tests {
         assert_eq!(commands.len(), 12, "正文右键菜单的命令行数");
         let height = 12 * POPUP_ROW_H + 3 * POPUP_SEP_H;
         assert!(height < 400, "右键菜单估算 {height} px（要 < 400）");
+    }
+
+    /// **F3-1**：四种目标的树右键菜单各自不同 —— 文件 / 目录 / 根 / 空白。
+    ///
+    /// 四种情形喂同一个 `tree_context_rows`，断言的是**每项的可用态**而不是行数：
+    /// 行集是静态的（八项 + 三分隔），差别全在 enabled / reason 上。
+    #[test]
+    fn the_tree_context_menu_differs_for_file_directory_root_and_gap() {
+        let enabled_of = |rows: &[PopupRow], command: Command| {
+            rows.iter()
+                .find(|r| r.command == Some(command))
+                .map(|r| r.enabled)
+                .unwrap_or(false)
+        };
+        let base = CommandContext {
+            sidebar_open: true,
+            has_doc: true,
+            ..CommandContext::default()
+        };
+
+        // 空白（没有目标）：只有「刷新文件树」可用。
+        let gap = tree_context_rows(&base);
+        assert_eq!(
+            gap.iter().filter(|r| r.command.is_some()).count(),
+            8,
+            "八项始终在菜单里（禁用比消失更容易理解）"
+        );
+        assert!(enabled_of(&gap, Command::TreeRefresh), "空白处也能刷新");
+        for command in [
+            Command::TreeOpen,
+            Command::TreeOpenPurePreview,
+            Command::TreeCopyPath,
+            Command::TreeCopyRelativePath,
+            Command::TreeRevealInExplorer,
+            Command::TreeAddAsRoot,
+            Command::TreeCollapseSubtree,
+        ] {
+            assert!(!enabled_of(&gap, command), "{command:?} 没目标时该禁用");
+        }
+        assert_eq!(
+            gap.iter()
+                .find(|r| r.command == Some(Command::TreeOpen))
+                .and_then(|r| r.reason.as_deref()),
+            Some("先在文件树里右键选一项"),
+            "禁用的原因要画在行右端"
+        );
+
+        // 文件：打开 / 纯预览 / 两种复制 / 资源管理器可用；加根与折叠不可用。
+        let file = tree_context_rows(&CommandContext {
+            tree_has_target: true,
+            ..base
+        });
+        assert!(enabled_of(&file, Command::TreeOpen));
+        assert!(enabled_of(&file, Command::TreeOpenPurePreview));
+        assert!(enabled_of(&file, Command::TreeCopyPath));
+        assert!(enabled_of(&file, Command::TreeCopyRelativePath));
+        assert!(enabled_of(&file, Command::TreeRevealInExplorer));
+        assert!(!enabled_of(&file, Command::TreeAddAsRoot));
+        assert!(!enabled_of(&file, Command::TreeCollapseSubtree));
+
+        // 目录（不是根、展开着）：加根与折叠可用；复制路径 / 纯预览不可用。
+        let dir = tree_context_rows(&CommandContext {
+            tree_has_target: true,
+            tree_target_is_dir: true,
+            tree_target_expanded: true,
+            ..base
+        });
+        assert!(enabled_of(&dir, Command::TreeAddAsRoot));
+        assert!(enabled_of(&dir, Command::TreeCollapseSubtree));
+        assert!(!enabled_of(&dir, Command::TreeCopyPath));
+
+        // 根：不能再「加为根」。
+        let root = tree_context_rows(&CommandContext {
+            tree_has_target: true,
+            tree_target_is_dir: true,
+            tree_target_is_root: true,
+            tree_target_expanded: true,
+            ..base
+        });
+        assert!(!enabled_of(&root, Command::TreeAddAsRoot));
+        assert_eq!(
+            root.iter()
+                .find(|r| r.command == Some(Command::TreeAddAsRoot))
+                .and_then(|r| r.reason.as_deref()),
+            Some("它已经是工作区根")
+        );
     }
 
     /// **切片 D1**：只读文档下，右键菜单里的可编辑项**全部禁用**且原因可见。

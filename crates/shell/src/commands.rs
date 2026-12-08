@@ -1744,15 +1744,6 @@ impl Command {
             Command::ToggleMinimap => vec![ScrollOp::ToggleMinimap],
             // **F1-5**：定位不是开关，永远是同一个动作。
             Command::TreeRevealActive => vec![ScrollOp::TreeRevealActive],
-            // **F3-3**：八项都投同一个变体（参数是纯数据）。
-            Command::TreeOpen => vec![ScrollOp::TreeContext(TreeContextAction::Open)],
-            Command::TreeOpenPurePreview => vec![ScrollOp::TreeContext(TreeContextAction::OpenPurePreview)],
-            Command::TreeCopyPath => vec![ScrollOp::TreeContext(TreeContextAction::CopyPath)],
-            Command::TreeCopyRelativePath => vec![ScrollOp::TreeContext(TreeContextAction::CopyRelativePath)],
-            Command::TreeRevealInExplorer => vec![ScrollOp::TreeContext(TreeContextAction::RevealInExplorer)],
-            Command::TreeAddAsRoot => vec![ScrollOp::TreeContext(TreeContextAction::AddAsRoot)],
-            Command::TreeCollapseSubtree => vec![ScrollOp::TreeContext(TreeContextAction::CollapseSubtree)],
-            Command::TreeRefresh => vec![ScrollOp::TreeContext(TreeContextAction::Refresh)],
             Command::ToggleWrap => vec![ScrollOp::ToggleWrap],
             Command::NextTheme => vec![ScrollOp::NextTheme],
             // **缺陷修复**：设置页的唯一打开动作（`WM_KEYDOWN` 的 `Ctrl+,` 也走它）。

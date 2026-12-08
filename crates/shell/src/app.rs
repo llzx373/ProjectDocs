@@ -20396,6 +20396,10 @@ fn open_body_context(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32) {
     if context_menu_blocker(run).is_some() {
         return;
     }
+    // **F3-1**：落在文件树侧栏里的右键 → 树右键菜单（在正文之前分流）。
+    if open_tree_context(hwnd, run, x, y) {
+        return;
+    }
     if body_panel_contains(x, y) {
         return;
     }
@@ -20435,7 +20439,80 @@ fn open_body_context(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32) {
     invalidate(hwnd, DirtyRegion::menu_and_body());
 }
 
-/// **切片 D1**：在资源管理器里打开当前文件所在目录。
+/// **F3-1**：文件树里的右键 —— 记下目标并弹出 `TREE_CONTEXT_MENU`。
+///
+/// 返回 `true` 表示这次右键被侧栏接管了（调用方不再走正文菜单）。
+///
+/// # 三条与标签右键同源的纪律
+///
+/// 1. **不动正文**：不 `apply_click`、不动光标、不扩选，也不打开文件 ——
+///    「右键一个没打开的文件」不该改变屏幕上正在看的东西；
+/// 2. **空白 / 顶栏也有菜单**：那时没有目标，菜单里只有「刷新文件树」可用，
+///    其余七项带原因（`先在文件树里右键选一项`）—— 空白处右键是「我想重读」最
+///    自然的入口；
+/// 3. **目标按路径记**（`TreeTarget`），不是行号：菜单开着时外部删了文件，
+///    动作仍然指向用户右键的那一项（F2-1 同一条理由）。
+fn open_tree_context(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32) -> bool {
+    let layout = with_cell(|c| {
+        c.state
+            .as_ref()
+            .map(|s| s.tree_last_layout.clone())
+            .unwrap_or_default()
+    });
+    let Some(panel) = layout.panel else {
+        return false;
+    };
+    if !panel.contains(x, y) {
+        return false;
+    }
+    let row = match crate::filetree::hit_test(&layout, x, y) {
+        crate::filetree::TreeHit::Row(index) => Some(layout.first_row + index),
+        _ => None,
+    };
+    run.tree_target = row.and_then(|index| {
+        let rows = tree_view_rows(run, usize::MAX);
+        let row = rows.get(index)?;
+        Some(TreeTarget {
+            path: row.path.clone(),
+            is_dir: row.is_dir,
+            is_root: row.depth == 0,
+            root: owning_root(run, &row.path),
+            expanded: row.expanded,
+        })
+    });
+    let ctx = command_context(run);
+    let rows = crate::menu::tree_context_rows(&ctx);
+    let anchor = crate::chrome::Rect {
+        left: x,
+        top: y,
+        right: x + 1,
+        bottom: y + 1,
+    };
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.menu
+                .open_tab_popup(crate::menu::TREE_CONTEXT_MENU, &rows, anchor, None, ctx, 0);
+            s.pending = DirtyRegion::menu_and_body();
+        }
+    });
+    invalidate(hwnd, DirtyRegion::menu_and_body());
+    true
+}
+
+/// **F3-2**：`path` 属于哪个工作区根（最长前缀；都不匹配时退回它自己）。
+///
+/// 「复制相对路径」要靠它：多根下 `A/src/x.rs` 与 `B/src/x.rs` 的相对路径都是
+/// `src/x.rs` —— 这正是相对路径在这种布局里的用处。
+fn owning_root(run: &WindowRun, path: &std::path::Path) -> std::path::PathBuf {
+    run.workspace
+        .roots()
+        .iter()
+        .map(|root| root.path())
+        .filter(|root| path.starts_with(root))
+        .max_by_key(|root| root.as_os_str().len())
+        .map(|root| root.to_path_buf())
+        .unwrap_or_else(|| path.to_path_buf())
+}/// **切片 D1**：在资源管理器里打开当前文件所在目录。
 ///
 /// # 为什么用 `explorer /select,<路径>`
 ///
@@ -28426,19 +28503,6 @@ struct TreeTarget {
     expanded: bool,
 }
 
-/// **F3-1**：从当前右键点位置算出的目标 —— 纯函数，测试喂四种情形。
-fn tree_target_of(row: &crate::filetree::TreeRow) -> TreeTarget {
-    TreeTarget {
-        path: row.path.clone(),
-        is_dir: row.is_dir,
-        is_root: false,
-        // 根行由调用方填（见 `open_tree_context`）—— 这里给一个占位，
-        // 保证「非根的相对路径」一定有一个确定的根。
-        root: row.path.clone(),
-        expanded: row.expanded,
-    }
-}
-
 /// **F3-2**：右键菜单里的只读动作（全部不写盘、不删、不改名）。
 ///
 /// # 为什么只有这八项
@@ -33314,6 +33378,124 @@ mod tests {
         assert!(dir_ctx.tree_target_is_root);
         assert!(dir_ctx.tree_target_expanded, "展开着的目录才能「折叠该子树」");
         assert!(!dir_ctx.tree_target_is_open_doc, "目录不是文档");
+        drop(gate);
+    }
+
+    /// **F3-1**：树里右键 —— 弹出树菜单，且**正文光标一个字节都没动**（标签右键同一条纪律）。
+    ///
+    /// 旧代码上红：右键只会走正文菜单，侧栏里右键要么被面板吞掉、要么落到正文上
+    /// 把光标挪走。
+    #[test]
+    fn right_click_on_the_tree_never_moves_the_document_caret() {
+        let gate = with_cell_test();
+        let _fs = crate::filetree::real_fs_lock();
+        let root = projectdocs_testutil::TempDir::new("shell/app", "tree-context");
+        let file = root.write("notes.md", b"n\n");
+        let mut run = run_with_one_document(&projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "tree-context-source",
+            ".txt",
+            b"hello world\n",
+        ));
+        run.workspace = crate::workspace::Workspace::new(root.path());
+        let mut tree = crate::filetree::Tree::new(root.path().to_path_buf());
+        tree.open(&crate::filetree::RealFs);
+        run.tree = Some(tree);
+        run.sidebar_open = true;
+        let tabs_before = run.documents.len();
+        let caret_before = caret_offsets(&mut run);
+
+        // 注入一帧「真的画出去」的侧栏几何：面板 0..200，两行（根 + notes.md）。
+        with_cell(|c| {
+            let s = c.state.as_mut().expect("state");
+            s.tree_last_layout = crate::filetree::TreeLayout {
+                panel: Some(crate::filetree::TreeRect {
+                    left: 0,
+                    top: 0,
+                    right: 200,
+                    bottom: 200,
+                }),
+                rows: vec![
+                    crate::filetree::TreeRect {
+                        left: 0,
+                        top: 0,
+                        right: 200,
+                        bottom: 20,
+                    },
+                    crate::filetree::TreeRect {
+                        left: 0,
+                        top: 20,
+                        right: 200,
+                        bottom: 40,
+                    },
+                ],
+                first_row: 0,
+                header: None,
+            };
+        });
+        let handled = open_tree_context(hwnd_null(), &mut run, 60, 30);
+        assert!(handled, "侧栏里的右键必须被树接管");
+        assert_eq!(run.documents.len(), tabs_before, "右键不打开文件");
+        assert_eq!(
+            caret_offsets(&mut run),
+            caret_before,
+            "右键不得移动正文光标（与标签右键同一条纪律）"
+        );
+        let target = run.tree_target.clone().expect("第 2 行有目标");
+        assert_eq!(target.path, file);
+        assert!(!target.is_dir);
+        assert!(!target.is_root);
+        assert_eq!(target.root, root.path(), "目标所属的根");
+        assert_eq!(run.tree_selected, None, "右键不改选中项");
+        assert!(
+            menu_layer_open(),
+            "树菜单也是菜单层 —— 整个客户区因此都是箭头"
+        );
+        let popup = with_cell(|c| {
+            c.state
+                .as_ref()
+                .map(|s| matches!(s.menu.focus, crate::menu::Focus::Popup(_)))
+                .unwrap_or(false)
+        });
+        assert!(popup, "弹出层要真的打开");
+        drop(gate);
+    }
+
+    /// **F3-1**：空白处右键 —— 没有目标，但菜单照样开（只有「刷新文件树」可用）。
+    #[test]
+    fn right_click_on_the_tree_gap_opens_a_menu_without_a_target() {
+        let gate = with_cell_test();
+        let mut run = run_with_one_document(&projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "tree-context-gap",
+            ".txt",
+            b"x\n",
+        ));
+        run.sidebar_open = true;
+        with_cell(|c| {
+            let s = c.state.as_mut().expect("state");
+            s.tree_last_layout = crate::filetree::TreeLayout {
+                panel: Some(crate::filetree::TreeRect {
+                    left: 0,
+                    top: 0,
+                    right: 200,
+                    bottom: 400,
+                }),
+                rows: vec![crate::filetree::TreeRect {
+                    left: 0,
+                    top: 0,
+                    right: 200,
+                    bottom: 20,
+                }],
+                first_row: 0,
+                header: None,
+            };
+        });
+        assert!(open_tree_context(hwnd_null(), &mut run, 60, 300), "空白也接管");
+        assert!(run.tree_target.is_none(), "空白处没有目标");
+        let ctx = command_context(&run);
+        assert!(!ctx.tree_has_target);
+        assert!(ctx.sidebar_open);
         drop(gate);
     }
 

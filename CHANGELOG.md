@@ -6,6 +6,33 @@
 
 ## [未发布]
 
+### F3-1 文件树右键菜单（第四个弹出层）
+
+**症状**：树里右键没有任何反应 —— 想要"复制这个文件的路径"只能先打开它再用别处的命令。
+
+**修法**：
+
+- `menu::TREE_CONTEXT_MENU`（`MENUS.len() + 3`，与正文 / 标签右键同一套弹出层机制）+
+  `menu::tree_context_rows`：八项，四组（打开 / 剪贴板 / 系统 / 树），中间三分隔线；
+- `app::open_tree_context`：落在侧栏面板里的右键先被它接管 —— 按 `tree_last_layout`
+  的 `hit_test` 取目标行，记进 `run.tree_target`（按**路径**，F2-1 同一条理由），
+  再 `open_tab_popup`；
+- **空白 / 顶栏也有菜单**：那时没有目标，菜单里只有「刷新文件树」可用，其余七项
+  带原因「先在文件树里右键选一项」——空白处右键是"我想重读目录"最自然的入口；
+- `owning_root`：最长前缀匹配出目标所属的根（复制相对路径要用）。
+
+**断言**：
+
+- `menu::the_tree_context_menu_differs_for_file_directory_root_and_gap` —— 四种目标的
+  可用态矩阵（空白 / 文件 / 目录 / 根）与两条禁用原因文案；
+- `app::right_click_on_the_tree_never_moves_the_document_caret` —— 右键之后：不新开标签、
+  **正文光标一个字节都没动**、选中项不变、`tree_target` 是正确的路径与所属根、弹出层
+  真的打开、`menu_layer_open()` 为真（于是整个客户区都是箭头，含侧栏）；
+- `app::right_click_on_the_tree_gap_opens_a_menu_without_a_target` —— 空白处右键：
+  菜单开、目标为空、`sidebar_open` 为真。
+
+文档同步：SPEC FR-6.1、用户手册 §4.3。
+
 ### F2-4 树行悬停提示：指针停住 700 ms 显示绝对路径
 
 **症状**：树里只画名字。多根、同名文件、深层嵌套时，"这个名字到底在哪个根的哪个
