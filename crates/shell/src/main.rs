@@ -109,6 +109,10 @@ mod editor;
 // `opening_the_root_reads_exactly_one_directory`），而不是靠人读代码。
 // 见模块文档的「与标签栏的位置关系：垂直通道 ≠ 那条水平通道」。
 mod filetree;
+// **切片 F4**：文件树里的「写」操作（新建 / 重命名）—— 名字校验、默认名、大小写
+// 改名的两步计划、真实的写盘出口（`RealOps`）与可数调用的测试替身。
+// 规矩与 `filetree` 的读一侧对称：纯逻辑在本模块，树 / 标签 / 状态栏的接线在 `app`。
+mod tree_ops;
 // **ROADMAP 切片 H（H1–H6）**：编辑器右栏（滚动条 + minimap）的纯几何与桶采样。
 // 零 Win32：`editor_right` 一条公式、桶采样双上界、降级规则都在 `cargo test` 里。
 mod minimap;

@@ -6,6 +6,40 @@
 
 ## [未发布]
 
+### F4-3 文件名的校验与「写盘出口」（新模块 `tree_ops`）
+
+**症状**：这一片开始本应用要**写文件系统**（新建 / 改名），而名字校验、默认名、
+大小写改名、失败原因这些规则原来一条都不存在。
+
+**修法**（新模块 `crates/shell/src/tree_ops.rs`，纯逻辑 + 唯一写盘出口）：
+
+- `validate_name`：空名字 / `.` `..` / `\ / : * ? " < > |` 与控制字符 / 尾随点或空格 /
+  保留设备名（`CON` `NUL` `COM1`…，**带扩展名也算**）/ **135 字符**上限（探索器的口径，
+  不是 NTFS 的 255 —— 两边不一致比两边都窄更让人困惑），每条都有给人看的一句话；
+- `default_names`：`新建文件.txt` → `新建文件 (2).txt`（有扩展名时插在扩展名前）；
+- `rename_plan`：**大小写改名走两步**（`a.txt` → `a.txt.tmp-rename-<pid>` → `A.txt`），
+  并把「第二步失败 → 回滚第一步」写进 `execute`；
+- `FileOps` trait + `RealOps`（`create_new` 不覆盖、rename 前先判目标存在）+
+  `CountingOps`（只记账，测试能断言「非法名字一次盘都没写」）；
+- `OpError`：占用（32/33）/ 路径太长（206/3）/ 拒绝访问（5）/ 已存在（80/183）/ 不存在（2）
+  逐条给中文原因 —— **先看 `raw_os_error` 再看 `ErrorKind`**，因为 206 与 32 在 Rust 侧
+  会被折叠成 `InvalidInput` / `Uncategorized`。
+
+**断言**（6 条，全部在旧代码上红 —— 模块都不存在）：
+
+- `illegal_names_are_rejected_with_a_reason_each`（十一类非法输入 + 五个正常名字）；
+- `default_names_bump_the_counter_until_free`（带扩展名 / 不带扩展名两种）；
+- `case_only_rename_needs_a_temporary_name`（两步 vs 一步；跨目录同名仍一步）；
+- `write_calls_match_the_plan_shape`（1 次 vs 2 次）；
+- `executing_a_two_step_rename_writes_twice_and_rolls_back_on_failure`（第二次失败回滚）；
+- `io_errors_map_to_readable_reasons`（六个 Windows 错误码 → 六句原因）。
+
+> 修这个模块时踩到一个真坑：`Error::from_raw_os_error(206)` 的 `kind()` 是
+> `InvalidInput`，我先按 `ErrorKind` 分派就把"路径太长"归成了"其它" —— 测试立刻抓到，
+> 改成**原始码优先**。
+
+文档同步：用户手册 §4.3（命名规则）。
+
 ### F3-1 文件树右键菜单（第四个弹出层）
 
 **症状**：树里右键没有任何反应 —— 想要"复制这个文件的路径"只能先打开它再用别处的命令。
