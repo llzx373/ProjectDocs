@@ -131,6 +131,7 @@ $null = Register-ObjectEvent -InputObject $proc -EventName ErrorDataReceived -Ac
 $proc.BeginErrorReadLine()
 
 $script:failures = New-Object System.Collections.Generic.List[string]
+$script:skips = New-Object System.Collections.Generic.List[string]
 $script:checks = 0
 $script:hwnd = [IntPtr]::Zero
 $script:scale = 1.0
@@ -168,12 +169,24 @@ function Click-Scale([double]$lx, [double]$ly) {
     [UiCursor]::Click($p.X, $p.Y)
 }
 
+# 抢回前台。
+#
+# `SetForegroundWindow` 在「用户正在操作别的窗口」时会被系统拒绝（而且我们没法问用户
+# 要不要让渡前台）。退路是**点一下自己**：点击是用户级输入，系统允许它激活窗口。
+# 所以顺序是「先礼（SetForegroundWindow / SwitchToThisWindow）→ 后兵（点客户区）」。
 function Ensure-Focus {
-    for ($i = 0; $i -lt 40; $i++) {
+    for ($i = 0; $i -lt 20; $i++) {
         if ([UiCursor]::GetForegroundWindow() -eq $script:hwnd) { return }
         [UiCursor]::Nudge()
         [void][UiCursor]::SetForegroundWindow($script:hwnd)
         [UiCursor]::SwitchToThisWindow($script:hwnd, $true)
+        Start-Sleep -Milliseconds 100
+    }
+    # 还没拿到：点一下正文（正文中间，不碰任何按钮 / 输入条）。
+    $p = To-Screen 300 300
+    [UiCursor]::Click($p.X, $p.Y)
+    for ($i = 0; $i -lt 20; $i++) {
+        if ([UiCursor]::GetForegroundWindow() -eq $script:hwnd) { return }
         Start-Sleep -Milliseconds 100
     }
 }
@@ -238,7 +251,17 @@ function Check([string]$name, [double]$lx, [double]$ly, $wantIbeam, $wantMenu) {
     Park-Scale $lx $ly
     $d = Read-DecisionAt $cx $cy $from
     if (-not $d) {
+        # 再试一次：窗口可能刚被别的窗口盖住、或者真实鼠标还在动（人正用着这台机器）。
+        Ensure-Focus
+        Park-Scale $lx $ly
+        $d = Read-DecisionAt $cx $cy $from
+    }
+    if (-not $d) {
+        # **没收到判据不是通过**：可能是窗口不在前台、光标被子窗口接走，或者这台机器
+        # 正被人操作（真实鼠标在动，应用回报的是那个位置）。如实记成 SKIP，并让整轮
+        # 失败 —— 否则「什么都没测到」会伪装成「全部符合期望」。
         Write-Output ("  SKIP  {0,-40} 没有收到 (client {1},{2}) 的 WM_SETCURSOR" -f $name, $cx, $cy)
+        $script:skips.Add($name)
         return
     }
     $ok = $true
@@ -336,9 +359,14 @@ try {
     Check '预览左侧的正文' 200 $bodyY $true $false
 
     Write-Output ''
-    if ($script:failures.Count -gt 0) {
-        Write-Output ("结果：{0} 项检查，{1} 项不符合期望：" -f $script:checks, $script:failures.Count)
-        $script:failures | ForEach-Object { Write-Output ("  - " + $_) }
+    if ($script:failures.Count -gt 0 -or $script:skips.Count -gt 0) {
+        Write-Output ("结果：{0} 项检查，{1} 项不符合期望，{2} 项没拿到判据：" -f `
+            $script:checks, $script:failures.Count, $script:skips.Count)
+        $script:failures | ForEach-Object { Write-Output ("  - 不符合：" + $_) }
+        $script:skips | ForEach-Object { Write-Output ("  - 没测到：" + $_) }
+        if ($script:skips.Count -gt 0) {
+            Write-Output '（没测到 ≠ 通过：窗口可能不在前台、光标被子窗口接走，或这台机器正被人操作 —— 请让桌面空闲后重跑）'
+        }
         exit 1
     }
     Write-Output ("结果：{0} 项检查全部符合期望。" -f $script:checks)
