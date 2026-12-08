@@ -1122,6 +1122,26 @@ impl Document {
         self.adopt_saved_file_with(path, true)
     }
 
+    /// **F4-5**：磁盘上的改名已经完成 —— 把映射与路径都换到新名字上。
+    ///
+    /// # 与 [`Self::adopt_saved_file`] 的区别（这一点是这个函数存在的理由）
+    ///
+    /// 改名**没有改变任何字节**：文件还是同一份文件，只是换了名字。所以这里：
+    ///
+    /// | 做 | 不做 |
+    /// |---|---|
+    /// | 重开映射（指向新名字，同一份内容） | **不**重置片段树（未保存的编辑仍然有效） |
+    /// | 换 `self.path`（`SaveJob` 用它决定写到哪） | **不**动撤销栈（`Original` 区间仍指向同一批字节） |
+    ///
+    /// 反过来，若改名走 `adopt_saved_file`，片段树会被重置成"磁盘内容"，
+    /// 用户没保存的编辑就静默消失了 —— 那是数据丢失，不是改名。
+    pub fn adopt_renamed_file(&mut self, path: PathBuf) {
+        if let Ok(map) = SegmentedMap::open_with_window(&path, WINDOW_SIZE, None) {
+            self.map = map;
+        }
+        self.path = path;
+    }
+
     /// [`adopt_saved_file`](Self::adopt_saved_file) 的完整版：`keep_undo == false` 时**清空撤销栈**。
     ///
     /// # 为什么另存为必须清空撤销栈（P6 的决定，写在代码里以免被「顺手改回去」）

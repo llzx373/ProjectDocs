@@ -1652,6 +1652,8 @@ enum PromptKind {
     TreeNewFile,
     /// **F4-1**：新建文件夹。
     TreeNewFolder,
+    /// **F4-2**：重命名（预填当前名字；Enter 落盘，Esc 取消）。
+    TreeRename,
 }
 
 impl PromptState {
@@ -1665,6 +1667,8 @@ impl PromptState {
     const NEW_FILE_HINT: &'static str = "新建文件（在当前目录）：";
     /// **F4-1**：新建文件夹的提示语。
     const NEW_FOLDER_HINT: &'static str = "新建文件夹（在当前目录）：";
+    /// **F4-2**：重命名的提示语。
+    const RENAME_HINT: &'static str = "重命名：";
 
     /// 新建一个空的输入条。
     fn new() -> Self {
@@ -1708,7 +1712,7 @@ impl PromptState {
                     self.text.push(ch);
                 }
             }
-            PromptKind::TreeNewFile | PromptKind::TreeNewFolder => {
+            PromptKind::TreeNewFile | PromptKind::TreeNewFolder | PromptKind::TreeRename => {
                 // 文件名：控制字符不进（非法字符留给 `tree_ops::validate_name` 在
                 // 提交时说清楚 —— 输入时就吞掉会让用户以为键盘坏了）。
                 if ch.is_control() || self.text.chars().count() >= 200 {
@@ -1758,6 +1762,7 @@ impl PromptState {
             PromptKind::TreeFilter => Self::FILTER_HINT,
             PromptKind::TreeNewFile => Self::NEW_FILE_HINT,
             PromptKind::TreeNewFolder => Self::NEW_FOLDER_HINT,
+            PromptKind::TreeRename => Self::RENAME_HINT,
         };
         let mut s = String::with_capacity(hint.len() + self.text.len() + 32);
         s.push_str(hint);
@@ -1768,6 +1773,7 @@ impl PromptState {
                 PromptKind::TreeFilter => "（输入片段，边打边过滤；Enter 保留，Esc 清空）",
                 PromptKind::TreeNewFile => "（输入文件名，Enter 创建，Esc 取消）",
                 PromptKind::TreeNewFolder => "（输入文件夹名，Enter 创建，Esc 取消）",
+                PromptKind::TreeRename => "（输入新名字，Enter 改名，Esc 取消）",
             });
         } else {
             s.push_str(&self.text);
@@ -2449,6 +2455,8 @@ pub struct WindowRun {
     /// 它必须在**打开输入条的那一刻**定下来：用户打字期间树可能被外部事件刷新，
     /// 而「新建在哪里」不该跟着变。
     tree_new_parent: Option<std::path::PathBuf>,
+    /// **F4-2**：正在重命名的源路径（打开输入条时定下来；提交时用它算目标）。
+    tree_rename_from: Option<std::path::PathBuf>,
     /// **F3-1**：树里右键点中的那一项（菜单动作的作用对象）。
     ///
     /// # 为什么不直接用 `tree_selected`
@@ -12697,6 +12705,7 @@ pub fn run_window(
         tree_scroll: 0,
         tree_filter: String::new(),
         tree_new_parent: None,
+        tree_rename_from: None,
         tree_target: None,
         sidebar_open: false,
         // **批次 2.4**：启动时**没有**最近文件（连 `recent::load` 都没调）——
@@ -17966,6 +17975,8 @@ pub enum ScrollOp {
     /// 为什么不在 `prompt_char` 里直接改 `run.tree_filter`：那个函数只有 `AppState`
     /// （窗口过程没有 `&mut WindowRun`）。走邮箱与其它「输入 → 主线程状态」同一条路。
     TreeFilterChanged,
+    /// **F4-2**：重命名右键目标（预填当前名字，开输入条）。
+    TreeRename,
     /// **F4-1**：新建文件 / 文件夹（`is_dir = false/true`）—— 在目标目录里开输入条。
     TreeNewEntry {
         /// 建目录（`true`）还是建空文件（`false`）。
@@ -20992,6 +21003,8 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
         ScrollOp::TreeContext(action) => tree_context_action(hwnd, run, action),
         // **F4-1**：新建文件 / 文件夹（在目标目录里开输入条）。
         ScrollOp::TreeNewEntry { is_dir } => tree_new_entry(hwnd, run, is_dir),
+        // **F4-2**：重命名（预填当前名字）。
+        ScrollOp::TreeRename => tree_rename_entry(hwnd, run),
         ScrollOp::TreeExpand(expand) => tree_expand(hwnd, run, expand),
         ScrollOp::TreeActivate => tree_activate(hwnd, run),
         ScrollOp::FocusSidebar => focus_sidebar(hwnd, run),
@@ -26234,6 +26247,8 @@ fn confirm_prompt(hwnd: HWND, run: &mut WindowRun) {
         // **F4-1**：新建文件 / 文件夹（校验 → 建盘 → 刷新 → 选中）。
         PromptKind::TreeNewFile => confirm_tree_new(hwnd, run, false, &text),
         PromptKind::TreeNewFolder => confirm_tree_new(hwnd, run, true, &text),
+        // **F4-2**：重命名（校验 → 查冲突 → 两步/一步改名 → 树与标签同步）。
+        PromptKind::TreeRename => confirm_tree_rename(hwnd, run, &text),
     }
 }
 
@@ -28719,6 +28734,142 @@ fn tree_reveal_in_explorer(hwnd: HWND, run: &mut WindowRun, target: &TreeTarget)
     invalidate(hwnd, DirtyRegion::status_only());
 }
 
+/// **F4-2**：右键「重命名」—— 预填当前名字，打开输入条。
+///
+/// 只允许文件与**非根**目录：工作区根的路径是会话与监听的一部分，在树里改它的
+/// 名字会让"根指向哪里"这件事静默变化（正确做法是先移除根，再用新路径加回来）。
+fn tree_rename_entry(hwnd: HWND, run: &mut WindowRun) {
+    let Some(target) = run.tree_target.clone() else {
+        set_save_status(Some("先在文件树里选中要重命名的项".to_string()));
+        repaint_status_bar(hwnd);
+        return;
+    };
+    if target.is_root {
+        set_save_status(Some("工作区根不能从树里重命名（先移除根再用新路径加回来）".to_string()));
+        repaint_status_bar(hwnd);
+        return;
+    }
+    let Some(name) = target
+        .path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+    else {
+        set_save_status(Some("这一项没有名字，无法重命名".to_string()));
+        repaint_status_bar(hwnd);
+        return;
+    };
+    run.tree_rename_from = Some(target.path.clone());
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.prompt = Some(PromptState::with_kind(PromptKind::TreeRename, name));
+            s.pending = DirtyRegion::body_only();
+        }
+    });
+    invalidate(hwnd, DirtyRegion::body_only());
+}
+
+/// **F4-2**：输入条按 Enter —— 改名（大小写改名走 `tree_ops::rename_plan` 的两步）。
+///
+/// # 顺序
+///
+/// 1. 校验名字（非法 = 一次盘都不写）；
+/// 2. 与原名完全相同 → 当作取消（顺手刷新一下树）；
+/// 3. 目标已存在且**不是**大小写改名 → 说清冲突的那个名字；
+/// 4. `tree_ops::execute`（`rename_plan` 决定一步还是两步），失败给原因；
+/// 5. 成功：**先让打开缓冲改认新路径**（F4-5），再刷新树并选中新项。
+fn confirm_tree_rename(hwnd: HWND, run: &mut WindowRun, raw_name: &str) {
+    let name = raw_name.trim().to_string();
+    let Some(from) = run.tree_rename_from.clone() else {
+        set_save_status(Some("重命名的源丢了（请重新右键重命名）".to_string()));
+        repaint_status_bar(hwnd);
+        close_prompt(hwnd);
+        return;
+    };
+    if let Err(error) = crate::tree_ops::validate_name(&name) {
+        set_prompt_notice(hwnd, error.message().to_string());
+        return;
+    }
+    let Some(parent) = from.parent() else {
+        set_save_status(Some("这一项没有所在目录，无法重命名".to_string()));
+        repaint_status_bar(hwnd);
+        return;
+    };
+    let to = parent.join(&name);
+    if to == from {
+        // 名字没变：等同于取消（但让用户看到"确实没改"）。
+        close_prompt(hwnd);
+        run.tree_rename_from = None;
+        set_save_status(Some("名字没有变化".to_string()));
+        repaint_status_bar(hwnd);
+        return;
+    }
+    // 大小写改名时 `to` 与 `from` 指向同一个文件 —— 那不是冲突。
+    let case_only = from
+        .file_name()
+        .and_then(|n| n.to_str())
+        .zip(to.file_name().and_then(|n| n.to_str()))
+        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+    if !case_only && to.exists() {
+        set_prompt_notice(hwnd, format!("同名文件已存在：{name}"));
+        return;
+    }
+    // **F4-5**：目标路径已被另一个打开文档占着 → 在**改盘之前**就拒绝。
+    if let Some(index) = run.documents.position_of(&to) {
+        let occupied_by_same = run
+            .documents
+            .position_of(&from)
+            .is_some_and(|from_index| from_index == index);
+        if !occupied_by_same {
+            let label = run
+                .documents
+                .buffers()
+                .get(index)
+                .map(|b| b.file_name().to_string())
+                .unwrap_or_else(|| name.clone());
+            set_prompt_notice(hwnd, format!("{label} 已经打开着，不能再占用这个名字"));
+            return;
+        }
+    }
+    let plan = crate::tree_ops::Plan::Rename {
+        from: from.clone(),
+        to: to.clone(),
+        step: crate::tree_ops::rename_plan(&from, &to),
+    };
+    match crate::tree_ops::execute(&plan, &crate::tree_ops::RealOps) {
+        Ok(()) => {
+            close_prompt(hwnd);
+            run.tree_rename_from = None;
+            // **F4-5**：标签跟着改名（`adopt_renamed_path` 在上面已经排除了冲突）。
+            match run.documents.adopt_renamed_path(&from, &to) {
+                Ok(true) => {
+                    refresh_tabs(run);
+                    refresh_title(hwnd, run);
+                }
+                Ok(false) => {}
+                Err(_) => {
+                    // 理论上到不了这里（上面已经拒绝过）；真到了也只是标签没跟走。
+                }
+            }
+            refresh_tree_roots(hwnd, run, None);
+            select_tree_path(hwnd, run, &to);
+            set_save_status(Some(format!(
+                "已重命名：{} → {}",
+                from.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                name
+            )));
+            repaint_status_bar(hwnd);
+            invalidate(hwnd, DirtyRegion::whole());
+        }
+        Err(error) => {
+            // **F4-6**：原因留在输入条上（可就地改名重试）+ 状态栏一行。
+            set_prompt_notice(hwnd, error.message());
+            set_save_status(Some(format!("重命名失败：{}", error.message())));
+            repaint_status_bar(hwnd);
+        }
+    }
+}
 /// **F4-1**：新建文件 / 文件夹 —— 在目标目录里打开输入条（预填一个不冲突的默认名）。
 ///
 /// # 目标目录怎么定
@@ -32123,6 +32274,7 @@ mod tests {
             tree_scroll: 0,
         tree_filter: String::new(),
         tree_new_parent: None,
+        tree_rename_from: None,
         tree_target: None,
             sidebar_open: false,
             // **批次 2.4**：测试里也不读最近文件 —— 与启动路径同一个初值。
@@ -33797,6 +33949,112 @@ mod tests {
             "新项成为选中项"
         );
         assert_eq!(run.tree_new_parent, None, "目标目录用完就清掉");
+        drop(gate);
+    }
+
+    /// **F4-2 / F4-5**：重命名一个**已打开**的文档 → 磁盘改名、标签与保存目标一起换。
+    ///
+    /// 旧代码上红：树里没有重命名入口；标签也只会记着旧路径。
+    #[test]
+    fn renaming_an_open_document_updates_the_tab_path_and_save_target() {
+        let gate = with_cell_test();
+        let _fs = crate::filetree::real_fs_lock();
+        let root = projectdocs_testutil::TempDir::new("shell/app", "tree-rename");
+        let old = root.write("before.txt", b"hello\n");
+        let mut run = run_with_one_document(&projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "tree-rename-source",
+            ".txt",
+            b"s\n",
+        ));
+        run.workspace = crate::workspace::Workspace::new(root.path());
+        run.sidebar_open = true;
+        let mut tree = crate::filetree::Tree::new(root.path().to_path_buf());
+        tree.open(&crate::filetree::RealFs);
+        run.tree = Some(tree);
+        // 打开那个文件（它就是活动文档）。
+        open_into_window(hwnd_null(), &mut run, &old.to_string_lossy(), false, false, None, true);
+        assert_eq!(run.documents.active().unwrap().path(), old.as_path());
+
+        run.tree_target = Some(TreeTarget {
+            path: old.clone(),
+            is_dir: false,
+            is_root: false,
+            root: root.path().to_path_buf(),
+            expanded: false,
+        });
+        tree_rename_entry(hwnd_null(), &mut run);
+        let prefilled = with_cell(|c| {
+            c.state
+                .as_ref()
+                .and_then(|s| s.prompt.as_ref())
+                .map(|p| (p.kind, p.text.clone()))
+        })
+        .expect("输入条开着");
+        assert_eq!(prefilled, (PromptKind::TreeRename, "before.txt".to_string()));
+
+        confirm_tree_rename(hwnd_null(), &mut run, "after.txt");
+        let new = root.path().join("after.txt");
+        assert!(new.exists(), "磁盘上要真的改名");
+        assert!(!old.exists(), "旧名字不能留下一个空壳");
+        let buffer = run.documents.active().unwrap();
+        assert_eq!(buffer.path(), new.as_path(), "标签指向新路径");
+        assert_eq!(
+            buffer.doc().map(|d| d.path().to_path_buf()),
+            Some(new.clone()),
+            "**保存目标**也必须是新路径（否则下一次 Ctrl+S 会写回旧名字）"
+        );
+        assert_eq!(
+            run.tree_selected_path.as_deref(),
+            Some(new.as_path()),
+            "树里选中改名后的那一项"
+        );
+        drop(gate);
+    }
+
+    /// **F4-2**：重命名撞上已存在的名字 → 说清冲突，磁盘不动。
+    #[test]
+    fn rename_into_an_existing_name_says_which_file_conflicts() {
+        let gate = with_cell_test();
+        let _fs = crate::filetree::real_fs_lock();
+        let root = projectdocs_testutil::TempDir::new("shell/app", "tree-rename-conflict");
+        let from = root.write("one.txt", b"1\n");
+        root.write("two.txt", b"2\n");
+        let mut run = run_with_one_document(&projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "tree-rename-conflict-source",
+            ".txt",
+            b"s\n",
+        ));
+        run.workspace = crate::workspace::Workspace::new(root.path());
+        run.sidebar_open = true;
+        let mut tree = crate::filetree::Tree::new(root.path().to_path_buf());
+        tree.open(&crate::filetree::RealFs);
+        run.tree = Some(tree);
+        run.tree_target = Some(TreeTarget {
+            path: from.clone(),
+            is_dir: false,
+            is_root: false,
+            root: root.path().to_path_buf(),
+            expanded: false,
+        });
+        tree_rename_entry(hwnd_null(), &mut run);
+        confirm_tree_rename(hwnd_null(), &mut run, "two.txt");
+
+        let notice = with_cell(|c| {
+            c.state
+                .as_ref()
+                .and_then(|s| s.prompt.as_ref())
+                .and_then(|p| p.notice.clone())
+        })
+        .expect("冲突要说明");
+        assert!(notice.contains("two.txt"), "原因里要有那个冲突的名字：{notice}");
+        assert!(from.exists(), "源文件还在");
+        assert_eq!(
+            std::fs::read(root.path().join("two.txt")).unwrap(),
+            b"2\n",
+            "目标文件不能被覆盖"
+        );
         drop(gate);
     }
 

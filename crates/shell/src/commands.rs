@@ -150,6 +150,8 @@ pub enum Command {
     /// 没目标就用第一个工作区根。
     TreeNewFile,
     TreeNewFolder,
+    /// **F4-2**：重命名右键目标（预填当前名字，走顶部输入条）。
+    TreeRename,
     TreeCopyPath,
     TreeCopyRelativePath,
     TreeRevealInExplorer,
@@ -448,7 +450,7 @@ pub fn meta(command: Command) -> &'static CommandMeta {
 /// 这里保留它只是为了菜单显示（`key` 是 `None`，见 [`Command::Quit`] 的条目）。
 // 表长与 `every_command_is_in_the_table_exactly_once` 的清单必须同数 ——
 // 增加命令时两处一起改（编译期就能发现漏了表项）。
-static TABLE: [CommandMeta; 104] = [
+static TABLE: [CommandMeta; 105] = [
     CommandMeta {
         command: Command::SaveEncodingUtf8,
         label: "保存格式：编码 UTF-8",
@@ -902,6 +904,14 @@ static TABLE: [CommandMeta; 104] = [
     CommandMeta {
         command: Command::TreeNewFolder,
         label: "新建文件夹",
+        accel: "",
+        key: None,
+        in_search_only: false,
+    },
+    // **F4-2**：重命名（同样没有加速键：它作用于右键目标）。
+    CommandMeta {
+        command: Command::TreeRename,
+        label: "重命名",
         accel: "",
         key: None,
         in_search_only: false,
@@ -1415,6 +1425,8 @@ pub fn enabled(command: Command, ctx: &CommandContext) -> bool {
         Command::TreeOpen => ctx.tree_has_target,
         // **F4-1**：新建只要有工作区就有意义（没右键过就建在第一个根里）。
         Command::TreeNewFile | Command::TreeNewFolder => ctx.sidebar_open && ctx.has_workspace,
+        // **F4-2**：重命名要有目标，且**根不能改名**（根是会话与监听的一部分）。
+        Command::TreeRename => ctx.tree_has_target && !ctx.tree_target_is_root,
         Command::TreeOpenPurePreview | Command::TreeCopyPath | Command::TreeCopyRelativePath => {
             ctx.tree_has_target && !ctx.tree_target_is_dir
         }
@@ -1547,6 +1559,13 @@ pub fn disabled_reason(command: Command, ctx: &CommandContext) -> Option<&'stati
         // **F3-3**：树右键八项的原因 —— 每一句都告诉用户「先做什么」。
         // **F4-1**：新建只在「树开着 + 有工作区」时可用。
         Command::TreeNewFile | Command::TreeNewFolder => "文件树没开（Ctrl+B 打开）",
+        Command::TreeRename => {
+            if !ctx.tree_has_target {
+                "先在文件树里右键选一项"
+            } else {
+                "工作区根不能从树里重命名"
+            }
+        }
         Command::TreeOpen
         | Command::TreeOpenPurePreview
         | Command::TreeCopyPath
@@ -1728,6 +1747,8 @@ impl Command {
             // **F4-1**：新建两项（参数是 is_dir）。
             Command::TreeNewFile => vec![ScrollOp::TreeNewEntry { is_dir: false }],
             Command::TreeNewFolder => vec![ScrollOp::TreeNewEntry { is_dir: true }],
+            // **F4-2**：重命名。
+            Command::TreeRename => vec![ScrollOp::TreeRename],
             Command::TreeOpenPurePreview => {
                 vec![ScrollOp::TreeContext(TreeContextAction::OpenPurePreview)]
             }
@@ -1993,7 +2014,7 @@ mod tests {
         // **切片 G3**：91 → 92（纯预览页）。
         // **F1-5**：92 → 93（在文件树中定位）。
         // **F3-3**：94 → 102（树右键八项）。
-        assert_eq!(TABLE.len(), 104);
+        assert_eq!(TABLE.len(), 105);
         let mut seen = Vec::new();
         for m in table() {
             assert!(
@@ -2068,6 +2089,7 @@ mod tests {
                     | Command::TreeOpenPurePreview
                     | Command::TreeNewFile
                     | Command::TreeNewFolder
+                    | Command::TreeRename
                     | Command::TreeCopyPath
                     | Command::TreeCopyRelativePath
                     | Command::TreeRevealInExplorer
@@ -2160,6 +2182,7 @@ mod tests {
             Command::TreeOpenPurePreview,
             Command::TreeNewFile,
             Command::TreeNewFolder,
+            Command::TreeRename,
             Command::TreeCopyPath,
             Command::TreeCopyRelativePath,
             Command::TreeRevealInExplorer,

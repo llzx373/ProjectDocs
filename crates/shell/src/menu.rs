@@ -680,7 +680,7 @@ pub const TREE_CONTEXT_MENU: usize = MENUS.len() + 3;
 pub fn tree_context_rows(ctx: &CommandContext) -> Vec<PopupRow> {
     let groups: [&[Command]; 5] = [
         // **F4-1**：写盘的一组建在最上面（"新建"是这一片最常被点的两项）。
-        &[Command::TreeNewFile, Command::TreeNewFolder],
+        &[Command::TreeNewFile, Command::TreeNewFolder, Command::TreeRename],
         &[Command::TreeOpen, Command::TreeOpenPurePreview],
         &[Command::TreeCopyPath, Command::TreeCopyRelativePath],
         &[Command::TreeRevealInExplorer, Command::TreeAddAsRoot],
@@ -1393,8 +1393,12 @@ mod tests {
         let gap = tree_context_rows(&base);
         assert_eq!(
             gap.iter().filter(|r| r.command.is_some()).count(),
-            10,
-            "十项始终在菜单里（八项只读 + F4-1 的新建两项；禁用比消失更容易理解）"
+            11,
+            "十一项始终在菜单里（八项只读 + 新建两项 + 重命名；禁用比消失更容易理解）"
+        );
+        assert!(
+            !enabled_of(&gap, Command::TreeRename),
+            "没有目标就没有可重命名的项"
         );
         assert!(
             enabled_of(&gap, Command::TreeNewFile),

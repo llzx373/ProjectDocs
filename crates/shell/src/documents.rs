@@ -464,6 +464,11 @@ impl Documents {
         }
         let buffer = &mut self.buffers[index];
         buffer.set_path(to.to_path_buf());
+        // **F4-5（关键）**：`Document` 自己的路径是 `SaveJob` 的写入目标 ——
+        // 只改 `Buffer::path` 会让「标签显示新名字、Ctrl+S 写回旧名字」。
+        if let Some(doc) = buffer.opened.doc.as_mut() {
+            doc.adopt_renamed_file(to.to_path_buf());
+        }
         // 监听基线也要换成新路径的指纹，否则下一次 `poll` 会报一次假的外部改动。
         buffer.watch.rebless(to);
         buffer.external = crate::reload::ExternalState::default();
