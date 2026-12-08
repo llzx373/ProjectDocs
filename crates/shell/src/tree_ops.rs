@@ -348,6 +348,83 @@ pub fn delete_path(path: &Path, permanent: bool, ops: &impl DeleteOps) -> Result
     ops.delete(path, permanent)
 }
 
+/// **F5-4**：一次删除的**结果清单**（成功哪些、失败哪些、每条为什么）。
+///
+/// # 为什么它不是 `Result<(), OpError>`
+///
+/// 批量删除（F6 的多选）会**部分成功**：5 个里删掉 4 个、1 个被占用。此时回一个
+/// `Err` 等于对用户说"什么都没成"，回 `Ok` 又等于说"全成了"。结果清单是唯一诚实的
+/// 形状，而且它让"成功 N / 失败 M + 每条原因"这句话有地方可算。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeleteReport {
+    /// 真的删掉了的。
+    pub done: Vec<PathBuf>,
+    /// 失败的（路径 + 原因）。
+    pub failed: Vec<(PathBuf, OpError)>,
+}
+
+impl DeleteReport {
+    /// 一条都没失败吗。
+    pub fn all_ok(&self) -> bool {
+        self.failed.is_empty()
+    }
+
+    /// 状态栏那一句话（成功 N / 失败 M + 前几条原因）。
+    ///
+    /// 原因只列**前三条**：状态栏是一行，列满十项会让"删了几个"这件事本身被挤掉；
+    /// 剩下的用「等 M 项」收尾 —— 用户能从树里看到哪些还在。
+    pub fn summary(&self, permanent: bool) -> String {
+        let done = self.done.len();
+        let failed = self.failed.len();
+        if failed == 0 {
+            return if permanent {
+                format!("已永久删除 {done} 项（不可从回收站还原）")
+            } else {
+                format!("已删除 {done} 项（可从回收站还原）")
+            };
+        }
+        let mut text = if done == 0 {
+            format!("删除失败：{failed} 项")
+        } else {
+            format!("删除完成：成功 {done} 项，失败 {failed} 项")
+        };
+        text.push_str("；原因：");
+        for (index, (path, error)) in self.failed.iter().take(3).enumerate() {
+            if index > 0 {
+                text.push('、');
+            }
+            text.push_str(&format!("{}（{}）", display_name(path), error.message()));
+        }
+        if failed > 3 {
+            text.push_str(&format!(" 等 {failed} 项"));
+        }
+        text
+    }
+}
+
+/// **F5-4**：删一组路径，逐条记账（某个失败不会中断其余的）。
+pub fn delete_many(
+    paths: &[PathBuf],
+    permanent: bool,
+    ops: &impl DeleteOps,
+) -> DeleteReport {
+    let mut report = DeleteReport::default();
+    for path in paths {
+        match ops.delete(path, permanent) {
+            Ok(()) => report.done.push(path.clone()),
+            Err(error) => report.failed.push((path.clone(), error)),
+        }
+    }
+    report
+}
+
+/// 路径最后一段（状态栏里只写名字，整条路径会把"成功 N 失败 M"挤掉）。
+pub fn display_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
 /// **F4**：一次操作的完整计划（纯数据；`app` 照着执行，测试照着断言）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Plan {
@@ -592,6 +669,80 @@ mod tests {
         assert_eq!(ops.calls.get(), 3, "失败之后还要走一次回滚");
     }
 
+    /// **F5-4**：删除清单 —— 部分成功要说清"成功几个、失败几个、为什么"。
+    #[test]
+    fn delete_many_reports_success_and_failure_per_path() {
+        use std::cell::RefCell;
+        #[derive(Default)]
+        struct Recording {
+            calls: RefCell<Vec<PathBuf>>,
+            fail_for: Vec<&'static str>,
+        }
+        impl DeleteOps for Recording {
+            fn delete(&self, path: &Path, _permanent: bool) -> Result<(), OpError> {
+                self.calls.borrow_mut().push(path.to_path_buf());
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if self.fail_for.contains(&name) {
+                    Err(OpError::InUse)
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        let paths = vec![
+            PathBuf::from("C:\\p\\ok1.txt"),
+            PathBuf::from("C:\\p\\busy.txt"),
+            PathBuf::from("C:\\p\\ok2.txt"),
+        ];
+        let ops = Recording {
+            fail_for: vec!["busy.txt"],
+            ..Default::default()
+        };
+        let report = delete_many(&paths, false, &ops);
+        assert_eq!(ops.calls.borrow().len(), 3, "失败的也要继续删后面的");
+        assert_eq!(report.done.len(), 2);
+        assert_eq!(report.failed.len(), 1);
+        assert!(!report.all_ok());
+
+        let text = report.summary(false);
+        assert!(text.contains("成功 2 项"), "{text}");
+        assert!(text.contains("失败 1 项"), "{text}");
+        assert!(text.contains("busy.txt"), "要写出是哪一项：{text}");
+        assert!(text.contains("被别的程序占用"), "要写出原因：{text}");
+
+        // 全成功：一句话说清并给"可还原"的提示。
+        let ok = delete_many(&paths[..1], false, &Recording::default());
+        assert!(ok.all_ok());
+        assert_eq!(ok.summary(false), "已删除 1 项（可从回收站还原）");
+        assert_eq!(ok.summary(true), "已永久删除 1 项（不可从回收站还原）");
+
+        // 全失败。
+        let all_failed = delete_many(
+            &[PathBuf::from("C:\\p\\a.txt")],
+            false,
+            &Recording {
+                fail_for: vec!["a.txt"],
+                ..Default::default()
+            },
+        );
+        assert_eq!(all_failed.done.len(), 0);
+        assert!(all_failed.summary(false).starts_with("删除失败：1 项"), "{}", all_failed.summary(false));
+
+        // 超过三条原因时收尾成「等 N 项」—— 状态栏只有一行。
+        let many: Vec<PathBuf> = (0..5).map(|i| PathBuf::from(format!("C:\\p\\f{i}.txt"))).collect();
+        let names: Vec<&'static str> = vec!["f0.txt", "f1.txt", "f2.txt", "f3.txt", "f4.txt"];
+        let report = delete_many(
+            &many,
+            false,
+            &Recording {
+                fail_for: names,
+                ..Default::default()
+            },
+        );
+        let text = report.summary(false);
+        assert!(text.contains("等 5 项"), "超过三条要收尾：{text}");
+    }
     /// **F5-1**：删除走 `DeleteOps` —— 替身记下"删了什么、进不进回收站"。
     #[test]
     fn delete_path_asks_the_ops_layer_with_the_right_mode() {

@@ -28986,8 +28986,8 @@ fn confirm_tree_delete(hwnd: HWND, run: &mut WindowRun) {
 
 /// **F5-2**：删除的执行体（`DeleteOps` 当参数传 —— 测试用它换掉真实回收站调用）。
 ///
-/// 成功之后：关输入条、刷新树、清掉右键目标与待确认状态、状态栏一行
-/// （进回收站的加一句"可从回收站还原"）。
+/// **F5-4**：结果走 [`crate::tree_ops::DeleteReport`]，状态栏一句话写清
+/// 「成功 N / 失败 M + 每条原因」；进回收站的那条再补「可从回收站还原」。
 fn perform_tree_delete(
     hwnd: HWND,
     run: &mut WindowRun,
@@ -28995,7 +28995,12 @@ fn perform_tree_delete(
     permanent: bool,
     ops: &impl crate::tree_ops::DeleteOps,
 ) -> Result<(), crate::tree_ops::OpError> {
-    let result = crate::tree_ops::delete_path(path, permanent, ops);
+    let report = crate::tree_ops::delete_many(&[path.to_path_buf()], permanent, ops);
+    let result = if report.all_ok() {
+        Ok(())
+    } else {
+        Err(report.failed[0].1)
+    };
     match &result {
         Ok(()) => {
             close_prompt(hwnd);
@@ -29008,19 +29013,12 @@ fn perform_tree_delete(
                 refresh_tabs(run);
             }
             refresh_tree_roots(hwnd, run, None);
-            set_save_status(Some(if permanent {
-                format!("已永久删除：{}", display_name(path))
-            } else {
-                format!(
-                    "已删除 {}（可从回收站还原）",
-                    display_name(path)
-                )
-            }));
+            set_save_status(Some(report.summary(permanent)));
             invalidate(hwnd, DirtyRegion::whole());
         }
         Err(error) => {
             set_prompt_notice(hwnd, error.message());
-            set_save_status(Some(format!("删除失败：{}", error.message())));
+            set_save_status(Some(report.summary(permanent)));
             invalidate(hwnd, DirtyRegion::status_only());
         }
     }
@@ -34449,6 +34447,14 @@ mod tests {
         );
         assert!(run.tree_target.is_none(), "删完清掉右键目标");
         assert!(run.tree_delete_pending.is_none());
+        // **F5-4**：状态栏说的是一句清单，而不是"删了某某"。
+        let status = with_cell(|c| {
+            c.state
+                .as_ref()
+                .and_then(|s| s.save_status.clone())
+                .unwrap_or_default()
+        });
+        assert_eq!(status, "已删除 1 项（可从回收站还原）", "实际：{status}");
         drop(gate);
     }
 
