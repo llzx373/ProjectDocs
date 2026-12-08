@@ -4838,6 +4838,19 @@ fn apply_setting_live(
             crate::traverse::set_respect_gitignore(*on);
             rebuild_tree_now(hwnd, run);
         }
+        // **F2-3**：排序方向 / 目录优先 —— 与 `respect_gitignore` 同一条路：
+        // 翻开关 + 丢掉重建（排序是在**读目录时**做的，光改开关不会让已读的层重新排）。
+        ("tree.sort", Value::Enum(name)) => {
+            crate::filetree::set_sort_order(match *name {
+                "name_desc" => crate::filetree::SortOrder::NameDesc,
+                _ => crate::filetree::SortOrder::NameAsc,
+            });
+            rebuild_tree_now(hwnd, run);
+        }
+        ("tree.sort_dirs_first", Value::Bool(on)) => {
+            crate::filetree::set_sort_dirs_first(*on);
+            rebuild_tree_now(hwnd, run);
+        }
 
         ("outline.max_bytes", Value::Int(n)) => crate::outline::set_max_bytes_mb(*n as usize),
         // **P4**：链式查询的预算。
@@ -12539,6 +12552,11 @@ pub fn run_window(
     crate::traverse::set_respect_gitignore(prefs.respect_gitignore);
     crate::outline::set_max_bytes_mb(prefs.outline_max_bytes_mb);
     crate::filetree::set_show_hidden(prefs.show_hidden);
+    crate::filetree::set_sort_order(match prefs.tree_sort.as_str() {
+        "name_desc" => crate::filetree::SortOrder::NameDesc,
+        _ => crate::filetree::SortOrder::NameAsc,
+    });
+    crate::filetree::set_sort_dirs_first(prefs.tree_sort_dirs_first);
     crate::keymap::set_custom(&prefs.keymap_custom);
     crate::keymap::set_preset(crate::keymap::Preset::from_key(prefs.keymap_preset));
     trace.mark("runtime_prefs_applied");
@@ -27969,9 +27987,9 @@ fn refresh_tree(run: &mut WindowRun) {
     if !run.sidebar_open {
         return;
     }
-    let Some(tree) = run.tree.as_ref() else {
+    if run.tree.is_none() {
         return;
-    };
+    }
     let (w, h) = client_size(run.hwnd);
     let scale = projectdocs_platform::dpi_scale(run.hwnd);
     let width = crate::filetree::panel_width(w, scale);
@@ -30019,6 +30037,10 @@ struct RuntimePrefs {
     project_max_files: usize,
     project_max_bytes_mb: usize,
     respect_gitignore: bool,
+    /// **F2-3**：树的排序方向（`name` / `name_desc`）。
+    tree_sort: String,
+    /// **F2-3**：目录是否排在文件前面。
+    tree_sort_dirs_first: bool,
     outline_max_bytes_mb: usize,
     show_hidden: bool,
     keymap_custom: String,
@@ -30071,6 +30093,8 @@ impl Default for RuntimePrefs {
             project_max_files: crate::chain::MAX_FILES_SCANNED,
             project_max_bytes_mb: 1,
             respect_gitignore: true,
+            tree_sort: "name".to_string(),
+            tree_sort_dirs_first: true,
             outline_max_bytes_mb: 1,
             show_hidden: false,
             keymap_custom: String::new(),
@@ -30217,6 +30241,16 @@ fn startup_prefs() -> RuntimePrefs {
         project_max_bytes_mb: crate::settings_schema::int_or(&settings, "search.project_max_bytes", 1)
             .clamp(1, 64) as usize,
         respect_gitignore: crate::settings_schema::bool_or(&settings, "tree.respect_gitignore", true),
+        // **F2-3**：树的排序（缺省按名字、目录优先）。
+        tree_sort: settings
+            .get("tree.sort")
+            .unwrap_or("name")
+            .to_string(),
+        tree_sort_dirs_first: crate::settings_schema::bool_or(
+            &settings,
+            "tree.sort_dirs_first",
+            true,
+        ),
         outline_max_bytes_mb: crate::settings_schema::int_or(&settings, "outline.max_bytes", 1)
             .clamp(1, 64) as usize,
         show_hidden: crate::settings_schema::bool_or(&settings, "sidebar.show_hidden", false),
@@ -32694,6 +32728,69 @@ mod tests {
         cancel_prompt(hwnd_null(), &mut run);
         assert!(run.tree_filter.is_empty());
         assert_eq!(tree_view_count(&run), 4, "根 + 三个文件");
+        drop(gate);
+    }
+
+    /// **F2-3**：改 `tree.sort` 之后树当场按新顺序重建。
+    ///
+    /// 旧代码上红：`Tree` 只有一种顺序，`tree.sort` 这个键不存在。
+    #[test]
+    fn changing_tree_sort_rebuilds_the_open_sidebar_in_the_new_order() {
+        let gate = with_cell_test();
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                crate::filetree::set_sort_order(crate::filetree::SortOrder::NameAsc);
+                crate::filetree::set_sort_dirs_first(true);
+            }
+        }
+        let _guard = Guard;
+        let _fs = crate::filetree::real_fs_lock();
+        let root = projectdocs_testutil::TempDir::new("shell/app", "tree-sort");
+        root.write("alpha.txt", b"a\n");
+        root.write("zulu.txt", b"z\n");
+        let mut run = run_with_one_document(&projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "tree-sort-source",
+            ".txt",
+            b"s\n",
+        ));
+        run.workspace = crate::workspace::Workspace::new(root.path());
+        let hwnd = run.hwnd;
+        run.tree = Some(tree_for_workspace(&run));
+        run.sidebar_open = true;
+        run.tree
+            .as_mut()
+            .unwrap()
+            .open(&crate::filetree::RealFs);
+        let ascending: Vec<String> = run
+            .tree
+            .as_ref()
+            .unwrap()
+            .rows(usize::MAX)
+            .iter()
+            .filter(|row| row.depth > 0)
+            .map(|row| row.name.clone())
+            .collect();
+        assert_eq!(ascending, vec!["alpha.txt", "zulu.txt"]);
+
+        let spec = crate::settings_schema::spec("tree.sort").expect("spec 必须在");
+        apply_setting_live(
+            hwnd,
+            &mut run,
+            spec,
+            &crate::settings_schema::Value::Enum("name_desc"),
+        );
+        let descending: Vec<String> = run
+            .tree
+            .as_ref()
+            .expect("侧边栏开着时改排序必须当场重建")
+            .rows(usize::MAX)
+            .iter()
+            .filter(|row| row.depth > 0)
+            .map(|row| row.name.clone())
+            .collect();
+        assert_eq!(descending, vec!["zulu.txt", "alpha.txt"], "倒序生效");
         drop(gate);
     }
 

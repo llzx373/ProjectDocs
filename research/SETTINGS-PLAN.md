@@ -230,7 +230,7 @@
    `trim_trailing_whitespace_on_save` / `ensure_final_newline`、
    `auto_save`（off / after_delay / on_focus_lost）/ `auto_save_ms`（立即生效）。
 4. **P4 搜索/侧栏/标签**。
-   **✅ 已实现（20 项；切片 G 后又加 3 项预览键，`auto_indent` 接线后页面现在共 56 项可改）**：`recent.max`（最近文件条数）、`tree.refresh_on_activate`
+   **✅ 已实现（20 项；切片 G 后又加 3 项预览键，`auto_indent` 接线后页面现在共 58 项可改（F2-3 加了 `tree.sort` / `tree.sort_dirs_first`））**：`recent.max`（最近文件条数）、`tree.refresh_on_activate`
    （切回窗口刷新文件树）、`search.default_case_sensitive` / `default_whole_word` /
    `default_regex`（新搜索默认值）、`tabs.close_button`（关闭格时机）、
    `sidebar.width`（侧栏宽度）、`preview.width`（预览宽度，范围由规划的 240–1200

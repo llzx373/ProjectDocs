@@ -1437,6 +1437,8 @@ Markdown 文件按语法着色：标题、列表符号、引用、行内代码�
 | `sidebar.width` | 整数 120–600 | `240` | 立即 | ✅ | 侧栏宽度 |
 | `sidebar.show_hidden` | 开关 | `false` | 立即 | ✅ | 文件树显示隐藏文件 |
 | `tree.respect_gitignore` | 开关 | `true` | 立即 | ✅ | 文件树 / 项目搜索遵守 `.gitignore` |
+| `tree.sort` | 枚举：`name` `name_desc` | `name` | 立即 | ✅ | 已读层的排序方向（改完当场重建树） |
+| `tree.sort_dirs_first` | 开关 | `true` | 立即 | ✅ | 目录排在文件前面；关掉后按名字混排 |
 | `outline.max_bytes` | 整数 1–64 | `1` | 立即 | ✅ | 大纲解析上限（MiB） |
 | `preview.width` | 整数 240–900 | `560` | 立即 | ✅ | 预览面板宽度 |
 | `preview.sync_scroll` | 开关 | `true` | 立即 | ✅ | 正文 ↔ 预览滚动同步（WebView 引擎双向；自绘降级单向） |

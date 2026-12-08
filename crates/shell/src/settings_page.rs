@@ -383,6 +383,10 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
         pref_int(file, "search.project_max_bytes", 1);
     let (respect_gitignore, respect_gitignore_source) =
         pref_bool(file, "tree.respect_gitignore", true);
+    // **F2-3**：树的排序方向与「目录优先」。
+    let (tree_sort, tree_sort_source) = pref_enum(file, "tree.sort", "name");
+    let (tree_sort_dirs_first, tree_sort_dirs_first_source) =
+        pref_bool(file, "tree.sort_dirs_first", true);
     let (outline_max_bytes_mb, outline_max_bytes_mb_source) =
         pref_int(file, "outline.max_bytes", 1);
     let (show_hidden, show_hidden_source) = pref_bool(file, "sidebar.show_hidden", false);
@@ -1039,6 +1043,30 @@ pub fn collect(env: &Env, file: Option<&crate::settings::Settings>, live: &Live)
         show_hidden_source,
         "false",
         "文件树显示隐藏文件（点开头的名字）；关掉后它们不出现；立即生效",
+        false,
+    );
+    b.add_raw(
+        "tree.sort",
+        Category::Panels,
+        if tree_sort == "name_desc" {
+            "按名称（倒序）"
+        } else {
+            "按名称"
+        },
+        tree_sort,
+        tree_sort_source,
+        "name",
+        "已读层的排序方向：按名称 / 按名称（倒序）；立即生效（丢掉已建的树、按新顺序重读）",
+        false,
+    );
+    b.add_raw(
+        "tree.sort_dirs_first",
+        Category::Panels,
+        if tree_sort_dirs_first { "开" } else { "关" },
+        if tree_sort_dirs_first { "true" } else { "false" },
+        tree_sort_dirs_first_source,
+        "true",
+        "目录排在文件前面；关掉后按名字混排；立即生效",
         false,
     );
     b.add_raw(
@@ -1961,6 +1989,11 @@ pub fn display_value(key: &str, value: &crate::settings_schema::Value) -> String
         ("outline.max_bytes", Value::Int(n)) => format!("{n} MiB"),
         ("sidebar.show_hidden", Value::Bool(true)) => "开".to_string(),
         ("sidebar.show_hidden", Value::Bool(false)) => "关".to_string(),
+        // **F2-3**：树排序的两项。
+        ("tree.sort", Value::Enum("name")) => "按名称".to_string(),
+        ("tree.sort", Value::Enum("name_desc")) => "按名称（倒序）".to_string(),
+        ("tree.sort_dirs_first", Value::Bool(true)) => "开".to_string(),
+        ("tree.sort_dirs_first", Value::Bool(false)) => "关".to_string(),
         ("keymap.preset", Value::Enum(name)) => name.to_string(),
         ("keymap.custom", Value::Text(text)) => crate::keymap::Report::from_text(text).summary(),
         ("tree.refresh_on_activate", Value::Bool(true)) => "开".to_string(),

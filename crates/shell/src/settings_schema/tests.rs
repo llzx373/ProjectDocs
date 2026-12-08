@@ -272,6 +272,10 @@ fn apply_labels_are_stable() {
                 assert_eq!(spec.apply, Apply::Live, "{}", spec.key)
             }
             "sidebar.show_hidden" => assert_eq!(spec.apply, Apply::Live, "{}", spec.key),
+            // **F2-3**：树的排序两项 —— 改完当场重建（立即生效）。
+            "tree.sort" | "tree.sort_dirs_first" => {
+                assert_eq!(spec.apply, Apply::Live, "{}", spec.key)
+            }
             // **切片 F4**：打印六项都是「下一次打印就按新值」——立即生效。
             "print.paper"
             | "print.margins"

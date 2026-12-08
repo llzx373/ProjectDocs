@@ -6,6 +6,33 @@
 
 ## [未发布]
 
+### F2-3 树排序：`tree.sort` / `tree.sort_dirs_first`（立即生效）
+
+**症状**：已读层只有一个固定顺序（目录在前、名字升序），想倒着看（最新写的文件常在
+后面）没有入口。
+
+**修法**：
+
+- `filetree::SortOrder { NameAsc, NameDesc }` + 两个进程级开关（与 `show_hidden` /
+  `respect_gitignore` 同一条纪律：读目录时应用，改开关要先重建树）；
+- `sort_entries_with(entries, order, dirs_first)` 是**纯内核**（参数化，测试不碰进程开关）；
+  `sort_entries` 只是读开关再转调它；
+- 设置页两项（`tree.sort` 枚举 `name` / `name_desc`、`tree.sort_dirs_first` 开关）+
+  `apply_setting_live` 的两个分支（改完 `rebuild_tree_now`）+ 启动读取；
+- **只提供真的会生效的两种顺序**：按 mtime / size 排序要 `mtime` / `len`，而
+  `DirReader::read_dir` 的契约里没有它们 —— 摆一个「点了没反应」的选项比不摆更糟，
+  这一条写进了 schema 注释。
+
+**断言**：
+
+- `filetree::sort_tests` 四条：升序（目录优先 + 大小写折叠）、降序（目录仍整体在前）、
+  关掉目录优先后按名字混排、同名不同大小写仍确定性；
+- `app::tests::changing_tree_sort_rebuilds_the_open_sidebar_in_the_new_order` ——
+  侧边栏开着时把 `tree.sort` 改成 `name_desc`，树当场变成 `zulu.txt, alpha.txt`；
+- `settings_schema::tests::apply_labels_are_stable` 补两个键的应用时机（漏了它就会 panic）。
+
+文档同步：用户手册设置表（两行）。
+
 ### F2-2 树内过滤（`/`）：只筛已展开的行，一次目录都不读
 
 **症状**：树里没有过滤 —— 一个展开了几百行的目录，想找其中某个名字只能自己扫。

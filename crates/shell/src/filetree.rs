@@ -350,7 +350,58 @@ impl Entry {
     }
 }
 
-/// 排序：目录在前，然后按名字不区分大小写，最后按原名（确定性）。
+/// **F2-3**：文件树里已读层的排序方向（`tree.sort`）。
+///
+/// # 为什么只有「按名字」的两个方向
+///
+/// 按修改时间 / 大小排序要 `mtime` / `len`，而 `DirReader::read_dir` 的契约里
+/// 只有 `(名字, 是否目录)` —— 加两个字段意味着**每一次读目录都要取属性**，
+/// 那是本项唯一可能碰到 IO 的地方。所以这里只提供**真的会生效**的两种顺序
+/// （与 `preview.width` 只提供引擎真的接受的范围同一条纪律）：设置页不摆
+/// 「点了没反应」的选项。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SortOrder {
+    /// 按名字升序（A → Z，目录在前时目录先出现）。
+    #[default]
+    NameAsc,
+    /// 按名字降序。
+    NameDesc,
+}
+
+static SORT_ORDER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// **F2-3**：目录是否排在文件前面（`tree.sort_dirs_first`，缺省 `true`）。
+static DIRS_FIRST: AtomicBool = AtomicBool::new(true);
+
+/// 当前的排序方向。
+pub fn sort_order() -> SortOrder {
+    match SORT_ORDER.load(Ordering::Relaxed) {
+        1 => SortOrder::NameDesc,
+        _ => SortOrder::NameAsc,
+    }
+}
+
+/// 设置排序方向（下一次读目录 / 重建树时生效）。
+pub fn set_sort_order(order: SortOrder) {
+    SORT_ORDER.store(
+        match order {
+            SortOrder::NameAsc => 0,
+            SortOrder::NameDesc => 1,
+        },
+        Ordering::Relaxed,
+    );
+}
+
+/// 目录是否排在文件前面。
+pub fn sort_dirs_first() -> bool {
+    DIRS_FIRST.load(Ordering::Relaxed)
+}
+
+/// 设置「目录优先」。
+pub fn set_sort_dirs_first(on: bool) {
+    DIRS_FIRST.store(on, Ordering::Relaxed);
+}
+
+/// 排序：目录在前（可关），然后按名字（不区分大小写，方向可配），最后按原名兜底。
 ///
 /// # 三条规则各自的理由
 ///
@@ -369,12 +420,30 @@ impl Entry {
 /// 没有需要保持相对顺序的相等语义（规则 3 已经让「相等」只剩完全相同的情况），
 /// 而 `sort_unstable` 不做额外的 `Vec` 分配 —— 对一个 2 万项的目录这是 160 KB。
 pub fn sort_entries(entries: &mut [Entry]) {
+    sort_entries_with(entries, sort_order(), sort_dirs_first());
+}
+
+/// **F2-3**：[`sort_entries`] 的纯内核（顺序与「目录优先」都当参数传）。
+///
+/// 抽出来是为了让「换排序」这件事能在单测里钉死，而不必改进程级的开关
+/// （并行跑的另一个测试会踩到它）。生产路径**只**通过 [`sort_entries`] 调它。
+pub fn sort_entries_with(entries: &mut [Entry], order: SortOrder, dirs_first: bool) {
     entries.sort_unstable_by(|a, b| {
-        // ① 目录优先（`true` 排前面）。
-        b.is_dir
-            .cmp(&a.is_dir)
-            // ② 名字不区分大小写。
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        // ① 目录优先（关掉时这一项不参与比较）。
+        let by_kind = if dirs_first {
+            b.is_dir.cmp(&a.is_dir)
+        } else {
+            std::cmp::Ordering::Equal
+        };
+        let by_name = || {
+            let folded = a.name.to_lowercase().cmp(&b.name.to_lowercase());
+            match order {
+                SortOrder::NameAsc => folded,
+                SortOrder::NameDesc => folded.reverse(),
+            }
+        };
+        by_kind
+            .then_with(by_name)
             // ③ 原名逐字节（确定性；见上）。
             .then_with(|| a.name.cmp(&b.name))
     });
@@ -2871,6 +2940,8 @@ mod tests {
 
 #[cfg(test)]
 mod filter_tests;
+#[cfg(test)]
+mod sort_tests;
 #[cfg(test)]
 mod gitignore_tests;
 #[cfg(test)]

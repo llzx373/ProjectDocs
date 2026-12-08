@@ -477,6 +477,22 @@ pub static SPECS: &[Spec] = &[
         default: "true",
         apply: Apply::Live,
     },
+    // **F2-3**：已读层的排序方向与「目录优先」—— 立即生效（丢掉已建的树、按新顺序重读）。
+    //
+    // 只提供**真的会生效**的两种：按名字升 / 降。按 mtime / size 排序要 `mtime` / `len`，
+    // 而 `DirReader::read_dir` 的契约里没有它们 —— 摆一个「点了没反应」的选项比不摆更糟。
+    Spec {
+        key: "tree.sort",
+        kind: Kind::Enum(&["name", "name_desc"]),
+        default: "name",
+        apply: Apply::Live,
+    },
+    Spec {
+        key: "tree.sort_dirs_first",
+        kind: Kind::Bool,
+        default: "true",
+        apply: Apply::Live,
+    },
     Spec {
         key: "outline.max_bytes",
         kind: Kind::Int { min: 1, max: 64 },
