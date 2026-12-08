@@ -14,15 +14,34 @@
 # **鼠标**驱动：菜单栏项 → 弹出层行，坐标由 `chrome.rs` / `menu.rs` 的常量算出来。
 #
 # 用法（在仓库根）：
-#   pwsh -NoProfile -File docs\verify-cursors.ps1
-#   pwsh -NoProfile -File docs\verify-cursors.ps1 -Shots .\.pdc-tmp\shots
+#   pwsh -NoProfile -File docs\verify-cursors.ps1 -OnRequest
+#   pwsh -NoProfile -File docs\verify-cursors.ps1 -OnRequest -Shots .\.pdc-tmp\shots
 #
 # 退出码：0 = 全部符合期望；1 = 有不符合的项（逐条打印实际值）。
+#
+# # 这是**按需**脚本，不进任何日常验证流程
+#
+# 它会抢前台、把真实鼠标挪到指定坐标并点击客户区 —— 在用户正用着这台机器时跑，
+# 就是「抢鼠标 + 抢窗口」。所以它**缺省什么都不做**（打印一句怎么跑就退出 0），
+# 只有显式加 `-OnRequest` 才真的开始检查。
+#
+# 什么时候该跑它：**用户报告光标 / 命中相关的现象时**，或者改动了
+# `app::cursor_is_ibeam` / `overlay_hides_text` / 面板几何这批判据之后。
+# 排查其他问题（文件树、搜索、保存、性能）时**不要**跑 —— 那些有 `cargo test`
+# 与 `.pdc-tmp` 里的无窗口探针。
 [CmdletBinding()]
 param(
+    [switch]$OnRequest,
     [string]$Exe = (Join-Path (Split-Path -Parent $PSScriptRoot) 'target\release\editor.exe'),
     [string]$Shots = ''
 )
+
+if (-not $OnRequest) {
+    Write-Output 'docs\verify-cursors.ps1 是按需脚本：它会抢前台并移动真实鼠标，不跟随日常验证运行。'
+    Write-Output '只在用户报告光标 / 命中问题（或改动了命中判据）时跑：'
+    Write-Output '  pwsh -NoProfile -File docs\verify-cursors.ps1 -OnRequest'
+    exit 0
+}
 
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot

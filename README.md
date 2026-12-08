@@ -1136,16 +1136,23 @@ NTFS 不会自动把 `SetEndOfFile` 的结果标成稀疏，必须先打 `FSCTL_
 脚本会显式设置 `CARGO_TARGET_DIR` 指向**仓库根**的 `target/`，所以无论从哪个目录调用，
 产物位置都一致。
 
-### 界面验收脚本
+### 界面验收脚本（**按需**，不进日常验证）
 
 纯逻辑与像素断言都由 `cargo test` 守着，但**鼠标光标**这类「只有真窗口才有」的语义
 需要真进程。`docs/verify-cursors.ps1` 起一个真窗口，按 `PDC_DEBUG_CURSOR=1` 让应用自己
-报出每条 `WM_SETCURSOR` 的三个判据（菜单层 / 分隔条 / I-beam），再逐点对照手写期望：
+报出每条 `WM_SETCURSOR` 的三个判据（菜单层 / 分隔条 / I-beam），再逐点对照手写期望。
+
+**它缺省什么都不做**：脚本会抢前台、把真实鼠标挪到指定坐标并点击客户区，跟着日常验证跑
+就是「抢鼠标 + 抢窗口」。只有显式加 `-OnRequest` 才开始检查（`run.ps1 -Verify` 也不含它）：
 
 ```powershell
-pwsh -NoProfile -File docs\verify-cursors.ps1                       # 18 项：正文 / chrome / 菜单 / 侧栏 / 预览
-pwsh -NoProfile -File docs\verify-cursors.ps1 -Shots .\.pdc-tmp\s   # 同时逐场景截图，便于人眼复核
+pwsh -NoProfile -File docs\verify-cursors.ps1 -OnRequest                       # 18 项：正文 / chrome / 菜单 / 侧栏 / 预览
+pwsh -NoProfile -File docs\verify-cursors.ps1 -OnRequest -Shots .\.pdc-tmp\s   # 同时逐场景截图，便于人眼复核
 ```
+
+**什么时候跑**：用户报告光标 / 命中相关的现象时，或者改动了
+`app::cursor_is_ibeam` / `overlay_hides_text` / 面板几何这批判据之后。排查其它问题
+（文件树内容、搜索、保存、性能）时不要跑 —— 那些有无窗口的 `cargo test` 与探针。
 
 面板一律用**鼠标点菜单**打开（菜单栏项宽 / 弹出层行高与 `menu.rs` 的常量同源），
 因为远程桌面上注入的 Ctrl/Shift 组合键并不可靠。

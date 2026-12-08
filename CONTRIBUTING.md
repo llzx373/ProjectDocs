@@ -20,6 +20,17 @@ pwsh -NoProfile -File installer\test-install.ps1
 
 `run.ps1 -Verify` 还会运行依赖 `benchdata/s8m.bin` 与 `benchdata/s1g.bin` 的性能硬断言。缺少测试数据时脚本会生成它们；这些大文件不要提交。
 
+## 按需脚本（不要跟日常验证一起跑）
+
+有些脚本会**抢前台、移动真实鼠标或接管窗口**，跟着日常命令跑就是干扰正在用电脑的人。
+它们只在对应问题被报告时才跑：
+
+| 脚本 | 什么时候跑 | 怎么跑 |
+|---|---|---|
+| `docs/verify-cursors.ps1` | 用户报告光标 / 命中相关的现象，或改动了 `app::cursor_is_ibeam` / `overlay_hides_text` / 面板几何 | `pwsh -NoProfile -File docs\verify-cursors.ps1 -OnRequest`（不加 `-OnRequest` 时脚本只打印提示并以 0 退出，什么都不碰） |
+
+`cargo test --workspace` 与 `run.ps1 -Verify` **不包含**上面任何一条；日常验证以它们为准。
+
 ## 修改约定
 
 - 小步修改，匹配所在模块的命名与结构，不为风格做无关重排。

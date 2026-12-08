@@ -494,16 +494,26 @@ Win32 绑定放 `crates/platform/src/win32.rs`（那里已有 55 KB 的薄封装
 
 ### 9.2 复跑命令
 
+**日常验证（每次提交都跑）**——只含无窗口的东西：
+
 ```powershell
-cargo test --workspace --locked                     # 全绿
+cargo test --workspace --locked                     # 全绿（含像素断言与 conformance）
 pwsh -NoProfile -File run.ps1 -Verify               # 含性能硬断言
-$env:PDC_DEBUG_TREE=1; .\target\release\editor.exe --open-sidebar .   # rows_drawn / fs_reads
-pwsh -NoProfile -File docs\verify-cursors.ps1       # 18 项光标语义（改动侧栏后必须重跑）
-pwsh -NoProfile -File docs\capture-screenshots.ps1  # 重拍 fig-08 / fig-09 / fig-25
+$env:PDC_DEBUG_TREE=1; .\target\release\editor.exe --open-sidebar .   # rows_drawn / fs_reads（无鼠标操作）
+```
+
+**按需验证（只在用户报告问题时跑）**——这些会抢前台 / 挪真实鼠标 / 重拍截图，
+跟着日常验证跑就是干扰正在用电脑的人：
+
+```powershell
+pwsh -NoProfile -File docs\verify-cursors.ps1 -OnRequest   # 光标语义；改动命中判据后才跑
+pwsh -NoProfile -File docs\capture-screenshots.ps1         # 重拍 fig-08 / fig-09 / fig-25（图像变化时才跑）
 ```
 
 **新增探针 `docs/verify-filetree.ps1`**（本计划唯一的「新验收装置」）：
-起一个真窗口，读 `PDC_DEBUG_TREE=1` 的输出，逐条对照**手写期望**：
+起一个真窗口读 `PDC_DEBUG_TREE=1` 的输出，逐条对照**手写期望**。
+它与 `verify-cursors.ps1` 同一纪律：**缺省不动任何东西**，必须加 `-OnRequest` 才跑 ——
+所以它只用于「用户报告文件树的具体现象」或「改动树几何 / 命中判据」之后。
 
 | 场景 | 断言 |
 |---|---|
