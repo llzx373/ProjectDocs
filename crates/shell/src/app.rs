@@ -1654,6 +1654,11 @@ enum PromptKind {
     TreeNewFolder,
     /// **F4-2**：重命名（预填当前名字；Enter 落盘，Esc 取消）。
     TreeRename,
+    /// **F5-2**：删除确认 —— **不走输入**，只认 `Enter` / `Esc`。
+    ///
+    /// 它的 `text` 里放的是那句要显示的问句（不是用户输入），所以 `push` /
+    /// `backspace` 对它一律返回 `false`：确认框不该被一个误触的字母改掉。
+    TreeDeleteConfirm,
 }
 
 impl PromptState {
@@ -1712,6 +1717,11 @@ impl PromptState {
                     self.text.push(ch);
                 }
             }
+            PromptKind::TreeDeleteConfirm => {
+                // **F5-2**：确认框不收字符 —— 误触一个字母不该把问句改掉。
+                let _ = ch;
+                return false;
+            }
             PromptKind::TreeNewFile | PromptKind::TreeNewFolder | PromptKind::TreeRename => {
                 // 文件名：控制字符不进（非法字符留给 `tree_ops::validate_name` 在
                 // 提交时说清楚 —— 输入时就吞掉会让用户以为键盘坏了）。
@@ -1763,6 +1773,8 @@ impl PromptState {
             PromptKind::TreeNewFile => Self::NEW_FILE_HINT,
             PromptKind::TreeNewFolder => Self::NEW_FOLDER_HINT,
             PromptKind::TreeRename => Self::RENAME_HINT,
+            // 确认框把问句放在 `text` 里，前缀不再重复一遍。
+            PromptKind::TreeDeleteConfirm => "",
         };
         let mut s = String::with_capacity(hint.len() + self.text.len() + 32);
         s.push_str(hint);
@@ -1774,6 +1786,7 @@ impl PromptState {
                 PromptKind::TreeNewFile => "（输入文件名，Enter 创建，Esc 取消）",
                 PromptKind::TreeNewFolder => "（输入文件夹名，Enter 创建，Esc 取消）",
                 PromptKind::TreeRename => "（输入新名字，Enter 改名，Esc 取消）",
+                PromptKind::TreeDeleteConfirm => "",
             });
         } else {
             s.push_str(&self.text);
@@ -2457,6 +2470,8 @@ pub struct WindowRun {
     tree_new_parent: Option<std::path::PathBuf>,
     /// **F4-2**：正在重命名的源路径（打开输入条时定下来；提交时用它算目标）。
     tree_rename_from: Option<std::path::PathBuf>,
+    /// **F5-2**：等待确认的删除（路径 + 是否永久）。
+    tree_delete_pending: Option<(std::path::PathBuf, bool)>,
     /// **F3-1**：树里右键点中的那一项（菜单动作的作用对象）。
     ///
     /// # 为什么不直接用 `tree_selected`
@@ -12706,6 +12721,7 @@ pub fn run_window(
         tree_filter: String::new(),
         tree_new_parent: None,
         tree_rename_from: None,
+        tree_delete_pending: None,
         tree_target: None,
         sidebar_open: false,
         // **批次 2.4**：启动时**没有**最近文件（连 `recent::load` 都没调）——
@@ -17977,6 +17993,11 @@ pub enum ScrollOp {
     TreeFilterChanged,
     /// **F4-2**：重命名右键目标（预填当前名字，开输入条）。
     TreeRename,
+    /// **F5-2**：删除右键目标（先弹确认；`permanent` = `Shift+Delete`）。
+    TreeDelete {
+        /// 永久删除（不进回收站）。
+        permanent: bool,
+    },
     /// **F4-1**：新建文件 / 文件夹（`is_dir = false/true`）—— 在目标目录里开输入条。
     TreeNewEntry {
         /// 建目录（`true`）还是建空文件（`false`）。
@@ -19468,6 +19489,10 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
                     v if v == K::VK_RETURN.0 => vec![ScrollOp::TreeActivate],
                     // **F2-2**：`/` 打开过滤输入条（与 VS Code 的资源管理器一致）。
                     v if v == K::VK_OEM_2.0 => vec![ScrollOp::OpenTreeFilter],
+                    // **F5-2**：`Delete` 删到回收站，`Shift+Delete` 永久删除。
+                    v if v == K::VK_DELETE.0 => {
+                        vec![ScrollOp::TreeDelete { permanent: shift }]
+                    }
                     v if v == K::VK_ESCAPE.0 => vec![ScrollOp::ToggleSidebar],
                     _ => Vec::new(),
                 };
@@ -21005,6 +21030,8 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
         ScrollOp::TreeNewEntry { is_dir } => tree_new_entry(hwnd, run, is_dir),
         // **F4-2**：重命名（预填当前名字）。
         ScrollOp::TreeRename => tree_rename_entry(hwnd, run),
+        // **F5-2**：删除（先弹确认）。
+        ScrollOp::TreeDelete { permanent } => tree_delete_entry(hwnd, run, permanent),
         ScrollOp::TreeExpand(expand) => tree_expand(hwnd, run, expand),
         ScrollOp::TreeActivate => tree_activate(hwnd, run),
         ScrollOp::FocusSidebar => focus_sidebar(hwnd, run),
@@ -26249,6 +26276,8 @@ fn confirm_prompt(hwnd: HWND, run: &mut WindowRun) {
         PromptKind::TreeNewFolder => confirm_tree_new(hwnd, run, true, &text),
         // **F4-2**：重命名（校验 → 查冲突 → 两步/一步改名 → 树与标签同步）。
         PromptKind::TreeRename => confirm_tree_rename(hwnd, run, &text),
+        // **F5-2**：删除确认 —— 只有 `Enter` 会真的删。
+        PromptKind::TreeDeleteConfirm => confirm_tree_delete(hwnd, run),
     }
 }
 
@@ -28869,6 +28898,120 @@ fn confirm_tree_rename(hwnd: HWND, run: &mut WindowRun, raw_name: &str) {
             repaint_status_bar(hwnd);
         }
     }
+}
+/// **F5-2**：删除的**确认** —— 先问再删（问句里有名字、是文件还是目录、是否只读）。
+///
+/// # 为什么目录不预扫
+///
+/// 计划里写明「目录不预扫（不递归统计，超过即不显示项数）」。理由：一个 `node_modules`
+/// 的递归统计会卡住 UI 线程几秒，而用户此刻只想确认"我删的是这个目录"。所以问句只写
+/// 「目录」两个字，再加一句「其中的内容也会一起删除」。
+///
+/// # 为什么确认框复用输入条，而不是关窗那套三按钮面板
+///
+/// 关窗面板的三个按钮是**保存 / 放弃 / 取消**（`close::BUTTONS`），删除只需要两个
+/// 答案（删除 / 取消）。为了两个按钮去泛化那套几何（`Layout.buttons` 是定长 3 的
+/// 数组，view / 命中共用）会动到一条已经有像素断言的路径；而输入条已有 IME、Esc、
+/// 回车、`⚠` 全套通道。**代价**是问句一行 —— 于是把它写成
+/// `删除「name」？（文件/目录，只读）Enter 确认 · Esc 取消`，信息一个不少。
+fn tree_delete_entry(hwnd: HWND, run: &mut WindowRun, permanent: bool) {
+    let Some(target) = run.tree_target.clone() else {
+        set_save_status(Some("先在文件树里选中要删除的项".to_string()));
+        repaint_status_bar(hwnd);
+        return;
+    };
+    if target.is_root {
+        set_save_status(Some("工作区根不能删除（先移除根）".to_string()));
+        repaint_status_bar(hwnd);
+        return;
+    }
+    // 只读属性查一次磁盘（`metadata` 一次调用；目录不递归、不统计）。
+    let read_only = std::fs::metadata(&target.path)
+        .map(|meta| meta.permissions().readonly())
+        .unwrap_or(false);
+    let what = if target.is_dir { "目录" } else { "文件" };
+    let mut question = if permanent {
+        format!("永久删除「{}」？（{what}", display_name(&target.path))
+    } else {
+        format!("删除「{}」？（{what}", display_name(&target.path))
+    };
+    if read_only {
+        question.push_str("，只读");
+    }
+    question.push('）');
+    if target.is_dir {
+        question.push_str("，其中的内容也会一起删除");
+    }
+    question.push_str(if permanent {
+        "；不可从回收站还原 · Enter 确认 · Esc 取消"
+    } else {
+        "；可从回收站还原 · Enter 确认 · Esc 取消"
+    });
+    run.tree_delete_pending = Some((target.path.clone(), permanent));
+    with_cell(|c| {
+        if let Some(s) = c.state.as_mut() {
+            s.prompt = Some(PromptState::with_kind(
+                PromptKind::TreeDeleteConfirm,
+                question,
+            ));
+            s.pending = DirtyRegion::body_only();
+        }
+    });
+    invalidate(hwnd, DirtyRegion::body_only());
+}
+
+/// 路径最后一段（问句里只放名字，不放整条路径 —— 整条太长会挤掉"是不是永久"那半句）。
+fn display_name(path: &std::path::Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+/// **F5-2**：确认删除 —— 真的调 `tree_ops::delete_path`。
+fn confirm_tree_delete(hwnd: HWND, run: &mut WindowRun) {
+    let Some((path, permanent)) = run.tree_delete_pending.clone() else {
+        close_prompt(hwnd);
+        return;
+    };
+    let _ = perform_tree_delete(hwnd, run, &path, permanent, &crate::tree_ops::RealDelete);
+}
+
+/// **F5-2**：删除的执行体（`DeleteOps` 当参数传 —— 测试用它换掉真实回收站调用）。
+///
+/// 成功之后：关输入条、刷新树、清掉右键目标与待确认状态、状态栏一行
+/// （进回收站的加一句"可从回收站还原"）。
+fn perform_tree_delete(
+    hwnd: HWND,
+    run: &mut WindowRun,
+    path: &std::path::Path,
+    permanent: bool,
+    ops: &impl crate::tree_ops::DeleteOps,
+) -> Result<(), crate::tree_ops::OpError> {
+    let result = crate::tree_ops::delete_path(path, permanent, ops);
+    match &result {
+        Ok(()) => {
+            close_prompt(hwnd);
+            run.tree_delete_pending = None;
+            run.tree_target = None;
+            refresh_tree_roots(hwnd, run, None);
+            set_save_status(Some(if permanent {
+                format!("已永久删除：{}", display_name(path))
+            } else {
+                format!(
+                    "已删除 {}（可从回收站还原）",
+                    display_name(path)
+                )
+            }));
+            invalidate(hwnd, DirtyRegion::whole());
+        }
+        Err(error) => {
+            set_prompt_notice(hwnd, error.message());
+            set_save_status(Some(format!("删除失败：{}", error.message())));
+            invalidate(hwnd, DirtyRegion::status_only());
+        }
+    }
+    repaint_status_bar(hwnd);
+    result
 }
 /// **F4-1**：新建文件 / 文件夹 —— 在目标目录里打开输入条（预填一个不冲突的默认名）。
 ///
@@ -32275,6 +32418,7 @@ mod tests {
         tree_filter: String::new(),
         tree_new_parent: None,
         tree_rename_from: None,
+        tree_delete_pending: None,
         tree_target: None,
             sidebar_open: false,
             // **批次 2.4**：测试里也不读最近文件 —— 与启动路径同一个初值。
@@ -34175,6 +34319,122 @@ mod tests {
             with_cell(|c| c.state.as_ref().is_some_and(|s| s.prompt.is_some())),
             "失败之后输入条不关（用户可就地改名重试）"
         );
+        drop(gate);
+    }
+
+    /// **F5-2**：删除**先问** —— 确认框里有名字、类型与「可从回收站还原」，
+    /// 此时磁盘上什么都没发生。
+    #[test]
+    fn deleting_a_tree_row_asks_for_confirmation_first() {
+        let gate = with_cell_test();
+        let _fs = crate::filetree::real_fs_lock();
+        let root = projectdocs_testutil::TempDir::new("shell/app", "tree-delete-ask");
+        let file = root.write("bye.txt", b"x\n");
+        let mut run = run_with_one_document(&projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "tree-delete-ask-source",
+            ".txt",
+            b"s\n",
+        ));
+        run.workspace = crate::workspace::Workspace::new(root.path());
+        run.sidebar_open = true;
+        let mut tree = crate::filetree::Tree::new(root.path().to_path_buf());
+        tree.open(&crate::filetree::RealFs);
+        run.tree = Some(tree);
+        run.tree_target = Some(TreeTarget {
+            path: file.clone(),
+            is_dir: false,
+            is_root: false,
+            root: root.path().to_path_buf(),
+            expanded: false,
+        });
+
+        tree_delete_entry(hwnd_null(), &mut run, false);
+        let (kind, text) = with_cell(|c| {
+            let p = c.state.as_ref().and_then(|s| s.prompt.as_ref()).expect("确认框开着");
+            (p.kind, p.text.clone())
+        });
+        assert_eq!(kind, PromptKind::TreeDeleteConfirm);
+        assert!(text.contains("bye.txt"), "问句里要有名字：{text}");
+        assert!(text.contains("文件"), "问句里要说明是文件：{text}");
+        assert!(text.contains("可从回收站还原"), "要写明可还原：{text}");
+        assert!(file.exists(), "只有确认之后才真的删");
+        assert_eq!(
+            run.tree_delete_pending.as_ref().map(|(p, perm)| (p.clone(), *perm)),
+            Some((file.clone(), false))
+        );
+
+        // 永久删除的问句说法不同（不可还原），Shift+Delete 走这条。
+        tree_delete_entry(hwnd_null(), &mut run, true);
+        let text = with_cell(|c| {
+            c.state
+                .as_ref()
+                .and_then(|s| s.prompt.as_ref())
+                .map(|p| p.text.clone())
+                .unwrap_or_default()
+        });
+        assert!(text.contains("永久删除"), "永久删除要说清楚：{text}");
+        assert!(text.contains("不可从回收站还原"), "永久删除没有后悔药：{text}");
+        drop(gate);
+    }
+
+    /// **F5-2**：确认之后真的删 —— 用替身换掉真实回收站调用（测试不该往用户回收站扔文件）。
+    #[test]
+    fn confirming_the_delete_removes_the_row_through_the_ops_layer() {
+        let gate = with_cell_test();
+        let _fs = crate::filetree::real_fs_lock();
+        use std::cell::RefCell;
+        #[derive(Default)]
+        struct Recording {
+            calls: RefCell<Vec<(std::path::PathBuf, bool)>>,
+        }
+        impl crate::tree_ops::DeleteOps for Recording {
+            fn delete(
+                &self,
+                path: &std::path::Path,
+                permanent: bool,
+            ) -> Result<(), crate::tree_ops::OpError> {
+                self.calls.borrow_mut().push((path.to_path_buf(), permanent));
+                Ok(())
+            }
+        }
+
+        let root = projectdocs_testutil::TempDir::new("shell/app", "tree-delete-confirm");
+        let file = root.write("gone.txt", b"x\n");
+        let mut run = run_with_one_document(&projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "tree-delete-confirm-source",
+            ".txt",
+            b"s\n",
+        ));
+        run.workspace = crate::workspace::Workspace::new(root.path());
+        run.sidebar_open = true;
+        let mut tree = crate::filetree::Tree::new(root.path().to_path_buf());
+        tree.open(&crate::filetree::RealFs);
+        run.tree = Some(tree);
+        run.tree_target = Some(TreeTarget {
+            path: file.clone(),
+            is_dir: false,
+            is_root: false,
+            root: root.path().to_path_buf(),
+            expanded: false,
+        });
+        tree_delete_entry(hwnd_null(), &mut run, false);
+
+        let ops = Recording::default();
+        let result = perform_tree_delete(hwnd_null(), &mut run, &file, false, &ops);
+        assert_eq!(result, Ok(()));
+        assert_eq!(
+            *ops.calls.borrow(),
+            vec![(file.clone(), false)],
+            "确认之后调了一次「进回收站」的删除"
+        );
+        assert!(
+            with_cell(|c| c.state.as_ref().is_some_and(|s| s.prompt.is_none())),
+            "成功之后确认框关掉"
+        );
+        assert!(run.tree_target.is_none(), "删完清掉右键目标");
+        assert!(run.tree_delete_pending.is_none());
         drop(gate);
     }
 

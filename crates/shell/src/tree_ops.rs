@@ -428,7 +428,7 @@ mod tests {
                 }
             }
         }
-        fn create_dir(&self, path: &Path) -> Result<(), OpError> {
+        fn create_dir(&self, _path: &Path) -> Result<(), OpError> {
             self.calls.set(self.calls.get() + 1);
             match self.fail_with {
                 Some(error) => Err(error),
