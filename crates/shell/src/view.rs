@@ -3488,6 +3488,104 @@ impl Geometry {
     }
 }
 
+/// **F2-4**：一条悬停提示（文字 + 客户区坐标里的左上角）。
+///
+/// 它只描述「画什么、画在哪」，不含任何计时逻辑 —— 「停够 700 ms 才显示」那条
+/// 规则住在 `app::tooltip_step`（纯函数，可在单测里喂时间）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Tooltip {
+    /// 提示文字（单行，过长由 `DT_END_ELLIPSIS` 截断）。
+    pub text: String,
+    /// 左上角（客户区像素）；绘制时会被夹进窗口里。
+    pub x: i32,
+    pub y: i32,
+}
+
+/// **F2-4**：画悬停提示 —— 最后画，盖在所有东西上面（唯一一个不进 `Frame` 的绘制）。
+///
+/// # 为什么它拿不到 `Frame`
+///
+/// 提示是**窗口级**的东西：它跟着指针走、可以盖住正文 / 侧栏 / 状态栏任何一块。
+/// 塞进 `Frame` 会让那条「这一帧画哪个视图」的几何模型多一个不参与布局的字段，
+/// 而 12 处 `Frame` 字面量都要跟着改。这里自己建一支字体、自己铺一块底 ——
+/// 代价是每次显示提示多一次 `CreateFontIndirectW`（只在指针停住时发生）。
+///
+/// # 颜色
+///
+/// 复用输入条那一对（`prompt_bg` / `prompt_edge`）：提示与输入条是同一类东西
+/// （「临时浮在内容上的一小块」），两者的视觉语言应当一致；文字用 `status_fg`。
+pub fn draw_tooltip(hdc: HDC, width: i32, height: i32, scale: f32, theme: &Theme, tip: &Tooltip) {
+    if hdc.0.is_null() || tip.text.is_empty() {
+        return;
+    }
+    let w = width.max(1);
+    let h = height.max(1);
+    let ui = &theme.ui;
+    let Some(font) = Font::new(STATUS_FACE, -scale_px(14, scale).max(8), false) else {
+        return;
+    };
+    let units: Vec<u16> = tip.text.encode_utf16().collect();
+    if units.is_empty() {
+        return;
+    }
+    let pad = scale_px(6, scale).max(2);
+    let one = scale_px(1, scale).max(1);
+    // SAFETY: hdc 由调用方保证在 BeginPaint/EndPaint 之间（与 `draw_frame` 同一前提）。
+    let text_w = unsafe {
+        let old = SelectObject(hdc, font.0);
+        let mut sz = SIZE::default();
+        let measured = GetTextExtentPoint32W(hdc, &units, &mut sz).as_bool();
+        SelectObject(hdc, old);
+        if measured {
+            sz.cx
+        } else {
+            units.len() as i32 * scale_px(8, scale).max(4)
+        }
+    };
+    let box_w = (text_w + pad * 2).min(w - 4).max(scale_px(24, scale));
+    let box_h = scale_px(14, scale).max(8) + pad * 2;
+    // 夹进窗口：指针在右下角时提示往左上翻，而不是被裁掉一半。
+    let left = tip.x.min(w - box_w - 2).max(1);
+    let top = tip.y.min(h - box_h - 2).max(1);
+    let r = RECT {
+        left,
+        top,
+        right: left + box_w,
+        bottom: top + box_h,
+    };
+    // 建不出来（GDI 资源耗尽）就**不画**：宁可这一帧没有提示，也不要画一块错色的底。
+    let (Some(bg), Some(border)) = (Brush::solid(ui.prompt_bg), Brush::solid(ui.prompt_edge))
+    else {
+        return;
+    };
+    let _ = fill(hdc, &border, r);
+    let inner = RECT {
+        left: r.left + one,
+        top: r.top + one,
+        right: r.right - one,
+        bottom: r.bottom - one,
+    };
+    let _ = fill(hdc, &bg, inner);
+    // SAFETY: 同上面的测量块。
+    unsafe {
+        let old = SelectObject(hdc, font.0);
+        let _ = SetTextColor(hdc, COLORREF(ui.status_fg));
+        let mut tr = RECT {
+            left: inner.left + pad,
+            top: inner.top,
+            right: inner.right - pad,
+            bottom: inner.bottom,
+        };
+        let mut text = units;
+        let _ = DrawTextW(
+            hdc,
+            &mut text[..],
+            &mut tr,
+            DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS,
+        );
+        SelectObject(hdc, old);
+    }
+}
 /// 用一把画刷填一个矩形。
 fn fill(hdc: HDC, brush: &Brush, r: RECT) -> bool {
     // SAFETY: hdc 由调用方保证在 BeginPaint/EndPaint 之间；r 是栈上结构。

@@ -6,6 +6,38 @@
 
 ## [未发布]
 
+### F2-4 树行悬停提示：指针停住 700 ms 显示绝对路径
+
+**症状**：树里只画名字。多根、同名文件、深层嵌套时，"这个名字到底在哪个根的哪个
+子目录里"是这一行**唯一读不出来**的信息。
+
+**修法**（仓库里原本没有任何 tooltip 基础设施，这一项顺手把最小的一层建起来）：
+
+- `AppState` 新增 `tree_tips`（这一帧每行的矩形 + 文字，由 `refresh_tree` 算好）、
+  `tooltip`（正在显示的提示）、`tooltip_hover`（停在哪一行、从哪一刻开始）；
+- `app::tooltip_step` 是**纯函数**：不在行上 → 收起；同一行未满 700 ms → 继续等；
+  满 700 ms → 显示（位置在指针右下 12/18 px，不盖住手）；换一行 → 重新计时；
+- `WM_MOUSEMOVE` 里推进（按住左键时不算 —— 那是拖动 / 选字），`WM_MOUSELEAVE`
+  收起；时间由 `GetTickCount64` 给，测试走 `update_tooltip_at` 注入假时钟；
+- `view::draw_tooltip` 是**唯一不进 `Frame` 的绘制**（提示是窗口级的、跟着指针走，
+  塞进 `Frame` 会让 12 处字面量都改）；自己在 `draw_frame` 之后补一次，颜色复用
+  输入条那一对（`prompt_bg` / `prompt_edge`），文字 `status_fg`，过长 `DT_END_ELLIPSIS`；
+- 夹边：指针在右下角时提示往左上翻（`min(w - box_w - 2).max(1)`），不会被窗口裁掉。
+
+**断言**：
+
+- `the_tooltip_waits_for_the_pointer_to_rest_and_restarts_on_another_row` —— 四条时间边界
+  （0 / 差 1 ms / 满 700 ms / 换行重计 / 离开忘掉）；
+- `hovering_a_tree_row_shows_its_absolute_path_after_the_delay` —— 真实树：`tree_tips` 里
+  有 `…/notes.md` 的绝对路径，假时钟走到 700 ms 后 `tooltip` 出现，移出面板后收起；
+- 两条像素：`the_tooltip_paints_a_bordered_box_with_text`（边框色 / 底色 / 文字墨迹）、
+  `a_tooltip_near_the_corner_stays_inside_the_window`（右下角坐标仍整块可见）。
+
+> 调试插曲：像素断言第一次全红，原因是主题色是 **COLORREF（BBGGRR）**，而
+> `Canvas::at` 返回 RRGGBB —— 必须过 `rgb()`。这条坑仓库里早有 `rgb` 帮手，是我忘了用。
+
+文档同步：用户手册 §4.3。
+
 ### F2-3 树排序：`tree.sort` / `tree.sort_dirs_first`（立即生效）
 
 **症状**：已读层只有一个固定顺序（目录在前、名字升序），想倒着看（最新写的文件常在

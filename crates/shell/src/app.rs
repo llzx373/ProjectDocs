@@ -1379,6 +1379,17 @@ struct AppState {
     /// 拉高、还没有任何一帧画出来时，「将要排的」与「屏幕上显示的」不同，
     /// 而点击恰恰可能发生在那一刻。
     tree_last_layout: crate::filetree::TreeLayout,
+    /// **F2-4**：这一帧每一行对应的悬停提示（矩形 + 文字）。
+    ///
+    /// 与 `tree_last_layout` 同一条纪律：几何来自**上一帧真的画出去**的那一份，
+    /// 文字在主线程算好（`WM_MOUSEMOVE` 拿不到 `WindowRun`）。
+    tree_tips: Vec<(crate::filetree::TreeRect, String)>,
+    /// **F2-4**：正在显示的悬停提示（`None` = 不显示）。
+    tooltip: Option<view::Tooltip>,
+    /// **F2-4**：指针停在哪一行上、从什么时候开始停（行键 + 毫秒）。
+    ///
+    /// 行键是提示文字本身（每行的绝对路径各不相同），所以「换了行」= 「换了键」。
+    tooltip_hover: Option<(String, u64)>,
     navigation_focus: NavigationFocus,
     /// **批次 2.2**：快速打开的输入条文字 + 候选行的文字（`None` = 不画）。
     ///
@@ -1927,6 +1938,9 @@ impl AppState {
             // **批次 2.1**：启动时没有侧边栏（与 `WindowRun::tree: None` 同一件事）。
             tree: None,
             tree_last_layout: crate::filetree::TreeLayout::default(),
+            tree_tips: Vec::new(),
+            tooltip: None,
+            tooltip_hover: None,
             navigation_focus: NavigationFocus::Document,
             // **批次 2.2**：启动时没有浮层（与 `WindowRun::quick: None` 同一件事）。
             quick: None,
@@ -17189,6 +17203,8 @@ unsafe extern "system" fn wnd_proc(
                     }
                 }
                 note_chrome_hover(hwnd, x, y);
+                // **F2-4**：树行的悬停提示（按住左键时不算 —— 那是拖动 / 选字）。
+                update_tooltip(hwnd, x, y);
             }
             // 只在左键按着时算拖动：否则每次移动都会投一个请求、白白重排一屏。
             if (wparam.0 & 0x0001) != 0 {
@@ -17357,6 +17373,8 @@ unsafe extern "system" fn wnd_proc(
                 }
             });
             clear_chrome_hover(hwnd);
+            // **F2-4**：指针离开窗口 → 收起悬停提示（不然它会留在原地直到下次移动）。
+            hide_tooltip(hwnd);
             LRESULT(0)
         }
         WM_DPICHANGED => {
@@ -28030,6 +28048,15 @@ fn refresh_tree(run: &mut WindowRun) {
         .and_then(|row| row.checked_sub(run.tree_scroll));
     // **F1-2**：顶栏的标题 —— 单根写完整路径，多根写「N 个根 · 主根名」。
     let title = view::to_wide(&tree_title(run));
+    // **F2-4**：每行的悬停提示 = 绝对路径（目录再多两个字）。
+    //
+    // 为什么是绝对路径：树里只画名字，而「这个名字在哪个根的哪个子目录里」是
+    // 用户唯一无法从这一行读出来的信息（多根、同名文件、深层嵌套时尤其如此）。
+    let tips: Vec<(crate::filetree::TreeRect, String)> = rows
+        .iter()
+        .zip(layout.rows.iter())
+        .map(|(row, rect)| (*rect, tree_tip_text(row)))
+        .collect();
     with_cell(|c| {
         if let Some(s) = c.state.as_mut() {
             s.tree = Some(view::TreePanel {
@@ -28044,8 +28071,121 @@ fn refresh_tree(run: &mut WindowRun) {
                 focused: s.navigation_focus == NavigationFocus::Tree,
                 errors,
             });
+            s.tree_tips = tips;
         }
     });
+}
+
+/// **F2-4**：一行树的悬停提示文字 = 绝对路径；目录再多「（目录）」两个字。
+///
+/// 为什么是绝对路径：树里只画名字，而「这个名字在哪个根的哪个子目录里」是这一行
+/// **唯一读不出来**的信息（多根、同名文件、深层嵌套时尤其如此）。
+fn tree_tip_text(row: &crate::filetree::TreeRow) -> String {
+    if row.is_dir {
+        format!("{}（目录）", row.path.display())
+    } else {
+        row.path.display().to_string()
+    }
+}
+
+/// **F2-4**：指针停在树的一行上多久之后弹提示（毫秒）。
+///
+/// 700 ms 是 Windows 工具的惯例量级：短到「想知道就停一下」，长到不会在划过
+/// 一列文件时刷出一串提示。
+const TOOLTIP_DELAY_MS: u64 = 700;
+
+/// **F2-4**：一次悬停推进 —— 纯函数，时间由调用方给（所以能单测）。
+///
+/// # 三种结果
+///
+/// | 输入 | 结果 |
+/// |---|---|
+/// | 指针不在任何一行上 | `None`（并忘掉之前的停留） |
+/// | 还在同一行、未满 `TOOLTIP_DELAY_MS` | `None`（继续计时） |
+/// | 还在同一行、已满 | `Some((文字, x + 12, y + 18))`（右下偏一点，不盖住指针） |
+/// | 换了一行 | `None`（重新计时） |
+///
+/// 返回的位置是**指针位置偏移**而不是行矩形：提示跟着手走才对得上用户的注意力。
+fn tooltip_step(
+    hover: &mut Option<(String, u64)>,
+    candidate: Option<(&str, i32, i32)>,
+    now_ms: u64,
+    delay_ms: u64,
+) -> Option<(String, i32, i32)> {
+    let Some((text, x, y)) = candidate else {
+        *hover = None;
+        return None;
+    };
+    match hover.as_ref() {
+        Some((key, since)) if key == text => {
+            if now_ms.saturating_sub(*since) >= delay_ms {
+                Some((text.to_string(), x + 12, y + 18))
+            } else {
+                None
+            }
+        }
+        _ => {
+            *hover = Some((text.to_string(), now_ms));
+            None
+        }
+    }
+}
+
+/// **F2-4**：`WM_MOUSEMOVE` 的悬停推进（树行提示）。
+///
+/// 只读 `AppState`：行矩形与文字都已经在主线程算好（`tree_tips`）。指针不在树上、
+/// 或在顶栏 / 状态栏上时一律收起提示。
+fn update_tooltip(hwnd: HWND, x: i32, y: i32) {
+    let now_ms = unsafe {
+        windows::Win32::System::SystemInformation::GetTickCount64()
+    };
+    update_tooltip_at(hwnd, x, y, now_ms);
+}
+
+/// **F2-4**：[`update_tooltip`] 的可注入时间版本（测试喂假时钟，不必真的等 700 ms）。
+fn update_tooltip_at(hwnd: HWND, x: i32, y: i32, now_ms: u64) {
+    let changed = with_cell(|c| {
+        let Some(s) = c.state.as_mut() else {
+            return false;
+        };
+        let candidate = s
+            .tree_tips
+            .iter()
+            .find(|(rect, _)| {
+                x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom
+            })
+            .map(|(_, text)| text.as_str());
+        let before = s.tooltip.clone();
+        let next = tooltip_step(
+            &mut s.tooltip_hover,
+            candidate.map(|text| (text, x, y)),
+            now_ms,
+            TOOLTIP_DELAY_MS,
+        );
+        s.tooltip = next.map(|(text, tx, ty)| view::Tooltip {
+            text,
+            x: tx,
+            y: ty,
+        });
+        s.tooltip != before
+    });
+    if changed {
+        invalidate(hwnd, DirtyRegion::body_only());
+    }
+}
+
+/// **F2-4**：收起提示（指针离开窗口 / 开始拖动 / 点了别处时调用）。
+fn hide_tooltip(hwnd: HWND) {
+    let changed = with_cell(|c| {
+        let Some(s) = c.state.as_mut() else {
+            return false;
+        };
+        s.tooltip_hover = None;
+        s.tooltip.take().is_some()
+    });
+    if changed {
+        invalidate(hwnd, DirtyRegion::body_only());
+    }
 }
 
 /// **批次 2.1**：侧边栏里点了一行。
@@ -29558,6 +29698,14 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
     let timing = scroll_debug();
     let t0 = timing.then(std::time::Instant::now);
     let drawn = view::draw_frame(hdc, w, h, scale, &frame);
+    // **F2-4**：悬停提示**最后**画（盖住正文 / 侧栏 / 状态栏）。
+    //
+    // 它是唯一不进 `Frame` 的绘制（理由见 `view::draw_tooltip`），所以在 `draw_frame`
+    // 之后单独补一次；读状态时只取一个 `Option` 的 clone，不握锁做 GDI。
+    let tip = with_cell(|c| c.state.as_ref().and_then(|s| s.tooltip.clone()));
+    if let Some(tip) = tip {
+        view::draw_tooltip(hdc, w, h, scale, frame.theme, &tip);
+    }
     let elapsed_us = t0.map(|t| t.elapsed().as_micros() as u64).unwrap_or(0);
     let Ok(stats) = drawn else {
         return;
@@ -32791,6 +32939,88 @@ mod tests {
             .map(|row| row.name.clone())
             .collect();
         assert_eq!(descending, vec!["zulu.txt", "alpha.txt"], "倒序生效");
+        drop(gate);
+    }
+
+    /// **F2-4**：悬停提示的计时 —— 停够 700 ms 才出现，换行重新计时，离开就收起。
+    #[test]
+    fn the_tooltip_waits_for_the_pointer_to_rest_and_restarts_on_another_row() {
+        let mut hover = None;
+        assert!(
+            tooltip_step(&mut hover, Some(("x", 10, 20)), 1_000, TOOLTIP_DELAY_MS).is_none(),
+            "刚停上去的那一帧不显示"
+        );
+        assert!(
+            tooltip_step(&mut hover, Some(("x", 10, 20)), 1_699, TOOLTIP_DELAY_MS).is_none(),
+            "差 1 ms 也不显示"
+        );
+        assert_eq!(
+            tooltip_step(&mut hover, Some(("x", 10, 20)), 1_700, TOOLTIP_DELAY_MS),
+            Some(("x".to_string(), 22, 38)),
+            "满 700 ms 显示，位置在指针右下（不盖住手）"
+        );
+        assert!(
+            tooltip_step(&mut hover, Some(("y", 10, 20)), 1_800, TOOLTIP_DELAY_MS).is_none(),
+            "换了一行 → 重新计时"
+        );
+        assert!(tooltip_step(&mut hover, None, 2_600, TOOLTIP_DELAY_MS).is_none());
+        assert!(hover.is_none(), "离开之后停留状态要忘掉");
+    }
+
+    /// **F2-4**：提示文字 = 绝对路径（目录多「（目录）」）；悬停推进按矩形命中。
+    ///
+    /// 分两段测：文字是纯函数；命中/计时走 `AppState` 里注入的 `tree_tips`
+    /// （测试窗口是 1×1 客户区，真实布局放不下多行，几何部分由像素测试守）。
+    #[test]
+    fn tree_rows_explain_themselves_through_absolute_path_hints() {
+        let gate = with_cell_test();
+        let dir = crate::filetree::TreeRow {
+            name: "src".to_string(),
+            depth: 1,
+            is_dir: true,
+            expanded: false,
+            node: Some(0),
+            path: std::path::PathBuf::from("C:\\work\\proj\\src"),
+            error: None,
+        };
+        let file = crate::filetree::TreeRow {
+            name: "notes.md".to_string(),
+            depth: 2,
+            is_dir: false,
+            expanded: false,
+            node: None,
+            path: std::path::PathBuf::from("C:\\work\\proj\\src\\notes.md"),
+            error: None,
+        };
+        assert_eq!(tree_tip_text(&dir), "C:\\work\\proj\\src（目录）");
+        assert_eq!(tree_tip_text(&file), "C:\\work\\proj\\src\\notes.md");
+
+        with_cell(|c| {
+            let s = c.state.as_mut().expect("state");
+            s.tree_tips = vec![(
+                crate::filetree::TreeRect {
+                    left: 10,
+                    top: 10,
+                    right: 200,
+                    bottom: 20,
+                },
+                tree_tip_text(&file),
+            )];
+            s.tooltip = None;
+            s.tooltip_hover = None;
+        });
+        update_tooltip_at(hwnd_null(), 20, 15, 1_000);
+        assert!(
+            with_cell(|c| c.state.as_ref().unwrap().tooltip.is_none()),
+            "刚停上去不显示"
+        );
+        update_tooltip_at(hwnd_null(), 20, 15, 1_000 + TOOLTIP_DELAY_MS);
+        let tip = with_cell(|c| c.state.as_ref().unwrap().tooltip.clone()).expect("停够时间要显示");
+        assert_eq!(tip.text, tree_tip_text(&file));
+        assert_eq!((tip.x, tip.y), (32, 33), "提示在指针右下，不盖住手");
+        // 指针移到没有行的地方：收起。
+        update_tooltip_at(hwnd_null(), 20, 60, 1_000 + TOOLTIP_DELAY_MS * 2);
+        assert!(with_cell(|c| c.state.as_ref().unwrap().tooltip.is_none()));
         drop(gate);
     }
 

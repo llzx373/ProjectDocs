@@ -212,6 +212,65 @@ pub(super) fn ink(canvas: &Canvas, rect: (i32, i32, i32, i32), background: u32) 
     n
 }
 
+/// **F2-4**：提示是真的画出来的 —— 边框、底色、文字三层都在。
+///
+/// 只测「请求过」是不够的：`draw_tooltip` 是唯一不进 `Frame` 的绘制，没有任何
+/// 几何断言覆盖它。这里直接喂一块画布，量三件事：边框像素、底色像素、文字墨迹。
+#[test]
+fn the_tooltip_paints_a_bordered_box_with_text() {
+    let theme = Theme::ALL[0];
+    let canvas = Canvas::new(360, 200);
+    let tip = super::Tooltip {
+        text: "C:\\work\\proj\\notes.md".to_string(),
+        x: 20,
+        y: 40,
+    };
+    super::draw_tooltip(canvas.hdc, 360, 200, 1.0, &theme, &tip);
+    unsafe {
+        let _ = GdiFlush();
+    }
+    // 左上角那一圈是边框，往里一格是底色。
+    assert_eq!(
+        canvas.at(20, 40),
+        rgb(theme.ui.prompt_edge),
+        "提示的左上是边框色"
+    );
+    assert_eq!(
+        canvas.at(21, 41),
+        rgb(theme.ui.prompt_bg),
+        "边框里面是提示底色"
+    );
+    let painted = ink(&canvas, (22, 42, 340, 62), rgb(theme.ui.prompt_bg));
+    assert!(painted > 30, "文字要真的画出来（墨迹 {painted} 像素太少）");
+}
+
+/// **F2-4**：指针在右下角时提示往左上翻，不会被窗口裁掉一半。
+#[test]
+fn a_tooltip_near_the_corner_stays_inside_the_window() {
+    let theme = Theme::ALL[0];
+    let canvas = Canvas::new(200, 120);
+    let tip = super::Tooltip {
+        text: "C:\\very\\deep\\path\\with\\a\\long\\name.md".to_string(),
+        x: 10_000,
+        y: 10_000,
+    };
+    super::draw_tooltip(canvas.hdc, 200, 120, 1.0, &theme, &tip);
+    unsafe {
+        let _ = GdiFlush();
+    }
+    // 整个窗口里必须有提示的底色与边框（不是画在窗口外、也没被裁没）。
+    let mut box_px = 0;
+    for y in 0..120 {
+        for x in 0..200 {
+            let px = canvas.at(x, y);
+            if px == rgb(theme.ui.prompt_bg) || px == rgb(theme.ui.prompt_edge) {
+                box_px += 1;
+            }
+        }
+    }
+    assert!(box_px > 200, "提示必须整块落在窗口里（只找到 {box_px} 像素）");
+}
+
 pub(super) fn row(text: &str) -> RenderedRow {
     let mut rendered = projectdocs_text::RenderedLine::default();
     projectdocs_text::layout_line(text.as_bytes(), 0, 400, &mut rendered);
