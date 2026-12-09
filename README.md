@@ -17,8 +17,8 @@
 
 | 发行包 | 适合场景 | 使用方法 |
 |---|---|---|
-| `ProjectDocs-0.1.2-win64-Setup.zip` | 日常使用、文件关联、右键菜单、快捷方式 | 解压后运行 `install.cmd`；无需管理员权限 |
-| `ProjectDocs-0.1.2-win64.zip` | 便携使用、不写注册表 | 解压后运行 `editor.exe` |
+| `ProjectDocs-0.1.3-win64-Setup.zip` | 日常使用、文件关联、右键菜单、快捷方式 | 解压后运行 `install.cmd`；无需管理员权限 |
+| `ProjectDocs-0.1.3-win64.zip` | 便携使用、不写注册表 | 解压后运行 `editor.exe` |
 | `SHA256SUMS.txt` | 校验下载是否完整 | 在 PowerShell 中运行 `Get-FileHash .\<文件名> -Algorithm SHA256` |
 
 安装版固定安装到 `%LOCALAPPDATA%\Programs\ProjectDocs`，并提供：

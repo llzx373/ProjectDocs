@@ -410,7 +410,7 @@ pub fn delete_many(
 ) -> DeleteReport {
     let mut report = DeleteReport::default();
     for path in paths {
-        match ops.delete(path, permanent) {
+        match delete_path(path, permanent, ops) {
             Ok(()) => report.done.push(path.clone()),
             Err(error) => report.failed.push((path.clone(), error)),
         }
@@ -451,6 +451,11 @@ pub enum Plan {
 
 impl Plan {
     /// 这一步**会写盘几次**（测试数 `CountingOps` 的调用数对拍它）。
+    ///
+    /// 只有测试用它：生产路径不需要"预先知道要写几次"，而把它留在生产代码里
+    /// 会让编译器报死代码。`cfg(test)` 而不是 `allow(dead_code)` —— 后者会把
+    /// "它其实没人用"这件事藏起来。
+    #[cfg(test)]
     pub fn write_calls(&self) -> usize {
         match self {
             Self::NewFile { .. } | Self::NewDir { .. } => 1,
