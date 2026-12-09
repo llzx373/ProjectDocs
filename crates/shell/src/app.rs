@@ -15770,7 +15770,7 @@ fn refresh_minimap(hwnd: HWND, run: &mut WindowRun) {
                 (
                     s.total_lines,
                     s.viewport.top_line,
-                    s.viewport.rows.len().max(1) as u64,
+                    s.viewport.page_rows.max(1) as u64,
                 )
             })
             .unwrap_or((0, 0, 1))
@@ -22712,7 +22712,7 @@ fn minimap_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, drag: bool) ->
     let (visible, total) = with_cell(|c| {
         c.state
             .as_ref()
-            .map(|s| (s.viewport.rows.len().max(1) as u64, s.total_lines))
+            .map(|s| (s.viewport.page_rows.max(1) as u64, s.total_lines))
             .unwrap_or((1, 0))
     });
     if total == 0 {
@@ -29832,7 +29832,7 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
                     sync_minimap_viewport(
                         &mut panel,
                         s.viewport.top_line,
-                        s.viewport.rows.len() as u64,
+                        s.viewport.page_rows.max(1) as u64,
                     );
                     panel
                 }),
@@ -38151,6 +38151,50 @@ mod tests {
             (s.minimap_drag, s.scrollbar_drag, s.hscrollbar_drag)
         });
         assert_eq!(state, (true, false, false), "三种拖动互斥");
+        drop(gate);
+    }
+
+    #[test]
+    fn short_document_minimap_drag_reaches_the_real_last_page() {
+        let gate = with_cell_test();
+        let data = (0..22)
+            .map(|i| format!("line {i:02}\n"))
+            .collect::<String>();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "minimap-short-document",
+            ".txt",
+            data.as_bytes(),
+        );
+        let mut run = run_with_one_document(&file);
+        let hwnd = HWND(std::ptr::null_mut());
+        let rect = crate::minimap::Rect {
+            left: 0,
+            top: 100,
+            right: 90,
+            bottom: 500,
+        };
+        with_cell(|c| {
+            let s = c.state.as_mut().unwrap();
+            s.viewport.page_rows = 20;
+            s.viewport.columns = 80;
+            s.total_lines = 22;
+        });
+        apply_scroll(hwnd, &mut run, crate::scroll::ScrollRequest::ToLine(0));
+        with_cell(|c| {
+            let s = c.state.as_mut().unwrap();
+            assert_eq!(s.viewport.rows.len(), 22, "20 行可见 + 2 行预排余量");
+            s.minimap_rect = Some(rect);
+            s.minimap_viewport = crate::minimap::viewport_layout(rect, 0, 20, 22);
+        });
+
+        apply_click(hwnd, &mut run, 45, 100, 1, false, false, false, false);
+        apply_click(hwnd, &mut run, 45, 499, 1, true, false, false, false);
+        assert_eq!(
+            with_cell(|c| c.state.as_ref().unwrap().viewport.top_line),
+            2,
+            "22 行文档每屏 20 行，拖到底必须落在第 2 行"
+        );
         drop(gate);
     }
 

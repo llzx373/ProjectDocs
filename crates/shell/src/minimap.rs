@@ -597,6 +597,24 @@ mod tests {
     }
 
     #[test]
+    fn short_document_viewport_uses_the_real_page_size() {
+        let star = Rect {
+            left: 0,
+            top: 100,
+            right: 90,
+            bottom: 500,
+        };
+        assert!(viewport_layout(star, 0, 20, 20).is_none());
+        for total in [21, 22] {
+            let top = viewport_layout(star, 0, 20, total).expect("略超一屏也应有视口框");
+            let max_first = total - 20;
+            let bottom = viewport_layout(star, max_first, 20, total).unwrap();
+            assert_eq!(bottom.thumb.bottom, star.bottom);
+            assert_eq!(line_at_y(&top, star.bottom, 20, total), max_first);
+        }
+    }
+
+    #[test]
     fn bucket_count_is_bounded_by_the_read_budget() {
         assert_eq!(bucket_count(0), 1);
         assert_eq!(bucket_count(300), 100);

@@ -2135,7 +2135,7 @@ pub struct MinimapPanel {
     pub total_lines: u64,
     /// 当前视口顶行（画视口框用）。
     pub top_line: u64,
-    /// 当前一屏可见行数。
+    /// 当前一屏可见行数（不含预排滚动余量，与垂直滚动条同源）。
     pub visible_rows: u64,
     /// 超长行占比过高 → 只画比例条。
     pub proportional: bool,
