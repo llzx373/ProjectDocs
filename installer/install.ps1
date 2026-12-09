@@ -11,10 +11,12 @@ $payload = $PSScriptRoot
 . (Join-Path $payload 'system.ps1')
 Set-PdcSandbox $SandboxDir
 $sourceEditor = Join-Path $payload 'editor.exe'
+$sourceCommand = Join-Path $payload 'pdc.cmd'
 $targetEditor = Join-Path $InstallDir 'editor.exe'
 $uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\ProjectDocs'
 
 if (-not (Test-Path $sourceEditor)) { throw "安装包不完整：找不到 $sourceEditor" }
+if (-not (Test-Path $sourceCommand)) { throw "安装包不完整：找不到 $sourceCommand" }
 
 function Get-InstalledEditorProcess {
     Get-Process editor -ErrorAction SilentlyContinue | Where-Object {
@@ -44,6 +46,7 @@ if ($running.Count -gt 0) {
 
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 Copy-Item $sourceEditor $targetEditor -Force
+Copy-Item $sourceCommand (Join-Path $InstallDir 'pdc.cmd') -Force
 Copy-Item (Join-Path $payload 'uninstall.ps1') (Join-Path $InstallDir 'uninstall.ps1') -Force
 Copy-Item (Join-Path $payload 'system.ps1') (Join-Path $InstallDir 'system.ps1') -Force
 $state = Get-PdcState $InstallDir

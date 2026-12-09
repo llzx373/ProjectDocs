@@ -18,10 +18,10 @@ try {
     $payload = Join-Path $work 'payload'
     $install = Join-Path $work 'installed'
     $sandbox = Join-Path $work 'system'
-    $workspace = Join-Path $work 'workspace'
+    $workspace = Join-Path $work 'work space'
     New-Item -ItemType Directory -Force -Path $payload, $workspace | Out-Null
     Copy-Item $editor (Join-Path $payload 'editor.exe')
-    foreach ($name in 'install.ps1', 'uninstall.ps1', 'system.ps1') {
+    foreach ($name in 'install.ps1', 'uninstall.ps1', 'pdc.cmd', 'system.ps1') {
         Copy-Item (Join-Path $PSScriptRoot $name) (Join-Path $payload $name)
     }
     Set-Content (Join-Path $payload 'version.txt') '0.1.2-test' -Encoding ascii
@@ -37,6 +37,7 @@ try {
 
     & (Join-Path $payload 'install.ps1') -Quiet -InstallDir $install -SandboxDir $sandbox | Out-Null
     Assert-True (Test-Path (Join-Path $install 'editor.exe')) '安装后缺少 editor.exe'
+    Assert-True (Test-Path (Join-Path $install 'pdc.cmd')) '安装后缺少 pdc 命令'
     $path = Get-PdcUserPath
     Assert-True ($path.StartsWith($originalPath)) '安装不能删除已有 PATH'
     Assert-True (@($path -split ';' | Where-Object { $_ -ieq $install }).Count -eq 1) '安装目录必须进入 PATH'
@@ -72,6 +73,37 @@ try {
     $report = $stdout | ConvertFrom-Json
     Assert-True ($report.ok -and $report.window) 'editor . 没有完成真实窗口打开'
 
+    $psi.WorkingDirectory = $work
+    $psi.ArgumentList.Clear()
+    $psi.Arguments = "/d /c pdc --quit-after-first-frame --json `"$workspace`" --wait"
+    $process = [Diagnostics.Process]::Start($psi)
+    $stdout = $process.StandardOutput.ReadToEnd()
+    $stderr = $process.StandardError.ReadToEnd()
+    $process.WaitForExit()
+    Assert-True ($process.ExitCode -eq 0) "新终端中的 pdc 目录命令失败：$stdout $stderr"
+    $report = $stdout | ConvertFrom-Json
+    Assert-True ($report.ok -and $report.window) 'pdc 没有完成真实窗口打开'
+    Assert-True ($report.path -eq $workspace) 'pdc 没有正确转发带空格的目录路径'
+
+    $psi.WorkingDirectory = $workspace
+    $psi.Arguments = '/d /c pdc --quit-after-first-frame --json .'
+    $process = [Diagnostics.Process]::Start($psi)
+    $stdout = $process.StandardOutput.ReadToEnd()
+    $stderr = $process.StandardError.ReadToEnd()
+    $process.WaitForExit()
+    Assert-True ($process.ExitCode -eq 0) "普通 pdc . 调用失败：$stdout $stderr"
+    $report = $stdout | ConvertFrom-Json
+    Assert-True ($report.ok -and $report.window) '不带 --wait 的 pdc . 没有完成真实窗口打开'
+    $deadline = [DateTime]::UtcNow.AddSeconds(10)
+    do {
+        $children = @(Get-Process editor -ErrorAction SilentlyContinue | Where-Object {
+            try { $_.Path -eq (Join-Path $install 'editor.exe') } catch { $false }
+        })
+        if ($children.Count -eq 0) { break }
+        Start-Sleep -Milliseconds 50
+    } while ([DateTime]::UtcNow -lt $deadline)
+    Assert-True ($children.Count -eq 0) '普通 pdc . 启动的自测窗口没有退出'
+
     & (Join-Path $payload 'install.ps1') -Quiet -InstallDir $install -SandboxDir $sandbox | Out-Null
     Assert-True (@((Get-PdcUserPath) -split ';' | Where-Object { $_ -ieq $install }).Count -eq 1) '覆盖安装不能重复添加 PATH'
     $txtAssociation = @((Get-PdcState $install).association_values | Where-Object { $_.path -eq 'Software\Classes\.txt' })[0]
@@ -82,6 +114,7 @@ try {
     & (Join-Path $install 'uninstall.ps1') -Quiet -Target $install -SandboxDir $sandbox | Out-Null
     Assert-True ((Get-PdcUserPath) -eq $originalPath) '卸载后 PATH 必须恢复原值'
     Assert-True (-not (Test-Path (Join-Path $install 'editor.exe'))) '卸载必须删除程序'
+    Assert-True (-not (Test-Path (Join-Path $install 'pdc.cmd'))) '卸载必须删除 pdc 命令'
     Assert-True (Test-Path (Join-Path $install 'keep.txt')) '卸载不能递归删除用户文件'
     Assert-True (-not (Test-Path (Join-Path $sandbox 'Desktop\ProjectDocs.lnk'))) '桌面快捷方式未删除'
     $registry = Get-PdcSandboxRegistry
@@ -100,7 +133,7 @@ try {
     & (Join-Path $preexisting 'uninstall.ps1') -Quiet -Target $preexisting -SandboxDir $sandbox | Out-Null
     Assert-True (@((Get-PdcUserPath) -split ';' | Where-Object { $_ -ieq $preexisting }).Count -eq 1) '卸载误删了用户预先添加的 PATH'
 
-    'C18 沙箱验收通过：安装 → 新进程 editor . → 覆盖升级 → 选择性卸载。'
+    'C18 沙箱验收通过：安装 → 新进程 editor . 与 pdc <目录> → 覆盖升级 → 选择性卸载。'
 } finally {
     Set-PdcSandbox ''
     Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue

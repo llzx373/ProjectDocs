@@ -69,7 +69,7 @@ $setupDir = Join-Path $dist $setupName
 Remove-Item $setupDir -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path $setupDir | Out-Null
 Copy-Item $editor (Join-Path $setupDir 'editor.exe')
-foreach ($name in 'install.ps1', 'uninstall.ps1', 'install.cmd', 'system.ps1') {
+foreach ($name in 'install.ps1', 'uninstall.ps1', 'install.cmd', 'pdc.cmd', 'system.ps1') {
     Copy-Item (Join-Path $PSScriptRoot $name) $setupDir
 }
 foreach ($name in 'install.ps1', 'uninstall.ps1', 'system.ps1') {

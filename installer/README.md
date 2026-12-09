@@ -39,11 +39,13 @@ pwsh -NoProfile -File installer\build-installer.ps1 -SkipBuild
 %LOCALAPPDATA%\Programs\ProjectDocs
 ```
 
-重复运行安装程序会替换程序文件并更新快捷方式，不会删除 `%LOCALAPPDATA%\ProjectDocs` 下的用户设置和日志。安装前若编辑器正在运行，会提示先保存并关闭文档。
+重复运行安装程序会替换程序文件、更新 `pdc` 命令和快捷方式，不会删除 `%LOCALAPPDATA%\ProjectDocs` 下的用户设置和日志。安装前若编辑器正在运行，会提示先保存并关闭文档。
+
+`pdc <目录>` 启动后返回命令行；`pdc --wait <目录>` 等待窗口关闭。路径含空格时加引号，例如 `pdc "D:\work space"`。修改用户 `PATH` 后需要新开终端。
 
 安装后创建：
 
-- 当前用户 `PATH` 中的安装目录；新终端可直接运行 `editor .`；重复安装不会重复添加；
+- 当前用户 `PATH` 中的安装目录与 `pdc` 命令；新终端可直接运行 `pdc .`（类似 VS Code 的 `code .`），也可继续使用 `editor .`；重复安装不会重复添加；
 - 文件夹与目录背景的「使用 ProjectDocs 查看」右键入口，命令通过 `%V` 传递目录；
 - 常见文本/代码扩展名的 ProjectDocs 默认关联与 `OpenWithProgids` 选项，双击即可打开；
 - 桌面 `ProjectDocs` 快捷方式；
@@ -73,4 +75,4 @@ Windows 8 及以上版本可能已有受系统保护的 `UserChoice` 默认应�
 pwsh -NoProfile -File installer\test-install.ps1
 ```
 
-测试在 `.pdc-tmp` 中模拟用户 PATH 和注册表，执行安装 → 新进程 `editor .` → 覆盖升级 → 卸载；同时覆盖预先存在的 PATH/ProgID、非递归目录清理。子进程的 `LOCALAPPDATA` 也指向测试目录，不写真实用户配置。
+测试在 `.pdc-tmp` 中模拟用户 PATH 和注册表，执行安装 → 新进程 `editor .` 与 `pdc <含空格目录>` → 覆盖升级 → 卸载；同时覆盖 `--wait`、预先存在的 PATH/ProgID、非递归目录清理。子进程的 `LOCALAPPDATA` 也指向测试目录，不写真实用户配置。

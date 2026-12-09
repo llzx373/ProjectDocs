@@ -147,7 +147,7 @@ ProjectDocs-0.1.2-win64\
 
 安装器会：
 
-- 安装到 `%LOCALAPPDATA%\Programs\ProjectDocs`，把该目录加入用户 `PATH`；**新开**终端可直接执行 `editor .`。
+- 安装到 `%LOCALAPPDATA%\Programs\ProjectDocs`，把该目录加入用户 `PATH` 并安装 `pdc` 命令；**新开**终端可执行 `pdc .`（类似 VS Code 的 `code .`），也可继续使用 `editor .`。
 - 在文件夹及目录背景的右键菜单添加「使用 ProjectDocs 查看」，通过 `%V` 传递目录。
 - 为常见文本/代码扩展名注册 ProjectDocs 默认关联和 `OpenWithProgids` 选项，并创建桌面/开始菜单快捷方式和「已安装的应用」卸载入口。
 - 支持覆盖升级，不重复添加 PATH，不删除 `%LOCALAPPDATA%\ProjectDocs` 下的用户设置与日志。
@@ -165,11 +165,20 @@ Get-Content .\SHA256SUMS.txt
 
 ### 2.3 从命令行启动
 
+安装版提供短命令 `pdc`，与 `editor` 参数完全一致；普通调用启动窗口后立即返回，`--wait` 会等待窗口关闭。
+
 ```powershell
 # 打开当前目录作为工作区（显示欢迎页与文件树）
-editor.exe .
+pdc .
 
-# 打开指定工作区；也可混合给一个目录和多个文件
+# 打开指定工作区；路径含空格时照常加引号
+pdc "F:\work space\myapp"
+
+# 等待窗口关闭后再返回命令行
+pdc --wait F:\work\myapp
+
+# 以下示例使用主程序名；安装版也可把 editor.exe 换成 pdc
+# 可混合给一个目录和多个文件
 editor.exe F:\work\myapp
 editor.exe F:\work\myapp README.md src\main.rs
 

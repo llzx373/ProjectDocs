@@ -55,7 +55,7 @@ if ($state.path_added) { Remove-PdcInstallPath $Target }
 Unregister-PdcShell $state
 Remove-PdcRegistryKey 'Software\Microsoft\Windows\CurrentVersion\Uninstall\ProjectDocs'
 
-$payloadFiles = 'editor.exe', 'uninstall.ps1', 'system.ps1', 'install-state.json'
+$payloadFiles = 'editor.exe', 'pdc.cmd', 'uninstall.ps1', 'system.ps1', 'install-state.json'
 if ($null -ne $PdcSandbox) {
     foreach ($name in $payloadFiles) {
         Remove-Item (Join-Path $Target $name) -Force -ErrorAction SilentlyContinue

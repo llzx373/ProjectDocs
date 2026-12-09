@@ -24,7 +24,7 @@
 安装版固定安装到 `%LOCALAPPDATA%\Programs\ProjectDocs`，并提供：
 
 - 桌面与开始菜单快捷方式；
-- 当前用户 `PATH`，新终端可执行 `editor .`；
+- 当前用户 `PATH` 与 `pdc` 命令，新终端可执行 `pdc .`（类似 VS Code 的 `code .`），也可使用 `editor .`；
 - 文件夹和目录背景的「使用 ProjectDocs 查看」；
 - 常见文本与代码扩展名的打开方式及默认关联；
 - Windows「已安装的应用」中的卸载入口。
@@ -36,8 +36,8 @@
 ## 三分钟上手
 
 ```powershell
-# 打开当前目录：欢迎页 + 文件树
-editor .
+# 打开当前目录：欢迎页 + 文件树（安装版；也可用 editor .）
+pdc .
 
 # 打开文件，或一次打开多个标签
 editor README.md
