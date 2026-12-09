@@ -17335,7 +17335,16 @@ unsafe extern "system" fn wnd_proc(
                 let body_bottom = (client_h
                     - view::scaled_status_bar_height(projectdocs_platform::dpi_scale(hwnd)))
                 .max(body_top);
-                let delta = drag_autoscroll_lines(y, body_top, body_bottom, 8);
+                let selecting = with_cell(|c| {
+                    c.state
+                        .as_ref()
+                        .is_some_and(|s| s.selection_drag)
+                });
+                let delta = if selecting {
+                    drag_autoscroll_lines(y, body_top, body_bottom, 8)
+                } else {
+                    0
+                };
                 if delta != 0 {
                     post_request(ScrollOp::Scroll(crate::scroll::ScrollRequest::Lines(delta)));
                 }
@@ -22724,8 +22733,8 @@ fn scrollbar_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, drag: bool) 
         })
     });
     if let Some((layout, total_cols, visible_cols)) = hbar {
-        if layout.track.contains(x, y) {
-            let was = with_cell(|c| c.state.as_ref().is_some_and(|s| s.hscrollbar_drag));
+        let was = with_cell(|c| c.state.as_ref().is_some_and(|s| s.hscrollbar_drag));
+        if (drag && was) || (!drag && layout.track.contains(x, y)) {
             if !drag {
                 with_cell(|c| {
                     if let Some(s) = c.state.as_mut() {
@@ -22755,10 +22764,10 @@ fn scrollbar_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, drag: bool) 
     }) else {
         return false;
     };
-    if total == 0 || !layout.track.contains(x, y) {
+    let was_dragging = with_cell(|c| c.state.as_ref().is_some_and(|s| s.scrollbar_drag));
+    if total == 0 || (drag && !was_dragging) || (!drag && !layout.track.contains(x, y)) {
         return false;
     }
-    let was_dragging = with_cell(|c| c.state.as_ref().is_some_and(|s| s.scrollbar_drag));
     if !drag {
         with_cell(|c| {
             if let Some(s) = c.state.as_mut() {
@@ -22877,15 +22886,6 @@ fn apply_click_button(
     if run.asking_close {
         return;
     }
-    if drag
-        && !with_cell(|c| {
-            c.state
-                .as_ref()
-                .is_some_and(|s| s.selection_drag)
-        })
-    {
-        return;
-    }
     if !drag {
         with_cell(|c| {
             if let Some(s) = c.state.as_mut() {
@@ -22914,6 +22914,34 @@ fn apply_click_button(
     // **D06**：命令面板是模态浮层；点击只吞掉（键盘 Enter 才是执行）。
     if run.palette.is_some() {
         return;
+    }
+    if drag {
+        let (selection, minimap, scrollbar, horizontal) = with_cell(|c| {
+            c.state
+                .as_ref()
+                .map(|s| {
+                    (
+                        s.selection_drag,
+                        s.minimap_drag,
+                        s.scrollbar_drag,
+                        s.hscrollbar_drag,
+                    )
+                })
+                .unwrap_or_default()
+        });
+        // 鼠标捕获期间拖动始终属于开始时的右栏控件；越过预览、标题栏或另一
+        // 个视图也不能切换归属，否则长文档的小滑块一偏离窄轨道就失去响应。
+        if minimap {
+            minimap_click(hwnd, run, x, y, true);
+            return;
+        }
+        if scrollbar || horizontal {
+            scrollbar_click(hwnd, run, x, y, true);
+            return;
+        }
+        if !selection {
+            return;
+        }
     }
     // **切片 A4/A1**：历史下拉与 Find All 侧栏（都在正文之上/之左，先于滚动条）。
     if !drag && history_click(hwnd, run, x, y) {
@@ -38114,11 +38142,66 @@ mod tests {
             "拖动越界不改归属"
         );
         assert_eq!(offset(&run), before, "拖动 minimap 不改光标");
+        // 经过完整点击入口，并拖进预览：鼠标捕获期间仍归 minimap。
+        apply_click(hwnd, &mut run, 350, 300, 1, true, false, false, false);
+        assert!(with_cell(|c| c.state.as_ref().unwrap().viewport.top_line > 0));
+        assert_eq!(offset(&run), before, "越过预览也不能变成正文或预览拖动");
         let state = with_cell(|c| {
             let s = c.state.as_ref().unwrap();
             (s.minimap_drag, s.scrollbar_drag, s.hscrollbar_drag)
         });
         assert_eq!(state, (true, false, false), "三种拖动互斥");
+        drop(gate);
+    }
+
+    #[test]
+    fn scrollbars_continue_dragging_outside_their_tracks() {
+        let gate = with_cell_test();
+        let data = (0..1_000)
+            .map(|i| format!("line {i:04}\n"))
+            .collect::<String>();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "scrollbar-drag-outside",
+            ".txt",
+            data.as_bytes(),
+        );
+        let mut run = run_with_one_document(&file);
+        let hwnd = HWND(std::ptr::null_mut());
+        let vertical = crate::scrollbar::layout_with_width(
+            0, 0, 800, 600, 0, 20, 1_000, crate::scrollbar::WIDTH,
+        )
+        .unwrap();
+        let horizontal = crate::scrollbar::horizontal_layout(0, 800, 600, 0, 80, 400).unwrap();
+        with_cell(|c| {
+            let s = c.state.as_mut().unwrap();
+            s.total_lines = 1_000;
+            s.viewport.page_rows = 20;
+            s.viewport.columns = 80;
+            s.scroll_columns = 400;
+            s.scrollbar_last = Some(vertical);
+            s.hscrollbar_last = Some(horizontal);
+            s.minimap_rect = None;
+            s.minimap_viewport = None;
+        });
+
+        apply_click(hwnd, &mut run, 793, 10, 1, false, false, false, false);
+        apply_click(hwnd, &mut run, 100, 300, 1, true, false, false, false);
+        let expected = crate::scrollbar::line_at_y(&vertical, 300, 20, 1_000);
+        assert!(expected > 0);
+        assert_eq!(
+            with_cell(|c| c.state.as_ref().unwrap().viewport.top_line),
+            expected,
+            "指针横向离开窄轨道后，垂直拖动仍须更新视口"
+        );
+
+        apply_click(hwnd, &mut run, 80, 595, 1, false, false, false, false);
+        apply_click(hwnd, &mut run, 400, 100, 1, true, false, false, false);
+        assert_eq!(
+            with_cell(|c| c.state.as_ref().unwrap().x_offset),
+            crate::scrollbar::column_at_x(&horizontal, 400, 80, 400),
+            "指针纵向离开轨道后，水平拖动仍须更新偏移"
+        );
         drop(gate);
     }
 
