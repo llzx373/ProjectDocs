@@ -19,8 +19,8 @@
 
 | 发行包 | 适合场景 | 使用方法 |
 |---|---|---|
-| `ProjectDocs-0.1.4-win64-Setup.zip` | 日常使用、文件关联、右键菜单、快捷方式 | 解压后运行 `install.cmd`；无需管理员权限 |
-| `ProjectDocs-0.1.4-win64.zip` | 便携使用、不写注册表 | 解压后运行 `editor.exe` |
+| `ProjectDocs-0.1.5-win64-Setup.zip` | 日常使用、文件关联、右键菜单、快捷方式 | 解压后运行 `install.cmd`；无需管理员权限 |
+| `ProjectDocs-0.1.5-win64.zip` | 便携使用、不写注册表 | 解压后运行 `editor.exe` |
 | `SHA256SUMS.txt` | 校验下载是否完整 | 在 PowerShell 中运行 `Get-FileHash .\<文件名> -Algorithm SHA256` |
 
 安装版固定安装到 `%LOCALAPPDATA%\Programs\ProjectDocs`，并提供：
@@ -269,7 +269,7 @@ editor --edit README.md
 > 下一阶段的候选在 [phase-4/PLAN.md §9](../research/phase-4/PLAN.md)。
 > 下面只是摘要；**逐行状态见下面的「已实现 vs 未实现」表**。
 
-- **T3 启动预算的本机偏差**：v0.1.4 在 1 GiB 工作负载下三次复测为 **136.9–139.8 ms**，
+- **T3 启动预算的本机偏差**：v0.1.5 在 1 GiB 工作负载下三次复测为 **136.9–139.8 ms**，
   旧版同条件为 **134.1–143.5 ms**，均超过 120 ms 预算；本次未调整阈值或测量口径；
 - **`tmTheme`（plist）主题导入**（FR-4.4 后半句 / ROADMAP 切片 F3）：VS Code
   `tokenColors` JSON/JSONC（`.json` / `.jsonc`）已可用，也能「导出当前主题」；

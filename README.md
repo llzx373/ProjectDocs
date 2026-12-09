@@ -28,8 +28,8 @@ ProjectDocs 面向阅读 AI 生成的代码、Markdown 文档和大型日志。�
 
 | 发行包 | 适合场景 | 使用方法 |
 |---|---|---|
-| `ProjectDocs-0.1.4-win64-Setup.zip` | 日常使用 | 解压后运行 `install.cmd`；无需管理员权限 |
-| `ProjectDocs-0.1.4-win64.zip` | 便携使用 | 解压后运行 `editor.exe`；不写注册表 |
+| `ProjectDocs-0.1.5-win64-Setup.zip` | 日常使用 | 解压后运行 `install.cmd`；无需管理员权限 |
+| `ProjectDocs-0.1.5-win64.zip` | 便携使用 | 解压后运行 `editor.exe`；不写注册表 |
 | `SHA256SUMS.txt` | 校验下载 | 核对两个 ZIP 的 SHA-256 |
 
 安装版提供桌面/开始菜单快捷方式、文件关联、目录右键入口和当前用户 PATH。覆盖安装会保留设置、会话与日志。

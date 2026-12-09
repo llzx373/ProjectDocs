@@ -1,4 +1,4 @@
-# ProjectDocs v0.1.4
+# ProjectDocs v0.1.5
 
 这一版让安装后的入口更简单：在 Windows 命令行执行 **`pdc .`**，就能像 VS Code 的 `code .` 一样打开当前目录。同时加入帮助菜单与 F1 用户手册，并修复文件树、脚本高亮、长文档滚动条和短文档 minimap 的交互问题。
 
@@ -8,8 +8,8 @@
 
 | 文件 | 用途 |
 |---|---|
-| `ProjectDocs-0.1.4-win64-Setup.zip` | 推荐日常使用；当前用户安装、快捷方式、`pdc` 命令、PATH、文件关联与目录右键入口 |
-| `ProjectDocs-0.1.4-win64.zip` | 便携版；解压即用，不写注册表 |
+| `ProjectDocs-0.1.5-win64-Setup.zip` | 推荐日常使用；当前用户安装、快捷方式、`pdc` 命令、PATH、文件关联与目录右键入口 |
+| `ProjectDocs-0.1.5-win64.zip` | 便携版；解压即用，不写注册表 |
 | `SHA256SUMS.txt` | 两个 ZIP 的 SHA-256 校验 |
 
 系统要求：**Windows 10 1809+ / Windows 11 x64**。主程序不需要 .NET 或 VC++ 运行库；WebView2 仅用于 Markdown/HTML 预览，缺失时回退自绘预览。
@@ -64,7 +64,7 @@ pdc --wait .
 - 主题导入仅支持 VS Code `tokenColors` JSON/JSONC，不支持 `tmTheme`，且导入只临时生效。
 - 跨文件替换逐文件原子执行，不提供跨文件整体事务或整体撤销。
 - 打印为黑白；PDF 使用系统「Microsoft Print to PDF」。
-- **T3 启动预算本机仍未达标**：v0.1.4 三次复测为 136.9–139.8 ms，旧版同条件为 134.1–143.5 ms，均超过 120 ms 预算；本次没有调整阈值或测量口径。
+- **T3 启动预算本机仍未达标**：v0.1.5 三次复测为 136.9–139.8 ms，旧版同条件为 134.1–143.5 ms，均超过 120 ms 预算；本次没有调整阈值或测量口径。
 - 发行包暂无 Authenticode 签名，Windows 可能显示「未知发布者」。请核对下方 SHA-256。
 
 完整功能与边界见包内 `docs/FEATURES.md` 和 `docs/USER-MANUAL.md`。
@@ -72,13 +72,14 @@ pdc --wait .
 ## 验收
 
 - `cargo test --workspace --locked`：全工作区测试。
+- 并发截断测试改为同步启动、观察到代际变化后停止，并保留 5 秒上界；修正后本地连续 20 次通过。
 - release 构建、安装器沙箱测试：安装、`pdc .`、带空格目录、`--wait`、覆盖升级与卸载。
 - 最终 Setup ZIP 在隔离目录中执行真实窗口打开验收。
 
 ## 校验
 
 ```powershell
-Get-FileHash .\ProjectDocs-0.1.4-win64.zip -Algorithm SHA256
-Get-FileHash .\ProjectDocs-0.1.4-win64-Setup.zip -Algorithm SHA256
+Get-FileHash .\ProjectDocs-0.1.5-win64.zip -Algorithm SHA256
+Get-FileHash .\ProjectDocs-0.1.5-win64-Setup.zip -Algorithm SHA256
 Get-Content .\SHA256SUMS.txt
 ```

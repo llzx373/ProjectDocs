@@ -866,31 +866,55 @@ mod tests {
 
     #[test]
     fn concurrent_truncate_and_rewrite_never_exposes_an_invalid_read() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Barrier};
+
         let original = vec![b'a'; TEST_WINDOW as usize * 2];
         let file = TempFile::new("concurrent-rewrite", &original);
         let mut map = open_small(&file);
         let path = file.path().to_path_buf();
-        let writer = std::thread::spawn(move || {
-            let mut output = std::fs::OpenOptions::new().write(true).open(path).unwrap();
-            for round in 0..200usize {
-                output.set_len(0).unwrap();
-                output.seek(SeekFrom::Start(0)).unwrap();
-                let len = 1 + (round * 7919) % (TEST_WINDOW as usize * 2);
-                output.write_all(&vec![b'b'; len]).unwrap();
-                output.flush().unwrap();
-            }
-        });
+        let start = Arc::new(Barrier::new(2));
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let start = Arc::clone(&start);
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let mut output = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+                start.wait();
+                while !stop.load(Ordering::Acquire) {
+                    output.set_len(0).unwrap();
+                    output.seek(SeekFrom::Start(0)).unwrap();
+                    output.write_all(&vec![b'b'; TEST_WINDOW as usize]).unwrap();
+                    output.flush().unwrap();
+                    std::thread::yield_now();
+                }
+            })
+        };
         let mut buffer = vec![0u8; 8192];
         let mut changed = 0usize;
-        for round in 0..1000u64 {
+        let mut unexpected = None;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        start.wait();
+        for round in 0.. {
             let offset = (round * 7919) % original.len() as u64;
             match map.read_at(offset, &mut buffer) {
                 Ok(n) => assert!(n <= buffer.len()),
                 Err(CoreError::FileChanged { .. }) => changed += 1,
-                Err(error) => panic!("并发截断只能给代际错误，实得 {error:?}"),
+                Err(error) => {
+                    unexpected = Some(error);
+                    break;
+                }
             }
+            if changed > 0 || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::yield_now();
         }
+        stop.store(true, Ordering::Release);
         writer.join().unwrap();
+        if let Some(error) = unexpected {
+            panic!("并发截断只能给代际错误，实得 {error:?}");
+        }
         assert!(changed > 0, "故障注入必须实际碰到至少一次代际变化");
     }
 

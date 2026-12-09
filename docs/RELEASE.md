@@ -1,6 +1,6 @@
 # 发布指南
 
-本文面向维护者。当前公开版本为 **v0.1.4**（此前版本 v0.1.3 / v0.1.2 / v0.1.1 / v0.1.0），发布产物必须来自已提交、已推送的标签提交。
+本文面向维护者。当前公开版本为 **v0.1.5**（此前版本 v0.1.4 / v0.1.3 / v0.1.2 / v0.1.1 / v0.1.0），发布产物必须来自已提交、已推送的标签提交。
 
 ## 1. 发布前检查
 
@@ -40,9 +40,9 @@ pwsh -NoProfile -File installer\build-installer.ps1
 ```powershell
 git switch main
 git pull --ff-only origin main
-git tag -a v0.1.4 -m "ProjectDocs v0.1.4"
+git tag -a v0.1.5 -m "ProjectDocs v0.1.5"
 git push origin main
-git push origin v0.1.4
+git push origin v0.1.5
 ```
 
 标签会触发 `.github/workflows/release.yml`：Windows runner 运行测试、构建两个 ZIP、执行安装器沙箱验收，并用 GitHub CLI 创建 Release、上传 ZIP 和 `SHA256SUMS.txt`。
@@ -50,12 +50,12 @@ git push origin v0.1.4
 若需手工发布本地已验收的产物：
 
 ```powershell
-gh release create v0.1.4 `
-  dist\ProjectDocs-0.1.4-win64.zip `
-  dist\ProjectDocs-0.1.4-win64-Setup.zip `
+gh release create v0.1.5 `
+  dist\ProjectDocs-0.1.5-win64.zip `
+  dist\ProjectDocs-0.1.5-win64-Setup.zip `
   dist\SHA256SUMS.txt `
-  --title "ProjectDocs v0.1.4" `
-  --notes-file docs\RELEASE-NOTES-v0.1.4.md `
+  --title "ProjectDocs v0.1.5" `
+  --notes-file docs\RELEASE-NOTES-v0.1.5.md `
   --verify-tag
 ```
 
