@@ -1777,7 +1777,7 @@ mod tests {
             // （15 字节 / 9 码元）被判成「没涂色」—— 对拍立刻红了，而且**只红中文那一条**。
             //
             // `StyleBits` 另有容量上限（前 `SPAN_BYTES` 个**字节**），超出的部分由
-            // 「最后已知的运行段」铺满，所以判据取 `min(bytes.len(), SPAN_BYTES)`。
+            // `Scan::overflow` 铺满，所以判据取 `min(bytes.len(), SPAN_BYTES)`。
             let mut starts = Vec::new();
             projectdocs_highlight::attach::unit_starts(row.bytes, row.unit_count, &mut starts)
                 .unwrap_or_default();

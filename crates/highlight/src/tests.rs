@@ -188,6 +188,26 @@ fn python_single_quoted_triple_quotes_are_a_separate_context() {
     assert!(out[4].leave.is_none(), "第 4 行的 `'''` 才关掉它");
 }
 
+#[test]
+fn python_same_line_triple_quotes_do_not_leak_to_the_next_line() {
+    let out = highlight_all(Lang::Python, "\"\"\"doc\"\"\"\nreturn 1", Tier::Full);
+    assert_eq!(style_at(&out[0], 0), Style::String);
+    assert!(out[0].leave.is_none(), "同一行闭合的三引号不能留下跨行状态");
+    assert_eq!(style_at(&out[1], 0), Style::Keyword);
+}
+
+#[test]
+fn code_after_the_first_64_bytes_keeps_its_styles() {
+    let text = format!("{}return \"after\" # note", " ".repeat(80));
+    let out = highlight_all(Lang::Python, &text, Tier::Full);
+    let return_at = text.find("return").unwrap() as u16;
+    let string_at = text.find("\"after\"").unwrap() as u16;
+    let comment_at = text.find("# note").unwrap() as u16;
+    assert_eq!(style_at(&out[0], return_at), Style::Keyword);
+    assert_eq!(style_at(&out[0], string_at), Style::String);
+    assert_eq!(style_at(&out[0], comment_at), Style::Comment);
+}
+
 // ══ 4. Markdown 代码围栏 ══════════════════════════════════════════════
 
 #[test]

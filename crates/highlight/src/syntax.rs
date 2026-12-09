@@ -9,8 +9,7 @@
 //! | 关键字 / 类型名 / 字符串 / 注释 / 数字 / 函数名 / 宏 / 属性 | 语义作用域解析、符号表、类型推断 |
 //! | 每种语言一条**上下文（context）列表**，按首字符派发 | 任意正则、反向引用、零宽断言 |
 //! | 跨行上下文（块注释、三引号、围栏、CDATA）| 嵌套上下文（Rust 的块注释**除外**，见 [`Nesting`]）|
-//! | 单行内互相排斥的「扩展」（数字、函数名、字符串）| 多段复合规则（`for (…) in` 这类）|
-//!
+//! | 单行内互相排斥的「扩展」（数字、函数名、字符串）| 多段复合规则（`for (…) in` 这类）|//!
 //! 所以准确的叫法是 **structural colouring（结构色）**：它让「这是一段注释」
 //! 「这是字符串」「这是关键字」在屏幕上一眼可辨，而**不承诺**与语言服务器
 //! 的 token 分类逐字一致。README 与 P8 报告里都按这个口径写。
@@ -42,19 +41,20 @@
 //! # 上下文与「同行的两个上下文」
 //!
 //! [`Context`] 是**跨行**的状态（块注释、多行字符串、围栏）。单行内互相排斥的
-//! 四种东西（数字、函数名、行内字符串、行内注释）另有一个按字节的位图
-//! `[u32; 8]`：每两个字节一个 [`Style`] —— 于是**一行 2 万字符的位图是 10 KB**，
-//! 而一个 `Vec<Style>` 要 2 万字节。这张位图不跨行，随行一起丢掉。
+//! 四种东西（数字、函数名、行内字符串、行内注释）另有一个按字节的位图：
+//! 前 64 字节内联保存，超过后按需扩展。每两个字节一个 [`Style`]，于是一行
+//! 2 万字符的完整位图约为 10 KB，而 `Vec<Style>` 要 2 万字节。
+//! 这张位图不跨行，随行一起丢掉。
 //!
-//! 位图用的是 `u32` 而不是 `u8` 数组：`u32` 的读改写没有「读一半」的问题，
-//! 且 8 个 `u32` 刚好 32 字节 —— 一次缓存行的宽度。
+//! 位图用 `u32` 存储：`u32` 的读改写没有「读一半」的问题，且前 8 个 `u32`
+//! 刚好 32 字节 —— 一次缓存行的宽度。
 
 /// 一个词法样式（= 一个颜色类）。
 ///
 /// # 为什么是 `u8` 而不是枚举 + `Vec`
 ///
 /// 每两个字节存一个 `Style`（位图），一行 2 万字符就是 1 万个值。`u8` 让
-/// 整张位图是 10 KB（`[u32; 8]` 是紧凑位集，见 [`StyleBits`]），而 `usize`
+/// 整张位图是 10 KB（前 64 字节内联，之后按需扩展，见 [`StyleBits`]），而 `usize`
 /// 会是 80 KB —— 那是「排版缓冲复用」这条纪律的反面。
 ///
 /// 顺序**是契约**：`STYLE_COUNT` 与 [`crate::theme`] 的颜色表按同一个下标对齐，
@@ -203,33 +203,29 @@ impl Style {
 /// 与「这个码元属于哪个样式」之间的换算只发生在绘制那一刻（见
 /// [`crate::spans`]）。把位图钉在字节上，状态机与排版层就**只共享一件事**：
 /// 字节下标。
-#[derive(Debug, Clone, Copy)]
-#[derive(Default)]
+#[derive(Debug, Clone, Default)]
 pub struct StyleBits {
-    /// 每 8 个字节一个 `u32`（每个字节 4 位 → 8 字节/u32）。
+    /// 前 64 字节内联保存，普通短行不分配。
     words: [u32; 8],
-    /// 有效字节数（`min(行长, 64)`）。
-    ///
-    /// **只记前 64 字节**：可见区一屏最多画几百列，一行里前 64 字节足够覆盖
-    /// 「字符串开头」「注释整行」这类判断；而 `Scan` 的调用方（`crate::spans`）
-    /// 拿到的本身就是「已经按视口截断的那一行的 UTF-16」，它不会有 64 字节之后
-    /// 还需要颜色的情形 —— **除非**一行 400 列全是同一个字符串，那时整段都用
-    /// 同一个样式，`Style::String` 的「运行段合并」会把它一路铺到行尾
-    /// （见 [`crate::spans::runs_from_scan`] 的 `overflow_style`）。
-    len: u8,
+    /// 超过内联区后按需扩展，覆盖完整扫描范围。
+    extra: Vec<u32>,
+    /// 有效字节数（不超过 [`SPAN_BYTES`]）。
+    len: u16,
 }
 
+const INLINE_WORDS: usize = 8;
 
-/// 一位图能记多少字节（8 个 `u32` × 8 字节/u32）。
-pub const SPAN_BYTES: usize = 64;
+/// 位图最多记录的字节数，与逐行扫描上界一致。
+pub const SPAN_BYTES: usize = 16 * 1024;
 
 impl StyleBits {
     /// 一位图覆盖的最大字节数。
     pub const CAPACITY: usize = SPAN_BYTES;
 
-    /// 清空（复用时调用，不重新分配 —— 它本来就是值类型）。
+    /// 清空（复用时调用，不重新分配）。
     pub fn clear(&mut self) {
-        self.words = [0; 8];
+        self.words = [0; INLINE_WORDS];
+        self.extra.clear();
         self.len = 0;
     }
 
@@ -245,11 +241,8 @@ impl StyleBits {
 
     /// 记一个字节的样式。
     ///
-    /// `byte` 是**行内**的字节下标（不是文档偏移）；超出 [`SPAN_BYTES`] 的写入
-    /// **静默丢弃** —— 这不是「静默失败」：位图是给绘制用的近似，超出部分由
-    /// [`crate::spans`] 用「最后已知的运行段」铺满，所以丢掉一个字节不会让颜色
-    /// 错位，只会让「最后一个样式」继续延伸（那正是绝大多数超长行的实际情况：
-    /// 一整行就是一个字符串或一段注释）。
+    /// `byte` 是**行内**的字节下标（不是文档偏移）。前 64 字节走内联存储，
+    /// 之后按需扩展；超过 [`SPAN_BYTES`] 的写入由调用方用 `Scan::overflow` 兜底。
     #[inline]
     pub fn set(&mut self, byte: usize, style: Style) {
         if byte >= SPAN_BYTES {
@@ -258,10 +251,19 @@ impl StyleBits {
         let w = byte / 8;
         let shift = (byte % 8) * 4;
         let mask = 0xF_u32 << shift;
-        self.words[w] = (self.words[w] & !mask) | ((style as u32) << shift);
+        let word = if w < INLINE_WORDS {
+            &mut self.words[w]
+        } else {
+            let index = w - INLINE_WORDS;
+            if self.extra.len() <= index {
+                self.extra.resize(index + 1, 0);
+            }
+            &mut self.extra[index]
+        };
+        *word = (*word & !mask) | ((style as u32) << shift);
         let need = byte + 1;
         if need > self.len as usize {
-            self.len = need as u8;
+            self.len = need as u16;
         }
     }
 
@@ -273,7 +275,12 @@ impl StyleBits {
         }
         let w = byte / 8;
         let shift = (byte % 8) * 4;
-        Style::from_nibble((self.words[w] >> shift) & 0xF)
+        let word = if w < INLINE_WORDS {
+            self.words[w]
+        } else {
+            self.extra.get(w - INLINE_WORDS).copied().unwrap_or(0)
+        };
+        Style::from_nibble((word >> shift) & 0xF)
     }
 
     /// 把 `[from, to)` 全部刷成同一个样式（注释/字符串段的常见写法）。

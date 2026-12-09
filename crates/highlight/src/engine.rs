@@ -36,9 +36,9 @@ use projectdocs_text::Lang;
 /// **扫描的最大字节数**（确定性上界，见 [`scan_line`] 的 `max_scan_bytes`）。
 ///
 /// 16 KiB：一屏最多画 400 列，而 400 列的一行最多 1600 字节（4 字节/字符），
-/// 16 KiB 是它的 10 倍。超出的部分不扫（颜色用「最后已知的运行段」铺满），
+/// 16 KiB 是它的 10 倍。超出的部分不扫（颜色用 `Scan::overflow` 铺满），
 /// 于是**同一行在任何机器上都得到同样的颜色**，不会因为 CPU 忙闲而变。
-pub const MAX_SCAN_BYTES: usize = 16 * 1024;
+pub const MAX_SCAN_BYTES: usize = crate::syntax::SPAN_BYTES;
 
 /// 一行高亮的输入：调用方能给出的全部事实。
 #[derive(Debug, Clone, Copy)]

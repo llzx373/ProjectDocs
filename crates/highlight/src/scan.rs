@@ -42,14 +42,13 @@ use super::state::LineState;
 pub struct Scan {
     /// 这一行**结束**时的状态（下一行的起始状态）。
     pub end: LineState,
-    /// 每字节的颜色类（只记前 [`StyleBits::CAPACITY`] 字节）。
+    /// 每字节的颜色类（覆盖 [`StyleBits::CAPACITY`] 范围内的字节）。
     pub bits: StyleBits,
     /// 整行（`bits` 覆盖不到的部分）该用什么颜色。
     ///
     /// 它只在一种情形下非 `Default`：**整行落在一个上下文里**
     /// （块注释的中间行、多行字符串的中间行、代码围栏内部）。此时
-    /// `bits` 的前 64 字节也全是那个样式，但「64 字节之后」由调用方用
-    /// 这个字段铺满 —— 见 [`crate::spans`]。
+    /// `bits` 覆盖到的字节也全是那个样式，范围之外由调用方用这个字段铺满
     pub overflow: Style,
     /// 这一行是否**没有**被预筛跳过（诊断用：预筛命中率是性能报告的一块）。
     pub scanned: bool,
@@ -476,7 +475,7 @@ fn scan_emphasis(
     // 循环结束（`pos >= limit`）：行尾状态就是 `cur`。
     //
     // `overflow` 只在「整行（或剩下的全部）都是强调」时才有意义 ——
-    // 它让 64 字节之后的部分也按强调色铺满（见 `StyleBits` 的文档）。
+    // `overflow` 让位图覆盖范围之外的部分也按强调色铺满（见 `StyleBits` 的文档）。
     out.end = LineState(enter.with_emphasis(cur));
     if cur.is_some() {
         out.overflow = cur.style();
@@ -866,7 +865,7 @@ fn scan_quote(def: &Definition, bytes: &[u8], start: usize, limit: usize, out: &
     let after_open = start + q.open.len();
     // 三引号 / 代码围栏在定义表里登记成**上下文**，这里先判它：
     // 若定界符是三连的，说明这一处该开上下文而不是走单行字符串。
-    if let Some((ctx_idx, _close)) = three_quote_context(def, bytes, start, limit) {
+    if let Some((ctx_idx, close)) = three_quote_context(def, bytes, start, limit) {
         // 前缀（定界符本身 + 语言标签）用上下文的样式 —— Markdown 的围栏是
         // `Default`（围栏行整行不该染色），Python 的三引号是 `String`。
         let ctx_style = def
@@ -874,6 +873,14 @@ fn scan_quote(def: &Definition, bytes: &[u8], start: usize, limit: usize, out: &
             .get(ctx_idx as usize)
             .map(|c| c.style)
             .unwrap_or(q.style);
+        let content = start + close.len();
+        if let Some(at) = find(bytes, content, limit, close) {
+            let end = at + close.len();
+            if ctx_style != Style::Default {
+                out.bits.fill(start, end, ctx_style);
+            }
+            return end;
+        }
         if ctx_style != Style::Default {
             out.bits.fill(start, limit, ctx_style);
         }

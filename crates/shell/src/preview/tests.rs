@@ -765,7 +765,7 @@ fn inline_code_keeps_its_content_and_is_measured_verbatim() {
     );
     // 没有闭合：反引号是正文。
     assert_eq!(segs("a ` b"), vec![("a ` b".to_string(), InlineStyle::Plain)]);
-    // 比正文的 64 字节位图宽得多的行也要正确（`StyleBits` 的上界与本模块无关）。
+    // 比正文高亮位图的内联容量宽得多的行也要正确（`StyleBits` 的上界与本模块无关）。
     let long = format!("`{}`", "x".repeat(300));
     assert_eq!(segs(&long), vec![("x".repeat(300), InlineStyle::Code)]);
 }

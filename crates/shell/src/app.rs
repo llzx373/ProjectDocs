@@ -1064,6 +1064,8 @@ struct AppState {
     viewport: crate::scroll::Viewport,
     /// **D08**：本次拖动的粒度（单击=Char、双击=Word、三击=Line）。
     drag_granularity: crate::caret::Granularity,
+    /// 当前左键拖动是否从正文开始；侧栏、标签栏等按下不进入正文拖选。
+    selection_drag: bool,
     /// 打开失败时的提示（画在正文区，替代文本内容）。
     message: Option<Vec<u16>>,
     /// 首帧是否已画过。
@@ -1899,6 +1901,7 @@ impl AppState {
             status,
             viewport: crate::scroll::Viewport::new(1, LAYOUT_MAX_COLUMNS),
             drag_granularity: crate::caret::Granularity::Char,
+            selection_drag: false,
             message: None,
             first_painted: false,
             status_parts: parts,
@@ -17390,6 +17393,7 @@ unsafe extern "system" fn wnd_proc(
             }
             let (was_sidebar_drag, was_preview_drag) = with_cell(|c| {
                 if let Some(s) = c.state.as_mut() {
+                    s.selection_drag = false;
                     s.scrollbar_drag = false;
                     s.hscrollbar_drag = false;
                     s.minimap_drag = false;
@@ -22873,6 +22877,22 @@ fn apply_click_button(
     if run.asking_close {
         return;
     }
+    if drag
+        && !with_cell(|c| {
+            c.state
+                .as_ref()
+                .is_some_and(|s| s.selection_drag)
+        })
+    {
+        return;
+    }
+    if !drag {
+        with_cell(|c| {
+            if let Some(s) = c.state.as_mut() {
+                s.selection_drag = false;
+            }
+        });
+    }
     // **切片 F1**：任何一次点击都让标签提示**立刻**消失（用户已经在动作了，
     // 提示只会挡路）。`hide` 只在真的显示着时才返回真，于是「没有提示」的
     // 那些点击一次重绘都不多付。
@@ -23482,6 +23502,13 @@ fn apply_click_button(
         doc.break_undo_batch();
     }
     run.block_anchor = new_block_anchor;
+    if button == ClickButton::Left {
+        with_cell(|c| {
+            if let Some(s) = c.state.as_mut() {
+                s.selection_drag = true;
+            }
+        });
+    }
     let _ = vp_columns;
     // **修复（拖选闪烁 / 选不满）**：拖动走**异步**重绘。
     //
@@ -38403,6 +38430,66 @@ mod tests {
             granularity_for_clicks(3),
             crate::caret::Granularity::Line
         );
+    }
+
+    #[test]
+    fn moving_after_a_tree_click_does_not_start_a_document_selection() {
+        let gate = with_cell_test();
+        let _fs = crate::filetree::real_fs_lock();
+        let root = projectdocs_testutil::TempDir::new("shell/app", "tree-open-drag");
+        let target = root.write("target.py", b"return 1\n");
+        let source = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "tree-open-drag-source",
+            ".txt",
+            b"source\n",
+        );
+        let mut run = run_with_one_document(&source);
+        run.workspace = crate::workspace::Workspace::new(root.path());
+        let mut tree = crate::filetree::Tree::new(root.path().to_path_buf());
+        tree.open(&crate::filetree::RealFs);
+        run.tree = Some(tree);
+        run.sidebar_open = true;
+        with_cell(|c| {
+            let s = c.state.as_mut().unwrap();
+            s.tree_last_layout = crate::filetree::TreeLayout {
+                panel: Some(crate::filetree::TreeRect {
+                    left: 0,
+                    top: 0,
+                    right: 200,
+                    bottom: 200,
+                }),
+                rows: vec![
+                    crate::filetree::TreeRect {
+                        left: 0,
+                        top: 0,
+                        right: 200,
+                        bottom: 20,
+                    },
+                    crate::filetree::TreeRect {
+                        left: 0,
+                        top: 20,
+                        right: 200,
+                        bottom: 40,
+                    },
+                ],
+                first_row: 0,
+                header: None,
+            };
+        });
+
+        apply_click(hwnd_null(), &mut run, 60, 30, 1, false, false, false, false);
+        assert_eq!(run.documents.active().unwrap().path(), target);
+        assert_eq!(caret_offsets(&mut run), (0, 0), "新文件从无选区开始");
+
+        let (x, y) = body_point(4, 0);
+        apply_click(hwnd_null(), &mut run, x, y, 1, true, false, false, false);
+        assert_eq!(
+            caret_offsets(&mut run),
+            (0, 0),
+            "文件树按下的后续移动不能变成正文拖选"
+        );
+        drop(gate);
     }
 
     #[test]
