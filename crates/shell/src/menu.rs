@@ -235,7 +235,7 @@ static FILE_ITEMS: [MenuEntry; 15] = [
     MenuEntry::Command(Command::ExportTheme),
     // **切片 F4（ROADMAP §4.6）**：打印与命令面板 / `Ctrl+Alt+P` 同源。
     // 文件菜单由 14 项变成 15 项（`menu::tests` 的上界就是 15）；摘要**不进菜单**
-    // —— 它的同源入口是命令面板与状态栏（点字节段），见 README 键位表。
+    // —— 它的同源入口是命令面板与状态栏（点字节段），见 FEATURES 键位表。
     MenuEntry::Command(Command::Print),
     MenuEntry::Command(Command::CloseTab),
     MenuEntry::Separator,

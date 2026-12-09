@@ -2,7 +2,7 @@
 //!
 //! # 为什么要这些测试
 //!
-//! 阶段二写出来的一批数字是**手抄**的：README 说「13 个基准」、SPEC 的 §13 表里
+//! 阶段二写出来的一批数字是**手抄**的：FEATURES 说「13 个基准」、SPEC 的 §13 表里
 //! 列了 13 行、`run.ps1` 的 `$all` 数组里 13 个名字、`benches/Cargo.toml` 里 13 个
 //! `[[bin]]`。四份东西描述同一个集合，而**没有任何东西在读它们**。任何一次「加一个
 //! 基准」只要漏改其中一处，文档就静默地开始说谎 —— 而且这种谎话的最坏形态是
@@ -211,14 +211,14 @@ fn the_latest_bench_report_covers_every_bin() {
 // 2. 文档里那些「数得出来」的数字
 // ───────────────────────────────────────────────────────────────────────────
 
-/// `langs.rs` 的真实定义表数量 == `DISTINCT_LANGUAGES` == README/SPEC 里说的数。
+/// `langs.rs` 的真实定义表数量 == `DISTINCT_LANGUAGES` == FEATURES/SPEC 里说的数。
 ///
 /// 口径：`static DEF_*` 共 **32** 个，其中 `DEF_PLAIN` 是**哨兵**（没有定义的语言
 /// 一律落到它，`is_noop()` 为真），不算「一份定义」。真实定义 = **31** 份，
 /// 与 `pub const DISTINCT_LANGUAGES: usize = 31` 同值。
 ///
 /// 这条测试是 P9 的诚实性抽查里唯一**当场抓到的不一致**：代码里是 31，
-/// 而 README / SPEC / CHANGELOG / RESULTS 四份文档一律写「26 份」——
+/// 而 FEATURES / SPEC / CHANGELOG / RESULTS 四份文档一律写「26 份」——
 /// 抄的是更早期的数。修法：文档改成 31，这条测试从此把两个数焊在一起。
 #[test]
 fn the_definition_count_matches_what_the_docs_claim() {
@@ -264,7 +264,7 @@ fn the_definition_count_matches_what_the_docs_claim() {
     );
 
     // 文档那一侧也要写着同一个数。
-    for doc in ["README.md", "research/phase-2/RESULTS.md", "CHANGELOG.md"] {
+    for doc in ["docs/FEATURES.md", "research/phase-2/RESULTS.md", "CHANGELOG.md"] {
         let d = read(doc);
         assert!(
             d.contains(&format!("{real} 份")) || d.contains(&format!("{real} 种")),
@@ -277,13 +277,13 @@ fn the_definition_count_matches_what_the_docs_claim() {
 ///
 /// # 这条测试的前身，以及它为什么会红
 ///
-/// P9 写它时是 `the_single_theme_shortfall_is_admitted_everywhere`：它断言「README /
+/// P9 写它时是 `the_single_theme_shortfall_is_admitted_everywhere`：它断言「FEATURES /
 /// SPEC / RESULTS 三份文档都必须写明主题**只有 1 套**」，并断言 `theme.rs` 里恰好
 /// 一个 `pub const DARK`。
 ///
 /// **阶段三批次 0.4 把 5 套交付了**，于是这条测试开始红 —— 而它红得**对**：
 /// 它守的那条事实变了。此时的正确动作是**改判据**（把「必须承认只有 1 套」换成
-/// 「必须写清有几套，且与代码同数」），而**不是**把 README 改回「只有 1 套」。
+/// 「必须写清有几套，且与代码同数」），而**不是**把 FEATURES 改回「只有 1 套」。
 ///
 /// > 这正是阶段四 §1.3 那个缺陷的另一半：一条**基于旧事实**的测试会主动阻止
 /// > 文档跟上代码。判据要绑在**代码**上，不要绑在「当时的文档措辞」上。
@@ -292,7 +292,7 @@ fn the_definition_count_matches_what_the_docs_claim() {
 ///
 /// 1. 代码侧：`Colours::ALL` 的长度 == 5（`[Colours; 5]` 让长度进类型，
 ///    改长度会编译失败；这里再对一遍文档说的数）；
-/// 2. 文档侧：README 与 SPEC 都必须写出「5 套」这个数。
+/// 2. 文档侧：FEATURES 与 SPEC 都必须写出「5 套」这个数。
 #[test]
 fn the_five_themes_are_admitted_everywhere() {
     // ── 代码侧 ────────────────────────────────────────────────────────────
@@ -356,7 +356,7 @@ fn the_five_themes_are_admitted_everywhere() {
 
     // ── 文档侧 ────────────────────────────────────────────────────────────
     let want = format!("{declared} 套");
-    for doc in ["README.md", "SPEC.md"] {
+    for doc in ["docs/FEATURES.md", "SPEC.md"] {
         let d = read(doc);
         assert!(
             d.contains(&want),
@@ -365,7 +365,7 @@ fn the_five_themes_are_admitted_everywhere() {
     }
 }
 
-/// **阶段五批次 3**：软换行 × 折叠的合成必须有代码、README 与 SPEC 三处证据。
+/// **阶段五批次 3**：软换行 × 折叠的合成必须有代码、FEATURES 与 SPEC 三处证据。
 #[test]
 fn wrap_and_fold_composition_is_documented_as_implemented() {
     let visual = read("crates/shell/src/visual.rs");
@@ -392,14 +392,14 @@ fn wrap_and_fold_composition_is_documented_as_implemented() {
         "滚动层必须有「行 + 段」的落点请求"
     );
 
-    let readme = read("README.md");
+    let features = read("docs/FEATURES.md");
     assert!(
-        !readme.contains("两张映射表尚未合成"),
-        "README 不能再把软换行 × 折叠写成「尚未合成」"
+        !features.contains("两张映射表尚未合成"),
+        "FEATURES 不能再把软换行 × 折叠写成「尚未合成」"
     );
     assert!(
-        readme.contains("compose_visible_rows") && readme.contains("滚轮与 Page 步长"),
-        "README 应当写明合成函数与已接线的滚动路径"
+        features.contains("compose_visible_rows") && features.contains("滚轮与 Page 步长"),
+        "FEATURES 应当写明合成函数与已接线的滚动路径"
     );
 
     let spec = read("SPEC.md");
@@ -410,7 +410,7 @@ fn wrap_and_fold_composition_is_documented_as_implemented() {
 }
 
 /// **阶段五批次 5**：自绘 UI 的像素验收必须真的有「画进 DIB、再读像素」的测试，
-/// 而且 README / SPEC 不能再把它写成「只到数据层」。
+/// 而且 FEATURES / SPEC 不能再把它写成「只到数据层」。
 #[test]
 fn custom_ui_pixels_are_drawn_into_a_dib_and_asserted() {
     let pixels = read("crates/shell/src/view/pixel_tests.rs");
@@ -441,14 +441,14 @@ fn custom_ui_pixels_are_drawn_into_a_dib_and_asserted() {
         "像素测试抓到的「行号槽盖住 chrome」必须有修复点"
     );
 
-    let readme = read("README.md");
+    let features = read("docs/FEATURES.md");
     assert!(
-        readme.contains("阶段五批次 5") && readme.contains("CreateDIBSection"),
-        "README 必须写明像素验收的做法"
+        features.contains("阶段五批次 5") && features.contains("CreateDIBSection"),
+        "FEATURES 必须写明像素验收的做法"
     );
     assert!(
-        !readme.contains("只到 `PDC_DEBUG_*` 的数据层"),
-        "README 不能再把自绘 UI 的验收写成只到数据层"
+        !features.contains("只到 `PDC_DEBUG_*` 的数据层"),
+        "FEATURES 不能再把自绘 UI 的验收写成只到数据层"
     );
 
     let spec = read("SPEC.md");
@@ -458,7 +458,7 @@ fn custom_ui_pixels_are_drawn_into_a_dib_and_asserted() {
     );
 }
 
-/// FR-2.3 多光标**已实现**：代码、README、SPEC 三处对拍。
+/// FR-2.3 多光标**已实现**：代码、FEATURES、SPEC 三处对拍。
 #[test]
 fn multi_cursor_is_documented_as_implemented() {
     let editor = read("crates/shell/src/editor.rs");
@@ -471,20 +471,20 @@ fn multi_cursor_is_documented_as_implemented() {
         "Editor 必须有 `normalize_cursors`（排序 / 去重 / 合并重叠选区）"
     );
 
-    let readme = read("README.md");
-    let line = readme
+    let features = read("docs/FEATURES.md");
+    let line = features
         .lines()
         .find(|l| {
             l.starts_with('|') && l.contains("多光标") && l.contains("FR-2.3")
         })
-        .expect("README 能力表里必须有一行多光标（FR-2.3）");
+        .expect("FEATURES 能力表里必须有一行多光标（FR-2.3）");
     assert!(
         line.contains("已实现"),
-        "README 的多光标行必须标「已实现」：{line}"
+        "FEATURES 的多光标行必须标「已实现」：{line}"
     );
     assert!(
         !line.contains("❌"),
-        "README 的多光标行不能再标 ❌：{line}"
+        "FEATURES 的多光标行不能再标 ❌：{line}"
     );
 
     let spec = read("SPEC.md");
@@ -498,7 +498,7 @@ fn multi_cursor_is_documented_as_implemented() {
     );
 }
 
-/// FR-3.3 正则搜索**已实现**：引擎、`Pattern` 开关、README 与 SPEC 必须说同一件事。
+/// FR-3.3 正则搜索**已实现**：引擎、`Pattern` 开关、FEATURES 与 SPEC 必须说同一件事。
 #[test]
 fn regex_search_is_documented_as_implemented() {
     // 代码侧：零依赖引擎 + `Pattern` 的正则分支 + 语法错误位置。
@@ -517,19 +517,19 @@ fn regex_search_is_documented_as_implemented() {
         "`SearchOptions` 必须有 `regex` 开关"
     );
 
-    // README 的能力表：不再标未实现。
-    let readme = read("README.md");
-    let line = readme
+    // FEATURES 的能力表：不再标未实现。
+    let features = read("docs/FEATURES.md");
+    let line = features
         .lines()
         .find(|l| l.contains("正则搜索") && l.starts_with('|'))
-        .expect("README 能力表里必须有一行正则搜索");
+        .expect("FEATURES 能力表里必须有一行正则搜索");
     assert!(
         line.contains("已实现"),
-        "README 的正则能力行必须标「已实现」：{line}"
+        "FEATURES 的正则能力行必须标「已实现」：{line}"
     );
     assert!(
         !line.contains("❌"),
-        "README 的正则能力行不能再标 ❌：{line}"
+        "FEATURES 的正则能力行不能再标 ❌：{line}"
     );
 
     // SPEC §2.3 的 FR-3.3 行：验收列要写「已实现」。
@@ -547,25 +547,25 @@ fn regex_search_is_documented_as_implemented() {
 /// `--diff` **已实现**，退出码 3 保留为「未实现」的历史编号。
 ///
 /// 阶段四 2.1 之前这条测试守的是「`--diff` 必须明确报未实现、退出 3」。
-/// 现在它守的是**相反的事实**：README 的能力表不能再把 `--diff` 标成 ❌，
+/// 现在它守的是**相反的事实**：FEATURES 的能力表不能再把 `--diff` 标成 ❌，
 /// `cli.rs` 的常量仍然在（编号不漂移），但 `main.rs` 不再拿它当 `--diff` 的出口。
 #[test]
 fn diff_is_documented_as_implemented_and_exit_three_is_reserved() {
-    let readme = read("README.md");
+    let features = read("docs/FEATURES.md");
     // 取**能力表**里的那一行，而不是「第一条含 `--diff` 的表格行」：
     // 阶段四收尾新增的「阶段四实测」表也含 `--diff`，而它本来就不该写「已实现」。
     // 这是批次 0 记过的同一类取数错误（判据对、范围错）。
-    let line = readme
+    let line = features
         .lines()
         .find(|l| l.contains("--diff") && l.contains("差异对比") && l.starts_with('|'))
-        .expect("README 能力表里必须有一行 --diff（名字含「差异对比」）");
+        .expect("FEATURES 能力表里必须有一行 --diff（名字含「差异对比」）");
     assert!(
         line.contains("已实现"),
-        "README 的 --diff 能力行必须标「已实现」：{line}"
+        "FEATURES 的 --diff 能力行必须标「已实现」：{line}"
     );
     assert!(
         !line.contains("❌"),
-        "README 的 --diff 能力行不能再标 ❌：{line}"
+        "FEATURES 的 --diff 能力行不能再标 ❌：{line}"
     );
     let cli = read("crates/shell/src/cli.rs");
     assert!(
@@ -584,10 +584,10 @@ fn diff_is_documented_as_implemented_and_exit_three_is_reserved() {
 fn reader_requirements_have_commit_and_behaviour_acceptance() {
     let plan = read("research/AI-WORKSPACE-READER-PLAN.md");
     let spec = read("SPEC.md");
-    let readme = read("README.md");
+    let features = read("docs/FEATURES.md");
     assert!(spec.contains("AI-WORKSPACE-READER-PLAN.md"));
     assert!(spec.contains("RD-01") && spec.contains("RD-11"));
-    assert!(readme.contains("AI-WORKSPACE-READER-PLAN.md"));
+    assert!(features.contains("AI-WORKSPACE-READER-PLAN.md"));
 
     for n in 1..=11 {
         let id = format!("RD-{n:02}");
@@ -606,11 +606,11 @@ fn reader_requirements_have_commit_and_behaviour_acceptance() {
 /// C10 的完成态必须有需求、实现与真实像素三层证据。
 #[test]
 fn folding_is_marked_complete_with_final_rows_and_pixel_evidence() {
-    let readme = read("README.md");
-    let row = readme
+    let features = read("docs/FEATURES.md");
+    let row = features
         .lines()
         .find(|line| line.starts_with('|') && line.contains("Markdown 按标题折叠"))
-        .expect("README 必须有 Markdown 折叠能力行");
+        .expect("FEATURES 必须有 Markdown 折叠能力行");
     assert!(row.contains("已实现") && row.contains("C10"), "{row}");
     assert!(row.contains("RenderedRow") && row.contains("像素"), "{row}");
 
@@ -743,14 +743,14 @@ fn named_sessions_are_documented_with_save_load_import_export_and_limits() {
         assert!(tests.contains(test), "缺少命名会话纯逻辑测试：{test}");
     }
 
-    // 文档：README 能力表 + USER-MANUAL 会话章节 + ROADMAP E2 状态 + CHANGELOG。
-    let readme = read("README.md");
-    let row = readme
+    // 文档：FEATURES 能力表 + USER-MANUAL 会话章节 + ROADMAP E2 状态 + CHANGELOG。
+    let features = read("docs/FEATURES.md");
+    let row = features
         .lines()
         .find(|line| line.starts_with('|') && line.contains("命名会话"))
-        .expect("README 能力表必须有一行命名会话（E2）");
+        .expect("FEATURES 能力表必须有一行命名会话（E2）");
     for needle in ["已实现", "E2", "导入", "导出", "50"] {
-        assert!(row.contains(needle), "README 命名会话行缺少 `{needle}`：{row}");
+        assert!(row.contains(needle), "FEATURES 命名会话行缺少 `{needle}`：{row}");
     }
     let manual = read("docs/USER-MANUAL.md");
     assert!(
@@ -775,7 +775,7 @@ fn named_sessions_are_documented_with_save_load_import_export_and_limits() {
 /// # 这条测试怎么红（它先于实现写出来）
 ///
 /// 在 HEAD（`bcb84e4`）上运行时 `workspace.rs` 里没有 `pub struct Root` /
-/// `add_root`，ROADMAP 写的是「E1 未实现」，README 没有「多根文件树」行 ——
+/// `add_root`，ROADMAP 写的是「E1 未实现」，FEATURES 没有「多根文件树」行 ——
 /// 三处任一都会让这条测试红（前两处是 `assert!`，文档处是找不到行）。
 /// 实现之后它核对：
 ///
@@ -899,14 +899,14 @@ fn multi_root_workspaces_are_documented_with_roots_merge_and_scope() {
         );
     }
 
-    // 文档：README 能力表 + USER-MANUAL 导航章节 + ROADMAP E1 状态 + CHANGELOG。
-    let readme = read("README.md");
-    let row = readme
+    // 文档：FEATURES 能力表 + USER-MANUAL 导航章节 + ROADMAP E1 状态 + CHANGELOG。
+    let features = read("docs/FEATURES.md");
+    let row = features
         .lines()
         .find(|line| line.starts_with('|') && line.contains("多根文件树"))
-        .expect("README 能力表必须有一行多根文件树（E1）");
+        .expect("FEATURES 能力表必须有一行多根文件树（E1）");
     for needle in ["已实现", "E1", "独立", "范围"] {
-        assert!(row.contains(needle), "README 多根行缺少 `{needle}`：{row}");
+        assert!(row.contains(needle), "FEATURES 多根行缺少 `{needle}`：{row}");
     }
     let manual = read("docs/USER-MANUAL.md");
     assert!(
@@ -944,7 +944,7 @@ fn multi_root_workspaces_are_documented_with_roots_merge_and_scope() {
 /// | 应用层接线（开 / 关 / 换焦点 / 同步） | `split_enable` / `split_disable` / `focus_pane` / `split_sync_scroll` |
 /// | 单视图逐字节等价的前提 | `split: None`（启动时） |
 /// | 验收测试名 | 纯逻辑 + app 层 + 像素各一组 |
-/// | README 能力行 / USER-MANUAL 章节 / ROADMAP E3 状态 / CHANGELOG | 四份文档 |
+/// | FEATURES 能力行 / USER-MANUAL 章节 / ROADMAP E3 状态 / CHANGELOG | 四份文档 |
 #[test]
 fn dual_view_and_sync_scroll_are_documented_with_geometry_ownership_and_sync() {
     let module = read("crates/shell/src/split.rs");
@@ -993,13 +993,13 @@ fn dual_view_and_sync_scroll_are_documented_with_geometry_ownership_and_sync() {
         pixels.contains("split_panes_paint_two_bodies_two_tab_strips_and_one_divider"),
         "像素断言必须覆盖两块正文 / 两条标签栏 / 分界线"
     );
-    let readme = read("README.md");
-    let row = readme
+    let features = read("docs/FEATURES.md");
+    let row = features
         .lines()
         .find(|line| line.starts_with('|') && line.contains("双视图 + 同步滚动"))
-        .expect("README 能力表必须有一行双视图（E3）");
+        .expect("FEATURES 能力表必须有一行双视图（E3）");
     for needle in ["E3", "同步滚动", "Ctrl+\\", "F6"] {
-        assert!(row.contains(needle), "README 双视图行缺少 `{needle}`：{row}");
+        assert!(row.contains(needle), "FEATURES 双视图行缺少 `{needle}`：{row}");
     }
     let manual = read("docs/USER-MANUAL.md");
     assert!(
@@ -1034,7 +1034,7 @@ fn dual_view_and_sync_scroll_are_documented_with_geometry_ownership_and_sync() {
 /// | 应用层接线 | `zoom_step` / `apply_zoom_level` / `persist_zoom_metrics` / `set_fullscreen` / `set_focus_mode` / `apply_font_live` |
 /// | 字号立即生效 | 设置页测试 `font_metrics_are_live_ints_in_pixels` |
 /// | 像素验收 | 80%/200% 三条 + 两种模式两条 |
-/// | README / USER-MANUAL / ROADMAP / CHANGELOG | 四份文档 |
+/// | FEATURES / USER-MANUAL / ROADMAP / CHANGELOG | 四份文档 |
 #[test]
 fn zoom_fullscreen_and_focus_are_documented_with_geometry_and_persistence() {
     let zoom = read("crates/shell/src/zoom.rs");
@@ -1116,13 +1116,13 @@ fn zoom_fullscreen_and_focus_are_documented_with_geometry_and_persistence() {
     ] {
         assert!(chrome_pixels.contains(test), "缺少模式像素断言：{test}");
     }
-    let readme = read("README.md");
-    let row = readme
+    let features = read("docs/FEATURES.md");
+    let row = features
         .lines()
         .find(|line| line.starts_with('|') && line.contains("缩放 / 全屏 / 专注模式"))
-        .expect("README 能力表必须有一行缩放 / 全屏 / 专注模式（F2）");
+        .expect("FEATURES 能力表必须有一行缩放 / 全屏 / 专注模式（F2）");
     for needle in ["F2", "Ctrl+滚轮", "F11", "Ctrl+Shift+F11", "80%", "立即生效"] {
-        assert!(row.contains(needle), "README 缩放行缺少 `{needle}`：{row}");
+        assert!(row.contains(needle), "FEATURES 缩放行缺少 `{needle}`：{row}");
     }
     let manual = read("docs/USER-MANUAL.md");
     for needle in [
@@ -1162,7 +1162,7 @@ fn zoom_fullscreen_and_focus_are_documented_with_geometry_and_persistence() {
 /// | 菜单与命令面板同源 | `Command::ImportTheme` / `Command::ExportTheme` |
 /// | 导入临时生效、失败不改、导出可再导入 | app 层五个测试 + 纯逻辑七个测试 |
 /// | 真像素 | `imported_theme_changes_comment_keyword_string_and_body_pixels` |
-/// | 四份文档 + SPEC | README / USER-MANUAL / ROADMAP / CHANGELOG / SPEC |
+/// | 四份文档 + SPEC | FEATURES / USER-MANUAL / ROADMAP / CHANGELOG / SPEC |
 #[test]
 fn theme_import_supports_vscode_token_colors_with_export_and_limits() {
     let module = read("crates/shell/src/theme_import.rs");
@@ -1236,13 +1236,13 @@ fn theme_import_supports_vscode_token_colors_with_export_and_limits() {
         "缺少导入主题的语义色像素断言"
     );
 
-    let readme = read("README.md");
-    let row = readme
+    let features = read("docs/FEATURES.md");
+    let row = features
         .lines()
         .find(|line| line.starts_with('|') && line.contains("主题导入"))
-        .expect("README 能力表必须有一行主题导入（F3）");
+        .expect("FEATURES 能力表必须有一行主题导入（F3）");
     for needle in ["已实现", "F3", "tokenColors", "导出", "256"] {
-        assert!(row.contains(needle), "README 主题导入行缺少 `{needle}`：{row}");
+        assert!(row.contains(needle), "FEATURES 主题导入行缺少 `{needle}`：{row}");
     }
     let manual = read("docs/USER-MANUAL.md");
     for needle in [
@@ -1285,7 +1285,7 @@ fn theme_import_supports_vscode_token_colors_with_export_and_limits() {
 /// | GDI 薄层与平台层 | `view::draw_print_page` / `print_metrics` 与 `print_dialog` / `PrintJob` |
 /// | 打印不改文档、入口同源 | app 测试 + `Command::Print` / `DocumentSummary` |
 /// | 真像素（页眉 / 正文 / 页脚 / 分页线） | `view/print_pixel_tests.rs` |
-/// | 五份文档 + SPEC | README / USER-MANUAL / ROADMAP / CHANGELOG / SPEC |
+/// | 五份文档 + SPEC | FEATURES / USER-MANUAL / ROADMAP / CHANGELOG / SPEC |
 #[test]
 fn print_and_summary_are_documented_with_pagination_and_limits() {
     let print = read("crates/shell/src/print.rs");
@@ -1367,11 +1367,11 @@ fn print_and_summary_are_documented_with_pagination_and_limits() {
         assert!(pixels.contains(test), "缺少打印像素断言：{test}");
     }
 
-    let readme = read("README.md");
-    let row = readme
+    let features = read("docs/FEATURES.md");
+    let row = features
         .lines()
         .find(|line| line.starts_with('|') && line.contains("打印 / PDF / 文件摘要"))
-        .expect("README 能力表必须有一行打印 / PDF / 文件摘要（F4）");
+        .expect("FEATURES 能力表必须有一行打印 / PDF / 文件摘要（F4）");
     for needle in [
         "已实现",
         "F4",
@@ -1381,13 +1381,13 @@ fn print_and_summary_are_documented_with_pagination_and_limits() {
         "500",
         "1 MiB",
     ] {
-        assert!(row.contains(needle), "README 打印 / 摘要行缺少 `{needle}`：{row}");
+        assert!(row.contains(needle), "FEATURES 打印 / 摘要行缺少 `{needle}`：{row}");
     }
-    let keys = readme
+    let keys = features
         .lines()
         .find(|line| line.contains("`Ctrl+Alt+P`") && line.starts_with('|'))
-        .expect("README 键位表必须有 Ctrl+Alt+P");
-    assert!(keys.contains("打印"), "README 键位表的 Ctrl+Alt+P 必须写明是打印：{keys}");
+        .expect("FEATURES 键位表必须有 Ctrl+Alt+P");
+    assert!(keys.contains("打印"), "FEATURES 键位表的 Ctrl+Alt+P 必须写明是打印：{keys}");
     let manual = read("docs/USER-MANUAL.md");
     for needle in [
         "打印、PDF 与文件摘要",
@@ -1430,7 +1430,7 @@ fn print_and_summary_are_documented_with_pagination_and_limits() {
 /// | 纯逻辑 | `webpreview` 六个子模块的关键入口（HTML / 协议 / 策略 / 运行时 / IPC / 事件） |
 /// | 宿主 | `webview_host` 的创建 / 协议 / 导航 / IPC / 销毁 |
 /// | 接线 | `app.rs` 的引擎决策、双向同步、外链确认、启动断言 |
-/// | 文档 | README / USER-MANUAL / SPEC / ROADMAP / CHANGELOG / SETTINGS-PLAN |
+/// | 文档 | FEATURES / USER-MANUAL / SPEC / ROADMAP / CHANGELOG / SETTINGS-PLAN |
 #[test]
 fn web_preview_is_documented_with_security_and_fallback() {
     // ── 纯逻辑层 ────────────────────────────────────────────────────────
@@ -1525,13 +1525,13 @@ fn web_preview_is_documented_with_security_and_fallback() {
     }
 
     // ── 文档 ────────────────────────────────────────────────────────────
-    let readme = read("README.md");
-    let row = readme
+    let features = read("docs/FEATURES.md");
+    let row = features
         .lines()
         .find(|line| line.starts_with('|') && line.contains("Markdown / HTML 预览"))
-        .expect("README 能力表必须有一行 Markdown / HTML 预览（切片 G）");
+        .expect("FEATURES 能力表必须有一行 Markdown / HTML 预览（切片 G）");
     for needle in ["WebView2", "pdc://", "preview.engine", "8 MiB", "降级", "CSP"] {
-        assert!(row.contains(needle), "README 预览行缺少 `{needle}`：{row}");
+        assert!(row.contains(needle), "FEATURES 预览行缺少 `{needle}`：{row}");
     }
     let manual = read("docs/USER-MANUAL.md");
     for needle in ["WebView2", "preview.engine", "两次", "禁脚本"] {
@@ -1562,12 +1562,12 @@ fn web_preview_is_documented_with_security_and_fallback() {
 /// | 纯逻辑 | `webpreview/pure.rs` 的导航栈 / 链接分类 / 标题栏 |
 /// | 几何 | `preview::layout_full`（复用面板几何，不新增常量） |
 /// | 接线 | `app.rs` 的进入 / 退出 / 导航 / IPC / 快捷键 |
-/// | 文档 | README / USER-MANUAL / SPEC / ROADMAP / CHANGELOG |
+/// | 文档 | FEATURES / USER-MANUAL / SPEC / ROADMAP / CHANGELOG |
 ///
 /// # 红法
 ///
 /// 在旧代码（没有 G3）上跑这条测试：`pure.rs` 不存在 → 第一条 `read` 失败；
-/// 把 README 的「纯预览页」段删掉 → 文档断言失败。
+/// 把 FEATURES 的「纯预览页」段删掉 → 文档断言失败。
 #[test]
 fn pure_preview_is_documented_with_entries_navigation_and_esc() {
     // ── 纯逻辑层 ────────────────────────────────────────────────────────
@@ -1632,9 +1632,9 @@ fn pure_preview_is_documented_with_entries_navigation_and_esc() {
         "缺少纯预览页的像素验收"
     );
     // ── 文档 ────────────────────────────────────────────────────────────
-    let readme = read("README.md");
+    let features = read("docs/FEATURES.md");
     for needle in ["纯预览页", "Ctrl+Shift+Alt+V", "Alt+←"] {
-        assert!(readme.contains(needle), "README 缺少 `{needle}`");
+        assert!(features.contains(needle), "FEATURES 缺少 `{needle}`");
     }
     let manual = read("docs/USER-MANUAL.md");
     for needle in ["纯预览页", "Alt+Enter", "Shift+单击"] {

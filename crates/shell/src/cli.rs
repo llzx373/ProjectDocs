@@ -12,7 +12,7 @@
 //! 2. 新增 [`EXIT_*`] 常量与 [`usage_error`] / [`unsupported`]：错误信息的措辞
 //!    与退出码在同一个文件里，读者不必跨三个文件拼出「这句话对应几号退出码」。
 //!
-//! # 阶段四 0.4：`--help` 与 README 对账
+//! # 阶段四 0.4：`--help` 与 docs/FEATURES.md 对账
 //!
 //! 阶段三交付后，这一份帮助里「还没有的功能」一节仍在列**语法高亮、全文搜索与替换、
 //! Markdown 预览、文件树** 四项 —— 它们在阶段二 P7/P8 与阶段三批次 4.3 / 2.1
@@ -24,13 +24,13 @@
 //! | 守它的东西 | 它防的是 |
 //! |---|---|
 //! | [`UNIMPLEMENTED_FEATURES`]（本文件，一个 `const` 数组） | 帮助文本与判据**各自手写**会分叉 —— 现在两边读同一份 |
-//! | `crates/conformance/tests/alignment.rs` 的 `every_help_missing_feature_is_documented_in_readme` | 这份列表与 README 的「不能干什么」清单不一致 |
+//! | `crates/conformance/tests/alignment.rs` 的 `every_help_missing_feature_is_documented_in_features` | 这份列表与 docs/FEATURES.md 的「不能干什么」清单不一致 |
 //! | 同文件的 `help_never_lists_a_delivered_feature_as_missing` | 列表里混进了**已经做完**的能力（这正是阶段四修掉的那个缺陷） |
 
 /// `--help` 里「还没有的功能」那一节的项目清单（**唯一**事实来源）。
 ///
-/// 帮助文本的措辞由它渲染，`crates/conformance` 拿它与 README 对拍。
-/// 往这里加一条之前先问：README 的能力表里它是不是也标着 ❌ / ⚠️？
+/// 帮助文本的措辞由它渲染，`crates/conformance` 拿它与 docs/FEATURES.md 对拍。
+/// 往这里加一条之前先问：docs/FEATURES.md 的能力表里它是不是也标着 ❌ / ⚠️？
 /// 两边必须同时改 —— 这正是阶段四 0.4 要修的缺陷的形状。
 pub const UNIMPLEMENTED_FEATURES: &[&str] = &[
     "落盘模式",
@@ -181,9 +181,9 @@ ProjectDocs editor {VERSION} — 启动极快、打开时间与文件大小无�
   （非命令行的能力清单见下面「还没有的功能」。）
 
 还没有的功能（不是命令行选项；清单来自 `UNIMPLEMENTED_FEATURES`，
-由 conformance 测试与 README 对拍）：
+由 conformance 测试与 docs/FEATURES.md 对拍）：
 {unimplemented}
-  （逐行的「已实现 vs 未实现」见 README 的那张表。）
+  （逐行的「已实现 vs 未实现」见 docs/FEATURES.md 的那张表。）
 
 输出：
   人读模式（默认）—— 打开报告与 --startuptime 都写 stderr，stdout 保持干净，
@@ -358,7 +358,7 @@ mod tests {
 
     #[test]
     fn exit_codes_are_the_documented_ones() {
-        // 这张表就是 --help 里那张：改这里必须同时改帮助文本与 README。
+        // 这张表就是 --help 里那张：改这里必须同时改帮助文本与 docs/FEATURES.md。
         assert_eq!(
             (
                 EXIT_OK,

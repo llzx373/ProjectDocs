@@ -1961,7 +1961,7 @@ static DEF_MARKDOWN: Definition = lang! {
 /// 文档），要支持嵌套就得给**每个**语言开两个上下文编号、并在扫描器里维护深度。
 /// 本档**不做**：`{- … -}` 按「遇到第一个 `-}` 就结束」处理。
 ///
-/// 这与 README「Rust 块注释三层以上」那条已知偏差是**同一类**降级，但这里更早：
+/// 这与 FEATURES「Rust 块注释三层以上」那条已知偏差是**同一类**降级，但这里更早：
 /// Haskell 从第二层起就会出现「内层 `-}` 提前结束外层注释」。
 /// 现实里 Haskell 的多层块注释几乎只出现在「整段注释掉一段代码」时，而那时
 /// 被注释掉的代码里本来也很少再嵌块注释 —— 所以降级的影响面很小，
@@ -3021,7 +3021,7 @@ pub fn definition(lang: projectdocs_text::Lang) -> &'static Definition {
         L::GraphQl => &DEF_GRAPHQL,
         // ── **`Assembly` 仍然回落纯文本，这是有意的决定** ──────────────
         //
-        // 理由（与 README 里那条「2 个变体回落纯文本」的说明同源）：
+        // 理由（与 FEATURES 里那条「2 个变体回落纯文本」的说明同源）：
         //
         // 1. **助记符不是关键字**。本项目的着色判据是「标识符 → 关键字表二分
         //    查找」（`syntax::lookup`）。x86 / ARM 的助记符（`mov` / `xor` /
@@ -3041,7 +3041,7 @@ pub fn definition(lang: projectdocs_text::Lang) -> &'static Definition {
         //    「已支持」。
         //
         // 所以 **`Assembly` 留在纯文本**，而不是做一份「看起来支持、实际
-        // 只染注释」的定义。这一点写进 `CHANGELOG` 与 README 的短板清单。
+        // 只染注释」的定义。这一点写进 `CHANGELOG` 与 FEATURES 的短板清单。
         L::Assembly => &DEF_PLAIN,
     }
 }
@@ -3062,5 +3062,5 @@ pub fn definition(lang: projectdocs_text::Lang) -> &'static Definition {
 /// 这个数被三处读：`--json`、`tests::the_distinct_language_count_matches_the_table`
 /// （与 `ALL_DEFINITIONS.len()` 对拍）、`crates/conformance` 的
 /// `the_definition_count_matches_what_the_docs_claim`（与 `langs.rs` 里
-/// `static DEF_*` 的个数、README / RESULTS / CHANGELOG 里的「47 份」对拍）。
+/// `static DEF_*` 的个数、FEATURES / RESULTS / CHANGELOG 里的「47 份」对拍）。
 pub const DISTINCT_LANGUAGES: usize = 47;

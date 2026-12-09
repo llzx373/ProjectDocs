@@ -1,11 +1,11 @@
-//! **文档一致性测试（阶段四 0.3 / 0.4）** —— 守「README 与 `--help` 说的和代码做的是同一件事」。
+//! **文档一致性测试（阶段四 0.3 / 0.4）** —— 守「FEATURES 与 `--help` 说的和代码做的是同一件事」。
 //!
 //! # 为什么要单独一个文件
 //!
 //! `docs.rs` 守的是**数字**与**集合**（13 个基准、31 份定义、有几套主题、退出码 3）。
 //! 它守不住**「一张能力表里每一行的状态」** —— 因为那不是一个数，是一份逐行的声明。
 //!
-//! 阶段三交付后，README 的「已实现 vs 未实现」表整张落后一个阶段：多主题 / `Tab`
+//! 阶段三交付后，FEATURES 的「已实现 vs 未实现」表整张落后一个阶段：多主题 / `Tab`
 //! 缩进 / Markdown 强调 / 预览 / 大纲 / 折叠 / 文件树 / 快速打开 / 项目搜索 / 选区
 //! 搜索 **十条仍写着「未实现」**，而 `--help` 的「还没有的功能」一节还列着语法高亮、
 //! 全文搜索、Markdown 预览、文件树 **四项**（都做完了）。
@@ -15,14 +15,14 @@
 //!
 //! # 判据的形状：跨两份文档对拍，而不是「提了没有」
 //!
-//! 只断言「README 提到 X」只能防**漏写**，防不了**写反**。所以要拿两份文档互相对：
+//! 只断言「FEATURES 提到 X」只能防**漏写**，防不了**写反**。所以要拿两份文档互相对：
 //!
-//! - 阶段三**交付总表**（`RESULTS-phase-3.md` §1）里标 ✅ 的能力，README 不得标 ❌；
+//! - 阶段三**交付总表**（`RESULTS-phase-3.md` §1）里标 ✅ 的能力，FEATURES 不得标 ❌；
 //! - `cli.rs` 的 `UNIMPLEMENTED_FEATURES` 与 `--help` 里渲染出来的那份，必须与
-//!   README 的「现在不能干什么」清单**是同一个集合**。
+//!   FEATURES 的「现在不能干什么」清单**是同一个集合**。
 //!
 //! 第二条特别重要：阶段四把帮助文本改成**从常量渲染**（而不是手写第二份），
-//! 于是「帮助与常量分叉」在类型上就不可能；剩下唯一会漂的地方是「常量与 README 分叉」，
+//! 于是「帮助与常量分叉」在类型上就不可能；剩下唯一会漂的地方是「常量与 FEATURES 分叉」，
 //! 而那正是本文件第三条测试。
 //!
 //! # 这些测试**不**做的事
@@ -46,7 +46,7 @@ fn read(rel: &str) -> String {
     std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("读 {} 失败: {e}", p.display()))
 }
 
-/// README「已实现 vs 未实现」表里的**一行**。
+/// FEATURES「已实现 vs 未实现」表里的**一行**。
 #[derive(Debug)]
 struct CapabilityRow {
     /// 行号（1 基），报错时指位置。
@@ -59,12 +59,12 @@ struct CapabilityRow {
     missing: bool,
 }
 
-/// 抽出 README 能力表的所有行。
+/// 抽出 FEATURES 能力表的所有行。
 ///
 /// 判据是「在 `### 已实现 vs 未实现` 之后、下一个 `### ` 之前，以 `|` 开头且
 /// 不是表头/分隔线的行」。不依赖表格有几列 —— 列数变了这张测试不该红。
-fn readme_capability_rows() -> Vec<CapabilityRow> {
-    let text = read("README.md");
+fn features_capability_rows() -> Vec<CapabilityRow> {
+    let text = read("docs/FEATURES.md");
     let mut out = Vec::new();
     let mut inside = false;
     for (i, line) in text.lines().enumerate() {
@@ -139,12 +139,12 @@ fn unimplemented_features() -> BTreeSet<String> {
         .collect()
 }
 
-/// README「现在不能干什么」清单里的每一条（`- **名字**…` 形式的列表项）。
+/// FEATURES「现在不能干什么」清单里的每一条（`- **名字**…` 形式的列表项）。
 ///
 /// 只取列表项的**开头那个强调词**，因为那一节的措辞是给人读的、允许有解释；
 /// 对拍只要求「同一个东西两边都在」。
-fn readme_cannot_list() -> BTreeSet<String> {
-    let text = read("README.md");
+fn features_cannot_list() -> BTreeSet<String> {
+    let text = read("docs/FEATURES.md");
     let mut out = BTreeSet::new();
     let mut inside = false;
     for line in text.lines() {
@@ -167,14 +167,14 @@ fn readme_cannot_list() -> BTreeSet<String> {
 }
 
 // ───────────────────────────────────────────────────────────────────────────
-// 1. README 不得把已经交付的能力说成「未实现」
+// 1. FEATURES 不得把已经交付的能力说成「未实现」
 // ───────────────────────────────────────────────────────────────────────────
 
-/// **阶段四 0.3 的核心断言**：README 标 ❌/⚠️ 的能力，不得是阶段三**已交付**的。
+/// **阶段四 0.3 的核心断言**：FEATURES 标 ❌/⚠️ 的能力，不得是阶段三**已交付**的。
 ///
 /// # 它怎么才会红
 ///
-/// 把 README 里「多主题」那一行改回 `❌ 未实现`（阶段三之前的真实状态），本条立刻红，
+/// 把 FEATURES 里「多主题」那一行改回 `❌ 未实现`（阶段三之前的真实状态），本条立刻红，
 /// 并指名说「多主题在阶段三交付总表里是 ✅」。
 ///
 /// # 为什么参照物选「阶段三交付总表」而不是「代码里有没有这个函数」
@@ -183,13 +183,13 @@ fn readme_cannot_list() -> BTreeSet<String> {
 /// 交付总表是**人写的、逐条给了提交与证据**的清单，它已经替你回答过
 /// 「这项算不算做完」。两张**人写的清单**互相对拍，比「人去对代码」可靠。
 #[test]
-fn readme_does_not_claim_delivered_features_are_missing() {
+fn features_does_not_claim_delivered_features_are_missing() {
     // 阶段三交付总表里标 ✅ 的那几行（RESULTS-phase-3.md §1「逐项状态」表）。
     //
-    // # 为什么每项是 (README 里的关键词, 交付总表里的关键词, 任务号)
+    // # 为什么每项是 (FEATURES 里的关键词, 交付总表里的关键词, 任务号)
     //
-    // 两份文档**用词不同**：README 写「多主题」，交付总表写「5 套主题 + 热切换」。
-    // 第一版直接把 README 的词拿去交付总表里找，于是「多主题」找不到 —— 测试自己
+    // 两份文档**用词不同**：FEATURES 写「多主题」，交付总表写「5 套主题 + 热切换」。
+    // 第一版直接把 FEATURES 的词拿去交付总表里找，于是「多主题」找不到 —— 测试自己
     // 红了。那不是文档错了，是**测试拿错了参照词**。（这条记在这里，因为它是
     // 「判据能被无关因素满足/不满足」的又一次现场复现。）
     //
@@ -210,7 +210,7 @@ fn readme_does_not_claim_delivered_features_are_missing() {
     // 交付总表本身也得真的是这个状态 —— 否则本测试在保护一个过期的事实。
     let phase3 = read("research/phase-3/RESULTS-phase-3.md");
     let mut bad_ref = Vec::new();
-    for (readme_kw, table_kw, task) in delivered {
+    for (features_kw, table_kw, task) in delivered {
         let line = phase3.lines().find(|l| l.contains(task) && l.contains(table_kw));
         match line {
             Some(l) if l.contains('✅') => {}
@@ -219,20 +219,20 @@ fn readme_does_not_claim_delivered_features_are_missing() {
             )),
             None => bad_ref.push(format!(
                 "交付总表里找不到任务 {task}「{table_kw}」—— 本测试的参照物失效了\
-                 （README 侧的关键词是「{readme_kw}」）"
+                 （FEATURES 侧的关键词是「{features_kw}」）"
             )),
         }
     }
     assert!(
         bad_ref.is_empty(),
-        "本测试的参照物（阶段三交付总表）对不上，先修参照物再谈 README：\n  {}",
+        "本测试的参照物（阶段三交付总表）对不上，先修参照物再谈 FEATURES：\n  {}",
         bad_ref.join("\n  ")
     );
 
-    let rows = readme_capability_rows();
+    let rows = features_capability_rows();
     assert!(
         rows.len() >= 40,
-        "README 的能力表只解析出 {} 行 —— 表格格式变了或标题改了，\
+        "FEATURES 的能力表只解析出 {} 行 —— 表格格式变了或标题改了，\
          本测试没有真的在测东西",
         rows.len()
     );
@@ -242,10 +242,10 @@ fn readme_does_not_claim_delivered_features_are_missing() {
         if !row.missing {
             continue;
         }
-        for (readme_kw, _table_kw, task) in delivered {
-            if row.name.contains(readme_kw) {
+        for (features_kw, _table_kw, task) in delivered {
+            if row.name.contains(features_kw) {
                 wrong.push(format!(
-                    "第 {} 行「{}」标着未实现，但它属于阶段三已交付的任务 {task}「{readme_kw}」",
+                    "第 {} 行「{}」标着未实现，但它属于阶段三已交付的任务 {task}「{features_kw}」",
                     row.line, row.name
                 ));
             }
@@ -253,16 +253,16 @@ fn readme_does_not_claim_delivered_features_are_missing() {
     }
     assert!(
         wrong.is_empty(),
-        "README 把已经做完的能力说成没做（阶段三交付后曾整整落后一个阶段）：\n  {}",
+        "FEATURES 把已经做完的能力说成没做（阶段三交付后曾整整落后一个阶段）：\n  {}",
         wrong.join("\n  ")
     );
 }
 
-/// README 里**已实现**的那些行，名字里不许出现阶段三之前就已交付、后来才补上的关键词
+/// FEATURES 里**已实现**的那些行，名字里不许出现阶段三之前就已交付、后来才补上的关键词
 /// 的反面 —— 即「同一项在两行里一个说 ✅ 一个说 ❌」这种自相矛盾。
 #[test]
-fn readme_does_not_contradict_itself() {
-    let rows = readme_capability_rows();
+fn features_does_not_contradict_itself() {
+    let rows = features_capability_rows();
     // 取「名字的骨干」做键：去掉括号里的 FR 号与批次号，避免同一件事写成两个键。
     let key = |n: &str| {
         n.split(['（', '('])
@@ -290,11 +290,11 @@ fn readme_does_not_contradict_itself() {
             ));
         }
     }
-    assert!(clashes.is_empty(), "README 能力表自相矛盾：\n  {}", clashes.join("\n  "));
+    assert!(clashes.is_empty(), "FEATURES 能力表自相矛盾：\n  {}", clashes.join("\n  "));
 }
 
 // ───────────────────────────────────────────────────────────────────────────
-// 2. `--help` 的「还没有的功能」== `UNIMPLEMENTED_FEATURES` == README 的清单
+// 2. `--help` 的「还没有的功能」== `UNIMPLEMENTED_FEATURES` == FEATURES 的清单
 // ───────────────────────────────────────────────────────────────────────────
 
 /// **阶段四 0.4**：`--help` 那一节必须**从常量渲染**，而不是手写第二份。
@@ -322,14 +322,14 @@ fn help_renders_the_unimplemented_list_from_the_constant() {
     );
 }
 
-/// `UNIMPLEMENTED_FEATURES` 的每一项都必须能在 README 的「不能干什么」清单里找到。
+/// `UNIMPLEMENTED_FEATURES` 的每一项都必须能在 FEATURES 的「不能干什么」清单里找到。
 ///
-/// 方向是**单向**的：常量 ⊆ README。反方向不要求 —— README 的清单可以更细
+/// 方向是**单向**的：常量 ⊆ FEATURES。反方向不要求 —— FEATURES 的清单可以更细
 /// （比如把「预览双向同步」与「落盘模式」分开写），而 `--help` 只列用户会问的那些。
-/// 但**常量里有、README 里没有**是不允许的：那意味着用户在帮助里读到一条
+/// 但**常量里有、FEATURES 里没有**是不允许的：那意味着用户在帮助里读到一条
 /// 在能力表里查不到的缺失项。
 #[test]
-fn every_help_missing_feature_is_documented_in_readme() {
+fn every_help_missing_feature_is_documented_in_features() {
     let features = unimplemented_features();
     // 这一条是「解析器到底有没有解析出东西」的哨兵，**不是**「未实现项应该有多少条」。
     // 它是下限而不是确切数：每完成一项功能，这个数就少一个（1.4 换编码、1.2 实时重载
@@ -342,13 +342,13 @@ fn every_help_missing_feature_is_documented_in_readme() {
          本测试没有真的在测东西",
         features.len()
     );
-    let cannot = readme_cannot_list();
+    let cannot = features_cannot_list();
     assert!(
         !cannot.is_empty(),
-        "README 的「现在不能干什么」清单解析为空 —— 那一节的列表格式变了"
+        "FEATURES 的「现在不能干什么」清单解析为空 —— 那一节的列表格式变了"
     );
-    // 判据是「常量里的名字，能在 README 清单里找到一个包含它的条目」。
-    // 不要求逐字相同：README 会写「自动换行」（长度…），`--help` 只写「自动换行」。
+    // 判据是「常量里的名字，能在 FEATURES 清单里找到一个包含它的条目」。
+    // 不要求逐字相同：FEATURES 会写「自动换行」（长度…），`--help` 只写「自动换行」。
     let mut missing = Vec::new();
     for f in &features {
         let hit = cannot.iter().any(|c| c.contains(f.as_str()) || f.contains(c.as_str()));
@@ -358,8 +358,8 @@ fn every_help_missing_feature_is_documented_in_readme() {
     }
     assert!(
         missing.is_empty(),
-        "这些项在 `--help` 的未实现清单里，但 README 的「现在不能干什么」没有提到：\
-         {missing:?}\n  README 那份清单是：{cannot:?}"
+        "这些项在 `--help` 的未实现清单里，但 FEATURES 的「现在不能干什么」没有提到：\
+         {missing:?}\n  FEATURES 那份清单是：{cannot:?}"
     );
 }
 
@@ -408,49 +408,49 @@ fn help_never_lists_a_delivered_feature_as_missing() {
 }
 
 // ───────────────────────────────────────────────────────────────────────────
-// 3. README 的两张「清单」与 SPEC 的阶段划分不冲突
+// 3. FEATURES 的两张「清单」与 SPEC 的阶段划分不冲突
 // ───────────────────────────────────────────────────────────────────────────
 
-/// README 顶部必须承认**三个阶段都已交付**（它曾只写到阶段二）。
+/// FEATURES 顶部必须承认**三个阶段都已交付**（它曾只写到阶段二）。
 #[test]
-fn readme_states_that_phase_three_is_delivered() {
-    let readme = read("README.md");
-    let head = readme
+fn features_states_that_phase_three_is_delivered() {
+    let features = read("docs/FEATURES.md");
+    let head = features
         .split_once("## 当前状态")
         .and_then(|(_, rest)| rest.split_once("### 现在能干什么"))
         .map(|(h, _)| h)
-        .expect("README 必须有「## 当前状态」一节，且紧跟「### 现在能干什么」");
+        .expect("FEATURES 必须有「## 当前状态」一节，且紧跟「### 现在能干什么」");
     assert!(
         head.contains("阶段三"),
-        "README 的「当前状态」必须提到阶段三 —— 阶段三已交付，只写阶段一/二是落后"
+        "FEATURES 的「当前状态」必须提到阶段三 —— 阶段三已交付，只写阶段一/二是落后"
     );
     assert!(
         head.contains("已交付") || head.contains("验收"),
-        "README 的「当前状态」必须写明阶段三的交付状态"
+        "FEATURES 的「当前状态」必须写明阶段三的交付状态"
     );
 }
 
-/// **阶段四收尾**：README 顶部必须承认**阶段四也已交付**。
+/// **阶段四收尾**：FEATURES 顶部必须承认**阶段四也已交付**。
 ///
 /// # 它怎么才会红
 ///
 /// 把「## 当前状态」改回只写到阶段三 —— 本条立刻红。它与上一条同一形状：
 /// **每交付一个阶段，顶部状态必须跟上；否则读者看到的是上一个阶段的事实。**
 #[test]
-fn readme_states_that_phase_four_is_delivered() {
-    let readme = read("README.md");
-    let head = readme
+fn features_states_that_phase_four_is_delivered() {
+    let features = read("docs/FEATURES.md");
+    let head = features
         .split_once("## 当前状态")
         .and_then(|(_, rest)| rest.split_once("### 现在能干什么"))
         .map(|(h, _)| h)
-        .expect("README 必须有「## 当前状态」一节，且紧跟「### 现在能干什么」");
+        .expect("FEATURES 必须有「## 当前状态」一节，且紧跟「### 现在能干什么」");
     assert!(
         head.contains("阶段四"),
-        "README 的「当前状态」必须提到阶段四 —— 阶段四已交付，只写到阶段三是落后"
+        "FEATURES 的「当前状态」必须提到阶段四 —— 阶段四已交付，只写到阶段三是落后"
     );
     assert!(
         head.contains("已交付") || head.contains("验收"),
-        "README 的「当前状态」必须写明阶段四的交付状态"
+        "FEATURES 的「当前状态」必须写明阶段四的交付状态"
     );
 }
 
@@ -483,7 +483,7 @@ fn spec_has_a_phase_four_section() {
     }
 }
 
-/// **阶段四收尾**：README 的「现在不能干什么」不得列出阶段四**已交付**的能力。
+/// **阶段四收尾**：FEATURES 的「现在不能干什么」不得列出阶段四**已交付**的能力。
 ///
 /// # 它怎么才会红
 ///
@@ -493,12 +493,12 @@ fn spec_has_a_phase_four_section() {
 ///
 /// # 为什么参照物是 `RESULTS-phase-4.md` 的逐项状态表
 ///
-/// 与 `readme_does_not_claim_delivered_features_are_missing` 同一条理由：
+/// 与 `features_does_not_claim_delivered_features_are_missing` 同一条理由：
 /// 两张**人写的清单**对拍，比「人去对代码」可靠。第二列是交付表里的关键词，
 /// 第三列是任务号 —— 它必须与 ✅ 出现在**同一行**，否则是参照物先失效。
 #[test]
-fn readme_cannot_list_does_not_include_delivered_phase_four_features() {
-    // (README「不能干什么」里的关键词, 阶段四交付表里的关键词, 任务号)
+fn features_cannot_list_does_not_include_delivered_phase_four_features() {
+    // (FEATURES「不能干什么」里的关键词, 阶段四交付表里的关键词, 任务号)
     let delivered: &[(&str, &str, &str)] = &[
         ("另存为换编码", "另存为换编码", "1.4"),
         ("实时重载", "实时重载", "1.2"),
@@ -511,7 +511,7 @@ fn readme_cannot_list_does_not_include_delivered_phase_four_features() {
     // 先核参照物：交付表里每一行都必须是 ✅。
     let results = read("research/phase-4/RESULTS-phase-4.md");
     let mut bad_ref = Vec::new();
-    for (readme_kw, table_kw, task) in delivered {
+    for (features_kw, table_kw, task) in delivered {
         let line = results
             .lines()
             .find(|l| l.contains(task) && l.contains(table_kw));
@@ -522,27 +522,27 @@ fn readme_cannot_list_does_not_include_delivered_phase_four_features() {
             )),
             None => bad_ref.push(format!(
                 "阶段四交付表里找不到任务 {task}「{table_kw}」—— 本测试的参照物失效了\
-                 （README 侧的关键词是「{readme_kw}」）"
+                 （FEATURES 侧的关键词是「{features_kw}」）"
             )),
         }
     }
     assert!(
         bad_ref.is_empty(),
-        "本测试的参照物（阶段四交付表）对不上，先修参照物再谈 README：\n  {}",
+        "本测试的参照物（阶段四交付表）对不上，先修参照物再谈 FEATURES：\n  {}",
         bad_ref.join("\n  ")
     );
 
-    let cannot = readme_cannot_list();
+    let cannot = features_cannot_list();
     assert!(
         !cannot.is_empty(),
-        "README 的「现在不能干什么」清单解析为空 —— 那一节的列表格式变了"
+        "FEATURES 的「现在不能干什么」清单解析为空 —— 那一节的列表格式变了"
     );
     let mut wrong = Vec::new();
-    for (readme_kw, _table_kw, task) in delivered {
+    for (features_kw, _table_kw, task) in delivered {
         for name in &cannot {
-            if name.contains(readme_kw) {
+            if name.contains(features_kw) {
                 wrong.push(format!(
-                    "「现在不能干什么」里的「{name}」含「{readme_kw}」，\
+                    "「现在不能干什么」里的「{name}」含「{features_kw}」，\
                      但阶段四任务 {task} 已交付"
                 ));
             }
@@ -550,25 +550,25 @@ fn readme_cannot_list_does_not_include_delivered_phase_four_features() {
     }
     assert!(
         wrong.is_empty(),
-        "README 把阶段四已交付的能力说成没做：\n  {}",
+        "FEATURES 把阶段四已交付的能力说成没做：\n  {}",
         wrong.join("\n  ")
     );
 }
 
-/// README 的文档索引必须列着**每一个** `research/phase-*/RESULTS*.md` 与 `PLAN.md`。
+/// FEATURES 的文档索引必须列着**每一个** `research/phase-*/RESULTS*.md` 与 `PLAN.md`。
 ///
 /// # 它怎么才会红
 ///
 /// 新增一份 `research/phase-4/RESULTS-*.md` 而忘了加进表格 —— 本条指名它。
 /// 这是「加一份文档要改两处，而没有东西在读」的同一个病。
 #[test]
-fn readme_document_index_covers_every_research_report() {
-    let readme = read("README.md");
-    let index = readme
+fn features_document_index_covers_every_research_report() {
+    let features = read("docs/FEATURES.md");
+    let index = features
         .split_once("## 文档")
         .and_then(|(_, rest)| rest.split_once("\n## "))
         .map(|(i, _)| i)
-        .expect("README 必须有「## 文档」索引表");
+        .expect("FEATURES 必须有「## 文档」索引表");
     let mut missing = Vec::new();
     for phase in ["phase-1", "phase-2", "phase-3", "phase-4"] {
         let dir = repo_root().join("research").join(phase);
@@ -588,6 +588,26 @@ fn readme_document_index_covers_every_research_report() {
     }
     assert!(
         missing.is_empty(),
-        "这些成果/计划文档没有出现在 README 的「## 文档」索引里：{missing:?}"
+        "这些成果/计划文档没有出现在 FEATURES 的「## 文档」索引里：{missing:?}"
     );
+}
+
+/// 根 README 是产品入口，不再承担完整能力表与研发档案。
+#[test]
+fn readme_is_a_focused_product_overview() {
+    let readme = read("README.md");
+    assert!(
+        readme.lines().count() <= 180,
+        "README 应保持精简；详细内容放入 docs/FEATURES.md"
+    );
+    for needle in [
+        "大文件阅读器",
+        "为什么选择 ProjectDocs",
+        "优点之外，也要知道这些限制",
+        "pdc .",
+        "docs/USER-MANUAL.md",
+        "docs/FEATURES.md",
+    ] {
+        assert!(readme.contains(needle), "README 缺少 `{needle}`");
+    }
 }

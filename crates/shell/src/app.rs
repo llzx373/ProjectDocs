@@ -1839,7 +1839,7 @@ struct StatusParts {
     /// **R6**：`[只读]` / `[疑似二进制]` / `[超大文件]` 这些可独立出现的标记。
     ///
     /// 第三段**不是** `[落盘模式]`：FR-1.7 的落盘没有实现，界面不写一个不存在的
-    /// 模式（判据在 `projectdocs_text::conformance`，README / 用户手册同口径）。
+    /// 模式（判据在 `projectdocs_text::conformance`，FEATURES / 用户手册同口径）。
     flags: Vec<String>,
     /// **R6**：状态栏最多能放多少个 UTF-16 码元（由 `WM_SIZE` 算出来）。
     ///
@@ -7296,7 +7296,7 @@ fn create_web_preview(
         palette,
     })?;
     // HTML 文件直接交给 WebView（`pdc://file/…` 由协议处理器加 CSP 头）；
-    // 文件不在工作区根内时退回共享缓冲（相对链接会失效，README 里如实写着）。
+    // 文件不在工作区根内时退回共享缓冲（相对链接会失效，FEATURES 里如实写着）。
     if kind == crate::webpreview::policy::DocKind::Html {
         if crate::webpreview::url::is_within_roots(path, &webview_roots(run)) {
             web.open_local_file(path);
@@ -19315,7 +19315,7 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
     // # 为什么不抢 `Ctrl+P`
     //
     // `Ctrl+P` 在本项目里是**快速打开**（批次 2.2 起），而 Windows 惯例是打印。
-    // 这里按「不抢既有键位」的原则让路，把打印放到 `Ctrl+Alt+P` 并在 README
+    // 这里按「不抢既有键位」的原则让路，把打印放到 `Ctrl+Alt+P` 并在 FEATURES
     // 的键位表里写明。摘要用 `Ctrl+Alt+I`（I = information），两者都不与
     // 既有的 `Ctrl+Alt` 族冲突（M / F / S / ↑ / ↓ 已占用）。
     //
@@ -19731,7 +19731,7 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
             // **切片 F1**：`Ctrl+Shift+T` 重新打开刚关闭的标签。
             //
             // 与 `Ctrl+W` 成对：一个是「关掉这个」，一个是「把刚才那个拿回来」。
-            // 只绑 `Ctrl+Shift+T`（README / USER-MANUAL 只登记这个组合）；`Ctrl+T`
+            // 只绑 `Ctrl+Shift+T`（FEATURES / USER-MANUAL 只登记这个组合）；`Ctrl+T`
             // 不占用，避免与浏览器 / 其它编辑器的「新标签」习惯冲突。
             v if v == K::VK_T.0 && shift => out.push(ScrollOp::ReopenClosed),
             // **切片 E3**：`Ctrl+\` 左右分屏、`Ctrl+Shift+\` 上下分屏。
@@ -30654,7 +30654,7 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
     // | 正文行 + 行号槽 + 选区底色（非活视图没有选区，所以为空） | 状态栏（整窗只有一条） |
     // | 它自己的标签栏 | 窗口 chrome（标题行 / 菜单栏 / 工具栏） |
     // | 它自己的两条滚动条 | 预览 / 侧栏 / 浮层 / 对话框（它们属于窗口或活动视图） |
-    // | 它自己的 minimap（v1 关闭，见 README 的边界表） | 光标 / IME 合成串（只在活动视图） |
+    // | 它自己的 minimap（v1 关闭，见 FEATURES 的边界表） | 光标 / IME 合成串（只在活动视图） |
     //
     // 脏区域固定成 `body_only`：那一块的内容变了才会走到这里（`invalidate`
     // 会带上整块正文），而多画一块的代价是「一屏 GDI」——有界、且只在分屏时。
@@ -48156,7 +48156,7 @@ fn findall_sources(run: &mut WindowRun, scope: crate::findall::Scope) -> Vec<Fin
         }
         // **lead 收窄**：「所有打开文档」只包含**活动**的无标题缓冲。多个无标题
         // 没有稳定的跨快照标识，静默串行会把命中落到错文档；这里直接不参与，
-        // README / USER-MANUAL 如实写明。
+        // FEATURES / USER-MANUAL 如实写明。
         if scope == crate::findall::Scope::OpenDocuments
             && buffer.is_untitled()
             && index != active

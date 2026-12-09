@@ -1004,7 +1004,7 @@ dependencies = [
 
 [[package]]
 name = "projectdocs-benches"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "projectdocs-core",
  "projectdocs-highlight",
@@ -1015,14 +1015,14 @@ dependencies = [
 
 [[package]]
 name = "projectdocs-conformance"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "projectdocs-testutil",
 ]
 
 [[package]]
 name = "projectdocs-core"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "memchr",
  "projectdocs-testutil",
@@ -1032,7 +1032,7 @@ dependencies = [
 
 [[package]]
 name = "projectdocs-highlight"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "projectdocs-testutil",
  "projectdocs-text",
@@ -1040,7 +1040,7 @@ dependencies = [
 
 [[package]]
 name = "projectdocs-platform"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "projectdocs-core",
  "windows 0.62.2",
@@ -1048,7 +1048,7 @@ dependencies = [
 
 [[package]]
 name = "projectdocs-shell"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "image",
  "projectdocs-core",
@@ -1064,11 +1064,11 @@ dependencies = [
 
 [[package]]
 name = "projectdocs-testutil"
-version = "0.1.3"
+version = "0.1.4"
 
 [[package]]
 name = "projectdocs-text"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "encoding_rs",
  "memchr",

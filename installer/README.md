@@ -16,7 +16,7 @@ pwsh -NoProfile -File installer\build-installer.ps1
 pwsh -NoProfile -File installer\build-installer.ps1 -SkipBuild
 ```
 
-产物（同时包含 README、用户手册与截图、CHANGELOG 和双许可证）：
+产物（同时包含 README、详细功能说明、用户手册与截图、CHANGELOG 和双许可证）：
 
 - `dist\ProjectDocs-<版本>-win64-Setup.zip`：当前用户安装版；
 - `dist\ProjectDocs-<版本>-win64.zip`：不写注册表的便携版；

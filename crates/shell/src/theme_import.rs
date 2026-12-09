@@ -108,7 +108,7 @@
 //! 写任何主题缓存：它只是给当前窗口装一层 `AppState::custom_theme`。重启后按
 //! `PDC_THEME` > `settings.txt` 的 `theme` 重新解析，导入的主题消失。
 //! 这一条由 app 级测试 `a_restart_drops_the_imported_theme_because_it_is_not_persisted`
-//! 钉住，并在 README / USER-MANUAL 的「不能干什么」里写明。
+//! 钉住，并在 FEATURES / USER-MANUAL 的「不能干什么」里写明。
 //!
 //! # 红法（每条测试怎么失败 —— 与 `theme_import/tests.rs` 逐字对应）
 //!

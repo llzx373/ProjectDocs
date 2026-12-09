@@ -257,7 +257,7 @@ pub enum Command {
     /// # 为什么它必须是一条 `Command`
     ///
     /// 在此之前设置页只有 `Ctrl+,` 一个入口 —— 菜单栏里**没有**任何一项能把用户
-    /// 带到那里，于是「怎么切主题」只存在于 README 的键位表里。加一条命令之后
+    /// 带到那里，于是「怎么切主题」只存在于 FEATURES 的键位表里。加一条命令之后
     /// 菜单（工具）、命令面板、快捷键三处同源，与 `Command::NextTheme` 同一条纪律。
     OpenSettings,
     /// 在系统浏览器中打开用户手册（`F1`）。
@@ -1264,14 +1264,14 @@ static TABLE: [CommandMeta; 109] = [
     },
     // ── 切片 F4（ROADMAP §4.6）：打印 / 文件摘要 ────────────────────────
     //
-    // `Ctrl+P` 在本项目里是**快速打开**（Windows 惯例让步于既有键位，README 的
+    // `Ctrl+P` 在本项目里是**快速打开**（Windows 惯例让步于既有键位，FEATURES 的
     // 键位表写明这一点）—— 打印因此用 `Ctrl+Alt+P`。摘要用 `Ctrl+Alt+I`
     // （I = information / info），两者都避开了既有的 `Ctrl+Alt` 族：
     // `Ctrl+Alt+M`（minimap）、`Ctrl+Alt+F`（Find All）、`Ctrl+Alt+S`（同步滚动）、
     // `Ctrl+Alt+↑/↓`（加光标）。
     //
     // 摘要**不进任何主菜单**：文件菜单已有 15 项（`menu::tests` 的 15 项上界），
-    // 而它的两个同源入口是命令面板与状态栏（点字节段）—— 见 README 键位表。
+    // 而它的两个同源入口是命令面板与状态栏（点字节段）—— 见 FEATURES 键位表。
     CommandMeta {
         command: Command::Print,
         label: "打印…",
@@ -1953,8 +1953,8 @@ impl Command {
 /// **显式的例外清单**：这些键存在，但菜单里没有同名独立项。
 ///
 /// 断言 2（`key_ops` 能产出的每个命令都必须在 `table()` 里有行）允许这些例外，
-/// 但每一条都必须给出理由，并且 README 的快捷键表里也列着它 —— 三处一致
-/// （`crate::conformance` 的文档测试会读 README）。
+/// 但每一条都必须给出理由，并且 FEATURES 的快捷键表里也列着它 —— 三处一致
+/// （`crate::conformance` 的文档测试会读 FEATURES）。
 #[cfg_attr(not(test), allow(dead_code))]
 pub const MENU_LESS_KEYS: &[(&str, &str)] = &[
     (

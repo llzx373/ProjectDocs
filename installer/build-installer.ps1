@@ -8,7 +8,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
-$version = '0.1.2'
+$version = '0.1.4'
 $manifest = Get-Content (Join-Path $repo 'Cargo.toml') -Raw
 if ($manifest -match '(?m)^version\s*=\s*"([^"]+)"') { $version = $Matches[1] }
 $dist = Join-Path $repo 'dist'
@@ -38,6 +38,7 @@ function Copy-PdcDocumentation([string]$Target) {
     $images = Join-Path $docs 'images'
     New-Item -ItemType Directory -Force -Path $images | Out-Null
     Copy-Item (Join-Path $repo 'docs\USER-MANUAL.md') (Join-Path $docs 'USER-MANUAL.md')
+    Copy-Item (Join-Path $repo 'docs\FEATURES.md') (Join-Path $docs 'FEATURES.md')
     Copy-Item (Join-Path $repo 'docs\images\*.png') $images
     $notes = Join-Path $repo "docs\RELEASE-NOTES-v$version.md"
     if (Test-Path $notes) { Copy-Item $notes (Join-Path $Target 'RELEASE-NOTES.md') }

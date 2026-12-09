@@ -4,7 +4,7 @@
 //!
 //! 实测「进程创建 → 窗口可见」原生 31.64 ms vs winit 189.50 ms，
 //! 而 T1 目标是 ≤ 60 ms —— winit 在数字上就不可能达标。
-//! 详见 `research/gui-mode/` 与 README 的「关键设计决策」表。
+//! 详见 `research/gui-mode/` 与 FEATURES 的「关键设计决策」表。
 //!
 //! # 结构
 //!

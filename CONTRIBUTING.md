@@ -36,7 +36,7 @@ pwsh -NoProfile -File installer\test-install.ps1
 - 小步修改，匹配所在模块的命名与结构，不为风格做无关重排。
 - 不降低性能预算、不删除边界提示来让测试变绿。
 - 新能力必须有实际接线；不要把计划或探针写成已经交付。
-- 修改行为时同步更新 `CHANGELOG.md`、`docs/USER-MANUAL.md` 以及受影响的 `README.md`、`SPEC.md`、`ROADMAP.md`。
+- 修改行为时同步更新 `CHANGELOG.md`、`docs/USER-MANUAL.md` 以及受影响的 `README.md`、`docs/FEATURES.md`、`SPEC.md`、`ROADMAP.md`。
 - `crates/conformance` 会核对部分文档声明与代码事实；不要绕过这些断言。
 - 截图必须来自真实运行窗口。重拍关键界面：
   ```powershell

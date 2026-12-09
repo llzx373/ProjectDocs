@@ -1229,7 +1229,7 @@ fn mixed_eol_lines_keep_their_own_breaks() {
     assert_eq!(f.text(), "aa\nbb\r\ncc\r\n", "排序只换顺序，不改行尾");
 }
 
-/// **切片 D2**：行操作之后选区收拢成光标（README 写明的边界）。
+/// **切片 D2**：行操作之后选区收拢成光标（FEATURES 写明的边界）。
 #[test]
 fn a_line_op_collapses_the_selection_to_one_caret() {
     let mut f = Fixture::new("lineop-collapse", b"aa\nbb\n");

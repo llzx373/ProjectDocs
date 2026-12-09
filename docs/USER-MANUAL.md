@@ -1,6 +1,6 @@
 # ProjectDocs 用户手册
 
-**适用版本**：0.1.2（`editor.exe`，Windows x64）
+**适用版本**：0.1.4（`editor.exe`，Windows x64）
 
 **手册依据**：仓库当前代码与该版本的可执行文件；截图均来自真实运行窗口，不使用合成界面或概念图。
 
@@ -118,14 +118,14 @@ ProjectDocs 是一个 Windows 原生文本编辑器，核心主张只有一句�
 
 | 文件 | 是否写系统配置 | 适用场景 |
 |---|---|---|
-| `ProjectDocs-0.1.2-win64.zip` | 否 | 便携使用；解压后运行 `editor.exe` |
-| `ProjectDocs-0.1.2-win64-Setup.zip` | 是，仅当前用户 | 日常使用；解压后运行 `install.cmd` |
+| `ProjectDocs-0.1.4-win64.zip` | 否 | 便携使用；解压后运行 `editor.exe` |
+| `ProjectDocs-0.1.4-win64-Setup.zip` | 是，仅当前用户 | 日常使用；解压后运行 `install.cmd` |
 | `SHA256SUMS.txt` | — | 核对两个 ZIP 的 SHA-256 |
 
 便携版目录包含：
 
 ```text
-ProjectDocs-0.1.2-win64\
+ProjectDocs-0.1.4-win64\
 ├─ editor.exe                 ← 主程序
 ├─ README.md                  ← 项目与快速上手说明
 ├─ CHANGELOG.md
@@ -159,7 +159,7 @@ ProjectDocs-0.1.2-win64\
 下载后可核对哈希（文件名按实际情况替换）：
 
 ```powershell
-Get-FileHash .\ProjectDocs-0.1.2-win64.zip -Algorithm SHA256
+Get-FileHash .\ProjectDocs-0.1.4-win64.zip -Algorithm SHA256
 Get-Content .\SHA256SUMS.txt
 ```
 

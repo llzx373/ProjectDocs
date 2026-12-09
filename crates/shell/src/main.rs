@@ -4234,20 +4234,20 @@ mod tests {
         assert!(readonly_from_settings(&untitled, &settings));
     }
 
-    /// **P6 收尾**：README 与 SETTINGS-PLAN 必须覆盖 **每一个** schema 键。
+    /// **P6 收尾**：FEATURES 与 SETTINGS-PLAN 必须覆盖 **每一个** schema 键。
     ///
     /// `include_str!` 在编译期把两份文档嵌进来 —— 文档与代码因此是**同一次构建**
     /// 的快照，不存在「测试读的是工作区里另一份」的可能。
     ///
-    /// 它会挡住三类漂移：新增 Spec 没写进文档、README 的「可改 N 项」与 schema 脱节、
+    /// 它会挡住三类漂移：新增 Spec 没写进文档、FEATURES 的「可改 N 项」与 schema 脱节、
     /// 删键后文档还留着旧名字。
     #[test]
     fn the_docs_cover_every_schema_key_and_the_count_matches() {
-        let readme = include_str!("../../../README.md");
+        let features = include_str!("../../../docs/FEATURES.md");
         let plan = include_str!("../../../research/SETTINGS-PLAN.md");
         let mut missing = Vec::new();
         for spec in crate::settings_schema::SPECS {
-            if !readme.contains(spec.key) && !plan.contains(spec.key) {
+            if !features.contains(spec.key) && !plan.contains(spec.key) {
                 missing.push(spec.key);
             }
         }
@@ -4259,8 +4259,8 @@ mod tests {
             .count();
         let claim = format!("设置页有 {editable} 项可以直接改");
         assert!(
-            readme.contains(&claim),
-            "README 的计数与 schema 脱节：应包含「{claim}」"
+            features.contains(&claim),
+            "FEATURES 的计数与 schema 脱节：应包含「{claim}」"
         );
         assert!(
             plan.contains(&format!("{editable}")),

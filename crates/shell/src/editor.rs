@@ -648,7 +648,7 @@ impl Editor {
     /// # 光标
     ///
     /// 每个光标按 [`crate::lineops::Plan::carets`] 平移；选区在行操作之后**收拢成
-    /// 光标**（块内容变了，保留原来的选区长度没有意义）。这一点写在 README
+    /// 光标**（块内容变了，保留原来的选区长度没有意义）。这一点写在 FEATURES
     /// 「不能干什么」里。
     pub fn line_op(
         &mut self,
@@ -1381,7 +1381,7 @@ impl Editor {
     ///
     /// 列是**屏幕列**（与绘制同一套 `char_w` / tab 规则），不是字节。行号是缓冲行
     /// —— 软换行开着时「列」仍是缓冲行的列，不按视觉段拆（与 `caret` 的其余口径
-    /// 一致；已知边界写在 README）。
+    /// 一致；已知边界写在 FEATURES）。
     pub fn set_block_selection(
         &mut self,
         doc: &mut Document,
