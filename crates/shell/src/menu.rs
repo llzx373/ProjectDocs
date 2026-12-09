@@ -6,7 +6,7 @@
 //!
 //! | 类型 / 函数 | 回答什么 |
 //! |---|---|
-//! | [`MENUS`] / [`rows`] | 六个顶级菜单各有哪些项、哪些勾着、哪些禁用 |
+//! | [`MENUS`] / [`rows`] | 八个顶级菜单各有哪些项、哪些勾着、哪些禁用 |
 //! | [`bar_layout`] / [`popup_layout`] | 每一项 / 每一行画在哪个矩形 |
 //! | [`MenuState`] / [`key`] | 键盘把焦点从哪儿移到哪儿（**转移表就是实现**） |
 //!
@@ -23,7 +23,7 @@
 //! # 与 `commands` 的分工
 //!
 //! `commands` 是**表**（命令叫什么、能不能点、点下去投什么），本模块是**摆法**
-//! （六个菜单怎么排、弹出层多宽、方向键怎么走）。菜单项的文字与加速键全部从
+//! （八个菜单怎么排、弹出层多宽、方向键怎么走）。菜单项的文字与加速键全部从
 //! `commands::meta` 取 —— 本模块**不写第二份**。
 //!
 //! # 冻结（FR-8.4.6）
@@ -44,7 +44,7 @@ use crate::commands::{self, Command, CommandContext};
 /// 变化，鼠标划过菜单栏时项会左右跳。
 ///
 /// 60 px 的依据：`文件(F)` 在 13 px 雅黑下约 47 px，加上左右各 6 px 的呼吸 = 59。
-/// 200% DPI 下六个项 = 720 物理像素，最小窗口（360 逻辑宽 × 200%）正好放得下。
+/// 项宽固定后，悬停与切换菜单不会改变相邻项的位置；窄窗口由布局夹到客户区。
 pub const BAR_ITEM_W: i32 = 60;
 
 /// 弹出层一行的高度（96 DPI）。
@@ -363,8 +363,15 @@ static TOOLS_ITEMS: [MenuEntry; 3] = [
     MenuEntry::Command(Command::NextTheme),
 ];
 
-/// 七个顶级菜单，**顺序 = 菜单栏从左到右的顺序**。
-pub static MENUS: [MenuDef; 7] = [
+static HELP_ITEMS: [MenuEntry; 4] = [
+    MenuEntry::Command(Command::OpenUserManual),
+    MenuEntry::Command(Command::OpenKeyboardShortcuts),
+    MenuEntry::Separator,
+    MenuEntry::Command(Command::About),
+];
+
+/// 八个顶级菜单，**顺序 = 菜单栏从左到右的顺序**。
+pub static MENUS: [MenuDef; 8] = [
     MenuDef {
         label: "文件(F)",
         mnemonic: 'F',
@@ -401,6 +408,11 @@ pub static MENUS: [MenuDef; 7] = [
         mnemonic: 'T',
         items: &TOOLS_ITEMS,
     },
+    MenuDef {
+        label: "帮助(H)",
+        mnemonic: 'H',
+        items: &HELP_ITEMS,
+    },
 ];
 
 /// 一个顶级菜单项在菜单栏里的矩形。
@@ -415,7 +427,7 @@ pub struct BarItem {
 /// 菜单栏的布局。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct BarLayout {
-    /// 六个项（`region` 为空时可能是空表）。
+    /// 顶级项（`region` 为空时可能是空表）。
     pub items: Vec<BarItem>,
 }
 
@@ -1051,8 +1063,8 @@ mod tests {
     }
 
     #[test]
-    fn seven_top_level_menus_with_unique_mnemonics() {
-        assert_eq!(MENUS.len(), 7);
+    fn eight_top_level_menus_with_unique_mnemonics() {
+        assert_eq!(MENUS.len(), 8);
         for (i, a) in MENUS.iter().enumerate() {
             for b in MENUS.iter().skip(i + 1) {
                 assert_ne!(a.mnemonic, b.mnemonic, "助记字母重复：{}", a.mnemonic);
@@ -1061,6 +1073,38 @@ mod tests {
         }
         assert_eq!(mnemonic_index('f'), Some(0), "小写也认");
         assert_eq!(mnemonic_index('X'), None);
+        assert_eq!(mnemonic_index('h'), Some(7), "帮助菜单的助记键");
+    }
+
+    #[test]
+    fn help_entries_are_shared_by_the_menu_palette_and_f1() {
+        for command in [
+            Command::OpenUserManual,
+            Command::OpenKeyboardShortcuts,
+            Command::About,
+        ] {
+            assert!(
+                HELP_ITEMS
+                    .iter()
+                    .any(|entry| matches!(entry, MenuEntry::Command(c) if *c == command)),
+                "{command:?} 必须在帮助菜单里"
+            );
+            assert!(
+                commands::table().iter().any(|meta| meta.command == command),
+                "{command:?} 必须在命令面板里"
+            );
+            assert!(commands::enabled(command, &CommandContext::default()));
+        }
+        assert_eq!(commands::meta(Command::OpenUserManual).accel, "F1");
+        assert_eq!(
+            Command::OpenUserManual.ops(),
+            vec![crate::app::ScrollOp::OpenUserManual]
+        );
+        assert_eq!(
+            Command::OpenKeyboardShortcuts.ops(),
+            vec![crate::app::ScrollOp::OpenKeyboardShortcuts]
+        );
+        assert_eq!(Command::About.ops(), vec![crate::app::ScrollOp::About]);
     }
 
     #[test]

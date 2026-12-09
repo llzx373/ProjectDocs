@@ -7531,6 +7531,15 @@ fn open_in_system_browser(url: &str) -> Result<(), String> {
     }
 }
 
+fn open_help_topic(hwnd: HWND, url: &str, label: &str) {
+    let message = match open_in_system_browser(url) {
+        Ok(()) => format!("已在系统浏览器打开{label}"),
+        Err(error) => format!("打开{label}失败：{error}"),
+    };
+    set_save_status(Some(message));
+    invalidate(hwnd, DirtyRegion::status_only());
+}
+
 /// **切片 G3**：纯预览页开着吗 —— `key_ops` / 绘制几何的唯一查询点。
 ///
 /// 判据是 `viewmode` 那个镜像（窗口过程与 `paint` 只能看到它）；权威的导航栈在
@@ -18086,6 +18095,12 @@ pub enum ScrollOp {
     /// 有意的 —— 页面占满正文区，若从搜索条上面再叠一层，用户按 `Esc` 之后会
     /// 落到「搜索条还在、但页面没了」的中间态，而他记不住那是怎么来的。
     OpenSettings,
+    /// `F1` / 帮助菜单：在系统浏览器中打开用户手册。
+    OpenUserManual,
+    /// 帮助菜单：在系统浏览器中打开快捷键总表。
+    OpenKeyboardShortcuts,
+    /// 帮助菜单：显示版本、平台与许可信息。
+    About,
     /// **P1**：设置页收一个字符（进搜索词；列表有焦点时被吞掉）。
     SettingsChar(char),
     /// **P1**：设置页的一个导航动作（上下 / 翻页 / 首尾 / 切分类 / 切焦点 / 退格 / 关闭）。
@@ -19058,6 +19073,10 @@ fn key_ops(vk: u16, ctrl: bool, shift: bool, alt: bool, prompt_open: bool) -> Ve
             crate::settings_page::Action::Swallow => Vec::new(),
             action => vec![ScrollOp::Settings(action)],
         };
+    }
+
+    if vk == K::VK_F1.0 && !ctrl && !shift && !alt {
+        return vec![ScrollOp::OpenUserManual];
     }
 
     // **批次 3.2**：`Ctrl+Shift+F` —— 项目搜索。
@@ -21054,6 +21073,13 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
         ScrollOp::PaletteEscape => close_palette(hwnd, run),
         // **P1**：设置页。
         ScrollOp::OpenSettings => open_settings(hwnd, run),
+        ScrollOp::OpenUserManual => {
+            open_help_topic(hwnd, crate::help::USER_MANUAL_URL, "用户手册")
+        }
+        ScrollOp::OpenKeyboardShortcuts => {
+            open_help_topic(hwnd, crate::help::KEYBOARD_SHORTCUTS_URL, "键盘快捷键")
+        }
+        ScrollOp::About => crate::help::show_about(hwnd),
         ScrollOp::SettingsChar(c) => settings_char(hwnd, run, c),
         ScrollOp::Settings(a) => settings_action(hwnd, run, a),
         ScrollOp::SettingsScroll(lines) => settings_scroll(hwnd, run, lines),
@@ -30026,7 +30052,7 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
         );
         // ── 阶段六批次 3：菜单栏与弹出层 ────────────────────────────────
         //
-        // 菜单栏的几何每帧按当前客户区宽度重算（六个等宽项），弹出层按**冻结**的
+        // 菜单栏的几何每帧按当前客户区宽度重算（等宽项），弹出层按**冻结**的
         // 上下文算行内容。两者都写回 `AppState` 供命中测试读 —— 与标签栏同一条
         // 「画在哪 = 点在哪」纪律。
         let menu_layout = crate::menu::bar_layout(rects.menu, scale);
@@ -38425,6 +38451,26 @@ mod tests {
     }
 
     // ── P1：设置页 ────────────────────────────────────────────────────
+
+    #[test]
+    fn f1_and_modified_f1_have_distinct_help_behavior() {
+        use windows::Win32::UI::Input::KeyboardAndMouse as K;
+        let _gate = with_cell_test();
+        assert_eq!(
+            key_ops(K::VK_F1.0, false, false, false, false),
+            vec![ScrollOp::OpenUserManual]
+        );
+        for (ctrl, shift, alt) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            assert!(
+                key_ops(K::VK_F1.0, ctrl, shift, alt, false).is_empty(),
+                "带修饰键的 F1 不应打开手册"
+            );
+        }
+    }
 
     #[test]
     fn ctrl_comma_opens_the_settings_page_with_a_snapshot() {

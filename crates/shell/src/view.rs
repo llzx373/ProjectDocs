@@ -952,7 +952,7 @@ pub struct ToolbarStrip {
 /// **阶段六批次 3（FR-8.4）**：这一帧菜单栏画什么。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MenuBarStrip {
-    /// 六个顶级项的矩形。
+    /// 顶级项的矩形。
     pub layout: crate::menu::BarLayout,
     /// 键盘选中的顶级项（`MenuBar` 档、没有展开时）。
     pub selected: Option<usize>,
@@ -1181,7 +1181,7 @@ fn draw_single_title_unit(
     }
 }
 
-/// **阶段六批次 3（FR-8.4）**：画菜单栏（六个顶级项）。
+/// **阶段六批次 3（FR-8.4）**：画菜单栏。
 ///
 /// # 三种底
 ///

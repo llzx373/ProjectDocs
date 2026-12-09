@@ -260,6 +260,12 @@ pub enum Command {
     /// 带到那里，于是「怎么切主题」只存在于 README 的键位表里。加一条命令之后
     /// 菜单（工具）、命令面板、快捷键三处同源，与 `Command::NextTheme` 同一条纪律。
     OpenSettings,
+    /// 在系统浏览器中打开用户手册（`F1`）。
+    OpenUserManual,
+    /// 在系统浏览器中打开用户手册的快捷键总表。
+    OpenKeyboardShortcuts,
+    /// 显示版本、平台与许可信息。
+    About,
 }
 
 /// 一个键位组合（虚拟键码 + 三个修饰键）。
@@ -377,6 +383,7 @@ fn vk_name(vk: u16) -> &'static str {
             // A–Z 与 0–9：用一个 `match` 的 `&'static str` 表。
             LETTERS[(v - 0x30) as usize]
         }
+        0x70 => "F1",
         0x72 => "F3",
         0x73 => "F4",
         0x75 => "F6",
@@ -452,7 +459,7 @@ pub fn meta(command: Command) -> &'static CommandMeta {
 /// 这里保留它只是为了菜单显示（`key` 是 `None`，见 [`Command::Quit`] 的条目）。
 // 表长与 `every_command_is_in_the_table_exactly_once` 的清单必须同数 ——
 // 增加命令时两处一起改（编译期就能发现漏了表项）。
-static TABLE: [CommandMeta; 106] = [
+static TABLE: [CommandMeta; 109] = [
     CommandMeta {
         command: Command::SaveEncodingUtf8,
         label: "保存格式：编码 UTF-8",
@@ -821,6 +828,27 @@ static TABLE: [CommandMeta; 106] = [
         label: "设置…",
         accel: "Ctrl+,",
         key: Some(KeyChord::ctrl(0xBC)),
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::OpenUserManual,
+        label: "用户手册",
+        accel: "F1",
+        key: Some(KeyChord::plain(0x70)),
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::OpenKeyboardShortcuts,
+        label: "键盘快捷键",
+        accel: "",
+        key: None,
+        in_search_only: false,
+    },
+    CommandMeta {
+        command: Command::About,
+        label: "关于 ProjectDocs",
+        accel: "",
+        key: None,
         in_search_only: false,
     },
     CommandMeta {
@@ -1457,7 +1485,10 @@ pub fn enabled(command: Command, ctx: &CommandContext) -> bool {
         Command::NextTheme => true,
         // **缺陷修复**：设置页随时可以打开（它与当前文档无关 —— 页面里既没有
         // 「撤销」也没有「选区」，所以「没有文档时能不能改外观」的答案是能）。
-        Command::OpenSettings => true,
+        Command::OpenSettings
+        | Command::OpenUserManual
+        | Command::OpenKeyboardShortcuts
+        | Command::About => true,
         Command::GotoLine => ctx.has_doc,
         Command::QuickOpen => ctx.has_workspace,
         Command::NextTab | Command::PrevTab => ctx.tab_count > 1,
@@ -1810,6 +1841,9 @@ impl Command {
             Command::NextTheme => vec![ScrollOp::NextTheme],
             // **缺陷修复**：设置页的唯一打开动作（`WM_KEYDOWN` 的 `Ctrl+,` 也走它）。
             Command::OpenSettings => vec![ScrollOp::OpenSettings],
+            Command::OpenUserManual => vec![ScrollOp::OpenUserManual],
+            Command::OpenKeyboardShortcuts => vec![ScrollOp::OpenKeyboardShortcuts],
+            Command::About => vec![ScrollOp::About],
             Command::GotoLine => vec![ScrollOp::OpenPrompt],
             Command::QuickOpen => vec![ScrollOp::OpenQuick],
             Command::NextTab => vec![ScrollOp::CycleTab { forward: true }],
@@ -2029,7 +2063,7 @@ mod tests {
         // **切片 G3**：91 → 92（纯预览页）。
         // **F1-5**：92 → 93（在文件树中定位）。
         // **F3-3**：94 → 102（树右键八项）。
-        assert_eq!(TABLE.len(), 106);
+        assert_eq!(TABLE.len(), 109);
         let mut seen = Vec::new();
         for m in table() {
             assert!(
@@ -2097,6 +2131,8 @@ mod tests {
                     // **切片 F3**：两条主题文件命令都弹系统对话框，刻意不占键位。
                     | Command::ImportTheme
                     | Command::ExportTheme
+                    | Command::OpenKeyboardShortcuts
+                    | Command::About
                     // **F3-3**：树右键八项刻意不占全局键位 —— 它们作用于**右键目标**，
                     // 给一个全局键就要回答「没有目标时按了会怎样」，而答案只能是一句
                     // 状态栏抱怨。命令面板照样能用（那里总有一个目标）。
@@ -2229,6 +2265,7 @@ mod tests {
             Command::Print, Command::DocumentSummary,
             // **缺陷修复**：设置页的菜单 / 命令面板入口。
             Command::OpenSettings,
+            Command::OpenUserManual, Command::OpenKeyboardShortcuts, Command::About,
         ];
         assert_eq!(all.len(), TABLE.len());
         for c in all {
