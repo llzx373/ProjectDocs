@@ -13,7 +13,6 @@ Set-PdcSandbox $SandboxDir
 $sourceEditor = Join-Path $payload 'editor.exe'
 $sourceCommand = Join-Path $payload 'pdc.cmd'
 $targetEditor = Join-Path $InstallDir 'editor.exe'
-$uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\ProjectDocs'
 
 if (-not (Test-Path $sourceEditor)) { throw "安装包不完整：找不到 $sourceEditor" }
 if (-not (Test-Path $sourceCommand)) { throw "安装包不完整：找不到 $sourceCommand" }
@@ -54,7 +53,7 @@ $state.path_added = Add-PdcInstallPath $InstallDir $state.path_added
 $state = Register-PdcShell $targetEditor $state
 Save-PdcState $InstallDir $state
 
-$version = '0.1.5'
+$version = '0.1.6'
 $versionFile = Join-Path $payload 'version.txt'
 if (Test-Path $versionFile) { $version = (Get-Content $versionFile -Raw).Trim() }
 
@@ -83,17 +82,22 @@ New-Shortcut (Join-Path $desktop 'ProjectDocs.lnk')
 
 $powerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $uninstallScript = Join-Path $InstallDir 'uninstall.ps1'
-New-Item -ItemType Directory -Force -Path $uninstallKey | Out-Null
-Set-ItemProperty $uninstallKey DisplayName 'ProjectDocs'
-Set-ItemProperty $uninstallKey DisplayVersion $version
-Set-ItemProperty $uninstallKey Publisher 'ProjectDocs'
-Set-ItemProperty $uninstallKey DisplayIcon $targetEditor
-Set-ItemProperty $uninstallKey InstallLocation $InstallDir
-Set-ItemProperty $uninstallKey UninstallString "`"$powerShell`" -NoProfile -ExecutionPolicy Bypass -File `"$uninstallScript`""
-Set-ItemProperty $uninstallKey QuietUninstallString "`"$powerShell`" -NoProfile -ExecutionPolicy Bypass -File `"$uninstallScript`" -Quiet"
-Set-ItemProperty $uninstallKey NoModify 1 -Type DWord
-Set-ItemProperty $uninstallKey NoRepair 1 -Type DWord
-Set-ItemProperty $uninstallKey EstimatedSize ([math]::Ceiling((Get-Item $targetEditor).Length / 1KB)) -Type DWord
+# **回归修复（2026-12-10）**：这里以前直接 `Set-ItemProperty HKCU:\...`，绕过了
+# `Set-PdcSandbox` —— 一次沙箱验收（`installer\test-install.ps1`）就把**真实**的
+# 卸载项改成了临时目录 `…\.pdc-tmp\…\installed`，于是「设置 → 应用 → 卸载」指向
+# 一个已经不存在的脚本。现在全部走 `Set-PdcRegistryValue`：沙箱里它只写
+# `registry.json`，真实安装才碰注册表。
+$uninstallKeyPath = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\ProjectDocs'
+Set-PdcRegistryValue $uninstallKeyPath DisplayName 'ProjectDocs'
+Set-PdcRegistryValue $uninstallKeyPath DisplayVersion $version
+Set-PdcRegistryValue $uninstallKeyPath Publisher 'ProjectDocs'
+Set-PdcRegistryValue $uninstallKeyPath DisplayIcon $targetEditor
+Set-PdcRegistryValue $uninstallKeyPath InstallLocation $InstallDir
+Set-PdcRegistryValue $uninstallKeyPath UninstallString "`"$powerShell`" -NoProfile -ExecutionPolicy Bypass -File `"$uninstallScript`""
+Set-PdcRegistryValue $uninstallKeyPath QuietUninstallString "`"$powerShell`" -NoProfile -ExecutionPolicy Bypass -File `"$uninstallScript`" -Quiet"
+Set-PdcRegistryValue $uninstallKeyPath NoModify '1' -Kind DWord
+Set-PdcRegistryValue $uninstallKeyPath NoRepair '1' -Kind DWord
+Set-PdcRegistryValue $uninstallKeyPath EstimatedSize ([string][math]::Ceiling((Get-Item $targetEditor).Length / 1KB)) -Kind DWord
 
 Write-Output "ProjectDocs $version 已安装到：$InstallDir"
 if (-not $Quiet) {

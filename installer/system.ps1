@@ -77,14 +77,31 @@ function Remove-PdcInstallPath([string]$Directory) {
 
 function Publish-PdcEnvironmentChange {
     if ($null -ne $script:PdcSandbox) { return }
-    Add-Type -Namespace ProjectDocs -Name Environment -MemberDefinition @'
+    # **不能在这里同步广播（2026-12-10 的真缺陷）**
+    #
+    # `SendMessageTimeout(HWND_BROADCAST, WM_SETTINGCHANGE, …, 5000)` 是**逐个**
+    # 顶层窗口发送的：桌面上窗口一多（或有一个不响应的窗口），这次调用会把安装
+    # 从「两秒」拖成「好几分钟」—— 实测就卡在 `Add-PdcInstallPath` 之后，
+    # 用户看到的是「安装程序没反应」。
+    #
+    # 环境变量提示只是为了让**新开的终端**拿到 `pdc`，晚几秒完全没关系，
+    # 但它不该拖住安装。所以把它丢给一个隐藏的子进程去做，安装器立刻返回。
+    $broadcast = @'
+Add-Type -Namespace ProjectDocs -Name Environment -MemberDefinition @"
 [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
 public static extern System.IntPtr SendMessageTimeout(System.IntPtr hWnd, uint msg,
     System.IntPtr wParam, string lParam, uint flags, uint timeout, out System.IntPtr result);
+"@
+$result = [IntPtr]::Zero
+[void][ProjectDocs.Environment]::SendMessageTimeout(
+    [IntPtr]0xffff, 0x001A, [IntPtr]::Zero, 'Environment', 2, 5000, [ref]$result)
 '@
-    $result = [IntPtr]::Zero
-    [void][ProjectDocs.Environment]::SendMessageTimeout(
-        [IntPtr]0xffff, 0x001A, [IntPtr]::Zero, 'Environment', 2, 5000, [ref]$result)
+    $shell = (Get-Process -Id $PID).Path
+    if ($shell) {
+        Start-Process -FilePath $shell -WindowStyle Hidden `
+            -ArgumentList '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', $broadcast `
+            -ErrorAction SilentlyContinue | Out-Null
+    }
 }
 
 function Convert-PdcRegistryPath([string]$Path) {
@@ -119,7 +136,7 @@ function Test-PdcRegistryValue([string]$Path, [string]$Name) {
     $null -ne $item.PSObject.Properties[$Name]
 }
 
-function Set-PdcRegistryValue([string]$Path, [string]$Name, [string]$Value) {
+function Set-PdcRegistryValue([string]$Path, [string]$Name, [string]$Value, [ValidateSet('String', 'DWord')][string]$Kind = 'String') {
     if ($null -ne $script:PdcSandbox) {
         $values = Get-PdcSandboxRegistry
         $values["$Path::$Name"] = $Value
@@ -127,11 +144,30 @@ function Set-PdcRegistryValue([string]$Path, [string]$Name, [string]$Value) {
         return
     }
     $target = Convert-PdcRegistryPath $Path
-    New-Item -Force -Path $target | Out-Null
+    # **只在键不存在时创建（2026-12-10 的真缺陷）**
+    #
+    # 以前这里无条件 `New-Item -Force -Path $target`。对**已存在**的注册表键，
+    # `New-Item -Force` 会把它的值**全部清空**再重建 —— 于是同一个键上写第二个
+    # 值时，第一个就没了。实测（本机）：
+    #
+    # ```text
+    # 设置 A=first 之后属性: [A]
+    # 再 New-Item -Force 同一路径后属性: []      ← A 被清掉
+    # ```
+    #
+    # 后果：卸载项最后只剩 `EstimatedSize`（DisplayName / InstallLocation /
+    # UninstallString 全空）；`Directory\shell\ProjectDocs` 只剩 `command`，
+    # 右键菜单的标题与图标丢失。所以这里改成「缺了才建」。
+    if (-not (Test-Path -Path $target)) {
+        New-Item -Path $target -Force | Out-Null
+    }
     if ($Name -eq '(Default)') {
         Set-Item -Path $target -Value $Value
     } else {
-        Set-ItemProperty -Path $target -Name $Name -Value $Value
+        # **回归修复（2026-12-10）**：`EstimatedSize` / `NoModify` / `NoRepair` 是
+        # DWORD。以前 install.ps1 直接 `Set-ItemProperty ... -Type DWord` 绕过本函数，
+        # 于是沙箱测试把**真实**的卸载项改成了临时目录（见 install.ps1 的注释）。
+        New-ItemProperty -Path $target -Name $Name -Value $Value -PropertyType $Kind -Force | Out-Null
     }
 }
 
