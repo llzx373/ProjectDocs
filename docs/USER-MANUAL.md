@@ -1794,7 +1794,6 @@ $p.CloseMainWindow(); $p.WaitForExit(); $p.HasExited   # → True
 - 关闭备份：设置 `backup_on_exit=false`。
 
 ### 11.7 崩溃报告（给排查用）
-
 程序在**崩溃 / 卡死**时会自己留一份现场，不再只有「它崩了」这一句话：
 
 - **写在哪**：`%LOCALAPPDATA%\ProjectDocs\crash\`（`PDC_CRASH_DIR` 可覆盖）。
@@ -1810,6 +1809,23 @@ $p.CloseMainWindow(); $p.WaitForExit(); $p.HasExited   # → True
   能写出报告；配合 `PDC_CRASH_DIR` 指到临时目录，别污染真实目录。
 - **隐私**：报告只写到本机，不上传、不联网。里面会包含当前文件的**路径**与
   命令行（排查需要）；介意的话发送前先看一眼。
+
+### 11.8 从终端启动时，终端消失会怎样（0.1.6 起）
+
+编辑器为了能把文字打回启动它的终端，会挂到那个终端上。0.1.6 起这条路径有了明确的规矩：
+
+| 你在终端里做的事 | 编辑器的反应 |
+|---|---|
+| `pdc .`（不带参数）打开工作区 | **与终端解耦**：写进终端的输出被丢掉，关掉终端**不影响**编辑器 |
+| `pdc --wait .`、或直接 `editor.exe <文件>` | 仍挂在终端上：`Ctrl+C` 被**忽略**（不会杀掉编辑器） |
+| 关掉那个终端窗口 / 标签页、注销、关机 | 先写退出备份，再**正常退出**；下次启动状态栏提示可恢复 |
+| `pdc --json` / `--diff` 等要看输出的用法 | 与以前一样，输出照常打到终端 |
+
+每次被终端带走时，`%LOCALAPPDATA%\ProjectDocs\log\console.log` 会记一行原因
+（`console.terminate`、`console.ctrl_c_ignored` 等），排查时先看它。
+
+想确认某个进程是不是正挂在终端上：任务管理器里看它的命令行，或者用仓库里的
+`.diag\probe-console.ps1 -TargetPid <pid>`（`console=yes` 就是被拴住了）。
 
 ---
 

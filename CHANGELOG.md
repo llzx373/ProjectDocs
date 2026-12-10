@@ -4,6 +4,83 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [0.1.6] - 2026-12-10
+
+### 修复：从终端启动后，关掉终端（或按 Ctrl+C）会把编辑器静默杀掉
+
+**现象**：安装版从终端 `pdc .` 启动，用了一段时间后窗口**自己消失** —— 没有未保存
+确认面板、没有崩溃报告、也不写退出备份。
+
+**根因（实测复现）**：`console.rs` 为了让 GUI 进程能往终端写字，会
+`AttachConsole(ATTACH_PARENT_PROCESS)` 到父进程的控制台；从那一刻起本进程就是
+**那个控制台的成员**，而全仓库没有 `SetConsoleCtrlHandler`，于是系统按默认处理
+直接 `ExitProcess`。实测（0.1.3 安装版，`pdc.cmd` 的 `start /b` 形态）：
+
+| 启动形态 | 关掉那个终端 |
+|---|---|
+| `start /b "" editor.exe` | 进程消失，`window.txt` / `ime.log` 均未改写 |
+| `start /b "" editor.exe > out.txt` | 进程存活（没有挂到控制台上） |
+| 从无控制台父进程启动（= 双击快捷方式） | 无关（`console=no`） |
+
+**修法**：
+
+- `console::install_console_guard()`：开窗路径装 `SetConsoleCtrlHandler`。
+  `Ctrl+C` / `Ctrl+Break` **吞掉**（终端里的 Ctrl+C 不是「关掉编辑器」的意思）；
+  关终端 / 注销 / 关机则投 `WM_PDC_EMERGENCY_QUIT`，主线程按「写退出备份 + 正常退出」
+  收场 —— 系统只给约 5 秒，这是这种情况下唯一有意义的两件事。
+- `StdioKind::Null`：`NUL` 是字符设备，`GetFileType` 与真控制台同为 `FILE_TYPE_CHAR`，
+  旧判据因此把 `editor.exe >nul` 当成「有控制台」并照样 `AttachConsole`（`>nul` 挡不住
+  上面的问题）。现在用 `GetConsoleMode` 把两者分开，`>nul` 归入「不要控制台」。
+- `WM_QUERYENDSESSION` / `WM_ENDSESSION` 之前**完全没处理**（注销 / 关机同样静默丢内容），
+  现在与关终端走同一条「先备份再退出」。
+- `installer/pdc.cmd`：常态路径（不带 `--wait`、不带任何 `--参数`）把两条流接到 `NUL`，
+  编辑器因此不挂到终端上 —— **关终端与它彻底无关**；需要等窗口或读输出时保持原样。
+
+### 修复：诊断输出不再能杀进程（`stderr` 管道断掉时的 panic）
+
+**现象**：一份真实的崩溃报告 —— `类型: panic`，`failed printing to stderr: 管道正在被关闭。
+(os error 232)`，进程已运行 771 s，最后一条动作是 `scroll`。Rust 的 `println!` / `eprintln!`
+写失败时是 `panic!`，配合 `panic = "abort"` 等于「打一行日志就杀进程」。
+
+**修法**：
+
+- 新增 `crate::diag`：`diagln!` / `diagf!` 写失败时把 `stderr` 重挂到 `NUL` 并**继续跑**，
+  之后所有写都成功。`app.rs` 的 43 处诊断与 `main.rs` 的 GUI 路径输出全部改走它。
+- `crates/core/src/index.rs` 的 `PDC_DEBUG_L2`（在滚动热路径上）改成忽略错误的 `write!`。
+- 命令行**载荷**（`--json` 的 JSON、`--diff` 的 diff）仍走 `println!`：写不进去应该体现
+  在退出码上，不该被悄悄吞掉。
+
+### 修复：安装器沙箱不再污染真实的卸载登记
+
+`install.ps1` 曾经绕过 `Set-PdcSandbox` 直接写
+`HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\ProjectDocs` ——
+一次 `installer\test-install.ps1` 就把**真实**的卸载项改成了临时目录
+`…\.pdc-tmp\…\installed`，于是「设置 → 应用 → 卸载 ProjectDocs」指向一个不存在的脚本。
+现在卸载项全部走 `Set-PdcRegistryValue`（沙箱里只写 `registry.json`），并支持 DWORD 值。
+
+### 修复：安装器把同一个注册表键上的值互相清空
+
+`Set-PdcRegistryValue` 里那句无条件的 `New-Item -Force -Path $target`：对**已存在**
+的注册表键，`New-Item -Force` 会先把值**全部清空**再重建。实测：
+
+```text
+设置 A=first 之后属性: [A]
+再 New-Item -Force 同一路径后属性: []      ← A 被清掉
+```
+
+于是同一个键上写第二个值时第一个就没了 —— 卸载项最后只剩 `EstimatedSize`
+（`DisplayName` / `InstallLocation` / `UninstallString` 全空），
+右键菜单 `Directory\shell\ProjectDocs` 只剩 `command`（标题与图标丢失）。
+现在改成「缺了才建」（`Test-Path` 之后再 `New-Item`）。
+
+### 修复：安装器可能「看起来卡住」几分钟
+
+`Publish-PdcEnvironmentChange` 里的 `SendMessageTimeout(HWND_BROADCAST, WM_SETTINGCHANGE,
+…, 5000)` 是**逐个**顶层窗口发送的：桌面上窗口一多、或有一个不响应的窗口，这次调用
+就会把「两秒装完」拖成好几分钟（实测卡在 `Add-PdcInstallPath` 之后）。环境变量提示
+只是让**新开的终端**拿到 `pdc`，不该拖住安装 —— 现在改由隐藏子进程异步广播，
+安装器立刻返回。
+
 ## [0.1.5] - 2026-12-09
 
 ### 发行与文档
