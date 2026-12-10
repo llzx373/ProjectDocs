@@ -160,6 +160,43 @@ pub fn plan(has_own_console: bool, kind: StdioKind) -> Plan {
     Plan::AttachParent
 }
 
+/// 开窗之后要不要**主动脱离**启动它的那个控制台（纯判据，可单测）。
+///
+/// # 为什么「信号处理」解决不了这个问题
+///
+/// Windows 的控制台事件只有五条（`SetConsoleCtrlHandler` 能观察到的）：
+///
+/// | 事件 | 处理器返回 `TRUE` 之后 |
+/// |---|---|
+/// | `CTRL_C_EVENT` / `CTRL_BREAK_EVENT` | **进程继续活着**（默认处理被跳过） |
+/// | `CTRL_CLOSE_EVENT`（关终端） | **进程照样被结束** —— 系统在处理器返回后调用 `TerminateProcess`，最多给约 5 秒 |
+/// | `CTRL_LOGOFF_EVENT` / `CTRL_SHUTDOWN_EVENT` | 同上，整个会话都要结束了 |
+///
+/// 所以信号只能做到两件事：把 `Ctrl+C` 变成无害（见
+/// [`install_console_guard`]），以及在关终端时**争取几秒把备份写完**。
+/// 「关掉终端、编辑器还活着」在信号层面做不到 —— 前提是**根本不属于那个控制台**。
+///
+/// # 那就别当它的成员（VS Code 的做法）
+///
+/// `code .` 能这么干，是因为它**不是一个进程**：`code.cmd` 是一个命令行小程序，
+/// 把请求转给一个以 `detached` 方式启动、`stdio: 'ignore'` 的 GUI 进程，然后自己退出。
+/// 终端从头到尾只拴着那个转发的 shim，GUI 进程根本不是控制台成员
+/// （`code --wait` 时死的是 shim，编辑器照旧活着）。
+///
+/// 本项目在启动器侧已经照做了（`installer/pdc.cmd` 的常态路径把两条流接到 `NUL`），
+/// 但那只覆盖「用 `pdc` 启动」。这里再补一层：**开窗之后由自己脱离控制台**
+/// （[`detach_console`]），于是不论谁启动的 —— 终端里 `start /b`、直接敲
+/// `editor.exe foo.md`、别人家的脚本 —— 关终端都不再影响编辑器。
+///
+/// # 什么时候**不**脱离
+///
+/// - 本进程自己拥有控制台窗口（控制台子系统的构建，例如 `cargo run`）：
+///   那种控制台窗口是进程的一部分，`FreeConsole` 会把它一起收掉；
+/// - 设了 `PDC_KEEP_CONSOLE=1`：想在终端里继续看输出时的逃生门。
+pub fn should_detach(has_own_console: bool, keep_console: bool) -> bool {
+    !has_own_console && !keep_console
+}
+
 #[cfg(windows)]
 mod imp {
     use super::{Plan, StdioKind};
@@ -171,9 +208,10 @@ mod imp {
         OPEN_EXISTING,
     };
     use windows::Win32::System::Console::{
-        AttachConsole, GetConsoleMode, GetConsoleWindow, GetStdHandle, SetConsoleCtrlHandler,
-        SetStdHandle, ATTACH_PARENT_PROCESS, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT,
-        CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+        AttachConsole, FreeConsole, GetConsoleMode, GetConsoleWindow, GetStdHandle,
+        SetConsoleCtrlHandler, SetStdHandle, ATTACH_PARENT_PROCESS, CTRL_BREAK_EVENT,
+        CTRL_CLOSE_EVENT, CTRL_C_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT, STD_ERROR_HANDLE,
+        STD_OUTPUT_HANDLE,
     };
 
     /// `stdout` 的去向（**必须在 [`adopt_stdio`] 之前调**）。
@@ -271,6 +309,24 @@ mod imp {
                 let _ = SetStdHandle(STD_ERROR_HANDLE, h);
             }
         }
+    }
+
+    /// 开窗之后**主动脱离**启动它的那个控制台（判据见 [`super::should_detach`]）。
+    ///
+    /// 退出前已经发出的诊断（用法错误、`--startuptime` 人读报告、`--json`）不受影响：
+    /// 调用点在首帧之后、消息循环之前。之后若还有人往 `stderr` 写，
+    /// [`crate::diag`] 会在第一次写失败后把流重挂到 `NUL`，不会 panic。
+    pub fn detach_console() -> bool {
+        let own = has_own_console();
+        let keep = std::env::var("PDC_KEEP_CONSOLE").is_ok_and(|v| v != "0");
+        if !super::should_detach(own, keep) {
+            trace(&format!("detach skipped own_console={own} keep={keep}"));
+            return false;
+        }
+        // SAFETY: `FreeConsole` 只改本进程挂在哪条控制台上，不动任何句柄的拥有关系。
+        let detached = unsafe { FreeConsole() }.is_ok();
+        trace(&format!("detach ok={detached}"));
+        detached
     }
 
     /// 装控制台事件处理器。**只在开窗路径调用一次**（`app::run_window`）。
@@ -450,6 +506,11 @@ mod imp {
     /// 非 Windows：没有控制台事件这回事。
     pub fn install_console_guard() {}
 
+    /// 非 Windows：没有「控制台成员」这回事，不需要脱离。
+    pub fn detach_console() -> bool {
+        false
+    }
+
     /// 非 Windows：没有 `NUL` 设备。
     pub fn discard_stderr() {}
 
@@ -458,6 +519,7 @@ mod imp {
 }
 
 pub use imp::adopt_stdio;
+pub use imp::detach_console;
 pub use imp::discard_stderr;
 pub use imp::install_console_guard;
 pub use imp::stdout_kind;

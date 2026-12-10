@@ -119,3 +119,18 @@ fn the_console_trace_appends_a_line() {
 fn the_console_trace_tolerates_a_missing_path() {
     super::imp::trace_to(None, "nowhere");
 }
+
+/// 脱离控制台的判据：**只有两种情况不脱离**。
+///
+/// 这条钉住「`code .` 那种体验」的前提：开窗之后进程不再属于启动它的终端。
+#[test]
+fn the_editor_detaches_from_a_borrowed_console() {
+    // 借来的控制台（终端里启动）→ 脱离。
+    assert!(should_detach(false, false));
+    // 自己的控制台（控制台子系统的构建：`cargo run` / 调试）→ 不动，
+    // 否则 `FreeConsole` 会把那个控制台窗口一起收掉。
+    assert!(!should_detach(true, false));
+    // 逃生门：想在终端里继续看输出。
+    assert!(!should_detach(false, true));
+    assert!(!should_detach(true, true));
+}

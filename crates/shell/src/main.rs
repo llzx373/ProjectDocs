@@ -3695,6 +3695,17 @@ fn run_with_title(
                 return ExitCode::from(metrics.exit_code());
             }
 
+            // **脱离启动它的那个终端**（与 `code .` 同一个结果，见
+            // `console::should_detach` 的文档）。位置必须在这里：
+            //   - 在**所有**启动诊断之后（用法错误 / `--startuptime` / `--json`
+            //     都在上面发完了，脱离之后它们仍然打得出去）；
+            //   - 在消息循环之前（从这里开始窗口不再依赖终端，关掉终端也不影响它）。
+            //
+            // 为什么不是「靠信号处理扛住」：`CTRL_CLOSE_EVENT` 是扛不住的 ——
+            // 处理器返回后系统照样 `TerminateProcess`。能做的只有两件事：
+            // 把 `Ctrl+C` 变无害（`install_console_guard`），和**不当它的成员**（这里）。
+            crate::console::detach_console();
+
             // **看门狗从这一刻起负责**：下面就是消息循环，主线程每处理一条消息
             // 都会 `heartbeat()`；不再心跳 = 卡死。
             crate::crash::start_watchdog();

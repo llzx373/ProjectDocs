@@ -1816,13 +1816,16 @@ $p.CloseMainWindow(); $p.WaitForExit(); $p.HasExited   # → True
 
 | 你在终端里做的事 | 编辑器的反应 |
 |---|---|
-| `pdc .`（不带参数）打开工作区 | **与终端解耦**：写进终端的输出被丢掉，关掉终端**不影响**编辑器 |
-| `pdc --wait .`、或直接 `editor.exe <文件>` | 仍挂在终端上：`Ctrl+C` 被**忽略**（不会杀掉编辑器） |
-| 关掉那个终端窗口 / 标签页、注销、关机 | 先写退出备份，再**正常退出**；下次启动状态栏提示可恢复 |
-| `pdc --json` / `--diff` 等要看输出的用法 | 与以前一样，输出照常打到终端 |
+| **任何方式**启动并开出窗口 | 开窗后会**主动脱离**那个终端（`log\console.log` 里记 `detach ok=true`）—— 关掉终端**不再**影响编辑器 |
+| `pdc .`（不带参数）打开工作区 | 更进一步：连终端都不挂（输出接 `NUL`），窗还没开就已经解耦 |
+| `pdc --wait .`、或直接 `editor.exe <文件>` | 启动诊断照常打到终端；进消息循环前脱离，`Ctrl+C` 也不会杀掉编辑器 |
+| 关掉那个终端窗口 / 标签页、注销、关机 | 万一编辑器仍挂在控制台上（例如设了 `PDC_KEEP_CONSOLE=1`）：先写退出备份，再**正常退出**，下次启动提示可恢复 |
+| `pdc --json` / `--diff` 等要看输出的用法 | 与以前一样，输出照常打到终端（这类用法不开窗口，不脱离） |
+
+想**保持**挂在终端上（例如在终端里看它的诊断输出）：`set PDC_KEEP_CONSOLE=1` 再启动。
 
 每次被终端带走时，`%LOCALAPPDATA%\ProjectDocs\log\console.log` 会记一行原因
-（`console.terminate`、`console.ctrl_c_ignored` 等），排查时先看它。
+（`console.terminate`、`console.ctrl_c_ignored`、`detach ok=…` 等），排查时先看它。
 
 想确认某个进程是不是正挂在终端上：任务管理器里看它的命令行，或者用仓库里的
 `.diag\probe-console.ps1 -TargetPid <pid>`（`console=yes` 就是被拴住了）。
