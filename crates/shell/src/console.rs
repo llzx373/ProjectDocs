@@ -87,6 +87,21 @@ pub enum StdioKind {
     Pipe,
     /// 磁盘文件（`FILE_TYPE_DISK`）。
     Disk,
+    /// `NUL` 设备（`>nul` / `2>nul`）。
+    ///
+    /// # 为什么它必须单独占一档（2026-12-10 的真缺陷）
+    ///
+    /// `GetFileType` 对 `NUL` 返回的也是 `FILE_TYPE_CHAR` —— 与真正的控制台
+    /// **一模一样**。旧判据据此把 `editor.exe >nul` 当成「有控制台」，于是照样
+    /// 去 `AttachConsole(ATTACH_PARENT_PROCESS)`。
+    ///
+    /// 后果：用户以为 `>nul` 只是把输出丢掉，进程却被**拴到了那个终端上** ——
+    /// 关掉终端（或在该终端按 Ctrl+C）时，Windows 按默认处理直接结束进程：
+    /// 没有未保存确认面板、没有崩溃报告、也不写退出备份。实测复现见
+    /// [`install_console_guard`] 的文档。
+    ///
+    /// 现在它算「调用方不想接控制台」，与 `Pipe` / `Disk` 同档：**什么都不做**。
+    Null,
     /// 其它（`FILE_TYPE_UNKNOWN` 等）。
     Other,
 }
@@ -99,7 +114,8 @@ impl StdioKind {
     /// 那个函数每次调用都要重新问一次系统，而本模块要在启动时问**一次**、
     /// 之后改句柄 —— 同一个事实不能有两个来源。
     pub fn is_redirected(self) -> bool {
-        matches!(self, Self::Pipe | Self::Disk)
+        // `Null` 也算：`>nul` 是「我不要看输出」的明确表达，绝不该因此去借控制台。
+        matches!(self, Self::Pipe | Self::Disk | Self::Null)
     }
 
     /// 诊断用名字（`--stdio-probe` 与单测）。
@@ -109,6 +125,7 @@ impl StdioKind {
             Self::Console => "console",
             Self::Pipe => "pipe",
             Self::Disk => "disk",
+            Self::Null => "null",
             Self::Other => "other",
         }
     }
@@ -154,8 +171,9 @@ mod imp {
         OPEN_EXISTING,
     };
     use windows::Win32::System::Console::{
-        AttachConsole, GetConsoleWindow, GetStdHandle, SetStdHandle, ATTACH_PARENT_PROCESS,
-        STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+        AttachConsole, GetConsoleMode, GetConsoleWindow, GetStdHandle, SetConsoleCtrlHandler,
+        SetStdHandle, ATTACH_PARENT_PROCESS, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT,
+        CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
     };
 
     /// `stdout` 的去向（**必须在 [`adopt_stdio`] 之前调**）。
@@ -176,7 +194,15 @@ mod imp {
                 return StdioKind::Missing;
             }
             if GetFileType(handle) == FILE_TYPE_CHAR {
-                StdioKind::Console
+                // `FILE_TYPE_CHAR` 同时命中控制台与 `NUL`。真正的控制台**能回答**
+                // `GetConsoleMode`（Rust 标准库判断「是不是控制台」用的也是它），
+                // 而 `NUL` 不能 —— 这一问就是两者的分界线（见 `StdioKind::Null`）。
+                let mut mode = Default::default();
+                if GetConsoleMode(handle, &mut mode).is_ok() {
+                    StdioKind::Console
+                } else {
+                    StdioKind::Null
+                }
             } else if GetFileType(handle) == FILE_TYPE_PIPE {
                 StdioKind::Pipe
             } else if GetFileType(handle) == FILE_TYPE_DISK {
@@ -196,12 +222,20 @@ mod imp {
     /// 按 [`plan`] 的结论改标准流。
     pub fn adopt_stdio(kind: StdioKind) -> Plan {
         let plan = super::plan(has_own_console(), kind);
+        // 启动方式只有一次机会能观察到：「被终端带走」的所有排查都从这里开始。
+        trace(&format!(
+            "stdio kind={} plan={plan:?}",
+            kind.name()
+        ));
         match plan {
             Plan::Keep => Plan::Keep,
             Plan::AttachParent => {
                 // SAFETY: `ATTACH_PARENT_PROCESS` 只影响本进程的控制台挂载。
-                let ok = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) }.is_ok();
-                if ok {
+                let attached = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+                let attach_ok = attached.is_ok();
+                let attach_code = attached.as_ref().err().map(|e| e.code().0);
+                trace(&format!("attach_parent ok={attach_ok} err={attach_code:?}"));
+                if attach_ok {
                     // 父控制台可能**没有**把句柄继承给我们（GUI 子系统的常态），
                     // 所以显式重开一次 `CONOUT$`，两条流都指过去。
                     if let Some(h) = open(r"\\.\CONOUT$") {
@@ -227,6 +261,133 @@ mod imp {
                 Plan::Discard
             }
         }
+    }
+
+    /// 只把 `stderr` 接到 `NUL`（诊断输出写失败之后由 [`crate::diag`] 调用）。
+    pub fn discard_stderr() {
+        if let Some(h) = open(r"\\.\NUL") {
+            // SAFETY: h 是刚打开的有效句柄，只替换标准错误。
+            unsafe {
+                let _ = SetStdHandle(STD_ERROR_HANDLE, h);
+            }
+        }
+    }
+
+    /// 装控制台事件处理器。**只在开窗路径调用一次**（`app::run_window`）。
+    ///
+    /// # 为什么必须有它（2026-12-10 的实测根因）
+    ///
+    /// [`adopt_stdio`] 为了「GUI 子系统也能往终端写文字」会 `AttachConsole`
+    /// 到父进程的控制台。**副作用是本进程从此是那个控制台的成员**，而 Windows
+    /// 对控制台成员的默认处理是：
+    ///
+    /// | 事件 | 默认处理 |
+    /// |---|---|
+    /// | 关掉终端窗口/标签页（`CTRL_CLOSE_EVENT`） | 结束进程 |
+    /// | 在该终端按 `Ctrl+C` / `Ctrl+Break` | 结束进程 |
+    /// | 注销 / 关机 | 结束进程 |
+    ///
+    /// 在装上处理器之前，这三种都是**静默**的：不弹未保存确认面板
+    /// （`WM_CLOSE` 那条链根本没被触发）、不写崩溃报告（它不是崩溃）、
+    /// 也不写退出备份 —— 用户看到的就是「窗口自己没了」。
+    ///
+    /// 实测（本机 0.1.3 安装版，`installer/pdc.cmd` 的 `start /b` 形态）：
+    ///
+    /// ```text
+    /// start /b "" editor.exe             → 关掉那个控制台：进程消失，
+    ///                                      window.txt / ime.log 均未改写
+    /// start /b "" editor.exe > out.txt   → 关掉那个控制台：进程存活（没有挂上去）
+    /// ```
+    ///
+    /// 装上之后：`Ctrl+C` 被吞掉；关终端 / 注销 / 关机则先请求主线程
+    /// 「写备份 + 正常退出」（[`crate::app::request_emergency_quit`]），
+    /// 保证「下次启动提示恢复」，而不是「内容凭空消失」。
+    pub fn install_console_guard() {
+        // SAFETY: 回调是 `extern "system"`，只投一条消息 / 睡一会儿，
+        // 不碰任何非线程安全的状态（它在系统创建的另一条线程上跑）。
+        unsafe {
+            let outcome = SetConsoleCtrlHandler(Some(on_console_event), true);
+            trace(&format!("guard installed ok={}", outcome.is_ok()));
+        }
+    }
+
+    /// 控制台事件回调（系统在**另一条线程**上调用，所以只能碰原子量与消息）。
+    unsafe extern "system" fn on_console_event(event: u32) -> windows::core::BOOL {
+        use windows::core::BOOL;
+        trace(&format!("event {event}"));
+        match event {
+            CTRL_C_EVENT | CTRL_BREAK_EVENT => {
+                // 窗口开着时，终端里的 Ctrl+C 不是「关掉编辑器」的意思 ——
+                // 用户多半是在中断那个终端里的**别的**命令。
+                // 吞掉它（返回 TRUE = 已处理，系统不再按默认处理结束本进程）。
+                crate::crash::breadcrumb("console.ctrl_c_ignored", u64::from(event), 0);
+                trace("ctrl+c swallowed");
+                BOOL(1)
+            }
+            CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT => {
+                // 终端被关 / 注销 / 关机：系统只给约 5 秒，之后**一定**结束进程。
+                // 唯一能做的是请主线程「写备份 + 正常退出」，并在这儿等它做完。
+                crate::crash::breadcrumb("console.terminate", u64::from(event), 0);
+                crate::app::request_emergency_quit();
+                // 主线程写备份通常几十毫秒；留 3 s 给大文件，也在系统预算之内。
+                std::thread::sleep(std::time::Duration::from_millis(3000));
+                trace("grace window expired");
+                BOOL(1)
+            }
+            _ => BOOL(0),
+        }
+    }
+
+    /// 把一条控制台事件写进 `%LOCALAPPDATA%\ProjectDocs\log\console.log`。
+    ///
+    /// # 为什么要落盘
+    ///
+    /// 控制台事件发生在**另一条线程**上，而那一刻 `stderr` 往往已经不可写
+    /// （正在被关的就是它），崩溃报告也不会产生（这既不是崩溃也不是卡死）。
+    /// 没有这份日志，「终端一关进程就没了」这件事在事后是完全无迹可寻的 ——
+    /// 2026-12-10 排查时就卡在这里。
+    ///
+    /// `PDC_CONSOLE_LOG=<路径>` 可以改目标文件（验收与单测用；
+    /// 与 `PDC_CRASH_DIR` / `PDC_DEBUG_FILE` 同一套约定）。
+    ///
+    /// 全部失败路径都用 `let _ =`：诊断不许有能力影响主流程。
+    pub(crate) fn trace(line: &str) {
+        trace_to(log_path().as_deref(), line);
+    }
+
+    /// 控制台事件日志的目标文件（`None` = 取不到位置，什么都不写）。
+    fn log_path() -> Option<std::path::PathBuf> {
+        if let Some(explicit) = std::env::var_os("PDC_CONSOLE_LOG") {
+            return Some(std::path::PathBuf::from(explicit));
+        }
+        let base = std::env::var_os("LOCALAPPDATA")?;
+        Some(
+            std::path::PathBuf::from(base)
+                .join("ProjectDocs")
+                .join("log")
+                .join("console.log"),
+        )
+    }
+
+    /// [`trace`] 的实现（路径可注入，于是单测不碰真实的 `%LOCALAPPDATA%`）。
+    pub(super) fn trace_to(path: Option<&std::path::Path>, line: &str) {
+        let Some(path) = path else { return };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        else {
+            return;
+        };
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        use std::io::Write as _;
+        let _ = writeln!(file, "{ms} pid={} {line}", std::process::id());
     }
 
     /// 把 `stdout` / `stderr` 接到 `NUL`。
@@ -285,10 +446,22 @@ mod imp {
     pub fn adopt_stdio(_kind: StdioKind) -> Plan {
         Plan::Keep
     }
+
+    /// 非 Windows：没有控制台事件这回事。
+    pub fn install_console_guard() {}
+
+    /// 非 Windows：没有 `NUL` 设备。
+    pub fn discard_stderr() {}
+
+    /// 非 Windows：没有控制台事件。
+    pub(crate) fn trace(_line: &str) {}
 }
 
 pub use imp::adopt_stdio;
+pub use imp::discard_stderr;
+pub use imp::install_console_guard;
 pub use imp::stdout_kind;
+pub(crate) use imp::trace;
 
 #[cfg(test)]
 mod tests;

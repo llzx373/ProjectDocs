@@ -184,6 +184,12 @@ mod tree_watch;
 // 它同时回答两件事：双击启动时**没有**黑色命令行窗口（靠文件级 `windows_subsystem`），
 // 命令行启动时输出照常（`AttachConsole` + `CONOUT$`）。四种启动方式的实测表见模块文档。
 mod console;
+// **诊断输出（2026-12-10 的修复）**：`stdout` / `stderr` 在 GUI 进程里可能是
+// **已经断掉的管道**，而 Rust 的 `println!` / `eprintln!` 写失败时是 `panic!`
+// —— 配合 `panic = "abort"` 等于「打一行日志就杀进程」。
+// 本模块给出 `diagln!` / `diagf!`：写不进去就重挂到 `NUL`，**绝不 panic**。
+// 诊断（不是用户功能）全部走它们，见模块文档。
+mod diag;
 // **运行时崩溃捕捉**：panic / 未处理异常 / 疑似卡死 → `%LOCALAPPDATA%\ProjectDocs\crash\`
 // 下的一份人读报告 + 小程序转储。它是 `main` 的第一条语句（见 `crash` 的模块文档）。
 mod crash;
@@ -483,7 +489,7 @@ fn main() -> ExitCode {
     // 诊断（`PDC_DEBUG_STDIO=1`）：模块文档那张「四种启动方式」的表就是靠这一行
     // 在真机上逐条核对的 —— 纯粹读一个环境变量，双击路径上一次都不会打。
     if std::env::var("PDC_DEBUG_STDIO").is_ok() {
-        eprintln!(
+        crate::diagln!(
             "debug_stdio: kind={} plan={:?}",
             stdio.name(),
             stdio_plan
@@ -3407,7 +3413,7 @@ fn run_with_title(
         .filter(|path| std::path::Path::new(path).is_dir())
         .count();
     if directory_count > 1 {
-        eprintln!("editor {VERSION}：一次只能打开一个工作区目录；文件可以有多个");
+        crate::diagln!("editor {VERSION}：一次只能打开一个工作区目录；文件可以有多个");
         return ExitCode::from(cli::EXIT_USAGE);
     }
 
@@ -3519,12 +3525,12 @@ fn run_with_title(
                     }
                 }
                 if opened_extra > 0 {
-                    eprintln!(
+                    crate::diagln!(
                         "editor {VERSION}：已在标签栏打开 {opened_extra} 个额外文件（Ctrl+Tab 切换，Ctrl+W 关闭）"
                     );
                 }
                 for f in &failed_extra {
-                    eprintln!("editor {VERSION}：{f} 打不开（该标签里会显示原因）");
+                    crate::diagln!("editor {VERSION}：{f} 打不开（该标签里会显示原因）");
                 }
             }
 
@@ -3675,8 +3681,8 @@ fn run_with_title(
             if parsed.json {
                 report::emit_before_loop(&metrics, parsed.startuptime, &marks_json(trace));
             } else if parsed.startuptime {
-                eprint!("{}", startup_report(&run, trace));
-                eprint!("{}", report::human_open(&metrics));
+                crate::diagf!("{}", startup_report(&run, trace));
+                crate::diagf!("{}", report::human_open(&metrics));
             }
 
             // 基准用：可输入即退。**在进循环之前就退**意味着连一条消息都不处理 ——
@@ -3846,7 +3852,7 @@ fn run_with_title(
             if json {
                 println!("{}", report::json_line(&metrics));
             } else {
-                eprintln!("editor: {msg}");
+                crate::diagln!("editor: {msg}");
             }
             ExitCode::from(cli::EXIT_NO_WINDOW)
         }
@@ -3993,13 +3999,13 @@ fn emit(
             // JSON + startuptime：**一行**里既要主指标也要各阶段（见 --help 的说明）。
             println!("{}", report::with_marks(metrics, &marks_json(trace)));
         } else {
-            eprint!("{}", startup_report(run, trace));
-            eprint!("{}", report::human_open(metrics));
+            crate::diagf!("{}", startup_report(run, trace));
+            crate::diagf!("{}", report::human_open(metrics));
         }
     } else if parsed.json {
         println!("{}", report::json_line(metrics));
     } else {
-        eprint!("{}", report::human_open(metrics));
+        crate::diagf!("{}", report::human_open(metrics));
     }
 }
 

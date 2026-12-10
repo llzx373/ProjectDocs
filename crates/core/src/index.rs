@@ -716,7 +716,12 @@ impl LineIndex {
             .map(|a| a.line_no)
             .unwrap_or(0);
         if std::env::var("PDC_DEBUG_L2").is_ok() {
-            eprintln!(
+            // **不要用 `eprintln!`**：它在写失败时是 `panic!`，而这条诊断在滚动
+            // 热路径上 —— 管道读端消失时，一行调试输出会把进程带走（`panic = "abort"`）。
+            // 诊断不该有能力杀进程，所以这里走 `write!` 并忽略错误。
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr(),
                 "L2 start={start} end={end} file_len={} base_off={base_off} base_line={base_line} ncand={} anchor_n={}",
                 self.file_len,
                 candidates.len(),

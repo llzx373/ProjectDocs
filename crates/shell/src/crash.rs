@@ -369,6 +369,14 @@ pub fn set_main_window(hwnd: isize) {
     MAIN_HWND.store(hwnd, Ordering::Relaxed);
 }
 
+/// 主窗口句柄（0 = 还没建好）。
+///
+/// 看门狗用它发 `WM_NULL` 探活；控制台事件处理器用它投「备份并退出」
+/// （见 [`crate::console::install_console_guard`]）—— 那两条路径都在别的线程上。
+pub fn main_window() -> isize {
+    MAIN_HWND.load(Ordering::Relaxed)
+}
+
 /// 主线程还活着（消息泵每处理一条消息 / 每个定时器醒来时调用）。
 pub fn heartbeat() {
     HEARTBEAT.fetch_add(1, Ordering::Relaxed);

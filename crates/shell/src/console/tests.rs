@@ -35,6 +35,16 @@ fn redirection_wins_over_borrowing_a_console() {
     }
 }
 
+/// `>nul`（`NUL` 是字符设备，但不是控制台）：**绝不**借控制台。
+///
+/// 这一条钉住 2026-12-10 那个真缺陷：旧判据把 `NUL` 当 `Console`，于是
+/// `editor.exe >nul` 照样 `AttachConsole`，进程被拴在终端上，关终端即被静默杀掉。
+#[test]
+fn the_null_device_never_borrows_a_console() {
+    assert_eq!(plan(false, StdioKind::Null), Plan::Keep);
+    assert_eq!(plan(true, StdioKind::Null), Plan::Keep);
+}
+
 /// 已经有控制台（控制台子系统的构建：`cargo run` / 调试）：什么都不做。
 #[test]
 fn an_own_console_is_never_touched() {
@@ -43,17 +53,22 @@ fn an_own_console_is_never_touched() {
         StdioKind::Console,
         StdioKind::Pipe,
         StdioKind::Disk,
+        StdioKind::Null,
         StdioKind::Other,
     ] {
         assert_eq!(plan(true, kind), Plan::Keep, "{kind:?}");
     }
 }
 
-/// `is_redirected` 就是「调用方要抓输出」—— 只有 `Pipe` / `Disk` 两档。
+/// `is_redirected` 就是「调用方要抓输出」—— `Pipe` / `Disk` / `Null` 三档。
+///
+/// `Null` 算进来的理由：`>nul` 是「我不要看输出」的明确表达，
+/// 按「重定向」处理才不会去借控制台（见 `the_null_device_never_borrows_a_console`）。
 #[test]
-fn only_pipes_and_files_count_as_redirected() {
+fn only_pipes_files_and_the_null_device_count_as_redirected() {
     assert!(StdioKind::Pipe.is_redirected());
     assert!(StdioKind::Disk.is_redirected());
+    assert!(StdioKind::Null.is_redirected());
     for kind in [StdioKind::Missing, StdioKind::Console, StdioKind::Other] {
         assert!(!kind.is_redirected(), "{kind:?} 不是重定向");
     }
@@ -66,5 +81,41 @@ fn names_are_stable() {
     assert_eq!(StdioKind::Console.name(), "console");
     assert_eq!(StdioKind::Pipe.name(), "pipe");
     assert_eq!(StdioKind::Disk.name(), "disk");
+    assert_eq!(StdioKind::Null.name(), "null");
     assert_eq!(StdioKind::Other.name(), "other");
+}
+
+/// 控制台事件日志真的会落盘（关终端时那 5 秒里唯一的证据）。
+#[cfg(windows)]
+#[test]
+fn the_console_trace_appends_a_line() {
+    // 与 `save` 那一族同样的约定：测试临时文件写在仓库的 `.pdc-tmp/` 下，
+    // **不碰** `%TEMP%`（有的环境把它设成不可写的受控目录）与真实 `%LOCALAPPDATA%`。
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.pdc-tmp/console")
+        .join(format!("trace-{}", std::process::id()));
+    let path = dir.join("console.log");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("测试目录必须能建（失败说明环境/路径有问题）");
+
+    super::imp::trace_to(Some(&path), "probe line");
+
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("trace 必须写出文件，path={} err={e}", path.display()));
+    assert!(text.contains("probe line"), "实际内容：{text:?}");
+    assert!(text.contains("pid="), "每行要带 pid 才能对上进程：{text:?}");
+
+    // 第二次是**追加**，不是覆盖 —— 一次会话里会有多条事件。
+    super::imp::trace_to(Some(&path), "second line");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(text.lines().count(), 2, "实际内容：{text:?}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 没有目标路径时安静地什么都不做（`%LOCALAPPDATA%` 缺失 / 盘只读）。
+#[cfg(windows)]
+#[test]
+fn the_console_trace_tolerates_a_missing_path() {
+    super::imp::trace_to(None, "nowhere");
 }

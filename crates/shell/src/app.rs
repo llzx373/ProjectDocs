@@ -67,7 +67,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_NCCALCSIZE,
     WM_RBUTTONUP,
     WM_NCHITTEST, WM_NCPAINT, WM_PAINT, WM_SETCURSOR, WM_SIZE, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN,
-    WM_SYSKEYUP, WM_TIMER, WM_VSCROLL,
+    WM_SYSKEYUP, WM_TIMER, WM_VSCROLL, WM_ENDSESSION, WM_QUERYENDSESSION,
 };
 
 /// `WM_MOUSELEAVE`（0x02A3）。`windows` 0.62 没有导出这个常量，而它只是一个
@@ -6878,7 +6878,7 @@ fn open_outline(hwnd: HWND, run: &mut WindowRun) {
     // 代码得到符号树 + 语言折叠单元；两者都只读有界前缀。
     let snapshot = outline_snapshot_from_active(run);
     if outline_debug() {
-        eprintln!(
+        crate::diagln!(
             "outline: {} kind={:?} 符号/标题={} 折叠单元={} 截断={} 解析={}µs 读计数={}",
             path.display(),
             snapshot.kind,
@@ -7427,7 +7427,7 @@ pub fn poll_webview(hwnd: HWND, run: &mut WindowRun) {
                     state.web_ready = true;
                 }
                 if preview_debug() {
-                    eprintln!("webpreview: IPC ready");
+                    crate::diagln!("webpreview: IPC ready");
                 }
             }
             // 焦点在 WebView 里时父窗口收不到 `Esc`，由注入脚本转成这条消息。
@@ -8270,7 +8270,7 @@ fn refresh_preview(run: &mut WindowRun) {
         state.anchor_line = if pure { None } else { follow_anchor };
     }
     if preview_debug() {
-        eprintln!(
+        crate::diagln!(
             "preview: {} 块={} 行={} 读={}B 读次数={} 回看满={} 截断={} 列={} 累计读计数={} 粗体降级={} 跟={} 锚点前={}{} 锚行={} 流位={}",
             path.display(),
             block_count,
@@ -8538,7 +8538,7 @@ fn outline_fold_at(hwnd: HWND, run: &mut WindowRun, row: usize, collapse: Option
     };
     sync_folds(run);
     if outline_debug() {
-        eprintln!("outline_fold: unit={unit} collapsed={now_folded}");
+        crate::diagln!("outline_fold: unit={unit} collapsed={now_folded}");
     }
     // 折起来之后顶行可能落进那个块里 —— 夹回折叠头。
     if now_folded {
@@ -8694,7 +8694,7 @@ fn outline_click(hwnd: HWND, run: &mut WindowRun, row: usize) {
         refollow(hwnd, run, 0);
     }
     if outline_debug() {
-        eprintln!(
+        crate::diagln!(
             "outline: goto line {line}（0 基 {}）",
             line.saturating_sub(1)
         );
@@ -8967,7 +8967,7 @@ fn open_preview_inner(hwnd: HWND, run: &mut WindowRun, reflow: bool) {
     }
     if preview_debug() {
         if let Some(state) = run.preview.as_ref() {
-            eprintln!(
+            crate::diagln!(
                 "webpreview: engine={:?} fallback={:?} bytes={} kind={:?} live={} creates={}",
                 state.engine,
                 state.fallback,
@@ -9655,7 +9655,7 @@ pub fn poll_images(hwnd: HWND, run: &mut WindowRun) -> bool {
         match message.result {
             Ok(image) => {
                 if preview_debug() {
-                    eprintln!(
+                    crate::diagln!(
                         "image: {} decoded={}x{}",
                         message.path.display(), image.width, image.height
                     );
@@ -9685,7 +9685,7 @@ pub fn poll_images(hwnd: HWND, run: &mut WindowRun) -> bool {
             }
             Err(error) => {
                 if preview_debug() {
-                    eprintln!("image: {} failed={}", message.path.display(), error);
+                    crate::diagln!("image: {} failed={}", message.path.display(), error);
                 }
                 state.images.insert(
                     message.path,
@@ -10183,7 +10183,7 @@ fn refresh_quick(hwnd: HWND, run: &mut WindowRun) {
         };
         // 诊断（`PDC_DEBUG_QUICK=1`）：一次按键命中了多少条、返回多少条。
         if quick_debug() {
-            eprintln!(
+            crate::diagln!(
                 "quick: query={:?} kind={} matched={} returned={} dirs={} complete={}",
                 q.overlay.query(),
                 query.kind_name(),
@@ -10195,7 +10195,7 @@ fn refresh_quick(hwnd: HWND, run: &mut WindowRun) {
             // 首开等待（用户按 `Ctrl+P` 到能敲第一个字符之间的那段）—— 只在
             // 清单**第一次**可用时报一次，因为它是一次性成本。
             if let Some(took) = catalog.took() {
-                eprintln!(
+                crate::diagln!(
                     "quick: scan={} µs io={} µs entries={} dirs={} truncated={}",
                     took.as_micros(),
                     catalog.io_took().as_micros(),
@@ -10893,6 +10893,14 @@ pub fn note_quick_ready(hwnd: HWND, run: &mut WindowRun) {
 pub const WM_PDC_QUICK_READY: u32 = 0x8000 + 1;
 pub const WM_PDC_IMAGE_READY: u32 = 0x8000 + 2;
 pub const WM_PDC_TREE_READY: u32 = 0x8000 + 3;
+/// **控制台被关 / 注销 / 关机**：请主线程「写备份 + 正常退出」。
+///
+/// 投递方是 [`crate::console::install_console_guard`] 装的控制台事件处理器，
+/// 它在**系统创建的另一条线程**上跑，手里只有窗口句柄，所以只能用消息说话。
+/// 与 `WM_CLOSE` 的区别是：它**不问用户**（来不及问），直接备份后退出。
+///
+/// `+4` 已经被 `WM_PDC_WEB_READY` 占了（见 `webpreview::events`），所以这里用 `+5`。
+pub const WM_PDC_EMERGENCY_QUIT: u32 = 0x8000 + 5;
 // **切片 G**：页面事件（`WM_PDC_WEB_READY`）的常量与队列住在
 // `webpreview::events` —— 那边的监听方（`wry` 回调）不该依赖 `app`。
 pub use crate::webpreview::events::WM_PDC_WEB_READY;
@@ -11036,7 +11044,7 @@ fn start_project_search(hwnd: HWND, run: &mut WindowRun) {
             filters,
         );
         if results_debug() {
-            eprintln!("results: start generation={} needle={query:?}", state.generation);
+            crate::diagln!("results: start generation={} needle={query:?}", state.generation);
         }
     }
     run.results = Some(state);
@@ -11840,7 +11848,7 @@ fn refresh_results(hwnd: HWND, run: &mut WindowRun) {
         }
     });
     if results_debug() {
-        eprintln!(
+        crate::diagln!(
             "results: rows={} first={} total={} state={:?}",
             capacity,
             state.scroll,
@@ -12174,7 +12182,7 @@ fn results_confirm(hwnd: HWND, run: &mut WindowRun) {
     // ③ 把光标摆到命中上（见本函数文档的「为什么必须显式做」）。
     select_result_hit(hwnd, run, &nav);
     if results_debug() {
-        eprintln!(
+        crate::diagln!(
             "results: goto {}:{} (offset {} len {})",
             path,
             nav.line + 1,
@@ -12526,7 +12534,7 @@ pub fn run_window(
         let mut wr = RECT::default();
         // SAFETY: hwnd 有效。
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut wr) };
-        eprintln!(
+        crate::diagln!(
             "debug_size: client={w}x{h} body_h={} window=l{} t{} r{} b{}",
             first_frame.body_height, wr.left, wr.top, wr.right, wr.bottom
         );
@@ -12758,6 +12766,11 @@ pub fn run_window(
     // 而不是同步 `invalidate`，是为了不让这次补画进入 T3 的计时窗口。
     crate::crash::set_current_file(path);
     crate::crash::set_main_window(hwnd.0 as isize);
+    // **控制台事件守卫**（2026-12-10 的修复）：从这一刻起，即使本进程是被
+    // `start /b` 之类的方式「拴」在某个终端上的，关那个终端也不会再把它
+    // 静默杀掉 —— 会先备份再退出；终端里的 Ctrl+C 则被吞掉。
+    // 只在开窗路径装一次（CLI 路径要保留 Ctrl+C 能中断的行为）。
+    crate::console::install_console_guard();
     let startup_len = run
         .documents
         .active()
@@ -13314,7 +13327,7 @@ fn record_recent_in(run: &mut WindowRun, dir: &std::path::Path, path: &std::path
     }
     if let Err(e) = crate::recent::write(dir, &state.workspace, &state.list) {
         if std::env::var("PDC_DEBUG_RECENT").is_ok() {
-            eprintln!("debug_recent: {e}");
+            crate::diagln!("debug_recent: {e}");
         }
     }
 }
@@ -14491,7 +14504,7 @@ fn refresh_highlight(hwnd: HWND, run: &mut WindowRun) {
     let engine = engine.get_or_insert_with(|| projectdocs_highlight::Engine::new(lang, tier));
     let out = crate::highlight_bridge::highlight_rows(doc, engine, &rows, block_start);
     if highlight_debug() {
-        eprintln!(
+        crate::diagln!(
             "highlight: rows={} coloured={} spans={} us={} block_start={block_start} degrades={:?}",
             rows.len(),
             out.coloured_rows,
@@ -14749,7 +14762,7 @@ fn highlight_first_screen(r: &mut OpenResult) {
     // 首屏的 `top_line` 是 0（`load_first_screen` 的语义），所以窗口起点是 0。
     let out = crate::highlight_bridge::highlight_rows(doc, &mut engine, rows, 0);
     if highlight_debug() {
-        eprintln!(
+        crate::diagln!(
             "highlight: first screen rows={} coloured={} us={}",
             rows.len(),
             out.coloured_rows,
@@ -14799,7 +14812,7 @@ pub fn finalize_t1(hwnd: HWND, r: &OpenResult, t1_us: u64) {
         let mut wr = RECT::default();
         // SAFETY: hwnd 有效。
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut wr) };
-        eprintln!(
+        crate::diagln!(
             "debug_finalize: client={w}x{h} window=l{} t{} r{} b{}",
             wr.left, wr.top, wr.right, wr.bottom
         );
@@ -15305,7 +15318,7 @@ pub fn poll_index(hwnd: HWND, run: &mut WindowRun, trace: &mut StartupTrace) -> 
                 .map(|doc| index_worker::persist(doc, &idx))
                 .unwrap_or(false);
             if std::env::var("PDC_DEBUG_INDEX").is_ok() {
-                eprintln!(
+                crate::diagln!(
                     "debug_index: anchors={} bytes={} elapsed={}us sidecar={}",
                     idx.anchor_count(),
                     idx.memory_bytes(),
@@ -15320,7 +15333,7 @@ pub fn poll_index(hwnd: HWND, run: &mut WindowRun, trace: &mut StartupTrace) -> 
         Some(Err(e)) => {
             // 后台失败不影响编辑正确性（NFR-2.5）：退回「不显示行数」。
             if std::env::var("PDC_DEBUG_INDEX").is_ok() {
-                eprintln!("debug_index: failed {e}");
+                crate::diagln!("debug_index: failed {e}");
             }
             buf.opened.index = IndexState::Disabled;
         }
@@ -16542,6 +16555,27 @@ unsafe extern "system" fn wnd_proc(
             WEB_READY.store(true, std::sync::atomic::Ordering::Relaxed);
             LRESULT(0)
         }
+        // **控制台被关 / 注销 / 关机**：进程马上就要被系统结束，这里只做一件事 ——
+        // 请主线程按「备份 + 退出」收场。同样只投邮箱，理由与上面三条一致。
+        crate::app::WM_PDC_EMERGENCY_QUIT => {
+            post_request(ScrollOp::EmergencyQuit);
+            LRESULT(0)
+        }
+        // **注销 / 关机**：先请主线程备份，再如实回答「可以结束」。
+        //
+        // 之前这两条消息**完全没处理**，于是系统按默认流程直接结束进程 ——
+        // 未保存内容想丢就丢（与关终端同一类事故）。
+        WM_QUERYENDSESSION => {
+            post_request(ScrollOp::EmergencyQuit);
+            LRESULT(1)
+        }
+        WM_ENDSESSION => {
+            // `wparam == 0` 表示「这次结束被取消了」，那就不许动文档。
+            if wparam.0 != 0 {
+                post_request(ScrollOp::EmergencyQuit);
+            }
+            LRESULT(0)
+        }
         // ── R5：三个滚动入口，全部只投邮箱 ────────────────────────────────
         WM_MOUSEWHEEL => {
             // **阶段六批次 3**：菜单层开着时滚轮被吞掉（弹出层下面不能滚正文）。
@@ -17156,7 +17190,7 @@ unsafe extern "system" fn wnd_proc(
                     let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut dbg);
                     let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut dbg);
                 }
-                eprintln!(
+                crate::diagln!(
                     "setcursor client=({},{}) menu={} ibeam={} divider={}",
                     dbg.x,
                     dbg.y,
@@ -17800,6 +17834,12 @@ pub enum ScrollOp {
     ToggleWrap,
     /// **P6**：`WM_CLOSE` —— 关窗请求（要不要问用户由 [`crate::close::decide`] 定）。
     RequestClose,
+    /// **控制台被关 / 注销 / 关机**：写备份后立刻退出，**不问用户**。
+    ///
+    /// 与 [`ScrollOp::RequestClose`] 的分工：那个是「用户想关窗」，可以问、
+    /// 也可以被取消；这个是「系统已经在拆房子了」，只剩几秒，
+    /// 唯一有意义的两件事是**保住内容**（退出备份）和**正常收尾**。
+    EmergencyQuit,
     /// **P6**：关窗对话框上按了 `S` / `N`。
     CloseChoice(crate::close::CloseChoice),
     /// **P6（重做）**：对话框里移动焦点（`+1` = `→` / `Tab`，`−1` = `←` / `Shift+Tab`）。
@@ -20809,7 +20849,7 @@ fn allow_edit(hwnd: HWND, run: &mut WindowRun) {
 
 fn dispatch_command(hwnd: HWND, run: &mut WindowRun, command: crate::commands::Command) {
     if std::env::var_os("PDC_DEBUG_MENU").is_some() {
-        eprintln!("menu_dispatch: {command:?}");
+        crate::diagln!("menu_dispatch: {command:?}");
     }
     // 菜单执行完就结束（菜单不是常驻模式，见 PLAN §4.6）。
     close_menu(hwnd);
@@ -20951,6 +20991,7 @@ pub fn run_op(hwnd: HWND, run: &mut WindowRun, op: ScrollOp) {
             }
         }
         ScrollOp::RequestClose => request_close(hwnd, run),
+        ScrollOp::EmergencyQuit => emergency_quit(run),
         ScrollOp::CloseChoice(c) => apply_close_choice(hwnd, run, c),
         // **P6（重做）**：对话框的焦点走一格 / 按下当前焦点那个按钮。
         //
@@ -21246,7 +21287,7 @@ fn cycle_theme(hwnd: HWND) {
     if let Some(name) = new_name {
         // 与 `PDC_DEBUG_THEME=1` 同一条纪律：调试输出本身在读的那一刻免费。
         if theme_debug() {
-            eprintln!("theme: {} ({})", name.ascii(), name.short());
+            crate::diagln!("theme: {} ({})", name.ascii(), name.short());
         }
         // **修复（白边）**：DWM 的窗口边框色跟着主题走。
         apply_dwm_frame(hwnd);
@@ -21978,7 +22019,7 @@ fn menu_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, drag: bool, relea
     if std::env::var_os("PDC_DEBUG_MENU").is_some() {
         let view = bar_layout.items.get(4).map(|item| item.rect);
         let second = popup_layout.rows.get(1).map(|row| row.rect);
-        eprintln!(
+        crate::diagln!(
             "menu_click: x={x} y={y} release={release} focus={:?} bar_hit={bar_hit:?} view={view:?} second={second:?} popup_hit={popup_hit:?}",
             state.focus
         );
@@ -22054,7 +22095,7 @@ fn menu_click(hwnd: HWND, run: &mut WindowRun, x: i32, y: i32, drag: bool, relea
                     if !drag {
                         if let Some(r) = rows.get(row) {
                             if std::env::var_os("PDC_DEBUG_MENU").is_some() {
-                                eprintln!(
+                                crate::diagln!(
                                     "menu_item: row={row} enabled={} command={:?} pressed={pressed:?}",
                                     r.is_enabled_item(),
                                     r.command
@@ -24594,7 +24635,7 @@ pub fn poll_save(hwnd: HWND, run: &mut WindowRun) -> bool {
                 refresh_title(hwnd, run);
             }
             if std::env::var("PDC_DEBUG_SAVE").is_ok() {
-                eprintln!(
+                crate::diagln!(
                     "debug_save: strategy={} bytes={} chunks={} elapsed={}us replace={} sidecar={} edited_during={edited_during}",
                     outcome.strategy.name(),
                     outcome.bytes_written,
@@ -25244,6 +25285,49 @@ fn apply_close_choice(hwnd: HWND, run: &mut WindowRun, choice: crate::close::Clo
             invalidate(hwnd, DirtyRegion::whole());
         }
     }
+}
+
+/// **控制台被关 / 注销 / 关机**：请主线程「写备份 + 退出」。
+///
+/// # 为什么是一个「投消息」的公开函数
+///
+/// 调用方是 [`crate::console::install_console_guard`] 装的控制台事件处理器 ——
+/// 系统在**另一条线程**上跑它，那里既拿不到 `WindowRun`，也不能做文件 IO
+/// （控制台的读端已经在拆了，且系统只给约 5 秒）。
+/// 所以这里只做一件事：把 [`WM_PDC_EMERGENCY_QUIT`] 投给主窗口，然后立刻返回。
+///
+/// 窗口还没建好（`main_window()` 为 0）时什么都不做 —— 那种情况下也没有
+/// 未保存内容可言，系统按默认流程结束进程即可。
+pub fn request_emergency_quit() {
+    let raw = crate::crash::main_window();
+    crate::console::trace(&format!("request_emergency_quit hwnd={raw}"));
+    if raw == 0 {
+        return;
+    }
+    // SAFETY: `raw` 来自 `crash::set_main_window`（`run_window` 建窗后写入），
+    // 只投一条自定义消息，不解引用、不拥有。
+    unsafe {
+        let posted = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+            Some(HWND(raw as *mut core::ffi::c_void)),
+            WM_PDC_EMERGENCY_QUIT,
+            WPARAM(0),
+            LPARAM(0),
+        );
+        crate::console::trace(&format!("post WM_PDC_EMERGENCY_QUIT ok={}", posted.is_ok()));
+    }
+}
+
+/// 控制台关闭 / 注销 / 关机时的收场：**写备份后退出，不问用户**。
+///
+/// 与 [`quit_now`] 只差一个参数（`backup = true`），但那正是这条路径的全部意义：
+/// 系统马上就要结束进程，弹面板来不及回答；「把所有未保存标签写成备份再退出」
+/// 是 NFR-2.1 在这种情况下能给的最好结果 —— 下次启动状态栏会提示恢复
+/// （见 `crate::recovery`）。
+fn emergency_quit(run: &mut WindowRun) {
+    crate::console::trace("emergency quit running");
+    crate::crash::breadcrumb("quit.emergency", run.documents.len() as u64, 0);
+    quit_now(run, true);
+    crate::console::trace("emergency quit done");
 }
 
 /// **真的**退出：可选先写崩溃备份，然后销毁窗口（`WM_DESTROY` → `WM_QUIT`）。
@@ -26078,7 +26162,7 @@ fn write_exit_backup_at(
     match result {
         Ok(b) => {
             if std::env::var("PDC_DEBUG_SAVE").is_ok() {
-                eprintln!(
+                crate::diagln!(
                     "debug_recovery: 已备份 {} 字节 → {}",
                     b.bytes,
                     b.path.display()
@@ -26088,7 +26172,7 @@ fn write_exit_backup_at(
         }
         Err(e) => {
             if std::env::var("PDC_DEBUG_SAVE").is_ok() {
-                eprintln!("debug_recovery: {e}");
+                crate::diagln!("debug_recovery: {e}");
             }
             None
         }
@@ -30417,7 +30501,7 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
         // 诊断（`PDC_DEBUG_DIALOG=1`）：这一帧用的正文区、缩放与卡片矩形。
         // 截图脚本靠它核对「卡片真的居中」（`research/gui-mode/shot-close-dialog.ps1`）。
         if std::env::var_os("PDC_DEBUG_DIALOG").is_some() {
-            eprintln!(
+            crate::diagln!(
                 "dialog: client={}x{} scale={} body=({},{})-({},{}) panel=({},{})-({},{})",
                 w,
                 h,
@@ -30822,7 +30906,7 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
     // （缓存成 `OnceLock`），热路径上是一个 `bool` 读。
     if tabs_debug() {
         match frame.tabs {
-            Some(strip) => eprintln!(
+            Some(strip) => crate::diagln!(
                 "tabs: drawn={} slots={} active={:?} bar_h={} widths={:?} dirty={:?}",
                 stats.tabs_drawn,
                 strip.layout.slots.len(),
@@ -30831,23 +30915,23 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
                 strip.layout.slots.iter().map(|s| s.width()).collect::<Vec<_>>(),
                 strip.dirty,
             ),
-            None => eprintln!("tabs: drawn=0 (这一帧不画标签栏)"),
+            None => crate::diagln!("tabs: drawn=0 (这一帧不画标签栏)"),
         }
     }
     if tree_debug() {
         match frame.tree {
-            Some(panel) => eprintln!(
+            Some(panel) => crate::diagln!(
                 "tree: rows_drawn={} panel_w={} first_row={} expanded={:?}",
                 stats.tree_rows_drawn,
                 stats.tree_panel_width,
                 panel.layout.first_row,
                 panel.expanded,
             ),
-            None => eprintln!("tree: rows_drawn=0 (这一帧不画侧边栏)"),
+            None => crate::diagln!("tree: rows_drawn=0 (这一帧不画侧边栏)"),
         }
         // 同时报一次「本进程真的读过几个目录」—— 那是「启动零目录读取」这条
         // 验收在**运行期**的证据（`open` 之前它必须还是 0）。
-        eprintln!("tree: fs_reads={}", crate::filetree::fs_reads());
+        crate::diagln!("tree: fs_reads={}", crate::filetree::fs_reads());
     }
     // **批次 3.2**：`PDC_DEBUG_RESULTS=1` 时打一行「结果列表这一帧到底画了什么」。
     //
@@ -30859,7 +30943,7 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
     // 一个证明「画了多少」—— 而「只画可见行」这句话要的正是后者。
     if results_debug() {
         match frame.results {
-            Some(panel) => eprintln!(
+            Some(panel) => crate::diagln!(
                 "results: rows_drawn={} rows={} first_row={} selected={:?} state={:?}",
                 stats.results_rows_drawn,
                 panel.rows.len(),
@@ -30867,7 +30951,7 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
                 panel.selected,
                 panel.state
             ),
-            None => eprintln!("results: rows_drawn=0 (这一帧不画结果列表)"),
+            None => crate::diagln!("results: rows_drawn=0 (这一帧不画结果列表)"),
         }
     }    if timing {
         SCROLL_SAMPLES.with(|v| {
@@ -30877,7 +30961,7 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
             }
         });
         // 单帧也打一行 stderr，这样「跑一次、看一行」就能确认冻结/滚动没有异常。
-        eprintln!("scroll_frame {elapsed_us} us bytes={}", bytes_read_now());
+        crate::diagln!("scroll_frame {elapsed_us} us bytes={}", bytes_read_now());
     }
 
     let is_first = with_cell(|c| {
@@ -30905,7 +30989,7 @@ fn paint(hwnd: HWND, hdc: HDC, paint_rect: crate::chrome::Rect) {
         // 首帧绘制完成 → `first_paint`（与 `first_frame_committed` 配对的中间点）。
         mark_paint();
         if std::env::var("PDC_DEBUG_VIEW").is_ok() {
-            eprintln!(
+            crate::diagln!(
                 "debug_view: rows={} text_rows={} cols/row={} char_w={}px gutter={}px status_units={} status_w={}px",
                 rows.len(),
                 stats.text_rows,
@@ -31540,7 +31624,7 @@ fn apply_scroll_traced(
     invalidate(hwnd, dirty);
     prime_mark(&mut trace, "scroll_painted");
     if scroll_debug() {
-        eprintln!("scroll move: top_line={new_top} bytes={bytes} status_changed={status_changed}");
+        crate::diagln!("scroll move: top_line={new_top} bytes={bytes} status_changed={status_changed}");
     }
     let _ = (page_rows, columns);
 }
@@ -45208,7 +45292,7 @@ mod tests {
             crate::scroll::ScrollRequest::ToLine(120),
         );
         let (down, _) = preview_position(&run);
-        eprintln!("DBG down={down}");
+        crate::diagln!("DBG down={down}");
         assert!(down > 0, "先滚下去（实际 {down}）");
         apply_scroll(
             hwnd_null(),
@@ -49496,9 +49580,9 @@ fn replace_all(hwnd: HWND, run: &mut WindowRun) {
         // ① 预览（前 5 处）：开发期打到 stderr。
         if std::env::var("PDC_DEBUG_SEARCH").is_ok() {
             let pv = projectdocs_core::preview_replace(doc, &pattern, &hits, &replacement, 5);
-            eprintln!("debug_search: {}", pv.summary(replacement.len()));
+            crate::diagln!("debug_search: {}", pv.summary(replacement.len()));
             for it in &pv.items {
-                eprintln!("  @{} 「{}」→「{}」", it.hit.offset, it.matched, it.after_replace);
+                crate::diagln!("  @{} 「{}」→「{}」", it.hit.offset, it.matched, it.after_replace);
             }
         }
 
@@ -50187,7 +50271,7 @@ pub fn notice_previous_crash(hwnd: HWND) {
     let Some(path) = crate::crash::previous_crash() else {
         return;
     };
-    eprintln!("editor: 上次运行未正常退出，崩溃报告：{}", path.display());
+    crate::diagln!("editor: 上次运行未正常退出，崩溃报告：{}", path.display());
     with_cell(|c| {
         if let Some(s) = c.state.as_mut() {
             s.notice = Some("⚠ 上次异常退出（崩溃报告已保存）".to_string());
