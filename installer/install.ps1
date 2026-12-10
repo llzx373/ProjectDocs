@@ -53,7 +53,7 @@ $state.path_added = Add-PdcInstallPath $InstallDir $state.path_added
 $state = Register-PdcShell $targetEditor $state
 Save-PdcState $InstallDir $state
 
-$version = '0.1.6'
+$version = '0.1.7'
 $versionFile = Join-Path $payload 'version.txt'
 if (Test-Path $versionFile) { $version = (Get-Content $versionFile -Raw).Trim() }
 
