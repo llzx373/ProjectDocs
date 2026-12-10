@@ -17077,8 +17077,14 @@ unsafe extern "system" fn wnd_proc(
                 note_focus_lost();
             } else if tree_refresh_on_activate()
                 && with_cell(|c| c.state.as_ref().is_some_and(|s| s.tree.is_some()))
+                && tree_refresh_due(
+                    LAST_FULL_TREE_REFRESH_MS.load(std::sync::atomic::Ordering::Relaxed),
+                    now_ms(),
+                )
             {
                 // **E18**：回到窗口时重读一次根目录（外部新建/删除可见）。
+                // 限流见 [`TREE_REFRESH_MIN_GAP_MS`]：全量重读是同步的，
+                // 不能让每次 `Alt+Tab` 都等于一次全盘遍历。
                 post_request(ScrollOp::RefreshTreeFromDisk);
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -24153,6 +24159,55 @@ fn refollow_with(hwnd: HWND, run: &mut WindowRun, edit_us: u64, sync: bool) {
 /// 现有 `save_convert::export_converted` 是流式的（峰值内存与文件大小无关），
 /// 但接口需要 `&mut Document`，所以这里在**按键路径**上同步调用；上限默认
 /// 1 GiB（`PDC_CONVERT_LIMIT_MB` 可调）。转换成功后把文档接管到新文件内容。
+/// **主线程长时间运算时的消息泵**：只解队列、只派发，**不碰邮箱、不进 `run_op`**。
+///
+/// # 为什么要它（2026-12-09 18:32 的 `Application Hang`）
+///
+/// [`save_converted`] 在**主线程**上同步转换编码（`save_convert::export_converted`），
+/// 期间只 `repaint_now` 重画、**不派发消息**。Windows 的判据是「这个窗口在约 5 秒内
+/// 没有处理过消息」—— 一旦成立就把标题栏刷成「未响应」；用户这时一关，系统按
+/// `Application Hang` 直接结束进程（本机事件日志里就有两次
+/// 「程序 editor.exe 版本 0.1.3.0 停止与 Windows 交互并已关闭」）。
+/// 换一个大文件 + 一块慢盘，这条路径就是几秒到几十秒。
+///
+/// # 为什么不是嵌套 `run_op`
+///
+/// 那会把「一次转换」变成「转换期间还能编辑同一个文档」—— 这个项目一贯守着这条
+/// 重入禁区（连 `MessageBox` 的嵌套循环都被刻意避开，见 `close` 的模块文档）。
+/// 这里只做最小的一件事：**把已经排队的消息派发掉**。窗口过程本来就只置原子 /
+/// 投邮箱 / 重绘，不碰文档；用户在这段时间按的键会进邮箱，转换结束后按原顺序生效。
+///
+/// # `WM_QUIT` 必须放回去
+///
+/// 它一旦被 `PeekMessage` 取走又不派发，消息循环就再也退不出来（进程会变成
+/// 「关不掉的窗口」）。所以见到它就 `PostQuitMessage` 塞回队列并停下。
+fn pump_messages_while_busy() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE, WM_QUIT,
+    };
+    // 上界：不让「消息一直在来」把转换卡在这个循环里（正常情况下队列里只有 WM_PAINT）。
+    for _ in 0..64 {
+        let mut msg = MSG::default();
+        // SAFETY: `msg` 是栈上值；`None` = 本线程所有窗口的消息。
+        let got = unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) };
+        if !got.as_bool() {
+            return;
+        }
+        if msg.message == WM_QUIT {
+            // SAFETY: 只把同一条退出请求放回本线程队列。
+            unsafe {
+                windows::Win32::UI::WindowsAndMessaging::PostQuitMessage(msg.wParam.0 as i32);
+            }
+            return;
+        }
+        // SAFETY: `msg` 已由 `PeekMessageW` 填充。
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
 fn save_converted(hwnd: HWND, run: &mut WindowRun, fmt: crate::save_format::SaveFormat) -> bool {
     let Some(buf) = run.documents.active() else {
         return false;
@@ -24188,6 +24243,8 @@ fn save_converted(hwnd: HWND, run: &mut WindowRun, fmt: crate::save_format::Save
         return false;
     }
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // 转换期间主线程被占住：万一这段时间出事，崩溃/卡死报告里要能看出「在转换」。
+    crate::crash::breadcrumb("convert.start", len, 0);
     with_cell(|c| {
         if let Some(s) = c.state.as_mut() {
             s.convert = Some(ConvertUi { percent: 0, paused: false });
@@ -24229,6 +24286,9 @@ fn save_converted(hwnd: HWND, run: &mut WindowRun, fmt: crate::save_format::Save
         if key_down(VK_ESCAPE) {
             cancel_cb.store(true, std::sync::atomic::Ordering::Relaxed);
         }
+        // **喂消息**：这一步就是「转换时窗口不再『未响应』」的全部实现，
+        // 见 [`pump_messages_while_busy`] 的文档。
+        pump_messages_while_busy();
         invalidate(hwnd, DirtyRegion::body_only());
         projectdocs_platform::repaint_now(hwnd);
         while paused && !cancel_cb.load(std::sync::atomic::Ordering::Relaxed) {
@@ -24258,6 +24318,8 @@ fn save_converted(hwnd: HWND, run: &mut WindowRun, fmt: crate::save_format::Save
             if key_down(VK_ESCAPE) {
                 cancel_cb.store(true, std::sync::atomic::Ordering::Relaxed);
             }
+            // 暂停期间同样要喂消息：用户可能停在这儿很久。
+            pump_messages_while_busy();
             invalidate(hwnd, DirtyRegion::body_only());
             projectdocs_platform::repaint_now(hwnd);
         }
@@ -26096,6 +26158,43 @@ fn tree_refresh_on_activate() -> bool {
 
 fn set_tree_refresh_on_activate(on: bool) {
     TREE_REFRESH_ON_ACTIVATE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 「回到窗口时重读整棵树」的最小间隔（毫秒）。
+///
+/// # 为什么要限流（2026-12-09 18:32 的 `Application Hang`）
+///
+/// E18 的那次重读是**同步、全量**的：`tree.reload(&RealFs)` 会走遍所有根的所有
+/// 已展开目录，**在主线程上**。普通项目几十毫秒，但工作区在网络盘、休眠盘或者
+/// 超大目录上时，一次 `Alt+Tab` 就能把主线程按住几秒 —— Windows 随后把它标成
+/// 「未响应」，用户一关就是一次 `Application Hang`。
+///
+/// 而「磁盘上变了什么」本来就有一条更细的路在盯着：`ReadDirectoryChangesW`
+/// 的监听线程（`tree_watch`）会把变化的根投给主线程，只重读**那个根**。
+/// 激活时的全量重读只是兜底（监听不可用时才真的需要它），所以这里只做一件事：
+/// **别让一次激活就等于一次全量重读**。
+const TREE_REFRESH_MIN_GAP_MS: u64 = 3_000;
+
+/// 上一次全量重读文件树的时刻（毫秒，`SystemTime` 纪元；0 = 还没读过）。
+static LAST_FULL_TREE_REFRESH_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 纯判据：距上次全量重读是否已经够久（可单测 —— `WM_ACTIVATE` 那条路没法单测）。
+///
+/// `now_ms < last_ms`（时钟被回拨 / 跨了夏令时）按「该读」处理：宁可多读一次，
+/// 也不要因为一次时间跳变让重读永久停摆。
+fn tree_refresh_due(last_ms: u64, now_ms: u64) -> bool {
+    if last_ms == 0 || now_ms < last_ms {
+        return true;
+    }
+    now_ms - last_ms >= TREE_REFRESH_MIN_GAP_MS
 }
 
 /// 退出备份的块大小：与保存路径的 `WRITE_CHUNK` 同一个量级。
@@ -28617,6 +28716,7 @@ fn refresh_tree_roots(hwnd: HWND, run: &mut WindowRun, roots: Option<&[usize]>) 
 }
 
 fn refresh_tree_from_disk(hwnd: HWND, run: &mut WindowRun) {
+    LAST_FULL_TREE_REFRESH_MS.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
     refresh_tree_roots(hwnd, run, None);
 }
 
@@ -32493,6 +32593,50 @@ pub(crate) mod test_gate {
 mod tests {
     use super::*;
     use super::test_gate::with_cell_test;
+
+    /// **转换期间的消息泵绝不能吃掉 `WM_QUIT`**。
+    ///
+    /// 这是 [`pump_messages_while_busy`] 唯一危险的地方：`PeekMessage` 把退出请求
+    /// 取走又没人派发，消息循环就永远退不出来（关不掉的窗口）。所以它见到
+    /// `WM_QUIT` 必须塞回队列 —— 这条用真实线程消息队列钉住。
+    #[test]
+    fn the_busy_pump_puts_wm_quit_back() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            PeekMessageW, MSG, PM_NOREMOVE, PM_REMOVE, WM_QUIT,
+        };
+        // 先把自己队列里可能残留的消息清干净，免得和别的测试串味。
+        let mut msg = MSG::default();
+        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+            assert_ne!(msg.message, WM_QUIT, "测试开始前不该有 WM_QUIT 在队列里");
+        }
+        // SAFETY: 只往本线程队列放一条 WM_QUIT。
+        unsafe { windows::Win32::UI::WindowsAndMessaging::PostQuitMessage(0) };
+
+        pump_messages_while_busy();
+
+        // 泵完之后它必须还在队列里（被塞回来了）。
+        let mut after = MSG::default();
+        let found = unsafe { PeekMessageW(&mut after, None, 0, 0, PM_NOREMOVE) }.as_bool();
+        assert!(found, "WM_QUIT 被泵吃掉了：消息循环将再也退不出来");
+        assert_eq!(after.message, WM_QUIT);
+        // 收尾：把它取走，别影响同进程里的其它测试线程。
+        let mut drain = MSG::default();
+        let _ = unsafe { PeekMessageW(&mut drain, None, 0, 0, PM_REMOVE) };
+    }
+
+    /// 激活时的全量重读要被限流：**否则每次 `Alt+Tab` 都是一次全盘遍历**
+    /// （同步、在主线程上 —— 网络盘上就是一次「未响应」）。
+    #[test]
+    fn the_activation_tree_reload_is_throttled() {        // 从没读过 → 该读。
+        assert!(tree_refresh_due(0, 1_000));
+        // 刚读过 → 不读（间隔没到）。
+        assert!(!tree_refresh_due(1_000, 1_000));
+        assert!(!tree_refresh_due(1_000, 1_000 + TREE_REFRESH_MIN_GAP_MS - 1));
+        // 到点了 → 该读。
+        assert!(tree_refresh_due(1_000, 1_000 + TREE_REFRESH_MIN_GAP_MS));
+        // 时钟回拨（`SystemTime` 可能被调整）不能变成「永远不读」。
+        assert!(tree_refresh_due(5_000, 1_000));
+    }
 
     #[test]
     fn tier_thresholds_follow_spec_8_2() {
