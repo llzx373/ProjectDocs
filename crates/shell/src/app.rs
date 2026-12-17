@@ -45328,6 +45328,48 @@ mod tests {
     }
 
     #[test]
+    fn repeated_enter_at_the_end_of_a_trailing_newline_shows_each_new_line() {
+        let gate = with_cell_test();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "trailing-newline-enter",
+            ".txt",
+            b"a\n",
+        );
+        let mut run = run_with_one_document(&file);
+        {
+            let buf = run.documents.active_mut().unwrap();
+            let len = buf.opened.doc.as_mut().unwrap().len();
+            buf.editing.as_mut().unwrap().editor = crate::editor::Editor::new(len, b"\n", false);
+        }
+        refollow(hwnd_null(), &mut run, 0);
+        for n in 1..=3usize {
+            apply_edit(hwnd_null(), &mut run, EditKey::Enter);
+            let (len, offset) = {
+                let buf = run.documents.active_mut().unwrap();
+                (
+                    buf.opened.doc.as_mut().unwrap().len(),
+                    buf.editing.as_ref().unwrap().editor.offset(),
+                )
+            };
+            assert_eq!(len, 2 + n as u64, "第 {n} 次回车必须增长文档");
+            assert_eq!(offset, len, "第 {n} 次回车后光标必须停在新的文件尾");
+            let (rows, caret) = with_cell(|c| {
+                let s = c.state.as_ref().unwrap();
+                (s.viewport.rows.clone(), s.caret_px)
+            });
+            let last = rows.last().expect("编辑面至少要有一行");
+            assert_eq!(
+                last.line_no,
+                1 + n as u64,
+                "第 {n} 次回车后视口必须排到新的空行"
+            );
+            assert!(caret.is_some(), "第 {n} 次回车后光标必须仍然可见");
+        }
+        drop(gate);
+    }
+
+    #[test]
     fn deleting_everything_keeps_the_caret_visible() {
         let gate = with_cell_test();
         let file = projectdocs_testutil::TempPath::with_ext(

@@ -1256,6 +1256,60 @@ fn enter_auto_indents_and_is_one_undo_unit() {
     assert_eq!(f.text(), "    foo\n", "一次 Ctrl+Z 回到原样");
 }
 
+/// 光标停在文件尾的虚拟空行上时，每次 `Enter` 都必须真的再添一行。
+///
+/// 回归：`"  foo\n"` 的光标在文件尾（偏移 6）时，`line_of` 报的是第 1 行，
+/// 但 `offset_of_line(1)` 按读文件口径返回 `None`；`Editor::newline` 因此把它
+/// 当成「查不出行首」直接跳过，文件以换行结尾之后连续回车全都没有反应。
+#[test]
+fn repeated_enter_at_eof_after_a_trailing_newline_keeps_adding_lines() {
+    let style = crate::indent::IndentStyle { tabs: false, width: 4 };
+    let mut f = Fixture::new("enter-at-eof-trailing-newline", b"  foo\n");
+    let mut ed = editor_at(false, f.doc.len());
+    for n in 1..=3u64 {
+        let out = ed.newline(&mut f.doc, style);
+        assert!(
+            matches!(
+                out,
+                EditOutcome::Replaced {
+                    inserted: 1,
+                    deleted: 0,
+                    ..
+                }
+            ),
+            "第 {n} 次在文件尾按 Enter 必须插入一个换行：{out:?}"
+        );
+        assert_eq!(
+            f.text(),
+            format!("  foo\n{}", "\n".repeat(n as usize)),
+            "第 {n} 次回车后必须多出一行"
+        );
+        assert_eq!(ed.offset(), f.doc.len(), "光标必须跟到新的文件尾");
+    }
+    ed.undo(&mut f.doc);
+    assert_eq!(f.text(), "  foo\n\n\n", "一次 Ctrl+Z 只撤掉最后一次回车");
+
+    // CRLF 文档在同一个位置必须继续使用它自己的换行宽度。
+    let mut g = Fixture::new("enter-at-eof-crlf", b"a\r\n");
+    let mut ed = Editor::new(g.doc.len(), b"\r\n", false);
+    for _ in 0..2 {
+        let out = ed.newline(&mut g.doc, style);
+        assert!(
+            matches!(
+                out,
+                EditOutcome::Replaced {
+                    inserted: 2,
+                    deleted: 0,
+                    ..
+                }
+            ),
+            "CRLF 文档在文件尾回车必须插入 CRLF：{out:?}"
+        );
+    }
+    assert_eq!(g.text(), "a\r\n\r\n\r\n");
+    assert_eq!(ed.offset(), g.doc.len());
+}
+
 /// **切片 D3**：开括号后多一级；括号对之间闭括号落回基缩进。
 #[test]
 fn enter_after_an_open_bracket_indents_and_splits_the_pair() {

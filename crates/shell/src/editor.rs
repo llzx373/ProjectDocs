@@ -788,7 +788,21 @@ impl Editor {
         self.normalize_cursors();
         let carets = self.all_carets();
         let eol = self.eol;
-        let mut src = DocSource::new(doc);
+        // 文件以 EOL 结尾且光标停在文件尾时，光标落在**虚拟空行**上：
+        // `line_of(len)` 会报出这一行，但 `offset_of_line` 按读文件口径只承认
+        // 真实存在的行，返回 `None`。把虚拟行号交给 DocSource，下面的行首与
+        // 行文本查询才会把这里当成「文件长度处的一条空行」，而不是跳过本次
+        // 编辑（否则首次换行产生文件尾 EOL 之后，再按 Enter 就完全没反应）。
+        let doc_len = doc.len();
+        let has_caret_at_eof = carets.iter().any(|c| {
+            c.selection().map(|(a, _)| a).unwrap_or(c.head) == doc_len
+        });
+        let tail_line = if has_caret_at_eof && document_ends_with_eol(doc) {
+            doc.line_of_offset(doc_len)
+        } else {
+            None
+        };
+        let mut src = DocSource::with_tail(doc, tail_line);
         // ① 每个光标算一份编辑（**在原始文档上**算：从后往前改不会影响更早
         //    那些光标所在行的行首空白）。
         //
@@ -1559,8 +1573,8 @@ pub struct DocSource<'a> {
     pub bytes_read: u64,
     /// 文件尾虚拟空行的行号（`None` = 这次调用不认为有虚拟行）。
     ///
-    /// 只有 `caret_pixel` 这条路径会设它：行号来自**光标当前行**，不扫全文；
-    /// 其它路径（滚动、合成行表、搜索）保持 `None`，行为不变。
+    /// 由编辑/光标路径按**光标当前行**设置（不扫全文）；滚动、合成行表、搜索等
+    /// 读文件口径的路径保持 `None`，行为不变。
     tail_line: Option<u64>,
 }
 
@@ -1621,6 +1635,11 @@ impl TextSource for DocSource<'_> {
     }
 
     fn line_of(&mut self, offset: u64) -> Option<u64> {
+        if offset == self.doc.len() {
+            if let Some(line) = self.tail_line {
+                return Some(line);
+            }
+        }
         self.doc.line_of_offset(offset)
     }
 
@@ -1667,7 +1686,6 @@ impl TextSource for DocSource<'_> {
 
 #[cfg(test)]
 mod tests;
-
 
 
 
