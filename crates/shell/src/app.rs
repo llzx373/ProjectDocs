@@ -2106,6 +2106,27 @@ static CELL: Mutex<WindowCell> = Mutex::new(WindowCell {
     trace: None,
 });
 
+// 测试里记录当前线程是否已经进入 `with_cell`。
+//
+// 生产路径的 `CELL` 是不可重入的 `std::sync::Mutex`；一旦在持锁期间再次
+// `with_cell`，同一线程会永久等待自己。测试构建把这种重入变成立即 panic，
+// 免得回归用例挂死整个测试进程。
+#[cfg(test)]
+thread_local! {
+    static CELL_HELD_BY_CURRENT_THREAD: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+struct ClearCellHeldOnDrop;
+
+#[cfg(test)]
+impl Drop for ClearCellHeldOnDrop {
+    fn drop(&mut self) {
+        CELL_HELD_BY_CURRENT_THREAD.with(|held| held.set(false));
+    }
+}
+
 /// **阶段六批次 1**：进程级的 chrome 模式。`run_window` 开头写一次，之后只读。
 ///
 /// # 为什么它不能只存在 `WindowRun` / `AppState` 里
@@ -2146,8 +2167,22 @@ fn chrome_mode_from_u8(v: u8) -> crate::chrome_mode::ChromeMode {
 /// 加锁并执行。锁被 poison 只可能是窗口过程里 panic 过 —— 那时也应当继续画，
 /// 而不是再抛一次 panic（`unwrap_or_else(into_inner)`）。
 fn with_cell<R>(f: impl FnOnce(&mut WindowCell) -> R) -> R {
-    let mut guard = CELL.lock().unwrap_or_else(|e| e.into_inner());
-    f(&mut guard)
+    #[cfg(test)]
+    {
+        let nested = CELL_HELD_BY_CURRENT_THREAD.with(|held| held.replace(true));
+        assert!(
+            !nested,
+            "with_cell 不可重入：当前线程已持有 CELL，再次加锁会永久死锁"
+        );
+        let _clear = ClearCellHeldOnDrop;
+        let mut guard = CELL.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut guard)
+    }
+    #[cfg(not(test))]
+    {
+        let mut guard = CELL.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut guard)
+    }
 }
 
 /// **A01（REVIEW P0-1）**：关窗时「还有哪些未保存标签要问」的会话。
@@ -16877,41 +16912,12 @@ unsafe extern "system" fn wnd_proc(
                 if c.is_control() {
                     // 控制字符由 `WM_KEYDOWN` 处理（见下）。
                 } else {
-                    // **两个谓词必须在 `with_cell` 之外求值。**
-                    //
-                    // `results_is_idle` / `palette_open` 自己会去锁 `CELL`；把它们
-                    // 写在闭包里就是在持有 `CELL` 的同时再锁一次 —— `std::sync::Mutex`
-                    // 不可重入，主线程会**自己把自己锁死**。表现是「敲任意一个可打印
-                    // 字符，编辑器整个窗口不再响应」（实测：WM_KEYDOWN → 消息循环里的
-                    // `TranslateMessage` 生成 WM_CHAR → 这里死锁；进程 CPU 停在 0）。
-                    //
-                    // 这不是理论风险：`results_is_idle()` 与 `palette_open()` 是
-                    // 两个真实函数，不是宏；只有在进入闭包之前先取好值才安全。
-                    let results_idle = results_is_idle();
-                    let palette = palette_open();
-                    let project = project_query_open();
-                    let route = with_cell(|cell| {
-                        let s = cell.state.as_ref();
-                        let route = char_route_with_project(
-                            s.is_some_and(|s| s.menu.focus != crate::menu::Focus::Document),
-                            s.is_some_and(|s| s.close_dialog.is_some()),
-                            s.is_some_and(|s| s.settings.is_some()),
-                            s.is_some_and(|s| s.prompt.is_some()),
-                            s.is_some_and(|s| s.search_bar.is_some()),
-                            s.is_some_and(|s| s.quick.is_some()),
-                            results_idle,
-                            palette,
-                            findall_open(),
-                            project,
-                        );
-                        if route == CharRoute::Type
-                            && s.is_some_and(|s| s.navigation_focus != NavigationFocus::Document)
-                        {
-                            CharRoute::Swallow
-                        } else {
-                            route
-                        }
-                    });
+                    // 所有“哪个面板开着”的判据都在这一个函数里从**同一次**
+                    // `CELL` 锁的快照读取。绝不能在持锁闭包里再调
+                    // `results_is_idle` / `palette_open` / `findall_open` 等谓词：
+                    // 它们会再次锁 `CELL`，而 `std::sync::Mutex` 不可重入，
+                    // 主线程会自己把自己永久锁死。
+                    let route = window_char_route();
                     match route {
                         CharRoute::Swallow => {}
                         CharRoute::Settings => post_request(ScrollOp::SettingsChar(c)),
@@ -18445,6 +18451,42 @@ fn feed_char_unit(pending: &mut Option<u16>, unit: u16) -> Option<char> {
     }
     *pending = None;
     char::from_u32(u32::from(unit))
+}
+
+/// 当前窗口给一个可打印字符选哪条去向（`WM_CHAR` 用）。
+///
+/// 所有“哪个面板开着”的判据都在**同一个 `CELL` 临界区**里从 `AppState`
+/// 读取。不要在这里调 `results_is_idle` / `palette_open` / `findall_open` /
+/// `project_query_open` 之类会再次锁 `CELL` 的谓词：`std::sync::Mutex` 不可重入，
+/// 当前线程会自己把自己永久锁死。`viewmode` 是原子状态，不需要 `CELL`。
+fn window_char_route() -> CharRoute {
+    let sidebars_visible = crate::viewmode::left_sidebars_visible(crate::viewmode::state());
+    with_cell(|cell| {
+        let s = cell.state.as_ref();
+        let route = char_route_with_project(
+            s.is_some_and(|s| s.menu.focus != crate::menu::Focus::Document),
+            s.is_some_and(|s| s.close_dialog.is_some()),
+            s.is_some_and(|s| s.settings.is_some()),
+            s.is_some_and(|s| s.prompt.is_some()),
+            s.is_some_and(|s| s.search_bar.is_some()),
+            s.is_some_and(|s| s.quick.is_some()),
+            s.is_some_and(|s| {
+                s.results
+                    .as_ref()
+                    .is_some_and(|r| r.state == crate::results::State::Idle)
+            }),
+            s.is_some_and(|s| s.palette_open),
+            sidebars_visible && s.is_some_and(|s| s.findall.is_some()),
+            s.is_some_and(|s| s.project_query.is_some()),
+        );
+        if route == CharRoute::Type
+            && s.is_some_and(|s| s.navigation_focus != NavigationFocus::Document)
+        {
+            CharRoute::Swallow
+        } else {
+            route
+        }
+    })
 }
 
 fn char_route_with_project(
@@ -42973,6 +43015,50 @@ mod tests {
             char_route(false, false, false, false, false, false, false, false),
             CharRoute::Type
         );
+    }
+
+    /// 回归：`WM_CHAR` 选路不能在持有 `CELL` 时再调一个自己锁 `CELL` 的谓词。
+    ///
+    /// 0.1.7 里 `findall_open()` 被写在 `with_cell` 闭包内，左侧栏可见时
+    /// 任意可打印字符都会让主线程永久等待同一把不可重入的锁，随后被 Windows
+    /// 判为 Application Hang 并关闭。测试构建的 `with_cell` 会把这种重入
+    /// 立即 panic（见 `CELL_HELD_BY_CURRENT_THREAD`），因此本用例重犯时会
+    /// 快速失败而不是挂死。
+    #[test]
+    fn window_char_route_reads_findall_without_reentering_cell() {
+        let gate = with_cell_test();
+        crate::viewmode::reset();
+        let file = projectdocs_testutil::TempPath::with_ext(
+            "shell/app",
+            "wm-char-route-findall",
+            ".txt",
+            b"alpha\n",
+        );
+        let _run = run_with_one_document(&file);
+
+        assert_eq!(window_char_route(), CharRoute::Type);
+
+        with_cell(|c| {
+            let s = c.state.as_mut().unwrap();
+            s.findall = Some(view::ResultsPanel {
+                layout: crate::results::Layout::default(),
+                title: Vec::new(),
+                rows: Vec::new(),
+                headers: Vec::new(),
+                hits: Vec::new(),
+                selected: None,
+                footer: None,
+                state: crate::results::State::Empty,
+            });
+        });
+        assert_eq!(window_char_route(), CharRoute::FindAll);
+
+        // 纯预览页隐藏左侧栏时，残留的 Find All 绘制镜像不应吞掉字符。
+        crate::viewmode::set_pure(true);
+        assert_eq!(window_char_route(), CharRoute::Type);
+
+        crate::viewmode::reset();
+        drop(gate);
     }
 
     #[test]
