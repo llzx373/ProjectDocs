@@ -4,6 +4,34 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [0.1.8] - 2026-12-17
+
+### 修复：输入普通字符/空格/标点时窗口卡死（Application Hang）
+
+**现象**：在普通窗口里打开文件后，输入小写字母、空格或 `Shift+;` 得到的 `:`，
+窗口会突然不再响应，随后被 Windows 以 `Application Hang` 关闭；事件日志为
+`AppHangB1`（`editor.exe 0.1.7.0`），有时只留下事件记录，没有 `hang-*.log`。
+重开文件但不输入，或进入专注/纯预览模式时，又可能看不出来。
+
+**根因（有主线程转储）**：`WM_CHAR` 的字符去向判断在外层 `with_cell` 已持有
+全局 `CELL`（不可重入的 `std::sync::Mutex`）时，又调用 `findall_open()`；后者
+再次锁同一个 `CELL`，主线程永久等待自己。2026-12-15 的转储在
+`ntdll!NtWaitForAlertByThreadId → KERNELBASE!WaitOnAddress → Mutex::lock_contended`
+停住，锁地址即 `CELL`；2026-12-17 的两次事件日志里，`ime.log` 分别终止于
+`WM_CHAR 's'` 与 `WM_CHAR ':'`。缺陷由 0.1.7 系列里加入 Find All 的提交
+`8eb0ab8` 引入。
+
+**修法**：
+
+- 新增 `window_char_route()`，在**同一次** `CELL` 临界区里直接从 `AppState` 读取
+  结果列表/命令面板/Find All/项目搜索等全部判据，不再调用任何会再次锁 `CELL`
+  的辅助函数；`wnd_proc` 的 `WM_CHAR` 分支改用它。
+- 测试构建的 `with_cell` 增加线程局部重入哨兵：同类自锁以后会让回归测试
+  立即失败，而不是挂死整个测试进程（不改变生产行为）。
+- 新增回归用例 `window_char_route_reads_findall_without_reentering_cell`；
+  把旧的嵌套调用放回时用例明确失败，修复后通过。全量 `cargo test --workspace`
+  通过。
+
 ## [0.1.7] - 2026-12-10
 
 ### 修复：转换「保存为…格式」时窗口「未响应」（Application Hang）
