@@ -4,6 +4,37 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [0.1.9] - 2026-12-17
+
+### 修复：文件末尾连续按 Enter 不新增行
+
+**现象**：光标在文件末尾连续按回车时，从第二次起没有新行出现；如果文件原本就以
+换行结尾，则第一次按回车也没有任何反应。
+
+**根因**：文件以 EOL 结尾时，末尾之后是只存在于编辑面的**虚拟空行**。
+`line_of_offset(len)` 会把这个位置报成最后一行，而核心层按读文件口径计算的
+`offset_of_line(total_lines)` 返回 `None`（最后一条行尾之后没有真实字节，不算
+一行）。`Editor::newline` 用的是不带虚拟行信息的 `DocSource`：
+`line_start(line)` 查不到行首就 `continue`，唯一的光标被跳过，`edits` 为空并返回
+`Unchanged`。所以没有文件尾换行的文件第一次回车能成功，但插入的换行让文档从此
+以 EOL 结尾，下一次回车便开始失效。
+
+**修法**：
+
+- `Editor::newline` 在有效光标位于文件尾且文档以 EOL 结尾时，先取虚拟尾行的行号，
+  再用 `DocSource::with_tail` 查询行首与行文本；该行按空行处理（不复制上一行的
+  缩进），回车插入本文档的 EOL，并把光标移到新的文件尾。
+- `DocSource::line_of` 对已知的虚拟尾行直接返回保存的行号，不重复扫描尾部。
+- 新增回归测试
+  `editor::tests::repeated_enter_at_eof_after_a_trailing_newline_keeps_adding_lines`
+  （LF 连续三次、逐次撤销、CRLF 连续两次）与
+  `app::tests::repeated_enter_at_the_end_of_a_trailing_newline_shows_each_new_line`
+  （文档长度、光标位置、视口新增空行与光标可见性）。
+- 用真实窗口对安装版 0.1.8 与修复版做对照：输入 `head` 后连续投递四次 Enter，
+  再输入 `X` 并保存退出。0.1.8 落盘为 `head\nX`（只有第一次 Enter 生效）；
+  修复版落盘为 `head\n\n\n\nX`（四次 Enter 各新增一个 LF），且正常退出。
+  全量 `cargo test --workspace --locked` 通过。
+
 ## [0.1.8] - 2026-12-17
 
 ### 修复：输入普通字符/空格/标点时窗口卡死（Application Hang）
